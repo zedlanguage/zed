@@ -18,6 +18,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "support/r9_inventory_ledger.rs"]
+mod ledger;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
@@ -25,252 +28,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zed_codegen::ffi_call::{extract_elf_rpaths, extract_elf_symbol_records};
-use zed_codegen::{
-    AotConfig, AotOutputMode, COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, LinkConfig, OptLevel,
-    emit_module_object, link_executable,
-};
-use zed_driver::{
-    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
-    compile_source, format_source, format_source_verified, format_word_surface, inspect_elf64,
-    verify_differential,
-};
-use zed_hash::Hasher;
-use zed_intern::Interner;
-use zed_rt::{OwnedWord, RtContext};
-use zed_span::FileId;
-use zed_syntax::parse_module;
-
-type TestRes = Result<(), Box<dyn Error>>;
-
-const VALID_CLASSES: &[&str] = &[
-    "PARITY_COMPLETE_R8_01",
-    "POST_R8_SEALED_PORT_NOW",
-    "POST_R8_INFLIGHT_PORT_NEXT",
-    "HOST_ONLY_INFRA",
-];
+use ledger::{CrateRollupRow, ManifestRow, ParsedLedger, parse_parity_ledger, prefix_covers};
 
 const HOST_ONLY_CRATES: &[&str] = &["xtask", "zed-benchkit", "zedc"];
-
-const REQUIRED_SEALED_ANCHORS: &[&str] = &[
-    "crates/zed-syntax/src/format/canon.rs",
-    "crates/zed-syntax/src/ast_eq.rs",
-    "crates/zed-syntax/src/parser/grammar_block.rs",
-    "crates/zed-driver/src/format_tree.rs",
-    "crates/zed-stage/src/reactive/planner.rs",
-    "crates/zed-opt/src/hoist/pass.rs",
-    "crates/zed-rt/src/reactive_dag/engine.rs",
-    "crates/zed-rt/src/retained_port/pool.rs",
-    "crates/zed-check/src/taint/sink_val.rs",
-];
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
-        let dir = std::env::temp_dir().join(format!(
-            "zed_r9_inventory_{tag}_{}_{}",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir)?;
-        Ok(Self(fs::canonicalize(&dir)?))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-fn strip_backticks(s: &str) -> &str {
-    let t = s.trim();
-    t.strip_prefix('`')
-        .and_then(|u| u.strip_suffix('`'))
-        .unwrap_or(t)
-}
-
-fn walk_files_with_ext(root: &Path, base: &Path, ext: &str, out: &mut Vec<String>) -> TestRes {
-    let mut entries: Vec<PathBuf> = Vec::new();
-    for entry in fs::read_dir(root)? {
-        entries.push(entry?.path());
-    }
-    entries.sort();
-    for path in entries {
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            walk_files_with_ext(&path, base, ext, out)?;
-        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
-            let rel = path
-                .strip_prefix(base)?
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.push(rel);
-        }
-    }
-    Ok(())
-}
-
-fn collect_live_rust_prod_files(
-    root: &Path,
-) -> Result<(Vec<String>, BTreeSet<String>), Box<dyn Error>> {
-    let crates_dir = root.join("crates");
-    let mut crate_names = Vec::new();
-    for entry in fs::read_dir(&crates_dir)? {
-        let p = entry?.path();
-        if p.is_dir()
-            && p.join("src").is_dir()
-            && let Some(name) = p.file_name().and_then(|n| n.to_str())
-        {
-            crate_names.push(name.to_owned());
-        }
-    }
-    crate_names.sort();
-    let mut files = BTreeSet::new();
-    for cname in &crate_names {
-        let mut found = Vec::new();
-        walk_files_with_ext(&crates_dir.join(cname).join("src"), root, "rs", &mut found)?;
-        for f in found {
-            let _ = files.insert(f);
-        }
-    }
-    Ok((crate_names, files))
-}
-
-#[derive(Debug, Clone)]
-struct CrateRollupRow {
-    files: usize,
-    loc: usize,
-    parity: usize,
-    sealed: usize,
-    inflight: usize,
-    host_only: usize,
-}
-
-#[derive(Debug, Clone)]
-struct ManifestRow {
-    crate_name: String,
-    path: String,
-    loc: usize,
-    class_name: String,
-    target: String,
-}
-
-#[derive(Debug)]
-struct ParsedLedger {
-    rollups: BTreeMap<String, CrateRollupRow>,
-    inflight_prefixes: Vec<String>,
-    manifest: Vec<ManifestRow>,
-}
-
-fn split_md_cells(line: &str) -> Vec<&str> {
-    let trimmed = line.trim();
-    let inner = trimmed
-        .strip_prefix('|')
-        .and_then(|s| s.strip_suffix('|'))
-        .unwrap_or(trimmed);
-    inner.split('|').map(str::trim).collect()
-}
-
-fn parse_rollup_row(
-    cells: &[&str],
-    out: &mut BTreeMap<String, CrateRollupRow>,
-) -> Result<(), String> {
-    if cells.len() < 8 {
-        return Err(format!("short rollup row: {cells:?}"));
-    }
-    let cname = strip_backticks(cells[0]).to_owned();
-    let row = CrateRollupRow {
-        files: cells[1].parse::<usize>().map_err(|e| e.to_string())?,
-        loc: cells[2].parse::<usize>().map_err(|e| e.to_string())?,
-        parity: cells[3].parse::<usize>().map_err(|e| e.to_string())?,
-        sealed: cells[4].parse::<usize>().map_err(|e| e.to_string())?,
-        inflight: cells[5].parse::<usize>().map_err(|e| e.to_string())?,
-        host_only: cells[6].parse::<usize>().map_err(|e| e.to_string())?,
-    };
-    if out.insert(cname.clone(), row).is_some() {
-        return Err(format!("duplicate rollup crate `{cname}`"));
-    }
-    Ok(())
-}
-
-fn parse_manifest_row(cells: &[&str], out: &mut Vec<ManifestRow>) -> Result<(), String> {
-    if cells.len() < 6 {
-        return Err(format!("short manifest row: {cells:?}"));
-    }
-    let class_name = strip_backticks(cells[3]).to_owned();
-    if !VALID_CLASSES.contains(&class_name.as_str()) {
-        return Err(format!("unknown classification `{class_name}`"));
-    }
-    out.push(ManifestRow {
-        crate_name: strip_backticks(cells[0]).to_owned(),
-        path: strip_backticks(cells[1]).to_owned(),
-        loc: cells[2].parse::<usize>().map_err(|e| e.to_string())?,
-        class_name,
-        target: cells[4].trim().to_owned(),
-    });
-    Ok(())
-}
-
-fn parse_parity_ledger(md: &str) -> Result<ParsedLedger, String> {
-    let mut section = 0u8;
-    let mut rollups = BTreeMap::new();
-    let mut inflight_prefixes = Vec::new();
-    let mut manifest = Vec::new();
-    for line in md.lines() {
-        let t = line.trim();
-        if t.starts_with("### 22-Crate Parity Rollup") {
-            section = 1;
-            continue;
-        }
-        if t.starts_with("## 4. Tracked ") {
-            section = 4;
-            continue;
-        }
-        if t.starts_with("## 5. Exhaustive Mechanical") {
-            section = 5;
-            continue;
-        }
-        if t.starts_with("## ") || t.starts_with("### ") {
-            section = 0;
-            continue;
-        }
-        if !t.starts_with('|')
-            || t.starts_with("| ---")
-            || t.starts_with("| Crate")
-            || t.starts_with("| Prefix")
-        {
-            continue;
-        }
-        let cells = split_md_cells(t);
-        if section == 1 {
-            parse_rollup_row(&cells, &mut rollups)?;
-        } else if section == 4 && cells.len() >= 4 {
-            inflight_prefixes.push(strip_backticks(cells[0]).to_owned());
-        } else if section == 5 {
-            parse_manifest_row(&cells, &mut manifest)?;
-        }
-    }
-    Ok(ParsedLedger {
-        rollups,
-        inflight_prefixes,
-        manifest,
-    })
-}
 
 fn accumulate_manifest_row(
     row: &ManifestRow,
@@ -342,10 +102,7 @@ fn validate_ledger_against_disk(
         if seen_paths.contains(f) {
             continue;
         }
-        let covered_inflight = ledger
-            .inflight_prefixes
-            .iter()
-            .any(|p| f.starts_with(p.as_str()));
+        let covered_inflight = ledger.inflight_prefixes.iter().any(|p| prefix_covers(f, p));
         if !covered_inflight {
             return Err(format!("unaccounted Rust production file: `{f}`"));
         }
@@ -367,6 +124,116 @@ fn validate_ledger_against_disk(
         }
     }
     Ok(())
+}
+
+use zed_codegen::ffi_call::{extract_elf_rpaths, extract_elf_symbol_records};
+use zed_codegen::{
+    AotConfig, AotOutputMode, COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, LinkConfig, OptLevel,
+    emit_module_object, link_executable,
+};
+use zed_driver::{
+    CompileConfig, CompiledUnit, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig,
+    compile_source, format_source, format_source_verified, format_word_surface, inspect_elf64,
+    verify_differential,
+};
+use zed_hash::Hasher;
+use zed_intern::Interner;
+use zed_rt::{OwnedWord, RtContext};
+use zed_span::FileId;
+use zed_syntax::parse_module;
+
+type TestRes = Result<(), Box<dyn Error>>;
+
+const REQUIRED_SEALED_ANCHORS: &[&str] = &[
+    "crates/zed-syntax/src/format/canon.rs",
+    "crates/zed-syntax/src/ast_eq.rs",
+    "crates/zed-syntax/src/parser/grammar_block.rs",
+    "crates/zed-driver/src/format_tree.rs",
+    "crates/zed-stage/src/reactive/planner.rs",
+    "crates/zed-opt/src/hoist/pass.rs",
+    "crates/zed-rt/src/reactive_dag/engine.rs",
+    "crates/zed-rt/src/retained_port/pool.rs",
+    "crates/zed-check/src/taint/sink_val.rs",
+];
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "zed_r9_inventory_{tag}_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(Self(fs::canonicalize(&dir)?))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn walk_files_with_ext(root: &Path, base: &Path, ext: &str, out: &mut Vec<String>) -> TestRes {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(root)? {
+        entries.push(entry?.path());
+    }
+    entries.sort();
+    for path in entries {
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            walk_files_with_ext(&path, base, ext, out)?;
+        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some(ext) {
+            let rel = path
+                .strip_prefix(base)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push(rel);
+        }
+    }
+    Ok(())
+}
+
+fn collect_live_rust_prod_files(
+    root: &Path,
+) -> Result<(Vec<String>, BTreeSet<String>), Box<dyn Error>> {
+    let crates_dir = root.join("crates");
+    let mut crate_names = Vec::new();
+    for entry in fs::read_dir(&crates_dir)? {
+        let p = entry?.path();
+        if p.is_dir()
+            && p.join("src").is_dir()
+            && let Some(name) = p.file_name().and_then(|n| n.to_str())
+        {
+            crate_names.push(name.to_owned());
+        }
+    }
+    crate_names.sort();
+    let mut files = BTreeSet::new();
+    for cname in &crate_names {
+        let mut found = Vec::new();
+        walk_files_with_ext(&crates_dir.join(cname).join("src"), root, "rs", &mut found)?;
+        for f in found {
+            let _ = files.insert(f);
+        }
+    }
+    Ok((crate_names, files))
 }
 
 // --- Zero-Dependency Strict RFC-8259 JSON Validator ---
@@ -872,5 +739,48 @@ fn r9_inventory_live_rust_to_zed_bridge_and_rfc8259_json() -> TestRes {
     assert_eq!(obj.get("zero_gap_ready"), Some(&JVal::Bool(true)));
     assert_eq!(obj.get("remaining_gap"), Some(&JVal::Int(0)));
     assert_eq!(obj.get("seen_crate_mask"), Some(&JVal::Int(4_194_303)));
+    Ok(())
+}
+
+#[test]
+fn p1_1_prefix_covers_boundary_and_empty_prefix_rejected() -> TestRes {
+    assert!(!prefix_covers("crates/zed-check/src/foo.rs", ""));
+    assert!(!prefix_covers(
+        "crates/zed-foo-extra/src/a.rs",
+        "crates/zed-foo"
+    ));
+    assert!(prefix_covers("crates/zed-foo/src/a.rs", "crates/zed-foo"));
+    assert!(prefix_covers("crates/zed-foo/src/a.rs", "crates/zed-foo/"));
+    assert!(prefix_covers(
+        "crates/zed-foo/src/a.rs",
+        "crates/zed-foo/src/a.rs"
+    ));
+    assert!(prefix_covers(
+        "crates/zed-driver/src/live_eval.rs",
+        "crates/zed-driver/src/live_eval"
+    ));
+    assert!(!prefix_covers(
+        "crates/zed-rt/src/vfs_extra.rs",
+        "crates/zed-rt/src/vfs"
+    ));
+    assert!(!prefix_covers(
+        "crates/zed-foo/src/ab.rs",
+        "crates/zed-foo/src/a.rs"
+    ));
+    let bad_empty_prefix = "\
+### 22-Crate Parity Rollup
+| Crate | Files | LOC | Parity | Sealed | Inflight | Host | Target |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `zed-check` | 1 | 10 | 1 | 0 | 0 | 0 | `zed/compiler/check.zed` |
+## 4. Tracked In-Flight Prefixes
+| Prefix | Owner | Status | Notes |
+| --- | --- | --- | --- |
+| `` | `ring` | `open` | `bad empty` |
+## 5. Exhaustive Mechanical Manifest
+| Crate | Path | LOC | Class | Target | Status |
+| --- | --- | --- | --- | --- | --- |
+| `zed-check` | `crates/zed-check/src/a.rs` | 10 | `PARITY_COMPLETE_R8_01` | `zed/compiler/check.zed` | `ok` |
+";
+    assert!(parse_parity_ledger(bad_empty_prefix).is_err());
     Ok(())
 }

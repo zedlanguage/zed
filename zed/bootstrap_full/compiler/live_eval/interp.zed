@@ -30,6 +30,7 @@ le_tok_rparen() -> int = 11;
 le_tok_if() -> int = 12;
 le_tok_then() -> int = 13;
 le_tok_else() -> int = 14;
+le_tok_secret_param() -> int = 15;
 
 struct LeTokStream {
     kinds: [int],
@@ -123,7 +124,7 @@ local le_lex_source(src: [int]) -> LeTokStream = {
             else if le_match_word(src, p, e, [101, 108, 115, 101]) { (e, le_tok_else(), 0, false, false, le_ok()) }
             else if le_match_word(src, p, e, [100, 105, 118]) { (e, le_tok_div(), 0, false, false, le_ok()) }
             else if le_match_word(src, p, e, [109, 111, 100]) { (e, le_tok_mod(), 0, false, false, le_ok()) }
-            else if le_match_word(src, p, e, [115, 101, 99, 114, 101, 116]) { (e, le_tok_param(), 0, true, false, le_ok()) }
+            else if le_match_word(src, p, e, [115, 101, 99, 114, 101, 116]) { (e, le_tok_secret_param(), 0, true, false, le_ok()) }
             else if le_match_word(src, p, e, [120]) || le_match_word(src, p, e, [97]) { (e, le_tok_param(), 0, false, false, le_ok()) }
             else if le_match_word(src, p, e, [121]) || le_match_word(src, p, e, [98]) { (e, le_tok_param(), 1, false, false, le_ok()) }
             else { (e, -1, 0, false, false, le_err_parse_failed()) }
@@ -171,6 +172,9 @@ local le_parse_atom(ts: LeTokStream, b: LeBuild, depth: int) -> LeBuild =
         } else if tk == le_tok_param() {
             local pi = le_get_int(ts.vals, b.pos, 0);
             le_emit(b with { pos = b.pos + 1 }, le_op_param(), pi, 0, 0, le_ty_int(), -1, -1, -1)
+        } else if tk == le_tok_secret_param() {
+            local pi = le_get_int(ts.vals, b.pos, 0);
+            le_emit(b with { pos = b.pos + 1 }, le_op_secret_param(), pi, 0, 0, le_ty_int(), -1, -1, -1)
         } else if tk == le_tok_minus() {
             local sub = le_parse_atom(ts, b with { pos = b.pos + 1 }, depth + 1);
             if sub.err != le_ok() || sub.ty != le_ty_int() {
@@ -260,11 +264,14 @@ le_compile_source_to_zir(cap: LeEvalCap, src: [int], param_count: int, required_
     if ts.err != le_ok() || ts.kinds.len == 0 {
         le_empty_zir(if ts.err != le_ok() { ts.err } else { le_err_parse_failed() })
     } else {
-        local b0 = LeBuild(
+        local b0_raw = LeBuild(
             ops: le_empty_ints(), arg_a: le_empty_ints(), arg_b: le_empty_ints(), arg_c: le_empty_ints(),
             ranks: le_empty_ints(), rfrom: le_empty_ints(), rto: le_empty_ints(),
             pos: 0, node: -1, ty: 0, err: le_ok(),
         );
+        local b0 = if ts.cryptosafe {
+            le_emit(b0_raw, le_op_attr_cryptosafe(), 1, 0, 0, 0, -1, -1, -1)
+        } else { b0_raw };
         local b1 = le_parse_cmp(ts, b0, 0);
         if b1.err != le_ok() || b1.pos != ts.kinds.len {
             le_empty_zir(if b1.err != le_ok() { b1.err } else { le_err_parse_failed() })
@@ -289,11 +296,8 @@ le_compile_source_to_zir(cap: LeEvalCap, src: [int], param_count: int, required_
 
 // --- 4. Mode M3: Iterative Kernel-Semantic ZIR Interpreter (Lazy Trap Propagation) ---
 
-local le_i64_min() -> int = -9223372036854775807 - 1;
-
 local le_euclid_div(a: int, b: int) -> (int, int) =
     if b == 0 { (0, le_err_div_by_zero()) }
-    else if a == le_i64_min() && b == -1 { (0, le_err_overflow()) }
     else { (a div b, le_ok()) };
 
 local le_pos_mod(a: int, b: int) -> (int, int) =
@@ -317,11 +321,11 @@ le_interpret_zir(cap: LeEvalCap, m: LeZirModule, arg0: int, arg1: int) -> LeEval
             local vb = le_get_int(vals, b, 0);
             local ta = le_get_int(traps, a, le_ok());
             local tb = le_get_int(traps, b, le_ok());
-            local step = if op == le_op_const_int() { (a, le_ok()) }
-                else if op == le_op_param() { (if a == 0 { arg0 } else { arg1 }, le_ok()) }
+            local step = if op == le_op_attr_cryptosafe() { (0, le_ok()) }
+                else if op == le_op_const_int() { (a, le_ok()) }
+                else if op == le_op_param() || op == le_op_secret_param() { (if a == 0 { arg0 } else { arg1 }, le_ok()) }
                 else if op == le_op_neg() {
                     if ta != le_ok() { (0, ta) }
-                    else if va == le_i64_min() { (0, le_err_overflow()) }
                     else { (0 - va, le_ok()) }
                 } else if op == le_op_add() { if ta != le_ok() { (0, ta) } else if tb != le_ok() { (0, tb) } else { (va + vb, le_ok()) } }
                 else if op == le_op_sub() { if ta != le_ok() { (0, ta) } else if tb != le_ok() { (0, tb) } else { (va - vb, le_ok()) } }

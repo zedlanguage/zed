@@ -32,9 +32,9 @@ use std::time::Instant;
 
 use harness::{
     CONFORMANCE_FILES, CompiledBundle, TempDirGuard, TestRes, alloc_bytes, alloc_ints, bw,
-    check_hygiene, check_max_fn_loc, compose_conformance_bundle, decode_canonical_trace,
-    discover_libzed_root, parse_surface_i64, read_rel, release_all, repo_root, run_zed_entry_int,
-    verify_four_way_and_elf,
+    check_hygiene, check_max_fn_loc, compose_conformance_bundle, compose_pillars_src,
+    decode_canonical_trace, discover_libzed_root, parse_surface_i64, read_rel, release_all,
+    repo_root, run_zed_entry_int, verify_four_way_and_elf,
 };
 use zed_check::{
     CoalesceStep, EffectOpNode, FrameWriteRecord, IdempotencyReason, LivePatchTierDecision,
@@ -124,7 +124,12 @@ fn r9_ecosys_conformance_modules_four_way_parity_and_hygiene() -> TestRes {
         assert!(loc <= 500, "[{rel}] {loc} LOC > 500");
         check_max_fn_loc(rel, &src, 80);
         check_hygiene(rel, &src)?;
-        let elf_sz = verify_four_way_and_elf(&format!("ecosys_{tag}"), &src, want)?;
+        let eval_src = if tag == "pillars" {
+            compose_pillars_src()?
+        } else {
+            src
+        };
+        let elf_sz = verify_four_way_and_elf(&format!("ecosys_{tag}"), &eval_src, want)?;
         eprintln!("[r9_ecosys_audit] {rel}: {loc} LOC, 4-way={want}, ELF={elf_sz} B");
     }
 
@@ -151,7 +156,14 @@ fn r9_ecosys_live_all_pillars_cross_check() -> TestRes {
         ("self_proofs", "zed/verify/self_proofs.zed", None),
     ] {
         let rv = run_zed_entry_int(tag, rel, fn_opt)?;
-        assert!(rv > 0, "[{tag}] self-check returned non-positive {rv}");
+        if tag == "crypto" {
+            assert_eq!(
+                rv, 1111,
+                "[{tag}] crypto self-check expected 1111, got {rv}"
+            );
+        } else {
+            assert!(rv > 0, "[{tag}] self-check returned non-positive {rv}");
+        }
     }
 
     // 2. Live Postel 3-mode TSV (`zed_rt::codec_text::tsv`): encode, decode & strict rejection.
@@ -333,10 +345,7 @@ fn r9_ecosys_live_all_pillars_cross_check() -> TestRes {
     );
 
     // 6. Live pure-Zed `pillars.zed` multi-port interleaving & ZipSlip regressions.
-    let pillars_b = CompiledBundle::compile(
-        "pillars.zed",
-        &read_rel("zed/apps/conformance/pillars.zed")?,
-    )?;
+    let pillars_b = CompiledBundle::compile("pillars.zed", &compose_pillars_src()?)?;
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
     let f_w = bw(false)?;
     let k_rmw = alloc_ints(&mut ctx, &[1, 1, 2])?;
@@ -776,9 +785,16 @@ fn r9_ecosys_pure_zed_backend_vs_cranelift_llvm_parity_and_signoff() -> TestRes 
         "{}\nmain() -> int = mlir_llvm_self_check();\n",
         read_rel("zed/backend/mlir_llvm.zed")?
     );
+    let common = read_rel("zed/backend/lowzir_common.zed")?;
     let trace_progs: [(&str, String); 5] = [
-        ("be_x64", read_rel("zed/backend/native_x64.zed")?),
-        ("be_arm64", read_rel("zed/backend/native_arm64.zed")?),
+        (
+            "be_x64",
+            format!("{common}\n\n{}", read_rel("zed/backend/native_x64.zed")?),
+        ),
+        (
+            "be_arm64",
+            format!("{common}\n\n{}", read_rel("zed/backend/native_arm64.zed")?),
+        ),
         ("be_mlir", mlir_src),
         (
             "be_arith",

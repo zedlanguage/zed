@@ -268,6 +268,7 @@ fn read_le_u64(bytes: &[u8], off: usize) -> Result<u64, Box<dyn Error>> {
 
 #[test]
 fn all_four_pure_zed_backend_modules_pass_uniform_blocks_and_four_way_parity() -> TestRes {
+    let common = read_zed_file("zed/backend/lowzir_common.zed")?;
     for (tag_name, rel, min_result) in [
         ("r9_native_x64", "zed/backend/native_x64.zed", 40_000i64),
         ("r9_x64_elf64", "zed/backend/x64/elf64.zed", 10_000i64),
@@ -278,7 +279,12 @@ fn all_four_pure_zed_backend_modules_pass_uniform_blocks_and_four_way_parity() -
             10_000i64,
         ),
     ] {
-        let src = read_zed_file(rel)?;
+        let raw = read_zed_file(rel)?;
+        let src = if rel.ends_with("native_x64.zed") || rel.ends_with("native_arm64.zed") {
+            format!("{common}\n\n{raw}")
+        } else {
+            raw
+        };
         let canon = verify_four_way_and_elf_audit(tag_name, &src)?;
         let n: i64 = canon
             .strip_prefix("int:")
@@ -294,6 +300,7 @@ fn all_four_pure_zed_backend_modules_pass_uniform_blocks_and_four_way_parity() -
 
 #[test]
 fn x64_pure_zed_backend_emits_real_elf64_and_executes_on_hardware() -> TestRes {
+    let common_src = read_zed_file("zed/backend/lowzir_common.zed")?;
     let x64_src = read_zed_file("zed/backend/native_x64.zed")?;
     let elf_src = read_zed_file("zed/backend/x64/elf64.zed")?;
     let driver = r#"
@@ -328,11 +335,11 @@ local build_fn1_spill() -> X64UnitImage =
 
 local build_fn2_crypto() -> X64UnitImage =
     x64_compile_fn(
-        [1, 1, 1, 7, 8, 10],
-        [0, 0, 0, 0, 0, 3],
-        [0, 0, 0, 1, 0, 0],
-        [0, 1, 2, 2, 0, 0],
-        [1, 1, 1, 1, 0, 0],
+        [1, 1, 1, 7, 8, 8, 8, 10],
+        [0, 0, 0, 0, 0, 1, 2, 3],
+        [0, 0, 0, 1, 0, 0, 0, 0],
+        [0, 1, 2, 2, 0, 0, 0, 0],
+        [1, 1, 1, 1, 0, 0, 0, 0],
         true,
         5,
     );
@@ -386,7 +393,7 @@ verify_x64_stats() -> int {
     local im1 = build_fn1_spill();
     local im2 = build_fn2_crypto();
     local ok_spill = if im1.status == 0 && im1.callee_count == 2 && im1.spill_slots >= 4 && ((im1.callee_count * 8 + im1.sub_rsp) mod 16) == 0 { 1 } else { 0 };
-    local ok_crypto = if im2.status == 0 && im2.cmov_count == 1 && im2.wipe_count == 1 && im2.branch_count == 0 { 1 } else { 0 };
+    local ok_crypto = if im2.status == 0 && im2.cmov_count == 1 && im2.wipe_count == 3 && im2.branch_count == 0 { 1 } else { 0 };
     ok_spill * 10 + ok_crypto
 }
 
@@ -427,7 +434,8 @@ verify_x64_fail_closed() -> int {
 main() -> int = verify_x64_stats() * 100 + verify_x64_unit_hot_patch() * 10 + verify_x64_fail_closed();
 "#;
     let combined = format!(
-        "{}\n\n{}\n\n{}",
+        "{}\n\n{}\n\n{}\n\n{}",
+        common_src,
         strip_main(&x64_src),
         strip_main(&elf_src),
         driver
@@ -617,6 +625,7 @@ int main(void) {
 
 #[test]
 fn arm64_pure_zed_backend_emits_real_macho64_and_verifies_instructions() -> TestRes {
+    let common_src = read_zed_file("zed/backend/lowzir_common.zed")?;
     let arm_src = read_zed_file("zed/backend/native_arm64.zed")?;
     let mo_src = read_zed_file("zed/backend/arm64/macho64.zed")?;
     let driver = r#"
@@ -651,11 +660,11 @@ local a64_build_fn1_spill() -> Arm64UnitImage =
 
 local a64_build_fn2_crypto() -> Arm64UnitImage =
     arm64_compile_fn(
-        [1, 1, 1, 7, 8, 10],
-        [0, 0, 0, 0, 0, 3],
-        [0, 0, 0, 1, 0, 0],
-        [0, 1, 2, 2, 0, 0],
-        [1, 1, 1, 1, 0, 0],
+        [1, 1, 1, 7, 8, 8, 8, 10],
+        [0, 0, 0, 0, 0, 1, 2, 3],
+        [0, 0, 0, 1, 0, 0, 0, 0],
+        [0, 1, 2, 2, 0, 0, 0, 0],
+        [1, 1, 1, 1, 0, 0, 0, 0],
         true,
         8,
     );
@@ -703,7 +712,7 @@ verify_arm64_stats() -> int {
     local im1 = a64_build_fn1_spill();
     local im2 = a64_build_fn2_crypto();
     local ok_spill = if im1.status == 0 && im1.callee_count == 2 && im1.spill_slots >= 4 && (im1.frame_bytes mod 16) == 0 { 1 } else { 0 };
-    local ok_crypto = if im2.status == 0 && im2.csel_count == 1 && im2.wipe_count == 1 && im2.dit_count == 2 && im2.branch_count == 0 { 1 } else { 0 };
+    local ok_crypto = if im2.status == 0 && im2.csel_count == 1 && im2.wipe_count == 3 && im2.dit_count == 2 && im2.branch_count == 0 { 1 } else { 0 };
     ok_spill * 10 + ok_crypto
 }
 
@@ -720,16 +729,20 @@ verify_arm64_fail_closed() -> int {
     local bad_const = arm64_compile_fn([0, 10], [0, 0], [0, 0], [9223372036854775808, 0], [0, 0], false, 8);
     local bad_br_ovf = arm64_compile_fn([1, 15, 10], [0, 0, 0], [0, 0, 0], [0, 300000, 0], [0, 0, 0], false, 8);
     local big = loop i {
-        while i < 70;
+        while i < 128;
         initial ops: Vec(int) = [];
         initial a0: Vec(int) = [];
         initial a1: Vec(int) = [];
         initial imm: Vec(int) = [];
         initial sec: Vec(int) = [];
-        if i == 69 {
-            ops' = ops.push(10); a0' = a0.push(68); a1' = a1.push(0); imm' = imm.push(0); sec' = sec.push(0);
-        } else {
+        if i < 64 {
             ops' = ops.push(0); a0' = a0.push(0); a1' = a1.push(0); imm' = imm.push(i); sec' = sec.push(0);
+        } else if i == 64 {
+            ops' = ops.push(2); a0' = a0.push(0); a1' = a1.push(1); imm' = imm.push(0); sec' = sec.push(0);
+        } else if i < 127 {
+            ops' = ops.push(2); a0' = a0.push(i - 1); a1' = a1.push(i - 63); imm' = imm.push(0); sec' = sec.push(0);
+        } else {
+            ops' = ops.push(10); a0' = a0.push(126); a1' = a1.push(0); imm' = imm.push(0); sec' = sec.push(0);
         };
     };
     local bad_frame = arm64_compile_fn(big.ops, big.a0, big.a1, big.imm, big.sec, false, 0);
@@ -757,7 +770,8 @@ verify_arm64_fail_closed() -> int {
 main() -> int = verify_arm64_stats() * 100 + verify_arm64_hot_patch() * 10 + verify_arm64_fail_closed();
 "#;
     let combined = format!(
-        "{}\n\n{}\n\n{}",
+        "{}\n\n{}\n\n{}\n\n{}",
+        common_src,
         strip_main(&arm_src),
         strip_main(&mo_src),
         driver
@@ -839,8 +853,12 @@ main() -> int = verify_arm64_stats() * 100 + verify_arm64_hot_patch() * 10 + ver
         .copied()
         .map(u32::from_le_bytes)
         .collect();
-    assert!(crypto_words.contains(&0xD503_41BF), "missing MSR DIT, #1");
-    assert!(crypto_words.contains(&0xD503_40BF), "missing MSR DIT, #0");
+    assert!(crypto_words.contains(&0xD503_415F), "missing MSR DIT, #1");
+    assert!(crypto_words.contains(&0xD503_405F), "missing MSR DIT, #0");
+    assert!(
+        !crypto_words.contains(&0xD503_41BF) && !crypto_words.contains(&0xD503_40BF),
+        "legacy op2=5 encoding must not be emitted"
+    );
     assert!(
         crypto_words.contains(&0x9A8B_1149),
         "missing branchless CSEL x9, x10, x11, NE"
@@ -866,10 +884,11 @@ main() -> int = verify_arm64_stats() * 100 + verify_arm64_hot_patch() * 10 + ver
 
 #[test]
 fn combined_pure_zed_x64_and_arm64_backends_compose_with_four_way_parity() -> TestRes {
+    let common = read_zed_file("zed/backend/lowzir_common.zed")?;
     let x64 = strip_main(&read_zed_file("zed/backend/native_x64.zed")?);
     let elf = strip_main(&read_zed_file("zed/backend/x64/elf64.zed")?);
     let x64_combined = format!(
-        "{x64}\n\n{elf}\n\nmain() -> int {{\n    local im = x64_compile_fn([1, 1, 2, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 0], false, 5);\n    local obj = x64_emit_elf64(im.code, [0], [im.code.len], im.reloc_offs, false);\n    x64_self_check() + elf64_self_check() + obj.len\n}}\n"
+        "{common}\n\n{x64}\n\n{elf}\n\nmain() -> int {{\n    local im = x64_compile_fn([1, 1, 2, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 0], false, 5);\n    local obj = x64_emit_elf64(im.code, [0], [im.code.len], im.reloc_offs, false);\n    x64_self_check() + elf64_self_check() + obj.len\n}}\n"
     );
     let x64_canon = verify_four_way_and_elf_audit("r9_pure_zed_x64_composed", &x64_combined)?;
     assert!(x64_canon.starts_with("int:"));
@@ -877,7 +896,7 @@ fn combined_pure_zed_x64_and_arm64_backends_compose_with_four_way_parity() -> Te
     let arm = strip_main(&read_zed_file("zed/backend/native_arm64.zed")?);
     let mo = strip_main(&read_zed_file("zed/backend/arm64/macho64.zed")?);
     let arm_combined = format!(
-        "{arm}\n\n{mo}\n\nmain() -> int {{\n    local im = arm64_compile_fn([1, 1, 2, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 0], false, 8);\n    local obj = arm64_emit_macho64(im.code, [0], im.reloc_offs, false);\n    arm64_self_check() + macho64_self_check() + obj.len\n}}\n"
+        "{common}\n\n{arm}\n\n{mo}\n\nmain() -> int {{\n    local im = arm64_compile_fn([1, 1, 2, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 0], false, 8);\n    local obj = arm64_emit_macho64(im.code, [0], im.reloc_offs, false);\n    arm64_self_check() + macho64_self_check() + obj.len\n}}\n"
     );
     let arm_canon = verify_four_way_and_elf_audit("r9_pure_zed_arm64_composed", &arm_combined)?;
     assert!(arm_canon.starts_with("int:"));

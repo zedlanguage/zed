@@ -864,39 +864,44 @@ fn http11_tls13_json_protobuf_and_math_adversarial_checks() -> TestRes {
     ctx.heap.release(iv)?;
 
     let s0 = tls.call(&mut ctx, "tls_session_init", &[])?;
-    let (p0, p1, p2, p3, p4, pneg, h1) =
-        (iw(0)?, iw(1)?, iw(2)?, iw(3)?, iw(4)?, iw(-1)?, iw(111)?);
-    let (tb, fb) = (
-        OwnedWord::from_scalar(Word::bool(true))?,
-        OwnedWord::from_scalar(Word::bool(false))?,
+    let (p0, p1, p2, p3, p4, pneg) = (iw(0)?, iw(1)?, iw(2)?, iw(3)?, iw(4)?, iw(-1)?);
+    let (e_b, m1, m2, ecdhe, bad_fin) = (
+        alloc_bytes(&mut ctx, &[])?,
+        alloc_bytes(&mut ctx, b"ch")?,
+        alloc_bytes(&mut ctx, b"sh")?,
+        alloc_bytes(&mut ctx, &[7u8; 32])?,
+        alloc_bytes(&mut ctx, &[0u8; 32])?,
     );
     let s_neg = tls.call(
         &mut ctx,
         "tls_make_session",
-        &[&pneg, &p0, &p0, &p0, &p0, &p0],
+        &[&pneg, &p0, &p0, &e_b, &e_b, &e_b, &e_b, &e_b],
     )?;
     tls.atom(
         &mut ctx,
         "tls_handshake_step",
-        &[&s_neg, &p0, &h1, &tb],
+        &[&s_neg, &p0, &m1, &e_b],
         "#tlsUnexpectedMessage",
     )?;
     tls.atom(
         &mut ctx,
         "tls_handshake_step",
-        &[&s0, &p2, &h1, &tb],
+        &[&s0, &p2, &m1, &e_b],
         "#tlsUnexpectedMessage",
     )?;
-    let s1 = tls.call(&mut ctx, "tls_handshake_step", &[&s0, &p1, &h1, &tb])?;
-    let s2 = tls.call(&mut ctx, "tls_handshake_step", &[&s1, &p2, &h1, &tb])?;
-    let s3 = tls.call(&mut ctx, "tls_handshake_step", &[&s2, &p3, &h1, &tb])?;
+    let s1 = tls.call(&mut ctx, "tls_handshake_step", &[&s0, &p1, &m1, &e_b])?;
+    let s2 = tls.call(&mut ctx, "tls_handshake_step", &[&s1, &p2, &m2, &e_b])?;
+    let s3 = tls.call(&mut ctx, "tls_handshake_step", &[&s2, &p3, &e_b, &ecdhe])?;
     tls.atom(
         &mut ctx,
         "tls_handshake_step",
-        &[&s3, &p4, &h1, &fb],
+        &[&s3, &p4, &m2, &bad_fin],
         "#tlsBadRecordMac",
     )?;
-    release_all(&mut ctx, [s0, s_neg, s1, s2, s3])?;
+    release_all(
+        &mut ctx,
+        [e_b, m1, m2, ecdhe, bad_fin, s0, s_neg, s1, s2, s3],
+    )?;
 
     for (raw, depth, want) in [
         (&br#""\uD83D""#[..], 16, "#jsonInvalidEscape"),
@@ -914,7 +919,8 @@ fn http11_tls13_json_protobuf_and_math_adversarial_checks() -> TestRes {
 
     for (raw, want) in [
         (&[0x00u8, 0x01][..], "#protoInvalidTag"),
-        (&[0x0b], "#protoInvalidWireType"),
+        (&[0x0e], "#protoInvalidWireType"),
+        (&[0x0b], "#protoTruncated"),
         (&[0x08, 0x80], "#protoTruncated"),
         (&[0x0a, 0x05, 0x01, 0x02], "#protoTruncated"),
         (

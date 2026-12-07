@@ -10,7 +10,8 @@ use zed_intern::Interner;
 use zed_span::Span;
 
 use crate::tensor::ops::{
-    TensorCarrier, check_tensor_cross, check_tensor_dot, check_tensor_norm, shape_error_to_diag,
+    TensorCarrier, check_tensor_cross, check_tensor_dot, check_tensor_matmul, check_tensor_norm,
+    shape_error_to_diag,
 };
 use crate::tensor::units::{
     LevelUnitMap, TensorType, check_contracted_level_units, static_usize, unit_mul,
@@ -135,6 +136,27 @@ fn merge_aligned_level_maps(
             }))
         }
     }
+}
+
+/// Checks spec-conformant tensor `matmul` (`design/04-05 §8.4`), contracting `lhs`'s
+/// last axis with `rhs`'s first axis: `[r1..rp, c] * [c, k1..kq] -> [r1..rp, k1..kq]`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "spec matmul checker needs unifier, unit env, both tensors, both structures, interner, and span"
+)]
+pub fn check_spec_matmul(
+    unifier: &mut ShapeUnifier,
+    env: &UnitCheckEnv,
+    lhs: &TensorType,
+    rhs: &TensorType,
+    lhs_struct: StructuredMatrixKind,
+    rhs_struct: StructuredMatrixKind,
+    interner: &Interner,
+    span: Span,
+) -> Result<CheckedLinalgResult, Box<DiagDoc>> {
+    let tensor = check_tensor_matmul(unifier, env, lhs, rhs, interner, span)?;
+    let dispatch = plan_dispatch(LinalgOpKind::Matmul, lhs_struct, Some(rhs_struct), true);
+    Ok(CheckedLinalgResult { tensor, dispatch })
 }
 
 /// Checks batched matrix multiplication `[T; b..., m, k] * [T; b..., k, n] -> [T; b..., m, n]`

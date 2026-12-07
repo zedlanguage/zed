@@ -27,10 +27,69 @@ local iot_int_to_f64(n: int) -> f64 {
     if neg { 0.0 - v } else { v }
 }
 
-local iot_pow10(exp: int) -> f64 {
-    local neg = exp < 0; local mag = if neg { 0 - exp } else { exp };
-    local p = loop s { initial cur = mag; initial base = 10.0; initial acc = 1.0; while s < 12 && cur > 0; acc' = if (cur mod 2) != 0 { acc * base } else { acc }; base' = base * base; cur' = cur div 2; }.acc;
-    if neg { 1.0 / p } else { p }
+local iot_pow10_pos(exp: int) -> f64 =
+    loop { initial cur = exp; initial base = 10.0; initial acc = 1.0; while cur > 0;
+           acc' = if (cur mod 2) != 0 { acc * base } else { acc }; base' = base * base; cur' = cur div 2; }.acc;
+
+local iot_big_pow10(e: int) -> int =
+    loop { initial cur = e; initial base = 10; initial acc = 1; while cur > 0;
+           acc' = if (cur mod 2) != 0 { acc * base } else { acc }; base' = base * base; cur' = cur div 2; }.acc;
+
+local iot_bitlen(x: int) -> int {
+    if x <= 0 { 0 } else {
+        local hi = loop { initial k = 1; while k >= 0 && shr(x, k) > 0; k' = k * 2; }.k;
+        loop {
+            initial lo = hi div 2; initial h = hi;
+            while lo < h;
+            local mid = (lo + h) div 2;
+            local gt = if mid >= 0 { shr(x, mid) > 0 } else { false };
+            lo' = if gt { mid + 1 } else { lo };
+            h' = if gt { h } else { mid };
+        }.lo
+    }
+}
+
+local iot_pow2_f64(e: int) -> f64 {
+    local neg = e < 0; local mag = if neg { 0 - e } else { e };
+    local b0 = if neg { 0.5 } else { 2.0 };
+    loop { initial cur = mag; initial base = b0; initial acc = 1.0; while cur > 0;
+           acc' = if (cur mod 2) != 0 { acc * base } else { acc }; base' = base * base; cur' = cur div 2; }.acc
+}
+
+local iot_scale_pow2(x: f64, s: int) -> f64 =
+    if s < -512 { (x * iot_pow2_f64(-512)) * iot_pow2_f64(s + 512) }
+    else if s > 512 { (x * iot_pow2_f64(512)) * iot_pow2_f64(s - 512) }
+    else { x * iot_pow2_f64(s) };
+
+local iot_dec_to_f64(m: int, exp10: int, sig_digs: int) -> f64 {
+    if m == 0 { 0.0 }
+    else {
+        local ord = sig_digs + exp10;
+        if ord > 310 { 1.0e308 * 10.0 }
+        else if ord < -325 { 0.0 }
+        else if m < 9007199254740992 && exp10 >= -22 && exp10 <= 22 {
+            if exp10 >= 0 { iot_int_to_f64(m) * iot_pow10_pos(exp10) } else { iot_int_to_f64(m) / iot_pow10_pos(0 - exp10) }
+        } else {
+            local p10 = iot_big_pow10(if exp10 < 0 { 0 - exp10 } else { exp10 });
+            local num0 = if exp10 >= 0 { m * p10 } else { m };
+            local den0 = if exp10 >= 0 { 1 } else { p10 };
+            local k = iot_bitlen(num0) - iot_bitlen(den0);
+            local lt = if k >= 0 { num0 < shl(den0, k) } else { shl(num0, 0 - k) < den0 };
+            local b = if lt { k - 1 } else { k };
+            if b > 1023 { 1.0e308 * 10.0 }
+            else if b < -1075 { 0.0 }
+            else {
+                local s = if b - 52 > -1074 { b - 52 } else { -1074 };
+                local num = if s < 0 { shl(num0, 0 - s) } else { num0 };
+                local den = if s >= 0 { shl(den0, s) } else { den0 };
+                local q = (num div den) else #divByZero -> 0;
+                local r = (num mod den) else #divByZero -> 0;
+                local cmp = r * 2 - den;
+                local q_rne = if cmp > 0 || (cmp == 0 && (q mod 2) != 0) { q + 1 } else { q };
+                iot_scale_pow2(iot_int_to_f64(q_rne), s)
+            }
+        }
+    }
 }
 
 local iot_sqrt_f64(x: f64) -> f64 =
@@ -110,29 +169,43 @@ local iot_parse_token_f64(bs: Vec(int), lo: int, hi: int) -> IotTok {
         local b0 = iot_gi(bs, s, 0); local neg = b0 == 45; local p0 = if neg || b0 == 43 { s + 1 } else { s };
         local is_hex = e - p0 >= 3 && iot_gi(bs, p0, 0) == 48 && (iot_gi(bs, p0 + 1, 0) == 120 || iot_gi(bs, p0 + 1, 0) == 88);
         if is_hex {
-            local hx = loop st { initial p = p0 + 2; initial ok = 1; initial acc = 0.0; while st < e - (p0 + 2) && p < e; local d = iot_hex_val(iot_gi(bs, p, 0)); ok' = if ok != 0 && d >= 0 { 1 } else { 0 }; acc' = if d >= 0 { acc * 16.0 + iot_int_to_f64(d) } else { acc }; p' = p + 1; };
-            IotTok(ok: hx.ok, is_null: 0, val: if neg { 0.0 - hx.acc } else { hx.acc })
+            local hx = loop st {
+                initial p = p0 + 2; initial ok = 1; initial acc = 0; initial digs = 0;
+                while st < e - (p0 + 2) && p < e && digs <= 16;
+                local d = iot_hex_val(iot_gi(bs, p, 0));
+                ok' = if ok != 0 && d >= 0 { 1 } else { 0 };
+                acc' = if d >= 0 { acc * 16 + d } else { acc }; digs' = digs + 1; p' = p + 1;
+            };
+            local hv = iot_dec_to_f64(hx.acc, 0, 20);
+            IotTok(ok: if hx.ok != 0 && hx.digs > 0 && hx.digs <= 16 && iot_is_finite(hv) { 1 } else { 0 }, is_null: 0, val: if neg { 0.0 - hv } else { hv })
         } else {
             local lp = loop st {
-                initial p = p0; initial ok = if p0 < e { 1 } else { 0 }; initial dot = false; initial ia = 0.0; initial fa = 0.0; initial fs = 0.1; initial digs = 0;
+                initial p = p0; initial ok = if p0 < e { 1 } else { 0 }; initial dot = false;
+                initial mant = 0; initial digs = 0; initial sig_d = 0; initial frac_d = 0;
                 initial in_e = false; initial esgn = 1; initial es_seen = false; initial eval_n = 0; initial edigs = 0;
-                while st < e - p0 && p < e;
+                while st < e - p0 && p < e && ok != 0;
                 local b = iot_gi(bs, p, 0);
                 if !in_e {
-                    local is_d = b >= 48 && b <= 57; local is_p = b == 46 && !dot; local is_e = (b == 101 || b == 69) && digs > 0; local d = if is_d { iot_int_to_f64(b - 48) } else { 0.0 };
-                    ia' = if is_d && !dot { ia * 10.0 + d } else { ia }; fa' = if is_d && dot { fa + d * fs } else { fa }; fs' = if is_d && dot { fs * 0.1 } else { fs };
-                    dot' = dot || is_p; digs' = if is_d { digs + 1 } else { digs }; in_e' = is_e; esgn' = esgn; es_seen' = es_seen; eval_n' = eval_n; edigs' = edigs;
-                    ok' = if ok != 0 && (is_d || is_p || is_e) { 1 } else { 0 }; p' = p + 1;
+                    local is_d = b >= 48 && b <= 57; local is_p = b == 46 && !dot; local is_e = (b == 101 || b == 69) && digs > 0;
+                    local d = if is_d { b - 48 } else { 0 };
+                    local nz_seen = sig_d > 0 || (is_d && d != 0);
+                    local ndigs = if is_d { digs + 1 } else { digs };
+                    mant' = if is_d && nz_seen { mant * 10 + d } else { mant };
+                    sig_d' = if is_d && nz_seen { sig_d + 1 } else { sig_d };
+                    frac_d' = if is_d && dot { frac_d + 1 } else { frac_d };
+                    dot' = dot || is_p; digs' = ndigs; in_e' = is_e; esgn' = esgn; es_seen' = es_seen; eval_n' = eval_n; edigs' = edigs;
+                    ok' = if ok != 0 && ndigs <= 800 && (is_d || is_p || is_e) { 1 } else { 0 }; p' = p + 1;
                 } else {
                     local is_d = b >= 48 && b <= 57; local is_s = (b == 43 || b == 45) && !es_seen && edigs == 0;
-                    ia' = ia; fa' = fa; fs' = fs; dot' = dot; digs' = digs; in_e' = true; esgn' = if is_s && b == 45 { -1 } else { esgn }; es_seen' = es_seen || is_s;
-                    eval_n' = if is_d && eval_n < 10000 { eval_n * 10 + (b - 48) } else { eval_n }; edigs' = if is_d { edigs + 1 } else { edigs };
+                    mant' = mant; sig_d' = sig_d; frac_d' = frac_d; dot' = dot; digs' = digs; in_e' = true;
+                    esgn' = if is_s && b == 45 { -1 } else { esgn }; es_seen' = es_seen || is_s;
+                    eval_n' = if is_d && eval_n < 100000 { eval_n * 10 + (b - 48) } else { eval_n }; edigs' = if is_d { edigs + 1 } else { edigs };
                     ok' = if ok != 0 && (is_d || is_s) { 1 } else { 0 }; p' = p + 1;
                 };
             };
-            local se = lp.esgn * lp.eval_n; local base = lp.ia + lp.fa;
-            local scaled = if !lp.in_e || se == 0 { base } else if se > 308 || se < -324 { 0.0 } else if se < -308 { (base * iot_pow10(-308)) * iot_pow10(se + 308) } else { base * iot_pow10(se) };
-            IotTok(ok: if lp.ok != 0 && lp.digs > 0 && (!lp.in_e || (lp.edigs > 0 && se <= 308)) && iot_is_finite(scaled) { 1 } else { 0 }, is_null: 0, val: if neg { 0.0 - scaled } else { scaled })
+            local exp10 = (if lp.in_e { lp.esgn * lp.eval_n } else { 0 }) - lp.frac_d;
+            local scaled = if lp.ok != 0 && lp.digs > 0 && (!lp.in_e || lp.edigs > 0) { iot_dec_to_f64(lp.mant, exp10, lp.sig_d) } else { 1.0 / 0.0 };
+            IotTok(ok: if lp.ok != 0 && lp.digs > 0 && (!lp.in_e || lp.edigs > 0) && iot_is_finite(scaled) { 1 } else { 0 }, is_null: 0, val: if neg { 0.0 - scaled } else { scaled })
         }
     }
 }

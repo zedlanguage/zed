@@ -156,7 +156,7 @@ local ct_push_field(out: [int], data: [int], off: int, len: int, mode: int, sep:
 csvt_encode_table(
     tbl: CsvtTable, mode: int, sep: int, crlf: bool,
 ) -> [int] | #tsvForbiddenChar | #invalidConfig {
-    if mode < 0 || mode > 2 || sep == 10 || sep == 13 || (mode == 2 && sep == 34) {
+    if mode < 0 || mode > 2 || sep == 10 || sep == 13 || (mode < 2 && sep != 9) || (mode == 2 && sep == 34) {
         #invalidConfig
     } else {
         local enc = loop r {
@@ -308,8 +308,8 @@ local ct_decode_quoted(buf: [int], sep: int) -> CsvtTable | #malformedCsv {
 }
 
 csvt_decode_table(buf: [int], mode: int, sep: int) -> CsvtTable | #tsvInvalidEscape | #malformedCsv | #invalidConfig {
-    if mode == 0 { ct_decode_linear(buf, false) }
-    else if mode == 1 { ct_decode_linear(buf, true) }
+    if mode == 0 && sep == 9 { ct_decode_linear(buf, false) }
+    else if mode == 1 && sep == 9 { ct_decode_linear(buf, true) }
     else if mode == 2 && sep != 34 && sep != 10 && sep != 13 { ct_decode_quoted(buf, sep) }
     else { #invalidConfig }
 }

@@ -13,7 +13,6 @@ struct FrDescribe { status: int, count: int, mean: f64, std: f64, min_v: f64, q2
 local fr_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 local fr_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
 local fr_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
-local fr_sf(v: Vec(f64), i: int, x: f64) -> Vec(f64) = v.set(i, x) else #outOfBounds -> v;
 local fr_abs_f(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
 local fr_fill_i(n: int, v: int) -> Vec(int) =
     loop i { initial out: Vec(int) = []; while i < n; out' = out.push(v); }.out;
@@ -273,25 +272,24 @@ fr_sort_values_2k(
         loop pass {
             initial cur = init_idx;
             initial width = 1;
-            while pass < 30 && width < n;
+            while width < n;
             local merged = loop blk {
-                initial dst = cur;
+                initial dst: Vec(int) = [];
                 initial lo = 0;
                 while blk < n && lo < n;
                 local mid = if lo + width < n { lo + width } else { n };
                 local hi = if lo + width * 2 < n { lo + width * 2 } else { n };
                 local run = loop step {
-                    initial out = dst; initial li = lo; initial ri = mid; initial di = lo;
+                    initial out = dst; initial li = lo; initial ri = mid;
                     while step < hi - lo;
                     local ia = fr_gi(cur, li, 0);
                     local ib = fr_gi(cur, ri, 0);
                     local c1 = if li < mid && ri < hi { fr_cmp_key(fr_gi(k1, ia, 0), fr_gi(v1, ia, 0), fr_gi(k1, ib, 0), fr_gi(v1, ib, 0), asc1, na_first) } else { 0 };
                     local c2 = if li < mid && ri < hi && c1 == 0 { fr_cmp_key(fr_gi(k2, ia, 0), fr_gi(v2, ia, 0), fr_gi(k2, ib, 0), fr_gi(v2, ib, 0), asc2, na_first) } else { c1 };
                     local take_l = ri >= hi || (li < mid && c2 <= 0);
-                    out' = fr_si(out, di, if take_l { ia } else { ib });
+                    out' = out.push(if take_l { ia } else { ib });
                     li' = if take_l { li + 1 } else { li };
                     ri' = if take_l { ri } else { ri + 1 };
-                    di' = di + 1;
                 };
                 dst' = run.out;
                 lo' = lo + width * 2;
@@ -422,18 +420,18 @@ fr_describe_f(fv: Vec(f64), valid: Vec(int)) -> FrDescribe {
         local sd = if n > 1 { fr_sqrt_f64((ss.sum + ss.comp) / fr_int_to_f64(n - 1)) } else { 0.0 };
         local srt = loop pass {
             initial cur = clean; initial width = 1;
-            while pass < 30 && width < n;
+            while width < n;
             local m = loop blk {
-                initial dst = cur; initial lo = 0;
+                initial dst: Vec(f64) = []; initial lo = 0;
                 while blk < n && lo < n;
                 local mid = if lo + width < n { lo + width } else { n };
                 local hi = if lo + width * 2 < n { lo + width * 2 } else { n };
                 local run = loop step {
-                    initial out = dst; initial li = lo; initial ri = mid; initial di = lo;
+                    initial out = dst; initial li = lo; initial ri = mid;
                     while step < hi - lo;
                     local tl = ri >= hi || (li < mid && fr_gf(cur, li, 0.0) <= fr_gf(cur, ri, 0.0));
-                    out' = fr_sf(out, di, if tl { fr_gf(cur, li, 0.0) } else { fr_gf(cur, ri, 0.0) });
-                    li' = if tl { li + 1 } else { li }; ri' = if tl { ri } else { ri + 1 }; di' = di + 1;
+                    out' = out.push(if tl { fr_gf(cur, li, 0.0) } else { fr_gf(cur, ri, 0.0) });
+                    li' = if tl { li + 1 } else { li }; ri' = if tl { ri } else { ri + 1 };
                 };
                 dst' = run.out; lo' = lo + width * 2;
             };

@@ -1,0 +1,213 @@
+// Shared Low-ZIR validation and strictly iterative O(N) linear-scan register
+// allocation with spill-slot reuse for `native_x64.zed` and `native_arm64.zed`
+// (`design/04-04 §7.5`, `design/05-04 §§3, 6.4`).
+
+struct LzAlloc {
+    vreg_pool: Vec(int),
+    vreg_spill: Vec(int),
+    reg_used: Vec(int),
+    spill_slots: int,
+    max_live: int,
+}
+
+struct LzFreeStack {
+    slots: Vec(int),
+    top: int,
+}
+
+local lz_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
+local lz_set(v: Vec(int), idx: int, val: int) -> Vec(int) =
+    v.set(idx, val) else #outOfBounds -> [];
+local lz_fill(n: int, val: int) -> Vec(int) =
+    loop i {
+        while i < n;
+        initial out: Vec(int) = [];
+        out' = out.push(val);
+    }.out;
+
+lz_op_is_valid(op: int) -> bool = op >= 0 && op <= 15;
+lz_op_produces_val(op: int) -> bool = op != 10 && op != 15;
+
+// Pass 1: exact live-interval end position per SSA value (`O(N)`).
+local lz_compute_ends(
+    ops: Vec(int),
+    a0: Vec(int),
+    a1: Vec(int),
+    imm: Vec(int),
+) -> Vec(int) {
+    local n = ops.len;
+    loop i {
+        while i < n;
+        initial e = lz_fill(n, 0);
+        local op = lz_get(ops, i, 0);
+        local e0 = lz_set(e, i, i);
+        local u0 = lz_get(a0, i, -1);
+        local u1 = lz_get(a1, i, -1);
+        local u2 = if op == 7 { lz_get(imm, i, -1) } else { -1 };
+        local e1 = if u0 >= 0 && u0 < i { lz_set(e0, u0, i) } else { e0 };
+        local e2 = if u1 >= 0 && u1 < i { lz_set(e1, u1, i) } else { e1 };
+        e' = if u2 >= 0 && u2 < i { lz_set(e2, u2, i) } else { e2 };
+    }.e
+}
+
+// Reclaims every spill slot whose live interval ended at `pos` (`O(1)` amortized).
+local lz_reclaim_bucket(
+    bucket_head: Vec(int),
+    slot_next: Vec(int),
+    free_slots: Vec(int),
+    free_top: int,
+    pos: int,
+) -> LzFreeStack {
+    if pos < 0 {
+        LzFreeStack(slots: free_slots, top: free_top)
+    } else {
+        local st = loop {
+            initial cur = lz_get(bucket_head, pos, -1);
+            initial fs = free_slots;
+            initial ft = free_top;
+            while cur >= 0;
+            fs' = if ft < fs.len { lz_set(fs, ft, cur) } else { fs.push(cur) };
+            ft' = ft + 1;
+            cur' = lz_get(slot_next, cur, -1);
+        };
+        LzFreeStack(slots: st.fs, top: st.ft)
+    }
+}
+
+// Pass 2: strictly O(N) linear-scan register allocator over `k` callee-saved
+// pool slots with O(1)-amortized spill-slot reuse via expiry buckets.
+lz_linear_scan(
+    ops: Vec(int),
+    a0: Vec(int),
+    a1: Vec(int),
+    imm: Vec(int),
+    k: int,
+) -> LzAlloc {
+    local n = ops.len;
+    local ends = lz_compute_ends(ops, a0, a1, imm);
+    local st = loop i {
+        while i < n;
+        initial vreg_pool: Vec(int) = [];
+        initial vreg_spill: Vec(int) = [];
+        initial reg_end = lz_fill(k, -1);
+        initial reg_used = lz_fill(k, 0);
+        initial free_slots: Vec(int) = [];
+        initial free_top = 0;
+        initial bucket_head = lz_fill(n, -1);
+        initial slot_next: Vec(int) = [];
+        initial spills = 0;
+        initial max_live = 0;
+        local rel = lz_reclaim_bucket(bucket_head, slot_next, free_slots, free_top, i - 1);
+        local op = lz_get(ops, i, 0);
+        local my_end = lz_get(ends, i, i);
+        local scan = loop r {
+            while r < k;
+            initial free_slot = -1;
+            initial live = 0;
+            local is_live = lz_get(reg_end, r, -1) >= i;
+            live' = live + (if is_live { 1 } else { 0 });
+            free_slot' = if free_slot < 0 && !is_live { r } else { free_slot };
+        };
+        local cur_live = scan.live + (if lz_op_produces_val(op) { 1 } else { 0 });
+        max_live' = if cur_live > max_live { cur_live } else { max_live };
+        if !lz_op_produces_val(op) {
+            vreg_pool' = vreg_pool.push(-1); vreg_spill' = vreg_spill.push(-1);
+            reg_end' = reg_end; reg_used' = reg_used;
+            free_slots' = rel.slots; free_top' = rel.top;
+            bucket_head' = bucket_head; slot_next' = slot_next; spills' = spills;
+        } else if scan.free_slot >= 0 {
+            local s = scan.free_slot;
+            vreg_pool' = vreg_pool.push(s); vreg_spill' = vreg_spill.push(-1);
+            reg_end' = lz_set(reg_end, s, my_end); reg_used' = lz_set(reg_used, s, 1);
+            free_slots' = rel.slots; free_top' = rel.top;
+            bucket_head' = bucket_head; slot_next' = slot_next; spills' = spills;
+        } else {
+            local head = lz_get(bucket_head, my_end, -1);
+            local reuse = rel.top > 0;
+            local slot = if reuse { lz_get(rel.slots, rel.top - 1, 0) } else { spills };
+            vreg_pool' = vreg_pool.push(-1); vreg_spill' = vreg_spill.push(slot);
+            reg_end' = reg_end; reg_used' = reg_used;
+            free_slots' = rel.slots; free_top' = if reuse { rel.top - 1 } else { 0 };
+            bucket_head' = lz_set(bucket_head, my_end, slot);
+            slot_next' = if reuse { lz_set(slot_next, slot, head) } else { slot_next.push(head) };
+            spills' = if reuse { spills } else { spills + 1 };
+        };
+    };
+    LzAlloc(
+        vreg_pool: st.vreg_pool, vreg_spill: st.vreg_spill,
+        reg_used: st.reg_used, spill_slots: st.spills, max_live: st.max_live,
+    )
+}
+
+// Fail-closed straight-line Low-ZIR validator enforcing:
+// - SSA bounds, parameter ordering, 64-bit const bounds, valid opcodes;
+// - Unconditional rejection of `BranchIf` (`op == 15`) under straight-line linear scan;
+// - Exact per-secret wipe accounting before `Ret`, zero ops after `Ret`, and zero
+//   secret arguments to external `Call` (`op == 9`) under `@cryptosafe`.
+lz_validate_ir(
+    ops: Vec(int),
+    a0: Vec(int),
+    a1: Vec(int),
+    imm: Vec(int),
+    is_secret: Vec(int),
+    cryptosafe: bool,
+) -> int {
+    local n = ops.len;
+    if n < 1 || a0.len != n || a1.len != n || imm.len != n || is_secret.len != n {
+        -1
+    } else {
+        local chk = loop i {
+            while i < n;
+            initial ok = 1;
+            initial seen_non_param = 0;
+            initial has_ret = 0;
+            initial after_term = 0;
+            initial pending = 0;
+            initial taint: Vec(int) = [];
+            initial wiped: Vec(int) = [];
+            local op = lz_get(ops, i, -1);
+            local u0 = lz_get(a0, i, -1);
+            local u1 = lz_get(a1, i, -1);
+            local u2 = lz_get(imm, i, 0);
+            local sec = lz_get(is_secret, i, 0);
+            local need_u0 = op >= 2 && op <= 14;
+            local need_u1 = (op >= 2 && op <= 7) || (op >= 11 && op <= 13);
+            local u0_in = u0 >= 0 && u0 < i;
+            local u1_in = u1 >= 0 && u1 < i;
+            local u2_in = u2 >= 0 && u2 < i;
+            local u0_t = if need_u0 && u0_in { lz_get(taint, u0, 0) } else { 0 };
+            local u1_t = if need_u1 && u1_in { lz_get(taint, u1, 0) } else { 0 };
+            local u2_t = if op == 7 && u2_in { lz_get(taint, u2, 0) } else { 0 };
+            local any_sec = sec != 0 || u0_t != 0 || u1_t != 0 || u2_t != 0;
+            local eff_sec = if op == 8 { 0 } else if any_sec { 1 } else { 0 };
+            local tw = if u0_in { lz_get(taint, u0, 0) } else { 0 };
+            local u0_unwiped = u0_in && tw != 0 && lz_get(wiped, u0, 0) == 0;
+            local wipe_new = op == 8 && u0_unwiped;
+            local ret_excl = if op == 10 && u0_unwiped { 1 } else { 0 };
+            local bad_op = !lz_op_is_valid(op) || op == 15;
+            local bad_const = op == 0 && (u2 < -9223372036854775807 - 1 || u2 > 9223372036854775807);
+            local bad_param = op == 1 && (u2 < 0 || u2 > 15 || seen_non_param != 0);
+            local bad_call = op == 9 && u2 < 0;
+            local bad_crypto_div = cryptosafe && op == 5;
+            local bad_crypto_call = cryptosafe && op == 9 && u0_t != 0;
+            local bad_dummy_wipe = cryptosafe && op == 8 && tw == 0;
+            local bad_unwiped = cryptosafe && op == 10 && pending - ret_excl != 0;
+            local bad_u0 = need_u0 && (!u0_in || !lz_op_produces_val(lz_get(ops, u0, 10)));
+            local bad_u1 = need_u1 && (!u1_in || !lz_op_produces_val(lz_get(ops, u1, 10)));
+            local bad_u2 = op == 7 && (!u2_in || !lz_op_produces_val(lz_get(ops, u2, 10)));
+            ok' = if ok == 0 || bad_op || bad_const || bad_param || bad_call
+                || bad_crypto_div || bad_crypto_call || bad_dummy_wipe || bad_unwiped
+                || after_term != 0 || bad_u0 || bad_u1 || bad_u2
+            { 0 } else { 1 };
+            seen_non_param' = if op != 1 { 1 } else { seen_non_param };
+            has_ret' = if op == 10 { 1 } else { has_ret };
+            after_term' = if op == 10 { 1 } else { after_term };
+            pending' = pending
+                + (if eff_sec != 0 && lz_op_produces_val(op) { 1 } else { 0 })
+                - (if wipe_new { 1 } else { 0 });
+            taint' = taint.push(eff_sec);
+            wiped' = (if wipe_new { lz_set(wiped, u0, 1) } else { wiped }).push(0);
+        };
+        if chk.ok == 0 || chk.has_ret == 0 { -1 } else { 0 }
+    }
+}

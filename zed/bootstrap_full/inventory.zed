@@ -315,11 +315,11 @@ inv_bench_audit_entries(entries: [InvModuleEntry]) -> int = {
     } else { -1 }
 };
 
-local inv_insert_slot(keys: [int], vals: [int], mask: int, key: int, val: int) -> ([int], [int]) = {
+local inv_insert_slot(keys: [int], vals: [int], mask: int, key: int, val: int) -> ([int], [int], bool) = {
     local start = bitAnd(key, mask);
     local st = loop {
         initial slot = start; initial steps = 0; initial ks = keys; initial vs = vals; initial done = false;
-        while !done && steps < 32;
+        while !done && steps <= mask;
         local cur = inv_get_int(ks, slot, 0);
         local place = cur == 0 || cur == key;
         ks' = if place { ks.set(slot, key) else #outOfBounds -> ks } else { ks };
@@ -328,29 +328,49 @@ local inv_insert_slot(keys: [int], vals: [int], mask: int, key: int, val: int) -
         steps' = steps + 1;
         done' = place;
     };
-    (st.ks, st.vs)
+    (st.ks, st.vs, !st.done)
 };
 
 inv_hash_table_build(cap_pow2: int, count: int) -> ([int], [int], int) = {
     local cap = inv_next_pow2(cap_pow2);
     local mask = cap - 1;
     local st = loop {
-        initial i = 0; initial ks = inv_fill_ints(cap, 0); initial vs = inv_fill_ints(cap, -1);
-        while i < count;
+        initial i = 0; initial ks = inv_fill_ints(cap, 0); initial vs = inv_fill_ints(cap, -1); initial full = false;
+        while i < count && !full;
         local k = inv_mix(8191, i + 1) + 1;
         local ins = inv_insert_slot(ks, vs, mask, k, (i mod 4) + 1);
-        ks' = ins[0]; vs' = ins[1]; i' = i + 1;
+        ks' = ins[0]; vs' = ins[1]; full' = ins[2]; i' = i + 1;
     };
-    (st.ks, st.vs, mask)
+    (st.ks, st.vs, if st.full { -1 } else { mask })
 };
 
-local inv_probe_o1_step(keys: [int], vals: [int], mask: int, target: int, slot: int, steps: int) -> int =
-    if steps >= 32 { -1 }
+inv_hash_table_build_raw(cap_pow2: int, raw_keys: [int]) -> ([int], [int], int) = {
+    local cap = inv_next_pow2(cap_pow2);
+    local mask = cap - 1;
+    local st = loop {
+        initial i = 0; initial ks = inv_fill_ints(cap, 0); initial vs = inv_fill_ints(cap, -1); initial full = false;
+        while i < raw_keys.len && !full;
+        local k = inv_get_int(raw_keys, i, 0);
+        local ins = if k == 0 { (ks, vs, true) } else { inv_insert_slot(ks, vs, mask, k, i + 1) };
+        ks' = ins[0]; vs' = ins[1]; full' = ins[2]; i' = i + 1;
+    };
+    (st.ks, st.vs, if st.full { -1 } else { mask })
+};
+
+local inv_probe_o1_step(keys: [int], vals: [int], mask: int, target: int, slot: int, rem: int) -> int =
+    if rem <= 0 { -1 }
     else {
         local k = inv_get_int(keys, slot, 0);
         if k == 0 { -1 }
         else if k == target { inv_get_int(vals, slot, -1) }
-        else { inv_probe_o1_step(keys, vals, mask, target, bitAnd(slot + 1, mask), steps + 1) }
+        else { inv_probe_o1_step(keys, vals, mask, target, bitAnd(slot + 1, mask), rem - 1) }
+    };
+
+inv_hash_table_lookup_raw(keys: [int], vals: [int], mask: int, raw_key: int) -> int =
+    if mask < 1 || bitAnd(mask + 1, mask) != 0 || keys.len != mask + 1 || vals.len != mask + 1 || raw_key == 0 {
+        -2
+    } else {
+        inv_probe_o1_step(keys, vals, mask, raw_key, bitAnd(raw_key, mask), mask + 1)
     };
 
 inv_hash_table_lookup_o1(keys: [int], vals: [int], mask: int, module_id: int) -> int =
@@ -358,7 +378,7 @@ inv_hash_table_lookup_o1(keys: [int], vals: [int], mask: int, module_id: int) ->
         -2
     } else {
         local k = inv_mix(8191, module_id) + 1;
-        inv_probe_o1_step(keys, vals, mask, k, bitAnd(k, mask), 0)
+        inv_probe_o1_step(keys, vals, mask, k, bitAnd(k, mask), mask + 1)
     };
 
 local inv_o1_batch_step(keys: [int], vals: [int], mask: int, count: int, rem: int, acc: int) -> int =

@@ -1,42 +1,33 @@
 // Pure-Zed text & configuration codecs: NDJSON, safe YAML 1.2 Core Schema
-// (with strict anti-billion-laughs alias-bomb caps), TOML 1.0, and INI
-// (`R9-02c/data-formats`).
+// (with exact O(1) chained anchor table & anti-billion-laughs caps), and INI
+// (`R9-02c/data-formats`; TOML 1.0 lives in `formats/toml.zed`).
 
 struct TcfgStats { records: int = 0, entries: int = 0, sections: int = 0, alias_expansions: int = 0, checksum: int = 0 }
 struct TcJsonStep { p: int = 0, mode: int = 0, stack: [int] = [], sp: int = 0, toks: int = 0, done: bool = false, err: int = 0 }
-struct TcYamlScanStep { q: int = 0, def_h: int = -1, lw: int = 1, la: int = 0, lerr: int = 0 }
+struct TcYamlScanStep { q: int = 0, def_s: int = -1, def_e: int = -1, lw: int = 1, la: int = 0, lerr: int = 0 }
 
 struct TcYamlStep {
     p: int = 0, docs: int = 1, nodes: int = 0, aliases: int = 0,
-    a_hashes: [int] = [], a_weights: [int] = [],
+    a_offs: [int] = [], a_lens: [int] = [], a_next: [int] = [], a_bkt: [int] = [], a_weights: [int] = [],
     act_idx: [int] = [], act_ind: [int] = [], act_map: [int] = [],
     hash: int = 0, err: int = 0,
-}
-
-struct TcTomlStep {
-    p: int = 0, secs: int = 0, entries: int = 0, cur_sec_h: int = 0,
-    seen: [int] = [], seen_tbls: [int] = [], hash: int = 0, err: int = 0,
 }
 
 local tc_empty() -> [int] = [];
 local tc_empty_stats() -> TcfgStats = { records: 0, entries: 0, sections: 0, alias_expansions: 0, checksum: 0 };
 local tc_sentinel_stats(r: int) -> TcfgStats = { records: r, entries: 0, sections: 0, alias_expansions: 0, checksum: 0 };
-
 local tc_jstep(p: int, mode: int, stack: [int], sp: int, toks: int, done: bool, err: int) -> TcJsonStep =
     { p: p, mode: mode, stack: stack, sp: sp, toks: toks, done: done, err: err };
-local tc_ysstep(q: int, def_h: int, lw: int, la: int, lerr: int) -> TcYamlScanStep =
-    { q: q, def_h: def_h, lw: lw, la: la, lerr: lerr };
+local tc_ysstep(q: int, def_s: int, def_e: int, lw: int, la: int, lerr: int) -> TcYamlScanStep =
+    { q: q, def_s: def_s, def_e: def_e, lw: lw, la: la, lerr: lerr };
 local tc_ystep(
-    p: int, docs: int, nodes: int, aliases: int, a_hashes: [int], a_weights: [int],
+    p: int, docs: int, nodes: int, aliases: int,
+    a_offs: [int], a_lens: [int], a_next: [int], a_bkt: [int], a_weights: [int],
     act_idx: [int], act_ind: [int], act_map: [int], hash: int, err: int,
 ) -> TcYamlStep = {
-    p: p, docs: docs, nodes: nodes, aliases: aliases, a_hashes: a_hashes, a_weights: a_weights,
+    p: p, docs: docs, nodes: nodes, aliases: aliases,
+    a_offs: a_offs, a_lens: a_lens, a_next: a_next, a_bkt: a_bkt, a_weights: a_weights,
     act_idx: act_idx, act_ind: act_ind, act_map: act_map, hash: hash, err: err,
-};
-local tc_tstep(
-    p: int, secs: int, entries: int, cur_sec_h: int, seen: [int], seen_tbls: [int], hash: int, err: int,
-) -> TcTomlStep = {
-    p: p, secs: secs, entries: entries, cur_sec_h: cur_sec_h, seen: seen, seen_tbls: seen_tbls, hash: hash, err: err,
 };
 local tc_b(buf: [int], i: int) -> int =
     if i < 0 || i >= buf.len() { -1 } else { bitAnd(buf[i] else #outOfBounds -> 0, 0xFF) };
@@ -47,6 +38,7 @@ local tc_is_digit(b: int) -> bool = b >= 48 && b <= 57;
 local tc_is_hex(b: int) -> bool = tc_is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102);
 local tc_is_ident(b: int) -> bool =
     (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || tc_is_digit(b) || b == 95 || b == 45 || b == 46;
+
 local tc_mix(h: int, x: int) -> int {
     local r = (h * 1315423911 + x * 2654435761 + 17) mod 2147483647;
     if r < 0 { r + 2147483647 } else { r }
@@ -57,6 +49,11 @@ local tc_hash_slice(buf: [int], s: int, e: int) -> int {
 local tc_match_lit(buf: [int], p: int, e: int, lit: [int]) -> bool {
     if p + lit.len() > e { false } else {
         local lp = loop i { initial ok = true; while i < lit.len() && ok; ok' = tc_b(buf, p + i) == tc_get(lit, i, -1); }; lp.ok
+    }
+}
+local tc_slice_eq(buf: [int], o1: int, l1: int, o2: int, l2: int) -> bool {
+    if l1 != l2 { false } else {
+        local lp = loop i { initial ok = true; while i < l1 && ok; ok' = tc_b(buf, o1 + i) == tc_b(buf, o2 + i); }; lp.ok
     }
 }
 local tc_skip_hws(buf: [int], s: int, e: int) -> int {
@@ -73,21 +70,49 @@ local tc_find_eol(buf: [int], s: int, n: int) -> int {
 }
 local tc_next_line(buf: [int], eol: int, n: int) -> int =
     if eol >= n { n } else if tc_b(buf, eol) == 13 && eol + 1 < n && tc_b(buf, eol + 1) == 10 { eol + 2 } else { eol + 1 };
+local tc_bom_off(buf: [int]) -> int =
+    if buf.len() >= 3 && tc_b(buf, 0) == 0xEF && tc_b(buf, 1) == 0xBB && tc_b(buf, 2) == 0xBF { 3 } else { 0 };
+
+// RFC 3629 §4 UTF-8 validator: returns code point byte length (1..4) or -1.
+local tc_utf8_step(buf: [int], p: int, e: int) -> int {
+    local b0 = tc_b(buf, p);
+    if b0 < 0 || b0 > 0xF4 || b0 == 0xC0 || b0 == 0xC1 || (b0 >= 0x80 && b0 < 0xC2) { -1 }
+    else if b0 < 0x80 { 1 }
+    else if b0 < 0xE0 { if p + 1 < e && bitAnd(tc_b(buf, p + 1), 0xC0) == 0x80 { 2 } else { -1 } }
+    else if b0 < 0xF0 {
+        local b1 = tc_b(buf, p + 1);
+        if p + 2 < e && bitAnd(b1, 0xC0) == 0x80 && bitAnd(tc_b(buf, p + 2), 0xC0) == 0x80 && !(b0 == 0xE0 && b1 < 0xA0) && !(b0 == 0xED && b1 >= 0xA0) { 3 } else { -1 }
+    } else {
+        local b1 = tc_b(buf, p + 1);
+        if p + 3 < e && bitAnd(b1, 0xC0) == 0x80 && bitAnd(tc_b(buf, p + 2), 0xC0) == 0x80 && bitAnd(tc_b(buf, p + 3), 0xC0) == 0x80 && !(b0 == 0xF0 && b1 < 0x90) && !(b0 == 0xF4 && b1 >= 0x90) { 4 } else { -1 }
+    }
+}
+
+local tc_valid_utf8_span(buf: [int], s: int, e: int) -> bool {
+    local lp = loop {
+        initial p = s; initial ok = true;
+        while p < e && ok;
+        local b = tc_b(buf, p);
+        local u8 = if b >= 128 { tc_utf8_step(buf, p, e) } else { 1 };
+        ok' = u8 > 0;
+        p' = if u8 > 0 { p + u8 } else { p };
+    };
+    lp.ok
+}
 
 local tc_scan_qstr(buf: [int], start: int, end_pos: int, q: int) -> int {
     local st = loop {
-        initial p = start + 1; initial closed = false;
-        while p < end_pos && !closed;
+        initial p = start + 1; initial closed = false; initial bad = false;
+        while p < end_pos && !closed && !bad;
         local b = tc_b(buf, p);
         local esc = q == 34 && b == 92 && p + 1 < end_pos;
-        closed' = b == q;
-        p' = if esc { p + 2 } else { p + 1 };
+        local u8 = if !esc && b != q && b >= 128 { tc_utf8_step(buf, p, end_pos) } else { 1 };
+        bad' = u8 < 0;
+        closed' = !bad && b == q;
+        p' = if u8 < 0 { p } else if esc { p + 2 } else if b == q { p + 1 } else { p + u8 };
     };
-    if st.closed { st.p } else { -1 }
+    if st.closed && !st.bad { st.p } else { -1 }
 }
-
-local tc_bom_off(buf: [int]) -> int =
-    if buf.len() >= 3 && tc_b(buf, 0) == 0xEF && tc_b(buf, 1) == 0xBB && tc_b(buf, 2) == 0xBF { 3 } else { 0 };
 
 // --- 1. NDJSON (Strict Stack-Based RFC 8259 JSON Line Validator) ---
 
@@ -105,9 +130,10 @@ local tc_json_str(buf: [int], start: int, e: int) -> int {
             local simple = e1 == 34 || e1 == 92 || e1 == 47 || e1 == 98 || e1 == 102 || e1 == 110 || e1 == 114 || e1 == 116;
             local is_u = is_esc && e1 == 117;
             local u_ok = !is_u || (p + 5 < e && tc_is_hex(tc_b(buf, p + 2)) && tc_is_hex(tc_b(buf, p + 3)) && tc_is_hex(tc_b(buf, p + 4)) && tc_is_hex(tc_b(buf, p + 5)));
-            err' = eof || b < 32 || (is_esc && ((!simple && !is_u) || !u_ok));
+            local u8 = if !eof && !is_end && !is_esc && b >= 128 { tc_utf8_step(buf, p, e) } else { 1 };
+            err' = eof || b < 32 || u8 < 0 || (is_esc && ((!simple && !is_u) || !u_ok));
             done' = is_end;
-            p' = if is_end { p + 1 } else if is_u { p + 6 } else if is_esc { p + 2 } else { p + 1 };
+            p' = if is_end { p + 1 } else if is_u { p + 6 } else if is_esc { p + 2 } else { p + u8 };
         };
         if lp.err || !lp.done { -1 } else { lp.p }
     }
@@ -118,30 +144,24 @@ local tc_json_num(buf: [int], start: int, e: int) -> int {
     if p0 >= e || !tc_is_digit(tc_b(buf, p0)) { -1 }
     else {
         local p1 = if tc_b(buf, p0) == 48 { p0 + 1 } else {
-            local l1 = loop { initial q = p0 + 1; while q < e && tc_is_digit(tc_b(buf, q)); q' = q + 1; };
-            l1.q
+            local l1 = loop { initial q = p0 + 1; while q < e && tc_is_digit(tc_b(buf, q)); q' = q + 1; }; l1.q
         };
         local p2 = if p1 < e && tc_b(buf, p1) == 46 {
-            if p1 + 1 >= e || !tc_is_digit(tc_b(buf, p1 + 1)) { -1 }
-            else {
-                local l2 = loop { initial q = p1 + 2; while q < e && tc_is_digit(tc_b(buf, q)); q' = q + 1; };
-                l2.q
+            if p1 + 1 >= e || !tc_is_digit(tc_b(buf, p1 + 1)) { -1 } else {
+                local l2 = loop { initial q = p1 + 2; while q < e && tc_is_digit(tc_b(buf, q)); q' = q + 1; }; l2.q
             }
         } else { p1 };
         if p2 < 0 { -1 }
         else if p2 < e && (tc_b(buf, p2) == 101 || tc_b(buf, p2) == 69) {
             local ep = if p2 + 1 < e && (tc_b(buf, p2 + 1) == 43 || tc_b(buf, p2 + 1) == 45) { p2 + 2 } else { p2 + 1 };
-            if ep >= e || !tc_is_digit(tc_b(buf, ep)) { -1 }
-            else {
-                local l3 = loop { initial q = ep + 1; while q < e && tc_is_digit(tc_b(buf, q)); q' = q + 1; };
-                l3.q
+            if ep >= e || !tc_is_digit(tc_b(buf, ep)) { -1 } else {
+                local l3 = loop { initial q = ep + 1; while q < e && tc_is_digit(tc_b(buf, q)); q' = q + 1; }; l3.q
             }
         } else { p2 }
     }
 }
 
 local tc_validate_json_line(buf: [int], s: int, e: int, max_depth: int) -> int {
-    // mode: 0=Val, 1=AfterVal, 2=ObjKeyOrEnd, 3=Colon, 4=ArrValOrEnd; stack: 1=Array, 2=Object
     local st = loop step {
         initial p = s; initial mode = 0; initial stack: [int] = []; initial sp = 0;
         initial toks = 0; initial done = false; initial err = 0;
@@ -150,8 +170,7 @@ local tc_validate_json_line(buf: [int], s: int, e: int, max_depth: int) -> int {
         local b = if q < e { tc_b(buf, q) } else { -1 };
         local ns = if mode == 1 {
             if sp == 0 {
-                if q < e { tc_jstep(q, mode, stack, sp, toks, false, -1) }
-                else { tc_jstep(q, mode, stack, sp, toks, true, 0) }
+                if q < e { tc_jstep(q, mode, stack, sp, toks, false, -1) } else { tc_jstep(q, mode, stack, sp, toks, true, 0) }
             } else {
                 local top = tc_get(stack, sp - 1, 0);
                 if b == 44 {
@@ -218,10 +237,38 @@ tcfg_parse_ndjson(buf: [int], max_depth: int) -> TcfgStats | #ndjsonSyntaxError 
     else { { records: lp.recs, entries: lp.entries, sections: 0, alias_expansions: 0, checksum: lp.hash } }
 }
 
-// --- 2. Safe YAML 1.2 Core Schema Subset (Anti-Alias-Bomb Protected) ---
+// --- 2. Safe YAML 1.2 Core Schema Subset (Exact O(1) Anchor Table & Anti-Alias-Bomb) ---
 
-local tc_find_anchor(hashes: [int], h: int) -> int {
-    local lp = loop i { initial found = -1; while i < hashes.len() && found < 0; found' = if tc_get(hashes, i, 0) == h { i } else { -1 }; }; lp.found
+local tc_init_bkts(cap: int) -> [int] = for _i in 0..<cap { -1 };
+
+local tc_find_anchor(buf: [int], offs: [int], lens: [int], next: [int], bkt: [int], s: int, e: int) -> int {
+    local cap = bkt.len();
+    if cap == 0 { -1 } else {
+        local slot = bitAnd(tc_hash_slice(buf, s, e), cap - 1);
+        local len = e - s;
+        local lp = loop {
+            initial cur = tc_get(bkt, slot, -1); initial found = -1;
+            while cur >= 0 && found < 0;
+            local eq = tc_slice_eq(buf, tc_get(offs, cur, 0), tc_get(lens, cur, 0), s, len);
+            found' = if eq { cur } else { -1 };
+            cur' = if eq { -1 } else { tc_get(next, cur, -1) };
+        };
+        lp.found
+    }
+}
+
+local tc_rehash_anchors(buf: [int], offs: [int], lens: [int], new_cap: int) -> ([int], [int]) {
+    local mask = new_cap - 1;
+    local lp = loop i {
+        initial bkt = tc_init_bkts(new_cap); initial nxt: [int] = [];
+        while i < offs.len();
+        local o = tc_get(offs, i, 0); local l = tc_get(lens, i, 0);
+        local slot = bitAnd(tc_hash_slice(buf, o, o + l), mask);
+        local head = tc_get(bkt, slot, -1);
+        bkt' = bkt.set(slot, i) else #outOfBounds -> bkt;
+        nxt' = nxt.push(head);
+    };
+    (lp.nxt, lp.bkt)
 }
 
 local tc_strip_hash_comment(buf: [int], s: int, e: int) -> int {
@@ -239,44 +286,52 @@ local tc_strip_hash_comment(buf: [int], s: int, e: int) -> int {
 }
 
 local tc_scan_yaml_line(
-    buf: [int], s: int, ce: int, a_hashes: [int], a_weights: [int],
+    buf: [int], s: int, ce: int,
+    a_offs: [int], a_lens: [int], a_next: [int], a_bkt: [int], a_weights: [int],
     aliases: int, nodes: int, max_alias: int, max_nodes: int,
 ) -> TcYamlScanStep {
     local scan = loop {
-        initial q = s; initial def_h = -1; initial lw = 1; initial la = 0; initial lerr = 0;
+        initial q = s; initial def_s = -1; initial def_e = -1; initial lw = 1; initial la = 0; initial fd = 0; initial lerr = 0;
         while q < ce && lerr == 0;
         local c = tc_b(buf, q);
         local ns = if c == 34 || c == 39 {
             local qe = tc_scan_qstr(buf, q, ce, c);
-            if qe < 0 { tc_ysstep(q, def_h, lw, la, 1) } else { tc_ysstep(qe, def_h, lw, la, 0) }
+            if qe < 0 { tc_ysstep(q, def_s, def_e, lw, la, 1) } else { tc_ysstep(qe, def_s, def_e, lw, la, 0) }
         } else if c == 38 {
             local ae = loop { initial r = q + 1; while r < ce && tc_is_ident(tc_b(buf, r)); r' = r + 1; };
-            if ae.r <= q + 1 { tc_ysstep(q, def_h, lw, la, 1) }
-            else { tc_ysstep(ae.r, tc_hash_slice(buf, q + 1, ae.r), lw, la, 0) }
+            if ae.r <= q + 1 { tc_ysstep(q, def_s, def_e, lw, la, 1) }
+            else { tc_ysstep(ae.r, q + 1, ae.r, lw, la, 0) }
         } else if c == 42 {
             local ae = loop { initial r = q + 1; while r < ce && tc_is_ident(tc_b(buf, r)); r' = r + 1; };
-            if ae.r <= q + 1 { tc_ysstep(q, def_h, lw, la, 1) }
+            if ae.r <= q + 1 { tc_ysstep(q, def_s, def_e, lw, la, 1) }
             else {
-                local ah = tc_hash_slice(buf, q + 1, ae.r);
-                local aidx = tc_find_anchor(a_hashes, ah);
-                if aidx < 0 { tc_ysstep(q, def_h, lw, la, 3) }
+                local aidx = tc_find_anchor(buf, a_offs, a_lens, a_next, a_bkt, q + 1, ae.r);
+                if aidx < 0 { tc_ysstep(q, def_s, def_e, lw, la, 3) }
                 else {
                     local nw = lw + tc_get(a_weights, aidx, 1);
                     local na = la + 1;
-                    if aliases + na > max_alias || nodes + nw > max_nodes { tc_ysstep(q, def_h, lw, la, 2) }
-                    else { tc_ysstep(ae.r, def_h, nw, na, 0) }
+                    if aliases + na > max_alias || nodes + nw > max_nodes { tc_ysstep(q, def_s, def_e, lw, la, 2) }
+                    else { tc_ysstep(ae.r, def_s, def_e, nw, na, 0) }
                 }
             }
-        } else { tc_ysstep(q + 1, def_h, lw, la, 0) };
-        q' = ns.q; def_h' = ns.def_h; lw' = ns.lw; la' = ns.la; lerr' = ns.lerr;
+        } else if c >= 128 {
+            local u8 = tc_utf8_step(buf, q, ce);
+            if u8 < 0 { tc_ysstep(q, def_s, def_e, lw, la, 1) } else { tc_ysstep(q + u8, def_s, def_e, lw, la, 0) }
+        } else {
+            local nw = if c == 44 && fd > 0 { lw + 1 } else { lw };
+            tc_ysstep(q + 1, def_s, def_e, nw, la, 0)
+        };
+        fd' = if c == 91 || c == 123 { fd + 1 } else if (c == 93 || c == 125) && fd > 0 { fd - 1 } else { fd };
+        q' = ns.q; def_s' = ns.def_s; def_e' = ns.def_e; lw' = ns.lw; la' = ns.la; lerr' = ns.lerr;
     };
-    tc_ysstep(scan.q, scan.def_h, scan.lw, scan.la, scan.lerr)
+    tc_ysstep(scan.q, scan.def_s, scan.def_e, scan.lw, scan.la, scan.lerr)
 }
 
 local tc_yaml_commit_line(
-    np: int, docs: int, nodes: int, aliases: int,
-    a_hashes: [int], a_weights: [int], act_idx: [int], act_ind: [int], act_map: [int],
-    ind: int, is_dash: bool, def_h: int, lw: int, la: int, line_hash: int, max_nodes: int,
+    buf: [int], np: int, docs: int, nodes: int, aliases: int,
+    a_offs: [int], a_lens: [int], a_next: [int], a_bkt: [int], a_weights: [int],
+    act_idx: [int], act_ind: [int], act_map: [int],
+    ind: int, is_dash: bool, def_s: int, def_e: int, lw: int, la: int, line_hash: int, max_nodes: int,
 ) -> TcYamlStep {
     local keep = loop {
         initial k = act_idx.len();
@@ -292,26 +347,37 @@ local tc_yaml_commit_line(
         local nxt = if cur + lw > max_nodes + 1 { max_nodes + 1 } else { cur + lw };
         w' = if idx >= 0 && idx < w.len() { w.set(idx, nxt) else #outOfBounds -> w } else { w };
     };
-    local existing = if def_h >= 0 { tc_find_anchor(a_hashes, def_h) } else { -1 };
+    local has_def = def_s >= 0 && def_e > def_s;
+    local existing = if has_def { tc_find_anchor(buf, a_offs, a_lens, a_next, a_bkt, def_s, def_e) } else { -1 };
     local capped_lw = if lw > max_nodes + 1 { max_nodes + 1 } else { lw };
-    local nah = if def_h >= 0 && existing < 0 { a_hashes.push(def_h) } else { a_hashes };
-    local naw = if def_h >= 0 {
+    local new_id = if existing >= 0 { existing } else { a_offs.len() };
+    local nao = if has_def && existing < 0 { a_offs.push(def_s) } else { a_offs };
+    local nal = if has_def && existing < 0 { a_lens.push(def_e - def_s) } else { a_lens };
+    local ins_ht = if has_def && existing < 0 {
+        if nao.len() * 2 >= a_bkt.len() {
+            tc_rehash_anchors(buf, nao, nal, a_bkt.len() * 2)
+        } else {
+            local slot = bitAnd(tc_hash_slice(buf, def_s, def_e), a_bkt.len() - 1);
+            local head = tc_get(a_bkt, slot, -1);
+            (a_next.push(head), a_bkt.set(slot, new_id) else #outOfBounds -> a_bkt)
+        }
+    } else { (a_next, a_bkt) };
+    local naw = if has_def {
         if existing >= 0 { acc_w.w.set(existing, capped_lw) else #outOfBounds -> acc_w.w } else { acc_w.w.push(capped_lw) }
     } else { acc_w.w };
     local trim = loop j {
         initial oi: [int] = []; initial od: [int] = []; initial om: [int] = [];
         while j < keep.k;
         local ai = tc_get(act_idx, j, -1);
-        local skip = def_h >= 0 && existing >= 0 && ai == existing;
+        local skip = has_def && existing >= 0 && ai == existing;
         oi' = if skip { oi } else { oi.push(ai) };
         od' = if skip { od } else { od.push(tc_get(act_ind, j, 0)) };
         om' = if skip { om } else { om.push(tc_get(act_map, j, 0)) };
     };
-    local new_aidx = if existing >= 0 { existing } else { a_hashes.len() };
-    local n_idx = if def_h >= 0 { trim.oi.push(new_aidx) } else { trim.oi };
-    local n_ind = if def_h >= 0 { trim.od.push(ind) } else { trim.od };
-    local n_map = if def_h >= 0 { trim.om.push(if is_dash { 0 } else { 1 }) } else { trim.om };
-    tc_ystep(np, docs, nodes + lw, aliases + la, nah, naw, n_idx, n_ind, n_map, line_hash, 0)
+    local n_idx = if has_def { trim.oi.push(new_id) } else { trim.oi };
+    local n_ind = if has_def { trim.od.push(ind) } else { trim.od };
+    local n_map = if has_def { trim.om.push(if is_dash { 0 } else { 1 }) } else { trim.om };
+    tc_ystep(np, docs, nodes + lw, aliases + la, nao, nal, ins_ht[0], ins_ht[1], naw, n_idx, n_ind, n_map, line_hash, 0)
 }
 
 tcfg_parse_yaml_safe(
@@ -320,7 +386,8 @@ tcfg_parse_yaml_safe(
     local n = buf.len();
     local lp = loop {
         initial p = tc_bom_off(buf); initial docs = 1; initial nodes = 0; initial aliases = 0;
-        initial a_hashes: [int] = []; initial a_weights: [int] = [];
+        initial a_offs: [int] = []; initial a_lens: [int] = []; initial a_next: [int] = [];
+        initial a_bkt: [int] = tc_init_bkts(32); initial a_weights: [int] = [];
         initial act_idx: [int] = []; initial act_ind: [int] = []; initial act_map: [int] = [];
         initial hash = 2166136261; initial err = 0;
         while p < n && err == 0;
@@ -329,109 +396,49 @@ tcfg_parse_yaml_safe(
         local ind_lp = loop { initial q = p; while q < eol && tc_b(buf, q) == 32; q' = q + 1; };
         local ie = ind_lp.q;
         local ns = if ie < eol && tc_b(buf, ie) == 9 {
-            tc_ystep(np, docs, nodes, aliases, a_hashes, a_weights, act_idx, act_ind, act_map, hash, 1)
+            tc_ystep(np, docs, nodes, aliases, a_offs, a_lens, a_next, a_bkt, a_weights, act_idx, act_ind, act_map, hash, 1)
         } else {
-            local ce = tc_trim_end_hws(buf, ie, tc_strip_hash_comment(buf, ie, eol));
-            if ie >= ce {
-                tc_ystep(np, docs, nodes, aliases, a_hashes, a_weights, act_idx, act_ind, act_map, hash, 0)
+            local ce_raw = tc_strip_hash_comment(buf, ie, eol);
+            local ce = tc_trim_end_hws(buf, ie, ce_raw);
+            if !tc_valid_utf8_span(buf, ce_raw, eol) {
+                tc_ystep(np, docs, nodes, aliases, a_offs, a_lens, a_next, a_bkt, a_weights, act_idx, act_ind, act_map, hash, 1)
+            } else if ie >= ce {
+                tc_ystep(np, docs, nodes, aliases, a_offs, a_lens, a_next, a_bkt, a_weights, act_idx, act_ind, act_map, hash, 0)
             } else {
                 local b0 = tc_b(buf, ie);
-                local is_sep = (ce - ie == 3)
-                    && ((b0 == 45 && tc_b(buf, ie + 1) == 45 && tc_b(buf, ie + 2) == 45)
-                        || (b0 == 46 && tc_b(buf, ie + 1) == 46 && tc_b(buf, ie + 2) == 46));
+                local is_sep = (ce - ie == 3) && ((b0 == 45 && tc_b(buf, ie + 1) == 45 && tc_b(buf, ie + 2) == 45)
+                    || (b0 == 46 && tc_b(buf, ie + 1) == 46 && tc_b(buf, ie + 2) == 46));
                 if is_sep {
                     local nd = if b0 == 45 && nodes > 0 { docs + 1 } else { docs };
-                    tc_ystep(np, nd, nodes, aliases, a_hashes, a_weights, tc_empty(), tc_empty(), tc_empty(), hash, 0)
+                    tc_ystep(np, nd, nodes, aliases, a_offs, a_lens, a_next, a_bkt, a_weights, tc_empty(), tc_empty(), tc_empty(), hash, 0)
                 } else {
-                    local sc = tc_scan_yaml_line(buf, ie, ce, a_hashes, a_weights, aliases, nodes, max_alias_expansions, max_nodes);
+                    local sc = tc_scan_yaml_line(buf, ie, ce, a_offs, a_lens, a_next, a_bkt, a_weights, aliases, nodes, max_alias_expansions, max_nodes);
                     if sc.lerr != 0 {
-                        tc_ystep(np, docs, nodes, aliases, a_hashes, a_weights, act_idx, act_ind, act_map, hash, sc.lerr)
+                        tc_ystep(np, docs, nodes, aliases, a_offs, a_lens, a_next, a_bkt, a_weights, act_idx, act_ind, act_map, hash, sc.lerr)
                     } else if nodes + sc.lw > max_nodes {
-                        tc_ystep(np, docs, nodes, aliases, a_hashes, a_weights, act_idx, act_ind, act_map, hash, 2)
+                        tc_ystep(np, docs, nodes, aliases, a_offs, a_lens, a_next, a_bkt, a_weights, act_idx, act_ind, act_map, hash, 2)
                     } else {
                         local is_dash = b0 == 45 && (ie + 1 == ce || tc_b(buf, ie + 1) == 32);
                         tc_yaml_commit_line(
-                            np, docs, nodes, aliases, a_hashes, a_weights, act_idx, act_ind, act_map,
-                            ie - p, is_dash, sc.def_h, sc.lw, sc.la, tc_mix(hash, tc_hash_slice(buf, ie, ce)), max_nodes,
+                            buf, np, docs, nodes, aliases, a_offs, a_lens, a_next, a_bkt, a_weights,
+                            act_idx, act_ind, act_map, ie - p, is_dash, sc.def_s, sc.def_e, sc.lw, sc.la,
+                            tc_mix(hash, tc_hash_slice(buf, ie, ce)), max_nodes,
                         )
                     }
                 }
             }
         };
         p' = ns.p; docs' = ns.docs; nodes' = ns.nodes; aliases' = ns.aliases;
-        a_hashes' = ns.a_hashes; a_weights' = ns.a_weights;
+        a_offs' = ns.a_offs; a_lens' = ns.a_lens; a_next' = ns.a_next; a_bkt' = ns.a_bkt; a_weights' = ns.a_weights;
         act_idx' = ns.act_idx; act_ind' = ns.act_ind; act_map' = ns.act_map; hash' = ns.hash; err' = ns.err;
     };
     if lp.err == 1 { #yamlSyntaxError }
     else if lp.err == 2 { #yamlAliasBomb }
     else if lp.err == 3 { #yamlUnknownAlias }
-    else { { records: lp.docs, entries: lp.nodes, sections: lp.a_hashes.len(), alias_expansions: lp.aliases, checksum: lp.hash } }
+    else { { records: lp.docs, entries: lp.nodes, sections: lp.a_offs.len(), alias_expansions: lp.aliases, checksum: lp.hash } }
 }
 
-// --- 3. TOML 1.0 Parser (Tables, Array-of-Tables, Duplicate Key & Table Rejection) ---
-
-local tc_find_in_vec(v: [int], target: int) -> bool {
-    local lp = loop i { initial found = false; while i < v.len() && !found; found' = tc_get(v, i, 0) == target; }; lp.found
-}
-
-tcfg_parse_toml(buf: [int]) -> TcfgStats | #tomlSyntaxError | #tomlDuplicateKey {
-    local n = buf.len();
-    local lp = loop {
-        initial p = tc_bom_off(buf); initial secs = 0; initial entries = 0;
-        initial cur_sec_h = 0; initial seen: [int] = []; initial seen_tbls: [int] = [];
-        initial hash = 2166136261; initial err = 0;
-        while p < n && err == 0;
-        local eol = tc_find_eol(buf, p, n);
-        local np = tc_next_line(buf, eol, n);
-        local s = tc_skip_hws(buf, p, eol);
-        local e = tc_trim_end_hws(buf, s, tc_strip_hash_comment(buf, s, eol));
-        local ns = if s >= e {
-            tc_tstep(np, secs, entries, cur_sec_h, seen, seen_tbls, hash, 0)
-        } else if tc_b(buf, s) == 91 {
-            local is_arr = s + 1 < e && tc_b(buf, s + 1) == 91;
-            local close_ok = if is_arr { e - s >= 5 && tc_b(buf, e - 1) == 93 && tc_b(buf, e - 2) == 93 }
-                             else { e - s >= 3 && tc_b(buf, e - 1) == 93 };
-            local pad = if is_arr { 2 } else { 1 };
-            local th_s = if close_ok { tc_skip_hws(buf, s + pad, e - pad) } else { 0 };
-            local th_e = if close_ok { tc_trim_end_hws(buf, th_s, e - pad) } else { 0 };
-            if !close_ok || th_s >= th_e { tc_tstep(np, secs, entries, cur_sec_h, seen, seen_tbls, hash, 1) }
-            else {
-                local sh = tc_hash_slice(buf, th_s, th_e);
-                if !is_arr && tc_find_in_vec(seen_tbls, sh) {
-                    tc_tstep(np, secs, entries, cur_sec_h, seen, seen_tbls, hash, 2)
-                } else {
-                    local nsec = if is_arr { tc_mix(sh, secs + 1) } else { sh };
-                    local ntbls = if is_arr { seen_tbls } else { seen_tbls.push(sh) };
-                    tc_tstep(np, secs + 1, entries, nsec, seen, ntbls, tc_mix(hash, sh), 0)
-                }
-            }
-        } else {
-            local eq_lp = loop { initial q = s; while q < e && tc_b(buf, q) != 61; q' = q + 1; };
-            local eq = eq_lp.q;
-            local ke = tc_trim_end_hws(buf, s, eq);
-            local vs = tc_skip_hws(buf, eq + 1, e);
-            if eq >= e || ke <= s || vs >= e {
-                tc_tstep(np, secs, entries, cur_sec_h, seen, seen_tbls, hash, 1)
-            } else {
-                local vb = tc_b(buf, vs);
-                local val_ok = if vb == 34 || vb == 39 { tc_scan_qstr(buf, vs, e, vb) == e }
-                               else if vb == 91 { tc_b(buf, e - 1) == 93 }
-                               else { true };
-                local kh = tc_mix(cur_sec_h, tc_hash_slice(buf, s, ke));
-                if !val_ok { tc_tstep(np, secs, entries, cur_sec_h, seen, seen_tbls, hash, 1) }
-                else if tc_find_in_vec(seen, kh) { tc_tstep(np, secs, entries, cur_sec_h, seen, seen_tbls, hash, 2) }
-                else { tc_tstep(np, secs, entries + 1, cur_sec_h, seen.push(kh), seen_tbls, tc_mix(tc_mix(hash, kh), tc_hash_slice(buf, vs, e)), 0) }
-            }
-        };
-        p' = ns.p; secs' = ns.secs; entries' = ns.entries; cur_sec_h' = ns.cur_sec_h;
-        seen' = ns.seen; seen_tbls' = ns.seen_tbls; hash' = ns.hash; err' = ns.err;
-    };
-    if lp.err == 1 { #tomlSyntaxError }
-    else if lp.err == 2 { #tomlDuplicateKey }
-    else { { records: lp.secs + 1, entries: lp.entries, sections: lp.secs, alias_expansions: 0, checksum: lp.hash } }
-}
-
-// --- 4. INI Parser (`[section]`, `key = value` / `key: value`, `#`/`;` comments) ---
+// --- 3. INI Parser (`[section]`, `key = value` / `key: value`, `#`/`;` comments) ---
 
 tcfg_parse_ini(buf: [int]) -> TcfgStats | #iniSyntaxError {
     local n = buf.len();
@@ -442,20 +449,20 @@ tcfg_parse_ini(buf: [int]) -> TcfgStats | #iniSyntaxError {
         local np = tc_next_line(buf, eol, n);
         local s = tc_skip_hws(buf, p, eol);
         local e = tc_trim_end_hws(buf, s, eol);
+        local utf8_ok = tc_valid_utf8_span(buf, s, e);
         local b0 = if s < e { tc_b(buf, s) } else { -1 };
         local is_cmt = s >= e || b0 == 35 || b0 == 59;
         local is_sec = !is_cmt && b0 == 91;
         local sec_ok = is_sec && e - s >= 3 && tc_b(buf, e - 1) == 93;
         local sep_lp = if !is_cmt && !is_sec {
-            local sl = loop { initial q = s; while q < e && tc_b(buf, q) != 61 && tc_b(buf, q) != 58; q' = q + 1; };
-            sl.q
+            local sl = loop { initial q = s; while q < e && tc_b(buf, q) != 61 && tc_b(buf, q) != 58; q' = q + 1; }; sl.q
         } else { e };
         local kv_ok = !is_cmt && !is_sec && sep_lp < e && tc_trim_end_hws(buf, s, sep_lp) > s;
-        err' = (!is_cmt && is_sec && !sec_ok) || (!is_cmt && !is_sec && !kv_ok);
-        secs' = if sec_ok { secs + 1 } else { secs };
-        entries' = if kv_ok { entries + 1 } else { entries };
-        hash' = if sec_ok { tc_mix(hash, tc_hash_slice(buf, s + 1, e - 1)) }
-                else if kv_ok { tc_mix(hash, tc_hash_slice(buf, s, e)) }
+        err' = !utf8_ok || (!is_cmt && is_sec && !sec_ok) || (!is_cmt && !is_sec && !kv_ok);
+        secs' = if utf8_ok && sec_ok { secs + 1 } else { secs };
+        entries' = if utf8_ok && kv_ok { entries + 1 } else { entries };
+        hash' = if utf8_ok && sec_ok { tc_mix(hash, tc_hash_slice(buf, s + 1, e - 1)) }
+                else if utf8_ok && kv_ok { tc_mix(hash, tc_hash_slice(buf, s, e)) }
                 else { hash };
         p' = np;
     };
@@ -463,7 +470,7 @@ tcfg_parse_ini(buf: [int]) -> TcfgStats | #iniSyntaxError {
     else { { records: lp.secs + 1, entries: lp.entries, sections: lp.secs, alias_expansions: 0, checksum: lp.hash } }
 }
 
-// --- 5. Standalone 4-Way Parity Self-Check ---
+// --- 4. Standalone 4-Way Parity Self-Check ---
 
 tcfg_self_check() -> int {
     local nd = [123, 34, 97, 34, 58, 49, 125, 13, 91, 116, 114, 117, 101, 44, 110, 117, 108, 108, 93, 10];
@@ -472,11 +479,9 @@ tcfg_self_check() -> int {
     local s_bomb = tcfg_parse_yaml_safe(bomb, 3, 16)
         else #yamlAliasBomb -> tc_sentinel_stats(99)
         else (#yamlSyntaxError | #yamlUnknownAlias) -> tc_empty_stats();
-    local tml = [91, 100, 98, 93, 13, 112, 111, 114, 116, 32, 61, 32, 53, 52, 51, 50, 10];
-    local s_tml = tcfg_parse_toml(tml) else (#tomlSyntaxError | #tomlDuplicateKey) -> tc_empty_stats();
     local ini = [91, 115, 93, 13, 107, 32, 61, 32, 118, 10];
     local s_ini = tcfg_parse_ini(ini) else #iniSyntaxError -> tc_empty_stats();
-    if s_nd.records == 2 && s_bomb.records == 99 && s_tml.sections == 1 && s_tml.entries == 1 && s_ini.sections == 1 && s_ini.entries == 1 { 42 } else { 0 }
+    if s_nd.records == 2 && s_bomb.records == 99 && s_ini.sections == 1 && s_ini.entries == 1 { 42 } else { 0 }
 }
 
 main() -> int = tcfg_self_check();

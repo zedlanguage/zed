@@ -701,8 +701,13 @@ main() -> int = rp_self_check();"#,
 #[test]
 fn r9_self_proofs_llvm_and_pure_zed_native_differential_oracle() -> TestRes {
     // 1. Emit & execute real x86-64 ELF64 machine code from `native_x64.zed` + `x64/elf64.zed` on host CPU.
+    const LZ: &str = "zed/backend/lowzir_common.zed";
     let x64_src = compose_files(
-        &["zed/backend/native_x64.zed", "zed/backend/x64/elf64.zed"],
+        &[
+            LZ,
+            "zed/backend/native_x64.zed",
+            "zed/backend/x64/elf64.zed",
+        ],
         r#"local append_v(dst: Vec(int), src: Vec(int)) -> Vec(int) = loop {
     initial i = 0; initial out = dst; while i < src.len;
     out' = out.push(x64_get(src, i, 0)); i' = i + 1;
@@ -722,13 +727,9 @@ main() -> int = emit_oracle_x64_obj().len;"#,
         .into_iter()
         .map(u8::try_from)
         .collect::<Result<_, _>>()?;
-
     let tmp = TempDirGuard::new("x64_oracle")?;
-    let (obj_path, c_path, exe_path) = (
-        tmp.path().join("fn0.o"),
-        tmp.path().join("h.c"),
-        tmp.path().join("h"),
-    );
+    let p = tmp.path();
+    let (obj_path, c_path, exe_path) = (p.join("fn0.o"), p.join("h.c"), p.join("h"));
     fs::write(&obj_path, &obj_bytes)?;
     fs::write(
         &c_path,
@@ -736,8 +737,7 @@ main() -> int = emit_oracle_x64_obj().len;"#,
     )?;
     let cc = Command::new("/usr/bin/cc")
         .args(["-O2", "-no-pie"])
-        .arg(&c_path)
-        .arg(&obj_path)
+        .args([&c_path, &obj_path])
         .arg("-o")
         .arg(&exe_path)
         .output()?;
@@ -750,8 +750,8 @@ main() -> int = emit_oracle_x64_obj().len;"#,
     assert!(run.status.success());
     let hw_vals: Vec<i64> = String::from_utf8(run.stdout)?
         .split_whitespace()
-        .map(|s| s.parse::<i64>())
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(str::parse)
+        .collect::<Result<_, _>>()?;
     assert_eq!(hw_vals, vec![44, -37, 0, -3, 3]);
 
     // 2. Cross-verify `zed-kernel`/JIT/AOT, `mlir_llvm.zed`, and `native_arm64.zed`!
@@ -765,10 +765,11 @@ main() -> int = emit_oracle_x64_obj().len;"#,
         &read_zed_file("zed/backend/mlir_llvm.zed")?,
     )?;
     assert!(mlir_mod.call_int(&mut ctx, "mlir_llvm_self_check", &[], 0)? > 0);
-    let arm_mod = JitMod::compile(
-        "arm64_oracle.zed",
-        &read_zed_file("zed/backend/native_arm64.zed")?,
+    let arm_src = compose_files(
+        &[LZ, "zed/backend/native_arm64.zed"],
+        "main() -> int = arm64_self_check();",
     )?;
+    let arm_mod = JitMod::compile("arm64_oracle.zed", &arm_src)?;
     assert!(arm_mod.call_int(&mut ctx, "arm64_self_check", &[], 0)? > 0);
 
     // 3. Compare live host x86-64 trace + IEEE-754 `-0.0`/`NaN`/traps in `llvm_oracle.zed`.

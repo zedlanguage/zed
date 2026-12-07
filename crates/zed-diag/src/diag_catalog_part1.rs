@@ -83,6 +83,16 @@ pub(crate) const RULES_PART1: [RuleExplain; 48] = [
         typical_safety: LOCAL,
     },
     RuleExplain {
+        code: "E_CRYPTOSAFE_UNBOUNDED_INT",
+        title: "Secret-dependent `int` operation not proved within 128 bits inside `@cryptosafe`",
+        severity: ERR,
+        summary: "Inside `@cryptosafe`, every secret-dependent integer operation must be statically proved to fit within 128 bits so execution never falls back to variable-time arbitrary-precision heap allocation.",
+        spec_ref: "design/04-type-system-and-verification/04-facets-units-and-security.md §7.3",
+        bad_example: "@cryptosafe f(a: int with taint(#secret), b: int with taint(#secret)) -> int = a * b;",
+        good_example: "@cryptosafe f(a: int with taint(#secret), b: int with taint(#secret)) -> int = bitAnd(a, 0xFFFF_FFFF) * bitAnd(b, 0xFFFF_FFFF);",
+        typical_safety: LOCAL,
+    },
+    RuleExplain {
         code: "E_DEAD_EFFECTLESS_BLOCK",
         title: "Dead effectless Form 0 block",
         severity: ERR,
@@ -481,15 +491,5 @@ pub(crate) const RULES_PART1: [RuleExplain; 48] = [
         bad_example: "f(x: int) -> int = x; f(\"a\")",
         good_example: "f(1)",
         typical_safety: LOCAL,
-    },
-    RuleExplain {
-        code: "E_OR_PAT_BINDING_MISMATCH",
-        title: "Mismatched bindings across `|` pattern alternatives",
-        severity: ERR,
-        summary: "Every alternative in an or-pattern must bind the exact same set of variable names.",
-        spec_ref: "design/04-type-system-and-verification/03-checking-and-narrowing.md §3.1",
-        bad_example: "match e { (#a(x) | #b(y)) -> x }",
-        good_example: "match e { (#a(x) | #b(x)) -> x }",
-        typical_safety: PRES,
     },
 ];

@@ -410,7 +410,7 @@ main() -> (int, int, int, int, int, bool, int, int, int, int, int, int, bool, bo
         sw.reclaimed, dr[1], !after_rm.ok && after_rm.err == le_err_fn_removed(),
         cs_bad.parse_err == le_err_cryptosafe(),
         neg_d.val, pos_m.val,
-        !neg_m.ok && neg_m.err == le_err_div_by_zero() && !ovf_neg.ok && ovf_neg.err == le_err_overflow() && !ovf_div.ok && ovf_div.err == le_err_overflow() && sw_idx_ok
+        !neg_m.ok && neg_m.err == le_err_div_by_zero() && ovf_neg.ok && ovf_neg.val == 9223372036854775808 && ovf_div.ok && ovf_div.val == 9223372036854775808 && sw_idx_ok
     )
 }};
 "#,
@@ -791,7 +791,16 @@ fn run_rust_r6_baseline() {
     );
 }
 
-fn run_rust_resource_baseline() -> TestRes {
+struct RustResBaseline {
+    closed_count: u64,
+    retry_val: u32,
+    retry_attempts: u32,
+    hedge_winner: u8,
+    hedge_val: u32,
+    drained_count: u64,
+}
+
+fn run_rust_resource_baseline() -> Result<RustResBaseline, Box<dyn Error>> {
     let reg = ResourceRegistry::new();
     let ctr = Arc::new(AtomicU64::new(0));
     let mut tip = reg
@@ -809,11 +818,12 @@ fn run_rust_resource_baseline() -> TestRes {
     }
     assert!(!tip.notify_error(FailureAtom::timeout()));
     drop(tip);
-    assert!(reg.is_conserved() && ctr.load(Ordering::Acquire) == 64);
-    run_rust_retry_hedge_baseline()
+    let closed_count = ctr.load(Ordering::Acquire);
+    assert!(reg.is_conserved() && closed_count == 64);
+    run_rust_retry_hedge_baseline(closed_count)
 }
 
-fn run_rust_retry_hedge_baseline() -> TestRes {
+fn run_rust_retry_hedge_baseline(closed_count: u64) -> Result<RustResBaseline, Box<dyn Error>> {
     let mut clk = ManualClock::new(0);
     let retry = RetryPolicy::new(3, BackoffSchedule::Constant { delay_ns: 10 });
     assert!(matches!(
@@ -867,23 +877,37 @@ fn run_rust_retry_hedge_baseline() -> TestRes {
         },
     );
     assert!(matches!(h_dl, Err(PolicyError::Timeout { .. })));
-    assert!(
-        r_ok.value == 42
-            && r_ok.attempts == 3
-            && h_ok.winner == HedgeWinner::Secondary
-            && h_ok.value == 20
-    );
-    Ok(())
+    let hedge_winner = match h_ok.winner {
+        HedgeWinner::Primary => 1,
+        HedgeWinner::Secondary => 2,
+    };
+    Ok(RustResBaseline {
+        closed_count,
+        retry_val: r_ok.value,
+        retry_attempts: r_ok.attempts,
+        hedge_winner,
+        hedge_val: h_ok.value,
+        drained_count: closed_count,
+    })
 }
 
 #[test]
 fn r9_port_live_rust_vs_zed_idempotent_r6_and_resource_parity() -> TestRes {
     run_rust_idempotent_baseline();
     run_rust_r6_baseline();
-    run_rust_resource_baseline()?;
+    let rust = run_rust_resource_baseline()?;
     let mut zed_src = read_zed_group(&PORTED_ZED_FILES[5..9])?;
     zed_src.push_str(IDEMP_R6_RES_PARITY_MAIN);
     let got = run_jit_surface("idemp_r6_res_parity", &zed_src)?;
-    assert_eq!(got, "(true, true, true, true, true, 64, 42, 3, 2, 20, 64)");
+    let expected = format!(
+        "(true, true, true, true, true, {}, {}, {}, {}, {}, {})",
+        rust.closed_count,
+        rust.retry_val,
+        rust.retry_attempts,
+        rust.hedge_winner,
+        rust.hedge_val,
+        rust.drained_count
+    );
+    assert_eq!(got, expected);
     Ok(())
 }

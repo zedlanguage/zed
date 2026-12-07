@@ -1,4 +1,4 @@
-//! Second half (rules 49–95, sorted by code) of the offline diagnostic catalog.
+//! Second half (rules 49–96, sorted by code) of the offline diagnostic catalog.
 
 use crate::diag_catalog::RuleExplain;
 use crate::model::Severity;
@@ -12,7 +12,17 @@ const LOCAL: RepairSafety = RepairSafety::LocalControlOrFallback;
 const API: RepairSafety = RepairSafety::ApiChanging;
 const CAP: RepairSafety = RepairSafety::CapabilityOrTargetChanging;
 
-pub(crate) const RULES_PART2: [RuleExplain; 47] = [
+pub(crate) const RULES_PART2: [RuleExplain; 48] = [
+    RuleExplain {
+        code: "E_OR_PAT_BINDING_MISMATCH",
+        title: "Mismatched bindings across `|` pattern alternatives",
+        severity: ERR,
+        summary: "Every alternative in an or-pattern must bind the exact same set of variable names.",
+        spec_ref: "design/04-type-system-and-verification/03-checking-and-narrowing.md §3.1",
+        bad_example: "match e { (#a(x) | #b(y)) -> x }",
+        good_example: "match e { (#a(x) | #b(x)) -> x }",
+        typical_safety: PRES,
+    },
     RuleExplain {
         code: "E_OVERLOAD_OVERLAP",
         title: "Incomparable overlapping overloads",

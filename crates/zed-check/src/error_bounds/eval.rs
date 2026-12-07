@@ -79,6 +79,7 @@ pub(super) fn eval_dag(dag: &LoweredNumericDag) -> Result<EvalSummary, ErrorBoun
         backprop(&dag.nodes[i].op, i, &vals, &errs, &adj, &mut adjs, dag.span)?;
     }
     check_fixed_node_bounds(dag, &vals, &errs, &adjs)?;
+    check_ieee_node_bounds(dag, &vals, &errs)?;
     let total_abs = round_up(&e1.add(&r2));
     let min_out = iv_min_abs(&vals[n - 1]);
     let total_rel = if min_out.is_positive() {
@@ -301,6 +302,45 @@ fn check_fixed_node_bounds(
                 required_int_bits: req_m,
                 declared_int_bits: int_bits,
                 witness: super::plan::worst_corner(dag, adjs),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_ieee_node_bounds(
+    dag: &LoweredNumericDag,
+    vals: &[BoundInterval],
+    errs: &[Rat],
+) -> Result<(), ErrorBoundRefusal> {
+    let mut limits: [Option<Rat>; 4] = [None, None, None, None];
+    for (idx, node) in dag.nodes.iter().enumerate() {
+        let slot = match node.carrier {
+            NumericCarrier::F16 => 0usize,
+            NumericCarrier::Bf16 => 1,
+            NumericCarrier::F32 => 2,
+            NumericCarrier::F64 => 3,
+            NumericCarrier::Exact | NumericCarrier::Fixed { .. } => continue,
+        };
+        let limit = match &limits[slot] {
+            Some(v) => v,
+            None => {
+                let Some(max_val) = node.carrier.max_finite() else {
+                    continue;
+                };
+                limits[slot] = Some(max_val);
+                match &limits[slot] {
+                    Some(v) => v,
+                    None => continue,
+                }
+            }
+        };
+        let pert = iv_inflate(&vals[idx], &errs[idx]);
+        if iv_max_abs(&pert) > *limit {
+            return Err(ErrorBoundRefusal::Singularity {
+                span: dag.span,
+                op: "overflow",
+                interval: pert,
             });
         }
     }

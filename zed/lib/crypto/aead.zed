@@ -142,68 +142,146 @@ chacha20_xor(
     }
 }
 
-// --- 3. Poly1305 One-Time MAC over Z / (2^130 - 5)Z (RFC 8439 §2.5) ---
+// --- 3. 5-Limb Radix-2^26 Poly1305 MAC over Z / (2^130 - 5)Z (RFC 8439 §2.5) ---
+// Every intermediate fits strictly inside 60 bits (`< 2^60 << 2^128`), guaranteeing
+// zero arbitrary-precision fallback inside `@cryptosafe`.
 
-@cryptosafe
-poly1305_le_int(buf: [int], off: int, len: int) -> int {
-    local lp = loop i {
-        initial v = 0;
-        while i < len;
-        local byte = bitAnd(buf[off + i] else #outOfBounds -> 0, 0xFF);
-        v' = v + shl(byte, i * 8);
-    };
-    lp.v
+struct PolyState {
+    h0: int = 0,
+    h1: int = 0,
+    h2: int = 0,
+    h3: int = 0,
+    h4: int = 0,
 }
 
 @cryptosafe
-poly1305_clamp_r(key32: [int]) -> int {
-    local lp = loop i {
-        initial r = 0;
-        while i < 16;
+local poly_le32(buf: [int], off: int) -> int {
+    local b0 = bitAnd(buf[off] else #outOfBounds -> 0, 0xFF);
+    local b1 = bitAnd(buf[off + 1] else #outOfBounds -> 0, 0xFF);
+    local b2 = bitAnd(buf[off + 2] else #outOfBounds -> 0, 0xFF);
+    local b3 = bitAnd(buf[off + 3] else #outOfBounds -> 0, 0xFF);
+    bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+}
+
+@cryptosafe
+local poly_clamp_bytes(key32: [int]) -> [int] =
+    for i in 0..<16 {
         local raw = bitAnd(key32[i] else #outOfBounds -> 0, 0xFF);
-        local b = if i == 3 || i == 7 || i == 11 || i == 15 {
+        if i == 3 || i == 7 || i == 11 || i == 15 {
             bitAnd(raw, 0x0F)
         } else if i == 4 || i == 8 || i == 12 {
             bitAnd(raw, 0xFC)
         } else {
             raw
-        };
-        r' = r + shl(b, i * 8);
+        }
     };
-    lp.r
+
+@cryptosafe
+local poly_block_bytes(msg: [int], off: int, chunk: int) -> [int] =
+    for j in 0..<17 {
+        if j < chunk {
+            bitAnd(msg[off + j] else #outOfBounds -> 0, 0xFF)
+        } else if j == chunk {
+            1
+        } else {
+            0
+        }
+    };
+
+@cryptosafe
+local poly_mul_reduce(h: PolyState, blk: [int], r: PolyState) -> PolyState {
+    local m26 = 0x3FF_FFFF;
+    local m27 = 0x7FF_FFFF;
+    local r0 = bitAnd(r.h0, m26);
+    local r1 = bitAnd(r.h1, m26);
+    local r2 = bitAnd(r.h2, m26);
+    local r3 = bitAnd(r.h3, m26);
+    local r4 = bitAnd(r.h4, m26);
+    local s1 = r1 * 5;
+    local s2 = r2 * 5;
+    local s3 = r3 * 5;
+    local s4 = r4 * 5;
+    local a0 = bitAnd(h.h0, m27) + bitAnd(poly_le32(blk, 0), m26);
+    local a1 = bitAnd(h.h1, m27) + bitAnd(shr(poly_le32(blk, 3), 2), m26);
+    local a2 = bitAnd(h.h2, m27) + bitAnd(shr(poly_le32(blk, 6), 4), m26);
+    local a3 = bitAnd(h.h3, m27) + bitAnd(shr(poly_le32(blk, 9), 6), m26);
+    local hibit = bitAnd(blk[16] else #outOfBounds -> 0, 1);
+    local a4 = bitAnd(h.h4, m27) + bitOr(shr(poly_le32(blk, 12), 8), shl(hibit, 24));
+    local d0 = a0 * r0 + a1 * s4 + a2 * s3 + a3 * s2 + a4 * s1;
+    local d1 = a0 * r1 + a1 * r0 + a2 * s4 + a3 * s3 + a4 * s2;
+    local d2 = a0 * r2 + a1 * r1 + a2 * r0 + a3 * s4 + a4 * s3;
+    local d3 = a0 * r3 + a1 * r2 + a2 * r1 + a3 * r0 + a4 * s4;
+    local d4 = a0 * r4 + a1 * r3 + a2 * r2 + a3 * r1 + a4 * r0;
+    local c0 = shr(d0, 26); local n0 = bitAnd(d0, m26);
+    local e1 = d1 + c0; local c1 = shr(e1, 26); local n1 = bitAnd(e1, m26);
+    local e2 = d2 + c1; local c2 = shr(e2, 26); local n2 = bitAnd(e2, m26);
+    local e3 = d3 + c2; local c3 = shr(e3, 26); local n3 = bitAnd(e3, m26);
+    local e4 = d4 + c3; local c4 = shr(e4, 26); local n4 = bitAnd(e4, m26);
+    local u0 = n0 + c4 * 5;
+    local c0b = shr(u0, 26);
+    PolyState(h0: bitAnd(u0, m26), h1: n1 + c0b, h2: n2, h3: n3, h4: n4)
 }
 
-// Division-free branchless reduction mod `2^130 - 5` for `0 <= t < 2^256`.
 @cryptosafe
-poly1305_reduce(t: int with taint(#secret), p: int, mask130: int) -> int {
-    local t1 = bitAnd(t, mask130) + shr(t, 130) * 5;
-    local t2 = bitAnd(t1, mask130) + shr(t1, 130) * 5;
-    local ge = bitAnd(shr(t2 + 5, 130), 1);
-    t2 - ge * p
+local poly_finish(h: PolyState, key32: [int]) -> [int] {
+    local m26 = 0x3FF_FFFF;
+    local m27 = 0x7FF_FFFF;
+    local m32 = 0xFFFF_FFFF;
+    local h0a = bitAnd(h.h0, m26);
+    local s1 = bitAnd(h.h1, m27); local c1 = shr(s1, 26); local h1a = bitAnd(s1, m26);
+    local s2 = bitAnd(h.h2, m27) + c1; local c2 = shr(s2, 26); local h2 = bitAnd(s2, m26);
+    local s3 = bitAnd(h.h3, m27) + c2; local c3 = shr(s3, 26); local h3 = bitAnd(s3, m26);
+    local s4 = bitAnd(h.h4, m27) + c3; local c4 = shr(s4, 26); local h4 = bitAnd(s4, m26);
+    local u0 = h0a + c4 * 5; local c0 = shr(u0, 26); local h0 = bitAnd(u0, m26); local h1 = h1a + c0;
+    local g0 = h0 + 5; local gc0 = shr(g0, 26); local q0 = bitAnd(g0, m26);
+    local g1 = h1 + gc0; local gc1 = shr(g1, 26); local q1 = bitAnd(g1, m26);
+    local g2 = h2 + gc1; local gc2 = shr(g2, 26); local q2 = bitAnd(g2, m26);
+    local g3 = h3 + gc2; local gc3 = shr(g3, 26); local q3 = bitAnd(g3, m26);
+    local g4 = h4 + gc3; local ge = bitAnd(shr(g4, 26), 1); local q4 = bitAnd(g4, m26);
+    local mask = ge * m26;
+    local f0 = bitXor(h0, bitAnd(bitXor(h0, q0), mask));
+    local f1 = bitXor(h1, bitAnd(bitXor(h1, q1), mask));
+    local f2 = bitXor(h2, bitAnd(bitXor(h2, q2), mask));
+    local f3 = bitXor(h3, bitAnd(bitXor(h3, q3), mask));
+    local f4 = bitXor(h4, bitAnd(bitXor(h4, q4), mask));
+    local w0 = bitAnd(bitOr(f0, shl(f1, 26)), m32);
+    local w1 = bitAnd(bitOr(shr(f1, 6), shl(f2, 20)), m32);
+    local w2 = bitAnd(bitOr(shr(f2, 12), shl(f3, 14)), m32);
+    local w3 = bitAnd(bitOr(shr(f3, 18), shl(f4, 8)), m32);
+    local t0 = w0 + poly_le32(key32, 16);
+    local t1 = w1 + poly_le32(key32, 20) + shr(t0, 32);
+    local t2 = w2 + poly_le32(key32, 24) + shr(t1, 32);
+    local t3 = w3 + poly_le32(key32, 28) + shr(t2, 32);
+    [
+        bitAnd(t0, 0xFF), bitAnd(shr(t0, 8), 0xFF), bitAnd(shr(t0, 16), 0xFF), bitAnd(shr(t0, 24), 0xFF),
+        bitAnd(t1, 0xFF), bitAnd(shr(t1, 8), 0xFF), bitAnd(shr(t1, 16), 0xFF), bitAnd(shr(t1, 24), 0xFF),
+        bitAnd(t2, 0xFF), bitAnd(shr(t2, 8), 0xFF), bitAnd(shr(t2, 16), 0xFF), bitAnd(shr(t2, 24), 0xFF),
+        bitAnd(t3, 0xFF), bitAnd(shr(t3, 8), 0xFF), bitAnd(shr(t3, 16), 0xFF), bitAnd(shr(t3, 24), 0xFF),
+    ]
 }
 
 @cryptosafe
 poly1305_mac(key32: [int], msg: [int]) -> [int] {
-    local p = shl(1, 130) - 5;
-    local mask130 = shl(1, 130) - 1;
-    local r: int with taint(#secret) = poly1305_clamp_r(key32);
-    local s: int with taint(#secret) = poly1305_le_int(key32, 16, 16);
+    local m26 = 0x3FF_FFFF;
+    local rb = poly_clamp_bytes(key32);
+    local r = PolyState(
+        h0: bitAnd(poly_le32(rb, 0), m26),
+        h1: bitAnd(shr(poly_le32(rb, 3), 2), m26),
+        h2: bitAnd(shr(poly_le32(rb, 6), 4), m26),
+        h3: bitAnd(shr(poly_le32(rb, 9), 6), m26),
+        h4: bitAnd(shr(poly_le32(rb, 12), 8), m26),
+    );
     local mlen = msg.len();
     local blocks = (mlen + 15) div 16;
     local lp = loop blk {
-        initial acc = 0;
+        initial acc = PolyState(h0: 0, h1: 0, h2: 0, h3: 0, h4: 0);
         while blk < blocks;
         local off = blk * 16;
         local rem = mlen - off;
         local chunk = if rem < 16 { rem } else { 16 };
-        local c8 = if chunk < 0 { 0 } else { chunk * 8 };
-        local n = poly1305_le_int(msg, off, chunk) + shl(1, c8);
-        acc' = poly1305_reduce((acc + n) * r, p, mask130);
+        acc' = poly_mul_reduce(acc, poly_block_bytes(msg, off, chunk), r);
     };
-    local total = lp.acc + s;
-    for i in 0..<16 {
-        bitAnd(shr(total, i * 8), 0xFF)
-    }
+    poly_finish(lp.acc, key32)
 }
 
 // --- 4. ChaCha20-Poly1305 AEAD Seal & Open (RFC 8439 §2.8) ---

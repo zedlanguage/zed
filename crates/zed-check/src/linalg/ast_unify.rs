@@ -193,19 +193,11 @@ impl ConstraintTracker {
     ) {
         let (ar, br) = (a.shape.rank(), b.shape.rank());
         match name {
-            "matmul" if ar >= 2 && br == ar => {
-                for i in 0..(ar - 2) {
-                    self.record_eq(
-                        unifier,
-                        &a.shape.axes[i].extent,
-                        &b.shape.axes[i].extent,
-                        span,
-                    );
-                }
+            "matmul" if ar >= 1 && br >= 1 => {
                 self.record_eq(
                     unifier,
                     &a.shape.axes[ar - 1].extent,
-                    &b.shape.axes[br - 2].extent,
+                    &b.shape.axes[0].extent,
                     span,
                 );
             }

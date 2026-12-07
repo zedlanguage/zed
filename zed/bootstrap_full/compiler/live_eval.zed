@@ -49,6 +49,8 @@ le_op_lt() -> int = 8;
 le_op_select() -> int = 9;
 le_op_neg() -> int = 10;
 le_op_ret() -> int = 12;
+le_op_secret_param() -> int = 13;
+le_op_attr_cryptosafe() -> int = 14;
 
 le_ty_int() -> int = 1;
 le_ty_bool() -> int = 2;
@@ -177,24 +179,24 @@ le_empty_zir(err: int) -> LeZirModule = LeZirModule(
 local le_check_dep(dep: int, i: int, ranks: [int], cur_rank: int) -> bool =
     dep >= 0 && dep < i && le_get_int(ranks, dep, -1) < cur_rank;
 
-local le_verify_nodes(m: LeZirModule) -> int = {
+local le_verify_nodes(cap: LeEvalCap, m: LeZirModule) -> int = {
     local lp = loop {
         initial i = 0; initial err = le_ok();
         initial tys = le_empty_ints();
         initial ssa_edges = 0; initial saw_ret = false;
+        initial d_sec = false; initial d_cs = false; initial saw_haz = false;
         while err == le_ok() && i < m.ops.len;
         local op = le_get_int(m.ops, i, -1);
         local a = le_get_int(m.arg_a, i, 0);
         local b = le_get_int(m.arg_b, i, 0);
         local c = le_get_int(m.arg_c, i, 0);
         local rk = le_get_int(m.node_ranks, i, -1);
-        local secret_hazard = m.cryptosafe && m.reads_secret
-            && (op == le_op_select() || op == le_op_div() || op == le_op_mod());
-        local step = if secret_hazard {
-            (le_err_cryptosafe(), 0, 0, false)
+        local haz = op == le_op_select() || op == le_op_div() || op == le_op_mod();
+        local step = if op == le_op_attr_cryptosafe() {
+            if a != 1 { (le_err_verify_failed(), 0, 0, false) } else { (le_ok(), 0, 0, false) }
         } else if op == le_op_const_int() {
             (le_ok(), le_ty_int(), 0, false)
-        } else if op == le_op_param() {
+        } else if op == le_op_param() || op == le_op_secret_param() {
             if a < 0 || a >= m.param_count { (le_err_verify_failed(), 0, 0, false) }
             else { (le_ok(), le_ty_int(), 0, false) }
         } else if op == le_op_neg() {
@@ -226,11 +228,19 @@ local le_verify_nodes(m: LeZirModule) -> int = {
         tys' = tys.push(step[1]);
         ssa_edges' = ssa_edges + step[2];
         saw_ret' = saw_ret || step[3];
+        d_sec' = d_sec || op == le_op_secret_param();
+        d_cs' = d_cs || op == le_op_attr_cryptosafe();
+        saw_haz' = saw_haz || haz;
         i' = i + 1;
     };
     if lp.err != le_ok() { lp.err }
+    else if lp.d_cs && lp.d_sec && lp.saw_haz { le_err_cryptosafe() }
+    else if lp.d_sec && !cap.allow_secret { le_err_cap_denied() }
     else if !lp.saw_ret || m.rank_from.len < lp.ssa_edges { le_err_verify_failed() }
-    else { le_ok() }
+    else if m.reads_secret != lp.d_sec || m.cryptosafe != lp.d_cs { le_err_verify_failed() }
+    else if m.sig_hash <= 0 || m.sig_hash != le_compute_sig_hash(m.param_count, m.ret_ty, m.required_caps, lp.d_cs) {
+        le_err_verify_failed()
+    } else { le_ok() }
 };
 
 le_verify_zir(cap: LeEvalCap, m: LeZirModule) -> int =
@@ -261,5 +271,5 @@ le_verify_zir(cap: LeEvalCap, m: LeZirModule) -> int =
                 && le_get_int(m.node_ranks, rf, 0) < le_get_int(m.node_ranks, rt, -1);
             j' = j + 1;
         }.ok;
-        if !rank_ok { le_err_verify_failed() } else { le_verify_nodes(m) }
+        if !rank_ok { le_err_verify_failed() } else { le_verify_nodes(cap, m) }
     };

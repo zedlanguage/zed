@@ -249,103 +249,133 @@ mpcb_cbor_enc_f64_bits(out: [int], bits64: int) -> [int] = mc_push_be(out.push(0
 
 // --- 4. Iterative Anti-OOM RFC 8949 CBOR Validator / Decoder (Canonical Enforcement) ---
 
+struct CborStep {
+    pos: int = 0, rem_st: [int] = [], is_map: [int] = [], k_start: [int] = [], pk_off: [int] = [], pk_len: [int] = [],
+    sp: int = 0, items: int = 0, peak: int = 0, hash: int = 0, err: int = 0,
+}
+
+local mc_set(v: [int], i: int, val: int) -> [int] =
+    if i < v.len() { v.set(i, val) else #outOfBounds -> v } else { v.push(val) };
+
+local mc_bytes_lt(buf: [int], o1: int, l1: int, o2: int, l2: int) -> bool {
+    local m = if l1 < l2 { l1 } else { l2 };
+    local lp = loop i {
+        initial res = 0;
+        while i < m && res == 0;
+        local a = mc_b(buf, o1 + i); local b = mc_b(buf, o2 + i);
+        res' = if a < b { 1 } else if a > b { -1 } else { 0 };
+    };
+    if lp.res != 0 { lp.res == 1 } else { l1 < l2 }
+}
+
+local mc_cstep(
+    pos: int, rem_st: [int], is_map: [int], k_start: [int], pk_off: [int], pk_len: [int],
+    sp: int, items: int, peak: int, hash: int, err: int,
+) -> CborStep = {
+    pos: pos, rem_st: rem_st, is_map: is_map, k_start: k_start, pk_off: pk_off, pk_len: pk_len,
+    sp: sp, items: items, peak: peak, hash: hash, err: err,
+};
+
+local mc_cbor_step_item(
+    buf: [int], n: int, canonical: bool, max_depth: int, max_items: int, s: CborStep,
+) -> CborStep {
+    local pos = s.pos; local sp = s.sp; local top = sp - 1;
+    local top_rem = mc_get(s.rem_st, top, 0);
+    local ib = mc_b(buf, pos); local maj = shr(ib, 5); local ai = bitAnd(ib, 31);
+    if ib == 0xFF {
+        if !canonical && (top_rem == -1 || top_rem == -2 || top_rem == -4 || top_rem == -5) {
+            mc_cstep(pos + 1, s.rem_st, s.is_map, s.k_start, s.pk_off, s.pk_len, sp - 1, s.items, s.peak, mc_mix(s.hash, 0xFF), 0)
+        } else { mc_cstep(pos, s.rem_st, s.is_map, s.k_start, s.pk_off, s.pk_len, sp, s.items, s.peak, s.hash, 2) }
+    } else if (top_rem == -4 && (maj != 2 || ai == 31)) || (top_rem == -5 && (maj != 3 || ai == 31)) {
+        mc_cstep(pos, s.rem_st, s.is_map, s.k_start, s.pk_off, s.pk_len, sp, s.items, s.peak, s.hash, 2)
+    } else {
+        local next_top = if top_rem > 0 { top_rem - 1 } else if top_rem == -2 { -3 } else if top_rem == -3 { -2 } else { top_rem };
+        local dec_st = s.rem_st.set(top, next_top) else #outOfBounds -> s.rem_st;
+        if ai == 31 && !canonical && (maj == 2 || maj == 3 || maj == 4 || maj == 5) {
+            if sp >= max_depth { mc_cstep(pos, s.rem_st, s.is_map, s.k_start, s.pk_off, s.pk_len, sp, s.items, s.peak, s.hash, 3) }
+            else {
+                local itag = if maj == 5 { -2 } else if maj == 2 { -4 } else if maj == 3 { -5 } else { -1 };
+                local npk = if sp + 1 > s.peak { sp + 1 } else { s.peak };
+                mc_cstep(pos + 1, mc_set(dec_st, sp, itag), mc_set(s.is_map, sp, 0), mc_set(s.k_start, sp, -1), mc_set(s.pk_off, sp, -1), mc_set(s.pk_len, sp, 0), sp + 1, s.items + 1, npk, mc_mix(s.hash, ib), 0)
+            }
+        } else if ai >= 28 { mc_cstep(pos, s.rem_st, s.is_map, s.k_start, s.pk_off, s.pk_len, sp, s.items, s.peak, s.hash, 2) }
+        else {
+            local extra = if ai < 24 { 0 } else if ai == 24 { 1 } else if ai == 25 { 2 } else if ai == 26 { 4 } else { 8 };
+            if pos + 1 + extra > n { mc_cstep(pos, s.rem_st, s.is_map, s.k_start, s.pk_off, s.pk_len, sp, s.items, s.peak, s.hash, 1) }
+            else {
+                local arg = if extra == 0 { ai } else { mc_read_be(buf, pos + 1, extra) };
+                local non_min = canonical && maj != 7 && ((ai == 24 && arg < 24) || (ai == 25 && arg <= 255) || (ai == 26 && arg <= 65535) || (ai == 27 && arg <= 4294967295));
+                if non_min || (maj == 7 && ai == 24 && arg < 32) {
+                    mc_cstep(pos, s.rem_st, s.is_map, s.k_start, s.pk_off, s.pk_len, sp, s.items, s.peak, s.hash, 2)
+                } else {
+                    local adv = 1 + extra + (if maj == 2 || maj == 3 { arg } else { 0 });
+                    local children = if maj == 4 { arg } else if maj == 5 { arg * 2 } else if maj == 6 { 1 } else { 0 };
+                    if pos + adv > n { mc_cstep(pos, s.rem_st, s.is_map, s.k_start, s.pk_off, s.pk_len, sp, s.items, s.peak, s.hash, 1) }
+                    else if children > 0 && (sp >= max_depth || children > max_items) {
+                        mc_cstep(pos, s.rem_st, s.is_map, s.k_start, s.pk_off, s.pk_len, sp, s.items, s.peak, s.hash, 3)
+                    } else {
+                        local is_key = canonical && mc_get(s.is_map, top, 0) == 1 && top_rem > 0 && bitAnd(top_rem, 1) == 0;
+                        local pko = mc_get(s.pk_off, top, -1); local pkl = mc_get(s.pk_len, top, 0);
+                        if children == 0 {
+                            local ord_bad = is_key && pko >= 0 && !mc_bytes_lt(buf, pko, pkl, pos, adv);
+                            if ord_bad { mc_cstep(pos, s.rem_st, s.is_map, s.k_start, s.pk_off, s.pk_len, sp, s.items, s.peak, s.hash, 2) }
+                            else {
+                                local npo = if is_key { mc_set(s.pk_off, top, pos) } else { s.pk_off };
+                                local npl = if is_key { mc_set(s.pk_len, top, adv) } else { s.pk_len };
+                                mc_cstep(pos + adv, dec_st, s.is_map, s.k_start, npo, npl, sp, s.items + 1, s.peak, mc_mix(mc_mix(s.hash, ib), arg), 0)
+                            }
+                        } else {
+                            local ks1 = if is_key { mc_set(s.k_start, top, pos) } else { s.k_start };
+                            local npk = if sp + 1 > s.peak { sp + 1 } else { s.peak };
+                            mc_cstep(pos + adv, mc_set(dec_st, sp, children), mc_set(s.is_map, sp, if maj == 5 { 1 } else { 0 }), mc_set(ks1, sp, -1), mc_set(s.pk_off, sp, -1), mc_set(s.pk_len, sp, 0), sp + 1, s.items + 1, npk, mc_mix(mc_mix(s.hash, ib), arg), 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 mpcb_cbor_validate(
     buf: [int], canonical: bool, max_depth: int, max_items: int,
 ) -> MpcbStats | #cborTruncated | #cborNonCanonical | #cborLimitExceeded | #cborTrailingBytes {
     local n = buf.len();
-    if n == 0 {
-        #cborTruncated
-    } else {
-        // err: 1=trunc, 2=non_canonical, 3=limit
+    if n == 0 { #cborTruncated }
+    else {
         local max_steps = n * 2 + max_items + 8;
+        local init_s = mc_cstep(0, [1], [0], [-1], [-1], [0], 1, 0, 1, 2166136261, 0);
         local lp = loop step {
-            initial pos = 0;
-            initial rem_st: [int] = [1];
-            initial sp = 1;
-            initial items = 0;
-            initial peak = 1;
-            initial hash = 2166136261;
-            initial err = 0;
-            while sp > 0 && err == 0 && step < max_steps;
-            // rem_st sentinel: >= 0 definite remaining, -1 indef array, -2/-3 indef map even/odd, -4 indef bytes, -5 indef text
-            local top_rem = mc_get(rem_st, sp - 1, 0);
-            local ns = if top_rem == 0 {
-                mc_step(pos, rem_st, sp - 1, items, peak, hash, 0)
-            } else if items >= max_items {
-                mc_step(pos, rem_st, sp, items, peak, hash, 3)
-            } else if pos >= n {
-                mc_step(pos, rem_st, sp, items, peak, hash, 1)
+            initial st = init_s;
+            while st.sp > 0 && st.err == 0 && step < max_steps;
+            local top_rem = mc_get(st.rem_st, st.sp - 1, 0);
+            st' = if top_rem == 0 {
+                local nsp = st.sp - 1;
+                if canonical && nsp > 0 && mc_get(st.is_map, nsp - 1, 0) == 1 && mc_get(st.k_start, nsp - 1, -1) >= 0 {
+                    local pt = nsp - 1;
+                    local ks = mc_get(st.k_start, pt, 0); local kl = st.pos - ks;
+                    local pko = mc_get(st.pk_off, pt, -1); local pkl = mc_get(st.pk_len, pt, 0);
+                    if pko >= 0 && !mc_bytes_lt(buf, pko, pkl, ks, kl) {
+                        mc_cstep(st.pos, st.rem_st, st.is_map, st.k_start, st.pk_off, st.pk_len, st.sp, st.items, st.peak, st.hash, 2)
+                    } else {
+                        mc_cstep(st.pos, st.rem_st, st.is_map, mc_set(st.k_start, pt, -1), mc_set(st.pk_off, pt, ks), mc_set(st.pk_len, pt, kl), nsp, st.items, st.peak, st.hash, 0)
+                    }
+                } else { mc_cstep(st.pos, st.rem_st, st.is_map, st.k_start, st.pk_off, st.pk_len, nsp, st.items, st.peak, st.hash, 0) }
+            } else if st.items >= max_items {
+                mc_cstep(st.pos, st.rem_st, st.is_map, st.k_start, st.pk_off, st.pk_len, st.sp, st.items, st.peak, st.hash, 3)
+            } else if st.pos >= n {
+                mc_cstep(st.pos, st.rem_st, st.is_map, st.k_start, st.pk_off, st.pk_len, st.sp, st.items, st.peak, st.hash, 1)
             } else {
-                local ib = mc_b(buf, pos);
-                local maj = shr(ib, 5);
-                local ai = bitAnd(ib, 31);
-                if ib == 0xFF {
-                    if !canonical && (top_rem == -1 || top_rem == -2 || top_rem == -4 || top_rem == -5) {
-                        mc_step(pos + 1, rem_st, sp - 1, items, peak, mc_mix(hash, 0xFF), 0)
-                    } else {
-                        mc_step(pos, rem_st, sp, items, peak, hash, 2)
-                    }
-                } else if (top_rem == -4 && (maj != 2 || ai == 31)) || (top_rem == -5 && (maj != 3 || ai == 31)) {
-                    mc_step(pos, rem_st, sp, items, peak, hash, 2)
-                } else {
-                    local next_top: int = if top_rem > 0 { top_rem - 1 } else if top_rem == -2 { -3 } else if top_rem == -3 { -2 } else { top_rem };
-                    local dec_st: [int] = rem_st.set(sp - 1, next_top) else #outOfBounds -> rem_st;
-                    if ai == 31 && !canonical && (maj == 2 || maj == 3 || maj == 4 || maj == 5) {
-                        if sp >= max_depth {
-                            mc_step(pos, rem_st, sp, items, peak, hash, 3)
-                        } else {
-                            local indef_tag = if maj == 5 { -2 } else if maj == 2 { -4 } else if maj == 3 { -5 } else { -1 };
-                            local nst = if sp < dec_st.len() { dec_st.set(sp, indef_tag) else #outOfBounds -> dec_st } else { dec_st.push(indef_tag) };
-                            local npk = if sp + 1 > peak { sp + 1 } else { peak };
-                            mc_step(pos + 1, nst, sp + 1, items + 1, npk, mc_mix(hash, ib), 0)
-                        }
-                    } else if ai >= 28 {
-                        mc_step(pos, rem_st, sp, items, peak, hash, 2)
-                    } else {
-                        local extra = if ai < 24 { 0 } else if ai == 24 { 1 } else if ai == 25 { 2 } else if ai == 26 { 4 } else { 8 };
-                        if pos + 1 + extra > n {
-                            mc_step(pos, rem_st, sp, items, peak, hash, 1)
-                        } else {
-                            local arg = if extra == 0 { ai } else { mc_read_be(buf, pos + 1, extra) };
-                            local non_min = canonical && maj != 7 && (
-                                (ai == 24 && arg < 24)
-                                || (ai == 25 && arg <= 255)
-                                || (ai == 26 && arg <= 65535)
-                                || (ai == 27 && arg <= 4294967295)
-                            );
-                            if non_min || (maj == 7 && ai == 24 && arg < 32) {
-                                mc_step(pos, rem_st, sp, items, peak, hash, 2)
-                            } else {
-                                local pay = if maj == 2 || maj == 3 { arg } else { 0 };
-                                local adv = 1 + extra + pay;
-                                local children = if maj == 4 { arg } else if maj == 5 { arg * 2 } else if maj == 6 { 1 } else { 0 };
-                                if pos + adv > n {
-                                    mc_step(pos, rem_st, sp, items, peak, hash, 1)
-                                } else if children > 0 && (sp >= max_depth || children > max_items) {
-                                    mc_step(pos, rem_st, sp, items, peak, hash, 3)
-                                } else {
-                                    local nst = if children > 0 {
-                                        if sp < dec_st.len() { dec_st.set(sp, children) else #outOfBounds -> dec_st } else { dec_st.push(children) }
-                                    } else { dec_st };
-                                    local nsp = if children > 0 { sp + 1 } else { sp };
-                                    local npk = if nsp > peak { nsp } else { peak };
-                                    mc_step(pos + adv, nst, nsp, items + 1, npk, mc_mix(mc_mix(hash, ib), arg), 0)
-                                }
-                            }
-                        }
-                    }
-                }
+                mc_cbor_step_item(buf, n, canonical, max_depth, max_items, st)
             };
-            pos' = ns.pos; rem_st' = ns.rem_st; sp' = ns.sp;
-            items' = ns.items; peak' = ns.peak; hash' = ns.hash; err' = ns.err;
         };
-        if lp.err == 1 { #cborTruncated }
-        else if lp.err == 2 { #cborNonCanonical }
-        else if lp.err == 3 { #cborLimitExceeded }
-        else if lp.sp > 0 && lp.pos >= n { #cborTruncated }
-        else if lp.sp > 0 { #cborLimitExceeded }
-        else if lp.pos < n { #cborTrailingBytes }
-        else { { items: lp.items, max_depth: lp.peak, bytes_read: lp.pos, checksum: lp.hash } }
+        local fs = lp.st;
+        if fs.err == 1 { #cborTruncated }
+        else if fs.err == 2 { #cborNonCanonical }
+        else if fs.err == 3 { #cborLimitExceeded }
+        else if fs.sp > 0 && fs.pos >= n { #cborTruncated }
+        else if fs.sp > 0 { #cborLimitExceeded }
+        else if fs.pos < n { #cborTrailingBytes }
+        else { { items: fs.items, max_depth: fs.peak, bytes_read: fs.pos, checksum: fs.hash } }
     }
 }
 

@@ -140,7 +140,7 @@ local gj_sort_valid_pairs(k1: Vec(int), k2: Vec(int), kvalid: Vec(int)) -> Vec(i
         } else {
             loop pass {
                 initial cur = ids; initial width = 1;
-                while pass < 30 && width < n;
+                while width < n;
                 local m = loop blk {
                     initial dst: Vec(int) = []; initial lo = 0;
                     while blk < n && lo < n;
@@ -171,7 +171,7 @@ local gj_sort_f64(xs: Vec(f64)) -> Vec(f64) {
     } else {
         loop pass {
             initial cur = xs; initial width = 1;
-            while pass < 30 && width < n;
+            while width < n;
             local m = loop blk {
                 initial dst: Vec(f64) = []; initial lo = 0;
                 while blk < n && lo < n;

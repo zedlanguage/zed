@@ -44,6 +44,7 @@ use zed_syntax::ast::{AstArena, DeclId, ExprId};
 use crate::env::{TypeEnv, TypedUnit};
 use crate::ports::PortDirection;
 
+pub use self::cryptosafe::E_CRYPTOSAFE_UNBOUNDED_INT;
 pub use self::dead_branch::{DeadBranchEntry, DeadBranchReason, DeadBranchTable};
 pub use self::facts::{EffectFact, FactSummary};
 pub use self::idempotent::{
@@ -75,6 +76,7 @@ pub(crate) fn infer_unit_effects(
         &env.effects,
         interner,
     );
+    cryptosafe::check_cryptosafe_int_width(env, ast, top_decls, resolved, interner);
 }
 
 static PURE_IDEMPOTENT_SUMMARY: IdempotentWriteSummary = IdempotentWriteSummary::pure();

@@ -319,7 +319,8 @@ local lo_from_u32_pair(lo: int, hi: int) -> int =
 
 local lo_wrap_i64(x: int) -> int = lo_from_u32_pair(lo_i64_lo(x), lo_i64_hi(x));
 
-// Exact truncating-toward-zero signed 64-bit division matching x86-64 `cqo; idiv` and ARM64 `sdiv`.
+// Exact truncating-toward-zero signed 64-bit division matching guarded x86-64 `cqo; idiv`
+// and guarded ARM64 `sdiv` (pre-checked for trap #101 div-by-zero and trap #102 i64::MIN / -1).
 local lo_trunc_div_i64(x: int, y: int) -> int {
     local ax = if x < 0 { -x } else { x };
     local ay = if y < 0 { -y } else { y };

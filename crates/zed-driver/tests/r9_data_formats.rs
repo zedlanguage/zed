@@ -32,6 +32,7 @@ fn r9_data_formats_all_nine_modules_and_prelude_tsv_four_way_parity() -> TestRes
         ("r9_fmt_mp_cbor", "formats/msgpack_cbor.zed"),
         ("r9_fmt_pbw", "formats/protobuf_wire.zed"),
         ("r9_fmt_text_cfg", "formats/text_configs.zed"),
+        ("r9_fmt_toml", "formats/toml.zed"),
         ("r9_fmt_json5", "formats/json5.zed"),
         ("r9_fmt_pickle", "formats/pickle_safe.zed"),
         ("r9_fmt_columnar", "formats/columnar_wire.zed"),
@@ -299,11 +300,12 @@ fn r9_data_formats_csv_tsv_bson_msgpack_cbor_and_protobuf_vectors() -> TestRes {
         ]
     );
     release_all(&mut ctx, [raw_unordered, fl])?;
-    // Fail-closed Protobuf checks: reserved tag 19000, bad wire type 3, 11-byte overflow, truncated.
+    // Fail-closed Protobuf checks: reserved tag 19000, bad wire type 6, unclosed group, 11-byte overflow, truncated.
     for (bad_pb, want) in [
         (&[0x00u8][..], "#pbwInvalidTag"),
         (&[0xC0u8, 0xA3, 0x09, 0x01][..], "#pbwInvalidTag"), // fnum=19000 reserved
-        (&[0x0Bu8][..], "#pbwInvalidWireType"),              // fnum=1, wt=3 (deprecated group)
+        (&[0x0Eu8][..], "#pbwInvalidWireType"),              // fnum=1, wt=6 invalid
+        (&[0x0Bu8][..], "#pbwTruncated"),                    // fnum=1, wt=3 unclosed group
         (&[0x08u8, 0x80][..], "#pbwTruncated"),
         (
             &[
@@ -326,6 +328,7 @@ fn r9_data_formats_text_configs_real_python3_pickle_and_columnar_wire() -> TestR
 
     // --- 1. NDJSON, Safe YAML 1.2 (Anti-Billion-Laughs), TOML 1.0, INI (BOM + LF/CRLF/CR) ---
     let tcfg = CompiledLib::compile(&load_zed_lib("formats/text_configs.zed")?)?;
+    let toml = CompiledLib::compile(&load_zed_lib("formats/toml.zed")?)?;
     let (d2, d4, d8, d16, d32, d64) = (iw(2)?, iw(4)?, iw(8)?, iw(16)?, iw(32)?, iw(64)?);
     let nd_s = tcfg.call_bytes_surface(
         &mut ctx,
@@ -396,24 +399,21 @@ fn r9_data_formats_text_configs_real_python3_pickle_and_columnar_wire() -> TestR
             [&d8, &d32].as_slice(),
             "#yamlUnknownAlias",
         ),
-        (
-            "tcfg_parse_toml",
-            b"[db]\nport = 5432\nport = 5433\n",
-            &[],
-            "#tomlDuplicateKey",
-        ),
-        (
-            "tcfg_parse_toml",
-            b"[db]\na = 1\n[db]\nb = 2\n",
-            &[],
-            "#tomlDuplicateKey",
-        ),
         ("tcfg_parse_ini", b"[unclosed\n", &[], "#iniSyntaxError"),
     ] {
         tcfg.expect_bytes_err(&mut ctx, f, raw, args, want)?;
     }
+    for (raw, want) in [
+        (
+            &b"[db]\nport = 5432\nport = 5433\n"[..],
+            "#tomlDuplicateKey",
+        ),
+        (b"[db]\na = 1\n[db]\nb = 2\n", "#tomlDuplicateKey"),
+    ] {
+        toml.expect_bytes_err(&mut ctx, "tcfg_parse_toml", raw, &[], want)?;
+    }
     // Lone `\r` & BOM robustness across TOML, INI, and YAML + repeated `[[array_of_tables]]`.
-    let ts = tcfg.call_bytes_surface(
+    let ts = toml.call_bytes_surface(
         &mut ctx,
         "tcfg_parse_toml",
         "\u{FEFF}[[items]]\r\nname = \"a\"\r[[items]]\rname = \"b\"".as_bytes(),
@@ -423,7 +423,7 @@ fn r9_data_formats_text_configs_real_python3_pickle_and_columnar_wire() -> TestR
         (field_i64(&ts, "sections")?, field_i64(&ts, "entries")?),
         (2, 2)
     );
-    let t_cr = tcfg.call_bytes_surface(&mut ctx, "tcfg_parse_toml", b"[db]\rport = 5432", &[])?;
+    let t_cr = toml.call_bytes_surface(&mut ctx, "tcfg_parse_toml", b"[db]\rport = 5432", &[])?;
     assert_eq!(
         (field_i64(&t_cr, "sections")?, field_i64(&t_cr, "entries")?),
         (1, 1)

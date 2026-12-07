@@ -94,6 +94,21 @@ impl NumericCarrier {
         }
     }
 
+    /// Largest finite magnitude `(2^p - 1) * 2^(emax - p + 1)`; `None` for `Exact`/`Fixed`.
+    #[must_use]
+    pub fn max_finite(self) -> Option<Rat> {
+        let (p, e) = match self {
+            Self::F16 => (11u16, 5u16),
+            Self::Bf16 => (8, 120),
+            Self::F32 => (24, 104),
+            Self::F64 => (53, 971),
+            Self::Exact | Self::Fixed { .. } => return None,
+        };
+        Some(Rat::from_int(
+            Int::pow2(p).sub(&Int::one()).mul(&Int::pow2(e)),
+        ))
+    }
+
     /// Human-readable carrier name for diagnostics.
     #[must_use]
     pub const fn label(self) -> &'static str {

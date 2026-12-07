@@ -101,8 +101,26 @@ pub fn strip_main(src: &str) -> String {
         .join("\n")
 }
 
+const PILLAR_LIB_DEPS: [&str; 3] = [
+    "zed/lib/crypto.zed",
+    "zed/lib/net/protobuf.zed",
+    "zed/lib/formats/csv_tsv.zed",
+];
+
+pub fn compose_pillars_src() -> Result<String, Box<dyn Error>> {
+    let mut parts = Vec::with_capacity(PILLAR_LIB_DEPS.len() + 1);
+    for dep in PILLAR_LIB_DEPS {
+        parts.push(strip_main(&read_rel(dep)?));
+    }
+    parts.push(read_rel("zed/apps/conformance/pillars.zed")?);
+    Ok(parts.join("\n\n"))
+}
+
 pub fn compose_conformance_bundle(main_expr: &str) -> Result<String, Box<dyn Error>> {
-    let mut parts = Vec::with_capacity(CONFORMANCE_FILES.len() + 1);
+    let mut parts = Vec::with_capacity(PILLAR_LIB_DEPS.len() + CONFORMANCE_FILES.len() + 1);
+    for dep in PILLAR_LIB_DEPS {
+        parts.push(strip_main(&read_rel(dep)?));
+    }
     for &(_, rel, _) in &CONFORMANCE_FILES {
         parts.push(strip_main(&read_rel(rel)?));
     }

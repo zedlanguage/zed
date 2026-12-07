@@ -204,7 +204,7 @@ local fdoc_fits(
             initial pm: Vec(int) = [];
             initial pd: Vec(int) = [];
             initial done = 0;
-            while step < 262144 && done == 0;
+            while done == 0;
             local has_p = pd.len > 0;
             if !has_p && r_idx <= 0 {
                 rem' = rem; r_idx' = r_idx; pm' = pm; pd' = pd; done' = 1;
@@ -333,7 +333,7 @@ fdoc_render(ar: FdocArena, root: int, max_width: int) -> Vec(int) = {
         initial sm: Vec(int) = [1];
         initial sd: Vec(int) = [root];
         initial rs = FdocRender(out: [], col: 0, pending_indent: 0, trailing_nl: 0);
-        while step < 262144 && sd.len > 0;
+        while sd.len > 0;
         local ind = fdoc_gi(si, si.len - 1, 0);
         local mode = fdoc_gi(sm, sm.len - 1, 1);
         local doc = fdoc_gi(sd, sd.len - 1, 0);

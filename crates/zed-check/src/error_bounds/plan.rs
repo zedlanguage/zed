@@ -78,7 +78,7 @@ pub fn check_lowered_dag(
             frac_bits: plan.frac_bits,
             signed: plan.signed,
         };
-        let fixed_dag = rewrite_carrier(&dag, fixed_carrier);
+        let fixed_dag = rewrite_to_fixed(&dag, fixed_carrier);
         let sum = eval_dag(&fixed_dag)?;
         verify_eval_against_spec(&fixed_dag, &sum, &spec)?;
         let out_iv = sum.vals[fixed_dag.nodes.len() - 1].clone();
@@ -95,7 +95,7 @@ pub fn check_lowered_dag(
         });
     }
 
-    if let NumericCarrier::Fixed {
+    let eval_dag_input = if let NumericCarrier::Fixed {
         int_bits,
         frac_bits,
         signed,
@@ -109,15 +109,18 @@ pub fn check_lowered_dag(
                 detail: "`Fixed(m, n)` verification requires `absErr:`".to_owned(),
             })?;
         let _ = verify_fixed_carrier(&dag, int_bits, frac_bits, signed, abs)?;
-    }
+        rewrite_to_fixed(&dag, carrier)
+    } else {
+        dag
+    };
 
-    let sum = eval_dag(&dag)?;
-    verify_eval_against_spec(&dag, &sum, &spec)?;
-    let out_iv = sum.vals[dag.nodes.len() - 1].clone();
+    let sum = eval_dag(&eval_dag_input)?;
+    verify_eval_against_spec(&eval_dag_input, &sum, &spec)?;
+    let out_iv = sum.vals[eval_dag_input.nodes.len() - 1].clone();
     Ok(CheckedApproxSite {
         spec,
         carrier,
-        dag,
+        dag: eval_dag_input,
         value_interval: out_iv,
         first_order_error: sum.first_order,
         remainder_error: sum.remainder,
@@ -205,7 +208,7 @@ pub fn verify_fixed_carrier(
         frac_bits,
         signed,
     };
-    let fixed_dag = rewrite_carrier(dag, fc);
+    let fixed_dag = rewrite_to_fixed(dag, fc);
     let sum = eval_dag(&fixed_dag)?;
     let mut req_ms: Vec<u16> = Vec::with_capacity(fixed_dag.nodes.len());
     let mut peak_accum = int_bits.saturating_add(frac_bits);
@@ -213,9 +216,20 @@ pub fn verify_fixed_carrier(
     for (idx, node) in fixed_dag.nodes.iter().enumerate() {
         let pert = iv_inflate(&sum.vals[idx], &sum.errs[idx]);
         let req_m = req_int_bits(&pert, frac_bits, signed).unwrap_or(int_bits);
-        if let LoweredOp::Mul(a, b) | LoweredOp::Fma(a, b, _) = node.op {
-            let pm = req_ms[a as usize].saturating_add(req_ms[b as usize]);
-            peak_accum = peak_accum.max(pm.saturating_add(frac_bits.saturating_mul(2)));
+        match node.op {
+            LoweredOp::Mul(a, b) => {
+                let pm = req_ms[a as usize].saturating_add(req_ms[b as usize]);
+                peak_accum = peak_accum.max(pm.saturating_add(frac_bits.saturating_mul(2)));
+            }
+            LoweredOp::Fma(a, b, c) => {
+                let pm = req_ms[a as usize]
+                    .saturating_add(req_ms[b as usize])
+                    .max(req_ms[c as usize])
+                    .max(req_m)
+                    .saturating_add(1);
+                peak_accum = peak_accum.max(pm.saturating_add(frac_bits.saturating_mul(2)));
+            }
+            _ => {}
         }
         req_ms.push(req_m);
     }
@@ -319,6 +333,80 @@ fn plan_fixed_auto_inner(
         declared_int_bits: 0,
         witness: worst_corner(dag, &base.adjs),
     })
+}
+
+fn rewrite_to_fixed(dag: &LoweredNumericDag, fc: NumericCarrier) -> LoweredNumericDag {
+    let target_frac = match fc {
+        NumericCarrier::Fixed { frac_bits, .. } => frac_bits,
+        _ => return rewrite_carrier(dag, fc),
+    };
+    let mut nodes = Vec::with_capacity(dag.nodes.len());
+    let mut remap: Vec<u32> = Vec::with_capacity(dag.nodes.len());
+    let mut zero_id: Option<u32> = None;
+
+    for node in &dag.nodes {
+        let mapped = remap_operands(&node.op, &remap);
+        let on_target_grid = matches!(
+            node.carrier,
+            NumericCarrier::Fixed { frac_bits: g, .. } if g <= target_frac
+        );
+        if matches!(mapped, LoweredOp::Input { .. }) && !on_target_grid {
+            let inp_id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+            nodes.push(super::LoweredNode {
+                op: mapped,
+                carrier: fc,
+            });
+            let zid = match zero_id {
+                Some(z) => z,
+                None => {
+                    let z = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                    nodes.push(super::LoweredNode {
+                        op: LoweredOp::Const(Rat::zero()),
+                        carrier: fc,
+                    });
+                    zero_id = Some(z);
+                    z
+                }
+            };
+            let qid = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+            nodes.push(super::LoweredNode {
+                op: LoweredOp::Add(inp_id, zid),
+                carrier: fc,
+            });
+            remap.push(qid);
+        } else {
+            let nid = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+            nodes.push(super::LoweredNode {
+                op: mapped,
+                carrier: fc,
+            });
+            remap.push(nid);
+        }
+    }
+    LoweredNumericDag {
+        name: dag.name.clone(),
+        span: dag.span,
+        nodes,
+    }
+}
+
+fn remap_operands(op: &LoweredOp, remap: &[u32]) -> LoweredOp {
+    let m = |id: u32| remap.get(id as usize).copied().unwrap_or(id);
+    match op {
+        LoweredOp::Input { .. } | LoweredOp::Const(_) => op.clone(),
+        LoweredOp::Neg(a) => LoweredOp::Neg(m(*a)),
+        LoweredOp::Abs(a) => LoweredOp::Abs(m(*a)),
+        LoweredOp::Add(a, b) => LoweredOp::Add(m(*a), m(*b)),
+        LoweredOp::Sub(a, b) => LoweredOp::Sub(m(*a), m(*b)),
+        LoweredOp::Mul(a, b) => LoweredOp::Mul(m(*a), m(*b)),
+        LoweredOp::Div(a, b) => LoweredOp::Div(m(*a), m(*b)),
+        LoweredOp::Fma(a, b, c) => LoweredOp::Fma(m(*a), m(*b), m(*c)),
+        LoweredOp::Sqrt(a) => LoweredOp::Sqrt(m(*a)),
+        LoweredOp::Exp(a) => LoweredOp::Exp(m(*a)),
+        LoweredOp::Log(a) => LoweredOp::Log(m(*a)),
+        LoweredOp::Sin(a) => LoweredOp::Sin(m(*a)),
+        LoweredOp::Cos(a) => LoweredOp::Cos(m(*a)),
+    }
 }
 
 fn rewrite_carrier(dag: &LoweredNumericDag, carrier: NumericCarrier) -> LoweredNumericDag {

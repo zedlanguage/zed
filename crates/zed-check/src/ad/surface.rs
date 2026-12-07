@@ -193,7 +193,8 @@ fn check_surface_jvp_site(
     }
 }
 
-/// Strictly iterative AST + local call-graph scan detecting `abs`/`min`/`max` kinks.
+/// Strictly iterative AST + local call-graph scan detecting non-differentiable kinks
+/// (`design/04-05 §9.3`: branches, comparisons, piecewise ops, integer casts, and opaque callees).
 fn callee_ast_may_kink(
     ast: &AstArena,
     resolved: &ResolvedUnit,
@@ -217,38 +218,78 @@ fn callee_ast_may_kink(
         Some(Expr::Lambda { body, .. }) => expr_stack.push(*body),
         _ => {
             if let Some(def) = single_def_ref(resolved, cur)
-                && visited_defs.insert(def)
                 && let Some(&did) = def_to_decl.get(&def)
             {
-                push_decl_roots(ast, did, &mut expr_stack);
+                if visited_defs.insert(def) {
+                    push_decl_roots(ast, did, &mut expr_stack);
+                }
+            } else if !is_smooth_callee_name(ast, cur, interner) {
+                return true;
             }
         }
     }
     while let Some(eid) = expr_stack.pop() {
-        match ast.expr(eid) {
-            Some(Expr::Call { callee, .. }) => {
-                if let Some(Expr::Name(sym)) = ast.expr(*callee)
-                    && matches!(interner.resolve(*sym), Some("abs" | "min" | "max"))
-                {
-                    return true;
-                }
-                if let Some(def) = single_def_ref(resolved, *callee)
-                    && visited_defs.insert(def)
-                    && let Some(&did) = def_to_decl.get(&def)
-                {
+        if expr_is_kink(ast, eid, interner) {
+            return true;
+        }
+        if let Some(Expr::Call { callee, .. }) = ast.expr(eid) {
+            if let Some(def) = single_def_ref(resolved, *callee)
+                && let Some(&did) = def_to_decl.get(&def)
+            {
+                if visited_defs.insert(def) {
                     push_decl_roots(ast, did, &mut expr_stack);
                 }
-            }
-            Some(Expr::MethodCall { method, .. })
-                if matches!(interner.resolve(*method), Some("abs" | "min" | "max")) =>
-            {
+            } else if !is_smooth_callee_name(ast, *callee, interner) {
                 return true;
             }
-            _ => {}
         }
         push_expr_children(ast, eid, &mut expr_stack);
     }
     false
+}
+
+fn is_smooth_builtin_name(name: &str) -> bool {
+    matches!(
+        name,
+        "exp" | "log" | "sqrt" | "sin" | "cos" | "tan" | "tanh" | "sinh" | "cosh" | "atan"
+    )
+}
+
+fn is_smooth_callee_name(ast: &AstArena, eid: ExprId, interner: &Interner) -> bool {
+    matches!(
+        ast.expr(eid),
+        Some(Expr::Name(sym)) if interner.resolve(*sym).is_some_and(is_smooth_builtin_name)
+    )
+}
+
+fn is_kink_builtin_name(name: &str) -> bool {
+    matches!(
+        name,
+        "abs" | "min" | "max" | "floor" | "ceil" | "round" | "trunc" | "sign" | "clamp" | "toInt"
+    )
+}
+
+fn expr_is_kink(ast: &AstArena, eid: ExprId, interner: &Interner) -> bool {
+    match ast.expr(eid) {
+        Some(Expr::If { .. } | Expr::Match { .. }) => true,
+        Some(Expr::Binary { op, .. }) => matches!(
+            op,
+            zed_syntax::ast::BinOp::Eq
+                | zed_syntax::ast::BinOp::Ne
+                | zed_syntax::ast::BinOp::Lt
+                | zed_syntax::ast::BinOp::Le
+                | zed_syntax::ast::BinOp::Gt
+                | zed_syntax::ast::BinOp::Ge
+        ),
+        Some(Expr::Call { callee, .. }) => matches!(
+            ast.expr(*callee),
+            Some(Expr::Name(sym)) if interner.resolve(*sym).is_some_and(is_kink_builtin_name)
+        ),
+        Some(Expr::MethodCall { method, .. }) => {
+            interner.resolve(*method).is_some_and(is_kink_builtin_name)
+        }
+        _ => false,
+    }
 }
 
 fn collect_arg_types(

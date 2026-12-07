@@ -86,6 +86,7 @@ struct LpCodeTable {
     slots: [LpFnSlot],
     callers_flat: [int],
     retired: [LpRetiredPage],
+    retired_head: int,
 }
 
 struct LpEditSpec {
@@ -158,7 +159,7 @@ lp_field_is_subtype(old_ty: int, new_ty: int, old_union_mask: int, new_union_mas
 lp_table_new() -> LpCodeTable = LpCodeTable(
     current_epoch: 1, next_page_id: 1, reclaimed_pages: 0,
     pinned_epochs: lp_empty_ints(), slots: lp_empty_slots(),
-    callers_flat: lp_empty_ints(), retired: lp_empty_retired(),
+    callers_flat: lp_empty_ints(), retired: lp_empty_retired(), retired_head: 0,
 );
 
 lp_table_add_fn(cap: LpCap, t: LpCodeTable, sig_hash: int, alpha_hash: int, req_caps: int, callers: [int]) -> (bool, int, LpCodeTable, int) =
@@ -229,16 +230,24 @@ lp_drain_retired_pages(t: LpCodeTable) -> (LpCodeTable, int) = {
             i' = i + 1;
         }.m
     };
-    local lp = loop {
-        initial i = 0; initial kept = lp_empty_retired(); initial freed = 0;
-        while i < t.retired.len;
-        local r = t.retired[i] else #outOfBounds -> LpRetiredPage(page_id: 0, retired_at: 0);
-        local ok_free = r.retired_at < min_ep;
-        kept' = if ok_free { kept } else { kept.push(r) };
-        freed' = if ok_free { freed + 1 } else { freed };
-        i' = i + 1;
-    };
-    (t with { retired = lp.kept, reclaimed_pages = t.reclaimed_pages + lp.freed }, lp.freed)
+    local adv = loop {
+        initial h = t.retired_head;
+        while h < t.retired.len
+            && (t.retired[h] else #outOfBounds -> LpRetiredPage(page_id: 0, retired_at: min_ep)).retired_at < min_ep;
+        h' = h + 1;
+    }.h;
+    local freed = adv - t.retired_head;
+    local need_compact = adv > 0 && adv * 2 >= t.retired.len;
+    local kept = if need_compact {
+        loop {
+            initial j = adv; initial out = lp_empty_retired();
+            while j < t.retired.len;
+            out' = out.push(t.retired[j] else #outOfBounds -> LpRetiredPage(page_id: 0, retired_at: 0));
+            j' = j + 1;
+        }.out
+    } else { t.retired };
+    local nhead = if need_compact { 0 } else { adv };
+    (t with { retired = kept, retired_head = nhead, reclaimed_pages = t.reclaimed_pages + freed }, freed)
 };
 
 lp_remove_fn_deferred(cap: LpCap, t: LpCodeTable, slot_id: int) -> (bool, int, LpCodeTable) = {
@@ -317,6 +326,13 @@ local lp_dedup_slots(xs: [int]) -> [int] =
         }.out
     };
 
+local lp_append_ints(a: [int], b: [int]) -> [int] =
+    loop {
+        initial i = 0; initial out = a;
+        while i < b.len;
+        out' = out.push(lp_get_int(b, i, -1)); i' = i + 1;
+    }.out;
+
 lp_apply_reactive_diff(cap: LpCap, t: LpCodeTable, edits: [LpEditSpec]) -> LpDiffReport = {
     local dummy_e = LpEditSpec(slot_id: -1, sig_hash: 0, alpha_hash: 0, required_caps: 0);
     local lp = loop {
@@ -366,7 +382,7 @@ lp_apply_reactive_diff(cap: LpCap, t: LpCodeTable, edits: [LpEditSpec]) -> LpDif
         LpDiffReport(ok: false, err: lp.err, checkpoint: lp_cp_alpha_cutoff(), swapped_count: 0, alpha_cutoffs: 0, dirty_slots: lp_empty_ints(), table: t)
     } else {
         local cone = if lp.sig_seeds.len > 0 {
-            lp_dedup_slots(lp_bfs_dirty_cone(lp.tbl, lp.sig_seeds))
+            lp_dedup_slots(lp_append_ints(lp.dirty, lp_bfs_dirty_cone(lp.tbl, lp.sig_seeds)))
         } else { lp_dedup_slots(lp.dirty) };
         LpDiffReport(
             ok: true, err: lp_ok(), checkpoint: lp.cp,

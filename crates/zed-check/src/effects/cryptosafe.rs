@@ -8,11 +8,17 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "cryptosafe_width.rs"]
+mod width;
+
+pub use self::width::E_CRYPTOSAFE_UNBOUNDED_INT;
+pub(super) use self::width::check_cryptosafe_int_width;
+
 use zed_ds::DenseMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
-use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Stmt, StmtId};
+use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, InitTarget, Stmt, StmtId};
 
 use crate::env::TypeEnv;
 
@@ -36,6 +42,7 @@ pub(super) struct CryptoScan {
     pub(super) direct_secret_exprs: FastHashSet<ExprId>,
     pub(super) def_rev_deps: FastHashMap<DefId, Vec<DefId>>,
     pub(super) bind_rhss: Vec<(DefId, ExprId)>,
+    pub(super) loop_defs: FastHashSet<DefId>,
 }
 
 impl CryptoScan {
@@ -46,6 +53,7 @@ impl CryptoScan {
             direct_secret_exprs: FastHashSet::default(),
             def_rev_deps: FastHashMap::default(),
             bind_rhss: Vec::new(),
+            loop_defs: FastHashSet::default(),
         }
     }
 }
@@ -313,7 +321,22 @@ fn scan_stmt_crypto(
             scan,
         ),
         Some(Stmt::Initial { target, value, .. }) => {
-            record_init_secret(ctx, target, *value, ctx.ast.stmt_span(sid), scan);
+            let sp = ctx.ast.stmt_span(sid);
+            record_init_secret(ctx, target, *value, sp, scan);
+            if let Some(span) = sp {
+                let syms: &[zed_intern::SymId] = match target {
+                    InitTarget::Typed { name, .. } | InitTarget::Indexed { name, .. } => {
+                        std::slice::from_ref(name)
+                    }
+                    InitTarget::Names(syms) => syms,
+                    InitTarget::FrameBoundary { .. } => &[],
+                };
+                for &s in syms {
+                    if let Some(d) = ctx.env.binder_def(s, span) {
+                        scan.loop_defs.insert(d);
+                    }
+                }
+            }
         }
         _ => {}
     }

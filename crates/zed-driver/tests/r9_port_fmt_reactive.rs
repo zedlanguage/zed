@@ -50,7 +50,7 @@ use zir_bridge::{build_rich_zir, enc_act, enc_reason, enc_stratum, serialize_zir
 
 type TestRes = Result<(), Box<dyn Error>>;
 
-const MODULES: [(&str, &str, bool); 11] = [
+const MODULES: [(&str, &str, bool); 12] = [
     (
         "format_doc",
         "zed/bootstrap_full/compiler/format/doc.zed",
@@ -86,6 +86,11 @@ const MODULES: [(&str, &str, bool); 11] = [
         "reactive_dag",
         "zed/bootstrap_full/rt/reactive_dag.zed",
         false,
+    ),
+    (
+        "retained_handle_table",
+        "zed/bootstrap_full/rt/retained_port/handle_table.zed",
+        true,
     ),
     (
         "retained_planner",
@@ -834,7 +839,7 @@ fn check_port_adapters_commutation_parity() -> TestRes {
   local gr = rport_gpu_invoke(rport_gpu_patch(fx.gpu, 2, 3, 4, 10, -5, 1, 9), 77, 8, 12); local gi = rport_gpu_immediate(2, gen.gx, gen.gy, gen.gz, 2, 3, 4, 10, -5, 1, 9, 77, 8, 12);
   local sr = rport_sql_invoke(rport_sql_patch(fx.sql, 4, 25, 3), 10, 2, 99); local si = rport_sql_immediate(3, gen.sw, 5, 4, 25, 3, 10, 2, 99);
   local comm = if dr.viewport_area == di.viewport_area && dr.hit_node == di.hit_node && dr.layout_checksum == di.layout_checksum && gr.tx_sum == gi.tx_sum && gr.ty_sum == gi.ty_sum && gr.tz_sum == gi.tz_sum && gr.draw_checksum == gi.draw_checksum && sr.row_count == si.row_count && sr.aggregate_score == si.aggregate_score && sr.plan_checksum == si.plan_checksum { 1 } else { 0 };
-  [comm, dr.viewport_area, dr.hit_node, gr.tx_sum, gr.ty_sum, gr.tz_sum, sr.row_count, sr.aggregate_score]
+  [comm, dr.viewport_area, dr.hit_node, dr.layout_checksum, gr.tx_sum, gr.ty_sum, gr.tz_sum, gr.draw_checksum, sr.row_count, sr.aggregate_score, sr.plan_checksum]
 };
 main() -> int = 0;"#,
     );
@@ -846,11 +851,14 @@ main() -> int = 0;"#,
             1,
             d_imm.viewport_area,
             i64::from(d_imm.hit_node),
+            d_imm.layout_checksum as i64,
             gx,
             gy,
             gz,
+            g_imm.draw_checksum as i64,
             i64::from(s_imm.row_count),
             s_imm.aggregate_score,
+            s_imm.plan_checksum as i64,
         ]
     );
     Ok(())

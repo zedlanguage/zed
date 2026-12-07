@@ -33,6 +33,7 @@ struct LeLiveCodeTable {
     pinned_epochs: [int],
     slots: [LeSlot],
     retired: [LeRetiredPage],
+    retired_head: int,
     alpha_keys: [int],
     alpha_vals: [int],
     alpha_mask: int,
@@ -73,7 +74,7 @@ le_table_new(profile: int, jit_threshold_override: int) -> LeLiveCodeTable = {
     LeLiveCodeTable(
         profile: profile, jit_threshold: thresh, current_epoch: 1, next_page_id: 1,
         native_compiles: 0, reclaimed_pages: 0, pinned_epochs: le_empty_ints(),
-        slots: le_empty_slots(), retired: le_empty_retired(),
+        slots: le_empty_slots(), retired: le_empty_retired(), retired_head: 0,
         alpha_keys: le_fill_ints(8, 0), alpha_vals: le_fill_ints(8, -1), alpha_mask: 7,
         alpha_live: 0, alpha_tomb: 0,
     )
@@ -165,16 +166,24 @@ le_table_drain_retired(t: LeLiveCodeTable) -> (LeLiveCodeTable, int) = {
             i' = i + 1;
         }.m
     };
-    local lp = loop {
-        initial i = 0; initial kept = le_empty_retired(); initial freed = 0;
-        while i < t.retired.len;
-        local r = t.retired[i] else #outOfBounds -> LeRetiredPage(page_id: 0, retired_at: 0);
-        local can_free = r.retired_at < min_ep;
-        kept' = if can_free { kept } else { kept.push(r) };
-        freed' = if can_free { freed + 1 } else { freed };
-        i' = i + 1;
-    };
-    (t with { retired = lp.kept, reclaimed_pages = t.reclaimed_pages + lp.freed }, lp.freed)
+    local adv = loop {
+        initial h = t.retired_head;
+        while h < t.retired.len
+            && (t.retired[h] else #outOfBounds -> LeRetiredPage(page_id: 0, retired_at: min_ep)).retired_at < min_ep;
+        h' = h + 1;
+    }.h;
+    local freed = adv - t.retired_head;
+    local need_compact = adv > 0 && adv * 2 >= t.retired.len;
+    local kept = if need_compact {
+        loop {
+            initial j = adv; initial out = le_empty_retired();
+            while j < t.retired.len;
+            out' = out.push(t.retired[j] else #outOfBounds -> LeRetiredPage(page_id: 0, retired_at: 0));
+            j' = j + 1;
+        }.out
+    } else { t.retired };
+    local nhead = if need_compact { 0 } else { adv };
+    (t with { retired = kept, retired_head = nhead, reclaimed_pages = t.reclaimed_pages + freed }, freed)
 };
 
 le_table_add(cap: LeLivePatchCap, m: LeZirModule, tier: int, t: LeLiveCodeTable) -> LeTableOut = {

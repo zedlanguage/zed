@@ -280,8 +280,7 @@ impl LowerCtx<'_> {
             Expr::Int(_) | Expr::Float(_) | Expr::Rat(_) => {
                 match classify_tolerance(self.ast, self.interner, eid) {
                     ToleranceValue::Finite(r) => {
-                        let id =
-                            push_node(&mut self.nodes, LoweredOp::Const(r), NumericCarrier::Exact);
+                        let id = push_node(&mut self.nodes, LoweredOp::Const(r), self.carrier);
                         self.vals.push(id);
                         Ok(())
                     }

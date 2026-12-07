@@ -1,14 +1,14 @@
 // Pure-Zed x86-64 native backend (`R9-02c/pure-zed-be`, `design/05-04 §§2.2, 3, 6`):
 // 1. Low-ZIR opcodes & SysV AMD64 ABI register/calling-convention tables
-// 2. Strictly iterative linear-scan register allocator with callee-saved spill framing (16-byte aligned)
-// 3. Deterministic x86-64 machine-code emission with `@cryptosafe` branchless `cmovne`, DOIT checks & `Wipe`
+// 2. Strictly iterative linear-scan register allocator via `lowzir_common.zed`
+// 3. Deterministic x86-64 emission with Div trap guards, `@cryptosafe` `cmovne`, `Wipe` & exit scrub
 // 4. Patchable `UnitImage` relocations (single-function hot-patch) & real binary ELF64 `.o` emission
 
 // Low-ZIR opcodes:
-//  0=Const(imm), 1=Param(idx), 2=Add(a,b), 3=Sub(a,b), 4=Mul(a,b), 5=Div(a,b)[non-DOIT],
+//  0=Const(imm), 1=Param(idx), 2=Add(a,b), 3=Sub(a,b), 4=Mul(a,b), 5=Div(a,b)[non-DOIT, guarded],
 //  6=CmpEq(a,b), 7=Select(a=cond,b=t,imm=f)[branchless cmovne], 8=Wipe(a)[never elided],
 //  9=Call(a=arg0,imm=sym), 10=Ret(a), 11=BitAnd(a,b), 12=BitOr(a,b), 13=BitXor(a,b),
-//  14=Neg(a), 15=BranchIf(a=cond,imm=rel32)[forbidden on secret]
+//  14=Neg(a), 15=BranchIf[rejected under straight-line linear scan]
 
 struct X64RegAlloc {
     vreg_reg: Vec(int),
@@ -34,13 +34,6 @@ struct X64UnitImage {
 }
 
 local x64_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
-local x64_set(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
-local x64_fill(n: int, val: int) -> Vec(int) =
-    loop i {
-        while i < n;
-        initial out: Vec(int) = [];
-        out' = out.push(val);
-    }.out;
 
 // --- 1. SysV AMD64 ABI & Opcode Tables (O(1) zero-alloc queries) ---
 
@@ -113,6 +106,34 @@ local emit_alu_rr(buf: Vec(int), opcode: int, dst: int, src: int) -> Vec(int) =
 local emit_imul_rr(buf: Vec(int), dst: int, src: int) -> Vec(int) =
     buf.push(rex(dst, src)).push(15).push(175).push(modrm_rr(dst, src));
 
+// Guard before `cqo; idiv r10`: traps via `ud2` with `eax=101` on `r10 == 0`
+// and `eax=102` on `rax == i64::MIN && r10 == -1` (40 bytes).
+local x64_emit_div_guard(buf: Vec(int)) -> Vec(int) {
+    local b1 = buf
+        .push(77).push(133).push(210)
+        .push(117).push(7)
+        .push(184).push(101).push(0).push(0).push(0)
+        .push(15).push(11)
+        .push(73).push(131).push(250).push(255)
+        .push(117).push(22);
+    local b2 = b1
+        .push(73).push(187).push(0).push(0).push(0).push(0).push(0).push(0).push(0).push(128)
+        .push(76).push(57).push(216)
+        .push(117).push(7)
+        .push(184).push(102).push(0).push(0).push(0)
+        .push(15).push(11);
+    b2
+}
+
+// Zeroes all caller-saved and scratch GPRs (`rdi, rsi, rdx, rcx, r8..r11`, 24 bytes)
+// without touching `rax`, `rbp`, `rsp`, or callee-saved registers.
+local x64_emit_crypto_scrub(buf: Vec(int)) -> Vec(int) {
+    local b0 = emit_alu_rr(emit_alu_rr(buf, 49, 7, 7), 49, 6, 6);
+    local b1 = emit_alu_rr(emit_alu_rr(b0, 49, 2, 2), 49, 1, 1);
+    local b2 = emit_alu_rr(emit_alu_rr(b1, 49, 8, 8), 49, 9, 9);
+    emit_alu_rr(emit_alu_rr(b2, 49, 10, 10), 49, 11, 11)
+}
+
 // --- 3. Strictly Iterative Linear-Scan Register Allocator (`O(N)`) ---
 
 x64_regalloc(
@@ -122,83 +143,31 @@ x64_regalloc(
     imm: Vec(int),
     max_regs: int,
 ) -> X64RegAlloc {
-    local n = ops.len;
     local k = if max_regs < 0 { 0 } else if max_regs > 5 { 5 } else { max_regs };
-    // Pass 1: exact live-interval end position per SSA value (`O(N)`).
-    local ends = loop i {
+    local raw = lz_linear_scan(ops, a0, a1, imm, k);
+    local n = ops.len;
+    local vreg_reg = loop i {
         while i < n;
-        initial e = x64_fill(n, 0);
-        local op = x64_get(ops, i, 0);
-        local e0 = x64_set(e, i, i);
-        local u0 = x64_get(a0, i, -1);
-        local u1 = x64_get(a1, i, -1);
-        local u2 = if op == 7 { x64_get(imm, i, -1) } else { -1 };
-        local e1 = if u0 >= 0 && u0 < i { x64_set(e0, u0, i) } else { e0 };
-        local e2 = if u1 >= 0 && u1 < i { x64_set(e1, u1, i) } else { e1 };
-        e' = if u2 >= 0 && u2 < i { x64_set(e2, u2, i) } else { e2 };
-    }.e;
-
-    // Pass 2: iterative linear scan over `k` callee-saved GPRs with spill fallback (`O(N)`).
-    local st = loop i {
-        while i < n;
-        initial vreg_reg = x64_fill(n, -1);
-        initial vreg_spill = x64_fill(n, -1);
-        initial reg_end = x64_fill(5, -1);
-        initial reg_used = x64_fill(5, 0);
-        initial spills = 0;
-        initial max_live = 0;
-        local op = x64_get(ops, i, 0);
-        local my_end = x64_get(ends, i, i);
-        // Count live registers and find first free register in `0..k`.
-        local scan = loop r {
-            while r < k;
-            initial free_slot = -1;
-            initial live = 0;
-            local re = x64_get(reg_end, r, -1);
-            local is_live = re >= i;
-            live' = live + (if is_live { 1 } else { 0 });
-            free_slot' = if free_slot < 0 && !is_live { r } else { free_slot };
-        };
-        local cur_live = scan.live + (if x64_op_produces_val(op) { 1 } else { 0 });
-        max_live' = if cur_live > max_live { cur_live } else { max_live };
-        if !x64_op_produces_val(op) {
-            vreg_reg' = vreg_reg;
-            vreg_spill' = vreg_spill;
-            reg_end' = reg_end;
-            reg_used' = reg_used;
-            spills' = spills;
-        } else if scan.free_slot >= 0 {
-            local s = scan.free_slot;
-            vreg_reg' = x64_set(vreg_reg, i, x64_pool_reg(s));
-            vreg_spill' = vreg_spill;
-            reg_end' = x64_set(reg_end, s, my_end);
-            reg_used' = x64_set(reg_used, s, 1);
-            spills' = spills;
-        } else {
-            vreg_reg' = vreg_reg;
-            vreg_spill' = x64_set(vreg_spill, i, spills);
-            reg_end' = reg_end;
-            reg_used' = reg_used;
-            spills' = spills + 1;
-        };
-    };
-
+        initial out: Vec(int) = [];
+        local s = x64_get(raw.vreg_pool, i, -1);
+        out' = out.push(if s >= 0 { x64_pool_reg(s) } else { -1 });
+    }.out;
     local used_cnt = loop r {
         while r < k;
         initial c = 0;
-        c' = c + x64_get(st.reg_used, r, 0);
+        c' = c + x64_get(raw.reg_used, r, 0);
     }.c;
     // Exact SysV AMD64 16-byte stack alignment: after `push rbp`, `total = (used_cnt + spills) * 8`.
-    local raw_bytes = (used_cnt + st.spills) * 8;
+    local raw_bytes = (used_cnt + raw.spill_slots) * 8;
     local aligned_total = ((raw_bytes + 15) div 16) * 16;
     local sub_rsp = aligned_total - used_cnt * 8;
     X64RegAlloc(
-        vreg_reg: st.vreg_reg,
-        vreg_spill: st.vreg_spill,
+        vreg_reg: vreg_reg,
+        vreg_spill: raw.vreg_spill,
         callee_count: used_cnt,
-        spill_slots: st.spills,
+        spill_slots: raw.spill_slots,
         sub_rsp: sub_rsp,
-        max_live: st.max_live,
+        max_live: raw.max_live,
     )
 }
 
@@ -224,63 +193,135 @@ local x64_store_dst(buf: Vec(int), ra: X64RegAlloc, vid: int, src: int) -> Vec(i
     }
 }
 
-local x64_validate_ir(
+local x64_emit_alu_op(buf: Vec(int), ra: X64RegAlloc, i: int, op: int, u0: int, u1: int) -> Vec(int) {
+    local b1 = x64_load_op(x64_load_op(buf, ra, u0, 0), ra, u1, 10);
+    local b2 = if op == 2 {
+        emit_alu_rr(b1, 1, 0, 10)
+    } else if op == 3 {
+        emit_alu_rr(b1, 41, 0, 10)
+    } else if op == 4 {
+        emit_imul_rr(b1, 0, 10)
+    } else if op == 11 {
+        emit_alu_rr(b1, 33, 0, 10)
+    } else if op == 12 {
+        emit_alu_rr(b1, 9, 0, 10)
+    } else {
+        emit_alu_rr(b1, 49, 0, 10)
+    };
+    x64_store_dst(b2, ra, i, 0)
+}
+
+local x64_emit_wipe_op(buf: Vec(int), ra: X64RegAlloc, i: int, u0: int) -> Vec(int) {
+    local tr = x64_get(ra.vreg_reg, u0, -1);
+    local b1 = if tr >= 0 {
+        emit_alu_rr(buf, 49, tr, tr)
+    } else {
+        emit_zero_rbp(buf, -8 * (ra.callee_count + x64_get(ra.vreg_spill, u0, 0) + 1))
+    };
+    local b2 = emit_alu_rr(emit_alu_rr(b1, 49, 10, 10), 49, 11, 11);
+    x64_store_dst(b2, ra, i, 10)
+}
+
+local x64_emit_ret_op(buf: Vec(int), ra: X64RegAlloc, u0: int, cryptosafe: bool) -> Vec(int) {
+    local b1 = x64_load_op(buf, ra, u0, 0);
+    local b_zero = if cryptosafe && x64_get(ra.vreg_reg, u0, -1) < 0 {
+        emit_zero_rbp(b1, -8 * (ra.callee_count + x64_get(ra.vreg_spill, u0, 0) + 1))
+    } else {
+        b1
+    };
+    local b_scrub = if cryptosafe { x64_emit_crypto_scrub(b_zero) } else { b_zero };
+    local b2 = if ra.sub_rsp > 0 {
+        push_u32(b_scrub.push(72).push(129).push(196), ra.sub_rsp)
+    } else {
+        b_scrub
+    };
+    local b3 = loop r {
+        while r < ra.callee_count;
+        initial pb = b2;
+        pb' = emit_pop_reg(pb, x64_pool_reg(ra.callee_count - 1 - r));
+    }.pb;
+    b3.push(93).push(195)
+}
+
+local x64_empty_err() -> X64UnitImage {
+    local empty: Vec(int) = [];
+    X64UnitImage(
+        status: -1, code: empty, reloc_offs: empty, reloc_syms: empty, reloc_addends: empty,
+        wipe_count: 0, cmov_count: 0, branch_count: 0, callee_count: 0, spill_slots: 0, sub_rsp: 0,
+    )
+}
+
+local x64_emit_body(
+    p2: Vec(int),
     ops: Vec(int),
     a0: Vec(int),
     a1: Vec(int),
     imm: Vec(int),
-    is_secret: Vec(int),
+    ra: X64RegAlloc,
     cryptosafe: bool,
-) -> int {
+) -> X64UnitImage {
+    local empty: Vec(int) = [];
     local n = ops.len;
-    if n < 1 || a0.len != n || a1.len != n || imm.len != n || is_secret.len != n {
-        -1
-    } else {
-        local chk = loop i {
-            while i < n;
-            initial ok = 1;
-            initial seen_non_param = 0;
-            initial has_secret = 0;
-            initial has_secret_wipe = 0;
-            initial has_ret = 0;
-            initial taint: Vec(int) = [];
-            local op = x64_get(ops, i, -1);
-            local u0 = x64_get(a0, i, -1);
-            local u1 = x64_get(a1, i, -1);
-            local u2 = x64_get(imm, i, 0);
-            local sec = x64_get(is_secret, i, 0);
-            local need_u0 = op >= 2 && op <= 15;
-            local need_u1 = (op >= 2 && op <= 7) || (op >= 11 && op <= 13);
-            local u0_in = u0 >= 0 && u0 < i;
-            local u1_in = u1 >= 0 && u1 < i;
-            local u2_in = u2 >= 0 && u2 < i;
-            local u0_t = if need_u0 && u0_in { x64_get(taint, u0, 0) } else { 0 };
-            local u1_t = if need_u1 && u1_in { x64_get(taint, u1, 0) } else { 0 };
-            local u2_t = if op == 7 && u2_in { x64_get(taint, u2, 0) } else { 0 };
-            local eff_sec = if op == 8 { 0 } else if sec != 0 || u0_t != 0 || u1_t != 0 || u2_t != 0 { 1 } else { 0 };
-            local bad_op = !x64_op_is_valid(op);
-            local bad_const = op == 0 && (u2 < -9223372036854775807 - 1 || u2 > 9223372036854775807);
-            local bad_param = op == 1 && (u2 < 0 || u2 > 15 || seen_non_param != 0);
-            local bad_call = op == 9 && u2 < 0;
-            local bad_br_imm = op == 15 && (u2 < -2147483648 || u2 > 2147483647);
-            local bad_crypto_div = cryptosafe && op == 5;
-            local bad_crypto_br = cryptosafe && op == 15 && (sec != 0 || u0_t != 0);
-            local bad_u0 = need_u0 && (!u0_in || !x64_op_produces_val(x64_get(ops, u0, 10)));
-            local bad_u1 = need_u1 && (!u1_in || !x64_op_produces_val(x64_get(ops, u1, 10)));
-            local bad_u2 = op == 7 && (!u2_in || !x64_op_produces_val(x64_get(ops, u2, 10)));
-            ok' = if ok == 0 || bad_op || bad_const || bad_param || bad_call || bad_br_imm || bad_crypto_div || bad_crypto_br || bad_u0 || bad_u1 || bad_u2 { 0 } else { 1 };
-            seen_non_param' = if op != 1 { 1 } else { seen_non_param };
-            has_secret' = if eff_sec != 0 { 1 } else { has_secret };
-            has_secret_wipe' = if op == 8 && u0_t != 0 { 1 } else { has_secret_wipe };
-            has_ret' = if op == 10 { 1 } else { has_ret };
-            taint' = taint.push(eff_sec);
-        };
-        if chk.ok == 0 || chk.has_ret == 0 || (cryptosafe && chk.has_secret != 0 && chk.has_secret_wipe == 0) {
-            -1
+    local body = loop i {
+        while i < n;
+        initial b = p2;
+        initial ro = empty;
+        initial rs = empty;
+        initial radd = empty;
+        initial wipes = 0;
+        initial cmovs = 0;
+        local op = x64_get(ops, i, 0);
+        local u0 = x64_get(a0, i, 0);
+        local u1 = x64_get(a1, i, 0);
+        local im = x64_get(imm, i, 0);
+        if op == 0 {
+            b' = x64_store_dst(emit_mov_imm64(b, 0, im), ra, i, 0);
+            ro' = ro; rs' = rs; radd' = radd; wipes' = wipes; cmovs' = cmovs;
+        } else if op == 1 {
+            local ar = x64_arg_reg(im);
+            local b1 = if ar >= 0 { emit_mov_rr(b, 0, ar) } else { emit_load_rbp(b, 0, 16 + (im - 6) * 8) };
+            b' = x64_store_dst(b1, ra, i, 0);
+            ro' = ro; rs' = rs; radd' = radd; wipes' = wipes; cmovs' = cmovs;
+        } else if op == 2 || op == 3 || op == 4 || op == 11 || op == 12 || op == 13 {
+            b' = x64_emit_alu_op(b, ra, i, op, u0, u1);
+            ro' = ro; rs' = rs; radd' = radd; wipes' = wipes; cmovs' = cmovs;
+        } else if op == 5 {
+            local b1 = x64_emit_div_guard(x64_load_op(x64_load_op(b, ra, u0, 0), ra, u1, 10));
+            b' = x64_store_dst(b1.push(72).push(153).push(73).push(247).push(250), ra, i, 0);
+            ro' = ro; rs' = rs; radd' = radd; wipes' = wipes; cmovs' = cmovs;
+        } else if op == 6 {
+            local b1 = x64_load_op(x64_load_op(b, ra, u0, 10), ra, u1, 11);
+            local b2 = emit_alu_rr(b1, 57, 10, 11)
+                .push(15).push(148).push(192).push(72).push(15).push(182).push(192);
+            b' = x64_store_dst(b2, ra, i, 0);
+            ro' = ro; rs' = rs; radd' = radd; wipes' = wipes; cmovs' = cmovs;
+        } else if op == 7 {
+            local b1 = x64_load_op(x64_load_op(x64_load_op(b, ra, im, 0), ra, u0, 10), ra, u1, 11);
+            local b2 = b1.push(77).push(133).push(210).push(73).push(15).push(69).push(195);
+            b' = x64_store_dst(b2, ra, i, 0);
+            ro' = ro; rs' = rs; radd' = radd; wipes' = wipes; cmovs' = cmovs + 1;
+        } else if op == 8 {
+            b' = x64_emit_wipe_op(b, ra, i, u0);
+            ro' = ro; rs' = rs; radd' = radd; wipes' = wipes + 1; cmovs' = cmovs;
+        } else if op == 9 {
+            local b1 = x64_load_op(b, ra, u0, 7).push(232);
+            local rel_off = b1.len;
+            b' = x64_store_dst(push_u32(b1, 0), ra, i, 0);
+            ro' = ro.push(rel_off); rs' = rs.push(im); radd' = radd.push(-4);
+            wipes' = wipes; cmovs' = cmovs;
+        } else if op == 14 {
+            b' = x64_store_dst(x64_load_op(b, ra, u0, 0).push(72).push(247).push(216), ra, i, 0);
+            ro' = ro; rs' = rs; radd' = radd; wipes' = wipes; cmovs' = cmovs;
         } else {
-            0
-        }
-    }
+            b' = x64_emit_ret_op(b, ra, u0, cryptosafe);
+            ro' = ro; rs' = rs; radd' = radd; wipes' = wipes; cmovs' = cmovs;
+        };
+    };
+    X64UnitImage(
+        status: 0, code: body.b, reloc_offs: body.ro, reloc_syms: body.rs, reloc_addends: body.radd,
+        wipe_count: body.wipes, cmov_count: body.cmovs, branch_count: 0,
+        callee_count: ra.callee_count, spill_slots: ra.spill_slots, sub_rsp: ra.sub_rsp,
+    )
 }
 
 x64_compile_fn(
@@ -292,134 +333,26 @@ x64_compile_fn(
     cryptosafe: bool,
     max_regs: int,
 ) -> X64UnitImage {
-    local empty: Vec(int) = [];
-    if x64_validate_ir(ops, a0, a1, imm, is_secret, cryptosafe) < 0 {
-        X64UnitImage(
-            status: -1, code: empty, reloc_offs: empty, reloc_syms: empty, reloc_addends: empty,
-            wipe_count: 0, cmov_count: 0, branch_count: 0, callee_count: 0, spill_slots: 0, sub_rsp: 0,
-        )
+    if lz_validate_ir(ops, a0, a1, imm, is_secret, cryptosafe) < 0 {
+        x64_empty_err()
     } else {
         local ra = x64_regalloc(ops, a0, a1, imm, max_regs);
         if ra.sub_rsp > 2147483647 {
-            X64UnitImage(
-                status: -1, code: empty, reloc_offs: empty, reloc_syms: empty, reloc_addends: empty,
-                wipe_count: 0, cmov_count: 0, branch_count: 0, callee_count: 0, spill_slots: 0, sub_rsp: 0,
-            )
+            x64_empty_err()
         } else {
             // Prologue: `push rbp; mov rbp, rsp; push callee...; sub rsp, sub_rsp`
-        local p0 = [85, 72, 137, 229];
-        local p1 = loop r {
-            while r < ra.callee_count;
-            initial b = p0;
-            b' = emit_push_reg(b, x64_pool_reg(r));
-        }.b;
-        local p2 = if ra.sub_rsp > 0 { push_u32(p1.push(72).push(129).push(236), ra.sub_rsp) } else { p1 };
-
-        local n = ops.len;
-        local body = loop i {
-            while i < n;
-            initial b = p2;
-            initial ro = empty;
-            initial rs = empty;
-            initial radd = empty;
-            initial wipes = 0;
-            initial cmovs = 0;
-            initial brs = 0;
-            local op = x64_get(ops, i, 0);
-            local u0 = x64_get(a0, i, 0);
-            local u1 = x64_get(a1, i, 0);
-            local im = x64_get(imm, i, 0);
-            if op == 0 {
-                // Const: movabs rax, imm64 -> dst
-                b' = x64_store_dst(emit_mov_imm64(b, 0, im), ra, i, 0);
-                ro' = ro; rs' = rs; radd' = radd; wipes' = wipes; cmovs' = cmovs; brs' = brs;
-            } else if op == 1 {
-                // Param(im): SysV arg reg 0..5 or stack `[rbp + 16 + (im - 6)*8]`
-                local ar = x64_arg_reg(im);
-                local b1 = if ar >= 0 { emit_mov_rr(b, 0, ar) } else { emit_load_rbp(b, 0, 16 + (im - 6) * 8) };
-                b' = x64_store_dst(b1, ra, i, 0);
-                ro' = ro; rs' = rs; radd' = radd; wipes' = wipes; cmovs' = cmovs; brs' = brs;
-            } else if op == 2 || op == 3 || op == 4 || op == 11 || op == 12 || op == 13 {
-                local b1 = x64_load_op(x64_load_op(b, ra, u0, 0), ra, u1, 10);
-                local b2 = if op == 2 {
-                    emit_alu_rr(b1, 1, 0, 10)
-                } else if op == 3 {
-                    emit_alu_rr(b1, 41, 0, 10)
-                } else if op == 4 {
-                    emit_imul_rr(b1, 0, 10)
-                } else if op == 11 {
-                    emit_alu_rr(b1, 33, 0, 10)
-                } else if op == 12 {
-                    emit_alu_rr(b1, 9, 0, 10)
-                } else {
-                    emit_alu_rr(b1, 49, 0, 10)
-                };
-                b' = x64_store_dst(b2, ra, i, 0);
-                ro' = ro; rs' = rs; radd' = radd; wipes' = wipes; cmovs' = cmovs; brs' = brs;
-            } else if op == 5 {
-                // Div (non-cryptosafe only): `cqo; idiv r10`
-                local b1 = x64_load_op(x64_load_op(b, ra, u0, 0), ra, u1, 10);
-                b' = x64_store_dst(b1.push(72).push(153).push(73).push(247).push(250), ra, i, 0);
-                ro' = ro; rs' = rs; radd' = radd; wipes' = wipes; cmovs' = cmovs; brs' = brs;
-            } else if op == 6 {
-                // CmpEq: `cmp r10, r11; sete al; movzx rax, al`
-                local b1 = x64_load_op(x64_load_op(b, ra, u0, 10), ra, u1, 11);
-                local b2 = emit_alu_rr(b1, 57, 10, 11).push(15).push(148).push(192).push(72).push(15).push(182).push(192);
-                b' = x64_store_dst(b2, ra, i, 0);
-                ro' = ro; rs' = rs; radd' = radd; wipes' = wipes; cmovs' = cmovs; brs' = brs;
-            } else if op == 7 {
-                // Select(cond=u0, t=u1, f=im): branchless `mov rax, f; test r10, r10; cmovne rax, r11`
-                local b1 = x64_load_op(x64_load_op(x64_load_op(b, ra, im, 0), ra, u0, 10), ra, u1, 11);
-                local b2 = b1.push(77).push(133).push(210).push(73).push(15).push(69).push(195);
-                b' = x64_store_dst(b2, ra, i, 0);
-                ro' = ro; rs' = rs; radd' = radd; wipes' = wipes; cmovs' = cmovs + 1; brs' = brs;
-            } else if op == 8 {
-                // Wipe(u0): scrub target reg/slot + scratch r10/r11 (NEVER elided!)
-                local tr = x64_get(ra.vreg_reg, u0, -1);
-                local b1 = if tr >= 0 {
-                    emit_alu_rr(b, 49, tr, tr)
-                } else {
-                    emit_zero_rbp(b, -8 * (ra.callee_count + x64_get(ra.vreg_spill, u0, 0) + 1))
-                };
-                local b2 = emit_alu_rr(emit_alu_rr(b1, 49, 10, 10), 49, 11, 11);
-                b' = x64_store_dst(b2, ra, i, 10);
-                ro' = ro; rs' = rs; radd' = radd; wipes' = wipes + 1; cmovs' = cmovs; brs' = brs;
-            } else if op == 9 {
-                // Call(arg0=u0, sym=im): `mov rdi, arg0; call rel32` + Patchable UnitImage relocation
-                local b1 = x64_load_op(b, ra, u0, 7).push(232);
-                local rel_off = b1.len;
-                local b2 = x64_store_dst(push_u32(b1, 0), ra, i, 0);
-                b' = b2;
-                ro' = ro.push(rel_off); rs' = rs.push(im); radd' = radd.push(-4);
-                wipes' = wipes; cmovs' = cmovs; brs' = brs;
-            } else if op == 14 {
-                // Neg(u0): `neg rax`
-                local b1 = x64_load_op(b, ra, u0, 0).push(72).push(247).push(216);
-                b' = x64_store_dst(b1, ra, i, 0);
-                ro' = ro; rs' = rs; radd' = radd; wipes' = wipes; cmovs' = cmovs; brs' = brs;
-            } else if op == 15 {
-                // BranchIf (non-secret only): `test r10, r10; jne rel32`
-                local b1 = push_u32(x64_load_op(b, ra, u0, 10).push(77).push(133).push(210).push(15).push(133), im);
-                b' = b1;
-                ro' = ro; rs' = rs; radd' = radd; wipes' = wipes; cmovs' = cmovs; brs' = brs + 1;
+            local p0 = [85, 72, 137, 229];
+            local p1 = loop r {
+                while r < ra.callee_count;
+                initial b = p0;
+                b' = emit_push_reg(b, x64_pool_reg(r));
+            }.b;
+            local p2 = if ra.sub_rsp > 0 {
+                push_u32(p1.push(72).push(129).push(236), ra.sub_rsp)
             } else {
-                // Ret(u0): move return to rax, restore stack & callee-saved regs, `pop rbp; ret`
-                local b1 = x64_load_op(b, ra, u0, 0);
-                local b2 = if ra.sub_rsp > 0 { push_u32(b1.push(72).push(129).push(196), ra.sub_rsp) } else { b1 };
-                local b3 = loop r {
-                    while r < ra.callee_count;
-                    initial pb = b2;
-                    pb' = emit_pop_reg(pb, x64_pool_reg(ra.callee_count - 1 - r));
-                }.pb;
-                b' = b3.push(93).push(195);
-                ro' = ro; rs' = rs; radd' = radd; wipes' = wipes; cmovs' = cmovs; brs' = brs;
+                p1
             };
-        };
-            X64UnitImage(
-                status: 0, code: body.b, reloc_offs: body.ro, reloc_syms: body.rs, reloc_addends: body.radd,
-                wipe_count: body.wipes, cmov_count: body.cmovs, branch_count: body.brs,
-                callee_count: ra.callee_count, spill_slots: ra.spill_slots, sub_rsp: ra.sub_rsp,
-            )
+            x64_emit_body(p2, ops, a0, a1, imm, ra, cryptosafe)
         }
     }
 }
@@ -454,16 +387,30 @@ x64_bench_compile(n: int) -> int {
 x64_self_check() -> int {
     // 1. Public arithmetic fn: `(a + b) * 3 - b`
     local im1 = x64_compile_fn([1, 1, 2, 0, 4, 3, 10], [0, 0, 0, 0, 2, 4, 5], [0, 0, 1, 0, 3, 1, 0], [0, 1, 0, 3, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0], false, 5);
-    // 2. `@cryptosafe` branchless `cmovne` select + mandatory `Wipe` barrier
-    local im2 = x64_compile_fn([1, 1, 1, 7, 8, 10], [0, 0, 0, 0, 0, 3], [0, 0, 0, 1, 0, 0], [0, 1, 2, 2, 0, 0], [1, 1, 1, 1, 0, 0], true, 5);
-    // 3. Fail-closed `@cryptosafe` rejection of `Div` (op 5) and secret `BranchIf` (op 15)
+    // 2. `@cryptosafe` branchless `cmovne` select + complete per-secret `Wipe` barriers
+    local im2 = x64_compile_fn(
+        [1, 1, 1, 7, 8, 8, 8, 10],
+        [0, 0, 0, 0, 0, 1, 2, 3],
+        [0, 0, 0, 1, 0, 0, 0, 0],
+        [0, 1, 2, 2, 0, 0, 0, 0],
+        [1, 1, 1, 1, 0, 0, 0, 0],
+        true,
+        5,
+    );
+    // 3. Fail-closed `@cryptosafe` rejection of `Div` (op 5) and `BranchIf` (op 15)
     local bad_div = x64_compile_fn([1, 1, 5, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [1, 1, 1, 0], true, 5);
     local bad_br = x64_compile_fn([1, 15, 10], [0, 0, 0], [0, 0, 0], [0, 4, 0], [1, 0, 0], true, 5);
     // 4. Patchable `UnitImage` reloc recording (`Call`) + forced-spill framing (`max_regs = 2`)
     local im3 = x64_compile_fn([1, 9, 10], [0, 0, 1], [0, 0, 0], [0, 0, 0], [0, 0, 0], false, 5);
     local im_sp = x64_compile_fn([1, 1, 1, 1, 2, 2, 2, 10], [0, 0, 0, 0, 0, 4, 5, 6], [0, 0, 0, 0, 1, 2, 3, 0], [0, 1, 2, 3, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0], false, 2);
     local ok1 = if im1.status == 0 && im1.code.len > 16 { 1 } else { 0 };
-    local ok2 = if im2.status == 0 && im2.cmov_count == 1 && im2.wipe_count == 1 && im2.branch_count == 0 { 1 } else { 0 };
+    local ok2 = if im2.status == 0 && im2.cmov_count == 1
+        && im2.wipe_count == 3 && im2.branch_count == 0
+    {
+        1
+    } else {
+        0
+    };
     local ok3 = if bad_div.status == -1 && bad_br.status == -1 { 1 } else { 0 };
     local ok4 = if im3.reloc_offs.len == 1 && im_sp.status == 0 && im_sp.spill_slots >= 2 && ((im_sp.callee_count * 8 + im_sp.sub_rsp) mod 16) == 0 { 1 } else { 0 };
     (ok1 + ok2 + ok3 + ok4) * 10000 + im1.code.len + im2.code.len

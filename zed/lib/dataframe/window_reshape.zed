@@ -330,18 +330,18 @@ local wr_sort_unique_i(xs: Vec(int)) -> Vec(int) {
     } else {
         local srt = loop pass {
             initial cur = xs; initial width = 1;
-            while pass < 30 && width < n;
+            while width < n;
             local m = loop blk {
-                initial dst = cur; initial lo = 0;
+                initial dst: Vec(int) = []; initial lo = 0;
                 while blk < n && lo < n;
                 local mid = if lo + width < n { lo + width } else { n };
                 local hi = if lo + width * 2 < n { lo + width * 2 } else { n };
                 local run = loop step {
-                    initial out = dst; initial li = lo; initial ri = mid; initial di = lo;
+                    initial out = dst; initial li = lo; initial ri = mid;
                     while step < hi - lo;
                     local tl = ri >= hi || (li < mid && wr_gi(cur, li, 0) <= wr_gi(cur, ri, 0));
-                    out' = wr_si(out, di, if tl { wr_gi(cur, li, 0) } else { wr_gi(cur, ri, 0) });
-                    li' = if tl { li + 1 } else { li }; ri' = if tl { ri } else { ri + 1 }; di' = di + 1;
+                    out' = out.push(if tl { wr_gi(cur, li, 0) } else { wr_gi(cur, ri, 0) });
+                    li' = if tl { li + 1 } else { li }; ri' = if tl { ri } else { ri + 1 };
                 };
                 dst' = run.out; lo' = lo + width * 2;
             };

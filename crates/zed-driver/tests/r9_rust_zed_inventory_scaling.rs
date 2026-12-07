@@ -19,15 +19,16 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "support/r9_inventory_ledger.rs"]
+mod ledger;
+
 use std::error::Error;
 use std::fs;
-use std::hint::black_box;
 use std::path::Path;
-use zed_hash::FastHashSet;
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
-    ScalingReport, WorkExpectation, check_scaling,
+    ScalingReport, WorkExpectation, black_box, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source};
@@ -326,41 +327,58 @@ fn bench_linear_sweeps(h: &CompiledHarness) -> BenchRes {
     )?;
     assert_linear(&r_zed, BytesExpectation::MustAllocate)?;
 
+    let build_ledger_md = |n: usize| -> String {
+        let mut s = String::with_capacity(n * 96 + 256);
+        s.push_str("### 22-Crate Parity Rollup\n");
+        s.push_str("| Crate | Files | LOC | Parity | Sealed | Inflight | Host | Target |\n");
+        s.push_str("| --- | --- | --- | --- | --- | --- | --- | --- |\n");
+        let total_loc: usize = (0..n).map(|i| 100 + (i % 300)).sum();
+        s.push_str(&format!(
+            "| `zed-check` | {n} | {total_loc} | {n} | 0 | 0 | 0 | `zed/compiler/check.zed` |\n"
+        ));
+        s.push_str("## 4. Tracked In-Flight Prefixes\n");
+        s.push_str("| Prefix | Owner | Status | Notes |\n| --- | --- | --- | --- |\n");
+        s.push_str("| `crates/zed-check/src/inflight/` | `ring` | `open` | `ok` |\n");
+        s.push_str("## 5. Exhaustive Mechanical Manifest\n");
+        s.push_str("| Crate | Path | LOC | Class | Target | Status |\n| --- | --- | --- | --- | --- | --- |\n");
+        for i in 0..n {
+            s.push_str(&format!(
+                "| `zed-check` | `crates/zed-check/src/m_{i:04}.rs` | {} | `PARITY_COMPLETE_R8_01` | `zed/compiler/check.zed` | `R8-01/sealed` |\n",
+                100 + (i % 300)
+            ));
+        }
+        s
+    };
+    let check_256 = ledger::parse_parity_ledger(&build_ledger_md(256))?;
+    assert_eq!(check_256.manifest.len(), 256);
+    assert_eq!(check_256.rollups.len(), 1);
+    let r0 = check_256.rollups.get("zed-check").ok_or("missing rollup")?;
+    assert_eq!(
+        (r0.files, r0.parity, r0.sealed, r0.inflight, r0.host_only),
+        (256, 256, 0, 0, 0)
+    );
+    assert!(r0.loc > 0);
+    let m0 = &check_256.manifest[0];
+    assert_eq!(
+        (m0.crate_name.as_str(), m0.class_name.as_str()),
+        ("zed-check", "PARITY_COMPLETE_R8_01")
+    );
+    assert!(m0.loc > 0 && !m0.target.is_empty() && !m0.path.is_empty());
+    assert!(
+        check_256
+            .inflight_prefixes
+            .iter()
+            .any(|p| ledger::prefix_covers("crates/zed-check/src/inflight/a.rs", p))
+    );
     let r_md = check_scaling(
         "r9_inventory_rust_ledger_parse_256_to_2048",
         256,
         8,
-        |n| {
-            let mut s = String::with_capacity(n * 96);
-            for i in 0..n {
-                s.push_str(&format!(
-                    "| `zed-check` | `crates/zed-check/src/m_{i:04}.rs` | {} | `PARITY_COMPLETE_R8_01` | `zed/compiler/check.zed` | `R8-01/sealed` |\n",
-                    100 + (i % 300)
-                ));
-            }
-            (n, s)
-        },
-        |(expected_n, md)| {
-            let mut seen: FastHashSet<&str> = FastHashSet::default();
-            let mut loc_sum = 0usize;
-            for line in md.lines() {
-                let mut cols = line.split('|').skip(1);
-                let _crate_c = cols.next();
-                let path_c = cols.next().map_or("", str::trim);
-                let loc_c = cols.next().map_or("", str::trim);
-                assert!(
-                    seen.insert(path_c),
-                    "unexpected duplicate path in bench fixture"
-                );
-                let parsed = loc_c.parse::<usize>().ok();
-                assert!(parsed.is_some(), "invalid LOC in bench fixture: `{loc_c}`");
-                if let Some(v) = parsed {
-                    loc_sum += v;
-                }
-            }
-            assert_eq!(seen.len(), *expected_n);
-            assert!(loc_sum >= *expected_n * 100);
-            black_box((seen.len(), loc_sum))
+        build_ledger_md,
+        |md| {
+            let parsed = ledger::parse_parity_ledger(md);
+            let cnt = parsed.as_ref().map_or(0, |l| l.manifest.len());
+            black_box(cnt)
         },
     )?;
     assert_linear(&r_md, BytesExpectation::MustAllocate)

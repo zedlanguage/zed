@@ -804,10 +804,10 @@ main() -> int = wr_self_check();
 #[test]
 fn r9_dataframe_io_codecs_and_matrix_ols_vs_rust_oracle() -> TestRes {
     let json5_arr_bytes = bytes_lit(
-        "\u{FEFF}// hdr\r\n[\r\n  /* r0 */ { \"a:b,c}d\": 1e3, 'e\\'f:g': 1.5e-2, _c2: +5.e-1, },\r  { c0: 0x10, $c1: .5e2, c2: Infinity, },\r\n]\n",
+        "\u{FEFF}// hdr\r\n[\r\n  /* r0 */ { \"a:b,c}d\": 1e3, 'e\\'f:g': 1.5e-2, _c2: +5.e-1, },\r  { _c2: Infinity, \"a:b,c}d\": 0x10, 'e\\'f:g': .5e2, },\r\n]\n",
     );
     let json5_ndj_bytes = bytes_lit(
-        "\u{FEFF}// ndj\r\n{ \"a:b,c}d\": 2E+4, c1: 5.e-1, }\r\n/* mid */\r\n{ 'e\\'f': -0x10, c1: null, }\r",
+        "\u{FEFF}// ndj\r\n{ \"a:b,c}d\": 2E+4, $c1: 5.e-1, }\r\n/* mid */\r\n{ $c1: null, \"a:b,c}d\": -0x10, }\r",
     );
     let bom_crlf_tsv = bytes_lit("\u{FEFF}\n\na\tb\r\n1e3\t2.5e-1\r-16\t\r\n");
     let bad_inf_json = bytes_lit("[{ a: Infantry }]");
@@ -922,7 +922,7 @@ main() -> int = df_self_check() + iot_self_check();
     assert_eq!(
         io_got,
         vec![
-            0, 2, 2, 1, 0, 0, -2, 0, 2, 0, -1, 0, 1, 1, 1, -1, 1, 0, 0, -2, -2, -2, -2, -1, -1, 0,
+            0, 2, 2, 1, 0, 0, -2, 0, 2, 0, -2, 0, 1, 1, 1, -1, 1, 0, 0, -2, -2, -2, -2, -1, -1, 0,
             0, -2
         ]
     );

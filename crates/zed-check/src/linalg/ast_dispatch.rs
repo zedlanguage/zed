@@ -18,8 +18,8 @@ use super::ast_check::{AstLinalgType, extract_str_expr};
 use super::ast_eval::LinalgEvalCtx;
 use super::ast_unify::CallUnifierMap;
 use super::contraction::{
-    CheckedLinalgResult, check_batched_matmul, check_dot_op, check_frobenius_norm_op,
-    check_hurwitz_cross, check_hurwitz_cross_exact, check_matvec, check_norm2_op, check_outer,
+    CheckedLinalgResult, check_dot_op, check_frobenius_norm_op, check_hurwitz_cross,
+    check_hurwitz_cross_exact, check_matvec, check_norm2_op, check_outer, check_spec_matmul,
 };
 use super::einsum::{EinsumSpec, check_einsum};
 use super::matrix_ops::{
@@ -207,7 +207,7 @@ fn dispatch_binary_linalg(
     let ta = map.remap_tensor(&a.tensor, &ctx.constraints.resolved_consts);
     let tb = map.remap_tensor(&b.tensor, &ctx.constraints.resolved_consts);
     let res = match name {
-        "matmul" => check_batched_matmul(
+        "matmul" => check_spec_matmul(
             &mut map.local,
             ctx.env,
             &ta,

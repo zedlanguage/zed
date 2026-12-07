@@ -43,7 +43,22 @@ json_skip_ws(raw: [int], start: int) -> int {
     lp.cur
 }
 
-// Scans an RFC 8259 string starting at `"`; returns next offset, `-1` on syntax error, `-2` on bad escape/surrogate.
+// RFC 3629 §4 UTF-8 validator: returns code point byte length (1..4) or -1.
+local cw_utf8_step(raw: [int], p: int, n: int) -> int {
+    local b0 = if p >= 0 && p < n { raw[p] else #outOfBounds -> -1 } else { -1 };
+    if b0 < 0 || b0 > 0xF4 || b0 == 0xC0 || b0 == 0xC1 || (b0 >= 0x80 && b0 < 0xC2) { -1 }
+    else if b0 < 0x80 { 1 }
+    else if b0 < 0xE0 { if p + 1 < n && bitAnd(raw[p + 1] else #outOfBounds -> 0, 0xC0) == 0x80 { 2 } else { -1 } }
+    else if b0 < 0xF0 {
+        local b1 = raw[p + 1] else #outOfBounds -> 0;
+        if p + 2 < n && bitAnd(b1, 0xC0) == 0x80 && bitAnd(raw[p + 2] else #outOfBounds -> 0, 0xC0) == 0x80 && !(b0 == 0xE0 && b1 < 0xA0) && !(b0 == 0xED && b1 >= 0xA0) { 3 } else { -1 }
+    } else {
+        local b1 = raw[p + 1] else #outOfBounds -> 0;
+        if p + 3 < n && bitAnd(b1, 0xC0) == 0x80 && bitAnd(raw[p + 2] else #outOfBounds -> 0, 0xC0) == 0x80 && bitAnd(raw[p + 3] else #outOfBounds -> 0, 0xC0) == 0x80 && !(b0 == 0xF0 && b1 < 0x90) && !(b0 == 0xF4 && b1 >= 0x90) { 4 } else { -1 }
+    }
+}
+
+// Scans an RFC 8259 string starting at `"`; returns next offset, `-1` on syntax/UTF-8 error, `-2` on bad escape/surrogate.
 json_scan_string(raw: [int], start: int) -> int {
     local n = raw.len();
     if start >= n || (raw[start] else #outOfBounds -> 0) != 34 {
@@ -73,33 +88,18 @@ json_scan_string(raw: [int], start: int) -> int {
                 local b_u = raw[pos + 7] else #outOfBounds -> -1;
                 local lo = if b_sl == 92 && b_u == 117 { json_parse_hex4(raw, pos + 8) } else { -1 };
                 lo >= 0xDC00 && lo <= 0xDFFF
-            } else {
-                true
-            };
-            local esc_err = is_esc && (
-                (!simple_esc && !is_u)
-                || (is_u && (cp < 0 || is_lo_sur || (is_hi_sur && !pair_ok)))
-            );
+            } else { true };
+            local esc_err = is_esc && ((!simple_esc && !is_u) || (is_u && (cp < 0 || is_lo_sur || (is_hi_sur && !pair_ok))));
+            local u8 = if !is_eof && !is_end && !is_ctl && !is_esc && b >= 128 { cw_utf8_step(raw, pos, n) } else { 1 };
 
-            err' = if is_eof {
-                -1
-            } else if is_ctl || esc_err {
-                -2
-            } else {
-                0
-            };
+            err' = if is_eof || u8 < 0 { -1 } else if is_ctl || esc_err { -2 } else { 0 };
             done' = is_end;
-            pos' = if is_end {
-                pos + 1
-            } else if is_esc && simple_esc {
-                pos + 2
-            } else if is_u && is_hi_sur && pair_ok {
-                pos + 12
-            } else if is_u && cp >= 0 && !is_lo_sur {
-                pos + 6
-            } else {
-                pos + 1
-            };
+            pos' = if is_end { pos + 1 }
+                else if is_esc && simple_esc { pos + 2 }
+                else if is_u && is_hi_sur && pair_ok { pos + 12 }
+                else if is_u && cp >= 0 && !is_lo_sur { pos + 6 }
+                else if u8 > 1 { pos + u8 }
+                else { pos + 1 };
         };
         if lp.err != 0 { lp.err } else if lp.done { lp.pos } else { -1 }
     }
@@ -331,35 +331,35 @@ json_validate_bytes(
 
 json_hex_digit(n: int) -> int = if n < 10 { 48 + n } else { 87 + n };
 
-json_encode_string(raw: [int]) -> [int] {
-    local lp = loop i {
+local cw_push_span(out: [int], raw: [int], p: int, len: int) -> [int] =
+    if len == 2 { out.push(raw[p] else #outOfBounds -> 0).push(raw[p + 1] else #outOfBounds -> 0) }
+    else if len == 3 { out.push(raw[p] else #outOfBounds -> 0).push(raw[p + 1] else #outOfBounds -> 0).push(raw[p + 2] else #outOfBounds -> 0) }
+    else { out.push(raw[p] else #outOfBounds -> 0).push(raw[p + 1] else #outOfBounds -> 0).push(raw[p + 2] else #outOfBounds -> 0).push(raw[p + 3] else #outOfBounds -> 0) };
+
+json_encode_string(raw: [int]) -> [int] | #jsonSyntaxError {
+    local n = raw.len();
+    local lp = loop {
+        initial p = 0;
         initial out: [int] = [34];
-        while i < raw.len();
-        local b = bitAnd(raw[i] else #outOfBounds -> 0, 0xFF);
-        out' = if b == 34 || b == 92 {
-            out.push(92).push(b)
-        } else if b == 8 {
-            out.push(92).push(98)
-        } else if b == 12 {
-            out.push(92).push(102)
-        } else if b == 10 {
-            out.push(92).push(110)
-        } else if b == 13 {
-            out.push(92).push(114)
-        } else if b == 9 {
-            out.push(92).push(116)
-        } else if b < 32 {
-            out.push(92)
-                .push(117)
-                .push(48)
-                .push(48)
-                .push(json_hex_digit(shr(b, 4)))
-                .push(json_hex_digit(bitAnd(b, 15)))
-        } else {
-            out.push(b)
-        };
+        initial bad = false;
+        while p < n && !bad;
+        local b = raw[p] else #outOfBounds -> -1;
+        local u8 = if b >= 128 { cw_utf8_step(raw, p, n) } else if b < 0 { -1 } else { 1 };
+        bad' = u8 < 0;
+        out' = if u8 < 0 { out }
+            else if b == 34 || b == 92 { out.push(92).push(b) }
+            else if b == 8 { out.push(92).push(98) }
+            else if b == 12 { out.push(92).push(102) }
+            else if b == 10 { out.push(92).push(110) }
+            else if b == 13 { out.push(92).push(114) }
+            else if b == 9 { out.push(92).push(116) }
+            else if b < 32 {
+                out.push(92).push(117).push(48).push(48).push(json_hex_digit(shr(b, 4))).push(json_hex_digit(bitAnd(b, 15)))
+            } else if u8 > 1 { cw_push_span(out, raw, p, u8) }
+            else { out.push(b) };
+        p' = if u8 > 0 { p + u8 } else { p };
     };
-    lp.out.push(34)
+    if lp.bad { #jsonSyntaxError } else { lp.out.push(34) }
 }
 
 // --- 3. Benchmark Entrypoint & Self-Check ---
@@ -383,7 +383,7 @@ json_self_check() -> int {
     local st_ok = json_validate_bytes(j_ok, 16) else (#jsonSyntaxError | #jsonDepthExceeded | #jsonInvalidEscape | #jsonTrailingBytes) -> json_empty_stats();
     local st_lead0 = json_validate_bytes([48, 49], 16) else (#jsonSyntaxError | #jsonDepthExceeded | #jsonInvalidEscape | #jsonTrailingBytes) -> json_empty_stats();
     local st_depth = json_validate_bytes([91, 91, 91, 93, 93, 93], 2) else (#jsonSyntaxError | #jsonDepthExceeded | #jsonInvalidEscape | #jsonTrailingBytes) -> json_empty_stats();
-    local enc_s = json_encode_string([0, 8, 12, 97, 10, 98]);
+    local enc_s = json_encode_string([0, 8, 12, 97, 10, 98]) else #jsonSyntaxError -> [];
     local st_enc = json_validate_bytes(enc_s, 4) else (#jsonSyntaxError | #jsonDepthExceeded | #jsonInvalidEscape | #jsonTrailingBytes) -> json_empty_stats();
     local ok1 = if st_ok.values == 6 && st_ok.max_observed_depth == 2 && st_enc.values == 1 { 1 } else { 0 };
     local ok2 = if st_lead0.values == 0 && st_depth.values == 0 { 1 } else { 0 };

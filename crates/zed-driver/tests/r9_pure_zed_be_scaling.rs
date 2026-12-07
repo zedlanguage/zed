@@ -139,8 +139,9 @@ fn assert_report(
 
 #[test]
 fn r9_pure_zed_be_pmu_scaling_and_negative_controls() -> TestRes {
+    let common = read_stripped("zed/backend/lowzir_common.zed")?;
     let x64_src = format!(
-        "{}\n\n{}\n\n{}\n",
+        "{common}\n\n{}\n\n{}\n\n{}\n",
         read_stripped("zed/backend/native_x64.zed")?,
         read_stripped("zed/backend/x64/elf64.zed")?,
         r#"
@@ -173,7 +174,7 @@ main() -> int = x64_bench_full_elf(8);
     );
 
     let arm64_src = format!(
-        "{}\n\n{}\n\n{}\n",
+        "{common}\n\n{}\n\n{}\n\n{}\n",
         read_stripped("zed/backend/native_arm64.zed")?,
         read_stripped("zed/backend/arm64/macho64.zed")?,
         r#"

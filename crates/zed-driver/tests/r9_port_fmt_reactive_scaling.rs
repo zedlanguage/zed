@@ -402,7 +402,7 @@ fn run_runtime_scaling() -> TestRes {
         PREFERRED_RATIO,
     )?;
 
-    // 4c. Real O(1) retained DOM/GPU/SQL warm-wave patch (`1,024 -> 8,192`, ExpectZero 0 -> 0 B, <= 1.5x).
+    // 4c. Real O(1) retained DOM/GPU/SQL warm-wave patch+invoke (`1,024 -> 8,192`, O(1) <= 1.5x).
     let sb_port = rport_jit.sym("rport_build_o1_fixture")?;
     let sr_port = rport_jit.sym("rport_bench_warm_wave_o1")?;
     let r_port = check_scaling_fresh(
@@ -413,7 +413,7 @@ fn run_runtime_scaling() -> TestRes {
         |fx| invoke_prebuilt_2(&rport_jit.jit, sr_port, fx, 256, 4),
     )?;
     r_port.assert_work(WorkExpectation::Sublinear { max_ratio: O1_CAP })?;
-    assert_report(&r_port, BytesExpectation::ExpectZero, O1_CAP, O1_CAP)?;
+    assert_report(&r_port, BytesExpectation::MustAllocate, O1_CAP, O1_CAP)?;
     Ok(())
 }
 

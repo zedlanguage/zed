@@ -1,112 +1,269 @@
 // Ring-2 `@cryptosafe` constant-time Montgomery Curve25519 / X25519
-// (`mod 2^255 - 19`, RFC 7748 §5 & §6.1, `R9-02c/ring2-crypto`).
-// All field operations use strictly division-free, branchless pseudo-Mersenne
-// reduction (zero `mod`, zero `div`, zero secret branches).
+// (`mod 2^255 - 19`, RFC 7748 §5 & §6.1, `R9-02c/ring2-crypto`, `design/04-04 §7.3`).
+// Uses 5-limb radix-2^51 arithmetic (`struct Fe`) and a 32-byte clamped scalar array
+// so every secret-dependent integer intermediate is statically proved `< 2^116 < 2^128`.
 
-// --- 1. Division-Free Branchless Field Arithmetic over GF(2^255 - 19) ---
+// --- 1. 5-Limb Radix-2^51 Branchless Field Arithmetic over GF(2^255 - 19) ---
 
-fe_prime() -> int = shl(1, 255) - 19;
-
-fe_mask255() -> int = shl(1, 255) - 1;
-
-// Branchless canonical reduction for `0 <= x < 2 * p`: subtracts `p` iff `x >= p`.
-@cryptosafe
-fe_csub_p(x: int with taint(#secret), p: int) -> int {
-    local ge = bitAnd(shr(x + 19, 255), 1);
-    x - ge * p
+struct Fe {
+    l0: int = 0,
+    l1: int = 0,
+    l2: int = 0,
+    l3: int = 0,
+    l4: int = 0,
 }
-
-// Division-free branchless pseudo-Mersenne reduction for `0 <= x < 2^512`.
-@cryptosafe
-fe_reduce(x: int with taint(#secret), p: int, mask: int) -> int {
-    local x1 = bitAnd(x, mask) + shr(x, 255) * 19;
-    local x2 = bitAnd(x1, mask) + shr(x1, 255) * 19;
-    fe_csub_p(x2, p)
-}
-
-@cryptosafe
-fe_add(a: int with taint(#secret), b: int with taint(#secret), p: int) -> int =
-    fe_csub_p(a + b, p);
-
-@cryptosafe
-fe_sub(a: int with taint(#secret), b: int with taint(#secret), p: int) -> int =
-    fe_csub_p(a + p - b, p);
-
-@cryptosafe
-fe_mul(a: int with taint(#secret), b: int with taint(#secret), p: int, mask: int) -> int =
-    fe_reduce(a * b, p, mask);
 
 struct FePair {
-    lo: int = 0,
-    hi: int = 0,
+    lo: Fe,
+    hi: Fe,
 }
 
-// Strictly branchless constant-time field swap (`swap` in `{0, 1}`; zero secret branches).
+local fe_m51() -> int = 0x7_FFFF_FFFF_FFFF;
+local fe_m52() -> int = 0xF_FFFF_FFFF_FFFF;
+
+local fe_make(l0: int, l1: int, l2: int, l3: int, l4: int) -> Fe =
+    Fe(l0: l0, l1: l1, l2: l2, l3: l3, l4: l4);
+
+// Division-free branchless carry chain reducing 5 bounded `< 2^115` accumulators to `< 2^52`.
 @cryptosafe
-fe_cswap(
-    swap: int with taint(#secret),
-    a: int with taint(#secret),
-    b: int with taint(#secret),
-) -> FePair {
-    local s = bitAnd(swap, 1);
-    local ns = 1 - s;
-    { lo: a * ns + b * s, hi: b * ns + a * s }
+fe_carry(
+    t0: int with taint(#secret),
+    t1: int with taint(#secret),
+    t2: int with taint(#secret),
+    t3: int with taint(#secret),
+    t4: int with taint(#secret),
+) -> Fe {
+    local m115 = 0x7_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF;
+    local m51 = 0x7_FFFF_FFFF_FFFF;
+    local s0 = bitAnd(t0, m115);
+    local c0 = shr(s0, 51);
+    local r0 = bitAnd(s0, m51);
+    local s1 = bitAnd(t1, m115) + c0;
+    local c1 = shr(s1, 51);
+    local r1 = bitAnd(s1, m51);
+    local s2 = bitAnd(t2, m115) + c1;
+    local c2 = shr(s2, 51);
+    local r2 = bitAnd(s2, m51);
+    local s3 = bitAnd(t3, m115) + c2;
+    local c3 = shr(s3, 51);
+    local r3 = bitAnd(s3, m51);
+    local s4 = bitAnd(t4, m115) + c3;
+    local c4 = shr(s4, 51);
+    local r4 = bitAnd(s4, m51);
+    local u0 = r0 + c4 * 19;
+    local c0b = shr(u0, 51);
+    fe_make(bitAnd(u0, m51), r1 + c0b, r2, r3, r4)
 }
 
-// Constant-time Fermat inversion `z^(p - 2) mod p` over public exponent `p - 2 = 2^255 - 21`.
 @cryptosafe
-fe_inv(z: int with taint(#secret), p: int, mask: int) -> int {
-    local exp = p - 2;
+fe_add(a: Fe, b: Fe) -> Fe {
+    local m = 0xF_FFFF_FFFF_FFFF;
+    fe_carry(
+        bitAnd(a.l0, m) + bitAnd(b.l0, m),
+        bitAnd(a.l1, m) + bitAnd(b.l1, m),
+        bitAnd(a.l2, m) + bitAnd(b.l2, m),
+        bitAnd(a.l3, m) + bitAnd(b.l3, m),
+        bitAnd(a.l4, m) + bitAnd(b.l4, m),
+    )
+}
+
+// Adds `4 * (2^255 - 19)` bias before subtracting so every limb stays strictly positive.
+@cryptosafe
+fe_sub(a: Fe, b: Fe) -> Fe {
+    local m = 0xF_FFFF_FFFF_FFFF;
+    local p4_0 = 0x1F_FFFF_FFFF_FFB4;
+    local p4_n = 0x1F_FFFF_FFFF_FFFC;
+    fe_carry(
+        (bitAnd(a.l0, m) + p4_0) - bitAnd(b.l0, m),
+        (bitAnd(a.l1, m) + p4_n) - bitAnd(b.l1, m),
+        (bitAnd(a.l2, m) + p4_n) - bitAnd(b.l2, m),
+        (bitAnd(a.l3, m) + p4_n) - bitAnd(b.l3, m),
+        (bitAnd(a.l4, m) + p4_n) - bitAnd(b.l4, m),
+    )
+}
+
+// Schoolbook 5x51-bit multiplication mod `2^255 - 19` (every product sum `< 2^111 < 2^128`).
+@cryptosafe
+fe_mul(a: Fe, b: Fe) -> Fe {
+    local m = 0xF_FFFF_FFFF_FFFF;
+    local a0 = bitAnd(a.l0, m);
+    local a1 = bitAnd(a.l1, m);
+    local a2 = bitAnd(a.l2, m);
+    local a3 = bitAnd(a.l3, m);
+    local a4 = bitAnd(a.l4, m);
+    local b0 = bitAnd(b.l0, m);
+    local b1 = bitAnd(b.l1, m);
+    local b2 = bitAnd(b.l2, m);
+    local b3 = bitAnd(b.l3, m);
+    local b4 = bitAnd(b.l4, m);
+    local b1_19 = b1 * 19;
+    local b2_19 = b2 * 19;
+    local b3_19 = b3 * 19;
+    local b4_19 = b4 * 19;
+    local t0 = a0 * b0 + a1 * b4_19 + a2 * b3_19 + a3 * b2_19 + a4 * b1_19;
+    local t1 = a0 * b1 + a1 * b0 + a2 * b4_19 + a3 * b3_19 + a4 * b2_19;
+    local t2 = a0 * b2 + a1 * b1 + a2 * b0 + a3 * b4_19 + a4 * b3_19;
+    local t3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * b4_19;
+    local t4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
+    fe_carry(t0, t1, t2, t3, t4)
+}
+
+@cryptosafe
+fe_mul_a24(a: Fe) -> Fe {
+    local m = 0xF_FFFF_FFFF_FFFF;
+    fe_carry(
+        bitAnd(a.l0, m) * 121665,
+        bitAnd(a.l1, m) * 121665,
+        bitAnd(a.l2, m) * 121665,
+        bitAnd(a.l3, m) * 121665,
+        bitAnd(a.l4, m) * 121665,
+    )
+}
+
+// Strictly branchless constant-time swap with nonnegative 52-bit mask (zero secret branches).
+@cryptosafe
+fe_cswap(swap: int with taint(#secret), a: Fe, b: Fe) -> FePair {
+    local m52 = 0xF_FFFF_FFFF_FFFF;
+    local mask = bitAnd(swap, 1) * m52;
+    local a0 = bitAnd(a.l0, m52); local b0 = bitAnd(b.l0, m52); local d0 = bitAnd(bitXor(a0, b0), mask);
+    local a1 = bitAnd(a.l1, m52); local b1 = bitAnd(b.l1, m52); local d1 = bitAnd(bitXor(a1, b1), mask);
+    local a2 = bitAnd(a.l2, m52); local b2 = bitAnd(b.l2, m52); local d2 = bitAnd(bitXor(a2, b2), mask);
+    local a3 = bitAnd(a.l3, m52); local b3 = bitAnd(b.l3, m52); local d3 = bitAnd(bitXor(a3, b3), mask);
+    local a4 = bitAnd(a.l4, m52); local b4 = bitAnd(b.l4, m52); local d4 = bitAnd(bitXor(a4, b4), mask);
+    FePair(
+        lo: fe_make(bitXor(a0, d0), bitXor(a1, d1), bitXor(a2, d2), bitXor(a3, d3), bitXor(a4, d4)),
+        hi: fe_make(bitXor(b0, d0), bitXor(b1, d1), bitXor(b2, d2), bitXor(b3, d3), bitXor(b4, d4)),
+    )
+}
+
+// Constant-time Fermat inversion `z^(2^255 - 21) mod p` over public exponent bits.
+@cryptosafe
+fe_inv(z: Fe) -> Fe {
     local lp = loop step {
-        initial acc = 1;
+        initial acc = fe_make(1, 0, 0, 0, 0);
         while step < 255;
-        local bit_pos = 254 - step;
-        local pos = if bit_pos < 0 { 0 } else { bit_pos };
-        local sq = fe_mul(acc, acc, p, mask);
-        local bit = bitAnd(shr(exp, pos), 1);
-        // `exp` is the public constant `2^255 - 21`; branch is purely public.
-        acc' = if bit == 1 { fe_mul(sq, z, p, mask) } else { sq };
+        local t = 254 - step;
+        local sq = fe_mul(acc, acc);
+        // `2^255 - 21` has bit 0 at positions 4 and 2, and bit 1 at all other 253 positions.
+        acc' = if t != 4 && t != 2 { fe_mul(sq, z) } else { sq };
     };
     lp.acc
 }
 
-// --- 2. RFC 7748 Clamping & Little-Endian Codecs ---
+// --- 2. RFC 7748 Clamping & Little-Endian 5-Limb Codecs ---
 
 @cryptosafe
-x25519_decode_scalar(k: [int]) -> int {
-    local lp = loop i {
-        initial v = 0;
-        while i < 32;
+x25519_clamp_scalar(k: [int]) -> [int] =
+    for i in 0..<32 {
         local raw = bitAnd(k[i] else #outOfBounds -> 0, 0xFF);
-        local b = if i == 0 {
+        if i == 0 {
             bitAnd(raw, 248)
         } else if i == 31 {
             bitOr(bitAnd(raw, 127), 64)
         } else {
             raw
-        };
-        v' = v + shl(b, i * 8);
+        }
     };
-    lp.v
+
+@cryptosafe
+local fe_load_le64(u: [int], off: int) -> int {
+    local b0 = bitAnd(u[off] else #outOfBounds -> 0, 0xFF);
+    local b1 = bitAnd(u[off + 1] else #outOfBounds -> 0, 0xFF);
+    local b2 = bitAnd(u[off + 2] else #outOfBounds -> 0, 0xFF);
+    local b3 = bitAnd(u[off + 3] else #outOfBounds -> 0, 0xFF);
+    local b4 = bitAnd(u[off + 4] else #outOfBounds -> 0, 0xFF);
+    local b5 = bitAnd(u[off + 5] else #outOfBounds -> 0, 0xFF);
+    local r6 = bitAnd(u[off + 6] else #outOfBounds -> 0, 0xFF);
+    local b6 = if off + 6 == 31 { bitAnd(r6, 0x7F) } else { r6 };
+    local r7 = bitAnd(u[off + 7] else #outOfBounds -> 0, 0xFF);
+    local b7 = if off + 7 == 31 { bitAnd(r7, 0x7F) } else { r7 };
+    local lo = bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)));
+    local hi = bitOr(bitOr(shl(b4, 32), shl(b5, 40)), bitOr(shl(b6, 48), shl(b7, 56)));
+    bitOr(lo, hi)
 }
 
 @cryptosafe
-x25519_decode_u(u: [int], p: int) -> int {
-    local lp = loop i {
-        initial v = 0;
-        while i < 32;
-        local raw = bitAnd(u[i] else #outOfBounds -> 0, 0xFF);
-        local b = if i == 31 { bitAnd(raw, 127) } else { raw };
-        v' = v + shl(b, i * 8);
-    };
-    fe_csub_p(lp.v, p)
+fe_from_bytes(u: [int]) -> Fe {
+    local m51 = fe_m51();
+    fe_make(
+        bitAnd(fe_load_le64(u, 0), m51),
+        bitAnd(shr(fe_load_le64(u, 6), 3), m51),
+        bitAnd(shr(fe_load_le64(u, 12), 6), m51),
+        bitAnd(shr(fe_load_le64(u, 19), 1), m51),
+        bitAnd(shr(fe_load_le64(u, 25), 4), m51),
+    )
 }
 
 @cryptosafe
-x25519_encode_u(u: int with taint(#secret)) -> [int] =
-    for i in 0..<32 {
-        bitAnd(shr(u, i * 8), 0xFF)
-    };
+local fe_canonical(a: Fe) -> Fe {
+    local m51 = 0x7_FFFF_FFFF_FFFF;
+    local m52 = fe_m52();
+    local r = fe_carry(
+        bitAnd(a.l0, m52), bitAnd(a.l1, m52), bitAnd(a.l2, m52),
+        bitAnd(a.l3, m52), bitAnd(a.l4, m52),
+    );
+    local r2 = fe_carry(
+        bitAnd(r.l0, m52), bitAnd(r.l1, m52), bitAnd(r.l2, m52),
+        bitAnd(r.l3, m52), bitAnd(r.l4, m52),
+    );
+    local l0 = bitAnd(r2.l0, m51);
+    local s1 = bitAnd(r2.l1, m52);
+    local c1 = shr(s1, 51); local l1 = bitAnd(s1, m51);
+    local s2 = bitAnd(r2.l2, m52) + c1;
+    local c2 = shr(s2, 51); local l2 = bitAnd(s2, m51);
+    local s3 = bitAnd(r2.l3, m52) + c2;
+    local c3 = shr(s3, 51); local l3 = bitAnd(s3, m51);
+    local s4 = bitAnd(r2.l4, m52) + c3;
+    local c4 = shr(s4, 51); local l4 = bitAnd(s4, m51);
+    local u0 = l0 + c4 * 19;
+    local c0 = shr(u0, 51); local k0 = bitAnd(u0, m51); local k1 = l1 + c0;
+    local q0 = k0 + 19; local qc0 = shr(q0, 51); local t0 = bitAnd(q0, m51);
+    local q1 = k1 + qc0; local qc1 = shr(q1, 51); local t1 = bitAnd(q1, m51);
+    local q2 = l2 + qc1; local qc2 = shr(q2, 51); local t2 = bitAnd(q2, m51);
+    local q3 = l3 + qc2; local qc3 = shr(q3, 51); local t3 = bitAnd(q3, m51);
+    local q4 = l4 + qc3; local ge = bitAnd(shr(q4, 51), 1); local t4 = bitAnd(q4, m51);
+    local mask = ge * m51;
+    fe_make(
+        bitXor(k0, bitAnd(bitXor(k0, t0), mask)),
+        bitXor(k1, bitAnd(bitXor(k1, t1), mask)),
+        bitXor(l2, bitAnd(bitXor(l2, t2), mask)),
+        bitXor(l3, bitAnd(bitXor(l3, t3), mask)),
+        bitXor(l4, bitAnd(bitXor(l4, t4), mask)),
+    )
+}
+
+@cryptosafe
+fe_to_bytes(a: Fe) -> [int] {
+    local c = fe_canonical(a);
+    local m51 = 0x7_FFFF_FFFF_FFFF;
+    local f0 = bitAnd(c.l0, m51);
+    local f1 = bitAnd(c.l1, m51);
+    local f2 = bitAnd(c.l2, m51);
+    local f3 = bitAnd(c.l3, m51);
+    local f4 = bitAnd(c.l4, m51);
+    local w0 = bitOr(f0, shl(bitAnd(f1, 0x1FFF), 51));
+    local w1 = bitOr(shr(f1, 13), shl(bitAnd(f2, 0x3FF_FFFF), 38));
+    local w2 = bitOr(shr(f2, 26), shl(bitAnd(f3, 0x7F_FFFF_FFFF), 25));
+    local w3 = bitOr(shr(f3, 39), shl(f4, 12));
+    [
+        bitAnd(w0, 0xFF), bitAnd(shr(w0, 8), 0xFF),
+        bitAnd(shr(w0, 16), 0xFF), bitAnd(shr(w0, 24), 0xFF),
+        bitAnd(shr(w0, 32), 0xFF), bitAnd(shr(w0, 40), 0xFF),
+        bitAnd(shr(w0, 48), 0xFF), bitAnd(shr(w0, 56), 0xFF),
+        bitAnd(w1, 0xFF), bitAnd(shr(w1, 8), 0xFF),
+        bitAnd(shr(w1, 16), 0xFF), bitAnd(shr(w1, 24), 0xFF),
+        bitAnd(shr(w1, 32), 0xFF), bitAnd(shr(w1, 40), 0xFF),
+        bitAnd(shr(w1, 48), 0xFF), bitAnd(shr(w1, 56), 0xFF),
+        bitAnd(w2, 0xFF), bitAnd(shr(w2, 8), 0xFF),
+        bitAnd(shr(w2, 16), 0xFF), bitAnd(shr(w2, 24), 0xFF),
+        bitAnd(shr(w2, 32), 0xFF), bitAnd(shr(w2, 40), 0xFF),
+        bitAnd(shr(w2, 48), 0xFF), bitAnd(shr(w2, 56), 0xFF),
+        bitAnd(w3, 0xFF), bitAnd(shr(w3, 8), 0xFF),
+        bitAnd(shr(w3, 16), 0xFF), bitAnd(shr(w3, 24), 0xFF),
+        bitAnd(shr(w3, 32), 0xFF), bitAnd(shr(w3, 40), 0xFF),
+        bitAnd(shr(w3, 48), 0xFF), bitAnd(shr(w3, 56), 0xFF),
+    ]
+}
 
 x25519_basepoint() -> [int] = for i in 0..<32 { if i == 0 { 9 } else { 0 } };
 
@@ -117,23 +274,23 @@ x25519_scalarmult(scalar_bytes: [int], u_bytes: [int]) -> [int] | #invalidKey {
     if scalar_bytes.len() != 32 || u_bytes.len() != 32 {
         #invalidKey
     } else {
-        local p = fe_prime();
-        local mask = fe_mask255();
-        local a24 = 121665;
-        local k: int with taint(#secret) = x25519_decode_scalar(scalar_bytes);
-        local x_1 = x25519_decode_u(u_bytes, p);
+        local k = x25519_clamp_scalar(scalar_bytes);
+        local x_1 = fe_from_bytes(u_bytes);
         local lp = loop step {
-            initial x_2 = 1;
-            initial z_2 = 0;
+            initial x_2 = fe_make(1, 0, 0, 0, 0);
+            initial z_2 = fe_make(0, 0, 0, 0, 0);
             initial x_3 = x_1;
-            initial z_3 = 1;
+            initial z_3 = fe_make(1, 0, 0, 0, 0);
             initial prev_swap = 0;
             while step < 255;
 
             local t = 254 - step;
-            local shift = if t < 0 { 0 } else { t };
-            local k_t: int with taint(#secret) = bitAnd(shr(k, shift), 1);
-            local sw: int with taint(#secret) = bitXor(prev_swap, k_t);
+            local t_pos = if t < 0 { 0 } else { t };
+            local sh = bitAnd(t_pos, 7);
+            local shift = if sh < 0 { 0 } else { sh };
+            local kb = bitAnd(k[t_pos div 8] else #outOfBounds -> 0, 0xFF);
+            local k_t: int with taint(#secret) = bitAnd(shr(kb, shift), 1);
+            local sw: int with taint(#secret) = bitXor(bitAnd(prev_swap, 1), k_t);
             local sx = fe_cswap(sw, x_2, x_3);
             local sz = fe_cswap(sw, z_2, z_3);
             local x2 = sx.lo;
@@ -141,28 +298,27 @@ x25519_scalarmult(scalar_bytes: [int], u_bytes: [int]) -> [int] | #invalidKey {
             local z2 = sz.lo;
             local z3 = sz.hi;
 
-            local a = fe_add(x2, z2, p);
-            local aa = fe_mul(a, a, p, mask);
-            local b = fe_sub(x2, z2, p);
-            local bb = fe_mul(b, b, p, mask);
-            local e = fe_sub(aa, bb, p);
-            local c = fe_add(x3, z3, p);
-            local d = fe_sub(x3, z3, p);
-            local da = fe_mul(d, a, p, mask);
-            local cb = fe_mul(c, b, p, mask);
-            local s_dc = fe_add(da, cb, p);
-            local d_dc = fe_sub(da, cb, p);
+            local a = fe_add(x2, z2);
+            local aa = fe_mul(a, a);
+            local b = fe_sub(x2, z2);
+            local bb = fe_mul(b, b);
+            local e = fe_sub(aa, bb);
+            local c = fe_add(x3, z3);
+            local d = fe_sub(x3, z3);
+            local da = fe_mul(d, a);
+            local cb = fe_mul(c, b);
+            local s_dc = fe_add(da, cb);
+            local d_dc = fe_sub(da, cb);
 
-            x_3' = fe_mul(s_dc, s_dc, p, mask);
-            z_3' = fe_mul(x_1, fe_mul(d_dc, d_dc, p, mask), p, mask);
-            x_2' = fe_mul(aa, bb, p, mask);
-            z_2' = fe_mul(e, fe_add(aa, fe_mul(a24, e, p, mask), p), p, mask);
+            x_3' = fe_mul(s_dc, s_dc);
+            z_3' = fe_mul(x_1, fe_mul(d_dc, d_dc));
+            x_2' = fe_mul(aa, bb);
+            z_2' = fe_mul(e, fe_add(aa, fe_mul_a24(e)));
             prev_swap' = k_t;
         };
-        local fx = fe_cswap(lp.prev_swap, lp.x_2, lp.x_3);
-        local fz = fe_cswap(lp.prev_swap, lp.z_2, lp.z_3);
-        local res = fe_mul(fx.lo, fe_inv(fz.lo, p, mask), p, mask);
-        x25519_encode_u(res)
+        local fx = fe_cswap(bitAnd(lp.prev_swap, 1), lp.x_2, lp.x_3);
+        local fz = fe_cswap(bitAnd(lp.prev_swap, 1), lp.z_2, lp.z_3);
+        fe_to_bytes(fe_mul(fx.lo, fe_inv(fz.lo)))
     }
 }
 

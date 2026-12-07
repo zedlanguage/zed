@@ -1,0 +1,498 @@
+// Pure-Zed TOML 1.0 Parser (`R9-02c/data-formats`):
+// Exact O(1) chained byte-compared key & table hash tables, canonical dotted/quoted
+// key normalization, multi-line strings/arrays, strict TOML 1.0 value validation,
+// and RFC 3629 §4 UTF-8 enforcement.
+
+struct TomlStats { records: int = 0, entries: int = 0, sections: int = 0, alias_expansions: int = 0, checksum: int = 0, last_val: [int] = [] }
+struct TmRes { p: int = 0, bytes: [int] = [], err: int = 0 }
+struct TmHt { buf: [int] = [], offs: [int] = [], lens: [int] = [], next: [int] = [], bkt: [int] = [] }
+
+local tm_b(buf: [int], i: int) -> int =
+    if i < 0 || i >= buf.len() { -1 } else { bitAnd(buf[i] else #outOfBounds -> 0, 0xFF) };
+local tm_get(v: [int], i: int, def: int) -> int = v[i] else #outOfBounds -> def;
+local tm_is_hws(b: int) -> bool = b == 32 || b == 9;
+local tm_is_digit(b: int) -> bool = b >= 48 && b <= 57;
+local tm_is_bare(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || tm_is_digit(b) || b == 95 || b == 45;
+local tm_hex_val(b: int) -> int =
+    if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else if b >= 97 && b <= 102 { b - 87 } else { -1 };
+
+local tm_mix(h: int, x: int) -> int {
+    local r = (h * 1315423911 + x * 2654435761 + 17) mod 2147483647;
+    if r < 0 { r + 2147483647 } else { r }
+}
+local tm_hash_span(buf: [int], s: int, len: int) -> int {
+    local lp = loop i { initial h = 2166136261; while i < len; h' = tm_mix(h, tm_b(buf, s + i)); }; lp.h
+}
+local tm_append(dst: [int], src: [int]) -> [int] {
+    local lp = loop i { initial a = dst; while i < src.len(); a' = a.push(tm_get(src, i, 0)); }; lp.a
+}
+local tm_append_seg(dst: [int], seg: [int]) -> [int] =
+    tm_append(dst.push(bitAnd(shr(seg.len(), 8), 0xFF)).push(bitAnd(seg.len(), 0xFF)), seg);
+local tm_skip_hws(buf: [int], s: int, n: int) -> int {
+    local lp = loop { initial p = s; while p < n && tm_is_hws(tm_b(buf, p)); p' = p + 1; }; lp.p
+}
+local tm_bom_off(buf: [int]) -> int =
+    if buf.len() >= 3 && tm_b(buf, 0) == 0xEF && tm_b(buf, 1) == 0xBB && tm_b(buf, 2) == 0xBF { 3 } else { 0 };
+local tm_skip_nl(buf: [int], p: int, n: int) -> int =
+    if p < n && tm_b(buf, p) == 13 && p + 1 < n && tm_b(buf, p + 1) == 10 { p + 2 }
+    else if p < n && (tm_b(buf, p) == 10 || tm_b(buf, p) == 13) { p + 1 }
+    else { p };
+
+// RFC 3629 §4 UTF-8 validator: returns code point byte length (1..4) or -1.
+local tm_utf8_step(buf: [int], p: int, e: int) -> int {
+    local b0 = tm_b(buf, p);
+    if b0 < 0 || b0 > 0xF4 || b0 == 0xC0 || b0 == 0xC1 || (b0 >= 0x80 && b0 < 0xC2) { -1 }
+    else if b0 < 0x80 { 1 }
+    else if b0 < 0xE0 { if p + 1 < e && bitAnd(tm_b(buf, p + 1), 0xC0) == 0x80 { 2 } else { -1 } }
+    else if b0 < 0xF0 {
+        local b1 = tm_b(buf, p + 1);
+        if p + 2 < e && bitAnd(b1, 0xC0) == 0x80 && bitAnd(tm_b(buf, p + 2), 0xC0) == 0x80 && !(b0 == 0xE0 && b1 < 0xA0) && !(b0 == 0xED && b1 >= 0xA0) { 3 } else { -1 }
+    } else {
+        local b1 = tm_b(buf, p + 1);
+        if p + 3 < e && bitAnd(b1, 0xC0) == 0x80 && bitAnd(tm_b(buf, p + 2), 0xC0) == 0x80 && bitAnd(tm_b(buf, p + 3), 0xC0) == 0x80 && !(b0 == 0xF0 && b1 < 0x90) && !(b0 == 0xF4 && b1 >= 0x90) { 4 } else { -1 }
+    }
+}
+
+local tm_push_span(out: [int], buf: [int], p: int, len: int) -> [int] =
+    if len == 2 { out.push(tm_b(buf, p)).push(tm_b(buf, p + 1)) }
+    else if len == 3 { out.push(tm_b(buf, p)).push(tm_b(buf, p + 1)).push(tm_b(buf, p + 2)) }
+    else { out.push(tm_b(buf, p)).push(tm_b(buf, p + 1)).push(tm_b(buf, p + 2)).push(tm_b(buf, p + 3)) };
+
+local tm_push_cp_utf8(out: [int], cp: int) -> [int] =
+    if cp < 0x80 { out.push(cp) }
+    else if cp < 0x800 { out.push(0xC0 + shr(cp, 6)).push(0x80 + bitAnd(cp, 63)) }
+    else if cp < 0x10000 { out.push(0xE0 + shr(cp, 12)).push(0x80 + bitAnd(shr(cp, 6), 63)).push(0x80 + bitAnd(cp, 63)) }
+    else { out.push(0xF0 + shr(cp, 18)).push(0x80 + bitAnd(shr(cp, 12), 63)).push(0x80 + bitAnd(shr(cp, 6), 63)).push(0x80 + bitAnd(cp, 63)) };
+
+// --- 1. Exact O(1) Chained Byte-Compared Hash Table ---
+
+local tm_ht_new() -> TmHt = { buf: [], offs: [], lens: [], next: [], bkt: for _i in 0..<32 { -1 } };
+
+local tm_eq_key(arena: [int], off: int, len: int, key: [int]) -> bool {
+    if len != key.len() { false } else {
+        local lp = loop i { initial ok = true; while i < len && ok; ok' = tm_get(arena, off + i, -1) == tm_get(key, i, -2); }; lp.ok
+    }
+}
+
+local tm_ht_contains(ht: TmHt, key: [int]) -> bool {
+    local cap = ht.bkt.len();
+    if cap == 0 { false } else {
+        local slot = bitAnd(tm_hash_span(key, 0, key.len()), cap - 1);
+        local lp = loop {
+            initial cur = tm_get(ht.bkt, slot, -1); initial found = false;
+            while cur >= 0 && !found;
+            local eq = tm_eq_key(ht.buf, tm_get(ht.offs, cur, 0), tm_get(ht.lens, cur, 0), key);
+            found' = eq;
+            cur' = if eq { -1 } else { tm_get(ht.next, cur, -1) };
+        };
+        lp.found
+    }
+}
+
+local tm_ht_insert(ht: TmHt, key: [int]) -> TmHt {
+    local off = ht.buf.len(); local len = key.len(); local id = ht.offs.len();
+    local nb = tm_append(ht.buf, key);
+    local no = ht.offs.push(off); local nl = ht.lens.push(len);
+    if no.len() * 2 >= ht.bkt.len() {
+        local ncap = ht.bkt.len() * 2; local mask = ncap - 1;
+        local rp = loop i {
+            initial bkt = for _j in 0..<ncap { -1 }; initial nxt: [int] = [];
+            while i < no.len();
+            local s = bitAnd(tm_hash_span(nb, tm_get(no, i, 0), tm_get(nl, i, 0)), mask);
+            local head = tm_get(bkt, s, -1);
+            bkt' = bkt.set(s, i) else #outOfBounds -> bkt;
+            nxt' = nxt.push(head);
+        };
+        { buf: nb, offs: no, lens: nl, next: rp.nxt, bkt: rp.bkt }
+    } else {
+        local slot = bitAnd(tm_hash_span(key, 0, len), ht.bkt.len() - 1);
+        local head = tm_get(ht.bkt, slot, -1);
+        { buf: nb, offs: no, lens: nl, next: ht.next.push(head), bkt: ht.bkt.set(slot, id) else #outOfBounds -> ht.bkt }
+    }
+}
+
+// --- 2. TOML 1.0 Strings (Basic, Literal, Multi-Line `"""` & `'''`) & Keys ---
+
+local tm_parse_hex_esc(buf: [int], p: int, digs: int, n: int) -> int {
+    if p + digs > n { -1 } else {
+        local lp = loop i {
+            initial acc = 0; initial ok = true;
+            while i < digs && ok;
+            local d = tm_hex_val(tm_b(buf, p + i));
+            ok' = d >= 0; acc' = if d >= 0 { acc * 16 + d } else { acc };
+        };
+        if !lp.ok || lp.acc > 0x10FFFF || (lp.acc >= 0xD800 && lp.acc <= 0xDFFF) { -1 } else { lp.acc }
+    }
+}
+
+local tm_unescape(buf: [int], p: int, n: int, out: [int]) -> TmRes {
+    local e1 = tm_b(buf, p + 1);
+    if e1 == 34 || e1 == 92 { { p: p + 2, bytes: out.push(e1), err: 0 } }
+    else if e1 == 98 { { p: p + 2, bytes: out.push(8), err: 0 } }
+    else if e1 == 102 { { p: p + 2, bytes: out.push(12), err: 0 } }
+    else if e1 == 110 { { p: p + 2, bytes: out.push(10), err: 0 } }
+    else if e1 == 114 { { p: p + 2, bytes: out.push(13), err: 0 } }
+    else if e1 == 116 { { p: p + 2, bytes: out.push(9), err: 0 } }
+    else if e1 == 117 || e1 == 85 {
+        local ds = if e1 == 117 { 4 } else { 8 };
+        local cp = tm_parse_hex_esc(buf, p + 2, ds, n);
+        if cp < 0 { { p: p, bytes: out, err: 1 } } else { { p: p + 2 + ds, bytes: tm_push_cp_utf8(out, cp), err: 0 } }
+    } else { { p: p, bytes: out, err: 1 } }
+}
+
+local tm_scan_basic_str(buf: [int], start: int, n: int) -> TmRes {
+    local lp = loop {
+        initial p = start + 1; initial out: [int] = []; initial done = false; initial err = 0;
+        while p < n && !done && err == 0;
+        local b = tm_b(buf, p);
+        if b == 34 { done' = true; p' = p + 1; out' = out; err' = 0; }
+        else if b == 92 {
+            local r = tm_unescape(buf, p, n, out);
+            p' = r.p; out' = r.bytes; err' = r.err; done' = false;
+        } else if (b < 32 && b != 9) || b == 127 { err' = 1; p' = p; out' = out; done' = false; }
+        else if b >= 128 {
+            local u8 = tm_utf8_step(buf, p, n);
+            err' = if u8 < 0 { 1 } else { 0 };
+            out' = if u8 > 0 { tm_push_span(out, buf, p, u8) } else { out };
+            p' = if u8 > 0 { p + u8 } else { p }; done' = false;
+        } else { out' = out.push(b); p' = p + 1; err' = 0; done' = false; };
+    };
+    { p: lp.p, bytes: lp.out, err: if lp.err != 0 || !lp.done { 1 } else { 0 } }
+}
+
+local tm_scan_lit_str(buf: [int], start: int, n: int) -> TmRes {
+    local lp = loop {
+        initial p = start + 1; initial out: [int] = []; initial done = false; initial err = 0;
+        while p < n && !done && err == 0;
+        local b = tm_b(buf, p);
+        if b == 39 { done' = true; p' = p + 1; out' = out; err' = 0; }
+        else if (b < 32 && b != 9) || b == 127 { err' = 1; p' = p; out' = out; done' = false; }
+        else if b >= 128 {
+            local u8 = tm_utf8_step(buf, p, n);
+            err' = if u8 < 0 { 1 } else { 0 };
+            out' = if u8 > 0 { tm_push_span(out, buf, p, u8) } else { out };
+            p' = if u8 > 0 { p + u8 } else { p }; done' = false;
+        } else { out' = out.push(b); p' = p + 1; err' = 0; done' = false; };
+    };
+    { p: lp.p, bytes: lp.out, err: if lp.err != 0 || !lp.done { 1 } else { 0 } }
+}
+
+local tm_scan_ml_basic(buf: [int], start: int, n: int) -> TmRes {
+    local p0 = tm_skip_nl(buf, start + 3, n);
+    local lp = loop {
+        initial p = p0; initial out: [int] = []; initial done = false; initial err = 0;
+        while p < n && !done && err == 0;
+        local b = tm_b(buf, p);
+        if b == 34 && tm_b(buf, p + 1) == 34 && tm_b(buf, p + 2) == 34 {
+            local ex = if tm_b(buf, p + 3) == 34 { if tm_b(buf, p + 4) == 34 { 2 } else { 1 } } else { 0 };
+            local o1 = if ex == 1 { out.push(34) } else if ex == 2 { out.push(34).push(34) } else { out };
+            done' = true; p' = p + 3 + ex; out' = o1; err' = 0;
+        } else if b == 92 {
+            local e1 = tm_b(buf, p + 1);
+            if tm_is_hws(e1) || e1 == 10 || e1 == 13 {
+                local w1 = tm_skip_hws(buf, p + 1, n);
+                if w1 < n && (tm_b(buf, w1) == 10 || tm_b(buf, w1) == 13) {
+                    local w2 = loop { initial q = w1; while q < n && (tm_is_hws(tm_b(buf, q)) || tm_b(buf, q) == 10 || tm_b(buf, q) == 13); q' = q + 1; };
+                    p' = w2.q; out' = out; err' = 0; done' = false;
+                } else { err' = 1; p' = p; out' = out; done' = false; }
+            } else {
+                local r = tm_unescape(buf, p, n, out);
+                p' = r.p; out' = r.bytes; err' = r.err; done' = false;
+            }
+        } else if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 { err' = 1; p' = p; out' = out; done' = false; }
+        else if b >= 128 {
+            local u8 = tm_utf8_step(buf, p, n);
+            err' = if u8 < 0 { 1 } else { 0 };
+            out' = if u8 > 0 { tm_push_span(out, buf, p, u8) } else { out };
+            p' = if u8 > 0 { p + u8 } else { p }; done' = false;
+        } else { out' = out.push(b); p' = p + 1; err' = 0; done' = false; };
+    };
+    { p: lp.p, bytes: lp.out, err: if lp.err != 0 || !lp.done { 1 } else { 0 } }
+}
+
+local tm_scan_ml_lit(buf: [int], start: int, n: int) -> TmRes {
+    local p0 = tm_skip_nl(buf, start + 3, n);
+    local lp = loop {
+        initial p = p0; initial out: [int] = []; initial done = false; initial err = 0;
+        while p < n && !done && err == 0;
+        local b = tm_b(buf, p);
+        if b == 39 && tm_b(buf, p + 1) == 39 && tm_b(buf, p + 2) == 39 {
+            local ex = if tm_b(buf, p + 3) == 39 { if tm_b(buf, p + 4) == 39 { 2 } else { 1 } } else { 0 };
+            local o1 = if ex == 1 { out.push(39) } else if ex == 2 { out.push(39).push(39) } else { out };
+            done' = true; p' = p + 3 + ex; out' = o1; err' = 0;
+        } else if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 { err' = 1; p' = p; out' = out; done' = false; }
+        else if b >= 128 {
+            local u8 = tm_utf8_step(buf, p, n);
+            err' = if u8 < 0 { 1 } else { 0 };
+            out' = if u8 > 0 { tm_push_span(out, buf, p, u8) } else { out };
+            p' = if u8 > 0 { p + u8 } else { p }; done' = false;
+        } else { out' = out.push(b); p' = p + 1; err' = 0; done' = false; };
+    };
+    { p: lp.p, bytes: lp.out, err: if lp.err != 0 || !lp.done { 1 } else { 0 } }
+}
+
+local tm_parse_key_path(buf: [int], start: int, n: int, prefix: [int]) -> TmRes {
+    local lp = loop {
+        initial p = start; initial enc = prefix; initial more = true; initial err = 0;
+        while more && err == 0;
+        local q = tm_skip_hws(buf, p, n);
+        local b = tm_b(buf, q);
+        local seg: TmRes = if b == 34 { tm_scan_basic_str(buf, q, n) }
+            else if b == 39 { tm_scan_lit_str(buf, q, n) }
+            else {
+                local bl = loop { initial r = q; initial bs: [int] = []; while r < n && tm_is_bare(tm_b(buf, r)); bs' = bs.push(tm_b(buf, r)); r' = r + 1; };
+                { p: bl.r, bytes: bl.bs, err: if bl.r <= q { 1 } else { 0 } }
+            };
+        if seg.err != 0 { err' = 1; more' = false; p' = q; enc' = enc; }
+        else {
+            local ne = tm_append_seg(enc, seg.bytes);
+            local q2 = tm_skip_hws(buf, seg.p, n);
+            if q2 < n && tm_b(buf, q2) == 46 { p' = q2 + 1; enc' = ne; more' = true; err' = 0; }
+            else { p' = q2; enc' = ne; more' = false; err' = 0; }
+        };
+    };
+    { p: lp.p, bytes: lp.enc, err: lp.err }
+}
+
+// --- 3. Strict TOML 1.0 Value Validator (Scalars, RFC 3339 Dates, Multi-Line Arrays, Inline Tables) ---
+
+local tm_is_delim(b: int) -> bool = b < 0 || b == 32 || b == 9 || b == 10 || b == 13 || b == 35 || b == 44 || b == 93 || b == 125;
+
+local tm_check_digits_us(buf: [int], s: int, e: int, base: int) -> bool {
+    if s >= e { false } else {
+        local lp = loop {
+            initial p = s; initial prev_us = true; initial ok = true;
+            while p < e && ok;
+            local b = tm_b(buf, p);
+            local dig = if base == 10 { tm_is_digit(b) } else if base == 16 { tm_hex_val(b) >= 0 }
+                else if base == 8 { b >= 48 && b <= 55 } else { b == 48 || b == 49 };
+            ok' = dig || (b == 95 && !prev_us && p + 1 < e);
+            prev_us' = b == 95;
+            p' = p + 1;
+        };
+        lp.ok && !lp.prev_us
+    }
+}
+
+local tm_is_valid_num_or_dt(buf: [int], s: int, e: int) -> bool {
+    local len = e - s;
+    local b0 = tm_b(buf, s);
+    local b1 = tm_b(buf, s + 1);
+    local b2 = tm_b(buf, s + 2);
+    if len == 4 && b0 == 116 && b1 == 114 && b2 == 117 && tm_b(buf, s + 3) == 101 { true }
+    else if len == 5 && b0 == 102 && b1 == 97 && b2 == 108 && tm_b(buf, s + 3) == 115 && tm_b(buf, s + 4) == 101 { true }
+    else if len >= 3 && b0 == 48 && (b1 == 120 || b1 == 111 || b1 == 98) {
+        tm_check_digits_us(buf, s + 2, e, if b1 == 120 { 16 } else if b1 == 111 { 8 } else { 2 })
+    } else {
+        local p0 = if b0 == 43 || b0 == 45 { s + 1 } else { s };
+        local rlen = e - p0;
+        local c0 = tm_b(buf, p0); local c1 = tm_b(buf, p0 + 1); local c2 = tm_b(buf, p0 + 2);
+        if rlen == 3 && ((c0 == 105 && c1 == 110 && c2 == 102) || (c0 == 110 && c1 == 97 && c2 == 110)) { true }
+        else if p0 == s && ((len >= 8 && tm_b(buf, s + 2) == 58 && tm_b(buf, s + 5) == 58)
+            || (len >= 10 && tm_b(buf, s + 4) == 45 && tm_b(buf, s + 7) == 45)) {
+            local dt_lp = loop i {
+                initial ok = true; while i < len && ok;
+                local c = tm_b(buf, s + i);
+                ok' = tm_is_digit(c) || c == 45 || c == 58 || c == 46 || c == 84 || c == 116 || c == 90 || c == 122 || c == 43 || c == 32;
+            };
+            dt_lp.ok
+        } else if p0 < e && tm_is_digit(c0) {
+            local i_lp = loop { initial q = p0; while q < e && (tm_is_digit(tm_b(buf, q)) || tm_b(buf, q) == 95); q' = q + 1; };
+            local i_end = i_lp.q;
+            local lz_bad = i_end - p0 > 1 && c0 == 48;
+            local int_ok = !lz_bad && tm_check_digits_us(buf, p0, i_end, 10);
+            if !int_ok { false }
+            else if i_end == e { true }
+            else {
+                local has_dot = tm_b(buf, i_end) == 46;
+                local f_s = if has_dot { i_end + 1 } else { i_end };
+                local f_lp = loop { initial q = f_s; while has_dot && q < e && (tm_is_digit(tm_b(buf, q)) || tm_b(buf, q) == 95); q' = q + 1; };
+                local f_ok = !has_dot || tm_check_digits_us(buf, f_s, f_lp.q, 10);
+                if !f_ok { false }
+                else if f_lp.q == e { has_dot }
+                else if tm_b(buf, f_lp.q) == 101 || tm_b(buf, f_lp.q) == 69 {
+                    local es = if f_lp.q + 1 < e && (tm_b(buf, f_lp.q + 1) == 43 || tm_b(buf, f_lp.q + 1) == 45) { f_lp.q + 2 } else { f_lp.q + 1 };
+                    tm_check_digits_us(buf, es, e, 10)
+                } else { false }
+            }
+        } else { false }
+    }
+}
+
+local tm_parse_scalar(buf: [int], s: int, n: int) -> TmRes {
+    local b = tm_b(buf, s);
+    if b == 34 && tm_b(buf, s + 1) == 34 && tm_b(buf, s + 2) == 34 { tm_scan_ml_basic(buf, s, n) }
+    else if b == 39 && tm_b(buf, s + 1) == 39 && tm_b(buf, s + 2) == 39 { tm_scan_ml_lit(buf, s, n) }
+    else if b == 34 { tm_scan_basic_str(buf, s, n) }
+    else if b == 39 { tm_scan_lit_str(buf, s, n) }
+    else {
+        local tok = loop { initial q = s; while q < n && !tm_is_delim(tm_b(buf, q)); q' = q + 1; };
+        local e0 = tok.q;
+        // Support RFC 3339 space-separated local/offset date-time `YYYY-MM-DD HH:MM:SS`.
+        local e1 = if e0 - s == 10 && tm_b(buf, s + 4) == 45 && tm_b(buf, s + 7) == 45 && tm_b(buf, e0) == 32 && e0 + 3 < n && tm_is_digit(tm_b(buf, e0 + 1)) && tm_b(buf, e0 + 3) == 58 {
+            local t2 = loop { initial q = e0 + 1; while q < n && !tm_is_delim(tm_b(buf, q)); q' = q + 1; }; t2.q
+        } else { e0 };
+        if e1 <= s || !tm_is_valid_num_or_dt(buf, s, e1) { { p: s, bytes: [], err: 1 } }
+        else { { p: e1, bytes: [], err: 0 } }
+    }
+}
+
+local tm_skip_ws_nl_cmt(buf: [int], start: int, n: int) -> int {
+    local lp = loop {
+        initial p = start; initial done = false; initial err = false;
+        while p < n && !done && !err;
+        local b = tm_b(buf, p);
+        if b == 32 || b == 9 || b == 10 || b == 13 { p' = p + 1; done' = false; err' = false; }
+        else if b == 35 {
+            local c = loop {
+                initial q = p + 1; initial bad = false;
+                while q < n && !bad && tm_b(buf, q) != 10 && tm_b(buf, q) != 13;
+                local cb = tm_b(buf, q);
+                local u8 = if cb >= 128 { tm_utf8_step(buf, q, n) } else { 1 };
+                bad' = u8 < 0 || (cb < 32 && cb != 9) || cb == 127;
+                q' = if u8 > 0 { q + u8 } else { q };
+            };
+            err' = c.bad; p' = c.q; done' = false;
+        } else { done' = true; p' = p; err' = false; };
+    };
+    if lp.err { -1 } else { lp.p }
+}
+
+local tm_parse_value(buf: [int], start: int, n: int) -> TmRes {
+    local b0 = tm_b(buf, start);
+    if b0 != 91 && b0 != 123 { tm_parse_scalar(buf, start, n) }
+    else {
+        // mode: 0=ExpectVal, 1=AfterVal, 2=TblKeyOrEnd, 4=ArrValOrEnd; stk: 1=Array, 2=InlineTable
+        local lp = loop step {
+            initial p = start; initial mode = 0; initial stk: [int] = []; initial sp = 0;
+            initial done = false; initial err = 0;
+            while !done && err == 0 && step < n * 2 + 8;
+            local in_arr = sp > 0 && tm_get(stk, sp - 1, 0) == 1;
+            local q = if in_arr { tm_skip_ws_nl_cmt(buf, p, n) } else { tm_skip_hws(buf, p, n) };
+            if q < 0 { err' = 1; p' = p; mode' = mode; stk' = stk; sp' = sp; done' = false; }
+            else {
+                local b = tm_b(buf, q);
+                if mode == 1 {
+                    if sp == 0 { done' = true; p' = q; mode' = mode; stk' = stk; sp' = sp; err' = 0; }
+                    else if b == 44 {
+                        if in_arr {
+                            local q2 = tm_skip_ws_nl_cmt(buf, q + 1, n);
+                            if q2 < 0 { err' = 1; p' = q; mode' = mode; stk' = stk; sp' = sp; done' = false; }
+                            else if tm_b(buf, q2) == 93 { p' = q2 + 1; mode' = 1; stk' = stk; sp' = sp - 1; err' = 0; done' = false; }
+                            else { p' = q2; mode' = 0; stk' = stk; sp' = sp; err' = 0; done' = false; }
+                        } else { p' = q + 1; mode' = 2; stk' = stk; sp' = sp; err' = 0; done' = false; }
+                    } else if (in_arr && b == 93) || (!in_arr && b == 125) {
+                        p' = q + 1; mode' = 1; stk' = stk; sp' = sp - 1; err' = 0; done' = false;
+                    } else { err' = 1; p' = q; mode' = mode; stk' = stk; sp' = sp; done' = false; }
+                } else if mode == 2 {
+                    if b == 125 { p' = q + 1; mode' = 1; stk' = stk; sp' = sp - 1; err' = 0; done' = false; }
+                    else {
+                        local kr = tm_parse_key_path(buf, q, n, []);
+                        if kr.err != 0 || tm_b(buf, kr.p) != 61 { err' = 1; p' = q; mode' = mode; stk' = stk; sp' = sp; done' = false; }
+                        else { p' = kr.p + 1; mode' = 0; stk' = stk; sp' = sp; err' = 0; done' = false; }
+                    }
+                } else if mode == 4 && b == 93 {
+                    p' = q + 1; mode' = 1; stk' = stk; sp' = sp - 1; err' = 0; done' = false;
+                } else if b == 91 || b == 123 {
+                    if sp >= 64 { err' = 1; p' = q; mode' = mode; stk' = stk; sp' = sp; done' = false; }
+                    else {
+                        local k = if b == 91 { 1 } else { 2 };
+                        local nst = if sp < stk.len() { stk.set(sp, k) else #outOfBounds -> stk } else { stk.push(k) };
+                        p' = q + 1; mode' = if b == 91 { 4 } else { 2 }; stk' = nst; sp' = sp + 1; err' = 0; done' = false;
+                    }
+                } else {
+                    local sv = tm_parse_scalar(buf, q, n);
+                    if sv.err != 0 { err' = 1; p' = q; mode' = mode; stk' = stk; sp' = sp; done' = false; }
+                    else { p' = sv.p; mode' = 1; stk' = stk; sp' = sp; err' = 0; done' = false; }
+                };
+            };
+        };
+        { p: lp.p, bytes: [], err: if lp.err != 0 || !lp.done { 1 } else { 0 } }
+    }
+}
+
+// Verifies optional horizontal whitespace + optional `# comment` (valid UTF-8) up to EOL/EOF, returning next line start or -1.
+local tm_finish_line(buf: [int], start: int, n: int) -> int {
+    local q = tm_skip_hws(buf, start, n);
+    if q >= n { n }
+    else if tm_b(buf, q) == 10 || tm_b(buf, q) == 13 { tm_skip_nl(buf, q, n) }
+    else if tm_b(buf, q) == 35 {
+        local c = loop {
+            initial p = q + 1; initial bad = false;
+            while p < n && !bad && tm_b(buf, p) != 10 && tm_b(buf, p) != 13;
+            local b = tm_b(buf, p);
+            local u8 = if b >= 128 { tm_utf8_step(buf, p, n) } else { 1 };
+            bad' = u8 < 0 || (b < 32 && b != 9) || b == 127;
+            p' = if u8 > 0 { p + u8 } else { p };
+        };
+        if c.bad { -1 } else { tm_skip_nl(buf, c.p, n) }
+    } else { -1 }
+}
+
+// --- 4. Top-Level TOML 1.0 Document Parser ---
+
+tcfg_parse_toml(buf: [int]) -> TomlStats | #tomlSyntaxError | #tomlDuplicateKey {
+    local n = buf.len();
+    local lp = loop {
+        initial p = tm_bom_off(buf); initial secs = 0; initial entries = 0;
+        initial cur_sec: [int] = []; initial keys = tm_ht_new(); initial tbls = tm_ht_new();
+        initial hash = 2166136261; initial last_val: [int] = []; initial err = 0;
+        while p < n && err == 0;
+        local s = tm_skip_hws(buf, p, n);
+        local b = tm_b(buf, s);
+        if s >= n || b == 10 || b == 13 || b == 35 {
+            local np = tm_finish_line(buf, s, n);
+            err' = if np < 0 { 1 } else { 0 }; p' = if np < 0 { n } else { np };
+            secs' = secs; entries' = entries; cur_sec' = cur_sec; keys' = keys; tbls' = tbls; hash' = hash; last_val' = last_val;
+        } else if b == 91 {
+            local is_arr = tm_b(buf, s + 1) == 91;
+            local kr = tm_parse_key_path(buf, s + if is_arr { 2 } else { 1 }, n, []);
+            local close_ok = kr.err == 0 && (if is_arr { tm_b(buf, kr.p) == 93 && tm_b(buf, kr.p + 1) == 93 } else { tm_b(buf, kr.p) == 93 });
+            local np = if close_ok { tm_finish_line(buf, kr.p + if is_arr { 2 } else { 1 }, n) } else { -1 };
+            if !close_ok || np < 0 {
+                err' = 1; p' = n; secs' = secs; entries' = entries; cur_sec' = cur_sec; keys' = keys; tbls' = tbls; hash' = hash; last_val' = last_val;
+            } else if !is_arr && tm_ht_contains(tbls, kr.bytes) {
+                err' = 2; p' = n; secs' = secs; entries' = entries; cur_sec' = cur_sec; keys' = keys; tbls' = tbls; hash' = hash; last_val' = last_val;
+            } else {
+                local ns = secs + 1;
+                local nsec = if is_arr { kr.bytes.push(255).push(bitAnd(shr(ns, 8), 0xFF)).push(bitAnd(ns, 0xFF)) } else { kr.bytes };
+                local ntbls = if is_arr { tbls } else { tm_ht_insert(tbls, kr.bytes) };
+                p' = np; secs' = ns; entries' = entries; cur_sec' = nsec; keys' = keys; tbls' = ntbls;
+                hash' = tm_mix(hash, tm_hash_span(kr.bytes, 0, kr.bytes.len())); last_val' = last_val; err' = 0;
+            }
+        } else {
+            local kr = tm_parse_key_path(buf, s, n, cur_sec);
+            if kr.err != 0 || tm_b(buf, kr.p) != 61 {
+                err' = 1; p' = n; secs' = secs; entries' = entries; cur_sec' = cur_sec; keys' = keys; tbls' = tbls; hash' = hash; last_val' = last_val;
+            } else {
+                local vs = tm_skip_hws(buf, kr.p + 1, n);
+                local vr = tm_parse_value(buf, vs, n);
+                local np = if vr.err == 0 { tm_finish_line(buf, vr.p, n) } else { -1 };
+                if vr.err != 0 || np < 0 {
+                    err' = 1; p' = n; secs' = secs; entries' = entries; cur_sec' = cur_sec; keys' = keys; tbls' = tbls; hash' = hash; last_val' = last_val;
+                } else if tm_ht_contains(keys, kr.bytes) {
+                    err' = 2; p' = n; secs' = secs; entries' = entries; cur_sec' = cur_sec; keys' = keys; tbls' = tbls; hash' = hash; last_val' = last_val;
+                } else {
+                    local kh = tm_hash_span(kr.bytes, 0, kr.bytes.len());
+                    p' = np; secs' = secs; entries' = entries + 1; cur_sec' = cur_sec; keys' = tm_ht_insert(keys, kr.bytes); tbls' = tbls;
+                    hash' = tm_mix(tm_mix(hash, kh), tm_hash_span(buf, vs, vr.p - vs)); last_val' = vr.bytes; err' = 0;
+                }
+            }
+        };
+    };
+    if lp.err == 1 { #tomlSyntaxError }
+    else if lp.err == 2 { #tomlDuplicateKey }
+    else { { records: lp.secs + 1, entries: lp.entries, sections: lp.secs, alias_expansions: 0, checksum: lp.hash, last_val: lp.last_val } }
+}
+
+local tm_empty_stats() -> TomlStats = { records: 0, entries: 0, sections: 0, alias_expansions: 0, checksum: 0, last_val: [] };
+
+toml_self_check() -> int {
+    local tml = [91, 100, 98, 93, 13, 112, 111, 114, 116, 32, 61, 32, 53, 52, 51, 50, 10, 115, 32, 61, 32, 34, 34, 34, 10, 120, 10, 34, 34, 34, 10];
+    local s = tcfg_parse_toml(tml) else (#tomlSyntaxError | #tomlDuplicateKey) -> tm_empty_stats();
+    local bad = tcfg_parse_toml([97, 32, 61, 32, 103, 97, 114, 98, 97, 103, 101, 10]) else #tomlSyntaxError -> ({ records: 99, entries: 0, sections: 0, alias_expansions: 0, checksum: 0, last_val: [] }) else #tomlDuplicateKey -> tm_empty_stats();
+    local dup = tcfg_parse_toml([34, 97, 34, 32, 61, 32, 49, 10, 97, 32, 61, 32, 50, 10]) else #tomlDuplicateKey -> ({ records: 88, entries: 0, sections: 0, alias_expansions: 0, checksum: 0, last_val: [] }) else #tomlSyntaxError -> tm_empty_stats();
+    if s.sections == 1 && s.entries == 2 && s.last_val.len() == 2 && tm_get(s.last_val, 0, 0) == 120 && tm_get(s.last_val, 1, 0) == 10 && bad.records == 99 && dup.records == 88 { 42 } else { 0 }
+}
+
+main() -> int = toml_self_check();

@@ -34,7 +34,6 @@ struct ColStats {
 local col_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 local col_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
 local col_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
-local col_sf(v: Vec(f64), i: int, x: f64) -> Vec(f64) = v.set(i, x) else #outOfBounds -> v;
 local col_abs_f(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
 local col_is_nan(x: f64) -> bool = x != x;
 local col_is_finite(x: f64) -> bool = !col_is_nan(x) && !col_is_nan(x - x);
@@ -326,9 +325,9 @@ col_sort_f64(xs: Vec(f64)) -> Vec(f64) {
         loop pass {
             initial cur = xs;
             initial width = 1;
-            while pass < 30 && width < n;
+            while width < n;
             local merged = loop blk {
-                initial dst = cur;
+                initial dst: Vec(f64) = [];
                 initial lo = 0;
                 while blk < n && lo < n;
                 local mid = if lo + width < n { lo + width } else { n };
@@ -337,13 +336,11 @@ col_sort_f64(xs: Vec(f64)) -> Vec(f64) {
                     initial out = dst;
                     initial li = lo;
                     initial ri = mid;
-                    initial di = lo;
                     while step < hi - lo;
                     local take_l = ri >= hi || (li < mid && col_gf(cur, li, 0.0) <= col_gf(cur, ri, 0.0));
-                    out' = col_sf(out, di, if take_l { col_gf(cur, li, 0.0) } else { col_gf(cur, ri, 0.0) });
+                    out' = out.push(if take_l { col_gf(cur, li, 0.0) } else { col_gf(cur, ri, 0.0) });
                     li' = if take_l { li + 1 } else { li };
                     ri' = if take_l { ri } else { ri + 1 };
-                    di' = di + 1;
                 };
                 dst' = run.out;
                 lo' = lo + width * 2;
@@ -423,21 +420,20 @@ col_nunique_i(c: ColVec) -> int {
         local srt = loop pass {
             initial cur = clean.iv;
             initial width = 1;
-            while pass < 30 && width < n;
+            while width < n;
             local merged = loop blk {
-                initial dst = cur;
+                initial dst: Vec(int) = [];
                 initial lo = 0;
                 while blk < n && lo < n;
                 local mid = if lo + width < n { lo + width } else { n };
                 local hi = if lo + width * 2 < n { lo + width * 2 } else { n };
                 local run = loop step {
-                    initial out = dst; initial li = lo; initial ri = mid; initial di = lo;
+                    initial out = dst; initial li = lo; initial ri = mid;
                     while step < hi - lo;
                     local tl = ri >= hi || (li < mid && col_gi(cur, li, 0) <= col_gi(cur, ri, 0));
-                    out' = col_si(out, di, if tl { col_gi(cur, li, 0) } else { col_gi(cur, ri, 0) });
+                    out' = out.push(if tl { col_gi(cur, li, 0) } else { col_gi(cur, ri, 0) });
                     li' = if tl { li + 1 } else { li };
                     ri' = if tl { ri } else { ri + 1 };
-                    di' = di + 1;
                 };
                 dst' = run.out;
                 lo' = lo + width * 2;

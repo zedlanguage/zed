@@ -267,16 +267,27 @@ local rdag_input_key(sp: RdagSpec, nid: int, ct: Vec(int), cd: Vec(int)) -> int 
     }.h
 };
 
+local rdag_build_input_tup(sp: RdagSpec, nid: int, ct: Vec(int), cd: Vec(int)) -> Vec(int) = {
+    local is0 = rdag_gi(sp.in_s, nid, 0); local il = rdag_gi(sp.in_l, nid, 0);
+    loop j {
+        initial o: Vec(int) = []; while j < il;
+        local inp = rdag_gi(sp.inputs, is0 + j, 0);
+        o' = o.push(rdag_gi(ct, inp, 0)).push(rdag_gi(cd, inp, 0));
+    }.o
+};
+
 local rdag_eval_dirty_one(st: RdagState, nid: int) -> (RdagState, int, int, int, int, int) = {
     local is_cp = rdag_gi(st.spec.action, nid, 4) == 3;
     local step = if is_cp {
         local key = rdag_input_key(st.spec, nid, st.cur_tag, st.cur_data);
-        local hit = rdag_ht_find(st.memo, nid, key);
+        local is0 = rdag_gi(st.spec.in_s, nid, 0); local il = rdag_gi(st.spec.in_l, nid, 0);
+        local hit = rdag_ht_find_inputs(st.memo, nid, key, st.spec.inputs, is0, il, st.cur_tag, st.cur_data);
         if hit >= 0 { (st, RdagVal(tag: rdag_gi(st.memo.tag, hit, 0), data: rdag_gi(st.memo.data, hit, 0)), 1, 0, 0) }
         else {
             local nv = rdag_eval_op(st.spec, nid, st.slots.node_si, st.cur_tag, st.cur_data, st.slot_val_tag, st.slot_val_data);
+            local tup = rdag_build_input_tup(st.spec, nid, st.cur_tag, st.cur_data);
             local ins = rdag_memo_insert_bounded(
-                st.memo, nid, key, nv, rdag_gi(st.spec.is_untrusted, nid, 0),
+                st.memo, nid, key, tup, nv, rdag_gi(st.spec.is_untrusted, nid, 0),
                 rdag_gi(st.spec.max_entries, nid, 0), st.spec.entry_overhead_bytes,
                 st.spec.memo_budget_bytes, st.spec.max_untrusted_entries,
             );

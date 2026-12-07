@@ -51,7 +51,8 @@ main() -> int = 0;
 "#;
 
 struct CompiledHarness {
-    jit: JitModule,
+    pins_jit: JitModule,
+    pillars_jit: JitModule,
     fn_parse_pins: FuncId,
     fn_pillars_sweep: FuncId,
     fn_o1_lookup: FuncId,
@@ -72,11 +73,7 @@ impl Drop for OwnedRawFixture {
         if let Some(w) = self.raw.take() {
             let _ = self.ctx.heap.release(w);
         }
-        assert_eq!(
-            self.ctx.heap.live_objects(),
-            0,
-            "OwnedRawFixture leaked RtHeap objects"
-        );
+        assert_eq!(self.ctx.heap.live_objects(), 0, "OwnedRawFixture leaked");
     }
 }
 
@@ -94,11 +91,7 @@ impl Drop for OwnedTableFixture {
         for w in [self.vals.take(), self.keys.take()].into_iter().flatten() {
             let _ = self.ctx.heap.release(w);
         }
-        assert_eq!(
-            self.ctx.heap.live_objects(),
-            0,
-            "OwnedTableFixture leaked RtHeap objects"
-        );
+        assert_eq!(self.ctx.heap.live_objects(), 0, "OwnedTableFixture leaked");
     }
 }
 
@@ -123,30 +116,15 @@ fn strip_main(src: &str) -> String {
         .join("\n")
 }
 
-fn compile_harness() -> Result<CompiledHarness, Box<dyn Error>> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let pins_src = strip_main(&fs::read_to_string(
-        root.join("zed/apps/conformance/pins_diamond.zed"),
-    )?);
-    let pillars_src = strip_main(&fs::read_to_string(
-        root.join("zed/apps/conformance/pillars.zed"),
-    )?);
-    let src = format!("{pins_src}\n\n{pillars_src}\n\n{BENCH_WRAPPERS}\n");
-    let mut unit = compile_source("r9_ecosys_bench.zed", &src, CompileConfig::default())?;
+fn compile_jit(name: &str, src: &str) -> Result<(CompiledUnit, JitModule), Box<dyn Error>> {
+    let mut unit = compile_source(name, src, CompileConfig::default())?;
     assert!(
         !unit.has_errors(),
-        "compile errors:\n{}",
+        "{name} compile errors:\n{}",
         unit.render_diagnostics(DiagFormat::Plain)
     );
-    let fn_parse_pins = find_func_id(&unit, "cp_bench_parse_pins")?;
-    let fn_pillars_sweep = find_func_id(&unit, "cf_bench_conformance_sweep")?;
-    let fn_o1_lookup = find_func_id(&unit, "cp_pin_table_lookup_o1")?;
-    let fn_linear_neg = find_func_id(&unit, "cp_pin_linear_scan_neg")?;
-    let fn_build_keys = find_func_id(&unit, "cp_build_keys")?;
-    let fn_build_vals = find_func_id(&unit, "cp_build_vals")?;
     let elab = unit.elaborated().ok_or("missing elaborated module")?;
-    let mod_c = elab.module.clone();
-    let rc_c = elab.rc_plan.clone();
+    let (mod_c, rc_c) = (elab.module.clone(), elab.rc_plan.clone());
     let jit = JitModule::compile(
         &mod_c,
         &rc_c,
@@ -156,14 +134,37 @@ fn compile_harness() -> Result<CompiledHarness, Box<dyn Error>> {
             atoms: AtomTable::from_interner(&mut unit.interner),
         },
     )?;
+    Ok((unit, jit))
+}
+
+fn read_stripped(root: &Path, rel: &str) -> Result<String, Box<dyn Error>> {
+    Ok(strip_main(&fs::read_to_string(root.join(rel))?))
+}
+
+fn compile_harness() -> Result<CompiledHarness, Box<dyn Error>> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let pins_src = format!(
+        "{}\n\n{BENCH_WRAPPERS}\n",
+        read_stripped(&root, "zed/apps/conformance/pins_diamond.zed")?
+    );
+    let (pins_unit, pins_jit) = compile_jit("r9_ecosys_pins_bench.zed", &pins_src)?;
+    let pillars_src = format!(
+        "{}\n\n{}\n\n{}\n\n{}\n\nmain() -> int = 0;\n",
+        read_stripped(&root, "zed/lib/crypto.zed")?,
+        read_stripped(&root, "zed/lib/net/protobuf.zed")?,
+        read_stripped(&root, "zed/lib/formats/csv_tsv.zed")?,
+        read_stripped(&root, "zed/apps/conformance/pillars.zed")?,
+    );
+    let (pillars_unit, pillars_jit) = compile_jit("r9_ecosys_pillars_bench.zed", &pillars_src)?;
     Ok(CompiledHarness {
-        jit,
-        fn_parse_pins,
-        fn_pillars_sweep,
-        fn_o1_lookup,
-        fn_linear_neg,
-        fn_build_keys,
-        fn_build_vals,
+        fn_parse_pins: find_func_id(&pins_unit, "cp_bench_parse_pins")?,
+        fn_pillars_sweep: find_func_id(&pillars_unit, "cf_bench_conformance_sweep")?,
+        fn_o1_lookup: find_func_id(&pins_unit, "cp_pin_table_lookup_o1")?,
+        fn_linear_neg: find_func_id(&pins_unit, "cp_pin_linear_scan_neg")?,
+        fn_build_keys: find_func_id(&pins_unit, "cp_build_keys")?,
+        fn_build_vals: find_func_id(&pins_unit, "cp_build_vals")?,
+        pins_jit,
+        pillars_jit,
     })
 }
 
@@ -206,7 +207,7 @@ fn call_i64(jit: &JitModule, fid: FuncId, ctx: &mut RtContext, args: &[&OwnedWor
 
 fn call_parse_pins(h: &CompiledHarness, fx: &mut OwnedRawFixture) -> i64 {
     fx.raw.as_ref().map_or(-1, |raw| {
-        call_i64(&h.jit, h.fn_parse_pins, &mut fx.ctx, &[raw])
+        call_i64(&h.pins_jit, h.fn_parse_pins, &mut fx.ctx, &[raw])
     })
 }
 
@@ -217,11 +218,11 @@ fn make_table_fixture(h: &CompiledHarness, count: usize) -> OwnedTableFixture {
     let cnt_w = OwnedWord::int(cnt);
     let mut ctx = RtContext::default();
     let keys = h
-        .jit
+        .pins_jit
         .call_func_owned(h.fn_build_keys, &mut ctx, &[&cap_w, &cnt_w])
         .ok();
     let vals = h
-        .jit
+        .pins_jit
         .call_func_owned(h.fn_build_vals, &mut ctx, &[&cap_w, &cnt_w])
         .ok();
     let live_baseline = ctx.heap.live_objects();
@@ -253,7 +254,7 @@ fn call_o1_lookup(h: &CompiledHarness, fx: &mut OwnedTableFixture, reps: i64) ->
         OwnedWord::int(reps),
     );
     call_i64(
-        &h.jit,
+        &h.pins_jit,
         h.fn_o1_lookup,
         &mut fx.ctx,
         &[keys, vals, &m, &c, &r],
@@ -263,7 +264,7 @@ fn call_o1_lookup(h: &CompiledHarness, fx: &mut OwnedTableFixture, reps: i64) ->
 fn call_linear_scan(h: &CompiledHarness, fx: &mut OwnedTableFixture, target: i64) -> i64 {
     fx.keys.as_ref().map_or(-1, |keys| {
         let tw = OwnedWord::int(target);
-        call_i64(&h.jit, h.fn_linear_neg, &mut fx.ctx, &[keys, &tw])
+        call_i64(&h.pins_jit, h.fn_linear_neg, &mut fx.ctx, &[keys, &tw])
     })
 }
 
@@ -374,7 +375,7 @@ fn r9_ecosys_audit_pmu_scaling_and_negative_controls() -> BenchRes {
             } else {
                 &mut ctx_large
             };
-            let v = call_scalar_i64(&h.jit, h.fn_pillars_sweep, ctx, n as i64);
+            let v = call_scalar_i64(&h.pillars_jit, h.fn_pillars_sweep, ctx, n as i64);
             assert!(v > 0);
             black_box(v);
         },
