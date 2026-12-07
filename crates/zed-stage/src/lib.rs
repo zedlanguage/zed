@@ -44,6 +44,7 @@ pub mod rt_compile;
 pub mod spec;
 pub mod spec_dedup;
 mod stage_guard;
+pub mod tree_shake;
 mod unit_env;
 mod unit_env_prune;
 
@@ -127,6 +128,10 @@ pub use spec_dedup::{
     CanonicalSpecHash, CanonicalSpecId, DOM_SPEC_RESIDUAL, DeduplicatedSpecUnit, SpecDedupEntry,
     SpecDedupInput, SpecDedupTable, canonical_spec_changed, compute_canonical_spec_hash,
     deduplicate_specializations, hash_canonical_facts, key_spec_changed, spec_changed,
+};
+pub use tree_shake::{
+    TreeShakeRoots, TreeShakeStats, compose_func_remap, default_residual_roots,
+    executable_entry_roots, identity_tree_shake_stats, shake_residual_module, shake_residual_zir,
 };
 
 /// Full output of [`compile_unit_interleaved`].

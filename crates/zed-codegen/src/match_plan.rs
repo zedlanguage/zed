@@ -1,19 +1,21 @@
 //! Pattern-match `Gamma` decision-chain analysis and RC-preserving switch
 //! planning over [`ZirModule`] and [`ModuleRcPlan`] (`R2-02` `switch-gen`).
 
+mod range;
+
 use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_zir::{
-    ConstVal, IdSpan, ModuleRcPlan, NodeId, NodeKind, PrimOp, RcOp, RegionId, RegionRcPlan,
-    ValueDef, ValueId, ValueOrigin, ZirModule,
+    ConstVal, ModuleRcPlan, NodeId, NodeKind, PrimOp, RcOp, RegionId, RegionRcPlan, ValueDef,
+    ValueId, ValueOrigin, ZirModule,
 };
 
 use crate::abi_map::SsaVal;
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_lower::FuncValMap;
 
-const MAX_ACCUM_RC_OPS: usize = 16;
+const MAX_ACCUM_RC_OPS: usize = 64;
 
 /// Non-generic read-only context for RVSDG `Gamma` switch-chain analysis.
 pub(crate) struct SwitchAnalysisCtx<'a> {
@@ -24,7 +26,7 @@ pub(crate) struct SwitchAnalysisCtx<'a> {
     pub val_map: &'a FuncValMap,
 }
 
-fn def_node_of(val: &ValueDef) -> Option<NodeId> {
+pub(super) fn def_node_of(val: &ValueDef) -> Option<NodeId> {
     match val.origin {
         ValueOrigin::NodeOutput { node, .. } => Some(node),
         ValueOrigin::RegionParam { .. } => None,
@@ -102,6 +104,7 @@ pub(crate) fn collect_switch_chain(
     if !scrut_compatible_for_switch(ctx, first.scrut, first.kind) {
         return None;
     }
+    let mut total_keys = first.keys.len();
     let mut arms = vec![SwitchArm {
         keys: first.keys,
         then_rid: then0,
@@ -115,9 +118,11 @@ pub(crate) fn collect_switch_chain(
     while let Some(step) = try_peel_else_region(ctx, cur_else, first.scrut, first.kind, out_len) {
         if accum_pre.len() + step.pre_rc.len() + accum_suf.len() + step.suf_rc.len()
             > MAX_ACCUM_RC_OPS
+            || total_keys.saturating_add(step.keys.len()) > range::MAX_SWITCH_EXPANDED_KEYS
         {
             break;
         }
+        total_keys = total_keys.saturating_add(step.keys.len());
         accum_pre.extend_from_slice(&step.pre_rc);
         let mut next_suf = step.suf_rc;
         next_suf.extend_from_slice(&accum_suf);
@@ -131,7 +136,7 @@ pub(crate) fn collect_switch_chain(
         cur_else = step.next_else;
     }
 
-    if arms.len() < 2 {
+    if arms.len() < 2 || range::is_cryptosafe_switch_scope(ctx.zir, root_rid) {
         return None;
     }
     Some(SwitchPlan {
@@ -295,15 +300,20 @@ fn analyze_switch_pred(
             work.push(inputs[0]);
             continue;
         }
-        let (scrut, sk, key, leaf_nodes) =
+        let (scrut, sk, leaf_keys, leaf_nodes) =
             analyze_leaf_pred(ctx, region, nid, kind, inputs, is_root)?;
         match expected {
             Some(prev) if prev != (scrut, sk) => return None,
             None => expected = Some((scrut, sk)),
             _ => {}
         }
-        if seen_keys.insert(key) {
-            keys.push(key);
+        for key in leaf_keys {
+            if seen_keys.insert(key) {
+                if keys.len() >= range::MAX_SWITCH_EXPANDED_KEYS {
+                    return None;
+                }
+                keys.push(key);
+            }
         }
         pred_nodes.extend(leaf_nodes);
     }
@@ -323,7 +333,7 @@ fn analyze_leaf_pred(
     kind: NodeKind,
     inputs: &[ValueId],
     is_root: bool,
-) -> Option<(ScrutineeSource, SwitchKind, i64, Vec<NodeId>)> {
+) -> Option<(ScrutineeSource, SwitchKind, Vec<i64>, Vec<NodeId>)> {
     let zir = ctx.zir;
     let mut cur_nid = nid;
     let mut cur_kind = kind;
@@ -332,7 +342,7 @@ fn analyze_leaf_pred(
     while let NodeKind::Gamma { branches } = cur_kind
         && cur_inputs.len() == 1
     {
-        let tag_p = unwrap_close_guard(ctx, branches, cur_inputs[0])?;
+        let tag_p = range::unwrap_close_guard(ctx, branches, cur_inputs[0])?;
         cur_nid = zir
             .values
             .get(tag_p)
@@ -345,7 +355,7 @@ fn analyze_leaf_pred(
     match cur_kind {
         NodeKind::Prim(PrimOp::AtomIs(sym)) if cur_inputs.len() == 1 => {
             let scrut = resolve_scrutinee(zir, region, cur_inputs[0], is_root, &mut nodes)?;
-            Some((scrut, SwitchKind::Atom, i64::from(sym.0), nodes))
+            Some((scrut, SwitchKind::Atom, vec![i64::from(sym.0)], nodes))
         }
         NodeKind::Prim(PrimOp::Eq) if cur_inputs.len() == 2 => {
             let (scrut_vid, c_vid, k) = match (
@@ -360,13 +370,24 @@ fn analyze_leaf_pred(
                 nodes.push(cn);
             }
             let scrut = resolve_scrutinee(zir, region, scrut_vid, is_root, &mut nodes)?;
-            Some((scrut, SwitchKind::Int, k, nodes))
+            Some((scrut, SwitchKind::Int, vec![k], nodes))
+        }
+        NodeKind::Prim(PrimOp::And) if cur_inputs.len() == 2 => {
+            let (scrut, keys) = range::analyze_range_pred(
+                ctx,
+                region,
+                cur_inputs[0],
+                cur_inputs[1],
+                is_root,
+                &mut nodes,
+            )?;
+            Some((scrut, SwitchKind::Int, keys, nodes))
         }
         _ => None,
     }
 }
 
-fn resolve_scrutinee(
+pub(super) fn resolve_scrutinee(
     zir: &ZirModule,
     region: RegionId,
     vid: ValueId,
@@ -397,7 +418,7 @@ fn resolve_scrutinee(
     }
 }
 
-fn const_i64_in_region(
+pub(super) fn const_i64_in_region(
     zir: &ZirModule,
     region: RegionId,
     vid: ValueId,
@@ -412,61 +433,6 @@ fn const_i64_in_region(
     };
     let k = n.to_i64()?;
     Some(((val.region == region).then_some(nid), k))
-}
-
-fn unwrap_close_guard(
-    ctx: &SwitchAnalysisCtx<'_>,
-    branches: IdSpan,
-    tag_p: ValueId,
-) -> Option<ValueId> {
-    let brs = ctx.zir.gamma_branches(branches).unwrap_or(&[]);
-    let ok = brs.len() == 2
-        && region_is_const_bool(ctx.zir, ctx.rc, brs[0], false)
-        && region_is_const_bool(ctx.zir, ctx.rc, brs[1], true);
-    ok.then_some(tag_p)
-}
-
-fn region_is_const_bool(zir: &ZirModule, rc: &ModuleRcPlan, rid: RegionId, want: bool) -> bool {
-    let (Some(reg), Some(rplan)) = (zir.regions.get(rid), rc.region(rid)) else {
-        return false;
-    };
-    let no_outer = |ops: &[RcOp]| {
-        ops.iter().all(|&op| {
-            matches!(op, RcOp::Dup(v) | RcOp::Drop(v) if zir.values.get(v).is_some_and(|val| val.region == rid))
-        })
-    };
-    let nodes_ok = rplan.node_order.iter().all(|&nid| {
-        let kind_ok = zir.nodes.get(nid).is_some_and(|n| {
-            matches!(
-                n.kind,
-                NodeKind::Const(_)
-                    | NodeKind::Prim(
-                        PrimOp::AtomPayload | PrimOp::TupleGet(_) | PrimOp::RecordGet(_)
-                    )
-            )
-        });
-        let rc_ok = rc
-            .node(nid)
-            .is_none_or(|o| no_outer(&o.pre) && no_outer(&o.post));
-        kind_ok && rc_ok
-    });
-    let res_ok = reg
-        .results
-        .first()
-        .and_then(|&v| zir.values.get(v))
-        .and_then(def_node_of)
-        .is_some_and(|dn| {
-            matches!(
-                zir.nodes.get(dn).map(|n| n.kind),
-                Some(NodeKind::Const(cid)) if matches!(zir.const_val(cid), Some(ConstVal::Bool(b)) if *b == want)
-            )
-        });
-    reg.params.is_empty()
-        && reg.results.len() == 1
-        && no_outer(&rplan.entry_ops)
-        && no_outer(&rplan.exit_ops)
-        && nodes_ok
-        && res_ok
 }
 
 fn scrut_compatible_for_switch(

@@ -328,10 +328,13 @@ main() -> bool = bad_helper();
     );
 
     // Valid multi-unit build emits DWARF5 line records pointing back to helper.zed!
-    fs::write(&helper_p, "good_helper(x: int) -> int = x + 1;\n")?;
+    fs::write(
+        &helper_p,
+        "@export(\"c\")\ngood_helper(x: i64) -> i64 = x;\n",
+    )?;
     fs::write(
         &main_p,
-        "import helper.{good_helper};\nmain() -> int = good_helper(41);\n",
+        "import helper.{good_helper};\nmain() -> i64 = good_helper(41);\n",
     )?;
     let ok_ws = compile_workspace_file(&main_p, PackageConfig::default())?;
     let unit = ok_ws.require_compiled()?;

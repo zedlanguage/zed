@@ -146,6 +146,12 @@ pub struct MixStats {
     pub recursive_knots_tied: usize,
     /// Number of recursive calls widened under `D_spec` preserving loop-invariant args.
     pub widened_calls: usize,
+    /// Number of unreachable functions eliminated by post-specialization tree-shaking.
+    pub tree_shake_funcs_removed: usize,
+    /// Number of unreachable regions eliminated by post-specialization tree-shaking.
+    pub tree_shake_regions_removed: usize,
+    /// Number of unreachable nodes eliminated by post-specialization tree-shaking.
+    pub tree_shake_nodes_removed: usize,
     /// `true` iff `ResidualizeOnLimit` stopped specialization at an exact `(W, M)` bound.
     pub residualized_on_limit: bool,
     /// Snapshot of [`MixResidualCache`] telemetry after the pass completed.
@@ -221,7 +227,7 @@ pub fn mix_module(
         synced_cfg,
         cache,
     )?;
-    finalize_mix_output(pre_spec_hash, bta, &mut run, interner, cache)
+    finalize_mix_output(pre_spec_hash, bta, &mut run, None, interner, cache)
 }
 
 /// Runs direct memoized partial evaluation (`mix`) specializing `target` against
@@ -271,7 +277,7 @@ pub fn mix_function(
         synced_cfg,
         cache,
     )?;
-    finalize_mix_output(pre_spec_hash, bta, &mut run, interner, cache)
+    finalize_mix_output(pre_spec_hash, bta, &mut run, Some(target), interner, cache)
 }
 
 /// Runs direct memoized partial evaluation (`mix`) directly over an elaborated
@@ -304,7 +310,7 @@ pub fn mix_staged_unit(
         synced_cfg,
         cache,
     )?;
-    let out = finalize_mix_output(pre_spec_hash, bta, &mut run, interner, cache)?;
+    let out = finalize_mix_output(pre_spec_hash, bta, &mut run, None, interner, cache)?;
     Ok(Some(out))
 }
 
@@ -332,26 +338,38 @@ fn finalize_mix_output(
     pre_spec_hash: Digest,
     bta: BtaSummary,
     run: &mut engine::MixRunRaw,
+    target_func: Option<FuncId>,
     interner: &Interner,
     cache: &MixResidualCache,
 ) -> Result<MixOutput, MixError> {
-    run.module = dce::compact_dead_pure_nodes(std::mem::take(&mut run.module))
+    let compacted = dce::compact_dead_pure_nodes(std::mem::take(&mut run.module))
         .map_err(StageError::InvalidZir)?;
-    for fact in &mut run.module.edge_facts {
+    let (mut shaken, ts_stats) = crate::tree_shake::shake_mix_module(compacted, target_func)?;
+    if let Some(orig_target) = target_func
+        && let Some(new_target) = ts_stats.remapped_func(orig_target)
+        && let Some(fdef) = shaken.funcs.get_mut(new_target)
+    {
+        fdef.exported = true;
+    }
+    run.stats.tree_shake_funcs_removed = ts_stats.funcs_removed;
+    run.stats.tree_shake_regions_removed = ts_stats.regions_removed;
+    run.stats.tree_shake_nodes_removed = ts_stats.nodes_removed;
+    for fact in &mut shaken.edge_facts {
         fact.alias = AliasClass::Unknown;
     }
-    validate_module(&run.module).map_err(StageError::InvalidZir)?;
-    let rc_plan = plan_and_verify_rc(&mut run.module).map_err(StageError::RcPlan)?;
-    let residual_hash = alpha_hash_module(&run.module, interner).map_err(StageError::InvalidZir)?;
+    validate_module(&shaken).map_err(StageError::InvalidZir)?;
+    let rc_plan = plan_and_verify_rc(&mut shaken).map_err(StageError::RcPlan)?;
+    let residual_hash = alpha_hash_module(&shaken, interner).map_err(StageError::InvalidZir)?;
     run.stats.cache_telemetry = cache.telemetry();
     let cache_state_digest = cache.state_digest();
     let residual = ResidualZir {
         pre_spec_hash,
-        residual_module: std::mem::take(&mut run.module),
+        residual_module: shaken,
         residual_rc_plan: rc_plan,
         side_table: std::mem::take(&mut run.side_table),
         folded_values: run.stats.folded_values,
         pruned_branches: run.stats.pruned_branches,
+        tree_shake_stats: ts_stats,
     };
     Ok(MixOutput {
         residual,
@@ -379,21 +397,19 @@ mod tests {
     #[test]
     fn internal_dce_fail_closed_edges() {
         let mut interner = Interner::new();
-        let sp = Span::synthetic();
-        let int_f = EdgeFact::typed(ZirType::Int);
-        let fn_n = interner.intern("k");
-
-        let mut b = ModuleBuilder::new();
-        let r0 = b.begin_function(fn_n, &[], true, sp);
-        assert!(r0.is_ok());
-        let (_, rid, _) = r0.unwrap_or((FuncId(0), RegionId(0), Vec::new()));
-        let rc1 = b.emit_const(rid, ConstVal::Int(Int::from(1)), int_f.clone(), sp);
-        assert!(rc1.is_ok());
-        let (_, c1) = rc1.unwrap_or((NodeId(0), ValueId(0)));
-        assert!(
-            b.emit_const(rid, ConstVal::Int(Int::from(2)), int_f, sp)
-                .is_ok()
+        let (sp, int_f, fn_n) = (
+            Span::synthetic(),
+            EdgeFact::typed(ZirType::Int),
+            interner.intern("k"),
         );
+        let mut b = ModuleBuilder::new();
+        let (_, rid, _) =
+            b.begin_function(fn_n, &[], true, sp)
+                .unwrap_or((FuncId(0), RegionId(0), Vec::new()));
+        let (_, c1) = b
+            .emit_const(rid, ConstVal::Int(Int::from(1)), int_f.clone(), sp)
+            .unwrap_or((NodeId(0), ValueId(0)));
+        let _ = b.emit_const(rid, ConstVal::Int(Int::from(2)), int_f, sp);
         assert!(b.set_region_results(rid, &[c1]).is_ok());
         let mut m_kp = b.finish();
         m_kp.keypaths.push(ValueKeyPath::root(
@@ -402,7 +418,6 @@ mod tests {
             OriginDescriptor::synthetic(),
         ));
         assert!(dce::compact_dead_pure_nodes(m_kp.clone()).is_ok());
-
         let mut bad_body = m_kp;
         bad_body.keypaths.clear();
         let bad_fid = bad_body.funcs.push(FuncDef {
@@ -430,35 +445,25 @@ mod tests {
     #[test]
     fn internal_local_hash_fail_closed_edges() {
         let mut interner = Interner::new();
-        let sp = Span::synthetic();
-        let int_f = EdgeFact::typed(ZirType::Int);
-        let fn_n = interner.intern("lh");
-
+        let (sp, int_f, fn_n) = (
+            Span::synthetic(),
+            EdgeFact::typed(ZirType::Int),
+            interner.intern("lh"),
+        );
         let mut bl = ModuleBuilder::new();
-        let rl = bl.begin_function(fn_n, &[ParamSpec::new(int_f.clone())], true, sp);
-        assert!(rl.is_ok());
-        let (lf, lr, _) = rl.unwrap_or((FuncId(0), RegionId(0), Vec::new()));
-        let rlp = bl.emit_load_param(lr, 0, int_f.clone(), sp);
-        assert!(rlp.is_ok());
-        let (_, lp) = rlp.unwrap_or((NodeId(0), ValueId(0)));
-        let rind = bl.emit_apply(
-            lr,
-            ApplyTarget::Indirect,
-            &[lp],
-            std::slice::from_ref(&int_f),
-            sp,
-        );
-        assert!(rind.is_ok());
-        let (_, ind) = rind.unwrap_or((NodeId(0), Vec::new()));
-        let rdm = bl.emit_apply(
-            lr,
-            ApplyTarget::Direct(FuncId(99)),
-            &ind,
-            std::slice::from_ref(&int_f),
-            sp,
-        );
-        assert!(rdm.is_ok());
-        let (_, dmiss) = rdm.unwrap_or((NodeId(0), Vec::new()));
+        let (lf, lr, _) = bl
+            .begin_function(fn_n, &[ParamSpec::new(int_f.clone())], true, sp)
+            .unwrap_or((FuncId(0), RegionId(0), Vec::new()));
+        let (_, lp) = bl
+            .emit_load_param(lr, 0, int_f.clone(), sp)
+            .unwrap_or((NodeId(0), ValueId(0)));
+        let one = std::slice::from_ref(&int_f);
+        let (_, ind) = bl
+            .emit_apply(lr, ApplyTarget::Indirect, &[lp], one, sp)
+            .unwrap_or((NodeId(0), Vec::new()));
+        let (_, dmiss) = bl
+            .emit_apply(lr, ApplyTarget::Direct(FuncId(99)), &ind, one, sp)
+            .unwrap_or((NodeId(0), Vec::new()));
         assert!(bl.create_region(RegionKind::GammaBranch, &[]).is_ok());
         assert!(bl.set_region_results(lr, &dmiss).is_ok());
         let mut ml = bl.finish();
@@ -466,26 +471,18 @@ mod tests {
             reg.nodes.push(NodeId(999));
             reg.results.push(ValueId(999));
         }
-        let h1 =
-            local_hash::hash_specialized_body(&ml, lf, lr, zed_hash::Digest::ZERO, &[0], &interner);
-        let h2 = local_hash::hash_specialized_body(
-            &ml,
-            lf,
-            RegionId(999),
-            zed_hash::Digest::ZERO,
-            &[],
-            &interner,
-        );
+        let z = zed_hash::Digest::ZERO;
+        let h1 = local_hash::hash_specialized_body(&ml, lf, lr, z, &[0], &interner);
+        let h2 = local_hash::hash_specialized_body(&ml, lf, RegionId(999), z, &[], &interner);
         assert_ne!(h1.0, h2.0);
         assert!(local_hash::extract_pure_const_body(&ml, RegionId(999)).is_none());
-
         let mut mc = ModuleBuilder::new();
-        let rcf = mc.begin_function(fn_n, &[], true, sp);
-        assert!(rcf.is_ok());
-        let (_, cr, _) = rcf.unwrap_or((FuncId(0), RegionId(0), Vec::new()));
-        let rck = mc.emit_const(cr, ConstVal::Int(Int::from(1)), int_f, sp);
-        assert!(rck.is_ok());
-        let (_, ck) = rck.unwrap_or((NodeId(0), ValueId(0)));
+        let (_, cr, _) =
+            mc.begin_function(fn_n, &[], true, sp)
+                .unwrap_or((FuncId(0), RegionId(0), Vec::new()));
+        let (_, ck) = mc
+            .emit_const(cr, ConstVal::Int(Int::from(1)), int_f, sp)
+            .unwrap_or((NodeId(0), ValueId(0)));
         assert!(mc.set_region_results(cr, &[ck]).is_ok());
         let mut mmc = mc.finish();
         if let Some(reg) = mmc.regions.get_mut(cr) {

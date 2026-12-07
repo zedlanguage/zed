@@ -5,10 +5,7 @@
 use std::collections::BTreeMap;
 
 use zed_check::ElaboratedUnit;
-use zed_codegen::{
-    AotConfig, AotObject, FuelLimits, FuelSccPlan, JitConfig, JitModule, emit_module_object,
-    emit_module_object_with_fuel,
-};
+use zed_codegen::{AotObject, FuelLimits, FuelSccPlan, JitConfig, JitModule};
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_kernel::{
@@ -20,6 +17,7 @@ use zed_stage::PublishedEndingVerdict;
 use zed_zir::{FuncId, ModuleRcPlan, ZirModule};
 
 use crate::DriverError;
+use crate::oracle::tree_shake_bridge::{compile_jit_shaken, emit_aot_shaken};
 use crate::pipeline::{BuildConfig, CompiledUnit};
 
 /// Extracts per-function native `zed-codegen` [`FuelLimits`] anchored to one
@@ -64,57 +62,28 @@ fn collect_fueled_rows(
     (limits, rows)
 }
 
-/// Compiles `module` via Cranelift JIT, attaching `unit`'s `@fuel(n)` limits
-/// whenever any function in the unit is fuel-bounded.
+/// Compiles `module` via Cranelift JIT, pruning unreachable functions down to
+/// `module.entry` and remapping `unit`'s `@fuel(n)` limits whenever present.
 pub(crate) fn compile_jit_for_unit(
     unit: Option<&CompiledUnit>,
     module: &ZirModule,
     rc_plan: &ModuleRcPlan,
     cfg: JitConfig,
+    use_residual: bool,
 ) -> Result<JitModule, DriverError> {
-    if let Some(u) = unit {
-        let fuel = extract_codegen_fuel_limits(u);
-        if !fuel.is_empty() {
-            return JitModule::compile_with_fuel(module, rc_plan, cfg, &fuel)
-                .map_err(DriverError::from);
-        }
-    }
-    JitModule::compile(module, rc_plan, cfg).map_err(DriverError::from)
+    compile_jit_shaken(unit, module, rc_plan, cfg, use_residual)
 }
 
-/// Emits a relocatable AOT object for `unit`, attaching `@fuel(n)` limits
-/// whenever any function in the unit is fuel-bounded.
+/// Emits a relocatable AOT object for `unit`, pruning unreachable functions
+/// down to `entry` + explicit `@export(...)` roots and remapping `@fuel(n)`
+/// limits whenever present.
 pub(crate) fn emit_aot_for_unit(
     unit: &CompiledUnit,
     module: &ZirModule,
     rc_plan: &ModuleRcPlan,
     config: &BuildConfig,
 ) -> Result<AotObject, DriverError> {
-    let module_name = unit
-        .sources
-        .get(unit.file_id)
-        .map_or("zed_unit", |f| f.name())
-        .to_owned();
-    let cfg = AotConfig {
-        opt_level: config.opt_level,
-        enable_proof_opts: config.enable_proof_opts,
-        atoms: unit.atoms,
-        emit_dwarf: config.emit_dwarf,
-        emit_main: true,
-        stack_limit: config.stack_limit,
-        port_caps: config.port_caps.clone(),
-        output_mode: config.output_mode,
-        comp_dir: config.comp_dir.clone(),
-        module_name,
-    };
-    let fuel = extract_codegen_fuel_limits(unit);
-    let (srcs, interner) = (Some(&unit.sources), Some(&unit.interner));
-    let res = if !fuel.is_empty() {
-        emit_module_object_with_fuel(module, rc_plan, srcs, interner, &cfg, &fuel)
-    } else {
-        emit_module_object(module, rc_plan, srcs, interner, &cfg)
-    };
-    res.map_err(DriverError::from)
+    emit_aot_shaken(unit, module, rc_plan, config)
 }
 
 /// Evaluates `unit`'s `main()` in `zed-kernel` with full per-function/SCC

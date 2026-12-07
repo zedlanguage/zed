@@ -1,0 +1,281 @@
+//! Executable-root tree-shaking bridge for `zed-driver` JIT and standalone
+//! AOT lowering (`R9-04b/tree-shake-pipeline-cg`, `design/05-04 §1.6`).
+//!
+//! Ensures standalone executables (`emit_aot_for_unit`) and single-entry JIT
+//! runs (`compile_jit_for_unit`) prune unreachable non-`local` helpers,
+//! dead-branch-only callees, and superseded unspecialized originals down to
+//! `entry` (plus explicit `@export(...)` FFI entrypoints for AOT), while
+//! remapping attached `@fuel(n)` budgets cleanly.
+
+#![forbid(unsafe_code)]
+
+use zed_check::elab::reach::decl_has_export_annot;
+use zed_codegen::{
+    AotConfig, AotObject, FuelLimits, JitConfig, JitModule, emit_module_object,
+    emit_module_object_with_fuel,
+};
+use zed_stage::{TreeShakeStats, executable_entry_roots, shake_residual_module};
+use zed_syntax::ast::{AstArena, Decl, DeclId};
+use zed_zir::{FuncId, ModuleRcPlan, ZirModule, compute_reachable_funcs};
+
+use crate::DriverError;
+use crate::oracle::fuel_bridge::extract_codegen_fuel_limits;
+use crate::pipeline::{BuildConfig, CompiledUnit};
+
+/// Collects [`FuncId`]s in `unit`'s `ResidualZir` corresponding to top-level
+/// declarations carrying an explicit `@export(...)` annotation (e.g. `@export("c")`).
+#[must_use]
+pub(crate) fn collect_explicit_export_fids(unit: &CompiledUnit) -> Vec<FuncId> {
+    let Some(elab) = unit.elaborated() else {
+        return Vec::new();
+    };
+    let remap = unit
+        .residual()
+        .map(|r| r.tree_shake_stats.func_remap.as_slice());
+    let parsed = &unit.staged.parsed;
+    let resolved = &unit.staged.resolved;
+    let mut out = Vec::new();
+    for &raw_id in &parsed.top_decls {
+        if !decl_has_export_annot(&parsed.arena, raw_id, &unit.interner) {
+            continue;
+        }
+        let did = unwrap_decl_annot(&parsed.arena, raw_id);
+        let Some(def_id) = resolved.decl_def(did) else {
+            continue;
+        };
+        let Some(&pre_fid) = elab.func_ids.get(def_id) else {
+            continue;
+        };
+        let mapped = match remap {
+            Some(map) => map.get(pre_fid.0 as usize).copied().flatten(),
+            None => Some(pre_fid),
+        };
+        if let Some(fid) = mapped
+            && !out.contains(&fid)
+        {
+            out.push(fid);
+        }
+    }
+    out
+}
+
+fn has_executable_entry(unit: Option<&CompiledUnit>, module: &ZirModule) -> bool {
+    let Some(entry_fid) = module.entry else {
+        return false;
+    };
+    let Some(u) = unit else {
+        return true;
+    };
+    let Some(f) = module.funcs.get(entry_fid) else {
+        return false;
+    };
+    matches!(u.interner.resolve(f.name), Some("main" | "__entry"))
+}
+
+/// Tree-shakes `module` strictly from `module.entry` (plus explicit
+/// `@export(...)` roots when `keep_explicit_exports` is `true`) whenever the
+/// unit has a real executable entrypoint (`main` or synthesized `__entry`),
+/// preserving exported library APIs on library units without `main`. Returns
+/// `Ok(None)` without copying when every function in `module` is already
+/// reachable.
+pub(crate) fn shake_for_executable_lowering(
+    unit: Option<&CompiledUnit>,
+    module: &ZirModule,
+    keep_explicit_exports: bool,
+) -> Result<Option<(ZirModule, ModuleRcPlan, TreeShakeStats)>, DriverError> {
+    if !has_executable_entry(unit, module) {
+        return Ok(None);
+    }
+    let extra = match (unit, keep_explicit_exports) {
+        (Some(u), true) => collect_explicit_export_fids(u),
+        _ => Vec::new(),
+    };
+    let roots = executable_entry_roots(module, &extra);
+    let reach = compute_reachable_funcs(module, &roots).map_err(zed_stage::StageError::from)?;
+    if reach.iter().all(|&live| live) {
+        return Ok(None);
+    }
+    let (shaken, rc_plan, stats) = shake_residual_module(module.clone(), &roots)?;
+    Ok(Some((shaken, rc_plan, stats)))
+}
+
+/// Remaps `fuel` through `unit.residual().tree_shake_stats.func_remap` when
+/// targeting `ResidualZir` (`use_residual == true`), and optionally through a
+/// subsequent executable tree-shake remap `exec_remap`.
+#[must_use]
+pub(crate) fn remap_unit_fuel_limits(
+    unit: &CompiledUnit,
+    fuel: FuelLimits,
+    use_residual: bool,
+    exec_remap: Option<&[Option<FuncId>]>,
+) -> FuelLimits {
+    if fuel.is_empty() {
+        return fuel;
+    }
+    let after_res = if use_residual
+        && let Some(res) = unit.residual()
+        && res.tree_shake_stats.funcs_removed > 0
+    {
+        fuel.remap(&res.tree_shake_stats.func_remap)
+    } else {
+        fuel
+    };
+    match exec_remap {
+        Some(map) => after_res.remap(map),
+        None => after_res,
+    }
+}
+
+fn unwrap_decl_annot(ast: &AstArena, mut decl_id: DeclId) -> DeclId {
+    while let Some(Decl::Annotated { decl, .. }) = ast.decl(decl_id) {
+        decl_id = *decl;
+    }
+    decl_id
+}
+
+/// Compiles `module` via Cranelift JIT, pruning unreachable functions down to
+/// `module.entry` and remapping `unit`'s `@fuel(n)` limits whenever present.
+pub(crate) fn compile_jit_shaken(
+    unit: Option<&CompiledUnit>,
+    module: &ZirModule,
+    rc_plan: &ModuleRcPlan,
+    cfg: JitConfig,
+    use_residual: bool,
+) -> Result<JitModule, DriverError> {
+    let shaken = shake_for_executable_lowering(unit, module, false)?;
+    let (eff_mod, eff_rc, exec_remap) = match &shaken {
+        Some((m, rc, stats)) => (m, rc, Some(stats.func_remap.as_slice())),
+        None => (module, rc_plan, None),
+    };
+    if let Some(u) = unit {
+        let raw_fuel = extract_codegen_fuel_limits(u);
+        let fuel = remap_unit_fuel_limits(u, raw_fuel, use_residual, exec_remap);
+        if !fuel.is_empty() {
+            return JitModule::compile_with_fuel(eff_mod, eff_rc, cfg, &fuel)
+                .map_err(DriverError::from);
+        }
+    }
+    JitModule::compile(eff_mod, eff_rc, cfg).map_err(DriverError::from)
+}
+
+/// Emits a relocatable AOT object for `unit`, pruning unreachable functions
+/// down to `entry` + explicit `@export(...)` roots and remapping `@fuel(n)`
+/// limits whenever present.
+pub(crate) fn emit_aot_shaken(
+    unit: &CompiledUnit,
+    module: &ZirModule,
+    rc_plan: &ModuleRcPlan,
+    config: &BuildConfig,
+) -> Result<AotObject, DriverError> {
+    let shaken = shake_for_executable_lowering(Some(unit), module, true)?;
+    let (eff_mod, eff_rc, exec_remap) = match &shaken {
+        Some((m, rc, stats)) => (m, rc, Some(stats.func_remap.as_slice())),
+        None => (module, rc_plan, None),
+    };
+    let module_name = unit
+        .sources
+        .get(unit.file_id)
+        .map_or("zed_unit", |f| f.name())
+        .to_owned();
+    let cfg = AotConfig {
+        opt_level: config.opt_level,
+        enable_proof_opts: config.enable_proof_opts,
+        atoms: unit.atoms,
+        emit_dwarf: config.emit_dwarf,
+        emit_main: true,
+        stack_limit: config.stack_limit,
+        port_caps: config.port_caps.clone(),
+        output_mode: config.output_mode,
+        comp_dir: config.comp_dir.clone(),
+        module_name,
+    };
+    let raw_fuel = extract_codegen_fuel_limits(unit);
+    let fuel = remap_unit_fuel_limits(unit, raw_fuel, true, exec_remap);
+    let (srcs, interner) = (Some(&unit.sources), Some(&unit.interner));
+    let res = if !fuel.is_empty() {
+        emit_module_object_with_fuel(eff_mod, eff_rc, srcs, interner, &cfg, &fuel)
+    } else {
+        emit_module_object(eff_mod, eff_rc, srcs, interner, &cfg)
+    };
+    res.map_err(DriverError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_codegen::{FuelLimits, JitConfig};
+    use zed_intern::Interner;
+    use zed_num::Int;
+    use zed_span::Span;
+    use zed_zir::{ConstVal, EdgeFact, FuncId, ModuleBuilder, RegionId, ZirType, plan_module_rc};
+
+    use super::{
+        collect_explicit_export_fids, compile_jit_shaken, has_executable_entry,
+        remap_unit_fuel_limits, shake_for_executable_lowering,
+    };
+    use crate::{CompileConfig, compile_source};
+
+    #[test]
+    fn tree_shake_bridge_entry_and_error_edges() {
+        let mut interner = Interner::new();
+        let sp = Span::synthetic();
+        let int_f = EdgeFact::typed(ZirType::Int);
+        let mut b = ModuleBuilder::new();
+        let (f0, r0, _) = b
+            .begin_function(interner.intern("m"), &[], true, sp)
+            .unwrap_or((FuncId(0), RegionId(0), Vec::new()));
+        let (_, c1) = b
+            .emit_const(r0, ConstVal::Int(Int::from(1)), int_f, sp)
+            .unwrap_or((zed_zir::NodeId(0), zed_zir::ValueId(0)));
+        let _ = b.set_region_results(r0, &[c1]);
+        let no_entry = b.finish();
+        assert!(!has_executable_entry(None, &no_entry));
+        let mut with_entry = no_entry.clone();
+        with_entry.entry = Some(f0);
+        assert!(has_executable_entry(None, &with_entry));
+        assert_eq!(
+            plan_module_rc(&with_entry).map(|rc| compile_jit_shaken(
+                None,
+                &with_entry,
+                &rc,
+                JitConfig::default(),
+                false
+            )
+            .is_ok()),
+            Ok(true)
+        );
+        let mut bad_entry = no_entry;
+        bad_entry.entry = Some(FuncId(99));
+        assert!(shake_for_executable_lowering(None, &bad_entry, false).is_err());
+
+        assert_eq!(
+            compile_source(
+                "err.zed",
+                "main() -> int = unknown_x;",
+                CompileConfig::default()
+            )
+            .map(|u| collect_explicit_export_fids(&u).is_empty()),
+            Ok(true)
+        );
+        assert_eq!(
+            compile_source(
+                "no_stage.zed",
+                "@export(\"c\")\nstruct S { x: int }\n@export(\"c\")\nf(x: i64) -> i64 = x;\nmain() -> int = 0;\n",
+                CompileConfig::default(),
+            )
+            .map(|mut u| {
+                u.staged.residual = None;
+                collect_explicit_export_fids(&u).len()
+            }),
+            Ok(1)
+        );
+        assert_eq!(
+            compile_source("ok.zed", "main() -> int = 1;", CompileConfig::default()).map(|u| {
+                let no_exec = !has_executable_entry(Some(&u), &bad_entry);
+                let fuel = FuelLimits::new().with_limit(FuncId(0), 5);
+                let mapped = remap_unit_fuel_limits(&u, fuel, true, Some(&[Some(FuncId(0))]));
+                (no_exec, mapped.limit_of(FuncId(0)))
+            }),
+            Ok((true, Some(5)))
+        );
+    }
+}

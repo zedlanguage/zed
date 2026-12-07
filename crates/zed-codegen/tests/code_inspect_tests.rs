@@ -167,7 +167,7 @@ fn build_multi_region_module() -> Result<MultiFnFixture, Box<dyn Error>> {
 
     // Function 2: escaping lambda (survives contification, exercising NodeKind::Lambda traversal).
     let f2_sym = interner.intern("make_adder");
-    let (_, r2, p2) = b.begin_function(f2_sym, &[ParamSpec::new(int_f.clone())], false, sp)?;
+    let (_, r2, p2) = b.begin_function(f2_sym, &[ParamSpec::new(int_f.clone())], true, sp)?;
     let (esc_lam, esc_p) = b.create_region(
         RegionKind::Lambda,
         &[ParamSpec::new(int_f.clone()), ParamSpec::new(int_f.clone())],

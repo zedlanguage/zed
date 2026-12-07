@@ -1,5 +1,9 @@
-//! Cranelift SSA dense `br_table` jump-table and iterative balanced binary-split
-//! switch lowering plus CLIF IR dump helper (`R2-02` `switch-gen`).
+//! Cranelift SSA `.rodata` constant lookup-table (`LUT`), dense `br_table`
+//! jump-table, and iterative balanced binary-split switch lowering plus CLIF
+//! IR dump helper (`R2-02` `switch-gen` + `R9-04b` `match-switch-lut`).
+
+mod lut;
+mod lut_emit;
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -157,6 +161,9 @@ pub(crate) fn try_emit_gamma_switch_chain<M: Module>(
     let Some(plan) = collect_switch_chain(&actx, sel_vid, else0, then0, outputs.len()) else {
         return Ok(None);
     };
+    if let Some(lut_out) = lut::try_emit_rodata_lut(fl, &plan, out_reprs)? {
+        return Ok(Some(lut_out));
+    }
     let mut merge_blk: Option<Block> = None;
     let default_blk = fl.builder.create_block();
     let key_i64 = extract_switch_key(fl, plan.scrut, plan.kind, default_blk);
@@ -252,6 +259,21 @@ fn extract_switch_key<M: Module>(
     kind: SwitchKind,
     default_blk: Block,
 ) -> Value {
+    let (key, valid_opt) = extract_switch_key_guarded(fl, scrut, kind);
+    if let Some(valid) = valid_opt {
+        let ok_blk = fl.builder.create_block();
+        fl.builder.ins().brif(valid, ok_blk, &[], default_blk, &[]);
+        fl.builder.switch_to_block(ok_blk);
+        fl.builder.seal_block(ok_blk);
+    }
+    key
+}
+
+pub(super) fn extract_switch_key_guarded<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    scrut: ScrutineeSource,
+    kind: SwitchKind,
+) -> (Value, Option<Value>) {
     let (val, release_src) = match scrut {
         ScrutineeSource::Value(vid) => (fl.val(vid), None),
         ScrutineeSource::RecordField(base, field) => (
@@ -263,8 +285,17 @@ fn extract_switch_key<M: Module>(
             Some(base),
         ),
     };
+    decode_switch_key_val(fl, kind, val, release_src)
+}
+
+fn decode_switch_key_val<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    kind: SwitchKind,
+    val: SsaVal,
+    release_src: Option<ValueId>,
+) -> (Value, Option<Value>) {
     match (kind, val) {
-        (SwitchKind::Int, SsaVal::I64(v)) | (SwitchKind::Atom, SsaVal::Atom(v)) => v,
+        (SwitchKind::Int, SsaVal::I64(v)) | (SwitchKind::Atom, SsaVal::Atom(v)) => (v, None),
         (SwitchKind::Atom, SsaVal::Word(wt, wp)) => {
             let callee = fl
                 .mctx
@@ -277,7 +308,12 @@ fn extract_switch_key<M: Module>(
                 let dec = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
                 fl.builder.ins().call(dec, &[fl.ctx_val, wt, wp]);
             }
-            id
+            let zero = fl.builder.ins().iconst(types::I64, 0);
+            let valid = fl
+                .builder
+                .ins()
+                .icmp(IntCC::SignedGreaterThanOrEqual, id, zero);
+            (id, Some(valid))
         }
         (SwitchKind::Int, SsaVal::Word(wt, wp)) => {
             if let Some(base) = release_src {
@@ -287,13 +323,13 @@ fn extract_switch_key<M: Module>(
             }
             let int_tag = fl.builder.ins().iconst(types::I64, tag::INT as i64);
             let is_int = fl.builder.ins().icmp(IntCC::Equal, wt, int_tag);
-            let ok_blk = fl.builder.create_block();
-            fl.builder.ins().brif(is_int, ok_blk, &[], default_blk, &[]);
-            fl.builder.switch_to_block(ok_blk);
-            fl.builder.seal_block(ok_blk);
-            wp
+            (wp, Some(is_int))
         }
-        _ => fl.builder.ins().iconst(types::I64, -1),
+        _ => {
+            let zero = fl.builder.ins().iconst(types::I64, 0);
+            let fls = fl.builder.ins().iconst(types::I8, 0);
+            (zero, Some(fls))
+        }
     }
 }
 

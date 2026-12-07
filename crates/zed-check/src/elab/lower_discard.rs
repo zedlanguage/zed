@@ -289,8 +289,10 @@ fn finish_discard_guard(
     let mut cur_val = pop_val(vals);
     ctx.set_region_results(innermost_rid, &[cur_val]);
     ctx.rollback_scope(mark);
+    let _ = block_fact;
+    let mixed_f = EdgeFact::unknown();
     for (owner, cond, cont_rid, atom_rid) in pending_gammas.into_iter().rev() {
-        cur_val = ctx.emit_gamma(owner, cond, &[], &[cont_rid, atom_rid], &block_fact, span);
+        cur_val = ctx.emit_gamma(owner, cond, &[], &[cont_rid, atom_rid], &mixed_f, span);
         if owner != parent {
             ctx.set_region_results(owner, &[cur_val]);
         }

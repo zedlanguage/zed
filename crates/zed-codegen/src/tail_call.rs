@@ -11,15 +11,15 @@
 //!    excluding `ElseHandle.body` and non-drop exit continuations) in strict
 //!    `O(|nodes_in_func|)` time.
 
+#[path = "tree_shake_cg.rs"]
+pub(crate) mod tree_shake_cg;
 #[path = "trmc_validate.rs"]
 mod trmc_validate;
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
     ApplyTarget, ContifyDecision, ContifyPlan, ContifyStats, FuncId, ModuleRcPlan, NodeId,
-    NodeKind, OwnershipMode, RcOp, RegionId, RegionRcPlan, ValueId, ZirModule,
-    analyze_contification, apply_alias_facts, contify_module_in_place, plan_module_rc,
-    verify_rc_balance,
+    NodeKind, OwnershipMode, RcOp, RegionId, RegionRcPlan, ValueId, ZirModule, verify_rc_balance,
 };
 
 use crate::CodegenError;
@@ -33,11 +33,12 @@ pub(crate) enum PreparedModule<'a> {
         rc: &'a ModuleRcPlan,
         contify_stats: ContifyStats,
     },
-    /// Freshly contified module with recomputed, verified Perceus RC plan.
+    /// Freshly tree-shaken and/or contified module with recomputed, verified Perceus RC plan.
     Owned {
         owned: Box<(ZirModule, ModuleRcPlan)>,
         contify_stats: ContifyStats,
         per_func_contified: Vec<usize>,
+        shake_remap: Option<Vec<Option<FuncId>>>,
     },
 }
 
@@ -68,6 +69,14 @@ impl PreparedModule<'_> {
     }
 
     #[inline]
+    pub(crate) fn shake_remap(&self) -> Option<&[Option<FuncId>]> {
+        match self {
+            Self::Borrowed { .. } => None,
+            Self::Owned { shake_remap, .. } => shake_remap.as_deref(),
+        }
+    }
+
+    #[inline]
     pub(crate) fn contified_for_func(&self, fid: FuncId) -> usize {
         match self {
             Self::Borrowed { .. } => 0,
@@ -78,7 +87,7 @@ impl PreparedModule<'_> {
     }
 }
 
-fn count_contified_per_func(zir: &ZirModule, plan: &ContifyPlan) -> Vec<usize> {
+pub(crate) fn count_contified_per_func(zir: &ZirModule, plan: &ContifyPlan) -> Vec<usize> {
     let mut counts = vec![0usize; zir.funcs.len()];
     for (fid, fdef) in zir.funcs.iter_enumerated() {
         let mut stack = vec![fdef.body];
@@ -128,45 +137,26 @@ fn count_contified_per_func(zir: &ZirModule, plan: &ContifyPlan) -> Vec<usize> {
     counts
 }
 
-/// Verifies `rc_plan` against `zir`, runs dominator tail-lambda contification
-/// when eligible lambdas exist, and re-runs Perceus RC planning, alias
-/// refinement, and RC balance verification before SSA lowering.
+/// Verifies `rc_plan` against `zir`, defensively prunes unreachable functions
+/// when `allow_shake` is `true`, runs dominator tail-lambda contification when
+/// eligible lambdas exist, and verifies Perceus RC balance before SSA lowering.
 pub(crate) fn prepare_module_for_codegen<'a>(
     zir: &'a ZirModule,
     rc_plan: &'a ModuleRcPlan,
 ) -> Result<PreparedModule<'a>, CodegenError> {
+    prepare_module_for_codegen_opts(zir, rc_plan, true)
+}
+
+pub(crate) use self::tree_shake_cg::prepare_module_with_overrides;
+
+pub(crate) fn prepare_module_for_codegen_opts<'a>(
+    zir: &'a ZirModule,
+    rc_plan: &'a ModuleRcPlan,
+    allow_shake: bool,
+) -> Result<PreparedModule<'a>, CodegenError> {
     verify_rc_balance(zir, rc_plan)?;
     trmc_validate::validate_trmc_hole_ops(zir)?;
-    let has_lambda = zir
-        .nodes
-        .iter_enumerated()
-        .any(|(_, n)| matches!(n.kind, NodeKind::Lambda { .. }));
-    if !has_lambda {
-        return Ok(PreparedModule::Borrowed {
-            zir,
-            rc: rc_plan,
-            contify_stats: ContifyStats::default(),
-        });
-    }
-    let plan = analyze_contification(zir)?;
-    if plan.contifiable_count() == 0 {
-        return Ok(PreparedModule::Borrowed {
-            zir,
-            rc: rc_plan,
-            contify_stats: plan.stats(),
-        });
-    }
-    let per_func_contified = count_contified_per_func(zir, &plan);
-    let mut owned = zir.clone();
-    let contify_stats = contify_module_in_place(&mut owned)?;
-    let new_rc = plan_module_rc(&owned)?;
-    apply_alias_facts(&mut owned, &new_rc);
-    verify_rc_balance(&owned, &new_rc)?;
-    Ok(PreparedModule::Owned {
-        owned: Box::new((owned, new_rc)),
-        contify_stats,
-        per_func_contified,
-    })
+    tree_shake_cg::run_prepare_module(zir, rc_plan, allow_shake)
 }
 
 /// Per-function plan identifying safe self-recursive tail calls and their

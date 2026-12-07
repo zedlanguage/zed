@@ -1,0 +1,281 @@
+//! Bounded integer range-pattern expansion and `@cryptosafe` scope guards
+//! for [`super::collect_switch_chain`].
+
+#![forbid(unsafe_code)]
+
+use zed_hash::FastHashSet;
+use zed_zir::{
+    ConstVal, IdSpan, ModuleRcPlan, NodeId, NodeKind, PrimOp, RcOp, RegionId, RegionKind, ValueId,
+    ZirModule, ZirType,
+};
+
+use crate::abi_map::SsaVal;
+
+use super::{
+    ScrutineeSource, SwitchAnalysisCtx, const_i64_in_region, def_node_of, resolve_scrutinee,
+};
+
+/// Maximum number of integer keys expanded from a single range predicate (`lo..=hi` / `lo..<hi`).
+pub(super) const MAX_RANGE_EXPAND_WIDTH: i128 = 256;
+
+/// Hard upper bound on total expanded keys across a single collapsed switch chain.
+pub(super) const MAX_SWITCH_EXPANDED_KEYS: usize = 4096;
+
+#[derive(Clone, Copy)]
+enum IntBound {
+    Lower(i64),
+    Upper(i64),
+}
+
+fn extract_cmp_bound(
+    ctx: &SwitchAnalysisCtx<'_>,
+    region: RegionId,
+    vid: ValueId,
+    is_root: bool,
+    nodes: &mut Vec<NodeId>,
+) -> Option<(ScrutineeSource, IntBound)> {
+    let zir = ctx.zir;
+    let nid = zir
+        .values
+        .get(vid)
+        .filter(|v| v.region == region)
+        .and_then(def_node_of)?;
+    let NodeKind::Prim(op) = zir.nodes.get(nid).map(|n| n.kind)? else {
+        return None;
+    };
+    let inputs = zir.node_inputs(nid).unwrap_or(&[]);
+    if inputs.len() != 2 {
+        return None;
+    }
+    let (scrut_vid, c_nid, bound) = match (
+        const_i64_in_region(zir, region, inputs[1]),
+        const_i64_in_region(zir, region, inputs[0]),
+    ) {
+        (Some((cn, k)), None) => {
+            let b = match op {
+                PrimOp::Ge => IntBound::Lower(k),
+                PrimOp::Gt => IntBound::Lower(k.checked_add(1)?),
+                PrimOp::Le => IntBound::Upper(k),
+                PrimOp::Lt => IntBound::Upper(k.checked_sub(1)?),
+                _ => return None,
+            };
+            (inputs[0], cn, b)
+        }
+        (None, Some((cn, k))) => {
+            let b = match op {
+                PrimOp::Le => IntBound::Lower(k),
+                PrimOp::Lt => IntBound::Lower(k.checked_add(1)?),
+                PrimOp::Ge => IntBound::Upper(k),
+                PrimOp::Gt => IntBound::Upper(k.checked_sub(1)?),
+                _ => return None,
+            };
+            (inputs[1], cn, b)
+        }
+        _ => return None,
+    };
+    let is_static_int = matches!(ctx.val_map.get(scrut_vid), Some(SsaVal::I64(_)))
+        || zir
+            .edge_fact(scrut_vid)
+            .is_some_and(|f| f.ty == ZirType::Int);
+    if !is_static_int {
+        return None;
+    }
+    nodes.push(nid);
+    nodes.extend(c_nid);
+    let scrut = resolve_scrutinee(zir, region, scrut_vid, is_root, nodes)?;
+    Some((scrut, bound))
+}
+
+/// Recognizes a bounded integer range predicate `And(lo_cmp, hi_cmp)` (in either
+/// operand order, inclusive or half-open) on a single statically-`Int` scrutinee
+/// and expands compact ranges (`width <= 256`) into concrete `i64` switch keys.
+pub(super) fn analyze_range_pred(
+    ctx: &SwitchAnalysisCtx<'_>,
+    region: RegionId,
+    lhs: ValueId,
+    rhs: ValueId,
+    is_root: bool,
+    nodes: &mut Vec<NodeId>,
+) -> Option<(ScrutineeSource, Vec<i64>)> {
+    let (s_lhs, b_lhs) = extract_cmp_bound(ctx, region, lhs, is_root, nodes)?;
+    let (s_rhs, b_rhs) = extract_cmp_bound(ctx, region, rhs, is_root, nodes)?;
+    if s_lhs != s_rhs {
+        return None;
+    }
+    let (lo, hi) = match (b_lhs, b_rhs) {
+        (IntBound::Lower(l), IntBound::Upper(h)) | (IntBound::Upper(h), IntBound::Lower(l)) => {
+            (l, h)
+        }
+        _ => return None,
+    };
+    if lo > hi {
+        return None;
+    }
+    let width = i128::from(hi) - i128::from(lo) + 1;
+    if width > MAX_RANGE_EXPAND_WIDTH {
+        return None;
+    }
+    let keys: Vec<i64> = (lo..=hi).collect();
+    Some((s_lhs, keys))
+}
+
+fn push_child_regions(zir: &ZirModule, kind: NodeKind, stack: &mut Vec<RegionId>) {
+    match kind {
+        NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => stack.push(body),
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
+            stack.extend_from_slice(zir.gamma_branches(branches).unwrap_or(&[]));
+        }
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            stack.push(body);
+            for arm in zir.else_arms(arms).unwrap_or(&[]) {
+                stack.push(arm.handler);
+            }
+            if let Some(def) = default_arm {
+                stack.push(def);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_region_tree_for_root_and_crypto(
+    zir: &ZirModule,
+    start_rid: RegionId,
+    target_rid: RegionId,
+    crypto_nodes: &FastHashSet<NodeId>,
+) -> (bool, bool) {
+    let mut stack = vec![start_rid];
+    let mut seen: FastHashSet<RegionId> = FastHashSet::default();
+    let mut found_target = false;
+    let mut has_crypto = false;
+    while let Some(rid) = stack.pop() {
+        if !seen.insert(rid) {
+            continue;
+        }
+        if rid == target_rid {
+            found_target = true;
+            if has_crypto {
+                return (true, true);
+            }
+        }
+        for &nid in zir.regions.get(rid).map_or(&[][..], |r| r.nodes.as_slice()) {
+            if crypto_nodes.contains(&nid) {
+                has_crypto = true;
+            }
+            if let Some(kind) = zir.nodes.get(nid).map(|n| n.kind) {
+                if matches!(
+                    kind,
+                    NodeKind::ParBool {
+                        full_scan: true,
+                        ..
+                    }
+                ) {
+                    has_crypto = true;
+                }
+                if found_target && has_crypto {
+                    return (true, true);
+                }
+                push_child_regions(zir, kind, &mut stack);
+            }
+        }
+    }
+    (found_target, has_crypto)
+}
+
+/// Returns `true` when `root_rid`'s enclosing function carries any ZIR `@cryptosafe`
+/// marker (`ParBool { full_scan: true }`, `ParForkPlan { cryptosafe: true }`, or
+/// `ThetaLoopPlan` with `cryptosafe_padded_bound`), forbidding secret-indexed
+/// `.rodata` LUT loads and `br_table` indirect jumps.
+pub(super) fn is_cryptosafe_switch_scope(zir: &ZirModule, root_rid: RegionId) -> bool {
+    if zir
+        .theta_plans
+        .iter()
+        .any(|t| t.key_only_split.cryptosafe_padded_bound.is_some())
+    {
+        return true;
+    }
+    let crypto_nodes: FastHashSet<NodeId> = zir
+        .par_fork_plans
+        .iter()
+        .filter(|p| p.cryptosafe)
+        .map(|p| p.node)
+        .collect();
+    if zir
+        .regions
+        .get(root_rid)
+        .is_some_and(|r| r.kind == RegionKind::Function)
+    {
+        return scan_region_tree_for_root_and_crypto(zir, root_rid, root_rid, &crypto_nodes).1;
+    }
+    zir.funcs
+        .values()
+        .find_map(|fdef| {
+            let (found, has_crypto) =
+                scan_region_tree_for_root_and_crypto(zir, fdef.body, root_rid, &crypto_nodes);
+            found.then_some(has_crypto)
+        })
+        .unwrap_or(false)
+}
+
+pub(super) fn unwrap_close_guard(
+    ctx: &SwitchAnalysisCtx<'_>,
+    branches: IdSpan,
+    tag_p: ValueId,
+) -> Option<ValueId> {
+    let brs = ctx.zir.gamma_branches(branches).unwrap_or(&[]);
+    let ok = brs.len() == 2
+        && region_is_const_bool(ctx.zir, ctx.rc, brs[0], false)
+        && region_is_const_bool(ctx.zir, ctx.rc, brs[1], true);
+    ok.then_some(tag_p)
+}
+
+fn region_is_const_bool(zir: &ZirModule, rc: &ModuleRcPlan, rid: RegionId, want: bool) -> bool {
+    zir.regions.get(rid).zip(rc.region(rid)).is_some_and(|(reg, rplan)| {
+        let no_outer = |ops: &[RcOp]| {
+            ops.iter().all(|&op| {
+                matches!(op, RcOp::Dup(v) | RcOp::Drop(v) if zir.values.get(v).is_some_and(|val| val.region == rid))
+            })
+        };
+        let nodes_ok = rplan.node_order.iter().all(|&nid| {
+            let kind_ok = zir.nodes.get(nid).is_some_and(|n| {
+                matches!(
+                    n.kind,
+                    NodeKind::Const(_)
+                        | NodeKind::Prim(
+                            PrimOp::AtomPayload | PrimOp::TupleGet(_) | PrimOp::RecordGet(_)
+                        )
+                )
+            });
+            let rc_ok = rc
+                .node(nid)
+                .is_none_or(|o| no_outer(&o.pre) && no_outer(&o.post));
+            kind_ok && rc_ok
+        });
+        let res_ok = reg
+            .results
+            .first()
+            .and_then(|&v| zir.values.get(v))
+            .and_then(def_node_of)
+            .is_some_and(|dn| {
+                matches!(
+                    zir.nodes.get(dn).map(|n| n.kind),
+                    Some(NodeKind::Const(cid)) if matches!(zir.const_val(cid), Some(ConstVal::Bool(b)) if *b == want)
+                )
+            });
+        reg.params.is_empty()
+            && reg.results.len() == 1
+            && no_outer(&rplan.entry_ops)
+            && no_outer(&rplan.exit_ops)
+            && nodes_ok
+            && res_ok
+    })
+}

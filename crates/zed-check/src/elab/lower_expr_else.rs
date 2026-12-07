@@ -25,6 +25,7 @@ use crate::elab::lower_expr_step::{
     ElseBuildState, LowerStep, MatchBuildState, MatchGuardState, PendingElseTag, ScopeMark,
     ZirLowerer, pop_val,
 };
+use crate::elab::reach::{is_pruned_else_arm, is_pruned_match_arm};
 use crate::failure::{ElsePatKind, classify_else_pat};
 
 pub(crate) fn step_else_or_match(
@@ -61,6 +62,14 @@ fn enter_else(
     span: Span,
     work: &mut Vec<LowerStep>,
 ) -> Result<(), ElabError> {
+    let live_arms: Vec<AstElseArm> = arms
+        .into_iter()
+        .filter(|a| !is_pruned_else_arm(ctx.ast, ctx.typed, base, a))
+        .collect();
+    if live_arms.is_empty() {
+        work.push(LowerStep::EnterExpr(base));
+        return Ok(());
+    }
     let parent = ctx.cur_region;
     let body_mark = ctx.mark_scope();
     let base_ty = ctx.typed.expr_type(base).unwrap_or(ctx.typed.arena.any);
@@ -72,7 +81,7 @@ fn enter_else(
         body_mark,
         base_ty,
         base_done: false,
-        arms,
+        arms: live_arms,
         pending_tags: Vec::new(),
         arm_idx: 0,
         seen_atoms: BTreeSet::new(),
@@ -286,6 +295,16 @@ fn enter_match(
     span: Span,
     work: &mut Vec<LowerStep>,
 ) -> Result<(), ElabError> {
+    let live_arms: Vec<AstMatchArm> = arms
+        .iter()
+        .copied()
+        .filter(|a| !is_pruned_match_arm(ctx.ast, ctx.typed, a))
+        .collect();
+    let arms = if live_arms.is_empty() {
+        arms
+    } else {
+        live_arms
+    };
     let scrutinee_ty = ctx
         .typed
         .expr_type(scrutinee)

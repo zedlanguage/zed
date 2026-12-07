@@ -1,5 +1,6 @@
 //! Top-level declaration registration and body orchestration for [`ZirLowerer`].
 
+use zed_hash::FastHashSet;
 use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_span::Span;
@@ -13,9 +14,18 @@ use crate::elab::lower_expr_step::{FuncMeta, TopBindInfo, ZirLowerer};
 use crate::elab::lower_ty::lower_type_to_edge_fact;
 use crate::elab::{ElabError, unwrap_annotated};
 
+#[cfg(test)]
 pub(crate) fn register_top_decls(
     ctx: &mut ZirLowerer<'_>,
     top_decls: &[DeclId],
+) -> Result<(), ElabError> {
+    register_top_decls_filtered(ctx, top_decls, None)
+}
+
+pub(crate) fn register_top_decls_filtered(
+    ctx: &mut ZirLowerer<'_>,
+    top_decls: &[DeclId],
+    live_defs: Option<&FastHashSet<DefId>>,
 ) -> Result<(), ElabError> {
     let main_sym = ctx.interner.get("main");
     let mut entry_candidate: Option<FuncId> = None;
@@ -36,6 +46,9 @@ pub(crate) fn register_top_decls(
                 ..
             } => {
                 if let Some(def_id) = ctx.resolved.decl_def(decl_id) {
+                    if live_defs.is_some_and(|live| !live.contains(&def_id)) {
+                        continue;
+                    }
                     let implicit_exit0 = is_implicit_exit0_main(
                         ctx.typed,
                         ctx.interner,
@@ -67,6 +80,9 @@ pub(crate) fn register_top_decls(
                 ..
             } => {
                 if let Some(def_id) = ctx.resolved.decl_def(decl_id) {
+                    if live_defs.is_some_and(|live| !live.contains(&def_id)) {
+                        continue;
+                    }
                     let fid = register_callable(
                         ctx, def_id, *name, params, true, !*local, false, *body, span,
                     )?;
@@ -197,9 +213,18 @@ fn register_top_bind(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn lower_registered_decls(
     ctx: &mut ZirLowerer<'_>,
     top_decls: &[DeclId],
+) -> Result<(), ElabError> {
+    lower_registered_decls_filtered(ctx, top_decls, None)
+}
+
+pub(crate) fn lower_registered_decls_filtered(
+    ctx: &mut ZirLowerer<'_>,
+    top_decls: &[DeclId],
+    live_defs: Option<&FastHashSet<DefId>>,
 ) -> Result<(), ElabError> {
     let mut top_exprs: Vec<ExprId> = Vec::new();
     for &raw_id in top_decls {
@@ -209,6 +234,9 @@ pub(crate) fn lower_registered_decls(
                 name, ret_ty, body, ..
             }) => {
                 if let Some(def_id) = ctx.resolved.decl_def(decl_id) {
+                    if live_defs.is_some_and(|live| !live.contains(&def_id)) {
+                        continue;
+                    }
                     let exit0 = is_implicit_exit0_main(
                         ctx.typed,
                         ctx.interner,
@@ -222,6 +250,9 @@ pub(crate) fn lower_registered_decls(
             }
             Some(Decl::Method { .. }) => {
                 if let Some(def_id) = ctx.resolved.decl_def(decl_id) {
+                    if live_defs.is_some_and(|live| !live.contains(&def_id)) {
+                        continue;
+                    }
                     let span = ctx.ast.decl_span(decl_id).unwrap_or_else(Span::synthetic);
                     lower_callable_body(ctx, def_id, false, span)?;
                 }

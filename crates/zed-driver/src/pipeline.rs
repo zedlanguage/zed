@@ -265,6 +265,7 @@ fn run_zir_jit_inner(
             enable_proof_opts: config.enable_proof_opts,
             atoms,
         },
+        config.use_residual,
     )?;
     let mut rt = RtContext::new(config.stack_limit);
     if let Some(h) = host {

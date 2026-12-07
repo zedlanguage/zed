@@ -403,7 +403,7 @@ fn deduplicate_with_rec_effects(
         let plan = hash::compute_dedup_plan(input, &cand, interner)?;
         let (res, dedup) = emit::emit_deduplicated_residual(input, &cand, plan, interner)?;
         let Some(fx) = rec_effects.as_deref_mut() else {
-            return Ok((res, dedup));
+            return crate::tree_shake::shake_deduplicated_residual(res, dedup);
         };
         let failed = rec_cert::certify_specialized_rec_sccs(
             input.func_ids,
@@ -414,7 +414,7 @@ fn deduplicate_with_rec_effects(
             interner,
         );
         if failed.is_empty() {
-            return Ok((res, dedup));
+            return crate::tree_shake::shake_deduplicated_residual(res, dedup);
         }
         let progressed = collapse_policy_clones(&mut policy.preserve_base, failed);
         if !progressed || attempt >= MAX_POLICY_ITERS {

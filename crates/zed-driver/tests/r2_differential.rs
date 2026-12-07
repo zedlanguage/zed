@@ -149,8 +149,8 @@ main() -> (int, int, int, int) = (score(#k0), score(#k15), score(#k32), score(#k
     );
     let clif_atom = dump_source_clif(&atom_src)?;
     assert!(
-        clif_atom.contains("br_table"),
-        "expected dense 34-arm Zed atom union match to emit br_table:\n{clif_atom}"
+        clif_atom.contains("load.i64 notrap aligned readonly") && !clif_atom.contains("br_table"),
+        "expected dense 34-arm constant-int atom union match to emit readonly .rodata LUT:\n{clif_atom}"
     );
     let rep_atom = verify_differential("r2_dense_34_atom", &atom_src, &OracleConfig::default())?;
     assert_eq!(rep_atom.max_check_executions, 1);

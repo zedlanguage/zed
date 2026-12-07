@@ -175,9 +175,10 @@ pub use effects::idempotent_plan::{
 };
 pub use effects::{EffectTable, ExternalEffects, analyze_unit_effects};
 pub use elab::{
-    ElabError, ElaboratedAsInto, ElaboratedUnit, KernelOracle, elaborate_checked,
-    elaborate_module_source, elaborate_unit_checked, lower_as_into_to_zir_and_kernel,
-    lower_cert_to_zir, lower_type_to_edge_fact,
+    ElabError, ElabReachRoots, ElabReachSummary, ElaboratedAsInto, ElaboratedUnit, KernelOracle,
+    compute_live_top_decls, elaborate_checked, elaborate_module_source, elaborate_unit_checked,
+    elaborate_unit_checked_with_roots, lower_as_into_to_zir_and_kernel, lower_cert_to_zir,
+    lower_type_to_edge_fact,
 };
 pub use env::{FnSig, ParamSig, TypeEnv, TypedUnit};
 pub use facet::{

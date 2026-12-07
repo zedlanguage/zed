@@ -249,7 +249,7 @@ fn match_plan_edge_cases_and_outer_rc_preservation() {
             .begin_function(
                 interner.intern("f64_bail"),
                 &[ParamSpec::new(EdgeFact::typed(ZirType::F64))],
-                false,
+                true,
                 sp,
             )
             .unwrap();
@@ -278,7 +278,7 @@ fn match_plan_edge_cases_and_outer_rc_preservation() {
                     ParamSpec::new(bi(0, 10)),
                     ParamSpec::new(EdgeFact::unknown()),
                 ],
-                false,
+                true,
                 sp,
             )
             .unwrap();
@@ -355,7 +355,7 @@ fn match_plan_edge_cases_and_outer_rc_preservation() {
             .begin_function(
                 interner.intern("three_way_and_big"),
                 &[ParamSpec::new(bi(0, 10)), ParamSpec::new(bi(0, 10))],
-                false,
+                true,
                 sp,
             )
             .unwrap();
@@ -385,7 +385,7 @@ fn match_plan_edge_cases_and_outer_rc_preservation() {
             .begin_function(
                 interner.intern("mixed_or_and_big"),
                 &[ParamSpec::new(bi(0, 10)), ParamSpec::new(bi(0, 10))],
-                false,
+                true,
                 sp,
             )
             .unwrap();

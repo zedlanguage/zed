@@ -199,6 +199,7 @@ impl ParallelDagExecutor for ConeBenchExec {
 fn make_stub_residual(interner: &mut Interner) -> Result<ResidualZir, Box<dyn Error>> {
     let (m, _) = build_regex_states_module(1, interner)?;
     let rc = plan_module_rc(&m)?;
+    let tree_shake_stats = zed_stage::identity_tree_shake_stats(&m);
     Ok(ResidualZir {
         pre_spec_hash: Digest::ZERO,
         residual_module: m,
@@ -206,6 +207,7 @@ fn make_stub_residual(interner: &mut Interner) -> Result<ResidualZir, Box<dyn Er
         side_table: StageSideTable::default(),
         folded_values: 0,
         pruned_branches: 0,
+        tree_shake_stats,
     })
 }
 

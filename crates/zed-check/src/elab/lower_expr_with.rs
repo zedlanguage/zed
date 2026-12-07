@@ -9,9 +9,10 @@ use zed_types::TypeId;
 use zed_zir::{EdgeFact, FuncId, PrimOp, ValueId, ZirModule, ZirType};
 
 use crate::elab::ElabError;
-use crate::elab::lower_expr_decl::{lower_registered_decls, register_top_decls};
+use crate::elab::lower_expr_decl::{lower_registered_decls_filtered, register_top_decls_filtered};
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, drain_vals, pop_val};
 use crate::elab::lower_ty::{lower_type_to_edge_fact, readonly_record_field_type};
+use crate::elab::reach::{ElabReachRoots, compute_live_top_decls};
 use crate::env::TypedUnit;
 use crate::ports_consume::{must_consume_site_tag, parse_must_consume_facet, unwrap_facet_chain};
 use crate::record::WithNode;
@@ -151,6 +152,9 @@ pub(crate) type LoweredZirWithSeeds = (ZirModule, DenseMap<DefId, FuncId>, Vec<(
 /// Lowers a typechecked compilation unit into a canonical RVSDG [`ZirModule`],
 /// returning `(module, def_id_to_func_id, must_consume_seeds)` where each seed
 /// pairs a linear resource [`ValueId`] with its per-site synthetic tag (`F-11`).
+///
+/// Unreachable private declarations and dead-branch-only callees are skipped
+/// during IR generation under [`ElabReachRoots::EntryAndExported`].
 pub(crate) fn lower_unit_to_zir_with_seeds(
     ast: &AstArena,
     top_decls: &[DeclId],
@@ -158,9 +162,31 @@ pub(crate) fn lower_unit_to_zir_with_seeds(
     typed: &TypedUnit,
     interner: &Interner,
 ) -> Result<LoweredZirWithSeeds, ElabError> {
+    lower_unit_to_zir_with_seeds_and_roots(
+        ast,
+        top_decls,
+        resolved,
+        typed,
+        &ElabReachRoots::EntryAndExported,
+        interner,
+    )
+}
+
+/// Lowers a typechecked compilation unit into a canonical RVSDG [`ZirModule`]
+/// filtering top-level callables against `roots` before ZIR emission.
+pub(crate) fn lower_unit_to_zir_with_seeds_and_roots(
+    ast: &AstArena,
+    top_decls: &[DeclId],
+    resolved: &ResolvedUnit,
+    typed: &TypedUnit,
+    roots: &ElabReachRoots,
+    interner: &Interner,
+) -> Result<LoweredZirWithSeeds, ElabError> {
+    let reach = compute_live_top_decls(ast, top_decls, resolved, typed, interner, roots);
+    let live_filter = (!reach.kept_all_fallback).then_some(&reach.live_defs);
     let mut ctx = ZirLowerer::new(ast, resolved, typed, interner);
-    register_top_decls(&mut ctx, top_decls)?;
-    lower_registered_decls(&mut ctx, top_decls)?;
+    register_top_decls_filtered(&mut ctx, top_decls, live_filter)?;
+    lower_registered_decls_filtered(&mut ctx, top_decls, live_filter)?;
     ctx.take_err()?;
     let seeds = std::mem::take(&mut ctx.must_consume_seeds);
     let (module, func_ids) = ctx.finish();

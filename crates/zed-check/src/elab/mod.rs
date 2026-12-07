@@ -65,6 +65,8 @@ mod pat_ty;
 #[cfg(test)]
 mod r3_elab_tests;
 mod r3_plan_flags;
+pub mod reach;
+mod reach_walk;
 pub mod verify;
 
 use std::collections::BTreeMap;
@@ -90,7 +92,11 @@ pub use lower_gen::{LoweredGenUnit, lower_gen_checked, lower_gen_unit_to_zir};
 pub use lower_gen_plan::{build_theta_plan_from_gen, extract_unit_theta_plans};
 pub use lower_remap::{ElaboratedAsInto, lower_as_into_to_zir_and_kernel, lower_cert_to_zir};
 pub use lower_ty::{lower_type_to_edge_fact, parse_rat_lit, unescape_string_lit};
-pub use verify::{elaborate_checked, elaborate_module_source, elaborate_unit_checked};
+pub use reach::{ElabReachRoots, ElabReachSummary, compute_live_top_decls};
+pub use verify::{
+    elaborate_checked, elaborate_module_source, elaborate_unit_checked,
+    elaborate_unit_checked_with_roots,
+};
 
 /// Errors emitted when elaborating a typed R1 unit into ZIR and kernel terms.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]

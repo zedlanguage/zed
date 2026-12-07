@@ -81,7 +81,7 @@ fn tagged_record_and_tuple_switches_emit_br_table_and_record_ops_reuse_cleanly()
         let (fid_ts, root_ts, pts) = b.begin_function(
             interner.intern("tup_sw"),
             &[ParamSpec::new(unk.clone())],
-            false,
+            true,
             sp,
         )?;
         let mut cur_t = root_ts;
@@ -113,7 +113,7 @@ fn tagged_record_and_tuple_switches_emit_br_table_and_record_ops_reuse_cleanly()
         let (fid_rw, root_rw, prw) = b.begin_function(
             interner.intern("rec_ops"),
             &[ParamSpec::new(unk.clone()), ParamSpec::new(unk.clone())],
-            false,
+            true,
             sp,
         )?;
         let (_, k_tag) = b.emit_const(
@@ -165,7 +165,7 @@ fn tagged_record_and_tuple_switches_emit_br_table_and_record_ops_reuse_cleanly()
                 ParamSpec::new(bounded_int(0, 10)),
                 ParamSpec::new(EdgeFact::typed(ZirType::Atom(Some(tags[0])))),
             ],
-            false,
+            true,
             sp,
         )?;
         let (_, b0) = b.emit_prim(root_ia, PrimOp::IsAnyAtom, &[pia[0]], bf.clone(), sp)?;
@@ -177,7 +177,8 @@ fn tagged_record_and_tuple_switches_emit_br_table_and_record_ops_reuse_cleanly()
         let m = b.finish();
         let rc = plan_module_rc(&m)?;
         let clif = dump_module_clif(&m, &rc, AtomTable::default(), OptLevel::Speed, true)?;
-        assert!(clif.matches("br_table").count() >= 2);
+        assert!(clif.contains("br_table"));
+        assert!(clif.contains("load.i64 notrap aligned readonly"));
 
         let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
         let mut rt = RtContext::default();
@@ -288,7 +289,7 @@ fn one_arm_multi_key_or_pattern_on_unique_heap_scrutinee_avoids_uaf() -> TestRes
         b.set_region_results(ra, &[ga[0]])?;
 
         // 2. Unique rc==1 heap Record in 1-arm 3-key or-pattern on RecordGet(tag).
-        let (fid_rec, rr, _) = b.begin_function(interner.intern("or_rec"), &[], false, sp)?;
+        let (fid_rec, rr, _) = b.begin_function(interner.intern("or_rec"), &[], true, sp)?;
         let (_, kt) = b.emit_const(
             rr,
             ConstVal::Atom(f_tag),

@@ -148,7 +148,16 @@ main() -> (int, int, int, int, int, (int, Utf8String), f64, Pair) = {
     let run_out = run_jit(&compiled, &RunConfig::default(), None)?;
     assert_eq!(run_out.live_objects, 0);
     assert!(run_out.opt_stats.contified_lambdas >= 1);
-    assert!(run_out.opt_stats.tail_calls_lowered >= 2); // sum_tail + prelude gcd_pos
+    let pre_run = run_jit(
+        &compiled,
+        &RunConfig {
+            use_residual: false,
+            ..RunConfig::default()
+        },
+        None,
+    )?;
+    assert_eq!(pre_run.live_objects, 0);
+    assert!(pre_run.opt_stats.tail_calls_lowered >= 2); // sum_tail + prelude gcd_pos
 
     let speed = verify_differential("r2_full_speed", src, &OracleConfig::default())?;
     let fast = verify_differential(
@@ -307,8 +316,18 @@ main() -> (int, int, Utf8String) = {
     };
     let jit_out = run_workspace_jit(&main_path, PackageConfig::default(), &run_cfg, None)?;
     assert_eq!(jit_out.live_objects, 0);
-    assert!(jit_out.opt_stats.tail_calls_lowered >= 2);
     assert!(jit_out.opt_stats.contified_lambdas >= 1);
+    let pre_ws_out = run_workspace_jit(
+        &main_path,
+        PackageConfig::default(),
+        &RunConfig {
+            use_residual: false,
+            ..run_cfg.clone()
+        },
+        None,
+    )?;
+    assert_eq!(pre_ws_out.live_objects, 0);
+    assert!(pre_ws_out.opt_stats.tail_calls_lowered >= 2);
     assert_eq!(
         jit_out.canonical,
         "tuple:(int:5000050012,int:12,str:\"ok\")"

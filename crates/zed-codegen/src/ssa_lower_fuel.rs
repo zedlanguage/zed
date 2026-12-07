@@ -91,6 +91,27 @@ impl FuelLimits {
     pub fn len(&self) -> usize {
         self.limits.len()
     }
+    /// Remaps all configured [`FuncId`] keys and SCC overrides through a dense
+    /// tree-shaking `func_remap` table in `O(|limits| + |scc_overrides|)`.
+    #[must_use]
+    pub fn remap(&self, func_remap: &[Option<FuncId>]) -> Self {
+        let mut limits = FastHashMap::default();
+        for (&old_fid, &lim) in &self.limits {
+            if let Some(new_fid) = func_remap.get(old_fid.index()).copied().flatten() {
+                limits.insert(new_fid, lim);
+            }
+        }
+        let mut scc_overrides = FastHashMap::default();
+        for (&old_fid, &scc) in &self.scc_overrides {
+            if let Some(new_fid) = func_remap.get(old_fid.index()).copied().flatten() {
+                scc_overrides.insert(new_fid, scc);
+            }
+        }
+        Self {
+            limits,
+            scc_overrides,
+        }
+    }
 }
 
 /// Active per-function fuel lowering state held on [`LowerModuleCtx`].

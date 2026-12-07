@@ -366,3 +366,15 @@ pub fn format_const_witness(val: &ConstVal, interner: &Interner) -> String {
         ConstVal::Atom(s) => format!("#{}", interner.resolve(*s).unwrap_or("atom")),
     }
 }
+
+pub(super) fn first_diverging_val(b: &[ConstVal], a: &[ConstVal]) -> (ConstVal, ConstVal) {
+    let n = b.len().max(a.len());
+    for i in 0..n {
+        let bv = b.get(i).cloned().unwrap_or(ConstVal::Unit);
+        let av = a.get(i).cloned().unwrap_or(ConstVal::Unit);
+        if bv != av {
+            return (bv, av);
+        }
+    }
+    (ConstVal::Unit, ConstVal::Unit)
+}

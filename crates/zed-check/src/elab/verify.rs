@@ -20,7 +20,8 @@ use zed_zir::{
 use crate::check_module_source;
 use crate::elab::block_elab::count_blocking_resolve_errors;
 use crate::elab::kernel_bridge::lower_unit_to_kernel;
-use crate::elab::lower_expr_with::lower_unit_to_zir_with_seeds;
+use crate::elab::lower_expr_with::lower_unit_to_zir_with_seeds_and_roots;
+use crate::elab::reach::ElabReachRoots;
 use crate::elab::{ElabError, ElaboratedUnit, collect_top_decls};
 use crate::env::TypedUnit;
 use crate::ports_consume::{MustConsumeDecl, collect_unit_must_consume_decls};
@@ -68,6 +69,31 @@ pub fn elaborate_unit_checked_with_must_consume(
     extra_must_consume: &[MustConsumeDecl],
     interner: &Interner,
 ) -> Result<ElaboratedUnit, ElabError> {
+    elaborate_unit_checked_with_roots(
+        ast,
+        top_decls,
+        resolved,
+        typed,
+        extra_must_consume,
+        &ElabReachRoots::EntryAndExported,
+        interner,
+    )
+}
+
+/// Elaborates a checked unit using explicit `top_decls`, optional linear
+/// [`MustConsumeDecl`] resource contracts, and an explicit [`ElabReachRoots`]
+/// live-reachability filter, skipping unreachable top-level callables and
+/// dead-branch-only callees before ZIR generation while preserving the
+/// unpruned `zed-kernel` reference oracle (`R9-04b/tree-shake-pipeline-cg`).
+pub fn elaborate_unit_checked_with_roots(
+    ast: &AstArena,
+    top_decls: &[DeclId],
+    resolved: &ResolvedUnit,
+    typed: &TypedUnit,
+    extra_must_consume: &[MustConsumeDecl],
+    roots: &ElabReachRoots,
+    interner: &Interner,
+) -> Result<ElaboratedUnit, ElabError> {
     let type_errors = typed.diags.error_count();
     let resolve_errors = count_blocking_resolve_errors(ast, resolved, typed, interner);
     if type_errors > 0 || resolve_errors > 0 {
@@ -77,7 +103,7 @@ pub fn elaborate_unit_checked_with_must_consume(
     }
 
     let (mut module, func_ids, mc_seeds) =
-        lower_unit_to_zir_with_seeds(ast, top_decls, resolved, typed, interner)?;
+        lower_unit_to_zir_with_seeds_and_roots(ast, top_decls, resolved, typed, roots, interner)?;
     validate_module(&module)?;
     let mut mc_decls = collect_unit_must_consume_decls(ast, top_decls, interner);
     mc_decls.extend_from_slice(extra_must_consume);
@@ -297,5 +323,30 @@ main() -> int = k_guard + k_decl + m_def + k_lam + m_pun + use_shadow(k_pun);
             bad_mc,
             Err(ElabError::Zir(ZirError::PortStateViolation { .. }))
         ));
+    }
+
+    #[test]
+    fn must_consume_violation_reasons_are_non_empty() {
+        let mut i = Interner::new();
+        let close_sym = i.intern("close");
+        for kind in [
+            ConsumeViolationKind::EmptyConsumerSet,
+            ConsumeViolationKind::UnconsumedAtExit,
+            ConsumeViolationKind::DoubleConsumed,
+            ConsumeViolationKind::UnauthorizedConsumer {
+                called: close_sym,
+                is_on_abort: true,
+            },
+            ConsumeViolationKind::UnauthorizedConsumer {
+                called: close_sym,
+                is_on_abort: false,
+            },
+            ConsumeViolationKind::CapturedByLambda,
+            ConsumeViolationKind::LeakedInLoop,
+            ConsumeViolationKind::BranchConsumptionMismatch,
+            ConsumeViolationKind::PackedIntoPrimitive,
+        ] {
+            assert!(!must_consume_violation_reason(kind).is_empty());
+        }
     }
 }

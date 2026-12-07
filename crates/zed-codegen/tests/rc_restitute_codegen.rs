@@ -184,7 +184,7 @@ fn jit_executes_restitute_dismantle_user_checked_transitive_and_tuple_refill() -
                 ParamSpec::new(int_f.clone()),
                 ParamSpec::new(int_f),
             ],
-            false,
+            true,
             sp,
         )?;
         let (_, local_tup) = b.emit_prim(rt_r, PrimOp::TupleMake, &[pt[0], pt[1]], tup_f, sp)?;
@@ -213,7 +213,7 @@ fn jit_executes_restitute_dismantle_user_checked_transitive_and_tuple_refill() -
         let (fid_p, rp, pp) = b.begin_function(
             interner.intern("pop_or_keep"),
             &[ParamSpec::new(arr_f.clone())],
-            false,
+            true,
             sp,
         )?;
         let (_, popped) = b.emit_prim(rp, PrimOp::ArrayPop, &[pp[0]], pop_res_f, sp)?;
@@ -467,7 +467,7 @@ fn jit_and_aot_restitute_record_refill_nonzero_param_slots_theta_default_and_spa
                 ParamSpec::new(int_f.clone()),
                 ParamSpec::new(int_f.clone()),
             ],
-            false,
+            true,
             sp,
         )?;
         let (_, c0) = b.emit_const(rr, ConstVal::Int(Int::from(1)), bounded(1, 1), sp)?;

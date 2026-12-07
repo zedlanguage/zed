@@ -29,6 +29,9 @@ pub(crate) fn reverify_sccs_against_zir_module(
         let Some(bytes) = scc.encoded_cert.as_deref() else {
             continue;
         };
+        if scc.members.iter().all(|&d| func_ids.get(d).is_none()) {
+            continue;
+        }
         let res = ctx_res.as_ref().map_err(Clone::clone).and_then(|ctx| {
             let fs = scc
                 .members
@@ -105,5 +108,42 @@ fn downgrade_violated_callees(
         down_defs.extend(scc.members.iter().copied());
         crate::rec_effects::downgrade_scc_for_zir_failure(&mut effects.defs, scc, err.clone());
         *down_sccs += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_ds::DenseMap;
+    use zed_intern::Interner;
+    use zed_resolve::DefId;
+    use zed_zir::{FuncId, ModuleBuilder};
+
+    use super::reverify_sccs_against_zir_module;
+    use crate::CompileNodeId;
+    use crate::rec_effects::{RecEffectsTable, VerifiedSccEffects};
+
+    #[test]
+    fn reverify_downgrades_partially_lowered_scc() {
+        let interner = Interner::new();
+        let module = ModuleBuilder::new().finish();
+        let mut func_ids: DenseMap<DefId, FuncId> = DenseMap::new();
+        let _ = func_ids.insert(DefId(0), FuncId(0));
+        let mut effects = RecEffectsTable {
+            sccs: vec![VerifiedSccEffects {
+                scc_id: 0,
+                dag_node: CompileNodeId(0),
+                members: vec![DefId(0), DefId(1)],
+                cert: None,
+                encoded_cert: Some(vec![1]),
+                report: None,
+                verify_error: None,
+            }],
+            ..RecEffectsTable::default()
+        };
+        let (down_sccs, down_defs) =
+            reverify_sccs_against_zir_module(&mut effects, &module, &func_ids, &interner);
+        assert_eq!(down_sccs, 1);
+        assert_eq!(down_defs, vec![DefId(0), DefId(1)]);
+        assert!(effects.sccs[0].verify_error.is_some());
     }
 }

@@ -128,7 +128,10 @@ fn dense_32_arm_int_and_negative_range_emit_br_table_with_zero_leaks() -> TestRe
             OptLevel::Speed,
             true,
         )?;
-        assert!(clif.contains("br_table"), "expected br_table:\n{clif}");
+        assert!(
+            clif.contains("load.i64 notrap aligned readonly") && !clif.contains("br_table"),
+            "expected dense pure-constant int switch to emit readonly .rodata LUT load:\n{clif}"
+        );
 
         let jit = JitModule::compile(&m_unboxed, &rc_unboxed, JitConfig::default())?;
         let fid = m_unboxed.entry.ok_or("missing entry")?;
@@ -293,7 +296,7 @@ fn atom_close_guard_or_pattern_nway_gamma_and_else_handle_emit_br_table() -> Tes
         let (fid_n, root_n, pn) = b.begin_function(
             interner.intern("nway"),
             &[ParamSpec::new(bounded_int(0, 10))],
-            false,
+            true,
             sp,
         )?;
         let mut n_brs = Vec::new();
@@ -315,7 +318,7 @@ fn atom_close_guard_or_pattern_nway_gamma_and_else_handle_emit_br_table() -> Tes
         let (fid_e, root_e, pe) = b.begin_function(
             interner.intern("else_sw"),
             &[ParamSpec::new(unk.clone())],
-            false,
+            true,
             sp,
         )?;
         let (ebody, _) = b.create_region(RegionKind::ElseBody, &[])?;

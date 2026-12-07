@@ -8,7 +8,7 @@ use zed_types::TypeNode;
 use zed_zir::{ConstVal, EdgeFact, PrimOp, ValueId, ZirType};
 
 use crate::elab::ElabError;
-use crate::elab::block_plan::{BlockStmtSlice, BranchSpec};
+use crate::elab::block_plan::BlockStmtSlice;
 use crate::elab::lower_expr_call::{enter_call, enter_selected_call, eta_wrap_func};
 use crate::elab::lower_expr_coll::{CollStep, enter_coll_op};
 use crate::elab::lower_expr_record::{enter_field_access, enter_record_lit, enter_with_expr};
@@ -18,6 +18,7 @@ use crate::elab::lower_expr_step::{
 use crate::elab::lower_expr_with::enter_must_consume_expr;
 use crate::elab::lower_r3_ops::{enter_r3_join, enter_r3_order, enter_r3_scan};
 use crate::elab::lower_remap::enter_remap_op;
+use crate::elab::reach::{enter_if_expr, is_pruned_short_circuit_rhs};
 
 pub(crate) fn enter_expr(
     ctx: &mut ZirLowerer<'_>,
@@ -147,6 +148,10 @@ fn enter_op_or_coll_expr(
             lhs,
             rhs,
         } => {
+            if is_pruned_short_circuit_rhs(ctx.ast, ctx.typed, op, lhs, rhs) {
+                work.push(LowerStep::EnterExpr(lhs));
+                return Ok(());
+            }
             work.push(LowerStep::AfterShortCircuitLhs {
                 is_and: op == BinOp::And,
                 rhs,
@@ -251,7 +256,7 @@ fn enter_coll_or_is_expr(
             work.push(LowerStep::EnterExpr(start));
             Ok(())
         }
-        _ => enter_ctrl_or_call_expr(ctx, eid, expr, fact, span, work),
+        _ => enter_ctrl_or_call_expr(ctx, eid, expr, fact, span, work, vals),
     }
 }
 
@@ -307,6 +312,7 @@ fn enter_ctrl_or_call_expr(
     fact: EdgeFact,
     span: Span,
     work: &mut Vec<LowerStep>,
+    vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
     match expr {
         Expr::Block { tail, .. } => {
@@ -324,15 +330,7 @@ fn enter_ctrl_or_call_expr(
             then_branch,
             else_branch,
         } => {
-            work.push(LowerStep::AfterIfCond {
-                then_br: BranchSpec::Expr(then_branch),
-                else_br: else_branch.map_or(BranchSpec::Unit, BranchSpec::Expr),
-                fact,
-                span,
-            });
-            work.push(LowerStep::PopNonTail);
-            ctx.non_tail_depth += 1;
-            work.push(LowerStep::EnterExpr(cond));
+            enter_if_expr(ctx, cond, then_branch, else_branch, fact, span, work, vals);
             Ok(())
         }
         Expr::Lambda { params, body } => {

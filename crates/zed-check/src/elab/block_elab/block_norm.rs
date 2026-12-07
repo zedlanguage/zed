@@ -226,7 +226,14 @@ pub(crate) fn finish_zir_post_effect(
         ctx.set_region_results(br_ok, &[ok_val]);
         let (br_err, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
         ctx.set_region_results(br_err, &[eff_val]);
-        ctx.emit_gamma(parent, is_atom, &[], &[br_ok, br_err], &fact, span)
+        ctx.emit_gamma(
+            parent,
+            is_atom,
+            &[],
+            &[br_ok, br_err],
+            &EdgeFact::unknown(),
+            span,
+        )
     };
     ctx.rollback_scope(mark);
     vals.push(res);

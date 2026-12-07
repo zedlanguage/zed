@@ -22,8 +22,8 @@ use crate::StageLimits;
 use crate::bta::{BtaSeeds, extract_staged_bta_seeds};
 use crate::memo::MixResidualCache;
 use crate::mix::equiv_domain::{
-    build_probe_inputs, check_signatures, enumerate_exact_finite_domain, is_pure_func_tree,
-    match_module_funcs_with_policy, project_func_level_seeds,
+    build_probe_inputs, check_signatures, enumerate_exact_finite_domain, first_diverging_val,
+    is_pure_func_tree, match_module_funcs_with_policy, project_func_level_seeds,
 };
 use crate::mix::eval_zir::eval_zir_func_results_metered;
 use crate::mix::{MixConfig, mix_module};
@@ -229,23 +229,25 @@ fn verify_mix_equivalence_with_seeds(
     let mut proofs = Vec::with_capacity(pairs.len());
     for (name, bf, af) in pairs {
         check_signatures(&name, before, before_seeds, bf, after, after_seeds, af)?;
-        let bh = sb.res_hashes.get(bf).copied().unwrap_or(Digest::ZERO);
-        let ah = sa.res_hashes.get(af).copied().unwrap_or(Digest::ZERO);
+        let bf_res = sb.remap(bf);
+        let af_res = sa.remap(af);
+        let bh = bf_res
+            .and_then(|f| sb.res_hashes.get(f).copied())
+            .or_else(|| sb.raw.get(bf).copied())
+            .unwrap_or(Digest::ZERO);
+        let ah = af_res
+            .and_then(|f| sa.res_hashes.get(f).copied())
+            .or_else(|| sa.raw.get(af).copied())
+            .unwrap_or(Digest::ZERO);
         let status = if sb.raw.get(bf) == sa.raw.get(af) {
             EquivStatus::AlphaIdentical
         } else if bh == ah {
             EquivStatus::ResidualAlphaIdentical
         } else {
+            let (b_mod, b_fid) = bf_res.map_or((before, bf), |f| (&sb.residual, f));
+            let (a_mod, a_fid) = af_res.map_or((after, af), |f| (&sa.residual, f));
             verify_by_domain_or_counterexample(
-                &name,
-                &sb.residual,
-                bf,
-                &sa.residual,
-                af,
-                bh,
-                ah,
-                interner,
-                &config,
+                &name, b_mod, b_fid, a_mod, a_fid, bh, ah, interner, &config,
             )?
         };
         proofs.push(FuncEquivProof {
@@ -267,6 +269,16 @@ struct PreparedSide {
     raw: zed_ds::DenseMap<FuncId, Digest>,
     residual: ZirModule,
     res_hashes: zed_ds::DenseMap<FuncId, Digest>,
+    func_remap: Option<Vec<Option<FuncId>>>,
+}
+
+impl PreparedSide {
+    fn remap(&self, fid: FuncId) -> Option<FuncId> {
+        match &self.func_remap {
+            Some(map) => map.get(fid.0 as usize).copied().flatten(),
+            None => Some(fid),
+        }
+    }
 }
 
 fn compile_err(side: &'static str, reason: impl std::fmt::Display) -> EquivalenceMismatch {
@@ -295,6 +307,7 @@ fn prepare_side(
             res_hashes: raw.clone(),
             raw,
             residual: module.clone(),
+            func_remap: None,
         });
     };
     let mut cache = MixResidualCache::with_limits(mc.limits);
@@ -310,6 +323,7 @@ fn prepare_side(
         raw,
         residual: mixed.residual.residual_module,
         res_hashes,
+        func_remap: Some(mixed.residual.tree_shake_stats.func_remap),
     })
 }
 
@@ -450,18 +464,6 @@ fn verify_by_domain_or_counterexample(
         after_hash,
         reason: "post-mix residual ZIR differs over unbounded domain".to_owned(),
     })
-}
-
-fn first_diverging_val(b: &[ConstVal], a: &[ConstVal]) -> (ConstVal, ConstVal) {
-    let n = b.len().max(a.len());
-    for i in 0..n {
-        let bv = b.get(i).cloned().unwrap_or(ConstVal::Unit);
-        let av = a.get(i).cloned().unwrap_or(ConstVal::Unit);
-        if bv != av {
-            return (bv, av);
-        }
-    }
-    (ConstVal::Unit, ConstVal::Unit)
 }
 
 fn compute_cert_digest(proofs: &[FuncEquivProof]) -> Digest {

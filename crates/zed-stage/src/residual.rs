@@ -12,6 +12,7 @@ use zed_zir::{
 
 use crate::residual_fold::ResidualBudget;
 use crate::residual_rewrite::rewrite_residual_module_with_impure;
+use crate::tree_shake::{TreeShakeStats, shake_residual_module_default};
 use crate::{StageError, StageLimits};
 
 /// Per-value staging classification stored in [`ResidualZir::side_table`].
@@ -44,6 +45,8 @@ pub struct ResidualZir {
     pub folded_values: usize,
     /// Number of `Gamma` branch regions pruned statically.
     pub pruned_branches: usize,
+    /// Post-specialization interprocedural IR tree-shaking statistics and dense `FuncId` remap.
+    pub tree_shake_stats: TreeShakeStats,
 }
 
 /// Builds a specialized [`ResidualZir`] from a validated `PreSpecZir` module
@@ -101,7 +104,7 @@ pub(crate) fn build_residual_zir_with_limits_and_impure(
     let pre_spec_hash = alpha_hash_module(pre_spec, interner)?;
 
     let budget = ResidualBudget::new(limits);
-    let mut rewritten = rewrite_residual_module_with_impure(
+    let rewritten = rewrite_residual_module_with_impure(
         pre_spec,
         settled_fn_consts,
         extra_impure,
@@ -109,16 +112,16 @@ pub(crate) fn build_residual_zir_with_limits_and_impure(
         budget,
     )?;
 
-    validate_module(&rewritten.module)?;
-    let rc_plan = plan_and_verify_rc(&mut rewritten.module)?;
+    let (shaken_mod, rc_plan, tree_shake_stats) = shake_residual_module_default(rewritten.module)?;
 
     Ok(ResidualZir {
         pre_spec_hash,
-        residual_module: rewritten.module,
+        residual_module: shaken_mod,
         residual_rc_plan: rc_plan,
         side_table: rewritten.side_table,
         folded_values: rewritten.folded_values,
         pruned_branches: rewritten.pruned_branches,
+        tree_shake_stats,
     })
 }
 

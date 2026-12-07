@@ -239,11 +239,7 @@ pub(crate) fn close_for_iter_atom_guard(
         let ok_v = pop_val(vals);
         ctx.set_region_results(br_ok, &[ok_v]);
         ctx.cur_region = owner;
-        let out_f = if st.inherited_acc.is_some() {
-            EdgeFact::unknown()
-        } else {
-            st.out_fact.clone()
-        };
+        let out_f = EdgeFact::unknown();
         let merged = ctx.emit_gamma(owner, is_atom, &[], &[br_ok, br_err], &out_f, st.span);
         vals.push(merged);
     }

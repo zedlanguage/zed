@@ -326,7 +326,7 @@ fn residual_pruning_tags_by_defining_region_and_preserves_structured_nodes_and_k
                 ParamSpec::new(int_f.clone()),
                 ParamSpec::new(state_f.clone()),
             ],
-            false,
+            true,
             Span::synthetic(),
         )
         .expect("f2");

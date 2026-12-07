@@ -20,8 +20,8 @@ use crate::dwarf5::{DwarfSummary, emit_dwarf5_sections_with_cfi};
 use crate::proof_opts::{OptStats, analyze_module_opts};
 use crate::ssa_entry::extract_compiled_debug;
 use crate::ssa_lower::{FuncDebugInfo, LowerOpts, lower_module_inner};
-use crate::ssa_lower_fuel::{FuelLimits, widen_zir_for_fuel};
-use crate::tail_call::prepare_module_for_codegen;
+use crate::ssa_lower_fuel::FuelLimits;
+use crate::tail_call::prepare_module_with_overrides;
 use crate::{CodegenError, OptLevel, backend_err, host_isa_pic};
 
 /// Execution output protocol for AOT-compiled standalone executables.
@@ -325,12 +325,9 @@ fn emit_module_object_inner(
     share_roots: Option<&ShareRoots>,
     fuel_limits: Option<&FuelLimits>,
 ) -> Result<AotObject, CodegenError> {
-    let prepared = prepare_module_for_codegen(module, rc_plan)?;
-    let widened_zir = fuel_limits
-        .filter(|f| !f.is_empty())
-        .map(|f| widen_zir_for_fuel(prepared.zir(), f, config.atoms.fuel_exhausted));
-    let zir = widened_zir.as_ref().unwrap_or_else(|| prepared.zir());
-    let rc = prepared.rc();
+    let fe = config.atoms.fuel_exhausted;
+    let prep = prepare_module_with_overrides(module, rc_plan, share_roots, fuel_limits, fe)?;
+    let (zir, rc) = (prep.zir(), prep.rc());
     let mut opt_plan = analyze_module_opts(zir, rc, config.enable_proof_opts);
 
     let isa = host_isa_pic(config.opt_level)?;
@@ -345,9 +342,9 @@ fn emit_module_object_inner(
         atoms_data: Some(atoms_did),
         names,
         record_debug: config.emit_dwarf,
-        share_roots,
+        share_roots: prep.share(share_roots),
         strict_share: true,
-        fuel_limits,
+        fuel_limits: prep.fuel(fuel_limits),
         ..LowerOpts::default()
     };
     let (mut lowered, _, _) = lower_module_inner(
@@ -359,7 +356,7 @@ fn emit_module_object_inner(
         config.atoms,
         lower_opts,
     )?;
-    opt_plan.stats.contified_lambdas = prepared.contify_stats().lambdas_contified;
+    opt_plan.stats.contified_lambdas = prep.prepared.contify_stats().lambdas_contified;
     opt_plan.stats.tail_calls_lowered = lowered.tail_calls_lowered;
 
     if config.emit_main {

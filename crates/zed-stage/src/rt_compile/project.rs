@@ -154,10 +154,13 @@ pub fn project_rt_compile(
         &mix_out.bta,
         req.seeds,
     );
+    let remapped_target = req
+        .target
+        .and_then(|fid| mix_out.residual.tree_shake_stats.remapped_func(fid));
     Ok(cache_and_finalize(
         key,
         pre_spec_hash,
-        req.target,
+        remapped_target,
         surviving_params,
         mix_out,
         equiv_cert,

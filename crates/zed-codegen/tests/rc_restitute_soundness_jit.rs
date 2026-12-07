@@ -209,7 +209,7 @@ fn jit_and_aot_round2_soundness_regressions_zero_uaf_zero_corruption_zero_leaks(
                 ParamSpec::new(int_f.clone()),
                 ParamSpec::new(bool_f.clone()),
             ],
-            false,
+            true,
             sp,
         )?;
         let (_, k_xs) = b.emit_const(
@@ -336,7 +336,7 @@ fn jit_and_aot_round2_soundness_regressions_zero_uaf_zero_corruption_zero_leaks(
                 ParamSpec::new(arr_f.clone()),
                 ParamSpec::new(bool_f.clone()),
             ],
-            false,
+            true,
             sp,
         )?;
         let (eb_c3a, _) = b.create_region(RegionKind::ElseBody, &[])?;
@@ -444,7 +444,7 @@ fn jit_and_aot_round2_soundness_regressions_zero_uaf_zero_corruption_zero_leaks(
                 ParamSpec::new(int_f.clone()),
                 ParamSpec::new(bool_f.clone()),
             ],
-            false,
+            true,
             sp,
         )?;
         let (eb_c3b, _) = b.create_region(RegionKind::ElseBody, &[])?;
@@ -515,7 +515,7 @@ fn jit_and_aot_round2_soundness_regressions_zero_uaf_zero_corruption_zero_leaks(
         let (fid_c3a2, r_c3a2, p_c3a2) = b.begin_function(
             interner.intern("caller_reg3a2"),
             &[ParamSpec::new(arr_f.clone()), ParamSpec::new(int_f.clone())],
-            false,
+            true,
             sp,
         )?;
         let (eb_c3a2, _) = b.create_region(RegionKind::ElseBody, &[])?;
@@ -623,7 +623,7 @@ fn jit_and_aot_round2_soundness_regressions_zero_uaf_zero_corruption_zero_leaks(
         let (fid_c4, r_c4, p_c4) = b.begin_function(
             interner.intern("caller_reg4"),
             &[ParamSpec::new(arr_f.clone()), ParamSpec::new(int_f.clone())],
-            false,
+            true,
             sp,
         )?;
         let (eb_c4, _) = b.create_region(RegionKind::ElseBody, &[])?;

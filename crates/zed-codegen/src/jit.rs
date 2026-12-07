@@ -13,39 +13,16 @@ use zed_rt::{OwnedWord, RtContext, Word, tag};
 use zed_zir::{FuncId, ModuleRcPlan, OwnershipMode, SharePlan, ShareRoots, ShareStats, ZirModule};
 
 use crate::abi_map::{AtomTable, ConstBlobPool, ValRepr, declare_rt_symbols, register_rt_symbols};
-use crate::proof_fold::domain_i128_bounds;
 use crate::proof_opts::{OptStats, analyze_module_opts};
 use crate::rt_owned::contains_closure;
 use crate::ssa_lower::{LowerOpts, lower_module_inner};
 use crate::ssa_lower_fuel::{FuelLimits, widen_zir_for_fuel};
-use crate::tail_call::prepare_module_for_codegen;
+use crate::tail_call::prepare_module_for_codegen_opts;
+use crate::tail_call::tree_shake_cg::{
+    ParamExpectation, build_param_expectations, invert_func_remap, remap_jit_overrides,
+    share_roots_has_raw_ids,
+};
 use crate::{CodegenError, OptLevel, host_isa};
-
-#[derive(Clone, Copy, Debug)]
-struct ParamExpectation {
-    repr: ValRepr,
-    bounds: Option<(i128, i128)>,
-}
-
-fn build_param_expectations(
-    zir: &ZirModule,
-    opt_plan: &crate::proof_opts::ModuleOptPlan,
-    body: zed_zir::RegionId,
-) -> Vec<ParamExpectation> {
-    zir.regions
-        .get(body)
-        .map_or(&[][..], |r| &r.params)
-        .iter()
-        .map(|&pvid| {
-            let repr = opt_plan.repr(pvid);
-            let dom = zir.edge_fact(pvid).and_then(|f| f.domain.as_ref());
-            let bounds = (repr == ValRepr::UnboxedI64)
-                .then(|| dom.and_then(domain_i128_bounds))
-                .flatten();
-            ParamExpectation { repr, bounds }
-        })
-        .collect()
-}
 
 /// Configuration for [`JitModule::compile`].
 #[derive(Clone, Copy, Debug)]
@@ -129,12 +106,14 @@ impl JitModule {
         share_roots: Option<&ShareRoots>,
         fuel_limits: Option<&FuelLimits>,
     ) -> Result<Self, CodegenError> {
-        let mut prep = prepare_jit_inputs(module, rc_plan, config, fuel_limits)?;
+        let mut prep = prepare_jit_inputs(module, rc_plan, config, share_roots, fuel_limits)?;
+        let eff_share = prep.remapped_share.as_ref().or(share_roots);
+        let eff_fuel = prep.remapped_fuel.as_ref().or(fuel_limits);
         let opts = LowerOpts {
             atoms_ptr: (&raw const *prep.boxed_atoms) as usize as i64,
-            share_roots,
+            share_roots: eff_share,
             strict_share: true,
-            fuel_limits,
+            fuel_limits: eff_fuel,
             ..LowerOpts::default()
         };
         let zir = prep
@@ -418,6 +397,8 @@ unsafe fn validate_arg_word(
 
 struct JitPrep<'a> {
     prepared: crate::tail_call::PreparedModule<'a>,
+    remapped_fuel: Option<FuelLimits>,
+    remapped_share: Option<ShareRoots>,
     widened_zir: Option<ZirModule>,
     opt_plan: crate::proof_opts::ModuleOptPlan,
     jit: Box<JITModule>,
@@ -430,10 +411,15 @@ fn prepare_jit_inputs<'a>(
     module: &'a ZirModule,
     rc_plan: &'a ModuleRcPlan,
     config: JitConfig,
+    share_roots: Option<&ShareRoots>,
     fuel_limits: Option<&FuelLimits>,
 ) -> Result<Box<JitPrep<'a>>, CodegenError> {
-    let prepared = prepare_module_for_codegen(module, rc_plan)?;
-    let widened_zir = fuel_limits
+    let allow_shake = !share_roots.is_some_and(share_roots_has_raw_ids);
+    let prepared = prepare_module_for_codegen_opts(module, rc_plan, allow_shake)?;
+    let (remapped_fuel, remapped_share) =
+        remap_jit_overrides(prepared.shake_remap(), fuel_limits, share_roots);
+    let eff_fuel = remapped_fuel.as_ref().or(fuel_limits);
+    let widened_zir = eff_fuel
         .filter(|f| !f.is_empty())
         .map(|f| widen_zir_for_fuel(prepared.zir(), f, config.atoms.fuel_exhausted));
     let zir = widened_zir.as_ref().unwrap_or_else(|| prepared.zir());
@@ -444,6 +430,8 @@ fn prepare_jit_inputs<'a>(
     let rt = declare_rt_symbols(&mut *jit)?;
     Ok(Box::new(JitPrep {
         prepared,
+        remapped_fuel,
+        remapped_share,
         widened_zir,
         opt_plan,
         jit,
@@ -461,21 +449,30 @@ fn finalize_jit_module(
         .widened_zir
         .as_ref()
         .unwrap_or_else(|| prep.prepared.zir());
-    let (rc, entry) = (prep.prepared.rc(), zir.entry);
+    let rc = prep.prepared.rc();
+    let inv = prep
+        .prepared
+        .shake_remap()
+        .map(|m| invert_func_remap(m, zir.funcs.len()));
+    let ext_id = |fid: FuncId| inv.as_ref().map_or(fid, |v| v[fid.0 as usize]);
+    let entry = zir.entry.map(ext_id);
     let n = zir.funcs.len();
     let mut wrappers = DenseMap::with_capacity(n);
     let mut param_modes = DenseMap::with_capacity(n);
     let mut param_specs = DenseMap::with_capacity(n);
     let mut names: FastHashMap<SymId, Option<FuncId>> = FastHashMap::default();
     for (fid, &meta) in lowered.funcs.iter() {
-        wrappers.insert(fid, prep.jit.get_finalized_function(meta.wrapper_id));
-        param_modes.insert(fid, rc.func_params(fid).to_vec());
-        let p = build_param_expectations(zir, &prep.opt_plan, meta.body);
-        param_specs.insert(fid, p);
+        let ext = ext_id(fid);
+        wrappers.insert(ext, prep.jit.get_finalized_function(meta.wrapper_id));
+        param_modes.insert(ext, rc.func_params(fid).to_vec());
+        param_specs.insert(
+            ext,
+            build_param_expectations(zir, &prep.opt_plan, meta.body),
+        );
         names
             .entry(meta.name)
             .and_modify(|s| *s = None)
-            .or_insert(Some(fid));
+            .or_insert(Some(ext));
     }
     JitModule {
         jit: prep.jit,

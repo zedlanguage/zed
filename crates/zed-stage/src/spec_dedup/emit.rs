@@ -22,6 +22,7 @@ use crate::spec_dedup::fold::CandidateOutput;
 use crate::spec_dedup::hash::DedupPlan;
 use crate::spec_dedup::meta::remap_and_attach_keypath;
 use crate::spec_dedup::{CanonicalSpecId, DeduplicatedSpecUnit, SpecDedupInput, SpecDedupTable};
+use crate::tree_shake::identity_tree_shake_stats;
 
 pub(crate) struct CompactEmitter<'a> {
     pub(crate) src: &'a ZirModule,
@@ -41,10 +42,12 @@ pub(crate) fn emit_deduplicated_residual(
     interner: &mut Interner,
 ) -> Result<(ResidualZir, DeduplicatedSpecUnit), StageError> {
     if plan.shared_reps.is_empty() {
-        return Ok((
-            input.base_residual.clone(),
-            finalize_dedup_unit(input, plan),
-        ));
+        let mut dedup = finalize_dedup_unit(input, plan);
+        crate::tree_shake::remap_dedup_unit_funcs(
+            &mut dedup,
+            &input.base_residual.tree_shake_stats,
+        );
+        return Ok((input.base_residual.clone(), dedup));
     }
     let mut emitter = CompactEmitter {
         src: &cand.module,
@@ -75,6 +78,7 @@ pub(crate) fn emit_deduplicated_residual(
         }
     }
 
+    let tree_shake_stats = identity_tree_shake_stats(&final_mod);
     let residual = ResidualZir {
         pre_spec_hash: input.base_residual.pre_spec_hash,
         residual_module: final_mod,
@@ -82,6 +86,7 @@ pub(crate) fn emit_deduplicated_residual(
         side_table: input.base_residual.side_table.clone(),
         folded_values: input.base_residual.folded_values,
         pruned_branches: input.base_residual.pruned_branches,
+        tree_shake_stats,
     };
 
     Ok((residual, finalize_dedup_unit(input, plan)))

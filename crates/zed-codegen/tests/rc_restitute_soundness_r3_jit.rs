@@ -168,7 +168,7 @@ fn jit_and_aot_round3_reuse_exclusion_and_payload_atom_extra_tag_drops() -> Test
                 ParamSpec::new(int_f.clone()),
                 ParamSpec::new(bool_f.clone()),
             ],
-            false,
+            true,
             sp,
         )?;
         let (_, t2_rc1) = b.emit_prim(
@@ -290,7 +290,7 @@ fn jit_and_aot_round3_reuse_exclusion_and_payload_atom_extra_tag_drops() -> Test
                 ParamSpec::new(int_f),
                 ParamSpec::new(bool_f),
             ],
-            false,
+            true,
             sp,
         )?;
         let (eb_pay, _) = b.create_region(RegionKind::ElseBody, &[])?;

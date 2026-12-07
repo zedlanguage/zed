@@ -4,6 +4,7 @@
 
 mod errs_norm;
 pub(crate) mod fuel_bridge;
+pub(crate) mod tree_shake_bridge;
 mod wire_norm;
 
 pub use self::errs_norm::{normalize_any_canon, normalize_errs_set_canonical};
@@ -435,7 +436,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn oracle_helpers_diagnose_mismatch_and_bad_binary() -> Result<(), Box<dyn std::error::Error>> {
+    fn oracle_helpers_diagnose_mismatch_and_bad_binary() {
         let v1 = zed_kernel::Value::Int(1.into());
         let v2 = zed_kernel::Value::Int(2.into());
         assert!(verify_oracle_invariants(1, Some(&v1), Some(&v1), "1", "1", "1").is_ok());
@@ -471,16 +472,17 @@ mod tests {
         assert!(decode_utf8_trimmed(vec![0xFF]).is_err());
         assert!(exec_aot_stdout(Path::new("/nonexistent/zed_bin")).is_err());
         assert!(exec_aot_raw(Path::new("/bin/false")).is_err());
-        let tmp = TempDirGuard::new("elf_check")?;
-        let pid = std::process::id();
-        let seq = ORACLE_TMP_SEQ.load(Ordering::Relaxed);
-        fs::create_dir(tmp.dir.join(format!("zed-oracle-c-{pid}-{seq}")))?;
-        assert!(TempDirGuard::in_base("c", &tmp.dir, 2).is_ok());
-        assert!(TempDirGuard::in_base("c", &tmp.dir, 0).is_err());
-        let bogus = tmp.dir.join("bogus.bin");
-        fs::write(&bogus, b"x")?;
-        assert!(TempDirGuard::in_base("ro", &bogus, 1).is_err());
+        assert!(TempDirGuard::new("elf_check").is_ok_and(|tmp| {
+            let pid = std::process::id();
+            let seq = ORACLE_TMP_SEQ.load(Ordering::Relaxed);
+            assert!(fs::create_dir(tmp.dir.join(format!("zed-oracle-c-{pid}-{seq}"))).is_ok());
+            assert!(TempDirGuard::in_base("c", &tmp.dir, 2).is_ok());
+            assert!(TempDirGuard::in_base("c", &tmp.dir, 0).is_err());
+            let bogus = tmp.dir.join("bogus.bin");
+            assert!(fs::write(&bogus, b"x").is_ok());
+            assert!(TempDirGuard::in_base("ro", &bogus, 1).is_err());
+            true
+        }));
         assert!(TempDirGuard::new("bad\0tag").is_err());
-        Ok(())
     }
 }
