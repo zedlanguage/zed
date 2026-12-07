@@ -205,11 +205,16 @@ Every function automatically derives four `#hint` facets from the symbolic cost 
 
 ### 6.2 `@equivalent` Algorithm Switches
 
-`@equivalent(inputs: gen, cases: [...]) if s < t { f(x) } else { g(x) }` declares a size-threshold switch between two distinct named functions `f` and `g` taking identical arguments `x` (each carrying `@cost`), where `s` is a size variable of `x` and `t` is a compile-time integer constant $\ge 1$:
-- Claims the semantic equivalence law `f(x) == g(x)` (floats compared bit-for-bit) over the full parameter domain; derived cost is the maximum of `f::cost` and `g::cost`.
-- If the discharge ladder reaches proof grade, `inputs:` is unnecessary and the optimizer may retune `t` per target via a **measured pin** (the sole place measured crossover timing is permitted, because equivalence is proved).
+`@equivalent(inputs: gen, cases: [...])` guards two forms of semantically identical algorithm dispatch:
+
+1. **Size-threshold switches:** `@equivalent(inputs: gen, cases: [...]) if s < t { f(x) } else { g(x) }` declares a size-threshold switch between two distinct named functions `f` and `g` taking identical arguments `x` (each carrying `@cost`), where `s` is a size variable of `x` and `t` is a compile-time integer constant $\ge 1$.
+2. **Active-intrinsic / runtime-feature switches:** `@equivalent(inputs: gen, cases: [...]) if target::has_intrinsic("<id>") { fast_wrapper(x) } else { fallback_wrapper(x) }` (or `match` / boolean combinations over `target::has_intrinsic(...)` and `target::intrinsics`) lets library wrapper code and compiler auto-vectorization select completely different non-intrinsic setup, tiling, unrolling, or SIMD wrapper code around active hardware intrinsics ([Code Generation and Targets §5b.5](../05-compilation-and-runtime/04-codegen-and-targets.md#5b5-stage-time--auto-vectorization-reasoning-over-active-intrinsics-targethas_intrinsic)). Querying `target::has_intrinsic(...)` outside `@equivalent` is rejected (`E_TARGET_QUERY_REQUIRES_EQUIVALENT`). In single-target builds `zed-stage` prunes inactive arms via `GuardSelect` before auto-vectorization; in `--cpu-tiers` multi-target builds `zed-stage` + `zed-opt` specialize and auto-vectorize each CPU tier independently behind a single startup-resolved feature dispatch slot.
+
+Shared normative verification rules for both forms:
+- Claims the semantic equivalence law `f(x) == g(x)` (floats compared bit-for-bit, or within an explicit `@approx` bound) over the full parameter domain; derived cost is the maximum of the arms' costs.
+- For size-threshold switches, if the discharge ladder reaches proof grade, `inputs:` is unnecessary and the optimizer may retune `t` per target via a **measured pin** (the sole place measured crossover timing is permitted, because equivalence is proved).
 - Below proof grade, the compiler leaves `t` untouched, emits a warning in `zedc build` if `inputs:` is omitted, and rejects missing `inputs:` under `--strict` or `@cost(#required);`.
-- `zedc test` runs `f` and `g` on all explicit `cases:` and on `gen(n)` for every $n \in 0..=2t$ plus $4t$ and $8t$, blaming the switch with the first disagreeing input and both outputs. Timed `zedc test` benchmarks $t/8$ through $8t$ (doubling) and warns if measured crossover falls outside $[t/2, 2t]$.
+- `zedc test` runs all arms on all explicit `cases:` and on `gen(n)` (for size switches: $n \in 0..=2t$ plus $4t$ and $8t$; for active-intrinsic switches: across every compiled CPU tier via `CpuFeatureOverride` against `zed-kernel`), blaming the switch with the first disagreeing input and both outputs. Timed `zedc test` benchmarks $t/8$ through $8t$ (doubling) and warns if a size-threshold switch's measured crossover falls outside $[t/2, 2t]$.
 
 ---
 
