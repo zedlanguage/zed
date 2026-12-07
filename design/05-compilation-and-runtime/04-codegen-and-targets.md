@@ -47,6 +47,13 @@ AOT objects emit standard **DWARF 5** line-number programs (`.debug_line`), sour
 3. **Sealed Result Rows:** Open failure-atom return unions in positive position remain monomorphic at each concrete call site without layout-descriptor overhead.
 4. **Differential equivalence invariant:** The permanent differential oracle verifies exact bit-for-bit equivalence between unspecialized layout-polymorphic execution and specialized monomorphized execution (`Unspecialized == Specialized`).
 
+### 1.6 Post-Specialization Tree-Shaking Before Native Lowering
+
+**Normative:** Before JIT (`JitModule`) or AOT (`AotObject`) SSA lowering in any backend (`cranelift`, `wami`, `mlir-llvm`, `pure-zed`), every `ResidualZir` module **must** pass interprocedural IR tree-shaking ([01-zir-and-memory.md §1.11](./01-zir-and-memory.md#111-post-specialization-ir-tree-shaking-zed-zirtree_shake)) against its active root set:
+
+1. **Zero unreachable functions in lowered IR and binaries:** Standalone executables and libraries shake from `TreeShakeRoots::EntryAndExported` (`entry` plus `@export` definitions); targeted JIT invocations and single-entrypoint lowering shake from `TreeShakeRoots::Explicit(roots)`. Superseded unspecialized originals after `mix`/`spec_dedup` specialization and callees reachable exclusively along statically pruned `GuardSelect` or constant-folded `Gamma` arms **must** be absent (`0` dead functions) prior to register allocation and object emission.
+2. **Dense handle and RC consistency:** Native lowering consumes densely compacted `FuncId` (`0..funcs_after`) indices, remapped `ParForkPlan`/`DagSchedulePlan` tables, and a post-shake verified `ModuleRcPlan` (`tree_shake_with_rc`), avoiding dead instruction selection, dead DWARF entries, and dead symbol emission ahead of linker `--gc-sections` while keeping stripped standalone binaries strictly `< 1 MB`.
+
 ---
 
 ## 2. Content-Addressed ZIR Linking and Native Linkers

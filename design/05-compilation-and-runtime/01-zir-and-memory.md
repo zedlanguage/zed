@@ -106,6 +106,19 @@ ZIR progressively lowers across three well-defined internal dialects while keepi
 2. **Mutual tail recursion:** Mutually tail-recursive SCCs whose callers all share a single dominating return target are lowered into a single tagged state-machine `Theta` loop inside the dominating region, eliminating inter-function frames and closure allocations.
 3. **Observability and safety:** Contification preserves exact `EdgeFact` invariants, α-invariant semantics, and Perceus RC balance. Non-eligible functions (escaping closures, non-tail recursive calls, unknown indirect targets) are recorded with explicit `ContifySkipReason` diagnostics and left intact.
 
+### 1.11 Post-Specialization IR Tree-Shaking (`zed-zir::tree_shake`)
+
+**Normative:** After compile-time dead-branch pruning (`GuardSelect` / `Gamma` folding) and specialization (`mix` / `spec_dedup`), `zed-zir::tree_shake` enforces a strict **reachability-only `ResidualZir` invariant**: no unreachable function, superseded unspecialized original, dead-branch-only callee, or dead-function constant/atom may remain in `ResidualZir` or reach native code generation.
+
+1. **Explicit root-set modes (`TreeShakeRoots`):**
+   - **`EntryAndExported`:** Retains `module.entry` (when present) together with every `FuncDef` marked `exported == true`. This handles standalone executables (`entry` plus optional exports), library units (`entry == None`, exported API functions only), and mixed units uniformly.
+   - **`Explicit(Vec<FuncId>)`:** Retains strictly the caller-specified root `FuncId`s (for targeted JIT evaluation, compile-time staging queries, or single-entrypoint lowering), failing closed with `ZirError::FuncOutOfBounds` if any requested root handle is out of bounds.
+2. **Strictly iterative `O(V + E)` interprocedural reachability (`compute_reachable_funcs`):** Starting from the validated root set, an iterative worklist (zero native recursion) traverses every reachable function body and every nested structured region (`Lambda`, `Gamma`, `Theta`, `ElseHandle` body/arms/default arm, `ParBool`, `ParFork`, `DagSchedule`), collecting all interprocedural function edges (`ApplyTarget::Direct(FuncId)` and reachable `DynamicPatchSpec::update_lambda` handles).
+3. **Dense compaction, identity fast path, and metadata/RC consistency (`tree_shake_module`, `tree_shake_with_rc`):**
+   - **Identity fast path:** When every function, region, and node is reachable (`funcs_removed == 0`), `tree_shake_module` returns the module unchanged with an identity `func_remap` table (`TreeShakeStats`) without rebuilding arenas.
+   - **Dense compaction:** Otherwise, all reachable `FuncId` (`0..funcs_after`), `RegionId`, `NodeId`, `ValueId`, and `ConstId` handles, flat pools (`value_pool`, `region_pool`, `else_arm_pool`), parallel tables (`node_spans`, `edge_facts` including `AliasClass::Region`), and attached metadata/plan tables (`keypaths` including `KeyStep::DynamicKey`, `remaps`, `ddg_ranks`, `patch_plans`/`splice_plans` `DynamicPatchSpec`, `par_fork_plans`, and `dag_schedules` with remapped `DagSchedule.schedule_idx`) are densely compacted and remapped in `O(V + E)` time, while dead functions and their regions, nodes, values, constants, and metadata entries are discarded.
+   - **Invariants preserved:** Every shaken module satisfies `validate_module(&shaken) == Ok(())`, preserves α-invariant BLAKE3 content addressing (`alpha_hash_module` matches an equivalently constructed minimal module and tree-shaking is idempotent: `tree_shake(tree_shake(m)) == tree_shake(m)`), and supports verified Perceus RC re-planning via `tree_shake_with_rc` (`plan_module_rc` followed by independent `verify_rc_balance`).
+
 ---
 
 ## 2. Memory Architecture and Exact Reference Counting

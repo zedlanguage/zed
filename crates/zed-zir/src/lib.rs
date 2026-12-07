@@ -181,6 +181,8 @@ mod theta_lower;
 mod theta_lower_body;
 mod theta_lower_ops;
 mod theta_validate;
+/// Post-specialization iterative `O(V + E)` interprocedural IR tree-shaking (`R9-04b/tree-shake-zir-core`).
+pub mod tree_shake;
 /// Iterative `O((V + E) log V)` structural, acyclicity, arity, and dominance validator.
 pub mod validate;
 mod validate_arity;
@@ -342,5 +344,8 @@ pub use theta::{
     ThetaStopKind, ThetaStopSpec, ThetaVal, compute_theta_lowered_digest,
     compute_theta_plan_digest, decode_theta_plan, encode_theta_plan, eval_lowered_theta_zir,
     eval_theta_plan_ref, lower_theta_plan_to_zir, validate_theta_plan,
+};
+pub use tree_shake::{
+    TreeShakeRoots, TreeShakeStats, compute_reachable_funcs, tree_shake_module, tree_shake_with_rc,
 };
 pub use validate::validate_module;
