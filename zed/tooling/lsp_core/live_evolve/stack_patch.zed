@@ -1,0 +1,192 @@
+// Self-hosted R9-00b Cooperative Perceus Safepoint & 4-Tier Stack Patching Ladder in pure Zed.
+// Implements design/05-compilation-and-runtime/08-inverse-futamura-and-live-evolution.md section 4.
+
+ler_tier0_zero_rewind() -> int = 0;
+ler_tier1_osr() -> int = 1;
+ler_tier2_rewind_replay() -> int = 2;
+ler_tier3_defer() -> int = 3;
+ler_tier3_checkpoint() -> int = 4;
+
+struct LiveStackSnapshot {
+    depth: int, sandbox_mode: bool, wave_checkpoint_depth: int, live_heap_objs: int,
+    frame_slot: [int], frame_alpha: [int], frame_pc: [int],
+    frame_local_rcs: [int], frame_must_consume: [int],
+    frame_committed_ext_write: [int], frame_uncommitted_txn: [int], frame_port_log_cursor: [int],
+    frame_osr_skeleton_ok: [int], frame_osr_slice_ok: [int],
+    frame_osr_effects_ok: [int], frame_osr_handles_ok: [int],
+    frame_schema_compat: [int], frame_has_stale_closure: [int], frame_port_reads_logged: [int],
+}
+
+struct StackPatchResult {
+    ok: bool, err: int, recovery_tier: int, overlap_k_star: int,
+    frames_unwound: int, frames_osr_migrated: int,
+    rcs_dropped: int, handles_released: int, txns_rolled_back: int,
+    restored_port_cursor: int, replay_memo_hits: int,
+    pinned_old_epoch: int, deferred_epochs: int, duplicated_external_writes: int, leaked_objects: int,
+}
+
+struct LerSuffixScan {
+    osr_ok: bool,
+    any_ext: bool,
+    all_logged: bool,
+}
+
+ler_validate_snapshot(snap: LiveStackSnapshot, n_slots: int) -> bool = {
+    local d = snap.depth;
+    local dims_ok = d >= 0 && n_slots > 0 && snap.live_heap_objs >= 0
+        && snap.wave_checkpoint_depth >= 0 && snap.wave_checkpoint_depth <= d
+        && snap.frame_slot.len == d && snap.frame_alpha.len == d && snap.frame_pc.len == d
+        && snap.frame_local_rcs.len == d && snap.frame_must_consume.len == d
+        && snap.frame_committed_ext_write.len == d && snap.frame_uncommitted_txn.len == d
+        && snap.frame_port_log_cursor.len == d && snap.frame_osr_skeleton_ok.len == d
+        && snap.frame_osr_slice_ok.len == d && snap.frame_osr_effects_ok.len == d
+        && snap.frame_osr_handles_ok.len == d && snap.frame_schema_compat.len == d
+        && snap.frame_has_stale_closure.len == d && snap.frame_port_reads_logged.len == d;
+    if !dims_ok {
+        false
+    } else {
+        loop k {
+            while k < d;
+            initial ok = true;
+            initial prev_cur = 0;
+            local sl = ler_get(snap.frame_slot, k, -1);
+            local rc = ler_get(snap.frame_local_rcs, k, -1);
+            local mc = ler_get(snap.frame_must_consume, k, -1);
+            local cur = ler_get(snap.frame_port_log_cursor, k, -1);
+            ok' = ok && sl >= 0 && sl < n_slots && rc >= 0 && mc >= 0 && cur >= prev_cur;
+            prev_cur' = if cur >= prev_cur { cur } else { prev_cur };
+        }.ok
+    }
+};
+
+ler_stack_err(code: int) -> StackPatchResult =
+    StackPatchResult(
+        ok: false, err: code, recovery_tier: -1, overlap_k_star: -1,
+        frames_unwound: 0, frames_osr_migrated: 0, rcs_dropped: 0, handles_released: 0,
+        txns_rolled_back: 0, restored_port_cursor: 0, replay_memo_hits: 0,
+        pinned_old_epoch: 0, deferred_epochs: 0, duplicated_external_writes: 0, leaked_objects: 0,
+    );
+
+local ler_sum_range(xs: [int], start: int, end_ex: int) -> int =
+    loop off {
+        while off < end_ex - start;
+        initial s = 0;
+        s' = s + ler_get(xs, start + off, 0);
+    }.s;
+
+local ler_find_k_star(snap: LiveStackSnapshot, slot_dirty_epoch: [int], slot_tombstoned: [int], patch_epoch: int) -> int =
+    loop k {
+        while k < snap.depth;
+        initial found = -1;
+        local sl = ler_get(snap.frame_slot, k, -1);
+        local ov = ler_get(slot_dirty_epoch, sl, 0) == patch_epoch
+            || ler_get(slot_tombstoned, sl, 0) != 0
+            || ler_get(snap.frame_schema_compat, k, 0) != 0
+            || ler_get(snap.frame_has_stale_closure, k, 0) != 0;
+        found' = if found < 0 && ov { k } else { found };
+    }.found;
+
+local ler_scan_suffix(snap: LiveStackSnapshot, slot_tombstoned: [int], k_star: int) -> LerSuffixScan = {
+    local st = loop off {
+        while off < snap.depth - k_star;
+        initial osr_ok = true;
+        initial any_ext = false;
+        initial all_logged = true;
+        local k = k_star + off;
+        local tomb = ler_get(slot_tombstoned, ler_get(snap.frame_slot, k, -1), 0) != 0;
+        local f_osr = !tomb
+            && ler_get(snap.frame_osr_skeleton_ok, k, 0) != 0 && ler_get(snap.frame_osr_slice_ok, k, 0) != 0
+            && ler_get(snap.frame_osr_effects_ok, k, 0) != 0 && ler_get(snap.frame_osr_handles_ok, k, 0) != 0
+            && ler_get(snap.frame_schema_compat, k, 0) >= 0 && ler_get(snap.frame_has_stale_closure, k, 0) == 0;
+        osr_ok' = osr_ok && f_osr;
+        any_ext' = any_ext || ler_get(snap.frame_committed_ext_write, k, 0) != 0;
+        all_logged' = all_logged && ler_get(snap.frame_port_reads_logged, k, 0) != 0;
+    };
+    LerSuffixScan(osr_ok: st.osr_ok, any_ext: st.any_ext, all_logged: st.all_logged)
+};
+
+local ler_unwind_result(snap: LiveStackSnapshot, tier: int, k_star: int, base_depth: int, clean_memo_hits: int) -> StackPatchResult =
+    StackPatchResult(
+        ok: true, err: ler_ok(), recovery_tier: tier, overlap_k_star: k_star,
+        frames_unwound: snap.depth - base_depth, frames_osr_migrated: 0,
+        rcs_dropped: ler_sum_range(snap.frame_local_rcs, base_depth, snap.depth),
+        handles_released: ler_sum_range(snap.frame_must_consume, base_depth, snap.depth),
+        txns_rolled_back: ler_sum_range(snap.frame_uncommitted_txn, base_depth, snap.depth),
+        restored_port_cursor: ler_get(snap.frame_port_log_cursor, base_depth, 0),
+        replay_memo_hits: clean_memo_hits,
+        pinned_old_epoch: 0, deferred_epochs: 0, duplicated_external_writes: 0, leaked_objects: 0,
+    );
+
+local ler_all_logged_from(snap: LiveStackSnapshot, start: int) -> bool =
+    loop off {
+        while off < snap.depth - start;
+        initial ok = true;
+        ok' = ok && ler_get(snap.frame_port_reads_logged, start + off, 0) != 0;
+    }.ok;
+
+ler_patch_stack(
+    snap: LiveStackSnapshot,
+    slot_dirty_epoch: [int],
+    slot_tombstoned: [int],
+    patch_epoch: int,
+    cap_mask: int,
+    sandbox_req_mask: int,
+    cur_code_epoch: int,
+    clean_memo_hits: int,
+) -> StackPatchResult = {
+    local ns = slot_dirty_epoch.len;
+    if slot_tombstoned.len != ns || patch_epoch <= 0 || clean_memo_hits < 0 || !ler_validate_snapshot(snap, ns) {
+        ler_stack_err(ler_err_bad_snapshot())
+    } else {
+        local k_star = ler_find_k_star(snap, slot_dirty_epoch, slot_tombstoned, patch_epoch);
+        if k_star < 0 {
+            StackPatchResult(
+                ok: true, err: ler_ok(), recovery_tier: ler_tier0_zero_rewind(), overlap_k_star: -1,
+                frames_unwound: 0, frames_osr_migrated: 0, rcs_dropped: 0, handles_released: 0,
+                txns_rolled_back: 0, restored_port_cursor: 0, replay_memo_hits: 0,
+                pinned_old_epoch: 0, deferred_epochs: 0, duplicated_external_writes: 0, leaked_objects: 0,
+            )
+        } else {
+            local suf = ler_scan_suffix(snap, slot_tombstoned, k_star);
+            local k_tomb = ler_get(slot_tombstoned, ler_get(snap.frame_slot, k_star, -1), 0) != 0;
+            local wcd = snap.wave_checkpoint_depth;
+            local cp_ok = snap.sandbox_mode && cap_mask >= 0 && sandbox_req_mask > 0
+                && bitAnd(cap_mask, sandbox_req_mask) == sandbox_req_mask
+                && wcd <= k_star && wcd < snap.depth
+                && ler_all_logged_from(snap, wcd)
+                && ler_get(slot_tombstoned, ler_get(snap.frame_slot, wcd, -1), 0) == 0;
+            if suf.osr_ok {
+                StackPatchResult(
+                    ok: true, err: ler_ok(), recovery_tier: ler_tier1_osr(), overlap_k_star: k_star,
+                    frames_unwound: 0, frames_osr_migrated: snap.depth - k_star,
+                    rcs_dropped: 0, handles_released: 0, txns_rolled_back: 0,
+                    restored_port_cursor: 0, replay_memo_hits: 0,
+                    pinned_old_epoch: 0, deferred_epochs: 0, duplicated_external_writes: 0, leaked_objects: 0,
+                )
+            } else if !suf.any_ext && suf.all_logged && !k_tomb {
+                ler_unwind_result(snap, ler_tier2_rewind_replay(), k_star, k_star, clean_memo_hits)
+            } else if cp_ok {
+                ler_unwind_result(snap, ler_tier3_checkpoint(), k_star, wcd, clean_memo_hits)
+            } else {
+                StackPatchResult(
+                    ok: true, err: ler_ok(), recovery_tier: ler_tier3_defer(), overlap_k_star: k_star,
+                    frames_unwound: 0, frames_osr_migrated: 0, rcs_dropped: 0, handles_released: 0,
+                    txns_rolled_back: 0, restored_port_cursor: 0, replay_memo_hits: 0,
+                    pinned_old_epoch: cur_code_epoch, deferred_epochs: 1,
+                    duplicated_external_writes: 0, leaked_objects: 0,
+                )
+            }
+        }
+    }
+};
+
+le_idle_snapshot() -> LiveStackSnapshot = {
+    local e: [int] = [];
+    LiveStackSnapshot(
+        depth: 0, sandbox_mode: false, wave_checkpoint_depth: 0, live_heap_objs: 0,
+        frame_slot: e, frame_alpha: e, frame_pc: e, frame_local_rcs: e, frame_must_consume: e,
+        frame_committed_ext_write: e, frame_uncommitted_txn: e, frame_port_log_cursor: e,
+        frame_osr_skeleton_ok: e, frame_osr_slice_ok: e, frame_osr_effects_ok: e,
+        frame_osr_handles_ok: e, frame_schema_compat: e, frame_has_stale_closure: e, frame_port_reads_logged: e,
+    )
+};

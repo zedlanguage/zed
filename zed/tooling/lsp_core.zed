@@ -412,3 +412,50 @@ lsp_frame_envelope(body: Utf8String) -> Utf8String =
 
 lsp_lookup_doc_open(srv: LspServer, doc_id: int) -> int =
     if doc_id < 0 || doc_id >= srv.max_docs { -1 } else { lsp_get(srv.open_state, doc_id, 0) };
+
+// --- 5. R9-00b Live-Evolution JSON-RPC Method & Authority Hooks (Standalone) ---
+lsp_m_live_patch() -> int = 6;
+lsp_m_live_add_fn() -> int = 7;
+lsp_m_live_remove_fn() -> int = 8;
+lsp_m_live_status() -> int = 9;
+
+lsp_err_cap_denied() -> int = -32020;
+lsp_err_fn_removed() -> int = -32021;
+lsp_err_invalid_zir() -> int = -32022;
+lsp_err_migrate_incompat() -> int = -32023;
+
+lsp_cap_live_patch() -> int = 1;
+lsp_cap_eval() -> int = 2;
+lsp_cap_sandbox_replay() -> int = 4;
+
+lsp_live_method_name(method_code: int) -> Utf8String =
+    if method_code == lsp_m_live_patch() {
+        "zed/livePatch"
+    } else if method_code == lsp_m_live_add_fn() {
+        "zed/liveAddFn"
+    } else if method_code == lsp_m_live_remove_fn() {
+        "zed/liveRemoveFn"
+    } else if method_code == lsp_m_live_status() {
+        "zed/liveStatus"
+    } else {
+        ""
+    };
+
+lsp_check_live_dispatch(srv: LspServer, method_code: int, cap_mask: int, requires_mut_cap: bool) -> int =
+    if srv.is_shutdown {
+        jsonrpc_invalid_request()
+    } else if !srv.initialized {
+        lsp_err_not_initialized()
+    } else if method_code < lsp_m_live_patch() || method_code > lsp_m_live_status() {
+        jsonrpc_method_not_found()
+    } else if cap_mask < 0 || (requires_mut_cap && bitAnd(cap_mask, lsp_cap_live_patch()) == 0) {
+        lsp_err_cap_denied()
+    } else {
+        jsonrpc_ok()
+    };
+
+lsp_should_auto_live_patch(step: LspStepResult, live_attached: bool, cap_mask: int) -> bool =
+    step.ok && step.needs_hot_patch && live_attached && cap_mask >= 0 && bitAnd(cap_mask, lsp_cap_live_patch()) != 0;
+
+lsp_format_live_notification(method_name: Utf8String, params_json: Utf8String) -> Utf8String =
+    "{\"jsonrpc\":\"2.0\",\"method\":\"" ++ method_name ++ "\",\"params\":" ++ params_json ++ "}";

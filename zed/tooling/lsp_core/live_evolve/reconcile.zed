@@ -1,0 +1,388 @@
+// Self-hosted R9-00b Live Value Reconciliation (ReconcileState & MigratePlan) in pure Zed.
+// Implements design/05-compilation-and-runtime/08-inverse-futamura-and-live-evolution.md section 3.
+
+// --- Value kinds, reconcile states, type tags & error codes ---
+ler_kind_heap_dag() -> int = 1;
+ler_kind_memo_cell() -> int = 2;
+ler_kind_closure() -> int = 3;
+ler_kind_retained_handle() -> int = 4;
+
+ler_state_clean() -> int = 0;
+ler_state_verify() -> int = 1;
+ler_state_migrate() -> int = 2;
+ler_state_stale() -> int = 3;
+
+ler_ty_int() -> int = 1;
+ler_ty_f64() -> int = 2;
+ler_ty_bool() -> int = 3;
+ler_ty_str() -> int = 4;
+ler_ty_narrow_int() -> int = 10;
+ler_ty_nonneg_int() -> int = 11;
+ler_ty_any_scalar() -> int = 12;
+ler_ty_union_v2() -> int = 20;
+ler_ty_union_v1() -> int = 21;
+
+ler_ok() -> int = 0;
+ler_err_bad_dims() -> int = -1;
+ler_err_dup_field() -> int = -2;
+ler_err_incompatible_schema() -> int = -3;
+ler_err_missing_default() -> int = -4;
+ler_err_bad_snapshot() -> int = -5;
+ler_err_oob_slot() -> int = -6;
+
+struct SchemaSpec {
+    field_name_hash: [int],
+    field_type_tag: [int],
+    field_has_default: [int],
+}
+
+struct MigratePlanResult {
+    ok: bool, err: int,
+    moved_fields: int, reordered_fields: int, added_default_fields: int, dropped_fields: int,
+}
+
+struct LiveValueTable {
+    root_count: int, live_root_count: int, live_objects_total: int, live_handles_total: int,
+    val_kind: [int], producer_slot: [int], producer_alpha: [int],
+    val_content_hash: [int], next_content_hash: [int], closure_sig_hash: [int],
+    schema_compat: [int], handle_diffable: [int], rc_live: [int], state_tag: [int], reconciled_epoch: [int],
+}
+
+struct ReconcileResult {
+    ok: bool, err: int, tbl: LiveValueTable,
+    values_reused_o1: int, values_early_cutoff: int, values_migrated: int, values_recomputed: int,
+    values_dropped_perceus: int, incompatible_migrations: int,
+    retained_handles_patched: int, retained_handles_released: int, retained_handles_recreated: int,
+    leaked_objects: int, leaked_handles: int,
+}
+
+ler_get(xs: [int], i: int, dflt: int) -> int =
+    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
+
+ler_set(xs: [int], i: int, v: int) -> [int] =
+    if i < 0 || i >= xs.len { xs } else { xs.set(i, v) else #outOfBounds -> xs };
+
+// --- 1. Structural Field-Name Record Migration Planner (MigratePlan, section 3.2) ---
+ler_subtype_ok(old_ty: int, new_ty: int) -> bool =
+    if old_ty <= 0 || new_ty <= 0 {
+        false
+    } else if old_ty == new_ty {
+        true
+    } else if (old_ty == ler_ty_narrow_int() || old_ty == ler_ty_nonneg_int()) && new_ty == ler_ty_int() {
+        true
+    } else if (old_ty == ler_ty_int() || old_ty == ler_ty_bool() || old_ty == ler_ty_narrow_int() || old_ty == ler_ty_nonneg_int())
+        && new_ty == ler_ty_any_scalar()
+    {
+        true
+    } else if old_ty == ler_ty_union_v1() && new_ty == ler_ty_union_v2() {
+        true
+    } else {
+        false
+    };
+
+ler_schema_valid(s: SchemaSpec) -> int = {
+    local n = s.field_name_hash.len;
+    if n > 64 || s.field_type_tag.len != n || s.field_has_default.len != n {
+        ler_err_bad_dims()
+    } else {
+        loop i {
+            while i < n;
+            initial err = ler_ok();
+            local nm = ler_get(s.field_name_hash, i, -1);
+            local ty = ler_get(s.field_type_tag, i, 0);
+            local dup = loop j {
+                while j < i;
+                initial found = false;
+                found' = found || ler_get(s.field_name_hash, j, -1) == nm;
+            }.found;
+            err' = if err != ler_ok() { err } else if ty <= 0 { ler_err_bad_dims() } else if dup { ler_err_dup_field() } else { ler_ok() };
+        }.err
+    }
+};
+
+ler_find_field(names: [int], target: int) -> int =
+    loop i {
+        while i < names.len;
+        initial found = -1;
+        found' = if found < 0 && ler_get(names, i, -1) == target { i } else { found };
+    }.found;
+
+ler_plan_record_migration(old_s: SchemaSpec, new_s: SchemaSpec) -> MigratePlanResult = {
+    local e1 = ler_schema_valid(old_s);
+    local e2 = ler_schema_valid(new_s);
+    if e1 != ler_ok() {
+        MigratePlanResult(ok: false, err: e1, moved_fields: 0, reordered_fields: 0, added_default_fields: 0, dropped_fields: 0)
+    } else if e2 != ler_ok() {
+        MigratePlanResult(ok: false, err: e2, moved_fields: 0, reordered_fields: 0, added_default_fields: 0, dropped_fields: 0)
+    } else {
+        local st = loop i {
+            while i < new_s.field_name_hash.len;
+            initial err = ler_ok();
+            initial moved = 0;
+            initial reord = 0;
+            initial added = 0;
+            local nm = ler_get(new_s.field_name_hash, i, -1);
+            local nty = ler_get(new_s.field_type_tag, i, 0);
+            local has_def = ler_get(new_s.field_has_default, i, 0) != 0;
+            local oi = ler_find_field(old_s.field_name_hash, nm);
+            local sub_ok = if oi >= 0 { ler_subtype_ok(ler_get(old_s.field_type_tag, oi, 0), nty) } else { false };
+            err' = if err != ler_ok() { err }
+                else if oi >= 0 && !sub_ok { ler_err_incompatible_schema() }
+                else if oi < 0 && !has_def { ler_err_missing_default() }
+                else { ler_ok() };
+            moved' = if err == ler_ok() && oi >= 0 && sub_ok { moved + 1 } else { moved };
+            reord' = if err == ler_ok() && oi >= 0 && sub_ok && oi != i { reord + 1 } else { reord };
+            added' = if err == ler_ok() && oi < 0 && has_def { added + 1 } else { added };
+        };
+        if st.err != ler_ok() {
+            MigratePlanResult(ok: false, err: st.err, moved_fields: 0, reordered_fields: 0, added_default_fields: 0, dropped_fields: 0)
+        } else {
+            MigratePlanResult(
+                ok: true, err: ler_ok(), moved_fields: st.moved, reordered_fields: st.reord,
+                added_default_fields: st.added, dropped_fields: old_s.field_name_hash.len - st.moved,
+            )
+        }
+    }
+};
+
+// --- 2. Provenance-Coned Leak-Free Value Reconciliation (ReconcileState, section 3.1) ---
+ler_validate_value_table(tbl: LiveValueTable) -> bool =
+    tbl.root_count >= 0 && tbl.live_root_count >= 0 && tbl.live_root_count <= tbl.root_count
+        && tbl.live_objects_total >= 0 && tbl.live_handles_total >= 0
+        && tbl.val_kind.len == tbl.root_count && tbl.producer_slot.len == tbl.root_count
+        && tbl.producer_alpha.len == tbl.root_count && tbl.val_content_hash.len == tbl.root_count
+        && tbl.next_content_hash.len == tbl.root_count && tbl.closure_sig_hash.len == tbl.root_count
+        && tbl.schema_compat.len == tbl.root_count && tbl.handle_diffable.len == tbl.root_count
+        && tbl.rc_live.len == tbl.root_count && tbl.state_tag.len == tbl.root_count
+        && tbl.reconciled_epoch.len == tbl.root_count;
+
+ler_reconcile_err(tbl: LiveValueTable, code: int) -> ReconcileResult =
+    ReconcileResult(
+        ok: false, err: code, tbl: tbl,
+        values_reused_o1: 0, values_early_cutoff: 0, values_migrated: 0, values_recomputed: 0,
+        values_dropped_perceus: 0, incompatible_migrations: 0,
+        retained_handles_patched: 0, retained_handles_released: 0, retained_handles_recreated: 0,
+        leaked_objects: 0, leaked_handles: 0,
+    );
+
+local ler_apply_root_update(
+    res: ReconcileResult, rid: int, patch_epoch: int, cur_rc: int,
+    is_h: bool, is_stale: bool, is_mig: bool, is_ver: bool, same_v: bool,
+    diffable: bool, sc: int, mig_add: int, mig_drop: int,
+) -> ReconcileResult = {
+    local tbl = res.tbl;
+    local max_drop = if cur_rc + mig_add > 1 { cur_rc + mig_add - 1 } else { 0 };
+    local eff_drop = if is_mig && mig_drop > max_drop { max_drop } else { mig_drop };
+    local d_drop = if is_stale { cur_rc } else if is_mig { eff_drop } else if is_ver { 1 } else { 0 };
+    local d_create = if is_ver { 1 } else if is_mig { mig_add } else { 0 };
+    local next_rc = if is_stale { 0 } else if is_mig { cur_rc + mig_add - eff_drop } else { cur_rc };
+    local next_st = if is_stale { ler_state_stale() }
+        else if is_mig { ler_state_migrate() }
+        else if is_ver && !same_v { ler_state_verify() }
+        else { ler_state_clean() };
+    local next_vh = if is_ver && !same_v { ler_set(tbl.val_content_hash, rid, ler_get(tbl.next_content_hash, rid, 0)) } else { tbl.val_content_hash };
+    local next_sc = if is_mig { ler_set(tbl.schema_compat, rid, 0) } else { tbl.schema_compat };
+    local next_live_roots = if is_stale { tbl.live_root_count - 1 } else { tbl.live_root_count };
+    local next_objs = tbl.live_objects_total + (next_rc - cur_rc);
+    local next_h = if is_stale && is_h { tbl.live_handles_total - 1 } else { tbl.live_handles_total };
+    if next_rc < 0 || next_live_roots < 0 || next_objs < 0 || next_h < 0 {
+        ler_reconcile_err(tbl, ler_err_bad_dims())
+    } else {
+        local next_tbl = LiveValueTable(
+            root_count: tbl.root_count, live_root_count: next_live_roots,
+            live_objects_total: next_objs, live_handles_total: next_h,
+            val_kind: tbl.val_kind, producer_slot: tbl.producer_slot, producer_alpha: tbl.producer_alpha,
+            val_content_hash: next_vh, next_content_hash: tbl.next_content_hash,
+            closure_sig_hash: tbl.closure_sig_hash, schema_compat: next_sc,
+            handle_diffable: tbl.handle_diffable, rc_live: ler_set(tbl.rc_live, rid, next_rc),
+            state_tag: ler_set(tbl.state_tag, rid, next_st), reconciled_epoch: ler_set(tbl.reconciled_epoch, rid, patch_epoch),
+        );
+        local act_h = (is_mig || (is_ver && !same_v)) && is_h;
+        local d_hrel = if is_h && (is_stale || (act_h && !diffable)) { 1 } else { 0 };
+        local d_hrec = if act_h && !diffable { 1 } else { 0 };
+        local rc_err = abs((next_rc - cur_rc) - (d_create - d_drop));
+        local h_err = abs((next_h - tbl.live_handles_total) - (d_hrec - d_hrel));
+        ReconcileResult(
+            ok: true, err: ler_ok(), tbl: next_tbl,
+            values_reused_o1: if is_stale || is_mig || is_ver { res.values_reused_o1 - 1 } else { res.values_reused_o1 },
+            values_early_cutoff: if is_ver && same_v { res.values_early_cutoff + 1 } else { res.values_early_cutoff },
+            values_migrated: if is_mig { res.values_migrated + 1 } else { res.values_migrated },
+            values_recomputed: if is_ver && !same_v { res.values_recomputed + 1 } else { res.values_recomputed },
+            values_dropped_perceus: res.values_dropped_perceus + d_drop,
+            incompatible_migrations: if sc < 0 { res.incompatible_migrations + 1 } else { res.incompatible_migrations },
+            retained_handles_patched: if act_h && diffable { res.retained_handles_patched + 1 } else { res.retained_handles_patched },
+            retained_handles_released: res.retained_handles_released + d_hrel,
+            retained_handles_recreated: res.retained_handles_recreated + d_hrec,
+            leaked_objects: res.leaked_objects + rc_err,
+            leaked_handles: res.leaked_handles + h_err,
+        )
+    }
+};
+
+local ler_step_root(
+    res: ReconcileResult, slot_dirty_epoch: [int], slot_tombstoned: [int],
+    slot_new_sig: [int], rid: int, patch_epoch: int, mig_add: int, mig_drop: int,
+) -> ReconcileResult = {
+    local tbl = res.tbl;
+    local ns = slot_dirty_epoch.len;
+    if !res.ok {
+        res
+    } else if rid < 0 || rid >= tbl.root_count || ler_get(tbl.rc_live, rid, -1) < 0 {
+        ler_reconcile_err(tbl, ler_err_bad_dims())
+    } else if ler_get(tbl.reconciled_epoch, rid, 0) == patch_epoch || ler_get(tbl.rc_live, rid, 0) == 0 {
+        res
+    } else {
+        local slot = ler_get(tbl.producer_slot, rid, -1);
+        if slot < 0 || slot >= ns {
+            ler_reconcile_err(tbl, ler_err_oob_slot())
+        } else {
+            local cur_rc = ler_get(tbl.rc_live, rid, 0);
+            local kind = ler_get(tbl.val_kind, rid, 0);
+            local tomb = ler_get(slot_tombstoned, slot, 0) != 0;
+            local dirty = ler_get(slot_dirty_epoch, slot, 0) == patch_epoch;
+            local sc = ler_get(tbl.schema_compat, rid, 0);
+            local clo_stale = kind == ler_kind_closure()
+                && ler_get(slot_new_sig, slot, -1) != ler_get(tbl.closure_sig_hash, rid, -2);
+            local is_stale = tomb || clo_stale || sc < 0;
+            local is_mig = !is_stale && sc > 0;
+            local is_ver = !is_stale && !is_mig && dirty;
+            local same_v = is_ver && ler_get(tbl.val_content_hash, rid, 0) == ler_get(tbl.next_content_hash, rid, 1);
+            ler_apply_root_update(
+                res, rid, patch_epoch, cur_rc, kind == ler_kind_retained_handle(),
+                is_stale, is_mig, is_ver, same_v, ler_get(tbl.handle_diffable, rid, 0) != 0,
+                sc, mig_add, mig_drop,
+            )
+        }
+    }
+};
+
+local ler_reconcile_init(tbl: LiveValueTable) -> ReconcileResult =
+    ReconcileResult(
+        ok: true, err: ler_ok(), tbl: tbl,
+        values_reused_o1: tbl.live_root_count, values_early_cutoff: 0, values_migrated: 0,
+        values_recomputed: 0, values_dropped_perceus: 0, incompatible_migrations: 0,
+        retained_handles_patched: 0, retained_handles_released: 0, retained_handles_recreated: 0,
+        leaked_objects: 0, leaked_handles: 0,
+    );
+
+ler_reconcile_cone(
+    tbl: LiveValueTable, slot_dirty_epoch: [int], slot_tombstoned: [int],
+    slot_sig_changed: [int], slot_new_sig: [int], dirty_root_ids: [int],
+    patch_epoch: int, mig_add: int, mig_drop: int,
+) -> ReconcileResult = {
+    local ns = slot_dirty_epoch.len;
+    if !ler_validate_value_table(tbl)
+        || slot_tombstoned.len != ns || slot_sig_changed.len != ns || slot_new_sig.len != ns
+        || patch_epoch <= 0 || mig_add < 0 || mig_drop < 0
+    {
+        ler_reconcile_err(tbl, ler_err_bad_dims())
+    } else {
+        loop idx {
+            while idx < dirty_root_ids.len;
+            initial cur = ler_reconcile_init(tbl);
+            cur' = ler_step_root(cur, slot_dirty_epoch, slot_tombstoned, slot_new_sig, ler_get(dirty_root_ids, idx, -1), patch_epoch, mig_add, mig_drop);
+        }.cur
+    }
+};
+
+ler_reconcile_full_sweep(
+    tbl: LiveValueTable, slot_dirty_epoch: [int], slot_tombstoned: [int],
+    slot_sig_changed: [int], slot_new_sig: [int], patch_epoch: int, mig_add: int, mig_drop: int,
+) -> ReconcileResult = {
+    local ns = slot_dirty_epoch.len;
+    if !ler_validate_value_table(tbl)
+        || slot_tombstoned.len != ns || slot_sig_changed.len != ns || slot_new_sig.len != ns
+        || patch_epoch <= 0 || mig_add < 0 || mig_drop < 0
+    {
+        ler_reconcile_err(tbl, ler_err_bad_dims())
+    } else {
+        loop rid {
+            while rid < tbl.root_count;
+            initial cur = ler_reconcile_init(tbl);
+            cur' = ler_step_root(cur, slot_dirty_epoch, slot_tombstoned, slot_new_sig, rid, patch_epoch, mig_add, mig_drop);
+        }.cur
+    }
+};
+
+ler_build_value_table_for_slots(n_roots: int, slot_alpha: [int], slot_sig: [int]) -> LiveValueTable = {
+    local nr = if n_roots < 1 { 1 } else { n_roots };
+    local n0 = slot_alpha.len;
+    local ns = if n0 < 1 { 1 } else { n0 };
+    local lp = loop i {
+        while i < nr;
+        initial k: [int] = [];
+        initial sl: [int] = [];
+        initial al: [int] = [];
+        initial vh: [int] = [];
+        initial nh: [int] = [];
+        initial cs: [int] = [];
+        initial sc: [int] = [];
+        initial hd: [int] = [];
+        initial rc: [int] = [];
+        initial st: [int] = [];
+        initial ep: [int] = [];
+        initial hc = 0;
+        local kind = (i mod 4) + 1;
+        local sid = i mod ns;
+        local h0 = (i + 1) * 31 + 7;
+        k' = k.push(kind);
+        sl' = sl.push(sid);
+        al' = al.push(ler_get(slot_alpha, sid, sid + 11));
+        vh' = vh.push(h0);
+        nh' = nh.push(if (i mod 2) == 0 { h0 } else { h0 + 999 });
+        cs' = cs.push(ler_get(slot_sig, sid, sid + 101));
+        sc' = sc.push(0);
+        hd' = hd.push(if (i mod 8) == 3 { 1 } else { 0 });
+        rc' = rc.push(1);
+        st' = st.push(ler_state_clean());
+        ep' = ep.push(0);
+        hc' = if kind == ler_kind_retained_handle() { hc + 1 } else { hc };
+    };
+    LiveValueTable(
+        root_count: nr, live_root_count: nr, live_objects_total: nr, live_handles_total: lp.hc,
+        val_kind: lp.k, producer_slot: lp.sl, producer_alpha: lp.al,
+        val_content_hash: lp.vh, next_content_hash: lp.nh, closure_sig_hash: lp.cs,
+        schema_compat: lp.sc, handle_diffable: lp.hd, rc_live: lp.rc, state_tag: lp.st, reconciled_epoch: lp.ep,
+    )
+};
+
+ler_build_value_table(n_roots: int, n_slots: int) -> LiveValueTable = {
+    local ns = if n_slots < 1 { 1 } else { n_slots };
+    local s_init = loop s {
+        while s < ns;
+        initial al: [int] = [];
+        initial sg: [int] = [];
+        local b = (s div 4) * 4;
+        local r = (s mod 4) + 1;
+        al' = al.push(b + r * 11);
+        sg' = sg.push(b + r * 101);
+    };
+    ler_build_value_table_for_slots(n_roots, s_init.al, s_init.sg)
+};
+
+ler_verify_table_conservation(tbl: LiveValueTable) -> bool =
+    if !ler_validate_value_table(tbl) {
+        false
+    } else {
+        local st = loop i {
+            while i < tbl.root_count;
+            initial ok = true;
+            initial roots = 0;
+            initial objs = 0;
+            initial hs = 0;
+            local rc = ler_get(tbl.rc_live, i, -1);
+            local k = ler_get(tbl.val_kind, i, 0);
+            ok' = ok && rc >= 0;
+            roots' = if rc > 0 { roots + 1 } else { roots };
+            objs' = objs + (if rc > 0 { rc } else { 0 });
+            hs' = if rc > 0 && k == ler_kind_retained_handle() { hs + 1 } else { hs };
+        };
+        st.ok && st.roots == tbl.live_root_count
+            && st.objs == tbl.live_objects_total
+            && st.hs == tbl.live_handles_total
+    };
+
+le_empty_schema() -> SchemaSpec = {
+    local e: [int] = [];
+    SchemaSpec(field_name_hash: e, field_type_tag: e, field_has_default: e)
+};
