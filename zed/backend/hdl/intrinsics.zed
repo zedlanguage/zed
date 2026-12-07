@@ -1,0 +1,198 @@
+// Pure-Zed standalone combinational RTL/HDL intrinsic lowering, LUT/latency
+// estimator, and Verilog generator (`zed/backend/hdl/intrinsics.zed`,
+// `PortCaps = []`, `design/05-04 §5b`).
+//
+// HDL profiles:
+//   0 = FPGA_LUT6 (hard DSP48 / LUT6, optional hard FPU)
+//   1 = ASIC_STDCELL (standard-cell datapath, wire-free perms)
+//   2 = NO_DSP_SOFTFP (minimal LUT-only soft-FP profile)
+
+struct HdlTiPlan {
+    valid: bool,
+    is_hardware: bool,
+    isochronous: bool,
+    latency_cycles: int,
+    est_luts: int,
+    rtl_kind: Utf8String,
+}
+
+// Lowering plan for `(profile, has_hard_fpu, id, in_cryptosafe)`.
+// Key hardware invariants:
+// - `bswap` (5) and `bitreverse` (6) are pure wire permutations (`0` LUTs, `0` cycles).
+// - `popcount` (0) is a parallel Wallace/adder tree (`1` cycle, isochronous).
+// - `clz` (1) / `ctz` (2) are parallel priority encoders (`1` cycle, isochronous).
+// - `crypto.aes_*` / `sha256` / `clmul` / `crc32c` lower to fixed-latency combinational
+//   XOR/S-box datapaths (strictly isochronous under `@cryptosafe`).
+// - `math.sqrt` (7) is NEVER native under `@cryptosafe` (variable/non-CT FP) and falls
+//   back to fixed-point/CORDIC when `!has_hard_fpu`.
+hdl_ti_plan(
+    profile: int,
+    has_hard_fpu: bool,
+    id: int,
+    in_cryptosafe: bool,
+) -> HdlTiPlan =
+    if profile < 0 || profile > 2 || id < 0 || id >= 26 {
+        HdlTiPlan(
+            valid: false, is_hardware: false, isochronous: false,
+            latency_cycles: -1, est_luts: -1, rtl_kind: "",
+        )
+    } else if id == 0 {
+        HdlTiPlan(
+            valid: true, is_hardware: true, isochronous: true,
+            latency_cycles: 1, est_luts: 42, rtl_kind: "wallace_popcount64",
+        )
+    } else if id == 1 {
+        HdlTiPlan(
+            valid: true, is_hardware: true, isochronous: true,
+            latency_cycles: 1, est_luts: 48, rtl_kind: "priority_enc_clz64",
+        )
+    } else if id == 2 {
+        HdlTiPlan(
+            valid: true, is_hardware: true, isochronous: true,
+            latency_cycles: 1, est_luts: 48, rtl_kind: "priority_enc_ctz64",
+        )
+    } else if id == 3 || id == 4 {
+        HdlTiPlan(
+            valid: true, is_hardware: true, isochronous: true,
+            latency_cycles: 1, est_luts: 64, rtl_kind: "barrel_rotator64",
+        )
+    } else if id == 5 {
+        HdlTiPlan(
+            valid: true, is_hardware: true, isochronous: true,
+            latency_cycles: 0, est_luts: 0, rtl_kind: "wire_perm_bswap64",
+        )
+    } else if id == 6 {
+        HdlTiPlan(
+            valid: true, is_hardware: true, isochronous: true,
+            latency_cycles: 0, est_luts: 0, rtl_kind: "wire_perm_bitrev64",
+        )
+    } else if id >= 7 && id <= 16 {
+        local fpu_ok = has_hard_fpu && profile != 2;
+        if in_cryptosafe || !fpu_ok {
+            HdlTiPlan(
+                valid: true, is_hardware: false, isochronous: true,
+                latency_cycles: 16, est_luts: 180, rtl_kind: "soft_cordic_fp64",
+            )
+        } else if id == 7 {
+            HdlTiPlan(
+                valid: true, is_hardware: true, isochronous: false,
+                latency_cycles: 28, est_luts: 320, rtl_kind: "ieee_fpu_sqrt64",
+            )
+        } else if id == 8 {
+            HdlTiPlan(
+                valid: true, is_hardware: true, isochronous: true,
+                latency_cycles: 5, est_luts: 210, rtl_kind: "dsp_fma64",
+            )
+        } else {
+            HdlTiPlan(
+                valid: true, is_hardware: true, isochronous: true,
+                latency_cycles: 1, est_luts: 32, rtl_kind: "ieee_fpu_unary64",
+            )
+        }
+    } else if id == 17 {
+        HdlTiPlan(
+            valid: true, is_hardware: true, isochronous: true,
+            latency_cycles: 1, est_luts: 96, rtl_kind: "xor_matrix_crc32c",
+        )
+    } else if id == 18 || id == 19 {
+        HdlTiPlan(
+            valid: true, is_hardware: true, isochronous: true,
+            latency_cycles: 1, est_luts: 256, rtl_kind: "aes_sbox_mixcol_round",
+        )
+    } else if id == 20 {
+        HdlTiPlan(
+            valid: true, is_hardware: true, isochronous: true,
+            latency_cycles: 1, est_luts: 310, rtl_kind: "sha256_sigma_round",
+        )
+    } else if id == 21 {
+        HdlTiPlan(
+            valid: true, is_hardware: true, isochronous: true,
+            latency_cycles: 1, est_luts: 128, rtl_kind: "gf2_xor_tree_clmul64",
+        )
+    } else if id == 24 {
+        HdlTiPlan(
+            valid: true, is_hardware: true, isochronous: true,
+            latency_cycles: 1, est_luts: 128, rtl_kind: "mux16_swizzle_u8x16",
+        )
+    } else if id == 25 {
+        HdlTiPlan(
+            valid: true, is_hardware: true, isochronous: true,
+            latency_cycles: 2, est_luts: 160, rtl_kind: "dsp_dot_i8_tree",
+        )
+    } else {
+        HdlTiPlan(
+            valid: true, is_hardware: false, isochronous: true,
+            latency_cycles: 4, est_luts: 96, rtl_kind: "streaming_byte_scan",
+        )
+    };
+
+// Emits real synthesizable combinational Verilog for bitwise/GF(2) intrinsics and
+// explicit typed blackbox module instantiations for FPU/DSP/crypto/CORDIC units
+// (zero constant-zero stubs and zero silent identity `assign y = x` fallbacks).
+hdl_emit_ti_verilog(profile: int, has_hard_fpu: bool, id: int, in_cryptosafe: bool) -> Utf8String = {
+    local p = hdl_ti_plan(profile, has_hard_fpu, id, in_cryptosafe);
+    if !p.valid {
+        ""
+    } else if id == 0 {
+        "module zed_ti_popcnt64(input [63:0] x, output reg [6:0] y); integer k; "
+            ++ "always @* begin y = 7'd0; for (k = 0; k < 64; k = k + 1) "
+            ++ "y = y + {6'd0, x[k]}; end endmodule"
+    } else if id == 1 {
+        "module zed_ti_clz64(input [63:0] x, output reg [6:0] y); integer k; "
+            ++ "always @* begin y = 7'd64; for (k = 0; k < 64; k = k + 1) "
+            ++ "if (x[k]) y = 7'd63 - k[6:0]; end endmodule"
+    } else if id == 2 {
+        "module zed_ti_ctz64(input [63:0] x, output reg [6:0] y); integer k; "
+            ++ "always @* begin y = 7'd64; for (k = 63; k >= 0; k = k - 1) "
+            ++ "if (x[k]) y = k[6:0]; end endmodule"
+    } else if id == 3 {
+        "module zed_ti_rotl64(input [63:0] x, input [5:0] sh, output [63:0] y); "
+            ++ "assign y = (sh == 6'd0) ? x : ((x << sh) | (x >> (7'd64 - {1'b0, sh}))); "
+            ++ "endmodule"
+    } else if id == 4 {
+        "module zed_ti_rotr64(input [63:0] x, input [5:0] sh, output [63:0] y); "
+            ++ "assign y = (sh == 6'd0) ? x : ((x >> sh) | (x << (7'd64 - {1'b0, sh}))); "
+            ++ "endmodule"
+    } else if id == 5 {
+        "module zed_ti_bswap64(input [63:0] x, output [63:0] y); "
+            ++ "assign y = {x[7:0],x[15:8],x[23:16],x[31:24],"
+            ++ "x[39:32],x[47:40],x[55:48],x[63:56]}; endmodule"
+    } else if id == 6 {
+        "module zed_ti_bitrev64(input [63:0] x, output [63:0] y); "
+            ++ "genvar i; generate for(i=0;i<64;i=i+1) assign y[i]=x[63-i]; "
+            ++ "endgenerate endmodule"
+    } else if id == 21 {
+        "module zed_ti_clmul64(input [63:0] a, input [63:0] b, output reg [63:0] y); "
+            ++ "integer k; always @* begin y = 64'd0; for (k = 0; k < 64; k = k + 1) "
+            ++ "if (b[k]) y = y ^ (a << k); end endmodule"
+    } else {
+        "module zed_ti_wrap(input [63:0] a, input [63:0] b, output [63:0] y); "
+            ++ "zed_ti_bb_" ++ p.rtl_kind ++ " u0(.a(a), .b(b), .y(y)); endmodule"
+    }
+};
+
+hdl_intrinsics_self_check() -> int = {
+    local bsw = hdl_ti_plan(0, true, 5, true);
+    local rev = hdl_ti_plan(1, true, 6, true);
+    local pop = hdl_ti_plan(0, true, 0, true);
+    local sq_cs = hdl_ti_plan(0, true, 7, true);
+    local sq_hw = hdl_ti_plan(0, true, 7, false);
+    local fma_soft = hdl_ti_plan(2, true, 8, false);
+    local clm = hdl_ti_plan(0, false, 21, true);
+    local bad = hdl_ti_plan(7, true, 0, false);
+    local v_pop = hdl_emit_ti_verilog(0, true, 0, true);
+    local v_bsw = hdl_emit_ti_verilog(0, true, 5, true);
+    local v_clm = hdl_emit_ti_verilog(0, false, 21, true);
+    local v_aes = hdl_emit_ti_verilog(0, true, 18, true);
+    local v_bad = hdl_emit_ti_verilog(0, true, 99, false);
+    local ok = bsw.valid && bsw.is_hardware && bsw.est_luts == 0 && bsw.latency_cycles == 0
+        && rev.valid && rev.is_hardware && rev.est_luts == 0 && rev.latency_cycles == 0
+        && pop.valid && pop.is_hardware && pop.isochronous && pop.latency_cycles == 1
+        && sq_cs.valid && !sq_cs.is_hardware && sq_cs.isochronous
+        && sq_hw.valid && sq_hw.is_hardware && !sq_hw.isochronous
+        && fma_soft.valid && !fma_soft.is_hardware
+        && clm.valid && clm.is_hardware && clm.isochronous
+        && !bad.valid
+        && v_pop != "" && v_bsw != "" && v_clm != "" && v_aes != "" && v_bad == "";
+    if ok { 1 } else { 0 }
+};

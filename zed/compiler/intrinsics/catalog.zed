@@ -1,0 +1,367 @@
+// Canonical `@intrinsic` registry, 25-bit ISA capability masks, 5-arch x 26-id
+// wildcard-free lowering table, `@cryptosafe` DOIT/DIT/`Zkt` gating, and `O(1)`
+// tier selection (`zed/compiler/intrinsics/catalog.zed`, `design/05-04 §5b.1–§5b.4`).
+// Mirrors `crates/zed-zir/src/{intrinsics.rs, intrinsics_tiers.rs}` and
+// `crates/zed-codegen/src/intrinsics.rs` bit-for-bit (`PortCaps = []`).
+
+import libzed.core.ds as lds;
+
+// --- Perceus-Unique Array & Sentinel Helpers ---
+
+ti_gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+ti_si(xs: [int], idx: int, val: int) -> [int] =
+    if idx >= 0 && idx < xs.len {
+        xs.set(idx, val) else #outOfBounds -> lds.fill_ints(0, 0)
+    } else {
+        xs
+    };
+
+ti_fill(n: int, v: int) -> [int] = lds.fill_ints(n, v);
+
+// --- 25-Bit Target-Independent ISA Feature Capability Masks (`zed-zir::cpu_feat`) ---
+
+ti_feat_sse2() -> int = 1;
+ti_feat_sse41() -> int = 2;
+ti_feat_sse42() -> int = 4;
+ti_feat_popcnt() -> int = 8;
+ti_feat_lzcnt() -> int = 16;
+ti_feat_bmi1() -> int = 32;
+ti_feat_bmi2() -> int = 64;
+ti_feat_avx() -> int = 128;
+ti_feat_avx2() -> int = 256;
+ti_feat_fma() -> int = 512;
+ti_feat_avx512f() -> int = 1024;
+ti_feat_aes() -> int = 2048;
+ti_feat_sha() -> int = 4096;
+ti_feat_pclmulqdq() -> int = 8192;
+ti_feat_neon() -> int = 16384;
+ti_feat_arm_crc32() -> int = 32768;
+ti_feat_arm_aes() -> int = 65536;
+ti_feat_arm_sha2() -> int = 131072;
+ti_feat_arm_pmull() -> int = 262144;
+ti_feat_arm_dotprod() -> int = 524288;
+ti_feat_wasm_simd128() -> int = 1048576;
+ti_feat_rv_fpu() -> int = 2097152;
+ti_feat_rv_zbb() -> int = 4194304;
+ti_feat_rv_zkt() -> int = 8388608;
+ti_feat_dit_doit() -> int = 16777216;
+
+// Composite CPU microarchitecture tier capability bitmasks.
+ti_mask_x86_v3() -> int = 1023;
+ti_mask_x86_crypto() -> int = 15359;
+ti_mask_x86_v4() -> int = 16383;
+ti_mask_aarch64_crypto() -> int = 1032192;
+ti_mask_arm_vfpv4_neon() -> int = 16896;
+ti_mask_rv64gc_zbb_zkt() -> int = 31457280;
+
+// --- Target Architectures (`0..=4`), Value Types (`0..=3`), Categories (`0..=3`) ---
+
+ti_arch_x86_64() -> int = 0;
+ti_arch_aarch64() -> int = 1;
+ti_arch_arm_softfp() -> int = 2;
+ti_arch_wasm32() -> int = 3;
+ti_arch_riscv64() -> int = 4;
+
+ti_ty_int() -> int = 0;
+ti_ty_f64() -> int = 1;
+ti_ty_bool() -> int = 2;
+ti_ty_bytes() -> int = 3;
+
+ti_cat_bitwise() -> int = 0;
+ti_cat_exact_fp() -> int = 1;
+ti_cat_crypto() -> int = 2;
+ti_cat_bytes_simd() -> int = 3;
+
+// --- 26 Canonical `IntrinsicId` Wire Discriminants (`0..=25`) ---
+
+ti_id_count() -> int = 26;
+ti_id_bit_popcount() -> int = 0;
+ti_id_bit_clz() -> int = 1;
+ti_id_bit_ctz() -> int = 2;
+ti_id_bit_rotl() -> int = 3;
+ti_id_bit_rotr() -> int = 4;
+ti_id_bit_bswap() -> int = 5;
+ti_id_bit_bitreverse() -> int = 6;
+ti_id_math_sqrt() -> int = 7;
+ti_id_math_fma() -> int = 8;
+ti_id_math_abs() -> int = 9;
+ti_id_math_floor() -> int = 10;
+ti_id_math_ceil() -> int = 11;
+ti_id_math_trunc() -> int = 12;
+ti_id_math_round_even() -> int = 13;
+ti_id_math_copysign() -> int = 14;
+ti_id_math_min_ieee() -> int = 15;
+ti_id_math_max_ieee() -> int = 16;
+ti_id_crypto_crc32c() -> int = 17;
+ti_id_crypto_aes_enc() -> int = 18;
+ti_id_crypto_aes_dec() -> int = 19;
+ti_id_crypto_sha256() -> int = 20;
+ti_id_crypto_clmul() -> int = 21;
+ti_id_bytes_memchr() -> int = 22;
+ti_id_bytes_utf8_val() -> int = 23;
+ti_id_simd_swizzle() -> int = 24;
+ti_id_simd_dot_i8() -> int = 25;
+
+// --- Canonical Signature, Category & Constant-Time Safety Metadata ---
+
+struct TiSig {
+    valid: bool,
+    category: int,
+    arity: int,
+    p0: int,
+    p1: int,
+    p2: int,
+    ret: int,
+    const_time_safe: bool,
+    dit_required: bool,
+}
+
+ti_sig_for_id(id: int) -> TiSig =
+    if id == 0 || id == 1 || id == 2 || id == 5 || id == 6 {
+        TiSig(valid: true, category: 0, arity: 1, p0: 0, p1: -1, p2: -1, ret: 0,
+            const_time_safe: true, dit_required: true)
+    } else if id == 3 || id == 4 {
+        TiSig(valid: true, category: 0, arity: 2, p0: 0, p1: 0, p2: -1, ret: 0,
+            const_time_safe: true, dit_required: true)
+    } else if id == 7 || id == 9 || id == 10 || id == 11 || id == 12 || id == 13 {
+        TiSig(valid: true, category: 1, arity: 1, p0: 1, p1: -1, p2: -1, ret: 1,
+            const_time_safe: false, dit_required: true)
+    } else if id == 8 {
+        TiSig(valid: true, category: 1, arity: 3, p0: 1, p1: 1, p2: 1, ret: 1,
+            const_time_safe: false, dit_required: true)
+    } else if id == 14 || id == 15 || id == 16 {
+        TiSig(valid: true, category: 1, arity: 2, p0: 1, p1: 1, p2: -1, ret: 1,
+            const_time_safe: false, dit_required: true)
+    } else if id == 17 || id == 21 {
+        TiSig(valid: true, category: 2, arity: 2, p0: 0, p1: 0, p2: -1, ret: 0,
+            const_time_safe: true, dit_required: true)
+    } else if id == 18 || id == 19 || id == 20 {
+        TiSig(valid: true, category: 2, arity: 2, p0: 3, p1: 3, p2: -1, ret: 3,
+            const_time_safe: true, dit_required: true)
+    } else if id == 22 {
+        TiSig(valid: true, category: 3, arity: 2, p0: 3, p1: 0, p2: -1, ret: 0,
+            const_time_safe: false, dit_required: false)
+    } else if id == 23 {
+        TiSig(valid: true, category: 3, arity: 1, p0: 3, p1: -1, p2: -1, ret: 2,
+            const_time_safe: false, dit_required: false)
+    } else if id == 24 {
+        TiSig(valid: true, category: 3, arity: 2, p0: 3, p1: 3, p2: -1, ret: 3,
+            const_time_safe: true, dit_required: true)
+    } else if id == 25 {
+        TiSig(valid: true, category: 3, arity: 2, p0: 3, p1: 3, p2: -1, ret: 0,
+            const_time_safe: true, dit_required: true)
+    } else {
+        TiSig(valid: false, category: -1, arity: 0, p0: -1, p1: -1, p2: -1, ret: -1,
+            const_time_safe: false, dit_required: true)
+    };
+
+// --- Exhaustive 5-Arch x 26-Id Required Feature Bitmask (`-1` = Fallback Only) ---
+
+local ti_req_x86_64(id: int) -> int =
+    if id == 0 { ti_feat_popcnt() }
+    else if id == 1 { ti_feat_lzcnt() }
+    else if id == 2 { ti_feat_bmi1() }
+    else if id == 3 || id == 4 || id == 5 || id == 6 { 0 }
+    else if id == 7 || id == 9 || id == 14 || id == 15 || id == 16 { ti_feat_sse2() }
+    else if id == 8 { ti_feat_fma() }
+    else if id == 10 || id == 11 || id == 12 || id == 13 || id == 24 { ti_feat_sse41() }
+    else if id == 17 { ti_feat_sse42() }
+    else if id == 18 || id == 19 { ti_feat_aes() }
+    else if id == 20 { ti_feat_sha() }
+    else if id == 21 { ti_feat_pclmulqdq() }
+    else if id == 22 || id == 23 || id == 25 { ti_feat_avx2() }
+    else { -1 };
+
+local ti_req_aarch64(id: int) -> int =
+    if (id >= 0 && id <= 16) || id == 22 || id == 23 || id == 24 { ti_feat_neon() }
+    else if id == 17 { ti_feat_arm_crc32() }
+    else if id == 18 || id == 19 { ti_feat_arm_aes() }
+    else if id == 20 { ti_feat_arm_sha2() }
+    else if id == 21 { ti_feat_arm_pmull() }
+    else if id == 25 { ti_feat_arm_dotprod() }
+    else { -1 };
+
+local ti_req_arm_softfp(id: int) -> int =
+    if id >= 1 && id <= 6 { 0 }
+    else if id == 0 || (id >= 7 && id <= 16) || (id >= 22 && id <= 25) { ti_mask_arm_vfpv4_neon() }
+    else { -1 };
+
+local ti_req_wasm32(id: int) -> int =
+    if (id >= 0 && id <= 4) || id == 7 || (id >= 9 && id <= 16) { 0 }
+    else if id >= 22 && id <= 25 { ti_feat_wasm_simd128() }
+    else { -1 };
+
+local ti_req_riscv64(id: int) -> int =
+    if id >= 0 && id <= 6 { ti_feat_rv_zbb() }
+    else if id == 7 || id == 8 || id == 9 || id == 14 || id == 15 || id == 16 { ti_feat_rv_fpu() }
+    else { -1 };
+
+// Exhaustive required feature mask per `(arch, id)` (`-1` means pure-Zed fallback only).
+ti_required_feature_mask(arch: int, id: int) -> int =
+    if id < 0 || id >= 26 { -1 }
+    else if arch == 0 { ti_req_x86_64(id) }
+    else if arch == 1 { ti_req_aarch64(id) }
+    else if arch == 2 { ti_req_arm_softfp(id) }
+    else if arch == 3 { ti_req_wasm32(id) }
+    else if arch == 4 { ti_req_riscv64(id) }
+    else { -1 };
+
+// --- CPU Tier Model & `O(1)` Tier Selection ---
+
+struct TiCpuTier {
+    valid: bool,
+    arch: int,
+    tier_kind: int,
+    req_mask: int,
+    vector_width_bits: int,
+    ct_dit_active: bool,
+}
+
+ti_tier_baseline(arch: int) -> TiCpuTier =
+    if arch == 0 {
+        TiCpuTier(valid: true, arch: 0, tier_kind: 0, req_mask: ti_feat_sse2(),
+            vector_width_bits: 128, ct_dit_active: true)
+    } else if arch == 1 {
+        TiCpuTier(valid: true, arch: 1, tier_kind: 0, req_mask: ti_feat_neon(),
+            vector_width_bits: 128, ct_dit_active: true)
+    } else if arch == 2 {
+        TiCpuTier(valid: true, arch: 2, tier_kind: 0, req_mask: 0,
+            vector_width_bits: 64, ct_dit_active: true)
+    } else if arch == 3 {
+        TiCpuTier(valid: true, arch: 3, tier_kind: 0, req_mask: 0,
+            vector_width_bits: 64, ct_dit_active: true)
+    } else if arch == 4 {
+        TiCpuTier(valid: true, arch: 4, tier_kind: 0, req_mask: 0,
+            vector_width_bits: 64, ct_dit_active: true)
+    } else {
+        TiCpuTier(valid: false, arch: -1, tier_kind: -1, req_mask: 0,
+            vector_width_bits: 64, ct_dit_active: false)
+    };
+
+// Tier slugs: `0=baseline, 1=v3, 2=crypto, 3=v4, 4=vfpv4-neon, 5=simd128, 6=rv64gc_zbb_zkt`.
+ti_tier_named(arch: int, slug: int) -> TiCpuTier =
+    if slug == 0 { ti_tier_baseline(arch) }
+    else if arch == 0 && slug == 1 {
+        TiCpuTier(valid: true, arch: 0, tier_kind: 1, req_mask: ti_mask_x86_v3(),
+            vector_width_bits: 256, ct_dit_active: true)
+    } else if arch == 0 && slug == 2 {
+        TiCpuTier(valid: true, arch: 0, tier_kind: 2, req_mask: ti_mask_x86_crypto(),
+            vector_width_bits: 256, ct_dit_active: true)
+    } else if arch == 0 && slug == 3 {
+        TiCpuTier(valid: true, arch: 0, tier_kind: 3, req_mask: ti_mask_x86_v4(),
+            vector_width_bits: 512, ct_dit_active: true)
+    } else if arch == 1 && slug == 2 {
+        TiCpuTier(valid: true, arch: 1, tier_kind: 2, req_mask: ti_mask_aarch64_crypto(),
+            vector_width_bits: 128, ct_dit_active: true)
+    } else if arch == 2 && slug == 4 {
+        TiCpuTier(valid: true, arch: 2, tier_kind: 4, req_mask: ti_mask_arm_vfpv4_neon(),
+            vector_width_bits: 128, ct_dit_active: true)
+    } else if arch == 3 && slug == 5 {
+        TiCpuTier(valid: true, arch: 3, tier_kind: 5, req_mask: ti_feat_wasm_simd128(),
+            vector_width_bits: 128, ct_dit_active: true)
+    } else if arch == 4 && slug == 6 {
+        TiCpuTier(valid: true, arch: 4, tier_kind: 6, req_mask: ti_mask_rv64gc_zbb_zkt(),
+            vector_width_bits: 64, ct_dit_active: true)
+    } else {
+        TiCpuTier(valid: false, arch: arch, tier_kind: slug, req_mask: 0,
+            vector_width_bits: 64, ct_dit_active: false)
+    };
+
+ti_tier_from_host_mask(arch: int, host_mask: int) -> TiCpuTier = {
+    local base = ti_tier_baseline(arch);
+    if !base.valid || host_mask < 0 {
+        TiCpuTier(valid: false, arch: arch, tier_kind: 99, req_mask: 0,
+            vector_width_bits: 64, ct_dit_active: false)
+    } else {
+        local width = if arch == 0 {
+            if bitAnd(host_mask, ti_feat_avx512f()) != 0 { 512 }
+            else if bitAnd(host_mask, ti_feat_avx2()) != 0 { 256 }
+            else { 128 }
+        } else if arch == 1 || arch == 3 {
+            128
+        } else if arch == 2 {
+            if bitAnd(host_mask, ti_mask_arm_vfpv4_neon()) != 0 { 128 } else { 64 }
+        } else {
+            64
+        };
+        TiCpuTier(
+            valid: true, arch: arch, tier_kind: 99,
+            req_mask: bitOr(host_mask, base.req_mask),
+            vector_width_bits: width,
+            ct_dit_active: bitAnd(host_mask, ti_feat_dit_doit()) != 0,
+        )
+    }
+};
+
+// Strictly `O(1)` zero-allocation highest-matching tier selector (`<= 4` tiers, `0 B` alloc).
+ti_select_tier_0b(host_mask: int, r0: int, r1: int, r2: int, r3: int, count: int) -> int =
+    if count >= 4 && bitAnd(host_mask, r3) == r3 { 3 }
+    else if count >= 3 && bitAnd(host_mask, r2) == r2 { 2 }
+    else if count >= 2 && bitAnd(host_mask, r1) == r1 { 1 }
+    else if count >= 1 && bitAnd(host_mask, r0) == r0 { 0 }
+    else { 0 };
+
+ti_select_tier_arr(host_mask: int, reqs: [int]) -> int = {
+    local n = reqs.len;
+    if n <= 4 {
+        ti_select_tier_0b(
+            host_mask,
+            ti_gi(reqs, 0, 0), ti_gi(reqs, 1, 0),
+            ti_gi(reqs, 2, 0), ti_gi(reqs, 3, 0), n,
+        )
+    } else {
+        loop i {
+            while i < n;
+            initial best = 0;
+            local req = ti_gi(reqs, i, 0);
+            best' = if bitAnd(host_mask, req) == req { i } else { best };
+        }.best
+    }
+};
+
+// --- Exhaustive `TargetIntrinsicLowering` Decision With `@cryptosafe` `DIT_DOIT` Check ---
+
+struct TiLowering {
+    is_native: bool,
+    req_mask: int,
+    const_time_safe: bool,
+    dit_required: bool,
+    op_id: int,
+}
+
+ti_tier_supports(arch: int, tier_mask: int, id: int) -> bool = {
+    local req = ti_required_feature_mask(arch, id);
+    req >= 0 && bitAnd(tier_mask, req) == req
+};
+
+// Matches `crates/zed-codegen/src/intrinsics.rs::effective_intrinsic_lowering` bit-for-bit!
+ti_effective_lowering(
+    arch: int,
+    tier_mask: int,
+    ct_dit_active: bool,
+    id: int,
+    in_cryptosafe: bool,
+) -> TiLowering = {
+    local req = ti_required_feature_mask(arch, id);
+    local sig = ti_sig_for_id(id);
+    if !sig.valid || req < 0 || bitAnd(tier_mask, req) != req {
+        TiLowering(is_native: false, req_mask: req, const_time_safe: false,
+            dit_required: true, op_id: -1)
+    } else if in_cryptosafe && (!sig.const_time_safe || (sig.dit_required && !ct_dit_active)) {
+        TiLowering(is_native: false, req_mask: req, const_time_safe: sig.const_time_safe,
+            dit_required: sig.dit_required, op_id: -1)
+    } else {
+        TiLowering(is_native: true, req_mask: req, const_time_safe: sig.const_time_safe,
+            dit_required: sig.dit_required, op_id: id)
+    }
+};
+
+// Mirrors `crates/zed-stage/src/intrinsics_stage.rs::tier_lowers_intrinsic_natively`.
+// Scalar bitwise & exact FP intrinsics (`0..=16`) lower directly inline in codegen.
+ti_tier_lowers_natively(tier: TiCpuTier, id: int, in_cryptosafe: bool) -> bool =
+    if !tier.valid || id < 0 || id > 16 {
+        false
+    } else {
+        ti_effective_lowering(tier.arch, tier.req_mask, tier.ct_dit_active, id, in_cryptosafe).is_native
+    };
