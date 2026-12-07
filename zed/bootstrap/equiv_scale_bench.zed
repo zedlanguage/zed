@@ -1,0 +1,496 @@
+// Self-hosted Rust-zedc vs self-compiled zedc equivalence & 1-to-16 core
+// compilation-time scaling baseline (`zed/bootstrap/equiv_scale_bench.zed`).
+
+local esb_g(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
+local esb_gb(s: Bytes, i: int) -> int = s[i] else #outOfBounds -> 0;
+local esb_si(a: [int], i: int, v: int) -> [int] = a.set(i, v) else #outOfBounds -> a;
+local esb_sp(a: [CoreScalePoint], i: int, v: CoreScalePoint) -> [CoreScalePoint] =
+    a.set(i, v) else #outOfBounds -> a;
+
+// Overflow-free 30-bit-chunked mixer: every intermediate stays strictly < 2^62 (zero BigInt).
+local esb_mix31(a: int, b: int) -> int = {
+    local x0 = bitAnd(bitXor(a, b), 1073741823);
+    local x1 = bitAnd(shr(bitXor(a, b), 30), 1073741823);
+    local m0 = bitAnd(x0 * 2654435761, 2147483647);
+    local m1 = bitAnd(bitXor(m0, x1) * 2246822519, 2147483647);
+    bitAnd(bitXor(m1, shr(m1, 15)) * 1073741789, 2147483647)
+};
+
+// --- 1. Full 256-Bit Rust-zedc vs Self-Compiled zedc Unit & Batch Equivalence ---
+
+// Domain: 0=compiler(25), 1=libzed(14), 2=corpus(31). Digests carry all 256 bits as 4x64-bit limbs.
+struct EquivUnitRecord {
+    unit_id: int, domain: int, rust_ok: bool, self_ok: bool,
+    rust_bytes: int, self_bytes: int,
+    rust_d0: int, rust_d1: int, rust_d2: int, rust_d3: int,
+    self_d0: int, self_d1: int, self_d2: int, self_d3: int,
+    rust_exit_val: int, self_exit_val: int,
+}
+
+struct EquivBatchSummary {
+    ok: bool, error_code: int, total_units: int,
+    compiler_units: int, libzed_units: int, corpus_units: int,
+    matched_units: int, diverged_units: int,
+    has_divergence: bool, first_divergence_id: int,
+    agg_d0: int, agg_d1: int, agg_d2: int, agg_d3: int,
+}
+
+local esb_empty_unit() -> EquivUnitRecord = EquivUnitRecord(
+    unit_id: -1, domain: -1, rust_ok: false, self_ok: false, rust_bytes: 0, self_bytes: 0,
+    rust_d0: 0, rust_d1: 0, rust_d2: 0, rust_d3: 0,
+    self_d0: 0, self_d1: 0, self_d2: 0, self_d3: 0,
+    rust_exit_val: 0, self_exit_val: 0,
+);
+
+local esb_fail_summary(ec: int, tot: int) -> EquivBatchSummary = EquivBatchSummary(
+    ok: false, error_code: ec, total_units: tot,
+    compiler_units: 0, libzed_units: 0, corpus_units: 0,
+    matched_units: 0, diverged_units: 0, has_divergence: false, first_divergence_id: -1,
+    agg_d0: 0, agg_d1: 0, agg_d2: 0, agg_d3: 0,
+);
+
+// Unpacks 16-int stride records `[uid, dom, r_ok, s_ok, r_bytes, s_bytes, r0..3, s0..3, r_val, s_val]`.
+// Fails closed `(empty, false)` on empty input, misaligned length, or bool flags outside `{0, 1}`.
+esb_unpack_records(flat: [int]) -> ([EquivUnitRecord], bool) =
+    if flat.len == 0 || (flat.len mod 16) != 0 {
+        ([], false)
+    } else {
+        local cnt = flat.len div 16;
+        local sim = loop i {
+            while i < cnt;
+            initial acc: [EquivUnitRecord] = [];
+            initial ok = true;
+            local b = i * 16;
+            local rok = esb_g(flat, b + 2);
+            local sok = esb_g(flat, b + 3);
+            local flags_ok = (rok == 0 || rok == 1) && (sok == 0 || sok == 1);
+            ok' = ok && flags_ok;
+            acc' = acc.push(EquivUnitRecord(
+                unit_id: esb_g(flat, b), domain: esb_g(flat, b + 1),
+                rust_ok: rok == 1, self_ok: sok == 1,
+                rust_bytes: esb_g(flat, b + 4), self_bytes: esb_g(flat, b + 5),
+                rust_d0: esb_g(flat, b + 6), rust_d1: esb_g(flat, b + 7),
+                rust_d2: esb_g(flat, b + 8), rust_d3: esb_g(flat, b + 9),
+                self_d0: esb_g(flat, b + 10), self_d1: esb_g(flat, b + 11),
+                self_d2: esb_g(flat, b + 12), self_d3: esb_g(flat, b + 13),
+                rust_exit_val: esb_g(flat, b + 14), self_exit_val: esb_g(flat, b + 15),
+            ));
+        };
+        if sim.ok { (sim.acc, true) } else { ([], false) }
+    };
+
+// Fail-closed per-unit equivalence verifier (all 256 digest bits):
+// 0=OK, 1=invalid id/domain, 2=compile/eval failure, 3=size invalid/mismatch,
+// 4=256-bit digest mismatch, 5=semantic/exit value mismatch.
+esb_verify_unit_equiv(rec: EquivUnitRecord) -> int =
+    if rec.unit_id < 0 || rec.domain < 0 || rec.domain > 2 { 1 }
+    else if !rec.rust_ok || !rec.self_ok { 2 }
+    else if rec.rust_bytes <= 0 || rec.self_bytes <= 0 || rec.rust_bytes != rec.self_bytes { 3 }
+    else if rec.rust_d0 != rec.self_d0 || rec.rust_d1 != rec.self_d1
+        || rec.rust_d2 != rec.self_d2 || rec.rust_d3 != rec.self_d3 { 4 }
+    else if rec.rust_exit_val != rec.self_exit_val { 5 }
+    else { 0 };
+
+// Fail-closed batch verifier: 0=OK, 1..5=first unit failure, 6=duplicate unit_id,
+// 7=domain count/empty batch mismatch, 8=invalid packed buffer.
+// `error_code` always matches the first failing record reported by `first_divergence_id`.
+esb_verify_equiv_batch(
+    recs: [EquivUnitRecord],
+    expect_compiler: int,
+    expect_libzed: int,
+    expect_corpus: int,
+) -> EquivBatchSummary =
+    if expect_compiler < 0 || expect_libzed < 0 || expect_corpus < 0 || recs.len == 0 {
+        esb_fail_summary(7, recs.len)
+    } else {
+        local sim = loop i {
+            while i < recs.len;
+            initial seen: int ->? bool = Map();
+            initial c_cnt = 0;
+            initial l_cnt = 0;
+            initial k_cnt = 0;
+            initial matched = 0;
+            initial diverged = 0;
+            initial has_div = false;
+            initial first_div = -1;
+            initial first_ec = 0;
+            initial a0 = 0;
+            initial a1 = 0;
+            initial a2 = 0;
+            initial a3 = 0;
+            local r = recs[i] else #outOfBounds -> esb_empty_unit();
+            local is_dup = if r.unit_id >= 0 {
+                match seen.get(r.unit_id) { #notFound -> false, _ -> true }
+            } else { false };
+            local u_ec = esb_verify_unit_equiv(r);
+            local bad = is_dup || u_ec != 0;
+            local step_ec = if is_dup { 6 } else { u_ec };
+            local salt = r.unit_id * 31 + r.domain * 7 + r.rust_bytes + r.rust_exit_val * 13;
+            seen' = if r.unit_id >= 0 { seen.set(r.unit_id, true) } else { seen };
+            c_cnt' = c_cnt + (if r.domain == 0 { 1 } else { 0 });
+            l_cnt' = l_cnt + (if r.domain == 1 { 1 } else { 0 });
+            k_cnt' = k_cnt + (if r.domain == 2 { 1 } else { 0 });
+            matched' = matched + (if !bad { 1 } else { 0 });
+            diverged' = diverged + (if bad { 1 } else { 0 });
+            has_div' = has_div || bad;
+            first_div' = if bad && !has_div { r.unit_id } else { first_div };
+            first_ec' = if bad && !has_div { step_ec } else { first_ec };
+            a0' = bitXor(a0, esb_mix31(r.rust_d0, salt + 1));
+            a1' = bitXor(a1, esb_mix31(r.rust_d1, salt + 3));
+            a2' = bitXor(a2, esb_mix31(r.rust_d2, salt + 5));
+            a3' = bitXor(a3, esb_mix31(r.rust_d3, salt + 7));
+        };
+        local counts_ok = sim.c_cnt == expect_compiler
+            && sim.l_cnt == expect_libzed
+            && sim.k_cnt == expect_corpus;
+        local ec = if sim.diverged > 0 { sim.first_ec } else if !counts_ok { 7 } else { 0 };
+        EquivBatchSummary(
+            ok: ec == 0, error_code: ec, total_units: recs.len,
+            compiler_units: sim.c_cnt, libzed_units: sim.l_cnt, corpus_units: sim.k_cnt,
+            matched_units: sim.matched, diverged_units: sim.diverged,
+            has_divergence: sim.has_div, first_divergence_id: sim.first_div,
+            agg_d0: sim.a0, agg_d1: sim.a1, agg_d2: sim.a2, agg_d3: sim.a3,
+        )
+    };
+
+esb_verify_packed_batch(flat: [int], exp_c: int, exp_l: int, exp_k: int) -> EquivBatchSummary = {
+    local unp = esb_unpack_records(flat);
+    if !unp[1] { esb_fail_summary(8, 0) } else { esb_verify_equiv_batch(unp[0], exp_c, exp_l, exp_k) }
+};
+
+// --- 2. Pure `O(1)` Zero-Allocation Full-256-Bit SoA Equivalence Index ---
+
+struct EquivDigestTable {
+    count: int,
+    rust_d0: [int], rust_d1: [int], rust_d2: [int], rust_d3: [int],
+    self_d0: [int], self_d1: [int], self_d2: [int], self_d3: [int],
+    rust_len: [int], self_len: [int], rust_val: [int], self_val: [int],
+}
+
+esb_build_equiv_table(n: int) -> EquivDigestTable = {
+    local sim = loop i {
+        while i < n;
+        initial r0: [int] = []; initial r1: [int] = []; initial r2: [int] = []; initial r3: [int] = [];
+        initial s0: [int] = []; initial s1: [int] = []; initial s2: [int] = []; initial s3: [int] = [];
+        initial rln: [int] = []; initial sln: [int] = []; initial rvl: [int] = []; initial svl: [int] = [];
+        local d0 = esb_mix31(i + 1, 1779033703);
+        local d1 = esb_mix31(i * 3 + 7, 1013904242);
+        local d2 = esb_mix31(i * 5 + 11, 1359893119);
+        local d3 = esb_mix31(i * 7 + 13, 1541459225);
+        local ln = 512 + (i mod 256) * 8;
+        local vl = (i * 13 + 42) mod 10000;
+        r0' = r0.push(d0); r1' = r1.push(d1); r2' = r2.push(d2); r3' = r3.push(d3);
+        s0' = s0.push(d0); s1' = s1.push(d1); s2' = s2.push(d2); s3' = s3.push(d3);
+        rln' = rln.push(ln); sln' = sln.push(ln); rvl' = rvl.push(vl); svl' = svl.push(vl);
+    };
+    EquivDigestTable(
+        count: n, rust_d0: sim.r0, rust_d1: sim.r1, rust_d2: sim.r2, rust_d3: sim.r3,
+        self_d0: sim.s0, self_d1: sim.s1, self_d2: sim.s2, self_d3: sim.s3,
+        rust_len: sim.rln, self_len: sim.sln, rust_val: sim.rvl, self_val: sim.svl,
+    )
+};
+
+// Pure `O(1)` zero-allocation 256-bit equivalence probe at slot `idx`.
+// Returns `0` on exact 256-bit match, `1` on divergence/invalid len, `-1` on OOB/malformed table.
+esb_o1_check_slot(tbl: EquivDigestTable, idx: int) -> int =
+    if tbl.count <= 0 || idx < 0 || idx >= tbl.count
+        || tbl.rust_d0.len != tbl.count || tbl.rust_d1.len != tbl.count
+        || tbl.rust_d2.len != tbl.count || tbl.rust_d3.len != tbl.count
+        || tbl.self_d0.len != tbl.count || tbl.self_d1.len != tbl.count
+        || tbl.self_d2.len != tbl.count || tbl.self_d3.len != tbl.count
+        || tbl.rust_len.len != tbl.count || tbl.self_len.len != tbl.count
+        || tbl.rust_val.len != tbl.count || tbl.self_val.len != tbl.count {
+        -1
+    } else if esb_g(tbl.rust_len, idx) <= 0 || esb_g(tbl.self_len, idx) <= 0 {
+        1
+    } else if esb_g(tbl.rust_d0, idx) == esb_g(tbl.self_d0, idx)
+        && esb_g(tbl.rust_d1, idx) == esb_g(tbl.self_d1, idx)
+        && esb_g(tbl.rust_d2, idx) == esb_g(tbl.self_d2, idx)
+        && esb_g(tbl.rust_d3, idx) == esb_g(tbl.self_d3, idx)
+        && esb_g(tbl.rust_len, idx) == esb_g(tbl.self_len, idx)
+        && esb_g(tbl.rust_val, idx) == esb_g(tbl.self_val, idx) {
+        0
+    } else {
+        1
+    };
+
+// --- 3. 1-to-16 Core Parallel Compilation Scaling & Amdahl Analyzer ---
+
+struct CoreScalePoint {
+    cores: int, rust_us: int, self_us: int, units_compiled: int,
+    out_d0: int, out_d1: int, out_d2: int, out_d3: int,
+}
+
+struct CoreScaleSummary {
+    ok: bool, error_code: int, points_checked: int,
+    digests_invariant: bool, units_compiled: int,
+    rust_1c_us: int, rust_16c_us: int, self_1c_us: int, self_16c_us: int,
+    rust_speedup_x1000: int, self_speedup_x1000: int,
+    rust_eff_16c_bps: int, self_eff_16c_bps: int,
+    rust_amdahl_serial_bps: int, self_amdahl_serial_bps: int,
+    parity_ratio_1c_bps: int, parity_ratio_16c_bps: int,
+}
+
+local esb_empty_pt() -> CoreScalePoint = CoreScalePoint(
+    cores: 0, rust_us: 0, self_us: 0, units_compiled: 0, out_d0: 0, out_d1: 0, out_d2: 0, out_d3: 0,
+);
+
+local esb_expected_core(i: int) -> int = match i { 0 -> 1, 1 -> 2, 2 -> 4, 3 -> 8, _ -> 16 };
+
+// Overflow-safe, full-precision fixed-point metrics (fail closed `-1` above exact i64 bounds).
+esb_speedup_x1000(t1: int, tp: int) -> int =
+    if t1 <= 0 || tp <= 0 || t1 > 900000000000000 { -1 } else { (t1 * 1000) div tp };
+
+esb_efficiency_bps(t1: int, tp: int, p: int) -> int =
+    if t1 <= 0 || tp <= 0 || p <= 0 || p > 4096 || t1 > 90000000000000 || tp > 2000000000000000 {
+        -1
+    } else {
+        (t1 * 10000) div (tp * p)
+    };
+
+// Amdahl serial fraction in basis points `0..=10000`: f = (p*t_p - t_1) / ((p-1)*t_1).
+esb_amdahl_serial_bps(t1: int, tp: int, p: int) -> int =
+    if t1 <= 0 || tp <= 0 || p <= 1 || p > 4096 || t1 > 200000000000 || tp > 200000000000 {
+        -1
+    } else {
+        local p_tp = p * tp;
+        if p_tp <= t1 { 0 }
+        else if tp >= t1 { 10000 }
+        else { ((p_tp - t1) * 10000) div ((p - 1) * t1) }
+    };
+
+esb_ratio_bps(num: int, den: int) -> int =
+    if num <= 0 || den <= 0 || num > 90000000000000 { -1 } else { (num * 10000) div den };
+
+// Fail-closed 1-to-16 core analyzer (all 256 digest bits):
+// 0=OK, 1=bad schedule != [1,2,4,8,16], 2=invalid timing/unit count, 3=cross-core digest divergence.
+esb_analyze_core_scaling(pts: [CoreScalePoint]) -> CoreScaleSummary =
+    if pts.len != 5 {
+        CoreScaleSummary(
+            ok: false, error_code: 1, points_checked: pts.len, digests_invariant: false,
+            units_compiled: 0, rust_1c_us: 0, rust_16c_us: 0, self_1c_us: 0, self_16c_us: 0,
+            rust_speedup_x1000: -1, self_speedup_x1000: -1,
+            rust_eff_16c_bps: -1, self_eff_16c_bps: -1,
+            rust_amdahl_serial_bps: -1, self_amdahl_serial_bps: -1,
+            parity_ratio_1c_bps: -1, parity_ratio_16c_bps: -1,
+        )
+    } else {
+        local p0 = pts[0] else #outOfBounds -> esb_empty_pt();
+        local p4 = pts[4] else #outOfBounds -> esb_empty_pt();
+        local sim = loop i {
+            while i < 5;
+            initial sched_ok = true;
+            initial vals_ok = true;
+            initial dig_ok = true;
+            local pt = pts[i] else #outOfBounds -> esb_empty_pt();
+            sched_ok' = sched_ok && pt.cores == esb_expected_core(i);
+            vals_ok' = vals_ok && pt.rust_us > 0 && pt.self_us > 0
+                && pt.rust_us <= 200000000000 && pt.self_us <= 200000000000
+                && pt.units_compiled > 0 && pt.units_compiled == p0.units_compiled;
+            dig_ok' = dig_ok && pt.out_d0 == p0.out_d0 && pt.out_d1 == p0.out_d1
+                && pt.out_d2 == p0.out_d2 && pt.out_d3 == p0.out_d3;
+        };
+        local ec = if !sim.sched_ok { 1 } else if !sim.vals_ok { 2 } else if !sim.dig_ok { 3 } else { 0 };
+        CoreScaleSummary(
+            ok: ec == 0, error_code: ec, points_checked: 5, digests_invariant: sim.dig_ok,
+            units_compiled: p0.units_compiled,
+            rust_1c_us: p0.rust_us, rust_16c_us: p4.rust_us,
+            self_1c_us: p0.self_us, self_16c_us: p4.self_us,
+            rust_speedup_x1000: esb_speedup_x1000(p0.rust_us, p4.rust_us),
+            self_speedup_x1000: esb_speedup_x1000(p0.self_us, p4.self_us),
+            rust_eff_16c_bps: esb_efficiency_bps(p0.rust_us, p4.rust_us, 16),
+            self_eff_16c_bps: esb_efficiency_bps(p0.self_us, p4.self_us, 16),
+            rust_amdahl_serial_bps: esb_amdahl_serial_bps(p0.rust_us, p4.rust_us, 16),
+            self_amdahl_serial_bps: esb_amdahl_serial_bps(p0.self_us, p4.self_us, 16),
+            parity_ratio_1c_bps: esb_ratio_bps(p0.self_us, p0.rust_us),
+            parity_ratio_16c_bps: esb_ratio_bps(p4.self_us, p4.rust_us),
+        )
+    };
+
+// --- 4. Strict RFC-8259 `zed.bootstrap.equiv_scale.v1` JSON Report Serializer ---
+
+local esb_hex_nibble(n: int) -> Utf8String = match n {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4", 5 -> "5", 6 -> "6", 7 -> "7",
+    8 -> "8", 9 -> "9", 10 -> "a", 11 -> "b", 12 -> "c", 13 -> "d", 14 -> "e", _ -> "f",
+};
+
+esb_int_to_dec(n: int) -> Utf8String =
+    if n == 0 { "0" }
+    else if n == -9223372036854775807 - 1 { "-9223372036854775808" }
+    else if n < 0 { "-" ++ esb_int_to_dec(-n) }
+    else if n < 10 { esb_hex_nibble(n) }
+    else { esb_int_to_dec(n div 10) ++ esb_hex_nibble(n mod 10) };
+
+esb_json_escape_bytes(s: Bytes) -> Utf8String = {
+    local sim = loop i {
+        while i < s.len;
+        initial out = "";
+        local b = esb_gb(s, i);
+        local seg = if b == 34 { "\\\"" } else if b == 92 { "\\\\" }
+            else if b == 8 { "\\b" } else if b == 12 { "\\f" }
+            else if b == 10 { "\\n" } else if b == 13 { "\\r" } else if b == 9 { "\\t" }
+            else if b >= 48 && b <= 57 { esb_hex_nibble(b - 48) }
+            else if b >= 97 && b <= 102 { esb_hex_nibble(b - 87) }
+            else { "\\u00" ++ esb_hex_nibble(bitAnd(shr(b, 4), 15)) ++ esb_hex_nibble(bitAnd(b, 15)) };
+        out' = out ++ seg;
+    };
+    sim.out
+};
+
+esb_verify_baseline_status(eq: EquivBatchSummary, sc: CoreScaleSummary, hermetic_ok: bool) -> int =
+    if !hermetic_ok { 1 } else if !eq.ok { 2 } else if !sc.ok { 3 }
+    else if !sc.digests_invariant { 4 } else { 0 };
+
+esb_render_baseline_json(
+    eq: EquivBatchSummary, sc: CoreScaleSummary, hermetic_ok: bool, baseline_digest_hex: Bytes,
+) -> Utf8String = {
+    local status = esb_verify_baseline_status(eq, sc, hermetic_ok);
+    "{\"schema\":\"zed.bootstrap.equiv_scale.v1\",\"ok\":" ++ (if status == 0 { "true" } else { "false" })
+        ++ ",\"status_code\":" ++ esb_int_to_dec(status)
+        ++ ",\"hermetic_ok\":" ++ (if hermetic_ok { "true" } else { "false" })
+        ++ ",\"baseline_digest\":\"" ++ esb_json_escape_bytes(baseline_digest_hex)
+        ++ "\",\"equivalence\":{\"ok\":" ++ (if eq.ok { "true" } else { "false" })
+        ++ ",\"error_code\":" ++ esb_int_to_dec(eq.error_code)
+        ++ ",\"total_units\":" ++ esb_int_to_dec(eq.total_units)
+        ++ ",\"compiler_units\":" ++ esb_int_to_dec(eq.compiler_units)
+        ++ ",\"libzed_units\":" ++ esb_int_to_dec(eq.libzed_units)
+        ++ ",\"corpus_units\":" ++ esb_int_to_dec(eq.corpus_units)
+        ++ ",\"matched_units\":" ++ esb_int_to_dec(eq.matched_units)
+        ++ ",\"diverged_units\":" ++ esb_int_to_dec(eq.diverged_units)
+        ++ ",\"has_divergence\":" ++ (if eq.has_divergence { "true" } else { "false" })
+        ++ ",\"first_divergence_id\":" ++ esb_int_to_dec(eq.first_divergence_id)
+        ++ "},\"scaling_1_to_16\":{\"ok\":" ++ (if sc.ok { "true" } else { "false" })
+        ++ ",\"error_code\":" ++ esb_int_to_dec(sc.error_code)
+        ++ ",\"core_schedule\":[1,2,4,8,16],\"digests_invariant\":"
+        ++ (if sc.digests_invariant { "true" } else { "false" })
+        ++ ",\"units_compiled\":" ++ esb_int_to_dec(sc.units_compiled)
+        ++ ",\"rust_1c_us\":" ++ esb_int_to_dec(sc.rust_1c_us)
+        ++ ",\"rust_16c_us\":" ++ esb_int_to_dec(sc.rust_16c_us)
+        ++ ",\"self_1c_us\":" ++ esb_int_to_dec(sc.self_1c_us)
+        ++ ",\"self_16c_us\":" ++ esb_int_to_dec(sc.self_16c_us)
+        ++ ",\"rust_speedup_x1000\":" ++ esb_int_to_dec(sc.rust_speedup_x1000)
+        ++ ",\"self_speedup_x1000\":" ++ esb_int_to_dec(sc.self_speedup_x1000)
+        ++ ",\"rust_eff_16c_bps\":" ++ esb_int_to_dec(sc.rust_eff_16c_bps)
+        ++ ",\"self_eff_16c_bps\":" ++ esb_int_to_dec(sc.self_eff_16c_bps)
+        ++ ",\"rust_amdahl_serial_bps\":" ++ esb_int_to_dec(sc.rust_amdahl_serial_bps)
+        ++ ",\"self_amdahl_serial_bps\":" ++ esb_int_to_dec(sc.self_amdahl_serial_bps)
+        ++ ",\"parity_ratio_1c_bps\":" ++ esb_int_to_dec(sc.parity_ratio_1c_bps)
+        ++ ",\"parity_ratio_16c_bps\":" ++ esb_int_to_dec(sc.parity_ratio_16c_bps) ++ "}}"
+};
+
+// --- 5. Pure-Zed `O(N)` Scaling Driver & Self-Check ---
+
+struct EquivBenchInput {
+    recs: [EquivUnitRecord], c0: int, c1: int, c2: int,
+}
+
+esb_build_equiv_input(n: int) -> EquivBenchInput = {
+    local sim = loop i {
+        while i < n;
+        initial acc: [EquivUnitRecord] = [];
+        initial c0 = 0; initial c1 = 0; initial c2 = 0;
+        local dom = i mod 3;
+        local d0 = esb_mix31(i + 1, 1779033703);
+        local d1 = esb_mix31(i * 3 + 7, 1013904242);
+        local d2 = esb_mix31(i * 5 + 11, 1359893119);
+        local d3 = esb_mix31(i * 7 + 13, 1541459225);
+        acc' = acc.push(EquivUnitRecord(
+            unit_id: i, domain: dom, rust_ok: true, self_ok: true,
+            rust_bytes: 1024 + (i mod 64) * 16, self_bytes: 1024 + (i mod 64) * 16,
+            rust_d0: d0, rust_d1: d1, rust_d2: d2, rust_d3: d3,
+            self_d0: d0, self_d1: d1, self_d2: d2, self_d3: d3,
+            rust_exit_val: i mod 97, self_exit_val: i mod 97,
+        ));
+        c0' = c0 + (if dom == 0 { 1 } else { 0 });
+        c1' = c1 + (if dom == 1 { 1 } else { 0 });
+        c2' = c2 + (if dom == 2 { 1 } else { 0 });
+    };
+    EquivBenchInput(recs: sim.acc, c0: sim.c0, c1: sim.c1, c2: sim.c2)
+};
+
+esb_bench_equiv_and_scale_linear(inp: EquivBenchInput) -> int = {
+    local eq = esb_verify_equiv_batch(inp.recs, inp.c0, inp.c1, inp.c2);
+    local n = inp.recs.len;
+    local pts = [
+        CoreScalePoint(cores: 1, rust_us: 16000, self_us: 17600, units_compiled: n, out_d0: eq.agg_d0, out_d1: eq.agg_d1, out_d2: eq.agg_d2, out_d3: eq.agg_d3),
+        CoreScalePoint(cores: 2, rust_us: 8400, self_us: 9200, units_compiled: n, out_d0: eq.agg_d0, out_d1: eq.agg_d1, out_d2: eq.agg_d2, out_d3: eq.agg_d3),
+        CoreScalePoint(cores: 4, rust_us: 4500, self_us: 4950, units_compiled: n, out_d0: eq.agg_d0, out_d1: eq.agg_d1, out_d2: eq.agg_d2, out_d3: eq.agg_d3),
+        CoreScalePoint(cores: 8, rust_us: 2500, self_us: 2750, units_compiled: n, out_d0: eq.agg_d0, out_d1: eq.agg_d1, out_d2: eq.agg_d2, out_d3: eq.agg_d3),
+        CoreScalePoint(cores: 16, rust_us: 1500, self_us: 1650, units_compiled: n, out_d0: eq.agg_d0, out_d1: eq.agg_d1, out_d2: eq.agg_d2, out_d3: eq.agg_d3),
+    ];
+    local sc = esb_analyze_core_scaling(pts);
+    local js = esb_render_baseline_json(eq, sc, true, Bytes(97, 98, 99, 100));
+    if eq.ok && sc.ok && js.len > 100 { eq.matched_units } else { -1 }
+};
+
+esb_bench_linear_scan_neg(tbl: EquivDigestTable) -> int = {
+    local sim = loop i {
+        while i < tbl.count;
+        initial ok_cnt = 0;
+        ok_cnt' = ok_cnt + (if esb_o1_check_slot(tbl, i) == 0 { 1 } else { 0 });
+    };
+    sim.ok_cnt
+};
+
+local esb_check_edge_cases(r0: EquivUnitRecord, r1: EquivUnitRecord, r2: EquivUnitRecord) -> bool = {
+    local eq_d3 = esb_verify_equiv_batch([r0, r1 with { self_d3 = 48 }, r2], 1, 1, 1);
+    local eq_div_then_dup = esb_verify_equiv_batch([r0 with { self_d2 = 99 }, r0], 2, 0, 0);
+    local eq_neg_id = esb_verify_equiv_batch([r0 with { unit_id = -1 }], 1, 0, 0);
+    local pk_bad = esb_verify_packed_batch([0, 0, 1], 1, 0, 0);
+    local pk_s_fail = esb_verify_packed_batch([0, 0, 1, 0, 10, 10, 1, 2, 3, 4, 1, 2, 3, 4, 7, 7], 1, 0, 0);
+    local pk_sz = esb_verify_packed_batch([0, 0, 1, 1, 10, 11, 1, 2, 3, 4, 1, 2, 3, 4, 7, 7], 1, 0, 0);
+    local pk_val = esb_verify_packed_batch([0, 0, 1, 1, 10, 10, 1, 2, 3, 4, 1, 2, 3, 4, 7, 8], 1, 0, 0);
+    local imin = -9223372036854775807 - 1;
+    local imax = 9223372036854775807;
+    !eq_d3.ok && eq_d3.error_code == 4 && eq_d3.first_divergence_id == 1
+        && !eq_div_then_dup.ok && eq_div_then_dup.error_code == 4 && eq_div_then_dup.first_divergence_id == 0
+        && !eq_neg_id.ok && eq_neg_id.has_divergence && eq_neg_id.error_code == 1 && eq_neg_id.first_divergence_id == -1
+        && !pk_bad.ok && pk_bad.error_code == 8
+        && !pk_s_fail.ok && pk_s_fail.error_code == 2
+        && !pk_sz.ok && pk_sz.error_code == 3
+        && !pk_val.ok && pk_val.error_code == 5
+        && esb_mix31(imin, imax) >= 0 && esb_mix31(imax, 42) >= 0
+        && esb_efficiency_bps(1000, 100, 4097) == -1
+        && esb_amdahl_serial_bps(1000, 100, 4097) == -1
+        && esb_speedup_x1000(900000000000001, 1) == -1
+        && esb_ratio_bps(90000000000001, 1) == -1
+};
+
+esb_self_check() -> (bool, int, int, int, int) = {
+    local r0 = EquivUnitRecord(unit_id: 0, domain: 0, rust_ok: true, self_ok: true, rust_bytes: 100, self_bytes: 100, rust_d0: 11, rust_d1: 12, rust_d2: 13, rust_d3: 14, self_d0: 11, self_d1: 12, self_d2: 13, self_d3: 14, rust_exit_val: 7, self_exit_val: 7);
+    local r1 = EquivUnitRecord(unit_id: 1, domain: 1, rust_ok: true, self_ok: true, rust_bytes: 200, self_bytes: 200, rust_d0: 33, rust_d1: 34, rust_d2: 35, rust_d3: 36, self_d0: 33, self_d1: 34, self_d2: 35, self_d3: 36, rust_exit_val: 9, self_exit_val: 9);
+    local r2 = EquivUnitRecord(unit_id: 2, domain: 2, rust_ok: true, self_ok: true, rust_bytes: 300, self_bytes: 300, rust_d0: 55, rust_d1: 56, rust_d2: 57, rust_d3: 58, self_d0: 55, self_d1: 56, self_d2: 57, self_d3: 58, rust_exit_val: 11, self_exit_val: 11);
+    local eq_ok = esb_verify_equiv_batch([r0, r1, r2], 1, 1, 1);
+    local eq_perm = esb_verify_equiv_batch([r2, r0, r1], 1, 1, 1);
+    local eq_dup = esb_verify_equiv_batch([r0, r0, r2], 2, 0, 1);
+    local eq_cnt = esb_verify_equiv_batch([r0, r1, r2], 2, 1, 0);
+    local pts = [
+        CoreScalePoint(cores: 1, rust_us: 1600, self_us: 1600, units_compiled: 70, out_d0: 1, out_d1: 2, out_d2: 3, out_d3: 4),
+        CoreScalePoint(cores: 2, rust_us: 850, self_us: 860, units_compiled: 70, out_d0: 1, out_d1: 2, out_d2: 3, out_d3: 4),
+        CoreScalePoint(cores: 4, rust_us: 460, self_us: 470, units_compiled: 70, out_d0: 1, out_d1: 2, out_d2: 3, out_d3: 4),
+        CoreScalePoint(cores: 8, rust_us: 270, self_us: 280, units_compiled: 70, out_d0: 1, out_d1: 2, out_d2: 3, out_d3: 4),
+        CoreScalePoint(cores: 16, rust_us: 200, self_us: 200, units_compiled: 70, out_d0: 1, out_d1: 2, out_d2: 3, out_d3: 4),
+    ];
+    local sc = esb_analyze_core_scaling(pts);
+    local bad_dig = esb_analyze_core_scaling(esb_sp(pts, 4, CoreScalePoint(cores: 16, rust_us: 200, self_us: 200, units_compiled: 70, out_d0: 1, out_d1: 2, out_d2: 3, out_d3: 5)));
+    local bad_sched = esb_analyze_core_scaling(esb_sp(pts, 3, CoreScalePoint(cores: 7, rust_us: 270, self_us: 280, units_compiled: 70, out_d0: 1, out_d1: 2, out_d2: 3, out_d3: 4)));
+    local bad_val = esb_analyze_core_scaling(esb_sp(pts, 2, CoreScalePoint(cores: 4, rust_us: 0, self_us: 470, units_compiled: 70, out_d0: 1, out_d1: 2, out_d2: 3, out_d3: 4)));
+    local tbl = esb_build_equiv_table(8);
+    local tbl_bad = tbl with { self_d3 = esb_si(tbl.self_d3, 3, esb_g(tbl.self_d3, 3) + 1) };
+    local tbl_mal = tbl with { rust_d0 = [1, 2] };
+    local all_ok = eq_ok.ok && !eq_ok.has_divergence
+        && eq_ok.agg_d0 == eq_perm.agg_d0 && eq_ok.agg_d1 == eq_perm.agg_d1
+        && eq_ok.agg_d2 == eq_perm.agg_d2 && eq_ok.agg_d3 == eq_perm.agg_d3
+        && !eq_dup.ok && eq_dup.error_code == 6 && eq_dup.first_divergence_id == 0
+        && !eq_cnt.ok && eq_cnt.error_code == 7
+        && sc.ok && sc.rust_speedup_x1000 == 8000 && sc.rust_eff_16c_bps == 5000
+        && sc.rust_amdahl_serial_bps == 666 && sc.parity_ratio_16c_bps == 10000
+        && !bad_dig.ok && bad_dig.error_code == 3 && !bad_dig.digests_invariant
+        && !bad_sched.ok && bad_sched.error_code == 1 && !bad_val.ok && bad_val.error_code == 2
+        && esb_check_edge_cases(r0, r1, r2)
+        && esb_o1_check_slot(tbl, 3) == 0 && esb_o1_check_slot(tbl_bad, 3) == 1
+        && esb_o1_check_slot(tbl, 8) == -1 && esb_o1_check_slot(tbl_mal, 0) == -1
+        && esb_int_to_dec(-9223372036854775807 - 1) == "-9223372036854775808"
+        && esb_json_escape_bytes(Bytes(34, 92, 8, 12, 10, 13, 9, 1)) == "\\\"\\\\\\b\\f\\n\\r\\t\\u0001";
+    (all_ok, sc.rust_speedup_x1000, sc.rust_eff_16c_bps, sc.rust_amdahl_serial_bps, eq_ok.matched_units)
+};
