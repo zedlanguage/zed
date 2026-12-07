@@ -13,7 +13,10 @@ deterministic parallel reductions, set-theoretic failure-as-data typing,
 partial-evaluation staging, and reactive incrementality over a 7-generator core
 (`fam`, `reindex`, `discard`, `fold`, `fix`, `gen`, `port`).
 
-Style guide: **the name of the language is Zed, not Zedlang.** "Zedlang" is used only where absolutely necessary, to claim a name (like the [@ZedLang](https://twitter.com/ZedLang) Twitter account or the [zedlang.org](https://zedlang.org) domain, or to differentiate this Zed from other Zeds (such as the Zed IDE -- yes, I'm aware).
+## Naming style guide:
+
+* **The name of this language is Zed, not ZedLang.** "ZedLang" should only be used where necessary, to differentiate this Zed from any other Zeds (yes, I'm aware). "ZedLang" has only been used to claim the name under the normal pattern for X/Twitter handle ([@ZedLang](https://twitter.com/ZedLang)) and domains ([zedlang.org](https://zedlang.org)).
+* The name may be styled ℤed for fun, using the Unicode character `ℤ` for the set of all integers.
 
 # The purpose of Zed:
 
