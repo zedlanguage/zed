@@ -356,11 +356,40 @@ pub(crate) fn map_proc_res<T>(
 }
 
 pub(crate) fn map_proc_io(op: &'static str, target: &str, err: &io::Error) -> ProcError {
-    let reason = IoReason::from_io_error(err).unwrap_or(IoReason::Busy);
+    let reason = IoReason::from_io_error(err)
+        .unwrap_or_else(|_| IoReason::Other(err.raw_os_error().unwrap_or(0)));
     ProcError::Io {
         op,
         target: target.to_owned(),
         reason,
         text: err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_proc_io_internal_os_faults_are_non_retryable_other() {
+        let efault = io::Error::from_raw_os_error(14);
+        let err = map_proc_io("proc.spawn", "/bin/true", &efault);
+        assert!(matches!(
+            err,
+            ProcError::Io {
+                reason: IoReason::Other(14),
+                ..
+            }
+        ));
+        assert!(!IoReason::Other(14).is_retryable());
+        let eintr = io::Error::new(io::ErrorKind::Interrupted, "interrupted");
+        let err2 = map_proc_io("proc.wait", "/bin/true", &eintr);
+        assert!(matches!(
+            err2,
+            ProcError::Io {
+                reason: IoReason::Other(0),
+                ..
+            }
+        ));
     }
 }

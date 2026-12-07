@@ -1,5 +1,6 @@
 //! Runtime hardening regressions covering `Word`, `Range`, DAG `cmp_words`,
-//! `PMap`, `PVec`, `Rope`, reference-count saturation, and C-ABI entrypoints.
+//! `PMap`, `PVec`, `Rope`, reference-count saturation, C-ABI entrypoints,
+//! bounded stdin reading, and replay logs.
 
 use std::cmp::Ordering;
 use std::error::Error;
@@ -18,15 +19,13 @@ use zed_rt::{
 type TestRes = Result<(), Box<dyn Error>>;
 
 #[test]
-fn word_range_dag_cmp_pmap_pvec_rope_and_abi_regressions() -> TestRes {
-    // Word::from_raw_parts canonicalizes NaN, Bool, and Unit payloads.
+#[expect(
+    unsafe_code,
+    reason = "testing raw-Word scalar canonicalization and Range cmp"
+)]
+fn word_canonicalization_and_range_comparison_regressions() -> TestRes {
     let mut heap = RtHeap::new();
-    #[expect(
-        unsafe_code,
-        reason = "testing raw-Word RtHeap APIs, scalar canonicalization, and C-ABI regressions"
-    )]
-    // SAFETY: All heap words belong exclusively to this test's `heap`, `h`, or `lim_h`
-    // and are released cleanly before dropping each heap.
+    // SAFETY: All heap words belong exclusively to local `heap`.
     unsafe {
         let sig_nan = Word::from_raw_parts(tag::F64, 0x7ff0_0000_0000_0001);
         assert_eq!(sig_nan, Word::f64(f64::NAN));
@@ -69,7 +68,20 @@ fn word_range_dag_cmp_pmap_pvec_rope_and_abi_regressions() -> TestRes {
         assert_eq!(it_max.remaining(), Some(0));
         assert_eq!(it_max.next(), None);
         heap.dec_rc(open_max)?;
+        assert_eq!(heap.live_objects(), 0);
+    }
+    Ok(())
+}
 
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "testing raw-Word DAG cmp_words and compound keys"
+)]
+fn dag_cmp_words_and_compound_orderable_keys_regressions() -> TestRes {
+    let mut heap = RtHeap::new();
+    // SAFETY: All heap words belong exclusively to local `heap`.
+    unsafe {
         // Depth-40 independently allocated equal shared DAG tuples compare in O(depth).
         let mut da = heap.alloc_tuple(&[Word::int(1), Word::int(1)])?;
         let mut db = heap.alloc_tuple(&[Word::int(1), Word::int(1)])?;
@@ -85,7 +97,7 @@ fn word_range_dag_cmp_pmap_pvec_rope_and_abi_regressions() -> TestRes {
         heap.dec_rc(da)?;
         heap.dec_rc(db)?;
 
-        // Shared persistent chain `[T_1..T_n]` compares cleanly, and a late closure is still rejected.
+        // Shared persistent chain `[T_1..T_n]` compares cleanly, and a late closure is rejected.
         let mut chain_nodes = Vec::new();
         let mut cur = heap.alloc_tuple(&[Word::int(0), Word::int(0)])?;
         chain_nodes.push(cur);
@@ -116,7 +128,29 @@ fn word_range_dag_cmp_pmap_pvec_rope_and_abi_regressions() -> TestRes {
             heap.dec_rc(w)?;
         }
 
-        // Direct & nested closures rejected on empty pmap/pset insert/get/remove AND self-cmp.
+        // Compound orderable-key DAG with leaf heap children (BigInt/Rope/Bytes/Range/PSet).
+        let bi = heap.alloc_bigint(1, &[42])?;
+        let rp = heap.alloc_rope_str("hi")?;
+        let by = heap.alloc_bytes(b"xy")?;
+        let rg = heap.alloc_range(0, 5, 1, false)?;
+        let ps = heap.alloc_pset(&[Word::int(1), Word::int(2)])?;
+        let inner = heap.alloc_tuple(&[bi, rp, by, rg, ps])?;
+        let outer = heap.alloc_tuple(&[inner, inner])?;
+        assert_eq!(heap.cmp_words(outer, outer)?, Ordering::Equal);
+        for w in [outer, inner, ps, rg, by, rp, bi] {
+            heap.dec_rc(w)?;
+        }
+        assert_eq!(heap.live_objects(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[expect(unsafe_code, reason = "testing closure key rejection in PMap and PSet")]
+fn closure_keys_rejected_in_cmp_pmap_and_pset() -> TestRes {
+    let mut heap = RtHeap::new();
+    // SAFETY: All heap words belong exclusively to local `heap`.
+    unsafe {
         let cl = heap.alloc_closure(0x1000, 1, &[])?;
         let tup_cl = heap.alloc_tuple(&[cl])?;
         let arr_cl = heap.alloc_array(&[cl])?;
@@ -139,7 +173,7 @@ fn word_range_dag_cmp_pmap_pvec_rope_and_abi_regressions() -> TestRes {
         ])?;
         let empty_m = heap.alloc_pmap_empty()?;
         let empty_s = heap.alloc_pset_empty()?;
-        for bad_key in [
+        let bad_keys = [
             cl,
             tup_cl,
             arr_cl,
@@ -148,7 +182,8 @@ fn word_range_dag_cmp_pmap_pvec_rope_and_abi_regressions() -> TestRes {
             atom_cl,
             map_val_cl,
             map_left_cl,
-        ] {
+        ];
+        for bad_key in bad_keys {
             assert!(matches!(
                 heap.cmp_words(bad_key, bad_key),
                 Err(RtError::TagMismatch {
@@ -173,22 +208,25 @@ fn word_range_dag_cmp_pmap_pvec_rope_and_abi_regressions() -> TestRes {
             assert!(heap.pmap_get(empty_m, bad_key).is_err());
             assert!(heap.pmap_remove(empty_m, bad_key).is_err());
         }
-        for w in [
-            cl,
-            tup_cl,
-            arr_cl,
-            rec_cl,
-            vec_cl,
-            atom_cl,
-            map_val_cl,
-            map_left_cl,
-            empty_m,
-            empty_s,
-        ] {
+        for w in bad_keys {
             heap.dec_rc(w)?;
         }
+        heap.dec_rc(empty_m)?;
+        heap.dec_rc(empty_s)?;
+        assert_eq!(heap.live_objects(), 0);
+    }
+    Ok(())
+}
 
-        // Symmetric pmap union/intersect/diff with small-left & big-right.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "testing PMap algebra and PVec slice regressions"
+)]
+fn pmap_symmetric_algebra_and_pvec_slice_regressions() -> TestRes {
+    let mut heap = RtHeap::new();
+    // SAFETY: All heap words belong exclusively to local `heap`.
+    unsafe {
         let mut small = heap.alloc_pmap_empty()?;
         for k in [0i64, 50, 100, 999] {
             small = heap.pmap_insert(small, Word::int(k), Word::int(k + 1000))?;
@@ -226,9 +264,17 @@ fn word_range_dag_cmp_pmap_pvec_rope_and_abi_regressions() -> TestRes {
         for w in [pv_full, pv_aligned, pv_unaligned, pv_empty, pv] {
             heap.dec_rc(w)?;
         }
+        assert_eq!(heap.live_objects(), 0);
+    }
+    Ok(())
+}
 
-        // 2^63-byte DAG rope returns Err(OutOfMemory) without panic;
-        // 1,024B leaf appends build balanced binary-carry tree that flushes cleanly on split & left-concat.
+#[test]
+#[expect(unsafe_code, reason = "testing Rope DAG overflow and carry-spine OOM")]
+fn rope_dag_overflow_and_carry_spine_oom_regressions() -> TestRes {
+    let mut heap = RtHeap::new();
+    // SAFETY: All heap words belong exclusively to local `heap`, `h`, or `lim_h`.
+    unsafe {
         let mut dag = heap.alloc_rope_str(&"X".repeat(1024))?;
         for _ in 0..53 {
             let next = heap.rope_concat(dag, dag)?;
@@ -258,92 +304,7 @@ fn word_range_dag_cmp_pmap_pvec_rope_and_abi_regressions() -> TestRes {
         for w in [prep, sl, sr, carried, c1k] {
             heap.dec_rc(w)?;
         }
-        assert_eq!(heap.live_objects(), 0);
 
-        // C-ABI array_len, inc_rc_checked, ctx_try_free, and 2^63 stdout write.
-        {
-            let ctx = zed_rt_ctx_new(64);
-            (*ctx).set_ports(Box::new(MemoryPortHost::new(PortCaps::stdio())));
-            let arr_items = [Word::int(10), Word::int(20), Word::int(30)];
-            let arr = zed_rt_array_new(ctx, arr_items.as_ptr(), arr_items.len());
-            assert_eq!(zed_rt_array_len(ctx, arr), 3);
-            assert_eq!(zed_rt_array_len(ctx, Word::int(1)), -1);
-            assert_eq!(zed_rt_array_len(std::ptr::null(), arr), -1);
-            assert_eq!(zed_rt_inc_rc_checked(ctx, arr), Word::unit());
-            assert_eq!(zed_rt_inc_rc_checked(ctx, Word::int(1)), Word::unit());
-            assert_eq!(
-                zed_rt_inc_rc_checked(std::ptr::null_mut(), arr),
-                Word::atom(builtin_atom::TYPE_MISMATCH)
-            );
-            zed_rt_dec_rc(ctx, arr);
-            assert_eq!(zed_rt_ctx_try_free(ctx), 1);
-            zed_rt_dec_rc(ctx, arr);
-
-            let mut big_r = (*ctx).heap.alloc_rope_str(&"Z".repeat(1024))?;
-            for _ in 0..53 {
-                let next = (*ctx).heap.rope_concat(big_r, big_r)?;
-                (*ctx).heap.dec_rc(big_r)?;
-                big_r = next;
-            }
-            assert_eq!(
-                zed_rt_port_stdout_write(ctx, big_r),
-                Word::atom(builtin_atom::ALLOC_FAILED)
-            );
-            (*ctx).heap.dec_rc(big_r)?;
-
-            // Immortal sentinel (`u64::MAX`) succeeds as no-op on inc/dec, while true
-            // non-atomic (`RC_COUNT_MASK`) and atomic (`RC_ATOMIC_BIT | (RC_COUNT_MASK - 1)`)
-            // overflow limits fail closed with `TYPE_MISMATCH`.
-            let sat = (*ctx).heap.alloc_tuple(&[Word::int(7)])?;
-            if sat.is_heap_ptr() {
-                let hdr_ptr =
-                    std::ptr::with_exposed_provenance_mut::<RcHeader>(sat.payload_bits() as usize);
-                (*hdr_ptr)
-                    .refcount
-                    .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
-                assert_eq!(zed_rt_inc_rc_checked(ctx, sat), Word::unit());
-                zed_rt_dec_rc(ctx, sat);
-                assert_eq!((*ctx).heap.refcount(sat)?, u64::MAX);
-                assert_eq!((*ctx).heap.live_objects(), 1);
-
-                (*hdr_ptr)
-                    .refcount
-                    .store(zed_rt::RC_COUNT_MASK, std::sync::atomic::Ordering::Relaxed);
-                assert_eq!(
-                    zed_rt_inc_rc_checked(ctx, sat),
-                    Word::atom(builtin_atom::TYPE_MISMATCH)
-                );
-                (*hdr_ptr).refcount.store(
-                    zed_rt::RC_ATOMIC_BIT | (zed_rt::RC_COUNT_MASK - 1),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                assert_eq!(
-                    zed_rt_inc_rc_checked(ctx, sat),
-                    Word::atom(builtin_atom::TYPE_MISMATCH)
-                );
-
-                (*hdr_ptr)
-                    .refcount
-                    .store(1, std::sync::atomic::Ordering::Relaxed);
-                zed_rt_dec_rc(ctx, sat);
-            }
-            assert_eq!(zed_rt_ctx_try_free(ctx), 0);
-        }
-
-        // Coverage of compound orderable-key DAG with leaf heap children (BigInt/Rope/Bytes/Range/PSet).
-        let bi = heap.alloc_bigint(1, &[42])?;
-        let rp = heap.alloc_rope_str("hi")?;
-        let by = heap.alloc_bytes(b"xy")?;
-        let rg = heap.alloc_range(0, 5, 1, false)?;
-        let ps = heap.alloc_pset(&[Word::int(1), Word::int(2)])?;
-        let inner = heap.alloc_tuple(&[bi, rp, by, rg, ps])?;
-        let outer = heap.alloc_tuple(&[inner, inner])?;
-        assert_eq!(heap.cmp_words(outer, outer)?, Ordering::Equal);
-        for w in [outer, inner, ps, rg, by, rp, bi] {
-            heap.dec_rc(w)?;
-        }
-
-        // Carry-spine flush OOM sweep & multi-level carry cases on rope_balance.
         let c1 = heap.alloc_rope_str(&"B".repeat(1024))?;
         let mut five = heap.alloc_rope_str(&"C".repeat(5 * 1024))?;
         for _ in 0..7 {
@@ -357,7 +318,15 @@ fn word_range_dag_cmp_pmap_pvec_rope_and_abi_regressions() -> TestRes {
             heap.dec_rc(w)?;
         }
         assert_eq!(heap.live_objects(), 0);
+    }
+    Ok(())
+}
 
+#[test]
+#[expect(unsafe_code, reason = "testing Rope carry-spine OOM sweep")]
+fn rope_carry_spine_oom_sweep_regressions() -> TestRes {
+    // SAFETY: All heap words belong exclusively to local `h` or `lim_h`.
+    unsafe {
         for extra in 0..12u64 {
             let mut h = RtHeap::new();
             let leaf = h.alloc_rope_str(&"D".repeat(1024))?;
@@ -390,9 +359,133 @@ fn word_range_dag_cmp_pmap_pvec_rope_and_abi_regressions() -> TestRes {
             assert_eq!(h.live_objects(), 0);
         }
     }
+    Ok(())
+}
 
-    // Additional edge coverage: invalid memory unit, multi-chunk/EOF/error stdin drain,
-    // ZEDRLOG1 valid decode, WriteError(BudgetExceeded), and plain ReplayMismatch detail.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "testing C-ABI array/rc/stdout and RC saturation"
+)]
+fn cabi_array_rc_saturation_and_stdout_oom_regressions() -> TestRes {
+    // SAFETY: `ctx` is created by `zed_rt_ctx_new` and freed via `zed_rt_ctx_try_free`.
+    unsafe {
+        let ctx = zed_rt_ctx_new(64);
+        (*ctx).set_ports(Box::new(MemoryPortHost::new(PortCaps::stdio())));
+        let arr_items = [Word::int(10), Word::int(20), Word::int(30)];
+        let arr = zed_rt_array_new(ctx, arr_items.as_ptr(), arr_items.len());
+        assert_eq!(zed_rt_array_len(ctx, arr), 3);
+        assert_eq!(zed_rt_array_len(ctx, Word::int(1)), -1);
+        assert_eq!(zed_rt_array_len(std::ptr::null(), arr), -1);
+        assert_eq!(zed_rt_inc_rc_checked(ctx, arr), Word::unit());
+        assert_eq!(zed_rt_inc_rc_checked(ctx, Word::int(1)), Word::unit());
+        assert_eq!(
+            zed_rt_inc_rc_checked(std::ptr::null_mut(), arr),
+            Word::atom(builtin_atom::TYPE_MISMATCH)
+        );
+        zed_rt_dec_rc(ctx, arr);
+        assert_eq!(zed_rt_ctx_try_free(ctx), 1);
+        zed_rt_dec_rc(ctx, arr);
+
+        let mut big_r = (*ctx).heap.alloc_rope_str(&"Z".repeat(1024))?;
+        for _ in 0..53 {
+            let next = (*ctx).heap.rope_concat(big_r, big_r)?;
+            (*ctx).heap.dec_rc(big_r)?;
+            big_r = next;
+        }
+        assert_eq!(
+            zed_rt_port_stdout_write(ctx, big_r),
+            Word::atom(builtin_atom::ALLOC_FAILED)
+        );
+        (*ctx).heap.dec_rc(big_r)?;
+
+        // Immortal sentinel (`u64::MAX`) is a no-op; true non-atomic and atomic overflow fail closed.
+        let sat = (*ctx).heap.alloc_tuple(&[Word::int(7)])?;
+        if sat.is_heap_ptr() {
+            let hdr_ptr =
+                std::ptr::with_exposed_provenance_mut::<RcHeader>(sat.payload_bits() as usize);
+            (*hdr_ptr)
+                .refcount
+                .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(zed_rt_inc_rc_checked(ctx, sat), Word::unit());
+            zed_rt_dec_rc(ctx, sat);
+            assert_eq!((*ctx).heap.refcount(sat)?, u64::MAX);
+            assert_eq!((*ctx).heap.live_objects(), 1);
+
+            (*hdr_ptr)
+                .refcount
+                .store(zed_rt::RC_COUNT_MASK, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(
+                zed_rt_inc_rc_checked(ctx, sat),
+                Word::atom(builtin_atom::TYPE_MISMATCH)
+            );
+            (*hdr_ptr).refcount.store(
+                zed_rt::RC_ATOMIC_BIT | (zed_rt::RC_COUNT_MASK - 1),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            assert_eq!(
+                zed_rt_inc_rc_checked(ctx, sat),
+                Word::atom(builtin_atom::TYPE_MISMATCH)
+            );
+
+            (*hdr_ptr)
+                .refcount
+                .store(1, std::sync::atomic::Ordering::Relaxed);
+            zed_rt_dec_rc(ctx, sat);
+        }
+        assert_eq!(zed_rt_ctx_try_free(ctx), 0);
+    }
+    Ok(())
+}
+
+struct FailAfterBytes(usize);
+
+impl Read for FailAfterBytes {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.0 == 0 {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"));
+        }
+        let n = self.0.min(buf.len());
+        buf[..n].fill(b'x');
+        self.0 -= n;
+        Ok(n)
+    }
+}
+
+struct BudgetWriteHost(PortCaps);
+
+impl RtPortHost for BudgetWriteHost {
+    fn caps(&self) -> &PortCaps {
+        &self.0
+    }
+    fn stdin_read_line(&mut self) -> Result<Option<String>, PortError> {
+        Ok(None)
+    }
+    fn stdout_write(&mut self, _: &[u8]) -> Result<(), PortError> {
+        Err(PortError::BudgetExceeded { bytes: 9, limit: 3 })
+    }
+    fn stderr_write(&mut self, _: &[u8]) -> Result<(), PortError> {
+        Ok(())
+    }
+    fn file_read(&mut self, _: &str) -> Result<Vec<u8>, PortError> {
+        Ok(Vec::new())
+    }
+    fn file_write(&mut self, _: &str, _: &[u8]) -> Result<(), PortError> {
+        Ok(())
+    }
+    fn clock_now(&mut self) -> Result<zed_rt::ClockReading, PortError> {
+        Ok(zed_rt::ClockReading {
+            wall_ns: 0,
+            monotonic_ns: 0,
+        })
+    }
+    fn monotonic_ns_unchecked(&self) -> u64 {
+        0
+    }
+}
+
+#[test]
+fn stdin_bounded_drain_and_replay_log_regressions() -> TestRes {
     assert!(MainLimits::bytes_from_text("123XYZ").is_err());
 
     let mut small_buf =
@@ -415,18 +508,6 @@ fn word_range_dag_cmp_pmap_pvec_rope_and_abi_regressions() -> TestRes {
         None
     );
 
-    struct FailAfterBytes(usize);
-    impl Read for FailAfterBytes {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.0 == 0 {
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"));
-            }
-            let n = self.0.min(buf.len());
-            buf[..n].fill(b'x');
-            self.0 -= n;
-            Ok(n)
-        }
-    }
     let mut err_drain = BufReader::with_capacity(4, FailAfterBytes(5));
     assert!(matches!(
         StdPortHost::read_line_from_bounded(&mut err_drain, Some(4)),
@@ -438,7 +519,6 @@ fn word_range_dag_cmp_pmap_pvec_rope_and_abi_regressions() -> TestRes {
         Err(PortError::Io { .. })
     ));
 
-    // Valid ZEDRLOG1 empty log + ZEDRLOG2 without initial_monotonic_ns + plain ReplayMismatch detail.
     let v1_empty = b"ZEDRLOG1\x00\x00\x00\x00\x00\x00\x00\x00";
     assert_eq!(ReplayLog::decode(v1_empty)?, ReplayLog::new());
     let mut plain_log = ReplayLog::new();
@@ -457,36 +537,6 @@ fn word_range_dag_cmp_pmap_pvec_rope_and_abi_regressions() -> TestRes {
     ));
     rep_p.finish()?;
 
-    struct BudgetWriteHost(PortCaps);
-    impl RtPortHost for BudgetWriteHost {
-        fn caps(&self) -> &PortCaps {
-            &self.0
-        }
-        fn stdin_read_line(&mut self) -> Result<Option<String>, PortError> {
-            Ok(None)
-        }
-        fn stdout_write(&mut self, _: &[u8]) -> Result<(), PortError> {
-            Err(PortError::BudgetExceeded { bytes: 9, limit: 3 })
-        }
-        fn stderr_write(&mut self, _: &[u8]) -> Result<(), PortError> {
-            Ok(())
-        }
-        fn file_read(&mut self, _: &str) -> Result<Vec<u8>, PortError> {
-            Ok(Vec::new())
-        }
-        fn file_write(&mut self, _: &str, _: &[u8]) -> Result<(), PortError> {
-            Ok(())
-        }
-        fn clock_now(&mut self) -> Result<zed_rt::ClockReading, PortError> {
-            Ok(zed_rt::ClockReading {
-                wall_ns: 0,
-                monotonic_ns: 0,
-            })
-        }
-        fn monotonic_ns_unchecked(&self) -> u64 {
-            0
-        }
-    }
     let mut bw_rec = RecordingHost::new(BudgetWriteHost(PortCaps::stdio()));
     assert!(bw_rec.stdout_write(b"123456789").is_err());
     let (_, bw_log) = bw_rec.into_parts();

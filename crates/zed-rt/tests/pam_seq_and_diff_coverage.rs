@@ -523,3 +523,63 @@ fn pam_seq_and_diff_oom_sweeps_preserve_zero_leaks() -> TestRes {
     }
     Ok(())
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "test exercises raw-Word pam_seq carrier helpers"
+)]
+fn pam_seq_carrier_mask_and_first_non_atom_coverage() -> TestRes {
+    let mut h = RtHeap::new();
+    // SAFETY: All heap Words belong exclusively to local `h`.
+    unsafe {
+        let empty = h.alloc_pam_seq_empty()?;
+        assert_eq!(h.pam_seq_carrier_mask(empty)?, 0);
+        assert_eq!(h.pam_seq_first_non_atom(empty)?, None);
+        assert!(h.pam_seq_carrier_mask(Word::int(1)).is_err());
+        assert!(h.pam_seq_first_non_atom(Word::int(1)).is_err());
+
+        let user_ap = h.alloc_atom_payload(7, Word::int(1))?;
+        let internal_ap = h.alloc_atom_payload(u32::MAX - 3, Word::int(2))?;
+        let big_i = h.alloc_bigint(1, &[42])?;
+        let rope = h.alloc_rope_str("abc")?;
+
+        let atoms_only = h.alloc_pam_seq(&[Word::atom(1), user_ap, Word::atom(2)])?;
+        assert_eq!(h.pam_seq_carrier_mask(atoms_only)?, 0);
+        assert_eq!(h.pam_seq_first_non_atom(atoms_only)?, None);
+
+        // Exercise left descent, root match, right descent, and all carrier kinds.
+        let left_hit = h.alloc_pam_seq(&[big_i, Word::atom(1), Word::atom(2)])?;
+        assert_eq!(h.pam_seq_carrier_mask(left_hit)?, 1);
+        assert_eq!(h.pam_seq_first_non_atom(left_hit)?, Some(big_i));
+
+        let mid_hit = h.alloc_pam_seq(&[Word::atom(1), Word::f64(2.5), Word::atom(2)])?;
+        assert_eq!(h.pam_seq_carrier_mask(mid_hit)?, 2);
+        assert_eq!(h.pam_seq_first_non_atom(mid_hit)?, Some(Word::f64(2.5)));
+
+        let right_hit = h.alloc_pam_seq(&[Word::atom(1), Word::atom(2), internal_ap])?;
+        assert_eq!(h.pam_seq_carrier_mask(right_hit)?, 4);
+        assert_eq!(h.pam_seq_first_non_atom(right_hit)?, Some(internal_ap));
+
+        let other_hit = h.alloc_pam_seq(&[Word::atom(1), rope, Word::bool(true)])?;
+        assert_eq!(h.pam_seq_carrier_mask(other_hit)?, 8);
+        assert_eq!(h.pam_seq_first_non_atom(other_hit)?, Some(rope));
+
+        for w in [
+            empty,
+            user_ap,
+            internal_ap,
+            big_i,
+            rope,
+            atoms_only,
+            left_hit,
+            mid_hit,
+            right_hit,
+            other_hit,
+        ] {
+            h.dec_rc(w)?;
+        }
+        assert_eq!(h.live_objects(), 0);
+    }
+    Ok(())
+}

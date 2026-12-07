@@ -423,15 +423,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn alloc_pam_seq_node_owned_rejects_length_overflow_without_leaking() {
+    fn alloc_pam_seq_node_owned_rejects_length_overflow_without_leaking() -> Result<(), RtError> {
         let mut heap = RtHeap::new();
-        let Ok(mut cur) = heap.alloc_pam_seq_inner(&[Word::int(1)]) else {
-            return;
-        };
+        let mut cur = heap.alloc_pam_seq_inner(&[Word::int(1)])?;
         for _ in 0..63 {
-            let Ok(next) = heap.pam_seq_concat_inner(cur, cur) else {
-                return;
-            };
+            let next = heap.pam_seq_concat_inner(cur, cur)?;
             heap.release_live(cur);
             cur = next;
         }
@@ -440,15 +436,15 @@ mod tests {
             heap.pam_seq_concat_inner(cur, cur),
             Err(RtError::OutOfMemory { .. })
         ));
-        if let Ok((_, root)) = heap.tree_wrapper_root(cur, ObjTag::PamSeq) {
-            heap.retain_live(root);
-            heap.retain_live(root);
-            assert!(matches!(
-                heap.alloc_pam_seq_node_owned(Word::int(0), root, root),
-                Err(RtError::OutOfMemory { .. })
-            ));
-        }
+        let (_, root) = heap.tree_wrapper_root(cur, ObjTag::PamSeq)?;
+        heap.retain_live(root);
+        heap.retain_live(root);
+        assert!(matches!(
+            heap.alloc_pam_seq_node_owned(Word::int(0), root, root),
+            Err(RtError::OutOfMemory { .. })
+        ));
         heap.release_live(cur);
         assert_eq!(heap.live_objects(), 0);
+        Ok(())
     }
 }

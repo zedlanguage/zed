@@ -12,10 +12,12 @@ use crate::pvec::{
 use crate::word::Word;
 
 impl RtHeap {
-    /// Appends `val` to the end of persistent vector `old` in `O(1)` amortized time.
+    /// Appends `val` to the end of persistent vector `old` in `O(1)` amortized time
+    /// on standard radix-32 vectors (and `O(log n)` chunk-tree spine / amortized
+    /// 31-of-32 zero-allocation in-place leaf fills on unique chunk-tree vectors).
     ///
-    /// When `old` and its tail buffer are uniquely owned (`refcount == 1`) with spare
-    /// capacity (`< 32`), appends directly in place with zero heap allocation.
+    /// When `old` and its tail/rightmost leaf buffer are uniquely owned (`refcount == 1`)
+    /// with spare capacity (`< 32`), appends directly in place with zero heap allocation.
     /// Consumes one ownership reference to `old` on `Ok` and retains `val` on `Ok`.
     pub(crate) fn pvec_push_inner(&mut self, old: Word, val: Word) -> Result<Word, RtError> {
         let (old_ptr, body) = self.pvec_root_body(old)?;
@@ -23,7 +25,7 @@ impl RtHeap {
             self.header_inner(val)?;
         }
         if body.pad == PVEC_MODE_CHUNK_TREE {
-            return self.pvec_push_chunk_tree(old, body, val);
+            return self.pvec_push_chunk_tree(old, old_ptr, body, val);
         }
         self.retain_live(val);
         let target = PVecTarget {

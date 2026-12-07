@@ -21,6 +21,7 @@ use std::alloc::Layout;
 use std::ptr::NonNull;
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
+use crate::heap_atomic::rc_is_atomic;
 use crate::heap_raw::object_layout;
 use crate::iter_drop_raw::{
     ChildSource, dealloc_dead_node, dec_header_atomic_raw, dec_header_mut_raw,
@@ -334,6 +335,9 @@ impl RtHeap {
             return Ok(());
         }
         let ptr = Self::ptr_of(word)?;
+        if self.retire_quantum > 0 && !rc_is_atomic(Self::rc_load_raw(ptr)) {
+            return self.retire_drop_word(word, telemetry);
+        }
         let mut backend = MutDropBackend(self);
         drop_root_ptr(&mut backend, ptr, telemetry)
     }

@@ -4,13 +4,14 @@
 
 #![forbid(unsafe_code)]
 
+mod frontier;
 mod scoped;
 mod scoped_cycles;
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 
 use crate::dbsp::DbspError;
+pub use frontier::FrontierAntichain;
 pub use scoped::{ScopedEdgeSummary, ScopedPathGraph, ScopedPathSummary};
 
 /// Hierarchical reactive wave stamp `(epoch, c_1, ..., c_k)` matching
@@ -382,96 +383,4 @@ fn insert_minimal_summary(antichain: &mut Vec<PathSummary>, cand: PathSummary) -
     antichain.push(cand);
     antichain.sort();
     true
-}
-
-/// Live frontier antichain of minimal incomparable active [`WaveStamp`]s under `<=p`.
-#[derive(Clone, Debug, Default)]
-pub struct FrontierAntichain {
-    active: BTreeMap<WaveStamp, u64>,
-    frontier: Vec<WaveStamp>,
-}
-
-impl FrontierAntichain {
-    /// Creates an empty frontier with no active in-flight stamps.
-    #[inline]
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            active: BTreeMap::new(),
-            frontier: Vec::new(),
-        }
-    }
-
-    /// Returns the number of distinct active in-flight stamps.
-    #[inline]
-    #[must_use]
-    pub fn active_len(&self) -> usize {
-        self.active.len()
-    }
-
-    /// Borrows the sorted minimal incomparable frontier stamps under `<=p`.
-    #[inline]
-    #[must_use]
-    pub fn frontier(&self) -> &[WaveStamp] {
-        &self.frontier
-    }
-
-    /// Records one in-flight occurrence of `stamp` with checked counter arithmetic.
-    pub fn add_inflight(&mut self, stamp: WaveStamp) -> Result<(), DbspError> {
-        if let Some(count) = self.active.get_mut(&stamp) {
-            *count = count.checked_add(1).ok_or(DbspError::InvalidWaveOrder {
-                reason: "in-flight wave stamp refcount overflowed u64",
-            })?;
-            return Ok(());
-        }
-        self.active.insert(stamp.clone(), 1);
-        if !self.frontier.iter().any(|f| f.le_product(&stamp)) {
-            self.frontier.retain(|f| !stamp.le_product(f));
-            self.frontier.push(stamp);
-            self.frontier.sort();
-        }
-        Ok(())
-    }
-
-    /// Completes one in-flight occurrence of `stamp` with strong exception safety.
-    pub fn complete_inflight(&mut self, stamp: &WaveStamp) -> Result<(), DbspError> {
-        let Some(count) = self.active.get_mut(stamp) else {
-            return Err(DbspError::InvalidWaveOrder {
-                reason: "attempted to complete wave stamp that is not active",
-            });
-        };
-        if *count > 1 {
-            *count -= 1;
-            return Ok(());
-        }
-        let _ = self.active.remove(stamp);
-        if self.frontier.iter().any(|f| f == stamp) {
-            self.rebuild_frontier();
-        }
-        Ok(())
-    }
-
-    /// Returns `true` iff no active stamp `s` satisfies `s <=p target`.
-    #[must_use]
-    pub fn is_complete_product(&self, target: &WaveStamp) -> bool {
-        !self.frontier.iter().any(|f| f.le_product(target))
-    }
-
-    /// Returns `true` iff no active stamp `s` satisfies `s <=lex target` (`O(1)`).
-    #[must_use]
-    pub fn is_complete_lex(&self, target: &WaveStamp) -> bool {
-        self.active
-            .first_key_value()
-            .is_none_or(|(min_s, _)| min_s.cmp_lex(target) == Ordering::Greater)
-    }
-
-    fn rebuild_frontier(&mut self) {
-        self.frontier.clear();
-        for cand in self.active.keys() {
-            if !self.frontier.iter().any(|f| f.le_product(cand)) {
-                self.frontier.retain(|f| !cand.le_product(f));
-                self.frontier.push(cand.clone());
-            }
-        }
-    }
 }

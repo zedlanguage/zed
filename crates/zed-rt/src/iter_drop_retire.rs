@@ -9,6 +9,8 @@
 use std::alloc::Layout;
 use std::ptr::NonNull;
 
+mod heap_wiring;
+
 use crate::heap::{RcHeader, RtError, RtHeap};
 use crate::heap_raw::object_layout;
 use crate::iter_drop::layout_on_cycle;

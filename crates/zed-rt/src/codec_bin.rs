@@ -206,15 +206,17 @@ impl BinCodecError {
     }
 
     /// Maps this error to its canonical runtime failure atom [`Word`].
+    ///
+    /// Callers supply the codec-specific malformed-input atom (`bad_encoding_atom`,
+    /// e.g. `#badEncoding`) so wire/frame errors are never conflated with
+    /// `builtin_atom::CONTRACT_MISMATCH`.
     #[must_use]
-    pub const fn to_atom_word(self) -> Word {
+    pub const fn to_atom_word(self, bad_encoding_atom: u32) -> Word {
         match self {
             Self::BudgetExceeded { .. } => Word::atom(builtin_atom::ALLOC_FAILED),
             Self::InvalidConfig { .. } => Word::atom(builtin_atom::INVALID_LIMIT),
             Self::FrameTooLarge { .. } => Word::atom(builtin_atom::IO_TOO_LARGE),
-            Self::BadEncoding { .. } | Self::Truncated { .. } => {
-                Word::atom(builtin_atom::CONTRACT_MISMATCH)
-            }
+            Self::BadEncoding { .. } | Self::Truncated { .. } => Word::atom(bad_encoding_atom),
         }
     }
 }

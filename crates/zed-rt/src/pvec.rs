@@ -5,6 +5,7 @@
 //! (zero allocations on unique updates), iterative `O(1)`-stack traversal, and zero
 //! native recursion.
 
+pub(crate) mod chunk_inplace;
 pub(crate) mod chunk_ops;
 pub(crate) mod chunk_split;
 pub(crate) mod chunk_tree;
@@ -181,7 +182,7 @@ impl RtHeap {
             self.header_inner(val)?;
         }
         if body.pad == PVEC_MODE_CHUNK_TREE {
-            return self.pvec_set_chunk_tree(old, body, idx, val);
+            return self.pvec_set_chunk_tree(old, old_ptr, body, idx, val);
         }
         let Some(tail_ptr) = Self::opt_ptr(body.tail) else {
             return Err(RtError::OutOfBounds {

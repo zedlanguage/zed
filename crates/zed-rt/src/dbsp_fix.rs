@@ -22,6 +22,8 @@ use crate::zset::{ZArrangement, ZBatch};
 ///
 /// Verified fail-closed before every wave execution so runtime iteration limits
 /// backstop — rather than replace — compile-time monotonicity and convergence proofs.
+/// [`FixConfig::with_witness`] is the sole validated constructor; no convenience
+/// constructor silently fabricates an [`Self::ExplicitFuel`] witness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FixTerminationWitness {
     /// Missing compile-time witness: always rejected fail-closed before execution.
@@ -149,6 +151,26 @@ const fn is_zero_digest(digest: &[u8; 32]) -> bool {
 }
 
 /// Configuration controlling statically witnessed convergence of [`NestedFixRunner`].
+///
+/// Callers must pass an explicit [`FixTerminationWitness`] to [`Self::with_witness`];
+/// there is no witness-free `new(max_steps)` constructor:
+///
+/// ```compile_fail
+/// use zed_rt::FixConfig;
+/// let _ = FixConfig::new(8);
+/// ```
+///
+/// Unverified witnesses fail closed while explicit `@fuel(n)` witnesses are validated:
+///
+/// ```
+/// use zed_rt::FixConfig;
+/// use zed_rt::dbsp::FixTerminationWitness;
+///
+/// assert!(FixConfig::with_witness(8, FixTerminationWitness::Unverified).is_err());
+/// let cfg = FixConfig::with_witness(8, FixTerminationWitness::ExplicitFuel { fuel: 8 })?;
+/// assert_eq!(cfg.validate_witness()?, 8);
+/// # Ok::<(), zed_rt::DbspError>(())
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FixConfig {
     /// Maximum number of inner fixpoint iterations permitted per outer wave (`>= 1`).
@@ -158,15 +180,6 @@ pub struct FixConfig {
 }
 
 impl FixConfig {
-    /// Creates a validated [`FixConfig`] (`max_steps >= 1`) backed by an explicit
-    /// `@fuel(max_steps)` termination witness.
-    pub fn new(max_steps: usize) -> Result<Self, DbspError> {
-        Self::with_witness(
-            max_steps,
-            FixTerminationWitness::ExplicitFuel { fuel: max_steps },
-        )
-    }
-
     /// Creates a validated [`FixConfig`] binding `max_steps` to an explicit static
     /// [`FixTerminationWitness`], failing closed on any invalid or unverified witness.
     pub fn with_witness(

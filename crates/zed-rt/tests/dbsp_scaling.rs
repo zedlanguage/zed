@@ -23,9 +23,9 @@ use zed_benchkit::{
     WorkExpectation, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_rt::{
-    DbspDistinctPipeline, DbspError, DbspKWayJoinCircuit, LatePolicy, OrderMode, PathGraph,
-    PathSummary, TumblingWindow, WaveScheduler, WaveStamp, ZBatch, ZDelay, ZDifferentiator, ZEntry,
-    ZIntegrator,
+    DbspDistinctPipeline, DbspError, DbspKWayJoinCircuit, FrontierAntichain, LatePolicy, OrderMode,
+    PathGraph, PathSummary, TumblingWindow, WaveScheduler, WaveStamp, ZBatch, ZDelay,
+    ZDifferentiator, ZEntry, ZIntegrator,
 };
 
 #[global_allocator]
@@ -316,5 +316,93 @@ fn dbsp_hardware_pmu_scaling_suite() -> TestResult {
         }
         other => return Err(format!("expected WorkLimitExceeded, got {other:?}").into()),
     }
+    Ok(())
+}
+
+#[test]
+fn dbsp_frontier_concurrent_root_drain_1024_to_8192() -> TestResult {
+    let rep = check_scaling_fresh(
+        "dbsp_frontier_concurrent_root_drain_1024_to_8192",
+        1_024,
+        3,
+        |n| -> Result<(FrontierAntichain, usize), DbspError> {
+            let mut fr = FrontierAntichain::new();
+            for e in 0..n as u64 {
+                fr.add_inflight(WaveStamp::root(e))?;
+            }
+            Ok((fr, n))
+        },
+        |setup_res| -> Result<FrontierAntichain, DbspError> {
+            let (mut fr, n) = setup_res?;
+            for e in 0..n as u64 {
+                fr.complete_inflight(&WaveStamp::root(e))?;
+            }
+            assert_eq!(fr.active_len(), 0);
+            Ok(black_box(fr))
+        },
+    )?;
+    assert_linear(
+        &rep,
+        BytesExpectation::ExpectZero,
+        5.0,
+        PREFERRED_RATIO,
+        1.0,
+    )?;
+    Ok(())
+}
+
+struct Depth2WaveFixture {
+    sched: WaveScheduler<i64>,
+    blockers: Vec<WaveStamp>,
+    targets: Vec<WaveStamp>,
+}
+
+#[test]
+fn dbsp_wave_sched_concurrent_depth2_1024_to_8192() -> TestResult {
+    let rep = check_scaling_fresh(
+        "dbsp_wave_sched_concurrent_depth2_1024_to_8192",
+        1_024,
+        3,
+        |n| -> Result<Depth2WaveFixture, DbspError> {
+            let mut g = PathGraph::new(2, 2);
+            g.add_edge(0, 1, PathSummary::zero(2))?;
+            let mut sched = WaveScheduler::<i64>::from_graph(&g, OrderMode::Wave)?;
+            // Hold epoch-0 `(0, [0, 9])` active so every `(e, [0, 9])` for `e >= 1`
+            // is product-dominated out of `frontier()` and exercises `min_active_in_epoch`.
+            sched.mark_inflight(0, WaveStamp::new(0, vec![0, 9]))?;
+            let mut blockers = Vec::with_capacity(n);
+            let mut targets = Vec::with_capacity(n);
+            for e in 1..=(n as u64) {
+                let b = WaveStamp::new(e, vec![0, 9]);
+                let t = WaveStamp::new(e, vec![1, 0]);
+                sched.mark_inflight(0, b.clone())?;
+                blockers.push(b);
+                targets.push(t);
+            }
+            Ok(Depth2WaveFixture {
+                sched,
+                blockers,
+                targets,
+            })
+        },
+        |setup_res| -> Result<(Depth2WaveFixture, usize), DbspError> {
+            let mut fx = setup_res?;
+            let mut ready_count = 0usize;
+            for (b, t) in fx.blockers.iter().zip(&fx.targets) {
+                assert!(!fx.sched.is_sink_stamp_ready(1, t)?);
+                fx.sched.mark_complete(0, b)?;
+                assert!(fx.sched.is_sink_stamp_ready(1, t)?);
+                ready_count += 1;
+            }
+            Ok(black_box((fx, ready_count)))
+        },
+    )?;
+    assert_linear(
+        &rep,
+        BytesExpectation::MustAllocate,
+        5.0,
+        PREFERRED_RATIO,
+        PREFERRED_RATIO,
+    )?;
     Ok(())
 }

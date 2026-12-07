@@ -40,9 +40,20 @@ enum FloatOp<K> {
     Retract(K),
 }
 
-/// Keyed incremental floating-point accumulator guaranteeing **bit-identical**
-/// results against batch `CanonicalTree`, `Compensated`, and `Exact` reductions
-/// across inserts, updates, and retractions (`design/03-05 §5.3`).
+/// Keyed incremental float accumulator guaranteeing bit-identical results against
+/// batch `CanonicalTree`, `Compensated`, and `Exact` reductions (`design/03-05 §5.3`).
+///
+/// ```
+/// use zed_rt::{FloatFoldPolicy, ZFloatTree};
+/// let mut inc = ZFloatTree::<i64>::new();
+/// for (k, v) in [(10, 1e16), (30, -1e16), (20, 1.0), (20, 2.5)] { inc.insert_or_update(k, v)?; }
+/// inc.retract(&10)?;
+/// let batch = ZFloatTree::from_sorted([(20_i64, 2.5), (30_i64, -1e16)])?;
+/// for p in [FloatFoldPolicy::CanonicalTree, FloatFoldPolicy::Compensated, FloatFoldPolicy::Exact] {
+///     assert_eq!(inc.fold(p).to_bits(), batch.fold(p).to_bits());
+/// }
+/// # Ok::<(), zed_rt::ZSetError>(())
+/// ```
 pub struct ZFloatTree<K> {
     tree: PamTree<K, CanonF64, ExactF64Sum>,
     forest: CanonForest,
@@ -192,8 +203,9 @@ impl<K: Clone + Ord> ZFloatTree<K> {
 
     /// Inserts or replaces `key` with `val`, returning the previous value if any.
     ///
-    /// Runs in `O(log n)` for in-place updates and tail appends; mid-sequence inserts
-    /// preserve all untouched power-of-two prefix trees strictly below the insertion rank.
+    /// Runs in `O(log n)` for in-place updates and tail appends (`rank == n`), and
+    /// `O(log n + (n - r))` for rank-shifting inserts at rank `r < n` (preserving
+    /// untouched power-of-two prefix trees strictly below `r` and rebuilding `[r..n)`).
     pub fn insert_or_update(&mut self, key: K, val: f64) -> Result<Option<CanonF64>, ZSetError> {
         self.insert_or_update_with_budget(key, val, &mut None)
     }
@@ -237,6 +249,9 @@ impl<K: Clone + Ord> ZFloatTree<K> {
     }
 
     /// Retracts `key`, returning its removed value if present (strong exception safety).
+    ///
+    /// Runs in `O(log n)` for tail retractions (`rank == n - 1`) and `O(log n + (n - r))`
+    /// for rank-shifting retractions at `r < n - 1`, preserving prefix trees below `r`.
     pub fn retract(&mut self, key: &K) -> Result<Option<CanonF64>, ZSetError> {
         if self.tree.lookup(key).is_none() {
             return Ok(None);

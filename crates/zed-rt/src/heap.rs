@@ -10,7 +10,7 @@ pub use crate::heap_atomic::RC_FRAME_IMMORTAL;
 use crate::heap_atomic::{RC_COUNT_MASK, check_rc_live, rc_count_of, rc_is_atomic};
 pub use crate::heap_raw::RtError;
 use crate::heap_raw::object_layout;
-use crate::iter_drop::{DropTelemetry, IntrusiveDropQueue};
+use crate::iter_drop::{DropTelemetry, IntrusiveDropQueue, RetireQueue};
 use crate::word::Word;
 
 static NEXT_HEAP_ID: AtomicU64 = AtomicU64::new(1);
@@ -118,10 +118,12 @@ pub struct RtStats {
 #[derive(Debug, Default)]
 pub struct RtHeap {
     heap_id: u64,
-    stats: RtStats,
-    max_live_bytes: Option<u64>,
+    pub(crate) stats: RtStats,
+    pub(crate) max_live_bytes: Option<u64>,
     atomic_freed_objects: AtomicU64,
-    atomic_freed_bytes: AtomicU64,
+    pub(crate) atomic_freed_bytes: AtomicU64,
+    pub(crate) retire: RetireQueue,
+    pub(crate) retire_quantum: usize,
     _not_send_sync: PhantomData<*mut RcHeader>,
 }
 
@@ -143,6 +145,8 @@ impl RtHeap {
             max_live_bytes: None,
             atomic_freed_objects: AtomicU64::new(0),
             atomic_freed_bytes: AtomicU64::new(0),
+            retire: RetireQueue::new(),
+            retire_quantum: 0,
             _not_send_sync: PhantomData,
         }
     }
@@ -240,6 +244,13 @@ impl RtHeap {
         Ok(())
     }
 
+    #[inline]
+    pub(crate) fn current_live_bytes(&self) -> u64 {
+        self.stats
+            .live_bytes
+            .saturating_sub(self.atomic_freed_bytes.load(Ordering::Acquire))
+    }
+
     /// Reserves `bytes` of host-side memory (such as `FrameRing` `FullHistory` or sentinel
     /// buffers) against `max_live_bytes`, debiting `live_bytes` and updating `peak_live_bytes`
     /// so independent host buffers and heap allocations share one unified budget pool.
@@ -249,15 +260,7 @@ impl RtHeap {
         }
         self.ensure_heap_id();
         let size_u64 = bytes as u64;
-        let cur_live = self
-            .stats
-            .live_bytes
-            .saturating_sub(self.atomic_freed_bytes.load(Ordering::Acquire));
-        if let Some(limit) = self.max_live_bytes
-            && cur_live.saturating_add(size_u64) > limit
-        {
-            return Err(RtError::OutOfMemory { bytes });
-        }
+        let cur_live = self.budget_check_with_retire_relief(bytes)?;
         self.stats.live_bytes = self.stats.live_bytes.saturating_add(size_u64);
         let new_live = cur_live.saturating_add(size_u64);
         if new_live > self.stats.peak_live_bytes {
@@ -368,17 +371,7 @@ impl RtHeap {
         self.ensure_heap_id();
         let layout = object_layout(hdr.tag, hdr.cap)?;
         let size_u64 = layout.size() as u64;
-        let cur_live = self
-            .stats
-            .live_bytes
-            .saturating_sub(self.atomic_freed_bytes.load(Ordering::Acquire));
-        if let Some(limit) = self.max_live_bytes
-            && cur_live.saturating_add(size_u64) > limit
-        {
-            return Err(RtError::OutOfMemory {
-                bytes: layout.size(),
-            });
-        }
+        let cur_live = self.budget_check_with_retire_relief(layout.size())?;
         #[expect(
             unsafe_code,
             reason = "allocating a single contiguous [RcHeader | payload] block from global allocator"

@@ -2,18 +2,22 @@
 //! `pset`, zero-copy `Bytes`, and exact `Range`), enforcing `<= 9.0x` on retired
 //! instructions and heap bytes (and `<= 2.0x` on sublinear `O(m log(n/m + 1))` algebra).
 //!
-//! Fixtures are constructed outside the timed region and returned from measured
-//! closures so `Drop` / `dec_rc` teardown runs strictly after PMU and allocator
-//! counters stop.
+//! All fixtures are constructed strictly outside the timed region and returned by value
+//! from measured closures so `Drop` / `dec_rc` teardown and leak assertions execute
+//! strictly after PMU and allocator counters stop.
+
+use std::error::Error;
 
 use zed_benchkit::{
-    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling_allocating,
-    check_scaling_fresh,
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
+    WorkExpectation, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_rt::{RtError, RtHeap, Word};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
+
+type TestRes = Result<(), Box<dyn Error>>;
 
 fn require_int(w: Word) -> Result<i64, RtError> {
     w.as_int()
@@ -24,7 +28,7 @@ fn assert_preferred_scaling(
     report: &ScalingReport,
     expected_bytes: BytesExpectation,
     max_bytes_ratio: f64,
-) {
+) -> TestRes {
     eprintln!(
         "[scaling] {} ({:?}): work={:.2}x ({} -> {}), bytes={:?} ({} -> {})",
         report.name,
@@ -36,12 +40,7 @@ fn assert_preferred_scaling(
         report.bytes_small,
         report.bytes_large,
     );
-    assert!(
-        report.assert_bytes(expected_bytes).is_ok(),
-        "bytes expectation {:?} failed in `{}`: {report:?}",
-        expected_bytes,
-        report.name
-    );
+    report.assert_bytes(expected_bytes)?;
     assert!(
         !report.above_preferred && report.work_ratio <= PREFERRED_RATIO,
         "work ratio exceeded {PREFERRED_RATIO:.1}x in `{}`: {:.2}x",
@@ -56,6 +55,7 @@ fn assert_preferred_scaling(
             br
         );
     }
+    Ok(())
 }
 
 struct SingleWordFixture {
@@ -87,29 +87,38 @@ impl Drop for SingleWordFixture {
     }
 }
 
+fn setup_empty_pvec_fixture(n: usize) -> Result<SingleWordFixture, RtError> {
+    let mut heap = RtHeap::new();
+    let root = heap.alloc_pvec_empty()?;
+    Ok(SingleWordFixture {
+        heap,
+        root,
+        aux: Word::unit(),
+        size: n,
+        produced: Vec::new(),
+    })
+}
+
 #[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
-fn run_pvec_push_get_pop(n: usize) -> Result<i64, RtError> {
-    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+fn run_pvec_push_get_pop(mut fx: SingleWordFixture) -> Result<(SingleWordFixture, i64), RtError> {
+    // SAFETY: Test operates on live Words allocated in `fx.heap`.
     unsafe {
-        let mut heap = RtHeap::new();
-        let mut v = heap.alloc_pvec_empty()?;
+        let n = fx.size;
         for i in 0..n as i64 {
-            v = heap.pvec_push(v, Word::int(i))?;
+            fx.root = fx.heap.pvec_push(fx.root, Word::int(i))?;
         }
         let mut acc = 0i64;
         for i in 0..n as u64 {
             let idx = (i.wrapping_mul(37)) % (n as u64);
-            let elem = require_int(heap.pvec_get(v, idx)?)?;
+            let elem = require_int(fx.heap.pvec_get(fx.root, idx)?)?;
             acc = acc.wrapping_add(elem);
         }
         for _ in 0..n {
-            let (next, popped) = heap.pvec_pop(v)?;
+            let (next, popped) = fx.heap.pvec_pop(fx.root)?;
             acc = acc.wrapping_add(require_int(popped)?);
-            v = next;
+            fx.root = next;
         }
-        heap.dec_rc(v)?;
-        assert_eq!(heap.live_objects(), 0);
-        Ok(acc)
+        Ok((fx, acc))
     }
 }
 
@@ -166,20 +175,33 @@ fn run_pvec_shared_persistent_set_ops(
     }
 }
 
+fn setup_empty_pmap_fixture(n: usize) -> Result<SingleWordFixture, RtError> {
+    let mut heap = RtHeap::new();
+    let root = heap.alloc_pmap_empty()?;
+    Ok(SingleWordFixture {
+        heap,
+        root,
+        aux: Word::unit(),
+        size: n,
+        produced: Vec::new(),
+    })
+}
+
 #[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
-fn run_pmap_insert_lookup_remove(n: usize) -> Result<i64, RtError> {
-    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+fn run_pmap_insert_lookup_remove(
+    mut fx: SingleWordFixture,
+) -> Result<(SingleWordFixture, i64), RtError> {
+    // SAFETY: Test operates on live Words allocated in `fx.heap`.
     unsafe {
-        let mut heap = RtHeap::new();
-        let mut m = heap.alloc_pmap_empty()?;
+        let n = fx.size;
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         for i in 0..n as i64 {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             let key = (seed >> 16) as i64;
-            m = heap.pmap_insert(m, Word::int(key), Word::int(i))?;
+            fx.root = fx.heap.pmap_insert(fx.root, Word::int(key), Word::int(i))?;
         }
         let mut acc = 0i64;
-        for (k, v) in heap.pmap_entries(m)? {
+        for (k, v) in fx.heap.pmap_entries(fx.root)? {
             acc = acc
                 .wrapping_add(require_int(k)?)
                 .wrapping_add(require_int(v)?);
@@ -188,16 +210,15 @@ fn run_pmap_insert_lookup_remove(n: usize) -> Result<i64, RtError> {
         for _ in 0..(n / 2) {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             let key = (seed >> 16) as i64;
-            let v = heap
-                .pmap_get(m, Word::int(key))?
+            let v = fx
+                .heap
+                .pmap_get(fx.root, Word::int(key))?
                 .ok_or(RtError::NotHeapPtr { tag: 0 })?;
             acc = acc.wrapping_add(require_int(v)?);
-            let (next, _) = heap.pmap_remove(m, Word::int(key))?;
-            m = next;
+            let (next, _) = fx.heap.pmap_remove(fx.root, Word::int(key))?;
+            fx.root = next;
         }
-        heap.dec_rc(m)?;
-        assert_eq!(heap.live_objects(), 0);
-        Ok(acc)
+        Ok((fx, acc))
     }
 }
 
@@ -244,7 +265,7 @@ fn run_pmap_perceus_unique_update_ops(
 }
 
 #[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
-fn run_pset_algebra(n: usize) -> Result<u64, RtError> {
+fn setup_pset_algebra_fixture(n: usize) -> Result<SingleWordFixture, RtError> {
     // SAFETY: Test operates on live Words allocated in this test's RtHeap.
     unsafe {
         let mut heap = RtHeap::new();
@@ -255,15 +276,28 @@ fn run_pset_algebra(n: usize) -> Result<u64, RtError> {
             a = heap.pset_insert(a, Word::int(i))?;
             b = heap.pset_insert(b, Word::int(i + half))?;
         }
-        let u = heap.pset_union(a, b)?;
-        let inter = heap.pset_intersect(a, b)?;
-        let diff = heap.pset_diff(a, b)?;
-        let total = heap.pset_len(u)? + heap.pset_len(inter)? + heap.pset_len(diff)?;
-        for w in [a, b, u, inter, diff] {
-            heap.dec_rc(w)?;
-        }
-        assert_eq!(heap.live_objects(), 0);
-        Ok(total)
+        Ok(SingleWordFixture {
+            heap,
+            root: a,
+            aux: b,
+            size: n,
+            produced: Vec::with_capacity(3),
+        })
+    }
+}
+
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
+fn run_pset_algebra(mut fx: SingleWordFixture) -> Result<(SingleWordFixture, u64), RtError> {
+    // SAFETY: `fx.root` and `fx.aux` belong exclusively to `fx.heap`.
+    unsafe {
+        let u = fx.heap.pset_union(fx.root, fx.aux)?;
+        let inter = fx.heap.pset_intersect(fx.root, fx.aux)?;
+        let diff = fx.heap.pset_diff(fx.root, fx.aux)?;
+        let total = fx.heap.pset_len(u)? + fx.heap.pset_len(inter)? + fx.heap.pset_len(diff)?;
+        fx.produced.push(u);
+        fx.produced.push(inter);
+        fx.produced.push(diff);
+        Ok((fx, total))
     }
 }
 
@@ -307,27 +341,37 @@ fn run_bytes_zero_copy_reuse_slice(
     }
 }
 
+fn setup_range_fixture(n: usize) -> Result<SingleWordFixture, RtError> {
+    let mut heap = RtHeap::new();
+    let open = heap.alloc_range_open(10, 3)?;
+    Ok(SingleWordFixture {
+        heap,
+        root: open,
+        aux: Word::unit(),
+        size: n,
+        produced: Vec::with_capacity(1),
+    })
+}
+
 #[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
-fn run_range_index_and_iter(n: usize) -> Result<i64, RtError> {
-    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+fn run_range_index_and_iter(
+    mut fx: SingleWordFixture,
+) -> Result<(SingleWordFixture, i64), RtError> {
+    // SAFETY: `fx.root` belongs exclusively to `fx.heap`.
     unsafe {
-        let mut heap = RtHeap::new();
-        let open = heap.alloc_range_open(10, 3)?;
         let mut acc = 0i64;
-        for i in 0..n as u64 {
-            let v = heap.range_get(open, i)?;
+        for i in 0..fx.size as u64 {
+            let v = fx.heap.range_get(fx.root, i)?;
             acc = acc.wrapping_add(v);
-            assert!(heap.range_contains(open, v)?);
+            assert!(fx.heap.range_contains(fx.root, v)?);
             acc = acc.wrapping_add(1);
         }
-        let finite = heap.range_slice(open, 0, Some(n as u64))?;
-        for v in heap.range_iter(finite)? {
+        let finite = fx.heap.range_slice(fx.root, 0, Some(fx.size as u64))?;
+        for v in fx.heap.range_iter(finite)? {
             acc = acc.wrapping_add(v);
         }
-        heap.dec_rc(finite)?;
-        heap.dec_rc(open)?;
-        assert_eq!(heap.live_objects(), 0);
-        Ok(acc)
+        fx.produced.push(finite);
+        Ok((fx, acc))
     }
 }
 
@@ -456,128 +500,131 @@ fn run_sublinear_coll_op(
 }
 
 #[test]
-fn zed_rt_collections_scaling_suite() {
-    let r_push = check_scaling_allocating(
+fn rt_pvec_push_get_pop_scaling() -> TestRes {
+    let rep = check_scaling_fresh(
         "rt_pvec_push_get_pop",
         4_000,
         3,
-        |n| n,
-        |&n| run_pvec_push_get_pop(n).unwrap(),
-    )
-    .unwrap();
-    assert_preferred_scaling(&r_push, BytesExpectation::MustAllocate, PREFERRED_RATIO);
+        setup_empty_pvec_fixture,
+        |fx_res| -> Result<(SingleWordFixture, i64), RtError> { run_pvec_push_get_pop(fx_res?) },
+    )?;
+    assert_preferred_scaling(&rep, BytesExpectation::MustAllocate, PREFERRED_RATIO)
+}
 
-    let r_pvec_uniq = check_scaling_fresh(
+#[test]
+fn rt_pvec_perceus_unique_and_shared_set_scaling() -> TestRes {
+    let r_uniq = check_scaling_fresh(
         "rt_pvec_perceus_unique_set",
         2_048,
         3,
-        |n| setup_pvec_fixture(n, 0).unwrap(),
-        |fixture| run_pvec_perceus_unique_set(fixture).unwrap(),
-    )
-    .unwrap();
-    assert_preferred_scaling(&r_pvec_uniq, BytesExpectation::ExpectZero, 3.0);
+        |n| setup_pvec_fixture(n, 0),
+        |fx_res| -> Result<(SingleWordFixture, i64), RtError> {
+            run_pvec_perceus_unique_set(fx_res?)
+        },
+    )?;
+    assert_preferred_scaling(&r_uniq, BytesExpectation::ExpectZero, 3.0)?;
 
-    let r_pvec_shared_size = check_scaling_fresh(
+    let r_shared_size = check_scaling_fresh(
         "rt_pvec_shared_persistent_set_by_size",
         2_048,
         3,
-        |n| setup_pvec_fixture(n, 4_000).unwrap(),
-        |fixture| run_pvec_shared_persistent_set_ops(fixture, 4_000).unwrap(),
-    )
-    .unwrap();
-    assert_preferred_scaling(&r_pvec_shared_size, BytesExpectation::MustAllocate, 2.0);
-    assert!(
-        r_pvec_shared_size.work_ratio <= 2.0,
-        "shared persistent pvec_set must be sublinear O(log_32 N) in size: {:.2}x",
-        r_pvec_shared_size.work_ratio
-    );
+        |n| setup_pvec_fixture(n, 4_000),
+        |fx_res| -> Result<(SingleWordFixture, i64), RtError> {
+            run_pvec_shared_persistent_set_ops(fx_res?, 4_000)
+        },
+    )?;
+    assert_preferred_scaling(&r_shared_size, BytesExpectation::MustAllocate, 2.0)?;
+    r_shared_size.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 })?;
 
-    let r_pvec_shared_ops = check_scaling_fresh(
+    let r_shared_ops = check_scaling_fresh(
         "rt_pvec_shared_persistent_set_ops",
         2_000,
         3,
-        |ops| (setup_pvec_fixture(4_096, ops).unwrap(), ops),
-        |(fixture, ops)| run_pvec_shared_persistent_set_ops(fixture, ops).unwrap(),
-    )
-    .unwrap();
+        |ops| (setup_pvec_fixture(4_096, ops), ops),
+        |(fx_res, ops)| -> Result<(SingleWordFixture, i64), RtError> {
+            run_pvec_shared_persistent_set_ops(fx_res?, ops)
+        },
+    )?;
     assert_preferred_scaling(
-        &r_pvec_shared_ops,
+        &r_shared_ops,
         BytesExpectation::MustAllocate,
         PREFERRED_RATIO,
-    );
+    )
+}
 
-    let r_pmap_crud = check_scaling_allocating(
+#[test]
+fn rt_pmap_crud_and_perceus_unique_update_scaling() -> TestRes {
+    let r_crud = check_scaling_fresh(
         "rt_pmap_insert_lookup_remove",
         8_000,
         3,
-        |n| n,
-        |&n| run_pmap_insert_lookup_remove(n).unwrap(),
-    )
-    .unwrap();
-    assert_preferred_scaling(
-        &r_pmap_crud,
-        BytesExpectation::MustAllocate,
-        PREFERRED_RATIO,
-    );
+        setup_empty_pmap_fixture,
+        |fx_res| -> Result<(SingleWordFixture, i64), RtError> {
+            run_pmap_insert_lookup_remove(fx_res?)
+        },
+    )?;
+    assert_preferred_scaling(&r_crud, BytesExpectation::MustAllocate, PREFERRED_RATIO)?;
 
-    let r_pmap_uniq_size = check_scaling_fresh(
+    let r_uniq_size = check_scaling_fresh(
         "rt_pmap_perceus_unique_update_by_size",
         2_048,
         3,
-        |n| setup_pmap_fixture(n).unwrap(),
-        |fixture| run_pmap_perceus_unique_update_ops(fixture, 16_000).unwrap(),
-    )
-    .unwrap();
-    assert_preferred_scaling(&r_pmap_uniq_size, BytesExpectation::ExpectZero, 2.0);
-    assert!(
-        r_pmap_uniq_size.work_ratio <= 2.0,
-        "unique pmap_insert must be sublinear O(log N) in map size: {:.2}x",
-        r_pmap_uniq_size.work_ratio
-    );
+        setup_pmap_fixture,
+        |fx_res| -> Result<(SingleWordFixture, i64), RtError> {
+            run_pmap_perceus_unique_update_ops(fx_res?, 16_000)
+        },
+    )?;
+    assert_preferred_scaling(&r_uniq_size, BytesExpectation::ExpectZero, 2.0)?;
+    r_uniq_size.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 })?;
 
-    let r_pmap_uniq_ops = check_scaling_fresh(
+    let r_uniq_ops = check_scaling_fresh(
         "rt_pmap_perceus_unique_update_ops",
         4_000,
         3,
-        |ops| (setup_pmap_fixture(2_048).unwrap(), ops as i64),
-        |(fixture, ops)| run_pmap_perceus_unique_update_ops(fixture, ops).unwrap(),
-    )
-    .unwrap();
-    assert_preferred_scaling(&r_pmap_uniq_ops, BytesExpectation::ExpectZero, 2.0);
+        |ops| (setup_pmap_fixture(2_048), ops as i64),
+        |(fx_res, ops)| -> Result<(SingleWordFixture, i64), RtError> {
+            run_pmap_perceus_unique_update_ops(fx_res?, ops)
+        },
+    )?;
+    assert_preferred_scaling(&r_uniq_ops, BytesExpectation::ExpectZero, 2.0)
+}
 
-    let r_pset = check_scaling_allocating(
+#[test]
+fn rt_pset_bytes_and_range_scaling() -> TestRes {
+    let r_pset = check_scaling_fresh(
         "rt_pset_algebra",
         1_000,
         3,
-        |n| n,
-        |&n| run_pset_algebra(n).unwrap(),
-    )
-    .unwrap();
-    assert_preferred_scaling(&r_pset, BytesExpectation::MustAllocate, PREFERRED_RATIO);
+        setup_pset_algebra_fixture,
+        |fx_res| -> Result<(SingleWordFixture, u64), RtError> { run_pset_algebra(fx_res?) },
+    )?;
+    assert_preferred_scaling(&r_pset, BytesExpectation::MustAllocate, PREFERRED_RATIO)?;
 
     let r_bytes = check_scaling_fresh(
         "rt_bytes_zero_copy_reuse_slice",
         4_096,
         3,
-        |n| setup_bytes_fixture(n).unwrap(),
-        |fixture| run_bytes_zero_copy_reuse_slice(fixture).unwrap(),
-    )
-    .unwrap();
-    assert_preferred_scaling(&r_bytes, BytesExpectation::ExpectZero, 1.15);
+        setup_bytes_fixture,
+        |fx_res| -> Result<(SingleWordFixture, u64), RtError> {
+            run_bytes_zero_copy_reuse_slice(fx_res?)
+        },
+    )?;
+    assert_preferred_scaling(&r_bytes, BytesExpectation::ExpectZero, 1.15)?;
 
-    let r_range = check_scaling_allocating(
+    let r_range = check_scaling_fresh(
         "rt_range_index_and_iter",
         8_000,
         3,
-        |n| n,
-        |&n| run_range_index_and_iter(n).unwrap(),
-    )
-    .unwrap();
-    assert_preferred_scaling(&r_range, BytesExpectation::MustAllocate, 1.15);
+        setup_range_fixture,
+        |fx_res| -> Result<(SingleWordFixture, i64), RtError> { run_range_index_and_iter(fx_res?) },
+    )?;
+    assert_preferred_scaling(&r_range, BytesExpectation::MustAllocate, 1.15)?;
     assert_eq!(r_range.bytes_ratio, Some(1.0));
+    Ok(())
+}
 
-    // Individual O(m log(n/m + 1)) benchmarks for union, intersect, and diff across BOTH
-    // PMap and PSet in BOTH `(small, big)` and `(big, small)` orientations (zero in-closure teardown).
+#[test]
+fn rt_pmap_pset_sublinear_algebra_scaling() -> TestRes {
     let sublinear_cases: [(&str, bool, bool, u8); 12] = [
         ("rt_pmap_union_sublinear_small_left", false, true, 0),
         ("rt_pmap_union_sublinear_big_left", false, false, 0),
@@ -598,15 +645,41 @@ fn zed_rt_collections_scaling_suite() {
             name,
             2_048,
             3,
-            |n| setup_sublinear_coll_fixture(is_set, n, 16, iters).unwrap(),
-            |fx| run_sublinear_coll_op(fx, is_set, small_left, op_kind, iters).unwrap(),
-        )
-        .unwrap();
-        assert_preferred_scaling(&rep, BytesExpectation::MustAllocate, 2.0);
-        assert!(
-            rep.work_ratio <= 2.0,
-            "{name} must be sublinear O(m log(n/m + 1)): {:.2}x",
-            rep.work_ratio
-        );
+            |n| setup_sublinear_coll_fixture(is_set, n, 16, iters),
+            |fx_res| -> Result<(SublinearCollFixture, u64), RtError> {
+                run_sublinear_coll_op(fx_res?, is_set, small_left, op_kind, iters)
+            },
+        )?;
+        assert_preferred_scaling(&rep, BytesExpectation::MustAllocate, 2.0)?;
+        rep.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 })?;
     }
+    Ok(())
+}
+
+#[test]
+fn rt_collections_scaling_negative_controls() -> TestRes {
+    let neg_sub = check_scaling(
+        "collections_neg_linear_for_sublinear",
+        512,
+        3,
+        |n| (0..n as i64).collect::<Vec<_>>(),
+        |xs| black_box(xs.iter().copied().fold(0i64, i64::wrapping_add)),
+    )?;
+    assert!(matches!(
+        neg_sub.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 }),
+        Err(BenchError::SublinearLimitExceeded { .. })
+    ));
+
+    let neg_alloc = check_scaling(
+        "collections_neg_alloc_for_expect_zero",
+        64,
+        3,
+        |n| n,
+        |&n| black_box(vec![1u64; n]),
+    )?;
+    assert!(matches!(
+        neg_alloc.assert_bytes(BytesExpectation::ExpectZero),
+        Err(BenchError::UnexpectedAllocation { .. })
+    ));
+    Ok(())
 }

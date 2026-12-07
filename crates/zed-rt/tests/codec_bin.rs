@@ -82,8 +82,11 @@ fn scalar_int_and_ieee_float_roundtrip_endianness_and_canonical_nan() -> TestRes
         let trunc = decode_u16(&mut cur, endian).expect_err("empty cursor must truncate");
         assert_eq!(trunc.base_offset(), 100 + buf.len() as u64);
         assert_eq!(trunc.layer(), "u16");
-        assert_eq!(
-            trunc.to_atom_word(),
+        const BAD_ENC_ATOM: u32 = 0x1_0001;
+        assert_ne!(BAD_ENC_ATOM, builtin_atom::CONTRACT_MISMATCH);
+        assert_eq!(trunc.to_atom_word(BAD_ENC_ATOM), Word::atom(BAD_ENC_ATOM));
+        assert_ne!(
+            trunc.to_atom_word(BAD_ENC_ATOM),
             Word::atom(builtin_atom::CONTRACT_MISMATCH)
         );
     }
@@ -173,23 +176,35 @@ fn scalar_int_and_ieee_float_roundtrip_endianness_and_canonical_nan() -> TestRes
             why: "zero",
         },
     ];
+    const BAD_ENC_ATOM: u32 = 0x1_0001;
     for e in variants {
         assert!(!e.to_string().is_empty());
         assert!(!e.layer().is_empty());
         let rb = e.rebase(10);
         if matches!(e, BinCodecError::InvalidConfig { .. }) {
             assert_eq!(rb.base_offset(), 0);
-            assert_eq!(e.to_atom_word(), Word::atom(builtin_atom::INVALID_LIMIT));
+            assert_eq!(
+                e.to_atom_word(BAD_ENC_ATOM),
+                Word::atom(builtin_atom::INVALID_LIMIT)
+            );
         } else {
             assert_eq!(rb.base_offset(), e.base_offset() + 10);
         }
     }
     assert_eq!(
-        variants[2].to_atom_word(),
+        variants[0].to_atom_word(BAD_ENC_ATOM),
+        Word::atom(BAD_ENC_ATOM)
+    );
+    assert_eq!(
+        variants[1].to_atom_word(BAD_ENC_ATOM),
+        Word::atom(BAD_ENC_ATOM)
+    );
+    assert_eq!(
+        variants[2].to_atom_word(BAD_ENC_ATOM),
         Word::atom(builtin_atom::IO_TOO_LARGE)
     );
     assert_eq!(
-        variants[3].to_atom_word(),
+        variants[3].to_atom_word(BAD_ENC_ATOM),
         Word::atom(builtin_atom::ALLOC_FAILED)
     );
     Ok(())

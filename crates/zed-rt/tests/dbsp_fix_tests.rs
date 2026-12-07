@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
+use zed_rt::dbsp::FixTerminationWitness;
 use zed_rt::{DbspError, FixConfig, NestedFixRunner, WaveStamp, ZBatch, ZEntry, ZSetError};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -106,7 +107,7 @@ fn nested_fix_2d_cyclic_retractions_match_batch_lfp_oracle() -> TestResult {
         (24, 25),
     ];
 
-    let cfg = FixConfig::new(24)?;
+    let cfg = FixConfig::with_witness(24, FixTerminationWitness::ExplicitFuel { fuel: 24 })?;
     let mut runner = NestedFixRunner::<i64, ()>::new(cfg);
     assert_eq!(runner.config(), cfg);
     assert!(runner.is_empty());
@@ -240,10 +241,10 @@ fn nested_fix_2d_cyclic_retractions_match_batch_lfp_oracle() -> TestResult {
 #[test]
 fn nested_fix_fuel_overflow_cancellation_and_reset_safety() -> TestResult {
     assert!(matches!(
-        FixConfig::new(0),
+        FixConfig::with_witness(0, FixTerminationWitness::ExplicitFuel { fuel: 0 }),
         Err(DbspError::InvalidWaveOrder { .. })
     ));
-    let cfg = FixConfig::new(4)?;
+    let cfg = FixConfig::with_witness(4, FixTerminationWitness::ExplicitFuel { fuel: 4 })?;
     let mut runner = NestedFixRunner::<i64, ()>::new(cfg);
 
     // Wave 0: single-step seed with empty transition converges in 1 step.

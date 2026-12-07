@@ -163,11 +163,40 @@ pub(super) fn map_net_io(
             addr: addr.to_owned(),
         };
     }
-    let reason = IoReason::from_io_error(err).unwrap_or(IoReason::Busy);
+    let reason = IoReason::from_io_error(err)
+        .unwrap_or_else(|_| IoReason::Other(err.raw_os_error().unwrap_or(0)));
     NetError::Io {
         op,
         addr: addr.to_owned(),
         reason,
         text: err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_net_io_internal_os_faults_are_non_retryable_other() {
+        let ebadf = io::Error::from_raw_os_error(9);
+        let err = map_net_io("net.read", "127.0.0.1:0", &ebadf, false);
+        assert!(matches!(
+            err,
+            NetError::Io {
+                reason: IoReason::Other(9),
+                ..
+            }
+        ));
+        assert!(!IoReason::Other(9).is_retryable());
+        let eintr = io::Error::new(ErrorKind::Interrupted, "interrupted");
+        let err2 = map_net_io("net.read", "127.0.0.1:0", &eintr, false);
+        assert!(matches!(
+            err2,
+            NetError::Io {
+                reason: IoReason::Other(0),
+                ..
+            }
+        ));
     }
 }

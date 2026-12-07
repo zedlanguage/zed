@@ -68,14 +68,24 @@ impl RtHeap {
     }
 
     /// Functional point update on a `PVEC_MODE_CHUNK_TREE` vector in `O(log n)`.
-    /// Consumes `old` on `Ok` and retains `val` on `Ok`.
+    ///
+    /// Uses Perceus refcount-1 in-place reuse when `old`, the chunk-tree path, and the
+    /// target radix path are uniquely owned (`refcount == 1`). Consumes `old` on `Ok`
+    /// and retains `val` on `Ok`.
     pub(crate) fn pvec_set_chunk_tree(
         &mut self,
         old: Word,
+        old_ptr: NonNull<RcHeader>,
         body: PVecRootBody,
         mut idx: u64,
         val: Word,
     ) -> Result<Word, RtError> {
+        // Retain `val` before checking uniqueness so `val == old` falls back to copy.
+        self.retain_live(val);
+        if let Some(reused) = self.chunk_set_in_place(old, old_ptr, body, idx, val) {
+            return Ok(reused);
+        }
+        self.release_live(val);
         let mut path = [(
             ChunkNode {
                 chunk: ChunkPayload::empty(),
@@ -179,14 +189,34 @@ impl RtHeap {
     }
 
     /// Appends `val` to a `PVEC_MODE_CHUNK_TREE` vector in `O(log n)`.
-    /// Consumes `old` on `Ok` and retains `val` on `Ok`.
+    ///
+    /// When `old`, its rightmost chunk-tree spine, and its rightmost `shift == 0` leaf
+    /// are uniquely owned with spare capacity (`< 32`), appends directly in place with
+    /// zero heap allocation. Consumes `old` on `Ok` and retains `val` on `Ok`.
     pub(crate) fn pvec_push_chunk_tree(
         &mut self,
         old: Word,
+        old_ptr: NonNull<RcHeader>,
         body: PVecRootBody,
         val: Word,
     ) -> Result<Word, RtError> {
-        let leaf = self.alloc_pvec_node_retaining(&[val])?;
+        // Retain `val` before checking uniqueness so `val == old` falls back to copy.
+        self.retain_live(val);
+        match self.chunk_push_in_place(old, old_ptr, body, val) {
+            Ok(Some(reused)) => return Ok(reused),
+            Ok(None) => {}
+            Err(err) => {
+                self.release_live(val);
+                return Err(err);
+            }
+        }
+        let leaf = match self.alloc_pvec_node(&[val]) {
+            Ok(w) => w,
+            Err(err) => {
+                self.release_live(val);
+                return Err(err);
+            }
+        };
         self.retain_live(body.root);
         let new_root = self.chunk_tree_join_owned(
             body.root,
@@ -301,24 +331,20 @@ mod tests {
     use super::*;
     use crate::pvec::chunk_tree::ChunkPayload;
 
-    fn mk_leaf(heap: &mut RtHeap, v: i64) -> ChunkPayload {
-        let node = heap.alloc_pvec_node(&[Word::int(v)]).unwrap();
-        ChunkPayload {
-            node,
-            len: 1,
-            shift: 0,
+    type NodeSpec = (i64, usize, usize);
+
+    fn build_spec(h: &mut RtHeap, nodes: &[NodeSpec]) -> Result<Word, RtError> {
+        let mut built = vec![Word::unit(); nodes.len() + 1];
+        for (idx, &(v, l, r)) in nodes.iter().enumerate() {
+            let leaf = h.alloc_pvec_node(&[Word::int(v)])?;
+            let c = ChunkPayload {
+                node: leaf,
+                len: 1,
+                shift: 0,
+            };
+            built[idx + 1] = h.alloc_chunk_tree_node_owned(c, built[l], built[r])?;
         }
-    }
-
-    fn mk_node(heap: &mut RtHeap, v: i64, l: Word, r: Word) -> Word {
-        let c = mk_leaf(heap, v);
-        heap.alloc_chunk_tree_node_owned(c, l, r).unwrap()
-    }
-
-    fn mk_3(heap: &mut RtHeap, base: i64) -> Word {
-        let l = mk_node(heap, base, Word::unit(), Word::unit());
-        let r = mk_node(heap, base + 2, Word::unit(), Word::unit());
-        mk_node(heap, base + 1, l, r)
+        Ok(built[nodes.len()])
     }
 
     fn shrink_to(heap: &mut RtHeap, rem: usize) -> Vec<Word> {
@@ -332,53 +358,50 @@ mod tests {
         pads
     }
 
+    fn rotation_case_spec(case: u8) -> (&'static [NodeSpec], i64, &'static [NodeSpec]) {
+        match case {
+            0 => (
+                &[(1, 0, 0), (2, 0, 0), (4, 0, 0), (3, 2, 3), (0, 1, 4)],
+                10,
+                &[],
+            ),
+            1 => (
+                &[(1, 0, 0), (3, 0, 0), (2, 1, 2), (4, 0, 0), (0, 3, 4)],
+                10,
+                &[],
+            ),
+            2 => (
+                &[],
+                0,
+                &[(2, 0, 0), (4, 0, 0), (3, 1, 2), (5, 0, 0), (6, 3, 4)],
+            ),
+            3 => (
+                &[],
+                0,
+                &[(2, 0, 0), (3, 0, 0), (5, 0, 0), (4, 2, 3), (6, 1, 4)],
+            ),
+            _ => (
+                &[(0, 0, 0)],
+                -1,
+                &[(1, 0, 0), (2, 1, 0), (3, 2, 0), (4, 3, 0), (5, 4, 0)],
+            ),
+        }
+    }
+
     #[test]
-    fn chunk_tree_single_and_double_rotations_and_oom_cleanup() {
-        // 1. Exact LR double rotation (lw=6, rw=1, lrw=4 >= 2*llw=4) & RL double rotation,
-        //    plus single right/left rotation OOM sweeps and pop_min OOM sweeps!
-        //    Retain shared handles on `l` and `r` (rc >= 2) to model real persistent CoW sharing
-        //    so `release_live` does not return freed bytes before child allocations!
+    fn chunk_tree_single_and_double_rotations_and_oom_cleanup() -> Result<(), RtError> {
         for case in 0..5u8 {
+            let (l_spec, mid_v, r_spec) = rotation_case_spec(case);
             for extra in (0..512usize).step_by(16) {
                 let mut h = RtHeap::with_memory_limit(16 * 1024);
-                let (l, mid_v, r) = match case {
-                    0 => {
-                        // LR double rotation: left = (ll:1, lr:3), right = unit
-                        let ll = mk_node(&mut h, 1, Word::unit(), Word::unit());
-                        let lr = mk_3(&mut h, 2);
-                        (mk_node(&mut h, 0, ll, lr), 10, Word::unit())
-                    }
-                    1 => {
-                        // Single right rotation: left = (ll:3, lr:1), right = unit
-                        let ll = mk_3(&mut h, 1);
-                        let lr = mk_node(&mut h, 4, Word::unit(), Word::unit());
-                        (mk_node(&mut h, 0, ll, lr), 10, Word::unit())
-                    }
-                    2 => {
-                        // RL double rotation: left = unit, right = (rl:3, rr:1)
-                        let rl = mk_3(&mut h, 2);
-                        let rr = mk_node(&mut h, 5, Word::unit(), Word::unit());
-                        (Word::unit(), 0, mk_node(&mut h, 6, rl, rr))
-                    }
-                    3 => {
-                        // Single left rotation: left = unit, right = (rl:1, rr:3)
-                        let rl = mk_node(&mut h, 2, Word::unit(), Word::unit());
-                        let rr = mk_3(&mut h, 3);
-                        (Word::unit(), 0, mk_node(&mut h, 6, rl, rr))
-                    }
-                    _ => {
-                        // Deep 5-node left spine on right for `chunk_tree_pop_min_owned` OOM!
-                        let n1 = mk_node(&mut h, 1, Word::unit(), Word::unit());
-                        let n2 = mk_node(&mut h, 2, n1, Word::unit());
-                        let n3 = mk_node(&mut h, 3, n2, Word::unit());
-                        let n4 = mk_node(&mut h, 4, n3, Word::unit());
-                        let n5 = mk_node(&mut h, 5, n4, Word::unit());
-                        let l_one = mk_node(&mut h, 0, Word::unit(), Word::unit());
-                        (l_one, -1, n5)
-                    }
-                };
+                let l = build_spec(&mut h, l_spec)?;
+                let r = build_spec(&mut h, r_spec)?;
                 let mid = if mid_v >= 0 {
-                    Some(mk_leaf(&mut h, mid_v))
+                    Some(ChunkPayload {
+                        node: h.alloc_pvec_node(&[Word::int(mid_v)])?,
+                        len: 1,
+                        shift: 0,
+                    })
                 } else {
                     None
                 };
@@ -400,19 +423,22 @@ mod tests {
                 assert_eq!(h.live_objects(), 0);
             }
         }
+        Ok(())
+    }
 
-        // 2. Empty wrap_chunk_tree_pvec, empty chunk_tree_get, and 1-elem pop OOM!
+    #[test]
+    fn chunk_tree_empty_wrap_and_single_pop_oom_cleanup() -> Result<(), RtError> {
         let mut h = RtHeap::new();
         assert_eq!(h.chunk_tree_get(Word::unit(), 0), Word::unit());
-        let empty = h.wrap_chunk_tree_pvec(Word::unit()).unwrap();
-        assert_eq!(h.pvec_len_inner(empty).unwrap(), 0);
+        let empty = h.wrap_chunk_tree_pvec(Word::unit())?;
+        assert_eq!(h.pvec_len_inner(empty)?, 0);
         h.release_live(empty);
         assert_eq!(h.live_objects(), 0);
 
         for extra in (0..256usize).step_by(32) {
             let mut h1 = RtHeap::with_memory_limit(4 * 1024);
-            let single_root = mk_node(&mut h1, 42, Word::unit(), Word::unit());
-            let single_pv = h1.wrap_chunk_tree_pvec(single_root).unwrap();
+            let single_root = build_spec(&mut h1, &[(42, 0, 0)])?;
+            let single_pv = h1.wrap_chunk_tree_pvec(single_root)?;
             let pads = shrink_to(&mut h1, extra);
             match h1.pvec_pop_inner(single_pv) {
                 Ok((ev, v)) => {
@@ -426,5 +452,6 @@ mod tests {
             }
             assert_eq!(h1.live_objects(), 0);
         }
+        Ok(())
     }
 }

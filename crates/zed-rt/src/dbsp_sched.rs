@@ -111,6 +111,9 @@ impl<T> WaveScheduler<T> {
             if paths.is_empty() {
                 continue;
             }
+            if !check_lex && blocks_same_wave(frontier, paths, target)? {
+                return Ok(false);
+            }
             for active_stamp in frontier.frontier() {
                 for p in paths {
                     let reached = p.apply(active_stamp)?;
@@ -118,8 +121,6 @@ impl<T> WaveScheduler<T> {
                         reached.cmp_lex(target) != Ordering::Greater
                     } else {
                         reached.le_product(target)
-                            || (reached.epoch == target.epoch
-                                && reached.cmp_lex(target) != Ordering::Greater)
                     };
                     if blocks {
                         return Ok(false);
@@ -159,6 +160,26 @@ impl<T> WaveScheduler<T> {
         ready.sort_by(|a, b| a.0.cmp_lex(&b.0).then_with(|| a.1.cmp(&b.1)));
         Ok(ready.into_iter().map(|(s, _, v)| (s, v)).collect())
     }
+}
+
+fn blocks_same_wave(
+    frontier: &FrontierAntichain,
+    paths: &[PathSummary],
+    target: &WaveStamp,
+) -> Result<bool, DbspError> {
+    for p in paths {
+        let Some(need_epoch) = target.epoch.checked_sub(p.epoch_delta) else {
+            continue;
+        };
+        let Some(min_s) = frontier.min_active_in_epoch(need_epoch) else {
+            continue;
+        };
+        let reached = p.apply(min_s)?;
+        if reached.epoch == target.epoch && reached.cmp_lex(target) != Ordering::Greater {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Source provenance tag for `.merge` arrival-order streams (`design/03-05 §5.2`).
@@ -232,11 +253,15 @@ impl<A, B> MergeStream<A, B> {
     }
 }
 
-/// Slowly changing state signal (`s.latest`, `design/03-05 §5.2`) retaining only
-/// the most recent committed value without accumulating prior history.
+/// Slowly changing state signal (`s.latest`, `design/03-05 §5.2`) retaining the
+/// latest committed value plus the immediate prior wave slot so wave-pinned reads
+/// (`get_for_wave`) can observe the snapshot strictly preceding wave `t` without
+/// accumulating unbounded history.
 #[derive(Clone, Debug, Default)]
 pub struct LatestSignal<T> {
     current: Option<(WaveStamp, T)>,
+    previous: Option<(WaveStamp, T)>,
+    evicted: bool,
 }
 
 impl<T> LatestSignal<T> {
@@ -244,17 +269,38 @@ impl<T> LatestSignal<T> {
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
-        Self { current: None }
+        Self {
+            current: None,
+            previous: None,
+            evicted: false,
+        }
     }
 
     /// Commits a new value at `stamp`, rejecting out-of-order regressions under `<=lex`.
+    ///
+    /// Equal-stamp updates overwrite the current wave slot in place without shifting
+    /// `previous`; strictly greater stamps advance `current` and retain the immediate
+    /// prior wave slot for wave-pinned lookups via [`Self::get_for_wave`].
     pub fn commit(&mut self, stamp: WaveStamp, value: T) -> Result<(), DbspError> {
-        if let Some((prev, _)) = &self.current
-            && stamp.cmp_lex(prev) == Ordering::Less
-        {
-            return Err(DbspError::InvalidWaveOrder {
-                reason: "latest signal stamp regressed under canonical lexicographic order",
-            });
+        if let Some((cur_stamp, _)) = &self.current {
+            match stamp.cmp_lex(cur_stamp) {
+                Ordering::Less => {
+                    return Err(DbspError::InvalidWaveOrder {
+                        reason: "latest signal stamp regressed under canonical lexicographic order",
+                    });
+                }
+                Ordering::Equal => {
+                    self.current = Some((stamp, value));
+                    return Ok(());
+                }
+                Ordering::Greater => {
+                    if self.previous.is_some() {
+                        self.evicted = true;
+                    }
+                    self.previous = self.current.replace((stamp, value));
+                    return Ok(());
+                }
+            }
         }
         self.current = Some((stamp, value));
         Ok(())
@@ -265,5 +311,31 @@ impl<T> LatestSignal<T> {
     #[must_use]
     pub fn get(&self) -> Option<(&WaveStamp, &T)> {
         self.current.as_ref().map(|(s, v)| (s, v))
+    }
+
+    /// Borrows the newest committed snapshot whose stamp is strictly less than `wave`
+    /// under `<=lex` (`s <lex wave`), pinning reads of wave `t` to the committed state
+    /// strictly before `t` even after wave `t` has committed.
+    ///
+    /// Returns `Ok(None)` when no earlier snapshot existed yet, or
+    /// `Err(DbspError::InvalidWaveOrder { .. })` when an earlier snapshot strictly
+    /// preceding `wave` was already evicted from the two-slot window.
+    pub fn get_for_wave(&self, wave: &WaveStamp) -> Result<Option<(&WaveStamp, &T)>, DbspError> {
+        if let Some((s, v)) = &self.current
+            && s.cmp_lex(wave) == Ordering::Less
+        {
+            return Ok(Some((s, v)));
+        }
+        if let Some((s, v)) = &self.previous
+            && s.cmp_lex(wave) == Ordering::Less
+        {
+            return Ok(Some((s, v)));
+        }
+        if self.evicted {
+            return Err(DbspError::InvalidWaveOrder {
+                reason: "latest signal snapshot strictly before requested wave was evicted",
+            });
+        }
+        Ok(None)
     }
 }
