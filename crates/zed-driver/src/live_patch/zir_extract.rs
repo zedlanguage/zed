@@ -62,7 +62,6 @@ pub(crate) fn extract_validated_zir_specs(
         .iter_enumerated()
         .map(|(_, f)| interner.resolve(f.name).unwrap_or("<anon>").to_owned())
         .collect();
-    let pure_caps = PortCaps::deny_all();
     let mut func_sig_hashes = Vec::with_capacity(func_names.len());
     let mut meta = Vec::with_capacity(func_names.len());
     for (idx, (_, func)) in module.funcs.iter_enumerated().enumerate() {
@@ -70,8 +69,8 @@ pub(crate) fn extract_validated_zir_specs(
         let Some(region) = module.regions.get(func.body) else {
             continue;
         };
-        let (reads_ext, writes_ext, callees) =
-            scan_func_effects_and_callees(module, func.body, &func_names);
+        let (reads_ext, writes_ext, required_caps, callees) =
+            scan_func_effects_and_callees(module, func.body, &func_names, interner)?;
         let sig_hash = compute_zir_sig_hash(
             name,
             region,
@@ -79,10 +78,10 @@ pub(crate) fn extract_validated_zir_specs(
             interner,
             reads_ext,
             writes_ext,
-            &pure_caps,
+            &required_caps,
         );
         func_sig_hashes.push(sig_hash);
-        meta.push((reads_ext, writes_ext, callees));
+        meta.push((reads_ext, writes_ext, required_caps, callees));
     }
     build_fn_specs(module, interner, &func_names, &func_sig_hashes, meta)
 }
@@ -92,10 +91,10 @@ fn build_fn_specs(
     interner: &Interner,
     func_names: &[String],
     func_sig_hashes: &[Digest],
-    meta: Vec<(bool, bool, Vec<String>)>,
+    meta: Vec<(bool, bool, PortCaps, Vec<String>)>,
 ) -> Result<Vec<(FnPatchSpec, Vec<String>)>, LivePatchError> {
     let mut out = Vec::with_capacity(module.funcs.len());
-    for ((idx, (_, func)), (reads_external, writes_external, callee_names)) in
+    for ((idx, (_, func)), (reads_external, writes_external, required_caps, callee_names)) in
         module.funcs.iter_enumerated().enumerate().zip(meta)
     {
         let name = func_names[idx].clone();
@@ -117,7 +116,7 @@ fn build_fn_specs(
             alpha_hash,
             verified_zir_digest: zh.finish(),
             tier: CodeTier::NativeCodePage,
-            required_caps: PortCaps::deny_all(),
+            required_caps,
             reads_external,
             writes_external,
             code_bytes: region_nodes * 16 + 64,
@@ -132,8 +131,10 @@ pub(crate) fn scan_func_effects_and_callees(
     module: &ZirModule,
     body: RegionId,
     func_names: &[String],
-) -> (bool, bool, Vec<String>) {
+    interner: &Interner,
+) -> Result<(bool, bool, PortCaps, Vec<String>), LivePatchError> {
     let (mut reads, mut writes) = (false, false);
+    let mut caps = PortCaps::deny_all();
     let mut callees = BTreeSet::new();
     let mut work = vec![body];
     while let Some(rid) = work.pop() {
@@ -152,19 +153,34 @@ pub(crate) fn scan_func_effects_and_callees(
                         callees.insert(cname.clone());
                     }
                 }
-                NodeKind::PortCall { op, .. } => match op {
-                    PortOp::Read => reads = true,
-                    PortOp::Push => writes = true,
-                    PortOp::Sync => {
-                        reads = true;
-                        writes = true;
+                NodeKind::PortCall { op, port } => {
+                    match op {
+                        PortOp::Read => reads = true,
+                        PortOp::Push => writes = true,
+                        PortOp::Sync => {
+                            reads = true;
+                            writes = true;
+                        }
                     }
-                },
+                    let port_name = interner.resolve(port).unwrap_or("<unknown>");
+                    match port_name {
+                        "stdin" => caps.stdin = true,
+                        "stdout" => caps.stdout = true,
+                        "stderr" => caps.stderr = true,
+                        "clock" => caps.clock = true,
+                        "log" => caps.log = true,
+                        other => {
+                            return Err(LivePatchError::CapabilityDenied {
+                                reason: format!("unmapped port `{other}`"),
+                            });
+                        }
+                    }
+                }
                 kind => push_node_child_regions(module, kind, &mut work),
             }
         }
     }
-    (reads, writes, callees.into_iter().collect())
+    Ok((reads, writes, caps, callees.into_iter().collect()))
 }
 
 fn push_node_child_regions(module: &ZirModule, kind: NodeKind, work: &mut Vec<RegionId>) {

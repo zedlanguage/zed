@@ -6,11 +6,9 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use zed_hash::Digest;
-use zed_rt::PortCaps;
 
-use crate::live_patch::code_table::{
-    FnPatchSpec, LiveCodeTable, LiveFnSlot, verify_patch_authority,
-};
+use crate::live_patch::code_table::{FnPatchSpec, LiveCodeTable, LiveFnSlot};
+use crate::live_patch::txn::{PatchUndo, verify_patch_authority};
 use crate::live_patch::types::{
     ChangeCheckpoint, FnSlotId, HandleId, LivePatchCap, LivePatchError,
 };
@@ -47,7 +45,15 @@ impl LiveCodeTable {
         edits: &[(FnSlotId, FnPatchSpec)],
         downstream_recheck: DownstreamRecheck<'_>,
     ) -> Result<ReactiveDiffPlan, LivePatchError> {
-        self.apply_reactive_specs_inner(cap, edits, Some(downstream_recheck))
+        let mut undo = PatchUndo::new(self);
+        match self.apply_reactive_specs_inner(cap, edits, Some(downstream_recheck), Some(&mut undo))
+        {
+            Ok(plan) => Ok(plan),
+            Err(err) => {
+                rollback_code_only(self, undo);
+                Err(err)
+            }
+        }
     }
 
     pub(crate) fn apply_reactive_specs_inner(
@@ -55,6 +61,7 @@ impl LiveCodeTable {
         cap: &LivePatchCap,
         edits: &[(FnSlotId, FnPatchSpec)],
         downstream_recheck: Option<DownstreamRecheck<'_>>,
+        mut undo: Option<&mut PatchUndo>,
     ) -> Result<ReactiveDiffPlan, LivePatchError> {
         let mut validated = Vec::with_capacity(edits.len());
         for &(slot, ref spec) in edits {
@@ -81,12 +88,23 @@ impl LiveCodeTable {
                 spec,
                 &mut plan,
                 &mut interface_seeds,
+                undo.as_deref_mut(),
             );
         }
-        self.propagate_interface_cone(&mut interface_seeds, downstream_recheck, &mut plan)?;
+        self.propagate_interface_cone(
+            cap,
+            &mut interface_seeds,
+            downstream_recheck,
+            &mut plan,
+            undo,
+        )?;
         Ok(plan)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "classifies one direct edit with optional transactional undo logging"
+    )]
     fn classify_direct_edit(
         &mut self,
         slot: FnSlotId,
@@ -95,13 +113,14 @@ impl LiveCodeTable {
         spec: &FnPatchSpec,
         plan: &mut ReactiveDiffPlan,
         interface_seeds: &mut VecDeque<FnSlotId>,
+        undo: Option<&mut PatchUndo>,
     ) {
         if old_sig == spec.sig_hash && old_alpha == spec.alpha_hash {
             plan.alpha_cutoff.push(slot);
             return;
         }
         let sig_unchanged = old_sig == spec.sig_hash;
-        let callers = self.swap_slot_code(slot, spec, plan);
+        let callers = self.swap_slot_code_with_undo(slot, spec, plan, undo);
         if sig_unchanged {
             if plan.checkpoint == ChangeCheckpoint::AlphaCutoff {
                 plan.checkpoint = ChangeCheckpoint::BodyOnlyCutoff;
@@ -116,9 +135,11 @@ impl LiveCodeTable {
 
     fn propagate_interface_cone(
         &mut self,
+        cap: &LivePatchCap,
         queue: &mut VecDeque<FnSlotId>,
         downstream_recheck: Option<DownstreamRecheck<'_>>,
         plan: &mut ReactiveDiffPlan,
+        mut undo: Option<&mut PatchUndo>,
     ) -> Result<(), LivePatchError> {
         let mut visited = plan.changed_slots.clone();
         while let Some(caller_id) = queue.pop_front() {
@@ -152,16 +173,33 @@ impl LiveCodeTable {
                 alpha_hash: new_alpha,
                 verified_zir_digest: new_alpha,
                 tier: cur.tier,
-                required_caps: PortCaps::deny_all(),
+                required_caps: cur.required_caps.clone(),
                 reads_external: cur.reads_external,
                 writes_external: cur.writes_external,
                 code_bytes: cur.code_page.as_ref().map_or(64, |p| p.code_bytes),
                 callees: cur.callees.clone(),
             };
-            let next_callers = self.swap_slot_code(caller_id, &recompiled, plan);
+            verify_patch_authority(cap, &recompiled)?;
+            let next_callers =
+                self.swap_slot_code_with_undo(caller_id, &recompiled, plan, undo.as_deref_mut());
             plan.interface_dirty_cone.push(caller_id);
             queue.extend(next_callers);
         }
         Ok(())
     }
+}
+
+pub(crate) fn rollback_code_only(code: &mut LiveCodeTable, undo: PatchUndo) {
+    for (slot, name) in undo.added_slots {
+        code.slots.remove(&slot);
+        code.by_name.remove(&name);
+    }
+    for (slot, pre) in undo.slot_pre {
+        code.slots.insert(slot, pre);
+    }
+    for (name, slot) in undo.removed_names {
+        code.by_name.insert(name, slot);
+    }
+    code.retired_pages.truncate(undo.retired_mark);
+    code.current_epoch = undo.epoch_mark;
 }

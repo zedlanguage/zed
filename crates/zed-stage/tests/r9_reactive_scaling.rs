@@ -20,10 +20,12 @@ use zed_benchkit::{
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
-use zed_stage::reactive::{ReactivityPlan, ReactivityProfile, WaveRootSpec, plan_reactivity};
+use zed_stage::reactive::{
+    ChangeStratum, ReactivityPlan, ReactivityProfile, WaveRootSpec, plan_reactivity,
+};
 use zed_zir::{
-    ConstVal, CostHint, EdgeFact, ModuleBuilder, NodeId, ParamSpec, PrimOp, ZirError, ZirModule,
-    ZirType,
+    ApplyTarget, ConstVal, CostHint, EdgeFact, ModuleBuilder, NodeId, ParamSpec, PortOp, PrimOp,
+    ZirError, ZirModule, ZirType,
 };
 
 #[global_allocator]
@@ -247,4 +249,136 @@ fn r9_reactive_scaling_negative_controls_fail_as_expected() -> BenchRes {
         Err(BenchError::SublinearLimitExceeded { .. })
     ));
     Ok(())
+}
+
+fn try_build_diamond_fixture(layers: usize) -> Result<PlanFixture, ZirError> {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let sp = Span::synthetic();
+    let (_, body, params) = b.begin_function(
+        interner.intern("diamond_scale"),
+        &[ParamSpec::typed(None, ZirType::Int)],
+        true,
+        sp,
+    )?;
+    let mut spec = WaveRootSpec::default();
+    spec.wave_values.insert(params[0]);
+    let mut cost_f = EdgeFact::typed(ZirType::Int);
+    cost_f.cost = CostHint::Constant(10);
+    let (mut va, mut vb) = (params[0], params[0]);
+    for _ in 0..layers {
+        let (_, na) = b.emit_prim(body, PrimOp::Add, &[va, vb], cost_f.clone(), sp)?;
+        let (_, nb) = b.emit_prim(body, PrimOp::Sub, &[va, vb], cost_f.clone(), sp)?;
+        (va, vb) = (na, nb);
+    }
+    b.set_region_results(body, &[va])?;
+    Ok(PlanFixture {
+        module: b.finish(),
+        spec,
+        profile: ReactivityProfile::balanced(),
+    })
+}
+
+fn try_build_call_chain_fixture(depth: usize) -> Result<(PlanFixture, NodeId), ZirError> {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let sp = Span::synthetic();
+    let p_sym = interner.intern("stdout");
+    let st_fact = EdgeFact::typed(ZirType::State(p_sym));
+    let (mut prev_f, r0, p0) = b.begin_function(
+        interner.intern("leaf_io"),
+        &[ParamSpec::new(st_fact.clone())],
+        false,
+        sp,
+    )?;
+    let (_, c_pay) = b.emit_const(
+        r0,
+        ConstVal::Int(Int::from(1)),
+        EdgeFact::typed(ZirType::Int),
+        sp,
+    )?;
+    let (_, o0) = b.emit_port_call(
+        r0,
+        p_sym,
+        PortOp::Push,
+        &[p0[0], c_pay],
+        std::slice::from_ref(&st_fact),
+        sp,
+    )?;
+    b.set_region_results(r0, &[o0[0]])?;
+    let mut root_apply = NodeId(0);
+    for i in 1..depth {
+        let is_entry = i + 1 == depth;
+        let name = interner.intern(&format!("f_{i}"));
+        let (fid, reg, ps) =
+            b.begin_function(name, &[ParamSpec::new(st_fact.clone())], is_entry, sp)?;
+        let (nid, outs) = b.emit_apply(
+            reg,
+            ApplyTarget::Direct(prev_f),
+            &[ps[0]],
+            std::slice::from_ref(&st_fact),
+            sp,
+        )?;
+        b.set_region_results(reg, &[outs[0]])?;
+        prev_f = fid;
+        root_apply = nid;
+    }
+    b.set_entry(prev_f);
+    Ok((
+        PlanFixture {
+            module: b.finish(),
+            spec: WaveRootSpec::default(),
+            profile: ReactivityProfile::balanced(),
+        },
+        root_apply,
+    ))
+}
+
+#[test]
+fn r9_reactive_p1_5_diamond_and_p0_3_call_chain_linear_64_to_512() -> BenchRes {
+    let d_rep = check_scaling(
+        "r9_reactive_p1_5_diamond_chain_64_to_512",
+        64,
+        5,
+        |n| try_build_diamond_fixture(n).ok(),
+        |fx_opt| {
+            let Some(fx) = fx_opt else { return 0u64 };
+            let res = plan_reactivity(&fx.module, &fx.spec, &fx.profile);
+            assert!(res.is_ok(), "diamond plan failed: {res:?}");
+            let max_saved = res
+                .map(|p| {
+                    p.remarks
+                        .iter()
+                        .map(|r| r.est_cycles_saved)
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            assert!(max_saved < 10_000_000, "diamond cost blew up: {max_saved}");
+            black_box(max_saved)
+        },
+    )?;
+    log_and_assert_linear(&d_rep, BytesExpectation::MustAllocate)?;
+
+    let c_rep = check_scaling(
+        "r9_reactive_p0_3_call_chain_64_to_512",
+        64,
+        5,
+        |n| try_build_call_chain_fixture(n).ok(),
+        |fx_opt| {
+            let Some((fx, root_apply)) = fx_opt else {
+                return 0usize;
+            };
+            let res = plan_reactivity(&fx.module, &fx.spec, &fx.profile);
+            assert!(res.is_ok(), "call plan failed: {res:?}");
+            let len = res
+                .map(|p| {
+                    assert_eq!(p.stratum_of(*root_apply), Some(ChangeStratum::HotTransient));
+                    p.node_actions.len()
+                })
+                .unwrap_or(0);
+            black_box(len)
+        },
+    )?;
+    log_and_assert_linear(&c_rep, BytesExpectation::MustAllocate)
 }

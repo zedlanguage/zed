@@ -4,8 +4,10 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
-use zed_zir::{NodeId, NodeKind, Purity, RegionId, RegionKind, ValueId, ZirModule};
+use zed_hash::FastHashSet;
+use zed_zir::{ApplyTarget, FuncId, NodeId, NodeKind, RegionId, RegionKind, ValueId, ZirModule};
 
+use super::effects::{compute_func_impurity, node_has_impure_output, node_touches_state};
 use super::model::{ChangeStratum, ReactivePlanError, WaveRootSpec};
 
 /// Mutable SSA value lattice and taint arrays updated during monotone propagation.
@@ -117,11 +119,62 @@ pub(super) fn seed_initial_facts(
     node_untrusted: &mut [bool],
     node_impure: &mut [bool],
 ) {
-    for (_, reg) in module.regions.iter_enumerated() {
-        if matches!(reg.kind, RegionKind::Function | RegionKind::Lambda) {
-            for &p in &reg.params {
-                vals.strata[p.index()] = vals.strata[p.index()].join(ChangeStratum::InitOnce);
+    seed_param_and_value_facts(module, spec, vals);
+    seed_node_facts(
+        module,
+        spec,
+        region_loop_depth,
+        region_in_crypto,
+        vals,
+        node_strata,
+        node_secret,
+        node_untrusted,
+        node_impure,
+    );
+}
+
+fn seed_param_and_value_facts(module: &ZirModule, spec: &WaveRootSpec, vals: &mut ValueState) {
+    let called_funcs: FastHashSet<FuncId> = module
+        .nodes
+        .iter_enumerated()
+        .filter_map(|(_, n)| match n.kind {
+            NodeKind::Apply {
+                target: ApplyTarget::Direct(fid),
+            } => Some(fid),
+            _ => None,
+        })
+        .collect();
+    let mut called_body_regions = FastHashSet::default();
+    for (fid, func) in module.funcs.iter_enumerated() {
+        if called_funcs.contains(&fid) {
+            called_body_regions.insert(func.body);
+        }
+    }
+    let wave_stratum = ChangeStratum::WaveReactive(spec.wave_depth);
+    for (rid, reg) in module.regions.iter_enumerated() {
+        match reg.kind {
+            RegionKind::Function => {
+                let is_called = called_body_regions.contains(&rid);
+                for &p in &reg.params {
+                    let seed = if is_called && !spec.init_once_values.contains(&p) {
+                        wave_stratum
+                    } else {
+                        ChangeStratum::InitOnce
+                    };
+                    vals.strata[p.index()] = vals.strata[p.index()].join(seed);
+                }
             }
+            RegionKind::Lambda => {
+                for &p in &reg.params {
+                    let seed = if spec.init_once_values.contains(&p) {
+                        ChangeStratum::InitOnce
+                    } else {
+                        wave_stratum
+                    };
+                    vals.strata[p.index()] = vals.strata[p.index()].join(seed);
+                }
+            }
+            _ => {}
         }
     }
     for &v in &spec.init_once_values {
@@ -131,8 +184,7 @@ pub(super) fn seed_initial_facts(
         vals.strata[v.index()] = vals.strata[v.index()].join(ChangeStratum::LoopInvariant(d));
     }
     for &v in &spec.wave_values {
-        vals.strata[v.index()] =
-            vals.strata[v.index()].join(ChangeStratum::WaveReactive(spec.wave_depth));
+        vals.strata[v.index()] = vals.strata[v.index()].join(wave_stratum);
     }
     for &v in &spec.secret_values {
         vals.secret[v.index()] = true;
@@ -141,16 +193,44 @@ pub(super) fn seed_initial_facts(
     for &v in &spec.untrusted_values {
         vals.untrusted[v.index()] = true;
     }
+}
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "populates node-level impurity, secret, untrusted, and loop-induction seed facts"
+)]
+fn seed_node_facts(
+    module: &ZirModule,
+    spec: &WaveRootSpec,
+    region_loop_depth: &[u16],
+    region_in_crypto: &[bool],
+    vals: &mut ValueState,
+    node_strata: &mut [ChangeStratum],
+    node_secret: &mut [bool],
+    node_untrusted: &mut [bool],
+    node_impure: &mut [bool],
+) {
+    let func_impure = compute_func_impurity(module);
     for (nid, node) in module.nodes.iter_enumerated() {
         let idx = nid.index();
         let is_port = matches!(node.kind, NodeKind::PortCall { .. });
-        let out_impure = module.node_outputs(nid).unwrap_or(&[]).iter().any(|&v| {
-            module
-                .edge_fact(v)
-                .is_some_and(|f| f.purity != Purity::Pure)
-        });
-        if is_port || out_impure || spec.impure_nodes.contains(&nid) {
+        let impure_apply = match node.kind {
+            NodeKind::Apply {
+                target: ApplyTarget::Indirect,
+            } => true,
+            NodeKind::Apply {
+                target: ApplyTarget::Direct(fid),
+            } => func_impure.get(fid.index()).copied().unwrap_or(true),
+            _ => false,
+        };
+        let out_impure = node_has_impure_output(module, nid);
+        let touches_state = node_touches_state(module, nid);
+        if is_port
+            || impure_apply
+            || out_impure
+            || touches_state
+            || spec.impure_nodes.contains(&nid)
+        {
             node_impure[idx] = true;
             node_strata[idx] = ChangeStratum::HotTransient;
         }

@@ -166,10 +166,18 @@ fn hash_heap_children<'a>(
                 stack.push(val);
             }
         }),
-        _ => heap.inspect_header(cur).map(|hdr| {
-            h.write_u8(hdr.aux);
-            h.write_u32(u32::from(hdr.flags));
-            h.write_u32(hdr.len);
+        ObjTag::Closure => heap.inspect_closure_parts(cur).map(|(code, arity, caps)| {
+            h.write_u64(code);
+            h.write_u32(u32::from(arity));
+            h.write_u64(caps.len() as u64);
+            for c in caps.into_iter().rev() {
+                stack.push(c);
+            }
         }),
+        ObjTag::PVecNode | ObjTag::PMapNode | ObjTag::PamSeqNode => {
+            Err(zed_rt::RtError::RefCount {
+                reason: "internal collection node cannot be content-hashed directly",
+            })
+        }
     }
 }

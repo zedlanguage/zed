@@ -12,7 +12,7 @@ use zed_zir::{ElseArm, FuncId, NodeId, NodeKind, ParBoolOp, RegionId, ValueId, Z
 
 use crate::live_eval::interp_ctrl::{EvalVal, bind_first_out, const_to_value};
 use crate::live_eval::interp_prim::{estimate_value_bytes, eval_zir_prim};
-use crate::live_eval::interp_topo::compute_module_topo_orders;
+use crate::live_eval::interp_topo::{compute_module_topo_orders, interp_supports_module};
 use crate::live_eval::types::{LiveEvalError, VerifiedZirArtifact, invalid_zir_err};
 
 pub(super) struct InterpFrame {
@@ -21,6 +21,7 @@ pub(super) struct InterpFrame {
     pub(super) locals: FastHashMap<ValueId, EvalVal>,
     pub(super) kind: FrameKind,
     pub(super) is_call: bool,
+    pub(super) charged: usize,
 }
 
 pub(super) enum FrameKind {
@@ -58,7 +59,7 @@ pub(super) struct ZirInterp<'a> {
     pub(super) stack_overflow_atom: SymId,
     pub(super) limits: StageLimits,
     pub(super) stack_limit: u32,
-    pub(super) topo_orders: Vec<Vec<NodeId>>,
+    pub(super) topo_orders: &'a [Vec<NodeId>],
     pub(super) stack: Vec<InterpFrame>,
     pub(super) call_depth: u32,
     pub(super) work_used: u64,
@@ -74,14 +75,17 @@ pub(crate) fn eval_zir_artifact(
     limits: StageLimits,
     stack_limit: u32,
 ) -> Result<Value, LiveEvalError> {
+    interp_supports_module(&artifact.module)?;
     if args.len() != artifact.param_count {
         return Err(LiveEvalError::ArityMismatch {
             expected: artifact.param_count,
             got: args.len(),
         });
     }
-    eval_zir_func(
+    let topo = compute_module_topo_orders(&artifact.module);
+    eval_zir_func_with_topo(
         &artifact.module,
+        &topo,
         artifact.entry_func,
         args,
         artifact.kernel_atoms,
@@ -91,8 +95,64 @@ pub(crate) fn eval_zir_artifact(
     )
 }
 
+/// Evaluates `artifact.entry_func` reusing precomputed per-region topological orders (`O(1)` dispatch).
+/// Caller must have already verified `interp_supports_module(&artifact.module)` when caching `topo`.
+pub(crate) fn eval_zir_artifact_with_topo(
+    artifact: &VerifiedZirArtifact,
+    topo: &[Vec<NodeId>],
+    args: &[Value],
+    limits: StageLimits,
+    stack_limit: u32,
+) -> Result<Value, LiveEvalError> {
+    if args.len() != artifact.param_count {
+        return Err(LiveEvalError::ArityMismatch {
+            expected: artifact.param_count,
+            got: args.len(),
+        });
+    }
+    eval_zir_func_with_topo(
+        &artifact.module,
+        topo,
+        artifact.entry_func,
+        args,
+        artifact.kernel_atoms,
+        SymId(artifact.atoms.stack_overflow),
+        limits,
+        stack_limit,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn eval_zir_func(
     module: &ZirModule,
+    func: FuncId,
+    args: &[Value],
+    atoms: BuiltinAtoms,
+    stack_overflow_atom: SymId,
+    limits: StageLimits,
+    stack_limit: u32,
+) -> Result<Value, LiveEvalError> {
+    interp_supports_module(module)?;
+    let topo = compute_module_topo_orders(module);
+    eval_zir_func_with_topo(
+        module,
+        &topo,
+        func,
+        args,
+        atoms,
+        stack_overflow_atom,
+        limits,
+        stack_limit,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evaluates one ZIR function with precomputed per-region topological orders"
+)]
+pub(super) fn eval_zir_func_with_topo(
+    module: &ZirModule,
+    topo_orders: &[Vec<NodeId>],
     func: FuncId,
     args: &[Value],
     atoms: BuiltinAtoms,
@@ -109,7 +169,7 @@ pub(crate) fn eval_zir_func(
         stack_overflow_atom,
         limits,
         stack_limit,
-        topo_orders: compute_module_topo_orders(module),
+        topo_orders,
         stack: Vec::with_capacity(16),
         call_depth: 1,
         work_used: 0,
@@ -121,11 +181,38 @@ pub(crate) fn eval_zir_func(
     vm.run()
 }
 
+pub(super) fn estimate_eval_val_bytes(val: &EvalVal) -> usize {
+    let mut stack = vec![val];
+    let mut total = 0usize;
+    while let Some(cur) = stack.pop() {
+        match cur {
+            EvalVal::Val(v) => total = total.saturating_add(estimate_value_bytes(v)),
+            EvalVal::Closure { env, .. } => {
+                total = total.saturating_add(32usize.saturating_add(env.len().saturating_mul(8)));
+                for e in env {
+                    stack.push(e);
+                }
+            }
+        }
+    }
+    total
+}
+
 impl ZirInterp<'_> {
     fn remaining_mem_bytes(&self) -> usize {
         self.limits
             .mem_limit_bytes
             .saturating_sub(self.mem_used_bytes)
+    }
+
+    fn charge_work(&mut self) -> Result<(), LiveEvalError> {
+        self.work_used = self.work_used.saturating_add(1);
+        if self.work_used > self.limits.work_limit {
+            return Err(LiveEvalError::EvalLimitExceeded {
+                reason: format!("work limit {} exceeded", self.limits.work_limit),
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn charge_mem(&mut self, bytes: usize) -> Result<(), LiveEvalError> {
@@ -141,22 +228,28 @@ impl ZirInterp<'_> {
         Ok(())
     }
 
+    fn charge_frame_mem(
+        &mut self,
+        frame: &mut InterpFrame,
+        bytes: usize,
+    ) -> Result<(), LiveEvalError> {
+        self.charge_mem(bytes)?;
+        frame.charged = frame.charged.saturating_add(bytes);
+        Ok(())
+    }
+
     fn run(&mut self) -> Result<Value, LiveEvalError> {
         while let Some(mut frame) = self.stack.pop() {
             let r_idx = frame.region.0 as usize;
             let node_count = self.topo_orders.get(r_idx).map_or(0, Vec::len);
             if frame.cursor < node_count {
-                self.work_used = self.work_used.saturating_add(1);
-                if self.work_used > self.limits.work_limit {
-                    return Err(LiveEvalError::EvalLimitExceeded {
-                        reason: format!("work limit {} exceeded", self.limits.work_limit),
-                    });
-                }
+                self.charge_work()?;
                 let nid = self.topo_orders[r_idx][frame.cursor];
                 frame.cursor += 1;
                 self.step_node(frame, nid)?;
             } else {
                 let results = self.collect_region_results(&frame)?;
+                self.mem_used_bytes = self.mem_used_bytes.saturating_sub(frame.charged);
                 if frame.is_call {
                     self.call_depth = self.call_depth.saturating_sub(1);
                 }
@@ -176,7 +269,12 @@ impl ZirInterp<'_> {
         let Some(reg) = self.module.regions.get(region) else {
             return Err(invalid_zir_err(format!("missing region {region}")));
         };
-        self.charge_mem(64usize.saturating_add(args.len().saturating_mul(32)))?;
+        self.charge_work()?;
+        let mut frame_bytes = 64usize;
+        for val in args {
+            frame_bytes = frame_bytes.saturating_add(estimate_eval_val_bytes(val));
+        }
+        self.charge_mem(frame_bytes)?;
         let mut locals = FastHashMap::default();
         for (&pvid, val) in reg.params.iter().zip(args.iter()) {
             locals.insert(pvid, val.clone());
@@ -190,6 +288,7 @@ impl ZirInterp<'_> {
             locals,
             kind,
             is_call,
+            charged: frame_bytes,
         });
         Ok(())
     }
@@ -206,7 +305,7 @@ impl ZirInterp<'_> {
                     return Err(invalid_zir_err(format!("missing const {cid}")));
                 };
                 let val = const_to_value(cv);
-                self.charge_mem(estimate_value_bytes(&val))?;
+                self.charge_frame_mem(&mut frame, estimate_value_bytes(&val))?;
                 bind_first_out(&mut frame.locals, outs, EvalVal::Val(val));
                 self.stack.push(frame);
             }
@@ -228,8 +327,9 @@ impl ZirInterp<'_> {
             NodeKind::Return => self.stack.push(frame),
             NodeKind::Lambda { body, .. } => {
                 let env = self.collect_vals(&frame, ins)?;
-                self.charge_mem(32usize.saturating_add(env.len().saturating_mul(24)))?;
-                bind_first_out(&mut frame.locals, outs, EvalVal::Closure { body, env });
+                let cl = EvalVal::Closure { body, env };
+                self.charge_frame_mem(&mut frame, estimate_eval_val_bytes(&cl))?;
+                bind_first_out(&mut frame.locals, outs, cl);
                 self.stack.push(frame);
             }
             NodeKind::Prim(op) => {
@@ -240,7 +340,7 @@ impl ZirInterp<'_> {
                 }
                 let rem = self.remaining_mem_bytes();
                 let out = eval_zir_prim(op, &concrete, self.atoms, rem)?;
-                self.charge_mem(estimate_value_bytes(&out))?;
+                self.charge_frame_mem(&mut frame, estimate_value_bytes(&out))?;
                 bind_first_out(&mut frame.locals, outs, EvalVal::Val(out));
                 self.stack.push(frame);
             }
@@ -257,9 +357,11 @@ impl ZirInterp<'_> {
                     .cloned()
                     .unwrap_or(EvalVal::Val(Value::Unit));
             }
-            FrameKind::WriteOutputs { parent_outs } => self.bind_parent_outs(&parent_outs, results),
+            FrameKind::WriteOutputs { parent_outs } => {
+                self.bind_parent_outs(&parent_outs, results)?;
+            }
             FrameKind::ThetaStep { body, parent_outs } => {
-                self.finish_theta(body, parent_outs, results)?
+                self.finish_theta(body, parent_outs, results)?;
             }
             FrameKind::ElseBody {
                 arms,
@@ -288,9 +390,14 @@ impl ZirInterp<'_> {
         if let Some(v) = frame.locals.get(&vid) {
             return Ok(v.clone());
         }
-        for anc in self.stack.iter().rev() {
-            if let Some(v) = anc.locals.get(&vid) {
-                return Ok(v.clone());
+        if !frame.is_call {
+            for anc in self.stack.iter().rev() {
+                if let Some(v) = anc.locals.get(&vid) {
+                    return Ok(v.clone());
+                }
+                if anc.is_call {
+                    break;
+                }
             }
         }
         Err(LiveEvalError::InvalidZir {
@@ -307,19 +414,38 @@ impl ZirInterp<'_> {
         self.collect_vals(frame, results)
     }
 
-    pub(super) fn bind_parent_outs(&mut self, parent_outs: &[ValueId], results: &[EvalVal]) {
+    pub(super) fn bind_parent_outs(
+        &mut self,
+        parent_outs: &[ValueId],
+        results: &[EvalVal],
+    ) -> Result<(), LiveEvalError> {
+        let mut added = 0usize;
+        for (_, val) in parent_outs.iter().zip(results.iter()) {
+            added = added.saturating_add(estimate_eval_val_bytes(val));
+        }
+        self.charge_mem(added)?;
         if let Some(parent) = self.stack.last_mut() {
+            parent.charged = parent.charged.saturating_add(added);
             for (&oid, val) in parent_outs.iter().zip(results.iter()) {
                 parent.locals.insert(oid, val.clone());
             }
         }
+        Ok(())
     }
 
-    pub(super) fn bind_parent_all_outs(&mut self, parent_outs: &[ValueId], val: &EvalVal) {
+    pub(super) fn bind_parent_all_outs(
+        &mut self,
+        parent_outs: &[ValueId],
+        val: &EvalVal,
+    ) -> Result<(), LiveEvalError> {
+        let added = estimate_eval_val_bytes(val).saturating_mul(parent_outs.len());
+        self.charge_mem(added)?;
         if let Some(parent) = self.stack.last_mut() {
+            parent.charged = parent.charged.saturating_add(added);
             for &oid in parent_outs {
                 parent.locals.insert(oid, val.clone());
             }
         }
+        Ok(())
     }
 }

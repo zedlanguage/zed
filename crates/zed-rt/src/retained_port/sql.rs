@@ -183,6 +183,10 @@ impl RetainedPortAdapter for SqlPortAdapter {
         self.port_id
     }
 
+    fn is_verified(&self) -> bool {
+        true
+    }
+
     fn static_digest(&self, s: &Self::StaticPayload) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
         h.update(SQL_STATIC_TAG);

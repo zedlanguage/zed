@@ -8,6 +8,7 @@ use zed_hash::Digest;
 use zed_rt::PortCaps;
 
 use crate::live_patch::diff::ReactiveDiffPlan;
+use crate::live_patch::txn::{PatchUndo, verify_patch_authority};
 use crate::live_patch::types::{
     CodeTier, Epoch, FnSlotId, HandleId, LivePatchCap, LivePatchError, compute_code_page_digest,
 };
@@ -98,6 +99,8 @@ pub struct LiveFnSlot {
     pub epoch: Epoch,
     /// True after `live_remove_fn` tombstones this slot.
     pub tombstoned: bool,
+    /// Required port capabilities enforced on splice and interface-cone recompile.
+    pub required_caps: PortCaps,
     /// Whether this function reads external ports.
     pub reads_external: bool,
     /// Whether this function writes irreversible external ports.
@@ -114,7 +117,7 @@ pub struct LiveFnSlot {
 
 /// Retired code page waiting for all epochs `<= retired_at` to drain.
 #[derive(Clone, Debug)]
-struct RetiredPage {
+pub(crate) struct RetiredPage {
     retired_at: Epoch,
     _page: WxCodePage,
 }
@@ -124,11 +127,11 @@ struct RetiredPage {
 #[derive(Debug, Default)]
 pub struct LiveCodeTable {
     next_slot_id: u32,
-    current_epoch: u64,
+    pub(crate) current_epoch: u64,
     pub(crate) slots: BTreeMap<FnSlotId, LiveFnSlot>,
-    by_name: BTreeMap<String, FnSlotId>,
+    pub(crate) by_name: BTreeMap<String, FnSlotId>,
     pinned_epochs: BTreeMap<Epoch, usize>,
-    retired_pages: Vec<RetiredPage>,
+    pub(crate) retired_pages: Vec<RetiredPage>,
 }
 
 impl LiveCodeTable {
@@ -274,6 +277,7 @@ impl LiveCodeTable {
             code_page,
             epoch,
             tombstoned: false,
+            required_caps: spec.required_caps,
             reads_external: spec.reads_external,
             writes_external: spec.writes_external,
             callees: spec.callees,
@@ -302,21 +306,42 @@ impl LiveCodeTable {
         cap: &LivePatchCap,
         slot: FnSlotId,
     ) -> Result<(), LivePatchError> {
+        self.tombstone_slot_deferred_with_undo(cap, slot, None)
+    }
+
+    pub(crate) fn tombstone_slot_deferred_with_undo(
+        &mut self,
+        cap: &LivePatchCap,
+        slot: FnSlotId,
+        mut undo: Option<&mut PatchUndo>,
+    ) -> Result<(), LivePatchError> {
         if !cap.allow_splice {
             return Err(LivePatchError::CapabilityDenied {
                 reason: "splice authority required for live_remove_fn".to_owned(),
             });
         }
-        let callees = self
-            .slots
-            .get(&slot)
-            .ok_or(LivePatchError::UnknownSlot(slot))?
-            .callees
-            .clone();
+        let (name, callees) = {
+            let entry = self
+                .slots
+                .get(&slot)
+                .ok_or(LivePatchError::UnknownSlot(slot))?;
+            (entry.name.clone(), entry.callees.clone())
+        };
+        if let Some(u) = undo.as_deref_mut() {
+            u.record_slot(self, slot);
+            for &callee in &callees {
+                u.record_slot(self, callee);
+            }
+        }
         for callee in callees {
             if let Some(target) = self.slots.get_mut(&callee) {
                 target.callers.remove(&slot);
             }
+        }
+        if self.by_name.remove(&name) == Some(slot)
+            && let Some(u) = undo
+        {
+            u.record_removed_name(name, slot);
         }
         let retired_at = Epoch(self.current_epoch);
         self.current_epoch += 1;
@@ -333,6 +358,15 @@ impl LiveCodeTable {
     }
 
     pub(crate) fn set_slot_callees(&mut self, slot: FnSlotId, callees: Vec<FnSlotId>) {
+        self.set_slot_callees_with_undo(slot, callees, None);
+    }
+
+    pub(crate) fn set_slot_callees_with_undo(
+        &mut self,
+        slot: FnSlotId,
+        callees: Vec<FnSlotId>,
+        undo: Option<&mut PatchUndo>,
+    ) {
         let old = self
             .slots
             .get(&slot)
@@ -340,6 +374,15 @@ impl LiveCodeTable {
             .unwrap_or_default();
         if old == callees {
             return;
+        }
+        if let Some(u) = undo {
+            u.record_slot(self, slot);
+            for &old_c in &old {
+                u.record_slot(self, old_c);
+            }
+            for &new_c in &callees {
+                u.record_slot(self, new_c);
+            }
         }
         for old_c in old {
             if let Some(t) = self.slots.get_mut(&old_c) {
@@ -365,13 +408,17 @@ impl LiveCodeTable {
         })
     }
 
-    pub(crate) fn swap_slot_code(
+    pub(crate) fn swap_slot_code_with_undo(
         &mut self,
         slot: FnSlotId,
         spec: &FnPatchSpec,
         plan: &mut ReactiveDiffPlan,
+        mut undo: Option<&mut PatchUndo>,
     ) -> Vec<FnSlotId> {
-        self.set_slot_callees(slot, spec.callees.clone());
+        if let Some(u) = undo.as_deref_mut() {
+            u.record_slot(self, slot);
+        }
+        self.set_slot_callees_with_undo(slot, spec.callees.clone(), undo);
         let retired_at = Epoch(self.current_epoch);
         self.current_epoch += 1;
         let epoch = Epoch(self.current_epoch);
@@ -392,6 +439,7 @@ impl LiveCodeTable {
         entry.tier = spec.tier;
         entry.zir_digest = spec.verified_zir_digest;
         entry.epoch = epoch;
+        entry.required_caps = spec.required_caps.clone();
         entry.reads_external = spec.reads_external;
         entry.writes_external = spec.writes_external;
         plan.changed_slots.insert(slot);
@@ -401,32 +449,6 @@ impl LiveCodeTable {
             .extend(entry.dependent_retained_ports.iter().copied());
         entry.callers.iter().copied().collect()
     }
-}
-
-pub(crate) fn verify_patch_authority(
-    cap: &LivePatchCap,
-    spec: &FnPatchSpec,
-) -> Result<(), LivePatchError> {
-    if !cap.allow_splice {
-        return Err(LivePatchError::CapabilityDenied {
-            reason: format!("splice authority missing for `{}`", spec.name),
-        });
-    }
-    if !cap.contains_caps(&spec.required_caps) {
-        return Err(LivePatchError::CapabilityDenied {
-            reason: format!(
-                "function `{}` requires caps beyond capability grant",
-                spec.name
-            ),
-        });
-    }
-    if spec.verified_zir_digest == Digest::ZERO {
-        return Err(LivePatchError::InvalidZir {
-            name: spec.name.clone(),
-            reason: "unverified zero ZIR digest rejected".to_owned(),
-        });
-    }
-    Ok(())
 }
 
 fn make_tier_page(

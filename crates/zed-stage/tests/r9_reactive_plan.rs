@@ -474,7 +474,8 @@ fn rule3_theta_loop_hoisting_trap_safety_and_memory_bounds() -> TestRes {
     b.set_region_results(body, &[t_outs[0]])?;
     let module = b.finish();
 
-    let spec_zero = WaveRootSpec::default();
+    let mut spec_zero = WaveRootSpec::default();
+    spec_zero.init_once_values.insert(f_params[1]);
     let plan_zero = plan_reactivity(&module, &spec_zero, &ReactivityProfile::balanced())?;
     assert_eq!(
         plan_zero.action_of(n_pure_inv),
@@ -504,6 +505,7 @@ fn rule3_theta_loop_hoisting_trap_safety_and_memory_bounds() -> TestRes {
     );
 
     let mut spec_proved = WaveRootSpec::default();
+    spec_proved.init_once_values.insert(f_params[1]);
     spec_proved.loop_min_trips.insert(n_theta, 10);
     spec_proved.discharged_fallible_nodes.insert(n_cond_div);
     let plan_proved = plan_reactivity(&module, &spec_proved, &ReactivityProfile::balanced())?;
@@ -578,13 +580,22 @@ fn axis4_security_impurity_untrusted_caps_and_knapsack_priority() -> TestRes {
     ));
     assert!(matches!(
         plan.action_of(n_untrusted),
-        Some(ReactiveAction::MemoCheckpoint { max_entries: 2, .. })
+        Some(ReactiveAction::MemoCheckpoint { max_entries: 1, .. })
     ));
     assert_eq!(
         reason_of(&plan, n_low_density),
         Some(ReactiveReason::MemoBudgetExhausted)
     );
     assert!(plan.memo_bytes_used <= 240);
+    let prof_u2 = ReactivityProfile::balanced().with_budgets(100_000, 4_096, 1_024, 1);
+    let mut prof_u2 = prof_u2;
+    prof_u2.max_untrusted_entries = 2;
+    let plan_u2 = plan_reactivity(&module, &spec, &prof_u2)?;
+    assert!(matches!(
+        plan_u2.action_of(n_untrusted),
+        Some(ReactiveAction::MemoCheckpoint { max_entries: 2, .. })
+    ));
+    assert!(plan_u2.memo_bytes_used <= 1_024);
 
     let mut prof_no_unt = ReactivityProfile::balanced();
     prof_no_unt.max_untrusted_entries = 0;
@@ -958,7 +969,7 @@ fn p0_control_dependence_lambda_and_nested_theta_trap_safety() -> TestRes {
         reason_of(&plan, n_pure_cond),
         Some(RR::FallibleZeroTripRefused)
     );
-    assert_eq!(plan.stratum_of(n_lam_add), Some(CS::InitOnce));
+    assert_eq!(plan.stratum_of(n_lam_add), Some(CS::WaveReactive(0)));
     assert_eq!(plan.action_of(n_lam_add), Some(RA::InlineRecompute));
     let g0 = RA::HoistLoopInvariant {
         target_depth: 0,

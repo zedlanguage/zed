@@ -41,6 +41,7 @@ pub struct RetainedHandlePool<A: RetainedPortAdapter> {
     adapter: A,
     core: PoolCore,
     stats: RetainedPortStats,
+    pending_release: Vec<HandleId>,
 }
 
 impl<A: RetainedPortAdapter> RetainedHandlePool<A> {
@@ -57,6 +58,7 @@ impl<A: RetainedPortAdapter> RetainedHandlePool<A> {
             adapter,
             core: PoolCore::with_capacity(profile, initial_slots),
             stats: RetainedPortStats::default(),
+            pending_release: Vec::new(),
         }
     }
 
@@ -221,6 +223,16 @@ impl<A: RetainedPortAdapter> RetainedHandlePool<A> {
     pub fn release_all(&mut self) -> Result<usize, RetainedPortError> {
         let mut released = 0usize;
         let mut first_err: Option<RetainedPortError> = None;
+        let pending = std::mem::take(&mut self.pending_release);
+        for handle in pending {
+            match self.adapter.release(handle) {
+                Ok(()) => released += 1,
+                Err(err) => {
+                    self.pending_release.push(handle);
+                    let _ = first_err.get_or_insert(err);
+                }
+            }
+        }
         while let Some(tail) = self.core.lru_tail() {
             match self.evict_slot(tail, false) {
                 Ok(()) => released += 1,
@@ -268,7 +280,11 @@ impl<A: RetainedPortAdapter> RetainedHandlePool<A> {
             self.stats.eviction_count += 1;
         }
         self.stats.release_count += 1;
-        self.adapter.release(handle)
+        if let Err(err) = self.adapter.release(handle) {
+            self.pending_release.push(handle);
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn patch_and_invoke_slot(

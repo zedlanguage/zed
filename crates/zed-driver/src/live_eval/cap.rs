@@ -43,16 +43,27 @@ pub enum ExecutionTier {
     NativeCodePage,
 }
 
-/// Explicit QSBR epoch pin handle preventing premature reclamation of retired
+/// Explicit affine QSBR epoch pin handle preventing premature reclamation of retired
 /// W^X code pages while in-flight activations may still reference them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// Consuming `pin` via [`crate::live_eval::LiveCodeTable::unpin_epoch`] prevents double-unpin
+/// at compile time:
+///
+/// ```compile_fail
+/// use zed_driver::{LiveCodeTable, LiveTableConfig};
+/// let mut table = LiveCodeTable::new(LiveTableConfig::default());
+/// let pin = table.pin_epoch();
+/// let _ = table.unpin_epoch(pin);
+/// let _ = table.unpin_epoch(pin);
+/// ```
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EpochPin(pub(crate) u64);
 
 impl EpochPin {
     /// Returns the pinned code-table epoch number.
     #[inline]
     #[must_use]
-    pub const fn epoch(self) -> u64 {
+    pub const fn epoch(&self) -> u64 {
         self.0
     }
 }
@@ -178,22 +189,70 @@ impl Default for LiveTableConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvalCap {
     /// Stable monotonic capability grant identifier.
-    pub grant_id: u64,
+    pub(crate) grant_id: u64,
     /// Non-empty ASCII issuer tag without control characters.
-    pub issuer: String,
+    pub(crate) issuer: String,
     /// Upper ceiling on `StageLimits(W, M)` authorized by this token.
-    pub max_limits: StageLimits,
+    pub(crate) max_limits: StageLimits,
     /// Explicit allowlist of external port names authorized for `PortCall`.
-    pub allowed_ports: BTreeSet<String>,
+    pub(crate) allowed_ports: BTreeSet<String>,
     /// Authorizes evaluating `#secret` / `@cryptosafe` functions when clean.
-    pub allow_secret_access: bool,
+    pub(crate) allow_secret_access: bool,
     /// Security taint classification inherited by code evaluated under this token.
-    pub source_taint: InputTaint,
+    pub(crate) source_taint: InputTaint,
     /// `true` once revoked (immediately denies all future operations).
-    pub revoked: bool,
+    pub(crate) revoked: bool,
 }
 
 impl EvalCap {
+    /// Returns the capability grant identifier.
+    #[inline]
+    #[must_use]
+    pub const fn grant_id(&self) -> u64 {
+        self.grant_id
+    }
+
+    /// Returns the capability issuer label.
+    #[inline]
+    #[must_use]
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    /// Returns the authorized `StageLimits(W, M)` ceiling.
+    #[inline]
+    #[must_use]
+    pub const fn max_limits(&self) -> StageLimits {
+        self.max_limits
+    }
+
+    /// Returns the explicit allowlist of granted external port names.
+    #[inline]
+    #[must_use]
+    pub const fn allowed_ports(&self) -> &BTreeSet<String> {
+        &self.allowed_ports
+    }
+
+    /// Returns `true` iff this capability authorizes `#secret`/`@cryptosafe` execution.
+    #[inline]
+    #[must_use]
+    pub const fn allow_secret_access(&self) -> bool {
+        self.allow_secret_access
+    }
+
+    /// Returns the security taint level attached to this capability.
+    #[inline]
+    #[must_use]
+    pub const fn source_taint(&self) -> InputTaint {
+        self.source_taint
+    }
+
+    /// Returns `true` iff this token has been revoked.
+    #[inline]
+    #[must_use]
+    pub const fn is_revoked(&self) -> bool {
+        self.revoked
+    }
     /// Creates a clean, pure capability token with zero external port grants.
     #[must_use]
     pub fn pure(grant_id: u64, issuer: impl Into<String>) -> Self {
@@ -280,20 +339,54 @@ impl EvalCap {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LivePatchCap {
     /// Stable monotonic capability grant identifier.
-    pub grant_id: u64,
+    pub(crate) grant_id: u64,
     /// Non-empty ASCII issuer tag without control characters.
-    pub issuer: String,
+    pub(crate) issuer: String,
     /// Embedded evaluation authority governing verification and port containment.
-    pub eval_cap: EvalCap,
+    pub(crate) eval_cap: EvalCap,
     /// Authorizes lowering ZIR into executable W^X native code pages.
-    pub allow_native_codegen: bool,
+    pub(crate) allow_native_codegen: bool,
     /// Authorizes `live_add_fn`, `live_replace_fn`, and `live_remove_fn`.
-    pub allow_table_mutation: bool,
+    pub(crate) allow_table_mutation: bool,
     /// `true` once revoked (immediately denies all native splicing and mutations).
-    pub revoked: bool,
+    pub(crate) revoked: bool,
 }
 
 impl LivePatchCap {
+    /// Returns the capability grant identifier.
+    #[inline]
+    #[must_use]
+    pub const fn grant_id(&self) -> u64 {
+        self.grant_id
+    }
+
+    /// Returns the capability issuer label.
+    #[inline]
+    #[must_use]
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    /// Returns `true` iff native W^X codegen is authorized.
+    #[inline]
+    #[must_use]
+    pub const fn allow_native_codegen(&self) -> bool {
+        self.allow_native_codegen
+    }
+
+    /// Returns `true` iff `LiveCodeTable` slot mutations are authorized.
+    #[inline]
+    #[must_use]
+    pub const fn allow_table_mutation(&self) -> bool {
+        self.allow_table_mutation
+    }
+
+    /// Returns `true` iff this token has been revoked.
+    #[inline]
+    #[must_use]
+    pub const fn is_revoked(&self) -> bool {
+        self.revoked
+    }
     /// Creates an active full live-patch capability backed by a clean pure [`EvalCap`].
     #[must_use]
     pub fn new(grant_id: u64, issuer: impl Into<String>) -> Self {

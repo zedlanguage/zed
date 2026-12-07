@@ -8,7 +8,7 @@ use zed_codegen::{JitConfig, JitModule, OptLevel};
 use zed_hash::Digest;
 use zed_kernel::Value;
 use zed_rt::{OwnedWord, RtContext};
-use zed_zir::FuncId;
+use zed_zir::{FuncId, ZirType};
 
 use crate::check_zero_leaks;
 use crate::live_eval::cap::{ExecutionTier, FnSlotId, WxPageId};
@@ -22,6 +22,7 @@ pub struct WxCodePage {
     jit: JitModule,
     entry_func: FuncId,
     param_count: usize,
+    param_types: Vec<ZirType>,
     sig_hash: Digest,
     alpha_hash: Digest,
     epoch: u64,
@@ -49,11 +50,29 @@ impl WxCodePage {
             },
         )
         .map_err(codegen_err)?;
+        let param_types = artifact
+            .module
+            .funcs
+            .get(artifact.entry_func)
+            .and_then(|f| artifact.module.regions.get(f.body))
+            .map(|r| {
+                r.params
+                    .iter()
+                    .map(|&v| {
+                        artifact
+                            .module
+                            .edge_fact(v)
+                            .map_or(ZirType::Unknown, |e| e.ty.clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Self {
             page_id,
             jit,
             entry_func: artifact.entry_func,
             param_count: artifact.param_count,
+            param_types,
             sig_hash: artifact.sig_hash,
             alpha_hash: artifact.alpha_hash,
             epoch,
@@ -97,6 +116,15 @@ impl WxCodePage {
                 expected: self.param_count,
                 got: args.len(),
             });
+        }
+        for (idx, (arg, expected)) in args.iter().zip(self.param_types.iter()).enumerate() {
+            if !value_matches_zir_type(arg, expected) {
+                return Err(LiveEvalError::RuntimeError {
+                    reason: format!(
+                        "argument {idx} type mismatch: expected {expected:?}, got {arg:?}"
+                    ),
+                });
+            }
         }
         let mut rt = RtContext::new(self.stack_limit);
         let mut owned_args = Vec::with_capacity(args.len());
@@ -162,6 +190,67 @@ impl WxCodePage {
         };
         Ok(num)
     }
+}
+
+pub(crate) fn value_matches_zir_type(root_val: &Value, root_ty: &ZirType) -> bool {
+    let mut choices: Vec<Vec<(&Value, &ZirType)>> = vec![vec![(root_val, root_ty)]];
+    'branch: while let Some(mut work) = choices.pop() {
+        while let Some((val, ty)) = work.pop() {
+            match (val, ty) {
+                (_, ZirType::Unknown | ZirType::State(_)) => {}
+                (_, ZirType::Union(alts)) => {
+                    for alt in alts {
+                        let mut next = work.clone();
+                        next.push((val, alt));
+                        choices.push(next);
+                    }
+                    continue 'branch;
+                }
+                (Value::Unit, ZirType::Unit)
+                | (Value::Bool(_), ZirType::Bool)
+                | (Value::Int(_), ZirType::Int)
+                | (Value::Rat(_), ZirType::Rat)
+                | (Value::F64(_), ZirType::F64 | ZirType::F32)
+                | (Value::Str(_), ZirType::Str)
+                | (Value::Bytes(_), ZirType::Bytes)
+                | (Value::Range(_), ZirType::Range(_))
+                | (Value::Family(_), ZirType::Map(_, _) | ZirType::Set(_))
+                | (Value::Closure(_), ZirType::Function { .. }) => {}
+                (Value::Tuple(xs), ZirType::Array(elem)) => {
+                    for x in xs {
+                        work.push((x, elem));
+                    }
+                }
+                (Value::Tuple(xs), ZirType::Tuple(ts)) => {
+                    if xs.len() != ts.len() {
+                        continue 'branch;
+                    }
+                    for (x, t) in xs.iter().zip(ts.iter()) {
+                        work.push((x, t));
+                    }
+                }
+                (Value::Record(fs), ZirType::Record(ets)) => {
+                    if fs.len() != ets.len() {
+                        continue 'branch;
+                    }
+                    for (fid, et) in ets {
+                        let Some(fv) = fs.get(fid) else {
+                            continue 'branch;
+                        };
+                        work.push((fv, et));
+                    }
+                }
+                (Value::Atom { name, .. }, ZirType::Atom(exp)) => {
+                    if !exp.is_none_or(|e| e == *name) {
+                        continue 'branch;
+                    }
+                }
+                _ => continue 'branch,
+            }
+        }
+        return true;
+    }
+    false
 }
 
 fn decode_owned_word(rt: &RtContext, word: &OwnedWord) -> Result<Value, LiveEvalError> {

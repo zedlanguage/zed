@@ -11,12 +11,18 @@ mod digest;
 mod engine;
 mod migrate;
 mod reconcile;
+mod reconcile_handles;
 mod recovery;
 mod stack_osr;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_a15;
+#[cfg(test)]
+mod tests_a15_edges;
+#[cfg(test)]
 mod tests_r2;
+mod txn;
 mod types;
 mod zir_extract;
 mod zir_hash;
@@ -34,8 +40,8 @@ pub use stack_osr::{
 };
 pub use types::{
     ChangeCheckpoint, CodeTier, Epoch, FieldTypeTag, FnSlotId, HandleId, IrreversibleEffectPolicy,
-    LivePatchCap, LivePatchError, LivePatchReport, RecoveryTier, ValId, compute_body_alpha_hash,
-    compute_code_page_digest, compute_sig_hash, compute_word_digest,
+    LivePatchCap, LivePatchError, LivePatchReport, RecoveryTier, SandboxedReplayHost, ValId,
+    compute_body_alpha_hash, compute_code_page_digest, compute_sig_hash, compute_word_digest,
 };
 pub use zir_extract::extract_zed_module_fn_specs;
 pub use zir_hash::compute_local_func_alpha_hash;

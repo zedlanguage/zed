@@ -16,8 +16,16 @@ use crate::live_patch::stack_osr::{
 };
 use crate::live_patch::types::{
     Epoch, FieldTypeTag, FnSlotId, IrreversibleEffectPolicy, LivePatchError, LivePatchReport,
-    RecoveryTier,
+    RecoveryTier, SandboxedReplayHost,
 };
+
+/// Optional callback driving deterministic wind-forward port replay (`design/05-08 §4.3`).
+pub type WindForwardFn<'a> =
+    &'a dyn Fn(FnSlotId, &[PortReplayEntry]) -> Result<usize, LivePatchError>;
+
+/// Optional callback evaluating a newly introduced pure OSR local initializer.
+pub type OsrInitFn<'a> =
+    &'a dyn Fn(FnSlotId, &str, i64, &mut RtHeap) -> Result<OwnedWord, LivePatchError>;
 
 /// Bundled read-only recovery inputs for [`recover_paused_stack`].
 pub struct RecoveryContext<'a> {
@@ -37,6 +45,12 @@ pub struct RecoveryContext<'a> {
     pub policy: IrreversibleEffectPolicy,
     /// Optional wave checkpoint for Tier-3 Policy B sandboxed replay.
     pub wave_checkpoint: Option<&'a WaveCheckpoint>,
+    /// Sandbox witness authorizing Tier-3 Policy B wave-checkpoint replay (`None` defers fail-closed).
+    pub policy_b_sandbox: Option<&'a SandboxedReplayHost>,
+    /// Optional wind-forward executor replaying recorded port reads for Tier 2 / Policy B.
+    pub wind_forward: Option<WindForwardFn<'a>>,
+    /// Optional initializer computing `OsrLocalSpec::NewPure` locals for Tier 1 OSR.
+    pub osr_init: Option<OsrInitFn<'a>>,
 }
 
 /// Executes Phase 3 deterministic 4-tier stack recovery over `stack` (`design/05-08 §4.3`, `design/05-09 §4(3)`).
@@ -63,8 +77,15 @@ pub fn recover_paused_stack(
         ctx.osr_targets,
         ctx.stale_closures,
         ctx.incompatible_schemas,
+        ctx.osr_init.is_some(),
     ) {
-        apply_tier1_osr(heap, &mut stack.frames[k_star..], &targets, report)?;
+        apply_tier1_osr(
+            heap,
+            &mut stack.frames[k_star..],
+            &targets,
+            ctx.osr_init,
+            report,
+        )?;
         report.selected_tier = RecoveryTier::Tier1StructuralOsr;
         return Ok(RecoveryTier::Tier1StructuralOsr);
     }
@@ -75,9 +96,18 @@ pub fn recover_paused_stack(
         stack.port_log_cursor,
         ctx.replay_log.len(),
         ctx.preserved_idempotent_writes,
+        ctx.wind_forward.is_some(),
     ) {
         report.idempotent_tier2_promotions += promoted;
-        apply_tier2_rewind_replay(heap, stack, k_star, (root_alpha, root_epoch), report)?;
+        apply_tier2_rewind_replay(
+            heap,
+            stack,
+            k_star,
+            (root_alpha, root_epoch),
+            ctx.replay_log,
+            ctx.wind_forward,
+            report,
+        )?;
         report.selected_tier = RecoveryTier::Tier2PureRewindReplay;
         return Ok(RecoveryTier::Tier2PureRewindReplay);
     }
@@ -89,37 +119,32 @@ pub fn recover_paused_stack(
             Ok(RecoveryTier::Tier3DeferToBoundary)
         }
         IrreversibleEffectPolicy::ReplayFromWaveCheckpoint => {
-            apply_tier3_policy_b_checkpoint(
-                heap,
-                code,
-                stack,
-                k_star,
-                ctx.wave_checkpoint,
-                ctx.replay_log,
-                report,
-            )?;
+            if ctx.policy_b_sandbox.is_none() {
+                apply_tier3_policy_a_defer(code, stack, k_star, report);
+                report.selected_tier = RecoveryTier::Tier3DeferToBoundary;
+                return Ok(RecoveryTier::Tier3DeferToBoundary);
+            }
+            apply_tier3_policy_b_checkpoint(heap, code, stack, k_star, ctx, report)?;
             report.selected_tier = RecoveryTier::Tier3WaveCheckpoint;
             Ok(RecoveryTier::Tier3WaveCheckpoint)
         }
     }
 }
 
-/// Checks Tier-2 rewind eligibility (`design/05-08 §4.3`, `design/05-09 §4(3)`):
-/// 1. Rewound root `k*` (`suffix[0]`) must still be callable (not tombstoned `#fnRemoved`);
-/// 2. Every external read since `suffix[0].port_log_cursor` must be recorded in `replay_log`;
-/// 3. Every frame in `suffix[0..]` must be pure OR have performed strictly
-///    `idempotent_write == true` writes whose exact `(port_op, arg_digest)` calls are
-///    preserved when re-executing from rewound root `suffix[0].fn_slot`.
 fn classify_tier2_eligibility(
     code: &LiveCodeTable,
     suffix: &[LiveFrame],
     stack_cursor: usize,
     replay_len: usize,
     preserved_idempotent_writes: &PreservedIdempotentWrites,
+    has_wind_forward: bool,
 ) -> Option<(usize, Digest, Epoch)> {
     let root_frame = suffix.first()?;
     let root_slot = code.resolve_callable(root_frame.fn_slot).ok()?;
     if stack_cursor > replay_len || root_frame.port_log_cursor > stack_cursor {
+        return None;
+    }
+    if stack_cursor > root_frame.port_log_cursor && !has_wind_forward {
         return None;
     }
     let mut promoted = 0usize;
@@ -149,6 +174,7 @@ fn collect_tier1_osr_targets<'a>(
     osr_targets: &'a BTreeMap<FnSlotId, OsrTargetSpec>,
     stale_closures: &BTreeSet<u64>,
     incompatible_schemas: &BTreeSet<u64>,
+    has_osr_init: bool,
 ) -> Option<Vec<(&'a OsrTargetSpec, Digest, Epoch)>> {
     let mut matched = Vec::with_capacity(suffix.len());
     for frame in suffix {
@@ -174,7 +200,7 @@ fn collect_tier1_osr_targets<'a>(
                     }
                 }
                 OsrLocalSpec::NewPure { ty, .. } => {
-                    if !FieldTypeTag::Int.is_subtype_of(ty) {
+                    if !has_osr_init || !FieldTypeTag::Int.is_subtype_of(ty) {
                         return None;
                     }
                 }
@@ -189,9 +215,31 @@ fn apply_tier1_osr(
     heap: &mut RtHeap,
     suffix: &mut [LiveFrame],
     targets: &[(&OsrTargetSpec, Digest, Epoch)],
+    osr_init: Option<OsrInitFn<'_>>,
     report: &mut LivePatchReport,
 ) -> Result<(), LivePatchError> {
     for (frame, &(target, next_alpha, next_epoch)) in suffix.iter_mut().zip(targets.iter()) {
+        let mut init_values = BTreeMap::new();
+        for (name, spec) in &target.required_locals {
+            if let OsrLocalSpec::NewPure { init_val, .. } = spec {
+                let Some(cb) = osr_init else {
+                    return Err(LivePatchError::IntegrityViolation {
+                        reason: format!("missing osr_init callback for NewPure local `{name}`"),
+                    });
+                };
+                match cb(frame.fn_slot, name, *init_val, heap) {
+                    Ok(w) => {
+                        init_values.insert(name.clone(), w);
+                    }
+                    Err(e) => {
+                        for (_, w) in init_values {
+                            let _ = release_word(heap, w);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
         let mut old_locals = std::mem::take(&mut frame.live_locals);
         let mut next_locals = BTreeMap::new();
         for (name, spec) in &target.required_locals {
@@ -208,23 +256,20 @@ fn apply_tier1_osr(
                         );
                     }
                 }
-                OsrLocalSpec::NewPure {
-                    ty,
-                    init_val,
-                    slice_hash,
-                } => {
-                    next_locals.insert(
-                        name.clone(),
-                        LocalBinding {
-                            ty: ty.clone(),
-                            slice_hash: *slice_hash,
-                            value: OwnedWord::int(*init_val),
-                        },
-                    );
+                OsrLocalSpec::NewPure { ty, slice_hash, .. } => {
+                    if let Some(val) = init_values.remove(name) {
+                        next_locals.insert(
+                            name.clone(),
+                            LocalBinding {
+                                ty: ty.clone(),
+                                slice_hash: *slice_hash,
+                                value: val,
+                            },
+                        );
+                    }
                 }
             }
         }
-        // Commit surviving locals before dropping obsolete bindings so release errors cannot leak survivors.
         frame.live_locals = next_locals;
         frame.zir_pc = target.new_pc;
         frame.fn_alpha_hash = next_alpha;
@@ -243,8 +288,21 @@ fn apply_tier2_rewind_replay(
     stack: &mut LiveStackSnapshot,
     k_star: usize,
     root_target: (Digest, Epoch),
+    replay_log: &[PortReplayEntry],
+    wind_forward: Option<WindForwardFn<'_>>,
     report: &mut LivePatchReport,
 ) -> Result<(), LivePatchError> {
+    let rewind_cursor = stack.frames[k_star].port_log_cursor;
+    let prior_cursor = stack.port_log_cursor;
+    let fn_slot = stack.frames[k_star].fn_slot;
+    let served = run_wind_forward(
+        fn_slot,
+        rewind_cursor,
+        prior_cursor,
+        replay_log,
+        wind_forward,
+    )?;
+
     let tail: Vec<LiveFrame> = stack.frames.drain((k_star + 1)..).collect();
     for mut popped in tail.into_iter().rev() {
         if popped.has_uncommitted_txn {
@@ -269,12 +327,9 @@ fn apply_tier2_rewind_replay(
     entry_frame.zir_pc = 0;
     entry_frame.fn_alpha_hash = root_target.0;
     entry_frame.pinned_epoch = root_target.1;
-    let rewind_cursor = entry_frame.port_log_cursor;
-    let prior_cursor = stack.port_log_cursor;
-    let replayed = prior_cursor.saturating_sub(rewind_cursor);
-    stack.port_log_cursor = rewind_cursor + replayed;
+    stack.port_log_cursor = rewind_cursor.saturating_add(served);
     report.frames_unwound += 1;
-    report.port_replays_served += replayed;
+    report.port_replays_served += served;
     Ok(())
 }
 
@@ -290,7 +345,47 @@ fn apply_tier3_policy_a_defer(
             .deferred_epochs
             .push((frame.fn_slot, frame.pinned_epoch));
     }
-    report.duplicated_external_writes = 0;
+    report.duplicated_external_writes = count_unsandboxed_replayed_writes(&[], None);
+}
+
+fn validate_policy_b_checkpoint<'a>(
+    stack: &LiveStackSnapshot,
+    k_star: usize,
+    ctx: &'a RecoveryContext<'_>,
+) -> Result<&'a WaveCheckpoint, LivePatchError> {
+    let target_wave = stack.frames[k_star].wave_epoch;
+    let Some(cp) = ctx.wave_checkpoint.filter(|c| c.wave_epoch == target_wave) else {
+        return Err(LivePatchError::NoWaveCheckpoint {
+            wave_epoch: target_wave,
+        });
+    };
+    if stack.port_log_cursor > ctx.replay_log.len() {
+        return Err(LivePatchError::IntegrityViolation {
+            reason: format!(
+                "port_log_cursor {} exceeds replay_log length {}",
+                stack.port_log_cursor,
+                ctx.replay_log.len()
+            ),
+        });
+    }
+    if cp.port_log_cursor > stack.port_log_cursor {
+        return Err(LivePatchError::IntegrityViolation {
+            reason: format!(
+                "checkpoint port_log_cursor {} exceeds stack cursor {}",
+                cp.port_log_cursor, stack.port_log_cursor
+            ),
+        });
+    }
+    let committed = count_committed_external_writes(&stack.frames[k_star..]);
+    if committed < cp.prior_committed_outputs {
+        return Err(LivePatchError::IntegrityViolation {
+            reason: format!(
+                "committed external outputs {committed} below checkpoint prior_committed_outputs {}",
+                cp.prior_committed_outputs
+            ),
+        });
+    }
+    Ok(cp)
 }
 
 fn apply_tier3_policy_b_checkpoint(
@@ -298,18 +393,23 @@ fn apply_tier3_policy_b_checkpoint(
     code: &LiveCodeTable,
     stack: &mut LiveStackSnapshot,
     k_star: usize,
-    checkpoint: Option<&WaveCheckpoint>,
-    replay_log: &[PortReplayEntry],
+    ctx: &RecoveryContext<'_>,
     report: &mut LivePatchReport,
 ) -> Result<(), LivePatchError> {
     let slot_ref = code.resolve_callable(stack.frames[k_star].fn_slot)?;
     let (next_alpha, next_epoch) = (slot_ref.alpha_hash, slot_ref.epoch);
-    let target_wave = stack.frames[k_star].wave_epoch;
-    let Some(cp) = checkpoint.filter(|c| c.wave_epoch == target_wave) else {
-        return Err(LivePatchError::NoWaveCheckpoint {
-            wave_epoch: target_wave,
-        });
-    };
+    let cp = validate_policy_b_checkpoint(stack, k_star, ctx)?;
+    let duplicated =
+        count_unsandboxed_replayed_writes(&stack.frames[k_star..], ctx.policy_b_sandbox);
+    let fn_slot = stack.frames[k_star].fn_slot;
+    let served = run_wind_forward(
+        fn_slot,
+        cp.port_log_cursor,
+        stack.port_log_cursor,
+        ctx.replay_log,
+        ctx.wind_forward,
+    )?;
+
     let tail: Vec<LiveFrame> = stack.frames.drain((k_star + 1)..).collect();
     for mut popped in tail.into_iter().rev() {
         if popped.has_uncommitted_txn {
@@ -335,11 +435,49 @@ fn apply_tier3_policy_b_checkpoint(
     entry_frame.port_log_cursor = cp.port_log_cursor;
     entry_frame.fn_alpha_hash = next_alpha;
     entry_frame.pinned_epoch = next_epoch;
+    stack.port_log_cursor = cp.port_log_cursor.saturating_add(served);
     report.frames_unwound += 1;
-    let prior_cursor = stack.port_log_cursor.min(replay_log.len());
-    let replayed = prior_cursor.saturating_sub(cp.port_log_cursor);
-    stack.port_log_cursor = cp.port_log_cursor + replayed;
-    report.port_replays_served += replayed;
-    report.duplicated_external_writes = 0;
+    report.port_replays_served += served;
+    report.duplicated_external_writes = duplicated;
     Ok(())
+}
+
+fn run_wind_forward(
+    slot: FnSlotId,
+    start_cursor: usize,
+    end_cursor: usize,
+    replay_log: &[PortReplayEntry],
+    wind_forward: Option<WindForwardFn<'_>>,
+) -> Result<usize, LivePatchError> {
+    if end_cursor <= start_cursor {
+        return Ok(0);
+    }
+    let Some(cb) = wind_forward else {
+        return Err(LivePatchError::IntegrityViolation {
+            reason: "wind_forward callback required to replay recorded port reads".to_owned(),
+        });
+    };
+    cb(slot, &replay_log[start_cursor..end_cursor])
+}
+
+fn count_committed_external_writes(suffix: &[LiveFrame]) -> usize {
+    suffix
+        .iter()
+        .map(|f| {
+            f.committed_external_writes
+                .len()
+                .max(usize::from(f.has_committed_external_write))
+        })
+        .sum()
+}
+
+fn count_unsandboxed_replayed_writes(
+    suffix: &[LiveFrame],
+    sandbox: Option<&SandboxedReplayHost>,
+) -> usize {
+    if sandbox.is_some() {
+        0
+    } else {
+        count_committed_external_writes(suffix)
+    }
 }

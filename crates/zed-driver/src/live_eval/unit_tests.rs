@@ -484,7 +484,6 @@ fn table_error_paths_and_verify_edge_guards() -> TestRes {
     assert_eq!(v2, 2);
     assert_eq!(life_table.drain_epochs(), 0);
     assert!(life_table.unpin_epoch(pin));
-    assert!(!life_table.unpin_epoch(pin));
     assert_eq!(life_table.drain_epochs(), 1);
     let v3 = life_table.live_replace_fn(
         &patch_cap,
@@ -701,7 +700,10 @@ fn table_error_paths_and_verify_edge_guards() -> TestRes {
         InputTaint::Clean,
     )?;
     assert!(pb_art.uses_secret_or_cryptosafe());
-    assert_eq!(interpret_zir(&secret_cap, &pb_art, &[])?, Value::Bool(true));
+    assert!(matches!(
+        interpret_zir(&secret_cap, &pb_art, &[]),
+        Err(LiveEvalError::CapDenied { .. })
+    ));
 
     // PortCall with an uninterned port SymId exercises `port#<id>` name resolution,
     // plus WxCodePage::compile_from_artifact CodegenFailed on a granted PortCall artifact.

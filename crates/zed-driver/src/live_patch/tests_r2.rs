@@ -115,7 +115,8 @@ fn r2_p0_1_sig_hash_caps_zir_record_alpha_and_word_content_digests() -> UnitRes 
 
     // 3. `scan_func_effects_and_callees` detects Read/Push/Sync + `extract_validated_zir_specs` rejects invalid ZIR.
     let mut interner = Interner::new();
-    let p_sym = interner.intern("io");
+    let p_in = interner.intern("stdin");
+    let p_out = interner.intern("stdout");
     let mut zm = ZirModule::new();
     let empty_r = zm.regions.try_push(Region {
         kind: RegionKind::GammaBranch,
@@ -125,7 +126,7 @@ fn r2_p0_1_sig_hash_caps_zir_record_alpha_and_word_content_digests() -> UnitRes 
     })?;
     zm.region_pool.push(empty_r);
     zm.else_arm_pool.push(zed_zir::ElseArm {
-        atom: p_sym,
+        atom: p_out,
         handler: empty_r,
     });
     let root = zm.regions.try_push(Region {
@@ -140,15 +141,15 @@ fn r2_p0_1_sig_hash_caps_zir_record_alpha_and_word_content_digests() -> UnitRes 
             target: zed_zir::ApplyTarget::Direct(FuncId(0)),
         },
         NodeKind::PortCall {
-            port: p_sym,
+            port: p_in,
             op: PortOp::Read,
         },
         NodeKind::PortCall {
-            port: p_sym,
+            port: p_out,
             op: PortOp::Push,
         },
         NodeKind::PortCall {
-            port: p_sym,
+            port: p_out,
             op: PortOp::Sync,
         },
         NodeKind::Lambda {
@@ -176,8 +177,9 @@ fn r2_p0_1_sig_hash_caps_zir_record_alpha_and_word_content_digests() -> UnitRes 
     if let Some(reg) = zm.regions.get_mut(root) {
         reg.nodes = nids;
     }
-    let (rd, wr, cal) = scan_func_effects_and_callees(&zm, root, &["callee_fn".to_owned()]);
-    assert!(rd && wr && cal == vec!["callee_fn".to_owned()]);
+    let (rd, wr, caps, cal) =
+        scan_func_effects_and_callees(&zm, root, &["callee_fn".to_owned()], &interner)?;
+    assert!(rd && wr && caps.stdin && caps.stdout && cal == vec!["callee_fn".to_owned()]);
     let mut bad_zm = ZirModule::new();
     bad_zm.entry = Some(FuncId(99));
     assert!(matches!(
@@ -289,7 +291,10 @@ fn r2_p0_2_deferred_remove_pin_qsbr_epoch_policy_b_and_zero_recheck() -> UnitRes
         preserved_idempotent_writes: &ei,
         effect_policy: IrreversibleEffectPolicy::DeferToSafepointBoundary,
         wave_checkpoint: None,
+        policy_b_sandbox: None,
         replay_log: &[],
+        wind_forward: None,
+        osr_init: None,
         speculative_groups: &[],
     };
     let rep_rem = eng.apply_patch_transaction(
@@ -326,6 +331,8 @@ fn r2_p0_2_deferred_remove_pin_qsbr_epoch_policy_b_and_zero_recheck() -> UnitRes
         ChangeCheckpoint::BodyOnlyCutoff,
         RecoveryTier::Tier0ZeroRewind,
     );
+    let mem_host = zed_rt::MemoryPortHost::new(PortCaps::deny_all());
+    let sandbox = super::SandboxedReplayHost::from_memory_host(&mem_host);
     let ctx_pb = RecoveryContext {
         changed_slots: &BTreeSet::from([s1]),
         stale_closures: &BTreeSet::new(),
@@ -335,6 +342,9 @@ fn r2_p0_2_deferred_remove_pin_qsbr_epoch_policy_b_and_zero_recheck() -> UnitRes
         replay_log: &[],
         policy: IrreversibleEffectPolicy::ReplayFromWaveCheckpoint,
         wave_checkpoint: Some(&cp),
+        policy_b_sandbox: Some(&sandbox),
+        wind_forward: None,
+        osr_init: None,
     };
     assert_eq!(
         recover_paused_stack(
@@ -412,6 +422,9 @@ fn r2_p0_3_multiframe_idempotent_replay_guard_schema_and_osr_types() -> UnitRes 
         replay_log: &[],
         policy: IrreversibleEffectPolicy::DeferToSafepointBoundary,
         wave_checkpoint: None,
+        policy_b_sandbox: None,
+        wind_forward: None,
+        osr_init: None,
     };
     assert_eq!(
         recover_paused_stack(&mut rt.heap, &mut eng.code, &mut st_mf, &ctx_mf, &mut rep)?,
@@ -589,7 +602,8 @@ fn r2_cov_extract_migrate_reconcile_and_source_edges() -> UnitRes {
 
     // 2. `scan_func_effects_and_callees` across all structured region kinds + invalid IDs.
     let mut interner = Interner::new();
-    let port_sym = interner.intern("p");
+    let port_in = interner.intern("stdin");
+    let port_out = interner.intern("stdout");
     let atom_sym = interner.intern("err");
     let mut m = ZirModule::new();
     let mk_reg = |kind| Region {
@@ -611,21 +625,21 @@ fn r2_cov_extract_migrate_reconcile_and_source_edges() -> UnitRes {
     };
     let n_read = m.nodes.push(mk_node(
         NodeKind::PortCall {
-            port: port_sym,
+            port: port_in,
             op: PortOp::Read,
         },
         r_leaf_read,
     ));
     let n_push = m.nodes.push(mk_node(
         NodeKind::PortCall {
-            port: port_sym,
+            port: port_out,
             op: PortOp::Push,
         },
         r_leaf_push,
     ));
     let n_sync = m.nodes.push(mk_node(
         NodeKind::PortCall {
-            port: port_sym,
+            port: port_out,
             op: PortOp::Sync,
         },
         r_leaf_sync,
@@ -712,12 +726,14 @@ fn r2_cov_extract_migrate_reconcile_and_source_edges() -> UnitRes {
         .ok_or("r_root")?
         .nodes
         .push(NodeId(999));
-    let (reads, writes, callees) = crate::live_patch::zir_extract::scan_func_effects_and_callees(
-        &m,
-        r_root,
-        &["target_fn".to_owned()],
-    );
-    assert!(reads && writes);
+    let (reads, writes, caps, callees) =
+        crate::live_patch::zir_extract::scan_func_effects_and_callees(
+            &m,
+            r_root,
+            &["target_fn".to_owned()],
+            &interner,
+        )?;
+    assert!(reads && writes && caps.stdin && caps.stdout);
     assert_eq!(callees, vec!["target_fn".to_owned()]);
 
     // 3. `migrate_record` full matrix (mismatch, narrowing, missing default, success) + `reconcile` edges.

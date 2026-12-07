@@ -3,7 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
+
+use crate::heap::{ObjTag, RtError, RtHeap};
+use crate::heap_raw::object_layout;
+use crate::owned::OwnedWord;
 
 use super::model::{ReactiveDagError, RtAction, RtNodeId, RtNodeSpec, RtOp, RtStratum};
 
@@ -65,6 +69,12 @@ pub(super) fn validate_specs(
                     detail: "node depending on a `#secret` input must also be marked `is_secret`",
                 });
             }
+            if dep.is_untrusted && !s.is_untrusted {
+                return Err(ReactiveDagError::SecurityViolation {
+                    node: s.id.0,
+                    detail: "node depending on an `#untrusted` input must also be marked `is_untrusted`",
+                });
+            }
         }
     }
     for &oid in outputs {
@@ -113,4 +123,102 @@ pub(super) fn build_topo_and_dependents(
         return Err(ReactiveDagError::CycleDetected);
     }
     Ok((topo_order, topo_rank, dependents))
+}
+
+pub(super) fn words_eq(
+    heap: &RtHeap,
+    a: &OwnedWord,
+    b: &OwnedWord,
+) -> Result<bool, ReactiveDagError> {
+    heap.inspect_words_eq(a.as_ref(heap)?, b.as_ref(heap)?)
+        .map_err(ReactiveDagError::HeapError)
+}
+
+pub(super) fn store_slot_pair(
+    heap: &mut RtHeap,
+    primary: &mut Option<OwnedWord>,
+    current: &mut Option<OwnedWord>,
+    val: OwnedWord,
+    err: &mut Option<RtError>,
+) -> Result<(), ReactiveDagError> {
+    let copy = heap.retain_owned(&val)?;
+    replace_slot(heap, primary, val, err);
+    replace_slot(heap, current, copy, err);
+    Ok(())
+}
+
+pub(super) fn replace_slot(
+    heap: &mut RtHeap,
+    slot: &mut Option<OwnedWord>,
+    next: OwnedWord,
+    err: &mut Option<RtError>,
+) {
+    release_opt(heap, slot.replace(next), err);
+}
+
+pub(super) fn release_opt(
+    heap: &mut RtHeap,
+    opt: Option<OwnedWord>,
+    first_err: &mut Option<RtError>,
+) {
+    if let Some(word) = opt {
+        release_into(heap, word, first_err);
+    }
+}
+
+pub(super) fn retain_into(
+    heap: &mut RtHeap,
+    word: &OwnedWord,
+    first_err: &mut Option<RtError>,
+) -> Option<OwnedWord> {
+    match heap.retain_owned(word) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            first_err.get_or_insert(e);
+            None
+        }
+    }
+}
+
+pub(super) fn release_into(heap: &mut RtHeap, word: OwnedWord, first_err: &mut Option<RtError>) {
+    if let Err(e) = heap.release(word) {
+        first_err.get_or_insert(e.error);
+    }
+}
+
+pub(super) const fn check_rel_err(err: Option<RtError>) -> Result<(), ReactiveDagError> {
+    match err {
+        None => Ok(()),
+        Some(e) => Err(ReactiveDagError::HeapError(e)),
+    }
+}
+
+/// Computes iterative heap payload footprint in bytes for `word` (`0` for immediate scalars).
+pub(super) fn estimate_owned_word_bytes(heap: &RtHeap, word: &OwnedWord) -> Result<u64, RtError> {
+    let root = word.as_ref(heap)?;
+    if !root.is_heap_ptr() {
+        return Ok(0);
+    }
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root];
+    let mut total = 0u64;
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur.payload_bits()) {
+            continue;
+        }
+        let hdr = heap.inspect_header(cur)?;
+        let sz = object_layout(hdr.tag, hdr.cap)?.size() as u64;
+        total = total.saturating_add(sz);
+        let children = match hdr.tag {
+            ObjTag::Tuple => heap.inspect_tuple_items(cur)?,
+            ObjTag::Array => heap.inspect_array_items(cur)?,
+            _ => Vec::new(),
+        };
+        for child in children {
+            if child.is_heap_ptr() {
+                stack.push(child);
+            }
+        }
+    }
+    Ok(total)
 }

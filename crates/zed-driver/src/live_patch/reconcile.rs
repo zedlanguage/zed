@@ -12,6 +12,7 @@ use crate::live_patch::code_table::LiveCodeTable;
 use crate::live_patch::migrate::{
     LiveRecordValue, MigrateOutcome, SchemaMigratePlan, apply_record_migration,
 };
+use crate::live_patch::txn::PatchUndo;
 use crate::live_patch::types::{
     FnSlotId, HandleId, LivePatchError, LivePatchReport, ValId, compute_word_digest,
 };
@@ -86,13 +87,13 @@ pub struct RetainedHandleEntry {
 /// real Perceus RC [`RtHeap`] ownership.
 #[derive(Debug, Default)]
 pub struct LiveValueStore {
-    cells: BTreeMap<ValId, MemoCell>,
-    by_producer: BTreeMap<FnSlotId, Vec<ValId>>,
-    records: BTreeMap<ValId, LiveRecordValue>,
-    closures: BTreeMap<u64, LiveClosure>,
-    closures_by_slot: BTreeMap<FnSlotId, Vec<u64>>,
-    handles: BTreeMap<HandleId, RetainedHandleEntry>,
-    handles_by_slot: BTreeMap<FnSlotId, Vec<HandleId>>,
+    pub(crate) cells: BTreeMap<ValId, MemoCell>,
+    pub(crate) by_producer: BTreeMap<FnSlotId, Vec<ValId>>,
+    pub(crate) records: BTreeMap<ValId, LiveRecordValue>,
+    pub(crate) closures: BTreeMap<u64, LiveClosure>,
+    pub(crate) closures_by_slot: BTreeMap<FnSlotId, Vec<u64>>,
+    pub(crate) handles: BTreeMap<HandleId, RetainedHandleEntry>,
+    pub(crate) handles_by_slot: BTreeMap<FnSlotId, Vec<HandleId>>,
     next_val_id: u64,
     next_closure_id: u64,
 }
@@ -126,6 +127,12 @@ impl LiveValueStore {
     #[must_use]
     pub fn get_record(&self, id: ValId) -> Option<&LiveRecordValue> {
         self.records.get(&id)
+    }
+
+    /// Returns `true` iff a live structural record with `id` is registered.
+    #[must_use]
+    pub fn has_record(&self, id: ValId) -> bool {
+        self.records.contains_key(&id)
     }
 
     /// Reads an immutable live closure by ID.
@@ -230,6 +237,31 @@ impl LiveValueStore {
         eval_cell: &dyn Fn(FnSlotId, Digest, &mut RtHeap) -> Result<OwnedWord, LivePatchError>,
         report: &mut LivePatchReport,
     ) -> Result<(), LivePatchError> {
+        self.reconcile_memo_cells_with_undo(
+            heap,
+            code,
+            changed_slots,
+            removed_slots,
+            eval_cell,
+            None,
+            report,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reconciles memo cells in dirty cone with optional transactional undo deferral"
+    )]
+    pub(crate) fn reconcile_memo_cells_with_undo(
+        &mut self,
+        heap: &mut RtHeap,
+        code: &LiveCodeTable,
+        changed_slots: &BTreeSet<FnSlotId>,
+        removed_slots: &BTreeSet<FnSlotId>,
+        eval_cell: &dyn Fn(FnSlotId, Digest, &mut RtHeap) -> Result<OwnedWord, LivePatchError>,
+        mut undo: Option<&mut PatchUndo>,
+        report: &mut LivePatchReport,
+    ) -> Result<(), LivePatchError> {
         let total_before = self.cells.len();
         let mut queue = VecDeque::new();
         let mut queued = BTreeSet::new();
@@ -244,9 +276,15 @@ impl LiveValueStore {
         }
         let mut touched = 0usize;
         while let Some(vid) = queue.pop_front() {
-            if let Some(next_deps) =
-                self.reconcile_one_cell(heap, code, vid, removed_slots, eval_cell, report)?
-            {
+            if let Some(next_deps) = self.reconcile_one_cell(
+                heap,
+                code,
+                vid,
+                removed_slots,
+                eval_cell,
+                undo.as_deref_mut(),
+                report,
+            )? {
                 touched += 1;
                 for dep in next_deps {
                     if queued.insert(dep) {
@@ -256,12 +294,20 @@ impl LiveValueStore {
             }
         }
         for &slot in removed_slots {
-            self.by_producer.remove(&slot);
+            if let Some(vids) = self.by_producer.remove(&slot)
+                && let Some(u) = undo.as_deref_mut()
+            {
+                u.removed_by_producer.push((slot, vids));
+            }
         }
         report.values_reused_o1 += total_before.saturating_sub(touched);
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reconciles a single memo cell with optional transactional undo deferral"
+    )]
     fn reconcile_one_cell(
         &mut self,
         heap: &mut RtHeap,
@@ -269,17 +315,20 @@ impl LiveValueStore {
         vid: ValId,
         removed_slots: &BTreeSet<FnSlotId>,
         eval_cell: &dyn Fn(FnSlotId, Digest, &mut RtHeap) -> Result<OwnedWord, LivePatchError>,
+        undo: Option<&mut PatchUndo>,
         report: &mut LivePatchReport,
     ) -> Result<Option<Vec<ValId>>, LivePatchError> {
         let std::collections::btree_map::Entry::Occupied(mut occ) = self.cells.entry(vid) else {
             return Ok(None);
         };
-        let (producer, args_digest, old_digest, deps) = {
+        let (producer, args_digest, old_digest, old_part, old_alpha, deps) = {
             let c = occ.get();
             (
                 c.producer,
                 c.args_digest,
                 c.val_digest,
+                c.partition,
+                c.producer_alpha,
                 c.dependents.clone(),
             )
         };
@@ -289,22 +338,40 @@ impl LiveValueStore {
         };
         let Some(next_alpha) = producer_alpha else {
             let removed = occ.remove();
-            release_word(heap, removed.value)?;
+            if let Some(u) = undo {
+                u.removed_cells.push(removed);
+            } else {
+                release_word(heap, removed.value)?;
+            }
             report.values_dropped_perceus += 1;
             return Ok(Some(deps));
         };
         let new_word = eval_cell(producer, args_digest, heap)?;
-        let new_digest = compute_word_digest(heap, &new_word)?;
+        let new_digest = match compute_word_digest(heap, &new_word) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = release_word(heap, new_word);
+                return Err(e);
+            }
+        };
         let cell = occ.get_mut();
         if new_digest == old_digest {
             release_word(heap, new_word)?;
+            if let Some(u) = undo {
+                u.meta_cells.push((vid, old_part, old_alpha));
+            }
             cell.partition = ValuePartition::Clean;
             cell.producer_alpha = next_alpha;
             report.values_early_cutoff += 1;
             return Ok(Some(Vec::new()));
         }
         let old_word = std::mem::replace(&mut cell.value, new_word);
-        release_word(heap, old_word)?;
+        if let Some(u) = undo {
+            u.updated_cells
+                .push((vid, old_word, old_digest, old_part, old_alpha));
+        } else {
+            release_word(heap, old_word)?;
+        }
         cell.val_digest = new_digest;
         cell.partition = ValuePartition::Verify;
         cell.producer_alpha = next_alpha;
@@ -321,104 +388,24 @@ impl LiveValueStore {
         plan: &SchemaMigratePlan,
         report: &mut LivePatchReport,
     ) -> Result<MigrateOutcome, LivePatchError> {
+        self.migrate_record_with_undo(heap, val_id, plan, None, report)
+    }
+
+    pub(crate) fn migrate_record_with_undo(
+        &mut self,
+        heap: &mut RtHeap,
+        val_id: ValId,
+        plan: &SchemaMigratePlan,
+        undo: Option<&mut PatchUndo>,
+        report: &mut LivePatchReport,
+    ) -> Result<MigrateOutcome, LivePatchError> {
         let Some(rec) = self.records.get_mut(&val_id) else {
             return Err(LivePatchError::IncompatibleMigration {
                 field: "<record>".to_owned(),
                 reason: format!("unknown record {val_id:?}"),
             });
         };
-        apply_record_migration(heap, rec, plan, report)
-    }
-
-    /// Reconciles live closures in `O(|dirty_cone|)` via `closures_by_slot` index:
-    /// unchanged-sig/capture closures upgrade in place; changed or removed-fn closures
-    /// drop their `env_words` via Perceus without touching Clean closures.
-    pub fn reconcile_closures(
-        &mut self,
-        heap: &mut RtHeap,
-        code: &LiveCodeTable,
-        changed_slots: &BTreeSet<FnSlotId>,
-        removed_slots: &BTreeSet<FnSlotId>,
-        new_capture_layouts: &BTreeMap<FnSlotId, Digest>,
-        report: &mut LivePatchReport,
-    ) -> Result<Vec<u64>, LivePatchError> {
-        let mut stale_ids = Vec::new();
-        for &slot in removed_slots {
-            if let Some(cids) = self.closures_by_slot.remove(&slot) {
-                for cid in cids {
-                    if let Some(cl) = self.closures.get_mut(&cid)
-                        && cl.active
-                    {
-                        drop_stale_closure(heap, cl, report)?;
-                        stale_ids.push(cid);
-                    }
-                }
-            }
-        }
-        for &slot in changed_slots {
-            if removed_slots.contains(&slot) {
-                continue;
-            }
-            let Some(cids) = self.closures_by_slot.get(&slot).cloned() else {
-                continue;
-            };
-            let resolved_sig = code.resolve_callable(slot).ok().map(|s| s.sig_hash);
-            let new_cap = new_capture_layouts.get(&slot).copied();
-            for cid in cids {
-                if let Some(cl) = self.closures.get_mut(&cid)
-                    && cl.active
-                {
-                    let sig_ok = resolved_sig.is_some_and(|s| s == cl.sig_hash);
-                    let cap_ok = new_cap.is_none_or(|h| h == cl.capture_layout_hash);
-                    if sig_ok && cap_ok {
-                        report.closures_upgraded_in_place += 1;
-                    } else {
-                        drop_stale_closure(heap, cl, report)?;
-                        stale_ids.push(cid);
-                    }
-                }
-            }
-        }
-        Ok(stale_ids)
-    }
-
-    /// Reconciles external `RetainedHandle`s in `O(|dirty_handles|)` via `handles_by_slot`
-    /// and `invalidated_handles` without scanning Clean handles.
-    pub fn reconcile_handles(
-        &mut self,
-        invalidated_handles: &BTreeSet<HandleId>,
-        removed_slots: &BTreeSet<FnSlotId>,
-        new_descriptors: &BTreeMap<HandleId, Digest>,
-        report: &mut LivePatchReport,
-    ) {
-        for &slot in removed_slots {
-            if let Some(hids) = self.handles_by_slot.remove(&slot) {
-                for hid in hids {
-                    if let Some(entry) = self.handles.get_mut(&hid)
-                        && entry.active
-                    {
-                        entry.active = false;
-                        report.retained_handles_released += 1;
-                    }
-                }
-            }
-        }
-        for &hid in invalidated_handles {
-            if let Some(entry) = self.handles.get_mut(&hid)
-                && entry.active
-            {
-                if entry.diffable {
-                    entry.descriptor_digest = new_descriptors
-                        .get(&hid)
-                        .copied()
-                        .unwrap_or(entry.descriptor_digest);
-                    report.retained_handles_patched += 1;
-                } else {
-                    entry.active = false;
-                    report.retained_handles_released += 1;
-                }
-            }
-        }
+        apply_record_migration(heap, val_id, rec, plan, undo, report)
     }
 
     /// Releases every owned [`OwnedWord`] in this store back to `heap` (for clean teardown).
@@ -444,20 +431,6 @@ impl LiveValueStore {
         self.handles_by_slot.clear();
         Ok(())
     }
-}
-
-fn drop_stale_closure(
-    heap: &mut RtHeap,
-    closure: &mut LiveClosure,
-    report: &mut LivePatchReport,
-) -> Result<(), LivePatchError> {
-    closure.active = false;
-    for w in closure.env_words.drain(..) {
-        release_word(heap, w)?;
-        report.values_dropped_perceus += 1;
-    }
-    report.closures_stale_dropped += 1;
-    Ok(())
 }
 
 pub(crate) fn release_word(heap: &mut RtHeap, word: OwnedWord) -> Result<(), LivePatchError> {

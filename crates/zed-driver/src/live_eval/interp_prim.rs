@@ -63,21 +63,42 @@ pub(crate) fn eval_zir_prim(
     }
 }
 
-/// Estimates deterministic memory bytes held by `val` for `StageLimits::mem_limit_bytes`.
+/// Estimates deterministic memory bytes held by `val` iteratively for `StageLimits::mem_limit_bytes`.
 pub(super) fn estimate_value_bytes(val: &Value) -> usize {
-    match val {
-        Value::Unit | Value::Bool(_) | Value::F64(_) => 16,
-        Value::Int(n) => 16usize.saturating_add(int_bytes(n)),
-        Value::Rat(r) => 32usize
-            .saturating_add(int_bytes(r.num_ref()))
-            .saturating_add(int_bytes(r.den_ref())),
-        Value::Str(s) => 24usize.saturating_add(s.len()),
-        Value::Bytes(raw) => 24usize.saturating_add(raw.len()),
-        Value::Tuple(xs) => 24usize.saturating_add(xs.len().saturating_mul(24)),
-        Value::Record(fields) => 32usize.saturating_add(fields.len().saturating_mul(32)),
-        Value::Atom { payload, .. } => 24usize.saturating_add(payload.len().saturating_mul(24)),
-        _ => 32,
+    let mut stack = vec![val];
+    let mut total = 0usize;
+    while let Some(cur) = stack.pop() {
+        let own = match cur {
+            Value::Unit | Value::Bool(_) | Value::F64(_) => 16,
+            Value::Int(n) => 16usize.saturating_add(int_bytes(n)),
+            Value::Rat(r) => 32usize
+                .saturating_add(int_bytes(r.num_ref()))
+                .saturating_add(int_bytes(r.den_ref())),
+            Value::Str(s) => 24usize.saturating_add(s.len()),
+            Value::Bytes(raw) => 24usize.saturating_add(raw.len()),
+            Value::Tuple(xs) => {
+                for x in xs {
+                    stack.push(x);
+                }
+                24usize.saturating_add(xs.len().saturating_mul(8))
+            }
+            Value::Record(fields) => {
+                for v in fields.values() {
+                    stack.push(v);
+                }
+                32usize.saturating_add(fields.len().saturating_mul(16))
+            }
+            Value::Atom { payload, .. } => {
+                for p in payload {
+                    stack.push(p);
+                }
+                24usize.saturating_add(payload.len().saturating_mul(8))
+            }
+            _ => 32,
+        };
+        total = total.saturating_add(own);
     }
+    total
 }
 
 fn int_bytes(n: &Int) -> usize {

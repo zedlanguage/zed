@@ -182,9 +182,10 @@ local rlat_seed_state(g: RlatGraph, meta: RlatRegionMeta) -> RlatState = {
         local rk = rlat_gi(g.reg_kind, r, 0);
         if rk == 0 || rk == 1 {
             local ps = rlat_gi(g.rp_s, r, 0); local pl = rlat_gi(g.rp_l, r, 0);
+            local seed_st = if rk == 1 { rlat_wave(0) } else { rlat_init_once() };
             vs' = loop k {
                 initial a = vs; while k < pl; local pv = rlat_gi(g.reg_params, ps + k, 0);
-                a' = rlat_si(a, pv, rlat_join(rlat_gi(a, pv, 0), rlat_init_once()));
+                a' = rlat_si(a, pv, rlat_join(rlat_gi(a, pv, 0), seed_st));
             }.a;
         } else { vs' = vs; };
     }.vs;

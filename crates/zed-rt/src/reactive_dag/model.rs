@@ -198,6 +198,19 @@ impl ReactiveDagConfig {
     }
 }
 
+/// Diagnostic snapshot of live memo entries vs FIFO eviction queue lengths.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoQueueStats {
+    /// Maximum length across all per-node FIFO eviction queues.
+    pub node_max: usize,
+    /// Current length of the global trusted FIFO eviction queue.
+    pub trusted: usize,
+    /// Current length of the global `#untrusted` FIFO eviction queue.
+    pub untrusted: usize,
+    /// Current count of live cached entries across all checkpoint tables.
+    pub live: usize,
+}
+
 /// Deterministic per-wave execution telemetry emitted by [`crate::reactive_dag::ReactiveDag::eval_wave`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WaveTelemetry {
@@ -271,6 +284,26 @@ pub enum ReactiveDagError {
     InitOnceAlreadyBound {
         /// Bound `InitOnce` slot index.
         slot: u32,
+    },
+    /// Attempted to mutate an input slot via `set_input` after initial wave evaluation.
+    #[error("input slot {slot} cannot be mutated via set_input after wave 0; pass via eval_wave")]
+    InputMutationAfterInit {
+        /// Mutated input slot index.
+        slot: u32,
+    },
+    /// Attempted to use a [`crate::reactive_dag::ReactiveDag`] after `release_all`.
+    #[error("reactive DAG has already been released")]
+    DagReleased,
+    /// Attempted to use a [`crate::reactive_dag::ReactiveDag`] poisoned by a prior mid-wave error.
+    #[error("reactive DAG was poisoned by a prior evaluation error")]
+    DagPoisoned,
+    /// Required node input or output value was missing at evaluation time.
+    #[error("missing value for dependency n{input} while evaluating n{node}")]
+    MissingNodeValue {
+        /// Consumer or output node ID.
+        node: u32,
+        /// Missing dependency node ID.
+        input: u32,
     },
     /// Operation received the wrong number of input operands.
     #[error("arity mismatch on n{node}: expected {expected}, got {got}")]

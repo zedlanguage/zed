@@ -13,11 +13,21 @@ use crate::word::Word;
 
 use super::memo::{ReactiveMemoStore, compute_input_key};
 use super::model::{
-    ReactiveDagConfig, ReactiveDagError, RtAction, RtNodeId, RtNodeSpec, RtOp, RtStratum,
-    WaveTelemetry,
+    MemoQueueStats, ReactiveDagConfig, ReactiveDagError, RtAction, RtNodeId, RtNodeSpec, RtOp,
+    RtStratum, WaveTelemetry,
 };
 use super::ops::eval_rt_op;
 use super::validate::{build_topo_and_dependents, validate_specs};
+use super::validate::{
+    check_rel_err, release_into, release_opt, replace_slot, store_slot_pair, words_eq,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DagState {
+    Live,
+    Poisoned,
+    Released,
+}
 
 /// Compiled wave-reactive runtime DAG (`#![forbid(unsafe_code)]`, zero compiler deps).
 pub struct ReactiveDag {
@@ -37,6 +47,7 @@ pub struct ReactiveDag {
     memo: ReactiveMemoStore,
     wave_counter: u64,
     initialized: bool,
+    state: DagState,
     static_count: usize,
     init_once_count: usize,
 }
@@ -89,6 +100,7 @@ impl ReactiveDag {
             memo: ReactiveMemoStore::new(n),
             wave_counter: 0,
             initialized: false,
+            state: DagState::Live,
             static_count,
             init_once_count,
         };
@@ -105,9 +117,17 @@ impl ReactiveDag {
     ) -> Result<(), ReactiveDagError> {
         self.check_heap(heap)?;
         let mut err = None;
-        if self.initialized && self.slot_is_init_once(slot) {
+        if let Err(state_err) = self.check_live() {
             release_into(heap, value, &mut err);
-            return Err(ReactiveDagError::InitOnceAlreadyBound { slot });
+            return Err(state_err);
+        }
+        if self.initialized {
+            release_into(heap, value, &mut err);
+            return Err(if self.slot_is_init_once(slot) {
+                ReactiveDagError::InitOnceAlreadyBound { slot }
+            } else {
+                ReactiveDagError::InputMutationAfterInit { slot }
+            });
         }
         release_opt(heap, self.input_values.insert(slot, value), &mut err);
         check_rel_err(err)
@@ -138,6 +158,13 @@ impl ReactiveDag {
         self.memo.bytes_used()
     }
 
+    /// Returns diagnostic live-entry and FIFO eviction queue length statistics.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn memo_queue_stats(&self) -> MemoQueueStats {
+        self.memo.queue_stats()
+    }
+
     /// Evaluates the next reactive wave applying `changed_inputs`, propagating ONLY
     /// through the dirty cone in topological order and halting downstream on early cutoff.
     pub fn eval_wave(
@@ -147,14 +174,38 @@ impl ReactiveDag {
     ) -> Result<(Vec<OwnedWord>, WaveTelemetry), ReactiveDagError> {
         self.check_heap(heap)?;
         let mut err = None;
-        let mut tel = if !self.initialized {
-            self.eval_initial_wave(heap, changed_inputs, &mut err)?
+        if let Err(state_err) = self.check_live() {
+            for (_, w) in changed_inputs {
+                release_into(heap, w, &mut err);
+            }
+            return Err(state_err);
+        }
+        let step_res = if !self.initialized {
+            self.eval_initial_wave(heap, changed_inputs, &mut err)
         } else {
-            self.eval_incremental_wave(heap, changed_inputs, &mut err)?
+            self.eval_incremental_wave(heap, changed_inputs, &mut err)
         };
-        check_rel_err(err)?;
+        let mut tel = match step_res {
+            Ok(t) => t,
+            Err(e) => {
+                if !matches!(e, ReactiveDagError::InitOnceAlreadyBound { .. }) {
+                    self.state = DagState::Poisoned;
+                }
+                return Err(e);
+            }
+        };
+        if let Err(e) = check_rel_err(err) {
+            self.state = DagState::Poisoned;
+            return Err(e);
+        }
         tel.memo_bytes_used = self.memo.bytes_used();
-        let outs = self.collect_outputs(heap)?;
+        let outs = match self.collect_outputs(heap) {
+            Ok(v) => v,
+            Err(e) => {
+                self.state = DagState::Poisoned;
+                return Err(e);
+            }
+        };
         Ok((outs, tel))
     }
 
@@ -208,8 +259,16 @@ impl ReactiveDag {
             release_opt(heap, slot.take(), &mut err);
         }
         self.memo.release_all(heap, &mut err);
-        self.initialized = false;
+        self.state = DagState::Released;
         check_rel_err(err)
+    }
+
+    const fn check_live(&self) -> Result<(), ReactiveDagError> {
+        match self.state {
+            DagState::Live => Ok(()),
+            DagState::Poisoned => Err(ReactiveDagError::DagPoisoned),
+            DagState::Released => Err(ReactiveDagError::DagReleased),
+        }
     }
 
     fn check_heap(&self, heap: &RtHeap) -> Result<(), ReactiveDagError> {
@@ -389,11 +448,16 @@ impl ReactiveDag {
         nid: RtNodeId,
     ) -> Result<OwnedWord, ReactiveDagError> {
         let spec = &self.specs[nid.index()];
-        let args: Vec<&OwnedWord> = spec
-            .inputs
-            .iter()
-            .filter_map(|&inp| self.current_vals[inp.index()].as_ref())
-            .collect();
+        let mut args = Vec::with_capacity(spec.inputs.len());
+        for &inp in &spec.inputs {
+            let val = self.current_vals[inp.index()].as_ref().ok_or(
+                ReactiveDagError::MissingNodeValue {
+                    node: nid.0,
+                    input: inp.0,
+                },
+            )?;
+            args.push(val);
+        }
         eval_rt_op(heap, nid, &spec.op, &args, &self.input_values)
     }
 
@@ -412,72 +476,15 @@ impl ReactiveDag {
 
     fn collect_outputs(&self, heap: &mut RtHeap) -> Result<Vec<OwnedWord>, ReactiveDagError> {
         let mut out = Vec::with_capacity(self.outputs.len());
-        for val in self
-            .outputs
-            .iter()
-            .filter_map(|&oid| self.current_vals[oid.index()].as_ref())
-        {
+        for &oid in &self.outputs {
+            let val = self.current_vals[oid.index()].as_ref().ok_or(
+                ReactiveDagError::MissingNodeValue {
+                    node: oid.0,
+                    input: oid.0,
+                },
+            )?;
             out.push(heap.retain_owned(val)?);
         }
         Ok(out)
-    }
-}
-
-fn words_eq(heap: &RtHeap, a: &OwnedWord, b: &OwnedWord) -> Result<bool, ReactiveDagError> {
-    Ok(heap.inspect_words_eq(a.as_ref(heap)?, b.as_ref(heap)?)?)
-}
-
-fn store_slot_pair(
-    heap: &mut RtHeap,
-    primary: &mut Option<OwnedWord>,
-    current: &mut Option<OwnedWord>,
-    val: OwnedWord,
-    err: &mut Option<RtError>,
-) -> Result<(), ReactiveDagError> {
-    let copy = heap.retain_owned(&val)?;
-    replace_slot(heap, primary, val, err);
-    replace_slot(heap, current, copy, err);
-    Ok(())
-}
-
-fn replace_slot(
-    heap: &mut RtHeap,
-    slot: &mut Option<OwnedWord>,
-    next: OwnedWord,
-    err: &mut Option<RtError>,
-) {
-    release_opt(heap, slot.replace(next), err);
-}
-
-fn release_opt(heap: &mut RtHeap, opt: Option<OwnedWord>, first_err: &mut Option<RtError>) {
-    if let Some(word) = opt {
-        release_into(heap, word, first_err);
-    }
-}
-
-pub(super) fn retain_into(
-    heap: &mut RtHeap,
-    word: &OwnedWord,
-    first_err: &mut Option<RtError>,
-) -> Option<OwnedWord> {
-    match heap.retain_owned(word) {
-        Ok(w) => Some(w),
-        Err(e) => {
-            first_err.get_or_insert(e);
-            None
-        }
-    }
-}
-
-pub(super) fn release_into(heap: &mut RtHeap, word: OwnedWord, first_err: &mut Option<RtError>) {
-    if let Err(e) = heap.release(word) {
-        first_err.get_or_insert(e.error);
-    }
-}
-
-const fn check_rel_err(err: Option<RtError>) -> Result<(), ReactiveDagError> {
-    match err {
-        None => Ok(()),
-        Some(e) => Err(ReactiveDagError::HeapError(e)),
     }
 }

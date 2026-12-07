@@ -23,7 +23,6 @@ struct WalkFrame {
     parent: Option<RegionId>,
     owner: Option<NodeId>,
     depth: u16,
-    cond: bool,
     crypto: bool,
 }
 
@@ -44,7 +43,6 @@ pub(super) fn build_region_tree(module: &ZirModule) -> RegionTree {
             parent: None,
             owner: None,
             depth: 0,
-            cond: false,
             crypto: false,
         });
     }
@@ -57,15 +55,13 @@ pub(super) fn build_region_tree(module: &ZirModule) -> RegionTree {
         } else {
             fr.depth
         };
-        let my_cond = fr.cond
-            || matches!(
-                reg.kind,
-                RegionKind::GammaBranch
-                    | RegionKind::ElseBody
-                    | RegionKind::ElseHandler
-                    | RegionKind::ParBoolBranch
-                    | RegionKind::ParForkBranch
-            );
+        let my_cond = matches!(
+            reg.kind,
+            RegionKind::GammaBranch
+                | RegionKind::ElseHandler
+                | RegionKind::ParBoolBranch
+                | RegionKind::ParForkBranch
+        );
         parent_region[fr.rid.index()] = fr.parent;
         owner_node[fr.rid.index()] = fr.owner;
         loop_depth[fr.rid.index()] = my_depth;
@@ -76,7 +72,7 @@ pub(super) fn build_region_tree(module: &ZirModule) -> RegionTree {
         for &nid in &reg.nodes {
             if let Some(node) = module.nodes.get(nid) {
                 push_children(
-                    module, fr.rid, nid, node.kind, my_depth, my_cond, fr.crypto, &mut stack,
+                    module, fr.rid, nid, node.kind, my_depth, fr.crypto, &mut stack,
                 );
             }
         }
@@ -91,17 +87,12 @@ pub(super) fn build_region_tree(module: &ZirModule) -> RegionTree {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pushes child RVSDG regions onto iterative tree-building worklist"
-)]
 fn push_children(
     module: &ZirModule,
     parent: RegionId,
     nid: NodeId,
     kind: NodeKind,
     depth: u16,
-    cond: bool,
     crypto: bool,
     stack: &mut Vec<WalkFrame>,
 ) {
@@ -111,7 +102,6 @@ fn push_children(
             parent: Some(parent),
             owner: Some(nid),
             depth,
-            cond,
             crypto: c_crypto,
         });
     };

@@ -336,7 +336,16 @@ fn evaluate_hoist_rule(
     profile: &ReactivityProfile,
 ) -> ReactiveRemark {
     let rid = node.region;
-    if lat.region_in_cond[rid.index()] {
+    let eff_stratum = if stratum == ChangeStratum::InitOnce
+        && node_depth > 0
+        && crosses_conditional(rid, stratum, lat)
+        && !crosses_conditional(rid, ChangeStratum::LoopInvariant(0), lat)
+    {
+        ChangeStratum::LoopInvariant(0)
+    } else {
+        stratum
+    };
+    if crosses_conditional(rid, eff_stratum, lat) {
         return mk_remark(
             nid,
             stratum,
@@ -346,7 +355,7 @@ fn evaluate_hoist_rule(
             ReactiveReason::FallibleZeroTripRefused,
         );
     }
-    let target_depth = match stratum {
+    let target_depth = match eff_stratum {
         ChangeStratum::LoopInvariant(d) => d,
         _ => 0,
     };
@@ -354,7 +363,7 @@ fn evaluate_hoist_rule(
     let fallible = is_fallible_node(node.kind) && !spec.discharged_fallible_nodes.contains(&nid);
     let lazy_guarded = fallible && node_depth > 0 && t_min == 0;
 
-    let reuse_mult = if stratum == ChangeStratum::InitOnce {
+    let reuse_mult = if eff_stratum == ChangeStratum::InitOnce {
         profile.expected_waves.max(t_min).max(2).saturating_sub(1)
     } else {
         t_min.saturating_sub(1).max(1)
@@ -374,7 +383,27 @@ fn evaluate_hoist_rule(
         }
     }
 
-    emit_hoist_remark(nid, stratum, lazy_guarded, saved, s_val)
+    emit_hoist_remark(nid, eff_stratum, lazy_guarded, saved, s_val)
+}
+
+fn crosses_conditional(rid: RegionId, stratum: ChangeStratum, lat: &LatticeAnalysis) -> bool {
+    let stop_depth = match stratum {
+        ChangeStratum::LoopInvariant(d) => Some(d),
+        _ => None,
+    };
+    let mut cur = Some(rid);
+    while let Some(r) = cur {
+        if let Some(d) = stop_depth
+            && lat.region_loop_depth[r.index()] <= d
+        {
+            break;
+        }
+        if lat.region_in_cond[r.index()] {
+            return true;
+        }
+        cur = lat.region_parent[r.index()];
+    }
+    false
 }
 
 fn min_crossed_loop_trips(

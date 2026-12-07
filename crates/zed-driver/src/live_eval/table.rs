@@ -3,21 +3,24 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use zed_hash::{Digest, FastHashSet};
 use zed_kernel::Value;
 use zed_rt::{OwnedWord, RtContext};
+use zed_stage::StageLimits;
+use zed_zir::NodeId;
 
-use crate::live_eval::cap::{
-    EpochPin, ExecutionTier, FnSlotId, LivePatchCap, LiveTableConfig, WxPageId,
-};
-use crate::live_eval::interp::eval_zir_artifact;
-use crate::live_eval::types::{
-    LiveEvalError, LiveSlotSnapshot, LiveTableStats, VerifiedZirArtifact, runtime_err,
-};
+use crate::live_eval::cap::{ExecutionTier, FnSlotId, LivePatchCap, LiveTableConfig, WxPageId};
+use crate::live_eval::interp::eval_zir_artifact_with_topo;
+use crate::live_eval::interp_topo::compute_module_topo_orders;
+use crate::live_eval::types::{LiveEvalError, LiveSlotSnapshot, VerifiedZirArtifact, runtime_err};
 use crate::live_eval::verify::reverify_artifact_for_cap;
 use crate::live_eval::wx_page::{LiveFnHandle, WxCodePage};
+
+mod promote;
+
+use self::promote::{min_stage_limits, resolve_effective_tier};
 
 struct LiveFnSlot {
     version: u64,
@@ -25,6 +28,8 @@ struct LiveFnSlot {
     alpha_hash: Digest,
     tier: ExecutionTier,
     zir_handle: Box<VerifiedZirArtifact>,
+    topo: Vec<Vec<NodeId>>,
+    limits: StageLimits,
     code_page: Option<Box<WxCodePage>>,
     epoch: u64,
     invocations: u64,
@@ -46,13 +51,17 @@ pub struct LiveCodeTable {
     slots: Vec<LiveFnSlot>,
     next_page_id: u64,
     resident_pages: FastHashSet<WxPageId>,
+    revoked_grants: BTreeSet<u64>,
     current_epoch: u64,
     pinned_epochs: BTreeMap<u64, u32>,
     retired_pages: VecDeque<RetiredCodePage>,
     retired_page_count: usize,
     reclaimed_pages: u64,
     promotions: u64,
+    promotion_failures: u64,
     config: LiveTableConfig,
+    #[cfg(test)]
+    force_promote_fail: bool,
 }
 
 impl LiveCodeTable {
@@ -63,14 +72,34 @@ impl LiveCodeTable {
             slots: Vec::new(),
             next_page_id: 1,
             resident_pages: FastHashSet::default(),
+            revoked_grants: BTreeSet::new(),
             current_epoch: 0,
             pinned_epochs: BTreeMap::new(),
             retired_pages: VecDeque::new(),
             retired_page_count: 0,
             reclaimed_pages: 0,
             promotions: 0,
+            promotion_failures: 0,
             config,
+            #[cfg(test)]
+            force_promote_fail: false,
         }
+    }
+
+    /// Revokes `grant_id` inside this table so cloned capability copies fail closed.
+    pub fn revoke_grant(&mut self, grant_id: u64) {
+        self.revoked_grants.insert(grant_id);
+    }
+
+    fn check_cap_not_revoked(&self, cap: &LivePatchCap) -> Result<(), LiveEvalError> {
+        if self.revoked_grants.contains(&cap.grant_id)
+            || self.revoked_grants.contains(&cap.eval_cap.grant_id)
+        {
+            return Err(LiveEvalError::CapDenied {
+                reason: format!("capability grant #{} was revoked in table", cap.grant_id),
+            });
+        }
+        Ok(())
     }
 
     /// Returns the active table configuration.
@@ -144,17 +173,18 @@ impl LiveCodeTable {
         artifact: VerifiedZirArtifact,
         initial_tier: ExecutionTier,
     ) -> Result<(FnSlotId, Option<WxPageId>), LiveEvalError> {
+        self.check_cap_not_revoked(cap)?;
         cap.validate_table_mutation()?;
-        if initial_tier == ExecutionTier::NativeCodePage {
-            cap.validate_native()?;
-        }
         reverify_artifact_for_cap(cap.eval_cap(), &artifact)?;
+        let effective_tier = resolve_effective_tier(&artifact, initial_tier, cap)?;
         let slot_idx = u32::try_from(self.slots.len()).map_err(runtime_err)?;
         let slot_id = FnSlotId(slot_idx);
         let epoch = self.current_epoch;
         let sig_hash = artifact.sig_hash;
         let alpha_hash = artifact.alpha_hash;
-        let (page_id, page) = match initial_tier {
+        let topo = compute_module_topo_orders(&artifact.module);
+        let limits = min_stage_limits(self.config.eval_limits, cap.eval_cap().max_limits);
+        let (page_id, page) = match effective_tier {
             ExecutionTier::InterpretedZir => (None, None),
             ExecutionTier::NativeCodePage => {
                 let (pid, compiled) = self.compile_native_page(&artifact, epoch)?;
@@ -165,8 +195,10 @@ impl LiveCodeTable {
             version: 1,
             sig_hash,
             alpha_hash,
-            tier: initial_tier,
+            tier: effective_tier,
             zir_handle: Box::new(artifact),
+            topo,
+            limits,
             code_page: page,
             epoch,
             invocations: 0,
@@ -187,6 +219,7 @@ impl LiveCodeTable {
         artifact: VerifiedZirArtifact,
         target_tier: Option<ExecutionTier>,
     ) -> Result<u64, LiveEvalError> {
+        self.check_cap_not_revoked(cap)?;
         cap.validate_table_mutation()?;
         let idx = slot.0 as usize;
         let cur_tier = {
@@ -199,11 +232,8 @@ impl LiveCodeTable {
             }
             entry.tier
         };
-        let next_tier = target_tier.unwrap_or(cur_tier);
-        if next_tier == ExecutionTier::NativeCodePage {
-            cap.validate_native()?;
-        }
         reverify_artifact_for_cap(cap.eval_cap(), &artifact)?;
+        let next_tier = resolve_effective_tier(&artifact, target_tier.unwrap_or(cur_tier), cap)?;
 
         let next_epoch = self.current_epoch.saturating_add(1);
         let next_page = match next_tier {
@@ -215,6 +245,8 @@ impl LiveCodeTable {
 
         let next_sig = artifact.sig_hash;
         let next_alpha = artifact.alpha_hash;
+        let next_topo = compute_module_topo_orders(&artifact.module);
+        let next_limits = min_stage_limits(self.config.eval_limits, cap.eval_cap().max_limits);
         let next_zir = Box::new(artifact);
         self.current_epoch = next_epoch;
 
@@ -225,6 +257,8 @@ impl LiveCodeTable {
         entry.sig_hash = next_sig;
         entry.alpha_hash = next_alpha;
         entry.tier = next_tier;
+        entry.topo = next_topo;
+        entry.limits = next_limits;
         entry.epoch = next_epoch;
         entry.invocations = 0;
         entry.allow_native_promotion = cap.allow_native_codegen;
@@ -248,6 +282,7 @@ impl LiveCodeTable {
         cap: &LivePatchCap,
         slot: FnSlotId,
     ) -> Result<(), LiveEvalError> {
+        self.check_cap_not_revoked(cap)?;
         cap.validate_table_mutation()?;
         let next_epoch = self.current_epoch.saturating_add(1);
         let entry = self
@@ -297,33 +332,26 @@ impl LiveCodeTable {
                 && entry.invocations >= entry.jit_threshold
         };
         if needs_promote {
-            let pid = self.alloc_page_id();
-            let epoch = self.current_epoch;
-            let opt = self.config.opt_level;
-            let proof = self.config.enable_proof_opts;
-            let stack_lim = self.config.stack_limit;
-            let page = WxCodePage::compile_from_artifact(
-                pid,
-                &self.slots[idx].zir_handle,
-                opt,
-                proof,
-                stack_lim,
-                epoch,
-            )?;
-            self.slots[idx].code_page = Some(Box::new(page));
-            self.slots[idx].tier = ExecutionTier::NativeCodePage;
-            self.resident_pages.insert(pid);
-            self.promotions = self.promotions.saturating_add(1);
+            let _ = self.try_promote_slot(idx);
         }
         let entry = &self.slots[idx];
         match (&entry.code_page, entry.tier) {
             (Some(page), ExecutionTier::NativeCodePage) => page.invoke_values(args),
-            _ => eval_zir_artifact(
-                &entry.zir_handle,
-                args,
-                self.config.eval_limits,
-                self.config.stack_limit,
-            ),
+            _ => {
+                if entry.zir_handle.uses_secret_or_cryptosafe {
+                    return Err(LiveEvalError::CapDenied {
+                        reason: "constant-time: interpreted tier forbidden for #secret/@cryptosafe"
+                            .to_owned(),
+                    });
+                }
+                eval_zir_artifact_with_topo(
+                    &entry.zir_handle,
+                    &entry.topo,
+                    args,
+                    entry.limits,
+                    self.config.stack_limit,
+                )
+            }
         }
     }
 
@@ -343,14 +371,48 @@ impl LiveCodeTable {
         Ok(page)
     }
 
+    fn require_handle_page(&self, handle: &LiveFnHandle) -> Result<&WxCodePage, LiveEvalError> {
+        let entry = self
+            .slots
+            .get(handle.slot.0 as usize)
+            .ok_or(LiveEvalError::SlotNotFound { slot: handle.slot })?;
+        if entry.removed {
+            return Err(LiveEvalError::FnRemoved { slot: handle.slot });
+        }
+        if handle.sig_hash != entry.sig_hash || handle.version != entry.version {
+            return Err(LiveEvalError::StaleHandle {
+                slot: handle.slot,
+                handle_version: handle.version,
+                current_version: entry.version,
+            });
+        }
+        let Some(page) = entry.code_page.as_deref() else {
+            return Err(runtime_err(format!(
+                "{} is not compiled to NativeCodePage",
+                handle.slot
+            )));
+        };
+        Ok(page)
+    }
+
     /// Invokes a previously returned [`LiveFnHandle`] directly against its active
-    /// sealed W^X code page in `O(1)` time.
+    /// sealed W^X code page in `O(1)` time, rejecting stale version/signature handles.
     pub fn invoke_handle(
         &self,
         handle: &LiveFnHandle,
         args: &[Value],
     ) -> Result<Value, LiveEvalError> {
-        self.require_native_page(handle.slot)?.invoke_values(args)
+        self.require_handle_page(handle)?.invoke_values(args)
+    }
+
+    pub(crate) fn invoke_handle_i64_zero_alloc(
+        &self,
+        handle: &LiveFnHandle,
+        rt: &mut RtContext,
+        arg: &OwnedWord,
+    ) -> Result<i64, LiveEvalError> {
+        self.require_handle_page(handle)?
+            .invoke_i64_zero_alloc(rt, arg)
     }
 
     /// Strictly `O(1)`, zero-allocation scalar `i64 -> i64` invocation on a
@@ -399,94 +461,5 @@ impl LiveCodeTable {
     #[must_use]
     pub fn is_page_resident(&self, page_id: WxPageId) -> bool {
         self.resident_pages.contains(&page_id)
-    }
-
-    /// Pins the current table epoch so in-flight readers keep older W^X pages alive.
-    pub fn pin_epoch(&mut self) -> EpochPin {
-        let ep = self.current_epoch;
-        let count = self.pinned_epochs.entry(ep).or_insert(0);
-        *count = count.saturating_add(1);
-        EpochPin(ep)
-    }
-
-    /// Releases a previously acquired [`EpochPin`]. Returns `true` if a matching pin existed.
-    pub fn unpin_epoch(&mut self, pin: EpochPin) -> bool {
-        let Some(count) = self.pinned_epochs.get_mut(&pin.0) else {
-            return false;
-        };
-        if *count <= 1 {
-            self.pinned_epochs.remove(&pin.0);
-        } else {
-            *count -= 1;
-        }
-        true
-    }
-
-    /// Drains and drops all retired W^X code pages and old ZIR artifacts whose
-    /// retirement epoch is strictly safe with respect to all active [`EpochPin`]s.
-    /// Returns the number of W^X code pages unmapped and dropped.
-    pub fn drain_epochs(&mut self) -> usize {
-        let min_pinned = self.pinned_epochs.keys().next().copied();
-        let mut drained_pages = 0usize;
-        while let Some(front) = self.retired_pages.front() {
-            let safe = min_pinned.is_none_or(|min_ep| front.retire_epoch <= min_ep);
-            if !safe {
-                break;
-            }
-            if let Some(retired) = self.retired_pages.pop_front() {
-                if let Some(page) = retired.page {
-                    self.resident_pages.remove(&page.page_id());
-                    drop(page);
-                    self.retired_page_count = self.retired_page_count.saturating_sub(1);
-                    drained_pages += 1;
-                    self.reclaimed_pages = self.reclaimed_pages.saturating_add(1);
-                }
-                drop(retired._zir);
-            }
-        }
-        drained_pages
-    }
-
-    /// Returns the number of superseded W^X code pages currently awaiting epoch drain.
-    #[inline]
-    #[must_use]
-    pub const fn retired_code_pages(&self) -> usize {
-        self.retired_page_count
-    }
-
-    /// Returns the cumulative count of retired code pages reclaimed and dropped.
-    #[inline]
-    #[must_use]
-    pub const fn reclaimed_code_pages(&self) -> u64 {
-        self.reclaimed_pages
-    }
-
-    /// Returns aggregate [`LiveTableStats`] telemetry across all slots and epochs.
-    #[must_use]
-    pub fn stats(&self) -> LiveTableStats {
-        let mut active_slots = 0usize;
-        let mut removed_slots = 0usize;
-        let mut live_code_pages = 0usize;
-        for slot in &self.slots {
-            if slot.removed {
-                removed_slots += 1;
-            } else {
-                active_slots += 1;
-            }
-            if slot.code_page.is_some() {
-                live_code_pages += 1;
-            }
-        }
-        let active_epoch_pins: usize = self.pinned_epochs.values().map(|&c| c as usize).sum();
-        LiveTableStats {
-            active_slots,
-            removed_slots,
-            live_code_pages,
-            retired_code_pages: self.retired_page_count,
-            reclaimed_code_pages: self.reclaimed_pages,
-            promotions: self.promotions,
-            current_epoch: self.current_epoch,
-            active_epoch_pins,
-        }
     }
 }

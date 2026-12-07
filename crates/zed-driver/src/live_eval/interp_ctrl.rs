@@ -221,7 +221,7 @@ impl ZirInterp<'_> {
         };
         let cond = cond_v.as_value()?;
         if cond.is_atom() {
-            self.bind_parent_all_outs(&parent_outs, &EvalVal::Val(cond.clone()));
+            self.bind_parent_all_outs(&parent_outs, &EvalVal::Val(cond.clone()))?;
         } else if matches!(cond, Value::Bool(true)) {
             self.push_frame(
                 body,
@@ -230,7 +230,7 @@ impl ZirInterp<'_> {
                 false,
             )?;
         } else if matches!(cond, Value::Bool(false)) {
-            self.bind_parent_outs(&parent_outs, next_carried);
+            self.bind_parent_outs(&parent_outs, next_carried)?;
         } else {
             return Err(LiveEvalError::RuntimeError {
                 reason: "Theta condition was neither bool nor failure atom".to_owned(),
@@ -267,7 +267,7 @@ impl ZirInterp<'_> {
                 );
             }
         }
-        self.bind_parent_outs(parent_outs, results);
+        self.bind_parent_outs(parent_outs, results)?;
         Ok(())
     }
 
@@ -288,13 +288,16 @@ impl ZirInterp<'_> {
                     ParBoolOp::Or => st.acc_bool || *b,
                 };
                 if !st.full_scan && *b == absorbing {
-                    self.bind_parent_outs(&st.parent_outs, &[EvalVal::Val(Value::Bool(absorbing))]);
+                    self.bind_parent_outs(
+                        &st.parent_outs,
+                        &[EvalVal::Val(Value::Bool(absorbing))],
+                    )?;
                     return Ok(());
                 }
             }
             atom if atom.is_atom() => {
                 if !st.full_scan {
-                    self.bind_parent_outs(&st.parent_outs, &[EvalVal::Val(atom.clone())]);
+                    self.bind_parent_outs(&st.parent_outs, &[EvalVal::Val(atom.clone())])?;
                     return Ok(());
                 }
                 st.first_atom.get_or_insert_with(|| atom.clone());
@@ -311,7 +314,7 @@ impl ZirInterp<'_> {
             self.push_frame(next_br, &fwd, FrameKind::ParBoolStep(st), false)?;
         } else {
             let out = st.first_atom.unwrap_or(Value::Bool(st.acc_bool));
-            self.bind_parent_outs(&st.parent_outs, &[EvalVal::Val(out)]);
+            self.bind_parent_outs(&st.parent_outs, &[EvalVal::Val(out)])?;
         }
         Ok(())
     }

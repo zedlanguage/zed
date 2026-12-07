@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use thiserror::Error;
 use zed_hash::Digest;
-use zed_rt::PortCaps;
+use zed_rt::{MemoryPortHost, PortCaps, RecordingHost, RtPortHost};
 
 pub use crate::live_patch::digest::{
     compute_body_alpha_hash, compute_code_page_digest, compute_sig_hash, compute_word_digest,
@@ -112,6 +112,27 @@ pub enum IrreversibleEffectPolicy {
     DeferToSafepointBoundary,
     /// Policy B (interactive IDE / sandboxed debugger): roll back to wave checkpoint.
     ReplayFromWaveCheckpoint,
+}
+
+/// Capability witness proving Tier-3 Policy-B wave-checkpoint replay executes against
+/// a sandboxed deterministic host (`MemoryPortHost` or `RecordingHost`, `design/05-08 §4.3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SandboxedReplayHost {
+    _private: (),
+}
+
+impl SandboxedReplayHost {
+    /// Constructs a sandbox witness backed by a deterministic in-memory [`MemoryPortHost`].
+    #[must_use]
+    pub const fn from_memory_host(_host: &MemoryPortHost) -> Self {
+        Self { _private: () }
+    }
+
+    /// Constructs a sandbox witness backed by a deterministic [`RecordingHost`].
+    #[must_use]
+    pub const fn from_recording_host<H: RtPortHost>(_host: &RecordingHost<H>) -> Self {
+        Self { _private: () }
+    }
 }
 
 /// Semantic structural type tag used for sound schema migration & OSR checks.

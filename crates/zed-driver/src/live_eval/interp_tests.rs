@@ -455,7 +455,7 @@ fn interp_ctrl_constants_gamma_theta_else_parbool_and_errors() -> TestRes {
     }
     assert!(eval_zir_func(&m_ok, fid, &[], atoms, so, lim, 16).is_err());
 
-    // Unsupported control node (PortCall) returns RuntimeError.
+    // Unsupported control node (PortCall) returns InvalidZir before charging work (`P1-1`).
     let mut mp = ModuleBuilder::new();
     let (pf, pr, _) = mp.begin_function(f_sym, &[], true, sp)?;
     let (_, po) = mp.emit_port_call(
@@ -469,7 +469,7 @@ fn interp_ctrl_constants_gamma_theta_else_parbool_and_errors() -> TestRes {
     mp.set_region_results(pr, &[po[0]])?;
     assert!(matches!(
         eval_zir_func(&mp.finish(), pf, &[], atoms, so, lim, 16),
-        Err(LiveEvalError::RuntimeError { .. })
+        Err(LiveEvalError::InvalidZir { .. })
     ));
 
     // Stack overflow returns `#stackOverflow` atom on recursive Apply.

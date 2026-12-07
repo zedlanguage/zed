@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use zed_rt::{OwnedWord, RtHeap};
 
 use crate::live_patch::reconcile::release_word;
-use crate::live_patch::types::{FieldTypeTag, LivePatchError, LivePatchReport};
+use crate::live_patch::txn::{PatchUndo, RecordPreImage};
+use crate::live_patch::types::{FieldTypeTag, LivePatchError, LivePatchReport, ValId};
 
 /// Structural record field specification for deterministic [`SchemaMigratePlan`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,11 +99,13 @@ pub(crate) fn validate_migration_compatibility(
 }
 
 /// Applies `plan` in place on `rec`, moving surviving fields with zero deep copy
-/// and releasing removed fields immediately via Perceus RC (`RtHeap::release`).
+/// and releasing removed fields immediately (or deferring to `undo` inside a transaction).
 pub(crate) fn apply_record_migration(
     heap: &mut RtHeap,
+    val_id: ValId,
     rec: &mut LiveRecordValue,
     plan: &SchemaMigratePlan,
+    undo: Option<&mut PatchUndo>,
     report: &mut LivePatchReport,
 ) -> Result<MigrateOutcome, LivePatchError> {
     if rec.schema_id != plan.old_schema_id {
@@ -117,27 +120,41 @@ pub(crate) fn apply_record_migration(
     if let Some((field, reason)) = validate_migration_compatibility(&rec.fields, plan) {
         return Ok(MigrateOutcome::Incompatible { field, reason });
     }
+    let old_schema_id = rec.schema_id;
     let mut old_fields = std::mem::take(&mut rec.fields);
     let mut next_fields = BTreeMap::new();
+    let mut surviving_old_types = Vec::new();
+    let mut added_field_names = Vec::new();
     let mut transferred = 0usize;
     let mut added = 0usize;
     for spec in &plan.target_fields {
-        if let Some((_, existing_word)) = old_fields.remove(&spec.name) {
+        if let Some((old_ty, existing_word)) = old_fields.remove(&spec.name) {
+            surviving_old_types.push((spec.name.clone(), old_ty));
             next_fields.insert(spec.name.clone(), (spec.ty.clone(), existing_word));
             transferred += 1;
         } else {
             let init_w = OwnedWord::int(spec.default_int.unwrap_or(0));
+            added_field_names.push(spec.name.clone());
             next_fields.insert(spec.name.clone(), (spec.ty.clone(), init_w));
             added += 1;
         }
     }
     let dropped = old_fields.len();
-    // Commit surviving fields before releasing dropped ones so an error cannot leak survivors.
     rec.schema_id = plan.new_schema_id;
     rec.fields = next_fields;
-    for (_, (_, removed_word)) in old_fields {
-        release_word(heap, removed_word)?;
-        report.values_dropped_perceus += 1;
+    report.values_dropped_perceus += dropped;
+    if let Some(u) = undo {
+        u.migrated_records.push(RecordPreImage {
+            val_id,
+            old_schema_id,
+            surviving_old_types,
+            dropped_fields: old_fields.into_iter().collect(),
+            added_field_names,
+        });
+    } else {
+        for (_, (_, removed_word)) in old_fields {
+            release_word(heap, removed_word)?;
+        }
     }
     report.values_migrated += 1;
     Ok(MigrateOutcome::Migrated {

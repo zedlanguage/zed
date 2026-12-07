@@ -432,7 +432,6 @@ fn r9_live_eval_table_lifecycle_wx_reclaim_and_promotion() -> TestRes {
     assert!(table.unpin_epoch(pin0));
     assert_eq!(table.drain_epochs(), 0);
     assert!(table.unpin_epoch(pin0_dup));
-    assert!(!table.unpin_epoch(pin0_dup));
 
     // Epoch drains -> old W^X page is genuinely unmapped and dropped!
     assert_eq!(table.drain_epochs(), 1);
@@ -557,10 +556,21 @@ fn r9_live_eval_security_capabilities_and_tamper_mutations() -> TestRes {
     let trusted_secret = EvalCap::pure(30, "trusted-sec").with_secret_access(true);
     let cs_zir = compile_source_to_zir(&trusted_secret, src_cs)?;
     assert!(cs_zir.uses_secret_or_cryptosafe());
-    assert_eq!(
+    // Rule 3.3 (`P1-10`): `@cryptosafe` / `#secret` is forbidden in M3 interpreter, allowed in native.
+    assert!(matches!(
         interpret_zir(
             &trusted_secret,
             &cs_zir,
+            &[Value::Int(Int::from(6)), Value::Int(Int::from(3))]
+        ),
+        Err(LiveEvalError::CapDenied { .. })
+    ));
+    let secret_patch = LivePatchCap::new(30, "trusted-sec").with_eval_cap(trusted_secret.clone());
+    let h_sec = compile_zir_to_native(&secret_patch, &cs_zir, &mut table)?;
+    assert_eq!(
+        run_native_handle(
+            &table,
+            &h_sec,
             &[Value::Int(Int::from(6)), Value::Int(Int::from(3))]
         )?,
         Value::Int(Int::from(6))
@@ -778,23 +788,14 @@ spin(n: int) -> int = loop i { while i < n; initial s = 0; s' = s + i; }.s;
     ));
 
     // Verify canonical failure_atom() tags across all LiveEvalError variants.
+    let s = String::new;
     let err_tags = [
-        (
-            LiveEvalError::CapDenied {
-                reason: String::new(),
-            },
-            "#capDenied",
-        ),
-        (
-            LiveEvalError::InvalidZir {
-                reason: String::new(),
-            },
-            "#invalidZir",
-        ),
+        (LiveEvalError::CapDenied { reason: s() }, "#capDenied"),
+        (LiveEvalError::InvalidZir { reason: s() }, "#invalidZir"),
         (
             LiveEvalError::CompileFailed {
                 error_count: 1,
-                rendered: String::new(),
+                rendered: s(),
             },
             "#compileFailed",
         ),
@@ -811,24 +812,23 @@ spin(n: int) -> int = loop i { while i < n; initial s = 0; s' = s + i; }.s;
             "#arityMismatch",
         ),
         (
-            LiveEvalError::EvalLimitExceeded {
-                reason: String::new(),
-            },
+            LiveEvalError::EvalLimitExceeded { reason: s() },
             "#evalLimitExceeded",
         ),
         (
-            LiveEvalError::CodegenFailed {
-                reason: String::new(),
-            },
+            LiveEvalError::CodegenFailed { reason: s() },
             "#codegenFailed",
         ),
-        (
-            LiveEvalError::RuntimeError {
-                reason: String::new(),
-            },
-            "#runtimeError",
-        ),
+        (LiveEvalError::RuntimeError { reason: s() }, "#runtimeError"),
         (LiveEvalError::HeapLeak { live_objects: 1 }, "#heapLeak"),
+        (
+            LiveEvalError::StaleHandle {
+                slot: FnSlotId(0),
+                handle_version: 1,
+                current_version: 2,
+            },
+            "#staleHandle",
+        ),
     ];
     for (err, expected_atom) in err_tags {
         assert_eq!(err.failure_atom(), expected_atom);
@@ -902,10 +902,10 @@ fn r9_live_eval_external_builder_parbool_and_compound_sigs() -> TestRes {
         InputTaint::Clean,
     )?;
     assert!(sec_art.uses_secret_or_cryptosafe());
-    assert_eq!(
-        interpret_zir(patch_cap.eval_cap(), &sec_art, &[])?,
-        Value::Bool(false)
-    );
+    assert!(matches!(
+        interpret_zir(patch_cap.eval_cap(), &sec_art, &[]),
+        Err(LiveEvalError::CapDenied { .. })
+    ));
     let h_cs = compile_zir_to_native(&patch_cap, &sec_art, &mut table)?;
     assert_eq!(run_native_handle(&table, &h_cs, &[])?, Value::Bool(false));
 

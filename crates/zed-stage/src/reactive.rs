@@ -15,12 +15,15 @@
 #![forbid(unsafe_code)]
 
 mod cost;
+mod effects;
 mod hash;
 mod lattice;
 mod memo_plan;
 mod model;
 mod planner;
 mod seed;
+#[cfg(test)]
+mod tests_effects;
 
 pub use hash::{DOM_REACTIVE_PLAN_V1, compute_plan_digest, format_remarks_table};
 pub use model::{

@@ -262,6 +262,21 @@ impl RtHeap {
         Ok((id, WordRef::from_heap_child(self.heap_id(), pay)))
     }
 
+    /// Extracts `(fn_ptr, arity, capture_refs)` from a live `Closure` referenced by `word`.
+    pub fn inspect_closure_parts<'a>(
+        &'a self,
+        word: WordRef<'a>,
+    ) -> Result<(u64, u16, Vec<WordRef<'a>>), RtError> {
+        let w = self.check_ref(word)?;
+        let (fn_ptr, arity, captures) = self.closure_info_inner(w)?;
+        let hid = self.heap_id();
+        let caps = captures
+            .iter()
+            .map(|&item| WordRef::from_heap_child(hid, item))
+            .collect();
+        Ok((fn_ptr as u64, arity, caps))
+    }
+
     /// Extracts `(sign, limbs)` from a boxed `BigInt` referenced by `word`.
     pub fn inspect_bigint<'a>(&'a self, word: WordRef<'a>) -> Result<(i8, &'a [u64]), RtError> {
         let w = self.check_ref(word)?;

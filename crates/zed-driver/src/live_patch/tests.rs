@@ -25,13 +25,14 @@ type UnitRes = Result<(), Box<dyn Error>>;
 
 fn make_idem_spec(name: &str, body: &[u8]) -> FnPatchSpec {
     let a = compute_body_alpha_hash(body);
+    let caps = PortCaps::stdio();
     FnPatchSpec {
         name: name.to_owned(),
-        sig_hash: compute_sig_hash("->int", false, true, &PortCaps::deny_all()),
+        sig_hash: compute_sig_hash("->int", false, true, &caps),
         alpha_hash: a,
         verified_zir_digest: a,
         tier: CodeTier::NativeCodePage,
-        required_caps: PortCaps::deny_all(),
+        required_caps: caps,
         reads_external: false,
         writes_external: true,
         code_bytes: 128,
@@ -82,7 +83,10 @@ fn run_idem_patch(
         preserved_idempotent_writes: preserved,
         effect_policy: IrreversibleEffectPolicy::DeferToSafepointBoundary,
         wave_checkpoint: None,
+        policy_b_sandbox: None,
         replay_log: &[],
+        wind_forward: None,
+        osr_init: None,
         speculative_groups: &[],
     };
     Ok(
@@ -341,36 +345,37 @@ fn fail_closed_guards_cover_caps_code_table_and_diff() -> UnitRes {
             .is_err()
     );
 
-    let s1 = eng.code.live_add_fn(&base, make_idem_spec("f1", b"s1"))?;
-    let s2 = eng.code.live_add_fn(&base, make_idem_spec("f2", b"s2"))?;
+    let cap = LivePatchCap::new(PortCaps::stdio(), true);
+    let s1 = eng.code.live_add_fn(&cap, make_idem_spec("f1", b"s1"))?;
+    let s2 = eng.code.live_add_fn(&cap, make_idem_spec("f2", b"s2"))?;
     let mut s1_sig = make_idem_spec("f1", b"s1_v2");
-    s1_sig.sig_hash = compute_sig_hash("int->str", false, true, &PortCaps::deny_all());
+    s1_sig.sig_hash = compute_sig_hash("int->str", false, true, &PortCaps::stdio());
     let s2_body = make_idem_spec("f2", b"s2_v2");
     let d_mix = eng
         .code
-        .apply_reactive_specs(&base, &[(s1, s1_sig), (s2, s2_body)], &|_, s| {
+        .apply_reactive_specs(&cap, &[(s1, s1_sig), (s2, s2_body)], &|_, s| {
             Some(s.alpha_hash)
         })?;
     assert_eq!(d_mix.checkpoint, ChangeCheckpoint::InterfaceDirtyCone);
     assert!(
         eng.code
-            .apply_reactive_specs(&base, &[(unk, make_idem_spec("f1", b"x"))], &|_, _| None)
+            .apply_reactive_specs(&cap, &[(unk, make_idem_spec("f1", b"x"))], &|_, _| None)
             .is_err()
     );
-    let _ = eng.code.live_remove_fn(&base, s2)?;
-    assert_eq!(eng.code.live_remove_fn(&base, s2)?, 0);
+    let _ = eng.code.live_remove_fn(&cap, s2)?;
+    assert_eq!(eng.code.live_remove_fn(&cap, s2)?, 0);
     assert!(!eng.code.is_alpha_cutoff_o1(s2, d0, d0));
 
     // Unregistered external callee slots cover `if let Some(t)` miss branches in add/swap/remove.
     let mut ext_spec = make_idem_spec("ext_caller", b"ext1");
     ext_spec.callees = vec![FnSlotId(998)];
-    let s_ext = eng.code.live_add_fn(&base, ext_spec)?;
+    let s_ext = eng.code.live_add_fn(&cap, ext_spec)?;
     let mut ext_v2 = make_idem_spec("ext_caller", b"ext2");
     ext_v2.callees = vec![FnSlotId(997)];
     let _ = eng
         .code
-        .apply_reactive_specs(&base, &[(s_ext, ext_v2)], &|_, _| None)?;
-    let _ = eng.code.live_remove_fn(&base, s_ext)?;
+        .apply_reactive_specs(&cap, &[(s_ext, ext_v2)], &|_, _| None)?;
+    let _ = eng.code.live_remove_fn(&cap, s_ext)?;
     // Engine register/edit capability error paths (both add-fn and update-existing-fn paths).
     let no_splice = LivePatchCap::new(PortCaps::deny_all(), false);
     assert!(
@@ -391,7 +396,7 @@ fn fail_closed_guards_cover_caps_code_table_and_diff() -> UnitRes {
 
 #[test]
 fn fail_closed_guards_cover_reconcile_and_engine_errors() -> UnitRes {
-    let base = LivePatchCap::new(PortCaps::deny_all(), true);
+    let base = LivePatchCap::new(PortCaps::stdio(), true);
     let mut rt = RtContext::default();
     let mut other_rt = RtContext::default();
     let mut eng = LivePatchEngine::new();
@@ -434,7 +439,10 @@ fn fail_closed_guards_cover_reconcile_and_engine_errors() -> UnitRes {
         preserved_idempotent_writes: &ei,
         effect_policy: IrreversibleEffectPolicy::DeferToSafepointBoundary,
         wave_checkpoint: None,
+        policy_b_sandbox: None,
         replay_log: &[],
+        wind_forward: None,
+        osr_init: None,
         speculative_groups: &[],
     };
     assert!(
@@ -539,6 +547,13 @@ fn fail_closed_guards_cover_reconcile_and_engine_errors() -> UnitRes {
         &BTreeMap::new(),
         &mut rep,
     );
+    assert_eq!(rep.retained_handles_patched, 0);
+    eng.values.reconcile_handles(
+        &BTreeSet::from([HandleId(77)]),
+        &BTreeSet::new(),
+        &BTreeMap::from([(HandleId(77), d_a)]),
+        &mut rep,
+    );
     assert_eq!(rep.retained_handles_patched, 1);
     let _ = ValId(0);
     eng.shutdown_and_verify_zero_leaks(&mut rt.heap, &mut stack)?;
@@ -547,7 +562,7 @@ fn fail_closed_guards_cover_reconcile_and_engine_errors() -> UnitRes {
 
 #[test]
 fn fail_closed_guards_cover_osr_and_stack_release() -> UnitRes {
-    let base = LivePatchCap::new(PortCaps::deny_all(), true);
+    let base = LivePatchCap::new(PortCaps::stdio(), true);
     let mut rt = RtContext::default();
     let mut other_rt = RtContext::default();
     let mut eng = LivePatchEngine::new();
@@ -624,6 +639,9 @@ fn fail_closed_guards_cover_osr_and_stack_release() -> UnitRes {
             replay_log: &[],
             policy: IrreversibleEffectPolicy::DeferToSafepointBoundary,
             wave_checkpoint: None,
+            policy_b_sandbox: None,
+            wind_forward: None,
+            osr_init: None,
         };
         assert_eq!(
             recover_paused_stack(&mut rt.heap, &mut eng.code, &mut st, &ctx, &mut rep)?,
@@ -645,6 +663,9 @@ fn fail_closed_guards_cover_osr_and_stack_release() -> UnitRes {
         replay_log: &[],
         policy: IrreversibleEffectPolicy::DeferToSafepointBoundary,
         wave_checkpoint: None,
+        policy_b_sandbox: None,
+        wind_forward: None,
+        osr_init: None,
     };
     assert_eq!(
         recover_paused_stack(&mut rt.heap, &mut eng.code, &mut st_inc, &ctx_inc, &mut rep)?,
@@ -701,7 +722,7 @@ fn fail_closed_guards_cover_osr_and_stack_release() -> UnitRes {
 
 #[test]
 fn fail_closed_guards_cover_reconcile_clear_and_shutdown() -> UnitRes {
-    let base = LivePatchCap::new(PortCaps::deny_all(), true);
+    let base = LivePatchCap::new(PortCaps::stdio(), true);
     let (mut rt, mut other_rt) = (RtContext::default(), RtContext::default());
     let mut eng = LivePatchEngine::new();
     let s1 = eng.code.live_add_fn(&base, make_idem_spec("f1", b"v1"))?;
@@ -751,7 +772,10 @@ fn fail_closed_guards_cover_reconcile_clear_and_shutdown() -> UnitRes {
         preserved_idempotent_writes: &ei,
         effect_policy: IrreversibleEffectPolicy::DeferToSafepointBoundary,
         wave_checkpoint: None,
+        policy_b_sandbox: None,
         replay_log: &[],
+        wind_forward: None,
+        osr_init: None,
         speculative_groups: &[],
     };
     assert!(
@@ -833,7 +857,7 @@ fn fail_closed_guards_cover_reconcile_clear_and_shutdown() -> UnitRes {
 
 #[test]
 fn fail_closed_guards_cover_osr_and_policy_b_release_errors() -> UnitRes {
-    let base = LivePatchCap::new(PortCaps::deny_all(), true);
+    let base = LivePatchCap::new(PortCaps::stdio(), true);
     let (mut rt, mut other_rt) = (RtContext::default(), RtContext::default());
     let mut eng = LivePatchEngine::new();
     let s1 = eng.code.live_add_fn(&base, make_idem_spec("f1", b"v1"))?;
@@ -877,6 +901,9 @@ fn fail_closed_guards_cover_osr_and_policy_b_release_errors() -> UnitRes {
         replay_log: &[],
         policy: IrreversibleEffectPolicy::DeferToSafepointBoundary,
         wave_checkpoint: None,
+        policy_b_sandbox: None,
+        wind_forward: None,
+        osr_init: None,
     };
     assert!(
         recover_paused_stack(&mut rt.heap, &mut eng.code, &mut st_osr, &ctx_osr, &mut rep).is_err()
@@ -912,10 +939,13 @@ fn fail_closed_guards_cover_osr_and_policy_b_release_errors() -> UnitRes {
         frames: vec![f_b0, f_b1],
         ..LiveStackSnapshot::default()
     };
+    let mem_host = zed_rt::MemoryPortHost::new(PortCaps::deny_all());
+    let sandbox = super::SandboxedReplayHost::from_memory_host(&mem_host);
     let ctx_b = RecoveryContext {
         osr_targets: &eo,
         policy: IrreversibleEffectPolicy::ReplayFromWaveCheckpoint,
         wave_checkpoint: Some(&cp),
+        policy_b_sandbox: Some(&sandbox),
         ..ctx_osr
     };
     assert!(

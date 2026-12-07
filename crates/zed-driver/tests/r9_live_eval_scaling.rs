@@ -31,6 +31,7 @@ use zed_driver::{
 use zed_kernel::Value;
 use zed_num::Int;
 use zed_rt::{OwnedWord, RtContext};
+use zed_stage::StageLimits;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -293,11 +294,51 @@ fn verify_negative_controls(eval_cap: &EvalCap, patch_cap: &LivePatchCap) -> Ben
     Ok(())
 }
 
+fn bench_p0_4_long_loop_4096_to_32768() -> BenchRes {
+    let cap = EvalCap::pure(104, "r9-live-eval-p0-4").with_limits(StageLimits {
+        work_limit: 5_000_000,
+        mem_limit_bytes: 1_048_576,
+    });
+    let loop_zir = compile_source_to_zir(
+        &cap,
+        "sum_n(n: int) -> int = loop i { while i < n; initial s = 0; s' = s + i; }.s;",
+    )?;
+    let rep = check_scaling(
+        "r9_live_eval_p0_4_long_loop_4096_to_32768",
+        4_096,
+        5,
+        |n| Value::Int(Int::from(n as i64)),
+        |arg| {
+            let out = interpret_zir(&cap, &loop_zir, std::slice::from_ref(arg));
+            let val = match out {
+                Ok(Value::Int(ref v)) => v.to_i64().unwrap_or(-1),
+                _ => -1,
+            };
+            assert!(val > 0, "P0-4 long loop failed: {out:?}");
+            black_box(val)
+        },
+    )?;
+    assert_linear(&rep)?;
+    let neg_const = check_scaling(
+        "neg_ctrl_p0_4_constant_loop",
+        4_096,
+        5,
+        |n| n,
+        |&n| black_box(n as i64),
+    )?;
+    assert!(matches!(
+        neg_const.assert_work(WorkExpectation::Linear { min_ratio: 5.0 }),
+        Err(BenchError::WorkBelowMinimum { .. })
+    ));
+    Ok(())
+}
+
 #[test]
 fn r9_live_eval_all_scaling_and_negative_controls() -> BenchRes {
     let eval_cap = EvalCap::pure(100, "r9-live-eval-bench");
     let patch_cap = LivePatchCap::new(100, "r9-live-eval-bench");
     bench_interpret_zir_linear(&eval_cap)?;
+    bench_p0_4_long_loop_4096_to_32768()?;
     bench_compile_zir_to_native_batch(&eval_cap, &patch_cap)?;
     bench_live_invoke_o1_zero_alloc(&eval_cap, &patch_cap)?;
     bench_single_fn_replace_o1(&eval_cap, &patch_cap)?;

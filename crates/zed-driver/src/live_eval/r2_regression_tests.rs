@@ -156,6 +156,7 @@ fn r2_p0_2_binary_envelope_security_isolation_and_cryptosafe_plan_markers() -> T
     ));
 
     // Trusted secret cap succeeds and preserves `uses_secret_or_cryptosafe() == true`.
+    // Rule 3.3 (`P1-10`): M3 interpreter forbids secret/@cryptosafe; native W^X page executes it.
     let rt_cs = verify_zir_binary(
         &secret_cap,
         &env_bytes,
@@ -164,10 +165,21 @@ fn r2_p0_2_binary_envelope_security_isolation_and_cryptosafe_plan_markers() -> T
         InputTaint::Clean,
     )?;
     assert!(rt_cs.uses_secret_or_cryptosafe());
-    assert_eq!(
+    assert!(matches!(
         interpret_zir(
             &secret_cap,
             &rt_cs,
+            &[Value::Int(Int::from(6)), Value::Int(Int::from(3))]
+        ),
+        Err(LiveEvalError::CapDenied { .. })
+    ));
+    let mut cs_tbl = LiveCodeTable::new(LiveTableConfig::default());
+    let cs_patch = LivePatchCap::new(11, "r2-sec-native").with_eval_cap(secret_cap.clone());
+    let cs_h = compile_zir_to_native(&cs_patch, &rt_cs, &mut cs_tbl)?;
+    assert_eq!(
+        run_native_handle(
+            &cs_tbl,
+            &cs_h,
             &[Value::Int(Int::from(6)), Value::Int(Int::from(3))]
         )?,
         Value::Int(Int::from(6))
@@ -265,20 +277,30 @@ fn r2_p0_2_binary_envelope_security_isolation_and_cryptosafe_plan_markers() -> T
         Err(LiveEvalError::InvalidZir { .. })
     ));
 
-    // Raw unwrapped `zed_zir::encode_binary` still decodes cleanly AND detects cryptosafe plans!
+    // Raw unwrapped `zed_zir::encode_binary` & stripped envelope payload MUST fail closed (`P1-9`).
     let plain_zir = compile_source_to_zir(&clean_cap, "main() -> int = 42;")?;
     let raw_bytes = encode_binary(plain_zir.module(), plain_zir.interner())?;
-    let rt_raw = verify_zir_binary(
-        &clean_cap,
-        &raw_bytes,
-        plain_zir.interner().clone(),
-        None,
-        InputTaint::Clean,
-    )?;
-    assert_eq!(
-        interpret_zir(&clean_cap, &rt_raw, &[])?,
-        Value::Int(Int::from(42))
-    );
+    assert!(matches!(
+        verify_zir_binary(
+            &clean_cap,
+            &raw_bytes,
+            plain_zir.interner().clone(),
+            None,
+            InputTaint::Clean,
+        ),
+        Err(LiveEvalError::InvalidZir { .. })
+    ));
+    let plain_env = plain_zir.to_binary_bytes()?;
+    assert!(matches!(
+        verify_zir_binary(
+            &clean_cap,
+            &plain_env[44..],
+            plain_zir.interner().clone(),
+            None,
+            InputTaint::Clean,
+        ),
+        Err(LiveEvalError::InvalidZir { .. })
+    ));
 
     // Verify `par_fork_plans[i].cryptosafe` & `theta_plans[i].cryptosafe_padded_bound` detection.
     let mut cs_par_mod = plain_zir.module().clone();

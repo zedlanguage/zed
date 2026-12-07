@@ -24,8 +24,8 @@ use zed_driver::live_patch::{
     FnSlotId as PatchSlotId, HandleId, IrreversibleEffectPolicy, LiveFrame,
     LivePatchCap as PatchCap, LivePatchEngine, LivePatchError, LivePatchReport, LiveStackSnapshot,
     LocalBinding, OsrLocalSpec, OsrTargetSpec, PatchRequest, PortReplayEntry,
-    PreservedIdempotentWrites, RecoveryTier, RetainedHandleEntry, WaveCheckpoint,
-    compute_body_alpha_hash, compute_sig_hash,
+    PreservedIdempotentWrites, RecoveryTier, RetainedHandleEntry, SandboxedReplayHost,
+    WaveCheckpoint, compute_body_alpha_hash, compute_sig_hash,
 };
 use zed_driver::{
     CompileConfig, CompiledUnit, DiagFormat, EvalCap, ExecutionTier, LiveCodeTable, LiveEvalError,
@@ -342,7 +342,10 @@ fn base_req<'a>(cap: &'a PatchCap, edits: &'a [(PatchSlotId, FnPatchSpec)]) -> P
         preserved_idempotent_writes: &EMPTY_IDEM,
         effect_policy: IrreversibleEffectPolicy::DeferToSafepointBoundary,
         wave_checkpoint: None,
+        policy_b_sandbox: None,
         replay_log: &[],
+        wind_forward: None,
+        osr_init: None,
         speculative_groups: &[],
     }
 }
@@ -816,6 +819,8 @@ fn r9_live_evolve_4tier_idempotent_security_and_rfc8259_json() -> TestRes {
         port_log_cursor: 0,
         prior_committed_outputs: 1,
     };
+    let mem_host = zed_rt::MemoryPortHost::new(PortCaps::deny_all());
+    let sandbox = SandboxedReplayHost::from_memory_host(&mem_host);
     stack.port_log_cursor = 1;
     use RecoveryTier as Rt;
     let mut check_tier = |body: &[u8], flags: u8, want: Rt| -> TestRes {
@@ -828,12 +833,14 @@ fn r9_live_evolve_4tier_idempotent_security_and_rfc8259_json() -> TestRes {
         let ed = [(s_mid, patch_spec("mid", "->int", body, vec![]))];
         let mut rq = base_req(&p_cap, &ed);
         rq.replay_log = &replay;
+        rq.wind_forward = Some(&|_, entries| Ok(entries.len()));
         if pres {
             rq.preserved_idempotent_writes = &preserved;
         }
         if use_cp {
             rq.effect_policy = IrreversibleEffectPolicy::ReplayFromWaveCheckpoint;
             rq.wave_checkpoint = Some(&cp);
+            rq.policy_b_sandbox = Some(&sandbox);
         }
         let rep = run_simple_txn(&mut eng, &mut rt, &mut stack, &rq)?;
         let prom = usize::from(want == Rt::Tier2PureRewindReplay);

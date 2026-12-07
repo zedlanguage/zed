@@ -26,6 +26,8 @@ mod interp_tests;
 #[cfg(test)]
 mod r2_regression_tests;
 #[cfg(test)]
+mod tests_a15;
+#[cfg(test)]
 mod unit_tests;
 
 use zed_intern::Interner;
@@ -107,6 +109,11 @@ pub fn interpret_zir(
     args: &[Value],
 ) -> Result<Value, LiveEvalError> {
     verify::reverify_artifact_for_cap(cap, zir)?;
+    if zir.uses_secret_or_cryptosafe {
+        return Err(LiveEvalError::CapDenied {
+            reason: "constant-time: interpreted tier forbidden for #secret/@cryptosafe".to_owned(),
+        });
+    }
     interp::eval_zir_artifact(zir, args, cap.max_limits, DEFAULT_STACK_LIMIT)
 }
 
@@ -186,5 +193,5 @@ pub fn run_native_handle_i64_zero_alloc(
     rt: &mut RtContext,
     arg: &OwnedWord,
 ) -> Result<i64, LiveEvalError> {
-    table.live_invoke_i64_zero_alloc(handle.slot(), rt, arg)
+    table.invoke_handle_i64_zero_alloc(handle, rt, arg)
 }

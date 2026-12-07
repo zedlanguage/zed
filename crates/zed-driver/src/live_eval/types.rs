@@ -86,6 +86,18 @@ pub enum LiveEvalError {
         /// Count of unreleased live heap objects.
         live_objects: u64,
     },
+    /// Invoked [`crate::live_eval::LiveFnHandle`] no longer matches the slot's active version or signature (`#staleHandle`).
+    #[error(
+        "stale handle for {slot}: handle version {handle_version} != current version {current_version}"
+    )]
+    StaleHandle {
+        /// Target slot identifier.
+        slot: FnSlotId,
+        /// Version recorded in the stale handle.
+        handle_version: u64,
+        /// Current live slot version.
+        current_version: u64,
+    },
 }
 
 impl LiveEvalError {
@@ -104,6 +116,7 @@ impl LiveEvalError {
             Self::CodegenFailed { .. } => "#codegenFailed",
             Self::RuntimeError { .. } => "#runtimeError",
             Self::HeapLeak { .. } => "#heapLeak",
+            Self::StaleHandle { .. } => "#staleHandle",
         }
     }
 }
@@ -151,7 +164,7 @@ pub(crate) fn unwrap_live_binary_envelope(
     bytes: &[u8],
 ) -> Result<(&[u8], bool, InputTaint), LiveEvalError> {
     if !bytes.starts_with(&LIVE_BIN_MAGIC) {
-        return Ok((bytes, false, InputTaint::Clean));
+        return Err(invalid_zir_err("missing ZEDLIVE envelope"));
     }
     if bytes.len() < LIVE_BIN_HEADER_LEN {
         return Err(invalid_zir_err("truncated live-eval binary envelope"));
@@ -373,6 +386,8 @@ pub struct LiveTableStats {
     pub reclaimed_code_pages: u64,
     /// Cumulative count of automatic `InterpretedZir -> NativeCodePage` promotions.
     pub promotions: u64,
+    /// Cumulative count of failed native promotion attempts that fell back to M3.
+    pub promotion_failures: u64,
     /// Current monotonic code-table epoch.
     pub current_epoch: u64,
     /// Count of currently active [`crate::live_eval::EpochPin`] guards.

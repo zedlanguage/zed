@@ -159,7 +159,10 @@ fn mk_req<'a>(
         preserved_idempotent_writes: &EMPTY_IDEM,
         effect_policy: IrreversibleEffectPolicy::DeferToSafepointBoundary,
         wave_checkpoint: None,
+        policy_b_sandbox: None,
         replay_log,
+        wind_forward: Some(&|_, entries| Ok(entries.len())),
+        osr_init: None,
         speculative_groups: &[],
     }
 }

@@ -333,9 +333,7 @@ pub trait RetainedPortAdapter {
     fn port_id(&self) -> PortId;
 
     /// Returns `true` iff this adapter carries a verified commutation law (`@law`).
-    fn is_verified(&self) -> bool {
-        true
-    }
+    fn is_verified(&self) -> bool;
 
     /// Computes the canonical 32-byte BLAKE3 digest of `s` without heap allocation.
     fn static_digest(&self, s: &Self::StaticPayload) -> [u8; 32];

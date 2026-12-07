@@ -219,16 +219,22 @@ local rplan_admit_knapsack(
     cn: Vec(int), cd: Vec(int), cb: Vec(int), cs: Vec(int), cm: Vec(int),
 ) -> RplanOut = {
     local order = rplan_sort_cands(cn, cd);
+    local share = (prof.memo_budget_bytes div rplan_max(order.len, 1)) else #divByZero -> 0;
     local kn = loop k {
         initial mu = 0; initial acts = base.actions; initial reas = base.reasons;
         initial eas = base.extra_a; initial ebs = base.extra_b; initial savs = base.cycles_saved; initial byts = base.bytes_spent;
         while k < order.len;
         local ci = rplan_gi(order, k, 0); local eb = rplan_gi(cb, ci, 0);
-        if mu + eb <= prof.memo_budget_bytes {
+        local rem = rplan_sub0(prof.memo_budget_bytes, mu);
+        local alloc_b = rplan_min(rplan_max(share, eb), rem);
+        local eb1 = rplan_max(eb, 1);
+        local ent = rplan_min(rplan_gi(cm, ci, 0), (alloc_b div eb1) else #divByZero -> 0);
+        if ent > 0 {
             local nid = rplan_gi(cn, ci, 0);
-            mu' = mu + eb; acts' = rplan_si(acts, nid, 5); reas' = rplan_si(reas, nid, 16);
-            eas' = rplan_si(eas, nid, rplan_gi(cd, ci, 0)); ebs' = rplan_si(ebs, nid, rplan_gi(cm, ci, 0));
-            savs' = rplan_si(savs, nid, rplan_gi(cs, ci, 0)); byts' = rplan_si(byts, nid, eb);
+            local spent = ent * eb;
+            mu' = mu + spent; acts' = rplan_si(acts, nid, 5); reas' = rplan_si(reas, nid, 16);
+            eas' = rplan_si(eas, nid, rplan_gi(cd, ci, 0)); ebs' = rplan_si(ebs, nid, ent);
+            savs' = rplan_si(savs, nid, rplan_gi(cs, ci, 0)); byts' = rplan_si(byts, nid, spent);
         } else { mu' = mu; acts' = acts; reas' = reas; eas' = eas; ebs' = ebs; savs' = savs; byts' = byts; };
     };
     base with { actions = kn.acts, reasons = kn.reas, extra_a = kn.eas, extra_b = kn.ebs, cycles_saved = kn.savs, bytes_spent = kn.byts, memo_bytes_used = kn.mu }

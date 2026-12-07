@@ -1,12 +1,92 @@
 //! Strictly `O(V + E)` iterative module-wide region topological sorting with
-//! single-pass DFS `active_owner` capture dependency discovery (`P0-5`).
+//! single-pass DFS `active_owner` capture dependency discovery.
 
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
 
 use zed_hash::FastHashMap;
-use zed_zir::{NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule};
+use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
+
+use crate::live_eval::types::{LiveEvalError, invalid_zir_err};
+
+/// Returns `true` iff `op` is supported by the canonical M3 ZIR interpreter.
+pub(crate) const fn prim_supported_in_m3(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::Add
+            | PrimOp::Sub
+            | PrimOp::Mul
+            | PrimOp::Div
+            | PrimOp::Mod
+            | PrimOp::Neg
+            | PrimOp::Abs
+            | PrimOp::Pow
+            | PrimOp::Eq
+            | PrimOp::Ne
+            | PrimOp::Lt
+            | PrimOp::Le
+            | PrimOp::Gt
+            | PrimOp::Ge
+            | PrimOp::And
+            | PrimOp::Or
+            | PrimOp::Not
+            | PrimOp::BitAnd
+            | PrimOp::BitOr
+            | PrimOp::BitXor
+            | PrimOp::BitNot
+            | PrimOp::Xor
+            | PrimOp::Shl
+            | PrimOp::Shr
+            | PrimOp::TupleMake
+            | PrimOp::ArrayMake
+            | PrimOp::TupleGet(_)
+            | PrimOp::ArrayLen
+            | PrimOp::ArrayGet
+            | PrimOp::ArrayPush
+            | PrimOp::ArrayPop
+            | PrimOp::ArraySet
+            | PrimOp::RecordMake
+            | PrimOp::RecordGet(_)
+            | PrimOp::RecordWith(_)
+            | PrimOp::BytesMake
+            | PrimOp::BytesLen
+            | PrimOp::BytesGet
+            | PrimOp::BytesConcat
+            | PrimOp::AtomWrap(_)
+            | PrimOp::AtomTag
+            | PrimOp::AtomPayload
+            | PrimOp::AtomIs(_)
+            | PrimOp::IsAnyAtom
+    )
+}
+
+/// Checks iteratively that every node and primitive in `module` is supported by M3
+/// before any execution work is charged.
+pub(crate) fn interp_supports_module(module: &ZirModule) -> Result<(), LiveEvalError> {
+    for (_, node) in module.nodes.iter_enumerated() {
+        match node.kind {
+            NodeKind::Const(_)
+            | NodeKind::LoadParam { .. }
+            | NodeKind::Return
+            | NodeKind::Lambda { .. }
+            | NodeKind::Gamma { .. }
+            | NodeKind::Theta { .. }
+            | NodeKind::Apply { .. }
+            | NodeKind::ElseHandle { .. }
+            | NodeKind::ParBool { .. } => {}
+            NodeKind::Prim(op) => {
+                if !prim_supported_in_m3(op) {
+                    return Err(invalid_zir_err(format!("#unsupported {op:?} in M3")));
+                }
+            }
+            kind => {
+                return Err(invalid_zir_err(format!("#unsupported {kind:?} in M3")));
+            }
+        }
+    }
+    Ok(())
+}
 
 struct DfsFrame {
     rid: RegionId,
@@ -17,7 +97,7 @@ struct DfsFrame {
 /// Computes a topological execution order for every region in `module` in
 /// strictly `O(|R| + |N| + |E|)` time (zero `Vec::contains`, zero repeated
 /// descendant re-walks across nested control regions).
-pub(super) fn compute_module_topo_orders(module: &ZirModule) -> Vec<Vec<NodeId>> {
+pub(crate) fn compute_module_topo_orders(module: &ZirModule) -> Vec<Vec<NodeId>> {
     let r_count = module.regions.len();
     let capture_edges = collect_capture_edges(module, r_count);
     let mut orders = Vec::with_capacity(r_count);

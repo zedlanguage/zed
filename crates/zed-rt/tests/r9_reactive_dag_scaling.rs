@@ -340,3 +340,106 @@ fn r9_reactive_dag_scaling_negative_controls_fail_as_expected() -> BenchRes {
     ));
     Ok(())
 }
+
+fn setup_memo_churn_dag(warmup_waves: usize) -> Option<(RtHeap, ReactiveDag)> {
+    let mut heap = RtHeap::new();
+    let specs = vec![
+        mk_node(
+            0,
+            RtStratum::WaveReactive,
+            RtAction::InlineRecompute,
+            RtOp::InputSlot(0),
+            vec![],
+        ),
+        mk_node(
+            1,
+            RtStratum::WaveReactive,
+            RtAction::MemoCheckpoint { max_entries: 16 },
+            RtOp::Add,
+            vec![0, 0],
+        ),
+    ];
+    let mut dag = ReactiveDag::compile(
+        &mut heap,
+        specs,
+        vec![RtNodeId(1)],
+        ReactiveDagConfig::balanced(),
+    )
+    .ok()?;
+    for w in 0..warmup_waves as i64 {
+        let (outs, _) = dag
+            .eval_wave(&mut heap, vec![(0, OwnedWord::int(w))])
+            .ok()?;
+        for o in outs {
+            heap.release(o).ok()?;
+        }
+    }
+    Some((heap, dag))
+}
+
+#[test]
+fn r9_reactive_dag_p0_2_distinct_waves_linear_and_steady_state_o1() -> BenchRes {
+    // 1. Linear 500 -> 4,000 distinct waves on bounded max_entries=16 memo checkpoint (<= 9.0x).
+    let lin_rep = check_scaling_fresh(
+        "r9_reactive_dag_p0_2_distinct_waves_500_to_4000",
+        500,
+        5,
+        |n| (n, setup_memo_churn_dag(0)),
+        |(n, pair_opt)| -> Option<DagDropGuard> {
+            let (mut heap, mut dag) = pair_opt?;
+            let mut acc = 0i64;
+            for i in 0..n as i64 {
+                if let Ok((outs, _)) = dag.eval_wave(&mut heap, vec![(0, OwnedWord::int(i))]) {
+                    acc = acc.wrapping_add(outs[0].as_int().unwrap_or(0));
+                    for o in outs {
+                        let _ = heap.release(o);
+                    }
+                }
+            }
+            let st = dag.memo_queue_stats();
+            assert!(st.node_max <= 2 * st.live + 16);
+            Some(DagDropGuard {
+                heap,
+                dag,
+                metric_tag: black_box(acc as usize),
+            })
+        },
+    )?;
+    log_report(&lin_rep);
+    lin_rep.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+    lin_rep.assert_bytes(BytesExpectation::MustAllocate)?;
+    assert!(lin_rep.work_ratio < HARD_LIMIT_RATIO && !lin_rep.above_preferred);
+    assert!(lin_rep.bytes_ratio.is_some_and(|r| r <= PREFERRED_RATIO));
+
+    // 2. Steady-state 32 waves AFTER 500 -> 4,000 distinct warmup waves stays O(1) (<= 1.5x)!
+    let o1_rep = check_scaling_fresh(
+        "r9_reactive_dag_p0_2_steady_state_after_warmup_500_to_4000",
+        500,
+        5,
+        |n| (n, setup_memo_churn_dag(n)),
+        |(n, pair_opt)| -> Option<DagDropGuard> {
+            let (mut heap, mut dag) = pair_opt?;
+            let mut acc = 0i64;
+            for i in 0..32i64 {
+                if let Ok((outs, _)) =
+                    dag.eval_wave(&mut heap, vec![(0, OwnedWord::int(n as i64 + i))])
+                {
+                    acc = acc.wrapping_add(outs[0].as_int().unwrap_or(0));
+                    for o in outs {
+                        let _ = heap.release(o);
+                    }
+                }
+            }
+            Some(DagDropGuard {
+                heap,
+                dag,
+                metric_tag: black_box(acc as usize),
+            })
+        },
+    )?;
+    log_report(&o1_rep);
+    o1_rep.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
+    o1_rep.assert_bytes(BytesExpectation::MustAllocate)?;
+    assert!(o1_rep.bytes_ratio.is_some_and(|r| r <= 1.5));
+    Ok(())
+}

@@ -179,22 +179,28 @@ pub(super) fn admit_memo_knapsack(
     remarks: &mut [ReactiveRemark],
 ) {
     candidates.sort_unstable_by_key(|c| (Reverse(c.density_score), c.node));
+    let share = profile.memo_budget_bytes / (candidates.len().max(1) as u64);
     for cand in candidates.iter() {
-        let next_bytes = memo_bytes_used.saturating_add(cand.entry_bytes);
-        if next_bytes <= profile.memo_budget_bytes {
-            *memo_bytes_used = next_bytes;
-            let action = ReactiveAction::MemoCheckpoint {
-                entry_bytes: cand.entry_bytes,
-                density_score: cand.density_score,
-                max_entries: cand.max_entries,
-            };
-            let idx = cand.node.index();
-            actions[idx] = action;
-            remarks[idx].action = action;
-            remarks[idx].est_cycles_saved = cand.est_cycles_saved;
-            remarks[idx].bytes_spent = cand.entry_bytes;
-            remarks[idx].reason = ReactiveReason::MemoCheckpointAdmitted;
+        let remaining = profile.memo_budget_bytes.saturating_sub(*memo_bytes_used);
+        let alloc_budget = share.max(cand.entry_bytes).min(remaining);
+        let fit = usize::try_from(alloc_budget / cand.entry_bytes.max(1)).unwrap_or(usize::MAX);
+        let entries = cand.max_entries.min(fit);
+        if entries == 0 {
+            continue;
         }
+        let spent = (entries as u64).saturating_mul(cand.entry_bytes);
+        *memo_bytes_used = memo_bytes_used.saturating_add(spent);
+        let action = ReactiveAction::MemoCheckpoint {
+            entry_bytes: cand.entry_bytes,
+            density_score: cand.density_score,
+            max_entries: entries,
+        };
+        let idx = cand.node.index();
+        actions[idx] = action;
+        remarks[idx].action = action;
+        remarks[idx].est_cycles_saved = cand.est_cycles_saved;
+        remarks[idx].bytes_spent = spent;
+        remarks[idx].reason = ReactiveReason::MemoCheckpointAdmitted;
     }
 }
 

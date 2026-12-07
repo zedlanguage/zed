@@ -16,10 +16,12 @@ mod engine;
 mod memo;
 mod model;
 mod ops;
+#[cfg(test)]
+mod tests_slots;
 mod validate;
 
 pub use engine::ReactiveDag;
 pub use model::{
-    ReactiveDagConfig, ReactiveDagError, RtAction, RtNodeId, RtNodeSpec, RtOp, RtStratum,
-    WaveTelemetry,
+    MemoQueueStats, ReactiveDagConfig, ReactiveDagError, RtAction, RtNodeId, RtNodeSpec, RtOp,
+    RtStratum, WaveTelemetry,
 };

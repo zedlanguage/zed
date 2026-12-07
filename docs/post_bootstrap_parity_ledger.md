@@ -8,11 +8,11 @@ Every Rust production file in the workspace is accounted for in **Section 5** be
 
 | Classification | Rust Files | Rust LOC | Meaning & Ownership |
 | --- | ---: | ---: | --- |
-| `PARITY_COMPLETE_R8_01` | 2048 | 729157 | Ported and verified in `R8-00`, `R8-01`, `R7-R1-W1`/`W3`, or `R9-00`–`R9-02c` across `zed/` and `libzed/src/`. |
-| `POST_R8_SEALED_PORT_NOW` | 179 | 63209 | Sealed after `R8-01` (incl. `R6-R3..R5`, `R7-03b` & `R7-R1-W1`/`W4`) -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
-| `POST_R8_INFLIGHT_PORT_NEXT` | 71 | 26275 | Tracked parallel `R9-00b`/`R9-02c` subsystems -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
+| `PARITY_COMPLETE_R8_01` | 2057 | 732431 | Ported and verified in `R8-00`, `R8-01`, `R7-R1-W1`/`W3`, or `R9-00`–`R9-02c` across `zed/` and `libzed/src/`. |
+| `POST_R8_SEALED_PORT_NOW` | 179 | 63616 | Sealed after `R8-01` (incl. `R6-R3..R5`, `R7-03b` & `R7-R1-W1`/`W4`) -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
+| `POST_R8_INFLIGHT_PORT_NEXT` | 71 | 27082 | Tracked parallel `R9-00b`/`R9-02c` subsystems -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
 | `HOST_ONLY_INFRA` | 26 | 9633 | Strictly minimized Rust-only host tooling (`xtask`, `zed-benchkit`, `zedc` bootstrap CLI shim). |
-| **Total Rust Production** | **2324** | **828274** | **22 / 22 workspace crates accounted for (0 omitted, 0 unported gap).** |
+| **Total Rust Production** | **2333** | **832762** | **22 / 22 workspace crates accounted for (0 omitted, 0 unported gap).** |
 
 Pure-Zed codebase footprint at `9cd3ca082`:
 - Repository `zed/**/*.zed`: **261 files** (**78931 LOC**) across `zed/{compiler,rt,bootstrap,bootstrap_full,tooling,backend,lib,verify,prelude,apps,corpus}/`.
@@ -28,17 +28,17 @@ Pure-Zed codebase footprint at `9cd3ca082`:
 | `zed-codegen` | 180 | 64517 | 180 | 0 | 0 | 0 | `zed/compiler/clif_shim.zed`, `zed/backend/{native_x64,native_arm64}.zed` |
 | `zed-diag` | 15 | 4045 | 15 | 0 | 0 | 0 | `zed/compiler/diag.zed`, `libzed/src/diag.zed` |
 | `zed-domains` | 67 | 20560 | 67 | 0 | 0 | 0 | `zed/compiler/domains.zed` |
-| `zed-driver` | 108 | 42112 | 70 | 10 | 28 | 0 | `zed/compiler/driver.zed`, `zed/bootstrap_full/compiler/{live_eval,live_patch,rpc_split}.zed`, `zed/bootstrap_full/fixpoint_full.zed` |
+| `zed-driver` | 114 | 45953 | 76 | 10 | 28 | 0 | `zed/compiler/driver.zed`, `zed/bootstrap_full/compiler/{live_eval,live_patch,rpc_split}.zed`, `zed/bootstrap_full/fixpoint_full.zed` |
 | `zed-ds` | 10 | 2387 | 10 | 0 | 0 | 0 | `zed/compiler/ds.zed`, `libzed/src/ds.zed` |
 | `zed-hash` | 7 | 1114 | 7 | 0 | 0 | 0 | `zed/compiler/hash.zed`, `libzed/src/hash.zed` |
 | `zed-intern` | 12 | 3398 | 12 | 0 | 0 | 0 | `zed/compiler/intern.zed`, `libzed/src/intern.zed` |
 | `zed-kernel` | 56 | 20239 | 56 | 0 | 0 | 0 | `zed/compiler/kernel.zed` |
 | `zed-num` | 11 | 3255 | 11 | 0 | 0 | 0 | `zed/compiler/num.zed`, `libzed/src/num.zed` |
-| `zed-opt` | 184 | 61701 | 180 | 4 | 0 | 0 | `zed/compiler/opt.zed`, `zed/bootstrap_full/compiler/hoist.zed` |
+| `zed-opt` | 184 | 61691 | 180 | 4 | 0 | 0 | `zed/compiler/opt.zed`, `zed/bootstrap_full/compiler/hoist.zed` |
 | `zed-resolve` | 33 | 13626 | 33 | 0 | 0 | 0 | `zed/compiler/resolve.zed` |
-| `zed-rt` | 299 | 102796 | 233 | 28 | 38 | 0 | `zed/rt/libzed.zed`, `zed/bootstrap_full/rt/{reactive_dag,retained_port,resource,codec_text_tsv,codec_archive,vfs,persist_store}.zed` |
+| `zed-rt` | 300 | 103183 | 234 | 28 | 38 | 0 | `zed/rt/libzed.zed`, `zed/bootstrap_full/rt/{reactive_dag,retained_port,resource,codec_text_tsv,codec_archive,vfs,persist_store}.zed` |
 | `zed-span` | 4 | 1028 | 4 | 0 | 0 | 0 | `zed/compiler/span.zed` |
-| `zed-stage` | 131 | 51053 | 107 | 24 | 0 | 0 | `zed/compiler/stage.zed`, `zed/bootstrap_full/compiler/{reactive,stage_r7_ext}.zed` |
+| `zed-stage` | 133 | 51323 | 109 | 24 | 0 | 0 | `zed/compiler/stage.zed`, `zed/bootstrap_full/compiler/{reactive,stage_r7_ext}.zed` |
 | `zed-syntax` | 92 | 31049 | 42 | 50 | 0 | 0 | `zed/compiler/syntax.zed`, `zed/bootstrap_full/compiler/{format,user_grammar}.zed` |
 | `zed-types` | 66 | 23693 | 66 | 0 | 0 | 0 | `zed/compiler/types.zed` |
 | `zed-verify` | 210 | 72628 | 210 | 0 | 0 | 0 | `zed/compiler/verify.zed`, `zed/verify/self_proofs.zed` |
@@ -172,7 +172,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `crates/zed-rt/src/codec_archive` | `R9-02c/archive-codecs` | `POST_R8_INFLIGHT_PORT_NEXT` | `R9-03/port-codecs-vfs-parity` |
 | `crates/zed-rt/src/vfs` | `R9-02c/vfs-core` | `POST_R8_INFLIGHT_PORT_NEXT` | `R9-03/port-codecs-vfs-parity` |
 
-## 5. Exhaustive Mechanical Rust Production File Manifest (`2,324` Files / `22` Crates)
+## 5. Exhaustive Mechanical Rust Production File Manifest (`2,333` Files / `22` Crates)
 
 | Crate | Path | LOC | Classification | Pure-Zed Counterpart / Target | Owner |
 | --- | --- | ---: | --- | --- | --- |
@@ -1058,33 +1058,39 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-driver` | `crates/zed-driver/src/interleave_rt.rs` | 315 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/interleave_rt/dirty_bridge.rs` | 168 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/lib.rs` | 420 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
-| `zed-driver` | `crates/zed-driver/src/live_eval.rs` | 190 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_eval/cap.rs` | 386 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_eval/interp.rs` | 325 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_eval/interp_ctrl.rs` | 374 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_eval/interp_prim.rs` | 437 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_eval.rs` | 197 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_eval/cap.rs` | 479 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_eval/interp.rs` | 451 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_eval/interp_ctrl.rs` | 377 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_eval/interp_prim.rs` | 458 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-driver` | `crates/zed-driver/src/live_eval/interp_tests.rs` | 986 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_eval/interp_topo.rs` | 234 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_eval/r2_regression_tests.rs` | 772 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_eval/interp_topo.rs` | 314 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_eval/r2_regression_tests.rs` | 794 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-driver` | `crates/zed-driver/src/live_eval/sig_hash.rs` | 132 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_eval/table.rs` | 492 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_eval/types.rs` | 380 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_eval/unit_tests.rs` | 779 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_eval/table.rs` | 465 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_eval/table/promote.rs` | 190 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/live_eval/tests_a15.rs` | 943 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/live_eval/types.rs` | 395 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_eval/unit_tests.rs` | 781 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-driver` | `crates/zed-driver/src/live_eval/verify.rs` | 475 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_eval/wx_page.rs` | 249 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_patch.rs` | 41 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_patch/code_table.rs` | 448 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_patch/diff.rs` | 167 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_patch/digest.rs` | 175 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_patch/engine.rs` | 300 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_patch/migrate.rs` | 148 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_patch/reconcile.rs` | 468 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_patch/recovery.rs` | 345 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_eval/wx_page.rs` | 338 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_patch.rs` | 47 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_patch/code_table.rs` | 470 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_patch/diff.rs` | 205 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_patch/digest.rs` | 183 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_patch/engine.rs` | 391 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_patch/migrate.rs` | 165 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_patch/reconcile.rs` | 441 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_patch/reconcile_handles.rs` | 184 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/live_patch/recovery.rs` | 483 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-driver` | `crates/zed-driver/src/live_patch/stack_osr.rs` | 243 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_patch/tests.rs` | 968 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_patch/tests_r2.rs` | 896 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_patch/types.rs` | 302 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/live_patch/zir_extract.rs` | 239 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_patch/tests.rs` | 998 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_patch/tests_a15.rs` | 732 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/live_patch/tests_a15_edges.rs` | 682 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/live_patch/tests_r2.rs` | 912 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_patch/txn.rs` | 303 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/live_patch/types.rs` | 323 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-driver` | `crates/zed-driver/src/live_patch/zir_extract.rs` | 255 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-driver` | `crates/zed-driver/src/live_patch/zir_hash.rs` | 296 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-driver` | `crates/zed-driver/src/oracle.rs` | 486 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/oracle/errs_norm.rs` | 367 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
@@ -1298,7 +1304,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-opt` | `crates/zed-opt/src/hoist.rs` | 24 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/hoist.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-opt` | `crates/zed-opt/src/hoist/model.rs` | 143 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/hoist.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-opt` | `crates/zed-opt/src/hoist/pass.rs` | 374 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/hoist.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-opt` | `crates/zed-opt/src/hoist/region.rs` | 279 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/hoist.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-opt` | `crates/zed-opt/src/hoist/region.rs` | 269 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/hoist.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-opt` | `crates/zed-opt/src/laws.rs` | 472 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/clone.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/compact.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/egraph.zed | `R8-01/sealed` |
@@ -1580,7 +1586,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-rt` | `crates/zed-rt/src/memo/word_hash.rs` | 354 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/objects.rs` | 303 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/owned.rs` | 458 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
-| `zed-rt` | `crates/zed-rt/src/owned_inspect.rs` | 294 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
+| `zed-rt` | `crates/zed-rt/src/owned_inspect.rs` | 309 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/pam.rs` | 484 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/pam_balance.rs` | 185 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/pam_bulk.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
@@ -1668,12 +1674,13 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-rt` | `crates/zed-rt/src/pvec_pop.rs` | 392 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/pvec_push.rs` | 441 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/range.rs` | 301 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
-| `zed-rt` | `crates/zed-rt/src/reactive_dag.rs` | 25 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/reactive_dag.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-rt` | `crates/zed-rt/src/reactive_dag/engine.rs` | 483 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/reactive_dag.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-rt` | `crates/zed-rt/src/reactive_dag/memo.rs` | 192 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/reactive_dag.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-rt` | `crates/zed-rt/src/reactive_dag/model.rs` | 297 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/reactive_dag.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-rt` | `crates/zed-rt/src/reactive_dag.rs` | 27 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/reactive_dag.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-rt` | `crates/zed-rt/src/reactive_dag/engine.rs` | 490 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/reactive_dag.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-rt` | `crates/zed-rt/src/reactive_dag/memo.rs` | 314 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/reactive_dag.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-rt` | `crates/zed-rt/src/reactive_dag/model.rs` | 330 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/reactive_dag.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-rt` | `crates/zed-rt/src/reactive_dag/ops.rs` | 317 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/reactive_dag.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-rt` | `crates/zed-rt/src/reactive_dag/validate.rs` | 116 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/reactive_dag.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-rt` | `crates/zed-rt/src/reactive_dag/tests_slots.rs` | 78 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed | `R7-R1-W2/sealed` |
+| `zed-rt` | `crates/zed-rt/src/reactive_dag/validate.rs` | 224 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/reactive_dag.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-rt` | `crates/zed-rt/src/record.rs` | 272 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/replay.rs` | 467 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/replay_codec.rs` | 476 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
@@ -1684,13 +1691,13 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-rt` | `crates/zed-rt/src/resource/tracker.rs` | 279 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/rt/resource.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-rt` | `crates/zed-rt/src/retained_port.rs` | 36 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/retained_port.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-rt` | `crates/zed-rt/src/retained_port/dom.rs` | 313 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/retained_port.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-rt` | `crates/zed-rt/src/retained_port/gpu.rs` | 303 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/retained_port.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-rt` | `crates/zed-rt/src/retained_port/gpu.rs` | 307 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/retained_port.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-rt` | `crates/zed-rt/src/retained_port/handle_table.rs` | 135 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/retained_port.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-rt` | `crates/zed-rt/src/retained_port/planner.rs` | 388 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/retained_port.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-rt` | `crates/zed-rt/src/retained_port/pool.rs` | 313 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/retained_port.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-rt` | `crates/zed-rt/src/retained_port/pool.rs` | 329 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/retained_port.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-rt` | `crates/zed-rt/src/retained_port/pool_lru.rs` | 319 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/retained_port.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-rt` | `crates/zed-rt/src/retained_port/sql.rs` | 280 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/retained_port.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-rt` | `crates/zed-rt/src/retained_port/types.rs` | 386 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/retained_port.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-rt` | `crates/zed-rt/src/retained_port/sql.rs` | 284 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/retained_port.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-rt` | `crates/zed-rt/src/retained_port/types.rs` | 384 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/rt/retained_port.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-rt` | `crates/zed-rt/src/rope.rs` | 495 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/rope_balance.rs` | 414 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/seq.rs` | 359 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
@@ -1816,14 +1823,16 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-stage` | `crates/zed-stage/src/pipeline.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/pipeline_pe.rs` | 299 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/purity.rs` | 207 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/reactive.rs` | 30 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/reactive.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-stage` | `crates/zed-stage/src/reactive/cost.rs` | 446 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/reactive.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-stage` | `crates/zed-stage/src/reactive.rs` | 33 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/reactive.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-stage` | `crates/zed-stage/src/reactive/cost.rs` | 451 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/reactive.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-stage` | `crates/zed-stage/src/reactive/effects.rs` | 104 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed | `R7-R1-W2/sealed` |
 | `zed-stage` | `crates/zed-stage/src/reactive/hash.rs` | 123 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/reactive.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-stage` | `crates/zed-stage/src/reactive/lattice.rs` | 460 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/reactive.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-stage` | `crates/zed-stage/src/reactive/memo_plan.rs` | 217 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/reactive.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-stage` | `crates/zed-stage/src/reactive/memo_plan.rs` | 223 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/reactive.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-stage` | `crates/zed-stage/src/reactive/model.rs` | 455 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/reactive.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-stage` | `crates/zed-stage/src/reactive/planner.rs` | 438 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/reactive.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-stage` | `crates/zed-stage/src/reactive/seed.rs` | 234 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/reactive.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-stage` | `crates/zed-stage/src/reactive/planner.rs` | 467 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/reactive.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-stage` | `crates/zed-stage/src/reactive/seed.rs` | 314 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/reactive.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-stage` | `crates/zed-stage/src/reactive/tests_effects.rs` | 43 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed | `R7-R1-W2/sealed` |
 | `zed-stage` | `crates/zed-stage/src/rec_effects.rs` | 492 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/rec_effects_affine.rs` | 225 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/rec_effects_ast.rs` | 422 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/incremental.zed | `R8-01/sealed` |

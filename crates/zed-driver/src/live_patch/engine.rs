@@ -1,4 +1,4 @@
-//! Unified [`LivePatchEngine`] orchestrating reactive 3-checkpoint diffing,
+//! Unified [`LivePatchEngine`] orchestrating atomic reactive 3-checkpoint diffing,
 //! provenance-coned Perceus RC reconciliation, cooperative safepoint pause,
 //! 4-tier stack recovery, and exact zero-leak conservation auditing (`design/05-08`).
 
@@ -9,18 +9,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use zed_hash::Digest;
 use zed_rt::{CancelGroup, OwnedWord, RtHeap};
 
-use crate::live_patch::code_table::{FnPatchSpec, LiveCodeTable, verify_patch_authority};
-use crate::live_patch::diff::ReactiveDiffPlan;
+use crate::live_patch::code_table::{FnPatchSpec, LiveCodeTable};
+use crate::live_patch::diff::{ReactiveDiffPlan, rollback_code_only};
 use crate::live_patch::migrate::{MigrateOutcome, SchemaMigratePlan};
 use crate::live_patch::reconcile::LiveValueStore;
-use crate::live_patch::recovery::{RecoveryContext, recover_paused_stack};
+use crate::live_patch::recovery::{
+    OsrInitFn, RecoveryContext, WindForwardFn, recover_paused_stack,
+};
 use crate::live_patch::stack_osr::{
     LiveStackSnapshot, OsrTargetSpec, PortReplayEntry, PreservedIdempotentWrites, SafepointBarrier,
     WaveCheckpoint,
 };
+use crate::live_patch::txn::{PatchUndo, preflight, verify_patch_authority};
 use crate::live_patch::types::{
     ChangeCheckpoint, FnSlotId, HandleId, IrreversibleEffectPolicy, LivePatchCap, LivePatchError,
-    LivePatchReport, RecoveryTier, ValId,
+    LivePatchReport, RecoveryTier, SandboxedReplayHost, ValId,
 };
 use crate::live_patch::zir_extract::extract_zed_module_fn_specs_with_callees;
 
@@ -50,6 +53,12 @@ pub struct PatchRequest<'a> {
     pub replay_log: &'a [PortReplayEntry],
     /// Active speculative `ParFork` cancellation groups to cancel on pause.
     pub speculative_groups: &'a [&'a CancelGroup],
+    /// Sandbox witness authorizing Tier-3 Policy B replay (`None` fails closed to Policy A defer).
+    pub policy_b_sandbox: Option<&'a SandboxedReplayHost>,
+    /// Optional callback replaying recorded port reads for Tier-2 / Policy-B wind-forward.
+    pub wind_forward: Option<WindForwardFn<'a>>,
+    /// Optional callback computing `OsrLocalSpec::NewPure` locals during Tier-1 OSR.
+    pub osr_init: Option<OsrInitFn<'a>>,
 }
 
 /// Complete reactive live runtime evolution engine (`LivePatchEngine`).
@@ -86,12 +95,22 @@ impl LivePatchEngine {
         source: &str,
     ) -> Result<Vec<FnSlotId>, LivePatchError> {
         let pairs = extract_zed_module_fn_specs_with_callees(unit_name, source)?;
+        let mut undo = PatchUndo::new(&self.code);
         let mut slots = Vec::with_capacity(pairs.len());
         let mut pending_callees = Vec::with_capacity(pairs.len());
         for (spec, cnames) in pairs {
-            let slot = self.code.live_add_fn(cap, spec)?;
-            slots.push(slot);
-            pending_callees.push((slot, cnames));
+            let name = spec.name.clone();
+            match self.code.live_add_fn(cap, spec) {
+                Ok(slot) => {
+                    undo.record_added_slot(slot, name);
+                    slots.push(slot);
+                    pending_callees.push((slot, cnames));
+                }
+                Err(e) => {
+                    rollback_code_only(&mut self.code, undo);
+                    return Err(e);
+                }
+            }
         }
         for (slot, cnames) in pending_callees {
             let resolved = self.resolve_callee_slots(&cnames);
@@ -101,7 +120,7 @@ impl LivePatchEngine {
     }
 
     /// Extracts real Zed `source` edits and applies reactive 3-checkpoint diffing
-    /// against already-registered functions of the same names, updating call edges.
+    /// atomically against already-registered functions of the same names, updating call edges.
     pub fn apply_zed_source_edit(
         &mut self,
         cap: &LivePatchCap,
@@ -109,26 +128,46 @@ impl LivePatchEngine {
         new_source: &str,
     ) -> Result<ReactiveDiffPlan, LivePatchError> {
         let pairs = extract_zed_module_fn_specs_with_callees(unit_name, new_source)?;
+        let mut undo = PatchUndo::new(&self.code);
         let mut pending_edits = Vec::new();
         let mut new_callees = Vec::new();
         for (spec, cnames) in pairs {
             if let Some(slot) = self.code.slot_by_name(&spec.name) {
                 pending_edits.push((slot, spec, cnames));
             } else {
-                let slot = self.code.live_add_fn(cap, spec)?;
-                new_callees.push((slot, cnames));
+                let name = spec.name.clone();
+                match self.code.live_add_fn(cap, spec) {
+                    Ok(slot) => {
+                        undo.record_added_slot(slot, name);
+                        new_callees.push((slot, cnames));
+                    }
+                    Err(e) => {
+                        rollback_code_only(&mut self.code, undo);
+                        return Err(e);
+                    }
+                }
             }
         }
         for (slot, cnames) in new_callees {
             let resolved = self.resolve_callee_slots(&cnames);
-            self.code.set_slot_callees(slot, resolved);
+            self.code
+                .set_slot_callees_with_undo(slot, resolved, Some(&mut undo));
         }
         let mut edits = Vec::with_capacity(pending_edits.len());
         for (slot, mut spec, cnames) in pending_edits {
             spec.callees = self.resolve_callee_slots(&cnames);
             edits.push((slot, spec));
         }
-        self.code.apply_reactive_specs_inner(cap, &edits, None)
+        match self
+            .code
+            .apply_reactive_specs_inner(cap, &edits, None, Some(&mut undo))
+        {
+            Ok(plan) => Ok(plan),
+            Err(e) => {
+                rollback_code_only(&mut self.code, undo);
+                Err(e)
+            }
+        }
     }
 
     /// Executes a complete, atomic cooperative live patch transaction (`design/05-08 §4`).
@@ -178,14 +217,64 @@ impl LivePatchEngine {
         downstream_recheck: &dyn Fn(FnSlotId, &crate::live_patch::LiveFnSlot) -> Option<Digest>,
         eval_cell: &dyn Fn(FnSlotId, Digest, &mut RtHeap) -> Result<OwnedWord, LivePatchError>,
     ) -> Result<LivePatchReport, LivePatchError> {
+        preflight(&self.code, &self.values, req)?;
+        let mut undo = PatchUndo::new(&self.code);
+        let outcome = self.run_paused_patch_body(
+            heap,
+            stack,
+            req,
+            cancelled_lanes,
+            downstream_recheck,
+            eval_cell,
+            &mut undo,
+        );
+        match outcome {
+            Ok(mut report) => {
+                undo.commit(heap)?;
+                let reclaimed = self.code.drain_retired_pages();
+                report.reclaimed_code_pages = reclaimed;
+                report.old_versions_retained = self.code.retired_page_count();
+                report.live_objects_after = heap.live_objects();
+                report.leaked_code_pages = if stack.deferred_epochs.is_empty() {
+                    report.old_versions_retained
+                } else {
+                    0
+                };
+                Ok(report)
+            }
+            Err(err) => {
+                let _ = undo.rollback(&mut self.code, &mut self.values, heap);
+                Err(err)
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "runs transactional paused patch stages against a first-touch undo log"
+    )]
+    fn run_paused_patch_body(
+        &mut self,
+        heap: &mut RtHeap,
+        stack: &mut LiveStackSnapshot,
+        req: &PatchRequest<'_>,
+        cancelled_lanes: usize,
+        downstream_recheck: &dyn Fn(FnSlotId, &crate::live_patch::LiveFnSlot) -> Option<Digest>,
+        eval_cell: &dyn Fn(FnSlotId, Digest, &mut RtHeap) -> Result<OwnedWord, LivePatchError>,
+        undo: &mut PatchUndo,
+    ) -> Result<LivePatchReport, LivePatchError> {
         let mut removed_set = BTreeSet::new();
         for &rem_slot in req.removed_slots {
-            self.code.tombstone_slot_deferred(req.cap, rem_slot)?;
+            self.code
+                .tombstone_slot_deferred_with_undo(req.cap, rem_slot, Some(undo))?;
             removed_set.insert(rem_slot);
         }
-        let diff = self
-            .code
-            .apply_reactive_specs(req.cap, req.edits, downstream_recheck)?;
+        let diff = self.code.apply_reactive_specs_inner(
+            req.cap,
+            req.edits,
+            Some(downstream_recheck),
+            Some(undo),
+        )?;
         let mut report = LivePatchReport::new(diff.checkpoint, RecoveryTier::Tier0ZeroRewind);
         report.cancelled_speculative_lanes = cancelled_lanes;
         report.alpha_cutoff_count = diff.alpha_cutoff.len() + diff.downstream_alpha_cutoffs.len();
@@ -195,7 +284,7 @@ impl LivePatchEngine {
         report.invalidated_retained_ports = diff.invalidated_retained_ports.len();
 
         let (stale_closures, incompatible_schemas) =
-            self.reconcile_phase(heap, &diff, &removed_set, req, eval_cell, &mut report)?;
+            self.reconcile_phase(heap, &diff, &removed_set, req, eval_cell, undo, &mut report)?;
 
         let mut all_affected = diff.changed_slots.clone();
         all_affected.extend(removed_set.iter().copied());
@@ -208,22 +297,18 @@ impl LivePatchEngine {
             replay_log: req.replay_log,
             policy: req.effect_policy,
             wave_checkpoint: req.wave_checkpoint,
+            policy_b_sandbox: req.policy_b_sandbox,
+            wind_forward: req.wind_forward,
+            osr_init: req.osr_init,
         };
-        let rec_res = recover_paused_stack(heap, &mut self.code, stack, &rec_ctx, &mut report);
-        let reclaimed = self.code.drain_retired_pages();
-        let _tier = rec_res?;
-
-        report.reclaimed_code_pages = reclaimed;
-        report.old_versions_retained = self.code.retired_page_count();
-        report.live_objects_after = heap.live_objects();
-        report.leaked_code_pages = if stack.deferred_epochs.is_empty() {
-            report.old_versions_retained
-        } else {
-            0
-        };
+        let _tier = recover_paused_stack(heap, &mut self.code, stack, &rec_ctx, &mut report)?;
         Ok(report)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reconciles cells, records, closures, and handles under transactional undo"
+    )]
     fn reconcile_phase(
         &mut self,
         heap: &mut RtHeap,
@@ -231,35 +316,41 @@ impl LivePatchEngine {
         removed_set: &BTreeSet<FnSlotId>,
         req: &PatchRequest<'_>,
         eval_cell: &dyn Fn(FnSlotId, Digest, &mut RtHeap) -> Result<OwnedWord, LivePatchError>,
+        undo: &mut PatchUndo,
         report: &mut LivePatchReport,
     ) -> Result<(BTreeSet<u64>, BTreeSet<u64>), LivePatchError> {
-        self.values.reconcile_memo_cells(
+        self.values.reconcile_memo_cells_with_undo(
             heap,
             &self.code,
             &diff.changed_slots,
             removed_set,
             eval_cell,
+            Some(undo),
             report,
         )?;
         let mut incompatible_schemas = BTreeSet::new();
         for (val_id, plan) in req.schema_migrations {
-            let outcome = self.values.migrate_record(heap, *val_id, plan, report)?;
+            let outcome =
+                self.values
+                    .migrate_record_with_undo(heap, *val_id, plan, Some(undo), report)?;
             if matches!(outcome, MigrateOutcome::Incompatible { .. }) {
                 incompatible_schemas.insert(plan.old_schema_id);
             }
         }
-        let stale_vec = self.values.reconcile_closures(
+        let stale_vec = self.values.reconcile_closures_with_undo(
             heap,
             &self.code,
             &diff.changed_slots,
             removed_set,
             req.new_capture_layouts,
+            Some(undo),
             report,
         )?;
-        self.values.reconcile_handles(
+        self.values.reconcile_handles_with_undo(
             &diff.invalidated_retained_ports,
             removed_set,
             req.new_handle_descriptors,
+            Some(undo),
             report,
         );
         Ok((stale_vec.into_iter().collect(), incompatible_schemas))

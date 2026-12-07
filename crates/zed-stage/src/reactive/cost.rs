@@ -25,13 +25,12 @@ pub(super) struct RegionMeta {
 struct MetaFrame {
     rid: RegionId,
     depth: u16,
-    cond: bool,
     crypto: bool,
     theta: Option<NodeId>,
     parent: Option<RegionId>,
 }
 
-/// Extracts iterative region loop depth, conditional nesting, `@cryptosafe`
+/// Extracts iterative region loop depth, region-local conditional kind, `@cryptosafe`
 /// propagation, enclosing `Theta` owner, and parent region per region.
 pub(super) fn compute_region_meta(module: &ZirModule) -> RegionMeta {
     let r_len = module.regions.len();
@@ -46,7 +45,6 @@ pub(super) fn compute_region_meta(module: &ZirModule) -> RegionMeta {
         stack.push(MetaFrame {
             rid: func.body,
             depth: 0,
-            cond: false,
             crypto: false,
             theta: None,
             parent: None,
@@ -61,16 +59,14 @@ pub(super) fn compute_region_meta(module: &ZirModule) -> RegionMeta {
         } else {
             fr.depth
         };
-        let my_cond = fr.cond
-            || matches!(
-                reg.kind,
-                RegionKind::GammaBranch
-                    | RegionKind::Lambda
-                    | RegionKind::ElseBody
-                    | RegionKind::ElseHandler
-                    | RegionKind::ParBoolBranch
-                    | RegionKind::ParForkBranch
-            );
+        let my_cond = matches!(
+            reg.kind,
+            RegionKind::GammaBranch
+                | RegionKind::Lambda
+                | RegionKind::ElseHandler
+                | RegionKind::ParBoolBranch
+                | RegionKind::ParForkBranch
+        );
         loop_depth[fr.rid.index()] = my_depth;
         in_cond[fr.rid.index()] = my_cond;
         in_crypto[fr.rid.index()] = fr.crypto;
@@ -80,8 +76,7 @@ pub(super) fn compute_region_meta(module: &ZirModule) -> RegionMeta {
         for &nid in &reg.nodes {
             if let Some(node) = module.nodes.get(nid) {
                 push_child_meta(
-                    module, nid, node.kind, fr.rid, my_depth, my_cond, fr.crypto, fr.theta,
-                    &mut stack,
+                    module, nid, node.kind, fr.rid, my_depth, fr.crypto, fr.theta, &mut stack,
                 );
             }
         }
@@ -97,7 +92,7 @@ pub(super) fn compute_region_meta(module: &ZirModule) -> RegionMeta {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "propagates inherited region nesting depth, conditional, cryptosafe, theta owner, and parent metadata"
+    reason = "propagates inherited region nesting depth, cryptosafe, theta owner, and parent metadata"
 )]
 fn push_child_meta(
     module: &ZirModule,
@@ -105,31 +100,29 @@ fn push_child_meta(
     kind: NodeKind,
     parent_rid: RegionId,
     depth: u16,
-    cond: bool,
     crypto: bool,
     theta: Option<NodeId>,
     stack: &mut Vec<MetaFrame>,
 ) {
-    let mut push = |rid, c_depth, c_cond, c_crypto, c_theta| {
+    let mut push = |rid, c_depth, c_crypto, c_theta| {
         stack.push(MetaFrame {
             rid,
             depth: c_depth,
-            cond: c_cond,
             crypto: c_crypto,
             theta: c_theta,
             parent: Some(parent_rid),
         });
     };
     match kind {
-        NodeKind::Theta { body } => push(body, depth, cond, crypto, Some(nid)),
-        NodeKind::Lambda { body, .. } => push(body, 0, true, crypto, None),
+        NodeKind::Theta { body } => push(body, depth, crypto, Some(nid)),
+        NodeKind::Lambda { body, .. } => push(body, 0, crypto, None),
         NodeKind::Gamma { branches }
         | NodeKind::ParFork { branches, .. }
         | NodeKind::DagSchedule {
             chunks: branches, ..
         } => {
             for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                push(br, depth, cond, crypto, theta);
+                push(br, depth, crypto, theta);
             }
         }
         NodeKind::ParBool {
@@ -139,7 +132,7 @@ fn push_child_meta(
         } => {
             let child_crypto = crypto || full_scan;
             for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                push(br, depth, cond, child_crypto, theta);
+                push(br, depth, child_crypto, theta);
             }
         }
         NodeKind::ElseHandle {
@@ -147,12 +140,12 @@ fn push_child_meta(
             arms,
             default_arm,
         } => {
-            push(body, depth, cond, crypto, theta);
+            push(body, depth, crypto, theta);
             for arm in module.else_arms(arms).unwrap_or(&[]) {
-                push(arm.handler, depth, cond, crypto, theta);
+                push(arm.handler, depth, crypto, theta);
             }
             if let Some(def) = default_arm {
-                push(def, depth, cond, crypto, theta);
+                push(def, depth, crypto, theta);
             }
         }
         NodeKind::Const(_)
@@ -194,24 +187,36 @@ pub(super) fn compute_region_topo_orders(module: &ZirModule) -> Vec<Vec<NodeId>>
     orders
 }
 
-/// Reverse-topological DP accumulating downstream evaluation cost per node.
+/// Reverse-topological DP accumulating bounded downstream evaluation cost per node.
 pub(super) fn compute_downstream_costs(
     module: &ZirModule,
     region_topo_orders: &[Vec<NodeId>],
     node_costs: &[u64],
 ) -> Vec<u64> {
     let mut downstream = vec![0u64; module.nodes.len()];
+    let mut srcs: Vec<NodeId> = Vec::new();
     for (rid, order) in region_topo_orders.iter().enumerate() {
         let rid = RegionId(rid as u32);
+        let region_total = order
+            .iter()
+            .fold(0u64, |acc, &n| acc.saturating_add(node_costs[n.index()]));
         for &nid in order.iter().rev() {
             let my_total = node_costs[nid.index()].saturating_add(downstream[nid.index()]);
+            srcs.clear();
             for &inp in module.node_inputs(nid).unwrap_or(&[]) {
                 if let Some(def) = module.values.get(inp)
                     && def.region == rid
                     && let ValueOrigin::NodeOutput { node: src, .. } = def.origin
                 {
-                    downstream[src.index()] = downstream[src.index()].saturating_add(my_total);
+                    srcs.push(src);
                 }
+            }
+            srcs.sort_unstable();
+            srcs.dedup();
+            for &src in &srcs {
+                downstream[src.index()] = downstream[src.index()]
+                    .saturating_add(my_total)
+                    .min(region_total);
             }
         }
     }

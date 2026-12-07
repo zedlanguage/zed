@@ -264,7 +264,10 @@ fn run_body_swap_measured(mut f: BodySwapFresh) -> (usize, BodySwapFresh) {
         preserved_idempotent_writes: &f.empty.idem,
         effect_policy: IrreversibleEffectPolicy::DeferToSafepointBoundary,
         wave_checkpoint: None,
+        policy_b_sandbox: None,
         replay_log: &[],
+        wind_forward: None,
+        osr_init: None,
         speculative_groups: &[],
     };
     let with_cells = f.with_cells;
@@ -312,7 +315,10 @@ fn run_dirty_cone_measured(mut f: DirtyConeFresh) -> (usize, DirtyConeFresh) {
         preserved_idempotent_writes: &f.empty.idem,
         effect_policy: IrreversibleEffectPolicy::DeferToSafepointBoundary,
         wave_checkpoint: None,
+        policy_b_sandbox: None,
         replay_log: &f.replay,
+        wind_forward: Some(&|_, entries| Ok(entries.len())),
+        osr_init: None,
         speculative_groups: &[],
     };
     let res = f.eng.apply_patch_transaction(

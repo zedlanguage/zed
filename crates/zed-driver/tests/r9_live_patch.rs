@@ -22,8 +22,9 @@ use zed_driver::live_patch::{
     LivePatchError, LiveRecordValue, LiveStackSnapshot, LiveValueStore, LocalBinding,
     MigrateOutcome, OsrLocalSpec, OsrTargetSpec, PatchRequest, PortReplayEntry,
     PreservedIdempotentWrites, RecoveryTier, RetainedHandleEntry, SafepointBarrier,
-    SchemaFieldSpec, SchemaMigratePlan, ValuePartition, WaveCheckpoint, compute_body_alpha_hash,
-    compute_sig_hash, compute_word_digest, extract_zed_module_fn_specs, find_outermost_overlap,
+    SandboxedReplayHost, SchemaFieldSpec, SchemaMigratePlan, ValuePartition, WaveCheckpoint,
+    compute_body_alpha_hash, compute_sig_hash, compute_word_digest, extract_zed_module_fn_specs,
+    find_outermost_overlap,
 };
 use zed_driver::{
     CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, compile_source,
@@ -148,7 +149,10 @@ fn base_req<'a>(
         preserved_idempotent_writes: &EMPTY_IDEMPOTENT_MAP,
         effect_policy: IrreversibleEffectPolicy::DeferToSafepointBoundary,
         wave_checkpoint: None,
+        policy_b_sandbox: None,
         replay_log: &[],
+        wind_forward: None,
+        osr_init: None,
         speculative_groups: &[],
     }
 }
@@ -307,21 +311,13 @@ fn r9_live_patch_reconcile_values_schemas_closures_handles_zero_leaks() -> TestR
     let mut eng = LivePatchEngine::new();
     let mut stack = LiveStackSnapshot::default();
 
-    let s_clean = eng
-        .code
-        .live_add_fn(&cap, make_spec("clean", "->str", b"c1", vec![]))?;
-    let s_cut = eng
-        .code
-        .live_add_fn(&cap, make_spec("cut", "->str", b"k1", vec![]))?;
-    let s_chg = eng
-        .code
-        .live_add_fn(&cap, make_spec("chg", "->str", b"g1", vec![]))?;
-    let s_dep = eng
-        .code
-        .live_add_fn(&cap, make_spec("dep", "->str", b"d1", vec![s_chg]))?;
-    let s_rem = eng
-        .code
-        .live_add_fn(&cap, make_spec("rem", "->str", b"r1", vec![]))?;
+    let mut add = |n, b, cs| eng.code.live_add_fn(&cap, make_spec(n, "->str", b, cs));
+    let (s_clean, s_cut, s_chg) = (
+        add("clean", b"c1", vec![])?,
+        add("cut", b"k1", vec![])?,
+        add("chg", b"g1", vec![])?,
+    );
+    let (s_dep, s_rem) = (add("dep", b"d1", vec![s_chg])?, add("rem", b"r1", vec![])?);
     eng.code.add_retained_port_dep(s_chg, HandleId(1))?;
     eng.code.add_retained_port_dep(s_chg, HandleId(2))?;
 
@@ -348,11 +344,9 @@ fn r9_live_patch_reconcile_values_schemas_closures_handles_zero_leaks() -> TestR
         compute_word_digest(&rt.heap, &w_rec)?,
         compute_word_digest(&rt.heap, &w_atom)?
     );
-    rt.heap.release(w_atom)?;
-    rt.heap.release(w_rec)?;
-    rt.heap.release(w_pvec)?;
-    rt.heap.release(w_tup)?;
-    rt.heap.release(w_bytes)?;
+    for w in [w_atom, w_rec, w_pvec, w_tup, w_bytes] {
+        rt.heap.release(w)?;
+    }
 
     let a_arg = compute_body_alpha_hash(b"arg0");
     let v_clean = eng.values.insert_memo_cell(
@@ -415,40 +409,29 @@ fn r9_live_patch_reconcile_values_schemas_closures_handles_zero_leaks() -> TestR
     });
 
     // Live closures: one upgrades in place (body-only), one drops (capture changed), one drops (removed fn).
-    let sig_cut = eng.code.get(s_cut).ok_or("missing cut")?.sig_hash;
-    let sig_chg = eng.code.get(s_chg).ok_or("missing chg")?.sig_hash;
-    let sig_rem = eng.code.get(s_rem).ok_or("missing rem")?.sig_hash;
-    let cl_ok = eng.values.insert_closure(
-        s_cut,
-        sig_cut,
-        compute_body_alpha_hash(b"cap1"),
-        vec![rt.heap.alloc_rope_str_owned("env_keep")?],
-    );
-    let cl_cap = eng.values.insert_closure(
-        s_chg,
-        sig_chg,
-        compute_body_alpha_hash(b"cap_old"),
-        vec![rt.heap.alloc_rope_str_owned("env_drop1")?],
-    );
-    let cl_rem = eng.values.insert_closure(
-        s_rem,
-        sig_rem,
-        compute_body_alpha_hash(b"cap_r"),
-        vec![rt.heap.alloc_rope_str_owned("env_drop2")?],
-    );
-
-    let sig_clean = eng.code.get(s_clean).ok_or("missing clean")?.sig_hash;
-    let _cl_clean = eng.values.insert_closure(
-        s_clean,
-        sig_clean,
-        compute_body_alpha_hash(b"cap_clean"),
-        vec![],
-    );
+    let mut add_cl = |sl, tag, env: Option<&str>| -> Result<u64, Box<dyn Error>> {
+        let sig = eng.code.get(sl).ok_or("missing slot")?.sig_hash;
+        let ws = match env {
+            Some(s) => vec![rt.heap.alloc_rope_str_owned(s)?],
+            None => vec![],
+        };
+        Ok(eng
+            .values
+            .insert_closure(sl, sig, compute_body_alpha_hash(tag), ws))
+    };
+    let cl_ok = add_cl(s_cut, b"cap1", Some("env_keep"))?;
+    let cl_cap = add_cl(s_chg, b"cap_old", Some("env_drop1"))?;
+    let cl_rem = add_cl(s_rem, b"cap_r", Some("env_drop2"))?;
+    let _cl_clean = add_cl(s_clean, b"cap_clean", None)?;
     // External retained handles: diffable (patched), non-diffable (released), owner removed (released), clean (untouched).
-    eng.values.insert_handle(h_entry(1, s_chg, b"h1", true));
-    eng.values.insert_handle(h_entry(2, s_chg, b"h2", false));
-    eng.values.insert_handle(h_entry(3, s_rem, b"h3", true));
-    eng.values.insert_handle(h_entry(4, s_clean, b"h4", true));
+    for h in [
+        h_entry(1, s_chg, b"h1", true),
+        h_entry(2, s_chg, b"h2", false),
+        h_entry(3, s_rem, b"h3", true),
+        h_entry(4, s_clean, b"h4", true),
+    ] {
+        eng.values.insert_handle(h);
+    }
 
     // Build patch request: edit `cut` (returns identical value -> early cutoff!), edit `chg`, remove `rem`, migrate record.
     let edits = vec![
@@ -512,8 +495,8 @@ fn r9_live_patch_reconcile_values_schemas_closures_handles_zero_leaks() -> TestR
         ValuePartition::Verify
     );
     assert!(eng.values.get_closure(cl_ok).ok_or("cl_ok")?.active);
-    assert!(!eng.values.get_closure(cl_cap).ok_or("cl_cap")?.active);
-    assert!(!eng.values.get_closure(cl_rem).ok_or("cl_rem")?.active);
+    assert!(eng.values.get_closure(cl_cap).is_none());
+    assert!(eng.values.get_closure(cl_rem).is_none());
     assert!(eng.values.get_handle(HandleId(1)).ok_or("h1")?.active);
     assert!(!eng.values.get_handle(HandleId(2)).ok_or("h2")?.active);
     let rec_after = eng.values.get_record(rec_id).ok_or("rec")?;
@@ -594,37 +577,27 @@ fn r9_live_patch_4tier_stack_recovery_safepoint_and_fail_closed_guards() -> Test
     let mut f1 = make_frame(s_loop, compute_body_alpha_hash(b"l1"), ep_l, 10);
     f1.must_consume_handles.insert(HandleId(9));
     let slice_x = compute_body_alpha_hash(b"slice_x");
+    let w_x = rt.heap.alloc_rope_str_owned("iter_42")?;
+    let w_obs = rt.heap.alloc_rope_str_owned("drop_on_osr")?;
+    f1.live_locals
+        .insert("x".into(), lbind(FieldTypeTag::Str, slice_x, w_x));
     f1.live_locals.insert(
-        "x".to_owned(),
-        lbind(
-            FieldTypeTag::Str,
-            slice_x,
-            rt.heap.alloc_rope_str_owned("iter_42")?,
-        ),
+        "obsolete".into(),
+        lbind(FieldTypeTag::Str, compute_body_alpha_hash(b"obs"), w_obs),
     );
-    f1.live_locals.insert(
-        "obsolete".to_owned(),
-        lbind(
-            FieldTypeTag::Str,
-            compute_body_alpha_hash(b"obs"),
-            rt.heap.alloc_rope_str_owned("drop_on_osr")?,
-        ),
-    );
-    stack.frames.push(f0);
-    stack.frames.push(f1);
+    stack.frames.extend([f0, f1]);
 
     let cg = CancelGroup::new(3);
-    let mut osr_targets = BTreeMap::new();
     let req_locals = BTreeMap::from([
         (
-            "x".to_owned(),
+            "x".into(),
             OsrLocalSpec::Surviving {
                 ty: FieldTypeTag::Any,
                 slice_hash: slice_x,
             },
         ),
         (
-            "bonus".to_owned(),
+            "bonus".into(),
             OsrLocalSpec::NewPure {
                 ty: FieldTypeTag::Int,
                 init_val: 5,
@@ -632,10 +605,10 @@ fn r9_live_patch_4tier_stack_recovery_safepoint_and_fail_closed_guards() -> Test
             },
         ),
     ]);
-    osr_targets.insert(
+    let osr_targets = BTreeMap::from([(
         s_loop,
         osr_spec(14, b"skel_v1", req_locals, BTreeSet::from([HandleId(9)])),
-    );
+    )]);
     let run_txn = |eng: &mut LivePatchEngine,
                    heap: &mut zed_rt::RtHeap,
                    stack: &mut LiveStackSnapshot,
@@ -648,12 +621,16 @@ fn r9_live_patch_4tier_stack_recovery_safepoint_and_fail_closed_guards() -> Test
     let groups1 = [&cg];
     let mut req1 = base_req(&cap, &edits1, &[]);
     req1.osr_targets = &osr_targets;
+    req1.osr_init = Some(&|_, _, val, _| Ok(OwnedWord::int(val)));
     req1.speculative_groups = &groups1;
     let rep1 = run_txn(&mut eng, &mut rt.heap, &mut stack, &req1)?;
-    assert_eq!(rep1.selected_tier, RecoveryTier::Tier1StructuralOsr);
-    assert_eq!(rep1.osr_migrated_frames, 1);
-    assert_eq!(rep1.cancelled_speculative_lanes, 3);
-    assert!(cg.root_token().is_cancelled());
+    assert!(
+        rep1.selected_tier == RecoveryTier::Tier1StructuralOsr
+            && rep1.osr_migrated_frames == 1
+            && rep1.cancelled_speculative_lanes == 3
+            && cg.root_token().is_cancelled()
+            && stack.frames[1].zir_pc == 14
+    );
     assert_eq!(stack.frames[1].zir_pc, 14);
     assert!(
         stack.frames[1].live_locals.contains_key("x")
@@ -692,6 +669,7 @@ fn r9_live_patch_4tier_stack_recovery_safepoint_and_fail_closed_guards() -> Test
     let edits2 = vec![(s_loop, make_spec("loop_fn", "->int", b"l3_no_osr", vec![]))];
     let mut req2 = base_req(&cap, &edits2, &[]);
     req2.replay_log = &replay_log;
+    req2.wind_forward = Some(&|_, entries| Ok(entries.len()));
     let rep2 = run_txn(&mut eng, &mut rt.heap, &mut stack, &req2)?;
     assert_eq!(rep2.selected_tier, RecoveryTier::Tier2PureRewindReplay);
     assert_eq!(rep2.frames_unwound, 2); // `inner` popped + `loop_fn` rewound to entry!
@@ -752,6 +730,7 @@ fn r9_live_patch_4tier_stack_recovery_safepoint_and_fail_closed_guards() -> Test
         let mut rq = base_req(&cap, &ed, &[]);
         rq.osr_targets = &om;
         rq.replay_log = &replay_log;
+        rq.wind_forward = Some(&|_, entries| Ok(entries.len()));
         assert_eq!(
             run_txn(&mut eng, &mut rt.heap, &mut stack, &rq)?.selected_tier,
             RecoveryTier::Tier2PureRewindReplay
@@ -797,6 +776,9 @@ fn r9_live_patch_4tier_stack_recovery_safepoint_and_fail_closed_guards() -> Test
         replay_log: &[],
         policy: IrreversibleEffectPolicy::DeferToSafepointBoundary,
         wave_checkpoint: None,
+        policy_b_sandbox: None,
+        wind_forward: None,
+        osr_init: None,
     };
     assert_eq!(
         zed_driver::live_patch::recover_paused_stack(
@@ -834,14 +816,20 @@ fn r9_live_patch_4tier_stack_recovery_safepoint_and_fail_closed_guards() -> Test
     );
     stack.frames.push(f2_io);
     stack.port_log_cursor = 3;
+    let mem_host = zed_rt::MemoryPortHost::new(PortCaps::deny_all());
+    let sandbox = SandboxedReplayHost::from_memory_host(&mem_host);
+    let l4_hash = compute_body_alpha_hash(b"l4_defer");
     let edits4 = vec![(s_loop, make_spec("loop_fn", "->int", b"l5_cp_fail", vec![]))];
     let mut req4 = base_req(&cap, &edits4, &[]);
     req4.replay_log = &replay_log;
     req4.effect_policy = IrreversibleEffectPolicy::ReplayFromWaveCheckpoint;
+    req4.policy_b_sandbox = Some(&sandbox);
+    req4.wind_forward = Some(&|_, e| Ok(e.len()));
     assert!(matches!(
         run_txn(&mut eng, &mut rt.heap, &mut stack, &req4),
         Err(LivePatchError::NoWaveCheckpoint { wave_epoch: 1 })
     ));
+    assert_eq!(eng.code.get(s_loop).ok_or("s_loop")?.alpha_hash, l4_hash);
     assert_eq!(eng.code.retired_page_count(), 0);
     let cp = WaveCheckpoint {
         wave_epoch: 1,
@@ -850,27 +838,40 @@ fn r9_live_patch_4tier_stack_recovery_safepoint_and_fail_closed_guards() -> Test
     };
     let edits5 = vec![(s_loop, make_spec("loop_fn", "->int", b"l6_cp_ok", vec![]))];
     let mut req5 = base_req(&cap, &edits5, &[]);
-    req5.replay_log = &replay_log;
-    req5.effect_policy = IrreversibleEffectPolicy::ReplayFromWaveCheckpoint;
-    req5.wave_checkpoint = Some(&cp);
+    (req5.replay_log, req5.effect_policy, req5.wave_checkpoint) = (
+        &replay_log,
+        IrreversibleEffectPolicy::ReplayFromWaveCheckpoint,
+        Some(&cp),
+    );
+    req5.policy_b_sandbox = Some(&sandbox);
+    req5.wind_forward = Some(&|_, e| Ok(e.len()));
     let rep5 = run_txn(&mut eng, &mut rt.heap, &mut stack, &req5)?;
-    assert_eq!(rep5.selected_tier, RecoveryTier::Tier3WaveCheckpoint);
-    assert_eq!(rep5.duplicated_external_writes, 0);
-    assert_eq!(rep5.frames_unwound, 2);
-    assert_eq!(rep5.port_replays_served, 3);
+    assert!(
+        rep5.selected_tier == RecoveryTier::Tier3WaveCheckpoint
+            && rep5.duplicated_external_writes == 0
+            && rep5.frames_unwound == 2
+            && rep5.port_replays_served == 3
+    );
 
     // --- Fast-path Checkpoint 1 AlphaCutoff on apply_patch_transaction + capability/tamper denials ---
     let same_spec = make_spec("loop_fn", "->int", b"l6_cp_ok", vec![]);
     let edits_same = vec![(s_loop, same_spec.clone())];
-    let req_same = base_req(&cap, &edits_same, &[]);
-    let rep_same = run_txn(&mut eng, &mut rt.heap, &mut stack, &req_same)?;
-    assert_eq!(rep_same.checkpoint, ChangeCheckpoint::AlphaCutoff);
-    assert_eq!(rep_same.recompiled_count, 0);
+    let rep_same = run_txn(
+        &mut eng,
+        &mut rt.heap,
+        &mut stack,
+        &base_req(&cap, &edits_same, &[]),
+    )?;
+    assert!(rep_same.checkpoint == ChangeCheckpoint::AlphaCutoff && rep_same.recompiled_count == 0);
 
     let no_splice = LivePatchCap::new(PortCaps::deny_all(), false);
-    let req_denied = base_req(&no_splice, &edits_same, &[]);
     assert!(matches!(
-        run_txn(&mut eng, &mut rt.heap, &mut stack, &req_denied),
+        run_txn(
+            &mut eng,
+            &mut rt.heap,
+            &mut stack,
+            &base_req(&no_splice, &edits_same, &[])
+        ),
         Err(LivePatchError::CapabilityDenied { .. })
     ));
     let mut escalated = same_spec.clone();
@@ -901,8 +902,10 @@ fn r9_live_patch_4tier_stack_recovery_safepoint_and_fail_closed_guards() -> Test
     );
 
     // Verify FieldTypeTag::Never and shutdown conservation check!
-    assert!(FieldTypeTag::Never.is_subtype_of(&FieldTypeTag::Int));
-    assert!(!FieldTypeTag::Int.is_subtype_of(&FieldTypeTag::Str));
+    assert!(
+        FieldTypeTag::Never.is_subtype_of(&FieldTypeTag::Int)
+            && !FieldTypeTag::Int.is_subtype_of(&FieldTypeTag::Str)
+    );
     eng.shutdown_and_verify_zero_leaks(&mut rt.heap, &mut stack)?;
     assert_eq!(rt.heap.live_objects(), 0);
     // Leak detection check: an unreleased external word triggers IntegrityViolation on shutdown!
@@ -927,14 +930,22 @@ fn r9_live_patch_4way_differential_parity_and_stripped_elf_audit() -> TestRes {
     assert_eq!(diff.checkpoint, ChangeCheckpoint::BodyOnlyCutoff);
     assert_eq!(diff.changed_slots.len(), 1);
     assert_eq!(eng.code.drain_retired_pages(), 1);
+    for sp in extract_zed_module_fn_specs("evolve.zed", v2_src)? {
+        let sl = eng.code.slot_by_name(&sp.name).ok_or("missing slot")?;
+        let cur = eng.code.get(sl).ok_or("missing slot state")?;
+        assert_eq!(cur.alpha_hash, sp.alpha_hash);
+        assert_eq!(cur.sig_hash, sp.sig_hash);
+    }
 
     let rep = verify_differential("r9_live_patch_evolved", v2_src, &OracleConfig::default())?;
     assert_eq!(rep.kernel_canonical, "int:65");
-    assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
-    assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
-    assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
-    assert!(rep.max_check_executions <= 1);
-    assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
+    assert!(
+        rep.kernel_canonical == rep.jit_pre_pe_canonical
+            && rep.jit_pre_pe_canonical == rep.jit_post_pe_canonical
+            && rep.jit_post_pe_canonical == rep.aot_canonical
+            && rep.max_check_executions <= 1
+            && rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES
+    );
 
     let unit = compile_source(
         "r9_live_patch_evolved.zed",
@@ -969,8 +980,8 @@ fn r9_live_patch_4way_differential_parity_and_stripped_elf_audit() -> TestRes {
     assert!(linked.size_bytes < MAX_STANDALONE_AOT_BYTES);
     let elf_bytes = fs::read(&linked.path)?;
     let info = inspect_elf64(&elf_bytes)?;
-    assert_eq!(info.debug_bytes, 0);
     let sym_recs = extract_elf_symbol_records(&elf_bytes)?;
+    assert!(info.debug_bytes == 0 && extract_elf_rpaths(&elf_bytes)?.is_empty());
     for sym in info
         .defined
         .iter()
@@ -983,12 +994,6 @@ fn r9_live_patch_4way_differential_parity_and_stripped_elf_audit() -> TestRes {
             assert!(!low.contains(bad), "leaked compiler symbol `{sym}`");
         }
     }
-    assert!(extract_elf_rpaths(&elf_bytes)?.is_empty());
-    let out = Command::new(&linked.path).output()?;
-    assert!(out.status.success());
-    eprintln!(
-        "[r9_live_patch] evolved 4-way + ELF audit PASS canonical={} aot_bytes={}",
-        rep.aot_canonical, linked.size_bytes
-    );
+    assert!(Command::new(&linked.path).output()?.status.success());
     Ok(())
 }
