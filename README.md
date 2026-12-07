@@ -13,12 +13,6 @@ deterministic parallel reductions, set-theoretic failure-as-data typing,
 partial-evaluation staging, and reactive incrementality over a 7-generator core
 (`fam`, `reindex`, `discard`, `fold`, `fix`, `gen`, `port`).
 
-## Naming style guide:
-
-* **The name of this language is Zed, not ZedLang.** Please refer to this language as simply "Zed".
-* "ZedLang" should only be used where necessary to differentiate the Zed programming language from any other Zeds (yes, I'm aware).
-* "ZedLang" is used in the official X/Twitter handle ([@ZedLang](https://twitter.com/ZedLang)) and domain ([zedlang.org](https://zedlang.org)) only to follow the *de facto* naming pattern for handles and domains of programming languages.
-
 # The purpose of Zed:
 
 Zed provides a compiler, standard library, and a tiny task-scheduling runtime environment that allows you to easly import, export, query, analyze, and transform structured and semi-structured data, across local files, network file systems, and cloud object stores.
@@ -77,3 +71,9 @@ node ../make-no-mistakes/src/server.ts --repo . --plan docs/plan_dag.md --port 4
 ## License
 
 Licensed under the [MIT License](LICENSE).
+
+## Naming style guide:
+
+* **The name of this language is Zed, not ZedLang.** Please refer to this language as simply "Zed".
+* "ZedLang" should only be used where necessary to differentiate the Zed programming language from any other Zeds (yes, I'm aware).
+* "ZedLang" is used in the official X/Twitter handle ([@ZedLang](https://twitter.com/ZedLang)) and domain ([zedlang.org](https://zedlang.org)) only to follow the *de facto* naming pattern for handles and domains of programming languages.
