@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
-    WorkExpectation, check_scaling,
+    WorkExpectation, check_scaling, check_scaling_fresh,
 };
 use zed_check::effects::analyze_unit_effects;
 use zed_check::standard_prelude_with_collections;
@@ -37,8 +37,9 @@ use zed_check::theories::{
 };
 use zed_driver::format_source;
 use zed_driver::rpc_split::{
-    CORPUS_30_ROUTE_ID, RpcFrameKind, RpcWireFrame, build_corpus_30_split_plan, decode_wire_frame,
-    encode_wire_frame, open_corpus_30_price_store, validate_corpus_30_store_schema,
+    CORPUS_30_ROUTE_ID, RpcFrameKind, RpcWireFrame, build_corpus_30_split_plan,
+    decode_wire_frame_bounded, encode_wire_frame, open_corpus_30_price_store,
+    validate_corpus_30_store_schema,
 };
 use zed_hash::{Domain, FastHashMap, Hasher};
 use zed_intern::Interner;
@@ -182,7 +183,7 @@ fn corpus_all_31_ring7_native_pipeline_linear_scaling() -> TestRes {
     let ab = TheoryExpr::call(add_sym, vec![va.clone(), vb.clone()]);
     let ba = TheoryExpr::call(add_sym, vec![vb.clone(), va.clone()]);
 
-    let report = check_scaling(
+    let report = check_scaling_fresh(
         "corpus31_ring7_native_pipeline",
         16,
         RUNS,
@@ -216,13 +217,32 @@ fn corpus_all_31_ring7_native_pipeline_linear_scaling() -> TestRes {
                 steps,
                 span: sp,
             };
-            let keys: Vec<String> = (0..n).map(|i| format!("acct_{i:05}")).collect();
-            (n, deriv, keys)
+            let store_pair = open_corpus_30_price_store(&[]).ok();
+            let rows: Vec<(String, StoreRow)> = (0..n)
+                .map(|i| {
+                    let k = format!("acct_{i:05}");
+                    let row = StoreRow::new()
+                        .with_col("item", StoreValue::Utf8(k.clone()))
+                        .with_col("price", StoreValue::Int((i as i64) + 1))
+                        .with_col("stock", StoreValue::Int(10));
+                    (k, row)
+                })
+                .collect();
+            let frames: Vec<RpcWireFrame> = (0..n)
+                .map(|i| RpcWireFrame {
+                    kind: RpcFrameKind::Request,
+                    nonce: (i as u64) + 1,
+                    schema_digest: plan30.wire_schema_digest,
+                    route_id: CORPUS_30_ROUTE_ID.to_owned(),
+                    payload: b"get apple".to_vec(),
+                })
+                .collect();
+            (n, deriv, store_pair, rows, frames)
         },
-        |(n, deriv, keys)| {
+        |(n, deriv, store_pair, rows, frames)| {
             let mut acc = 0usize;
             // 1. User-grammar Corpus #7 JSON batch.
-            for _ in 0..*n {
+            for _ in 0..n {
                 if let Ok(out) = run_corpus_json_lines(&json_grammar, black_box(json_in.as_str())) {
                     acc = acc.wrapping_add(out.len());
                 }
@@ -231,42 +251,29 @@ fn corpus_all_31_ring7_native_pipeline_linear_scaling() -> TestRes {
             if let Ok(rep) = verify_chain_derivation(
                 &th_reg,
                 &FastHashMap::default(),
-                deriv,
+                black_box(&deriv),
                 false,
                 &th_interner,
             ) {
                 acc = acc.wrapping_add(rep.cited_laws.len());
             }
-            // 3. Transactional `PersistStore` (`n` puts + commits) + framed RPC wire round-trip.
-            let Ok((mut store, mut reg)) = open_corpus_30_price_store(&[]) else {
-                return None;
-            };
-            for (idx, k) in keys.iter().enumerate() {
+            // 3. Transactional `PersistStore` (`n` puts + commits) + framed RPC wire round-trip
+            //    using strictly pre-built rows and wire frames (zero setup allocations).
+            let (mut store, mut reg) = store_pair?;
+            for ((k, row), frame) in rows.into_iter().zip(frames.iter()) {
                 if let Ok(mut txn) = PersistTxn::begin(&mut store, &mut reg) {
-                    txn.put(
-                        k.as_str(),
-                        StoreRow::new()
-                            .with_col("item", StoreValue::Utf8(k.clone()))
-                            .with_col("price", StoreValue::Int((idx as i64) + 1))
-                            .with_col("stock", StoreValue::Int(10)),
-                    );
+                    txn.put(black_box(k), black_box(row));
                     if txn.commit(&mut store, &mut reg).is_ok() {
                         acc = acc.wrapping_add(1);
                     }
                 }
-                let frame = RpcWireFrame {
-                    kind: RpcFrameKind::Request,
-                    schema_digest: plan30.wire_schema_digest,
-                    route_id: CORPUS_30_ROUTE_ID.to_owned(),
-                    payload: b"get apple".to_vec(),
-                };
-                if let Ok(wire) = encode_wire_frame(&frame)
-                    && let Ok(dec) = decode_wire_frame(&wire)
+                if let Ok(wire) = encode_wire_frame(black_box(frame))
+                    && let Ok(dec) = decode_wire_frame_bounded(black_box(&wire), 4096)
                 {
                     acc = acc.wrapping_add(dec.payload.len());
                 }
             }
-            assert!(acc >= (*n) * 10);
+            assert!(acc >= n * 10);
             Some((store, reg, black_box(acc)))
         },
     )?;

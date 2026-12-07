@@ -394,6 +394,16 @@ pub enum RpcSplitError {
         /// Framing failure explanation.
         detail: String,
     },
+    /// Replayed, zero, or out-of-order monotonic wire frame nonce (`#rpcReplayDetected`).
+    #[error(
+        "RPC wire replay detected (#rpcReplayDetected): expected nonce > {expected_gt}, got {actual}"
+    )]
+    ReplayDetected {
+        /// Highest previously accepted monotonic nonce on this boundary.
+        expected_gt: u64,
+        /// Nonce carried by the rejected frame.
+        actual: u64,
+    },
     /// Invalid auto-split request specification.
     #[error("invalid RPC split specification: {detail}")]
     InvalidSpec {

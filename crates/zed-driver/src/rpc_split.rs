@@ -29,11 +29,11 @@ pub use corpus30::{
     validate_corpus_30_store_schema,
 };
 pub use frame::{
-    RPC_WIRE_HEADER_BYTES, RPC_WIRE_MAGIC, RPC_WIRE_VERSION, RpcFrameKind, RpcWireFrame,
-    decode_wire_frame, encode_wire_frame,
+    MAX_RPC_WIRE_FRAME_BYTES, RPC_WIRE_HEADER_BYTES, RPC_WIRE_MAGIC, RPC_WIRE_VERSION,
+    RpcFrameKind, RpcWireFrame, decode_wire_frame, decode_wire_frame_bounded, encode_wire_frame,
 };
 pub use plan::{build_corpus_30_split_plan, build_rpc_split_plan, build_zir_rpc_split_plan};
-pub use sanitize::{RpcSanitizePolicy, RpcSanitizedRequest};
+pub use sanitize::{RpcSanitizePolicy, RpcSanitizedRequest, sanitize_inbound_frame};
 pub use types::{
     ClientStubArtifact, CompiledRouteCodec, DOM_RPC_ARTIFACT, DOM_RPC_FRAME_WIRE,
     DOM_RPC_SPLIT_PLAN, DOM_RPC_WIRE_SCHEMA, RpcRouteBinding, RpcSplitError, RpcSplitPlan,

@@ -162,39 +162,13 @@ impl CompiledUserGrammar {
         let c = report.expr_continue[expr_id.0 as usize];
         let body = match (repeat, sep) {
             (RepeatKind::One, None) => inner,
-            (RepeatKind::One, Some(s)) => self.push_clause(
-                CompiledUserClause::Repeat {
-                    inner,
-                    min: 1,
-                    sep: Some(s),
-                    skip_ws,
-                },
-                f,
-                n,
-                c,
-            ),
-            (RepeatKind::ZeroOrMore, sep_opt) => self.push_clause(
-                CompiledUserClause::Repeat {
-                    inner,
-                    min: 0,
-                    sep: sep_opt,
-                    skip_ws,
-                },
-                f,
-                n,
-                c,
-            ),
-            (RepeatKind::OneOrMore, sep_opt) => self.push_clause(
-                CompiledUserClause::Repeat {
-                    inner,
-                    min: 1,
-                    sep: sep_opt,
-                    skip_ws,
-                },
-                f,
-                n,
-                c,
-            ),
+            (RepeatKind::One, Some(s)) => self.push_repeat(inner, 1, Some(s), skip_ws, f, n, c),
+            (RepeatKind::ZeroOrMore, sep_opt) => {
+                self.push_repeat(inner, 0, sep_opt, skip_ws, f, n, c)
+            }
+            (RepeatKind::OneOrMore, sep_opt) => {
+                self.push_repeat(inner, 1, sep_opt, skip_ws, f, n, c)
+            }
             (RepeatKind::Optional, _) => {
                 if self.clause_contains_rule_ref(inner) {
                     self.use_memo = true;
@@ -207,6 +181,40 @@ impl CompiledUserGrammar {
         } else {
             body
         }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "emits a compiled repeat clause with Packrat memoization enabled on recursive refs"
+    )]
+    fn push_repeat(
+        &mut self,
+        inner: UserClauseId,
+        min: u32,
+        sep: Option<UserClauseId>,
+        skip_ws: bool,
+        f: CharSet256,
+        n: bool,
+        c: CharSet256,
+    ) -> UserClauseId {
+        let sep_has_ref = match sep {
+            Some(s) => self.clause_contains_rule_ref(s),
+            None => false,
+        };
+        if self.clause_contains_rule_ref(inner) || sep_has_ref {
+            self.use_memo = true;
+        }
+        self.push_clause(
+            CompiledUserClause::Repeat {
+                inner,
+                min,
+                sep,
+                skip_ws,
+            },
+            f,
+            n,
+            c,
+        )
     }
 
     fn lower_enter(

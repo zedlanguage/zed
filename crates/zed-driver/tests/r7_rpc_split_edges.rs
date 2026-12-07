@@ -12,7 +12,8 @@ use zed_driver::rpc_split::{
     RpcSanitizePolicy, RpcSplitError, RpcSplitRequest, RpcStorePin, RpcWireFrame,
     RpcWireSchemaDigest, build_corpus_30_split_plan, build_rpc_split_plan,
     corpus_30_server_handler, decode_wire_frame, encode_wire_frame, open_corpus_30_price_store,
-    run_corpus_30_monolithic, run_corpus_30_split, validate_corpus_30_store_schema,
+    run_corpus_30_monolithic, run_corpus_30_split, sanitize_inbound_frame,
+    validate_corpus_30_store_schema,
 };
 use zed_opt::rpc_cut::{AuthorityPin, RpcCutError, RpcEdge, RpcGraph, RpcNodeId};
 use zed_rt::persist_store::PersistTxn;
@@ -153,49 +154,26 @@ fn rejects_authority_secret_capability_store_pin_and_route_spec_violations() -> 
 
     // 5. Route validation errors: empty route_id / zero cap, duplicate route, missing keypath,
     //    wrong direction, undefined grammar rule, ungranted server capability, bad grammar/limits.
-    let mut r = minimal_valid_request();
-    r.routes[0].max_payload_bytes = 0;
-    assert!(matches!(
-        build_rpc_split_plan(&r),
-        Err(RpcSplitError::InvalidSpec { .. })
-    ));
-    let mut r = minimal_valid_request();
-    let dup_route = r.routes[0].clone();
-    r.routes.push(dup_route);
-    assert!(matches!(
-        build_rpc_split_plan(&r),
-        Err(RpcSplitError::InvalidSpec { .. })
-    ));
-    let mut r = minimal_valid_request();
-    r.routes[0].request_keypath = "no.such.kp".to_owned();
-    assert!(matches!(
-        build_rpc_split_plan(&r),
-        Err(RpcSplitError::InvalidSpec { .. })
-    ));
-    let mut r = minimal_valid_request();
-    r.routes[0].request_keypath = "api.Response".to_owned(); // wrong direction
-    assert!(matches!(
-        build_rpc_split_plan(&r),
-        Err(RpcSplitError::InvalidSpec { .. })
-    ));
-    let mut r = minimal_valid_request();
-    r.routes[0].response_keypath = "no.such.resp".to_owned();
-    assert!(matches!(
-        build_rpc_split_plan(&r),
-        Err(RpcSplitError::InvalidSpec { .. })
-    ));
-    let mut r = minimal_valid_request();
-    r.routes[0].response_keypath = "api.Request".to_owned(); // wrong direction
-    assert!(matches!(
-        build_rpc_split_plan(&r),
-        Err(RpcSplitError::InvalidSpec { .. })
-    ));
-    let mut r = minimal_valid_request();
-    r.routes[0].request_rule = "NoSuchRule".to_owned();
-    assert!(matches!(
-        build_rpc_split_plan(&r),
-        Err(RpcSplitError::InvalidSpec { .. })
-    ));
+    let invalid_mutators: Vec<fn(&mut RpcSplitRequest)> = vec![
+        |r| r.routes[0].max_payload_bytes = 0,
+        |r| {
+            let dup = r.routes[0].clone();
+            r.routes.push(dup);
+        },
+        |r| r.routes[0].request_keypath = "no.such.kp".to_owned(),
+        |r| r.routes[0].request_keypath = "api.Response".to_owned(),
+        |r| r.routes[0].response_keypath = "no.such.resp".to_owned(),
+        |r| r.routes[0].response_keypath = "api.Request".to_owned(),
+        |r| r.routes[0].request_rule = "NoSuchRule".to_owned(),
+    ];
+    for mutate in invalid_mutators {
+        let mut r = minimal_valid_request();
+        mutate(&mut r);
+        assert!(matches!(
+            build_rpc_split_plan(&r),
+            Err(RpcSplitError::InvalidSpec { .. })
+        ));
+    }
     let mut r = minimal_valid_request();
     r.routes[0].required_server_cap = "store:admin".to_owned();
     assert!(matches!(
@@ -229,6 +207,7 @@ fn rejects_every_malformed_truncated_trailing_and_tampered_wire_frame() -> TestR
     assert!(matches!(
         encode_wire_frame(&RpcWireFrame {
             kind: RpcFrameKind::Request,
+            nonce: 1,
             schema_digest: digest,
             route_id: String::new(),
             payload: vec![1, 2],
@@ -238,6 +217,7 @@ fn rejects_every_malformed_truncated_trailing_and_tampered_wire_frame() -> TestR
     assert!(matches!(
         encode_wire_frame(&RpcWireFrame {
             kind: RpcFrameKind::Request,
+            nonce: 1,
             schema_digest: digest,
             route_id: "r".repeat(70_000),
             payload: vec![1],
@@ -248,6 +228,7 @@ fn rejects_every_malformed_truncated_trailing_and_tampered_wire_frame() -> TestR
     // 2. Round-trip Error frame kind too.
     let err_frame = RpcWireFrame {
         kind: RpcFrameKind::Error,
+        nonce: 7,
         schema_digest: digest,
         route_id: "api.err".to_owned(),
         payload: b"boom".to_vec(),
@@ -257,6 +238,7 @@ fn rejects_every_malformed_truncated_trailing_and_tampered_wire_frame() -> TestR
 
     let valid = encode_wire_frame(&RpcWireFrame {
         kind: RpcFrameKind::Request,
+        nonce: 1,
         schema_digest: digest,
         route_id: "api.answer".to_owned(),
         payload: b"get apple".to_vec(),
@@ -370,13 +352,20 @@ fn bus_enforces_schema_mismatch_capability_denied_wire_decode_and_untrusted_sani
     ));
     assert_eq!(bad_client_bus.stats().rejected_frames, 1);
 
+    let mk_frame = |kind, schema_digest, route_id: &str, payload: &[u8]| RpcWireFrame {
+        kind,
+        nonce: 1,
+        schema_digest,
+        route_id: route_id.to_owned(),
+        payload: payload.to_vec(),
+    };
     let mut bad_server_bus = RpcLoopbackBus::new(&plan).with_server_digest(bad_digest);
-    let fake_resp = encode_wire_frame(&RpcWireFrame {
-        kind: RpcFrameKind::Response,
-        schema_digest: bad_digest,
-        route_id: CORPUS_30_ROUTE_ID.to_owned(),
-        payload: b"apple=3".to_vec(),
-    })?;
+    let fake_resp = encode_wire_frame(&mk_frame(
+        RpcFrameKind::Response,
+        bad_digest,
+        CORPUS_30_ROUTE_ID,
+        b"apple=3",
+    ))?;
     assert!(matches!(
         bad_server_bus.decode_client_response(CORPUS_30_ROUTE_ID, &fake_resp),
         Err(RpcSplitError::SchemaMismatch { .. })
@@ -416,22 +405,22 @@ fn bus_enforces_schema_mismatch_capability_denied_wire_decode_and_untrusted_sani
     ));
 
     // Send Response frame into server dispatcher, and Request frame into client decoder.
-    let resp_as_req = encode_wire_frame(&RpcWireFrame {
-        kind: RpcFrameKind::Response,
-        schema_digest: plan.wire_schema_digest,
-        route_id: CORPUS_30_ROUTE_ID.to_owned(),
-        payload: b"get apple".to_vec(),
-    })?;
+    let resp_as_req = encode_wire_frame(&mk_frame(
+        RpcFrameKind::Response,
+        plan.wire_schema_digest,
+        CORPUS_30_ROUTE_ID,
+        b"get apple",
+    ))?;
     assert!(matches!(
         bus.dispatch_server_frame(&resp_as_req, &mut store, &mut reg, corpus_30_server_handler),
         Err(RpcSplitError::FrameMalformed { .. })
     ));
-    let req_as_resp = encode_wire_frame(&RpcWireFrame {
-        kind: RpcFrameKind::Request,
-        schema_digest: plan.wire_schema_digest,
-        route_id: CORPUS_30_ROUTE_ID.to_owned(),
-        payload: b"apple=3".to_vec(),
-    })?;
+    let req_as_resp = encode_wire_frame(&mk_frame(
+        RpcFrameKind::Request,
+        plan.wire_schema_digest,
+        CORPUS_30_ROUTE_ID,
+        b"apple=3",
+    ))?;
     assert!(matches!(
         bus.decode_client_response(CORPUS_30_ROUTE_ID, &req_as_resp),
         Err(RpcSplitError::FrameMalformed { .. })
@@ -446,12 +435,12 @@ fn bus_enforces_schema_mismatch_capability_denied_wire_decode_and_untrusted_sani
     ));
 
     // Server-side oversized payload, unknown route, & bad grammar syntax.
-    let oversized_frame = encode_wire_frame(&RpcWireFrame {
-        kind: RpcFrameKind::Request,
-        schema_digest: plan.wire_schema_digest,
-        route_id: CORPUS_30_ROUTE_ID.to_owned(),
-        payload: huge.as_bytes().to_vec(),
-    })?;
+    let oversized_frame = encode_wire_frame(&mk_frame(
+        RpcFrameKind::Request,
+        plan.wire_schema_digest,
+        CORPUS_30_ROUTE_ID,
+        huge.as_bytes(),
+    ))?;
     assert!(matches!(
         bus.dispatch_server_frame(
             &oversized_frame,
@@ -461,22 +450,22 @@ fn bus_enforces_schema_mismatch_capability_denied_wire_decode_and_untrusted_sani
         ),
         Err(RpcSplitError::WireDecode { .. })
     ));
-    let oversized_resp = encode_wire_frame(&RpcWireFrame {
-        kind: RpcFrameKind::Response,
-        schema_digest: plan.wire_schema_digest,
-        route_id: CORPUS_30_ROUTE_ID.to_owned(),
-        payload: vec![b'x'; 5000],
-    })?;
+    let oversized_resp = encode_wire_frame(&mk_frame(
+        RpcFrameKind::Response,
+        plan.wire_schema_digest,
+        CORPUS_30_ROUTE_ID,
+        &vec![b'x'; 5000],
+    ))?;
     assert!(matches!(
         bus.decode_client_response(CORPUS_30_ROUTE_ID, &oversized_resp),
         Err(RpcSplitError::WireDecode { .. })
     ));
-    let unknown_route_frame = encode_wire_frame(&RpcWireFrame {
-        kind: RpcFrameKind::Request,
-        schema_digest: plan.wire_schema_digest,
-        route_id: "ghost.route".to_owned(),
-        payload: b"get apple".to_vec(),
-    })?;
+    let unknown_route_frame = encode_wire_frame(&mk_frame(
+        RpcFrameKind::Request,
+        plan.wire_schema_digest,
+        "ghost.route",
+        b"get apple",
+    ))?;
     assert!(matches!(
         bus.dispatch_server_frame(
             &unknown_route_frame,
@@ -486,12 +475,12 @@ fn bus_enforces_schema_mismatch_capability_denied_wire_decode_and_untrusted_sani
         ),
         Err(RpcSplitError::UnknownRoute { .. })
     ));
-    let bad_syntax_frame = encode_wire_frame(&RpcWireFrame {
-        kind: RpcFrameKind::Request,
-        schema_digest: plan.wire_schema_digest,
-        route_id: CORPUS_30_ROUTE_ID.to_owned(),
-        payload: b"sell apple 1".to_vec(),
-    })?;
+    let bad_syntax_frame = encode_wire_frame(&mk_frame(
+        RpcFrameKind::Request,
+        plan.wire_schema_digest,
+        CORPUS_30_ROUTE_ID,
+        b"sell apple 1",
+    ))?;
     assert!(matches!(
         bus.dispatch_server_frame(
             &bad_syntax_frame,
@@ -685,12 +674,12 @@ fn sanitizer_blocks_control_chars_negative_ints_and_oversized_binary_bytes() -> 
     // unknown-rule `GrammarExec` error propagation in Corpus #30 runners.
     let bad_doc: ParsedDocument = c30_plan.staged_grammar.compiled.parse_text("Word", "abc")?;
     let mut txn = PersistTxn::begin(&mut st_extra, &mut reg_extra)?;
-    let bad_req = zed_driver::rpc_split::RpcSanitizedRequest {
-        route_id: CORPUS_30_ROUTE_ID.to_owned(),
-        doc: bad_doc,
-        entry_taint: zed_driver::rpc_split::RpcTaintLabel::Untrusted,
-        sanitized_taint: zed_driver::rpc_split::RpcTaintLabel::Clean,
-    };
+    let bad_req = sanitize_inbound_frame(
+        CORPUS_30_ROUTE_ID,
+        bad_doc,
+        zed_driver::rpc_split::RpcTaintLabel::Untrusted,
+        RpcSanitizePolicy::default(),
+    )?;
     assert!(matches!(
         corpus_30_server_handler(
             &bad_req,
@@ -710,12 +699,12 @@ fn sanitizer_blocks_control_chars_negative_ints_and_oversized_binary_bytes() -> 
     )?;
     for (rule, text) in [("NoItem", "abc"), ("NoQty", "apple")] {
         let fdoc = fake_g.parse_text(rule, text)?;
-        let freq = zed_driver::rpc_split::RpcSanitizedRequest {
-            route_id: CORPUS_30_ROUTE_ID.to_owned(),
-            doc: fdoc,
-            entry_taint: zed_driver::rpc_split::RpcTaintLabel::Untrusted,
-            sanitized_taint: zed_driver::rpc_split::RpcTaintLabel::Clean,
-        };
+        let freq = sanitize_inbound_frame(
+            CORPUS_30_ROUTE_ID,
+            fdoc,
+            zed_driver::rpc_split::RpcTaintLabel::Untrusted,
+            RpcSanitizePolicy::default(),
+        )?;
         assert!(matches!(
             corpus_30_server_handler(
                 &freq,
@@ -817,12 +806,12 @@ fn sanitizer_blocks_control_chars_negative_ints_and_oversized_binary_bytes() -> 
             .staged_grammar
             .compiled
             .parse_text("Request", raw_line)?;
-        let req = zed_driver::rpc_split::RpcSanitizedRequest {
-            route_id: CORPUS_30_ROUTE_ID.to_owned(),
+        let req = sanitize_inbound_frame(
+            CORPUS_30_ROUTE_ID,
             doc,
-            entry_taint: zed_driver::rpc_split::RpcTaintLabel::Untrusted,
-            sanitized_taint: zed_driver::rpc_split::RpcTaintLabel::Clean,
-        };
+            zed_driver::rpc_split::RpcTaintLabel::Untrusted,
+            RpcSanitizePolicy::default(),
+        )?;
         assert!(matches!(
             corpus_30_server_handler(&req, &fake_g, &mut txn_miss_g, &st_extra),
             Err(RpcSplitError::GrammarExec(_))
@@ -897,6 +886,7 @@ fn round2_enforces_atomic_response_rollback_hardened_caps_bidirectional_cuts_and
     // Client response decode failure increments `rejected_frames`.
     let bad_resp_syntax = encode_wire_frame(&RpcWireFrame {
         kind: RpcFrameKind::Response,
+        nonce: 1,
         schema_digest: tight_plan.wire_schema_digest,
         route_id: "0route".to_owned(),
         payload: b"not_a_resp".to_vec(),

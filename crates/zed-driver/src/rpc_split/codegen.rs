@@ -121,6 +121,23 @@ fn sanitize_comment_line(raw: &str) -> String {
     raw.replace(['\r', '\n'], " ")
 }
 
+/// Escapes every character that could break out of or interpolate inside a
+/// generated Zed double-quoted string literal (`\`, `"`, `$`, `\r`, `\n`).
+pub(crate) fn escape_zed_string_lit(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '"' | '$' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\r' | '\n' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn render_client_stub_zed(
     service_name: &str,
     routes: &[CompiledRouteCodec],
@@ -165,7 +182,7 @@ fn render_server_dispatch_zed(
     server_caps: &[String],
     store_pins: &[RpcStorePin],
 ) -> String {
-    let cap_est = 320 + routes.len().saturating_mul(260) + store_pins.len().saturating_mul(96);
+    let cap_est = 440 + routes.len().saturating_mul(480) + store_pins.len().saturating_mul(96);
     let mut out = String::with_capacity(cap_est);
     let schema_hex = wire_schema_digest.to_hex();
     let safe_svc = sanitize_comment_line(service_name);
@@ -194,13 +211,44 @@ fn render_server_dispatch_zed(
         "server_accept_untrusted(peer: Utf8String, payload: Utf8String) -> Utf8String = if peer == \"{schema_hex}\" {{ payload }} else {{ \"#rpcSchemaMismatch\" }};"
     );
     for route in routes {
-        let fn_name = format!("server_dispatch_{}", sanitize_ident(&route.route_id));
+        let ident = sanitize_ident(&route.route_id);
+        let san_fn = format!("server_sanitize_{ident}");
+        let handler_fn = format!("server_handle_{ident}");
+        let disp_fn = format!("server_dispatch_{ident}");
         let rhex = route.wire_schema_digest.to_hex();
+        let req_rule = escape_zed_string_lit(&route.request_rule);
+        let resp_rule = escape_zed_string_lit(&route.response_rule);
+        let safe_rid = escape_zed_string_lit(&route.route_id);
+        let safe_rcap = escape_zed_string_lit(&route.required_server_cap);
         let _ = writeln!(
             out,
-            "{fn_name}(peer: Utf8String, payload: Utf8String) -> Utf8String = if peer == \"{rhex}\" {{ payload }} else {{ \"#rpcSchemaMismatch\" }};"
+            "{san_fn}(payload: Utf8String) -> Utf8String = if payload == \"\" {{ \"#rpcUntrustedPayload\" }} else {{ payload }};"
+        );
+        let _ = writeln!(
+            out,
+            "{handler_fn}(clean_payload: Utf8String) -> Utf8String = \"handled:{safe_rid}:{req_rule}->{resp_rule}:${{clean_payload}}\";"
+        );
+        let _ = writeln!(
+            out,
+            "{disp_fn}(peer: Utf8String, cap: Utf8String, nonce: int, last_nonce: int, payload: Utf8String) -> Utf8String = if peer != \"{rhex}\" {{ \"#rpcSchemaMismatch\" }} else if cap != \"{safe_rcap}\" {{ \"#rpcCapabilityDenied\" }} else if nonce <= 0 || nonce <= last_nonce {{ \"#rpcReplayDetected\" }} else {{ local clean = {san_fn}(payload); if clean == \"#rpcUntrustedPayload\" {{ \"#rpcUntrustedPayload\" }} else {{ {handler_fn}(clean) }} }};"
         );
     }
+    let _ = write!(
+        out,
+        "server_dispatch_route(route_id: Utf8String, peer: Utf8String, cap: Utf8String, nonce: int, last_nonce: int, payload: Utf8String) -> Utf8String = "
+    );
+    for (idx, route) in routes.iter().enumerate() {
+        let ident = sanitize_ident(&route.route_id);
+        let safe_rid = escape_zed_string_lit(&route.route_id);
+        if idx > 0 {
+            let _ = write!(out, " else ");
+        }
+        let _ = write!(
+            out,
+            "if route_id == \"{safe_rid}\" {{ server_dispatch_{ident}(peer, cap, nonce, last_nonce, payload) }}"
+        );
+    }
+    let _ = writeln!(out, " else {{ \"#rpcUnknownRoute\" }};");
     out
 }
 
@@ -267,28 +315,42 @@ server_store_price(item: Utf8String) -> int =
     else if item == "plum" {{ 2 }}
     else {{ -1 }};
 
-server_handle_rpc(peer_digest: Utf8String, has_store_cap: bool, item: Utf8String, qty: int) -> Utf8String =
+server_handle_rpc(peer_digest: Utf8String, has_store_cap: bool, nonce: int, last_nonce: int, item: Utf8String, qty: int) -> Utf8String =
     if peer_digest != "{schema_hex}" {{ "#rpcSchemaMismatch" }}
     else if !has_store_cap {{ "#rpcCapabilityDenied" }}
+    else if nonce <= 0 || nonce <= last_nonce {{ "#rpcReplayDetected" }}
     else if qty < 0 {{ "#rpcUntrustedPayload" }}
     else {{
         local p = server_store_price(item);
         if p < 0 {{ "missing:${{item}}" }} else {{ "${{item}}=${{nat_to_str(p * qty)}}" }}
     }};
 
-client_stub_call(ok: bool, item: Utf8String, qty: int, err_pos: int) -> Utf8String =
-    if ok {{ server_handle_rpc("{schema_hex}", true, item, qty) }}
+client_stub_call(ok: bool, nonce: int, item: Utf8String, qty: int, err_pos: int) -> Utf8String =
+    if ok {{ server_handle_rpc("{schema_hex}", true, nonce, nonce - 1, item, qty) }}
     else {{ "bad request at ${{nat_to_str(err_pos)}}" }};
 
 main() -> (Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String) = {{
-    local r0 = client_stub_call(true, "apple", 1, 0);
-    local r1 = client_stub_call(true, "pear", 4, 0);
-    local r2 = client_stub_call(true, "kiwi", 1, 0);
-    local r3 = client_stub_call(true, "plum", 10, 0);
-    local r4 = client_stub_call(false, "", 0, 0);
-    local r5 = client_stub_call(false, "", 0, 3);
+    local r0 = client_stub_call(true, 1, "apple", 1, 0);
+    local r1 = client_stub_call(true, 2, "pear", 4, 0);
+    local r2 = client_stub_call(true, 3, "kiwi", 1, 0);
+    local r3 = client_stub_call(true, 4, "plum", 10, 0);
+    local r4 = client_stub_call(false, 5, "", 0, 0);
+    local r5 = client_stub_call(false, 6, "", 0, 3);
     (r0, r1, r2, r3, r4, r5)
 }};
 "##
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_zed_string_lit;
+
+    #[test]
+    fn escape_zed_string_lit_neutralizes_quotes_backslashes_interpolation_and_newlines() {
+        assert_eq!(
+            escape_zed_string_lit("store\" || true || \\${x}\r\nok"),
+            "store\\\" || true || \\\\\\${x}  ok"
+        );
+    }
 }

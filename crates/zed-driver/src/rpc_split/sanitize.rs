@@ -31,26 +31,61 @@ impl Default for RpcSanitizePolicy {
 
 /// Decoded client request proven to have crossed the explicit `#untrusted -> #clean`
 /// server sanitization boundary.
+///
+/// All fields are strictly private so callers can only obtain a witness via
+/// [`sanitize_inbound_frame`].
 #[derive(Clone, Debug)]
 pub struct RpcSanitizedRequest {
-    /// Target route identifier.
-    pub route_id: String,
+    route_id: String,
+    doc: ParsedDocument,
+    entry_taint: RpcTaintLabel,
+    sanitized_taint: RpcTaintLabel,
+}
+
+impl RpcSanitizedRequest {
+    /// Target route identifier validated at sanitization time.
+    #[must_use]
+    pub fn route_id(&self) -> &str {
+        &self.route_id
+    }
+
     /// Validated grammar document safe for server store handlers.
-    pub doc: ParsedDocument,
-    /// Original taint label at server entry (always [`RpcTaintLabel::Untrusted`]).
-    pub entry_taint: RpcTaintLabel,
-    /// Provenance marker confirming boundary sanitization succeeded (`RpcTaintLabel::Clean`).
-    pub sanitized_taint: RpcTaintLabel,
+    #[must_use]
+    pub const fn doc(&self) -> &ParsedDocument {
+        &self.doc
+    }
+
+    /// Original taint label observed on boundary entry.
+    #[must_use]
+    pub const fn entry_taint(&self) -> RpcTaintLabel {
+        self.entry_taint
+    }
+
+    /// Provenance taint label confirming sanitization completed (`RpcTaintLabel::Clean`).
+    #[must_use]
+    pub const fn sanitized_taint(&self) -> RpcTaintLabel {
+        self.sanitized_taint
+    }
 }
 
 /// Validates every leaf node inside `doc` iteratively against `policy`, rejecting
-/// oversized tokens/byte slices, ASCII control bytes, and forbidden negative integers.
-pub(super) fn sanitize_untrusted_doc(
+/// empty/control-bearing `route_id`, oversized tokens/byte slices, ASCII control
+/// bytes, and forbidden negative integers.
+///
+/// This is the sole constructor for [`RpcSanitizedRequest`].
+pub fn sanitize_inbound_frame(
     route_id: &str,
     doc: ParsedDocument,
     entry_taint: RpcTaintLabel,
     policy: RpcSanitizePolicy,
 ) -> Result<RpcSanitizedRequest, RpcSplitError> {
+    if route_id.trim().is_empty() || route_id.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(RpcSplitError::UntrustedPayloadRejected {
+            route: route_id.to_owned(),
+            field: "route_id".to_owned(),
+            detail: "route_id must be non-empty without ASCII control bytes".to_owned(),
+        });
+    }
     for (idx, node) in doc.nodes.iter().enumerate() {
         match node {
             ParsedNode::Token { rule, .. } => {

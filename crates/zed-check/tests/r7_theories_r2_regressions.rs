@@ -705,9 +705,10 @@ fn p0_4_multi_import_renaming_all_law_kinds_and_canonical_type_hashing() -> Test
     assert!(matches!(bad_dbl, Err(ref v) if v[0].code() == E_THEORY_DUPLICATE_MEMBER));
 
     // 2. Importing commutative semigroup with `combine -> add` enables `+` operator elaboration!
-    let (a, b, rel_op, inv_op) = (
+    let (a, b, c, rel_op, inv_op) = (
         interner.intern("a"),
         interner.intern("b"),
+        interner.intern("c"),
         interner.intern("rel"),
         interner.intern("inv_op"),
     );
@@ -719,16 +720,15 @@ fn p0_4_multi_import_renaming_all_law_kinds_and_canonical_type_hashing() -> Test
         conclusion,
         span: sp,
     };
+    let v = TheoryExpr::var;
+    let bin = |f, x, y| TheoryExpr::call(f, vec![x, y]);
     let mut all_laws = vec![
         mk_law(
             "k_comm",
             TheoryLawKind::Commutative(combine),
             vec![a, b],
             Vec::new(),
-            TheoryExpr::eq(
-                TheoryExpr::call(combine, vec![TheoryExpr::var(a), TheoryExpr::var(b)]),
-                TheoryExpr::call(combine, vec![TheoryExpr::var(b), TheoryExpr::var(a)]),
-            ),
+            TheoryExpr::eq(bin(combine, v(a), v(b)), bin(combine, v(b), v(a))),
         ),
         mk_law(
             "k_inv",
@@ -738,18 +738,9 @@ fn p0_4_multi_import_renaming_all_law_kinds_and_canonical_type_hashing() -> Test
                 identity: empty,
             },
             vec![a],
-            vec![TheoryExpr::ne(
-                TheoryExpr::var(a),
-                TheoryExpr::call(empty, Vec::new()),
-            )],
+            vec![TheoryExpr::ne(v(a), TheoryExpr::call(empty, Vec::new()))],
             TheoryExpr::eq(
-                TheoryExpr::call(
-                    combine,
-                    vec![
-                        TheoryExpr::var(a),
-                        TheoryExpr::call(inv_op, vec![TheoryExpr::var(a)]),
-                    ],
-                ),
+                bin(combine, v(a), TheoryExpr::call(inv_op, vec![v(a)])),
                 TheoryExpr::call(empty, Vec::new()),
             ),
         ),
@@ -758,17 +749,14 @@ fn p0_4_multi_import_renaming_all_law_kinds_and_canonical_type_hashing() -> Test
             TheoryLawKind::Idempotent(combine),
             vec![a],
             Vec::new(),
-            TheoryExpr::eq(
-                TheoryExpr::call(combine, vec![TheoryExpr::var(a), TheoryExpr::var(a)]),
-                TheoryExpr::var(a),
-            ),
+            TheoryExpr::eq(bin(combine, v(a), v(a)), v(a)),
         ),
         mk_law(
             "k_refl",
             TheoryLawKind::Reflexive(rel_op),
             vec![a],
             Vec::new(),
-            TheoryExpr::call(rel_op, vec![TheoryExpr::var(a), TheoryExpr::var(a)]),
+            bin(rel_op, v(a), v(a)),
         ),
         mk_law(
             "k_cust",
@@ -787,32 +775,52 @@ fn p0_4_multi_import_renaming_all_law_kinds_and_canonical_type_hashing() -> Test
                 }),
                 body: Box::new(TheoryExpr::binary(
                     TheoryBinOp::And,
-                    TheoryExpr::var(b),
+                    v(b),
                     TheoryExpr::bool_lit(true),
                 )),
             },
         ),
     ];
-    for (n, k) in [
-        (
+    all_laws.extend([
+        mk_law(
             "k_dist",
             TheoryLawKind::Distributive {
                 outer: combine,
                 inner: combine,
             },
-        ),
-        ("k_anti", TheoryLawKind::Antisymmetric(rel_op)),
-        ("k_trans", TheoryLawKind::Transitive(rel_op)),
-        ("k_tot", TheoryLawKind::Total(rel_op)),
-    ] {
-        all_laws.push(mk_law(
-            n,
-            k,
-            vec![a],
+            vec![a, b, c],
             Vec::new(),
-            TheoryExpr::bool_lit(true),
-        ));
-    }
+            TheoryExpr::eq(
+                bin(combine, v(a), bin(combine, v(b), v(c))),
+                bin(combine, bin(combine, v(a), v(b)), bin(combine, v(a), v(c))),
+            ),
+        ),
+        mk_law(
+            "k_anti",
+            TheoryLawKind::Antisymmetric(rel_op),
+            vec![a, b],
+            vec![bin(rel_op, v(a), v(b)), bin(rel_op, v(b), v(a))],
+            TheoryExpr::eq(v(a), v(b)),
+        ),
+        mk_law(
+            "k_trans",
+            TheoryLawKind::Transitive(rel_op),
+            vec![a, b, c],
+            vec![bin(rel_op, v(a), v(b)), bin(rel_op, v(b), v(c))],
+            bin(rel_op, v(a), v(c)),
+        ),
+        mk_law(
+            "k_tot",
+            TheoryLawKind::Total(rel_op),
+            vec![a, b],
+            Vec::new(),
+            TheoryExpr::binary(
+                TheoryBinOp::Or,
+                bin(rel_op, v(a), v(b)),
+                bin(rel_op, v(b), v(a)),
+            ),
+        ),
+    ]);
     let all_kinds_base = reg
         .register_theory(
             TheoryDecl {

@@ -7,8 +7,9 @@
 //! 2. `check_validated_migration` over `64 -> 512` columns + explicit migration steps:
 //!    `Linear`, `<= 9.0x` work & bytes (`MustAllocate`).
 //! 3. Steady-state `ValidatedStoreSchema` lookups (`column`, `is_primary_key`,
-//!    `is_unique_column`, `unique_index`) over `2_048 -> 16_384` queries:
-//!    `Linear`, `<= 9.0x` work, **`0 -> 0` B `ExpectZero`**.
+//!    `is_unique_column`, `unique_index`) scaling schema cardinality `64 -> 512`
+//!    columns over `4_096` fixed lookups: `Sublinear` (`<= 1.5x` `O(1)` work),
+//!    **`0 -> 0` B `ExpectZero`**.
 //! 4. Negative controls proving quadratic scans (`WorkLimitExceeded`),
 //!    unexpected allocations (`UnexpectedAllocation`), and linear scans under
 //!    sublinear bounds (`SublinearLimitExceeded`) are caught.
@@ -212,26 +213,27 @@ fn r7_store_schema_pmu_scaling_and_negative_controls() -> TestRes {
         PREFERRED_RATIO,
     )?;
 
-    // 3. Steady-state ValidatedStoreSchema lookups: 2_048 -> 16_384 ops, 0 -> 0 B ExpectZero.
+    // 3. Steady-state ValidatedStoreSchema lookups scaling schema cardinality 64 -> 512 cols
+    //    with fixed 4_096 lookups: O(1) Sublinear (<= 1.5x work), 0 -> 0 B ExpectZero.
     let rep_query = check_scaling(
-        "store_schema_steady_query_zero_alloc_2048_to_16384",
-        2_048,
+        "store_schema_steady_query_o1_cardinality_64_to_512",
+        64,
         3,
-        |n| {
+        |n_cols| {
             let mut interner = Interner::new();
             let arena = TypeArena::new();
-            let (schema, col_syms, idx_syms) = build_wide_schema(128, 1, &mut interner);
+            let (schema, col_syms, idx_syms) = build_wide_schema(n_cols, 1, &mut interner);
             let validated = validate_store_schema(&schema, &arena, &interner).ok();
-            (n, validated, col_syms, idx_syms)
+            (validated, col_syms, idx_syms)
         },
-        |(n, validated, col_syms, idx_syms)| {
+        |(validated, col_syms, idx_syms)| {
             let mut hits = 0usize;
             if let Some(val) = validated.as_ref() {
                 let c_len = col_syms.len();
                 let i_len = idx_syms.len();
-                for k in 0..*n {
-                    let c = col_syms[k % c_len];
-                    let ix = idx_syms[k % i_len];
+                for k in 0..4_096usize {
+                    let c = col_syms[(k.wrapping_mul(131)) % c_len];
+                    let ix = idx_syms[(k.wrapping_mul(37)) % i_len];
                     hits = hits
                         .wrapping_add(usize::from(val.column(c).is_some()))
                         .wrapping_add(usize::from(val.is_primary_key(c)))
@@ -242,12 +244,19 @@ fn r7_store_schema_pmu_scaling_and_negative_controls() -> TestRes {
             black_box(hits)
         },
     )?;
-    assert_linear(
-        &rep_query,
-        BytesExpectation::ExpectZero,
-        PREFERRED_RATIO,
-        1.0,
-    )?;
+    eprintln!(
+        "[r7_store_schema_scaling] {} ({:?}): work={:.2}x ({}->{}) bytes={:?} ({}->{})",
+        rep_query.name,
+        rep_query.metric,
+        rep_query.work_ratio,
+        rep_query.work_small,
+        rep_query.work_large,
+        rep_query.bytes_ratio,
+        rep_query.bytes_small,
+        rep_query.bytes_large,
+    );
+    rep_query.assert_bytes(BytesExpectation::ExpectZero)?;
+    rep_query.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
 
     // 4. Negative controls: quadratic work, ExpectZero alloc, and Sublinear check.
     let neg_quad = check_scaling(

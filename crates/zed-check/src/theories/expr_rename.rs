@@ -396,7 +396,8 @@ pub(super) fn morphism_arrows_compatible(
         return false;
     }
     for (sa, da) in src_arrows.iter().zip(dst_arrows.iter()) {
-        if sa.param_types.len() != da.param_types.len()
+        if sa.param_types != da.param_types
+            || sa.ret_type != da.ret_type
             || sa.is_failure_arrow != da.is_failure_arrow
         {
             return false;

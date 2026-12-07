@@ -85,6 +85,7 @@ impl TextPrinter<'_> {
             return;
         }
         if let Some(cont) = self.pending_continue.take()
+            && !self.out.is_empty()
             && let Some(first_ch) = text.chars().next()
             && cont.contains_char(first_ch)
         {

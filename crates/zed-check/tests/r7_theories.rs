@@ -517,13 +517,30 @@ fn operator_elaboration_morphisms_and_statement_quality() -> TestRes {
             span: sp,
         }],
         erased_predicates: Vec::new(),
-        laws: vec![TheoryLaw {
-            name: interner.intern("add_assoc"),
-            kind: TheoryLawKind::Associative(add_sym),
-            binders: Vec::new(),
-            premises: Vec::new(),
-            conclusion: TheoryExpr::bool_lit(true),
-            span: sp,
+        laws: vec![{
+            let (a, b, c) = (
+                interner.intern("a"),
+                interner.intern("b"),
+                interner.intern("c"),
+            );
+            let add_call = |x, y| TheoryExpr::call(add_sym, vec![x, y]);
+            TheoryLaw {
+                name: interner.intern("add_assoc"),
+                kind: TheoryLawKind::Associative(add_sym),
+                binders: vec![a, b, c],
+                premises: Vec::new(),
+                conclusion: TheoryExpr::eq(
+                    add_call(
+                        add_call(TheoryExpr::var(a), TheoryExpr::var(b)),
+                        TheoryExpr::var(c),
+                    ),
+                    add_call(
+                        TheoryExpr::var(a),
+                        add_call(TheoryExpr::var(b), TheoryExpr::var(c)),
+                    ),
+                ),
+                span: sp,
+            }
         }],
         span: sp,
     };

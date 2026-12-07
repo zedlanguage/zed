@@ -225,6 +225,12 @@ impl PersistStore {
         self.table.live_keys()
     }
 
+    /// Returns the number of retained delete tombstones awaiting checkpoint compaction.
+    #[must_use]
+    pub fn retained_tombstones(&self) -> usize {
+        self.table.tombstone_count()
+    }
+
     /// Number of currently open transactions.
     #[must_use]
     pub const fn active_txn_count(&self) -> usize {
@@ -309,6 +315,7 @@ impl PersistStore {
             });
         }
         self.table.reclaim_history_zero_alloc();
+        self.table.compact_tombstones();
         let rows = self.table.live_rows_sorted();
         let (snap_bytes, pages) = encode_snapshot(
             &self.schema,
@@ -383,6 +390,7 @@ impl PersistStore {
             });
         }
         self.table.reclaim_history_zero_alloc();
+        self.table.compact_tombstones();
         self.backend.cleanup_stale_temps()?;
         Ok(self.stats())
     }

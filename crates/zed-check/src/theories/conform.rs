@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
-use zed_hash::{Digest, Domain, FastHashMap, Hasher};
+use zed_hash::{Digest, Domain, FastHashMap, FastHashSet, Hasher};
 use zed_intern::{Interner, SymId};
 use zed_types::{TypeArena, is_subtype};
 
@@ -164,11 +164,21 @@ fn check_model_erased_preds(
     mname: &str,
     errs: &mut Vec<TheoryError>,
 ) {
-    let pred_map: FastHashMap<SymId, (bool, zed_span::Span)> = model
-        .erased_preds
-        .iter()
-        .map(|&(n, pure, sp)| (n, (pure, sp)))
-        .collect();
+    let mut pred_map: FastHashMap<SymId, (bool, zed_span::Span)> =
+        FastHashMap::with_capacity_and_hasher(model.erased_preds.len(), Default::default());
+    for &(n, pure, sp) in &model.erased_preds {
+        if pred_map.insert(n, (pure, sp)).is_some() {
+            errs.push(TheoryError::DuplicateMember {
+                theory: tname.to_owned(),
+                member: sym_str(interner, n).to_owned(),
+                detail: format!(
+                    "duplicate `@erased` predicate `{}` in model `{mname}`",
+                    sym_str(interner, n)
+                ),
+                span: sp,
+            });
+        }
+    }
     for req in &theory.erased_predicates {
         let pname = sym_str(interner, req.name);
         match pred_map.get(&req.name) {
@@ -199,10 +209,37 @@ fn check_model_laws(
     mname: &str,
     errs: &mut Vec<TheoryError>,
 ) -> TheoryEvidenceGrade {
-    let proof_map: FastHashMap<SymId, &ModelLawProof> =
-        model.law_proofs.iter().map(|p| (p.law_name, p)).collect();
+    let mut proof_map: FastHashMap<SymId, &ModelLawProof> =
+        FastHashMap::with_capacity_and_hasher(model.law_proofs.len(), Default::default());
+    let mut failed_laws: FastHashSet<SymId> = FastHashSet::default();
+    for proof in &model.law_proofs {
+        let lname = sym_str(interner, proof.law_name);
+        if proof.is_refuted {
+            let wit = proof.counterexample.as_deref().unwrap_or("counterexample");
+            errs.push(TheoryError::UnprovedLaw {
+                model: mname.to_owned(),
+                theory: tname.to_owned(),
+                law: lname.to_owned(),
+                detail: format!("law refuted on model ({wit}); waivers cannot override refutation"),
+                span: proof.span,
+            });
+            failed_laws.insert(proof.law_name);
+        }
+        if proof_map.insert(proof.law_name, proof).is_some() {
+            errs.push(TheoryError::DuplicateMember {
+                theory: tname.to_owned(),
+                member: lname.to_owned(),
+                detail: format!("duplicate law proof `{lname}` in model `{mname}`"),
+                span: proof.span,
+            });
+            failed_laws.insert(proof.law_name);
+        }
+    }
     let mut min_grade = TheoryEvidenceGrade::Axiom;
     for law in &theory.laws {
+        if failed_laws.contains(&law.name) {
+            continue;
+        }
         let lname = sym_str(interner, law.name);
         let Some(proof) = proof_map.get(&law.name) else {
             errs.push(TheoryError::UnprovedLaw {
@@ -214,17 +251,6 @@ fn check_model_laws(
             });
             continue;
         };
-        if proof.is_refuted {
-            let wit = proof.counterexample.as_deref().unwrap_or("counterexample");
-            errs.push(TheoryError::UnprovedLaw {
-                model: mname.to_owned(),
-                theory: tname.to_owned(),
-                law: lname.to_owned(),
-                detail: format!("law refuted on model ({wit}); waivers cannot override refutation"),
-                span: proof.span,
-            });
-            continue;
-        }
         if !proof.grade.is_proof_grade() {
             errs.push(TheoryError::UnprovedLaw {
                 model: mname.to_owned(),

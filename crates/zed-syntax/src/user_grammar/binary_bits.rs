@@ -193,7 +193,7 @@ impl BitWriter {
         endian: Endianness,
         bitorder: BitOrder,
     ) -> bool {
-        let Some(raw) = encode_scalar_value(sv, scalar) else {
+        let Some(raw) = encode_scalar_value(sv, scalar, bits) else {
             return false;
         };
         self.write_bits(raw, bits, endian, bitorder);
@@ -244,7 +244,7 @@ fn decode_scalar_value(scalar: ScalarType, bits: u16, raw: u64) -> ScalarValue {
                 ScalarValue::Int(raw as i64)
             } else {
                 let sign_bit = 1u64 << (bits - 1);
-                if (raw & sign_bit) != 0 && scalar != ScalarType::Int {
+                if (raw & sign_bit) != 0 {
                     let mask = !0u64 << bits;
                     ScalarValue::Int((raw | mask) as i64)
                 } else {
@@ -257,25 +257,28 @@ fn decode_scalar_value(scalar: ScalarType, bits: u16, raw: u64) -> ScalarValue {
     }
 }
 
-fn encode_scalar_value(sv: ScalarValue, scalar: ScalarType) -> Option<u64> {
+fn encode_scalar_value(sv: ScalarValue, scalar: ScalarType, bits: u16) -> Option<u64> {
+    if bits == 0 || bits > 64 {
+        return None;
+    }
     match (scalar, sv) {
         (ScalarType::Bool, ScalarValue::Bool(b)) => Some(u64::from(b)),
         (
             ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64,
             ScalarValue::UInt(v),
-        ) => Some(v),
+        ) => encode_unsigned_bits(v, bits),
         (
             ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64,
             ScalarValue::Int(v),
-        ) => u64::try_from(v).ok(),
+        ) => encode_unsigned_bits(u64::try_from(v).ok()?, bits),
         (
             ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64 | ScalarType::Int,
             ScalarValue::Int(v),
-        ) => Some(v as u64),
+        ) => encode_signed_bits(v, bits),
         (
             ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64 | ScalarType::Int,
             ScalarValue::UInt(v),
-        ) => Some(v),
+        ) => encode_signed_bits(i64::try_from(v).ok()?, bits),
         (ScalarType::F32, ScalarValue::F32Bits(b)) => {
             Some(u64::from(canonicalize_f32_bits(f32::from_bits(b))))
         }
@@ -284,4 +287,25 @@ fn encode_scalar_value(sv: ScalarValue, scalar: ScalarType) -> Option<u64> {
         }
         _ => None,
     }
+}
+
+fn encode_unsigned_bits(v: u64, bits: u16) -> Option<u64> {
+    if bits == 64 {
+        return Some(v);
+    }
+    let max = (1u64 << bits) - 1;
+    (v <= max).then_some(v)
+}
+
+fn encode_signed_bits(v: i64, bits: u16) -> Option<u64> {
+    if bits == 64 {
+        return Some(v as u64);
+    }
+    let min = -(1i64 << (bits - 1));
+    let max = (1i64 << (bits - 1)) - 1;
+    if v < min || v > max {
+        return None;
+    }
+    let mask = (1u64 << bits) - 1;
+    Some((v as u64) & mask)
 }

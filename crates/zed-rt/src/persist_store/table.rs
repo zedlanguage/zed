@@ -62,6 +62,16 @@ impl VersionedTable {
         self.history.len()
     }
 
+    pub(crate) fn tombstone_count(&self) -> usize {
+        self.rows.len().saturating_sub(self.live_row_count)
+    }
+
+    /// Removes unreferenced delete tombstones once MVCC history has been reclaimed.
+    pub(crate) fn compact_tombstones(&mut self) {
+        self.rows
+            .retain(|_, slot| slot.current.is_some() || slot.prev_idx != NO_PREV);
+    }
+
     pub(crate) fn get_latest(&self, key: &str) -> Result<&StoreRow, PersistError> {
         self.rows
             .get(key)

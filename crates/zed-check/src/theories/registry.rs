@@ -12,6 +12,7 @@ use super::conform::{check_model_conformance_impl, topo_order_batch};
 use super::error::TheoryError;
 use super::expr_rename::{rename_law, rename_op_spec};
 use super::hash::compute_theory_interface_digest;
+use super::law_shape::law_kind_matches_ast;
 use super::model::{
     ConformanceReport, ExpandedTheory, ModelDecl, TheoryDecl, TheoryId, TheoryImport, TheoryLaw,
     TheoryLawKind, TheoryOpSpec, TheoryPredicateSpec,
@@ -334,6 +335,16 @@ impl<'a> ExpandAcc<'a> {
     }
 
     fn merge_law(&mut self, law: TheoryLaw) {
+        if !law_kind_matches_ast(&law) {
+            self.errs.push(TheoryError::MemberMismatch {
+                model: self.tname.to_owned(),
+                theory: self.tname.to_owned(),
+                member: sym_str(self.interner, law.name).to_owned(),
+                detail: format!("law AST shape does not match declared `{:?}` tag", law.kind),
+                span: law.span,
+            });
+            return;
+        }
         if let Some(&idx) = self.law_index.get(&law.name) {
             if self.laws[idx].canonical_digest(self.interner) != law.canonical_digest(self.interner)
             {

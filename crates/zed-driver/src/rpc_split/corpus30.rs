@@ -20,8 +20,8 @@ use zed_syntax::user_grammar::{CompiledUserGrammar, GrammarExecError, ParsedDocu
 use zed_types::TypeArena;
 
 use super::bus::{RpcBusStats, RpcLoopbackBus};
-use super::sanitize::RpcSanitizedRequest;
-use super::types::{RpcSplitError, RpcSplitPlan};
+use super::sanitize::{RpcSanitizePolicy, RpcSanitizedRequest, sanitize_inbound_frame};
+use super::types::{RpcSplitError, RpcSplitPlan, RpcTaintLabel};
 
 /// Canonical route identifier for Corpus `#30` (`api.Request -> server.answer -> api.Response`).
 pub const CORPUS_30_ROUTE_ID: &str = "api.answer";
@@ -145,7 +145,7 @@ pub fn corpus_30_server_handler(
     txn: &mut PersistTxn,
     store: &PersistStore,
 ) -> Result<(ParsedDocument, bool), RpcSplitError> {
-    let (item, qty, is_buy) = extract_corpus_30_request(&req.doc)?;
+    let (item, qty, is_buy) = extract_corpus_30_request(req.doc())?;
     let Ok(row) = txn.get(store, &item) else {
         let resp = grammar.parse_text("Response", &format!("missing:{item}"))?;
         return Ok((resp, false));
@@ -161,7 +161,7 @@ pub fn corpus_30_server_handler(
     let total = price
         .checked_mul(qty)
         .ok_or_else(|| RpcSplitError::WireDecode {
-            route: req.route_id.clone(),
+            route: req.route_id().to_owned(),
             detail: "price * qty overflowed i64".to_owned(),
         })?;
     let mut should_commit = false;
@@ -240,12 +240,12 @@ pub fn run_corpus_30_monolithic(
             }
             Err(other) => return Err(RpcSplitError::GrammarExec(other)),
             Ok(doc) => {
-                let req = RpcSanitizedRequest {
-                    route_id: CORPUS_30_ROUTE_ID.to_owned(),
+                let req = sanitize_inbound_frame(
+                    CORPUS_30_ROUTE_ID,
                     doc,
-                    entry_taint: super::types::RpcTaintLabel::Clean,
-                    sanitized_taint: super::types::RpcTaintLabel::Clean,
-                };
+                    RpcTaintLabel::Clean,
+                    RpcSanitizePolicy::default(),
+                )?;
                 let mut txn = PersistTxn::begin(store, registry)?;
                 let (resp_doc, should_commit) =
                     match corpus_30_server_handler(&req, grammar, &mut txn, store) {

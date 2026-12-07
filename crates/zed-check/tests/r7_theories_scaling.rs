@@ -21,7 +21,8 @@ use zed_check::theories::{
     ArrowRequirement, CarrierAxiomStatus, ChainDerivation, ChainLinkKind, ChainRelation, ChainStep,
     LawHeadIndex, ModelDecl, ModelLawProof, ModelOpImpl, TheoryDecl, TheoryEvidenceGrade,
     TheoryExpr, TheoryId, TheoryImport, TheoryLaw, TheoryLawKind, TheoryOpSpec, TheoryPath,
-    TheoryRegistry, TheoryRewriteDir, semigroup_theory, verify_chain_derivation,
+    TheoryRegistry, TheoryRewriteDir, normalize_comm_monoid_expr, semigroup_theory,
+    verify_chain_derivation,
 };
 use zed_hash::{Digest, Domain, FastHashMap, Hasher};
 use zed_intern::{Interner, SymId};
@@ -385,7 +386,29 @@ fn r7_theories_pmu_scaling_and_negative_controls() -> BenchRes {
     r_o1.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
     r_o1.assert_bytes(BytesExpectation::ExpectZero)?;
 
-    // 4. Negative controls: quadratic, ExpectZero, and Sublinear checks must all be able to fail.
+    // 4. O(N log N) bottom-up CommMonoidSort normalization over left-nested spines (512 -> 4_096).
+    let r_ac = check_scaling(
+        "theories_comm_monoid_sort_512_to_4096",
+        512,
+        3,
+        |n| {
+            let mut interner = Interner::new();
+            let op = interner.intern("add");
+            let id = interner.intern("zero");
+            let vars: Vec<SymId> = (0..n)
+                .map(|i| interner.intern(&format!("x_{i:04}")))
+                .collect();
+            let mut acc = TheoryExpr::var(vars[n - 1]);
+            for &v in vars[..n - 1].iter().rev() {
+                acc = TheoryExpr::call(op, vec![acc, TheoryExpr::var(v)]);
+            }
+            (op, id, acc)
+        },
+        |(op, id, expr)| black_box(normalize_comm_monoid_expr(black_box(expr), *op, Some(*id))),
+    )?;
+    assert_linear(&r_ac)?;
+
+    // 5. Negative controls: quadratic, ExpectZero, and Sublinear checks must all be able to fail.
     let quad_err = check_scaling(
         "theories_neg_control_quadratic",
         64,

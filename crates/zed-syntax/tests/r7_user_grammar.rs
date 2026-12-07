@@ -356,15 +356,20 @@ fn binary_wire_grammar_endian_bitorder_length_tagged_terminated_and_nan() -> Tes
         }
     "#;
     let lsb_g = CompiledUserGrammar::compile(&parse_user_grammar_spec(lsb_src)?)?;
-    // a = 0b101 (5), b = 0b10011 (19) -> LSB packed byte = (19 << 3) | 5 = 0x9D
+    // Signed two's-complement LSB packed byte: a = 0b101 (-3), b = 0b10011 (-13) -> 0x9D
     let raw = [0x9D, 0x00, 0x2A];
     let fdoc = lsb_g.parse_bytes("Flags", &raw)?;
     assert_eq!(lsb_g.validate_bytes("Flags", &raw)?, 3);
     assert_eq!(lsb_g.serialize_bytes(&fdoc)?, raw);
     let a_val = fdoc.field_by_name(fdoc.root, "a").ok_or("missing a")?;
+    let b_val = fdoc.field_by_name(fdoc.root, "b").ok_or("missing b")?;
     assert_eq!(
         fdoc.node(a_val),
-        Some(ParsedNode::Scalar(ScalarValue::Int(5)))
+        Some(ParsedNode::Scalar(ScalarValue::Int(-3)))
+    );
+    assert_eq!(
+        fdoc.node(b_val),
+        Some(ParsedNode::Scalar(ScalarValue::Int(-13)))
     );
 
     // Truncated `length(count)` fails immediately in O(1) without scanning.
@@ -728,6 +733,177 @@ fn covers_all_binary_scalars_validation_errors_and_document_inequality() -> Test
     )?;
     assert!(matches!(
         verify_user_grammar(&bad_lr),
+        Err(GrammarVerifyError::OverlappingChoice { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn disjointness_signed_bits_and_packrat_repeat_memo_regressions() -> TestRes {
+    // 1. Transitive nested token RuleRef in `token_all_chars`: `Tok = digit Sub` where `Sub = "a" "!"`
+    //    overlaps `"1a!:"` and MUST be rejected with OverlappingChoice.
+    let nested_tok = parse_user_grammar_spec(
+        r#"
+            type Sub = Utf8String matching grammar { ("a" | "b") "!" };
+            type Tok = Utf8String matching grammar { digit Sub };
+            struct A grammar { t: Tok ":" }
+            struct B grammar { "1a!:" }
+            type R = A | B;
+        "#,
+    )?;
+    assert!(matches!(
+        verify_user_grammar(&nested_tok),
+        Err(GrammarVerifyError::OverlappingChoice { .. })
+    ));
+
+    // 2. Whitespace-aware `TokenThenLit` vs `FixedLit`: `Ident ":"` overlaps `"let :"`.
+    let kw_colon = parse_user_grammar_spec(
+        r#"
+            type Ident = Utf8String matching grammar { alpha+ };
+            struct KeyVal grammar { k: Ident ":" v: Ident }
+            struct KwColon grammar { "let :" v: Ident }
+            type U = KeyVal | KwColon;
+        "#,
+    )?;
+    assert!(matches!(
+        verify_user_grammar(&kw_colon),
+        Err(GrammarVerifyError::OverlappingChoice { .. })
+    ));
+
+    // 3. Unverified `with alt(...)` on genuinely overlapping branches MUST be rejected.
+    let bogus_alt = parse_user_grammar_spec(
+        r#"
+            type W = Utf8String matching grammar { alpha+ };
+            struct A grammar { w: W }
+            struct B grammar { "get" with alt(bogus) }
+            type U = A | B;
+        "#,
+    )?;
+    assert!(matches!(
+        verify_user_grammar(&bogus_alt),
+        Err(GrammarVerifyError::OverlappingChoice { .. })
+    ));
+    for bad_alt in [
+        r#"struct S grammar { ("a" x: int) | ("a" y: int with alt(dup)) }"#,
+        r#"struct S grammar { "a" | ("ab" y: int with alt(empty_tail)) }"#,
+        r#"struct S grammar { ("k" x: int) | ("k" y: int z: int with alt(prefix_seq)) }"#,
+        r#"
+            type Tok = Utf8String matching grammar { alpha+ };
+            struct A grammar { a: Tok }
+            struct B grammar { b: Tok with alt(same_tok) }
+            type U = A | B;
+        "#,
+    ] {
+        let bad_alt_spec = parse_user_grammar_spec(bad_alt)?;
+        assert!(
+            matches!(
+                verify_user_grammar(&bad_alt_spec),
+                Err(GrammarVerifyError::OverlappingChoice { .. })
+            ),
+            "overlapping `with alt(...)` must fail closed: {bad_alt}"
+        );
+    }
+    // Disjoint `with alt(...)` cases covering reversed prefix order, equal leading literal,
+    // and non-prefix literal distinction pass cleanly.
+    for ok_alt in [
+        r#"struct RevAlt grammar { ("ab" x: int) | ("a" y: int with alt(rev_ok)) }"#,
+        r#"struct EqLead grammar { ("tag" "x" a: int) | ("tag" "y" b: int with alt(eq_lead)) }"#,
+        r#"struct DiffLit grammar { ("cat" a: int) | ("car" b: int with alt(diff_lit)) }"#,
+    ] {
+        let ok_spec = parse_user_grammar_spec(ok_alt)?;
+        verify_user_grammar(&ok_spec)?;
+    }
+
+    // 4. Nullable earlier choice arm shadows later arm -> MUST be rejected (even with `with alt`).
+    let null_arm = parse_user_grammar_spec(
+        r#"
+            type W = Utf8String matching grammar { alpha+ };
+            struct OptA grammar { a: W? }
+            struct LitB grammar { "1" }
+            type U = OptA | LitB;
+        "#,
+    )?;
+    assert!(matches!(
+        verify_user_grammar(&null_arm),
+        Err(GrammarVerifyError::OverlappingChoice { .. })
+    ));
+
+    // 5. Signed two's-complement `int with bits(5)` round-trips -1, -16, +15 cleanly
+    //    and fails closed on out-of-range values (-17, +16).
+    let bits_src = r#"
+        struct SignedBits grammar {
+            v: int with bits(5) with bitorder(#msb)
+            pad: u8 with bits(3) with bitorder(#msb)
+        }
+    "#;
+    let bits_g = CompiledUserGrammar::compile(&parse_user_grammar_spec(bits_src)?)?;
+    // v = -1 (0b11111), pad = 0b000 -> byte 0xF8
+    let d_neg1 = bits_g.parse_bytes("SignedBits", &[0xF8])?;
+    let v_id = d_neg1.field_by_name(d_neg1.root, "v").ok_or("missing v")?;
+    assert_eq!(
+        d_neg1.node(v_id),
+        Some(ParsedNode::Scalar(ScalarValue::Int(-1)))
+    );
+    assert_eq!(bits_g.serialize_bytes(&d_neg1)?, vec![0xF8]);
+    // v = -16 (0b10000), pad = 0b101 (5) -> 0x85
+    let d_min = bits_g.parse_bytes("SignedBits", &[0x85])?;
+    let vmin = d_min.field_by_name(d_min.root, "v").ok_or("missing v")?;
+    let pval = d_min
+        .field_by_name(d_min.root, "pad")
+        .ok_or("missing pad")?;
+    assert_eq!(
+        d_min.node(vmin),
+        Some(ParsedNode::Scalar(ScalarValue::Int(-16)))
+    );
+    assert_eq!(
+        d_min.node(pval),
+        Some(ParsedNode::Scalar(ScalarValue::UInt(5)))
+    );
+    assert_eq!(bits_g.serialize_bytes(&d_min)?, vec![0x85]);
+    // Out-of-range int (16 or -17 in 5-bit signed) fails closed during serialize_bytes.
+    let mut bad_doc = d_neg1.clone();
+    bad_doc.nodes[v_id.0 as usize] = ParsedNode::Scalar(ScalarValue::Int(16));
+    assert!(bits_g.serialize_bytes(&bad_doc).is_err());
+    bad_doc.nodes[v_id.0 as usize] = ParsedNode::Scalar(ScalarValue::Int(-17));
+    assert!(bits_g.serialize_bytes(&bad_doc).is_err());
+
+    // 6. Packrat memoization enabled for `ZeroOrMore`/`OneOrMore` prevents O(2^N) backtracking
+    //    on `A = "(" Exp "+"; B = "(" Exp "-"; Exp = (A* B) | "0";`.
+    let memo_src = r#"
+        struct A grammar { "(" e: Exp "+" }
+        struct B grammar { "(" e: Exp "-" }
+        struct Wrap grammar { xs: A* b: B }
+        struct Zero grammar { "0" }
+        type Exp = Wrap | Zero;
+    "#;
+    let memo_g = CompiledUserGrammar::compile(&parse_user_grammar_spec(memo_src)?)?;
+    let n = 20usize;
+    let input = format!("{}0{}", "(".repeat(n), "-".repeat(n));
+    let (doc, stats) = memo_g.parse_text_with_stats("Exp", &input)?;
+    let printed = memo_g.serialize_text(&doc)?;
+    let reparsed = memo_g.parse_text("Exp", &printed)?;
+    assert!(documents_equal(&doc, &reparsed));
+    assert!(
+        stats.cache_hits > 0,
+        "expected Packrat memo hits on ZeroOrMore recursion, got {stats:?}"
+    );
+    assert!(
+        stats.rule_evals < 1_000,
+        "expected linear O(N) rule_evals, got {}",
+        stats.rule_evals
+    );
+
+    // 7. Token separator chars (`sep ":"`) must be included in `token_all_chars` so an
+    //    overlapping literal alternative (`"1:2="`) fails closed with `OverlappingChoice`.
+    let sep_tok_src = r#"
+        type SepTok = Utf8String matching grammar { digit+ sep ":" };
+        struct A grammar { t: SepTok "=" }
+        struct B grammar { "1:2=" }
+        type R = A | B;
+    "#;
+    let sep_spec = parse_user_grammar_spec(sep_tok_src)?;
+    assert!(matches!(
+        verify_user_grammar(&sep_spec),
         Err(GrammarVerifyError::OverlappingChoice { .. })
     ));
     Ok(())

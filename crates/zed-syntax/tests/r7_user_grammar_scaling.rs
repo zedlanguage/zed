@@ -300,6 +300,43 @@ fn binary_tagged_union_ologk_zero_alloc_scaling() -> TestRes {
 }
 
 #[test]
+fn packrat_zero_or_more_backtracking_linear_scaling() -> TestRes {
+    let src = r#"
+        struct A grammar { "(" e: Exp "+" }
+        struct B grammar { "(" e: Exp "-" }
+        struct Wrap grammar { xs: A* b: B }
+        struct Zero grammar { "0" }
+        type Exp = Wrap | Zero;
+    "#;
+    let compiled = CompiledUserGrammar::compile(&parse_user_grammar_spec(src)?)?;
+    let build_input = |n: usize| -> String {
+        let mut s = String::with_capacity(2 * n + 1);
+        for _ in 0..n {
+            s.push('(');
+        }
+        s.push('0');
+        for _ in 0..n {
+            s.push('-');
+        }
+        s
+    };
+    let probe = build_input(32);
+    let (doc, stats) = compiled.parse_text_with_stats("Exp", &probe)?;
+    let printed = compiled.serialize_text(&doc)?;
+    let reparsed = compiled.parse_text("Exp", &printed)?;
+    assert!(zed_syntax::user_grammar::documents_equal(&doc, &reparsed));
+    assert!(stats.cache_hits > 0);
+    let report = check_scaling(
+        "user_grammar_packrat_repeat_memo_linear",
+        64,
+        RUNS,
+        build_input,
+        |inp| compiled.parse_text("Exp", black_box(inp.as_str())).ok(),
+    )?;
+    assert_linear_report(&report)
+}
+
+#[test]
 fn negative_controls_prove_every_scaling_and_bytes_check_can_fail() -> TestRes {
     // 1. Quadratic workload MUST fail check_scaling (> 10.5x).
     let quad = check_scaling(

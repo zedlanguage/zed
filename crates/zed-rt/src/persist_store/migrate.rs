@@ -213,8 +213,14 @@ fn transform_row(
             new_row.set(name.clone(), default_val.clone());
             continue;
         }
-        let src_col = idx.renames_by_to.get(key).copied().unwrap_or(key);
-        if let Some(existing) = old_row.get(src_col) {
+        let existing_opt = if let Some(&renamed_src) = idx.renames_by_to.get(key) {
+            old_row.get(renamed_src)
+        } else if !idx.source_consumers.contains(key) {
+            old_row.get(key)
+        } else {
+            None
+        };
+        if let Some(existing) = existing_opt {
             new_row.set(name.clone(), existing.clone());
         } else if tcol.nullable {
             new_row.set(name.clone(), StoreValue::Null);

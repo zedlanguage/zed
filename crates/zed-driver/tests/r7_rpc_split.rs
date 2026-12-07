@@ -274,6 +274,30 @@ fn corpus_30_monolithic_vs_auto_split_four_way_differential_parity() -> TestRes 
         &split_src,
         &expected_canon,
     )?;
+
+    // Also prove 4-way differential parity on generated `plan.server_dispatch.zed_source`
+    // calling `server_dispatch_route` -> `server_sanitize_*` -> `server_handle_*`.
+    let route = plan
+        .lookup_route(CORPUS_30_ROUTE_ID)
+        .ok_or("missing Corpus #30 route")?;
+    let rhex = route.wire_schema_digest.to_hex();
+    let dispatch_prog = format!(
+        "{}\nmain() -> (Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String, Utf8String) = (\n\
+         server_dispatch_route(\"api.answer\", \"{rhex}\", \"store:prices\", 1, 0, \"get apple\"),\n\
+         server_dispatch_route(\"api.answer\", \"bad\", \"store:prices\", 1, 0, \"get apple\"),\n\
+         server_dispatch_route(\"api.answer\", \"{rhex}\", \"wrong:cap\", 1, 0, \"get apple\"),\n\
+         server_dispatch_route(\"api.answer\", \"{rhex}\", \"store:prices\", 1, 1, \"get apple\"),\n\
+         server_dispatch_route(\"api.answer\", \"{rhex}\", \"store:prices\", 0, -1, \"get apple\"),\n\
+         server_dispatch_route(\"api.answer\", \"{rhex}\", \"store:prices\", 2, 1, \"\"),\n\
+         server_dispatch_route(\"no.route\", \"{rhex}\", \"store:prices\", 2, 1, \"get apple\")\n\
+         );\n",
+        plan.server_dispatch.zed_source
+    );
+    verify_four_way_and_zero_compiler_symbols(
+        "r7_rpc_split_generated_server_dispatch",
+        &dispatch_prog,
+        "tuple:(str:\"handled:api.answer:Request->Response:get apple\",str:\"#rpcSchemaMismatch\",str:\"#rpcCapabilityDenied\",str:\"#rpcReplayDetected\",str:\"#rpcReplayDetected\",str:\"#rpcUntrustedPayload\",str:\"#rpcUnknownRoute\")",
+    )?;
     Ok(())
 }
 
@@ -406,19 +430,12 @@ fn zir_module_auto_split_binary_wire_grammar_and_transactional_store_commits_rol
                        txn: &mut zed_rt::persist_store::PersistTxn,
                        st: &zed_rt::persist_store::PersistStore|
      -> Result<(zed_syntax::user_grammar::ParsedDocument, bool), _> {
-        let op = match req
-            .doc
-            .field_by_name(req.doc.root, "op")
-            .and_then(|v| req.doc.node(v))
-        {
+        let doc = req.doc();
+        let op = match doc.field_by_name(doc.root, "op").and_then(|v| doc.node(v)) {
             Some(ParsedNode::Scalar(ScalarValue::UInt(v))) => v,
             _ => 0,
         };
-        let qty = match req
-            .doc
-            .field_by_name(req.doc.root, "qty")
-            .and_then(|v| req.doc.node(v))
-        {
+        let qty = match doc.field_by_name(doc.root, "qty").and_then(|v| doc.node(v)) {
             Some(ParsedNode::Scalar(ScalarValue::Int(v))) => v,
             _ => 0,
         };

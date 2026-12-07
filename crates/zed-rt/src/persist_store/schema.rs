@@ -184,7 +184,16 @@ fn build_all_unique_indexes(
     schema: &StoreSchema,
     composites: &[UniqueIndexDef],
 ) -> Vec<UniqueIndexDef> {
-    let mut all = Vec::with_capacity(schema.unique_cols().len() + composites.len());
+    let pk = schema.primary_key_cols();
+    let pk_already_unique = pk.len() == 1 && schema.unique_cols().iter().any(|col| col == &pk[0]);
+    let add_pk = usize::from(!pk.is_empty() && !pk_already_unique);
+    let mut all = Vec::with_capacity(add_pk + schema.unique_cols().len() + composites.len());
+    if add_pk == 1 {
+        all.push(UniqueIndexDef {
+            name: "pk".to_owned(),
+            columns: pk.to_vec(),
+        });
+    }
     for col in schema.unique_cols() {
         all.push(UniqueIndexDef {
             name: format!("col:{col}"),

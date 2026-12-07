@@ -148,7 +148,7 @@ fn rpc_split_end_to_end_cut_grammar_codegen_linear_scaling() -> TestRes {
         |n| n,
         |&n| {
             let req = if n == 16 { &small } else { &large };
-            build_rpc_split_plan(black_box(req)).ok()
+            black_box(build_rpc_split_plan(black_box(req)).ok())
         },
     )?;
     assert_linear_report(&report)
@@ -171,12 +171,12 @@ fn rpc_loopback_wire_roundtrip_over_persist_store_linear_scaling() -> TestRes {
                 ("plum", 2, 10_000),
             ])
             .ok();
+            let bus = RpcLoopbackBus::new(&plan);
             let batch: Vec<&[u8]> = (0..n).map(|i| payloads[i % payloads.len()]).collect();
-            (store_pair, batch)
+            (store_pair, bus, batch)
         },
-        |(store_pair, batch)| {
+        |(store_pair, mut bus, batch)| {
             let (mut store, mut reg) = store_pair?;
-            let mut bus = RpcLoopbackBus::new(&plan);
             let mut total_bytes = 0usize;
             for &raw in &batch {
                 if let Ok((_, wire)) = bus.call_roundtrip(
@@ -189,7 +189,7 @@ fn rpc_loopback_wire_roundtrip_over_persist_store_linear_scaling() -> TestRes {
                     total_bytes = total_bytes.saturating_add(wire.len());
                 }
             }
-            Some((store, reg, black_box(total_bytes)))
+            Some((store, reg, bus, black_box(total_bytes)))
         },
     )?;
     assert_linear_report(&report)

@@ -111,6 +111,11 @@ pub(crate) fn index_runtime_plan<'a>(
                 archive_into,
             } => {
                 let fcol = lookup_col(cur_cols, column, "source")?;
+                if fcol.primary_key {
+                    return Err(reject(format!(
+                        "`DropColumn` cannot drop primary key column `{column}`"
+                    )));
+                }
                 claim_source(&mut idx.source_consumers, column.as_str())?;
                 if let Some(arch) = archive_into {
                     let acol = lookup_col(tgt_cols, arch, "target archive")?;
@@ -138,6 +143,17 @@ pub(crate) fn check_evolution_safety(
     let tgt_cols = target.schema().columns();
 
     check_no_silent_overwrites(cur_cols, idx)?;
+    for &dropped in idx.drops_by_from.keys() {
+        let has_replacement = idx.renames_by_to.contains_key(dropped)
+            || idx.converts_by_to.contains_key(dropped)
+            || idx.archive_sources.contains_key(dropped)
+            || idx.backfills_by_to.contains_key(dropped);
+        if tgt_cols.contains_key(dropped) && !has_replacement {
+            return Err(reject(format!(
+                "column `{dropped}` marked `DropColumn` cannot remain in target schema without an explicit replacement step"
+            )));
+        }
+    }
     for name in cur_cols.keys() {
         let key = name.as_str();
         if !tgt_cols.contains_key(key) && !idx.source_consumers.contains(key) {

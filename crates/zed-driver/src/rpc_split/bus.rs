@@ -12,11 +12,12 @@ use zed_rt::ResourceFinalizerRegistry;
 use zed_rt::persist_store::{PersistStore, PersistTxn};
 use zed_syntax::user_grammar::{CompiledUserGrammar, ParsedDocument};
 
-use super::frame::{RpcFrameKind, RpcWireFrame, decode_wire_frame, encode_wire_frame};
-use super::sanitize::{RpcSanitizePolicy, RpcSanitizedRequest, sanitize_untrusted_doc};
-use super::types::{
-    CompiledRouteCodec, RpcSplitError, RpcSplitPlan, RpcWireCodecMode, RpcWireSchemaDigest,
+use super::frame::{
+    MAX_RPC_WIRE_FRAME_BYTES, RpcFrameKind, RpcWireFrame, build_checked_response_frame,
+    canonicalize_wire_payload, decode_grammar_payload, encode_wire_frame, peek_wire_frame_header,
 };
+use super::sanitize::{RpcSanitizePolicy, RpcSanitizedRequest, sanitize_inbound_frame};
+use super::types::{CompiledRouteCodec, RpcSplitError, RpcSplitPlan, RpcWireSchemaDigest};
 
 /// Telemetry counters collected by [`RpcLoopbackBus`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,6 +54,9 @@ pub struct RpcLoopbackBus<'a> {
     server_digest: RpcWireSchemaDigest,
     granted_server_caps: FastHashSet<String>,
     sanitize_policy: RpcSanitizePolicy,
+    next_client_nonce: u64,
+    last_server_rx_nonce: u64,
+    last_client_rx_nonce: u64,
     stats: RpcBusStats,
 }
 
@@ -73,6 +77,9 @@ impl<'a> RpcLoopbackBus<'a> {
             server_digest: plan.wire_schema_digest,
             granted_server_caps,
             sanitize_policy: RpcSanitizePolicy::default(),
+            next_client_nonce: 1,
+            last_server_rx_nonce: 0,
+            last_client_rx_nonce: 0,
             stats: RpcBusStats::default(),
         }
     }
@@ -133,8 +140,11 @@ impl<'a> RpcLoopbackBus<'a> {
                 ),
             });
         }
+        let nonce = self.next_client_nonce;
+        self.next_client_nonce = self.next_client_nonce.saturating_add(1);
         let frame = RpcWireFrame {
             kind: RpcFrameKind::Request,
+            nonce,
             schema_digest: self.client_digest,
             route_id: route.route_id.clone(),
             payload: canonical,
@@ -176,50 +186,56 @@ impl<'a> RpcLoopbackBus<'a> {
         registry: &mut ResourceFinalizerRegistry<PersistStore>,
         handler: &mut RpcServerHandler<'_>,
     ) -> Result<Vec<u8>, RpcSplitError> {
-        let (route, sanitized) = match self.verify_and_sanitize_request(wire_bytes) {
-            Ok(pair) => pair,
+        let (route, nonce, sanitized) = match self.verify_and_sanitize_request(wire_bytes) {
+            Ok(triple) => triple,
             Err(err) => {
                 self.stats.rejected_frames = self.stats.rejected_frames.saturating_add(1);
                 return Err(err);
             }
         };
-        self.run_server_txn(route, &sanitized, store, registry, handler)
+        self.last_server_rx_nonce = nonce;
+        self.run_server_txn(route, nonce, &sanitized, store, registry, handler)
     }
 
     fn verify_and_sanitize_request(
         &self,
         wire_bytes: &[u8],
-    ) -> Result<(&'a CompiledRouteCodec, RpcSanitizedRequest), RpcSplitError> {
-        let frame = decode_wire_frame(wire_bytes)?;
-        if frame.kind != RpcFrameKind::Request {
+    ) -> Result<(&'a CompiledRouteCodec, u64, RpcSanitizedRequest), RpcSplitError> {
+        let hdr = peek_wire_frame_header(wire_bytes, MAX_RPC_WIRE_FRAME_BYTES)?;
+        if hdr.kind != RpcFrameKind::Request {
             return Err(RpcSplitError::FrameMalformed {
                 detail: "server dispatcher expected Request frame".to_owned(),
             });
         }
         if check_contract_handshake(
-            *frame.schema_digest.as_bytes(),
+            *hdr.schema_digest.as_bytes(),
             *self.server_digest.as_bytes(),
         )
         .is_err()
         {
             return Err(RpcSplitError::SchemaMismatch {
                 expected: self.server_digest,
-                actual: frame.schema_digest,
+                actual: hdr.schema_digest,
             });
         }
-        let route = self.require_route(&frame.route_id)?;
-        if frame.payload.len() > route.max_payload_bytes {
+        let route = self.require_route(hdr.route_id)?;
+        if hdr.payload_len > route.max_payload_bytes {
             return Err(RpcSplitError::WireDecode {
                 route: route.route_id.clone(),
                 detail: format!(
                     "server payload {} bytes exceeds max_payload_bytes {}",
-                    frame.payload.len(),
-                    route.max_payload_bytes
+                    hdr.payload_len, route.max_payload_bytes
                 ),
             });
         }
-        if !route.required_server_cap.is_empty()
-            && !self
+        if hdr.nonce == 0 || hdr.nonce <= self.last_server_rx_nonce {
+            return Err(RpcSplitError::ReplayDetected {
+                expected_gt: self.last_server_rx_nonce,
+                actual: hdr.nonce,
+            });
+        }
+        if route.required_server_cap.trim().is_empty()
+            || !self
                 .granted_server_caps
                 .contains(&route.required_server_cap)
         {
@@ -232,31 +248,33 @@ impl<'a> RpcLoopbackBus<'a> {
             });
         }
         let grammar = &self.plan.staged_grammar.compiled;
-        let doc = decode_grammar_payload(grammar, route, &route.request_rule, &frame.payload)?;
-        let sanitized = sanitize_untrusted_doc(
+        let payload_slice = &wire_bytes[hdr.route_end..hdr.body_end];
+        let doc = decode_grammar_payload(grammar, route, &route.request_rule, payload_slice)?;
+        let sanitized = sanitize_inbound_frame(
             &route.route_id,
             doc,
             route.taint_on_server_entry,
             self.sanitize_policy,
         )?;
-        Ok((route, sanitized))
+        Ok((route, hdr.nonce, sanitized))
     }
 
-    /// Client stub: verifies response frame integrity & `#rpcSchemaMismatch`, then
-    /// decodes response bytes via `route.response_rule`.
+    /// Client stub: verifies response frame integrity, monotonic nonce, & `#rpcSchemaMismatch`,
+    /// then decodes response bytes via `route.response_rule`.
     pub fn decode_client_response(
         &mut self,
         expected_route_id: &str,
         wire_bytes: &[u8],
     ) -> Result<(ParsedDocument, Vec<u8>), RpcSplitError> {
-        let (doc, payload) = match self.verify_client_response_frame(expected_route_id, wire_bytes)
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.stats.rejected_frames = self.stats.rejected_frames.saturating_add(1);
-                return Err(err);
-            }
-        };
+        let (nonce, doc, payload) =
+            match self.verify_client_response_frame(expected_route_id, wire_bytes) {
+                Ok(triple) => triple,
+                Err(err) => {
+                    self.stats.rejected_frames = self.stats.rejected_frames.saturating_add(1);
+                    return Err(err);
+                }
+            };
+        self.last_client_rx_nonce = nonce;
         self.stats.frames_received = self.stats.frames_received.saturating_add(1);
         self.stats.wire_bytes_received = self
             .stats
@@ -269,32 +287,39 @@ impl<'a> RpcLoopbackBus<'a> {
         &self,
         expected_route_id: &str,
         wire_bytes: &[u8],
-    ) -> Result<(ParsedDocument, Vec<u8>), RpcSplitError> {
-        let frame = decode_wire_frame(wire_bytes)?;
-        if frame.kind != RpcFrameKind::Response || frame.route_id != expected_route_id {
+    ) -> Result<(u64, ParsedDocument, Vec<u8>), RpcSplitError> {
+        let hdr = peek_wire_frame_header(wire_bytes, MAX_RPC_WIRE_FRAME_BYTES)?;
+        if hdr.kind != RpcFrameKind::Response || hdr.route_id != expected_route_id {
             return Err(RpcSplitError::FrameMalformed {
                 detail: format!(
                     "expected Response frame for route `{expected_route_id}`, got {:?} for `{}`",
-                    frame.kind, frame.route_id
+                    hdr.kind, hdr.route_id
                 ),
             });
         }
-        if frame.schema_digest != self.client_digest {
+        if hdr.schema_digest != self.client_digest {
             return Err(RpcSplitError::SchemaMismatch {
                 expected: self.client_digest,
-                actual: frame.schema_digest,
+                actual: hdr.schema_digest,
             });
         }
         let route = self.require_route(expected_route_id)?;
-        if frame.payload.len() > route.max_payload_bytes {
+        if hdr.payload_len > route.max_payload_bytes {
             return Err(RpcSplitError::WireDecode {
                 route: route.route_id.clone(),
                 detail: "response payload exceeded max_payload_bytes".to_owned(),
             });
         }
+        if hdr.nonce == 0 || hdr.nonce <= self.last_client_rx_nonce {
+            return Err(RpcSplitError::ReplayDetected {
+                expected_gt: self.last_client_rx_nonce,
+                actual: hdr.nonce,
+            });
+        }
         let grammar = &self.plan.staged_grammar.compiled;
-        let doc = decode_grammar_payload(grammar, route, &route.response_rule, &frame.payload)?;
-        Ok((doc, frame.payload))
+        let payload_slice = &wire_bytes[hdr.route_end..hdr.body_end];
+        let doc = decode_grammar_payload(grammar, route, &route.response_rule, payload_slice)?;
+        Ok((hdr.nonce, doc, payload_slice.to_vec()))
     }
 
     /// Executes a complete end-to-end client -> framed wire -> server `PersistStore` ->
@@ -342,6 +367,7 @@ impl<'a> RpcLoopbackBus<'a> {
     fn run_server_txn(
         &mut self,
         route: &CompiledRouteCodec,
+        nonce: u64,
         sanitized: &RpcSanitizedRequest,
         store: &mut PersistStore,
         registry: &mut ResourceFinalizerRegistry<PersistStore>,
@@ -357,16 +383,21 @@ impl<'a> RpcLoopbackBus<'a> {
                 return Err(err);
             }
         };
-        let resp_wire =
-            match build_checked_response_frame(grammar, route, &resp_doc, self.server_digest) {
-                Ok(wire) => wire,
-                Err(err) => {
-                    let _ = txn.rollback(store, registry);
-                    self.stats.txns_rolled_back = self.stats.txns_rolled_back.saturating_add(1);
-                    self.stats.rejected_frames = self.stats.rejected_frames.saturating_add(1);
-                    return Err(err);
-                }
-            };
+        let resp_wire = match build_checked_response_frame(
+            grammar,
+            route,
+            nonce,
+            &resp_doc,
+            self.server_digest,
+        ) {
+            Ok(wire) => wire,
+            Err(err) => {
+                let _ = txn.rollback(store, registry);
+                self.stats.txns_rolled_back = self.stats.txns_rolled_back.saturating_add(1);
+                self.stats.rejected_frames = self.stats.rejected_frames.saturating_add(1);
+                return Err(err);
+            }
+        };
         if should_commit {
             if let Err(err) = txn.commit(store, registry) {
                 self.stats.txns_rolled_back = self.stats.txns_rolled_back.saturating_add(1);
@@ -378,99 +409,5 @@ impl<'a> RpcLoopbackBus<'a> {
             self.stats.txns_rolled_back = self.stats.txns_rolled_back.saturating_add(1);
         }
         Ok(resp_wire)
-    }
-}
-
-fn build_checked_response_frame(
-    grammar: &CompiledUserGrammar,
-    route: &CompiledRouteCodec,
-    resp_doc: &ParsedDocument,
-    server_digest: RpcWireSchemaDigest,
-) -> Result<Vec<u8>, RpcSplitError> {
-    let actual_root = resp_doc.sym_str(resp_doc.root_rule);
-    if actual_root != route.response_rule {
-        return Err(RpcSplitError::WireDecode {
-            route: route.route_id.clone(),
-            detail: format!(
-                "response root rule `{actual_root}` does not match route response_rule `{}`",
-                route.response_rule
-            ),
-        });
-    }
-    let resp_payload = encode_grammar_payload(grammar, route, resp_doc)?;
-    if resp_payload.len() > route.max_payload_bytes {
-        return Err(RpcSplitError::WireDecode {
-            route: route.route_id.clone(),
-            detail: format!(
-                "server response payload {} bytes exceeds max_payload_bytes {}",
-                resp_payload.len(),
-                route.max_payload_bytes
-            ),
-        });
-    }
-    let resp_frame = RpcWireFrame {
-        kind: RpcFrameKind::Response,
-        schema_digest: server_digest,
-        route_id: route.route_id.clone(),
-        payload: resp_payload,
-    };
-    encode_wire_frame(&resp_frame)
-}
-
-fn canonicalize_wire_payload(
-    grammar: &CompiledUserGrammar,
-    route: &CompiledRouteCodec,
-    rule: &str,
-    raw: &[u8],
-) -> Result<Vec<u8>, RpcSplitError> {
-    let doc = decode_grammar_payload(grammar, route, rule, raw)?;
-    encode_grammar_payload(grammar, route, &doc)
-}
-
-fn decode_grammar_payload(
-    grammar: &CompiledUserGrammar,
-    route: &CompiledRouteCodec,
-    rule: &str,
-    raw: &[u8],
-) -> Result<ParsedDocument, RpcSplitError> {
-    match route.wire_mode {
-        RpcWireCodecMode::TextGrammar => {
-            let text = std::str::from_utf8(raw).map_err(|_| RpcSplitError::WireDecode {
-                route: route.route_id.clone(),
-                detail: "text RPC wire payload is not valid UTF-8".to_owned(),
-            })?;
-            grammar
-                .parse_text(rule, text)
-                .map_err(|e| RpcSplitError::WireDecode {
-                    route: route.route_id.clone(),
-                    detail: e.to_string(),
-                })
-        }
-        RpcWireCodecMode::BinaryGrammar => {
-            grammar
-                .parse_bytes(rule, raw)
-                .map_err(|e| RpcSplitError::WireDecode {
-                    route: route.route_id.clone(),
-                    detail: e.to_string(),
-                })
-        }
-    }
-}
-
-fn encode_grammar_payload(
-    grammar: &CompiledUserGrammar,
-    route: &CompiledRouteCodec,
-    doc: &ParsedDocument,
-) -> Result<Vec<u8>, RpcSplitError> {
-    let encoded = match route.wire_mode {
-        RpcWireCodecMode::TextGrammar => grammar.serialize_text(doc).map(String::into_bytes),
-        RpcWireCodecMode::BinaryGrammar => grammar.serialize_bytes(doc),
-    };
-    match encoded {
-        Ok(bytes) => Ok(bytes),
-        Err(err) => Err(RpcSplitError::WireDecode {
-            route: route.route_id.clone(),
-            detail: err.to_string(),
-        }),
     }
 }

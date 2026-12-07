@@ -21,7 +21,9 @@ mod expr_rename;
 mod expr_subst;
 mod expr_traits;
 mod hash;
+mod law_shape;
 pub mod model;
+pub mod norm_sort;
 pub mod ops_morph;
 pub mod quality;
 pub mod registry;
@@ -45,6 +47,7 @@ pub use self::model::{
     ModelConformanceKey, ModelDecl, ModelLawProof, ModelOpImpl, TheoryDecl, TheoryEvidenceGrade,
     TheoryId, TheoryImport, TheoryLaw, TheoryLawKind, TheoryOpSpec, TheoryPredicateSpec,
 };
+pub use self::norm_sort::{cmp_theory_expr_total, normalize_comm_monoid_expr};
 pub use self::ops_morph::{
     ElaboratedTheoryOp, TheoryMorphismSpec, TheoryParamBinding, TheorySurfaceOp, VerifiedMorphism,
     check_theory_morphism, elaborate_theory_op,

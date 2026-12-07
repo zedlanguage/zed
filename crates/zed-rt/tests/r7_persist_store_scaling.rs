@@ -8,8 +8,9 @@
 //!    `Linear`, `<= 9.0x` work & bytes (`MustAllocate`).
 //! 3. Transactional schema migration over `256 -> 2_048` rows:
 //!    `Linear`, `<= 9.0x` work & bytes (`MustAllocate`).
-//! 4. Steady-state `PersistStore::get` lookups over `2_048 -> 16_384` ops:
-//!    `Linear`, `<= 9.0x` work, **`0 -> 0` B `ExpectZero`**.
+//! 4. Steady-state `PersistStore::get` lookups scaling table cardinality `512 -> 4_096`
+//!    live rows over `4_096` fixed lookups: `Sublinear` (`<= 2.0x` `O(log N)` work),
+//!    **`0 -> 0` B `ExpectZero`**.
 //! 5. Zero-alloc Step-2 `onAbort(rollback)` over `64 -> 512` stores x `8` concurrent open txns
 //!    (`512 -> 4_096` txns): `Linear`, `<= 9.0x` work, **`0 -> 0` B `ExpectZero`**.
 //! 6. Negative controls proving quadratic work, unexpected allocations, and linear scans
@@ -228,21 +229,20 @@ fn r7_persist_store_pmu_scaling_and_negative_controls() -> TestRes {
         PREFERRED_RATIO,
     )?;
 
-    // 4. Steady-state PersistStore::get lookups: 2_048 -> 16_384 ops, 0 -> 0 B ExpectZero.
+    // 4. Steady-state PersistStore::get lookups scaling table cardinality 512 -> 4_096 live rows
+    //    with fixed 4_096 lookups: O(log N) Sublinear (<= 2.0x work), 0 -> 0 B ExpectZero.
     let rep_get = check_scaling(
-        "persist_store_steady_get_zero_alloc_2048_to_16384",
-        2_048,
+        "persist_store_steady_get_ologn_cardinality_512_to_4096",
+        512,
         3,
-        |n| {
-            let built = populate_store(256).ok();
-            (n, built)
-        },
-        |(n, built)| {
+        |n_rows| populate_store(n_rows).ok(),
+        |built| {
             let mut acc = 0usize;
             if let Some((store, keys)) = built.as_ref() {
                 let klen = keys.len();
-                for i in 0..*n {
-                    if let Ok(row) = store.get(&keys[i % klen]) {
+                for i in 0..4_096usize {
+                    let idx = i.wrapping_mul(131) % klen;
+                    if let Ok(row) = store.get(black_box(keys[idx].as_str())) {
                         acc = acc.wrapping_add(row.columns().len());
                     }
                 }
@@ -250,7 +250,19 @@ fn r7_persist_store_pmu_scaling_and_negative_controls() -> TestRes {
             black_box(acc)
         },
     )?;
-    assert_linear(&rep_get, BytesExpectation::ExpectZero, PREFERRED_RATIO, 1.0)?;
+    eprintln!(
+        "[r7_persist_store_scaling] {} ({:?}): work={:.2}x ({}->{}) bytes={:?} ({}->{})",
+        rep_get.name,
+        rep_get.metric,
+        rep_get.work_ratio,
+        rep_get.work_small,
+        rep_get.work_large,
+        rep_get.bytes_ratio,
+        rep_get.bytes_small,
+        rep_get.bytes_large,
+    );
+    rep_get.assert_bytes(BytesExpectation::ExpectZero)?;
+    rep_get.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 })?;
 
     // 5. Zero-alloc Step-2 onAbort(rollback) across 64 -> 512 stores x 8 concurrent open txns.
     let rep_abort = check_scaling_fresh(

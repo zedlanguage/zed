@@ -552,3 +552,136 @@ fn runtime_migration_blocks_overwrites_unique_bypasses_and_invalid_transforms_ev
     let _ = store.close()?;
     Ok(())
 }
+
+#[test]
+fn primary_key_uniqueness_drop_column_and_tombstone_compaction_regressions() -> TestRes {
+    // 1. Primary-key uniqueness enforced automatically even without `.unique()`.
+    let pk_schema = mk_schema(
+        1,
+        vec![
+            StoreColumn::new("id", StoreColType::Int64).primary_key(),
+            StoreColumn::new("secret", StoreColType::Utf8String { max_len: Some(64) }),
+        ],
+    )?;
+    let mut store = PersistStore::open_memory(pk_schema.clone(), PersistConfig::default())?;
+    let mut reg = ResourceFinalizerRegistry::new();
+    commit_row(
+        &mut store,
+        &mut reg,
+        "k1",
+        StoreRow::new()
+            .with_col("id", StoreValue::Int(42))
+            .with_col("secret", StoreValue::Utf8("top_secret".into())),
+    )?;
+    // Committing a distinct key with duplicate PK `id = 42` MUST fail with UniqueCollision!
+    let mut dup_tx = PersistTxn::begin(&mut store, &mut reg)?;
+    dup_tx.put(
+        "k2",
+        StoreRow::new()
+            .with_col("id", StoreValue::Int(42))
+            .with_col("secret", StoreValue::Utf8("other".into())),
+    );
+    assert!(matches!(
+        dup_tx.commit(&mut store, &mut reg),
+        Err(PersistError::UniqueCollision { .. })
+    ));
+    assert_eq!(store.len(), 1);
+
+    // Composite primary key enforces tuple uniqueness while allowing shared prefix columns.
+    let comp_pk = mk_schema(
+        1,
+        vec![
+            StoreColumn::new("tenant", StoreColType::Int64).primary_key(),
+            StoreColumn::new("id", StoreColType::Int64).primary_key(),
+        ],
+    )?;
+    let mut cstore = PersistStore::open_memory(comp_pk, PersistConfig::default())?;
+    let mut creg = ResourceFinalizerRegistry::new();
+    commit_row(
+        &mut cstore,
+        &mut creg,
+        "a",
+        StoreRow::new()
+            .with_col("tenant", StoreValue::Int(1))
+            .with_col("id", StoreValue::Int(7)),
+    )?;
+    commit_row(
+        &mut cstore,
+        &mut creg,
+        "b",
+        StoreRow::new()
+            .with_col("tenant", StoreValue::Int(2))
+            .with_col("id", StoreValue::Int(7)),
+    )?;
+    let mut cdup = PersistTxn::begin(&mut cstore, &mut creg)?;
+    cdup.put(
+        "c",
+        StoreRow::new()
+            .with_col("tenant", StoreValue::Int(1))
+            .with_col("id", StoreValue::Int(7)),
+    );
+    assert!(matches!(
+        cdup.commit(&mut cstore, &mut creg),
+        Err(PersistError::UniqueCollision { .. })
+    ));
+    let _ = cstore.close()?;
+
+    // 2. DropColumn("secret") MUST reject leaving `"secret"` in target schema without replacement,
+    //    reject dropping a primary key column, and cleanly strip `"secret"` when omitted from v2.
+    let v2_keep_secret = mk_schema(
+        2,
+        vec![
+            StoreColumn::new("id", StoreColType::Int64).primary_key(),
+            StoreColumn::new("secret", StoreColType::Utf8String { max_len: Some(64) }),
+        ],
+    )?;
+    let drop_secret = RuntimeMigrationPlan::empty().with_step(RuntimeMigrationStep::DropColumn {
+        column: "secret".into(),
+        archive_into: None,
+    });
+    assert!(matches!(
+        store.apply_migration(v2_keep_secret, &drop_secret),
+        Err(PersistError::MigrationRejected { .. })
+    ));
+    let v2_omit_secret = mk_schema(
+        2,
+        vec![StoreColumn::new("id", StoreColType::Int64).primary_key()],
+    )?;
+    let drop_pk = RuntimeMigrationPlan::empty().with_step(RuntimeMigrationStep::DropColumn {
+        column: "id".into(),
+        archive_into: None,
+    });
+    assert!(matches!(
+        store.apply_migration(v2_omit_secret.clone(), &drop_pk),
+        Err(PersistError::MigrationRejected { .. })
+    ));
+    let rep = store.apply_migration(v2_omit_secret.clone(), &drop_secret)?;
+    assert_eq!(rep.migrated_rows, 1);
+    assert_eq!(store.get("k1")?.get("secret"), None);
+    let journal = store.into_memory_journal()?;
+    let mut reopened =
+        PersistStore::reopen_memory(journal, v2_omit_secret, PersistConfig::default())?;
+    assert_eq!(reopened.get("k1")?.get("secret"), None);
+
+    // 3. Delete tombstones are compacted cleanly on checkpoint().
+    for i in 100..164i64 {
+        commit_row(
+            &mut reopened,
+            &mut reg,
+            &format!("del_{i}"),
+            StoreRow::new().with_col("id", StoreValue::Int(i)),
+        )?;
+    }
+    let mut del_tx = PersistTxn::begin(&mut reopened, &mut reg)?;
+    for i in 100..164i64 {
+        del_tx.delete(format!("del_{i}"));
+    }
+    let _ = del_tx.commit(&mut reopened, &mut reg)?;
+    assert_eq!(reopened.len(), 1);
+    assert_eq!(reopened.retained_tombstones(), 64);
+    let _ = reopened.checkpoint()?;
+    assert_eq!(reopened.len(), 1);
+    assert_eq!(reopened.retained_tombstones(), 0);
+    let _ = reopened.close()?;
+    Ok(())
+}

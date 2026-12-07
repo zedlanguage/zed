@@ -16,14 +16,15 @@ pub(super) struct ValidatedBoundary {
     pub(super) store_pins: Vec<RpcStorePin>,
 }
 
-pub(super) fn has_ascii_control(s: &str) -> bool {
-    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+pub(super) fn has_forbidden_wire_lit_chars(s: &str) -> bool {
+    s.bytes()
+        .any(|b| b < 0x20 || b == 0x7f || matches!(b, b'"' | b'\\' | b'$'))
 }
 
 pub(super) fn validate_request_basics(req: &RpcSplitRequest) -> Result<(), RpcSplitError> {
-    if req.service_name.trim().is_empty() || has_ascii_control(&req.service_name) {
+    if req.service_name.trim().is_empty() || has_forbidden_wire_lit_chars(&req.service_name) {
         return Err(RpcSplitError::InvalidSpec {
-            detail: "service_name must be non-empty and free of ASCII control characters"
+            detail: "service_name must be non-empty and free of control, quote, backslash, or `$` characters"
                 .to_owned(),
         });
     }
@@ -48,9 +49,9 @@ pub(super) fn validate_capabilities_and_stores(
     let mut server_caps_norm: FastHashSet<String> = FastHashSet::default();
     server_caps_norm.reserve(server_caps.len());
     for cap in &server_caps {
-        if cap.trim().is_empty() || has_ascii_control(cap) {
+        if cap.trim().is_empty() || has_forbidden_wire_lit_chars(cap) {
             return Err(RpcSplitError::InvalidSpec {
-                detail: "server_capabilities entry must be non-empty without control characters"
+                detail: "server_capabilities entry must be non-empty without control, quote, backslash, or `$` characters"
                     .to_owned(),
             });
         }
@@ -61,23 +62,21 @@ pub(super) fn validate_capabilities_and_stores(
     client_caps.sort();
     client_caps.dedup();
     for cap in &client_caps {
-        if cap.trim().is_empty() || has_ascii_control(cap) {
+        if cap.trim().is_empty() || has_forbidden_wire_lit_chars(cap) {
             return Err(RpcSplitError::InvalidSpec {
-                detail: "client_capabilities entry must be non-empty without control characters"
+                detail: "client_capabilities entry must be non-empty without control, quote, backslash, or `$` characters"
                     .to_owned(),
             });
         }
         let norm = cap.trim().to_ascii_lowercase();
-        if norm.starts_with("store:")
-            || norm.starts_with("secret:")
-            || norm.starts_with("#secret")
+        if !is_allowed_client_capability(&norm)
             || pinned_caps_norm.contains(&norm)
             || server_caps_norm.contains(&norm)
         {
             return Err(RpcSplitError::CapabilityDenied {
                 boundary: "client_capabilities".to_owned(),
                 detail: format!(
-                    "client partition cannot hold server, store, or secret capability `{cap}`"
+                    "client partition capability `{cap}` is not in the client capability allowlist or conflicts with server/store/secret privileges"
                 ),
             });
         }
@@ -90,6 +89,23 @@ pub(super) fn validate_capabilities_and_stores(
     })
 }
 
+fn is_allowed_client_capability(norm: &str) -> bool {
+    let Some(rest) = norm
+        .strip_prefix("port:")
+        .or_else(|| norm.strip_prefix("ui:"))
+        .or_else(|| norm.strip_prefix("client:"))
+    else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.starts_with("fs")
+        && !rest.starts_with("net")
+        && !rest.starts_with("proc")
+        && !rest.starts_with("env")
+        && !rest.starts_with("store")
+        && !rest.starts_with("secret")
+}
+
 fn validate_store_pins(
     req: &RpcSplitRequest,
     store_pins: &[RpcStorePin],
@@ -98,9 +114,9 @@ fn validate_store_pins(
     let mut seen_tables: FastHashSet<&str> = FastHashSet::default();
     for pin in store_pins {
         if pin.table_name.trim().is_empty()
-            || has_ascii_control(&pin.table_name)
+            || has_forbidden_wire_lit_chars(&pin.table_name)
             || pin.capability_name.trim().is_empty()
-            || has_ascii_control(&pin.capability_name)
+            || has_forbidden_wire_lit_chars(&pin.capability_name)
             || pin.schema_version == 0
         {
             return Err(RpcSplitError::StoreSchema {
@@ -173,13 +189,13 @@ pub(super) fn validate_single_route<'a>(
     server_cap_set: &FastHashSet<&str>,
 ) -> Result<(), RpcSplitError> {
     if r.route_id.trim().is_empty()
-        || has_ascii_control(&r.route_id)
+        || has_forbidden_wire_lit_chars(&r.route_id)
         || r.route_id.len() > usize::from(u16::MAX)
         || r.max_payload_bytes == 0
     {
         return Err(RpcSplitError::InvalidSpec {
             detail: format!(
-                "route `{}` requires valid route_id (<= u16::MAX, no control chars) and max_payload_bytes >= 1",
+                "route `{}` requires valid route_id (<= u16::MAX, no control/quote/backslash/`$`) and max_payload_bytes >= 1",
                 r.route_id
             ),
         });
@@ -228,8 +244,25 @@ pub(super) fn validate_single_route<'a>(
             ),
         });
     }
-    if !r.required_server_cap.is_empty() && !server_cap_set.contains(r.required_server_cap.as_str())
+    validate_route_server_cap(r, server_cap_set)
+}
+
+fn validate_route_server_cap(
+    r: &RpcRouteBinding,
+    server_cap_set: &FastHashSet<&str>,
+) -> Result<(), RpcSplitError> {
+    if r.required_server_cap.trim().is_empty()
+        || has_forbidden_wire_lit_chars(&r.required_server_cap)
     {
+        return Err(RpcSplitError::CapabilityDenied {
+            boundary: r.route_id.clone(),
+            detail: format!(
+                "route `{}` targeting server partition must declare a non-empty required_server_cap without control/quote/backslash/`$` characters",
+                r.route_id
+            ),
+        });
+    }
+    if !server_cap_set.contains(r.required_server_cap.as_str()) {
         return Err(RpcSplitError::CapabilityDenied {
             boundary: r.route_id.clone(),
             detail: format!(

@@ -40,7 +40,7 @@ use zed_check::taint::{
     analyze_unit_taint_with_config,
 };
 use zed_driver::{
-    CompileConfig, HeartbeatConeRunner, PackageConfig, RunConfig,
+    CompileConfig, HeartbeatConeRunner, PackageConfig, RunConfig, compile_source,
     compile_units_interleaved_parallel, format_source, load_workspace_from_file, run_zir_jit,
 };
 use zed_hash::{Digest, Domain, FastHashSet, Hasher};
@@ -96,12 +96,68 @@ fn build_corpus_taint_config() -> Result<(TaintConfig, TaintLabelId), Box<dyn Er
     Ok((TaintConfig::standard().with_lattice(lat), user_id))
 }
 
+/// Exact per-unit resolution error count and clean-compile contract across all
+/// `39` `.zed` units of the 31-program corpus (`(label, resolve_errs, compiles_cleanly)`).
+/// Units with `resolve_errs > 0` or `compiles_cleanly == false` await unimplemented
+/// stdlib/host surface types (`MainArgs`, `Stream`, `Lines`, `char32`, cross-unit
+/// single-file imports) and MUST emit structured `E_*` diagnostics rather than
+/// silently discarding `resolve_unit` results.
+const EXPECTED_CORPUS_UNIT_CONTRACTS: &[(&str, usize, bool)] = &[
+    ("01-word-count", 1, false),
+    ("02-histogram", 1, false),
+    ("03-edit-distance", 1, false),
+    ("04-running-variance", 1, false),
+    ("05-max-prefix-sum", 4, false),
+    ("06-matrix-multiply", 1, false),
+    ("07-json-parser/main", 3, false),
+    ("07-json-parser/json", 0, true),
+    ("08-utf8-percent", 4, false),
+    ("09-canonical-equal", 1, false),
+    ("10-regex-matcher/main", 16, false),
+    ("10-regex-matcher/regex", 3, false),
+    ("11-csv-split", 3, false),
+    ("12-cyk-table", 3, false),
+    ("13-union-find/main", 5, false),
+    ("13-union-find/uf", 0, false),
+    ("14-clustering", 1, false),
+    ("15-spreadsheet", 1, false),
+    ("16-game-tick", 2, false),
+    ("17-sensor-pipeline", 1, false),
+    ("18-socket-wordfreq", 2, false),
+    ("19-bank-ledger", 1, false),
+    ("20-taint", 4, false),
+    ("21-stats-module/main", 3, false),
+    ("21-stats-module/stats", 0, false),
+    ("22-top-k", 1, false),
+    ("23-join-zoo", 1, false),
+    ("24-weighted-pick", 1, false),
+    ("25-autocorrelation", 3, false),
+    ("26-heat-stencil", 1, false),
+    ("27-parent-chain", 1, false),
+    ("28-precedence-climbing", 1, false),
+    ("29-late-dedup", 2, false),
+    ("30-client-server/main", 5, false),
+    ("30-client-server/api", 0, true),
+    ("30-client-server/server", 6, false),
+    ("31-typechecker/main", 7, false),
+    ("31-typechecker/ast", 0, false),
+    ("31-typechecker/check", 0, false),
+];
+
+fn expected_unit_contract(label: &str) -> Result<(usize, bool), Box<dyn Error>> {
+    EXPECTED_CORPUS_UNIT_CONTRACTS
+        .iter()
+        .find(|&&(k, _, _)| k == label)
+        .map(|&(_, r, c)| (r, c))
+        .ok_or_else(|| format!("missing corpus unit contract entry for `{label}`").into())
+}
+
 fn check_single_unit_parse_fmt_and_semantics(
     file_id: FileId,
     label: &str,
     src: &str,
     taint_cfg: &TaintConfig,
-) -> Result<(String, usize), Box<dyn Error>> {
+) -> Result<(String, usize, usize, bool), Box<dyn Error>> {
     let mut interner = Interner::new();
     let parsed = parse_module(file_id, src, &mut interner);
     assert!(
@@ -125,9 +181,39 @@ fn check_single_unit_parse_fmt_and_semantics(
         "formatter not idempotent on `{label}`"
     );
 
-    // Resolve + effects + taint analysis on the parsed AST.
+    // Resolve + compile + effects + taint analysis on the parsed AST without swallowing errors.
     let prelude = standard_prelude_with_collections(&mut interner);
     let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+    let (exp_res_errs, exp_compile_ok) = expected_unit_contract(label)?;
+    assert_eq!(
+        resolved.errors.len(),
+        exp_res_errs,
+        "resolution error count drift on `{label}`: {:?}",
+        resolved.errors
+    );
+    let compiled = compile_source(label, src, CompileConfig::default())?;
+    let compiles_cleanly = !compiled.has_errors();
+    assert_eq!(
+        compiles_cleanly, exp_compile_ok,
+        "compile status drift on `{label}`: {:?}",
+        compiled.diagnostics
+    );
+    if exp_compile_ok {
+        assert!(
+            compiled.diagnostics.as_slice().is_empty(),
+            "expected zero diagnostics on cleanly compiling `{label}`"
+        );
+    } else {
+        let diags = compiled.diagnostics.as_slice();
+        assert!(
+            diags.iter().any(|d| d.code.as_str().starts_with("E_"))
+                && diags
+                    .iter()
+                    .all(|d| d.code.as_str().starts_with("E_") || d.code.as_str().starts_with("W_")),
+            "expected structured E_*/W_* diagnostics on deferred `{label}`, got {:?}",
+            compiled.diagnostics
+        );
+    }
     let effects = analyze_unit_effects(&parsed.arena, &parsed.top_decls, &resolved, &mut interner);
     let taint = analyze_unit_taint_with_config(
         &parsed.arena,
@@ -144,7 +230,12 @@ fn check_single_unit_parse_fmt_and_semantics(
         taint.diags
     );
 
-    Ok((fmt1.formatted, taint.total_sanitizer_calls()))
+    Ok((
+        fmt1.formatted,
+        taint.total_sanitizer_calls(),
+        resolved.errors.len(),
+        compiles_cleanly,
+    ))
 }
 
 fn compute_corpus_manifest_digest(
@@ -167,6 +258,8 @@ fn compute_corpus_manifest_digest(
     hasher.write_str("zed.corpus.all31.v1");
 
     let mut total_units = 0usize;
+    let mut clean_resolve_units = 0usize;
+    let mut clean_compile_units = 0usize;
     let mut c20_sanitizers = 0usize;
 
     for (&(exp_num, exp_slug, exp_pkg, exp_units), entry) in
@@ -209,16 +302,25 @@ fn compute_corpus_manifest_digest(
                 assert_eq!(exp_units, 1);
                 let src = fs::read_to_string(path)?;
                 let label = format!("{exp_num:02}-{exp_slug}");
-                let (canon, san_count) = check_single_unit_parse_fmt_and_semantics(
-                    FileId(u32::from(exp_num)),
-                    &label,
-                    &src,
-                    taint_cfg,
-                )?;
+                let (canon, san_count, res_errs, comp_ok) =
+                    check_single_unit_parse_fmt_and_semantics(
+                        FileId(u32::from(exp_num)),
+                        &label,
+                        &src,
+                        taint_cfg,
+                    )?;
                 if exp_num == 20 {
                     c20_sanitizers = san_count;
                 }
+                if res_errs == 0 {
+                    clean_resolve_units += 1;
+                }
+                if comp_ok {
+                    clean_compile_units += 1;
+                }
                 hasher.write_str(&canon);
+                hasher.write_u64(res_errs as u64);
+                hasher.write_u64(u64::from(comp_ok));
                 total_units += 1;
             }
             ProgramLayout::Package { main, .. } => {
@@ -240,14 +342,22 @@ fn compute_corpus_manifest_digest(
                 for (u_idx, unit) in ws.units.iter().enumerate() {
                     let label = format!("{exp_num:02}-{exp_slug}/{}", unit.dotted);
                     let fid = FileId(u32::from(exp_num) * 100 + u32::try_from(u_idx)?);
-                    let (canon, _) = check_single_unit_parse_fmt_and_semantics(
+                    let (canon, _, res_errs, comp_ok) = check_single_unit_parse_fmt_and_semantics(
                         fid,
                         &label,
                         &unit.source,
                         taint_cfg,
                     )?;
+                    if res_errs == 0 {
+                        clean_resolve_units += 1;
+                    }
+                    if comp_ok {
+                        clean_compile_units += 1;
+                    }
                     hasher.write_str(&unit.dotted);
                     hasher.write_str(&canon);
+                    hasher.write_u64(res_errs as u64);
+                    hasher.write_u64(u64::from(comp_ok));
                     total_units += 1;
                 }
             }
@@ -255,7 +365,10 @@ fn compute_corpus_manifest_digest(
     }
 
     assert_eq!(seen_numbers.len(), EXPECTED_CORPUS_COUNT);
+    assert_eq!(total_units, EXPECTED_CORPUS_UNIT_CONTRACTS.len());
     assert_eq!(total_units, 39);
+    assert_eq!(clean_resolve_units, 6);
+    assert_eq!(clean_compile_units, 2);
     Ok((hasher.finish(), total_units, c20_sanitizers))
 }
 
