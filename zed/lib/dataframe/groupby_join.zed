@@ -1,0 +1,484 @@
+// Multi-Key GroupBy Aggregations, 6-Mode Relational Merge/Join & Schema-Reconciled Concat
+// (`R9-02c/dataframe`):
+// 1. Strictly O(N log N) multi-key `groupby(k1, k2).agg(...)`: count, sum (Neumaier), mean,
+//    min, max, var, std, median, first, last, nunique
+// 2. Strictly O((N + M) log(N + M)) 3-region relational `merge`/`join`:
+//    0=INNER, 1=LEFT, 2=RIGHT, 3=OUTER, 4=SEMI, 5=ANTI (SQL/pandas NULL != NULL!)
+// 3. Vertical & horizontal `concat` with explicit schema reconciliation
+
+GJ_JOIN_INNER() -> int = 0;
+GJ_JOIN_LEFT() -> int = 1;
+GJ_JOIN_RIGHT() -> int = 2;
+GJ_JOIN_OUTER() -> int = 3;
+GJ_JOIN_SEMI() -> int = 4;
+GJ_JOIN_ANTI() -> int = 5;
+
+struct GjGroupAgg {
+    status: int,
+    n_groups: int,
+    g_k1: Vec(int),
+    g_k2: Vec(int),
+    g_count: Vec(int),
+    g_sum: Vec(f64),
+    g_mean: Vec(f64),
+    g_min: Vec(f64),
+    g_max: Vec(f64),
+    g_var: Vec(f64),
+    g_std: Vec(f64),
+    g_median: Vec(f64),
+    g_first: Vec(f64),
+    g_last: Vec(f64),
+    g_nunique: Vec(int),
+}
+
+struct GjJoinOut {
+    status: int,
+    len: int,
+    left_idx: Vec(int),
+    right_idx: Vec(int),
+}
+
+struct GjConcatPlan {
+    status: int,
+    axis: int,
+    out_rows: int,
+    out_cols: int,
+    col_names: Vec(int),
+    col_dtypes: Vec(int),
+    left_src: Vec(int),
+    right_src: Vec(int),
+}
+
+local gj_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+local gj_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
+local gj_abs_f(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local gj_int_to_f64(n: int) -> f64 {
+    local neg = n < 0;
+    local mag = if neg { 0 - n } else { n };
+    local v = loop step {
+        initial cur = mag; initial p = 1.0; initial acc = 0.0;
+        while step < 64 && cur > 0;
+        acc' = if (cur mod 2) != 0 { acc + p } else { acc };
+        p' = p * 2.0; cur' = cur div 2;
+    }.acc;
+    if neg { 0.0 - v } else { v }
+}
+
+local gj_sqrt_f64(x: f64) -> f64 {
+    if !(x > 0.0) {
+        0.0
+    } else {
+        local hi = loop step { initial m = x; initial sc = 1.0; while step < 520 && m >= 4.0; m' = m * 0.25; sc' = sc * 2.0; };
+        local lo = loop step { initial m = hi.m; initial sc = hi.sc; while step < 520 && m < 0.25; m' = m * 4.0; sc' = sc * 0.5; };
+        local m0 = lo.m;
+        local g = loop step { initial cur = 1.0; while step < 12; cur' = 0.5 * (cur + m0 / cur); }.cur;
+        g * lo.sc
+    }
+}
+
+local gj_cmp_pair(a1: int, a2: int, b1: int, b2: int) -> int =
+    if a1 < b1 { -1 } else if a1 > b1 { 1 } else if a2 < b2 { -1 } else if a2 > b2 { 1 } else { 0 };
+
+local gj_append_vec(dst: Vec(int), src: Vec(int)) -> Vec(int) =
+    loop i { initial a = dst; while i < src.len; a' = a.push(gj_gi(src, i, 0)); }.a;
+
+local gj_radix_pass8(ids: Vec(int), keys: Vec(int), min_k: int, div_step: int) -> Vec(int) {
+    if div_step <= 0 {
+        ids
+    } else {
+        local b = loop i {
+            initial b0: Vec(int) = []; initial b1: Vec(int) = []; initial b2: Vec(int) = []; initial b3: Vec(int) = [];
+            initial b4: Vec(int) = []; initial b5: Vec(int) = []; initial b6: Vec(int) = []; initial b7: Vec(int) = [];
+            while i < ids.len;
+            local id = gj_gi(ids, i, 0);
+            local d = ((gj_gi(keys, id, min_k) - min_k) div div_step) mod 8;
+            b0' = if d == 0 { b0.push(id) } else { b0 }; b1' = if d == 1 { b1.push(id) } else { b1 };
+            b2' = if d == 2 { b2.push(id) } else { b2 }; b3' = if d == 3 { b3.push(id) } else { b3 };
+            b4' = if d == 4 { b4.push(id) } else { b4 }; b5' = if d == 5 { b5.push(id) } else { b5 };
+            b6' = if d == 6 { b6.push(id) } else { b6 }; b7' = if d == 7 { b7.push(id) } else { b7 };
+        };
+        gj_append_vec(gj_append_vec(gj_append_vec(gj_append_vec(gj_append_vec(gj_append_vec(gj_append_vec(b.b0, b.b1), b.b2), b.b3), b.b4), b.b5), b.b6), b.b7)
+    }
+}
+
+local gj_radix_5(ids: Vec(int), keys: Vec(int), min_k: int) -> Vec(int) =
+    gj_radix_pass8(gj_radix_pass8(gj_radix_pass8(gj_radix_pass8(gj_radix_pass8(ids, keys, min_k, 1), keys, min_k, 8), keys, min_k, 64), keys, min_k, 512), keys, min_k, 4096);
+
+// Strictly O(N) base-8 LSD radix sort for bounded key spans (`< 32768`), with O(N log N) stable mergesort for arbitrary 64-bit keys.
+local gj_sort_valid_pairs(k1: Vec(int), k2: Vec(int), kvalid: Vec(int)) -> Vec(int) {
+    local ids = loop i {
+        initial out: Vec(int) = [];
+        while i < k1.len;
+        out' = if gj_gi(kvalid, i, 0) != 0 { out.push(i) } else { out };
+    }.out;
+    local n = ids.len;
+    if n <= 1 {
+        ids
+    } else {
+        local id0 = gj_gi(ids, 0, 0);
+        local rng = loop i {
+            initial mn1 = gj_gi(k1, id0, 0); initial mx1 = gj_gi(k1, id0, 0);
+            initial mn2 = gj_gi(k2, id0, 0); initial mx2 = gj_gi(k2, id0, 0);
+            while i < n;
+            local id = gj_gi(ids, i, 0);
+            local a = gj_gi(k1, id, 0); local b = gj_gi(k2, id, 0);
+            mn1' = if a < mn1 { a } else { mn1 }; mx1' = if a > mx1 { a } else { mx1 };
+            mn2' = if b < mn2 { b } else { mn2 }; mx2' = if b > mx2 { b } else { mx2 };
+        };
+        local bounded = rng.mn1 >= -1000000000 && rng.mx1 <= 1000000000 && rng.mx1 - rng.mn1 < 32768
+            && rng.mn2 >= -1000000000 && rng.mx2 <= 1000000000 && rng.mx2 - rng.mn2 < 32768;
+        if bounded {
+            local s2 = if rng.mx2 == rng.mn2 {
+                ids
+            } else if rng.mx2 - rng.mn2 < 8 {
+                gj_radix_pass8(ids, k2, rng.mn2, 1)
+            } else {
+                gj_radix_5(ids, k2, rng.mn2)
+            };
+            if rng.mx1 == rng.mn1 { s2 } else { gj_radix_5(s2, k1, rng.mn1) }
+        } else {
+            loop pass {
+                initial cur = ids; initial width = 1;
+                while pass < 30 && width < n;
+                local m = loop blk {
+                    initial dst: Vec(int) = []; initial lo = 0;
+                    while blk < n && lo < n;
+                    local mid = if lo + width < n { lo + width } else { n };
+                    local hi = if lo + width * 2 < n { lo + width * 2 } else { n };
+                    local run = loop step {
+                        initial out = dst; initial li = lo; initial ri = mid;
+                        while step < hi - lo;
+                        local ia = gj_gi(cur, li, 0);
+                        local ib = gj_gi(cur, ri, 0);
+                        local c = if li < mid && ri < hi { gj_cmp_pair(gj_gi(k1, ia, 0), gj_gi(k2, ia, 0), gj_gi(k1, ib, 0), gj_gi(k2, ib, 0)) } else { 0 };
+                        local tl = ri >= hi || (li < mid && c <= 0);
+                        out' = out.push(if tl { ia } else { ib });
+                        li' = if tl { li + 1 } else { li }; ri' = if tl { ri } else { ri + 1 };
+                    };
+                    dst' = run.out; lo' = lo + width * 2;
+                };
+                cur' = m.dst; width' = width * 2;
+            }.cur
+        }
+    }
+}
+
+local gj_sort_f64(xs: Vec(f64)) -> Vec(f64) {
+    local n = xs.len;
+    if n <= 1 {
+        xs
+    } else {
+        loop pass {
+            initial cur = xs; initial width = 1;
+            while pass < 30 && width < n;
+            local m = loop blk {
+                initial dst: Vec(f64) = []; initial lo = 0;
+                while blk < n && lo < n;
+                local mid = if lo + width < n { lo + width } else { n };
+                local hi = if lo + width * 2 < n { lo + width * 2 } else { n };
+                local run = loop step {
+                    initial out = dst; initial li = lo; initial ri = mid;
+                    while step < hi - lo;
+                    local tl = ri >= hi || (li < mid && gj_gf(cur, li, 0.0) <= gj_gf(cur, ri, 0.0));
+                    out' = out.push(if tl { gj_gf(cur, li, 0.0) } else { gj_gf(cur, ri, 0.0) });
+                    li' = if tl { li + 1 } else { li }; ri' = if tl { ri } else { ri + 1 };
+                };
+                dst' = run.out; lo' = lo + width * 2;
+            };
+            cur' = m.dst; width' = width * 2;
+        }.cur
+    }
+}
+
+// --- 1. Strictly O(N log N) Multi-Key `groupby(k1, k2).agg(...)` (All 11 Aggregations) ---
+
+gj_groupby_agg(k1: Vec(int), k2: Vec(int), kvalid: Vec(int), fv: Vec(f64), fvalid: Vec(int)) -> GjGroupAgg {
+    local n = k1.len;
+    local zi: Vec(int) = [];
+    local zf: Vec(f64) = [];
+    if k2.len != n || kvalid.len != n || fv.len != n || fvalid.len != n {
+        GjGroupAgg(status: -1, n_groups: 0, g_k1: zi, g_k2: zi, g_count: zi, g_sum: zf, g_mean: zf, g_min: zf, g_max: zf, g_var: zf, g_std: zf, g_median: zf, g_first: zf, g_last: zf, g_nunique: zi)
+    } else {
+        local perm = gj_sort_valid_pairs(k1, k2, kvalid);
+        local m = perm.len;
+        local agg = loop step {
+            initial pos = 0;
+            initial gk1: Vec(int) = []; initial gk2: Vec(int) = []; initial gcnt: Vec(int) = [];
+            initial gsum: Vec(f64) = []; initial gmn: Vec(f64) = []; initial gmin: Vec(f64) = [];
+            initial gmax: Vec(f64) = []; initial gvar: Vec(f64) = []; initial gstd: Vec(f64) = [];
+            initial gmed: Vec(f64) = []; initial gfst: Vec(f64) = []; initial glst: Vec(f64) = [];
+            initial gnu: Vec(int) = [];
+            while step <= m && pos < m;
+            local r0 = gj_gi(perm, pos, 0);
+            local ck1 = gj_gi(k1, r0, 0);
+            local ck2 = gj_gi(k2, r0, 0);
+            local run = loop j {
+                initial p = pos;
+                initial vals: Vec(f64) = [];
+                initial sum = 0.0; initial comp = 0.0;
+                while j < m && p < m && gj_gi(k1, gj_gi(perm, p, 0), 0) == ck1 && gj_gi(k2, gj_gi(perm, p, 0), 0) == ck2;
+                local row = gj_gi(perm, p, 0);
+                local x = gj_gf(fv, row, 0.0);
+                local ok = gj_gi(fvalid, row, 0) != 0 && !(x != x);
+                local t = if ok { sum + x } else { sum };
+                local d = if !ok { 0.0 } else if gj_abs_f(sum) >= gj_abs_f(x) { (sum - t) + x } else { (x - t) + sum };
+                vals' = if ok { vals.push(x) } else { vals };
+                sum' = t;
+                comp' = comp + d;
+                p' = p + 1;
+            };
+            local cnt = run.vals.len;
+            local s_tot = run.sum + run.comp;
+            local mn = if cnt > 0 { s_tot / gj_int_to_f64(cnt) } else { 0.0 };
+            local ss = loop k {
+                initial s2 = 0.0; initial c2 = 0.0;
+                while k < cnt;
+                local diff = gj_gf(run.vals, k, 0.0) - mn;
+                local sq = diff * diff;
+                local t = s2 + sq;
+                c2' = c2 + (if gj_abs_f(s2) >= gj_abs_f(sq) { (s2 - t) + sq } else { (sq - t) + s2 });
+                s2' = t;
+            };
+            local vr = if cnt > 1 { (ss.s2 + ss.c2) / gj_int_to_f64(cnt - 1) } else { 0.0 };
+            local sd = gj_sqrt_f64(vr);
+            local srt = gj_sort_f64(run.vals);
+            local med = if cnt == 0 {
+                0.0
+            } else if (cnt mod 2) == 1 {
+                gj_gf(srt, cnt div 2, 0.0)
+            } else {
+                0.5 * (gj_gf(srt, (cnt div 2) - 1, 0.0) + gj_gf(srt, cnt div 2, 0.0))
+            };
+            local nu = if cnt == 0 {
+                0
+            } else {
+                loop k {
+                    initial u = 1;
+                    while k < cnt;
+                    u' = if k > 0 && gj_gf(srt, k, 0.0) != gj_gf(srt, k - 1, 0.0) { u + 1 } else { u };
+                }.u
+            };
+            pos' = run.p;
+            gk1' = gk1.push(ck1); gk2' = gk2.push(ck2); gcnt' = gcnt.push(cnt);
+            gsum' = gsum.push(s_tot); gmn' = gmn.push(mn);
+            gmin' = gmin.push(if cnt > 0 { gj_gf(srt, 0, 0.0) } else { 0.0 });
+            gmax' = gmax.push(if cnt > 0 { gj_gf(srt, cnt - 1, 0.0) } else { 0.0 });
+            gvar' = gvar.push(vr); gstd' = gstd.push(sd); gmed' = gmed.push(med);
+            gfst' = gfst.push(if cnt > 0 { gj_gf(run.vals, 0, 0.0) } else { 0.0 });
+            glst' = glst.push(if cnt > 0 { gj_gf(run.vals, cnt - 1, 0.0) } else { 0.0 });
+            gnu' = gnu.push(nu);
+        };
+        GjGroupAgg(
+            status: 0, n_groups: agg.gk1.len, g_k1: agg.gk1, g_k2: agg.gk2, g_count: agg.gcnt,
+            g_sum: agg.gsum, g_mean: agg.gmn, g_min: agg.gmin, g_max: agg.gmax, g_var: agg.gvar,
+            g_std: agg.gstd, g_median: agg.gmed, g_first: agg.gfst, g_last: agg.glst, g_nunique: agg.gnu,
+        )
+    }
+}
+
+// --- 2. Strictly O((N + M) log(N + M)) 6-Mode Relational Merge/Join (3-Region Sweep) ---
+
+gj_merge(
+    lk1: Vec(int), lk2: Vec(int), lvalid: Vec(int),
+    rk1: Vec(int), rk2: Vec(int), rvalid: Vec(int),
+    mode: int,
+) -> GjJoinOut {
+    local nl = lk1.len;
+    local nr = rk1.len;
+    if mode < 0 || mode > 5 || lk2.len != nl || lvalid.len != nl || rk2.len != nr || rvalid.len != nr {
+        GjJoinOut(status: -1, len: 0, left_idx: [], right_idx: [])
+    } else {
+        local lp = gj_sort_valid_pairs(lk1, lk2, lvalid);
+        local rp = gj_sort_valid_pairs(rk1, rk2, rvalid);
+        local ml = lp.len;
+        local mr = rp.len;
+        local emit_l_only = mode == 1 || mode == 3 || mode == 5;
+        local emit_r_only = mode == 2 || mode == 3;
+        local sw = loop step {
+            initial li = 0; initial ri = 0;
+            initial ol: Vec(int) = []; initial or_: Vec(int) = [];
+            while step <= ml + mr && (li < ml || ri < mr);
+            if ri >= mr {
+                local row = gj_gi(lp, li, 0);
+                ol' = if emit_l_only { ol.push(row) } else { ol };
+                or_' = if emit_l_only { or_.push(-1) } else { or_ };
+                li' = li + 1; ri' = ri;
+            } else if li >= ml {
+                local row = gj_gi(rp, ri, 0);
+                ol' = if emit_r_only { ol.push(-1) } else { ol };
+                or_' = if emit_r_only { or_.push(row) } else { or_ };
+                li' = li; ri' = ri + 1;
+            } else {
+                local lr0 = gj_gi(lp, li, 0);
+                local rr0 = gj_gi(rp, ri, 0);
+                local la1 = gj_gi(lk1, lr0, 0); local la2 = gj_gi(lk2, lr0, 0);
+                local ra1 = gj_gi(rk1, rr0, 0); local ra2 = gj_gi(rk2, rr0, 0);
+                local c = gj_cmp_pair(la1, la2, ra1, ra2);
+                if c < 0 {
+                    ol' = if emit_l_only { ol.push(lr0) } else { ol };
+                    or_' = if emit_l_only { or_.push(-1) } else { or_ };
+                    li' = li + 1; ri' = ri;
+                } else if c > 0 {
+                    ol' = if emit_r_only { ol.push(-1) } else { ol };
+                    or_' = if emit_r_only { or_.push(rr0) } else { or_ };
+                    li' = li; ri' = ri + 1;
+                } else {
+                    local le = loop k {
+                        initial p = li;
+                        while k < ml && p < ml && gj_gi(lk1, gj_gi(lp, p, 0), 0) == la1 && gj_gi(lk2, gj_gi(lp, p, 0), 0) == la2;
+                        p' = p + 1;
+                    }.p;
+                    local re = loop k {
+                        initial p = ri;
+                        while k < mr && p < mr && gj_gi(rk1, gj_gi(rp, p, 0), 0) == ra1 && gj_gi(rk2, gj_gi(rp, p, 0), 0) == ra2;
+                        p' = p + 1;
+                    }.p;
+                    if mode == 5 {
+                        ol' = ol; or_' = or_; li' = le; ri' = re;
+                    } else if mode == 4 {
+                        local em = loop a {
+                            initial al = ol; initial ar = or_;
+                            while a < le - li;
+                            al' = al.push(gj_gi(lp, li + a, 0)); ar' = ar.push(-1);
+                        };
+                        ol' = em.al; or_' = em.ar; li' = le; ri' = re;
+                    } else {
+                        local em = loop a {
+                            initial al = ol; initial ar = or_;
+                            while a < le - li;
+                            local lrow = gj_gi(lp, li + a, 0);
+                            local inn = loop b {
+                                initial bl = al; initial br = ar;
+                                while b < re - ri;
+                                bl' = bl.push(lrow); br' = br.push(gj_gi(rp, ri + b, 0));
+                            };
+                            al' = inn.bl; ar' = inn.br;
+                        };
+                        ol' = em.al; or_' = em.ar; li' = le; ri' = re;
+                    }
+                }
+            };
+        };
+        // Append null-key unmatched rows for LEFT/OUTER/ANTI (left nulls) and RIGHT/OUTER (right nulls).
+        local wl = loop i {
+            initial al = sw.ol; initial ar = sw.or_;
+            while emit_l_only && i < nl;
+            al' = if gj_gi(lvalid, i, 0) == 0 { al.push(i) } else { al };
+            ar' = if gj_gi(lvalid, i, 0) == 0 { ar.push(-1) } else { ar };
+        };
+        local wr = loop i {
+            initial al = wl.al; initial ar = wl.ar;
+            while emit_r_only && i < nr;
+            al' = if gj_gi(rvalid, i, 0) == 0 { al.push(-1) } else { al };
+            ar' = if gj_gi(rvalid, i, 0) == 0 { ar.push(i) } else { ar };
+        };
+        GjJoinOut(status: 0, len: wr.al.len, left_idx: wr.al, right_idx: wr.ar)
+    }
+}
+
+// --- 3. Schema-Reconciled Vertical (`axis=0`) & Horizontal (`axis=1`) `concat` ---
+
+local gj_find_col(names: Vec(int), target: int) -> int =
+    loop i { initial pos = -1; while i < names.len && pos < 0; pos' = if gj_gi(names, i, -1) == target { i } else { -1 }; }.pos;
+
+local gj_has_dup_col(names: Vec(int)) -> bool =
+    loop i {
+        initial bad = false; while i < names.len && !bad;
+        local nm = gj_gi(names, i, -1);
+        bad' = loop j { initial d = false; while j < i && !d; d' = gj_gi(names, j, -1) == nm; }.d;
+    }.bad;
+
+gj_concat_schema(
+    l_names: Vec(int), l_dtypes: Vec(int), l_rows: int,
+    r_names: Vec(int), r_dtypes: Vec(int), r_rows: int,
+    axis: int, outer_mode: bool,
+) -> GjConcatPlan {
+    if l_names.len != l_dtypes.len || r_names.len != r_dtypes.len || l_rows < 0 || r_rows < 0 || (axis != 0 && axis != 1) {
+        GjConcatPlan(status: -1, axis: axis, out_rows: 0, out_cols: 0, col_names: [], col_dtypes: [], left_src: [], right_src: [])
+    } else if gj_has_dup_col(l_names) || gj_has_dup_col(r_names) {
+        GjConcatPlan(status: -2, axis: axis, out_rows: 0, out_cols: 0, col_names: [], col_dtypes: [], left_src: [], right_src: [])
+    } else if axis == 1 {
+        if l_rows != r_rows {
+            GjConcatPlan(status: -1, axis: 1, out_rows: 0, out_cols: 0, col_names: [], col_dtypes: [], left_src: [], right_src: [])
+        } else {
+            local chk = loop i {
+                initial ok = 1; initial ns = l_names; initial dts = l_dtypes;
+                initial ls = loop k { initial o: Vec(int) = []; while k < l_names.len; o' = o.push(k); }.o;
+                initial rs = loop k { initial o: Vec(int) = []; while k < l_names.len; o' = o.push(-1); }.o;
+                while i < r_names.len;
+                local rn = gj_gi(r_names, i, -1);
+                ok' = if ok == 0 || gj_find_col(ns, rn) >= 0 { 0 } else { 1 };
+                ns' = ns.push(rn); dts' = dts.push(gj_gi(r_dtypes, i, 0)); ls' = ls.push(-1); rs' = rs.push(i);
+            };
+            if chk.ok == 0 {
+                GjConcatPlan(status: -2, axis: 1, out_rows: 0, out_cols: 0, col_names: [], col_dtypes: [], left_src: [], right_src: [])
+            } else {
+                GjConcatPlan(status: 0, axis: 1, out_rows: l_rows, out_cols: chk.ns.len, col_names: chk.ns, col_dtypes: chk.dts, left_src: chk.ls, right_src: chk.rs)
+            }
+        }
+    } else {
+        local p1 = loop i {
+            initial ok = 1; initial ns: Vec(int) = []; initial dts: Vec(int) = []; initial ls: Vec(int) = []; initial rs: Vec(int) = [];
+            while i < l_names.len;
+            local ln = gj_gi(l_names, i, -1); local ldt = gj_gi(l_dtypes, i, 0); local rp = gj_find_col(r_names, ln);
+            local keep = outer_mode || rp >= 0;
+            ok' = if ok == 0 || (rp >= 0 && gj_gi(r_dtypes, rp, -1) != ldt) { 0 } else { 1 };
+            ns' = if keep { ns.push(ln) } else { ns }; dts' = if keep { dts.push(ldt) } else { dts };
+            ls' = if keep { ls.push(i) } else { ls }; rs' = if keep { rs.push(rp) } else { rs };
+        };
+        local p2 = loop i {
+            initial ns = p1.ns; initial dts = p1.dts; initial ls = p1.ls; initial rs = p1.rs;
+            while outer_mode && i < r_names.len;
+            local rn = gj_gi(r_names, i, -1); local seen = gj_find_col(l_names, rn) >= 0;
+            ns' = if seen { ns } else { ns.push(rn) }; dts' = if seen { dts } else { dts.push(gj_gi(r_dtypes, i, 0)) };
+            ls' = if seen { ls } else { ls.push(-1) }; rs' = if seen { rs } else { rs.push(i) };
+        };
+        if p1.ok == 0 {
+            GjConcatPlan(status: -3, axis: 0, out_rows: 0, out_cols: 0, col_names: [], col_dtypes: [], left_src: [], right_src: [])
+        } else {
+            GjConcatPlan(status: 0, axis: 0, out_rows: l_rows + r_rows, out_cols: p2.ns.len, col_names: p2.ns, col_dtypes: p2.dts, left_src: p2.ls, right_src: p2.rs)
+        }
+    }
+}
+
+// PMU scaling driver: O(N log N) filter + groupby.agg + inner & left merge over `n` rows.
+gj_bench_pipeline(n: int) -> int {
+    local count = if n < 16 { 16 } else { n };
+    local n_keys = count div 4;
+    local left_d = loop i {
+        initial k1: Vec(int) = []; initial k2: Vec(int) = []; initial kv: Vec(int) = [];
+        initial fv: Vec(f64) = []; initial fval: Vec(int) = [];
+        while i < count;
+        local ok = (i mod 7) != 0;
+        k1' = if ok { k1.push((i * 17) mod n_keys) } else { k1 };
+        k2' = if ok { k2.push(i mod 2) } else { k2 };
+        kv' = if ok { kv.push(1) } else { kv };
+        fv' = if ok { fv.push(gj_int_to_f64((i mod 50) + 1)) } else { fv };
+        fval' = if ok { fval.push(1) } else { fval };
+    };
+    local grp = gj_groupby_agg(left_d.k1, left_d.k2, left_d.kv, left_d.fv, left_d.fval);
+    local rdim = loop i {
+        initial rk1: Vec(int) = []; initial rk2: Vec(int) = []; initial rv: Vec(int) = [];
+        while i < n_keys;
+        rk1' = rk1.push(i); rk2' = rk2.push(0); rv' = rv.push(1);
+    };
+    local ji = gj_merge(left_d.k1, left_d.k2, left_d.kv, rdim.rk1, rdim.rk2, rdim.rv, 0);
+    local jl = gj_merge(left_d.k1, left_d.k2, left_d.kv, rdim.rk1, rdim.rk2, rdim.rv, 1);
+    grp.n_groups + ji.len + jl.len
+}
+
+gj_self_check() -> int {
+    local g = gj_groupby_agg([1, 2, 1, 1, 2], [0, 0, 0, 0, 0], [1, 1, 1, 1, 1], [10.0, 5.0, 20.0, 30.0, 15.0], [1, 1, 1, 1, 1]);
+    local ok1 = if g.status == 0 && g.n_groups == 2 && gj_gi(g.g_count, 0, 0) == 3 && gj_abs_f(gj_gf(g.g_mean, 0, 0.0) - 20.0) < 1e-9 && gj_abs_f(gj_gf(g.g_median, 0, 0.0) - 20.0) < 1e-9 { 1 } else { 0 };
+    local ji = gj_merge([1, 2, 3], [0, 0, 0], [1, 1, 0], [2, 2, 4], [0, 0, 0], [1, 1, 1], 0);
+    local jl = gj_merge([1, 2, 3], [0, 0, 0], [1, 1, 0], [2, 2, 4], [0, 0, 0], [1, 1, 1], 1);
+    local ja = gj_merge([1, 2, 3], [0, 0, 0], [1, 1, 0], [2, 2, 4], [0, 0, 0], [1, 1, 1], 5);
+    local ok2 = if ji.len == 2 && jl.len == 4 && ja.len == 2 { 1 } else { 0 };
+    local cv = gj_concat_schema([10, 20], [0, 1], 3, [20, 30], [1, 2], 4, 0, true);
+    local ch_bad = gj_concat_schema([10], [0], 3, [20], [1], 4, 1, true);
+    local ok3 = if cv.status == 0 && cv.out_rows == 7 && cv.out_cols == 3 && ch_bad.status == -1 { 1 } else { 0 };
+    (ok1 + ok2 + ok3) * 10000 + g.n_groups * 10 + ji.len
+}
+
+main() -> int = gj_self_check();

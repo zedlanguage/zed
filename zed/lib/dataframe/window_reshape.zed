@@ -1,0 +1,494 @@
+// Strictly O(N) Sliding Windows, EWM, Prefix Scans, Pivot Tables, Melt & Explode
+// (`R9-02c/dataframe`):
+// 1. O(N) `rolling(W)` sum/mean/std + O(N) monotonic-deque min/max (zero O(N * W) blowup!)
+// 2. Null-aware `ewm`, `shift`, `diff`, `pct_change`, `cumsum`, `cumprod`, `cummin`, `cummax`
+// 3. `pivot_table` (hierarchical multi-level keypath grid compatible with colspan visualizer),
+//    `melt`/`unpivot`, and `explode`
+
+struct WrRollingStats {
+    status: int,
+    len: int,
+    sum: Vec(f64),
+    mean: Vec(f64),
+    std: Vec(f64),
+    valid: Vec(int),
+}
+
+struct WrRollingMinMax {
+    status: int,
+    len: int,
+    min_v: Vec(f64),
+    max_v: Vec(f64),
+    valid: Vec(int),
+}
+
+struct WrSeriesF {
+    status: int,
+    len: int,
+    fv: Vec(f64),
+    valid: Vec(int),
+}
+
+struct WrPivotTable {
+    status: int,
+    n_rows: int,
+    n_cols: int,
+    row_keys: Vec(int),
+    col_keys: Vec(int),
+    cells: Vec(f64),
+    cell_valid: Vec(int),
+    keypath_rows: Vec(int),
+    keypath_cols: Vec(int),
+}
+
+struct WrMeltOut {
+    status: int,
+    len: int,
+    id_vals: Vec(int),
+    var_cols: Vec(int),
+    values: Vec(f64),
+}
+
+struct WrExplodeOut {
+    status: int,
+    len: int,
+    row_ids: Vec(int),
+    elem_vals: Vec(int),
+    valid: Vec(int),
+}
+
+struct WrAgg { cnt: int, sum: f64, m2: f64 }
+struct WrSwag { fc: Vec(int), fs: Vec(f64), fm: Vec(f64), fl: int, bl: int, bc: int, bs: f64, bm: f64 }
+
+local wr_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+local wr_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+local wr_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
+local wr_sf(v: Vec(f64), i: int, x: f64) -> Vec(f64) = v.set(i, x) else #outOfBounds -> v;
+local wr_fill_i(n: int, x: int) -> Vec(int) =
+    loop i { initial out: Vec(int) = []; while i < n; out' = out.push(x); }.out;
+local wr_fill_f(n: int, x: f64) -> Vec(f64) =
+    loop i { initial out: Vec(f64) = []; while i < n; out' = out.push(x); }.out;
+
+local wr_int_to_f64(n: int) -> f64 {
+    local neg = n < 0;
+    local mag = if neg { 0 - n } else { n };
+    local v = loop step {
+        initial cur = mag; initial p = 1.0; initial acc = 0.0;
+        while step < 64 && cur > 0;
+        acc' = if (cur mod 2) != 0 { acc + p } else { acc };
+        p' = p * 2.0; cur' = cur div 2;
+    }.acc;
+    if neg { 0.0 - v } else { v }
+}
+
+local wr_sqrt_f64(x: f64) -> f64 {
+    if !(x > 0.0) {
+        0.0
+    } else {
+        local hi = loop step { initial m = x; initial sc = 1.0; while step < 520 && m >= 4.0; m' = m * 0.25; sc' = sc * 2.0; };
+        local lo = loop step { initial m = hi.m; initial sc = hi.sc; while step < 520 && m < 0.25; m' = m * 4.0; sc' = sc * 0.5; };
+        local m0 = lo.m;
+        local g = loop step { initial cur = 1.0; while step < 12; cur' = 0.5 * (cur + m0 / cur); }.cur;
+        g * lo.sc
+    }
+}
+
+// --- 1. Strictly O(N) Two-Stack SWAG Chan-Parallel `rolling(W)` Sum / Mean / Std & Circular Deque Min / Max ---
+
+local wr_chan_merge(a: WrAgg, b: WrAgg) -> WrAgg =
+    if a.cnt == 0 {
+        b
+    } else if b.cnt == 0 {
+        a
+    } else {
+        local ca = wr_int_to_f64(a.cnt);
+        local cb = wr_int_to_f64(b.cnt);
+        local d = (b.sum / cb) - (a.sum / ca);
+        WrAgg(cnt: a.cnt + b.cnt, sum: a.sum + b.sum, m2: a.m2 + b.m2 + d * d * (ca * cb) / (ca + cb))
+    };
+
+local wr_agg_add(a: WrAgg, x: f64, ok: bool) -> WrAgg =
+    if ok { wr_chan_merge(a, WrAgg(cnt: 1, sum: x, m2: 0.0)) } else { a };
+
+// Exact strictly-O(N) two-stack SWAG using Chan's parallel `(cnt, sum, m2)` merge:
+// zero floating-point subtraction of leaving elements and bounded O(W) stack space!
+wr_rolling_sum_mean_std(fv: Vec(f64), valid: Vec(int), w: int) -> WrRollingStats {
+    local n = fv.len;
+    if w <= 0 || valid.len != n {
+        WrRollingStats(status: -1, len: 0, sum: [], mean: [], std: [], valid: [])
+    } else {
+        local lp = loop i {
+            initial fc = wr_fill_i(w, 0); initial fs = wr_fill_f(w, 0.0); initial fm = wr_fill_f(w, 0.0);
+            initial fl = 0; initial bv = wr_fill_f(w, 0.0); initial bo = wr_fill_i(w, 0);
+            initial bl = 0; initial bc = 0; initial bs = 0.0; initial bm = 0.0;
+            initial os: Vec(f64) = []; initial om: Vec(f64) = []; initial osd: Vec(f64) = []; initial ov: Vec(int) = [];
+            while i < n;
+            local st = if i < w {
+                WrSwag(fc: fc, fs: fs, fm: fm, fl: fl, bl: bl, bc: bc, bs: bs, bm: bm)
+            } else if fl > 0 {
+                WrSwag(fc: fc, fs: fs, fm: fm, fl: fl - 1, bl: bl, bc: bc, bs: bs, bm: bm)
+            } else {
+                // Pour `back[bl-1 ..= 1]` into `front`, discarding leaving oldest element `back[0]`.
+                local keep = if bl > 1 { bl - 1 } else { 0 };
+                local pr = loop k {
+                    initial pfc = fc; initial pfs = fs; initial pfm = fm;
+                    initial ac = 0; initial asum = 0.0; initial am2 = 0.0;
+                    while k < keep;
+                    local src = (bl - 1) - k;
+                    local nxt = wr_agg_add(WrAgg(cnt: ac, sum: asum, m2: am2), wr_gf(bv, src, 0.0), wr_gi(bo, src, 0) != 0);
+                    pfc' = wr_si(pfc, k, nxt.cnt); pfs' = wr_sf(pfs, k, nxt.sum); pfm' = wr_sf(pfm, k, nxt.m2);
+                    ac' = nxt.cnt; asum' = nxt.sum; am2' = nxt.m2;
+                };
+                WrSwag(fc: pr.pfc, fs: pr.pfs, fm: pr.pfm, fl: keep, bl: 0, bc: 0, bs: 0.0, bm: 0.0)
+            };
+            local x_in = wr_gf(fv, i, 0.0);
+            local ok_in = wr_gi(valid, i, 0) != 0 && !(x_in != x_in);
+            local nb = wr_agg_add(WrAgg(cnt: st.bc, sum: st.bs, m2: st.bm), x_in, ok_in);
+            local f_top = if st.fl > 0 {
+                WrAgg(cnt: wr_gi(st.fc, st.fl - 1, 0), sum: wr_gf(st.fs, st.fl - 1, 0.0), m2: wr_gf(st.fm, st.fl - 1, 0.0))
+            } else {
+                WrAgg(cnt: 0, sum: 0.0, m2: 0.0)
+            };
+            local tot = wr_chan_merge(f_top, nb);
+            local has_full = i + 1 >= w && tot.cnt > 0;
+            local full_mean = if has_full { tot.sum / wr_int_to_f64(tot.cnt) } else { 0.0 };
+            local raw_var = if has_full && tot.cnt > 1 { tot.m2 / wr_int_to_f64(tot.cnt - 1) } else { 0.0 };
+            fc' = st.fc; fs' = st.fs; fm' = st.fm; fl' = st.fl;
+            bv' = wr_sf(bv, st.bl, x_in); bo' = wr_si(bo, st.bl, if ok_in { 1 } else { 0 }); bl' = st.bl + 1;
+            bc' = nb.cnt; bs' = nb.sum; bm' = nb.m2;
+            os' = os.push(if has_full { tot.sum } else { 0.0 });
+            om' = om.push(full_mean);
+            osd' = osd.push(if raw_var > 0.0 { wr_sqrt_f64(raw_var) } else { 0.0 });
+            ov' = ov.push(if has_full { 1 } else { 0 });
+        };
+        WrRollingStats(status: 0, len: n, sum: lp.os, mean: lp.om, std: lp.osd, valid: lp.ov)
+    }
+}
+
+// Strictly O(N) circular monotonic-deque sliding `rolling(W)` min and max (O(W) deque space, amortized O(1) per row!).
+wr_rolling_minmax_deque(fv: Vec(f64), valid: Vec(int), w: int) -> WrRollingMinMax {
+    local n = fv.len;
+    if w <= 0 || valid.len != n {
+        WrRollingMinMax(status: -1, len: 0, min_v: [], max_v: [], valid: [])
+    } else {
+        local cap = w + 1;
+        local lp = loop i {
+            initial dq_min = wr_fill_i(cap, 0); initial h_min = 0; initial t_min = 0;
+            initial dq_max = wr_fill_i(cap, 0); initial h_max = 0; initial t_max = 0;
+            initial omin: Vec(f64) = []; initial omax: Vec(f64) = []; initial ov: Vec(int) = [];
+            while i < n;
+            local exp_cut = i - w;
+            // Pop expired front indices in O(1) amortized over fixed O(W) circular deque.
+            local hm1 = loop step {
+                initial h = h_min;
+                while step <= t_min - h_min && h < t_min && wr_gi(dq_min, h mod cap, -1) <= exp_cut;
+                h' = h + 1;
+            }.h;
+            local hx1 = loop step {
+                initial h = h_max;
+                while step <= t_max - h_max && h < t_max && wr_gi(dq_max, h mod cap, -1) <= exp_cut;
+                h' = h + 1;
+            }.h;
+            local x = wr_gf(fv, i, 0.0);
+            local ok = wr_gi(valid, i, 0) != 0 && !(x != x);
+            local tm1 = if ok {
+                loop step {
+                    initial t = t_min;
+                    while step <= t_min - hm1 && t > hm1 && wr_gf(fv, wr_gi(dq_min, (t - 1) mod cap, 0), 0.0) >= x;
+                    t' = t - 1;
+                }.t
+            } else {
+                t_min
+            };
+            local tx1 = if ok {
+                loop step {
+                    initial t = t_max;
+                    while step <= t_max - hx1 && t > hx1 && wr_gf(fv, wr_gi(dq_max, (t - 1) mod cap, 0), 0.0) <= x;
+                    t' = t - 1;
+                }.t
+            } else {
+                t_max
+            };
+            local dm_next = if ok { wr_si(dq_min, tm1 mod cap, i) } else { dq_min };
+            local dx_next = if ok { wr_si(dq_max, tx1 mod cap, i) } else { dq_max };
+            local tm2 = if ok { tm1 + 1 } else { tm1 };
+            local tx2 = if ok { tx1 + 1 } else { tx1 };
+            local has_full = i + 1 >= w && hm1 < tm2;
+            dq_min' = dm_next; h_min' = hm1; t_min' = tm2;
+            dq_max' = dx_next; h_max' = hx1; t_max' = tx2;
+            omin' = omin.push(if has_full { wr_gf(fv, wr_gi(dm_next, hm1 mod cap, 0), 0.0) } else { 0.0 });
+            omax' = omax.push(if has_full { wr_gf(fv, wr_gi(dx_next, hx1 mod cap, 0), 0.0) } else { 0.0 });
+            ov' = ov.push(if has_full { 1 } else { 0 });
+        };
+        WrRollingMinMax(status: 0, len: n, min_v: lp.omin, max_v: lp.omax, valid: lp.ov)
+    }
+}
+
+// --- 2. EWM, Shift, Diff, Pct-Change & Prefix Scans (All Strictly O(N)) ---
+
+wr_ewm_mean(fv: Vec(f64), valid: Vec(int), alpha: f64) -> WrSeriesF {
+    local n = fv.len;
+    if valid.len != n || !(alpha > 0.0 && alpha <= 1.0) {
+        WrSeriesF(status: -1, len: 0, fv: [], valid: [])
+    } else {
+        local lp = loop i {
+            initial has = false; initial cur = 0.0;
+            initial out: Vec(f64) = []; initial ov: Vec(int) = [];
+            while i < n;
+            local x = wr_gf(fv, i, 0.0);
+            local ok = wr_gi(valid, i, 0) != 0 && !(x != x);
+            local nxt = if !ok { cur } else if !has { x } else { alpha * x + (1.0 - alpha) * cur };
+            local nhas = has || ok;
+            has' = nhas; cur' = nxt;
+            out' = out.push(if nhas { nxt } else { 0.0 });
+            ov' = ov.push(if nhas { 1 } else { 0 });
+        };
+        WrSeriesF(status: 0, len: n, fv: lp.out, valid: lp.ov)
+    }
+}
+
+wr_shift(fv: Vec(f64), valid: Vec(int), periods: int) -> WrSeriesF {
+    local n = fv.len;
+    if valid.len != n { WrSeriesF(status: -1, len: 0, fv: [], valid: []) } else {
+        local lp = loop i {
+            initial out: Vec(f64) = []; initial ov: Vec(int) = []; while i < n;
+            local src = i - periods; local xv = if src >= 0 && src < n { wr_gf(fv, src, 0.0) } else { 0.0 };
+            local in_b = src >= 0 && src < n && wr_gi(valid, src, 0) != 0 && !(xv != xv);
+            out' = out.push(if in_b { xv } else { 0.0 }); ov' = ov.push(if in_b { 1 } else { 0 });
+        };
+        WrSeriesF(status: 0, len: n, fv: lp.out, valid: lp.ov)
+    }
+}
+
+wr_diff(fv: Vec(f64), valid: Vec(int), periods: int) -> WrSeriesF {
+    local n = fv.len;
+    if valid.len != n || periods <= 0 { WrSeriesF(status: -1, len: 0, fv: [], valid: []) } else {
+        local lp = loop i {
+            initial out: Vec(f64) = []; initial ov: Vec(int) = []; while i < n;
+            local p = i - periods; local xa = wr_gf(fv, i, 0.0); local xb = if p >= 0 { wr_gf(fv, p, 0.0) } else { 0.0 };
+            local ok = p >= 0 && wr_gi(valid, i, 0) != 0 && wr_gi(valid, p, 0) != 0 && !(xa != xa) && !(xb != xb);
+            out' = out.push(if ok { xa - xb } else { 0.0 }); ov' = ov.push(if ok { 1 } else { 0 });
+        };
+        WrSeriesF(status: 0, len: n, fv: lp.out, valid: lp.ov)
+    }
+}
+
+wr_pct_change(fv: Vec(f64), valid: Vec(int), periods: int) -> WrSeriesF {
+    local n = fv.len;
+    if valid.len != n || periods <= 0 { WrSeriesF(status: -1, len: 0, fv: [], valid: []) } else {
+        local lp = loop i {
+            initial out: Vec(f64) = []; initial ov: Vec(int) = []; while i < n;
+            local p = i - periods; local xa = wr_gf(fv, i, 0.0); local denom = if p >= 0 { wr_gf(fv, p, 0.0) } else { 0.0 };
+            local ok = p >= 0 && wr_gi(valid, i, 0) != 0 && wr_gi(valid, p, 0) != 0 && !(xa != xa) && !(denom != denom) && denom != 0.0;
+            out' = out.push(if ok { (xa - denom) / denom } else { 0.0 }); ov' = ov.push(if ok { 1 } else { 0 });
+        };
+        WrSeriesF(status: 0, len: n, fv: lp.out, valid: lp.ov)
+    }
+}
+
+// Prefix scan: `kind`: `0=cumsum, 1=cumprod, 2=cummin, 3=cummax`.
+wr_cumscan(fv: Vec(f64), valid: Vec(int), kind: int) -> WrSeriesF {
+    local n = fv.len;
+    if valid.len != n || kind < 0 || kind > 3 {
+        WrSeriesF(status: -1, len: 0, fv: [], valid: [])
+    } else {
+        local lp = loop i {
+            initial has = false;
+            initial acc = if kind == 1 { 1.0 } else { 0.0 };
+            initial out: Vec(f64) = []; initial ov: Vec(int) = [];
+            while i < n;
+            local x = wr_gf(fv, i, 0.0);
+            local ok = wr_gi(valid, i, 0) != 0 && !(x != x);
+            local nxt = if !ok {
+                acc
+            } else if !has {
+                x
+            } else if kind == 0 {
+                acc + x
+            } else if kind == 1 {
+                acc * x
+            } else if kind == 2 {
+                if x < acc { x } else { acc }
+            } else {
+                if x > acc { x } else { acc }
+            };
+            has' = has || ok;
+            acc' = nxt;
+            out' = out.push(if ok { nxt } else { 0.0 });
+            ov' = ov.push(if ok { 1 } else { 0 });
+        };
+        WrSeriesF(status: 0, len: n, fv: lp.out, valid: lp.ov)
+    }
+}
+
+// --- 3. Reshaping: `pivot_table` (Hierarchical Keypath Grid), `melt` & `explode` ---
+
+local wr_sort_unique_i(xs: Vec(int)) -> Vec(int) {
+    local n = xs.len;
+    if n == 0 {
+        []
+    } else {
+        local srt = loop pass {
+            initial cur = xs; initial width = 1;
+            while pass < 30 && width < n;
+            local m = loop blk {
+                initial dst = cur; initial lo = 0;
+                while blk < n && lo < n;
+                local mid = if lo + width < n { lo + width } else { n };
+                local hi = if lo + width * 2 < n { lo + width * 2 } else { n };
+                local run = loop step {
+                    initial out = dst; initial li = lo; initial ri = mid; initial di = lo;
+                    while step < hi - lo;
+                    local tl = ri >= hi || (li < mid && wr_gi(cur, li, 0) <= wr_gi(cur, ri, 0));
+                    out' = wr_si(out, di, if tl { wr_gi(cur, li, 0) } else { wr_gi(cur, ri, 0) });
+                    li' = if tl { li + 1 } else { li }; ri' = if tl { ri } else { ri + 1 }; di' = di + 1;
+                };
+                dst' = run.out; lo' = lo + width * 2;
+            };
+            cur' = m.dst; width' = width * 2;
+        }.cur;
+        loop i {
+            initial out: Vec(int) = [];
+            while i < n;
+            local v = wr_gi(srt, i, 0);
+            out' = if i == 0 || v != wr_gi(srt, i - 1, 0) { out.push(v) } else { out };
+        }.out
+    }
+}
+
+local wr_bsearch_i(sorted: Vec(int), target: int) -> int =
+    loop step {
+        initial lo = 0; initial hi = sorted.len; initial found = -1;
+        while step < 32 && lo < hi && found < 0;
+        local mid = lo + ((hi - lo) div 2);
+        local mv = wr_gi(sorted, mid, 0);
+        found' = if mv == target { mid } else { -1 };
+        lo' = if mv < target { mid + 1 } else { lo };
+        hi' = if mv > target { mid } else { hi };
+    }.found;
+
+// `pivot_table`: `agg_mode`: `0=sum, 1=mean, 2=count`. Emits dense grid + hierarchical `(row_key, col_key)` keypaths!
+wr_pivot_table(row_keys: Vec(int), col_keys: Vec(int), vals: Vec(f64), valid: Vec(int), agg_mode: int) -> WrPivotTable {
+    local n = row_keys.len;
+    if col_keys.len != n || vals.len != n || valid.len != n || agg_mode < 0 || agg_mode > 2 {
+        WrPivotTable(status: -1, n_rows: 0, n_cols: 0, row_keys: [], col_keys: [], cells: [], cell_valid: [], keypath_rows: [], keypath_cols: [])
+    } else {
+        local urows = wr_sort_unique_i(row_keys);
+        local ucols = wr_sort_unique_i(col_keys);
+        local nr = urows.len;
+        local nc = ucols.len;
+        local total = nr * nc;
+        local init_f = loop i { initial o: Vec(f64) = []; while i < total; o' = o.push(0.0); }.o;
+        local acc = loop i {
+            initial sums = init_f; initial cnts = wr_fill_i(total, 0);
+            while i < n;
+            local xv = wr_gf(vals, i, 0.0);
+            local ok = wr_gi(valid, i, 0) != 0 && !(xv != xv);
+            local r = wr_bsearch_i(urows, wr_gi(row_keys, i, 0));
+            local c = wr_bsearch_i(ucols, wr_gi(col_keys, i, 0));
+            local idx = r * nc + c;
+            sums' = if ok && r >= 0 && c >= 0 { wr_sf(sums, idx, wr_gf(sums, idx, 0.0) + xv) } else { sums };
+            cnts' = if ok && r >= 0 && c >= 0 { wr_si(cnts, idx, wr_gi(cnts, idx, 0) + 1) } else { cnts };
+        };
+        local fin = loop idx {
+            initial cells: Vec(f64) = []; initial cv: Vec(int) = [];
+            initial kpr: Vec(int) = []; initial kpc: Vec(int) = [];
+            while idx < total;
+            local c = wr_gi(acc.cnts, idx, 0);
+            local s = wr_gf(acc.sums, idx, 0.0);
+            local v = if c == 0 { 0.0 } else if agg_mode == 0 { s } else if agg_mode == 1 { s / wr_int_to_f64(c) } else { wr_int_to_f64(c) };
+            local r_i = if nc > 0 { idx div nc } else { 0 };
+            local c_i = if nc > 0 { idx mod nc } else { 0 };
+            cells' = cells.push(v);
+            cv' = cv.push(if c > 0 { 1 } else { 0 });
+            kpr' = kpr.push(wr_gi(urows, r_i, 0));
+            kpc' = kpc.push(wr_gi(ucols, c_i, 0));
+        };
+        WrPivotTable(status: 0, n_rows: nr, n_cols: nc, row_keys: urows, col_keys: ucols, cells: fin.cells, cell_valid: fin.cv, keypath_rows: fin.kpr, keypath_cols: fin.kpc)
+    }
+}
+
+wr_melt(id_col: Vec(int), val_cols_flat: Vec(f64), n_val_cols: int) -> WrMeltOut {
+    local nr = id_col.len;
+    if n_val_cols <= 0 || val_cols_flat.len != nr * n_val_cols {
+        WrMeltOut(status: -1, len: 0, id_vals: [], var_cols: [], values: [])
+    } else {
+        local lp = loop c {
+            initial ids: Vec(int) = []; initial vars: Vec(int) = []; initial vs: Vec(f64) = [];
+            while c < n_val_cols;
+            local inn = loop r {
+                initial a_id = ids; initial a_v = vars; initial a_val = vs;
+                while r < nr;
+                a_id' = a_id.push(wr_gi(id_col, r, 0));
+                a_v' = a_v.push(c);
+                a_val' = a_val.push(wr_gf(val_cols_flat, c * nr + r, 0.0));
+            };
+            ids' = inn.a_id; vars' = inn.a_v; vs' = inn.a_val;
+        };
+        WrMeltOut(status: 0, len: lp.ids.len, id_vals: lp.ids, var_cols: lp.vars, values: lp.vs)
+    }
+}
+
+// `explode`: flattens validated CSR list-valued column (empty list preserves one null row matching pandas `explode`!).
+wr_explode(row_ids: Vec(int), elem_offs: Vec(int), elem_vals: Vec(int)) -> WrExplodeOut {
+    local nr = row_ids.len;
+    local csr_ok = if elem_offs.len != nr + 1 || wr_gi(elem_offs, 0, -1) < 0 || wr_gi(elem_offs, nr, elem_vals.len + 1) > elem_vals.len {
+        false
+    } else {
+        loop r {
+            initial ok = true; while r < nr && ok;
+            ok' = wr_gi(elem_offs, r, 0) <= wr_gi(elem_offs, r + 1, -1);
+        }.ok
+    };
+    if !csr_ok {
+        WrExplodeOut(status: -1, len: 0, row_ids: [], elem_vals: [], valid: [])
+    } else {
+        local lp = loop r {
+            initial o_id: Vec(int) = []; initial o_el: Vec(int) = []; initial o_ok: Vec(int) = [];
+            while r < nr;
+            local rid = wr_gi(row_ids, r, 0); local lo = wr_gi(elem_offs, r, 0); local hi = wr_gi(elem_offs, r + 1, lo);
+            if hi <= lo {
+                o_id' = o_id.push(rid); o_el' = o_el.push(0); o_ok' = o_ok.push(0);
+            } else {
+                local inn = loop k {
+                    initial ai = o_id; initial ae = o_el; initial ao = o_ok; while k < hi - lo;
+                    ai' = ai.push(rid); ae' = ae.push(wr_gi(elem_vals, lo + k, 0)); ao' = ao.push(1);
+                };
+                o_id' = inn.ai; o_el' = inn.ae; o_ok' = inn.ao;
+            };
+        };
+        WrExplodeOut(status: 0, len: lp.o_id.len, row_ids: lp.o_id, elem_vals: lp.o_el, valid: lp.o_ok)
+    }
+}
+
+// PMU scaling driver: strictly O(N) sliding `rolling(W=64)` sum + monotonic-deque min/max + cumsum!
+wr_bench_rolling_64(n: int) -> int {
+    local count = if n < 128 { 128 } else { n };
+    local inp = loop i {
+        initial fv: Vec(f64) = []; initial v: Vec(int) = [];
+        while i < count;
+        fv' = fv.push(wr_int_to_f64(((i * 37) mod 101) - 50));
+        v' = v.push(1);
+    };
+    local rs = wr_rolling_sum_mean_std(inp.fv, inp.v, 64);
+    local rm = wr_rolling_minmax_deque(inp.fv, inp.v, 64);
+    local cs = wr_cumscan(inp.fv, inp.v, 0);
+    rs.len + rm.len + cs.len
+}
+
+wr_self_check() -> int {
+    local fv: Vec(f64) = [3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0];
+    local vv: Vec(int) = [1, 1, 1, 1, 1, 1, 1];
+    local rs = wr_rolling_sum_mean_std(fv, vv, 3);
+    local rm = wr_rolling_minmax_deque(fv, vv, 3);
+    local bad_w = wr_rolling_minmax_deque(fv, vv, 0);
+    local ok1 = if rs.status == 0 && rm.status == 0 && bad_w.status == -1 && wr_gf(rs.sum, 2, 0.0) == 8.0 && wr_gf(rm.min_v, 2, 0.0) == 1.0 && wr_gf(rm.max_v, 5, 0.0) == 9.0 { 1 } else { 0 };
+    local cs = wr_cumscan(fv, vv, 0);
+    local pv = wr_pivot_table([1, 1, 2, 2], [10, 20, 10, 10], [2.0, 3.0, 4.0, 6.0], [1, 1, 1, 1], 0);
+    local ml = wr_melt([100, 200], [1.0, 2.0, 3.0, 4.0], 2);
+    local ex = wr_explode([10, 20, 30], [0, 2, 2, 3], [7, 8, 9]);
+    local ok2 = if wr_gf(cs.fv, 6, 0.0) == 25.0 && pv.n_rows == 2 && pv.n_cols == 2 && wr_gf(pv.cells, 2, 0.0) == 10.0 && ml.len == 4 && ex.len == 4 && wr_gi(ex.valid, 2, 1) == 0 { 1 } else { 0 };
+    (ok1 + ok2) * 10000 + pv.cells.len * 10 + ex.len
+}
+
+main() -> int = wr_self_check();

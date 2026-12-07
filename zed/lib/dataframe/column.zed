@@ -1,0 +1,476 @@
+// Typed Contiguous Nullable Columnar Vectors (`R9-02c/dataframe`):
+// `ColInt64(0)`, `ColFloat64(1)`, `ColBool(2)`, `ColStr(3)`, `ColBytes(4)`, `ColTimestamp(5)`
+// with packed 60-bit `NullMask` validity bitsets, exact checked `astype` (zero silent lossy
+// precision leaks), Kleene 3-valued logic, IEEE-754 `NaN`/`-0.0` handling, and Neumaier reductions.
+
+COL_DTYPE_INT64() -> int = 0;
+COL_DTYPE_FLOAT64() -> int = 1;
+COL_DTYPE_BOOL() -> int = 2;
+COL_DTYPE_STR() -> int = 3;
+COL_DTYPE_BYTES() -> int = 4;
+COL_DTYPE_TIMESTAMP() -> int = 5;
+
+struct ColVec {
+    status: int,
+    dtype: int,
+    len: int,
+    mask: Vec(int),
+    iv: Vec(int),
+    fv: Vec(f64),
+}
+
+struct ColStats {
+    status: int,
+    count: int,
+    sum: f64,
+    mean: f64,
+    var: f64,
+    std: f64,
+    min_v: f64,
+    max_v: f64,
+    median: f64,
+}
+
+local col_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+local col_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+local col_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
+local col_sf(v: Vec(f64), i: int, x: f64) -> Vec(f64) = v.set(i, x) else #outOfBounds -> v;
+local col_abs_f(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+local col_is_nan(x: f64) -> bool = x != x;
+local col_is_finite(x: f64) -> bool = !col_is_nan(x) && !col_is_nan(x - x);
+
+col_is_neg_zero(x: f64) -> bool = x == 0.0 && (1.0 / x) < 0.0;
+
+// Exact binary `int -> f64` (exact for all `|n| <= 2^53`).
+col_int_to_f64(n: int) -> f64 {
+    local neg = n < 0;
+    local mag = if neg { 0 - n } else { n };
+    local v = loop step {
+        initial cur = mag;
+        initial p = 1.0;
+        initial acc = 0.0;
+        while step < 64 && cur > 0;
+        acc' = if (cur mod 2) != 0 { acc + p } else { acc };
+        p' = p * 2.0;
+        cur' = cur div 2;
+    }.acc;
+    if neg { 0.0 - v } else { v }
+}
+
+// Exact integral `f64 -> int` (only valid when `col_is_finite(x)` and `|x| <= 2^53`; returns `0` & `ok=false` otherwise).
+local col_f64_floor_int(x: f64) -> int {
+    local neg = x < 0.0;
+    local mag = if neg { 0.0 - x } else { x };
+    local top = loop step {
+        initial p = 1.0;
+        initial k = 0;
+        initial b = 1;
+        while step < 54 && p * 2.0 <= mag;
+        p' = p * 2.0;
+        k' = k + 1;
+        b' = b * 2;
+    };
+    local res = loop step {
+        initial rem = mag;
+        initial p = top.p;
+        initial acc = 0;
+        initial bit = top.b;
+        while step <= top.k;
+        local take = rem >= p;
+        rem' = if take { rem - p } else { rem };
+        acc' = if take { acc + bit } else { acc };
+        p' = p * 0.5;
+        bit' = bit div 2;
+    }.acc;
+    if neg { 0 - res } else { res }
+}
+
+col_sqrt_f64(x: f64) -> f64 | #domainError {
+    if !(x >= 0.0) {
+        #domainError
+    } else if x == 0.0 {
+        0.0
+    } else if col_is_nan(x - x) {
+        x
+    } else {
+        local hi = loop step {
+            initial m = x;
+            initial sc = 1.0;
+            while step < 520 && m >= 4.0;
+            m' = m * 0.25;
+            sc' = sc * 2.0;
+        };
+        local lo = loop step {
+            initial m = hi.m;
+            initial sc = hi.sc;
+            while step < 520 && m < 0.25;
+            m' = m * 4.0;
+            sc' = sc * 0.5;
+        };
+        local m0 = lo.m;
+        local g = loop step {
+            initial cur = 1.0;
+            while step < 12;
+            cur' = 0.5 * (cur + m0 / cur);
+        }.cur;
+        g * lo.sc
+    }
+}
+
+// --- 1. Packed 60-bit `NullMask` Validity Bitset ---
+
+col_mask_words(n: int) -> int = if n <= 0 { 0 } else { (n + 59) div 60 };
+
+col_mask_from_flags(flags: Vec(int)) -> Vec(int) {
+    local n = flags.len;
+    local nw = col_mask_words(n);
+    local init_w = loop i { initial out: Vec(int) = []; while i < nw; out' = out.push(0); }.out;
+    loop i {
+        initial w = init_w;
+        while i < n;
+        local wi = i div 60;
+        local bi = i mod 60;
+        local cur = col_gi(w, wi, 0);
+        w' = if col_gi(flags, i, 0) != 0 { col_si(w, wi, bitOr(cur, shl(1, bi))) } else { w };
+    }.w
+}
+
+col_mask_all_valid(n: int) -> Vec(int) {
+    local flags = loop i { initial out: Vec(int) = []; while i < n; out' = out.push(1); }.out;
+    col_mask_from_flags(flags)
+}
+
+col_mask_is_valid(mask: Vec(int), i: int) -> bool =
+    if i < 0 { false } else { bitAnd(col_gi(mask, i div 60, 0), shl(1, i mod 60)) != 0 };
+
+col_mask_valid_count(mask: Vec(int), n: int) -> int =
+    loop i {
+        initial c = 0;
+        while i < n;
+        c' = c + (if col_mask_is_valid(mask, i) { 1 } else { 0 });
+    }.c;
+
+// --- 2. Constructors, Null Ops, Kleene Logic & Checked `astype` ---
+
+local col_err(code: int) -> ColVec {
+    local zi: Vec(int) = [];
+    local zf: Vec(f64) = [];
+    ColVec(status: code, dtype: -1, len: 0, mask: zi, iv: zi, fv: zf)
+}
+
+col_make_int(dtype: int, vals: Vec(int), flags: Vec(int)) -> ColVec {
+    local zf: Vec(f64) = [];
+    if dtype < 0 || dtype > 5 || dtype == 1 || vals.len != flags.len {
+        col_err(-1)
+    } else if dtype == 2 {
+        local ok_b = loop i {
+            initial ok = 1;
+            while i < vals.len;
+            local v = col_gi(vals, i, 0);
+            local valid = col_gi(flags, i, 0) != 0;
+            ok' = if ok == 0 || (valid && v != 0 && v != 1) { 0 } else { 1 };
+        }.ok;
+        if ok_b == 0 { col_err(-2) } else { ColVec(status: 0, dtype: 2, len: vals.len, mask: col_mask_from_flags(flags), iv: vals, fv: zf) }
+    } else {
+        ColVec(status: 0, dtype: dtype, len: vals.len, mask: col_mask_from_flags(flags), iv: vals, fv: zf)
+    }
+}
+
+col_make_f64(vals: Vec(f64), flags: Vec(int)) -> ColVec {
+    local zi: Vec(int) = [];
+    if vals.len != flags.len {
+        col_err(-1)
+    } else {
+        // Treat NaN entries as null in validity mask? No: preserve IEEE-754 NaN distinctly from NullMask!
+        ColVec(status: 0, dtype: 1, len: vals.len, mask: col_mask_from_flags(flags), iv: zi, fv: vals)
+    }
+}
+
+col_isna(c: ColVec) -> Vec(int) =
+    loop i {
+        initial out: Vec(int) = [];
+        while i < c.len;
+        local is_null = !col_mask_is_valid(c.mask, i) || (c.dtype == 1 && col_is_nan(col_gf(c.fv, i, 0.0)));
+        out' = out.push(if is_null { 1 } else { 0 });
+    }.out;
+
+col_notna(c: ColVec) -> Vec(int) =
+    loop i {
+        initial out: Vec(int) = [];
+        while i < c.len;
+        local ok = col_mask_is_valid(c.mask, i) && !(c.dtype == 1 && col_is_nan(col_gf(c.fv, i, 0.0)));
+        out' = out.push(if ok { 1 } else { 0 });
+    }.out;
+
+// Kleene 3-valued logic (`0=False, 1=True, 2=Null`).
+col_kleene_and(a: int, b: int) -> int = if a == 0 || b == 0 { 0 } else if a == 1 && b == 1 { 1 } else { 2 };
+col_kleene_or(a: int, b: int) -> int = if a == 1 || b == 1 { 1 } else if a == 0 && b == 0 { 0 } else { 2 };
+col_kleene_not(a: int) -> int = if a == 0 { 1 } else if a == 1 { 0 } else { 2 };
+
+col_fillna_f(c: ColVec, fill: f64) -> ColVec {
+    if c.status != 0 || c.dtype != 1 {
+        col_err(-2)
+    } else {
+        local nf = loop i {
+            initial out: Vec(f64) = [];
+            while i < c.len;
+            local v = col_gf(c.fv, i, 0.0);
+            local miss = !col_mask_is_valid(c.mask, i) || col_is_nan(v);
+            out' = out.push(if miss { fill } else { v });
+        }.out;
+        ColVec(status: 0, dtype: 1, len: c.len, mask: col_mask_all_valid(c.len), iv: c.iv, fv: nf)
+    }
+}
+
+col_dropna(c: ColVec) -> ColVec {
+    if c.status != 0 {
+        col_err(-1)
+    } else if c.dtype == 1 {
+        local kept = loop i {
+            initial out: Vec(f64) = [];
+            while i < c.len;
+            local v = col_gf(c.fv, i, 0.0);
+            local ok = col_mask_is_valid(c.mask, i) && !col_is_nan(v);
+            out' = if ok { out.push(v) } else { out };
+        }.out;
+        ColVec(status: 0, dtype: 1, len: kept.len, mask: col_mask_all_valid(kept.len), iv: c.iv, fv: kept)
+    } else {
+        local kept = loop i {
+            initial out: Vec(int) = [];
+            while i < c.len;
+            local ok = col_mask_is_valid(c.mask, i);
+            out' = if ok { out.push(col_gi(c.iv, i, 0)) } else { out };
+        }.out;
+        ColVec(status: 0, dtype: c.dtype, len: kept.len, mask: col_mask_all_valid(kept.len), iv: kept, fv: c.fv)
+    }
+}
+
+// Checked `astype`: rejects >53-bit `Int64 -> Float64`, non-integral/NaN/Inf `Float64 -> Int64`,
+// non-{0,1} `Int64 -> Bool`, and incompatible dtypes fail-closed (`status: -2`).
+col_astype(c: ColVec, target: int) -> ColVec {
+    if c.status != 0 || target < 0 || target > 5 {
+        col_err(-2)
+    } else if c.dtype == target {
+        c
+    } else if (c.dtype == 0 || c.dtype == 2) && target == 1 {
+        local lp = loop i {
+            initial ok = 1;
+            initial out: Vec(f64) = [];
+            while i < c.len;
+            local valid = col_mask_is_valid(c.mask, i);
+            local v = col_gi(c.iv, i, 0);
+            local exact = v >= -9007199254740992 && v <= 9007199254740992;
+            ok' = if ok == 0 || (valid && !exact) { 0 } else { 1 };
+            out' = out.push(if valid && exact { col_int_to_f64(v) } else { 0.0 });
+        };
+        local zi: Vec(int) = [];
+        if lp.ok == 0 { col_err(-2) } else { ColVec(status: 0, dtype: 1, len: c.len, mask: c.mask, iv: zi, fv: lp.out) }
+    } else if c.dtype == 1 && target == 0 {
+        local lp = loop i {
+            initial ok = 1;
+            initial out: Vec(int) = [];
+            while i < c.len;
+            local valid = col_mask_is_valid(c.mask, i);
+            local x = col_gf(c.fv, i, 0.0);
+            local in_rng = col_is_finite(x) && col_abs_f(x) <= 9007199254740992.0;
+            local iv = if valid && in_rng { col_f64_floor_int(x) } else { 0 };
+            local is_exact = in_rng && col_int_to_f64(iv) == x;
+            ok' = if ok == 0 || (valid && !is_exact) { 0 } else { 1 };
+            out' = out.push(iv);
+        };
+        local zf: Vec(f64) = [];
+        if lp.ok == 0 { col_err(-2) } else { ColVec(status: 0, dtype: 0, len: c.len, mask: c.mask, iv: lp.out, fv: zf) }
+    } else if (c.dtype == 2 || c.dtype == 5) && target == 0 {
+        ColVec(status: 0, dtype: 0, len: c.len, mask: c.mask, iv: c.iv, fv: c.fv)
+    } else if c.dtype == 0 && target == 2 {
+        local ok_b = loop i {
+            initial ok = 1;
+            while i < c.len;
+            local v = col_gi(c.iv, i, 0);
+            ok' = if ok == 0 || (col_mask_is_valid(c.mask, i) && v != 0 && v != 1) { 0 } else { 1 };
+        }.ok;
+        if ok_b == 0 { col_err(-2) } else { ColVec(status: 0, dtype: 2, len: c.len, mask: c.mask, iv: c.iv, fv: c.fv) }
+    } else {
+        col_err(-2)
+    }
+}
+
+// --- 3. Vectorized Elementwise Ops & Exact Neumaier / Quantile Reductions ---
+
+// Elementwise float op: `op_code`: `0=Add, 1=Sub, 2=Mul, 3=Div` (null-propagating; div-by-zero marks null).
+col_binop_f(a: ColVec, b: ColVec, op_code: int) -> ColVec {
+    if a.status != 0 || b.status != 0 || a.dtype != 1 || b.dtype != 1 || a.len != b.len || op_code < 0 || op_code > 3 {
+        col_err(-1)
+    } else {
+        local lp = loop i {
+            initial out: Vec(f64) = [];
+            initial fl: Vec(int) = [];
+            while i < a.len;
+            local va = col_gf(a.fv, i, 0.0);
+            local vb = col_gf(b.fv, i, 0.0);
+            local ok = col_mask_is_valid(a.mask, i) && col_mask_is_valid(b.mask, i) && !(op_code == 3 && vb == 0.0);
+            local r = if !ok { 0.0 } else if op_code == 0 { va + vb } else if op_code == 1 { va - vb } else if op_code == 2 { va * vb } else { va / vb };
+            out' = out.push(r);
+            fl' = fl.push(if ok { 1 } else { 0 });
+        };
+        ColVec(status: 0, dtype: 1, len: a.len, mask: col_mask_from_flags(lp.fl), iv: a.iv, fv: lp.out)
+    }
+}
+
+// Iterative O(N log N) bottom-up stable mergesort on `Vec(f64)` (finite values).
+col_sort_f64(xs: Vec(f64)) -> Vec(f64) {
+    local n = xs.len;
+    if n <= 1 {
+        xs
+    } else {
+        loop pass {
+            initial cur = xs;
+            initial width = 1;
+            while pass < 30 && width < n;
+            local merged = loop blk {
+                initial dst = cur;
+                initial lo = 0;
+                while blk < n && lo < n;
+                local mid = if lo + width < n { lo + width } else { n };
+                local hi = if lo + width * 2 < n { lo + width * 2 } else { n };
+                local run = loop step {
+                    initial out = dst;
+                    initial li = lo;
+                    initial ri = mid;
+                    initial di = lo;
+                    while step < hi - lo;
+                    local take_l = ri >= hi || (li < mid && col_gf(cur, li, 0.0) <= col_gf(cur, ri, 0.0));
+                    out' = col_sf(out, di, if take_l { col_gf(cur, li, 0.0) } else { col_gf(cur, ri, 0.0) });
+                    li' = if take_l { li + 1 } else { li };
+                    ri' = if take_l { ri } else { ri + 1 };
+                    di' = di + 1;
+                };
+                dst' = run.out;
+                lo' = lo + width * 2;
+            };
+            cur' = merged.dst;
+            width' = width * 2;
+        }.cur
+    }
+}
+
+col_neumaier_sum_f(xs: Vec(f64)) -> f64 {
+    local lp = loop i {
+        initial sum = 0.0;
+        initial comp = 0.0;
+        while i < xs.len;
+        local x = col_gf(xs, i, 0.0);
+        local t = sum + x;
+        local delta = if col_abs_f(sum) >= col_abs_f(x) { (sum - t) + x } else { (x - t) + sum };
+        sum' = t;
+        comp' = comp + delta;
+    };
+    lp.sum + lp.comp
+}
+
+// Exact linear-interpolated quantile (`0.0 <= q <= 1.0`, matching pandas `interpolation='linear'`).
+col_quantile_sorted(sorted: Vec(f64), q: f64) -> f64 | #domainError {
+    local n = sorted.len;
+    if n == 0 || !(q >= 0.0 && q <= 1.0) {
+        #domainError
+    } else if n == 1 {
+        col_gf(sorted, 0, 0.0)
+    } else {
+        local pos = q * col_int_to_f64(n - 1);
+        local lo = col_f64_floor_int(pos);
+        local hi = if lo + 1 < n { lo + 1 } else { lo };
+        local frac = pos - col_int_to_f64(lo);
+        local vlo = col_gf(sorted, lo, 0.0);
+        local vhi = col_gf(sorted, hi, vlo);
+        vlo + frac * (vhi - vlo)
+    }
+}
+
+// Full exact numeric summary (Neumaier sum, two-pass Neumaier variance/std with `ddof`, min/max/median).
+col_reduce_stats_f(c: ColVec, ddof: int) -> ColStats {
+    local clean = col_dropna(c);
+    local n = clean.len;
+    if c.status != 0 || c.dtype != 1 || n == 0 || ddof < 0 {
+        ColStats(status: -1, count: 0, sum: 0.0, mean: 0.0, var: 0.0, std: 0.0, min_v: 0.0, max_v: 0.0, median: 0.0)
+    } else {
+        local s = col_neumaier_sum_f(clean.fv);
+        local mn = s / col_int_to_f64(n);
+        local sq_diffs = loop i {
+            initial out: Vec(f64) = [];
+            while i < n;
+            local d = col_gf(clean.fv, i, 0.0) - mn;
+            out' = out.push(d * d);
+        }.out;
+        local ss = col_neumaier_sum_f(sq_diffs);
+        local v = if n > ddof { ss / col_int_to_f64(n - ddof) } else { 0.0 };
+        local sd = col_sqrt_f64(v) else #domainError -> 0.0;
+        local srt = col_sort_f64(clean.fv);
+        local med = col_quantile_sorted(srt, 0.5) else #domainError -> 0.0;
+        ColStats(
+            status: 0, count: n, sum: s, mean: mn, var: v, std: sd,
+            min_v: col_gf(srt, 0, 0.0), max_v: col_gf(srt, n - 1, 0.0), median: med,
+        )
+    }
+}
+
+col_nunique_i(c: ColVec) -> int {
+    local clean = col_dropna(c);
+    local n = clean.len;
+    if clean.status != 0 || clean.dtype == 1 || n == 0 {
+        0
+    } else {
+        // Iterative O(N log N) mergesort + adjacent dedup.
+        local srt = loop pass {
+            initial cur = clean.iv;
+            initial width = 1;
+            while pass < 30 && width < n;
+            local merged = loop blk {
+                initial dst = cur;
+                initial lo = 0;
+                while blk < n && lo < n;
+                local mid = if lo + width < n { lo + width } else { n };
+                local hi = if lo + width * 2 < n { lo + width * 2 } else { n };
+                local run = loop step {
+                    initial out = dst; initial li = lo; initial ri = mid; initial di = lo;
+                    while step < hi - lo;
+                    local tl = ri >= hi || (li < mid && col_gi(cur, li, 0) <= col_gi(cur, ri, 0));
+                    out' = col_si(out, di, if tl { col_gi(cur, li, 0) } else { col_gi(cur, ri, 0) });
+                    li' = if tl { li + 1 } else { li };
+                    ri' = if tl { ri } else { ri + 1 };
+                    di' = di + 1;
+                };
+                dst' = run.out;
+                lo' = lo + width * 2;
+            };
+            cur' = merged.dst;
+            width' = width * 2;
+        }.cur;
+        loop i {
+            initial uniq = 1;
+            while i < n;
+            uniq' = if i > 0 && col_gi(srt, i, 0) != col_gi(srt, i - 1, 0) { uniq + 1 } else { uniq };
+        }.uniq
+    }
+}
+
+col_self_check() -> int {
+    // 1. Neumaier cancellation avoidance + null-aware stats + quantile
+    local cf = col_make_f64([10000000000000000.0, 1.0, -10000000000000000.0, 2.0, 99.0], [1, 1, 1, 1, 0]);
+    local st = col_reduce_stats_f(cf, 1);
+    local ok1 = if st.status == 0 && st.count == 4 && col_abs_f(st.sum - 3.0) < 1e-9 { 1 } else { 0 };
+    // 2. Checked `astype`: rejects >53-bit Int64->Float64 & fractional Float64->Int64, accepts exact
+    local big_i = col_make_int(0, [9007199254740993], [1]);
+    local bad_cast1 = col_astype(big_i, 1);
+    local frac_f = col_make_f64([1.5], [1]);
+    local bad_cast2 = col_astype(frac_f, 0);
+    local exact_f = col_make_f64([-42.0, 7.0], [1, 1]);
+    local good_i = col_astype(exact_f, 0);
+    local ok2 = if bad_cast1.status == -2 && bad_cast2.status == -2 && good_i.status == 0 && col_gi(good_i.iv, 0, 0) == -42 { 1 } else { 0 };
+    // 3. Kleene logic + `-0.0` distinction + `nunique`
+    local ok3 = if col_kleene_and(0, 2) == 0 && col_kleene_or(1, 2) == 1 && col_is_neg_zero(-0.0) && !col_is_neg_zero(0.0) { 1 } else { 0 };
+    local ci = col_make_int(0, [5, 1, 5, 3, 9, 1], [1, 1, 1, 1, 0, 1]);
+    local ok4 = if col_nunique_i(ci) == 3 { 1 } else { 0 };
+    (ok1 + ok2 + ok3 + ok4) * 10000 + st.count
+}
+
+main() -> int = col_self_check();

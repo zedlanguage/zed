@@ -384,3 +384,94 @@ repl_facade_self_check() -> int = {
     local ok_cmds = if cr.type_ok && cr.bad_ok { 1 } else { 0 };
     ok_plans * 20 + ok_cmds * 22
 };
+
+// --- 4. Inverse-Futamura Capability & Command Dispatch Hooks (`R9-00b/repl-futamura`) ---
+
+repl_cap_eval() -> int = 256;
+repl_cap_live_patch() -> int = 512;
+repl_cap_futamura_max() -> int = 1023;
+
+repl_cmd_mode() -> int = 7;
+repl_cmd_zir() -> int = 8;
+repl_cmd_eval_zir() -> int = 9;
+repl_cmd_compile_zir() -> int = 10;
+repl_cmd_parity() -> int = 11;
+repl_cmd_redef() -> int = 12;
+
+repl_cap_subset_futamura(req: int, granted: int) -> bool =
+    if req < 0 || req > 1023 || granted < 0 || granted > 1023 {
+        false
+    } else {
+        loop b {
+            while b < 10;
+            initial pow2 = 1;
+            initial ok = true;
+            local rb = ((req div pow2) else #divByZero -> 0) mod 2;
+            local gb = ((granted div pow2) else #divByZero -> 0) mod 2;
+            ok' = ok && (rb == 0 || gb == 1);
+            pow2' = pow2 * 2;
+        }.ok
+    };
+
+local rf_is_cmd_char(b: int) -> bool = rf_is_id_cont(b) || b == 45;
+
+repl_dispatch_futamura_command(
+    line: Bytes,
+    granted_caps: int,
+    eval_val: int,
+    eval_ty: int,
+    eval_ticks: int,
+    cache_hit: bool,
+    doc_code: int,
+) -> ReplCommandReply | #invalidScript | #unknownCommand | #missingArg | #notFound | #capDenied {
+    if rf_has_nul(line) {
+        #invalidScript
+    } else {
+        local s = rf_skip_ws(line, 0);
+        local e = rf_trim_end(line, s, line.len);
+        if s >= e || rf_byte(line, s) != 58 {
+            repl_dispatch_command(line, eval_val, eval_ty, eval_ticks, cache_hit, doc_code)
+        } else {
+            local ws = s + 1;
+            local we = loop {
+                initial p = ws;
+                while p < e && rf_is_cmd_char(rf_byte(line, p));
+                p' = p + 1;
+            }.p;
+            local arg_s = rf_skip_ws(line, we);
+            local sep_ok = we == e || rf_is_space(rf_byte(line, we));
+            local has_arg = sep_ok && arg_s < e;
+            local is_mode = rf_eq_lit(line, ws, we, Bytes(109, 111, 100, 101));
+            local is_zir = rf_eq_lit(line, ws, we, Bytes(122, 105, 114));
+            local is_eval_zir = rf_eq_lit(line, ws, we, Bytes(101, 118, 97, 108, 45, 122, 105, 114));
+            local is_comp_zir = rf_eq_lit(line, ws, we, Bytes(99, 111, 109, 112, 105, 108, 101, 45, 122, 105, 114));
+            local is_parity = rf_eq_lit(line, ws, we, Bytes(112, 97, 114, 105, 116, 121));
+            local is_redef = rf_eq_lit(line, ws, we, Bytes(114, 101, 100, 101, 102));
+            if is_mode || is_zir || is_eval_zir || is_comp_zir || is_parity || is_redef {
+                if !sep_ok { #invalidScript }
+                else if !has_arg { #missingArg }
+                else {
+                    local mode_auto = is_mode && rf_eq_lit(line, arg_s, e, Bytes(97, 117, 116, 111));
+                    local mode_interp = is_mode && rf_eq_lit(line, arg_s, e, Bytes(105, 110, 116, 101, 114, 112));
+                    local mode_jit = is_mode && rf_eq_lit(line, arg_s, e, Bytes(106, 105, 116));
+                    if is_mode && !mode_auto && !mode_interp && !mode_jit {
+                        #invalidScript
+                    } else {
+                        local req = if mode_jit || is_comp_zir || is_parity || is_redef { 768 } else { 256 };
+                        local kind = if is_mode { 7 } else if is_zir { 8 } else if is_eval_zir { 9 }
+                            else if is_comp_zir { 10 } else if is_parity { 11 } else { 12 };
+                        if !repl_cap_subset_futamura(req, granted_caps) { #capDenied }
+                        else {
+                            ReplCommandReply(
+                                status: 0, cmd_kind: kind, val: eval_val, ty_tag: eval_ty,
+                                elapsed_ticks: eval_ticks, cache_hit: cache_hit, doc_code: 0,
+                            )
+                        }
+                    }
+                }
+            } else {
+                repl_dispatch_command(line, eval_val, eval_ty, eval_ticks, cache_hit, doc_code)
+            }
+        }
+    }
+}

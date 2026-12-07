@@ -1,0 +1,447 @@
+// Unified Pandas-Style DataFrame Public Facade (`R9-02c/dataframe`):
+// Canonical dtype/join/agg/codec catalog, O(C) pipeline contract validation,
+// and Postel-resilient JSON5 array-of-objects `df_read_json` (RFC 8259 + JSON5
+// scientific floats, verbatim Infinity, quote-aware delimiters, validated keys)
+// paired with strict canonical RFC 8259 `df_write_json_i`.
+
+DF_DTYPE_INT64() -> int = 0;
+DF_DTYPE_FLOAT64() -> int = 1;
+DF_DTYPE_BOOL() -> int = 2;
+DF_DTYPE_STR() -> int = 3;
+DF_DTYPE_BYTES() -> int = 4;
+DF_DTYPE_TIMESTAMP() -> int = 5;
+
+DF_JOIN_INNER() -> int = 0;
+DF_JOIN_LEFT() -> int = 1;
+DF_JOIN_RIGHT() -> int = 2;
+DF_JOIN_OUTER() -> int = 3;
+DF_JOIN_SEMI() -> int = 4;
+DF_JOIN_ANTI() -> int = 5;
+
+DF_AGG_COUNT() -> int = 0;
+DF_AGG_SUM() -> int = 1;
+DF_AGG_MEAN() -> int = 2;
+DF_AGG_MIN() -> int = 3;
+DF_AGG_MAX() -> int = 4;
+DF_AGG_VAR() -> int = 5;
+DF_AGG_STD() -> int = 6;
+DF_AGG_MEDIAN() -> int = 7;
+DF_AGG_FIRST() -> int = 8;
+DF_AGG_LAST() -> int = 9;
+DF_AGG_NUNIQUE() -> int = 10;
+
+DF_FMT_CSV() -> int = 0;
+DF_FMT_TSV() -> int = 1;
+DF_FMT_NDJSON() -> int = 2;
+DF_FMT_COLUMNAR_WIRE() -> int = 3;
+DF_FMT_TAGGED_TABLE() -> int = 4;
+DF_FMT_JSON() -> int = 5;
+
+struct DfCatalogEntry { dtype_id: int, width_bytes: int, numeric: bool, nullable: bool }
+struct DfPlanSummary { status: int, n_rows: int, n_cols: int, join_mode: int, window_size: int, wire_fmt: int, digest: int }
+struct DfJsonTable { status: int, n_rows: int, n_cols: int, fv: Vec(f64), valid: Vec(int) }
+struct DfJsonNorm { ok: int, out: Vec(int) }
+struct DfJsonTok { ok: int, is_null: int, val: f64 }
+
+local df_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+local df_si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> v;
+local df_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
+local df_hash_slot(key: int, mask: int) -> int = bitAnd(bitXor(key * 2654435761, key div 16), mask);
+local df_is_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13;
+local df_is_finite(x: f64) -> bool = !(x != x) && !((x - x) != (x - x));
+local df_is_id_start(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36 || b >= 128;
+local df_is_id_cont(b: int) -> bool = df_is_id_start(b) || (b >= 48 && b <= 57);
+
+local df_next_pow2_double(n: int) -> int {
+    local target = if n < 2 { 4 } else { n * 2 };
+    loop step { initial cap = 4; while step < 30 && cap < target; cap' = cap * 2; }.cap
+}
+
+local df_int_to_f64(n: int) -> f64 {
+    local neg = n < 0;
+    local v = loop s { initial cur = if neg { 0 - n } else { n }; initial p = 1.0; initial a = 0.0; while s < 64 && cur > 0; a' = if (cur mod 2) != 0 { a + p } else { a }; p' = p * 2.0; cur' = cur div 2; }.a;
+    if neg { 0.0 - v } else { v }
+}
+
+local df_pow10(exp: int) -> f64 {
+    local neg = exp < 0;
+    local mag = if neg { 0 - exp } else { exp };
+    local p = loop s {
+        initial cur = mag; initial base = 10.0; initial acc = 1.0;
+        while s < 12 && cur > 0;
+        acc' = if (cur mod 2) != 0 { acc * base } else { acc };
+        base' = base * base; cur' = cur div 2;
+    }.acc;
+    if neg { 1.0 / p } else { p }
+}
+
+local df_push_int_ascii(buf: Vec(int), n: int) -> Vec(int) =
+    if n == 0 { buf.push(48) } else {
+        local neg = n < 0; local b0 = if neg { buf.push(45) } else { buf };
+        local rev = loop s { initial cur = if neg { 0 - n } else { n }; initial ds: Vec(int) = []; while s < 24 && cur > 0; ds' = ds.push(48 + (cur mod 10)); cur' = cur div 10; }.ds;
+        loop i { initial o = b0; while i < rev.len; o' = o.push(df_gi(rev, rev.len - 1 - i, 48)); }.o
+    };
+
+df_dtype_valid(dt: int) -> bool = dt >= 0 && dt <= 5;
+df_dtype_is_numeric(dt: int) -> bool = dt == 0 || dt == 1;
+df_join_mode_valid(mode: int) -> bool = mode >= 0 && mode <= 5;
+df_agg_mode_valid(agg: int) -> bool = agg >= 0 && agg <= 10;
+df_fmt_valid(fmt: int) -> bool = fmt >= 0 && fmt <= 5;
+
+df_dtype_info(dt: int) -> DfCatalogEntry =
+    if dt == 0 { DfCatalogEntry(dtype_id: 0, width_bytes: 8, numeric: true, nullable: true) }
+    else if dt == 1 { DfCatalogEntry(dtype_id: 1, width_bytes: 8, numeric: true, nullable: true) }
+    else if dt == 2 { DfCatalogEntry(dtype_id: 2, width_bytes: 1, numeric: false, nullable: true) }
+    else if dt == 3 { DfCatalogEntry(dtype_id: 3, width_bytes: 8, numeric: false, nullable: true) }
+    else if dt == 4 { DfCatalogEntry(dtype_id: 4, width_bytes: 8, numeric: false, nullable: true) }
+    else if dt == 5 { DfCatalogEntry(dtype_id: 5, width_bytes: 8, numeric: false, nullable: true) }
+    else { DfCatalogEntry(dtype_id: -1, width_bytes: 0, numeric: false, nullable: false) };
+
+df_validate_pipeline(
+    col_names: Vec(int), col_dtypes: Vec(int), col_lens: Vec(int),
+    join_mode: int, window_size: int, wire_fmt: int,
+) -> DfPlanSummary {
+    local nc = col_names.len;
+    if nc <= 0 || col_dtypes.len != nc || col_lens.len != nc || !df_join_mode_valid(join_mode) || window_size <= 0 || !df_fmt_valid(wire_fmt) {
+        DfPlanSummary(status: -1, n_rows: 0, n_cols: 0, join_mode: -1, window_size: 0, wire_fmt: -1, digest: 0)
+    } else {
+        local rows = df_gi(col_lens, 0, -1);
+        local cap = df_next_pow2_double(nc); local mask = cap - 1;
+        local init_tab = loop i { initial o: Vec(int) = []; while i < cap; o' = o.push(-1); }.o;
+        local chk = loop i {
+            initial ok = if rows >= 0 { 1 } else { 0 }; initial h = 2166136261; initial tab = init_tab;
+            while i < nc;
+            local nm = df_gi(col_names, i, -1); local dt = df_gi(col_dtypes, i, -1); local cl = df_gi(col_lens, i, -1);
+            local slot_ok = if ok == 0 || nm < 0 || !df_dtype_valid(dt) || cl != rows { 0 } else { 1 };
+            local ins = loop step {
+                initial p = if slot_ok != 0 { df_hash_slot(nm, mask) } else { 0 };
+                initial done = false; initial dup = false;
+                while slot_ok != 0 && step < cap && !done && !dup;
+                local k = df_gi(tab, p, -1);
+                if k == -1 { done' = true; dup' = false; p' = p; }
+                else if k == nm { done' = false; dup' = true; p' = p; }
+                else { done' = false; dup' = false; p' = bitAnd(p + 1, mask); };
+            };
+            ok' = if slot_ok == 0 || !ins.done || ins.dup { 0 } else { 1 };
+            tab' = if slot_ok != 0 && ins.done && !ins.dup { df_si(tab, ins.p, nm) } else { tab };
+            h' = bitAnd(bitXor(h, nm * 31 + dt * 7 + cl) * 16777619, 4294967295);
+        };
+        if chk.ok == 0 {
+            DfPlanSummary(status: -2, n_rows: 0, n_cols: 0, join_mode: -1, window_size: 0, wire_fmt: -1, digest: 0)
+        } else {
+            DfPlanSummary(status: 0, n_rows: rows, n_cols: nc, join_mode: join_mode, window_size: window_size, wire_fmt: wire_fmt, digest: chk.h)
+        }
+    }
+}
+
+df_wire_magic_ok(hdr: Vec(int)) -> bool =
+    hdr.len >= 5 && df_gi(hdr, 0, 0) == 90 && df_gi(hdr, 1, 0) == 68 && df_gi(hdr, 2, 0) == 70 && df_gi(hdr, 3, 0) == 49 && df_gi(hdr, 4, 0) == 1;
+
+// --- JSON5-Resilient DataFrame `df_read_json` & Strict Canonical RFC 8259 `df_write_json_i` ---
+
+// Preserves `\"`/`\'`/`\\` escapes intact inside quotes while stripping BOM, comments, and `\`-continuations.
+local df_norm_json5(bs: Vec(int)) -> DfJsonNorm {
+    local n = bs.len;
+    local start = if n >= 3 && df_gi(bs, 0, 0) == 239 && df_gi(bs, 1, 0) == 187 && df_gi(bs, 2, 0) == 191 { 3 } else { 0 };
+    local lp = loop step {
+        initial p = start; initial mode = 0; initial ok = 1; initial out: Vec(int) = [];
+        while step <= n && p < n && ok != 0;
+        local b = df_gi(bs, p, 0); local b1 = df_gi(bs, p + 1, -1); local b2 = df_gi(bs, p + 2, -1);
+        if mode == 0 {
+            if b == 13 { out' = out.push(10); mode' = 0; ok' = ok; p' = if b1 == 10 { p + 2 } else { p + 1 }; }
+            else if b == 47 && b1 == 47 { out' = out; mode' = 3; ok' = ok; p' = p + 2; }
+            else if b == 47 && b1 == 42 { out' = out; mode' = 4; ok' = ok; p' = p + 2; }
+            else if b == 194 && b1 == 160 { out' = out.push(32); mode' = 0; ok' = ok; p' = p + 2; }
+            else if b == 226 && b1 == 128 && (b2 == 168 || b2 == 169) { out' = out.push(32); mode' = 0; ok' = ok; p' = p + 3; }
+            else if b == 11 || b == 12 { out' = out.push(32); mode' = 0; ok' = ok; p' = p + 1; }
+            else if b == 34 { out' = out.push(34); mode' = 1; ok' = ok; p' = p + 1; }
+            else if b == 39 { out' = out.push(39); mode' = 2; ok' = ok; p' = p + 1; }
+            else { out' = out.push(b); mode' = 0; ok' = ok; p' = p + 1; };
+        } else if mode == 1 || mode == 2 {
+            local q = if mode == 1 { 34 } else { 39 };
+            if b == 92 {
+                if b1 == 10 { out' = out; mode' = mode; ok' = ok; p' = p + 2; }
+                else if b1 == 13 && b2 == 10 { out' = out; mode' = mode; ok' = ok; p' = p + 3; }
+                else if b1 == 13 { out' = out; mode' = mode; ok' = ok; p' = p + 2; }
+                else if p + 1 < n { out' = out.push(92).push(b1); mode' = mode; ok' = ok; p' = p + 2; }
+                else { out' = out; mode' = mode; ok' = 0; p' = p + 1; };
+            } else if b == q { out' = out.push(q); mode' = 0; ok' = ok; p' = p + 1; }
+            else { out' = out.push(b); mode' = mode; ok' = ok; p' = p + 1; };
+        } else if mode == 3 {
+            if b == 10 || b == 13 { out' = out.push(10); mode' = 0; ok' = ok; p' = if b == 13 && b1 == 10 { p + 2 } else { p + 1 }; }
+            else { out' = out; mode' = 3; ok' = ok; p' = p + 1; };
+        } else {
+            if b == 42 && b1 == 47 { out' = out.push(32); mode' = 0; ok' = ok; p' = p + 2; }
+            else { out' = out; mode' = 4; ok' = ok; p' = p + 1; };
+        };
+    };
+    DfJsonNorm(ok: if lp.ok != 0 && (lp.mode == 0 || lp.mode == 3) { 1 } else { 0 }, out: lp.out)
+}
+
+local df_hex_val(b: int) -> int =
+    if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else if b >= 97 && b <= 102 { b - 87 } else { -1 };
+
+local df_is_infinity_8(bs: Vec(int), s: int) -> bool =
+    df_gi(bs, s, 0) == 73 && df_gi(bs, s + 1, 0) == 110 && df_gi(bs, s + 2, 0) == 102 && df_gi(bs, s + 3, 0) == 105
+        && df_gi(bs, s + 4, 0) == 110 && df_gi(bs, s + 5, 0) == 105 && df_gi(bs, s + 6, 0) == 116 && df_gi(bs, s + 7, 0) == 121;
+
+local df_parse_json5_val(bs: Vec(int), lo: int, hi: int) -> DfJsonTok {
+    local s0 = loop s { initial p = lo; while s <= hi - lo && p < hi && df_is_ws(df_gi(bs, p, 0)); p' = p + 1; }.p;
+    local e0 = loop s { initial p = hi; while s <= hi - lo && p > s0 && df_is_ws(df_gi(bs, p - 1, 0)); p' = p - 1; }.p;
+    local qb = df_gi(bs, s0, 0);
+    local hq = e0 - s0 >= 2 && (qb == 34 || qb == 39) && df_gi(bs, e0 - 1, 0) == qb;
+    local s = if hq { s0 + 1 } else { s0 }; local e = if hq { e0 - 1 } else { e0 };
+    local len = e - s;
+    local is_null = (len == 4 && df_gi(bs, s, 0) == 110 && df_gi(bs, s + 1, 0) == 117 && df_gi(bs, s + 2, 0) == 108 && df_gi(bs, s + 3, 0) == 108)
+        || (len == 3 && df_gi(bs, s, 0) == 78 && df_gi(bs, s + 1, 0) == 97 && df_gi(bs, s + 2, 0) == 78)
+        || (len == 8 && df_is_infinity_8(bs, s))
+        || (len == 9 && (df_gi(bs, s, 0) == 43 || df_gi(bs, s, 0) == 45) && df_is_infinity_8(bs, s + 1));
+    if len <= 0 {
+        DfJsonTok(ok: 0, is_null: 0, val: 0.0)
+    } else if is_null {
+        DfJsonTok(ok: 1, is_null: 1, val: 0.0)
+    } else {
+        local b0 = df_gi(bs, s, 0); local neg = b0 == 45;
+        local p0 = if neg || b0 == 43 { s + 1 } else { s };
+        local is_hex = e - p0 >= 3 && df_gi(bs, p0, 0) == 48 && (df_gi(bs, p0 + 1, 0) == 120 || df_gi(bs, p0 + 1, 0) == 88);
+        if is_hex {
+            local hx = loop st {
+                initial p = p0 + 2; initial ok = 1; initial acc = 0.0; while st < e - (p0 + 2) && p < e;
+                local d = df_hex_val(df_gi(bs, p, 0));
+                ok' = if ok != 0 && d >= 0 { 1 } else { 0 };
+                acc' = if d >= 0 { acc * 16.0 + df_int_to_f64(d) } else { acc }; p' = p + 1;
+            };
+            DfJsonTok(ok: hx.ok, is_null: 0, val: if neg { 0.0 - hx.acc } else { hx.acc })
+        } else {
+            local lp = loop st {
+                initial p = p0; initial ok = if p0 < e { 1 } else { 0 };
+                initial dot = false; initial ia = 0.0; initial fa = 0.0; initial fs = 0.1; initial digs = 0;
+                initial in_e = false; initial esgn = 1; initial es_seen = false; initial eval_n = 0; initial edigs = 0;
+                while st < e - p0 && p < e;
+                local b = df_gi(bs, p, 0);
+                if !in_e {
+                    local is_d = b >= 48 && b <= 57; local is_p = b == 46 && !dot; local is_e = (b == 101 || b == 69) && digs > 0;
+                    local d = if is_d { df_int_to_f64(b - 48) } else { 0.0 };
+                    ia' = if is_d && !dot { ia * 10.0 + d } else { ia };
+                    fa' = if is_d && dot { fa + d * fs } else { fa };
+                    fs' = if is_d && dot { fs * 0.1 } else { fs };
+                    dot' = dot || is_p; digs' = if is_d { digs + 1 } else { digs };
+                    in_e' = is_e; esgn' = esgn; es_seen' = es_seen; eval_n' = eval_n; edigs' = edigs;
+                    ok' = if ok != 0 && (is_d || is_p || is_e) { 1 } else { 0 }; p' = p + 1;
+                } else {
+                    local is_d = b >= 48 && b <= 57; local is_s = (b == 43 || b == 45) && !es_seen && edigs == 0;
+                    ia' = ia; fa' = fa; fs' = fs; dot' = dot; digs' = digs; in_e' = true;
+                    esgn' = if is_s && b == 45 { -1 } else { esgn };
+                    es_seen' = es_seen || is_s;
+                    eval_n' = if is_d && eval_n < 10000 { eval_n * 10 + (b - 48) } else { eval_n };
+                    edigs' = if is_d { edigs + 1 } else { edigs };
+                    ok' = if ok != 0 && (is_d || is_s) { 1 } else { 0 }; p' = p + 1;
+                };
+            };
+            local se = lp.esgn * lp.eval_n;
+            local base = lp.ia + lp.fa;
+            local scaled = if !lp.in_e || se == 0 { base }
+                else if se > 308 { 0.0 }
+                else if se < -324 { 0.0 }
+                else if se < -308 { (base * df_pow10(-308)) * df_pow10(se + 308) }
+                else { base * df_pow10(se) };
+            local valid_num = lp.ok != 0 && lp.digs > 0 && (!lp.in_e || (lp.edigs > 0 && se <= 308)) && df_is_finite(scaled);
+            DfJsonTok(ok: if valid_num { 1 } else { 0 }, is_null: 0, val: if neg { 0.0 - scaled } else { scaled })
+        }
+    }
+}
+
+local df_skip_ws(bs: Vec(int), start: int, end: int) -> int =
+    loop k { initial p = start; while k <= end - start && p < end && df_is_ws(df_gi(bs, p, 0)); p' = p + 1; }.p;
+
+local df_find_unquoted(bs: Vec(int), start: int, end: int, ch: int) -> int =
+    loop k {
+        initial p = start; initial q = 0; initial esc = false; initial stop = false;
+        while k <= end - start && p < end && !stop;
+        local b = df_gi(bs, p, 0);
+        if q != 0 {
+            if esc { esc' = false; q' = q; stop' = false; p' = p + 1; }
+            else if b == 92 { esc' = true; q' = q; stop' = false; p' = p + 1; }
+            else if b == q { esc' = false; q' = 0; stop' = false; p' = p + 1; }
+            else { esc' = false; q' = q; stop' = false; p' = p + 1; };
+        } else if b == ch { esc' = false; q' = 0; stop' = true; p' = p; }
+        else if b == 34 || b == 39 { esc' = false; q' = b; stop' = false; p' = p + 1; }
+        else { esc' = false; q' = 0; stop' = false; p' = p + 1; };
+    }.p;
+
+local df_valid_key(bs: Vec(int), lo: int, hi: int) -> bool {
+    local s = df_skip_ws(bs, lo, hi);
+    local e = loop k { initial p = hi; while k <= hi - s && p > s && df_is_ws(df_gi(bs, p - 1, 0)); p' = p - 1; }.p;
+    if s >= e { false } else {
+        local b0 = df_gi(bs, s, 0);
+        if b0 == 34 || b0 == 39 {
+            if e - s < 2 || df_gi(bs, e - 1, 0) != b0 { false } else {
+                local chk = loop i {
+                    initial p = s + 1; initial esc = false; initial ok = true;
+                    while i < e - s && p < e - 1 && ok;
+                    local b = df_gi(bs, p, 0);
+                    if esc { esc' = false; ok' = true; p' = p + 1; }
+                    else if b == 92 { esc' = true; ok' = true; p' = p + 1; }
+                    else if b == b0 { esc' = false; ok' = false; p' = p + 1; }
+                    else { esc' = false; ok' = true; p' = p + 1; };
+                };
+                chk.ok && !chk.esc
+            }
+        } else {
+            loop i {
+                initial p = s; initial ok = df_is_id_start(b0);
+                while i < e - s && p < e && ok;
+                ok' = df_is_id_cont(df_gi(bs, p, 0)); p' = p + 1;
+            }.ok
+        }
+    }
+}
+
+df_read_json(raw_bytes: Vec(int), exp_cols: int) -> DfJsonTable {
+    if raw_bytes.len == 0 || exp_cols <= 0 {
+        DfJsonTable(status: -1, n_rows: 0, n_cols: 0, fv: [], valid: [])
+    } else {
+        local nm = df_norm_json5(raw_bytes);
+        local bs = nm.out; local n = bs.len;
+        local s = df_skip_ws(bs, 0, n);
+        local e = loop k { initial p = n; while k <= n - s && p > s && df_is_ws(df_gi(bs, p - 1, 0)); p' = p - 1; }.p;
+        if nm.ok == 0 || s >= e || df_gi(bs, s, 0) != 91 || df_gi(bs, e - 1, 0) != 93 {
+            DfJsonTable(status: -1, n_rows: 0, n_cols: 0, fv: [], valid: [])
+        } else {
+            local ae = e - 1;
+            local lp = loop step {
+                initial p = s + 1; initial ok = 1; initial nr = 0; initial fv: Vec(f64) = []; initial val: Vec(int) = [];
+                while step <= ae && p < ae && ok != 0;
+                local p0 = df_skip_ws(bs, p, ae);
+                if p0 >= ae {
+                    ok' = ok; nr' = nr; fv' = fv; val' = val; p' = ae;
+                } else if df_gi(bs, p0, 0) != 123 {
+                    ok' = 0; nr' = nr; fv' = fv; val' = val; p' = ae;
+                } else {
+                    local close_p = df_find_unquoted(bs, p0 + 1, ae, 125);
+                    if close_p >= ae {
+                        ok' = 0; nr' = nr; fv' = fv; val' = val; p' = ae;
+                    } else {
+                        local row = loop c {
+                            initial fp = p0 + 1; initial cols = 0; initial rok = 1;
+                            initial rfv = fv; initial rval = val; initial done = false;
+                            while c <= exp_cols + 1 && !done && rok != 0;
+                            local ws = df_skip_ws(bs, fp, close_p);
+                            if ws >= close_p {
+                                rok' = rok; rfv' = rfv; rval' = rval; cols' = cols; done' = true; fp' = close_p;
+                            } else {
+                                local col_p = df_find_unquoted(bs, ws, close_p, 58);
+                                local com_p = df_find_unquoted(bs, col_p + 1, close_p, 44);
+                                local key_ok = col_p < close_p && df_valid_key(bs, ws, col_p);
+                                local pt = if key_ok { df_parse_json5_val(bs, col_p + 1, com_p) } else { DfJsonTok(ok: 0, is_null: 0, val: 0.0) };
+                                rok' = if rok == 0 || pt.ok == 0 { 0 } else { 1 };
+                                rfv' = rfv.push(pt.val); rval' = rval.push(if pt.is_null != 0 { 0 } else { 1 });
+                                cols' = cols + 1; done' = com_p >= close_p; fp' = if com_p < close_p { com_p + 1 } else { close_p };
+                            };
+                        };
+                        local after = df_skip_ws(bs, close_p + 1, ae);
+                        local has_com = after < ae && df_gi(bs, after, 0) == 44;
+                        ok' = if row.rok == 0 || row.cols != exp_cols || (after < ae && !has_com) { 0 } else { 1 };
+                        nr' = nr + 1; fv' = row.rfv; val' = row.rval; p' = if has_com { after + 1 } else { after };
+                    };
+                };
+            };
+            if lp.ok == 0 { DfJsonTable(status: -1, n_rows: 0, n_cols: 0, fv: [], valid: []) } else { DfJsonTable(status: 0, n_rows: lp.nr, n_cols: exp_cols, fv: lp.fv, valid: lp.val) }
+        }
+    }
+}
+
+df_write_json_i(n_rows: int, n_cols: int, vals: Vec(int), valid: Vec(int)) -> Vec(int) {
+    if n_rows < 0 || n_cols <= 0 || vals.len != n_rows * n_cols || valid.len != n_rows * n_cols { [] } else {
+        local body = loop r {
+            initial out: Vec(int) = [91]; while r < n_rows;
+            local o0 = if r > 0 { out.push(44) } else { out };
+            local rb = loop c {
+                initial b = o0.push(123); while c < n_cols;
+                local b1 = if c > 0 { b.push(44) } else { b };
+                local b2 = df_push_int_ascii(b1.push(34).push(99), c).push(34).push(58);
+                local idx = r * n_cols + c;
+                b' = if df_gi(valid, idx, 0) != 0 { df_push_int_ascii(b2, df_gi(vals, idx, 0)) } else { b2.push(110).push(117).push(108).push(108) };
+            }.b;
+            out' = rb.push(125);
+        }.out;
+        body.push(93).push(10)
+    }
+}
+
+// Strict canonical RFC 8259 NDJSON emitter (`{"c0":1,"c1":null}\n`).
+df_write_ndjson_i(n_rows: int, n_cols: int, vals: Vec(int), valid: Vec(int)) -> Vec(int) {
+    if n_rows < 0 || n_cols <= 0 || vals.len != n_rows * n_cols || valid.len != n_rows * n_cols { [] } else {
+        loop r {
+            initial out: Vec(int) = []; while r < n_rows;
+            local rb = loop c {
+                initial b = out.push(123); while c < n_cols;
+                local b1 = if c > 0 { b.push(44) } else { b };
+                local b2 = df_push_int_ascii(b1.push(34).push(99), c).push(34).push(58);
+                local idx = r * n_cols + c;
+                b' = if df_gi(valid, idx, 0) != 0 { df_push_int_ascii(b2, df_gi(vals, idx, 0)) } else { b2.push(110).push(117).push(108).push(108) };
+            }.b;
+            out' = rb.push(125).push(10);
+        }.out
+    }
+}
+
+// Postel/JSON5-resilient NDJSON reader sharing `df_norm_json5`, quote-aware delimiters & validated keys.
+df_read_ndjson(raw_bytes: Vec(int), exp_cols: int) -> DfJsonTable {
+    if raw_bytes.len == 0 || exp_cols <= 0 {
+        DfJsonTable(status: -1, n_rows: 0, n_cols: 0, fv: [], valid: [])
+    } else {
+        local nm = df_norm_json5(raw_bytes); local bs = nm.out; local n = bs.len;
+        if nm.ok == 0 {
+            DfJsonTable(status: -1, n_rows: 0, n_cols: 0, fv: [], valid: [])
+        } else {
+            local lp = loop step {
+                initial pos = 0; initial ok = 1; initial nr = 0; initial fv: Vec(f64) = []; initial val: Vec(int) = [];
+                while step <= n && pos < n && ok != 0;
+                local eol = loop k { initial p = pos; while k <= n - pos && p < n && df_gi(bs, p, 0) != 10; p' = p + 1; }.p;
+                local np = if eol < n { eol + 1 } else { n };
+                local ls = df_skip_ws(bs, pos, eol);
+                local le = loop k { initial p = eol; while k <= eol - ls && p > ls && df_is_ws(df_gi(bs, p - 1, 0)); p' = p - 1; }.p;
+                if ls >= le { ok' = ok; pos' = np; nr' = nr; fv' = fv; val' = val; }
+                else if df_gi(bs, ls, 0) != 123 || df_gi(bs, le - 1, 0) != 125 { ok' = 0; pos' = np; nr' = nr; fv' = fv; val' = val; }
+                else {
+                    local ie = le - 1;
+                    local row = loop c {
+                        initial fp = ls + 1; initial cols = 0; initial rok = 1; initial rfv = fv; initial rval = val; initial done = false;
+                        while c <= exp_cols + 1 && !done && rok != 0;
+                        local ws = df_skip_ws(bs, fp, ie);
+                        if ws >= ie { rok' = rok; rfv' = rfv; rval' = rval; cols' = cols; done' = true; fp' = ie; } else {
+                            local col_p = df_find_unquoted(bs, ws, ie, 58);
+                            local com_p = df_find_unquoted(bs, col_p + 1, ie, 44);
+                            local key_ok = col_p < ie && df_valid_key(bs, ws, col_p);
+                            local pt = if key_ok { df_parse_json5_val(bs, col_p + 1, com_p) } else { DfJsonTok(ok: 0, is_null: 0, val: 0.0) };
+                            rok' = if rok == 0 || pt.ok == 0 { 0 } else { 1 };
+                            rfv' = rfv.push(pt.val); rval' = rval.push(if pt.is_null != 0 { 0 } else { 1 });
+                            cols' = cols + 1; done' = com_p >= ie; fp' = if com_p < ie { com_p + 1 } else { ie };
+                        };
+                    };
+                    ok' = if row.rok == 0 || row.cols != exp_cols { 0 } else { 1 };
+                    nr' = nr + 1; fv' = row.rfv; val' = row.rval; pos' = np;
+                };
+            };
+            if lp.ok == 0 { DfJsonTable(status: -1, n_rows: 0, n_cols: 0, fv: [], valid: []) } else { DfJsonTable(status: 0, n_rows: lp.nr, n_cols: exp_cols, fv: lp.fv, valid: lp.val) }
+        }
+    }
+}
+
+df_self_check() -> int {
+    local ok_plan = df_validate_pipeline([10, 20, 30, 40], [0, 1, 2, 3], [100, 100, 100, 100], DF_JOIN_LEFT(), 64, DF_FMT_TSV());
+    local bad_len = df_validate_pipeline([10, 20], [0, 1], [10, 9], DF_JOIN_INNER(), 4, DF_FMT_CSV());
+    local bad_dup = df_validate_pipeline([10, 10], [0, 1], [10, 10], DF_JOIN_INNER(), 4, DF_FMT_CSV());
+    local bad_win = df_validate_pipeline([10], [1], [10], DF_JOIN_INNER(), 0, DF_FMT_CSV());
+    local bad_join = df_validate_pipeline([10], [1], [10], 99, 4, DF_FMT_CSV());
+    local d1 = df_dtype_info(DF_DTYPE_FLOAT64());
+    local j_out = df_write_json_i(1, 2, [16, 0], [1, 0]);
+    local j_in = df_read_json(j_out, 2);
+    local n_in = df_read_ndjson(df_write_ndjson_i(1, 2, [16, 0], [1, 0]), 2);
+    local ok1 = if ok_plan.status == 0 && ok_plan.n_rows == 100 && ok_plan.n_cols == 4 && d1.numeric && d1.width_bytes == 8 { 1 } else { 0 };
+    local ok2 = if bad_len.status == -2 && bad_dup.status == -2 && bad_win.status == -1 && bad_join.status == -1 && df_wire_magic_ok([90, 68, 70, 49, 1]) && j_in.status == 0 && n_in.status == 0 && df_gf(j_in.fv, 0, 0.0) == 16.0 && df_gi(n_in.valid, 1, 1) == 0 { 1 } else { 0 };
+    (ok1 + ok2) * 10000 + ok_plan.n_cols * 10 + (ok_plan.digest mod 97)
+}
+
+main() -> int = df_self_check();

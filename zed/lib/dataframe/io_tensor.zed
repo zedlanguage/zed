@@ -1,0 +1,380 @@
+// Tabular Delimited & Binary I/O Codecs (Postel-resilient CSV/TSV with BOM/CRLF/CR,
+// scientific floats & verbatim Infinity; canonical `\n` output; overflow-proof 64-bit
+// `ZDF1` wire; fail-closed tagged tables) & Zero-Copy Matrix Bridge (`zscore`, `cov`,
+// `corr`, `matmul`, Cholesky `ols_fit`). (JSON5 & NDJSON codecs live in `dataframe.zed`.)
+
+struct IotTok { ok: int, is_null: int, val: f64 }
+struct IotNorm { ok: int, out: Vec(int) }
+struct IotTable { status: int, n_rows: int, n_cols: int, fv: Vec(f64), valid: Vec(int) }
+struct IotWireTable { status: int, n_rows: int, n_cols: int, dtypes: Vec(int), iv: Vec(int), valid: Vec(int) }
+struct IotMatrix { status: int, rows: int, cols: int, data: Vec(f64) }
+struct IotOlsFit { status: int, beta: Vec(f64), r2: f64 }
+
+local iot_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
+local iot_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
+local iot_sf(v: Vec(f64), i: int, x: f64) -> Vec(f64) = v.set(i, x) else #outOfBounds -> v;
+local iot_abs_f(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+local iot_is_finite(x: f64) -> bool = !(x != x) && !((x - x) != (x - x));
+local iot_fill_f(n: int, x: f64) -> Vec(f64) = loop i { initial o: Vec(f64) = []; while i < n; o' = o.push(x); }.o;
+local iot_err_tbl(st: int) -> IotTable = IotTable(status: st, n_rows: 0, n_cols: 0, fv: [], valid: []);
+local iot_err_mat(st: int) -> IotMatrix = IotMatrix(status: st, rows: 0, cols: 0, data: []);
+local iot_is_ws(b: int) -> bool = b == 32 || b == 9 || b == 11 || b == 12 || b == 13;
+local iot_hex_val(b: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else if b >= 97 && b <= 102 { b - 87 } else { -1 };
+
+local iot_int_to_f64(n: int) -> f64 {
+    local neg = n < 0;
+    local v = loop s { initial cur = if neg { 0 - n } else { n }; initial p = 1.0; initial a = 0.0; while s < 64 && cur > 0; a' = if (cur mod 2) != 0 { a + p } else { a }; p' = p * 2.0; cur' = cur div 2; }.a;
+    if neg { 0.0 - v } else { v }
+}
+
+local iot_pow10(exp: int) -> f64 {
+    local neg = exp < 0; local mag = if neg { 0 - exp } else { exp };
+    local p = loop s { initial cur = mag; initial base = 10.0; initial acc = 1.0; while s < 12 && cur > 0; acc' = if (cur mod 2) != 0 { acc * base } else { acc }; base' = base * base; cur' = cur div 2; }.acc;
+    if neg { 1.0 / p } else { p }
+}
+
+local iot_sqrt_f64(x: f64) -> f64 =
+    if !(x > 0.0) { 0.0 } else {
+        local hi = loop s { initial m = x; initial sc = 1.0; while s < 520 && m >= 4.0; m' = m * 0.25; sc' = sc * 2.0; };
+        local lo = loop s { initial m = hi.m; initial sc = hi.sc; while s < 520 && m < 0.25; m' = m * 4.0; sc' = sc * 0.5; };
+        local m0 = lo.m; (loop s { initial g = 1.0; while s < 12; g' = 0.5 * (g + m0 / g); }.g) * lo.sc
+    };
+
+local iot_neumaier_dot(a: Vec(f64), ao: int, ast: int, asub: f64, b: Vec(f64), bo: int, bst: int, bsub: f64, n: int) -> f64 {
+    local lp = loop k {
+        initial s = 0.0; initial c = 0.0; while k < n;
+        local x = (iot_gf(a, ao + k * ast, 0.0) - asub) * (iot_gf(b, bo + k * bst, 0.0) - bsub); local t = s + x;
+        c' = c + (if iot_abs_f(s) >= iot_abs_f(x) { (s - t) + x } else { (x - t) + s }); s' = t;
+    }; lp.s + lp.c
+}
+
+local iot_col_mean(data: Vec(f64), nr: int, nc: int, col: int) -> f64 {
+    local lp = loop r {
+        initial s = 0.0; initial c = 0.0; while r < nr; local x = iot_gf(data, r * nc + col, 0.0); local t = s + x;
+        c' = c + (if iot_abs_f(s) >= iot_abs_f(x) { (s - t) + x } else { (x - t) + s }); s' = t;
+    }; (lp.s + lp.c) / iot_int_to_f64(nr)
+}
+
+local iot_push_u32(buf: Vec(int), v: int) -> Vec(int) { local q1 = v div 256; local q2 = q1 div 256; buf.push(v mod 256).push(q1 mod 256).push(q2 mod 256).push((q2 div 256) mod 256) }
+local iot_read_u32(buf: Vec(int), off: int) -> int = iot_gi(buf, off, 0) + iot_gi(buf, off + 1, 0) * 256 + iot_gi(buf, off + 2, 0) * 65536 + iot_gi(buf, off + 3, 0) * 16777216;
+local iot_push_i64(buf: Vec(int), v: int) -> Vec(int) {
+    local neg = v < 0; local lp = loop k { initial o = buf; initial cur = if neg { 0 - (v + 1) } else { v }; while k < 7; o' = o.push(cur mod 256); cur' = cur div 256; };
+    lp.o.push((lp.cur mod 128) + (if neg { 128 } else { 0 }))
+}
+local iot_read_i64(buf: Vec(int), off: int) -> int {
+    local b7 = iot_gi(buf, off + 7, 0); local neg = b7 >= 128;
+    local mag = loop s { initial a = if neg { b7 - 128 } else { b7 }; while s < 7; a' = a * 256 + iot_gi(buf, off + (6 - s), 0); }.a;
+    if neg { (0 - mag) - 1 } else { mag }
+}
+local iot_push_int_ascii(buf: Vec(int), n: int) -> Vec(int) =
+    if n == 0 { buf.push(48) } else {
+        local neg = n < 0; local b0 = if neg { buf.push(45) } else { buf };
+        local rev = loop s { initial cur = if neg { 0 - n } else { n }; initial ds: Vec(int) = []; while s < 24 && cur > 0; ds' = ds.push(48 + (cur mod 10)); cur' = cur div 10; }.ds;
+        loop i { initial o = b0; while i < rev.len; o' = o.push(iot_gi(rev, rev.len - 1 - i, 48)); }.o
+    };
+
+// Strips optional UTF-8 BOM and normalizes `\r\n` / standalone `\r` -> `\n` while validating CSV quote balance.
+local iot_norm_delim(bs: Vec(int)) -> IotNorm {
+    local n = bs.len;
+    local start = if n >= 3 && iot_gi(bs, 0, 0) == 239 && iot_gi(bs, 1, 0) == 187 && iot_gi(bs, 2, 0) == 191 { 3 } else { 0 };
+    local lp = loop step {
+        initial p = start; initial iq = false; initial out: Vec(int) = [];
+        while step <= n && p < n;
+        local b = iot_gi(bs, p, 0); local b1 = iot_gi(bs, p + 1, -1);
+        if b == 34 { out' = out.push(34); iq' = !iq; p' = p + 1; }
+        else if !iq && b == 13 { out' = out.push(10); iq' = false; p' = if b1 == 10 { p + 2 } else { p + 1 }; }
+        else { out' = out.push(b); iq' = iq; p' = p + 1; };
+    };
+    IotNorm(ok: if lp.iq { 0 } else { 1 }, out: lp.out)
+}
+
+local iot_is_infinity_8(bs: Vec(int), s: int) -> bool =
+    iot_gi(bs, s, 0) == 73 && iot_gi(bs, s + 1, 0) == 110 && iot_gi(bs, s + 2, 0) == 102 && iot_gi(bs, s + 3, 0) == 105
+        && iot_gi(bs, s + 4, 0) == 110 && iot_gi(bs, s + 5, 0) == 105 && iot_gi(bs, s + 6, 0) == 116 && iot_gi(bs, s + 7, 0) == 121;
+
+local iot_parse_token_f64(bs: Vec(int), lo: int, hi: int) -> IotTok {
+    local s0 = loop s { initial p = lo; while s <= hi - lo && p < hi && iot_is_ws(iot_gi(bs, p, 0)); p' = p + 1; }.p;
+    local e0 = loop s { initial p = hi; while s <= hi - lo && p > s0 && iot_is_ws(iot_gi(bs, p - 1, 0)); p' = p - 1; }.p;
+    local qb = iot_gi(bs, s0, 0);
+    local hq = e0 - s0 >= 2 && (qb == 34 || qb == 39) && iot_gi(bs, e0 - 1, 0) == qb;
+    local s = if hq { s0 + 1 } else { s0 }; local e = if hq { e0 - 1 } else { e0 };
+    local len = e - s;
+    local is_null = len <= 0
+        || (len == 4 && iot_gi(bs, s, 0) == 110 && iot_gi(bs, s + 1, 0) == 117 && iot_gi(bs, s + 2, 0) == 108 && iot_gi(bs, s + 3, 0) == 108)
+        || (len == 3 && iot_gi(bs, s, 0) == 78 && iot_gi(bs, s + 1, 0) == 97 && iot_gi(bs, s + 2, 0) == 78)
+        || (len == 8 && iot_is_infinity_8(bs, s))
+        || (len == 9 && (iot_gi(bs, s, 0) == 43 || iot_gi(bs, s, 0) == 45) && iot_is_infinity_8(bs, s + 1));
+    if is_null {
+        IotTok(ok: 1, is_null: 1, val: 0.0)
+    } else {
+        local b0 = iot_gi(bs, s, 0); local neg = b0 == 45; local p0 = if neg || b0 == 43 { s + 1 } else { s };
+        local is_hex = e - p0 >= 3 && iot_gi(bs, p0, 0) == 48 && (iot_gi(bs, p0 + 1, 0) == 120 || iot_gi(bs, p0 + 1, 0) == 88);
+        if is_hex {
+            local hx = loop st { initial p = p0 + 2; initial ok = 1; initial acc = 0.0; while st < e - (p0 + 2) && p < e; local d = iot_hex_val(iot_gi(bs, p, 0)); ok' = if ok != 0 && d >= 0 { 1 } else { 0 }; acc' = if d >= 0 { acc * 16.0 + iot_int_to_f64(d) } else { acc }; p' = p + 1; };
+            IotTok(ok: hx.ok, is_null: 0, val: if neg { 0.0 - hx.acc } else { hx.acc })
+        } else {
+            local lp = loop st {
+                initial p = p0; initial ok = if p0 < e { 1 } else { 0 }; initial dot = false; initial ia = 0.0; initial fa = 0.0; initial fs = 0.1; initial digs = 0;
+                initial in_e = false; initial esgn = 1; initial es_seen = false; initial eval_n = 0; initial edigs = 0;
+                while st < e - p0 && p < e;
+                local b = iot_gi(bs, p, 0);
+                if !in_e {
+                    local is_d = b >= 48 && b <= 57; local is_p = b == 46 && !dot; local is_e = (b == 101 || b == 69) && digs > 0; local d = if is_d { iot_int_to_f64(b - 48) } else { 0.0 };
+                    ia' = if is_d && !dot { ia * 10.0 + d } else { ia }; fa' = if is_d && dot { fa + d * fs } else { fa }; fs' = if is_d && dot { fs * 0.1 } else { fs };
+                    dot' = dot || is_p; digs' = if is_d { digs + 1 } else { digs }; in_e' = is_e; esgn' = esgn; es_seen' = es_seen; eval_n' = eval_n; edigs' = edigs;
+                    ok' = if ok != 0 && (is_d || is_p || is_e) { 1 } else { 0 }; p' = p + 1;
+                } else {
+                    local is_d = b >= 48 && b <= 57; local is_s = (b == 43 || b == 45) && !es_seen && edigs == 0;
+                    ia' = ia; fa' = fa; fs' = fs; dot' = dot; digs' = digs; in_e' = true; esgn' = if is_s && b == 45 { -1 } else { esgn }; es_seen' = es_seen || is_s;
+                    eval_n' = if is_d && eval_n < 10000 { eval_n * 10 + (b - 48) } else { eval_n }; edigs' = if is_d { edigs + 1 } else { edigs };
+                    ok' = if ok != 0 && (is_d || is_s) { 1 } else { 0 }; p' = p + 1;
+                };
+            };
+            local se = lp.esgn * lp.eval_n; local base = lp.ia + lp.fa;
+            local scaled = if !lp.in_e || se == 0 { base } else if se > 308 || se < -324 { 0.0 } else if se < -308 { (base * iot_pow10(-308)) * iot_pow10(se + 308) } else { base * iot_pow10(se) };
+            IotTok(ok: if lp.ok != 0 && lp.digs > 0 && (!lp.in_e || (lp.edigs > 0 && se <= 308)) && iot_is_finite(scaled) { 1 } else { 0 }, is_null: 0, val: if neg { 0.0 - scaled } else { scaled })
+        }
+    }
+}
+
+// --- 1. Strictly O(N) CSV (`delim=44`) & TSV (`delim=9`) Reader (Postel) / Canonical Writer ---
+
+iot_read_delim(raw_bytes: Vec(int), delim: int, has_header: bool) -> IotTable {
+    if raw_bytes.len == 0 || (delim != 44 && delim != 9) { iot_err_tbl(-1) } else {
+        local nm = iot_norm_delim(raw_bytes);
+        local bytes = nm.out; local n = bytes.len;
+        if nm.ok == 0 || n == 0 { iot_err_tbl(-2) } else {
+            local lp = loop step {
+                initial pos = 0; initial seen_hdr = false; initial exp_c = -1;
+                initial ok = 1; initial nr = 0; initial fv: Vec(f64) = []; initial val: Vec(int) = [];
+                while step <= n && pos < n && ok != 0;
+                local sc = loop k {
+                    initial p = pos; initial iq = false; initial ep = n; initial done = false;
+                    while k <= n - pos && p < n && !done;
+                    local b = iot_gi(bytes, p, 0); local nl = !iq && b == 10;
+                    iq' = if b == 34 { !iq } else { iq }; ep' = if nl { p } else { n }; done' = nl; p' = p + 1;
+                };
+                local le = sc.ep; local np = if le < n { le + 1 } else { n };
+                if sc.iq || le == pos {
+                    ok' = if sc.iq { 0 } else { ok }; pos' = np; seen_hdr' = seen_hdr; exp_c' = exp_c; nr' = nr; fv' = fv; val' = val;
+                } else {
+                    local is_hdr = has_header && !seen_hdr;
+                    local row = loop f {
+                        initial fp = pos; initial cols = 0; initial rok = 1; initial rfv = fv; initial rval = val; initial done = false;
+                        while f <= (le - pos) + 1 && !done && rok != 0;
+                        local tok = loop tk {
+                            initial p = fp; initial iq = false; initial stop = false;
+                            while tk <= le - fp && p < le && !stop;
+                            local b = iot_gi(bytes, p, 0); local hit = !iq && b == delim;
+                            iq' = if b == 34 { !iq } else { iq }; stop' = hit; p' = if hit { p } else { p + 1 };
+                        };
+                        local pt = if is_hdr { IotTok(ok: 1, is_null: 0, val: 0.0) } else { iot_parse_token_f64(bytes, fp, tok.p) };
+                        rok' = if rok == 0 || pt.ok == 0 { 0 } else { 1 };
+                        rfv' = if is_hdr { rfv } else { rfv.push(pt.val) };
+                        rval' = if is_hdr { rval } else { rval.push(if pt.is_null != 0 { 0 } else { 1 }) };
+                        cols' = cols + 1; done' = tok.p >= le; fp' = if tok.p < le { tok.p + 1 } else { le };
+                    };
+                    ok' = if row.rok == 0 || (exp_c >= 0 && row.cols != exp_c) { 0 } else { 1 };
+                    exp_c' = if exp_c < 0 { row.cols } else { exp_c };
+                    nr' = if is_hdr { nr } else { nr + 1 }; fv' = row.rfv; val' = row.rval; pos' = np; seen_hdr' = true;
+                };
+            };
+            if lp.ok == 0 || lp.exp_c <= 0 { iot_err_tbl(-2) } else { IotTable(status: 0, n_rows: lp.nr, n_cols: lp.exp_c, fv: lp.fv, valid: lp.val) }
+        }
+    }
+}
+
+iot_to_delim_i(n_rows: int, n_cols: int, vals: Vec(int), valid: Vec(int), delim: int, with_header: bool) -> Vec(int) {
+    if n_rows < 0 || n_cols <= 0 || vals.len != n_rows * n_cols || valid.len != n_rows * n_cols { [] } else {
+        local empty_b: Vec(int) = [];
+        local b0 = if with_header { loop c { initial o: Vec(int) = []; while c < n_cols; o' = iot_push_int_ascii((if c > 0 { o.push(delim) } else { o }).push(99), c); }.o.push(10) } else { empty_b };
+        loop r {
+            initial out = b0; while r < n_rows;
+            local rb = loop c {
+                initial b = out; while c < n_cols; local idx = r * n_cols + c; local b1 = if c > 0 { b.push(delim) } else { b };
+                b' = if iot_gi(valid, idx, 0) != 0 { iot_push_int_ascii(b1, iot_gi(vals, idx, 0)) } else { b1 };
+            }.b;
+            out' = rb.push(10);
+        }.out
+    }
+}
+
+// --- 2. Overflow-Proof 64-bit `ZDF1` Binary Columnar Wire & Fail-Closed Tagged Table Importer ---
+
+local iot_checksum(bytes: Vec(int), count: int) -> int =
+    loop i { initial h = 2166136261; while i < count; h' = bitAnd(bitXor(h, iot_gi(bytes, i, 0)) * 16777619, 4294967295); }.h;
+
+iot_to_columnar_wire(n_rows: int, n_cols: int, dtypes: Vec(int), iv: Vec(int), valid: Vec(int)) -> Vec(int) {
+    local total = n_rows * n_cols;
+    local dt_ok = loop c { initial g = 1; while c < dtypes.len; local d = iot_gi(dtypes, c, -1); g' = if g == 0 || d < 0 || d > 5 { 0 } else { 1 }; }.g;
+    if n_rows < 0 || n_cols <= 0 || dt_ok == 0 || dtypes.len != n_cols || iv.len != total || valid.len != total { [] } else {
+        local h = iot_push_u32(iot_push_u32([90, 68, 70, 49, 1], n_rows), n_cols);
+        local b1 = loop c { initial o = h; while c < n_cols; o' = o.push(iot_gi(dtypes, c, 0)); }.o;
+        local b2 = loop i { initial o = b1; while i < total; o' = o.push(if iot_gi(valid, i, 0) != 0 { 1 } else { 0 }); }.o;
+        local b3 = loop i { initial o = b2; while i < total; o' = iot_push_i64(o, iot_gi(iv, i, 0)); }.o;
+        iot_push_u32(b3, iot_checksum(b3, b3.len))
+    }
+}
+
+iot_read_columnar_wire(wire: Vec(int)) -> IotWireTable {
+    local wlen = wire.len;
+    local bytes_ok = loop i { initial g = 1; while i < wlen && g != 0; local b = iot_gi(wire, i, -1); g' = if b < 0 || b > 255 { 0 } else { 1 }; }.g;
+    if bytes_ok == 0 || wlen < 17 || iot_gi(wire, 0, 0) != 90 || iot_gi(wire, 1, 0) != 68 || iot_gi(wire, 2, 0) != 70 || iot_gi(wire, 3, 0) != 49 || iot_gi(wire, 4, 0) != 1 {
+        IotWireTable(status: -1, n_rows: 0, n_cols: 0, dtypes: [], iv: [], valid: [])
+    } else {
+        local nr = iot_read_u32(wire, 5); local nc = iot_read_u32(wire, 9);
+        if nc <= 0 || nc > wlen - 17 {
+            IotWireTable(status: -1, n_rows: 0, n_cols: 0, dtypes: [], iv: [], valid: [])
+        } else {
+            local rem = wlen - 17 - nc; local cells = rem div 9; local blen = wlen - 4;
+            if (rem mod 9) != 0 || (cells mod nc) != 0 || nr != (cells div nc) || iot_checksum(wire, blen) != iot_read_u32(wire, blen) {
+                IotWireTable(status: -1, n_rows: 0, n_cols: 0, dtypes: [], iv: [], valid: [])
+            } else {
+                local dts = loop c { initial o: Vec(int) = []; initial ok = 1; while c < nc; local d = iot_gi(wire, 13 + c, -1); ok' = if ok == 0 || d < 0 || d > 5 { 0 } else { 1 }; o' = o.push(d); };
+                local val = loop i { initial o: Vec(int) = []; initial ok = 1; while i < cells; local v = iot_gi(wire, 13 + nc + i, -1); ok' = if ok == 0 || (v != 0 && v != 1) { 0 } else { 1 }; o' = o.push(v); };
+                if dts.ok == 0 || val.ok == 0 { IotWireTable(status: -1, n_rows: 0, n_cols: 0, dtypes: [], iv: [], valid: []) } else {
+                    IotWireTable(status: 0, n_rows: nr, n_cols: nc, dtypes: dts.o, iv: loop i { initial o: Vec(int) = []; while i < cells; o' = o.push(iot_read_i64(wire, 13 + nc + cells + i * 8)); }.o, valid: val.o)
+                }
+            }
+        }
+    }
+}
+
+iot_import_tagged_table(tags: Vec(int), iv: Vec(int), fv: Vec(f64), n_rows: int, n_cols: int) -> IotTable {
+    local total = n_rows * n_cols;
+    if n_rows <= 0 || n_cols <= 0 || tags.len != total || iv.len != total || fv.len != total { iot_err_tbl(-1) } else {
+        local ok = loop c {
+            initial g = 1; while c < n_cols;
+            local ck = loop r {
+                initial seen = -1; initial cok = 1; while r < n_rows;
+                local idx = r * n_cols + c; local t = iot_gi(tags, idx, -1); local vi = iot_gi(iv, idx, 0);
+                local bad_b = t == 1 && vi != 0 && vi != 1;
+                local bad_i = t == 2 && (vi > 9007199254740992 || vi < -9007199254740992);
+                seen' = if t > 0 && seen < 0 { t } else { seen };
+                cok' = if cok == 0 || t < 0 || t > 3 || bad_b || bad_i || (t > 0 && seen > 0 && t != seen) { 0 } else { 1 };
+            }.cok;
+            g' = if g == 0 || ck == 0 { 0 } else { 1 };
+        }.g;
+        if ok == 0 { iot_err_tbl(-2) } else {
+            local out = loop i {
+                initial ofv: Vec(f64) = []; initial ov: Vec(int) = []; while i < total;
+                local t = iot_gi(tags, i, 0); local xf = iot_gf(fv, i, 0.0);
+                local f_ok = t == 3 && !(xf != xf);
+                ofv' = ofv.push(if f_ok { xf } else if t == 1 || t == 2 { iot_int_to_f64(iot_gi(iv, i, 0)) } else { 0.0 });
+                ov' = ov.push(if t == 0 || (t == 3 && !f_ok) { 0 } else { 1 });
+            };
+            IotTable(status: 0, n_rows: n_rows, n_cols: n_cols, fv: out.ofv, valid: out.ov)
+        }
+    }
+}
+
+// --- 3. Zero-Copy Numeric Matrix Bridge (`to_matrix`, `zscore`, `cov`, `corr`, `matmul`, Cholesky `ols_fit`) ---
+
+iot_df_to_matrix(fv: Vec(f64), valid: Vec(int), n_rows: int, n_cols: int) -> IotMatrix {
+    local total = n_rows * n_cols;
+    if n_rows <= 0 || n_cols <= 0 || fv.len != total || valid.len != total { iot_err_mat(-1) } else {
+        local ok = loop i { initial g = 1; while i < total; g' = if g == 0 || iot_gi(valid, i, 0) == 0 || !iot_is_finite(iot_gf(fv, i, 0.0)) { 0 } else { 1 }; }.g;
+        if ok == 0 { iot_err_mat(-1) } else { IotMatrix(status: 0, rows: n_rows, cols: n_cols, data: fv) }
+    }
+}
+iot_df_from_matrix(m: IotMatrix) -> IotTable =
+    if m.status != 0 { iot_err_tbl(-1) } else {
+        IotTable(status: 0, n_rows: m.rows, n_cols: m.cols, fv: m.data, valid: loop i { initial o: Vec(int) = []; while i < m.data.len; o' = o.push(1); }.o)
+    };
+
+iot_zscore(m: IotMatrix) -> IotMatrix {
+    local nr = m.rows; local nc = m.cols;
+    if m.status != 0 || nr < 2 || nc <= 0 { iot_err_mat(-2) } else {
+        local st = loop c {
+            initial ms: Vec(f64) = []; initial sds: Vec(f64) = []; initial ok = 1; while c < nc;
+            local mn = iot_col_mean(m.data, nr, nc, c);
+            local sd = iot_sqrt_f64(iot_neumaier_dot(m.data, c, nc, mn, m.data, c, nc, mn, nr) / iot_int_to_f64(nr - 1));
+            ok' = if ok == 0 || sd <= 1e-12 { 0 } else { 1 }; ms' = ms.push(mn); sds' = sds.push(sd);
+        };
+        if st.ok == 0 { iot_err_mat(-2) } else {
+            IotMatrix(status: 0, rows: nr, cols: nc, data: loop idx { initial o: Vec(f64) = []; while idx < nr * nc; local c = idx mod nc; o' = o.push((iot_gf(m.data, idx, 0.0) - iot_gf(st.ms, c, 0.0)) / iot_gf(st.sds, c, 1.0)); }.o)
+        }
+    }
+}
+
+iot_cov_or_corr(m: IotMatrix, normalize_corr: bool) -> IotMatrix {
+    local nr = m.rows; local nc = m.cols;
+    if m.status != 0 || nr < 2 || nc <= 0 { iot_err_mat(-2) } else {
+        local means = loop c { initial ms: Vec(f64) = []; while c < nc; ms' = ms.push(iot_col_mean(m.data, nr, nc, c)); }.ms;
+        local cov_raw = loop idx {
+            initial o: Vec(f64) = []; while idx < nc * nc; local ci = idx div nc; local cj = idx mod nc;
+            o' = o.push(iot_neumaier_dot(m.data, ci, nc, iot_gf(means, ci, 0.0), m.data, cj, nc, iot_gf(means, cj, 0.0), nr) / iot_int_to_f64(nr - 1));
+        }.o;
+        if !normalize_corr { IotMatrix(status: 0, rows: nc, cols: nc, data: cov_raw) } else {
+            local corr = loop idx {
+                initial o: Vec(f64) = []; initial ok = 1; while idx < nc * nc; local ci = idx div nc; local cj = idx mod nc;
+                local d = iot_sqrt_f64(iot_gf(cov_raw, ci * nc + ci, 0.0)) * iot_sqrt_f64(iot_gf(cov_raw, cj * nc + cj, 0.0));
+                ok' = if ok == 0 || d <= 1e-12 { 0 } else { 1 }; o' = o.push(if d > 1e-12 { iot_gf(cov_raw, idx, 0.0) / d } else { 0.0 });
+            };
+            if corr.ok == 0 { iot_err_mat(-2) } else { IotMatrix(status: 0, rows: nc, cols: nc, data: corr.o) }
+        }
+    }
+}
+
+iot_matmul(a: IotMatrix, b: IotMatrix) -> IotMatrix {
+    local m = a.rows; local k = a.cols; local n = b.cols;
+    if a.status != 0 || b.status != 0 || k != b.rows || m <= 0 || k <= 0 || n <= 0 { iot_err_mat(-1) } else {
+        IotMatrix(status: 0, rows: m, cols: n, data: loop idx { initial o: Vec(f64) = []; while idx < m * n; o' = o.push(iot_neumaier_dot(a.data, (idx div n) * k, 1, 0.0, b.data, idx mod n, n, 0.0, k)); }.o)
+    }
+}
+
+iot_ols_fit(x: IotMatrix, y: Vec(f64)) -> IotOlsFit {
+    local nr = x.rows; local p = x.cols;
+    local y_ok = loop r { initial g = 1; while r < y.len && g != 0; g' = if iot_is_finite(iot_gf(y, r, 0.0)) { 1 } else { 0 }; }.g;
+    if x.status != 0 || y_ok == 0 || y.len != nr || nr < p || p <= 0 { IotOlsFit(status: -3, beta: [], r2: 0.0) } else {
+        local xtx = loop idx { initial o: Vec(f64) = []; while idx < p * p; o' = o.push(iot_neumaier_dot(x.data, idx div p, p, 0.0, x.data, idx mod p, p, 0.0, nr)); }.o;
+        local xty = loop ci { initial o: Vec(f64) = []; while ci < p; o' = o.push(iot_neumaier_dot(x.data, ci, p, 0.0, y, 0, 1, 0.0, nr)); }.o;
+        local chol = loop i {
+            initial l = iot_fill_f(p * p, 0.0); initial ok = 1; while i < p && ok != 0;
+            local row = loop j {
+                initial ll = l; initial rok = ok; while j <= i && rok != 0;
+                local diff = iot_gf(xtx, i * p + j, 0.0) - iot_neumaier_dot(ll, i * p, 1, 0.0, ll, j * p, 1, 0.0, j);
+                if i == j { rok' = if diff <= 1e-12 { 0 } else { 1 }; ll' = if diff > 1e-12 { iot_sf(ll, i * p + j, iot_sqrt_f64(diff)) } else { ll }; }
+                else { local dg = iot_gf(ll, j * p + j, 0.0); rok' = if dg <= 1e-12 { 0 } else { 1 }; ll' = if dg > 1e-12 { iot_sf(ll, i * p + j, diff / dg) } else { ll }; };
+            };
+            l' = row.ll; ok' = row.rok;
+        };
+        if chol.ok == 0 { IotOlsFit(status: -3, beta: [], r2: 0.0) } else {
+            local z = loop i { initial zv = iot_fill_f(p, 0.0); while i < p; zv' = iot_sf(zv, i, (iot_gf(xty, i, 0.0) - iot_neumaier_dot(chol.l, i * p, 1, 0.0, zv, 0, 1, 0.0, i)) / iot_gf(chol.l, i * p + i, 1.0)); }.zv;
+            local beta = loop step { initial bv = iot_fill_f(p, 0.0); while step < p; local i = p - 1 - step; bv' = iot_sf(bv, i, (iot_gf(z, i, 0.0) - iot_neumaier_dot(chol.l, (i + 1) * p + i, p, 0.0, bv, i + 1, 1, 0.0, p - 1 - i)) / iot_gf(chol.l, i * p + i, 1.0)); }.bv;
+            local ym = iot_col_mean(y, nr, 1, 0);
+            local fit = loop r {
+                initial ssr = 0.0; initial sst = 0.0; while r < nr;
+                local yr = iot_gf(y, r, 0.0); local e = yr - iot_neumaier_dot(x.data, r * p, 1, 0.0, beta, 0, 1, 0.0, p); local d = yr - ym;
+                ssr' = ssr + e * e; sst' = sst + d * d;
+            };
+            local r2 = if fit.sst > 1e-12 { 1.0 - fit.ssr / fit.sst } else if fit.ssr <= 1e-12 { 1.0 } else { 0.0 };
+            IotOlsFit(status: 0, beta: beta, r2: r2)
+        }
+    }
+}
+
+iot_bench_tsv_matrix_cov(n: int) -> int {
+    local count = if n < 16 { 16 } else { n };
+    local raw_i = loop i {
+        initial vs: Vec(int) = []; initial ok: Vec(int) = []; while i < count * 3; local r = i div 3; local c = i mod 3;
+        vs' = vs.push(if c == 0 { r + 1 } else if c == 1 { (r * 3) mod 47 + 2 } else { (r * 7) mod 53 - 20 }); ok' = ok.push(1);
+    };
+    local tbl = iot_read_delim(iot_to_delim_i(count, 3, raw_i.vs, raw_i.ok, 9, true), 9, true);
+    local mat = iot_df_to_matrix(tbl.fv, tbl.valid, tbl.n_rows, tbl.n_cols);
+    local zs = iot_zscore(mat); local cv = iot_cov_or_corr(mat, false);
+    tbl.n_rows + zs.rows + cv.rows * cv.cols
+}
+
+iot_self_check() -> int {
+    local t1 = iot_read_delim(iot_to_delim_i(2, 2, [10, 20, 30, 0], [1, 1, 1, 0], 44, true), 44, true);
+    local wire = iot_to_columnar_wire(2, 2, [0, 0], [-5000000000, 12, 0, 9999999999], [1, 1, 0, 1]);
+    local tw = iot_read_columnar_wire(wire);
+    local ok1 = if t1.status == 0 && tw.status == 0 && iot_gi(tw.iv, 0, 0) == -5000000000 && iot_gi(tw.iv, 3, 0) == 9999999999 && iot_gi(tw.valid, 2, 1) == 0 { 1 } else { 0 };
+    local ols = iot_ols_fit(iot_df_to_matrix([1.0, 1.0, 1.0, 2.0, 1.0, 3.0, 1.0, 4.0], [1, 1, 1, 1, 1, 1, 1, 1], 4, 2), [5.0, 8.0, 11.0, 14.0]);
+    local bad_ols = iot_ols_fit(iot_df_to_matrix([1.0, 2.0, 2.0, 4.0, 3.0, 6.0], [1, 1, 1, 1, 1, 1], 3, 2), [1.0, 2.0, 3.0]);
+    local ok2 = if ols.status == 0 && iot_abs_f(iot_gf(ols.beta, 0, 0.0) - 2.0) < 1e-9 && iot_abs_f(iot_gf(ols.beta, 1, 0.0) - 3.0) < 1e-9 && bad_ols.status == -3 { 1 } else { 0 };
+    (ok1 + ok2) * 10000 + wire.len
+}
+
+main() -> int = iot_self_check();

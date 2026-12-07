@@ -1,0 +1,111 @@
+// Cross-tooling facade composition & RFC-8259 summary emitter for `R9-01b/tooling-suite`
+// (`zed/tooling/tooling_tests/cross_compose.zed`).
+//
+// Composes directly atop the lightweight facades (`repl.zed`, `doc_cover/verdict_cache.zed`,
+// `sketchbook.zed`, `live_debug.zed`, and `tooling_tests/merge_driver.zed`) so a single
+// standalone stripped AOT ELF (< 1 MB) proves 4-way differential parity across every
+// R9-01b tooling pillar simultaneously.
+
+local cc_digit(d: int) -> Utf8String = match d {
+    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
+    5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9",
+};
+
+local cc_int_str(n: int) -> Utf8String =
+    if n == 0 {
+        "0"
+    } else if n == -9223372036854775807 - 1 {
+        "-9223372036854775808"
+    } else {
+        local neg = n < 0;
+        local an = if neg { 0 - n } else { n };
+        local s = loop {
+            initial x = an;
+            initial out = "";
+            while x > 0;
+            out' = cc_digit(x mod 10) ++ out;
+            x' = x div 10;
+        }.out;
+        if neg { "-" ++ s } else { s }
+    };
+
+ts_cross_compose_json(
+    repl_ok: bool,
+    cache_ok: bool,
+    sketch_ok: bool,
+    live_debug_ok: bool,
+    merge_json: Utf8String,
+    merged_digest: int,
+) -> Utf8String =
+    "{\"schema\":\"zed.r9_01b_tooling_suite.v1\""
+        ++ ",\"repl_ok\":" ++ (if repl_ok { "true" } else { "false" })
+        ++ ",\"verdict_cache_ok\":" ++ (if cache_ok { "true" } else { "false" })
+        ++ ",\"sketchbook_ok\":" ++ (if sketch_ok { "true" } else { "false" })
+        ++ ",\"live_debug_ok\":" ++ (if live_debug_ok { "true" } else { "false" })
+        ++ ",\"merged_digest\":" ++ cc_int_str(merged_digest)
+        ++ ",\"merge_driver\":" ++ merge_json ++ "}";
+
+// Exercises REPL script/command/caps + alpha-ZIR verdict cache + Sketchbook facade +
+// Live-Debug facade + 3-way semantic merge driver in one composable 4-way check.
+ts_cross_compose_self_check() -> (bool, int, int, int, int, int) = {
+    // 1. REPL & Script Runner (`repl.zed`): comment-insensitive alpha_hash, `:type`/`:doc`, cap denial.
+    local repl_chk = repl_facade_self_check();
+    local doc_ok = match repl_doc_summary(5) { #notFound -> false, _ -> true };
+    local ty_ok = match repl_type_name(1) { #invalidTypeTag -> false, _ -> true };
+    local repl_ok = repl_chk == 42 && doc_ok && ty_ok;
+
+    // 2. Alpha-ZIR Verdict Cache (`doc_cover/verdict_cache.zed`): hit, `--no-cache`, impure refusal, GC.
+    local ah1 = match compute_alpha_zir_hash([1, 2, 3], [0, 1, 2], [0, 0, 1], [10, 20, 30]) {
+        #invalidZirStream -> -1,
+        h -> h,
+    };
+    local ah2 = match compute_alpha_zir_hash([1, 2, 4], [0, 1, 2], [0, 0, 1], [10, 20, 30]) {
+        #invalidZirStream -> -1,
+        h -> h,
+    };
+    local k1 = VerdictKey(
+        kind: #test, alpha_zir_hash: ah1, target_profile: 1,
+        rt_abi_hash: 77, diag_build_mode: 0, fixtures_digest: 501, seed: 42,
+    );
+    local k2 = VerdictKey(
+        kind: #doc, alpha_zir_hash: ah2, target_profile: 1,
+        rt_abi_hash: 77, diag_build_mode: 0, fixtures_digest: 501, seed: 42,
+    );
+    local pure_c = classify_purity(PurityFacts(
+        reads_external: false, writes_external: false,
+        uses_nondet_clock: false, ports_bound_to_det_doubles: false,
+    ));
+    local imp_c = classify_purity(PurityFacts(
+        reads_external: true, writes_external: false,
+        uses_nondet_clock: false, ports_bound_to_det_doubles: false,
+    ));
+    local vc0 = verdict_cache_new();
+    local st1 = verdict_cache_store(vc0, k1, pure_c, true, 100, false);
+    local st2 = verdict_cache_store(st1[0], k2, pure_c, true, 200, false);
+    local st_imp = verdict_cache_store(st2[0], k1, imp_c, true, 300, false);
+    local hit1 = verdict_cache_lookup(st_imp[0], k1, pure_c, false);
+    local byp1 = verdict_cache_lookup(hit1[0], k1, pure_c, true);
+    local hit_ok = match hit1[1] { #hit(p, d) -> p && d == 100, _ -> false };
+    local byp_ok = match byp1[1] { #bypassNoCache -> true, _ -> false };
+    local gc1 = verdict_cache_gc_retain(byp1[0], [verdict_key_digest(k1)]);
+    local cache_ok = ah1 >= 0 && ah2 >= 0 && ah1 != ah2 && st1[1] && st2[1]
+        && !st_imp[1] && hit_ok && byp_ok && verdict_cache_len(gc1) == 1;
+
+    // 3. Sketchbook IDE facade (`sketchbook.zed`) + Live-Debug facade (`live_debug.zed`).
+    local sk_chk = sketch_facade_self_check();
+    local ld_chk = live_debug_facade_self_check();
+    local sketch_ok = sk_chk > 100;
+    local live_debug_ok = ld_chk > 80 && ld_verify_release_bit_invariance(12345, 67890, 12345, 67890);
+
+    // 4. Semantic 3-way merge driver (`merge_driver.zed`) + unified RFC-8259 JSON summary.
+    local mchk = md_merge_self_check();
+    local b_it = MergeItem(decl_id: 1, order_rank: 0, sig_hash: 7, alpha_zir_hash: ah1, canon_text_hash: 900, body_id: 1);
+    local o_it = MergeItem(decl_id: 1, order_rank: 0, sig_hash: 7, alpha_zir_hash: ah1, canon_text_hash: 999, body_id: 2);
+    local t_it = MergeItem(decl_id: 1, order_rank: 0, sig_hash: 7, alpha_zir_hash: ah2, canon_text_hash: 888, body_id: 3);
+    local mres = md_merge_units([b_it], [o_it], [t_it]);
+    local m_json = md_result_to_json(mres);
+    local u_json = ts_cross_compose_json(repl_ok, cache_ok, sketch_ok, live_debug_ok, m_json, mres.merged_digest);
+    local all_ok = repl_ok && cache_ok && sketch_ok && live_debug_ok
+        && mchk[0] && mres.ok && mres.theirs_edits == 1 && mres.noise_resolved == 1 && len(u_json) > 200;
+    (all_ok, repl_chk, verdict_cache_len(gc1), mres.noise_resolved, mres.theirs_edits, mchk[4])
+};
