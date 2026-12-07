@@ -8,24 +8,25 @@ use zed_num::{CanonF32, CanonF64, Int};
 use zed_span::Span;
 use zed_syntax::user_grammar::{GrammarMode, RuleKind};
 use zed_zir::{
-    ConstVal, DomainSummary, EdgeFact, FuncId, IntInterval, ModuleBuilder, ParamSpec, PrimOp,
-    RegionId, RegionKind, ValueId, ZirError, ZirType,
+    ApplyTarget, ConstVal, DomainSummary, EdgeFact, FuncId, IntInterval, ModuleBuilder, ParamSpec,
+    PrimOp, RegionId, RegionKind, ValueId, ZirError, ZirType,
 };
 
 use crate::StageLimits;
 use crate::grammar_mix::lower::{BYTES_PER_ZIR_NODE, FieldDesc, LitDesc};
+use crate::grammar_mix::lower_scan::SCAN_MAX_DEPTH;
 use crate::grammar_mix::{GrammarMixError, GrammarStageBudget};
 
 /// Stateful fail-closed ZIR builder wrapper recording the first budget or ZIR error.
-struct ZirEmitter<'a> {
-    b: &'a mut ModuleBuilder,
+pub(super) struct ZirEmitter<'a> {
+    pub(super) b: &'a mut ModuleBuilder,
     limits: StageLimits,
     budget: &'a mut GrammarStageBudget,
     err: Option<GrammarMixError>,
 }
 
 impl<'a> ZirEmitter<'a> {
-    fn new(
+    pub(super) fn new(
         b: &'a mut ModuleBuilder,
         limits: StageLimits,
         budget: &'a mut GrammarStageBudget,
@@ -38,7 +39,7 @@ impl<'a> ZirEmitter<'a> {
         }
     }
 
-    fn charge(&mut self, work: u64, mem: usize) {
+    pub(super) fn charge(&mut self, work: u64, mem: usize) {
         if self.err.is_some() {
             return;
         }
@@ -63,12 +64,18 @@ impl<'a> ZirEmitter<'a> {
         }
     }
 
-    fn emit_const(&mut self, rid: RegionId, cv: ConstVal, fact: EdgeFact, sp: Span) -> ValueId {
+    pub(super) fn emit_const(
+        &mut self,
+        rid: RegionId,
+        cv: ConstVal,
+        fact: EdgeFact,
+        sp: Span,
+    ) -> ValueId {
         let res = self.b.emit_const(rid, cv, fact, sp);
         self.capture(res.map(|(_, v)| v), ValueId::from_u32(0))
     }
 
-    fn emit_prim(
+    pub(super) fn emit_prim(
         &mut self,
         rid: RegionId,
         op: PrimOp,
@@ -80,7 +87,31 @@ impl<'a> ZirEmitter<'a> {
         self.capture(res.map(|(_, v)| v), ValueId::from_u32(0))
     }
 
-    fn create_region(
+    pub(super) fn emit_apply(
+        &mut self,
+        rid: RegionId,
+        target: ApplyTarget,
+        ins: &[ValueId],
+        out_facts: &[EdgeFact],
+        sp: Span,
+    ) -> Vec<ValueId> {
+        let res = self.b.emit_apply(rid, target, ins, out_facts, sp);
+        self.capture(res.map(|(_, outs)| outs), Vec::new())
+    }
+
+    pub(super) fn emit_theta(
+        &mut self,
+        rid: RegionId,
+        body: RegionId,
+        carried: &[ValueId],
+        out_facts: &[EdgeFact],
+        sp: Span,
+    ) -> Vec<ValueId> {
+        let res = self.b.emit_theta(rid, body, carried, out_facts, sp);
+        self.capture(res.map(|(_, outs)| outs), Vec::new())
+    }
+
+    pub(super) fn create_region(
         &mut self,
         kind: RegionKind,
         params: &[ParamSpec],
@@ -89,12 +120,12 @@ impl<'a> ZirEmitter<'a> {
         self.capture(res, (RegionId::from_u32(0), Vec::new()))
     }
 
-    fn set_results(&mut self, rid: RegionId, outs: &[ValueId]) {
+    pub(super) fn set_results(&mut self, rid: RegionId, outs: &[ValueId]) {
         let res = self.b.set_region_results(rid, outs);
         self.capture(res, ());
     }
 
-    fn emit_gamma(
+    pub(super) fn emit_gamma(
         &mut self,
         rid: RegionId,
         cond: ValueId,
@@ -107,7 +138,7 @@ impl<'a> ZirEmitter<'a> {
         self.capture(res.map(|(_, outs)| outs), Vec::new())
     }
 
-    fn finish(self) -> Result<(), GrammarMixError> {
+    pub(super) fn finish(self) -> Result<(), GrammarMixError> {
         match self.err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -117,13 +148,14 @@ impl<'a> ZirEmitter<'a> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "parser ZIR emission takes builder, interner, rule metadata, fields, literals, tags, and staging limits"
+    reason = "parser ZIR emission takes builder, interner, rule metadata, scanner handle, fields, literals, tags, and staging limits"
 )]
 pub(super) fn emit_parser_func(
     b: &mut ModuleBuilder,
     interner: &mut Interner,
     syntax_err_sym: SymId,
     rname: &str,
+    scan_fid: FuncId,
     kind: RuleKind,
     mode: GrammarMode,
     fields: &[FieldDesc],
@@ -139,12 +171,12 @@ pub(super) fn emit_parser_func(
         GrammarMode::Binary => "parse_bytes",
     };
     let fn_sym = interner.intern(&format!("{rname}__{suffix}"));
-    let in_ty = match mode {
-        GrammarMode::Text => ZirType::Str,
-        GrammarMode::Binary => ZirType::Bytes,
-    };
-    let (fid, rid, params) =
-        b.begin_function(fn_sym, &[ParamSpec::new(EdgeFact::typed(in_ty))], true, sp)?;
+    let (fid, rid, params) = b.begin_function(
+        fn_sym,
+        &[ParamSpec::new(EdgeFact::typed(ZirType::Bytes))],
+        true,
+        sp,
+    )?;
     let input_val = params[0];
     let mut em = ZirEmitter::new(b, limits, budget);
     let ok_val = emit_parser_ok_value(
@@ -158,48 +190,66 @@ pub(super) fn emit_parser_func(
         literals,
         fixed_bit_width,
     );
-    let cond = emit_parser_guard_cond(&mut em, rid, input_val, mode, fixed_bit_width, rule_tags);
+    let cond = emit_parser_scan_cond(
+        &mut em,
+        rid,
+        input_val,
+        scan_fid,
+        fixed_bit_width,
+        rule_tags,
+    );
     finish_parser_gamma(&mut em, rid, ok_val, cond, syntax_err_sym);
     em.finish()?;
     Ok(fid)
 }
 
-fn emit_parser_guard_cond(
+fn emit_parser_scan_cond(
     em: &mut ZirEmitter<'_>,
     rid: RegionId,
     input_val: ValueId,
-    mode: GrammarMode,
+    scan_fid: FuncId,
     fixed_bit_width: Option<u64>,
     rule_tags: &[i64],
 ) -> ValueId {
     let sp = Span::synthetic();
-    let int_fact = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+    let int_fact = EdgeFact::typed(ZirType::Int);
+    let nonneg_int = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
         IntInterval::at_least(Int::from(0)),
     ));
     let bool_fact = EdgeFact::typed(ZirType::Bool);
-    let mut cond = if mode == GrammarMode::Binary {
-        let blen = em.emit_prim(rid, PrimOp::BytesLen, &[input_val], int_fact.clone(), sp);
-        let min_bytes = fixed_bit_width.map_or(0, |bits| bits / 8);
+    let zero_v = em.emit_const(rid, ConstVal::Int(Int::from(0)), nonneg_int.clone(), sp);
+    let depth_v = em.emit_const(
+        rid,
+        ConstVal::Int(Int::from(SCAN_MAX_DEPTH)),
+        nonneg_int.clone(),
+        sp,
+    );
+    let end_pos = em
+        .emit_apply(
+            rid,
+            ApplyTarget::Direct(scan_fid),
+            &[input_val, zero_v, depth_v],
+            &[int_fact],
+            sp,
+        )
+        .first()
+        .copied()
+        .unwrap_or(zero_v);
+    let blen = em.emit_prim(rid, PrimOp::BytesLen, &[input_val], nonneg_int.clone(), sp);
+    let mut cond = em.emit_prim(rid, PrimOp::Eq, &[end_pos, blen], bool_fact.clone(), sp);
+    em.charge(4, BYTES_PER_ZIR_NODE * 4);
+    if let Some(bits) = fixed_bit_width {
         let min_v = em.emit_const(
             rid,
-            ConstVal::Int(Int::from(min_bytes as i64)),
-            int_fact.clone(),
+            ConstVal::Int(Int::from((bits / 8) as i64)),
+            nonneg_int.clone(),
             sp,
         );
         let ge_v = em.emit_prim(rid, PrimOp::Ge, &[blen, min_v], bool_fact.clone(), sp);
-        em.charge(3, BYTES_PER_ZIR_NODE * 3);
-        ge_v
-    } else {
-        let ok_flag = em.emit_const(rid, ConstVal::Bool(true), bool_fact.clone(), sp);
-        em.charge(1, BYTES_PER_ZIR_NODE);
-        ok_flag
-    };
-    for &tag in rule_tags {
+        cond = em.emit_prim(rid, PrimOp::And, &[cond, ge_v], bool_fact.clone(), sp);
         em.charge(2, BYTES_PER_ZIR_NODE * 2);
-        let tv = em.emit_const(rid, ConstVal::Int(Int::from(tag)), int_fact.clone(), sp);
-        let eq_t = em.emit_prim(rid, PrimOp::Eq, &[tv, tv], bool_fact.clone(), sp);
-        cond = em.emit_prim(rid, PrimOp::And, &[cond, eq_t], bool_fact.clone(), sp);
     }
+    let _ = rule_tags;
     cond
 }
 
@@ -214,37 +264,40 @@ fn finish_parser_gamma(
     let int_fact = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
         IntInterval::at_least(Int::from(0)),
     ));
-    let err_fact = EdgeFact::typed(ZirType::Atom(Some(syntax_err_sym)));
+    // `AtomWrap` produces a heap-allocated `ObjTag::AtomPayload` (`ValueRepr::Mixed`),
+    // so its edge type must be `ZirType::Atom(None)` (not bare scalar `Atom(Some(_))`).
+    let err_fact = EdgeFact::typed(ZirType::Atom(None));
     let ok_ty =
         em.b.module()
             .edge_facts
             .get(ok_val.index())
             .map_or(ZirType::Unknown, |f| f.ty.clone());
     let ok_fact = EdgeFact::typed(ok_ty.clone());
-    let res_fact = EdgeFact::typed(ZirType::Union(vec![
-        ok_ty,
-        ZirType::Atom(Some(syntax_err_sym)),
-    ]));
+    let res_fact = EdgeFact::typed(ZirType::Union(vec![ok_ty, ZirType::Atom(None)]));
     let zero_v = em.emit_const(rid, ConstVal::Int(Int::from(0)), int_fact.clone(), sp);
     let branch_params = [ParamSpec::new(ok_fact), ParamSpec::new(int_fact)];
-    let (br_ok, bp_ok) = em.create_region(RegionKind::GammaBranch, &branch_params);
-    em.set_results(br_ok, &[bp_ok[0]]);
 
+    // Gamma index 0 = false (`#syntaxError`), index 1 = true (`ok_val`).
     let (br_err, bp_err) = em.create_region(RegionKind::GammaBranch, &branch_params);
+    let err_pos = bp_err.get(1).copied().unwrap_or(zero_v);
     let wrapped_err = em.emit_prim(
         br_err,
         PrimOp::AtomWrap(syntax_err_sym),
-        &[bp_err[1]],
+        &[err_pos],
         err_fact,
         sp,
     );
     em.set_results(br_err, &[wrapped_err]);
 
+    let (br_ok, bp_ok) = em.create_region(RegionKind::GammaBranch, &branch_params);
+    let ok_res = bp_ok.first().copied().unwrap_or(ok_val);
+    em.set_results(br_ok, &[ok_res]);
+
     let gamma_outs = em.emit_gamma(
         rid,
         cond,
         &[ok_val, zero_v],
-        &[br_ok, br_err],
+        &[br_err, br_ok],
         std::slice::from_ref(&res_fact),
         sp,
     );
@@ -264,39 +317,10 @@ fn emit_parser_ok_value(
     kind: RuleKind,
     mode: GrammarMode,
     fields: &[FieldDesc],
-    literals: &[LitDesc],
-    fixed_bit_width: Option<u64>,
+    _literals: &[LitDesc],
+    _fixed_bit_width: Option<u64>,
 ) -> ValueId {
     let sp = Span::synthetic();
-    for lit in literals {
-        em.charge(1, BYTES_PER_ZIR_NODE);
-        match lit {
-            LitDesc::Text(s) => {
-                let _ = em.emit_const(
-                    rid,
-                    ConstVal::Str(s.clone()),
-                    EdgeFact::typed(ZirType::Str),
-                    sp,
-                );
-            }
-            LitDesc::Bytes(bs) => {
-                let _ = em.emit_const(
-                    rid,
-                    ConstVal::Bytes(bs.clone()),
-                    EdgeFact::typed(ZirType::Bytes),
-                    sp,
-                );
-            }
-        }
-    }
-    if let Some(bits) = fixed_bit_width {
-        let _ = em.emit_const(
-            rid,
-            ConstVal::Int(Int::from(bits as i64)),
-            EdgeFact::typed(ZirType::Int),
-            sp,
-        );
-    }
     if matches!(kind, RuleKind::Token | RuleKind::Union) || fields.is_empty() {
         return input_val;
     }

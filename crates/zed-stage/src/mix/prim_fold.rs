@@ -320,7 +320,7 @@ impl MixEngine<'_> {
             PrimOp::Sub if cb.is_some_and(|c| is_const_int(c, 0)) => {
                 self.forward_identity_val(rw, a, out, span)
             }
-            PrimOp::Sub if same_ssa => {
+            PrimOp::Sub if same_ssa && self.is_definitely_total_non_atom(a) => {
                 self.record_const_val(out, ConstVal::Int(Int::from(0)));
                 self.stats.folded_values += 1;
                 true
@@ -332,8 +332,10 @@ impl MixEngine<'_> {
                 self.forward_identity_val(rw, b, out, span)
             }
             PrimOp::Mul
-                if ca.is_some_and(|c| is_const_int(c, 0))
-                    || cb.is_some_and(|c| is_const_int(c, 0)) =>
+                if (ca.is_some_and(|c| is_const_int(c, 0))
+                    && self.is_definitely_total_non_atom(b))
+                    || (cb.is_some_and(|c| is_const_int(c, 0))
+                        && self.is_definitely_total_non_atom(a)) =>
             {
                 self.record_const_val(out, ConstVal::Int(Int::from(0)));
                 self.stats.folded_values += 1;
@@ -371,13 +373,25 @@ impl MixEngine<'_> {
                 self.forward_identity_val(rw, b, out, span)
             }
             (PrimOp::And, Some(ConstVal::Bool(false)), _)
-            | (PrimOp::And, _, Some(ConstVal::Bool(false))) => {
+                if self.is_definitely_total_non_atom(b) =>
+            {
                 self.record_const_val(out, ConstVal::Bool(false));
                 self.stats.folded_values += 1;
                 true
             }
-            (PrimOp::Or, Some(ConstVal::Bool(true)), _)
-            | (PrimOp::Or, _, Some(ConstVal::Bool(true))) => {
+            (PrimOp::And, _, Some(ConstVal::Bool(false)))
+                if self.is_definitely_total_non_atom(a) =>
+            {
+                self.record_const_val(out, ConstVal::Bool(false));
+                self.stats.folded_values += 1;
+                true
+            }
+            (PrimOp::Or, Some(ConstVal::Bool(true)), _) if self.is_definitely_total_non_atom(b) => {
+                self.record_const_val(out, ConstVal::Bool(true));
+                self.stats.folded_values += 1;
+                true
+            }
+            (PrimOp::Or, _, Some(ConstVal::Bool(true))) if self.is_definitely_total_non_atom(a) => {
                 self.record_const_val(out, ConstVal::Bool(true));
                 self.stats.folded_values += 1;
                 true

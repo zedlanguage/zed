@@ -10,10 +10,17 @@ use zed_syntax::user_grammar::{
     GExpr, GExprId, GrammarFacet, GrammarVerifyReport, RelationalConstraint, RepeatKind,
     ScalarType, UserGrammarSpec,
 };
-use zed_zir::{ModuleBuilder, ZirModule, ZirType};
+use zed_zir::{
+    FuncId, ModuleBuilder, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirModule, ZirType,
+};
 
 use crate::StageLimits;
-use crate::grammar_mix::lower_emit::{emit_parser_func, emit_printer_func};
+use crate::grammar_mix::lower_emit::{ZirEmitter, emit_parser_func, emit_printer_func};
+use crate::grammar_mix::lower_scan::{ScanCtx, emit_expr};
+use crate::grammar_mix::lower_scan_leaf::{
+    ScanEnv, bool_fact, bytes_fact, emit_i, int_fact, nth_or,
+};
+use crate::grammar_mix::lower_scan_loop::emit_lr_body;
 use crate::grammar_mix::{GrammarMixError, GrammarStageBudget, RuleStagePlan};
 
 pub(super) const BYTES_PER_ZIR_FUNC: usize = 256;
@@ -54,7 +61,17 @@ pub(super) fn lower_grammar_zir_plans(
     let mut plans = Vec::with_capacity(order.len());
 
     let rule_tag_map = index_rule_tags(report);
-    for ri in order {
+    let scan_decls = emit_all_rule_scanners(
+        &mut parser_b,
+        &mut interner,
+        spec,
+        report,
+        &order,
+        limits,
+        budget,
+    )?;
+
+    for &(ri, sfid) in &scan_decls {
         budget.charge_work(4, limits)?;
         budget.charge_mem(BYTES_PER_ZIR_FUNC * 2, limits)?;
 
@@ -70,6 +87,7 @@ pub(super) fn lower_grammar_zir_plans(
             &mut interner,
             syntax_err_sym,
             rname,
+            sfid,
             info.kind,
             report.mode,
             &fields,
@@ -103,6 +121,102 @@ pub(super) fn lower_grammar_zir_plans(
     }
 
     Ok((interner, parser_b.finish(), printer_b.finish(), plans))
+}
+
+fn emit_all_rule_scanners(
+    parser_b: &mut ModuleBuilder,
+    interner: &mut Interner,
+    spec: &UserGrammarSpec,
+    report: &GrammarVerifyReport,
+    order: &[usize],
+    limits: StageLimits,
+    budget: &mut GrammarStageBudget,
+) -> Result<Vec<(usize, FuncId)>, GrammarMixError> {
+    let sp = zed_span::Span::synthetic();
+    let scan_params = [
+        ParamSpec::new(zed_zir::EdgeFact::typed(ZirType::Bytes)),
+        ParamSpec::new(zed_zir::EdgeFact::typed(ZirType::Int)),
+        ParamSpec::new(zed_zir::EdgeFact::typed(ZirType::Int)),
+    ];
+    let mut scan_fids: BTreeMap<&str, FuncId> = BTreeMap::new();
+    let mut scan_decls = Vec::with_capacity(order.len());
+    for &ri in order {
+        let rname = spec.sym_str(spec.rules[ri].name);
+        let scan_sym = interner.intern(&format!("{rname}__scan"));
+        let (sfid, srid, sparams) = parser_b.begin_function(scan_sym, &scan_params, false, sp)?;
+        scan_fids.insert(rname, sfid);
+        scan_decls.push((ri, sfid, srid, sparams));
+    }
+    for &(ri, _sfid, srid, ref sparams) in &scan_decls {
+        let rule = &spec.rules[ri];
+        let info = &report.rules[ri];
+        let ctx = ScanCtx {
+            spec,
+            scan_fids: &scan_fids,
+            mode: report.mode,
+            is_phrase: info.kind == zed_syntax::user_grammar::RuleKind::StructPhrase,
+            rule_name: spec.sym_str(rule.name),
+        };
+        let mut em = ZirEmitter::new(parser_b, limits, budget);
+        emit_scanner_body(&mut em, &ctx, srid, sparams, rule.body, info.left_recursive);
+        em.finish()?;
+    }
+    Ok(scan_decls
+        .into_iter()
+        .map(|(ri, sfid, _, _)| (ri, sfid))
+        .collect())
+}
+
+fn emit_scanner_body(
+    em: &mut ZirEmitter<'_>,
+    ctx: &ScanCtx<'_>,
+    rid: RegionId,
+    params: &[ValueId],
+    root: GExprId,
+    is_left_recursive: bool,
+) {
+    let sp = zed_span::Span::synthetic();
+    let (input, pos, depth) = (params[0], params[1], params[2]);
+    let zero = emit_i(em, rid, 0);
+    let d_ok = em.emit_prim(rid, PrimOp::Gt, &[depth, zero], bool_fact(), sp);
+    let p_ok = em.emit_prim(rid, PrimOp::Ge, &[pos, zero], bool_fact(), sp);
+    let ok = em.emit_prim(rid, PrimOp::And, &[d_ok, p_ok], bool_fact(), sp);
+    em.charge(4, BYTES_PER_ZIR_NODE * 4);
+    let f_ps = [
+        ParamSpec::new(bytes_fact()),
+        ParamSpec::new(int_fact()),
+        ParamSpec::new(int_fact()),
+    ];
+    let (br_fail, _) = em.create_region(RegionKind::GammaBranch, &f_ps);
+    let neg1 = emit_i(em, br_fail, -1);
+    em.set_results(br_fail, &[neg1]);
+    let (br_ok, bp_ok) = em.create_region(RegionKind::GammaBranch, &f_ps);
+    let (b_in, b_pos, b_dep) = (
+        nth_or(&bp_ok, 0, input),
+        nth_or(&bp_ok, 1, pos),
+        nth_or(&bp_ok, 2, depth),
+    );
+    let len = em.emit_prim(br_ok, PrimOp::BytesLen, &[b_in], int_fact(), sp);
+    let env = ScanEnv {
+        input: b_in,
+        len,
+        depth: b_dep,
+    };
+    let next_pos = if is_left_recursive {
+        emit_lr_body(em, ctx, br_ok, env, b_pos, root)
+    } else {
+        emit_expr(em, ctx, br_ok, env, b_pos, root)
+    };
+    em.set_results(br_ok, &[next_pos]);
+    let outs = em.emit_gamma(
+        rid,
+        ok,
+        &[input, pos, depth],
+        &[br_fail, br_ok],
+        &[int_fact()],
+        sp,
+    );
+    em.set_results(rid, &outs);
 }
 
 fn collect_rule_fields(spec: &UserGrammarSpec, root: GExprId) -> Vec<FieldDesc> {
@@ -221,4 +335,51 @@ fn index_rule_tags(report: &GrammarVerifyReport) -> BTreeMap<&str, Vec<i64>> {
         }
     }
     map
+}
+
+pub(super) fn extract_lr_tail(
+    spec: &UserGrammarSpec,
+    rule_name: &str,
+    alt: GExprId,
+) -> Option<(bool, Vec<GExprId>)> {
+    let GExpr::RuleRef(sym) = spec.exprs[alt.0 as usize] else {
+        return None;
+    };
+    let target_name = spec.sym_str(sym);
+    let target_rule = spec
+        .rules
+        .iter()
+        .find(|r| spec.sym_str(r.name) == target_name)?;
+    let GExpr::Seq { start, len } = spec.exprs[target_rule.body.0 as usize] else {
+        return None;
+    };
+    let items = spec.child_slice(start, len);
+    let first = *items.first()?;
+    let first_prim = match spec.exprs[first.0 as usize] {
+        GExpr::Item { primary, .. } => primary,
+        _ => first,
+    };
+    if matches!(spec.exprs[first_prim.0 as usize], GExpr::RuleRef(s) if spec.sym_str(s) == rule_name)
+    {
+        let is_phrase = target_rule.kind == zed_syntax::user_grammar::RuleKind::StructPhrase;
+        Some((is_phrase, items[1..].to_vec()))
+    } else {
+        None
+    }
+}
+
+pub(super) fn item_bit_width(spec: &UserGrammarSpec, eid: GExprId) -> Option<u64> {
+    if let GExpr::Item {
+        facets_start,
+        facets_len,
+        ..
+    } = spec.exprs[eid.0 as usize]
+    {
+        for f in spec.item_facets(facets_start, facets_len) {
+            if let zed_syntax::user_grammar::GrammarFacet::Bits(b) = f {
+                return Some(u64::from(*b));
+            }
+        }
+    }
+    None
 }

@@ -5,7 +5,9 @@
 
 use zed_ds::Id;
 use zed_span::Span;
-use zed_zir::{ApplyTarget, FuncId, NodeKind, PortOp, PrimOp, ValueId, ValueOrigin, ZirModule};
+use zed_zir::{
+    ApplyTarget, FuncId, NodeKind, PortOp, PrimOp, ValueId, ValueOrigin, ZirModule, ZirType,
+};
 
 use crate::BindingTime;
 use crate::bta::reach::{RegionSubtreeSummary, RegionTreeMeta};
@@ -13,11 +15,42 @@ use crate::bta::{
     BtaConfig, BtaError, BtaSeeds, FuncBtaSummary, HintEscape, HintEscapeKind, NodeBta, ValueBta,
 };
 
+pub(crate) const fn merge_opt_csum(
+    a: Option<RegionSubtreeSummary>,
+    b: Option<RegionSubtreeSummary>,
+) -> Option<RegionSubtreeSummary> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.merge(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+/// Returns `true` when values of `root` (or any nested container/union member)
+/// could carry an opaque closure at runtime.
+pub(crate) fn zir_type_may_contain_closure(root: &ZirType) -> bool {
+    let mut stack = vec![root];
+    while let Some(ty) = stack.pop() {
+        match ty {
+            ZirType::Function { .. } | ZirType::Unknown => return true,
+            ZirType::Tuple(xs) | ZirType::Union(xs) => stack.extend(xs.iter()),
+            ZirType::Record(fs) => stack.extend(fs.iter().map(|(_, t)| t)),
+            ZirType::Array(e) | ZirType::Set(e) => stack.push(e),
+            ZirType::Map(k, v) => {
+                stack.push(k);
+                stack.push(v);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 pub(crate) fn derive_node_bta(
     module: &ZirModule,
     rmeta: &RegionTreeMeta,
     values: &[ValueBta],
-    closure_sums: &[RegionSubtreeSummary],
+    closure_sums: &[Option<RegionSubtreeSummary>],
     funcs: &[FuncBtaSummary],
     seeds: &BtaSeeds,
 ) -> Vec<NodeBta> {
@@ -54,7 +87,7 @@ fn node_is_pure(
     rmeta: &RegionTreeMeta,
     kind: NodeKind,
     ins: &[ValueId],
-    closure_sums: &[RegionSubtreeSummary],
+    closure_sums: &[Option<RegionSubtreeSummary>],
     funcs: &[FuncBtaSummary],
     seeds: &BtaSeeds,
 ) -> bool {
@@ -70,7 +103,7 @@ fn node_is_pure(
             target: ApplyTarget::Indirect,
         } => ins
             .first()
-            .and_then(|c| closure_sums.get(c.index()))
+            .and_then(|c| closure_sums.get(c.index()).copied().flatten())
             .is_some_and(|s| s.is_pure),
         NodeKind::Gamma { branches }
         | NodeKind::ParBool { branches, .. }

@@ -475,7 +475,7 @@ fn interleaved_dirty_cone_bridge_early_cutoff_and_zero_leaks() -> TestRes {
     // Wave 2: unchanged edit -> O(1) Adapton early cutoff! Zero derived nodes re-evaluated!
     let w2 = bridge.commit_topology_wave(&mut heap, 2, &topo1)?;
     assert!(w2.evaluated_nodes.is_empty());
-    assert_eq!(w2.cutoff_nodes.len(), 1);
+    assert_eq!(w2.cutoff_nodes.len(), topo1.nodes.len());
 
     // Wave 3: leaf changes effect (`writes_external: true`) -> dirty cone propagates cleanly.
     let edited_leaf = make_seed(leaf, DefId(0), 9, true, &interner);

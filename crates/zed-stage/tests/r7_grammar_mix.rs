@@ -34,7 +34,7 @@ fn stages_corpus_07_json_grammar_into_validated_parser_and_printer_zir() -> Test
     // Both specialized ZIR modules must validate cleanly and pass R7 BTA analysis.
     validate_module(&plan.parser_zir)?;
     validate_module(&plan.printer_zir)?;
-    assert_eq!(plan.parser_zir.funcs.len(), 7);
+    assert_eq!(plan.parser_zir.funcs.len(), 14);
     assert_eq!(plan.printer_zir.funcs.len(), 7);
 
     let bta_p = analyze_bta(
@@ -49,7 +49,7 @@ fn stages_corpus_07_json_grammar_into_validated_parser_and_printer_zir() -> Test
         &plan.zir_interner,
         BtaConfig::default(),
     )?;
-    assert_eq!(bta_p.funcs.len(), 7);
+    assert_eq!(bta_p.funcs.len(), 14);
     assert_eq!(bta_s.funcs.len(), 7);
 
     // Compiled grammar embedded in the staged plan round-trips Corpus #7 JSON.

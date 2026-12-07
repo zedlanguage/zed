@@ -5,8 +5,7 @@
 
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, EdgeFact, ElseArm, FuncId, IdSpan, NodeId, NodeKind, ParBoolOp, RegionId, RegionKind,
-    ValueId,
+    ConstVal, EdgeFact, ElseArm, FuncId, IdSpan, NodeId, NodeKind, RegionId, RegionKind, ValueId,
 };
 
 use crate::mix::MixError;
@@ -14,6 +13,7 @@ pub(crate) use crate::mix::engine::{
     ElseFinish, GammaFinish, LambdaFinish, ParBoolFinish, ThetaFinish,
 };
 use crate::mix::engine::{MixEngine, MixRegionWork, MixWorkItem, NODE_ARENA_BYTES};
+use crate::mix::structured_par::{DagScheduleFinish, ParForkFinish};
 use crate::mix::theta_unroll::ThetaUnrollState;
 use crate::residual_topo::mark_dead_region_subtree_pruned;
 
@@ -24,6 +24,8 @@ pub(crate) enum StructuredFinish {
     ThetaUnroll(ThetaUnrollState),
     Else(ElseFinish),
     ParBool(ParBoolFinish),
+    ParFork(ParForkFinish),
+    DagSchedule(DagScheduleFinish),
     FinishRegionOuts {
         dst_region: RegionId,
         old_outs: Vec<ValueId>,
@@ -88,22 +90,7 @@ impl MixEngine<'_> {
                 );
                 true
             }
-            NodeKind::ParBool {
-                op,
-                full_scan,
-                branches,
-            } => {
-                self.step_par_bool(
-                    rw,
-                    (op, full_scan, branches),
-                    old_ins,
-                    old_outs[0],
-                    out_facts[0].clone(),
-                    span,
-                );
-                true
-            }
-            _ => false,
+            _ => self.step_par_node(rw, nid, kind, old_ins, old_outs, out_facts, span),
         }
     }
 
@@ -164,6 +151,8 @@ impl MixEngine<'_> {
                 self.bind_node_outs(&e.old_outs, &outs);
             }
             StructuredFinish::ParBool(p) => self.finish_par_bool(p),
+            StructuredFinish::ParFork(p) => self.finish_par_fork(p),
+            StructuredFinish::DagSchedule(d) => self.finish_dag_schedule(d),
             StructuredFinish::FinishRegionOuts {
                 dst_region,
                 old_outs,
@@ -174,21 +163,6 @@ impl MixEngine<'_> {
                 self.latch_zir(res, ());
             }
         }
-    }
-
-    fn finish_par_bool(&mut self, p: ParBoolFinish) {
-        let _ = self.budget.charge_mem(NODE_ARENA_BYTES);
-        let res = self.builder.emit_par_bool(
-            p.dst_region,
-            p.op,
-            p.full_scan,
-            &p.new_fwd,
-            &p.new_branches,
-            p.out_fact,
-            p.span,
-        );
-        let (_, out) = self.latch_zir(res, (NodeId(0), ValueId(0)));
-        self.bind_entry(p.old_out, Some(out), None);
     }
 
     #[expect(
@@ -334,7 +308,7 @@ impl MixEngine<'_> {
         }
     }
 
-    fn map_branch_work(
+    pub(crate) fn map_branch_work(
         &mut self,
         kind: RegionKind,
         br_ids: &[RegionId],
@@ -352,41 +326,6 @@ impl MixEngine<'_> {
             )));
         }
         (new_branches, frames)
-    }
-
-    fn step_par_bool(
-        &mut self,
-        rw: &mut MixRegionWork,
-        meta: (ParBoolOp, bool, IdSpan),
-        old_fwd: &[ValueId],
-        old_out: ValueId,
-        out_fact: EdgeFact,
-        span: Span,
-    ) {
-        let (op, full_scan, branches) = meta;
-        let (dst_region, func_id) = (rw.dst_region, rw.func_id);
-        let new_fwd = self.materialize_vals(old_fwd, dst_region, span);
-        let br_ids = self.src.par_bool_branches(branches).unwrap_or(&[]).to_vec();
-        let (new_branches, frames) =
-            self.map_branch_work(RegionKind::ParBoolBranch, &br_ids, old_fwd, func_id);
-        let parent = std::mem::replace(rw, MixRegionWork::empty());
-        self.stack.push(MixWorkItem::Region(parent));
-        self.stack
-            .push(MixWorkItem::Finish(StructuredFinish::ParBool(
-                ParBoolFinish {
-                    dst_region,
-                    op,
-                    full_scan,
-                    new_fwd,
-                    new_branches,
-                    old_out,
-                    out_fact,
-                    span,
-                },
-            )));
-        for f in frames.into_iter().rev() {
-            self.stack.push(f);
-        }
     }
 
     #[expect(

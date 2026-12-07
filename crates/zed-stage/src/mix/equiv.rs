@@ -25,7 +25,7 @@ use crate::mix::equiv_domain::{
     build_probe_inputs, check_signatures, enumerate_exact_finite_domain, is_pure_func_tree,
     match_module_funcs_with_policy, project_func_level_seeds,
 };
-use crate::mix::eval_zir::eval_zir_func_metered;
+use crate::mix::eval_zir::eval_zir_func_results_metered;
 use crate::mix::{MixConfig, mix_module};
 use crate::pipeline::compile_unit_interleaved;
 
@@ -401,16 +401,17 @@ fn verify_by_domain_or_counterexample(
     }
     if let Some(domain_points) = enumerate_exact_finite_domain(before, bf, interner, config) {
         for pts in &domain_points {
-            let bv = eval_zir_func_metered(before, bf, pts, interner, config.limits);
-            let av = eval_zir_func_metered(after, af, pts, interner, config.limits);
+            let bv = eval_zir_func_results_metered(before, bf, pts, interner, config.limits);
+            let av = eval_zir_func_results_metered(after, af, pts, interner, config.limits);
             match (bv, av) {
                 (Ok(b), Ok(a)) if b == a => {}
                 (Ok(b), Ok(a)) => {
+                    let (before_val, after_val) = first_diverging_val(&b, &a);
                     return Err(EquivalenceMismatch::ValueDivergence {
                         func_name: name.to_owned(),
                         inputs: pts.clone(),
-                        before_val: b,
-                        after_val: a,
+                        before_val,
+                        after_val,
                     });
                 }
                 (Err(stop), _) | (_, Err(stop)) => {
@@ -430,15 +431,16 @@ fn verify_by_domain_or_counterexample(
 
     for pts in build_probe_inputs(before, bf, config) {
         if let (Ok(b), Ok(a)) = (
-            eval_zir_func_metered(before, bf, &pts, interner, config.limits),
-            eval_zir_func_metered(after, af, &pts, interner, config.limits),
+            eval_zir_func_results_metered(before, bf, &pts, interner, config.limits),
+            eval_zir_func_results_metered(after, af, &pts, interner, config.limits),
         ) && b != a
         {
+            let (before_val, after_val) = first_diverging_val(&b, &a);
             return Err(EquivalenceMismatch::ValueDivergence {
                 func_name: name.to_owned(),
                 inputs: pts,
-                before_val: b,
-                after_val: a,
+                before_val,
+                after_val,
             });
         }
     }
@@ -448,6 +450,18 @@ fn verify_by_domain_or_counterexample(
         after_hash,
         reason: "post-mix residual ZIR differs over unbounded domain".to_owned(),
     })
+}
+
+fn first_diverging_val(b: &[ConstVal], a: &[ConstVal]) -> (ConstVal, ConstVal) {
+    let n = b.len().max(a.len());
+    for i in 0..n {
+        let bv = b.get(i).cloned().unwrap_or(ConstVal::Unit);
+        let av = a.get(i).cloned().unwrap_or(ConstVal::Unit);
+        if bv != av {
+            return (bv, av);
+        }
+    }
+    (ConstVal::Unit, ConstVal::Unit)
 }
 
 fn compute_cert_digest(proofs: &[FuncEquivProof]) -> Digest {

@@ -392,7 +392,7 @@ fn reflect_poly_monoid_comm_monoid_kernel_term_and_provider_swap_cache_reuse() -
     let ac_sound =
         register_soundness_axiom(&mut law_ctx, &mut interner, "acDecide", "acEval", None)?;
     let kt_sound =
-        register_soundness_axiom(&mut law_ctx, &mut interner, "ktDecide", "ktEval", None)?;
+        register_soundness_axiom(&mut law_ctx, &mut interner, "kernelTrue", "ktEval", None)?;
 
     let mut dec_reg = DecidesRegistry::new();
     let poly_id = dec_reg.register(
@@ -644,13 +644,8 @@ fn reflect_poly_monoid_comm_monoid_kernel_term_and_provider_swap_cache_reuse() -
     let mut k_arena = TermArena::new();
     let in_var = interner.intern("formula");
     let true_root = k_arena.alloc(Term::Lit(Value::Bool(true)));
-    let kt_kind = DecidesNormalizerKind::staged_kernel_term(
-        k_arena,
-        true_root,
-        in_var,
-        fake_digest("kernel.true"),
-        &mut interner,
-    );
+    let kt_kind =
+        DecidesNormalizerKind::staged_kernel_term(k_arena, true_root, in_var, &mut interner);
     let kt_id = dec_reg.register(
         DecidesSpec {
             name: interner.intern("kernelTrue"),
@@ -678,7 +673,8 @@ fn reflect_poly_monoid_comm_monoid_kernel_term_and_provider_swap_cache_reuse() -
         &interner,
         StageLimits::default(),
     )?;
-    assert_eq!(kt_v.grade, Grade::Proved);
+    assert_eq!(kt_v.grade, Grade::Checked);
+    assert!(kt_v.sealed_theorem.is_none());
 
     // 5. Negative controls: tight W, tight M, tampered digest, theory mismatch, unknown id, false eq.
     let run_req = |normalizer, th_dig, goal: &ProofExpr, dig, limits| {
@@ -815,7 +811,7 @@ fn reflect_poly_monoid_comm_monoid_kernel_term_and_provider_swap_cache_reuse() -
             StageLimits::default()
         )?
         .grade,
-        Grade::Proved
+        Grade::Checked
     );
     Ok(())
 }

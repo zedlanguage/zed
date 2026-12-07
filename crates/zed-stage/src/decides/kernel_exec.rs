@@ -5,11 +5,37 @@
 
 use std::collections::BTreeMap;
 
+use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::{Interner, SymId};
 use zed_kernel::{
     BuiltinAtoms, EvalConfig, MemoryPorts, TermArena, TermId, Value, eval_with_ports,
+    term_node_digest_with_interner,
 };
 use zed_verify::{BinOp, ProofExpr, ProofVal, UnOp};
+
+/// Explicit `Domain::Cert` tag for canonical [`TermArena`] normalizer body digests.
+pub(super) const DECIDES_KERNEL_TERM_TAG: &str = "zed.stage.decides.kernel_term.v1";
+
+/// Computes an alpha- and interning-order-invariant canonical BLAKE3 digest over
+/// `(arena, root, input_var)`, returning `None` if `root` is out of bounds.
+pub(super) fn compute_kernel_term_digest(
+    arena: &TermArena,
+    root: TermId,
+    input_var: SymId,
+    interner: &Interner,
+) -> Option<Digest> {
+    arena.get(root)?;
+    let mut h = Hasher::new(Domain::Cert);
+    h.write_str(DECIDES_KERNEL_TERM_TAG);
+    h.write_str(interner.resolve(input_var).unwrap_or(""));
+    let anchor = h.finish();
+    Some(term_node_digest_with_interner(
+        arena,
+        root,
+        anchor,
+        Some(interner),
+    ))
+}
 
 use crate::StageLimits;
 

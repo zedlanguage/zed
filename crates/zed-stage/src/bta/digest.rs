@@ -284,7 +284,7 @@ fn hash_trick_canonical(tr: &FiniteDomainTrick, interner: &Interner) -> Digest {
         }
         TrickConsumerKind::PrimDispatch { op, .. } => {
             h.write_u8(3);
-            h.write_str(&format!("{op:?}"));
+            zed_zir::hash::hash_prim_op(&mut h, op, interner);
         }
     }
     h.write_u64(tr.estimated_work);

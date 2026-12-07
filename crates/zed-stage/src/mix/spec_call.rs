@@ -11,6 +11,7 @@ use zed_zir::{ApplyTarget, EdgeFact, FuncId, NodeId, RegionId, ValueId};
 use crate::memo::{CacheInsertRequest, MixL1Key};
 use crate::mix::engine::{MixEngine, MixRegionWork, MixWorkItem, NODE_ARENA_BYTES};
 use crate::mix::local_hash::{extract_pure_const_body, hash_specialized_body, project_spec_params};
+use crate::mix::structured_par::spec_signatures_compatible;
 use crate::residual_topo::find_region_return_span;
 use crate::spec::SpecArg;
 
@@ -389,7 +390,10 @@ impl MixEngine<'_> {
         let canonical_target = self
             .local_l2
             .get(&canon_hash)
-            .filter(|(_, sp)| sp.as_slice() == fin.surviving_params.as_slice())
+            .filter(|(fid, sp)| {
+                sp.as_slice() == fin.surviving_params.as_slice()
+                    && spec_signatures_compatible(self.builder.module(), *fid, fin.emitted_body)
+            })
             .map_or(fin.emitted_fid, |&(fid, _)| fid);
         self.local_l2
             .entry(canon_hash)

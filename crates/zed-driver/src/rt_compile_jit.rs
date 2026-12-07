@@ -20,11 +20,11 @@ use zed_stage::rt_compile::{
     RtCompileOutcome, RtCompileRequest, project_rt_compile,
 };
 use zed_stage::{MixResidualCache, StageError};
-use zed_zir::{FuncId, ZirModule, plan_module_rc, validate_module};
+use zed_zir::{FuncId, ZirModule, ZirType, plan_module_rc, validate_module};
 
 use self::invoke::{
-    invoke_jit_module_inner, map_opt_level, project_surviving_args, splice_unspecialized_args,
-    verify_host_target,
+    extract_module_param_types, invoke_jit_module_inner, map_opt_level, project_surviving_args,
+    splice_unspecialized_args, verify_host_target,
 };
 use crate::DriverError;
 use crate::pipeline::{RunConfig, RunOutput};
@@ -114,12 +114,17 @@ pub enum RtJitCompileOutcome {
     },
 }
 
+struct CompiledJitEntry {
+    jit: JitModule,
+    func_param_types: Vec<Vec<ZirType>>,
+}
+
 /// Layer-4 runtime Futamura JIT engine pairing a bounded [`RtCompileCache`]
 /// with lockstep-evicted native Cranelift [`JitModule`] handles.
 pub struct RtJitEngine {
     rt_cache: RtCompileCache,
     mix_cache: MixResidualCache,
-    jit_modules: FastHashMap<RtCompileKey, JitModule>,
+    jit_modules: FastHashMap<RtCompileKey, CompiledJitEntry>,
     atoms: AtomTable,
     telemetry: RtJitTelemetry,
 }
@@ -176,7 +181,7 @@ impl RtJitEngine {
         &mut self,
         req: &RtCompileRequest<'_>,
         interner: &mut Interner,
-    ) -> Result<(RtJitCompileOutcome, Option<JitModule>), RtJitError> {
+    ) -> Result<(RtJitCompileOutcome, Option<CompiledJitEntry>), RtJitError> {
         verify_host_target(&req.config.target)?;
         let projected = project_rt_compile(req, &mut self.rt_cache, &mut self.mix_cache, interner)?;
         self.sync_evictions();
@@ -187,7 +192,7 @@ impl RtJitEngine {
         &mut self,
         projected: RtCompileOutcome,
         target: &CompileTargetSpec,
-    ) -> Result<(RtJitCompileOutcome, Option<JitModule>), RtJitError> {
+    ) -> Result<(RtJitCompileOutcome, Option<CompiledJitEntry>), RtJitError> {
         match projected {
             RtCompileOutcome::Fallback {
                 key,
@@ -234,7 +239,7 @@ impl RtJitEngine {
         meta: CompiledProjectionMeta,
         residual: &zed_stage::ResidualZir,
         target: &CompileTargetSpec,
-    ) -> Result<(RtJitCompileOutcome, Option<JitModule>), RtJitError> {
+    ) -> Result<(RtJitCompileOutcome, Option<CompiledJitEntry>), RtJitError> {
         if meta.cache_hit {
             self.telemetry.rt_cache_hits = self.telemetry.rt_cache_hits.saturating_add(1);
         } else {
@@ -253,13 +258,17 @@ impl RtJitEngine {
                 atoms: self.atoms,
             },
         )?;
+        let entry = CompiledJitEntry {
+            jit,
+            func_param_types: extract_module_param_types(&residual.residual_module),
+        };
         self.telemetry.jit_compiles = self.telemetry.jit_compiles.saturating_add(1);
         let transient = if meta.cached_in_table {
-            let _ = self.jit_modules.insert(meta.key, jit);
+            let _ = self.jit_modules.insert(meta.key, entry);
             self.telemetry.active_jit_modules = self.jit_modules.len();
             None
         } else {
-            Some(jit)
+            Some(entry)
         };
         Ok((meta.into_outcome(false), transient))
     }
@@ -272,11 +281,12 @@ impl RtJitEngine {
         interner: &Interner,
         run_cfg: &RunConfig,
     ) -> Result<RunOutput, RtJitError> {
-        let jit = self
+        let entry = self
             .jit_modules
             .get(&key)
             .ok_or(RtJitError::MissingCompiledHandle { key })?;
-        invoke_jit_module_inner(jit, None, &[], interner, run_cfg).map_err(RtJitError::Driver)
+        invoke_jit_module_inner(&entry.jit, None, &[], None, interner, run_cfg)
+            .map_err(RtJitError::Driver)
     }
 
     /// Invokes `func` inside the resident [`JitModule`] for `key` with
@@ -290,11 +300,15 @@ impl RtJitEngine {
         interner: &Interner,
         run_cfg: &RunConfig,
     ) -> Result<RunOutput, RtJitError> {
-        let jit = self
+        let entry = self
             .jit_modules
             .get(&key)
             .ok_or(RtJitError::MissingCompiledHandle { key })?;
-        invoke_jit_module_inner(jit, Some(func), args, interner, run_cfg)
+        let param_tys = entry
+            .func_param_types
+            .get(func.0 as usize)
+            .map(Vec::as_slice);
+        invoke_jit_module_inner(&entry.jit, Some(func), args, param_tys, interner, run_cfg)
             .map_err(RtJitError::Driver)
     }
 
@@ -320,8 +334,11 @@ impl RtJitEngine {
                 atoms: self.atoms,
             },
         )?;
+        let all_param_tys = extract_module_param_types(pre_spec);
+        let param_tys = func.and_then(|f| all_param_tys.get(f.0 as usize).map(Vec::as_slice));
         self.telemetry.fallback_executions = self.telemetry.fallback_executions.saturating_add(1);
-        invoke_jit_module_inner(&jit, func, args, interner, run_cfg).map_err(RtJitError::Driver)
+        invoke_jit_module_inner(&jit, func, args, param_tys, interner, run_cfg)
+            .map_err(RtJitError::Driver)
     }
 
     /// Projects `req` and executes either the cached specialized JIT handle,
@@ -353,23 +370,14 @@ impl RtJitEngine {
                     ..
                 },
                 _,
-            ) => match target_func {
-                Some(fid) => {
-                    let args =
-                        project_surviving_args(req.static_inputs, dynamic_args, surviving_params);
-                    self.invoke_cached_func(*key, *fid, &args, interner, run_cfg)?
-                }
-                None => {
-                    if !dynamic_args.is_empty() {
-                        return Err(RtJitError::Codegen(CodegenError::ArityMismatch {
-                            func: req.pre_spec.entry.unwrap_or(FuncId(0)),
-                            expected: 0,
-                            got: dynamic_args.len(),
-                        }));
-                    }
-                    self.invoke_cached_entry(*key, interner, run_cfg)?
-                }
-            },
+            ) => self.run_cached_compiled(
+                *key,
+                *target_func,
+                surviving_params,
+                (req, dynamic_args),
+                interner,
+                run_cfg,
+            )?,
             (
                 RtJitCompileOutcome::Compiled {
                     target_func,
@@ -377,16 +385,24 @@ impl RtJitEngine {
                     cached_in_table: false,
                     ..
                 },
-                Some(jit),
+                Some(entry),
             ) => {
-                let args = match target_func {
-                    Some(_) => {
-                        project_surviving_args(req.static_inputs, dynamic_args, surviving_params)
-                    }
-                    None => dynamic_args.to_vec(),
+                let args = if target_func.is_some() {
+                    project_surviving_args(req.static_inputs, dynamic_args, surviving_params)
+                } else {
+                    dynamic_args.to_vec()
                 };
-                invoke_jit_module_inner(&jit, *target_func, &args, interner, run_cfg)
-                    .map_err(RtJitError::Driver)?
+                let param_tys = target_func
+                    .and_then(|f| entry.func_param_types.get(f.0 as usize).map(Vec::as_slice));
+                invoke_jit_module_inner(
+                    &entry.jit,
+                    *target_func,
+                    &args,
+                    param_tys,
+                    interner,
+                    run_cfg,
+                )
+                .map_err(RtJitError::Driver)?
             }
             (
                 RtJitCompileOutcome::Fallback {
@@ -407,6 +423,35 @@ impl RtJitEngine {
             }
         };
         Ok((outcome, run_out))
+    }
+
+    fn run_cached_compiled(
+        &mut self,
+        key: RtCompileKey,
+        target_func: Option<FuncId>,
+        surviving_params: &[usize],
+        inputs: (&RtCompileRequest<'_>, &[KernelValue]),
+        interner: &Interner,
+        run_cfg: &RunConfig,
+    ) -> Result<RunOutput, RtJitError> {
+        let (req, dynamic_args) = inputs;
+        match target_func {
+            Some(fid) => {
+                let args =
+                    project_surviving_args(req.static_inputs, dynamic_args, surviving_params);
+                self.invoke_cached_func(key, fid, &args, interner, run_cfg)
+            }
+            None => {
+                if !dynamic_args.is_empty() {
+                    return Err(RtJitError::Codegen(CodegenError::ArityMismatch {
+                        func: req.pre_spec.entry.unwrap_or(FuncId(0)),
+                        expected: 0,
+                        got: dynamic_args.len(),
+                    }));
+                }
+                self.invoke_cached_entry(key, interner, run_cfg)
+            }
+        }
     }
 
     fn sync_evictions(&mut self) {

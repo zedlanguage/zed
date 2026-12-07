@@ -8,6 +8,10 @@
 mod digest;
 mod lower;
 mod lower_emit;
+mod lower_scan;
+mod lower_scan_bin;
+mod lower_scan_leaf;
+mod lower_scan_loop;
 
 use thiserror::Error;
 use zed_hash::{Digest, FastHashMap};

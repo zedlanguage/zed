@@ -70,19 +70,20 @@ struct EvalVm<'a> {
     limits: StageLimits,
     stack: Vec<EvalFrame>,
     work_used: u64,
-    final_val: ConstVal,
+    final_vals: Vec<ConstVal>,
     stop: Option<ZirEvalStop>,
 }
 
 /// Strictly iterative, metered evaluator for pure scalar/structured ZIR functions
-/// delegating every primitive step to `zed-kernel` under exact [`StageLimits`].
-pub(crate) fn eval_zir_func_metered(
+/// returning all region results and delegating every primitive step to `zed-kernel`
+/// under exact [`StageLimits`].
+pub(crate) fn eval_zir_func_results_metered(
     module: &ZirModule,
     func: FuncId,
     args: &[ConstVal],
     interner: &mut Interner,
     limits: StageLimits,
-) -> Result<ConstVal, ZirEvalStop> {
+) -> Result<Vec<ConstVal>, ZirEvalStop> {
     let Some(fdef) = module.funcs.get(func) else {
         return Err(ZirEvalStop::UnsupportedOp);
     };
@@ -93,11 +94,26 @@ pub(crate) fn eval_zir_func_metered(
         limits,
         stack: Vec::new(),
         work_used: 0,
-        final_val: ConstVal::Unit,
+        final_vals: Vec::new(),
         stop: None,
     };
     vm.push_frame(fdef.body, args, FrameKind::Root);
     vm.run()
+}
+
+/// Single-result test helper wrapping [`eval_zir_func_results_metered`].
+#[cfg(test)]
+pub(crate) fn eval_zir_func_metered(
+    module: &ZirModule,
+    func: FuncId,
+    args: &[ConstVal],
+    interner: &mut Interner,
+    limits: StageLimits,
+) -> Result<ConstVal, ZirEvalStop> {
+    eval_zir_func_results_metered(module, func, args, interner, limits)?
+        .into_iter()
+        .next()
+        .ok_or(ZirEvalStop::UnsupportedOp)
 }
 
 impl EvalVm<'_> {
@@ -112,7 +128,7 @@ impl EvalVm<'_> {
         opt
     }
 
-    fn run(&mut self) -> Result<ConstVal, ZirEvalStop> {
+    fn run(&mut self) -> Result<Vec<ConstVal>, ZirEvalStop> {
         while let Some(mut frame) = self.stack.pop() {
             if let Some(err) = self.stop {
                 return Err(err);
@@ -132,7 +148,7 @@ impl EvalVm<'_> {
         if let Some(err) = self.stop {
             return Err(err);
         }
-        Ok(std::mem::replace(&mut self.final_val, ConstVal::Unit))
+        Ok(std::mem::take(&mut self.final_vals))
     }
 
     fn push_frame(&mut self, region: RegionId, args: &[ConstVal], kind: FrameKind) {
@@ -156,7 +172,7 @@ impl EvalVm<'_> {
     fn finish_frame(&mut self, kind: FrameKind, results: &[ConstVal]) {
         match kind {
             FrameKind::Root => {
-                self.final_val = results.first().cloned().unwrap_or(ConstVal::Unit);
+                self.final_vals = results.to_vec();
             }
             FrameKind::WriteOutputs { parent_outs } => {
                 self.bind_parent_outs(&parent_outs, results);

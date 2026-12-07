@@ -24,6 +24,7 @@ mod rewrite;
 mod rewrite_match;
 mod spec_call;
 mod structured;
+mod structured_par;
 mod theta_unroll;
 mod trick_emit;
 

@@ -51,7 +51,9 @@ pub struct ReflectVerdict {
     pub theory_interface_digest: Digest,
     /// Verified proof-grade soundness law identifier (`>= Grade::Proved`).
     pub soundness_law: LawId,
-    /// Achieved grade (always `>= Grade::Proved`).
+    /// Achieved grade (`>= Grade::Proved` ONLY when backed by a sealed
+    /// `ProofKernel::verify` theorem; unsealed `StagedKernelTerm` runs are
+    /// strictly capped at `Grade::Checked`).
     pub grade: Grade,
     /// Sealed `zed-verify` [`Theorem`] produced by [`ProofKernel::verify`] when
     /// backed by kernel reflection or a witness-producing `#chain` normalizer.
@@ -95,28 +97,15 @@ pub fn run_decides_reflection(
         return Err(DecidesError::UnknownNormalizer { id: req.normalizer });
     };
     let name = interner.resolve(reg.name).unwrap_or("_").to_owned();
-    let (sound_grade, _) = verify_soundness_law(&name, &reg.soundness, &reg.kind, law_ctx)?;
-
-    if reg.theory_interface_digest != req.expected_theory_digest {
-        return Err(DecidesError::TheoryMismatch {
-            expected: reg.theory_interface_digest,
-            found: req.expected_theory_digest,
-        });
-    }
-    let actual_digest = expr_digest(req.reified_formula);
-    if actual_digest != req.declared_formula_digest {
-        return Err(DecidesError::ReificationMismatch {
-            detail: format!(
-                "declared formula digest {} disagrees with actual {}",
-                req.declared_formula_digest, actual_digest
-            ),
-        });
-    }
-    if req.reified_formula != req.goal {
-        return Err(DecidesError::ReificationMismatch {
-            detail: "canonical `eval(formula, env)` does not match target obligation".to_owned(),
-        });
-    }
+    let (sound_grade, _) = verify_soundness_law(
+        reg.name,
+        &name,
+        &reg.soundness,
+        &reg.kind,
+        law_ctx,
+        interner,
+    )?;
+    let actual_digest = validate_reflect_inputs(reg, req)?;
 
     let mut meter = ReflectMeter::new(limits);
     meter.tick(count_expr_nodes(req.reified_formula))?;
@@ -159,6 +148,33 @@ pub fn run_decides_reflection(
         mem_bytes: meter.mem_used,
         verdict_digest,
     })
+}
+
+fn validate_reflect_inputs(
+    reg: &super::registry::RegisteredDecides,
+    req: &ReflectRequest<'_>,
+) -> Result<Digest, DecidesError> {
+    if reg.theory_interface_digest != req.expected_theory_digest {
+        return Err(DecidesError::TheoryMismatch {
+            expected: reg.theory_interface_digest,
+            found: req.expected_theory_digest,
+        });
+    }
+    let actual_digest = expr_digest(req.reified_formula);
+    if actual_digest != req.declared_formula_digest {
+        return Err(DecidesError::ReificationMismatch {
+            detail: format!(
+                "declared formula digest {} disagrees with actual {}",
+                req.declared_formula_digest, actual_digest
+            ),
+        });
+    }
+    if req.reified_formula != req.goal {
+        return Err(DecidesError::ReificationMismatch {
+            detail: "canonical `eval(formula, env)` does not match target obligation".to_owned(),
+        });
+    }
+    Ok(actual_digest)
 }
 
 #[expect(
@@ -265,7 +281,9 @@ fn run_and_grade_staged(
     run_staged_kernel_decider(
         name, arena, root, input_var, atoms, tags, formula, limits, meter,
     )?;
-    Ok((None, None, sound_grade.min(Grade::Proved)))
+    // Unsealed `StagedKernelTerm` execution never invokes `ProofKernel::verify`
+    // and MUST NOT mint `Grade::Proved` without a sealed proof witness.
+    Ok((None, None, sound_grade.min(Grade::Checked)))
 }
 
 fn run_and_grade_monoid(

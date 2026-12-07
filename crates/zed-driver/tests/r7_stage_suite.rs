@@ -987,7 +987,7 @@ fn parallel_heartbeat_cone_parity_1_2_4_8_workers_and_early_cutoff() -> TestRes 
         2
     );
     let w2 = bridge.commit_topology_wave(&mut heap, 2, &topo)?;
-    assert!(w2.evaluated_nodes.is_empty() && w2.cutoff_nodes.len() == 1);
+    assert!(w2.evaluated_nodes.is_empty() && w2.cutoff_nodes.len() == topo.nodes.len());
     let _ = bridge.release_all(&mut heap)?;
     assert_eq!(heap.live_objects(), 0);
     Ok(())

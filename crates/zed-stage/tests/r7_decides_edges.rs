@@ -514,22 +514,36 @@ fn kernel_exec_monoid_phase_and_registry_error_edges() -> TestRes {
     let make_kt = |name_s: &str,
                    build_term: fn(&mut TermArena, &mut Interner) -> zed_kernel::TermId,
                    reg: &mut DecidesRegistry,
+                   law_ctx: &mut LawContext,
                    interner: &mut Interner|
      -> Result<DecidesId, Box<dyn Error>> {
         let mut ka = TermArena::new();
         let root = build_term(&mut ka, interner);
-        let kind =
-            DecidesNormalizerKind::staged_kernel_term(ka, root, in_v, mk_dig(name_s), interner);
+        let kind = DecidesNormalizerKind::staged_kernel_term(ka, root, in_v, interner);
+        let name_sym = interner.intern(name_s);
+        let ev_sym = interner.intern("kt_ev");
+        let prop = ProofExpr::implies(
+            ProofExpr::call(name_sym, vec![ProofExpr::var(f_var)]),
+            ProofExpr::call(ev_sym, vec![ProofExpr::var(f_var), ProofExpr::var(env_var)]),
+        );
+        let law_id = law_ctx.register_axiom(vec![f_var, env_var], prop)?;
+        let sound = SoundnessLawSpec {
+            law_id,
+            decide_sym: name_sym,
+            eval_sym: ev_sym,
+            formula_var: f_var,
+            env_var,
+        };
         Ok(reg.register(
             DecidesSpec {
-                name: interner.intern(name_s),
+                name: name_sym,
                 theory_interface_digest: th_dig,
-                soundness: unbound_s,
+                soundness: sound,
                 stage_profile: clean_prof(name_s),
                 kind,
                 span: sp,
             },
-            &law_ctx,
+            law_ctx,
             interner,
         )?)
     };
@@ -537,12 +551,14 @@ fn kernel_exec_monoid_phase_and_registry_error_edges() -> TestRes {
         "ktFalse",
         |ka, _| ka.alloc(Term::Lit(Value::Bool(false))),
         &mut reg,
+        &mut law_ctx,
         &mut interner,
     )?;
     let id_int = make_kt(
         "ktInt",
         |ka, _| ka.alloc(Term::Lit(Value::Int(Int::from(7)))),
         &mut reg,
+        &mut law_ctx,
         &mut interner,
     )?;
     let id_err = make_kt(
@@ -552,6 +568,7 @@ fn kernel_exec_monoid_phase_and_registry_error_edges() -> TestRes {
             ka.alloc(Term::Var(u))
         },
         &mut reg,
+        &mut law_ctx,
         &mut interner,
     )?;
     // Chain of 8 lets exceeds tiny remaining fuel (`OutOfFuel`)!
@@ -571,6 +588,7 @@ fn kernel_exec_monoid_phase_and_registry_error_edges() -> TestRes {
             cur
         },
         &mut reg,
+        &mut law_ctx,
         &mut interner,
     )?;
 

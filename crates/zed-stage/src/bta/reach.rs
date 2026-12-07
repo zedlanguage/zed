@@ -12,7 +12,7 @@ use zed_zir::{
     ZirModule,
 };
 
-use crate::bta::hints::{derive_node_bta, validate_hint_ceiling};
+use crate::bta::hints::{derive_node_bta, merge_opt_csum, validate_hint_ceiling};
 use crate::bta::reach_wire::ValueWireState;
 use crate::bta::{BtaConfig, BtaError, BtaSeeds, FuncBtaSummary, NodeBta, ValueBta};
 use crate::residual_topo::push_child_regions;
@@ -31,32 +31,6 @@ pub(crate) struct ReachOutput {
 pub(crate) struct RegionSubtreeSummary {
     pub(crate) is_pure: bool,
     pub(crate) effects: ValueBta,
-}
-
-impl RegionSubtreeSummary {
-    pub(crate) const PURE: Self = Self {
-        is_pure: true,
-        effects: ValueBta::STATIC,
-    };
-    pub(crate) const IMPURE_DYNAMIC: Self = Self {
-        is_pure: false,
-        effects: ValueBta::DYNAMIC,
-    };
-
-    #[inline]
-    pub(crate) const fn merge(self, other: Self) -> Self {
-        let is_pure = self.is_pure && other.is_pure;
-        let eff = self.effects.join(other.effects);
-        let effects = if is_pure {
-            eff
-        } else {
-            eff.join(ValueBta::DYNAMIC)
-        };
-        Self {
-            is_pure,
-            effects: effects.normalized(),
-        }
-    }
 }
 
 pub(crate) struct RegionTreeMeta {
@@ -128,7 +102,6 @@ pub(crate) fn solve_binding_times(
     let mut wire = ValueWireState::new(module, &rmeta, &funcs, seeds, config);
     wire.seed_regions_and_values();
     wire.wire_all_nodes(&mut work_used, &mut mem_used)?;
-
     let (dep_graph, wire_data) = wire.finish();
     let (values, closure_sums, static_hint_guards) = solve_value_sccs(
         module,
@@ -139,7 +112,6 @@ pub(crate) fn solve_binding_times(
     )?;
     let nodes = derive_node_bta(module, &rmeta, &values, &closure_sums, &funcs, seeds);
     validate_hint_ceiling(module, &rmeta, &values, seeds, config)?;
-
     Ok(ReachOutput {
         values,
         nodes,
@@ -422,7 +394,11 @@ fn region_local_summary(
     sum
 }
 
-type ValueSccResult = (Vec<ValueBta>, Vec<RegionSubtreeSummary>, Vec<NodeId>);
+type ValueSccResult = (
+    Vec<ValueBta>,
+    Vec<Option<RegionSubtreeSummary>>,
+    Vec<NodeId>,
+);
 
 fn solve_value_sccs(
     module: &ZirModule,
@@ -434,12 +410,12 @@ fn solve_value_sccs(
     let v_count = module.values.len();
     let sccs = tarjan_scc(dep_graph);
     let mut vals = vec![ValueBta::STATIC; v_count];
-    let mut csums = vec![RegionSubtreeSummary::PURE; v_count];
+    let mut csums: Vec<Option<RegionSubtreeSummary>> = vec![None; v_count];
 
     for (cid_usize, comp) in sccs.components.iter().enumerate() {
         let cid = u32::try_from(cid_usize).unwrap_or(u32::MAX);
         let mut acc = ValueBta::STATIC;
-        let mut acc_csum = RegionSubtreeSummary::PURE;
+        let mut acc_csum: Option<RegionSubtreeSummary> = None;
         for &u in comp {
             let ui = u.index();
             *work = work.saturating_add(1);
@@ -447,7 +423,7 @@ fn solve_value_sccs(
                 return Err(StageError::WorkLimitExceeded { limit: work_limit }.into());
             }
             acc = acc.join(wire.val_seeds[ui]);
-            acc_csum = acc_csum.merge(wire.closure_seed[ui]);
+            acc_csum = merge_opt_csum(acc_csum, wire.closure_seed[ui]);
             for &prod in dep_graph.successors(u) {
                 let pi = prod.index();
                 if sccs.component_of[pi] != cid {
@@ -459,7 +435,7 @@ fn solve_value_sccs(
                         contrib.is_proof = false;
                     }
                     acc = acc.join(contrib);
-                    acc_csum = acc_csum.merge(csums[pi]);
+                    acc_csum = merge_opt_csum(acc_csum, csums[pi]);
                 }
             }
         }
@@ -471,7 +447,8 @@ fn solve_value_sccs(
                     acc_csum
                 } else {
                     csums[ci]
-                };
+                }
+                .unwrap_or(RegionSubtreeSummary::IMPURE_DYNAMIC);
                 acc = acc.join(callee_csum.effects);
                 if !callee_csum.is_pure {
                     acc = acc.join(ValueBta::DYNAMIC);

@@ -20,7 +20,9 @@ use crate::dirty_cone::{
 /// with Adapton/BSalaC early cutoff and single-point RC teardown (`live_objects() == 0`).
 pub struct InterleavedDirtyBridge {
     engine: DirtyConeEngine,
-    input_nodes: Vec<ConeNodeId>,
+    /// `(dirty_cone_input_id, topology_scc_index)` covering EVERY SCC (both
+    /// root SCCs directly and interior SCCs via dedicated rank-0 feeder nodes).
+    input_nodes: Vec<(ConeNodeId, usize)>,
     node_count: usize,
 }
 
@@ -37,32 +39,17 @@ impl InterleavedDirtyBridge {
     pub fn from_topology(topology: &FactConeTopology) -> Result<Self, DirtyConeError> {
         let n = topology.nodes.len();
         let mut has_incoming = vec![false; n];
-        let mut nodes = Vec::with_capacity(n);
+        let mut nodes = Vec::with_capacity(n.saturating_mul(2));
         for node in &topology.nodes {
-            let mut fh = FactHasher::new(FactDomain::FactAddr);
-            fh.write_u32(node.scc_id);
-            fh.write_u64(node.members.len() as u64);
-            for &m in &node.members {
-                match m {
-                    CanonicalSpecId::Base(d) => {
-                        fh.write_u8(0);
-                        fh.write_u32(d.0);
-                    }
-                    CanonicalSpecId::Shared(s) => {
-                        fh.write_u8(1);
-                        fh.write_u32(s);
-                    }
-                }
-            }
             nodes.push(ConeNodeSpec {
                 id: ConeNodeId(node.scc_id),
-                fact_addr: fh.finish(),
-                rank: VersionRank::new(0, u64::from(node.rank)),
+                fact_addr: hash_scc_fact_addr(0, node.scc_id, &node.members),
+                rank: VersionRank::new(1, u64::from(node.rank)),
                 mode: NodeMode::Monotone,
                 zir_value: None,
             });
         }
-        let mut edges = Vec::with_capacity(topology.edges.len());
+        let mut edges = Vec::with_capacity(topology.edges.len().saturating_add(n));
         for e in &topology.edges {
             if let Some(slot) = has_incoming.get_mut(e.dst as usize) {
                 *slot = true;
@@ -72,11 +59,26 @@ impl InterleavedDirtyBridge {
                 dst: ConeNodeId(e.dst),
             });
         }
-        let input_nodes: Vec<ConeNodeId> = has_incoming
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, &has_in)| (!has_in).then_some(ConeNodeId(idx as u32)))
-            .collect();
+        let mut input_nodes = Vec::with_capacity(n);
+        for (idx, node) in topology.nodes.iter().enumerate() {
+            if !has_incoming[idx] {
+                input_nodes.push((ConeNodeId(node.scc_id), idx));
+            } else {
+                let feeder_id = ConeNodeId(u32::try_from(nodes.len()).unwrap_or(u32::MAX));
+                nodes.push(ConeNodeSpec {
+                    id: feeder_id,
+                    fact_addr: hash_scc_fact_addr(1, node.scc_id, &node.members),
+                    rank: VersionRank::new(0, 0),
+                    mode: NodeMode::Monotone,
+                    zir_value: None,
+                });
+                edges.push(ConeEdgeSpec {
+                    src: feeder_id,
+                    dst: ConeNodeId(node.scc_id),
+                });
+                input_nodes.push((feeder_id, idx));
+            }
+        }
         let graph = DirtyConeGraph::new(nodes, edges)?;
         Ok(Self {
             engine: DirtyConeEngine::new(graph),
@@ -93,8 +95,9 @@ impl InterleavedDirtyBridge {
     }
 
     /// Commits one monotonic fact-topology wave (`epoch`) into the backing
-    /// [`DirtyConeEngine`]. Unchanged root SCC digests short-circuit in `O(1)`
-    /// (`WaveReport::cutoff_nodes`) without re-evaluating downstream callers.
+    /// [`DirtyConeEngine`]. Unchanged root and interior SCC digests short-circuit
+    /// in `O(1)` (`WaveReport::cutoff_nodes`), while edits to ANY root or
+    /// interior SCC propagate cleanly to its downstream dependent cone.
     pub fn commit_topology_wave(
         &mut self,
         heap: &mut RtHeap,
@@ -108,8 +111,8 @@ impl InterleavedDirtyBridge {
             });
         }
         let mut deltas = Vec::with_capacity(self.input_nodes.len());
-        for &in_id in &self.input_nodes {
-            let digest = topology.nodes[in_id.index()].digest;
+        for &(in_id, scc_idx) in &self.input_nodes {
+            let digest = topology.nodes[scc_idx].digest;
             match heap.alloc_bytes_owned(digest.as_bytes()) {
                 Ok(word) => deltas.push((in_id, word)),
                 Err(err) => {
@@ -142,4 +145,24 @@ impl InterleavedDirtyBridge {
     pub fn release_all(&mut self, heap: &mut RtHeap) -> Result<usize, DirtyConeError> {
         self.engine.release_all(heap)
     }
+}
+
+fn hash_scc_fact_addr(role_tag: u8, scc_id: u32, members: &[CanonicalSpecId]) -> FactAddr {
+    let mut fh = FactHasher::new(FactDomain::FactAddr);
+    fh.write_u8(role_tag);
+    fh.write_u32(scc_id);
+    fh.write_u64(members.len() as u64);
+    for &m in members {
+        match m {
+            CanonicalSpecId::Base(d) => {
+                fh.write_u8(0);
+                fh.write_u32(d.0);
+            }
+            CanonicalSpecId::Shared(s) => {
+                fh.write_u8(1);
+                fh.write_u32(s);
+            }
+        }
+    }
+    fh.finish()
 }

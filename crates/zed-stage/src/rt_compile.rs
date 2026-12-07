@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admit;
+mod admit_facts;
 pub mod cache;
 pub mod futamura;
 pub mod policy;

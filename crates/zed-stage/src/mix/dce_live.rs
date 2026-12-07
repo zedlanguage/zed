@@ -272,6 +272,15 @@ mod tests {
         outs[0]
     }
 
+    fn mk_id_chunk(b: &mut ModuleBuilder) -> RegionId {
+        let pi = [zed_zir::ParamSpec::typed(None, ZirType::Int)];
+        let (c, cp) = b
+            .create_region(RegionKind::DagChunk, &pi)
+            .unwrap_or((RegionId(0), Vec::new()));
+        let _ = b.set_region_results(c, &[cp[0]]);
+        c
+    }
+
     fn build_par_fork_dag_dce_module(interner: &mut Interner, guarded: bool) -> ZirModule {
         use zed_zir::{
             DagChunkEdge, DagChunkMeta, DagInputSource, DagScheduleEmitSpec, ForkMode, ParamSpec,
@@ -304,15 +313,11 @@ mod tests {
         };
         let g_opt = guarded.then_some(ps[1]);
         let pf0 = add_par_fork_dce(&mut b, body, fm, g_opt, ps[0]);
-        let pi = [ParamSpec::typed(None, ZirType::Int)];
-        let (c0, c0p) = b
-            .create_region(RegionKind::DagChunk, &pi)
-            .unwrap_or((RegionId(0), Vec::new()));
-        let _ = b.set_region_results(c0, &[c0p[0]]);
-        let (c1, c1p) = b
-            .create_region(RegionKind::DagChunk, &pi)
-            .unwrap_or((RegionId(0), Vec::new()));
-        let _ = b.set_region_results(c1, &[c1p[0]]);
+        let (c0, c1, q) = (
+            mk_id_chunk(&mut b),
+            mk_id_chunk(&mut b),
+            WorkQuantum::constant(40, 60, 0),
+        );
         let (_, dag_outs) = b
             .emit_dag_schedule(
                 body,
@@ -323,7 +328,7 @@ mod tests {
                     chunks: vec![
                         DagChunkMeta {
                             region: c0,
-                            quantum: WorkQuantum::constant(40, 60, 0),
+                            quantum: q,
                             heft_rank: 20,
                             lpt_rank: 20,
                             heft_lane: 0,
@@ -332,7 +337,7 @@ mod tests {
                         },
                         DagChunkMeta {
                             region: c1,
-                            quantum: WorkQuantum::constant(40, 60, 0),
+                            quantum: q,
                             heft_rank: 10,
                             lpt_rank: 10,
                             heft_lane: 1,
@@ -358,19 +363,19 @@ mod tests {
     }
 
     #[test]
-    fn par_fork_and_dag_dce_compaction_preserves_plans() {
+    fn par_fork_and_dag_dce_compaction_preserves_plans() -> Result<(), Box<dyn std::error::Error>> {
         let mut interner = Interner::new();
         for guarded in [false, true] {
             let m = build_par_fork_dag_dce_module(&mut interner, guarded);
             assert!(zed_zir::validate_module(&m).is_ok());
             let orig_nodes = m.nodes.len();
-            let compacted =
-                crate::mix::dce::compact_dead_pure_nodes(m).unwrap_or_else(|_| ZirModule::new());
+            let compacted = crate::mix::dce::compact_dead_pure_nodes(m)?;
             assert!(zed_zir::validate_module(&compacted).is_ok());
             assert!(compacted.nodes.len() < orig_nodes);
             assert_eq!(compacted.par_fork_plans.len(), 1);
             assert_eq!(compacted.dag_schedules.len(), 1);
             assert_eq!(compacted.par_fork_plans[0].guard.is_some(), guarded);
         }
+        Ok(())
     }
 }

@@ -16,6 +16,7 @@ use crate::rt_compile::admit::{
     RtCompileError, RtCompileRefusal, check_taint, collect_target_param_taints, hash_bta_seeds,
     validate_admission,
 };
+use crate::rt_compile::admit_facts::has_transitive_secret_or_cryptosafe;
 use crate::rt_compile::cache::RtCompileCache;
 use crate::rt_compile::policy::{CompileCapabilityGrant, InputTaint, RtCompileConfig, StaticInput};
 use crate::rt_compile::project::{RtCompileOutcome, RtCompileRequest, project_rt_compile};
@@ -170,7 +171,7 @@ pub fn rt_compile_second_projection(
         }
     }
     let canon_mask = SpecMask::from_indices(param_count, req.program_mask.params.clone());
-    if req.seeds.cryptosafe_funcs.contains(&req.interp_func) {
+    if has_transitive_secret_or_cryptosafe(req.interp_zir, req.interp_func, req.seeds) {
         return Err(RtCompileRefusal::SecretInputForbidden { index: None }.into());
     }
     for &p in &canon_mask.params {

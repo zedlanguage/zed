@@ -7,8 +7,8 @@ use std::mem::size_of;
 
 use zed_ds::{DiGraph, DiGraphBuilder, Id, NodeId as DsNodeId};
 use zed_zir::{
-    ApplyTarget, FuncId, IdSpan, NodeId, NodeKind, PortOp, PrimOp, Purity, RegionId, ValueId,
-    ValueOrigin, ZirModule, ZirType,
+    ApplyTarget, IdSpan, NodeId, NodeKind, PortOp, PrimOp, Purity, RegionId, ValueId, ValueOrigin,
+    ZirModule, ZirType,
 };
 
 use crate::StageError;
@@ -17,7 +17,7 @@ use crate::bta::{BtaConfig, BtaError, BtaSeeds, FuncBtaSummary, ValueBta};
 
 pub(crate) struct WireData {
     pub(crate) val_seeds: Vec<ValueBta>,
-    pub(crate) closure_seed: Vec<RegionSubtreeSummary>,
+    pub(crate) closure_seed: Vec<Option<RegionSubtreeSummary>>,
     pub(crate) gamma_ctrl_scrutinee: Vec<u32>,
     pub(crate) indirect_apply_callee: Vec<u32>,
 }
@@ -25,11 +25,11 @@ pub(crate) struct WireData {
 pub(crate) struct ValueWireState<'a> {
     pub(super) module: &'a ZirModule,
     pub(super) rmeta: &'a RegionTreeMeta,
-    funcs: &'a [FuncBtaSummary],
+    pub(super) funcs: &'a [FuncBtaSummary],
     seeds: &'a BtaSeeds,
     config: BtaConfig,
     gb: DiGraphBuilder,
-    data: WireData,
+    pub(super) data: WireData,
     limit_err: Option<StageError>,
 }
 
@@ -51,7 +51,7 @@ impl<'a> ValueWireState<'a> {
             gb: DiGraphBuilder::with_nodes(v_count),
             data: WireData {
                 val_seeds: vec![ValueBta::STATIC; v_count],
-                closure_seed: vec![RegionSubtreeSummary::PURE; v_count],
+                closure_seed: vec![None; v_count],
                 gamma_ctrl_scrutinee: vec![u32::MAX; v_count],
                 indirect_apply_callee: vec![u32::MAX; v_count],
             },
@@ -73,7 +73,7 @@ impl<'a> ValueWireState<'a> {
             *slot = slot.join(bta);
         }
     }
-    fn seed_if_unsettled(&mut self, v: ValueId, bta: ValueBta) {
+    pub(super) fn seed_if_unsettled(&mut self, v: ValueId, bta: ValueBta) {
         if !self.is_clean_settled(v) {
             self.seed_val(v, bta);
         }
@@ -121,12 +121,7 @@ impl<'a> ValueWireState<'a> {
                 vb.is_untrusted = self.seeds.untrusted_params.contains(&(fid, p_idx));
                 vb.is_secret = self.seeds.secret_params.contains(&(fid, p_idx));
                 self.seed_val(pv, vb.normalized());
-                if matches!(
-                    self.module.edge_fact(pv).map(|ef| &ef.ty),
-                    Some(ZirType::Function { .. } | ZirType::Unknown)
-                ) {
-                    self.data.closure_seed[pv.index()] = RegionSubtreeSummary::IMPURE_DYNAMIC;
-                }
+                self.mark_closures_impure(&[pv], true);
             }
         }
         for (vid, vdef) in self.module.values.iter_enumerated() {
@@ -234,6 +229,7 @@ impl<'a> ValueWireState<'a> {
             NodeKind::PortCall { port, op } => {
                 let pinned = op == PortOp::Read && self.seeds.pinned_ports.contains(&port);
                 self.wire_leaf_deps(ins, outs, !pinned, work, mem);
+                self.mark_closures_impure(outs, false);
             }
             NodeKind::Apply {
                 target: ApplyTarget::Direct(callee),
@@ -242,6 +238,7 @@ impl<'a> ValueWireState<'a> {
                 target: ApplyTarget::Indirect,
             } => {
                 self.add_all_deps(ins, outs, work, mem);
+                self.mark_closures_impure(outs, false);
                 for &ov in outs {
                     if !self.is_clean_settled(ov) {
                         if let Some(&callee_val) = ins.first() {
@@ -273,7 +270,13 @@ impl<'a> ValueWireState<'a> {
         }
     }
 
-    fn add_all_deps(&mut self, ins: &[ValueId], outs: &[ValueId], work: &mut u64, mem: &mut usize) {
+    pub(super) fn add_all_deps(
+        &mut self,
+        ins: &[ValueId],
+        outs: &[ValueId],
+        work: &mut u64,
+        mem: &mut usize,
+    ) {
         for &ov in outs {
             for &iv in ins {
                 self.add_dep(ov, iv, work, mem);
@@ -297,29 +300,6 @@ impl<'a> ValueWireState<'a> {
         }
     }
 
-    fn wire_direct_apply(
-        &mut self,
-        callee: FuncId,
-        ins: &[ValueId],
-        outs: &[ValueId],
-        work: &mut u64,
-        mem: &mut usize,
-    ) {
-        let sum = self.funcs.get(callee.index()).copied().unwrap_or_default();
-        let mut extra = ValueBta::at_stage(sum.min_stage);
-        if !sum.is_pure_static_callable {
-            extra = extra.join(ValueBta::DYNAMIC);
-        }
-        extra.is_untrusted |= sum.introduces_untrusted;
-        extra.is_secret |= sum.introduces_secret;
-        extra.is_hint |= sum.introduces_hint;
-        let extra = extra.normalized();
-        self.add_all_deps(ins, outs, work, mem);
-        for &ov in outs {
-            self.seed_if_unsettled(ov, extra);
-        }
-    }
-
     fn wire_lambda(
         &mut self,
         body: RegionId,
@@ -332,7 +312,7 @@ impl<'a> ValueWireState<'a> {
         if let Some(breg) = self.module.regions.get(body) {
             for &fp in breg.params.iter().take(param_count) {
                 self.seed_val(fp, ValueBta::DYNAMIC);
-                self.data.closure_seed[fp.index()] = RegionSubtreeSummary::IMPURE_DYNAMIC;
+                self.data.closure_seed[fp.index()] = Some(RegionSubtreeSummary::IMPURE_DYNAMIC);
             }
             for (j, &cap) in ins.iter().enumerate() {
                 if let Some(&cp) = breg.params.get(param_count + j) {
@@ -344,7 +324,7 @@ impl<'a> ValueWireState<'a> {
             for &cap in ins {
                 self.add_dep(lam_val, cap, work, mem);
             }
-            self.data.closure_seed[lam_val.index()] = self.rmeta.region_summary(body);
+            self.data.closure_seed[lam_val.index()] = Some(self.rmeta.region_summary(body));
         }
     }
 

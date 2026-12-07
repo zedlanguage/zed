@@ -12,7 +12,7 @@ use zed_kernel::{BuiltinAtoms, TermArena, TermId};
 use zed_span::Span;
 use zed_verify::{BinOp, Grade, LawContext, LawId, ProofExpr, ReflectProc};
 
-use super::kernel_exec::EncodeTags;
+use super::kernel_exec::{EncodeTags, compute_kernel_term_digest};
 use super::{DECIDES_PROC_HASH_TAG, DecidesError};
 
 /// Dense `Copy` handle for a registered `@decides` normalizer in [`DecidesRegistry`].
@@ -90,15 +90,17 @@ pub enum DecidesNormalizerKind {
 
 impl DecidesNormalizerKind {
     /// Builds a [`Self::StagedKernelTerm`] pre-interning all kernel built-in and
-    /// formula-encoding atoms once up front so reflection runs read-only.
+    /// formula-encoding atoms once up front and computing the canonical structural
+    /// BLAKE3 digest of `(arena, root, input_var)` directly from the term itself.
     #[must_use]
     pub fn staged_kernel_term(
         arena: TermArena,
         root: TermId,
         input_var: SymId,
-        body_digest: Digest,
         interner: &mut Interner,
     ) -> Self {
+        let body_digest =
+            compute_kernel_term_digest(&arena, root, input_var, interner).unwrap_or(Digest::ZERO);
         let atoms = BuiltinAtoms::from_interner(interner);
         let tags = Box::new(EncodeTags::from_interner(interner));
         Self::StagedKernelTerm {
@@ -245,8 +247,14 @@ impl DecidesRegistry {
                 diagnostics: diags.into_iter().map(|d| d.headline).collect(),
             });
         }
-        let (soundness_grade, soundness_law_digest) =
-            verify_soundness_law(&name_str, &spec.soundness, &spec.kind, law_ctx)?;
+        let (soundness_grade, soundness_law_digest) = verify_soundness_law(
+            spec.name,
+            &name_str,
+            &spec.soundness,
+            &spec.kind,
+            law_ctx,
+            interner,
+        )?;
 
         let id = DecidesId(u32::try_from(self.procs.len()).unwrap_or(u32::MAX));
         let decides_digest = compute_decides_digest(
@@ -279,12 +287,15 @@ impl DecidesRegistry {
 
 /// Re-verifies that `sound` in `law_ctx` has exact syntactic shape
 /// `decide(f).implies(eval(f, env))` with both `f` and `env` quantified AND
-/// proof-grade evidence (`>= Grade::Proved`).
+/// proof-grade evidence (`>= Grade::Proved`), and verifies kernel / term
+/// binding for `KernelReflect` and `StagedKernelTerm` normalizers.
 pub(super) fn verify_soundness_law(
+    spec_name: SymId,
     name: &str,
     sound: &SoundnessLawSpec,
     kind: &DecidesNormalizerKind,
     law_ctx: &LawContext,
+    interner: &Interner,
 ) -> Result<(Grade, Digest), DecidesError> {
     let Some(law) = law_ctx.get(sound.law_id) else {
         return Err(DecidesError::SoundnessLawInvalid {
@@ -341,18 +352,58 @@ pub(super) fn verify_soundness_law(
                 .to_owned(),
         });
     }
-    if let DecidesNormalizerKind::KernelReflect(proc) = kind
-        && law_ctx.reflect_proc(sound.law_id) != Some(*proc)
-    {
-        return Err(DecidesError::SoundnessLawInvalid {
-            name: name.to_owned(),
-            detail: format!(
-                "soundness law {:?} is not bound to kernel ReflectProc::{proc:?}",
-                sound.law_id
-            ),
-        });
-    }
+    verify_normalizer_kind_binding(spec_name, name, sound, kind, law_ctx, interner)?;
     Ok((law.grade(), law.digest()))
+}
+
+fn verify_normalizer_kind_binding(
+    spec_name: SymId,
+    name: &str,
+    sound: &SoundnessLawSpec,
+    kind: &DecidesNormalizerKind,
+    law_ctx: &LawContext,
+    interner: &Interner,
+) -> Result<(), DecidesError> {
+    match kind {
+        DecidesNormalizerKind::KernelReflect(proc) => {
+            if law_ctx.reflect_proc(sound.law_id) != Some(*proc) {
+                return Err(DecidesError::SoundnessLawInvalid {
+                    name: name.to_owned(),
+                    detail: format!(
+                        "soundness law {:?} is not bound to kernel ReflectProc::{proc:?}",
+                        sound.law_id
+                    ),
+                });
+            }
+        }
+        DecidesNormalizerKind::StagedKernelTerm {
+            arena,
+            root,
+            input_var,
+            body_digest,
+            ..
+        } => {
+            if sound.decide_sym != spec_name {
+                return Err(DecidesError::SoundnessLawInvalid {
+                    name: name.to_owned(),
+                    detail:
+                        "StagedKernelTerm soundness law `decide` symbol must match normalizer name"
+                            .to_owned(),
+                });
+            }
+            if compute_kernel_term_digest(arena, *root, *input_var, interner) != Some(*body_digest)
+            {
+                return Err(DecidesError::SoundnessLawInvalid {
+                    name: name.to_owned(),
+                    detail: "StagedKernelTerm body_digest does not match canonical kernel term"
+                        .to_owned(),
+                });
+            }
+        }
+        DecidesNormalizerKind::MonoidFlatten { .. }
+        | DecidesNormalizerKind::CommMonoidSort { .. } => {}
+    }
+    Ok(())
 }
 
 fn compute_decides_digest(

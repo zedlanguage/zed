@@ -4,10 +4,13 @@
 
 #![forbid(unsafe_code)]
 
+use zed_ds::DenseMap;
 use zed_hash::{Digest, Domain, FastHashMap, Hasher};
 use zed_intern::Interner;
-use zed_zir::hash::{hash_const, hash_prim_op, hash_region_kind, hash_type};
-use zed_zir::{ApplyTarget, FuncId, NodeKind, PrimOp, Purity, RegionId, ValueId, ZirModule};
+use zed_zir::hash::{hash_const, hash_edge_fact, hash_prim_op, hash_region_kind};
+use zed_zir::{
+    AliasClass, ApplyTarget, FuncId, NodeKind, PrimOp, Purity, RegionId, ValueId, ZirModule,
+};
 
 use crate::spec_dedup::{CanonicalSpecHash, DOM_SPEC_RESIDUAL};
 
@@ -30,6 +33,7 @@ pub(crate) fn hash_specialized_body(
         h.write_u64(p as u64);
     }
 
+    let empty_depths: DenseMap<RegionId, u32> = DenseMap::new();
     let mut val_ord: FastHashMap<ValueId, u32> = FastHashMap::default();
     let mut next_ord = 0u32;
     let mut rstack = vec![body];
@@ -43,13 +47,22 @@ pub(crate) fn hash_specialized_body(
             let ord = next_ord;
             next_ord = next_ord.saturating_add(1);
             val_ord.insert(p, ord);
+            hash_val_fact(&mut h, module, p, interner, &empty_depths);
         }
         h.write_u64(reg.nodes.len() as u64);
         for &nid in &reg.nodes {
             let Some(node) = module.nodes.get(nid) else {
                 continue;
             };
-            hash_node_kind(&mut h, module, self_fid, node.kind, interner, &mut rstack);
+            hash_node_kind(
+                &mut h,
+                module,
+                self_fid,
+                nid,
+                node.kind,
+                interner,
+                &mut rstack,
+            );
             let ins = module.node_inputs(nid).unwrap_or(&[]);
             h.write_u64(ins.len() as u64);
             for &iv in ins {
@@ -67,6 +80,7 @@ pub(crate) fn hash_specialized_body(
                 let ord = next_ord;
                 next_ord = next_ord.saturating_add(1);
                 val_ord.insert(ov, ord);
+                hash_val_fact(&mut h, module, ov, interner, &empty_depths);
             }
         }
         h.write_u64(reg.results.len() as u64);
@@ -78,15 +92,34 @@ pub(crate) fn hash_specialized_body(
                 }
                 None => h.write_tag(0),
             }
+            hash_val_fact(&mut h, module, rv, interner, &empty_depths);
         }
     }
     CanonicalSpecHash(h.finish())
+}
+
+fn hash_val_fact(
+    h: &mut Hasher,
+    module: &ZirModule,
+    vid: ValueId,
+    interner: &Interner,
+    empty_depths: &DenseMap<RegionId, u32>,
+) {
+    if let Some(ef) = module.edge_fact(vid) {
+        h.write_tag(1);
+        let mut norm = ef.clone();
+        norm.alias = AliasClass::Unknown;
+        hash_edge_fact(h, &norm, interner, empty_depths);
+    } else {
+        h.write_tag(0);
+    }
 }
 
 fn hash_node_kind(
     h: &mut Hasher,
     module: &ZirModule,
     self_fid: FuncId,
+    nid: zed_zir::NodeId,
     kind: NodeKind,
     interner: &Interner,
     rstack: &mut Vec<RegionId>,
@@ -107,24 +140,10 @@ fn hash_node_kind(
             h.write_u32(index);
         }
         NodeKind::Return => h.write_tag(4),
-        NodeKind::Apply { target } => {
-            h.write_tag(5);
-            match target {
-                ApplyTarget::Direct(f) if f == self_fid => h.write_tag(1),
-                ApplyTarget::Direct(f) => {
-                    h.write_tag(2);
-                    hash_callee_identity(h, module, f, interner);
-                }
-                ApplyTarget::Indirect => h.write_tag(3),
-            }
-        }
+        NodeKind::Apply { target } => hash_apply_node(h, module, self_fid, target, interner),
         NodeKind::Gamma { branches } => {
             h.write_tag(6);
-            let brs = module.gamma_branches(branches).unwrap_or(&[]);
-            h.write_u64(brs.len() as u64);
-            for &b in brs.iter().rev() {
-                rstack.push(b);
-            }
+            push_rev_regions(h, module.gamma_branches(branches).unwrap_or(&[]), rstack);
         }
         NodeKind::Theta { body } => {
             h.write_tag(7);
@@ -154,69 +173,80 @@ fn hash_node_kind(
             op,
             full_scan,
             branches,
-        } => hash_par_bool(h, module, op, full_scan, branches, rstack),
-        NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
-            hash_par_fork_or_dag(h, module, kind, rstack);
+        } => {
+            h.write_tag(11);
+            h.write_tag(op.to_tag());
+            h.write_bool(full_scan);
+            push_rev_regions(h, module.par_bool_branches(branches).unwrap_or(&[]), rstack);
         }
-    }
-}
-
-fn hash_par_fork_or_dag(
-    h: &mut Hasher,
-    module: &ZirModule,
-    kind: NodeKind,
-    rstack: &mut Vec<RegionId>,
-) {
-    match kind {
         NodeKind::ParFork {
-            join_mode,
-            fork_mode,
-            spec_arm_mask,
-            branches,
-        } => {
-            h.write_tag(12);
-            h.write_tag(join_mode as u8);
-            h.write_tag(fork_mode as u8);
-            h.write_u32(spec_arm_mask);
-            let brs = module.par_fork_branches(branches).unwrap_or(&[]);
-            h.write_u64(brs.len() as u64);
-            for &b in brs.iter().rev() {
-                rstack.push(b);
-            }
-        }
+            join_mode: jm,
+            fork_mode: fm,
+            spec_arm_mask: sm,
+            branches: br,
+        } => hash_par_fork_node(h, module, nid, (jm, fm, sm, br), rstack),
         NodeKind::DagSchedule {
-            fork_mode,
-            chunks,
-            schedule_idx,
-        } => {
-            h.write_tag(13);
-            h.write_tag(fork_mode as u8);
-            h.write_u32(schedule_idx);
-            let chs = module.dag_schedule_chunks(chunks).unwrap_or(&[]);
-            h.write_u64(chs.len() as u64);
-            for &c in chs.iter().rev() {
-                rstack.push(c);
-            }
-        }
-        _ => {}
+            fork_mode: fm,
+            chunks: ch,
+            schedule_idx: si,
+        } => hash_dag_schedule_node(h, module, (fm, ch, si), rstack),
     }
 }
 
-fn hash_par_bool(
+fn hash_apply_node(
     h: &mut Hasher,
     module: &ZirModule,
-    op: zed_zir::ParBoolOp,
-    full_scan: bool,
-    branches: zed_zir::IdSpan,
+    self_fid: FuncId,
+    target: ApplyTarget,
+    interner: &Interner,
+) {
+    h.write_tag(5);
+    match target {
+        ApplyTarget::Direct(f) if f == self_fid => h.write_tag(1),
+        ApplyTarget::Direct(f) => {
+            h.write_tag(2);
+            hash_callee_identity(h, module, f, interner);
+        }
+        ApplyTarget::Indirect => h.write_tag(3),
+    }
+}
+
+fn hash_par_fork_node(
+    h: &mut Hasher,
+    module: &ZirModule,
+    nid: zed_zir::NodeId,
+    meta: (zed_zir::JoinMode, zed_zir::ForkMode, u32, zed_zir::IdSpan),
     rstack: &mut Vec<RegionId>,
 ) {
-    h.write_tag(11);
-    h.write_tag(op.to_tag());
-    h.write_bool(full_scan);
-    let brs = module.par_bool_branches(branches).unwrap_or(&[]);
-    h.write_u64(brs.len() as u64);
-    for &b in brs.iter().rev() {
-        rstack.push(b);
+    let (join_mode, fork_mode, spec_arm_mask, branches) = meta;
+    h.write_tag(12);
+    h.write_tag(join_mode as u8);
+    h.write_tag(fork_mode as u8);
+    h.write_u32(spec_arm_mask);
+    if let Some(plan) = module.par_fork_plan_for(nid) {
+        h.write_bool(plan.cryptosafe);
+        h.write_u8(plan.spec_mem_headroom_pct);
+    }
+    push_rev_regions(h, module.par_fork_branches(branches).unwrap_or(&[]), rstack);
+}
+
+fn hash_dag_schedule_node(
+    h: &mut Hasher,
+    module: &ZirModule,
+    meta: (zed_zir::ForkMode, zed_zir::IdSpan, u32),
+    rstack: &mut Vec<RegionId>,
+) {
+    let (fork_mode, chunks, schedule_idx) = meta;
+    h.write_tag(13);
+    h.write_tag(fork_mode as u8);
+    h.write_u32(schedule_idx);
+    push_rev_regions(h, module.dag_schedule_chunks(chunks).unwrap_or(&[]), rstack);
+}
+
+fn push_rev_regions(h: &mut Hasher, regions: &[RegionId], rstack: &mut Vec<RegionId>) {
+    h.write_u64(regions.len() as u64);
+    for &r in regions.iter().rev() {
+        rstack.push(r);
     }
 }
 
@@ -281,17 +311,14 @@ fn hash_callee_identity(h: &mut Hasher, module: &ZirModule, fid: FuncId, interne
     h.write_str(interner.resolve(fdef.name).unwrap_or(""));
     h.write_bool(fdef.exported);
     if let Some(reg) = module.regions.get(fdef.body) {
+        let empty_depths: DenseMap<RegionId, u32> = DenseMap::new();
         h.write_u64(reg.params.len() as u64);
         for &pv in &reg.params {
-            if let Some(ef) = module.edge_fact(pv) {
-                hash_type(h, &ef.ty, interner);
-            }
+            hash_val_fact(h, module, pv, interner, &empty_depths);
         }
         h.write_u64(reg.results.len() as u64);
         for &rv in &reg.results {
-            if let Some(ef) = module.edge_fact(rv) {
-                hash_type(h, &ef.ty, interner);
-            }
+            hash_val_fact(h, module, rv, interner, &empty_depths);
         }
     }
 }
@@ -392,15 +419,16 @@ mod par_fork_hash_tests {
     };
 
     #[test]
-    fn local_hash_covers_par_fork_and_dag_schedule() {
+    fn local_hash_covers_par_fork_and_dag_schedule() -> Result<(), Box<dyn std::error::Error>> {
         let mut int = Interner::new();
         let mut b = ModuleBuilder::new();
         let (sp, ef) = (Span::synthetic(), EdgeFact::typed(ZirType::Int));
         let ps = [ParamSpec::typed(None, ZirType::Int)];
-        let (fid, body, p) = b.begin_function(int.intern("f"), &ps, true, sp).expect("f");
-        let (b0, p0) = b.create_region(RegionKind::ParForkBranch, &ps).expect("b0");
-        let (b1, p1) = b.create_region(RegionKind::ParForkBranch, &ps).expect("b1");
-        let _ = (b.set_region_results(b0, &p0), b.set_region_results(b1, &p1));
+        let (fid, body, p) = b.begin_function(int.intern("f"), &ps, true, sp)?;
+        let (b0, p0) = b.create_region(RegionKind::ParForkBranch, &ps)?;
+        let (b1, p1) = b.create_region(RegionKind::ParForkBranch, &ps)?;
+        b.set_region_results(b0, &p0)?;
+        b.set_region_results(b1, &p1)?;
         let pf_spec = ParForkEmitSpec {
             join_mode: JoinMode::All,
             fork_mode: ForkMode::Always,
@@ -413,13 +441,11 @@ mod par_fork_hash_tests {
             spec_mem_headroom_pct: 0,
             cryptosafe: false,
         };
-        let (_, pf) = b.emit_par_fork(body, pf_spec, sp).expect("pf");
-        let (c0, cp0) = b.create_region(RegionKind::DagChunk, &ps).expect("c0");
-        let (c1, cp1) = b.create_region(RegionKind::DagChunk, &ps).expect("c1");
-        let _ = (
-            b.set_region_results(c0, &cp0),
-            b.set_region_results(c1, &cp1),
-        );
+        let (_, pf) = b.emit_par_fork(body, pf_spec, sp)?;
+        let (c0, cp0) = b.create_region(RegionKind::DagChunk, &ps)?;
+        let (c1, cp1) = b.create_region(RegionKind::DagChunk, &ps)?;
+        b.set_region_results(c0, &cp0)?;
+        b.set_region_results(c1, &cp1)?;
         let mk = |region, heft_rank, src| DagChunkMeta {
             region,
             quantum: WorkQuantum::constant(40, 50, 0),
@@ -451,13 +477,21 @@ mod par_fork_hash_tests {
             output_sources: vec![(1, 0)],
             out_facts: &[ef],
         };
-        let (_, ds) = b.emit_dag_schedule(body, ds_spec, sp).expect("ds");
-        b.set_region_results(body, &ds).expect("body");
+        let (_, ds) = b.emit_dag_schedule(body, ds_spec, sp)?;
+        b.set_region_results(body, &ds)?;
         let m = b.finish();
         let h1 = hash_specialized_body(&m, fid, body, Digest::ZERO, &[0], &int);
         assert_eq!(
             h1,
             hash_specialized_body(&m, fid, body, Digest::ZERO, &[0], &int)
         );
+        assert!(extract_pure_const_body(&m, RegionId(99)).is_none());
+        let mut h_oob = Hasher::new(Domain::Zir);
+        hash_callee_identity(&mut h_oob, &m, FuncId(99), &int);
+        assert!(!is_pure_non_trapping_const_body_node(
+            &m,
+            zed_zir::NodeId(999)
+        ));
+        Ok(())
     }
 }

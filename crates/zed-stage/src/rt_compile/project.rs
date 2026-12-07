@@ -17,7 +17,12 @@ use crate::mix::{
     verify_rt_projection_equivalence,
 };
 use crate::residual::ResidualZir;
-use crate::rt_compile::admit::{RtCompileError, collect_target_param_taints, validate_admission};
+use crate::rt_compile::admit::{
+    RtCompileError, RtCompileRefusal, collect_target_param_taints, validate_admission,
+};
+use crate::rt_compile::admit_facts::{
+    has_transitive_secret_or_cryptosafe, validate_static_arg_facts,
+};
 use crate::rt_compile::cache::{
     CachedProjection, RtCompileCache, RtCompileKey, compute_rt_compile_key, estimate_residual_bytes,
 };
@@ -184,6 +189,14 @@ fn admit_and_key(
         &req.config,
         false,
     )?;
+    if let Some(fid) = req.target {
+        if req.static_inputs.iter().any(|s| !s.arg.is_dynamic())
+            && has_transitive_secret_or_cryptosafe(req.pre_spec, fid, req.seeds)
+        {
+            return Err(RtCompileRefusal::SecretInputForbidden { index: None }.into());
+        }
+        validate_static_arg_facts(req.pre_spec, fid, req.static_inputs)?;
+    }
     let pre_spec_hash =
         alpha_hash_module(req.pre_spec, interner).map_err(StageError::InvalidZir)?;
     let key = compute_rt_compile_key(

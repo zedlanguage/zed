@@ -98,7 +98,7 @@ fn p0_1_staged_kernel_distinguishes_all_ops_and_meters_nested_proof_vals() -> Te
     let post_mix = build_post_mix(&mut interner)?;
     let th_dig = mk_dig("theory.KernelOpDistinction");
     let mut law_ctx = LawContext::new();
-    let sound = reg_soundness(&mut law_ctx, &mut interner, "eqDec", "eqEv")?;
+    let sound = reg_soundness(&mut law_ctx, &mut interner, "reflEq", "eqEv")?;
 
     // Build a genuine user-written `@decides` normalizer in `zed-kernel` IR:
     // matches `Atom("binary", [Atom("bin_eq"), lhs, rhs]) => lhs == rhs`, else `false`.
@@ -142,13 +142,7 @@ fn p0_1_staged_kernel_distinguishes_all_ops_and_meters_nested_proof_vals() -> Te
     });
 
     let mut reg = DecidesRegistry::new();
-    let kind = DecidesNormalizerKind::staged_kernel_term(
-        ka,
-        root,
-        in_f,
-        mk_dig("refl_eq_decider"),
-        &mut interner,
-    );
+    let kind = DecidesNormalizerKind::staged_kernel_term(ka, root, in_f, &mut interner);
     let dec_id = reg.register(
         DecidesSpec {
             name: interner.intern("reflEq"),
@@ -183,9 +177,9 @@ fn p0_1_staged_kernel_distinguishes_all_ops_and_meters_nested_proof_vals() -> Te
         )
     };
 
-    // 1. Reflexive equality `x == x` MUST be accepted (`Grade::Proved`).
+    // 1. Reflexive equality `x == x` MUST be accepted (`Grade::Checked`, unsealed).
     let eq_xx = ProofExpr::eq(vx.clone(), vx.clone());
-    assert_eq!(run(&eq_xx, StageLimits::default())?.grade, Grade::Proved);
+    assert_eq!(run(&eq_xx, StageLimits::default())?.grade, Grade::Checked);
 
     // 2. Non-Eq binary ops (`!=`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `%`, `&&`, `||`, `==>`)
     //    on identical operands `(x, x)` MUST ALL be rejected (never confused with `==`)!
@@ -224,7 +218,7 @@ fn p0_1_staged_kernel_distinguishes_all_ops_and_meters_nested_proof_vals() -> Te
             StageLimits::default()
         )?
         .grade,
-        Grade::Proved
+        Grade::Checked
     );
     assert_eq!(
         run(
@@ -232,7 +226,7 @@ fn p0_1_staged_kernel_distinguishes_all_ops_and_meters_nested_proof_vals() -> Te
             StageLimits::default()
         )?
         .grade,
-        Grade::Proved
+        Grade::Checked
     );
     assert_eq!(
         run(
@@ -240,7 +234,7 @@ fn p0_1_staged_kernel_distinguishes_all_ops_and_meters_nested_proof_vals() -> Te
             StageLimits::default()
         )?
         .grade,
-        Grade::Proved
+        Grade::Checked
     );
     for (u1, u2) in [(&neg_x, &not_x), (&neg_x, &abs_x), (&not_x, &abs_x)] {
         assert!(matches!(
@@ -262,7 +256,10 @@ fn p0_1_staged_kernel_distinguishes_all_ops_and_meters_nested_proof_vals() -> Te
         nested = ProofVal::Tuple(vec![nested]);
     }
     let val_goal = ProofExpr::eq(ProofExpr::Val(nested.clone()), ProofExpr::Val(nested));
-    assert_eq!(run(&val_goal, StageLimits::default())?.grade, Grade::Proved);
+    assert_eq!(
+        run(&val_goal, StageLimits::default())?.grade,
+        Grade::Checked
+    );
     assert!(matches!(
         run(
             &val_goal,
