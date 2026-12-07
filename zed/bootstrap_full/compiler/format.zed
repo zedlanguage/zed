@@ -16,20 +16,17 @@ struct FmtAst {
 struct FmtParseRes { ast: FmtAst, pos: int, node: int }
 struct FmtCanonOut { status: int, changed: int, out: Vec(int) }
 struct FmtTreeSummary { files_ok: int, files_changed: int, files_failed: int, total_bytes: int }
-
 local fmt_ok() -> int = 0;
 local fmt_err_parse() -> int = 1;
 local fmt_err_reparse() -> int = 2;
 local fmt_err_mismatch() -> int = 3;
 fmt_err_comment_loss() -> int = 4;
-
 local fmt_gi(v: Vec(int), i: int, d: int) -> int = v[i] else #outOfBounds -> d;
 local fmt_is_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
 local fmt_is_dig(b: int) -> bool = b >= 48 && b <= 57;
 local fmt_is_id0(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
 local fmt_is_id(b: int) -> bool = fmt_is_id0(b) || fmt_is_dig(b);
 local fmt_bump_err(a: FmtAst) -> FmtAst = a with { err = a.err + 1 };
-
 local fmt_eq_word(src: Vec(int), s: int, e: int, w: Vec(int)) -> bool =
     if e - s != w.len { false } else {
         loop i { initial ok = true; while i < w.len && ok; ok' = fmt_gi(src, s + i, -1) == fmt_gi(w, i, -2); }.ok
@@ -42,7 +39,6 @@ local fmt_kw_kind(src: Vec(int), s: int, e: int) -> int =
     else if fmt_eq_word(src, s, e, [100, 105, 118]) { 33 }
     else if fmt_eq_word(src, s, e, [109, 111, 100]) { 34 }
     else { 1 };
-
 local fmt_skip_block_c(src: Vec(int), p0: int) -> int =
     loop step {
         initial p = p0; initial dep = 1;
@@ -199,6 +195,16 @@ local fmt_parse_infix_loop(t: FmtToks, ast: FmtAst, pos: int, lhs: int, min_p: i
             if tk == 11 || tk == 0 {
                 p' = if tk == 11 { p + 1 } else { p }; a0' = if tk == 11 { a0 } else { fmt_bump_err(a0) };
                 args' = args; done' = true;
+            } else if tk == 1 && fmt_gi(t.kinds, p + 1, 0) == 15 {
+                local ls = fmt_gi(t.starts, p, 0); local le = fmt_gi(t.ends, p, 0);
+                local nk = fmt_gi(t.kinds, p + 2, 0);
+                local pr = if nk == 14 || nk == 11 {
+                    FmtParseRes(ast: a0, pos: p + 2, node: -1)
+                } else { fmt_parse_expr(t, a0, p + 2, 0) };
+                local sep = fmt_gi(t.kinds, pr.pos, 0) == 14;
+                local nr = fmt_push_ast(pr.ast, 12, 0, pr.node, -1, -1, ls, le);
+                p' = if sep { pr.pos + 1 } else { pr.pos };
+                a0' = nr.ast; args' = args.push(nr.node); done' = false;
             } else {
                 local ar = fmt_parse_expr(t, a0, p, 0); local sep = fmt_gi(t.kinds, ar.pos, 0) == 14;
                 p' = if sep { ar.pos + 1 } else { ar.pos }; a0' = ar.ast; args' = args.push(ar.node); done' = false;
@@ -317,7 +323,16 @@ local fmt_emit_expr(o: Vec(int), src: Vec(int), ast: FmtAst, nid: int, min_p: in
             local o3 = if c >= 0 { fmt_emit_expr(fmt_push_indent(o2, ni), src, ast, c, 0, ni).push(10) } else { o2 };
             fmt_push_indent(o3, ind).push(125)
         }
+    } else if tag == 12 {
+        local o1 = fmt_push_slice(o, src, fmt_gi(ast.starts, nid, 0), fmt_gi(ast.ends, nid, 0)).push(58);
+        if fmt_is_pun(src, ast, nid) { o1 } else { fmt_emit_expr(o1.push(32), src, ast, a, 0, ind) }
     } else { o }
+};
+local fmt_is_pun(s: Vec(int), a: FmtAst, n: int) -> bool = {
+    local v = fmt_gi(a.a, n, -1);
+    v < 0 || (fmt_gi(a.tags, v, 0) == 2 && fmt_slice_eq(
+        s, fmt_gi(a.starts, n, 0), fmt_gi(a.ends, n, 0), s, fmt_gi(a.starts, v, 0), fmt_gi(a.ends, v, 0),
+    ))
 };
 
 local fmt_emit_decl(o: Vec(int), src: Vec(int), ast: FmtAst, did: int) -> Vec(int) = {
@@ -351,31 +366,20 @@ local fmt_list_eq(s1: Vec(int), a1: FmtAst, st1: int, s2: Vec(int), a2: FmtAst, 
         ok' = fmt_ast_node_eq(s1, a1, fmt_gi(a1.items, st1 + i, -1), s2, a2, fmt_gi(a2.items, st2 + i, -1));
     }.ok;
 
+local fmt_item_eq(s1: Vec(int), a1: FmtAst, i1: int, s2: Vec(int), a2: FmtAst, i2: int) -> bool =
+    fmt_slice_eq(
+        s1, fmt_gi(a1.items, i1, 0), fmt_gi(a1.items, i1 + 1, 0),
+        s2, fmt_gi(a2.items, i2, 0), fmt_gi(a2.items, i2 + 1, 0),
+    );
 local fmt_sig_eq(s1: Vec(int), a1: FmtAst, n1: int, s2: Vec(int), a2: FmtAst, n2: int) -> bool = {
     local pc = fmt_gi(a1.ops, n1, 0);
-    local ist1 = fmt_gi(a1.a, n1, 0);
-    local ist2 = fmt_gi(a2.a, n2, 0);
-    local params_ok = loop i {
-        initial ok = true; while i < pc && ok;
-        local b1 = ist1 + i * 4; local b2 = ist2 + i * 4;
-        local name_ok = fmt_slice_eq(
-            s1, fmt_gi(a1.items, b1, 0), fmt_gi(a1.items, b1 + 1, 0),
-            s2, fmt_gi(a2.items, b2, 0), fmt_gi(a2.items, b2 + 1, 0),
-        );
-        local ty_ok = fmt_slice_eq(
-            s1, fmt_gi(a1.items, b1 + 2, 0), fmt_gi(a1.items, b1 + 3, 0),
-            s2, fmt_gi(a2.items, b2 + 2, 0), fmt_gi(a2.items, b2 + 3, 0),
-        );
-        ok' = name_ok && ty_ok;
-    }.ok;
-    if !params_ok { false }
-    else if fmt_gi(a1.c, n1, 0) == 0 { true }
-    else {
-        fmt_slice_eq(
-            s1, fmt_gi(a1.items, ist1 + pc * 4, 0), fmt_gi(a1.items, ist1 + pc * 4 + 1, 0),
-            s2, fmt_gi(a2.items, ist2 + pc * 4, 0), fmt_gi(a2.items, ist2 + pc * 4 + 1, 0),
-        )
-    }
+    local i1 = fmt_gi(a1.a, n1, 0); local i2 = fmt_gi(a2.a, n2, 0);
+    local ok = loop i {
+        initial p = true; while i < pc && p;
+        local b1 = i1 + i * 4; local b2 = i2 + i * 4;
+        p' = fmt_item_eq(s1, a1, b1, s2, a2, b2) && fmt_item_eq(s1, a1, b1 + 2, s2, a2, b2 + 2);
+    }.p;
+    ok && (fmt_gi(a1.c, n1, 0) == 0 || fmt_item_eq(s1, a1, i1 + pc * 4, s2, a2, i2 + pc * 4))
 };
 
 local fmt_ast_node_eq(s1: Vec(int), a1: FmtAst, n1: int, s2: Vec(int), a2: FmtAst, n2: int) -> bool =
@@ -407,6 +411,12 @@ local fmt_ast_node_eq(s1: Vec(int), a1: FmtAst, n1: int, s2: Vec(int), a2: FmtAs
                 && fmt_gi(a1.c, n1, 0) == fmt_gi(a2.c, n2, 0)
                 && fmt_sig_eq(s1, a1, n1, s2, a2, n2)
                 && fmt_ast_node_eq(s1, a1, fmt_gi(a1.b, n1, -1), s2, a2, fmt_gi(a2.b, n2, -1))
+        } else if t1 == 12 {
+            fmt_slice_eq(
+                s1, fmt_gi(a1.starts, n1, 0), fmt_gi(a1.ends, n1, 0),
+                s2, fmt_gi(a2.starts, n2, 0), fmt_gi(a2.ends, n2, 0),
+            ) && ((fmt_is_pun(s1, a1, n1) && fmt_is_pun(s2, a2, n2))
+                || fmt_ast_node_eq(s1, a1, fmt_gi(a1.a, n1, -1), s2, a2, fmt_gi(a2.a, n2, -1)))
         } else { false }
     };
 

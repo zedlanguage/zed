@@ -1,0 +1,497 @@
+// Expression, conditional (`if..then..else` / `if { ... }`), loop/match, and
+// block parser core (`zed/compiler/dot_assign/syntax_core.zed`) for `syntax.zed`.
+
+import dot_assign.model.{
+    DaAst, DaAstId, DaCallArgs, DaToks, da_append, da_ast_push_diag, da_ast_push_node,
+    da_diag_if_then_missing_else, da_diag_leading_dot_expr, da_diag_mixed_if_form,
+    da_diag_retired_local, da_diag_syntax, da_gi,
+    da_nd_annot, da_nd_atom, da_nd_bin, da_nd_block, da_nd_bool, da_nd_call, da_nd_else_fail,
+    da_nd_err, da_nd_field, da_nd_for, da_nd_group, da_nd_ident, da_nd_if, da_nd_index, da_nd_int,
+    da_nd_loop, da_nd_match, da_nd_mut_call, da_nd_range, da_nd_rec_lit, da_nd_stmt_bind,
+    da_nd_stmt_break, da_nd_stmt_expr, da_nd_stmt_idx, da_nd_stmt_init, da_nd_stmt_push,
+    da_nd_stmt_return, da_nd_stmt_until, da_nd_stmt_while, da_nd_str, da_nd_tup_lit, da_nd_unary,
+    da_tk_annot, da_tk_atom, da_tk_bang, da_tk_colon, da_tk_coloncolon, da_tk_comma, da_tk_dot,
+    da_tk_eof, da_tk_eq, da_tk_ident, da_tk_int, da_tk_kw_break, da_tk_kw_else, da_tk_kw_false,
+    da_tk_kw_for, da_tk_kw_if, da_tk_kw_in, da_tk_kw_initial, da_tk_kw_local, da_tk_kw_loop,
+    da_tk_kw_match, da_tk_kw_return, da_tk_kw_true, da_tk_kw_until, da_tk_kw_while, da_tk_larrow,
+    da_tk_lbrace, da_tk_lbrack, da_tk_lparen, da_tk_minus, da_tk_range_ex, da_tk_range_in,
+    da_tk_rarrow, da_tk_rbrace, da_tk_rbrack, da_tk_rparen, da_tk_semi, da_tk_stardot, da_tk_str,
+    da_tk_wild,
+};
+import dot_assign.lex.{
+    da_is_then_word, da_looks_like_ack_push, da_looks_like_indexed_def, da_looks_like_plain_bind,
+    da_looks_like_push_from, da_looks_like_rec_destruct, da_looks_like_tuple_destruct,
+};
+import dot_assign.syntax_lhs.{
+    LhsRes, TypeSkipRes, lhs_bin_prec, lhs_end, lhs_intern, lhs_kind, lhs_looks_like_rec_lit,
+    lhs_parse_initial, lhs_parse_plain, lhs_parse_rec, lhs_parse_tuple, lhs_skip_annots,
+    lhs_skip_type, lhs_start,
+};
+
+/// Result of parsing a single expression, statement, or block node.
+struct ParseRes { ast: DaAst, pos: int, node: int }
+
+local pr_mk(r: DaAstId, pos: int) -> ParseRes = ParseRes(ast: r.ast, pos: pos, node: r.id);
+
+local pr_node(
+    ast: DaAst, tg: int, fl: int, a: int, b: int, c: int, d: int, s: int, e: int, pos: int,
+) -> ParseRes = pr_mk(da_ast_push_node(ast, tg, fl, a, b, c, d, s, e), pos);
+
+local p_s1(ast: DaAst, tg: int, a: int, t: DaToks, p0: int, p1: int) -> DaAstId =
+    da_ast_push_node(ast, tg, 0, a, -1, -1, -1, lhs_start(t, p0), lhs_end(t, p1));
+
+local p_e1(ast: DaAst, tg: int, fl: int, a: int, b: int, s: int, e: int) -> DaAstId =
+    da_ast_push_node(ast, tg, fl, a, b, -1, -1, s, e);
+
+/// Pratt expression entry point shared by statement and function-decl parsers.
+sc_parse_expr(
+    src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int, min_p: int, in_head: bool,
+) -> ParseRes = {
+    local pr = p_parse_prefix(src, t, dm, ast, pos, in_head);
+    p_parse_infix(src, t, dm, pr.ast, pr.pos, pr.node, min_p, in_head)
+};
+
+local p_parse_prefix(src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int, ih: bool) -> ParseRes = {
+    local k = lhs_kind(t, pos); local s = lhs_start(t, pos); local e = lhs_end(t, pos);
+    if k == da_tk_int() { pr_node(ast, da_nd_int(), 0, 0, -1, -1, -1, s, e, pos + 1) }
+    else if k == da_tk_kw_true() || k == da_tk_kw_false() {
+        pr_node(ast, da_nd_bool(), if k == da_tk_kw_true() { 1 } else { 0 }, 0, -1, -1, -1, s, e, pos + 1)
+    } else if k == da_tk_str() { pr_node(ast, da_nd_str(), 0, 0, -1, -1, -1, s, e, pos + 1) }
+    else if k == da_tk_atom() || k == da_tk_ident() {
+        local it = lhs_intern(src, t, ast, pos);
+        local tg = if k == da_tk_atom() { da_nd_atom() } else { da_nd_ident() };
+        pr_node(it.ast, tg, 0, it.id, -1, -1, -1, s, e, pos + 1)
+    } else if k == da_tk_dot() {
+        local a1 = da_ast_push_diag(ast, da_diag_leading_dot_expr(), s);
+        local nk = lhs_kind(t, pos + 1);
+        if nk == da_tk_eof() || nk == da_tk_semi() || nk == da_tk_rbrace() {
+            pr_node(a1, da_nd_err(), 0, -1, -1, -1, -1, s, e, pos + 1)
+        } else { p_parse_prefix(src, t, dm, a1, pos + 1, ih) }
+    } else if k == da_tk_minus() || k == da_tk_bang() {
+        local sub = sc_parse_expr(src, t, dm, ast, pos + 1, 18, ih);
+        pr_node(sub.ast, da_nd_unary(), k, sub.node, -1, -1, -1, s, da_gi(sub.ast.ends, sub.node, e), sub.pos)
+    } else if k == da_tk_annot() {
+        local it = lhs_intern(src, t, ast, pos);
+        local cl = if lhs_kind(t, pos + 1) == da_tk_lparen() { da_gi(dm, pos + 1, -1) } else { -1 };
+        local p1 = if cl >= 0 && (!ih || !da_is_then_word(src, t, cl + 1)) { cl + 1 } else { pos + 1 };
+        local sub = sc_parse_expr(src, t, dm, it.ast, p1, 0, ih);
+        local se = da_gi(sub.ast.ends, sub.node, e);
+        pr_node(sub.ast, da_nd_annot(), 0, it.id, sub.node, -1, -1, s, se, sub.pos)
+    } else if k == da_tk_lparen() { p_parse_paren_or_tuple(src, t, dm, ast, pos) }
+    else if k == da_tk_kw_if() { p_parse_if(src, t, dm, ast, pos) }
+    else if k == da_tk_kw_loop() { p_parse_loop(src, t, dm, ast, pos) }
+    else if k == da_tk_kw_for() { p_parse_for(src, t, dm, ast, pos) }
+    else if k == da_tk_kw_match() { p_parse_match(src, t, dm, ast, pos) }
+    else if k == da_tk_lbrace() {
+        if lhs_looks_like_rec_lit(t, dm, pos) { p_parse_rec_lit(src, t, dm, ast, pos) }
+        else { sc_parse_block(src, t, dm, ast, pos, false) }
+    } else {
+        pr_node(da_ast_push_diag(ast, da_diag_syntax(), s), da_nd_err(), 0, -1, -1, -1, -1, s, e, pos + 1)
+    }
+};
+
+local p_parse_paren_or_tuple(
+    src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int,
+) -> ParseRes = {
+    local s = lhs_start(t, pos);
+    if lhs_kind(t, pos + 1) == da_tk_rparen() {
+        local e1 = lhs_end(t, pos + 1);
+        pr_node(ast, da_nd_tup_lit(), 0, ast.items.len, 0, -1, -1, s, e1, pos + 2)
+    } else {
+        local f0 = sc_parse_expr(src, t, dm, ast, pos + 1, 0, false);
+        if lhs_kind(t, f0.pos) != da_tk_comma() {
+            local ok = lhs_kind(t, f0.pos) == da_tk_rparen();
+            local a1 = if ok { f0.ast } else {
+                da_ast_push_diag(f0.ast, da_diag_syntax(), lhs_start(t, f0.pos))
+            };
+            local p2 = if ok { f0.pos + 1 } else { f0.pos };
+            pr_node(a1, da_nd_group(), 0, f0.node, -1, -1, -1, s, lhs_end(t, p2 - 1), p2)
+        } else {
+            local lp = loop step {
+                initial p = f0.pos + 1; initial a0 = f0.ast;
+                initial es = [f0.node]; initial done = false;
+                while step < t.kinds.len && !done;
+                local k = lhs_kind(t, p);
+                if k == da_tk_rparen() || k == da_tk_eof() {
+                    p' = if k == da_tk_rparen() { p + 1 } else { p };
+                    a0' = a0; es' = es; done' = true;
+                } else {
+                    local nx = sc_parse_expr(src, t, dm, a0, p, 0, false);
+                    local sep = lhs_kind(t, nx.pos) == da_tk_comma();
+                    p' = if sep { nx.pos + 1 } else { nx.pos };
+                    a0' = nx.ast; es' = es.push(nx.node);
+                    done' = !sep && lhs_kind(t, nx.pos) != da_tk_rparen();
+                };
+            };
+            local ist = lp.a0.items.len;
+            local a1 = lp.a0 with { items = da_append(lp.a0.items, lp.es) };
+            pr_node(a1, da_nd_tup_lit(), 0, ist, lp.es.len, -1, -1, s, lhs_end(t, lp.p - 1), lp.p)
+        }
+    }
+};
+
+local p_parse_rec_lit(src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int) -> ParseRes = {
+    local s = lhs_start(t, pos);
+    local lp = loop step {
+        initial p = pos + 1; initial a0 = ast;
+        initial fd: [int] = []; initial cnt = 0; initial done = false;
+        while step < t.kinds.len && !done;
+        local k = lhs_kind(t, p);
+        if k == da_tk_rbrace() || k == da_tk_eof() {
+            p' = if k == da_tk_rbrace() { p + 1 } else { p };
+            a0' = a0; fd' = fd; cnt' = cnt; done' = true;
+        } else if k == da_tk_ident() && lhs_kind(t, p + 1) == da_tk_colon() {
+            local it = lhs_intern(src, t, a0, p);
+            local v = sc_parse_expr(src, t, dm, it.ast, p + 2, 0, false);
+            local sep = lhs_kind(t, v.pos) == da_tk_comma();
+            p' = if sep { v.pos + 1 } else { v.pos };
+            a0' = v.ast; fd' = fd.push(it.id).push(v.node); cnt' = cnt + 1; done' = false;
+        } else {
+            p' = p + 1; a0' = da_ast_push_diag(a0, da_diag_syntax(), lhs_start(t, p));
+            fd' = fd; cnt' = cnt; done' = true;
+        };
+    };
+    local ist = lp.a0.items.len;
+    local a1 = lp.a0 with { items = da_append(lp.a0.items, lp.fd) };
+    pr_node(a1, da_nd_rec_lit(), 0, ist, lp.cnt, -1, -1, s, lhs_end(t, lp.p - 1), lp.p)
+};
+
+local p_parse_if(src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int) -> ParseRes = {
+    local s = lhs_start(t, pos);
+    local cond = sc_parse_expr(src, t, dm, ast, pos + 1, 0, true);
+    if da_is_then_word(src, t, cond.pos) {
+        p_parse_then_else(src, t, dm, cond.ast, cond.pos + 1, cond.node, s)
+    } else { p_parse_block_if(src, t, dm, cond.ast, cond.pos, cond.node, s) }
+};
+
+local p_parse_then_arm(src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int) -> ParseRes =
+    if lhs_kind(t, pos) == da_tk_lbrace() && !lhs_looks_like_rec_lit(t, dm, pos) {
+        local blk = sc_parse_block(src, t, dm, ast, pos, false);
+        local a1 = da_ast_push_diag(blk.ast, da_diag_mixed_if_form(), lhs_start(t, pos));
+        ParseRes(ast: a1, pos: blk.pos, node: blk.node)
+    } else { sc_parse_expr(src, t, dm, ast, pos, 2, false) };
+
+local p_if_node(
+    ast: DaAst, st: int, c: int, th: int, el: int, s: int, t: DaToks, pos: int,
+) -> ParseRes = pr_node(ast, da_nd_if(), st, c, th, el, -1, s, lhs_end(t, pos - 1), pos);
+
+local p_parse_then_else(
+    src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int, cond_n: int, s: int,
+) -> ParseRes = {
+    local thn = p_parse_then_arm(src, t, dm, ast, pos);
+    if lhs_kind(t, thn.pos) != da_tk_kw_else() {
+        local a1 = da_ast_push_diag(thn.ast, da_diag_if_then_missing_else(), s);
+        p_if_node(a1, 1, cond_n, thn.node, -1, s, t, thn.pos)
+    } else if lhs_kind(t, thn.pos + 1) == da_tk_kw_if() {
+        local c2 = sc_parse_expr(src, t, dm, thn.ast, thn.pos + 2, 0, true);
+        local s2 = lhs_start(t, thn.pos + 1);
+        local els = if da_is_then_word(src, t, c2.pos) {
+            p_parse_then_else(src, t, dm, c2.ast, c2.pos + 1, c2.node, s2)
+        } else {
+            local a1 = da_ast_push_diag(c2.ast, da_diag_mixed_if_form(), lhs_start(t, c2.pos));
+            p_parse_block_if(src, t, dm, a1, c2.pos, c2.node, s2)
+        };
+        p_if_node(els.ast, 1, cond_n, thn.node, els.node, s, t, els.pos)
+    } else {
+        local els = p_parse_then_arm(src, t, dm, thn.ast, thn.pos + 1);
+        p_if_node(els.ast, 1, cond_n, thn.node, els.node, s, t, els.pos)
+    }
+};
+
+local p_parse_block_if(
+    src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int, cond_n: int, s: int,
+) -> ParseRes = {
+    local thn = if da_is_then_word(src, t, pos) {
+        local a1 = da_ast_push_diag(ast, da_diag_mixed_if_form(), lhs_start(t, pos));
+        sc_parse_expr(src, t, dm, a1, pos + 1, 2, false)
+    } else {
+        sc_parse_block(src, t, dm, ast, pos, false)
+    };
+    if lhs_kind(t, thn.pos) != da_tk_kw_else() {
+        p_if_node(thn.ast, 0, cond_n, thn.node, -1, s, t, thn.pos)
+    } else {
+        local nk = lhs_kind(t, thn.pos + 1);
+        if nk == da_tk_kw_if() {
+            local c2 = sc_parse_expr(src, t, dm, thn.ast, thn.pos + 2, 0, true);
+            local s2 = lhs_start(t, thn.pos + 1);
+            local els = p_parse_block_if(src, t, dm, c2.ast, c2.pos, c2.node, s2);
+            p_if_node(els.ast, 0, cond_n, thn.node, els.node, s, t, els.pos)
+        } else if nk == da_tk_lbrace() {
+            local els = sc_parse_block(src, t, dm, thn.ast, thn.pos + 1, false);
+            p_if_node(els.ast, 0, cond_n, thn.node, els.node, s, t, els.pos)
+        } else if nk == da_tk_atom() && lhs_kind(t, thn.pos + 2) == da_tk_rarrow() {
+            p_if_node(thn.ast, 0, cond_n, thn.node, -1, s, t, thn.pos)
+        } else {
+            local a1 = da_ast_push_diag(thn.ast, da_diag_mixed_if_form(), lhs_start(t, thn.pos + 1));
+            local els = sc_parse_expr(src, t, dm, a1, thn.pos + 1, 2, false);
+            p_if_node(els.ast, 0, cond_n, thn.node, els.node, s, t, els.pos)
+        }
+    }
+};
+
+local p_parse_loop(src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int) -> ParseRes = {
+    local s = lhs_start(t, pos);
+    local has_v = lhs_kind(t, pos + 1) == da_tk_ident();
+    local it = if has_v { lhs_intern(src, t, ast, pos + 1) } else { DaAstId(ast: ast, id: -1) };
+    local body = sc_parse_block(src, t, dm, it.ast, if has_v { pos + 2 } else { pos + 1 }, true);
+    local e1 = lhs_end(t, body.pos - 1);
+    pr_node(body.ast, da_nd_loop(), 0, it.id, body.node, -1, -1, s, e1, body.pos)
+};
+
+local p_parse_for(src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int) -> ParseRes = {
+    local s = lhs_start(t, pos);
+    local it = lhs_intern(src, t, ast, pos + 1);
+    local p2 = if lhs_kind(t, pos + 2) == da_tk_kw_in() { pos + 3 } else { pos + 2 };
+    local ir = sc_parse_expr(src, t, dm, it.ast, p2, 0, true);
+    local body = sc_parse_block(src, t, dm, ir.ast, ir.pos, false);
+    local e1 = lhs_end(t, body.pos - 1);
+    pr_node(body.ast, da_nd_for(), 0, it.id, ir.node, body.node, -1, s, e1, body.pos)
+};
+
+local p_parse_match(src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int) -> ParseRes = {
+    local s = lhs_start(t, pos);
+    local sc = sc_parse_expr(src, t, dm, ast, pos + 1, 0, true);
+    local lp = loop step {
+        initial p = if lhs_kind(t, sc.pos) == da_tk_lbrace() { sc.pos + 1 } else { sc.pos };
+        initial a0 = sc.ast; initial arms: [int] = []; initial cnt = 0; initial done = false;
+        while step < t.kinds.len && !done;
+        local k = lhs_kind(t, p);
+        if k == da_tk_rbrace() || k == da_tk_eof() {
+            p' = if k == da_tk_rbrace() { p + 1 } else { p };
+            a0' = a0; arms' = arms; cnt' = cnt; done' = true;
+        } else {
+            local pv = if k == da_tk_wild() { -1 } else { lhs_start(t, p) };
+            local p1 = if lhs_kind(t, p + 1) == da_tk_rarrow() { p + 2 } else { p + 1 };
+            local b = sc_parse_expr(src, t, dm, a0, p1, 0, false);
+            local sep = lhs_kind(t, b.pos) == da_tk_comma();
+            p' = if sep { b.pos + 1 } else { b.pos };
+            a0' = b.ast; arms' = arms.push(pv).push(b.node); cnt' = cnt + 1; done' = false;
+        };
+    };
+    local ist = lp.a0.items.len;
+    local a1 = lp.a0 with { items = da_append(lp.a0.items, lp.arms) };
+    pr_node(a1, da_nd_match(), 0, sc.node, ist, lp.cnt, -1, s, lhs_end(t, lp.p - 1), lp.p)
+};
+
+local p_parse_call_args(
+    src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int,
+) -> DaCallArgs = {
+    local lp = loop step {
+        initial p = pos + 1; initial a0 = ast;
+        initial ad: [int] = []; initial cnt = 0; initial done = false;
+        while step < t.kinds.len && !done;
+        local k = lhs_kind(t, p);
+        if k == da_tk_rparen() || k == da_tk_eof() {
+            p' = if k == da_tk_rparen() { p + 1 } else { p };
+            a0' = a0; ad' = ad; cnt' = cnt; done' = true;
+        } else if k == da_tk_ident() && lhs_kind(t, p + 1) == da_tk_colon() {
+            local it = lhs_intern(src, t, a0, p);
+            local nk = lhs_kind(t, p + 2);
+            if nk == da_tk_comma() || nk == da_tk_rparen() {
+                p' = if nk == da_tk_comma() { p + 3 } else { p + 2 };
+                a0' = it.ast; ad' = ad.push(it.id).push(-1).push(lhs_start(t, p));
+                cnt' = cnt + 1; done' = false;
+            } else {
+                local ar = sc_parse_expr(src, t, dm, it.ast, p + 2, 0, false);
+                local sep = lhs_kind(t, ar.pos) == da_tk_comma();
+                p' = if sep { ar.pos + 1 } else { ar.pos };
+                a0' = ar.ast; ad' = ad.push(it.id).push(ar.node).push(lhs_start(t, p));
+                cnt' = cnt + 1; done' = false;
+            };
+        } else {
+            local ar = sc_parse_expr(src, t, dm, a0, p, 0, false);
+            local sep = lhs_kind(t, ar.pos) == da_tk_comma();
+            p' = if sep { ar.pos + 1 } else { ar.pos };
+            a0' = ar.ast; ad' = ad.push(-1).push(ar.node).push(0);
+            cnt' = cnt + 1; done' = false;
+        };
+    };
+    local ist = lp.a0.items.len;
+    local na = lp.a0 with { items = da_append(lp.a0.items, lp.ad) };
+    DaCallArgs(ast: na, pos: lp.p, start: ist, count: lp.cnt)
+};
+
+local p_parse_infix(
+    src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int, lhs: int, min_p: int, in_head: bool,
+) -> ParseRes = {
+    local k = lhs_kind(t, pos);
+    local ls = da_gi(ast.starts, lhs, 0);
+    if in_head && (k == da_tk_lbrace() || da_is_then_word(src, t, pos)) {
+        ParseRes(ast: ast, pos: pos, node: lhs)
+    } else if k == da_tk_lparen() && 24 >= min_p {
+        local ca = p_parse_call_args(src, t, dm, ast, pos);
+        local r = da_ast_push_node(
+            ca.ast, da_nd_call(), 0, lhs, ca.start, ca.count, -1, ls, lhs_end(t, ca.pos - 1),
+        );
+        p_parse_infix(src, t, dm, r.ast, ca.pos, r.id, min_p, in_head)
+    } else if k == da_tk_dot() && lhs_kind(t, pos + 1) == da_tk_ident() && 24 >= min_p {
+        local it = lhs_intern(src, t, ast, pos + 1);
+        local r = p_e1(it.ast, da_nd_field(), 0, lhs, it.id, ls, lhs_end(t, pos + 1));
+        p_parse_infix(src, t, dm, r.ast, pos + 2, r.id, min_p, in_head)
+    } else if k == da_tk_stardot() && lhs_kind(t, pos + 1) == da_tk_ident() && 24 >= min_p {
+        local it = lhs_intern(src, t, ast, pos + 1);
+        local ca = if lhs_kind(t, pos + 2) == da_tk_lparen() {
+            p_parse_call_args(src, t, dm, it.ast, pos + 2)
+        } else { DaCallArgs(ast: it.ast, pos: pos + 2, start: it.ast.items.len, count: 0) };
+        local e1 = lhs_end(t, ca.pos - 1);
+        local r = da_ast_push_node(
+            ca.ast, da_nd_mut_call(), 0, lhs, it.id, ca.start, ca.count, ls, e1,
+        );
+        p_parse_infix(src, t, dm, r.ast, ca.pos, r.id, min_p, in_head)
+    } else if k == da_tk_lbrack() && 24 >= min_p {
+        local idx = sc_parse_expr(src, t, dm, ast, pos + 1, 0, false);
+        local p2 = if lhs_kind(t, idx.pos) == da_tk_rbrack() { idx.pos + 1 } else { idx.pos };
+        local r = p_e1(idx.ast, da_nd_index(), 0, lhs, idx.node, ls, lhs_end(t, p2 - 1));
+        p_parse_infix(src, t, dm, r.ast, p2, r.id, min_p, in_head)
+    } else if k == da_tk_kw_else() && lhs_kind(t, pos + 1) == da_tk_atom()
+        && lhs_kind(t, pos + 2) == da_tk_rarrow() && 1 >= min_p
+    {
+        local it = lhs_intern(src, t, ast, pos + 1);
+        local h = sc_parse_expr(src, t, dm, it.ast, pos + 3, 1, in_head);
+        local e1 = lhs_end(t, h.pos - 1);
+        local r = da_ast_push_node(h.ast, da_nd_else_fail(), 0, lhs, it.id, h.node, -1, ls, e1);
+        p_parse_infix(src, t, dm, r.ast, h.pos, r.id, min_p, in_head)
+    } else {
+        local bp = lhs_bin_prec(k);
+        if bp < min_p {
+            ParseRes(ast: ast, pos: pos, node: lhs)
+        } else {
+            local rhs = sc_parse_expr(src, t, dm, ast, pos + 1, bp + 1, in_head);
+            local is_r = k == da_tk_range_ex() || k == da_tk_range_in();
+            local tag = if is_r { da_nd_range() } else { da_nd_bin() };
+            local fl = if k == da_tk_range_in() { 1 } else if is_r { 0 } else { k };
+            local r = p_e1(rhs.ast, tag, fl, lhs, rhs.node, ls, da_gi(rhs.ast.ends, rhs.node, 0));
+            p_parse_infix(src, t, dm, r.ast, rhs.pos, r.id, min_p, in_head)
+        }
+    }
+};
+
+/// Finishes `[: Type] = expr [;]` for plain, tuple, record, or `initial` bindings.
+sc_finish_bind(src: [int], t: DaToks, dm: [int], lr: LhsRes, tag: int) -> ParseRes = {
+    local has_ty = lhs_kind(t, lr.pos) == da_tk_colon();
+    local tr = if has_ty { lhs_skip_type(t, dm, lr.pos + 1) }
+        else { TypeSkipRes(pos: lr.pos, ts: 0, te: 0) };
+    local p_eq = if lhs_kind(t, tr.pos) == da_tk_eq() { tr.pos + 1 } else { tr.pos };
+    local rhs = sc_parse_expr(src, t, dm, lr.ast, p_eq, 0, false);
+    local pe = if lhs_kind(t, rhs.pos) == da_tk_semi() { rhs.pos + 1 } else { rhs.pos };
+    local ist = rhs.ast.items.len;
+    local a1 = rhs.ast with { items = da_append(rhs.ast.items, lr.td) };
+    local fl = lr.shape + (if lr.whole_exp { 4 } else { 0 }) + (if has_ty { 8 } else { 0 });
+    local tp = tr.ts * 1073741824 + tr.te;
+    pr_node(a1, tag, fl, ist, lr.cnt, rhs.node, tp, lr.s0, lhs_end(t, pe - 1), pe)
+};
+
+/// Parses `[.]ack = target[k] <- val;` or `target[k] <- val;`.
+sc_parse_push(src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int, has_ack: bool) -> ParseRes = {
+    local s0 = lhs_start(t, pos);
+    local ad = has_ack && lhs_kind(t, pos) == da_tk_dot();
+    local ap = if ad { pos + 1 } else { pos };
+    local ait = if has_ack { lhs_intern(src, t, ast, ap) } else { DaAstId(ast: ast, id: -1) };
+    local tp = if has_ack { ap + 2 } else { pos };
+    local tit = lhs_intern(src, t, ait.ast, tp);
+    local p1 = loop step {
+        initial j = tp + 1;
+        while step < 8 && (lhs_kind(t, j) == da_tk_dot() || lhs_kind(t, j) == da_tk_coloncolon());
+        j' = j + 2;
+    }.j;
+    local kr = if lhs_kind(t, p1) == da_tk_lbrack() {
+        local ke = sc_parse_expr(src, t, dm, tit.ast, p1 + 1, 0, false);
+        local p2 = if lhs_kind(t, ke.pos) == da_tk_rbrack() { ke.pos + 1 } else { ke.pos };
+        ParseRes(ast: ke.ast, pos: p2, node: ke.node)
+    } else { ParseRes(ast: tit.ast, pos: p1, node: -1) };
+    local pv = if lhs_kind(t, kr.pos) == da_tk_larrow() { kr.pos + 1 } else { kr.pos };
+    local val = sc_parse_expr(src, t, dm, kr.ast, pv, 0, false);
+    local pe = if lhs_kind(t, val.pos) == da_tk_semi() { val.pos + 1 } else { val.pos };
+    local fl = (if has_ack { 1 } else { 0 }) + (if ad { 2 } else { 0 });
+    local e1 = lhs_end(t, pe - 1);
+    pr_node(val.ast, da_nd_stmt_push(), fl, tit.id, ait.id, val.node, kr.node, s0, e1, pe)
+};
+
+/// Parses `[.]name[i in 0..<n] = expr;`.
+sc_parse_indexed(src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int) -> ParseRes = {
+    local s0 = lhs_start(t, pos);
+    local exp = lhs_kind(t, pos) == da_tk_dot();
+    local np = if exp { pos + 1 } else { pos };
+    local nit = lhs_intern(src, t, ast, np);
+    local cl = da_gi(dm, np + 1, np + 1);
+    local rhs = sc_parse_expr(src, t, dm, nit.ast, cl + 2, 0, false);
+    local pe = if lhs_kind(t, rhs.pos) == da_tk_semi() { rhs.pos + 1 } else { rhs.pos };
+    local fl = if exp { 1 } else { 0 };
+    pr_node(rhs.ast, da_nd_stmt_idx(), fl, nit.id, np + 1, rhs.node, cl, s0, lhs_end(t, pe - 1), pe)
+};
+
+/// Parses a braced block `{ s1; ...; tail? }`.
+sc_parse_block(src: [int], t: DaToks, dm: [int], ast: DaAst, pos0: int, in_loop: bool) -> ParseRes = {
+    local s0 = lhs_start(t, pos0);
+    local lp = loop step {
+        initial p = if lhs_kind(t, pos0) == da_tk_lbrace() { pos0 + 1 } else { pos0 };
+        initial a0 = ast; initial stmts: [int] = []; initial tail = -1; initial done = false;
+        while step < t.kinds.len && !done;
+        local k = lhs_kind(t, p);
+        if k == da_tk_rbrace() || k == da_tk_eof() {
+            p' = if k == da_tk_rbrace() { p + 1 } else { p };
+            a0' = a0; stmts' = stmts; tail' = tail; done' = true;
+        } else if k == da_tk_kw_local() {
+            p' = p + 1; a0' = da_ast_push_diag(a0, da_diag_retired_local(), lhs_start(t, p));
+            stmts' = stmts; tail' = tail; done' = false;
+        } else if k == da_tk_annot() && ({
+            local q = lhs_skip_annots(t, dm, p);
+            lhs_kind(t, q) == da_tk_kw_local() || lhs_kind(t, q) == da_tk_kw_initial()
+                || da_looks_like_indexed_def(t, dm, q) || da_looks_like_ack_push(t, dm, q)
+                || da_looks_like_tuple_destruct(t, dm, q) || da_looks_like_rec_destruct(t, dm, q)
+                || da_looks_like_plain_bind(t, dm, q)
+        }) {
+            p' = lhs_skip_annots(t, dm, p); a0' = a0; stmts' = stmts; tail' = tail; done' = false;
+        } else if k == da_tk_kw_initial() || k == da_tk_kw_while() || k == da_tk_kw_until()
+            || k == da_tk_kw_break() || k == da_tk_kw_return()
+            || da_looks_like_indexed_def(t, dm, p) || da_looks_like_ack_push(t, dm, p)
+            || da_looks_like_push_from(t, dm, p) || da_looks_like_tuple_destruct(t, dm, p)
+            || da_looks_like_rec_destruct(t, dm, p) || da_looks_like_plain_bind(t, dm, p)
+        {
+            local sr = if k == da_tk_kw_initial() {
+                sc_finish_bind(src, t, dm, lhs_parse_initial(src, t, dm, a0, p), da_nd_stmt_init())
+            } else if k == da_tk_kw_while() || k == da_tk_kw_until() {
+                local ce = sc_parse_expr(src, t, dm, a0, p + 1, 0, false);
+                local p2 = if lhs_kind(t, ce.pos) == da_tk_semi() { ce.pos + 1 } else { ce.pos };
+                local tg = if k == da_tk_kw_while() { da_nd_stmt_while() } else { da_nd_stmt_until() };
+                pr_mk(p_s1(ce.ast, tg, ce.node, t, p, p2 - 1), p2)
+            } else if k == da_tk_kw_break() {
+                local p2 = if lhs_kind(t, p + 1) == da_tk_semi() { p + 2 } else { p + 1 };
+                pr_mk(p_s1(a0, da_nd_stmt_break(), -1, t, p, p2 - 1), p2)
+            } else if k == da_tk_kw_return() {
+                local hv = lhs_kind(t, p + 1) != da_tk_semi() && lhs_kind(t, p + 1) != da_tk_rbrace();
+                local rv = if hv { sc_parse_expr(src, t, dm, a0, p + 1, 0, false) }
+                    else { ParseRes(ast: a0, pos: p + 1, node: -1) };
+                local p2 = if lhs_kind(t, rv.pos) == da_tk_semi() { rv.pos + 1 } else { rv.pos };
+                pr_mk(p_s1(rv.ast, da_nd_stmt_return(), rv.node, t, p, p2 - 1), p2)
+            } else if da_looks_like_indexed_def(t, dm, p) {
+                sc_parse_indexed(src, t, dm, a0, p)
+            } else if da_looks_like_ack_push(t, dm, p) {
+                sc_parse_push(src, t, dm, a0, p, true)
+            } else if da_looks_like_push_from(t, dm, p) {
+                sc_parse_push(src, t, dm, a0, p, false)
+            } else if da_looks_like_tuple_destruct(t, dm, p) {
+                sc_finish_bind(src, t, dm, lhs_parse_tuple(src, t, a0, p, false), da_nd_stmt_bind())
+            } else if da_looks_like_rec_destruct(t, dm, p) {
+                sc_finish_bind(src, t, dm, lhs_parse_rec(src, t, a0, p, false), da_nd_stmt_bind())
+            } else {
+                sc_finish_bind(src, t, dm, lhs_parse_plain(src, t, a0, p, false), da_nd_stmt_bind())
+            };
+            p' = sr.pos; a0' = sr.ast; stmts' = stmts.push(sr.node); tail' = tail; done' = false;
+        } else {
+            local ex = sc_parse_expr(src, t, dm, a0, p, 0, false);
+            if lhs_kind(t, ex.pos) == da_tk_semi() {
+                local sr = p_s1(ex.ast, da_nd_stmt_expr(), ex.node, t, p, ex.pos);
+                p' = ex.pos + 1; a0' = sr.ast; stmts' = stmts.push(sr.id); tail' = tail; done' = false;
+            } else {
+                p' = if ex.pos == p { p + 1 } else { ex.pos };
+                a0' = ex.ast; stmts' = stmts; tail' = ex.node;
+                done' = lhs_kind(t, ex.pos) != da_tk_rbrace();
+            };
+        };
+    };
+    local ist = lp.a0.items.len;
+    local a1 = lp.a0 with { items = da_append(lp.a0.items, lp.stmts) };
+    local fl = if in_loop { 1 } else { 0 };
+    pr_node(a1, da_nd_block(), fl, ist, lp.stmts.len, lp.tail, -1, s0, lhs_end(t, lp.p - 1), lp.p)
+};

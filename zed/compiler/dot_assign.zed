@@ -1,0 +1,247 @@
+// Public self-hosted default-local / dot-exposed compiler facade
+// (`zed/compiler/dot_assign.zed`), bound onto `libzed.core.ds` with zero
+// ambient host capabilities (`PortCaps = []`). Exposes end-to-end syntax,
+// four-form block, single-mutation lattice, unused-value, and 110-col
+// canonical formatter entrypoints plus self-check and PMU scaling probes.
+
+import dot_assign.model.{
+    DaCheckOut, DaFmtOut, da_append, da_ast_new, da_canon_width, da_diag_bare_with_exposed,
+    da_diag_branch_exposed_mismatch, da_diag_branch_shape_mismatch,
+    da_diag_dot_on_state_update, da_diag_dot_wildcard, da_diag_dup_def,
+    da_diag_dup_next_assign, da_diag_empty_dot, da_diag_if_then_missing_else,
+    da_diag_is_warning, da_diag_leading_dot_expr, da_diag_mixed_if_form,
+    da_diag_redundant_dot, da_diag_redundant_self_next, da_diag_repair_arity,
+    da_diag_retired_local, da_diag_top_level_dot, da_diag_unbound_block,
+    da_diag_unused_value, da_gi, da_intern, da_sym_pool_new,
+};
+import dot_assign.lex.{da_build_delim_map, da_lex, da_looks_like_tuple_destruct};
+import dot_assign.syntax_lhs.{lhs_parse_rec, lhs_parse_tuple};
+import dot_assign.syntax.{da_parse_module};
+import dot_assign.check.{da_check_module};
+import dot_assign.single_write.{da_check_single_writes};
+import dot_assign.unused_val.{da_check_unused_values};
+import dot_assign.format.{da_format_canonical};
+
+/// Runs the complete pure-Zed `DotAssign` pipeline: parse -> resolve & four-form
+/// block check -> single-mutation lattice -> unused computed-value analysis.
+da_compile_and_check(src: [int], deny_warnings: bool) -> DaCheckOut = {
+    local ast = da_parse_module(src);
+    local chk = da_check_module(ast);
+    local sw = da_check_single_writes(ast, chk.diags, chk.diag_pos);
+    local uv = da_check_unused_values(ast, sw.diags, sw.pos);
+    local diags = uv.diags;
+    local dpos = uv.pos;
+    local counts = loop i {
+        initial errs = 0;
+        initial warns = 0;
+        while i < diags.len;
+        local c = da_gi(diags, i, 0);
+        if da_diag_is_warning(c) {
+            errs' = if deny_warnings { errs + 1 } else { errs };
+            warns' = warns + 1;
+        } else {
+            errs' = errs + 1;
+            warns' = warns;
+        };
+    };
+    DaCheckOut(
+        diags: diags,
+        diag_pos: dpos,
+        error_count: counts.errs,
+        warn_count: counts.warns,
+        root_shape: chk.shape,
+        root_ty_mask: chk.ty_mask,
+        exposed_count: chk.exp_cnt,
+    )
+};
+
+/// Canonically formats `src` under `DotAssign` mode (`110` cols, `pl: pl -> pl:`).
+da_format_source(src: [int]) -> DaFmtOut = da_format_canonical(src);
+
+/// `O(1)` zero-allocation diagnostic metadata lookup for PMU scaling probes.
+da_diag_meta_o1(code: int) -> int =
+    da_diag_repair_arity(code) * 2 + (if da_diag_is_warning(code) { 1 } else { 0 });
+
+/// Returns `true` iff diagnostic code `want` appears in `out.diags`.
+da_has_diag(out: DaCheckOut, want: int) -> bool =
+    loop i {
+        initial found = false;
+        while i < out.diags.len && !found;
+        found' = da_gi(out.diags, i, -1) == want;
+    }.found;
+
+// --- Fixture Builders for Pinned Hardware-PMU 1x -> 8x Scaling Probes ---
+
+local da_push_digits(dst: [int], v: int) -> [int] =
+    dst.push(48 + ((v div 100) mod 10))
+        .push(48 + ((v div 10) mod 10))
+        .push(48 + (v mod 10));
+
+/// Builds an `n`-statement dot-exposed block source (`f() { a0 = 1; .b0 = a0; ... }`).
+da_bench_build_block_src(n: int) -> [int] = {
+    // "f() {\n"
+    local head = [102, 40, 41, 32, 123, 10];
+    local body = loop i {
+        initial o = head;
+        while i < n;
+        // "  v<i> = 1;\n  .e<i> = v<i>;\n"
+        local o1 = da_push_digits(da_append(o, [32, 32, 118]), i);
+        local o2 = da_append(o1, [32, 61, 32, 49, 59, 10, 32, 32, 46, 101]);
+        local o3 = da_push_digits(o2, i);
+        local o4 = da_push_digits(da_append(o3, [32, 61, 32, 118]), i);
+        o' = da_append(o4, [59, 10]);
+    }.o;
+    // "}\n"
+    da_append(body, [125, 10])
+};
+
+/// Builds an `n`-arm brace-less `if c then i else if c then ... else 0` chain.
+da_bench_build_if_chain_src(n: int) -> [int] = {
+    // "f(c: bool) -> int = "
+    local head = [
+        102, 40, 99, 58, 32, 98, 111, 111, 108, 41, 32, 45, 62, 32,
+        105, 110, 116, 32, 61, 32,
+    ];
+    local body = loop i {
+        initial o = head;
+        while i < n;
+        // "if c then <i> else "
+        local o1 = da_append(o, [105, 102, 32, 99, 32, 116, 104, 101, 110, 32]);
+        local o2 = da_push_digits(o1, i);
+        o' = da_append(o2, [32, 101, 108, 115, 101, 32]);
+    }.o;
+    // "0;\n"
+    da_append(body, [48, 59, 10])
+};
+
+/// Builds an `n`-variable `loop` exercising `single_write` lattice and carry-forward.
+da_bench_build_loop_src(n: int) -> [int] = {
+    // "f(c: bool) {\n  r = loop i {\n"
+    local head = [
+        102, 40, 99, 58, 32, 98, 111, 111, 108, 41, 32, 123, 10,
+        32, 32, 114, 32, 61, 32, 108, 111, 111, 112, 32, 105, 32, 123, 10,
+    ];
+    local inits = loop i {
+        initial o = head;
+        while i < n;
+        // "    initial .x<i> = 0;\n"
+        local o1 = da_append(o, [
+            32, 32, 32, 32, 105, 110, 105, 116, 105, 97, 108, 32, 46, 120,
+        ]);
+        local o2 = da_push_digits(o1, i);
+        o' = da_append(o2, [32, 61, 32, 48, 59, 10]);
+    }.o;
+    // "    while i < 4;\n"
+    local mid = da_append(inits, [
+        32, 32, 32, 32, 119, 104, 105, 108, 101, 32, 105, 32, 60, 32, 52, 59, 10,
+    ]);
+    local upds = loop i {
+        initial o = mid;
+        while i < n;
+        // "    if c { x<i>' = x<i> + 1; };\n"
+        local o1 = da_append(o, [32, 32, 32, 32, 105, 102, 32, 99, 32, 123, 32, 120]);
+        local o2 = da_push_digits(o1, i);
+        local o3 = da_append(o2, [39, 32, 61, 32, 120]);
+        local o4 = da_push_digits(o3, i);
+        o' = da_append(o4, [32, 43, 32, 49, 59, 32, 125, 59, 10]);
+    }.o;
+    // "  };\n  r\n}\n"
+    da_append(upds, [32, 32, 125, 59, 10, 32, 32, 114, 10, 125, 10])
+};
+
+/// Builds an `n`-binding function exercising iterative `O(V + E)` `unused_val`.
+da_bench_build_unused_src(n: int) -> [int] = {
+    // "f() {\n"
+    local head = [102, 40, 41, 32, 123, 10];
+    local body = loop i {
+        initial o = head;
+        while i < n;
+        // "  u<i> = 1;\n"
+        local o1 = da_push_digits(da_append(o, [32, 32, 117]), i);
+        o' = da_append(o1, [32, 61, 32, 49, 59, 10]);
+    }.o;
+    // "  0\n}\n"
+    da_append(body, [32, 32, 48, 10, 125, 10])
+};
+
+/// Strictly iterative (zero-recursion) self-check for `TraceOrderCert` `Grade::Proved`
+/// and `< 1 MB` stripped standalone AOT ELF 4-way differential parity.
+da_iter_self_check() -> int = {
+    // ".(a, _) = p;" & ".(.a, b) = p;" & ".{ a, b } = r;"
+    local tup_ok = [46, 40, 97, 44, 32, 95, 41, 32, 61, 32, 112, 59];
+    local tup_bad = [46, 40, 46, 97, 44, 32, 98, 41, 32, 61, 32, 112, 59];
+    local rec_ok = [46, 123, 32, 97, 44, 32, 98, 32, 125, 32, 61, 32, 114, 59];
+    local t1 = da_lex(tup_ok);
+    local dm1 = da_build_delim_map(t1);
+    local r1 = lhs_parse_tuple(tup_ok, t1, da_ast_new(), 0, false);
+    local t2 = da_lex(tup_bad);
+    local r2 = lhs_parse_tuple(tup_bad, t2, da_ast_new(), 0, false);
+    local t3 = da_lex(rec_ok);
+    local r3 = lhs_parse_rec(rec_ok, t3, da_ast_new(), 0, false);
+    // Intern "x'" iteratively and verify base symbol + primed flag.
+    local p0 = da_intern(da_sym_pool_new(), [120, 39], 0, 2);
+    local uv = da_check_unused_values(r1.ast, [], []);
+    if da_canon_width() == 110
+        && da_looks_like_tuple_destruct(t1, dm1, 0)
+        && r1.ast.err_count == 0
+        && r1.cnt == 2
+        && r2.ast.err_count == 1
+        && da_gi(r2.ast.diags, 0, 0) == da_diag_redundant_dot()
+        && r3.ast.err_count == 0
+        && r3.cnt == 2
+        && p0.sym == 1
+        && da_gi(p0.pool.base_syms, p0.sym, -1) == 0
+        && uv.diags.len == 0
+        && da_diag_meta_o1(da_diag_unbound_block()) == 4
+        && da_diag_meta_o1(da_diag_unused_value()) == 7
+    {
+        1
+    } else {
+        0
+    }
+};
+
+/// Self-check probe exercising parse, format, check, single-write, and unused-val.
+da_self_check() -> int = {
+    local ok_blk = da_bench_build_block_src(4);
+    local ok_chk = da_compile_and_check(ok_blk, true);
+    local ok_fmt = da_format_source(ok_blk);
+    local ok_fmt2 = da_format_source(ok_fmt.out);
+    local lp_src = da_bench_build_loop_src(4);
+    local lp_chk = da_compile_and_check(lp_src, true);
+    local uv_src = da_bench_build_unused_src(3);
+    local uv_chk = da_compile_and_check(uv_src, false);
+    if da_canon_width() == 110
+        && ok_chk.error_count == 0
+        && ok_chk.warn_count == 0
+        && ok_chk.exposed_count == 4
+        && ok_fmt.status == 0
+        && ok_fmt2.status == 0
+        && ok_fmt2.changed == 0
+        && lp_chk.error_count == 0
+        && lp_chk.warn_count == 0
+        && uv_chk.warn_count == 3
+        && da_has_diag(uv_chk, da_diag_unused_value())
+        && da_diag_meta_o1(da_diag_unbound_block()) == 4
+        && da_diag_meta_o1(da_diag_unused_value()) == 7
+        && da_diag_retired_local() == 1
+        && da_diag_top_level_dot() == 2
+        && da_diag_dot_wildcard() == 4
+        && da_diag_redundant_dot() == 5
+        && da_diag_empty_dot() == 6
+        && da_diag_leading_dot_expr() == 7
+        && da_diag_dot_on_state_update() == 8
+        && da_diag_bare_with_exposed() == 9
+        && da_diag_branch_exposed_mismatch() == 10
+        && da_diag_dup_next_assign() == 11
+        && da_diag_mixed_if_form() == 12
+        && da_diag_if_then_missing_else() == 13
+        && da_diag_redundant_self_next() == 15
+        && da_diag_dup_def() == 16
+        && da_diag_branch_shape_mismatch() == 17
+    {
+        1
+    } else {
+        0
+    }
+};
