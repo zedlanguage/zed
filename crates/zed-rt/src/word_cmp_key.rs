@@ -128,6 +128,7 @@ pub(crate) fn tag_rank(word: Word, heap_tag: Option<ObjTag>) -> u8 {
             Some(ObjTag::Record) => 9,
             // `Set(K)` denotes the partial self-map `K ->? K` (`design/03-02`, `design/04-01`).
             Some(ObjTag::PMap | ObjTag::PSet) => 10,
+            Some(ObjTag::IntervalSet) => 11,
             _ => 12,
         },
         _ => 13,
@@ -143,6 +144,7 @@ fn is_leaf_orderable(tag: ObjTag) -> bool {
             | ObjTag::BytesBuf
             | ObjTag::BytesSlice
             | ObjTag::Range
+            | ObjTag::IntervalSet
     )
 }
 

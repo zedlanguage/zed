@@ -86,6 +86,7 @@ pub const STANDARD_PRELUDE_TYPES: &[&str] = &[
     "i64",
     "Float",
     "Num",
+    "IntervalSet",
 ];
 
 /// Standard overloadable prelude functions registered in the default Zed prelude.
@@ -233,6 +234,19 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "ilog2",
     "im",
     "in_range",
+    "interval_set_contains",
+    "interval_set_count",
+    "interval_set_diff",
+    "interval_set_empty",
+    "interval_set_from_range",
+    "interval_set_intersect",
+    "interval_set_is_disjoint",
+    "interval_set_is_empty",
+    "interval_set_is_subset",
+    "interval_set_len",
+    "interval_set_singleton",
+    "interval_set_sym_diff",
+    "interval_set_union",
     "inv",
     "invertibility_meet",
     "invertibility_rank",

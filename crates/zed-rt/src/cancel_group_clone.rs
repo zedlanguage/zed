@@ -14,6 +14,7 @@ pub(crate) use crate::cancel_group_clone_mat::materialize_word;
 use crate::heap::{ObjTag, RcHeader, RtHeap};
 use crate::heap_atomic::check_rc_live;
 use crate::heap_coll::{PVecRootBody, RangeBody};
+use crate::interval_set::RtInterval;
 use crate::pvec::PVEC_BITS;
 use crate::pvec::chunk_tree::{
     CHUNK_SLOT_LEFT, CHUNK_SLOT_NODE, CHUNK_SLOT_RIGHT, CHUNK_SLOT_SHIFT, CHUNK_TUPLE_LEN,
@@ -32,6 +33,7 @@ pub(crate) enum ClonedWord {
         limbs: Vec<u64>,
     },
     Range(RangeBody),
+    IntervalSet(Vec<RtInterval>),
     AtomPayload {
         atom_id: u32,
         payload: Box<ClonedWord>,
@@ -158,28 +160,24 @@ fn push_snap_word(heap: &RtHeap, w: Word, work: &mut Vec<SnapStep>, vals: &mut V
         ObjTag::BytesBuf | ObjTag::BytesSlice => {
             vals.push(ClonedWord::Bytes(read_bytes_raw(heap, ptr, tag)));
         }
-        ObjTag::BigInt => {
-            let sign = match RtHeap::header_aux_raw(ptr) {
-                0 => 0,
-                1 => 1,
-                _ => -1,
-            };
-            let len = RtHeap::header_len_raw(ptr) as usize;
-            vals.push(ClonedWord::BigInt {
-                sign,
-                limbs: heap.limbs_slice_raw(ptr, len).to_vec(),
-            });
-        }
+        ObjTag::BigInt => vals.push(snap_bigint_raw(heap, ptr)),
         ObjTag::Range => vals.push(ClonedWord::Range(*heap.range_body_ref(ptr))),
+        ObjTag::IntervalSet => {
+            let len = RtHeap::header_len_raw(ptr) as usize;
+            vals.push(ClonedWord::IntervalSet(
+                heap.interval_set_slice_raw(ptr, len).to_vec(),
+            ));
+        }
         ObjTag::AtomPayload => {
             let atom_id = RtHeap::header_len_raw(ptr);
-            let payload = heap.words_slice_raw(ptr, 1)[0];
             work.push(SnapStep::FinishAtom(atom_id));
-            work.push(SnapStep::Read(payload));
+            work.push(SnapStep::Read(heap.words_slice_raw(ptr, 1)[0]));
         }
         ObjTag::Closure => {
-            let arity = RtHeap::header_flags_raw(ptr);
-            let len = RtHeap::header_len_raw(ptr) as usize;
+            let (arity, len) = (
+                RtHeap::header_flags_raw(ptr),
+                RtHeap::header_len_raw(ptr) as usize,
+            );
             let (fn_ptr, caps) = heap.closure_raw(ptr, len);
             work.push(SnapStep::FinishClosure {
                 fn_ptr,
@@ -188,14 +186,14 @@ fn push_snap_word(heap: &RtHeap, w: Word, work: &mut Vec<SnapStep>, vals: &mut V
             });
             push_read_rev(work, caps);
         }
-        ObjTag::Tuple => {
+        ObjTag::Tuple | ObjTag::Array => {
             let len = RtHeap::header_len_raw(ptr) as usize;
-            work.push(SnapStep::FinishTuple(len));
-            push_read_rev(work, heap.words_slice_raw(ptr, len));
-        }
-        ObjTag::Array => {
-            let len = RtHeap::header_len_raw(ptr) as usize;
-            work.push(SnapStep::FinishArray(len));
+            let fin = if tag == ObjTag::Tuple {
+                SnapStep::FinishTuple(len)
+            } else {
+                SnapStep::FinishArray(len)
+            };
+            work.push(fin);
             push_read_rev(work, heap.words_slice_raw(ptr, len));
         }
         ObjTag::Record => {
@@ -211,6 +209,19 @@ fn push_snap_word(heap: &RtHeap, w: Word, work: &mut Vec<SnapStep>, vals: &mut V
             push_snap_coll(heap, ptr, tag, work);
         }
         _ => vals.push(ClonedWord::Scalar(Word::atom(builtin_atom::TYPE_MISMATCH))),
+    }
+}
+
+fn snap_bigint_raw(heap: &RtHeap, ptr: NonNull<RcHeader>) -> ClonedWord {
+    let sign = match RtHeap::header_aux_raw(ptr) {
+        0 => 0,
+        1 => 1,
+        _ => -1,
+    };
+    let len = RtHeap::header_len_raw(ptr) as usize;
+    ClonedWord::BigInt {
+        sign,
+        limbs: heap.limbs_slice_raw(ptr, len).to_vec(),
     }
 }
 
@@ -313,17 +324,18 @@ fn collect_pvec_raw(heap: &RtHeap, body: PVecRootBody) -> Vec<Word> {
     if body.pad == PVEC_MODE_CHUNK_TREE {
         let mut stack = Vec::new();
         let mut cur = body.root;
-        while !cur.is_unit() || !stack.is_empty() {
+        loop {
             while let Some(cptr) = RtHeap::opt_ptr(cur) {
                 stack.push(cptr);
                 cur = heap.words_slice_raw(cptr, CHUNK_TUPLE_LEN)[CHUNK_SLOT_LEFT];
             }
-            if let Some(cptr) = stack.pop() {
-                let s = heap.words_slice_raw(cptr, CHUNK_TUPLE_LEN);
-                let shift = s[CHUNK_SLOT_SHIFT].as_int().unwrap_or(0) as u32;
-                collect_pvec_trie_raw(heap, s[CHUNK_SLOT_NODE], shift, &mut out);
-                cur = s[CHUNK_SLOT_RIGHT];
-            }
+            let Some(cptr) = stack.pop() else {
+                break;
+            };
+            let s = heap.words_slice_raw(cptr, CHUNK_TUPLE_LEN);
+            let shift = s[CHUNK_SLOT_SHIFT].as_int().unwrap_or(0) as u32;
+            collect_pvec_trie_raw(heap, s[CHUNK_SLOT_NODE], shift, &mut out);
+            cur = s[CHUNK_SLOT_RIGHT];
         }
         return out;
     }
@@ -339,16 +351,17 @@ fn collect_pmap_raw(heap: &RtHeap, root: Word) -> Vec<(Word, Word)> {
     let mut out = Vec::new();
     let mut stack = Vec::new();
     let mut cur = root;
-    while !cur.is_unit() || !stack.is_empty() {
+    loop {
         while let Some(p) = RtHeap::opt_ptr(cur) {
             stack.push(p);
             cur = heap.pmap_node_ref(p).left;
         }
-        if let Some(p) = stack.pop() {
-            let b = *heap.pmap_node_ref(p);
-            out.push((b.key, b.val));
-            cur = b.right;
-        }
+        let Some(p) = stack.pop() else {
+            break;
+        };
+        let b = *heap.pmap_node_ref(p);
+        out.push((b.key, b.val));
+        cur = b.right;
     }
     out
 }
@@ -357,16 +370,17 @@ fn collect_pam_seq_raw(heap: &RtHeap, root: Word) -> Vec<Word> {
     let mut out = Vec::new();
     let mut stack = Vec::new();
     let mut cur = root;
-    while !cur.is_unit() || !stack.is_empty() {
+    loop {
         while let Some(p) = RtHeap::opt_ptr(cur) {
             stack.push(p);
             cur = heap.pam_seq_node_ref(p).left;
         }
-        if let Some(p) = stack.pop() {
-            let b = *heap.pam_seq_node_ref(p);
-            out.push(b.val);
-            cur = b.right;
-        }
+        let Some(p) = stack.pop() else {
+            break;
+        };
+        let b = *heap.pam_seq_node_ref(p);
+        out.push(b.val);
+        cur = b.right;
     }
     out
 }

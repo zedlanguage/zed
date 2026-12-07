@@ -179,12 +179,18 @@ fn pat_int_val(ctx: &ZirLowerer<'_>, pid: PatId, span: Span) -> Result<Int, Elab
 
 pub(crate) fn emit_is_pat_pred(
     ctx: &mut ZirLowerer<'_>,
+    pid: PatId,
     scrut: ValueId,
     scrut_ty: &PatType,
     ast_ty: zed_syntax::ast::TypeId,
     bool_f: &EdgeFact,
     span: Span,
 ) -> Result<ValueId, ElabError> {
+    if let Some(spec) = crate::interval_set::extract_is_pat_spec(ctx.typed, pid) {
+        return Ok(crate::interval_set::emit_zir_test_interval_set(
+            ctx, &spec, scrut, span,
+        ));
+    }
     match ctx.ast.ty(ast_ty) {
         Some(AstType::Atom(sym)) => Ok(ctx.emit_prim(
             ctx.cur_region,

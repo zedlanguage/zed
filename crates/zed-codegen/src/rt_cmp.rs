@@ -146,28 +146,32 @@ unsafe fn word_compound_eq_step(
             return ba == bb;
         }
         if let (Ok(ka), Ok(kb)) = (ctx.heap.pset_to_vec(a), ctx.heap.pset_to_vec(b)) {
-            if ka.len() != kb.len() {
-                return false;
-            }
-            let elem_mode = if mode == MODE_KEY {
+            let em = if mode == MODE_KEY {
                 MODE_KEY
             } else {
                 MODE_BOTH
             };
-            stack.extend(ka.into_iter().zip(kb).map(|(x, y)| (x, y, elem_mode)));
-            return true;
+            return ka.len() == kb.len() && {
+                stack.extend(ka.into_iter().zip(kb).map(|(x, y)| (x, y, em)));
+                true
+            };
         }
         if let (Some(ea), Some(eb)) = (self_map_entries(ctx, a), self_map_entries(ctx, b)) {
-            if ea.len() != eb.len() {
-                return false;
-            }
-            for ((ka, va), (kb, vb)) in ea.into_iter().zip(eb) {
-                stack.extend([(va, vb, mode), (ka, kb, MODE_KEY)]);
-            }
-            return true;
+            return ea.len() == eb.len() && {
+                for ((ka, va), (kb, vb)) in ea.into_iter().zip(eb) {
+                    stack.extend([(va, vb, mode), (ka, kb, MODE_KEY)]);
+                }
+                true
+            };
         }
         if let (Ok(ra), Ok(rb)) = (ctx.heap.range_body(a), ctx.heap.range_body(b)) {
             return ra == rb;
+        }
+        if let (Ok(ia), Ok(ib)) = (
+            ctx.heap.interval_set_slice(a),
+            ctx.heap.interval_set_slice(b),
+        ) {
+            return ia == ib;
         }
         if let (Ok(xs), Ok(ys)) = (ctx.heap.record_fields(a), ctx.heap.record_fields(b)) {
             if xs.len() != ys.len() || xs.iter().zip(ys).any(|(x, y)| x.key != y.key) {
@@ -413,9 +417,12 @@ unsafe fn format_coll_heap_step(
     // SAFETY: Caller guarantees `word` is a live heap word in `ctx.heap`.
     unsafe {
         if let Ok(bytes) = ctx.heap.bytes_as_slice(word) {
-            fmt_byte_list(bytes.iter().copied(), out);
+            crate::rt_coll_map::fmt_byte_list_canonical(bytes.iter().copied(), out);
         } else if let Some(bytes) = word_bytes_items(ctx, word) {
-            fmt_byte_list(bytes.iter().map(|w| w.as_int().unwrap_or(0)), out);
+            crate::rt_coll_map::fmt_byte_list_canonical(
+                bytes.iter().map(|w| w.as_int().unwrap_or(0)),
+                out,
+            );
         } else if let Ok(entries) = ctx.heap.pmap_entries(word) {
             out.push_str("map:{");
             work.push(FmtStep::Text("}"));
@@ -442,22 +449,13 @@ unsafe fn format_coll_heap_step(
             if body.step != 1 {
                 let _ = write!(out, ":{}", body.step);
             }
+        } else if let Ok(ivs) = ctx.heap.interval_set_slice(word) {
+            crate::rt_coll_map::fmt_interval_set_canonical(ivs, out);
         } else {
             return false;
         }
         true
     }
-}
-
-fn fmt_byte_list<T: std::fmt::Display>(items: impl Iterator<Item = T>, out: &mut String) {
-    out.push_str("bytes:[");
-    for (i, b) in items.enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let _ = write!(out, "{b}");
-    }
-    out.push(']');
 }
 
 fn push_seq_work(items: &[Word], close: &'static str, work: &mut Vec<FmtStep>) {

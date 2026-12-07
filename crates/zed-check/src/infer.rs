@@ -237,7 +237,7 @@ fn step_finish_op(env: &mut TypeEnv, inputs: &CheckInputs<'_>, step: Step, vals:
             id,
             negated,
             ast_ty,
-        } => (id, finish_is(env, inputs, negated, ast_ty, vals)),
+        } => (id, finish_is(env, inputs, id, negated, ast_ty, vals)),
         Step::FinishRange {
             id,
             kind,

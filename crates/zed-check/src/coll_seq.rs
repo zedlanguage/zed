@@ -29,33 +29,42 @@ pub(crate) fn try_check_coll_field(
     let raw_pure = without_atoms(&mut env.arena, recv_ty);
     let pure = crate::remap::join_morphism_union(&mut env.arena, raw_pure).unwrap_or(raw_pure);
     let non_neg = env.arena.int_interval(Interval::at_least(Int::zero()));
-    let (cop, res) = match (env.arena.get(pure).cloned()?, fname) {
-        (TypeNode::Array { len, .. }, "len" | "count") => {
-            let ty = len.map_or(non_neg, |d| env.arena.int_domain(d));
-            (CollectionOp::ArrayLen, ty)
+    let (cop, res) = if pure == env.interval_set_ty {
+        match fname {
+            "len" => (CollectionOp::IntervalSetLen, non_neg),
+            "interval_count" | "count" => (CollectionOp::IntervalSetCount, non_neg),
+            "is_empty" => (CollectionOp::IntervalSetIsEmpty, env.arena.bool_ty),
+            _ => return None,
         }
-        (TypeNode::Bytes, "len" | "count") => (CollectionOp::BytesLen, non_neg),
-        (TypeNode::Set(_), "len" | "count") => (CollectionOp::SetLen, non_neg),
-        (TypeNode::Range { .. }, "len" | "count") => {
-            require_finite(env, interner, fname, pure, span);
-            (CollectionOp::RangeLen, non_neg)
+    } else {
+        match (env.arena.get(pure).cloned()?, fname) {
+            (TypeNode::Array { len, .. }, "len" | "count") => {
+                let ty = len.map_or(non_neg, |d| env.arena.int_domain(d));
+                (CollectionOp::ArrayLen, ty)
+            }
+            (TypeNode::Bytes, "len" | "count") => (CollectionOp::BytesLen, non_neg),
+            (TypeNode::Set(_), "len" | "count") => (CollectionOp::SetLen, non_neg),
+            (TypeNode::Range { .. }, "len" | "count") => {
+                require_finite(env, interner, fname, pure, span);
+                (CollectionOp::RangeLen, non_neg)
+            }
+            (TypeNode::Morphism { .. }, "len" | "count") => {
+                require_finite(env, interner, fname, pure, span);
+                (CollectionOp::MapLen, non_neg)
+            }
+            (TypeNode::Morphism { permission, .. }, "keys") => {
+                require_finite(env, interner, fname, pure, span);
+                (CollectionOp::MapKeys, env.arena.array(permission))
+            }
+            (TypeNode::Morphism { val, .. }, "values") => {
+                require_finite(env, interner, fname, pure, span);
+                (CollectionOp::MapValues, env.arena.array(val))
+            }
+            (TypeNode::Union(members), "len" | "count") => {
+                classify_homogeneous_coll_union(env, interner, &members, fname, span)?
+            }
+            _ => return None,
         }
-        (TypeNode::Morphism { .. }, "len" | "count") => {
-            require_finite(env, interner, fname, pure, span);
-            (CollectionOp::MapLen, non_neg)
-        }
-        (TypeNode::Morphism { permission, .. }, "keys") => {
-            require_finite(env, interner, fname, pure, span);
-            (CollectionOp::MapKeys, env.arena.array(permission))
-        }
-        (TypeNode::Morphism { val, .. }, "values") => {
-            require_finite(env, interner, fname, pure, span);
-            (CollectionOp::MapValues, env.arena.array(val))
-        }
-        (TypeNode::Union(members), "len" | "count") => {
-            classify_homogeneous_coll_union(env, interner, &members, fname, span)?
-        }
-        _ => return None,
     };
     env.coll_ops.insert(id, cop);
     env.resolved_builtin_spans.insert(span);
@@ -79,25 +88,29 @@ pub(crate) fn try_check_prelude_len(
     let raw_pure = without_atoms(&mut env.arena, arg_ty);
     let pure = crate::remap::join_morphism_union(&mut env.arena, raw_pure).unwrap_or(raw_pure);
     let non_neg = env.arena.int_interval(Interval::at_least(Int::zero()));
-    let (cop, res) = match env.arena.get(pure).cloned()? {
-        TypeNode::Array { len, .. } => (
-            CollectionOp::ArrayLen,
-            len.map_or(non_neg, |d| env.arena.int_domain(d)),
-        ),
-        TypeNode::Bytes => (CollectionOp::BytesLen, non_neg),
-        TypeNode::Set(_) => (CollectionOp::SetLen, non_neg),
-        TypeNode::Morphism { .. } => {
-            require_finite(env, interner, "len", pure, span);
-            (CollectionOp::MapLen, non_neg)
+    let (cop, res) = if pure == env.interval_set_ty {
+        (CollectionOp::IntervalSetLen, non_neg)
+    } else {
+        match env.arena.get(pure).cloned()? {
+            TypeNode::Array { len, .. } => (
+                CollectionOp::ArrayLen,
+                len.map_or(non_neg, |d| env.arena.int_domain(d)),
+            ),
+            TypeNode::Bytes => (CollectionOp::BytesLen, non_neg),
+            TypeNode::Set(_) => (CollectionOp::SetLen, non_neg),
+            TypeNode::Morphism { .. } => {
+                require_finite(env, interner, "len", pure, span);
+                (CollectionOp::MapLen, non_neg)
+            }
+            TypeNode::Range { .. } => {
+                require_finite(env, interner, "len", pure, span);
+                (CollectionOp::RangeLen, non_neg)
+            }
+            TypeNode::Union(members) => {
+                classify_homogeneous_coll_union(env, interner, &members, "len", span)?
+            }
+            _ => return None,
         }
-        TypeNode::Range { .. } => {
-            require_finite(env, interner, "len", pure, span);
-            (CollectionOp::RangeLen, non_neg)
-        }
-        TypeNode::Union(members) => {
-            classify_homogeneous_coll_union(env, interner, &members, "len", span)?
-        }
-        _ => return None,
     };
     env.coll_ops.insert(call_id, cop);
     Some(if atoms == env.arena.never {
@@ -260,7 +273,9 @@ pub(crate) fn check_range_method(
                 env.arena.int_interval(Interval::at_least(Int::zero())),
             ))
         }
-        _ => None,
+        _ => crate::interval_set::check_range_interval_set_method(
+            env, interner, call_id, name, recv_ty, elem, args, span,
+        ),
     }
 }
 

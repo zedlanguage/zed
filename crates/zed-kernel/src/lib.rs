@@ -43,6 +43,7 @@ pub mod fix;
 mod fix_bounded;
 mod fix_tx;
 mod gen_eval;
+pub mod interval_set;
 mod join_nway_prims;
 mod join_prims;
 pub mod keypath;

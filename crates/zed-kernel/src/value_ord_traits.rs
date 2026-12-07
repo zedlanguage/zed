@@ -49,10 +49,11 @@ pub(crate) fn value_discriminant(v: &Value) -> u8 {
         Value::Record(_) => 9,
         Value::KeyPath(_) => 10,
         Value::Range(_) => 11,
-        Value::Family(_) => 12,
-        Value::Closure(_) => 13,
-        Value::Lazy(_) => 14,
-        Value::UnboundKey => 15,
+        Value::IntervalSet(_) => 12,
+        Value::Family(_) => 13,
+        Value::Closure(_) => 14,
+        Value::Lazy(_) => 15,
+        Value::UnboundKey => 16,
     }
 }
 
@@ -71,6 +72,7 @@ fn cmp_scalar_fast(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Str(x), Value::Str(y)) => x.cmp(y),
         (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
         (Value::Range(x), Value::Range(y)) => x.cmp(y),
+        (Value::IntervalSet(x), Value::IntervalSet(y)) => x.cmp(y),
         (Value::Lazy(x), Value::Lazy(y)) => x.cmp(y),
         (
             Value::Atom {
@@ -244,8 +246,12 @@ fn hash_scalar_fast<H: Hasher>(v: &Value, state: &mut H) -> bool {
             11u8.hash(state);
             r.hash(state);
         }
+        Value::IntervalSet(ivs) => {
+            12u8.hash(state);
+            ivs.hash(state);
+        }
         Value::Lazy(id) => {
-            14u8.hash(state);
+            15u8.hash(state);
             id.hash(state);
         }
         _ => return false,

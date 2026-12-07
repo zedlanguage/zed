@@ -205,6 +205,7 @@ fn enter_lower_pat(
         Pat::Is { ty, .. } => {
             let lowered =
                 lower_is_test_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
+            env.pat_is_types.insert(pid, lowered);
             Some(PatNode::Exact(lowered))
         }
         Pat::List { .. } => Some(PatNode::Opaque(env.arena.any)),

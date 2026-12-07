@@ -471,3 +471,27 @@ pub fn values_bit_identical(lhs: &Value, rhs: &Value) -> bool {
         _ => lhs == rhs,
     }
 }
+
+pub(crate) fn write_interval_set_surface(ivs: &[zed_rt::RtInterval], out: &mut String) {
+    use std::fmt::Write as _;
+    out.push_str("IntervalSet([");
+    for (i, iv) in ivs.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{}..={}", iv.lo, iv.hi);
+    }
+    out.push_str("])");
+}
+
+pub(crate) fn write_bytes_surface(bytes: &[u8], out: &mut String) {
+    use std::fmt::Write as _;
+    out.push_str("Bytes(");
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{b}");
+    }
+    out.push(')');
+}

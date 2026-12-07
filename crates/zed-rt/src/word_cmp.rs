@@ -230,6 +230,7 @@ impl RtHeap {
                 );
                 Ok(self.enqueue_tree(xa, xb, sets, work))
             }
+            (11, Some(xa), Some(xb)) => Ok(self.cmp_interval_sets(xa, xb)),
             (12, Some(xa), Some(xb)) => Ok(self.cmp_ranges(xa, xb)),
             _ => Ok(a.payload.cmp(&b.payload)),
         }

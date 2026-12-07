@@ -55,6 +55,8 @@ pub enum ObjTag {
     PamSeq = 17,
     /// Persistent `WB(3, 2)` sequence tree node (`payload`: [`crate::heap_coll::PamSeqNodeBody`]).
     PamSeqNode = 18,
+    /// Canonical sorted disjoint `i64` interval set (`payload`: `[RtInterval; cap]`).
+    IntervalSet = 19,
 }
 
 /// Fixed 24-byte C-ABI header prefixed to every heap-allocated Zed runtime object.

@@ -2,6 +2,7 @@
 //! planning over [`ZirModule`] and [`ModuleRcPlan`] (`R2-02` `switch-gen`).
 
 mod range;
+pub(crate) use self::range::is_cryptosafe_switch_scope;
 
 use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
@@ -374,6 +375,17 @@ fn analyze_leaf_pred(
         }
         NodeKind::Prim(PrimOp::And) if cur_inputs.len() == 2 => {
             let (scrut, keys) = range::analyze_range_pred(
+                ctx,
+                region,
+                cur_inputs[0],
+                cur_inputs[1],
+                is_root,
+                &mut nodes,
+            )?;
+            Some((scrut, SwitchKind::Int, keys, nodes))
+        }
+        NodeKind::Prim(PrimOp::RangeContains) if cur_inputs.len() == 2 => {
+            let (scrut, keys) = range::analyze_interval_set_pred(
                 ctx,
                 region,
                 cur_inputs[0],

@@ -262,6 +262,7 @@ enum KCollPrimPlan {
     ArrayPatch(bool, bool),
     ArraySplice(bool, bool, bool),
     FnPatch(bool),
+    IntervalSet,
 }
 
 const fn plan_kcoll_prim(op: CollectionOp) -> KCollPrimPlan {
@@ -318,6 +319,17 @@ const fn plan_kcoll_prim(op: CollectionOp) -> KCollPrimPlan {
             check_oob,
         } => KCollPrimPlan::ArraySplice(ranked, array_edits, check_oob),
         CollectionOp::FnPatch { ranked } => KCollPrimPlan::FnPatch(ranked),
+        CollectionOp::IntervalSetEmpty
+        | CollectionOp::IntervalSetMake
+        | CollectionOp::IntervalSetFromRange
+        | CollectionOp::IntervalSetContains
+        | CollectionOp::IntervalSetNotContains
+        | CollectionOp::IntervalSetUnion
+        | CollectionOp::IntervalSetIntersect
+        | CollectionOp::IntervalSetDiff
+        | CollectionOp::IntervalSetLen
+        | CollectionOp::IntervalSetCount
+        | CollectionOp::IntervalSetIsEmpty => KCollPrimPlan::IntervalSet,
     }
 }
 
@@ -366,6 +378,9 @@ fn emit_kcoll_prim(
         KCollPrimPlan::FnPatch(ranked) => {
             patch::emit_kfn_patch(ctx, args[0], args[1], ranked, span)
         }
+        KCollPrimPlan::IntervalSet => {
+            crate::interval_set::emit_kernel_interval_set_op(ctx, op, args, span)
+        }
     }
 }
 
@@ -378,33 +393,15 @@ fn finish_kmap_make(
     let total: usize = entries.iter().map(|&inl| if inl { 2 } else { 1 }).sum();
     let raw = drain_terms(vals, total);
     if entries.iter().all(|&inl| inl) {
-        return ctx.arena.alloc_spanned(
-            Term::Prim {
-                prim: Prim::MapMake,
-                args: raw,
-            },
-            span,
-        );
+        return kprim(ctx, Prim::MapMake, raw, span);
     }
-    let mut acc = ctx.arena.alloc_spanned(
-        Term::Prim {
-            prim: Prim::MapMake,
-            args: Vec::new(),
-        },
-        span,
-    );
+    let mut acc = kprim(ctx, Prim::MapMake, Vec::new(), span);
     let mut idx = 0usize;
     for &inl in entries {
         if inl {
             let (k, v) = (raw[idx], raw[idx + 1]);
             idx += 2;
-            acc = ctx.arena.alloc_spanned(
-                Term::Prim {
-                    prim: Prim::MapSet,
-                    args: vec![acc, k, v],
-                },
-                span,
-            );
+            acc = kprim(ctx, Prim::MapSet, vec![acc, k, v], span);
         } else {
             let pair = raw[idx];
             idx += 1;

@@ -53,7 +53,11 @@ pub const CYCLIC_TAG_COUNT: usize = 14;
 #[must_use]
 pub const fn layout_on_cycle(tag: ObjTag) -> bool {
     match tag {
-        ObjTag::BigInt | ObjTag::RopeLeaf | ObjTag::BytesBuf | ObjTag::Range => false,
+        ObjTag::BigInt
+        | ObjTag::RopeLeaf
+        | ObjTag::BytesBuf
+        | ObjTag::Range
+        | ObjTag::IntervalSet => false,
         ObjTag::RopeConcat
         | ObjTag::Tuple
         | ObjTag::Array

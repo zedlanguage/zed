@@ -9,7 +9,7 @@
 
 pub(crate) mod block_elab;
 pub(crate) mod block_plan;
-mod kernel_bridge;
+pub(crate) mod kernel_bridge;
 mod kernel_bridge_coll;
 mod kernel_bridge_flow;
 mod kernel_bridge_ops;
@@ -41,7 +41,7 @@ mod lower_expr_pat;
 mod lower_expr_pat_bind;
 mod lower_expr_pat_pred;
 mod lower_expr_record;
-mod lower_expr_step;
+pub(crate) mod lower_expr_step;
 mod lower_expr_with;
 pub mod lower_gen;
 mod lower_gen_body;

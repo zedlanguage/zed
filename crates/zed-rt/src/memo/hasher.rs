@@ -41,6 +41,7 @@ pub(super) const VAL_SEQ: u8 = 9;
 pub(super) const VAL_RECORD: u8 = 10;
 pub(super) const VAL_MAP: u8 = 11;
 pub(super) const VAL_RANGE: u8 = 12;
+pub(super) const VAL_INTERVAL_SET: u8 = 13;
 
 // Keypath coordinate discriminants (`design/03-02 §2.2`).
 const FACT_KIND_FACTORED: u8 = 1;

@@ -102,6 +102,18 @@ impl EvalSession<'_, '_> {
                     matches!(&key, Value::Int(k) if r.contains_int(k)),
                 )))
             }
+            Value::IntervalSet(ivs) => {
+                if key.is_atom() {
+                    return Ok(EvalOutcome::Value(key));
+                }
+                let hit = matches!(
+                    &key,
+                    Value::Int(k) if k.to_i64().is_some_and(|x| {
+                        crate::interval_set::kernel_intervals_contains(ivs, x)
+                    })
+                );
+                Ok(EvalOutcome::Value(Value::Bool(hit)))
+            }
             Value::Lazy(fid) if self.families.is_family_value(&fam_val) => self
                 .family_contains_key(*fid, &key)
                 .map(|b| EvalOutcome::Value(Value::Bool(b))),
@@ -128,6 +140,9 @@ impl EvalSession<'_, '_> {
                 let len = r.len().ok_or(KernelError::UnboundedFamily("count"))?;
                 Ok(EvalOutcome::Value(Value::Int(len)))
             }
+            Value::IntervalSet(ivs) => Ok(EvalOutcome::Value(Value::Int(
+                crate::interval_set::kernel_intervals_total_len(ivs),
+            ))),
             Value::Lazy(fid) if self.families.is_family_value(fam_val) => self
                 .count_family_domain(*fid)
                 .map(|n| EvalOutcome::Value(Value::Int(n))),

@@ -236,7 +236,8 @@ pub(crate) unsafe fn seq_items_vec(c: &RtContext, word: Word) -> Vec<Word> {
             Ok(ObjTag::Array) => c
                 .heap
                 .array_items(word)
-                .map_or_else(|_| Vec::new(), <[Word]>::to_vec),
+                .map(<[Word]>::to_vec)
+                .unwrap_or_default(),
             _ => Vec::new(),
         }
     }
@@ -472,6 +473,7 @@ pub(crate) unsafe fn word_len_u128(
             ObjTag::PMap => c.heap.pmap_len(word).ok().map(u128::from),
             ObjTag::PSet => c.heap.pset_len(word).ok().map(u128::from),
             ObjTag::Range => c.heap.range_len(word).ok().flatten(),
+            ObjTag::IntervalSet => c.heap.interval_set_total_len(word).ok(),
             ObjTag::AtomPayload if hdr_len == INTERNAL_BYTES_TAG => c
                 .heap
                 .atom_payload_parts(word)

@@ -46,6 +46,7 @@ fn visit_dup_word<'a>(w: &'a ClonedWord, stack: &mut Vec<DupStep<'a>>, vals: &mu
             limbs: limbs.clone(),
         }),
         ClonedWord::Range(r) => vals.push(ClonedWord::Range(*r)),
+        ClonedWord::IntervalSet(ivs) => vals.push(ClonedWord::IntervalSet(ivs.clone())),
         ClonedWord::AtomPayload { atom_id, payload } => {
             stack.push(DupStep::Atom(*atom_id));
             stack.push(DupStep::Visit(payload));
@@ -175,6 +176,7 @@ mod tests {
                 step: 1,
                 flags: 0,
             }),
+            ClonedWord::IntervalSet(vec![crate::RtInterval { lo: 0, hi: 31 }]),
             ClonedWord::AtomPayload {
                 atom_id: 9,
                 payload: Box::new(ClonedWord::Scalar(Word::bool(true))),

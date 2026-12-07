@@ -2,8 +2,8 @@
 
 use zed_kernel::{Term, TermId, Value};
 use zed_span::Span;
-use zed_syntax::ast::{BinOp, BindTarget, CallArg, Expr, ExprId, RangeKind, Type as AstType};
-use zed_types::{TypeNode, is_subtype};
+use zed_syntax::ast::{BinOp, BindTarget, CallArg, Expr, ExprId, RangeKind};
+use zed_types::is_subtype;
 
 use crate::coll_ops::CollectionOp;
 use crate::elab::block_plan::BlockStmtSlice;
@@ -244,28 +244,16 @@ fn enter_kis(
     span: Span,
     work: &mut Vec<KStep>,
 ) -> Result<(), ElabError> {
-    let atom_tag = match ctx.ast.ty(ty) {
-        Some(AstType::Atom(sym)) => Some(*sym),
-        _ => None,
-    };
-    let const_bool = match ctx
-        .typed
-        .expr_type(eid)
-        .and_then(|t| ctx.typed.arena.get(t))
-    {
-        Some(TypeNode::BoolLit(b)) => Some(*b),
-        _ => None,
-    };
-    if atom_tag.is_none() && const_bool.is_none() {
+    let Some(kind) = crate::interval_set::classify_is_expr(ctx.typed, ctx.ast, eid, negated, ty)
+    else {
         return Err(ElabError::UnsupportedExpr {
             kind: "dynamic non-atom `is` type test",
             span,
         });
-    }
+    };
     work.push(KStep::FinishIs {
         negated,
-        atom_tag,
-        const_bool,
+        kind,
         span,
     });
     work.push(KStep::PopNonTail);
@@ -426,10 +414,9 @@ fn finish_kterm_step(
         }
         KStep::FinishIs {
             negated,
-            atom_tag,
-            const_bool,
+            kind,
             span,
-        } => return finish_kis(ctx, negated, atom_tag, const_bool, span, vals),
+        } => return finish_kis(ctx, negated, kind, span, vals),
         KStep::FinishTuple { count, span } => {
             let items = drain_terms(vals, count);
             vals.push(ctx.arena.alloc_spanned(Term::Tuple(items), span));

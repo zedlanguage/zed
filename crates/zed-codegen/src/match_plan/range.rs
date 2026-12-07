@@ -119,6 +119,46 @@ pub(super) fn analyze_range_pred(
     Some((s_lhs, keys))
 }
 
+/// Recognizes a compact, non-negated, non-constant-time static `TestIntervalSet`
+/// predicate (`PrimOp::RangeContains(spec_const, scrut)`) on a statically-`Int`
+/// scrutinee (`total_len <= MAX_RANGE_EXPAND_WIDTH`) and expands its intervals
+/// into concrete `i64` switch keys for unified multi-arm `.rodata` LUT lowering.
+pub(super) fn analyze_interval_set_pred(
+    ctx: &SwitchAnalysisCtx<'_>,
+    region: RegionId,
+    spec_vid: ValueId,
+    scrut_vid: ValueId,
+    is_root: bool,
+    nodes: &mut Vec<NodeId>,
+) -> Option<(ScrutineeSource, Vec<i64>)> {
+    let zir = ctx.zir;
+    let spec = zed_zir::decode_test_interval_set_value(zir, spec_vid)?;
+    if spec.negated || spec.constant_time || spec.total_len() > MAX_RANGE_EXPAND_WIDTH as u128 {
+        return None;
+    }
+    let is_static_int = matches!(ctx.val_map.get(scrut_vid), Some(SsaVal::I64(_)))
+        || zir
+            .edge_fact(scrut_vid)
+            .is_some_and(|f| f.ty == ZirType::Int);
+    if !is_static_int {
+        return None;
+    }
+    if let Some(spec_nid) = zir
+        .values
+        .get(spec_vid)
+        .filter(|v| v.region == region)
+        .and_then(def_node_of)
+    {
+        nodes.push(spec_nid);
+    }
+    let scrut = resolve_scrutinee(zir, region, scrut_vid, is_root, nodes)?;
+    let mut keys = Vec::with_capacity(spec.total_len() as usize);
+    for iv in &spec.intervals {
+        keys.extend(iv.lo..=iv.hi);
+    }
+    Some((scrut, keys))
+}
+
 fn push_child_regions(zir: &ZirModule, kind: NodeKind, stack: &mut Vec<RegionId>) {
     match kind {
         NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => stack.push(body),
@@ -195,7 +235,7 @@ fn scan_region_tree_for_root_and_crypto(
 /// marker (`ParBool { full_scan: true }`, `ParForkPlan { cryptosafe: true }`, or
 /// `ThetaLoopPlan` with `cryptosafe_padded_bound`), forbidding secret-indexed
 /// `.rodata` LUT loads and `br_table` indirect jumps.
-pub(super) fn is_cryptosafe_switch_scope(zir: &ZirModule, root_rid: RegionId) -> bool {
+pub(crate) fn is_cryptosafe_switch_scope(zir: &ZirModule, root_rid: RegionId) -> bool {
     if zir
         .theta_plans
         .iter()

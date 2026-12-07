@@ -9,12 +9,14 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
+use zed_hash::FastHashMap;
 use zed_span::Span;
 use zed_zir::{
     EdgeFact, ElseArm, ModuleBuilder, NodeId, NodeKind, RegionId, RegionKind, ValueId, ZirError,
-    ZirModule,
+    ZirModule, emit_test_interval_set,
 };
 
+use crate::interval_set_pe::IntervalSetRewrite;
 use crate::mix::dce_live::compute_live_nodes;
 use crate::mix::dce_par::ParDcePayload;
 use crate::residual_topo::param_specs_for;
@@ -82,6 +84,7 @@ enum StructuredPayload {
 pub(super) struct Compactor<'a> {
     pub(super) src: &'a ZirModule,
     live: &'a [bool],
+    rewrites: &'a FastHashMap<NodeId, IntervalSetRewrite>,
     pub(super) builder: ModuleBuilder,
     val_map: Vec<Option<ValueId>>,
     stack: Vec<CompactWork>,
@@ -89,9 +92,18 @@ pub(super) struct Compactor<'a> {
 }
 
 fn rebuild_live_module(src: &ZirModule, live: &[bool]) -> Result<ZirModule, ZirError> {
+    rebuild_live_module_with_rewrites(src, live, &FastHashMap::default())
+}
+
+pub(crate) fn rebuild_live_module_with_rewrites(
+    src: &ZirModule,
+    live: &[bool],
+    rewrites: &FastHashMap<NodeId, IntervalSetRewrite>,
+) -> Result<ZirModule, ZirError> {
     let mut c = Compactor {
         src,
         live,
+        rewrites,
         builder: ModuleBuilder::new(),
         val_map: vec![None; src.values.len()],
         stack: Vec::new(),
@@ -215,6 +227,24 @@ impl Compactor<'_> {
         let span = self.src.node_span(nid).unwrap_or_else(Span::synthetic);
         let old_ins = self.src.node_inputs(nid).unwrap_or(&[]);
         let old_outs = self.src.node_outputs(nid).unwrap_or(&[]);
+        if let Some(rw) = self.rewrites.get(&nid) {
+            let nv = match rw {
+                IntervalSetRewrite::Test { spec, scrut } => {
+                    let mapped_scrut = self.val_map[scrut.index()].unwrap_or(ValueId(0));
+                    let res =
+                        emit_test_interval_set(&mut self.builder, dst, mapped_scrut, spec, span);
+                    self.track(res, (NodeId(0), ValueId(0))).1
+                }
+                IntervalSetRewrite::Const(cv, fact) => {
+                    let res = self
+                        .builder
+                        .emit_const(dst, cv.clone(), fact.as_ref().clone(), span);
+                    self.track(res, (NodeId(0), ValueId(0))).1
+                }
+            };
+            self.val_map[old_outs[0].index()] = Some(nv);
+            return;
+        }
         let out_facts: Vec<EdgeFact> = old_outs
             .iter()
             .map(|&v| self.src.edge_fact(v).cloned().unwrap_or_default())

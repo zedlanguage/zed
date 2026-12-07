@@ -79,13 +79,24 @@ pub(crate) enum CollectionOp {
     FnPatch {
         ranked: bool,
     },
+    IntervalSetEmpty,
+    IntervalSetMake,
+    IntervalSetFromRange,
+    IntervalSetContains,
+    IntervalSetNotContains,
+    IntervalSetUnion,
+    IntervalSetIntersect,
+    IntervalSetDiff,
+    IntervalSetLen,
+    IntervalSetCount,
+    IntervalSetIsEmpty,
 }
 
 /// Returns `true` when `name` is one of the built-in polymorphic collection
 /// constructor names (`Map`, `Set`, `Bytes`, `Seq`).
 #[must_use]
 pub(crate) fn is_builtin_coll_ctor_name(name: &str) -> bool {
-    matches!(name, "Map" | "Set" | "Bytes" | "Seq")
+    matches!(name, "Map" | "Set" | "Bytes" | "Seq" | "IntervalSet")
 }
 
 /// Validates that `key_ty` is a legal map/set key type (rejecting NaN-capable
@@ -299,6 +310,11 @@ pub(crate) fn check_in_op(
     let pure_r = without_atoms(&mut env.arena, coll_ty);
     if pure_r == env.arena.never {
         return atoms_r;
+    }
+    if pure_r == env.interval_set_ty {
+        return crate::interval_set::check_interval_set_in_op(
+            env, interner, id, negated, key_ty, atoms_r, span,
+        );
     }
     let cop = match env.arena.get(pure_r) {
         Some(TypeNode::Morphism { .. }) if negated => CollectionOp::MapNotContains,

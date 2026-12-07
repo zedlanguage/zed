@@ -131,6 +131,7 @@ fn step_value<'a>(
         Value::Str(s) => fmt_leaf_tuple(f, "Str", s, *indent, alt),
         Value::Bytes(bs) => fmt_leaf_tuple(f, "Bytes", bs, *indent, alt),
         Value::Range(r) => fmt_leaf_tuple(f, "Range", r, *indent, alt),
+        Value::IntervalSet(ivs) => fmt_leaf_tuple(f, "IntervalSet", ivs, *indent, alt),
         Value::Lazy(id) => fmt_leaf_tuple(f, "Lazy", id, *indent, alt),
         Value::Atom { name, payload } => step_atom(*name, payload, f, stack, indent, alt),
         Value::Tuple(xs) => push_container_tuple(

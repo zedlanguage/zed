@@ -235,7 +235,9 @@ fn eval_pat_node(
             Ok(())
         }
         Pat::Is { ty: ast_ty, .. } => {
-            preds.push(emit_is_pat_pred(ctx, scrut, &ty, ast_ty, bool_f, span)?);
+            preds.push(emit_is_pat_pred(
+                ctx, pid, scrut, &ty, ast_ty, bool_f, span,
+            )?);
             Ok(())
         }
         other => {
@@ -273,6 +275,20 @@ fn eval_compound_pat(
             Ok(())
         }
         Pat::Or(items) if !items.is_empty() => {
+            if let Some(spec) =
+                crate::interval_set::extract_or_pat_spec(ctx.ast, ctx.interner, &items)
+            {
+                let ct = ctx
+                    .typed
+                    .effects
+                    .dead_branches
+                    .pat_requires_constant_time(pid);
+                let spec = spec.with_constant_time(ct);
+                preds.push(crate::interval_set::emit_zir_test_interval_set(
+                    ctx, &spec, scrut, span,
+                ));
+                return Ok(());
+            }
             for _ in 1..items.len() {
                 work.push(PatWork::Combine(PrimOp::Or));
             }

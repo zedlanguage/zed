@@ -314,6 +314,13 @@ fn hash_leaf_value(val: &Value) -> Digest {
                 hash_int_canon(h, &last);
             }
         }),
+        Value::IntervalSet(ivs) => h.write_variant(16, |h| {
+            h.write_u64(ivs.len() as u64);
+            for &(lo, hi) in ivs {
+                h.write_i64(lo);
+                h.write_i64(hi);
+            }
+        }),
         Value::Lazy(_) => h.write_tag(14),
         Value::UnboundKey => h.write_tag(15),
         _ => {}
@@ -419,6 +426,9 @@ fn push_value_diag<'a>(
                 let _ = write!(out, "{}..<{end}", r.start);
             }
         },
+        Value::IntervalSet(ivs) => {
+            let _ = write!(out, "IntervalSet({})", ivs.len());
+        }
         Value::Family(m) => {
             let _ = write!(out, "family({})", m.len());
         }

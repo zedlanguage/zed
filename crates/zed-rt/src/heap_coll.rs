@@ -5,6 +5,7 @@ use std::ptr::NonNull;
 
 use crate::heap::{ObjTag, RcHeader, RtHeap};
 use crate::heap_raw::HEADER_SIZE;
+use crate::interval_set::RtInterval;
 use crate::word::Word;
 
 /// Fixed 48-byte payload for [`ObjTag::PVecRoot`].
@@ -324,52 +325,31 @@ impl RtHeap {
 
     /// Initializes [`RangeBody`] at 8-byte aligned offset 24 in a fresh allocation.
     pub(crate) fn write_range_body_at(ptr: NonNull<RcHeader>, body: RangeBody) {
-        #[expect(
-            unsafe_code,
-            reason = "initializing RangeBody at 8-byte aligned offset 24"
-        )]
+        #[expect(unsafe_code, reason = "initializing RangeBody at aligned offset 24")]
         // SAFETY: `Range` layout reserves `size_of::<RangeBody>()` bytes at offset 24.
         unsafe {
-            ptr.as_ptr()
-                .cast::<u8>()
-                .add(HEADER_SIZE)
-                .cast::<RangeBody>()
-                .write(body);
-        }
+            Self::payload_ptr::<RangeBody>(ptr).write(body)
+        };
     }
 
     /// Borrows [`RangeBody`] from a live [`ObjTag::Range`] allocation.
     #[inline]
     pub(crate) fn range_body_ref(&self, ptr: NonNull<RcHeader>) -> &RangeBody {
-        #[expect(
-            unsafe_code,
-            reason = "borrowing initialized RangeBody from live Range allocation"
-        )]
+        #[expect(unsafe_code, reason = "borrowing live RangeBody at aligned offset 24")]
         // SAFETY: `ptr` is a live `ObjTag::Range` initialized at offset 24 (align 8).
         unsafe {
-            &*ptr
-                .as_ptr()
-                .cast::<u8>()
-                .add(HEADER_SIZE)
-                .cast::<RangeBody>()
+            &*Self::payload_ptr::<RangeBody>(ptr)
         }
     }
 
     /// Initializes [`PamSeqNodeBody`] immediately following [`RcHeader`].
     #[inline]
     pub(crate) fn write_pam_seq_node_at(ptr: NonNull<RcHeader>, body: PamSeqNodeBody) {
-        #[expect(
-            unsafe_code,
-            reason = "writing aligned PamSeqNodeBody into freshly allocated PamSeqNode"
-        )]
-        // SAFETY: `ptr` was allocated with `ObjTag::PamSeqNode` reserving `PamSeqNodeBody` at offset 24.
+        #[expect(unsafe_code, reason = "writing PamSeqNodeBody into fresh PamSeqNode")]
+        // SAFETY: `ptr` reserves `PamSeqNodeBody` at aligned offset 24.
         unsafe {
-            ptr.as_ptr()
-                .cast::<u8>()
-                .add(HEADER_SIZE)
-                .cast::<PamSeqNodeBody>()
-                .write(body);
-        }
+            Self::payload_ptr::<PamSeqNodeBody>(ptr).write(body)
+        };
     }
 
     /// Borrows [`PamSeqNodeBody`] from a live [`ObjTag::PamSeqNode`] allocation.
@@ -377,15 +357,53 @@ impl RtHeap {
     pub(crate) fn pam_seq_node_ref(&self, ptr: NonNull<RcHeader>) -> &PamSeqNodeBody {
         #[expect(
             unsafe_code,
-            reason = "borrowing initialized PamSeqNodeBody from live PamSeqNode allocation"
+            reason = "borrowing live PamSeqNodeBody at aligned offset 24"
         )]
         // SAFETY: `ptr` is a live `ObjTag::PamSeqNode` initialized at offset 24 (align 8).
         unsafe {
-            &*ptr
-                .as_ptr()
-                .cast::<u8>()
-                .add(HEADER_SIZE)
-                .cast::<PamSeqNodeBody>()
+            &*Self::payload_ptr::<PamSeqNodeBody>(ptr)
+        }
+    }
+
+    #[inline]
+    #[expect(
+        unsafe_code,
+        reason = "computing aligned payload pointer at HEADER_SIZE"
+    )]
+    unsafe fn payload_ptr<T>(ptr: NonNull<RcHeader>) -> *mut T {
+        // SAFETY: Caller guarantees `ptr` points to a live allocation whose payload begins at `HEADER_SIZE`.
+        unsafe { ptr.as_ptr().cast::<u8>().add(HEADER_SIZE).cast::<T>() }
+    }
+
+    /// Initializes trailing [`RtInterval`] slots at 8-byte aligned offset 24.
+    pub(crate) fn write_interval_set_at(ptr: NonNull<RcHeader>, ivs: &[RtInterval]) {
+        if ivs.is_empty() {
+            return;
+        }
+        #[expect(
+            unsafe_code,
+            reason = "copying RtInterval slice into fresh IntervalSet"
+        )]
+        // SAFETY: `ptr` reserves `ivs.len()` `RtInterval` slots at offset 24.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ivs.as_ptr(), Self::payload_ptr(ptr), ivs.len());
+        }
+    }
+
+    /// Borrows the trailing [`RtInterval`] slice of a live [`ObjTag::IntervalSet`].
+    #[inline]
+    pub(crate) fn interval_set_slice_raw(
+        &self,
+        ptr: NonNull<RcHeader>,
+        len: usize,
+    ) -> &[RtInterval] {
+        if len == 0 {
+            return &[];
+        }
+        #[expect(unsafe_code, reason = "borrowing live trailing RtInterval slice")]
+        // SAFETY: `ptr` is a live `ObjTag::IntervalSet` with `len` initialized entries at offset 24.
+        unsafe {
+            std::slice::from_raw_parts(Self::payload_ptr(ptr), len)
         }
     }
 
@@ -402,7 +420,11 @@ impl RtHeap {
             }
         };
         match tag {
-            ObjTag::BigInt | ObjTag::RopeLeaf | ObjTag::BytesBuf | ObjTag::Range => {}
+            ObjTag::BigInt
+            | ObjTag::RopeLeaf
+            | ObjTag::BytesBuf
+            | ObjTag::Range
+            | ObjTag::IntervalSet => {}
             ObjTag::RopeConcat => {
                 let body = self.concat_body_raw(ptr);
                 push(body.left, out);

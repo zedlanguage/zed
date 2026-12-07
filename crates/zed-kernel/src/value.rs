@@ -46,9 +46,7 @@ impl IntRange {
         let last = self.last()?;
         Some((&self.start, Some(last)))
     }
-}
 
-impl IntRange {
     /// Creates an unbounded open integer range `start ..`.
     #[must_use]
     pub const fn open(start: Int) -> Self {
@@ -200,6 +198,8 @@ pub enum Value {
     KeyPath(Vec<Value>),
     /// Integer interval or open range (`a ..`, `a ..< b`, `a ..= b`).
     Range(IntRange),
+    /// Canonical sorted, disjoint, non-adjacent union of closed `i64` intervals.
+    IntervalSet(Vec<(i64, i64)>),
     /// Extensional finite morphism `K -> V`.
     Family(BTreeMap<Value, Value>),
     /// First-class lexical closure.
@@ -274,6 +274,7 @@ pub fn try_surface_eq(lhs: &Value, rhs: &Value) -> Option<bool> {
             (Value::Str(x), Value::Str(y)) if x == y => {}
             (Value::Bytes(x), Value::Bytes(y)) if x == y => {}
             (Value::Range(x), Value::Range(y)) if x == y => {}
+            (Value::IntervalSet(x), Value::IntervalSet(y)) if x == y => {}
             (Value::Lazy(x), Value::Lazy(y)) if x == y => {}
             (
                 Value::Atom {

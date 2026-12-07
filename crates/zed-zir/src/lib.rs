@@ -56,6 +56,9 @@ mod frames_validate;
 pub mod hash;
 mod hash_facts;
 mod hash_region;
+/// Canonical static interval-set ZIR descriptors and 5-tier adaptive lowering classifier.
+pub mod interval_set;
+mod interval_set_ops;
 /// Compact `Copy` handles and flat-arena RVSDG IR types.
 pub mod ir;
 mod ir_ops;
@@ -223,6 +226,14 @@ pub use frames::{
     lower_frame_window_to_zir, validate_frame_window_plan,
 };
 pub use hash::{alpha_hash_cert, alpha_hash_func, alpha_hash_module, alpha_hash_region};
+pub use interval_set::{
+    INTERVAL_SET_MAKE_MAGIC, INTERVAL_SET_SPEC_MAGIC, IntervalLoweringPlan, TestIntervalSetSpec,
+    ZIR_BITMASK64_MAX_SPAN, ZIR_DENSE_PREFIX_MIN_GAP, ZIR_DENSE_PREFIX_MIN_INTERVALS,
+    ZIR_LINEAR_MAX_INTERVALS, ZIR_RODATA_BITSET_MAX_SPAN, ZirInterval,
+    decode_test_interval_set_value, emit_test_interval_set, is_interval_set_make_marker,
+    is_interval_set_make_value, is_interval_set_spec_bytes, normalize_zir_intervals,
+    zir_intervals_diff, zir_intervals_intersect, zir_intervals_union,
+};
 pub use ir::{
     ApplyTarget, ConstId, ConstVal, ElseArm, ForkMode, FuncDef, FuncId, IdSpan, JoinMode, Node,
     NodeId, NodeKind, ParBoolOp, PortOp, PrimArity, PrimOp, Region, RegionId, RegionKind, ValueDef,

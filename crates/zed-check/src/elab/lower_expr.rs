@@ -80,11 +80,10 @@ fn run_step(
         | LowerStep::PopDiscard => run_value_or_block_step(ctx, step, work, vals),
         LowerStep::FinishIs {
             negated,
-            atom_tag,
-            const_bool,
+            kind,
             fact,
             span,
-        } => finish_is(ctx, negated, atom_tag, const_bool, fact, span, vals),
+        } => finish_is(ctx, negated, kind, fact, span, vals),
         LowerStep::FinishTopBind {
             def_id,
             tuple_slot,

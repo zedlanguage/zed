@@ -18,7 +18,7 @@ use zed_ds::DenseMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
-use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, InitTarget, Stmt, StmtId};
+use zed_syntax::ast::{AstArena, BinOp, Decl, DeclId, Expr, ExprId, InitTarget, Stmt, StmtId};
 
 use crate::env::TypeEnv;
 
@@ -43,6 +43,7 @@ pub(super) struct CryptoScan {
     pub(super) def_rev_deps: FastHashMap<DefId, Vec<DefId>>,
     pub(super) bind_rhss: Vec<(DefId, ExprId)>,
     pub(super) loop_defs: FastHashSet<DefId>,
+    pub(super) ct_candidates: Vec<(ExprId, ExprId)>,
 }
 
 impl CryptoScan {
@@ -54,6 +55,7 @@ impl CryptoScan {
             def_rev_deps: FastHashMap::default(),
             bind_rhss: Vec::new(),
             loop_defs: FastHashSet::default(),
+            ct_candidates: Vec::new(),
         }
     }
 }
@@ -79,12 +81,27 @@ pub(super) fn unprune_cryptosafe_secret_branches(
     };
     let mut scan = CryptoScan::new();
     collect_cryptosafe_and_secrets(&ctx, top_decls, &mut scan);
-    if scan.cryptosafe_exprs.is_empty() {
+    if scan.cryptosafe_exprs.is_empty()
+        && scan.secret_defs.is_empty()
+        && scan.direct_secret_exprs.is_empty()
+    {
         return FastHashSet::default();
     }
     propagate_secret_defs(ast, resolved, &mut scan);
 
     let mut memo: DenseMap<u32, bool> = DenseMap::new();
+    dead.cryptosafe_exprs
+        .extend(scan.cryptosafe_exprs.iter().copied());
+    for &(site, scrut) in &scan.ct_candidates {
+        if scan.cryptosafe_exprs.contains(&site)
+            || expr_depends_on_secret(ast, resolved, &scan, scrut, &mut memo)
+        {
+            dead.mark_constant_time_site(ast, site);
+        }
+    }
+    if scan.cryptosafe_exprs.is_empty() {
+        return FastHashSet::default();
+    }
     let mut to_unprune = Vec::new();
     for (&branch, entry) in &dead.entries {
         if !scan.cryptosafe_exprs.contains(&branch) {
@@ -276,10 +293,23 @@ fn scan_expr_crypto(
             }
         }
         Expr::Match { scrutinee, arms } => {
+            scan.ct_candidates.push((eid, *scrutinee));
             for arm in arms {
                 collect_pat_secret_binds(ctx, arm.pat, *scrutinee, scan);
             }
-            push_non_block_flagged(expr, in_cs, expr_work, kids);
+        }
+        Expr::Is { expr: scrut, .. } => scan.ct_candidates.push((eid, *scrut)),
+        Expr::Binary {
+            op: BinOp::In | BinOp::NotIn,
+            lhs,
+            rhs,
+        } => scan.ct_candidates.extend([(eid, *lhs), (eid, *rhs)]),
+        Expr::MethodCall { receiver, args, .. } => {
+            if let [arg] = args.as_slice()
+                && let Some(v) = arg.value
+            {
+                scan.ct_candidates.extend([(eid, *receiver), (eid, v)]);
+            }
         }
         Expr::Else { expr: base, arms } => {
             for arm in arms {
@@ -287,15 +317,16 @@ fn scan_expr_crypto(
                     collect_pat_secret_binds(ctx, pat, *base, scan);
                 }
             }
-            push_non_block_flagged(expr, in_cs, expr_work, kids);
         }
         Expr::For { gens, .. } => {
             for g in gens {
                 record_bind_secret(ctx, &g.binders, None, g.iter, None, Some(g.span), scan);
             }
-            push_non_block_flagged(expr, in_cs, expr_work, kids);
         }
-        _ => push_non_block_flagged(expr, in_cs, expr_work, kids),
+        _ => {}
+    }
+    if !matches!(expr, Expr::Lambda { .. } | Expr::Block { .. }) {
+        push_non_block_flagged(expr, in_cs, expr_work, kids);
     }
 }
 

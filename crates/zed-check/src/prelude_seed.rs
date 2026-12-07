@@ -18,7 +18,7 @@ use crate::env::{FnSig, ParamSig, TypeEnv};
 #[must_use]
 pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConfig {
     let mut prelude = PreludeConfig::standard(interner);
-    for name in ["Map", "Set", "Range", "Vec", "Seq", "NaN"] {
+    for name in ["Map", "Set", "Range", "Vec", "Seq", "NaN", "IntervalSet"] {
         prelude.types.push(interner.intern(name));
     }
     for name in [
@@ -26,6 +26,7 @@ pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConf
         "Set",
         "Bytes",
         "Seq",
+        "IntervalSet",
         "classes",
         "reindex",
         "discard",
@@ -80,7 +81,15 @@ pub(crate) fn seed_prelude_func(
         a.map(any_ty, any_ty),
         a.range(any_ty),
     );
-    let len_arg = a.union([arr_any, set_any, map_any, rng_any, str_ty, a.bytes_ty]);
+    let len_arg = a.union([
+        arr_any,
+        set_any,
+        map_any,
+        rng_any,
+        str_ty,
+        a.bytes_ty,
+        env.interval_set_ty,
+    ]);
 
     let (param_tys, ret_ty): (Vec<TypeId>, TypeId) = match name {
         "abs" => (vec![int_ty], non_neg_int),

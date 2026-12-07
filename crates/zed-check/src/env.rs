@@ -82,6 +82,8 @@ pub struct TypedUnit {
     pub(crate) interp_holes: FastHashMap<ExprId, Vec<InterpHolePlan>>,
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
     pub(crate) coll_ops: FastHashMap<ExprId, CollectionOp>,
+    pub(crate) is_test_types: FastHashMap<ExprId, TypeId>,
+    pub(crate) pat_is_types: FastHashMap<PatId, TypeId>,
     pub(crate) remaps: FastHashMap<ExprId, RemapPlan>,
     pub(crate) orders: OrderTable,
     pub(crate) scans: ScanTable,
@@ -108,6 +110,14 @@ impl TypedUnit {
 
     pub(crate) fn coll_op(&self, eid: ExprId) -> Option<CollectionOp> {
         self.coll_ops.get(&eid).copied()
+    }
+
+    pub(crate) fn is_test_type(&self, eid: ExprId) -> Option<TypeId> {
+        self.is_test_types.get(&eid).copied()
+    }
+
+    pub(crate) fn pat_is_type(&self, pid: PatId) -> Option<TypeId> {
+        self.pat_is_types.get(&pid).copied()
     }
 
     /// Returns the checked [`RemapPlan`] for expression `eid`, if any.
@@ -194,6 +204,8 @@ pub struct TypeEnv {
     pub(crate) interp_holes: FastHashMap<ExprId, Vec<InterpHolePlan>>,
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
     pub(crate) coll_ops: FastHashMap<ExprId, CollectionOp>,
+    pub(crate) is_test_types: FastHashMap<ExprId, TypeId>,
+    pub(crate) pat_is_types: FastHashMap<PatId, TypeId>,
     pub(crate) remaps: RemapTable,
     pub(crate) orders: OrderTable,
     pub(crate) scans: ScanTable,
@@ -241,6 +253,8 @@ pub struct TypeEnv {
     pub empty_ty: TypeId,
     /// Pre-interned `#errs` multi-failure atom symbol.
     pub errs_sym: SymId,
+    /// Pre-interned canonical branded `IntervalSet` structural type.
+    pub interval_set_ty: TypeId,
     /// True when the active narrowed branch is statically unreachable.
     pub unreachable: bool,
     /// Collected structured diagnostics (stored as flat `Vec` for `O(1)` tx truncation).
@@ -264,6 +278,7 @@ impl TypeEnv {
         let (div_by_zero_ty, out_of_bounds_ty) =
             (arena.atom(div_by_zero_sym), arena.atom(out_of_bounds_sym));
         let (not_found_ty, empty_ty) = (arena.atom(not_found_sym), arena.atom(empty_sym));
+        let interval_set_ty = crate::interval_set::make_interval_set_type(&mut arena, interner);
         let remaps = RemapTable::new(&mut arena, interner);
         let gen_plans = GenTable::new(&mut arena, interner);
         let mut env = Self {
@@ -286,6 +301,8 @@ impl TypeEnv {
             interp_holes: FastHashMap::default(),
             pat_guard_plans: FastHashMap::default(),
             coll_ops: FastHashMap::default(),
+            is_test_types: FastHashMap::default(),
+            pat_is_types: FastHashMap::default(),
             remaps,
             orders: OrderTable::new(),
             scans: ScanTable::new(),
@@ -317,6 +334,7 @@ impl TypeEnv {
             empty_sym,
             empty_ty,
             errs_sym,
+            interval_set_ty,
             unreachable: false,
             diags: Vec::new(),
             tx: TrialTx::new(),
@@ -396,6 +414,8 @@ impl TypeEnv {
             interp_holes: self.interp_holes,
             pat_guard_plans: self.pat_guard_plans,
             coll_ops: self.coll_ops,
+            is_test_types: self.is_test_types,
+            pat_is_types: self.pat_is_types,
             remaps: self.remaps.plans,
             orders: self.orders,
             scans: self.scans,

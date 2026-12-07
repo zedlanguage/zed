@@ -127,12 +127,7 @@ fn hash_heap_children<'a>(
                 h.write_u64(limb);
             }
         }),
-        ObjTag::Range => heap.inspect_range(cur).map(|rb| {
-            h.write_u64(rb.start.cast_unsigned());
-            h.write_u64(rb.end.cast_unsigned());
-            h.write_u64(rb.step.cast_unsigned());
-            h.write_u64(rb.flags);
-        }),
+        ObjTag::Range | ObjTag::IntervalSet => hash_range_or_interval_set(heap, cur, tag, h),
         ObjTag::AtomPayload => heap.inspect_atom_payload(cur).map(|(atom_id, payload)| {
             h.write_u32(atom_id);
             stack.push(payload);
@@ -179,5 +174,29 @@ fn hash_heap_children<'a>(
                 reason: "internal collection node cannot be content-hashed directly",
             })
         }
+    }
+}
+
+fn hash_range_or_interval_set(
+    heap: &RtHeap,
+    cur: zed_rt::WordRef<'_>,
+    tag: ObjTag,
+    h: &mut Hasher,
+) -> Result<(), zed_rt::RtError> {
+    if tag == ObjTag::Range {
+        heap.inspect_range(cur).map(|rb| {
+            h.write_u64(rb.start.cast_unsigned());
+            h.write_u64(rb.end.cast_unsigned());
+            h.write_u64(rb.step.cast_unsigned());
+            h.write_u64(rb.flags);
+        })
+    } else {
+        heap.inspect_interval_set(cur).map(|ivs| {
+            h.write_u64(ivs.len() as u64);
+            for iv in ivs {
+                h.write_u64(iv.lo.cast_unsigned());
+                h.write_u64(iv.hi.cast_unsigned());
+            }
+        })
     }
 }

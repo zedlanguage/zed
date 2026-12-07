@@ -85,6 +85,7 @@ pub mod abi_map {
     pub const INTERNAL_RAT_TAG: u32 = u32::MAX - 1;
     pub const INTERNAL_BYTES_TAG: u32 = u32::MAX - 2;
     pub const INTERNAL_MULTI_PAYLOAD_TAG: u32 = u32::MAX - 3;
+    pub const INTERNAL_INTERVAL_SET_TAG: u32 = u32::MAX - 4;
     pub const F32_OP_FLAG: u32 = 1 << 8;
 
     #[repr(C)]

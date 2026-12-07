@@ -171,6 +171,7 @@ pub(crate) fn finish_index_expr(
 pub(crate) fn finish_is(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
+    id: ExprId,
     negated: bool,
     ast_ty: zed_syntax::ast::TypeId,
     vals: &mut Vec<TypeId>,
@@ -183,6 +184,7 @@ pub(crate) fn finish_is(
         inputs.interner,
         ast_ty,
     );
+    env.is_test_types.insert(id, test_ty);
     if is_subtype(&env.arena, expr_ty, test_ty).unwrap_or(false) {
         env.arena.bool_lit(!negated)
     } else if is_disjoint(&env.arena, expr_ty, test_ty).unwrap_or(false) {

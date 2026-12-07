@@ -66,6 +66,7 @@ mod heartbeat_ctx;
 mod heartbeat_deque;
 mod heartbeat_job;
 mod heartbeat_pool;
+pub mod interval_set;
 pub mod iter_drop;
 mod iter_drop_exit;
 mod iter_drop_raw;
@@ -237,6 +238,7 @@ pub use heartbeat::{
     MAX_HEARTBEAT_WORKERS, MIN_DEQUE_CAPACITY, SplitResult, Steal, WorkStealer, WorkWorker,
     WorkerCtx, canonical_tree_split, is_deterministic_mode, work_deque,
 };
+pub use interval_set::{RT_INTERVAL_LINEAR_LIMIT, RtInterval};
 pub use iter_drop::{
     CYCLIC_TAG_COUNT, DrainStats, DropTelemetry, ExitReclaimError, ExitReclaimPolicy,
     ExitReclaimReport, IntrusiveDropQueue, QuantumDropOutcome, ResourceError,

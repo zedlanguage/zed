@@ -107,6 +107,9 @@ pub fn object_layout(tag: ObjTag, cap: u32) -> Result<Layout, RtError> {
         ObjTag::PamSeqNode => Some(std::mem::size_of::<PamSeqNodeBody>()),
         ObjTag::BytesSlice => Some(std::mem::size_of::<BytesSliceBody>()),
         ObjTag::Range => Some(std::mem::size_of::<RangeBody>()),
+        ObjTag::IntervalSet => {
+            cap_usize.checked_mul(std::mem::size_of::<crate::interval_set::RtInterval>())
+        }
     }
     .ok_or(RtError::OutOfMemory { bytes: usize::MAX })?;
     let total = HEADER_SIZE

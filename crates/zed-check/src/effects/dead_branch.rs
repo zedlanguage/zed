@@ -8,7 +8,7 @@
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
 use zed_resolve::ResolvedUnit;
-use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, PatId, Stmt};
+use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Pat, PatId, Stmt};
 use zed_types::{TypeId, atom_tags, extract_atoms, is_subtype, without_atoms};
 
 use crate::env::TypeEnv;
@@ -60,6 +60,12 @@ pub struct DeadBranchTable {
     /// (`writesExternal` or pruned-write callee), preventing false
     /// `E_DEAD_EFFECTLESS_BLOCK` on `GuardSelect`-pruned Form 0 conditionals.
     pub(crate) pruned_effectful_exprs: FastHashSet<ExprId>,
+    /// Expressions inside `@cryptosafe` scopes or operating on `#secret` values
+    /// that require branchless constant-time lowering (`design/05-04 §5c.2`).
+    pub(crate) cryptosafe_exprs: FastHashSet<ExprId>,
+    /// Match patterns inside `@cryptosafe` scopes or matching a `#secret`
+    /// scrutinee that require branchless constant-time lowering.
+    pub(crate) cryptosafe_pats: FastHashSet<PatId>,
 }
 
 impl DeadBranchTable {
@@ -67,6 +73,44 @@ impl DeadBranchTable {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns `true` when `expr` requires constant-time lowering (`@cryptosafe` or `#secret`).
+    #[must_use]
+    pub fn requires_constant_time(&self, expr: ExprId) -> bool {
+        self.cryptosafe_exprs.contains(&expr)
+    }
+
+    /// Returns `true` when `pat` requires constant-time lowering (`@cryptosafe` or `#secret`).
+    #[must_use]
+    pub fn pat_requires_constant_time(&self, pat: PatId) -> bool {
+        self.cryptosafe_pats.contains(&pat)
+    }
+
+    pub(super) fn mark_constant_time_site(&mut self, ast: &AstArena, site: ExprId) {
+        self.cryptosafe_exprs.insert(site);
+        if let Some(Expr::Match { arms, .. }) = ast.expr(site) {
+            let mut pat_stack: Vec<PatId> = arms.iter().map(|a| a.pat).collect();
+            while let Some(pid) = pat_stack.pop() {
+                if self.cryptosafe_pats.insert(pid) {
+                    match ast.pat(pid) {
+                        Some(Pat::Or(sub) | Pat::Tuple(sub) | Pat::List { items: sub, .. }) => {
+                            pat_stack.extend_from_slice(sub);
+                        }
+                        Some(Pat::Record(fields) | Pat::Ctor { fields, .. }) => {
+                            pat_stack.extend(fields.iter().filter_map(|f| f.pat));
+                        }
+                        Some(Pat::Atom {
+                            positional, fields, ..
+                        }) => {
+                            pat_stack.extend_from_slice(positional);
+                            pat_stack.extend(fields.iter().filter_map(|f| f.pat));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 
     /// Records a statically dead branch root with its reason and controlling guard.

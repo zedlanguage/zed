@@ -188,12 +188,14 @@ pub(crate) fn read_indexed_child_word(
 pub(crate) fn extract_child_source(ptr: NonNull<RcHeader>, tag: ObjTag) -> ChildSource {
     let u = Word::unit();
     match tag {
-        ObjTag::BigInt | ObjTag::RopeLeaf | ObjTag::BytesBuf | ObjTag::Range => {
-            ChildSource::Inline {
-                words: [u, u, u, u],
-                len: 0,
-            }
-        }
+        ObjTag::BigInt
+        | ObjTag::RopeLeaf
+        | ObjTag::BytesBuf
+        | ObjTag::Range
+        | ObjTag::IntervalSet => ChildSource::Inline {
+            words: [u, u, u, u],
+            len: 0,
+        },
         ObjTag::AtomPayload | ObjTag::PMap | ObjTag::PSet | ObjTag::PamSeq => ChildSource::Inline {
             words: [read_inline_word(ptr, 0), u, u, u],
             len: 1,

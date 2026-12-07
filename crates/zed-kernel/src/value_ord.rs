@@ -32,10 +32,11 @@ pub(crate) const fn value_variant_rank(v: &Value) -> u8 {
         Value::Record(_) => 9,
         Value::KeyPath(_) => 10,
         Value::Range(_) => 11,
-        Value::Family(_) => 12,
-        Value::Closure(_) => 13,
-        Value::Lazy(_) => 14,
-        Value::UnboundKey => 15,
+        Value::IntervalSet(_) => 12,
+        Value::Family(_) => 13,
+        Value::Closure(_) => 14,
+        Value::Lazy(_) => 15,
+        Value::UnboundKey => 16,
     }
 }
 
@@ -77,6 +78,7 @@ fn cmp_val_step<'a>(
         (Value::Str(x), Value::Str(y)) => x.cmp(y),
         (Value::Bytes(x), Value::Bytes(y)) => x.cmp(y),
         (Value::Range(x), Value::Range(y)) => x.cmp(y),
+        (Value::IntervalSet(x), Value::IntervalSet(y)) => x.cmp(y),
         (Value::Lazy(x), Value::Lazy(y)) => x.cmp(y),
         (
             Value::Atom {

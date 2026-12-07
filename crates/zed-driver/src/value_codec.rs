@@ -28,6 +28,7 @@ pub fn kernel_to_word(ctx: &mut RtContext, val: &Value) -> Result<OwnedWord, Dri
         Value::Tuple(xs) => seq_to_tuple_word(ctx, xs),
         Value::Record(fields) => record_to_word(ctx, fields),
         Value::Range(r) => range_to_word(ctx, r),
+        Value::IntervalSet(ivs) => ctx.heap.alloc_interval_set_owned(ivs).map_err(rt_err),
         Value::Family(entries) => family_to_word(ctx, entries),
         other => Err(DriverError::Runtime(format!(
             "unsupported kernel value conversion: {other:?}"
@@ -225,6 +226,14 @@ fn heap_word_to_kernel<'a>(ctx: &'a RtContext, word: WordRef<'a>) -> Result<Valu
             };
             Ok(Value::Range(rng))
         }
+        ObjTag::IntervalSet => Ok(Value::IntervalSet(
+            ctx.heap
+                .inspect_interval_set(word)
+                .map_err(rt_err)?
+                .iter()
+                .map(|iv| (iv.lo, iv.hi))
+                .collect(),
+        )),
         other => Err(DriverError::Runtime(format!(
             "cannot decode runtime heap tag {other:?} into kernel value"
         ))),
@@ -376,7 +385,7 @@ fn write_heap_surface<'a>(
         return;
     }
     if let Ok(bytes) = ctx.heap.inspect_bytes(word) {
-        write_bytes_surface(bytes, out);
+        crate::value_codec_typed::write_bytes_surface(bytes, out);
         return;
     }
     if let Ok(entries) = ctx.heap.inspect_pmap_entries(word) {
@@ -403,22 +412,15 @@ fn write_heap_surface<'a>(
         write_range_surface(b, out);
         return;
     }
+    if let Ok(ivs) = ctx.heap.inspect_interval_set(word) {
+        crate::value_codec_typed::write_interval_set_surface(ivs, out);
+        return;
+    }
     if let Ok(fields) = ctx.heap.inspect_record_fields(word) {
         write_record_surface(ctx, &fields, interner, out);
         return;
     }
     out.push_str("<fn>");
-}
-
-fn write_bytes_surface(bytes: &[u8], out: &mut String) {
-    out.push_str("Bytes(");
-    for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        let _ = write!(out, "{b}");
-    }
-    out.push(')');
 }
 
 fn write_range_surface(b: zed_rt::RangeBody, out: &mut String) {
@@ -449,14 +451,10 @@ fn write_record_surface<'a>(
         if idx > 0 {
             out.push_str(", ");
         }
-        match interner.resolve(SymId(key)) {
-            Some(name) => {
-                let _ = write!(out, "{name}: ");
-            }
-            None => {
-                let _ = write!(out, "f{key}: ");
-            }
-        }
+        let _ = match interner.resolve(SymId(key)) {
+            Some(name) => write!(out, "{name}: "),
+            None => write!(out, "f{key}: "),
+        };
         write_word_surface(ctx, value, interner, out);
     }
     out.push_str(" }");
@@ -481,14 +479,10 @@ fn write_seq_surface<'a>(
 }
 
 fn write_atom_name(interner: &Interner, id: u32, out: &mut String) {
-    match interner.resolve(SymId(id)) {
-        Some(name) => {
-            let _ = write!(out, "#{name}");
-        }
-        None => {
-            let _ = write!(out, "#{id}");
-        }
-    }
+    let _ = match interner.resolve(SymId(id)) {
+        Some(name) => write!(out, "#{name}"),
+        None => write!(out, "#{id}"),
+    };
 }
 
 pub use crate::value_codec_typed::values_bit_identical;

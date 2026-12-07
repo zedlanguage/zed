@@ -261,6 +261,7 @@ pub(crate) unsafe fn contains_closure(ctx: &RtContext, root: Word) -> bool {
                 | ObjTag::BigInt
                 | ObjTag::BytesSlice
                 | ObjTag::Range
+                | ObjTag::IntervalSet
         ) {
             return false;
         }

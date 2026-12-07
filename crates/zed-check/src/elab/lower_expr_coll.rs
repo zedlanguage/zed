@@ -18,6 +18,7 @@ pub(crate) enum CollStep {
     Op {
         op: CollectionOp,
         count: usize,
+        ct: bool,
         fact: EdgeFact,
         span: Span,
     },
@@ -37,7 +38,7 @@ pub(crate) enum CollStep {
 /// Enqueues ZIR lowering for a checked built-in [`CollectionOp`] expression.
 pub(crate) fn enter_coll_op(
     ctx: &mut ZirLowerer<'_>,
-    _eid: ExprId,
+    eid: ExprId,
     op: CollectionOp,
     expr: Expr,
     fact: EdgeFact,
@@ -78,9 +79,11 @@ pub(crate) fn enter_coll_op(
     }
 
     let sources = collect_coll_sources(op, expr, span)?;
+    let ct = ctx.typed.effects.dead_branches.requires_constant_time(eid);
     work.push(LowerStep::Coll(CollStep::Op {
         op,
         count: sources.len(),
+        ct,
         fact,
         span,
     }));
@@ -102,11 +105,12 @@ pub(crate) fn run_coll_step(
         CollStep::Op {
             op,
             count,
+            ct,
             fact,
             span,
         } => {
             let args = drain_vals(vals, count);
-            let out = emit_coll_prim(ctx, op, &args, fact, span);
+            let out = emit_coll_prim(ctx, op, &args, fact, ct, span);
             vals.push(out);
             Ok(())
         }
@@ -308,6 +312,12 @@ pub(crate) fn collect_coll_sources(
             Ok(items.into_iter().map(ArgSource::Expr).collect())
         }
         Expr::MethodCall { receiver, args, .. } => {
+            if matches!(
+                op,
+                CollectionOp::IntervalSetEmpty | CollectionOp::IntervalSetFromRange
+            ) {
+                return Ok(args_to_sources(&args));
+            }
             let mut out = Vec::with_capacity(args.len() + 1);
             out.push(ArgSource::Expr(receiver));
             out.extend(args_to_sources(&args));
@@ -359,6 +369,7 @@ enum CollPrimPlan {
     ArrayPatch(bool, bool),
     ArraySplice(bool, bool, bool),
     FnPatch(bool),
+    IntervalSet,
 }
 
 const fn plan_coll_prim(op: CollectionOp) -> CollPrimPlan {
@@ -411,6 +422,17 @@ const fn plan_coll_prim(op: CollectionOp) -> CollPrimPlan {
             check_oob,
         } => CollPrimPlan::ArraySplice(ranked, array_edits, check_oob),
         CollectionOp::FnPatch { ranked } => CollPrimPlan::FnPatch(ranked),
+        CollectionOp::IntervalSetEmpty
+        | CollectionOp::IntervalSetMake
+        | CollectionOp::IntervalSetFromRange
+        | CollectionOp::IntervalSetContains
+        | CollectionOp::IntervalSetNotContains
+        | CollectionOp::IntervalSetUnion
+        | CollectionOp::IntervalSetIntersect
+        | CollectionOp::IntervalSetDiff
+        | CollectionOp::IntervalSetLen
+        | CollectionOp::IntervalSetCount
+        | CollectionOp::IntervalSetIsEmpty => CollPrimPlan::IntervalSet,
     }
 }
 
@@ -419,59 +441,40 @@ fn emit_coll_prim(
     op: CollectionOp,
     args: &[ValueId],
     fact: EdgeFact,
+    ct: bool,
     span: Span,
 ) -> ValueId {
+    use CollPrimPlan as P;
+    let r = ctx.cur_region;
     match plan_coll_prim(op) {
-        CollPrimPlan::Simple(prim, false) => ctx.emit_prim(ctx.cur_region, prim, args, fact, span),
-        CollPrimPlan::Simple(prim, true) => {
-            let b = ctx.emit_prim(
-                ctx.cur_region,
-                prim,
-                args,
-                EdgeFact::typed(ZirType::Bool),
-                span,
-            );
-            ctx.emit_prim(ctx.cur_region, PrimOp::Not, &[b], fact, span)
+        P::Simple(prim, false) => ctx.emit_prim(r, prim, args, fact, span),
+        P::Simple(prim, true) => {
+            let b = ctx.emit_prim(r, prim, args, EdgeFact::typed(ZirType::Bool), span);
+            ctx.emit_prim(r, PrimOp::Not, &[b], fact, span)
         }
-        CollPrimPlan::SeqRangeSummary => {
+        P::SeqRangeSummary => {
             let mut op_args = args.to_vec();
             if op_args.len() == 2 {
                 let u = ctx.emit_const(
-                    ctx.cur_region,
+                    r,
                     zed_zir::ConstVal::Unit,
                     EdgeFact::typed(ZirType::Unit),
                     span,
                 );
                 op_args.push(u);
             }
-            ctx.emit_prim(
-                ctx.cur_region,
-                PrimOp::SeqRangeSummary,
-                &op_args,
-                fact,
-                span,
-            )
+            ctx.emit_prim(r, PrimOp::SeqRangeSummary, &op_args, fact, span)
         }
-        CollPrimPlan::MapPatch(ranked) => {
-            patch::emit_map_patch(ctx, args[0], args[1], ranked, fact, span)
+        P::MapPatch(rk) => patch::emit_map_patch(ctx, args[0], args[1], rk, fact, span),
+        P::ArrayPatch(rk, oob) => {
+            patch_fn::emit_array_patch(ctx, args[0], args[1], rk, oob, fact, span)
         }
-        CollPrimPlan::ArrayPatch(ranked, check_oob) => {
-            patch_fn::emit_array_patch(ctx, args[0], args[1], ranked, check_oob, fact, span)
+        P::ArraySplice(rk, ae, oob) => {
+            patch_splice::emit_array_splice(ctx, args[0], args[1], rk, ae, oob, fact, span)
         }
-        CollPrimPlan::ArraySplice(ranked, array_edits, check_oob) => {
-            patch_splice::emit_array_splice(
-                ctx,
-                args[0],
-                args[1],
-                ranked,
-                array_edits,
-                check_oob,
-                fact,
-                span,
-            )
-        }
-        CollPrimPlan::FnPatch(ranked) => {
-            patch_fn::emit_fn_patch(ctx, args[0], args[1], ranked, fact, span)
+        P::FnPatch(rk) => patch_fn::emit_fn_patch(ctx, args[0], args[1], rk, fact, span),
+        P::IntervalSet => {
+            crate::interval_set::emit_zir_interval_set_op(ctx, op, args, fact, ct, span)
         }
     }
 }

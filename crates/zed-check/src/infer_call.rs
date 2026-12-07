@@ -410,6 +410,10 @@ fn enter_method_call(
     span: Span,
     work: &mut Vec<Step>,
 ) {
+    if unshadowed_builtin_callee(inputs, receiver).is_some_and(|(_, n)| n == "IntervalSet") {
+        push_direct_call_steps(id, receiver, method, &args, None, span, work);
+        return;
+    }
     let recv_span = inputs.ast.expr_span(receiver).unwrap_or(span);
     work.push(Step::AfterMethodRecv {
         id,

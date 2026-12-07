@@ -348,11 +348,17 @@ fn kpat_int(ctx: &KernelLowerer<'_>, pid: PatId, span: Span) -> Result<Int, Elab
 
 pub(crate) fn emit_kis_pat_cond(
     ctx: &mut KernelLowerer<'_>,
+    pid: PatId,
     val: TermId,
     scrut_ty: &PatType,
     ast_ty: zed_syntax::ast::TypeId,
     span: Span,
 ) -> Result<TermId, ElabError> {
+    if let Some(spec) = crate::interval_set::extract_is_pat_spec(ctx.typed, pid) {
+        return Ok(crate::interval_set::emit_kernel_test_interval_set(
+            ctx, &spec, val, span,
+        ));
+    }
     match ctx.ast.ty(ast_ty) {
         Some(AstType::Atom(sym)) => {
             let tag_lit = ctx.arena.alloc_spanned(Term::Lit(Value::atom(*sym)), span);

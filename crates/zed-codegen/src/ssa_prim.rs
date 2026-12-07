@@ -122,6 +122,11 @@ pub fn emit_const<M: Module>(
                 SsaVal::Atom(fl.builder.ins().iconst(types::I64, i64::from(sym.0)))
             }
             ConstVal::Str(s) => emit_blob_call(fl, s.as_bytes(), fl.mctx.rt.const_str)?,
+            ConstVal::Bytes(b)
+                if crate::match_gen::interval_set::is_interval_set_unit_const(b, out_repr) =>
+            {
+                SsaVal::Unit
+            }
             ConstVal::Bytes(b) => emit_blob_call(fl, b, fl.mctx.rt.const_bytes)?,
             ConstVal::Rat(r) => {
                 let blob = encode_rat_blob(r);
@@ -208,16 +213,13 @@ pub fn emit_prim<M: Module>(
         PrimOp::RecordWith(sym) => emit_record_with(fl, inputs, sym.0, out_repr),
         PrimOp::BoxAllocZeroed => emit_box_alloc_zeroed(fl, inputs, opt.reuse_from)?,
         PrimOp::WriteHoleSlot => emit_write_hole_slot(fl, inputs, out_repr)?,
-        _ => {
-            if let Some(res) = try_emit_r3_coll_prim(fl, nid, op, inputs, out_repr, opt.reuse_from)
-            {
-                res
-            } else if let Some(res) = try_emit_r3_join_prim(fl, nid, op, inputs, out_repr) {
-                res
-            } else {
-                emit_scalar_or_boxed_prim(fl, nid, op, inputs, out_repr, opt)?
-            }
-        }
+        _ => match try_emit_r3_coll_prim(fl, nid, op, inputs, out_repr, opt.reuse_from)? {
+            Some(res) => res,
+            None => match try_emit_r3_join_prim(fl, nid, op, inputs, out_repr) {
+                Some(res) => res,
+                None => emit_scalar_or_boxed_prim(fl, nid, op, inputs, out_repr, opt)?,
+            },
+        },
     };
     Ok(res)
 }

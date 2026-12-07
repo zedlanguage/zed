@@ -20,27 +20,24 @@ use crate::walk::WalkCtx;
 
 /// Embedded source of `zed/prelude/core.zed`.
 pub const EMBEDDED_PRELUDE_CORE_SOURCE: &str = include_str!("../../../zed/prelude/core.zed");
-
 /// Embedded source of `zed/prelude/math.zed`.
 pub const EMBEDDED_PRELUDE_MATH_SOURCE: &str = include_str!("../../../zed/prelude/math.zed");
-
 /// Embedded source of `zed/prelude/codec.zed`.
 pub const EMBEDDED_PRELUDE_CODEC_SOURCE: &str = include_str!("../../../zed/prelude/codec.zed");
-
 /// Embedded source of `zed/prelude/codec_bin.zed`.
 pub const EMBEDDED_PRELUDE_CODEC_BIN_SOURCE: &str =
     include_str!("../../../zed/prelude/codec_bin.zed");
-
 /// Embedded source of `zed/prelude/codec_text.zed`.
 pub const EMBEDDED_PRELUDE_CODEC_TEXT_SOURCE: &str =
     include_str!("../../../zed/prelude/codec_text.zed");
-
 /// Embedded source of `zed/prelude/algebras.zed`.
 pub const EMBEDDED_PRELUDE_ALGEBRAS_SOURCE: &str =
     include_str!("../../../zed/prelude/algebras.zed");
-
 /// Embedded source of `zed/prelude/linalg.zed`.
 pub const EMBEDDED_PRELUDE_LINALG_SOURCE: &str = include_str!("../../../zed/prelude/linalg.zed");
+/// Embedded source of `zed/prelude/interval_set.zed`.
+pub const EMBEDDED_PRELUDE_INTERVAL_SET_SOURCE: &str =
+    include_str!("../../../zed/prelude/interval_set.zed");
 
 /// One compile-time embedded prelude unit descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +86,11 @@ pub const EMBEDDED_PRELUDE_UNITS: &[EmbeddedPreludeUnit] = &[
         path: &["prelude", "linalg"],
         dotted: "prelude.linalg",
         source: EMBEDDED_PRELUDE_LINALG_SOURCE,
+    },
+    EmbeddedPreludeUnit {
+        path: &["prelude", "interval_set"],
+        dotted: "prelude.interval_set",
+        source: EMBEDDED_PRELUDE_INTERVAL_SET_SOURCE,
     },
 ];
 

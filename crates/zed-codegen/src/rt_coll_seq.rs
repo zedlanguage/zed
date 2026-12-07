@@ -5,7 +5,7 @@
 //! both Cranelift JIT and the standalone `< 1 MB` `libzed_aot_rt.a` archive.
 
 use zed_num::Int;
-use zed_rt::{RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN, RtContext, Word, builtin_atom};
+use zed_rt::{ObjTag, RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN, RtContext, Word, builtin_atom};
 
 use crate::abi_map::AtomTable;
 use crate::rt_arith::{int_to_word_with_atom, word_to_int};
@@ -250,6 +250,15 @@ pub(crate) unsafe extern "C" fn zed_jit_range_contains(
         };
         if let Some(merged) = propagate_borrowed_atoms(c, tbl, &[rng, val]) {
             return merged;
+        }
+        if matches!(c.heap.header(rng), Ok(h) if h.tag == ObjTag::IntervalSet) {
+            let Some(v) = word_to_int(c, val) else {
+                return Word::atom(tbl.type_mismatch);
+            };
+            let ok = v
+                .to_i64()
+                .is_some_and(|x| c.heap.interval_set_contains_ct(rng, x).unwrap_or(false));
+            return Word::bool(ok);
         }
         let body = match c.heap.range_body(rng) {
             Ok(b) => b,

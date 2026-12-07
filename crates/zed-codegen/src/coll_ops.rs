@@ -10,6 +10,7 @@ use zed_zir::{NodeId, PrimOp, ValueId};
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, make_sig, unbox_from_word};
 use crate::closure_gen::pack_words_to_slot;
+use crate::match_gen::interval_set::{emit_interval_set_pack, emit_test_interval_set_ssa};
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_restitute::{try_emit_pvec_pop_restitute, try_emit_pvec_set_restitute};
 use crate::{rt_coll, rt_coll_map, rt_coll_seq};
@@ -271,7 +272,7 @@ pub(crate) fn try_emit_r3_coll_prim<M: Module>(
     inputs: &[ValueId],
     out_repr: ValRepr,
     reuse_from: Option<ValueId>,
-) -> Option<SsaVal> {
+) -> Result<Option<SsaVal>, CodegenError> {
     let c = fl.mctx.rt.coll;
     let out = match op {
         PrimOp::ArrayPush => emit_w2(fl, c.pvec_push, inputs, out_repr),
@@ -284,12 +285,18 @@ pub(crate) fn try_emit_r3_coll_prim<M: Module>(
         PrimOp::MapGet => emit_w2(fl, c.pmap_get, inputs, out_repr),
         PrimOp::MapSet => emit_w3(fl, c.pmap_set, inputs, out_repr),
         PrimOp::MapRemove => emit_w2(fl, c.pmap_remove, inputs, out_repr),
-        PrimOp::MapLen | PrimOp::SetLen | PrimOp::BytesLen | PrimOp::RangeLen => {
+        PrimOp::MapLen | PrimOp::SetLen | PrimOp::BytesLen => {
             emit_w1(fl, fl.mctx.rt.len, inputs, out_repr)
         }
+        PrimOp::RangeLen => emit_w1_flag(fl, c.pmap_extract, inputs, 2, out_repr),
         PrimOp::MapContains | PrimOp::SetContains => emit_w2(fl, c.pmap_contains, inputs, out_repr),
         PrimOp::MapKeys => emit_w1_flag(fl, c.pmap_extract, inputs, 0, out_repr),
         PrimOp::MapValues => emit_w1_flag(fl, c.pmap_extract, inputs, 1, out_repr),
+        PrimOp::SetMake
+            if inputs.len() >= 2 && zed_zir::is_interval_set_make_value(fl.mctx.zir, inputs[0]) =>
+        {
+            emit_interval_set_pack(fl, c.pset_make, &inputs[1..])
+        }
         PrimOp::SetMake => emit_pack(fl, c.pset_make, inputs),
         PrimOp::SetInsert => emit_w2(fl, c.pset_insert, inputs, out_repr),
         PrimOp::SetRemove => emit_w2(fl, c.pset_remove, inputs, out_repr),
@@ -311,15 +318,23 @@ pub(crate) fn try_emit_r3_coll_prim<M: Module>(
             res
         }
         PrimOp::RangeGet => emit_w2(fl, c.range_get, inputs, out_repr),
-        PrimOp::RangeContains => emit_w2(fl, c.range_contains, inputs, out_repr),
+        PrimOp::RangeContains => {
+            if inputs.len() == 2
+                && let Some(spec) = zed_zir::decode_test_interval_set_value(fl.mctx.zir, inputs[0])
+            {
+                emit_test_interval_set_ssa(fl, nid, &spec, inputs[1], out_repr)?
+            } else {
+                emit_w2(fl, c.range_contains, inputs, out_repr)
+            }
+        }
         PrimOp::RangeSlice => {
             let res = emit_w3(fl, c.range_slice, inputs, out_repr);
             release_deferred_reuse(fl, reuse_from);
             res
         }
-        _ => return None,
+        _ => return Ok(None),
     };
-    Some(out)
+    Ok(Some(out))
 }
 
 fn release_deferred_reuse<M: Module>(

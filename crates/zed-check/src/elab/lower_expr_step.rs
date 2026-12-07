@@ -147,8 +147,7 @@ pub(crate) enum LowerStep {
     },
     FinishIs {
         negated: bool,
-        atom_tag: Option<SymId>,
-        const_bool: Option<bool>,
+        kind: crate::interval_set::IsTestKind,
         fact: EdgeFact,
         span: Span,
     },

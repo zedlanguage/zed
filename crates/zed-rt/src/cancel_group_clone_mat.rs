@@ -142,6 +142,10 @@ fn push_mat_word(heap: &mut RtHeap, cw: ClonedWord, work: &mut Vec<MatStep>, val
             };
             vals.push(built.unwrap_or(Word::atom(builtin_atom::ALLOC_FAILED)));
         }
+        ClonedWord::IntervalSet(ivs) => vals.push(
+            heap.alloc_interval_set_normalized(&ivs)
+                .unwrap_or(Word::atom(builtin_atom::ALLOC_FAILED)),
+        ),
         compound => push_mat_compound(compound, work),
     }
 }
@@ -205,6 +209,7 @@ fn push_mat_compound(cw: ClonedWord, work: &mut Vec<MatStep>) {
         | ClonedWord::Rope(_)
         | ClonedWord::Bytes(_)
         | ClonedWord::BigInt { .. }
-        | ClonedWord::Range(_) => {}
+        | ClonedWord::Range(_)
+        | ClonedWord::IntervalSet(_) => {}
     }
 }

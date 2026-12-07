@@ -112,14 +112,15 @@ pub(crate) fn build_residual_zir_with_limits_and_impure(
         budget,
     )?;
 
-    let (shaken_mod, rc_plan, tree_shake_stats) = shake_residual_module_default(rewritten.module)?;
+    let (iv_mod, iv_folded) = crate::interval_set_pe::fold_static_interval_sets(rewritten.module)?;
+    let (shaken_mod, rc_plan, tree_shake_stats) = shake_residual_module_default(iv_mod)?;
 
     Ok(ResidualZir {
         pre_spec_hash,
         residual_module: shaken_mod,
         residual_rc_plan: rc_plan,
         side_table: rewritten.side_table,
-        folded_values: rewritten.folded_values,
+        folded_values: rewritten.folded_values.saturating_add(iv_folded),
         pruned_branches: rewritten.pruned_branches,
         tree_shake_stats,
     })
@@ -153,6 +154,12 @@ pub fn const_to_edge_fact(val: &ConstVal) -> EdgeFact {
         ConstVal::F64(_) => EdgeFact::typed(ZirType::F64),
         ConstVal::F32(_) => EdgeFact::typed(ZirType::F32),
         ConstVal::Str(_) => EdgeFact::typed(ZirType::Str),
+        ConstVal::Bytes(b)
+            if zed_zir::is_interval_set_spec_bytes(b)
+                || zed_zir::is_interval_set_make_marker(b) =>
+        {
+            EdgeFact::typed(ZirType::Unit)
+        }
         ConstVal::Bytes(_) => EdgeFact::typed(ZirType::Bytes),
         ConstVal::Atom(sym) => EdgeFact::typed(ZirType::Atom(Some(*sym))),
     }

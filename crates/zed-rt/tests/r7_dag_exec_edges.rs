@@ -749,3 +749,100 @@ fn dag_exec_budgeted_c_abi_and_null_descriptor_edges() {
     }
     assert_eq!(bctx.heap.live_objects(), 0);
 }
+
+#[expect(
+    unsafe_code,
+    reason = "C-ABI lane builds IntervalSet, small PVec, and atomic-RC PMap for cross-heap snapshot"
+)]
+unsafe extern "C" fn abi_lane_interval_set_small_pvec_atomic_pmap(
+    ctx: *mut RtContext,
+    _env: *const Word,
+    _flag: *const u8,
+) -> Word {
+    // SAFETY: `ctx` is an exclusive lane-local `RtContext`.
+    let c = unsafe { &mut *ctx };
+    let mut build = || -> Result<Word, zed_rt::RtError> {
+        let iset = c.heap.alloc_interval_set(&[(0, 5), (10, 20)])?;
+        let pv0 = c.heap.alloc_pvec_empty()?;
+        let pm0 = c.heap.alloc_pmap_empty()?;
+        // SAFETY: `iset`, `pv0`, `pm0` are live words on `c.heap`; all intermediates released below.
+        unsafe {
+            let pv_sm = c.heap.pvec_push(pv0, Word::int(1))?;
+            let pm = c.heap.pmap_insert(pm0, Word::int(1), Word::int(2))?;
+            c.heap.promote_rc_atomic(pm)?;
+            let tup = c.heap.alloc_tuple(&[iset, pv_sm, pm])?;
+            let atom = c.heap.alloc_atom_payload(556, tup)?;
+            for w in [iset, pv_sm, pm, tup] {
+                c.heap.dec_rc(w)?;
+            }
+            Ok(atom)
+        }
+    };
+    build().unwrap_or(Word::atom(builtin_atom::TYPE_MISMATCH))
+}
+
+#[expect(
+    unsafe_code,
+    reason = "C-ABI lane returns null HEAP_PTR word to cover snapshot_word ptr_of fallback"
+)]
+unsafe extern "C" fn abi_lane_null_heap_word(
+    _ctx: *mut RtContext,
+    _env: *const Word,
+    _flag: *const u8,
+) -> Word {
+    // SAFETY: intentionally constructs a null HEAP_PTR sentinel for fail-closed ptr_of handling.
+    unsafe { Word::from_raw_parts(zed_rt::tag::HEAP_PTR, 0) }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "C-ABI lane returns bool true as companion ParBool lane"
+)]
+unsafe extern "C" fn abi_lane_true_for_is(
+    _ctx: *mut RtContext,
+    _env: *const Word,
+    _flag: *const u8,
+) -> Word {
+    Word::bool(true)
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "exercises C-ABI zed_rt_par_bool_run cross-heap snapshot for IntervalSet and atomic PMap"
+)]
+fn par_bool_snapshots_interval_set_small_pvec_atomic_pmap_and_null_heap() {
+    let mut ctx = RtContext::with_limits(64, 64 * 1024 * 1024);
+    let lanes: [ParBoolLaneFn; 2] = [
+        abi_lane_interval_set_small_pvec_atomic_pmap,
+        abi_lane_true_for_is,
+    ];
+    let null_lanes: [ParBoolLaneFn; 2] = [abi_lane_null_heap_word, abi_lane_true_for_is];
+    // SAFETY: `ctx`, `lanes`, and `null_lanes` are valid for 2 C-ABI ParBool lanes.
+    unsafe {
+        let res = zed_rt::abi::zed_rt_par_bool_run(
+            &raw mut ctx,
+            0,
+            lanes.as_ptr(),
+            2,
+            std::ptr::null(),
+            0,
+        );
+        let (id, _) = ctx
+            .heap
+            .atom_payload_parts(res)
+            .unwrap_or((0, Word::unit()));
+        assert_eq!(id, 556);
+        assert!(ctx.heap.dec_rc(res).is_ok());
+        let bad = zed_rt::abi::zed_rt_par_bool_run(
+            &raw mut ctx,
+            0,
+            null_lanes.as_ptr(),
+            2,
+            std::ptr::null(),
+            0,
+        );
+        assert_eq!(bad, Word::atom(builtin_atom::TYPE_MISMATCH));
+    }
+    assert_eq!(ctx.heap.live_objects(), 0);
+}

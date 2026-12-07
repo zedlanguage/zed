@@ -68,6 +68,30 @@ pub(crate) fn pat_needs_decision_lowering(ast: &AstArena, typed: &TypedUnit, roo
     false
 }
 
+fn make_nullary_thunk(
+    ctx: &mut KernelLowerer<'_>,
+    body: TermId,
+    span: Span,
+) -> (SymId, TermId, TermId) {
+    let sym = ctx.fresh_sym();
+    let thunk = ctx.arena.alloc_spanned(
+        Term::Lambda {
+            params: Vec::new(),
+            body,
+        },
+        span,
+    );
+    let var = ctx.arena.alloc_spanned(Term::Var(sym), span);
+    let call = ctx.arena.alloc_spanned(
+        Term::App {
+            callee: var,
+            args: Vec::new(),
+        },
+        span,
+    );
+    (sym, thunk, call)
+}
+
 /// Lowers one `match` arm into a decision term over `s_sym`, evaluating
 /// `guard_opt` (if any) and `body` on match, or falling through to `rest`.
 #[expect(
@@ -84,22 +108,7 @@ pub(crate) fn lower_karm_decision(
     rest: TermId,
     span: Span,
 ) -> Result<TermId, ElabError> {
-    let fail_sym = ctx.fresh_sym();
-    let fail_thunk = ctx.arena.alloc_spanned(
-        Term::Lambda {
-            params: Vec::new(),
-            body: rest,
-        },
-        span,
-    );
-    let fail_var = ctx.arena.alloc_spanned(Term::Var(fail_sym), span);
-    let fail_call = ctx.arena.alloc_spanned(
-        Term::App {
-            callee: fail_var,
-            args: Vec::new(),
-        },
-        span,
-    );
+    let (fail_sym, fail_thunk, fail_call) = make_nullary_thunk(ctx, rest, span);
     let success_body = match guard_opt {
         Some(g_term) => ctx.arena.alloc_spanned(
             Term::If {
@@ -128,6 +137,17 @@ pub(crate) fn lower_karm_decision(
             &sym_map,
             span,
         )?
+    } else if let Some(cond) =
+        crate::interval_set::try_lower_kor_interval_set(ctx, pat_pid, &top_leaves, s_var, span)
+    {
+        ctx.arena.alloc_spanned(
+            Term::If {
+                cond,
+                then_br: success_body,
+                else_br: fail_call,
+            },
+            span,
+        )
     } else {
         lower_multi_leaf_or(
             ctx,
@@ -189,22 +209,7 @@ fn lower_multi_leaf_or(
     );
     let mut next_alt = fail_call;
     for &leaf in top_leaves.iter().rev() {
-        let alt_fail_sym = ctx.fresh_sym();
-        let alt_thunk = ctx.arena.alloc_spanned(
-            Term::Lambda {
-                params: Vec::new(),
-                body: next_alt,
-            },
-            span,
-        );
-        let af_var = ctx.arena.alloc_spanned(Term::Var(alt_fail_sym), span);
-        let af_call = ctx.arena.alloc_spanned(
-            Term::App {
-                callee: af_var,
-                args: Vec::new(),
-            },
-            span,
-        );
+        let (alt_fail_sym, alt_thunk, af_call) = make_nullary_thunk(ctx, next_alt, span);
         let tried = compile_pat_obligations(
             ctx,
             s_var,
@@ -317,7 +322,7 @@ fn step_pat_obligation(
             Ok(())
         }
         Pat::Is { binder, ty: ast_ty } => {
-            let cond = emit_kis_pat_cond(ctx, val, ty, ast_ty, span)?;
+            let cond = emit_kis_pat_cond(ctx, pid, val, ty, ast_ty, span)?;
             wraps.push(WrapFrame::If {
                 cond,
                 fail: fail_call,
@@ -388,7 +393,16 @@ fn step_compound_obligation(
             wraps,
         ),
         Pat::Or(alts) if !alts.is_empty() => {
-            lower_nested_kor_obligation(ctx, &alts, val, ty, fail_call, sym_map, span, wraps)?;
+            if let Some(cond) =
+                crate::interval_set::try_lower_kor_interval_set(ctx, pid, &alts, val, span)
+            {
+                wraps.push(WrapFrame::If {
+                    cond,
+                    fail: fail_call,
+                });
+            } else {
+                lower_nested_kor_obligation(ctx, &alts, val, ty, fail_call, sym_map, span, wraps)?;
+            }
         }
         _ => {
             return Err(ElabError::UnsupportedExpr {

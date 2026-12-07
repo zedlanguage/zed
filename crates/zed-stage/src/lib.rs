@@ -21,6 +21,7 @@ mod eval_r1_call;
 pub mod fact_wave;
 pub mod grammar_mix;
 pub mod interleave;
+pub mod interval_set_pe;
 pub mod memo;
 pub mod mix;
 pub mod pe_barrier;
@@ -88,6 +89,7 @@ pub use interleave::{
     interleave_unit_source, interleave_workspace_units, query_callable_residual,
     query_staged_callable_residual,
 };
+pub use interval_set_pe::fold_static_interval_sets;
 pub use memo::{
     CacheInsertRequest, CachedResidual, DOM_MIX_CACHE_STATE, DOM_MIX_L1_KEY, MixCacheTelemetry,
     MixL1Key, MixResidualCache,

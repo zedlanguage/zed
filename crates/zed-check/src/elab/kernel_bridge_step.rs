@@ -107,8 +107,7 @@ pub(crate) enum KStep {
     },
     FinishIs {
         negated: bool,
-        atom_tag: Option<SymId>,
-        const_bool: Option<bool>,
+        kind: crate::interval_set::IsTestKind,
         span: Span,
     },
     FinishIf {
@@ -278,34 +277,38 @@ pub(crate) fn finish_kshort(
 pub(crate) fn finish_kis(
     ctx: &mut KernelLowerer<'_>,
     negated: bool,
-    atom_tag: Option<SymId>,
-    const_bool: Option<bool>,
+    kind: crate::interval_set::IsTestKind,
     span: Span,
     vals: &mut Vec<TermId>,
 ) -> Result<(), ElabError> {
     let target = pop_term(vals);
-    let term = if let Some(tag) = atom_tag {
-        let tag_lit = ctx.arena.alloc_spanned(Term::Lit(Value::atom(tag)), span);
-        let mut t = ctx.arena.alloc_spanned(
-            Term::Prim {
-                prim: Prim::IsAtom,
-                args: vec![target, tag_lit],
-            },
-            span,
-        );
-        if negated {
-            t = ctx.arena.alloc_spanned(
+    let term = match kind {
+        crate::interval_set::IsTestKind::Atom(tag) => {
+            let tag_lit = ctx.arena.alloc_spanned(Term::Lit(Value::atom(tag)), span);
+            let mut t = ctx.arena.alloc_spanned(
                 Term::Prim {
-                    prim: Prim::Not,
-                    args: vec![t],
+                    prim: Prim::IsAtom,
+                    args: vec![target, tag_lit],
                 },
                 span,
             );
+            if negated {
+                t = ctx.arena.alloc_spanned(
+                    Term::Prim {
+                        prim: Prim::Not,
+                        args: vec![t],
+                    },
+                    span,
+                );
+            }
+            t
         }
-        t
-    } else {
-        let b = const_bool.unwrap_or(!negated);
-        ctx.arena.alloc_spanned(Term::Lit(Value::Bool(b)), span)
+        crate::interval_set::IsTestKind::Const(b) => {
+            ctx.arena.alloc_spanned(Term::Lit(Value::Bool(b)), span)
+        }
+        crate::interval_set::IsTestKind::IntervalSet(spec) => {
+            crate::interval_set::emit_kernel_test_interval_set(ctx, &spec, target, span)
+        }
     };
     vals.push(term);
     Ok(())

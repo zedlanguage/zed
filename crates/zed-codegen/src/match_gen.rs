@@ -2,6 +2,7 @@
 //! jump-table, and iterative balanced binary-split switch lowering plus CLIF
 //! IR dump helper (`R2-02` `switch-gen` + `R9-04b` `match-switch-lut`).
 
+pub(crate) mod interval_set;
 mod lut;
 mod lut_emit;
 

@@ -379,6 +379,12 @@ impl RtHeap {
         Ok(self.wrap_allocated(w))
     }
 
+    /// Safely allocates a canonical [`crate::ObjTag::IntervalSet`] returning an owned linear handle.
+    pub fn alloc_interval_set_owned(&mut self, raw: &[(i64, i64)]) -> Result<OwnedWord, RtError> {
+        let w = self.alloc_interval_set(raw)?;
+        Ok(self.wrap_allocated(w))
+    }
+
     /// Safely allocates an immutable `Tuple` after validating every item belongs to `self`.
     pub fn alloc_tuple_owned(&mut self, items: &[&OwnedWord]) -> Result<OwnedWord, RtError> {
         let raw = self.collect_owned_slice(items)?;

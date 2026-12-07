@@ -142,6 +142,10 @@ fn check_pat_node(
     match pat {
         Pat::Wild | Pat::Name(_) | Pat::Error | Pat::Is { .. } | Pat::List { .. } => {}
         Pat::Or(alts) => {
+            if crate::interval_set::extract_or_pat_spec(inputs.ast, inputs.interner, alts).is_some()
+            {
+                return;
+            }
             for &alt in alts.iter().rev() {
                 work.push((alt, cur_ty));
             }

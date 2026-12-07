@@ -9,7 +9,7 @@
 
 #![forbid(unsafe_code)]
 
-mod dce;
+pub(crate) mod dce;
 mod dce_live;
 mod dce_par;
 mod engine;
@@ -342,8 +342,11 @@ fn finalize_mix_output(
     interner: &Interner,
     cache: &MixResidualCache,
 ) -> Result<MixOutput, MixError> {
-    let compacted = dce::compact_dead_pure_nodes(std::mem::take(&mut run.module))
-        .map_err(StageError::InvalidZir)?;
+    let (iv_folded_mod, iv_folded) =
+        crate::interval_set_pe::fold_static_interval_sets(std::mem::take(&mut run.module))
+            .map_err(StageError::InvalidZir)?;
+    run.stats.folded_values = run.stats.folded_values.saturating_add(iv_folded);
+    let compacted = dce::compact_dead_pure_nodes(iv_folded_mod).map_err(StageError::InvalidZir)?;
     let (mut shaken, ts_stats) = crate::tree_shake::shake_mix_module(compacted, target_func)?;
     if let Some(orig_target) = target_func
         && let Some(new_target) = ts_stats.remapped_func(orig_target)

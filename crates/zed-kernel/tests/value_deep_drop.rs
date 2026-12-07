@@ -191,6 +191,7 @@ enum MirrorValue {
     Record(BTreeMap<SymId, MirrorValue>),
     KeyPath(Vec<MirrorValue>),
     Range(IntRange),
+    IntervalSet(Vec<(i64, i64)>),
     Family(BTreeMap<MirrorValue, MirrorValue>),
     Closure(MirrorClosure),
     Lazy(FamilyId),
@@ -233,6 +234,7 @@ fn to_mirror(v: &Value) -> MirrorValue {
         }
         Value::KeyPath(xs) => MirrorValue::KeyPath(xs.iter().map(to_mirror).collect()),
         Value::Range(r) => MirrorValue::Range(r.clone()),
+        Value::IntervalSet(ivs) => MirrorValue::IntervalSet(ivs.clone()),
         Value::Family(m) => MirrorValue::Family(
             m.iter()
                 .map(|(k, v)| (to_mirror(k), to_mirror(v)))

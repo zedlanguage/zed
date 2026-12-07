@@ -72,6 +72,19 @@ pub(crate) fn try_check_builtin_callee(
         return None;
     }
     let cspan = inputs.ast.expr_span(ce).unwrap_or(site.span);
+    if cname == "IntervalSet"
+        && let Some(Expr::MethodCall { method, .. }) = inputs.ast.expr(site.call_id)
+    {
+        return crate::interval_set::check_interval_set_static_method(
+            env,
+            inputs.interner,
+            site.call_id,
+            cspan,
+            *method,
+            args,
+            site.span,
+        );
+    }
     if crate::coll_ops::is_builtin_coll_ctor_name(cname) {
         return Some(crate::coll_ops::check_coll_ctor(
             env,

@@ -51,6 +51,8 @@ pub mod int_set;
 mod int_set_cong;
 mod int_set_cover;
 mod int_set_index;
+/// Canonical sorted disjoint `i64` interval sets (`design/04-01 §1.2`, `design/05-04 §5c`).
+pub mod interval_set;
 /// Contractive regular recursive `mu`-types, unfolding, validation, and polarity analyses.
 pub mod mu;
 mod mu_analysis;
@@ -103,6 +105,11 @@ pub use facet::{
     TypeChangeKind, language_defined_facts, prelude_facet_defs,
 };
 pub use float_domain::{FloatDomain, FloatKind, float_diff_is_empty, merge_float_domains};
+pub use interval_set::{
+    BITMASK64_MAX_SPAN, CanonicalIntervalSet, ClosedInterval, DENSE_PREFIX_MIN_GAP,
+    DENSE_PREFIX_MIN_INTERVALS, LINEAR_MAX_INTERVALS, RODATA_BITSET_MAX_SPAN,
+    extract_i64_interval_set, interval_set_to_type,
+};
 pub use mu::{
     RecursiveApp, RecursiveParamDef, has_negative_recursive_occurrence, is_fold_eligible,
     shift_mu_vars, substitute_mu_var, unfold_head, unfold_mu, validate_mu, validate_mu_group,

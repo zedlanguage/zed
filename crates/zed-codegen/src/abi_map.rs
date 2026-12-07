@@ -23,6 +23,10 @@ pub const INTERNAL_BYTES_TAG: u32 = u32::MAX - 2;
 /// atom payloads (`#tag(a, b)`) from single-tuple payloads (`#tag((a, b))`).
 pub const INTERNAL_MULTI_PAYLOAD_TAG: u32 = u32::MAX - 3;
 
+/// Reserved internal sentinel atom tag passed as item 0 of `zed_jit_pset_make_owned`
+/// to dispatch canonical `ObjTag::IntervalSet` allocation without adding C-ABI symbols.
+pub const INTERNAL_INTERVAL_SET_TAG: u32 = u32::MAX - 4;
+
 /// Bit flag ORed into C-ABI primitive opcodes when arithmetic must round in IEEE-754 `f32`.
 pub const F32_OP_FLAG: u32 = 1 << 8;
 

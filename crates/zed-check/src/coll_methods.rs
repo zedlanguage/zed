@@ -42,42 +42,48 @@ pub(crate) fn try_check_coll_method(
     let atoms_r = extract_atoms(&mut env.arena, recv_arg.ty);
     let raw_pure = without_atoms(&mut env.arena, recv_arg.ty);
     let pure_r = crate::remap::join_morphism_union(&mut env.arena, raw_pure).unwrap_or(raw_pure);
-    let node = env.arena.get(pure_r)?.clone();
-
-    let (mut atoms, core) = match node {
-        TypeNode::Array { elem, len } => {
-            check_array_method(env, interner, call_id, mname, elem, len, rest, span)?
+    let (mut atoms, core) = if pure_r == env.interval_set_ty {
+        crate::interval_set::check_interval_set_method(env, interner, call_id, mname, rest, span)?
+    } else {
+        let node = env.arena.get(pure_r)?.clone();
+        match node {
+            TypeNode::Array { elem, len } => {
+                check_array_method(env, interner, call_id, mname, elem, len, rest, span)?
+            }
+            TypeNode::Morphism {
+                guarantee,
+                permission,
+                val,
+                ..
+            } => check_map_method(
+                env,
+                interner,
+                call_id,
+                mname,
+                pure_r,
+                (guarantee, permission, val),
+                rest,
+                span,
+            )?,
+            TypeNode::Fn { params, ret } if mname == "patch" && params.len() == 1 => {
+                check_fn_patch(env, interner, call_id, params[0], ret, rest, span)
+            }
+            TypeNode::Set(elem) => {
+                check_set_method(env, interner, call_id, mname, elem, rest, span)?
+            }
+            TypeNode::Bytes => check_bytes_method(env, interner, call_id, mname, rest, span)?,
+            TypeNode::Range { elem, .. } => {
+                check_range_method(env, interner, call_id, mname, pure_r, elem, rest, span)?
+            }
+            TypeNode::Union(members) if matches!(mname, "len" | "count") => {
+                let _ = expect_arity(env, mname, 0, rest.len(), span);
+                let (cop, ty) =
+                    classify_homogeneous_coll_union(env, interner, &members, mname, span)?;
+                env.coll_ops.insert(call_id, cop);
+                (Vec::new(), ty)
+            }
+            _ => return None,
         }
-        TypeNode::Morphism {
-            guarantee,
-            permission,
-            val,
-            ..
-        } => check_map_method(
-            env,
-            interner,
-            call_id,
-            mname,
-            pure_r,
-            (guarantee, permission, val),
-            rest,
-            span,
-        )?,
-        TypeNode::Fn { params, ret } if mname == "patch" && params.len() == 1 => {
-            check_fn_patch(env, interner, call_id, params[0], ret, rest, span)
-        }
-        TypeNode::Set(elem) => check_set_method(env, interner, call_id, mname, elem, rest, span)?,
-        TypeNode::Bytes => check_bytes_method(env, interner, call_id, mname, rest, span)?,
-        TypeNode::Range { elem, .. } => {
-            check_range_method(env, interner, call_id, mname, pure_r, elem, rest, span)?
-        }
-        TypeNode::Union(members) if matches!(mname, "len" | "count") => {
-            let _ = expect_arity(env, mname, 0, rest.len(), span);
-            let (cop, ty) = classify_homogeneous_coll_union(env, interner, &members, mname, span)?;
-            env.coll_ops.insert(call_id, cop);
-            (Vec::new(), ty)
-        }
-        _ => return None,
     };
 
     env.resolved_builtin_spans.insert(span);

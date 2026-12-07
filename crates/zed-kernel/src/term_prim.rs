@@ -179,6 +179,12 @@ pub enum Prim {
     JoinDiff,
     /// N-way relational, interval overlap, or range-algebra join `(mode, a, b, ...)`.
     JoinNWay,
+    /// Canonical `IntervalSet` construction (`empty`, `fromRange`, `[items]`).
+    IntervalSetMake,
+    /// Canonical `IntervalSet` disjoint interval count `K` (`O(1)`).
+    IntervalSetCount,
+    /// Static canonical interval-set membership test `(ZEDIS_bytes, scrutinee)`.
+    TestIntervalSet,
 }
 
 /// Static graph input encoding mode for [`Prim::Classes`].
@@ -234,6 +240,9 @@ impl Prim {
                 | Self::RangeGet
                 | Self::RangeContains
                 | Self::RangeSlice
+                | Self::IntervalSetMake
+                | Self::IntervalSetCount
+                | Self::TestIntervalSet
         )
     }
 

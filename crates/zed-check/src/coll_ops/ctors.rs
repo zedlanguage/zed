@@ -31,6 +31,7 @@ pub(crate) fn check_coll_ctor(
         "Set" => check_set_ctor(env, interner, call_id, args),
         "Bytes" => check_bytes_ctor(env, interner, call_id, args),
         "Seq" => check_seq_ctor(env, call_id, args),
+        "IntervalSet" => crate::interval_set::check_interval_set_ctor(env, interner, call_id, args),
         _ => env.arena.never,
     }
 }

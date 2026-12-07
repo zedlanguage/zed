@@ -6,9 +6,12 @@
 
 use zed_rt::{ObjTag, RtContext, Word, builtin_atom};
 
-use crate::abi_map::AtomTable;
+use crate::abi_map::{AtomTable, INTERNAL_INTERVAL_SET_TAG};
+use crate::rt_arith::word_to_int;
 use crate::rt_coll::{or_rt_err, propagate_borrowed_atoms, rt_err_atom};
-use crate::rt_shims::{atoms_ref, ctx_mut, release_items, slice_from_raw, user_atom_id_of};
+use crate::rt_shims::{
+    atoms_ref, ctx_mut, release_items, slice_from_raw, user_atom_id_of, zed_jit_len,
+};
 
 /// Allocates a canonical `PMap` from interleaved owned `(k0, v0, ...)` words.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for owned-move PMap make")]
@@ -223,6 +226,17 @@ pub(crate) unsafe extern "C" fn zed_jit_pmap_contains(
         let ok = match hdr.tag {
             ObjTag::PMap => c.heap.pmap_contains(base, key).unwrap_or(false),
             ObjTag::PSet => c.heap.pset_contains(base, key).unwrap_or(false),
+            ObjTag::IntervalSet => {
+                if user_atom_id_of(c, key).is_some() {
+                    let _ = c.heap.inc_rc(key);
+                    return key;
+                }
+                let Some(n) = word_to_int(c, key) else {
+                    return Word::atom(tbl.type_mismatch);
+                };
+                n.to_i64()
+                    .is_some_and(|x| c.heap.interval_set_contains(base, x).unwrap_or(false))
+            }
             _ => return Word::atom(tbl.type_mismatch),
         };
         Word::bool(ok)
@@ -249,6 +263,13 @@ pub(crate) unsafe extern "C" fn zed_jit_pmap_extract_owned(
             let _ = c.heap.inc_rc(map);
             return map;
         }
+        if values == 2 {
+            if matches!(c.heap.header(map), Ok(h) if h.tag == ObjTag::IntervalSet) {
+                let k = c.heap.interval_set_count(map).unwrap_or(0);
+                return Word::int(i64::try_from(k).unwrap_or(i64::MAX));
+            }
+            return zed_jit_len(ctx, atoms, mt, mp);
+        }
         let items_res = if matches!(c.heap.header(map), Ok(h) if h.tag == ObjTag::PSet) {
             c.heap.pset_to_vec(map)
         } else {
@@ -268,6 +289,33 @@ pub(crate) unsafe extern "C" fn zed_jit_pmap_extract_owned(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "flattening sequence words to propagate nested IntervalSet failure atoms"
+)]
+unsafe fn propagate_interval_set_atoms(
+    c: &mut RtContext,
+    tbl: &AtomTable,
+    payload: &[Word],
+) -> Option<Word> {
+    // SAFETY: Caller guarantees every word in `payload` belongs to `c.heap`.
+    unsafe {
+        let mut flat = Vec::with_capacity(payload.len());
+        let mut work: Vec<Word> = payload.iter().rev().copied().collect();
+        while let Some(w) = work.pop() {
+            if matches!(
+                c.heap.header(w),
+                Ok(h) if matches!(h.tag, ObjTag::Array | ObjTag::PVecRoot | ObjTag::PamSeq)
+            ) {
+                work.extend(crate::rt_coll::seq_items_vec(c, w).into_iter().rev());
+            } else {
+                flat.push(w);
+            }
+        }
+        propagate_borrowed_atoms(c, tbl, &flat)
+    }
+}
+
 /// Allocates a canonical `PSet` from owned elements `items[0..len]`.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for owned-move PSet make")]
 pub(crate) unsafe extern "C" fn zed_jit_pset_make_owned(
@@ -283,6 +331,16 @@ pub(crate) unsafe extern "C" fn zed_jit_pset_make_owned(
         else {
             return Word::atom(builtin_atom::TYPE_MISMATCH);
         };
+        if items.first() == Some(&Word::atom(INTERNAL_INTERVAL_SET_TAG)) {
+            let payload = &items[1..];
+            let out = if let Some(merged) = propagate_interval_set_atoms(c, tbl, payload) {
+                merged
+            } else {
+                or_rt_err(tbl, c.heap.interval_set_from_words(payload))
+            };
+            release_items(c, payload);
+            return out;
+        }
         let out = or_rt_err(tbl, c.heap.alloc_pset(items));
         release_items(c, items);
         out
@@ -376,12 +434,48 @@ pub(crate) unsafe extern "C" fn zed_jit_pset_binary_owned(
         if let Some(merged) = propagate_borrowed_atoms(c, tbl, &[a, b]) {
             return merged;
         }
-        let res = match op {
-            0 => c.heap.pset_union(a, b),
-            1 => c.heap.pset_intersect(a, b),
-            2 => c.heap.pset_diff(a, b),
+        let is_interval = |w: Word| {
+            matches!(
+                c.heap.header(w),
+                Ok(h) if matches!(h.tag, ObjTag::IntervalSet | ObjTag::Range)
+            )
+        };
+        let res = match (is_interval(a) || is_interval(b), op) {
+            (true, 0) => c.heap.interval_set_union(a, b),
+            (true, 1) => c.heap.interval_set_intersect(a, b),
+            (true, 2) => c.heap.interval_set_diff(a, b),
+            (false, 0) => c.heap.pset_union(a, b),
+            (false, 1) => c.heap.pset_intersect(a, b),
+            (false, 2) => c.heap.pset_diff(a, b),
             _ => return Word::atom(tbl.type_mismatch),
         };
         or_rt_err(tbl, res)
     }
+}
+
+pub(crate) fn fmt_interval_set_canonical(ivs: &[zed_rt::RtInterval], out: &mut String) {
+    use std::fmt::Write as _;
+    out.push_str("interval_set:[");
+    for (i, iv) in ivs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{}..={}", iv.lo, iv.hi);
+    }
+    out.push(']');
+}
+
+pub(crate) fn fmt_byte_list_canonical<T: std::fmt::Display>(
+    items: impl Iterator<Item = T>,
+    out: &mut String,
+) {
+    use std::fmt::Write as _;
+    out.push_str("bytes:[");
+    for (i, b) in items.enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{b}");
+    }
+    out.push(']');
 }

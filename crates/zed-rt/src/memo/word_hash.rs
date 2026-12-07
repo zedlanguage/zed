@@ -3,8 +3,8 @@
 
 use crate::heap::{ObjTag, RtError, RtHeap};
 use crate::memo::hasher::{
-    FactDomain, FactHasher, KIND_END, KIND_VARIANT, VAL_ATOM, VAL_BYTES, VAL_MAP, VAL_RANGE,
-    VAL_RECORD, VAL_SEQ, VAL_STR, VAL_TUPLE, hash_canonical_int, hash_scalar_word,
+    FactDomain, FactHasher, KIND_END, KIND_VARIANT, VAL_ATOM, VAL_BYTES, VAL_INTERVAL_SET, VAL_MAP,
+    VAL_RANGE, VAL_RECORD, VAL_SEQ, VAL_STR, VAL_TUPLE, hash_canonical_int, hash_scalar_word,
 };
 use crate::memo::{FactAddr, MemoError};
 use crate::range::range_extensional_key;
@@ -270,6 +270,18 @@ pub(super) fn try_hash_leaf_heap_word(
                     h.write_u8(len_kind);
                     h.write_u128(len_val);
                 }
+            }
+            h.write_raw(&[KIND_END]);
+            Ok(Some(h.finish()))
+        }
+        ObjTag::IntervalSet => {
+            let ivs = heap.interval_set_slice(word)?;
+            let mut h = FactHasher::new(FactDomain::Value);
+            h.write_raw(&[KIND_VARIANT, VAL_INTERVAL_SET]);
+            h.write_len(ivs.len());
+            for iv in ivs {
+                h.write_i64(iv.lo);
+                h.write_i64(iv.hi);
             }
             h.write_raw(&[KIND_END]);
             Ok(Some(h.finish()))

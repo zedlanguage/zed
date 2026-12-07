@@ -3,8 +3,7 @@
 use zed_intern::SymId;
 use zed_resolve::Resolution;
 use zed_span::Span;
-use zed_syntax::ast::{BinOp, CallArg, Expr, ExprId, RangeKind, Stmt, StmtId, Type as AstType};
-use zed_types::TypeNode;
+use zed_syntax::ast::{BinOp, CallArg, Expr, ExprId, RangeKind, Stmt, StmtId};
 use zed_zir::{ConstVal, EdgeFact, PrimOp, ValueId, ZirType};
 
 use crate::elab::ElabError;
@@ -274,28 +273,16 @@ fn enter_is_expr(
     span: Span,
     work: &mut Vec<LowerStep>,
 ) -> Result<(), ElabError> {
-    let atom_tag = match ctx.ast.ty(ty) {
-        Some(AstType::Atom(sym)) => Some(*sym),
-        _ => None,
-    };
-    let const_bool = match ctx
-        .typed
-        .expr_type(eid)
-        .and_then(|t| ctx.typed.arena.get(t))
-    {
-        Some(TypeNode::BoolLit(b)) => Some(*b),
-        _ => None,
-    };
-    if atom_tag.is_none() && const_bool.is_none() {
+    let Some(kind) = crate::interval_set::classify_is_expr(ctx.typed, ctx.ast, eid, negated, ty)
+    else {
         return Err(ElabError::UnsupportedExpr {
             kind: "dynamic non-atom `is` type test",
             span,
         });
-    }
+    };
     work.push(LowerStep::FinishIs {
         negated,
-        atom_tag,
-        const_bool,
+        kind,
         fact,
         span,
     });
@@ -406,28 +393,32 @@ fn enter_infix_call(
 pub(crate) fn finish_is(
     ctx: &mut ZirLowerer<'_>,
     negated: bool,
-    atom_tag: Option<SymId>,
-    const_bool: Option<bool>,
+    kind: crate::interval_set::IsTestKind,
     fact: EdgeFact,
     span: Span,
     vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
     let target = pop_val(vals);
-    let out = if let Some(tag) = atom_tag {
-        let mut tested = ctx.emit_prim(
-            ctx.cur_region,
-            PrimOp::AtomIs(tag),
-            &[target],
-            EdgeFact::typed(ZirType::Bool),
-            span,
-        );
-        if negated {
-            tested = ctx.emit_prim(ctx.cur_region, PrimOp::Not, &[tested], fact, span);
+    let out = match kind {
+        crate::interval_set::IsTestKind::Atom(tag) => {
+            let mut tested = ctx.emit_prim(
+                ctx.cur_region,
+                PrimOp::AtomIs(tag),
+                &[target],
+                EdgeFact::typed(ZirType::Bool),
+                span,
+            );
+            if negated {
+                tested = ctx.emit_prim(ctx.cur_region, PrimOp::Not, &[tested], fact, span);
+            }
+            tested
         }
-        tested
-    } else {
-        let b = const_bool.unwrap_or(!negated);
-        ctx.emit_const(ctx.cur_region, ConstVal::Bool(b), fact, span)
+        crate::interval_set::IsTestKind::Const(b) => {
+            ctx.emit_const(ctx.cur_region, ConstVal::Bool(b), fact, span)
+        }
+        crate::interval_set::IsTestKind::IntervalSet(spec) => {
+            crate::interval_set::emit_zir_test_interval_set(ctx, &spec, target, span)
+        }
     };
     vals.push(out);
     Ok(())

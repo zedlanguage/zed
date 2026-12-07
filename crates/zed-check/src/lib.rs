@@ -54,6 +54,7 @@ pub mod infer_lit;
 mod infer_local_decl;
 mod infer_step;
 pub mod interp;
+pub mod interval_set;
 pub mod introspect;
 pub mod join;
 pub mod layout;

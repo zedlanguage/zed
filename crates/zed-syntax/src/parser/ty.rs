@@ -3,7 +3,7 @@
 
 use zed_intern::SymId;
 
-use crate::ast::{ArrowParam, RangeKind, Type, TypeArg, TypeField, TypeId};
+use crate::ast::{ArrowParam, Type, TypeArg, TypeField, TypeId};
 use crate::parser::Parser;
 use crate::token::{Keyword, TokenKind};
 
@@ -224,43 +224,7 @@ impl Parser<'_> {
         let start = self.current().span;
         let mut base = self.parse_type_primary();
         while self.eat(TokenKind::LBracket).is_some() {
-            let low = if self.eat(TokenKind::Underscore).is_some() {
-                None
-            } else {
-                Some(self.parse_additive_expr())
-            };
-            let kind = if self.eat(TokenKind::DotDotLt).is_some() {
-                RangeKind::Below
-            } else if self.eat(TokenKind::DotDotEq).is_some() {
-                RangeKind::Through
-            } else if self.eat(TokenKind::DotDot).is_some() {
-                RangeKind::Open
-            } else {
-                let found = self.current();
-                self.error_unexpected("range operator (`..=`, `..<`, or `..`)", found);
-                RangeKind::Open
-            };
-            let high = match kind {
-                RangeKind::Open => None,
-                RangeKind::Below | RangeKind::Through => {
-                    if self.eat(TokenKind::Underscore).is_some() {
-                        None
-                    } else {
-                        Some(self.parse_additive_expr())
-                    }
-                }
-            };
-            self.expect(TokenKind::RBracket);
-            let span = start.merge(self.prev_span());
-            base = self.arena.alloc_type(
-                Type::Range {
-                    base,
-                    low,
-                    kind,
-                    high,
-                },
-                span,
-            );
+            base = self.parse_bracket_range_refinement(start, base);
         }
         self.parse_matching_grammar_suffix(base);
         base

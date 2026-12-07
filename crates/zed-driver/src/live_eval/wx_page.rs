@@ -214,6 +214,7 @@ pub(crate) fn value_matches_zir_type(root_val: &Value, root_ty: &ZirType) -> boo
                 | (Value::Str(_), ZirType::Str)
                 | (Value::Bytes(_), ZirType::Bytes)
                 | (Value::Range(_), ZirType::Range(_))
+                | (Value::IntervalSet(_), ZirType::Record(_))
                 | (Value::Family(_), ZirType::Map(_, _) | ZirType::Set(_))
                 | (Value::Closure(_), ZirType::Function { .. }) => {}
                 (Value::Tuple(xs), ZirType::Array(elem)) => {

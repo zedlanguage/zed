@@ -43,6 +43,11 @@ impl EvalSession<'_, '_> {
             Prim::RangeGet => eval_range_get(args, self.atoms)?,
             Prim::RangeContains => eval_range_contains(args, self.atoms)?,
             Prim::RangeSlice => eval_range_slice(args, self.atoms)?,
+            Prim::IntervalSetMake => {
+                crate::interval_set::eval_interval_set_make(&self.families, args, self.atoms)?
+            }
+            Prim::IntervalSetCount => crate::interval_set::eval_interval_set_count(args)?,
+            Prim::TestIntervalSet => crate::interval_set::eval_test_interval_set(args)?,
             Prim::MapMake => self.eval_coll_make(true, prim, args)?,
             Prim::SetMake => self.eval_coll_make(false, prim, args)?,
             Prim::MapInverse | Prim::MapImage | Prim::Classes(_) | Prim::ArrayToFamily => {
@@ -212,6 +217,12 @@ impl EvalSession<'_, '_> {
 
     fn eval_set_binary(&mut self, prim: Prim, args: Vec<Value>) -> Result<Value, EvalBreak> {
         let [lhs, rhs] = take_n::<2>(args, prim)?;
+        if matches!(lhs, Value::IntervalSet(_) | Value::Range(_))
+            || matches!(rhs, Value::IntervalSet(_) | Value::Range(_))
+        {
+            return crate::interval_set::eval_interval_set_binary(prim, lhs, rhs, self.atoms)
+                .map_err(EvalBreak::Err);
+        }
         if lhs.is_atom() || rhs.is_atom() {
             return propagate_args(
                 prim,

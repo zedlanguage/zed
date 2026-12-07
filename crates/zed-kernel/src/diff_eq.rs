@@ -228,6 +228,7 @@ fn step_other_diff_eq(mut a: Value, mut b: Value, stack: &mut Vec<(Value, Value)
         (Value::F64(x), Value::F64(y)) => x.get().to_bits() == y.get().to_bits(),
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Range(x), Value::Range(y)) => x == y,
+        (Value::IntervalSet(x), Value::IntervalSet(y)) => x == y,
         (Value::Closure(x), Value::Closure(y)) => x == y,
         (
             Value::Atom {

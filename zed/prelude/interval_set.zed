@@ -1,0 +1,51 @@
+// Canonical disjoint integer interval sets (`design/04-01 §1.2`, `design/05-04 §5c`).
+//
+// `IntervalSet` is a first-class immutable value representing a canonical sorted,
+// disjoint, non-adjacent union of closed `int` intervals. Constant `IntervalSet`
+// expressions are normalized and folded at partial-evaluation time into static
+// `TestIntervalSet` checks (64-bit bitmasks, `.rodata` compact bitsets, dense-prefix
+// splits, or balanced `O(log K)` binary search) with zero runtime allocation;
+// dynamic sets support `O(K log K)` construction, `O(K_1 + K_2)` merge-pass set
+// algebra (`.union`, `.intersect`, `.diff`), and `K <= 4` linear / `K > 4`
+// `O(log K)` binary-search membership (`in`, `not in`, `.contains`).
+
+/// Returns the empty canonical `IntervalSet`.
+interval_set_empty() -> IntervalSet = IntervalSet.empty();
+
+/// Returns a canonical `IntervalSet` containing only the single integer `x`.
+interval_set_singleton(x: int) -> IntervalSet = IntervalSet.fromRange(x, x);
+
+/// Returns a canonical `IntervalSet` containing the closed integer range `lo..=hi`.
+/// Produces the empty set when `lo > hi`.
+interval_set_from_range(lo: int, hi: int) -> IntervalSet = IntervalSet.fromRange(lo, hi);
+
+/// Returns the canonical union `a ∪ b` in `O(K_1 + K_2)` merge-pass time.
+interval_set_union(a: IntervalSet, b: IntervalSet) -> IntervalSet = a.union(b);
+
+/// Returns the canonical intersection `a ∩ b` in `O(K_1 + K_2)` merge-pass time.
+interval_set_intersect(a: IntervalSet, b: IntervalSet) -> IntervalSet = a.intersect(b);
+
+/// Returns the canonical set difference `a \ b` in `O(K_1 + K_2)` merge-pass time.
+interval_set_diff(a: IntervalSet, b: IntervalSet) -> IntervalSet = a.diff(b);
+
+/// Returns the canonical symmetric difference `(a \ b) ∪ (b \ a)`.
+interval_set_sym_diff(a: IntervalSet, b: IntervalSet) -> IntervalSet =
+    a.diff(b).union(b.diff(a));
+
+/// Returns `true` when `x` belongs to `s`.
+interval_set_contains(s: IntervalSet, x: int) -> bool = s.contains(x);
+
+/// Returns `true` when every integer in `a` also belongs to `b`.
+interval_set_is_subset(a: IntervalSet, b: IntervalSet) -> bool = a.diff(b).is_empty();
+
+/// Returns `true` when `a` and `b` share no integer elements.
+interval_set_is_disjoint(a: IntervalSet, b: IntervalSet) -> bool = a.intersect(b).is_empty();
+
+/// Returns the total integer cardinality across all disjoint intervals in `s`.
+interval_set_len(s: IntervalSet) -> int = s.len();
+
+/// Returns the number of canonical disjoint intervals `K` in `s` (`O(1)`).
+interval_set_count(s: IntervalSet) -> int = s.interval_count();
+
+/// Returns `true` when `s` contains zero intervals (`O(1)`).
+interval_set_is_empty(s: IntervalSet) -> bool = s.is_empty();
