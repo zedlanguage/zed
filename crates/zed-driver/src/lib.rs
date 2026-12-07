@@ -34,6 +34,7 @@ pub mod diag_bridge;
 pub mod dirty_cone;
 pub mod format_tree;
 pub mod interleave_rt;
+pub mod live_eval;
 pub mod oracle;
 pub mod oracle_opt;
 mod oracle_port;
@@ -126,6 +127,14 @@ pub use format_tree::{
 pub use interleave_rt::{
     DOM_DRIVER_PARALLEL_WS_V1, HeartbeatConeRunner, InterleavedDirtyBridge, ParallelCompiledUnit,
     ParallelWorkspaceReport, compile_units_interleaved_parallel,
+};
+pub use live_eval::{
+    EpochPin, EvalCap, ExecutionTier, FnSlotId, LiveCodeTable, LiveEvalError, LiveFnHandle,
+    LivePatchCap, LiveSlotSnapshot, LiveTableConfig, LiveTableStats, ReactivityProfile,
+    VerifiedZirArtifact, WxCodePage, WxPageId, compile_source_to_native,
+    compile_source_to_native_named, compile_source_to_zir, compile_source_to_zir_named,
+    compile_zir_to_native, interpret_source, interpret_source_named, interpret_zir,
+    run_native_handle, run_native_handle_i64_zero_alloc, verify_external_zir, verify_zir_binary,
 };
 pub use oracle::{
     MAX_STANDALONE_AOT_BYTES, OracleConfig, OracleReport, PortReplayReport, R3OptOracleConfig,
