@@ -13,6 +13,8 @@ deterministic parallel reductions, set-theoretic failure-as-data typing,
 partial-evaluation staging, and reactive incrementality over a 7-generator core
 (`fam`, `reindex`, `discard`, `fold`, `fix`, `gen`, `port`).
 
+Style guide: **the name of the language is Zed, not Zedlang.** "Zedlang" is used only where absolutely necessary, to claim a name (like the [@ZedLang](https://twitter.com/ZedLang) Twitter account or the [zedlang.org](https://zedlang.org) domain, or to differentiate this Zed from other Zeds (such as the Zed IDE -- yes, I'm aware).
+
 # The purpose of Zed:
 
 Zed provides a compiler, standard library, and a tiny task-scheduling runtime environment that allows you to easly import, export, query, analyze, and transform structured and semi-structured data, across local files, network file systems, and cloud object stores.
