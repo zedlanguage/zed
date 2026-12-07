@@ -31,6 +31,7 @@ pub mod cancel_group;
 pub mod cancel_group_abi;
 mod cancel_group_clone;
 mod cancel_group_par;
+pub mod codec_archive;
 pub mod codec_bin;
 pub mod codec_text;
 pub mod dag_exec;
@@ -167,6 +168,15 @@ mod zset_trace;
 pub use cancel_group::{
     CancelGroup, CancelToken, ParBoolLaneResult, ParBoolOutcome, RtParBoolOp, TaskPriority,
     eval_par_bool_parallel, eval_par_bool_serial, eval_par_bool_with_group,
+};
+pub use codec_archive::{
+    ArchiveEntry, ArchiveError, ArchiveIndex, ArchiveKind, ArchiveLimits, Bzip2Codec,
+    CompressionCodec, CompressionKind, EntryKind, GzipCodec, IdentityCodec, InnerCodec, RarMethod,
+    TarArchiveCodec, ThenCodec, Utf8TextCodec, XzCodec, ZipMethod, bzip2_decode, bzip2_encode,
+    crc32_bzip2, crc32_ieee, crc64_xz, deflate_raw, detect_archive, detect_compression,
+    extract_archive, fetch_archive_entry, gzip_decode, gzip_encode, inflate_raw, list_archive,
+    normalize_archive_path, rar_decode, rar5_encode, sha256, tar_decode_auto, tar_decode_raw,
+    tar_encode, unwrap_compressed, xz_decode, xz_encode, zip_decode, zip_encode,
 };
 pub use codec_bin::{
     Base64Decoder, BinCodecError, BinCursor, CANON_F32_NAN_BITS, DelimitedDecoder, Endian,
