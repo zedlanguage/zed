@@ -1,0 +1,375 @@
+// Self-hosted pure-Zed Inverse-Futamura Front-End Compiler & Iterative Kernel
+// ZIR Interpreter (`zed/bootstrap_full/compiler/live_eval/interp.zed`).
+//
+// Complements `live_eval.zed` with:
+// - Real De Bruijn alpha-invariant front-end compiler (`le_compile_source_to_zir`)
+//   tokenizing and parsing arithmetic (`+`, `-`, `*`, `div`, `mod`, unary `-`),
+//   comparisons (`==`, `<`), conditional `if c then t else f` with lazy branch
+//   trap semantics, `#secret` / `@cryptosafe` markers, and `x`/`y` parameters.
+// - Iterative kernel-semantic ZIR evaluator (`le_interpret_zir`) implementing
+//   exact Euclidean `div` and positive-modulus `mod` plus per-node lazy trap
+//   propagation matching `zed-kernel` bit-for-bit.
+// - All 4 unified execution modes: `le_interpret_source` (M1),
+//   `le_compile_source_to_zir` (M2), `le_interpret_zir` (M3), and
+//   `le_compile_zir_to_native` + `le_run_native_handle` (M4).
+
+// --- 1. Token Constants & Lexer ---
+
+le_tok_eof() -> int = 0;
+le_tok_int() -> int = 1;
+le_tok_param() -> int = 2;
+le_tok_plus() -> int = 3;
+le_tok_minus() -> int = 4;
+le_tok_star() -> int = 5;
+le_tok_div() -> int = 6;
+le_tok_mod() -> int = 7;
+le_tok_eq() -> int = 8;
+le_tok_lt() -> int = 9;
+le_tok_lparen() -> int = 10;
+le_tok_rparen() -> int = 11;
+le_tok_if() -> int = 12;
+le_tok_then() -> int = 13;
+le_tok_else() -> int = 14;
+
+struct LeTokStream {
+    kinds: [int],
+    vals: [int],
+    reads_secret: bool,
+    cryptosafe: bool,
+    err: int,
+}
+
+struct LeBuild {
+    ops: [int],
+    arg_a: [int],
+    arg_b: [int],
+    arg_c: [int],
+    ranks: [int],
+    rfrom: [int],
+    rto: [int],
+    pos: int,
+    node: int,
+    ty: int,
+    err: int,
+}
+
+local le_is_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
+local le_is_dig(b: int) -> bool = b >= 48 && b <= 57;
+local le_is_alpha(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+
+local le_match_word(src: [int], s: int, e: int, w: [int]) -> bool =
+    if e - s != w.len { false }
+    else {
+        loop {
+            initial i = 0; initial ok = true;
+            while ok && i < w.len;
+            ok' = le_get_int(src, s + i, -1) == le_get_int(w, i, -2);
+            i' = i + 1;
+        }.ok
+    };
+
+local le_scan_int(src: [int], start: int) -> (int, int, int) = {
+    local lp = loop {
+        initial p = start; initial acc = 0; initial digits = 0;
+        while p < src.len && le_is_dig(le_get_int(src, p, 0)) && digits <= 18;
+        acc' = acc * 10 + (le_get_int(src, p, 48) - 48);
+        digits' = digits + 1;
+        p' = p + 1;
+    };
+    if lp.digits > 18 { (lp.p, 0, le_err_parse_failed()) } else { (lp.p, lp.acc, le_ok()) }
+};
+
+local le_scan_ident(src: [int], start: int) -> int = loop {
+    initial p = start;
+    while p < src.len && (le_is_alpha(le_get_int(src, p, 0)) || le_is_dig(le_get_int(src, p, 0)));
+    p' = p + 1;
+}.p;
+
+local le_lex_source(src: [int]) -> LeTokStream = {
+    local lp = loop {
+        initial p = 0; initial err = le_ok();
+        initial ks = le_empty_ints(); initial vs = le_empty_ints();
+        initial sec = false; initial cs = false;
+        while err == le_ok() && p < src.len;
+        local b = le_get_int(src, p, -1);
+        local step = if le_is_ws(b) {
+            (p + 1, -1, 0, false, false, le_ok())
+        } else if b == 47 && le_get_int(src, p + 1, -1) == 47 {
+            local eol = loop {
+                initial q = p + 2;
+                while q < src.len && le_get_int(src, q, 10) != 10;
+                q' = q + 1;
+            }.q;
+            (eol, -1, 0, false, false, le_ok())
+        } else if le_is_dig(b) {
+            local n = le_scan_int(src, p);
+            (n[0], le_tok_int(), n[1], false, false, n[2])
+        } else if b == 43 { (p + 1, le_tok_plus(), 0, false, false, le_ok())
+        } else if b == 45 { (p + 1, le_tok_minus(), 0, false, false, le_ok())
+        } else if b == 42 { (p + 1, le_tok_star(), 0, false, false, le_ok())
+        } else if b == 40 { (p + 1, le_tok_lparen(), 0, false, false, le_ok())
+        } else if b == 41 { (p + 1, le_tok_rparen(), 0, false, false, le_ok())
+        } else if b == 60 { (p + 1, le_tok_lt(), 0, false, false, le_ok())
+        } else if b == 61 && le_get_int(src, p + 1, -1) == 61 {
+            (p + 2, le_tok_eq(), 0, false, false, le_ok())
+        } else if b == 64 {
+            local e = le_scan_ident(src, p + 1);
+            local is_cs = le_match_word(src, p + 1, e, [99, 114, 121, 112, 116, 111, 115, 97, 102, 101]);
+            (e, -1, 0, false, is_cs, if is_cs { le_ok() } else { le_err_parse_failed() })
+        } else if le_is_alpha(b) {
+            local e = le_scan_ident(src, p);
+            if le_match_word(src, p, e, [105, 102]) { (e, le_tok_if(), 0, false, false, le_ok()) }
+            else if le_match_word(src, p, e, [116, 104, 101, 110]) { (e, le_tok_then(), 0, false, false, le_ok()) }
+            else if le_match_word(src, p, e, [101, 108, 115, 101]) { (e, le_tok_else(), 0, false, false, le_ok()) }
+            else if le_match_word(src, p, e, [100, 105, 118]) { (e, le_tok_div(), 0, false, false, le_ok()) }
+            else if le_match_word(src, p, e, [109, 111, 100]) { (e, le_tok_mod(), 0, false, false, le_ok()) }
+            else if le_match_word(src, p, e, [115, 101, 99, 114, 101, 116]) { (e, le_tok_param(), 0, true, false, le_ok()) }
+            else if le_match_word(src, p, e, [120]) || le_match_word(src, p, e, [97]) { (e, le_tok_param(), 0, false, false, le_ok()) }
+            else if le_match_word(src, p, e, [121]) || le_match_word(src, p, e, [98]) { (e, le_tok_param(), 1, false, false, le_ok()) }
+            else { (e, -1, 0, false, false, le_err_parse_failed()) }
+        } else { (p + 1, -1, 0, false, false, le_err_parse_failed()) };
+        p' = step[0];
+        ks' = if step[1] >= 0 { ks.push(step[1]) } else { ks };
+        vs' = if step[1] >= 0 { vs.push(step[2]) } else { vs };
+        sec' = sec || step[3];
+        cs' = cs || step[4];
+        err' = step[5];
+    };
+    LeTokStream(kinds: lp.ks, vals: lp.vs, reads_secret: lp.sec, cryptosafe: lp.cs, err: lp.err)
+};
+
+// --- 2. Recursive-Descent Alpha-Invariant SSA Lowerer (Bounded Depth <= 64) ---
+
+local le_emit(b: LeBuild, op: int, a: int, b_arg: int, c_arg: int, ty: int, d1: int, d2: int, d3: int) -> LeBuild = {
+    local nid = b.ops.len;
+    local r1 = if d1 >= 0 { le_get_int(b.ranks, d1, 0) + 1 } else { 0 };
+    local r2 = if d2 >= 0 { le_get_int(b.ranks, d2, 0) + 1 } else { 0 };
+    local r3 = if d3 >= 0 { le_get_int(b.ranks, d3, 0) + 1 } else { 0 };
+    local rm1 = if r1 > r2 { r1 } else { r2 };
+    local rk = if rm1 > r3 { rm1 } else { r3 };
+    local rf1 = if d1 >= 0 { b.rfrom.push(d1) } else { b.rfrom };
+    local rt1 = if d1 >= 0 { b.rto.push(nid) } else { b.rto };
+    local rf2 = if d2 >= 0 { rf1.push(d2) } else { rf1 };
+    local rt2 = if d2 >= 0 { rt1.push(nid) } else { rt1 };
+    local rf3 = if d3 >= 0 { rf2.push(d3) } else { rf2 };
+    local rt3 = if d3 >= 0 { rt2.push(nid) } else { rt2 };
+    b with {
+        ops = b.ops.push(op), arg_a = b.arg_a.push(a), arg_b = b.arg_b.push(b_arg),
+        arg_c = b.arg_c.push(c_arg), ranks = b.ranks.push(rk),
+        rfrom = rf3, rto = rt3, node = nid, ty = ty,
+    }
+};
+
+local le_parse_atom(ts: LeTokStream, b: LeBuild, depth: int) -> LeBuild =
+    if b.err != le_ok() || depth > 64 {
+        b with { err = if b.err != le_ok() { b.err } else { le_err_parse_failed() } }
+    } else {
+        local tk = le_get_int(ts.kinds, b.pos, le_tok_eof());
+        if tk == le_tok_int() {
+            local v = le_get_int(ts.vals, b.pos, 0);
+            le_emit(b with { pos = b.pos + 1 }, le_op_const_int(), v, 0, 0, le_ty_int(), -1, -1, -1)
+        } else if tk == le_tok_param() {
+            local pi = le_get_int(ts.vals, b.pos, 0);
+            le_emit(b with { pos = b.pos + 1 }, le_op_param(), pi, 0, 0, le_ty_int(), -1, -1, -1)
+        } else if tk == le_tok_minus() {
+            local sub = le_parse_atom(ts, b with { pos = b.pos + 1 }, depth + 1);
+            if sub.err != le_ok() || sub.ty != le_ty_int() {
+                sub with { err = if sub.err != le_ok() { sub.err } else { le_err_type_mismatch() } }
+            } else { le_emit(sub, le_op_neg(), sub.node, 0, 0, le_ty_int(), sub.node, -1, -1) }
+        } else if tk == le_tok_lparen() {
+            local inner = le_parse_cmp(ts, b with { pos = b.pos + 1 }, depth + 1);
+            if inner.err != le_ok() { inner }
+            else if le_get_int(ts.kinds, inner.pos, le_tok_eof()) != le_tok_rparen() {
+                inner with { err = le_err_parse_failed() }
+            } else { inner with { pos = inner.pos + 1 } }
+        } else if tk == le_tok_if() {
+            local c = le_parse_cmp(ts, b with { pos = b.pos + 1 }, depth + 1);
+            if c.err != le_ok() || c.ty != le_ty_bool()
+                || le_get_int(ts.kinds, c.pos, le_tok_eof()) != le_tok_then()
+            {
+                c with { err = if c.err != le_ok() { c.err } else { le_err_type_mismatch() } }
+            } else {
+                local t = le_parse_cmp(ts, c with { pos = c.pos + 1 }, depth + 1);
+                if t.err != le_ok() || le_get_int(ts.kinds, t.pos, le_tok_eof()) != le_tok_else() {
+                    t with { err = if t.err != le_ok() { t.err } else { le_err_parse_failed() } }
+                } else {
+                    local f = le_parse_cmp(ts, t with { pos = t.pos + 1 }, depth + 1);
+                    if f.err != le_ok() || t.ty != f.ty {
+                        f with { err = if f.err != le_ok() { f.err } else { le_err_type_mismatch() } }
+                    } else {
+                        le_emit(f, le_op_select(), c.node, t.node, f.node, t.ty, c.node, t.node, f.node)
+                    }
+                }
+            }
+        } else { b with { err = le_err_parse_failed() } }
+    };
+
+local le_parse_mul(ts: LeTokStream, b0: LeBuild, depth: int) -> LeBuild = {
+    local lhs = le_parse_atom(ts, b0, depth + 1);
+    loop {
+        initial cur = lhs;
+        while cur.err == le_ok() && (
+            le_get_int(ts.kinds, cur.pos, le_tok_eof()) == le_tok_star()
+            || le_get_int(ts.kinds, cur.pos, le_tok_eof()) == le_tok_div()
+            || le_get_int(ts.kinds, cur.pos, le_tok_eof()) == le_tok_mod()
+        );
+        local tk = le_get_int(ts.kinds, cur.pos, le_tok_eof());
+        local op = if tk == le_tok_star() { le_op_mul() }
+            else if tk == le_tok_div() { le_op_div() } else { le_op_mod() };
+        local rhs = le_parse_atom(ts, cur with { pos = cur.pos + 1 }, depth + 1);
+        cur' = if rhs.err != le_ok() || cur.ty != le_ty_int() || rhs.ty != le_ty_int() {
+            rhs with { err = if rhs.err != le_ok() { rhs.err } else { le_err_type_mismatch() } }
+        } else { le_emit(rhs, op, cur.node, rhs.node, 0, le_ty_int(), cur.node, rhs.node, -1) };
+    }.cur
+};
+
+local le_parse_add(ts: LeTokStream, b0: LeBuild, depth: int) -> LeBuild = {
+    local lhs = le_parse_mul(ts, b0, depth + 1);
+    loop {
+        initial cur = lhs;
+        while cur.err == le_ok() && (
+            le_get_int(ts.kinds, cur.pos, le_tok_eof()) == le_tok_plus()
+            || le_get_int(ts.kinds, cur.pos, le_tok_eof()) == le_tok_minus()
+        );
+        local tk = le_get_int(ts.kinds, cur.pos, le_tok_eof());
+        local op = if tk == le_tok_plus() { le_op_add() } else { le_op_sub() };
+        local rhs = le_parse_mul(ts, cur with { pos = cur.pos + 1 }, depth + 1);
+        cur' = if rhs.err != le_ok() || cur.ty != le_ty_int() || rhs.ty != le_ty_int() {
+            rhs with { err = if rhs.err != le_ok() { rhs.err } else { le_err_type_mismatch() } }
+        } else { le_emit(rhs, op, cur.node, rhs.node, 0, le_ty_int(), cur.node, rhs.node, -1) };
+    }.cur
+};
+
+local le_parse_cmp(ts: LeTokStream, b0: LeBuild, depth: int) -> LeBuild = {
+    local lhs = le_parse_add(ts, b0, depth + 1);
+    local tk = le_get_int(ts.kinds, lhs.pos, le_tok_eof());
+    if lhs.err != le_ok() || (tk != le_tok_eq() && tk != le_tok_lt()) { lhs }
+    else {
+        local op = if tk == le_tok_eq() { le_op_eq() } else { le_op_lt() };
+        local rhs = le_parse_add(ts, lhs with { pos = lhs.pos + 1 }, depth + 1);
+        if rhs.err != le_ok() || lhs.ty != le_ty_int() || rhs.ty != le_ty_int() {
+            rhs with { err = if rhs.err != le_ok() { rhs.err } else { le_err_type_mismatch() } }
+        } else { le_emit(rhs, op, lhs.node, rhs.node, 0, le_ty_bool(), lhs.node, rhs.node, -1) }
+    }
+};
+
+// --- 3. Mode M2: Compile Source -> Verified ZIR ---
+
+le_compile_source_to_zir(cap: LeEvalCap, src: [int], param_count: int, required_caps: int, taint_level: int) -> LeZirModule = {
+    local ts = le_lex_source(src);
+    if ts.err != le_ok() || ts.kinds.len == 0 {
+        le_empty_zir(if ts.err != le_ok() { ts.err } else { le_err_parse_failed() })
+    } else {
+        local b0 = LeBuild(
+            ops: le_empty_ints(), arg_a: le_empty_ints(), arg_b: le_empty_ints(), arg_c: le_empty_ints(),
+            ranks: le_empty_ints(), rfrom: le_empty_ints(), rto: le_empty_ints(),
+            pos: 0, node: -1, ty: 0, err: le_ok(),
+        );
+        local b1 = le_parse_cmp(ts, b0, 0);
+        if b1.err != le_ok() || b1.pos != ts.kinds.len {
+            le_empty_zir(if b1.err != le_ok() { b1.err } else { le_err_parse_failed() })
+        } else {
+            local b2 = le_emit(b1, le_op_ret(), b1.node, 0, 0, b1.ty, b1.node, -1, -1);
+            local ahash = le_hash_tape(b2.ops, b2.arg_a, b2.arg_b, b2.arg_c, param_count, b2.ty);
+            local shash = le_compute_sig_hash(param_count, b2.ty, required_caps, ts.cryptosafe);
+            local m = LeZirModule(
+                ops: b2.ops, arg_a: b2.arg_a, arg_b: b2.arg_b, arg_c: b2.arg_c,
+                param_count: param_count, ret_ty: b2.ty, sig_hash: shash, alpha_hash: ahash,
+                required_caps: required_caps, taint_level: taint_level,
+                reads_secret: ts.reads_secret, cryptosafe: ts.cryptosafe,
+                rc_allocs: 1, rc_live_out: 1,
+                node_ranks: b2.ranks, rank_from: b2.rfrom, rank_to: b2.rto,
+                parse_err: le_ok(),
+            );
+            local v_err = le_verify_zir(cap, m);
+            if v_err != le_ok() { le_empty_zir(v_err) } else { m }
+        }
+    }
+};
+
+// --- 4. Mode M3: Iterative Kernel-Semantic ZIR Interpreter (Lazy Trap Propagation) ---
+
+local le_i64_min() -> int = -9223372036854775807 - 1;
+
+local le_euclid_div(a: int, b: int) -> (int, int) =
+    if b == 0 { (0, le_err_div_by_zero()) }
+    else if a == le_i64_min() && b == -1 { (0, le_err_overflow()) }
+    else { (a div b, le_ok()) };
+
+local le_pos_mod(a: int, b: int) -> (int, int) =
+    if b <= 0 { (0, le_err_div_by_zero()) }
+    else { (a mod b, le_ok()) };
+
+le_interpret_zir(cap: LeEvalCap, m: LeZirModule, arg0: int, arg1: int) -> LeEvalResult = {
+    local v_err = le_verify_zir(cap, m);
+    if v_err != le_ok() {
+        LeEvalResult(ok: false, err: v_err, val: 0, ret_ty: 0, steps: 0, rc_live_out: 0)
+    } else {
+        local lp = loop {
+            initial i = 0; initial vals = le_empty_ints(); initial traps = le_empty_ints();
+            initial out_val = 0; initial out_trap = le_ok();
+            while i < m.ops.len;
+            local op = le_get_int(m.ops, i, 0);
+            local a = le_get_int(m.arg_a, i, 0);
+            local b = le_get_int(m.arg_b, i, 0);
+            local c = le_get_int(m.arg_c, i, 0);
+            local va = le_get_int(vals, a, 0);
+            local vb = le_get_int(vals, b, 0);
+            local ta = le_get_int(traps, a, le_ok());
+            local tb = le_get_int(traps, b, le_ok());
+            local step = if op == le_op_const_int() { (a, le_ok()) }
+                else if op == le_op_param() { (if a == 0 { arg0 } else { arg1 }, le_ok()) }
+                else if op == le_op_neg() {
+                    if ta != le_ok() { (0, ta) }
+                    else if va == le_i64_min() { (0, le_err_overflow()) }
+                    else { (0 - va, le_ok()) }
+                } else if op == le_op_add() { if ta != le_ok() { (0, ta) } else if tb != le_ok() { (0, tb) } else { (va + vb, le_ok()) } }
+                else if op == le_op_sub() { if ta != le_ok() { (0, ta) } else if tb != le_ok() { (0, tb) } else { (va - vb, le_ok()) } }
+                else if op == le_op_mul() { if ta != le_ok() { (0, ta) } else if tb != le_ok() { (0, tb) } else { (va * vb, le_ok()) } }
+                else if op == le_op_div() { if ta != le_ok() { (0, ta) } else if tb != le_ok() { (0, tb) } else { le_euclid_div(va, vb) } }
+                else if op == le_op_mod() { if ta != le_ok() { (0, ta) } else if tb != le_ok() { (0, tb) } else { le_pos_mod(va, vb) } }
+                else if op == le_op_eq() { if ta != le_ok() { (0, ta) } else if tb != le_ok() { (0, tb) } else { (if va == vb { 1 } else { 0 }, le_ok()) } }
+                else if op == le_op_lt() { if ta != le_ok() { (0, ta) } else if tb != le_ok() { (0, tb) } else { (if va < vb { 1 } else { 0 }, le_ok()) } }
+                else if op == le_op_select() {
+                    if ta != le_ok() { (0, ta) }
+                    else if va != 0 { (le_get_int(vals, b, 0), le_get_int(traps, b, le_ok())) }
+                    else { (le_get_int(vals, c, 0), le_get_int(traps, c, le_ok())) }
+                } else { (va, ta) };
+            vals' = vals.push(step[0]);
+            traps' = traps.push(step[1]);
+            out_val' = if op == le_op_ret() { step[0] } else { out_val };
+            out_trap' = if op == le_op_ret() { step[1] } else { out_trap };
+            i' = i + 1;
+        };
+        if lp.out_trap != le_ok() {
+            LeEvalResult(ok: false, err: lp.out_trap, val: 0, ret_ty: m.ret_ty, steps: m.ops.len, rc_live_out: 0)
+        } else {
+            LeEvalResult(ok: true, err: le_ok(), val: lp.out_val, ret_ty: m.ret_ty, steps: m.ops.len, rc_live_out: 0)
+        }
+    }
+};
+
+// --- 5. Modes M1 & M4 Unified Drivers ---
+
+le_interpret_source(cap: LeEvalCap, src: [int], param_count: int, arg0: int, arg1: int) -> LeEvalResult = {
+    local m = le_compile_source_to_zir(cap, src, param_count, 0, le_taint_clean());
+    if m.parse_err != le_ok() {
+        LeEvalResult(ok: false, err: m.parse_err, val: 0, ret_ty: 0, steps: 0, rc_live_out: 0)
+    } else {
+        le_interpret_zir(cap, m, arg0, arg1)
+    }
+};
+
+le_compile_zir_to_native(cap: LeLivePatchCap, m: LeZirModule, t: LeLiveCodeTable) -> LeTableOut =
+    le_table_add(cap, m, le_tier_native(), t);
+
+le_run_native_handle(cap: LeEvalCap, t: LeLiveCodeTable, h: LeHandle, arg0: int, arg1: int) -> LeEvalResult = {
+    local sl = le_get_slot(t.slots, h.slot_id);
+    if !sl.defined {
+        LeEvalResult(ok: false, err: le_err_invalid_slot(), val: 0, ret_ty: 0, steps: 0, rc_live_out: 0)
+    } else if sl.tombstoned {
+        LeEvalResult(ok: false, err: le_err_fn_removed(), val: 0, ret_ty: 0, steps: 0, rc_live_out: 0)
+    } else {
+        le_interpret_zir(cap, sl.zir, arg0, arg1)
+    }
+};

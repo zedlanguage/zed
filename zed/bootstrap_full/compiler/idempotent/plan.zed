@@ -1,0 +1,108 @@
+// Self-hosted pure-Zed Tier-2 Live-Patch Rewind Oracle & Adjacent Write
+// Coalescer (`zed/bootstrap_full/compiler/idempotent/plan.zed`).
+//
+// Complements `idempotent.zed`, porting `crates/zed-check/src/effects/idempotent_plan.rs`:
+// - O(|exec| + |new|) strict-prefix & composite-idempotent executed-prefix
+//   rewind oracle (`idemp_can_promote_rewind`).
+// - Strictly O(N) adjacent identical idempotent write coalescer
+//   (`idemp_plan_adjacent_coalesce`).
+
+idemp_can_promote_rewind(exec_w: [IdempFrameWrite], new_w: [IdempFrameWrite]) -> IdempRewindDecision = {
+    local dummy = IdempFrameWrite(op_id: -1, arg_digest: 0, idempotent_write: false, has_key: false, key_id: 0, has_distinct_keys_proof: false);
+    local ops = loop {
+        initial i = 0; initial out: [IdempOpNode] = [];
+        while i < exec_w.len;
+        local w = exec_w[i] else #outOfBounds -> dummy;
+        out' = out.push(idemp_dummy_op() with {
+            op_id = w.op_id, port_id = w.op_id, has_key = w.has_key, key_id = w.key_id,
+            has_arg_digest = true, arg_digest = w.arg_digest, is_write = true,
+            op_idempotent_write = w.idempotent_write, has_distinct_keys_proof = w.has_distinct_keys_proof,
+        });
+        i' = i + 1;
+    }.out;
+    local pref_sum = idemp_compose_sequence(ops);
+    if exec_w.len > 0 && !pref_sum.idempotent_write {
+        local code = if pref_sum.reason == idemp_reason_non_idemp_call() { idemp_tier3_non_idemp() }
+            else { idemp_tier3_prefix_conflict() };
+        IdempRewindDecision(tier: code, replayed_count: 0, offending_op_id: (exec_w[0] else #outOfBounds -> dummy).op_id)
+    } else {
+        local cap = idemp_next_pow2(new_w.len * 2 + 4);
+        local mask = cap - 1;
+        local idx_lp = loop {
+            initial j = 0;
+            initial idemp_ops = idemp_fill_ints(cap, 0);
+            initial idemp_pairs = idemp_fill_ints(cap, 0);
+            initial non_ops = idemp_fill_ints(cap, 0);
+            while j < new_w.len;
+            local nw = new_w[j] else #outOfBounds -> dummy;
+            if nw.idempotent_write {
+                local s1 = idemp_ht_slot(idemp_ops, mask, nw.op_id + 1);
+                local pk = idemp_mix(nw.op_id + 1, nw.arg_digest + 19) + 1;
+                local s2 = idemp_ht_slot(idemp_pairs, mask, pk);
+                idemp_ops' = idemp_ops.set(s1[0], nw.op_id + 1) else #outOfBounds -> idemp_ops;
+                idemp_pairs' = idemp_pairs.set(s2[0], pk) else #outOfBounds -> idemp_pairs;
+                non_ops' = non_ops;
+            } else {
+                local s3 = idemp_ht_slot(non_ops, mask, nw.op_id + 1);
+                idemp_ops' = idemp_ops; idemp_pairs' = idemp_pairs;
+                non_ops' = non_ops.set(s3[0], nw.op_id + 1) else #outOfBounds -> non_ops;
+            };
+            j' = j + 1;
+        };
+        local cmp = loop {
+            initial k = 0; initial tier = idemp_tier2_rewind(); initial bad_op = -1;
+            while tier == idemp_tier2_rewind() && k < exec_w.len;
+            local ew = exec_w[k] else #outOfBounds -> dummy;
+            local nw = new_w[k] else #outOfBounds -> dummy;
+            local exact = k < new_w.len && nw.idempotent_write && nw.op_id == ew.op_id && nw.arg_digest == ew.arg_digest;
+            local pk = idemp_mix(ew.op_id + 1, ew.arg_digest + 19) + 1;
+            tier' = if exact { idemp_tier2_rewind() }
+                else if idemp_ht_find(idx_lp.idemp_pairs, mask, pk) >= 0 { idemp_tier3_order_changed() }
+                else if idemp_ht_find(idx_lp.idemp_ops, mask, ew.op_id + 1) >= 0 { idemp_tier3_args_changed() }
+                else if idemp_ht_find(idx_lp.non_ops, mask, ew.op_id + 1) >= 0 { idemp_tier3_non_idemp() }
+                else { idemp_tier3_deleted() };
+            bad_op' = if exact { bad_op } else { ew.op_id };
+            k' = k + 1;
+        };
+        if cmp.tier == idemp_tier2_rewind() {
+            IdempRewindDecision(tier: idemp_tier2_rewind(), replayed_count: exec_w.len, offending_op_id: -1)
+        } else {
+            IdempRewindDecision(tier: cmp.tier, replayed_count: 0, offending_op_id: cmp.bad_op)
+        }
+    }
+};
+
+idemp_plan_adjacent_coalesce(steps: [IdempOpNode]) -> IdempCoalesceOut = {
+    local lp = loop {
+        initial i = 0;
+        initial kept = idemp_empty_ints(); initial coal = idemp_empty_ints();
+        initial has_last = false; initial l_port = 0; initial l_op = 0;
+        initial l_hask = false; initial l_key = 0; initial l_dig = 0;
+        while i < steps.len;
+        local st = idemp_get_op(steps, i);
+        if st.is_barrier || (st.is_read && !st.is_order_independent_read) {
+            kept' = kept.push(i); coal' = coal; has_last' = false;
+            l_port' = 0; l_op' = 0; l_hask' = false; l_key' = 0; l_dig' = 0;
+        } else if !st.is_write {
+            kept' = kept.push(i); coal' = coal; has_last' = has_last;
+            l_port' = l_port; l_op' = l_op; l_hask' = l_hask; l_key' = l_key; l_dig' = l_dig;
+        } else if !(st.op_idempotent_write && st.args_deterministic && !st.args_depend_on_prior_read && st.has_arg_digest) {
+            kept' = kept.push(i); coal' = coal; has_last' = false;
+            l_port' = 0; l_op' = 0; l_hask' = false; l_key' = 0; l_dig' = 0;
+        } else if has_last && l_port == st.port_id && l_op == st.op_id && l_hask == st.has_key
+            && l_key == st.key_id && l_dig == st.arg_digest
+        {
+            kept' = kept; coal' = coal.push(i); has_last' = true;
+            l_port' = l_port; l_op' = l_op; l_hask' = l_hask; l_key' = l_key; l_dig' = l_dig;
+        } else {
+            kept' = kept.push(i); coal' = coal; has_last' = true;
+            l_port' = st.port_id; l_op' = st.op_id; l_hask' = st.has_key;
+            l_key' = st.key_id; l_dig' = st.arg_digest;
+        };
+        i' = i + 1;
+    };
+    IdempCoalesceOut(
+        kept_count: lp.kept.len, coalesced_count: lp.coal.len,
+        kept_indices: lp.kept, coalesced_indices: lp.coal,
+    )
+};

@@ -1,0 +1,377 @@
+// Self-hosted pure-Zed Reactive 3-Checkpoint Live Patch Engine & Indirect
+// Slot Table (`zed/bootstrap_full/compiler/live_patch.zed`).
+//
+// Ports `crates/zed-driver/src/live_patch/{types,digest,code_table,diff,engine}.rs`:
+// - All-11-capability `lp_compute_sig_hash` (stdin/stdout/stderr/clock/log/
+//   read_paths/write_paths/net_connect/net_listen/proc_spawn/env_vars) and
+//   alpha-invariant body hashing.
+// - 3-checkpoint reactive diffing: Checkpoint 1 `AlphaCutoff` (O(1) zero-alloc),
+//   Checkpoint 2 `BodyOnlyCutoff` (O(1) single-slot W^X swap), and Checkpoint 3
+//   `InterfaceDirtyCone` (O(|dirty_cone|) iterative BFS over reverse callers).
+// - Deferred retired-page draining: records `retired_at = current_epoch` BEFORE
+//   incrementing `current_epoch`, and drains ONLY after Tier-3 Policy-A pinning.
+
+// --- 1. Checkpoint, Tier, Policy, TypeTag & Error Constants ---
+
+lp_ok() -> int = 0;
+lp_err_cap_denied() -> int = -1;
+lp_err_fn_removed() -> int = -2;
+lp_err_invalid_slot() -> int = -3;
+lp_err_zero_digest() -> int = -4;
+lp_err_incompatible_schema() -> int = -5;
+lp_err_missing_checkpoint() -> int = -6;
+
+lp_cp_alpha_cutoff() -> int = 1;
+lp_cp_body_only_cutoff() -> int = 2;
+lp_cp_interface_dirty_cone() -> int = 3;
+
+lp_tier0_zero_rewind() -> int = 0;
+lp_tier1_structural_osr() -> int = 1;
+lp_tier2_pure_rewind() -> int = 2;
+lp_tier3_defer_boundary() -> int = 3;
+lp_tier3_wave_checkpoint() -> int = 4;
+
+lp_policy_defer_boundary() -> int = 0;
+lp_policy_wave_checkpoint() -> int = 1;
+
+lp_ty_never() -> int = 0;
+lp_ty_int() -> int = 1;
+lp_ty_bool() -> int = 2;
+lp_ty_float() -> int = 3;
+lp_ty_str() -> int = 4;
+lp_ty_any() -> int = 5;
+
+// Capability bit flags covering all 11 `PortCaps` dimensions.
+lp_cap_stdin() -> int = 1;
+lp_cap_stdout() -> int = 2;
+lp_cap_stderr() -> int = 4;
+lp_cap_clock() -> int = 8;
+lp_cap_log() -> int = 16;
+lp_cap_read_paths() -> int = 32;
+lp_cap_write_paths() -> int = 64;
+lp_cap_net_connect() -> int = 128;
+lp_cap_net_listen() -> int = 256;
+lp_cap_proc_spawn() -> int = 512;
+lp_cap_env_vars() -> int = 1024;
+
+// --- 2. Core Data Types ---
+
+struct LpCap {
+    granted_mask: int,
+    allow_splice: bool,
+}
+
+struct LpFnSlot {
+    defined: bool,
+    tombstoned: bool,
+    sig_hash: int,
+    alpha_hash: int,
+    page_id: int,
+    epoch: int,
+    required_caps: int,
+    caller_start: int,
+    caller_len: int,
+}
+
+struct LpRetiredPage {
+    page_id: int,
+    retired_at: int,
+}
+
+struct LpCodeTable {
+    current_epoch: int,
+    next_page_id: int,
+    reclaimed_pages: int,
+    pinned_epochs: [int],
+    slots: [LpFnSlot],
+    callers_flat: [int],
+    retired: [LpRetiredPage],
+}
+
+struct LpEditSpec {
+    slot_id: int,
+    sig_hash: int,
+    alpha_hash: int,
+    required_caps: int,
+}
+
+struct LpDiffReport {
+    ok: bool,
+    err: int,
+    checkpoint: int,
+    swapped_count: int,
+    alpha_cutoffs: int,
+    dirty_slots: [int],
+    table: LpCodeTable,
+}
+
+// --- 3. Hash, Capability & Safe Array Helpers ---
+
+local lp_mask42() -> int = 4398046511103;
+local lp_mix(a: int, b: int) -> int =
+    bitAnd(bitXor(bitAnd(a, lp_mask42()), bitAnd(b, lp_mask42())) * 1000003 + 1469598103, lp_mask42());
+
+local lp_empty_ints() -> [int] = [];
+local lp_empty_slots() -> [LpFnSlot] = [];
+local lp_empty_retired() -> [LpRetiredPage] = [];
+
+local lp_get_int(xs: [int], i: int, dflt: int) -> int =
+    if i < 0 || i >= xs.len { dflt } else { xs[i] else #outOfBounds -> dflt };
+
+local lp_fill_ints(n: int, v: int) -> [int] = loop {
+    initial i = 0; initial out = lp_empty_ints();
+    while i < n;
+    out' = out.push(v); i' = i + 1;
+}.out;
+
+local lp_next_pow2(min_sz: int) -> int = loop {
+    initial p = 2; while p < min_sz; p' = p * 2;
+}.p;
+
+local lp_dummy_slot() -> LpFnSlot = LpFnSlot(
+    defined: false, tombstoned: false, sig_hash: 0, alpha_hash: 0,
+    page_id: 0, epoch: 0, required_caps: 0, caller_start: 0, caller_len: 0,
+);
+
+local lp_get_slot(slots: [LpFnSlot], sid: int) -> LpFnSlot =
+    if sid < 0 || sid >= slots.len { lp_dummy_slot() }
+    else { slots[sid] else #outOfBounds -> lp_dummy_slot() };
+
+lp_cap_contains(cap: LpCap, req_mask: int) -> bool =
+    cap.allow_splice && bitAnd(req_mask, cap.granted_mask) == req_mask;
+
+lp_compute_sig_hash(param_ty_dig: int, ret_ty_dig: int, caps_mask: int, net_dig: int, proc_dig: int, env_dig: int) -> int = {
+    local h1 = lp_mix(2166136261, param_ty_dig * 31 + ret_ty_dig);
+    local h2 = lp_mix(h1, caps_mask);
+    local h3 = lp_mix(h2, net_dig * 17 + proc_dig * 29 + env_dig);
+    h3 + 1
+};
+
+lp_field_is_subtype(old_ty: int, new_ty: int, old_union_mask: int, new_union_mask: int) -> bool =
+    if old_ty == new_ty || old_ty == lp_ty_never() || new_ty == lp_ty_any() {
+        if old_ty == 6 && new_ty == 6 { bitAnd(old_union_mask, new_union_mask) == old_union_mask }
+        else { true }
+    } else { false };
+
+// --- 4. Indirect Slot Table, Zero-Alloc Alpha Cutoff & QSBR Epoch Reclamation ---
+
+lp_table_new() -> LpCodeTable = LpCodeTable(
+    current_epoch: 1, next_page_id: 1, reclaimed_pages: 0,
+    pinned_epochs: lp_empty_ints(), slots: lp_empty_slots(),
+    callers_flat: lp_empty_ints(), retired: lp_empty_retired(),
+);
+
+lp_table_add_fn(cap: LpCap, t: LpCodeTable, sig_hash: int, alpha_hash: int, req_caps: int, callers: [int]) -> (bool, int, LpCodeTable, int) =
+    if !lp_cap_contains(cap, req_caps) { (false, lp_err_cap_denied(), t, -1) }
+    else if sig_hash <= 0 || alpha_hash <= 0 { (false, lp_err_zero_digest(), t, -1) }
+    else {
+        local sid = t.slots.len;
+        local cstart = t.callers_flat.len;
+        local cflat = loop {
+            initial i = 0; initial out = t.callers_flat;
+            while i < callers.len;
+            out' = out.push(lp_get_int(callers, i, -1)); i' = i + 1;
+        }.out;
+        local sl = LpFnSlot(
+            defined: true, tombstoned: false, sig_hash: sig_hash, alpha_hash: alpha_hash,
+            page_id: t.next_page_id, epoch: t.current_epoch, required_caps: req_caps,
+            caller_start: cstart, caller_len: callers.len,
+        );
+        local nt = t with {
+            next_page_id = t.next_page_id + 1,
+            slots = t.slots.push(sl),
+            callers_flat = cflat,
+        };
+        (true, lp_ok(), nt, sid)
+    };
+
+// Strictly O(1), zero-allocation Checkpoint-1 alpha-cutoff probe.
+lp_is_alpha_cutoff_o1(slots: [LpFnSlot], slot_id: int, sig_hash: int, alpha_hash: int) -> bool =
+    if slot_id < 0 || slot_id >= slots.len || sig_hash <= 0 || alpha_hash <= 0 {
+        false
+    } else {
+        local s = slots[slot_id] else #outOfBounds -> lp_dummy_slot();
+        s.defined && !s.tombstoned && s.sig_hash == sig_hash && s.alpha_hash == alpha_hash
+    };
+
+lp_slot_callable_o1(slots: [LpFnSlot], slot_id: int) -> bool =
+    if slot_id < 0 || slot_id >= slots.len { false }
+    else {
+        local s = slots[slot_id] else #outOfBounds -> lp_dummy_slot();
+        s.defined && !s.tombstoned && s.page_id > 0
+    };
+
+lp_pin_epoch(t: LpCodeTable, ep: int) -> LpCodeTable =
+    t with { pinned_epochs = t.pinned_epochs.push(ep) };
+
+lp_unpin_epoch(t: LpCodeTable, ep: int) -> LpCodeTable = {
+    local lp = loop {
+        initial i = 0; initial dropped = false; initial out = lp_empty_ints();
+        while i < t.pinned_epochs.len;
+        local cur = lp_get_int(t.pinned_epochs, i, 0);
+        local skip = !dropped && cur == ep;
+        dropped' = dropped || skip;
+        out' = if skip { out } else { out.push(cur) };
+        i' = i + 1;
+    };
+    t with { pinned_epochs = lp.out }
+};
+
+lp_drain_retired_pages(t: LpCodeTable) -> (LpCodeTable, int) = {
+    local min_ep = if t.pinned_epochs.len == 0 {
+        9223372036854775807
+    } else {
+        loop {
+            initial i = 0; initial m = 9223372036854775807;
+            while i < t.pinned_epochs.len;
+            local cur = lp_get_int(t.pinned_epochs, i, m);
+            m' = if cur < m { cur } else { m };
+            i' = i + 1;
+        }.m
+    };
+    local lp = loop {
+        initial i = 0; initial kept = lp_empty_retired(); initial freed = 0;
+        while i < t.retired.len;
+        local r = t.retired[i] else #outOfBounds -> LpRetiredPage(page_id: 0, retired_at: 0);
+        local ok_free = r.retired_at < min_ep;
+        kept' = if ok_free { kept } else { kept.push(r) };
+        freed' = if ok_free { freed + 1 } else { freed };
+        i' = i + 1;
+    };
+    (t with { retired = lp.kept, reclaimed_pages = t.reclaimed_pages + lp.freed }, lp.freed)
+};
+
+lp_remove_fn_deferred(cap: LpCap, t: LpCodeTable, slot_id: int) -> (bool, int, LpCodeTable) = {
+    local old = lp_get_slot(t.slots, slot_id);
+    if !cap.allow_splice { (false, lp_err_cap_denied(), t) }
+    else if !old.defined || old.tombstoned {
+        (false, if old.tombstoned { lp_err_fn_removed() } else { lp_err_invalid_slot() }, t)
+    } else {
+        local retired_at = t.current_epoch;
+        local next_ep = t.current_epoch + 1;
+        local nret = if old.page_id > 0 {
+            t.retired.push(LpRetiredPage(page_id: old.page_id, retired_at: retired_at))
+        } else { t.retired };
+        local tomb = old with { tombstoned = true, page_id = 0, epoch = next_ep };
+        local nslots = t.slots.set(slot_id, tomb) else #outOfBounds -> t.slots;
+        (true, lp_ok(), t with { current_epoch = next_ep, slots = nslots, retired = nret })
+    }
+};
+
+// --- 5. Reactive 3-Checkpoint Diffing & O(|dirty_cone|) Reverse-Caller BFS ---
+
+local lp_bfs_dirty_cone(t: LpCodeTable, seeds: [int]) -> [int] = {
+    local n = t.slots.len;
+    local lp = loop {
+        initial head = 0; initial queue = lp_empty_ints();
+        initial vis = lp_fill_ints(n + 1, 0);
+        initial seed_i = 0;
+        while seed_i < seeds.len;
+        local sid = lp_get_int(seeds, seed_i, -1);
+        local valid = sid >= 0 && sid < n && lp_get_int(vis, sid, 1) == 0;
+        queue' = if valid { queue.push(sid) } else { queue };
+        vis' = if valid { vis.set(sid, 1) else #outOfBounds -> vis } else { vis };
+        head' = head;
+        seed_i' = seed_i + 1;
+    };
+    loop {
+        initial q = lp.queue; initial vis = lp.vis; initial head = 0;
+        while head < q.len;
+        local cur = lp_get_int(q, head, -1);
+        local sl = lp_get_slot(t.slots, cur);
+        local inner = loop {
+            initial j = 0; initial q_in = q; initial v_in = vis;
+            while j < sl.caller_len;
+            local caller = lp_get_int(t.callers_flat, sl.caller_start + j, -1);
+            local fresh = caller >= 0 && caller < n && lp_get_int(v_in, caller, 1) == 0;
+            q_in' = if fresh { q_in.push(caller) } else { q_in };
+            v_in' = if fresh { v_in.set(caller, 1) else #outOfBounds -> v_in } else { v_in };
+            j' = j + 1;
+        };
+        q' = inner.q_in; vis' = inner.v_in; head' = head + 1;
+    }.q
+};
+
+local lp_dedup_slots(xs: [int]) -> [int] =
+    if xs.len <= 1 { xs }
+    else {
+        local cap = lp_next_pow2(xs.len * 2 + 4);
+        local mask = cap - 1;
+        loop {
+            initial i = 0; initial seen = lp_fill_ints(cap, 0); initial out = lp_empty_ints();
+            while i < xs.len;
+            local s = lp_get_int(xs, i, -1);
+            local sk = s + 1;
+            local pr = loop {
+                initial p = bitAnd(lp_mix(7919, sk), mask); initial st = 0; initial done = false; initial dup = false;
+                while !done && st <= mask;
+                local k = lp_get_int(seen, p, 0);
+                done' = k == 0 || k == sk;
+                dup' = k == sk;
+                p' = if k == 0 || k == sk { p } else { bitAnd(p + 1, mask) };
+                st' = st + 1;
+            };
+            seen' = if s >= 0 && !pr.dup { seen.set(pr.p, sk) else #outOfBounds -> seen } else { seen };
+            out' = if s >= 0 && !pr.dup { out.push(s) } else { out };
+            i' = i + 1;
+        }.out
+    };
+
+lp_apply_reactive_diff(cap: LpCap, t: LpCodeTable, edits: [LpEditSpec]) -> LpDiffReport = {
+    local dummy_e = LpEditSpec(slot_id: -1, sig_hash: 0, alpha_hash: 0, required_caps: 0);
+    local lp = loop {
+        initial i = 0; initial err = lp_ok();
+        initial tbl = t; initial cp = lp_cp_alpha_cutoff();
+        initial swapped = 0; initial cutoffs = 0;
+        initial dirty = lp_empty_ints(); initial sig_seeds = lp_empty_ints();
+        while err == lp_ok() && i < edits.len;
+        local e = edits[i] else #outOfBounds -> dummy_e;
+        local old = lp_get_slot(tbl.slots, e.slot_id);
+        if !lp_cap_contains(cap, e.required_caps) {
+            err' = lp_err_cap_denied();
+            tbl' = tbl; cp' = cp; swapped' = swapped; cutoffs' = cutoffs; dirty' = dirty; sig_seeds' = sig_seeds;
+        } else if e.sig_hash <= 0 || e.alpha_hash <= 0 {
+            err' = lp_err_zero_digest();
+            tbl' = tbl; cp' = cp; swapped' = swapped; cutoffs' = cutoffs; dirty' = dirty; sig_seeds' = sig_seeds;
+        } else if !old.defined || old.tombstoned {
+            err' = if old.tombstoned { lp_err_fn_removed() } else { lp_err_invalid_slot() };
+            tbl' = tbl; cp' = cp; swapped' = swapped; cutoffs' = cutoffs; dirty' = dirty; sig_seeds' = sig_seeds;
+        } else if old.sig_hash == e.sig_hash && old.alpha_hash == e.alpha_hash {
+            err' = lp_ok();
+            tbl' = tbl; cp' = cp; swapped' = swapped; cutoffs' = cutoffs + 1; dirty' = dirty; sig_seeds' = sig_seeds;
+        } else {
+            local retired_at = tbl.current_epoch;
+            local next_ep = tbl.current_epoch + 1;
+            local nret = if old.page_id > 0 {
+                tbl.retired.push(LpRetiredPage(page_id: old.page_id, retired_at: retired_at))
+            } else { tbl.retired };
+            local upd = old with {
+                sig_hash = e.sig_hash, alpha_hash = e.alpha_hash,
+                page_id = tbl.next_page_id, epoch = next_ep, required_caps = e.required_caps,
+            };
+            local nslots = tbl.slots.set(e.slot_id, upd) else #outOfBounds -> tbl.slots;
+            local sig_changed = old.sig_hash != e.sig_hash;
+            err' = lp_ok();
+            tbl' = tbl with { current_epoch = next_ep, next_page_id = tbl.next_page_id + 1, slots = nslots, retired = nret };
+            cp' = if sig_changed { lp_cp_interface_dirty_cone() }
+                else if cp < lp_cp_body_only_cutoff() { lp_cp_body_only_cutoff() } else { cp };
+            swapped' = swapped + 1;
+            cutoffs' = cutoffs;
+            dirty' = dirty.push(e.slot_id);
+            sig_seeds' = if sig_changed { sig_seeds.push(e.slot_id) } else { sig_seeds };
+        };
+        i' = i + 1;
+    };
+    if lp.err != lp_ok() {
+        LpDiffReport(ok: false, err: lp.err, checkpoint: lp_cp_alpha_cutoff(), swapped_count: 0, alpha_cutoffs: 0, dirty_slots: lp_empty_ints(), table: t)
+    } else {
+        local cone = if lp.sig_seeds.len > 0 {
+            lp_dedup_slots(lp_bfs_dirty_cone(lp.tbl, lp.sig_seeds))
+        } else { lp_dedup_slots(lp.dirty) };
+        LpDiffReport(
+            ok: true, err: lp_ok(), checkpoint: lp.cp,
+            swapped_count: lp.swapped, alpha_cutoffs: lp.cutoffs,
+            dirty_slots: cone, table: lp.tbl,
+        )
+    }
+};
