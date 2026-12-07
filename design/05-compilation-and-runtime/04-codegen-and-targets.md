@@ -169,6 +169,37 @@ Rather than relying on slow whole-program LLVM bitcode LTO, Zed performs cross-u
 
 ---
 
+## 5b. Target-Overridable Intrinsics (`@intrinsic`)
+
+**Normative:** Any compilation target (`#cpu`, `#wasm`, `#gpu`, `#cluster`, `#hdl`, `#c_library`, `#mcu`) **MAY** override any prelude or standard-library (`libzed`) function tagged with `@intrinsic("<canonical-id>")` with a native hardware instruction sequence — without altering Zed's target-independent semantics or duplicating library specifications.
+
+### 5b.1 Declaration Contract & Pure-Zed Executable Fallback
+
+1. **Normative pure-Zed body required:** Every `@intrinsic("<id>")` function **MUST** still provide a complete, type-checked, pure-Zed implementation body (never an external stub). `zed-kernel` **ALWAYS** evaluates the pure-Zed body as semantic ground truth, and any target lacking hardware support for `<id>` automatically lowers the pure-Zed body as its fallback.
+2. **Restricted authority & signature validation (fail-closed):**
+   - `@intrinsic("<id>")` is permitted exclusively inside compiler-trusted prelude and standard-library (`libzed`) units; user modules writing `@intrinsic(...)` fail closed (`E_INTRINSIC_RESTRICTED`).
+   - Unknown `<id>` strings or parameter/return type mismatches against the compiler's canonical intrinsic registry fail closed at check time (`E_INTRINSIC_SIGNATURE_MISMATCH`).
+3. **Zero surface target leakage:** Callers invoke ordinary prelude/`libzed` functions (`popcount(x)`, `clz(x)`, `fma(a, b, c)`, `aes_enc_round(s, k)`, `crc32c_step(c, b)`). Target override selection occurs purely during ZIR-to-target lowering, verifiable deterministically via `zedc inspect --emit vcode`.
+
+### 5b.2 Exhaustive Wildcard-Free `TargetIntrinsicLowering` Manifest
+
+Every backend (`cranelift`, `pure-zed` x86-64/AArch64, `wami`, `mlir-llvm`, `gpu`, `mcu`, `hdl`) **MUST** implement an exhaustive, wildcard-free `TargetIntrinsicLowering` dispatch over `IntrinsicId` (adding a new `IntrinsicId` forces every backend to declare either `NativeInst` or `FallbackToZedBody`):
+
+| Category | Canonical `@intrinsic` IDs | x86-64 (`#cpu`) | AArch64 (`#cpu`) | Wasm (`#wasm`) | Fallback |
+|---|---|---|---|---|---|
+| **Bitwise** | `bit.popcount`, `bit.clz`, `bit.ctz`, `bit.rotl`, `bit.rotr`, `bit.bswap`, `bit.bitreverse` | `popcnt`, `lzcnt`/`bsr`, `tzcnt`/`bsf`, `rol`/`ror`, `bswap` (feature-gated) | `cnt`, `clz`, `rbit`+`clz`, `ror`, `rev`, `rbit` | `i64.popcnt`, `i64.clz`, `i64.ctz`, `i64.rotl`/`rotr` | Pure-Zed body |
+| **Exact FP / Math** | `math.sqrt`, `math.fma`, `math.abs`, `math.floor`, `math.ceil`, `math.trunc`, `math.round_even`, `math.copysign`, `math.min_ieee`, `math.max_ieee` | `sqrtsd`/`ss`, `vfmadd*` (FMA3), `roundsd`/`ss` (SSE4.1) | `fsqrt`, `fmadd`, `fabs`, `frintm`/`p`/`z`/`n` | `f64.sqrt`, `f64.abs`, `f64.floor`/`ceil`/`trunc`/`nearest`, `f64.copysign` | Pure-Zed body / CORDIC (`#mcu`) |
+| **Crypto & Integrity** | `crypto.crc32c_step`, `crypto.aes_enc_round`, `crypto.aes_dec_round`, `crypto.sha256_compress`, `crypto.clmul` | `crc32` (SSE4.2), `aesenc`/`dec` (AES-NI), `sha256rnds2` (SHA), `pclmulqdq` | `crc32c*`, `aese`/`aesd`, `sha256h`, `pmull` (ARMv8 Crypto) | Pure-Zed body (unless Wasm ext) | Pure-Zed CT body |
+| **Bytes & SIMD** | `bytes.memchr`, `bytes.utf8_validate`, `simd.swizzle_u8x16`, `simd.dot_i8` | `pcmpeqb`+`pmovmskb`, `pshufb`, `vpdpbusd` | `cmeq`, `tbl`, `sdot` | `i8x16.swizzle` (SIMD128) | Pure-Zed body |
+
+### 5b.3 Differential Parity, `@cryptosafe`, and IR Tree-Shaking Invariants
+
+1. **Bit-identical parity (fail-closed):** Every `NativeInst` lowering **MUST** match the pure-Zed fallback body bit-for-bit across all inputs (including `0`, `-0.0`, `NaN`, `i64::MIN`, `u64::MAX`), continuously verified by Zed's 4-way differential oracle (`zed-kernel` executing the pure-Zed body == Pre-PE JIT / Post-PE JIT / stripped AOT ELF executing the hardware instruction). Non-bit-exact hardware approximations (such as reciprocal estimates) are permitted **only** when the call site carries explicit `@approx(...)` with a proved error bound.
+2. **`@cryptosafe` / `#secret` constant-time gating:** Each `NativeInst` entry declares `const_time_safe: bool`. Inside `@cryptosafe` or on `#secret`-tainted operands, ONLY instructions verified `const_time_safe == true` AND present in the active target's DOIT / DIT / `Zkt` whitelist (§6.3) may fire; any variable-latency instruction (e.g., `fsqrt`, non-DOIT ops) is forbidden and falls back or fails closed per §6.
+3. **Zero binary bloat via IR tree-shaking (§3.5 / `R9-04b`):** When every live call site of an `@intrinsic` function is lowered to `NativeInst` on the active target, its pure-Zed fallback body becomes unreachable and is automatically pruned from `ResidualZir` and the stripped standalone AOT ELF.
+
+---
+
 ## 6. `@cryptosafe` Constant-Time Lowering and Security Verification
 
 **Normative:** Programs carrying `#secret` facets or entering `@cryptosafe` regions (see [04-facets-units-and-security.md](../04-type-system-and-verification/04-facets-units-and-security.md)) must satisfy a formal **constant-time leakage model** (following FaCT, CT-Wasm, and `ct-verif`): observable execution traces (instruction addresses, branch outcomes, memory addresses, and data-dependent instruction latencies) must be **strictly independent** of `#secret` inputs.
