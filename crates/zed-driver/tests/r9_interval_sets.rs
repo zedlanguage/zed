@@ -717,3 +717,69 @@ main() -> (bool, bool, bool, bool, bool, bool, int, int) = {
         "tuple:(bool:true,bool:false,bool:true,bool:true,bool:false,bool:true,int:7,int:0)",
     )
 }
+
+#[test]
+fn nested_or_pattern_where_guard_and_boxed_fast_mode_zero_rc_leaks_4way() -> TestRes {
+    let src = r#"
+nested_guard(p: (int, { v: int })) -> int = match p {
+    ((0 | 1), { v: }) where v > 5 -> v * 2,
+    ((0 | 1), { v: }) -> v,
+    (2, { v: }) -> v + 100,
+    (_, { v: }) -> -v,
+};
+
+check_fast(x: int) -> bool = x is int[0..=5, 10..=15];
+
+main() -> (int, int) = {
+    local s = IntervalSet([0..=5, 10..=15]);
+    local total = loop {
+        initial i = 0;
+        initial acc = 0;
+        while i < 64;
+        local k = i mod 4;
+        local v = (i mod 10) + 1;
+        i' = i + 1;
+        acc' = acc
+            + nested_guard((k, { v: v }))
+            + (if k in s && check_fast(v) { 1 } else { 0 });
+    }.acc;
+    (total, s.len())
+};
+"#;
+    let speed = verify_differential("r9_is_rc_speed", src, &OracleConfig::default())?;
+    let fast = verify_differential(
+        "r9_is_rc_fast",
+        src,
+        &OracleConfig {
+            opt_level: OptLevel::Fast,
+            enable_proof_opts: false,
+            ..OracleConfig::default()
+        },
+    )?;
+    assert_eq!(speed.max_check_executions, 1);
+    assert_eq!(fast.max_check_executions, 1);
+    assert_eq!(speed.kernel_canonical, speed.jit_pre_pe_canonical);
+    assert_eq!(speed.jit_pre_pe_canonical, speed.jit_post_pe_canonical);
+    assert_eq!(speed.jit_post_pe_canonical, speed.aot_canonical);
+    assert_eq!(speed.kernel_canonical, fast.jit_pre_pe_canonical);
+    assert_eq!(fast.jit_pre_pe_canonical, fast.jit_post_pe_canonical);
+    assert_eq!(fast.jit_post_pe_canonical, fast.aot_canonical);
+    assert!(speed.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
+    assert!(fast.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
+    // Verify zero runtime/heap-alloc calls for inline TestIntervalSet under enable_proof_opts=false.
+    let unit = compile_ok("r9_is_rc_fast_clif", src)?;
+    let res = unit.residual().ok_or("missing residual ZIR")?;
+    let fast_clif = dump_module_clif(
+        &res.residual_module,
+        &res.residual_rc_plan,
+        unit.atoms,
+        OptLevel::Fast,
+        false,
+    )?;
+    let check_fast_sec = fn_clif_section(&fast_clif, 1)?;
+    assert!(
+        !check_fast_sec.contains("call "),
+        "inline TestIntervalSet under enable_proof_opts=false must emit zero runtime/alloc calls:\n{check_fast_sec}"
+    );
+    Ok(())
+}

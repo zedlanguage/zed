@@ -20,7 +20,9 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::{DataDescription, Module};
 use zed_rt::tag;
-use zed_zir::{IntervalLoweringPlan, NodeId, TestIntervalSetSpec, ValueId, ZirInterval};
+use zed_zir::{
+    IntervalLoweringPlan, NodeId, TestIntervalSetSpec, ValueId, ZirInterval, ZirModule, ZirType,
+};
 
 use crate::CodegenError;
 use crate::abi_map::{INTERNAL_INTERVAL_SET_TAG, SsaVal, ValRepr, convert_repr};
@@ -28,11 +30,16 @@ use crate::closure_gen::pack_words_to_slot;
 use crate::match_plan::is_cryptosafe_switch_scope;
 use crate::ssa_lower::FuncLowerCtx;
 
-/// Returns `true` when a `Unit`-typed `ConstVal::Bytes` carries an inline
-/// interval-set spec or constructor marker requiring zero heap allocation.
+/// Returns `true` when a `ZirType::Unit`-typed `ConstVal::Bytes` carries an
+/// inline interval-set spec or constructor marker requiring zero heap
+/// allocation, regardless of whether proof-based unboxing is enabled.
 #[inline]
-pub(crate) fn is_interval_set_unit_const(bytes: &[u8], out_repr: ValRepr) -> bool {
-    out_repr == ValRepr::UnboxedUnit
+pub(crate) fn is_interval_set_unit_const(
+    zir: &ZirModule,
+    bytes: &[u8],
+    out_vid: Option<ValueId>,
+) -> bool {
+    out_vid.is_some_and(|v| zir.edge_fact(v).is_some_and(|f| f.ty == ZirType::Unit))
         && (zed_zir::is_interval_set_spec_bytes(bytes)
             || zed_zir::is_interval_set_make_marker(bytes))
 }

@@ -458,7 +458,9 @@ fn lower_node_kind<M: Module>(
 ) -> Result<Vec<SsaVal>, CodegenError> {
     let first_repr = first_out_repr(fl, outputs);
     match kind {
-        NodeKind::Const(cid) => emit_const(fl, cid, first_repr).map(|v| vec![v]),
+        NodeKind::Const(cid) => {
+            emit_const(fl, cid, outputs.first().copied(), first_repr).map(|v| vec![v])
+        }
         NodeKind::Prim(op) => emit_prim(fl, nid, op, inputs, first_repr, opt).map(|v| vec![v]),
         NodeKind::Lambda { .. } => lower_lambda_node(fl, nid, inputs, opt.reuse_from),
         NodeKind::Apply {

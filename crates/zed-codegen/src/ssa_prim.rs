@@ -13,6 +13,7 @@ use crate::abi_map::{
 };
 use crate::coll_ops::try_emit_r3_coll_prim;
 use crate::join_ops::try_emit_r3_join_prim;
+use crate::match_gen::interval_set::is_interval_set_unit_const;
 use crate::proof_opts::{ConstScalar, NodeOptInfo};
 use crate::rt_arith::encode_rat_blob;
 use crate::ssa_coll::{
@@ -102,6 +103,7 @@ pub fn emit_const_scalar<M: Module>(
 pub fn emit_const<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     cid: ConstId,
+    out_vid: Option<ValueId>,
     out_repr: ValRepr,
 ) -> Result<SsaVal, CodegenError> {
     let mut raw = SsaVal::Unit;
@@ -122,9 +124,7 @@ pub fn emit_const<M: Module>(
                 SsaVal::Atom(fl.builder.ins().iconst(types::I64, i64::from(sym.0)))
             }
             ConstVal::Str(s) => emit_blob_call(fl, s.as_bytes(), fl.mctx.rt.const_str)?,
-            ConstVal::Bytes(b)
-                if crate::match_gen::interval_set::is_interval_set_unit_const(b, out_repr) =>
-            {
+            ConstVal::Bytes(b) if is_interval_set_unit_const(fl.mctx.zir, b, out_vid) => {
                 SsaVal::Unit
             }
             ConstVal::Bytes(b) => emit_blob_call(fl, b, fl.mctx.rt.const_bytes)?,
