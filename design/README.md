@@ -24,7 +24,7 @@ Throughout `design/`, normative requirements and informative explanations are ex
 
 ---
 
-## Specification Map (7 Parts, 31 Chapters)
+## Specification Map (7 Parts, 32 Chapters)
 
 ### [Part I — Philosophy and Overview](01-philosophy-and-overview/README.md)
 
@@ -57,6 +57,7 @@ The 7-generator pure semantic kernel, values, keypaths, collections, generations
 | [III.3](03-core-calculus-and-semantics/03-collections-and-remapping.md) | Collections, Keypaths, Remapping & Joins | Keypath provenance, remap collision law, witness catalog, grouping, ordering, scans, 3-region joins |
 | [III.4](03-core-calculus-and-semantics/04-generations-and-recursion.md) | Generations, Loops & Recursion | Time-ordered frames (`-1` sentinel, `t`), `while`/`until`/`break;` checkpoints (`U_k`), `#skippedByBreak`, definedness & lattice `fix` |
 | [III.5](03-core-calculus-and-semantics/05-streams-waves-and-dbsp.md) | Streams, Waves & DBSP Incrementality | Ordered streams, bounded epoch waves, `Z^-1` delay, differential delta operators, arrangement sharing, push-pull fusion |
+| [III.5b](03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md) | Default-Local & Dot-Exposed Blocks | Default-local `x = e` vs dot-exposed `.x = e`, block-level `local` retirement, outer-scope `x' = f(x)` bare-return exception, single-mutation loop lattice, nested `if..else` three-form trichotomy, `.x` lifting & union return typing |
 | [III.6](03-core-calculus-and-semantics/06-ports-capabilities-and-units.md) | Ports, Capabilities, Codecs & Units | Pure-by-default I/O via `MainArgs`, capability grants, replay determinism, lossless codecs, unit/module system & `@hash` pinning |
 
 ### [Part IV — Type System, Domains, Facets and Verification](04-type-system-and-verification/README.md)

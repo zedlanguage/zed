@@ -16,6 +16,7 @@ boundaries.
 | 3 | [Collections, Remapping & Codecs](./03-collections-and-remapping.md) | Remap conservation law, grouping and injectivity witnesses, ranking and stability, canonical-tree reductions and scans, 3-region join algebra, string carriers and views, push-pull duality, and layered codecs |
 | 4 | [Generations, Loops & Recursion](./04-generations-and-recursion.md) | Mutable state as `Gen -> T`, `initial` and `with carryForward`, guard timing, deterministic `break;` checkpoints, `for` stops, `patch` and `splice`, retention windows, termination, and `fix` vs `gen` |
 | 5 | [Streams, Waves & DBSP](./05-streams-waves-and-dbsp.md) | Unbounded streams, hierarchical wave stamps, product vs lexicographic order, Naiad progress tracking and watermarks, `.merge`/`.latest`, and the Ring `R5` DBSP/DDlog incremental engine |
+| 5b | [Default-Local & Dot-Exposed Blocks](./05-default-local-and-dot-exposed-blocks.md) | Default-local bare assignments (`x = e`), dot-exposed block fields (`.x = e`), block-level `local` retirement, outer-scope `x' = f(x)` bare-return coexistence, path-sensitive single-mutation loop lattice (`E_DUPLICATE_NEXT_STATE_ASSIGN`), and nested `if..else` three-form trichotomy, `.x` lifting & Form 3 union-of-return-types typing |
 | 6 | [Ports, Capabilities & Units](./06-ports-capabilities-and-units.md) | Push vs pull ports, commit strength, `commutes` and `concurrency`, `IoReason`, `main` limits and signals, processes and OS layer, logging, event classes, stores, derived queue sizes, and unit/import/pin rules |
 
 ## Normative Conventions
