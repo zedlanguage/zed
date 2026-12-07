@@ -1,6 +1,8 @@
 //! Pre-insertion planning of `Gamma` outer-capture ownership moves and §2.4.1
 //! outcome-conditioned argument restitution (`ElseHandle` and `Gamma` tag guards).
 
+mod demand;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use zed_ds::DenseMap;
@@ -13,6 +15,9 @@ use crate::rc_outcomes::{ModuleOutcomes, RestitutedCallSite, detect_gamma_tag_gu
 use crate::rc_plan::OwnershipMode;
 use crate::rc_restitute_else::plan_else_node;
 use crate::rc_restitute_gamma::try_gamma_tag_restitution;
+
+use self::demand::OwnedDemandIndex;
+pub(crate) use self::demand::region_demands_owned;
 
 /// Single restituted value entry scheduled at the entry of a handler or branch region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,8 +34,12 @@ pub(crate) struct RestitutionPlan {
     pub(crate) moved_outer: BTreeMap<NodeId, Vec<ValueId>>,
     /// Outer values entering a region as `Owned` (from enclosing `Gamma` or `ElseHandle` body).
     pub(crate) region_owned_outer: DenseMap<RegionId, Vec<ValueId>>,
+    /// Indexed mirror of `region_owned_outer` for `O(log k)` membership queries (`PB10 P1-2`).
+    owned_outer_idx: BTreeSet<(RegionId, ValueId)>,
     /// Values entering a handler/branch region via `RcOp::Restitute` in `entry_ops`.
     pub(crate) region_restituted: DenseMap<RegionId, Vec<RestituteEntry>>,
+    /// Indexed mirror of `region_restituted` for `O(log k)` membership queries (`PB10 P1-2`).
+    restituted_idx: BTreeSet<(RegionId, ValueId)>,
     /// Values whose ownership in a child region is dead (consumed by `ElseBody` or `Gamma`
     /// source call and NOT restituted into this particular arm/branch).
     pub(crate) region_dead_values: DenseMap<RegionId, BTreeSet<ValueId>>,
@@ -45,16 +54,26 @@ pub(crate) struct RestitutionPlan {
 }
 
 impl RestitutionPlan {
+    pub(crate) fn push_owned_outer(&mut self, rid: RegionId, vid: ValueId) {
+        if let Some(vs) = self.region_owned_outer.get_mut(rid) {
+            vs.push(vid);
+            self.owned_outer_idx.insert((rid, vid));
+        }
+    }
+
+    pub(crate) fn push_restituted(&mut self, rid: RegionId, entry: RestituteEntry) {
+        if let Some(rs) = self.region_restituted.get_mut(rid) {
+            self.restituted_idx.insert((rid, entry.value));
+            rs.push(entry);
+        }
+    }
+
     pub(crate) fn is_owned_outer(&self, rid: RegionId, vid: ValueId) -> bool {
-        self.region_owned_outer
-            .get(rid)
-            .is_some_and(|vs| vs.contains(&vid))
+        self.owned_outer_idx.contains(&(rid, vid))
     }
 
     pub(crate) fn is_restituted_in(&self, rid: RegionId, vid: ValueId) -> bool {
-        self.region_restituted
-            .get(rid)
-            .is_some_and(|rs| rs.iter().any(|r| r.value == vid))
+        self.restituted_idx.contains(&(rid, vid))
     }
 
     pub(crate) fn is_dead_in(&self, rid: RegionId, vid: ValueId) -> bool {
@@ -65,8 +84,8 @@ impl RestitutionPlan {
 }
 
 /// Computes `Gamma` outer-capture moves and §2.4.1 restitution plans in a single
-/// top-down preorder pass (`O(V + E)`), upgrading restituted `ElseHandle` forwarded
-/// parameter modes in `borrows` where applicable.
+/// top-down preorder pass (`O((V + E) log V)`), upgrading restituted `ElseHandle`
+/// forwarded parameter modes in `borrows` where applicable.
 pub(crate) fn plan_restitutions(
     module: &ZirModule,
     liveness: &ModuleLiveness,
@@ -84,9 +103,18 @@ pub(crate) fn plan_restitutions(
         plan.region_restituted.insert(rid, Vec::new());
         plan.region_dead_values.insert(rid, BTreeSet::new());
     }
+    let demand_idx = OwnedDemandIndex::build(module, liveness, borrows);
 
     for &rid in liveness.region_postorder.iter().rev() {
-        plan_region_restitutions(module, rid, liveness, borrows, outcomes, &mut plan);
+        plan_region_restitutions(
+            module,
+            rid,
+            liveness,
+            borrows,
+            outcomes,
+            &demand_idx,
+            &mut plan,
+        );
     }
     plan
 }
@@ -98,6 +126,7 @@ pub(crate) fn compute_local_outer_last_use(
     rid: RegionId,
     liveness: &ModuleLiveness,
     tracked: &[ValueId],
+    moved_child_uses: &BTreeMap<RegionId, Vec<ValueId>>,
 ) -> BTreeMap<ValueId, LastUseSite> {
     let mut out = BTreeMap::new();
     if tracked.is_empty() {
@@ -133,8 +162,8 @@ pub(crate) fn compute_local_outer_last_use(
             child_buf.clear();
             let _ = collect_child_regions(module, node.kind, &mut child_buf);
             for &child in &child_buf {
-                if let Some(cl) = liveness.region(child) {
-                    for &ov in &cl.outer_live_in {
+                if let Some(ovs) = moved_child_uses.get(&child) {
+                    for &ov in ovs {
                         if out.get(&ov) == Some(&LastUseSite::Unused) {
                             out.insert(ov, site);
                         }
@@ -205,11 +234,9 @@ pub(crate) fn node_children_mention(
     };
     let mut children = Vec::new();
     let _ = collect_child_regions(module, node.kind, &mut children);
-    children.iter().any(|&c| {
-        liveness
-            .region(c)
-            .is_some_and(|r| r.outer_live_in.binary_search(&vid).is_ok())
-    })
+    children
+        .iter()
+        .any(|&c| liveness.region_subtree_uses(c, vid))
 }
 
 fn collect_owned_in_region(
@@ -273,6 +300,7 @@ fn plan_region_restitutions(
     liveness: &ModuleLiveness,
     borrows: &mut BorrowPlan,
     outcomes: &ModuleOutcomes,
+    demand_idx: &OwnedDemandIndex,
     plan: &mut RestitutionPlan,
 ) {
     let Some(reg_live) = liveness.region(rid) else {
@@ -283,7 +311,9 @@ fn plan_region_restitutions(
     if owned_in_rid.is_empty() {
         return;
     }
-    let outer_last = compute_local_outer_last_use(module, rid, liveness, &outer_owned_list);
+    let moved_child_uses = liveness.collect_child_uses_for_tracked(rid, &outer_owned_list);
+    let outer_last =
+        compute_local_outer_last_use(module, rid, liveness, &outer_owned_list, &moved_child_uses);
     let mut pos_of: BTreeMap<NodeId, usize> = BTreeMap::new();
     for (p, &nid) in node_order.iter().enumerate() {
         pos_of.insert(nid, p);
@@ -306,9 +336,11 @@ fn plan_region_restitutions(
                     &pos_of,
                     &owned_in_rid,
                     &outer_last,
+                    &moved_child_uses,
                     liveness,
                     borrows,
                     outcomes,
+                    demand_idx,
                     plan,
                 );
             }
@@ -327,6 +359,7 @@ fn plan_region_restitutions(
                     default_arm,
                     &owned_in_rid,
                     &outer_last,
+                    &moved_child_uses,
                     liveness,
                     borrows,
                     outcomes,
@@ -352,9 +385,11 @@ fn plan_gamma_node(
     pos_of: &BTreeMap<NodeId, usize>,
     owned_in_rid: &BTreeSet<ValueId>,
     outer_last: &BTreeMap<ValueId, LastUseSite>,
+    moved_child_uses: &BTreeMap<RegionId, Vec<ValueId>>,
     liveness: &ModuleLiveness,
     borrows: &mut BorrowPlan,
     outcomes: &ModuleOutcomes,
+    demand_idx: &OwnedDemandIndex,
     plan: &mut RestitutionPlan,
 ) {
     let brs = module.gamma_branches(branches).unwrap_or(&[]).to_vec();
@@ -385,84 +420,25 @@ fn plan_gamma_node(
         );
     }
 
+    let inputs_set: BTreeSet<ValueId> = inputs.iter().copied().collect();
     let mut outer_cands = BTreeSet::new();
     for &br in &brs {
-        if let Some(bl) = liveness.region(br) {
-            for &ov in &bl.outer_live_in {
-                if owned_in_rid.contains(&ov)
-                    && !inputs.contains(&ov)
-                    && !already_restituted.contains(&ov)
-                    && !is_live_after_in(module, rid, liveness, outer_last, ov, pos)
-                {
-                    outer_cands.insert(ov);
-                }
-            }
-        }
-    }
-    for ov in outer_cands {
-        if brs
-            .iter()
-            .any(|&br| region_demands_owned(module, liveness, borrows, br, ov))
-        {
-            plan.moved_outer.entry(nid).or_default().push(ov);
-            for &br in &brs {
-                if let Some(slot) = plan.region_owned_outer.get_mut(br) {
-                    slot.push(ov);
-                }
-            }
-        }
-    }
-}
-
-pub(crate) fn region_demands_owned(
-    module: &ZirModule,
-    liveness: &ModuleLiveness,
-    borrows: &BorrowPlan,
-    root_rid: RegionId,
-    ov: ValueId,
-) -> bool {
-    let mut stack = vec![root_rid];
-    while let Some(rid) = stack.pop() {
-        let Some(reg) = module.regions.get(rid) else {
-            continue;
-        };
-        if reg.results.contains(&ov) {
-            return true;
-        }
-        for &nid in &reg.nodes {
-            let Some(node) = module.nodes.get(nid) else {
-                continue;
-            };
-            let ins = module.node_inputs(nid).unwrap_or(&[]);
-            let modes = borrows.node_inputs(nid);
-            if ins
-                .iter()
-                .enumerate()
-                .any(|(s, &x)| x == ov && modes.get(s).copied() == Some(OwnershipMode::Owned))
+        let extra = moved_child_uses.get(&br).map_or(&[][..], Vec::as_slice);
+        for &ov in liveness.top_captures(br).iter().chain(extra.iter()) {
+            if owned_in_rid.contains(&ov)
+                && !inputs_set.contains(&ov)
+                && !already_restituted.contains(&ov)
+                && !is_live_after_in(module, rid, liveness, outer_last, ov, pos)
             {
-                return true;
-            }
-            match node.kind {
-                NodeKind::Gamma { branches } => {
-                    for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                        if liveness
-                            .region(br)
-                            .is_some_and(|r| r.outer_live_in.binary_search(&ov).is_ok())
-                        {
-                            stack.push(br);
-                        }
-                    }
-                }
-                NodeKind::ElseHandle { body, .. }
-                    if liveness
-                        .region(body)
-                        .is_some_and(|r| r.outer_live_in.binary_search(&ov).is_ok()) =>
-                {
-                    stack.push(body);
-                }
-                _ => {}
+                outer_cands.insert(ov);
             }
         }
     }
-    false
+    let demanded = demand_idx.branches_demand_owned(liveness, &brs, &outer_cands);
+    for ov in demanded {
+        plan.moved_outer.entry(nid).or_default().push(ov);
+        for &br in &brs {
+            plan.push_owned_outer(br, ov);
+        }
+    }
 }

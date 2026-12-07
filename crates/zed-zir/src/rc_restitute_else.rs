@@ -28,6 +28,7 @@ pub(crate) fn plan_else_node(
     default_arm: Option<RegionId>,
     owned_in_rid: &BTreeSet<ValueId>,
     outer_last: &BTreeMap<ValueId, LastUseSite>,
+    moved_child_uses: &BTreeMap<RegionId, Vec<ValueId>>,
     liveness: &ModuleLiveness,
     borrows: &mut BorrowPlan,
     outcomes: &ModuleOutcomes,
@@ -70,6 +71,7 @@ pub(crate) fn plan_else_node(
         default_arm,
         owned_in_rid,
         outer_last,
+        moved_child_uses,
         liveness,
         borrows,
         outcomes,
@@ -110,18 +112,22 @@ fn plan_else_outer_restitutions(
     default_arm: Option<RegionId>,
     owned_in_rid: &BTreeSet<ValueId>,
     outer_last: &BTreeMap<ValueId, LastUseSite>,
+    moved_child_uses: &BTreeMap<RegionId, Vec<ValueId>>,
     liveness: &ModuleLiveness,
     borrows: &BorrowPlan,
     outcomes: &ModuleOutcomes,
     plan: &mut RestitutionPlan,
 ) {
-    let body_outer = liveness
-        .region(body)
-        .map_or(&[][..], |r| r.outer_live_in.as_slice())
-        .to_vec();
+    let eh_inputs_set: BTreeSet<ValueId> = eh_inputs.iter().copied().collect();
+    let mut body_outer: Vec<ValueId> = liveness.top_captures(body).to_vec();
+    if let Some(extra) = moved_child_uses.get(&body) {
+        body_outer.extend(extra.iter().copied());
+        body_outer.sort_unstable();
+        body_outer.dedup();
+    }
     for v in body_outer {
         if !owned_in_rid.contains(&v)
-            || eh_inputs.contains(&v)
+            || eh_inputs_set.contains(&v)
             || is_live_after_in(module, rid, liveness, outer_last, v, pos)
         {
             continue;
@@ -171,23 +177,19 @@ fn plan_else_fwd_restitutions(
     let Some(body_reg) = module.regions.get(body) else {
         return;
     };
+    let mut input_counts: BTreeMap<ValueId, usize> = BTreeMap::new();
+    for &x in eh_inputs {
+        *input_counts.entry(x).or_insert(0) += 1;
+    }
     for (k, &v) in eh_inputs.iter().enumerate() {
-        let captured_outer = liveness
-            .region(body)
-            .is_some_and(|r| r.outer_live_in.binary_search(&v).is_ok())
-            || arm_list.iter().any(|&(_, h_rid)| {
-                liveness
-                    .region(h_rid)
-                    .is_some_and(|r| r.outer_live_in.binary_search(&v).is_ok())
-            })
-            || default_arm.is_some_and(|d| {
-                liveness
-                    .region(d)
-                    .is_some_and(|r| r.outer_live_in.binary_search(&v).is_ok())
-            });
+        let captured_outer = liveness.region_subtree_uses(body, v)
+            || arm_list
+                .iter()
+                .any(|&(_, h_rid)| liveness.region_subtree_uses(h_rid, v))
+            || default_arm.is_some_and(|d| liveness.region_subtree_uses(d, v));
         if !owned_in_rid.contains(&v)
             || is_live_after_in(module, rid, liveness, outer_last, v, pos)
-            || eh_inputs.iter().filter(|&&x| x == v).count() != 1
+            || input_counts.get(&v).copied() != Some(1)
             || captured_outer
         {
             continue;
@@ -291,9 +293,7 @@ fn check_else_handlers_sound(
             ElseTarget::Fwd(k) => liveness
                 .region(h_rid)
                 .is_some_and(|r| r.live_in_params.contains(k + 1)),
-            ElseTarget::Outer(v) => liveness
-                .region(h_rid)
-                .is_some_and(|r| r.outer_live_in.binary_search(&v).is_ok()),
+            ElseTarget::Outer(v) => liveness.region_subtree_uses(h_rid, v),
         }
     };
     for &(atom, h_rid) in arm_list {
@@ -329,18 +329,17 @@ fn commit_else_restitute_outer(
 ) {
     let tag_set: BTreeSet<SymId> = tags.iter().copied().collect();
     plan.moved_outer.entry(eh_nid).or_default().push(v);
-    if let Some(bo) = plan.region_owned_outer.get_mut(body) {
-        bo.push(v);
-    }
+    plan.push_owned_outer(body, v);
     for &(atom, h_rid) in arm_list {
         if tag_set.contains(&atom) {
-            if let Some(rs) = plan.region_restituted.get_mut(h_rid) {
-                rs.push(RestituteEntry {
+            plan.push_restituted(
+                h_rid,
+                RestituteEntry {
                     value: v,
                     source_node: call_nid,
                     tag: atom,
-                });
-            }
+                },
+            );
         } else if let Some(dead) = plan.region_dead_values.get_mut(h_rid) {
             dead.insert(v);
         }
@@ -393,13 +392,14 @@ fn commit_else_restitute_fwd(
     for &(atom, h_rid) in arm_list {
         if let Some(&hp) = module.regions.get(h_rid).and_then(|r| r.params.get(k + 1)) {
             if tag_set.contains(&atom) {
-                if let Some(rs) = plan.region_restituted.get_mut(h_rid) {
-                    rs.push(RestituteEntry {
+                plan.push_restituted(
+                    h_rid,
+                    RestituteEntry {
                         value: hp,
                         source_node: call_nid,
                         tag: atom,
-                    });
-                }
+                    },
+                );
             } else if let Some(dead) = plan.region_dead_values.get_mut(h_rid) {
                 dead.insert(hp);
             }

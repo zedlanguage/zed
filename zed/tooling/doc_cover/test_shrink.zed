@@ -182,11 +182,11 @@ local eval_int_fail(x: int, mode: int, bound: int) -> bool =
         x != 0 && ((bound mod x) else #divByZero -> 1) == 0
     };
 
-// Binary-searches failing integer `x` strictly toward `0` in O(log |x|) steps.
-shrink_int_to_min(x: int, mode: int, bound: int) -> ShrinkIntResult =
-    if !eval_int_fail(x, mode, bound) {
+// Binary-searches failing integer `x` strictly toward `0` under caller predicate `fails`.
+shrink_int_by(x: int, fails: (int) -> bool) -> ShrinkIntResult =
+    if !fails(x) {
         ShrinkIntResult(original: x, minimal: x, steps: 0, failed: false)
-    } else if x == 0 || eval_int_fail(0, mode, bound) {
+    } else if x == 0 || fails(0) {
         ShrinkIntResult(original: x, minimal: 0, steps: 1, failed: true)
     } else {
         local st = loop {
@@ -195,13 +195,17 @@ shrink_int_to_min(x: int, mode: int, bound: int) -> ShrinkIntResult =
             initial steps = 1;
             while abs_diff(bad, good) > 1;
             local mid = good + ((bad - good) div 2);
-            local mid_fails = eval_int_fail(mid, mode, bound);
+            local mid_fails = fails(mid);
             bad' = if mid_fails { mid } else { bad };
             good' = if mid_fails { good } else { mid };
             steps' = steps + 1;
         };
         ShrinkIntResult(original: x, minimal: st.bad, steps: st.steps, failed: true)
     };
+
+// Binary-searches failing integer `x` strictly toward `0` in O(log |x|) steps.
+shrink_int_to_min(x: int, mode: int, bound: int) -> ShrinkIntResult =
+    shrink_int_by(x, v -> eval_int_fail(v, mode, bound));
 
 struct ShrinkPairResult {
     orig_a: int,
@@ -245,93 +249,109 @@ local list_sum_i(xs: [int]) -> int = loop {
     i' = i + 1;
 }.acc;
 
-// O(n log n) delta-debugging (`ddmin`) + element-wise binary shrinking for
-// failing list predicate `sum(xs) > sum_limit` (zero quadratic single-element deletion).
-shrink_list_sum_gt(xs: [int], sum_limit: int) -> ShrinkListResult = {
-    local total0 = list_sum_i(xs);
-    if total0 <= sum_limit {
+local list_without_range(xs: [int], s: int, e: int) -> [int] = loop {
+    initial i = 0;
+    initial out = [];
+    while i < xs.len;
+    out' = if i < s || i >= e { out.push(ts_get_i(xs, i, 0)) } else { out };
+    i' = i + 1;
+}.out;
+
+local ddmin_complements(p2b: [int], steps0: int, fails: ([int]) -> bool) -> ([int], int) = {
+    local st = loop {
+        initial cur = p2b;
+        initial gran = 2;
+        initial steps = steps0;
+        initial done = false;
+        while !done && cur.len > 1 && gran <= cur.len;
+        local scan = loop {
+            initial ci = 0;
+            initial hit = false;
+            initial next_cur = cur;
+            initial sc_steps = 0;
+            while ci < gran && !hit;
+            local s = ((ci * cur.len) div gran) else #divByZero -> 0;
+            local e = (((ci + 1) * cur.len) div gran) else #divByZero -> cur.len;
+            local cand = if e > s { list_without_range(cur, s, e) } else { cur };
+            local ok = e > s && cand.len < cur.len && fails(cand);
+            hit' = ok;
+            next_cur' = if ok { cand } else { next_cur };
+            sc_steps' = sc_steps + 1;
+            ci' = ci + 1;
+        };
+        cur' = scan.next_cur;
+        steps' = steps + scan.sc_steps;
+        gran' = if scan.hit {
+            local ng = if gran > 2 { gran - 1 } else { 2 };
+            if ng > scan.next_cur.len { scan.next_cur.len } else { ng }
+        } else if gran >= cur.len {
+            gran
+        } else {
+            local dbl = gran * 2;
+            if dbl > cur.len { cur.len } else { dbl }
+        };
+        done' = !scan.hit && gran >= cur.len;
+    };
+    (st.cur, st.steps)
+};
+
+// O(n log n) delta-debugging (`ddmin`) + element-wise binary shrinking under
+// an arbitrary caller-supplied failure predicate `fails`.
+shrink_list_by(xs: [int], fails: ([int]) -> bool) -> ShrinkListResult =
+    if !fails(xs) {
         ShrinkListResult(original_len: xs.len, minimal: xs, steps: 0, failed: false)
     } else {
-        // Phase 1: Halve slices (left half vs right half) in O(log n) passes -> O(n) total work.
+        // Phase 1: Halve slices (left half vs right half) in O(log n) passes -> O(n) work.
         local phase1 = loop {
             initial cur = xs;
-            initial cur_sum = total0;
             initial steps = 0;
             initial done = false;
             while !done && cur.len > 1;
             local half = cur.len div 2;
             local left = cur.slice(0, half);
-            local left_sum = list_sum_i(left);
-            local right_sum = cur_sum - left_sum;
-            local take_left = left_sum > sum_limit;
-            local take_right = !take_left && right_sum > sum_limit;
-            cur' = if take_left {
-                left
-            } else if take_right {
-                cur.slice(half, cur.len)
-            } else {
-                cur
-            };
-            cur_sum' = if take_left {
-                left_sum
-            } else if take_right {
-                right_sum
-            } else {
-                cur_sum
-            };
+            local take_left = fails(left);
+            local right = if take_left { left } else { cur.slice(half, cur.len) };
+            local take_right = !take_left && fails(right);
+            cur' = if take_left { left } else if take_right { right } else { cur };
             steps' = steps + 1;
             done' = !take_left && !take_right;
         };
-        // Phase 2: O(n) prefix + suffix binary-search trim (at most two slices total, zero O(n^2) loops).
+        // Phase 2: Binary-search prefix and suffix trim.
         local p1 = phase1.cur;
-        local pref = loop {
-            initial i = 0;
-            initial acc = 0;
-            initial out = [0];
-            while i < p1.len;
-            local nxt = acc + ts_get_i(p1, i, 0);
-            out' = out.push(nxt);
-            acc' = nxt;
-            i' = i + 1;
-        }.out;
         local trim_end = loop {
             initial lo = 1;
             initial hi = p1.len;
             initial steps = phase1.steps;
             while lo < hi;
             local mid = (lo + hi) div 2;
-            local ok = ts_get_i(pref, mid, 0) > sum_limit;
+            local ok = fails(p1.slice(0, mid));
             hi' = if ok { mid } else { hi };
             lo' = if ok { lo } else { mid + 1 };
             steps' = steps + 1;
         };
         local p2a = if trim_end.hi < p1.len { p1.slice(0, trim_end.hi) } else { p1 };
-        local p2a_sum = ts_get_i(pref, trim_end.hi, phase1.cur_sum);
         local trim_start = loop {
             initial lo = 0;
             initial hi = p2a.len - 1;
             initial steps = trim_end.steps;
             while lo < hi;
             local mid = (lo + hi + 1) div 2;
-            local rem_sum = p2a_sum - ts_get_i(pref, mid, 0);
-            lo' = if rem_sum > sum_limit { mid } else { lo };
-            hi' = if rem_sum > sum_limit { hi } else { mid - 1 };
+            local ok = fails(p2a.slice(mid, p2a.len));
+            lo' = if ok { mid } else { lo };
+            hi' = if ok { hi } else { mid - 1 };
             steps' = steps + 1;
         };
         local p2b = if trim_start.lo > 0 { p2a.slice(trim_start.lo, p2a.len) } else { p2a };
-        local p2b_sum = p2a_sum - ts_get_i(pref, trim_start.lo, 0);
-        // Phase 3: Binary-shrink each remaining element toward `0` while keeping `sum > sum_limit`.
+        local p2c = ddmin_complements(p2b, trim_start.steps, fails);
+        // Phase 3: Binary-shrink each remaining element toward `0`.
         local phase3 = loop {
             initial i = 0;
-            initial cur = p2b;
-            initial cur_sum = p2b_sum;
-            initial steps = trim_start.steps;
+            initial cur = p2c[0];
+            initial steps = p2c[1];
             while i < cur.len;
             local v = ts_get_i(cur, i, 0);
-            local rest_sum = cur_sum - v;
-            local s = shrink_int_to_min(v, 1, sum_limit + 1 - rest_sum);
+            local s = shrink_int_by(v, nv -> fails(cur.set(i, nv) else #outOfBounds -> cur));
             cur' = cur.set(i, s.minimal) else #outOfBounds -> cur;
-            cur_sum' = rest_sum + s.minimal;
             steps' = steps + s.steps;
             i' = i + 1;
         };
@@ -341,5 +361,9 @@ shrink_list_sum_gt(xs: [int], sum_limit: int) -> ShrinkListResult = {
             steps: phase3.steps,
             failed: true,
         )
-    }
-};
+    };
+
+// O(n log n) delta-debugging (`ddmin`) + element-wise binary shrinking for
+// failing list predicate `sum(xs) > sum_limit` (zero quadratic single-element deletion).
+shrink_list_sum_gt(xs: [int], sum_limit: int) -> ShrinkListResult =
+    shrink_list_by(xs, ys -> list_sum_i(ys) > sum_limit);

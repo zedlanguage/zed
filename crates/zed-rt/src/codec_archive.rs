@@ -10,6 +10,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
+
 pub mod bzip2;
 pub mod bzip2_enc;
 pub mod crc;
@@ -92,37 +94,22 @@ impl ArchiveEntry {
     }
 }
 
-/// Deterministic open-addressed `O(1)` zero-allocation archive entry index.
+/// Collision-resistant `O(1)` zero-allocation archive entry index.
 #[derive(Clone, Debug)]
 pub struct ArchiveIndex {
     entries: Vec<ArchiveEntry>,
-    slots: Vec<u32>,
-    mask: usize,
+    by_path: HashMap<String, usize>,
 }
 
 impl ArchiveIndex {
-    /// Builds an `O(1)` lookup index over `entries` using deterministic FNV-1a hashing.
+    /// Builds an `O(1)` lookup index over `entries` backed by randomized SipHash.
     #[must_use]
     pub fn from_entries(entries: Vec<ArchiveEntry>) -> Self {
-        let cap = (entries.len().saturating_mul(2)).next_power_of_two().max(4);
-        let mask = cap - 1;
-        let mut slots = vec![u32::MAX; cap];
+        let mut by_path = HashMap::with_capacity(entries.len());
         for (idx, ent) in entries.iter().enumerate() {
-            let mut pos = (fnv1a_64_str(&ent.path) as usize) & mask;
-            while slots[pos] != u32::MAX {
-                let existing = slots[pos] as usize;
-                if entries[existing].path == ent.path {
-                    break;
-                }
-                pos = (pos + 1) & mask;
-            }
-            slots[pos] = idx as u32;
+            by_path.insert(ent.path.clone(), idx);
         }
-        Self {
-            entries,
-            slots,
-            mask,
-        }
+        Self { entries, by_path }
     }
 
     /// Returns all entries in archive order.
@@ -146,18 +133,9 @@ impl ArchiveIndex {
     /// Zero-allocation `O(1)` lookup by exact normalized path (no allocations on hit or miss).
     #[must_use]
     pub fn get_exact(&self, normalized_path: &str) -> Option<&ArchiveEntry> {
-        let mut pos = (fnv1a_64_str(normalized_path) as usize) & self.mask;
-        loop {
-            let slot = self.slots[pos];
-            if slot == u32::MAX {
-                return None;
-            }
-            let ent = &self.entries[slot as usize];
-            if ent.path == normalized_path {
-                return Some(ent);
-            }
-            pos = (pos + 1) & self.mask;
-        }
+        self.by_path
+            .get(normalized_path)
+            .and_then(|&idx| self.entries.get(idx))
     }
 
     /// Normalizes `path` (enforcing ZipSlip checks) and performs an `O(1)` lookup.

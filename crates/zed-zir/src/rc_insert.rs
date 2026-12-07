@@ -7,15 +7,17 @@
 //! extended with §2.4.1 outcome-conditioned argument restitution and §2.4.2
 //! residual-shell field dismantling.
 
+mod scratch;
+
 use std::collections::BTreeMap;
 
-use zed_ds::{BitSet, DenseMap, Id};
+use zed_ds::{DenseMap, Id};
 
 use crate::error::ZirError;
 use crate::facts::AliasClass;
 use crate::ir::{NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule};
 pub use crate::rc_alias::apply_alias_facts;
-use crate::rc_alias::refine_all_aliases;
+use crate::rc_alias::{input_alias, refine_all_aliases};
 use crate::rc_borrow::{BorrowPlan, infer_borrows_with_liveness, value_needs_rc};
 use crate::rc_dismantle::{DismantleCtx, plan_module_dismantle};
 use crate::rc_liveness::{LastUseSite, ModuleLiveness, analyze_liveness, collect_child_regions};
@@ -29,6 +31,8 @@ use crate::rc_reuse::{RcOp, infer_value_layouts, run_module_reuse_pairing};
 use crate::rc_verify::check_no_uncaptured_lambda_refs;
 pub use crate::rc_verify::verify_rc_balance;
 use crate::validate::validate_module;
+
+use self::scratch::RegionInsertScratch;
 
 /// Computes a complete, exact Perceus borrow, RC insertion, outcome restitution,
 /// dying-aggregate dismantle, alias refinement, and in-place reuse plan for `module`.
@@ -128,7 +132,7 @@ fn init_module_buffers(module: &ZirModule) -> ModuleBuffers {
     for (vid, _) in module.values.iter_enumerated() {
         let alias = module
             .edge_fact(vid)
-            .map_or(AliasClass::Unknown, |f| f.alias);
+            .map_or(AliasClass::Unknown, input_alias);
         inferred_alias.insert(vid, alias);
     }
     ModuleBuffers {
@@ -169,47 +173,26 @@ fn assemble_node_ops(
     node_ops
 }
 
-struct RegionInsertScratch {
-    stamp: Vec<u64>,
-    cur_stamp: u64,
-    owned_cnt: Vec<u32>,
-    borrow_cnt: Vec<u32>,
-    used_vals: Vec<ValueId>,
-    was_duped: BitSet,
-}
-
-impl RegionInsertScratch {
-    fn new(v_count: usize) -> Self {
-        Self {
-            stamp: vec![0u64; v_count],
-            cur_stamp: 0,
-            owned_cnt: vec![0u32; v_count],
-            borrow_cnt: vec![0u32; v_count],
-            used_vals: Vec::new(),
-            was_duped: BitSet::with_capacity(v_count),
-        }
-    }
-
-    fn begin_step(&mut self) {
-        self.cur_stamp += 1;
-        self.used_vals.clear();
-    }
-
-    fn tally(&mut self, vid: ValueId, mode: OwnershipMode) {
-        let idx = vid.index();
-        if self.stamp[idx] != self.cur_stamp {
-            self.stamp[idx] = self.cur_stamp;
-            self.owned_cnt[idx] = 0;
-            self.borrow_cnt[idx] = 0;
-            self.used_vals.push(vid);
-        }
-        match mode {
-            OwnershipMode::Owned => self.owned_cnt[idx] = self.owned_cnt[idx].saturating_add(1),
-            OwnershipMode::Borrowed => {
-                self.borrow_cnt[idx] = self.borrow_cnt[idx].saturating_add(1);
+fn collect_tracked_outer(pctx: &RegionPlanCtx<'_>, rid: RegionId) -> Vec<ValueId> {
+    let mut tracked_outer: Vec<ValueId> = pctx
+        .rest
+        .region_owned_outer
+        .get(rid)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(rs) = pctx.rest.region_restituted.get(rid) {
+        for r in rs {
+            if pctx
+                .module
+                .values
+                .get(r.value)
+                .is_some_and(|d| d.region != rid)
+            {
+                tracked_outer.push(r.value);
             }
         }
     }
+    tracked_outer
 }
 
 fn plan_single_region(
@@ -229,26 +212,17 @@ fn plan_single_region(
         .region(rid)
         .ok_or(RcPlanError::MissingRegionPlan { region: rid })?;
     let param_modes = pctx.borrows.region_params(rid).to_vec();
-
-    let mut tracked_outer: Vec<ValueId> = pctx
-        .rest
-        .region_owned_outer
-        .get(rid)
-        .cloned()
-        .unwrap_or_default();
-    if let Some(rs) = pctx.rest.region_restituted.get(rid) {
-        for r in rs {
-            if pctx
-                .module
-                .values
-                .get(r.value)
-                .is_some_and(|d| d.region != rid)
-            {
-                tracked_outer.push(r.value);
-            }
-        }
-    }
-    let outer_last = compute_local_outer_last_use(pctx.module, rid, pctx.liveness, &tracked_outer);
+    let tracked_outer = collect_tracked_outer(pctx, rid);
+    let moved_child_uses = pctx
+        .liveness
+        .collect_child_uses_for_tracked(rid, &tracked_outer);
+    let outer_last = compute_local_outer_last_use(
+        pctx.module,
+        rid,
+        pctx.liveness,
+        &tracked_outer,
+        &moved_child_uses,
+    );
     let entry_ops = build_region_entry_ops(
         pctx.module,
         rid,
@@ -258,12 +232,18 @@ fn plan_single_region(
         pctx.rest,
         &outer_last,
     );
-
     for (pos_usize, &nid) in reg_live.node_order.iter().enumerate() {
         let pos = u32::try_from(pos_usize).unwrap_or(u32::MAX);
-        plan_single_node(pctx, rid, nid, pos, &param_modes, &outer_last)?;
+        plan_single_node(
+            pctx,
+            rid,
+            nid,
+            pos,
+            &param_modes,
+            &outer_last,
+            &moved_child_uses,
+        )?;
     }
-
     let exit_ops = plan_region_exit(
         pctx.module,
         rid,
@@ -370,8 +350,9 @@ fn plan_single_node(
     pos: u32,
     param_modes: &[OwnershipMode],
     outer_last: &BTreeMap<ValueId, LastUseSite>,
+    moved_child_uses: &BTreeMap<RegionId, Vec<ValueId>>,
 ) -> Result<(), RcPlanError> {
-    tally_node_uses(pctx, rid, nid)?;
+    tally_node_uses(pctx, rid, nid, moved_child_uses)?;
     if let (Some(pre), Some(post)) = (pctx.pre_map.get_mut(nid), pctx.post_map.get_mut(nid)) {
         let src_moves = pctx.rest.gamma_source_moves.get(&nid);
         for &vid in &pctx.scratch.used_vals {
@@ -419,6 +400,7 @@ fn tally_node_uses(
     pctx: &mut RegionPlanCtx<'_>,
     rid: RegionId,
     nid: NodeId,
+    moved_child_uses: &BTreeMap<RegionId, Vec<ValueId>>,
 ) -> Result<(), RcPlanError> {
     let node = pctx
         .module
@@ -438,6 +420,7 @@ fn tally_node_uses(
         .map_or(&[][..], Vec::as_slice);
 
     pctx.scratch.begin_step();
+    pctx.scratch.mark_moved(moved_outer);
     for (slot, &inp) in inputs.iter().enumerate() {
         if value_needs_rc(pctx.module, inp) && !consumed_by_src.is_some_and(|s| s.contains(&inp)) {
             let mode = in_modes
@@ -462,14 +445,13 @@ fn tally_node_uses(
     pctx.child_buf.clear();
     collect_child_regions(pctx.module, node.kind, pctx.child_buf)?;
     for &child in pctx.child_buf.iter() {
-        if let Some(child_live) = pctx.liveness.region(child) {
-            for &ov in &child_live.outer_live_in {
-                if value_needs_rc(pctx.module, ov)
-                    && !moved_outer.contains(&ov)
-                    && !consumed_by_src.is_some_and(|s| s.contains(&ov))
-                {
-                    pctx.scratch.tally(ov, OwnershipMode::Borrowed);
-                }
+        let extra = moved_child_uses.get(&child).map_or(&[][..], Vec::as_slice);
+        for &ov in pctx.liveness.top_captures(child).iter().chain(extra.iter()) {
+            if value_needs_rc(pctx.module, ov)
+                && !pctx.scratch.is_moved(ov)
+                && !consumed_by_src.is_some_and(|s| s.contains(&ov))
+            {
+                pctx.scratch.tally(ov, OwnershipMode::Borrowed);
             }
         }
     }

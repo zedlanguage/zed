@@ -3,11 +3,31 @@
 use std::fmt::Write as _;
 
 use zed_intern::{Interner, SymId};
-use zed_num::{CanonF32, CanonF64};
+use zed_num::{CanonF32, CanonF64, Int};
 
 use crate::error::{CodecError, ZirError};
 use crate::facts::ZirType;
 use crate::ir::{ApplyTarget, ConstVal, Node, NodeKind, PortOp, PrimOp, ZirModule};
+
+/// Bit-length threshold above which integers serialize in linear-time `#x<hex>` form
+/// (~4,094 decimal digits, safely below [`crate::codec_text_lex::MAX_DECIMAL_DIGITS`]).
+const HEX_INT_BIT_THRESHOLD: u64 = 13_600;
+
+/// Formats `val` in decimal when compact (`bit_len() <= 13_600`) or linear-time
+/// `#x<hex>` / `-#x<hex>` for wide integers.
+pub(crate) fn write_int_text(out: &mut String, val: &Int) {
+    if val.bit_len() > HEX_INT_BIT_THRESHOLD {
+        if val.is_negative() {
+            out.push_str("-#x");
+        } else {
+            out.push_str("#x");
+        }
+        let hex = val.to_bigint().magnitude().to_str_radix(16);
+        out.push_str(&hex);
+    } else {
+        let _ = write!(out, "{val}");
+    }
+}
 
 pub(crate) fn write_const_val(out: &mut String, val: &ConstVal, interner: &Interner) {
     match val {
@@ -16,10 +36,16 @@ pub(crate) fn write_const_val(out: &mut String, val: &ConstVal, interner: &Inter
             let _ = write!(out, "(bool {b})");
         }
         ConstVal::Int(i) => {
-            let _ = write!(out, "(int {i})");
+            out.push_str("(int ");
+            write_int_text(out, i);
+            out.push(')');
         }
         ConstVal::Rat(r) => {
-            let _ = write!(out, "(rat {}/{})", r.num_ref(), r.den_ref());
+            out.push_str("(rat ");
+            write_int_text(out, r.num_ref());
+            out.push('/');
+            write_int_text(out, r.den_ref());
+            out.push(')');
         }
         ConstVal::F64(f) => {
             out.push_str("(f64 ");

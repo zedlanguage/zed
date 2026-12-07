@@ -181,6 +181,12 @@ struct AstMutSite {
     is_declared_const: bool,
     is_under_neg: bool,
     is_law_clause: bool,
+    subtree_hash: int = 0,
+    witness_digest: int = 0,
+    root_is_binary_sub: bool = false,
+    lhs_negated: bool = false,
+    rhs_negated: bool = false,
+    cond_negated: bool = false,
 }
 
 struct Mutant {
@@ -190,6 +196,8 @@ struct Mutant {
     orig_op: int,
     mut_code: int,
     suppression_hash: int,
+    subtree_hash: int = 0,
+    witness_digest: int = 0,
 }
 
 type MutantOutcome =
@@ -212,16 +220,34 @@ struct MutateReport {
 }
 
 local mut_mask42() -> int = 4398046511103;
-local mut_mix(st: int, v: int) -> int =
-    bitAnd(bitXor(bitAnd(st, mut_mask42()), bitAnd(v, mut_mask42())) * 1000003 + 1469598103, mut_mask42());
+local mut_mix_word(st: int, w: int) -> int =
+    bitAnd(bitXor(bitAnd(st, mut_mask42()), w) * 1000003 + 1469598103, mut_mask42());
+local mut_mix(st: int, v: int) -> int = loop {
+    initial h = mut_mix_word(st, if v < 0 { 1 } else { 0 });
+    initial x = abs(v);
+    initial first = true;
+    while first || x > 0;
+    h' = mut_mix_word(h, bitAnd(x, mut_mask42()));
+    x' = shr(x, 42);
+    first' = false;
+}.h;
 
 // Stable suppression hash binding rule ID, canonical AST site ID, original op,
-// and mutant operator code so any edit to the site invalidates suppression.
-mutant_suppression_hash(rule_id: int, site_id: int, orig_op: int, mut_code: int) -> int = {
+// mutant operator code, canonical subtree hash, and witness digest.
+mutant_suppression_hash(
+    rule_id: int,
+    site_id: int,
+    orig_op: int,
+    mut_code: int,
+    subtree_hash: int = 0,
+    witness_digest: int = 0,
+) -> int = {
     local h0 = mut_mix(2199023255579, rule_id);
     local h1 = mut_mix(h0, site_id);
     local h2 = mut_mix(h1, orig_op);
-    mut_mix(h2, mut_code)
+    local h3 = mut_mix(h2, mut_code);
+    local h4 = mut_mix(h3, subtree_hash);
+    mut_mix(h4, witness_digest)
 };
 
 local empty_mutants() -> [Mutant] = [];
@@ -245,30 +271,38 @@ local dummy_mutant() -> Mutant = Mutant(
     suppression_hash: 0,
 );
 
-local push_mut(acc: [Mutant], site_id: int, rule_id: int, orig_op: int, mut_code: int) -> [Mutant] =
+local push_mut(acc: [Mutant], s: AstMutSite, rule_id: int, mut_code: int) -> [Mutant] =
     acc.push(Mutant(
         mutant_id: acc.len,
-        site_id: site_id,
+        site_id: s.site_id,
         rule_id: rule_id,
-        orig_op: orig_op,
+        orig_op: s.op_kind,
         mut_code: mut_code,
-        suppression_hash: mutant_suppression_hash(rule_id, site_id, orig_op, mut_code),
+        suppression_hash: mutant_suppression_hash(
+            rule_id,
+            s.site_id,
+            s.op_kind,
+            mut_code,
+            s.subtree_hash,
+            s.witness_digest,
+        ),
+        subtree_hash: s.subtree_hash,
+        witness_digest: s.witness_digest,
     ));
 
 local emit_site_mutants(acc: [Mutant], s: AstMutSite) -> [Mutant] = {
     local op = s.op_kind;
-    local sid = s.site_id;
     if op >= 1 && op <= 6 {
         // H1: strictness neighbor (`<` <-> `<=`, `>` <-> `>=`, `==` <-> `!=`)
         local h1_code = if (op mod 2) == 1 { op + 1 } else { op - 1 };
-        local m1 = push_mut(acc, sid, 1, op, h1_code);
+        local m1 = push_mut(acc, s, 1, h1_code);
         if op <= 4 && s.is_int && !s.rhs_is_lit {
             // H2: integer bound shift ±1
-            push_mut(m1, sid, 2, op, 100 + op)
+            push_mut(m1, s, 2, 100 + op)
         } else if op <= 4 && !s.is_int {
             // H3: non-int reversed comparison (`<` <-> `>`, `<=` <-> `>=`)
             local rev = if op <= 2 { op + 2 } else { op - 2 };
-            push_mut(m1, sid, 3, op, rev)
+            push_mut(m1, s, 3, rev)
         } else {
             m1
         }
@@ -277,54 +311,56 @@ local emit_site_mutants(acc: [Mutant], s: AstMutSite) -> [Mutant] = {
         if s.is_declared_const {
             acc
         } else {
-            push_mut(push_mut(acc, sid, 4, op, 401), sid, 4, op, 402)
+            push_mut(push_mut(acc, s, 4, 401), s, 4, 402)
         }
     } else if op == 8 {
         // H5: remove written unary `-`
-        push_mut(acc, sid, 5, op, 501)
+        push_mut(acc, s, 5, 501)
     } else if op == 9 {
-        // H6: insert unary negation at arithmetic root (exempting under unary `-`)
-        if s.is_under_neg { acc } else { push_mut(acc, sid, 6, op, 601) }
+        // H6: insert unary negation at arithmetic root (exempting under unary `-` or binary `-` root)
+        if s.is_under_neg || s.root_is_binary_sub { acc } else { push_mut(acc, s, 6, 601) }
     } else if op == 10 || op == 11 {
-        // H7: `&&` <-> `||`, drop lhs, drop rhs, negate lhs, negate rhs
+        // H7: `&&` <-> `||`, drop lhs, drop rhs, negate lhs/rhs unless already negated
         local sw = if op == 10 { 11 } else { 10 };
-        local m1 = push_mut(acc, sid, 7, op, sw);
-        local m2 = push_mut(push_mut(m1, sid, 7, op, 701), sid, 7, op, 702);
-        push_mut(push_mut(m2, sid, 7, op, 703), sid, 7, op, 704)
+        local m1 = push_mut(acc, s, 7, sw);
+        local m2 = push_mut(push_mut(m1, s, 7, 701), s, 7, 702);
+        local m3 = if s.lhs_negated { m2 } else { push_mut(m2, s, 7, 703) };
+        if s.rhs_negated { m3 } else { push_mut(m3, s, 7, 704) }
     } else if op == 12 {
         // H8: remove written `!`
-        push_mut(acc, sid, 8, op, 801)
+        push_mut(acc, s, 8, 801)
     } else if op == 13 {
-        // H9: `if c { a } else { b }` -> `a`, `b`, `!c`
-        push_mut(push_mut(push_mut(acc, sid, 9, op, 901), sid, 9, op, 902), sid, 9, op, 903)
+        // H9: `if c { a } else { b }` -> `a`, `b`, `!c` (unless `c` is already `!`)
+        local m1 = push_mut(push_mut(acc, s, 9, 901), s, 9, 902);
+        if s.cond_negated { m1 } else { push_mut(m1, s, 9, 903) }
     } else if op >= 14 && op <= 21 {
         // H10 (`+` <-> `-`, `*` <-> `/`, `div` <-> `mod`) + H11 (non-commutative operand swap)
         local m1 = if op == 14 {
-            push_mut(acc, sid, 10, op, 15)
+            push_mut(acc, s, 10, 15)
         } else if op == 15 {
-            push_mut(acc, sid, 10, op, 14)
+            push_mut(acc, s, 10, 14)
         } else if op == 16 {
-            push_mut(acc, sid, 10, op, 17)
+            push_mut(acc, s, 10, 17)
         } else if op == 17 {
-            push_mut(acc, sid, 10, op, 16)
+            push_mut(acc, s, 10, 16)
         } else if op == 18 {
-            push_mut(acc, sid, 10, op, 19)
+            push_mut(acc, s, 10, 19)
         } else if op == 19 {
-            push_mut(acc, sid, 10, op, 18)
+            push_mut(acc, s, 10, 18)
         } else {
             acc
         };
         if op == 15 || op == 17 || op == 18 || op == 19 || op == 20 || op == 21 {
-            push_mut(m1, sid, 11, op, 1100 + op)
+            push_mut(m1, s, 11, 1100 + op)
         } else {
             m1
         }
     } else if op == 22 || op == 23 {
         // H12: range `..<` <-> `..=`
-        push_mut(acc, sid, 12, op, if op == 22 { 23 } else { 22 })
+        push_mut(acc, s, 12, if op == 22 { 23 } else { 22 })
     } else if op == 24 {
         // H13: drop `match` arm guard
-        push_mut(acc, sid, 13, op, 1301)
+        push_mut(acc, s, 13, 1301)
     } else {
         acc
     }

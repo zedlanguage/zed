@@ -15,6 +15,7 @@ vfsc_err_budget_inflated() -> int = 8;
 vfsc_err_missing_temp_cap() -> int = 9;
 vfsc_err_closed() -> int = 10;
 vfsc_err_unsupported() -> int = 11;
+vfsc_err_dup_handle() -> int = 12;
 
 vfsc_hint_single_seq() -> int = 0;
 vfsc_hint_repeated() -> int = 1;
@@ -42,6 +43,7 @@ struct VfsTracker {
     cache_hits: int,
     cache_misses: int,
     cache_evictions: int,
+    live_rc: Map(int, int),
 }
 
 struct VfsTrackedHandle {
@@ -50,6 +52,12 @@ struct VfsTrackedHandle {
     closed: bool,
     rc: int,
     byte_len: int,
+}
+
+struct VfsCloneRes {
+    err: int,
+    tr: VfsTracker,
+    h: VfsTrackedHandle,
 }
 
 struct VfsBudgetConfig {
@@ -100,7 +108,7 @@ vfsc_tracker_new() -> VfsTracker =
         live_spill_files: 0, total_spill_created: 0, total_spill_unlinked: 0,
         live_spill_bytes: 0, zero_copy_slices: 0, bytes_copied_to_mem: 0,
         bytes_spilled_to_disk: 0, decompression_count: 0,
-        cache_hits: 0, cache_misses: 0, cache_evictions: 0,
+        cache_hits: 0, cache_misses: 0, cache_evictions: 0, live_rc: Map(),
     );
 
 vfsc_budget_default() -> VfsBudgetConfig =
@@ -124,12 +132,20 @@ vfsc_policy_default() -> VfsCachePolicy =
     );
 
 vfsc_open_fd(tr: VfsTracker, max_open_fds: int, byte_len: int, hid: int) -> (int, VfsTracker, VfsTrackedHandle) =
-    if tr.open_fds + 1 > max_open_fds {
+    if (tr.live_rc[hid] else #notFound -> 0) > 0 {
+        (
+            vfsc_err_dup_handle(), tr,
+            VfsTrackedHandle(handle_id: hid, is_spill: false, closed: true, rc: 0, byte_len: 0),
+        )
+    } else if tr.open_fds + 1 > max_open_fds {
         (vfsc_err_budget_fds(), tr, VfsTrackedHandle(handle_id: hid, is_spill: false, closed: true, rc: 0, byte_len: 0))
     } else {
         local no = tr.open_fds + 1;
         local pk = if no > tr.peak_open_fds { no } else { tr.peak_open_fds };
-        local nt = tr with { open_fds = no, peak_open_fds = pk, total_fds_opened = tr.total_fds_opened + 1 };
+        local nt = tr with {
+            open_fds = no, peak_open_fds = pk, total_fds_opened = tr.total_fds_opened + 1,
+            live_rc = tr.live_rc.set(hid, 1),
+        };
         (0, nt, VfsTrackedHandle(handle_id: hid, is_spill: false, closed: false, rc: 1, byte_len: byte_len))
     };
 
@@ -139,6 +155,8 @@ vfsc_open_spill(
     local empty_h = VfsTrackedHandle(handle_id: hid, is_spill: true, closed: true, rc: 0, byte_len: 0);
     if !has_cap {
         (vfsc_err_missing_temp_cap(), tr, empty_h)
+    } else if (tr.live_rc[hid] else #notFound -> 0) > 0 {
+        (vfsc_err_dup_handle(), tr, empty_h)
     } else if tr.open_fds + 1 > max_open_fds {
         (vfsc_err_budget_fds(), tr, empty_h)
     } else if byte_len < 0 || byte_len > max_spill_bytes - tr.live_spill_bytes {
@@ -147,46 +165,61 @@ vfsc_open_spill(
         local no = tr.open_fds + 1;
         local pk = if no > tr.peak_open_fds { no } else { tr.peak_open_fds };
         local nt = tr with {
-            open_fds = no,
-            peak_open_fds = pk,
-            total_fds_opened = tr.total_fds_opened + 1,
-            live_spill_files = tr.live_spill_files + 1,
-            total_spill_created = tr.total_spill_created + 1,
+            open_fds = no, peak_open_fds = pk, total_fds_opened = tr.total_fds_opened + 1,
+            live_spill_files = tr.live_spill_files + 1, total_spill_created = tr.total_spill_created + 1,
             live_spill_bytes = tr.live_spill_bytes + byte_len,
             bytes_spilled_to_disk = tr.bytes_spilled_to_disk + byte_len,
+            live_rc = tr.live_rc.set(hid, 1),
         };
         (0, nt, VfsTrackedHandle(handle_id: hid, is_spill: true, closed: false, rc: 1, byte_len: byte_len))
     }
 };
 
-vfsc_clone_handle(h: VfsTrackedHandle) -> VfsTrackedHandle = h with { rc = h.rc + 1 };
-
-vfsc_close_once(tr: VfsTracker, h: VfsTrackedHandle) -> (bool, VfsTracker, VfsTrackedHandle) =
-    if h.closed {
-        (false, tr, h)
+vfsc_clone_handle(tr: VfsTracker, h: VfsTrackedHandle) -> VfsCloneRes = {
+    local cur = tr.live_rc[h.handle_id] else #notFound -> 0;
+    if cur < 1 {
+        VfsCloneRes(err: vfsc_err_closed(), tr: tr, h: h with { closed = true, rc = 0 })
     } else {
-        local t1 = tr with { open_fds = tr.open_fds - 1, total_fds_closed = tr.total_fds_closed + 1 };
-        local t2 = if h.is_spill {
-            t1 with {
-                live_spill_files = t1.live_spill_files - 1,
-                total_spill_unlinked = t1.total_spill_unlinked + 1,
-                live_spill_bytes = t1.live_spill_bytes - h.byte_len,
-            }
-        } else { t1 };
-        (true, t2, h with { closed = true })
-    };
+        local nrc = cur + 1;
+        VfsCloneRes(
+            err: 0, tr: tr with { live_rc = tr.live_rc.set(h.handle_id, nrc) }, h: h with { rc = nrc },
+        )
+    }
+};
+
+vfsc_close_once(tr: VfsTracker, h: VfsTrackedHandle) -> (bool, VfsTracker, VfsTrackedHandle) = {
+    local cur = tr.live_rc[h.handle_id] else #notFound -> 0;
+    if cur < 1 {
+        (false, tr, h with { closed = true, rc = 0 })
+    } else {
+        local t2 = tr with {
+            open_fds = tr.open_fds - 1, total_fds_closed = tr.total_fds_closed + 1,
+            live_spill_files = if h.is_spill { tr.live_spill_files - 1 } else { tr.live_spill_files },
+            total_spill_unlinked = if h.is_spill {
+                tr.total_spill_unlinked + 1
+            } else { tr.total_spill_unlinked },
+            live_spill_bytes = if h.is_spill {
+                tr.live_spill_bytes - h.byte_len
+            } else { tr.live_spill_bytes },
+            live_rc = tr.live_rc.remove(h.handle_id),
+        };
+        (true, t2, h with { closed = true, rc = 0 })
+    }
+};
 
 vfsc_on_error(h: VfsTrackedHandle, err_code: int) -> VfsTrackedHandle =
     if err_code == 0 { h } else { h };
 
 vfsc_release_handle(tr: VfsTracker, h: VfsTrackedHandle) -> (VfsTracker, VfsTrackedHandle) = {
-    local nrc = if h.rc > 0 { h.rc - 1 } else { 0 };
-    local h1 = h with { rc = nrc };
-    if nrc == 0 {
-        local cl = vfsc_close_once(tr, h1);
+    local cur = tr.live_rc[h.handle_id] else #notFound -> 0;
+    if cur < 1 {
+        (tr, h with { closed = true, rc = 0 })
+    } else if cur == 1 {
+        local cl = vfsc_close_once(tr, h);
         (cl[1], cl[2])
     } else {
-        (tr, h1)
+        local nrc = cur - 1;
+        (tr with { live_rc = tr.live_rc.set(h.handle_id, nrc) }, h with { rc = nrc })
     }
 };
 
@@ -427,11 +460,12 @@ vfsc_bench_lru_evict_logn(c: VfsLruCache, reps: int) -> int = {
 vfsc_self_check() -> int = {
     local tr0 = vfsc_tracker_new();
     local op = vfsc_open_spill(tr0, true, 4, 4096, 512, 7);
-    local h_shared = vfsc_clone_handle(op[2]);
-    local h_err = vfsc_on_error(h_shared, vfsc_err_oob());
-    local r1 = vfsc_release_handle(op[1], h_err);
-    local r2 = vfsc_release_handle(r1[0], r1[1]);
-    local cl_dup = vfsc_close_once(r2[0], r2[1]);
+    local cl_res = vfsc_clone_handle(op[1], op[2]);
+    local h_err = vfsc_on_error(cl_res.h, vfsc_err_oob());
+    local r1 = vfsc_release_handle(cl_res.tr, op[2]);
+    local r2 = vfsc_release_handle(r1[0], h_err);
+    local r3 = vfsc_release_handle(r2[0], h_err);
+    local cl_dup = vfsc_close_once(r3[0], r3[1]);
     local c0 = vfsc_lru_new(100);
     local c1 = vfsc_lru_insert(c0, 10, 50)[0];
     local c2 = vfsc_lru_insert(c1, 20, 50)[0];
@@ -441,7 +475,8 @@ vfsc_self_check() -> int = {
     local pol = vfsc_policy_default();
     local p_zc = vfsc_decide_materialization(pol, true, 1000000, vfsc_hint_random(), 1);
     local p_no = vfsc_decide_materialization(pol, false, 1000000, vfsc_hint_random(), 1);
-    if op[0] == 0 && r2[0].open_fds == 0 && r2[0].live_spill_files == 0 && !cl_dup[0]
+    if op[0] == 0 && cl_res.err == 0 && r1[0].open_fds == 1 && r3[0].open_fds == 0
+        && r3[0].live_spill_files == 0 && r3[0].total_fds_closed == 1 && !cl_dup[0]
         && g1[1] && c3[1] == 1 && !g2[1] && vfsc_lru_peek_min_key(g2[0]) == 10
         && g2[0].hits == 1 && g2[0].misses == 1
         && p_zc[0] == 0 && p_zc[1] == vfsc_plan_zero_copy()

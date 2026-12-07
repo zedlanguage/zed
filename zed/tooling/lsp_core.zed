@@ -398,17 +398,37 @@ lsp_nat_str(n: int, acc: Utf8String) -> Utf8String =
 lsp_int_str(n: int) -> Utf8String =
     if n < 0 { "-" ++ lsp_nat_str(-n, "") } else { lsp_nat_str(n, "") };
 
+local lsp_nat_bytes(n: int[0..], acc: Bytes) -> Bytes =
+    if n < 10 { Bytes(48 + n) ++ acc } else { lsp_nat_bytes(n div 10, Bytes(48 + (n mod 10)) ++ acc) };
+
+lsp_int_bytes(n: int) -> Bytes =
+    if n < 0 { Bytes(45) ++ lsp_nat_bytes(-n, Bytes()) } else { lsp_nat_bytes(n, Bytes()) };
+
 lsp_format_jsonrpc_ok(req_id: int, published: int, patched: int) -> Utf8String =
     "{\"jsonrpc\":\"2.0\",\"id\":" ++ lsp_int_str(req_id)
         ++ ",\"result\":{\"published\":" ++ lsp_int_str(published)
         ++ ",\"patched\":" ++ lsp_int_str(patched) ++ "}}";
 
+lsp_format_jsonrpc_ok_bytes(req_id: int, published: int, patched: int) -> Bytes =
+    Bytes(123, 34, 106, 115, 111, 110, 114, 112, 99, 34, 58, 34, 50, 46, 48, 34, 44, 34, 105, 100, 34, 58)
+        ++ lsp_int_bytes(req_id)
+        ++ Bytes(44, 34, 114, 101, 115, 117, 108, 116, 34, 58, 123)
+        ++ Bytes(34, 112, 117, 98, 108, 105, 115, 104, 101, 100, 34, 58)
+        ++ lsp_int_bytes(published)
+        ++ Bytes(44, 34, 112, 97, 116, 99, 104, 101, 100, 34, 58)
+        ++ lsp_int_bytes(patched)
+        ++ Bytes(125, 125);
+
 lsp_format_jsonrpc_err(req_id: int, code: int) -> Utf8String =
     "{\"jsonrpc\":\"2.0\",\"id\":" ++ lsp_int_str(req_id)
         ++ ",\"error\":{\"code\":" ++ lsp_int_str(code) ++ "}}";
 
-lsp_frame_envelope(body: Utf8String) -> Utf8String =
-    "Content-Length: " ++ lsp_int_str(body.len) ++ "\r\n\r\n" ++ body;
+// Frames raw UTF-8 wire bytes with an exact byte-length LSP Content-Length header.
+lsp_frame_envelope(body: Bytes) -> Bytes =
+    Bytes(67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32)
+        ++ lsp_int_bytes(body.len)
+        ++ Bytes(13, 10, 13, 10)
+        ++ body;
 
 lsp_lookup_doc_open(srv: LspServer, doc_id: int) -> int =
     if doc_id < 0 || doc_id >= srv.max_docs { -1 } else { lsp_get(srv.open_state, doc_id, 0) };

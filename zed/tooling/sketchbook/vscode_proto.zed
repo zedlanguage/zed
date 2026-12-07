@@ -87,22 +87,62 @@ vsp_ascii_byte(b: int) -> Utf8String = match b {
     118 -> "v", 119 -> "w", 120 -> "x", 121 -> "y", 122 -> "z", _ -> "?",
 };
 
-// RFC-8259 string escaper returning a quoted JSON string literal.
+local vsp_hex4(v: int) -> Utf8String =
+    "\\u" ++ vsp_hex_nibble((v div 4096) mod 16) ++ vsp_hex_nibble((v div 256) mod 16)
+        ++ vsp_hex_nibble((v div 16) mod 16) ++ vsp_hex_nibble(v mod 16);
+
+local vsp_escape_cp(cp: int) -> Utf8String =
+    if cp <= 65535 {
+        vsp_hex4(cp)
+    } else {
+        local u = cp - 65536;
+        vsp_hex4(55296 + (u div 1024)) ++ vsp_hex4(56320 + (u mod 1024))
+    };
+
+local vsp_utf8_at(bs: Bytes, i: int) -> (int, int) = {
+    local n = bs.len;
+    local b0 = vsp_byte(bs, i);
+    if b0 < 128 { (b0, 1) }
+    else if b0 >= 194 && b0 <= 223 && i + 1 < n {
+        local b1 = vsp_byte(bs, i + 1);
+        if b1 >= 128 && b1 <= 191 { ((b0 - 192) * 64 + (b1 - 128), 2) } else { (65533, 1) }
+    } else if b0 >= 224 && b0 <= 239 && i + 2 < n {
+        local b1 = vsp_byte(bs, i + 1);
+        local b2 = vsp_byte(bs, i + 2);
+        local cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128);
+        if b1 >= 128 && b1 <= 191 && b2 >= 128 && b2 <= 191
+            && cp >= 2048 && !(cp >= 55296 && cp <= 57343)
+        { (cp, 3) } else { (65533, 1) }
+    } else if b0 >= 240 && b0 <= 244 && i + 3 < n {
+        local b1 = vsp_byte(bs, i + 1);
+        local b2 = vsp_byte(bs, i + 2);
+        local b3 = vsp_byte(bs, i + 3);
+        local cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128);
+        if b1 >= 128 && b1 <= 191 && b2 >= 128 && b2 <= 191
+            && b3 >= 128 && b3 <= 191 && cp >= 65536 && cp <= 1114111
+        { (cp, 4) } else { (65533, 1) }
+    } else { (65533, 1) }
+};
+
+// RFC-8259 UTF-8 string escaper returning a quoted JSON string literal.
 vsp_escape_json_bytes(bs: Bytes) -> Utf8String = {
-    local lp = loop i {
-        while i < bs.len;
+    local lp = loop {
+        initial i = 0;
         initial out = "";
-        local b = vsp_byte(bs, i);
-        local seg = if b == 34 { "\\\"" }
-            else if b == 92 { "\\\\" }
-            else if b == 8 { "\\b" }
-            else if b == 12 { "\\f" }
-            else if b == 10 { "\\n" }
-            else if b == 13 { "\\r" }
-            else if b == 9 { "\\t" }
-            else if b < 32 { "\\u00" ++ vsp_hex_nibble(b div 16) ++ vsp_hex_nibble(b mod 16) }
-            else { vsp_ascii_byte(b) };
+        while i < bs.len;
+        local dec = vsp_utf8_at(bs, i);
+        local cp = dec[0];
+        local seg = if cp == 34 { "\\\"" }
+            else if cp == 92 { "\\\\" }
+            else if cp == 8 { "\\b" }
+            else if cp == 12 { "\\f" }
+            else if cp == 10 { "\\n" }
+            else if cp == 13 { "\\r" }
+            else if cp == 9 { "\\t" }
+            else if cp < 32 || cp >= 127 { vsp_escape_cp(cp) }
+            else { vsp_ascii_byte(cp) };
         out' = out ++ seg;
+        i' = i + dec[1];
     };
     "\"" ++ lp.out ++ "\""
 };

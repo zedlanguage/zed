@@ -4,20 +4,21 @@
 
 #![forbid(unsafe_code)]
 
-use zed_domains::{Bound, CanonFloat, FloatInterval, Interval};
+use zed_domains::{Bound, Interval};
 use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
-use zed_num::{Int, Rat};
+use zed_num::Rat;
+use zed_span::Span;
 use zed_syntax::ast::{
     Annot, AstArena, CallArg, Decl, DeclId, Expr, ExprId, Type as AstType, TypeId as AstTypeId,
 };
-use zed_types::{FloatDomain, FloatKind, TypeId, TypeNode};
+use zed_types::{FloatKind, TypeId, TypeNode};
 
 use crate::env::TypedUnit;
 use crate::error_bounds::parse_approx_annot;
 use crate::lit::{parse_int_lexeme, parse_rat_lit};
 
-use super::lattice::is_rat_cast_proved_exact;
+use super::lattice::{float_domain_rat_bounds, is_rat_cast_proved_exact, parse_decimal_rat_exact};
 use super::{ApproxBounds, PrecisionLevel};
 
 /// Separated producer seed level and upper-bound refusal cap parsed from type facets
@@ -29,6 +30,15 @@ pub(super) struct ParsedTypePrecision {
     pub(super) upper_bound: Option<PrecisionLevel>,
     /// Minimum precision level carried by a value/parameter of this type.
     pub(super) seed_level: PrecisionLevel,
+    /// Invalid `#approx(...)` bound errors encountered while parsing precision facets.
+    pub(super) invalid_bounds: Vec<(Span, String)>,
+}
+
+/// Parsed precision annotation or value-level `with precision(...)` result.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ParsedPrecisionAnnot {
+    pub(super) level: Option<PrecisionLevel>,
+    pub(super) invalid_bounds: Vec<(Span, String)>,
 }
 
 /// Extracts separated `upper_bound` and `seed_level` from `inexact(...)` / `precision(...)`
@@ -67,14 +77,22 @@ pub(super) fn extract_type_precision(
                 }
             }
             "precision" => {
-                if let Some(val) = f.args.first().and_then(|a| a.value)
-                    && let Some(lvl) = parse_precision_arg_expr(ast, interner, val)
-                {
-                    out.seed_level = out.seed_level.join(&lvl);
-                    out.upper_bound = Some(match out.upper_bound.take() {
-                        Some(prev) => prev.meet(&lvl),
-                        None => lvl,
-                    });
+                if let Some(val) = f.args.first().and_then(|a| a.value) {
+                    match parse_precision_arg_expr(ast, interner, val) {
+                        Ok(Some(lvl)) => {
+                            out.seed_level = out.seed_level.join(&lvl);
+                            out.upper_bound = Some(match out.upper_bound.take() {
+                                Some(prev) => prev.meet(&lvl),
+                                None => lvl,
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            // Fail closed: invalid precision bound never weakens into unbounded.
+                            out.invalid_bounds.push(err);
+                            out.upper_bound = Some(PrecisionLevel::Exact);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -89,25 +107,39 @@ pub(super) fn parse_precision_facet_args(
     interner: &Interner,
     facet: SymId,
     args: &[CallArg],
-) -> Option<PrecisionLevel> {
-    match interner.resolve(facet)? {
+) -> ParsedPrecisionAnnot {
+    let mut out = ParsedPrecisionAnnot::default();
+    let Some(name) = interner.resolve(facet) else {
+        return out;
+    };
+    match name {
         "inexact" => {
             if args.is_empty() {
-                return Some(PrecisionLevel::Ieee);
+                out.level = Some(PrecisionLevel::Ieee);
+                return out;
             }
             if let Some(val) = args[0].value
                 && let Some(Expr::Bool(b)) = ast.expr(val)
             {
-                return Some(PrecisionLevel::from_inexact_flag(*b));
+                out.level = Some(PrecisionLevel::from_inexact_flag(*b));
+                return out;
             }
-            Some(PrecisionLevel::Ieee)
+            out.level = Some(PrecisionLevel::Ieee);
         }
         "precision" => {
-            let val = args.first()?.value?;
-            parse_precision_arg_expr(ast, interner, val)
+            if let Some(val) = args.first().and_then(|a| a.value) {
+                match parse_precision_arg_expr(ast, interner, val) {
+                    Ok(lvl) => out.level = lvl,
+                    Err(err) => {
+                        out.invalid_bounds.push(err);
+                        out.level = Some(PrecisionLevel::Approx(ApproxBounds::unbounded()));
+                    }
+                }
+            }
         }
-        _ => None,
+        _ => {}
     }
+    out
 }
 
 /// Parses an expression argument inside `precision(...)` (`#exact`, `#ieee`, `#approx(...)`, `#quantized`).
@@ -115,27 +147,29 @@ pub(super) fn parse_precision_arg_expr(
     ast: &AstArena,
     interner: &Interner,
     eid: ExprId,
-) -> Option<PrecisionLevel> {
-    match ast.expr(eid)? {
-        Expr::Atom(sym) => match interner.resolve(*sym)? {
-            "exact" => Some(PrecisionLevel::Exact),
-            "ieee" => Some(PrecisionLevel::Ieee),
-            "approx" => Some(PrecisionLevel::Approx(ApproxBounds::unbounded())),
-            "quantized" => Some(PrecisionLevel::Quantized),
-            _ => None,
+) -> Result<Option<PrecisionLevel>, (Span, String)> {
+    let Some(expr) = ast.expr(eid) else {
+        return Ok(None);
+    };
+    match expr {
+        Expr::Atom(sym) => match interner.resolve(*sym) {
+            Some("exact") => Ok(Some(PrecisionLevel::Exact)),
+            Some("ieee") => Ok(Some(PrecisionLevel::Ieee)),
+            Some("approx") => Ok(Some(PrecisionLevel::Approx(ApproxBounds::unbounded()))),
+            Some("quantized") => Ok(Some(PrecisionLevel::Quantized)),
+            _ => Ok(None),
         },
         Expr::Call { callee, args } => {
             let Some(Expr::Atom(sym)) = ast.expr(*callee) else {
-                return None;
+                return Ok(None);
             };
             if interner.resolve(*sym) != Some("approx") {
-                return None;
+                return Ok(None);
             }
-            Some(PrecisionLevel::Approx(parse_approx_bounds_from_args(
-                ast, interner, args,
-            )))
+            let bounds = parse_approx_bounds_from_args(ast, interner, args)?;
+            Ok(Some(PrecisionLevel::Approx(bounds)))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -144,30 +178,51 @@ pub(super) fn precision_from_annots(
     ast: &AstArena,
     interner: &Interner,
     annots: &[Annot],
-) -> Option<PrecisionLevel> {
-    let mut acc: Option<PrecisionLevel> = None;
+) -> ParsedPrecisionAnnot {
+    let mut out = ParsedPrecisionAnnot::default();
     for annot in annots {
         let lvl = match interner.resolve(annot.name) {
-            Some("approx") => {
-                let bounds = match parse_approx_annot(ast, interner, annot) {
-                    Ok(spec) => ApproxBounds::new(spec.rel_err, spec.abs_err),
-                    Err(_) => parse_approx_bounds_from_args(ast, interner, &annot.args),
-                };
-                Some(PrecisionLevel::Approx(bounds))
-            }
+            Some("approx") => match parse_approx_annot(ast, interner, annot) {
+                Ok(spec) => {
+                    if spec.rel_err.as_ref().is_some_and(Rat::is_negative)
+                        || spec.abs_err.as_ref().is_some_and(Rat::is_negative)
+                    {
+                        out.invalid_bounds.push((
+                            annot.span,
+                            "`@approx` tolerance must be non-negative".to_owned(),
+                        ));
+                        Some(PrecisionLevel::Approx(ApproxBounds::unbounded()))
+                    } else {
+                        Some(PrecisionLevel::Approx(ApproxBounds::new(
+                            spec.rel_err,
+                            spec.abs_err,
+                        )))
+                    }
+                }
+                Err(_) => {
+                    out.invalid_bounds.push((
+                        annot.span,
+                        "`@approx` requires constant non-negative `relErr:`/`absErr:` bounds"
+                            .to_owned(),
+                    ));
+                    Some(PrecisionLevel::Approx(ApproxBounds::unbounded()))
+                }
+            },
             Some("inexact" | "precision") => {
-                parse_precision_facet_args(ast, interner, annot.name, &annot.args)
+                let sub = parse_precision_facet_args(ast, interner, annot.name, &annot.args);
+                out.invalid_bounds.extend(sub.invalid_bounds);
+                sub.level
             }
             _ => None,
         };
         if let Some(l) = lvl {
-            acc = Some(match acc {
+            out.level = Some(match out.level.take() {
                 Some(prev) => prev.join(&l),
                 None => l,
             });
         }
     }
-    acc
+    out
 }
 
 /// Collects all top-level type alias names that resolve transitively to `Quant(...)`
@@ -361,100 +416,51 @@ pub(super) fn expr_exact_const_rat(
     }
 }
 
-/// Parses a surface decimal/scientific float literal into an exact [`Rat`].
-pub(crate) fn parse_decimal_rat_exact(raw: &str) -> Option<Rat> {
-    let body = raw
-        .strip_suffix("bf16")
-        .or_else(|| raw.strip_suffix("f16"))
-        .or_else(|| raw.strip_suffix("f32"))
-        .or_else(|| raw.strip_suffix("f64"))
-        .unwrap_or(raw)
-        .replace('_', "");
-    let (mant_str, exp10) = match body.find(['e', 'E']) {
-        Some(idx) => {
-            let e: i32 = body[idx + 1..].parse().ok()?;
-            if e.abs() > 4096 {
-                return None;
-            }
-            (&body[..idx], e)
-        }
-        None => (body.as_str(), 0i32),
-    };
-    let (neg, unsigned) = match mant_str.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, mant_str.strip_prefix('+').unwrap_or(mant_str)),
-    };
-    let (digits, frac_len) = match unsigned.split_once('.') {
-        Some((w, f)) => (format!("{w}{f}"), i32::try_from(f.len()).ok()?),
-        None => (unsigned.to_owned(), 0i32),
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let mant = parse_int_lexeme(&digits, neg)?;
-    let total_exp = exp10.checked_sub(frac_len)?;
-    if total_exp.abs() > 4096 {
-        return None;
-    }
-    let scale = pow10_int(total_exp.unsigned_abs());
-    if total_exp >= 0 {
-        Some(Rat::from_int(mant.mul(&scale)))
-    } else {
-        Rat::new(mant, scale).ok()
-    }
-}
-
 fn parse_approx_bounds_from_args(
     ast: &AstArena,
     interner: &Interner,
     args: &[CallArg],
-) -> ApproxBounds {
-    let mut rel_err = None;
-    let mut abs_err = None;
+) -> Result<ApproxBounds, (Span, String)> {
+    let mut rel_err: Option<Rat> = None;
+    let mut abs_err: Option<Rat> = None;
     for arg in args {
-        let Some(val) = arg.value else {
-            continue;
+        let Some(label) = arg.label.and_then(|s| interner.resolve(s)) else {
+            return Err((
+                arg.span,
+                "`#approx(...)` arguments must be labeled `relErr:` or `absErr:`".to_owned(),
+            ));
         };
-        let label = arg.label.and_then(|s| interner.resolve(s)).unwrap_or("");
+        let Some(val) = arg.value else {
+            return Err((
+                arg.span,
+                format!("`#approx` argument `{label}:` is missing a constant bound"),
+            ));
+        };
+        let Some(r) = expr_exact_const_rat(ast, val, interner) else {
+            return Err((
+                arg.span,
+                format!("`#approx` `{label}:` bound must be a compile-time numeric constant"),
+            ));
+        };
+        if r.is_negative() {
+            return Err((
+                arg.span,
+                format!("`#approx` `{label}:` bound must be non-negative"),
+            ));
+        }
         match label {
-            "relErr" => rel_err = expr_exact_const_rat(ast, val, interner),
-            "absErr" => abs_err = expr_exact_const_rat(ast, val, interner),
-            _ => {}
+            "relErr" if rel_err.is_none() => rel_err = Some(r),
+            "absErr" if abs_err.is_none() => abs_err = Some(r),
+            "relErr" | "absErr" => {
+                return Err((
+                    arg.span,
+                    format!("duplicate `#approx` parameter `{label}:`"),
+                ));
+            }
+            _ => {
+                return Err((arg.span, format!("unknown `#approx` parameter `{label}:`")));
+            }
         }
     }
-    ApproxBounds::new(rel_err, abs_err)
-}
-
-fn float_domain_rat_bounds(fd: FloatDomain) -> Option<(Rat, Rat)> {
-    match fd {
-        FloatDomain::F16(iv) => float_iv_rat_bounds(iv),
-        FloatDomain::Bf16(iv) => float_iv_rat_bounds(iv),
-        FloatDomain::F32(iv) => float_iv_rat_bounds(iv),
-        FloatDomain::F64(iv) => float_iv_rat_bounds(iv),
-    }
-}
-
-fn float_iv_rat_bounds<F: CanonFloat>(iv: FloatInterval<F>) -> Option<(Rat, Rat)> {
-    let (lo_f, hi_f) = iv.bounds()?;
-    if iv.may_nan() || lo_f.is_infinite() || hi_f.is_infinite() {
-        return None;
-    }
-    let lo = Rat::from_f64(lo_f.to_f64()).ok()?;
-    let hi = Rat::from_f64(hi_f.to_f64()).ok()?;
-    (lo <= hi).then_some((lo, hi))
-}
-
-fn pow10_int(mut exp: u32) -> Int {
-    let mut base = Int::from(10);
-    let mut acc = Int::one();
-    while exp > 0 {
-        if exp & 1 == 1 {
-            acc = acc.mul(&base);
-        }
-        exp >>= 1;
-        if exp > 0 {
-            base = base.mul(&base);
-        }
-    }
-    acc
+    Ok(ApproxBounds::new(rel_err, abs_err))
 }

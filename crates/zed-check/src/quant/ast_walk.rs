@@ -6,7 +6,7 @@
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_span::Span;
-use zed_syntax::ast::{BinOp, ExprId, Param, TypeId as AstTyId, UnaryOp};
+use zed_syntax::ast::{BinOp, DeclId, ExprId, Param, TypeId as AstTyId, UnaryOp};
 
 use crate::inexact::DeadBranchOracle;
 use crate::infer_step::PunSite;
@@ -17,8 +17,8 @@ use super::ast_call::{
     quant_spec_of,
 };
 use super::ast_walk_sched::sched_q_expr;
-use super::fixed_check::check_fixed_overflow;
 use super::fixed_lower::lower_fixed_body_dag;
+use super::fixed_site::check_fixed_site;
 use super::guard::{QuantArithOp, check_quant_assign_or_call_compat, check_quant_scalar_op};
 use super::parse_ty::{QuantCarrierType, parse_ast_quant_or_fixed_type};
 
@@ -28,6 +28,7 @@ pub(super) enum QStep {
         sym: Option<SymId>,
         site: PunSite,
     },
+    Decl(DeclId),
     PushNone,
     Discard,
     FinishDiscard(usize),
@@ -76,6 +77,7 @@ pub(super) fn check_quant_expr_tree<D: DeadBranchOracle>(
     init_env: &FastHashMap<SymId, QuantCarrierType>,
     ret_carrier: Option<QuantCarrierType>,
     root: ExprId,
+    pending_decls: &mut Vec<DeclId>,
     report: &mut QuantCheckReport,
 ) -> Option<QuantCarrierType> {
     let mut st = QWalkState {
@@ -86,7 +88,7 @@ pub(super) fn check_quant_expr_tree<D: DeadBranchOracle>(
         vals: Vec::new(),
     };
     while let Some(step) = st.stack.pop() {
-        run_q_step(ctx, dead, &mut st, step, report);
+        run_q_step(ctx, dead, &mut st, step, pending_decls, report);
     }
     st.vals.pop().flatten()
 }
@@ -96,11 +98,13 @@ fn run_q_step<D: DeadBranchOracle>(
     dead: &D,
     st: &mut QWalkState,
     step: QStep,
+    pending_decls: &mut Vec<DeclId>,
     report: &mut QuantCheckReport,
 ) {
     match step {
         QStep::Eval(eid) => sched_q_expr(ctx, dead, st, eid),
         QStep::EvalPun { sym, site } => eval_q_pun(ctx, st, sym, site),
+        QStep::Decl(did) => pending_decls.push(did),
         QStep::PushNone => st.vals.push(None),
         QStep::Discard => {
             let _ = st.vals.pop();
@@ -257,21 +261,8 @@ fn finish_q_bind<D: DeadBranchOracle>(
         }
     }
     if let Some(QuantCarrierType::Fixed(target)) = decl_ct {
-        report.checked_fixed_sites += 1;
-        if let Some(nodes) = lower_fixed_body_dag(
-            ctx.ast,
-            ctx.typed,
-            ctx.interner,
-            dead,
-            ctx.fn_params,
-            ctx.fn_param_tys,
-            ctx.this_fixed(),
-            &st.env,
-            value_eid,
-        ) && let Err(doc) = check_fixed_overflow(&nodes, target, span)
-        {
-            report.diagnostics.push(*doc);
-        }
+        let nodes = lower_fixed_body_dag(ctx, dead, &st.env, value_eid);
+        check_fixed_site(nodes, target, span, report);
     }
     let bound = decl_ct.or(val_ct);
     let prev = match bound {

@@ -336,9 +336,7 @@ fn check_else_restitute_body_call(
 }
 
 pub(crate) fn outer_live_contains(liveness: &ModuleLiveness, rid: RegionId, vid: ValueId) -> bool {
-    liveness
-        .region(rid)
-        .is_some_and(|r| r.outer_live_in.binary_search(&vid).is_ok())
+    liveness.region_subtree_uses(rid, vid)
 }
 
 pub(crate) fn else_body_result_node(module: &ZirModule, body: RegionId) -> Option<NodeId> {

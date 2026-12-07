@@ -235,3 +235,52 @@ fn normalize_comment_text(raw: &str) -> String {
     }
     out
 }
+
+fn is_anchor_token(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Ident(_)
+            | TokenKind::Kw(_)
+            | TokenKind::Underscore
+            | TokenKind::Atom(_)
+            | TokenKind::WildAtom
+            | TokenKind::Annot(_)
+            | TokenKind::Infix(_)
+            | TokenKind::IntLit
+            | TokenKind::RatLit
+            | TokenKind::FloatLit
+            | TokenKind::StringLit
+    )
+}
+
+/// Extracts `(anchor_count, normalized_comment_text)` pairs for every comment in
+/// `source`, where `anchor_count` is the count of identifier, literal, and
+/// keyword tokens preceding the comment (invariant under canonical formatting).
+#[must_use]
+pub(crate) fn comment_anchors(source: &str, tokens: &[Token]) -> Vec<(u32, String)> {
+    let trivia = SourceTrivia::extract(source, tokens);
+    comment_anchors_from_trivia(&trivia, tokens)
+}
+
+#[must_use]
+pub(crate) fn comment_anchors_from_trivia(
+    trivia: &SourceTrivia,
+    tokens: &[Token],
+) -> Vec<(u32, String)> {
+    let mut out = Vec::with_capacity(trivia.comments.len());
+    let mut tok_idx = 0usize;
+    let mut anchor: u32 = 0;
+    for comment in &trivia.comments {
+        while let Some(tok) = tokens.get(tok_idx) {
+            if tok.kind == TokenKind::Eof || tok.span.start.as_usize() >= comment.start as usize {
+                break;
+            }
+            if is_anchor_token(tok.kind) {
+                anchor = anchor.saturating_add(1);
+            }
+            tok_idx += 1;
+        }
+        out.push((anchor, comment.text.clone()));
+    }
+    out
+}

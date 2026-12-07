@@ -243,7 +243,7 @@ dag_propagate_wave(
         local old_if = dag_get(dag.iface_hash, v, 0);
         local new_val = dag_mix(dag_get(dag.body_hash, v, 0), delta);
         local exp = dag_get(dag.export_mask, v, 0);
-        local new_if = if exp == 0 { old_if } else { dag_mix(old_if, new_val) };
+        local new_if = if exp == 0 { old_if } else { new_val };
         local d1 = LspDag(
             node_count: dag.node_count,
             edge_count: dag.edge_count,

@@ -7,9 +7,10 @@
 //! 1. `O(N)` doc-directive checking + balanced Markdown rendering (`64 -> 512`, `MustAllocate`)
 //! 2. `O(N)` branch/region/line/failure-exit coverage aggregation (`256 -> 2,048`, `MustAllocate`)
 //! 3. `O(N)` `H1`–`H13` mutant generation + suppression-hash scoring (`128 -> 1,024`, `MustAllocate`)
-//! 4. `O(N)` delta-debugging list shrinking (`128 -> 1,024`, `MustAllocate`)
-//! 5. `O(1)` alpha-ZIR-hash verdict-table lookup over `1,024 -> 8,192` pre-built
-//!    entries (`<= 1.5x` work AND `0 -> 0 B` `BytesExpectation::ExpectZero`)
+//! 4. `O(N)` delta-debugging list shrinking (`shrink_list_sum_gt` & `shrink_list_by`)
+//! 5. `O(log N)` production `VerdictCache` lookup (`verdict_cache_lookup`, 256 calls)
+//!    over `1,024 -> 8,192` pre-built entries (`<= 2.0x` work, `MustAllocate` `<= 1.5x` bytes)
+//!    plus colliding-digest negative control proving `bucket_find_exact` exceeds `2.0x`
 //! 6. Explicit negative controls (`WorkLimitExceeded` quadratic without `?` and
 //!    `UnexpectedAllocation` under `ExpectZero`).
 
@@ -216,36 +217,182 @@ fn r9_doc_cover_shrink_ddmin_linear_scaling() -> BenchRes {
     assert_linear_alloc(&rep)
 }
 
+const SHRINK_BY_DRIVER: &str = r#"
+local count_ge10(xs: [int]) -> int = loop {
+    initial i = 0; initial c = 0;
+    while i < xs.len;
+    c' = c + (if (xs[i] else #outOfBounds -> 0) >= 10 { 1 } else { 0 });
+    i' = i + 1;
+}.c;
+setup_shrink_list(n: int) -> [int] = loop {
+    initial i = 0; initial out = [];
+    while i < n;
+    out' = out.push(if (i mod 2) == 0 { 12 } else { 3 });
+    i' = i + 1;
+}.out;
+main(xs: [int]) -> int = {
+    local r = shrink_list_by(xs, ys -> count_ge10(ys) >= 2);
+    r.minimal.len * 100 + r.steps + 1
+};
+"#;
+
+struct ShrinkFx {
+    ctx: RtContext,
+    xs: Option<OwnedWord>,
+    live_before: u64,
+}
+
+impl Drop for ShrinkFx {
+    fn drop(&mut self) {
+        if let Some(w) = self.xs.take() {
+            let _ = self.ctx.heap.release(w);
+        }
+        assert_eq!(self.ctx.heap.live_objects(), 0);
+    }
+}
+
 #[test]
-fn r9_doc_cover_alpha_zir_cache_o1_zero_alloc_scaling() -> BenchRes {
+fn r9_doc_cover_shrink_list_by_linear_scaling() -> BenchRes {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let src = fs::read_to_string(root.join("zed/tooling/doc_cover/verdict_cache.zed"))?;
-    let mut full = src;
-    full.push_str(
-        r#"
-setup_keys(n: int) -> [int] = verdict_flat_table_build(n * 2, n)[0];
-setup_vals(n: int) -> [int] = verdict_flat_table_build(n * 2, n)[1];
-main(keys: [int], vals: [int], mask: int, count: int) -> int =
-    verdict_cache_bench_o1_probe(keys, vals, mask, count);
-"#,
-    );
-    let mut unit = compile_source("bench_dc_cache_o1.zed", &full, CompileConfig::default())?;
+    let mut full = fs::read_to_string(root.join("zed/tooling/doc_cover/test_shrink.zed"))?;
+    full.push_str(SHRINK_BY_DRIVER);
+    let mut unit = compile_source("bench_dc_shrink_by.zed", &full, CompileConfig::default())?;
     assert!(
         !unit.has_errors(),
-        "cache O(1) compile failed:\n{}",
+        "shrink_list_by compile failed:\n{}",
         unit.render_diagnostics(DiagFormat::Plain)
     );
     let atoms = AtomTable::from_interner(&mut unit.interner);
-    let sym_k = unit
+    let sym_setup = unit
         .interner
-        .get("setup_keys")
-        .ok_or("missing setup_keys")?;
-    let sym_v = unit
-        .interner
-        .get("setup_vals")
-        .ok_or("missing setup_vals")?;
+        .get("setup_shrink_list")
+        .ok_or("missing setup_shrink_list")?;
     let res = unit.residual().ok_or("missing residual ZIR")?;
-    let fn_probe = res.residual_module.entry.ok_or("missing probe entry")?;
+    let fn_main = res.residual_module.entry.ok_or("missing main entry")?;
+    let jit = JitModule::compile(
+        &res.residual_module,
+        &res.residual_rc_plan,
+        JitConfig {
+            opt_level: OptLevel::Speed,
+            enable_proof_opts: true,
+            atoms,
+        },
+    )?;
+    let rep = check_scaling_fresh(
+        "r9_dc_shrink_list_by_128_to_1024",
+        128,
+        5,
+        |n| {
+            let mut ctx = RtContext::default();
+            let n_arg = OwnedWord::int(n as i64);
+            let xs = jit.call_by_name_owned(sym_setup, &mut ctx, &[&n_arg]).ok();
+            let live_before = ctx.heap.live_objects();
+            ShrinkFx {
+                ctx,
+                xs,
+                live_before,
+            }
+        },
+        |mut fx| {
+            let v = if let Some(xs_ref) = fx.xs.as_ref() {
+                let r = jit.call_func_owned(fn_main, &mut fx.ctx, &[xs_ref]);
+                assert!(r.is_ok(), "shrink_list_by failed: {r:?}");
+                r.ok().and_then(|w| w.as_int()).unwrap_or(0)
+            } else {
+                0
+            };
+            assert!(v > 0);
+            assert_eq!(fx.ctx.heap.live_objects(), fx.live_before);
+            (fx, black_box(v))
+        },
+    )?;
+    assert_linear_alloc(&rep)
+}
+
+fn run_verdict_cache_lookup_bench(
+    jit: &JitModule,
+    sym_build: zed_intern::SymId,
+    fn_lookup: FuncId,
+    name: &str,
+    base_n: usize,
+    collide: bool,
+) -> Result<ScalingReport, Box<dyn Error>> {
+    struct PrebuiltCache {
+        ctx: RtContext,
+        cache: Option<OwnedWord>,
+        count: i64,
+        live_before: u64,
+    }
+    impl Drop for PrebuiltCache {
+        fn drop(&mut self) {
+            if let Some(c) = self.cache.take() {
+                let _ = self.ctx.heap.release(c);
+            }
+            assert_eq!(self.ctx.heap.live_objects(), 0);
+        }
+    }
+    let col_word = OwnedWord::bool(collide);
+    Ok(check_scaling_fresh(
+        name,
+        base_n,
+        5,
+        |n| {
+            let mut ctx = RtContext::default();
+            let n_arg = OwnedWord::int(n as i64);
+            let cache = jit
+                .call_by_name_owned(sym_build, &mut ctx, &[&n_arg, &col_word])
+                .ok();
+            let live_before = ctx.heap.live_objects();
+            PrebuiltCache {
+                ctx,
+                cache,
+                count: n as i64,
+                live_before,
+            }
+        },
+        |mut tbl| {
+            let c_arg = OwnedWord::int(tbl.count);
+            let v = if let Some(c_ref) = tbl.cache.as_ref() {
+                let r = jit.call_func_owned(fn_lookup, &mut tbl.ctx, &[c_ref, &c_arg, &col_word]);
+                assert!(r.is_ok(), "production verdict cache lookup failed: {r:?}");
+                r.ok().and_then(|w| w.as_int()).unwrap_or(0)
+            } else {
+                0
+            };
+            assert!(
+                v > 0,
+                "production lookup returned non-positive checksum {v}"
+            );
+            assert_eq!(tbl.ctx.heap.live_objects(), tbl.live_before);
+            (tbl, black_box(v))
+        },
+    )?)
+}
+
+#[test]
+fn r9_doc_cover_alpha_zir_cache_production_lookup_scaling() -> BenchRes {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut full = fs::read_to_string(root.join("zed/tooling/doc_cover/verdict_cache.zed"))?;
+    full.push_str(
+        r#"
+setup_cache(n: int, collide: bool) -> VerdictCache = verdict_cache_bench_build(n, collide);
+main(c: VerdictCache, count: int, collide: bool) -> int =
+    verdict_cache_bench_lookup(c, count, collide);
+"#,
+    );
+    let mut unit = compile_source("bench_dc_cache_prod.zed", &full, CompileConfig::default())?;
+    assert!(
+        !unit.has_errors(),
+        "cache prod compile failed:\n{}",
+        unit.render_diagnostics(DiagFormat::Plain)
+    );
+    let atoms = AtomTable::from_interner(&mut unit.interner);
+    let sym_build = unit
+        .interner
+        .get("setup_cache")
+        .ok_or("missing setup_cache")?;
+    let res = unit.residual().ok_or("missing residual ZIR")?;
+    let fn_lookup = res.residual_module.entry.ok_or("missing lookup entry")?;
     let jit = JitModule::compile(
         &res.residual_module,
         &res.residual_rc_plan,
@@ -256,80 +403,46 @@ main(keys: [int], vals: [int], mask: int, count: int) -> int =
         },
     )?;
 
-    struct PrebuiltTable {
-        ctx: RtContext,
-        keys: Option<OwnedWord>,
-        vals: Option<OwnedWord>,
-        mask: i64,
-        count: i64,
-        live_before: u64,
-    }
-
-    impl Drop for PrebuiltTable {
-        fn drop(&mut self) {
-            if let Some(k) = self.keys.take() {
-                let _ = self.ctx.heap.release(k);
-            }
-            if let Some(v) = self.vals.take() {
-                let _ = self.ctx.heap.release(v);
-            }
-            assert_eq!(self.ctx.heap.live_objects(), 0);
-        }
-    }
-
-    let rep = check_scaling_fresh(
-        "r9_dc_alpha_zir_cache_o1_1024_to_8192",
+    let rep = run_verdict_cache_lookup_bench(
+        &jit,
+        sym_build,
+        fn_lookup,
+        "r9_dc_prod_verdict_cache_lookup_1024_to_8192",
         1_024,
-        5,
-        |n| {
-            let mut ctx = RtContext::default();
-            let n_arg = OwnedWord::int(n as i64);
-            let keys = jit
-                .call_by_name_owned(sym_k, &mut ctx, &[&n_arg])
-                .ok()
-                .unwrap_or_else(|| OwnedWord::int(0));
-            let vals = jit
-                .call_by_name_owned(sym_v, &mut ctx, &[&n_arg])
-                .ok()
-                .unwrap_or_else(|| OwnedWord::int(0));
-            let live_before = ctx.heap.live_objects();
-            PrebuiltTable {
-                ctx,
-                keys: Some(keys),
-                vals: Some(vals),
-                mask: (n as i64) * 2 - 1,
-                count: n as i64,
-                live_before,
-            }
-        },
-        |mut tbl| {
-            let m_arg = OwnedWord::int(tbl.mask);
-            let c_arg = OwnedWord::int(tbl.count);
-            let v = if let (Some(k_ref), Some(v_ref)) = (tbl.keys.as_ref(), tbl.vals.as_ref()) {
-                let r =
-                    jit.call_func_owned(fn_probe, &mut tbl.ctx, &[k_ref, v_ref, &m_arg, &c_arg]);
-                assert!(r.is_ok(), "O(1) cache probe failed: {r:?}");
-                r.ok().and_then(|w| w.as_int()).unwrap_or(0)
-            } else {
-                0
-            };
-            assert!(v > 0, "O(1) cache probe returned non-positive checksum {v}");
-            assert_eq!(tbl.ctx.heap.live_objects(), tbl.live_before);
-            (tbl, black_box(v))
-        },
+        false,
     )?;
     eprintln!(
-        "[r9_doc_cover_scaling] {} ({:?}): work={:.2}x ({}->{}) bytes={}->{} B",
+        "[r9_doc_cover_scaling] {} ({:?}): work={:.2}x ({}->{}) bytes={:?} ({}->{} B)",
         rep.name,
         rep.metric,
         rep.work_ratio,
         rep.work_small,
         rep.work_large,
+        rep.bytes_ratio,
         rep.bytes_small,
         rep.bytes_large
     );
-    rep.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
-    rep.assert_bytes(BytesExpectation::ExpectZero)?;
+    rep.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 })?;
+    rep.assert_bytes(BytesExpectation::MustAllocate)?;
+    let br = rep.bytes_ratio.ok_or("missing bytes_ratio")?;
+    assert!(br <= 1.5, "prod verdict lookup bytes {br:.2}x > 1.5x");
+
+    let neg = run_verdict_cache_lookup_bench(
+        &jit,
+        sym_build,
+        fn_lookup,
+        "neg_ctrl_verdict_cache_colliding_bucket_64_to_512",
+        64,
+        true,
+    )?;
+    assert!(
+        matches!(
+            neg.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 }),
+            Err(BenchError::SublinearLimitExceeded { .. })
+        ),
+        "colliding bucket scan must exceed 2.0x, got {:.2}x",
+        neg.work_ratio
+    );
     Ok(())
 }
 

@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
@@ -16,8 +16,8 @@ use crate::inexact::DeadBranchOracle;
 use super::QuantCheckReport;
 use super::ast_call::{FnQuantSig, QuantWalkCtx, quant_spec_of};
 use super::ast_walk::check_quant_expr_tree;
-use super::fixed_check::check_fixed_overflow;
 use super::fixed_lower::lower_fixed_body_dag;
+use super::fixed_site::{check_fixed_site, collect_unit_and_nested_decls, unwrap_annots};
 use super::guard::check_quant_assign_or_call_compat;
 use super::parse_ty::{QuantCarrierType, parse_ast_quant_or_fixed_type};
 
@@ -64,9 +64,10 @@ pub fn check_unit_fixed_quant_with_dead<D: DeadBranchOracle>(
     dead: &D,
 ) -> QuantCheckReport {
     let mut report = QuantCheckReport::default();
-    collect_type_aliases_fixpoint(ast, top_decls, interner, &mut report);
+    let all_decl_ids = collect_unit_and_nested_decls(ast, top_decls);
+    collect_type_aliases_fixpoint(ast, &all_decl_ids, interner, &mut report);
     let (fn_sigs, fn_by_name) =
-        collect_fn_quant_sigs(ast, top_decls, resolved, interner, &mut report);
+        collect_fn_quant_sigs(ast, &all_decl_ids, resolved, interner, &mut report);
     let (global_env, global_by_def) =
         collect_top_bind_carriers(ast, top_decls, resolved, interner, &mut report);
     let mut uenv = UnitQuantEnv {
@@ -80,16 +81,24 @@ pub fn check_unit_fixed_quant_with_dead<D: DeadBranchOracle>(
         global_by_def,
     };
 
+    let mut pending: Vec<DeclId> = Vec::new();
+    let mut visited: FastHashSet<DeclId> = FastHashSet::default();
     for &raw_did in top_decls {
         let did = unwrap_annots(uenv.ast, raw_did);
-        if matches!(uenv.ast.decl(did), Some(Decl::Bind { .. })) {
-            check_top_decl(&mut uenv, dead, raw_did, &mut report);
+        if matches!(uenv.ast.decl(did), Some(Decl::Bind { .. })) && visited.insert(did) {
+            check_top_decl(&mut uenv, dead, raw_did, &mut pending, &mut report);
         }
     }
     for &raw_did in top_decls {
         let did = unwrap_annots(uenv.ast, raw_did);
-        if !matches!(uenv.ast.decl(did), Some(Decl::Bind { .. })) {
-            check_top_decl(&mut uenv, dead, raw_did, &mut report);
+        if !matches!(uenv.ast.decl(did), Some(Decl::Bind { .. })) && visited.insert(did) {
+            check_top_decl(&mut uenv, dead, raw_did, &mut pending, &mut report);
+        }
+    }
+    while let Some(raw_did) = pending.pop() {
+        let did = unwrap_annots(uenv.ast, raw_did);
+        if visited.insert(did) {
+            check_top_decl(&mut uenv, dead, raw_did, &mut pending, &mut report);
         }
     }
     report
@@ -99,6 +108,7 @@ fn check_top_decl<D: DeadBranchOracle>(
     uenv: &mut UnitQuantEnv<'_>,
     dead: &D,
     raw_did: DeclId,
+    pending: &mut Vec<DeclId>,
     report: &mut QuantCheckReport,
 ) {
     let did = unwrap_annots(uenv.ast, raw_did);
@@ -111,7 +121,7 @@ fn check_top_decl<D: DeadBranchOracle>(
             body,
             ..
         }) => check_fn_body(
-            uenv, dead, def_id, None, params, *ret_ty, *body, span, report,
+            uenv, dead, def_id, None, params, *ret_ty, *body, span, pending, report,
         ),
         Some(Decl::Method {
             receiver,
@@ -128,20 +138,16 @@ fn check_top_decl<D: DeadBranchOracle>(
             *ret_ty,
             *body,
             span,
+            pending,
             report,
         ),
         Some(Decl::Bind {
             targets, ty, value, ..
-        }) => check_top_bind(uenv, dead, def_id, targets, *ty, *value, span, report),
+        }) => check_top_bind(
+            uenv, dead, def_id, targets, *ty, *value, span, pending, report,
+        ),
         _ => {}
     }
-}
-
-fn unwrap_annots(ast: &AstArena, mut did: DeclId) -> DeclId {
-    while let Some(Decl::Annotated { decl, .. }) = ast.decl(did) {
-        did = *decl;
-    }
-    did
 }
 
 fn collect_type_aliases_fixpoint(
@@ -354,6 +360,7 @@ fn check_top_bind<D: DeadBranchOracle>(
     ty: Option<AstTyId>,
     value: ExprId,
     span: Span,
+    pending: &mut Vec<DeclId>,
     report: &mut QuantCheckReport,
 ) {
     let decl_carrier = parse_opt_carrier(uenv, ty, report);
@@ -369,24 +376,19 @@ fn check_top_bind<D: DeadBranchOracle>(
         fn_param_tys: &[],
         this_carrier: None,
     };
-    let val_ty = check_quant_expr_tree(&ctx, dead, &uenv.global_env, decl_carrier, value, report);
+    let val_ty = check_quant_expr_tree(
+        &ctx,
+        dead,
+        &uenv.global_env,
+        decl_carrier,
+        value,
+        pending,
+        report,
+    );
     check_quant_compat_opt(decl_carrier, val_ty, span, report);
     if let Some(QuantCarrierType::Fixed(target)) = decl_carrier {
-        report.checked_fixed_sites += 1;
-        if let Some(nodes) = lower_fixed_body_dag(
-            uenv.ast,
-            uenv.typed,
-            uenv.interner,
-            dead,
-            &[],
-            &[],
-            None,
-            &uenv.global_env,
-            value,
-        ) && let Err(doc) = check_fixed_overflow(&nodes, target, span)
-        {
-            report.diagnostics.push(*doc);
-        }
+        let nodes = lower_fixed_body_dag(&ctx, dead, &uenv.global_env, value);
+        check_fixed_site(nodes, target, span, report);
     }
     if let Some(ct) = decl_carrier.or(val_ty) {
         if let [BindTarget::Name(sym)] = targets {
@@ -411,6 +413,7 @@ fn check_fn_body<D: DeadBranchOracle>(
     ret_ty: Option<AstTyId>,
     body: ExprId,
     span: Span,
+    pending: &mut Vec<DeclId>,
     report: &mut QuantCheckReport,
 ) {
     let mut env = uenv.global_env.clone();
@@ -440,24 +443,11 @@ fn check_fn_body<D: DeadBranchOracle>(
         fn_param_tys: param_tys,
         this_carrier,
     };
-    let body_ty = check_quant_expr_tree(&ctx, dead, &env, ret_carrier, body, report);
+    let body_ty = check_quant_expr_tree(&ctx, dead, &env, ret_carrier, body, pending, report);
     check_quant_compat_opt(ret_carrier, body_ty, span, report);
     if let Some(QuantCarrierType::Fixed(target)) = ret_carrier {
-        report.checked_fixed_sites += 1;
-        if let Some(nodes) = lower_fixed_body_dag(
-            uenv.ast,
-            uenv.typed,
-            uenv.interner,
-            dead,
-            params,
-            param_tys,
-            ctx.this_fixed(),
-            &env,
-            body,
-        ) && let Err(doc) = check_fixed_overflow(&nodes, target, span)
-        {
-            report.diagnostics.push(*doc);
-        }
+        let nodes = lower_fixed_body_dag(&ctx, dead, &env, body);
+        check_fixed_site(nodes, target, span, report);
     }
 }
 

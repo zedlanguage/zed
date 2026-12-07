@@ -112,8 +112,8 @@ sdiff_alpha_unit_digest(nodes: [AlphaIrNode], root_id: int, param_count: int) ->
             local nd = sdiff_node_at(nodes, nid);
             local r0 = if nd.in0 >= 0 { sdiff_get(dfs.rank, nd.in0, -1) } else { -1 };
             local r1 = if nd.in1 >= 0 { sdiff_get(dfs.rank, nd.in1, -1) } else { -1 };
-            local h1 = sdiff_mix(h, nd.kind * 31 + nd.op * 17 + nd.imm);
-            h' = sdiff_mix(h1, r0 * 37 + r1);
+            local h1 = sdiff_mix(sdiff_mix(sdiff_mix(h, nd.kind), nd.op), nd.imm);
+            h' = sdiff_mix(sdiff_mix(h1, r0 + 1), r1 + 1);
         };
         lp.h
     };

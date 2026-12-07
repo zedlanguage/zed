@@ -185,18 +185,18 @@ pub fn normalize_archive_path(raw: &str) -> Result<String, ArchiveError> {
             path: raw.to_owned(),
         });
     }
-    let bytes = raw.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err(ArchiveError::UnsafeArchivePath {
-            path: raw.to_owned(),
-        });
-    }
     let mut parts = Vec::new();
     for seg in raw.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
         if seg == ".." {
+            return Err(ArchiveError::UnsafeArchivePath {
+                path: raw.to_owned(),
+            });
+        }
+        let sb = seg.as_bytes();
+        if parts.is_empty() && sb.len() >= 2 && sb[0].is_ascii_alphabetic() && sb[1] == b':' {
             return Err(ArchiveError::UnsafeArchivePath {
                 path: raw.to_owned(),
             });

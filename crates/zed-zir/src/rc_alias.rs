@@ -7,15 +7,27 @@
 //! 2. Postorder pass proving `Unique` on `Gamma`/`ElseHandle` outputs when every
 //!    contributing branch yields a statically unique value.
 
+use std::collections::BTreeSet;
+
 use zed_ds::{BitSet, DenseMap, Id};
 
-use crate::facts::AliasClass;
+use crate::facts::{AliasClass, EdgeFact};
 use crate::ir::{NodeKind, PortOp, RegionId, ValueId, ZirModule};
 use crate::prim_meta::prim_produces_unique;
 use crate::rc_borrow::{BorrowPlan, value_needs_rc};
 use crate::rc_liveness::ModuleLiveness;
 use crate::rc_model::{ModuleRcPlan, RegionRcPlan};
 use crate::rc_plan::OwnershipMode;
+
+/// Sanitizes an untrusted input [`EdgeFact`]'s alias class (`PB10 P1-3`):
+/// `Unique` must be proven by alias refinement rather than trusted from input IR.
+#[inline]
+pub(crate) const fn input_alias(f: &EdgeFact) -> AliasClass {
+    match f.alias {
+        AliasClass::Unique => AliasClass::Unknown,
+        other => other,
+    }
+}
 
 /// Writes proven static [`AliasClass`] refinements (`Unique`, `Borrowed`, `Shared`)
 /// from `plan` onto `module.edge_facts`.
@@ -79,15 +91,19 @@ fn refine_region_local_aliases(
     aliases: &mut DenseMap<ValueId, AliasClass>,
 ) {
     if let Some(region) = module.regions.get(rid) {
-        let restituted_set = &regions_entry_ops;
+        let restituted_set: BTreeSet<ValueId> = regions_entry_ops
+            .iter()
+            .filter_map(|op| match *op {
+                crate::rc_reuse::RcOp::Restitute { value, .. } => Some(value),
+                _ => None,
+            })
+            .collect();
         for (idx, &p) in region.params.iter().enumerate() {
             if !value_needs_rc(module, p) {
                 continue;
             }
             let cur = aliases.get(p).copied().unwrap_or(AliasClass::Unknown);
-            let is_restituted = restituted_set.iter().any(
-                |op| matches!(op, crate::rc_reuse::RcOp::Restitute { value, .. } if *value == p),
-            );
+            let is_restituted = restituted_set.contains(&p);
             let refined = if param_modes.get(idx).copied() == Some(OwnershipMode::Borrowed)
                 && !is_restituted
             {
@@ -106,14 +122,16 @@ fn refine_region_local_aliases(
                     if !value_needs_rc(module, out) {
                         continue;
                     }
-                    let refined = if was_duped.contains(out.index()) {
+                    let refined = if was_duped.contains(out.index())
+                        || matches!(node.kind, NodeKind::Const(_))
+                    {
                         AliasClass::Shared
                     } else if node_produces_unique(module, node.kind, out_idx, aliases) {
                         AliasClass::Unique
                     } else {
                         module
                             .edge_fact(out)
-                            .map_or(AliasClass::Unknown, |f| f.alias)
+                            .map_or(AliasClass::Unknown, input_alias)
                     };
                     aliases.insert(out, refined);
                 }
@@ -185,7 +203,8 @@ fn node_produces_unique(
     aliases: &DenseMap<ValueId, AliasClass>,
 ) -> bool {
     match kind {
-        NodeKind::Const(_) | NodeKind::Lambda { .. } => true,
+        NodeKind::Lambda { .. } => true,
+        NodeKind::Const(_) => false,
         NodeKind::Prim(op) => prim_produces_unique(op),
         NodeKind::PortCall {
             op: PortOp::Read | PortOp::Sync,

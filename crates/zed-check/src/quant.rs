@@ -13,8 +13,10 @@ mod ast_walk;
 mod ast_walk_sched;
 mod fixed_check;
 mod fixed_lower;
+mod fixed_site;
 mod fixed_witness;
 mod guard;
+mod parse_expr_spec;
 mod parse_scale;
 mod parse_ty;
 
@@ -48,6 +50,9 @@ pub const E_QUANT_INVALID_SPEC: &str = "E_QUANT_INVALID_SPEC";
 /// Permanent diagnostic code when `#stochastic` rounding omits an explicit deterministic
 /// `seed:` (`design/04-05 §6.2`).
 pub const E_QUANT_STOCHASTIC_SEED_REQUIRED: &str = "E_QUANT_STOCHASTIC_SEED_REQUIRED";
+/// Permanent diagnostic code when a `Fixed`/`UFixed` expression cannot be lowered into a
+/// statically bounded arithmetic DAG (`design/04-05 §5`).
+pub const E_FIXED_UNVERIFIED: &str = "E_FIXED_UNVERIFIED";
 
 /// Unit-wide report emitted by [`check_unit_fixed_quant`].
 #[derive(Clone, Debug, Default)]

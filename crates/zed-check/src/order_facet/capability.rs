@@ -60,21 +60,38 @@ impl CapabilitySummary {
         self.required.binary_search(cap).is_ok()
     }
 
-    /// Inserts `cap` in canonical sorted order.
-    pub(crate) fn insert_required(&mut self, cap: Capability) {
-        if let Err(pos) = self.required.binary_search(&cap) {
-            self.required.insert(pos, cap);
-        }
-    }
-
-    /// Joins `other`'s effects and required capabilities into `self` in-place.
+    /// Joins `other`'s effects and required capabilities into `self` in-place in `O(n + m)`.
     pub fn join_in_place(&mut self, other: &Self) {
         self.effects |= other.effects;
-        for cap in &other.required {
-            if let Err(pos) = self.required.binary_search(cap) {
-                self.required.insert(pos, cap.clone());
+        if other.required.is_empty() {
+            return;
+        }
+        if self.required.is_empty() {
+            self.required.clone_from(&other.required);
+            return;
+        }
+        let mut merged = Vec::with_capacity(self.required.len() + other.required.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < self.required.len() && j < other.required.len() {
+            match self.required[i].cmp(&other.required[j]) {
+                std::cmp::Ordering::Less => {
+                    merged.push(self.required[i].clone());
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    merged.push(other.required[j].clone());
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    merged.push(self.required[i].clone());
+                    i += 1;
+                    j += 1;
+                }
             }
         }
+        merged.extend_from_slice(&self.required[i..]);
+        merged.extend_from_slice(&other.required[j..]);
+        self.required = merged;
     }
 
     /// Recomputes [`Self::digest`] deterministically from `(effects, required)`.

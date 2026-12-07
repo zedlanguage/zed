@@ -358,6 +358,7 @@ fn user_facet_law_integration_kind_ceilings_and_without_removability() -> TestRe
     let parity_spec = FiniteFacetSpec {
         def: parity_def,
         values: (-4..=4_i64).collect(),
+        domain_complete: false,
         holds: Some(Box::new(|e, &x| match e {
             0 => false,
             1 => x.rem_euclid(2) == 0,
@@ -448,8 +449,8 @@ fn user_facet_law_integration_kind_ceilings_and_without_removability() -> TestRe
     let rec = checker
         .register_user_facet(&mut reg, &parity_spec, &ok_stage)
         .map_err(|d| format!("{d:?}"))?;
-    assert_eq!(rec.grade, ProofGrade::CheckedExhaustive);
-    assert!(rec.licenses_rewrite && !rec.enters_value_equality && rec.compile_time_only_read);
+    assert_eq!(rec.grade, ProofGrade::Unproved);
+    assert!(!rec.licenses_rewrite && !rec.enters_value_equality && rec.compile_time_only_read);
 
     // Runtime `::parity` read rejected; compile-time `::parity` read accepted!
     assert!(
@@ -504,6 +505,7 @@ fn user_facet_law_integration_kind_ceilings_and_without_removability() -> TestRe
             repeatable: false,
         })?,
         values: vec![0_i64, 1, 2],
+        domain_complete: false,
         holds: Some(Box::new(|e, &x| if e == 0 { x == 0 } else { true })),
         eval_unary: Box::new(|_, &x| x),
         eval_binary: Box::new(|_, &x, &y| x + y),
@@ -536,6 +538,7 @@ fn user_facet_law_integration_kind_ceilings_and_without_removability() -> TestRe
     let zero_spec = FiniteFacetSpec {
         def: zero_def,
         values: (-4..=4_i64).collect(),
+        domain_complete: false,
         holds: Some(Box::new(|e, &x| if e == 0 { x == 0 } else { true })),
         eval_unary: Box::new(|op, &x| match op {
             FacetOpUnary::Neg => -x,
@@ -596,7 +599,7 @@ fn user_facet_law_integration_kind_ceilings_and_without_removability() -> TestRe
     let (_rid, rgrade) = checker
         .register_user_reduction(&mut reg, red_ok, &parity_spec, &zero_spec, &ok_stage)
         .map_err(|d| format!("{d:?}"))?;
-    assert_eq!(rgrade, ProofGrade::CheckedExhaustive);
+    assert_eq!(rgrade, ProofGrade::Unproved);
     let mut init = FastHashMap::default();
     init.insert(rec.id, 3); // #either
     init.insert(z_rec.id, 0); // #zero

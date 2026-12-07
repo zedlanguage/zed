@@ -85,8 +85,7 @@ local zp_crc32(data: Vec(int)) -> int = {
 local zp_is_alpha(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
 
 local zp_normalize_path(raw: Vec(int)) -> (int, Vec(int)) = {
-    local bad0 = raw.len == 0 || zp_get(raw, 0, 0) == 47
-        || (raw.len >= 2 && zp_is_alpha(zp_get(raw, 0, 0)) && zp_get(raw, 1, 0) == 58);
+    local bad0 = raw.len == 0 || zp_get(raw, 0, 0) == 47;
     local bad_ch = loop i {
         while i < raw.len;
         initial b = bad0;
@@ -101,7 +100,11 @@ local zp_normalize_path(raw: Vec(int)) -> (int, Vec(int)) = {
             local slen = nxt - pos;
             local is_dot = slen == 1 && zp_get(raw, pos, 0) == 46;
             local is_dd = slen == 2 && zp_get(raw, pos, 0) == 46 && zp_get(raw, pos + 1, 0) == 46;
-            if is_dd { pos' = raw.len; out' = out; parts' = parts; err' = arc_zip_err_unsafe_path(); }
+            local is_drv = parts == 0 && slen >= 2
+                && zp_is_alpha(zp_get(raw, pos, 0)) && zp_get(raw, pos + 1, 0) == 58;
+            if is_dd || is_drv {
+                pos' = raw.len; out' = out; parts' = parts; err' = arc_zip_err_unsafe_path();
+            }
             else if slen == 0 || is_dot { pos' = nxt + 1; out' = out; parts' = parts; err' = 0; }
             else {
                 local o1 = if parts > 0 { out.push(47) } else { out };

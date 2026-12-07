@@ -334,8 +334,9 @@ fn s4_13_independent_layouts_reject_edge_fact_conflicts_and_corrupted_assumption
     let (_, tu) = b.emit_prim(r_all, PrimOp::TupleMake, &[p_all[1]], union_tup_f, syn)?;
     let (_, tu_unk) = b.emit_prim(r_all, PrimOp::TupleMake, &[p_all[1]], unk_f.clone(), syn)?;
 
-    // Gamma forwarding unknown-typed param that inherits Range layout, plus a scalar branch param
-    // exercising `!fact.needs_rc()` rejection in `edge_fact_allows_layout`.
+    // Gamma forwarding unknown-typed param that inherits Range layout, plus an unknown-typed
+    // TupleMake value into a scalar branch param exercising `!fact.needs_rc()` rejection in
+    // `edge_fact_allows_layout` without violating `HeapRc <-> UnboxedScalar` boundary reprs.
     let (r_ga, p_ga) = b.create_region(
         RegionKind::GammaBranch,
         &[
@@ -355,7 +356,7 @@ fn s4_13_independent_layouts_reject_edge_fact_conflicts_and_corrupted_assumption
     let (_, go) = b.emit_gamma(
         r_all,
         p_all[0],
-        &[rg, rg],
+        &[rg, tu_unk],
         &[r_ga, r_gb],
         std::slice::from_ref(&unk_f),
         syn,

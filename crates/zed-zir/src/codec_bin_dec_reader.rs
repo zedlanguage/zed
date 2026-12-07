@@ -8,6 +8,12 @@ use zed_span::{BytePos, FileId, Span};
 use crate::error::CodecError;
 use crate::facts::ZirType;
 
+/// Maximum permitted nesting depth for decoded recursive [`ZirType`] and certificate trees.
+///
+/// Prevents stack exhaustion in derived recursive `Drop` on adversarial inputs while
+/// preserving existing deep-type tests (1,500+ levels).
+pub(crate) const MAX_TYPE_DEPTH: usize = 2048;
+
 pub(crate) struct BinReader<'a> {
     bytes: &'a [u8],
     pub(crate) pos: usize,
@@ -203,6 +209,12 @@ pub(crate) fn read_type(r: &mut BinReader<'_>, syms: &[SymId]) -> Result<ZirType
     let mut stack: Vec<BinTypeFrame> = Vec::new();
     let mut pending_slots: usize = 1;
     let mut pending = read_one_type(r, syms, &mut stack, &mut pending_slots)?;
+    if pending.is_none() && stack.len() > MAX_TYPE_DEPTH {
+        return Err(CodecError::TypeTooDeep {
+            offset: r.pos,
+            max: MAX_TYPE_DEPTH,
+        });
+    }
 
     loop {
         if let Some(ty) = pending.take() {
@@ -215,6 +227,12 @@ pub(crate) fn read_type(r: &mut BinReader<'_>, syms: &[SymId]) -> Result<ZirType
             continue;
         }
         pending = read_one_type(r, syms, &mut stack, &mut pending_slots)?;
+        if pending.is_none() && stack.len() > MAX_TYPE_DEPTH {
+            return Err(CodecError::TypeTooDeep {
+                offset: r.pos,
+                max: MAX_TYPE_DEPTH,
+            });
+        }
     }
 }
 

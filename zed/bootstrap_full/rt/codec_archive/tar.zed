@@ -50,8 +50,7 @@ local tar_is_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
 // --- 1. ZipSlip Path Normalization & TAR Numeric/Checksum Parsers ---
 
 local tar_normalize_path(raw: Vec(int)) -> ArcTarPath = {
-    local bad0 = raw.len == 0 || tar_get(raw, 0, 0) == 47
-        || (raw.len >= 2 && tar_is_alpha(tar_get(raw, 0, 0)) && tar_get(raw, 1, 0) == 58);
+    local bad0 = raw.len == 0 || tar_get(raw, 0, 0) == 47;
     local bad_ch = loop i {
         while i < raw.len;
         initial b = bad0;
@@ -68,7 +67,9 @@ local tar_normalize_path(raw: Vec(int)) -> ArcTarPath = {
             local slen = nxt - pos;
             local is_dot = slen == 1 && tar_get(raw, pos, 0) == 46;
             local is_dotdot = slen == 2 && tar_get(raw, pos, 0) == 46 && tar_get(raw, pos + 1, 0) == 46;
-            if is_dotdot {
+            local is_drv = parts == 0 && slen >= 2
+                && tar_is_alpha(tar_get(raw, pos, 0)) && tar_get(raw, pos + 1, 0) == 58;
+            if is_dotdot || is_drv {
                 pos' = raw.len; out' = out; parts' = parts; err' = arc_tar_err_unsafe_path();
             } else if slen == 0 || is_dot {
                 pos' = nxt + 1; out' = out; parts' = parts; err' = 0;

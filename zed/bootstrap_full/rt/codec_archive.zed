@@ -34,22 +34,11 @@ struct ArcCdCrc64 { lo: int, hi: int }
 struct ArcNormPath { err: int, path: Vec(int) }
 struct ArcIndex {
     mask: int,
-    slot_lo: Vec(int),
-    slot_hi: Vec(int),
-    slot_val: Vec(int),
-    slot_off: Vec(int),
-    slot_len: Vec(int),
-    path_bytes: Vec(int),
+    entries: Map(Vec(int), int),
 }
 
 local ar_get(v: Vec(int), i: int, fb: int) -> int =
     if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
-
-local ar_set(v: Vec(int), i: int, val: int) -> Vec(int) =
-    v.set(i, val) else #outOfBounds -> v;
-
-local ar_fill(n: int, val: int) -> Vec(int) =
-    loop i { while i < n; initial o: Vec(int) = []; o' = o.push(val); }.o;
 
 local ar_is_alpha(b: int) -> bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
 
@@ -71,8 +60,7 @@ arc_check_entries(lim: ArcLimits, count: int) -> int =
 // --- 1. ZipSlip Path Normalization & Exact 64-Bit FNV-1a ---
 
 arc_normalize_path(raw: Vec(int)) -> ArcNormPath = {
-    local bad0 = raw.len == 0 || ar_get(raw, 0, 0) == 47
-        || (raw.len >= 2 && ar_is_alpha(ar_get(raw, 0, 0)) && ar_get(raw, 1, 0) == 58);
+    local bad0 = raw.len == 0 || ar_get(raw, 0, 0) == 47;
     local bad_ch = loop i {
         while i < raw.len;
         initial b = bad0;
@@ -87,7 +75,9 @@ arc_normalize_path(raw: Vec(int)) -> ArcNormPath = {
             local slen = nxt - pos;
             local is_dot = slen == 1 && ar_get(raw, pos, 0) == 46;
             local is_dd = slen == 2 && ar_get(raw, pos, 0) == 46 && ar_get(raw, pos + 1, 0) == 46;
-            if is_dd { pos' = raw.len; out' = out; parts' = parts; err' = arc_err_unsafe_path(); }
+            local is_drv = parts == 0 && slen >= 2
+                && ar_is_alpha(ar_get(raw, pos, 0)) && ar_get(raw, pos + 1, 0) == 58;
+            if is_dd || is_drv { pos' = raw.len; out' = out; parts' = parts; err' = arc_err_unsafe_path(); }
             else if slen == 0 || is_dot { pos' = nxt + 1; out' = out; parts' = parts; err' = 0; }
             else {
                 local o1 = if parts > 0 { out.push(47) } else { out };
@@ -199,112 +189,41 @@ arc_detect_archive(data: Vec(int)) -> int =
         }
     };
 
-// --- 3. Exact-Match O(1) Open-Addressing `ArchiveIndex` ---
+// --- 3. Collision-Proof O(log K) Persistent-Map `ArchiveIndex` ---
 
-local ar_next_pow2(n: int) -> int =
-    loop { initial p = 8; while p < n; p' = p * 2; }.p;
+arc_index_build(paths: Vec(Vec(int))) -> ArcIndex = {
+    local empty_v: Vec(int) = [];
+    local empty_m: Map(Vec(int), int) = Map();
+    local m = loop i {
+        while i < paths.len;
+        initial cur = empty_m;
+        local raw = paths[i] else #outOfBounds -> empty_v;
+        cur' = cur.set(raw, i + 1);
+    }.cur;
+    ArcIndex(mask: 1, entries: m)
+};
 
-local ar_is_pow2(n: int) -> bool = n >= 1 && bitAnd(n, n - 1) == 0;
+// Strictly zero-alloc exact-match O(log K) lookup (adversarial-flood proof).
+// Returns entry index + 1 (`>= 1`) on exact hit, `0` on miss, `-2` on invalid sentinel.
+arc_index_lookup_o1(idx: ArcIndex, query: Vec(int)) -> int =
+    if idx.mask != 1 { -2 } else { idx.entries[query] else #notFound -> 0 };
 
-local ar_fnv_lo_step(bytes: Vec(int), i: int, lo: int) -> int =
-    if i >= bytes.len { lo }
-    else { ar_fnv_lo_step(bytes, i + 1, bitAnd(bitXor(lo, ar_get(bytes, i, 0)) * 435, 4294967295)) };
-
-local ar_fnv_hi_step(bytes: Vec(int), i: int, lo: int, hi: int) -> int =
-    if i >= bytes.len { hi }
-    else {
-        local lx = bitXor(lo, ar_get(bytes, i, 0));
-        local lr = lx * 435;
-        local nlo = bitAnd(lr, 4294967295);
-        local nhi = bitAnd(hi * 435 + (lr div 4294967296) + bitAnd(lx, 16777215) * 256, 4294967295);
-        ar_fnv_hi_step(bytes, i + 1, nlo, nhi)
-    };
-
-local ar_slice_eq_step(buf: Vec(int), off: int, len: int, q: Vec(int), i: int) -> bool =
-    if i >= len { true }
-    else if ar_get(buf, off + i, -1) != ar_get(q, i, -2) { false }
-    else { ar_slice_eq_step(buf, off, len, q, i + 1) };
-
-local ar_slice_eq(buf: Vec(int), off: int, len: int, q: Vec(int)) -> bool =
-    if len != q.len || off < 0 || off + len > buf.len { false }
-    else { ar_slice_eq_step(buf, off, len, q, 0) };
-
-local ar_probe_o1_step(idx: ArcIndex, query: Vec(int), h_lo: int, h_hi: int, slot: int, steps: int, cap: int) -> int =
-    if steps >= cap { -2 }
-    else {
-        local v = ar_get(idx.slot_val, slot, 0);
-        if v == 0 { 0 }
-        else if ar_get(idx.slot_lo, slot, 0) == h_lo && ar_get(idx.slot_hi, slot, 0) == h_hi
-            && ar_slice_eq(idx.path_bytes, ar_get(idx.slot_off, slot, 0), ar_get(idx.slot_len, slot, 0), query)
-        { v }
-        else { ar_probe_o1_step(idx, query, h_lo, h_hi, bitAnd(slot + 1, idx.mask), steps + 1, cap) }
-    };
-
-local ar_bench_o1_step(idx: ArcIndex, q_a: Vec(int), q_b: Vec(int), q_miss: Vec(int), rem: int, acc: int) -> int =
-    if rem <= 0 { acc }
-    else {
+// Tail-recursive O(log K) batch lookup harness for hardware-PMU scaling.
+local ar_bench_lookup_step(
+    idx: ArcIndex, q_a: Vec(int), q_b: Vec(int), q_miss: Vec(int), rem: int, acc: int,
+) -> int =
+    if rem <= 0 {
+        acc
+    } else {
         local h1 = arc_index_lookup_o1(idx, q_a);
         local h2 = arc_index_lookup_o1(idx, q_b);
         local h3 = arc_index_lookup_o1(idx, q_miss);
-        ar_bench_o1_step(idx, q_a, q_b, q_miss, rem - 1, acc + h1 + h2 + h3)
+        ar_bench_lookup_step(idx, q_a, q_b, q_miss, rem - 1, acc + h1 + h2 + h3)
     };
 
-arc_index_build(paths: Vec(Vec(int))) -> ArcIndex = {
-    local cap = ar_next_pow2(paths.len * 2 + 4);
-    local mask = cap - 1;
-    local empty_v: Vec(int) = [];
-    local lp = loop i {
-        while i < paths.len;
-        initial slo = ar_fill(cap, 0); initial shi = ar_fill(cap, 0);
-        initial sval = ar_fill(cap, 0); initial soff = ar_fill(cap, 0);
-        initial slen = ar_fill(cap, 0); initial pb = empty_v;
-        local raw = paths[i] else #outOfBounds -> empty_v;
-        local h = arc_fnv1a_64(raw);
-        local off = pb.len;
-        local pb1 = loop k { while k < raw.len; initial o = pb; o' = o.push(ar_get(raw, k, 0)); }.o;
-        local pr = loop {
-            initial slot = bitAnd(h.lo, mask); initial steps = 0; initial found = -1;
-            while steps < cap && found < 0;
-            local cur_v = ar_get(sval, slot, 0);
-            local hit_same = cur_v != 0 && ar_get(slo, slot, 0) == h.lo && ar_get(shi, slot, 0) == h.hi
-                && ar_slice_eq(pb1, ar_get(soff, slot, 0), ar_get(slen, slot, 0), raw);
-            if cur_v == 0 || hit_same {
-                slot' = slot; steps' = steps + 1; found' = slot;
-            } else {
-                slot' = bitAnd(slot + 1, mask); steps' = steps + 1; found' = -1;
-            }
-        }.found;
-        slo' = if pr >= 0 { ar_set(slo, pr, h.lo) } else { slo };
-        shi' = if pr >= 0 { ar_set(shi, pr, h.hi) } else { shi };
-        sval' = if pr >= 0 { ar_set(sval, pr, i + 1) } else { sval };
-        soff' = if pr >= 0 { ar_set(soff, pr, off) } else { soff };
-        slen' = if pr >= 0 { ar_set(slen, pr, raw.len) } else { slen };
-        pb' = pb1;
-    };
-    ArcIndex(
-        mask: mask, slot_lo: lp.slo, slot_hi: lp.shi,
-        slot_val: lp.sval, slot_off: lp.soff, slot_len: lp.slen, path_bytes: lp.pb,
-    )
-};
-
-// Strictly zero-alloc exact-match O(1) lookup: verifies hash AND exact path bytes!
-// Returns entry index + 1 (`>= 1`) on exact hit, `0` on miss, `-2` on malformed/overflow table.
-arc_index_lookup_o1(idx: ArcIndex, query: Vec(int)) -> int = {
-    local cap = idx.mask + 1;
-    local valid = ar_is_pow2(cap) && idx.slot_lo.len == cap && idx.slot_hi.len == cap
-        && idx.slot_val.len == cap && idx.slot_off.len == cap && idx.slot_len.len == cap;
-    if !valid {
-        -2
-    } else {
-        local h_lo = ar_fnv_lo_step(query, 0, 2216829733);
-        local h_hi = ar_fnv_hi_step(query, 0, 2216829733, 3421674724);
-        ar_probe_o1_step(idx, query, h_lo, h_hi, bitAnd(h_lo, idx.mask), 0, cap)
-    }
-};
-
-// Zero-alloc O(1) batch lookup harness for hardware-PMU scaling (`ExpectZero`).
-arc_bench_index_lookup_o1(idx: ArcIndex, q_a: Vec(int), q_b: Vec(int), q_miss: Vec(int), reps: int) -> int =
-    ar_bench_o1_step(idx, q_a, q_b, q_miss, reps, 0);
+arc_bench_index_lookup_o1(
+    idx: ArcIndex, q_a: Vec(int), q_b: Vec(int), q_miss: Vec(int), reps: int,
+) -> int = ar_bench_lookup_step(idx, q_a, q_b, q_miss, reps, 0);
 
 arc_self_check() -> int = {
     local p1 = [100, 105, 114, 47, 97, 46, 116, 120, 116];

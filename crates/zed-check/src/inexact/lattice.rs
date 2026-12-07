@@ -5,13 +5,14 @@
 #![forbid(unsafe_code)]
 
 use zed_diag::DiagDoc;
-use zed_domains::{Bound, Interval};
+use zed_domains::{Bound, CanonFloat, FloatInterval, Interval};
 use zed_num::{Int, Rat};
 use zed_span::Span;
-use zed_types::{FacetArg, FacetRegistry, FacetSet, FloatKind};
+use zed_types::{FacetArg, FacetRegistry, FacetSet, FloatDomain, FloatKind};
 
 use crate::error_bounds::{NumericCarrier, is_exact_const_in_carrier};
 use crate::facet::apply_without_checked;
+use crate::lit::parse_int_lexeme;
 
 use super::diag::diag_precision_non_removable;
 use super::{ApproxBounds, PrecisionLevel};
@@ -367,4 +368,81 @@ fn opt_rat_min(a: Option<&Rat>, b: Option<&Rat>) -> Option<Rat> {
         (Some(x), None) | (None, Some(x)) => Some(x.clone()),
         (None, None) => None,
     }
+}
+
+/// Parses a surface decimal/scientific float literal into an exact [`Rat`].
+pub(crate) fn parse_decimal_rat_exact(raw: &str) -> Option<Rat> {
+    let body = raw
+        .strip_suffix("bf16")
+        .or_else(|| raw.strip_suffix("f16"))
+        .or_else(|| raw.strip_suffix("f32"))
+        .or_else(|| raw.strip_suffix("f64"))
+        .unwrap_or(raw)
+        .replace('_', "");
+    let (mant_str, exp10) = match body.find(['e', 'E']) {
+        Some(idx) => {
+            let e: i32 = body[idx + 1..].parse().ok()?;
+            if e.abs() > 4096 {
+                return None;
+            }
+            (&body[..idx], e)
+        }
+        None => (body.as_str(), 0i32),
+    };
+    let (neg, unsigned) = match mant_str.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, mant_str.strip_prefix('+').unwrap_or(mant_str)),
+    };
+    let (digits, frac_len) = match unsigned.split_once('.') {
+        Some((w, f)) => (format!("{w}{f}"), i32::try_from(f.len()).ok()?),
+        None => (unsigned.to_owned(), 0i32),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mant = parse_int_lexeme(&digits, neg)?;
+    let total_exp = exp10.checked_sub(frac_len)?;
+    if total_exp.abs() > 4096 {
+        return None;
+    }
+    let scale = pow10_int(total_exp.unsigned_abs());
+    if total_exp >= 0 {
+        Some(Rat::from_int(mant.mul(&scale)))
+    } else {
+        Rat::new(mant, scale).ok()
+    }
+}
+
+pub(super) fn float_domain_rat_bounds(fd: FloatDomain) -> Option<(Rat, Rat)> {
+    match fd {
+        FloatDomain::F16(iv) => float_iv_rat_bounds(iv),
+        FloatDomain::Bf16(iv) => float_iv_rat_bounds(iv),
+        FloatDomain::F32(iv) => float_iv_rat_bounds(iv),
+        FloatDomain::F64(iv) => float_iv_rat_bounds(iv),
+    }
+}
+
+fn float_iv_rat_bounds<F: CanonFloat>(iv: FloatInterval<F>) -> Option<(Rat, Rat)> {
+    let (lo_f, hi_f) = iv.bounds()?;
+    if iv.may_nan() || lo_f.is_infinite() || hi_f.is_infinite() {
+        return None;
+    }
+    let lo = Rat::from_f64(lo_f.to_f64()).ok()?;
+    let hi = Rat::from_f64(hi_f.to_f64()).ok()?;
+    (lo <= hi).then_some((lo, hi))
+}
+
+fn pow10_int(mut exp: u32) -> Int {
+    let mut base = Int::from(10);
+    let mut acc = Int::one();
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = acc.mul(&base);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = base.mul(&base);
+        }
+    }
+    acc
 }

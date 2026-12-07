@@ -236,10 +236,16 @@ fn eval_fixed_node(
                 )));
             }
             let f = spec.map_or(target.frac_bits, |s| s.frac_bits);
-            let bits = spec.map_or(target.total_bits(), FixedSpec::total_bits);
+            let bits = spec.map_or_else(
+                || node_total_bits(lo, hi, f, target.signed || lo.is_negative()),
+                FixedSpec::total_bits,
+            );
             Ok((lo.clone(), hi.clone(), f, bits))
         }
-        FixedExpr::Const(v) => Ok((v.clone(), v.clone(), target.frac_bits, target.total_bits())),
+        FixedExpr::Const(v) => {
+            let bits = node_total_bits(v, v, target.frac_bits, target.signed || v.is_negative());
+            Ok((v.clone(), v.clone(), target.frac_bits, bits))
+        }
         FixedExpr::Neg(a) => {
             let ((al, ah), f) = child_of(*a, bounds, fracs, span)?;
             let (lo, hi) = (ah.neg(), al.neg());

@@ -14,7 +14,7 @@ use zed_syntax::ast::{BindTarget, CallArg, Decl, Expr, ExprId, Pat, PatId, Stmt,
 use crate::order::{Monotonicity, OrderKeyId, OrderRelation, SeqOrderFact};
 
 use super::OrderCapSummary;
-use super::analyze::OrderCapBuilder;
+use super::analyze::{CapNodeKey, OrderCapBuilder};
 use super::order_rules::{OrderLevelFacet, check_order_join, is_order_join_op};
 
 /// Shared evaluation context: callee summaries, local binder orders, and live expression orders.
@@ -112,8 +112,8 @@ impl OrderCapBuilder<'_> {
         }
         let mut targets = Vec::new();
         self.resolve_call_nodes(eid, Some(callee), &mut targets);
-        if let Some(&first) = targets.first() {
-            return summaries[first as usize].order.clone();
+        if targets.len() == 1 {
+            return summaries[targets[0] as usize].order.clone();
         }
         OrderLevelFacet::Unordered
     }
@@ -161,10 +161,18 @@ impl OrderCapBuilder<'_> {
                 recv_ord.preserve_map(Monotonicity::NonMonotone)
             }
             _ => {
+                if let Some(typed) = self.typed {
+                    if let Some(def_id) = typed.selected_call(eid)
+                        && let Some(&nid) = self.node_idx.get(&CapNodeKey::Def(def_id))
+                    {
+                        return summaries[nid as usize].order.clone();
+                    }
+                    return OrderLevelFacet::Unordered;
+                }
                 let mut targets = Vec::new();
                 self.resolve_method_nodes(eid, method, &mut targets);
-                if let Some(&first) = targets.first() {
-                    return summaries[first as usize].order.clone();
+                if targets.len() == 1 {
+                    return summaries[targets[0] as usize].order.clone();
                 }
                 OrderLevelFacet::Unordered
             }

@@ -47,8 +47,18 @@ purity_is_cacheable(p: PurityClass) -> bool = match p {
 local vc_mask42() -> int = 4398046511103;
 local vc_prime() -> int = 1000003;
 
-local vc_mix(state: int, val: int) -> int =
-    bitAnd(bitXor(bitAnd(state, vc_mask42()), bitAnd(val, vc_mask42())) * vc_prime() + 1469598103, vc_mask42());
+local vc_mix_word(state: int, w: int) -> int =
+    bitAnd(bitXor(bitAnd(state, vc_mask42()), w) * vc_prime() + 1469598103, vc_mask42());
+
+local vc_mix(state: int, val: int) -> int = loop {
+    initial h = vc_mix_word(state, if val < 0 { 1 } else { 0 });
+    initial v = abs(val);
+    initial first = true;
+    while first || v > 0;
+    h' = vc_mix_word(h, bitAnd(v, vc_mask42()));
+    v' = shr(v, 42);
+    first' = false;
+}.h;
 
 // Computes an alpha-invariant structural hash over canonical ZIR node tuples
 // `(opcode, lhs_idx, rhs_idx, imm_val)`. Comments, formatting, and local binder
@@ -385,23 +395,58 @@ verdict_flat_table_lookup_o1(
         vc_probe_o1_step(keys, vals, mask, k, bitAnd(k, mask), 0)
     };
 
-local vc_probe_batch_o1(
-    keys: [int],
-    vals: [int],
-    mask: int,
-    count: int,
-    rem: int,
-    acc: int,
-) -> int =
-    if rem <= 0 {
-        acc
+// Deterministic key builder for production `VerdictCache` lookup benchmarks.
+// When `collide == true`, selects `seed` via the mod-2^42 inverse of `vc_prime()`
+// so all distinct keys map to the exact same 42-bit digest (`12345`).
+verdict_cache_bench_key(idx: int, collide: bool) -> VerdictKey = {
+    local base = VerdictKey(
+        kind: #test,
+        alpha_zir_hash: idx + 1,
+        target_profile: 1,
+        rt_abi_hash: 2,
+        diag_build_mode: 0,
+        fixtures_digest: 3,
+        seed: idx,
+    );
+    if !collide {
+        base
     } else {
-        local idx = ((rem * 37) mod count) else #divByZero -> 0;
-        local v = verdict_flat_table_lookup_o1(keys, vals, mask, idx + 1, 0, 0);
-        vc_probe_batch_o1(keys, vals, mask, count, rem - 1, acc + v)
-    };
+        local h0 = vc_mix(2199023255579, verdict_kind_tag(base.kind));
+        local h1 = vc_mix(h0, base.alpha_zir_hash);
+        local h2 = vc_mix(h1, base.target_profile);
+        local h3 = vc_mix(h2, base.rt_abi_hash);
+        local h4 = vc_mix(h3, base.diag_build_mode);
+        local h5 = vc_mix(h4, base.fixtures_digest);
+        local hs = vc_mix_word(h5, 0);
+        base with { seed = bitXor(hs, 4101891742134) }
+    }
+};
 
-// Executes 256 pure O(1) zero-allocation alpha-ZIR-hash lookups against a
-// pre-built table of size `count` (1x -> 8x table size).
-verdict_cache_bench_o1_probe(keys: [int], vals: [int], mask: int, count: int) -> int =
-    vc_probe_batch_o1(keys, vals, mask, count, 256, 0);
+// Populates a production `VerdictCache` with `count` distinct keys.
+verdict_cache_bench_build(count: int, collide: bool) -> VerdictCache = loop {
+    initial i = 0;
+    initial c = verdict_cache_new();
+    while i < count;
+    local k = verdict_cache_bench_key(i, collide);
+    local st = verdict_cache_store(c, k, #cacheablePure, true, i + 1, false);
+    c' = st[0];
+    i' = i + 1;
+}.c;
+
+// Executes 256 production `verdict_cache_lookup` calls against `c`.
+verdict_cache_bench_lookup(c: VerdictCache, count: int, collide: bool) -> int = loop {
+    initial i = 0;
+    initial cur = c;
+    initial acc = 0;
+    while i < 256;
+    local idx = (((i + 1) * 37) mod count) else #divByZero -> 0;
+    local k = verdict_cache_bench_key(idx, collide);
+    local r = verdict_cache_lookup(cur, k, #cacheablePure, false);
+    local add = match r[1] {
+        #hit(passed, detail_code) -> if passed { detail_code + 1 } else { 0 },
+        _ -> 0,
+    };
+    cur' = r[0];
+    acc' = acc + add;
+    i' = i + 1;
+}.acc;

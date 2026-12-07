@@ -617,6 +617,7 @@ type BadAlias = int with assumedUnits("B");
     let ev_ass_spec = FiniteFacetSpec {
         def: ev_ass_def,
         values: vec![0_i64, 1],
+        domain_complete: true,
         holds: Some(Box::new(|e, &x| if e == 0 { x == 0 } else { true })),
         eval_unary: Box::new(|_, &x| x),
         eval_binary: Box::new(|_, &x, &y| x + y),
@@ -657,6 +658,7 @@ type BadAlias = int with assumedUnits("B");
     let hint_spec = FiniteFacetSpec {
         def: hint_def,
         values: Vec::<i64>::new(),
+        domain_complete: false,
         holds: None,
         eval_unary: Box::new(|_, &x| x),
         eval_binary: Box::new(|_, &x, &y| x + y),
@@ -696,6 +698,7 @@ type BadAlias = int with assumedUnits("B");
     let dup_spec = FiniteFacetSpec {
         def: dup_def,
         values: Vec::<i64>::new(),
+        domain_complete: false,
         holds: None,
         eval_unary: Box::new(|_, &x| x),
         eval_binary: Box::new(|_, &x, &y| x + y),

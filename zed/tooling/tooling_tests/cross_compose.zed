@@ -99,10 +99,19 @@ ts_cross_compose_self_check() -> (bool, int, int, int, int, int) = {
 
     // 4. Semantic 3-way merge driver (`merge_driver.zed`) + unified RFC-8259 JSON summary.
     local mchk = md_merge_self_check();
-    local b_it = MergeItem(decl_id: 1, order_rank: 0, sig_hash: 7, alpha_zir_hash: ah1, canon_text_hash: 900, body_id: 1);
-    local o_it = MergeItem(decl_id: 1, order_rank: 0, sig_hash: 7, alpha_zir_hash: ah1, canon_text_hash: 999, body_id: 2);
-    local t_it = MergeItem(decl_id: 1, order_rank: 0, sig_hash: 7, alpha_zir_hash: ah2, canon_text_hash: 888, body_id: 3);
-    local mres = md_merge_units([b_it], [o_it], [t_it]);
+    local b_it1 = MergeItem(
+        decl_id: 1, order_rank: 0, sig_hash: 7, alpha_zir_hash: ah1, canon_text_hash: 900, body_id: 1,
+    );
+    local o_it1 = MergeItem(
+        decl_id: 1, order_rank: 0, sig_hash: 7, alpha_zir_hash: ah1, canon_text_hash: 999, body_id: 2,
+    );
+    local b_it2 = MergeItem(
+        decl_id: 2, order_rank: 1, sig_hash: 8, alpha_zir_hash: ah1, canon_text_hash: 901, body_id: 4,
+    );
+    local t_it2 = MergeItem(
+        decl_id: 2, order_rank: 1, sig_hash: 8, alpha_zir_hash: ah2, canon_text_hash: 888, body_id: 3,
+    );
+    local mres = md_merge_units([b_it1, b_it2], [o_it1, b_it2], [b_it1, t_it2]);
     local m_json = md_result_to_json(mres);
     local u_json = ts_cross_compose_json(repl_ok, cache_ok, sketch_ok, live_debug_ok, m_json, mres.merged_digest);
     local all_ok = repl_ok && cache_ok && sketch_ok && live_debug_ok

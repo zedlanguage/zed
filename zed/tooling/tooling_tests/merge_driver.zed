@@ -216,23 +216,20 @@ local md_resolve_ttt(id: int, b: MergeItem, o: MergeItem, t: MergeItem) -> MdCel
     local t_chg = !md_sem_eq(b, t);
     local o_txt = o.canon_text_hash != b.canon_text_hash;
     local t_txt = t.canon_text_hash != b.canon_text_hash;
-    if !o_chg && !t_chg {
-        if !o_txt && !t_txt {
-            md_emit_dec(b, 1, 0, 0, 0, 0, 0, 0)
-        } else if o_txt && !t_txt {
-            md_emit_dec(o, 1, 0, 0, 0, 0, 1, 0)
-        } else if !o_txt && t_txt {
-            md_emit_dec(t, 1, 0, 0, 0, 0, 1, 0)
-        } else {
-            md_emit_dec(md_pick_canonical(o, t), 1, 0, 0, 0, 0, 1, 0)
-        }
-    } else if o_chg && !t_chg {
-        md_emit_dec(o, 0, 1, 0, 0, 0, if t_txt { 1 } else { 0 }, 0)
-    } else if !o_chg && t_chg {
-        md_emit_dec(t, 0, 0, 1, 0, 0, if o_txt { 1 } else { 0 }, 0)
-    } else if md_sem_eq(o, t) {
-        local picked = md_pick_canonical(o, t);
-        md_emit_dec(picked, 0, 0, 0, 0, 0, if o.canon_text_hash != t.canon_text_hash { 1 } else { 0 }, 1)
+    local o_any = o_chg || o_txt;
+    local t_any = t_chg || t_txt;
+    if !o_any && !t_any {
+        md_emit_dec(b, 1, 0, 0, 0, 0, 0, 0)
+    } else if o_any && !t_any {
+        local oe = if o_chg { 1 } else { 0 };
+        local on = if o_chg { 0 } else { 1 };
+        md_emit_dec(o, on, oe, 0, 0, 0, on, 0)
+    } else if !o_any && t_any {
+        local te = if t_chg { 1 } else { 0 };
+        local tn = if t_chg { 0 } else { 1 };
+        md_emit_dec(t, tn, 0, te, 0, 0, tn, 0)
+    } else if md_sem_eq(o, t) && o.canon_text_hash == t.canon_text_hash {
+        md_emit_dec(o, 0, 0, 0, 0, 0, 0, 1)
     } else {
         md_conf_dec(id, md_conflict_mod_mod(), b.sig_hash, o.sig_hash, t.sig_hash, b.alpha_zir_hash, o.alpha_zir_hash, t.alpha_zir_hash)
     }
@@ -244,10 +241,10 @@ local md_resolve_one(
     if in_b && in_o && in_t {
         md_resolve_ttt(id, b, o, t)
     } else if in_b && !in_o && in_t {
-        if md_sem_eq(b, t) { md_del_dec(if t.canon_text_hash != b.canon_text_hash { 1 } else { 0 }) }
+        if md_sem_eq(b, t) && t.canon_text_hash == b.canon_text_hash { md_del_dec(0) }
         else { md_conf_dec(id, md_conflict_del_mod(), b.sig_hash, -1, t.sig_hash, b.alpha_zir_hash, -1, t.alpha_zir_hash) }
     } else if in_b && in_o && !in_t {
-        if md_sem_eq(b, o) { md_del_dec(if o.canon_text_hash != b.canon_text_hash { 1 } else { 0 }) }
+        if md_sem_eq(b, o) && o.canon_text_hash == b.canon_text_hash { md_del_dec(0) }
         else { md_conf_dec(id, md_conflict_del_mod(), b.sig_hash, o.sig_hash, -1, b.alpha_zir_hash, o.alpha_zir_hash, -1) }
     } else if in_b && !in_o && !in_t {
         md_del_dec(0)
@@ -457,28 +454,43 @@ md_merge_self_check() -> (bool, int, int, int, int, int) = {
     local b0 = MergeItem(decl_id: 1, order_rank: 0, sig_hash: 10, alpha_zir_hash: 100, canon_text_hash: 1000, body_id: 1);
     local b1 = MergeItem(decl_id: 2, order_rank: 1, sig_hash: 20, alpha_zir_hash: 200, canon_text_hash: 2000, body_id: 2);
     local b2 = MergeItem(decl_id: 3, order_rank: 2, sig_hash: 30, alpha_zir_hash: 300, canon_text_hash: 3000, body_id: 3);
-    // Clean merge: ours edits decl 1, theirs adds noise to decl 1 + edits decl 2, ours adds decl 5, theirs adds decl 4, ours deletes unchanged decl 3.
+    local b3 = MergeItem(
+        decl_id: 6, order_rank: 3, sig_hash: 60, alpha_zir_hash: 600, canon_text_hash: 6000, body_id: 6,
+    );
+    // Clean merge: ours edits 1, theirs edits 2 & text-only 6, adds 4/5, deletes 3.
     local o1 = MergeItem(decl_id: 1, order_rank: 0, sig_hash: 10, alpha_zir_hash: 111, canon_text_hash: 1111, body_id: 11);
-    local t1_noise = MergeItem(decl_id: 1, order_rank: 0, sig_hash: 10, alpha_zir_hash: 100, canon_text_hash: 1999, body_id: 12);
+    local t3_noise = MergeItem(
+        decl_id: 6, order_rank: 3, sig_hash: 60, alpha_zir_hash: 600, canon_text_hash: 6999, body_id: 12,
+    );
     local t2 = MergeItem(decl_id: 2, order_rank: 1, sig_hash: 20, alpha_zir_hash: 222, canon_text_hash: 2222, body_id: 22);
-    local o2_conv = MergeItem(decl_id: 2, order_rank: 1, sig_hash: 20, alpha_zir_hash: 222, canon_text_hash: 2333, body_id: 23);
-    local o_add = MergeItem(decl_id: 5, order_rank: 3, sig_hash: 50, alpha_zir_hash: 500, canon_text_hash: 5000, body_id: 50);
-    local t_add = MergeItem(decl_id: 4, order_rank: 3, sig_hash: 40, alpha_zir_hash: 400, canon_text_hash: 4000, body_id: 40);
-    local r_clean = md_merge_units([b0, b1, b2], [o1, b1, o_add], [t1_noise, t2, b2, t_add]);
-    local r_comm = md_merge_units([b0, b1, b2], [t1_noise, t2, b2, t_add], [o1, b1, o_add]);
+    local o2_conv = MergeItem(
+        decl_id: 2, order_rank: 1, sig_hash: 20, alpha_zir_hash: 222, canon_text_hash: 2222, body_id: 23,
+    );
+    local o_add = MergeItem(
+        decl_id: 5, order_rank: 4, sig_hash: 50, alpha_zir_hash: 500, canon_text_hash: 5000, body_id: 50,
+    );
+    local t_add = MergeItem(
+        decl_id: 4, order_rank: 4, sig_hash: 40, alpha_zir_hash: 400, canon_text_hash: 4000, body_id: 40,
+    );
+    local r_clean = md_merge_units([b0, b1, b2, b3], [o1, b1, b3, o_add], [b0, t2, b2, t3_noise, t_add]);
+    local r_comm = md_merge_units([b0, b1, b2, b3], [b0, t2, b2, t3_noise, t_add], [o1, b1, b3, o_add]);
     local r_conv = md_merge_units([b1], [o2_conv], [t2]);
     // Conflict & invalid suite: mod-mod (decl 1), del-mod (decl 2), add-add (decl 9), dup decl, negative decl, bad table lookup.
     local t1_div = MergeItem(decl_id: 1, order_rank: 0, sig_hash: 10, alpha_zir_hash: 199, canon_text_hash: 1998, body_id: 19);
-    local o9 = MergeItem(decl_id: 9, order_rank: 4, sig_hash: 90, alpha_zir_hash: 901, canon_text_hash: 9001, body_id: 91);
-    local t9 = MergeItem(decl_id: 9, order_rank: 4, sig_hash: 90, alpha_zir_hash: 902, canon_text_hash: 9002, body_id: 92);
+    local o9 = MergeItem(
+        decl_id: 9, order_rank: 5, sig_hash: 90, alpha_zir_hash: 901, canon_text_hash: 9001, body_id: 91,
+    );
+    local t9 = MergeItem(
+        decl_id: 9, order_rank: 5, sig_hash: 90, alpha_zir_hash: 902, canon_text_hash: 9002, body_id: 92,
+    );
     local r_conf = md_merge_units([b0, b1], [o1, o9], [t1_div, t2, t9]);
     local r_dup = md_merge_units([b0, b0], [b0], [b0]);
     local r_neg = md_merge_units([MergeItem(decl_id: -1, order_rank: 0, sig_hash: 0, alpha_zir_hash: 0, canon_text_hash: 0, body_id: 0)], md_empty_items(), md_empty_items());
-    local ok_all = r_clean.ok && r_clean.exit_code == 0 && r_clean.merged_items.len == 4
+    local ok_all = r_clean.ok && r_clean.exit_code == 0 && r_clean.merged_items.len == 5
         && r_clean.ours_edits == 1 && r_clean.theirs_edits == 1 && r_clean.added_count == 2
         && r_clean.deleted_count == 1 && r_clean.noise_resolved == 1
         && r_comm.ok && r_comm.merged_digest == r_clean.merged_digest
-        && r_conv.ok && r_conv.convergent_edits == 1 && r_conv.noise_resolved == 1
+        && r_conv.ok && r_conv.convergent_edits == 1 && r_conv.noise_resolved == 0
         && !r_conf.ok && r_conf.exit_code == 1 && r_conf.conflicts.len == 3
         && !r_dup.ok && r_dup.exit_code == 2 && !r_neg.ok && r_neg.exit_code == 2
         && md_clean_table_lookup_o1([0], [0], 3, 1) == -2 && len(md_result_to_json(r_conf)) > 120;

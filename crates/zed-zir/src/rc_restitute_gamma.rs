@@ -111,12 +111,8 @@ fn try_gamma_outer_restitution(
     plan: &mut RestitutionPlan,
     already_restituted: &mut BTreeSet<ValueId>,
 ) {
-    let in_matched = liveness
-        .region(matched_br)
-        .is_some_and(|r| r.outer_live_in.binary_search(&v).is_ok());
-    let in_other = liveness
-        .region(other_br)
-        .is_some_and(|r| r.outer_live_in.binary_search(&v).is_ok());
+    let in_matched = liveness.region_subtree_uses(matched_br, v);
+    let in_other = liveness.region_subtree_uses(other_br, v);
     if in_matched && !in_other {
         record_gamma_restitute_outer(
             guard,
@@ -205,13 +201,14 @@ fn record_gamma_restitute_outer(
         .entry(gamma_nid)
         .or_default()
         .insert(v);
-    if let Some(rs) = plan.region_restituted.get_mut(matched_br) {
-        rs.push(RestituteEntry {
+    plan.push_restituted(
+        matched_br,
+        RestituteEntry {
             value: v,
             source_node: guard.source_node,
             tag: guard.tag,
-        });
-    }
+        },
+    );
     register_restituted_call(plan, guard.source_node, slot, &[guard.tag], Vec::new());
 }
 
@@ -239,12 +236,8 @@ fn try_record_gamma_restitute_fwd(
     let o_used = liveness
         .region(other_br)
         .is_some_and(|r| r.live_in_params.contains(fslot));
-    let in_any_outer = liveness
-        .region(matched_br)
-        .is_some_and(|r| r.outer_live_in.binary_search(&v).is_ok())
-        || liveness
-            .region(other_br)
-            .is_some_and(|r| r.outer_live_in.binary_search(&v).is_ok());
+    let in_any_outer =
+        liveness.region_subtree_uses(matched_br, v) || liveness.region_subtree_uses(other_br, v);
     if !m_used || o_used || in_any_outer {
         return;
     }
@@ -285,13 +278,14 @@ fn try_record_gamma_restitute_fwd(
     {
         *m = OwnershipMode::Borrowed;
     }
-    if let Some(rs) = plan.region_restituted.get_mut(matched_br) {
-        rs.push(RestituteEntry {
+    plan.push_restituted(
+        matched_br,
+        RestituteEntry {
             value: mp,
             source_node: guard.source_node,
             tag: guard.tag,
-        });
-    }
+        },
+    );
     if let Some(dead) = plan.region_dead_values.get_mut(other_br) {
         dead.insert(op);
     }

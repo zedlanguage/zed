@@ -52,20 +52,9 @@ hov_err_wrong_file() -> int = -3;
 hov_err_stale_rev() -> int = -4;
 
 struct SpanFactIndex {
-    file_id: int,
-    start_off: Vec(int),
-    end_off: Vec(int),
-    line: Vec(int),
-    col: Vec(int),
-    ty_tag: Vec(int),
-    has_lo: Vec(int),
-    lo: Vec(int),
-    has_hi: Vec(int),
-    hi: Vec(int),
-    unit_id: Vec(int),
-    facet_mask: Vec(int),
-    stratum: Vec(int),
-    fail_atom_mask: Vec(int),
+    file_id: int, start_off: Vec(int), end_off: Vec(int), line: Vec(int), col: Vec(int),
+    ty_tag: Vec(int), has_lo: Vec(int), lo: Vec(int), has_hi: Vec(int), hi: Vec(int),
+    unit_id: Vec(int), facet_mask: Vec(int), stratum: Vec(int), fail_atom_mask: Vec(int),
     sym_id: Vec(int),
 }
 
@@ -244,51 +233,70 @@ hov_query_scalar(idx: SpanFactIndex, pos: int) -> int = {
     }
 };
 
-// Full `textDocument/hover` response with `TyDoc`, domain bounds, units, and facets.
-lsp_handle_hover(idx: SpanFactIndex, req_file: int, pos: int) -> HoverResponse =
+// Pre-validated span index capability; only `hov_seal_index` may construct it.
+local struct HovSealToken { v: int }
+struct SealedSpanIndex { local _tag: HovSealToken, idx: SpanFactIndex }
+
+hov_seal_index(idx: SpanFactIndex) -> SealedSpanIndex | #badIndex =
+    if !hov_validate_index(idx) { #badIndex } else { SealedSpanIndex(_tag: HovSealToken(v: 1), idx: idx) };
+
+// O(log N) `textDocument/hover` on a pre-validated `SealedSpanIndex`.
+local hov_fail_resp(err: int) -> HoverResponse = HoverResponse(
+    ok: false, err: err, span_idx: -1, ty_tag: 0, has_lo: false, lo: 0, has_hi: false, hi: 0,
+    unit_id: 0, facet_mask: 0, stratum: 0, fail_atom_mask: 0, sym_id: -1, ty_name: "", unit_name: "",
+);
+
+lsp_handle_hover_sealed(s: SealedSpanIndex, req_file: int, pos: int) -> HoverResponse = {
+    local idx = s.idx;
     if req_file != idx.file_id {
-        HoverResponse(ok: false, err: hov_err_wrong_file(), span_idx: -1, ty_tag: 0, has_lo: false, lo: 0, has_hi: false, hi: 0, unit_id: 0, facet_mask: 0, stratum: 0, fail_atom_mask: 0, sym_id: -1, ty_name: "", unit_name: "")
-    } else if !hov_validate_index(idx) {
-        HoverResponse(ok: false, err: hov_err_bad_index(), span_idx: -1, ty_tag: 0, has_lo: false, lo: 0, has_hi: false, hi: 0, unit_id: 0, facet_mask: 0, stratum: 0, fail_atom_mask: 0, sym_id: -1, ty_name: "", unit_name: "")
+        hov_fail_resp(hov_err_wrong_file())
     } else {
         local i = hov_find_span_idx(idx.start_off, idx.end_off, pos);
         if i < 0 {
-            HoverResponse(ok: false, err: hov_err_no_span(), span_idx: -1, ty_tag: 0, has_lo: false, lo: 0, has_hi: false, hi: 0, unit_id: 0, facet_mask: 0, stratum: 0, fail_atom_mask: 0, sym_id: -1, ty_name: "", unit_name: "")
+            hov_fail_resp(hov_err_no_span())
         } else {
             local ty = hov_get(idx.ty_tag, i, 0);
             local uid = hov_get(idx.unit_id, i, 0);
             HoverResponse(
-                ok: true,
-                err: hov_ok(),
-                span_idx: i,
-                ty_tag: ty,
-                has_lo: hov_get(idx.has_lo, i, 0) != 0,
-                lo: hov_get(idx.lo, i, 0),
-                has_hi: hov_get(idx.has_hi, i, 0) != 0,
-                hi: hov_get(idx.hi, i, 0),
-                unit_id: uid,
-                facet_mask: hov_get(idx.facet_mask, i, 0),
-                stratum: hov_get(idx.stratum, i, 0),
-                fail_atom_mask: hov_get(idx.fail_atom_mask, i, 0),
-                sym_id: hov_get(idx.sym_id, i, -1),
-                ty_name: hov_ty_name(ty),
+                ok: true, err: hov_ok(), span_idx: i, ty_tag: ty,
+                has_lo: hov_get(idx.has_lo, i, 0) != 0, lo: hov_get(idx.lo, i, 0),
+                has_hi: hov_get(idx.has_hi, i, 0) != 0, hi: hov_get(idx.hi, i, 0),
+                unit_id: uid, facet_mask: hov_get(idx.facet_mask, i, 0),
+                stratum: hov_get(idx.stratum, i, 0), fail_atom_mask: hov_get(idx.fail_atom_mask, i, 0),
+                sym_id: hov_get(idx.sym_id, i, -1), ty_name: hov_ty_name(ty),
                 unit_name: hov_unit_name(uid),
             )
+        }
+    }
+};
+
+// Full `textDocument/hover` response with `TyDoc`, domain bounds, units, and facets.
+lsp_handle_hover(idx: SpanFactIndex, req_file: int, pos: int) -> HoverResponse =
+    if req_file != idx.file_id {
+        hov_fail_resp(hov_err_wrong_file())
+    } else {
+        match hov_seal_index(idx) {
+            #badIndex -> hov_fail_resp(hov_err_bad_index()),
+            s -> lsp_handle_hover_sealed(s, req_file, pos),
         }
     };
 
 // --- 3. `textDocument/inlayHint` Collector (Types, Units/Bounds, Strata, Failure Propagation) ---
-lsp_collect_inlay_hints(idx: SpanFactIndex, start_line: int, end_line: int) -> InlayBatch =
-    if start_line < 0 || end_line < start_line || !hov_validate_index(idx) {
-        InlayBatch(ok: false, err: hov_err_bad_index(), hint_count: 0, hint_lines: [], hint_cols: [], hint_kinds: [], hint_payloads: [])
+local hov_bad_inlay() -> InlayBatch = InlayBatch(
+    ok: false, err: hov_err_bad_index(), hint_count: 0,
+    hint_lines: [], hint_cols: [], hint_kinds: [], hint_payloads: [],
+);
+
+lsp_collect_inlay_hints_sealed(s: SealedSpanIndex, start_line: int, end_line: int) -> InlayBatch = {
+    local idx = s.idx;
+    if start_line < 0 || end_line < start_line {
+        hov_bad_inlay()
     } else {
         local n = idx.start_off.len;
         local st = loop i {
             while i < n;
-            initial ls: Vec(int) = [];
-            initial cs: Vec(int) = [];
-            initial ks: Vec(int) = [];
-            initial ps: Vec(int) = [];
+            initial ls: Vec(int) = []; initial cs: Vec(int) = [];
+            initial ks: Vec(int) = []; initial ps: Vec(int) = [];
             local ln = hov_get(idx.line, i, -1);
             local col = hov_get(idx.col, i, 0);
             local in_rng = ln >= start_line && ln <= end_line;
@@ -315,14 +323,20 @@ lsp_collect_inlay_hints(idx: SpanFactIndex, start_line: int, end_line: int) -> I
             ps' = if in_rng && fmask > 0 { ps3.push(fmask) } else { ps3 };
         };
         InlayBatch(
-            ok: true,
-            err: hov_ok(),
-            hint_count: st.ks.len,
-            hint_lines: st.ls,
-            hint_cols: st.cs,
-            hint_kinds: st.ks,
-            hint_payloads: st.ps,
+            ok: true, err: hov_ok(), hint_count: st.ks.len,
+            hint_lines: st.ls, hint_cols: st.cs, hint_kinds: st.ks, hint_payloads: st.ps,
         )
+    }
+};
+
+lsp_collect_inlay_hints(idx: SpanFactIndex, start_line: int, end_line: int) -> InlayBatch =
+    if start_line < 0 || end_line < start_line {
+        hov_bad_inlay()
+    } else {
+        match hov_seal_index(idx) {
+            #badIndex -> hov_bad_inlay(),
+            s -> lsp_collect_inlay_hints_sealed(s, start_line, end_line),
+        }
     };
 
 // --- 4. `CompileDag`-Synchronized `textDocument/publishDiagnostics` ---

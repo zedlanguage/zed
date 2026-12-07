@@ -12,10 +12,11 @@ use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, AstArena, BindTarget, Decl, DeclId, ExprId, Param, TypeId as AstTypeId,
+    Annot, AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Param, Stmt, TypeId as AstTypeId,
 };
 use zed_types::TypeNode;
 
+use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 use crate::env::TypedUnit;
 
 use super::ast_parse::{
@@ -72,7 +73,7 @@ pub fn analyze_unit_precision_with_dead<D: DeadBranchOracle>(
     dead: &D,
 ) -> PrecisionTable {
     let quant_aliases = collect_quant_type_aliases(ast, top_decls, interner);
-    let items = collect_top_decls(ast, top_decls, resolved, interner);
+    let items = collect_all_decls(ast, top_decls, resolved, interner);
     let mut table = PrecisionTable::default();
     let mut def_to_idx: FastHashMap<DefId, usize> = FastHashMap::default();
     let mut fn_by_name: FastHashMap<SymId, Vec<DefId>> = FastHashMap::default();
@@ -244,29 +245,80 @@ fn solve_cyclic_scc<D: DeadBranchOracle>(
     }
 }
 
-fn collect_top_decls<'a>(
+fn collect_all_decls<'a>(
     ast: &'a AstArena,
     top_decls: &[DeclId],
     resolved: &ResolvedUnit,
     interner: &'a Interner,
 ) -> Vec<DeclItem<'a>> {
     let mut out = Vec::new();
+    let mut expr_work: Vec<ExprId> = Vec::new();
     for &raw_did in top_decls {
-        let mut did = raw_did;
-        let mut annots = Vec::new();
-        while let Some(Decl::Annotated { annots: a, decl }) = ast.decl(did) {
-            annots.extend(a.iter());
-            did = *decl;
-        }
-        let span = ast.decl_span(did).unwrap_or_else(Span::synthetic);
-        let Some(def_id) = resolved.decl_def(did) else {
-            continue;
-        };
-        if let Some(item) = decl_to_item(ast, interner, did, def_id, annots, span) {
+        if let Some(item) = unwrap_and_build_item(ast, raw_did, resolved, interner, true) {
+            expr_work.push(item.body);
             out.push(item);
         }
     }
+    let mut kids: Vec<ExprId> = Vec::new();
+    while let Some(eid) = expr_work.pop() {
+        let Some(expr) = ast.expr(eid) else {
+            continue;
+        };
+        if let Expr::Block { stmts, tail } = expr {
+            if let Some(t) = tail {
+                expr_work.push(*t);
+            }
+            for &sid in stmts {
+                if let Some(&Stmt::Decl(raw_did)) = ast.stmt(sid) {
+                    if let Some(item) =
+                        unwrap_and_build_item(ast, raw_did, resolved, interner, false)
+                    {
+                        expr_work.push(item.body);
+                        out.push(item);
+                    } else {
+                        kids.clear();
+                        push_stmt_body_exprs(ast, sid, &mut kids);
+                        expr_work.extend(kids.iter().copied());
+                    }
+                } else {
+                    kids.clear();
+                    push_stmt_body_exprs(ast, sid, &mut kids);
+                    expr_work.extend(kids.iter().copied());
+                }
+            }
+        } else {
+            kids.clear();
+            push_non_block_children(expr, &mut kids);
+            expr_work.extend(kids.iter().copied());
+        }
+    }
     out
+}
+
+fn unwrap_and_build_item<'a>(
+    ast: &'a AstArena,
+    raw_did: DeclId,
+    resolved: &ResolvedUnit,
+    interner: &'a Interner,
+    include_binds: bool,
+) -> Option<DeclItem<'a>> {
+    let mut did = raw_did;
+    let mut annots = Vec::new();
+    while let Some(Decl::Annotated { annots: a, decl }) = ast.decl(did) {
+        annots.extend(a.iter());
+        did = *decl;
+    }
+    if !include_binds
+        && !matches!(
+            ast.decl(did),
+            Some(Decl::Function { .. } | Decl::Method { .. })
+        )
+    {
+        return None;
+    }
+    let span = ast.decl_span(did).unwrap_or_else(Span::synthetic);
+    let def_id = resolved.decl_def(did)?;
+    decl_to_item(ast, interner, did, def_id, annots, span)
 }
 
 fn decl_to_item<'a>(

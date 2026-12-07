@@ -1,30 +1,25 @@
 //! Pinned hardware-PMU `1x -> 8x` scaling verification suite for `R9-01b/tooling-suite`
 //! (`ZED_BENCH_REQUIRE_PMU=1 --profile bench-test --all-features -- --test-threads=1`).
 //!
-//! Pre-compiles ALL 21 self-hosted `R9-01b` pure-Zed modules via Cranelift JIT once outside
-//! all measured closures, pre-allocating `1,024 -> 8,192` alpha-ZIR verdict cache and
-//! clean-merge lookup tables on `RtHeap` (`live_objects() == 0` verified in `Drop` and per-call
-//! leak checks, zero interior mutability):
-//! 1. Linear `O(N)` (`<= 9.0x` preferred / `< 10.5x` hard cap, `MustAllocate`) unified tooling
-//!    regression sweep (script lex/scan + doc-directive check/Markdown + alpha-ZIR verdict-cache
-//!    build + 3-way semantic merge across `64 -> 512` items);
-//! 2. Linear `O(N)` (`<= 9.0x` preferred / `< 10.5x` hard cap, `MustAllocate`) live Rust
-//!    canonical formatter (`format_source_verified` across `64 -> 512` declarations);
-//! 3. Constant `O(1)` (`<= 1.5x`, strict `ExpectZero` `0 -> 0 B`) combined alpha-ZIR verdict
-//!    cache + clean-merge table lookup on pre-built `1,024 -> 8,192`-entry flat tables;
-//! 4. Negative controls proving quadratic (`WorkLimitExceeded`), allocating under `ExpectZero`
+//! Pre-compiles ALL 21 `R9-01b` modules for the unified sweep plus a closure-free lookup
+//! harness (`verdict_cache.zed` + `merge_driver.zed`, `live_objects() == 0` in `Drop`):
+//! 1. Linear `O(N)` (`<= 9.0x` preferred / `< 10.5x` hard cap, `MustAllocate`) unified sweep
+//!    and live Rust canonical formatter (`format_source_verified`, `64 -> 512` items);
+//! 2. `O(1)` (`<= 1.5x`, strict `ExpectZero` `0 -> 0 B`) clean-merge table lookup and
+//!    `O(log N)` (`<= 2.0x` work, `MustAllocate <= 1.5x` bytes) production `VerdictCache`
+//!    lookup + colliding-digest negative control (`> 2.0x`);
+//! 3. Negative controls proving quadratic (`WorkLimitExceeded`), allocating under `ExpectZero`
 //!    (`UnexpectedAllocation`), and linear pure-Zed full scan under `Sublinear` all fail.
 
 #![forbid(unsafe_code)]
 
 use std::error::Error;
 use std::fs;
-use std::hint::black_box;
 use std::path::Path;
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
-    ScalingReport, WorkExpectation, check_scaling,
+    ScalingReport, WorkExpectation, black_box, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, compile_source, format_source_verified};
@@ -60,63 +55,72 @@ const ALL_R9_01B_MODULES: &[&str] = &[
     "zed/tooling/tooling_tests.zed",
 ];
 
-const BENCH_WRAPPERS: &str = r#"
-ts_build_vc_keys(cap: int, count: int) -> [int] = verdict_flat_table_build(cap, count)[0];
-ts_build_vc_vals(cap: int, count: int) -> [int] = verdict_flat_table_build(cap, count)[1];
+const LOOKUP_MODULES: &[&str] = &[
+    "zed/tooling/doc_cover/verdict_cache.zed",
+    "zed/tooling/tooling_tests/merge_driver.zed",
+];
+
+const LOOKUP_WRAPPERS: &str = r#"
+ts_build_vc_prod(count: int, collide: bool) -> VerdictCache = verdict_cache_bench_build(count, collide);
+ts_lookup_vc_prod(c: VerdictCache, count: int, collide: bool) -> int = verdict_cache_bench_lookup(c, count, collide);
 ts_build_md_keys(cap: int, count: int) -> [int] = md_clean_table_build(cap, count)[0];
 ts_build_md_vals(cap: int, count: int) -> [int] = md_clean_table_build(cap, count)[1];
+local ts_md_o1_step(md_k: [int], md_v: [int], md_m: int, md_cnt: int, rem: int, acc: int) -> int =
+    if rem <= 0 { acc }
+    else {
+        local mi = ((rem * 53) mod md_cnt) else #divByZero -> 0;
+        local mv = md_clean_table_lookup_o1(md_k, md_v, md_m, mi + 1);
+        ts_md_o1_step(md_k, md_v, md_m, md_cnt, rem - 1, acc + mv)
+    };
+ts_lookup_md_o1(md_k: [int], md_v: [int], md_m: int, md_cnt: int) -> int =
+    if md_cnt <= 0 { -1 } else { ts_md_o1_step(md_k, md_v, md_m, md_cnt, 128, 1) };
+local ts_lin_step(xs: [int], i: int, n: int, acc: int) -> int =
+    if i >= n { acc }
+    else {
+        local v = xs[i] else #outOfBounds -> 0;
+        ts_lin_step(xs, i + 1, n, (acc + abs(v) + 1) mod 1000000007)
+    };
+ts_lookup_lin_neg(xs: [int]) -> int = if xs.len <= 0 { -1 } else { ts_lin_step(xs, 0, xs.len, 1) };
 main() -> int = 0;
 "#;
 
 struct CompiledHarness {
-    jit: JitModule,
-    fn_sweep_linear: FuncId,
-    fn_o1_lookup: FuncId,
-    fn_linear_neg: FuncId,
-    fn_vc_keys: FuncId,
-    fn_vc_vals: FuncId,
+    jit_sweep: JitModule,
+    fn_sweep: FuncId,
+    jit_look: JitModule,
+    fn_md_o1: FuncId,
+    fn_vc_build: FuncId,
+    fn_vc_look: FuncId,
+    fn_lin_neg: FuncId,
     fn_md_keys: FuncId,
     fn_md_vals: FuncId,
 }
 
-struct OwnedLookupFixture {
+struct OwnedLookupFx {
     ctx: RtContext,
-    vc_keys: Option<OwnedWord>,
-    vc_vals: Option<OwnedWord>,
-    md_keys: Option<OwnedWord>,
-    md_vals: Option<OwnedWord>,
+    vc: Option<OwnedWord>,
+    md_k: Option<OwnedWord>,
+    md_v: Option<OwnedWord>,
     mask: i64,
     count: i64,
-    live_baseline: u64,
+    live: u64,
 }
 
-impl Drop for OwnedLookupFixture {
+impl Drop for OwnedLookupFx {
     fn drop(&mut self) {
-        for w in [
-            self.md_vals.take(),
-            self.md_keys.take(),
-            self.vc_vals.take(),
-            self.vc_keys.take(),
-        ]
-        .into_iter()
-        .flatten()
+        for w in [self.md_v.take(), self.md_k.take(), self.vc.take()]
+            .into_iter()
+            .flatten()
         {
             let _ = self.ctx.heap.release(w);
         }
-        assert_eq!(
-            self.ctx.heap.live_objects(),
-            0,
-            "OwnedLookupFixture leaked RtHeap objects"
-        );
+        assert_eq!(self.ctx.heap.live_objects(), 0, "OwnedLookupFx leaked");
     }
 }
 
-fn find_func_id(unit: &CompiledUnit, name: &str) -> Result<FuncId, Box<dyn Error>> {
+fn find_fn(unit: &CompiledUnit, name: &str) -> Result<FuncId, Box<dyn Error>> {
     let elab = unit.elaborated().ok_or("missing elaborated module")?;
-    let sym = unit
-        .interner
-        .get(name)
-        .ok_or_else(|| format!("missing symbol `{name}`"))?;
+    let sym = unit.interner.get(name).ok_or("missing symbol")?;
     elab.module
         .funcs
         .iter_enumerated()
@@ -125,192 +129,163 @@ fn find_func_id(unit: &CompiledUnit, name: &str) -> Result<FuncId, Box<dyn Error
         .ok_or_else(|| format!("missing func `{name}`").into())
 }
 
-fn compile_harness() -> Result<CompiledHarness, Box<dyn Error>> {
+fn compile_unit_jit(
+    label: &str,
+    rels: &[&str],
+    tail: &str,
+) -> Result<(CompiledUnit, JitModule), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut src = String::new();
-    for &rel in ALL_R9_01B_MODULES {
+    for &rel in rels {
         src.push_str(&fs::read_to_string(root.join(rel))?);
         src.push('\n');
     }
-    src.push_str(BENCH_WRAPPERS);
-    let mut unit = compile_source("r9_tooling_suite_bench.zed", &src, CompileConfig::default())?;
+    src.push_str(tail);
+    let mut unit = compile_source(label, &src, CompileConfig::default())?;
     assert!(
         !unit.has_errors(),
-        "compile errors:\n{}",
+        "{}",
         unit.render_diagnostics(DiagFormat::Plain)
     );
-    let fn_sweep_linear = find_func_id(&unit, "ts_bench_unified_sweep_linear")?;
-    let fn_o1_lookup = find_func_id(&unit, "ts_bench_o1_cache_and_merge_lookup")?;
-    let fn_linear_neg = find_func_id(&unit, "ts_bench_linear_scan_neg")?;
-    let fn_vc_keys = find_func_id(&unit, "ts_build_vc_keys")?;
-    let fn_vc_vals = find_func_id(&unit, "ts_build_vc_vals")?;
-    let fn_md_keys = find_func_id(&unit, "ts_build_md_keys")?;
-    let fn_md_vals = find_func_id(&unit, "ts_build_md_vals")?;
     let elab = unit.elaborated().ok_or("missing elaborated module")?;
-    let mod_c = elab.module.clone();
-    let rc_c = elab.rc_plan.clone();
-    let jit = JitModule::compile(
-        &mod_c,
-        &rc_c,
-        JitConfig {
-            opt_level: OptLevel::Speed,
-            enable_proof_opts: true,
-            atoms: AtomTable::from_interner(&mut unit.interner),
-        },
+    let (m, rc) = (elab.module.clone(), elab.rc_plan.clone());
+    let cfg = JitConfig {
+        opt_level: OptLevel::Speed,
+        enable_proof_opts: true,
+        atoms: AtomTable::from_interner(&mut unit.interner),
+    };
+    Ok((unit, JitModule::compile(&m, &rc, cfg)?))
+}
+
+fn compile_harness() -> Result<CompiledHarness, Box<dyn Error>> {
+    let (us, jit_sweep) = compile_unit_jit(
+        "r9_ts_sweep.zed",
+        ALL_R9_01B_MODULES,
+        "\nmain() -> int = 0;\n",
     )?;
+    let (ul, jit_look) = compile_unit_jit("r9_ts_look.zed", LOOKUP_MODULES, LOOKUP_WRAPPERS)?;
     Ok(CompiledHarness {
-        jit,
-        fn_sweep_linear,
-        fn_o1_lookup,
-        fn_linear_neg,
-        fn_vc_keys,
-        fn_vc_vals,
-        fn_md_keys,
-        fn_md_vals,
+        jit_sweep,
+        fn_sweep: find_fn(&us, "ts_bench_unified_sweep_linear")?,
+        jit_look,
+        fn_md_o1: find_fn(&ul, "ts_lookup_md_o1")?,
+        fn_vc_build: find_fn(&ul, "ts_build_vc_prod")?,
+        fn_vc_look: find_fn(&ul, "ts_lookup_vc_prod")?,
+        fn_lin_neg: find_fn(&ul, "ts_lookup_lin_neg")?,
+        fn_md_keys: find_fn(&ul, "ts_build_md_keys")?,
+        fn_md_vals: find_fn(&ul, "ts_build_md_vals")?,
     })
 }
 
-fn log_report(rep: &ScalingReport) {
+fn log_rep(r: &ScalingReport) {
     eprintln!(
         "[r9_tooling_suite_scaling] {} ({:?}): work={:.2}x ({}->{}) bytes={:?} ({}->{})",
-        rep.name,
-        rep.metric,
-        rep.work_ratio,
-        rep.work_small,
-        rep.work_large,
-        rep.bytes_ratio,
-        rep.bytes_small,
-        rep.bytes_large,
+        r.name,
+        r.metric,
+        r.work_ratio,
+        r.work_small,
+        r.work_large,
+        r.bytes_ratio,
+        r.bytes_small,
+        r.bytes_large,
     );
 }
 
-fn assert_linear(rep: &ScalingReport, bytes_exp: BytesExpectation) -> BenchRes {
-    log_report(rep);
-    rep.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
-    rep.assert_bytes(bytes_exp)?;
+fn assert_linear(r: &ScalingReport, be: BytesExpectation) -> BenchRes {
+    log_rep(r);
+    r.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+    r.assert_bytes(be)?;
     assert!(
-        rep.work_ratio < HARD_LIMIT_RATIO,
-        "{} work {:.2}x >= hard cap {:.1}x",
-        rep.name,
-        rep.work_ratio,
-        HARD_LIMIT_RATIO
+        r.work_ratio < HARD_LIMIT_RATIO,
+        "{} {:.2}x",
+        r.name,
+        r.work_ratio
     );
     if !cfg!(debug_assertions) {
-        assert!(
-            !rep.above_preferred,
-            "{} work {:.2}x > preferred {:.1}x",
-            rep.name, rep.work_ratio, PREFERRED_RATIO
-        );
-        if let Some(br) = rep.bytes_ratio {
-            assert!(
-                br <= PREFERRED_RATIO,
-                "{} bytes {:.2}x > preferred {:.1}x",
-                rep.name,
-                br,
-                PREFERRED_RATIO
-            );
+        assert!(!r.above_preferred, "{} {:.2}x", r.name, r.work_ratio);
+        if let Some(br) = r.bytes_ratio {
+            assert!(br <= PREFERRED_RATIO, "{} bytes {br:.2}x", r.name);
         }
     }
     Ok(())
 }
 
-fn assert_sublinear(rep: &ScalingReport, max_work: f64, bytes_exp: BytesExpectation) -> BenchRes {
-    log_report(rep);
-    rep.assert_work(WorkExpectation::Sublinear {
-        max_ratio: max_work,
-    })?;
-    rep.assert_bytes(bytes_exp)?;
-    if let Some(br) = rep.bytes_ratio {
-        assert!(
-            br <= max_work,
-            "{} bytes {:.2}x > {:.2}x",
-            rep.name,
-            br,
-            max_work
-        );
-    }
-    Ok(())
-}
-
-fn make_lookup_fixture(h: &CompiledHarness, count: usize) -> OwnedLookupFixture {
-    let cap = (count * 2).next_power_of_two() as i64;
-    let cnt = count as i64;
-    let cap_w = OwnedWord::int(cap);
-    let cnt_w = OwnedWord::int(cnt);
-    let mut ctx = RtContext::default();
-    let vc_keys = h
-        .jit
-        .call_func_owned(h.fn_vc_keys, &mut ctx, &[&cap_w, &cnt_w])
-        .ok();
-    let vc_vals = h
-        .jit
-        .call_func_owned(h.fn_vc_vals, &mut ctx, &[&cap_w, &cnt_w])
-        .ok();
-    let md_keys = h
-        .jit
-        .call_func_owned(h.fn_md_keys, &mut ctx, &[&cap_w, &cnt_w])
-        .ok();
-    let md_vals = h
-        .jit
-        .call_func_owned(h.fn_md_vals, &mut ctx, &[&cap_w, &cnt_w])
-        .ok();
-    let live_baseline = ctx.heap.live_objects();
-    assert!(
-        vc_keys.is_some()
-            && vc_vals.is_some()
-            && md_keys.is_some()
-            && md_vals.is_some()
-            && live_baseline > 0,
-        "lookup fixture init failed"
-    );
-    OwnedLookupFixture {
-        ctx,
-        vc_keys,
-        vc_vals,
-        md_keys,
-        md_vals,
-        mask: cap - 1,
-        count: cnt,
-        live_baseline,
-    }
-}
-
-fn call_o1_lookup(h: &CompiledHarness, fx: &mut OwnedLookupFixture) -> i64 {
-    let OwnedLookupFixture {
-        ctx,
-        vc_keys,
-        vc_vals,
-        md_keys,
-        md_vals,
-        mask,
-        count,
-        live_baseline,
-    } = fx;
-    let (Some(vk), Some(vv), Some(mk), Some(mv)) = (
-        vc_keys.as_ref(),
-        vc_vals.as_ref(),
-        md_keys.as_ref(),
-        md_vals.as_ref(),
-    ) else {
-        return black_box(-1);
-    };
-    let mask_w = OwnedWord::int(*mask);
-    let cnt_w = OwnedWord::int(*count);
-    let out = h
-        .jit
-        .call_func_owned(
-            h.fn_o1_lookup,
-            ctx,
-            &[vk, vv, &mask_w, &cnt_w, mk, mv, &mask_w, &cnt_w],
-        )
-        .ok();
+fn call_pos(
+    jit: &JitModule,
+    fid: FuncId,
+    ctx: &mut RtContext,
+    args: &[&OwnedWord],
+    live: u64,
+) -> i64 {
+    let out = jit.call_func_owned(fid, ctx, args).ok();
     let val = out.as_ref().and_then(OwnedWord::as_int).unwrap_or(-1);
     if let Some(w) = out {
         let _ = ctx.heap.release(w);
     }
-    assert!(val > 0, "expected positive O(1) lookup sum, got {val}");
-    assert_eq!(ctx.heap.live_objects(), *live_baseline);
+    assert!(val > 0, "expected positive benchmark sum, got {val}");
+    assert_eq!(ctx.heap.live_objects(), live);
     black_box(val)
+}
+
+fn make_fx(h: &CompiledHarness, count: usize, collide: bool) -> OwnedLookupFx {
+    let cap = (count * 2).next_power_of_two() as i64;
+    let (cap_w, cnt_w, col_w) = (
+        OwnedWord::int(cap),
+        OwnedWord::int(count as i64),
+        OwnedWord::bool(collide),
+    );
+    let mut ctx = RtContext::default();
+    let vc = h
+        .jit_look
+        .call_func_owned(h.fn_vc_build, &mut ctx, &[&cnt_w, &col_w])
+        .ok();
+    let md_k = h
+        .jit_look
+        .call_func_owned(h.fn_md_keys, &mut ctx, &[&cap_w, &cnt_w])
+        .ok();
+    let md_v = h
+        .jit_look
+        .call_func_owned(h.fn_md_vals, &mut ctx, &[&cap_w, &cnt_w])
+        .ok();
+    let live = ctx.heap.live_objects();
+    assert!(vc.is_some() && md_k.is_some() && md_v.is_some() && live > 0);
+    OwnedLookupFx {
+        ctx,
+        vc,
+        md_k,
+        md_v,
+        mask: cap - 1,
+        count: count as i64,
+        live,
+    }
+}
+
+fn call_md_o1(h: &CompiledHarness, fx: &mut OwnedLookupFx) -> i64 {
+    let (Some(mk), Some(mv)) = (fx.md_k.as_ref(), fx.md_v.as_ref()) else {
+        return black_box(-1);
+    };
+    let (mw, cw) = (OwnedWord::int(fx.mask), OwnedWord::int(fx.count));
+    call_pos(
+        &h.jit_look,
+        h.fn_md_o1,
+        &mut fx.ctx,
+        &[mk, mv, &mw, &cw],
+        fx.live,
+    )
+}
+
+fn call_vc(h: &CompiledHarness, fx: &mut OwnedLookupFx, collide: bool) -> i64 {
+    let Some(vc) = fx.vc.as_ref() else {
+        return black_box(-1);
+    };
+    let (cw, col_w) = (OwnedWord::int(fx.count), OwnedWord::bool(collide));
+    call_pos(
+        &h.jit_look,
+        h.fn_vc_look,
+        &mut fx.ctx,
+        &[vc, &cw, &col_w],
+        fx.live,
+    )
 }
 
 fn bench_linear_workloads(h: &CompiledHarness) -> BenchRes {
@@ -320,20 +295,7 @@ fn bench_linear_workloads(h: &CompiledHarness) -> BenchRes {
         64,
         8,
         |n| n as i64,
-        |&n| {
-            let arg = OwnedWord::int(n);
-            let out = h
-                .jit
-                .call_func_owned(h.fn_sweep_linear, &mut ctx, &[&arg])
-                .ok();
-            let val = out.as_ref().and_then(OwnedWord::as_int).unwrap_or(-1);
-            if let Some(w) = out {
-                let _ = ctx.heap.release(w);
-            }
-            assert!(val > 0, "expected positive sweep sum, got {val}");
-            assert_eq!(ctx.heap.live_objects(), 0);
-            black_box(val)
-        },
+        |&n| call_pos(&h.jit_sweep, h.fn_sweep, &mut ctx, &[&OwnedWord::int(n)], 0),
     )?;
     assert_linear(&r_sweep, BytesExpectation::MustAllocate)?;
 
@@ -351,59 +313,74 @@ fn bench_linear_workloads(h: &CompiledHarness) -> BenchRes {
         |src| {
             let out = format_source_verified("bench_fmt.zed", src);
             assert!(out.is_ok(), "format_source_verified failed");
-            black_box(out.map(|o| o.formatted.len()).unwrap_or(0))
+            black_box(out.map_or(0, |o| o.formatted.len()))
         },
     )?;
     assert_linear(&r_fmt, BytesExpectation::MustAllocate)
 }
 
-fn bench_o1_and_sublinear_neg(h: &CompiledHarness) -> BenchRes {
-    let mut fx_small = make_lookup_fixture(h, 1024);
-    let mut fx_large = make_lookup_fixture(h, 8192);
-    let r_o1 = check_scaling(
-        "r9_tooling_suite_o1_verdict_and_merge_lookup_1024_to_8192",
+fn bench_verdict_prod_and_collide(
+    h: &CompiledHarness,
+    s: &mut OwnedLookupFx,
+    l: &mut OwnedLookupFx,
+) -> BenchRes {
+    let r_vc = check_scaling(
+        "r9_tooling_suite_prod_verdict_lookup_1024_to_8192",
         1024,
         8,
         |n| n == 1024,
-        |&is_small| {
-            let fx = if is_small {
-                &mut fx_small
-            } else {
-                &mut fx_large
-            };
-            call_o1_lookup(h, fx)
-        },
+        |&sm| call_vc(h, if sm { &mut *s } else { &mut *l }, false),
     )?;
-    assert_sublinear(&r_o1, 1.5, BytesExpectation::ExpectZero)?;
-    assert_eq!(r_o1.bytes_small, 0);
-    assert_eq!(r_o1.bytes_large, 0);
+    log_rep(&r_vc);
+    r_vc.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 })?;
+    r_vc.assert_bytes(BytesExpectation::MustAllocate)?;
+    let br = r_vc.bytes_ratio.ok_or("missing bytes_ratio")?;
+    assert!(br <= 1.5, "prod verdict lookup bytes {br:.2}x > 1.5x");
 
-    // Negative control 3: pure-Zed O(N) linear scan rejected under Sublinear { max_ratio: 1.5 }.
+    let (mut cs, mut cl) = (make_fx(h, 64, true), make_fx(h, 512, true));
+    let neg_col = check_scaling(
+        "neg_ctrl_verdict_cache_collide_64_to_512",
+        64,
+        5,
+        |n| n == 64,
+        |&sm| call_vc(h, if sm { &mut cs } else { &mut cl }, true),
+    )?;
+    assert!(
+        neg_col
+            .assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 })
+            .is_err(),
+        "colliding bucket must fail Sublinear(2.0x), got {:.2}x",
+        neg_col.work_ratio
+    );
+    Ok(())
+}
+
+fn bench_o1_and_sublinear_neg(h: &CompiledHarness) -> BenchRes {
+    let (mut fx_s, mut fx_l) = (make_fx(h, 1024, false), make_fx(h, 8192, false));
+    let r_md = check_scaling(
+        "r9_tooling_suite_o1_merge_lookup_1024_to_8192",
+        1024,
+        8,
+        |n| n == 1024,
+        |&sm| call_md_o1(h, if sm { &mut fx_s } else { &mut fx_l }),
+    )?;
+    log_rep(&r_md);
+    r_md.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
+    r_md.assert_bytes(BytesExpectation::ExpectZero)?;
+    assert_eq!((r_md.bytes_small, r_md.bytes_large), (0, 0));
+    bench_verdict_prod_and_collide(h, &mut fx_s, &mut fx_l)?;
+
     let neg_sub = check_scaling(
         "neg_ctrl_linear_scan_under_sublinear_r9_tooling_suite",
         1024,
         8,
         |n| n == 1024,
-        |&is_small| {
-            let fx = if is_small {
-                &mut fx_small
-            } else {
-                &mut fx_large
-            };
-            let Some(vk) = fx.vc_keys.as_ref() else {
+        |&sm| {
+            let fx = if sm { &mut fx_s } else { &mut fx_l };
+            let Some(mk) = fx.md_k.as_ref() else {
                 return black_box(-1);
             };
-            let out = h
-                .jit
-                .call_func_owned(h.fn_linear_neg, &mut fx.ctx, &[vk])
-                .ok();
-            let val = out.as_ref().and_then(OwnedWord::as_int).unwrap_or(-1);
-            if let Some(w) = out {
-                let _ = fx.ctx.heap.release(w);
-            }
-            assert!(val > 0);
-            assert_eq!(fx.ctx.heap.live_objects(), fx.live_baseline);
-            black_box(val)
+            call_pos(&h.jit_look, h.fn_lin_neg, &mut fx.ctx, &[mk], fx.live)
         },
     )?;
     assert!(
@@ -415,7 +392,6 @@ fn bench_o1_and_sublinear_neg(h: &CompiledHarness) -> BenchRes {
 }
 
 fn verify_negative_controls() -> BenchRes {
-    // Negative control 1: quadratic work rejected (`WorkLimitExceeded`).
     let neg_quad = check_scaling(
         "neg_ctrl_quadratic_r9_tooling_suite",
         64,
@@ -436,7 +412,6 @@ fn verify_negative_controls() -> BenchRes {
         Err(BenchError::WorkLimitExceeded { .. })
     ));
 
-    // Negative control 2: allocation rejected under `ExpectZero` (`UnexpectedAllocation`).
     let neg_alloc = check_scaling(
         "neg_ctrl_alloc_under_expect_zero_r9_tooling_suite",
         64,

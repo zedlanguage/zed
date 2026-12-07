@@ -15,6 +15,8 @@ vfs_err_closed() -> int = 8;
 vfs_err_unsupported() -> int = 9;
 vfs_err_encrypted() -> int = 10;
 vfs_err_not_a_file() -> int = 11;
+vfs_err_budget_inflated() -> int = 12;
+vfs_err_budget_ratio() -> int = 13;
 
 vfs_fmt_unknown() -> int = 0;
 vfs_fmt_tar() -> int = 1;

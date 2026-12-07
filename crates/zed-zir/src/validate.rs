@@ -6,6 +6,8 @@
 //! with [`zed_ds::Dominators`], and lexical value dominance in `O(1)` via an
 //! iterative Euler tour over the region/node hierarchy.
 
+mod repr;
+
 use zed_ds::{BitSet, Id};
 use zed_hash::FastHashSet;
 
@@ -38,6 +40,7 @@ pub fn validate_module(module: &ZirModule) -> Result<(), ZirError> {
     check_arena_bounds_and_ownership(module)?;
     let (dom, root_regions) = build_region_dominators(module)?;
     validate_all_arities(module)?;
+    repr::check_boundary_reprs(module)?;
     check_required_remap_descriptors(module)?;
     let region_orders = check_intra_region_acyclicity(module, &dom)?;
     validate_port_linearity(module)?;

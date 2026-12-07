@@ -438,7 +438,8 @@ fn handles_out_of_order_region_nodes_and_direct_outer_capture() -> TestRes {
         Some(&[n_s, n_t][..])
     );
     // Wave 7c moves dying outer-captured `s_local` owned into the Gamma node,
-    // eliminating the `Dup(s_local)` on `br0`'s hot path and keeping `s_local` Unique.
+    // eliminating the `Dup(s_local)` on `br0`'s hot path; `PB10 P0-3` classifies
+    // static `NodeKind::Const` values as `AliasClass::Shared` (never in-place reused).
     assert_eq!(plan.moved_outer_values(n_gam), &[s_local]);
     assert_eq!(plan.region(br0).map(|r| &r.exit_ops[..]), Some(&[][..]));
     assert_eq!(
@@ -446,7 +447,7 @@ fn handles_out_of_order_region_nodes_and_direct_outer_capture() -> TestRes {
         Some(&[RcOp::Drop(s_local)][..])
     );
     assert_eq!(plan.node(n_gam).map(|n| &n.post[..]), Some(&[][..]));
-    assert_eq!(plan.alias(s_local), AliasClass::Unique);
+    assert_eq!(plan.alias(s_local), AliasClass::Shared);
     Ok(())
 }
 

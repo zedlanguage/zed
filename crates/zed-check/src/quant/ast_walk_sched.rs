@@ -5,8 +5,8 @@
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, CallArg, DisplayExpr, Expr, ExprId, FieldUpdate, ForGen, IndexKey, InitTarget,
-    RecordField, Stmt, StmtId, StringPart,
+    BindTarget, CallArg, Decl, DeclId, DisplayExpr, Expr, ExprId, FieldUpdate, ForGen, IndexKey,
+    InitTarget, RecordField, Stmt, StmtId, StringPart, TypeId as AstTyId,
 };
 
 use crate::inexact::DeadBranchOracle;
@@ -345,24 +345,10 @@ fn sched_q_block(
             Some(Stmt::Bind {
                 targets, ty, value, ..
             }) => {
-                if let [BindTarget::Name(sym)] = targets.as_slice() {
-                    st.stack.push(QStep::BindLocal {
-                        sym: *sym,
-                        decl_ty: *ty,
-                        value_eid: *value,
-                        span: s_span,
-                    });
-                } else {
-                    let syms: Vec<SymId> = targets
-                        .iter()
-                        .filter_map(|t| match t {
-                            BindTarget::Name(s) => Some(*s),
-                            BindTarget::Wild => None,
-                        })
-                        .collect();
-                    st.stack.push(QStep::ShadowNames(syms));
-                }
-                st.stack.push(QStep::Eval(*value));
+                sched_q_bind(st, targets, *ty, *value, s_span);
+            }
+            Some(Stmt::Decl(raw_did)) => {
+                sched_q_decl_stmt(ctx, st, *raw_did, s_span);
             }
             Some(Stmt::Return(exprs)) => {
                 st.stack.push(QStep::FinishReturn(exprs.len(), s_span));
@@ -416,6 +402,77 @@ fn sched_q_loop_stmt(st: &mut QWalkState, stmt: &Stmt, s_span: Span) {
             boundaries,
             ..
         } => {
+            st.stack.push(QStep::Discard);
+            st.stack.push(QStep::Eval(*value));
+            push_q_index_keys(st, keys);
+            for b in boundaries.iter().rev() {
+                st.stack.push(QStep::Discard);
+                st.stack.push(QStep::Eval(b.value));
+                push_q_index_keys(st, &b.keys);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sched_q_bind(
+    st: &mut QWalkState,
+    targets: &[BindTarget],
+    decl_ty: Option<AstTyId>,
+    value: ExprId,
+    span: Span,
+) {
+    if let [BindTarget::Name(sym)] = targets {
+        st.stack.push(QStep::BindLocal {
+            sym: *sym,
+            decl_ty,
+            value_eid: value,
+            span,
+        });
+    } else {
+        let syms: Vec<SymId> = targets
+            .iter()
+            .filter_map(|t| match t {
+                BindTarget::Name(s) => Some(*s),
+                BindTarget::Wild => None,
+            })
+            .collect();
+        st.stack.push(QStep::ShadowNames(syms));
+    }
+    st.stack.push(QStep::Eval(value));
+}
+
+fn sched_q_decl_stmt(ctx: &QuantWalkCtx<'_>, st: &mut QWalkState, raw_did: DeclId, fallback: Span) {
+    let mut did = raw_did;
+    while let Some(Decl::Annotated { decl, .. }) = ctx.ast.decl(did) {
+        did = *decl;
+    }
+    let s_span = ctx.ast.decl_span(did).unwrap_or(fallback);
+    match ctx.ast.decl(did) {
+        Some(Decl::Bind {
+            targets, ty, value, ..
+        }) => sched_q_bind(st, targets, *ty, *value, s_span),
+        Some(Decl::Function { .. } | Decl::Method { .. }) => {
+            st.stack.push(QStep::Decl(raw_did));
+        }
+        Some(Decl::Push { target, value }) => {
+            st.stack.push(QStep::Discard);
+            st.stack.push(QStep::Eval(*value));
+            for &k in target.keys.iter().rev() {
+                st.stack.push(QStep::Discard);
+                st.stack.push(QStep::Eval(k));
+            }
+        }
+        Some(Decl::Expr(e)) => {
+            st.stack.push(QStep::Discard);
+            st.stack.push(QStep::Eval(*e));
+        }
+        Some(Decl::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => {
             st.stack.push(QStep::Discard);
             st.stack.push(QStep::Eval(*value));
             push_q_index_keys(st, keys);

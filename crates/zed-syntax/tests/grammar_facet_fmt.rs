@@ -6,7 +6,7 @@
 use std::error::Error;
 
 use zed_span::FileId;
-use zed_syntax::format::format_source_canonical;
+use zed_syntax::format::{CanonicalFormatError, format_source_canonical};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -21,17 +21,20 @@ fn grammar_facet_args_normalize_whitespace_and_do_not_duplicate_comments() -> Te
 
     let with_comment =
         "struct P grammar {\n  tag: u8\n  body: u16 with tagged(tag, /* c */ 10, 20)\n}\n";
-    let f1 = format_source_canonical(FileId(2), with_comment)?;
-    let f2 = format_source_canonical(FileId(3), &f1.formatted)?;
+    let err = format_source_canonical(FileId(2), with_comment);
+    let CanonicalFormatError::CommentRelocated {
+        formatted,
+        index: 0,
+    } = err
+        .err()
+        .ok_or("expected fail-closed CommentRelocated for comment inside grammar block")?
+    else {
+        return Err("expected CommentRelocated at index 0".into());
+    };
     assert_eq!(
-        f1.formatted, f2.formatted,
-        "grammar facet format not idempotent"
-    );
-    assert_eq!(
-        f1.formatted.matches("/* c */").count(),
+        formatted.matches("/* c */").count(),
         1,
-        "comment inside grammar facet must not be duplicated:\n{}",
-        f1.formatted
+        "comment inside grammar facet must not be duplicated:\n{formatted}"
     );
 
     // Cover full grammar-block operators (`*`, `+`, `?`, `sep`, `|`, `(GAlt)`),

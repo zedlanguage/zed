@@ -129,21 +129,38 @@ def_query_scalar(idx: DefIndex, pos: int) -> int =
         }
     };
 
-// Full `textDocument/definition` resolver (fail-closed `#unresolvedSymbol` on invalid/missing refs).
-lsp_handle_definition(idx: DefIndex, req_file: int, pos: int) -> DefLocation =
-    if req_file != idx.file_id || pos < 0 || !def_validate_index(idx) {
-        DefLocation(ok: false, err: tn_err_unresolved_sym(), file_id: -1, line: -1, col: -1, kind: 0, sym_id: -1)
+// Pre-validated definition index capability; only `def_seal_index` may construct it.
+local struct DefSealToken { v: int }
+struct SealedDefIndex {
+    local _tag: DefSealToken,
+    idx: DefIndex,
+}
+
+def_seal_index(idx: DefIndex) -> SealedDefIndex | #badIndex =
+    if !def_validate_index(idx) { #badIndex } else { SealedDefIndex(_tag: DefSealToken(v: 1), idx: idx) };
+
+// O(log N) `textDocument/definition` resolver on a pre-validated `SealedDefIndex`.
+lsp_handle_definition_sealed(s: SealedDefIndex, req_file: int, pos: int) -> DefLocation = {
+    local idx = s.idx;
+    if req_file != idx.file_id || pos < 0 {
+        DefLocation(
+            ok: false, err: tn_err_unresolved_sym(), file_id: -1, line: -1, col: -1, kind: 0, sym_id: -1,
+        )
     } else {
         local i = def_bsearch_tail(idx.ref_start, idx.ref_end, pos, 0, idx.ref_start.len - 1, 64);
         if i < 0 || tn_get(idx.def_valid, i, 0) == 0 {
-            DefLocation(ok: false, err: tn_err_unresolved_sym(), file_id: -1, line: -1, col: -1, kind: 0, sym_id: -1)
+            DefLocation(
+            ok: false, err: tn_err_unresolved_sym(), file_id: -1, line: -1, col: -1, kind: 0, sym_id: -1,
+        )
         } else {
             local df = tn_get(idx.def_file, i, -1);
             local dl = tn_get(idx.def_line, i, -1);
             local dc = tn_get(idx.def_col, i, -1);
             local dk = tn_get(idx.def_kind, i, 0);
             if df < 0 || dl < 0 || dc < 0 || dk < def_kind_local() || dk > def_kind_import() {
-                DefLocation(ok: false, err: tn_err_unresolved_sym(), file_id: -1, line: -1, col: -1, kind: 0, sym_id: -1)
+                DefLocation(
+            ok: false, err: tn_err_unresolved_sym(), file_id: -1, line: -1, col: -1, kind: 0, sym_id: -1,
+        )
             } else {
                 DefLocation(
                     ok: true,
@@ -155,6 +172,22 @@ lsp_handle_definition(idx: DefIndex, req_file: int, pos: int) -> DefLocation =
                     sym_id: tn_get(idx.def_sym_id, i, -1),
                 )
             }
+        }
+    }
+};
+
+// Full `textDocument/definition` resolver (fail-closed `#unresolvedSymbol` on invalid/missing refs).
+lsp_handle_definition(idx: DefIndex, req_file: int, pos: int) -> DefLocation =
+    if req_file != idx.file_id || pos < 0 {
+        DefLocation(
+            ok: false, err: tn_err_unresolved_sym(), file_id: -1, line: -1, col: -1, kind: 0, sym_id: -1,
+        )
+    } else {
+        match def_seal_index(idx) {
+            #badIndex -> DefLocation(
+                ok: false, err: tn_err_unresolved_sym(), file_id: -1, line: -1, col: -1, kind: 0, sym_id: -1,
+            ),
+            s -> lsp_handle_definition_sealed(s, req_file, pos),
         }
     };
 

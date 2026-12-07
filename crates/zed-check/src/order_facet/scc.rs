@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
+
 use zed_ds::{DiGraph, DiGraphBuilder, NodeId as DsNodeId, SccResult, tarjan_scc};
 use zed_hash::FastHashSet;
 use zed_intern::SymId;
@@ -13,17 +15,13 @@ use zed_syntax::ast::{BindTarget, Decl, Expr, ExprId, Stmt, StmtId};
 
 use crate::effects::{ExternalEffects, push_non_block_children, push_stmt_body_exprs};
 
-use super::analyze::{
-    CapNodeKey, CapNodeMeta, OrderCapBuilder, build_reverse_adj, reverse_bfs_witness,
-    trace_next_hop_chain,
-};
+use super::analyze::{CapNodeKey, CapNodeMeta, OrderCapBuilder};
 use super::capability::{
-    CapabilitySummary, CapabilityViolation, direct_expr_capabilities, make_capability_violation,
-    push_target_ambient_capability,
+    CapabilitySummary, direct_expr_capabilities, push_target_ambient_capability,
 };
 use super::nonblocking::{
-    BlockingReason, NonblockingStatus, NonblockingViolation, direct_expr_blocking,
-    expr_declares_nonblocking_port, extract_release_handler_expr, make_nonblocking_violation,
+    BlockingReason, NonblockingStatus, direct_expr_blocking, expr_declares_nonblocking_port,
+    extract_release_handler_expr,
 };
 use super::{OrderCapSummary, compute_order_cap_digest};
 
@@ -31,7 +29,54 @@ enum ScanWork {
     Expr(ExprId),
     Stmt(StmtId),
     BindLocalPort(StmtId),
-    PopScope,
+    PopScope(usize),
+}
+
+/// Undo-logged local port scope replacing `O(D^2)` `FastHashSet` cloning on nested blocks.
+struct PortScopeState {
+    local_nb: FastHashSet<SymId>,
+    local_shadowed: FastHashSet<SymId>,
+    undo: Vec<(SymId, bool, bool)>,
+}
+
+impl PortScopeState {
+    fn new(params: &[SymId]) -> Self {
+        Self {
+            local_nb: FastHashSet::default(),
+            local_shadowed: params.iter().copied().collect(),
+            undo: Vec::new(),
+        }
+    }
+
+    fn bind(&mut self, sym: SymId, is_nb: bool) {
+        let was_nb = self.local_nb.contains(&sym);
+        let was_sh = self.local_shadowed.contains(&sym);
+        self.undo.push((sym, was_nb, was_sh));
+        self.local_shadowed.insert(sym);
+        if is_nb {
+            self.local_nb.insert(sym);
+        } else {
+            self.local_nb.remove(&sym);
+        }
+    }
+
+    fn rollback(&mut self, mark: usize) {
+        while self.undo.len() > mark {
+            let Some((sym, was_nb, was_sh)) = self.undo.pop() else {
+                break;
+            };
+            if was_nb {
+                self.local_nb.insert(sym);
+            } else {
+                self.local_nb.remove(&sym);
+            }
+            if was_sh {
+                self.local_shadowed.insert(sym);
+            } else {
+                self.local_shadowed.remove(&sym);
+            }
+        }
+    }
 }
 
 impl OrderCapBuilder<'_> {
@@ -78,23 +123,34 @@ impl OrderCapBuilder<'_> {
 
         for comp in &sccs.components {
             let mut joined_nb = NonblockingStatus::Nonblocking;
-            let mut joined_caps = CapabilitySummary::default();
+            let mut joined_eff = ExternalEffects::PURE;
+            let mut joined_req: BTreeSet<Capability> = BTreeSet::new();
             for &u in comp {
                 let idx = u.index();
                 joined_nb.join_in_place(&summaries[idx].nonblocking);
-                joined_caps.join_in_place(&summaries[idx].capabilities);
+                joined_eff |= summaries[idx].capabilities.effects;
+                for c in &summaries[idx].capabilities.required {
+                    joined_req.insert(c.clone());
+                }
                 for &succ in graph.successors(u) {
                     let sidx = succ.index();
                     joined_nb.join_in_place(&summaries[sidx].nonblocking);
-                    joined_caps.join_in_place(&summaries[sidx].capabilities);
+                    joined_eff |= summaries[sidx].capabilities.effects;
+                    for c in &summaries[sidx].capabilities.required {
+                        joined_req.insert(c.clone());
+                    }
                 }
             }
+            let req_vec: Vec<Capability> = joined_req.into_iter().collect();
             for &u in comp {
                 let idx = u.index();
                 summaries[idx].nonblocking = joined_nb.clone();
-                let mut caps = joined_caps.clone();
-                caps.effects |= summaries[idx].effects;
-                caps.passed_port_params = self.nodes[idx].passed_port_params.clone();
+                let mut caps = CapabilitySummary {
+                    effects: joined_eff | summaries[idx].effects,
+                    required: req_vec.clone(),
+                    passed_port_params: self.nodes[idx].passed_port_params.clone(),
+                    digest: zed_hash::Digest::ZERO,
+                };
                 caps.refresh_digest();
                 summaries[idx].capabilities = caps;
                 summaries[idx].digest = compute_order_cap_digest(&summaries[idx]);
@@ -115,15 +171,15 @@ impl OrderCapBuilder<'_> {
             CapNodeKey::Lambda(e) => self.effects.lambda_effects(e),
             CapNodeKey::TopDecl(_) => ExternalEffects::PURE,
         };
+        let mut required: Vec<Capability> = caps.iter().map(|(c, _)| c.clone()).collect();
+        required.sort();
+        required.dedup();
         let mut cap_sum = CapabilitySummary {
             effects: eff,
-            required: Vec::new(),
+            required,
             passed_port_params: meta.passed_port_params.clone(),
             digest: zed_hash::Digest::ZERO,
         };
-        for (c, _) in caps {
-            cap_sum.insert_required(c.clone());
-        }
         cap_sum.refresh_digest();
         let mut out = OrderCapSummary {
             effects: eff,
@@ -147,29 +203,29 @@ impl OrderCapBuilder<'_> {
     ) {
         let u = DsNodeId(nid as u32);
         let meta = &self.nodes[nid];
-        let mut scopes: Vec<(FastHashSet<SymId>, FastHashSet<SymId>)> = vec![(
-            FastHashSet::default(),
-            meta.param_names.iter().copied().collect(),
-        )];
+        let mut scope = PortScopeState::new(&meta.param_names);
         let mut stack = vec![ScanWork::Expr(body)];
         let mut kids = Vec::new();
         while let Some(item) = stack.pop() {
             let eid = match item {
-                ScanWork::PopScope => {
-                    let _ = scopes.pop();
+                ScanWork::PopScope(mark) => {
+                    scope.rollback(mark);
                     continue;
                 }
                 ScanWork::BindLocalPort(sid) => {
-                    if let Some((lnb, lsh)) = scopes.last_mut() {
-                        self.record_local_port_bind(sid, lnb, lsh);
-                    }
+                    self.record_local_port_bind(sid, &mut scope);
                     continue;
                 }
                 ScanWork::Stmt(sid) => {
                     stack.push(ScanWork::BindLocalPort(sid));
-                    if let Some((lnb, lsh)) = scopes.last() {
-                        self.scan_live_stmt_push_caps(sid, meta, lnb, lsh, nb, caps);
-                    }
+                    self.scan_live_stmt_push_caps(
+                        sid,
+                        meta,
+                        &scope.local_nb,
+                        &scope.local_shadowed,
+                        nb,
+                        caps,
+                    );
                     kids.clear();
                     push_stmt_body_exprs(self.ast, sid, &mut kids);
                     for &k in kids.iter().rev() {
@@ -192,8 +248,8 @@ impl OrderCapBuilder<'_> {
                 }
                 continue;
             }
-            self.wire_live_call_edges(eid, expr, u, gb, nb, caps, callees);
-            self.push_scan_children(expr, &mut scopes, &mut stack, &mut kids);
+            self.wire_live_call_edges(eid, expr, u, meta, gb, nb, caps, callees);
+            self.push_scan_children(expr, &scope, &mut stack, &mut kids);
         }
     }
 
@@ -239,14 +295,12 @@ impl OrderCapBuilder<'_> {
     fn push_scan_children(
         &self,
         expr: &Expr,
-        scopes: &mut Vec<(FastHashSet<SymId>, FastHashSet<SymId>)>,
+        scope: &PortScopeState,
         stack: &mut Vec<ScanWork>,
         kids: &mut Vec<ExprId>,
     ) {
         if let Expr::Block { stmts, tail } = expr {
-            let inherited = scopes.last().cloned().unwrap_or_default();
-            scopes.push(inherited);
-            stack.push(ScanWork::PopScope);
+            stack.push(ScanWork::PopScope(scope.undo.len()));
             if let Some(t) = tail {
                 stack.push(ScanWork::Expr(*t));
             }
@@ -262,12 +316,7 @@ impl OrderCapBuilder<'_> {
         }
     }
 
-    fn record_local_port_bind(
-        &self,
-        sid: StmtId,
-        local_nb: &mut FastHashSet<SymId>,
-        local_shadowed: &mut FastHashSet<SymId>,
-    ) {
+    fn record_local_port_bind(&self, sid: StmtId, scope: &mut PortScopeState) {
         let (targets, value) = match self.ast.stmt(sid) {
             Some(Stmt::Bind { targets, value, .. }) => (targets.as_slice(), *value),
             Some(&Stmt::Decl(mut did)) => {
@@ -284,12 +333,7 @@ impl OrderCapBuilder<'_> {
         let is_nb = expr_declares_nonblocking_port(self.ast, value, self.interner);
         for t in targets {
             if let BindTarget::Name(sym) = t {
-                local_shadowed.insert(*sym);
-                if is_nb {
-                    local_nb.insert(*sym);
-                } else {
-                    local_nb.remove(sym);
-                }
+                scope.bind(*sym, is_nb);
             }
         }
     }
@@ -356,13 +400,14 @@ impl OrderCapBuilder<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "call-edge wirer resolves direct/aliased callees, aliased builtins, and HOF/callback args"
+        reason = "call-edge wirer resolves direct/aliased/UFCS callees, aliased builtins, and HOF/callback args"
     )]
     fn wire_live_call_edges(
         &self,
         eid: ExprId,
         expr: &Expr,
         caller: DsNodeId,
+        meta: &CapNodeMeta,
         gb: &mut DiGraphBuilder,
         nb: &mut NonblockingStatus,
         caps: &mut Vec<(Capability, Span)>,
@@ -376,9 +421,32 @@ impl OrderCapBuilder<'_> {
                 self.record_aliased_builtin_effects(*callee, span, nb, caps);
                 args.as_slice()
             }
-            Expr::MethodCall { method, args, .. } | Expr::MutMethodCall { method, args, .. } => {
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+            }
+            | Expr::MutMethodCall {
+                receiver,
+                method,
+                args,
+            } => {
                 callees.clear();
                 self.resolve_method_nodes(eid, *method, callees);
+                let is_builtin_ufcs = match self.typed {
+                    Some(t) => t.selected_call(eid).is_none(),
+                    None => callees.is_empty(),
+                };
+                if is_builtin_ufcs {
+                    self.record_builtin_method_effects(
+                        *method,
+                        *receiver,
+                        &meta.passed_port_defs,
+                        span,
+                        nb,
+                        caps,
+                    );
+                }
                 args.as_slice()
             }
             Expr::InfixCall { .. } => {
@@ -401,96 +469,5 @@ impl OrderCapBuilder<'_> {
                 self.record_aliased_builtin_effects(v, a.span, nb, caps);
             }
         }
-    }
-
-    pub(super) fn check_nonblocking_contracts(
-        &self,
-        graph: &DiGraph,
-        summaries: &[OrderCapSummary],
-    ) -> Vec<NonblockingViolation> {
-        let mut violating = Vec::new();
-        for (nid, meta) in self.nodes.iter().enumerate() {
-            if !meta.declared_nonblocking || meta.body.is_none() {
-                continue;
-            }
-            let status = &summaries[nid].nonblocking;
-            if status.is_blocking() || (self.config.strict_nonblocking && status.is_assumed()) {
-                violating.push(nid);
-            }
-        }
-        if violating.is_empty() {
-            return Vec::new();
-        }
-        let rev = build_reverse_adj(graph, self.nodes.len());
-        let (next_hop, _) = reverse_bfs_witness(&rev, self.nodes.len(), |k| {
-            if self.direct_nb_sites[k].is_blocking()
-                || (self.config.strict_nonblocking && self.direct_nb_sites[k].is_assumed())
-            {
-                Some(self.nodes[k].span)
-            } else {
-                None
-            }
-        });
-        violating
-            .into_iter()
-            .map(|nid| {
-                let meta = &self.nodes[nid];
-                let chain = trace_next_hop_chain(nid, &next_hop, &self.nodes);
-                make_nonblocking_violation(
-                    &meta.name,
-                    meta.span,
-                    chain,
-                    summaries[nid].nonblocking.clone(),
-                )
-            })
-            .collect()
-    }
-
-    pub(super) fn check_capability_policy(
-        &self,
-        graph: &DiGraph,
-        summaries: &[OrderCapSummary],
-    ) -> Vec<CapabilityViolation> {
-        if !self.config.capability_policy.enforce {
-            return Vec::new();
-        }
-        let mut denied_by_cap: std::collections::BTreeMap<Capability, Vec<usize>> =
-            std::collections::BTreeMap::new();
-        for (nid, meta) in self.nodes.iter().enumerate() {
-            if matches!(meta.key, CapNodeKey::Lambda(_)) {
-                continue;
-            }
-            for cap in &summaries[nid].capabilities.required {
-                if !self.config.capability_policy.allows(cap) {
-                    denied_by_cap.entry(cap.clone()).or_default().push(nid);
-                }
-            }
-        }
-        if denied_by_cap.is_empty() {
-            return Vec::new();
-        }
-        let rev = build_reverse_adj(graph, self.nodes.len());
-        let mut out = Vec::new();
-        for (cap, callers) in denied_by_cap {
-            let (next_hop, site_spans) = reverse_bfs_witness(&rev, self.nodes.len(), |k| {
-                self.direct_cap_sites[k]
-                    .iter()
-                    .find(|(c, _)| *c == cap)
-                    .map(|(_, sp)| *sp)
-            });
-            for nid in callers {
-                let meta = &self.nodes[nid];
-                let chain = trace_next_hop_chain(nid, &next_hop, &self.nodes);
-                let site_span = site_spans[nid].unwrap_or(meta.span);
-                out.push(make_capability_violation(
-                    &meta.name,
-                    cap.clone(),
-                    chain,
-                    site_span,
-                    &self.config.capability_policy,
-                ));
-            }
-        }
-        out
     }
 }

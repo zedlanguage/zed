@@ -11,6 +11,8 @@ pub(crate) struct VerifyState {
     pub(crate) residual_mask: Vec<Option<u64>>,
     pub(crate) step_taken_field: Option<(ValueId, u64)>,
     pub(super) touched: Vec<ValueId>,
+    moved_stamp: Vec<u64>,
+    cur_moved: u64,
 }
 
 impl VerifyState {
@@ -21,7 +23,23 @@ impl VerifyState {
             residual_mask: vec![None; v_count],
             step_taken_field: None,
             touched: Vec::new(),
+            moved_stamp: vec![0u64; v_count],
+            cur_moved: 0,
         }
+    }
+
+    pub(super) fn stamp_moved(&mut self, moved: &[ValueId]) {
+        self.cur_moved += 1;
+        let mark = self.cur_moved;
+        for &vid in moved {
+            if let Some(slot) = self.moved_stamp.get_mut(vid.index()) {
+                *slot = mark;
+            }
+        }
+    }
+
+    pub(super) fn is_moved(&self, vid: ValueId) -> bool {
+        self.moved_stamp.get(vid.index()).copied() == Some(self.cur_moved) && self.cur_moved != 0
     }
 
     fn touch(&mut self, vid: ValueId) {

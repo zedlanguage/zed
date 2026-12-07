@@ -609,6 +609,11 @@ fn dismantle_and_restitute_remaining_planner_branches() -> TestRes {
             b.set_region_results(r, &[eho[0]])?;
         } else {
             b.set_region_results(ha, &[gh])?;
+            let out_f = if case_i == 4 {
+                EdgeFact::unknown()
+            } else {
+                arr_f.clone()
+            };
             let (_, eho) = b.emit_else_handle(
                 r,
                 eb,
@@ -618,7 +623,7 @@ fn dismantle_and_restitute_remaining_planner_branches() -> TestRes {
                 }],
                 None,
                 &[],
-                std::slice::from_ref(&arr_f),
+                std::slice::from_ref(&out_f),
                 sp,
             )?;
             b.set_region_results(r, &[eho[0]])?;

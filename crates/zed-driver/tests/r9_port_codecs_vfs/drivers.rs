@@ -83,6 +83,7 @@ pub const COMPOSED_4WAY_1MB_CASES: &[(&str, &[&str], &str)] = &[
     (
         "r9_vfs_composed_4way",
         &[
+            "zed/bootstrap_full/rt/vfs/cache_budget.zed",
             "zed/bootstrap_full/rt/vfs/slice.zed",
             "zed/bootstrap_full/rt/vfs/tar_view.zed",
             "zed/bootstrap_full/rt/vfs.zed",
@@ -94,6 +95,7 @@ pub const COMPOSED_4WAY_1MB_CASES: &[(&str, &[&str], &str)] = &[
         &[
             "zed/bootstrap_full/rt/codec_archive/crc_deflate.zed",
             "zed/bootstrap_full/rt/codec_archive/gzip_dec.zed",
+            "zed/bootstrap_full/rt/vfs/cache_budget.zed",
             "zed/bootstrap_full/rt/vfs/slice.zed",
             "zed/bootstrap_full/rt/vfs/tar_view.zed",
             "zed/bootstrap_full/rt/vfs/gzip_mount.zed",
@@ -318,12 +320,12 @@ test_vfs_perceus_teardown() -> Vec(int) = {
     local tr0 = vfsc_tracker_new();
     local fd_op = vfsc_open_fd(tr0, 4, 128, 1);
     local sp_op = vfsc_open_spill(fd_op[1], true, 4, 4096, 1024, 2);
-    local sp_sib = vfsc_clone_handle(sp_op[2]);
-    local sp_after_err = vfsc_on_error(sp_sib, vfsc_err_oob());
-    local r_sp1 = vfsc_release_handle(sp_op[1], sp_after_err);
+    local cl_sp = vfsc_clone_handle(sp_op[1], sp_op[2]);
+    local sp_after_err = vfsc_on_error(cl_sp.h, vfsc_err_oob());
+    local r_sp1 = vfsc_release_handle(cl_sp.tr, sp_after_err);
     local open_mid = r_sp1[0].open_fds;
     local spill_mid = r_sp1[0].live_spill_files;
-    local r_sp2 = vfsc_release_handle(r_sp1[0], r_sp1[1]);
+    local r_sp2 = vfsc_release_handle(r_sp1[0], sp_op[2]);
     local dup_cl = vfsc_close_once(r_sp2[0], r_sp2[1]);
     local r_fd = vfsc_release_handle(dup_cl[1], fd_op[2]);
     [

@@ -364,7 +364,9 @@ rsess_commit_cell(
     else {
         local ckey = rs_mix(rs_mix(alpha_hash, ty_hint), rs_dep_digest(s, dep0, dep1));
         local prev_cid = if sym_id >= 0 { rs_get(s.graph.sym_cell, sym_id, -1) } else { -1 };
-        local same_hit = prev_cid >= 0 && rs_get(s.cells.alive, prev_cid, 0) == 1 && rs_get(s.cells.ckey, prev_cid, -1) == ckey;
+        local same_hit = prev_cid >= 0 && rs_get(s.cells.alive, prev_cid, 0) == 1
+            && rs_get(s.cells.ckey, prev_cid, -1) == ckey
+            && rs_get(s.cells.op, prev_cid, -1) == op && rs_get(s.cells.rhs, prev_cid, -1) == rhs;
         if same_hit {
             RsessCommitResult(
                 session: s with { cache = s.cache with { hits = s.cache.hits + 1 } },

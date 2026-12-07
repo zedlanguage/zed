@@ -196,9 +196,7 @@ fn non_result_node_spends(ctx: &RowEvalCtx<'_>, rid: RegionId, nid: NodeId, vid:
 }
 
 fn region_outer_mentions(liveness: &ModuleLiveness, rid: RegionId, vid: ValueId) -> bool {
-    liveness
-        .region(rid)
-        .is_some_and(|r| r.outer_live_in.binary_search(&vid).is_ok())
+    liveness.region_subtree_uses(rid, vid)
 }
 
 fn eval_result_node_row(

@@ -14,7 +14,6 @@ tsv_err_malformed() -> int = 4;
 tsv_err_budget() -> int = 5;
 
 tsv_prelude_forbidden_strict(cp: int) -> bool = cp == 9 || cp == 10 || cp == 13;
-tsv_prelude_needs_escape(cp: int) -> bool = cp == 9 || cp == 10 || cp == 13 || cp == 92;
 tsv_prelude_needs_quote(cp: int) -> bool = cp == 9 || cp == 34 || cp == 10 || cp == 13;
 
 struct TsvPos {
@@ -77,12 +76,20 @@ struct TsvDecState {
 local tv_get(v: Vec(int), i: int, fb: int) -> int =
     if i < 0 || i >= v.len { fb } else { v[i] else #outOfBounds -> fb };
 
-local tv_utf8_len(b: int) -> int =
-    if b < 128 { 1 }
-    else if b >= 194 && b <= 223 { 2 }
-    else if b >= 224 && b <= 239 { 3 }
-    else if b >= 240 && b <= 244 { 4 }
-    else { 1 };
+// Validates one UTF-8 scalar at `v[i..end)` (RFC 3629); returns byte length or `-1`.
+local tv_utf8_scan(v: Vec(int), i: int, end: int) -> int = {
+    local b = tv_get(v, i, -1);
+    local n = if b >= 0 && b < 128 { 1 } else if b >= 194 && b <= 223 { 2 }
+        else if b >= 224 && b <= 239 { 3 } else if b >= 240 && b <= 244 { 4 } else { 0 };
+    local b1 = tv_get(v, i + 1, -1);
+    local lo1 = if b == 224 { 160 } else if b == 240 { 144 } else { 128 };
+    local hi1 = if b == 237 { 159 } else if b == 244 { 143 } else { 191 };
+    local b2 = tv_get(v, i + 2, -1);
+    local b3 = tv_get(v, i + 3, -1);
+    local ok = n == 1 || (n > 1 && i + n <= end && b1 >= lo1 && b1 <= hi1
+        && (n < 3 || (b2 >= 128 && b2 <= 191)) && (n < 4 || (b3 >= 128 && b3 <= 191)));
+    if ok { n } else { -1 }
+};
 
 local tv_advance(p: TsvPos, b0: int, raw_len: int) -> TsvPos = {
     local nb = p.byte_offset + raw_len;
@@ -124,14 +131,12 @@ local tv_push_slice(dst: Vec(int), src: Vec(int), off: int, n: int) -> Vec(int) 
 
 // --- 1. Canonical 3-Mode TSV Encoder (`IanaStrict`, `IanaEscaped`, `QuotedRfc4180`) ---
 
-local tv_check_strict_row(f_bytes: Vec(int), f_offs: Vec(int), f_lens: Vec(int)) -> (int, int, int, int) = {
+local tv_check_strict_row(
+    f_bytes: Vec(int), f_offs: Vec(int), f_lens: Vec(int), strict: bool,
+) -> (int, int, int, int) = {
     local st = loop idx {
         while idx < f_offs.len;
-        initial err = 0;
-        initial off = 0;
-        initial e_off = 0;
-        initial e_line = 0;
-        initial e_col = 0;
+        initial err = 0; initial off = 0; initial e_off = 0; initial e_line = 0; initial e_col = 0;
         local fo = tv_get(f_offs, idx, 0);
         local fl = tv_get(f_lens, idx, 0);
         local inner = loop {
@@ -142,15 +147,16 @@ local tv_check_strict_row(f_bytes: Vec(int), f_offs: Vec(int), f_lens: Vec(int))
             initial bo = 0;
             initial bc = 0;
             while p < fl && !bad && err == 0;
-            local b = tv_get(f_bytes, fo + p, 0);
-            local clen = tv_utf8_len(b);
-            local forb = tsv_prelude_forbidden_strict(b);
+            local b = tv_get(f_bytes, fo + p, -1);
+            local clen = tv_utf8_scan(f_bytes, fo + p, fo + fl);
+            local forb = clen < 0 || (strict && tsv_prelude_forbidden_strict(b));
+            local step = if clen > 0 { clen } else { 1 };
             bad' = forb;
             bo' = if forb { cur_off } else { bo };
             bc' = if forb { col } else { bc };
-            cur_off' = cur_off + clen;
+            cur_off' = cur_off + step;
             col' = col + 1;
-            p' = p + clen;
+            p' = p + step;
         };
         err' = if err != 0 { err } else if inner.bad { tsv_err_bad_encoding() } else { 0 };
         e_off' = if err == 0 && inner.bad { inner.bo } else { e_off };
@@ -202,11 +208,11 @@ tsv_encode_row(
         || f_offs.len == 0 || f_offs.len != f_lens.len
     {
         TsvEncodeOut(err: tsv_err_invalid_config(), err_offset: 0, err_line: 1, err_col: 1, bytes: empty)
-    } else if mode == 0 {
-        local chk = tv_check_strict_row(f_bytes, f_offs, f_lens);
+    } else {
+        local chk = tv_check_strict_row(f_bytes, f_offs, f_lens, mode == 0);
         if chk[0] != 0 {
             TsvEncodeOut(err: chk[0], err_offset: chk[1], err_line: chk[2], err_col: chk[3], bytes: empty)
-        } else {
+        } else if mode == 0 {
             local body = loop idx {
                 while idx < f_offs.len;
                 initial dst = empty;
@@ -215,20 +221,20 @@ tsv_encode_row(
             }.dst;
             local fin = if nl_mode == 1 { body.push(13).push(10) } else { body.push(10) };
             TsvEncodeOut(err: 0, err_offset: 0, err_line: 0, err_col: 0, bytes: fin)
+        } else {
+            local single_empty = mode == 2 && f_offs.len == 1 && tv_get(f_lens, 0, 0) == 0;
+            local body = loop idx {
+                while idx < f_offs.len;
+                initial dst = empty;
+                local d1 = if idx > 0 { dst.push(9) } else { dst };
+                local fo = tv_get(f_offs, idx, 0);
+                local fl = tv_get(f_lens, idx, 0);
+                dst' = if mode == 1 { tv_emit_field_escaped(d1, f_bytes, fo, fl) }
+                    else { tv_emit_field_quoted(d1, f_bytes, fo, fl, single_empty) };
+            }.dst;
+            local fin = if nl_mode == 1 { body.push(13).push(10) } else { body.push(10) };
+            TsvEncodeOut(err: 0, err_offset: 0, err_line: 0, err_col: 0, bytes: fin)
         }
-    } else {
-        local single_empty = mode == 2 && f_offs.len == 1 && tv_get(f_lens, 0, 0) == 0;
-        local body = loop idx {
-            while idx < f_offs.len;
-            initial dst = empty;
-            local d1 = if idx > 0 { dst.push(9) } else { dst };
-            local fo = tv_get(f_offs, idx, 0);
-            local fl = tv_get(f_lens, idx, 0);
-            dst' = if mode == 1 { tv_emit_field_escaped(d1, f_bytes, fo, fl) }
-                else { tv_emit_field_quoted(d1, f_bytes, fo, fl, single_empty) };
-        }.dst;
-        local fin = if nl_mode == 1 { body.push(13).push(10) } else { body.push(10) };
-        TsvEncodeOut(err: 0, err_offset: 0, err_line: 0, err_col: 0, bytes: fin)
     }
 };
 
@@ -376,11 +382,13 @@ tsv_decode(src: Vec(int), mode: int, base_off: int, max_rec: int, max_fields: in
             initial i = start_i;
             initial st = init_st;
             while i < src.len && st.err == 0;
-            local clen = tv_utf8_len(tv_get(src, i, 0));
-            local safe_len = if i + clen <= src.len { clen } else { src.len - i };
-            st' = if mode == 2 { tv_step_quoted(st, src, i, safe_len, max_rec, max_fields) }
-                else { tv_step_linear(st, src, i, safe_len, mode, max_rec, max_fields) };
-            i' = i + safe_len;
+            local clen = tv_utf8_scan(src, i, src.len);
+            st' = if clen < 0 {
+                tv_fail(st, tsv_err_bad_encoding(), st.pos.byte_offset, st.pos.line, st.pos.col)
+            }
+                else if mode == 2 { tv_step_quoted(st, src, i, clen, max_rec, max_fields) }
+                else { tv_step_linear(st, src, i, clen, mode, max_rec, max_fields) };
+            i' = if clen < 0 { i } else { i + clen };
         }.st;
         local fin = if ran.err != 0 { ran }
             else if mode == 2 && ran.state == 3 { tv_fail(ran, tsv_err_malformed(), ran.open_off, ran.open_line, ran.open_col) }

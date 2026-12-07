@@ -457,13 +457,17 @@ fn run_o1_and_logn_scaling(sc: &CompiledScalingJit) -> BenchRes {
 
     let reps_idx = OwnedWord::int(2048);
     let r_idx = check_scaling_fresh(
-        "archive_index_lookup_o1",
+        "archive_index_lookup_logn",
         2_048,
         5,
         |cap| build_index_fixture(&sc.jit, sym_build_idx, cap),
         |mut fx| (fx.call_positive_5(&sc.jit, sym_idx_o1, &reps_idx), fx),
     )?;
-    assert_report(&r_idx, BytesExpectation::ExpectZero, O1_CAP, O1_CAP)?;
+    r_idx.assert_work(WorkExpectation::Sublinear {
+        max_ratio: LOGN_CAP,
+    })?;
+    // `PMap::get` over `Vec(int)` keys allocates O(log K) temp compare stacks in `word_cmp.rs`.
+    assert_report(&r_idx, BytesExpectation::MustAllocate, LOGN_CAP, LOGN_CAP)?;
 
     let reps_lru = OwnedWord::int(128);
     let r_lru = check_scaling_fresh(

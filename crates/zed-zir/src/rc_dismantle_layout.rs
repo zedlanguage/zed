@@ -279,10 +279,7 @@ impl RecordWithRefillIndex {
             child_buf.clear();
             let _ = collect_child_regions(module, node.kind, &mut child_buf);
             for &child in &child_buf {
-                for &ov in liveness
-                    .region(child)
-                    .map_or(&[][..], |r| r.outer_live_in.as_slice())
-                {
+                for &ov in liveness.top_captures(child) {
                     uses.insert(ov, NextWithUse::Blocked);
                 }
             }

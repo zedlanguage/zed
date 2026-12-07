@@ -3,6 +3,7 @@
 use thiserror::Error;
 use zed_intern::SymId;
 
+use crate::facts::ValueRepr;
 use crate::ir::{ConstId, FuncId, NodeId, RegionId, RegionKind, ValueId};
 
 /// Structural validation errors for legacy [`crate::ZirGraph`] and canonical [`crate::ZirModule`].
@@ -316,6 +317,24 @@ pub enum ZirError {
         /// Description of the violated state-edge invariant.
         reason: &'static str,
     },
+    /// A boundary edge pairs an [`ValueRepr::UnboxedScalar`] directly with a [`ValueRepr::HeapRc`].
+    #[error(
+        "boundary representation mismatch on {node:?} in {region:?} ({role} slot {slot}): outer {outer:?} vs inner {inner:?}"
+    )]
+    BoundaryReprMismatch {
+        /// Enclosing region of the boundary node.
+        region: RegionId,
+        /// Structural or call node crossing the boundary.
+        node: NodeId,
+        /// Boundary role label (e.g. `"apply-arg"`, `"gamma-result"`).
+        role: &'static str,
+        /// Zero-based parameter, result, or capture slot index.
+        slot: usize,
+        /// Representation on the enclosing node's input/output side.
+        outer: ValueRepr,
+        /// Representation on the callee/child region's parameter/result side.
+        inner: ValueRepr,
+    },
     /// An internal `u32` handle arena reached capacity.
     #[error("{what} exceeded u32 handle capacity")]
     CapacityOverflow {
@@ -413,6 +432,14 @@ pub enum CodecError {
     MalformedNested {
         /// Entity kind being decoded.
         what: &'static str,
+    },
+    /// Binary stream type or certificate nesting exceeded the safe iterative depth limit.
+    #[error("ZIR type nesting at byte {offset} exceeds max depth {max}")]
+    TypeTooDeep {
+        /// Byte offset where the nesting limit was exceeded.
+        offset: usize,
+        /// Maximum permitted nesting depth.
+        max: usize,
     },
     /// Decoded module failed structural validation.
     #[error("decoded ZIR failed validation: {0}")]

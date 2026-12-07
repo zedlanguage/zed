@@ -76,11 +76,6 @@ local prov_hex_nib(v: int) -> Utf8String = match bitAnd(v, 15) {
     8 -> "8", 9 -> "9", 10 -> "a", 11 -> "b", 12 -> "c", 13 -> "d", 14 -> "e", _ -> "f",
 };
 
-local prov_digit(d: int) -> Utf8String = match d {
-    0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4",
-    5 -> "5", 6 -> "6", 7 -> "7", 8 -> "8", _ -> "9",
-};
-
 prov_int_to_str(n: int) -> Utf8String =
     if n == 0 {
         "0"
@@ -90,43 +85,77 @@ prov_int_to_str(n: int) -> Utf8String =
             initial x = if neg { 0 - n } else { n };
             initial out = "";
             while x > 0;
-            out' = prov_digit(x mod 10) ++ out;
+            out' = prov_hex_nib(x mod 10) ++ out;
             x' = x div 10;
         }.out;
         if neg { "-" ++ s } else { s }
     };
 
-local prov_ascii_table() -> [Utf8String] = [
-    " ", "!", "\\\"", "#", "$", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/",
-    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", ";", "<", "=", ">", "?",
-    "@", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
-    "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "[", "\\\\", "]", "^", "_",
-    "`", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
-    "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "{", "|", "}", "~",
-];
-
-local prov_json_escape_with(tbl: [Utf8String], raw: int) -> Utf8String = {
-    local b = bitAnd(raw, 255);
-    if b >= 32 && b <= 126 {
-        tbl[b - 32] else #outOfBounds -> "?"
-    } else if b == 8 { "\\b" } else if b == 12 { "\\f" }
-    else if b == 10 { "\\n" } else if b == 13 { "\\r" } else if b == 9 { "\\t" }
-    else { "\\u00" ++ prov_hex_nib(shr(b, 4)) ++ prov_hex_nib(b) }
+local prov_ascii_char(c: int) -> Utf8String = match c {
+    32 -> " ", 33 -> "!", 34 -> "\\\"", 35 -> "#", 36 -> "$", 37 -> "%", 38 -> "&", 39 -> "'",
+    40 -> "(", 41 -> ")", 42 -> "*", 43 -> "+", 44 -> ",", 45 -> "-", 46 -> ".", 47 -> "/",
+    48 -> "0", 49 -> "1", 50 -> "2", 51 -> "3", 52 -> "4", 53 -> "5", 54 -> "6", 55 -> "7",
+    56 -> "8", 57 -> "9", 58 -> ":", 59 -> ";", 60 -> "<", 61 -> "=", 62 -> ">", 63 -> "?",
+    64 -> "@", 65 -> "A", 66 -> "B", 67 -> "C", 68 -> "D", 69 -> "E", 70 -> "F", 71 -> "G",
+    72 -> "H", 73 -> "I", 74 -> "J", 75 -> "K", 76 -> "L", 77 -> "M", 78 -> "N", 79 -> "O",
+    80 -> "P", 81 -> "Q", 82 -> "R", 83 -> "S", 84 -> "T", 85 -> "U", 86 -> "V", 87 -> "W",
+    88 -> "X", 89 -> "Y", 90 -> "Z", 91 -> "[", 92 -> "\\\\", 93 -> "]", 94 -> "^", 95 -> "_",
+    96 -> "`", 97 -> "a", 98 -> "b", 99 -> "c", 100 -> "d", 101 -> "e", 102 -> "f", 103 -> "g",
+    104 -> "h", 105 -> "i", 106 -> "j", 107 -> "k", 108 -> "l", 109 -> "m", 110 -> "n", 111 -> "o",
+    112 -> "p", 113 -> "q", 114 -> "r", 115 -> "s", 116 -> "t", 117 -> "u", 118 -> "v", 119 -> "w",
+    120 -> "x", 121 -> "y", 122 -> "z", 123 -> "{", 124 -> "|", 125 -> "}", _ -> "~",
 };
 
-local prov_bytes_escaped_with(tbl: [Utf8String], bs: [int]) -> Utf8String = loop {
-    initial i = 0;
-    initial out = "";
+local prov_hex4(v: int) -> Utf8String =
+    "\\u" ++ prov_hex_nib(shr(v, 12)) ++ prov_hex_nib(shr(v, 8))
+        ++ prov_hex_nib(shr(v, 4)) ++ prov_hex_nib(v);
+
+// Packed `(codepoint << 3) | width` UTF-8 decoder (0xFFFD, 1 on malformed).
+local prov_utf8_at(bs: [int], i: int) -> int = {
+    local b0 = bitAnd(prov_get(bs, i, 0), 255);
+    if b0 < 128 { b0 * 8 + 1 }
+    else {
+        local w = if b0 >= 194 && b0 <= 223 { 2 }
+            else if b0 >= 224 && b0 <= 239 { 3 }
+            else if b0 >= 240 && b0 <= 244 { 4 } else { 0 };
+        if w == 0 || i + w > bs.len { 524265 }
+        else {
+            local st = loop {
+                initial k = 1;
+                initial cp = bitAnd(b0, if w == 2 { 31 } else if w == 3 { 15 } else { 7 });
+                initial ok = true;
+                while k < w && ok;
+                local bk = bitAnd(prov_get(bs, i + k, 0), 255);
+                ok' = bitAnd(bk, 192) == 128; cp' = cp * 64 + bitAnd(bk, 63); k' = k + 1;
+            };
+            local min_cp = if w == 2 { 128 } else if w == 3 { 2048 } else { 65536 };
+            if st.ok && st.cp >= min_cp && st.cp <= 1114111
+                && !(st.cp >= 55296 && st.cp <= 57343)
+            { st.cp * 8 + w } else { 524265 }
+        }
+    }
+};
+
+local prov_json_escape_cp(cp: int) -> Utf8String =
+    if cp >= 32 && cp <= 126 { prov_ascii_char(cp) }
+    else if cp == 8 { "\\b" } else if cp == 12 { "\\f" }
+    else if cp == 10 { "\\n" } else if cp == 13 { "\\r" } else if cp == 9 { "\\t" }
+    else if cp <= 65535 { prov_hex4(cp) }
+    else { local u = cp - 65536; prov_hex4(55296 + shr(u, 10)) ++ prov_hex4(56320 + bitAnd(u, 1023)) };
+
+local prov_bytes_escaped(bs: [int]) -> Utf8String = loop {
+    initial i = 0; initial out = "";
     while i < bs.len;
-    out' = out ++ prov_json_escape_with(tbl, prov_get(bs, i, 0));
-    i' = i + 1;
+    local d = prov_utf8_at(bs, i);
+    out' = out ++ prov_json_escape_cp(shr(d, 3));
+    i' = i + bitAnd(d, 7);
 }.out;
 
 // --- KeyStep, KeyPath, and FactAddr Canonical Formatting ---
 
-local prov_format_step_with(tbl: [Utf8String], st: ProvStep) -> Utf8String =
+local prov_format_step(st: ProvStep) -> Utf8String =
     if st.kind == ks_key() {
-        if st.label_bytes.len > 0 { prov_bytes_escaped_with(tbl, st.label_bytes) } else { prov_int_to_str(st.int_arg) }
+        if st.label_bytes.len > 0 { prov_bytes_escaped(st.label_bytes) } else { prov_int_to_str(st.int_arg) }
     } else if st.kind == ks_rank() {
         "@" ++ prov_int_to_str(st.int_arg)
     } else if st.kind == ks_gen() {
@@ -134,7 +163,7 @@ local prov_format_step_with(tbl: [Utf8String], st: ProvStep) -> Utf8String =
     } else if st.kind == ks_wave() {
         "wave(" ++ prov_int_to_str(st.int_arg) ++ "," ++ prov_int_to_str(st.aux_arg) ++ ")"
     } else if st.kind == ks_field() {
-        "." ++ prov_bytes_escaped_with(tbl, st.label_bytes)
+        "." ++ prov_bytes_escaped(st.label_bytes)
     } else if st.kind == ks_site_rank() {
         "site(" ++ prov_int_to_str(st.int_arg) ++ ")"
     } else if st.kind == ks_seq_key() {
@@ -143,7 +172,7 @@ local prov_format_step_with(tbl: [Utf8String], st: ProvStep) -> Utf8String =
         "?step"
     };
 
-local prov_format_keypath_with(tbl: [Utf8String], steps: [ProvStep]) -> Utf8String = {
+local prov_format_keypath(steps: [ProvStep]) -> Utf8String = {
     local empty_b: [int] = [];
     local dflt_st = ProvStep(kind: -1, int_arg: 0, aux_arg: 0, label_bytes: empty_b);
     local inner = loop {
@@ -151,27 +180,24 @@ local prov_format_keypath_with(tbl: [Utf8String], steps: [ProvStep]) -> Utf8Stri
         initial out = "";
         while i < steps.len;
         local s = steps[i] else #outOfBounds -> dflt_st;
-        out' = out ++ (if i == 0 { "" } else { ", " }) ++ prov_format_step_with(tbl, s);
+        out' = out ++ (if i == 0 { "" } else { ", " }) ++ prov_format_step(s);
         i' = i + 1;
     }.out;
     "[" ++ inner ++ "]"
 };
 
 // Matches crates/zed-kernel/src/keypath.rs::FactAddr::show ("<12-hex>@[...]").
-local prov_format_fact_addr_with(tbl: [Utf8String], node: ProvNode) -> Utf8String = {
+prov_format_fact_addr(node: ProvNode) -> Utf8String = {
     local pref_len = if node.static_hex_bytes.len < 12 { node.static_hex_bytes.len } else { 12 };
     local pref = loop {
         initial i = 0;
         initial out = "";
         while i < pref_len;
-        out' = out ++ prov_json_escape_with(tbl, prov_get(node.static_hex_bytes, i, 48));
+        out' = out ++ prov_json_escape_cp(bitAnd(prov_get(node.static_hex_bytes, i, 48), 255));
         i' = i + 1;
     }.out;
-    pref ++ "@" ++ prov_format_keypath_with(tbl, node.steps)
+    pref ++ "@" ++ prov_format_keypath(node.steps)
 };
-
-prov_format_fact_addr(node: ProvNode) -> Utf8String =
-    prov_format_fact_addr_with(prov_ascii_table(), node);
 
 // --- Iterative O(V + E) Structural Validation & 3-Color Backward Lineage Walker ---
 
@@ -310,7 +336,6 @@ prov_trace_to_json(g: ProvGraph, tr: ProvTrace) -> Utf8String =
             ++ ",\"target_id\":" ++ prov_int_to_str(tr.target_id)
             ++ ",\"error\":\"" ++ prov_err_name(tr.err) ++ "\"}"
     } else {
-        local tbl = prov_ascii_table();
         local dflt_node = prov_dflt_node(0);
         local tgt = g.nodes[tr.target_id] else #outOfBounds -> dflt_node;
         local nodes_js = loop {
@@ -319,13 +344,13 @@ prov_trace_to_json(g: ProvGraph, tr: ProvTrace) -> Utf8String =
             while i < tr.ordered_nodes.len;
             local nd = g.nodes[prov_get(tr.ordered_nodes, i, 0)] else #outOfBounds -> dflt_node;
             local row = "{\"id\":" ++ prov_int_to_str(nd.id)
-                ++ ",\"fact_addr\":\"" ++ prov_format_fact_addr_with(tbl, nd)
-                ++ "\",\"keypath\":\"" ++ prov_format_keypath_with(tbl, nd.steps)
+                ++ ",\"fact_addr\":\"" ++ prov_format_fact_addr(nd)
+                ++ "\",\"keypath\":\"" ++ prov_format_keypath(nd.steps)
                 ++ "\",\"origin\":\"" ++ prov_origin_label(nd.origin_kind)
                 ++ "\",\"span\":{\"line\":" ++ prov_int_to_str(nd.span_line)
                 ++ ",\"col\":" ++ prov_int_to_str(nd.span_col)
                 ++ "},\"witness_id\":" ++ prov_int_to_str(nd.witness_id)
-                ++ ",\"value\":\"" ++ prov_bytes_escaped_with(tbl, nd.value_bytes) ++ "\"}";
+                ++ ",\"value\":\"" ++ prov_bytes_escaped(nd.value_bytes) ++ "\"}";
             out' = out ++ (if i == 0 { "" } else { "," }) ++ row;
             i' = i + 1;
         }.out;
@@ -342,7 +367,7 @@ prov_trace_to_json(g: ProvGraph, tr: ProvTrace) -> Utf8String =
         }.out;
         "{\"schema\":\"zed.provenance.v1\",\"ok\":true,\"acyclic\":true,\"target_id\":"
             ++ prov_int_to_str(tr.target_id)
-            ++ ",\"target_fact_addr\":\"" ++ prov_format_fact_addr_with(tbl, tgt)
+            ++ ",\"target_fact_addr\":\"" ++ prov_format_fact_addr(tgt)
             ++ "\",\"source_ids\":" ++ prov_int_array_json(tr.source_ids)
             ++ ",\"witness_ids\":" ++ prov_int_array_json(tr.witness_ids)
             ++ ",\"nodes\":[" ++ nodes_js ++ "],\"edges\":[" ++ edges_js ++ "]}"

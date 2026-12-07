@@ -116,6 +116,11 @@ fn crc_sha256_and_limits_path_normalization() -> TestRes {
 
     assert_eq!(normalize_archive_path("./a//b/c.txt")?, "a/b/c.txt");
     assert_eq!(normalize_archive_path("dir/sub/")?, "dir/sub");
+    assert_eq!(normalize_archive_path("a/C:x")?, "a/C:x");
+    assert_ne!(
+        zed_rt::codec_archive::limits::fnv1a_64_str("a/b"),
+        zed_rt::codec_archive::limits::fnv1a_64_str("a/c")
+    );
     for bad in [
         "",
         "/",
@@ -124,6 +129,9 @@ fn crc_sha256_and_limits_path_normalization() -> TestRes {
         "a/../../b",
         "a\\b.txt",
         "C:evil.txt",
+        "./C:/x",
+        ".//C:x",
+        "././c:",
         "bad\0name",
         ".",
         "./",
@@ -847,7 +855,14 @@ fn edge_cases_gzip_tar_rar_multiblock_and_wrappers() -> TestRes {
         ArchiveEntry::file("same.txt", b"v1".to_vec()),
         ArchiveEntry::file("same.txt", b"v2".to_vec()),
     ]);
+    assert_eq!(dup_idx.len(), 2);
+    assert!(!dup_idx.is_empty());
+    assert_eq!(dup_idx.entries().len(), 2);
     assert_eq!(dup_idx.fetch("same.txt")?.data, b"v2");
+    assert!(dup_idx.get_exact("missing.txt").is_none());
+    let empty_idx = ArchiveIndex::from_entries(Vec::new());
+    assert!(empty_idx.is_empty());
+    assert!(empty_idx.get_exact("a").is_none());
     assert!(dup_idx.fetch("../bad").is_err());
     assert!(extract_archive(b"PK\x03\x04bad", &lim).is_err());
     assert!(extract_archive(&[b'R', b'a', b'r', b'!', 0x1a, 0x07, 1, 0, 1], &lim).is_err());

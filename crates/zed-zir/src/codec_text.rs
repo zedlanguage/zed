@@ -10,7 +10,9 @@ use std::fmt::Write as _;
 use zed_intern::Interner;
 use zed_span::Span;
 
-use crate::codec_text_ops::{write_const_val, write_escaped_str, write_node_kind, write_zir_type};
+use crate::codec_text_ops::{
+    write_const_val, write_escaped_str, write_int_text, write_node_kind, write_zir_type,
+};
 use crate::codec_text_parse::decode_text_impl;
 use crate::ddg_text::{write_attached_plans_section, write_ddg_ranks_section};
 use crate::error::{CodecError, ZirError};
@@ -174,27 +176,28 @@ fn write_domain(out: &mut String, dom: &DomainSummary) {
     if let Some(iv) = &dom.interval {
         out.push_str(" (interval ");
         match &iv.lo {
-            Some(lo) => {
-                let _ = write!(out, "{lo}");
-            }
+            Some(lo) => write_int_text(out, lo),
             None => out.push_str("none"),
         }
         out.push(' ');
         match &iv.hi {
-            Some(hi) => {
-                let _ = write!(out, "{hi}");
-            }
+            Some(hi) => write_int_text(out, hi),
             None => out.push_str("none"),
         }
         out.push(')');
     }
     if let Some(c) = &dom.congruence {
-        let _ = write!(out, " (congruence {} {})", c.rem, c.modulus);
+        out.push_str(" (congruence ");
+        write_int_text(out, &c.rem);
+        out.push(' ');
+        write_int_text(out, &c.modulus);
+        out.push(')');
     }
     if let Some(set) = &dom.finite_set {
         out.push_str(" (set");
         for item in set {
-            let _ = write!(out, " {item}");
+            out.push(' ');
+            write_int_text(out, item);
         }
         out.push(')');
     }

@@ -14,7 +14,7 @@ use super::ast_parse::{
     type_float_kind,
 };
 use super::eval::{ArgSpec, EvalState, FlowStep};
-use super::eval_finish::record_expr_val;
+use super::eval_finish::{emit_invalid_bounds, record_expr_val};
 use super::eval_stmt::{
     eval_block_sched, eval_display_sched, eval_for_sched, eval_interp_sched, eval_loop_sched,
     eval_par_bool_sched, eval_record_sched, eval_with_sched,
@@ -122,11 +122,12 @@ fn eval_expr_composite<D: DeadBranchOracle>(
             st.stack.push(FlowStep::Eval(*start));
         }
         Expr::WithFacet { base, facet, args } => {
-            let level = parse_precision_facet_args(ctx.ast, ctx.interner, *facet, args);
+            let parsed = parse_precision_facet_args(ctx.ast, ctx.interner, *facet, args);
+            emit_invalid_bounds(ctx, table, &parsed.invalid_bounds);
             st.stack.push(FlowStep::FinishWithFacet {
                 expr_id: eid,
                 facet: *facet,
-                level,
+                level: parsed.level,
             });
             st.stack.push(FlowStep::Eval(*base));
         }
@@ -134,10 +135,11 @@ fn eval_expr_composite<D: DeadBranchOracle>(
             annots,
             expr: inner,
         } => {
-            let level = precision_from_annots(ctx.ast, ctx.interner, annots);
+            let parsed = precision_from_annots(ctx.ast, ctx.interner, annots);
+            emit_invalid_bounds(ctx, table, &parsed.invalid_bounds);
             st.stack.push(FlowStep::FinishAnnotated {
                 expr_id: eid,
-                level,
+                level: parsed.level,
             });
             st.stack.push(FlowStep::Eval(*inner));
         }
@@ -311,13 +313,17 @@ fn eval_name(
     let val = if let Some(local) = st.locals.get(&sym) {
         local.clone()
     } else if let Some(Resolution::Single(did)) = ctx.resolved.expr_resolution(eid) {
-        let lvl = table.def_level(*did).clone();
         let is_f = expr_float_kind(ctx.ast, ctx.typed, eid, ctx.interner).is_some()
             || ctx
                 .typed
                 .def_type(*did)
                 .and_then(|t| type_float_kind(ctx.typed, t))
                 .is_some();
+        let lvl = match table.def_level_opt(*did) {
+            Some(l) => l.clone(),
+            None if is_f => PrecisionLevel::Ieee,
+            None => PrecisionLevel::Exact,
+        };
         let origin = if lvl.is_inexact() {
             Some(table.origins.push_site(
                 PrecisionOriginKind::CallReturn,

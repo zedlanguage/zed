@@ -5,7 +5,7 @@ use zed_intern::SymId;
 use zed_num::Rat;
 
 use crate::codec_bin::SymEncoder;
-use crate::codec_bin_dec_reader::BinReader;
+use crate::codec_bin_dec_reader::{BinReader, MAX_TYPE_DEPTH};
 use crate::codec_bin_nodes::{write_int, write_len, write_u32};
 use crate::error::CodecError;
 use crate::ir::{NodeId, ZirModule};
@@ -337,6 +337,12 @@ fn read_cert_iter(r: &mut BinReader<'_>, syms: &[SymId]) -> Result<ZirInjectivit
         let mut cur = read_cert_header(r, syms, &mut pending_certs)?;
         loop {
             if cur.remaining > 0 {
+                if parents.len() >= MAX_TYPE_DEPTH {
+                    return Err(CodecError::TypeTooDeep {
+                        offset: r.pos,
+                        max: MAX_TYPE_DEPTH,
+                    });
+                }
                 parents.push(cur);
                 break;
             }

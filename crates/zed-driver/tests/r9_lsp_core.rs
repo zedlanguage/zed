@@ -358,6 +358,16 @@ fn r9_lsp_core_unit_image_hot_patch_and_fast_dev_link_4way_parity() -> TestRes {
     )
 }
 
+const ENV_BYTES_EQ_HELPER: &str = r#"
+local env_bytes_eq(a: Bytes, b: Bytes) -> bool =
+    if a.len != b.len { false } else {
+        loop i {
+            while i < a.len; initial eq = true;
+            eq' = eq && (a[i] else #outOfBounds -> -1) == (b[i] else #outOfBounds -> -2);
+        }.eq
+    };
+"#;
+
 #[test]
 fn r9_lsp_core_jsonrpc_lifecycle_and_diag_diff_4way_parity() -> TestRes {
     let lsp_src = read_zed_file("zed/tooling/lsp_core.zed")?;
@@ -367,9 +377,14 @@ fn r9_lsp_core_jsonrpc_lifecycle_and_diag_diff_4way_parity() -> TestRes {
     let bad_trunc = bytes_lit(b"Content-Length: 20\r\n\r\n{\"id\":1}");
     let bad_hdr = bytes_lit(b"X-Wrong: 8\r\n\r\n{\"id\":1}");
 
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"published\":3,\"patched\":2}}";
+    let want_env_raw = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+    let want_env_lit = bytes_lit(want_env_raw.as_bytes());
+    let body_len = body.len();
+
     let driver = format!(
         r#"
-main() -> (int, int, int, bool, Utf8String) = {{
+main() -> (int, int, int, bool, int) = {{
     local f_ok = lsp_parse_frame_header({ok_exact});
     local f_bad_len = lsp_parse_frame_header({bad_extra_byte});
     local f_zero = lsp_parse_frame_header({bad_zero});
@@ -395,7 +410,8 @@ main() -> (int, int, int, bool, Utf8String) = {{
     local dd = lsp_diff_diag_keys([10, 20, 30], [1, 2, 3], [10, 20, 40], [1, 99, 4]);
     local dd_bad = lsp_diff_diag_keys([20, 10], [1, 2], [10], [1]);
 
-    local env_s = lsp_frame_envelope(lsp_format_jsonrpc_ok(1, shut_ok.srv.published_events, shut_ok.srv.hot_patch_requests));
+    local env_b = lsp_frame_envelope(lsp_format_jsonrpc_ok_bytes(1, shut_ok.srv.published_events, shut_ok.srv.hot_patch_requests));
+    local env_rt = lsp_parse_frame_header(env_b);
     local flags = f_ok.ok && f_ok.declared_len == 17
         && !f_bad_len.ok && !f_zero.ok && !f_trunc.ok && !f_hdr.ok
         && !pre_open.ok && pre_open.err_code == lsp_err_not_initialized()
@@ -407,15 +423,18 @@ main() -> (int, int, int, bool, Utf8String) = {{
         && close_ok.ok && close_ok.evicted_memo && lsp_lookup_doc_open(close_ok.srv, 0) == 0
         && shut_ok.ok && !post_shut.ok && post_shut.err_code == jsonrpc_invalid_request()
         && dd.ok && dd.added == 1 && dd.removed == 1 && dd.updated == 1 && dd.unchanged == 1
-        && !dd_bad.ok;
-    (shut_ok.srv.published_events, shut_ok.srv.hot_patch_requests, shut_ok.srv.evicted_docs, flags, env_s)
+        && !dd_bad.ok
+        && env_rt.ok && env_rt.declared_len == {body_len}
+        && env_bytes_eq(env_b, {want_env_lit});
+    (shut_ok.srv.published_events, shut_ok.srv.hot_patch_requests, shut_ok.srv.evicted_docs, flags, env_b.len)
 }};
 "#
     );
-    let full = format!("{lsp_src}\n\n{driver}\n");
-    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"published\":3,\"patched\":2}}";
-    let want_env = format!("Content-Length: {}\\r\\n\\r\\n{body}", body.len()).replace('"', "\\\"");
-    let expected = format!("tuple:(int:3,int:2,int:1,bool:true,str:\"{want_env}\")");
+    let full = format!("{lsp_src}\n{ENV_BYTES_EQ_HELPER}\n{driver}\n");
+    let expected = format!(
+        "tuple:(int:3,int:2,int:1,bool:true,int:{})",
+        want_env_raw.len()
+    );
     assert_4way_and_elf_audit("r9_lsp_protocol", &full, &expected)
 }
 

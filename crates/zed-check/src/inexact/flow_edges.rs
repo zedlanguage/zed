@@ -8,8 +8,8 @@ use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_syntax::ast::{
-    AstArena, BinOp, CallArg, DisplayExpr, Expr, ExprId, IndexKey, InitTarget, RecordField, Stmt,
-    StmtId, StringPart,
+    AstArena, BinOp, CallArg, Decl, DisplayExpr, Expr, ExprId, IndexKey, InitTarget, RecordField,
+    Stmt, StmtId, StringPart,
 };
 
 use crate::env::TypedUnit;
@@ -357,6 +357,33 @@ fn push_block_children(
                 for b in boundaries {
                     push_index_keys(&b.keys, stack);
                     stack.push(b.value);
+                }
+            }
+            Some(Stmt::Decl(raw_did)) => {
+                let mut did = *raw_did;
+                while let Some(Decl::Annotated { decl, .. }) = ast.decl(did) {
+                    did = *decl;
+                }
+                match ast.decl(did) {
+                    Some(Decl::Bind { value, .. } | Decl::Expr(value)) => stack.push(*value),
+                    Some(Decl::Push { target, value }) => {
+                        stack.push(*value);
+                        stack.extend(target.keys.iter().copied());
+                    }
+                    Some(Decl::IndexedDef {
+                        keys,
+                        value,
+                        boundaries,
+                        ..
+                    }) => {
+                        push_index_keys(keys, stack);
+                        stack.push(*value);
+                        for b in boundaries {
+                            push_index_keys(&b.keys, stack);
+                            stack.push(b.value);
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}

@@ -49,9 +49,20 @@ lsp_run_feature_session(
     alpha_hashes: Vec(int),
     target_hash: int,
 ) -> LspFeatureSessionSummary = {
-    local hov = lsp_handle_hover(spans, spans.file_id, 12);
-    local def = lsp_handle_definition(defs, defs.file_id, 12);
-    local inl = lsp_collect_inlay_hints(spans, 0, 100);
+    local s_sp = hov_seal_index(spans);
+    local s_df = def_seal_index(defs);
+    local hov = match s_sp {
+        #badIndex -> lsp_handle_hover(spans, spans.file_id, 12),
+        s -> lsp_handle_hover_sealed(s, spans.file_id, 12),
+    };
+    local def = match s_df {
+        #badIndex -> lsp_handle_definition(defs, defs.file_id, 12),
+        s -> lsp_handle_definition_sealed(s, defs.file_id, 12),
+    };
+    local inl = match s_sp {
+        #badIndex -> lsp_collect_inlay_hints(spans, 0, 100),
+        s -> lsp_collect_inlay_hints_sealed(s, 0, 100),
+    };
     local sem = lsp_encode_semantic_tokens(tok_lines, tok_cols, tok_lens, tok_kinds, tok_mods);
     local sem_ok = sem.ok && lsp_verify_semantic_token_stream(sem.data);
     local scan = wp_scan_and_hash_prod(src_with_watch);
@@ -141,23 +152,51 @@ lh_bench_by_hash_o1_zero_alloc(idx: AlphaHashIndex, seed: int) -> int = {
     if !idx.ok || n <= 0 { -1 } else { lh_by_hash_tail(idx, n, 256, seed, 1) }
 };
 
-// 4. Strictly O(log N), zero-allocation span binary-search hover + definition probe (`rem = 256`).
-local lh_hover_def_tail(spans: SpanFactIndex, defs: DefIndex, n: int[1..], rem: int, seed: int, acc: int) -> int =
+// 4. Strictly O(log N) production `lsp_handle_hover_sealed` + `lsp_handle_definition_sealed` (`rem = 256`).
+local lh_hover_def_sealed_tail(
+    spans: SealedSpanIndex,
+    defs: SealedDefIndex,
+    n: int[1..],
+    rem: int,
+    seed: int,
+    acc: int,
+) -> int =
     if rem <= 0 {
         acc
     } else {
         local k = abs(seed + rem * 31) mod n;
         local pos = k * 10 + 2;
-        local h = hov_query_scalar(spans, pos);
-        local d = def_query_scalar(defs, pos);
-        lh_hover_def_tail(spans, defs, n, rem - 1, seed, (acc + h + d + 1) mod 1000000007)
+        local h = lsp_handle_hover_sealed(spans, spans.idx.file_id, pos);
+        local d = lsp_handle_definition_sealed(defs, defs.idx.file_id, pos);
+        local hv = if h.ok {
+            h.ty_tag + h.unit_id * 16 + h.facet_mask * 256 + h.stratum * 8192 + 1
+        } else { 0 };
+        local dv = if d.ok { (d.file_id + 1) * 1000000 + d.line * 1000 + d.col + 1 } else { 0 };
+        lh_hover_def_sealed_tail(spans, defs, n, rem - 1, seed, (acc + hv + dv + 1) mod 1000000007)
     };
 
-lh_bench_hover_def_ologn_zero_alloc(spans: SpanFactIndex, defs: DefIndex, seed: int) -> int = {
-    local n = spans.start_off.len;
-    if n <= 0 || defs.ref_start.len != n {
+lh_bench_hover_def_sealed(spans: SealedSpanIndex, defs: SealedDefIndex, seed: int) -> int = {
+    local n = spans.idx.start_off.len;
+    if n <= 0 || defs.idx.ref_start.len != n {
         -1
     } else {
-        lh_hover_def_tail(spans, defs, n, 256, seed, 1)
+        lh_hover_def_sealed_tail(spans, defs, n, 256, seed, 1)
+    }
+};
+
+// Negative-control driver: 256 unsealed `lsp_handle_hover` calls (re-validates O(N) per query).
+lh_bench_hover_unsealed(spans: SpanFactIndex, seed: int) -> int = {
+    local n = spans.start_off.len;
+    if n <= 0 {
+        -1
+    } else {
+        loop i {
+            while i < 256;
+            initial acc = 1;
+            local k = abs(seed + (i + 1) * 31) mod n;
+            local pos = k * 10 + 2;
+            local h = lsp_handle_hover(spans, spans.file_id, pos);
+            acc' = (acc + (if h.ok { h.ty_tag + 1 } else { 0 })) mod 1000000007;
+        }.acc
     }
 };

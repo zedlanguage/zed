@@ -11,10 +11,10 @@
 //!    `MustAllocate`, `<= 9.0x` work & bytes);
 //! 3. `O(1)` zero-allocation `--by-hash` flat index lookup (`2,048 -> 16,384`, `<= 1.5x`
 //!    work, `ExpectZero` `0 -> 0 B`);
-//! 4. `O(log N)` zero-allocation span binary-search hover + definition (`2,048 -> 16,384`,
-//!    `<= 2.0x` work, `ExpectZero` `0 -> 0 B`);
-//! 5. Negative controls proving quadratic (`WorkLimitExceeded`) and allocating under
-//!    `ExpectZero` (`UnexpectedAllocation`) fail deterministically.
+//! 4. `O(log N)` production sealed hover + definition (`2,048 -> 16,384`,
+//!    `<= 2.0x` work, `MustAllocate` `<= 1.5x` bytes) + unsealed `O(N)` negative control;
+//! 5. Negative controls proving quadratic (`WorkLimitExceeded`), unsealed `lsp_handle_hover`
+//!    (`SublinearLimitExceeded`), and allocating under `ExpectZero` (`UnexpectedAllocation`) fail.
 
 #![forbid(unsafe_code)]
 
@@ -52,9 +52,11 @@ struct CompiledLspHarness {
     fn_bench_watch: FuncId,
     fn_build_hash_idx: FuncId,
     fn_bench_by_hash: FuncId,
+    fn_build_spans_raw: FuncId,
     fn_build_spans: FuncId,
     fn_build_defs: FuncId,
     fn_bench_hov_def: FuncId,
+    fn_bench_hov_unsealed: FuncId,
     fn_ident_hash: FuncId,
 }
 
@@ -113,10 +115,19 @@ bench_tok_dup(fix: LhBatchFixture) -> int = lh_bench_tokens_and_dups_linear(fix)
 bench_watch(src: Bytes, vh: Vec(int), vv: Vec(int)) -> int = lh_bench_watch_probes_linear(src, vh, vv);
 bench_build_hidx(n: int) -> AlphaHashIndex = sq_build_synthetic_hash_index(n);
 bench_by_hash(idx: AlphaHashIndex, seed: int) -> int = lh_bench_by_hash_o1_zero_alloc(idx, seed);
-bench_build_spans(n: int) -> SpanFactIndex = hov_build_synthetic_index(n);
-bench_build_defs(n: int) -> DefIndex = def_build_synthetic_index(n);
-bench_hov_def(spans: SpanFactIndex, defs: DefIndex, seed: int) -> int = lh_bench_hover_def_ologn_zero_alloc(spans, defs, seed);
-bench_ident_hash(bs: Bytes) -> int = wp_ident_hash(bs, 0, bs.len);
+bench_build_spans_raw(n: int) -> SpanFactIndex = hov_build_synthetic_index(n);
+bench_build_spans(n: int) -> SealedSpanIndex | #badIndex = hov_seal_index(hov_build_synthetic_index(n));
+bench_build_defs(n: int) -> SealedDefIndex | #badIndex = def_seal_index(def_build_synthetic_index(n));
+bench_hov_def(spans: SealedSpanIndex | #badIndex, defs: SealedDefIndex | #badIndex, seed: int) -> int =
+    match spans {
+        #badIndex -> -1,
+        s -> match defs {
+            #badIndex -> -1,
+            d -> lh_bench_hover_def_sealed(s, d, seed),
+        },
+    };
+bench_hov_unsealed(spans: SpanFactIndex, seed: int) -> int = lh_bench_hover_unsealed(spans, seed);
+bench_ident_hash(bs: Bytes) -> int = wp_ident_key(bs, 0, bs.len);
 main() -> int = 0;
 "#,
     );
@@ -131,9 +142,11 @@ main() -> int = 0;
     let fn_bench_watch = find_func(&unit, "bench_watch")?;
     let fn_build_hash_idx = find_func(&unit, "bench_build_hidx")?;
     let fn_bench_by_hash = find_func(&unit, "bench_by_hash")?;
+    let fn_build_spans_raw = find_func(&unit, "bench_build_spans_raw")?;
     let fn_build_spans = find_func(&unit, "bench_build_spans")?;
     let fn_build_defs = find_func(&unit, "bench_build_defs")?;
     let fn_bench_hov_def = find_func(&unit, "bench_hov_def")?;
+    let fn_bench_hov_unsealed = find_func(&unit, "bench_hov_unsealed")?;
     let fn_ident_hash = find_func(&unit, "bench_ident_hash")?;
     let res = unit.residual().ok_or("missing residual ZIR")?;
     let residual_mod = res.residual_module.clone();
@@ -154,9 +167,11 @@ main() -> int = 0;
         fn_bench_watch,
         fn_build_hash_idx,
         fn_bench_by_hash,
+        fn_build_spans_raw,
         fn_build_spans,
         fn_build_defs,
         fn_bench_hov_def,
+        fn_bench_hov_unsealed,
         fn_ident_hash,
     })
 }
@@ -228,9 +243,12 @@ fn assert_sublinear(rep: &ScalingReport, max_ratio: f64) -> BenchRes {
 }
 
 fn make_watch_src(n_probes: usize) -> Vec<u8> {
-    let mut out = String::with_capacity(n_probes * 24 + 32);
+    let mut out = String::with_capacity(n_probes * 48 + 64);
     out.push_str("f(x, y) = x + y;\n");
     for i in 0..n_probes {
+        if i % 8 == 0 {
+            out.push_str("s = \"\"\"\n//> 999\n\"\"\";\n/*\n//> 888\n*/\n");
+        }
         let _ = writeln!(out, "//> (x + {}) * 2 - y", (i % 9) + 1);
     }
     out.into_bytes()
@@ -340,7 +358,7 @@ fn bench_by_hash_o1_zero_alloc(h: &CompiledLspHarness) -> BenchRes {
     assert_sublinear(&rep, 1.5)
 }
 
-fn bench_hover_def_ologn_zero_alloc(h: &CompiledLspHarness) -> BenchRes {
+fn bench_hover_def_sealed(h: &CompiledLspHarness) -> BenchRes {
     let build_one = |n: i64| -> Result<OwnedPair, Box<dyn Error>> {
         let mut ctx = RtContext::default();
         let arg = OwnedWord::int(n);
@@ -356,7 +374,7 @@ fn bench_hover_def_ologn_zero_alloc(h: &CompiledLspHarness) -> BenchRes {
     let mut small = build_one(2048)?;
     let mut large = build_one(16384)?;
     let rep = check_scaling(
-        "r9_lsp_hover_def_ologn_zero_alloc_2048_to_16384",
+        "r9_lsp_hover_def_sealed_2048_to_16384",
         2048,
         8,
         |n| (n > 2048, OwnedWord::int(n as i64)),
@@ -368,7 +386,64 @@ fn bench_hover_def_ologn_zero_alloc(h: &CompiledLspHarness) -> BenchRes {
             call_i64_checked(&h.jit, h.fn_bench_hov_def, &mut p.ctx, &[sp, df, seed])
         },
     )?;
-    assert_sublinear(&rep, 2.0)
+    eprintln!(
+        "[r9_lsp_features_scaling] {} ({:?}): work={:.2}x ({}->{}) bytes={:?} ({}->{})",
+        rep.name,
+        rep.metric,
+        rep.work_ratio,
+        rep.work_small,
+        rep.work_large,
+        rep.bytes_ratio,
+        rep.bytes_small,
+        rep.bytes_large,
+    );
+    rep.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 })?;
+    rep.assert_bytes(BytesExpectation::MustAllocate)?;
+    let br = rep
+        .bytes_ratio
+        .ok_or("missing bytes_ratio for sealed hover/def")?;
+    assert!(br <= 1.5, "sealed hover/def bytes {br:.2}x > 1.5x");
+    Ok(())
+}
+
+fn bench_hover_unsealed_neg(h: &CompiledLspHarness) -> BenchRes {
+    let build_raw = |n: i64| -> Result<OwnedPair, Box<dyn Error>> {
+        let mut ctx = RtContext::default();
+        let arg = OwnedWord::int(n);
+        let spans = h
+            .jit
+            .call_func_owned(h.fn_build_spans_raw, &mut ctx, &[&arg])?;
+        Ok(OwnedPair {
+            ctx,
+            a: Some(spans),
+            b: None,
+            c: None,
+        })
+    };
+    let mut small = build_raw(512)?;
+    let mut large = build_raw(4096)?;
+    let rep = check_scaling(
+        "neg_ctrl_unsealed_hover_512_to_4096",
+        512,
+        5,
+        |n| (n > 512, OwnedWord::int(n as i64)),
+        |(is_large, seed)| {
+            let p = if *is_large { &mut large } else { &mut small };
+            let Some(sp) = p.a.as_ref() else {
+                return black_box(0i64);
+            };
+            call_i64_checked(&h.jit, h.fn_bench_hov_unsealed, &mut p.ctx, &[sp, seed])
+        },
+    )?;
+    assert!(
+        matches!(
+            rep.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 }),
+            Err(BenchError::SublinearLimitExceeded { .. })
+        ),
+        "unsealed hover must exceed 2.0x, got {:.2}x",
+        rep.work_ratio
+    );
+    Ok(())
 }
 
 fn verify_negative_controls() -> BenchRes {
@@ -414,6 +489,7 @@ fn r9_lsp_features_all_scaling_and_negative_controls() -> BenchRes {
     bench_tokens_and_dups_linear(&h)?;
     bench_watch_probes_linear(&h)?;
     bench_by_hash_o1_zero_alloc(&h)?;
-    bench_hover_def_ologn_zero_alloc(&h)?;
+    bench_hover_def_sealed(&h)?;
+    bench_hover_unsealed_neg(&h)?;
     verify_negative_controls()
 }

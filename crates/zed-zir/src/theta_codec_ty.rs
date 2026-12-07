@@ -3,6 +3,7 @@
 
 use zed_intern::{Interner, SymId};
 
+use crate::codec_bin_dec_reader::MAX_TYPE_DEPTH;
 use crate::facts::ZirType;
 use crate::theta_validate::ThetaError;
 
@@ -115,40 +116,51 @@ pub(crate) fn decode_zir_type(
 ) -> Result<ZirType, ThetaError> {
     let mut work = vec![TyBuild::ReadOne];
     let mut vals: Vec<ZirType> = Vec::new();
+    let mut open_depth: usize = 0;
     while let Some(step) = work.pop() {
         match step {
-            TyBuild::ReadOne => decode_ty_tag(r, interner, &mut work, &mut vals)?,
+            TyBuild::ReadOne => {
+                decode_ty_tag(r, interner, &mut work, &mut vals, &mut open_depth)?;
+            }
             TyBuild::FinishTuple(n) => {
+                open_depth = open_depth.saturating_sub(1);
                 let items = drain_tys(&mut vals, n);
                 vals.push(ZirType::Tuple(items));
             }
             TyBuild::FinishRecord(names) => {
+                open_depth = open_depth.saturating_sub(1);
                 let tys = drain_tys(&mut vals, names.len());
                 vals.push(ZirType::Record(names.into_iter().zip(tys).collect()));
             }
             TyBuild::FinishArray => {
+                open_depth = open_depth.saturating_sub(1);
                 let t = pop_ty(&mut vals)?;
                 vals.push(ZirType::Array(Box::new(t)));
             }
             TyBuild::FinishMap => {
+                open_depth = open_depth.saturating_sub(1);
                 let v = pop_ty(&mut vals)?;
                 let k = pop_ty(&mut vals)?;
                 vals.push(ZirType::Map(Box::new(k), Box::new(v)));
             }
             TyBuild::FinishSet => {
+                open_depth = open_depth.saturating_sub(1);
                 let t = pop_ty(&mut vals)?;
                 vals.push(ZirType::Set(Box::new(t)));
             }
             TyBuild::FinishRange => {
+                open_depth = open_depth.saturating_sub(1);
                 let t = pop_ty(&mut vals)?;
                 vals.push(ZirType::Range(Box::new(t)));
             }
             TyBuild::FinishFunction { p, r: rc } => {
+                open_depth = open_depth.saturating_sub(1);
                 let results = drain_tys(&mut vals, rc);
                 let params = drain_tys(&mut vals, p);
                 vals.push(ZirType::Function { params, results });
             }
             TyBuild::FinishUnion(n) => {
+                open_depth = open_depth.saturating_sub(1);
                 let items = drain_tys(&mut vals, n);
                 vals.push(ZirType::Union(items));
             }
@@ -162,6 +174,7 @@ fn decode_ty_tag(
     interner: &mut Interner,
     work: &mut Vec<TyBuild>,
     vals: &mut Vec<ZirType>,
+    open_depth: &mut usize,
 ) -> Result<(), ThetaError> {
     let tag = r.read_u8()?;
     if let Some(prim) = decode_primitive_ty(tag) {
@@ -182,25 +195,30 @@ fn decode_ty_tag(
             vals.push(ZirType::Atom(opt));
         }
         10 => vals.push(ZirType::State(interner.intern(r.read_str()?))),
-        11 => schedule_ty_list(work, TyBuild::FinishTuple(0), r.read_count()?),
+        11 => schedule_ty_list(work, open_depth, TyBuild::FinishTuple(0), r.read_count()?)?,
         12 => {
             let n = r.read_count()?;
             let mut names = Vec::with_capacity(n);
             for _ in 0..n {
                 names.push(interner.intern(r.read_str()?));
             }
-            schedule_ty_list(work, TyBuild::FinishRecord(names), n);
+            schedule_ty_list(work, open_depth, TyBuild::FinishRecord(names), n)?;
         }
-        13 => schedule_ty_list(work, TyBuild::FinishArray, 1),
-        14 => schedule_ty_list(work, TyBuild::FinishMap, 2),
-        15 => schedule_ty_list(work, TyBuild::FinishSet, 1),
-        16 => schedule_ty_list(work, TyBuild::FinishRange, 1),
+        13 => schedule_ty_list(work, open_depth, TyBuild::FinishArray, 1)?,
+        14 => schedule_ty_list(work, open_depth, TyBuild::FinishMap, 2)?,
+        15 => schedule_ty_list(work, open_depth, TyBuild::FinishSet, 1)?,
+        16 => schedule_ty_list(work, open_depth, TyBuild::FinishRange, 1)?,
         17 => {
             let p = r.read_count()?;
             let rc = r.read_count()?;
-            schedule_ty_list(work, TyBuild::FinishFunction { p, r: rc }, p + rc);
+            schedule_ty_list(
+                work,
+                open_depth,
+                TyBuild::FinishFunction { p, r: rc },
+                p + rc,
+            )?;
         }
-        18 => schedule_ty_list(work, TyBuild::FinishUnion(0), r.read_count()?),
+        18 => schedule_ty_list(work, open_depth, TyBuild::FinishUnion(0), r.read_count()?)?,
         _ => {
             return Err(ThetaError::Codec {
                 reason: "invalid ZirType tag",
@@ -225,7 +243,19 @@ fn decode_primitive_ty(tag: u8) -> Option<ZirType> {
     }
 }
 
-fn schedule_ty_list(work: &mut Vec<TyBuild>, finish: TyBuild, count: usize) {
+fn schedule_ty_list(
+    work: &mut Vec<TyBuild>,
+    open_depth: &mut usize,
+    finish: TyBuild,
+    count: usize,
+) -> Result<(), ThetaError> {
+    let next_depth = open_depth.saturating_add(1);
+    if next_depth > MAX_TYPE_DEPTH {
+        return Err(ThetaError::Codec {
+            reason: "ZirType nesting exceeds max depth",
+        });
+    }
+    *open_depth = next_depth;
     let adjusted = match finish {
         TyBuild::FinishTuple(_) => TyBuild::FinishTuple(count),
         TyBuild::FinishUnion(_) => TyBuild::FinishUnion(count),
@@ -235,6 +265,7 @@ fn schedule_ty_list(work: &mut Vec<TyBuild>, finish: TyBuild, count: usize) {
     for _ in 0..count {
         work.push(TyBuild::ReadOne);
     }
+    Ok(())
 }
 
 fn drain_tys(vals: &mut Vec<ZirType>, n: usize) -> Vec<ZirType> {

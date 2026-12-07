@@ -6,11 +6,17 @@
 //! live-in/live-out demand summaries, direct outer-region captures, and exact
 //! [`LastUseSite`] positions for every [`ValueId`] in a [`ZirModule`].
 
+mod tree;
+
+use std::collections::BTreeMap;
+
 use zed_ds::{BitSet, DenseMap, DiGraphBuilder, Id, NodeId as DsNodeId, topo_sort};
 
 use crate::error::ZirError;
 use crate::ir::{NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule};
 use crate::validate::for_each_child_region;
+
+use self::tree::RegionTreeIndex;
 
 /// Final reference point of a [`ValueId`] within its defining region.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -53,6 +59,8 @@ pub struct ModuleLiveness {
     pub region_postorder: Vec<RegionId>,
     /// Enclosing structural node owning each child region (`None` for root/function regions).
     pub region_owner: DenseMap<RegionId, Option<NodeId>>,
+    /// Binary-lifting hierarchy and Euler-tour capture index (`O(E log D)`).
+    pub(crate) tree: RegionTreeIndex,
 }
 
 impl ModuleLiveness {
@@ -60,6 +68,46 @@ impl ModuleLiveness {
     #[must_use]
     pub fn region(&self, region: RegionId) -> Option<&RegionLiveness> {
         self.regions.get(region)
+    }
+
+    /// Returns sorted, deduplicated values defined in `parent(rid)` used inside `rid`'s subtree.
+    #[must_use]
+    pub(crate) fn top_captures(&self, rid: RegionId) -> &[ValueId] {
+        self.tree.top_captures(rid)
+    }
+
+    /// Returns `true` iff `vid` is referenced anywhere inside `rid`'s subtree (`O(log deg)`).
+    #[must_use]
+    pub(crate) fn region_subtree_uses(&self, rid: RegionId, vid: ValueId) -> bool {
+        self.tree.region_subtree_uses(rid, vid)
+    }
+
+    /// Returns the direct parent of `rid` in the region tree (`None` for roots).
+    #[must_use]
+    pub(crate) fn region_parent(&self, rid: RegionId) -> Option<RegionId> {
+        self.tree.parent_of(rid)
+    }
+
+    /// Returns the nesting depth of `rid` (`0` for root/function regions).
+    #[must_use]
+    pub(crate) fn region_depth(&self, rid: RegionId) -> u32 {
+        self.tree.depth_of(rid)
+    }
+
+    /// Returns the Euler-tour entry/exit interval `[tin, tout)` of `rid`.
+    #[must_use]
+    pub(crate) fn region_tin_tout(&self, rid: RegionId) -> (u32, u32) {
+        (self.tree.tin_of(rid), self.tree.tout_of(rid))
+    }
+
+    /// Maps direct children of `rid` to tracked moved/restituted outer values used in each child.
+    #[must_use]
+    pub(crate) fn collect_child_uses_for_tracked(
+        &self,
+        rid: RegionId,
+        tracked: &[ValueId],
+    ) -> BTreeMap<RegionId, Vec<ValueId>> {
+        self.tree.collect_child_uses_for_tracked(rid, tracked)
     }
 
     /// Returns the [`LastUseSite`] of `value` within its defining region.
@@ -83,10 +131,11 @@ impl ModuleLiveness {
     }
 }
 
-/// Runs iterative `O(V + E)` backward liveness and last-use analysis across a
+/// Runs iterative `O((V + E) log D)` backward liveness and last-use analysis across a
 /// validated [`ZirModule`].
 pub fn analyze_liveness(module: &ZirModule) -> Result<ModuleLiveness, ZirError> {
-    let (region_postorder, region_owner) = compute_region_postorder(module)?;
+    let (region_postorder, region_owner, child_links, roots) = compute_region_postorder(module)?;
+    let tree = RegionTreeIndex::build(module, &region_owner, &child_links, &roots);
     let mut regions: DenseMap<RegionId, RegionLiveness> =
         DenseMap::with_capacity(module.regions.len());
     let mut last_use: DenseMap<ValueId, LastUseSite> = DenseMap::with_capacity(module.values.len());
@@ -100,13 +149,12 @@ pub fn analyze_liveness(module: &ZirModule) -> Result<ModuleLiveness, ZirError> 
     let mut child_buf: Vec<RegionId> = Vec::new();
 
     for &rid in &region_postorder {
-        let node_order =
-            compute_region_order(module, rid, &regions, &mut local_pos, &mut child_buf)?;
+        let node_order = compute_region_order(module, rid, &tree, &mut local_pos, &mut child_buf)?;
         let summary = analyze_single_region(
             module,
             rid,
             node_order,
-            &regions,
+            &tree,
             &mut last_use,
             &mut seen,
             &mut touched,
@@ -120,6 +168,7 @@ pub fn analyze_liveness(module: &ZirModule) -> Result<ModuleLiveness, ZirError> 
         last_use,
         region_postorder,
         region_owner,
+        tree,
     })
 }
 
@@ -135,7 +184,12 @@ pub(crate) fn collect_child_regions(
     })
 }
 
-type RegionPostorder = (Vec<RegionId>, DenseMap<RegionId, Option<NodeId>>);
+type RegionPostorder = (
+    Vec<RegionId>,
+    DenseMap<RegionId, Option<NodeId>>,
+    Vec<Vec<RegionId>>,
+    Vec<RegionId>,
+);
 
 fn compute_region_postorder(module: &ZirModule) -> Result<RegionPostorder, ZirError> {
     let r_count = module.regions.len();
@@ -180,7 +234,7 @@ fn compute_region_postorder(module: &ZirModule) -> Result<RegionPostorder, ZirEr
     let mut postorder = Vec::with_capacity(r_count);
     let mut visited = BitSet::with_capacity(r_count);
     let mut stack: Vec<(RegionId, bool)> = Vec::new();
-    for root in roots {
+    for &root in &roots {
         if !visited.insert(root.index()) {
             continue;
         }
@@ -198,13 +252,13 @@ fn compute_region_postorder(module: &ZirModule) -> Result<RegionPostorder, ZirEr
             }
         }
     }
-    Ok((postorder, region_owner))
+    Ok((postorder, region_owner, child_links, roots))
 }
 
 fn compute_region_order(
     module: &ZirModule,
     rid: RegionId,
-    regions: &DenseMap<RegionId, RegionLiveness>,
+    tree: &RegionTreeIndex,
     local_pos: &mut [u32],
     child_buf: &mut Vec<RegionId>,
 ) -> Result<Vec<NodeId>, ZirError> {
@@ -219,7 +273,7 @@ fn compute_region_order(
 
     let mut already_ordered = true;
     for (u_pos, &nid) in region.nodes.iter().enumerate() {
-        for_each_local_producer(module, rid, nid, regions, child_buf, |def_nid| {
+        for_each_local_producer_tree(module, rid, nid, tree, child_buf, |def_nid| {
             if (local_pos[def_nid.index()] as usize) >= u_pos {
                 already_ordered = false;
             }
@@ -235,7 +289,7 @@ fn compute_region_order(
         let mut gb = DiGraphBuilder::with_nodes(n);
         for (u_pos, &nid) in region.nodes.iter().enumerate() {
             let u_ds = DsNodeId(u32::try_from(u_pos).unwrap_or(u32::MAX));
-            for_each_local_producer(module, rid, nid, regions, child_buf, |def_nid| {
+            for_each_local_producer_tree(module, rid, nid, tree, child_buf, |def_nid| {
                 gb.add_edge(DsNodeId(local_pos[def_nid.index()]), u_ds);
             })?;
         }
@@ -255,13 +309,11 @@ fn compute_region_order(
     Ok(order)
 }
 
-/// Visits every local producer node `def_nid` in `rid` referenced by `nid`
-/// directly via `node_inputs` or indirectly via child-region `outer_live_in`.
-pub(crate) fn for_each_local_producer(
+fn for_each_local_producer_tree(
     module: &ZirModule,
     rid: RegionId,
     nid: NodeId,
-    regions: &DenseMap<RegionId, RegionLiveness>,
+    tree: &RegionTreeIndex,
     child_buf: &mut Vec<RegionId>,
     mut f: impl FnMut(NodeId),
 ) -> Result<(), ZirError> {
@@ -280,14 +332,25 @@ pub(crate) fn for_each_local_producer(
         child_buf.clear();
         collect_child_regions(module, node.kind, child_buf)?;
         for &child in child_buf.iter() {
-            if let Some(child_live) = regions.get(child) {
-                for &ov in &child_live.outer_live_in {
-                    emit_if_local(ov);
-                }
+            for &ov in tree.top_captures(child) {
+                emit_if_local(ov);
             }
         }
     }
     Ok(())
+}
+
+/// Visits every local producer node `def_nid` in `rid` referenced by `nid`
+/// directly via `node_inputs` or indirectly via child-region `top_captures`.
+pub(crate) fn for_each_local_producer(
+    module: &ZirModule,
+    rid: RegionId,
+    nid: NodeId,
+    liveness: &ModuleLiveness,
+    child_buf: &mut Vec<RegionId>,
+    f: impl FnMut(NodeId),
+) -> Result<(), ZirError> {
+    for_each_local_producer_tree(module, rid, nid, &liveness.tree, child_buf, f)
 }
 
 #[expect(
@@ -298,7 +361,7 @@ fn analyze_single_region(
     module: &ZirModule,
     rid: RegionId,
     node_order: Vec<NodeId>,
-    regions: &DenseMap<RegionId, RegionLiveness>,
+    tree: &RegionTreeIndex,
     last_use: &mut DenseMap<ValueId, LastUseSite>,
     seen: &mut BitSet,
     touched: &mut Vec<ValueId>,
@@ -309,7 +372,6 @@ fn analyze_single_region(
         count: module.regions.len(),
     })?;
     let mut live_out: Vec<ValueId> = Vec::with_capacity(region.results.len());
-    let mut outer_live_in: Vec<ValueId> = Vec::new();
 
     for &res in &region.results {
         if record_use(
@@ -320,7 +382,6 @@ fn analyze_single_region(
             last_use,
             seen,
             touched,
-            &mut outer_live_in,
         )? {
             live_out.push(res);
         }
@@ -334,11 +395,10 @@ fn analyze_single_region(
             region,
             nid,
             LastUseSite::Node { node: nid, pos },
-            regions,
+            tree,
             last_use,
             seen,
             touched,
-            &mut outer_live_in,
             child_buf,
         )?;
     }
@@ -349,8 +409,6 @@ fn analyze_single_region(
             live_in_params.insert(idx);
         }
     }
-    outer_live_in.sort_unstable();
-    outer_live_in.dedup();
     for v in touched.drain(..) {
         seen.remove(v.index());
     }
@@ -358,14 +416,14 @@ fn analyze_single_region(
     Ok(RegionLiveness {
         node_order,
         live_in_params,
-        outer_live_in,
+        outer_live_in: tree.outer_live_in(rid).to_vec(),
         live_out,
     })
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "node reverse-use recorder shares module, region, child summaries, and reusable scratch"
+    reason = "node reverse-use recorder shares module, region, tree index, and reusable scratch"
 )]
 fn record_node_uses(
     module: &ZirModule,
@@ -373,11 +431,10 @@ fn record_node_uses(
     region: &crate::ir::Region,
     nid: NodeId,
     site: LastUseSite,
-    regions: &DenseMap<RegionId, RegionLiveness>,
+    tree: &RegionTreeIndex,
     last_use: &mut DenseMap<ValueId, LastUseSite>,
     seen: &mut BitSet,
     touched: &mut Vec<ValueId>,
-    outer_live_in: &mut Vec<ValueId>,
     child_buf: &mut Vec<RegionId>,
 ) -> Result<(), ZirError> {
     let node = module.nodes.get(nid).ok_or(ZirError::NodeOutOfBounds {
@@ -385,56 +442,23 @@ fn record_node_uses(
         count: module.nodes.len(),
     })?;
     for &inp in module.node_inputs(nid).unwrap_or(&[]) {
-        let _ = record_use(
-            module,
-            rid,
-            inp,
-            site,
-            last_use,
-            seen,
-            touched,
-            outer_live_in,
-        )?;
+        let _ = record_use(module, rid, inp, site, last_use, seen, touched)?;
     }
     if let NodeKind::LoadParam { index } = node.kind
         && let Some(&param_vid) = region.params.get(index as usize)
     {
-        let _ = record_use(
-            module,
-            rid,
-            param_vid,
-            site,
-            last_use,
-            seen,
-            touched,
-            outer_live_in,
-        )?;
+        let _ = record_use(module, rid, param_vid, site, last_use, seen, touched)?;
     }
     child_buf.clear();
     collect_child_regions(module, node.kind, child_buf)?;
     for &child in child_buf.iter() {
-        if let Some(child_live) = regions.get(child) {
-            for &ov in &child_live.outer_live_in {
-                let _ = record_use(
-                    module,
-                    rid,
-                    ov,
-                    site,
-                    last_use,
-                    seen,
-                    touched,
-                    outer_live_in,
-                )?;
-            }
+        for &ov in tree.top_captures(child) {
+            let _ = record_use(module, rid, ov, site, last_use, seen, touched)?;
         }
     }
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "marks first reverse-order encounter of a value using shared scratch sets"
-)]
 fn record_use(
     module: &ZirModule,
     rid: RegionId,
@@ -443,7 +467,6 @@ fn record_use(
     last_use: &mut DenseMap<ValueId, LastUseSite>,
     seen: &mut BitSet,
     touched: &mut Vec<ValueId>,
-    outer_live_in: &mut Vec<ValueId>,
 ) -> Result<bool, ZirError> {
     let def = module.values.get(vid).ok_or(ZirError::ValueOutOfBounds {
         value: vid,
@@ -455,8 +478,6 @@ fn record_use(
     touched.push(vid);
     if def.region == rid {
         last_use.insert(vid, site);
-    } else {
-        outer_live_in.push(vid);
     }
     Ok(true)
 }

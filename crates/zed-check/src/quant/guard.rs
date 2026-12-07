@@ -26,6 +26,10 @@ pub enum QuantArithOp {
     Mul,
     /// `/`
     Div,
+    /// `//`
+    IntDiv,
+    /// `%`
+    Mod,
     /// `^`
     Pow,
     /// Unary `-`
@@ -41,6 +45,8 @@ impl QuantArithOp {
             Self::Sub => "-",
             Self::Mul => "*",
             Self::Div => "/",
+            Self::IntDiv => "//",
+            Self::Mod => "%",
             Self::Pow => "^",
             Self::Neg => "-",
         }
@@ -158,7 +164,11 @@ pub fn check_stochastic_rounding_seed(has_seed: bool, span: Span) -> Result<(), 
     if has_seed {
         return Ok(());
     }
-    Err(Box::new(
+    Err(diag_stochastic_seed_required(span))
+}
+
+pub(super) fn diag_stochastic_seed_required(span: Span) -> Box<DiagDoc> {
+    Box::new(
         DiagDoc::error(
             E_QUANT_STOCHASTIC_SEED_REQUIRED,
             span,
@@ -173,7 +183,7 @@ pub fn check_stochastic_rounding_seed(has_seed: bool, span: Span) -> Result<(), 
             )
             .with_safety(RepairSafety::ApiChanging),
         ),
-    ))
+    )
 }
 
 /// Converts a `zed-types` [`QuantTypeError`] into a structured [`DiagDoc`] with repairs.
@@ -213,6 +223,28 @@ pub fn quant_type_error_to_diag(err: &QuantTypeError, span: Span) -> DiagDoc {
             )
         }
     }
+}
+
+/// Rejects direct builtin scalar function/method calls (e.g., `abs(a)`, `min(a, b)`)
+/// on a `storageOnly` quantized carrier (`design/04-05 §6.2`).
+pub(super) fn diag_quant_storage_only_call(callee: &str, spec: QuantSpec, span: Span) -> DiagDoc {
+    DiagDoc::error(
+        E_QUANT_STORAGE_ONLY,
+        span,
+        format!(
+            "direct scalar call `{callee}` is rejected on `storageOnly` quantized carrier `{}` (`design/04-05 §6.2`)",
+            spec.elem
+        ),
+    )
+    .with_note("sub-byte and scale-only carriers (`#i1`, `#t1_58`, `#i2`, `#i4`, `#fp4_e2m1`, `#fp6_*`, `#e8m0`) forbid scalar arithmetic; dequantize with `f32(x)` or use fused `matmul`/`dot`")
+    .with_repair(
+        RepairOption::single(
+            span,
+            format!("{callee}(f32(x))"),
+            "dequantize explicitly with `f32(...)` before scalar operations",
+        )
+        .with_safety(RepairSafety::PrecisionOrOrderRelaxing),
+    )
 }
 
 fn diag_storage_only(op: QuantArithOp, elem: QuantElem, span: Span) -> DiagDoc {

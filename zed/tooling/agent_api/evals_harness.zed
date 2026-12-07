@@ -123,11 +123,11 @@ evals_score_corpus(outcomes: [EvalTaskOutcome], max_repair_rounds: int) -> EvalS
         if lp.err != evals_ok() {
             EvalScorecard(ok: false, err: lp.err, total_tasks: outcomes.len, parse_pass: 0, check_pass: 0, oracle_pass: 0, repair_converged: 0, pass_at_1_bps: 0, repair_conv_bps: 0, digest: 0)
         } else {
-            local tot = outcomes.len;
+            local tot = evals_corpus_size();
             local p1_bps = ((lp.p1_ok * 10000) div tot) else #divByZero -> 0;
             local rc_bps = ((lp.r_ok * 10000) div tot) else #divByZero -> 0;
             EvalScorecard(
-                ok: true, err: evals_ok(), total_tasks: tot,
+                ok: true, err: evals_ok(), total_tasks: outcomes.len,
                 parse_pass: lp.p_ok, check_pass: lp.c_ok, oracle_pass: lp.o_ok,
                 repair_converged: lp.r_ok, pass_at_1_bps: p1_bps, repair_conv_bps: rc_bps,
                 digest: evals_mix(lp.dig, p1_bps * 10000 + rc_bps),

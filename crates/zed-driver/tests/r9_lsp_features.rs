@@ -450,7 +450,7 @@ main() -> (bool, bool, bool, bool, int, int, int, int) = {{
     local defs = def_build_synthetic_index(4);
     local sess = lsp_run_feature_session(
         spans, defs, [0, 1], [0, 4], [4, 5], [6, 4], [1, 4],
-        {watch_src}, [hx], [41], decls, q_pure_int, ids, ahs, ah_f,
+        {watch_src}, [wp_ident_key(Bytes(120), 0, 1)], [41], decls, q_pure_int, ids, ahs, ah_f,
     );
     local sess_ok = sess.ok && sess.sem_tokens_valid && sess.watch_eval_val == 42 && sess.promote_ok
         && sess.type_hits == 1 && sess.hash_hits == 3 && sess.dup_groups == 1;

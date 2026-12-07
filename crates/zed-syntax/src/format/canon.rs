@@ -7,19 +7,17 @@
 
 #![forbid(unsafe_code)]
 
-use std::fmt;
-
 use zed_intern::{Interner, SymId};
 use zed_span::FileId;
 
 use crate::ast::{AstArena, DeclId, ExprId, PatId, StmtId, TypeId};
-use crate::ast_eq::{AstMismatch, check_modules_structurally_equal};
-use crate::error::SyntaxError;
+use crate::ast_eq::check_modules_structurally_equal;
 use crate::lexer::lex_recovering;
 use crate::parser::parse_module;
 
+pub use super::canon_error::CanonicalFormatError;
 use super::doc::{CANON_INDENT_WIDTH, CANON_LINE_WIDTH, DocArena, DocId};
-use super::trivia::SourceTrivia;
+use super::trivia::{SourceTrivia, comment_anchors, comment_anchors_from_trivia};
 
 /// Verified output of [`format_source_canonical`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,53 +27,6 @@ pub struct CanonicalFormatOutput {
     /// `true` iff `formatted != original_source`.
     pub changed: bool,
 }
-
-/// Fail-closed error returned by [`format_source_canonical`] and
-/// [`verify_formatted_ast_equality`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CanonicalFormatError {
-    /// The input source contained lexical or syntactic errors and was not modified.
-    ParseFailed(Vec<SyntaxError>),
-    /// Re-parsing the formatted output unexpectedly produced syntax errors.
-    ReparseFailed {
-        /// Candidate formatted text that failed re-parse verification.
-        formatted: String,
-        /// Diagnostics produced when re-parsing `formatted`.
-        errors: Vec<SyntaxError>,
-    },
-    /// Re-parsed AST differed structurally from the original parsed AST.
-    AstMismatch {
-        /// Candidate formatted text that failed structural AST equality.
-        formatted: String,
-        /// Exact structural mismatch location and detail.
-        mismatch: AstMismatch,
-    },
-}
-
-impl fmt::Display for CanonicalFormatError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ParseFailed(errs) => {
-                write!(f, "source has {} syntax error(s)", errs.len())
-            }
-            Self::ReparseFailed { errors, .. } => {
-                write!(
-                    f,
-                    "internal formatter check failed: formatted output has {} syntax error(s)",
-                    errors.len()
-                )
-            }
-            Self::AstMismatch { mismatch, .. } => {
-                write!(
-                    f,
-                    "internal formatter AST equality check failed: {mismatch}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for CanonicalFormatError {}
 
 /// Formats a Zed source string with the non-configurable 100-column canonical
 /// formatter, preserving all comment trivia, and proves fail-closed structural
@@ -118,6 +69,13 @@ pub fn format_source_canonical(
             formatted,
             mismatch,
         });
+    }
+
+    let relexed = lex_recovering(file, &formatted, &mut new_interner);
+    let orig_anchors = comment_anchors_from_trivia(&trivia, &lexed.tokens);
+    let new_anchors = comment_anchors(&formatted, &relexed.tokens);
+    if let Some(index) = first_anchor_mismatch(&orig_anchors, &new_anchors) {
+        return Err(CanonicalFormatError::CommentRelocated { formatted, index });
     }
 
     let changed = formatted != source;
@@ -163,7 +121,31 @@ pub fn verify_formatted_ast_equality(
     .map_err(|mismatch| CanonicalFormatError::AstMismatch {
         formatted: formatted.to_owned(),
         mismatch,
-    })
+    })?;
+    let orig_lexed = lex_recovering(file, original, &mut orig_interner);
+    let new_lexed = lex_recovering(file, formatted, &mut new_interner);
+    let orig_anchors = comment_anchors(original, &orig_lexed.tokens);
+    let new_anchors = comment_anchors(formatted, &new_lexed.tokens);
+    if let Some(index) = first_anchor_mismatch(&orig_anchors, &new_anchors) {
+        return Err(CanonicalFormatError::CommentRelocated {
+            formatted: formatted.to_owned(),
+            index,
+        });
+    }
+    Ok(())
+}
+
+fn first_anchor_mismatch(lhs: &[(u32, String)], rhs: &[(u32, String)]) -> Option<usize> {
+    for (idx, (a, b)) in lhs.iter().zip(rhs.iter()).enumerate() {
+        if a != b {
+            return Some(idx);
+        }
+    }
+    if lhs.len() != rhs.len() {
+        Some(lhs.len().min(rhs.len()))
+    } else {
+        None
+    }
 }
 
 fn build_and_render(
@@ -322,9 +304,31 @@ impl<'a> CanonFmt<'a> {
                 min_prec,
                 in_head,
                 force_multiline_block,
-            } => self.expand_expr(id, min_prec, in_head, force_multiline_block),
+            } => {
+                if let Some(sp) = self.arena.expr_span(id) {
+                    self.drain_before_expr(sp.start.0);
+                }
+                self.expand_expr(id, min_prec, in_head, force_multiline_block);
+            }
             BuildTask::Type { id, min_prec } => self.expand_ty(id, min_prec),
             BuildTask::Pat(id) => self.expand_pat(id),
+        }
+    }
+
+    fn drain_before_expr(&mut self, expr_start: u32) {
+        while let Some(c) = self.trivia.comments.get(self.comment_cursor) {
+            if c.start >= expr_start {
+                break;
+            }
+            self.comment_cursor += 1;
+            let txt = self.docs.text(&c.text);
+            self.emit_doc(txt);
+            if !c.is_line && !c.text.contains('\n') {
+                let sp = self.docs.static_text(" ");
+                self.emit_doc(sp);
+            } else {
+                self.emit_doc(self.docs.hard_line());
+            }
         }
     }
 

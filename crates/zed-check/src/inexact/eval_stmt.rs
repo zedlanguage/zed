@@ -6,12 +6,13 @@
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, DisplayExpr, ExprId, FieldUpdate, ForGen, IndexKey, InitTarget, RecordField, Stmt,
-    StmtId, StringPart,
+    Annot, BindTarget, Decl, DeclId, DisplayExpr, ExprId, FieldUpdate, ForGen, IndexKey,
+    InitTarget, RecordField, Stmt, StmtId, StringPart, TypeId as AstTypeId,
 };
 
 use crate::infer_step::PunSite;
 
+use super::ast_parse::precision_from_annots;
 use super::eval::{EvalState, FlowStep};
 use super::eval_finish::record_expr_val;
 use super::transfer::{TransferCtx, ValInfo};
@@ -173,23 +174,10 @@ fn sched_stmt(ctx: &TransferCtx<'_>, st: &mut EvalState, sid: StmtId, fallback_s
         Some(Stmt::Bind {
             targets, ty, value, ..
         }) => {
-            if let [BindTarget::Name(sym)] = targets.as_slice() {
-                st.stack.push(FlowStep::BindLocal {
-                    sym: *sym,
-                    ty_id: *ty,
-                    span: s_span,
-                });
-            } else {
-                let syms: Vec<SymId> = targets
-                    .iter()
-                    .filter_map(|t| match t {
-                        BindTarget::Name(s) => Some(*s),
-                        BindTarget::Wild => None,
-                    })
-                    .collect();
-                st.stack.push(FlowStep::BindMulti(syms));
-            }
-            st.stack.push(FlowStep::Eval(*value));
+            sched_bind_stmt(st, targets, *ty, *value, None, s_span);
+        }
+        Some(Stmt::Decl(raw_did)) => {
+            sched_decl_stmt(ctx, st, *raw_did, s_span);
         }
         Some(Stmt::Return(exprs)) => {
             st.stack.push(FlowStep::RecordReturn(exprs.len()));
@@ -221,6 +209,7 @@ fn sched_loop_stmt(st: &mut EvalState, stmt: &Stmt, s_span: Span) {
                 st.stack.push(FlowStep::BindLocal {
                     sym: *name,
                     ty_id: Some(*ty),
+                    def_id: None,
                     span: s_span,
                 });
                 st.stack.push(FlowStep::Eval(*value));
@@ -244,6 +233,7 @@ fn sched_loop_stmt(st: &mut EvalState, stmt: &Stmt, s_span: Span) {
             st.stack.push(FlowStep::BindLocal {
                 sym: *name,
                 ty_id: None,
+                def_id: None,
                 span: s_span,
             });
             st.stack.push(FlowStep::Eval(*value));
@@ -256,6 +246,120 @@ fn sched_loop_stmt(st: &mut EvalState, stmt: &Stmt, s_span: Span) {
         }
         _ => {}
     }
+}
+
+fn sched_bind_stmt(
+    st: &mut EvalState,
+    targets: &[BindTarget],
+    ty_id: Option<AstTypeId>,
+    value: ExprId,
+    def_id: Option<zed_resolve::DefId>,
+    span: Span,
+) {
+    sched_bind_with_annots(st, targets, ty_id, value, def_id, span, None);
+}
+
+fn sched_decl_stmt(ctx: &TransferCtx<'_>, st: &mut EvalState, raw_did: DeclId, fallback: Span) {
+    let mut did = raw_did;
+    let mut annots: Vec<Annot> = Vec::new();
+    while let Some(Decl::Annotated { annots: a, decl }) = ctx.ast.decl(did) {
+        annots.extend(a.iter().cloned());
+        did = *decl;
+    }
+    let span = ctx.ast.decl_span(did).unwrap_or(fallback);
+    let parsed_annots = (!annots.is_empty())
+        .then(|| {
+            let p = precision_from_annots(ctx.ast, ctx.interner, &annots);
+            (p.level.is_some() || !p.invalid_bounds.is_empty()).then_some(p)
+        })
+        .flatten();
+    match ctx.ast.decl(did) {
+        Some(Decl::Bind {
+            targets, ty, value, ..
+        }) => {
+            sched_bind_with_annots(
+                st,
+                targets,
+                *ty,
+                *value,
+                ctx.resolved.decl_def(did),
+                span,
+                parsed_annots,
+            );
+        }
+        Some(Decl::Push { target, value }) => {
+            st.stack.push(FlowStep::Discard);
+            st.stack.push(FlowStep::Eval(*value));
+            for &k in target.keys.iter().rev() {
+                st.stack.push(FlowStep::Discard);
+                st.stack.push(FlowStep::Eval(k));
+            }
+        }
+        Some(Decl::Expr(e)) => {
+            st.stack.push(FlowStep::Discard);
+            if let Some(parsed) = parsed_annots {
+                st.stack.push(FlowStep::ApplyLocalAnnots { span, parsed });
+            }
+            st.stack.push(FlowStep::Eval(*e));
+        }
+        Some(Decl::IndexedDef {
+            name,
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => {
+            st.stack.push(FlowStep::BindLocal {
+                sym: *name,
+                ty_id: None,
+                def_id: ctx.resolved.decl_def(did),
+                span,
+            });
+            if let Some(parsed) = parsed_annots {
+                st.stack.push(FlowStep::ApplyLocalAnnots { span, parsed });
+            }
+            st.stack.push(FlowStep::Eval(*value));
+            push_index_key_evals(st, keys);
+            for b in boundaries.iter().rev() {
+                st.stack.push(FlowStep::Discard);
+                st.stack.push(FlowStep::Eval(b.value));
+                push_index_key_evals(st, &b.keys);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sched_bind_with_annots(
+    st: &mut EvalState,
+    targets: &[BindTarget],
+    ty_id: Option<AstTypeId>,
+    value: ExprId,
+    def_id: Option<zed_resolve::DefId>,
+    span: Span,
+    parsed_annots: Option<super::ast_parse::ParsedPrecisionAnnot>,
+) {
+    if let [BindTarget::Name(sym)] = targets {
+        st.stack.push(FlowStep::BindLocal {
+            sym: *sym,
+            ty_id,
+            def_id,
+            span,
+        });
+    } else {
+        let syms: Vec<SymId> = targets
+            .iter()
+            .filter_map(|t| match t {
+                BindTarget::Name(s) => Some(*s),
+                BindTarget::Wild => None,
+            })
+            .collect();
+        st.stack.push(FlowStep::BindMulti(syms));
+    }
+    if let Some(parsed) = parsed_annots {
+        st.stack.push(FlowStep::ApplyLocalAnnots { span, parsed });
+    }
+    st.stack.push(FlowStep::Eval(value));
 }
 
 fn push_index_key_evals(st: &mut EvalState, keys: &[IndexKey]) {

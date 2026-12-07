@@ -106,6 +106,12 @@ pub struct FiniteFacetSpec<V> {
     pub def: FacetDef,
     /// Concrete value witnesses covering the checked domain `V`.
     pub values: Vec<V>,
+    /// `true` iff `values` enumerates the ENTIRE concrete domain `V` (`design/06 §44`).
+    ///
+    /// When `false` on an `#evidence` facet, law checks still detect counterexamples on
+    /// sampled values, but [`verify_facet_laws`] and [`verify_reduction_laws`] return
+    /// [`ProofGrade::Unproved`] so partial sampling never licenses rewrites.
+    pub domain_complete: bool,
     /// Required iff `def.kind == FacetKind::Evidence`.
     pub holds: Option<HoldsFn<V>>,
     /// Concrete unary operator semantics.
@@ -185,6 +191,9 @@ pub fn verify_facet_laws<V: PartialEq + Display>(
         check_transfer_sound(spec, holds)?;
         check_project_sound(spec, holds)?;
         check_meet_and_shares_sound(spec, holds)?;
+        if !spec.domain_complete {
+            return Ok(ProofGrade::Unproved);
+        }
     }
     Ok(ProofGrade::CheckedExhaustive)
 }
@@ -236,6 +245,9 @@ pub fn verify_reduction_laws<V: PartialEq + Display>(
                     }
                 }
             }
+        }
+        if !(of.domain_complete && from.domain_complete) {
+            return Ok(ProofGrade::Unproved);
         }
     }
     Ok(ProofGrade::CheckedExhaustive)

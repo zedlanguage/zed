@@ -184,40 +184,57 @@ fn tagged_cert_depth_257_roundtrips_binary_and_text() -> TestResult {
 fn tagged_cert_depth_10000_roundtrips_binary_and_text() -> TestResult {
     let mut interner = Interner::new();
     let tag_sym = interner.intern("deepTag");
-    let cert = build_deep_tagged_cert(10_000, tag_sym);
-    assert!(cert.verify_structure());
-    let mut module = build_reindex_module_with_cert(cert, &mut interner)?;
-    validate_module(&module)?;
-    let orig_digest = alpha_hash_module(&module, &interner)?;
 
-    let bin = encode_binary(&module, &interner)?;
-    let mut bin_interner = Interner::new();
-    let mut dec_bin = decode_binary(&bin, &mut bin_interner)?;
+    // 1. Deep certificate within `MAX_TYPE_DEPTH = 2048` roundtrips losslessly in binary & text.
+    let cert_ok = build_deep_tagged_cert(2_000, tag_sym);
+    assert!(cert_ok.verify_structure());
+    let mut mod_ok = build_reindex_module_with_cert(cert_ok, &mut interner)?;
+    validate_module(&mod_ok)?;
+    let orig_digest = alpha_hash_module(&mod_ok, &interner)?;
+
+    let bin_ok = encode_binary(&mod_ok, &interner)?;
+    let mut bin_int = Interner::new();
+    let mut dec_bin = decode_binary(&bin_ok, &mut bin_int)?;
     validate_module(&dec_bin)?;
-    assert_eq!(alpha_hash_module(&dec_bin, &bin_interner)?, orig_digest);
+    assert_eq!(alpha_hash_module(&dec_bin, &bin_int)?, orig_digest);
     assert_certs_equal_iter(
-        module.remaps[0].cert.as_ref().ok_or("orig cert")?,
+        mod_ok.remaps[0].cert.as_ref().ok_or("orig cert")?,
         dec_bin.remaps[0].cert.as_ref().ok_or("bin cert")?,
         &interner,
-        &bin_interner,
-        10_000,
+        &bin_int,
+        2_000,
     );
     drain_module_certs_iter(&mut dec_bin);
 
-    let txt = encode_text(&module, &interner)?;
-    let mut txt_interner = Interner::new();
-    let mut dec_txt = decode_text(&txt, &mut txt_interner)?;
+    let txt_ok = encode_text(&mod_ok, &interner)?;
+    let mut txt_int = Interner::new();
+    let mut dec_txt = decode_text(&txt_ok, &mut txt_int)?;
     validate_module(&dec_txt)?;
-    assert_eq!(alpha_hash_module(&dec_txt, &txt_interner)?, orig_digest);
+    assert_eq!(alpha_hash_module(&dec_txt, &txt_int)?, orig_digest);
     assert_certs_equal_iter(
-        module.remaps[0].cert.as_ref().ok_or("orig cert")?,
+        mod_ok.remaps[0].cert.as_ref().ok_or("orig cert")?,
         dec_txt.remaps[0].cert.as_ref().ok_or("txt cert")?,
         &interner,
-        &txt_interner,
-        10_000,
+        &txt_int,
+        2_000,
     );
     drain_module_certs_iter(&mut dec_txt);
-    drain_module_certs_iter(&mut module);
+    drain_module_certs_iter(&mut mod_ok);
+
+    // 2. Depth 10,000 exceeds `MAX_TYPE_DEPTH = 2048` and is rejected fail-closed (`PB10 P0-1`).
+    let cert_deep = build_deep_tagged_cert(10_000, tag_sym);
+    let mut mod_deep = build_reindex_module_with_cert(cert_deep, &mut interner)?;
+    let bin_deep = encode_binary(&mod_deep, &interner)?;
+    assert!(matches!(
+        decode_binary(&bin_deep, &mut Interner::new()),
+        Err(CodecError::TypeTooDeep { max: 2048, .. })
+    ));
+    let txt_deep = encode_text(&mod_deep, &interner)?;
+    assert!(matches!(
+        decode_text(&txt_deep, &mut Interner::new()),
+        Err(CodecError::TypeTooDeep { max: 2048, .. })
+    ));
+    drain_module_certs_iter(&mut mod_deep);
     Ok(())
 }
 

@@ -90,19 +90,35 @@ pub(crate) fn map_args_to_param_slots(
     let mut mapping = vec![None; arg_labels.len()];
     let mut used = vec![false; param_names.len()];
     if param_names.len() > 16 {
+        // `zed-resolve` guarantees unique formal parameter names per callable; track rare
+        // direct-caller duplicates in an auxiliary vec so the >16 path stays 100% equivalent
+        // to the <=16 linear scan with zero extra allocation on distinct names.
         let mut by_name: FastHashMap<SymId, usize> = FastHashMap::default();
+        let mut dup_slots: Vec<(SymId, usize)> = Vec::new();
         for (idx, p) in param_names.iter().enumerate() {
             if let Some(sym) = p {
-                by_name.entry(*sym).or_insert(idx);
+                if by_name.contains_key(sym) {
+                    dup_slots.push((*sym, idx));
+                } else {
+                    by_name.insert(*sym, idx);
+                }
             }
         }
         for (i, lbl) in arg_labels.iter().enumerate() {
             if let Some(sym) = lbl
-                && let Some(&slot) = by_name.get(sym)
-                && !used[slot]
+                && let Some(&first_slot) = by_name.get(sym)
             {
-                used[slot] = true;
-                mapping[i] = Some(slot);
+                let chosen = if !used[first_slot] {
+                    Some(first_slot)
+                } else {
+                    dup_slots
+                        .iter()
+                        .find_map(|&(s, j)| (s == *sym && !used[j]).then_some(j))
+                };
+                if let Some(slot) = chosen {
+                    used[slot] = true;
+                    mapping[i] = Some(slot);
+                }
             }
         }
     } else {
@@ -366,4 +382,111 @@ fn check_pow2_mul_exact(
                 expr_finite_rat_bounds(ctx.ast, ctx.typed, rhs_id, ctx.interner)
                     .is_some_and(|(bl, bh)| is_pow2_scale_proved_exact(&bl, &bh, k, false, kind))
             })
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_hash::{FastHashMap, FastHashSet};
+    use zed_intern::Interner;
+    use zed_resolve::{DefId, resolve_unit};
+    use zed_span::{FileId, Span};
+    use zed_syntax::{
+        ast::{BinOp, Expr},
+        parse_module,
+    };
+    use zed_types::FloatKind;
+
+    use crate::{CheckConfig, check_unit_with_config, standard_prelude_with_collections};
+
+    use super::{
+        TransferCtx, is_float_binop_proved_exact, map_args_to_param_slots, resolve_call_def,
+    };
+
+    #[test]
+    fn wide_param_mapping_handles_duplicate_labels_and_positionals() {
+        let mut interner = Interner::new();
+        let dup = interner.intern("dup");
+        let p0 = interner.intern("p0");
+        let mut params: Vec<Option<_>> = (0..18)
+            .map(|i| Some(interner.intern(&format!("p{i}"))))
+            .collect();
+        params[2] = Some(dup);
+        params[5] = None;
+        params[15] = Some(dup);
+        let labels = vec![Some(p0), Some(dup), Some(dup), Some(dup), None];
+        let mapped = map_args_to_param_slots(&params, &labels);
+        assert_eq!(mapped, vec![Some(0), Some(2), Some(15), None, Some(1)]);
+        // Excess positional arguments past parameter count map to None.
+        let excess = map_args_to_param_slots(&[Some(p0)], &[None, None]);
+        assert_eq!(excess, vec![Some(0), None]);
+    }
+
+    #[test]
+    fn exact_int_float_ops_and_unique_name_call_fallback() {
+        let mut interner = Interner::new();
+        let mut parsed = parse_module(FileId(0), "", &mut interner);
+        let prelude = standard_prelude_with_collections(&mut interner);
+        let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+        let typed = check_unit_with_config(
+            &parsed.arena,
+            &parsed.top_decls,
+            &resolved,
+            &mut interner,
+            None,
+            CheckConfig::default(),
+        );
+        let s = Span::synthetic();
+        let s10 = interner.intern("10");
+        let s20 = interner.intern("20");
+        let s4096 = interner.intern("4096");
+        let suniq = interner.intern("uniq");
+        let e10 = parsed.arena.alloc_expr(Expr::Int(s10), s);
+        let e20 = parsed.arena.alloc_expr(Expr::Int(s20), s);
+        let e4096 = parsed.arena.alloc_expr(Expr::Int(s4096), s);
+        let e_uniq = parsed.arena.alloc_expr(Expr::Name(suniq), s);
+
+        let quant_aliases = FastHashSet::default();
+        let mut fn_by_name = FastHashMap::default();
+        fn_by_name.insert(suniq, vec![DefId(99)]);
+        let def_by_name = FastHashMap::default();
+        let ctx = TransferCtx {
+            ast: &parsed.arena,
+            resolved: &resolved,
+            typed: &typed,
+            interner: &interner,
+            quant_aliases: &quant_aliases,
+            fn_by_name: &fn_by_name,
+            def_by_name: &def_by_name,
+            emit_diags: true,
+        };
+        assert!(is_float_binop_proved_exact(
+            &ctx,
+            BinOp::Add,
+            e10,
+            e20,
+            FloatKind::F64
+        ));
+        assert!(is_float_binop_proved_exact(
+            &ctx,
+            BinOp::Sub,
+            e20,
+            e10,
+            FloatKind::F64
+        ));
+        assert!(is_float_binop_proved_exact(
+            &ctx,
+            BinOp::Mul,
+            e10,
+            e20,
+            FloatKind::F64
+        ));
+        assert!(!is_float_binop_proved_exact(
+            &ctx,
+            BinOp::Mul,
+            e4096,
+            e4096,
+            FloatKind::F16
+        ));
+        assert_eq!(resolve_call_def(&ctx, e_uniq, e_uniq), Some(DefId(99)));
+    }
 }

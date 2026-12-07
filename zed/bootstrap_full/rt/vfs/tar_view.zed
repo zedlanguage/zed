@@ -26,6 +26,13 @@ local vft_eq_lit(s: VfsSlice, rel: int, len: int, lit: Vec(int)) -> bool =
         loop i { while i < len; initial ok = true; ok' = ok && vft_get(s.data, s.offset + rel + i, -1) == vft_get(lit, i, -2); }.ok
     };
 
+local vft_find_byte(s: VfsSlice, start: int, end: int, target: int) -> int =
+    loop {
+        initial k = start;
+        while k < end && vft_get(s.data, s.offset + k, target) != target;
+        k' = k + 1;
+    }.k;
+
 local vft_octal(s: VfsSlice, rel: int, len: int) -> (int, int) = {
     local lp = loop i {
         while i < len;
@@ -104,8 +111,8 @@ vfs_detect_slice_format(s: VfsSlice) -> int =
     };
 
 local vft_cstr(s: VfsSlice, rel: int, max_len: int) -> Vec(int) = {
-    local e = loop { initial k = 0; while k < max_len && vft_get(s.data, s.offset + rel + k, 0) != 0; k' = k + 1; }.k;
-    vft_slice_vec(s.data, s.offset + rel, s.offset + rel + e)
+    local e = vft_find_byte(s, rel, rel + max_len, 0);
+    vft_slice_vec(s.data, s.offset + rel, s.offset + e)
 };
 
 local vft_dec(s: VfsSlice, rel: int, len: int) -> (int, int) =
@@ -130,72 +137,92 @@ local vft_parse_pax(s: VfsSlice, off: int, len: int, prev: VfTarPax) -> VfTarPax
         prev with { err = vfs_err_corrupt() }
     } else {
         local p_end = off + len;
-        local lp = loop {
-            initial pos = off; initial hp = prev.has_path; initial pv = prev.path;
-            initial hs = prev.has_size; initial sv = prev.size; initial err = 0;
-            while pos < p_end && err == 0;
-            local sp = loop { initial k = pos; while k < p_end && vft_get(s.data, s.offset + k, 0) != 32; k' = k + 1; }.k;
+        loop {
+            initial pos = off; initial px = prev;
+            while pos < p_end && px.err == 0;
+            local sp = vft_find_byte(s, pos, p_end, 32);
             local rl = if sp < p_end { vft_dec(s, pos, sp - pos) } else { (vfs_err_corrupt(), 0) };
             local bs = sp + 1;
-            if rl[0] != 0 || rl[1] <= 0 || rl[1] > p_end - pos || pos + rl[1] <= bs || vft_get(s.data, s.offset + pos + rl[1] - 1, 0) != 10 {
-                pos' = p_end; hp' = hp; pv' = pv; hs' = hs; sv' = sv; err' = vfs_err_corrupt();
+            local re = pos + rl[1];
+            if rl[0] != 0 || rl[1] <= 0 || rl[1] > p_end - pos
+                || re <= bs || vft_get(s.data, s.offset + re - 1, 0) != 10
+            {
+                pos' = p_end; px' = px with { err = vfs_err_corrupt() };
             } else {
-                local re = pos + rl[1];
-                local eq = loop { initial k = bs; while k < re - 1 && vft_get(s.data, s.offset + k, 0) != 61; k' = k + 1; }.k;
+                local eq = vft_find_byte(s, bs, re - 1, 61);
                 if eq >= re - 1 {
-                    pos' = p_end; hp' = hp; pv' = pv; hs' = hs; sv' = sv; err' = vfs_err_corrupt();
+                    pos' = p_end; px' = px with { err = vfs_err_corrupt() };
                 } else if vft_eq_lit(s, bs, eq - bs, [112, 97, 116, 104]) {
-                    pos' = re; hp' = true; pv' = vft_slice_vec(s.data, s.offset + eq + 1, s.offset + re - 1); hs' = hs; sv' = sv; err' = 0;
+                    local pv = vft_slice_vec(s.data, s.offset + eq + 1, s.offset + re - 1);
+                    pos' = re; px' = px with { has_path = true, path = pv };
                 } else if vft_eq_lit(s, bs, eq - bs, [115, 105, 122, 101]) {
                     local ps = vft_dec(s, eq + 1, re - 1 - (eq + 1));
-                    pos' = re; hp' = hp; pv' = pv; hs' = ps[0] == 0; sv' = ps[1]; err' = ps[0];
+                    pos' = re; px' = px with { err = ps[0], has_size = ps[0] == 0, size = ps[1] };
                 } else {
-                    pos' = re; hp' = hp; pv' = pv; hs' = hs; sv' = sv; err' = 0;
+                    pos' = re; px' = px;
                 }
             }
-        };
-        VfTarPax(err: lp.err, has_path: lp.hp, path: lp.pv, has_size: lp.hs, size: lp.sv)
+        }.px
     };
 
 local vft_ustar_name(s: VfsSlice, pos: int) -> Vec(int) = {
     local empty_v: Vec(int) = [];
     local nm = vft_cstr(s, pos, 100);
-    local is_ustar = vft_eq_lit(s, pos + 257, 5, [117, 115, 116, 97, 114]);
-    local pref = if is_ustar { vft_cstr(s, pos + 345, 155) } else { empty_v };
+    local pref = if vft_eq_lit(s, pos + 257, 5, [117, 115, 116, 97, 114]) {
+        vft_cstr(s, pos + 345, 155)
+    } else { empty_v };
     if pref.len == 0 { nm } else { vft_append(pref.push(47), nm) }
 };
 
 struct VfTarWalk {
     pos: int, cnt: int, has_gnu: bool, gnu: Vec(int), pax: VfTarPax,
-    found: bool, out_s: VfsSlice, err: int, eof: bool,
+    seen: Map(Vec(int), int), found: bool, hit_err: int, out_s: VfsSlice, err: int, eof: bool,
 }
 
+local vft_fail(st: VfTarWalk, err: int) -> VfTarWalk =
+    st with { err = err, eof = true };
+
 local vft_match_regular(
-    s: VfsSlice, pos: int, tf: int, ds: int, sz: int, cnt: int, nt: Vec(int), max_entries: int,
-    has_gnu: bool, gnu: Vec(int), pax: VfTarPax,
-) -> (int, int, bool, VfsSlice) =
+    s: VfsSlice, st: VfTarWalk, tf: int, ds: int, sz: int, nxt: int, nt: Vec(int), max_entries: int,
+) -> VfTarWalk = {
+    local clear_p = VfTarPax(err: 0, has_path: false, path: [], has_size: false, size: 0);
+    local base = st with { pos = nxt, has_gnu = false, gnu = [], pax = clear_p };
     if tf != 48 && tf != 0 && tf != 53 {
-        (0, cnt, false, s)
+        base
     } else {
-        local raw_n = if pax.has_path { pax.path } else if has_gnu { gnu } else { vft_ustar_name(s, pos) };
+        local raw_n = if st.pax.has_path { st.pax.path }
+            else if st.has_gnu { st.gnu } else { vft_ustar_name(s, st.pos) };
         local is_dir = tf == 53 || (raw_n.len > 0 && vft_get(raw_n, raw_n.len - 1, 0) == 47);
         local np = vfs_normalize_path(raw_n);
-        if np[0] != 0 { (np[0], cnt, false, s) }
-        else if np[1].len == 0 { (0, cnt, false, s) }
-        else if cnt + 1 > max_entries { (vfs_err_budget_entries(), cnt, false, s) }
-        else if !vft_vec_eq(np[1], nt) { (0, cnt + 1, false, s) }
-        else if is_dir { (vfs_err_not_a_file(), cnt + 1, false, s) }
-        else {
-            local sub = vfs_slice_subslice(s, ds, sz);
-            (sub[0], cnt + 1, sub[0] == 0, sub[1])
+        if np[0] != 0 {
+            vft_fail(base, np[0])
+        } else if np[1].len == 0 {
+            base
+        } else if st.cnt + 1 > max_entries {
+            vft_fail(base, vfs_err_budget_entries())
+        } else if (st.seen[np[1]] else #notFound -> -1) >= 0 {
+            vft_fail(base, vfs_err_corrupt())
+        } else {
+            local next_seen = st.seen.set(np[1], st.cnt);
+            local base2 = base with { cnt = st.cnt + 1, seen = next_seen };
+            if !vft_vec_eq(np[1], nt) {
+                base2
+            } else if is_dir {
+                base2 with { hit_err = vfs_err_not_a_file() }
+            } else {
+                local sub = vfs_slice_subslice(s, ds, sz);
+                if sub[0] != 0 { base2 with { hit_err = sub[0] } }
+                else { base2 with { found = true, out_s = sub[1] } }
+            }
         }
-    };
+    }
+};
 
 local vft_step(s: VfsSlice, st: VfTarWalk, nt: Vec(int), max_entries: int) -> VfTarWalk =
     if vft_is_zero(s, st.pos) {
         st with { eof = true }
     } else if !vft_verify_csum(s, st.pos) {
-        st with { pos = s.len, err = vfs_err_corrupt(), eof = true }
+        vft_fail(st, vfs_err_corrupt())
     } else {
         local tf = vft_get(s.data, s.offset + st.pos + 156, 0);
         local is_meta = tf == 76 || tf == 120 || tf == 103;
@@ -203,20 +230,18 @@ local vft_step(s: VfsSlice, st: VfTarWalk, nt: Vec(int), max_entries: int) -> Vf
         local sz = if !is_meta && st.pax.has_size { st.pax.size } else { raw_sz[1] };
         local ds = st.pos + 512;
         if raw_sz[0] != 0 || sz < 0 || ds > s.len || sz > s.len - ds {
-            st with { pos = s.len, err = if raw_sz[0] != 0 { raw_sz[0] } else { vfs_err_truncated() }, eof = true }
+            vft_fail(st, if raw_sz[0] != 0 { raw_sz[0] } else { vfs_err_truncated() })
         } else {
             local rem = sz mod 512;
             local nxt = ds + sz + (if rem == 0 { 0 } else { 512 - rem });
             if tf == 76 {
-                if sz > 1048576 { st with { pos = s.len, err = vfs_err_corrupt(), eof = true } }
+                if sz > 1048576 { vft_fail(st, vfs_err_corrupt()) }
                 else { st with { pos = nxt, has_gnu = true, gnu = vft_cstr(s, ds, sz) } }
             } else if tf == 120 || tf == 103 {
                 local np = vft_parse_pax(s, ds, sz, st.pax);
                 st with { pos = nxt, pax = np, err = np.err, eof = np.err != 0 }
             } else {
-                local clear_p = VfTarPax(err: 0, has_path: false, path: [], has_size: false, size: 0);
-                local mr = vft_match_regular(s, st.pos, tf, ds, sz, st.cnt, nt, max_entries, st.has_gnu, st.gnu, st.pax);
-                st with { pos = nxt, cnt = mr[1], has_gnu = false, gnu = [], pax = clear_p, found = mr[2], out_s = mr[3], err = mr[0], eof = mr[0] != 0 }
+                vft_match_regular(s, st, tf, ds, sz, nxt, nt, max_entries)
             }
         }
     };
@@ -226,16 +251,20 @@ vfs_tar_open_entry(s: VfsSlice, raw_target: Vec(int), max_entries: int) -> (int,
     if s.closed { (vfs_err_closed(), s) }
     else if nt[0] != 0 { (nt[0], s) }
     else {
+        local empty_seen: Map(Vec(int), int) = Map();
         local st0 = VfTarWalk(
             pos: 0, cnt: 0, has_gnu: false, gnu: [],
             pax: VfTarPax(err: 0, has_path: false, path: [], has_size: false, size: 0),
-            found: false, out_s: s, err: 0, eof: false,
+            seen: empty_seen, found: false, hit_err: 0, out_s: s, err: 0, eof: false,
         );
         local fin = loop {
             initial st = st0;
-            while st.pos + 512 <= s.len && !st.found && !st.eof && st.err == 0;
+            while st.pos + 512 <= s.len && !st.eof && st.err == 0;
             st' = vft_step(s, st, nt[1], max_entries);
         }.st;
-        if fin.err != 0 { (fin.err, s) } else if !fin.found { (vfs_err_not_found(), s) } else { (0, fin.out_s) }
+        if fin.err != 0 { (fin.err, s) }
+        else if fin.hit_err != 0 { (fin.hit_err, s) }
+        else if !fin.found { (vfs_err_not_found(), s) }
+        else { (0, fin.out_s) }
     }
 };

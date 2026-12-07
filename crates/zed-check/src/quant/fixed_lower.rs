@@ -5,17 +5,16 @@
 #![forbid(unsafe_code)]
 
 use zed_hash::FastHashMap;
-use zed_intern::{Interner, SymId};
+use zed_intern::SymId;
 use zed_num::Rat;
-use zed_syntax::ast::{AstArena, BinOp, BindTarget, Expr, ExprId, Param, Stmt, UnaryOp};
-use zed_types::quant::FixedSpec;
-use zed_types::{TypeId, TypeNode};
+use zed_syntax::ast::{AstArena, BinOp, BindTarget, Decl, Expr, ExprId, InitTarget, Stmt, UnaryOp};
 
-use crate::env::TypedUnit;
 use crate::inexact::{DeadBranchOracle, parse_decimal_rat_exact};
 use crate::lit::{parse_int_lexeme, parse_rat_lit};
 
-use super::fixed_check::{FixedExpr, float_domain_to_fixed_bounds, int_interval_to_fixed_bounds};
+use super::ast_call::{QuantWalkCtx, resolve_q_call_def, resolve_q_named_def};
+use super::fixed_check::FixedExpr;
+use super::fixed_site::{ParamBound, collect_param_bounds};
 use super::fixed_witness::compact_fixed_dag;
 use super::parse_ty::QuantCarrierType;
 
@@ -23,6 +22,7 @@ enum LowerStep {
     Eval(ExprId),
     PushNone,
     BindLocal(SymId),
+    Shadow(Vec<SymId>),
     ExitScope(usize),
     RecordReturn,
     UnaryNeg,
@@ -31,13 +31,6 @@ enum LowerStep {
     Min,
     Max,
     Join,
-}
-
-struct ParamBound {
-    name: String,
-    lo: Rat,
-    hi: Rat,
-    spec: Option<FixedSpec>,
 }
 
 struct LowerState {
@@ -56,23 +49,20 @@ struct LowerState {
 /// Lowers `body` iteratively into a compacted, topologically ordered [`FixedExpr`] DAG
 /// whose final element is the exact lowered return root (`None` if `body` depends on an
 /// unbounded or non-lowerable expression).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "lowering a Fixed body requires AST, typing, dead-branch oracle, parameter metadata, and lexical env"
-)]
 pub(super) fn lower_fixed_body_dag<D: DeadBranchOracle>(
-    ast: &AstArena,
-    typed: &TypedUnit,
-    interner: &Interner,
+    ctx: &QuantWalkCtx<'_>,
     dead: &D,
-    params: &[Param],
-    param_tys: &[TypeId],
-    this_spec: Option<FixedSpec>,
     env: &FastHashMap<SymId, QuantCarrierType>,
     body: ExprId,
 ) -> Option<Vec<FixedExpr>> {
-    let param_bounds = collect_param_bounds(typed, interner, params, param_tys, env);
-    let this_bound = this_spec.map(|fs| ParamBound {
+    let param_bounds = collect_param_bounds(
+        ctx.typed,
+        ctx.interner,
+        ctx.fn_params,
+        ctx.fn_param_tys,
+        env,
+    );
+    let this_bound = ctx.this_fixed().map(|fs| ParamBound {
         name: "this".to_owned(),
         lo: fs.min_rat(),
         hi: fs.max_rat(),
@@ -92,7 +82,7 @@ pub(super) fn lower_fixed_body_dag<D: DeadBranchOracle>(
     };
 
     while let Some(step) = st.stack.pop() {
-        run_lower_step(ast, interner, dead, &mut st, step);
+        run_lower_step(ctx, dead, &mut st, step);
     }
 
     if st.unlowerable_return {
@@ -113,71 +103,25 @@ pub(super) fn lower_fixed_body_dag<D: DeadBranchOracle>(
     compact_fixed_dag(&st.nodes, root)
 }
 
-fn collect_param_bounds(
-    typed: &TypedUnit,
-    interner: &Interner,
-    params: &[Param],
-    param_tys: &[TypeId],
-    env: &FastHashMap<SymId, QuantCarrierType>,
-) -> FastHashMap<SymId, ParamBound> {
-    let mut out = FastHashMap::default();
-    for (&sym, ct) in env {
-        if let QuantCarrierType::Fixed(fs) = ct {
-            let name = interner.resolve(sym).unwrap_or("v").to_owned();
-            out.insert(
-                sym,
-                ParamBound {
-                    name,
-                    lo: fs.min_rat(),
-                    hi: fs.max_rat(),
-                    spec: Some(*fs),
-                },
-            );
-        }
-    }
-    let offset = param_tys.len().saturating_sub(params.len());
-    for (i, p) in params.iter().enumerate() {
-        if out.contains_key(&p.name) {
-            continue;
-        }
-        let Some(&p_ty) = param_tys.get(i + offset) else {
-            continue;
-        };
-        let bounds = match typed.arena.get(p_ty) {
-            Some(TypeNode::Int(id)) => int_interval_to_fixed_bounds(id.interval()),
-            Some(TypeNode::Float(fd)) => float_domain_to_fixed_bounds(*fd),
-            _ => None,
-        };
-        if let Some((lo, hi)) = bounds {
-            let name = interner.resolve(p.name).unwrap_or("p").to_owned();
-            out.insert(
-                p.name,
-                ParamBound {
-                    name,
-                    lo,
-                    hi,
-                    spec: None,
-                },
-            );
-        }
-    }
-    out
-}
-
 fn run_lower_step<D: DeadBranchOracle>(
-    ast: &AstArena,
-    interner: &Interner,
+    ctx: &QuantWalkCtx<'_>,
     dead: &D,
     st: &mut LowerState,
     step: LowerStep,
 ) {
     match step {
-        LowerStep::Eval(eid) => sched_lower_expr(ast, interner, dead, st, eid),
+        LowerStep::Eval(eid) => sched_lower_expr(ctx, dead, st, eid),
         LowerStep::PushNone => st.vals.push(None),
         LowerStep::BindLocal(sym) => {
             let v = st.vals.pop().flatten();
             let prev = st.locals.insert(sym, v);
             st.undo.push((sym, prev));
+        }
+        LowerStep::Shadow(syms) => {
+            for sym in syms {
+                let prev = st.locals.insert(sym, None);
+                st.undo.push((sym, prev));
+            }
         }
         LowerStep::ExitScope(mark) => {
             while st.undo.len() > mark {
@@ -240,8 +184,7 @@ fn push_bin(st: &mut LowerState, op: BinOp) {
 }
 
 fn sched_lower_expr<D: DeadBranchOracle>(
-    ast: &AstArena,
-    interner: &Interner,
+    ctx: &QuantWalkCtx<'_>,
     dead: &D,
     st: &mut LowerState,
     eid: ExprId,
@@ -250,7 +193,7 @@ fn sched_lower_expr<D: DeadBranchOracle>(
         st.vals.push(None);
         return;
     }
-    let Some(expr) = ast.expr(eid) else {
+    let Some(expr) = ctx.ast.expr(eid) else {
         st.vals.push(None);
         return;
     };
@@ -258,18 +201,19 @@ fn sched_lower_expr<D: DeadBranchOracle>(
         Expr::Name(sym) => lower_name(st, *sym),
         Expr::This => lower_this(st),
         Expr::Int(sym) => {
-            let v = interner
+            let v = ctx
+                .interner
                 .resolve(*sym)
                 .and_then(|s| parse_int_lexeme(s, false))
                 .map(Rat::from_int);
             push_const_rat(st, v);
         }
         Expr::Rat(sym) => {
-            let v = interner.resolve(*sym).and_then(parse_rat_lit);
+            let v = ctx.interner.resolve(*sym).and_then(parse_rat_lit);
             push_const_rat(st, v);
         }
         Expr::Float(sym) => {
-            let v = interner.resolve(*sym).and_then(parse_decimal_rat_exact);
+            let v = ctx.interner.resolve(*sym).and_then(parse_decimal_rat_exact);
             push_const_rat(st, v);
         }
         Expr::Unary {
@@ -288,13 +232,16 @@ fn sched_lower_expr<D: DeadBranchOracle>(
             st.stack.push(LowerStep::Eval(*rhs));
             st.stack.push(LowerStep::Eval(*lhs));
         }
-        Expr::Call { callee, args } => sched_lower_call(ast, interner, st, *callee, args),
+        Expr::Call { callee, args } => sched_lower_call(ctx, st, eid, *callee, args),
+        Expr::MethodCall { method, .. } | Expr::MutMethodCall { method, .. } => {
+            lower_fixed_named_call(ctx, st, eid, *method);
+        }
         Expr::If {
             then_branch,
             else_branch,
             ..
         } => sched_lower_if(dead, st, *then_branch, *else_branch),
-        Expr::Block { stmts, tail } => sched_lower_block(ast, st, stmts, *tail),
+        Expr::Block { stmts, tail } => sched_lower_block(ctx.ast, st, stmts, *tail),
         Expr::Annotated { expr: inner, .. } | Expr::WithFacet { base: inner, .. } => {
             st.stack.push(LowerStep::Eval(*inner));
         }
@@ -354,38 +301,77 @@ fn push_const_rat(st: &mut LowerState, val: Option<Rat>) {
 }
 
 fn sched_lower_call(
-    ast: &AstArena,
-    interner: &Interner,
+    ctx: &QuantWalkCtx<'_>,
     st: &mut LowerState,
+    eid: ExprId,
     callee: ExprId,
     args: &[zed_syntax::ast::CallArg],
 ) {
-    let Some(Expr::Name(sym)) = ast.expr(callee) else {
-        st.vals.push(None);
-        return;
-    };
-    let arg_ids: Vec<ExprId> = args.iter().filter_map(|a| a.value).collect();
-    if arg_ids.len() != args.len() {
-        st.vals.push(None);
+    if let Some(Expr::Name(sym)) = ctx.ast.expr(callee) {
+        let arg_ids: Vec<ExprId> = args.iter().filter_map(|a| a.value).collect();
+        if arg_ids.len() == args.len() {
+            match (ctx.interner.resolve(*sym), arg_ids.as_slice()) {
+                (Some("abs"), [a]) => {
+                    st.stack.push(LowerStep::Abs);
+                    st.stack.push(LowerStep::Eval(*a));
+                    return;
+                }
+                (Some("min"), [a, b]) => {
+                    st.stack.push(LowerStep::Min);
+                    st.stack.push(LowerStep::Eval(*b));
+                    st.stack.push(LowerStep::Eval(*a));
+                    return;
+                }
+                (Some("max"), [a, b]) => {
+                    st.stack.push(LowerStep::Max);
+                    st.stack.push(LowerStep::Eval(*b));
+                    st.stack.push(LowerStep::Eval(*a));
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(did) = resolve_q_call_def(ctx, eid, callee)
+        && let Some(sig) = ctx.fn_sigs.get(&did)
+        && let Some(QuantCarrierType::Fixed(fs)) = sig.ret
+        && let Ok(id) = u32::try_from(st.nodes.len())
+    {
+        let cname = ctx
+            .resolved
+            .def(did)
+            .and_then(|d| ctx.interner.resolve(d.name))
+            .unwrap_or("call")
+            .to_owned();
+        st.nodes.push(FixedExpr::Input {
+            name: cname,
+            lo: fs.min_rat(),
+            hi: fs.max_rat(),
+            spec: Some(fs),
+        });
+        st.vals.push(Some(id));
         return;
     }
-    match (interner.resolve(*sym), arg_ids.as_slice()) {
-        (Some("abs"), [a]) => {
-            st.stack.push(LowerStep::Abs);
-            st.stack.push(LowerStep::Eval(*a));
-        }
-        (Some("min"), [a, b]) => {
-            st.stack.push(LowerStep::Min);
-            st.stack.push(LowerStep::Eval(*b));
-            st.stack.push(LowerStep::Eval(*a));
-        }
-        (Some("max"), [a, b]) => {
-            st.stack.push(LowerStep::Max);
-            st.stack.push(LowerStep::Eval(*b));
-            st.stack.push(LowerStep::Eval(*a));
-        }
-        _ => st.vals.push(None),
+    st.vals.push(None);
+}
+
+fn lower_fixed_named_call(ctx: &QuantWalkCtx<'_>, st: &mut LowerState, eid: ExprId, method: SymId) {
+    if let Some(did) = resolve_q_named_def(ctx, eid, method)
+        && let Some(sig) = ctx.fn_sigs.get(&did)
+        && let Some(QuantCarrierType::Fixed(fs)) = sig.ret
+        && let Ok(id) = u32::try_from(st.nodes.len())
+    {
+        let mname = ctx.interner.resolve(method).unwrap_or("method").to_owned();
+        st.nodes.push(FixedExpr::Input {
+            name: mname,
+            lo: fs.min_rat(),
+            hi: fs.max_rat(),
+            spec: Some(fs),
+        });
+        st.vals.push(Some(id));
+        return;
     }
+    st.vals.push(None);
 }
 
 fn sched_lower_if<D: DeadBranchOracle>(
@@ -408,6 +394,24 @@ fn sched_lower_if<D: DeadBranchOracle>(
     }
 }
 
+fn sched_lower_bind(st: &mut LowerState, targets: &[BindTarget], value: ExprId) {
+    if let [BindTarget::Name(sym)] = targets {
+        st.stack.push(LowerStep::BindLocal(*sym));
+        st.stack.push(LowerStep::Eval(value));
+    } else {
+        let syms: Vec<SymId> = targets
+            .iter()
+            .filter_map(|t| match t {
+                BindTarget::Name(s) => Some(*s),
+                BindTarget::Wild => None,
+            })
+            .collect();
+        if !syms.is_empty() {
+            st.stack.push(LowerStep::Shadow(syms));
+        }
+    }
+}
+
 fn sched_lower_block(
     ast: &AstArena,
     st: &mut LowerState,
@@ -421,12 +425,25 @@ fn sched_lower_block(
     }
     for &sid in stmts.iter().rev() {
         match ast.stmt(sid) {
-            Some(Stmt::Bind { targets, value, .. }) => {
-                if let [BindTarget::Name(sym)] = targets.as_slice() {
-                    st.stack.push(LowerStep::BindLocal(*sym));
-                    st.stack.push(LowerStep::Eval(*value));
+            Some(Stmt::Bind { targets, value, .. }) => sched_lower_bind(st, targets, *value),
+            Some(&Stmt::Decl(mut did)) => {
+                while let Some(Decl::Annotated { decl, .. }) = ast.decl(did) {
+                    did = *decl;
+                }
+                if let Some(Decl::Bind { targets, value, .. }) = ast.decl(did) {
+                    sched_lower_bind(st, targets, *value);
                 }
             }
+            Some(Stmt::Initial { target, value, .. }) => match target {
+                InitTarget::Typed { name, .. } => {
+                    st.stack.push(LowerStep::BindLocal(*name));
+                    st.stack.push(LowerStep::Eval(*value));
+                }
+                InitTarget::Names(syms) if !syms.is_empty() => {
+                    st.stack.push(LowerStep::Shadow(syms.clone()));
+                }
+                _ => {}
+            },
             Some(Stmt::Return(exprs)) => {
                 if let [e] = exprs.as_slice() {
                     st.stack.push(LowerStep::RecordReturn);

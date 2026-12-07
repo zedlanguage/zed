@@ -82,6 +82,7 @@ fn build_parity_spec() -> Result<FiniteFacetSpec<i64>, Box<dyn Error>> {
     Ok(FiniteFacetSpec {
         def,
         values: (-4..=4).collect(),
+        domain_complete: false,
         holds: Some(Box::new(|e, &x| match e {
             0 => x.rem_euclid(2) == 0,
             1 => x.rem_euclid(2) == 1,
@@ -131,6 +132,7 @@ fn build_zero_spec() -> Result<FiniteFacetSpec<i64>, Box<dyn Error>> {
     Ok(FiniteFacetSpec {
         def,
         values: (-4..=4).collect(),
+        domain_complete: false,
         holds: Some(Box::new(|e, &x| if e == 0 { x == 0 } else { true })),
         eval_unary: Box::new(eval_int_unary),
         eval_binary: Box::new(eval_int_binary),
@@ -184,6 +186,7 @@ fn build_parity_with_bottom_spec() -> Result<FiniteFacetSpec<i64>, Box<dyn Error
     Ok(FiniteFacetSpec {
         def,
         values: (-4..=4).collect(),
+        domain_complete: false,
         holds: Some(Box::new(|e, &x| match e {
             0 => false,
             1 => x.rem_euclid(2) == 0,
@@ -269,17 +272,17 @@ fn parity_and_zero_evidence_facets_and_all_law_counterexamples() -> TestRes {
     let parity = build_parity_spec()?;
     assert_eq!(
         verify_facet_laws(&parity).map_err(|e| format!("{e:?}"))?,
-        ProofGrade::CheckedExhaustive
+        ProofGrade::Unproved
     );
     let zero = build_zero_spec()?;
     assert_eq!(
         verify_facet_laws(&zero).map_err(|e| format!("{e:?}"))?,
-        ProofGrade::CheckedExhaustive
+        ProofGrade::Unproved
     );
     let parity_bot = build_parity_with_bottom_spec()?;
     assert_eq!(
         verify_facet_laws(&parity_bot).map_err(|e| format!("{e:?}"))?,
-        ProofGrade::CheckedExhaustive
+        ProofGrade::Unproved
     );
 
     // Valid sound + monotone reduction: `parityBot` reduced from `isZero`!
@@ -294,7 +297,7 @@ fn parity_and_zero_evidence_facets_and_all_law_counterexamples() -> TestRes {
     )?;
     assert_eq!(
         verify_reduction_laws(&red_ok, &parity_bot, &zero).map_err(|e| format!("{e:?}"))?,
-        ProofGrade::CheckedExhaustive
+        ProofGrade::Unproved
     );
 
     // Non-evidence hint facet with holds=None (even with empty `values`) passes.

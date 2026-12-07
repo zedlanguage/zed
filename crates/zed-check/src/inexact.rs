@@ -19,7 +19,7 @@ mod lattice;
 mod transfer;
 mod transfer_call;
 
-pub(crate) use self::ast_parse::parse_decimal_rat_exact;
+pub(crate) use self::lattice::parse_decimal_rat_exact;
 pub(crate) use self::transfer::map_args_to_param_slots;
 
 use std::fmt;
@@ -37,8 +37,8 @@ use crate::effects::DeadBranchTable;
 use crate::env::TypedUnit;
 
 pub use self::diag::{
-    diag_inexact_eq_warning, diag_inexact_map_key_warning, diag_precision_leak,
-    diag_precision_non_removable,
+    diag_inexact_eq_warning, diag_inexact_map_key_warning, diag_precision_invalid_approx,
+    diag_precision_leak, diag_precision_non_removable,
 };
 pub use self::flow::{analyze_unit_precision, analyze_unit_precision_with_dead};
 pub use self::lattice::{
@@ -54,6 +54,9 @@ pub const E_PRECISION_LEAK: &str = "E_PRECISION_LEAK";
 /// Permanent diagnostic code when `without inexact(...)` or `without precision(...)`
 /// is attempted (`design/04-05 §3.1.3`, `design/04-04 §2.3.5`).
 pub const E_PRECISION_NON_REMOVABLE: &str = "E_PRECISION_NON_REMOVABLE";
+/// Permanent diagnostic code when `#approx(...)` or `@approx(...)` carries malformed,
+/// non-constant, negative, or unknown error-bound arguments.
+pub const E_PRECISION_INVALID_APPROX: &str = "E_PRECISION_INVALID_APPROX";
 /// Unconditional warning for `==` or `!=` involving an inexact, `#approx`, or `#quantized`
 /// value (`design/04-05 §3.2`). Never halts compilation.
 pub const W_INEXACT_EQ: &str = "W_INEXACT_EQ";
@@ -87,15 +90,37 @@ impl ApproxBounds {
     }
 
     /// Constructs bounds with explicit optional relative and absolute error budgets.
+    ///
+    /// When exactly one bound is specified (`Some`), the omitted companion bound defaults
+    /// to `Some(0r)` (`design/04-05 §4.1`) rather than unbounded (`+∞`), so single-bound
+    /// `#approx(relErr: 1e-4)` satisfies `#approx(relErr: 1e-2, absErr: 1e-2)` and
+    /// `#approx(relErr: 1e-3)` does not satisfy `#approx(absErr: 1e-3)`.
+    /// Only `(None, None)` represents unbounded `#approx`.
     #[must_use]
-    pub const fn new(rel_err: Option<Rat>, abs_err: Option<Rat>) -> Self {
-        Self { rel_err, abs_err }
+    pub fn new(rel_err: Option<Rat>, abs_err: Option<Rat>) -> Self {
+        match (rel_err, abs_err) {
+            (None, None) => Self::unbounded(),
+            (Some(r), None) => Self {
+                rel_err: Some(r),
+                abs_err: Some(Rat::zero()),
+            },
+            (None, Some(a)) => Self {
+                rel_err: Some(Rat::zero()),
+                abs_err: Some(a),
+            },
+            (Some(r), Some(a)) => Self {
+                rel_err: Some(r),
+                abs_err: Some(a),
+            },
+        }
     }
 }
 
 impl fmt::Display for ApproxBounds {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match (&self.rel_err, &self.abs_err) {
+            (Some(r), Some(a)) if r.is_zero() && !a.is_zero() => write!(f, "absErr: {a}"),
+            (Some(r), Some(a)) if !r.is_zero() && a.is_zero() => write!(f, "relErr: {r}"),
             (Some(r), Some(a)) => write!(f, "relErr: {r}, absErr: {a}"),
             (Some(r), None) => write!(f, "relErr: {r}"),
             (None, Some(a)) => write!(f, "absErr: {a}"),
@@ -350,6 +375,12 @@ impl PrecisionTable {
     pub fn def_level(&self, def: DefId) -> &PrecisionLevel {
         static EXACT: PrecisionLevel = PrecisionLevel::Exact;
         self.def_precision.get(def).unwrap_or(&EXACT)
+    }
+
+    /// Returns the inferred [`PrecisionLevel`] for `def` if `def` was analyzed, or `None`.
+    #[must_use]
+    pub fn def_level_opt(&self, def: DefId) -> Option<&PrecisionLevel> {
+        self.def_precision.get(def)
     }
 
     /// Returns the quiescent [`PrecisionSummary`] for `def` in `O(1)`, if present.

@@ -253,73 +253,6 @@ impl<'a> OrderCapBuilder<'a> {
         }
     }
 
-    pub(super) fn resolve_collected_aliases(&mut self) {
-        let raw = self.raw_alias_binds.clone();
-        loop {
-            let mut changed = false;
-            for &(def_id, value) in &raw {
-                changed |= self.try_resolve_cap_alias(def_id, value);
-            }
-            if !changed {
-                break;
-            }
-        }
-    }
-
-    fn try_resolve_cap_alias(&mut self, def_id: DefId, value: ExprId) -> bool {
-        let Some(expr) = self.ast.expr(value) else {
-            return false;
-        };
-        match expr {
-            Expr::Lambda { .. } => {
-                if let Some(&lnid) = self.node_idx.get(&CapNodeKey::Lambda(value)) {
-                    let entry = self.fn_aliases.entry(def_id).or_default();
-                    if !entry.contains(&lnid) {
-                        entry.push(lnid);
-                        return true;
-                    }
-                }
-            }
-            Expr::Name(sym) => {
-                if let Some(Resolution::Single(target_def)) = self.resolved.expr_resolution(value) {
-                    if let Some(&nid) = self.node_idx.get(&CapNodeKey::Def(*target_def))
-                        && !self.nodes[nid as usize].is_value_bind
-                    {
-                        let entry = self.fn_aliases.entry(def_id).or_default();
-                        if !entry.contains(&nid) {
-                            entry.push(nid);
-                            return true;
-                        }
-                        return false;
-                    }
-                    if let Some(aliased) = self.fn_aliases.get(target_def).cloned() {
-                        let entry = self.fn_aliases.entry(def_id).or_default();
-                        let mut c = false;
-                        for n in aliased {
-                            if !entry.contains(&n) {
-                                entry.push(n);
-                                c = true;
-                            }
-                        }
-                        return c;
-                    }
-                    if let Some(&bsym) = self.builtin_aliases.get(target_def) {
-                        return self.builtin_aliases.insert(def_id, bsym) != Some(bsym);
-                    }
-                }
-                if is_builtin_or_unresolved_callee(self.resolved, value)
-                    && let Some(name) = self.interner.resolve(*sym)
-                    && (is_blocking_builtin_name(name)
-                        || builtin_ambient_capability(name).is_some())
-                {
-                    return self.builtin_aliases.insert(def_id, *sym) != Some(*sym);
-                }
-            }
-            _ => {}
-        }
-        false
-    }
-
     pub(super) fn record_aliased_builtin_effects(
         &self,
         expr_id: ExprId,
@@ -339,6 +272,33 @@ impl<'a> OrderCapBuilder<'a> {
         let Some(sym) = bsym else {
             return;
         };
+        self.record_builtin_sym_effects(sym, true, span, nb, caps);
+    }
+
+    pub(super) fn record_builtin_method_effects(
+        &self,
+        method: SymId,
+        receiver: ExprId,
+        passed_port_defs: &FastHashSet<DefId>,
+        span: Span,
+        nb: &mut NonblockingStatus,
+        caps: &mut Vec<(Capability, Span)>,
+    ) {
+        let is_passed_port = matches!(
+            self.resolved.expr_resolution(receiver),
+            Some(Resolution::Single(d)) if passed_port_defs.contains(d)
+        );
+        self.record_builtin_sym_effects(method, !is_passed_port, span, nb, caps);
+    }
+
+    fn record_builtin_sym_effects(
+        &self,
+        sym: SymId,
+        record_ambient_cap: bool,
+        span: Span,
+        nb: &mut NonblockingStatus,
+        caps: &mut Vec<(Capability, Span)>,
+    ) {
         let Some(name) = self.interner.resolve(sym) else {
             return;
         };
@@ -348,7 +308,7 @@ impl<'a> OrderCapBuilder<'a> {
                 span,
             });
         }
-        if let Some(cap) = builtin_ambient_capability(name) {
+        if record_ambient_cap && let Some(cap) = builtin_ambient_capability(name) {
             caps.push((cap, span));
         }
     }

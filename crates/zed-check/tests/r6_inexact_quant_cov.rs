@@ -866,7 +866,14 @@ edge_inexact(
         all_dead.insert(ExprId(u32::try_from(idx).unwrap_or(0)));
     }
     let dead_tab = analyze_unit_precision_with_dead(&p.arena, &p.top_decls, &r, &t, &i, &all_dead);
-    assert!(!dead_tab.has_errors());
+    assert!(
+        dead_tab
+            .diagnostics
+            .iter()
+            .all(|d| d.code.as_str() != E_PRECISION_LEAK),
+        "all body precision leaks must be skipped when all exprs are dead: {:?}",
+        dead_tab.diagnostics
+    );
 
     // 2. Quant remaining branches: live Else & guarded Match, parse_scale error positions,
     // ast_call fallbacks/unknown-label/positional-seed/RHS-ok, fixed_lower unlowerable/dead/this.

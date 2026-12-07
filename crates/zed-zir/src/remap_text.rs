@@ -7,6 +7,7 @@ use zed_hash::Digest;
 use zed_intern::Interner;
 use zed_num::Rat;
 
+use crate::codec_bin_dec_reader::MAX_TYPE_DEPTH;
 use crate::codec_text_lex::{TextLexer, parse_int_str};
 use crate::codec_text_ops::write_escaped_str;
 use crate::error::CodecError;
@@ -312,6 +313,12 @@ fn parse_opt_cert_text(
                 return Ok(Some(cur));
             }
         } else {
+            if parents.len() >= MAX_TYPE_DEPTH {
+                return Err(CodecError::TypeTooDeep {
+                    offset: lex.pos(),
+                    max: MAX_TYPE_DEPTH,
+                });
+            }
             lex.expect_lparen()?;
             lex.expect_kw("cert")?;
             let ver_tok = lex.next_atom()?;

@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod alias_resolve;
 mod analyze;
 mod capability;
 mod collect;
@@ -17,6 +18,7 @@ mod eval_ops;
 mod nonblocking;
 mod order_rules;
 mod scc;
+mod scc_policy;
 
 use zed_diag::DiagBag;
 use zed_ds::DenseMap;

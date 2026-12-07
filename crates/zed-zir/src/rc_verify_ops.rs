@@ -76,7 +76,7 @@ pub(crate) fn verify_node_schedule(
     }
     for (u_pos, &nid) in rplan.node_order.iter().enumerate() {
         let mut bad_order = false;
-        for_each_local_producer(module, rid, nid, &liveness.regions, child_buf, |def_nid| {
+        for_each_local_producer(module, rid, nid, liveness, child_buf, |def_nid| {
             if (pos_of[def_nid.index()] as usize) >= u_pos {
                 bad_order = true;
             }

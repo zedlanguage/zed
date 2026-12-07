@@ -1,24 +1,13 @@
 //! Static Perceus RC balance and ownership-conservation verifier (`O(V + E)`).
 //!
-//! Mathematically verifies that a [`ModuleRcPlan`] conserves ownership on every
-//! region and every path of a [`ZirModule`]:
-//! - Zero memory leaks (`owned == 0` for every value on region exit),
-//! - Zero double-frees and zero drops of borrowed values,
-//! - Zero use-after-drops (including alias-safe ordering where owned inputs of
-//!   a call are consumed before checking simultaneous borrowed inputs),
-//! - Exact `LoadParam` ownership transfer,
-//! - Mechanical rejection of uncaptured outer references in `Lambda` bodies,
-//! - Exact topological validity of every region's `node_order`,
-//! - Zero RC ops on unboxed scalar values,
-//! - Exact calling-convention agreement across `Apply`, `Gamma`, `Theta`,
-//!   `ElseHandle`, `Lambda`, `PortCall`, and `Prim`,
-//! - Sound [`crate::RcOp::TryReuse`] targeting, non-aliasing, and layout compatibility,
-//! - Independently verified §2.4.1 [`crate::RcOp::Restitute`] edges, and
-//! - Exact §2.4.2 residual-shell bitmask conservation across
-//!   [`crate::RcOp::DismantleTake`], [`crate::RcOp::DropResidual`], `RecordWith`,
-//!   and `ShellRefill`.
+//! Verifies that a [`ModuleRcPlan`] conserves ownership on every region and path
+//! of a [`ZirModule`]: zero leaks, zero double-frees, zero use-after-drops, exact
+//! `LoadParam` transfers, rejection of uncaptured `Lambda` outer references, valid
+//! region `node_order`, scalar RC elision, cross-region mode agreement, sound
+//! [`crate::RcOp::TryReuse`] layout/aliasing, §2.4.1 [`crate::RcOp::Restitute`],
+//! and §2.4.2 residual-shell bitmask conservation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zed_ds::{DenseMap, Id};
 
@@ -171,13 +160,7 @@ fn verify_region(
         &mut seen_rest,
     )?;
     verify_region_refills(ctx.module, ctx.plan, ctx.ext, rid, st)?;
-    for &nid in &rplan.node_order {
-        let nops = ctx
-            .plan
-            .node(nid)
-            .ok_or(RcPlanError::MissingNodePlan { node: nid })?;
-        verify_node_step(ctx, rid, nid, nops, st, child_buf, &mut seen_rest)?;
-    }
+    verify_region_body(ctx, rid, rplan, st, child_buf, &mut seen_rest)?;
     apply_ops(
         ctx,
         rid,
@@ -188,8 +171,37 @@ fn verify_region(
         st,
         &mut seen_rest,
     )?;
-
     verify_region_exit(ctx, rid, &region.results, st)
+}
+
+fn verify_region_body(
+    ctx: &VerifyCtx<'_>,
+    rid: RegionId,
+    rplan: &crate::rc_model::RegionRcPlan,
+    st: &mut VerifyState,
+    child_buf: &mut Vec<RegionId>,
+    seen_rest: &mut BTreeSet<ValueId>,
+) -> Result<(), RcPlanError> {
+    let moved_child_uses =
+        ctx.indep_live
+            .region_tracked_child_uses(ctx.module, ctx.ext, rid, &rplan.entry_ops);
+    for &nid in &rplan.node_order {
+        let nops = ctx
+            .plan
+            .node(nid)
+            .ok_or(RcPlanError::MissingNodePlan { node: nid })?;
+        verify_node_step(
+            ctx,
+            rid,
+            nid,
+            nops,
+            &moved_child_uses,
+            st,
+            child_buf,
+            seen_rest,
+        )?;
+    }
+    Ok(())
 }
 
 fn seed_region_entry_state(
@@ -285,11 +297,16 @@ fn verify_region_exit(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "node step verifier threads per-region sparse moved-outer child uses and scratch"
+)]
 fn verify_node_step(
     ctx: &VerifyCtx<'_>,
     rid: RegionId,
     nid: NodeId,
     nops: &NodeRcOps,
+    moved_child_uses: &BTreeMap<RegionId, Vec<ValueId>>,
     st: &mut VerifyState,
     child_buf: &mut Vec<RegionId>,
     seen_rest: &mut BTreeSet<ValueId>,
@@ -300,7 +317,16 @@ fn verify_node_step(
     })?;
     st.step_taken_field = None;
     apply_ops(ctx, rid, Some(nid), true, false, &nops.pre, st, seen_rest)?;
-    let out_residual = verify_node_inputs(ctx, rid, nid, node.kind, nops, st, child_buf)?;
+    let out_residual = verify_node_inputs(
+        ctx,
+        rid,
+        nid,
+        node.kind,
+        nops,
+        moved_child_uses,
+        st,
+        child_buf,
+    )?;
     st.step_taken_field = None;
     let outputs = ctx.module.node_outputs(nid).unwrap_or(&[]);
     for &out in outputs {
@@ -314,12 +340,17 @@ fn verify_node_step(
     apply_ops(ctx, rid, Some(nid), false, false, &nops.post, st, seen_rest)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "node input verifier threads moved-outer child uses and reusable scratch"
+)]
 fn verify_node_inputs(
     ctx: &VerifyCtx<'_>,
     rid: RegionId,
     nid: NodeId,
     kind: NodeKind,
     nops: &NodeRcOps,
+    moved_child_uses: &BTreeMap<RegionId, Vec<ValueId>>,
     st: &mut VerifyState,
     child_buf: &mut Vec<RegionId>,
 ) -> Result<Option<u64>, RcPlanError> {
@@ -381,7 +412,7 @@ fn verify_node_inputs(
         }
         st.owned[param_vid.index()] -= 1;
     }
-    verify_node_child_captures(ctx, rid, nid, kind, st, child_buf)?;
+    verify_node_child_captures(ctx, rid, nid, kind, moved_child_uses, st, child_buf)?;
     Ok(out_residual)
 }
 
@@ -425,18 +456,21 @@ fn verify_node_child_captures(
     rid: RegionId,
     nid: NodeId,
     kind: NodeKind,
+    moved_child_uses: &BTreeMap<RegionId, Vec<ValueId>>,
     st: &mut VerifyState,
     child_buf: &mut Vec<RegionId>,
 ) -> Result<(), RcPlanError> {
     verify_else_shell_parent_step(ctx.ext, rid, nid, st)?;
     let moved_outer = ctx.plan.moved_outer_values(nid);
+    st.stamp_moved(moved_outer);
     let node_shells = ctx.ext.else_shells_for_node(nid);
     child_buf.clear();
     indep_liveness::push_direct_children(ctx.module, kind, child_buf);
     for &child in child_buf.iter() {
-        for &ov in ctx.indep_live.outer_live_in(child) {
+        let extra = moved_child_uses.get(&child).map_or(&[][..], Vec::as_slice);
+        for &ov in ctx.indep_live.top_captures(child).iter().chain(extra) {
             if !value_needs_rc(ctx.module, ov)
-                || moved_outer.contains(&ov)
+                || st.is_moved(ov)
                 || ctx.ext.is_gamma_consumed(nid, ov)
                 || node_shells.is_some_and(|shs| shs.contains_key(&ov))
             {

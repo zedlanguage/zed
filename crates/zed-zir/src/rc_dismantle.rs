@@ -194,6 +194,15 @@ fn scan_region_agg_uses(
         }
     }
 
+    let tracked_outer: Vec<ValueId> = scans
+        .keys()
+        .copied()
+        .filter(|&vid| ctx.module.values.get(vid).is_some_and(|d| d.region != rid))
+        .collect();
+    let moved_child_uses = ctx
+        .liveness
+        .collect_child_uses_for_tracked(rid, &tracked_outer);
+
     let mut child_buf: Vec<RegionId> = Vec::new();
     for (pos, &nid) in node_order.iter().enumerate() {
         for &op in ctx.pre_map.get(nid).into_iter().flatten() {
@@ -202,7 +211,15 @@ fn scan_region_agg_uses(
         for (idx, &op) in ctx.post_map.get(nid).into_iter().flatten().enumerate() {
             record_rc_op_on_scans(op, Some((nid, idx)), scans);
         }
-        scan_node_agg_use(ctx, pos, nid, layouts, scans, &mut child_buf);
+        scan_node_agg_use(
+            ctx,
+            pos,
+            nid,
+            layouts,
+            &moved_child_uses,
+            scans,
+            &mut child_buf,
+        );
     }
 }
 
@@ -235,6 +252,7 @@ fn scan_node_agg_use(
     pos: usize,
     nid: NodeId,
     layouts: &BTreeMap<ValueId, AggregateOwnershipLayout>,
+    moved_child_uses: &BTreeMap<RegionId, Vec<ValueId>>,
     scans: &mut BTreeMap<ValueId, AggScan>,
     child_buf: &mut Vec<RegionId>,
 ) {
@@ -287,12 +305,23 @@ fn scan_node_agg_use(
                 sc.escaped = true;
             }
         }
-        NodeKind::ElseHandle { .. } => {
-            scan_else_node_agg(ctx, pos, node.kind, inputs, scans, child_buf);
-        }
-        _ => {
-            mark_inputs_and_children_escaped(ctx, node.kind, inputs, scans, child_buf);
-        }
+        NodeKind::ElseHandle { .. } => scan_else_node_agg(
+            ctx,
+            pos,
+            node.kind,
+            inputs,
+            moved_child_uses,
+            scans,
+            child_buf,
+        ),
+        _ => mark_inputs_and_children_escaped(
+            ctx,
+            node.kind,
+            inputs,
+            moved_child_uses,
+            scans,
+            child_buf,
+        ),
     }
 }
 
@@ -301,6 +330,7 @@ fn scan_else_node_agg(
     pos: usize,
     kind: NodeKind,
     inputs: &[ValueId],
+    moved_child_uses: &BTreeMap<RegionId, Vec<ValueId>>,
     scans: &mut BTreeMap<ValueId, AggScan>,
     child_buf: &mut Vec<RegionId>,
 ) {
@@ -313,12 +343,8 @@ fn scan_else_node_agg(
     let _ = collect_child_regions(ctx.module, kind, child_buf);
     let mut touched: BTreeSet<ValueId> = BTreeSet::new();
     for &child in child_buf.iter() {
-        for &ov in ctx
-            .liveness
-            .region(child)
-            .into_iter()
-            .flat_map(|cl| cl.outer_live_in.iter())
-        {
+        let extra = moved_child_uses.get(&child).map_or(&[][..], Vec::as_slice);
+        for &ov in ctx.liveness.top_captures(child).iter().chain(extra) {
             if scans.contains_key(&ov) {
                 touched.insert(ov);
             }
@@ -351,6 +377,7 @@ fn mark_inputs_and_children_escaped(
     ctx: &DismantleCtx<'_>,
     kind: NodeKind,
     inputs: &[ValueId],
+    moved_child_uses: &BTreeMap<RegionId, Vec<ValueId>>,
     scans: &mut BTreeMap<ValueId, AggScan>,
     child_buf: &mut Vec<RegionId>,
 ) {
@@ -362,12 +389,8 @@ fn mark_inputs_and_children_escaped(
     child_buf.clear();
     let _ = collect_child_regions(ctx.module, kind, child_buf);
     for &child in child_buf.iter() {
-        for &ov in ctx
-            .liveness
-            .region(child)
-            .into_iter()
-            .flat_map(|cl| cl.outer_live_in.iter())
-        {
+        let extra = moved_child_uses.get(&child).map_or(&[][..], Vec::as_slice);
+        for &ov in ctx.liveness.top_captures(child).iter().chain(extra) {
             if let Some(sc) = scans.get_mut(&ov) {
                 sc.escaped = true;
             }

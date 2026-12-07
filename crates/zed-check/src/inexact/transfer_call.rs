@@ -9,13 +9,11 @@ use zed_span::Span;
 use zed_syntax::ast::{Expr, ExprId};
 use zed_types::FloatKind;
 
-use super::ast_parse::{
-    expr_exact_const_rat, expr_float_kind, expr_int_interval, parse_decimal_rat_exact,
-};
+use super::ast_parse::{expr_exact_const_rat, expr_float_kind, expr_int_interval};
 use super::diag::{diag_precision_leak, diag_precision_non_removable};
 use super::lattice::{
     is_int_cast_proved_exact, is_rat_cast_proved_exact, is_rounding_fn_name,
-    is_unary_or_minmax_exact, is_widening_float_cast,
+    is_unary_or_minmax_exact, is_widening_float_cast, parse_decimal_rat_exact,
 };
 use super::transfer::{
     CallArgEval, TransferCtx, ValInfo, check_map_key_warning, join_all_call_args,
@@ -46,7 +44,14 @@ pub(super) fn transfer_call(
     {
         return builtin;
     }
-    join_all_call_args(args, table)
+    finalize_unsummarized_call(
+        ctx,
+        table,
+        expr_id,
+        span,
+        callee_name.unwrap_or("call"),
+        args,
+    )
 }
 
 /// Evaluates UFCS / `Decl::Method` / mutating method calls (`x.need_exact()`,
@@ -107,8 +112,9 @@ pub(super) fn transfer_method_call(
             out
         }
         "insert" | "get" | "contains" | "remove" => join_all_call_args(&all_args, table),
-        _ => transfer_builtin_call(ctx, table, mname, span, &all_args)
-            .unwrap_or_else(|| join_all_call_args(&all_args, table)),
+        _ => transfer_builtin_call(ctx, table, mname, span, &all_args).unwrap_or_else(|| {
+            finalize_unsummarized_call(ctx, table, expr_id, span, mname, &all_args)
+        }),
     }
 }
 
@@ -147,7 +153,30 @@ pub(super) fn transfer_infix_call(
     }
     let name = ctx.interner.resolve(op).unwrap_or("");
     transfer_builtin_call(ctx, table, name, span, &all_args)
-        .unwrap_or_else(|| join_all_call_args(&all_args, table))
+        .unwrap_or_else(|| finalize_unsummarized_call(ctx, table, expr_id, span, name, &all_args))
+}
+
+fn finalize_unsummarized_call(
+    ctx: &TransferCtx<'_>,
+    table: &mut PrecisionTable,
+    expr_id: ExprId,
+    span: Span,
+    detail: &str,
+    args: &[CallArgEval],
+) -> ValInfo {
+    let mut out = join_all_call_args(args, table);
+    if expr_float_kind(ctx.ast, ctx.typed, expr_id, ctx.interner).is_some() {
+        out.is_float = true;
+        out.rounded_from_inexact = false;
+        raise_to_ieee(
+            &mut out,
+            table,
+            PrecisionOriginKind::CallReturn,
+            span,
+            detail,
+        );
+    }
+    out
 }
 
 fn transfer_builtin_call(

@@ -9,7 +9,7 @@ use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, BinOp, CallArg, Expr, ExprId, Param};
 use zed_types::TypeId;
-use zed_types::quant::{FixedSpec, QuantSpec};
+use zed_types::quant::{FixedSpec, QuantElem, QuantSpec};
 
 use crate::env::TypedUnit;
 use crate::inexact::map_args_to_param_slots;
@@ -17,8 +17,9 @@ use crate::inexact::map_args_to_param_slots;
 use super::QuantCheckReport;
 use super::guard::{
     QuantArithOp, check_quant_assign_or_call_compat, check_quant_dequant, check_quant_fused_matmul,
-    check_quant_scalar_op, check_stochastic_rounding_seed,
+    check_quant_scalar_op, check_stochastic_rounding_seed, diag_quant_storage_only_call,
 };
+use super::parse_expr_spec::parse_quant_spec_expr;
 use super::parse_ty::QuantCarrierType;
 
 /// Quant/Fixed signature metadata for one callable declaration.
@@ -77,6 +78,8 @@ pub(super) fn check_q_binary(
         BinOp::Sub => QuantArithOp::Sub,
         BinOp::Mul => QuantArithOp::Mul,
         BinOp::Div => QuantArithOp::Div,
+        BinOp::IntDiv => QuantArithOp::IntDiv,
+        BinOp::Mod => QuantArithOp::Mod,
         BinOp::Pow => QuantArithOp::Pow,
         _ => return None,
     };
@@ -123,16 +126,14 @@ pub(super) fn check_q_call(
             }
             return None;
         }
-        if matches!(cname, "matmul" | "dot")
-            && let (Some(a), Some(b)) = (
+        if matches!(cname, "matmul" | "dot") {
+            check_fused_matmul_args(
+                cname,
                 args.first().and_then(|a| quant_spec_of(a.carrier)),
                 args.get(1).and_then(|a| quant_spec_of(a.carrier)),
-            )
-        {
-            report.checked_quant_sites += 1;
-            if let Err(doc) = check_quant_fused_matmul(a, b, span) {
-                report.diagnostics.push(*doc);
-            }
+                span,
+                report,
+            );
             return None;
         }
         if cname == "quantize" {
@@ -145,6 +146,7 @@ pub(super) fn check_q_call(
             }
             return None;
         }
+        check_storage_only_builtin_args(cname, None, args, span, report);
     }
     None
 }
@@ -172,15 +174,13 @@ pub(super) fn check_q_method(
     let mname = ctx.interner.resolve(method).unwrap_or("");
     match mname {
         "matmul" | "dot" => {
-            if let (Some(a), Some(b)) = (
+            check_fused_matmul_args(
+                mname,
                 quant_spec_of(recv),
                 args.first().and_then(|a| quant_spec_of(a.carrier)),
-            ) {
-                report.checked_quant_sites += 1;
-                if let Err(doc) = check_quant_fused_matmul(a, b, span) {
-                    report.diagnostics.push(*doc);
-                }
-            }
+                span,
+                report,
+            );
             None
         }
         "dequant" | "dequantize" => {
@@ -205,7 +205,10 @@ pub(super) fn check_q_method(
             }
             None
         }
-        _ => None,
+        _ => {
+            check_storage_only_builtin_args(mname, recv, args, span, report);
+            None
+        }
     }
 }
 
@@ -236,7 +239,11 @@ pub(super) fn check_q_infix(
     None
 }
 
-fn resolve_q_call_def(ctx: &QuantWalkCtx<'_>, eid: ExprId, callee: ExprId) -> Option<DefId> {
+pub(super) fn resolve_q_call_def(
+    ctx: &QuantWalkCtx<'_>,
+    eid: ExprId,
+    callee: ExprId,
+) -> Option<DefId> {
     if let Some(did) = ctx.typed.selected_call(eid) {
         return Some(did);
     }
@@ -252,7 +259,11 @@ fn resolve_q_call_def(ctx: &QuantWalkCtx<'_>, eid: ExprId, callee: ExprId) -> Op
     None
 }
 
-fn resolve_q_named_def(ctx: &QuantWalkCtx<'_>, eid: ExprId, name: SymId) -> Option<DefId> {
+pub(super) fn resolve_q_named_def(
+    ctx: &QuantWalkCtx<'_>,
+    eid: ExprId,
+    name: SymId,
+) -> Option<DefId> {
     if let Some(did) = ctx.typed.selected_call(eid) {
         return Some(did);
     }
@@ -293,6 +304,76 @@ fn check_q_user_call(
     sig.ret
 }
 
+fn is_non_arith_quant_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "len"
+            | "shape"
+            | "show"
+            | "Utf8String"
+            | "print"
+            | "println"
+            | "eprint"
+            | "eprintln"
+            | "typeof"
+            | "sizeof"
+            | "get"
+            | "slice"
+            | "take"
+            | "drop"
+    )
+}
+
+fn check_fused_matmul_args(
+    name: &str,
+    lhs: Option<QuantSpec>,
+    rhs: Option<QuantSpec>,
+    span: Span,
+    report: &mut QuantCheckReport,
+) {
+    match (lhs, rhs) {
+        (Some(a), Some(b)) => {
+            report.checked_quant_sites += 1;
+            if let Err(doc) = check_quant_fused_matmul(a, b, span) {
+                report.diagnostics.push(*doc);
+            }
+        }
+        (Some(q), None) | (None, Some(q)) if q.elem == QuantElem::E8M0 => {
+            report.checked_quant_sites += 1;
+            report
+                .diagnostics
+                .push(diag_quant_storage_only_call(name, q, span));
+        }
+        _ => {}
+    }
+}
+
+fn check_storage_only_builtin_args(
+    name: &str,
+    recv: Option<QuantCarrierType>,
+    args: &[QArgEval],
+    span: Span,
+    report: &mut QuantCheckReport,
+) {
+    if is_non_arith_quant_builtin(name) {
+        return;
+    }
+    let carriers = recv
+        .into_iter()
+        .chain(args.iter().filter_map(|a| a.carrier));
+    for carrier in carriers {
+        if let QuantCarrierType::Quant(qs) = carrier
+            && qs.is_storage_only()
+        {
+            report.checked_quant_sites += 1;
+            report
+                .diagnostics
+                .push(diag_quant_storage_only_call(name, qs, span));
+            return;
+        }
+    }
+}
+
 fn check_quantize_call_args(
     ast: &AstArena,
     interner: &Interner,
@@ -305,17 +386,42 @@ fn check_quantize_call_args(
         let Some(val_eid) = arg.value else {
             continue;
         };
-        if label == "to"
-            && let Some(Expr::Name(sym)) = ast.expr(val_eid)
-            && let Some(&qs) = report.quant_aliases.get(sym)
-        {
-            target_alias = Some(qs);
+        if label == "to" {
+            target_alias = parse_quantize_target_expr(ast, interner, val_eid, arg.span, report);
         }
         if label == "rounding" || label.is_empty() {
             check_quantize_rounding_arg(ast, interner, val_eid, arg.span, report);
         }
     }
     target_alias.map(QuantCarrierType::Quant)
+}
+
+fn parse_quantize_target_expr(
+    ast: &AstArena,
+    interner: &Interner,
+    val_eid: ExprId,
+    arg_span: Span,
+    report: &mut QuantCheckReport,
+) -> Option<QuantSpec> {
+    match ast.expr(val_eid)? {
+        Expr::Name(sym) => report.quant_aliases.get(sym).copied(),
+        Expr::Call { callee, args } => {
+            let Some(Expr::Name(csym)) = ast.expr(*callee) else {
+                return None;
+            };
+            if interner.resolve(*csym) != Some("Quant") {
+                return None;
+            }
+            match parse_quant_spec_expr(ast, interner, args, arg_span) {
+                Ok(spec) => Some(spec),
+                Err(doc) => {
+                    report.diagnostics.push(*doc);
+                    None
+                }
+            }
+        }
+        _ => None,
+    }
 }
 
 fn check_quantize_rounding_arg(

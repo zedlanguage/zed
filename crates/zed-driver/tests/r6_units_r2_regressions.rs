@@ -839,6 +839,7 @@ fn r2_d6_register_user_reduction_preserves_stage_grade() -> TestRes {
         Ok(FiniteFacetSpec {
             def,
             values: vec![0, 1, 2, 3],
+            domain_complete: true,
             holds: if kind == FacetKind::Evidence {
                 Some(if is_p {
                     Box::new(|e, &x| match e {

@@ -5,6 +5,7 @@
 
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
+use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{Annot, BinOp, ExprId, Param, TypeId as AstTypeId, UnaryOp};
 use zed_types::TypeNode;
@@ -12,15 +13,16 @@ use zed_types::TypeNode;
 use crate::infer_step::PunSite;
 
 use super::ast_parse::{
-    ast_type_is_float, ast_type_is_quant, extract_type_precision, precision_from_annots,
-    type_float_kind,
+    ParsedPrecisionAnnot, ast_type_is_float, ast_type_is_quant, extract_type_precision,
+    precision_from_annots, type_float_kind,
 };
 use super::diag::diag_precision_leak;
 use super::eval_expr::eval_expr_step;
 use super::eval_finish::{
-    enter_lambda, eval_pun_step, finish_annotated, finish_bind_local, finish_bind_multi,
-    finish_block, finish_call, finish_display_keys, finish_index, finish_join, finish_lambda,
-    finish_method_call, finish_record_return, finish_with_facet, record_expr_val,
+    emit_invalid_bounds, enter_lambda, eval_pun_step, finish_annotated, finish_apply_local_annots,
+    finish_bind_local, finish_bind_multi, finish_block, finish_call, finish_display_keys,
+    finish_index, finish_join, finish_lambda, finish_method_call, finish_record_return,
+    finish_with_facet, record_expr_val,
 };
 use super::flow::DeclItem;
 use super::transfer::{TransferCtx, ValInfo, transfer_binary, transfer_infix_call, transfer_unary};
@@ -44,7 +46,12 @@ pub(super) enum FlowStep {
     BindLocal {
         sym: SymId,
         ty_id: Option<AstTypeId>,
+        def_id: Option<DefId>,
         span: Span,
+    },
+    ApplyLocalAnnots {
+        span: Span,
+        parsed: ParsedPrecisionAnnot,
     },
     BindMulti(Vec<SymId>),
     BindConst(SymId, ValInfo),
@@ -178,7 +185,7 @@ fn commit_decl_result(
     {
         let slot_count = sum.propagates_param.len();
         for (i, flag) in sum.propagates_param.iter_mut().enumerate().take(slot_count) {
-            if i < 64 && (res.param_mask & (1u64 << i)) != 0 && !*flag {
+            if (res.param_mask & (1u64 << i.min(63))) != 0 && !*flag {
                 *flag = true;
                 changed = true;
             }
@@ -201,7 +208,9 @@ fn apply_decl_annots_and_ret_facets(
 ) {
     if !item.annots.is_empty() {
         let annot_refs: Vec<Annot> = item.annots.iter().map(|a| (*a).clone()).collect();
-        if let Some(lvl) = precision_from_annots(ctx.ast, ctx.interner, &annot_refs) {
+        let parsed = precision_from_annots(ctx.ast, ctx.interner, &annot_refs);
+        emit_invalid_bounds(ctx, table, &parsed.invalid_bounds);
+        if let Some(lvl) = parsed.level {
             let orig = table.origins.push_site(
                 PrecisionOriginKind::ApproxAnnot,
                 item.span,
@@ -217,6 +226,7 @@ fn apply_decl_annots_and_ret_facets(
         return;
     };
     let parsed = extract_type_precision(ctx.ast, tid, ctx.interner);
+    emit_invalid_bounds(ctx, table, &parsed.invalid_bounds);
     if ctx.emit_diags
         && let Some(req) = &parsed.upper_bound
         && !res.level.satisfies(req)
@@ -294,7 +304,7 @@ fn seed_params_into_locals(
     }
     for (i, p) in item.params.iter().enumerate() {
         let slot = i + slot_offset;
-        let val = build_param_val(ctx, table, p, param_tys.get(slot).copied(), slot);
+        let val = build_param_val(ctx, table, p, param_tys.get(slot).copied(), Some(slot));
         st.locals.insert(p.name, val);
     }
 }
@@ -304,7 +314,7 @@ pub(super) fn build_param_val(
     table: &mut PrecisionTable,
     p: &Param,
     typed_ty: Option<zed_types::TypeId>,
-    slot: usize,
+    slot: Option<usize>,
 ) -> ValInfo {
     let is_quant =
         p.ty.is_some_and(|tid| ast_type_is_quant(ctx.ast, tid, ctx.interner, ctx.quant_aliases));
@@ -316,6 +326,7 @@ pub(super) fn build_param_val(
     let parsed =
         p.ty.map(|tid| extract_type_precision(ctx.ast, tid, ctx.interner))
             .unwrap_or_default();
+    emit_invalid_bounds(ctx, table, &parsed.invalid_bounds);
     let pname = ctx.interner.resolve(p.name).unwrap_or("param");
     let (level, origin) = if is_quant {
         let orig = table.origins.push_site(
@@ -343,7 +354,7 @@ pub(super) fn build_param_val(
         origin,
         rounded_from_inexact: false,
         is_float,
-        param_mask: if slot < 64 { 1u64 << slot } else { 0 },
+        param_mask: slot.map_or(0, |s| 1u64 << s.min(63)),
     }
 }
 
@@ -361,8 +372,16 @@ fn run_flow_step<D: DeadBranchOracle>(
         FlowStep::Discard => {
             let _ = st.vals.pop();
         }
-        FlowStep::BindLocal { sym, ty_id, span } => {
-            finish_bind_local(ctx, table, st, sym, ty_id, span);
+        FlowStep::BindLocal {
+            sym,
+            ty_id,
+            def_id,
+            span,
+        } => {
+            finish_bind_local(ctx, table, st, sym, ty_id, def_id, span);
+        }
+        FlowStep::ApplyLocalAnnots { span, parsed } => {
+            finish_apply_local_annots(ctx, table, st, span, parsed);
         }
         FlowStep::BindMulti(syms) => finish_bind_multi(st, syms),
         FlowStep::BindConst(sym, val) => {

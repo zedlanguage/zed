@@ -5,6 +5,12 @@ use zed_num::{CanonF32, CanonF64, Int, Rat};
 
 use crate::error::CodecError;
 
+/// Maximum permitted decimal digit count for a text integer literal (`NEW-P1-1`).
+///
+/// Decimal-to-binary `BigInt` conversion is quadratic in digit count; larger integers
+/// serialize and decode via linear-time `#x<hex>` / `-#x<hex>` literals.
+pub(crate) const MAX_DECIMAL_DIGITS: usize = 4096;
+
 /// Streaming S-expression lexer tracking one-based `(line, col)` coordinates.
 pub(crate) struct TextLexer<'a> {
     src: &'a str,
@@ -23,6 +29,10 @@ impl<'a> TextLexer<'a> {
             line: 1,
             col: 1,
         }
+    }
+
+    pub(crate) const fn pos(&self) -> usize {
+        self.pos
     }
 
     pub(crate) fn err(&self, message: impl Into<String>) -> CodecError {
@@ -150,7 +160,7 @@ impl<'a> TextLexer<'a> {
 
     pub(crate) fn parse_int(&mut self) -> Result<Int, CodecError> {
         let tok = self.next_atom()?;
-        parse_int_str(tok).ok_or_else(|| self.err(format!("invalid integer literal `{tok}`")))
+        parse_int_checked(self, tok)
     }
 
     pub(crate) fn parse_rat(&mut self) -> Result<Rat, CodecError> {
@@ -160,10 +170,8 @@ impl<'a> TextLexer<'a> {
             Some((n, d)) => (n.strip_suffix('r').unwrap_or(n), d),
             None => (trimmed, "1"),
         };
-        let num = parse_int_str(num_s)
-            .ok_or_else(|| self.err(format!("invalid rational numerator in `{tok}`")))?;
-        let den = parse_int_str(den_s)
-            .ok_or_else(|| self.err(format!("invalid rational denominator in `{tok}`")))?;
+        let num = parse_int_checked(self, num_s)?;
+        let den = parse_int_checked(self, den_s)?;
         Rat::new(num, den).map_err(|_| self.err(format!("zero denominator in rational `{tok}`")))
     }
 
@@ -300,23 +308,49 @@ impl<'a> TextLexer<'a> {
     }
 }
 
+pub(crate) fn parse_int_checked(lex: &TextLexer<'_>, tok: &str) -> Result<Int, CodecError> {
+    let unsigned = tok
+        .strip_prefix('-')
+        .or_else(|| tok.strip_prefix('+'))
+        .unwrap_or(tok);
+    if !unsigned.starts_with("#x")
+        && unsigned.len() > MAX_DECIMAL_DIGITS
+        && unsigned.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(lex.err(format!(
+            "integer literal exceeds {MAX_DECIMAL_DIGITS} digits"
+        )));
+    }
+    parse_int_str(tok).ok_or_else(|| lex.err(format!("invalid integer literal `{tok}`")))
+}
+
 pub(crate) fn parse_int_str(tok: &str) -> Option<Int> {
     if let Ok(small) = tok.parse::<i64>() {
         return Some(Int::from(small));
     }
-    let bytes = tok.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    let digits = if bytes[0] == b'-' || bytes[0] == b'+' {
-        &bytes[1..]
+    let (neg, rest) = if let Some(r) = tok.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = tok.strip_prefix('+') {
+        (false, r)
     } else {
-        bytes
+        (false, tok)
     };
-    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+    if let Some(hex) = rest.strip_prefix("#x") {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mag = BigInt::parse_bytes(hex.as_bytes(), 16)?;
+        let signed = if neg { -mag } else { mag };
+        return Some(Int::from_bigint(signed));
+    }
+    let digits = rest.as_bytes();
+    if digits.is_empty()
+        || digits.len() > MAX_DECIMAL_DIGITS
+        || !digits.iter().all(u8::is_ascii_digit)
+    {
         return None;
     }
-    BigInt::parse_bytes(bytes, 10).map(Int::from_bigint)
+    BigInt::parse_bytes(tok.as_bytes(), 10).map(Int::from_bigint)
 }
 
 fn decode_nibble(b: u8) -> Option<u8> {

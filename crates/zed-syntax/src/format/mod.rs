@@ -4,8 +4,11 @@
 //! depth), never slices raw source text, checks `head_unsafe` at most once per
 //! head root (`O(n)` total), and guarantees `parse(format(ast)) == ast` round-trip.
 
+#![forbid(unsafe_code)]
+
 mod canon;
 mod canon_decl;
+mod canon_error;
 mod canon_expr;
 mod canon_expr_ext;
 mod canon_items;

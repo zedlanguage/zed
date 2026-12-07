@@ -1,10 +1,13 @@
 //! Iterative streaming S-expression parser for canonical [`ZirModule`] text format.
 
+mod frames;
+
 use zed_hash::Digest;
 use zed_intern::Interner;
 
+use crate::codec_bin_dec_reader::MAX_TYPE_DEPTH;
 use crate::codec_text::TEXT_FORMAT_VERSION;
-use crate::codec_text_lex::{TextLexer, parse_int_str};
+use crate::codec_text_lex::{TextLexer, parse_int_checked};
 use crate::codec_text_parse_nodes::{
     parse_const_val, parse_funcs_section, parse_nodes_section, parse_regions_section,
 };
@@ -229,9 +232,7 @@ fn parse_domain_body(lex: &mut TextLexer<'_>) -> Result<DomainSummary, CodecErro
 fn parse_opt_int(lex: &mut TextLexer<'_>) -> Result<Option<zed_num::Int>, CodecError> {
     match lex.next_atom()? {
         "none" => Ok(None),
-        tok => parse_int_str(tok)
-            .map(Some)
-            .ok_or_else(|| lex.err(format!("invalid bound `{tok}`"))),
+        tok => parse_int_checked(lex, tok).map(Some),
     }
 }
 
@@ -290,13 +291,13 @@ fn parse_cost(lex: &mut TextLexer<'_>) -> Result<CostHint, CodecError> {
 }
 
 #[derive(Clone, Copy)]
-enum UnaryTextType {
+pub(super) enum UnaryTextType {
     Array,
     Set,
     Range,
 }
 
-enum TypeFrame {
+pub(super) enum TypeFrame {
     Tuple(Vec<ZirType>),
     Unary(UnaryTextType),
     Map(Option<ZirType>),
@@ -310,9 +311,20 @@ enum TypeFrame {
     },
 }
 
+fn check_type_depth(lex: &TextLexer<'_>, stack: &[TypeFrame]) -> Result<(), CodecError> {
+    if stack.len() > MAX_TYPE_DEPTH {
+        return Err(CodecError::TypeTooDeep {
+            offset: lex.pos(),
+            max: MAX_TYPE_DEPTH,
+        });
+    }
+    Ok(())
+}
+
 fn parse_zir_type(lex: &mut TextLexer<'_>, interner: &mut Interner) -> Result<ZirType, CodecError> {
     let mut stack: Vec<TypeFrame> = Vec::new();
     let mut pending = parse_one_type_step(lex, interner, &mut stack)?;
+    check_type_depth(lex, &stack)?;
 
     loop {
         if let Some(ty) = pending.take() {
@@ -329,7 +341,8 @@ fn parse_zir_type(lex: &mut TextLexer<'_>, interner: &mut Interner) -> Result<Zi
             return Err(lex.err("incomplete type expression"));
         };
         if lex.peek_rparen() {
-            pending = finish_rparen_frame(lex, top, &mut stack)?;
+            lex.expect_rparen()?;
+            pending = frames::finish_rparen_frame(lex, top, &mut stack)?;
             continue;
         }
         if let TypeFrame::Record(fields) = top {
@@ -338,10 +351,12 @@ fn parse_zir_type(lex: &mut TextLexer<'_>, interner: &mut Interner) -> Result<Zi
             stack.push(TypeFrame::Record(fields));
             stack.push(TypeFrame::RecordField(name));
             pending = parse_one_type_step(lex, interner, &mut stack)?;
+            check_type_depth(lex, &stack)?;
             continue;
         }
         stack.push(top);
         pending = parse_one_type_step(lex, interner, &mut stack)?;
+        check_type_depth(lex, &stack)?;
     }
 }
 
@@ -401,44 +416,6 @@ fn attach_parsed_type(
         }
         Some(TypeFrame::Record(_)) => {
             Err(lex.err("expected `(\"field\" type)` inside `(record ...)`"))
-        }
-    }
-}
-
-fn finish_rparen_frame(
-    lex: &mut TextLexer<'_>,
-    top: TypeFrame,
-    stack: &mut Vec<TypeFrame>,
-) -> Result<Option<ZirType>, CodecError> {
-    match top {
-        TypeFrame::Tuple(v) => {
-            lex.expect_rparen()?;
-            Ok(Some(ZirType::Tuple(v)))
-        }
-        TypeFrame::Union(v) => {
-            lex.expect_rparen()?;
-            Ok(Some(ZirType::Union(v)))
-        }
-        TypeFrame::Record(fields) => {
-            lex.expect_rparen()?;
-            Ok(Some(ZirType::Record(fields)))
-        }
-        TypeFrame::FnParams(params) => {
-            lex.expect_rparen()?;
-            expect_head(lex, "results")?;
-            stack.push(TypeFrame::FnResults {
-                params,
-                results: Vec::new(),
-            });
-            Ok(None)
-        }
-        TypeFrame::FnResults { params, results } => {
-            lex.expect_rparen()?;
-            lex.expect_rparen()?;
-            Ok(Some(ZirType::Function { params, results }))
-        }
-        TypeFrame::Unary(_) | TypeFrame::Map(_) | TypeFrame::RecordField(_) => {
-            Err(lex.err("expected element type inside compound type"))
         }
     }
 }

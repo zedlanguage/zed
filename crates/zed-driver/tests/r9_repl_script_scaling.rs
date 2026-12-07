@@ -50,11 +50,15 @@ struct CompiledUnitJit {
 }
 
 impl CompiledUnitJit {
-    fn compile(rel: &str) -> Result<Self, Box<dyn Error>> {
+    fn compile_with_extra(rel: &str, extra: &str) -> Result<Self, Box<dyn Error>> {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .join(rel);
-        let src = fs::read_to_string(path)?;
+        let mut src = fs::read_to_string(path)?;
+        if !extra.is_empty() {
+            src.push('\n');
+            src.push_str(extra);
+        }
         let unit = compile_source(rel, &src, CompileConfig::default())?;
         assert!(!unit.has_errors(), "compile errors in `{rel}`");
         let elab = unit.elaborated().ok_or("missing elaborated unit")?;
@@ -65,6 +69,10 @@ impl CompiledUnitJit {
         };
         let jit = JitModule::compile(&elab.module, &elab.rc_plan, cfg)?;
         Ok(Self { unit, jit })
+    }
+
+    fn compile(rel: &str) -> Result<Self, Box<dyn Error>> {
+        Self::compile_with_extra(rel, "")
     }
 
     fn sym(&self, fn_name: &str) -> Result<SymId, Box<dyn Error>> {
@@ -238,10 +246,91 @@ fn assert_report(
     Ok(())
 }
 
+struct PrebuiltBytesFixture {
+    ctx: RefCell<RtContext>,
+    buf: Option<OwnedWord>,
+    baseline_live: u64,
+}
+
+impl PrebuiltBytesFixture {
+    fn new(raw: &[u8]) -> Self {
+        let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+        let buf = ctx.heap.alloc_bytes_owned(raw).ok();
+        let baseline_live = ctx.heap.live_objects();
+        assert!(buf.is_some() && baseline_live > 0);
+        Self {
+            ctx: RefCell::new(ctx),
+            buf,
+            baseline_live,
+        }
+    }
+}
+
+impl Drop for PrebuiltBytesFixture {
+    fn drop(&mut self) {
+        if let Some(word) = self.buf.take() {
+            let mut ctx = self.ctx.borrow_mut();
+            let rel = ctx.heap.release(word);
+            assert!(rel.is_ok(), "failed to release prebuilt bytes buf");
+            assert_eq!(ctx.heap.live_objects(), 0);
+        }
+    }
+}
+
+const INTERP_BENCH_EXTRA: &str = r#"
+rparse_bench_interp_cell(bs: Bytes) -> int =
+    match rparse_cell_bytes(bs, 0) {
+        #unclosedComment -> -1,
+        #unclosedString -> -2,
+        #invalidScript -> -3,
+        info -> info.token_count * 1000 + (info.alpha_hash mod 997) + 1,
+    };
+"#;
+
+fn make_interp_cell_bytes(n: usize) -> Vec<u8> {
+    let mut s = String::with_capacity(n * 16 + 16);
+    s.push_str("s = \"${a(\"x\")}\"");
+    for _ in 1..n {
+        s.push_str(" + \"${a(\"x\")}\"");
+    }
+    s.push(';');
+    s.into_bytes()
+}
+
+fn bench_interp_depth_tracking(parse: &CompiledUnitJit) -> TestRes {
+    let sym_interp = parse.sym("rparse_bench_interp_cell")?;
+    let r_interp = check_scaling(
+        "r9_script_interp_depth_64_to_512",
+        64,
+        3,
+        |n| PrebuiltBytesFixture::new(&make_interp_cell_bytes(n)),
+        |fx| {
+            let Some(buf_word) = fx.buf.as_ref() else {
+                return u64::MAX;
+            };
+            invoke_and_release_exact(
+                &parse.jit,
+                sym_interp,
+                &fx.ctx,
+                &[buf_word],
+                fx.baseline_live,
+            )
+        },
+    )?;
+    r_interp.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+    assert_report(
+        &r_interp,
+        BytesExpectation::MustAllocate,
+        LINEAR_WORK_CAP,
+        PREFERRED_RATIO,
+    )
+}
+
 #[test]
 fn r9_repl_script_pmu_scaling_and_negative_controls() -> TestRes {
     let session = CompiledUnitJit::compile("zed/tooling/repl/session.zed")?;
-    let parse = CompiledUnitJit::compile("zed/tooling/repl/parse.zed")?;
+    let parse =
+        CompiledUnitJit::compile_with_extra("zed/tooling/repl/parse.zed", INTERP_BENCH_EXTRA)?;
 
     // 1. O(1) <= 1.5x, ExpectZero (0 -> 0 B): CompileDag cache hit & unrelated cached eval.
     let sym_build_sess = session.sym("rsess_build_sized_session")?;
@@ -311,6 +400,7 @@ fn r9_repl_script_pmu_scaling_and_negative_controls() -> TestRes {
         LINEAR_WORK_CAP,
         O1_CAP,
     )?;
+    bench_interp_depth_tracking(&parse)?;
 
     // 4. Negative controls: prove quadratic work, unexpected allocation, and sublinear checks fail.
     let quad_err = check_scaling(

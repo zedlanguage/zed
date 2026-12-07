@@ -9,8 +9,9 @@ use zed_hash::FastHashSet;
 use zed_span::Span;
 
 use super::{
-    E_PRECISION_LEAK, E_PRECISION_NON_REMOVABLE, OriginArena, OriginId, OriginNode, PrecisionLevel,
-    PrecisionOriginKind, W_INEXACT_EQ, W_INEXACT_MAP_KEY, W_INEXACT_ROUNDED_EQ,
+    E_PRECISION_INVALID_APPROX, E_PRECISION_LEAK, E_PRECISION_NON_REMOVABLE, OriginArena, OriginId,
+    OriginNode, PrecisionLevel, PrecisionOriginKind, W_INEXACT_EQ, W_INEXACT_MAP_KEY,
+    W_INEXACT_ROUNDED_EQ,
 };
 
 /// Builds a compile-error [`DiagDoc`] (`E_PRECISION_LEAK`) tracing every rounding,
@@ -60,6 +61,18 @@ pub fn diag_precision_non_removable(span: Span, facet_name: &str) -> DiagDoc {
         format!("`without {facet_name}(...)` is forbidden: `{facet_name}` is a non-removable flow facet"),
     )
     .with_note("only `units`, `names`, and `order` set `removable: true`; compute in `int` or `rat` to stay `#exact`")
+}
+
+/// Builds a compile-error [`DiagDoc`] (`E_PRECISION_INVALID_APPROX`) rejecting malformed,
+/// non-constant, negative, or unknown `#approx(...)` / `@approx(...)` error bounds.
+#[must_use]
+pub fn diag_precision_invalid_approx(span: Span, detail: &str) -> DiagDoc {
+    DiagDoc::error(
+        E_PRECISION_INVALID_APPROX,
+        span,
+        format!("invalid approximate precision bounds: {detail}"),
+    )
+    .with_note("`#approx(relErr:, absErr:)` requires non-negative compile-time constant rational/float bounds")
 }
 
 /// Builds an unconditional warning [`DiagDoc`] (`W_INEXACT_EQ` or `W_INEXACT_ROUNDED_EQ`)
