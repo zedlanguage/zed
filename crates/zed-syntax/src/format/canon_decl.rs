@@ -66,6 +66,9 @@ impl CanonFmt<'_> {
                 self.push_ty(*ty, TPREC_BOUNDS);
                 self.push_char(';');
             }
+            Decl::Interface { .. } | Decl::Law { .. } | Decl::Proof { .. } => {
+                self.expand_spec_decl(id, decl, span.map_or(u32::MAX, |s| s.end.0));
+            }
             Decl::Function { .. } | Decl::Method { .. } => self.expand_callable(id, decl),
             Decl::Bind {
                 local,
@@ -144,7 +147,7 @@ impl CanonFmt<'_> {
                     self.push_static(" -> ");
                     self.push_ty(*ret, TPREC_BOUNDS);
                 }
-                self.push_fn_body(*body, tests, decl_end);
+                self.push_fn_body(id, *body, tests, decl_end);
             }
             Decl::Method {
                 local,
@@ -168,7 +171,7 @@ impl CanonFmt<'_> {
                     self.push_static(" -> ");
                     self.push_ty(*ret, TPREC_BOUNDS);
                 }
-                self.push_fn_body(*body, tests, decl_end);
+                self.push_fn_body(id, *body, tests, decl_end);
             }
             _ => {}
         }
@@ -216,6 +219,7 @@ impl CanonFmt<'_> {
                 self.push_char(';');
             }
             Stmt::Push { target, value } => self.push_stmt_push_aware(id, target, *value),
+            Stmt::Emit { target, value } => self.expand_emit(target.as_ref(), *value),
             Stmt::Expr(e) => self.push_expr_stmt(*e),
             Stmt::Decl(d) => {
                 self.block_decls.mark(*d);
@@ -293,7 +297,9 @@ impl CanonFmt<'_> {
             self.end_group();
             return;
         }
-        if fields.is_empty() {
+        let laws = self.arena.struct_laws(id);
+        let total_entries = fields.len() + laws.len();
+        if total_entries == 0 {
             self.push_static(" {}");
             self.end_group();
             return;
@@ -301,24 +307,39 @@ impl CanonFmt<'_> {
         self.push_static(" {");
         self.begin_frame();
         self.push_line();
-        let mut prev_end: Option<u32> = None;
+        let mut items: Vec<(zed_span::Span, Result<&StructField, &crate::ast::StructLaw>)> =
+            Vec::with_capacity(total_entries);
+        let mut law_idx = 0usize;
         for (i, field) in fields.iter().enumerate() {
-            let f_span = struct_field_span(field);
-            let next_bound = fields
-                .get(i + 1)
-                .map_or(struct_end, |f| struct_field_span(f).start.0);
+            while let Some(law) = laws.get(law_idx)
+                && law.insert_before == i
+            {
+                items.push((law.span, Err(law)));
+                law_idx += 1;
+            }
+            items.push((struct_field_span(field), Ok(field)));
+        }
+        for law in &laws[law_idx..] {
+            items.push((law.span, Err(law)));
+        }
+        let mut prev_end: Option<u32> = None;
+        for (i, &(e_span, entry)) in items.iter().enumerate() {
+            let next_bound = items.get(i + 1).map_or(struct_end, |(s, _)| s.start.0);
             if i > 0 {
                 self.push_line();
             }
-            self.push_drain_leading(f_span.start.0, false, prev_end, true);
-            self.push_struct_field(field);
-            if i + 1 < fields.len() {
+            self.push_drain_leading(e_span.start.0, false, prev_end, true);
+            match entry {
+                Ok(field) => self.push_struct_field(field),
+                Err(law) => self.push_struct_law(law),
+            }
+            if i + 1 < items.len() {
                 self.push_char(',');
             } else {
                 self.push_trailing_comma();
             }
-            self.push_drain_trailing(f_span.end.0, next_bound, false);
-            prev_end = Some(f_span.end.0);
+            self.push_drain_trailing(e_span.end.0, next_bound, false);
+            prev_end = Some(e_span.end.0);
         }
         self.push_drain_dangling(struct_end, prev_end);
         self.end_nest();
@@ -385,14 +406,15 @@ impl CanonFmt<'_> {
         self.push_char(';');
     }
 
-    fn push_fn_body(&mut self, body: ExprId, tests: &[TestCase], decl_end: u32) {
+    fn push_fn_body(&mut self, id: DeclId, body: ExprId, tests: &[TestCase], decl_end: u32) {
+        let has_proofs = !self.arena.decl_proofs(id).is_empty();
         if matches!(self.arena.expr(body), Some(Expr::Block { .. })) {
             self.push_char(' ');
             self.push_block_body(body);
         } else {
             self.push_static(" = ");
             self.push_expr(body, PREC_LAMBDA, false);
-            if tests.is_empty() {
+            if tests.is_empty() && !has_proofs {
                 self.push_char(';');
             }
         }
@@ -425,6 +447,7 @@ impl CanonFmt<'_> {
             self.push_char('}');
             self.end_group();
         }
+        self.push_decl_proof_trailers(id);
     }
 }
 

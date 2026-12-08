@@ -20,19 +20,22 @@ pub(crate) fn visit_compound_expr(
     scratch: &mut CaptureScratch,
 ) {
     match expr {
-        Expr::Call { callee, args } => {
-            push_call_args(eid, args, scratch);
-            scratch.push_work(CapWork::Expr(*callee));
+        Expr::Call { callee: b, args }
+        | Expr::MethodCall {
+            receiver: b, args, ..
         }
-        Expr::MethodCall { receiver, args, .. }
-        | Expr::MutMethodCall { receiver, args, .. }
-        | Expr::WithFacet {
-            base: receiver,
-            args,
-            ..
-        } => {
+        | Expr::MutMethodCall {
+            receiver: b, args, ..
+        }
+        | Expr::WithFacet { base: b, args, .. } => {
             push_call_args(eid, args, scratch);
-            scratch.push_work(CapWork::Expr(*receiver));
+            scratch.push_work(CapWork::Expr(*b));
+        }
+        Expr::Without { base, args, .. } => {
+            if let Some(a) = args {
+                push_call_args(eid, a, scratch);
+            }
+            scratch.push_work(CapWork::Expr(*base));
         }
         Expr::Tuple(items)
         | Expr::Array(items)
@@ -75,9 +78,7 @@ fn visit_control_expr(eid: ExprId, span: Span, expr: &Expr, scratch: &mut Captur
     match expr {
         Expr::Block { stmts, tail } => {
             scratch.push_work(CapWork::PopBoundScope);
-            if let Some(t) = tail {
-                scratch.push_work(CapWork::Expr(*t));
-            }
+            push_opt_expr(*tail, scratch);
             for &sid in stmts.iter().rev() {
                 scratch.push_work(CapWork::Stmt(sid));
             }
@@ -89,9 +90,7 @@ fn visit_control_expr(eid: ExprId, span: Span, expr: &Expr, scratch: &mut Captur
             scratch.push_work(CapWork::BindLambdaParams(eid));
             scratch.push_work(CapWork::PushBoundScope);
             for p in params.iter().rev() {
-                if let Some(def_e) = p.default {
-                    scratch.push_work(CapWork::Expr(def_e));
-                }
+                push_opt_expr(p.default, scratch);
             }
         }
         Expr::If {
@@ -99,9 +98,7 @@ fn visit_control_expr(eid: ExprId, span: Span, expr: &Expr, scratch: &mut Captur
             then_branch,
             else_branch,
         } => {
-            if let Some(eb) = else_branch {
-                scratch.push_work(CapWork::Expr(*eb));
-            }
+            push_opt_expr(*else_branch, scratch);
             scratch.push_work(CapWork::Expr(*then_branch));
             scratch.push_work(CapWork::Expr(*cond));
         }
@@ -126,9 +123,7 @@ fn visit_match_or_gen_expr(span: Span, expr: &Expr, scratch: &mut CaptureScratch
             for arm in arms.iter().rev() {
                 scratch.push_work(CapWork::PopBoundScope);
                 scratch.push_work(CapWork::Expr(arm.body));
-                if let Some(g) = arm.guard {
-                    scratch.push_work(CapWork::Expr(g));
-                }
+                push_opt_expr(arm.guard, scratch);
                 scratch.push_work(CapWork::Pat(arm.pat));
                 scratch.push_work(CapWork::PushBoundScope);
             }
@@ -155,9 +150,7 @@ fn push_for_work(
 ) {
     scratch.push_work(CapWork::PopBoundScope);
     scratch.push_work(CapWork::Expr(body));
-    if let Some(g) = guard {
-        scratch.push_work(CapWork::Expr(g));
-    }
+    push_opt_expr(guard, scratch);
     for g in gens.iter().rev() {
         for b in g.binders.iter().rev() {
             if let BindTarget::Name(sym) = *b {
@@ -167,6 +160,12 @@ fn push_for_work(
         scratch.push_work(CapWork::Expr(g.iter));
     }
     scratch.push_work(CapWork::PushBoundScope);
+}
+
+fn push_opt_expr(opt: Option<ExprId>, scratch: &mut CaptureScratch) {
+    if let Some(e) = opt {
+        scratch.push_work(CapWork::Expr(e));
+    }
 }
 
 fn push_call_args(eid: ExprId, args: &[CallArg], scratch: &mut CaptureScratch) {
@@ -238,6 +237,10 @@ pub(crate) fn visit_stmt(
         }
         Stmt::Expr(e) | Stmt::While(e) | Stmt::Until(e) => scratch.push_work(CapWork::Expr(*e)),
         Stmt::Push { target, value } => push_push_work(target, *value, scratch),
+        Stmt::Emit { target, value } => match target {
+            Some(t) => push_push_work(t, *value, scratch),
+            None => scratch.push_work(CapWork::Expr(*value)),
+        },
         Stmt::Initial { target, value, .. } => {
             let span = inputs.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
             push_initial_work(target, *value, span, scratch);

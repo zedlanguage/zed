@@ -86,7 +86,14 @@ pub(super) fn walk_all_body_items(
 
 pub(super) fn stmt_is_non_primed_push(ast: &AstArena, sid: StmtId, interner: &Interner) -> bool {
     match ast.stmt(sid) {
-        Some(Stmt::Push { target, .. }) => !is_primed_loop_push(target, interner),
+        Some(
+            Stmt::Push { target, .. }
+            | Stmt::Emit {
+                target: Some(target),
+                ..
+            },
+        ) => !is_primed_loop_push(target, interner),
+        Some(Stmt::Emit { target: None, .. }) => true,
         Some(&Stmt::Decl(mut did)) => {
             while let Some(Decl::Annotated { decl, .. }) = ast.decl(did) {
                 did = *decl;
@@ -110,8 +117,16 @@ pub(crate) fn push_stmt_body_exprs(ast: &AstArena, sid: StmtId, stack: &mut Vec<
         | Stmt::While(value)
         | Stmt::Until(value)
         | Stmt::Expr(value)
+        | Stmt::Emit {
+            target: None,
+            value,
+        }
         | Stmt::IndexedDef { value, .. } => stack.push(*value),
-        Stmt::Push { target, value } => {
+        Stmt::Push { target, value }
+        | Stmt::Emit {
+            target: Some(target),
+            value,
+        } => {
             stack.push(*value);
             stack.extend(target.keys.iter().copied());
         }
@@ -312,6 +327,16 @@ fn push_control_and_call_children(expr: &Expr, out: &mut Vec<ExprId>) {
             for a in args {
                 if let Some(v) = a.value {
                     out.push(v);
+                }
+            }
+        }
+        Expr::Without { base, args, .. } => {
+            out.push(*base);
+            if let Some(call_args) = args {
+                for a in call_args {
+                    if let Some(v) = a.value {
+                        out.push(v);
+                    }
                 }
             }
         }

@@ -36,7 +36,13 @@ impl Parser<'_> {
                 TokenKind::RBrace
                     | TokenKind::Annot(_)
                     | TokenKind::Kw(
-                        Keyword::Import | Keyword::Struct | Keyword::Type | Keyword::Local,
+                        Keyword::Import
+                            | Keyword::Struct
+                            | Keyword::Type
+                            | Keyword::Interface
+                            | Keyword::Law
+                            | Keyword::Proof
+                            | Keyword::Local,
                     )
             ) {
                 return;
@@ -68,7 +74,11 @@ impl Parser<'_> {
                 k,
                 TokenKind::RBrace
                     | TokenKind::Kw(
-                        Keyword::Initial | Keyword::While | Keyword::Until | Keyword::Break
+                        Keyword::Initial
+                            | Keyword::Emit
+                            | Keyword::While
+                            | Keyword::Until
+                            | Keyword::Break
                     )
             ) {
                 return;

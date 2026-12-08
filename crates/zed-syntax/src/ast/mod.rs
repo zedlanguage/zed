@@ -12,13 +12,15 @@ mod gen_ast;
 mod gen_dot;
 mod gen_walk;
 mod gen_walk_expr;
+mod spec_meta;
 mod ty_pat;
 
 use zed_intern::SymId;
 use zed_span::Span;
 
 pub use decl::{
-    Annot, BindTarget, Decl, ImportKind, PushTarget, Stmt, StructField, TestCase, TypeParamDecl,
+    Annot, BindTarget, Decl, ImportKind, InterfaceMember, PushTarget, Stmt, StructField, TestCase,
+    TypeParamDecl,
 };
 pub use dot_assign::{BindDestructShape, DotBindMeta, IfStyle, RecDestructField, SyntaxMode};
 pub use expr::{
@@ -31,6 +33,7 @@ pub use gen_ast::{
     analyze_loop_syntax, extract_mut_root_var, is_primed_name, primed_base_name,
 };
 pub use gen_dot::{DotLoopSyntaxSummary, analyze_loop_syntax_ext};
+pub use spec_meta::StructLaw;
 pub use ty_pat::{
     ArrowParam, BracketRefineItem, FloatClass, MeasureConstraint, Pat, PatField, RefineCmpOp,
     RefineMeasure, ShapeDim, Type, TypeArg, TypeBound, TypeFacet, TypeField, TypeWhereRefine,
@@ -85,6 +88,7 @@ pub struct AstArena {
     decl_param_pats: Vec<((DeclId, u32), PatId)>,
     dot_assign: dot_assign::DotAssignTables,
     type_refines: ty_pat::TypeRefineTables,
+    spec_meta: spec_meta::SpecMetaTables,
 }
 
 impl AstArena {
@@ -118,6 +122,7 @@ impl AstArena {
             decl_param_pats: Vec::new(),
             dot_assign: dot_assign::DotAssignTables::new(),
             type_refines: ty_pat::TypeRefineTables::new(),
+            spec_meta: spec_meta::SpecMetaTables::new(),
         }
     }
 

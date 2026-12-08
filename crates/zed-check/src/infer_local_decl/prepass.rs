@@ -86,6 +86,11 @@ fn prepass_block_decls(env: &mut TypeEnv, inputs: &CheckInputs<'_>, stmts: &[Stm
                     struct_decls.push(d);
                 }
             }
+            Some(Decl::Interface { name, members, .. }) => {
+                crate::infer_decl::spec_decls::register_and_lower_interface(
+                    env, inputs, did, *name, members,
+                );
+            }
             Some(Decl::Function { name, .. }) => {
                 if let Some(d) = inputs.resolved.decl_def(did)
                     && !env.fn_sigs.contains_key(&d)

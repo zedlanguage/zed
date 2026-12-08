@@ -268,7 +268,8 @@ impl BodyWalker<'_> {
             Expr::Unary { operand: op, .. }
             | Expr::Is { expr: op, .. }
             | Expr::SafeField { receiver: op, .. }
-            | Expr::ReadFacet { receiver: op, .. } => push_non_tail(*op, stack),
+            | Expr::ReadFacet { receiver: op, .. }
+            | Expr::Without { base: op, .. } => push_non_tail(*op, stack),
             Expr::Tuple(xs) => {
                 self.out.has_heap_alloc |= !xs.is_empty();
                 push_exprs_rev(xs, stack);

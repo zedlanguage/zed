@@ -213,15 +213,24 @@ pub(crate) fn enter_must_consume_expr(
     span: Span,
     work: &mut Vec<LowerStep>,
 ) -> Result<(), ElabError> {
-    let Some((tag, base)) = unwrap_must_consume_facet(ctx.ast, eid, ctx.interner) else {
-        return Err(ElabError::UnsupportedExpr {
-            kind: "non-R1 expression",
-            span,
-        });
-    };
-    work.push(LowerStep::FinishMustConsume(tag, span));
-    work.push(LowerStep::EnterExpr(base));
-    Ok(())
+    if let Some((tag, base)) = unwrap_must_consume_facet(ctx.ast, eid, ctx.interner) {
+        work.push(LowerStep::FinishMustConsume(tag, span));
+        work.push(LowerStep::EnterExpr(base));
+        return Ok(());
+    }
+    if let Some(zed_syntax::ast::Expr::WithFacet { base, facet, .. }) = ctx.ast.expr(eid)
+        && matches!(
+            ctx.interner.resolve(*facet),
+            Some("units" | "assumedUnits" | "names" | "order" | "taint" | "inexact")
+        )
+    {
+        work.push(LowerStep::EnterExpr(*base));
+        return Ok(());
+    }
+    Err(ElabError::UnsupportedExpr {
+        kind: "non-R1 expression",
+        span,
+    })
 }
 
 pub(crate) fn finish_must_consume(

@@ -228,6 +228,10 @@ fn lower_kctrl_expr(
         Expr::WithFacet { .. } => {
             crate::elab::kernel_bridge_with::enter_kmust_consume(ctx, eid, span, work)
         }
+        Expr::Without { base, .. } => {
+            work.push(KStep::EnterExpr(base));
+            Ok(())
+        }
         _ => Err(ElabError::UnsupportedExpr {
             kind: "non-R1 kernel expression",
             span,

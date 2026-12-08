@@ -203,6 +203,9 @@ impl WalkCtx<'_> {
                 type_params,
                 ty,
             } => self.step_type_alias_decl(id, *local, *name, type_params, *ty, is_top, span, work),
+            Decl::Interface { .. } | Decl::Law { .. } | Decl::Proof { .. } => {
+                self.step_spec_decl(id, decl, is_top, span, work);
+            }
             Decl::Bind {
                 local,
                 targets,
@@ -382,6 +385,7 @@ impl WalkCtx<'_> {
             }
         }
         self.schedule_callable(
+            id,
             ScopeKind::Method,
             params,
             ret_ty,
@@ -419,6 +423,7 @@ impl WalkCtx<'_> {
             self.enter_active_decl(def_id);
         }
         work.push(Work::ExitScope);
+        self.push_struct_laws(self.arena.struct_laws(id), work);
         for (f_idx, field) in fields.iter().enumerate().rev() {
             match field {
                 StructField::Typed {

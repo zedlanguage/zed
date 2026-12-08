@@ -289,24 +289,27 @@ fn push_compound_owned(
             work.extend(params.iter().filter_map(|p| p.default.map(|e| (e, owner))));
             work.push((*body, owner));
         }
+        Expr::Without { base, args, .. } => {
+            work.push((*base, owner));
+            work.extend(
+                args.iter()
+                    .flatten()
+                    .filter_map(|x| x.value.map(|e| (e, owner))),
+            );
+        }
         Expr::Block { stmts, tail } => {
-            for &sid in stmts {
-                push_stmt_exprs(ast, sid, owner, work);
-            }
-            if let Some(t) = tail {
-                work.push((*t, owner));
-            }
+            stmts
+                .iter()
+                .for_each(|&sid| push_stmt_exprs(ast, sid, owner, work));
+            work.extend(tail.map(|t| (t, owner)));
         }
         Expr::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            work.push((*cond, owner));
-            work.push((*then_branch, owner));
-            if let Some(eb) = else_branch {
-                work.push((*eb, owner));
-            }
+            work.extend([(*cond, owner), (*then_branch, owner)]);
+            work.extend(else_branch.map(|eb| (eb, owner)));
         }
         Expr::Else { expr, arms } => {
             work.push((*expr, owner));

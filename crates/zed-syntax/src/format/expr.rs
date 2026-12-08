@@ -69,6 +69,9 @@ impl Fmt<'_> {
             Expr::WithFacet { base, facet, args } => {
                 self.expand_with_facet(id, *base, *facet, args, ind);
             }
+            Expr::Without { base, facet, args } => {
+                self.expand_without(id, *base, *facet, args.as_deref(), ind);
+            }
             Expr::For { gens, guard, body } => self.expand_for(gens, *guard, *body, ind),
             Expr::Loop { step_var, body } => self.expand_loop(*step_var, *body, ind),
             Expr::ParBool { op, operands } => self.expand_par_bool(*op, operands, ind),

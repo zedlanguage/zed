@@ -8,6 +8,10 @@ use zed_num::Int;
 use zed_syntax::ast::{BindTarget, ExprId, StmtId};
 use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
+use crate::elab::block_elab::stdio_push::{
+    collect_region_ports, emit_if_gamma_with_ports, ensure_zir_port_state,
+    inherit_parent_port_states, seed_region_ports,
+};
 use crate::elab::lower_expr_step::{ZirLowerer, pop_val};
 pub(crate) use crate::elab::lower_gen::for_theta::{
     emit_for_step_lt, finish_for_theta, for_acc_fact, for_carried_specs,
@@ -118,36 +122,12 @@ pub(crate) fn setup_for_theta_entry(
 ) -> bool {
     let int_f = EdgeFact::typed(ZirType::Int);
     let bool_f = EdgeFact::typed(ZirType::Bool);
-    if st.iter_can_atom {
-        let owner = st.parent;
-        let is_atom = ctx.emit_prim(
-            owner,
-            PrimOp::IsAnyAtom,
-            &[raw_iter_val],
-            bool_f.clone(),
-            st.span,
-        );
-        let (br_ok, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-        let (br_err, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-        if st.inherited_acc.is_some() {
-            let dummy_acc = st.inherited_acc.unwrap_or(raw_iter_val);
-            let tv = ctx.emit_const(br_err, ConstVal::Bool(true), bool_f.clone(), st.span);
-            let tup = ctx.emit_prim(
-                br_err,
-                PrimOp::TupleMake,
-                &[dummy_acc, tv, raw_iter_val],
-                EdgeFact::unknown(),
-                st.span,
-            );
-            ctx.set_region_results(br_err, &[tup]);
-        } else {
-            ctx.set_region_results(br_err, &[raw_iter_val]);
-        }
-        st.iter_guard = Some((owner, is_atom, br_ok, br_err));
-        st.parent = br_ok;
-        ctx.cur_region = br_ok;
+    for &p in &st.port_syms {
+        ensure_zir_port_state(ctx, st.parent, p, st.span);
     }
-
+    if st.iter_can_atom {
+        open_for_iter_atom_guard(ctx, st, raw_iter_val);
+    }
     let parent = st.parent;
     let (iter_src, len_val) = prepare_iter_src_and_len(ctx, st, parent, raw_iter_val);
     let zero = ctx.emit_const(parent, ConstVal::Int(Int::from(0)), int_f, st.span);
@@ -167,10 +147,13 @@ pub(crate) fn setup_for_theta_entry(
     let init_stopped = ctx.emit_const(parent, ConstVal::Bool(false), bool_f.clone(), st.span);
     let init_err = ctx.emit_const(parent, ConstVal::Unit, EdgeFact::unknown(), st.span);
     st.enter_pred = ctx.emit_prim(parent, PrimOp::Lt, &[zero, len_val], bool_f, st.span);
-    st.outer_fwd = [zero, len_val, iter_src, init_acc, init_stopped, init_err];
+    st.outer_fwd = vec![zero, len_val, iter_src, init_acc, init_stopped, init_err];
+    collect_region_ports(ctx, parent, &st.port_syms, &mut st.outer_fwd);
     let specs = for_carried_specs(st);
     let (br_zero, pz) = ctx.create_region(RegionKind::GammaBranch, &specs);
-    ctx.set_region_results(br_zero, &[pz[3], pz[4], pz[5]]);
+    let mut zres = vec![pz[3], pz[4], pz[5]];
+    zres.extend_from_slice(&pz[6..]);
+    ctx.set_region_results(br_zero, &zres);
     let (br_run, _) = ctx.create_region(RegionKind::GammaBranch, &specs);
     let (theta_body, tp) = ctx.create_region(RegionKind::ThetaBody, &specs);
     st.br_zero = br_zero;
@@ -178,11 +161,49 @@ pub(crate) fn setup_for_theta_entry(
     st.theta_body = theta_body;
     st.cur_reg = theta_body;
     st.cur_params = [tp[0], tp[1], tp[2], tp[3], tp[4], tp[5]];
+    seed_region_ports(ctx, theta_body, &st.port_syms, &tp, 6);
 
     ctx.cur_region = theta_body;
     st.scope_mark = ctx.mark_scope();
     bind_for_elem(ctx, st);
     true
+}
+
+fn open_for_iter_atom_guard(
+    ctx: &mut ZirLowerer<'_>,
+    st: &mut ForLowerState,
+    raw_iter_val: ValueId,
+) {
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let owner = st.parent;
+    let is_atom = ctx.emit_prim(
+        owner,
+        PrimOp::IsAnyAtom,
+        &[raw_iter_val],
+        bool_f.clone(),
+        st.span,
+    );
+    let (br_ok, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    let (br_err, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    inherit_parent_port_states(ctx, owner, br_ok);
+    inherit_parent_port_states(ctx, owner, br_err);
+    if st.inherited_acc.is_some() {
+        let dummy_acc = st.inherited_acc.unwrap_or(raw_iter_val);
+        let tv = ctx.emit_const(br_err, ConstVal::Bool(true), bool_f, st.span);
+        let tup = ctx.emit_prim(
+            br_err,
+            PrimOp::TupleMake,
+            &[dummy_acc, tv, raw_iter_val],
+            EdgeFact::unknown(),
+            st.span,
+        );
+        ctx.set_region_results(br_err, &[tup]);
+    } else {
+        ctx.set_region_results(br_err, &[raw_iter_val]);
+    }
+    st.iter_guard = Some((owner, is_atom, br_ok, br_err));
+    st.parent = br_ok;
+    ctx.cur_region = br_ok;
 }
 
 fn prepare_iter_src_and_len(
@@ -240,7 +261,7 @@ pub(crate) fn close_for_iter_atom_guard(
         ctx.set_region_results(br_ok, &[ok_v]);
         ctx.cur_region = owner;
         let out_f = EdgeFact::unknown();
-        let merged = ctx.emit_gamma(owner, is_atom, &[], &[br_ok, br_err], &out_f, st.span);
+        let merged = emit_if_gamma_with_ports(ctx, owner, is_atom, br_ok, br_err, &out_f, st.span);
         vals.push(merged);
     }
 }
@@ -435,10 +456,9 @@ pub(crate) fn open_for_gamma(
         (c, s)
     };
     let err_v = err_override.unwrap_or(ps[5]);
-    ctx.set_region_results(
-        skip_br,
-        &[cont, next_i, ps[1], ps[2], ps[3], stopped, err_v],
-    );
+    let mut sres = vec![cont, next_i, ps[1], ps[2], ps[3], stopped, err_v];
+    sres.extend_from_slice(&ps[6..]);
+    ctx.set_region_results(skip_br, &sres);
 
     let (run_br, pr) = ctx.create_region(RegionKind::GammaBranch, &specs);
     let (false_br, true_br) = if skip_is_true_branch {
@@ -446,14 +466,17 @@ pub(crate) fn open_for_gamma(
     } else {
         (skip_br, run_br)
     };
+    let mut fwd = st.cur_params.to_vec();
+    collect_region_ports(ctx, st.cur_reg, &st.port_syms, &mut fwd);
     st.gammas.push(ForGuardGamma {
         parent: st.cur_reg,
         pred,
-        fwd: st.cur_params,
+        fwd,
         false_br,
         true_br,
     });
     st.cur_reg = run_br;
     ctx.cur_region = run_br;
     st.cur_params = [pr[0], pr[1], pr[2], pr[3], pr[4], pr[5]];
+    seed_region_ports(ctx, run_br, &st.port_syms, &pr, 6);
 }

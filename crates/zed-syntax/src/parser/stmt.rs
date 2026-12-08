@@ -21,7 +21,14 @@ impl Parser<'_> {
         }
         if matches!(
             self.peek(),
-            TokenKind::Kw(Keyword::Import | Keyword::Struct | Keyword::Type)
+            TokenKind::Kw(
+                Keyword::Import
+                    | Keyword::Struct
+                    | Keyword::Type
+                    | Keyword::Interface
+                    | Keyword::Law
+                    | Keyword::Proof
+            )
         ) || self.looks_like_function_decl()
             || self.looks_like_method_decl()
             || self.looks_like_signature()
@@ -94,7 +101,15 @@ impl Parser<'_> {
         }
         let is_non_expr_decl = matches!(
             self.peek(),
-            TokenKind::Kw(Keyword::Local | Keyword::Import | Keyword::Struct | Keyword::Type)
+            TokenKind::Kw(
+                Keyword::Local
+                    | Keyword::Import
+                    | Keyword::Struct
+                    | Keyword::Type
+                    | Keyword::Interface
+                    | Keyword::Law
+                    | Keyword::Proof
+            )
         ) || self.looks_like_method_decl()
             || self.looks_like_function_decl()
             || self.looks_like_indexed_def_at(self.pos)
@@ -104,35 +119,13 @@ impl Parser<'_> {
             || self.looks_like_signature();
         if is_non_expr_decl {
             let inner = self.parse_decl_unannotated();
-            let span = start.merge(self.prev_span());
-            let id = self.arena.alloc_decl(
-                Decl::Annotated {
-                    annots,
-                    decl: inner,
-                },
-                span,
-            );
-            for (idx, dirs) in annot_dirs.iter().enumerate() {
-                self.attach_annot_sort_dirs(id, u32::try_from(idx).unwrap_or(u32::MAX), dirs);
-            }
-            return BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Decl(id), span));
+            return self.finish_annotated_decl_stmt(start, annots, &annot_dirs, inner);
         }
         let expr = self.parse_expr();
         if self.eat(TokenKind::Semi).is_some() {
             let expr_span = self.arena.expr_span(expr).unwrap_or(start);
             let inner = self.arena.alloc_decl(Decl::Expr(expr), expr_span);
-            let span = start.merge(self.prev_span());
-            let id = self.arena.alloc_decl(
-                Decl::Annotated {
-                    annots,
-                    decl: inner,
-                },
-                span,
-            );
-            for (idx, dirs) in annot_dirs.iter().enumerate() {
-                self.attach_annot_sort_dirs(id, u32::try_from(idx).unwrap_or(u32::MAX), dirs);
-            }
-            return BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Decl(id), span));
+            return self.finish_annotated_decl_stmt(start, annots, &annot_dirs, inner);
         }
         let span = start.merge(self.prev_span());
         let wrapped = self
@@ -149,6 +142,23 @@ impl Parser<'_> {
             self.sync_to_stmt();
             BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Expr(wrapped), span))
         }
+    }
+
+    fn finish_annotated_decl_stmt(
+        &mut self,
+        start: zed_span::Span,
+        annots: Vec<crate::ast::Annot>,
+        annot_dirs: &[Vec<(u32, crate::ast::SortDir)>],
+        decl: crate::ast::DeclId,
+    ) -> BlockItem {
+        let span = start.merge(self.prev_span());
+        let id = self
+            .arena
+            .alloc_decl(Decl::Annotated { annots, decl }, span);
+        for (idx, dirs) in annot_dirs.iter().enumerate() {
+            self.attach_annot_sort_dirs(id, u32::try_from(idx).unwrap_or(u32::MAX), dirs);
+        }
+        BlockItem::Stmt(self.arena.alloc_stmt(Stmt::Decl(id), span))
     }
 
     fn try_parse_leading_stmt(
@@ -173,6 +183,7 @@ impl Parser<'_> {
                 Some(self.arena.alloc_stmt(Stmt::Return(vals), span))
             }
             TokenKind::Kw(Keyword::Initial) => Some(self.parse_initial_stmt(start)),
+            TokenKind::Kw(Keyword::Emit) => Some(self.parse_emit_stmt(start)),
             TokenKind::Kw(Keyword::While) => Some(self.parse_while_stmt()),
             TokenKind::Kw(Keyword::Until) => Some(self.parse_until_stmt()),
             TokenKind::Kw(Keyword::Break) => Some(self.parse_break_stmt()),

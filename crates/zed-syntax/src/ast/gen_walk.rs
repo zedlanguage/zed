@@ -318,6 +318,12 @@ impl LoopWalker<'_> {
                 self.record_push_target(target, top_level, id, span, in_nested_for);
                 self.push_expr(*value, in_nested_for);
             }
+            Stmt::Emit { target, value } => {
+                if let Some(t) = target {
+                    self.record_push_target(t, top_level, id, span, in_nested_for);
+                }
+                self.push_expr(*value, in_nested_for);
+            }
             Stmt::Expr(expr) => self.work.push(WalkTask::Expr {
                 id: *expr,
                 in_nested_for,
@@ -417,6 +423,9 @@ impl LoopWalker<'_> {
             | Decl::Method { .. }
             | Decl::Struct { .. }
             | Decl::TypeAlias { .. }
+            | Decl::Interface { .. }
+            | Decl::Law { .. }
+            | Decl::Proof { .. }
             | Decl::Import { .. }
             | Decl::UnitAnnot(_)
             | Decl::Signature { .. }

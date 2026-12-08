@@ -349,7 +349,13 @@ impl OrderCapBuilder<'_> {
     ) {
         let sp = self.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
         let target = match self.ast.stmt(sid) {
-            Some(Stmt::Push { target, .. }) => Some(target),
+            Some(
+                Stmt::Push { target, .. }
+                | Stmt::Emit {
+                    target: Some(target),
+                    ..
+                },
+            ) => Some(target),
             Some(&Stmt::Decl(mut did)) => {
                 while let Some(Decl::Annotated { decl, .. }) = self.ast.decl(did) {
                     did = *decl;

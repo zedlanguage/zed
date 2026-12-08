@@ -243,6 +243,7 @@ pub(super) fn collect_block_items(
                 | Stmt::Until(value)
                 | Stmt::Expr(value)
                 | Stmt::Push { value, .. }
+                | Stmt::Emit { value, .. }
                 | Stmt::IndexedDef { value, .. },
             ) => items.push((None, *value)),
             Some(Stmt::Return(vs)) => {

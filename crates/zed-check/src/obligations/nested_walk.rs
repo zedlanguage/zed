@@ -95,7 +95,14 @@ fn push_stmt_exprs(ast: &AstArena, sid: StmtId, out: &mut Vec<ExprId>) {
         return;
     };
     match stmt {
-        Stmt::Expr(e) | Stmt::Bind { value: e, .. } | Stmt::While(e) | Stmt::Until(e) => {
+        Stmt::Expr(e)
+        | Stmt::Bind { value: e, .. }
+        | Stmt::While(e)
+        | Stmt::Until(e)
+        | Stmt::Emit {
+            target: None,
+            value: e,
+        } => {
             out.push(*e);
         }
         Stmt::Initial { target, value, .. } => {
@@ -107,7 +114,11 @@ fn push_stmt_exprs(ast: &AstArena, sid: StmtId, out: &mut Vec<ExprId>) {
             }
         }
         Stmt::Return(vs) => out.extend(vs.iter().rev().copied()),
-        Stmt::Push { target, value } => {
+        Stmt::Push { target, value }
+        | Stmt::Emit {
+            target: Some(target),
+            value,
+        } => {
             out.push(*value);
             out.extend(target.keys.iter().rev().copied());
         }

@@ -326,7 +326,7 @@ pub(super) fn step_stmt(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: StmtId
             };
             stack.push(Task::Expr(*v, stmt_role));
         }
-        Stmt::While(v) | Stmt::Until(v) => {
+        Stmt::While(v) | Stmt::Until(v) | Stmt::Emit { value: v, .. } => {
             stack.push(Task::Expr(*v, UseRole::PureValue));
         }
         Stmt::IndexedDef {

@@ -122,6 +122,9 @@ fn hash_step_expr_range_with(
         Expr::WithFacet { base, facet, args } => {
             hash_with_facet_expr(*base, *facet, args, interner, h, work);
         }
+        Expr::Without { base, facet, args } => {
+            crate::walk_spec::hash_without_expr(*base, *facet, args.as_deref(), interner, h, work);
+        }
         other => hash_step_expr_ctrl(other, h, work),
     }
 }

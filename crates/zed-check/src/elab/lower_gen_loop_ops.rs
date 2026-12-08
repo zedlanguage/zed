@@ -11,6 +11,7 @@ use zed_syntax::ast::ExprId;
 use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, ValueId, ZirType};
 
 use crate::elab::block_elab::LoopBodyMode;
+use crate::elab::block_elab::stdio_push::with_port_facts;
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, pop_val};
 use crate::elab::lower_gen::finish_ops::BareEvalSite;
 pub(crate) use crate::elab::lower_gen::loop_guards::{
@@ -64,12 +65,14 @@ pub(crate) fn new_loop_lower_state(
         EdgeFact::typed(ZirType::Unit)
     };
     let (ring_offset_by_gv, hist_state_fact) = build_ring_offsets(&parsed, &gen_facts);
-    let (carried_facts, theta_res_facts) = build_loop_carried_facts(
+    let (carried_base, theta_base) = build_loop_carried_facts(
         &gen_state_fact,
         &locals_state_fact,
         &frames_state_fact,
         &hist_state_fact,
     );
+    let carried_facts = with_port_facts(&carried_base, &parsed.port_syms);
+    let theta_res_facts = with_port_facts(&theta_base, &parsed.port_syms);
     let has_barriers = !plan.checkpoints.checkpoints.is_empty();
     let any_guard_fallible = parsed
         .while_conds
@@ -129,8 +132,8 @@ struct LoopStateSeed {
     frames_state_fact: EdgeFact,
     ring_offset_by_gv: Vec<Option<u32>>,
     hist_state_fact: EdgeFact,
-    carried_facts: [EdgeFact; 8],
-    theta_res_facts: [EdgeFact; 9],
+    carried_facts: Vec<EdgeFact>,
+    theta_res_facts: Vec<EdgeFact>,
 }
 
 fn init_empty_loop_state(s: LoopStateSeed) -> LoopLowerState {

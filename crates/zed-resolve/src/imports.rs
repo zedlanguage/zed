@@ -48,22 +48,20 @@ pub(crate) fn collect_top_decls(
                 fields,
                 ..
             } => register_top_struct(ctx, id, *name, *local, span, fields, exports),
-            Decl::TypeAlias { local, name, .. } => {
+            Decl::TypeAlias { local, name, .. } | Decl::Interface { local, name, .. } => {
                 register_top_type_alias(ctx, id, *name, *local, span, exports);
             }
+            Decl::Law { local, name, .. }
+            | Decl::Proof {
+                local,
+                name: Some(name),
+                ..
+            } => register_top_spec(ctx, id, *name, *local, span, exports),
             Decl::Bind { local, targets, .. } => {
                 for &target in targets {
                     if let BindTarget::Name(sym) = target {
-                        register_top_value(
-                            ctx,
-                            id,
-                            sym,
-                            DefKind::Value,
-                            *local,
-                            span,
-                            false,
-                            exports,
-                        );
+                        let k = DefKind::Value;
+                        register_top_value(ctx, id, sym, k, *local, span, false, exports);
                     }
                 }
             }
@@ -73,6 +71,7 @@ pub(crate) fn collect_top_decls(
             Decl::Signature { local, name, .. } => deferred_sigs.push((id, *local, *name, span)),
             Decl::Import { .. }
             | Decl::Push { .. }
+            | Decl::Proof { name: None, .. }
             | Decl::Annotated { .. }
             | Decl::UnitAnnot(_)
             | Decl::Expr(_)
@@ -108,6 +107,31 @@ fn register_top_struct(
                 exports.add_public_type(name, struct_def);
             }
             register_struct_fields(ctx, struct_def, fields);
+        }
+        Err(err) => ctx.errors.push(err),
+    }
+}
+
+fn register_top_spec(
+    ctx: &mut WalkCtx<'_>,
+    decl_id: DeclId,
+    name: SymId,
+    local: bool,
+    span: Span,
+    exports: &mut UnitExports,
+) {
+    let vis = vis_of(local);
+    match ctx
+        .env
+        .define_value(name, DefKind::Value, vis, span, true, false)
+    {
+        Ok(def_id) => {
+            ctx.record_decl_def(decl_id, def_id);
+            if local {
+                exports.add_local_value(name);
+            } else {
+                exports.add_public_value(name, def_id);
+            }
         }
         Err(err) => ctx.errors.push(err),
     }

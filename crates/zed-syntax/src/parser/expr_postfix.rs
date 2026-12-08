@@ -323,11 +323,15 @@ impl Parser<'_> {
             TokenKind::Semi
             | TokenKind::Dot
             | TokenKind::Underscore
-            | TokenKind::Kw(Keyword::Local | Keyword::Import | Keyword::Struct | Keyword::Type)
-                if allow_decl_or_semi =>
-            {
-                true
-            }
+            | TokenKind::Kw(
+                Keyword::Local
+                | Keyword::Import
+                | Keyword::Struct
+                | Keyword::Type
+                | Keyword::Interface
+                | Keyword::Law
+                | Keyword::Proof,
+            ) if allow_decl_or_semi => true,
             k => can_start_annot_operand(k),
         }
     }

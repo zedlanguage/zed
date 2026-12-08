@@ -43,6 +43,9 @@ impl CanonFmt<'_> {
                 self.push_sym(*facet);
                 self.push_expr_call_args(id, args);
             }
+            Expr::Without { base, facet, args } => {
+                self.expand_without(id, *base, *facet, args.as_deref());
+            }
             Expr::For { gens, guard, body } => self.expand_for(gens, *guard, *body),
             Expr::Loop { step_var, body } => {
                 self.push_static("loop ");

@@ -179,7 +179,7 @@ fn collect_active_stmts(
                 }
                 stmt_defs_local.push(defs);
             }
-            Stmt::Push { .. } | Stmt::Expr(_) => {
+            Stmt::Push { .. } | Stmt::Emit { .. } | Stmt::Expr(_) => {
                 active_stmts.push(sid);
                 stmt_defs_local.push(Vec::new());
             }

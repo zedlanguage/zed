@@ -103,7 +103,28 @@ fn step_decl(arena: &AstArena, id: DeclId, specs: &mut Vec<ImportSpec>, work: &m
             work.push(ImpWork::Expr(*value));
             push_index_keys(keys, work);
         }
+        Decl::Interface { .. } | Decl::Law { .. } | Decl::Proof { .. } => {
+            push_spec_decl_exprs(decl, work);
+        }
         Decl::TypeAlias { .. } | Decl::Signature { .. } | Decl::Error => {}
+    }
+}
+
+fn push_spec_decl_exprs(decl: &Decl, work: &mut Vec<ImpWork>) {
+    match decl {
+        Decl::Interface { members, .. } => {
+            for m in members.iter().rev() {
+                if let zed_syntax::ast::InterfaceMember::Law { body, .. } = m {
+                    work.push(ImpWork::Expr(*body));
+                }
+            }
+        }
+        Decl::Law { body, proof, .. } => {
+            work.extend(proof.map(ImpWork::Expr));
+            work.push(ImpWork::Expr(*body));
+        }
+        Decl::Proof { body, .. } => work.push(ImpWork::Expr(*body)),
+        _ => {}
     }
 }
 
@@ -128,6 +149,12 @@ fn step_stmt(arena: &AstArena, id: StmtId, work: &mut Vec<ImpWork>) {
         Stmt::Push { target, value } => {
             work.push(ImpWork::Expr(*value));
             work.extend(target.keys.iter().rev().copied().map(ImpWork::Expr));
+        }
+        Stmt::Emit { target, value } => {
+            work.push(ImpWork::Expr(*value));
+            if let Some(t) = target {
+                work.extend(t.keys.iter().rev().copied().map(ImpWork::Expr));
+            }
         }
         Stmt::Initial { target, value, .. } => {
             work.push(ImpWork::Expr(*value));
@@ -235,6 +262,12 @@ fn step_expr_ops(expr: &Expr, work: &mut Vec<ImpWork>) {
         } => {
             push_call_args(args, work);
             work.push(ImpWork::Expr(*receiver));
+        }
+        Expr::Without { base, args, .. } => {
+            if let Some(a) = args {
+                push_call_args(a, work);
+            }
+            work.push(ImpWork::Expr(*base));
         }
         Expr::Binary { lhs, rhs, .. }
         | Expr::InfixCall { lhs, rhs, .. }

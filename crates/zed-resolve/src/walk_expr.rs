@@ -50,6 +50,13 @@ impl WalkCtx<'_> {
                 push_exprs_rev(&target.keys, work);
                 self.check_push_target_root(&target.path, span);
             }
+            Stmt::Emit { target, value } => {
+                work.push(Work::Expr(*value));
+                if let Some(t) = target {
+                    push_exprs_rev(&t.keys, work);
+                    self.check_push_target_root(&t.path, span);
+                }
+            }
             Stmt::Expr(expr) => work.push(Work::Expr(*expr)),
             Stmt::Decl(decl) => {
                 if let Some(zed_syntax::ast::Decl::Bind {
@@ -175,6 +182,12 @@ impl WalkCtx<'_> {
             Expr::With { base, updates } => push_with(*base, updates, work),
             Expr::WithFacet { base, args, .. } => {
                 push_call_args(Some(id), args, work);
+                work.push(Work::Expr(*base));
+            }
+            Expr::Without { base, args, .. } => {
+                if let Some(a) = args {
+                    push_call_args(Some(id), a, work);
+                }
                 work.push(Work::Expr(*base));
             }
             Expr::Else { expr, arms } => push_else(*expr, arms, work),
@@ -334,6 +347,7 @@ impl crate::walk::WalkCtx<'_> {
             self.bind_nested_value(name, crate::model::DefKind::Func, local, span, true, id)
         };
         self.schedule_callable(
+            id,
             ScopeKind::Function,
             params,
             ret_ty,

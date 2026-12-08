@@ -331,7 +331,7 @@ pub(super) fn step_stmt(
                 stack.push(WalkTask::Expr(*value, ctx));
             }
         }
-        Stmt::While(value) | Stmt::Until(value) => {
+        Stmt::While(value) | Stmt::Until(value) | Stmt::Emit { value, .. } => {
             stack.push(WalkTask::Expr(*value, ctx));
         }
         Stmt::IndexedDef {

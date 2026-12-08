@@ -311,8 +311,19 @@ fn join_stmt_eval(
         | Stmt::IndexedDef { value, .. } => {
             out.join_child(gb, *value, table, scratch, parent_dead);
         }
-        Stmt::Push { target, value } => {
+        Stmt::Push { target, value }
+        | Stmt::Emit {
+            target: Some(target),
+            value,
+        } => {
             record_push_stmt(gb, sid, target, *value, table, scratch, parent_dead, out);
+        }
+        Stmt::Emit {
+            target: None,
+            value,
+        } => {
+            out.eff.writes_external = true;
+            out.join_child(gb, *value, table, scratch, parent_dead);
         }
         Stmt::Return(vs) => {
             for &e in vs {

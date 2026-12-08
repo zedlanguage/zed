@@ -16,7 +16,7 @@ use crate::grants_caps::{
 use crate::lookup::{ResolvedWorkspace, UnitResolution};
 use crate::model::DefId;
 
-enum ScanWork {
+pub(crate) enum ScanWork {
     Decl(DeclId),
     Stmt(StmtId),
     Expr(ExprId),
@@ -108,11 +108,7 @@ fn step_scan_decl(
         Decl::UnitAnnot(a) => collect_annot_caps(a, ctx.arena, ctx.interner, caps),
         Decl::Function { params, body, .. } | Decl::Method { params, body, .. } => {
             work.push(ScanWork::Expr(*body));
-            for p in params {
-                if let Some(d) = p.default {
-                    work.push(ScanWork::Expr(d));
-                }
-            }
+            work.extend(params.iter().filter_map(|p| p.default).map(ScanWork::Expr));
         }
         Decl::Bind { value, .. } | Decl::Expr(value) => work.push(ScanWork::Expr(*value)),
         Decl::IndexedDef {
@@ -120,38 +116,36 @@ fn step_scan_decl(
             value,
             boundaries,
             ..
-        } => {
-            work.push(ScanWork::Expr(*value));
-            push_scan_keys(keys, work);
-            for b in boundaries {
-                work.push(ScanWork::Expr(b.value));
-                push_scan_keys(&b.keys, work);
-            }
-        }
+        } => push_indexed_scan(keys, *value, boundaries, work),
         Decl::Push { target, value } => {
             check_push_target_cap(&target.path, target.port, span, ctx.interner, caps);
-            work.push(ScanWork::Expr(*value));
-            work.extend(target.keys.iter().copied().map(ScanWork::Expr));
+            work.extend(
+                target
+                    .keys
+                    .iter()
+                    .copied()
+                    .chain([*value])
+                    .map(ScanWork::Expr),
+            );
         }
         Decl::Struct { fields, .. } => {
             for (f_idx, field) in fields.iter().enumerate() {
-                match field {
-                    StructField::Typed {
-                        default: Some(expr_id),
-                        ..
-                    } => work.push(ScanWork::Expr(*expr_id)),
-                    StructField::Import { .. } => {
-                        if let (Some(ures), Some(ws)) = (ctx.unit_res, ctx.workspace)
-                            && let Some(res) = ures.struct_import_resolution(id, f_idx)
-                        {
-                            record_resolution_callees(res, ws, callees);
-                        }
-                    }
-                    StructField::Typed { default: None, .. } => {}
+                if let StructField::Typed {
+                    default: Some(e), ..
+                } = field
+                {
+                    work.push(ScanWork::Expr(*e));
+                } else if let StructField::Import { .. } = field
+                    && let (Some(ures), Some(ws)) = (ctx.unit_res, ctx.workspace)
+                    && let Some(res) = ures.struct_import_resolution(id, f_idx)
+                {
+                    record_resolution_callees(res, ws, callees);
                 }
             }
         }
-        Decl::TypeAlias { .. } | Decl::Import { .. } | Decl::Signature { .. } | Decl::Error => {}
+        Decl::TypeAlias { .. } | Decl::Interface { .. } | Decl::Law { .. } | Decl::Proof { .. } => {
+        }
+        Decl::Import { .. } | Decl::Signature { .. } | Decl::Error => {}
     }
 }
 
@@ -167,7 +161,7 @@ fn step_scan_stmt(
     let span = ctx.arena.stmt_span(id).unwrap_or_else(Span::synthetic);
     match stmt {
         Stmt::Bind { value, .. } | Stmt::While(value) | Stmt::Until(value) | Stmt::Expr(value) => {
-            work.push(ScanWork::Expr(*value))
+            work.push(ScanWork::Expr(*value));
         }
         Stmt::Initial { target, value, .. } => {
             work.push(ScanWork::Expr(*value));
@@ -183,21 +177,43 @@ fn step_scan_stmt(
             boundaries,
             ..
         } => {
-            work.push(ScanWork::Expr(*value));
-            push_scan_keys(keys, work);
-            for b in boundaries {
-                work.push(ScanWork::Expr(b.value));
-                push_scan_keys(&b.keys, work);
-            }
+            push_indexed_scan(keys, *value, boundaries, work);
         }
         Stmt::Return(exprs) => work.extend(exprs.iter().copied().map(ScanWork::Expr)),
         Stmt::Push { target, value } => {
             check_push_target_cap(&target.path, target.port, span, ctx.interner, caps);
+            work.extend(
+                target
+                    .keys
+                    .iter()
+                    .copied()
+                    .chain([*value])
+                    .map(ScanWork::Expr),
+            );
+        }
+        Stmt::Emit { target, value } => {
+            if let Some(t) = target {
+                check_push_target_cap(&t.path, t.port, span, ctx.interner, caps);
+                work.extend(t.keys.iter().copied().map(ScanWork::Expr));
+            }
             work.push(ScanWork::Expr(*value));
-            work.extend(target.keys.iter().copied().map(ScanWork::Expr));
         }
         Stmt::Decl(d) => work.push(ScanWork::Decl(*d)),
         Stmt::Break | Stmt::Error => {}
+    }
+}
+
+fn push_indexed_scan(
+    keys: &[IndexKey],
+    value: ExprId,
+    boundaries: &[zed_syntax::ast::BoundaryItem],
+    work: &mut Vec<ScanWork>,
+) {
+    work.push(ScanWork::Expr(value));
+    push_scan_keys(keys, work);
+    for b in boundaries {
+        work.push(ScanWork::Expr(b.value));
+        push_scan_keys(&b.keys, work);
     }
 }
 
@@ -302,6 +318,12 @@ fn step_scan_expr(
                 scan_call_args(ctx, id, &a.args, caps, callees, work);
             }
             work.push(ScanWork::Expr(*expr));
+        }
+        Expr::Without { base, args, .. } => {
+            if let Some(a) = args {
+                scan_call_args(ctx, id, a, caps, callees, work);
+            }
+            work.push(ScanWork::Expr(*base));
         }
         Expr::Record(fields) => scan_record_fields(ctx, id, fields, caps, callees, work),
         other => push_expr_children(other, work),
@@ -449,49 +471,6 @@ fn push_expr_children(expr: &Expr, work: &mut Vec<ScanWork>) {
             }
         }
         Expr::Display(zed_syntax::ast::DisplayExpr::Empty) => {}
-        other => push_expr_ctrl_children(other, work),
-    }
-}
-
-fn push_expr_ctrl_children(expr: &Expr, work: &mut Vec<ScanWork>) {
-    match expr {
-        Expr::Block { stmts, tail } => {
-            work.extend(tail.map(ScanWork::Expr));
-            work.extend(stmts.iter().copied().map(ScanWork::Stmt));
-        }
-        Expr::Lambda { params, body } => {
-            work.push(ScanWork::Expr(*body));
-            work.extend(params.iter().filter_map(|p| p.default).map(ScanWork::Expr));
-        }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            work.extend(else_branch.map(ScanWork::Expr));
-            work.extend([ScanWork::Expr(*then_branch), ScanWork::Expr(*cond)]);
-        }
-        Expr::With { base, updates } => {
-            work.extend(updates.iter().map(|u| ScanWork::Expr(u.value)));
-            work.push(ScanWork::Expr(*base));
-        }
-        Expr::Else { expr, arms } => {
-            work.extend(arms.iter().map(|a| ScanWork::Expr(a.body)));
-            work.push(ScanWork::Expr(*expr));
-        }
-        Expr::Match { scrutinee, arms } => {
-            for a in arms {
-                work.push(ScanWork::Expr(a.body));
-                work.extend(a.guard.map(ScanWork::Expr));
-            }
-            work.push(ScanWork::Expr(*scrutinee));
-        }
-        Expr::For { gens, guard, body } => {
-            work.push(ScanWork::Expr(*body));
-            work.extend(guard.map(ScanWork::Expr));
-            work.extend(gens.iter().map(|g| ScanWork::Expr(g.iter)));
-        }
-        Expr::Loop { body, .. } => work.push(ScanWork::Expr(*body)),
-        _ => {}
+        other => crate::walk_spec::push_scan_ctrl_children(other, work),
     }
 }

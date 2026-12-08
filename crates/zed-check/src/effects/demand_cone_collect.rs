@@ -161,10 +161,18 @@ impl RegionChecker<'_> {
                 ..
             } => self.schedule_bind(targets, *value, stmt_span, *local, &[], pred, work),
             Stmt::Decl(did) => self.exec_local_decl(*did, stmt_span, pred, work),
-            Stmt::Push { target, value } => {
+            Stmt::Push { target, value }
+            | Stmt::Emit {
+                target: Some(target),
+                value,
+            } => {
                 self.schedule_push(target, *value, stmt_span, &[], pred, work);
             }
             Stmt::Expr(e)
+            | Stmt::Emit {
+                target: None,
+                value: e,
+            }
             | Stmt::Initial { value: e, .. }
             | Stmt::While(e)
             | Stmt::Until(e)

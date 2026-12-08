@@ -84,7 +84,6 @@ impl BinOp {
         }
     }
 }
-
 /// Parallel short-circuit boolean operator (`&&&` or `|||`, `design/03-02 §2.6`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ParBoolOp {
@@ -93,7 +92,6 @@ pub enum ParBoolOp {
     /// Parallel logical OR (`|||`).
     Or,
 }
-
 impl ParBoolOp {
     /// Returns the canonical ASCII spelling of this parallel boolean operator.
     #[must_use]
@@ -103,7 +101,6 @@ impl ParBoolOp {
             Self::Or => "|||",
         }
     }
-
     /// Returns the corresponding sequential boolean operator spelling (`&&` or `||`).
     #[must_use]
     pub const fn seq_str(self) -> &'static str {
@@ -113,7 +110,6 @@ impl ParBoolOp {
         }
     }
 }
-
 /// Range endpoint exclusivity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RangeKind {
@@ -124,7 +120,6 @@ pub enum RangeKind {
     /// Open upper bound `a..`.
     Open,
 }
-
 impl RangeKind {
     /// Returns the canonical range operator spelling.
     #[must_use]
@@ -136,9 +131,7 @@ impl RangeKind {
         }
     }
 }
-
-/// Sort-key direction modifier on a positional call argument (`asc` / `desc`,
-/// `zed/grammar/syntax.peg:194`).
+/// Sort-key direction modifier on a positional call argument (`asc`/`desc`, `syntax.peg:194`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SortDir {
     /// Ascending sort order (`asc` / `asc expr`).
@@ -146,7 +139,6 @@ pub enum SortDir {
     /// Descending sort order (`desc` / `desc expr`).
     Desc,
 }
-
 impl SortDir {
     /// Returns the canonical Zed source spelling of this sort direction.
     #[must_use]
@@ -157,21 +149,18 @@ impl SortDir {
         }
     }
 }
-
 /// Positional, named, or trailing rest (`...`) argument in a call expression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallArg {
     /// Optional argument label (`name: value` or shorthand `name:`).
     pub label: Option<SymId>,
-    /// Argument expression (`None` for `name:` shorthand, bare `asc`/`desc`, or trailing `...` rest marker).
+    /// Argument expression (`None` for `name:` shorthand, bare `asc`/`desc`, or `...`).
     pub value: Option<ExprId>,
     /// Span covering the argument.
     pub span: Span,
 }
-
 impl CallArg {
-    /// Returns `true` when this argument carries neither a label nor a value expression
-    /// (used for trailing `...` rest arguments when no [`SortDir`] is attached in the arena).
+    /// Returns `true` when this argument carries neither a label nor a value expression.
     #[must_use]
     pub const fn is_rest(&self) -> bool {
         self.label.is_none() && self.value.is_none()
@@ -453,6 +442,15 @@ pub enum Expr {
         facet: SymId,
         /// Facet call arguments.
         args: Vec<CallArg>,
+    },
+    /// Facet/unit removal `base without units("m")` or `base without taint` (`syntax.peg:195`).
+    Without {
+        /// Base value expression.
+        base: ExprId,
+        /// Removed facet name.
+        facet: SymId,
+        /// Optional parenthesized facet arguments (`None` for bare `without facet`).
+        args: Option<Vec<CallArg>>,
     },
     /// Comprehension `for x in xs, y -> z in ys [where guard] { body }`.
     For {

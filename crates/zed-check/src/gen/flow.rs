@@ -257,6 +257,15 @@ fn scan_stmt(
         Stmt::Push { target, value } => {
             scan_push_stmt(ctx, target, *value, span, nested_owner, tasks, out);
         }
+        Stmt::Emit { target, value } => match target {
+            Some(t) => scan_push_stmt(ctx, t, *value, span, nested_owner, tasks, out),
+            None => push_expr_task(
+                *value,
+                nested_owner.unwrap_or(ReadOwner::General),
+                false,
+                tasks,
+            ),
+        },
         Stmt::IndexedDef {
             name,
             keys,

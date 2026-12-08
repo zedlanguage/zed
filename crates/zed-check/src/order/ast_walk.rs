@@ -38,7 +38,8 @@ pub(crate) fn push_expr_children(expr: &Expr, stack: &mut Vec<ExprId>) {
         }
         | Expr::ReadFacet {
             receiver: operand, ..
-        } => stack.push(*operand),
+        }
+        | Expr::Without { base: operand, .. } => stack.push(*operand),
         Expr::Binary { lhs, rhs, .. }
         | Expr::InfixCall { lhs, rhs, .. }
         | Expr::Index {
@@ -58,11 +59,11 @@ pub(crate) fn push_expr_children(expr: &Expr, stack: &mut Vec<ExprId>) {
         }
         Expr::StringInterp { parts, .. } => push_interp_children(parts, stack),
         Expr::Display(d) => push_display_children(d, stack),
-        Expr::Call { callee, args } => {
-            stack.push(*callee);
-            stack.extend(args.iter().filter_map(|a| a.value));
+        Expr::Call {
+            callee: receiver,
+            args,
         }
-        Expr::MethodCall { receiver, args, .. }
+        | Expr::MethodCall { receiver, args, .. }
         | Expr::MutMethodCall { receiver, args, .. }
         | Expr::WithFacet {
             base: receiver,
@@ -150,19 +151,7 @@ pub(crate) fn contains_control_or_discarded_stmt(ast: &AstArena, root: ExprId) -
             for &sid in stmts {
                 match ast.stmt(sid) {
                     Some(Stmt::Bind { value, .. }) => stack.push(*value),
-                    Some(
-                        Stmt::Return(_)
-                        | Stmt::Push { .. }
-                        | Stmt::Initial { .. }
-                        | Stmt::While(_)
-                        | Stmt::Until(_)
-                        | Stmt::Break
-                        | Stmt::IndexedDef { .. }
-                        | Stmt::Decl(_)
-                        | Stmt::Expr(_)
-                        | Stmt::Error,
-                    )
-                    | None => return true,
+                    _ => return true,
                 }
             }
             stack.extend(tail.iter().copied());
@@ -282,17 +271,11 @@ pub(crate) fn expr_uses_param(
                     }
                 }
             }
-            Expr::Call { callee, args } => {
-                if args
-                    .iter()
-                    .any(|a| a.value.is_none() && a.label == Some(param_sym))
-                {
-                    return true;
-                }
-                stack.push(*callee);
-                stack.extend(args.iter().filter_map(|a| a.value));
+            Expr::Call {
+                callee: receiver,
+                args,
             }
-            Expr::MethodCall { receiver, args, .. }
+            | Expr::MethodCall { receiver, args, .. }
             | Expr::MutMethodCall { receiver, args, .. } => {
                 if args
                     .iter()
@@ -311,10 +294,21 @@ pub(crate) fn expr_uses_param(
 
 fn push_stmt_non_return_exprs(stmt: &Stmt, stack: &mut Vec<ExprId>) {
     match stmt {
-        Stmt::Bind { value: e, .. } | Stmt::While(e) | Stmt::Until(e) | Stmt::Expr(e) => {
+        Stmt::Bind { value: e, .. }
+        | Stmt::While(e)
+        | Stmt::Until(e)
+        | Stmt::Expr(e)
+        | Stmt::Emit {
+            target: None,
+            value: e,
+        } => {
             stack.push(*e);
         }
-        Stmt::Push { target, value } => {
+        Stmt::Push { target, value }
+        | Stmt::Emit {
+            target: Some(target),
+            value,
+        } => {
             stack.extend(target.keys.iter().copied());
             stack.push(*value);
         }
@@ -484,8 +478,10 @@ g1(u: int) -> int = f(u:); g2(u: int) -> int = 1.abs(u:); g3(u: int) -> int = { 
         for &b in &bodies[1..] {
             assert!(expr_uses_param(&inputs, b, u_sym, None));
         }
-        assert!(!expr_uses_param(&inputs, bodies[1], no_sym, None));
-        assert!(!expr_uses_param(&inputs, bodies[2], no_sym, None));
+        assert!(
+            !expr_uses_param(&inputs, bodies[1], no_sym, None)
+                && !expr_uses_param(&inputs, bodies[2], no_sym, None)
+        );
         let f_id = resolved.decl_def(parsed.top_decls[0]).map_or(0, |d| d.0);
         assert!(
             !is_closed_canonical_key(&resolved, "lambda:x")

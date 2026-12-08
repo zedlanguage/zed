@@ -331,7 +331,15 @@ impl BodyWalker<'_, '_> {
                 boundaries,
                 ..
             } => Self::push_indexed_def_steps(keys, *value, boundaries, in_cs, stack),
-            Stmt::Push { target, value } => self.record_push_stmt(target, *value, in_cs, stack),
+            Stmt::Push { target, value }
+            | Stmt::Emit {
+                target: Some(target),
+                value,
+            } => self.record_push_stmt(target, *value, in_cs, stack),
+            Stmt::Emit {
+                target: None,
+                value,
+            } => stack.push(WalkStep::Expr { eid: *value, in_cs }),
             Stmt::Return(es) => {
                 for &e in es.iter().rev() {
                     stack.push(WalkStep::Expr { eid: e, in_cs });

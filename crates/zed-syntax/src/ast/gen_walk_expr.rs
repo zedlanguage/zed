@@ -138,6 +138,12 @@ impl LoopWalker<'_> {
                 self.push_expr(*recv, in_nested_for);
                 self.push_call_arg_values(args, in_nested_for);
             }
+            Expr::Without { base, args, .. } => {
+                self.push_expr(*base, in_nested_for);
+                if let Some(a) = args {
+                    self.push_call_arg_values(a, in_nested_for);
+                }
+            }
             Expr::Tuple(items)
             | Expr::Array(items)
             | Expr::ParBool {

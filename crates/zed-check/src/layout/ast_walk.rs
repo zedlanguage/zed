@@ -65,7 +65,11 @@ pub(super) fn push_decl_children(decl: &Decl, q: &mut WalkQueues) {
             q.expr_work.extend(target.keys.iter().rev().copied());
         }
         Decl::Expr(e) => q.expr_work.push(*e),
-        Decl::Import { .. } | Decl::Error => {}
+        Decl::Interface { .. }
+        | Decl::Law { .. }
+        | Decl::Proof { .. }
+        | Decl::Import { .. }
+        | Decl::Error => {}
     }
 }
 
@@ -167,11 +171,21 @@ pub(super) fn push_block_children(
                 boundaries,
                 ..
             } => push_indexed_def(keys, *value, boundaries, &mut q.expr_work),
-            Stmt::Push { target, value } => {
+            Stmt::Push { target, value }
+            | Stmt::Emit {
+                target: Some(target),
+                value,
+            } => {
                 q.expr_work.push(*value);
                 q.expr_work.extend(target.keys.iter().rev().copied());
             }
-            Stmt::While(e) | Stmt::Until(e) | Stmt::Expr(e) => q.expr_work.push(*e),
+            Stmt::While(e)
+            | Stmt::Until(e)
+            | Stmt::Expr(e)
+            | Stmt::Emit {
+                target: None,
+                value: e,
+            } => q.expr_work.push(*e),
             Stmt::Return(es) => q.expr_work.extend(es.iter().rev().copied()),
             Stmt::Break | Stmt::Error => {}
         }

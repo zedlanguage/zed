@@ -214,6 +214,7 @@ fn push_stmt_children(ast: &AstArena, sid: zed_syntax::ast::StmtId, stack: &mut 
         | Stmt::While(value)
         | Stmt::Until(value)
         | Stmt::Push { value, .. }
+        | Stmt::Emit { value, .. }
         | Stmt::Expr(value)
         | Stmt::IndexedDef { value, .. } => stack.push(*value),
         Stmt::Return(vs) => stack.extend(vs.iter().copied()),

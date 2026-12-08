@@ -168,9 +168,17 @@ impl NestedLoopScanner<'_> {
                 self.push_expr(*value, nested);
             }
             Stmt::Push { target, value } => self.scan_push_items(target, *value, id, span, nested),
+            Stmt::Emit {
+                target: Some(t),
+                value,
+            } => self.scan_push_items(t, *value, id, span, nested),
             Stmt::Initial { value, .. }
             | Stmt::While(value)
             | Stmt::Until(value)
+            | Stmt::Emit {
+                target: None,
+                value,
+            }
             | Stmt::Expr(value) => self.push_expr(*value, nested),
             Stmt::Return(vals) => {
                 for &v in vals {
@@ -409,6 +417,12 @@ impl NestedLoopScanner<'_> {
                 self.push_expr(*recv, in_nested_loop);
                 self.push_call_args(args, in_nested_loop);
             }
+            Expr::Without { base, args, .. } => {
+                self.push_expr(*base, in_nested_loop);
+                if let Some(a) = args {
+                    self.push_call_args(a, in_nested_loop);
+                }
+            }
             Expr::Else { expr: base, arms } => {
                 self.push_expr(*base, in_nested_loop);
                 for arm in arms {
@@ -419,9 +433,7 @@ impl NestedLoopScanner<'_> {
             | Expr::Array(xs)
             | Expr::ParBool { operands: xs, .. }
             | Expr::Display(DisplayExpr::Set(xs)) => {
-                for &x in xs {
-                    self.push_expr(x, in_nested_loop);
-                }
+                xs.iter().for_each(|&x| self.push_expr(x, in_nested_loop));
             }
             _ => self.push_extra_expr_children(expr, in_nested_loop),
         }
@@ -433,30 +445,20 @@ impl NestedLoopScanner<'_> {
                 self.push_expr(*start, n);
                 self.push_opt(*end, n);
             }
-            Expr::StringInterp { parts, .. } => {
-                for p in parts {
-                    if let StringPart::Hole(h) = *p {
-                        self.push_expr(h, n);
-                    }
+            Expr::StringInterp { parts, .. } => parts.iter().for_each(|p| {
+                if let StringPart::Hole(h) = *p {
+                    self.push_expr(h, n);
                 }
-            }
-            Expr::Record(fields) => {
-                for f in fields {
-                    self.push_opt(f.value, n);
-                }
-            }
+            }),
+            Expr::Record(fields) => fields.iter().for_each(|f| self.push_opt(f.value, n)),
             Expr::With { base, updates } => {
                 self.push_expr(*base, n);
-                for u in updates {
-                    self.push_expr(u.value, n);
-                }
+                updates.iter().for_each(|u| self.push_expr(u.value, n));
             }
-            Expr::Display(DisplayExpr::Map(entries)) => {
-                for &(k, v) in entries {
-                    self.push_expr(k, n);
-                    self.push_expr(v, n);
-                }
-            }
+            Expr::Display(DisplayExpr::Map(entries)) => entries.iter().for_each(|&(k, v)| {
+                self.push_expr(k, n);
+                self.push_expr(v, n);
+            }),
             _ => {}
         }
     }

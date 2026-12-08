@@ -278,6 +278,7 @@ impl WalkCtx<'_> {
     )]
     pub(crate) fn schedule_callable(
         &mut self,
+        decl_id: DeclId,
         kind: ScopeKind,
         params: &[Param],
         ret_ty: Option<TypeId>,
@@ -296,6 +297,7 @@ impl WalkCtx<'_> {
             work.push(Work::LeaveDeclBody(def_id));
         }
         work.push(Work::ExitScope);
+        self.push_decl_proofs(decl_id, work);
         work.push(Work::Expr(body));
         for &ad in annot_decls.iter().rev() {
             work.push(Work::ResolveAnnots(ad));

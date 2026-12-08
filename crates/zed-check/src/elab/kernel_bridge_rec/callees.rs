@@ -10,7 +10,7 @@ use zed_syntax::ast::Expr::{
     Annotated, Array, Atom, Binary, Block, Bool, Call, Display, Else, Error, Field, Float, For, If,
     Index, InfixCall, Int, Is, Lambda, Loop, Match, MethodCall, MutMethodCall, Name, OpFunc,
     ParBool, Range, Rat, ReadFacet, Record, SafeField, String as StrLit, StringInterp, This, Tuple,
-    Unary, With, WithFacet,
+    Unary, With, WithFacet, Without,
 };
 use zed_syntax::ast::{
     AstArena, BoundaryItem, CallArg, Decl, DeclId, DisplayExpr, ExprId, ForGen, IndexKey,
@@ -62,7 +62,14 @@ fn push_stmt_children(ast: &AstArena, sid: StmtId, exprs: &mut Vec<ExprId>) {
         return;
     };
     match stmt {
-        Stmt::Bind { value, .. } | Stmt::While(value) | Stmt::Until(value) | Stmt::Expr(value) => {
+        Stmt::Bind { value, .. }
+        | Stmt::While(value)
+        | Stmt::Until(value)
+        | Stmt::Emit {
+            target: None,
+            value,
+        }
+        | Stmt::Expr(value) => {
             exprs.push(*value);
         }
         Stmt::Initial { target, value, .. } => {
@@ -83,7 +90,11 @@ fn push_stmt_children(ast: &AstArena, sid: StmtId, exprs: &mut Vec<ExprId>) {
             push_indexed_def_children(keys, *value, boundaries, exprs);
         }
         Stmt::Return(es) => exprs.extend(es.iter().copied()),
-        Stmt::Push { target, value } => {
+        Stmt::Push { target, value }
+        | Stmt::Emit {
+            target: Some(target),
+            value,
+        } => {
             exprs.extend(target.keys.iter().copied());
             exprs.push(*value);
         }
@@ -115,6 +126,9 @@ fn push_nested_decl(ast: &AstArena, raw_id: DeclId, exprs: &mut Vec<ExprId>) {
         } => push_indexed_def_children(keys, *value, boundaries, exprs),
         Decl::Struct { .. }
         | Decl::TypeAlias { .. }
+        | Decl::Interface { .. }
+        | Decl::Law { .. }
+        | Decl::Proof { .. }
         | Decl::Import { .. }
         | Decl::Annotated { .. }
         | Decl::UnitAnnot(_)
@@ -220,6 +234,7 @@ fn push_expr_children(
         | Field { receiver: e, .. }
         | SafeField { receiver: e, .. }
         | ReadFacet { receiver: e, .. }
+        | Without { base: e, .. }
         | Loop { body: e, .. }
         | Annotated { expr: e, .. } => exprs.push(*e),
         Binary { lhs: a, rhs: b, .. }

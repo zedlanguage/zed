@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 use zed_hash::FastHashMap;
+use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{ExprId, ForGen, StmtId};
 use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, ValueId, ZirType};
@@ -30,7 +31,7 @@ use crate::elab::lower_gen_for_ops::{
 pub(crate) struct ForGuardGamma {
     pub(crate) parent: RegionId,
     pub(crate) pred: ValueId,
-    pub(crate) fwd: [ValueId; 6],
+    pub(crate) fwd: Vec<ValueId>,
     pub(crate) false_br: RegionId,
     pub(crate) true_br: RegionId,
 }
@@ -86,7 +87,8 @@ pub(crate) struct ForLowerState {
     pub(crate) theta_body: RegionId,
     pub(crate) cur_reg: RegionId,
     pub(crate) cur_params: [ValueId; 6],
-    pub(crate) outer_fwd: [ValueId; 6],
+    pub(crate) outer_fwd: Vec<ValueId>,
+    pub(crate) port_syms: Vec<SymId>,
     pub(crate) next_acc: ValueId,
     pub(crate) next_stopped: ValueId,
     pub(crate) next_err: ValueId,

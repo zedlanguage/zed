@@ -154,16 +154,17 @@ pub(crate) fn push_kprefix_stmt(
             ]);
             items.push(classify_kdiscard_item(ctx, e, sspan));
         }
-        Stmt::Push { target, value: e } => {
-            destruct::push_kpush_stmt(
-                ctx,
-                Some(&target),
-                ctx.ast.stmt_ack_target(sid),
-                e,
-                sspan,
-                items,
-                stmt_chunks,
-            );
+        Stmt::Push { target, value: e } => destruct::push_kpush_stmt(
+            ctx,
+            Some(&target),
+            ctx.ast.stmt_ack_target(sid),
+            e,
+            sspan,
+            items,
+            stmt_chunks,
+        ),
+        Stmt::Emit { target, value: e } => {
+            destruct::push_kpush_stmt(ctx, target.as_ref(), None, e, sspan, items, stmt_chunks)
         }
         Stmt::Decl(did) => {
             enter_kernel_local_decl(ctx, did, sspan, items, stmt_chunks)?;

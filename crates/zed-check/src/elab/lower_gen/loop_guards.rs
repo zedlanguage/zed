@@ -9,6 +9,7 @@ use zed_span::Span;
 use zed_syntax::ast::ExprId;
 use zed_zir::{ConstVal, EdgeFact, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
+use crate::elab::block_elab::stdio_push::{ensure_and_collect_ports, seed_region_ports};
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, pop_val};
 use crate::elab::lower_gen::finish_ops::PostThetaBareFrame;
 use crate::elab::lower_gen::{GenFrameKind, GenLowerFrame, GenLowerState};
@@ -110,7 +111,7 @@ pub(crate) fn after_loop_pre_while(
         st.span,
     );
     let unit_atom = ctx.emit_const(parent, ConstVal::Unit, EdgeFact::unknown(), st.span);
-    let fwd = vec![
+    let mut fwd = vec![
         t0,
         steps0,
         st.init_gen_state,
@@ -120,6 +121,7 @@ pub(crate) fn after_loop_pre_while(
         broke0,
         pre_fail_atom,
     ];
+    ensure_and_collect_ports(ctx, parent, &st.parsed.port_syms, st.span, &mut fwd);
     let fwd_specs: Vec<ParamSpec> = st
         .carried_facts
         .iter()
@@ -127,7 +129,9 @@ pub(crate) fn after_loop_pre_while(
         .map(ParamSpec::new)
         .collect();
     let (br_zero, pz) = ctx.create_region(RegionKind::GammaBranch, &fwd_specs);
-    ctx.set_region_results(br_zero, &[pz[1], pz[2], pz[3], pz[4], pz[6], pz[7]]);
+    let mut zres = vec![pz[1], pz[2], pz[3], pz[4], pz[6], pz[7]];
+    zres.extend_from_slice(&pz[8..]);
+    ctx.set_region_results(br_zero, &zres);
     let (br_run, mut pr) = ctx.create_region(RegionKind::GammaBranch, &fwd_specs);
     pr[7] = unit_atom;
     st.outer_gamma = Some(CheckpointGammaOpen {
@@ -161,6 +165,7 @@ pub(crate) fn start_loop_theta_body(
     st.cur_gen_state = p[2];
     st.cur_frames_map = p[4];
     st.cur_hist_state = p[5];
+    seed_region_ports(ctx, theta_body, &st.parsed.port_syms, &p, 8);
     ctx.cur_region = theta_body;
     st.theta_scope_mark = Some(ctx.mark_scope());
     st.cur_locals_buf = emit_filled_locals_buf(ctx, theta_body, &st, st.skipped_atom);

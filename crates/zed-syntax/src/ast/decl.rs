@@ -88,6 +88,13 @@ pub enum Stmt {
         /// Pushed value.
         value: ExprId,
     },
+    /// Stream or port emission `emit expr;` or `emit port <- expr;` (`syntax.peg:75`).
+    Emit {
+        /// Optional output port target (`None` for bare `emit expr;`).
+        target: Option<PushTarget>,
+        /// Emitted value expression.
+        value: ExprId,
+    },
     /// Expression statement `expr;`.
     Expr(ExprId),
     /// Nested declaration inside a block.
@@ -130,6 +137,40 @@ pub enum StructField {
         /// Optional type arguments.
         args: Vec<TypeArg>,
         /// Span covering the import field.
+        span: Span,
+    },
+}
+
+/// Member entry inside an `interface` declaration (`syntax.peg:99-102`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InterfaceMember {
+    /// Required field `name: Type`.
+    Field {
+        /// Field name.
+        name: SymId,
+        /// Field type.
+        ty: TypeId,
+        /// Span covering the field.
+        span: Span,
+    },
+    /// Embedded interface import `import Path[(TypeArgs)]`.
+    Import {
+        /// Imported interface path.
+        path: Vec<SymId>,
+        /// Optional type arguments.
+        args: Vec<TypeArg>,
+        /// Span covering the import.
+        span: Span,
+    },
+    /// Algebraic law `law name(params) = expr`.
+    Law {
+        /// Law name.
+        name: SymId,
+        /// Quantified law parameters.
+        params: Vec<Param>,
+        /// Boolean law predicate expression.
+        body: ExprId,
+        /// Span covering the law member.
         span: Span,
     },
 }
@@ -216,6 +257,41 @@ pub enum Decl {
         type_params: Vec<TypeParamDecl>,
         /// Underlying type expression.
         ty: TypeId,
+    },
+    /// Interface declaration `[local] interface Name[(type_params)] { members... }` (`syntax.peg:99`).
+    Interface {
+        /// Whether marked `local`.
+        local: bool,
+        /// Interface name.
+        name: SymId,
+        /// Optional type parameters.
+        type_params: Vec<TypeParamDecl>,
+        /// Interface members (fields, imports, and laws).
+        members: Vec<InterfaceMember>,
+    },
+    /// Algebraic law declaration `[local] law Name(params) = expr (';' | proof { ... })` (`syntax.peg:103`).
+    Law {
+        /// Whether marked `local`.
+        local: bool,
+        /// Law name.
+        name: SymId,
+        /// Quantified law parameters.
+        params: Vec<Param>,
+        /// Boolean law predicate expression.
+        body: ExprId,
+        /// Optional inline `proof { ... }` witness block.
+        proof: Option<ExprId>,
+    },
+    /// Proof declaration `[local] proof [Name[(params)]] { ... }` (`design/04-06 §4`).
+    Proof {
+        /// Whether marked `local`.
+        local: bool,
+        /// Optional proof name.
+        name: Option<SymId>,
+        /// Optional proof parameters.
+        params: Vec<Param>,
+        /// Proof body block expression.
+        body: ExprId,
     },
     /// Import declaration `import path[. { names } | as alias] [@hash("...")];`.
     Import {

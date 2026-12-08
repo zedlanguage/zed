@@ -90,6 +90,9 @@ pub(crate) fn exec_local_decl(
         }
         Decl::TypeAlias { ty, .. } => exec_local_type_alias(env, inputs, decl_id, *ty),
         Decl::Struct { .. } => exec_local_struct(env, inputs, decl_id),
+        Decl::Interface { .. } | Decl::Law { .. } | Decl::Proof { .. } => {
+            crate::infer_decl::spec_decls::exec_local_spec_decl(env, inputs, decl_id, decl);
+        }
         Decl::Signature { ty, .. } => exec_local_sig(env, inputs, decl_id, *ty),
         Decl::Expr(e) => exec_local_discard_expr(*e, work),
         Decl::Push { value: e, .. } => exec_local_push(env, inputs, decl_id, *e, dspan, work),
@@ -313,6 +316,7 @@ fn schedule_local_callable(
         this_ty: inp.this_ty,
         decl_span: inp.decl_span,
         annots: inp.annots,
+        proofs: inputs.ast.decl_proofs(inp.decl_id).to_vec(),
     })));
     for (p, &pty) in inp.params.iter().zip(&param_tys).rev() {
         if let Some(def_expr) = p.default {
@@ -368,6 +372,7 @@ fn enter_local_fn_body(
         has_checked_annot,
         mark,
     })));
+    crate::infer_decl::spec_decls::push_local_proof_steps(&spec.proofs, work);
     push_contract_annot_steps(env, inputs, &spec.annots, work);
     work.push(Step::EnterExpr {
         id: spec.body,

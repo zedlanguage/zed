@@ -182,9 +182,14 @@ fn push_stmt_discover_tasks(ast: &AstArena, sid: StmtId, work: &mut Vec<Discover
     };
     match stmt {
         Stmt::Decl(did) => work.push(DiscoverTask::Decl(*did)),
-        Stmt::Bind { value, .. } | Stmt::While(value) | Stmt::Until(value) | Stmt::Expr(value) => {
-            work.push(DiscoverTask::Expr(*value))
+        Stmt::Bind { value, .. }
+        | Stmt::While(value)
+        | Stmt::Until(value)
+        | Stmt::Emit {
+            target: None,
+            value,
         }
+        | Stmt::Expr(value) => work.push(DiscoverTask::Expr(*value)),
         Stmt::Initial { target, value, .. } => {
             work.push(DiscoverTask::Expr(*value));
             if let InitTarget::FrameBoundary { keys, .. } | InitTarget::Indexed { keys, .. } =
@@ -199,7 +204,11 @@ fn push_stmt_discover_tasks(ast: &AstArena, sid: StmtId, work: &mut Vec<Discover
             boundaries,
             ..
         } => push_indexed_discover(keys, *value, boundaries, work),
-        Stmt::Push { target, value } => {
+        Stmt::Push { target, value }
+        | Stmt::Emit {
+            target: Some(target),
+            value,
+        } => {
             work.push(DiscoverTask::Expr(*value));
             for &k in target.keys.iter().rev() {
                 work.push(DiscoverTask::Expr(k));

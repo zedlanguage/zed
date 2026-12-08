@@ -1,7 +1,5 @@
 //! Strictly iterative, tail-recursive Z-combinator [`zed_kernel`] elaboration
-//! for `Expr::For` loops driven by [`KGenFrameKind::AdvanceFor`] on
-//! `ctx.gen_state.frames` (zero Rust call-stack recursion, zero nested
-//! `lower_expr_iter` re-entry).
+//! for `Expr::For` loops driven by [`KGenFrameKind::AdvanceFor`].
 
 #![forbid(unsafe_code)]
 
@@ -308,13 +306,13 @@ fn dispatch_kfor_stmt(
             push_kfor_eval(ctx, st, value, work);
             Ok(None)
         }
-        Stmt::Expr(e) | Stmt::Push { value: e, .. } => {
+        Stmt::Expr(e) | Stmt::Push { value: e, .. } | Stmt::Emit { value: e, .. } => {
             let check_atom = matches!(stmt, Stmt::Expr(_)) && expr_has_loose_atoms(ctx.typed, e);
             st.stage = KForStage::AfterDiscardStmt {
                 check_atom,
                 span: sspan,
             };
-            push_kfor_eval(ctx, st, e, work);
+            super::stdio_push::push_kfor_eval_with_port(ctx, st, e, Some(&stmt), sspan, work);
             Ok(None)
         }
         Stmt::Decl(raw_did) => {
@@ -425,21 +423,26 @@ fn start_kfor_acc_and_until(
     Some(st)
 }
 
+fn kfor_syms(st: &KForState) -> (SymId, TermId, SymId, SymId, SymId, SymId) {
+    (
+        st.raw_sym,
+        st.raw_term,
+        st.step_sym,
+        st.i_sym,
+        st.len_sym,
+        st.acc_sym,
+    )
+}
+
 fn handle_after_nested_gen(ctx: &mut KernelLowerer<'_>, st: KForState, vals: &mut Vec<TermId>) {
     let nested = pop_term(vals);
     let body_term = build_kfor_nested_step_body(ctx, nested, st.step_sym, st.i_sym, st.span);
     ctx.gen_state.rollback_rebinds(st.outer_rmark);
     ctx.rollback_scope(st.outer_mark);
+    let syms = kfor_syms(&st);
     let out = finalize_kfor_outer(
         ctx,
-        (
-            st.raw_sym,
-            st.raw_term,
-            st.step_sym,
-            st.i_sym,
-            st.len_sym,
-            st.acc_sym,
-        ),
+        syms,
         (st.inherited_acc, st.is_empty_body, st.iter_can_atom),
         st.iter_lets,
         st.elem_lets,
@@ -458,6 +461,7 @@ fn finalize_kfor_innermost(ctx: &mut KernelLowerer<'_>, mut st: KForState, vals:
     });
     ctx.gen_state.rollback_rebinds(st.outer_rmark);
     ctx.rollback_scope(st.outer_mark);
+    let syms = kfor_syms(&st);
     let fold = KForInnerFold {
         step_sym: st.step_sym,
         i_sym: st.i_sym,
@@ -473,14 +477,7 @@ fn finalize_kfor_innermost(ctx: &mut KernelLowerer<'_>, mut st: KForState, vals:
     let out = finish_kfor_inner_step(
         ctx,
         fold,
-        (
-            st.raw_sym,
-            st.raw_term,
-            st.step_sym,
-            st.i_sym,
-            st.len_sym,
-            st.acc_sym,
-        ),
+        syms,
         (st.inherited_acc, st.is_empty_body, st.iter_can_atom),
         st.iter_lets,
         st.elem_lets,
@@ -489,12 +486,6 @@ fn finalize_kfor_innermost(ctx: &mut KernelLowerer<'_>, mut st: KForState, vals:
 }
 
 fn push_kfor_eval(ctx: &mut KernelLowerer<'_>, st: KForState, expr: ExprId, work: &mut Vec<KStep>) {
-    let resume_at = work.len();
-    ctx.gen_state.frames.push(KGenFrame {
-        resume_at,
-        kind: KGenFrameKind::AdvanceFor(Box::new(st)),
-    });
-    work.push(KStep::PopNonTail);
-    work.push(KStep::EnterExpr(expr));
-    work.push(KStep::PushNonTail);
+    let sp = st.span;
+    super::stdio_push::push_kfor_eval_with_port(ctx, st, expr, None, sp, work);
 }

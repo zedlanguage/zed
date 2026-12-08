@@ -297,7 +297,8 @@ fn step_expr_origin(
         }
         Expr::Index { receiver, .. }
         | Expr::Annotated { expr: receiver, .. }
-        | Expr::WithFacet { base: receiver, .. } => {
+        | Expr::WithFacet { base: receiver, .. }
+        | Expr::Without { base: receiver, .. } => {
             kids.push(*receiver);
             CallableOrigin::KnownPure
         }

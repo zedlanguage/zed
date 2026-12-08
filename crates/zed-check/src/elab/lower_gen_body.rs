@@ -73,8 +73,8 @@ pub(crate) struct LoopLowerState {
     pub(crate) frames_state_fact: EdgeFact,
     pub(crate) ring_offset_by_gv: Vec<Option<u32>>,
     pub(crate) hist_state_fact: EdgeFact,
-    pub(crate) carried_facts: [EdgeFact; 8],
-    pub(crate) theta_res_facts: [EdgeFact; 9],
+    pub(crate) carried_facts: Vec<EdgeFact>,
+    pub(crate) theta_res_facts: Vec<EdgeFact>,
     pub(crate) track_frames: bool,
     pub(crate) frame_bound: Option<u64>,
     pub(crate) has_barriers: bool,
@@ -219,7 +219,14 @@ fn step_loop_stage(
         }
         LoopStage::EvalPrimedStmt => step_resume_primed_tree(ctx, st, None),
         LoopStage::AfterEffectStmt => {
-            let _ = vals.pop();
+            if let Some(&eid) = st.parsed.effect_exprs.get(st.effect_idx.saturating_sub(1))
+                && let Some(&(port, pspan, qual)) = st.parsed.effect_ports.get(&eid)
+                && crate::elab::block_elab::stdio_push::is_live_stdio_push(ctx.typed, eid, qual)
+            {
+                crate::elab::block_elab::stdio_push::finish_zir_port_push(ctx, port, pspan, vals);
+            } else {
+                let _ = vals.pop();
+            }
             step_zir_loop_post_primed(ctx, st)
         }
         LoopStage::AfterBareExpr => {

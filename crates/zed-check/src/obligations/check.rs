@@ -88,13 +88,15 @@ fn collect_decl_obligations(col: &mut Collector<'_>, decl_id: DeclId, decl_work:
             Some(*body),
             false,
         ),
-        Some(Decl::Struct { name, .. }) => (
-            sym_str(col.interner, *name).to_owned(),
-            &[][..],
-            None,
-            None,
-            true,
-        ),
+        Some(Decl::Struct { name, .. }) => {
+            let sname = sym_str(col.interner, *name).to_owned();
+            collect_struct_law_obligations(col, inner_id, &sname, &annots);
+            (sname, &[][..], None, None, true)
+        }
+        Some(Decl::Interface { .. } | Decl::Law { .. } | Decl::Proof { .. }) => {
+            collect_spec_decl_obligations(col, inner_id, &annots, decl_work);
+            return;
+        }
         Some(Decl::Expr(e)) => ("expr".to_owned(), &[][..], None, Some(*e), false),
         Some(Decl::Bind { value, .. }) => ("bind".to_owned(), &[][..], None, Some(*value), false),
         Some(Decl::IndexedDef { name, value, .. }) => (
@@ -122,6 +124,7 @@ fn collect_decl_obligations(col: &mut Collector<'_>, decl_id: DeclId, decl_work:
 
     let mut roots = Vec::new();
     push_decl_expr_roots(col.ast, inner_id, &mut roots);
+    roots.extend_from_slice(col.ast.decl_proofs(inner_id));
     let mut found_decls = Vec::new();
     for root in roots {
         col.collect_nested_expr(&decl_name, root, params, &mut found_decls);
@@ -138,6 +141,93 @@ struct DeclAnnotCtx<'a> {
     body_expr: Option<ExprId>,
     is_struct: bool,
     annots: &'a [Annot],
+}
+
+fn collect_struct_law_obligations(
+    col: &mut Collector<'_>,
+    inner_id: DeclId,
+    sname: &str,
+    annots: &[Annot],
+) {
+    let waiver = waiver_for(col.ast, col.interner, annots, "law");
+    for law in col.ast.struct_laws(inner_id) {
+        let lname = sym_str(col.interner, law.name);
+        col.process_prop(
+            format!("{sname}::{lname}"),
+            SurfaceObligationKind::Law,
+            law.span,
+            law.body,
+            &law.params,
+            waiver,
+        );
+    }
+}
+
+fn collect_spec_decl_obligations(
+    col: &mut Collector<'_>,
+    inner_id: DeclId,
+    annots: &[Annot],
+    decl_work: &mut Vec<DeclId>,
+) {
+    let waiver = waiver_for(col.ast, col.interner, annots, "law");
+    match col.ast.decl(inner_id) {
+        Some(Decl::Interface { name, members, .. }) => {
+            let iname = sym_str(col.interner, *name).to_owned();
+            for member in members {
+                if let zed_syntax::ast::InterfaceMember::Law {
+                    name: lname,
+                    params,
+                    body,
+                    span,
+                } = member
+                {
+                    let ln = sym_str(col.interner, *lname);
+                    col.process_prop(
+                        format!("{iname}::{ln}"),
+                        SurfaceObligationKind::Law,
+                        *span,
+                        *body,
+                        params,
+                        waiver,
+                    );
+                }
+            }
+        }
+        Some(Decl::Law {
+            name,
+            params,
+            body,
+            proof,
+            ..
+        }) => {
+            let lname = sym_str(col.interner, *name).to_owned();
+            let span = col.ast.decl_span(inner_id).unwrap_or_else(Span::synthetic);
+            col.process_prop(
+                format!("{lname}::law"),
+                SurfaceObligationKind::Law,
+                span,
+                *body,
+                params,
+                waiver,
+            );
+            if let Some(p_expr) = proof {
+                let mut found = Vec::new();
+                col.collect_nested_expr(&lname, *p_expr, params, &mut found);
+                decl_work.extend(found.into_iter().rev());
+            }
+        }
+        Some(Decl::Proof {
+            name, params, body, ..
+        }) => {
+            let pname = name
+                .map_or("proof", |s| sym_str(col.interner, s))
+                .to_owned();
+            let mut found = Vec::new();
+            col.collect_nested_expr(&pname, *body, params, &mut found);
+            decl_work.extend(found.into_iter().rev());
+        }
+        _ => {}
+    }
 }
 
 fn dispatch_law_annot(col: &mut Collector<'_>, annot: &Annot, idx: usize, ctx: &DeclAnnotCtx<'_>) {

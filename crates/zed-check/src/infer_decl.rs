@@ -18,6 +18,7 @@ use crate::failure::{CheckExpectation, check_subtype_with_repairs};
 use crate::infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
 use crate::infer_ctrl::bind_targets_to_type;
 pub(crate) mod order;
+pub(crate) mod spec_decls;
 
 use self::order::invalidate_overload_cache;
 use crate::lit::seed_const_bind_defs;
@@ -131,7 +132,7 @@ fn collect_decl_signature(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_
                         span,
                     });
                 }
-                param_sigs.extend(lower_params(env, inputs, params));
+                param_sigs.extend(spec_decls::lower_params(env, inputs, params));
                 let spec = (def_id, *name, *ret_ty, recv.is_some(), span);
                 insert_fn_sig(env, inputs, spec, param_sigs);
                 crate::where_refine::record_callable_refinements(
@@ -361,6 +362,9 @@ fn check_callable_body(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl: Callab
 
     crate::order::record_callable_return_order(env, inputs, def_id, decl.body);
     check_callable_contracts(env, inputs, &decl, fn_ctx, body_ty, declared_ret.is_some());
+    for &proof_expr in inputs.ast.decl_proofs(decl.decl_id) {
+        let _ = check_expr_iter(env, inputs, proof_expr, CheckMode::Synth, fn_ctx);
+    }
     env.rollback_branch_narrowings(fn_mark);
     for tc in decl.tests {
         for expr in [tc.input, tc.expected] {
@@ -476,19 +480,4 @@ fn check_contract_annot(
         );
         crate::diag_constraints::push_constrained_diag(env, inputs.interner, d);
     }
-}
-
-fn lower_params(env: &mut TypeEnv, inputs: &CheckInputs<'_>, params: &[Param]) -> Vec<ParamSig> {
-    params
-        .iter()
-        .map(|p| ParamSig {
-            name: p.name,
-            positional: p.positional,
-            ty: p.ty.map_or(env.arena.any, |tid| {
-                lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid)
-            }),
-            has_default: p.default.is_some(),
-            span: p.span,
-        })
-        .collect()
 }

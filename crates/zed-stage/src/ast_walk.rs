@@ -43,6 +43,12 @@ pub(crate) fn push_expr_children(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId
         | E::WithFacet { base: c, args, .. } => {
             s.extend([*c].into_iter().chain(args.iter().filter_map(|a| a.value)));
         }
+        E::Without { base: c, args, .. } => {
+            s.extend(
+                [*c].into_iter()
+                    .chain(args.iter().flatten().filter_map(|a| a.value)),
+            );
+        }
         E::Tuple(xs) | E::Array(xs) | E::ParBool { operands: xs, .. } => {
             s.extend(xs.iter().copied());
         }
@@ -83,16 +89,8 @@ pub(crate) fn push_expr_children(ast: &AstArena, eid: ExprId, s: &mut Vec<ExprId
                 push_stmt_children(ast, sid, s);
             }
         }
-        E::Int(_)
-        | E::Rat(_)
-        | E::Float(_)
-        | E::String(_)
-        | E::Bool(_)
-        | E::Name(_)
-        | E::This
-        | E::Atom(_)
-        | E::OpFunc(_)
-        | E::Error => {}
+        E::Int(_) | E::Rat(_) | E::Float(_) | E::String(_) | E::Bool(_) => {}
+        E::Name(_) | E::This | E::Atom(_) | E::OpFunc(_) | E::Error => {}
     }
 }
 
@@ -161,10 +159,20 @@ fn push_stmt_children(ast: &AstArena, sid: StmtId, stack: &mut Vec<ExprId>) {
             boundaries,
             ..
         }) => push_indexed_def_exprs(keys, *value, boundaries, stack),
-        Some(Stmt::Push { target, value }) => {
+        Some(
+            Stmt::Push { target, value }
+            | Stmt::Emit {
+                target: Some(target),
+                value,
+            },
+        ) => {
             stack.extend(target.keys.iter().copied());
             stack.push(*value);
         }
+        Some(Stmt::Emit {
+            target: None,
+            value,
+        }) => stack.push(*value),
         Some(Stmt::Return(es)) => stack.extend(es.iter().copied()),
         Some(Stmt::Decl(did)) => push_decl_exprs(ast, *did, stack),
         Some(Stmt::Break | Stmt::Error) | None => {}
@@ -210,21 +218,14 @@ pub(crate) fn collect_expr_def_refs(
 }
 
 fn collect_pun_defs(ast: &AstArena, resolved: &ResolvedUnit, eid: ExprId, out: &mut Vec<DefId>) {
-    match ast.expr(eid) {
+    let call_args = match ast.expr(eid) {
         Some(
             Expr::Call { args, .. }
             | Expr::MethodCall { args, .. }
             | Expr::MutMethodCall { args, .. }
             | Expr::WithFacet { args, .. },
-        ) => {
-            for (idx, arg) in args.iter().enumerate() {
-                if arg.value.is_none()
-                    && let Some(res) = resolved.call_arg_pun_resolution(eid, idx)
-                {
-                    push_res_defs(resolved, res, out);
-                }
-            }
-        }
+        ) => Some(args.as_slice()),
+        Some(Expr::Without { args, .. }) => args.as_deref(),
         Some(Expr::Record(fields)) => {
             for (idx, field) in fields.iter().enumerate() {
                 if field.value.is_none()
@@ -233,8 +234,18 @@ fn collect_pun_defs(ast: &AstArena, resolved: &ResolvedUnit, eid: ExprId, out: &
                     push_res_defs(resolved, res, out);
                 }
             }
+            None
         }
-        _ => {}
+        _ => None,
+    };
+    if let Some(args) = call_args {
+        for (idx, arg) in args.iter().enumerate() {
+            if arg.value.is_none()
+                && let Some(res) = resolved.call_arg_pun_resolution(eid, idx)
+            {
+                push_res_defs(resolved, res, out);
+            }
+        }
     }
 }
 

@@ -17,6 +17,7 @@ mod canon_pat;
 mod canon_trivia;
 mod canon_ty_pat;
 mod decl;
+mod decl_spec;
 pub mod doc;
 mod dot_assign;
 mod expr;

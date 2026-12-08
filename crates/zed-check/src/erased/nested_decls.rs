@@ -134,6 +134,12 @@ fn push_stmt_work(
             expr_work.push(*value);
             expr_work.extend(target.keys.iter().rev().copied());
         }
+        Stmt::Emit { target, value } => {
+            expr_work.push(*value);
+            if let Some(t) = target {
+                expr_work.extend(t.keys.iter().rev().copied());
+            }
+        }
         Stmt::IndexedDef {
             keys,
             value,

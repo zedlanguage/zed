@@ -21,19 +21,28 @@ pub(crate) fn enter_kmust_consume(
     span: Span,
     work: &mut Vec<KStep>,
 ) -> Result<(), ElabError> {
-    if !matches!(
+    if matches!(
         parse_must_consume_facet(ctx.ast, eid, SymId(0), ctx.interner),
         Ok(Some(_))
     ) {
-        return Err(ElabError::UnsupportedExpr {
-            kind: "non-R1 kernel expression",
-            span,
-        });
+        let mut ignored = Vec::new();
+        let base = unwrap_facet_chain(ctx.ast, eid, &mut ignored);
+        work.push(KStep::EnterExpr(base));
+        return Ok(());
     }
-    let mut ignored = Vec::new();
-    let base = unwrap_facet_chain(ctx.ast, eid, &mut ignored);
-    work.push(KStep::EnterExpr(base));
-    Ok(())
+    if let Some(zed_syntax::ast::Expr::WithFacet { base, facet, .. }) = ctx.ast.expr(eid)
+        && matches!(
+            ctx.interner.resolve(*facet),
+            Some("units" | "assumedUnits" | "names" | "order" | "taint" | "inexact")
+        )
+    {
+        work.push(KStep::EnterExpr(*base));
+        return Ok(());
+    }
+    Err(ElabError::UnsupportedExpr {
+        kind: "non-R1 kernel expression",
+        span,
+    })
 }
 
 pub(crate) fn finish_kwith(

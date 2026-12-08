@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod decl;
+mod decl_spec;
 mod expr;
 mod expr_ctrl;
 mod stmt;

@@ -5,6 +5,7 @@
 //! runs in `O(1)` without backtracking node leaks or quadratic rescans.
 
 mod decl;
+mod decl_spec;
 mod display;
 mod display_lookahead;
 mod dot_bind;

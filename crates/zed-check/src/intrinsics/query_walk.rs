@@ -243,11 +243,9 @@ fn push_expr_children_for_queries(expr: &Expr, stack: &mut Vec<QueryWalkFrame>) 
             base: receiver,
             args,
             ..
-        } => {
-            push_f(stack, *receiver, false);
-            args.iter()
-                .filter_map(|a| a.value)
-                .for_each(|v| push_f(stack, v, false));
+        } => push_base_and_args(*receiver, args, stack),
+        Expr::Without { base, args, .. } => {
+            push_base_and_args(*base, args.as_deref().unwrap_or(&[]), stack);
         }
         Expr::With { base, updates } => {
             push_f(stack, *base, false);
@@ -273,6 +271,17 @@ fn push_expr_children_for_queries(expr: &Expr, stack: &mut Vec<QueryWalkFrame>) 
         }),
         Expr::For { gens, guard, body } => push_for_children(gens, *guard, *body, stack),
     }
+}
+
+fn push_base_and_args(
+    base: ExprId,
+    args: &[zed_syntax::ast::CallArg],
+    stack: &mut Vec<QueryWalkFrame>,
+) {
+    push_f(stack, base, false);
+    args.iter()
+        .filter_map(|a| a.value)
+        .for_each(|v| push_f(stack, v, false));
 }
 
 fn push_opt_pair(stack: &mut Vec<QueryWalkFrame>, first: ExprId, opt: Option<ExprId>) {
@@ -350,7 +359,14 @@ fn push_block_stmts_for_queries(
             continue;
         };
         match stmt {
-            Stmt::Expr(e) | Stmt::Bind { value: e, .. } | Stmt::While(e) | Stmt::Until(e) => {
+            Stmt::Expr(e)
+            | Stmt::Bind { value: e, .. }
+            | Stmt::While(e)
+            | Stmt::Until(e)
+            | Stmt::Emit {
+                target: None,
+                value: e,
+            } => {
                 push_f(stack, *e, false);
             }
             Stmt::Initial { target, value, .. } => {
@@ -361,7 +377,11 @@ fn push_block_stmts_for_queries(
                     push_index_keys(keys, stack);
                 }
             }
-            Stmt::Push { target, value } => {
+            Stmt::Push { target, value }
+            | Stmt::Emit {
+                target: Some(target),
+                value,
+            } => {
                 push_f(stack, *value, false);
                 target.keys.iter().for_each(|&k| push_f(stack, k, false));
             }
@@ -431,6 +451,7 @@ fn push_decl_queries(
             push_maybe_equiv(ast, *body, has_equiv, stack);
         }
         Decl::Bind { value: e, .. } | Decl::Expr(e) => push_maybe_equiv(ast, *e, has_equiv, stack),
+        Decl::Interface { .. } | Decl::Law { .. } | Decl::Proof { .. } => {}
         Decl::Push { target, value } => {
             push_f(stack, *value, false);
             target.keys.iter().for_each(|&k| push_f(stack, k, false));

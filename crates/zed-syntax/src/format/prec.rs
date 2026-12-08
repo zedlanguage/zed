@@ -65,7 +65,8 @@ pub(super) fn starts_with_block_of(arena: &AstArena, mut id: ExprId) -> bool {
                 | Expr::Index { receiver: lhs, .. }
                 | Expr::Else { expr: lhs, .. }
                 | Expr::With { base: lhs, .. }
-                | Expr::WithFacet { base: lhs, .. },
+                | Expr::WithFacet { base: lhs, .. }
+                | Expr::Without { base: lhs, .. },
             ) => id = *lhs,
             Some(Expr::ParBool { operands, .. }) => {
                 if let Some(&first) = operands.first() {
@@ -106,7 +107,8 @@ pub(super) fn head_unsafe_of(arena: &AstArena, root: ExprId) -> bool {
             | Expr::ReadFacet { receiver: expr, .. }
             | Expr::Index { receiver: expr, .. }
             | Expr::With { base: expr, .. }
-            | Expr::WithFacet { base: expr, .. } => stack.push(*expr),
+            | Expr::WithFacet { base: expr, .. }
+            | Expr::Without { base: expr, .. } => stack.push(*expr),
             Expr::Range { start, end, .. } => {
                 stack.push(*start);
                 if let Some(hi) = end {
@@ -134,7 +136,7 @@ pub(super) fn expr_prec_of(arena: &AstArena, id: ExprId) -> u8 {
         Some(Expr::Annotated { .. }) => PREC_OR,
         Some(Expr::If { .. }) if arena.if_style(id) == IfStyle::ThenElse => PREC_OR,
         Some(Expr::Is { .. }) => PREC_REL,
-        Some(Expr::With { .. } | Expr::WithFacet { .. }) => PREC_REDUCE,
+        Some(Expr::With { .. } | Expr::WithFacet { .. } | Expr::Without { .. }) => PREC_REDUCE,
         Some(Expr::Range { .. }) => PREC_RANGE,
         Some(Expr::InfixCall { .. }) => PREC_INFIX,
         Some(Expr::Unary { .. }) => PREC_PREFIX,
@@ -350,7 +352,11 @@ pub(super) fn leading_token_of(arena: &AstArena, mut id: ExprId, mut min_prec: u
                 min_prec = PREC_RANGE + 1;
                 id = *lhs;
             }
-            Some(Expr::With { base: lhs, .. } | Expr::WithFacet { base: lhs, .. }) => {
+            Some(
+                Expr::With { base: lhs, .. }
+                | Expr::WithFacet { base: lhs, .. }
+                | Expr::Without { base: lhs, .. },
+            ) => {
                 min_prec = PREC_REDUCE;
                 id = *lhs;
             }

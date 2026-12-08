@@ -2,9 +2,7 @@
 
 use zed_span::Span;
 
-use crate::ast::{
-    Annot, Decl, DeclId, Expr, ImportKind, SortDir, StructField, TestCase, TypeParamDecl,
-};
+use crate::ast::{Annot, Decl, DeclId, Expr, ImportKind, SortDir, StructField, TypeParamDecl};
 use crate::parser::Parser;
 use crate::token::{Keyword, TokenKind};
 
@@ -109,6 +107,9 @@ impl Parser<'_> {
             TokenKind::Kw(Keyword::Import) => self.parse_import(start),
             TokenKind::Kw(Keyword::Struct) => self.parse_struct(start, local),
             TokenKind::Kw(Keyword::Type) => self.parse_type_alias(start, local),
+            TokenKind::Kw(Keyword::Interface) => self.parse_interface(start, local),
+            TokenKind::Kw(Keyword::Law) => self.parse_law_decl(start, local),
+            TokenKind::Kw(Keyword::Proof) => self.parse_proof_decl(start, local),
             _ if self.looks_like_method_decl() => self.parse_method(start, local),
             _ if self.looks_like_function_decl() => self.parse_function(start, local),
             _ if self.in_block_depth > 0 && self.looks_like_dot_indexed_def_at(self.pos) => {
@@ -153,7 +154,7 @@ impl Parser<'_> {
         }
     }
 
-    fn abort_decl(&mut self, start: Span) -> DeclId {
+    pub(crate) fn abort_decl(&mut self, start: Span) -> DeclId {
         self.sync_to_decl();
         self.arena
             .alloc_decl(Decl::Error, start.merge(self.prev_span()))
@@ -276,9 +277,18 @@ impl Parser<'_> {
         };
         let open_brace = open_tok.span;
         let mut fields = Vec::new();
+        let mut laws = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             let err_before = self.errors.len();
-            if let Some(field) = self.parse_struct_field() {
+            if self.at_kw(Keyword::Law) {
+                if let Some(law) = self.parse_struct_law_entry(fields.len()) {
+                    laws.push(law);
+                } else if !self.sync_to_delim_item(TokenKind::RBrace) {
+                    break;
+                } else {
+                    continue;
+                }
+            } else if let Some(field) = self.parse_struct_field() {
                 fields.push(field);
             } else if !self.sync_to_delim_item(TokenKind::RBrace) {
                 break;
@@ -291,7 +301,7 @@ impl Parser<'_> {
         }
         self.expect_close("{", open_brace, TokenKind::RBrace);
         let span = start.merge(self.prev_span());
-        self.arena.alloc_decl(
+        let id = self.arena.alloc_decl(
             Decl::Struct {
                 local,
                 name,
@@ -299,7 +309,9 @@ impl Parser<'_> {
                 fields,
             },
             span,
-        )
+        );
+        self.arena.set_struct_laws(id, laws);
+        id
     }
 
     fn parse_struct_field(&mut self) -> Option<StructField> {
@@ -362,7 +374,7 @@ impl Parser<'_> {
         )
     }
 
-    fn parse_type_param_decls(&mut self) -> Vec<TypeParamDecl> {
+    pub(crate) fn parse_type_param_decls(&mut self) -> Vec<TypeParamDecl> {
         let open_span = self.bump().span; // `(`
         let mut params = Vec::new();
         while !self.at(TokenKind::RParen) && !self.at_eof() {
@@ -399,7 +411,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        let (body, tests) = self.parse_fn_body_and_tests();
+        let (body, tests, proofs) = self.parse_fn_body_and_trailers();
         let span = start.merge(self.prev_span());
         let id = self.arena.alloc_decl(
             Decl::Function {
@@ -413,6 +425,7 @@ impl Parser<'_> {
             span,
         );
         self.attach_decl_param_pats(id, &param_pats);
+        self.arena.set_decl_proofs(id, proofs);
         id
     }
 
@@ -434,7 +447,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        let (body, tests) = self.parse_fn_body_and_tests();
+        let (body, tests, proofs) = self.parse_fn_body_and_trailers();
         let span = start.merge(self.prev_span());
         let id = self.arena.alloc_decl(
             Decl::Method {
@@ -449,29 +462,8 @@ impl Parser<'_> {
             span,
         );
         self.attach_decl_param_pats(id, &param_pats);
+        self.arena.set_decl_proofs(id, proofs);
         id
-    }
-
-    fn parse_fn_body_and_tests(&mut self) -> (crate::ast::ExprId, Vec<TestCase>) {
-        let mut tests = Vec::new();
-        let body = if self.eat(TokenKind::Eq).is_some() {
-            let expr = self.parse_expr();
-            if self.at_kw(Keyword::Test) {
-                while self.at_kw(Keyword::Test) {
-                    tests.extend(self.parse_test_table());
-                }
-            } else if self.expect(TokenKind::Semi).is_none() {
-                self.sync_to_decl();
-            }
-            expr
-        } else {
-            let block = self.parse_body_block(true);
-            while self.at_kw(Keyword::Test) {
-                tests.extend(self.parse_test_table());
-            }
-            block
-        };
-        (body, tests)
     }
 
     fn parse_push_decl(&mut self, start: Span) -> DeclId {

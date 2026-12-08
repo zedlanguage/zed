@@ -116,6 +116,12 @@ fn push_block_rev(ast: &AstArena, stmts: &[StmtId], tail: Option<ExprId>, s: &mu
                 s.push(*value);
                 s.extend(target.keys.iter().rev().copied());
             }
+            Stmt::Emit { target, value } => {
+                s.push(*value);
+                if let Some(t) = target {
+                    s.extend(t.keys.iter().rev().copied());
+                }
+            }
             Stmt::Initial { target, value, .. } => {
                 s.push(*value);
                 if let InitTarget::FrameBoundary { keys, .. } | InitTarget::Indexed { keys, .. } =

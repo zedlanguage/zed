@@ -174,6 +174,16 @@ impl RegionChecker<'_> {
                     );
                     return Some(ParHit { site, via_local });
                 }
+                Stmt::Emit { .. } => {
+                    let span = self.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
+                    let site = self.state.alloc_site(
+                        span,
+                        EffectSiteKind::Write,
+                        "`emit` statement".to_owned(),
+                        ChainState::Empty,
+                    );
+                    return Some(ParHit { site, via_local });
+                }
                 Stmt::Decl(raw_did) => {
                     let mut did = *raw_did;
                     while let Some(Decl::Annotated { decl, .. }) = self.ast.decl(did) {

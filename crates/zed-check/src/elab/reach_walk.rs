@@ -386,10 +386,21 @@ fn push_block_live_exprs(
             continue;
         };
         match stmt {
-            Stmt::Bind { value: e, .. } | Stmt::While(e) | Stmt::Until(e) | Stmt::Expr(e) => {
+            Stmt::Bind { value: e, .. }
+            | Stmt::While(e)
+            | Stmt::Until(e)
+            | Stmt::Emit {
+                target: None,
+                value: e,
+            }
+            | Stmt::Expr(e) => {
                 out.push(*e);
             }
-            Stmt::Push { target, value } => {
+            Stmt::Push { target, value }
+            | Stmt::Emit {
+                target: Some(target),
+                value,
+            } => {
                 out.push(*value);
                 out.extend_from_slice(&target.keys);
             }

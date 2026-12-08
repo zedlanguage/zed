@@ -474,6 +474,9 @@ fn exec_stmt(
             work.push(Step::PopDiscard);
             crate::infer_step::push_synth_rev(&[*e], work);
         }
+        Stmt::Emit { target, value } => {
+            crate::infer_decl::spec_decls::exec_emit_stmt(target.as_ref(), *value, work);
+        }
         Stmt::Decl(decl_id) => {
             if !crate::gen_check::try_exec_local_gen_decl(env, inputs, *decl_id, span, work) {
                 exec_local_decl(env, inputs, callables, *decl_id, span, work);

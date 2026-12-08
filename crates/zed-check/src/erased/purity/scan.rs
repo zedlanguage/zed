@@ -231,6 +231,9 @@ pub(super) fn step_scan_stmt(
         Some(Stmt::Push { target, .. }) if !is_primed_loop_push(target, scanner.interner) => {
             scanner.mark_active_impure();
         }
+        Some(Stmt::Emit { .. }) => {
+            scanner.mark_active_impure();
+        }
         Some(Stmt::IndexedDef {
             name,
             keys,
@@ -342,6 +345,11 @@ pub(super) fn step_scan_expr(
             record_punned_args(scanner, args);
         }
         Expr::WithFacet { args, .. } => {
+            record_punned_args(scanner, args);
+        }
+        Expr::Without {
+            args: Some(args), ..
+        } => {
             record_punned_args(scanner, args);
         }
         Expr::MethodCall { method, args, .. } => {

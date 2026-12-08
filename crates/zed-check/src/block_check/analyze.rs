@@ -288,7 +288,7 @@ fn scan_stmt(env: &mut TypeEnv, inputs: &CheckInputs<'_>, sid: StmtId, scan: &mu
                 .first()
                 .is_some_and(|&s| primed_base_name(inputs.interner, s).is_some());
         }
-        Stmt::Break | Stmt::While(_) | Stmt::Until(_) | Stmt::Error => {
+        Stmt::Emit { .. } | Stmt::Break | Stmt::While(_) | Stmt::Until(_) | Stmt::Error => {
             scan.has_loop_or_stream_effect = true;
         }
         Stmt::Decl(did) => scan_decl_stmt(env, inputs, *did, sspan, scan),

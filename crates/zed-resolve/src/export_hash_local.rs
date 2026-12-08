@@ -403,6 +403,9 @@ pub(crate) fn is_local_decl(arena: &AstArena, id: DeclId) -> bool {
                 | Decl::Method { local: true, .. }
                 | Decl::Struct { local: true, .. }
                 | Decl::TypeAlias { local: true, .. }
+                | Decl::Interface { local: true, .. }
+                | Decl::Law { local: true, .. }
+                | Decl::Proof { local: true, .. }
                 | Decl::Bind { local: true, .. }
                 | Decl::IndexedDef { local: true, .. }
                 | Decl::Signature { local: true, .. }
@@ -430,6 +433,11 @@ pub(crate) fn decl_bound_syms(arena: &AstArena, id: DeclId) -> Vec<(SymId, usize
             | Decl::Method { name, .. }
             | Decl::Struct { name, .. }
             | Decl::TypeAlias { name, .. }
+            | Decl::Interface { name, .. }
+            | Decl::Law { name, .. }
+            | Decl::Proof {
+                name: Some(name), ..
+            }
             | Decl::IndexedDef { name, .. }
             | Decl::Signature { name, .. },
         ) => vec![(*name, 0)],
@@ -451,6 +459,9 @@ pub(crate) fn export_decl_kind(arena: &AstArena, id: DeclId) -> Option<&'static 
         Some(Decl::Method { .. }) => Some("method"),
         Some(Decl::Struct { .. }) => Some("struct"),
         Some(Decl::TypeAlias { .. }) => Some("type"),
+        Some(Decl::Interface { .. }) => Some("interface"),
+        Some(Decl::Law { .. }) => Some("law"),
+        Some(Decl::Proof { .. }) => Some("proof"),
         Some(Decl::Bind { .. } | Decl::IndexedDef { .. }) => Some("value"),
         Some(Decl::Signature { .. }) => Some("sig"),
         _ => None,

@@ -140,14 +140,23 @@ impl LoopTransfer<'_, '_> {
                 );
                 self.schedule_bind_write(sid, span, targets, *value, is_plain);
             }
-            Stmt::Push { target, value } => self.schedule_push_write(sid, span, target, *value),
+            Stmt::Push { target, value }
+            | Stmt::Emit {
+                target: Some(target),
+                value,
+            } => self.schedule_push_write(sid, span, target, *value),
             Stmt::IndexedDef {
                 keys,
                 value,
                 boundaries,
                 ..
             } => self.push_indexed_exprs(keys, *value, boundaries),
-            Stmt::While(cond) | Stmt::Until(cond) => self.work.push(Task::EvalExpr(*cond)),
+            Stmt::While(cond)
+            | Stmt::Until(cond)
+            | Stmt::Emit {
+                target: None,
+                value: cond,
+            } => self.work.push(Task::EvalExpr(*cond)),
             Stmt::Break => self.handle_break(),
             Stmt::Return(vals) => {
                 self.work.push(Task::TerminateReturn);

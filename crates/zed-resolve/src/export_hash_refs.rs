@@ -1,9 +1,4 @@
-//! Scope-aware iterative AST symbol reference collector for local-helper SCC
-//! construction backing [`crate::export_hash_local`].
-//!
-//! Tracks lexical value binders via [`AlphaScope`] alongside `local` and
-//! non-local top-level declarations so unit-qualifier receiver disambiguation
-//! matches [`crate::export_hash_expr`] exactly.
+//! Scope-aware iterative AST symbol reference collector for local-helper SCCs.
 
 use std::collections::BTreeMap;
 
@@ -56,9 +51,7 @@ pub(crate) fn collect_decl_referenced_syms(
         match item {
             RefWork::PushScope => alpha.push_scope(),
             RefWork::PopScope => alpha.pop_scope(),
-            RefWork::Bind(sym) => {
-                let _ = alpha.bind(sym);
-            }
+            RefWork::Bind(sym) => _ = alpha.bind(sym),
             RefWork::Decl(id) => {
                 let is_annot = matches!(arena.decl(id), Some(Decl::Annotated { .. }));
                 let bind_nested = !is_root;
@@ -137,7 +130,7 @@ fn step_ref_decl(
             if bind_nested {
                 let _ = alpha.bind(*name);
             }
-            push_callable_refs(params, *ret_ty, *body, work);
+            push_callable_refs(params, *ret_ty, *body, arena.decl_proofs(id), work);
         }
         Some(Decl::Method {
             receiver,
@@ -147,7 +140,7 @@ fn step_ref_decl(
             ..
         }) => {
             out.push(*receiver);
-            push_callable_refs(params, *ret_ty, *body, work);
+            push_callable_refs(params, *ret_ty, *body, arena.decl_proofs(id), work);
         }
         Some(Decl::Bind {
             targets, ty, value, ..
@@ -171,6 +164,7 @@ fn step_ref_decl(
             work.push(RefWork::Type(*ty));
         }
         Some(Decl::Struct { fields, .. }) => {
+            crate::walk_spec::push_ref_struct_laws(arena.struct_laws(id), work);
             for f in fields.iter().rev() {
                 match f {
                     StructField::Typed { ty, default, .. } => {
@@ -178,13 +172,14 @@ fn step_ref_decl(
                         work.push(RefWork::Type(*ty));
                     }
                     StructField::Import { path, args, .. } => {
-                        if let [sym] = path.as_slice() {
-                            out.push(*sym);
-                        }
+                        push_single_path(path, out);
                         work.extend(args.iter().rev().map(|a| RefWork::Type(a.ty)));
                     }
                 }
             }
+        }
+        Some(d @ (Decl::Interface { .. } | Decl::Law { .. } | Decl::Proof { .. })) => {
+            crate::walk_spec::push_ref_spec_decl(d, out, work);
         }
         _ => {}
     }
@@ -202,9 +197,11 @@ fn push_callable_refs(
     params: &[Param],
     ret_ty: Option<TypeId>,
     body: ExprId,
+    proofs: &[ExprId],
     work: &mut Vec<RefWork>,
 ) {
     work.push(RefWork::PopScope);
+    work.extend(proofs.iter().rev().copied().map(RefWork::Expr));
     work.push(RefWork::Expr(body));
     work.extend(ret_ty.map(RefWork::Type));
     for p in params.iter().rev() {
@@ -242,8 +239,13 @@ fn step_ref_stmt(
             keys,
             value,
             boundaries,
-        }) => push_ref_indexed_def(*name, keys, *value, boundaries, true, work),
+        }) => {
+            push_ref_indexed_def(*name, keys, *value, boundaries, true, work);
+        }
         Some(Stmt::Push { target, value }) => push_ref_push(target, *value, alpha, out, work),
+        Some(Stmt::Emit { target, value }) => {
+            crate::walk_spec::push_ref_emit(target.as_ref(), *value, alpha, out, work);
+        }
         Some(Stmt::Return(es)) => work.extend(es.iter().rev().copied().map(RefWork::Expr)),
         _ => {}
     }
@@ -277,6 +279,9 @@ fn push_ref_expr(
         Expr::Call { callee: base, args } | Expr::WithFacet { base, args, .. } => {
             push_call_arg_refs(args, alpha, out, work);
             work.push(RefWork::Expr(*base));
+        }
+        Expr::Without { base, args, .. } => {
+            crate::walk_spec::push_ref_without(*base, args.as_deref(), alpha, out, work);
         }
         Expr::MethodCall {
             receiver,
@@ -325,7 +330,7 @@ fn push_ref_expr(
     }
 }
 
-fn push_call_arg_refs(
+pub(crate) fn push_call_arg_refs(
     args: &[CallArg],
     alpha: &AlphaScope,
     out: &mut Vec<SymId>,
@@ -357,8 +362,7 @@ fn push_ref_expr_ctrl(expr: &Expr, work: &mut Vec<RefWork>) {
             receiver: lhs,
             index: rhs,
         } => {
-            work.push(RefWork::Expr(*rhs));
-            work.push(RefWork::Expr(*lhs));
+            work.extend([RefWork::Expr(*rhs), RefWork::Expr(*lhs)]);
         }
         Expr::Range { start, end, .. } => {
             work.extend(end.map(RefWork::Expr));
@@ -378,20 +382,18 @@ fn push_ref_expr_ctrl(expr: &Expr, work: &mut Vec<RefWork>) {
                 work.push(RefWork::Expr(k));
             }
         }
-        Expr::Lambda { params, body } => push_callable_refs(params, None, *body, work),
+        Expr::Lambda { params, body } => push_callable_refs(params, None, *body, &[], work),
         Expr::If {
             cond,
             then_branch,
             else_branch,
         } => {
             work.extend(else_branch.map(RefWork::Expr));
-            work.push(RefWork::Expr(*then_branch));
-            work.push(RefWork::Expr(*cond));
+            work.extend([RefWork::Expr(*then_branch), RefWork::Expr(*cond)]);
         }
         Expr::Else { expr, arms } => {
             for a in arms.iter().rev() {
-                work.push(RefWork::PopScope);
-                work.push(RefWork::Expr(a.body));
+                work.extend([RefWork::PopScope, RefWork::Expr(a.body)]);
                 work.extend(a.pat.map(RefWork::Pat));
                 work.push(RefWork::PushScope);
             }
@@ -399,11 +401,9 @@ fn push_ref_expr_ctrl(expr: &Expr, work: &mut Vec<RefWork>) {
         }
         Expr::Match { scrutinee, arms } => {
             for a in arms.iter().rev() {
-                work.push(RefWork::PopScope);
-                work.push(RefWork::Expr(a.body));
+                work.extend([RefWork::PopScope, RefWork::Expr(a.body)]);
                 work.extend(a.guard.map(RefWork::Expr));
-                work.push(RefWork::Pat(a.pat));
-                work.push(RefWork::PushScope);
+                work.extend([RefWork::Pat(a.pat), RefWork::PushScope]);
             }
             work.push(RefWork::Expr(*scrutinee));
         }
@@ -417,17 +417,17 @@ fn push_ref_expr_ctrl(expr: &Expr, work: &mut Vec<RefWork>) {
     }
 }
 
+fn push_single_path(path: &[SymId], out: &mut Vec<SymId>) {
+    if let [sym] = path {
+        out.push(*sym);
+    }
+}
+
 fn push_ref_type(ty: &Type, out: &mut Vec<SymId>, work: &mut Vec<RefWork>) {
     match ty {
-        Type::Name(path) => {
-            if let [sym] = path.as_slice() {
-                out.push(*sym);
-            }
-        }
+        Type::Name(path) => push_single_path(path, out),
         Type::Apply { path, args } => {
-            if let [sym] = path.as_slice() {
-                out.push(*sym);
-            }
+            push_single_path(path, out);
             work.extend(args.iter().rev().map(|a| RefWork::Type(a.ty)));
         }
         Type::AtomApply { args, .. } => work.extend(args.iter().rev().map(|a| RefWork::Type(a.ty))),
@@ -444,8 +444,7 @@ fn push_ref_type(ty: &Type, out: &mut Vec<SymId>, work: &mut Vec<RefWork>) {
         }
         Type::Record(fields) => work.extend(fields.iter().rev().map(|f| RefWork::Type(f.ty))),
         Type::Diff { base, without } => {
-            work.push(RefWork::Type(*without));
-            work.push(RefWork::Type(*base));
+            work.extend([RefWork::Type(*without), RefWork::Type(*base)]);
         }
         Type::Arrow { params, ret, .. } => {
             work.push(RefWork::Type(*ret));
@@ -463,13 +462,9 @@ fn push_pat_field_refs(fields: &[PatField], work: &mut Vec<RefWork>) {
 
 fn push_ref_pat(pat: &Pat, alpha: &mut AlphaScope, out: &mut Vec<SymId>, work: &mut Vec<RefWork>) {
     match pat {
-        Pat::Name(sym) => {
-            let _ = alpha.bind(*sym);
-        }
+        Pat::Name(sym) => _ = alpha.bind(*sym),
         Pat::Ctor { path, fields } => {
-            if let [sym] = path.as_slice() {
-                out.push(*sym);
-            }
+            push_single_path(path, out);
             push_pat_field_refs(fields, work);
         }
         Pat::Atom {

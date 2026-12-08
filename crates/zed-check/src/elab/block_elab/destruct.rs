@@ -14,7 +14,7 @@ use zed_syntax::ast::{
 use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, ValueId, ValueRepr, ZirModule, ZirType};
 
 use crate::elab::ElabError;
-use crate::elab::block_elab::stdio_push::stdio_push_port_sym;
+use crate::elab::block_elab::stdio_push::checked_stdio_push_port;
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_flow::gen_loop::{klet, ktuple_get, kvar};
 use crate::elab::kernel_bridge_step::{KBlockItem, KStep};
@@ -282,7 +282,7 @@ pub(crate) fn push_zir_push_stmt(
             name: ack_sym,
         });
     }
-    let finish = match target.and_then(|t| stdio_push_port_sym(ctx.interner, t)) {
+    let finish = match target.and_then(|t| checked_stdio_push_port(ctx.interner, ctx.typed, t, e)) {
         Some(port) => LowerStep::FinishPortPush(port, span),
         None => LowerStep::PopDiscard,
     };
@@ -303,7 +303,8 @@ pub(crate) fn push_kpush_stmt(
     items: &mut Vec<KBlockItem>,
     stmt_chunks: &mut Vec<Vec<KStep>>,
 ) {
-    if let Some(port) = target.and_then(|t| stdio_push_port_sym(ctx.interner, t)) {
+    if let Some(port) = target.and_then(|t| checked_stdio_push_port(ctx.interner, ctx.typed, t, e))
+    {
         if let Some((ack_sym, _)) = ack {
             let synth = ctx.binder_or_fresh(ack_sym, span);
             stmt_chunks.push(vec![

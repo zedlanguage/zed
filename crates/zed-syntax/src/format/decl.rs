@@ -39,6 +39,9 @@ impl Fmt<'_> {
                 self.push_ty(*ty, TPREC_BOUNDS);
                 self.push_char(';');
             }
+            Decl::Interface { .. } | Decl::Law { .. } | Decl::Proof { .. } => {
+                self.expand_spec_decl(id, decl, ind);
+            }
             Decl::Function { .. } | Decl::Method { .. } => self.expand_callable(id, decl, ind),
             Decl::Bind {
                 local,
@@ -102,7 +105,7 @@ impl Fmt<'_> {
                     self.push_str(" -> ");
                     self.push_ty(*ret, TPREC_BOUNDS);
                 }
-                self.push_fn_body(*body, tests, ind);
+                self.push_fn_body(id, *body, tests, ind);
             }
             Decl::Method {
                 local,
@@ -126,7 +129,7 @@ impl Fmt<'_> {
                     self.push_str(" -> ");
                     self.push_ty(*ret, TPREC_BOUNDS);
                 }
-                self.push_fn_body(*body, tests, ind);
+                self.push_fn_body(id, *body, tests, ind);
             }
             _ => {}
         }
@@ -174,6 +177,7 @@ impl Fmt<'_> {
                 self.push_char(';');
             }
             Stmt::Push { target, value } => self.push_stmt_push_aware(id, target, *value, ind),
+            Stmt::Emit { target, value } => self.expand_emit(target.as_ref(), *value, ind),
             Stmt::Expr(e) => self.push_expr_stmt(*e, ind),
             Stmt::Decl(d) => {
                 self.block_decls.mark(*d);
@@ -196,7 +200,7 @@ impl Fmt<'_> {
         }
     }
 
-    fn push_type_param_decls(&mut self, params: &[TypeParamDecl]) {
+    pub(super) fn push_type_param_decls(&mut self, params: &[TypeParamDecl]) {
         if params.is_empty() {
             return;
         }
@@ -284,9 +288,22 @@ impl Fmt<'_> {
             self.push_str(" }");
             return;
         }
+        let laws = self.arena.struct_laws(id);
+        let mut law_idx = 0usize;
+        let mut emitted = 0usize;
         self.push_str(" { ");
         for (i, field) in fields.iter().enumerate() {
-            if i > 0 {
+            while let Some(law) = laws.get(law_idx)
+                && law.insert_before == i
+            {
+                if emitted > 0 {
+                    self.push_str(", ");
+                }
+                self.push_struct_law(law, ind);
+                emitted += 1;
+                law_idx += 1;
+            }
+            if emitted > 0 {
                 self.push_str(", ");
             }
             match field {
@@ -316,6 +333,14 @@ impl Fmt<'_> {
                     }
                 }
             }
+            emitted += 1;
+        }
+        for law in &laws[law_idx..] {
+            if emitted > 0 {
+                self.push_str(", ");
+            }
+            self.push_struct_law(law, ind);
+            emitted += 1;
         }
         self.push_str(" }");
     }
@@ -332,14 +357,15 @@ impl Fmt<'_> {
         self.push_char(';');
     }
 
-    fn push_fn_body(&mut self, body: ExprId, tests: &[TestCase], ind: usize) {
+    fn push_fn_body(&mut self, id: DeclId, body: ExprId, tests: &[TestCase], ind: usize) {
+        let has_proofs = !self.arena.decl_proofs(id).is_empty();
         if matches!(self.arena.expr(body), Some(Expr::Block { .. })) {
             self.push_char(' ');
             self.push_expr(body, PREC_LAMBDA, ind, false);
         } else {
             self.push_str(" = ");
             self.push_expr(body, PREC_LAMBDA, ind, false);
-            if tests.is_empty() {
+            if tests.is_empty() && !has_proofs {
                 self.push_char(';');
             }
         }
@@ -356,5 +382,6 @@ impl Fmt<'_> {
             }
             self.push_str(" }");
         }
+        self.push_decl_proof_trailers(id, ind);
     }
 }

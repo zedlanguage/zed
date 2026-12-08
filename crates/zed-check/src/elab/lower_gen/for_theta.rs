@@ -8,6 +8,10 @@ use zed_span::Span;
 use zed_syntax::ast::{ExprId, ForGen};
 use zed_zir::{ConstVal, EdgeFact, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
+use crate::elab::block_elab::stdio_push::{
+    collect_region_ports, collect_stdio_push_ports, extend_port_facts, extend_port_specs,
+    store_region_ports,
+};
 use crate::elab::block_elab::{for_body_has_fallible_discard, split_for_body_uniform};
 use crate::elab::lower_expr_step::ZirLowerer;
 use crate::elab::lower_gen_for::{ForLowerState, ForStage};
@@ -35,18 +39,17 @@ pub(crate) fn finish_for_theta(
         int_f,
         st.span,
     );
-    ctx.set_region_results(
-        st.cur_reg,
-        &[
-            cont,
-            next_i,
-            st.cur_params[1],
-            st.cur_params[2],
-            st.next_acc,
-            st.next_stopped,
-            st.next_err,
-        ],
-    );
+    let mut cur_res = vec![
+        cont,
+        next_i,
+        st.cur_params[1],
+        st.cur_params[2],
+        st.next_acc,
+        st.next_stopped,
+        st.next_err,
+    ];
+    collect_region_ports(ctx, st.cur_reg, &st.port_syms, &mut cur_res);
+    ctx.set_region_results(st.cur_reg, &cur_res);
     let res_facts = for_theta_res_facts(&st);
     while let Some(fr) = st.gammas.pop() {
         let g = ctx.builder.emit_gamma(
@@ -85,15 +88,18 @@ fn emit_for_outer_theta_gamma(
         st.span,
     );
     let touts = ctx.try_zir(th_res, (zed_zir::NodeId(0), Vec::new())).1;
-    ctx.set_region_results(st.br_run, &[touts[3], touts[4], touts[5]]);
+    let mut run_res = vec![touts[3], touts[4], touts[5]];
+    run_res.extend_from_slice(&touts[6..]);
+    ctx.set_region_results(st.br_run, &run_res);
 
     ctx.cur_region = st.parent;
     let acc_f = for_acc_fact(st);
-    let outer_facts = [
+    let mut outer_facts = vec![
         acc_f.clone(),
         EdgeFact::typed(ZirType::Bool),
         EdgeFact::unknown(),
     ];
+    extend_port_facts(&mut outer_facts, &st.port_syms);
     let g_res = ctx.builder.emit_gamma(
         st.parent,
         st.enter_pred,
@@ -103,7 +109,19 @@ fn emit_for_outer_theta_gamma(
         st.span,
     );
     let outs = ctx.try_zir(g_res, (zed_zir::NodeId(0), Vec::new())).1;
-    let out = if st.inherited_acc.is_some() {
+    store_region_ports(ctx, st.parent, &st.port_syms, &outs, 3);
+    let out = finalize_for_outer_val(ctx, st, acc_f, &outs);
+    vals.push(out);
+    close_for_iter_atom_guard(ctx, st, vals);
+}
+
+fn finalize_for_outer_val(
+    ctx: &mut ZirLowerer<'_>,
+    st: &ForLowerState,
+    acc_f: EdgeFact,
+    outs: &[ValueId],
+) -> ValueId {
+    if st.inherited_acc.is_some() {
         let tup_f = EdgeFact::typed(ZirType::Tuple(vec![
             acc_f.ty,
             ZirType::Bool,
@@ -138,9 +156,7 @@ fn emit_for_outer_theta_gamma(
         )
     } else {
         outs[0]
-    };
-    vals.push(out);
-    close_for_iter_atom_guard(ctx, st, vals);
+    }
 }
 
 pub(crate) fn emit_for_step_lt(
@@ -215,19 +231,8 @@ pub(crate) fn init_for_lower_state(
         SplitForBody::default()
     };
     let is_empty_body = ctx.typed.blocks.is_empty_form(body);
-    let any_guard_fallible = !gens.is_empty()
-        || guard
-            .iter()
-            .chain(parts.while_conds.iter())
-            .chain(parts.until_conds.iter())
-            .any(|&c| ctx.expr_fact(c).ty != ZirType::Bool)
-        || for_body_has_fallible_discard(
-            ctx.ast,
-            ctx.typed,
-            &parts.body_items,
-            &parts.post_items,
-            parts.post_effect,
-        );
+    let any_guard_fallible = for_has_fallible_guard(ctx, &gens, guard, &parts);
+    let port_syms = collect_for_port_syms(ctx, &gens, guard, body);
     let st = ForLowerState {
         parent: ctx.cur_region,
         iter_guard: None,
@@ -263,7 +268,8 @@ pub(crate) fn init_for_lower_state(
         theta_body: RegionId(0),
         cur_reg: RegionId(0),
         cur_params: [ValueId(0); 6],
-        outer_fwd: [ValueId(0); 6],
+        outer_fwd: Vec::new(),
+        port_syms,
         next_acc: ValueId(0),
         next_stopped: ValueId(0),
         next_err: ValueId(0),
@@ -273,6 +279,41 @@ pub(crate) fn init_for_lower_state(
         stage: ForStage::Iter,
     };
     (iter_expr, st)
+}
+
+fn for_has_fallible_guard(
+    ctx: &mut ZirLowerer<'_>,
+    gens: &[ForGen],
+    guard: Option<ExprId>,
+    parts: &SplitForBody,
+) -> bool {
+    !gens.is_empty()
+        || guard
+            .iter()
+            .chain(parts.while_conds.iter())
+            .chain(parts.until_conds.iter())
+            .any(|&c| ctx.expr_fact(c).ty != ZirType::Bool)
+        || for_body_has_fallible_discard(
+            ctx.ast,
+            ctx.typed,
+            &parts.body_items,
+            &parts.post_items,
+            parts.post_effect,
+        )
+}
+
+fn collect_for_port_syms(
+    ctx: &ZirLowerer<'_>,
+    gens: &[ForGen],
+    guard: Option<ExprId>,
+    body: ExprId,
+) -> Vec<zed_intern::SymId> {
+    let mut roots = vec![body];
+    if let Some(g) = guard {
+        roots.push(g);
+    }
+    roots.extend(gens.iter().map(|g| g.iter));
+    collect_stdio_push_ports(ctx.ast, ctx.interner, ctx.typed, &roots)
 }
 
 pub(crate) fn for_acc_fact(st: &ForLowerState) -> EdgeFact {
@@ -287,39 +328,32 @@ pub(crate) fn for_acc_fact(st: &ForLowerState) -> EdgeFact {
     }
 }
 
-pub(crate) fn for_carried_facts(st: &ForLowerState) -> [EdgeFact; 6] {
+pub(crate) fn for_carried_facts(st: &ForLowerState) -> Vec<EdgeFact> {
     let int_f = EdgeFact::typed(ZirType::Int);
-    [
+    let mut facts = vec![
         int_f.clone(),
         int_f,
         st.iter_src_fact.clone(),
         for_acc_fact(st),
         EdgeFact::typed(ZirType::Bool),
         EdgeFact::unknown(),
-    ]
+    ];
+    extend_port_facts(&mut facts, &st.port_syms);
+    facts
 }
 
-pub(crate) fn for_carried_specs(st: &ForLowerState) -> [ParamSpec; 6] {
-    let f = for_carried_facts(st);
-    [
-        ParamSpec::new(f[0].clone()),
-        ParamSpec::new(f[1].clone()),
-        ParamSpec::new(f[2].clone()),
-        ParamSpec::new(f[3].clone()),
-        ParamSpec::new(f[4].clone()),
-        ParamSpec::new(f[5].clone()),
-    ]
+pub(crate) fn for_carried_specs(st: &ForLowerState) -> Vec<ParamSpec> {
+    let mut specs: Vec<ParamSpec> = for_carried_facts(st)
+        .into_iter()
+        .take(6)
+        .map(ParamSpec::new)
+        .collect();
+    extend_port_specs(&mut specs, &st.port_syms);
+    specs
 }
 
-fn for_theta_res_facts(st: &ForLowerState) -> [EdgeFact; 7] {
-    let f = for_carried_facts(st);
-    [
-        EdgeFact::typed(ZirType::Bool),
-        f[0].clone(),
-        f[1].clone(),
-        f[2].clone(),
-        f[3].clone(),
-        f[4].clone(),
-        f[5].clone(),
-    ]
+fn for_theta_res_facts(st: &ForLowerState) -> Vec<EdgeFact> {
+    let mut out = vec![EdgeFact::typed(ZirType::Bool)];
+    out.extend(for_carried_facts(st));
+    out
 }

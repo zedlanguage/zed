@@ -120,7 +120,14 @@ fn push_stmt_tasks(ast: &AstArena, sid: StmtId, out: &mut Vec<CollectTask>) {
     };
     match stmt {
         Stmt::Decl(did) => out.push(CollectTask::Decl(*did)),
-        Stmt::Expr(e) | Stmt::Bind { value: e, .. } | Stmt::While(e) | Stmt::Until(e) => {
+        Stmt::Expr(e)
+        | Stmt::Bind { value: e, .. }
+        | Stmt::While(e)
+        | Stmt::Until(e)
+        | Stmt::Emit {
+            target: None,
+            value: e,
+        } => {
             out.push(CollectTask::Expr(*e));
         }
         Stmt::Initial { target, value, .. } => {
@@ -132,7 +139,11 @@ fn push_stmt_tasks(ast: &AstArena, sid: StmtId, out: &mut Vec<CollectTask>) {
             }
         }
         Stmt::Return(vs) => out.extend(vs.iter().rev().copied().map(CollectTask::Expr)),
-        Stmt::Push { target, value } => {
+        Stmt::Push { target, value }
+        | Stmt::Emit {
+            target: Some(target),
+            value,
+        } => {
             out.push(CollectTask::Expr(*value));
             out.extend(target.keys.iter().rev().copied().map(CollectTask::Expr));
         }

@@ -8,6 +8,10 @@ use zed_num::Int;
 use zed_zir::{ConstVal, EdgeFact, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
 use crate::elab::block_elab::LoopBodyMode;
+use crate::elab::block_elab::stdio_push::{
+    collect_region_ports, ensure_and_collect_ports, extend_port_facts, extend_port_specs,
+    seed_region_ports, store_region_ports,
+};
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer};
 use crate::elab::lower_gen::GenLowerState;
 pub(crate) use crate::elab::lower_gen::finish_ops::{
@@ -25,20 +29,22 @@ pub(crate) fn open_checkpoint_barrier(
     st: &mut LoopLowerState,
     brk_pred: ValueId,
 ) {
-    let fwd = vec![
+    let mut fwd = vec![
         st.cur_t,
         st.cur_gen_state,
         st.cur_locals_buf,
         st.cur_frames_map,
         st.cur_hist_state,
     ];
-    let fwd_specs = [
+    collect_region_ports(ctx, st.cur_reg, &st.parsed.port_syms, &mut fwd);
+    let mut fwd_specs = vec![
         ParamSpec::new(EdgeFact::typed(ZirType::Int)),
         ParamSpec::new(st.gen_state_fact.clone()),
         ParamSpec::new(st.locals_state_fact.clone()),
         ParamSpec::new(st.frames_state_fact.clone()),
         ParamSpec::new(st.hist_state_fact.clone()),
     ];
+    extend_port_specs(&mut fwd_specs, &st.parsed.port_syms);
     let (cont_br, pc) = ctx.create_region(RegionKind::GammaBranch, &fwd_specs);
     let (brk_br, pb) = ctx.create_region(RegionKind::GammaBranch, &fwd_specs);
 
@@ -59,12 +65,11 @@ pub(crate) fn open_checkpoint_barrier(
         EdgeFact::typed(ZirType::Int),
         st.span,
     );
-    ctx.set_region_results(
-        brk_br,
-        &[
-            cont_false, next_t, next_t, pb[1], pb[2], pb[3], pb[4], broke_true, unit_atom,
-        ],
-    );
+    let mut bres = vec![
+        cont_false, next_t, next_t, pb[1], pb[2], pb[3], pb[4], broke_true, unit_atom,
+    ];
+    bres.extend_from_slice(&pb[5..]);
+    ctx.set_region_results(brk_br, &bres);
 
     st.barriers.push(BarrierGammaFrame {
         parent: st.cur_reg,
@@ -80,6 +85,7 @@ pub(crate) fn open_checkpoint_barrier(
     st.cur_locals_buf = pc[2];
     st.cur_frames_map = pc[3];
     st.cur_hist_state = pc[4];
+    seed_region_ports(ctx, cont_br, &st.parsed.port_syms, &pc, 5);
 }
 
 /// Packs `next_gen_vals`, updates per-variable lookback rings in place (`O(1)`
@@ -194,20 +200,19 @@ pub(crate) fn finish_loop_theta(
         EdgeFact::typed(ZirType::Bool),
         st.span,
     );
-    ctx.set_region_results(
-        st.cur_reg,
-        &[
-            cont,
-            st.next_t,
-            st.next_t,
-            st.next_gen_state,
-            st.cur_locals_buf,
-            st.next_frames_map,
-            st.next_hist_state,
-            broke_false,
-            st.step_fail_atom,
-        ],
-    );
+    let mut cres = vec![
+        cont,
+        st.next_t,
+        st.next_t,
+        st.next_gen_state,
+        st.cur_locals_buf,
+        st.next_frames_map,
+        st.next_hist_state,
+        broke_false,
+        st.step_fail_atom,
+    ];
+    collect_region_ports(ctx, st.cur_reg, &st.parsed.port_syms, &mut cres);
+    ctx.set_region_results(st.cur_reg, &cres);
     while let Some(fr) = st.barriers.pop() {
         let res = ctx.builder.emit_gamma(
             fr.parent,
@@ -288,11 +293,10 @@ fn emit_loop_theta_and_outer_gamma(
             st.span,
         );
         let touts = ctx.try_zir(th_res, (zed_zir::NodeId(0), Vec::new())).1;
-        ctx.set_region_results(
-            outer.br_run,
-            &[touts[1], touts[2], touts[3], touts[4], touts[6], touts[7]],
-        );
-        let g_facts = [
+        let mut rres = vec![touts[1], touts[2], touts[3], touts[4], touts[6], touts[7]];
+        rres.extend_from_slice(&touts[8..]);
+        ctx.set_region_results(outer.br_run, &rres);
+        let mut g_facts = vec![
             EdgeFact::typed(ZirType::Int),
             st.gen_state_fact.clone(),
             st.locals_state_fact.clone(),
@@ -300,6 +304,7 @@ fn emit_loop_theta_and_outer_gamma(
             EdgeFact::typed(ZirType::Bool),
             EdgeFact::unknown(),
         ];
+        extend_port_facts(&mut g_facts, &st.parsed.port_syms);
         let g_res = ctx.builder.emit_gamma(
             outer.parent,
             outer.pred,
@@ -309,6 +314,7 @@ fn emit_loop_theta_and_outer_gamma(
             st.span,
         );
         let outs = ctx.try_zir(g_res, (zed_zir::NodeId(0), Vec::new())).1;
+        store_region_ports(ctx, st.parent, &st.parsed.port_syms, &outs, 6);
         [outs[0], outs[1], outs[2], outs[3], outs[4], outs[5]]
     } else {
         let int_f = EdgeFact::typed(ZirType::Int);
@@ -326,23 +332,26 @@ fn emit_loop_theta_and_outer_gamma(
             st.span,
         );
         let u0 = ctx.emit_const(st.parent, ConstVal::Unit, EdgeFact::unknown(), st.span);
+        let mut theta_in = vec![
+            t0,
+            s0,
+            st.init_gen_state,
+            st.oob_locals_state,
+            st.init_frames_map,
+            st.init_hist_state,
+            b0,
+            u0,
+        ];
+        ensure_and_collect_ports(ctx, st.parent, &st.parsed.port_syms, st.span, &mut theta_in);
         let th_res = ctx.builder.emit_theta(
             st.parent,
             st.theta_body,
-            &[
-                t0,
-                s0,
-                st.init_gen_state,
-                st.oob_locals_state,
-                st.init_frames_map,
-                st.init_hist_state,
-                b0,
-                u0,
-            ],
+            &theta_in,
             &st.carried_facts,
             st.span,
         );
         let touts = ctx.try_zir(th_res, (zed_zir::NodeId(0), Vec::new())).1;
+        store_region_ports(ctx, st.parent, &st.parsed.port_syms, &touts, 8);
         [touts[1], touts[2], touts[3], touts[4], touts[6], touts[7]]
     }
 }

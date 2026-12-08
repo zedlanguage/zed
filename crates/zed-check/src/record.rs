@@ -114,6 +114,7 @@ pub fn register_struct_decl(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut dec
 /// constructors see canonical semantic types.
 pub fn lower_all_structs(env: &mut TypeEnv, inputs: &CheckInputs<'_>, top_decls: &[DeclId]) {
     crate::rec::lower_all_type_sccs(env, inputs, top_decls);
+    crate::infer_decl::spec_decls::lower_all_interfaces(env, inputs, top_decls);
 }
 
 /// Resolves a `Type.method(...)` receiver name against lowered `struct`s,
@@ -491,5 +492,6 @@ pub fn check_struct_defaults(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl_i
             env.bind_scope_sym(field.name, fdef);
         }
     }
+    crate::infer_decl::spec_decls::check_struct_laws(env, inputs, decl_id);
     env.rollback_branch_narrowings(mark);
 }

@@ -414,6 +414,16 @@ impl BodyWalker<'_, '_> {
                     in_cs: next_cs,
                 });
             }
+            Expr::Without { base, args, .. } => {
+                if let Some(call_args) = args {
+                    for a in call_args.iter().rev() {
+                        if let Some(v) = a.value {
+                            stack.push(WalkStep::Expr { eid: v, in_cs });
+                        }
+                    }
+                }
+                stack.push(WalkStep::Expr { eid: *base, in_cs });
+            }
             Expr::Name(_) => {
                 record_typed_expr_facts(self.env, eid, &mut self.out);
                 if let Some(Resolution::Single(d)) = self.env.resolved.expr_resolution(eid)

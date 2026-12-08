@@ -76,7 +76,8 @@ pub(crate) fn expr_contains_return(ast: &AstArena, root: ExprId) -> bool {
                         | Stmt::Expr(value)
                         | Stmt::While(value)
                         | Stmt::Until(value)
-                        | Stmt::Push { value, .. },
+                        | Stmt::Push { value, .. }
+                        | Stmt::Emit { value, .. },
                     ) => work.push(*value),
                     _ => {}
                 }

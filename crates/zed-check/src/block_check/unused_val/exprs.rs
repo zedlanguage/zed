@@ -151,6 +151,12 @@ fn step_expr_rest(
             ctx.push_call_args(id, args, owner, depth);
             ctx.push_expr(*base, owner, depth);
         }
+        Expr::Without { base, args, .. } => {
+            if let Some(call_args) = args {
+                ctx.push_call_args(id, call_args, owner, depth);
+            }
+            ctx.push_expr(*base, owner, depth);
+        }
         Expr::With { base, updates } => {
             for u in updates.iter().rev() {
                 ctx.push_expr(u.value, owner, depth);

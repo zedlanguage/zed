@@ -16,8 +16,8 @@ use crate::facet::validate_and_resolve_attachment;
 use super::ast_bridge_walk::{
     AstWorkQueues, push_decl_children, push_expr_children, push_type_children,
 };
-use super::attach::{UnitDeclAnnotation, check_decl_unit_spec};
-use super::model::AssumedUnitPosition;
+use super::attach::{UnitDeclAnnotation, check_decl_unit_spec, check_without_units};
+use super::model::{AssumedUnitPosition, QuantityType, UnitOrigin};
 use super::{E_UNIT_DUPLICATE_CONFLICT, E_UNIT_INVALID_TEXT, UnitCheckEnv};
 
 /// Summary produced by [`check_ast_unit_annotations`] over a parsed Zed module.
@@ -92,9 +92,15 @@ impl<'a> AstUnitWalker<'a> {
             }
             while let Some(eid) = self.queues.exprs.pop() {
                 if let Some(expr) = ast.expr(eid) {
-                    if let Expr::WithFacet { facet, args, .. } = expr {
-                        let sp = ast.expr_span(eid).unwrap_or(Span::synthetic());
-                        self.check_expr_with_facet(*facet, args, sp);
+                    let sp = ast.expr_span(eid).unwrap_or(Span::synthetic());
+                    match expr {
+                        Expr::WithFacet { facet, args, .. } => {
+                            self.check_expr_with_facet(*facet, args, sp);
+                        }
+                        Expr::Without { base, facet, args } => {
+                            self.check_expr_without(*base, *facet, args.as_deref(), sp);
+                        }
+                        _ => {}
                     }
                     push_expr_children(expr, ast, &mut self.queues);
                 }
@@ -210,6 +216,70 @@ impl<'a> AstUnitWalker<'a> {
             (None, Some(txt.as_str()))
         };
         self.record_decl_unit_pair(u_txt, a_txt, AssumedUnitPosition::ValueExpr, span);
+    }
+
+    fn check_expr_without(
+        &mut self,
+        base: zed_syntax::ast::ExprId,
+        facet: zed_intern::SymId,
+        args: Option<&[CallArg]>,
+        span: Span,
+    ) {
+        let name = self.interner.resolve(facet).unwrap_or("").to_owned();
+        if name == "units" {
+            self.report.checked_facets += 1;
+            let Some(txt) = args.and_then(|a| extract_single_str_arg(self.ast, a, self.interner))
+            else {
+                self.report.diagnostics.push(DiagDoc::error(
+                    E_UNIT_INVALID_TEXT,
+                    span,
+                    "`without units(...)` requires a compile-time `UnitText` string",
+                ));
+                return;
+            };
+            match self.env.resolve_unit_text(&txt, self.interner, span) {
+                Ok(u) => self.report.resolved_units.push(u),
+                Err(d) => {
+                    self.report.diagnostics.push(*d);
+                    return;
+                }
+            }
+            if let Some(Expr::WithFacet {
+                facet: bf,
+                args: ba,
+                ..
+            }) = self.ast.expr(base)
+                && self.interner.resolve(*bf) == Some("units")
+                && let Some(btxt) = extract_single_str_arg(self.ast, ba, self.interner)
+                && let Ok(bunit) = self.env.resolve_unit_text(&btxt, self.interner, span)
+            {
+                let base_qty = QuantityType::strict(
+                    zed_domains::units_affine::NumericKind::F64,
+                    bunit,
+                    UnitOrigin::Written,
+                )
+                .with_written(btxt);
+                if let Err(d) =
+                    check_without_units(self.env, &base_qty, &txt, false, self.interner, span)
+                {
+                    self.report.diagnostics.push(*d);
+                }
+            }
+            return;
+        }
+        let removable = self
+            .env
+            .facets()
+            .id_by_name(&name)
+            .and_then(|fid| self.env.facets().get_by_id(fid))
+            .is_some_and(|decl| decl.removable);
+        if !removable {
+            self.report.diagnostics.push(DiagDoc::error(
+                crate::facet::E_FACET_INVALID_WITHOUT,
+                span,
+                format!("facet `{name}` is not removable with `without`"),
+            ));
+        }
     }
 
     fn record_decl_unit_pair(

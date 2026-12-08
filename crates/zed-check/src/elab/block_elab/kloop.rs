@@ -264,7 +264,16 @@ fn eval_kloop_effects_and_bare_inner(
     span: Span,
 ) -> Result<Option<SymId>, ElabError> {
     for &expr in &parsed.effect_exprs {
-        let term = ctx.lower_expr_iter(expr)?;
+        let mut term = ctx.lower_expr_iter(expr)?;
+        if let Some(&(port, pspan, qual)) = parsed.effect_ports.get(&expr)
+            && crate::elab::block_elab::stdio_push::is_live_stdio_push(ctx.typed, expr, qual)
+        {
+            let mut pv = vec![term];
+            crate::elab::block_elab::stdio_push::finish_kport_push(ctx, port, pspan, &mut pv);
+            if let Some(pt) = pv.pop() {
+                term = pt;
+            }
+        }
         let tmp = ctx.fresh_sym();
         let_binds.push((tmp, term));
     }

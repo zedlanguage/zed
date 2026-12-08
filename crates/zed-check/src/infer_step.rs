@@ -53,6 +53,7 @@ pub(crate) struct LocalFnBodySpec {
     pub(crate) this_ty: Option<TypeId>,
     pub(crate) decl_span: Span,
     pub(crate) annots: Vec<Annot>,
+    pub(crate) proofs: Vec<ExprId>,
 }
 
 pub(crate) struct LocalFnFinishSpec {

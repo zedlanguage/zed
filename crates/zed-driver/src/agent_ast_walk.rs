@@ -108,7 +108,14 @@ fn push_indexed_def_children(
 pub(crate) fn push_stmt_children(arena: &AstArena, sid: StmtId, stack: &mut Vec<WalkItem>) {
     match arena.stmt(sid) {
         Some(
-            Stmt::Bind { value, .. } | Stmt::While(value) | Stmt::Until(value) | Stmt::Expr(value),
+            Stmt::Bind { value, .. }
+            | Stmt::While(value)
+            | Stmt::Until(value)
+            | Stmt::Expr(value)
+            | Stmt::Emit {
+                target: None,
+                value,
+            },
         ) => {
             stack.push(WalkItem::Expr(*value));
         }
@@ -126,7 +133,13 @@ pub(crate) fn push_stmt_children(arena: &AstArena, sid: StmtId, stack: &mut Vec<
             boundaries,
             ..
         }) => push_indexed_def_children(keys, *value, boundaries, stack),
-        Some(Stmt::Push { target, value }) => {
+        Some(
+            Stmt::Push { target, value }
+            | Stmt::Emit {
+                target: Some(target),
+                value,
+            },
+        ) => {
             stack.extend(target.keys.iter().copied().map(WalkItem::Expr));
             stack.push(WalkItem::Expr(*value));
         }
@@ -168,6 +181,12 @@ pub(crate) fn push_expr_children(arena: &AstArena, eid: ExprId, stack: &mut Vec<
         } => {
             stack.push(WalkItem::Expr(*receiver));
             push_call_args(args, stack);
+        }
+        Expr::Without { base, args, .. } => {
+            stack.push(WalkItem::Expr(*base));
+            if let Some(args) = args {
+                push_call_args(args, stack);
+            }
         }
         Expr::Field { receiver, .. }
         | Expr::SafeField { receiver, .. }
@@ -273,12 +292,29 @@ f(w: int, a: int) {
     initial a[7] = 8;
     a[9] <- 10;
     @note a[13] <- 14;
+    emit (16 without names);
+    emit a[17] <- (18 without units(19));
     local sub[j in 0..<2] = j with sub[-1] = 15;
     p[k in 0..<3] = k with p[-2] = 11;
     while t < 99;
     if t == 1 { break; };
     until t > 1;
   }
+}
+struct S { x: int = 20 }
+g(r: { x: int }, n: int) -> int {
+  local d0 = {};
+  local d1 = {21, 22};
+  local d2 = { 23 -> 24 };
+  local s = "v=${25}";
+  local t = (26, [27]);
+  local rg = 28..=29;
+  local l = (k: int = 30) -> k + r?.x + (r::tag);
+  local w = r with { x = 31 };
+  local e = (n div 1) else #divByZero -> 32;
+  local m = match n { k where k > 33 -> 34, _ -> 35 };
+  local fs = for i in 0..<36 where i > 37 { 38 };
+  return l(39) + w.x + e + m + fs.len() + d0.len() + d1.len() + d2.len() + s.len() + t[0] + rg.len();
 }
 "#;
         let mut interner = Interner::new();
@@ -302,8 +338,19 @@ f(w: int, a: int) {
             "{cdf_lits:?}"
         );
         let f_lits = int_lits(&f_out);
-        for lit in ["7", "8", "9", "10", "3", "11"] {
+        for lit in ["7", "8", "9", "10", "3", "11", "16", "17", "18", "19"] {
             assert!(f_lits.contains(&lit), "missing `{lit}` in {f_lits:?}");
+        }
+        let mut s_out = Vec::new();
+        collect_decl_exprs_iter(&parsed.arena, parsed.top_decls[2], &mut s_out);
+        assert!(int_lits(&s_out).contains(&"20"));
+        let mut g_out = Vec::new();
+        collect_decl_exprs_iter(&parsed.arena, parsed.top_decls[3], &mut g_out);
+        let g_lits = int_lits(&g_out);
+        for lit in [
+            "21", "23", "25", "26", "28", "30", "31", "32", "34", "38", "39",
+        ] {
+            assert!(g_lits.contains(&lit), "missing `{lit}` in {g_lits:?}");
         }
     }
 }

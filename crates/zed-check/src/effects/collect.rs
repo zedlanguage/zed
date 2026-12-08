@@ -285,8 +285,16 @@ fn collect_stmt_nodes(
         | Stmt::While(value)
         | Stmt::Until(value)
         | Stmt::Expr(value)
+        | Stmt::Emit {
+            target: None,
+            value,
+        }
         | Stmt::IndexedDef { value, .. } => expr_work.push(*value),
-        Stmt::Push { target, value } => {
+        Stmt::Push { target, value }
+        | Stmt::Emit {
+            target: Some(target),
+            value,
+        } => {
             expr_work.push(*value);
             expr_work.extend(target.keys.iter().copied());
         }

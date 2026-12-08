@@ -1,9 +1,10 @@
 //! Facet expression checking (`ReadFacet` and `WithFacet`) and
 //! display/index completion helpers shared with [`crate::infer`].
 
+use zed_diag::DiagDoc;
 use zed_span::Span;
 use zed_syntax::ast::{DisplayExpr, Expr, ExprId};
-use zed_types::{TypeId, is_disjoint, is_subtype};
+use zed_types::{FacetRegistry, TypeId, is_disjoint, is_subtype};
 
 use crate::env::TypeEnv;
 use crate::infer::{CheckInputs, CheckMode, Step, record};
@@ -35,6 +36,42 @@ pub(crate) fn enter_facet_expr(
         }
         Expr::WithFacet { base, args, .. } => {
             let arg_exprs: Vec<ExprId> = args.iter().filter_map(|a| a.value).collect();
+            work.push(Step::FinishFacet {
+                id,
+                arg_count: arg_exprs.len(),
+                keep_base: true,
+            });
+            push_synth_rev(&arg_exprs, work);
+            push_synth_rev(&[*base], work);
+            true
+        }
+        Expr::Without { base, facet, args } => {
+            let span = inputs.ast.expr_span(id).unwrap_or_else(Span::synthetic);
+            let facet_name = inputs.interner.resolve(*facet).unwrap_or("_");
+            let reg = FacetRegistry::with_prelude();
+            let removable = reg
+                .id_by_name(facet_name)
+                .and_then(|fid| reg.get_by_id(fid))
+                .is_some_and(|decl| decl.removable);
+            if !removable {
+                crate::diag_constraints::push_constrained_diag(
+                    env,
+                    inputs.interner,
+                    DiagDoc::error(
+                        crate::facet::E_FACET_INVALID_WITHOUT,
+                        span,
+                        format!(
+                            "facet `{facet_name}` is not removable with `without` (`design/04-04 §2.3.5`)"
+                        ),
+                    ),
+                );
+            }
+            let arg_exprs: Vec<ExprId> = args
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|a| a.value)
+                .collect();
             work.push(Step::FinishFacet {
                 id,
                 arg_count: arg_exprs.len(),

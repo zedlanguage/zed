@@ -142,6 +142,9 @@ impl EqCtx<'_> {
                 self.work.push(EqTask::Expr(*b1, *b2));
                 self.sym_eq(*f1, *f2) && self.push_expr_call_args(e1, a1, e2, a2)
             }
+            (Some(Expr::Without { .. }), Some(Expr::Without { .. })) => {
+                self.step_expr_without(e1, e2, x, y)
+            }
             _ => self.step_expr_loops(x, y),
         }
     }

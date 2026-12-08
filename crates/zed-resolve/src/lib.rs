@@ -51,6 +51,7 @@ mod walk_aux;
 mod walk_dot;
 mod walk_expr;
 mod walk_gen;
+mod walk_spec;
 mod walk_unused;
 
 pub use cycles::{ImportCycleReport, canonical_import_cycles, format_dotted_path};

@@ -420,12 +420,8 @@ fn step_stmt(w: &DepWalk<'_>, stack: &mut Vec<WalkTask>, id: StmtId) {
             stack.push(WalkTask::Expr(*value));
         }
         Stmt::Expr(v) | Stmt::While(v) | Stmt::Until(v) => stack.push(WalkTask::Expr(*v)),
-        Stmt::Push { target, value } => {
-            for &k in &target.keys {
-                stack.push(WalkTask::Expr(k));
-            }
-            stack.push(WalkTask::Expr(*value));
-        }
+        Stmt::Push { target, value } => push_target_value(stack, Some(target), *value),
+        Stmt::Emit { target, value } => push_target_value(stack, target.as_ref(), *value),
         Stmt::IndexedDef {
             keys,
             value,
@@ -468,6 +464,19 @@ fn step_stmt(w: &DepWalk<'_>, stack: &mut Vec<WalkTask>, id: StmtId) {
         }
         Stmt::Break | Stmt::Error => {}
     }
+}
+
+fn push_target_value(
+    stack: &mut Vec<WalkTask>,
+    target: Option<&zed_syntax::ast::PushTarget>,
+    value: ExprId,
+) {
+    if let Some(t) = target {
+        for &k in &t.keys {
+            stack.push(WalkTask::Expr(k));
+        }
+    }
+    stack.push(WalkTask::Expr(value));
 }
 
 fn push_index_keys(stack: &mut Vec<WalkTask>, keys: &[IndexKey]) {

@@ -61,7 +61,13 @@ impl EqCtx<'_> {
             })
     }
 
-    fn push_decl_params(&mut self, d1: DeclId, p1: &[Param], d2: DeclId, p2: &[Param]) -> bool {
+    pub(super) fn push_decl_params(
+        &mut self,
+        d1: DeclId,
+        p1: &[Param],
+        d2: DeclId,
+        p2: &[Param],
+    ) -> bool {
         if p1.len() != p2.len() {
             return false;
         }
@@ -220,6 +226,7 @@ impl EqCtx<'_> {
                         && self.push_type_param_decls(tp1, tp2)
                         && f1.len() == f2.len()
                         && f1.iter().zip(f2).all(|(x, y)| self.push_struct_field(x, y))
+                        && self.push_struct_laws(self.a.struct_laws(d1), self.b.struct_laws(d2))
                         && self.opt_sym_eq(self.a.struct_grammar(d1), self.b.struct_grammar(d2))
                 }
                 (
@@ -241,14 +248,8 @@ impl EqCtx<'_> {
                 }
                 (x, y) => self.step_decl_callable(d1, d2, x, y),
             };
-        if ok {
-            Ok(())
-        } else {
-            Err(mismatch(
-                "decl",
-                format!("declaration {:?} != {:?}", d1, d2),
-            ))
-        }
+        ok.then_some(())
+            .ok_or_else(|| mismatch("decl", format!("declaration {d1:?} != {d2:?}")))
     }
 
     fn step_decl_callable(
@@ -281,6 +282,7 @@ impl EqCtx<'_> {
                     && self.sym_eq(*n1, *n2)
                     && self.push_decl_params(d1, p1, d2, p2)
                     && self.push_callable_tail(*r1, *r2, *b1, *b2, ts1, ts2)
+                    && self.push_decl_proofs(d1, d2)
             }
             (
                 Some(Decl::Method {
@@ -307,6 +309,7 @@ impl EqCtx<'_> {
                     && self.sym_eq(*n1, *n2)
                     && self.push_decl_params(d1, p1, d2, p2)
                     && self.push_callable_tail(*r1, *r2, *b1, *b2, ts1, ts2)
+                    && self.push_decl_proofs(d1, d2)
             }
             _ => self.step_decl_bindings(d1, d2, x, y),
         }
@@ -422,7 +425,7 @@ impl EqCtx<'_> {
                 self.work.push(EqTask::Expr(*e1, *e2));
                 true
             }
-            _ => false,
+            _ => self.step_decl_spec(d1, d2, x, y),
         }
     }
 }

@@ -140,7 +140,9 @@ fn block_taints_and_record_fns(
     };
     for &sid in stmts {
         match ast.stmt(sid) {
-            Some(Stmt::Break | Stmt::Push { .. }) if loop_d == 0 => return true,
+            Some(Stmt::Break | Stmt::Push { .. } | Stmt::Emit { .. }) if loop_d == 0 => {
+                return true;
+            }
             Some(Stmt::Return(_)) if fn_d == 0 => return true,
             Some(Stmt::Bind { targets, .. }) if loop_d == 0 && has_primed(targets) => return true,
             Some(Stmt::Decl(did)) => match ast.decl(unwrap_annotated(ast, *did)) {

@@ -72,6 +72,9 @@ impl LinalgEvalCtx<'_> {
                 ..
             }
             | Expr::WithFacet { base, args, .. } => self.enter_base_args(*base, args),
+            Expr::Without { base, args, .. } => {
+                self.enter_base_args(*base, args.as_deref().unwrap_or(&[]))
+            }
             Expr::Tuple(xs) | Expr::ParBool { operands: xs, .. } => self.enter_discard(xs),
             Expr::Record(fs) => self.enter_record(fs),
             Expr::Display(disp) => self.enter_display(disp),
@@ -342,6 +345,7 @@ impl LinalgEvalCtx<'_> {
             | Stmt::Until(e)
             | Stmt::Expr(e)
             | Stmt::Push { value: e, .. }
+            | Stmt::Emit { value: e, .. }
             | Stmt::IndexedDef { value: e, .. } => {
                 self.work.push(EvalStep::DropValue);
                 self.work.push(EvalStep::Enter(*e));

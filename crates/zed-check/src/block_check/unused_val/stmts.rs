@@ -175,6 +175,13 @@ pub(super) fn handle_stmt(
                 ctx, target, *value, ack, sspan, sspan, owner, depth, has_bare,
             );
         }
+        Stmt::Emit { target, value } => {
+            if let Some(t) = target {
+                handle_push(ctx, t, *value, None, sspan, sspan, owner, depth, has_bare);
+            } else {
+                ctx.push_expr(*value, ROOT_NODE, depth);
+            }
+        }
         Stmt::While(cond) | Stmt::Until(cond) => ctx.push_expr(*cond, owner, depth),
         Stmt::Return(exprs) => {
             for &e in exprs.iter().rev() {

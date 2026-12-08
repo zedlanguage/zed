@@ -382,7 +382,13 @@ fn check_stmt_value_positions(
             check_value_slot(env, ctx, *value, sp, "binding requires a value", sp);
             expr_work.push(*value);
         }
-        Stmt::Initial { value, .. } | Stmt::While(value) | Stmt::Until(value) => {
+        Stmt::Initial { value, .. }
+        | Stmt::While(value)
+        | Stmt::Until(value)
+        | Stmt::Emit {
+            target: None,
+            value,
+        } => {
             check_slot(env, ctx, *value, sp, "expression requires a value");
             expr_work.push(*value);
         }
@@ -398,7 +404,11 @@ fn check_stmt_value_positions(
                 expr_work.push(v);
             }
         }
-        Stmt::Push { target, value } => {
+        Stmt::Push { target, value }
+        | Stmt::Emit {
+            target: Some(target),
+            value,
+        } => {
             check_slot(env, ctx, *value, sp, "push requires a value");
             expr_work.push(*value);
             for &k in &target.keys {

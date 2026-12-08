@@ -136,7 +136,12 @@ impl<'a> AstTensorWalker<'a> {
             Decl::Expr(e) | Decl::Push { value: e, .. } | Decl::IndexedDef { value: e, .. } => {
                 self.expr_work.push(*e);
             }
-            Decl::Import { .. } | Decl::UnitAnnot(_) | Decl::Error => {}
+            Decl::Import { .. }
+            | Decl::Interface { .. }
+            | Decl::Law { .. }
+            | Decl::Proof { .. }
+            | Decl::UnitAnnot(_)
+            | Decl::Error => {}
         }
     }
 
@@ -234,6 +239,9 @@ impl<'a> AstTensorWalker<'a> {
                 receiver: c, args, ..
             }
             | Expr::WithFacet { base: c, args, .. } => push_call(*c, args, &mut self.expr_work),
+            Expr::Without { base, args, .. } => {
+                push_call(*base, args.as_deref().unwrap_or(&[]), &mut self.expr_work);
+            }
             Expr::Tuple(xs) | Expr::Array(xs) | Expr::ParBool { operands: xs, .. } => {
                 self.expr_work.extend(xs.iter().rev().copied());
             }
@@ -295,6 +303,7 @@ impl<'a> AstTensorWalker<'a> {
                     | Stmt::Until(e)
                     | Stmt::Expr(e)
                     | Stmt::Push { value: e, .. }
+                    | Stmt::Emit { value: e, .. }
                     | Stmt::IndexedDef { value: e, .. } => self.expr_work.push(*e),
                     Stmt::Return(es) => self.expr_work.extend(es.iter().rev().copied()),
                     Stmt::Break | Stmt::Error => {}

@@ -7,6 +7,7 @@ use zed_syntax::ast::{BinOp, CallArg, Expr, ExprId, RangeKind, Stmt, StmtId};
 use zed_zir::{ConstVal, EdgeFact, PrimOp, ValueId, ZirType};
 
 use crate::elab::ElabError;
+use crate::elab::block_elab::destruct::push_zir_push_stmt;
 use crate::elab::block_plan::BlockStmtSlice;
 use crate::elab::lower_expr_call::{enter_call, enter_selected_call, eta_wrap_func};
 use crate::elab::lower_expr_coll::{CollStep, enter_coll_op};
@@ -359,6 +360,10 @@ fn enter_ctrl_or_call_expr(
             Ok(())
         }
         Expr::WithFacet { .. } => enter_must_consume_expr(ctx, eid, span, work),
+        Expr::Without { base, .. } => {
+            work.push(LowerStep::EnterExpr(base));
+            Ok(())
+        }
         _ => Err(ElabError::UnsupportedExpr {
             kind: "non-R1 expression",
             span,
@@ -460,7 +465,7 @@ pub(crate) fn exec_stmt(
             ctx.non_tail_depth += 1;
         }
         Stmt::Push { target, value: e } => {
-            crate::elab::block_elab::destruct::push_zir_push_stmt(
+            push_zir_push_stmt(
                 ctx,
                 Some(&target),
                 ctx.ast.stmt_ack_target(sid),
@@ -469,6 +474,9 @@ pub(crate) fn exec_stmt(
                 work,
                 vals,
             );
+        }
+        Stmt::Emit { target, value: e } => {
+            push_zir_push_stmt(ctx, target.as_ref(), None, e, span, work, vals);
         }
         Stmt::Decl(did) => {
             crate::elab::lower_local_decl::exec_zir_local_decl(ctx, did, span, work, vals)?;

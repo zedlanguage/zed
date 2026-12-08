@@ -34,6 +34,7 @@ pub(super) fn stmt_is_causal_barrier(
     };
     match stmt {
         Stmt::Push { .. }
+        | Stmt::Emit { .. }
         | Stmt::Return(_)
         | Stmt::Break
         | Stmt::While(_)
@@ -149,7 +150,12 @@ pub(super) fn collect_bind_defs(
 
 pub(super) fn stmt_rhs_exprs(ast: &AstArena, sid: StmtId, out: &mut Vec<ExprId>) {
     match ast.stmt(sid) {
-        Some(Stmt::Bind { value, .. } | Stmt::Expr(value) | Stmt::Push { value, .. }) => {
+        Some(
+            Stmt::Bind { value, .. }
+            | Stmt::Expr(value)
+            | Stmt::Push { value, .. }
+            | Stmt::Emit { value, .. },
+        ) => {
             out.push(*value);
         }
         Some(Stmt::Decl(raw)) => match ast.decl(unwrap_annotated(ast, *raw)) {

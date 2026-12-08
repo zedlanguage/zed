@@ -448,7 +448,7 @@ fn hash_step_non_callable_decl(
             }
             work.push(HashWork::Type(*ty));
         }
-        _ => {}
+        other => crate::walk_spec::hash_spec_decl(other, include_name, interner, ty_alpha, h, work),
     }
 }
 

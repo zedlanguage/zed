@@ -31,13 +31,17 @@ pub(super) fn push_port_stmt(ast: &AstArena, sid: StmtId, work: &mut Vec<PortSte
                 bound_sym: first_bind_sym(targets),
             });
         }
-        Some(Stmt::Push { target, value }) => {
-            work.push(PortStep::PushStmt(Box::new(PushStmtStep {
-                target: target.clone(),
-                value: *value,
-                span,
-            })))
-        }
+        Some(
+            Stmt::Push { target, value }
+            | Stmt::Emit {
+                target: Some(target),
+                value,
+            },
+        ) => work.push(PortStep::PushStmt(Box::new(PushStmtStep {
+            target: target.clone(),
+            value: *value,
+            span,
+        }))),
         Some(Stmt::Initial { target, value, .. }) => {
             let names: Vec<SymId> = match target {
                 InitTarget::Typed { name, .. } | InitTarget::Indexed { name, .. } => vec![*name],
@@ -53,7 +57,14 @@ pub(super) fn push_port_stmt(ast: &AstArena, sid: StmtId, work: &mut Vec<PortSte
             });
         }
         Some(
-            Stmt::Expr(e) | Stmt::While(e) | Stmt::Until(e) | Stmt::IndexedDef { value: e, .. },
+            Stmt::Expr(e)
+            | Stmt::Emit {
+                target: None,
+                value: e,
+            }
+            | Stmt::While(e)
+            | Stmt::Until(e)
+            | Stmt::IndexedDef { value: e, .. },
         ) => {
             work.push(PortStep::Expr {
                 eid: *e,
@@ -166,6 +177,12 @@ pub(super) fn push_expr_subexprs(
             push_call_arg_exprs(args, out);
             out.push((*base, None));
         }
+        Expr::Without { base, args, .. } => {
+            if let Some(a) = args {
+                push_call_arg_exprs(a, out);
+            }
+            out.push((*base, None));
+        }
         _ => push_compound_subexprs(ast, expr, out),
     }
 }
@@ -269,6 +286,7 @@ fn push_stmt_subexprs(ast: &AstArena, sid: StmtId, out: &mut Vec<(ExprId, Option
         Some(
             Stmt::Expr(e)
             | Stmt::Push { value: e, .. }
+            | Stmt::Emit { value: e, .. }
             | Stmt::Initial { value: e, .. }
             | Stmt::While(e)
             | Stmt::Until(e)

@@ -56,6 +56,38 @@ pub(super) fn push_decl_children(decl: &Decl, q: &mut AstWorkQueues) {
             q.exprs.push(*value);
         }
         Decl::Signature { ty, .. } => q.types.push((*ty, AssumedUnitPosition::LocalBinding)),
+        Decl::Interface { members, .. } => {
+            for m in members.iter().rev() {
+                match m {
+                    zed_syntax::ast::InterfaceMember::Field { ty, .. } => {
+                        q.types.push((*ty, AssumedUnitPosition::ParamOrStructField));
+                    }
+                    zed_syntax::ast::InterfaceMember::Import { args, .. } => {
+                        for a in args.iter().rev() {
+                            q.types.push((a.ty, AssumedUnitPosition::CompoundTypeArg));
+                        }
+                    }
+                    zed_syntax::ast::InterfaceMember::Law { params, body, .. } => {
+                        push_params(params, q);
+                        q.exprs.push(*body);
+                    }
+                }
+            }
+        }
+        Decl::Law {
+            params,
+            body,
+            proof,
+            ..
+        } => {
+            push_params(params, q);
+            q.exprs.extend(*proof);
+            q.exprs.push(*body);
+        }
+        Decl::Proof { params, body, .. } => {
+            push_params(params, q);
+            q.exprs.push(*body);
+        }
         Decl::Expr(e) => q.exprs.push(*e),
         Decl::Import { .. } | Decl::UnitAnnot(_) | Decl::Error => {}
     }
@@ -117,6 +149,9 @@ pub(super) fn push_type_children(ty: &Type, q: &mut AstWorkQueues) {
 pub(super) fn push_expr_children(expr: &Expr, ast: &AstArena, q: &mut AstWorkQueues) {
     match expr {
         Expr::WithFacet { base, args, .. } => push_callee_and_args(*base, args, &mut q.exprs),
+        Expr::Without { base, args, .. } => {
+            push_callee_and_args(*base, args.as_deref().unwrap_or(&[]), &mut q.exprs);
+        }
         Expr::Block { stmts, tail } => push_block(stmts, *tail, ast, q),
         Expr::Unary { operand: e, .. }
         | Expr::Annotated { expr: e, .. }
@@ -241,7 +276,13 @@ fn push_stmt_children(stmt: &Stmt, q: &mut AstWorkQueues) {
             push_init_target(target, q);
             q.exprs.push(*value);
         }
-        Stmt::While(e) | Stmt::Until(e) | Stmt::Expr(e) => q.exprs.push(*e),
+        Stmt::While(e)
+        | Stmt::Until(e)
+        | Stmt::Expr(e)
+        | Stmt::Emit {
+            target: None,
+            value: e,
+        } => q.exprs.push(*e),
         Stmt::IndexedDef {
             keys,
             value,
@@ -249,7 +290,11 @@ fn push_stmt_children(stmt: &Stmt, q: &mut AstWorkQueues) {
             ..
         } => push_indexed_def(keys, *value, boundaries, &mut q.exprs),
         Stmt::Return(es) => q.exprs.extend(es.iter().rev().copied()),
-        Stmt::Push { target, value } => {
+        Stmt::Push { target, value }
+        | Stmt::Emit {
+            target: Some(target),
+            value,
+        } => {
             q.exprs.extend(target.keys.iter().rev().copied());
             q.exprs.push(*value);
         }

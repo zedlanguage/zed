@@ -189,6 +189,23 @@ impl EqCtx<'_> {
                 self.work.push(EqTask::Expr(*v1, *v2));
                 self.push_push_target(t1, t2)
             }
+            (
+                Some(Stmt::Emit {
+                    target: t1,
+                    value: v1,
+                }),
+                Some(Stmt::Emit {
+                    target: t2,
+                    value: v2,
+                }),
+            ) => {
+                self.work.push(EqTask::Expr(*v1, *v2));
+                match (t1, t2) {
+                    (Some(a), Some(b)) => self.push_push_target(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+            }
             (Some(Stmt::Decl(d1)), Some(Stmt::Decl(d2))) => {
                 self.work.push(EqTask::Decl(*d1, *d2));
                 true

@@ -326,7 +326,13 @@ pub(super) fn stmt_direct_push_grant(
     interner: &Interner,
 ) -> Option<SymId> {
     match ast.stmt(sid) {
-        Some(Stmt::Push { target, .. }) if !is_primed_loop_push(target, interner) => {
+        Some(
+            Stmt::Push { target, .. }
+            | Stmt::Emit {
+                target: Some(target),
+                ..
+            },
+        ) if !is_primed_loop_push(target, interner) => {
             target.port.or_else(|| target.path.last().copied())
         }
         Some(&Stmt::Decl(mut did)) => {

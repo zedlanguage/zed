@@ -303,6 +303,9 @@ impl Parser<'_> {
             {
                 return Some((self.parse_with_facet_tail(start, lhs), BP_REDUCE, None));
             }
+            if self.at_kw(Keyword::Without) {
+                return Some((self.parse_without_tail(start, lhs), BP_REDUCE, None));
+            }
             if self.eat(TokenKind::Reduce).is_some() {
                 let rhs = self.parse_postfix(in_head);
                 let next = self.arena.alloc_expr(

@@ -437,7 +437,10 @@ impl BodyWalker<'_> {
                     }
                     push_non_tail(*e, stack);
                 }
-                Stmt::Push { value: e, .. } | Stmt::While(e) | Stmt::Until(e) => {
+                Stmt::Push { value: e, .. }
+                | Stmt::Emit { value: e, .. }
+                | Stmt::While(e)
+                | Stmt::Until(e) => {
                     push_non_tail(*e, stack);
                 }
                 Stmt::Decl(did) => self.visit_local_decl(*did, stack),

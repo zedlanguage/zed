@@ -9,14 +9,13 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, Decl, DotBindMeta, Expr, ExprId, IndexKey, InitTarget, Stmt, StmtId,
-    primed_base_name,
+    BindTarget, DotBindMeta, Expr, ExprId, IndexKey, InitTarget, Stmt, StmtId, primed_base_name,
 };
 
 use crate::elab::block_elab::destruct::{
     LoopBindProj, loop_bind_proj, stmt_bind_parts, stmt_expr_part,
 };
-use crate::elab::block_elab::is_loop_push_target;
+use crate::elab::block_elab::stdio_push::{collect_stdio_push_ports, stmt_loop_push_or_emit};
 use crate::elab::lower_expr_step::ZirLowerer;
 use crate::elab::lower_gen::frames_demand::analyze_self_lookbacks;
 use crate::gen_check::GenLoopPlan;
@@ -79,6 +78,8 @@ pub(crate) struct ParsedLoopBody {
     pub(crate) unbounded_self_frames: bool,
     pub(crate) bare_expr: Option<ExprId>,
     pub(crate) effect_exprs: Vec<ExprId>,
+    pub(crate) effect_ports: FastHashMap<ExprId, (SymId, Span, bool)>,
+    pub(crate) port_syms: Vec<SymId>,
 }
 
 pub(crate) fn parse_loop_body(
@@ -86,7 +87,9 @@ pub(crate) fn parse_loop_body(
     plan: &GenLoopPlan,
     body: ExprId,
 ) -> ParsedLoopBody {
-    parse_loop_body_ast(ctx.ast, ctx.interner, plan, body)
+    let mut out = parse_loop_body_ast(ctx.ast, ctx.interner, plan, body);
+    out.port_syms = collect_stdio_push_ports(ctx.ast, ctx.interner, ctx.typed, &[body]);
+    out
 }
 
 pub(crate) fn parse_loop_body_ast(
@@ -123,6 +126,8 @@ pub(crate) fn parse_loop_body_ast(
         unbounded_self_frames: false,
         bare_expr: None,
         effect_exprs: Vec::new(),
+        effect_ports: FastHashMap::default(),
+        port_syms: Vec::new(),
     };
     let Some(Expr::Block { stmts, tail }) = ast.expr(body) else {
         return out;
@@ -198,8 +203,11 @@ fn step_parse_loop_stmt(
         scan_loop_expr_effect(ast, interner, plan, gv_idx_map, e, break_idx, out);
         return;
     }
-    if let Some(val) = stmt_loop_push_val(ast, interner, sid) {
+    if let Some((val, port)) = stmt_loop_push_or_emit(ast, interner, sid) {
         out.effect_exprs.push(val);
+        if let Some((p, qual)) = port {
+            out.effect_ports.insert(val, (p, sspan, qual));
+        }
         return;
     }
     match ast.stmt(sid) {
@@ -214,23 +222,6 @@ fn step_parse_loop_stmt(
             push_break_entry(&mut out.breaks_by_level, level, BreakEntry::Bare);
         }
         _ => {}
-    }
-}
-
-fn stmt_loop_push_val(
-    ast: &zed_syntax::ast::AstArena,
-    interner: &Interner,
-    sid: StmtId,
-) -> Option<ExprId> {
-    match ast.stmt(sid) {
-        Some(Stmt::Push { target, value }) if is_loop_push_target(interner, target) => Some(*value),
-        Some(Stmt::Decl(raw)) => match ast.decl(crate::elab::unwrap_annotated(ast, *raw)) {
-            Some(Decl::Push { target, value }) if is_loop_push_target(interner, target) => {
-                Some(*value)
-            }
-            _ => None,
-        },
-        _ => None,
     }
 }
 

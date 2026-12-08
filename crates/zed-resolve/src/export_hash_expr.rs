@@ -120,6 +120,17 @@ pub(crate) fn hash_step_stmt(
         Stmt::Push { target, value } => {
             hash_push(0x32, target, *value, interner, local_env, alpha, h, work);
         }
+        Stmt::Emit { target, value } => {
+            crate::walk_spec::hash_emit_stmt(
+                target.as_ref(),
+                *value,
+                interner,
+                local_env,
+                alpha,
+                h,
+                work,
+            );
+        }
         other => hash_step_stmt_simple(other, h, work),
     }
 }
@@ -183,7 +194,8 @@ fn hash_step_stmt_simple(stmt: &Stmt, h: &mut Hasher, work: &mut Vec<HashWork>) 
         | Stmt::Bind { .. }
         | Stmt::Initial { .. }
         | Stmt::IndexedDef { .. }
-        | Stmt::Push { .. } => h.write_tag(0x3F),
+        | Stmt::Push { .. }
+        | Stmt::Emit { .. } => h.write_tag(0x3F),
     }
 }
 

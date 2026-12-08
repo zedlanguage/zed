@@ -308,6 +308,7 @@ pub fn run_unit_post_checks(
     fix_check::classify_unit_loops(env, inputs, top_decls);
     descent::analyze_unit_termination(env, inputs, top_decls, fuel_exhaust_sym);
     check_unit_overload_coherence(env, inputs);
+    infer_decl::spec_decls::check_unit_spec_decls(env, inputs, top_decls);
     intrinsics::check_unit_intrinsics_into_env(env, inputs, top_decls, env.intrinsic_config);
 }
 
