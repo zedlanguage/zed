@@ -151,7 +151,7 @@ bubbling_is(x: int, y: int) -> bool | #divByZero = (x / y) is int;
 fn failure_atom_else_handlers_and_payload_extraction() {
     let src = r#"
 handled_tag(x: int, y: int) -> int = x / y else #divByZero -> 0;
-handled_catchall(x: int, y: int) -> int = x / y else 0;
+handled_catchall(x: int, y: int) -> int = x / y else _ -> 0;
 handled_wild(x: int, y: int) -> int = x / y else (_) -> 0;
 handled_binder(x: int, y: int) -> int | #divByZero = x / y else (e) -> e;
 
@@ -190,7 +190,7 @@ fn unhandled_failure_and_unreachable_handler_diagnostics() {
     let src = r#"
 unhandled(x: int, y: int) -> int = x / y;
 unreach_pure(x: int) -> int = (x + 1) else #divByZero -> 0;
-unreach_catchall(x: int) -> int = (x + 1) else 0;
+unreach_catchall(x: int) -> int = (x + 1) else _ -> 0;
 unreach_wrong_tag(x: int, y: int) -> int | #divByZero = x / y else #other -> 0;
 "#;
     let (_interner, typed) = check(src);

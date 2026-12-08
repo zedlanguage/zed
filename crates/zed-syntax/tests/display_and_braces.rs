@@ -475,14 +475,17 @@ fn non_leading_for_in_body_blocks_and_paren_key_map_displays_in_body() {
             "x -> ({ a else #e(v) -> 0 -> 1 })",
         ),
         (
-            "x -> { a else (b) + 1 -> 2 }",
-            "x -> ({ a else (b) + 1 -> 2 })",
+            "x -> { a else _ -> (b) + 1 -> 2 }",
+            "x -> ({ a else _ -> (b) + 1 -> 2 })",
         ),
         (
-            "x -> { a else #default + 1 -> 2 }",
-            "x -> ({ a else #default + 1 -> 2 })",
+            "x -> { a else _ -> #default + 1 -> 2 }",
+            "x -> ({ a else _ -> #default + 1 -> 2 })",
         ),
-        ("x -> { a else 0 -> 1 }", "x -> ({ a else 0 -> 1 })"),
+        (
+            "x -> { a else _ -> 0 -> 1 }",
+            "x -> ({ a else _ -> 0 -> 1 })",
+        ),
         (
             "x -> { for y in xs where y is #_ { y }, 1 }",
             "x -> ({ for y in xs where y is #_ { y }, 1 })",
@@ -506,6 +509,7 @@ fn non_leading_for_in_body_blocks_and_paren_key_map_displays_in_body() {
         "x -> { a else #e -> 0 }",
         "x -> { a else #e(v) -> 0 }",
         "x -> { a else (#e1 | #e2) -> 0 }",
+        "x -> { a else _ -> 0 }",
         "{ for x in xs where x is #_ { x } }",
     ] {
         let (_, _, ok_errs) = parse_expr(FileId(0), valid_block, &mut interner);

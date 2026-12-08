@@ -129,7 +129,7 @@ if ({ x = 1; x } ~cmp~ 2) {
     (0..<10) -> 10,
     (0..) -> 11,
   };
-  val = lookup(m) else #notFound -> 0 else (#a | #b) -> 1 else 2;
+  val = lookup(m) else #notFound -> 0 else (#a | #b) -> 1 else _ -> 2;
   val
 } else if !flag {
   (1,)
@@ -200,10 +200,10 @@ fn roundtrip_standalone_expr_type_pat_and_stmt() {
         "{ a: 1 } ~f~ k",
         "if (a ~f~ { x = 1; x }) { 1 } else { 0 }",
         "(if c { 1 }) else #err -> 0",
-        "(if c { 1 }) else { 2 }",
-        "(if a { 1 } else if b { 2 }) else { 3 }",
-        "(a + if c { b }) else { d }",
-        "x else (if c { 1 }) else { 2 }",
+        "(if c { 1 }) else _ -> { 2 }",
+        "(if a { 1 } else if b { 2 }) else _ -> { 3 }",
+        "(a + if c { b }) else _ -> { d }",
+        "x else _ -> (if c { 1 }) else _ -> { 2 }",
         "(a.f)(x)",
         "p with { x = 1 }.x",
         "(a, b) -> a + b",
@@ -221,7 +221,7 @@ fn roundtrip_standalone_expr_type_pat_and_stmt() {
         "(x -> ({ y = 1; y } + 1)) + 2",
         "match v { _ -> ({ a: 1 }.a) }",
         "y else #err -> ({ a: 1 }.a)",
-        "y else ({ a: 1 }.a)",
+        "y else _ -> ({ a: 1 }.a)",
         // Nested tuple-destructuring lambda params & `asc`/`desc` `SortArg` (`R3-CORPUS-SYNTAX`):
         "((s, b), x) -> (s + x, max(b, s + x))",
         "((a, b)) -> a * b",

@@ -137,19 +137,19 @@ fn s2_04_s2_18_s2_20_s2_21_s2_22_s2_31_parser_and_formatter_roundtrip_fixes() {
 
     // S2-21: `ends_with_open_if` walks rightmost descendants and earlier `else` arm bodies.
     for expr_src in [
-        "(a + if c { b }) else { d }",
-        "(!if c { b }) else { d }",
-        "(a ~f~ if c { b }) else { d }",
-        "(0..=if c { b }) else { d }",
-        "x else (if c { 1 }) else { 2 }",
-        "x else (a + if c { 1 }) else { 2 }",
-        "a * (b + if c { 1 }) else { d }",
-        "a ~f~ (b + c) else { d }",
-        "!(a + b) else { d }",
-        "0..=(a + b) else { d }",
+        "(a + if c { b }) else _ -> { d }",
+        "(!if c { b }) else _ -> { d }",
+        "(a ~f~ if c { b }) else _ -> { d }",
+        "(0..=if c { b }) else _ -> { d }",
+        "x else _ -> (if c { 1 }) else _ -> { 2 }",
+        "x else _ -> (a + if c { 1 }) else _ -> { 2 }",
+        "a * (b + if c { 1 }) else _ -> { d }",
+        "a ~f~ (b + c) else _ -> { d }",
+        "!(a + b) else _ -> { d }",
+        "0..=(a + b) else _ -> { d }",
         "x else #err(msg) -> msg",
-        "x else #err(1)",
-        "x else (1)",
+        "x else _ -> #err(1)",
+        "x else _ -> (1)",
     ] {
         let (a, e, errs) = parse_expr(FileId(0), expr_src, &mut interner);
         assert!(errs.is_empty(), "error on `{expr_src}`: {errs:?}");
@@ -175,9 +175,9 @@ fn s2_04_s2_18_s2_20_s2_21_s2_22_s2_31_parser_and_formatter_roundtrip_fixes() {
     // S2-31: `(x else #a) -> y` parens before `->` & custom import pin annotation preservation.
     let m_src = r#"import geo.point as pt @blake3("abc");
 
-f(x: int) = x test { (x else #a) -> y }
+f(x: int) = x test { (x else _ -> #a) -> y }
 
-g(v: int) = match v { p where (x else #a) -> 1 };
+g(v: int) = match v { p where (x else _ -> #a) -> 1 };
 "#;
     let out = parse_module(FileId(0), m_src, &mut interner);
     assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
@@ -187,11 +187,11 @@ g(v: int) = match v { p where (x else #a) -> 1 };
         "import pin annotation lost: {formatted}"
     );
     assert!(
-        formatted.contains("(x else #a) -> y"),
+        formatted.contains("(x else _ -> #a) -> y"),
         "test input parens lost: {formatted}"
     );
     assert!(
-        formatted.contains("where (x else #a) -> 1"),
+        formatted.contains("where (x else _ -> #a) -> 1"),
         "match guard parens lost: {formatted}"
     );
     let out2 = parse_module(FileId(1), &formatted, &mut interner);

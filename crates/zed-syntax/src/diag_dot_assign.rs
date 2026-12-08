@@ -100,6 +100,11 @@ pub(crate) fn dot_assign_error_to_diag(err: &SyntaxError) -> Option<SyntaxDiag> 
                     .with_safety(SyntaxRepairSafety::BehaviorPreserving),
             ],
         )),
+        SyntaxError::BareElse {
+            else_span,
+            insert_pat_at,
+            span,
+        } => Some(bare_else_diag(err, *else_span, *insert_pat_at, *span)),
         _ => dot_assign_error_to_diag_rest(err),
     }
 }
@@ -183,6 +188,40 @@ fn dot_assign_error_to_diag_rest(err: &SyntaxError) -> Option<SyntaxDiag> {
         )),
         _ => None,
     }
+}
+
+fn bare_else_diag(
+    err: &SyntaxError,
+    else_span: Span,
+    insert_pat_at: Span,
+    span: Span,
+) -> SyntaxDiag {
+    let lead = if else_span.end == insert_pat_at.start {
+        " "
+    } else {
+        ""
+    };
+    dot_err(
+        "E_SYN_BARE_ELSE",
+        err,
+        span,
+        "add an explicit failure-atom pattern (`_ ->` or `#atom ->`) after `else`",
+        "bare `e else d` is forbidden; write `e else _ -> d` to catch all failure atoms or `e else #atom -> d` for a specific atom",
+        vec![
+            SyntaxRepair::single(
+                "insert wildcard pattern `_ -> ` to catch all failure atoms",
+                insert_pat_at,
+                format!("{lead}_ -> "),
+            )
+            .with_safety(SyntaxRepairSafety::BehaviorPreserving),
+            SyntaxRepair::single(
+                "insert explicit failure-atom pattern `#atom -> `",
+                insert_pat_at,
+                format!("{lead}#atom -> "),
+            )
+            .with_safety(SyntaxRepairSafety::LocalControlOrFallback),
+        ],
+    )
 }
 
 fn dot_on_state_update_diag(

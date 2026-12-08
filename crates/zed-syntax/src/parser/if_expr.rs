@@ -168,7 +168,7 @@ impl Parser<'_> {
                 final_else = Some(self.parse_body_block(true));
                 break;
             }
-            if self.is_dot_assign() && !self.else_is_failure_arm_at(self.pos + 1) {
+            if self.is_dot_assign() && self.else_pattern_arrow_end_at(self.pos + 1).is_none() {
                 self.bump(); // `else`
                 let arm = self.parse_pratt(BP_OR, false);
                 let prev = self.prev_span();
@@ -185,34 +185,6 @@ impl Parser<'_> {
             break;
         }
         self.build_if_chain(chain, final_else, IfStyle::Block)
-    }
-
-    fn tok_kind_at(&self, pos: usize) -> Option<TokenKind> {
-        self.tokens.get(pos).map(|t| t.kind)
-    }
-
-    fn else_is_failure_arm_at(&self, pos: usize) -> bool {
-        match self.tok_kind_at(pos) {
-            Some(TokenKind::Atom(_)) => {
-                if self.tok_kind_at(pos + 1) == Some(TokenKind::Arrow) {
-                    return true;
-                }
-                if self.tok_kind_at(pos + 1) == Some(TokenKind::LParen)
-                    && let Some(close) = self.find_matching_paren(pos + 1)
-                {
-                    return self.tok_kind_at(close + 1) == Some(TokenKind::Arrow);
-                }
-                false
-            }
-            Some(TokenKind::LParen) => {
-                if let Some(close) = self.find_matching_paren(pos) {
-                    self.tok_kind_at(close + 1) == Some(TokenKind::Arrow)
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        }
     }
 
     fn build_if_chain(

@@ -28,6 +28,7 @@ const SPEC_4_2: &str =
     "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §4.2";
 const SPEC_4_4: &str =
     "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §4.4";
+const SPEC_GRAMMAR_3: &str = "design/02-lexical-and-syntax/02-grammar-and-surface.md §3";
 const SPEC_LEX_3_1: &str = "design/02-lexical-and-syntax/01-lexical-structure.md §3.1";
 const SPEC_GEN_4_1: &str =
     "design/03-core-calculus-and-semantics/04-generations-and-recursion.md §4.1";
@@ -163,6 +164,16 @@ pub(crate) const RULES_PART3: &[RuleExplain] = &[
         spec_ref: SPEC_LEX_3_1,
         bad_example: "__zed_helper(x: int) -> int = x + 1;",
         good_example: "helper(x: int) -> int = x + 1;",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_SYN_BARE_ELSE",
+        title: "Bare `else` failure handler without explicit pattern",
+        severity: ERR,
+        summary: "Failure-atom `else` handlers require an explicit pattern (`#atom ->`, `(#a | #b) ->`, or wildcard `_ ->`) before the fallback expression; bare `e else d` is forbidden.",
+        spec_ref: SPEC_GRAMMAR_3,
+        bad_example: "f(x: int) -> int = (10 div x) else 0;",
+        good_example: "f(x: int) -> int = (10 div x) else _ -> 0;",
         typical_safety: PRES,
     },
     RuleExplain {

@@ -455,7 +455,7 @@ scan_forms(p: Pair, xs: [int], loc: int = callLocation) -> int = {
         (r is int) -> r,
         #tag(pos, f: fv, g:) -> pos + fv + g,
     };
-    local m4 = (1 else #ok(v: mv) -> mv else #err(e) -> 0 else 2);
+    local m4 = (1 else #ok(v: mv) -> mv else #err(e) -> 0 else _ -> 2);
     local fr = for v in xs where v > 0 { v };
     local lp = loop step {
         initial k: int = 0;

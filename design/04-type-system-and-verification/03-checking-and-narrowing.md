@@ -68,7 +68,7 @@ Overload typing, dispatch, and failure-atom lifting follow `§2.3` and `§4`.
 
 ### 2.2 Explicit `else` Failure Handling (Normative)
 
-1. Every handler explicitly names the atom tags it handles (`expr else #divByZero -> 0`, `expr else (#a | #b) -> fallback`) or uses an explicit catch-all block `expr else { fallback }` where permitted.
+1. Every handler explicitly names the atom tags it handles (`expr else #divByZero -> 0`, `expr else (#a | #b) -> fallback`) or uses the explicit wildcard catch-all `expr else _ -> fallback` (bare `expr else fallback` without a pattern + `->` is rejected fail-closed with `E_SYN_BARE_ELSE`).
 2. Typing: `e else #a -> d` has type `(T \ (#a | #a(..))) | U`.
 3. **Reachability check:** A handler arm for `#tag` is reachable iff `is_subtype(#tag, remaining_atoms)` holds (correctly recognizing `#boom` as reachable on `#_ \ #ok`); otherwise a `W_UNREACHABLE_HANDLER` warning is emitted.
 

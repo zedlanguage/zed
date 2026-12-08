@@ -57,7 +57,7 @@ f2() -> int = g() else #err((a, b)) -> a;
     // must all emit `E_INVALID_ELSE_PAT` and NEVER discharge atoms.
     let invalid_else_src = r#"
 g() -> int | #err = #err;
-f1() -> int = g() else 0 -> 1;
+f1() -> int = g() else (0) -> 1;
 f2() -> int = g() else (p, q) -> 1;
 "#;
     let (_, _, ty_inv) = check_module_source(FileId(0), invalid_else_src, &mut interner);

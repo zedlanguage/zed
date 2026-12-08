@@ -136,7 +136,7 @@ local type LComplex = (LLeaf, LBox(LLeaf)) | (LLeaf & !LLeaf) | (LLeaf \ LLeaf) 
 local typed_v: LComplex = 1;
 local sig_fn: (x: LLeaf) -> LLeaf;
 local rich_local(p: LSub) -> LLeaf {
-    x: LLeaf = p.a; f = (u) -> u; u = x; if x == 0 { f(u:) }; r = (0.. else 0); b = x is LLeaf;
+    x: LLeaf = p.a; f = (u) -> u; u = x; if x == 0 { f(u:) }; r = (0.. else _ -> 0); b = x is LLeaf;
     e = (match p {
         LSub(f: { k: (a, _) }) -> a, LS(a:) -> a, m.C(a: w) -> w, (0..=5) -> 1, (0..) -> 2,
         (y is LLeaf) -> y, #ok(z) -> z, [h, ..t] -> h, _ -> typed_v,

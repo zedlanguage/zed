@@ -34,6 +34,8 @@ pub const E_DUPLICATE_NEXT_STATE_ASSIGN: &str = "E_DUPLICATE_NEXT_STATE_ASSIGN";
 pub const E_MIXED_IF_BRANCH_FORM: &str = "E_MIXED_IF_BRANCH_FORM";
 /// Brace-less `if cond then expr` omits its required `else` branch.
 pub const E_IF_THEN_MISSING_ELSE: &str = "E_IF_THEN_MISSING_ELSE";
+/// Bare `e else d` without an explicit failure-atom pattern (`#atom ->` or `_ ->`).
+pub const E_SYN_BARE_ELSE: &str = "E_SYN_BARE_ELSE";
 /// Computed local binding or non-`Empty` expression statement has no consumer.
 pub const W_UNUSED_VALUE: &str = "W_UNUSED_VALUE";
 /// Redundant no-op loop self-assignment `x' = x;` on an unshadowed loop variable.

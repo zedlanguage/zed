@@ -358,7 +358,7 @@ ground_ops() -> bool =
     && (false || true)
     && true.implies(true)
     && ((1 else #e -> 0) == 1)
-    && (#e else true);
+    && (#e else _ -> true);
 
 @law
 ground_unhandled_atom() -> bool = (#a else #b -> true);
@@ -555,7 +555,7 @@ wf_all_subtrees(x: int, y: int) -> bool = {
         _ -> true,
     };
     local unused = (a, rg, rg_open, inf, mc_pun, wf, wu, st, mp, si, lm, fr, fr2, pb, lp);
-    mt && (#e else true)
+    mt && (#e else _ -> true)
 };
 "#;
     let (ast, decls, interner) = parse_ok(src);

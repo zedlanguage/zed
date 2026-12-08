@@ -41,7 +41,7 @@ struct Holder {
 
 call_expr_shapes(xs: [int], r: { a: int }, flag: bool) -> int = {
     local a = -target(1);
-    local b = xs[target(0)] else 0;
+    local b = xs[target(0)] else _ -> 0;
     local c = 0..=target(1);
     local d = { a: target(1) };
     local e = r with { a = target(1) };

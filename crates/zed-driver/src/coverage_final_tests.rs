@@ -185,7 +185,7 @@ fn cov_final_oracle_port_oracle_and_pipeline_edges() {
     let bind_main = compile_source("bm.zed", "main = 42;\n", CompileConfig::default()).unwrap();
     assert!(extract_main_return_type(&bind_main).is_none());
 
-    let r1_unsup = "f(m: int) -> int = { _ = m::stdout else 0; 1 };\nmain() -> int = f(0);\n";
+    let r1_unsup = "f(m: int) -> int = { _ = m::stdout else _ -> 0; 1 };\nmain() -> int = f(0);\n";
     assert!(compile_source("u.zed", r1_unsup, CompileConfig::default()).is_err());
     assert!(verify_differential("u_diff", r1_unsup, &OracleConfig::default()).is_err());
     assert!(verify_native_parity("u_nat", r1_unsup, &OracleConfig::default()).is_err());
@@ -304,7 +304,7 @@ fn cov_final_elf_size_and_workspace_fs_edges() {
     assert!(
         size_source(
             "unsup_sz.zed",
-            "f(m: int) -> int = { _ = m::stdout else 0; 1 };\nmain() -> int = f(0);\n"
+            "f(m: int) -> int = { _ = m::stdout else _ -> 0; 1 };\nmain() -> int = f(0);\n"
         )
         .is_err()
     );

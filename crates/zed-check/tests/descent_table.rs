@@ -659,7 +659,7 @@ fn edge_cases_annots_bkn07_loops_numeric_and_measures() -> TestRes {
 struct Lim { hi: int }
 @total arr_lit_for() = for x in [1, 2, 3] { x };
 @total flip_down(n: int[0..], p: Lim, xs: [int]) { loop { initial k = n; while 0 < k; k' = k - 1; } }
-@total flip_up(n: int[0..], p: Lim, xs: [int]) { loop t { initial s = 0; while p.hi + 1 > t; s' = s + xs[0] else 0; } }
+@total flip_up(n: int[0..], p: Lim, xs: [int]) { loop t { initial s = 0; while p.hi + 1 > t; s' = s + xs[0] else _ -> 0; } }
 @total flip_half(n: int[0..]) { loop { initial k = n; while 0 < k; k' = k div 2; } }
 @total half_until(n: int[0..]) { loop { initial k = n; k' = k div 2; until k' < 1; } }
 @total down_until_neg(n: int) { loop { initial k = n; k' = k - 1; until k' <= -1; } }

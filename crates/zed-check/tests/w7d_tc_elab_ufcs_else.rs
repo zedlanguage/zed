@@ -265,11 +265,11 @@ f_pure_int() -> int | #bad = int(#bad);
 #[test]
 fn a4_04_ordered_else_catch_all_variants_zir_and_kernel() -> TestRes {
     let src = r#"
-catch_first(x: int | #e) -> int = x else { 1 } else #e -> 2;
+catch_first(x: int | #e) -> int = x else _ -> { 1 } else #e -> 2;
 catch_binder(x: int | #e | #other) -> int = x else (e) -> 10 else #e -> 20;
-tag_then_catch_then_dead(x: int | #a | #b | #c) -> int = x else #a -> 10 else { 1 } else #b -> 20;
-dup_catch(x: int | #e) -> int = x else { 1 } else { 2 };
-catch_last(x: int | #e | #other) -> int = x else #e -> 2 else { 1 };
+tag_then_catch_then_dead(x: int | #a | #b | #c) -> int = x else #a -> 10 else _ -> { 1 } else #b -> 20;
+dup_catch(x: int | #e) -> int = x else _ -> { 1 } else _ -> { 2 };
+catch_last(x: int | #e | #other) -> int = x else #e -> 2 else _ -> { 1 };
 "#;
     let (elab, mut interner) = compile_and_check(src)?;
     let (e, other, a, b, c) = (

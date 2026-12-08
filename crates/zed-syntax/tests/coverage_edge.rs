@@ -78,7 +78,7 @@ fn parser_recovers_on_malformed_decls_stmts_types_and_pats() {
     for head_expr in [
         "if (!{ x = 1; x }) { 1 } else { 0 }",
         "if (0..={ x = 1; x }) { 1 } else { 0 }",
-        "if (a else { x = 1; x }) { 1 } else { 0 }",
+        "if (a else _ -> { x = 1; x }) { 1 } else { 0 }",
         "if ({ x = 1; x }[0]) { 1 } else { 0 }",
         "if ({ x = 1; x } is int) { 1 } else { 0 }",
         "if ({ x = 1; x } with { a = 1 }) { 1 } else { 0 }",

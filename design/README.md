@@ -121,7 +121,7 @@ Developer and agent tooling, 3-stage bootstrap, compiler workspace architecture,
 
 1. **Acyclic Value Dependency Graph:** No mutable places; every binding writes once and evaluation order is solely data dependency.
 2. **Seven-Generator Kernel:** All surface constructs lower to `fam`, `reindex`, `discard`, `fold`, `fix`, `gen`, and `port`, checked by a 4-way differential oracle (`zed-kernel` == pre-PE JIT == post-PE JIT == standalone AOT ELF).
-3. **Explicit Failure Handling:** Loose failure atoms propagate through expressions and **MUST** be handled by explicit atom patterns (`else #atom -> fallback`, `else (#a | #b) -> fallback`, or `match`).
+3. **Explicit Failure Handling:** Loose failure atoms propagate through expressions and **MUST** be handled by explicit atom patterns (`else #atom -> fallback`, `else (#a | #b) -> fallback`, `else _ -> fallback`, or `match`). Bare `else` without a pattern + `->` is rejected (`E_SYN_BARE_ELSE`).
 4. **Strict IEEE Default, Opt-In Approximation:** Floating-point arithmetic uses strict IEEE 754 `f64`/`f32` and bit-identical canonical tree reductions by default; `@approx`, `Fixed(m, n)`, and `Quant(...)` are strictly opt-in and statically error-bound tracked.
 5. **Tractable Polynomial Verification Core:** Core domain analysis runs in deterministic polynomial time (`O(n log n)` relational core) with deterministic structural refusal instead of wall-clock timeouts.
 6. **Strictly Acyclic 5-Layer Workspace & Nested Rings `R0`–`R9`:** Every crate dependency points strictly downward across 22 workspace members, and every outer layer `R(k+1)` strictly extends `R(k)` without reinterpreting valid `R(k)` programs.

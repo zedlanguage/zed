@@ -659,7 +659,7 @@ rec_catch_ovf(n: int) -> bool = (
 
 rec_catch_wild(n: int) -> bool = (
     if n <= 0 { true } else { rec_catch_wild(n - 1) && true }
-) else rec_catch_wild(n);
+) else _ -> rec_catch_wild(n);
 
 fast_false(x: int) -> bool = x < 0;
 
@@ -732,7 +732,7 @@ f_and(n: int) -> bool | #fuelExhausted = if n <= 0 { true } else { f_and(n - 1) 
 f_or(n: int) -> bool | #fuelExhausted = if n <= 0 { false } else { f_or(n - 1) ||| false };
 
 @fuel(2)
-f_uncatch(n: int) -> bool | #fuelExhausted = if n <= 0 { true } else { (f_uncatch(n - 1) &&& true) else true };
+f_uncatch(n: int) -> bool | #fuelExhausted = if n <= 0 { true } else { (f_uncatch(n - 1) &&& true) else _ -> true };
 
 wrap_and(n: int) -> int = (if f_and(n) { 1 } else { 0 }) else #fuelExhausted -> -1;
 

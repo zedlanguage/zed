@@ -202,7 +202,7 @@ handle_all(k: int) -> int =
             local x, y = p;
             x + y
         }
-        else (e) -> if (e is #other) else false { 77 } else { 0 };
+        else (e) -> if (e is #other) else _ -> false { 77 } else { 0 };
 
 ops_and_prelude(x: int, y: int) -> int = {
     local a = (-x).abs();
@@ -211,8 +211,8 @@ ops_and_prelude(x: int, y: int) -> int = {
     local f2 = f32(2.0f32);
     _ = f1 / 0.5;
     _ = f2 / f32(1.0f32);
-    _ = (10 / 2) else 0;
-    _ = (1r / 2r) else 0r;
+    _ = (10 / 2) else _ -> 0;
+    _ = (1r / 2r) else _ -> 0r;
     local c = (x != y) && (x < y) || (x <= y);
     local n = !c;
     local is_i = x is int;
@@ -430,7 +430,7 @@ run_rich(cap: int) -> int = {
     local m1 = 10.mix(2, b: 5);
     local m2 = 10.mix(b: 5);
     local n1 = may_nested(true) else #outer(p) -> match p { #inner(v) -> v };
-    local n2 = (10 div 0) else 3 else 4;
+    local n2 = (10 div 0) else _ -> 3 else _ -> 4;
     f(cap) + m1 + m2 + n1 + n2
 };
 

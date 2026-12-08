@@ -372,7 +372,7 @@ exercise_forms(a: BoxA, b_in: BoxB, c: BoxC, xs: [int], pair: (int, int), bx: Bo
     _ann = @ensure(a.g >= 0 && b_in.g >= 0 && ghost_item == 1) (a.v + b_in.v);
     _note = @note(1) (a.v);
     @erased local _er = a.g;
-    _el = a.v else #err(msg: m_val) -> 0 else #other(e_val) -> 1 else 2;
+    _el = a.v else #err(msg: m_val) -> 0 else #other(e_val) -> 1 else _ -> 2;
     _idx = arr[0];
     _is = a.v is int;
     _un = -a.v;

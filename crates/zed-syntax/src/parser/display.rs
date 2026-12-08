@@ -165,7 +165,7 @@ impl Parser<'_> {
                     j = close + 1;
                 }
                 TokenKind::Kw(Keyword::Else) => {
-                    j = self.skip_else_pattern_arrow(j).unwrap_or(j + 1);
+                    j = self.else_pattern_arrow_end_at(j + 1).unwrap_or(j + 1);
                 }
                 TokenKind::Comma => {
                     if !in_for_head {
@@ -193,29 +193,6 @@ impl Parser<'_> {
             }
         }
         BodyBraceKind::Block
-    }
-
-    fn skip_else_pattern_arrow(&self, else_idx: usize) -> Option<usize> {
-        let next = else_idx + 1;
-        match self.kind_at(next)? {
-            TokenKind::Atom(_) => {
-                if self.kind_at(next + 1) == Some(TokenKind::Arrow) {
-                    return Some(next + 2);
-                }
-                if self.kind_at(next + 1) == Some(TokenKind::LParen)
-                    && let Some(close) = self.find_matching_paren(next + 1)
-                    && self.kind_at(close + 1) == Some(TokenKind::Arrow)
-                {
-                    return Some(close + 2);
-                }
-                None
-            }
-            TokenKind::LParen => {
-                let close = self.find_matching_paren(next)?;
-                (self.kind_at(close + 1) == Some(TokenKind::Arrow)).then_some(close + 2)
-            }
-            _ => None,
-        }
     }
 
     fn is_body_lambda_head(&self, arrow_idx: usize) -> bool {

@@ -195,7 +195,7 @@ classify(n: int) = match n { (0..=9) -> #digit, (-1 | 10) -> #edge, _ -> #other 
 
 ## 7. Failure Handling and Optional Chaining
 
-Loose failure atoms propagate through `?.` and arithmetic until handled explicitly with `else #atom -> fallback`, `else (#a | #b) -> fallback`, or `match`. Bare `else` without an atom pattern is forbidden.
+Loose failure atoms propagate through `?.` and arithmetic until handled explicitly with `else #atom -> fallback`, `else (#a | #b) -> fallback`, `else _ -> fallback`, or `match`. Bare `else` without a pattern + `->` is forbidden (`E_SYN_BARE_ELSE`).
 
 ```zed
 priceOf(positional items, positional id) = items[id]?.price * (1.0 + taxRate);  // inferred: f64 | #notFound

@@ -76,7 +76,7 @@ main() -> (int | #_, int | #_, int | #_, int | #_, int) = (
     run_wild(true, false, false),
     run_wild(false, true, false),
     run_wild(false, false, true),
-    run_wild(true, false, false) else #boom -> 91 else 92,
+    run_wild(true, false, false) else #boom -> 91 else _ -> 92,
 );
 "#;
     let rep = verify_differential("wild_any_neg_4way", wild_any_src, &OracleConfig::default())?;

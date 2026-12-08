@@ -162,7 +162,7 @@ Expr12        = Expr12 ElseTail                                                 
               | ~Or                                                                L1
 ElseTail      = 'else' AtomPattern '->' (!HEAD Block | !'{' Or)                    L1
               | 'else' AtomUnion '->' (!HEAD Block | !'{' Or)                      L2
-              | 'else' (!HEAD Block | !'{' Or)                                     L1
+              | 'else' WILD '->' (!HEAD Block | !'{' Or)                           L1
 AtomUnion     = '(' AtomPattern ('|' AtomPattern)+ ')'                             L2
 Or            = And ('||' And)+                                                    L1
               | And ('|||' And)+                                                   L1

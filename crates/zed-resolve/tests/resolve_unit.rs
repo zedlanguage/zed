@@ -248,7 +248,7 @@ demo(xs: [int], p: Node(int), flag: bool) -> int {
         _ -> 2,
     };
 
-    handled = matched else #notFound -> 0 else #err(e) -> e else 9;
+    handled = matched else #notFound -> 0 else #err(e) -> e else _ -> 9;
     looped = for item in xs where item > 0 { local_helper(item) };
     if flag { handled } else { looped }
 }

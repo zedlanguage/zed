@@ -208,10 +208,10 @@ f_two(x: int | #a, y: int | #b) -> int | #a | #b = add2(x, y);
 f_multi(x: int | #a | #b) -> int | #a | #b = ignore(x);
 
 f_any(x: int | #_) -> int | #_ = ignore(x);
-accept_ok_any(x: int | #ok | #ok(_)) -> int = x else { 11 };
+accept_ok_any(x: int | #ok | #ok(_)) -> int = x else _ -> { 11 };
 f_any_keep_ok(x: int | #_) -> int | #_ = accept_ok_any(x);
 
-narrow_ok(x: int | #e(int[0..=5])) -> int = x else { 55 };
+narrow_ok(x: int | #e(int[0..=5])) -> int = x else _ -> { 55 };
 f_narrow(x: int | #e(int)) -> int | #e(int) = narrow_ok(x);
 "#;
     let (_, _, elab, mut interner) = compile_and_check(src)?;

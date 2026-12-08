@@ -951,7 +951,7 @@ maybe_esc(flag: bool, x: int) -> int = if flag { print(x); x } else { x };
 direct_esc_pure(x: int) -> int = maybe_esc(false, x);
 lam_esc(y: int) -> (() -> int) = () -> maybe_esc(true, y);
 else_or(v: int | #a | #b | #err, x: int) -> int = v else (#a | #b) -> x else #err -> { print(x); x };
-else_dyn(flag: bool, v: int | #err, x: int) -> int = { if flag { print(x); }; @taint(#a) local y = x; v else y };
+else_dyn(flag: bool, v: int | #err, x: int) -> int = { if flag { print(x); }; @taint(#a) local y = x; v else _ -> y };
 @cryptosafe cs_else_sec(s: int | #err with taint(#secret), x: int) -> int = s else #err -> { print(x); x };
 else_payload(v: int | #ok(int) | #err, x: int) -> int = v else #ok(n) -> n + x else #err -> { print(x); x };
 match_payload(v: #ok | #ok(int), x: int) -> int = match v { #ok(n) -> n, #ok -> { print(x); x } };

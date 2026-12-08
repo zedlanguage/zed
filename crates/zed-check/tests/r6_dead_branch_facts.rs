@@ -300,7 +300,7 @@ match_live_arm(x: int) -> int = match x {
 else_disjoint_tag(x: int, y: int) -> int =
     (x / y) else #other -> write_int(0) else #divByZero -> 0;
 else_infallible_tag(x: int) -> int = (x + 1) else #divByZero -> write_int(0);
-else_infallible_catchall(x: int) -> int = (x + 1) else write_int(0);
+else_infallible_catchall(x: int) -> int = (x + 1) else _ -> write_int(0);
 else_live_tag(x: int, y: int) -> int = (x / y) else #divByZero -> write_int(0);
 else_any_atom_live(x: int | #_) -> int | #_ = x else #other -> write_int(0);
 

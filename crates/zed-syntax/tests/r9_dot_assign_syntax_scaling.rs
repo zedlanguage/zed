@@ -18,7 +18,8 @@ use zed_intern::Interner;
 use zed_span::FileId;
 use zed_syntax::ast::{AstArena, Decl, Expr, ExprId, Stmt, StmtId};
 use zed_syntax::{
-    SyntaxMode, analyze_loop_syntax_ext, format_source_canonical_with_mode, parse_module_with_mode,
+    SyntaxMode, analyze_loop_syntax_ext, format_module_canonical_with_mode,
+    format_source_canonical_with_mode, parse_module_with_mode,
 };
 
 #[global_allocator]
@@ -274,6 +275,39 @@ fn side_table_metadata_lookup_sublinear_zero_alloc() -> TestRes {
     report.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 })?;
     report.assert_bytes(BytesExpectation::ExpectZero)?;
     Ok(())
+}
+
+fn build_wildcard_else_module(n: usize) -> String {
+    let mut out = String::with_capacity(n * 48 + 64);
+    out.push_str("handle_many(x: int, d: int) -> int {\n");
+    for i in 0..n {
+        let _ = writeln!(out, "  v{i} = (x div (d + {i})) else _ -> {i};");
+    }
+    out.push_str("  v0\n}\n");
+    out
+}
+
+#[test]
+fn wildcard_else_parse_and_canon_fmt_scales_linearly() -> TestRes {
+    let report = check_scaling(
+        "a5_wildcard_else_parse_and_fmt",
+        64,
+        RUNS,
+        build_wildcard_else_module,
+        |src| {
+            let mut interner = Interner::new();
+            let out = parse_module_with_mode(FileId(0), src, &mut interner, SyntaxMode::DotAssign);
+            assert!(out.errors.is_empty());
+            let formatted = format_module_canonical_with_mode(
+                &out.arena,
+                &interner,
+                &out.top_decls,
+                SyntaxMode::DotAssign,
+            );
+            black_box(formatted.len())
+        },
+    )?;
+    assert_linear_report(&report)
 }
 
 #[test]

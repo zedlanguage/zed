@@ -159,7 +159,7 @@ demo(x: int, flag: bool) -> int = {
             _ = (n: int) -> y + n;
             print(k);
         };
-        may(flag) else { x + k }
+        may(flag) else _ -> { x + k }
     };
     f(3)
 };
@@ -236,10 +236,10 @@ main() -> int = {
     local d = k_ok.x else #ok -> 11;
     local k_err = KeepOk(x: mk_val(0), y: 10) else #divByZero -> KeepOk(x: 13, y: 0);
     local e = k_err.x else #ok -> 0;
-    local p_any = (Pure(x: mk_any(0)) else #boom -> Pure(x: 17) else { Pure(x: 0) }).x;
-    local k_any_ok = KeepOkAny(x: mk_any(1), y: 1) else { KeepOkAny(x: 0, y: 0) };
+    local p_any = (Pure(x: mk_any(0)) else #boom -> Pure(x: 17) else _ -> { Pure(x: 0) }).x;
+    local k_any_ok = KeepOkAny(x: mk_any(1), y: 1) else _ -> { KeepOkAny(x: 0, y: 0) };
     local f = k_any_ok.x else #ok -> 19;
-    local k_any_err = KeepOkAny(x: mk_any(0), y: 1) else #boom -> KeepOkAny(x: 23, y: 0) else { KeepOkAny(x: 0, y: 0) };
+    local k_any_err = KeepOkAny(x: mk_any(0), y: 1) else #boom -> KeepOkAny(x: 23, y: 0) else _ -> { KeepOkAny(x: 0, y: 0) };
     local g = k_any_err.x else #ok -> 0;
     // Multi-tag `OnlyTags` (#e1 | #e2) bubbling + top-level punned field `y:`.
     local p_two = Point(x: two_err(0), y: 1) else #e1 -> Point(x: 29, y: 0) else #e2 -> Point(x: 0, y: 0);

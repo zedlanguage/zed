@@ -540,7 +540,7 @@ fn ast_eq_rejects_every_semantic_difference_and_syntax_errors() {
         ("x = a.b;\n", "x = a::b;\n"),
         ("x = { 1, 2 };\n", "x = { 1 -> 2 };\n"),
         ("x = if a { 1 };\n", "x = if a { 1 } else { 2 };\n"),
-        ("x = a else 1;\n", "x = a else #e -> 1;\n"),
+        ("x = a else _ -> 1;\n", "x = a else #e -> 1;\n"),
         (
             "x = match a { 1 -> 2 };\n",
             "x = match a { 1 where ok -> 2 };\n",

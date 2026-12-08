@@ -249,7 +249,7 @@ Pt.host(
         _ = rec_v with bound(2);
         inner = (q0: int = p0) -> q0 + p0;
 
-        e_val = (#err(1) else #err(eb) -> eb + ext_b) + (#err(2) else 0);
+        e_val = (#err(1) else #err(eb) -> eb + ext_b) + (#err(2) else _ -> 0);
         m_val = match ext_tag {
             #pair(a:, b: pb) where pb > 0 -> a + pb,
             #pos(u, v) -> u + v,

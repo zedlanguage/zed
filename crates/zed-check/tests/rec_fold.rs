@@ -458,9 +458,9 @@ top_tree: Tree(A: int) = #leaf(7);
 inc(x: int) -> int = x + 1;
 
 direct_chain(flag: bool, a: Tree(int), b: Tree(int), l1: List, l2: List, s1: SNode(int), s2: SNode(int)) -> int {
-    _ = top_tree.map(A: inc) else 0;
+    _ = top_tree.map(A: inc) else _ -> 0;
     local loc: Tree(int) = top_tree;
-    _ = loc.map(A: inc) else 0;
+    _ = loc.map(A: inc) else _ -> 0;
     local r1 = a.map(A: (x: int) -> x + 1).map(A: (y: int) -> y + 2).fold(
         (n: #leaf(int) | #branch(int, int)) -> match n {
             #leaf(v) -> v,
@@ -483,7 +483,7 @@ direct_chain(flag: bool, a: Tree(int), b: Tree(int), l1: List, l2: List, s1: SNo
             acc -> n.v + acc,
         }
     );
-    _ = b.map(A: (x: int) -> x) else 0;
+    _ = b.map(A: (x: int) -> x) else _ -> 0;
     r1 + r2 + r3 + r4
 }
 
@@ -749,7 +749,7 @@ check_all(t: Tree(int), p: Pair(int, bool), any_t: Tree(any)) -> int {
     });
     local p2 = p;
     _ = p2.map(A: (x: int) -> x > 0);
-    _ = any_t.map(A: (x: any) -> 1) else 0;
+    _ = any_t.map(A: (x: any) -> 1) else _ -> 0;
     r1 + r2 + r3 + r4 + r5
 }
 "#;

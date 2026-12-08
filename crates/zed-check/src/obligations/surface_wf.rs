@@ -186,9 +186,10 @@ fn push_wf_else(
 ) {
     let mut inner_f = with_id(frame, inner);
     for arm in arms {
-        match arm.pat {
-            None => inner_f.catch_all = true,
-            Some(pid) => collect_handled_pat_atoms(ast, pid, interner, &mut inner_f.handled_atoms),
+        if arm.pat.is_none_or(|pid| {
+            collect_handled_pat_atoms(ast, pid, interner, &mut inner_f.handled_atoms)
+        }) {
+            inner_f.catch_all = true;
         }
         stack.push(with_id(frame, arm.body));
     }
@@ -206,7 +207,7 @@ fn push_wf_match(
     let mut scrut_f = with_id(frame, scrutinee);
     for arm in arms {
         if arm.guard.is_none() {
-            collect_handled_pat_atoms(ast, arm.pat, interner, &mut scrut_f.handled_atoms);
+            let _ = collect_handled_pat_atoms(ast, arm.pat, interner, &mut scrut_f.handled_atoms);
         }
         if let Some(g) = arm.guard {
             stack.push(with_id(frame, g));
@@ -338,10 +339,12 @@ fn collect_handled_pat_atoms(
     pat_id: PatId,
     interner: &Interner,
     out: &mut FastHashSet<String>,
-) {
+) -> bool {
+    let mut catch_all = false;
     let mut stack = vec![pat_id];
     while let Some(pid) = stack.pop() {
         match ast.pat(pid) {
+            Some(Pat::Wild) => catch_all = true,
             Some(Pat::Atom { name, .. }) => {
                 out.insert(sym_name(interner, *name).to_owned());
             }
@@ -349,6 +352,7 @@ fn collect_handled_pat_atoms(
             _ => {}
         }
     }
+    catch_all
 }
 
 fn sym_name(interner: &Interner, sym: SymId) -> &str {

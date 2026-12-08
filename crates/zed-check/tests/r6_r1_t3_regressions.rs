@@ -176,7 +176,7 @@ leak_field(w: Wrap) -> int = w.inner.ghost;
 leak_index(xs: [Secret]) -> int = xs[0].ghost;
 leak_field_index(aw: ArrWrap) -> int = aw.items[0].ghost;
 leak_match(s: Secret, k: int) -> int = (match k { 0 -> s, _ -> s }).ghost;
-leak_else(s: Secret) -> int = (s else #err -> s else s).ghost;
+leak_else(s: Secret) -> int = (s else #err -> s else _ -> s).ghost;
 leak_untyped_lambda(s: Secret) -> int = ((b) -> b.ghost)(s);
 leak_mixed_if(flag: bool, s: Secret, o: Other) -> int = (if flag { s } else { o }).ghost;
 
@@ -237,7 +237,7 @@ ok_field(pw: PlainWrap) -> int = pw.inner.ghost;
 ok_index(os: [Other]) -> int = os[0].ghost;
 ok_field_index(paw: PlainArrWrap) -> int = paw.items[0].ghost;
 ok_match(o: Other, k: int) -> int = (match k { 0 -> o, _ -> o }).ghost;
-ok_else(o: Other) -> int = (o else #err -> o else o).ghost;
+ok_else(o: Other) -> int = (o else #err -> o else _ -> o).ghost;
 ok_mixed_non_erased(flag: bool, s: Secret, o: Other) -> int = (if flag { s } else { o }).v;
 
 pure_helper(x: int) -> int = x + 1;

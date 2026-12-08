@@ -216,7 +216,7 @@ main() -> int = walk_all(State(xs: [5, 6], tag: 1), true);
 use_ops(v: Vec(int), d: int) -> int = {
     local v_dup = (v, v);
     local sl = v.slice(0, 1);
-    local q = (10 div d) else 0;
+    local q = (10 div d) else _ -> 0;
     local rem = (10 mod d) else #divByZero -> 0;
     local g = gcd(12, 8);
     len(sl) + q + rem + g + match v_dup { (a, _) -> len(a) }

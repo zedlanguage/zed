@@ -44,7 +44,7 @@ compound_tier(x: i64, n: int) -> int = @equivalent if (!target::has_intrinsic("c
         i' = i + 1;
     };
     local a = st.acc;
-    fallible_inc(a) else #neg -> 0 else 1
+    fallible_inc(a) else #neg -> 0 else _ -> 1
 } else {
     local inc = (v: int) -> v + 1;
     local base = if n > 0 { inc(popcount(x)) } else { 0 };
@@ -56,7 +56,7 @@ compound_tier(x: i64, n: int) -> int = @equivalent if (!target::has_intrinsic("c
         i' = i + 1;
     };
     local a = st.acc;
-    fallible_inc(a) else #neg -> 0 else 1
+    fallible_inc(a) else #neg -> 0 else _ -> 1
 };
 
 main() -> (int, int) = (cs_tier_pop(15), compound_tier(255, 2));
@@ -140,7 +140,7 @@ main() -> int = {
     local tup = (m5, arr.len());
     @equivalent
     local eq_d = if target::has_intrinsic("bit.popcount") { 1 } else { 1 };
-    local r = (tup[0] + eq_d) else 0;
+    local r = (tup[0] + eq_d) else _ -> 0;
     return r;
 };
 "#;

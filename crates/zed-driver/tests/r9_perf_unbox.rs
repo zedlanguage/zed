@@ -59,7 +59,7 @@ get_at(xs: [int[0..=255]], i: int[0..=1000000]) -> int[0..=255] | #outOfBounds =
 
 scan_typed(xs: [int[0..=255]], pos: int[0..=1000000], end_pos: int[0..=1000000], acc: int[0..=255]) -> int[0..=255] =
     if pos >= end_pos { acc } else {
-        local b = get_at(xs, pos) else 32;
+        local b = get_at(xs, pos) else _ -> 32;
         local np = if pos < 1000000 then pos + 1 else 1000000;
         scan_typed(xs, np, end_pos, (acc + b) mod 256)
     };
@@ -85,7 +85,7 @@ const NEG_PAR: &str = r#"
 scan_npar(xs: [int[0..=255]], d: int[0..=3], pos: int[0..=1000000], end_pos: int[0..=1000000], acc: int[0..=255]) -> int[0..=255] =
     if pos >= end_pos { acc } else {
         local np = if pos < 1000000 then pos + 1 else 1000000;
-        local hit = (((xs[pos] else 0) > 3) &&& (pos div d > 0)) else #divByZero -> false;
+        local hit = (((xs[pos] else _ -> 0) > 3) &&& (pos div d > 0)) else #divByZero -> false;
         scan_npar(xs, d, np, end_pos, if hit then (acc + 1) mod 256 else acc)
     };
 

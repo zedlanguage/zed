@@ -174,13 +174,13 @@ fn public_port_replay_print_carrier_mismatch_and_size_edges() -> TestRes {
     let unsup_p = pkg.join("unsup.zed");
     fs::write(
         &unsup_p,
-        "f(m: int) -> int = { _ = m::stdout else 0; 1 };\nmain() -> int = f(0);\n",
+        "f(m: int) -> int = { _ = m::stdout else _ -> 0; 1 };\nmain() -> int = f(0);\n",
     )?;
     assert!(size_path(&unsup_p).is_err());
     assert!(
         size_source(
             "u.zed",
-            "f(m: int) -> int = { _ = m::stdout else 0; 1 };\nmain() -> int = f(0);\n"
+            "f(m: int) -> int = { _ = m::stdout else _ -> 0; 1 };\nmain() -> int = f(0);\n"
         )
         .is_err()
     );
@@ -346,7 +346,7 @@ main() -> int = lib.k();
     assert!(
         run_tests_source(
             "t_r1.zed",
-            "f(m: int) -> int = { _ = m::stdout else 0; 1 };\nmain() -> int = f(0);\n",
+            "f(m: int) -> int = { _ = m::stdout else _ -> 0; 1 };\nmain() -> int = f(0);\n",
             &rcfg,
         )
         .is_err()

@@ -203,7 +203,7 @@ retry_loop(n: int, acc: int) -> int {
         else #r1 -> retry_loop(n - 1, acc + 1)
         else #r2 -> retry_loop(n - 1, acc + 3)
         else #stop -> 42
-        else retry_loop(n - 1, acc + 5)
+        else _ -> retry_loop(n - 1, acc + 5)
 }
 
 else_body_rec(n: int) -> int | #boom {

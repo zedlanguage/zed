@@ -305,6 +305,16 @@ pub enum SyntaxError {
         /// Primary error span.
         span: Span,
     },
+    /// Bare `e else d` without an explicit failure-atom pattern (`#atom ->` or `_ ->`).
+    #[error("bare `else` failure handler requires an explicit pattern (`#atom ->` or `_ ->`)")]
+    BareElse {
+        /// Span of the `else` keyword token.
+        else_span: Span,
+        /// Zero-width span immediately before the fallback body expression.
+        insert_pat_at: Span,
+        /// Primary error span covering the bare `else` tail.
+        span: Span,
+    },
 }
 
 /// Repair strategy metadata for [`SyntaxError::MixedIfBranchForm`].
@@ -367,7 +377,8 @@ impl SyntaxError {
             | Self::DotOnStateUpdate { span, .. }
             | Self::MixedIfBranchForm { span, .. }
             | Self::IfThenMissingElse { span, .. }
-            | Self::MissingSemiBeforeDotBind { span, .. } => *span,
+            | Self::MissingSemiBeforeDotBind { span, .. }
+            | Self::BareElse { span, .. } => *span,
         }
     }
 }

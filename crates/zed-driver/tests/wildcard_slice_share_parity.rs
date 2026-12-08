@@ -345,10 +345,10 @@ p_annot_tup(x: int) -> int | #divByZero = {
     a
 };
 main() -> int = (
-    (p_diff(#boom) else 10)
-    + (p_diff(#divByZero) else 100)
-    + (p_diff_tup(#boom) else 20)
-    + (p_diff_tup(#divByZero) else 200)
+    (p_diff(#boom) else _ -> 10)
+    + (p_diff(#divByZero) else _ -> 100)
+    + (p_diff_tup(#boom) else _ -> 20)
+    + (p_diff_tup(#divByZero) else _ -> 200)
     + (p_annot_wild(0) else #divByZero -> 30)
     + (p_annot_wild(1) else #divByZero -> 0)
     + (p_annot_expr(0) else #divByZero -> 40)

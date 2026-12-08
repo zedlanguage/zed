@@ -144,8 +144,8 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
     let any_atom_src = concat!(
         "f(x: int | #_) -> int | #_ = { _ = x; 0 };\n",
         "g(x: !#_) -> int = { _ = x; 0 };\n",
-        "h(x: !int) -> int = { _ = x else 0; 0 };\n",
-        "main() -> int = g(\"ok\") + h(\"ok\") + (f(#err) else 5);\n",
+        "h(x: !int) -> int = { _ = x else _ -> 0; 0 };\n",
+        "main() -> int = g(\"ok\") + h(\"ok\") + (f(#err) else _ -> 5);\n",
     );
     let mut a_int = Interner::new();
     let (_, _, a_unit) = check_module_source(FileId(0), any_atom_src, &mut a_int);
@@ -187,8 +187,8 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
         "p_annot_e(x: int) -> int | #divByZero = { @log 1 div x; 8 };\n",
         "p_annot_t(x: int) -> int | #divByZero = { @custom local a, _ = (9, 1 div x); a };\n",
         "main() -> int = (\n",
-        "    (p_diff(#boom) else 10) + (p_diff(#divByZero) else 100)\n",
-        "    + (p_tup(#boom) else 20) + (p_tup(#divByZero) else 200)\n",
+        "    (p_diff(#boom) else _ -> 10) + (p_diff(#divByZero) else _ -> 100)\n",
+        "    + (p_tup(#boom) else _ -> 20) + (p_tup(#divByZero) else _ -> 200)\n",
         "    + (p_annot_w(0) else #divByZero -> 30) + (p_annot_w(1) else #divByZero -> 0)\n",
         "    + (p_annot_e(0) else #divByZero -> 40) + (p_annot_e(1) else #divByZero -> 0)\n",
         "    + (p_annot_t(0) else #divByZero -> 50) + (p_annot_t(1) else #divByZero -> 0)\n",
@@ -206,11 +206,11 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
         "discard_any_tuple(x: Any) = { local a, _ = (1, x); a };\n",
         "discard_neg(x: !int) = { _ = x; 8 };\n",
         "main() -> int = (\n",
-        "    (discard_any(#boom) else 100)\n",
-        "    + (discard_any_tuple(#boom) else 200)\n",
-        "    + (discard_neg(#boom) else 300)\n",
-        "    + (discard_any(1) else 0)\n",
-        "    + (discard_neg(\"ok\") else 0)\n",
+        "    (discard_any(#boom) else _ -> 100)\n",
+        "    + (discard_any_tuple(#boom) else _ -> 200)\n",
+        "    + (discard_neg(#boom) else _ -> 300)\n",
+        "    + (discard_any(1) else _ -> 0)\n",
+        "    + (discard_neg(\"ok\") else _ -> 0)\n",
         ");\n",
     );
     assert_eq!(

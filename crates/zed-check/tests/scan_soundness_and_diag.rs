@@ -137,7 +137,7 @@ fn non_associative_recurrences_refuse_parallel_with_structured_repairs() -> Test
 fn unlifted_carrier_rule_blocks_parallel_and_order_on_any_failure_atoms() -> TestRes {
     let cases = [
         "f(xs: [int]) = { local y = xs.scan(0, (a, x) -> a + (100 div x), #parallel); y };",
-        "f(xs: [int | #missing]) = { local y = xs.scan(0, (a, x) -> a + (x else 0), #parallel); y };",
+        "f(xs: [int | #missing]) = { local y = xs.scan(0, (a, x) -> a + (x else _ -> 0), #parallel); y };",
         "f(xs: [int], seed: int | #empty) = { local y = xs.scan(seed, (a, x) -> a + x, #parallel); y };",
     ];
     for src in cases {

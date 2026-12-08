@@ -183,7 +183,7 @@ ok_under(x: int) -> bool = (x + 1_000) == (x + 1_000);
 @law
 ok_ground() -> bool = ((-2) + 5 == 3) && ((6 div 2) == 3) && ((7 mod 4) == 3)
     && ((2 * 3) > 5) && ((5 - 2) >= 3) && (1 < 2) && (2 <= 2) && (1 != 2)
-    && (true || false) && true.implies(true) && (true else false) && (#a else true);
+    && (true || false) && true.implies(true) && (true else _ -> false) && (#a else _ -> true);
 ";
     let good = run_obligations(good_src);
     assert_eq!(good.obligations.len(), 14);

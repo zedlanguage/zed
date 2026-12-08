@@ -305,8 +305,8 @@ fn differential_syntax_peg_vs_parser_on_expressions_patterns_and_modules() {
         ("a + b >< f", true),
         ("(xs >< f) + 1", true),
         ("1..=10 >< (+)", true),
-        ("(a + if c { 1 } else { 2 }) else { 3 }", true),
-        ("match x { p where (a else #b) -> 1 }", true),
+        ("(a + if c { 1 } else { 2 }) else _ -> { 3 }", true),
+        ("match x { p where (a else _ -> #b) -> 1 }", true),
         ("if a + b { 1 } else { 2 }", true),
         ("if k in { 1, 2 } { 0 } else { 1 }", true),
         ("if r == { x: 1 } { 0 } else { 1 }", true),
@@ -323,6 +323,11 @@ fn differential_syntax_peg_vs_parser_on_expressions_patterns_and_modules() {
         ("({ a: 1 } ~f~ k)", true),
         ("x else #a -> 1", true),
         ("x else (#a | #b) -> 1", true),
+        ("x else _ -> 1", true),
+        ("x else _ -> { 1 }", true),
+        ("x else 1", false),
+        ("x else { 1 }", false),
+        ("x else #err", false),
         // R6-00 single-binding no-semicolon blocks & multi-binding blocks (`design/02-02 §2.3, §3.1`).
         ("{ a = 1 }", true),
         ("{ a = 1; }", true),
@@ -475,7 +480,7 @@ import a.b @blake3("abc");
 import std.math.{sin, cos} @hash("sha256:1");
 struct Pt(positional T) { x: T, y: T = 0 }
 type Byte = int[0..=255];
-f(x: int) -> int = x^2 + 1 test { (a else #b) -> 1 }
+f(x: int) -> int = x^2 + 1 test { (a else _ -> #b) -> 1 }
 g(p: Pt(int)) -> int {
   v = p with { x = 1 }.x;
   w = (p.f)(v);

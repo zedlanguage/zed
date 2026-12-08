@@ -184,14 +184,14 @@ short_or(flag: bool, d: int) -> bool = flag || ((10 div d) else #divByZero -> 0)
 
 handle_all(x: int, d: int) -> int = {
     local q = (x div d) else #divByZero -> -1;
-    local p = (if x < 0 { #bad(x) } else { x }) else #bad(v) -> -v else 0;
+    local p = (if x < 0 { #bad(x) } else { x }) else #bad(v) -> -v else _ -> 0;
     q + p + top_k + top_a
 };
 
 match_and_is(x: int) -> int = {
     local tag = if x == 0 { #zero } else { #pos };
-    local is_z = (tag is #zero) else false;
-    local not_z = (tag is not #zero) else false;
+    local is_z = (tag is #zero) else _ -> false;
+    local not_z = (tag is not #zero) else _ -> false;
     local m = match x {
         0 -> 100,
         1 -> 200,

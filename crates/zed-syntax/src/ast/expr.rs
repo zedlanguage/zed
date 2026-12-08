@@ -203,7 +203,7 @@ pub struct FieldUpdate {
 /// Single `else` failure handler tail attached to an expression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ElseArm {
-    /// Optional atom/union pattern (`None` for bare `else fallback`).
+    /// Failure-atom pattern (`None` only on error-recovered bare `else`).
     pub pat: Option<PatId>,
     /// Fallback expression.
     pub body: ExprId,

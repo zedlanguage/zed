@@ -400,7 +400,7 @@ helper(x: int) -> int | #neg | #other =
 spec_body(mode: int, x: int) -> int = {
     local base: int = if mode > 0 { x } else { 0 };
     local ok = (base >= 0) &&& (x < 100);
-    local step = (v: int) -> ((helper(v) else #neg -> 0) else 1);
+    local step = (v: int) -> ((helper(v) else #neg -> 0) else _ -> 1);
     local init: int = if ok { base } else { 0 };
     local sim = loop t {
         while t < 2;

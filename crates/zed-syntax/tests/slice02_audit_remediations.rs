@@ -127,7 +127,7 @@ fn formatter_preserves_fortress_infix_and_brace_body_parens() {
             "match v { _ -> ({ a: 1 }.a) }",
         ),
         ("y else #err -> ({ a: 1 }.a)", "y else #err -> ({ a: 1 }.a)"),
-        ("y else ({ a: 1 }.a)", "y else ({ a: 1 }.a)"),
+        ("y else _ -> ({ a: 1 }.a)", "y else _ -> ({ a: 1 }.a)"),
         ("x -> ({ a: 1 })", "x -> ({ a: 1 })"),
         ("x -> ({ 1, 2 })", "x -> ({ 1, 2 })"),
         ("x -> ({})", "x -> ({})"),

@@ -362,7 +362,7 @@ handle_payload(flag: bool) -> Utf8String =
 handle_bare_drop(flag: bool) -> int =
     payload_fail(flag) else #bad -> 99;
 
-catch_all_else(b: int) -> int = (10 div b) else 999;
+catch_all_else(b: int) -> int = (10 div b) else _ -> 999;
 
 classify(x: int) -> Utf8String = match x {
     0 -> "zero",
@@ -459,8 +459,8 @@ int.double() -> int = this + this;
 triple(x: int) -> int = x * 3;
 rat_div(x: rat, y: rat) -> rat | #divByZero = x / y;
 check_atom(flag: bool) -> (bool, bool) = {
-    local a = (if flag { #ok } else { #err }) else #ok -> true else false;
-    local b = (if flag { #ok } else { #err }) else #err -> true else false;
+    local a = (if flag { #ok } else { #err }) else #ok -> true else _ -> false;
+    local b = (if flag { #ok } else { #err }) else #err -> true else _ -> false;
     (a, b)
 };
 run_misc(n: int) -> (bool, int, int, int) =
