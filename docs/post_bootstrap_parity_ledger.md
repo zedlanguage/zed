@@ -4,6 +4,9 @@ Authoritative, mechanically verified crate-by-crate and file-by-file inventory c
 
 Every Rust production file in the workspace is accounted for in **Section 5** below and verified automatically by `crates/zed-driver/tests/r9_rust_zed_inventory.rs` and `crates/zed-driver/tests/r9_full_parallel_bootstrap.rs` alongside `zed/bootstrap_full/inventory.zed` and `zed/bootstrap_full/fixpoint_full.zed`.
 
+> [!NOTE]
+> **Scope Clarification (Inventory vs. Semantic Parity):** Section 5 and its automated test harness verify **file-path inventory accounting** (that every `crates/*/src/**/*.rs` file maps to a row and non-empty target path). File-row coverage alone does **not** prove symbol-level or semantic compiler parity; true line-by-line Rust-to-Zed self-hosting parity (`zed/selfhost/`) and genuine `stage1 -> stage2 == stage3` self-compilation are tracked under reopened `R8-01`, `R8-02`, and `R9-03` in `docs/plan_dag.md`.
+
 ## 1. Executive Summary & 22-Crate Rollup
 
 | Classification | Rust Files | Rust LOC | Meaning & Ownership |
