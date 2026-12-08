@@ -104,6 +104,9 @@ impl CanonFmt<'_> {
     }
 
     fn expand_annotated_decl(&mut self, id: DeclId, annots: &[Annot], inner: DeclId) {
+        if self.block_decls.contains(id) {
+            self.block_decls.mark(inner);
+        }
         for (idx, a) in annots.iter().enumerate() {
             self.push_drain_leading(a.span.start.0, false, None, false);
             self.push_annot(id, u32::try_from(idx).unwrap_or(u32::MAX), a);
@@ -214,7 +217,10 @@ impl CanonFmt<'_> {
             }
             Stmt::Push { target, value } => self.push_stmt_push_aware(id, target, *value),
             Stmt::Expr(e) => self.push_expr_stmt(*e),
-            Stmt::Decl(d) => self.push_decl(*d),
+            Stmt::Decl(d) => {
+                self.block_decls.mark(*d);
+                self.push_decl(*d);
+            }
             Stmt::Error => self.push_static("/* error */;"),
         }
     }

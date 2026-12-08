@@ -7,6 +7,7 @@ use crate::ast::{
     TypeField, TypeId,
 };
 
+use super::canon_ty_pat::{interval_union_base, is_interval_union, is_point_range};
 use super::{
     Fmt, PREC_ADD, TPREC_AND, TPREC_ARROW, TPREC_ATOM, TPREC_BOUNDS, TPREC_NOT, TPREC_POSTFIX,
     TPREC_UNION,
@@ -17,10 +18,11 @@ impl Fmt<'_> {
         if self.arena.type_bounds(id).is_some() || self.arena.type_facets(id).is_some() {
             return TPREC_BOUNDS;
         }
-        if self.arena.type_matching_grammar(id).is_some() {
+        let ty = self.arena.ty(id);
+        if self.arena.type_matching_grammar(id).is_some() || is_interval_union(self.arena, ty) {
             return TPREC_POSTFIX;
         }
-        match self.arena.ty(id) {
+        match ty {
             Some(Type::Arrow { .. }) => TPREC_ARROW,
             Some(Type::Or(_) | Type::Diff { .. }) => TPREC_UNION,
             Some(Type::And(_)) => TPREC_AND,
@@ -78,7 +80,10 @@ impl Fmt<'_> {
                 self.push_ty(*inner, TPREC_NOT);
             }
             Type::And(items) => self.expand_ty_join(items, " & ", TPREC_NOT),
-            Type::Or(items) => self.expand_ty_join(items, " | ", TPREC_AND),
+            Type::Or(items) => match interval_union_base(self.arena, items) {
+                Some(base) => self.expand_ty_interval_list(base, items),
+                None => self.expand_ty_join(items, " | ", TPREC_AND),
+            },
             Type::Diff { base, without } => {
                 let base_prec = if matches!(self.arena.ty(*base), Some(Type::Diff { .. })) {
                     TPREC_UNION
@@ -178,6 +183,33 @@ impl Fmt<'_> {
     ) {
         self.push_ty(base, TPREC_POSTFIX);
         self.push_char('[');
+        self.push_range_item(low, kind, high);
+        self.push_char(']');
+    }
+
+    /// Prints a parser-desugared multi-interval refinement as `base[r1, r2, ...]`.
+    fn expand_ty_interval_list(&mut self, base: TypeId, items: &[TypeId]) {
+        self.push_ty(base, TPREC_POSTFIX);
+        self.push_char('[');
+        for (i, &it) in items.iter().enumerate() {
+            if i > 0 {
+                self.push_str(", ");
+            }
+            if let Some(Type::Range {
+                low, kind, high, ..
+            }) = self.arena.ty(it)
+            {
+                self.push_range_item(*low, *kind, *high);
+            }
+        }
+        self.push_char(']');
+    }
+
+    fn push_range_item(&mut self, low: Option<ExprId>, kind: RangeKind, high: Option<ExprId>) {
+        if let (true, Some(point)) = (is_point_range(low, kind, high), low) {
+            self.push_expr(point, PREC_ADD, 0, false);
+            return;
+        }
         match low {
             Some(e) => self.push_expr(e, PREC_ADD, 0, false),
             None => self.push_char('_'),
@@ -189,7 +221,6 @@ impl Fmt<'_> {
                 None => self.push_char('_'),
             }
         }
-        self.push_char(']');
     }
 
     fn expand_ty_tuple(&mut self, id: TypeId, items: &[TypeId]) {

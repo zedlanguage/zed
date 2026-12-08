@@ -49,6 +49,9 @@ impl Fmt<'_> {
             Decl::IndexedDef { .. } => self.push_decl_indexed_aware(id, ind),
             Decl::Push { target, value } => self.push_decl_push_aware(id, target, *value, ind),
             Decl::Annotated { annots, decl } => {
+                if self.block_decls.contains(id) {
+                    self.block_decls.mark(*decl);
+                }
                 for (idx, a) in annots.iter().enumerate() {
                     self.push_annot(id, u32::try_from(idx).unwrap_or(u32::MAX), a, ind);
                     self.push_char('\n');
@@ -172,7 +175,10 @@ impl Fmt<'_> {
             }
             Stmt::Push { target, value } => self.push_stmt_push_aware(id, target, *value, ind),
             Stmt::Expr(e) => self.push_expr_stmt(*e, ind),
-            Stmt::Decl(d) => self.push_decl(*d, ind),
+            Stmt::Decl(d) => {
+                self.block_decls.mark(*d);
+                self.push_decl(*d, ind);
+            }
             Stmt::Error => self.out.push_str("/* error */;"),
         }
     }

@@ -43,7 +43,8 @@ pub use prec::infix_operand_needs_parens;
 use zed_intern::{Interner, SymId};
 
 use crate::ast::{
-    AstArena, CallArg, DeclId, ExprId, Param, PatId, SortDir, StmtId, SyntaxMode, TypeArg, TypeId,
+    AstArena, CallArg, DeclId, DotBindMeta, ExprId, Param, PatId, SortDir, StmtId, SyntaxMode,
+    TypeArg, TypeId,
 };
 
 pub(super) const PREC_LAMBDA: u8 = 0;
@@ -156,6 +157,7 @@ pub(super) struct Fmt<'a> {
     pub(super) mode: SyntaxMode,
     pub(super) out: String,
     pub(super) work: Vec<FmtTask>,
+    pub(super) block_decls: BlockDecls,
 }
 
 impl<'a> Fmt<'a> {
@@ -174,6 +176,7 @@ impl<'a> Fmt<'a> {
             mode,
             out: String::new(),
             work: Vec::new(),
+            block_decls: BlockDecls::default(),
         }
     }
 
@@ -365,4 +368,49 @@ impl<'a> Fmt<'a> {
         }
         self.push_char(')');
     }
+}
+
+/// `O(1)` membership bitmap of declarations reached through a block statement,
+/// so block-nested bindings under [`SyntaxMode::DotAssign`] print without the
+/// retired `local` keyword (`design/03-05b §1`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BlockDecls {
+    flags: Vec<bool>,
+}
+
+impl BlockDecls {
+    /// Records `id` as nested inside a block.
+    pub(crate) fn mark(&mut self, id: DeclId) {
+        let idx = decl_slot(id);
+        if self.flags.len() <= idx {
+            self.flags.resize(idx.saturating_add(1), false);
+        }
+        if let Some(flag) = self.flags.get_mut(idx) {
+            *flag = true;
+        }
+    }
+
+    /// Returns `true` iff `id` was recorded by [`Self::mark`].
+    #[must_use]
+    pub(crate) fn contains(&self, id: DeclId) -> bool {
+        self.flags.get(decl_slot(id)).copied().unwrap_or(false)
+    }
+}
+
+fn decl_slot(id: DeclId) -> usize {
+    usize::try_from(id.0).unwrap_or(usize::MAX)
+}
+
+/// Returns `true` iff a binding declaration prints a leading `local ` keyword:
+/// never for block-nested declarations under [`SyntaxMode::DotAssign`]
+/// (default-local blocks), otherwise when private with no dotted target.
+#[must_use]
+pub(super) fn decl_prints_local(
+    mode: SyntaxMode,
+    in_block: bool,
+    local: bool,
+    meta: Option<&DotBindMeta>,
+) -> bool {
+    let block_local = mode == SyntaxMode::DotAssign && in_block;
+    !block_local && local && !meta.is_some_and(DotBindMeta::any_exposed)
 }

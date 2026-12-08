@@ -18,6 +18,7 @@ use super::canon::{
     BuildTask, CanonFmt, CanonicalFormatError, CanonicalFormatOutput,
     build_and_render_with_options, first_anchor_mismatch,
 };
+use super::decl_prints_local;
 use super::dot_assign::FormatOptions;
 use super::trivia::{SourceTrivia, comment_anchors, comment_anchors_excluding};
 use super::{PREC_ELSE, PREC_LAMBDA, PREC_OR, TPREC_BOUNDS};
@@ -188,16 +189,13 @@ impl CanonFmt<'_> {
         ty: Option<TypeId>,
         value: ExprId,
     ) {
-        if let Some(meta) = self.arena.decl_dot_meta(id) {
-            if local && !meta.any_exposed() {
-                self.push_static("local ");
-            }
-            self.canon_push_dot_bind_lhs(targets, meta);
-        } else {
-            if local {
-                self.push_static("local ");
-            }
-            self.canon_push_targets_plain(targets);
+        let meta = self.arena.decl_dot_meta(id);
+        if decl_prints_local(self.mode, self.block_decls.contains(id), local, meta) {
+            self.push_static("local ");
+        }
+        match meta {
+            Some(meta) => self.canon_push_dot_bind_lhs(targets, meta),
+            None => self.canon_push_targets_plain(targets),
         }
         if let Some(t) = ty {
             self.push_static(": ");
@@ -402,6 +400,8 @@ impl CanonFmt<'_> {
             self.push_char('.');
             self.push_indexed_def(false, name, keys, value, boundaries);
         } else {
+            let in_block = self.block_decls.contains(id);
+            let local = decl_prints_local(self.mode, in_block, local, None);
             self.push_indexed_def(local, name, keys, value, boundaries);
         }
     }

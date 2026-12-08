@@ -15,6 +15,7 @@ use crate::ast_eq::check_modules_structurally_equal;
 use crate::lexer::lex_recovering;
 use crate::parser::parse_module;
 
+use super::BlockDecls;
 pub use super::canon_error::CanonicalFormatError;
 use super::doc::{CANON_INDENT_WIDTH, DocArena, DocId};
 use super::dot_assign::FormatOptions;
@@ -192,6 +193,7 @@ pub(super) struct CanonFmt<'a> {
     frames: Vec<Vec<DocId>>,
     pub(super) comment_cursor: usize,
     pub(super) punned_val_starts: Vec<u32>,
+    pub(super) block_decls: BlockDecls,
 }
 
 impl<'a> CanonFmt<'a> {
@@ -211,6 +213,7 @@ impl<'a> CanonFmt<'a> {
             frames: vec![Vec::with_capacity(32)],
             comment_cursor: 0,
             punned_val_starts: Vec::new(),
+            block_decls: BlockDecls::default(),
         }
     }
 

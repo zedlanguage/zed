@@ -6,7 +6,8 @@
 use zed_intern::SymId;
 
 use crate::ast::{
-    ArrowParam, ExprId, RangeKind, ShapeDim, Type, TypeBound, TypeFacet, TypeField, TypeId,
+    ArrowParam, AstArena, ExprId, RangeKind, ShapeDim, Type, TypeBound, TypeFacet, TypeField,
+    TypeId,
 };
 
 use super::canon::CanonFmt;
@@ -20,10 +21,11 @@ impl CanonFmt<'_> {
         if self.arena.type_bounds(id).is_some() || self.arena.type_facets(id).is_some() {
             return TPREC_BOUNDS;
         }
-        if self.arena.type_matching_grammar(id).is_some() {
+        let ty = self.arena.ty(id);
+        if self.arena.type_matching_grammar(id).is_some() || is_interval_union(self.arena, ty) {
             return TPREC_POSTFIX;
         }
-        match self.arena.ty(id) {
+        match ty {
             Some(Type::Arrow { .. }) => TPREC_ARROW,
             Some(Type::Or(_) | Type::Diff { .. }) => TPREC_UNION,
             Some(Type::And(_)) => TPREC_AND,
@@ -81,7 +83,10 @@ impl CanonFmt<'_> {
                 self.push_ty(*inner, TPREC_NOT);
             }
             Type::And(items) => self.expand_ty_join(items, "& ", TPREC_NOT),
-            Type::Or(items) => self.expand_ty_join(items, "| ", TPREC_AND),
+            Type::Or(items) => match interval_union_base(self.arena, items) {
+                Some(base) => self.expand_ty_interval_list(base, items),
+                None => self.expand_ty_join(items, "| ", TPREC_AND),
+            },
             Type::Diff { base, without } => {
                 let base_prec = if matches!(self.arena.ty(*base), Some(Type::Diff { .. })) {
                     TPREC_UNION
@@ -182,6 +187,34 @@ impl CanonFmt<'_> {
     ) {
         self.push_ty(base, TPREC_POSTFIX);
         self.push_char('[');
+        self.push_range_item(low, kind, high);
+        self.push_char(']');
+    }
+
+    /// Prints a parser-desugared multi-interval refinement in its compact
+    /// written form `base[r1, r2, ...]` (identical token stream on re-parse).
+    fn expand_ty_interval_list(&mut self, base: TypeId, items: &[TypeId]) {
+        self.push_ty(base, TPREC_POSTFIX);
+        self.push_char('[');
+        for (i, &it) in items.iter().enumerate() {
+            if i > 0 {
+                self.push_static(", ");
+            }
+            if let Some(Type::Range {
+                low, kind, high, ..
+            }) = self.arena.ty(it)
+            {
+                self.push_range_item(*low, *kind, *high);
+            }
+        }
+        self.push_char(']');
+    }
+
+    fn push_range_item(&mut self, low: Option<ExprId>, kind: RangeKind, high: Option<ExprId>) {
+        if let (true, Some(point)) = (is_point_range(low, kind, high), low) {
+            self.push_expr(point, PREC_ADD, false);
+            return;
+        }
         match low {
             Some(e) => self.push_expr(e, PREC_ADD, false),
             None => self.push_char('_'),
@@ -193,7 +226,6 @@ impl CanonFmt<'_> {
                 None => self.push_char('_'),
             }
         }
-        self.push_char(']');
     }
 
     fn expand_ty_tuple(&mut self, id: TypeId, items: &[TypeId]) {
@@ -314,5 +346,43 @@ impl CanonFmt<'_> {
         }
         self.push_static(if partial { " ->? " } else { " -> " });
         self.push_ty(ret, TPREC_ARROW);
+    }
+}
+
+/// Returns the shared base type when `items` is a parser-desugared compact
+/// multi-interval refinement `base[r1, r2, ...]` (`>= 2` facet-free ranges over
+/// one identical base [`TypeId`]); printing it back in compact form keeps the
+/// token stream, and therefore every comment anchor, unchanged.
+#[must_use]
+pub(super) fn interval_union_base(arena: &AstArena, items: &[TypeId]) -> Option<TypeId> {
+    let (&first, rest) = items.split_first()?;
+    let base = plain_range_base(arena, first)?;
+    let shared = !rest.is_empty()
+        && rest
+            .iter()
+            .all(|&it| plain_range_base(arena, it) == Some(base));
+    shared.then_some(base)
+}
+
+/// Returns `true` iff `ty` is a `Type::Or` printed as a compact interval list.
+#[must_use]
+pub(super) fn is_interval_union(arena: &AstArena, ty: Option<&Type>) -> bool {
+    matches!(ty, Some(Type::Or(items)) if interval_union_base(arena, items).is_some())
+}
+
+/// Returns `true` iff a range is the parser's single-point form `k` (`low` and
+/// `high` are the identical [`ExprId`] under [`RangeKind::Through`]).
+#[must_use]
+pub(super) fn is_point_range(low: Option<ExprId>, kind: RangeKind, high: Option<ExprId>) -> bool {
+    kind == RangeKind::Through && low.is_some() && low == high
+}
+
+fn plain_range_base(arena: &AstArena, id: TypeId) -> Option<TypeId> {
+    let decorated = arena.type_facets(id).is_some()
+        || arena.type_bounds(id).is_some()
+        || arena.type_matching_grammar(id).is_some();
+    match arena.ty(id) {
+        Some(Type::Range { base, .. }) if !decorated => Some(*base),
+        _ => None,
     }
 }

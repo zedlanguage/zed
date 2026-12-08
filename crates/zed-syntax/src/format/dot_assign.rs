@@ -10,6 +10,7 @@ use crate::ast::{
     IfStyle, IndexKey, InitTarget, PushTarget, RecDestructField, StmtId, SyntaxMode, TypeId,
 };
 
+use super::decl_prints_local;
 use super::doc::CANON_LINE_WIDTH;
 use super::{Fmt, PREC_ELSE, PREC_LAMBDA, PREC_OR, TPREC_BOUNDS};
 
@@ -187,16 +188,13 @@ impl Fmt<'_> {
         value: ExprId,
         ind: usize,
     ) {
-        if let Some(meta) = self.arena.decl_dot_meta(id) {
-            if local && !meta.any_exposed() {
-                self.push_str("local ");
-            }
-            self.push_dot_bind_lhs(targets, meta);
-        } else {
-            if local {
-                self.push_str("local ");
-            }
-            self.push_targets_plain(targets);
+        let meta = self.arena.decl_dot_meta(id);
+        if decl_prints_local(self.mode, self.block_decls.contains(id), local, meta) {
+            self.push_str("local ");
+        }
+        match meta {
+            Some(meta) => self.push_dot_bind_lhs(targets, meta),
+            None => self.push_targets_plain(targets),
         }
         if let Some(t) = ty {
             self.push_str(": ");
@@ -417,7 +415,9 @@ impl Fmt<'_> {
             self.push_char('.');
             self.push_indexed_def(false, *name, keys, *value, boundaries, ind);
         } else {
-            self.push_indexed_def(*local, *name, keys, *value, boundaries, ind);
+            let in_block = self.block_decls.contains(id);
+            let local = decl_prints_local(self.mode, in_block, *local, None);
+            self.push_indexed_def(local, *name, keys, *value, boundaries, ind);
         }
     }
 }
