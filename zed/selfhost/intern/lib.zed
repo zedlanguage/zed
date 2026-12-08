@@ -1,0 +1,220 @@
+//! Unified facade re-exposing the arena-backed string interner, dense symbol collections, rolling prefix
+//! hashes, and `$O(L)` SymSpell spelling index.
+//!
+//! Mirrors `crates/zed-intern/src/lib.rs` with zero ambient host capabilities (`PortCaps = []`) and complete
+//! deterministic parity across every module.
+
+import intern.error.{
+  InternError,
+  intern_error_arena_overflow,
+  intern_error_display,
+  intern_error_eq,
+  intern_error_symbol_table_full,
+};
+
+import intern.interner.{
+  InternerIter,
+  StringInterner,
+  SymId,
+  checked_append_bounds,
+  interner_byte_len,
+  interner_clear,
+  interner_contains,
+  interner_get,
+  interner_intern,
+  interner_is_empty,
+  interner_iter,
+  interner_iter_len,
+  interner_iter_new,
+  interner_iter_next,
+  interner_iter_next_back,
+  interner_len,
+  interner_new,
+  interner_resolve,
+  interner_resolve_or_empty,
+  interner_try_intern,
+  interner_with_capacity,
+  sym_id,
+  sym_id_cmp,
+  sym_id_eq,
+  sym_id_from_index,
+  sym_id_index,
+  sym_id_raw,
+};
+
+import intern.rolling.{
+  PrefixHash,
+  hash_folded,
+  matches_folded,
+  osa_distance_le_one,
+  prefix_hash_char_len,
+  prefix_hash_char_val_at,
+  prefix_hash_delete_at,
+  prefix_hash_full_hash,
+  prefix_hash_new,
+  prefix_hash_swap_adjacent,
+};
+
+import intern.spelling.{
+  SpellingIndex,
+  spelling_index_clear,
+  spelling_index_contains,
+  spelling_index_from_interner,
+  spelling_index_from_subset,
+  spelling_index_inject_bucket_key,
+  spelling_index_insert,
+  spelling_index_is_empty,
+  spelling_index_len,
+  spelling_index_nearest,
+  spelling_index_nearest_in_scope,
+  spelling_index_new,
+  spelling_index_remove,
+  spelling_index_suggest,
+  spelling_index_suggest_typos,
+  spelling_index_with_capacity,
+};
+
+import intern.spelling.buckets.{
+  checked_node_budget,
+  spelling_key_del,
+  spelling_key_del_at,
+  spelling_key_exact,
+  spelling_key_folded,
+};
+
+import intern.spelling.rank.{
+  MatchKind,
+  SeenSyms,
+  Suggestion,
+  TopMatches,
+  match_kind_eq,
+  seen_syms_contains,
+  seen_syms_insert,
+  seen_syms_new,
+  suggestion_eq,
+  top_matches_into_vec,
+  top_matches_new,
+  top_matches_push,
+};
+
+import intern.spelling.scope.{
+  SpellingScope,
+  spelling_scope_as_index,
+  spelling_scope_bind,
+  spelling_scope_clear,
+  spelling_scope_contains,
+  spelling_scope_depth,
+  spelling_scope_enter_scope,
+  spelling_scope_exit_scope,
+  spelling_scope_is_empty,
+  spelling_scope_len,
+  spelling_scope_nearest,
+  spelling_scope_new,
+  spelling_scope_suggest,
+  spelling_scope_suggest_typos,
+  spelling_scope_with_capacity,
+};
+
+import intern.sym_map.{
+  SymMap,
+  SymMapIter,
+  SymStrMap,
+  sym_map_clear,
+  sym_map_contains_key,
+  sym_map_eq,
+  sym_map_extend,
+  sym_map_from_pairs,
+  sym_map_get,
+  sym_map_get_or_insert_with,
+  sym_map_insert,
+  sym_map_is_empty,
+  sym_map_iter,
+  sym_map_iter_len,
+  sym_map_iter_new,
+  sym_map_iter_next,
+  sym_map_keys,
+  sym_map_len,
+  sym_map_new,
+  sym_map_remove,
+  sym_map_set_existing,
+  sym_map_values,
+  sym_map_with_capacity,
+  sym_str_map_get,
+  sym_str_map_insert,
+  sym_str_map_new,
+};
+
+import intern.sym_set.{
+  SymSet,
+  SymSetIter,
+  sym_set_clear,
+  sym_set_contains,
+  sym_set_difference_with,
+  sym_set_eq,
+  sym_set_extend,
+  sym_set_from_list,
+  sym_set_has_any_in_range,
+  sym_set_insert,
+  sym_set_intersect_with,
+  sym_set_is_disjoint,
+  sym_set_is_empty,
+  sym_set_is_subset,
+  sym_set_iter,
+  sym_set_iter_len,
+  sym_set_iter_new,
+  sym_set_iter_next,
+  sym_set_len,
+  sym_set_new,
+  sym_set_remove,
+  sym_set_union_with,
+  sym_set_with_capacity,
+};
+
+/// Smoke-checks that every `zed/selfhost/intern` submodule links cleanly together.
+///
+/// Interns sample identifiers, populates [SymMap], [SymSet], [SpellingIndex], and [SpellingScope], and
+/// verifies exact, 1-edit, and case-folded lookup.
+///
+/// ## Returns
+/// `1` when all checks succeed, `0` otherwise.
+intern_self_smoke() -> int {
+  // Intern three distinct names, including one with a non-ASCII scalar.
+  (it1, s_from) = interner_intern(interner_new(), "from");
+  (it2, s_var) = interner_intern(it1, "my_var");
+  (it3, s_cafe) = interner_intern(it2, "café");
+  // One insert into each dense symbol collection.
+  (m1, _prev) = sym_map_insert(sym_map_new(), s_from, 100);
+  (ss1, _added) = sym_set_insert(sym_set_new(), s_from);
+  // Index every interned name, then query one transposition, one case fold and one accent change.
+  idx = spelling_index_from_interner(it3);
+  near_swap = spelling_index_nearest(idx, it3, "form");
+  near_fold = spelling_index_nearest(idx, it3, "myVar");
+  near_uni = spelling_index_nearest(idx, it3, "cafe");
+  // Bind a name in a pushed scope, then pop it; the scope must end empty.
+  sc0 = spelling_scope_enter_scope(spelling_scope_new());
+  (sc1, bound_ok) = spelling_scope_bind(sc0, it3, s_from);
+  (sc2, exit_ok) = spelling_scope_exit_scope(sc1, it3);
+  // "form" is one adjacent swap away from "from".
+  swap_ok = match near_swap {
+    #none -> false,
+    s -> s.sym.raw == s_from.raw && match_kind_eq(s.kind, #oneEdit),
+  };
+  // "myVar" equals "my_var" after case and underscore folding.
+  fold_ok = match near_fold {
+    #none -> false,
+    s -> s.sym.raw == s_var.raw && match_kind_eq(s.kind, #caseFolded),
+  };
+  // "cafe" is one substitution away from "café".
+  uni_ok = match near_uni { #none -> false, s -> s.sym.raw == s_cafe.raw && match_kind_eq(s.kind, #oneEdit) };
+  // Every module must report its expected result; 1 is success, 0 is failure.
+  ok = interner_len(it3) == 3
+    && sym_map_len(m1) == 1
+    && sym_set_len(ss1) == 1
+    && swap_ok
+    && fold_ok
+    && uni_ok
+    && bound_ok
+    && exit_ok
+    && spelling_scope_is_empty(sc2);
+  if ok then 1 else 0
+}

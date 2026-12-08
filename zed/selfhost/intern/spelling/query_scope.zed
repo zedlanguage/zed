@@ -1,0 +1,195 @@
+//! Scoped candidate estimation and direct visible-set scan helpers backing `intern.spelling.query`.
+//!
+//! Mirrors `estimate_visible_candidates` and `scan_visible_direct` in
+//! `crates/zed-intern/src/spelling/query.rs`.
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import intern.rolling.{
+  PrefixHash,
+  hash_folded,
+  matches_folded,
+  osa_distance_le_one,
+  prefix_hash_char_len,
+  prefix_hash_char_val_at,
+  prefix_hash_delete_at,
+  prefix_hash_full_hash,
+  prefix_hash_swap_adjacent,
+};
+
+import intern.spelling.buckets.{
+  OrderedBuckets,
+  SpellingKey,
+  ordered_buckets_head,
+  spelling_key_del,
+  spelling_key_del_at,
+  spelling_key_exact,
+  spelling_key_folded,
+};
+
+import intern.spelling.rank.{
+  SeenSyms,
+  Suggestion,
+  TopMatches,
+  seen_syms_contains,
+  seen_syms_insert,
+  top_matches_push,
+};
+
+import intern.sym_set.{SymSet, sym_set_contains, sym_set_has_any_in_range, sym_set_iter, sym_set_len};
+
+/// Immutable parameters for one spelling query.
+///
+/// Mirrors `QueryCtx` in `crates/zed-intern/src/spelling/query.rs`.
+///
+/// ## Fields
+/// - [interner]: Owning string interner resolving candidate handles.
+/// - [query]: User-supplied query text.
+/// - [visible]: Optional lexical scope filter restricting eligible symbols.
+/// - [include_exact]: `true` to admit distance-0 exact matches, `false` for typos only.
+struct QueryCtx { interner: StringInterner, query: Utf8String, visible: SymSet | #none, include_exact: bool }
+
+/// Mutable deduplication and top-`k` ranking accumulator for one query.
+///
+/// Mirrors `QueryState` in `crates/zed-intern/src/spelling/query.rs`.
+///
+/// ## Fields
+/// - [seen_edit]: Symbols already tested for OSA distance `<= 1` during this query.
+/// - [matched]: Symbols already pushed into [top].
+/// - [top]: Bounded top-`k` suggestion collector.
+struct QueryState { seen_edit: SeenSyms, matched: SeenSyms, top: TopMatches }
+
+/// Adds one range-overlapping bucket's size to the scope-cost estimate.
+///
+/// ## Params
+/// - [buckets]: Ordered buckets forest.
+/// - [key]: Candidate bucket key.
+/// - [vis]: Visible scope filter.
+/// - [total]: Current accumulated candidate count estimate.
+///
+/// ## Returns
+/// Updated candidate estimate.
+local add_bucket_est(
+  buckets: OrderedBuckets,
+  key: SpellingKey,
+  vis: SymSet,
+  total: int,
+) -> int = match ordered_buckets_head(buckets, key) {
+  // No bucket for this key adds nothing.
+  #none -> total,
+  // Count the bucket only if its symbol range may hold a visible symbol; this is an upper bound.
+  hd -> if sym_set_has_any_in_range(vis, hd.min_sym, hd.max_sym) then total + hd.count else total,
+};
+
+/// Estimates the total candidate postings across all distance-1/folded buckets overlapping [vis].
+///
+/// Mirrors `SpellingIndex::estimate_visible_candidates`, stopping early once `total >= vis.len` so the caller
+/// can decide between bucket walks and direct scan.
+///
+/// ## Params
+/// - [buckets]: Ordered buckets forest.
+/// - [ph]: Precomputed prefix hash of [query].
+/// - [query]: Raw query string.
+/// - [vis]: Visible lexical scope filter.
+///
+/// ## Returns
+/// Estimated candidate count (clamped early once `>= sym_set_len(vis)`).
+estimate_visible_candidates(buckets: OrderedBuckets, ph: PrefixHash, query: Utf8String, vis: SymSet) -> int {
+  // Stop as soon as the estimate reaches the visible-set size; the caller then scans directly.
+  limit = sym_set_len(vis);
+  len = prefix_hash_char_len(ph);
+  // Bucket for the query itself, keyed as a one-deletion variant of a longer word.
+  t0 = add_bucket_est(buckets, spelling_key_del(len, prefix_hash_full_hash(ph)), vis, 0);
+  if t0 >= limit { t0 } else {
+    del_len = if len > 0 then len - 1 else 0;
+    // Estimate deletion-exact and positioned DelAt buckets with duplicate coalescing.
+    t1 = loop i {
+      initial .tot = t0;
+      while i < len && tot < limit;
+      // Deleting char i of the query.
+      h_del = prefix_hash_delete_at(ph, i);
+      // Runs of equal chars give the same deletion, so only the first of each run is counted.
+      ta = if i == 0 || prefix_hash_char_val_at(ph, i) != prefix_hash_char_val_at(ph, i - 1) {
+        add_bucket_est(buckets, spelling_key_exact(del_len, h_del), vis, tot)
+      } else { tot };
+      tot' = if ta >= limit { ta } else {
+        add_bucket_est(buckets, spelling_key_del_at(len, i, h_del), vis, ta)
+      };
+    }.tot;
+    if t1 >= limit { t1 } else {
+      // Estimate the Exact bucket of each adjacent swap; equal neighbors give the query itself and are
+      // skipped.
+      sw_lim = if len > 0 then len - 1 else 0;
+      t2 = loop i {
+        initial .tot = t1;
+        while i < sw_lim && tot < limit;
+        if prefix_hash_char_val_at(ph, i) != prefix_hash_char_val_at(ph, i + 1) {
+          sk = spelling_key_exact(len, prefix_hash_swap_adjacent(ph, i));
+          tot' = add_bucket_est(buckets, sk, vis, tot);
+        };
+      }.tot;
+      if t2 >= limit || query.byte_len == 0 { t2 } else {
+        // Case-folded bucket last; an empty query has none.
+        (flen, fhash) = hash_folded(query);
+        add_bucket_est(buckets, spelling_key_folded(flen, fhash), vis, t2)
+      }
+    }
+  }
+}
+
+/// Evaluates one visible candidate [sym] during a direct scope scan.
+///
+/// ## Params
+/// - [ctx]: Query context.
+/// - [st]: Current query state.
+/// - [sym]: Visible indexed symbol handle.
+///
+/// ## Returns
+/// Updated [QueryState].
+local scan_one_visible(ctx: QueryCtx, st: QueryState, sym: SymId) -> QueryState = match interner_resolve(
+  ctx.interner,
+  sym,
+) {
+  #none -> st,
+  // Unresolvable symbols and the query itself are not suggestions.
+  cand -> if cand == ctx.query { st } else {
+    // Exact edit distance 1 takes priority over a case-folded match.
+    dist_res = osa_distance_le_one(ctx.query, cand);
+    is_one = match dist_res { #none -> false, d -> d == 1 };
+    if is_one {
+      (mt1, _mf) = seen_syms_insert(st.matched, sym);
+      top1 = top_matches_push(st.top, ctx.interner, Suggestion(sym:, distance: 1, kind: #oneEdit));
+      st with { matched = mt1, top = top1 }
+    } else if ctx.query.byte_len > 0 && cand.byte_len > 0 && matches_folded(ctx.query, cand) {
+      (mt1, _mf) = seen_syms_insert(st.matched, sym);
+      top1 = top_matches_push(st.top, ctx.interner, Suggestion(sym:, distance: 1, kind: #caseFolded));
+      st with { matched = mt1, top = top1 }
+    } else { st }
+  },
+};
+
+/// Directly scans every symbol in small scope [vis] against `ctx.query`.
+///
+/// Mirrors `SpellingIndex::scan_visible_direct`.
+///
+/// ## Params
+/// - [indexed]: Set of symbols indexed in the parent `SpellingIndex`.
+/// - [ctx]: Query context.
+/// - [vis]: Small visible lexical scope (`vis.len <= estimated_bucket_candidates`).
+/// - [st0]: Incoming query state.
+///
+/// ## Returns
+/// Updated [QueryState].
+scan_visible_direct(indexed: SymSet, ctx: QueryCtx, vis: SymSet, st0: QueryState) -> QueryState {
+  // Visit visible symbols in ascending order, as `SymSet::iter` does in the Rust code.
+  vis_syms = sym_set_iter(vis);
+  loop i {
+    initial .st = st0;
+    while i < vis_syms.len;
+    sym = vis_syms[i] else _ -> SymId(raw: -1);
+    // Skip symbols outside the index and symbols already matched by an earlier probe.
+    if sym_set_contains(indexed, sym) && !seen_syms_contains(st.matched, sym) {
+      st' = scan_one_visible(ctx, st, sym);
+    };
+  }.st
+}

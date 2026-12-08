@@ -1,0 +1,373 @@
+//! Direct-indexed dense side-tables keyed by compact `u32` handles.
+//!
+//! Mirrors `DenseMap<I, V>` in `crates/zed-ds/src/arena.rs`, providing `$O(1)$` indexed lookup/insert/remove,
+//! lazy factory insertion (`get_or_insert_with`), deterministic ascending-ID iteration, and semantic equality
+//! independent of trailing vacant slot capacity.
+
+import ds.id.{set_bool, set_int, set_str};
+
+/// Dense side-table mapping zero-based `u32` handles to optional `int` values.
+///
+/// Mirrors `zed_ds::DenseMap<I, int>` with parallel occupancy bits and value storage so value slots remain
+/// unboxed `int`s with zero `RC=2` copies.
+///
+/// ## Fields
+/// - [present]: Occupancy flags indexed directly by handle index.
+/// - [values]: Value array parallel to [present] (valid iff `present[idx]`).
+/// - [len]: Exact count of occupied entries (`$|\{i : \text{present}[i]\}|$`).
+struct DenseMap { present: [bool], values: [int], len: int }
+
+/// Creates an empty [DenseMap].
+///
+/// ## Returns
+/// Empty [DenseMap] with zero occupied entries.
+dense_map_new() -> DenseMap = DenseMap(present: [], values: [], len: 0);
+
+/// Creates an empty [DenseMap] sized for [cap] initial handle slots.
+///
+/// ## Params
+/// - [cap]: Capacity hint preserved for API parity with Rust `with_capacity`.
+///
+/// ## Returns
+/// Empty [DenseMap] with `len == 0`.
+dense_map_with_capacity(cap: int) -> DenseMap {
+  _ = cap;
+  DenseMap(present: [], values: [], len: 0)
+}
+
+/// Returns the number of occupied entries in [m] in `$O(1)$` time.
+///
+/// ## Params
+/// - [m]: Dense map to inspect.
+///
+/// ## Returns
+/// Number of currently stored entries `m.len`.
+dense_map_len(m: DenseMap) -> int = m.len;
+
+/// Returns `true` when [m] holds no entries.
+///
+/// ## Params
+/// - [m]: Dense map to inspect.
+///
+/// ## Returns
+/// `true` iff `m.len == 0`.
+dense_map_is_empty(m: DenseMap) -> bool = m.len == 0;
+
+/// Removes all entries from [m], resetting it to empty.
+///
+/// Mirrors `DenseMap::clear`.
+///
+/// ## Params
+/// - [m]: Dense map to clear.
+///
+/// ## Returns
+/// Empty [DenseMap].
+dense_map_clear(m: DenseMap) -> DenseMap {
+  _ = m;
+  DenseMap(present: [], values: [], len: 0)
+}
+
+/// Extends [m]'s parallel slot arrays so index `need_len - 1` is addressable.
+///
+/// ## Params
+/// - [m]: Owned dense map to grow.
+/// - [need_len]: Minimum required backing slot length.
+///
+/// ## Returns
+/// Map with `present.len >= need_len` and `values.len >= need_len`.
+local dense_map_ensure(m: DenseMap, need_len: int) -> DenseMap = if m.present.len >= need_len { m } else {
+  // Extend both parallel arrays together so their lengths remain identical.
+  grown = loop {
+    initial .p = m.present;
+    initial .v = m.values;
+    while p.len < need_len;
+    p' = p.push(false);
+    v' = v.push(0);
+  };
+  m with { present = grown.p, values = grown.v }
+};
+
+/// Inserts `(id, value)` into [m], returning the updated map and previous value.
+///
+/// Mirrors `DenseMap::insert`. Negative indices leave [m] unchanged.
+///
+/// ## Params
+/// - [m]: Owned dense map to update.
+/// - [id]: Zero-based handle index.
+/// - [value]: Value to associate with [id].
+///
+/// ## Returns
+/// Pair `(next_map, prev)` where `prev` is the displaced value or [#none].
+dense_map_insert(m: DenseMap, id: int, value: int) -> (DenseMap, int | #none) = if id < 0 {
+  (m, #none)
+} else {
+  // Grow backing storage lazily up to id + 1 before updating in place.
+  g = dense_map_ensure(m, id + 1);
+  was = g.present[id] else _ -> false;
+  prev: int | #none = if was { g.values[id] else _ -> #none } else { #none };
+  p2 = set_bool(g.present, id, true);
+  v2 = set_int(g.values, id, value);
+  next_len = if was then g.len else g.len + 1;
+  (DenseMap(present: p2, values: v2, len: next_len), prev)
+};
+
+/// Returns the value stored at [id], or [#none] if absent, in `$O(1)$` time.
+///
+/// Mirrors `DenseMap::get`.
+///
+/// ## Params
+/// - [m]: Dense map to query.
+/// - [id]: Zero-based handle index.
+///
+/// ## Returns
+/// Stored value when present, else [#none].
+dense_map_get(m: DenseMap, id: int) -> int | #none = if id < 0 || id >= m.present.len {
+  #none
+} else if m.present[id] else _ -> false { m.values[id] else _ -> #none } else { #none };
+
+/// Replaces the value at [id] only when [id] is already present (`get_mut` parity).
+///
+/// ## Params
+/// - [m]: Owned dense map.
+/// - [id]: Zero-based handle index.
+/// - [value]: Replacement value.
+///
+/// ## Returns
+/// Updated [DenseMap] when [id] is occupied, or [#none] when absent.
+dense_map_set_existing(m: DenseMap, id: int, value: int) -> DenseMap | #none = if id < 0
+  || id >= m.present.len { #none } else if m.present[id] else _ -> false {
+  m with { values = set_int(m.values, id, value) }
+} else { #none };
+
+/// Returns `true` when [id] has an entry in [m] in `$O(1)$` time.
+///
+/// Mirrors `DenseMap::contains_key`.
+///
+/// ## Params
+/// - [m]: Dense map to query.
+/// - [id]: Zero-based handle index.
+///
+/// ## Returns
+/// `true` iff slot [id] is occupied.
+dense_map_contains_key(m: DenseMap, id: int) -> bool = if id < 0 || id >= m.present.len { false } else {
+  m.present[id] else _ -> false
+};
+
+/// Removes and returns the value stored at [id], if any, in `$O(1)$` time.
+///
+/// Mirrors `DenseMap::remove`.
+///
+/// ## Params
+/// - [m]: Owned dense map.
+/// - [id]: Zero-based handle index.
+///
+/// ## Returns
+/// Pair `(next_map, removed)` where `removed` is the old value or [#none].
+dense_map_remove(m: DenseMap, id: int) -> (DenseMap, int | #none) = if id < 0 || id >= m.present.len {
+  (m, #none)
+} else if m.present[id] else _ -> false {
+  // Save the previous value before clearing the occupancy bit.
+  old = m.values[id] else _ -> 0;
+  p2 = set_bool(m.present, id, false);
+  (m with { present = p2, len = m.len - 1 }, old)
+} else { (m, #none) };
+
+/// Returns the value at [id], lazily calling [f] to insert and return a value if absent.
+///
+/// Mirrors `DenseMap::get_or_insert_with`.
+///
+/// ## Params
+/// - [m]: Owned dense map.
+/// - [id]: Zero-based handle index.
+/// - [f]: Zero-argument factory invoked only when [id] is absent.
+///
+/// ## Returns
+/// Pair `(next_map, val)` with the existing or newly inserted value.
+dense_map_get_or_insert_with(m: DenseMap, id: int, f: () -> int) -> (DenseMap, int) = if id >= 0
+  && id < m.present.len
+  && (m.present[id] else _ -> false) { (m, m.values[id] else _ -> 0) } else {
+  // Compute factory value once and store it via dense_map_insert.
+  val = f();
+  (m2, _prev) = dense_map_insert(m, id, val);
+  (m2, val)
+};
+
+/// Collects all `(id, value)` entries in deterministic ascending handle order.
+///
+/// Mirrors `DenseMap::iter`.
+///
+/// ## Params
+/// - [m]: Dense map to traverse.
+///
+/// ## Returns
+/// Array of `(raw_id, value)` pairs sorted by ascending `raw_id`.
+dense_map_iter(m: DenseMap) -> [(int, int)] = loop i {
+  initial .out: [(int, int)] = [];
+  while i < m.present.len;
+  // Emit only occupied slots in natural ascending index order.
+  if m.present[i] else _ -> false {
+    out' = out.push((i, m.values[i] else _ -> 0));
+  };
+}.out;
+
+/// Collects all present handle keys in deterministic ascending order.
+///
+/// Mirrors `DenseMap::keys`.
+///
+/// ## Params
+/// - [m]: Dense map to traverse.
+///
+/// ## Returns
+/// Ascending array of occupied handle indices.
+dense_map_keys(m: DenseMap) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < m.present.len;
+  // Append each index whose occupancy flag is set.
+  if m.present[i] else _ -> false {
+    out' = out.push(i);
+  };
+}.out;
+
+/// Collects all stored values in deterministic ascending handle order.
+///
+/// Mirrors `DenseMap::values`.
+///
+/// ## Params
+/// - [m]: Dense map to traverse.
+///
+/// ## Returns
+/// Array of values ordered by ascending key.
+dense_map_values(m: DenseMap) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < m.present.len;
+  // Append each occupied slot's value.
+  if m.present[i] else _ -> false {
+    out' = out.push(m.values[i] else _ -> 0);
+  };
+}.out;
+
+/// Compares two [DenseMap] tables semantically, ignoring trailing empty slots.
+///
+/// Mirrors `impl PartialEq for DenseMap`. Because both tables carry exact `len`, equal lengths plus equal
+/// prefixes over `0..min(a.len, b.len)` imply every trailing slot in the longer table is empty.
+///
+/// ## Params
+/// - [a]: First dense map.
+/// - [b]: Second dense map.
+///
+/// ## Returns
+/// `true` iff [a] and [b] hold the exact same key-value pairs.
+dense_map_eq(a: DenseMap, b: DenseMap) -> bool = if a.len != b.len { false } else {
+  // Compare only the shared prefix; equal entry counts guarantee empty tails.
+  common = if a.present.len < b.present.len then a.present.len else b.present.len;
+  loop i {
+    initial .eq = true;
+    while i < common && eq;
+    pa = a.present[i] else _ -> false;
+    pb = b.present[i] else _ -> false;
+    if pa != pb {
+      eq' = false;
+    } else if pa {
+      va = a.values[i] else _ -> 0;
+      vb = b.values[i] else _ -> 0;
+      if va != vb {
+        eq' = false;
+      };
+    };
+  }.eq
+};
+
+/// Dense side-table mapping zero-based `u32` handles to optional `Utf8String` values.
+///
+/// Mirrors `zed_ds::DenseMap<I, String>` for string payloads.
+///
+/// ## Fields
+/// - [present]: Occupancy flags indexed directly by handle index.
+/// - [values]: Parallel string storage array.
+/// - [len]: Count of occupied entries.
+struct DenseStrMap { present: [bool], values: [Utf8String], len: int }
+
+/// Creates an empty [DenseStrMap].
+///
+/// ## Returns
+/// Empty [DenseStrMap].
+dense_str_map_new() -> DenseStrMap = DenseStrMap(present: [], values: [], len: 0);
+
+/// Returns the number of occupied entries in [m].
+///
+/// ## Params
+/// - [m]: String dense map to inspect.
+///
+/// ## Returns
+/// Entry count `m.len`.
+dense_str_map_len(m: DenseStrMap) -> int = m.len;
+
+/// Extends [m]'s parallel arrays to hold at least [need_len] slots.
+///
+/// ## Params
+/// - [m]: Owned string dense map.
+/// - [need_len]: Required backing slot count.
+///
+/// ## Returns
+/// Grown [DenseStrMap].
+local dense_str_map_ensure(m: DenseStrMap, need_len: int) -> DenseStrMap = if m.present.len >= need_len {
+  m
+} else {
+  // Push vacant placeholders onto both parallel arrays together.
+  grown = loop {
+    initial .p = m.present;
+    initial .v = m.values;
+    while p.len < need_len;
+    p' = p.push(false);
+    v' = v.push("");
+  };
+  m with { present = grown.p, values = grown.v }
+};
+
+/// Inserts `(id, value)` into [m], returning the updated map and displaced value.
+///
+/// ## Params
+/// - [m]: Owned string dense map.
+/// - [id]: Zero-based handle index.
+/// - [value]: String value to store.
+///
+/// ## Returns
+/// Pair `(next_map, prev)` where `prev` is the displaced string or [#none].
+dense_str_map_insert(m: DenseStrMap, id: int, value: Utf8String) -> (DenseStrMap, Utf8String | #none) = if id
+  < 0 { (m, #none) } else {
+  // Ensure capacity and update both arrays linearly at RC=1.
+  g = dense_str_map_ensure(m, id + 1);
+  was = g.present[id] else _ -> false;
+  prev: Utf8String | #none = if was { g.values[id] else _ -> #none } else { #none };
+  p2 = set_bool(g.present, id, true);
+  v2 = set_str(g.values, id, value);
+  next_len = if was then g.len else g.len + 1;
+  (DenseStrMap(present: p2, values: v2, len: next_len), prev)
+};
+
+/// Returns the string stored at [id], or [#none] if absent.
+///
+/// ## Params
+/// - [m]: String dense map to query.
+/// - [id]: Zero-based handle index.
+///
+/// ## Returns
+/// Stored string or [#none].
+dense_str_map_get(m: DenseStrMap, id: int) -> Utf8String | #none = if id < 0 || id >= m.present.len {
+  #none
+} else if m.present[id] else _ -> false { m.values[id] else _ -> #none } else { #none };
+
+/// Removes and returns the string stored at [id], if present.
+///
+/// ## Params
+/// - [m]: Owned string dense map.
+/// - [id]: Zero-based handle index.
+///
+/// ## Returns
+/// Pair `(next_map, removed)` where `removed` is the displaced string or [#none].
+dense_str_map_remove(m: DenseStrMap, id: int) -> (DenseStrMap, Utf8String | #none) = if id < 0
+  || id >= m.present.len { (m, #none) } else if m.present[id] else _ -> false {
+  old = m.values[id] else _ -> "";
+  p2 = set_bool(m.present, id, false);
+  (m with { present = p2, len = m.len - 1 }, old)
+} else { (m, #none) };

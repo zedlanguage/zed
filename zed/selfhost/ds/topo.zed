@@ -1,0 +1,247 @@
+//! Deterministic Kahn topological sort with min-heap tie-breaking and iterative elementary cycle extraction.
+//!
+//! Mirrors `topo_sort` and `extract_cycle_witness` in `crates/zed-ds/src/graph.rs`:
+//! - Binary min-heap maintains ascending-[NodeId] tie-breaking in `$O((V + E) \log V)$`.
+//! - On cyclic graphs, extracts a concrete directed elementary cycle `[v0, ..., vk, v0]` in `$O(V + E)$` time
+//!   without recursion.
+
+import ds.graph.{DiGraph, digraph_node_count};
+
+import ds.id.{NodeId, fill_ints, reverse_nodes, set_int, u32_max};
+
+/// Result of deterministic topological sorting via [topo_sort].
+///
+/// ## Variants
+/// - [#ok]: Topological ordering of all `$V$` vertices.
+/// - [#cycle]: Elementary directed cycle witness `[v0, ..., vk, v0]`.
+type TopoResult = #ok([NodeId]) | #cycle([NodeId]);
+
+/// Pushes [val] into binary min-heap [heap] in `$O(\log n)$` time.
+///
+/// ## Params
+/// - [heap]: Owned array-backed binary min-heap of raw vertex IDs.
+/// - [val]: Non-negative vertex ID to insert.
+///
+/// ## Returns
+/// Updated min-heap preserving the heap invariant `heap[parent] <= heap[child]`.
+local min_heap_push(heap: [int], val: int) -> [int] {
+  h0 = heap.push(val);
+  // Sift the new element upward until its parent is <= it or it reaches root 0.
+  loop {
+    initial .h = h0;
+    initial idx = h0.len - 1;
+    while idx > 0;
+    // Children of index i sit at 2i + 1 and 2i + 2.
+    parent = (idx - 1) div 2;
+    pv = h[parent] else _ -> 0;
+    cv = h[idx] else _ -> 0;
+    if cv < pv {
+      h1 = set_int(h, idx, pv);
+      h' = set_int(h1, parent, cv);
+      idx' = parent;
+    } else {
+      // Heap order holds; setting idx to 0 ends the loop.
+      idx' = 0;
+    };
+  }.h
+}
+
+/// Pops and returns the minimum element from binary min-heap [heap] in `$O(\log n)$`.
+///
+/// ## Params
+/// - [heap]: Owned array-backed binary min-heap.
+///
+/// ## Returns
+/// Pair `(next_heap, min_val | #none)`.
+local min_heap_pop(heap: [int]) -> ([int], int | #none) = match heap.pop() {
+  // Popping an empty heap yields nothing.
+  #empty -> ([], #none),
+  // A one-element heap needs no sift.
+  (rest, last) -> if rest.len == 0 { ([], last) } else {
+    root = rest[0] else _ -> 0;
+    // Move the last element to the root, then sift it down.
+    h0 = set_int(rest, 0, last);
+    n = h0.len;
+    // Sift the displaced tail element downward along the smaller child path.
+    h_fin = loop {
+      initial .h = h0;
+      initial idx = 0;
+      initial done = false;
+      while !done;
+      left = idx * 2 + 1;
+      if left >= n {
+        done' = true;
+      } else {
+        right = left + 1;
+        lv = h[left] else _ -> 0;
+        // A missing right child is treated as equal to the left one, so the left is chosen.
+        rv = if right < n then (h[right] else _ -> 0) else lv;
+        small = if right < n && rv < lv then right else left;
+        sv = h[small] else _ -> 0;
+        cv = h[idx] else _ -> 0;
+        if sv < cv {
+          h1 = set_int(h, idx, sv);
+          h' = set_int(h1, small, cv);
+          idx' = small;
+        } else {
+          done' = true;
+        };
+      };
+    }.h;
+    (h_fin, root)
+  },
+};
+
+/// Computes in-degree `indeg[v]` for every vertex `v` of [g] in `$O(V + E)$` time.
+///
+/// ## Params
+/// - [g]: Directed graph.
+///
+/// ## Returns
+/// Dense array of length `V` holding each vertex's incoming edge count.
+local compute_indegrees(g: DiGraph) -> [int] {
+  n = digraph_node_count(g);
+  loop i {
+    initial .indeg = fill_ints(n, 0);
+    while i < g.targets.len;
+    v = g.targets[i] else _ -> NodeId(raw: 0);
+    // In-range targets only; CSR construction already dropped out-of-range edges.
+    if v.raw >= 0 && v.raw < n {
+      c = indeg[v.raw] else _ -> 0;
+      indeg' = set_int(indeg, v.raw, c + 1);
+    };
+  }.indeg
+}
+
+/// Extracts an elementary directed cycle `[v0, ..., vk, v0]` from residual subgraph `{ u : indeg[u] > 0 }` in
+/// `$O(V + E)$` time without recursion.
+///
+/// Mirrors `extract_cycle_witness` in `crates/zed-ds/src/graph.rs`.
+///
+/// ## Params
+/// - [g]: Cyclic directed graph.
+/// - [indeg]: Residual in-degree array left after Kahn's algorithm halts.
+///
+/// ## Returns
+/// Elementary directed cycle `[v0, ..., vk, v0]` (or `[]` if no residual vertex exists).
+extract_cycle_witness(g: DiGraph, indeg: [int]) -> [NodeId] {
+  n = digraph_node_count(g);
+  sent = u32_max();
+  // Choose one deterministic residual predecessor for every vertex with indeg > 0.
+  pred = loop u {
+    initial .p = fill_ints(n, sent);
+    while u < n;
+    // Vertices left with positive in-degree lie on or downstream of a cycle.
+    if (indeg[u] else _ -> 0) > 0 {
+      start = g.offsets[u] else _ -> 0;
+      end = g.offsets[u + 1] else _ -> start;
+      p' = loop {
+        initial k = start;
+        initial .acc = p;
+        while k < end;
+        v = g.targets[k] else _ -> NodeId(raw: 0);
+        // pred[v] is the smallest residual u with an edge u -> v.
+        if (indeg[v.raw] else _ -> 0) > 0 && (acc[v.raw] else _ -> sent) == sent {
+          acc' = set_int(acc, v.raw, u);
+        };
+        k' = k + 1;
+      }.acc;
+    };
+  }.p;
+  // Locate the smallest-ID vertex remaining in the residual subgraph.
+  start_idx = loop i {
+    initial .found = -1;
+    while i < n && found < 0;
+    if (indeg[i] else _ -> 0) > 0 {
+      found' = i;
+    };
+  }.found;
+  if start_idx < 0 { [] } else {
+    // Walk backward along predecessor links until revisiting an earlier trail vertex.
+    walk = loop {
+      initial .cur = start_idx;
+      initial .seen_at = fill_ints(n, sent);
+      initial .trail: [NodeId] = [];
+      initial stopped = false;
+      // Every residual vertex has a residual predecessor, so the walk must revisit a vertex.
+      while !stopped && (seen_at[cur] else _ -> sent) == sent;
+      seen_at' = set_int(seen_at, cur, trail.len);
+      trail' = trail.push(NodeId(raw: cur));
+      pv = pred[cur] else _ -> sent;
+      if pv == sent {
+        stopped' = true;
+      } else {
+        cur' = pv;
+      };
+    };
+    // The cycle is the part of the trail from the first visit of the repeated vertex onward.
+    repeat_pos = walk.seen_at[walk.cur] else _ -> 0;
+    raw_cycle = walk.trail.slice(repeat_pos, walk.trail.len);
+    // Reverse backward trail into forward edge direction and close the loop.
+    cyc = reverse_nodes(raw_cycle);
+    if cyc.len > 0 then cyc.push(cyc[0] else _ -> NodeId(raw: 0)) else cyc
+  }
+}
+
+/// Computes a deterministic topological order of [g] using Kahn's algorithm with ascending-[NodeId] min-heap
+/// tie-breaking (`$O((V + E) \log V)$`).
+///
+/// Mirrors `zed_ds::topo_sort`.
+///
+/// ## Params
+/// - [g]: Directed graph to sort.
+///
+/// ## Returns
+/// `#ok(order)` when [g] is acyclic (`order.len == V`), or `#cycle(witness)` containing an elementary
+/// directed cycle `[v0, ..., vk, v0]`.
+topo_sort(g: DiGraph) -> TopoResult {
+  n = digraph_node_count(g);
+  indeg0 = compute_indegrees(g);
+  // Seed the min-heap with every zero-indegree vertex in ascending order.
+  ready0 = loop i {
+    initial .h: [int] = [];
+    while i < n;
+    if (indeg0[i] else _ -> 0) == 0 {
+      h' = min_heap_push(h, i);
+    };
+  }.h;
+  // Repeatedly pop the smallest ready vertex and decrement successor in-degrees.
+  res = loop {
+    initial ready = ready0;
+    initial .indeg = indeg0;
+    initial .order: [NodeId] = [];
+    initial done = false;
+    while !done;
+    (r1, popped) = min_heap_pop(ready);
+    match popped {
+      #none -> {
+        ready' = r1;
+        done' = true;
+      },
+      u -> {
+        order' = order.push(NodeId(raw: u));
+        start = g.offsets[u] else _ -> 0;
+        end = g.offsets[u + 1] else _ -> start;
+        step = loop {
+          initial k = start;
+          initial .r = r1;
+          initial .deg = indeg;
+          while k < end;
+          v = (g.targets[k] else _ -> NodeId(raw: 0)).raw;
+          d = (deg[v] else _ -> 0) - 1;
+          // Saturate at 0, as `saturating_sub` does in graph.rs.
+          nd = if d < 0 then 0 else d;
+          deg' = set_int(deg, v, nd);
+          if nd == 0 {
+            r' = min_heap_push(r, v);
+          };
+          k' = k + 1;
+        };
+        ready' = step.r;
+        indeg' = step.deg;
+      },
+    };
+  };
+  // Every vertex emitted means the graph is acyclic; otherwise report a cycle among the leftovers.
+  if res.order.len == n then #ok(res.order) else #cycle(extract_cycle_witness(g, res.indeg))
+}

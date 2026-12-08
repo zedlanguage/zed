@@ -1,0 +1,229 @@
+//! Unified facade re-exposing every public data structure and graph algorithm of `zed/selfhost/ds`.
+//!
+//! Mirrors `crates/zed-ds/src/lib.rs`, aggregating `id`, `error`, `arena`, `dense_map`, `bitset`,
+//! `union_find`, `graph`, `topo`, `radix`, `scc`, `dom`, and `wto` with zero external runtime dependencies
+//! and `PortCaps = []`.
+
+import ds.arena.{
+  Arena,
+  StrArena,
+  arena_as_slice,
+  arena_eq,
+  arena_get,
+  arena_is_empty,
+  arena_iter_enumerated,
+  arena_len,
+  arena_new,
+  arena_push,
+  arena_set,
+  arena_try_push,
+  arena_values,
+  arena_with_capacity,
+  checked_arena_next_id,
+  str_arena_eq,
+  str_arena_get,
+  str_arena_is_empty,
+  str_arena_iter_enumerated,
+  str_arena_len,
+  str_arena_new,
+  str_arena_push,
+  str_arena_set,
+  str_arena_try_push,
+  str_arena_with_capacity,
+};
+
+import ds.bitset.{
+  BitSet,
+  BitSetOnes,
+  bitset_clear,
+  bitset_contains,
+  bitset_count_ones,
+  bitset_difference_with,
+  bitset_eq,
+  bitset_has_any_in_range,
+  bitset_insert,
+  bitset_intersect_with,
+  bitset_is_disjoint,
+  bitset_is_empty,
+  bitset_is_subset,
+  bitset_new,
+  bitset_ones,
+  bitset_ones_collect,
+  bitset_ones_next,
+  bitset_remove,
+  bitset_union_with,
+  bitset_with_capacity,
+};
+
+import ds.dense_map.{
+  DenseMap,
+  DenseStrMap,
+  dense_map_clear,
+  dense_map_contains_key,
+  dense_map_eq,
+  dense_map_get,
+  dense_map_get_or_insert_with,
+  dense_map_insert,
+  dense_map_is_empty,
+  dense_map_iter,
+  dense_map_keys,
+  dense_map_len,
+  dense_map_new,
+  dense_map_remove,
+  dense_map_set_existing,
+  dense_map_values,
+  dense_map_with_capacity,
+  dense_str_map_get,
+  dense_str_map_insert,
+  dense_str_map_len,
+  dense_str_map_new,
+  dense_str_map_remove,
+};
+
+import ds.dom.{
+  Dominators,
+  dom_children,
+  dom_compute,
+  dom_dominates,
+  dom_entry,
+  dom_idom,
+  dom_is_reachable,
+  dom_strictly_dominates,
+  dom_tree,
+  graph_fingerprint,
+};
+
+import ds.dom_frontier.{dom_frontiers};
+
+import ds.error.{
+  DsError,
+  ds_error_capacity_overflow,
+  ds_error_display,
+  ds_error_eq,
+  ds_error_node_out_of_bounds,
+};
+
+import ds.graph.{
+  DiGraph,
+  DiGraphBuilder,
+  checked_digraph_capacity,
+  checked_digraph_node_id,
+  digraph_builder_add_edge,
+  digraph_builder_add_node,
+  digraph_builder_build,
+  digraph_builder_new,
+  digraph_builder_try_add_edge,
+  digraph_builder_with_edge_capacity,
+  digraph_builder_with_nodes,
+  digraph_edge_count,
+  digraph_eq,
+  digraph_from_edges,
+  digraph_node_count,
+  digraph_nodes,
+  digraph_out_degree,
+  digraph_reverse,
+  digraph_successors,
+  digraph_try_from_edges,
+};
+
+import ds.id.{
+  NodeId,
+  node_id,
+  node_id_cmp,
+  node_id_display,
+  node_id_eq,
+  node_id_from_index,
+  node_id_index,
+  node_id_to_u32,
+  u32_id_from_u32,
+  u32_id_index,
+  u32_id_to_u32,
+  u32_max,
+};
+
+import ds.radix.{
+  apply_permutation_ints,
+  apply_permutation_pairs,
+  radix_sort_by_u32,
+  radix_sort_by_u64,
+  radix_sort_order_u32,
+  radix_sort_order_u64,
+  radix_sort_pairs_u32,
+  radix_sort_pairs_u64,
+};
+
+import ds.scc.{SccResult, scc_component_id, scc_is_dag, tarjan_scc};
+
+import ds.topo.{TopoResult, extract_cycle_witness, topo_sort};
+
+import ds.union_find.{
+  UnionFind,
+  checked_uf_next_id,
+  uf_classes,
+  uf_eq,
+  uf_find,
+  uf_find_immutable,
+  uf_is_empty,
+  uf_len,
+  uf_make_set,
+  uf_new,
+  uf_same_set,
+  uf_union,
+  uf_union_changed,
+  uf_with_len,
+};
+
+import ds.wto.{
+  WtoElem,
+  bourdoncle_wto,
+  bourdoncle_wto_all,
+  wto_debug,
+  wto_eq,
+  wto_flatten_all,
+  wto_flatten_into,
+  wto_head,
+  wto_is_component,
+  wto_list_eq,
+};
+
+/// Smoke-checks that every `zed/selfhost/ds` submodule links cleanly together.
+///
+/// Executes one minimal end-to-end pipeline exercising [Arena], [DenseMap], [BitSet], [UnionFind], [DiGraph],
+/// [topo_sort], [tarjan_scc], [dom_compute], [bourdoncle_wto], and [radix_sort_by_u32].
+///
+/// ## Returns
+/// `1` when all basic invariants hold, `0` otherwise.
+ds_self_smoke() -> int {
+  // One push or insert into each container, to check that each module links and runs.
+  (a1, id0) = arena_push(arena_new(), 10);
+  (m1, _prev) = dense_map_insert(dense_map_new(), id0, 42);
+  (bs1, fresh) = bitset_insert(bitset_new(), 7);
+  (uf1, _r, merged) = uf_union_changed(uf_with_len(3), 0, 1);
+  // Path graph 0 -> 1 -> 2: acyclic, three singleton components, and node 0 dominates node 2.
+  g = digraph_from_edges(3, [(node_id(0), node_id(1)), (node_id(1), node_id(2))]);
+  scc = tarjan_scc(g);
+  wto = bourdoncle_wto_all(g);
+  // Sort with the identity key; the least element must come first.
+  sorted = radix_sort_by_u32([3, 1, 2], (x: int) -> x);
+  // Any dominator error fails the check; otherwise node 0 must dominate node 2 on the path.
+  dom_ok = match dom_compute(g, node_id(0)) {
+    #capacityOverflow(_) -> false,
+    #nodeOutOfBounds(_, _) -> false,
+    d -> dom_dominates(d, node_id(0), node_id(2)),
+  };
+  // The path graph has no cycle, so the order must list all three nodes.
+  topo_ok = match topo_sort(g) { #ok(ord) -> ord.len == 3, #cycle(_) -> false };
+  // Every module must report its expected result; 1 is success, 0 is failure.
+  ok = arena_len(a1) == 1
+    && dense_map_len(m1) == 1
+    && fresh
+    && bitset_contains(bs1, 7)
+    && merged
+    && uf_len(uf1) == 3
+    && scc_is_dag(scc, g)
+    && wto.len == 3
+    && (sorted[0] else _ -> 0) == 1
+    && dom_ok
+    && topo_ok;
+  if ok then 1 else 0
+}

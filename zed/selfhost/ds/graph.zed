@@ -1,0 +1,445 @@
+//! Flat Compressed Sparse Row (CSR) directed graph and incremental builder.
+//!
+//! Mirrors the `DiGraphBuilder` and `DiGraph` portion of `crates/zed-ds/src/graph.rs` (with `topo_sort` in
+//! `ds.topo`):
+//! - `digraph_from_edges` / `digraph_try_from_edges`: `$O(V + E)$` construction into exactly two flat arrays
+//!   (`offsets` and `targets`).
+//! - `digraph_successors`: `$O(1)$` slice lookup in deterministic insertion order.
+//! - `digraph_reverse`: `$O(V + E)$` CSR transpose.
+
+import ds.error.{DsError, ds_error_capacity_overflow, ds_error_node_out_of_bounds};
+
+import ds.id.{NodeId, fill_ints, fill_nodes, ints_eq, nodes_eq, set_int, set_node, u32_max};
+
+/// Validates that [node_count] can allocate a fresh vertex strictly below `u32::MAX`.
+///
+/// Mirrors `checked_digraph_node_id` in `crates/zed-ds/src/graph.rs`.
+///
+/// ## Params
+/// - [node_count]: Current number of vertices `$V$`.
+///
+/// ## Returns
+/// Next raw vertex ID when `$0 \le V < 2^{32} - 1$`.
+///
+/// ## Fails
+/// - [#capacityOverflow]: When `node_count < 0 || node_count >= u32_max()`.
+checked_digraph_node_id(node_count: int) -> int | DsError = if node_count < 0
+  || node_count >= u32_max() then ds_error_capacity_overflow("digraph") else node_count;
+
+/// Validates vertex and edge counts against the `u32` CSR index representation.
+///
+/// Mirrors `checked_digraph_capacity` in `crates/zed-ds/src/graph.rs`.
+///
+/// ## Params
+/// - [node_count]: Number of vertices `$V$` (must satisfy `$0 \le V < 2^{32} - 1$`).
+/// - [edge_count]: Number of directed edges `$E$` (must satisfy `$0 \le E \le 2^{32} - 1$`).
+///
+/// ## Returns
+/// `true` when both capacities fit inside the 32-bit CSR encoding.
+///
+/// ## Fails
+/// - [#capacityOverflow]: When either [node_count] or [edge_count] overflows.
+checked_digraph_capacity(node_count: int, edge_count: int) -> bool | DsError {
+  checked = checked_digraph_node_id(node_count);
+  match checked {
+    #capacityOverflow(what) -> #capacityOverflow(what),
+    #nodeOutOfBounds(n, c) -> #nodeOutOfBounds(n, c),
+    // A valid node count still needs an edge count that fits in u32.
+    _ -> if edge_count < 0 || edge_count > u32_max() { ds_error_capacity_overflow("digraph") } else { true },
+  }
+}
+
+/// Builder producing an immutable flat CSR [DiGraph].
+///
+/// Mirrors `zed_ds::DiGraphBuilder`.
+///
+/// ## Fields
+/// - [node_count]: Number of vertices `$V$` declared so far.
+/// - [edges]: Accumulated directed edges `(from, to)` in insertion order.
+struct DiGraphBuilder { node_count: int, edges: [(NodeId, NodeId)] }
+
+/// Immutable directed graph stored in flat Compressed Sparse Row (CSR) layout.
+///
+/// Mirrors `zed_ds::DiGraph`.
+///
+/// ## Fields
+/// - [offsets]: Length `V + 1`; vertex `u`'s successors occupy `targets[offsets[u]..offsets[u + 1]]`.
+/// - [targets]: Contiguous array of target [NodeId] handles of length `E`.
+struct DiGraph { offsets: [int], targets: [NodeId] }
+
+/// Creates an empty [DiGraphBuilder] with `0` nodes and `0` edges.
+///
+/// Mirrors `DiGraphBuilder::new`.
+///
+/// ## Returns
+/// Empty builder.
+digraph_builder_new() -> DiGraphBuilder = DiGraphBuilder(node_count: 0, edges: []);
+
+/// Creates a [DiGraphBuilder] pre-sized with [node_count] vertices `0..node_count`.
+///
+/// Mirrors `DiGraphBuilder::with_nodes`.
+///
+/// ## Params
+/// - [node_count]: Initial vertex count `$V$` (clamped to `>= 0`).
+///
+/// ## Returns
+/// Builder containing [node_count] isolated vertices and `0` edges.
+digraph_builder_with_nodes(node_count: int) -> DiGraphBuilder = DiGraphBuilder(
+  node_count: if node_count < 0 then 0 else node_count,
+  edges: [],
+);
+
+/// Preserves edge-capacity hint [edge_cap] for 1-to-1 API parity with Rust.
+///
+/// Mirrors `DiGraphBuilder::with_edge_capacity`.
+///
+/// ## Params
+/// - [b]: Owned builder.
+/// - [edge_cap]: Expected edge count hint.
+///
+/// ## Returns
+/// Builder [b] ready for edge insertions.
+digraph_builder_with_edge_capacity(b: DiGraphBuilder, edge_cap: int) -> DiGraphBuilder {
+  // Zed arrays have no reserved capacity, so the hint is accepted and ignored.
+  _ = edge_cap;
+  b
+}
+
+/// Adds a fresh vertex to [b] and returns `(next_builder, NodeId)` or [#capacityOverflow].
+///
+/// Mirrors `DiGraphBuilder::add_node`.
+///
+/// ## Params
+/// - [b]: Owned graph builder.
+///
+/// ## Returns
+/// Pair `(next_builder, new_node)`.
+///
+/// ## Fails
+/// - [#capacityOverflow]: When `b.node_count >= u32_max()`.
+digraph_builder_add_node(b: DiGraphBuilder) -> (DiGraphBuilder, NodeId) | DsError {
+  checked = checked_digraph_node_id(b.node_count);
+  match checked {
+    #capacityOverflow(what) -> #capacityOverflow(what),
+    #nodeOutOfBounds(n, c) -> #nodeOutOfBounds(n, c),
+    // The new node's id is the old node count.
+    raw -> (b with { node_count = b.node_count + 1 }, NodeId(raw:)),
+  }
+}
+
+/// Appends edge `from -> to` to [b], growing `node_count` if needed.
+///
+/// Mirrors `DiGraphBuilder::add_edge`, ignoring edges referencing negative IDs or the reserved `u32::MAX`
+/// sentinel handle.
+///
+/// ## Params
+/// - [b]: Owned graph builder.
+/// - [from]: Source vertex handle.
+/// - [to]: Target vertex handle.
+///
+/// ## Returns
+/// Updated [DiGraphBuilder].
+digraph_builder_add_edge(b: DiGraphBuilder, from: NodeId, to: NodeId) -> DiGraphBuilder = if from.raw < 0
+  || to.raw < 0
+  || from.raw >= u32_max()
+  || to.raw >= u32_max() { b } else {
+  // Grow node_count to cover both endpoints before appending the edge.
+  hi = if from.raw > to.raw then from.raw else to.raw;
+  need = hi + 1;
+  next_n = if need > b.node_count then need else b.node_count;
+  DiGraphBuilder(node_count: next_n, edges: b.edges.push((from, to)))
+};
+
+/// Appends edge `from -> to` after strictly validating both endpoints lie in `0..node_count`.
+///
+/// Mirrors `DiGraphBuilder::try_add_edge`.
+///
+/// ## Params
+/// - [b]: Owned graph builder.
+/// - [from]: Source vertex handle.
+/// - [to]: Target vertex handle.
+///
+/// ## Returns
+/// Updated [DiGraphBuilder].
+///
+/// ## Fails
+/// - [#nodeOutOfBounds]: When `from` or `to` lies outside `0..b.node_count`.
+digraph_builder_try_add_edge(b: DiGraphBuilder, from: NodeId, to: NodeId) -> DiGraphBuilder
+  | DsError = if from.raw < 0 || from.raw >= b.node_count {
+  ds_error_node_out_of_bounds(from, b.node_count)
+} else if to.raw < 0 || to.raw >= b.node_count { ds_error_node_out_of_bounds(to, b.node_count) } else {
+  b with { edges = b.edges.push((from, to)) }
+};
+
+/// Converts [counts] degree counts into prefix sums in `$O(V)$` time.
+///
+/// ## Params
+/// - [counts]: Array of length `V + 1` holding out-degrees at `counts[u + 1]`.
+/// - [n]: Number of vertices `$V$`.
+///
+/// ## Returns
+/// Cumulative CSR `offsets` array of length `V + 1`.
+local csr_prefix_sums(counts: [int], n: int) -> [int] = loop {
+  initial i = 1;
+  initial .offs = counts;
+  while i <= n;
+  // Turn per-vertex counts at offs[u + 1] into start offsets: offs[u] = sum of counts below u.
+  prev = offs[i - 1] else _ -> 0;
+  cur = offs[i] else _ -> 0;
+  offs' = set_int(offs, i, prev + cur);
+  i' = i + 1;
+}.offs;
+
+/// Populates flat CSR `targets` from validated edges in `$O(V + E)$` time.
+///
+/// ## Params
+/// - [n]: Number of vertices `$V$`.
+/// - [offsets]: Cumulative CSR offsets of length `V + 1`.
+/// - [edges]: Edge list to scatter (endpoints outside `0..n` are skipped).
+///
+/// ## Returns
+/// Finalized CSR [DiGraph].
+local csr_scatter_edges(n: int, offsets: [int], edges: [(NodeId, NodeId)]) -> DiGraph {
+  edge_len = offsets[n] else _ -> 0;
+  // Scatter each in-range edge into its vertex's contiguous slice preserving input order.
+  targets = loop i {
+    initial .tgts = fill_nodes(edge_len, NodeId(raw: 0));
+    // Next free target slot per vertex, starting at each vertex's offset.
+    initial cursor = offsets.slice(0, n);
+    while i < edges.len;
+    (from, to) = edges[i] else _ -> (NodeId(raw: -1), NodeId(raw: -1));
+    // Edges with an endpoint outside 0..n are dropped.
+    if from.raw >= 0 && from.raw < n && to.raw >= 0 && to.raw < n {
+      slot = cursor[from.raw] else _ -> 0;
+      cursor' = set_int(cursor, from.raw, slot + 1);
+      tgts' = set_node(tgts, slot, to);
+    };
+  }.tgts;
+  DiGraph(offsets:, targets:)
+}
+
+/// Constructs a CSR [DiGraph] from [node_count] and [edges] with strict validation (`$O(V + E)$`).
+///
+/// Mirrors `DiGraph::try_from_edges`, checking `node_count < u32::MAX`, `edges.len <= u32::MAX`, and every
+/// endpoint in `0..node_count`.
+///
+/// ## Params
+/// - [node_count]: Vertex count `$V$`.
+/// - [edges]: Slice of directed `(from, to)` edges.
+///
+/// ## Returns
+/// Validated CSR [DiGraph].
+///
+/// ## Fails
+/// - [#capacityOverflow]: When `node_count` or `edges.len` exceeds 32-bit CSR bounds.
+/// - [#nodeOutOfBounds]: When any edge endpoint lies outside `0..node_count`.
+digraph_try_from_edges(node_count: int, edges: [(NodeId, NodeId)]) -> DiGraph | DsError {
+  cap = checked_digraph_capacity(node_count, edges.len);
+  match cap {
+    #capacityOverflow(what) -> #capacityOverflow(what),
+    #nodeOutOfBounds(n, c) -> #nodeOutOfBounds(n, c),
+    _ -> {
+      // Count out-degrees while validating every endpoint in one linear pass.
+      pass = loop i {
+        initial .offs = fill_ints(node_count + 1, 0);
+        initial .err: DsError | #none = #none;
+        // Stop at the first invalid endpoint and report it, as the Rust code does.
+        while i < edges.len && match err { #none -> true, _ -> false };
+        (from, to) = edges[i] else _ -> (NodeId(raw: 0), NodeId(raw: 0));
+        if from.raw < 0 || from.raw >= node_count {
+          err' = ds_error_node_out_of_bounds(from, node_count);
+        } else if to.raw < 0 || to.raw >= node_count {
+          err' = ds_error_node_out_of_bounds(to, node_count);
+        } else {
+          c = offs[from.raw + 1] else _ -> 0;
+          offs' = set_int(offs, from.raw + 1, c + 1);
+        };
+      };
+      // The first invalid endpoint wins; otherwise build the CSR arrays.
+      match pass.err {
+        #none -> csr_scatter_edges(node_count, csr_prefix_sums(pass.offs, node_count), edges),
+        #capacityOverflow(w) -> #capacityOverflow(w),
+        #nodeOutOfBounds(n, c) -> #nodeOutOfBounds(n, c),
+      }
+    },
+  }
+}
+
+/// Constructs a CSR [DiGraph] from [node_count] and [edges], ignoring out-of-range edges.
+///
+/// Mirrors `DiGraph::from_edges` in `$O(V + E)` time.
+///
+/// ## Params
+/// - [node_count]: Vertex count `$V$` (clamped to `[0, u32::MAX - 1]`).
+/// - [edges]: Directed `(from, to)` edges; edges with out-of-range endpoints are skipped.
+///
+/// ## Returns
+/// Immutable flat CSR [DiGraph].
+digraph_from_edges(node_count: int, edges: [(NodeId, NodeId)]) -> DiGraph {
+  max_n = u32_max() - 1;
+  // Clamp the node count to the valid id range instead of failing.
+  safe_n = if node_count <= 0 then 0 else if node_count > max_n then max_n else node_count;
+  // Pass 1: count valid outgoing edges per vertex.
+  counts = loop i {
+    initial .offs = fill_ints(safe_n + 1, 0);
+    while i < edges.len;
+    (from, to) = edges[i] else _ -> (NodeId(raw: -1), NodeId(raw: -1));
+    if from.raw >= 0 && from.raw < safe_n && to.raw >= 0 && to.raw < safe_n {
+      c = offs[from.raw + 1] else _ -> 0;
+      offs' = set_int(offs, from.raw + 1, c + 1);
+    };
+  }.offs;
+  // Pass 2: prefix sums and scatter targets.
+  csr_scatter_edges(safe_n, csr_prefix_sums(counts, safe_n), edges)
+}
+
+/// Finalizes [b] into a flat CSR [DiGraph] in `$O(V + E)$` time.
+///
+/// Mirrors `DiGraphBuilder::build`.
+///
+/// ## Params
+/// - [b]: Graph builder to finalize.
+///
+/// ## Returns
+/// Immutable CSR [DiGraph].
+digraph_builder_build(b: DiGraphBuilder) -> DiGraph = digraph_from_edges(b.node_count, b.edges);
+
+/// Returns the number of vertices `$V$` in [g] in `$O(1)$` time.
+///
+/// Mirrors `DiGraph::node_count`.
+///
+/// ## Params
+/// - [g]: Directed graph.
+///
+/// ## Returns
+/// Number of vertices `max(0, g.offsets.len - 1)`.
+digraph_node_count(g: DiGraph) -> int = if g.offsets.len > 0 then g.offsets.len - 1 else 0;
+
+/// Returns the number of directed edges `$E$` in [g] in `$O(1)$` time.
+///
+/// Mirrors `DiGraph::edge_count`.
+///
+/// ## Params
+/// - [g]: Directed graph.
+///
+/// ## Returns
+/// Total number of directed edges `g.targets.len`.
+digraph_edge_count(g: DiGraph) -> int = g.targets.len;
+
+/// Returns all vertices `NodeId(0)..NodeId(V)` in deterministic ascending order.
+///
+/// Mirrors `DiGraph::nodes`.
+///
+/// ## Params
+/// - [g]: Directed graph.
+///
+/// ## Returns
+/// Array of every vertex handle in ascending order.
+digraph_nodes(g: DiGraph) -> [NodeId] {
+  n = digraph_node_count(g);
+  loop i {
+    initial .out: [NodeId] = [];
+    while i < n;
+    out' = out.push(NodeId(raw: i));
+  }.out
+}
+
+/// Returns the contiguous slice of outgoing neighbors of [u] in `$O(1)$` slice time.
+///
+/// Mirrors `DiGraph::successors`. Out-of-bounds vertices return `[]`.
+///
+/// ## Params
+/// - [g]: Directed graph.
+/// - [u]: Source vertex handle.
+///
+/// ## Returns
+/// Contiguous array of outgoing target vertices in insertion order.
+digraph_successors(g: DiGraph, u: NodeId) -> [NodeId] {
+  n = digraph_node_count(g);
+  // An out-of-range node has no successors.
+  if u.raw < 0 || u.raw >= n { [] } else {
+    start = g.offsets[u.raw] else _ -> 0;
+    end = g.offsets[u.raw + 1] else _ -> start;
+    g.targets.slice(start, end)
+  }
+}
+
+/// Returns the out-degree of [u] in `$O(1)$` time.
+///
+/// Mirrors `DiGraph::out_degree`.
+///
+/// ## Params
+/// - [g]: Directed graph.
+/// - [u]: Vertex handle to inspect.
+///
+/// ## Returns
+/// Outgoing edge count of [u] (`0` when out of bounds).
+digraph_out_degree(g: DiGraph, u: NodeId) -> int {
+  n = digraph_node_count(g);
+  // An out-of-range node has out-degree 0.
+  if u.raw < 0 || u.raw >= n { 0 } else {
+    start = g.offsets[u.raw] else _ -> 0;
+    end = g.offsets[u.raw + 1] else _ -> start;
+    end - start
+  }
+}
+
+/// Returns the transpose graph with every edge `u -> v` reversed to `v -> u` in `$O(V + E)$`.
+///
+/// Mirrors `DiGraph::reverse`, preserving deterministic ascending source order inside each vertex's
+/// predecessor slice.
+///
+/// ## Params
+/// - [g]: Directed graph to transpose.
+///
+/// ## Returns
+/// Reversed CSR [DiGraph].
+digraph_reverse(g: DiGraph) -> DiGraph {
+  n = digraph_node_count(g);
+  // Pass 1: count in-degrees of every target vertex.
+  in_counts = loop i {
+    initial .offs = fill_ints(n + 1, 0);
+    while i < g.targets.len;
+    to = g.targets[i] else _ -> NodeId(raw: 0);
+    if to.raw >= 0 && to.raw < n {
+      c = offs[to.raw + 1] else _ -> 0;
+      offs' = set_int(offs, to.raw + 1, c + 1);
+    };
+  }.offs;
+  rev_offs = csr_prefix_sums(in_counts, n);
+  // Pass 2: scatter source vertices u into each target's CSR bucket in ascending u order.
+  rev_targets = loop u {
+    initial .tgts = fill_nodes(g.targets.len, NodeId(raw: 0));
+    initial cursor = rev_offs.slice(0, n);
+    while u < n;
+    // Visiting sources u in ascending order keeps each predecessor list sorted.
+    start = g.offsets[u] else _ -> 0;
+    end = g.offsets[u + 1] else _ -> start;
+    step = loop {
+      initial k = start;
+      initial .t = tgts;
+      initial .c = cursor;
+      while k < end;
+      to = g.targets[k] else _ -> NodeId(raw: 0);
+      slot = c[to.raw] else _ -> 0;
+      c' = set_int(c, to.raw, slot + 1);
+      t' = set_node(t, slot, NodeId(raw: u));
+      k' = k + 1;
+    };
+    tgts' = step.t;
+    cursor' = step.c;
+  }.tgts;
+  DiGraph(offsets: rev_offs, targets: rev_targets)
+}
+
+/// Checks exact structural equality of two CSR [DiGraph] values.
+///
+/// Mirrors `impl PartialEq for DiGraph`.
+///
+/// ## Params
+/// - [a]: First graph.
+/// - [b]: Second graph.
+///
+/// ## Returns
+/// `true` iff both graphs have identical `offsets` and `targets` arrays.
+digraph_eq(a: DiGraph, b: DiGraph) -> bool = ints_eq(a.offsets, b.offsets) && nodes_eq(a.targets, b.targets);

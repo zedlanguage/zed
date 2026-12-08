@@ -1,0 +1,368 @@
+//! Typed `u32` handle identifiers, canonical [`NodeId`], and linear-ownership array helpers for
+//! `zed/selfhost/ds`.
+//!
+//! Mirrors `crates/zed-ds/src/id.rs` with zero ambient capabilities and linear `RC=1` array update helpers
+//! (`set_int`, `set_bool`, `set_str`, `set_node`) so hot loops never trigger Perceus `RC=2` array copies.
+
+/// Maximum unsigned 32-bit integer value (`2^32 - 1 = 4294967295`), reserved as the out-of-band sentinel
+/// across arenas, graphs, and union-find forests.
+///
+/// ## Returns
+/// The exact integer constant `$2^{32} - 1$`.
+u32_max() -> int = 4294967295;
+
+/// Constructs a raw `u32`-backed identifier handle from its zero-based integer.
+///
+/// Mirrors `impl Id for u32::from_u32`.
+///
+/// ## Params
+/// - [raw]: Zero-based unsigned 32-bit handle value.
+///
+/// ## Returns
+/// The raw handle value unchanged.
+u32_id_from_u32(raw: int) -> int = raw;
+
+/// Extracts the raw zero-based `u32` representation of a raw identifier handle.
+///
+/// Mirrors `impl Id for u32::to_u32`.
+///
+/// ## Params
+/// - [id]: Raw handle value.
+///
+/// ## Returns
+/// The underlying zero-based integer.
+u32_id_to_u32(id: int) -> int = id;
+
+/// Returns the zero-based dense array index for a raw `u32` handle.
+///
+/// Mirrors `impl Id for u32::index`.
+///
+/// ## Params
+/// - [id]: Raw handle value.
+///
+/// ## Returns
+/// The zero-based array index corresponding to [id].
+u32_id_index(id: int) -> int = id;
+
+/// Compact zero-based vertex identifier for CSR graphs and graph algorithms.
+///
+/// Mirrors `zed_ds::NodeId(pub u32)`.
+///
+/// ## Fields
+/// - [raw]: Zero-based non-negative vertex index in `$[0, 2^{32} - 1]$`.
+struct NodeId { raw: int }
+
+/// Constructs a [NodeId] directly from its raw zero-based `u32` value.
+///
+/// Mirrors `NodeId(raw)` and `impl Id for NodeId::from_u32`.
+///
+/// ## Params
+/// - [raw]: Zero-based vertex identifier.
+///
+/// ## Returns
+/// A [NodeId] wrapping [raw].
+node_id(raw: int) -> NodeId = NodeId(raw:);
+
+/// Constructs a [NodeId] from an arbitrary index when it fits in `u32`.
+///
+/// Mirrors `NodeId::from_index`, rejecting negative indices and values above `$2^{32} - 1$` with [#none].
+///
+/// ## Params
+/// - [idx]: Candidate zero-based vertex index.
+///
+/// ## Returns
+/// `NodeId(raw: idx)` when `$0 \le \text{idx} \le 2^{32} - 1$`, otherwise [#none].
+node_id_from_index(idx: int) -> NodeId | #none = if idx >= 0 && idx <= u32_max() then NodeId(
+  raw: idx,
+) else #none;
+
+/// Returns the raw zero-based `u32` representation of [id].
+///
+/// Mirrors `impl Id for NodeId::to_u32`.
+///
+/// ## Params
+/// - [id]: Vertex handle to inspect.
+///
+/// ## Returns
+/// The underlying [NodeId::raw] field of [id].
+node_id_to_u32(id: NodeId) -> int = id.raw;
+
+/// Returns the zero-based dense array index of [id].
+///
+/// Mirrors `NodeId::index` and `impl Id for NodeId::index`.
+///
+/// ## Params
+/// - [id]: Vertex handle to convert.
+///
+/// ## Returns
+/// The zero-based array index `id.raw`.
+node_id_index(id: NodeId) -> int = id.raw;
+
+/// Checks exact structural equality of two [NodeId] handles.
+///
+/// ## Params
+/// - [a]: First vertex handle.
+/// - [b]: Second vertex handle.
+///
+/// ## Returns
+/// `true` iff `a.raw == b.raw`.
+node_id_eq(a: NodeId, b: NodeId) -> bool = a.raw == b.raw;
+
+/// Compares two [NodeId] handles in ascending numeric order.
+///
+/// ## Params
+/// - [a]: First vertex handle.
+/// - [b]: Second vertex handle.
+///
+/// ## Returns
+/// `-1` when `a < b`, `0` when `a == b`, and `1` when `a > b`.
+node_id_cmp(a: NodeId, b: NodeId) -> int = if a.raw < b.raw then -1 else if a.raw > b.raw then 1 else 0;
+
+/// Formats a decimal non-negative integer as a `Utf8String`.
+///
+/// Builds decimal digits iteratively in reverse order and emits them most significant digit first without
+/// recursion.
+///
+/// ## Params
+/// - [n]: Integer to format in base 10.
+///
+/// ## Returns
+/// Canonical base-10 decimal string representation of [n].
+int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
+  // Handle negative sign separately so the digit extraction loop stays non-negative.
+  neg = n < 0;
+  mag = if neg then 0 - n else n;
+  // Extract base-10 digits from least significant to most significant.
+  digits = loop {
+    initial cur = mag;
+    initial .rev: [int] = [];
+    while cur > 0;
+    rev' = rev.push(cur mod 10);
+    cur' = cur div 10;
+  }.rev;
+  // Concatenate digit characters in most-significant-first order.
+  body = loop {
+    initial i = digits.len - 1;
+    initial .acc = "";
+    while i >= 0;
+    d = digits[i] else _ -> 0;
+    ch = if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0";
+    acc' = acc ++ ch;
+    i' = i - 1;
+  }.acc;
+  if neg then "-" ++ body else body
+};
+
+/// Formats [id] using the canonical `n<raw>` display representation.
+///
+/// Mirrors `impl fmt::Display for NodeId`.
+///
+/// ## Params
+/// - [id]: Vertex handle to display.
+///
+/// ## Returns
+/// The string `"n"` followed by the decimal encoding of `id.raw`.
+node_id_display(id: NodeId) -> Utf8String = "n" ++ int_to_str(id.raw);
+
+/// Updates `xs[idx]` to [val] in-place when in bounds, keeping `RC=1`.
+///
+/// Bounds-checking before `.set` and returning `[]` in the unreachable error handler ensures [xs] has a
+/// single live reference at the `.set` call site so Perceus reuses the backing buffer in `$O(1)$` time.
+///
+/// ## Params
+/// - [xs]: Owned integer array to update.
+/// - [idx]: Target zero-based slot index.
+/// - [val]: Replacement integer value.
+///
+/// ## Returns
+/// Updated array when `$0 \le \text{idx} < \text{xs.len}$`, else [xs] unchanged.
+set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else _ -> []
+} else { xs };
+
+/// Updates `xs[idx]` to [val] in-place when in bounds, keeping `RC=1`.
+///
+/// ## Params
+/// - [xs]: Owned boolean array to update.
+/// - [idx]: Target zero-based slot index.
+/// - [val]: Replacement boolean value.
+///
+/// ## Returns
+/// Updated array when `$0 \le \text{idx} < \text{xs.len}$`, else [xs] unchanged.
+set_bool(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else _ -> []
+} else { xs };
+
+/// Updates `xs[idx]` to [val] in-place when in bounds, keeping `RC=1`.
+///
+/// ## Params
+/// - [xs]: Owned string array to update.
+/// - [idx]: Target zero-based slot index.
+/// - [val]: Replacement string value.
+///
+/// ## Returns
+/// Updated array when `$0 \le \text{idx} < \text{xs.len}$`, else [xs] unchanged.
+set_str(xs: [Utf8String], idx: int, val: Utf8String) -> [Utf8String] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else _ -> []
+} else { xs };
+
+/// Updates `xs[idx]` to [val] in-place when in bounds, keeping `RC=1`.
+///
+/// ## Params
+/// - [xs]: Owned [NodeId] array to update.
+/// - [idx]: Target zero-based slot index.
+/// - [val]: Replacement [NodeId] value.
+///
+/// ## Returns
+/// Updated array when `$0 \le \text{idx} < \text{xs.len}$`, else [xs] unchanged.
+set_node(xs: [NodeId], idx: int, val: NodeId) -> [NodeId] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else _ -> []
+} else { xs };
+
+/// Allocates a contiguous array of [n] copies of integer [v] in `$O(n)$` time.
+///
+/// ## Params
+/// - [n]: Desired length (clamped to `0` when negative).
+/// - [v]: Fill value stored in every slot.
+///
+/// ## Returns
+/// An array `[v, ..., v]` of length `max(n, 0)`.
+fill_ints(n: int, v: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  // Append one copy per iteration in O(1) amortized time.
+  out' = out.push(v);
+}.out;
+
+/// Allocates a contiguous array of [n] copies of boolean [v] in `$O(n)$` time.
+///
+/// ## Params
+/// - [n]: Desired length (clamped to `0` when negative).
+/// - [v]: Fill value stored in every slot.
+///
+/// ## Returns
+/// An array `[v, ..., v]` of length `max(n, 0)`.
+fill_bools(n: int, v: bool) -> [bool] = loop i {
+  initial .out: [bool] = [];
+  while i < n;
+  // Append one copy per iteration in O(1) amortized time.
+  out' = out.push(v);
+}.out;
+
+/// Allocates a contiguous array of [n] copies of string [v] in `$O(n)$` time.
+///
+/// ## Params
+/// - [n]: Desired length (clamped to `0` when negative).
+/// - [v]: Fill string stored in every slot.
+///
+/// ## Returns
+/// An array `[v, ..., v]` of length `max(n, 0)`.
+fill_strs(n: int, v: Utf8String) -> [Utf8String] = loop i {
+  initial .out: [Utf8String] = [];
+  while i < n;
+  // Append one string reference per iteration.
+  out' = out.push(v);
+}.out;
+
+/// Allocates a contiguous array of [n] copies of [NodeId] [v] in `$O(n)$` time.
+///
+/// ## Params
+/// - [n]: Desired length (clamped to `0` when negative).
+/// - [v]: Fill vertex handle stored in every slot.
+///
+/// ## Returns
+/// An array `[v, ..., v]` of length `max(n, 0)`.
+fill_nodes(n: int, v: NodeId) -> [NodeId] = loop i {
+  initial .out: [NodeId] = [];
+  while i < n;
+  // Append one NodeId handle per iteration.
+  out' = out.push(v);
+}.out;
+
+/// Constructs the identity sequence `[0, 1, ..., n - 1]` in `$O(n)$` time.
+///
+/// ## Params
+/// - [n]: Number of sequential indices to generate.
+///
+/// ## Returns
+/// Array `[0, 1, ..., n - 1]` (empty when `n <= 0`).
+iota_ints(n: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  // Record each index i in strictly ascending order.
+  out' = out.push(i);
+}.out;
+
+/// Reverses an integer array in `$O(n)$` time.
+///
+/// ## Params
+/// - [xs]: Source integer array.
+///
+/// ## Returns
+/// A new array containing the elements of [xs] in reverse order.
+reverse_ints(xs: [int]) -> [int] = loop {
+  initial i = xs.len - 1;
+  initial .out: [int] = [];
+  while i >= 0;
+  // Walk from the back index down to zero.
+  out' = out.push(xs[i] else _ -> 0);
+  i' = i - 1;
+}.out;
+
+/// Reverses a [NodeId] array in `$O(n)$` time.
+///
+/// ## Params
+/// - [xs]: Source [NodeId] array.
+///
+/// ## Returns
+/// A new array containing the vertex handles of [xs] in reverse order.
+reverse_nodes(xs: [NodeId]) -> [NodeId] = loop {
+  initial i = xs.len - 1;
+  initial .out: [NodeId] = [];
+  while i >= 0;
+  // Copy elements from tail to head deterministically.
+  out' = out.push(xs[i] else _ -> NodeId(raw: 0));
+  i' = i - 1;
+}.out;
+
+/// Checks exact element-wise equality of two integer arrays in `$O(n)$` time.
+///
+/// ## Params
+/// - [a]: First integer array.
+/// - [b]: Second integer array.
+///
+/// ## Returns
+/// `true` iff [a] and [b] have equal lengths and equal elements at every index.
+ints_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  // Scan paired slots until a mismatch or end of slice.
+  loop i {
+    initial .eq = true;
+    while i < a.len && eq;
+    va = a[i] else _ -> 0;
+    vb = b[i] else _ -> 0;
+    if va != vb {
+      eq' = false;
+    };
+  }.eq
+};
+
+/// Checks exact element-wise equality of two [NodeId] arrays in `$O(n)$` time.
+///
+/// ## Params
+/// - [a]: First [NodeId] array.
+/// - [b]: Second [NodeId] array.
+///
+/// ## Returns
+/// `true` iff [a] and [b] have equal lengths and matching handles at every index.
+nodes_eq(a: [NodeId], b: [NodeId]) -> bool = if a.len != b.len { false } else {
+  // Compare each corresponding NodeId raw value in ascending order.
+  loop i {
+    initial .eq = true;
+    while i < a.len && eq;
+    va = a[i] else _ -> NodeId(raw: 0);
+    vb = b[i] else _ -> NodeId(raw: 0);
+    if va.raw != vb.raw {
+      eq' = false;
+    };
+  }.eq
+};

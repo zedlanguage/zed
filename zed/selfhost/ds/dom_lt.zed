@@ -1,0 +1,335 @@
+//! Balanced Lengauer-Tarjan Appendix B link-eval forest and semi-dominator solver backing `ds.dom`.
+//!
+//! Mirrors `LtForest`, `lt_should_flatten`, `lt_should_swap_child`, and `solve_lengauer_tarjan` in
+//! `crates/zed-ds/src/dom.rs` (T. Lengauer and R. E. Tarjan, ACM TOPLAS 1(1), 1979): worst-case
+//! `$O((V + E) \alpha(V, E))$` with explicit iterative path compression and flat intrusive buckets.
+
+import ds.graph.{DiGraph};
+
+import ds.id.{NodeId, fill_ints, iota_ints, set_int};
+
+/// Balanced Lengauer-Tarjan link-eval forest state (1-indexed `1..=k`, `0` = null).
+///
+/// Mirrors `LtForest` in `crates/zed-ds/src/dom.rs`.
+///
+/// ## Fields
+/// - [semi]: Semi-dominator DFS number for each vertex `1..=k` (`semi[0] == 0`).
+/// - [ancestor]: Parent link in the link-eval forest (`0` for forest roots).
+/// - [label]: Vertex with minimal `semi` along the compressed ancestor path.
+/// - [size]: Subtree size for balanced linking (`size[0] == 0`).
+/// - [child]: Heavy child chain pointer used for size-balanced forest links.
+struct LtForest { semi: [int], ancestor: [int], label: [int], size: [int], child: [int] }
+
+/// Creates a fresh [LtForest] initialized for `1..=k` reachable DFS vertices.
+///
+/// Mirrors `LtForest::new`.
+///
+/// ## Params
+/// - [k]: Number of reachable vertices discovered by DFS.
+///
+/// ## Returns
+/// Initialized 1-indexed [LtForest] with `size[0] == 0` and `size[1..=k] == 1`.
+lt_new(k: int) -> LtForest {
+  // Slots are indexed by 1-based DFS number; slot 0 is the null ancestor and has size 0.
+  len = k + 1;
+  // Initially `semi[v] = v`, `label[v] = v`, and every vertex is a singleton tree of size 1.
+  semi0 = iota_ints(len);
+  size0 = set_int(fill_ints(len, 1), 0, 0);
+  LtForest(
+    semi: semi0,
+    ancestor: fill_ints(len, 0),
+    label: iota_ints(len),
+    size: size0,
+    child: fill_ints(len, 0),
+  )
+}
+
+/// Checks the Appendix B child-chain flattening condition without 32-bit overflow.
+///
+/// Mirrors `lt_should_flatten`: `$size_s + size_{ccs} \ge 2 \cdot size_{cs}$`.
+///
+/// ## Params
+/// - [size_s]: Subtree size at node `s`.
+/// - [size_cs]: Subtree size at `child[s]`.
+/// - [size_ccs]: Subtree size at `child[child[s]]`.
+///
+/// ## Returns
+/// `true` iff `child[s]` should be folded into `s`.
+lt_should_flatten(size_s: int, size_cs: int, size_ccs: int) -> bool = size_s + size_ccs >= 2 * size_cs;
+
+/// Checks the Appendix B child-swap balance condition without 32-bit overflow.
+///
+/// Mirrors `lt_should_swap_child`: `$size_v < 2 \cdot size_w$`.
+///
+/// ## Params
+/// - [size_v]: Updated subtree size at parent `v` (after adding `size_w`).
+/// - [size_w]: Subtree size of linked child `w`.
+///
+/// ## Returns
+/// `true` iff `s` and `child[v]` should be swapped before linking.
+lt_should_swap_child(size_v: int, size_w: int) -> bool = size_v < 2 * size_w;
+
+/// Iteratively compresses the ancestor path of [v] while updating min-`semi` labels.
+///
+/// Mirrors `LtForest::compress` using an explicit path stack (zero recursion).
+///
+/// ## Params
+/// - [lt]: Owned link-eval forest.
+/// - [v]: 1-based DFS vertex number to compress.
+///
+/// ## Returns
+/// Updated [LtForest] with compressed `ancestor` and propagated `label` pointers.
+lt_compress(lt: LtForest, v: int) -> LtForest {
+  // Phase 1: walk upward collecting every node whose grandparent is non-null.
+  path = loop {
+    // `cur` climbs the ancestor chain; `stk` records the nodes to compress, deepest first.
+    initial cur = v;
+    initial .stk: [int] = [];
+    // Stop at a child of a forest root: it already points at the root and needs no shortcut.
+    while (lt.ancestor[lt.ancestor[cur] else _ -> 0] else _ -> 0) != 0;
+    stk' = stk.push(cur);
+    cur' = lt.ancestor[cur] else _ -> 0;
+  }.stk;
+  // Phase 2: unwind top-down propagating minimum-semi labels and shortcutting ancestors.
+  res = loop {
+    initial p = path;
+    initial .anc = lt.ancestor;
+    initial .lbl = lt.label;
+    initial done = false;
+    while !done;
+    match p.pop() {
+      #empty -> {
+        done' = true;
+      },
+      (rest, x) -> {
+        // `a` was handled earlier in this unwind, so `label[a]` already holds the best label above it.
+        p' = rest;
+        a = anc[x] else _ -> 0;
+        a_lbl = lbl[a] else _ -> 0;
+        x_lbl = lbl[x] else _ -> 0;
+        // Keep whichever label has the smaller semidominator number.
+        if (lt.semi[a_lbl] else _ -> 0) < (lt.semi[x_lbl] else _ -> 0) {
+          lbl' = set_int(lbl, x, a_lbl);
+        };
+        // Shortcut `x` to its grandparent.
+        anc' = set_int(anc, x, anc[a] else _ -> 0);
+      },
+    };
+  };
+  lt with { ancestor = res.anc, label = res.lbl }
+}
+
+/// Evaluates the minimum-`semi` vertex on the forest path from [v] to its root.
+///
+/// Mirrors `LtForest::eval`.
+///
+/// ## Params
+/// - [lt]: Owned link-eval forest.
+/// - [v]: 1-based DFS vertex number to evaluate.
+///
+/// ## Returns
+/// Pair `(updated_forest, best_vertex_dfn)`.
+lt_eval(lt: LtForest, v: int) -> (LtForest, int) = if (lt.ancestor[v] else _ -> 0) == 0 {
+  // A tree root evaluates to its own label.
+  (lt, lt.label[v] else _ -> 0)
+} else {
+  // Compress the path above `v`, then compare `v`'s label with the label of its new ancestor.
+  lt1 = lt_compress(lt, v);
+  anc = lt1.ancestor[v] else _ -> 0;
+  anc_lbl = lt1.label[anc] else _ -> 0;
+  v_lbl = lt1.label[v] else _ -> 0;
+  // Ties keep the vertex's own label, as in the Rust comparison.
+  best = if (lt1.semi[anc_lbl] else _ -> 0) >= (lt1.semi[v_lbl] else _ -> 0) then v_lbl else anc_lbl;
+  (lt1, best)
+};
+
+/// Links child tree [w] under parent [v] using Appendix B size-balanced forest rules.
+///
+/// Mirrors `LtForest::link`.
+///
+/// ## Params
+/// - [lt]: Owned link-eval forest.
+/// - [v]: 1-based DFS number of parent vertex.
+/// - [w]: 1-based DFS number of child vertex.
+///
+/// ## Returns
+/// Updated balanced [LtForest].
+lt_link(lt: LtForest, v: int, w: int) -> LtForest {
+  // `w_semi` is the semidominator of the best label in `w`'s tree; it bounds the rebalancing below.
+  w_lbl = lt.label[w] else _ -> 0;
+  w_semi = lt.semi[w_lbl] else _ -> 0;
+  // Rebalance child chain starting at s = w while w_semi < semi[label[child[s]]].
+  p1 = loop {
+    initial .s = w;
+    initial .anc = lt.ancestor;
+    initial .sz = lt.size;
+    initial .ch = lt.child;
+    initial done = false;
+    while !done;
+    // `s` walks the child chain; `anc`, `sz` and `ch` are the ancestor, size and child arrays being updated.
+    cs = ch[s] else _ -> 0;
+    cs_lbl = lt.label[cs] else _ -> 0;
+    if w_semi < (lt.semi[cs_lbl] else _ -> 0) {
+      ccs = ch[cs] else _ -> 0;
+      // Size heuristic: either splice `cs` out of the chain under `s`, or make `cs` the new chain root.
+      if lt_should_flatten(sz[s] else _ -> 0, sz[cs] else _ -> 0, sz[ccs] else _ -> 0) {
+        anc' = set_int(anc, cs, s);
+        ch' = set_int(ch, s, ccs);
+      } else {
+        sz' = set_int(sz, cs, sz[s] else _ -> 0);
+        anc' = set_int(anc, s, cs);
+        s' = cs;
+      };
+    } else {
+      done' = true;
+    };
+  };
+  // The final chain root takes `w`'s best label; `v`'s tree absorbs `w`'s size.
+  lbl1 = set_int(lt.label, p1.s, w_lbl);
+  sv_new = (p1.sz[v] else _ -> 0) + (p1.sz[w] else _ -> 0);
+  sz1 = set_int(p1.sz, v, sv_new);
+  // Swap child chains when `w`'s tree holds more than half the combined size, as in the Rust code.
+  swap = lt_should_swap_child(sv_new, sz1[w] else _ -> 0);
+  s_start = if swap then (p1.ch[v] else _ -> 0) else p1.s;
+  ch1 = if swap then set_int(p1.ch, v, p1.s) else p1.ch;
+  // Attach every remaining node on the s_start child chain under ancestor v.
+  anc_fin = loop {
+    initial cur = s_start;
+    initial .a = p1.anc;
+    while cur != 0;
+    a' = set_int(a, cur, v);
+    cur' = ch1[cur] else _ -> 0;
+  }.a;
+  lt with { ancestor = anc_fin, label = lbl1, size = sz1, child = ch1 }
+}
+
+/// Evaluates every predecessor of vertex `vertex[w]` to tighten `semi[w]`.
+///
+/// ## Params
+/// - [lt0]: Owned link-eval forest.
+/// - [w]: Current 1-based DFS number (`2..=k`).
+/// - [vertex]: 1-indexed DFS preorder to [NodeId] table.
+/// - [dfn]: Dense `NodeId -> DFS number` map (`0` for unreachable).
+/// - [preds]: CSR transpose graph of predecessors.
+///
+/// ## Returns
+/// Updated [LtForest] with finalized `semi[w]`.
+local lt_relax_semi(lt0: LtForest, w: int, vertex: [NodeId], dfn: [int], preds: DiGraph) -> LtForest {
+  w_node = (vertex[w] else _ -> NodeId(raw: 0)).raw;
+  // The predecessors of `w` are `targets[offsets[node]..offsets[node + 1]]` in the reverse graph.
+  p_start = preds.offsets[w_node] else _ -> 0;
+  p_end = preds.offsets[w_node + 1] else _ -> p_start;
+  loop {
+    initial idx = p_start;
+    initial .lt = lt0;
+    while idx < p_end;
+    p_raw = (preds.targets[idx] else _ -> NodeId(raw: 0)).raw;
+    v = dfn[p_raw] else _ -> 0;
+    // Skip predecessors unreachable from the root (DFS number 0).
+    if v != 0 {
+      (lt1, u) = lt_eval(lt, v);
+      su = lt1.semi[u] else _ -> 0;
+      sw = lt1.semi[w] else _ -> 0;
+      // Lower `semi[w]` to the semidominator of the evaluated label when it is smaller.
+      if su < sw {
+        lt' = lt1 with { semi = set_int(lt1.semi, w, su) };
+      } else {
+        lt' = lt1;
+      };
+    };
+    idx' = idx + 1;
+  }.lt
+}
+
+/// Drains intrusive semi-dominator bucket `bucket_head[pw]` to populate implicit `dom`.
+///
+/// ## Params
+/// - [lt0]: Owned link-eval forest.
+/// - [dom0]: Partial immediate-dominator DFS-number array.
+/// - [head_v]: First queued DFS number in `bucket_head[pw]`.
+/// - [bucket_next]: Intrusive next-pointer array for semi-dominator buckets.
+/// - [pw]: DFS parent of the just-linked vertex.
+///
+/// ## Returns
+/// Pair `(updated_forest, updated_dom)`.
+local lt_drain_bucket(lt0: LtForest, dom0: [int], head_v: int, bucket_next: [int], pw: int) -> (
+  LtForest,
+  [int],
+) {
+  res = loop {
+    initial cur = head_v;
+    initial .lt = lt0;
+    initial .dom = dom0;
+    while cur != 0;
+    // Read the successor first; the bucket is a singly linked list threaded through `bucket_next`.
+    nxt = bucket_next[cur] else _ -> 0;
+    // `u` is the vertex with minimum semi on the forest path from `cur` to its root.
+    (lt1, u) = lt_eval(lt, cur);
+    lt' = lt1;
+    su = lt1.semi[u] else _ -> 0;
+    sc = lt1.semi[cur] else _ -> 0;
+    // Equal semis give idom(cur) = pw now; otherwise the forward pass resolves it from dom[u].
+    dom' = set_int(dom, cur, if su < sc then u else pw);
+    cur' = nxt;
+  };
+  (res.lt, res.dom)
+}
+
+/// Solves semi-dominators and immediate dominators in DFS-number coordinates `1..=k`.
+///
+/// Mirrors `solve_lengauer_tarjan` in `crates/zed-ds/src/dom.rs`.
+///
+/// ## Params
+/// - [k]: Count of reachable vertices (`vertex.len - 1`).
+/// - [dfn]: Dense `NodeId -> 1-based DFS number` array.
+/// - [vertex]: 1-indexed `DFS number -> NodeId` array.
+/// - [parent]: 1-indexed DFS tree parent numbers (`parent[1] == 0`).
+/// - [preds]: CSR transpose predecessor graph.
+///
+/// ## Returns
+/// 1-indexed array `dom` of length `k + 1` where `dom[1] == 0` and `dom[w]` is the DFS number of
+/// `idom(vertex[w])`.
+solve_lengauer_tarjan(k: int, dfn: [int], vertex: [NodeId], parent: [int], preds: DiGraph) -> [int] {
+  // Reverse DFS pass (w = k down to 2): compute semi[w], link(parent[w], w), drain bucket.
+  pass1 = loop {
+    initial w = k;
+    initial .lt = lt_new(k);
+    initial .dom = fill_ints(k + 1, 0);
+    initial bhead = fill_ints(k + 1, 0);
+    initial bnext = fill_ints(k + 1, 0);
+    while w >= 2;
+    // Semidominator theorem: semi[w] is the minimum of semi[eval(v)] over the predecessors `v` of `w`.
+    lt1 = lt_relax_semi(lt, w, vertex, dfn, preds);
+    s = lt1.semi[w] else _ -> 0;
+    // Push `w` onto the bucket of its semi-dominator.
+    bn1 = set_int(bnext, w, bhead[s] else _ -> 0);
+    bh1 = set_int(bhead, s, w);
+    pw = parent[w] else _ -> 0;
+    // Link `w` under its tree parent, then empty parent's bucket.
+    lt2 = lt_link(lt1, pw, w);
+    head_v = bh1[pw] else _ -> 0;
+    bh2 = set_int(bh1, pw, 0);
+    // Every vertex in that bucket has semidominator `pw`; the dominator corollary applies to each one.
+    (lt3, dom1) = lt_drain_bucket(lt2, dom, head_v, bn1, pw);
+    lt' = lt3;
+    dom' = dom1;
+    bhead' = bh2;
+    bnext' = bn1;
+    w' = w - 1;
+  };
+  // Forward DFS pass (w = 2..=k): resolve deferred immediate dominators explicitly.
+  dom_fin = loop {
+    initial w = 2;
+    initial .dom = pass1.dom;
+    while w <= k;
+    // A deferred vertex stores `u`; its idom equals idom(u), already final since u precedes w.
+    dw = dom[w] else _ -> 0;
+    sw = pass1.lt.semi[w] else _ -> 0;
+    if dw != sw {
+      dom' = set_int(dom, w, dom[dw] else _ -> 0);
+    };
+    w' = w + 1;
+  }.dom;
+  // The DFS root has no immediate dominator.
+  set_int(dom_fin, 1, 0)
+}

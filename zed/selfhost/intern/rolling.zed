@@ -1,0 +1,326 @@
+//! `$O(L)$` Mersenne-prime rolling prefix hashes and single-slip OSA edit checks.
+//!
+//! Mirrors `crates/zed-intern/src/rolling.rs` bit-for-bit:
+//! - Exact polynomial arithmetic modulo `$M = 2^{61} - 1$` with base `$B = \text{0x0003\_a7f5\_9c2b\_4d13}$`
+//!   over Unicode scalars (`c + 1`).
+//! - `$O(1)$` single-scalar deletion (`prefix_hash_delete_at`) and adjacent transposition
+//!   (`prefix_hash_swap_adjacent`) hashes.
+//! - `$O(L)$` single-pass [osa_distance_le_one] and [matches_folded].
+
+import intern.unicode_case.{fold_scalars, utf8_decode_scalars};
+
+/// Mersenne prime modulus `$2^{61} - 1 = 2305843009213693951$`.
+///
+/// ## Returns
+/// The constant `2305843009213693951`.
+rolling_mod() -> int = 2305843009213693951;
+
+/// Fixed polynomial hash base `0x0003_a7f5_9c2b_4d13` (`1029098259041555`).
+///
+/// ## Returns
+/// The exact base constant matching `crates/zed-intern/src/rolling.rs`.
+rolling_base() -> int = 1029098259041555;
+
+/// Computes `$(a + b) \bmod (2^{61} - 1)$` for reduced inputs `$0 \le a, b < M$`.
+///
+/// ## Params
+/// - [a]: First reduced residue.
+/// - [b]: Second reduced residue.
+///
+/// ## Returns
+/// Modular sum in `$[0, M - 1]$`.
+rolling_add_mod(a: int, b: int) -> int {
+  m = rolling_mod();
+  s = a + b;
+  // Both inputs are below the modulus, so one subtraction reduces the sum.
+  if s >= m then s - m else s
+}
+
+/// Computes `$(a - b) \bmod (2^{61} - 1)$` for reduced inputs `$0 \le a, b < M$`.
+///
+/// ## Params
+/// - [a]: Minuend residue.
+/// - [b]: Subtrahend residue.
+///
+/// ## Returns
+/// Modular difference in `$[0, M - 1]$`.
+rolling_sub_mod(a: int, b: int) -> int = if a >= b then a - b else a + rolling_mod() - b;
+
+/// Computes `$(a \cdot b) \bmod (2^{61} - 1)$` exactly using arbitrary-precision `int`.
+///
+/// Matches `mul_mod` (`u128` product folded modulo `$2^{61} - 1$`) bit-for-bit.
+///
+/// ## Params
+/// - [a]: First reduced residue.
+/// - [b]: Second reduced residue.
+///
+/// ## Returns
+/// Exact modular product in `$[0, M - 1]$`.
+rolling_mul_mod(a: int, b: int) -> int = a * b mod 2305843009213693951;
+
+/// Encodes a Unicode scalar codepoint [cp] as a non-zero polynomial digit `cp + 1`.
+///
+/// Mirrors `char_val` in `crates/zed-intern/src/rolling.rs`.
+///
+/// ## Params
+/// - [cp]: Unicode scalar codepoint (`>= 0`).
+///
+/// ## Returns
+/// Biased scalar value `cp + 1`.
+local char_val(cp: int) -> int = cp + 1;
+
+/// Precomputed rolling prefix hashes over a string's Unicode scalars.
+///
+/// Mirrors `PrefixHash` in `crates/zed-intern/src/rolling.rs`.
+///
+/// ## Fields
+/// - [len]: Number of Unicode scalars `$L$`.
+/// - [pref]: Prefix hash array of length `L + 1` (`pref[0] == 0`, `pref[L] == full_hash`).
+/// - [vals]: Biased scalar values `vals[i] == cp[i] + 1` of length `L`.
+/// - [pows]: Precomputed base powers `pows[k] == B^k mod M` of length `L + 1`.
+struct PrefixHash { len: int, pref: [int], vals: [int], pows: [int] }
+
+/// Builds a [PrefixHash] in a single `$O(L)$` pass over [text]'s Unicode scalars.
+///
+/// Mirrors `PrefixHash::new`.
+///
+/// ## Params
+/// - [text]: UTF-8 string to hash.
+///
+/// ## Returns
+/// Populated [PrefixHash] supporting `$O(1)$` deletion and swap hash queries.
+prefix_hash_new(text: Utf8String) -> PrefixHash {
+  scalars = utf8_decode_scalars(text);
+  base = rolling_base();
+  st = loop i {
+    initial .pref: [int] = [0];
+    initial .vals: [int] = [];
+    initial .pows: [int] = [1];
+    initial prev_h = 0;
+    initial prev_p = 1;
+    while i < scalars.len;
+    // Scalar values are shifted by one so that no character hashes to 0.
+    v = char_val(scalars[i] else _ -> 0);
+    // Polynomial hash: h(s ++ c) = h(s) * base + val(c) mod (2^61 - 1).
+    nh = rolling_add_mod(rolling_mul_mod(prev_h, base), v);
+    np = rolling_mul_mod(prev_p, base);
+    pref' = pref.push(nh);
+    vals' = vals.push(v);
+    pows' = pows.push(np);
+    prev_h' = nh;
+    prev_p' = np;
+  };
+  // `pref[i]` hashes the first i scalars and `pows[i]` is base^i.
+  PrefixHash(len: scalars.len, pref: st.pref, vals: st.vals, pows: st.pows)
+}
+
+/// Returns the Unicode scalar length `$L$` of [ph].
+///
+/// Mirrors `PrefixHash::char_len`.
+///
+/// ## Params
+/// - [ph]: Precomputed prefix hash.
+///
+/// ## Returns
+/// Scalar count `ph.len`.
+prefix_hash_char_len(ph: PrefixHash) -> int = ph.len;
+
+/// Returns the biased scalar value `cp[index] + 1` at [index].
+///
+/// Mirrors `PrefixHash::char_val_at`.
+///
+/// ## Params
+/// - [ph]: Precomputed prefix hash.
+/// - [index]: Zero-based scalar index (`0 <= index < ph.len`).
+///
+/// ## Returns
+/// Biased scalar value stored at `ph.vals[index]`.
+prefix_hash_char_val_at(ph: PrefixHash, index: int) -> int = ph.vals[index] else _ -> 0;
+
+/// Returns the full-string Mersenne polynomial hash of [ph] in `$O(1)$`.
+///
+/// Mirrors `PrefixHash::full_hash`.
+///
+/// ## Params
+/// - [ph]: Precomputed prefix hash.
+///
+/// ## Returns
+/// Hash value `ph.pref[ph.len]`.
+prefix_hash_full_hash(ph: PrefixHash) -> int = ph.pref[ph.len] else _ -> 0;
+
+/// Computes the exact hash of [ph] with scalar [index] removed in `$O(1)$` time.
+///
+/// Mirrors `PrefixHash::delete_at` (`0 <= index < ph.len`).
+///
+/// ## Params
+/// - [ph]: Precomputed prefix hash.
+/// - [index]: Zero-based scalar position to delete.
+///
+/// ## Returns
+/// Exact Mersenne hash of the string with `index` deleted.
+prefix_hash_delete_at(ph: PrefixHash, index: int) -> int {
+  // Without scalar `index`: the left part times base^(right length), plus the right part.
+  rlen = ph.len - 1 - index;
+  p_right = ph.pows[rlen] else _ -> 1;
+  full = ph.pref[ph.len] else _ -> 0;
+  p_after = ph.pref[index + 1] else _ -> 0;
+  p_before = ph.pref[index] else _ -> 0;
+  // Right part: the full hash minus the prefix through `index`, scaled to the right part's length.
+  right = rolling_sub_mod(full, rolling_mul_mod(p_after, p_right));
+  rolling_add_mod(rolling_mul_mod(p_before, p_right), right)
+}
+
+/// Computes the exact hash of [ph] with adjacent scalars `(index, index + 1)` swapped in `$O(1)$`.
+///
+/// Mirrors `PrefixHash::swap_adjacent` (`0 <= index < ph.len - 1`).
+///
+/// ## Params
+/// - [ph]: Precomputed prefix hash.
+/// - [index]: Starting scalar position of the adjacent pair to swap.
+///
+/// ## Returns
+/// Exact Mersenne hash of the string with positions `index` and `index + 1` transposed.
+prefix_hash_swap_adjacent(ph: PrefixHash, index: int) -> int {
+  v0 = ph.vals[index] else _ -> 0;
+  v1 = ph.vals[index + 1] else _ -> 0;
+  full = prefix_hash_full_hash(ph);
+  // Swapping equal scalars leaves the text unchanged.
+  if v0 == v1 { full } else {
+    // Weights of the two positions: base^(len-1-index) for the higher and base^(len-2-index) for the lower.
+    p_hi = ph.pows[ph.len - 1 - index] else _ -> 1;
+    p_lo = ph.pows[ph.len - 2 - index] else _ -> 1;
+    // The swap moves v1 to the higher weight and v0 to the lower: the hash changes by (v1-v0)(p_hi-p_lo).
+    delta_v = rolling_sub_mod(v1, v0);
+    delta_p = rolling_sub_mod(p_hi, p_lo);
+    rolling_add_mod(full, rolling_mul_mod(delta_v, delta_p))
+  }
+}
+
+/// Computes `(folded_char_len, hash)` after dropping `'_'` and Unicode lowercasing.
+///
+/// Mirrors `hash_folded` in `crates/zed-intern/src/rolling.rs`.
+///
+/// ## Params
+/// - [text]: Input UTF-8 string.
+///
+/// ## Returns
+/// Pair `(folded_scalar_count, folded_hash)`.
+hash_folded(text: Utf8String) -> (int, int) {
+  // Same polynomial hash as `prefix_hash_new`, over the case- and underscore-folded scalars.
+  folded = fold_scalars(text);
+  base = rolling_base();
+  h = loop i {
+    initial .acc = 0;
+    while i < folded.len;
+    v = char_val(folded[i] else _ -> 0);
+    acc' = rolling_add_mod(rolling_mul_mod(acc, base), v);
+  }.acc;
+  (folded.len, h)
+}
+
+/// Checks if slices `a[sa..]` and `b[sb..]` are scalar-by-scalar identical.
+///
+/// ## Params
+/// - [a]: First decoded scalar array.
+/// - [sa]: Starting index in [a].
+/// - [b]: Second decoded scalar array.
+/// - [sb]: Starting index in [b].
+///
+/// ## Returns
+/// `true` iff both tails have equal remaining length and identical codepoints.
+local tails_eq(a: [int], sa: int, b: [int], sb: int) -> bool {
+  la = a.len - sa;
+  lb = b.len - sb;
+  // Tails of different length cannot be equal.
+  if la != lb { false } else {
+    loop k {
+      initial .eq = true;
+      while k < la && eq;
+      if (a[sa + k] else _ -> -1) != (b[sb + k] else _ -> -2) {
+        eq' = false;
+      };
+    }.eq
+  }
+}
+
+/// Returns `0` if `a == b`, `1` if `a` and `b` differ by a single insertion, deletion, substitution, or
+/// adjacent transposition of Unicode scalars, or [#none] if their Optimal String Alignment (OSA) edit
+/// distance exceeds `1`.
+///
+/// Mirrors `zed_intern::osa_distance_le_one`.
+///
+/// ## Params
+/// - [a]: First UTF-8 string.
+/// - [b]: Second UTF-8 string.
+///
+/// ## Returns
+/// `0`, `1`, or [#none].
+osa_distance_le_one(a: Utf8String, b: Utf8String) -> int | #none = if a == b { 0 } else {
+  // Equal strings returned 0 above without decoding.
+  sa = utf8_decode_scalars(a);
+  sb = utf8_decode_scalars(b);
+  la = sa.len;
+  lb = sb.len;
+  diff = if la >= lb then la - lb else lb - la;
+  // A length difference above 1 needs at least two edits.
+  if diff > 1 { #none } else {
+    // Advance past the longest common scalar prefix.
+    min_l = if la < lb then la else lb;
+    p = loop i {
+      initial .pos = 0;
+      initial same = true;
+      while i < min_l && same;
+      if (sa[i] else _ -> -1) == (sb[i] else _ -> -2) {
+        pos' = i + 1;
+      } else {
+        same' = false;
+      };
+    }.pos;
+    // Both exhausted means equal; one exhausted means a single trailing insertion.
+    if p == la && p == lb { 0 } else if p == la || p == lb {
+      // Length differs by 1 and shorter string is a prefix of the longer string.
+      1
+    } else {
+      ca = sa[p] else _ -> -1;
+      cb = sb[p] else _ -> -2;
+      // Substitution: tails after p + 1 match.
+      sub_ok = tails_eq(sa, p + 1, sb, p + 1);
+      // Delete from a (sa[p+1] == cb and rest matches sb[p+1..]).
+      del_a = p + 1 < la && (sa[p + 1] else _ -> -1) == cb && tails_eq(sa, p + 2, sb, p + 1);
+      // Delete from b (sb[p+1] == ca and rest matches sa[p+1..]).
+      del_b = p + 1 < lb && (sb[p + 1] else _ -> -1) == ca && tails_eq(sa, p + 1, sb, p + 2);
+      // Adjacent transposition: (sa[p], sa[p+1]) == (sb[p+1], sb[p]) and tails after p+2 match.
+      swap_ok = p + 1 < la
+        && p + 1 < lb
+        && (sa[p + 1] else _ -> -1) == cb
+        && (sb[p + 1] else _ -> -1) == ca
+        && tails_eq(sa, p + 2, sb, p + 2);
+      if sub_ok || del_a || del_b || swap_ok then 1 else #none
+    }
+  }
+};
+
+/// Returns `true` when [a] and [b] match after dropping `'_'` and Unicode lowercasing.
+///
+/// Mirrors `zed_intern::matches_folded`.
+///
+/// ## Params
+/// - [a]: First UTF-8 string.
+/// - [b]: Second UTF-8 string.
+///
+/// ## Returns
+/// `true` iff `fold_scalars(a)` equals `fold_scalars(b)`.
+matches_folded(a: Utf8String, b: Utf8String) -> bool {
+  fa = fold_scalars(a);
+  fb = fold_scalars(b);
+  // Folded strings of different length cannot match.
+  if fa.len != fb.len { false } else {
+    loop i {
+      initial .eq = true;
+      while i < fa.len && eq;
+      if (fa[i] else _ -> -1) != (fb[i] else _ -> -2) {
+        eq' = false;
+      };
+    }.eq
+  }
+}

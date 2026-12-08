@@ -1,0 +1,71 @@
+//! Typed capacity and bounds errors for `zed/selfhost/ds`.
+//!
+//! Mirrors `DsError` in `crates/zed-ds/src/lib.rs`, preserving exact variants and human-readable `Display`
+//! messages without circular dependencies.
+
+import ds.id.{NodeId, int_to_str};
+
+/// Typed errors returned by `zed-ds` capacity and vertex bounds checks.
+///
+/// Mirrors `zed_ds::DsError`.
+///
+/// ## Variants
+/// - [#capacityOverflow]: An arena, graph, or union-find table reached the `$2^{32} - 1$` handle capacity
+///   limit; payload is the structure name.
+/// - [#nodeOutOfBounds]: A vertex [NodeId] is outside the valid range `$[0, \text{node\_count})$`; payload is
+///   `(node, node_count)`.
+type DsError = #capacityOverflow(Utf8String) | #nodeOutOfBounds(NodeId, int);
+
+/// Constructs a [#capacityOverflow] error for structure [what].
+///
+/// ## Params
+/// - [what]: Human-readable structure name (e.g. `"arena"`, `"digraph"`, `"union_find"`).
+///
+/// ## Returns
+/// `#capacityOverflow(what)`.
+ds_error_capacity_overflow(what: Utf8String) -> DsError = #capacityOverflow(what);
+
+/// Constructs a [#nodeOutOfBounds] error for vertex [node] and [node_count].
+///
+/// ## Params
+/// - [node]: Invalid vertex handle that exceeded graph bounds.
+/// - [node_count]: Number of vertices `$V$` in the target graph.
+///
+/// ## Returns
+/// `#nodeOutOfBounds(node, node_count)`.
+ds_error_node_out_of_bounds(node: NodeId, node_count: int) -> DsError = #nodeOutOfBounds(node, node_count);
+
+/// Formats [err] with the exact message produced by Rust `Display for DsError`.
+///
+/// ## Params
+/// - [err]: Error value to format.
+///
+/// ## Returns
+/// Canonical diagnostic string describing the overflow or out-of-bounds vertex.
+ds_error_display(err: DsError) -> Utf8String = match err {
+  // The message text must match the Rust `Display` output byte for byte.
+  #capacityOverflow(what) -> what ++ " exceeded maximum u32 handle capacity",
+  // Report the offending node index and the graph size it was checked against.
+  #nodeOutOfBounds(node, node_count) -> "node "
+    ++ int_to_str(node.raw)
+    ++ " is out of bounds for graph with "
+    ++ int_to_str(node_count)
+    ++ " nodes",
+};
+
+/// Checks exact structural equality of two [DsError] values.
+///
+/// ## Params
+/// - [a]: First error value.
+/// - [b]: Second error value.
+///
+/// ## Returns
+/// `true` iff both values share the same variant and equal payload fields.
+ds_error_eq(a: DsError, b: DsError) -> bool = match a {
+  // Variants are equal only when the tags match and every payload field matches.
+  #capacityOverflow(wa) -> match b { #capacityOverflow(wb) -> wa == wb, _ -> false },
+  #nodeOutOfBounds(na, ca) -> match b {
+    #nodeOutOfBounds(nb, cb) -> na.raw == nb.raw && ca == cb,
+    _ -> false,
+  },
+};

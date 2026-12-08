@@ -1,0 +1,265 @@
+//! Ramalingam almost-linear loop-nesting forest builder backing `ds.wto`.
+//!
+//! Mirrors `LoopNestState` and `process_header` in `crates/zed-ds/src/wto.rs` (G. Ramalingam, ACM TOPLAS
+//! 21(2), 1999): activates cross-edges at their DFS LCA, expands backward reachability via DFS tree parents
+//! and active cross-edges, and contracts inner loop bodies with [UnionFind].
+
+import ds.id.{fill_bools, fill_ints, iota_ints, set_bool, set_int};
+
+import ds.union_find.{UnionFind, uf_find, uf_union, uf_with_len};
+
+import ds.wto_dfs.{DfsForest};
+
+/// Ramalingam loop-nesting forest state over 1-indexed DFS numbers `1..=k`.
+///
+/// Mirrors `LoopNestState` in `crates/zed-ds/src/wto.rs`.
+///
+/// ## Fields
+/// - [uf]: Union-find contracting already-discovered inner loops into their headers.
+/// - [header_of]: Loop header DFS number for each `uf` root.
+/// - [loop_parent]: Enclosing loop header DFS number (`0` for top-level vertices).
+/// - [is_header]: `true` iff DFS number `u` heads a strongly connected component.
+/// - [in_body]: Timestamp array marking vertices already enqueued for current header `h`.
+/// - [active_head]: Intrusive heads of activated cross-edges indexed by contracted target header.
+/// - [active_src]: Source DFS numbers for activated cross-edges.
+/// - [active_next]: Next intrusive pointer for activated cross-edges.
+struct LoopNestState {
+  uf: UnionFind,
+  header_of: [int],
+  loop_parent: [int],
+  is_header: [bool],
+  in_body: [int],
+  active_head: [int],
+  active_src: [int],
+  active_next: [int],
+}
+
+/// Initializes a [LoopNestState] for `k` discovered vertices (`1..=k`).
+///
+/// Mirrors `LoopNestState::new`.
+///
+/// ## Params
+/// - [k]: Number of discovered vertices (`dfs.vertex.len - 1`).
+///
+/// ## Returns
+/// Initialized [LoopNestState].
+loop_nest_new(k: int) -> LoopNestState {
+  // Slots are indexed by 1-based DFS number, so slot 0 is a sentinel. Each vertex starts as its own collapsed
+  // loop with itself as header; list index 0 ends the intrusive active cross-edge lists.
+  len = k + 1;
+  LoopNestState(
+    uf: uf_with_len(len),
+    header_of: iota_ints(len),
+    loop_parent: fill_ints(len, 0),
+    is_header: fill_bools(len, false),
+    in_body: fill_ints(len, 0),
+    active_head: fill_ints(len, 0),
+    active_src: [0],
+    active_next: [0],
+  )
+}
+
+/// Enqueues contracted representative of [cand] into the current loop body worklist.
+///
+/// Mirrors `LoopNestState::enqueue_member`.
+///
+/// ## Params
+/// - [uf]: Current union-find state.
+/// - [header_of]: Representative header table.
+/// - [in_body]: Membership marker array.
+/// - [body]: Current BFS queue of loop body representatives.
+/// - [cand]: Candidate source DFS number.
+/// - [h]: Current header DFS number being processed.
+///
+/// ## Returns
+/// Triple `(next_uf, next_in_body, next_body)`.
+local nest_enqueue(uf: UnionFind, header_of: [int], in_body: [int], body: [int], cand: int, h: int) -> (
+  UnionFind,
+  [int],
+  [int],
+) {
+  // Map the candidate to the header of the outermost loop already collapsed around it.
+  (uf1, r) = uf_find(uf, cand);
+  rep = header_of[r] else _ -> 0;
+  // Enqueue that header once per processed `h`: `in_body[rep] == h` marks it as already queued.
+  if rep != h && (in_body[rep] else _ -> 0) != h { (uf1, set_int(in_body, rep, h), body.push(rep)) } else {
+    (uf1, in_body, body)
+  }
+}
+
+/// Expands backward reachability from seeded [body0] inside [h]'s subtree.
+///
+/// ## Params
+/// - [uf0]: Union-find state after cross-edge activation and back-edge seeding.
+/// - [header_of]: Contracted header lookup table.
+/// - [in_body0]: Membership marker array.
+/// - [body0]: Initial loop-body worklist seeded from back-edges.
+/// - [ah]: Intrusive active cross-edge list heads.
+/// - [asrc]: Intrusive active cross-edge source DFS numbers.
+/// - [anxt]: Intrusive active cross-edge next pointers.
+/// - [dfs]: Completed DFS forest.
+/// - [h]: Candidate loop header DFS number.
+///
+/// ## Returns
+/// Triple `(uf, in_body, full_body)`.
+local nest_expand_body(
+  uf0: UnionFind,
+  header_of: [int],
+  in_body0: [int],
+  body0: [int],
+  ah: [int],
+  asrc: [int],
+  anxt: [int],
+  dfs: DfsForest,
+  h: int,
+) -> (UnionFind, [int], [int]) {
+  // Breadth-first walk over the growing `body` queue; `qi` is the next unprocessed position.
+  res = loop {
+    initial qi = 0;
+    initial .uf = uf0;
+    initial .ib = in_body0;
+    initial .body = body0;
+    while qi < body.len;
+    cur = body[qi] else _ -> 0;
+    // Enqueue the tree parent, unless `cur` is a DFS root (parent 0) or the parent is `h` itself.
+    par = dfs.parent[cur] else _ -> 0;
+    (uf_a, ib_a, body_a) = if par != 0 && par != h { nest_enqueue(uf, header_of, ib, body, par, h) } else {
+      (uf, ib, body)
+    };
+    // Then follow every active cross edge that ends at `cur`, enqueueing its source.
+    step = loop {
+      initial x_idx = ah[cur] else _ -> 0;
+      initial .u = uf_a;
+      initial .i = ib_a;
+      initial .b = body_a;
+      while x_idx != 0;
+      ps = asrc[x_idx] else _ -> 0;
+      (u1, i1, b1) = nest_enqueue(u, header_of, i, b, ps, h);
+      u' = u1;
+      i' = i1;
+      b' = b1;
+      x_idx' = anxt[x_idx] else _ -> 0;
+    };
+    uf' = step.u;
+    ib' = step.i;
+    body' = step.b;
+    qi' = qi + 1;
+  };
+  (res.uf, res.ib, res.body)
+}
+
+/// Activates cross-edges bucketed at `LCA_T(p, y) == h` on `find_header(y)`.
+///
+/// ## Params
+/// - [st]: Owned loop-nesting state.
+/// - [h]: Candidate loop header DFS number.
+/// - [dfs]: Completed [DfsForest].
+///
+/// ## Returns
+/// Updated [LoopNestState] with newly activated cross-edges appended.
+local nest_activate_cross(st: LoopNestState, h: int, dfs: DfsForest) -> LoopNestState {
+  p1 = loop {
+    // Walk the cross edges bucketed at `h`, whose tree LCA is `h`.
+    initial c_idx = dfs.cross_head[h] else _ -> 0;
+    initial .uf = st.uf;
+    initial .ah = st.active_head;
+    initial .asrc = st.active_src;
+    initial .anxt = st.active_next;
+    while c_idx != 0;
+    p_dfn = dfs.cross_src[c_idx] else _ -> 0;
+    y_dfn = dfs.cross_dst[c_idx] else _ -> 0;
+    nxt = dfs.cross_next[c_idx] else _ -> 0;
+    // Re-target each edge at the current header of its destination, so later expansion finds it there.
+    (uf1, r) = uf_find(uf, y_dfn);
+    y_top = st.header_of[r] else _ -> 0;
+    // Index of the new list node; index 0 is the end-of-list sentinel, so node ids start at 1.
+    nid = asrc.len;
+    uf' = uf1;
+    // Prepend the edge to the active list of `y_top`; the old head becomes its successor.
+    ah' = set_int(ah, y_top, nid);
+    asrc' = asrc.push(p_dfn);
+    anxt' = anxt.push(ah[y_top] else _ -> 0);
+    c_idx' = nxt;
+  };
+  st with { uf = p1.uf, active_head = p1.ah, active_src = p1.asrc, active_next = p1.anxt }
+}
+
+/// Processes candidate loop header [h] in reverse DFS preorder (`h = k..=1`).
+///
+/// Mirrors `LoopNestState::process_header`:
+/// 1. Activates cross-edges bucketed at `LCA_T(p, y) == h`.
+/// 2. Seeds `body` from back-edges `p -> h` (marking self-loops as headers).
+/// 3. Expands backward reachability via DFS tree parents + active cross-edges.
+/// 4. Contracts discovered loop body into `h` and sets `loop_parent[member] = h`.
+///
+/// ## Params
+/// - [st0]: Owned loop-nesting state.
+/// - [h]: 1-based DFS number of candidate header.
+/// - [dfs]: Completed [DfsForest].
+///
+/// ## Returns
+/// Updated [LoopNestState].
+loop_nest_process_header(st0: LoopNestState, h: int, dfs: DfsForest) -> LoopNestState {
+  // Step 1: activate cross-edges p -> y whose LCA_T(p, y) == h on find_header(y).
+  st = nest_activate_cross(st0, h, dfs);
+  // Step 2: seed body queue from back-edges p -> h (self-loop marks h as a header).
+  p2 = loop {
+    initial b_idx = dfs.back_head[h] else _ -> 0;
+    initial .uf = st.uf;
+    initial .ih = st.is_header;
+    initial .ib = st.in_body;
+    initial .body: [int] = [];
+    while b_idx != 0;
+    // A self-loop marks `h` as a header without adding a body member.
+    p_dfn = dfs.back_src[b_idx] else _ -> 0;
+    nxt = dfs.back_next[b_idx] else _ -> 0;
+    if p_dfn == h {
+      ih' = set_bool(ih, h, true);
+    } else {
+      (uf1, ib1, body1) = nest_enqueue(uf, st.header_of, ib, body, p_dfn, h);
+      uf' = uf1;
+      ib' = ib1;
+      body' = body1;
+    };
+    b_idx' = nxt;
+  };
+  if p2.body.len == 0 {
+    // No back edge from another vertex: `h` heads no loop body (a self-loop alone only marks it a header).
+    st with { uf = p2.uf, is_header = p2.ih, in_body = p2.ib }
+  } else {
+    // Step 3: expand backward reachability inside h's subtree. Every vertex that reaches a back-edge source
+    // without passing through `h` belongs to `h`'s loop.
+    (uf3, ib3, body3) = nest_expand_body(
+      p2.uf,
+      st.header_of,
+      p2.ib,
+      p2.body,
+      st.active_head,
+      st.active_src,
+      st.active_next,
+      dfs,
+      h,
+    );
+    // Step 4: contract all discovered members into h and record loop_parent.
+    p4 = loop i {
+      initial .uf = uf3;
+      initial .hof = st.header_of;
+      initial .lp = st.loop_parent;
+      while i < body3.len;
+      // Every member joins `h`'s set; the set's representative maps to `h`, and `h` becomes its loop parent.
+      member = body3[i] else _ -> 0;
+      lp' = set_int(lp, member, h);
+      (uf1, rep) = uf_union(uf, h, member);
+      uf' = uf1;
+      hof' = set_int(hof, rep, h);
+    };
+    // A non-empty body makes `h` a loop header.
+    st with {
+      uf = p4.uf,
+      header_of = p4.hof,
+      loop_parent = p4.lp,
+      is_header = set_bool(p2.ih, h, true),
+      in_body = ib3,
+    }
+  }
+}

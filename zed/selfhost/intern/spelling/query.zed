@@ -1,0 +1,403 @@
+//! Query execution engine for `SpellingIndex`.
+//!
+//! Mirrors `crates/zed-intern/src/spelling/query.rs`:
+//! - Exact -> one-edit -> case-folded bucket probing precedence.
+//! - Duplicate-character deletion and adjacent-swap probe coalescing (`$O(L)$`).
+//! - Query-local [intern.spelling.rank.SeenSyms] verification deduplication.
+//! - Lexicographic AVL early-stop once top-`k` cannot improve at distance `1`.
+//! - `min_sym..=max_sym` range pruning and direct visible-scope scan via `intern.spelling.query_scope`.
+
+import intern.interner.{SymId, interner_resolve};
+
+import intern.rolling.{
+  PrefixHash,
+  hash_folded,
+  matches_folded,
+  osa_distance_le_one,
+  prefix_hash_char_len,
+  prefix_hash_char_val_at,
+  prefix_hash_delete_at,
+  prefix_hash_full_hash,
+  prefix_hash_new,
+  prefix_hash_swap_adjacent,
+};
+
+import intern.spelling.buckets.{
+  BucketHead,
+  OrderedBuckets,
+  SpellingKey,
+  bucket_iter_next,
+  ordered_buckets_lookup,
+  spelling_key_del,
+  spelling_key_del_at,
+  spelling_key_exact,
+  spelling_key_folded,
+};
+
+import intern.spelling.query_scope.{QueryCtx, QueryState, estimate_visible_candidates, scan_visible_direct};
+
+import intern.spelling.rank.{
+  Suggestion,
+  TopMatches,
+  seen_syms_contains,
+  seen_syms_insert,
+  seen_syms_new,
+  top_matches_cannot_improve_dist1,
+  top_matches_is_exact_saturated,
+  top_matches_new,
+  top_matches_push,
+};
+
+import intern.sym_set.{SymSet, sym_set_contains, sym_set_has_any_in_range, sym_set_len};
+
+/// Creates a fresh [QueryState] bounded to [max_results].
+///
+/// ## Params
+/// - [max_results]: Maximum suggestions to retain.
+///
+/// ## Returns
+/// Initialized [QueryState].
+local query_state_new(max_results: int) -> QueryState = QueryState(
+  seen_edit: seen_syms_new(),
+  matched: seen_syms_new(),
+  top: top_matches_new(max_results),
+);
+
+/// Returns `true` when [ctx]'s optional scope filter excludes the entire bucket range.
+///
+/// ## Params
+/// - [ctx]: Query context holding optional `visible` scope.
+/// - [head]: Bucket header carrying `min_sym..=max_sym`.
+///
+/// ## Returns
+/// `true` iff `visible` is present and disjoint from `head.min_sym..=head.max_sym`.
+local bucket_disjoint_from_scope(ctx: QueryCtx, head: BucketHead) -> bool = match ctx.visible {
+  // Without a scope filter no bucket can be ruled out.
+  #none -> false,
+  vis -> !sym_set_has_any_in_range(vis, head.min_sym, head.max_sym),
+};
+
+/// Returns `true` when [sym] is permitted by [ctx]'s optional scope filter.
+///
+/// ## Params
+/// - [ctx]: Query context.
+/// - [sym]: Candidate symbol handle.
+///
+/// ## Returns
+/// `true` when unscoped or when `sym` lies in `visible`.
+local sym_is_visible(ctx: QueryCtx, sym: SymId) -> bool = match ctx.visible {
+  // Without a scope filter every symbol is visible.
+  #none -> true,
+  vis -> sym_set_contains(vis, sym),
+};
+
+/// Evaluates one candidate [sym] from an exact bucket, returning `(next_state, stop)`.
+///
+/// ## Params
+/// - [ctx]: Query context.
+/// - [st]: Current query state.
+/// - [sym]: Candidate symbol from the AVL bucket.
+///
+/// ## Returns
+/// Pair `(next_state, should_stop)`.
+local step_exact_cand(ctx: QueryCtx, st: QueryState, sym: SymId) -> (
+  QueryState,
+  bool,
+) = match interner_resolve(ctx.interner, sym) {
+  // Unresolvable symbols are skipped.
+  #none -> (st, false),
+  // Members are sorted by text, so a candidate past the query ends the exact walk.
+  cand -> if cand > ctx.query { (st, true) } else if cand == ctx.query && sym_is_visible(ctx, sym) {
+    // Mark the symbol as seen so the edit probes skip it later.
+    (se1, _sf) = seen_syms_insert(st.seen_edit, sym);
+    (mt1, mf) = seen_syms_insert(st.matched, sym);
+    // Push only on the first match of this symbol.
+    top1 = if mf {
+      top_matches_push(st.top, ctx.interner, Suggestion(sym:, distance: 0, kind: #exact))
+    } else { st.top };
+    st1 = QueryState(seen_edit: se1, matched: mt1, top: top1);
+    (st1, top_matches_is_exact_saturated(top1))
+  } else { (st, false) },
+};
+
+/// Probes the exact-match bucket for [key], stopping once candidates exceed `ctx.query`.
+///
+/// Mirrors `SpellingIndex::probe_exact_bucket`.
+///
+/// ## Params
+/// - [buckets]: Ordered AVL buckets forest.
+/// - [key]: Exact-match [SpellingKey].
+/// - [ctx]: Query context.
+/// - [st0]: Incoming query state.
+///
+/// ## Returns
+/// Updated [QueryState].
+local probe_exact_bucket(
+  buckets: OrderedBuckets,
+  key: SpellingKey,
+  ctx: QueryCtx,
+  st0: QueryState,
+) -> QueryState = match ordered_buckets_lookup(buckets, key) {
+  #none -> st0,
+  // A bucket whose symbol range misses the scope is skipped whole.
+  (head, it0) -> if bucket_disjoint_from_scope(ctx, head) { st0 } else {
+    loop {
+      initial it = it0;
+      initial .st = st0;
+      initial done = false;
+      while !done;
+      (it1, item) = bucket_iter_next(it);
+      it' = it1;
+      match item {
+        #none -> {
+          done' = true;
+        },
+        sym -> {
+          (st1, stop) = step_exact_cand(ctx, st, sym);
+          st' = st1;
+          if stop {
+            done' = true;
+          };
+        },
+      };
+    }.st
+  },
+};
+
+/// Evaluates one candidate [sym] from a distance-1 edit bucket, returning `(next_state, stop)`.
+///
+/// ## Params
+/// - [ctx]: Query context.
+/// - [st]: Current query state.
+/// - [sym]: Candidate symbol from the AVL bucket.
+///
+/// ## Returns
+/// Pair `(next_state, should_stop)`.
+local step_edit_cand(ctx: QueryCtx, st: QueryState, sym: SymId) -> (
+  QueryState,
+  bool,
+) = match interner_resolve(ctx.interner, sym) {
+  #none -> (st, false),
+  // The sorted bucket order means no later member can beat the current top matches either.
+  cand -> if top_matches_cannot_improve_dist1(st.top, ctx.interner, cand, sym) {
+    (st, true)
+  } else if !sym_is_visible(ctx, sym) { (st, false) } else {
+    // Each symbol is distance-tested at most once across all edit buckets.
+    (se1, fresh) = seen_syms_insert(st.seen_edit, sym);
+    if !fresh { (st with { seen_edit = se1 }, false) } else {
+      // Distance 0 is the query itself and is not an edit suggestion.
+      is_one = match osa_distance_le_one(ctx.query, cand) { #none -> false, d -> d == 1 };
+      if is_one {
+        (mt1, mf) = seen_syms_insert(st.matched, sym);
+        top1 = if mf {
+          top_matches_push(st.top, ctx.interner, Suggestion(sym:, distance: 1, kind: #oneEdit))
+        } else { st.top };
+        (QueryState(seen_edit: se1, matched: mt1, top: top1), false)
+      } else { (st with { seen_edit = se1 }, false) }
+    }
+  },
+};
+
+/// Probes a one-edit candidate bucket (`Del`, `DelAt`, or swapped/deleted `Exact`).
+///
+/// Mirrors `SpellingIndex::probe_edit_bucket` with lexicographic early-stop.
+///
+/// ## Params
+/// - [buckets]: Ordered AVL buckets forest.
+/// - [key]: Candidate bucket key.
+/// - [ctx]: Query context.
+/// - [st0]: Incoming query state.
+///
+/// ## Returns
+/// Updated [QueryState].
+local probe_edit_bucket(
+  buckets: OrderedBuckets,
+  key: SpellingKey,
+  ctx: QueryCtx,
+  st0: QueryState,
+) -> QueryState = match ordered_buckets_lookup(buckets, key) {
+  #none -> st0,
+  (head, it0) -> if bucket_disjoint_from_scope(ctx, head) { st0 } else {
+    loop {
+      initial it = it0;
+      initial .st = st0;
+      initial done = false;
+      while !done;
+      (it1, item) = bucket_iter_next(it);
+      it' = it1;
+      match item {
+        #none -> {
+          done' = true;
+        },
+        sym -> {
+          (st1, stop) = step_edit_cand(ctx, st, sym);
+          st' = st1;
+          if stop {
+            done' = true;
+          };
+        },
+      };
+    }.st
+  },
+};
+
+/// Evaluates one candidate [sym] from a folded bucket, returning `(next_state, stop)`.
+///
+/// ## Params
+/// - [ctx]: Query context.
+/// - [st]: Current query state.
+/// - [sym]: Candidate symbol from the AVL bucket.
+///
+/// ## Returns
+/// Pair `(next_state, should_stop)`.
+local step_folded_cand(ctx: QueryCtx, st: QueryState, sym: SymId) -> (
+  QueryState,
+  bool,
+) = match interner_resolve(ctx.interner, sym) {
+  #none -> (st, false),
+  cand -> if top_matches_cannot_improve_dist1(st.top, ctx.interner, cand, sym) {
+    (st, true)
+  } else if sym_is_visible(ctx, sym)
+    && cand != ctx.query
+    && !seen_syms_contains(st.matched, sym)
+    && matches_folded(ctx.query, cand) {
+    // A visible folded match that is not the query and was not matched by an earlier probe.
+    (mt1, mf) = seen_syms_insert(st.matched, sym);
+    top1 = if mf {
+      top_matches_push(st.top, ctx.interner, Suggestion(sym:, distance: 1, kind: #caseFolded))
+    } else { st.top };
+    (st with { matched = mt1, top = top1 }, false)
+  } else { (st, false) },
+};
+
+/// Probes the case-and-underscore folded bucket for [key] with lexicographic early-stop.
+///
+/// Mirrors `SpellingIndex::probe_folded_bucket`.
+///
+/// ## Params
+/// - [buckets]: Ordered AVL buckets forest.
+/// - [key]: Folded [SpellingKey].
+/// - [ctx]: Query context.
+/// - [st0]: Incoming query state.
+///
+/// ## Returns
+/// Updated [QueryState].
+local probe_folded_bucket(
+  buckets: OrderedBuckets,
+  key: SpellingKey,
+  ctx: QueryCtx,
+  st0: QueryState,
+) -> QueryState = match ordered_buckets_lookup(buckets, key) {
+  #none -> st0,
+  (head, it0) -> if bucket_disjoint_from_scope(ctx, head) { st0 } else {
+    loop {
+      initial it = it0;
+      initial .st = st0;
+      initial done = false;
+      while !done;
+      (it1, item) = bucket_iter_next(it);
+      it' = it1;
+      match item {
+        #none -> {
+          done' = true;
+        },
+        sym -> {
+          (st1, stop) = step_folded_cand(ctx, st, sym);
+          st' = st1;
+          if stop {
+            done' = true;
+          };
+        },
+      };
+    }.st
+  },
+};
+
+/// Runs Stages 3-5 (edit buckets, adjacent swaps, and folded bucket) over [buckets].
+///
+/// ## Params
+/// - [buckets]: Ordered AVL buckets forest.
+/// - [ph]: Precomputed prefix hash of `ctx.query`.
+/// - [len]: Scalar length `$L$` of `ctx.query`.
+/// - [ctx]: Immutable query context.
+/// - [st1]: Query state after Stage 1 exact probing.
+///
+/// ## Returns
+/// Populated [TopMatches] collector.
+local probe_edit_and_folded(
+  buckets: OrderedBuckets,
+  ph: PrefixHash,
+  len: int,
+  ctx: QueryCtx,
+  st1: QueryState,
+) -> TopMatches {
+  // Stage 3: probe insertion (`Del`), deletion (`Exact`), substitution (`DelAt`).
+  st2 = probe_edit_bucket(buckets, spelling_key_del(len, prefix_hash_full_hash(ph)), ctx, st1);
+  del_len = if len > 0 then len - 1 else 0;
+  st3 = loop i {
+    initial .st = st2;
+    while i < len;
+    h_del = prefix_hash_delete_at(ph, i);
+    // Runs of equal chars give the same deletion, so only the first of each run is probed.
+    sa = if i == 0 || prefix_hash_char_val_at(ph, i) != prefix_hash_char_val_at(ph, i - 1) {
+      probe_edit_bucket(buckets, spelling_key_exact(del_len, h_del), ctx, st)
+    } else { st };
+    st' = probe_edit_bucket(buckets, spelling_key_del_at(len, i, h_del), ctx, sa);
+  }.st;
+  // Stage 4: probe adjacent transpositions (`Exact(len, swap_adjacent(i))`).
+  sw_lim = if len > 0 then len - 1 else 0;
+  st4 = loop i {
+    initial .st = st3;
+    while i < sw_lim;
+    // Equal neighbors swap to the query itself and are skipped.
+    if prefix_hash_char_val_at(ph, i) != prefix_hash_char_val_at(ph, i + 1) {
+      sk = spelling_key_exact(len, prefix_hash_swap_adjacent(ph, i));
+      st' = probe_edit_bucket(buckets, sk, ctx, st);
+    };
+  }.st;
+  // Stage 5: probe case-and-underscore folded bucket for non-empty queries.
+  st5 = if ctx.query.byte_len > 0 {
+    (flen, fhash) = hash_folded(ctx.query);
+    probe_folded_bucket(buckets, spelling_key_folded(flen, fhash), ctx, st4)
+  } else { st4 };
+  st5.top
+}
+
+/// Executes the full multi-stage spelling query across exact, edit, swap, and folded buckets.
+///
+/// Mirrors `SpellingIndex::collect_matches` in `crates/zed-intern/src/spelling/query.rs`.
+///
+/// ## Params
+/// - [buckets]: Ordered AVL buckets forest.
+/// - [indexed]: Indexed symbol membership set.
+/// - [ctx]: Immutable [QueryCtx].
+/// - [max_results]: Upper bound on retained suggestions.
+///
+/// ## Returns
+/// Populated [TopMatches] collector.
+collect_matches(buckets: OrderedBuckets, indexed: SymSet, ctx: QueryCtx, max_results: int) -> TopMatches {
+  ph = prefix_hash_new(ctx.query);
+  len = prefix_hash_char_len(ph);
+  st0 = query_state_new(max_results);
+  // Stage 1: probe exact matches when requested, exiting early if saturated.
+  st1 = if ctx.include_exact {
+    probe_exact_bucket(buckets, spelling_key_exact(len, prefix_hash_full_hash(ph)), ctx, st0)
+  } else { st0 };
+  if ctx.include_exact && top_matches_is_exact_saturated(st1.top) { st1.top } else {
+    // Stage 2: when scoped, prune disjoint scopes or switch to direct scan if smaller.
+    scope_res: TopMatches | #continueWalk = match ctx.visible {
+      #none -> #continueWalk,
+      vis -> {
+        est = estimate_visible_candidates(buckets, ph, ctx.query, vis);
+        // No visible candidates: keep the exact matches only. A small scope is cheaper to scan directly.
+        if est == 0 { st1.top } else if sym_set_len(vis) <= est {
+          scan_visible_direct(indexed, ctx, vis, st1).top
+        } else { #continueWalk }
+      },
+    };
+    match scope_res {
+      #continueWalk -> probe_edit_and_folded(buckets, ph, len, ctx, st1),
+      done_top -> done_top,
+    }
+  }
+}

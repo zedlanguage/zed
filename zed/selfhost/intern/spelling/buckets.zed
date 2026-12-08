@@ -1,0 +1,358 @@
+//! Flat-arena iterative AVL-ordered buckets shared by every [`SpellingKey`] kind.
+//!
+//! Mirrors `crates/zed-intern/src/spelling/buckets.rs`, providing:
+//! - Unified key space (`Exact`, `Del`, `DelAt`, `Folded`) mapped to [BucketHead].
+//! - Pure 32-bit node-budget verification ([checked_node_budget]).
+//! - Strictly ascending `(text, sym)` traversal via iterative [BucketIter].
+
+import ds.id.{u32_max};
+
+import intern.interner.{StringInterner, SymId};
+
+import intern.spelling.avl.{
+  AvlArena,
+  AvlNode,
+  avl_alloc_node,
+  avl_arena_new,
+  avl_insert,
+  avl_none,
+  avl_remove,
+};
+
+/// Composite bucket key `(kind, len, pos, hash)` shared across all spelling buckets.
+///
+/// Mirrors `SpellingKey` in `crates/zed-intern/src/spelling/buckets.rs` where `kind` is `0 = Exact`,
+/// `1 = Del`, `2 = DelAt`, `3 = Folded`.
+type SpellingKey = (int, int, int, int);
+
+/// Constructs an `Exact` [SpellingKey] for scalar length [len] and full hash [hash].
+///
+/// ## Params
+/// - [len]: Unicode scalar length.
+/// - [hash]: Full-word Mersenne hash.
+///
+/// ## Returns
+/// Key tuple `(0, len, 0, hash)`.
+spelling_key_exact(len: int, hash: int) -> SpellingKey = (0, len, 0, hash);
+
+/// Constructs a coalesced `Del` [SpellingKey] for deleted length [len] and hash [hash].
+///
+/// ## Params
+/// - [len]: Post-deletion Unicode scalar length (`L - 1`).
+/// - [hash]: Deletion Mersenne hash.
+///
+/// ## Returns
+/// Key tuple `(1, len, 0, hash)`.
+spelling_key_del(len: int, hash: int) -> SpellingKey = (1, len, 0, hash);
+
+/// Constructs a positioned `DelAt` [SpellingKey] for substitution matching.
+///
+/// ## Params
+/// - [len]: Original Unicode scalar length `L`.
+/// - [pos]: Deleted character index `0..L`.
+/// - [hash]: Deletion Mersenne hash at [pos].
+///
+/// ## Returns
+/// Key tuple `(2, len, pos, hash)`.
+spelling_key_del_at(len: int, pos: int, hash: int) -> SpellingKey = (2, len, pos, hash);
+
+/// Constructs a case-and-underscore `Folded` [SpellingKey].
+///
+/// ## Params
+/// - [len]: Folded scalar length.
+/// - [hash]: Folded Mersenne hash.
+///
+/// ## Returns
+/// Key tuple `(3, len, 0, hash)`.
+spelling_key_folded(len: int, hash: int) -> SpellingKey = (3, len, 0, hash);
+
+/// Metadata header for one AVL-ordered spelling bucket.
+///
+/// Mirrors `BucketHead` in `crates/zed-intern/src/spelling/buckets.rs`, caching `min_sym..=max_sym` for
+/// `$O(1)$` scope-range pruning.
+///
+/// ## Fields
+/// - [root]: Root index in `OrderedBuckets.arena.nodes`.
+/// - [count]: Number of symbols currently in this bucket.
+/// - [min_sym]: Minimum [SymId] ever inserted into this bucket.
+/// - [max_sym]: Maximum [SymId] ever inserted into this bucket.
+struct BucketHead { root: int, count: int, min_sym: SymId, max_sym: SymId }
+
+/// Pure capacity check verifying that inserting one symbol of [char_len] Unicode scalars will not exhaust the
+/// `u32::MAX` addressable AVL node space.
+///
+/// Mirrors `checked_node_budget` in `crates/zed-intern/src/spelling/buckets.rs`
+/// (`needed = 2 * char_len + 1 + has_folded`, crediting [free_nodes] reclaimed slots).
+///
+/// ## Params
+/// - [current_nodes]: Total allocated slots in `arena.nodes`.
+/// - [free_nodes]: Count of reclaimed slots on the free list.
+/// - [char_len]: Unicode scalar length `$L$` of the candidate symbol.
+/// - [has_folded]: `true` when a folded posting is also inserted (non-empty text).
+///
+/// ## Returns
+/// `true` iff `current_nodes + max(0, needed - free_nodes) <= u32::MAX`.
+checked_node_budget(current_nodes: int, free_nodes: int, char_len: int, has_folded: bool) -> bool {
+  cap = u32_max();
+  // Negative counts or a length at the sentinel cannot come from a valid arena; reject them.
+  if current_nodes < 0 || free_nodes < 0 || char_len < 0 || char_len >= cap { false } else {
+    // One node per `Del` and per `DelAt` posting, one `Exact` posting, and an optional `Folded` posting.
+    needed = char_len * 2 + 1 + (if has_folded then 1 else 0);
+    // Reclaimed free-list slots are reused first, so only the remainder grows the arena.
+    net_growth = if needed > free_nodes then needed - free_nodes else 0;
+    current_nodes + net_growth <= cap
+  }
+}
+
+/// Flat-arena iterative AVL forest keyed by [SpellingKey].
+///
+/// Mirrors `OrderedBuckets` in `crates/zed-intern/src/spelling/buckets.rs`.
+///
+/// ## Fields
+/// - [buckets]: Map from [SpellingKey] to its AVL [BucketHead].
+/// - [arena]: Shared flat-arena AVL node pool and free list.
+struct OrderedBuckets { buckets: Map((int, int, int, int), BucketHead), arena: AvlArena }
+
+/// Creates an empty [OrderedBuckets] forest.
+///
+/// Mirrors `OrderedBuckets::default`.
+///
+/// ## Returns
+/// Empty [OrderedBuckets].
+ordered_buckets_new() -> OrderedBuckets = OrderedBuckets(buckets: Map(), arena: avl_arena_new());
+
+/// Creates an empty [OrderedBuckets] forest with capacity hint [est_postings].
+///
+/// Mirrors `OrderedBuckets::with_capacity`.
+///
+/// ## Params
+/// - [est_postings]: Estimated posting count hint.
+///
+/// ## Returns
+/// Empty [OrderedBuckets].
+ordered_buckets_with_capacity(est_postings: int) -> OrderedBuckets {
+  _ = est_postings;
+  ordered_buckets_new()
+}
+
+/// Clears all buckets and resets the AVL arena.
+///
+/// Mirrors `OrderedBuckets::clear`.
+///
+/// ## Params
+/// - [ob]: Forest to clear.
+///
+/// ## Returns
+/// Empty [OrderedBuckets].
+ordered_buckets_clear(ob: OrderedBuckets) -> OrderedBuckets {
+  _ = ob;
+  ordered_buckets_new()
+}
+
+/// Returns `true` iff [ob] has sufficient 32-bit node capacity for a symbol of length [char_len].
+///
+/// Mirrors `OrderedBuckets::has_capacity_for`.
+///
+/// ## Params
+/// - [ob]: Forest to check.
+/// - [char_len]: Unicode scalar length of the symbol.
+/// - [has_folded]: Whether a folded bucket entry will be inserted.
+///
+/// ## Returns
+/// Result of [checked_node_budget].
+ordered_buckets_has_capacity_for(
+  ob: OrderedBuckets,
+  char_len: int,
+  has_folded: bool,
+) -> bool = checked_node_budget(ob.arena.nodes.len, ob.arena.free_count, char_len, has_folded);
+
+/// Looks up the [BucketHead] for [key], or [#none] if absent.
+///
+/// Mirrors `OrderedBuckets::head`.
+///
+/// ## Params
+/// - [ob]: Forest to query.
+/// - [key]: Target [SpellingKey].
+///
+/// ## Returns
+/// [BucketHead] when present, else [#none].
+ordered_buckets_head(ob: OrderedBuckets, key: SpellingKey) -> BucketHead | #none = match ob.buckets.get(key) {
+  #notFound -> #none,
+  hd -> hd,
+};
+
+/// Inserts [sym] into the AVL bucket for [key] in `$O(\log k)$` time.
+///
+/// Mirrors `OrderedBuckets::insert`.
+///
+/// ## Params
+/// - [ob]: Owned ordered-buckets forest.
+/// - [it]: Owning string interner for lexicographic AVL ordering.
+/// - [key]: Bucket key to insert under.
+/// - [sym]: Symbol handle to insert.
+///
+/// ## Returns
+/// Updated [OrderedBuckets].
+ordered_buckets_insert(
+  ob: OrderedBuckets,
+  it: StringInterner,
+  key: SpellingKey,
+  sym: SymId,
+) -> OrderedBuckets = match ob.buckets.get(key) {
+  // First posting under this key: allocate a single-node tree and a fresh header.
+  #notFound -> {
+    (a1, alloc_res) = avl_alloc_node(ob.arena, sym);
+    match alloc_res {
+      // The arena is out of 32-bit slots; leave the key unmapped, as the Rust code does.
+      #none -> ob with { arena = a1 },
+      idx -> {
+        hd = BucketHead(root: idx, count: 1, min_sym: sym, max_sym: sym);
+        OrderedBuckets(buckets: ob.buckets.set(key, hd), arena: a1)
+      },
+    }
+  },
+  // Existing bucket: insert into its tree, then refresh the count and the cached id range.
+  entry -> {
+    (a1, new_root, inserted) = avl_insert(ob.arena, it, entry.root, sym);
+    // A duplicate symbol leaves the tree, count and range unchanged.
+    next_cnt = if inserted then entry.count + 1 else entry.count;
+    next_min = if inserted && sym.raw < entry.min_sym.raw then sym else entry.min_sym;
+    next_max = if inserted && sym.raw > entry.max_sym.raw then sym else entry.max_sym;
+    hd2 = BucketHead(root: new_root, count: next_cnt, min_sym: next_min, max_sym: next_max);
+    OrderedBuckets(buckets: ob.buckets.set(key, hd2), arena: a1)
+  },
+};
+
+/// Removes [sym] from the AVL bucket for [key], reclaiming its AVL node slot.
+///
+/// Mirrors `OrderedBuckets::remove`.
+///
+/// ## Params
+/// - [ob]: Owned ordered-buckets forest.
+/// - [it]: Owning string interner.
+/// - [key]: Bucket key.
+/// - [sym]: Symbol handle to remove.
+///
+/// ## Returns
+/// Updated [OrderedBuckets].
+ordered_buckets_remove(
+  ob: OrderedBuckets,
+  it: StringInterner,
+  key: SpellingKey,
+  sym: SymId,
+) -> OrderedBuckets = match ob.buckets.get(key) {
+  #notFound -> ob,
+  entry -> {
+    (a1, new_root, removed) = avl_remove(ob.arena, it, entry.root, sym);
+    // Absent symbol: keep the header as is. Empty tree: drop the key so lookups miss.
+    if !removed { ob with { arena = a1 } } else if new_root == avl_none() {
+      OrderedBuckets(buckets: ob.buckets.remove(key), arena: a1)
+    } else {
+      // The count saturates at 0. The cached id range is kept wide, as in the Rust code, so range pruning
+      // stays correct but may be conservative after removals.
+      next_cnt = if entry.count > 0 then entry.count - 1 else 0;
+      hd2 = entry with { root = new_root, count = next_cnt };
+      OrderedBuckets(buckets: ob.buckets.set(key, hd2), arena: a1)
+    }
+  },
+};
+
+/// Iterative in-order cursor yielding [SymId] handles in strictly ascending `(text, sym)` order.
+///
+/// Mirrors `BucketIter` in `crates/zed-intern/src/spelling/buckets.rs`.
+///
+/// ## Fields
+/// - [nodes]: Snapshot of the AVL node array.
+/// - [stack]: Explicit traversal stack of ancestor node indices (max depth `< 46`).
+struct BucketIter { nodes: [AvlNode], stack: [int] }
+
+/// Pushes the entire left spine starting at [start] onto [stack0].
+///
+/// ## Params
+/// - [nodes]: AVL node array.
+/// - [stack0]: Existing traversal stack.
+/// - [start]: Subtree root index or `avl_none()`.
+///
+/// ## Returns
+/// Stack extended with the left spine from [start].
+local push_left_spine(nodes: [AvlNode], stack0: [int], start: int) -> [int] {
+  none = avl_none();
+  // Walk left children from `start`; each visited node is pushed so it is yielded after its left subtree.
+  // Invariant: the stack holds ancestors in increasing depth, so the top is the least node.
+  loop {
+    // `cur` is the next node on the spine; `stk` accumulates the pushed ancestors.
+    initial cur = start;
+    initial .stk = stack0;
+    while cur != none;
+    stk' = stk.push(cur);
+    // An index outside the array reads as a leaf with no children, which ends the walk.
+    cur' = (nodes[cur] else _ -> AvlNode(sym: SymId(raw: none), left: none, right: none, height: 0)).left;
+  }.stk
+}
+
+/// Creates a [BucketIter] positioned at the lexicographically least symbol under [root].
+///
+/// Mirrors `BucketIter::new`.
+///
+/// ## Params
+/// - [nodes]: Backing AVL node array.
+/// - [root]: Bucket tree root index.
+///
+/// ## Returns
+/// Positioned [BucketIter].
+bucket_iter_new(nodes: [AvlNode], root: int) -> BucketIter = BucketIter(
+  nodes:,
+  stack: push_left_spine(nodes, [], root),
+);
+
+/// Creates a [BucketIter] from [ob] and [head].
+///
+/// Mirrors `OrderedBuckets::iter_from`.
+///
+/// ## Params
+/// - [ob]: Forest owning the AVL arena.
+/// - [head]: Bucket header to traverse.
+///
+/// ## Returns
+/// Positioned [BucketIter].
+ordered_buckets_iter_from(ob: OrderedBuckets, head: BucketHead) -> BucketIter = bucket_iter_new(
+  ob.arena.nodes,
+  head.root,
+);
+
+/// Looks up [key] in [ob] and returns `(BucketHead, BucketIter)` or [#none].
+///
+/// Mirrors `OrderedBuckets::lookup`.
+///
+/// ## Params
+/// - [ob]: Forest to query.
+/// - [key]: Target [SpellingKey].
+///
+/// ## Returns
+/// `(head, iter)` when present, else [#none].
+ordered_buckets_lookup(ob: OrderedBuckets, key: SpellingKey) -> (BucketHead, BucketIter)
+  | #none = match ordered_buckets_head(ob, key) {
+  #none -> #none,
+  hd -> (hd, ordered_buckets_iter_from(ob, hd)),
+};
+
+/// Advances [it] by one in-order symbol in `$O(1)$` amortized time.
+///
+/// Mirrors `Iterator::next` for `BucketIter`.
+///
+/// ## Params
+/// - [it]: Current bucket cursor.
+///
+/// ## Returns
+/// Pair `(next_iter, SymId | #none)`.
+bucket_iter_next(it: BucketIter) -> (BucketIter, SymId | #none) = match it.stack.pop() {
+  // An empty stack means every node has been yielded.
+  #empty -> (it, #none),
+  (rest, idx) -> {
+    none = avl_none();
+    nd = it.nodes[idx] else _ -> AvlNode(sym: SymId(raw: none), left: none, right: none, height: 0);
+    // The popped node is the in-order successor; its right subtree's left spine comes next.
+    next_stk = push_left_spine(it.nodes, rest, nd.right);
+    (it with { stack = next_stk }, nd.sym)
+  },
+};

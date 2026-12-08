@@ -1,0 +1,414 @@
+//! Iterative Lengauer-Tarjan dominator tree and Cooper-Harvey-Kennedy dominance frontiers.
+//!
+//! Mirrors `crates/zed-ds/src/dom.rs`:
+//! - Balanced Lengauer-Tarjan Appendix B semi-dominators/immediate dominators (`ds.dom_lt`) in
+//!   `$O((V + E) \alpha(V, E))$`.
+//! - Iterative Euler tour `(tin, tout)` on the CSR dominator tree for `$O(1)$` `dom_dominates` and
+//!   `dom_strictly_dominates` queries.
+//! - Cooper-Harvey-Kennedy Figure 5 dominance frontiers with duplicate-walk pruning and exact 64-bit
+//!   `graph_fingerprint` mismatch protection.
+
+import ds.dom_lt.{solve_lengauer_tarjan};
+
+import ds.error.{DsError, ds_error_node_out_of_bounds};
+
+import ds.graph.{DiGraph, digraph_edge_count, digraph_from_edges, digraph_node_count, digraph_reverse};
+
+import ds.id.{NodeId, fill_bools, fill_ints, fill_nodes, set_bool, set_int, set_node};
+
+/// Precomputed dominator tree for all vertices reachable from [entry].
+///
+/// Mirrors `zed_ds::Dominators`.
+///
+/// ## Fields
+/// - [entry]: Root vertex handle passed to [dom_compute].
+/// - [graph_fp]: 64-bit structural fingerprint of the source graph guarding [ds.dom_frontier.dom_frontiers].
+/// - [idom]: Dense array where `idom[u] >= 0` is `idom(u).raw` and `-1` means `None`.
+/// - [reachable]: Reachability flags from [entry].
+/// - [tin]: Euler tour discovery timestamps on the dominator tree.
+/// - [tout]: Euler tour exit timestamps on the dominator tree.
+/// - [dom_offsets]: CSR offsets into [dom_children] (`len == V + 1`).
+/// - [dom_children]: Contiguous dominator tree child lists.
+struct Dominators {
+  entry: NodeId,
+  graph_fp: int,
+  idom: [int],
+  reachable: [bool],
+  tin: [int],
+  tout: [int],
+  dom_offsets: [int],
+  dom_children: [NodeId],
+}
+
+/// Performs one 64-bit wrapping multiply-and-rotate mixing step matching Rust `u64`.
+///
+/// Computes `((h ^ val).wrapping_mul(0x9e37_79b9_7f4a_7c15)).rotate_left(rot)`.
+///
+/// ## Params
+/// - [h]: Current 64-bit unsigned state.
+/// - [val]: 64-bit unsigned value to XOR in.
+/// - [rot]: Left rotation count in `1..64`.
+///
+/// ## Returns
+/// Updated 64-bit unsigned state in `$[0, 2^{64} - 1]$`.
+local fp_mix(h: int, val: int, rot: int[1..=63]) -> int {
+  k = 11400714819323198485;
+  u64_mod = 18446744073709551616;
+  u64_mask = 18446744073709551615;
+  // Multiply mod 2^64 to match wrapping u64 arithmetic, then rotate left by `rot` within 64 bits.
+  p = bitXor(h, val) * k mod u64_mod;
+  bitOr(bitAnd(shl(p, rot), u64_mask), shr(p, 64 - rot))
+}
+
+/// Computes the exact 64-bit structural fingerprint of [g] matching `graph_fingerprint`.
+///
+/// Mirrors `graph_fingerprint` in `crates/zed-ds/src/dom.rs` bit-for-bit.
+///
+/// ## Params
+/// - [g]: Directed graph to fingerprint.
+///
+/// ## Returns
+/// Unsigned 64-bit structural fingerprint.
+graph_fingerprint(g: DiGraph) -> int {
+  n = digraph_node_count(g);
+  e = digraph_edge_count(g);
+  k = 11400714819323198485;
+  u64_mod = 18446744073709551616;
+  u64_mask = 18446744073709551615;
+  // Seed: rotate (n * K) left by 17, then mix in the edge count.
+  p0 = n * k mod u64_mod;
+  h0 = bitXor(bitOr(bitAnd(shl(p0, 17), u64_mask), shr(p0, 47)), e);
+  // Mix every vertex ID, out-degree, and outgoing target sequentially.
+  loop u {
+    initial .h = h0;
+    while u < n;
+    start = g.offsets[u] else _ -> 0;
+    end = g.offsets[u + 1] else _ -> start;
+    deg = end - start;
+    // Pack the vertex id in the low 32 bits and its out-degree in the high 32 bits, as dom.rs does.
+    h1 = fp_mix(h, bitOr(u, shl(deg, 32)), 27);
+    h' = loop {
+      initial idx = start;
+      initial .acc = h1;
+      while idx < end;
+      v = (g.targets[idx] else _ -> NodeId(raw: 0)).raw;
+      acc' = fp_mix(acc, v, 23);
+      idx' = idx + 1;
+    }.acc;
+  }.h
+}
+
+/// Iterative DFS preorder numbering (`1..=k`) rooted at [entry] with `0`-sentinel.
+///
+/// Mirrors `compute_dfs_preorder` in `crates/zed-ds/src/dom.rs`.
+///
+/// ## Params
+/// - [g]: Directed graph.
+/// - [entry]: Valid root vertex handle (`0 <= entry.raw < V`).
+///
+/// ## Returns
+/// 4-tuple `(dfn, vertex, parent, reachable)`.
+local compute_dfs_preorder(g: DiGraph, entry: NodeId) -> ([int], [NodeId], [int], [bool]) {
+  n = digraph_node_count(g);
+  // The entry gets DFS number 1; 0 means not yet visited.
+  dfn0 = set_int(fill_ints(n, 0), entry.raw, 1);
+  reach0 = set_bool(fill_bools(n, false), entry.raw, true);
+  // Explicit DFS stack using parallel arrays: stk_u, stk_dfn, stk_e.
+  res = loop {
+    initial .dfn = dfn0;
+    // Index 0 holds an unused entry so DFS numbers can index `vertex` and `parent` directly.
+    initial .vertex: [NodeId] = [NodeId(raw: 0), entry];
+    initial .parent: [int] = [0, 0];
+    initial .reach = reach0;
+    initial stk_u: [int] = [entry.raw];
+    initial stk_dfn: [int] = [1];
+    initial stk_e: [int] = [0];
+    while stk_u.len > 0;
+    top = stk_u.len - 1;
+    u = stk_u[top] else _ -> 0;
+    u_dfn = stk_dfn[top] else _ -> 0;
+    e_idx = stk_e[top] else _ -> 0;
+    off0 = g.offsets[u] else _ -> 0;
+    off1 = g.offsets[u + 1] else _ -> off0;
+    // Take the next unexplored out-edge of the vertex on top of the stack.
+    if e_idx < off1 - off0 {
+      v = g.targets[off0 + e_idx] else _ -> NodeId(raw: 0);
+      stk_e1 = set_int(stk_e, top, e_idx + 1);
+      // A first visit assigns the next DFS number and pushes the vertex.
+      if (dfn[v.raw] else _ -> 0) == 0 {
+        v_dfn = vertex.len;
+        dfn' = set_int(dfn, v.raw, v_dfn);
+        reach' = set_bool(reach, v.raw, true);
+        vertex' = vertex.push(v);
+        parent' = parent.push(u_dfn);
+        stk_u' = stk_u.push(v.raw);
+        stk_dfn' = stk_dfn.push(v_dfn);
+        stk_e' = stk_e1.push(0);
+      } else {
+        stk_e' = stk_e1;
+      };
+    } else {
+      // All edges explored: pop the vertex.
+      (su, _u) = stk_u.pop() else _ -> ([], 0);
+      (sd, _d) = stk_dfn.pop() else _ -> ([], 0);
+      (se, _e) = stk_e.pop() else _ -> ([], 0);
+      stk_u' = su;
+      stk_dfn' = sd;
+      stk_e' = se;
+    };
+  };
+  (res.dfn, res.vertex, res.parent, res.reach)
+}
+
+/// Maps DFS-numbered immediate dominators onto dense `idom` and a CSR child table.
+///
+/// Mirrors `build_dom_tree_csr` in `crates/zed-ds/src/dom.rs`.
+///
+/// ## Params
+/// - [n]: Total vertex count `$V$`.
+/// - [vertex]: 1-indexed `DFS number -> NodeId` table.
+/// - [idom_dfn]: 1-indexed immediate dominator DFS numbers (`dom[1] == 0`).
+///
+/// ## Returns
+/// Triple `(idom, dom_offsets, dom_children)`.
+local build_dom_tree_csr(n: int, vertex: [NodeId], idom_dfn: [int]) -> ([int], [int], [NodeId]) {
+  // Pass 1: record dense idom[b] and count children per parent in dom_offsets.
+  p1 = loop {
+    initial w = 2;
+    initial .idom = fill_ints(n, -1);
+    initial .counts = fill_ints(n + 1, 0);
+    while w < vertex.len;
+    // Unreachable vertices never appear in `vertex`, so their idom stays -1.
+    b = (vertex[w] else _ -> NodeId(raw: 0)).raw;
+    p_dfn = idom_dfn[w] else _ -> 0;
+    // DFS number 0 marks the entry, which has no immediate dominator.
+    if p_dfn != 0 {
+      par = (vertex[p_dfn] else _ -> NodeId(raw: 0)).raw;
+      idom' = set_int(idom, b, par);
+      c = counts[par + 1] else _ -> 0;
+      counts' = set_int(counts, par + 1, c + 1);
+    };
+    w' = w + 1;
+  };
+  // Pass 2: prefix sums over child counts.
+  offs = loop {
+    initial i = 1;
+    initial .o = p1.counts;
+    while i <= n;
+    o' = set_int(o, i, (o[i - 1] else _ -> 0) + (o[i] else _ -> 0));
+    i' = i + 1;
+  }.o;
+  // Pass 3: scatter dominator tree children preserving DFS discovery order.
+  total_ch = offs[n] else _ -> 0;
+  children = loop {
+    initial w = 2;
+    initial .ch = fill_nodes(total_ch, NodeId(raw: 0));
+    // Next free child slot per parent, starting at each parent's offset.
+    initial cursor = offs.slice(0, n);
+    while w < vertex.len;
+    b = vertex[w] else _ -> NodeId(raw: 0);
+    par = p1.idom[b.raw] else _ -> -1;
+    if par >= 0 {
+      slot = cursor[par] else _ -> 0;
+      cursor' = set_int(cursor, par, slot + 1);
+      ch' = set_node(ch, slot, b);
+    };
+    w' = w + 1;
+  }.ch;
+  (p1.idom, offs, children)
+}
+
+/// Computes iterative Euler tour `(tin, tout)` timestamps on the CSR dominator tree.
+///
+/// Mirrors `compute_euler_tour` in `crates/zed-ds/src/dom.rs` so `a dom b` reduces to the `$O(1)$` interval
+/// test `tin[a] <= tin[b] && tout[b] <= tout[a]`.
+///
+/// ## Params
+/// - [n]: Vertex count `$V$`.
+/// - [entry]: Root vertex handle.
+/// - [offsets]: CSR dominator tree child offsets.
+/// - [children]: CSR dominator tree child targets.
+///
+/// ## Returns
+/// Pair `(tin, tout)` of length `V`.
+local compute_euler_tour(n: int, entry: NodeId, offsets: [int], children: [NodeId]) -> ([int], [int]) {
+  // Pre-order entry times on the dominator tree; the entry starts at 1.
+  tin0 = set_int(fill_ints(n, 0), entry.raw, 1);
+  res = loop {
+    initial .tin = tin0;
+    initial .tout = fill_ints(n, 0);
+    initial timer = 1;
+    initial stk_u: [int] = [entry.raw];
+    initial stk_c: [int] = [offsets[entry.raw] else _ -> 0];
+    while stk_u.len > 0;
+    top = stk_u.len - 1;
+    u = stk_u[top] else _ -> 0;
+    cur = stk_c[top] else _ -> 0;
+    end = offsets[u + 1] else _ -> cur;
+    // Descend into the next child; its entry time is one past the last one issued.
+    if cur < end {
+      child = (children[cur] else _ -> NodeId(raw: 0)).raw;
+      t1 = timer + 1;
+      timer' = t1;
+      tin' = set_int(tin, child, t1);
+      stk_c1 = set_int(stk_c, top, cur + 1);
+      stk_u' = stk_u.push(child);
+      stk_c' = stk_c1.push(offsets[child] else _ -> 0);
+    } else {
+      // Exit time is the largest entry time in the subtree, so subtree membership is an interval test.
+      tout' = set_int(tout, u, timer);
+      (su, _u) = stk_u.pop() else _ -> ([], 0);
+      (sc, _c) = stk_c.pop() else _ -> ([], 0);
+      stk_u' = su;
+      stk_c' = sc;
+    };
+  };
+  (res.tin, res.tout)
+}
+
+/// Computes the dominator tree of [g] rooted at [entry] in `$O((V + E) \alpha(V, E))$`.
+///
+/// Mirrors `Dominators::compute`.
+///
+/// ## Params
+/// - [g]: Directed flowgraph.
+/// - [entry]: Entry root vertex handle.
+///
+/// ## Returns
+/// Precomputed [Dominators] structure.
+///
+/// ## Fails
+/// - [#nodeOutOfBounds]: When `entry.raw < 0 || entry.raw >= V`.
+dom_compute(g: DiGraph, entry: NodeId) -> Dominators | DsError {
+  n = digraph_node_count(g);
+  // An out-of-range entry is an error, as in the Rust code.
+  if entry.raw < 0 || entry.raw >= n { ds_error_node_out_of_bounds(entry, n) } else {
+    fp = graph_fingerprint(g);
+    (dfn, vertex, parent, reachable) = compute_dfs_preorder(g, entry);
+    // `vertex[0]` is the unused entry, so k counts reachable vertices.
+    k = vertex.len - 1;
+    preds = digraph_reverse(g);
+    idom_dfn = solve_lengauer_tarjan(k, dfn, vertex, parent, preds);
+    (idom, dom_offsets, dom_children) = build_dom_tree_csr(n, vertex, idom_dfn);
+    (tin, tout) = compute_euler_tour(n, entry, dom_offsets, dom_children);
+    Dominators(entry:, graph_fp: fp, idom:, reachable:, tin:, tout:, dom_offsets:, dom_children:)
+  }
+}
+
+/// Returns the entry root vertex of [dom].
+///
+/// Mirrors `Dominators::entry`.
+///
+/// ## Params
+/// - [dom]: Precomputed dominator tree.
+///
+/// ## Returns
+/// Root [NodeId].
+dom_entry(dom: Dominators) -> NodeId = dom.entry;
+
+/// Returns `true` when [u] is reachable from `dom.entry` in `$O(1)$` time.
+///
+/// Mirrors `Dominators::is_reachable`.
+///
+/// ## Params
+/// - [dom]: Precomputed dominator tree.
+/// - [u]: Vertex handle to query.
+///
+/// ## Returns
+/// `true` iff [u] lies in bounds and is reachable from entry.
+dom_is_reachable(dom: Dominators, u: NodeId) -> bool = if u.raw < 0 || u.raw >= dom.reachable.len {
+  false
+} else { dom.reachable[u.raw] else _ -> false };
+
+/// Returns the immediate dominator of [u], or [#none] for entry and unreachable nodes.
+///
+/// Mirrors `Dominators::idom`.
+///
+/// ## Params
+/// - [dom]: Precomputed dominator tree.
+/// - [u]: Vertex handle to query.
+///
+/// ## Returns
+/// Immediate dominator [NodeId] or [#none].
+dom_idom(dom: Dominators, u: NodeId) -> NodeId | #none = if u.raw < 0 || u.raw >= dom.idom.len {
+  #none
+} else {
+  p = dom.idom[u.raw] else _ -> -1;
+  if p < 0 then #none else NodeId(raw: p)
+};
+
+/// Returns `true` iff [a] dominates [b] (`$a \text{ dom } b$`) in `$O(1)$` time.
+///
+/// Mirrors `Dominators::dominates`.
+///
+/// ## Params
+/// - [dom]: Precomputed dominator tree.
+/// - [a]: Candidate dominator.
+/// - [b]: Target vertex.
+///
+/// ## Returns
+/// `true` iff both vertices are reachable and `[tin[b], tout[b]] \subseteq [tin[a], tout[a]]`.
+dom_dominates(dom: Dominators, a: NodeId, b: NodeId) -> bool = if !dom_is_reachable(dom, a)
+  || !dom_is_reachable(dom, b) { false } else {
+  ta_in = dom.tin[a.raw] else _ -> 0;
+  ta_out = dom.tout[a.raw] else _ -> 0;
+  tb_in = dom.tin[b.raw] else _ -> 0;
+  tb_out = dom.tout[b.raw] else _ -> 0;
+  // `a` dominates `b` when b's interval nests inside a's in the dominator-tree Euler tour.
+  ta_in <= tb_in && tb_out <= ta_out
+};
+
+/// Returns `true` iff [a] strictly dominates [b] (`$a \text{ dom } b \land a \neq b$`) in `$O(1)$`.
+///
+/// Mirrors `Dominators::strictly_dominates`.
+///
+/// ## Params
+/// - [dom]: Precomputed dominator tree.
+/// - [a]: Candidate strict dominator.
+/// - [b]: Target vertex.
+///
+/// ## Returns
+/// `true` iff `a != b` and `dom_dominates(dom, a, b)`.
+dom_strictly_dominates(dom: Dominators, a: NodeId, b: NodeId) -> bool = a.raw != b.raw
+  && dom_dominates(dom, a, b);
+
+/// Returns the direct children of [u] in the dominator tree in `$O(1)` slice time.
+///
+/// Mirrors `Dominators::dom_children`.
+///
+/// ## Params
+/// - [dom]: Precomputed dominator tree.
+/// - [u]: Parent vertex handle.
+///
+/// ## Returns
+/// Slice of vertices whose immediate dominator is [u].
+dom_children(dom: Dominators, u: NodeId) -> [NodeId] = if u.raw < 0 || u.raw + 1 >= dom.dom_offsets.len {
+  []
+} else {
+  start = dom.dom_offsets[u.raw] else _ -> 0;
+  end = dom.dom_offsets[u.raw + 1] else _ -> start;
+  dom.dom_children.slice(start, end)
+};
+
+/// Builds a standalone CSR [DiGraph] representing the dominator tree.
+///
+/// Mirrors `Dominators::dom_tree`.
+///
+/// ## Params
+/// - [dom]: Precomputed dominator tree.
+///
+/// ## Returns
+/// Directed tree graph with edges `idom(v) -> v` for every dominated vertex `v`.
+dom_tree(dom: Dominators) -> DiGraph {
+  n = dom.idom.len;
+  edges = loop idx {
+    initial .es: [(NodeId, NodeId)] = [];
+    while idx < n;
+    // Each vertex with an immediate dominator contributes one edge idom(v) -> v.
+    par = dom.idom[idx] else _ -> -1;
+    if par >= 0 {
+      es' = es.push((NodeId(raw: par), NodeId(raw: idx)));
+    };
+  }.es;
+  digraph_from_edges(n, edges)
+}

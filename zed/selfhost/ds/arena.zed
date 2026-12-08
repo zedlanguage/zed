@@ -1,0 +1,335 @@
+//! Flat contiguous owning arenas addressed by compact `u32` handles.
+//!
+//! Mirrors the `Arena<I, T>` portion of `crates/zed-ds/src/arena.rs` (with `DenseMap<I, V>` in
+//! `ds.dense_map`), providing amortized `$O(1)$` push, `$O(1)$` lookup and in-place update, `$O(n)$`
+//! deterministic ascending-ID enumeration, and strict `u32::MAX` sentinel reservation.
+
+import ds.error.{DsError, ds_error_capacity_overflow};
+
+import ds.id.{ints_eq, set_int, set_str, u32_max};
+
+/// Validates that [len] can allocate a fresh arena handle strictly below `u32::MAX`.
+///
+/// Mirrors `checked_arena_next_id` in `crates/zed-ds/src/arena.rs`, reserving `$2^{32} - 1$` as the overflow
+/// sentinel returned by [arena_push].
+///
+/// ## Params
+/// - [len]: Current item count of the arena.
+///
+/// ## Returns
+/// The next raw zero-based handle when `$0 \le \text{len} < 2^{32} - 1$`.
+///
+/// ## Fails
+/// - [#capacityOverflow]: When `len < 0` or `len >= u32_max()`.
+checked_arena_next_id(len: int) -> int | DsError {
+  // Reject negative counts and values reaching the reserved u32::MAX sentinel.
+  if len < 0 || len >= u32_max() then ds_error_capacity_overflow("arena") else len
+}
+
+/// Contiguous owning arena storing `int` values addressed by zero-based `u32` handles.
+///
+/// Mirrors `zed_ds::Arena<I, int>`.
+///
+/// ## Fields
+/// - [items]: Flat backing array storing allocated elements in insertion order.
+struct Arena { items: [int] }
+
+/// Creates an empty [Arena].
+///
+/// ## Returns
+/// An empty [Arena] with zero items.
+arena_new() -> Arena = Arena(items: []);
+
+/// Creates an empty [Arena]; the capacity hint [cap] is accepted for API parity and ignored.
+///
+/// ## Params
+/// - [cap]: Capacity hint (preserved for 1-to-1 API parity with Rust `with_capacity`).
+///
+/// ## Returns
+/// An empty [Arena].
+arena_with_capacity(cap: int) -> Arena {
+  // Zed arrays have no reserved capacity, so the hint is accepted and ignored.
+  _ = cap;
+  Arena(items: [])
+}
+
+/// Returns the number of stored items in [a] in `$O(1)$` time.
+///
+/// ## Params
+/// - [a]: Arena to inspect.
+///
+/// ## Returns
+/// Number of allocated entries (`a.items.len`).
+arena_len(a: Arena) -> int = a.items.len;
+
+/// Returns `true` when [a] holds no items.
+///
+/// ## Params
+/// - [a]: Arena to inspect.
+///
+/// ## Returns
+/// `true` iff `a.items.len == 0`.
+arena_is_empty(a: Arena) -> bool = a.items.len == 0;
+
+/// Allocates [value] in [a], failing cleanly when `u32::MAX - 1` handles are exhausted.
+///
+/// Mirrors `Arena::try_push`.
+///
+/// ## Params
+/// - [a]: Owned arena to append into.
+/// - [value]: Element to store at the new handle.
+///
+/// ## Returns
+/// Pair `(next_arena, raw_id)` containing the updated arena and assigned handle.
+///
+/// ## Fails
+/// - [#capacityOverflow]: When `a.items.len >= u32_max()`.
+arena_try_push(a: Arena, value: int) -> (Arena, int) | DsError {
+  // Enforce the u32::MAX sentinel reservation before growing the backing array.
+  checked = checked_arena_next_id(a.items.len);
+  match checked {
+    #capacityOverflow(what) -> #capacityOverflow(what),
+    #nodeOutOfBounds(n, c) -> #nodeOutOfBounds(n, c),
+    // The new handle is the old length.
+    raw -> (Arena(items: a.items.push(value)), raw),
+  }
+}
+
+/// Allocates [value] in [a], returning sentinel `u32::MAX` without growth on overflow.
+///
+/// Mirrors `Arena::push`.
+///
+/// ## Params
+/// - [a]: Owned arena to append into.
+/// - [value]: Element to store.
+///
+/// ## Returns
+/// `(next_arena, raw_id)` on success, or `(a, u32_max())` on capacity overflow.
+arena_push(a: Arena, value: int) -> (Arena, int) {
+  // Delegate directly to arena_try_push so overflow semantics stay identical.
+  res = arena_try_push(a, value);
+  // On overflow return the arena unchanged with the `u32::MAX` sentinel handle, as `Arena::push` does.
+  match res { #capacityOverflow(_) -> (a, u32_max()), #nodeOutOfBounds(_, _) -> (a, u32_max()), pair -> pair }
+}
+
+/// Returns the item stored at [id], or [#none] when out of bounds, in `$O(1)$`.
+///
+/// Mirrors `Arena::get`.
+///
+/// ## Params
+/// - [a]: Arena to read from.
+/// - [id]: Zero-based raw handle.
+///
+/// ## Returns
+/// Stored value at [id], or [#none] when `id < 0 || id >= a.items.len`.
+arena_get(a: Arena, id: int) -> int | #none = if id < 0 || id >= a.items.len { #none } else {
+  // The bounds check above means this fallback never fires.
+  a.items[id] else _ -> #none
+};
+
+/// Replaces the item stored at [id] with [value] in-place (`RC=1`), mirroring `get_mut`.
+///
+/// ## Params
+/// - [a]: Owned arena to update.
+/// - [id]: Zero-based raw handle.
+/// - [value]: New element value.
+///
+/// ## Returns
+/// Updated [Arena] when [id] is valid, or [#none] when out of bounds.
+arena_set(a: Arena, id: int, value: int) -> Arena | #none = if id < 0 || id >= a.items.len { #none } else {
+  Arena(items: set_int(a.items, id, value))
+};
+
+/// Returns the underlying contiguous slice of items in allocation order.
+///
+/// Mirrors `Arena::as_slice` and `Arena::values`.
+///
+/// ## Params
+/// - [a]: Arena to inspect.
+///
+/// ## Returns
+/// Contiguous array of stored elements.
+arena_as_slice(a: Arena) -> [int] = a.items;
+
+/// Returns all stored values in deterministic ascending handle order.
+///
+/// Mirrors `Arena::values`.
+///
+/// ## Params
+/// - [a]: Arena to inspect.
+///
+/// ## Returns
+/// Array of all stored values.
+arena_values(a: Arena) -> [int] = a.items;
+
+/// Enumerates `(id, item)` pairs in deterministic ascending handle order (`$O(n)$`).
+///
+/// Mirrors `Arena::iter_enumerated`.
+///
+/// ## Params
+/// - [a]: Arena to enumerate.
+///
+/// ## Returns
+/// Array of `(raw_id, value)` pairs for `0 <= raw_id < a.items.len`.
+arena_iter_enumerated(a: Arena) -> [(int, int)] = loop i {
+  initial .out: [(int, int)] = [];
+  while i < a.items.len;
+  // Pair each zero-based handle with its stored value in allocation order.
+  v = a.items[i] else _ -> 0;
+  out' = out.push((i, v));
+}.out;
+
+/// Checks exact structural equality of two [Arena] instances.
+///
+/// Mirrors `impl PartialEq for Arena`.
+///
+/// ## Params
+/// - [a]: First arena.
+/// - [b]: Second arena.
+///
+/// ## Returns
+/// `true` iff both arenas contain identical item sequences.
+arena_eq(a: Arena, b: Arena) -> bool = ints_eq(a.items, b.items);
+
+/// Contiguous owning arena storing `Utf8String` values addressed by `u32` handles.
+///
+/// Mirrors `zed_ds::Arena<I, String>` for string payloads.
+///
+/// ## Fields
+/// - [items]: Flat array storing allocated strings in insertion order.
+struct StrArena { items: [Utf8String] }
+
+/// Creates an empty [StrArena].
+///
+/// ## Returns
+/// An empty [StrArena].
+str_arena_new() -> StrArena = StrArena(items: []);
+
+/// Creates an empty [StrArena] with capacity hint [cap].
+///
+/// ## Params
+/// - [cap]: Capacity hint for API parity.
+///
+/// ## Returns
+/// An empty [StrArena].
+str_arena_with_capacity(cap: int) -> StrArena {
+  // Zed arrays have no reserved capacity, so the hint is accepted and ignored.
+  _ = cap;
+  StrArena(items: [])
+}
+
+/// Returns the number of strings stored in [a].
+///
+/// ## Params
+/// - [a]: String arena to inspect.
+///
+/// ## Returns
+/// Count of allocated strings.
+str_arena_len(a: StrArena) -> int = a.items.len;
+
+/// Returns `true` when [a] holds no strings.
+///
+/// ## Params
+/// - [a]: String arena to inspect.
+///
+/// ## Returns
+/// `true` iff `a.items.len == 0`.
+str_arena_is_empty(a: StrArena) -> bool = a.items.len == 0;
+
+/// Allocates [value] in [a], returning `(next_arena, id)` or [#capacityOverflow].
+///
+/// ## Params
+/// - [a]: Owned string arena.
+/// - [value]: String to store.
+///
+/// ## Returns
+/// `(next_arena, raw_id)` on success.
+///
+/// ## Fails
+/// - [#capacityOverflow]: When `a.items.len >= u32_max()`.
+str_arena_try_push(a: StrArena, value: Utf8String) -> (StrArena, int) | DsError {
+  // Guard against exhausting the 32-bit handle range.
+  checked = checked_arena_next_id(a.items.len);
+  match checked {
+    #capacityOverflow(what) -> #capacityOverflow(what),
+    #nodeOutOfBounds(n, c) -> #nodeOutOfBounds(n, c),
+    // The new handle is the old length.
+    raw -> (StrArena(items: a.items.push(value)), raw),
+  }
+}
+
+/// Allocates [value] in [a], returning sentinel `u32::MAX` on overflow.
+///
+/// ## Params
+/// - [a]: Owned string arena.
+/// - [value]: String to store.
+///
+/// ## Returns
+/// `(next_arena, raw_id)` on success, or `(a, u32_max())` on overflow.
+str_arena_push(a: StrArena, value: Utf8String) -> (StrArena, int) {
+  // Mirror Arena::push sentinel behavior on overflow.
+  res = str_arena_try_push(a, value);
+  match res { #capacityOverflow(_) -> (a, u32_max()), #nodeOutOfBounds(_, _) -> (a, u32_max()), pair -> pair }
+}
+
+/// Returns the string stored at [id], or [#none] when out of bounds.
+///
+/// ## Params
+/// - [a]: String arena to query.
+/// - [id]: Zero-based raw handle.
+///
+/// ## Returns
+/// Stored string or [#none].
+str_arena_get(a: StrArena, id: int) -> Utf8String | #none = if id < 0 || id >= a.items.len { #none } else {
+  // The bounds check above means this fallback never fires.
+  a.items[id] else _ -> #none
+};
+
+/// Replaces the string at [id] with [value] in-place (`RC=1`).
+///
+/// ## Params
+/// - [a]: Owned string arena.
+/// - [id]: Zero-based raw handle.
+/// - [value]: Replacement string.
+///
+/// ## Returns
+/// Updated [StrArena] or [#none] when out of bounds.
+str_arena_set(a: StrArena, id: int, value: Utf8String) -> StrArena | #none = if id < 0 || id >= a.items.len {
+  #none
+} else { StrArena(items: set_str(a.items, id, value)) };
+
+/// Enumerates `(id, string)` pairs in deterministic ascending handle order.
+///
+/// ## Params
+/// - [a]: String arena to enumerate.
+///
+/// ## Returns
+/// Array of `(raw_id, text)` pairs.
+str_arena_iter_enumerated(a: StrArena) -> [(int, Utf8String)] = loop i {
+  initial .out: [(int, Utf8String)] = [];
+  while i < a.items.len;
+  // Collect handle and string value in ascending index order.
+  s = a.items[i] else _ -> "";
+  out' = out.push((i, s));
+}.out;
+
+/// Checks exact structural equality of two [StrArena] instances.
+///
+/// ## Params
+/// - [a]: First string arena.
+/// - [b]: Second string arena.
+///
+/// ## Returns
+/// `true` iff both arenas hold identical string sequences.
+str_arena_eq(a: StrArena, b: StrArena) -> bool = if a.items.len != b.items.len { false } else {
+  // Compare paired strings in ascending order.
+  loop i {
+    initial .eq = true;
+    while i < a.items.len && eq;
+    sa = a.items[i] else _ -> "";
+    sb = b.items[i] else _ -> "";
+    if sa != sb {
+      eq' = false;
+    };
+  }.eq
+};

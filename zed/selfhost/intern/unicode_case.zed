@@ -1,0 +1,127 @@
+//! UTF-8 Unicode scalar decoding and Unicode `char::to_lowercase` mapping for identifier case-and-underscore
+//! folding in `intern.rolling`.
+//!
+//! Decodes valid UTF-8 strings into exact Unicode scalar values (`0..=0x10FFFF`) and mirrors Rust
+//! `char::to_lowercase` for every scalar: single-scalar mappings come from the run table in
+//! `intern.unicode_case_table` (Unicode 18.0.0, the version used by the pinned Rust `core`), and the one
+//! multi-scalar mapping (`U+0130`) is handled in [fold_scalars].
+
+import intern.unicode_case_table.{unicode_lower_runs};
+
+/// Decodes a valid `Utf8String` into its exact array of Unicode scalar values in `$O(L)$`.
+///
+/// Reads raw UTF-8 code units via `.byte_at` and reconstructs 1-, 2-, 3-, and 4-byte UTF-8 sequences without
+/// intermediate string allocations.
+///
+/// ## Params
+/// - [text]: Valid UTF-8 string to decode.
+///
+/// ## Returns
+/// Array of Unicode scalar codepoints matching Rust `text.chars().map(|c| c as u32)`.
+utf8_decode_scalars(text: Utf8String) -> [int] {
+  n = text.byte_len;
+  loop {
+    initial i = 0;
+    initial .out: [int] = [];
+    while i < n;
+    b0 = text.byte_at(i) else _ -> 0;
+    if b0 < 128 {
+      // 1-byte ASCII sequence: 0xxxxxxx.
+      out' = out.push(b0);
+      i' = i + 1;
+    } else if b0 < 224 {
+      // 2-byte UTF-8 sequence: 110xxxxx 10xxxxxx.
+      b1 = text.byte_at(i + 1) else _ -> 128;
+      cp = bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63));
+      out' = out.push(cp);
+      i' = i + 2;
+    } else if b0 < 240 {
+      // 3-byte UTF-8 sequence: 1110xxxx 10xxxxxx 10xxxxxx.
+      b1 = text.byte_at(i + 1) else _ -> 128;
+      b2 = text.byte_at(i + 2) else _ -> 128;
+      cp = bitOr(bitOr(shl(bitAnd(b0, 15), 12), shl(bitAnd(b1, 63), 6)), bitAnd(b2, 63));
+      out' = out.push(cp);
+      i' = i + 3;
+    } else {
+      // 4-byte UTF-8 sequence: 11110xxx 10xxxxxx 10xxxxxx 10xxxxxx.
+      b1 = text.byte_at(i + 1) else _ -> 128;
+      b2 = text.byte_at(i + 2) else _ -> 128;
+      b3 = text.byte_at(i + 3) else _ -> 128;
+      cp = bitOr(
+        bitOr(shl(bitAnd(b0, 7), 18), shl(bitAnd(b1, 63), 12)),
+        bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63)),
+      );
+      out' = out.push(cp);
+      i' = i + 4;
+    };
+  }.out
+}
+
+/// Binary search over `runs[lo..hi]` for the index one past the last run whose start is `<= cp`.
+///
+/// ## Params
+/// - [runs]: `(lo, hi, delta, stride)` run table, sorted by run start.
+/// - [cp]: Unicode scalar to look up.
+/// - [lo]: Inclusive lower bound of the search window.
+/// - [hi]: Exclusive upper bound of the search window.
+///
+/// ## Returns
+/// Index one past the last run whose start is `<= cp`.
+local lower_run_count(runs: [(int, int, int, int)], cp: int, lo: int, hi: int) -> int = if lo >= hi {
+  lo
+} else {
+  mid = (lo + hi) div 2;
+  (mid_lo, _h, _d, _s) = runs[mid] else _ -> (0, 0, 0, 1);
+  // Runs are sorted by start, so keep the half that holds the last run starting at or before `cp`.
+  if mid_lo <= cp then lower_run_count(runs, cp, mid + 1, hi) else lower_run_count(runs, cp, lo, mid)
+};
+
+/// Maps Unicode scalar [cp] to its single-scalar lowercase using run table [runs] in `$O(\log R)$`.
+///
+/// ASCII is mapped directly, so [runs] may be empty when every scalar is ASCII. `U+0130` maps to itself here;
+/// its two-scalar lowercase is handled by [fold_scalars].
+///
+/// ## Params
+/// - [runs]: `(lo, hi, delta, stride)` run table from `unicode_lower_runs`.
+/// - [cp]: Input Unicode scalar codepoint.
+///
+/// ## Returns
+/// Lowercase scalar matching Rust `char::to_lowercase` for every single-scalar mapping.
+lowercase_with(runs: [(int, int, int, int)], cp: int) -> int = if cp < 128 {
+  // ASCII A..Z -> a..z.
+  if cp >= 65 && cp <= 90 then cp + 32 else cp
+} else {
+  // `k` is the number of runs starting at or before `cp`; run `k - 1` is the only candidate.
+  k = lower_run_count(runs, cp, 0, runs.len);
+  (run_lo, run_hi, delta, stride) = runs[k - 1] else _ -> (0, -1, 0, 1);
+  // In a stride-2 run only every second scalar (the uppercase of each pair) maps.
+  if cp <= run_hi && (cp - run_lo) mod stride == 0 then cp + delta else cp
+};
+
+/// Decodes [text], drops all `'_'` (`95`), and lowercases every Unicode scalar.
+///
+/// Matches Rust `text.chars().filter(|&c| c != '_').flat_map(char::to_lowercase)`.
+///
+/// ## Params
+/// - [text]: Input UTF-8 string.
+///
+/// ## Returns
+/// Array of folded lowercase Unicode scalar codepoints.
+fold_scalars(text: Utf8String) -> [int] {
+  raw = utf8_decode_scalars(text);
+  // One scalar per byte means the text is all ASCII, so the run table is not needed.
+  runs = if raw.len == text.byte_len then [] else unicode_lower_runs();
+  loop i {
+    initial .out: [int] = [];
+    while i < raw.len;
+    cp = raw[i] else _ -> 0;
+    if cp != 95 {
+      if cp == 304 {
+        // SpecialCasing: U+0130 ('İ') lowercases to 'i' (105) + U+0307 (775).
+        out' = out.push(105).push(775);
+      } else {
+        out' = out.push(lowercase_with(runs, cp));
+      };
+    };
+  }.out
+}

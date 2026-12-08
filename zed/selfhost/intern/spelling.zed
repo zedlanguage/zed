@@ -1,0 +1,440 @@
+//! `$O(L)$` prefix-hash deletion-neighborhood [`SpellingIndex`] for deterministic typo suggestions.
+//!
+//! Mirrors `crates/zed-intern/src/spelling/mod.rs`: each indexed symbol of Unicode scalar length `$L$`
+//! inserts up to `$2L + 2$` integer keys derived in `$O(L)$` from Mersenne-prime rolling prefix hashes into a
+//! unified flat-arena iterative AVL forest ([OrderedBuckets]), supporting exact, single-slip edit
+//! (insert/delete/substitute/transpose), and case-and-underscore folded queries ranked deterministically by
+//! `(distance, text, sym)`.
+
+import intern.interner.{
+  StringInterner,
+  SymId,
+  interner_byte_len,
+  interner_iter,
+  interner_len,
+  interner_resolve,
+};
+
+import intern.rolling.{
+  PrefixHash,
+  hash_folded,
+  prefix_hash_char_len,
+  prefix_hash_char_val_at,
+  prefix_hash_delete_at,
+  prefix_hash_full_hash,
+  prefix_hash_new,
+};
+
+import intern.spelling.buckets.{
+  OrderedBuckets,
+  SpellingKey,
+  ordered_buckets_clear,
+  ordered_buckets_has_capacity_for,
+  ordered_buckets_insert,
+  ordered_buckets_new,
+  ordered_buckets_remove,
+  ordered_buckets_with_capacity,
+  spelling_key_del,
+  spelling_key_del_at,
+  spelling_key_exact,
+  spelling_key_folded,
+};
+
+import intern.spelling.query.{collect_matches};
+
+import intern.spelling.query_scope.{QueryCtx};
+
+import intern.spelling.rank.{Suggestion, top_matches_into_one, top_matches_into_vec};
+
+import intern.sym_set.{
+  SymSet,
+  sym_set_clear,
+  sym_set_contains,
+  sym_set_insert,
+  sym_set_is_empty,
+  sym_set_iter,
+  sym_set_len,
+  sym_set_new,
+  sym_set_remove,
+  sym_set_with_capacity,
+};
+
+/// `$O(L)$` prefix-hash spelling index supporting deterministic typo suggestions.
+///
+/// Mirrors `zed_intern::SpellingIndex`.
+///
+/// ## Fields
+/// - [buckets]: Unified flat-arena AVL forest storing `Exact`, `Del`, `DelAt`, and `Folded` keys.
+/// - [indexed]: Dense [SymSet] recording every symbol currently indexed.
+struct SpellingIndex { buckets: OrderedBuckets, indexed: SymSet }
+
+/// Creates an empty [SpellingIndex].
+///
+/// Mirrors `SpellingIndex::new`.
+///
+/// ## Returns
+/// Empty spelling index.
+spelling_index_new() -> SpellingIndex = SpellingIndex(buckets: ordered_buckets_new(), indexed: sym_set_new());
+
+/// Creates an empty [SpellingIndex] sized for [symbols] entries and [approx_total_chars] scalars.
+///
+/// Mirrors `SpellingIndex::with_capacity`.
+///
+/// ## Params
+/// - [symbols]: Expected number of symbols to index.
+/// - [approx_total_chars]: Estimated sum of Unicode scalar lengths across symbols.
+///
+/// ## Returns
+/// Empty [SpellingIndex].
+spelling_index_with_capacity(symbols: int, approx_total_chars: int) -> SpellingIndex {
+  // Capacity hint of about two keys per scalar plus two per symbol; it does not change results.
+  est = approx_total_chars * 2 + symbols * 2;
+  SpellingIndex(buckets: ordered_buckets_with_capacity(est), indexed: sym_set_with_capacity(symbols))
+}
+
+/// Returns the number of distinct symbols indexed in [idx] in `$O(1)$`.
+///
+/// Mirrors `SpellingIndex::len`.
+///
+/// ## Params
+/// - [idx]: Spelling index to inspect.
+///
+/// ## Returns
+/// Indexed symbol count.
+spelling_index_len(idx: SpellingIndex) -> int = sym_set_len(idx.indexed);
+
+/// Returns `true` when no symbols are indexed in [idx].
+///
+/// Mirrors `SpellingIndex::is_empty`.
+///
+/// ## Params
+/// - [idx]: Spelling index to inspect.
+///
+/// ## Returns
+/// `true` iff `spelling_index_len(idx) == 0`.
+spelling_index_is_empty(idx: SpellingIndex) -> bool = sym_set_is_empty(idx.indexed);
+
+/// Returns `true` if [sym] has been inserted into [idx].
+///
+/// Mirrors `SpellingIndex::contains`.
+///
+/// ## Params
+/// - [idx]: Spelling index to query.
+/// - [sym]: Symbol handle to test.
+///
+/// ## Returns
+/// `true` iff [sym] is indexed.
+spelling_index_contains(idx: SpellingIndex, sym: SymId) -> bool = sym_set_contains(idx.indexed, sym);
+
+/// Removes all indexed entries from [idx].
+///
+/// Mirrors `SpellingIndex::clear`.
+///
+/// ## Params
+/// - [idx]: Spelling index to clear.
+///
+/// ## Returns
+/// Empty [SpellingIndex].
+spelling_index_clear(idx: SpellingIndex) -> SpellingIndex = SpellingIndex(
+  buckets: ordered_buckets_clear(idx.buckets),
+  indexed: sym_set_clear(idx.indexed),
+);
+
+/// Applies one insert or remove operation on [buckets] for [key] and [sym].
+///
+/// Mirrors `SpellingIndex::mutate_key`.
+///
+/// ## Params
+/// - [buckets]: Owned ordered buckets forest.
+/// - [it]: Owning string interner.
+/// - [key]: Bucket key.
+/// - [sym]: Symbol handle.
+/// - [is_insert]: `true` to insert, `false` to remove.
+///
+/// ## Returns
+/// Updated [OrderedBuckets].
+local mutate_key(
+  buckets: OrderedBuckets,
+  it: StringInterner,
+  key: SpellingKey,
+  sym: SymId,
+  is_insert: bool,
+) -> OrderedBuckets = if is_insert { ordered_buckets_insert(buckets, it, key, sym) } else {
+  // Removal walks the same keys as insertion, so both share `apply_symbol_keys`.
+  ordered_buckets_remove(buckets, it, key, sym)
+};
+
+/// Inserts or removes all `$2L + 2$` spelling keys derived from [text] and [ph].
+///
+/// Mirrors `SpellingIndex::apply_symbol_keys`:
+/// - `Exact(L, full_hash)`
+/// - Coalesced `Del(L - 1, delete_at(i))` (skipping consecutive identical scalars)
+/// - Positioned `DelAt(L, i, delete_at(i))`
+/// - `Folded(folded_len, folded_hash)` for non-empty text
+///
+/// ## Params
+/// - [buckets0]: Owned ordered buckets forest.
+/// - [it]: Owning string interner.
+/// - [text]: Resolved symbol text.
+/// - [ph]: Precomputed [PrefixHash] of [text].
+/// - [sym]: Symbol handle.
+/// - [is_insert]: `true` to insert keys, `false` to remove keys.
+///
+/// ## Returns
+/// Updated [OrderedBuckets].
+local apply_symbol_keys(
+  buckets0: OrderedBuckets,
+  it: StringInterner,
+  text: Utf8String,
+  ph: PrefixHash,
+  sym: SymId,
+  is_insert: bool,
+) -> OrderedBuckets {
+  // `Exact` posting: one key on the full-word hash.
+  len = prefix_hash_char_len(ph);
+  b1 = mutate_key(buckets0, it, spelling_key_exact(len, prefix_hash_full_hash(ph)), sym, is_insert);
+  // Every deletion leaves `L - 1` scalars; an empty text has no deletion keys.
+  del_len = if len > 0 then len - 1 else 0;
+  // Visit each scalar position `i`; `b` accumulates the updated forest.
+  b2 = loop i {
+    initial .b = b1;
+    while i < len;
+    // Hash of the text with scalar `i` removed, derived in `$O(1)$` from the prefix hashes.
+    h_del = prefix_hash_delete_at(ph, i);
+    // Coalesce consecutive identical characters for Del while keeping all DelAt positions. Deleting either of
+    // two equal neighbors gives the same text, so one `Del` key covers the run. `Del` keys find insertions
+    // and deletions; positioned `DelAt` keys find substitutions.
+    ba = if i == 0 || prefix_hash_char_val_at(ph, i) != prefix_hash_char_val_at(ph, i - 1) {
+      mutate_key(b, it, spelling_key_del(del_len, h_del), sym, is_insert)
+    } else { b };
+    b' = mutate_key(ba, it, spelling_key_del_at(len, i, h_del), sym, is_insert);
+  }.b;
+  // `Folded` posting: only non-empty text gets one, matching the node budget estimate.
+  if text.byte_len > 0 {
+    (flen, fhash) = hash_folded(text);
+    mutate_key(b2, it, spelling_key_folded(flen, fhash), sym, is_insert)
+  } else { b2 }
+}
+
+/// Atomically indexes [sym] using its text from [it].
+///
+/// Mirrors `SpellingIndex::insert`: returns `(idx, false)` without mutating if [sym] is unknown, already
+/// indexed, or would exceed the 32-bit posting arena capacity.
+///
+/// ## Params
+/// - [idx]: Owned spelling index.
+/// - [it]: Owning string interner.
+/// - [sym]: Symbol handle to index.
+///
+/// ## Returns
+/// Pair `(next_index, newly_inserted)`.
+spelling_index_insert(idx: SpellingIndex, it: StringInterner, sym: SymId) -> (
+  SpellingIndex,
+  bool,
+) = match interner_resolve(it, sym) {
+  // A handle the interner cannot resolve is never indexed.
+  #none -> (idx, false),
+  // Indexing an already indexed symbol is a no-op.
+  text -> if sym_set_contains(idx.indexed, sym) { (idx, false) } else {
+    // Hash the prefixes once; every key below derives from them.
+    ph = prefix_hash_new(text);
+    has_folded = text.byte_len > 0;
+    // Check the 32-bit node budget before any change, so a full arena leaves the index untouched.
+    if !ordered_buckets_has_capacity_for(idx.buckets, prefix_hash_char_len(ph), has_folded) {
+      (idx, false)
+    } else {
+      // Record membership, then post every key for the symbol.
+      (indexed1, _added) = sym_set_insert(idx.indexed, sym);
+      b1 = apply_symbol_keys(idx.buckets, it, text, ph, sym, true);
+      (SpellingIndex(buckets: b1, indexed: indexed1), true)
+    }
+  },
+};
+
+/// Removes [sym] from [idx], reclaiming its AVL posting slots onto the free list.
+///
+/// Mirrors `SpellingIndex::remove`.
+///
+/// ## Params
+/// - [idx]: Owned spelling index.
+/// - [it]: Owning string interner.
+/// - [sym]: Symbol handle to remove.
+///
+/// ## Returns
+/// Pair `(next_index, was_removed)`.
+spelling_index_remove(idx: SpellingIndex, it: StringInterner, sym: SymId) -> (
+  SpellingIndex,
+  bool,
+) = match interner_resolve(it, sym) {
+  // A handle the interner cannot resolve was never indexed.
+  #none -> (idx, false),
+  text -> {
+    // Only an indexed symbol has keys to remove; they are re-derived from its text.
+    (indexed1, existed) = sym_set_remove(idx.indexed, sym);
+    if !existed { (idx with { indexed = indexed1 }, false) } else {
+      ph = prefix_hash_new(text);
+      b1 = apply_symbol_keys(idx.buckets, it, text, ph, sym, false);
+      (SpellingIndex(buckets: b1, indexed: indexed1), true)
+    }
+  },
+};
+
+/// Builds a [SpellingIndex] containing every symbol currently in [it].
+///
+/// Mirrors `SpellingIndex::from_interner`.
+///
+/// ## Params
+/// - [it]: Owning string interner.
+///
+/// ## Returns
+/// Populated [SpellingIndex].
+spelling_index_from_interner(it: StringInterner) -> SpellingIndex {
+  // Index every interned symbol in id order; `idx` accumulates the index.
+  entries = interner_iter(it);
+  init = spelling_index_with_capacity(interner_len(it), interner_byte_len(it));
+  loop i {
+    initial .idx = init;
+    while i < entries.len;
+    // The index is in range here; the `-1` fallback id does not resolve, so insert would skip it.
+    (sym, _text) = entries[i] else _ -> (SymId(raw: -1), "");
+    (idx1, _ok) = spelling_index_insert(idx, it, sym);
+    idx' = idx1;
+  }.idx
+}
+
+/// Builds a [SpellingIndex] containing only the symbols present in [visible].
+///
+/// Mirrors `SpellingIndex::from_subset`.
+///
+/// ## Params
+/// - [it]: Owning string interner.
+/// - [visible]: Subset of symbols to index.
+///
+/// ## Returns
+/// Populated [SpellingIndex].
+spelling_index_from_subset(it: StringInterner, visible: SymSet) -> SpellingIndex {
+  // Index only the visible symbols, in ascending id order.
+  syms = sym_set_iter(visible);
+  init = spelling_index_with_capacity(syms.len, syms.len * 8);
+  loop i {
+    initial .idx = init;
+    while i < syms.len;
+    // The index is in range here; the `-1` fallback id does not resolve, so insert would skip it.
+    sym = syms[i] else _ -> SymId(raw: -1);
+    (idx1, _ok) = spelling_index_insert(idx, it, sym);
+    idx' = idx1;
+  }.idx
+}
+
+/// Test-only hook: directly inserts [sym] into bucket [key], to test that hash-collision decoys are rejected.
+///
+/// It has no public Rust counterpart; it mirrors the crate-private
+/// `index.buckets.insert(&interner, key, sym)` calls in `crates/zed-intern/src/spelling/tests.rs:190-194`. It
+/// is public only so the differential tests can reach it, and `@docHidden` keeps it out of the public API
+/// docs. Do not call it outside tests.
+///
+/// ## Params
+/// - [idx]: Owned spelling index.
+/// - [it]: Owning string interner.
+/// - [key]: Explicit [SpellingKey] bucket to inject into.
+/// - [sym]: Symbol handle to insert into that bucket.
+///
+/// ## Returns
+/// Updated [SpellingIndex].
+@docHidden
+spelling_index_inject_bucket_key(
+  idx: SpellingIndex,
+  it: StringInterner,
+  key: SpellingKey,
+  sym: SymId,
+) -> SpellingIndex = SpellingIndex(
+  buckets: ordered_buckets_insert(idx.buckets, it, key, sym),
+  indexed: idx.indexed,
+);
+
+/// Returns up to [max_results] deterministic suggestions for [query].
+///
+/// Mirrors `SpellingIndex::suggest`, ranking by `(distance, text, sym)`.
+///
+/// ## Params
+/// - [idx]: Spelling index to search.
+/// - [it]: Owning string interner.
+/// - [query]: Query string.
+/// - [max_results]: Maximum suggestions to return.
+///
+/// ## Returns
+/// Sorted `[Suggestion]` array of length `<= max_results`.
+spelling_index_suggest(
+  idx: SpellingIndex,
+  it: StringInterner,
+  query: Utf8String,
+  max_results: int,
+) -> [Suggestion] = if max_results <= 0 || spelling_index_is_empty(idx) { [] } else {
+  // Full query: exact matches are included; keep at most `max_results` ranked matches.
+  ctx = QueryCtx(interner: it, query:, visible: #none, include_exact: true);
+  top_matches_into_vec(collect_matches(idx.buckets, idx.indexed, ctx, max_results), it)
+};
+
+/// Returns up to [max_results] non-exact typo suggestions (`distance > 0`) for [query].
+///
+/// Mirrors `SpellingIndex::suggest_typos`.
+///
+/// ## Params
+/// - [idx]: Spelling index to search.
+/// - [it]: Owning string interner.
+/// - [query]: Query string.
+/// - [max_results]: Maximum suggestions to return.
+///
+/// ## Returns
+/// Sorted `[Suggestion]` array excluding exact matches.
+spelling_index_suggest_typos(
+  idx: SpellingIndex,
+  it: StringInterner,
+  query: Utf8String,
+  max_results: int,
+) -> [Suggestion] = if max_results <= 0 || spelling_index_is_empty(idx) { [] } else {
+  // Typo query: exact matches are excluded.
+  ctx = QueryCtx(interner: it, query:, visible: #none, include_exact: false);
+  top_matches_into_vec(collect_matches(idx.buckets, idx.indexed, ctx, max_results), it)
+};
+
+/// Returns the single highest-ranked suggestion for [query], or [#none].
+///
+/// Mirrors `SpellingIndex::nearest`.
+///
+/// ## Params
+/// - [idx]: Spelling index to search.
+/// - [it]: Owning string interner.
+/// - [query]: Query string.
+///
+/// ## Returns
+/// Best [Suggestion] or [#none].
+spelling_index_nearest(idx: SpellingIndex, it: StringInterner, query: Utf8String) -> Suggestion
+  | #none = if spelling_index_is_empty(idx) { #none } else {
+  // Keep only the single best-ranked match.
+  ctx = QueryCtx(interner: it, query:, visible: #none, include_exact: true);
+  top_matches_into_one(collect_matches(idx.buckets, idx.indexed, ctx, 1))
+};
+
+/// Returns the single highest-ranked suggestion for [query] restricted to [visible].
+///
+/// Mirrors `SpellingIndex::nearest_in_scope`.
+///
+/// ## Params
+/// - [idx]: Spelling index to search.
+/// - [it]: Owning string interner.
+/// - [query]: Query string.
+/// - [visible]: Active lexical scope filter.
+///
+/// ## Returns
+/// Best visible [Suggestion] or [#none].
+spelling_index_nearest_in_scope(
+  idx: SpellingIndex,
+  it: StringInterner,
+  query: Utf8String,
+  visible: SymSet,
+) -> Suggestion | #none = if spelling_index_is_empty(idx) || sym_set_is_empty(visible) { #none } else {
+  // Restrict candidates to the `visible` symbols.
+  ctx = QueryCtx(interner: it, query:, visible:, include_exact: true);
+  top_matches_into_one(collect_matches(idx.buckets, idx.indexed, ctx, 1))
+};

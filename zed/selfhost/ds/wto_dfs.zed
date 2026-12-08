@@ -1,0 +1,275 @@
+//! Iterative DFS + inline Tarjan DFS-LCA edge classifier and Ramalingam loop-nesting forest builder backing
+//! `ds.wto`.
+//!
+//! Mirrors `DfsForest`, `DfsBuilder`, and `LoopNestState` in `crates/zed-ds/src/wto.rs` (G. Ramalingam, ACM
+//! TOPLAS 21(2), 1999): `$O((V + E) \alpha(V))$` worst-case loop-nesting identification with zero recursion
+//! and intrusive flat-array edge lists.
+
+import ds.graph.{DiGraph};
+
+import ds.id.{NodeId, fill_bools, fill_ints, iota_ints, set_bool, set_int};
+
+import ds.union_find.{UnionFind, uf_find, uf_union, uf_with_len};
+
+/// Output of the single-pass iterative DFS + inline Tarjan DFS-LCA classifier.
+///
+/// Mirrors `DfsForest` in `crates/zed-ds/src/wto.rs`.
+///
+/// ## Fields
+/// - [vertex]: 1-indexed DFS preorder `-> NodeId` (`vertex[0]` is a sentinel).
+/// - [parent]: 1-indexed DFS tree parent (`0` for DFS roots).
+/// - [postorder]: DFS preorder numbers in strictly ascending finish order.
+/// - [back_head]: Intrusive list heads of back-edges `p -> y` indexed by `y`.
+/// - [back_src]: Source DFS numbers for back-edge nodes (`index 0` is sentinel).
+/// - [back_next]: Next intrusive pointer for back-edge nodes.
+/// - [cross_head]: Intrusive list heads of cross-edges `p -> y` bucketed at `LCA_T(p, y)`.
+/// - [cross_src]: Source DFS numbers `p` for cross-edge nodes.
+/// - [cross_dst]: Target DFS numbers `y` for cross-edge nodes.
+/// - [cross_next]: Next intrusive pointer for cross-edge nodes.
+struct DfsForest {
+  vertex: [NodeId],
+  parent: [int],
+  postorder: [int],
+  back_head: [int],
+  back_src: [int],
+  back_next: [int],
+  cross_head: [int],
+  cross_src: [int],
+  cross_dst: [int],
+  cross_next: [int],
+}
+
+/// Incremental builder state for [DfsForest].
+///
+/// Mirrors `DfsBuilder` in `crates/zed-ds/src/wto.rs`.
+///
+/// ## Fields
+/// - [dfn]: Dense `NodeId -> 1-based DFS number` (`0` = unvisited).
+/// - [vertex]: 1-indexed DFS preorder vertex handles.
+/// - [parent]: 1-indexed DFS tree parent numbers.
+/// - [postorder]: Ascending finish-order DFS numbers.
+/// - [on_stack]: Active DFS ancestor flags (`1..=V`).
+/// - [lca_uf]: Union-find forest tracking completed DFS subtrees for Tarjan LCA.
+/// - [lca_anc]: Highest ancestor representative for each `lca_uf` root.
+/// - [back_head]: Intrusive back-edge list heads.
+/// - [back_src]: Intrusive back-edge sources.
+/// - [back_next]: Intrusive back-edge next links.
+/// - [cross_head]: Intrusive cross-edge bucket heads.
+/// - [cross_src]: Intrusive cross-edge sources.
+/// - [cross_dst]: Intrusive cross-edge targets.
+/// - [cross_next]: Intrusive cross-edge next links.
+struct DfsBuilder {
+  dfn: [int],
+  vertex: [NodeId],
+  parent: [int],
+  postorder: [int],
+  on_stack: [bool],
+  lca_uf: UnionFind,
+  lca_anc: [int],
+  back_head: [int],
+  back_src: [int],
+  back_next: [int],
+  cross_head: [int],
+  cross_src: [int],
+  cross_dst: [int],
+  cross_next: [int],
+}
+
+/// Initializes a [DfsBuilder] for a graph of [n] vertices.
+///
+/// Mirrors `DfsBuilder::new`.
+///
+/// ## Params
+/// - [n]: Vertex count `$V$`.
+///
+/// ## Returns
+/// Ready [DfsBuilder] with sentinel slot `0` pre-populated.
+dfs_builder_new(n: int) -> DfsBuilder {
+  // DFS numbers start at 1, so every per-number array has `n + 1` slots and slot 0 is a sentinel.
+  cap = n + 1;
+  // `dfn[node] == 0` marks an unvisited node. Edge-list index 0 is the end-of-list marker, so each list array
+  // starts with one dummy entry. Each vertex starts as its own LCA set and its own set ancestor.
+  DfsBuilder(
+    dfn: fill_ints(n, 0),
+    vertex: [NodeId(raw: 0)],
+    parent: [0],
+    postorder: [],
+    on_stack: fill_bools(cap, false),
+    lca_uf: uf_with_len(cap),
+    lca_anc: iota_ints(cap),
+    back_head: fill_ints(cap, 0),
+    back_src: [0],
+    back_next: [0],
+    cross_head: fill_ints(cap, 0),
+    cross_src: [0],
+    cross_dst: [0],
+    cross_next: [0],
+  )
+}
+
+/// Discovers vertex [node] under DFS parent [par_dfn] and marks it on the stack.
+///
+/// Mirrors `DfsBuilder::push_node`.
+///
+/// ## Params
+/// - [b]: Owned DFS builder.
+/// - [node]: Newly discovered vertex handle.
+/// - [par_dfn]: 1-based DFS number of tree parent (`0` for roots).
+///
+/// ## Returns
+/// Pair `(updated_builder, assigned_dfn)`.
+local dfs_push_node(b: DfsBuilder, node: NodeId, par_dfn: int) -> (DfsBuilder, int) {
+  id = b.vertex.len;
+  // The new vertex takes the next DFS number and is on the active path until it finishes.
+  b1 = b with {
+    dfn = set_int(b.dfn, node.raw, id),
+    vertex = b.vertex.push(node),
+    parent = b.parent.push(par_dfn),
+    on_stack = set_bool(b.on_stack, id, true),
+  };
+  (b1, id)
+}
+
+/// Records one non-tree edge `u_dfn -> v_dfn` as either a back-edge or LCA-bucketed cross-edge.
+///
+/// ## Params
+/// - [b]: Owned DFS builder.
+/// - [u_dfn]: Source vertex DFS number.
+/// - [v_dfn]: Already-visited target vertex DFS number.
+///
+/// ## Returns
+/// Updated [DfsBuilder].
+local dfs_record_nontree_edge(b: DfsBuilder, u_dfn: int, v_dfn: int) -> DfsBuilder = if b.on_stack[v_dfn]
+  else _ -> false {
+  // Back-edge u_dfn -> v_dfn (v_dfn is an active ancestor or self-loop).
+  idx = b.back_src.len;
+  // Prepend the edge to the intrusive list headed at `back_head[v_dfn]`; the old head becomes its successor.
+  b with {
+    back_head = set_int(b.back_head, v_dfn, idx),
+    back_src = b.back_src.push(u_dfn),
+    back_next = b.back_next.push(b.back_head[v_dfn] else _ -> 0),
+  }
+} else if v_dfn < u_dfn {
+  // Cross-edge u_dfn -> v_dfn: compute LCA_T(u, v) via Tarjan's online union-find.
+  (uf1, rep) = uf_find(b.lca_uf, v_dfn);
+  lca = b.lca_anc[rep] else _ -> 0;
+  if b.on_stack[lca] else _ -> false {
+    idx = b.cross_src.len;
+    // Bucket the edge at its LCA, prepending to the intrusive list headed at `cross_head[lca]`.
+    b with {
+      lca_uf = uf1,
+      cross_head = set_int(b.cross_head, lca, idx),
+      cross_src = b.cross_src.push(u_dfn),
+      cross_dst = b.cross_dst.push(v_dfn),
+      cross_next = b.cross_next.push(b.cross_head[lca] else _ -> 0),
+    }
+  } else {
+    // The LCA is off the stack only when `v` lies in an earlier DFS tree; then no loop contains the edge, and
+    // only the compressed union-find paths are kept, as in the Rust code.
+    b with { lca_uf = uf1 }
+  }
+} else { b };
+
+/// Finalizes DFS post-visit for [u_dfn], recording postorder and merging into parent LCA set.
+///
+/// ## Params
+/// - [b]: Owned DFS builder.
+/// - [u_dfn]: Finishing vertex's DFS number.
+///
+/// ## Returns
+/// Updated [DfsBuilder].
+local dfs_finish_node(b: DfsBuilder, u_dfn: int) -> DfsBuilder {
+  on1 = set_bool(b.on_stack, u_dfn, false);
+  po1 = b.postorder.push(u_dfn);
+  p_dfn = b.parent[u_dfn] else _ -> 0;
+  if p_dfn != 0 {
+    (uf1, rep) = uf_union(b.lca_uf, p_dfn, u_dfn);
+    anc1 = set_int(b.lca_anc, rep, p_dfn);
+    // Merge the finished vertex into its parent's set; the set's representative maps to the parent.
+    b with { postorder = po1, on_stack = on1, lca_uf = uf1, lca_anc = anc1 }
+  } else {
+    // A DFS root has no parent set to merge into.
+    b with { postorder = po1, on_stack = on1 }
+  }
+}
+
+/// Explores all unvisited vertices reachable from [root] iteratively with inline LCA classification.
+///
+/// Mirrors `DfsBuilder::visit_root`.
+///
+/// ## Params
+/// - [b0]: Owned DFS builder.
+/// - [g]: Directed graph.
+/// - [root]: Root vertex handle to explore.
+///
+/// ## Returns
+/// Updated [DfsBuilder].
+dfs_visit_root(b0: DfsBuilder, g: DiGraph, root: NodeId) -> DfsBuilder = if (b0.dfn[root.raw] else _ -> 0)
+  != 0 { b0 } else {
+  // Number the root, then run an explicit-stack DFS so deep graphs cannot overflow the call stack.
+  (b_init, r_dfn) = dfs_push_node(b0, root, 0);
+  loop {
+    // The three stacks move together: node `stk_u`, its DFS number `stk_d`, and the next edge `stk_e`.
+    initial .b = b_init;
+    initial stk_u: [int] = [root.raw];
+    initial stk_d: [int] = [r_dfn];
+    initial stk_e: [int] = [0];
+    while stk_u.len > 0;
+    top = stk_u.len - 1;
+    u = stk_u[top] else _ -> 0;
+    u_dfn = stk_d[top] else _ -> 0;
+    e_idx = stk_e[top] else _ -> 0;
+    // The out-edges of `u` are `targets[offsets[u]..offsets[u + 1]]` in the CSR layout.
+    off0 = g.offsets[u] else _ -> 0;
+    off1 = g.offsets[u + 1] else _ -> off0;
+    // Phase 1: `u` has an unexplored edge; advance its cursor before handling the edge.
+    if e_idx < off1 - off0 {
+      v = g.targets[off0 + e_idx] else _ -> NodeId(raw: 0);
+      se1 = set_int(stk_e, top, e_idx + 1);
+      v_dfn = b.dfn[v.raw] else _ -> 0;
+      // Tree edge: number `v` and descend into it.
+      if v_dfn == 0 {
+        (b1, next_dfn) = dfs_push_node(b, v, u_dfn);
+        b' = b1;
+        stk_u' = stk_u.push(v.raw);
+        stk_d' = stk_d.push(next_dfn);
+        stk_e' = se1.push(0);
+      } else {
+        // Non-tree edge to a visited vertex: record it as a back edge or a cross edge.
+        b' = dfs_record_nontree_edge(b, u_dfn, v_dfn);
+        stk_e' = se1;
+      };
+    } else {
+      // Phase 2: every edge of `u` is explored; pop it and finish its post-visit.
+      (su, _u) = stk_u.pop() else _ -> ([], 0);
+      (sd, _d) = stk_d.pop() else _ -> ([], 0);
+      (se, _e) = stk_e.pop() else _ -> ([], 0);
+      stk_u' = su;
+      stk_d' = sd;
+      stk_e' = se;
+      b' = dfs_finish_node(b, u_dfn);
+    };
+  }.b
+};
+
+/// Finalizes [b] into an immutable [DfsForest].
+///
+/// Mirrors `DfsBuilder::finish`.
+///
+/// ## Params
+/// - [b]: Completed DFS builder.
+///
+/// ## Returns
+/// Finalized [DfsForest].
+dfs_finish(b: DfsBuilder) -> DfsForest = DfsForest(
+  vertex: b.vertex,
+  parent: b.parent,
+  postorder: b.postorder,
+  back_head: b.back_head,
+  back_src: b.back_src,
+  back_next: b.back_next,
+  cross_head: b.cross_head,
+  cross_src: b.cross_src,
+  cross_dst: b.cross_dst,
+  cross_next: b.cross_next,
+);

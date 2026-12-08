@@ -1,0 +1,328 @@
+//! Iterative disjoint-set union-find with path halving and union by rank.
+//!
+//! Mirrors `crates/zed-ds/src/union_find.rs` (Tarjan & van Leeuwen, JACM 31(2), 1984): iterative path halving
+//! with union by rank yields amortized `$O(\alpha(n))$` per `find`/`union`, `$O(\log n)$` worst-case
+//! immutable lookups, deterministic smaller-root tie-breaking on equal rank, and mutation-free mathematical
+//! partition equality (`uf_eq`).
+
+import ds.error.{DsError, ds_error_capacity_overflow};
+
+import ds.id.{fill_ints, iota_ints, set_int, u32_max};
+
+/// Validates that [len] can allocate a fresh union-find element below `u32::MAX`.
+///
+/// Mirrors `checked_uf_next_id` in `crates/zed-ds/src/union_find.rs`, reserving `$2^{32} - 1$` as a sentinel
+/// handle.
+///
+/// ## Params
+/// - [len]: Current element count of the forest.
+///
+/// ## Returns
+/// Next element ID when `$0 \le \text{len} < 2^{32} - 1$`.
+///
+/// ## Fails
+/// - [#capacityOverflow]: When `len < 0 || len >= u32_max()`.
+checked_uf_next_id(len: int) -> int | DsError = if len < 0
+  || len >= u32_max() then ds_error_capacity_overflow("union_find") else len;
+
+/// Disjoint-set forest over dense element IDs `0..len`.
+///
+/// Mirrors `zed_ds::UnionFind`. Equal-rank merges deterministically choose the smaller root ID as canonical
+/// winner.
+///
+/// ## Fields
+/// - [parent]: Parent pointer array (`parent[r] == r` iff `r` is a root).
+/// - [rank]: Upper bound on tree height for union-by-rank balancing (`0..=255`).
+struct UnionFind { parent: [int], rank: [int] }
+
+/// Creates an empty [UnionFind] forest.
+///
+/// Mirrors `UnionFind::new`.
+///
+/// ## Returns
+/// Empty forest with zero elements.
+uf_new() -> UnionFind = UnionFind(parent: [], rank: []);
+
+/// Creates a [UnionFind] forest of [n] singleton sets `0..n` (clamped to `u32::MAX - 1`).
+///
+/// Mirrors `UnionFind::with_len`.
+///
+/// ## Params
+/// - [n]: Desired number of singleton elements.
+///
+/// ## Returns
+/// Forest with `parent[i] == i` and `rank[i] == 0` for every element `i`.
+uf_with_len(n: int) -> UnionFind {
+  // Ids stay below `u32::MAX`, which is reserved as a sentinel.
+  max_len = u32_max() - 1;
+  clamped = if n <= 0 then 0 else if n > max_len then max_len else n;
+  UnionFind(parent: iota_ints(clamped), rank: fill_ints(clamped, 0))
+}
+
+/// Returns the number of elements in [uf] in `$O(1)$` time.
+///
+/// Mirrors `UnionFind::len`.
+///
+/// ## Params
+/// - [uf]: Forest to inspect.
+///
+/// ## Returns
+/// Total number of elements `uf.parent.len`.
+uf_len(uf: UnionFind) -> int = uf.parent.len;
+
+/// Returns `true` when [uf] contains no elements.
+///
+/// Mirrors `UnionFind::is_empty`.
+///
+/// ## Params
+/// - [uf]: Forest to inspect.
+///
+/// ## Returns
+/// `true` iff `uf.parent.len == 0`.
+uf_is_empty(uf: UnionFind) -> bool = uf.parent.len == 0;
+
+/// Adds a fresh singleton element and returns `(next_uf, id)` or [#capacityOverflow].
+///
+/// Mirrors `UnionFind::make_set`.
+///
+/// ## Params
+/// - [uf]: Owned union-find forest.
+///
+/// ## Returns
+/// Pair `(next_uf, id)` where `id` is the newly allocated singleton root.
+///
+/// ## Fails
+/// - [#capacityOverflow]: When `uf.parent.len >= u32_max()`.
+uf_make_set(uf: UnionFind) -> (UnionFind, int) | DsError {
+  checked = checked_uf_next_id(uf.parent.len);
+  // Forward the error variants unchanged; an id means the new element is its own root.
+  match checked {
+    #capacityOverflow(what) -> #capacityOverflow(what),
+    #nodeOutOfBounds(n, c) -> #nodeOutOfBounds(n, c),
+    id -> (UnionFind(parent: uf.parent.push(id), rank: uf.rank.push(0)), id),
+  }
+}
+
+/// Finds the canonical representative of [x] using iterative path halving (`$O(\alpha(n))$`).
+///
+/// Mirrors `UnionFind::find`. Out-of-range inputs return `(uf, x)` unchanged.
+///
+/// ## Params
+/// - [uf]: Owned forest whose parent pointers are halved along the search path.
+/// - [x]: Element index to locate.
+///
+/// ## Returns
+/// Pair `(compressed_uf, root)` where `root` is the canonical representative of [x].
+uf_find(uf: UnionFind, x: int) -> (UnionFind, int) = if x < 0 || x >= uf.parent.len { (uf, x) } else {
+  // Halve path pointers iteratively: parent[cur] = parent[parent[cur]], cur = gp.
+  st = loop {
+    initial .par = uf.parent;
+    initial .cur = x;
+    initial done = false;
+    while !done;
+    // A root points to itself.
+    p = par[cur] else _ -> cur;
+    if p == cur {
+      done' = true;
+    } else {
+      gp = par[p] else _ -> p;
+      par' = set_int(par, cur, gp);
+      cur' = gp;
+    };
+  };
+  (uf with { parent = st.par }, st.cur)
+};
+
+/// Finds the canonical representative of [x] without mutating [uf] (`$O(\log n)$`).
+///
+/// Mirrors `UnionFind::find_immutable`. Rank balancing guarantees tree height
+/// `$\le \lfloor \log_2 n \rfloor$`.
+///
+/// ## Params
+/// - [uf]: Forest to query without mutation.
+/// - [x]: Element index to locate.
+///
+/// ## Returns
+/// Canonical root ID of [x], or [x] itself when out of range.
+uf_find_immutable(uf: UnionFind, x: int) -> int = if x < 0 || x >= uf.parent.len { x } else {
+  // Follow parent pointers upward until reaching a self-loop root.
+  loop {
+    initial .cur = x;
+    initial done = false;
+    while !done;
+    p = uf.parent[cur] else _ -> cur;
+    if p == cur {
+      done' = true;
+    } else {
+      cur' = p;
+    };
+  }.cur
+};
+
+/// Merges the sets containing [a] and [b], returning `(next_uf, canonical_root, merged)`.
+///
+/// Mirrors `UnionFind::union_changed`. Equal-rank ties deterministically pick `min(ra, rb)` as the winning
+/// root and increment its rank (clamped at 255).
+///
+/// ## Params
+/// - [uf]: Owned union-find forest.
+/// - [a]: First element index.
+/// - [b]: Second element index.
+///
+/// ## Returns
+/// Triple `(next_uf, root, merged)` where `merged` is `true` iff [a] and [b] were disjoint.
+uf_union_changed(uf: UnionFind, a: int, b: int) -> (UnionFind, int, bool) {
+  (uf1, ra) = uf_find(uf, a);
+  (uf2, rb) = uf_find(uf1, b);
+  if ra == rb { (uf2, ra, false) } else if ra < 0 || ra >= uf2.parent.len || rb < 0 || rb >= uf2.parent.len {
+    // An out-of-range root cannot be linked; report the smaller id without merging, as the Rust code does.
+    small = if ra < rb then ra else rb;
+    (uf2, small, false)
+  } else {
+    rank_a = uf2.rank[ra] else _ -> 0;
+    rank_b = uf2.rank[rb] else _ -> 0;
+    // Select higher-rank root; on equal rank select smaller ID and bump rank.
+    if rank_a > rank_b {
+      par2 = set_int(uf2.parent, rb, ra);
+      (uf2 with { parent = par2 }, ra, true)
+    } else if rank_b > rank_a {
+      par2 = set_int(uf2.parent, ra, rb);
+      (uf2 with { parent = par2 }, rb, true)
+    } else {
+      winner = if ra < rb then ra else rb;
+      loser = if ra > rb then ra else rb;
+      cur_rank = uf2.rank[winner] else _ -> 0;
+      // Ranks saturate at 255, matching the Rust `u8` rank.
+      next_rank = if cur_rank < 255 then cur_rank + 1 else 255;
+      par2 = set_int(uf2.parent, loser, winner);
+      rnk2 = set_int(uf2.rank, winner, next_rank);
+      (UnionFind(parent: par2, rank: rnk2), winner, true)
+    }
+  }
+}
+
+/// Merges the sets containing [a] and [b], returning `(next_uf, canonical_root)`.
+///
+/// Mirrors `UnionFind::union`.
+///
+/// ## Params
+/// - [uf]: Owned union-find forest.
+/// - [a]: First element index.
+/// - [b]: Second element index.
+///
+/// ## Returns
+/// Pair `(next_uf, canonical_root)`.
+uf_union(uf: UnionFind, a: int, b: int) -> (UnionFind, int) {
+  (uf2, root, _merged) = uf_union_changed(uf, a, b);
+  (uf2, root)
+}
+
+/// Returns `(next_uf, true)` when [a] and [b] belong to the same equivalence class.
+///
+/// Mirrors `UnionFind::same_set`.
+///
+/// ## Params
+/// - [uf]: Owned union-find forest (compressed during both finds).
+/// - [a]: First element index.
+/// - [b]: Second element index.
+///
+/// ## Returns
+/// Pair `(next_uf, same)` where `same` is `true` iff `find(a) == find(b)`.
+uf_same_set(uf: UnionFind, a: int, b: int) -> (UnionFind, bool) {
+  (uf1, ra) = uf_find(uf, a);
+  (uf2, rb) = uf_find(uf1, b);
+  (uf2, ra == rb)
+}
+
+/// Updates nested group slot `groups[slot]` by pushing [elem] linearly at `RC=1`.
+///
+/// ## Params
+/// - [groups]: Owned array of equivalence-class member arrays.
+/// - [slot]: Target group slot index.
+/// - [elem]: Element ID to append.
+///
+/// ## Returns
+/// Updated array of equivalence classes.
+local uf_push_group_elem(groups: [[int]], slot: int, elem: int) -> [[int]] = if slot >= 0
+  && slot < groups.len {
+  cur: [int] = groups[slot] else _ -> [];
+  // Clear the slot first so `cur` is uniquely owned and the push below runs in place.
+  cleared: [[int]] = groups.set(slot, []) else _ -> [];
+  cleared.set(slot, cur.push(elem)) else _ -> []
+} else { groups };
+
+/// Partitions all elements `0..len` into deterministic sorted equivalence classes.
+///
+/// Mirrors `UnionFind::classes`: classes are ordered by their least member, and members inside each class
+/// appear in strictly ascending order.
+///
+/// ## Params
+/// - [uf]: Owned union-find forest.
+///
+/// ## Returns
+/// Pair `(compressed_uf, groups)` containing every equivalence class.
+uf_classes(uf: UnionFind) -> (UnionFind, [[int]]) {
+  n = uf.parent.len;
+  sent = u32_max();
+  // Map each discovered root to its dense group index on first encounter.
+  st = loop raw {
+    initial .cur_uf = uf;
+    // `sent` marks a root with no group yet.
+    initial slot_of_root = fill_ints(n, sent);
+    initial .groups: [[int]] = [];
+    while raw < n;
+    (uf2, root) = uf_find(cur_uf, raw);
+    cur_uf' = uf2;
+    // Groups are numbered in order of each class's smallest member.
+    existing = slot_of_root[root] else _ -> sent;
+    if existing == sent {
+      next_slot = groups.len;
+      slot_of_root' = set_int(slot_of_root, root, next_slot);
+      groups' = groups.push([raw]);
+    } else {
+      groups' = uf_push_group_elem(groups, existing, raw);
+    };
+  };
+  (st.cur_uf, st.groups)
+}
+
+/// Compares two [UnionFind] forests for mathematical equivalence-class equality.
+///
+/// Mirrors `impl PartialEq for UnionFind` without mutating internal parent pointers, so union history and
+/// path halving never affect equality.
+///
+/// ## Params
+/// - [a]: First union-find forest.
+/// - [b]: Second union-find forest.
+///
+/// ## Returns
+/// `true` iff [a] and [b] partition `0..len` identically.
+uf_eq(a: UnionFind, b: UnionFind) -> bool {
+  n = a.parent.len;
+  if n != b.parent.len { false } else {
+    sent = u32_max();
+    // Record the least member seen for each root in both forests and verify agreement.
+    loop raw {
+      initial a_min = fill_ints(n, sent);
+      initial b_min = fill_ints(n, sent);
+      initial .eq = true;
+      while raw < n && eq;
+      ra = uf_find_immutable(a, raw);
+      rb = uf_find_immutable(b, raw);
+      // Two forests are equal when every element's class has the same least member in both.
+      ma0 = a_min[ra] else _ -> sent;
+      mb0 = b_min[rb] else _ -> sent;
+      ma = if ma0 == sent then raw else ma0;
+      mb = if mb0 == sent then raw else mb0;
+      if ma0 == sent {
+        a_min' = set_int(a_min, ra, raw);
+      };
+      if mb0 == sent {
+        b_min' = set_int(b_min, rb, raw);
+      };
+      if ma != mb {
+        eq' = false;
+      };
+    }.eq
+  }
+}

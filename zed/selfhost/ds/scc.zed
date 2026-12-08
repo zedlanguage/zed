@@ -1,0 +1,258 @@
+//! Iterative Tarjan Strongly Connected Components (SCC) in `$O(V + E)$`.
+//!
+//! Mirrors `crates/zed-ds/src/scc.rs` (R. E. Tarjan, SIAM J. Comput. 1(2), 1972): uses explicit heap DFS and
+//! Tarjan stacks so deep chains never overflow the call stack, emitting components in deterministic reverse
+//! topological order (sink SCCs first, root SCCs last).
+
+import ds.graph.{DiGraph, digraph_node_count, digraph_successors};
+
+import ds.id.{NodeId, fill_bools, fill_ints, set_bool, set_int};
+
+/// Result of Tarjan's strongly connected components decomposition.
+///
+/// Mirrors `zed_ds::SccResult`. Components appear in reverse topological order: whenever an edge `u -> v`
+/// crosses distinct components, `component_of[v] < component_of[u]`.
+///
+/// ## Fields
+/// - [components]: Strongly connected components in reverse topological order.
+/// - [component_of]: Dense array mapping `u.raw` to its index in [components].
+struct SccResult { components: [[NodeId]], component_of: [int] }
+
+/// Returns the component index owning vertex [u], or [#none] if out of bounds.
+///
+/// Mirrors `SccResult::component_id`.
+///
+/// ## Params
+/// - [res]: Completed SCC decomposition.
+/// - [u]: Vertex handle to look up.
+///
+/// ## Returns
+/// Zero-based component index or [#none].
+scc_component_id(res: SccResult, u: NodeId) -> int | #none = if u.raw < 0 || u.raw >= res.component_of.len {
+  #none
+} else { res.component_of[u.raw] else _ -> #none };
+
+/// Returns `true` when [g] is a DAG (every SCC is a singleton without a self-loop).
+///
+/// Mirrors `SccResult::is_dag`.
+///
+/// ## Params
+/// - [res]: Completed SCC decomposition of [g].
+/// - [g]: Original directed graph.
+///
+/// ## Returns
+/// `true` iff [g] contains no directed cycles (including self-loops).
+scc_is_dag(res: SccResult, g: DiGraph) -> bool {
+  n = digraph_node_count(g);
+  // Fewer components than vertices means some component has two or more vertices, so the graph has a cycle.
+  if res.components.len != n { false } else {
+    // Check every vertex for a direct self-loop u -> u.
+    loop u {
+      initial .acyclic = true;
+      while u < n && acyclic;
+      succs = digraph_successors(g, NodeId(raw: u));
+      // With all components singletons, only a self-loop can still form a cycle; `found` stops the scan.
+      has_self = loop k {
+        initial .found = false;
+        while k < succs.len && !found;
+        if (succs[k] else _ -> NodeId(raw: -1)).raw == u {
+          found' = true;
+        };
+      }.found;
+      if has_self {
+        acyclic' = false;
+      };
+    }.acyclic
+  }
+}
+
+/// Mutable iterative state threaded across Tarjan DFS roots.
+///
+/// ## Fields
+/// - [index]: 1-based DFS discovery index (`0` means unvisited).
+/// - [lowlink]: Lowest reachable on-stack discovery index per vertex.
+/// - [on_stack]: Membership flags for the Tarjan component stack.
+/// - [tarjan_stk]: Active Tarjan stack of discovered vertex IDs.
+/// - [components]: Completed SCC vertex lists in reverse topological order.
+/// - [component_of]: Dense map from vertex ID to completed SCC ID.
+/// - [next_index]: Monotonic 1-based discovery timestamp counter.
+local struct TarjanState {
+  index: [int],
+  lowlink: [int],
+  on_stack: [bool],
+  tarjan_stk: [int],
+  components: [[NodeId]],
+  component_of: [int],
+  next_index: int,
+}
+
+/// Pops one completed SCC rooted at [root_u] off the Tarjan stack.
+///
+/// ## Params
+/// - [st]: Current Tarjan state with `lowlink[root_u] == index[root_u]`.
+/// - [root_u]: Root vertex ID of the newly finished SCC.
+///
+/// ## Returns
+/// Updated [TarjanState] with the completed SCC appended to `components`.
+local tarjan_pop_component(st: TarjanState, root_u: int) -> TarjanState {
+  // Pop the Tarjan stack down to and including `root_u`; every popped vertex joins component `comp_id`.
+  comp_id = st.components.len;
+  popped = loop {
+    // `tstk`, `on` and `cof` are the shrinking stack, the stack flags and the component map; `comp` collects.
+    initial .tstk = st.tarjan_stk;
+    initial .on = st.on_stack;
+    initial .cof = st.component_of;
+    initial .comp: [NodeId] = [];
+    initial done = false;
+    while !done;
+    match tstk.pop() {
+      #empty -> {
+        done' = true;
+      },
+      (rest, w) -> {
+        tstk' = rest;
+        on' = set_bool(on, w, false);
+        cof' = set_int(cof, w, comp_id);
+        comp' = comp.push(NodeId(raw: w));
+        // The root was pushed before every other member of its component, so popping it ends the loop.
+        if w == root_u {
+          done' = true;
+        };
+      },
+    };
+  };
+  // Append the finished component; its id equals the component count before the push.
+  st with {
+    on_stack = popped.on,
+    tarjan_stk = popped.tstk,
+    components = st.components.push(popped.comp),
+    component_of = popped.cof,
+  }
+}
+
+/// Finishes vertex [u] on DFS post-visit: emits an SCC if `lowlink[u] == index[u]` and propagates
+/// `lowlink[u]` up to its DFS parent (if any).
+///
+/// ## Params
+/// - [st]: Current Tarjan state.
+/// - [u]: Finishing vertex index.
+/// - [u_rest]: Remaining DFS vertex stack after popping [u].
+///
+/// ## Returns
+/// Updated [TarjanState] with SCC emitted and parent lowlink tightened.
+local tarjan_finish_vertex(st: TarjanState, u: int, u_rest: [int]) -> TarjanState {
+  fin_low = st.lowlink[u] else _ -> 0;
+  u_ind = st.index[u] else _ -> 0;
+  // Emit a new SCC iff u is the root of its strongly connected component.
+  st1 = if fin_low == u_ind then tarjan_pop_component(st, u) else st;
+  if u_rest.len > 0 {
+    p = u_rest[u_rest.len - 1] else _ -> 0;
+    lp = st1.lowlink[p] else _ -> 0;
+    // Propagate the finished child's lowlink to its DFS parent, keeping the minimum.
+    if fin_low < lp { st1 with { lowlink = set_int(st1.lowlink, p, fin_low) } } else { st1 }
+  } else { st1 }
+}
+
+/// Explores all vertices reachable from unvisited root [start] via explicit DFS stack.
+///
+/// ## Params
+/// - [g]: Directed graph.
+/// - [st0]: Incoming Tarjan state.
+/// - [start]: Unvisited root vertex index.
+///
+/// ## Returns
+/// Updated [TarjanState] after the DFS subtree rooted at [start] finishes.
+local tarjan_visit_root(g: DiGraph, st0: TarjanState, start: int) -> TarjanState {
+  ni0 = st0.next_index + 1;
+  // Number the root and push it on the Tarjan stack; DFS numbers start at 1 so 0 means unvisited.
+  st_init = st0 with {
+    index = set_int(st0.index, start, ni0),
+    lowlink = set_int(st0.lowlink, start, ni0),
+    on_stack = set_bool(st0.on_stack, start, true),
+    tarjan_stk = st0.tarjan_stk.push(start),
+    next_index = ni0,
+  };
+  // Explicit parallel DFS stacks: dfs_u holds vertex IDs, dfs_e holds next edge cursors.
+  loop {
+    initial .st = st_init;
+    initial dfs_u = [start];
+    initial dfs_e = [0];
+    while dfs_u.len > 0;
+    top = dfs_u.len - 1;
+    u = dfs_u[top] else _ -> 0;
+    e_idx = dfs_e[top] else _ -> 0;
+    // The out-edges of `u` are `targets[offsets[u]..offsets[u + 1]]` in the CSR layout.
+    off0 = g.offsets[u] else _ -> 0;
+    off1 = g.offsets[u + 1] else _ -> off0;
+    // Phase 1: `u` has an unexplored edge; advance its cursor before handling the edge.
+    if e_idx < off1 - off0 {
+      w = (g.targets[off0 + e_idx] else _ -> NodeId(raw: 0)).raw;
+      dfs_e1 = set_int(dfs_e, top, e_idx + 1);
+      w_idx = st.index[w] else _ -> 0;
+      if w_idx == 0 {
+        // Tree edge: discover w and push a fresh DFS frame.
+        ni = st.next_index + 1;
+        st' = st with {
+          index = set_int(st.index, w, ni),
+          lowlink = set_int(st.lowlink, w, ni),
+          on_stack = set_bool(st.on_stack, w, true),
+          tarjan_stk = st.tarjan_stk.push(w),
+          next_index = ni,
+        };
+        dfs_u' = dfs_u.push(w);
+        dfs_e' = dfs_e1.push(0);
+      } else {
+        // Back/cross edge: tighten lowlink[u] when w is active on the Tarjan stack.
+        if st.on_stack[w] else _ -> false {
+          lu = st.lowlink[u] else _ -> 0;
+          if w_idx < lu {
+            st' = st with { lowlink = set_int(st.lowlink, u, w_idx) };
+          };
+        };
+        dfs_e' = dfs_e1;
+      };
+    } else {
+      // Post-visit: pop DFS frame, emit SCC if root, and update parent lowlink.
+      (u_raw, _u) = dfs_u.pop() else _ -> ([], 0);
+      (e_raw, _e) = dfs_e.pop() else _ -> ([], 0);
+      // The annotations fix the element type of the popped stacks.
+      u_rest: [int] = u_raw;
+      e_rest: [int] = e_raw;
+      dfs_u' = u_rest;
+      dfs_e' = e_rest;
+      st' = tarjan_finish_vertex(st, u, u_rest);
+    };
+  }.st
+}
+
+/// Computes strongly connected components of [g] iteratively in `$O(V + E)$` time.
+///
+/// Mirrors `zed_ds::tarjan_scc`.
+///
+/// ## Params
+/// - [g]: Directed graph to decompose.
+///
+/// ## Returns
+/// [SccResult] with components in reverse topological order and dense `component_of` map.
+tarjan_scc(g: DiGraph) -> SccResult {
+  // Index 0 marks an unvisited vertex, since DFS numbers start at 1.
+  n = digraph_node_count(g);
+  st0 = TarjanState(
+    index: fill_ints(n, 0),
+    lowlink: fill_ints(n, 0),
+    on_stack: fill_bools(n, false),
+    tarjan_stk: [],
+    components: [],
+    component_of: fill_ints(n, 0),
+    next_index: 0,
+  );
+  // Visit every unvisited vertex in ascending NodeId order.
+  fin = loop start {
+    initial .st = st0;
+    while start < n;
+    if (st.index[start] else _ -> 0) == 0 {
+      st' = tarjan_visit_root(g, st, start);
+    };
+  }.st;
+  SccResult(components: fin.components, component_of: fin.component_of)
+}

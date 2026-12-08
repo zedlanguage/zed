@@ -1,0 +1,445 @@
+//! Dense side-table map indexed directly by [`SymId`].
+//!
+//! Mirrors `crates/zed-intern/src/sym_map.rs`: `$O(1)` array indexing with zero hashing, strictly ascending
+//! [SymId] iteration via [SymMapIter], lazy `get_or_insert_with`, and semantic equality that short-circuits
+//! long empty tails in `$O(\min(\text{cap}_a, \text{cap}_b))$`.
+
+import ds.id.{set_bool, set_int, set_str};
+
+import intern.interner.{SymId};
+
+/// Dense map from [SymId] to `int` backed by parallel occupancy and value arrays.
+///
+/// Mirrors `zed_intern::SymMap<int>`.
+///
+/// ## Fields
+/// - [present]: Occupancy flags indexed directly by `id.raw`.
+/// - [values]: Parallel value array (valid iff `present[id.raw]`).
+/// - [len]: Exact number of populated entries.
+struct SymMap { present: [bool], values: [int], len: int }
+
+/// Ascending [SymId] cursor over a [SymMap] tracking exact remaining count.
+///
+/// Mirrors `zed_intern::SymMapIter`.
+///
+/// ## Fields
+/// - [present]: Snapshot of occupancy flags.
+/// - [values]: Snapshot of value slots.
+/// - [idx]: Next slot index to scan.
+/// - [remaining]: Exact count of unyielded populated entries.
+struct SymMapIter { present: [bool], values: [int], idx: int, remaining: int }
+
+/// Creates an empty [SymMap].
+///
+/// Mirrors `SymMap::new`.
+///
+/// ## Returns
+/// Empty dense symbol map.
+sym_map_new() -> SymMap = SymMap(present: [], values: [], len: 0);
+
+/// Creates an empty [SymMap] sized for [capacity] symbol indices.
+///
+/// Mirrors `SymMap::with_capacity`.
+///
+/// ## Params
+/// - [capacity]: Initial slot capacity hint.
+///
+/// ## Returns
+/// Empty [SymMap].
+sym_map_with_capacity(capacity: int) -> SymMap {
+  _ = capacity;
+  sym_map_new()
+}
+
+/// Returns the number of populated entries in [m] in `$O(1)$` time.
+///
+/// Mirrors `SymMap::len`.
+///
+/// ## Params
+/// - [m]: Map to inspect.
+///
+/// ## Returns
+/// Entry count `m.len`.
+sym_map_len(m: SymMap) -> int = m.len;
+
+/// Returns `true` when [m] holds no entries.
+///
+/// Mirrors `SymMap::is_empty`.
+///
+/// ## Params
+/// - [m]: Map to inspect.
+///
+/// ## Returns
+/// `true` iff `m.len == 0`.
+sym_map_is_empty(m: SymMap) -> bool = m.len == 0;
+
+/// Removes all entries from [m].
+///
+/// Mirrors `SymMap::clear`.
+///
+/// ## Params
+/// - [m]: Map to clear.
+///
+/// ## Returns
+/// Empty [SymMap].
+sym_map_clear(m: SymMap) -> SymMap {
+  _ = m;
+  sym_map_new()
+}
+
+/// Extends [m]'s parallel slot arrays to at least [need_len] entries.
+///
+/// ## Params
+/// - [m]: Owned symbol map.
+/// - [need_len]: Required backing slot count.
+///
+/// ## Returns
+/// Grown [SymMap] preserving existing entries.
+local sym_map_ensure(m: SymMap, need_len: int) -> SymMap = if m.present.len >= need_len { m } else {
+  // Pad both parallel arrays together so `present[i]` and `values[i]` always describe the same id.
+  grown = loop {
+    initial .p = m.present;
+    initial .v = m.values;
+    while p.len < need_len;
+    p' = p.push(false);
+    v' = v.push(0);
+  };
+  m with { present = grown.p, values = grown.v }
+};
+
+/// Inserts `(id, value)` into [m] and returns `(next_map, prev | #none)` in `$O(1)$` amortized.
+///
+/// Mirrors `SymMap::insert`.
+///
+/// ## Params
+/// - [m]: Owned symbol map.
+/// - [id]: Target [SymId] key.
+/// - [value]: Associated integer value.
+///
+/// ## Returns
+/// Pair `(next_map, previous_value)` where `previous_value` is displaced or [#none].
+sym_map_insert(m: SymMap, id: SymId, value: int) -> (SymMap, int | #none) = if id.raw < 0 {
+  // Negative ids are not valid handles; the map is unchanged.
+  (m, #none)
+} else {
+  // Grow to cover the id, then read any previous value before overwriting it.
+  g = sym_map_ensure(m, id.raw + 1);
+  was = g.present[id.raw] else _ -> false;
+  prev: int | #none = if was { g.values[id.raw] else _ -> #none } else { #none };
+  p2 = set_bool(g.present, id.raw, true);
+  v2 = set_int(g.values, id.raw, value);
+  // Only a newly occupied slot raises the cached count.
+  next_len = if was then g.len else g.len + 1;
+  (SymMap(present: p2, values: v2, len: next_len), prev)
+};
+
+/// Returns the value associated with [id], or [#none] if absent, in `$O(1)$`.
+///
+/// Mirrors `SymMap::get`.
+///
+/// ## Params
+/// - [m]: Symbol map to query.
+/// - [id]: Target [SymId] key.
+///
+/// ## Returns
+/// Stored value or [#none].
+sym_map_get(m: SymMap, id: SymId) -> int | #none = if id.raw < 0 || id.raw >= m.present.len {
+  // Ids past the end, or slots marked absent, have no value.
+  #none
+} else if m.present[id.raw] else _ -> false { m.values[id.raw] else _ -> #none } else { #none };
+
+/// Replaces the value at [id] only when already populated (mirrors `SymMap::get_mut`).
+///
+/// ## Params
+/// - [m]: Owned symbol map.
+/// - [id]: Target [SymId] key.
+/// - [value]: Replacement value.
+///
+/// ## Returns
+/// Updated [SymMap] or [#none] if [id] was absent.
+sym_map_set_existing(m: SymMap, id: SymId, value: int) -> SymMap | #none = if id.raw < 0
+  || id.raw >= m.present.len { #none } else if m.present[id.raw] else _ -> false {
+  // Overwrite only an occupied slot; the count is unchanged.
+  m with { values = set_int(m.values, id.raw, value) }
+} else { #none };
+
+/// Returns `true` if [id] has an associated value in [m].
+///
+/// Mirrors `SymMap::contains_key`.
+///
+/// ## Params
+/// - [m]: Symbol map to query.
+/// - [id]: Target [SymId] key.
+///
+/// ## Returns
+/// `true` iff slot `id.raw` is populated.
+sym_map_contains_key(m: SymMap, id: SymId) -> bool = if id.raw < 0 || id.raw >= m.present.len { false } else {
+  m.present[id.raw] else _ -> false
+};
+
+/// Removes and returns the value stored at [id], if any, in `$O(1)$`.
+///
+/// Mirrors `SymMap::remove`.
+///
+/// ## Params
+/// - [m]: Owned symbol map.
+/// - [id]: Target [SymId] key.
+///
+/// ## Returns
+/// Pair `(next_map, removed | #none)`.
+sym_map_remove(m: SymMap, id: SymId) -> (SymMap, int | #none) = if id.raw < 0 || id.raw >= m.present.len {
+  (m, #none)
+} else if m.present[id.raw] else _ -> false {
+  // Clear the presence flag; the stale value stays in place and is never read while absent.
+  old = m.values[id.raw] else _ -> 0;
+  p2 = set_bool(m.present, id.raw, false);
+  (m with { present = p2, len = m.len - 1 }, old)
+} else { (m, #none) };
+
+/// Returns [id]'s value, invoking [f] to insert and return a fresh value if absent.
+///
+/// Mirrors `SymMap::get_or_insert_with`.
+///
+/// ## Params
+/// - [m]: Owned symbol map.
+/// - [id]: Target [SymId] key.
+/// - [f]: Lazy factory invoked only when [id] is not yet present.
+///
+/// ## Returns
+/// Pair `(next_map, val)`.
+sym_map_get_or_insert_with(m: SymMap, id: SymId, f: () -> int) -> (SymMap, int) = if sym_map_contains_key(
+  m,
+  id,
+) { (m, m.values[id.raw] else _ -> 0) } else {
+  // Absent key (a present key returned its value above without calling `f`): compute once and store.
+  val = f();
+  (m2, _prev) = sym_map_insert(m, id, val);
+  (m2, val)
+};
+
+/// Creates a [SymMapIter] positioned at the first slot of [m].
+///
+/// Mirrors `SymMap::iter`.
+///
+/// ## Params
+/// - [m]: Symbol map to traverse.
+///
+/// ## Returns
+/// Ascending [SymMapIter] with `remaining == m.len`.
+sym_map_iter_new(m: SymMap) -> SymMapIter = SymMapIter(
+  present: m.present,
+  values: m.values,
+  idx: 0,
+  remaining: m.len,
+);
+
+/// Returns the exact number of remaining unyielded entries in [it].
+///
+/// ## Params
+/// - [it]: Iterator state.
+///
+/// ## Returns
+/// Remaining entry count `it.remaining`.
+sym_map_iter_len(it: SymMapIter) -> int = it.remaining;
+
+/// Advances [it] to the next populated `(SymId, int)` entry in ascending order.
+///
+/// Mirrors `Iterator::next` for `SymMapIter`.
+///
+/// ## Params
+/// - [it]: Current iterator state.
+///
+/// ## Returns
+/// Pair `(next_iter, (SymId, val) | #none)`.
+sym_map_iter_next(it: SymMapIter) -> (SymMapIter, (SymId, int) | #none) = if it.remaining <= 0 {
+  (it, #none)
+} else {
+  // Scan forward until finding the next occupied slot or exhausting the array.
+  pos = loop {
+    initial .i = it.idx;
+    // Skip absent slots; the cached `remaining` count lets the caller stop without scanning the tail.
+    while i < it.present.len && !(it.present[i] else _ -> false);
+    i' = i + 1;
+  }.i;
+  // No occupied slot is left: return an exhausted cursor.
+  if pos >= it.present.len { (it with { idx = pos, remaining = 0 }, #none) } else {
+    val = it.values[pos] else _ -> 0;
+    // Resume the next scan just past the yielded slot.
+    nxt = it with { idx = pos + 1, remaining = it.remaining - 1 };
+    (nxt, (SymId(raw: pos), val))
+  }
+};
+
+/// Collects all `(SymId, int)` entries in strictly ascending [SymId] order.
+///
+/// ## Params
+/// - [m]: Symbol map to collect.
+///
+/// ## Returns
+/// Ascending array of `(SymId, value)` pairs.
+sym_map_iter(m: SymMap) -> [(SymId, int)] = loop i {
+  // Collect present `(id, value)` pairs in ascending id order.
+  initial .out: [(SymId, int)] = [];
+  while i < m.present.len;
+  if m.present[i] else _ -> false {
+    out' = out.push((SymId(raw: i), m.values[i] else _ -> 0));
+  };
+}.out;
+
+/// Collects all populated [SymId] keys in strictly ascending order.
+///
+/// Mirrors `SymMap::keys`.
+///
+/// ## Params
+/// - [m]: Symbol map to traverse.
+///
+/// ## Returns
+/// Ascending array of populated [SymId] handles.
+sym_map_keys(m: SymMap) -> [SymId] = loop i {
+  // Collect present ids in ascending order.
+  initial .out: [SymId] = [];
+  while i < m.present.len;
+  if m.present[i] else _ -> false {
+    out' = out.push(SymId(raw: i));
+  };
+}.out;
+
+/// Collects all stored values in strictly ascending [SymId] order.
+///
+/// Mirrors `SymMap::values`.
+///
+/// ## Params
+/// - [m]: Symbol map to traverse.
+///
+/// ## Returns
+/// Array of values ordered by ascending key.
+sym_map_values(m: SymMap) -> [int] = loop i {
+  // Collect present values in ascending id order.
+  initial .out: [int] = [];
+  while i < m.present.len;
+  if m.present[i] else _ -> false {
+    out' = out.push(m.values[i] else _ -> 0);
+  };
+}.out;
+
+/// Extends [m] with every `(SymId, int)` pair in [pairs].
+///
+/// Mirrors `Extend<(SymId, V)> for SymMap`.
+///
+/// ## Params
+/// - [m]: Owned symbol map.
+/// - [pairs]: Pairs to insert sequentially.
+///
+/// ## Returns
+/// Updated [SymMap].
+sym_map_extend(m: SymMap, pairs: [(SymId, int)]) -> SymMap = loop i {
+  // Insert each pair in order; later pairs overwrite earlier ones with the same id.
+  initial .acc = m;
+  while i < pairs.len;
+  // The index is in range here; the `-1` fallback id is rejected by the insert.
+  (k, v) = pairs[i] else _ -> (SymId(raw: -1), 0);
+  (m2, _prev) = sym_map_insert(acc, k, v);
+  acc' = m2;
+}.acc;
+
+/// Builds a [SymMap] from a list of `(SymId, int)` pairs.
+///
+/// Mirrors `FromIterator<(SymId, V)> for SymMap`.
+///
+/// ## Params
+/// - [pairs]: Entries to populate.
+///
+/// ## Returns
+/// Newly populated [SymMap].
+sym_map_from_pairs(pairs: [(SymId, int)]) -> SymMap = sym_map_extend(sym_map_new(), pairs);
+
+/// Compares two [SymMap] instances semantically, short-circuiting long empty tails.
+///
+/// Mirrors `impl PartialEq for SymMap`: because both maps carry exact `len`, equal counts plus equality on
+/// `0..min(a.cap, b.cap)` prove every trailing slot in the longer map is `None`.
+///
+/// ## Params
+/// - [a]: First symbol map.
+/// - [b]: Second symbol map.
+///
+/// ## Returns
+/// `true` iff [a] and [b] contain identical `(SymId, int)` mappings.
+sym_map_eq(a: SymMap, b: SymMap) -> bool = if a.len != b.len { false } else {
+  min_len = if a.present.len < b.present.len then a.present.len else b.present.len;
+  // Compare only the overlapping prefix 0..min_len; equal lengths guarantee empty tails.
+  loop i {
+    initial .eq = true;
+    while i < min_len && eq;
+    pa = a.present[i] else _ -> false;
+    pb = b.present[i] else _ -> false;
+    if pa != pb {
+      eq' = false;
+    } else if pa {
+      // Both present: compare values. Absent slots may hold stale values, so they are never compared.
+      va = a.values[i] else _ -> 0;
+      vb = b.values[i] else _ -> 0;
+      if va != vb {
+        eq' = false;
+      };
+    };
+  }.eq
+};
+
+/// Dense map from [SymId] to `Utf8String` for string-valued symbol tables.
+///
+/// ## Fields
+/// - [present]: Occupancy flags indexed by `id.raw`.
+/// - [values]: Parallel string storage array.
+/// - [len]: Exact number of populated entries.
+struct SymStrMap { present: [bool], values: [Utf8String], len: int }
+
+/// Creates an empty [SymStrMap].
+///
+/// ## Returns
+/// Empty string-valued symbol map.
+sym_str_map_new() -> SymStrMap = SymStrMap(present: [], values: [], len: 0);
+
+/// Inserts `(id, value)` into [m] and returns `(next_map, prev | #none)`.
+///
+/// ## Params
+/// - [m]: Owned string symbol map.
+/// - [id]: Target [SymId] key.
+/// - [value]: String value to store.
+///
+/// ## Returns
+/// Pair `(next_map, previous_string | #none)`.
+sym_str_map_insert(m: SymStrMap, id: SymId, value: Utf8String) -> (SymStrMap, Utf8String | #none) = if id.raw
+  < 0 { (m, #none) } else {
+  // Same layout as `SymMap`: grow both arrays together to cover the id.
+  need = id.raw + 1;
+  grown = if m.present.len >= need { m } else {
+    st = loop {
+      initial .p = m.present;
+      initial .v = m.values;
+      while p.len < need;
+      p' = p.push(false);
+      v' = v.push("");
+    };
+    m with { present = st.p, values = st.v }
+  };
+  // Read any previous value before overwriting; only a new slot raises the count.
+  was = grown.present[id.raw] else _ -> false;
+  prev: Utf8String | #none = if was { grown.values[id.raw] else _ -> #none } else { #none };
+  p2 = set_bool(grown.present, id.raw, true);
+  v2 = set_str(grown.values, id.raw, value);
+  next_len = if was then grown.len else grown.len + 1;
+  (SymStrMap(present: p2, values: v2, len: next_len), prev)
+};
+
+/// Returns the string stored at [id] in [m], or [#none] if absent.
+///
+/// ## Params
+/// - [m]: String symbol map to query.
+/// - [id]: Target [SymId] key.
+///
+/// ## Returns
+/// Stored string or [#none].
+sym_str_map_get(m: SymStrMap, id: SymId) -> Utf8String | #none = if id.raw < 0 || id.raw >= m.present.len {
+  // Ids past the end, or slots marked absent, have no value.
+  #none
+} else if m.present[id.raw] else _ -> false { m.values[id.raw] else _ -> #none } else { #none };

@@ -1,0 +1,455 @@
+//! Dense bitset keyed by [`SymId`] with cached `$O(1)$` cardinality and word-parallel range checks.
+//!
+//! Mirrors `crates/zed-intern/src/sym_set.rs`, packing 60 membership bits per unboxed word via `ds.bit_ops`
+//! for `$O(1)$` point operations, `$O(\text{words})$` set algebra, word-parallel `has_any_in_range` pruning
+//! for `SpellingIndex`, and empty-tail short-circuit equality.
+
+import ds.bit_ops.{bs_word_ctz, bs_word_not, bs_word_popcount};
+
+import ds.bitset.{BitSet, bitset_has_any_in_range};
+
+import ds.id.{set_int};
+
+import intern.interner.{SymId};
+
+/// Dense bitset of [SymId] handles with cached cardinality `len`.
+///
+/// Mirrors `zed_intern::SymSet`. Iteration always proceeds in strictly ascending [SymId] order.
+///
+/// ## Fields
+/// - [words]: Contiguous 60-bit word storage (`words[k]` covers `SymId(60*k..60*(k+1))`).
+/// - [len]: Exact number of set bits cached in `$O(1)$`.
+struct SymSet { words: [int], len: int }
+
+/// Ascending [SymId] iterator over a [SymSet].
+///
+/// Mirrors `zed_intern::SymSetIter`.
+///
+/// ## Fields
+/// - [words]: Snapshot of backing 60-bit words.
+/// - [word_idx]: Active word cursor.
+/// - [current]: Remaining unyielded set bits in `words[word_idx]`.
+/// - [remaining]: Exact count of remaining unyielded symbols.
+struct SymSetIter { words: [int], word_idx: int, current: int, remaining: int }
+
+/// Creates an empty [SymSet].
+///
+/// Mirrors `SymSet::new`.
+///
+/// ## Returns
+/// Empty symbol set.
+sym_set_new() -> SymSet = SymSet(words: [], len: 0);
+
+/// Creates an empty [SymSet] sized for symbols `0..max_symbols`.
+///
+/// Mirrors `SymSet::with_capacity`.
+///
+/// ## Params
+/// - [max_symbols]: Expected upper symbol count hint.
+///
+/// ## Returns
+/// Empty [SymSet].
+sym_set_with_capacity(max_symbols: int) -> SymSet {
+  _ = max_symbols;
+  sym_set_new()
+}
+
+/// Returns the number of symbols currently in [s] in `$O(1)$` time.
+///
+/// Mirrors `SymSet::len`.
+///
+/// ## Params
+/// - [s]: Symbol set to inspect.
+///
+/// ## Returns
+/// Cardinality `s.len`.
+sym_set_len(s: SymSet) -> int = s.len;
+
+/// Returns `true` when [s] contains no symbols.
+///
+/// Mirrors `SymSet::is_empty`.
+///
+/// ## Params
+/// - [s]: Symbol set to inspect.
+///
+/// ## Returns
+/// `true` iff `s.len == 0`.
+sym_set_is_empty(s: SymSet) -> bool = s.len == 0;
+
+/// Removes every symbol from [s].
+///
+/// Mirrors `SymSet::clear`.
+///
+/// ## Params
+/// - [s]: Symbol set to clear.
+///
+/// ## Returns
+/// Empty [SymSet].
+sym_set_clear(s: SymSet) -> SymSet {
+  _ = s;
+  sym_set_new()
+}
+
+/// Extends [words] with zero words until `words.len >= need_words`.
+///
+/// ## Params
+/// - [words]: Owned backing word array.
+/// - [need_words]: Minimum required word count.
+///
+/// ## Returns
+/// Extended word array.
+local sym_set_grow(words: [int], need_words: int) -> [int] = if words.len >= need_words { words } else {
+  // Append zero words until the vector covers `need_words`; existing words keep their bits.
+  loop {
+    initial .ws = words;
+    while ws.len < need_words;
+    ws' = ws.push(0);
+  }.ws
+};
+
+/// Inserts [id] into [s], returning `(next_set, was_added)` in `$O(1)$` amortized.
+///
+/// Mirrors `SymSet::insert`.
+///
+/// ## Params
+/// - [s]: Owned symbol set.
+/// - [id]: Symbol handle to insert.
+///
+/// ## Returns
+/// Pair `(next_set, newly_added)` where `newly_added` is `true` iff [id] was absent.
+sym_set_insert(s: SymSet, id: SymId) -> (SymSet, bool) = if id.raw < 0 { (s, false) } else {
+  // Bit `raw` lives in word `raw div 60` at offset `raw mod 60` (60 payload bits per word).
+  word_idx = id.raw div 60;
+  mask = shl(1, id.raw mod 60);
+  // Grow first so the target word exists; new words are zero and do not change `len`.
+  ws = sym_set_grow(s.words, word_idx + 1);
+  old_w = ws[word_idx] else _ -> 0;
+  present = bitAnd(old_w, mask) != 0;
+  // Already a member: the set and its cached count are unchanged.
+  if present { (s with { words = ws }, false) } else {
+    // New member: set the bit and bump the cached cardinality.
+    ws2 = set_int(ws, word_idx, bitOr(old_w, mask));
+    (SymSet(words: ws2, len: s.len + 1), true)
+  }
+};
+
+/// Removes [id] from [s], returning `(next_set, existed)` in `$O(1)$`.
+///
+/// Mirrors `SymSet::remove`.
+///
+/// ## Params
+/// - [s]: Owned symbol set.
+/// - [id]: Symbol handle to remove.
+///
+/// ## Returns
+/// Pair `(next_set, existed)` where `existed` is `true` iff [id] was present.
+sym_set_remove(s: SymSet, id: SymId) -> (SymSet, bool) = if id.raw < 0 { (s, false) } else {
+  word_idx = id.raw div 60;
+  // A word past the end holds no members, so there is nothing to remove.
+  if word_idx >= s.words.len { (s, false) } else {
+    mask = shl(1, id.raw mod 60);
+    old_w = s.words[word_idx] else _ -> 0;
+    present = bitAnd(old_w, mask) != 0;
+    // Clear the bit and decrement the count only when the bit was set.
+    if present {
+      ws2 = set_int(s.words, word_idx, bitAnd(old_w, bs_word_not(mask)));
+      (SymSet(words: ws2, len: s.len - 1), true)
+    } else { (s, false) }
+  }
+};
+
+/// Returns `true` if [id] is in [s] in `$O(1)$` time.
+///
+/// Mirrors `SymSet::contains`.
+///
+/// ## Params
+/// - [s]: Symbol set to query.
+/// - [id]: Symbol handle to test.
+///
+/// ## Returns
+/// `true` iff [id] is present.
+sym_set_contains(s: SymSet, id: SymId) -> bool = if id.raw < 0 { false } else {
+  word_idx = id.raw div 60;
+  // Words past the end are implicitly zero.
+  if word_idx >= s.words.len { false } else {
+    bitAnd(s.words[word_idx] else _ -> 0, shl(1, id.raw mod 60)) != 0
+  }
+};
+
+/// Inserts every symbol from [other] into [s] (`$s \leftarrow s \cup \text{other}$`).
+///
+/// Mirrors `SymSet::union_with`.
+///
+/// ## Params
+/// - [s]: Owned left-hand symbol set.
+/// - [other]: Right-hand symbol set.
+///
+/// ## Returns
+/// Union [SymSet] with exact updated `len`.
+sym_set_union_with(s: SymSet, other: SymSet) -> SymSet {
+  // Widen `s` to cover every word of `other`, so the loop below never indexes past the end.
+  ws0 = sym_set_grow(s.words, other.words.len);
+  // `ws` accumulates the merged words; `cnt` tracks the running cardinality.
+  res = loop i {
+    initial .ws = ws0;
+    initial .cnt = s.len;
+    while i < other.words.len;
+    dst = ws[i] else _ -> 0;
+    src = other.words[i] else _ -> 0;
+    // Count only bits new to `dst`, so `cnt` stays exact without a final popcount pass.
+    added = bs_word_popcount(bitAnd(src, bs_word_not(dst)));
+    ws' = set_int(ws, i, bitOr(dst, src));
+    cnt' = cnt + added;
+  };
+  SymSet(words: res.ws, len: res.cnt)
+}
+
+/// Retains only symbols also present in [other] (`$s \leftarrow s \cap \text{other}$`).
+///
+/// Mirrors `SymSet::intersect_with`, truncating to the shared word prefix.
+///
+/// ## Params
+/// - [s]: Owned left-hand symbol set.
+/// - [other]: Right-hand mask set.
+///
+/// ## Returns
+/// Intersection [SymSet] with exact updated `len`.
+sym_set_intersect_with(s: SymSet, other: SymSet) -> SymSet {
+  // Words past the shorter vector intersect to zero, so only the common prefix is kept.
+  common = if s.words.len < other.words.len then s.words.len else other.words.len;
+  // `ws` collects the ANDed words; `cnt` sums their popcounts.
+  res = loop i {
+    initial .ws: [int] = [];
+    initial .cnt = 0;
+    while i < common;
+    w = bitAnd(s.words[i] else _ -> 0, other.words[i] else _ -> 0);
+    ws' = ws.push(w);
+    cnt' = cnt + bs_word_popcount(w);
+  };
+  SymSet(words: res.ws, len: res.cnt)
+}
+
+/// Removes all symbols present in [other] from [s] (`$s \leftarrow s \setminus \text{other}$`).
+///
+/// Mirrors `SymSet::difference_with`.
+///
+/// ## Params
+/// - [s]: Owned minuend symbol set.
+/// - [other]: Subtrahend symbol set.
+///
+/// ## Returns
+/// Difference [SymSet] with exact updated `len`.
+sym_set_difference_with(s: SymSet, other: SymSet) -> SymSet {
+  // Words of `s` past the end of `other` keep all their bits, so only the common prefix changes.
+  common = if s.words.len < other.words.len then s.words.len else other.words.len;
+  // `ws` starts as `s` and loses bits; `cnt` starts at `s.len` and drops by each removed bit.
+  res = loop i {
+    initial .ws = s.words;
+    initial .cnt = s.len;
+    while i < common;
+    dst = ws[i] else _ -> 0;
+    src = other.words[i] else _ -> 0;
+    removed = bs_word_popcount(bitAnd(dst, src));
+    ws' = set_int(ws, i, bitAnd(dst, bs_word_not(src)));
+    cnt' = cnt - removed;
+  };
+  SymSet(words: res.ws, len: res.cnt)
+}
+
+/// Returns `true` if every symbol in [s] is also contained in [other] (`$s \subseteq \text{other}$`).
+///
+/// Mirrors `SymSet::is_subset`.
+///
+/// ## Params
+/// - [s]: Candidate subset.
+/// - [other]: Candidate superset.
+///
+/// ## Returns
+/// `true` iff `s.len <= other.len` and `(s & !other) == 0`.
+sym_set_is_subset(s: SymSet, other: SymSet) -> bool = if s.len > other.len { false } else {
+  // A larger set cannot be a subset; this cardinality check short-circuits the word scan. `ok` stays true
+  // while every word of `s` is covered by the matching word of `other`.
+  loop i {
+    initial .ok = true;
+    while i < s.words.len && ok;
+    wa = s.words[i] else _ -> 0;
+    // Words past the end of `other` are zero, so any bit of `s` there breaks containment.
+    wb = if i < other.words.len then (other.words[i] else _ -> 0) else 0;
+    if bitAnd(wa, bs_word_not(wb)) != 0 {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Returns `true` if [s] and [other] share no symbols (`$s \cap \text{other} = \emptyset$`).
+///
+/// Mirrors `SymSet::is_disjoint`.
+///
+/// ## Params
+/// - [s]: First symbol set.
+/// - [other]: Second symbol set.
+///
+/// ## Returns
+/// `true` iff all overlapping words have zero bitwise intersection.
+sym_set_is_disjoint(s: SymSet, other: SymSet) -> bool {
+  // Only the common prefix can share bits; the loop stops at the first overlapping word.
+  common = if s.words.len < other.words.len then s.words.len else other.words.len;
+  loop i {
+    initial .disj = true;
+    while i < common && disj;
+    if bitAnd(s.words[i] else _ -> 0, other.words[i] else _ -> 0) != 0 {
+      disj' = false;
+    };
+  }.disj
+}
+
+/// Returns `true` if [s] contains at least one symbol in `min_sym..=max_sym`.
+///
+/// Mirrors `SymSet::has_any_in_range` in `crates/zed-intern/src/sym_set.rs` using word-parallel boundary
+/// masks so disjoint spelling buckets prune in `$O(1)$`.
+///
+/// ## Params
+/// - [s]: Symbol set to probe.
+/// - [min_sym]: Inclusive lower [SymId] bound.
+/// - [max_sym]: Inclusive upper [SymId] bound.
+///
+/// ## Returns
+/// `true` iff some symbol in `[min_sym, max_sym]` is set in [s].
+sym_set_has_any_in_range(s: SymSet, min_sym: SymId, max_sym: SymId) -> bool = if s.len == 0 { false } else {
+  // An empty set has no members in any range; otherwise delegate to the word-parallel bitset scan.
+  bitset_has_any_in_range(BitSet(words: s.words), min_sym.raw, max_sym.raw)
+};
+
+/// Creates an ascending [SymSetIter] positioned at the first word of [s].
+///
+/// Mirrors `SymSet::iter`.
+///
+/// ## Params
+/// - [s]: Symbol set to iterate.
+///
+/// ## Returns
+/// Positioned [SymSetIter].
+sym_set_iter_new(s: SymSet) -> SymSetIter {
+  // Load word 0 as the current word; an empty vector starts with no pending bits.
+  first = if s.words.len > 0 then (s.words[0] else _ -> 0) else 0;
+  SymSetIter(words: s.words, word_idx: 0, current: first, remaining: s.len)
+}
+
+/// Returns the exact number of remaining symbols in [it].
+///
+/// ## Params
+/// - [it]: Iterator state.
+///
+/// ## Returns
+/// Remaining symbol count `it.remaining`.
+sym_set_iter_len(it: SymSetIter) -> int = it.remaining;
+
+/// Advances [it] by one ascending [SymId], returning `(next_iter, SymId | #none)`.
+///
+/// Mirrors `Iterator::next` for `SymSetIter`.
+///
+/// ## Params
+/// - [it]: Current iterator state.
+///
+/// ## Returns
+/// Pair `(next_iter, sym | #none)`.
+sym_set_iter_next(it: SymSetIter) -> (SymSetIter, SymId | #none) = if it.remaining <= 0 { (it, #none) } else {
+  // `remaining` is the cached count of unyielded members, so a zero ends iteration at once. Skip forward over
+  // zero words until one with a set bit is found or the vector ends.
+  found = loop {
+    initial .wi = it.word_idx;
+    initial .cur = it.current;
+    while cur == 0 && wi + 1 < it.words.len;
+    nw = wi + 1;
+    wi' = nw;
+    cur' = it.words[nw] else _ -> 0;
+  };
+  // No set bit remains: return an exhausted cursor.
+  if found.cur == 0 { (it with { word_idx = it.words.len, current = 0, remaining = 0 }, #none) } else {
+    // Yield the lowest set bit, then clear it from the current word with `w & (w - 1)`.
+    bit = bs_word_ctz(found.cur);
+    rem = bitAnd(found.cur, found.cur - 1);
+    id = SymId(raw: found.wi * 60 + bit);
+    nxt = it with { word_idx = found.wi, current = rem, remaining = it.remaining - 1 };
+    (nxt, id)
+  }
+};
+
+/// Collects all contained [SymId] handles in strictly ascending order.
+///
+/// ## Params
+/// - [s]: Symbol set to collect.
+///
+/// ## Returns
+/// Ascending `[SymId]` array.
+sym_set_iter(s: SymSet) -> [SymId] = loop {
+  // Drain the cursor into a list; `running` drops to false on the first `#none`.
+  initial it = sym_set_iter_new(s);
+  initial .out: [SymId] = [];
+  initial running = true;
+  while running;
+  (nxt, item) = sym_set_iter_next(it);
+  it' = nxt;
+  match item {
+    #none -> {
+      running' = false;
+    },
+    id -> {
+      out' = out.push(id);
+    },
+  };
+}.out;
+
+/// Extends [s] with all [SymId] handles in [ids].
+///
+/// Mirrors `Extend<SymId> for SymSet`.
+///
+/// ## Params
+/// - [s]: Owned symbol set.
+/// - [ids]: Handles to insert.
+///
+/// ## Returns
+/// Updated [SymSet].
+sym_set_extend(s: SymSet, ids: [SymId]) -> SymSet = loop i {
+  // Insert each id in order; `acc` is the set built so far and duplicates are ignored.
+  initial .acc = s;
+  while i < ids.len;
+  // The index is in range here; the `-1` fallback is rejected by the insert's negative-id check.
+  (s2, _added) = sym_set_insert(acc, ids[i] else _ -> SymId(raw: -1));
+  acc' = s2;
+}.acc;
+
+/// Builds a [SymSet] from a list of [SymId] handles.
+///
+/// Mirrors `FromIterator<SymId> for SymSet`.
+///
+/// ## Params
+/// - [ids]: Symbol handles to collect.
+///
+/// ## Returns
+/// Populated [SymSet].
+sym_set_from_list(ids: [SymId]) -> SymSet = sym_set_extend(sym_set_new(), ids);
+
+/// Compares two [SymSet] instances semantically, short-circuiting long empty tails.
+///
+/// Mirrors `impl PartialEq for SymSet`: equal `len` plus equality across `0..min(a.words.len, b.words.len)`
+/// guarantees every trailing word is zero.
+///
+/// ## Params
+/// - [a]: First symbol set.
+/// - [b]: Second symbol set.
+///
+/// ## Returns
+/// `true` iff [a] and [b] contain the exact same [SymId] elements.
+sym_set_eq(a: SymSet, b: SymSet) -> bool = if a.len != b.len { false } else {
+  // Equal counts plus equal common words imply that any longer tail is all zero, so the tail is skipped.
+  min_w = if a.words.len < b.words.len then a.words.len else b.words.len;
+  // `eq` stays true while the common-prefix words match; the loop stops at the first difference.
+  loop i {
+    initial .eq = true;
+    while i < min_w && eq;
+    if (a.words[i] else _ -> 0) != (b.words[i] else _ -> 0) {
+      eq' = false;
+    };
+  }.eq
+};

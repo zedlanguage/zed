@@ -1,0 +1,256 @@
+//! Reversible lexical scope-sweep wrapper around [`SpellingIndex`].
+//!
+//! Mirrors `crates/zed-intern/src/spelling/scope.rs`: tracks only symbols currently visible in active lexical
+//! scopes so typo queries run in `$O(\log k + m \cdot L)$` without scanning invisible symbols from exited or
+//! sibling scopes, reclaiming freed AVL nodes on [spelling_scope_exit_scope].
+
+import intern.interner.{StringInterner, SymId};
+
+import intern.spelling.{
+  SpellingIndex,
+  spelling_index_clear,
+  spelling_index_contains,
+  spelling_index_insert,
+  spelling_index_is_empty,
+  spelling_index_len,
+  spelling_index_nearest,
+  spelling_index_new,
+  spelling_index_remove,
+  spelling_index_suggest,
+  spelling_index_suggest_typos,
+  spelling_index_with_capacity,
+};
+
+import intern.spelling.rank.{Suggestion};
+
+/// Reversible lexical scope-sweep wrapper around [SpellingIndex].
+///
+/// Mirrors `zed_intern::SpellingScope`.
+///
+/// ## Fields
+/// - [index]: Underlying visible-only [SpellingIndex].
+/// - [marks]: Stack of saved `bound.len` offsets for open lexical scope frames.
+/// - [bound]: Ordered log of symbols newly bound in open frames for LIFO unwinding.
+struct SpellingScope { index: SpellingIndex, marks: [int], bound: [SymId] }
+
+/// Creates an empty [SpellingScope].
+///
+/// Mirrors `SpellingScope::new`.
+///
+/// ## Returns
+/// Empty lexical spelling scope with depth `0`.
+spelling_scope_new() -> SpellingScope = SpellingScope(index: spelling_index_new(), marks: [], bound: []);
+
+/// Creates an empty [SpellingScope] sized for [symbols] and [approx_total_chars].
+///
+/// Mirrors `SpellingScope::with_capacity`.
+///
+/// ## Params
+/// - [symbols]: Expected count of simultaneously visible symbols.
+/// - [approx_total_chars]: Estimated sum of Unicode scalar lengths.
+///
+/// ## Returns
+/// Empty [SpellingScope].
+spelling_scope_with_capacity(symbols: int, approx_total_chars: int) -> SpellingScope = SpellingScope(
+  index: spelling_index_with_capacity(symbols, approx_total_chars),
+  marks: [],
+  bound: [],
+);
+
+/// Opens a nested lexical scope frame on [sc].
+///
+/// Mirrors `SpellingScope::enter_scope`.
+///
+/// ## Params
+/// - [sc]: Owned spelling scope.
+///
+/// ## Returns
+/// Updated [SpellingScope] with depth incremented by `1`.
+spelling_scope_enter_scope(sc: SpellingScope) -> SpellingScope = sc with {
+  // The new frame starts where the bound list currently ends.
+  marks = sc.marks.push(sc.bound.len),
+};
+
+/// Makes [sym] visible in the current scope if not already visible in an enclosing scope.
+///
+/// Mirrors `SpellingScope::bind`.
+///
+/// ## Params
+/// - [sc]: Owned spelling scope.
+/// - [it]: Owning string interner.
+/// - [sym]: Symbol handle to bind.
+///
+/// ## Returns
+/// Pair `(next_scope, newly_bound)` where `newly_bound` is `true` iff added.
+spelling_scope_bind(sc: SpellingScope, it: StringInterner, sym: SymId) -> (SpellingScope, bool) {
+  // A name already visible from an outer frame is not added again, so this frame does not own it.
+  (idx1, added) = spelling_index_insert(sc.index, it, sym);
+  // Only symbols this call added are recorded, so exit removes exactly what this frame introduced.
+  if added { (sc with { index = idx1, bound = sc.bound.push(sym) }, true) } else {
+    (sc with { index = idx1 }, false)
+  }
+}
+
+/// Closes the innermost scope frame and unbinds every symbol added within it.
+///
+/// Mirrors `SpellingScope::exit_scope`, returning `(sc, false)` if no frame is open.
+///
+/// ## Params
+/// - [sc]: Owned spelling scope.
+/// - [it]: Owning string interner.
+///
+/// ## Returns
+/// Pair `(next_scope, exited)` where `exited` is `true` iff a frame was popped.
+spelling_scope_exit_scope(sc: SpellingScope, it: StringInterner) -> (
+  SpellingScope,
+  bool,
+) = match sc.marks.pop() {
+  // No open frame: nothing to unwind, and the call reports failure.
+  #empty -> (sc, false),
+  (rest_marks, mark) -> {
+    // Unwind bound symbols in LIFO order back to the saved frame mark.
+    unwound = loop {
+      initial .idx = sc.index;
+      initial .bnd: [SymId] = sc.bound;
+      // `idx` is the shrinking index and `bnd` the shrinking bound list; stop at the frame's saved length.
+      while bnd.len > mark;
+      match bnd.pop() {
+        // Unreachable while bnd.len > mark >= 0, but the pop result must be matched.
+        #empty -> {
+          break;
+        },
+        (rem, sym) -> {
+          // Each recorded symbol was added by this frame, so removing it cannot hide an outer binding.
+          (idx1, _ok) = spelling_index_remove(idx, it, sym);
+          idx' = idx1;
+          bnd' = rem;
+        },
+      };
+    };
+    // Drop the frame mark together with its symbols.
+    (SpellingScope(index: unwound.idx, marks: rest_marks, bound: unwound.bnd), true)
+  },
+};
+
+/// Returns the number of currently open nested scope frames.
+///
+/// Mirrors `SpellingScope::scope_depth`.
+///
+/// ## Params
+/// - [sc]: Spelling scope to inspect.
+///
+/// ## Returns
+/// Current nesting depth `sc.marks.len`.
+spelling_scope_depth(sc: SpellingScope) -> int = sc.marks.len;
+
+/// Returns the number of distinct visible symbols currently indexed in [sc].
+///
+/// Mirrors `SpellingScope::len`.
+///
+/// ## Params
+/// - [sc]: Spelling scope to inspect.
+///
+/// ## Returns
+/// Visible symbol count.
+spelling_scope_len(sc: SpellingScope) -> int = spelling_index_len(sc.index);
+
+/// Returns `true` when no visible symbols are indexed in [sc].
+///
+/// Mirrors `SpellingScope::is_empty`.
+///
+/// ## Params
+/// - [sc]: Spelling scope to inspect.
+///
+/// ## Returns
+/// `true` iff `spelling_scope_len(sc) == 0`.
+spelling_scope_is_empty(sc: SpellingScope) -> bool = spelling_index_is_empty(sc.index);
+
+/// Returns `true` if [sym] is currently visible in [sc].
+///
+/// Mirrors `SpellingScope::contains`.
+///
+/// ## Params
+/// - [sc]: Spelling scope to query.
+/// - [sym]: Symbol handle to check.
+///
+/// ## Returns
+/// `true` iff [sym] is currently visible.
+spelling_scope_contains(sc: SpellingScope, sym: SymId) -> bool = spelling_index_contains(sc.index, sym);
+
+/// Clears all bindings and scope frames from [sc].
+///
+/// Mirrors `SpellingScope::clear`.
+///
+/// ## Params
+/// - [sc]: Spelling scope to clear.
+///
+/// ## Returns
+/// Empty [SpellingScope] with depth `0`.
+spelling_scope_clear(sc: SpellingScope) -> SpellingScope = SpellingScope(
+  index: spelling_index_clear(sc.index),
+  marks: [],
+  bound: [],
+);
+
+/// Returns the underlying visible-only [SpellingIndex] of [sc].
+///
+/// Mirrors `SpellingScope::as_index`.
+///
+/// ## Params
+/// - [sc]: Spelling scope to project.
+///
+/// ## Returns
+/// Underlying [SpellingIndex].
+spelling_scope_as_index(sc: SpellingScope) -> SpellingIndex = sc.index;
+
+/// Returns up to [max_results] deterministic visible suggestions for [query].
+///
+/// Mirrors `SpellingScope::suggest`.
+///
+/// ## Params
+/// - [sc]: Active lexical spelling scope.
+/// - [it]: Owning string interner.
+/// - [query]: Query string.
+/// - [max_results]: Maximum suggestions to return.
+///
+/// ## Returns
+/// Sorted `[Suggestion]` list.
+spelling_scope_suggest(
+  sc: SpellingScope,
+  it: StringInterner,
+  query: Utf8String,
+  max_results: int,
+) -> [Suggestion] = spelling_index_suggest(sc.index, it, query, max_results);
+
+/// Returns up to [max_results] deterministic non-exact visible typo suggestions.
+///
+/// Mirrors `SpellingScope::suggest_typos`.
+///
+/// ## Params
+/// - [sc]: Active lexical spelling scope.
+/// - [it]: Owning string interner.
+/// - [query]: Query string.
+/// - [max_results]: Maximum suggestions to return.
+///
+/// ## Returns
+/// Sorted `[Suggestion]` list excluding exact matches.
+spelling_scope_suggest_typos(
+  sc: SpellingScope,
+  it: StringInterner,
+  query: Utf8String,
+  max_results: int,
+) -> [Suggestion] = spelling_index_suggest_typos(sc.index, it, query, max_results);
+
+/// Returns the single highest-ranked visible suggestion for [query], or [#none].
+///
+/// Mirrors `SpellingScope::nearest`.
+///
+/// ## Params
+/// - [sc]: Active lexical spelling scope.
+/// - [it]: Owning string interner.
+/// - [query]: Query string.
+///
+/// ## Returns
+/// Best visible [Suggestion] or [#none].
+spelling_scope_nearest(sc: SpellingScope, it: StringInterner, query: Utf8String) -> Suggestion
+  | #none = spelling_index_nearest(sc.index, it, query);

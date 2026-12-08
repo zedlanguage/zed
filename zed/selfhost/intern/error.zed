@@ -1,0 +1,67 @@
+//! Typed capacity errors for `zed/selfhost/intern`.
+//!
+//! Mirrors `crates/zed-intern/src/error.rs`, preserving the exact `InternError` variants and `Display`
+//! strings for 32-bit symbol count and byte-arena limits.
+
+import ds.id.{int_to_str};
+
+/// Error returned when interning would exceed the 32-bit symbol or byte arena limit.
+///
+/// Mirrors `zed_intern::InternError`.
+///
+/// ## Variants
+/// - [#symbolTableFull]: The interner already holds `$2^{32} - 1$` distinct symbols.
+/// - [#arenaOverflow]: Appending `(current_bytes, added_bytes)` would exceed `$2^{32} - 1$` UTF-8 bytes in
+///   the arena buffer.
+type InternError = #symbolTableFull | #arenaOverflow(int, int);
+
+/// Constructs the [#symbolTableFull] capacity error.
+///
+/// ## Returns
+/// `#symbolTableFull`.
+intern_error_symbol_table_full() -> InternError = #symbolTableFull;
+
+/// Constructs an [#arenaOverflow] capacity error.
+///
+/// ## Params
+/// - [current_bytes]: Current UTF-8 byte length stored in the arena.
+/// - [added_bytes]: Byte length of the string that could not be appended.
+///
+/// ## Returns
+/// `#arenaOverflow(current_bytes, added_bytes)`.
+intern_error_arena_overflow(current_bytes: int, added_bytes: int) -> InternError = #arenaOverflow(
+  current_bytes,
+  added_bytes,
+);
+
+/// Formats [err] with the exact message produced by Rust `Display for InternError`.
+///
+/// ## Params
+/// - [err]: Interner error value to render.
+///
+/// ## Returns
+/// Exact diagnostic string matching `thiserror` formatting in `crates/zed-intern/src/error.rs`.
+intern_error_display(err: InternError) -> Utf8String = match err {
+  // The message text must match the Rust `Display` output byte for byte.
+  #symbolTableFull -> "symbol table full: cannot allocate more than u32::MAX symbols",
+  // Report both operands of the sum that would pass `u32::MAX`.
+  #arenaOverflow(current_bytes, added_bytes) -> "string arena overflow: "
+    ++ int_to_str(current_bytes)
+    ++ " + "
+    ++ int_to_str(added_bytes)
+    ++ " exceeds u32::MAX",
+};
+
+/// Checks exact structural equality of two [InternError] values.
+///
+/// ## Params
+/// - [a]: First error value.
+/// - [b]: Second error value.
+///
+/// ## Returns
+/// `true` iff both values share the same variant and equal byte counts.
+intern_error_eq(a: InternError, b: InternError) -> bool = match a {
+  // Variants are equal only when the tags match and, for overflow, both byte counts match.
+  #symbolTableFull -> match b { #symbolTableFull -> true, _ -> false },
+  #arenaOverflow(ca, aa) -> match b { #arenaOverflow(cb, ab) -> ca == cb && aa == ab, _ -> false },
+};

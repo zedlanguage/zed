@@ -1,0 +1,454 @@
+//! Dense word-parallel [`BitSet`] with deterministic ascending iteration.
+//!
+//! Mirrors `crates/zed-ds/src/bitset.rs`, storing 60 membership bits per unboxed non-negative `int` word
+//! (`$0 \le w < 2^{60}$`) for `$O(1)$` point operations, `$O(1)$` SWAR popcount and binary-search `ctz`, and
+//! `$O(n / 60)$` bulk union, intersection, difference, subset, disjoint, and range-overlap checks.
+
+import ds.bit_ops.{bs_word_ctz, bs_word_mask, bs_word_not, bs_word_popcount};
+
+import ds.id.{set_int};
+
+/// Dense bit set backed by contiguous 60-bit words.
+///
+/// Mirrors `zed_ds::BitSet`.
+///
+/// ## Fields
+/// - [words]: Contiguous array of 60-bit words (`words[k]` covers bits `60*k..60*(k+1)`).
+struct BitSet { words: [int] }
+
+/// Deterministic ascending iterator over set bit indices of a [BitSet].
+///
+/// Mirrors `zed_ds::BitSetOnes`.
+///
+/// ## Fields
+/// - [words]: Snapshot of backing 60-bit words.
+/// - [word_idx]: Index of the currently active word.
+/// - [current]: Remaining unyielded set bits in `words[word_idx]`.
+struct BitSetOnes { words: [int], word_idx: int, current: int }
+
+/// Creates an empty [BitSet].
+///
+/// Mirrors `BitSet::new`.
+///
+/// ## Returns
+/// An empty [BitSet] with no backing words.
+bitset_new() -> BitSet = BitSet(words: []);
+
+/// Creates an empty [BitSet] sized for bit indices `0..bits`.
+///
+/// Mirrors `BitSet::with_capacity`.
+///
+/// ## Params
+/// - [bits]: Expected upper bound on bit indices.
+///
+/// ## Returns
+/// An empty [BitSet].
+bitset_with_capacity(bits: int) -> BitSet {
+  _ = bits;
+  BitSet(words: [])
+}
+
+/// Extends [words] with zero words until its length is at least [need_words].
+///
+/// ## Params
+/// - [words]: Owned backing word array.
+/// - [need_words]: Minimum required word count.
+///
+/// ## Returns
+/// Word array with length `>= need_words`.
+local bs_grow_words(words: [int], need_words: int) -> [int] = if words.len >= need_words { words } else {
+  // Append zero words one by one in amortized O(1) per push.
+  loop {
+    initial .ws = words;
+    while ws.len < need_words;
+    ws' = ws.push(0);
+  }.ws
+};
+
+/// Computes the trimmed length excluding trailing all-zero words.
+///
+/// Mirrors `BitSet::trimmed_words`.
+///
+/// ## Params
+/// - [bs]: Bit set to measure.
+///
+/// ## Returns
+/// Smallest prefix length containing every non-zero word of [bs].
+bitset_trimmed_len(bs: BitSet) -> int = loop {
+  initial .end = bs.words.len;
+  while end > 0 && (bs.words[end - 1] else _ -> 0) == 0;
+  // Step backward across trailing zero words.
+  end' = end - 1;
+}.end;
+
+/// Inserts [bit] into [bs], returning `(next_bs, was_fresh)` in `$O(1)$` amortized time.
+///
+/// Mirrors `BitSet::insert`. Negative bit indices are ignored and return `false`.
+///
+/// ## Params
+/// - [bs]: Owned bit set to update.
+/// - [bit]: Zero-based bit index to set.
+///
+/// ## Returns
+/// Pair `(next_bs, fresh)` where `fresh` is `true` iff [bit] was previously absent.
+bitset_insert(bs: BitSet, bit: int) -> (BitSet, bool) = if bit < 0 { (bs, false) } else {
+  word_idx = bit div 60;
+  mask = shl(1, bit mod 60);
+  // Grow backing words lazily when inserting past the current upper word.
+  ws = bs_grow_words(bs.words, word_idx + 1);
+  old_w = ws[word_idx] else _ -> 0;
+  fresh = bitAnd(old_w, mask) == 0;
+  next_ws = set_int(ws, word_idx, bitOr(old_w, mask));
+  (BitSet(words: next_ws), fresh)
+};
+
+/// Removes [bit] from [bs], returning `(next_bs, existed)` in `$O(1)$` time.
+///
+/// Mirrors `BitSet::remove`.
+///
+/// ## Params
+/// - [bs]: Owned bit set to update.
+/// - [bit]: Zero-based bit index to clear.
+///
+/// ## Returns
+/// Pair `(next_bs, existed)` where `existed` is `true` iff [bit] was previously set.
+bitset_remove(bs: BitSet, bit: int) -> (BitSet, bool) = if bit < 0 { (bs, false) } else {
+  word_idx = bit div 60;
+  if word_idx >= bs.words.len { (bs, false) } else {
+    mask = shl(1, bit mod 60);
+    old_w = bs.words[word_idx] else _ -> 0;
+    existed = bitAnd(old_w, mask) != 0;
+    next_ws = set_int(bs.words, word_idx, bitAnd(old_w, bs_word_not(mask)));
+    (BitSet(words: next_ws), existed)
+  }
+};
+
+/// Returns `true` when [bit] is present in [bs] in `$O(1)$` time.
+///
+/// Mirrors `BitSet::contains`.
+///
+/// ## Params
+/// - [bs]: Bit set to query.
+/// - [bit]: Zero-based bit index to test.
+///
+/// ## Returns
+/// `true` iff [bit] is set in [bs].
+bitset_contains(bs: BitSet, bit: int) -> bool = if bit < 0 { false } else {
+  word_idx = bit div 60;
+  if word_idx >= bs.words.len { false } else {
+    w = bs.words[word_idx] else _ -> 0;
+    bitAnd(w, shl(1, bit mod 60)) != 0
+  }
+};
+
+/// Clears all bits in [bs] in `$O(1)$` time.
+///
+/// Mirrors `BitSet::clear`.
+///
+/// ## Params
+/// - [bs]: Bit set to clear.
+///
+/// ## Returns
+/// An empty [BitSet].
+bitset_clear(bs: BitSet) -> BitSet {
+  _ = bs;
+  BitSet(words: [])
+}
+
+/// Counts the total number of set bits in [bs] in `$O(\text{words})$` time.
+///
+/// Mirrors `BitSet::count_ones`.
+///
+/// ## Params
+/// - [bs]: Bit set to count.
+///
+/// ## Returns
+/// Cardinality `$|\text{bs}|$`.
+bitset_count_ones(bs: BitSet) -> int = loop i {
+  initial .total = 0;
+  while i < bs.words.len;
+  // Accumulate O(1) SWAR popcount per 60-bit word.
+  total' = total + bs_word_popcount(bs.words[i] else _ -> 0);
+}.total;
+
+/// Returns `true` when no bits are set in [bs].
+///
+/// Mirrors `BitSet::is_empty`.
+///
+/// ## Params
+/// - [bs]: Bit set to inspect.
+///
+/// ## Returns
+/// `true` iff every backing word is zero.
+bitset_is_empty(bs: BitSet) -> bool = bitset_trimmed_len(bs) == 0;
+
+/// Computes `a |= b` word-by-word, returning `(merged, changed)` in `$O(\text{words})$`.
+///
+/// Mirrors `BitSet::union_with`.
+///
+/// ## Params
+/// - [a]: Owned left-hand bit set.
+/// - [b]: Right-hand bit set to union into [a].
+///
+/// ## Returns
+/// Pair `(merged, changed)` where `changed` is `true` iff any bit transitioned `0 -> 1`.
+bitset_union_with(a: BitSet, b: BitSet) -> (BitSet, bool) {
+  rhs_len = bitset_trimmed_len(b);
+  ws0 = bs_grow_words(a.words, rhs_len);
+  // Bitwise-OR each active word from b into a in place.
+  st = loop i {
+    initial .ws = ws0;
+    initial .changed = false;
+    while i < rhs_len;
+    dst = ws[i] else _ -> 0;
+    src = b.words[i] else _ -> 0;
+    nxt = bitOr(dst, src);
+    if nxt != dst {
+      ws' = set_int(ws, i, nxt);
+      changed' = true;
+    };
+  };
+  (BitSet(words: st.ws), st.changed)
+}
+
+/// Computes `a &= b` word-by-word, returning `(inter, changed)` in `$O(\text{words})$`.
+///
+/// Mirrors `BitSet::intersect_with`.
+///
+/// ## Params
+/// - [a]: Owned left-hand bit set.
+/// - [b]: Right-hand bit set mask.
+///
+/// ## Returns
+/// Pair `(inter, changed)` where `changed` is `true` iff any bit transitioned `1 -> 0`.
+bitset_intersect_with(a: BitSet, b: BitSet) -> (BitSet, bool) {
+  n = a.words.len;
+  // Mask every word in a against b's word (or 0 beyond b.words.len).
+  st = loop i {
+    initial .ws = a.words;
+    initial .changed = false;
+    while i < n;
+    dst = ws[i] else _ -> 0;
+    src = if i < b.words.len then (b.words[i] else _ -> 0) else 0;
+    nxt = bitAnd(dst, src);
+    if nxt != dst {
+      ws' = set_int(ws, i, nxt);
+      changed' = true;
+    };
+  };
+  (BitSet(words: st.ws), st.changed)
+}
+
+/// Computes `a &= !b` word-by-word, returning `(diff, changed)` in `$O(\text{words})$`.
+///
+/// Mirrors `BitSet::difference_with`.
+///
+/// ## Params
+/// - [a]: Owned minuend bit set.
+/// - [b]: Subtrahend bit set whose bits are cleared from [a].
+///
+/// ## Returns
+/// Pair `(diff, changed)` where `changed` is `true` iff any bit was cleared.
+bitset_difference_with(a: BitSet, b: BitSet) -> (BitSet, bool) {
+  common = if a.words.len < b.words.len then a.words.len else b.words.len;
+  // Clear overlapping bits word-by-word without touching words beyond b.
+  st = loop i {
+    initial .ws = a.words;
+    initial .changed = false;
+    while i < common;
+    dst = ws[i] else _ -> 0;
+    src = b.words[i] else _ -> 0;
+    nxt = bitAnd(dst, bs_word_not(src));
+    if nxt != dst {
+      ws' = set_int(ws, i, nxt);
+      changed' = true;
+    };
+  };
+  (BitSet(words: st.ws), st.changed)
+}
+
+/// Returns `true` when every set bit in [a] is also set in [b] (`$a \subseteq b$`).
+///
+/// Mirrors `BitSet::is_subset`.
+///
+/// ## Params
+/// - [a]: Candidate subset.
+/// - [b]: Candidate superset.
+///
+/// ## Returns
+/// `true` iff `(a & !b) == 0` across all active words of [a].
+bitset_is_subset(a: BitSet, b: BitSet) -> bool {
+  lhs_len = bitset_trimmed_len(a);
+  // Check that no active word of a contains bits absent from b.
+  loop i {
+    initial .ok = true;
+    while i < lhs_len && ok;
+    wa = a.words[i] else _ -> 0;
+    wb = if i < b.words.len then (b.words[i] else _ -> 0) else 0;
+    if bitAnd(wa, bs_word_not(wb)) != 0 {
+      ok' = false;
+    };
+  }.ok
+}
+
+/// Returns `true` when [a] and [b] share no set bits (`$a \cap b = \emptyset$`).
+///
+/// Mirrors `BitSet::is_disjoint`.
+///
+/// ## Params
+/// - [a]: First bit set.
+/// - [b]: Second bit set.
+///
+/// ## Returns
+/// `true` iff `bitAnd(a[i], b[i]) == 0` for all overlapping words.
+bitset_is_disjoint(a: BitSet, b: BitSet) -> bool {
+  common = if a.words.len < b.words.len then a.words.len else b.words.len;
+  // Any non-zero word intersection witnesses a shared element.
+  loop i {
+    initial .disj = true;
+    while i < common && disj;
+    wa = a.words[i] else _ -> 0;
+    wb = b.words[i] else _ -> 0;
+    if bitAnd(wa, wb) != 0 {
+      disj' = false;
+    };
+  }.disj
+}
+
+/// Compares two [BitSet] instances semantically, ignoring trailing zero words.
+///
+/// Mirrors `impl PartialEq for BitSet`.
+///
+/// ## Params
+/// - [a]: First bit set.
+/// - [b]: Second bit set.
+///
+/// ## Returns
+/// `true` iff [a] and [b] contain the exact same set of bits.
+bitset_eq(a: BitSet, b: BitSet) -> bool {
+  la = bitset_trimmed_len(a);
+  lb = bitset_trimmed_len(b);
+  if la != lb { false } else {
+    // Trimmed lengths match, so compare words 0..la directly.
+    loop i {
+      initial .eq = true;
+      while i < la && eq;
+      wa = a.words[i] else _ -> 0;
+      wb = b.words[i] else _ -> 0;
+      if wa != wb {
+        eq' = false;
+      };
+    }.eq
+  }
+}
+
+/// Constructs a deterministic ascending [BitSetOnes] iterator over [bs].
+///
+/// Mirrors `BitSet::ones`.
+///
+/// ## Params
+/// - [bs]: Bit set to iterate.
+///
+/// ## Returns
+/// A [BitSetOnes] cursor positioned at the first word of [bs].
+bitset_ones(bs: BitSet) -> BitSetOnes {
+  first = if bs.words.len > 0 then (bs.words[0] else _ -> 0) else 0;
+  BitSetOnes(words: bs.words, word_idx: 0, current: first)
+}
+
+/// Advances [it] by one set bit, returning `(next_it, bit | #none)` in `$O(1)$` amortized.
+///
+/// Mirrors `Iterator::next` for `BitSetOnes`.
+///
+/// ## Params
+/// - [it]: Current iterator state.
+///
+/// ## Returns
+/// Pair `(next_it, bit)` with the next ascending bit index, or `(next_it, #none)` at end.
+bitset_ones_next(it: BitSetOnes) -> (BitSetOnes, int | #none) {
+  // Advance across zero words until a non-zero word or end of array is reached.
+  found = loop {
+    initial .wi = it.word_idx;
+    initial .cur = it.current;
+    while cur == 0 && wi + 1 < it.words.len;
+    next_wi = wi + 1;
+    wi' = next_wi;
+    cur' = it.words[next_wi] else _ -> 0;
+  };
+  if found.cur == 0 { (it with { word_idx = it.words.len, current = 0 }, #none) } else {
+    // Extract lowest set bit via O(1) ctz and clear it with cur & (cur - 1).
+    tz = bs_word_ctz(found.cur);
+    rem = bitAnd(found.cur, found.cur - 1);
+    bit = found.wi * 60 + tz;
+    (it with { word_idx = found.wi, current = rem }, bit)
+  }
+}
+
+/// Collects all set bit indices of [bs] in strictly ascending order.
+///
+/// ## Params
+/// - [bs]: Bit set to enumerate.
+///
+/// ## Returns
+/// Strictly ascending array of every bit index present in [bs].
+bitset_ones_collect(bs: BitSet) -> [int] = loop {
+  initial it = bitset_ones(bs);
+  initial .out: [int] = [];
+  initial running = true;
+  while running;
+  // Pull one bit at a time via bitset_ones_next until #none terminates the scan.
+  (next_it, item) = bitset_ones_next(it);
+  it' = next_it;
+  match item {
+    #none -> {
+      running' = false;
+    },
+    bit -> {
+      out' = out.push(bit);
+    },
+  };
+}.out;
+
+/// Returns `true` if [bs] contains at least one bit in the inclusive range `[lo, hi]`.
+///
+/// Word-parallel range probe used by `SymSet::has_any_in_range` in `$O((hi - lo) / 60)`.
+///
+/// ## Params
+/// - [bs]: Bit set to query.
+/// - [lo]: Inclusive lower bit bound.
+/// - [hi]: Inclusive upper bit bound.
+///
+/// ## Returns
+/// `true` iff `$\exists b \in [\text{lo}, \text{hi}]$` set in [bs].
+bitset_has_any_in_range(bs: BitSet, lo: int, hi: int) -> bool = if bs.words.len == 0 || hi < 0 || lo > hi {
+  false
+} else {
+  clo = if lo < 0 then 0 else lo;
+  w_lo = clo div 60;
+  if w_lo >= bs.words.len { false } else {
+    w_hi = hi div 60;
+    last_w = if w_hi < bs.words.len - 1 then w_hi else bs.words.len - 1;
+    full = bs_word_mask();
+    // Mask bits >= (clo mod 60) inside the starting word.
+    mask_lo = bitAnd(shl(full, clo mod 60), full);
+    // Mask bits <= (hi mod 60) inside the ending word when w_hi lies in bounds.
+    mask_hi = if w_hi == last_w then shr(full, 59 - hi mod 60) else full;
+    if w_lo == last_w { bitAnd(bs.words[w_lo] else _ -> 0, bitAnd(mask_lo, mask_hi)) != 0 } else if bitAnd(
+      bs.words[w_lo] else _ -> 0,
+      mask_lo,
+    )
+      != 0 { true } else {
+      // Scan full interior words between w_lo and last_w.
+      mid_hit = loop {
+        initial wi = w_lo + 1;
+        initial .hit = false;
+        while wi < last_w && !hit;
+        if (bs.words[wi] else _ -> 0) != 0 {
+          hit' = true;
+        };
+        wi' = wi + 1;
+      }.hit;
+      if mid_hit then true else bitAnd(bs.words[last_w] else _ -> 0, mask_hi) != 0
+    }
+  }
+};

@@ -1,0 +1,396 @@
+//! Flat-arena iterative AVL tree engine ordered by `(interner.resolve_or_empty(sym), sym)`.
+//!
+//! Mirrors the AVL node allocation, free-list reclamation, insertion, deletion, and rotation logic in
+//! `crates/zed-intern/src/spelling/buckets.rs`, keeping all tree traversals strictly iterative with zero
+//! recursion.
+
+import ds.id.{u32_max};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+/// Null node index sentinel (`u32::MAX = 4294967295`).
+///
+/// ## Returns
+/// The sentinel `4294967295`.
+avl_none() -> int = u32_max();
+
+/// One node in the flat-arena AVL forest backing `OrderedBuckets`.
+///
+/// Mirrors `AvlNode` in `crates/zed-intern/src/spelling/buckets.rs`.
+///
+/// ## Fields
+/// - [sym]: Interned symbol stored at this tree node (`SymId(u32::MAX)` when freed).
+/// - [left]: Index of left child or next free slot (`avl_none()` if null).
+/// - [right]: Index of right child (`avl_none()` if null).
+/// - [height]: Subtree height (`1` for leaf, `0` when freed).
+struct AvlNode { sym: SymId, left: int, right: int, height: int }
+
+/// Flat-arena storage and intrusive free list shared by all AVL buckets.
+///
+/// ## Fields
+/// - [nodes]: Contiguous array of [AvlNode] slots.
+/// - [free_head]: Head index of the reclaimed node free list (`avl_none()` if empty).
+/// - [free_count]: Number of currently free slots available for O(1) reuse.
+struct AvlArena { nodes: [AvlNode], free_head: int, free_count: int }
+
+/// Creates an empty [AvlArena].
+///
+/// ## Returns
+/// Empty arena with `free_head == avl_none()` and `free_count == 0`.
+avl_arena_new() -> AvlArena = AvlArena(nodes: [], free_head: avl_none(), free_count: 0);
+
+/// Returns a dummy empty [AvlNode] used solely as an unreachable index fallback.
+///
+/// ## Returns
+/// Sentinel [AvlNode].
+local dummy_node() -> AvlNode = AvlNode(
+  sym: SymId(raw: avl_none()),
+  left: avl_none(),
+  right: avl_none(),
+  height: 0,
+);
+
+/// Updates `nodes[idx]` to [node] linearly at `RC=1`.
+///
+/// ## Params
+/// - [nodes]: Owned node array.
+/// - [idx]: Target slot index.
+/// - [node]: Replacement [AvlNode].
+///
+/// ## Returns
+/// Updated node array.
+local set_node_at(nodes: [AvlNode], idx: int, node: AvlNode) -> [AvlNode] = if idx >= 0 && idx < nodes.len {
+  nodes.set(idx, node) else _ -> []
+} else { nodes };
+
+/// Compares two symbols strictly by `(interner_resolve_or_empty(sym), sym.raw)`.
+///
+/// Mirrors `(text_a, sym_a).cmp(&(text_b, sym_b))` in `buckets.rs`.
+///
+/// ## Params
+/// - [it]: Owning string interner.
+/// - [a]: First symbol handle.
+/// - [b]: Second symbol handle.
+///
+/// ## Returns
+/// `-1` when `a < b`, `0` when `a == b`, and `1` when `a > b`.
+avl_cmp_sym(it: StringInterner, a: SymId, b: SymId) -> int {
+  ta = interner_resolve_or_empty(it, a);
+  tb = interner_resolve_or_empty(it, b);
+  // Order by resolved text first, then by raw id, so distinct symbols with equal text stay distinct.
+  if ta < tb { -1 } else if ta > tb { 1 } else if a.raw < b.raw { -1 } else if a.raw > b.raw { 1 } else { 0 }
+}
+
+/// Allocates one leaf [AvlNode] for [sym], reusing a freed slot when available.
+///
+/// Mirrors `OrderedBuckets::alloc_node`.
+///
+/// ## Params
+/// - [arena]: Owned AVL node arena.
+/// - [sym]: Symbol handle to store in the new leaf.
+///
+/// ## Returns
+/// Pair `(next_arena, node_idx | #none)` (`#none` only if `u32::MAX` nodes exhausted).
+avl_alloc_node(arena: AvlArena, sym: SymId) -> (AvlArena, int | #none) {
+  none = avl_none();
+  leaf = AvlNode(sym:, left: none, right: none, height: 1);
+  // Reuse the most recently freed slot; a freed node keeps the next free index in `left`.
+  if arena.free_head != none {
+    idx = arena.free_head;
+    next_free = (arena.nodes[idx] else _ -> dummy_node()).left;
+    ns = set_node_at(arena.nodes, idx, leaf);
+    (arena with { nodes = ns, free_head = next_free, free_count = arena.free_count - 1 }, idx)
+  } else if arena.nodes.len >= none { (arena, #none) } else {
+    // Append a new slot; the branch above refuses index `u32::MAX`, the empty sentinel.
+    idx = arena.nodes.len;
+    ns = arena.nodes.push(leaf);
+    (arena with { nodes = ns }, idx)
+  }
+}
+
+/// Reclaims node slot [idx] onto [arena]'s intrusive free list in `$O(1)$`.
+///
+/// Mirrors `OrderedBuckets::free_node`.
+///
+/// ## Params
+/// - [arena]: Owned AVL node arena.
+/// - [idx]: Node slot index to free.
+///
+/// ## Returns
+/// Updated [AvlArena] with `free_head == idx` and `free_count + 1`.
+avl_free_node(arena: AvlArena, idx: int) -> AvlArena {
+  none = avl_none();
+  // Push the slot onto the free list; the empty symbol marks it as unused.
+  freed = AvlNode(sym: SymId(raw: none), left: arena.free_head, right: none, height: 0);
+  arena with {
+    nodes = set_node_at(arena.nodes, idx, freed),
+    free_head = idx,
+    free_count = arena.free_count + 1,
+  }
+}
+
+/// Returns the cached height of node [idx] (`0` for `avl_none()`).
+///
+/// ## Params
+/// - [nodes]: Backing node array.
+/// - [idx]: Node index or `avl_none()`.
+///
+/// ## Returns
+/// Height in `[0, 48]`.
+local node_height(nodes: [AvlNode], idx: int) -> int = if idx == avl_none() then 0 else (nodes[idx]
+  else _ -> dummy_node()).height;
+
+/// Recomputes and stores `nodes[idx].height = 1 + max(h(left), h(right))`.
+///
+/// ## Params
+/// - [nodes]: Owned node array.
+/// - [idx]: Target node index.
+///
+/// ## Returns
+/// Updated node array.
+local update_height(nodes: [AvlNode], idx: int) -> [AvlNode] {
+  nd = nodes[idx] else _ -> dummy_node();
+  hl = node_height(nodes, nd.left);
+  hr = node_height(nodes, nd.right);
+  // A node's height is one more than its taller child; empty subtrees have height 0.
+  h = (if hl > hr then hl else hr) + 1;
+  set_node_at(nodes, idx, nd with { height = h })
+}
+
+/// Performs a single left AVL rotation around root [x].
+///
+/// Mirrors `OrderedBuckets::rotate_left`.
+///
+/// ## Params
+/// - [nodes]: Owned node array.
+/// - [x]: Subtree root index whose right child `y` becomes the new root.
+///
+/// ## Returns
+/// Pair `(updated_nodes, new_root_y)`.
+local rotate_left(nodes: [AvlNode], x: int) -> ([AvlNode], int) {
+  nx = nodes[x] else _ -> dummy_node();
+  // `x`'s right child `y` becomes the subtree root and adopts `x` as its left child.
+  y = nx.right;
+  ny = nodes[y] else _ -> dummy_node();
+  // `y`'s left subtree `t2` sorts between `x` and `y`, so it moves to `x`'s right side.
+  t2 = ny.left;
+  n1 = set_node_at(nodes, y, ny with { left = x });
+  n2 = set_node_at(n1, x, nx with { right = t2 });
+  n3 = update_height(n2, x);
+  (update_height(n3, y), y)
+}
+
+/// Performs a single right AVL rotation around root [y].
+///
+/// Mirrors `OrderedBuckets::rotate_right`.
+///
+/// ## Params
+/// - [nodes]: Owned node array.
+/// - [y]: Subtree root index whose left child `x` becomes the new root.
+///
+/// ## Returns
+/// Pair `(updated_nodes, new_root_x)`.
+local rotate_right(nodes: [AvlNode], y: int) -> ([AvlNode], int) {
+  ny = nodes[y] else _ -> dummy_node();
+  // Mirror of `rotate_left`: `y`'s left child `x` becomes the subtree root.
+  x = ny.left;
+  nx = nodes[x] else _ -> dummy_node();
+  // `x`'s right subtree `t2` sorts between `x` and `y`, so it moves to `y`'s left side.
+  t2 = nx.right;
+  n1 = set_node_at(nodes, x, nx with { right = y });
+  n2 = set_node_at(n1, y, ny with { left = t2 });
+  n3 = update_height(n2, y);
+  (update_height(n3, x), x)
+}
+
+/// Restores the AVL balance invariant (`|h(left) - h(right)| <= 1`) at [idx].
+///
+/// Mirrors `OrderedBuckets::rebalance`.
+///
+/// ## Params
+/// - [nodes0]: Owned node array.
+/// - [idx]: Subtree root to rebalance.
+///
+/// ## Returns
+/// Pair `(updated_nodes, new_subtree_root)`.
+local rebalance_node(nodes0: [AvlNode], idx: int) -> ([AvlNode], int) {
+  nodes = update_height(nodes0, idx);
+  nd = nodes[idx] else _ -> dummy_node();
+  // Balance factor: left height minus right height; AVL keeps it within -1..=1.
+  bf = node_height(nodes, nd.left) - node_height(nodes, nd.right);
+  if bf > 1 {
+    left = nd.left;
+    lnd = nodes[left] else _ -> dummy_node();
+    // Left-right case: rotate the left child first so a single right rotation suffices.
+    n1 = if node_height(nodes, lnd.left) < node_height(nodes, lnd.right) {
+      (na, nl) = rotate_left(nodes, left);
+      set_node_at(na, idx, nd with { left = nl })
+    } else { nodes };
+    // The left subtree is now left-heavy or balanced, so one right rotation restores balance.
+    rotate_right(n1, idx)
+  } else if bf < -1 {
+    right = nd.right;
+    rnd = nodes[right] else _ -> dummy_node();
+    // Right-left case: rotate the right child first so a single left rotation suffices.
+    n1 = if node_height(nodes, rnd.right) < node_height(nodes, rnd.left) {
+      (na, nr) = rotate_right(nodes, right);
+      set_node_at(na, idx, nd with { right = nr })
+    } else { nodes };
+    // The right subtree is now right-heavy or balanced, so one left rotation restores balance.
+    rotate_left(n1, idx)
+  } else { (nodes, idx) }
+}
+
+/// Unwinds an iterative ancestor path ([path_p], [path_r]) bottom-up, attaching [child0] and rebalancing.
+///
+/// Mirrors `OrderedBuckets::rebalance_path`.
+///
+/// ## Params
+/// - [nodes0]: Owned node array.
+/// - [path_p]: Ancestor node indices from root to parent.
+/// - [path_r]: Parallel direction flags (`true` iff descent went right).
+/// - [child0]: Replacement child index to attach under the deepest ancestor.
+///
+/// ## Returns
+/// Pair `(updated_nodes, new_tree_root)`.
+local rebalance_path(nodes0: [AvlNode], path_p: [int], path_r: [bool], child0: int) -> ([AvlNode], int) {
+  res = loop {
+    // Walk the recorded path from the deepest parent back to the root.
+    initial i = path_p.len - 1;
+    initial .ns = nodes0;
+    initial .ch = child0;
+    while i >= 0;
+    par = path_p[i] else _ -> 0;
+    went_right = path_r[i] else _ -> false;
+    pnd = ns[par] else _ -> dummy_node();
+    // Reattach the possibly new subtree root on the side the descent took.
+    upd = if went_right { pnd with { right = ch } } else { pnd with { left = ch } };
+    ns1 = set_node_at(ns, par, upd);
+    // The rebalanced parent becomes the child handed to the next level up.
+    (ns2, new_ch) = rebalance_node(ns1, par);
+    ns' = ns2;
+    ch' = new_ch;
+    i' = i - 1;
+  };
+  (res.ns, res.ch)
+}
+
+/// Inserts [sym] into the AVL tree rooted at [root] in `$O(\log k)$` time without recursion.
+///
+/// Mirrors `OrderedBuckets::avl_insert`. Duplicate symbols return `(arena, root, false)`.
+///
+/// ## Params
+/// - [arena]: Owned AVL node arena.
+/// - [it]: Owning string interner for lexicographic comparison.
+/// - [root]: Existing AVL tree root index.
+/// - [sym]: Symbol handle to insert.
+///
+/// ## Returns
+/// Triple `(next_arena, new_root, was_inserted)`.
+avl_insert(arena: AvlArena, it: StringInterner, root: int, sym: SymId) -> (AvlArena, int, bool) {
+  none = avl_none();
+  // Descend iteratively recording parent indices and branch directions.
+  walk = loop {
+    initial cur = root;
+    initial .pp: [int] = [];
+    initial .pr: [bool] = [];
+    initial .dup = false;
+    while cur != none && !dup;
+    nd = arena.nodes[cur] else _ -> dummy_node();
+    ord = avl_cmp_sym(it, sym, nd.sym);
+    if ord == 0 {
+      dup' = true;
+    } else if ord < 0 {
+      pp' = pp.push(cur);
+      pr' = pr.push(false);
+      cur' = nd.left;
+    } else {
+      pp' = pp.push(cur);
+      pr' = pr.push(true);
+      cur' = nd.right;
+    };
+  };
+  // A symbol already in the tree leaves it unchanged.
+  if walk.dup { (arena, root, false) } else {
+    (a1, alloc_res) = avl_alloc_node(arena, sym);
+    match alloc_res {
+      // Arena exhausted: report no insertion, as the Rust code does.
+      #none -> (a1, root, false),
+      new_idx -> {
+        // Hang the new leaf under the last parent and rebalance each ancestor up to the root.
+        (ns2, new_root) = rebalance_path(a1.nodes, walk.pp, walk.pr, new_idx);
+        (a1 with { nodes = ns2 }, new_root, true)
+      },
+    }
+  }
+}
+
+/// Removes [sym] from the AVL tree rooted at [root] in `$O(\log k)$`, reclaiming its node slot.
+///
+/// Mirrors `OrderedBuckets::avl_remove` using iterative in-order successor swap when removing an interior
+/// node with two children.
+///
+/// ## Params
+/// - [arena]: Owned AVL node arena.
+/// - [it]: Owning string interner for lexicographic comparison.
+/// - [root]: Existing AVL tree root index.
+/// - [sym]: Symbol handle to remove.
+///
+/// ## Returns
+/// Triple `(next_arena, new_root, was_removed)`.
+avl_remove(arena: AvlArena, it: StringInterner, root: int, sym: SymId) -> (AvlArena, int, bool) {
+  none = avl_none();
+  // Phase 1: locate the target node iteratively while capturing its ancestor path.
+  find = loop {
+    initial .cur = root;
+    initial .pp: [int] = [];
+    initial .pr: [bool] = [];
+    initial found = false;
+    while cur != none && !found;
+    nd = arena.nodes[cur] else _ -> dummy_node();
+    ord = avl_cmp_sym(it, sym, nd.sym);
+    if ord == 0 {
+      found' = true;
+    } else if ord < 0 {
+      pp' = pp.push(cur);
+      pr' = pr.push(false);
+      cur' = nd.left;
+    } else {
+      pp' = pp.push(cur);
+      pr' = pr.push(true);
+      cur' = nd.right;
+    };
+  };
+  // Symbol not found: nothing to remove.
+  if find.cur == none { (arena, root, false) } else {
+    // Phase 2: unlink the target; the splice depends on how many children it has.
+    target = find.cur;
+    tnd = arena.nodes[target] else _ -> dummy_node();
+    if tnd.left == none || tnd.right == none {
+      // 0- or 1-child deletion: splice single child and free target slot.
+      child = if tnd.left != none then tnd.left else tnd.right;
+      a1 = avl_free_node(arena, target);
+      (ns2, new_root) = rebalance_path(a1.nodes, find.pp, find.pr, child);
+      (a1 with { nodes = ns2 }, new_root, true)
+    } else {
+      // 2-child deletion: find leftmost in-order successor in target's right subtree.
+      sw = loop {
+        initial .succ = tnd.right;
+        initial .pp = find.pp.push(target);
+        initial .pr = find.pr.push(true);
+        while (arena.nodes[succ] else _ -> dummy_node()).left != none;
+        pp' = pp.push(succ);
+        pr' = pr.push(false);
+        succ' = (arena.nodes[succ] else _ -> dummy_node()).left;
+      };
+      snd = arena.nodes[sw.succ] else _ -> dummy_node();
+      // Copy the successor's symbol into the target slot, then free the successor's slot instead.
+      ns_swapped = set_node_at(arena.nodes, target, tnd with { sym = snd.sym });
+      a0 = arena with { nodes = ns_swapped };
+      a1 = avl_free_node(a0, sw.succ);
+      // The successor has no left child, so its right subtree takes its place.
+      (ns2, new_root) = rebalance_path(a1.nodes, sw.pp, sw.pr, snd.right);
+      (a1 with { nodes = ns2 }, new_root, true)
+    }
+  }
+}

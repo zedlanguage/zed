@@ -1,0 +1,409 @@
+//! Query-local candidate deduplication and bounded top-`k` ranking helpers.
+//!
+//! Mirrors `crates/zed-intern/src/spelling/rank.rs` (plus `MatchKind` and `Suggestion` from `spelling/mod.rs`
+//! to keep the import graph acyclic):
+//! - [SeenSyms]: inline array up to 16 symbols, spilling to `Map(int, bool)` above 16.
+//! - [TopMatches]: single-slot fast path for `max_results <= 1` and in-place binary max-heap (`$O(\log k)$`
+//!   push, `$O(k \log k)$` heapsort drain) for `k > 1`.
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+/// Classification of how a dictionary symbol matched a spelling query.
+///
+/// Mirrors `zed_intern::MatchKind`.
+///
+/// ## Variants
+/// - [#exact]: Identical spelling (edit distance `0`).
+/// - [#oneEdit]: Single-slip edit (1 insertion, deletion, substitution, or adjacent swap).
+/// - [#caseFolded]: Identical after dropping `'_'` and Unicode lowercasing.
+type MatchKind = #exact | #oneEdit | #caseFolded;
+
+/// Deterministic spelling suggestion returned by `SpellingIndex`.
+///
+/// Mirrors `zed_intern::Suggestion`.
+///
+/// ## Fields
+/// - [sym]: Interned handle of the suggested symbol.
+/// - [distance]: Edit distance (`0` for exact, `1` for one-edit or case-folded).
+/// - [kind]: Classification of how [sym] matched the query.
+struct Suggestion { sym: SymId, distance: int, kind: MatchKind }
+
+/// Checks exact structural equality of two [MatchKind] tags.
+///
+/// ## Params
+/// - [a]: First match kind.
+/// - [b]: Second match kind.
+///
+/// ## Returns
+/// `true` iff both match kinds are identical.
+match_kind_eq(a: MatchKind, b: MatchKind) -> bool = match a {
+  // Tags compare by name; the variants carry no payload.
+  #exact -> match b { #exact -> true, _ -> false },
+  #oneEdit -> match b { #oneEdit -> true, _ -> false },
+  #caseFolded -> match b { #caseFolded -> true, _ -> false },
+};
+
+/// Checks exact structural equality of two [Suggestion] values.
+///
+/// ## Params
+/// - [a]: First suggestion.
+/// - [b]: Second suggestion.
+///
+/// ## Returns
+/// `true` iff `sym`, `distance`, and `kind` all match.
+suggestion_eq(a: Suggestion, b: Suggestion) -> bool = a.sym.raw == b.sym.raw
+  && a.distance == b.distance
+  && match_kind_eq(a.kind, b.kind);
+
+/// Query-local visited-symbol set keeping up to 16 IDs inline before spilling to a map.
+///
+/// Mirrors `SeenSyms` (`INLINE_SEEN_CAP = 16`) in `crates/zed-intern/src/spelling/rank.rs`.
+///
+/// ## Fields
+/// - [inline]: Small inline array of visited raw symbol IDs (`len <= 16`).
+/// - [spill]: Hash map populated once more than 16 distinct symbols are visited.
+/// - [spilled]: `true` once [spill] holds all tracked symbols.
+struct SeenSyms { inline: [int], spill: Map(int, bool), spilled: bool }
+
+/// Creates an empty [SeenSyms] set.
+///
+/// Mirrors `SeenSyms::new`.
+///
+/// ## Returns
+/// Empty inline-mode [SeenSyms].
+seen_syms_new() -> SeenSyms = SeenSyms(inline: [], spill: Map(), spilled: false);
+
+/// Returns `true` if [raw] is present in the inline buffer [xs].
+///
+/// ## Params
+/// - [xs]: Inline raw symbol array.
+/// - [raw]: Target raw symbol ID.
+///
+/// ## Returns
+/// `true` iff [raw] occurs in [xs].
+local inline_has(xs: [int], raw: int) -> bool = loop i {
+  // Linear scan of at most 16 entries; `found` stops the scan at the first match.
+  initial .found = false;
+  while i < xs.len && !found;
+  if (xs[i] else _ -> -1) == raw {
+    found' = true;
+  };
+}.found;
+
+/// Returns `true` iff [sym] has already been recorded in [seen].
+///
+/// Mirrors `SeenSyms::contains`.
+///
+/// ## Params
+/// - [seen]: Visited-symbol set.
+/// - [sym]: Symbol handle to test.
+///
+/// ## Returns
+/// `true` if present.
+seen_syms_contains(seen: SeenSyms, sym: SymId) -> bool = if !seen.spilled then inline_has(
+  seen.inline,
+  sym.raw,
+) else seen.spill.contains(sym.raw);
+
+/// Inserts [sym] into [seen], returning `(next_seen, was_fresh)`.
+///
+/// Mirrors `SeenSyms::insert`, spilling inline entries into `spill` when the 17th unique symbol arrives.
+///
+/// ## Params
+/// - [seen]: Owned visited-symbol set.
+/// - [sym]: Symbol handle to record.
+///
+/// ## Returns
+/// Pair `(next_seen, fresh)` where `fresh` is `true` iff [sym] was absent.
+seen_syms_insert(seen: SeenSyms, sym: SymId) -> (SeenSyms, bool) = if !seen.spilled {
+  // Inline mode: a duplicate is rejected, and new symbols fill the 16-entry array first.
+  if inline_has(seen.inline, sym.raw) { (seen, false) } else if seen.inline.len < 16 {
+    (seen with { inline = seen.inline.push(sym.raw), spilled = false }, true)
+  } else {
+    // Spill all 16 inline entries plus the new symbol into the O(1) map.
+    m0 = loop i {
+      initial .m: Map(int, bool) = Map();
+      while i < seen.inline.len;
+      m' = m.set(seen.inline[i] else _ -> 0, true);
+    }.m;
+    (SeenSyms(inline: [], spill: m0.set(sym.raw, true), spilled: true), true)
+  }
+} else if seen.spill.contains(sym.raw) { (seen, false) } else {
+  // Spilled mode: the map alone holds every seen symbol; record the new one.
+  (seen with { spill = seen.spill.set(sym.raw, true), spilled = true }, true)
+};
+
+/// Compares two suggestions strictly by `(distance, interner.resolve_or_empty(sym), sym)`.
+///
+/// Mirrors `cmp_suggestion` in `crates/zed-intern/src/spelling/rank.rs`.
+///
+/// ## Params
+/// - [it]: Owning string interner.
+/// - [a]: First suggestion.
+/// - [b]: Second suggestion.
+///
+/// ## Returns
+/// `-1` when `a < b`, `0` when `a == b`, and `1` when `a > b`.
+cmp_suggestion(it: StringInterner, a: Suggestion, b: Suggestion) -> int = if a.distance < b.distance {
+  -1
+} else if a.distance > b.distance { 1 } else {
+  // Equal distances: order by symbol text, then by id, so the ranking is total and deterministic.
+  ta = interner_resolve_or_empty(it, a.sym);
+  tb = interner_resolve_or_empty(it, b.sym);
+  if ta < tb { -1 } else if ta > tb { 1 } else if a.sym.raw < b.sym.raw { -1 } else if a.sym.raw > b.sym.raw {
+    1
+  } else { 0 }
+};
+
+/// Compares [existing] against a distance-1 candidate `(1, cand_text, cand_sym)`.
+///
+/// Mirrors `cmp_to_dist1` in `crates/zed-intern/src/spelling/rank.rs`.
+///
+/// ## Params
+/// - [it]: Owning string interner.
+/// - [existing]: Currently worst retained suggestion.
+/// - [cand_text]: Resolved text of the next bucket candidate.
+/// - [cand_sym]: Symbol handle of the next bucket candidate.
+///
+/// ## Returns
+/// `-1` when `existing < cand`, `0` when equal, `1` when `existing > cand`.
+cmp_to_dist1(
+  it: StringInterner,
+  existing: Suggestion,
+  cand_text: Utf8String,
+  cand_sym: SymId,
+) -> int = if existing.distance < 1 { -1 } else if existing.distance > 1 { 1 } else {
+  // Same order as `cmp_suggestion` with the candidate fixed at distance 1, without building it.
+  te = interner_resolve_or_empty(it, existing.sym);
+  if te < cand_text { -1 } else if te > cand_text { 1 } else if existing.sym.raw < cand_sym.raw {
+    -1
+  } else if existing.sym.raw > cand_sym.raw { 1 } else { 0 }
+};
+
+/// Fallback dummy suggestion used only in unreachable index fallback handlers.
+///
+/// ## Returns
+/// Dummy [Suggestion].
+local dummy_sugg() -> Suggestion = Suggestion(sym: SymId(raw: 0), distance: 0, kind: #exact);
+
+/// Updates `items[idx]` to [val] linearly at `RC=1`.
+///
+/// ## Params
+/// - [items]: Owned suggestion array.
+/// - [idx]: Target index.
+/// - [val]: Replacement [Suggestion].
+///
+/// ## Returns
+/// Updated suggestion array.
+local set_sugg(items: [Suggestion], idx: int, val: Suggestion) -> [Suggestion] = if idx >= 0
+  // An out-of-range index leaves the array unchanged.
+  && idx < items.len { items.set(idx, val) else _ -> [] } else { items };
+
+/// Restores the binary max-heap property upward from [idx0] in `$O(\log k)$` time.
+///
+/// Mirrors `sift_up_max` in `crates/zed-intern/src/spelling/rank.rs`.
+///
+/// ## Params
+/// - [it]: Owning string interner.
+/// - [heap0]: Owned suggestion max-heap.
+/// - [idx0]: Starting index of newly appended suggestion.
+///
+/// ## Returns
+/// Updated max-heap with worst element at index `0`.
+local sift_up_max(it: StringInterner, heap0: [Suggestion], idx0: int) -> [Suggestion] = loop {
+  // `h` is the heap being repaired and `idx` the position of the moving entry.
+  initial .h = heap0;
+  initial idx = idx0;
+  while idx > 0;
+  // Swap with the parent while the entry ranks worse than it, so the worst entry rises to the root.
+  parent = (idx - 1) div 2;
+  hi = h[idx] else _ -> dummy_sugg();
+  hp = h[parent] else _ -> dummy_sugg();
+  if cmp_suggestion(it, hi, hp) > 0 {
+    h1 = set_sugg(h, idx, hp);
+    h' = set_sugg(h1, parent, hi);
+    idx' = parent;
+  } else {
+    // Heap order holds; setting `idx` to 0 ends the loop.
+    idx' = 0;
+  };
+}.h;
+
+/// Restores the binary max-heap property downward from [idx0] within prefix `0..limit`.
+///
+/// Mirrors `sift_down_max` in `crates/zed-intern/src/spelling/rank.rs`.
+///
+/// ## Params
+/// - [it]: Owning string interner.
+/// - [heap0]: Owned suggestion max-heap.
+/// - [idx0]: Root index to sift downward.
+/// - [limit]: Active heap prefix length (`<= heap0.len`).
+///
+/// ## Returns
+/// Updated max-heap.
+local sift_down_max(it: StringInterner, heap0: [Suggestion], idx0: int, limit: int) -> [Suggestion] = loop {
+  // `h` is the heap being repaired, `idx` the moving entry, and `done` ends the walk.
+  initial .h = heap0;
+  initial idx = idx0;
+  initial done = false;
+  while !done;
+  left = idx * 2 + 1;
+  // Only positions below `limit` belong to the heap; a leaf ends the walk.
+  if left >= limit {
+    done' = true;
+  } else {
+    right = left + 1;
+    hl = h[left] else _ -> dummy_sugg();
+    // Pick the worse-ranked child; a missing right child loses by default.
+    largest = if right < limit && cmp_suggestion(it, h[right] else _ -> dummy_sugg(), hl) > 0 { right } else {
+      left
+    };
+    hlg = h[largest] else _ -> dummy_sugg();
+    hi = h[idx] else _ -> dummy_sugg();
+    // Swap down while that child ranks worse than the moving entry.
+    if cmp_suggestion(it, hlg, hi) > 0 {
+      h1 = set_sugg(h, idx, hlg);
+      h' = set_sugg(h1, largest, hi);
+      idx' = largest;
+    } else {
+      done' = true;
+    };
+  };
+}.h;
+
+/// Bounded top-`k` suggestion collector ranked by `(distance, text, sym)`.
+///
+/// Mirrors `TopMatches` in `crates/zed-intern/src/spelling/rank.rs`.
+///
+/// ## Variants
+/// - [#one]: Single-slot collector for `max_results <= 1`.
+/// - [#many]: Max-heap collector `(max_k, items)` where `items[0]` is always the worst retained match.
+type TopMatches = #one(Suggestion | #none) | #many(int, [Suggestion]);
+
+/// Creates an empty [TopMatches] collector bounded to [max_results] items.
+///
+/// Mirrors `TopMatches::new`.
+///
+/// ## Params
+/// - [max_results]: Maximum number of suggestions to retain.
+///
+/// ## Returns
+/// `#one(#none)` when `max_results <= 1`, else `#many(max_results, [])`.
+top_matches_new(max_results: int) -> TopMatches = if max_results <= 1 then #one(#none) else #many(
+  max_results,
+  [],
+);
+
+/// Returns `true` when [tm] is full of `distance == 0` exact matches.
+///
+/// Mirrors `TopMatches::is_exact_saturated`.
+///
+/// ## Params
+/// - [tm]: Collector to inspect.
+///
+/// ## Returns
+/// `true` iff no further match can improve the retained set.
+top_matches_is_exact_saturated(tm: TopMatches) -> bool = match tm {
+  // Saturated when the single slot holds an exact match, which nothing can beat.
+  #one(slot) -> match slot { #none -> false, best -> best.distance == 0 },
+  // The heap root is the worst kept match; if it is exact, every kept match is exact.
+  #many(max_k, items) -> items.len >= max_k && (items[0] else _ -> dummy_sugg()).distance == 0,
+};
+
+/// Returns `true` iff [tm] is full and its worst retained suggestion is `<= (1, cand_text, cand_sym)`.
+///
+/// Mirrors `TopMatches::cannot_improve_dist1`, enabling `$O(\log k + m \cdot L)$` AVL early-stop during
+/// distance-1 bucket walks.
+///
+/// ## Params
+/// - [tm]: Collector to inspect.
+/// - [it]: Owning string interner.
+/// - [cand_text]: Resolved text of the next ascending candidate in the AVL bucket.
+/// - [cand_sym]: Symbol handle of the candidate.
+///
+/// ## Returns
+/// `true` iff the remaining suffix of the AVL bucket can be skipped safely.
+top_matches_cannot_improve_dist1(
+  tm: TopMatches,
+  it: StringInterner,
+  cand_text: Utf8String,
+  cand_sym: SymId,
+) -> bool = match tm {
+  // A full set whose worst entry ranks at or before the candidate cannot gain from any distance-1 match.
+  #one(slot) -> match slot { #none -> false, best -> cmp_to_dist1(it, best, cand_text, cand_sym) <= 0 },
+  #many(max_k, items) -> if items.len < max_k { false } else {
+    cmp_to_dist1(it, items[0] else _ -> dummy_sugg(), cand_text, cand_sym) <= 0
+  },
+};
+
+/// Inserts a unique candidate [cand] into the bounded top-`k` collector [tm].
+///
+/// Mirrors `TopMatches::push`.
+///
+/// ## Params
+/// - [tm]: Owned collector.
+/// - [it]: Owning string interner.
+/// - [cand]: Verified candidate suggestion not yet tracked in [tm].
+///
+/// ## Returns
+/// Updated [TopMatches].
+top_matches_push(tm: TopMatches, it: StringInterner, cand: Suggestion) -> TopMatches = match tm {
+  #one(slot) -> match slot {
+    // The single slot keeps only the better of the current and the candidate.
+    #none -> #one(cand),
+    cur -> if cmp_suggestion(it, cand, cur) < 0 then #one(cand) else #one(cur),
+  },
+  // Heap mode. Below capacity: append and restore heap order upward. At capacity: a candidate better than the
+  // worst kept match (the root) replaces it and sinks; any other candidate is dropped.
+  #many(max_k, items) -> if items.len < max_k {
+    next_items = sift_up_max(it, items.push(cand), items.len);
+    #many(max_k, next_items)
+  } else if cmp_suggestion(it, cand, items[0] else _ -> dummy_sugg()) < 0 {
+    next_items = sift_down_max(it, set_sugg(items, 0, cand), 0, items.len);
+    #many(max_k, next_items)
+  } else { #many(max_k, items) },
+};
+
+/// Extracts the single highest-ranked suggestion from [tm], or [#none].
+///
+/// Mirrors `TopMatches::into_one`.
+///
+/// ## Params
+/// - [tm]: Completed collector.
+///
+/// ## Returns
+/// Best [Suggestion] or [#none].
+top_matches_into_one(tm: TopMatches) -> Suggestion | #none = match tm {
+  #one(slot) -> slot,
+  // For `#many` this returns the heap root, the worst kept match, as the Rust code does; callers pass 1.
+  #many(_, items) -> if items.len > 0 then (items[0] else _ -> #none) else #none,
+};
+
+/// Drains [tm] into a deterministically sorted `[Suggestion]` ranked by `(distance, text, sym)`.
+///
+/// Mirrors `TopMatches::into_vec`, completing an in-place `$O(k \log k)$` heapsort directly over the retained
+/// max-heap.
+///
+/// ## Params
+/// - [tm]: Completed collector.
+/// - [it]: Owning string interner.
+///
+/// ## Returns
+/// Ascending array of up to `k` suggestions.
+top_matches_into_vec(tm: TopMatches, it: StringInterner) -> [Suggestion] = match tm {
+  #one(slot) -> match slot { #none -> [], best -> [best] },
+  #many(_, items) -> if items.len <= 1 { items } else {
+    // Items is already a max-heap: repeatedly swap root to back and sift down.
+    loop {
+      // `end` is the last unsorted position; `h[end + 1..]` already holds the sorted tail.
+      initial end = items.len - 1;
+      initial .h = items;
+      while end > 0;
+      root = h[0] else _ -> dummy_sugg();
+      back = h[end] else _ -> dummy_sugg();
+      h1 = set_sugg(set_sugg(h, 0, back), end, root);
+      h' = sift_down_max(it, h1, 0, end);
+      end' = end - 1;
+    }.h
+  },
+};

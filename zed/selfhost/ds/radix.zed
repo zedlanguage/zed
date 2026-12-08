@@ -1,0 +1,377 @@
+//! Stable `$O(n)$` Least-Significant-Digit (LSD) 8-bit radix sort for `u32` and `u64` keys.
+//!
+//! Mirrors `crates/zed-ds/src/radix.rs`:
+//! - Computes all 256-bucket byte histograms in a single `$O(n)$` pass.
+//! - Skips uniform byte passes in `$O(1)$` (`bucket_counts[b] == n`).
+//! - Ping-pongs `(key, original_index)` pairs in `$O(n)` per active pass.
+//! - Applies the final permutation in place via Knuth TAOCP Vol. 3 §5.2 cycle decomposition in `$O(n)` swaps.
+
+import ds.id.{fill_ints, set_int};
+
+/// Extracts byte `shift / 8` from unsigned integer key [k] (`(k >> shift) & 255`).
+///
+/// ## Params
+/// - [k]: Unsigned integer key (`u32` or `u64`).
+/// - [shift]: Bit shift multiple of `8` (`0, 8, 16, ..., 56`).
+///
+/// ## Returns
+/// Byte bucket index in `$[0, 255]$`.
+local radix_byte_at(k: int, shift: int) -> int {
+  s = if shift < 0 then 0 else shift;
+  // Masking with 255 keeps only the selected byte, so high bits of the shifted value do not matter.
+  bitAnd(shr(k, s), 255)
+}
+
+/// Computes flat 256-bucket histograms for all [passes] byte lanes in one `$O(n)$` pass.
+///
+/// Stores bucket `b` of pass `p` at index `p * 256 + b` in the returned array.
+///
+/// ## Params
+/// - [keys]: Extracted unsigned keys of length `n`.
+/// - [passes]: Number of 8-bit passes (`4` for `u32`, `8` for `u64`).
+///
+/// ## Returns
+/// Flat histogram array of length `passes * 256`.
+local radix_build_histograms(keys: [int], passes: int) -> [int] {
+  n = keys.len;
+  loop i {
+    // One 256-entry histogram per byte lane, stored back to back.
+    initial .counts = fill_ints(passes * 256, 0);
+    while i < n;
+    k = keys[i] else _ -> 0;
+    // Increment one bucket per byte lane for keys[i].
+    counts' = loop p {
+      initial .c = counts;
+      while p < passes;
+      slot = p * 256 + radix_byte_at(k, p * 8);
+      cur = c[slot] else _ -> 0;
+      c' = set_int(c, slot, cur + 1);
+    }.c;
+  }.counts
+}
+
+/// Returns `true` when byte pass [pass] is uniform (a single bucket holds all [n] items).
+///
+/// ## Params
+/// - [counts]: Flat histogram table (`passes * 256`).
+/// - [pass]: Zero-based byte pass index.
+/// - [n]: Total element count.
+///
+/// ## Returns
+/// `true` iff some bucket `b` in pass [pass] has `counts[pass * 256 + b] == n`.
+local radix_pass_is_uniform(counts: [int], pass: int, n: int) -> bool {
+  base = pass * 256;
+  loop b {
+    initial .uniform = false;
+    while b < 256 && !uniform;
+    // A bucket holding all n keys means every key has the same byte in this lane.
+    if (counts[base + b] else _ -> 0) == n {
+      uniform' = true;
+    };
+  }.uniform
+}
+
+/// Computes prefix-sum scatter offsets for byte pass [pass] in `$O(256)$` time.
+///
+/// ## Params
+/// - [counts]: Flat histogram table (`passes * 256`).
+/// - [pass]: Zero-based byte pass index.
+///
+/// ## Returns
+/// Array of 256 starting write offsets.
+local radix_pass_offsets(counts: [int], pass: int) -> [int] {
+  base = pass * 256;
+  loop b {
+    initial .offs = fill_ints(256, 0);
+    initial sum = 0;
+    while b < 256;
+    // Exclusive prefix sum: bucket b starts after all keys with a smaller byte.
+    offs' = set_int(offs, b, sum);
+    sum' = sum + (counts[base + b] else _ -> 0);
+  }.offs
+}
+
+/// Performs one stable 8-bit counting-sort scatter pass over parallel `(keys, idxs)`.
+///
+/// ## Params
+/// - [src_k]: Source key array of length `n`.
+/// - [src_i]: Source original-index array of length `n`.
+/// - [dst_k]: Destination scratch key array of length `n`.
+/// - [dst_i]: Destination scratch original-index array of length `n`.
+/// - [offs0]: Initial 256-entry bucket write cursors.
+/// - [shift]: Bit shift (`pass * 8`).
+///
+/// ## Returns
+/// Pair `(out_k, out_i)` containing the stably scattered pass output.
+local radix_scatter_pass(
+  src_k: [int],
+  src_i: [int],
+  dst_k: [int],
+  dst_i: [int],
+  offs0: [int],
+  shift: int,
+) -> ([int], [int]) {
+  n = src_k.len;
+  res = loop j {
+    initial .dk = dst_k;
+    initial .di = dst_i;
+    initial offs = offs0;
+    while j < n;
+    k = src_k[j] else _ -> 0;
+    idx = src_i[j] else _ -> 0;
+    b = radix_byte_at(k, shift);
+    // Place the key at its bucket's next free slot; equal bytes keep input order, so the pass is stable.
+    pos = offs[b] else _ -> 0;
+    offs' = set_int(offs, b, pos + 1);
+    dk' = set_int(dk, pos, k);
+    di' = set_int(di, pos, idx);
+  };
+  (res.dk, res.di)
+}
+
+/// Computes the stable ascending LSD radix-sort permutation over [keys] in `$O(n)$`.
+///
+/// Mirrors the core ping-pong pass loop of `radix_sort_impl` in `crates/zed-ds/src/radix.rs`, returning
+/// `perm` such that `sorted[i] = orig[perm[i]]`.
+///
+/// ## Params
+/// - [keys]: Unsigned integer keys (`u32` or `u64`).
+/// - [passes]: Number of 8-bit passes (`4` for `u32`, `8` for `u64`).
+///
+/// ## Returns
+/// Stable permutation array `perm` of original indices `0..keys.len`.
+local radix_sort_order_impl(keys: [int], passes: int) -> [int] {
+  n = keys.len;
+  // Zero or one key is already sorted.
+  if n <= 1 { if n == 1 then [0] else [] } else {
+    counts = radix_build_histograms(keys, passes);
+    // Each key starts paired with its original index.
+    init_idxs = loop i {
+      initial .out: [int] = [];
+      while i < n;
+      out' = out.push(i);
+    }.out;
+    // Ping-pong active byte passes between primary and scratch arrays.
+    st = loop pass {
+      initial .ek = keys;
+      initial .ei = init_idxs;
+      initial .sk: [int] = [];
+      initial .si: [int] = [];
+      initial .in_scratch = false;
+      while pass < passes;
+      // A lane where all keys share one byte would not move anything, so it is skipped.
+      if !radix_pass_is_uniform(counts, pass, n) {
+        // Allocate the scratch arrays on the first active pass only.
+        sk0 = if sk.len == 0 then fill_ints(n, 0) else sk;
+        si0 = if si.len == 0 then fill_ints(n, 0) else si;
+        offs = radix_pass_offsets(counts, pass);
+        shift = pass * 8;
+        if in_scratch {
+          (nk, ni) = radix_scatter_pass(sk0, si0, ek, ei, offs, shift);
+          ek' = nk;
+          ei' = ni;
+          sk' = sk0;
+          si' = si0;
+          in_scratch' = false;
+        } else {
+          (nk, ni) = radix_scatter_pass(ek, ei, sk0, si0, offs, shift);
+          sk' = nk;
+          si' = ni;
+          in_scratch' = true;
+        };
+      };
+    };
+    // The order lives in whichever array the last active pass wrote.
+    if st.in_scratch then st.si else st.ei
+  }
+}
+
+/// Computes the stable ascending permutation indices for `u32` keys in `$O(n)$`.
+///
+/// ## Params
+/// - [keys]: Unsigned 32-bit sort keys.
+///
+/// ## Returns
+/// Permutation `perm` where `sorted[i] = orig[perm[i]]`.
+radix_sort_order_u32(keys: [int]) -> [int] = radix_sort_order_impl(keys, 4);
+
+/// Computes the stable ascending permutation indices for `u64` keys in `$O(n)$`.
+///
+/// ## Params
+/// - [keys]: Unsigned 64-bit sort keys.
+///
+/// ## Returns
+/// Permutation `perm` where `sorted[i] = orig[perm[i]]`.
+radix_sort_order_u64(keys: [int]) -> [int] = radix_sort_order_impl(keys, 8);
+
+/// Applies permutation [perm] (`out[i] = items[perm[i]]`) in place via Knuth TAOCP Vol. 3 §5.2 cycle
+/// decomposition in `$O(n)` swaps.
+///
+/// Mirrors `apply_permutation` in `crates/zed-ds/src/radix.rs`.
+///
+/// ## Params
+/// - [items]: Owned integer array to permute in place.
+/// - [perm]: Permutation array of indices `0..items.len`.
+///
+/// ## Returns
+/// Permuted array matching `[items[perm[0]], items[perm[1]], ...]`.
+apply_permutation_ints(items: [int], perm: [int]) -> [int] {
+  n = items.len;
+  loop start {
+    initial .arr = items;
+    initial p = perm;
+    while start < n;
+    // -1 marks a position already placed by an earlier cycle.
+    target = p[start] else _ -> -1;
+    if target == -1 || target == start {
+      p' = set_int(p, start, -1);
+    } else {
+      // Walk one cycle starting at `start`, swapping each element into place.
+      cyc = loop {
+        initial cur = start;
+        initial .a = arr;
+        initial .pm = p;
+        initial done = false;
+        while !done;
+        // Position `cur` receives the item at `perm[cur]`, as in `apply_permutation` in the Rust code.
+        nxt = pm[cur] else _ -> start;
+        pm' = set_int(pm, cur, -1);
+        if nxt == start {
+          done' = true;
+        } else {
+          vc = a[cur] else _ -> 0;
+          vn = a[nxt] else _ -> 0;
+          a1 = set_int(a, cur, vn);
+          a' = set_int(a1, nxt, vc);
+          cur' = nxt;
+        };
+      };
+      arr' = cyc.a;
+      p' = cyc.pm;
+    };
+  }.arr
+}
+
+/// Applies permutation [perm] in place over `(int, int)` pairs via cycle decomposition.
+///
+/// ## Params
+/// - [items]: Owned `(int, int)` array to permute in place.
+/// - [perm]: Permutation array of indices `0..items.len`.
+///
+/// ## Returns
+/// Permuted pair array.
+apply_permutation_pairs(items: [(int, int)], perm: [int]) -> [(int, int)] {
+  n = items.len;
+  loop start {
+    initial .arr = items;
+    initial p = perm;
+    while start < n;
+    // -1 marks a position already placed by an earlier cycle.
+    target = p[start] else _ -> -1;
+    if target == -1 || target == start {
+      p' = set_int(p, start, -1);
+    } else {
+      // Same cycle walk as `apply_permutation_ints`, over pairs.
+      cyc = loop {
+        initial cur = start;
+        initial .a = arr;
+        initial .pm = p;
+        initial done = false;
+        while !done;
+        nxt = pm[cur] else _ -> start;
+        pm' = set_int(pm, cur, -1);
+        if nxt == start {
+          done' = true;
+        } else {
+          vc = a[cur] else _ -> (0, 0);
+          vn = a[nxt] else _ -> (0, 0);
+          // The bounds checks hold for every valid permutation, so the `[]` fallbacks never fire.
+          a1: [(int, int)] = if cur >= 0 && cur < a.len { a.set(cur, vn) else _ -> [] } else { a };
+          a2: [(int, int)] = if nxt >= 0 && nxt < a1.len { a1.set(nxt, vc) else _ -> [] } else { a1 };
+          a' = a2;
+          cur' = nxt;
+        };
+      };
+      arr' = cyc.a;
+      p' = cyc.pm;
+    };
+  }.arr
+}
+
+/// Stably sorts [items] in ascending order of `key(item)` (`u32`) in `$O(n)$` time.
+///
+/// Mirrors `zed_ds::radix_sort_by_u32`.
+///
+/// ## Params
+/// - [items]: Owned integer array to sort.
+/// - [key]: Key extraction function mapping each element to a `u32` integer.
+///
+/// ## Returns
+/// Stably sorted array.
+radix_sort_by_u32(items: [int], key: int -> int) -> [int] {
+  // Extract all u32 keys once in O(n), compute stable order, and apply in place.
+  keys = loop i {
+    initial .ks: [int] = [];
+    while i < items.len;
+    ks' = ks.push(key(items[i] else _ -> 0));
+  }.ks;
+  apply_permutation_ints(items, radix_sort_order_u32(keys))
+}
+
+/// Stably sorts [items] in ascending order of `key(item)` (`u64`) in `$O(n)$` time.
+///
+/// Mirrors `zed_ds::radix_sort_by_u64`.
+///
+/// ## Params
+/// - [items]: Owned integer array to sort.
+/// - [key]: Key extraction function mapping each element to a `u64` integer.
+///
+/// ## Returns
+/// Stably sorted array.
+radix_sort_by_u64(items: [int], key: int -> int) -> [int] {
+  // Extract all u64 keys once in O(n), compute stable order, and apply in place.
+  keys = loop i {
+    initial .ks: [int] = [];
+    while i < items.len;
+    ks' = ks.push(key(items[i] else _ -> 0));
+  }.ks;
+  apply_permutation_ints(items, radix_sort_order_u64(keys))
+}
+
+/// Stably sorts `(int, int)` [items] by `u32` key in `$O(n)$` time (verifies stability).
+///
+/// ## Params
+/// - [items]: Owned array of `(key_or_tag, payload)` pairs.
+/// - [key]: Function extracting a `u32` sort key from each pair.
+///
+/// ## Returns
+/// Stably sorted pair array.
+radix_sort_pairs_u32(items: [(int, int)], key: (int, int) -> int) -> [(int, int)] {
+  // Extract all u32 keys once, compute the stable order, then permute in place.
+  keys = loop i {
+    initial .ks: [int] = [];
+    while i < items.len;
+    (a, b) = items[i] else _ -> (0, 0);
+    ks' = ks.push(key(a, b));
+  }.ks;
+  apply_permutation_pairs(items, radix_sort_order_u32(keys))
+}
+
+/// Stably sorts `(int, int)` [items] by `u64` key in `$O(n)$` time (verifies stability).
+///
+/// ## Params
+/// - [items]: Owned array of `(key_or_tag, payload)` pairs.
+/// - [key]: Function extracting a `u64` sort key from each pair.
+///
+/// ## Returns
+/// Stably sorted pair array.
+radix_sort_pairs_u64(items: [(int, int)], key: (int, int) -> int) -> [(int, int)] {
+  // Extract all u64 keys once, compute the stable order, then permute in place.
+  keys = loop i {
+    initial .ks: [int] = [];
+    while i < items.len;
+    (a, b) = items[i] else _ -> (0, 0);
+    ks' = ks.push(key(a, b));
+  }.ks;
+  apply_permutation_pairs(items, radix_sort_order_u64(keys))
+}
