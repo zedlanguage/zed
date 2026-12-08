@@ -132,16 +132,29 @@ fn corpus_and_prelude_all_files_pass_ast_eq_and_idempotence() -> TestRes {
         formatted_count += 1;
         let formatted = assert_canon_idempotent(&tag, &src)?;
 
-        // Verify every `//` line-comment payload from `src` was conserved.
-        for raw_line in src.lines() {
-            let trimmed = raw_line.trim();
-            if trimmed.starts_with("//") {
-                assert!(
-                    formatted.contains(trimmed),
-                    "[{tag}] lost leading comment `{trimmed}` in:\n{formatted}"
-                );
+        // Verify every `//` line-comment non-whitespace token from `src` was conserved in order.
+        let comment_tokens = |text: &str| -> Vec<String> {
+            let mut toks = Vec::new();
+            for raw_line in text.lines() {
+                let trimmed = raw_line.trim();
+                let body = if let Some(r) = trimmed.strip_prefix("///") {
+                    Some(r)
+                } else if let Some(r) = trimmed.strip_prefix("//!") {
+                    Some(r)
+                } else {
+                    trimmed.strip_prefix("//")
+                };
+                if let Some(b) = body {
+                    toks.extend(b.split_whitespace().map(str::to_owned));
+                }
             }
-        }
+            toks
+        };
+        assert_eq!(
+            comment_tokens(&src),
+            comment_tokens(&formatted),
+            "[{tag}] line-comment token stream diverged after reflow:\n{formatted}"
+        );
 
         // Also check direct trivia-free `format_module_canonical` AST round-trip.
         let no_trivia = format_module_canonical(&parsed.arena, &check_int, &parsed.top_decls);
@@ -748,8 +761,8 @@ type TArrow = (positional a: int, b: bool) -> int for a in int, b in bool;\n\
 // eof 3\n";
     let out = assert_canon_idempotent("trivia_and_edges", trivia_src)?;
     assert!(out.contains("/* multi-line\nblock comment */"));
-    assert!(out.contains("// dangling 1\n\n  // dangling 2\n  // dangling 3"));
-    assert!(out.contains("// eof 1\n\n// eof 2\n// eof 3\n"));
+    assert!(out.contains("// dangling 1\n\n  // dangling 2 dangling 3"));
+    assert!(out.contains("// eof 1\n\n// eof 2 eof 3\n"));
 
     // 4. Extra type/pattern mismatch edges for `ast_eq/ty_pat.rs` coverage.
     let extra_diffs: &[(&str, &str)] = &[

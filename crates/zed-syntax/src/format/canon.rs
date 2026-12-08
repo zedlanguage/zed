@@ -104,18 +104,7 @@ pub fn verify_formatted_ast_equality(
     Ok(())
 }
 
-pub(super) fn first_anchor_mismatch(lhs: &[(u32, String)], rhs: &[(u32, String)]) -> Option<usize> {
-    for (idx, (a, b)) in lhs.iter().zip(rhs.iter()).enumerate() {
-        if a != b {
-            return Some(idx);
-        }
-    }
-    if lhs.len() != rhs.len() {
-        Some(lhs.len().min(rhs.len()))
-    } else {
-        None
-    }
-}
+pub(super) use super::canon_trivia::first_anchor_mismatch;
 
 pub(super) fn build_and_render_with_options(
     arena: &AstArena,
@@ -302,10 +291,8 @@ impl<'a> CanonFmt<'a> {
             if c.start >= expr_start {
                 break;
             }
-            self.comment_cursor += 1;
-            let txt = self.docs.text(&c.text);
-            self.emit_doc(txt);
-            if !c.is_line && !c.text.contains('\n') {
+            let (_, is_inline_block) = self.emit_comment_or_reflow_run(expr_start);
+            if is_inline_block {
                 let sp = self.docs.static_text(" ");
                 self.emit_doc(sp);
             } else {

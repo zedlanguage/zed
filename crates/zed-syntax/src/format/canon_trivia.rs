@@ -4,6 +4,10 @@
 #![forbid(unsafe_code)]
 
 use super::canon::CanonFmt;
+use super::comment_reflow_parse::{
+    blockquote_depth, line_comment_prefix, strip_blockquote_depth, strip_comment_body,
+};
+use super::trivia::TriviaComment;
 
 impl CanonFmt<'_> {
     pub(super) fn has_comments_in(&self, start: u32, end: u32) -> bool {
@@ -47,28 +51,70 @@ impl CanonFmt<'_> {
             if c.start >= before_pos {
                 break;
             }
-            self.comment_cursor += 1;
+            let (last_idx, is_single_block_inline) = self.emit_comment_or_reflow_run(before_pos);
+            let last = &comments[last_idx];
             let next_before = comments
                 .get(self.comment_cursor)
                 .filter(|n| n.start < before_pos);
-            let txt = self.docs.text(&c.text);
-            self.emit_doc(txt);
             if inline_ok
-                && !c.is_line
-                && c.trailing_same_line
-                && !c.text.contains('\n')
+                && is_single_block_inline
+                && last.trailing_same_line
                 && next_before.is_none()
             {
                 self.emit_doc(self.docs.line());
-            } else if c.blank_line_after
-                || next_before.is_some_and(|n| n.blank_line_before)
-                || (next_before.is_none() && self.trivia.has_blank_line_between(c.end, before_pos))
+            } else if last.blank_line_after
+                || matches!(next_before, Some(n) if n.blank_line_before)
+                || (next_before.is_none()
+                    && self.trivia.has_blank_line_between(last.end, before_pos))
             {
                 self.emit_doc(self.docs.blank_line());
             } else {
                 self.emit_doc(self.docs.hard_line());
             }
         }
+    }
+
+    /// Emits either a maximal contiguous same-prefix leading line-comment run
+    /// (via [`DocArena::comment_reflow`]) or a single verbatim comment. Returns
+    /// `(last_comment_index, is_single_inline_block_comment)`.
+    pub(super) fn emit_comment_or_reflow_run(&mut self, before_pos: u32) -> (usize, bool) {
+        let comments = &self.trivia.comments;
+        let start_idx = self.comment_cursor;
+        let first = &comments[start_idx];
+        if first.is_line
+            && !first.trailing_same_line
+            && let Some(prefix) = line_comment_prefix(&first.text)
+        {
+            let mut end_idx = start_idx + 1;
+            while let Some(next) = comments.get(end_idx) {
+                let prev = &comments[end_idx - 1];
+                if next.start >= before_pos
+                    || !next.is_line
+                    || next.trailing_same_line
+                    || prev.blank_line_after
+                    || next.blank_line_before
+                    || line_comment_prefix(&next.text) != Some(prefix)
+                {
+                    break;
+                }
+                end_idx += 1;
+            }
+            let mut joined = String::new();
+            for (offset, c) in comments[start_idx..end_idx].iter().enumerate() {
+                if offset > 0 {
+                    joined.push('\n');
+                }
+                joined.push_str(strip_comment_body(&c.text, prefix));
+            }
+            self.comment_cursor = end_idx;
+            let doc = self.docs.comment_reflow(prefix, &joined);
+            self.emit_doc(doc);
+            return (end_idx - 1, false);
+        }
+        self.comment_cursor = start_idx + 1;
+        let txt = self.docs.text(&first.text);
+        self.emit_doc(txt);
+        (start_idx, !first.is_line && !first.text.contains('\n'))
     }
 
     pub(super) fn exec_drain_trailing(
@@ -120,14 +166,13 @@ impl CanonFmt<'_> {
             if c.start >= before_pos {
                 break;
             }
-            self.comment_cursor += 1;
+            let (last_idx, _) = self.emit_comment_or_reflow_run(before_pos);
+            let last: &TriviaComment = &comments[last_idx];
             let next_before = comments
                 .get(self.comment_cursor)
                 .filter(|n| n.start < before_pos);
-            let txt = self.docs.text(&c.text);
-            self.emit_doc(txt);
             if next_before.is_some() {
-                if c.blank_line_after || next_before.is_some_and(|n| n.blank_line_before) {
+                if last.blank_line_after || matches!(next_before, Some(n) if n.blank_line_before) {
                     self.emit_doc(self.docs.blank_line());
                 } else {
                     self.emit_doc(self.docs.hard_line());
@@ -169,9 +214,7 @@ impl CanonFmt<'_> {
             if c.start >= else_start {
                 break;
             }
-            self.comment_cursor += 1;
-            let txt = self.docs.text(&c.text);
-            self.emit_doc(txt);
+            let _ = self.emit_comment_or_reflow_run(else_start);
             self.emit_doc(self.docs.hard_line());
         }
     }
@@ -202,10 +245,8 @@ impl CanonFmt<'_> {
             if c.start >= before_pos {
                 break;
             }
-            self.comment_cursor += 1;
-            let txt = self.docs.text(&c.text);
             self.emit_doc(self.docs.hard_line());
-            self.emit_doc(txt);
+            let _ = self.emit_comment_or_reflow_run(before_pos);
             self.emit_doc(self.docs.hard_line());
         }
     }
@@ -220,18 +261,92 @@ impl CanonFmt<'_> {
         } else {
             self.emit_doc(self.docs.hard_line());
         }
-        while let Some(c) = comments.get(self.comment_cursor) {
-            self.comment_cursor += 1;
+        while self.comment_cursor < comments.len() {
+            let (last_idx, _) = self.emit_comment_or_reflow_run(u32::MAX);
+            let last = &comments[last_idx];
             let next = comments.get(self.comment_cursor);
-            let txt = self.docs.text(&c.text);
-            self.emit_doc(txt);
             if next.is_some() {
-                if c.blank_line_after || next.is_some_and(|n| n.blank_line_before) {
+                if last.blank_line_after || matches!(next, Some(n) if n.blank_line_before) {
                     self.emit_doc(self.docs.blank_line());
                 } else {
                     self.emit_doc(self.docs.hard_line());
                 }
             }
         }
+    }
+}
+
+const ANCHOR_VERBATIM: u8 = 0;
+const ANCHOR_SLASH2: u8 = 1;
+const ANCHOR_SLASH3: u8 = 2;
+const ANCHOR_SLASH2_BANG: u8 = 3;
+
+fn anchor_kind_and_prefix(text: &str) -> (u8, &'static str) {
+    match line_comment_prefix(text) {
+        Some("///") => (ANCHOR_SLASH3, "///"),
+        Some("//!") => (ANCHOR_SLASH2_BANG, "//!"),
+        Some("//") => (ANCHOR_SLASH2, "//"),
+        _ => (ANCHOR_VERBATIM, ""),
+    }
+}
+
+fn anchor_signature_stream(anchors: &[(u32, String)]) -> Vec<(u32, u8, usize, &str, usize)> {
+    let mut out = Vec::with_capacity(anchors.len() * 2);
+    let mut i = 0usize;
+    while i < anchors.len() {
+        let (anchor, ref text) = anchors[i];
+        let (kind, _) = anchor_kind_and_prefix(text);
+        if kind == ANCHOR_VERBATIM {
+            out.push((anchor, kind, 0, text.as_str(), i));
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        let out_start = out.len();
+        while i < anchors.len() && anchors[i].0 == anchor {
+            let (k, p) = anchor_kind_and_prefix(&anchors[i].1);
+            if k != kind {
+                break;
+            }
+            let body = strip_comment_body(&anchors[i].1, p);
+            let qd = blockquote_depth(body);
+            let inner = if qd > 0 {
+                strip_blockquote_depth(body, qd).0
+            } else {
+                body
+            };
+            for word in inner.split_whitespace() {
+                out.push((anchor, kind, qd, word, i));
+            }
+            i += 1;
+        }
+        if out.len() == out_start {
+            out.push((anchor, kind, 0, "", run_start));
+        }
+    }
+    out
+}
+
+/// Verifies that every comment keeps its exact AST anchor count, prefix kind,
+/// blockquote depth, and lossless token stream (verbatim for `/* ... */` and
+/// `////`, word-stream invariant under Markdown-aware reflow for `//`, `///`,
+/// and `//!`).
+pub(super) fn first_anchor_mismatch(lhs: &[(u32, String)], rhs: &[(u32, String)]) -> Option<usize> {
+    let left = anchor_signature_stream(lhs);
+    let right = anchor_signature_stream(rhs);
+    for (a, b) in left.iter().zip(right.iter()) {
+        if a.0 != b.0 || a.1 != b.1 || a.2 != b.2 || a.3 != b.3 {
+            return Some(a.4);
+        }
+    }
+    if left.len() != right.len() {
+        let idx = left.len().min(right.len());
+        Some(
+            left.get(idx)
+                .or_else(|| right.get(idx))
+                .map_or(idx, |x| x.4),
+        )
+    } else {
+        None
     }
 }

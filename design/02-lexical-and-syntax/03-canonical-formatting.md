@@ -127,7 +127,13 @@ While `zed-syntax::format` defines the lossless, trivia-free AST canonical form 
 
 1. **Leading comments and `///` doc blocks** stay attached directly above their target declaration, statement, or match arm at the target's canonical indentation level.
 2. **Trailing end-of-line comments** (`// note`) stay on the same line as the statement or comma-separated item they follow, separated by two spaces when inline.
-3. **Comment content** is preserved verbatim (never reflowing doc-comment prose or altering code fences inside `///` blocks).
+3. **Markdown-aware auto-wrap and auto-unwrap of line comments (`//`, `///`, `//!`):** Contiguous leading line comments that share the same prefix kind (`//`, `///`, or `//!`) with no intervening blank source line are reflowed (both wrapped and unwrapped) to fit the 110-column target width accounting for the target's rendered indentation (`avail = max(20, 110 - indent - prefix_len - 1)`), while respecting hard Markdown block boundaries:
+   - Distinct prefixes (`//` vs `///` vs `//!`), blank source lines, and trailing end-of-line comments are **never** merged across boundaries.
+   - Blank comment lines (`//`, `///`, `//!` with no trailing spaces) terminate prose paragraphs and are preserved verbatim.
+   - Fenced code blocks (```` ``` ```` or `~~~`, with optional language tag), display LaTeX math blocks (`$$ ... $$`, single-line or multi-line), ATX headings (`# `..`###### `), thematic/banner breaks (`---`, `***`, `___`, `===`), Markdown table rows (`| ...`), and indented code blocks (`>= 4` spaces following a blank line) are preserved **verbatim** with zero internal whitespace modification.
+   - Blockquotes (`> `) reflow strictly within their matching quote depth; ordered and unordered list items (`- `, `* `, `+ `, `1. `, including structured entries such as `- [param]: ...` and `- [#atom]: ...`) unwrap and rewrap each item independently with hanging indentation aligned to the item text.
+   - Inline code spans (`` `...` ``), inline LaTeX math (`$...$`), and Markdown/doc cross-links (`[sym]`, `[label][target]`, `[label](url)`) stay atomic; single overlong tokens/URLs are placed on their own line rather than split mid-token; reflow is strictly `O(n)` and idempotent (`reflow(reflow(x)) == reflow(x)`).
+   - Block comments (`/* ... */`) and `////...` separator banners are preserved verbatim.
 4. **Fixed-point guarantee:** Running `zedc --format` / `zedc fmt` twice on any syntactically valid Zed source file with comments **MUST** produce byte-for-byte identical output on the second pass (`fmt(fmt(src)) == fmt(src)`).
 
 ---

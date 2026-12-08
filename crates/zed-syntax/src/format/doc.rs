@@ -25,15 +25,32 @@ pub struct DocId(pub(crate) u32);
 enum DocNode {
     Empty,
     StaticText(&'static str),
-    BufText { start: u32, len: u32 },
+    BufText {
+        start: u32,
+        len: u32,
+    },
     Line,
     SoftLine,
     HardLine,
     BlankLine,
-    IfBreak { broken: DocId, flat: DocId },
-    Nest { indent: u16, doc: DocId },
+    IfBreak {
+        broken: DocId,
+        flat: DocId,
+    },
+    Nest {
+        indent: u16,
+        doc: DocId,
+    },
     Group(DocId),
-    Concat { start: u32, len: u32 },
+    Concat {
+        start: u32,
+        len: u32,
+    },
+    CommentReflow {
+        prefix: &'static str,
+        start: u32,
+        len: u32,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,6 +163,16 @@ impl DocArena {
         let len = u32::try_from(s.len()).unwrap_or(u32::MAX);
         let width = text_flat_width(s);
         self.push_node(DocNode::BufText { start, len }, width)
+    }
+
+    /// Allocates an indentation-aware reflowable line-comment block sharing
+    /// `prefix` (`"//"`, `"///"`, or `"//!"`) whose stripped comment bodies are
+    /// joined by `'\n'` in `raw_bodies`.
+    pub fn comment_reflow(&mut self, prefix: &'static str, raw_bodies: &str) -> DocId {
+        let start = u32::try_from(self.text_buf.len()).unwrap_or(u32::MAX);
+        self.text_buf.push_str(raw_bodies);
+        let len = u32::try_from(raw_bodies.len()).unwrap_or(u32::MAX);
+        self.push_node(DocNode::CommentReflow { prefix, start, len }, BROKEN)
     }
 
     /// Emits `broken` in break mode and `flat` in flat mode (e.g. trailing commas).
@@ -298,6 +325,20 @@ impl DocArena {
                     }
                 }
             }
+            DocNode::CommentReflow { prefix, start, len } => {
+                let s = start as usize;
+                let e = s.saturating_add(len as usize);
+                let raw = self.text_buf.get(s..e).unwrap_or("");
+                let bodies: Vec<&str> = raw.split('\n').collect();
+                let lines =
+                    super::comment_reflow::reflow_comment_block(prefix, &bodies, ind, st.max_width);
+                for (idx, line) in lines.iter().enumerate() {
+                    if idx > 0 {
+                        st.emit_newline(ind);
+                    }
+                    st.emit_text(line);
+                }
+            }
         }
     }
 
@@ -370,6 +411,7 @@ impl DocArena {
                         }
                     }
                 }
+                DocNode::CommentReflow { .. } => return false,
             }
         }
     }

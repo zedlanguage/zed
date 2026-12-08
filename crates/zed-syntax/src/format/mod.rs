@@ -16,6 +16,9 @@ mod canon_items;
 mod canon_pat;
 mod canon_trivia;
 mod canon_ty_pat;
+pub mod comment_reflow;
+mod comment_reflow_parse;
+mod comment_reflow_wrap;
 mod decl;
 mod decl_spec;
 pub mod doc;
@@ -35,6 +38,7 @@ pub use canon_dot_assign::{
     format_module_canonical_with_mode, format_source_canonical_with_mode,
     format_source_canonical_with_options,
 };
+pub use comment_reflow::{CommentReflowEdit, reflow_comment_at_cursor, reflow_comment_block};
 pub use doc::{CANON_INDENT_WIDTH, CANON_LINE_WIDTH, DocArena, DocId};
 pub use dot_assign::{
     FormatOptions, format_expr_with_mode, format_module_with_mode, format_stmt_with_mode,
