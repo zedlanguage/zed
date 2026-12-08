@@ -30,7 +30,7 @@ pub(crate) struct RangeSpec {
 }
 
 #[derive(Clone)]
-enum ConstVal {
+pub(crate) enum ConstRangeVal {
     Int(Int),
     Float(f64, FloatKind),
 }
@@ -39,7 +39,7 @@ enum ConstVal {
 /// (`MAX = 10; HI = 1.0;`) into `env.def_types` before Pass 1 type lowering so
 /// range refinements (`int[0..=MAX]`, `f64[0.0..<HI]`) see constant bounds
 /// regardless of declaration order.
-pub(crate) fn seed_const_bind_defs(
+pub fn seed_const_bind_defs(
     env: &mut TypeEnv,
     ast: &AstArena,
     top_decls: &[DeclId],
@@ -76,7 +76,7 @@ pub(crate) fn seed_const_bind_defs(
         interner,
         target_float: None,
     };
-    let mut memo: FastHashMap<DefId, Option<ConstVal>> = FastHashMap::default();
+    let mut memo: FastHashMap<DefId, Option<ConstRangeVal>> = FastHashMap::default();
     for def_id in order {
         let seed = SeedState {
             binds: &bind_exprs,
@@ -84,10 +84,13 @@ pub(crate) fn seed_const_bind_defs(
         };
         if let Some(val) = eval_const_expr(&ctx, Some(seed), bind_exprs[&def_id], Some(def_id)) {
             let ty = match val {
-                ConstVal::Int(n) => env.arena.int_singleton(n),
-                ConstVal::Float(v, kind) => env.arena.float(float_singleton_domain(v, kind)),
+                ConstRangeVal::Int(n) => env.arena.int_singleton(n),
+                ConstRangeVal::Float(v, kind) => env.arena.float(float_singleton_domain(v, kind)),
             };
             env.set_def_type(def_id, ty);
+            if let Some(info) = resolved.def(def_id) {
+                env.bind_scope_sym(info.name, def_id);
+            }
         }
     }
 }
@@ -233,17 +236,35 @@ struct ConstEvalCtx<'a> {
     target_float: Option<FloatKind>,
 }
 
+pub(crate) fn eval_const_bound(
+    env: &TypeEnv,
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+    target_float: Option<FloatKind>,
+    root: ExprId,
+) -> Option<ConstRangeVal> {
+    let ctx = ConstEvalCtx {
+        env: Some(env),
+        ast,
+        resolved,
+        interner,
+        target_float,
+    };
+    eval_const_expr(&ctx, None, root, None)
+}
+
 fn eval_range_int(ctx: &ConstEvalCtx<'_>, root: ExprId) -> Option<Int> {
     match eval_const_expr(ctx, None, root, None)? {
-        ConstVal::Int(n) => Some(n),
-        ConstVal::Float(_, _) => None,
+        ConstRangeVal::Int(n) => Some(n),
+        ConstRangeVal::Float(_, _) => None,
     }
 }
 
 fn eval_range_f64(ctx: &ConstEvalCtx<'_>, root: ExprId) -> Option<f64> {
     match eval_const_expr(ctx, None, root, None)? {
-        ConstVal::Float(v, _) => Some(v),
-        ConstVal::Int(n) => Some(round_int_float(
+        ConstRangeVal::Float(v, _) => Some(v),
+        ConstRangeVal::Int(n) => Some(round_int_float(
             &n,
             ctx.target_float.unwrap_or(FloatKind::F64),
         )),
@@ -260,7 +281,7 @@ enum EvalStep {
 
 struct SeedState<'a> {
     binds: &'a FastHashMap<DefId, ExprId>,
-    memo: &'a mut FastHashMap<DefId, Option<ConstVal>>,
+    memo: &'a mut FastHashMap<DefId, Option<ConstRangeVal>>,
 }
 
 fn eval_const_expr(
@@ -268,13 +289,13 @@ fn eval_const_expr(
     mut seed: Option<SeedState<'_>>,
     root_expr: ExprId,
     root_def: Option<DefId>,
-) -> Option<ConstVal> {
+) -> Option<ConstRangeVal> {
     let mut visiting: FastHashSet<DefId> = FastHashSet::default();
     let mut work = match root_def {
         Some(d) => vec![EvalStep::Def(d)],
         None => vec![EvalStep::Expr(root_expr)],
     };
-    let mut vals: Vec<Option<ConstVal>> = Vec::new();
+    let mut vals: Vec<Option<ConstRangeVal>> = Vec::new();
     while let Some(step) = work.pop() {
         match step {
             EvalStep::Def(d) => {
@@ -303,8 +324,8 @@ fn eval_const_expr(
             EvalStep::Expr(eid) => step_const_expr(ctx, seed.is_some(), eid, &mut work, &mut vals),
             EvalStep::Neg => {
                 let top = vals.pop().flatten().map(|v| match v {
-                    ConstVal::Int(n) => ConstVal::Int(n.neg()),
-                    ConstVal::Float(x, k) => ConstVal::Float(-x, k),
+                    ConstRangeVal::Int(n) => ConstRangeVal::Int(n.neg()),
+                    ConstRangeVal::Float(x, k) => ConstRangeVal::Float(-x, k),
                 });
                 vals.push(top);
             }
@@ -323,21 +344,21 @@ fn step_const_expr(
     seed_mode: bool,
     eid: ExprId,
     work: &mut Vec<EvalStep>,
-    vals: &mut Vec<Option<ConstVal>>,
+    vals: &mut Vec<Option<ConstRangeVal>>,
 ) {
     match ctx.ast.expr(eid) {
         Some(Expr::Int(s)) => vals.push(
             ctx.interner
                 .resolve(*s)
                 .and_then(|t| parse_int_lexeme(t, false))
-                .map(ConstVal::Int),
+                .map(ConstRangeVal::Int),
         ),
         Some(Expr::Float(s)) => vals.push(ctx.interner.resolve(*s).and_then(|t| {
             let clean = t.replace('_', "");
             let (num_str, explicit) = split_float_suffix(&clean);
             let eff = explicit.or(ctx.target_float).unwrap_or(FloatKind::F64);
             let x = round_decimal_float(num_str, false, eff)?;
-            (!x.is_nan()).then_some(ConstVal::Float(x, eff))
+            (!x.is_nan()).then_some(ConstRangeVal::Float(x, eff))
         })),
         Some(Expr::Name(_)) => match ctx.resolved.expr_resolution(eid) {
             Some(Resolution::Single(d)) if seed_mode => work.push(EvalStep::Def(*d)),
@@ -364,14 +385,14 @@ fn step_const_expr(
     }
 }
 
-fn singleton_const_from_env(env: &TypeEnv, def_id: DefId) -> Option<ConstVal> {
+pub(crate) fn singleton_const_from_env(env: &TypeEnv, def_id: DefId) -> Option<ConstRangeVal> {
     let ty = env.effective_type(def_id)?;
     match env.arena.get(ty)? {
         TypeNode::Int(dom) => match dom.interval() {
             Interval::Range {
                 lo: Bound::Finite(a),
                 hi: Bound::Finite(b),
-            } if a == b => Some(ConstVal::Int(a.clone())),
+            } if a == b => Some(ConstRangeVal::Int(a.clone())),
             _ => None,
         },
         TypeNode::Float(fd) => singleton_float_const(*fd),
@@ -385,41 +406,41 @@ fn singleton_iv_f64<F: CanonFloat>(iv: FloatInterval<F>) -> Option<f64> {
         .map(|(a, _)| a.to_f64())
 }
 
-fn singleton_float_const(fd: FloatDomain) -> Option<ConstVal> {
+fn singleton_float_const(fd: FloatDomain) -> Option<ConstRangeVal> {
     let (v, kind) = match fd {
         FloatDomain::F64(iv) => (singleton_iv_f64(iv)?, FloatKind::F64),
         FloatDomain::F32(iv) => (singleton_iv_f64(iv)?, FloatKind::F32),
         FloatDomain::F16(iv) => (singleton_iv_f64(iv)?, FloatKind::F16),
         FloatDomain::Bf16(iv) => (singleton_iv_f64(iv)?, FloatKind::Bf16),
     };
-    Some(ConstVal::Float(v, kind))
+    Some(ConstRangeVal::Float(v, kind))
 }
 
-fn eval_const_bin(op: BinOp, lhs: Option<ConstVal>, rhs: Option<ConstVal>) -> Option<ConstVal> {
+fn eval_const_bin(
+    op: BinOp,
+    lhs: Option<ConstRangeVal>,
+    rhs: Option<ConstRangeVal>,
+) -> Option<ConstRangeVal> {
     match (lhs?, rhs?) {
-        (ConstVal::Int(a), ConstVal::Int(b)) => match op {
-            BinOp::Add => Some(ConstVal::Int(a.add(&b))),
-            BinOp::Sub => Some(ConstVal::Int(a.sub(&b))),
-            BinOp::Mul => Some(ConstVal::Int(a.mul(&b))),
+        (ConstRangeVal::Int(a), ConstRangeVal::Int(b)) => match op {
+            BinOp::Add => Some(ConstRangeVal::Int(a.add(&b))),
+            BinOp::Sub => Some(ConstRangeVal::Int(a.sub(&b))),
+            BinOp::Mul => Some(ConstRangeVal::Int(a.mul(&b))),
             _ => None,
         },
         (a, b) => {
             let kind = match (&a, &b) {
-                (ConstVal::Float(_, k1), ConstVal::Float(_, k2)) if k1 == k2 => *k1,
-                (ConstVal::Float(_, k), ConstVal::Int(_))
-                | (ConstVal::Int(_), ConstVal::Float(_, k)) => *k,
+                (ConstRangeVal::Float(_, k1), ConstRangeVal::Float(_, k2)) if k1 == k2 => *k1,
+                (ConstRangeVal::Float(_, k), ConstRangeVal::Int(_))
+                | (ConstRangeVal::Int(_), ConstRangeVal::Float(_, k)) => *k,
                 _ => return None,
             };
-            let fa = match a {
-                ConstVal::Float(x, _) => round_float(x, kind),
-                ConstVal::Int(n) => round_int_float(&n, kind),
+            let to_f = |v| match v {
+                ConstRangeVal::Float(x, _) => round_float(x, kind),
+                ConstRangeVal::Int(n) => round_int_float(&n, kind),
             };
-            let fb = match b {
-                ConstVal::Float(x, _) => round_float(x, kind),
-                ConstVal::Int(n) => round_int_float(&n, kind),
-            };
-            let res = eval_float_bin(op, fa, fb, kind)?;
-            (!res.is_nan()).then_some(ConstVal::Float(res, kind))
+            let res = eval_float_bin(op, to_f(a), to_f(b), kind)?;
+            (!res.is_nan()).then_some(ConstRangeVal::Float(res, kind))
         }
     }
 }
@@ -463,18 +484,16 @@ fn build_float_range(
 
 fn float_iv_bounds<F: CanonFloat>(
     lo: F,
-    hi: F,
+    mut hi: F,
     below: bool,
     next_down: fn(F) -> F,
 ) -> FloatInterval<F> {
-    let hi_adj = if below {
+    if below {
         let stepped = next_down(hi);
         if stepped == hi {
             return FloatInterval::empty();
         }
-        stepped
-    } else {
-        hi
-    };
-    FloatInterval::closed(lo, hi_adj, false)
+        hi = stepped;
+    }
+    FloatInterval::closed(lo, hi, false)
 }

@@ -389,6 +389,7 @@ pub(crate) fn hash_type_side_tables_prefix(
     let grammar = arena.type_matching_grammar(id);
     let any_tuple = arena.is_any_tuple_type(id);
     let any_payload = arena.is_any_payload_atom(id);
+    crate::export_hash_expr::hash_type_refines(arena, id, h, work);
     if facets.is_none() && bounds.is_none() && grammar.is_none() && !any_tuple && !any_payload {
         return;
     }
@@ -481,4 +482,5 @@ pub(crate) fn push_ref_type_side_tables(
             }
         }
     }
+    crate::export_hash_expr::push_ref_type_refines(arena, id, work);
 }

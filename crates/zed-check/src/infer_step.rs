@@ -18,13 +18,19 @@ use crate::tx::TxMark;
 /// each lambda expression, and each block-local function declaration.
 pub(crate) struct CallableFrame {
     pub(crate) ctx: FnContext,
+    pub(crate) fn_def: Option<DefId>,
     pub(crate) return_tys: Vec<TypeId>,
 }
 
 impl CallableFrame {
     pub(crate) const fn new(ctx: FnContext) -> Self {
+        Self::with_def(ctx, None)
+    }
+
+    pub(crate) const fn with_def(ctx: FnContext, fn_def: Option<DefId>) -> Self {
         Self {
             ctx,
+            fn_def,
             return_tys: Vec::new(),
         }
     }

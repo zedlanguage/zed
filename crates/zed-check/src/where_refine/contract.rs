@@ -6,14 +6,19 @@
 use zed_diag::DiagDoc;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
+use zed_num::Int;
 use zed_span::Span;
+use zed_syntax::ast::{BinOp, Expr, ExprId, UnaryOp};
 use zed_types::{FacetArg, FacetId, TypeArena};
 
-use super::E_INTERFACE_CONTRACT_VIOLATION;
+use crate::infer::CheckInputs;
+use crate::lit::{eval_const_int, unescape_string_lit};
+
 use super::normalize::RefinedType;
 use super::opaque::{ImplicationStore, OpaqueAtomId};
 use super::predicate::{WhereExpr, validate_refinement_later};
 use super::subtype::check_refined_subtype;
+use super::{E_INTERFACE_CONTRACT_VIOLATION, WhereClauseCheck};
 
 /// Contract for one member field of a structural `interface`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,5 +245,236 @@ fn check_required_facets(
                 ),
             ));
         }
+    }
+}
+
+#[derive(Clone)]
+enum ConstVal {
+    Bool(bool),
+    Int(Int),
+    Str(String),
+}
+
+enum ConstPredStep {
+    Eval(ExprId),
+    Not,
+    Neg,
+    And,
+    Or,
+    Bin(BinOp),
+    Method(SymId, usize),
+    Field(SymId),
+}
+
+pub(super) fn eval_const_where_clause(
+    inputs: &CheckInputs<'_>,
+    clause: &WhereClauseCheck,
+    val_expr: ExprId,
+) -> Option<bool> {
+    let binder = clause.binder?;
+    let bound_val = eval_const_atom(inputs, val_expr)?;
+    let mut work = vec![ConstPredStep::Eval(clause.pred_expr)];
+    let mut vals: Vec<ConstVal> = Vec::new();
+    while let Some(step) = work.pop() {
+        match step {
+            ConstPredStep::Eval(eid) => {
+                step_const_pred_eval(inputs, binder, &bound_val, eid, &mut work, &mut vals)?;
+            }
+            ConstPredStep::Not => {
+                let b = matches!(vals.pop(), Some(ConstVal::Bool(true)));
+                vals.push(ConstVal::Bool(!b));
+            }
+            ConstPredStep::Neg => {
+                let Some(ConstVal::Int(n)) = vals.pop() else {
+                    return None;
+                };
+                vals.push(ConstVal::Int(n.neg()));
+            }
+            ConstPredStep::And | ConstPredStep::Or => {
+                let r = matches!(vals.pop(), Some(ConstVal::Bool(true)));
+                let l = matches!(vals.pop(), Some(ConstVal::Bool(true)));
+                vals.push(ConstVal::Bool(if matches!(step, ConstPredStep::And) {
+                    l && r
+                } else {
+                    l || r
+                }));
+            }
+            ConstPredStep::Bin(op) => {
+                let r = vals.pop().unwrap_or(ConstVal::Bool(false));
+                let l = vals.pop().unwrap_or(ConstVal::Bool(false));
+                vals.push(eval_const_bin(op, l, r)?);
+            }
+            ConstPredStep::Method(m, argc) => {
+                let start = vals.len().saturating_sub(argc + 1);
+                let mut parts: Vec<ConstVal> = vals.drain(start..).collect();
+                let recv = parts.remove(0);
+                vals.push(eval_const_method(
+                    inputs.interner.resolve(m).unwrap_or(""),
+                    recv,
+                    &parts,
+                )?);
+            }
+            ConstPredStep::Field(f) => {
+                let recv = vals.pop().unwrap_or(ConstVal::Bool(false));
+                match (inputs.interner.resolve(f).unwrap_or(""), recv) {
+                    ("len", ConstVal::Str(s)) => {
+                        vals.push(ConstVal::Int(Int::from(
+                            u64::try_from(s.len()).unwrap_or(u64::MAX),
+                        )));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+    Some(matches!(vals.pop(), Some(ConstVal::Bool(true))))
+}
+
+fn step_const_pred_eval(
+    inputs: &CheckInputs<'_>,
+    binder: SymId,
+    bound_val: &ConstVal,
+    eid: ExprId,
+    work: &mut Vec<ConstPredStep>,
+    vals: &mut Vec<ConstVal>,
+) -> Option<()> {
+    match inputs.ast.expr(eid)? {
+        Expr::Name(s) if *s == binder => vals.push(bound_val.clone()),
+        Expr::Bool(b) => vals.push(ConstVal::Bool(*b)),
+        Expr::Int(_) => vals.push(ConstVal::Int(eval_const_int(
+            inputs.ast,
+            inputs.interner,
+            eid,
+        )?)),
+        Expr::String(s) => vals.push(ConstVal::Str(
+            inputs.interner.resolve(*s).and_then(unescape_string_lit)?,
+        )),
+        Expr::Unary {
+            op: UnaryOp::Not,
+            operand,
+        } => {
+            work.push(ConstPredStep::Not);
+            work.push(ConstPredStep::Eval(*operand));
+        }
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => {
+            work.push(ConstPredStep::Neg);
+            work.push(ConstPredStep::Eval(*operand));
+        }
+        Expr::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => {
+            work.push(ConstPredStep::And);
+            work.push(ConstPredStep::Eval(*rhs));
+            work.push(ConstPredStep::Eval(*lhs));
+        }
+        Expr::Binary {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+        } => {
+            work.push(ConstPredStep::Or);
+            work.push(ConstPredStep::Eval(*rhs));
+            work.push(ConstPredStep::Eval(*lhs));
+        }
+        Expr::Binary { op, lhs, rhs } => {
+            work.push(ConstPredStep::Bin(*op));
+            work.push(ConstPredStep::Eval(*rhs));
+            work.push(ConstPredStep::Eval(*lhs));
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            let arg_ids: Option<Vec<ExprId>> = args.iter().map(|a| a.value).collect();
+            let arg_ids = arg_ids?;
+            work.push(ConstPredStep::Method(*method, arg_ids.len()));
+            for a in arg_ids.into_iter().rev() {
+                work.push(ConstPredStep::Eval(a));
+            }
+            work.push(ConstPredStep::Eval(*receiver));
+        }
+        Expr::Field { receiver, field } => {
+            work.push(ConstPredStep::Field(*field));
+            work.push(ConstPredStep::Eval(*receiver));
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn eval_const_atom(inputs: &CheckInputs<'_>, mut expr: ExprId) -> Option<ConstVal> {
+    loop {
+        match inputs.ast.expr(expr)? {
+            Expr::String(s) => {
+                return inputs
+                    .interner
+                    .resolve(*s)
+                    .and_then(unescape_string_lit)
+                    .map(ConstVal::Str);
+            }
+            Expr::Int(_)
+            | Expr::Unary {
+                op: UnaryOp::Neg, ..
+            } => {
+                return Some(ConstVal::Int(eval_const_int(
+                    inputs.ast,
+                    inputs.interner,
+                    expr,
+                )?));
+            }
+            Expr::Bool(b) => return Some(ConstVal::Bool(*b)),
+            Expr::Annotated { expr: inner, .. }
+            | Expr::Block {
+                tail: Some(inner), ..
+            } => expr = *inner,
+            _ => return None,
+        }
+    }
+}
+
+fn eval_const_bin(op: BinOp, l: ConstVal, r: ConstVal) -> Option<ConstVal> {
+    match (l, r) {
+        (ConstVal::Str(a), ConstVal::Str(b)) => match op {
+            BinOp::Eq => Some(ConstVal::Bool(a == b)),
+            BinOp::Ne => Some(ConstVal::Bool(a != b)),
+            _ => None,
+        },
+        (ConstVal::Int(a), ConstVal::Int(b)) => match op {
+            BinOp::Eq => Some(ConstVal::Bool(a == b)),
+            BinOp::Ne => Some(ConstVal::Bool(a != b)),
+            BinOp::Lt => Some(ConstVal::Bool(a < b)),
+            BinOp::Le => Some(ConstVal::Bool(a <= b)),
+            BinOp::Gt => Some(ConstVal::Bool(a > b)),
+            BinOp::Ge => Some(ConstVal::Bool(a >= b)),
+            BinOp::Add => Some(ConstVal::Int(a.add(&b))),
+            BinOp::Sub => Some(ConstVal::Int(a.sub(&b))),
+            BinOp::Mul => Some(ConstVal::Int(a.mul(&b))),
+            BinOp::Mod => a.rem_euclid(&b).ok().map(ConstVal::Int),
+            BinOp::IntDiv => a.div_floor(&b).ok().map(ConstVal::Int),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn eval_const_method(name: &str, recv: ConstVal, args: &[ConstVal]) -> Option<ConstVal> {
+    match (name, recv, args) {
+        ("contains", ConstVal::Str(s), [ConstVal::Str(needle)]) => {
+            Some(ConstVal::Bool(s.contains(needle.as_str())))
+        }
+        ("startsWith", ConstVal::Str(s), [ConstVal::Str(p)]) => {
+            Some(ConstVal::Bool(s.starts_with(p.as_str())))
+        }
+        ("endsWith", ConstVal::Str(s), [ConstVal::Str(p)]) => {
+            Some(ConstVal::Bool(s.ends_with(p.as_str())))
+        }
+        ("isEmpty", ConstVal::Str(s), []) => Some(ConstVal::Bool(s.is_empty())),
+        _ => None,
     }
 }

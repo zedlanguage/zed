@@ -230,3 +230,137 @@ pub(super) fn hash_dot_bind_meta(
         }
     }
 }
+
+pub(crate) fn hash_type_refines(
+    arena: &zed_syntax::ast::AstArena,
+    id: zed_syntax::ast::TypeId,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    let brackets = arena.type_bracket_refines(id);
+    let wheres = arena.type_where_refines(id);
+    if brackets.is_none() && wheres.is_none() {
+        return;
+    }
+    h.write_tag(0x88);
+    let groups = brackets.unwrap_or(&[]);
+    h.write_u64(u64::try_from(groups.len()).unwrap_or(u64::MAX));
+    for group in groups {
+        h.write_u64(u64::try_from(group.len()).unwrap_or(u64::MAX));
+        for item in group {
+            hash_bracket_item(*item, h, work);
+        }
+    }
+    let wrs = wheres.unwrap_or(&[]);
+    h.write_u64(u64::try_from(wrs.len()).unwrap_or(u64::MAX));
+    for wr in wrs.iter().rev() {
+        h.write_bool(wr.binder.is_some());
+        if let Some(b) = wr.binder {
+            work.push(HashWork::PopScope);
+            work.push(HashWork::Expr(wr.pred));
+            work.push(HashWork::BindLocal(b));
+            work.push(HashWork::PushScope);
+        } else {
+            work.push(HashWork::Expr(wr.pred));
+        }
+    }
+}
+
+fn hash_bracket_item(
+    item: zed_syntax::ast::BracketRefineItem,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    use zed_syntax::ast::{BracketRefineItem, MeasureConstraint};
+    match item {
+        BracketRefineItem::Cmp {
+            binder, op, rhs, ..
+        } => {
+            h.write_tag(0x01);
+            h.write_bool(binder.is_some());
+            h.write_u8(op as u8);
+            work.push(HashWork::Expr(rhs));
+        }
+        BracketRefineItem::FloatClass { class, .. } => {
+            h.write_tag(0x02);
+            h.write_u8(class as u8);
+        }
+        BracketRefineItem::Measure {
+            measure,
+            constraint,
+            ..
+        } => {
+            h.write_tag(0x03);
+            h.write_u8(measure as u8);
+            match constraint {
+                MeasureConstraint::Range { low, kind, high } => {
+                    h.write_tag(0x01);
+                    h.write_u8(kind as u8);
+                    h.write_bool(low.is_some());
+                    h.write_bool(high.is_some());
+                    work.extend(high.map(HashWork::Expr));
+                    work.extend(low.map(HashWork::Expr));
+                }
+                MeasureConstraint::Cmp { op, rhs } => {
+                    h.write_tag(0x02);
+                    h.write_u8(op as u8);
+                    work.push(HashWork::Expr(rhs));
+                }
+            }
+        }
+        BracketRefineItem::Range {
+            low, kind, high, ..
+        } => {
+            h.write_tag(0x04);
+            h.write_u8(kind as u8);
+            h.write_bool(low.is_some());
+            h.write_bool(high.is_some());
+            work.extend(high.map(HashWork::Expr));
+            work.extend(low.map(HashWork::Expr));
+        }
+        BracketRefineItem::UnknownWord { .. } => h.write_tag(0x05),
+    }
+}
+
+pub(crate) fn push_ref_type_refines(
+    arena: &zed_syntax::ast::AstArena,
+    id: zed_syntax::ast::TypeId,
+    work: &mut Vec<crate::export_hash_refs::RefWork>,
+) {
+    use crate::export_hash_refs::RefWork;
+    use zed_syntax::ast::{BracketRefineItem, MeasureConstraint};
+    if let Some(wrs) = arena.type_where_refines(id) {
+        for wr in wrs.iter().rev() {
+            if let Some(b) = wr.binder {
+                work.push(RefWork::PopScope);
+                work.push(RefWork::Expr(wr.pred));
+                work.push(RefWork::Bind(b));
+                work.push(RefWork::PushScope);
+            } else {
+                work.push(RefWork::Expr(wr.pred));
+            }
+        }
+    }
+    if let Some(groups) = arena.type_bracket_refines(id) {
+        for group in groups.iter().rev() {
+            for item in group.iter().rev() {
+                match *item {
+                    BracketRefineItem::Cmp { rhs, .. }
+                    | BracketRefineItem::Measure {
+                        constraint: MeasureConstraint::Cmp { rhs, .. },
+                        ..
+                    } => work.push(RefWork::Expr(rhs)),
+                    BracketRefineItem::Measure {
+                        constraint: MeasureConstraint::Range { low, high, .. },
+                        ..
+                    }
+                    | BracketRefineItem::Range { low, high, .. } => {
+                        work.extend(high.map(RefWork::Expr));
+                        work.extend(low.map(RefWork::Expr));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}

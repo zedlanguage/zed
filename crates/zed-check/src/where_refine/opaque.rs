@@ -364,3 +364,133 @@ impl ImplicationStore {
         false
     }
 }
+
+/// Records a lowered struct field's [`super::ExtraRefinement`] for constructor checks
+/// and attaches its deterministic `field_refines` provenance onto `struct_def`.
+pub(crate) fn record_struct_field_refinement(
+    env: &mut crate::env::TypeEnv,
+    struct_def: zed_resolve::DefId,
+    field_name: zed_intern::SymId,
+    ast_ty: zed_syntax::ast::TypeId,
+) {
+    let Some(ex) = env.refined_metas.get(&ast_ty).cloned() else {
+        return;
+    };
+    env.struct_field_refined
+        .insert((struct_def, field_name), ex.clone());
+    let entry = env.alias_refined.entry(struct_def).or_default();
+    let scalar = ex.scalar_only();
+    if !scalar.is_empty() {
+        entry.field_refines.insert(vec![field_name], scalar);
+    }
+    for (sub_path, sub_ex) in ex.field_refines {
+        let mut full = Vec::with_capacity(sub_path.len() + 1);
+        full.push(field_name);
+        full.extend(sub_path);
+        entry.field_refines.insert(full, sub_ex);
+    }
+}
+
+/// Updates deterministic `field_refines` provenance across `base with { path = val, ... }`:
+/// strips overwritten paths unless `val` proves the prior constraint or carries its own.
+pub(crate) fn propagate_with_expr_refinement(
+    env: &mut crate::env::TypeEnv,
+    inputs: &crate::infer::CheckInputs<'_>,
+    with_id: zed_syntax::ast::ExprId,
+    updates: &[zed_syntax::ast::FieldUpdate],
+) {
+    let Some(zed_syntax::ast::Expr::With { base, .. }) = inputs.ast.expr(with_id) else {
+        return;
+    };
+    let mut out =
+        super::subtype::resolve_expr_extra_refinement(env, inputs, *base).unwrap_or_default();
+    for upd in updates {
+        let prev = out.field_refines.get(&upd.path).cloned();
+        out.field_refines.retain(|k, _| !k.starts_with(&upd.path));
+        if let Some(vex) = super::subtype::resolve_expr_extra_refinement(env, inputs, upd.value) {
+            let scalar = vex.scalar_only();
+            if !scalar.is_empty() {
+                out.field_refines.insert(upd.path.clone(), scalar);
+            }
+            for (sub, sub_ex) in vex.field_refines {
+                let mut full = upd.path.clone();
+                full.extend(sub);
+                out.field_refines.insert(full, sub_ex);
+            }
+        } else if let Some(exp) = prev
+            && super::normalize_cmp::extra_proved_by_expr_quiet(env, inputs, &exp, upd.value)
+        {
+            out.field_refines.insert(upd.path.clone(), exp);
+        }
+    }
+    if !out.is_empty() {
+        env.expr_refined.insert(with_id, out);
+    }
+}
+
+pub(super) fn check_ctor_refinements(
+    env: &mut crate::env::TypeEnv,
+    inputs: &crate::infer::CheckInputs<'_>,
+    call_id: zed_syntax::ast::ExprId,
+    struct_def: zed_resolve::DefId,
+    call_args: &[zed_syntax::ast::CallArg],
+    arg_tys: &[TypeId],
+) {
+    let mut ty_idx = 0usize;
+    for (idx, arg) in call_args.iter().enumerate() {
+        let src = arg
+            .value
+            .map(super::subtype::RefineValSource::Expr)
+            .or_else(|| {
+                arg.label.map(|lbl| {
+                    super::subtype::RefineValSource::PunDef(resolve_pun_arg_def(
+                        env, call_id, idx, lbl,
+                    ))
+                })
+            });
+        let Some(src) = src else {
+            continue;
+        };
+        let vty = arg_tys.get(ty_idx).copied().unwrap_or(env.arena.any);
+        ty_idx += 1;
+        if let Some(lbl) = arg.label
+            && let Some(ex) = env.struct_field_refined.get(&(struct_def, lbl)).cloned()
+        {
+            super::subtype::check_extra_refinement_src(env, inputs, &ex, src, vty, arg.span, None);
+        }
+    }
+    if let Some(struct_ex) = env.alias_refined.get(&struct_def).cloned() {
+        env.expr_refined.insert(call_id, struct_ex);
+    }
+}
+
+pub(super) fn resolve_pun_arg_def(
+    env: &crate::env::TypeEnv,
+    call_id: zed_syntax::ast::ExprId,
+    arg_idx: usize,
+    lbl: zed_intern::SymId,
+) -> Option<zed_resolve::DefId> {
+    let idx_u32 = u32::try_from(arg_idx).unwrap_or(u32::MAX);
+    env.selected_puns
+        .get(&crate::infer_step::PunSite::CallArg(call_id, idx_u32))
+        .copied()
+        .flatten()
+        .or_else(|| env.lookup_scope_sym(lbl))
+}
+
+pub(super) fn record_lit_field_proves(
+    env: &crate::env::TypeEnv,
+    inputs: &crate::infer::CheckInputs<'_>,
+    expr: zed_syntax::ast::ExprId,
+    field: zed_intern::SymId,
+    expected: &super::ExtraRefinement,
+) -> bool {
+    let Some(zed_syntax::ast::Expr::Record(fields)) = inputs.ast.expr(expr) else {
+        return false;
+    };
+    fields
+        .iter()
+        .find(|f| f.name == field)
+        .and_then(|f| f.value)
+        .is_some_and(|v| super::normalize_cmp::extra_proved_by_expr_quiet(env, inputs, expected, v))
+}

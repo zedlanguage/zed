@@ -3,16 +3,25 @@
 
 #![forbid(unsafe_code)]
 
-use zed_diag::DiagDoc;
+use zed_diag::{DiagDoc, Label};
 use zed_domains::{Bound, IntDomain};
 use zed_intern::Interner;
 use zed_num::Int;
+use zed_resolve::Resolution;
 use zed_span::Span;
+use zed_syntax::ast::{Expr, ExprId};
 use zed_types::{TypeArena, TypeId, TypeRefusal, format_type, is_disjoint, is_empty, is_subtype};
 
-use super::E_WHERE_REFINEMENT_UNPROVED;
+use crate::env::TypeEnv;
+use crate::infer::CheckInputs;
+
+use super::contract::eval_const_where_clause;
 use super::normalize::RefinedType;
-use super::opaque::ImplicationStore;
+use super::normalize_cmp::extra_implies_scalar;
+use super::normalize_float::eval_static_rat;
+use super::opaque::{ImplicationStore, record_lit_field_proves};
+use super::predicate::{eval_static_card, eval_static_len};
+use super::{E_WHERE_REFINEMENT_UNPROVED, ExtraRefinement};
 
 /// Actionable repair strategy offered whenever a refined subtype check cannot
 /// be discharged statically (`design/04-06 §9`).
@@ -241,4 +250,239 @@ fn intervals_cover_nonneg(a: &IntDomain, b: &IntDomain) -> bool {
 fn is_unconstrained_interval(dom: &IntDomain) -> bool {
     (dom.finite_set().is_none() && dom.congruence().modulus == Int::one())
         || dom.interval().as_singleton().is_some()
+}
+
+/// Source of a value checked against an [`ExtraRefinement`]: either an explicit
+/// AST expression or a label-punned argument resolved to its binder [`DefId`].
+#[derive(Clone, Copy)]
+pub(super) enum RefineValSource {
+    Expr(ExprId),
+    PunDef(Option<zed_resolve::DefId>),
+}
+
+/// Resolves any residual [`ExtraRefinement`] already proved for `expr` in `O(depth)`
+/// directly from recorded expression/definition provenance (zero `struct_defs` scan).
+pub(crate) fn resolve_expr_extra_refinement(
+    env: &TypeEnv,
+    inputs: &CheckInputs<'_>,
+    mut expr: ExprId,
+) -> Option<ExtraRefinement> {
+    let mut path: Vec<zed_intern::SymId> = Vec::new();
+    let base_ex = loop {
+        if let Some(ex) = env.expr_refined.get(&expr) {
+            break ex.clone();
+        }
+        match inputs.ast.expr(expr)? {
+            Expr::Name(_) => match inputs.resolved.expr_resolution(expr)? {
+                Resolution::Single(def_id) => break env.def_refined.get(def_id).cloned()?,
+                _ => return None,
+            },
+            Expr::Field { receiver, field } => {
+                path.push(*field);
+                expr = *receiver;
+            }
+            Expr::Annotated { expr: inner, .. }
+            | Expr::Block {
+                tail: Some(inner), ..
+            } => expr = *inner,
+            _ => return None,
+        }
+    };
+    if path.is_empty() {
+        return Some(base_ex);
+    }
+    path.reverse();
+    project_field_extra(&base_ex, &path)
+}
+
+fn project_field_extra(
+    base: &ExtraRefinement,
+    path: &[zed_intern::SymId],
+) -> Option<ExtraRefinement> {
+    let mut out = base.field_refines.get(path).cloned().unwrap_or_default();
+    for (k, v) in &base.field_refines {
+        if k.len() > path.len() && k.starts_with(path) {
+            out.field_refines
+                .insert(k[path.len()..].to_vec(), v.clone());
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Enforces any recorded field refinement on a struct field's default expression.
+pub(crate) fn check_struct_field_default_refinement(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    (def_id, field_name, ty_span): (zed_resolve::DefId, zed_intern::SymId, Option<Span>),
+    (def_expr, dty, dspan): (ExprId, TypeId, Span),
+) {
+    if let Some(ex) = env.struct_field_refined.get(&(def_id, field_name)).cloned() {
+        check_extra_refinement(env, inputs, &ex, def_expr, dty, dspan, ty_span);
+    }
+}
+
+/// Enforces non-transparent measure (`len`, `card`, `num`, `den`), opaque `where`,
+/// and struct field refinements against `val_expr`.
+pub(crate) fn check_extra_refinement(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    expected: &ExtraRefinement,
+    val_expr: ExprId,
+    val_ty: TypeId,
+    span: Span,
+    ann_span: Option<Span>,
+) {
+    check_extra_refinement_src(
+        env,
+        inputs,
+        expected,
+        RefineValSource::Expr(val_expr),
+        val_ty,
+        span,
+        ann_span,
+    );
+}
+
+pub(super) fn check_extra_refinement_src(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    expected: &ExtraRefinement,
+    src: RefineValSource,
+    val_ty: TypeId,
+    span: Span,
+    ann_span: Option<Span>,
+) {
+    if expected.is_empty() || is_empty(&env.arena, val_ty).unwrap_or(false) {
+        return;
+    }
+    let (actual, val_expr) = match src {
+        RefineValSource::Expr(e) => (resolve_expr_extra_refinement(env, inputs, e), Some(e)),
+        RefineValSource::PunDef(d) => (d.and_then(|id| env.def_refined.get(&id).cloned()), None),
+    };
+    if let Some(ref exp_len) = expected.len_domain {
+        let stat = val_expr.and_then(|e| eval_static_len(inputs, e));
+        let proved = actual
+            .as_ref()
+            .and_then(|a| a.len_domain.as_ref())
+            .is_some_and(|d| d.is_subset_of(exp_len))
+            || stat.is_some_and(|n| exp_len.contains(&Int::from(n)));
+        if !proved {
+            let detail = match stat {
+                Some(n) => format!("value of length {n} violates `len` refinement constraint"),
+                None => "cannot statically prove `len` refinement constraint".to_owned(),
+            };
+            push_unproved_extra(env, span, ann_span, &detail);
+        }
+    }
+    if let Some(ref exp_card) = expected.card_domain {
+        let proved = actual
+            .as_ref()
+            .and_then(|a| a.card_domain.as_ref())
+            .is_some_and(|d| d.is_subset_of(exp_card))
+            || val_expr
+                .and_then(|e| eval_static_card(inputs.ast, e))
+                .is_some_and(|n| exp_card.contains(&Int::from(n)));
+        if !proved {
+            push_unproved_extra(
+                env,
+                span,
+                ann_span,
+                "value violates `card` refinement constraint",
+            );
+        }
+    }
+    let spans = (span, ann_span);
+    check_rat_measure_extra(env, inputs, expected, actual.as_ref(), val_expr, spans);
+    check_where_and_fields_extra(env, inputs, expected, actual.as_ref(), val_expr, spans);
+}
+
+fn check_where_and_fields_extra(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    expected: &ExtraRefinement,
+    actual: Option<&ExtraRefinement>,
+    val_expr: Option<ExprId>,
+    (span, ann_span): (Span, Option<Span>),
+) {
+    let store = ImplicationStore::new();
+    for clause in &expected.where_clauses {
+        let ev = val_expr.and_then(|e| eval_const_where_clause(inputs, clause, e));
+        let proved = actual.is_some_and(|a| {
+            a.where_clauses
+                .iter()
+                .any(|c| c.refined.opaque.implies(&clause.refined.opaque, &store))
+        }) || ev == Some(true);
+        if !proved {
+            let detail = if ev == Some(false) {
+                "value violates `where` refinement predicate"
+            } else {
+                "cannot statically prove `where` refinement predicate"
+            };
+            push_unproved_extra(env, span, ann_span, detail);
+        }
+    }
+    for (path, exp_field) in &expected.field_refines {
+        let proved = actual
+            .and_then(|a| a.field_refines.get(path))
+            .is_some_and(|act| extra_implies_scalar(act, exp_field))
+            || (path.len() == 1
+                && val_expr
+                    .is_some_and(|e| record_lit_field_proves(env, inputs, e, path[0], exp_field)));
+        if !proved {
+            push_unproved_extra(
+                env,
+                span,
+                ann_span,
+                "field value violates struct refinement constraint",
+            );
+        }
+    }
+}
+
+fn check_rat_measure_extra(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    expected: &ExtraRefinement,
+    actual: Option<&ExtraRefinement>,
+    val_expr: Option<ExprId>,
+    (span, ann_span): (Span, Option<Span>),
+) {
+    if expected.num_domain.is_none() && expected.den_domain.is_none() {
+        return;
+    }
+    let lit_rat = val_expr.and_then(|e| eval_static_rat(inputs, e));
+    let checks = [
+        (
+            expected.num_domain.as_ref(),
+            actual.and_then(|a| a.num_domain.as_ref()),
+            lit_rat.as_ref().map(zed_num::Rat::num),
+            "value violates `num` refinement constraint",
+        ),
+        (
+            expected.den_domain.as_ref(),
+            actual.and_then(|a| a.den_domain.as_ref()),
+            lit_rat.as_ref().map(zed_num::Rat::den),
+            "value violates `den` refinement constraint",
+        ),
+    ];
+    for (exp_opt, act_opt, lit_opt, msg) in checks {
+        if let Some(exp_dom) = exp_opt {
+            let proved = act_opt.is_some_and(|d| d.is_subset_of(exp_dom))
+                || lit_opt.as_ref().is_some_and(|v| exp_dom.contains(v));
+            if !proved {
+                push_unproved_extra(env, span, ann_span, msg);
+            }
+        }
+    }
+}
+
+fn push_unproved_extra(env: &mut TypeEnv, span: Span, ann_span: Option<Span>, msg: &str) {
+    let mut diag = DiagDoc::error(E_WHERE_REFINEMENT_UNPROVED, span, msg);
+    if let Some(sp) = ann_span {
+        diag.labels.push(Label::secondary(
+            sp,
+            "refinement required by this annotation",
+        ));
+    }
+    env.push_diag(diag);
 }

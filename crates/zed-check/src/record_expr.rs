@@ -343,6 +343,7 @@ fn finish_with_expr(
     } else {
         env.arena.union([updated_pure, atoms])
     };
+    crate::where_refine::propagate_with_expr_refinement(env, inputs, id, updates);
     record(env, id, res, vals);
 }
 

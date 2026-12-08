@@ -3,7 +3,248 @@
 use zed_intern::SymId;
 use zed_span::Span;
 
-use super::{CallArg, ExprId, PatId, RangeKind, TypeId};
+use super::{AstArena, CallArg, ExprId, PatId, RangeKind, TypeId, insert_sorted_kv};
+
+/// Comparison operator permitted inside bracket type refinements
+/// (`f64[> 0.0]`, `int[<= 5]`, `int[x <= 5]`, `Utf8String[len > 0]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RefineCmpOp {
+    /// Strict less-than (`<`).
+    Lt,
+    /// Less-or-equal (`<=`).
+    Le,
+    /// Strict greater-than (`>`).
+    Gt,
+    /// Greater-or-equal (`>=`).
+    Ge,
+    /// Equality (`==`).
+    Eq,
+}
+
+impl RefineCmpOp {
+    /// Returns the canonical surface operator lexeme.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+            Self::Eq => "==",
+        }
+    }
+}
+
+/// Dedicated semantic IEEE-754 floating-point class refinement (`f64[finite]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatClass {
+    /// Finite IEEE-754 values (excludes `NaN`, `-Inf`, and `+Inf`).
+    Finite,
+}
+
+impl FloatClass {
+    /// Returns the canonical surface class keyword.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Finite => "finite",
+        }
+    }
+}
+
+/// Closed vocabulary of bracket refinement measure keywords (`design/04-01 §1.2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RefineMeasure {
+    /// Sequence/string/bytes length (`len`).
+    Len,
+    /// Set/map cardinality (`card`).
+    Card,
+    /// Rational numerator (`num`).
+    Num,
+    /// Rational denominator (`den`).
+    Den,
+}
+
+impl RefineMeasure {
+    /// Recognizes one of the closed bracket measure keywords.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "len" => Some(Self::Len),
+            "card" => Some(Self::Card),
+            "num" => Some(Self::Num),
+            "den" => Some(Self::Den),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical surface measure keyword.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Len => "len",
+            Self::Card => "card",
+            Self::Num => "num",
+            Self::Den => "den",
+        }
+    }
+}
+
+/// Range or comparison constraint paired with a [`RefineMeasure`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeasureConstraint {
+    /// Range bound (`len 1..=80`, `num 0..`).
+    Range {
+        /// Optional lower bound expression (`None` for `_`).
+        low: Option<ExprId>,
+        /// Range exclusivity.
+        kind: RangeKind,
+        /// Optional upper bound expression (`None` for `_` or open `..`).
+        high: Option<ExprId>,
+    },
+    /// Comparison bound (`len > 0`, `den <= 16`).
+    Cmp {
+        /// Comparison operator.
+        op: RefineCmpOp,
+        /// Bound expression.
+        rhs: ExprId,
+    },
+}
+
+/// Single semantic item inside a bracket refinement group `T[r1, r2, ...]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BracketRefineItem {
+    /// Open or named-binder comparison bound (`f64[> 0.0]`, `int[x <= 5]`).
+    Cmp {
+        /// Optional value binder (`x` in `int[x <= 5]`).
+        binder: Option<SymId>,
+        /// Comparison operator.
+        op: RefineCmpOp,
+        /// Bound expression.
+        rhs: ExprId,
+        /// Source span of the item.
+        span: Span,
+    },
+    /// Semantic float-class refinement (`f64[finite]`, `f32[finite]`).
+    FloatClass {
+        /// Float class keyword.
+        class: FloatClass,
+        /// Source span of the item.
+        span: Span,
+    },
+    /// Closed-vocabulary measure refinement (`Utf8String[len 1..=80]`, `rat[num 0.., den 1..=16]`).
+    Measure {
+        /// Measure keyword (`len`, `card`, `num`, `den`).
+        measure: RefineMeasure,
+        /// Paired range or comparison constraint.
+        constraint: MeasureConstraint,
+        /// Source span of the item.
+        span: Span,
+    },
+    /// Plain numeric range item when mixed into a semantic bracket refinement group.
+    Range {
+        /// Optional lower bound expression.
+        low: Option<ExprId>,
+        /// Range exclusivity.
+        kind: RangeKind,
+        /// Optional upper bound expression.
+        high: Option<ExprId>,
+        /// Source span of the item.
+        span: Span,
+    },
+    /// Unrecognized bare identifier inside `[...]` diagnosed during checking.
+    UnknownWord {
+        /// Interned unknown word.
+        name: SymId,
+        /// Source span of the identifier.
+        span: Span,
+    },
+}
+
+/// Predicate refinement attached to a type: `(s: Utf8String where !s.contains("\n"))`
+/// or `T where pred`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypeWhereRefine {
+    /// Bound value name (`Some(s)` for parenthesized `(s: T where p)`).
+    pub binder: Option<SymId>,
+    /// Predicate expression checked as `bool`.
+    pub pred: ExprId,
+    /// Full span covering the refinement.
+    pub span: Span,
+}
+
+/// Compact side tables on [`AstArena`] storing semantic bracket and `where`
+/// refinements without disturbing downstream `Type` enum exhaustiveness.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TypeRefineTables {
+    bracket_groups: Vec<(TypeId, Vec<Vec<BracketRefineItem>>)>,
+    where_refines: Vec<(TypeId, Vec<TypeWhereRefine>)>,
+}
+
+impl TypeRefineTables {
+    pub(crate) const fn new() -> Self {
+        Self {
+            bracket_groups: Vec::new(),
+            where_refines: Vec::new(),
+        }
+    }
+}
+
+impl AstArena {
+    /// Updates the recorded source span of a [`Type`] node (used when postfix
+    /// or enclosing refinement syntax extends a base type).
+    pub fn set_type_span(&mut self, id: TypeId, span: Span) {
+        if let Some(slot) = self.type_spans.get_mut(id.0 as usize) {
+            *slot = span;
+        }
+    }
+
+    /// Appends a bracket refinement group (`[...]`) onto `id`.
+    pub fn push_type_bracket_refine(&mut self, id: TypeId, items: Vec<BracketRefineItem>) {
+        if let Ok(idx) = self
+            .type_refines
+            .bracket_groups
+            .binary_search_by_key(&id, |&(tid, _)| tid)
+        {
+            self.type_refines.bracket_groups[idx].1.push(items);
+        } else {
+            insert_sorted_kv(&mut self.type_refines.bracket_groups, id, vec![items]);
+        }
+    }
+
+    /// Returns all bracket refinement groups attached to `id`, in source order.
+    #[must_use]
+    pub fn type_bracket_refines(&self, id: TypeId) -> Option<&[Vec<BracketRefineItem>]> {
+        self.type_refines
+            .bracket_groups
+            .binary_search_by_key(&id, |&(tid, _)| tid)
+            .ok()
+            .map(|idx| self.type_refines.bracket_groups[idx].1.as_slice())
+    }
+
+    /// Appends a `where` predicate refinement onto `id` (innermost first).
+    pub fn push_type_where_refine(&mut self, id: TypeId, refine: TypeWhereRefine) {
+        if let Ok(idx) = self
+            .type_refines
+            .where_refines
+            .binary_search_by_key(&id, |&(tid, _)| tid)
+        {
+            self.type_refines.where_refines[idx].1.push(refine);
+        } else {
+            insert_sorted_kv(&mut self.type_refines.where_refines, id, vec![refine]);
+        }
+    }
+
+    /// Returns all `where` predicate refinements attached to `id` (innermost first).
+    #[must_use]
+    pub fn type_where_refines(&self, id: TypeId) -> Option<&[TypeWhereRefine]> {
+        self.type_refines
+            .where_refines
+            .binary_search_by_key(&id, |&(tid, _)| tid)
+            .ok()
+            .map(|idx| self.type_refines.where_refines[idx].1.as_slice())
+    }
+}
 
 /// Named field inside a record type `{ x: int, y: f64 }`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

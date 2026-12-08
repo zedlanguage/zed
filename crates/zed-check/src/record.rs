@@ -382,6 +382,7 @@ fn finish_struct_with_ty(
         }
         let idx = fields.len();
         seen.insert(raw.name, (idx, raw.from_import));
+        crate::where_refine::record_struct_field_refinement(env, plan.def_id, raw.name, raw.ast_ty);
         fields.push(StructFieldInfo {
             name: raw.name,
             ty: fty,
@@ -478,6 +479,12 @@ pub fn check_struct_defaults(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl_i
                 is_return: false,
             };
             let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, dty, exp);
+            crate::where_refine::check_struct_field_default_refinement(
+                env,
+                inputs,
+                (def_id, field.name, field.ty_span),
+                (def_expr, dty, dspan),
+            );
         }
         if let Some(fdef) = env.binder_def(field.name, field.span) {
             env.set_def_type(fdef, field.ty);

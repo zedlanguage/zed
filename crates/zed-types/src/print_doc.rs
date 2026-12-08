@@ -122,11 +122,23 @@ fn format_int_interval_inner(iv: &Interval) -> String {
 }
 
 pub(crate) fn format_float_domain(fd: FloatDomain) -> (String, u8) {
+    if !fd.may_nan() && is_exact_finite_float_domain(fd) {
+        return (format!("{}[finite]", fd.kind().name()), PREC_ATOM);
+    }
     match fd {
         FloatDomain::F16(iv) => format_float_iv("f16", iv),
         FloatDomain::Bf16(iv) => format_float_iv("bf16", iv),
         FloatDomain::F32(iv) => format_float_iv("f32", iv),
         FloatDomain::F64(iv) => format_float_iv("f64", iv),
+    }
+}
+
+fn is_exact_finite_float_domain(fd: FloatDomain) -> bool {
+    match (FloatDomain::top(fd.kind()).key_range(), fd.key_range()) {
+        (Some((neg_inf, pos_inf)), Some((lo, hi))) => {
+            lo == neg_inf.saturating_add(1) && hi == pos_inf.saturating_sub(1)
+        }
+        _ => false,
     }
 }
 

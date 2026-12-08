@@ -164,8 +164,8 @@ fn exec_local_bind(
 ) {
     let ann = ty.map(|tid| {
         let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid);
-        let sp = inputs.ast.type_span(tid).unwrap_or(dspan);
-        (lowered, sp)
+        crate::where_refine::record_bind_refinement(env, tid, dspan);
+        (lowered, inputs.ast.type_span(tid).unwrap_or(dspan))
     });
     let mode = ann.map_or(CheckMode::Synth, |(t, _)| CheckMode::Check(t));
     work.push(Step::FinishBindStmt {
@@ -282,6 +282,8 @@ fn schedule_local_callable(
         lower_local_callable_sig(env, inputs, inp.params, inp.ret_ty_ast, inp.decl_span);
     let def_id = inputs.resolved.decl_def(inp.decl_id);
     if let Some(d) = def_id {
+        let off = usize::from(inp.is_method);
+        crate::where_refine::record_callable_refinements(env, d, inp.params, off, inp.ret_ty_ast);
         if !env.def_types.contains_key(d) {
             let fn_ty = env.arena.func(
                 param_tys.clone(),
@@ -337,10 +339,11 @@ fn enter_local_fn_body(
     work: &mut Vec<Step>,
 ) {
     let mark = env.begin_tx();
-    for (p, &pty) in spec.params.iter().zip(&spec.param_tys) {
+    for (i, (p, &pty)) in spec.params.iter().zip(&spec.param_tys).enumerate() {
         if let Some(pdef) = env.binder_def(p.name, p.span) {
             env.set_def_type(pdef, pty);
             env.bind_scope_sym(p.name, pdef);
+            crate::where_refine::bind_param_refinement(env, spec.def_id, i, pdef);
         }
     }
     let fn_ctx = FnContext {
@@ -348,7 +351,7 @@ fn enter_local_fn_body(
         ret_span: spec.declared_ret.map(|(_, s)| s),
         this_ty: spec.this_ty,
     };
-    callables.push(CallableFrame::new(fn_ctx));
+    callables.push(CallableFrame::with_def(fn_ctx, spec.def_id));
     let has_checked_annot = spec
         .annots
         .iter()
@@ -396,6 +399,15 @@ fn finish_local_fn(
                 context: "return type mismatch",
                 is_return: true,
             },
+        );
+        crate::where_refine::check_fn_ret_refinement(
+            env,
+            inputs,
+            spec.def_id,
+            spec.body,
+            body_ty,
+            body_span,
+            ret_span,
         );
     } else {
         let actual_ret = if return_tys.is_empty() {

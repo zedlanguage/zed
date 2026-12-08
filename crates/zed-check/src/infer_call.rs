@@ -403,6 +403,8 @@ fn finish_call(
         },
         &resolved_args,
     );
+    let arg_tys_ref: Vec<TypeId> = resolved_args.iter().map(|a| a.ty).collect();
+    crate::where_refine::check_call_and_ctor_refinements(env, inputs, st.id, &arg_tys_ref);
     record(env, st.id, res, vals);
 }
 

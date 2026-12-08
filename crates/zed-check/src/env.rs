@@ -229,6 +229,16 @@ pub struct TypeEnv {
     pub type_alias_by_name: FastHashMap<SymId, DefId>,
     /// Cached lowered type-alias bodies (`DefId -> TypeId`).
     pub lowered_aliases: FastHashMap<DefId, TypeId>,
+    pub(crate) refined_metas: FastHashMap<AstTypeId, crate::where_refine::ExtraRefinement>,
+    pub(crate) alias_refined: FastHashMap<DefId, crate::where_refine::ExtraRefinement>,
+    pub(crate) def_refined: FastHashMap<DefId, crate::where_refine::ExtraRefinement>,
+    pub(crate) expr_refined: FastHashMap<ExprId, crate::where_refine::ExtraRefinement>,
+    pub(crate) param_refined: FastHashMap<(DefId, usize), crate::where_refine::ExtraRefinement>,
+    pub(crate) fn_ret_refined: FastHashMap<DefId, crate::where_refine::ExtraRefinement>,
+    pub(crate) struct_field_refined:
+        FastHashMap<(DefId, SymId), crate::where_refine::ExtraRefinement>,
+    pub(crate) bind_refined: FastHashMap<Span, crate::where_refine::ExtraRefinement>,
+    pub(crate) active_fn_def: Option<DefId>,
     /// `O(1)` lookup from `(name, span)` to resolver-allocated `Param`/`Local` `DefId`.
     pub binder_defs: FastHashMap<(SymId, Span), DefId>,
     /// Active lexical `SymId -> DefId` table (undo-tracked for punned args).
@@ -276,22 +286,9 @@ impl TypeEnv {
     /// Creates a checking environment seeded from `resolved` and standard prelude signatures.
     #[must_use]
     pub fn new(resolved: &ResolvedUnit, interner: &mut Interner) -> Self {
-        let mut arena = TypeArena::new();
-        let (div_by_zero_sym, out_of_bounds_sym) =
-            (interner.intern("divByZero"), interner.intern("outOfBounds"));
-        let (not_found_sym, empty_sym) = (interner.intern("notFound"), interner.intern("empty"));
-        let (bad_encoding_sym, errs_sym) =
-            (interner.intern("badEncoding"), interner.intern("errs"));
-        let (div_by_zero_ty, out_of_bounds_ty) =
-            (arena.atom(div_by_zero_sym), arena.atom(out_of_bounds_sym));
-        let (not_found_ty, empty_ty) = (arena.atom(not_found_sym), arena.atom(empty_sym));
-        let bad_encoding_ty = arena.atom(bad_encoding_sym);
-        let interval_set_ty = crate::interval_set::make_interval_set_type(&mut arena, interner);
-        let main_args_ty = crate::prelude_seed::make_main_args_type(&mut arena, interner);
+        let b = init_env_builtins(interner);
         let mut env = Self {
-            remaps: RemapTable::new(&mut arena, interner),
-            gen_plans: GenTable::new(&mut arena, interner),
-            arena,
+            arena: b.arena,
             def_types: DenseMap::new(),
             narrowed: DenseMap::new(),
             domains: DenseMap::new(),
@@ -312,9 +309,11 @@ impl TypeEnv {
             coll_ops: FastHashMap::default(),
             is_test_types: FastHashMap::default(),
             pat_is_types: FastHashMap::default(),
+            remaps: b.remaps,
             orders: OrderTable::new(),
             scans: ScanTable::new(),
             joins: JoinTable::new(interner),
+            gen_plans: b.gen_plans,
             rec: RecUnitSummary::default(),
             rec_fold: RecFoldTable::default(),
             termination: TerminationTable::default(),
@@ -327,30 +326,40 @@ impl TypeEnv {
             type_aliases: FastHashMap::default(),
             type_alias_by_name: FastHashMap::default(),
             lowered_aliases: FastHashMap::default(),
+            refined_metas: FastHashMap::default(),
+            alias_refined: FastHashMap::default(),
+            def_refined: FastHashMap::default(),
+            expr_refined: FastHashMap::default(),
+            param_refined: FastHashMap::default(),
+            fn_ret_refined: FastHashMap::default(),
+            struct_field_refined: FastHashMap::default(),
+            bind_refined: FastHashMap::default(),
+            active_fn_def: None,
             binder_defs: FastHashMap::default(),
             scope_syms: FastHashMap::default(),
             def_names: DenseMap::new(),
             narrowed_stack: Vec::new(),
             refined_local_stack: Vec::new(),
             div_origins: FastHashMap::default(),
-            div_by_zero_sym,
-            div_by_zero_ty,
-            out_of_bounds_sym,
-            out_of_bounds_ty,
-            not_found_sym,
-            not_found_ty,
-            empty_sym,
-            empty_ty,
-            bad_encoding_sym,
-            bad_encoding_ty,
-            errs_sym,
-            interval_set_ty,
-            main_args_ty,
+            div_by_zero_sym: b.atoms[0].0,
+            div_by_zero_ty: b.atoms[0].1,
+            out_of_bounds_sym: b.atoms[1].0,
+            out_of_bounds_ty: b.atoms[1].1,
+            not_found_sym: b.atoms[2].0,
+            not_found_ty: b.atoms[2].1,
+            empty_sym: b.atoms[3].0,
+            empty_ty: b.atoms[3].1,
+            bad_encoding_sym: b.atoms[4].0,
+            bad_encoding_ty: b.atoms[4].1,
+            errs_sym: b.errs_sym,
+            interval_set_ty: b.interval_set_ty,
+            main_args_ty: b.main_args_ty,
             unreachable: false,
             diags: Vec::new(),
             tx: TrialTx::new(),
         };
         crate::index_resolved_defs(&mut env, resolved, interner);
+        crate::ufcs::index_ufcs_candidates(&mut env);
         env
     }
 
@@ -440,5 +449,49 @@ impl TypeEnv {
             blocks: self.blocks,
             diags,
         }
+    }
+
+    /// Sets the active enclosing callable `DefId` for staged return-refinement checking.
+    pub fn set_active_fn_def(&mut self, def: Option<DefId>) {
+        self.active_fn_def = def;
+    }
+}
+
+struct EnvBuiltins {
+    arena: TypeArena,
+    remaps: RemapTable,
+    gen_plans: GenTable,
+    interval_set_ty: TypeId,
+    main_args_ty: TypeId,
+    atoms: [(SymId, TypeId); 5],
+    errs_sym: SymId,
+}
+
+fn init_env_builtins(interner: &mut Interner) -> EnvBuiltins {
+    let mut arena = TypeArena::new();
+    let names = [
+        "divByZero",
+        "outOfBounds",
+        "notFound",
+        "empty",
+        "badEncoding",
+    ];
+    let atoms = names.map(|n| {
+        let s = interner.intern(n);
+        (s, arena.atom(s))
+    });
+    let errs_sym = interner.intern("errs");
+    let interval_set_ty = crate::interval_set::make_interval_set_type(&mut arena, interner);
+    let main_args_ty = crate::prelude_seed::make_main_args_type(&mut arena, interner);
+    let remaps = RemapTable::new(&mut arena, interner);
+    let gen_plans = GenTable::new(&mut arena, interner);
+    EnvBuiltins {
+        arena,
+        remaps,
+        gen_plans,
+        interval_set_ty,
+        main_args_ty,
+        atoms,
+        errs_sym,
     }
 }

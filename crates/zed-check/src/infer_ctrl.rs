@@ -151,6 +151,15 @@ fn finish_return_stmt(
             is_return: true,
         };
         let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, found, ctx);
+        if count == 1
+            && let (Some(eid), Some(ret_span)) = (expr_id, fn_ctx.ret_span)
+        {
+            let fn_def = callables.last().and_then(|frame| frame.fn_def);
+            let vspan = inputs.ast.expr_span(eid).unwrap_or(span);
+            crate::where_refine::check_fn_ret_refinement(
+                env, inputs, fn_def, eid, found, vspan, ret_span,
+            );
+        }
     }
 }
 
@@ -421,6 +430,9 @@ fn exec_stmt(
             let ann = ty.map(|tid| {
                 let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid);
                 let sp = inputs.ast.type_span(tid).unwrap_or(span);
+                if let Some(ex) = env.refined_metas.get(&tid).cloned() {
+                    env.bind_refined.insert(span, ex);
+                }
                 (lowered, sp)
             });
             let mode = ann.map_or(CheckMode::Synth, |(t, _)| CheckMode::Check(t));

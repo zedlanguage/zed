@@ -7,10 +7,17 @@ use zed_diag::DiagDoc;
 use zed_hash::{Digest, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_num::{CanonF64, Int};
+use zed_resolve::ResolvedUnit;
 use zed_span::Span;
+use zed_syntax::ast::{AstArena, BinOp, Expr, ExprId, UnaryOp};
 use zed_types::TypeId;
 
+use crate::env::TypeEnv;
+use crate::lit::{parse_float_lexeme, parse_int_lexeme, unescape_string_lit};
+use crate::ty_lower::lower_type;
+
 use super::E_WHERE_FORWARD_REF;
+use super::opaque_hash::{ast_binop_to_where, step_ast_pred_in_or_call, wrap_where_neg};
 
 /// Unary operators permitted inside a `where` refinement predicate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -260,4 +267,228 @@ pub(crate) fn validate_refinement_later(
         }
     }
     Ok(())
+}
+
+pub(super) enum AstPredStep {
+    Eval(ExprId),
+    FinishUnary(WhereUnaryOp),
+    FinishBin(WhereBinOp),
+    FinishLen,
+    FinishField(SymId),
+    FinishCall(SymId, Digest, usize),
+    FinishIs(TypeId, bool),
+    FinishInRange {
+        lo: Int,
+        hi: Int,
+        inclusive: bool,
+        neg: bool,
+    },
+    FinishInSet {
+        elems: Vec<Int>,
+        neg: bool,
+    },
+}
+
+/// Iteratively lowers a surface `where` predicate expression into [`WhereExpr`]
+/// for transparent/opaque refinement normalization (`design/04-02 §1.2`).
+pub(crate) fn ast_expr_to_where_expr(
+    env: &mut TypeEnv,
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+    root: ExprId,
+) -> Option<WhereExpr> {
+    let mut work = vec![AstPredStep::Eval(root)];
+    let mut vals: Vec<WhereExpr> = Vec::new();
+    while let Some(step) = work.pop() {
+        match step {
+            AstPredStep::Eval(eid) => {
+                step_ast_pred_eval(env, ast, resolved, interner, eid, &mut work, &mut vals)?;
+            }
+            AstPredStep::FinishUnary(op) => {
+                let inner = vals.pop().unwrap_or(WhereExpr::BoolLit(false));
+                vals.push(WhereExpr::Unary(op, Box::new(inner)));
+            }
+            AstPredStep::FinishBin(op) => {
+                let rhs = vals.pop().unwrap_or(WhereExpr::BoolLit(false));
+                let lhs = vals.pop().unwrap_or(WhereExpr::BoolLit(false));
+                vals.push(WhereExpr::Binary(op, Box::new(lhs), Box::new(rhs)));
+            }
+            AstPredStep::FinishLen => {
+                let inner = vals.pop().unwrap_or(WhereExpr::BoolLit(false));
+                vals.push(WhereExpr::Len(Box::new(inner)));
+            }
+            AstPredStep::FinishField(sym) => {
+                let inner = vals.pop().unwrap_or(WhereExpr::BoolLit(false));
+                vals.push(WhereExpr::Field(Box::new(inner), sym));
+            }
+            AstPredStep::FinishCall(name, digest, count) => {
+                let start = vals.len().saturating_sub(count);
+                let args = vals.drain(start..).collect();
+                vals.push(WhereExpr::Call {
+                    callee_name: name,
+                    callee_digest: digest,
+                    args,
+                });
+            }
+            AstPredStep::FinishIs(ty, neg) => {
+                let node = WhereExpr::IsType {
+                    target: Box::new(vals.pop().unwrap_or(WhereExpr::BoolLit(false))),
+                    ty,
+                };
+                vals.push(wrap_where_neg(node, neg));
+            }
+            AstPredStep::FinishInRange {
+                lo,
+                hi,
+                inclusive,
+                neg,
+            } => {
+                let node = WhereExpr::InRange {
+                    target: Box::new(vals.pop().unwrap_or(WhereExpr::BoolLit(false))),
+                    lo,
+                    hi,
+                    inclusive,
+                };
+                vals.push(wrap_where_neg(node, neg));
+            }
+            AstPredStep::FinishInSet { elems, neg } => {
+                let node = WhereExpr::InSet {
+                    target: Box::new(vals.pop().unwrap_or(WhereExpr::BoolLit(false))),
+                    elems,
+                };
+                vals.push(wrap_where_neg(node, neg));
+            }
+        }
+    }
+    vals.pop()
+}
+
+fn step_ast_pred_eval(
+    env: &mut TypeEnv,
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+    eid: ExprId,
+    work: &mut Vec<AstPredStep>,
+    vals: &mut Vec<WhereExpr>,
+) -> Option<()> {
+    match ast.expr(eid)? {
+        Expr::Name(s) => vals.push(WhereExpr::Var(*s)),
+        Expr::Int(s) => vals.push(WhereExpr::IntLit(
+            interner
+                .resolve(*s)
+                .and_then(|t| parse_int_lexeme(t, false))?,
+        )),
+        Expr::Float(s) => {
+            let (v, _) = interner
+                .resolve(*s)
+                .and_then(|t| parse_float_lexeme(t, false))?;
+            vals.push(WhereExpr::FloatLit(CanonF64::new(v)));
+        }
+        Expr::Bool(b) => vals.push(WhereExpr::BoolLit(*b)),
+        Expr::String(s) => vals.push(WhereExpr::StrLit(
+            interner.resolve(*s).and_then(unescape_string_lit)?,
+        )),
+        Expr::Atom(s) => vals.push(WhereExpr::AtomLit(*s)),
+        Expr::Unary { op, operand } => {
+            let wop = match op {
+                UnaryOp::Neg => WhereUnaryOp::Neg,
+                UnaryOp::Not => WhereUnaryOp::Not,
+            };
+            work.push(AstPredStep::FinishUnary(wop));
+            work.push(AstPredStep::Eval(*operand));
+        }
+        Expr::Binary {
+            op: BinOp::In | BinOp::NotIn,
+            ..
+        }
+        | Expr::MethodCall { .. }
+        | Expr::Call { .. } => step_ast_pred_in_or_call(ast, resolved, interner, eid, work)?,
+        Expr::Binary { op, lhs, rhs } => {
+            let wop = ast_binop_to_where(*op)?;
+            work.push(AstPredStep::FinishBin(wop));
+            work.push(AstPredStep::Eval(*rhs));
+            work.push(AstPredStep::Eval(*lhs));
+        }
+        Expr::Field { receiver, field }
+        | Expr::ReadFacet {
+            receiver,
+            facet: field,
+        } => {
+            let step = if matches!(interner.resolve(*field), Some("len" | "count")) {
+                AstPredStep::FinishLen
+            } else {
+                AstPredStep::FinishField(*field)
+            };
+            work.push(step);
+            work.push(AstPredStep::Eval(*receiver));
+        }
+        Expr::Is { expr, negated, ty } => {
+            let lowered = lower_type(env, ast, resolved, interner, *ty);
+            work.push(AstPredStep::FinishIs(lowered, *negated));
+            work.push(AstPredStep::Eval(*expr));
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+pub(super) fn unwrap_annot_or_block(ast: &AstArena, mut expr: ExprId) -> ExprId {
+    while let Some(
+        Expr::Annotated { expr: inner, .. }
+        | Expr::Block {
+            tail: Some(inner), ..
+        },
+    ) = ast.expr(expr)
+    {
+        expr = *inner;
+    }
+    expr
+}
+
+pub(super) fn eval_static_len(inputs: &crate::infer::CheckInputs<'_>, expr: ExprId) -> Option<u64> {
+    match inputs.ast.expr(unwrap_annot_or_block(inputs.ast, expr))? {
+        Expr::String(sym) => {
+            let s = unescape_string_lit(inputs.interner.resolve(*sym)?)?;
+            u64::try_from(s.len()).ok()
+        }
+        Expr::Call { callee, args } if matches!(inputs.ast.expr(*callee), Some(Expr::Name(n)) if inputs.interner.resolve(*n) == Some("Bytes")) => {
+            u64::try_from(args.len()).ok()
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn eval_static_card(ast: &AstArena, expr: ExprId) -> Option<u64> {
+    use zed_syntax::ast::DisplayExpr;
+    match ast.expr(unwrap_annot_or_block(ast, expr))? {
+        Expr::Display(DisplayExpr::Set(items)) => u64::try_from(items.len()).ok(),
+        Expr::Display(DisplayExpr::Map(entries)) => u64::try_from(entries.len()).ok(),
+        _ => None,
+    }
+}
+
+pub(crate) fn record_bind_refinement(
+    env: &mut TypeEnv,
+    tid: zed_syntax::ast::TypeId,
+    stmt_span: Span,
+) {
+    if let Some(ex) = env.refined_metas.get(&tid).cloned() {
+        env.bind_refined.insert(stmt_span, ex);
+    }
+}
+
+/// Copies a callable parameter's recorded residual refinement onto `pdef`, if any.
+pub fn bind_param_refinement(
+    env: &mut TypeEnv,
+    fn_def: Option<zed_resolve::DefId>,
+    slot: usize,
+    pdef: zed_resolve::DefId,
+) {
+    if let Some(fdef) = fn_def
+        && let Some(ex) = env.param_refined.get(&(fdef, slot)).cloned()
+    {
+        env.def_refined.insert(pdef, ex);
+    }
 }

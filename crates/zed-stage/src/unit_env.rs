@@ -4,6 +4,11 @@
 
 use zed_check::cone::{KnownFacts, PendingPeBarrier, check_expr_frontier};
 use zed_check::failure::{CheckExpectation, check_subtype_with_repairs};
+use zed_check::lit::seed_const_bind_defs;
+use zed_check::where_refine::{
+    bind_param_refinement, check_bind_refinement, check_fn_ret_refinement,
+    record_callable_refinements,
+};
 use zed_check::{
     CheckInputs, CheckMode, ElaboratedUnit, FnContext, FnSig, ParamSig, TypeEnv, TypedUnit,
     elaborate_unit_checked, has_explicit_loose_atoms, index_ufcs_candidates, lower_all_structs,
@@ -28,6 +33,7 @@ use crate::{StageError, StageLimits};
 /// Registers top-level structs, type aliases, function/method headers, signatures,
 /// annotated bindings, and UFCS candidates into `env` without checking bodies (Pass 1).
 pub(crate) fn seed_unit_headers(env: &mut TypeEnv, inputs: &CheckInputs<'_>, top_decls: &[DeclId]) {
+    seed_const_bind_defs(env, inputs.ast, top_decls, inputs.resolved, inputs.interner);
     for &raw_id in top_decls {
         register_struct_decl(env, inputs, raw_id);
     }
@@ -88,6 +94,7 @@ fn seed_single_decl_header(env: &mut TypeEnv, inputs: &CheckInputs<'_>, id: Decl
         } => {
             let psigs = lower_param_sigs(env, inputs, params);
             insert_callable_sig(env, inputs, def_id, *name, psigs, *ret_ty, false, span);
+            record_callable_refinements(env, def_id, params, 0, *ret_ty);
         }
         Decl::Method {
             receiver,
@@ -96,7 +103,7 @@ fn seed_single_decl_header(env: &mut TypeEnv, inputs: &CheckInputs<'_>, id: Decl
             ret_ty,
             ..
         } => {
-            let recv_ty = resolve_receiver_ty(env, inputs, *receiver);
+            let recv_ty = resolve_named_receiver_ty(env, inputs, *receiver);
             let mut psigs = Vec::with_capacity(params.len() + 1);
             psigs.push(ParamSig {
                 name: *receiver,
@@ -107,6 +114,7 @@ fn seed_single_decl_header(env: &mut TypeEnv, inputs: &CheckInputs<'_>, id: Decl
             });
             psigs.extend(lower_param_sigs(env, inputs, params));
             insert_callable_sig(env, inputs, def_id, *name, psigs, *ret_ty, true, span);
+            record_callable_refinements(env, def_id, params, 1, *ret_ty);
         }
         Decl::Signature { ty, .. } | Decl::Bind { ty: Some(ty), .. } => {
             let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
@@ -184,10 +192,6 @@ fn insert_callable_sig(
     }
 }
 
-fn resolve_receiver_ty(env: &mut TypeEnv, inputs: &CheckInputs<'_>, receiver: SymId) -> TypeId {
-    resolve_named_receiver_ty(env, inputs, receiver)
-}
-
 /// Binds a function or method declaration's parameters into `env` and returns its [`FnContext`].
 pub(crate) fn bind_fn_params(
     env: &mut TypeEnv,
@@ -195,26 +199,15 @@ pub(crate) fn bind_fn_params(
     decl_id: DeclId,
 ) -> FnContext {
     let id = unwrap_decl_id(inputs.ast, decl_id);
-    let (params, ret_ty, this_ty) = match inputs.ast.decl(id) {
-        Some(Decl::Function { params, ret_ty, .. }) => (params.as_slice(), *ret_ty, None),
-        Some(Decl::Method {
-            receiver,
-            params,
-            ret_ty,
-            ..
-        }) => (
-            params.as_slice(),
-            *ret_ty,
-            Some(resolve_receiver_ty(env, inputs, *receiver)),
-        ),
+    let params = match inputs.ast.decl(id) {
+        Some(Decl::Function { params, .. } | Decl::Method { params, .. }) => params.as_slice(),
         _ => return FnContext::default(),
     };
-    let span = inputs.ast.decl_span(id).unwrap_or_else(Span::synthetic);
-    let sig = inputs
-        .resolved
-        .decl_def(id)
-        .and_then(|d| env.fn_sigs.get(&d).cloned());
-    let offset = usize::from(this_ty.is_some());
+    let ctx = fn_return_ctx(env, inputs, decl_id);
+    let fn_def = inputs.resolved.decl_def(id);
+    env.set_active_fn_def(fn_def);
+    let sig = fn_def.and_then(|d| env.fn_sigs.get(&d).cloned());
+    let offset = usize::from(ctx.this_ty.is_some());
     for (i, p) in params.iter().enumerate() {
         let pty = sig
             .as_ref()
@@ -223,17 +216,10 @@ pub(crate) fn bind_fn_params(
         if let Some(pdef) = env.binder_def(p.name, p.span) {
             env.set_def_type(pdef, pty);
             env.bind_scope_sym(p.name, pdef);
+            bind_param_refinement(env, fn_def, i + offset, pdef);
         }
     }
-    let declared_ret = ret_ty.and_then(|tid| {
-        sig.as_ref()
-            .map(|s| (s.ret_ty, inputs.ast.type_span(tid).unwrap_or(span)))
-    });
-    FnContext {
-        ret_ty: declared_ret.map(|(t, _)| t),
-        ret_span: declared_ret.map(|(_, s)| s),
-        this_ty,
-    }
+    ctx
 }
 
 /// Returns [`FnContext`] (return expectation + `this_ty`) without binding params.
@@ -247,7 +233,10 @@ pub(crate) fn fn_return_ctx(
         Some(Decl::Function { ret_ty, .. }) => (*ret_ty, None),
         Some(Decl::Method {
             receiver, ret_ty, ..
-        }) => (*ret_ty, Some(resolve_receiver_ty(env, inputs, *receiver))),
+        }) => (
+            *ret_ty,
+            Some(resolve_named_receiver_ty(env, inputs, *receiver)),
+        ),
         _ => return FnContext::default(),
     };
     let span = inputs.ast.decl_span(id).unwrap_or_else(Span::synthetic);
@@ -301,19 +290,27 @@ pub(crate) fn check_top_bind_decl(
         }
         return crate::pe_barrier::CheckOutcome::Poisoned;
     };
+    let ann_span = ty_ast.and_then(|t| inputs.ast.type_span(t));
     if let Some(exp_ty) = expected {
         let vspan = inputs.ast.expr_span(value).unwrap_or(span);
         let exp = CheckExpectation {
             expected: exp_ty,
             expr_id: Some(value),
             span: vspan,
-            annot_span: ty_ast.and_then(|t| inputs.ast.type_span(t)),
+            annot_span: ann_span,
             context: "binding type mismatch",
             is_return: false,
         };
         let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, val_ty, exp);
         val_ty = exp_ty;
     }
+    let bind_def = (targets.len() == 1).then_some(def).flatten();
+    check_bind_refinement(
+        env,
+        inputs,
+        bind_def,
+        (ty_ast, value, val_ty, span, ann_span),
+    );
     let target_defs = bind_top_targets(env, inputs, targets, def, value, val_ty, span);
     let has_err = env.diags[diag_before..]
         .iter()
@@ -418,6 +415,8 @@ pub(crate) fn verify_fn_return(
     body_ty: TypeId,
     fn_ctx: FnContext,
 ) {
+    env.set_active_fn_def(None);
+    let def_id = inputs.resolved.decl_def(unwrap_decl_id(inputs.ast, decl));
     if let Some(exp_ret) = fn_ctx.ret_ty {
         let span = inputs.ast.expr_span(expr).unwrap_or_else(Span::synthetic);
         let exp = CheckExpectation {
@@ -429,7 +428,10 @@ pub(crate) fn verify_fn_return(
             is_return: true,
         };
         let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, body_ty, exp);
-    } else if let Some(def_id) = inputs.resolved.decl_def(decl)
+        if let Some(ret_span) = fn_ctx.ret_span {
+            check_fn_ret_refinement(env, inputs, def_id, expr, body_ty, span, ret_span);
+        }
+    } else if let Some(def_id) = def_id
         && let Some(sig) = env.fn_sigs.get_mut(&def_id)
     {
         sig.ret_ty = body_ty;
@@ -466,20 +468,18 @@ pub(crate) fn elaborate_and_fold(
     let pruned_arena = build_pruned_ast_for_elab(&parsed.arena, pruned_if_arms, known, typed);
     let elab_ast = pruned_arena.as_ref().unwrap_or(&parsed.arena);
     let elab = elaborate_unit_checked(elab_ast, &parsed.top_decls, resolved, typed, interner)?;
-    let mut settled_fn_consts: FastHashMap<FuncId, ConstVal> = FastHashMap::default();
-    for (&def_id, val) in known.const_defs.iter().chain(settled_zero_arg.iter()) {
-        if let Some(&fid) = elab.func_ids.get(def_id) {
-            settled_fn_consts.insert(fid, val.clone());
-        }
-    }
-    let mut fuel_impure: Vec<FuncId> = Vec::new();
-    for (&def_id, verdict) in &typed.termination_table().verdicts {
-        if verdict.fuel_limit.is_some()
-            && let Some(&fid) = elab.func_ids.get(def_id)
-        {
-            fuel_impure.push(fid);
-        }
-    }
+    let settled_fn_consts: FastHashMap<FuncId, ConstVal> = known
+        .const_defs
+        .iter()
+        .chain(settled_zero_arg.iter())
+        .filter_map(|(&d, v)| elab.func_ids.get(d).map(|&fid| (fid, v.clone())))
+        .collect();
+    let fuel_impure: Vec<FuncId> = typed
+        .termination_table()
+        .verdicts
+        .iter()
+        .filter_map(|(&d, v)| v.fuel_limit.and_then(|_| elab.func_ids.get(d).copied()))
+        .collect();
     let res = build_residual_zir_with_limits_and_impure(
         &elab.module,
         &settled_fn_consts,
@@ -487,10 +487,10 @@ pub(crate) fn elaborate_and_fold(
         interner,
         limits,
     )?;
-    let hash = res.pre_spec_hash;
+    let pre_spec_hash = Some(res.pre_spec_hash);
     Ok(ElabFoldOut {
         elaborated: Some(elab),
         residual: Some(res),
-        pre_spec_hash: Some(hash),
+        pre_spec_hash,
     })
 }

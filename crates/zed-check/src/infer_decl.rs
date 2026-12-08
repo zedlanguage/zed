@@ -35,14 +35,8 @@ pub fn check_unit(
     interner: &mut Interner,
     source: Option<&str>,
 ) -> TypedUnit {
-    check_unit_with_config(
-        ast,
-        top_decls,
-        resolved,
-        interner,
-        source,
-        CheckConfig::default(),
-    )
+    let cfg = CheckConfig::default();
+    check_unit_with_config(ast, top_decls, resolved, interner, source, cfg)
 }
 
 /// Checks a complete parsed and resolved compilation unit with explicit [`CheckConfig`].
@@ -70,13 +64,13 @@ pub fn check_unit_with_config(
         source,
     };
     seed_const_bind_defs(&mut env, ast, top_decls, resolved, interner);
-    for &decl_id in top_decls {
-        register_struct_decl(&mut env, &inputs, decl_id);
-    }
+    top_decls
+        .iter()
+        .for_each(|&d| register_struct_decl(&mut env, &inputs, d));
     lower_all_structs(&mut env, &inputs, top_decls);
-    for &decl_id in top_decls {
-        collect_decl_signature(&mut env, &inputs, decl_id);
-    }
+    top_decls
+        .iter()
+        .for_each(|&d| collect_decl_signature(&mut env, &inputs, d));
     index_ufcs_candidates(&mut env);
     crate::remap::collect_unit_remap_annots(&mut env, ast, top_decls, resolved, interner);
     if config.enforce_uniform_blocks {
@@ -114,45 +108,39 @@ fn collect_decl_signature(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_
             params,
             ret_ty,
             ..
-        } => {
-            if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
-                let param_sigs = lower_params(env, inputs, params);
-                let spec = FnHeaderSpec {
-                    def_id,
-                    name: *name,
-                    ret_ty_ast: *ret_ty,
-                    is_method: false,
-                    span,
-                };
-                insert_fn_sig(env, inputs, spec, param_sigs);
-            }
         }
-        Decl::Method {
-            receiver,
+        | Decl::Method {
             name,
             params,
             ret_ty,
             ..
         } => {
             if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
-                let recv_ty = resolve_named_receiver_ty(env, inputs, *receiver);
-                let mut param_sigs = Vec::with_capacity(params.len() + 1);
-                param_sigs.push(ParamSig {
-                    name: *receiver,
-                    positional: true,
-                    ty: recv_ty,
-                    has_default: false,
-                    span,
-                });
-                param_sigs.extend(lower_params(env, inputs, params));
-                let spec = FnHeaderSpec {
-                    def_id,
-                    name: *name,
-                    ret_ty_ast: *ret_ty,
-                    is_method: true,
-                    span,
+                let recv = match decl {
+                    Decl::Method { receiver, .. } => Some(*receiver),
+                    _ => None,
                 };
+                let mut param_sigs = Vec::with_capacity(params.len() + usize::from(recv.is_some()));
+                if let Some(receiver) = recv {
+                    let recv_ty = resolve_named_receiver_ty(env, inputs, receiver);
+                    param_sigs.push(ParamSig {
+                        name: receiver,
+                        positional: true,
+                        ty: recv_ty,
+                        has_default: false,
+                        span,
+                    });
+                }
+                param_sigs.extend(lower_params(env, inputs, params));
+                let spec = (def_id, *name, *ret_ty, recv.is_some(), span);
                 insert_fn_sig(env, inputs, spec, param_sigs);
+                crate::where_refine::record_callable_refinements(
+                    env,
+                    def_id,
+                    params,
+                    usize::from(recv.is_some()),
+                    *ret_ty,
+                );
             }
         }
         Decl::Signature { ty, .. } | Decl::Bind { ty: Some(ty), .. } => {
@@ -165,21 +153,14 @@ fn collect_decl_signature(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_
     }
 }
 
-struct FnHeaderSpec {
-    def_id: DefId,
-    name: SymId,
-    ret_ty_ast: Option<zed_syntax::ast::TypeId>,
-    is_method: bool,
-    span: Span,
-}
-
 fn insert_fn_sig(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    spec: FnHeaderSpec,
+    spec: (DefId, SymId, Option<zed_syntax::ast::TypeId>, bool, Span),
     param_sigs: Vec<ParamSig>,
 ) {
-    let (ret, ret_span) = match spec.ret_ty_ast {
+    let (def_id, name, ret_ty_ast, is_method, span) = spec;
+    let (ret, ret_span) = match ret_ty_ast {
         Some(tid) => (
             lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid),
             inputs.ast.type_span(tid),
@@ -188,22 +169,22 @@ fn insert_fn_sig(
     };
     let param_tys: Vec<TypeId> = param_sigs.iter().map(|p| p.ty).collect();
     let fn_ty = env.arena.func(param_tys, ret);
-    env.set_def_type(spec.def_id, fn_ty);
+    env.set_def_type(def_id, fn_ty);
     env.fn_sigs.insert(
-        spec.def_id,
+        def_id,
         FnSig {
-            def_id: spec.def_id,
-            name: spec.name,
+            def_id,
+            name,
             params: param_sigs,
             ret_ty: ret,
-            is_method: spec.is_method,
+            is_method,
             is_prelude: false,
-            span: spec.span,
+            span,
             ret_span,
         },
     );
-    if !spec.is_method {
-        env.bind_scope_sym(spec.name, spec.def_id);
+    if !is_method {
+        env.bind_scope_sym(name, def_id);
     }
 }
 
@@ -290,6 +271,12 @@ fn bind_callable_params(
         if let Some(pdef) = env.binder_def(p.name, p.span) {
             env.set_def_type(pdef, pty);
             env.bind_scope_sym(p.name, pdef);
+            crate::where_refine::bind_param_refinement(
+                env,
+                sig.map(|s| s.def_id),
+                i + param_offset,
+                pdef,
+            );
         }
         if let Some(def_expr) = p.default {
             let dty = check_expr_iter(
@@ -337,18 +324,28 @@ fn check_callable_body(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl: Callab
         this_ty: decl.this_ty,
     };
     let mode = declared_ret.map_or(CheckMode::Synth, |(t, _)| CheckMode::Check(t));
+    let prev_fn = std::mem::replace(&mut env.active_fn_def, def_id);
     let body_ty = check_expr_iter(env, inputs, decl.body, mode, fn_ctx);
+    env.active_fn_def = prev_fn;
 
-    if let Some((exp_ret, ret_span)) = declared_ret {
+    let (body_span, exp_ret, ret_span) = (
+        inputs.ast.expr_span(decl.body).unwrap_or(decl.span),
+        declared_ret.map(|(t, _)| t),
+        declared_ret.map(|(_, s)| s),
+    );
+    if let (Some(exp_ret), Some(ret_span)) = (exp_ret, ret_span) {
         let exp = CheckExpectation {
             expected: exp_ret,
             expr_id: Some(decl.body),
-            span: inputs.ast.expr_span(decl.body).unwrap_or(decl.span),
+            span: body_span,
             annot_span: Some(ret_span),
             context: "return type mismatch",
             is_return: true,
         };
         let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, body_ty, exp);
+        crate::where_refine::check_fn_ret_refinement(
+            env, inputs, def_id, decl.body, body_ty, body_span, ret_span,
+        );
     } else if let Some(d_id) = def_id
         && let Some(fn_sig) = env.fn_sigs.get_mut(&d_id)
     {
@@ -430,12 +427,13 @@ fn check_top_bind(
         val_ty = exp;
     }
     bind_targets_to_type(env, inputs, targets, val_ty, Some(value), span);
-    if targets.len() == 1
-        && let Some(def_id) = inputs.resolved.decl_def(decl_id)
-    {
-        env.set_def_type(def_id, val_ty);
-        env.orders.bind_def_from_expr(def_id, value);
-    }
+    crate::where_refine::finish_bind_decl(
+        env,
+        inputs,
+        decl_id,
+        targets.len(),
+        (ty_ast, value, val_ty, span, ann.map(|(_, s)| s)),
+    );
 }
 
 fn check_contract_annot(
@@ -448,37 +446,35 @@ fn check_contract_annot(
     if !matches!(name, "checked" | "ensure" | "invariant") {
         return;
     }
-    for arg in &annot.args {
-        let Some(expr_id) = arg.value else {
-            continue;
-        };
+    for expr_id in annot.args.iter().filter_map(|a| a.value) {
         let pred_ty = check_expr_iter(env, inputs, expr_id, CheckMode::Synth, fn_ctx);
         let pure = without_atoms(&mut env.arena, pred_ty);
         if !is_subtype(&env.arena, pure, env.arena.bool_ty).unwrap_or(false) {
             let ctx_msg = format!("`@{name}` contract predicate must be `bool`");
-            let info = MismatchDiag {
-                code: E_CONTRACT_NOT_BOOL,
-                span: arg.span,
-                expected: env.arena.bool_ty,
-                found: pure,
-                context: &ctx_msg,
-                expected_span: None,
-                repairs: Vec::new(),
-            };
-            let d = type_mismatch_diag(&env.arena, inputs.interner, info);
+            let sp = inputs.ast.expr_span(expr_id).unwrap_or(annot.span);
+            let d = type_mismatch_diag(
+                &env.arena,
+                inputs.interner,
+                MismatchDiag {
+                    code: E_CONTRACT_NOT_BOOL,
+                    span: sp,
+                    expected: env.arena.bool_ty,
+                    found: pure,
+                    context: &ctx_msg,
+                    expected_span: None,
+                    repairs: Vec::new(),
+                },
+            );
             crate::diag_constraints::push_constrained_diag(env, inputs.interner, d);
         }
     }
     if matches!(name, "ensure" | "invariant") && annot.args.is_empty() {
-        crate::diag_constraints::push_constrained_diag(
-            env,
-            inputs.interner,
-            DiagDoc::error(
-                E_TYPE_MISMATCH,
-                annot.span,
-                format!("`@{name}` requires a boolean predicate argument"),
-            ),
+        let d = DiagDoc::error(
+            E_TYPE_MISMATCH,
+            annot.span,
+            format!("`@{name}` requires a boolean predicate argument"),
         );
+        crate::diag_constraints::push_constrained_diag(env, inputs.interner, d);
     }
 }
 

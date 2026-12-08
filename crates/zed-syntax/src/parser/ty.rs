@@ -8,10 +8,11 @@ use crate::parser::Parser;
 use crate::token::{Keyword, TokenKind};
 
 impl Parser<'_> {
-    /// Parses a complete type expression (including `TypeFacet*` and `TypeBounds` `for A in U`).
+    /// Parses a complete type expression (including `TypeFacet*`, `TypeWhere?`, and `TypeBounds?`).
     pub(crate) fn parse_type(&mut self) -> TypeId {
         let ty = self.parse_arrow_type();
         self.parse_type_facets(ty);
+        self.parse_trailing_type_where(ty);
         if self.at_kw(Keyword::For) {
             self.parse_type_bounds(ty);
         }
@@ -353,6 +354,9 @@ impl Parser<'_> {
             let id = self.arena.alloc_type(Type::Tuple(Vec::new()), span);
             self.arena.mark_any_tuple_type(id);
             return id;
+        }
+        if matches!(self.peek(), TokenKind::Ident(_)) && self.peek_at(1) == TokenKind::Colon {
+            return self.parse_paren_where_type(start);
         }
         let err_before = self.errors.len();
         let first = self.parse_type();

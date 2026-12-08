@@ -75,7 +75,8 @@ pub(crate) fn try_check_coll_method(
             }
             TypeNode::Bytes => check_bytes_method(env, interner, call_id, mname, rest, span)?,
             TypeNode::Utf8String => {
-                check_str_method(env, ast, interner, call_id, mname, rest, span)?
+                check_str_method(env, ast, interner, call_id, mname, rest, span)
+                    .or_else(|| check_utf8_string_method(env, interner, mname, rest, span))?
             }
             TypeNode::Range { elem, .. } => {
                 check_range_method(env, interner, call_id, mname, pure_r, elem, rest, span)?
@@ -100,6 +101,45 @@ pub(crate) fn try_check_coll_method(
         Some(core)
     } else {
         Some(env.arena.union([core, bubbled]))
+    }
+}
+
+fn check_utf8_string_method(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    name: &str,
+    args: &[ResolvedCallArg],
+    span: Span,
+) -> Option<(Vec<TypeId>, TypeId)> {
+    match name {
+        "contains" | "startsWith" | "endsWith" => {
+            if !expect_arity(env, name, 1, args.len(), span) {
+                return Some((Vec::new(), env.arena.bool_ty));
+            }
+            let (atoms, pure_arg) = split_arg(env, args[0].ty);
+            if !is_subtype(&env.arena, pure_arg, env.arena.str_ty).unwrap_or(false) {
+                let d = type_mismatch_diag(
+                    &env.arena,
+                    interner,
+                    MismatchDiag {
+                        code: E_TYPE_MISMATCH,
+                        span: args[0].span,
+                        expected: env.arena.str_ty,
+                        found: pure_arg,
+                        context: "string method argument type mismatch",
+                        expected_span: None,
+                        repairs: Vec::new(),
+                    },
+                );
+                push_constrained_diag(env, interner, d);
+            }
+            Some((atoms, env.arena.bool_ty))
+        }
+        "isEmpty" => {
+            let _ = expect_arity(env, name, 0, args.len(), span);
+            Some((Vec::new(), env.arena.bool_ty))
+        }
+        _ => None,
     }
 }
 

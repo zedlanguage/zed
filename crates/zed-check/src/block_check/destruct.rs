@@ -62,6 +62,7 @@ pub(crate) fn finish_bind_stmt(
     vals: &mut Vec<TypeId>,
 ) {
     let mut val_ty = vals.pop().unwrap_or(env.arena.never);
+    let bind_ex = env.bind_refined.remove(&stmt_span);
     if let Some((exp, ann_span)) = ann_ty {
         let vspan = inputs.ast.expr_span(val_expr).unwrap_or(stmt_span);
         let ctx = CheckExpectation {
@@ -73,6 +74,17 @@ pub(crate) fn finish_bind_stmt(
             is_return: false,
         };
         let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, val_ty, ctx);
+        if let Some(ref ex) = bind_ex {
+            crate::where_refine::check_extra_refinement(
+                env,
+                inputs,
+                ex,
+                val_expr,
+                val_ty,
+                vspan,
+                Some(ann_span),
+            );
+        }
         val_ty = exp;
     }
     if let Some(fields) = env.blocks.record_destructs.remove(&stmt_span) {
@@ -82,6 +94,13 @@ pub(crate) fn finish_bind_stmt(
     }
     let ve = Some(val_expr);
     crate::infer_ctrl::wild::bind_targets_inner(env, inputs, targets, val_ty, ve, stmt_span, true);
+    if let [BindTarget::Name(sym)] = targets
+        && let Some(def_id) = env.binder_def(*sym, stmt_span)
+        && let Some(ex) = bind_ex
+            .or_else(|| crate::where_refine::resolve_expr_extra_refinement(env, inputs, val_expr))
+    {
+        env.def_refined.insert(def_id, ex);
+    }
 }
 
 fn bind_record_targets(

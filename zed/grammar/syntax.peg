@@ -367,6 +367,7 @@ TypeSuffix    = '[' nest(RangeLit) ']'                                          
               | '[' nest(Refinement % ',' ','?) ']'                                L10
               | 'matching' GrammarBlock                                            L20
 Refinement    = Name ('<=' | '<' | '>=' | '>' | '==') Additive                     L10
+              | ('<=' | '<' | '>=' | '>' | '==') Additive                          L10
               | Name RangeLit                                                      L10
               | RangeLit                                                           L10
               | Name                                                               L10

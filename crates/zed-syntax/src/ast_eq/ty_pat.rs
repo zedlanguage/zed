@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::ast::{Pat, PatField, PatId, Type, TypeId};
+use crate::ast::{BracketRefineItem, MeasureConstraint, Pat, PatField, PatId, Type, TypeId};
 
 use super::{AstMismatch, EqCtx, EqTask, mismatch};
 
@@ -51,7 +51,118 @@ impl EqCtx<'_> {
             self.a.type_matching_grammar(t1),
             self.b.type_matching_grammar(t2),
         );
-        dims_ok && facets_ok && bounds_ok && grammar_ok
+        dims_ok && facets_ok && bounds_ok && grammar_ok && self.check_ty_refinements(t1, t2)
+    }
+
+    fn check_ty_refinements(&mut self, t1: TypeId, t2: TypeId) -> bool {
+        let brackets_ok = match (
+            self.a.type_bracket_refines(t1),
+            self.b.type_bracket_refines(t2),
+        ) {
+            (Some(g1), Some(g2)) => {
+                g1.len() == g2.len()
+                    && g1.iter().zip(g2).all(|(x, y)| {
+                        x.len() == y.len()
+                            && x.iter().zip(y).all(|(&a, &b)| self.bracket_item_eq(a, b))
+                    })
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        let where_ok = match (self.a.type_where_refines(t1), self.b.type_where_refines(t2)) {
+            (Some(w1), Some(w2)) => {
+                w1.len() == w2.len()
+                    && w1.iter().zip(w2).all(|(x, y)| {
+                        self.work.push(EqTask::Expr(x.pred, y.pred));
+                        self.opt_sym_eq(x.binder, y.binder)
+                    })
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        brackets_ok && where_ok
+    }
+
+    fn bracket_item_eq(&mut self, a: BracketRefineItem, b: BracketRefineItem) -> bool {
+        match (a, b) {
+            (
+                BracketRefineItem::Cmp {
+                    binder: b1,
+                    op: o1,
+                    rhs: r1,
+                    ..
+                },
+                BracketRefineItem::Cmp {
+                    binder: b2,
+                    op: o2,
+                    rhs: r2,
+                    ..
+                },
+            ) => {
+                self.work.push(EqTask::Expr(r1, r2));
+                o1 == o2 && self.opt_sym_eq(b1, b2)
+            }
+            (
+                BracketRefineItem::FloatClass { class: c1, .. },
+                BracketRefineItem::FloatClass { class: c2, .. },
+            ) => c1 == c2,
+            (
+                BracketRefineItem::Measure {
+                    measure: m1,
+                    constraint: c1,
+                    ..
+                },
+                BracketRefineItem::Measure {
+                    measure: m2,
+                    constraint: c2,
+                    ..
+                },
+            ) => m1 == m2 && self.measure_constraint_eq(c1, c2),
+            (
+                BracketRefineItem::Range {
+                    low: l1,
+                    kind: k1,
+                    high: h1,
+                    ..
+                },
+                BracketRefineItem::Range {
+                    low: l2,
+                    kind: k2,
+                    high: h2,
+                    ..
+                },
+            ) => k1 == k2 && self.push_opt_expr(l1, l2) && self.push_opt_expr(h1, h2),
+            (
+                BracketRefineItem::UnknownWord { name: n1, .. },
+                BracketRefineItem::UnknownWord { name: n2, .. },
+            ) => self.sym_eq(n1, n2),
+            _ => false,
+        }
+    }
+
+    fn measure_constraint_eq(&mut self, a: MeasureConstraint, b: MeasureConstraint) -> bool {
+        match (a, b) {
+            (
+                MeasureConstraint::Range {
+                    low: l1,
+                    kind: k1,
+                    high: h1,
+                },
+                MeasureConstraint::Range {
+                    low: l2,
+                    kind: k2,
+                    high: h2,
+                },
+            ) => k1 == k2 && self.push_opt_expr(l1, l2) && self.push_opt_expr(h1, h2),
+            (
+                MeasureConstraint::Cmp { op: o1, rhs: r1 },
+                MeasureConstraint::Cmp { op: o2, rhs: r2 },
+            ) => {
+                self.work.push(EqTask::Expr(r1, r2));
+                o1 == o2
+            }
+            _ => false,
+        }
     }
 
     fn push_ty_slice(&mut self, xs: &[TypeId], ys: &[TypeId]) -> bool {

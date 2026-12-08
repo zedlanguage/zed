@@ -9,17 +9,30 @@ use crate::ast::{
 
 use super::canon_ty_pat::{interval_union_base, is_interval_union, is_point_range};
 use super::{
-    Fmt, PREC_ADD, TPREC_AND, TPREC_ARROW, TPREC_ATOM, TPREC_BOUNDS, TPREC_NOT, TPREC_POSTFIX,
-    TPREC_UNION,
+    Fmt, PREC_ADD, PREC_OR, TPREC_AND, TPREC_ARROW, TPREC_ATOM, TPREC_BOUNDS, TPREC_NOT,
+    TPREC_POSTFIX, TPREC_UNION,
 };
 
 impl Fmt<'_> {
     fn ty_prec(&self, id: TypeId) -> u8 {
+        if let Some(wrs) = self.arena.type_where_refines(id) {
+            if self.arena.type_bounds(id).is_some() {
+                return TPREC_BOUNDS;
+            }
+            return if wrs.last().is_some_and(|w| w.binder.is_some()) {
+                TPREC_ATOM
+            } else {
+                TPREC_BOUNDS
+            };
+        }
         if self.arena.type_bounds(id).is_some() || self.arena.type_facets(id).is_some() {
             return TPREC_BOUNDS;
         }
         let ty = self.arena.ty(id);
-        if self.arena.type_matching_grammar(id).is_some() || is_interval_union(self.arena, ty) {
+        if self.arena.type_bracket_refines(id).is_some()
+            || self.arena.type_matching_grammar(id).is_some()
+            || is_interval_union(self.arena, ty)
+        {
             return TPREC_POSTFIX;
         }
         match ty {
@@ -40,6 +53,7 @@ impl Fmt<'_> {
         if parens {
             self.push_char('(');
         }
+        self.expand_ty_where_prefixes(id);
         match ty {
             Type::Name(path) => self.push_path(path),
             Type::Apply { path, args } => {
@@ -107,7 +121,22 @@ impl Fmt<'_> {
         }
     }
 
+    fn expand_ty_where_prefixes(&mut self, id: TypeId) {
+        if let Some(wrs) = self.arena.type_where_refines(id) {
+            for wr in wrs.iter().rev() {
+                if let Some(binder) = wr.binder {
+                    self.push_char('(');
+                    self.push_sym(binder);
+                    self.push_str(": ");
+                }
+            }
+        }
+    }
+
     fn expand_ty_suffixes(&mut self, id: TypeId) {
+        if let Some(groups) = self.arena.type_bracket_refines(id) {
+            self.expand_ty_bracket_refines(groups);
+        }
         if let Some(grammar_body) = self.arena.type_matching_grammar(id) {
             self.push_str(" matching grammar { ");
             self.push_sym(grammar_body);
@@ -115,6 +144,15 @@ impl Fmt<'_> {
         }
         if let Some(facets) = self.arena.type_facets(id) {
             self.expand_ty_facets(facets);
+        }
+        if let Some(wrs) = self.arena.type_where_refines(id) {
+            for wr in wrs {
+                self.push_str(" where ");
+                self.push_expr(wr.pred, PREC_OR, 0, false);
+                if wr.binder.is_some() {
+                    self.push_char(')');
+                }
+            }
         }
         if let Some(bounds) = self.arena.type_bounds(id) {
             self.expand_ty_bounds(bounds);
@@ -205,7 +243,12 @@ impl Fmt<'_> {
         self.push_char(']');
     }
 
-    fn push_range_item(&mut self, low: Option<ExprId>, kind: RangeKind, high: Option<ExprId>) {
+    pub(super) fn push_range_item(
+        &mut self,
+        low: Option<ExprId>,
+        kind: RangeKind,
+        high: Option<ExprId>,
+    ) {
         if let (true, Some(point)) = (is_point_range(low, kind, high), low) {
             self.push_expr(point, PREC_ADD, 0, false);
             return;
@@ -281,6 +324,7 @@ impl Fmt<'_> {
         if let [p] = params
             && !p.positional
             && p.name.is_none()
+            && self.arena.type_where_refines(p.ty).is_none()
             && !matches!(self.arena.ty(p.ty), Some(Type::Tuple(_)))
         {
             self.push_ty(p.ty, TPREC_NOT);

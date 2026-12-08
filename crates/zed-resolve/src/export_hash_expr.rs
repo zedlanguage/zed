@@ -394,6 +394,8 @@ fn hash_step_expr_member_ops(
     }
 }
 
+pub(crate) use self::data::{hash_type_refines, push_ref_type_refines};
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;

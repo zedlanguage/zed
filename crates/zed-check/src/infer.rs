@@ -69,7 +69,8 @@ pub fn check_expr_iter(
 ) -> TypeId {
     let mut work: Vec<Step> = vec![Step::EnterExpr { id: root, mode }];
     let mut vals: Vec<TypeId> = Vec::new();
-    let mut callables: Vec<CallableFrame> = vec![CallableFrame::new(fn_ctx)];
+    let mut callables: Vec<CallableFrame> =
+        vec![CallableFrame::with_def(fn_ctx, env.active_fn_def)];
     let mut aliases: FastHashMap<DefId, OverloadSetId> = FastHashMap::default();
     let gen_frame_base = env.gen_plans.frames.len();
     while let Some(step) = work.pop() {

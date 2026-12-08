@@ -5,7 +5,8 @@
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, BoundaryItem, DeclId, ExprId, IndexKey, InitTarget, StmtId, TypeId, TypeParamDecl,
+    BindTarget, BoundaryItem, BracketRefineItem, DeclId, ExprId, IndexKey, InitTarget,
+    MeasureConstraint, StmtId, TypeId, TypeParamDecl,
 };
 use zed_syntax::{DotBindMeta, SyntaxMode};
 
@@ -181,6 +182,93 @@ impl WalkCtx<'_> {
         });
         if let Some(def_id) = owner_def {
             work.push(Work::EnterDeclBody(def_id));
+        }
+    }
+
+    /// Schedules resolution of an arrow parameter type, binding `pname` when
+    /// an unnamed `TypeWhere` (`where pred`) clause references it.
+    pub(crate) fn push_arrow_param_type(
+        &self,
+        pname: Option<SymId>,
+        ty: TypeId,
+        span: Span,
+        work: &mut Vec<Work>,
+    ) {
+        if let Some(name) = pname
+            && self
+                .arena
+                .type_where_refines(ty)
+                .is_some_and(|ws| ws.iter().any(|w| w.binder.is_none()))
+        {
+            work.push(Work::ExitScope);
+            work.push(Work::Type(ty));
+            work.push(Work::BindLocal {
+                target: BindTarget::Name(name),
+                span,
+                must_read: false,
+            });
+            work.push(Work::EnterScope {
+                kind: ScopeKind::Block,
+                span,
+            });
+        } else {
+            work.push(Work::Type(ty));
+        }
+    }
+
+    /// Schedules resolution of bracket refinement bound expressions and `where`
+    /// predicate scopes attached to type node `id`.
+    pub(crate) fn push_type_refine_work(&mut self, id: TypeId, work: &mut Vec<Work>) {
+        let arena = self.arena;
+        if let Some(wrs) = arena.type_where_refines(id) {
+            for wr in wrs.iter().rev() {
+                if let Some(binder) = wr.binder {
+                    work.push(Work::ExitScope);
+                    work.push(Work::Expr(wr.pred));
+                    work.push(Work::BindLocal {
+                        target: BindTarget::Name(binder),
+                        span: wr.span,
+                        must_read: false,
+                    });
+                    work.push(Work::EnterScope {
+                        kind: ScopeKind::Block,
+                        span: wr.span,
+                    });
+                } else {
+                    work.push(Work::Expr(wr.pred));
+                }
+            }
+        }
+        if let Some(groups) = arena.type_bracket_refines(id) {
+            for group in groups.iter().rev() {
+                for item in group.iter().rev() {
+                    match *item {
+                        BracketRefineItem::Cmp { rhs, .. } => work.push(Work::Expr(rhs)),
+                        BracketRefineItem::Measure {
+                            constraint: MeasureConstraint::Cmp { rhs, .. },
+                            ..
+                        } => work.push(Work::Expr(rhs)),
+                        BracketRefineItem::Measure {
+                            constraint: MeasureConstraint::Range { low, high, .. },
+                            ..
+                        }
+                        | BracketRefineItem::Range { low, high, .. } => {
+                            if let Some(h) = high {
+                                work.push(Work::Expr(h));
+                            }
+                            if let Some(l) = low {
+                                work.push(Work::Expr(l));
+                            }
+                        }
+                        BracketRefineItem::FloatClass { .. } => {}
+                        BracketRefineItem::UnknownWord { name, .. } => {
+                            if let Ok(Some(res)) = self.env.lookup_value_checked(name) {
+                                self.mark_resolution_read(res);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

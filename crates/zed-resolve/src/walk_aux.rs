@@ -18,6 +18,7 @@ impl WalkCtx<'_> {
             return;
         };
         let span = self.arena.type_span(id).unwrap_or_else(Span::synthetic);
+        self.push_type_refine_work(id, work);
         match ty {
             Type::Name(path) => {
                 let res = self.resolve_type_path(path, span);
@@ -67,7 +68,7 @@ impl WalkCtx<'_> {
                     work.push(Work::Type(upper));
                 }
                 for p in params.iter().rev() {
-                    work.push(Work::Type(p.ty));
+                    self.push_arrow_param_type(p.name, p.ty, span, work);
                 }
             }
             Type::Atom(_)

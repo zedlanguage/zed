@@ -14,7 +14,10 @@ use zed_types::{FloatDomain, FloatKind, TypeArena, TypeId};
 
 mod range;
 
-pub(crate) use self::range::{RangeSpec, lower_range_refinement, seed_const_bind_defs};
+pub use self::range::seed_const_bind_defs;
+pub(crate) use self::range::{
+    ConstRangeVal, RangeSpec, eval_const_bound, lower_range_refinement, singleton_const_from_env,
+};
 
 /// Validates and lowers a bounded morphism arrow `L .. U -> R` into
 /// `TypeNode::Morphism { guarantee: L, permission: U, val: R, finite: false }`.

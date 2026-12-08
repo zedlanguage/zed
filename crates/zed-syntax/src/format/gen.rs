@@ -3,9 +3,9 @@
 
 use zed_intern::SymId;
 
-use crate::ast::{BoundaryItem, CallArg, ExprId, IndexKey};
+use crate::ast::{BoundaryItem, BracketRefineItem, CallArg, ExprId, IndexKey, MeasureConstraint};
 
-use super::{Fmt, PREC_LAMBDA, PREC_POSTFIX, PREC_REDUCE};
+use super::{Fmt, PREC_ADD, PREC_LAMBDA, PREC_POSTFIX, PREC_REDUCE};
 
 impl Fmt<'_> {
     pub(super) fn expand_loop(&mut self, step_var: Option<SymId>, body: ExprId, ind: usize) {
@@ -90,6 +90,58 @@ impl Fmt<'_> {
                 }
             }
             self.push_char(']');
+        }
+    }
+
+    pub(super) fn expand_ty_bracket_refines(&mut self, groups: &[Vec<BracketRefineItem>]) {
+        for group in groups {
+            self.push_char('[');
+            for (i, item) in group.iter().enumerate() {
+                if i > 0 {
+                    self.push_str(", ");
+                }
+                self.push_bracket_refine_item(*item);
+            }
+            self.push_char(']');
+        }
+    }
+
+    fn push_bracket_refine_item(&mut self, item: BracketRefineItem) {
+        match item {
+            BracketRefineItem::Cmp {
+                binder, op, rhs, ..
+            } => {
+                if let Some(b) = binder {
+                    self.push_sym(b);
+                    self.push_char(' ');
+                }
+                self.push_str(op.as_str());
+                self.push_char(' ');
+                self.push_expr(rhs, PREC_ADD, 0, false);
+            }
+            BracketRefineItem::FloatClass { class, .. } => self.push_str(class.as_str()),
+            BracketRefineItem::Measure {
+                measure,
+                constraint,
+                ..
+            } => {
+                self.push_str(measure.as_str());
+                self.push_char(' ');
+                match constraint {
+                    MeasureConstraint::Range { low, kind, high } => {
+                        self.push_range_item(low, kind, high);
+                    }
+                    MeasureConstraint::Cmp { op, rhs } => {
+                        self.push_str(op.as_str());
+                        self.push_char(' ');
+                        self.push_expr(rhs, PREC_ADD, 0, false);
+                    }
+                }
+            }
+            BracketRefineItem::Range {
+                low, kind, high, ..
+            } => self.push_range_item(low, kind, high),
+            BracketRefineItem::UnknownWord { name, .. } => self.push_sym(name),
         }
     }
 }

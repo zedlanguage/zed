@@ -32,7 +32,8 @@ pub use gen_ast::{
 };
 pub use gen_dot::{DotLoopSyntaxSummary, analyze_loop_syntax_ext};
 pub use ty_pat::{
-    ArrowParam, Pat, PatField, ShapeDim, Type, TypeArg, TypeBound, TypeFacet, TypeField,
+    ArrowParam, BracketRefineItem, FloatClass, MeasureConstraint, Pat, PatField, RefineCmpOp,
+    RefineMeasure, ShapeDim, Type, TypeArg, TypeBound, TypeFacet, TypeField, TypeWhereRefine,
 };
 
 /// Compact `Copy` handle for an [`Expr`] node in [`AstArena`].
@@ -83,6 +84,7 @@ pub struct AstArena {
     expr_param_pats: Vec<((ExprId, u32), PatId)>,
     decl_param_pats: Vec<((DeclId, u32), PatId)>,
     dot_assign: dot_assign::DotAssignTables,
+    type_refines: ty_pat::TypeRefineTables,
 }
 
 impl AstArena {
@@ -115,6 +117,7 @@ impl AstArena {
             expr_param_pats: Vec::new(),
             decl_param_pats: Vec::new(),
             dot_assign: dot_assign::DotAssignTables::new(),
+            type_refines: ty_pat::TypeRefineTables::new(),
         }
     }
 
