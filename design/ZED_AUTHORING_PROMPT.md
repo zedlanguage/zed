@@ -5,7 +5,7 @@
 ## Core Mental Model ([`01-01`](./01-philosophy-and-overview/01-design-philosophy.md))
 
 1. **Acyclic value-dependency DAG:** No mutable places; bindings write once and order follows data dependency (auto-parallelization, Perceus in-place reuse, deterministic parallel reductions).
-2. **Pure by default:** Zero ambient I/O. Only `main(m)` / `main(m: MainArgs)` receives capability ports (`m.stdin`, `m.stdout`, `m.files`), passed explicitly and governed by `zed.manifest` grants.
+2. **Pure by default:** Zero ambient I/O. Only `main(m)` / `main(m: MainArgs)` receives capability ports (`m.args`, `m.stdin`, `m.stdout`, `m.stderr`, `m.env`; plus `main::files`), passed explicitly and governed by `zed.manifest` grants.
 3. **Failure as data:** Fallible ops return `#atom` unions (`int | #divByZero`, `T | #outOfBounds`). Handle with `else #atom -> default` or exhaustive `match`; never invent `-1` sentinels.
 4. **Tight set-theoretic & bounded domains:** Constrain integer params/fields (`int[0..=15]`, `int[0..=255]`, `int[0..<n]`, `int[0..]`, `int[0..=0xD7FF, 0xE000..=0x10FFFF]`). Never accept unbounded `int` with silent `_ ->` catch-alls or hand-written character ladders.
 5. **Default-local blocks:** Inside `{ ... }`, bare `x = expr;` is private; leading `.x = expr;` exposes a field on a bindable Form 2 record block. `local` is retired inside blocks (only unit top-level / `struct` fields).
@@ -399,7 +399,6 @@ main(m) {
 ```
 
 ```zed
-// (pending: R9-05/aot-cli-stdio)
 // Canonical standalone CLI entry point receiving argv + raw UTF-8 stdout capability port.
 main(m: MainArgs) {
   raw_n = m.args[1] else #outOfBounds -> "10";

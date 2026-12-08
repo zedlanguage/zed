@@ -140,10 +140,23 @@ ownership rule as foreign `with release(f)` handles):
 Every port I/O failure carries `#ioError(op: Utf8String, path: Utf8String, why: IoReason, text: Utf8String)` with closed prelude union:
 
 ```zed
-type IoReason =
-  | #notFound | #notAFile | #notADirectory | #denied | #exists | #busy
-  | #noSpace | #limit | #tooLarge | #badName | #notExecutable | #refused
-  | #unreachable | #lost | #deviceError | #unsupported | #other(code: int);
+type IoReason = #notFound
+  | #notAFile
+  | #notADirectory
+  | #denied
+  | #exists
+  | #busy
+  | #noSpace
+  | #limit
+  | #tooLarge
+  | #badName
+  | #notExecutable
+  | #refused
+  | #unreachable
+  | #lost
+  | #deviceError
+  | #unsupported
+  | #other(code: int);
 ```
 
 - **Retryable by `retry`:** `#busy`, `#limit`, `#refused`, `#unreachable`,
@@ -194,24 +207,27 @@ type IoReason =
 
 ## 6.4 `main` Entry Point, Resource Limits, and Signals
 
-**Normative.** Every executable program starts at `main(m: MainArgs) -> int`:
+**Normative.** Every executable program starts at `main(m: MainArgs) -> int` (where `MainArgs` is a shadowable prelude structural record seeded in `crates/zed-check/src/prelude_seed.rs::make_main_args_type`):
 
 ```zed
 struct MainArgs {
-  args: CommandLine,
-  stdin: Lines,
-  stdout: Lines,
-  stderr: Lines,
-  env: Utf8String ->? Utf8String,
+  args: [Utf8String],
+  stdin: [Utf8String],
+  stdout: [Utf8String],
+  stderr: [Utf8String],
+  env: Map(Utf8String, Utf8String),
 }
 ```
 
-- `main` may omit its parameter (`main()`) or `-> int` (exporting nothing
-  defaults to exit `0`). Any returned status must be statically proved in
-  `0..=255`.
-- Exit codes reserved by the runtime: `1` (unhandled bubbled failure or
-  `stdout`/`stderr` close failure), `2` (CLI usage / non-UTF-8 argument), `3`
-  (stack overflow, OOM, or exceeded `main` limit).
+- **CLI arguments & raw UTF-8 stdio (`crates/zed-codegen/src/{obj_emit_main,rt_cli}.rs`, `crates/zed-check/src/elab/block_elab/stdio_push.rs`, `crates/zed-driver/src/oracle_cli.rs`):**
+  - **Live in standalone AOT, JIT, and `zed-kernel`:** `m.args: [Utf8String]` receives POSIX `argc`/`argv` with program name `argv[0]` at `m.args[0]` and user arguments at `m.args[1..]` (every argument is validated as UTF-8 before invoking `main`; null pointers or invalid UTF-8 release partial allocations cleanly and exit with status `2`). `m.stdout <- out;` and `m.stderr <- err;` lower through linear `ZirType::State(port)` `PortOp::Push` calls and write **raw UTF-8 bytes** directly to `stdout`/`stderr` without `str:` wrapper formatting (flushing both streams before process exit).
+  - **Seeded / reserved fields:** `m.stdin` (`[Utf8String]`), `m.env` (`Map(Utf8String, Utf8String)`), and the record slots for `m.stdout`/`m.stderr` are seeded with empty defaults in `build_main_args_record` (stdio writes flow through `m.stdout <-` / `m.stderr <-` push ports).
+- **Signature & exit-code mapping (`finish_aot_result`):** `main` may omit its parameter (`main()`) or `-> int`. Returned values map deterministically across `zed-kernel`, JIT, and standalone AOT ELF:
+  - `Unit` (returning nothing) -> exit `0`;
+  - `int` (`n`) -> exit `n` (portable process statuses lie in `0..=255`);
+  - Unhandled failure atom (`#atom`) -> exit `1` (also reserved for `stdout`/`stderr` close failure);
+  - Invalid UTF-8 `argv`, null `argv` slot, CLI usage failure, or runtime allocation/leak error -> exit `2`;
+  - Stack overflow, OOM, or exceeded `main` resource limit -> reserved exit `3`.
 - **`main` is never callable or a value:** Calls `main(...)` and value uses
   `g = main;` are rejected everywhere. Only `main::args` (`port(MainArgs)`) and
   `main::files` (`port(Files)`) are valid reads of `main` from nested functions.

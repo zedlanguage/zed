@@ -8,12 +8,12 @@
 
 ## 1. Programs and Capability Ports
 
-Every executable Zed program enters at `main`, which receives one `MainArgs` record containing the command-line arguments, environment, standard streams, and file capability. Returning nothing from `main` exits with status `0`; writing output pushes values into `m.stdout` using `<-`.
+Every executable Zed program enters at `main`, which receives one `MainArgs` record containing the command-line arguments (`m.args: [Utf8String]`), environment, and standard streams (`m.stdin`, `m.stdout`, `m.stderr`). Returning nothing from `main` exits with status `0`; writing output pushes raw UTF-8 strings into `m.stdout` (or `m.stderr`) using `<-`.
 
 ```zed
 // Hello, world (exit status 0)
 main(m: MainArgs) {
-  m.stdout <- ["Hello, world!"];
+  m.stdout <- "Hello, world!\n";
 }
 ```
 

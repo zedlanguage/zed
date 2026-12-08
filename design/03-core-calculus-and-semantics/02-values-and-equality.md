@@ -492,11 +492,27 @@ process exit statuses (`#signal(Signal)`) and `main` signal handlers
 (`with handles(#sigint)`) — by the closed prelude union `Signal`:
 
 ```zed
-type Signal =
-  | #sigint  | #sigterm | #sighup  | #sigkill | #sigquit | #sigpipe
-  | #sigabrt | #sigsegv | #sigfpe  | #sigill  | #sigbus  | #sigalrm
-  | #sigusr1 | #sigusr2 | #sigchld | #sigstop | #sigtstp | #sigcont
-  | #sigxcpu | #sigxfsz | #other(number: int);
+type Signal = #sigint
+  | #sigterm
+  | #sighup
+  | #sigkill
+  | #sigquit
+  | #sigpipe
+  | #sigabrt
+  | #sigsegv
+  | #sigfpe
+  | #sigill
+  | #sigbus
+  | #sigalrm
+  | #sigusr1
+  | #sigusr2
+  | #sigchld
+  | #sigstop
+  | #sigtstp
+  | #sigcont
+  | #sigxcpu
+  | #sigxfsz
+  | #other(number: int);
 ```
 
 Because `Signal` is a named atom family, programs inspect it with exhaustive
