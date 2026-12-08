@@ -1,0 +1,208 @@
+//! Layer-0 disjoint-set union-find and lexicographic binary min-heap (`domains.core_uf_heap`), matching
+//! `crates/zed-ds/src/union_find.rs` and Rust's `BinaryHeap<Reverse<(Int, u32)>>` for standalone
+//! `SyntaxMode::DotAssign` compilation prior to `selfhost.ds` wiring.
+
+import domains.core_ds.{get_int, iota_int, repeat_int, set_int};
+
+// --- Disjoint-Set Union-Find with Path Halving & Union by Rank ---
+
+/// Disjoint-set forest supporting nearly $O(\alpha(n))$ amortized `find` and `union`.
+///
+/// ## Fields
+/// - [parent]: Parent pointer array (`parent[r] == r` at roots).
+/// - [rank]: Upper bound on subtree height for union-by-rank.
+struct UnionFind { parent: [int], rank: [int] }
+
+/// Result of a path-compressing [uf_find] query.
+///
+/// ## Fields
+/// - [uf]: Updated union-find with compressed paths.
+/// - [root]: Canonical representative root of the queried element.
+struct UfFindOut { uf: UnionFind, root: int }
+
+/// Result of a [uf_union] merge operation.
+///
+/// ## Fields
+/// - [uf]: Updated union-find after merging.
+/// - [root]: Canonical representative of the merged set.
+struct UfUnionOut { uf: UnionFind, root: int }
+
+/// Allocates a [UnionFind] forest with [n] singleton elements $0 \dots n - 1$.
+///
+/// ## Params
+/// - [n]: Number of elements.
+///
+/// ## Returns
+/// Fresh [UnionFind].
+uf_new(n: int) -> UnionFind = UnionFind(parent: iota_int(n), rank: repeat_int(n, 0));
+
+/// Finds the representative root of [x] with iterative path halving.
+///
+/// ## Params
+/// - [uf]: Union-find forest.
+/// - [x]: Element id.
+///
+/// ## Returns
+/// [UfFindOut] carrying the compressed forest and canonical root.
+uf_find(uf: UnionFind, x: int) -> UfFindOut {
+  // Walk up to the root while pointing each visited node to its grandparent.
+  res = loop {
+    initial .cur = x;
+    initial .par = uf.parent;
+    while get_int(par, cur, cur) != cur;
+    p = get_int(par, cur, cur);
+    gp = get_int(par, p, p);
+    par' = set_int(par, cur, gp);
+    cur' = p;
+  };
+  UfFindOut(uf: UnionFind(parent: res.par, rank: uf.rank), root: res.cur)
+}
+
+/// Merges the sets containing [a] and [b] by rank, returning the surviving root.
+///
+/// ## Params
+/// - [uf]: Union-find forest.
+/// - [a]: First element id.
+/// - [b]: Second element id.
+///
+/// ## Returns
+/// [UfUnionOut] with updated forest and merged root representative.
+uf_union(uf: UnionFind, a: int, b: int) -> UfUnionOut {
+  fa = uf_find(uf, a);
+  fb = uf_find(fa.uf, b);
+  ra = fa.root;
+  rb = fb.root;
+  if ra == rb { UfUnionOut(uf: fb.uf, root: ra) } else {
+    rk_a = get_int(fb.uf.rank, ra, 0);
+    rk_b = get_int(fb.uf.rank, rb, 0);
+    if rk_a < rk_b then UfUnionOut(
+      uf: UnionFind(parent: set_int(fb.uf.parent, ra, rb), rank: fb.uf.rank),
+      root: rb,
+    ) else if rk_a > rk_b then UfUnionOut(
+      uf: UnionFind(parent: set_int(fb.uf.parent, rb, ra), rank: fb.uf.rank),
+      root: ra,
+    ) else UfUnionOut(
+      uf: UnionFind(parent: set_int(fb.uf.parent, rb, ra), rank: set_int(fb.uf.rank, ra, rk_a + 1)),
+      root: ra,
+    )
+  }
+}
+
+// --- Lexicographic Binary Min-Heap of `(key, val)` Pairs (`O(log n)`) ---
+
+/// Binary min-heap ordered lexicographically by `(key, val)`.
+///
+/// ## Fields
+/// - [keys]: Primary integer priority keys (supports arbitrary-precision distances).
+/// - [vals]: Secondary integer payload values (e.g., vertex ids).
+struct IntMinHeap { keys: [int], vals: [int] }
+
+/// Outcome of popping the minimum entry from an [IntMinHeap].
+///
+/// ## Variants
+/// - [#heapEmpty]: Heap contained zero entries.
+/// - [#heapItem]: Minimum `(key, val)` paired with the updated heap.
+type HeapPopOut = #heapEmpty | #heapItem(key: int, val: int, heap: IntMinHeap);
+
+/// Creates an empty [IntMinHeap].
+///
+/// ## Returns
+/// Empty binary min-heap.
+heap_empty() -> IntMinHeap = IntMinHeap(keys: [], vals: []);
+
+/// Lexicographic less-than check for two `(key, val)` heap entries.
+///
+/// ## Params
+/// - [k1]: First key.
+/// - [v1]: First value.
+/// - [k2]: Second key.
+/// - [v2]: Second value.
+///
+/// ## Returns
+/// `true` iff `(k1, v1) < (k2, v2)`.
+local heap_lt(k1: int, v1: int, k2: int, v2: int) -> bool = k1 < k2 || k1 == k2 && v1 < v2;
+
+/// Inserts `(key, val)` into [h] in $O(\log n)$ time via sift-up.
+///
+/// ## Params
+/// - [h]: Existing min-heap.
+/// - [key]: Primary priority key.
+/// - [val]: Associated integer payload.
+///
+/// ## Returns
+/// Updated [IntMinHeap] preserving the min-heap invariant.
+heap_push(h: IntMinHeap, key: int, val: int) -> IntMinHeap {
+  idx0 = h.keys.len;
+  ks0 = h.keys.push(key);
+  vs0 = h.vals.push(val);
+  // Bubble newly inserted element up until parent <= child or root is reached.
+  st = loop {
+    initial idx = idx0;
+    initial .ks = ks0;
+    initial .vs = vs0;
+    initial done = idx0 == 0;
+    while !done && idx > 0;
+    par = (idx - 1) div 2;
+    pk = get_int(ks, par, 0);
+    pv = get_int(vs, par, 0);
+    if heap_lt(key, val, pk, pv) {
+      ks1 = set_int(ks, idx, pk);
+      vs1 = set_int(vs, idx, pv);
+      ks' = set_int(ks1, par, key);
+      vs' = set_int(vs1, par, val);
+      idx' = par;
+    } else {
+      done' = true;
+    };
+  };
+  IntMinHeap(keys: st.ks, vals: st.vs)
+}
+
+/// Removes and returns the minimum `(key, val)` entry from [h] in $O(\log n)$ time.
+///
+/// ## Params
+/// - [h]: Min-heap to pop from.
+///
+/// ## Returns
+/// [#heapEmpty] when empty, otherwise [#heapItem] with the smallest entry and remainder.
+heap_pop(h: IntMinHeap) -> HeapPopOut = if h.keys.len == 0 { #heapEmpty } else {
+  min_k = get_int(h.keys, 0, 0);
+  min_v = get_int(h.vals, 0, 0);
+  (ks_pop, last_k) = match h.keys.pop() { #empty -> ([], 0), p -> p };
+  (vs_pop, last_v) = match h.vals.pop() { #empty -> ([], 0), p -> p };
+  n = ks_pop.len;
+  if n == 0 { #heapItem(key: min_k, val: min_v, heap: heap_empty()) } else {
+    // Place the former tail at root and sift down until both children >= current.
+    ks1 = set_int(ks_pop, 0, last_k);
+    vs1 = set_int(vs_pop, 0, last_v);
+    st = loop {
+      initial idx = 0;
+      initial .ks = ks1;
+      initial .vs = vs1;
+      initial done = false;
+      while !done;
+      left = 2 * idx + 1;
+      if left >= n {
+        done' = true;
+      } else {
+        right = left + 1;
+        lk = get_int(ks, left, 0);
+        lv = get_int(vs, left, 0);
+        best = if right < n
+          && heap_lt(get_int(ks, right, 0), get_int(vs, right, 0), lk, lv) then right else left;
+        bk = get_int(ks, best, 0);
+        bv = get_int(vs, best, 0);
+        if heap_lt(bk, bv, last_k, last_v) {
+          ks_a = set_int(ks, idx, bk);
+          vs_a = set_int(vs, idx, bv);
+          ks' = set_int(ks_a, best, last_k);
+          vs' = set_int(vs_a, best, last_v);
+          idx' = best;
+        } else {
+          done' = true;
+        };
+      };
+    };
+    #heapItem(key: min_k, val: min_v, heap: IntMinHeap(keys: st.ks, vals: st.vs))
+  }
+};

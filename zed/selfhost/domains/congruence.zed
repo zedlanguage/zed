@@ -1,0 +1,298 @@
+//! Exact modular congruence domain $x \equiv \text{residue} \pmod{\text{modulus}}$.
+//!
+//! Mirrors `crates/zed-domains/src/congruence.rs` line-by-line. Reuses refusal-safe
+//! `domains.core_num.{int_gcd, crt}` with explicit `DomainRefusal` on modulus bit-width overflow so meets
+//! never OOM.
+
+import domains.core_num.{
+  crt,
+  default_crt_max_bits,
+  default_pow_max_bits,
+  int_gcd,
+  int_to_str,
+  pow_checked,
+  rem_positive,
+};
+
+import domains.refusal.{DomainRefusal, refusal_invalid_constraint, refusal_modulus_overflow};
+
+/// Linear congruence $x \equiv \text{residue} \pmod{\text{modulus}}$ with $\text{modulus} \ge 0$.
+///
+/// - `modulus == 0` represents the singleton $\{\text{residue}\}$.
+/// - `modulus == 1` represents all integers $\mathbb{Z}$ (`residue == 0`).
+/// - `modulus > 1` represents $\{k \cdot \text{modulus} + \text{residue} : k \in \mathbb{Z}\}$ with
+///   $0 \le \text{residue} < \text{modulus}$.
+///
+/// ## Fields
+/// - [modulus]: Non-negative modulus (`0` for singleton, `1` for top $\mathbb{Z}$).
+/// - [residue]: Canonical residue ($0 \le \text{residue} < \text{modulus}$ when $\text{modulus} > 0$).
+struct Congruence { modulus: int, residue: int }
+
+/// Outcome of a refusal-safe congruence meet $a \sqcap b$.
+///
+/// ## Variants
+/// - [#some]: Non-empty exact intersection congruence.
+/// - [#none]: Mathematically inconsistent (empty) intersection.
+/// - [#refusal]: Combined modulus $\operatorname{lcm}(m_1, m_2)$ exceeded `max_bits` or invalid.
+type CongMeetOutcome = #some(cong: Congruence) | #none | #refusal(err: DomainRefusal);
+
+/// Top congruence $\mathbb{Z}$ (`modulus = 1`, `residue = 0`).
+///
+/// ## Returns
+/// Top [Congruence].
+cong_top() -> Congruence = Congruence(modulus: 1, residue: 0);
+
+/// Singleton congruence $\{v\}$ (`modulus = 0`, `residue = v`).
+///
+/// ## Params
+/// - [v]: Exact integer value.
+///
+/// ## Returns
+/// Singleton [Congruence].
+cong_singleton(v: int) -> Congruence = Congruence(modulus: 0, residue: v);
+
+/// Constructs a canonical congruence $x \equiv \text{residue} \pmod{|\text{modulus}|}$.
+///
+/// ## Params
+/// - [modulus]: Signed or unsigned modulus (normalized via $|m|$).
+/// - [residue]: Arbitrary residue (canonicalized modulo $|m|$ when $|m| > 0$).
+///
+/// ## Returns
+/// Canonical [Congruence].
+cong_new(modulus: int, residue: int) -> Congruence {
+  // Canonicalize m = |modulus| and reduce residue into [0, m) when m > 0.
+  m = abs(modulus);
+  if m == 0 { Congruence(modulus: 0, residue:) } else {
+    r = rem_positive(residue, m) else #nonPositiveModulus -> 0;
+    Congruence(modulus: m, residue: r)
+  }
+}
+
+/// Returns `true` when [c] represents all integers $\mathbb{Z}$.
+///
+/// ## Params
+/// - [c]: Congruence to inspect.
+///
+/// ## Returns
+/// `true` iff `c.modulus == 1`.
+cong_is_top(c: Congruence) -> bool = c.modulus == 1;
+
+/// Returns `true` when [c] represents a single integer.
+///
+/// ## Params
+/// - [c]: Congruence to inspect.
+///
+/// ## Returns
+/// `true` iff `c.modulus == 0`.
+cong_is_singleton(c: Congruence) -> bool = c.modulus == 0;
+
+/// Returns `true` iff canonical congruences [a] and [b] are identical.
+///
+/// ## Params
+/// - [a]: Left congruence.
+/// - [b]: Right congruence.
+///
+/// ## Returns
+/// `true` iff both modulus and residue match.
+cong_eq(a: Congruence, b: Congruence) -> bool = a.modulus == b.modulus && a.residue == b.residue;
+
+/// Returns `true` iff [value] satisfies [c].
+///
+/// ## Params
+/// - [c]: Target congruence.
+/// - [value]: Candidate integer.
+///
+/// ## Returns
+/// `true` iff $\text{value} \in c$.
+cong_contains(c: Congruence, value: int) -> bool = if c.modulus == 0 then value
+  == c.residue else match rem_positive(value, c.modulus) {
+  #nonPositiveModulus -> false,
+  r -> r == c.residue,
+};
+
+/// Returns `true` when every integer satisfying [a] also satisfies [b] ($a \subseteq b$).
+///
+/// ## Params
+/// - [a]: Candidate sub-congruence.
+/// - [b]: Candidate super-congruence.
+///
+/// ## Returns
+/// `true` iff $a \subseteq b$.
+cong_is_subset_of(a: Congruence, b: Congruence) -> bool = if cong_is_top(
+  b,
+) then true else if cong_is_singleton(b) then cong_is_singleton(a)
+  && a.residue == b.residue else if cong_is_singleton(a) then cong_contains(
+  b,
+  a.residue,
+) else match rem_positive(a.modulus, b.modulus) {
+  #nonPositiveModulus -> false,
+  r -> r == 0 && cong_contains(b, a.residue),
+};
+
+/// Exact least upper bound (join) $a \sqcup b$ in the congruence lattice:
+/// $(a \bmod m_1) \sqcup (b \bmod m_2) = (a \bmod \gcd(m_1, m_2, |a - b|))$.
+///
+/// ## Params
+/// - [a]: Left congruence.
+/// - [b]: Right congruence.
+///
+/// ## Returns
+/// Exact join [Congruence].
+cong_join(a: Congruence, b: Congruence) -> Congruence {
+  // Lattice join modulus is gcd(m1, m2, |r1 - r2|) per Granger's congruence lattice.
+  g12 = int_gcd(a.modulus, b.modulus);
+  diff = abs(a.residue - b.residue);
+  m = int_gcd(g12, diff);
+  cong_new(m, a.residue)
+}
+
+/// Exact greatest lower bound (meet) $a \sqcap b$ using refusal-safe CRT.
+///
+/// ## Params
+/// - [a]: Left congruence.
+/// - [b]: Right congruence.
+/// - [max_bits]: Maximum permitted bit width for $\operatorname{lcm}(m_1, m_2)$.
+///
+/// ## Returns
+/// [CongMeetOutcome] carrying [#some], [#none], or [#refusal].
+cong_meet(a: Congruence, b: Congruence, max_bits: int) -> CongMeetOutcome = if cong_is_singleton(
+  a,
+) then if cong_contains(b, a.residue) then #some(cong: a) else #none else if cong_is_singleton(
+  b,
+) then if cong_contains(a, b.residue) then #some(cong: b) else #none else match crt(
+  a.residue,
+  a.modulus,
+  b.residue,
+  b.modulus,
+  max_bits,
+) {
+  #crtOk(rem, modulus) -> #some(cong: Congruence(modulus:, residue: rem)),
+  #crtNone -> #none,
+  #crtOverflow(mb) -> #refusal(err: refusal_modulus_overflow(mb)),
+  #crtNonPos -> #refusal(err: refusal_invalid_constraint("non-positive congruence modulus")),
+};
+
+/// Exact meet using `default_crt_max_bits()` (`4096` bits).
+///
+/// ## Params
+/// - [a]: Left congruence.
+/// - [b]: Right congruence.
+///
+/// ## Returns
+/// [CongMeetOutcome].
+cong_meet_default(a: Congruence, b: Congruence) -> CongMeetOutcome = cong_meet(a, b, default_crt_max_bits());
+
+/// Exact negation $-c$.
+///
+/// ## Params
+/// - [c]: Congruence to negate.
+///
+/// ## Returns
+/// Negated [Congruence].
+cong_neg(c: Congruence) -> Congruence = cong_new(c.modulus, -c.residue);
+
+/// Exact forward addition $a + b$.
+///
+/// ## Params
+/// - [a]: Left addend congruence.
+/// - [b]: Right addend congruence.
+///
+/// ## Returns
+/// Sum [Congruence].
+cong_add(a: Congruence, b: Congruence) -> Congruence = cong_new(
+  int_gcd(a.modulus, b.modulus),
+  a.residue + b.residue,
+);
+
+/// Exact forward subtraction $a - b$.
+///
+/// ## Params
+/// - [a]: Minuend congruence.
+/// - [b]: Subtrahend congruence.
+///
+/// ## Returns
+/// Difference [Congruence].
+cong_sub(a: Congruence, b: Congruence) -> Congruence = cong_add(a, cong_neg(b));
+
+/// Exact scaling $k \cdot c$.
+///
+/// ## Params
+/// - [c]: Input congruence.
+/// - [k]: Integer scalar multiplier.
+///
+/// ## Returns
+/// Scaled [Congruence] (singleton `{0}` when $k = 0$).
+cong_scale(c: Congruence, k: int) -> Congruence = if k == 0 then cong_singleton(0) else cong_new(
+  abs(c.modulus * k),
+  c.residue * k,
+);
+
+/// Exact forward multiplication $a \cdot b$ with modulus $\gcd(m_1 m_2, |m_1 r_2|, |m_2 r_1|)$.
+///
+/// ## Params
+/// - [a]: Left factor congruence.
+/// - [b]: Right factor congruence.
+///
+/// ## Returns
+/// Product [Congruence].
+cong_mul(a: Congruence, b: Congruence) -> Congruence {
+  // Product modulus is gcd(m1 * m2, |m1 * r2|, |m2 * r1|).
+  m1_m2 = a.modulus * b.modulus;
+  m1_r2 = abs(a.modulus * b.residue);
+  m2_r1 = abs(b.modulus * a.residue);
+  m = int_gcd(int_gcd(m1_m2, m1_r2), m2_r1);
+  cong_new(m, a.residue * b.residue)
+}
+
+/// Sound forward integer power $c^{\text{exp}}$ in $O(\log \text{exp})$ modular steps.
+///
+/// - `exp == 0` yields $\{1\}$.
+/// - Singletons compute exact $\text{residue}^{\text{exp}}$ bounded by `default_pow_max_bits()`, falling back
+///   soundly to $\mathbb{Z}$ on bit-width overflow.
+/// - Non-trivial moduli preserve `modulus` via iterative binary modular exponentiation.
+///
+/// ## Params
+/// - [c]: Base congruence.
+/// - [exp]: Non-negative integer exponent.
+///
+/// ## Returns
+/// Sound power [Congruence].
+cong_pow(c: Congruence, exp: int) -> Congruence = if exp == 0 { cong_singleton(1) } else if cong_is_singleton(
+  c,
+) {
+  match pow_checked(c.residue, exp, default_pow_max_bits()) {
+    #negExponent -> cong_top(),
+    #expOverflow -> cong_top(),
+    v -> cong_singleton(v),
+  }
+} else if cong_is_top(c) { cong_top() } else {
+  // Iterative binary exponentiation keeping all intermediates strictly below c.modulus.
+  m = c.modulus;
+  res = loop {
+    initial .acc = 1;
+    initial base = c.residue;
+    initial rem = exp;
+    while rem > 0;
+    next_acc = if rem mod 2 == 1 { rem_positive(acc * base, m) else #nonPositiveModulus -> 0 } else { acc };
+    next_rem = shr(rem, 1);
+    next_base = if next_rem > 0 { rem_positive(base * base, m) else #nonPositiveModulus -> 0 } else { base };
+    acc' = next_acc;
+    base' = next_base;
+    rem' = next_rem;
+  }.acc;
+  Congruence(modulus: m, residue: res)
+};
+
+/// Formats [c] matching Rust's `Display for Congruence` (`"{r}"`, `"Z"`, or `"r (mod m)"`).
+///
+/// ## Params
+/// - [c]: Congruence to format.
+///
+/// ## Returns
+/// Canonical string representation of [c].
+cong_display(c: Congruence) -> Utf8String = if cong_is_singleton(c) then "{"
+  ++ int_to_str(c.residue)
+  ++ "}" else if cong_is_top(c) then "Z" else int_to_str(c.residue)
+  ++ " (mod "
+  ++ int_to_str(c.modulus)
+  ++ ")";

@@ -1,0 +1,279 @@
+//! Zero-reduced-weight SCC diagonal bound tightening ($2x \le d(x^-, x^+)$ and $-2x \le d(x^+, x^-)$)
+//! (`domains.utvpi_tight`).
+//!
+//! Mirrors `crates/zed-domains/src/utvpi_tight.rs` line-by-line in strictly $O(V + E)$ time and space:
+//! contracts zero-reduced-weight SCCs ($w + h[u] - h[v] = 0$) via `tarjan_scc` and derives diagonal bounds
+//! from same-SCC pairs and direct condensed cross edges.
+
+import domains.acyclic_lin_unary.{get_iv};
+
+import domains.bound.{bound_as_finite};
+
+import domains.constraint.{UtvpiConstraint, VarId};
+
+import domains.core_ds.{digraph_from_edges, get_int, tarjan_scc};
+
+import domains.core_num.{ceil_div, floor_div};
+
+import domains.interval.{Interval, iv_hi, iv_lo};
+
+import domains.utvpi_tight_search.{CrossEdge, apply_diag_bound, build_direct_cross_map};
+
+/// Condensed zero-reduced-weight SCC context for diagonal bound tightening.
+///
+/// ## Fields
+/// - [var_count]: Number of original UTVPI variables $n$.
+/// - [comp_of]: Zero-reduced-weight SCC id per doubled vertex $0 \dots 2n - 1$.
+/// - [q]: Potential difference $q_i = h[2i] - h[2i + 1]$ per variable.
+local struct CondensedCtx { var_count: int, comp_of: [int], q: [int] }
+
+/// Checks whether $x + y \le \text{bound}$ is not already implied by current upper bounds.
+///
+/// ## Params
+/// - [bounds]: Current per-variable intervals.
+/// - [x]: First variable.
+/// - [y]: Second variable.
+/// - [bound]: Sum upper bound.
+///
+/// ## Returns
+/// `true` iff the sum constraint can still tighten bounds.
+local is_sum_active(bounds: [Interval], x: VarId, y: VarId, bound: int) -> bool {
+  // Active iff current upper bounds allow x + y > bound.
+  hx = match iv_hi(get_iv(bounds, x.id)) { #none -> #none, b -> bound_as_finite(b) };
+  hy = match iv_hi(get_iv(bounds, y.id)) { #none -> #none, b -> bound_as_finite(b) };
+  match hx { #none -> true, ha -> match hy { #none -> true, hb -> ha + hb > bound } }
+}
+
+/// Checks whether $-x - y \le \text{bound}$ is not already implied by current lower bounds.
+///
+/// ## Params
+/// - [bounds]: Current per-variable intervals.
+/// - [x]: First variable.
+/// - [y]: Second variable.
+/// - [bound]: Negated-sum upper bound.
+///
+/// ## Returns
+/// `true` iff the negated-sum constraint can still tighten bounds.
+local is_neg_sum_active(bounds: [Interval], x: VarId, y: VarId, bound: int) -> bool {
+  lx = match iv_lo(get_iv(bounds, x.id)) { #none -> #none, b -> bound_as_finite(b) };
+  ly = match iv_lo(get_iv(bounds, y.id)) { #none -> #none, b -> bound_as_finite(b) };
+  match lx { #none -> true, la -> match ly { #none -> true, lb -> -la - lb > bound } }
+}
+
+/// $O(m)$ zero-allocation check for whether any `Sum`/`NegSum` constraint is active.
+///
+/// ## Params
+/// - [constraints]: UTVPI constraint slice.
+/// - [bounds]: Current per-variable intervals.
+///
+/// ## Returns
+/// `true` iff at least one distinct-variable `Sum` or `NegSum` is not implied by [bounds].
+local has_active_cross(constraints: [UtvpiConstraint], bounds: [Interval]) -> bool {
+  // Skip condensed diagonal tightening when no sum or neg-sum constraint is active.
+  def_c: UtvpiConstraint = #utvUpper(var: VarId(id: 0), bound: 0);
+  loop i {
+    initial .found = false;
+    while !found && i < constraints.len;
+    c = constraints[i] else #outOfBounds -> def_c;
+    act = match c {
+      #utvSum(x, y, bound) -> if x.id != y.id then is_sum_active(bounds, x, y, bound) else false,
+      #utvNegSum(x, y, bound) -> if x.id != y.id then is_neg_sum_active(bounds, x, y, bound) else false,
+      _ -> false,
+    };
+    if act {
+      found' = true;
+    };
+  }.found
+}
+
+/// Collected zero-reduced-weight graph edges and active cross edges.
+///
+/// ## Fields
+/// - [zf]: Source vertices of zero-reduced-weight edges.
+/// - [zt]: Target vertices of zero-reduced-weight edges.
+/// - [n2p]: Active negative-to-positive (`Sum`) cross edges.
+/// - [p2n]: Active positive-to-negative (`NegSum`) cross edges.
+local struct ZeroAndCross { zf: [int], zt: [int], n2p: [CrossEdge], p2n: [CrossEdge] }
+
+/// Appends edge `u -> v` to `(zf, zt)` iff its reduced weight $w + h[u] - h[v] = 0$.
+///
+/// ## Params
+/// - [u]: Source doubled vertex.
+/// - [v]: Target doubled vertex.
+/// - [w]: Raw edge weight.
+/// - [potentials]: Certified doubled potentials $h$.
+/// - [zf]: Source accumulator.
+/// - [zt]: Target accumulator.
+///
+/// ## Returns
+/// Updated `(zf, zt)`.
+local push_if_zero_rw(u: int, v: int, w: int, potentials: [int], zf: [int], zt: [int]) -> (
+  [int],
+  [int],
+) = if w + get_int(potentials, u, 0) == get_int(potentials, v, 0) then (zf.push(u), zt.push(v)) else (zf, zt);
+
+/// Extracts all zero-reduced-weight doubled edges and active `Sum`/`NegSum` cross edges.
+///
+/// ## Params
+/// - [constraints]: UTVPI constraints.
+/// - [potentials]: Certified doubled potentials $h$.
+/// - [bounds]: Current per-variable intervals.
+///
+/// ## Returns
+/// [ZeroAndCross] containing zero-weight edges and active cross edges.
+local collect_zero_and_active_cross(
+  constraints: [UtvpiConstraint],
+  potentials: [int],
+  bounds: [Interval],
+) -> ZeroAndCross {
+  def_c: UtvpiConstraint = #utvUpper(var: VarId(id: 0), bound: 0);
+  loop i {
+    initial .acc: ZeroAndCross = ZeroAndCross(zf: [], zt: [], n2p: [], p2n: []);
+    while i < constraints.len;
+    c = constraints[i] else #outOfBounds -> def_c;
+    acc' = match c {
+      #utvDiff(x, y, bound) -> if x.id == y.id { acc } else {
+        (zf1, zt1) = push_if_zero_rw(y.id * 2, x.id * 2, bound, potentials, acc.zf, acc.zt);
+        (zf2, zt2) = push_if_zero_rw(x.id * 2 + 1, y.id * 2 + 1, bound, potentials, zf1, zt1);
+        ZeroAndCross(zf: zf2, zt: zt2, n2p: acc.n2p, p2n: acc.p2n)
+      },
+      #utvSum(x, y, bound) -> if x.id == y.id { acc } else {
+        u1 = y.id * 2 + 1;
+        v1 = x.id * 2;
+        u2 = x.id * 2 + 1;
+        v2 = y.id * 2;
+        (zf1, zt1) = push_if_zero_rw(u1, v1, bound, potentials, acc.zf, acc.zt);
+        (zf2, zt2) = push_if_zero_rw(u2, v2, bound, potentials, zf1, zt1);
+        n2p1 = if is_sum_active(bounds, x, y, bound) then acc.n2p
+          .push(CrossEdge(u: u1, v: v1, w: bound))
+          .push(CrossEdge(u: u2, v: v2, w: bound)) else acc.n2p;
+        ZeroAndCross(zf: zf2, zt: zt2, n2p: n2p1, p2n: acc.p2n)
+      },
+      #utvNegSum(x, y, bound) -> if x.id == y.id { acc } else {
+        u1 = y.id * 2;
+        v1 = x.id * 2 + 1;
+        u2 = x.id * 2;
+        v2 = y.id * 2 + 1;
+        (zf1, zt1) = push_if_zero_rw(u1, v1, bound, potentials, acc.zf, acc.zt);
+        (zf2, zt2) = push_if_zero_rw(u2, v2, bound, potentials, zf1, zt1);
+        p2n1 = if is_neg_sum_active(bounds, x, y, bound) then acc.p2n
+          .push(CrossEdge(u: u1, v: v1, w: bound))
+          .push(CrossEdge(u: u2, v: v2, w: bound)) else acc.p2n;
+        ZeroAndCross(zf: zf2, zt: zt2, n2p: acc.n2p, p2n: p2n1)
+      },
+      _ -> acc,
+    };
+  }.acc
+}
+
+/// Checks whether variable [i] can still be tightened by a derived diagonal bound.
+///
+/// ## Params
+/// - [ctx]: [CondensedCtx].
+/// - [bounds]: Current per-variable intervals.
+/// - [i]: Variable index.
+/// - [for_upper]: `true` for upper-bound check, `false` for lower-bound check.
+///
+/// ## Returns
+/// `true` iff variable [i]'s current bound is strictly looser than the best possible diagonal.
+local can_var_tighten(ctx: CondensedCtx, bounds: [Interval], i: int, for_upper: bool) -> bool {
+  // Floor/ceil of q_i / 2 bounds the tightest integer endpoint achievable for variable i.
+  qi = get_int(ctx.q, i, 0);
+  if for_upper {
+    min_possible = floor_div(qi, 2) else #divByZero -> 0;
+    match iv_hi(get_iv(bounds, i)) {
+      #none -> true,
+      b -> match bound_as_finite(b) { #none -> true, hi -> hi > min_possible },
+    }
+  } else {
+    max_possible = ceil_div(qi, 2) else #divByZero -> 0;
+    match iv_lo(get_iv(bounds, i)) {
+      #none -> true,
+      b -> match bound_as_finite(b) { #none -> true, lo -> lo < max_possible },
+    }
+  }
+}
+
+/// Applies same-SCC and direct condensed cross-edge diagonal bounds in one direction.
+///
+/// ## Params
+/// - [ctx]: [CondensedCtx].
+/// - [has_cross]: `true` iff [cond_cross] is non-empty.
+/// - [cond_cross]: Minimum-reduced-weight map `(cu, cv) -> rw`.
+/// - [for_upper]: `true` for upper diagonal ($2x \le d(x^-, x^+)$), `false` for lower.
+/// - [bounds0]: Per-variable intervals consumed linearly.
+///
+/// ## Returns
+/// Tuple `(updated_bounds, any_changed)`.
+local tighten_dir(
+  ctx: CondensedCtx,
+  has_cross: bool,
+  cond_cross: Map((int, int), int),
+  for_upper: bool,
+  bounds0: [Interval],
+) -> ([Interval], bool) = if !has_cross { (bounds0, false) } else {
+  res = loop i {
+    initial .bounds = bounds0;
+    initial .changed = false;
+    while i < ctx.var_count;
+    if can_var_tighten(ctx, bounds, i, for_upper) {
+      cu = if for_upper then get_int(ctx.comp_of, 2 * i + 1, 0) else get_int(ctx.comp_of, 2 * i, 0);
+      cv = if for_upper then get_int(ctx.comp_of, 2 * i, 0) else get_int(ctx.comp_of, 2 * i + 1, 0);
+      qi = get_int(ctx.q, i, 0);
+      if cu == cv {
+        dist = if for_upper then qi else -qi;
+        (b1, ch) = apply_diag_bound(bounds, i, dist, for_upper);
+        bounds' = b1;
+        if ch {
+          changed' = true;
+        };
+      } else {
+        (b1, ch) = match cond_cross.get((cu, cv)) {
+          #notFound -> (bounds, false),
+          rw -> {
+            dist = if for_upper then rw + qi else rw - qi;
+            apply_diag_bound(bounds, i, dist, for_upper)
+          },
+        };
+        if ch {
+          bounds' = b1;
+          changed' = true;
+        };
+      };
+    };
+  };
+  (res.bounds, res.changed)
+};
+
+/// Propagates derived diagonal bounds $2x \le d(x^-, x^+)$ and $-2x \le d(x^+, x^-)$ from zero-reduced-weight
+/// SCCs and direct condensed cross edges into [bounds0] in strictly $O(V + E)$ time and space.
+///
+/// ## Params
+/// - [var_count]: Number of UTVPI variables $n$.
+/// - [constraints]: UTVPI constraints.
+/// - [potentials]: Certified doubled-graph potentials $h$.
+/// - [bounds0]: Current per-variable intervals.
+///
+/// ## Returns
+/// Tuple `(updated_bounds, any_changed)`.
+tighten_derived_diagonals(
+  var_count: int,
+  constraints: [UtvpiConstraint],
+  potentials: [int],
+  bounds0: [Interval],
+) -> ([Interval], bool) = if !has_active_cross(constraints, bounds0) { (bounds0, false) } else {
+  zc = collect_zero_and_active_cross(constraints, potentials, bounds0);
+  zero_graph = digraph_from_edges(var_count * 2, zc.zf, zc.zt);
+  scc = tarjan_scc(zero_graph);
+  q = loop i {
+    initial .qs: [int] = [];
+    while i < var_count;
+    qs' = qs.push(get_int(potentials, 2 * i, 0) - get_int(potentials, 2 * i + 1, 0));
+  }.qs;
+  ctx = CondensedCtx(var_count:, comp_of: scc.component_of, q:);
+  cond_n2p = build_direct_cross_map(zc.n2p, ctx.comp_of, potentials);
+  cond_p2n = build_direct_cross_map(zc.p2n, ctx.comp_of, potentials);
+  (b1, c1) = tighten_dir(ctx, zc.n2p.len > 0, cond_n2p, true, bounds0);
+  (b2, c2) = tighten_dir(ctx, zc.p2n.len > 0, cond_p2n, false, b1);
+  (b2, c1 || c2)
+};

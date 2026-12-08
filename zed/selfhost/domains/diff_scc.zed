@@ -1,0 +1,487 @@
+//! Per-SCC classification, linear $O(|C| + |E_C|)$ non-positive-subgraph negative-cycle detection and Johnson
+//! potential computation, and Johnson-reweighted Dijkstra propagation (`domains.diff_scc`).
+//!
+//! Mirrors `crates/zed-domains/src/diff_scc.rs` line-by-line:
+//! - Singleton SCCs: $O(1)$.
+//! - Simple cycles ($|E_C| = |C|$): $O(|C|)$ cycle sum + 2-pass exact propagation.
+//! - Non-negative multi-cycle SCCs: $O((|C| + |E_C|) \log |C|)$ Dijkstra.
+//! - Negative-edge multi-cycle SCCs: `solve_mixed_scc` + Johnson-reweighted Dijkstra.
+
+import domains.constraint.{VarId};
+
+import domains.core_ds.{SccResult, get_int, repeat_int, set_int};
+
+import domains.core_uf_heap.{heap_empty, heap_pop, heap_push};
+
+import domains.diff_csr.{
+  OptInt,
+  PrepareSccsOut,
+  SccFailure,
+  SccKind,
+  SccSchedule,
+  WeightedCsr,
+  get_opt_int,
+  relax_edge,
+};
+
+import domains.diff_scc_bfct.{solve_mixed_scc};
+
+/// Scans an SCC [comp] to classify non-negativity, simple-cycle structure, and total weight.
+///
+/// ## Params
+/// - [csr]: Forward `WeightedCsr`.
+/// - [scc]: Tarjan `SccResult`.
+/// - [cid]: Active SCC id.
+/// - [comp]: Global vertex ids belonging to SCC [cid].
+///
+/// ## Returns
+/// Tuple `(all_non_neg, is_simple_cycle, cycle_sum)`.
+local scan_scc_shape(csr: WeightedCsr, scc: SccResult, cid: int, comp: [int]) -> (bool, bool, int) {
+  res = loop i {
+    initial .all_nn = true;
+    initial .simple = true;
+    initial .csum = 0;
+    while i < comp.len;
+    u = get_int(comp, i, 0);
+    st = get_int(csr.offsets, u, 0);
+    en = get_int(csr.offsets, u + 1, 0);
+    inner = loop {
+      initial e = st;
+      initial .deg = 0;
+      initial .nn = all_nn;
+      initial .sm = csum;
+      while e < en;
+      v = get_int(csr.graph.targets, e, 0);
+      if get_int(scc.component_of, v, -1) == cid {
+        w = get_int(csr.weights, e, 0);
+        deg' = deg + 1;
+        if w < 0 {
+          nn' = false;
+        };
+        sm' = sm + w;
+      };
+      e' = e + 1;
+    };
+    all_nn' = inner.nn;
+    csum' = inner.sm;
+    if inner.deg != 1 {
+      simple' = false;
+    };
+  };
+  (res.all_nn, res.simple, res.csum)
+}
+
+/// Builds a global `vertex -> local_slot` map across all SCCs in $O(V)$.
+///
+/// ## Params
+/// - [scc]: Tarjan `SccResult`.
+/// - [var_count]: Total number of vertices $V$.
+///
+/// ## Returns
+/// Local index lookup table of length $V$.
+local build_local_indices(scc: SccResult, var_count: int) -> [int] = loop cid {
+  initial .map = repeat_int(var_count, 0);
+  while cid < scc.comp_count;
+  c_start = get_int(scc.comp_offsets, cid, 0);
+  c_end = get_int(scc.comp_offsets, cid + 1, 0);
+  map' = loop {
+    initial p = c_start;
+    initial .m1 = map;
+    while p < c_end;
+    u = get_int(scc.comp_nodes, p, 0);
+    m1' = set_int(m1, u, p - c_start);
+    p' = p + 1;
+  }.m1;
+}.map;
+
+/// Traces the ordered vertex sequence of a simple-cycle SCC [comp] starting from `comp[0]`.
+///
+/// ## Params
+/// - [csr]: Forward `WeightedCsr`.
+/// - [scc]: Tarjan `SccResult`.
+/// - [cid]: Active SCC id.
+/// - [comp]: Global vertex ids belonging to SCC [cid].
+///
+/// ## Returns
+/// Ordered `VarId` list around the simple cycle.
+local trace_simple_cycle_vars(
+  csr: WeightedCsr,
+  scc: SccResult,
+  cid: int,
+  comp: [int],
+) -> [VarId] = loop step {
+  initial cur = get_int(comp, 0, 0);
+  initial .cycle: [VarId] = [];
+  initial stop = false;
+  while !stop && step < comp.len;
+  cycle' = cycle.push(VarId(id: cur));
+  st = get_int(csr.offsets, cur, 0);
+  en = get_int(csr.offsets, cur + 1, 0);
+  nxt = loop {
+    initial e = st;
+    initial .found = -1;
+    while found < 0 && e < en;
+    v = get_int(csr.graph.targets, e, 0);
+    if get_int(scc.component_of, v, -1) == cid {
+      found' = v;
+    };
+    e' = e + 1;
+  }.found;
+  if nxt < 0 {
+    stop' = true;
+  } else {
+    cur' = nxt;
+  };
+}.cycle;
+
+/// Classifies every SCC in [csr] and certifies negative-cycle freedom.
+///
+/// ## Params
+/// - [csr]: Forward `WeightedCsr`.
+/// - [scc]: Tarjan `SccResult` of [csr].
+/// - [var_count]: Total number of vertices $V$.
+///
+/// ## Returns
+/// `PrepareSccsOut` carrying either a certified `SccSchedule` or an `SccFailure`.
+prepare_sccs(csr: WeightedCsr, scc: SccResult, var_count: int) -> PrepareSccsOut {
+  res = loop cid {
+    initial .kinds: [SccKind] = [];
+    initial has_local = false;
+    initial local_idx: [int] = [];
+    initial .has_pots = false;
+    initial .pots: [int] = [];
+    initial .err_set = false;
+    initial .err_val: SccFailure = #sccWitness(witness: #negativeCycle(cycle: [], total_weight: 0));
+    while !err_set && cid < scc.comp_count;
+    c_start = get_int(scc.comp_offsets, cid, 0);
+    c_end = get_int(scc.comp_offsets, cid + 1, 0);
+    if c_end - c_start <= 1 {
+      kinds' = kinds.push(#singleton);
+    } else {
+      comp = scc.comp_nodes.slice(c_start, c_end);
+      (all_nn, is_simple, csum) = scan_scc_shape(csr, scc, cid, comp);
+      if is_simple {
+        if csum < 0 {
+          cyc = trace_simple_cycle_vars(csr, scc, cid, comp);
+          err_set' = true;
+          err_val' = #sccWitness(witness: #negativeCycle(cycle: cyc, total_weight: csum));
+        } else {
+          kinds' = kinds.push(#simpleCycle);
+        };
+      } else if all_nn {
+        kinds' = kinds.push(#nonNegative);
+      } else {
+        lidx = if has_local then local_idx else build_local_indices(scc, var_count);
+        pots0 = if has_pots then pots else repeat_int(var_count, 0);
+        has_local' = true;
+        local_idx' = lidx;
+        has_pots' = true;
+        match solve_mixed_scc(csr, scc.component_of, cid, comp, lidx, pots0) {
+          #mixedOk(p1) -> {
+            pots' = p1;
+            kinds' = kinds.push(#reweighted);
+          },
+          #mixedErr(f) -> {
+            err_set' = true;
+            err_val' = f;
+          },
+        };
+      };
+    };
+  };
+  if res.err_set { #schedErr(failure: res.err_val) } else {
+    #schedOk(schedule: SccSchedule(kinds: res.kinds, has_potentials: res.has_pots, potentials: res.pots))
+  }
+}
+
+/// Propagates exact shortest-path potentials around a non-negative simple cycle in 2 linear passes.
+///
+/// ## Params
+/// - [csr]: Weighted graph (forward or reverse).
+/// - [scc]: Tarjan `SccResult`.
+/// - [cid]: Active SCC id.
+/// - [comp]: Global vertex ids belonging to SCC [cid].
+/// - [dist0]: Current optional potential table.
+///
+/// ## Returns
+/// Updated optional potential table.
+local relax_simple_cycle(
+  csr: WeightedCsr,
+  scc: SccResult,
+  cid: int,
+  comp: [int],
+  dist0: [OptInt],
+) -> [OptInt] {
+  // Trace directed cycle edges (u, v, w) once in O(|C|).
+  tr = loop step {
+    initial cur = get_int(comp, 0, 0);
+    initial .eu: [int] = [];
+    initial .ev: [int] = [];
+    initial .ew: [int] = [];
+    initial stop = false;
+    while !stop && step < comp.len;
+    st = get_int(csr.offsets, cur, 0);
+    en = get_int(csr.offsets, cur + 1, 0);
+    edge = loop {
+      initial e = st;
+      initial .nv = -1;
+      initial .nw = 0;
+      while nv < 0 && e < en;
+      v = get_int(csr.graph.targets, e, 0);
+      if get_int(scc.component_of, v, -1) == cid {
+        nv' = v;
+        nw' = get_int(csr.weights, e, 0);
+      };
+      e' = e + 1;
+    };
+    if edge.nv < 0 {
+      stop' = true;
+    } else {
+      eu' = eu.push(cur);
+      ev' = ev.push(edge.nv);
+      ew' = ew.push(edge.nw);
+      cur' = edge.nv;
+    };
+  };
+  // Two full passes suffice for any non-negative simple cycle regardless of entry vertex.
+  loop pass {
+    initial .dist = dist0;
+    while pass < 2;
+    dist' = loop i {
+      initial .d1 = dist;
+      while i < tr.eu.len;
+      u = get_int(tr.eu, i, 0);
+      v = get_int(tr.ev, i, 0);
+      w = get_int(tr.ew, i, 0);
+      d1' = match get_opt_int(d1, u) {
+        #some(du) -> {
+          (d2, _) = relax_edge(d1, v, du + w);
+          d2
+        },
+        #none -> d1,
+      };
+    }.d1;
+  }.dist
+}
+
+/// Runs exact $O((|C| + |E_C|) \log |C|)$ Dijkstra inside a non-negative SCC [comp].
+///
+/// ## Params
+/// - [csr]: Weighted graph.
+/// - [scc]: Tarjan `SccResult`.
+/// - [cid]: Active SCC id.
+/// - [comp]: Global vertex ids belonging to SCC [cid].
+/// - [dist0]: Current optional potential table.
+///
+/// ## Returns
+/// Updated optional potential table.
+local relax_non_negative_dijkstra(
+  csr: WeightedCsr,
+  scc: SccResult,
+  cid: int,
+  comp: [int],
+  dist0: [OptInt],
+) -> [OptInt] {
+  seed_h = loop i {
+    initial .h = heap_empty();
+    while i < comp.len;
+    u = get_int(comp, i, 0);
+    h' = match get_opt_int(dist0, u) { #some(du) -> heap_push(h, du, u), #none -> h };
+  }.h;
+  loop {
+    initial h = seed_h;
+    initial .dist = dist0;
+    initial done = false;
+    while !done;
+    match heap_pop(h) {
+      #heapEmpty -> {
+        done' = true;
+      },
+      #heapItem(d, u, h1) -> {
+        stale = match get_opt_int(dist, u) { #some(cur) -> cur < d, #none -> false };
+        if stale {
+          h' = h1;
+        } else {
+          st = get_int(csr.offsets, u, 0);
+          en = get_int(csr.offsets, u + 1, 0);
+          rel = loop {
+            initial e = st;
+            initial .h2 = h1;
+            initial .d2 = dist;
+            while e < en;
+            v = get_int(csr.graph.targets, e, 0);
+            if get_int(scc.component_of, v, -1) == cid {
+              cand = d + get_int(csr.weights, e, 0);
+              (d3, ok) = relax_edge(d2, v, cand);
+              d2' = d3;
+              if ok {
+                h2' = heap_push(h2, cand, v);
+              };
+            };
+            e' = e + 1;
+          };
+          h' = rel.h2;
+          dist' = rel.d2;
+        };
+      },
+    };
+  }.dist
+}
+
+/// Computes the Johnson-shifted heap key for vertex [idx] with potential [d].
+///
+/// Forward edges (`is_rev == false`) use $d - h[\text{idx}]$; reverse edges use $d + h[\text{idx}]$.
+///
+/// ## Params
+/// - [d]: Unshifted shortest-path potential.
+/// - [pots]: Certified Johnson potentials $h$.
+/// - [idx]: Vertex index.
+/// - [is_rev]: `true` when propagating on the transposed graph.
+///
+/// ## Returns
+/// Shifted non-negative-edge Dijkstra priority key.
+local johnson_shift(d: int, pots: [int], idx: int, is_rev: bool) -> int = if is_rev then d
+  + get_int(pots, idx, 0) else d - get_int(pots, idx, 0);
+
+/// Runs exact $O((|C| + |E_C|) \log |C|)$ Johnson-reweighted Dijkstra inside a negative-edge SCC [comp] using
+/// certified potentials [pots] ($w + h[u] - h[v] \ge 0$).
+///
+/// ## Params
+/// - [csr]: Weighted graph (forward or reverse).
+/// - [scc]: Tarjan `SccResult`.
+/// - [cid]: Active SCC id.
+/// - [comp]: Global vertex ids belonging to SCC [cid].
+/// - [pots]: Certified Johnson potentials.
+/// - [is_rev]: `true` when [csr] is the reverse graph.
+/// - [dist0]: Current optional potential table.
+///
+/// ## Returns
+/// Updated optional potential table.
+local relax_reweighted_dijkstra(
+  csr: WeightedCsr,
+  scc: SccResult,
+  cid: int,
+  comp: [int],
+  pots: [int],
+  is_rev: bool,
+  dist0: [OptInt],
+) -> [OptInt] {
+  seed_h = loop i {
+    initial .h = heap_empty();
+    while i < comp.len;
+    u = get_int(comp, i, 0);
+    h' = match get_opt_int(dist0, u) {
+      #some(du) -> heap_push(h, johnson_shift(du, pots, u, is_rev), u),
+      #none -> h,
+    };
+  }.h;
+  loop {
+    initial h = seed_h;
+    initial .dist = dist0;
+    initial done = false;
+    while !done;
+    match heap_pop(h) {
+      #heapEmpty -> {
+        done' = true;
+      },
+      #heapItem(d_shift, u, h1) -> match get_opt_int(dist, u) {
+        #none -> {
+          h' = h1;
+        },
+        #some(du) -> if johnson_shift(du, pots, u, is_rev) < d_shift {
+          h' = h1;
+        } else {
+          st = get_int(csr.offsets, u, 0);
+          en = get_int(csr.offsets, u + 1, 0);
+          rel = loop {
+            initial e = st;
+            initial .h2 = h1;
+            initial .d2 = dist;
+            while e < en;
+            v = get_int(csr.graph.targets, e, 0);
+            if get_int(scc.component_of, v, -1) == cid {
+              cand = du + get_int(csr.weights, e, 0);
+              (d3, ok) = relax_edge(d2, v, cand);
+              d2' = d3;
+              if ok {
+                h2' = heap_push(h2, johnson_shift(cand, pots, v, is_rev), v);
+              };
+            };
+            e' = e + 1;
+          };
+          h' = rel.h2;
+          dist' = rel.d2;
+        },
+      },
+    };
+  }.dist
+}
+
+/// Propagates shortest-path potentials across all SCCs in topological order (forward when [reverse_scc_order]
+/// is `true`, reverse otherwise).
+///
+/// ## Params
+/// - [csr]: Forward or reverse `WeightedCsr`.
+/// - [scc]: Tarjan `SccResult` (sinks first).
+/// - [schedule]: Certified `SccSchedule`.
+/// - [reverse_scc_order]: `true` for forward pass, `false` for reverse pass.
+/// - [dist0]: Initial per-vertex potentials.
+///
+/// ## Returns
+/// Propagated per-vertex potentials.
+propagate_scc_potentials(
+  csr: WeightedCsr,
+  scc: SccResult,
+  schedule: SccSchedule,
+  reverse_scc_order: bool,
+  dist0: [OptInt],
+) -> [OptInt] {
+  total = scc.comp_count;
+  loop step {
+    initial .dist = dist0;
+    while step < total;
+    cid = if reverse_scc_order then total - 1 - step else step;
+    c_start = get_int(scc.comp_offsets, cid, 0);
+    c_end = get_int(scc.comp_offsets, cid + 1, 0);
+    comp = scc.comp_nodes.slice(c_start, c_end);
+    kind = schedule.kinds[cid] else #outOfBounds -> #singleton;
+    dist1 = match kind {
+      #singleton -> dist,
+      #simpleCycle -> relax_simple_cycle(csr, scc, cid, comp, dist),
+      #nonNegative -> relax_non_negative_dijkstra(csr, scc, cid, comp, dist),
+      #reweighted -> if schedule.has_potentials then relax_reweighted_dijkstra(
+        csr,
+        scc,
+        cid,
+        comp,
+        schedule.potentials,
+        !reverse_scc_order,
+        dist,
+      ) else dist,
+    };
+    // Relax all inter-SCC outgoing edges leaving component cid.
+    dist' = loop i {
+      initial .d_arr = dist1;
+      while i < comp.len;
+      u = get_int(comp, i, 0);
+      d_arr' = match get_opt_int(d_arr, u) {
+        #none -> d_arr,
+        #some(du) -> {
+          st = get_int(csr.offsets, u, 0);
+          en = get_int(csr.offsets, u + 1, 0);
+          loop {
+            initial e = st;
+            initial .da = d_arr;
+            while e < en;
+            v = get_int(csr.graph.targets, e, 0);
+            if get_int(scc.component_of, v, -1) != cid {
+              (da1, _) = relax_edge(da, v, du + get_int(csr.weights, e, 0));
+              da' = da1;
+            };
+            e' = e + 1;
+          }.da
+        },
+      };
+    }.d_arr;
+  }.dist
+}

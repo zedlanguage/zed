@@ -1,0 +1,452 @@
+//! Same-pair integer pre-tightening ($O(m \log m)$) and exact $O(V + E)$ 2-SAT half-integral rounding
+//! (`domains.utvpi_model`).
+//!
+//! Mirrors `crates/zed-domains/src/utvpi_model.rs` line-by-line:
+//! - Linear-time bucketed grouping over unordered variable pairs $\{a, b\}$ with deterministic $O(k \log k)$
+//!   bucket sorting to derive $2x \le c$ and $-2x \le c$.
+//! - Exact $O(V + E)$ Tarjan SCC 2-SAT over tight constraints between odd-$q_i$ half-integral variables
+//!   deciding integer satisfiability without splitting.
+
+import domains.acyclic_lin_unary.{get_iv, set_iv};
+
+import domains.constraint.{UtvpiConstraint, VarId};
+
+import domains.core_ds.{digraph_from_edges, get_int, repeat_int, set_int, tarjan_scc};
+
+import domains.core_num.{floor_div};
+
+import domains.diff_csr.{OptInt};
+
+import domains.interval.{Interval, iv_at_least, iv_at_most, iv_meet};
+
+/// Classification of a binary UTVPI constraint over an ordered pair $(a, b)$ with $a < b$.
+///
+/// ## Variants
+/// - [#pSum]: $a + b \le c$.
+/// - [#pNegSum]: $-a - b \le c$.
+/// - [#pDiffAb]: $a - b \le c$.
+/// - [#pDiffBa]: $b - a \le c$.
+local type PairEdgeKind = #pSum | #pNegSum | #pDiffAb | #pDiffBa;
+
+/// Bucketed entry for a binary constraint on unordered variable pair $\{a, b\}$.
+///
+/// ## Fields
+/// - [b]: Larger variable index ($b > a$).
+/// - [kind]: [PairEdgeKind].
+/// - [bound]: Integer constraint bound.
+local struct PairEntry { b: int, kind: PairEdgeKind, bound: int }
+
+/// Returns the smaller endpoint `a` of a distinct-variable binary UTVPI constraint, or `-1`.
+///
+/// ## Params
+/// - [c]: UTVPI constraint.
+///
+/// ## Returns
+/// Smaller variable index $a$, or `-1` for unary / self-variable constraints.
+local ordered_pair_a(c: UtvpiConstraint) -> int = match c {
+  #utvSum(x, y, _) -> if x.id != y.id then min(x.id, y.id) else -1,
+  #utvNegSum(x, y, _) -> if x.id != y.id then min(x.id, y.id) else -1,
+  #utvDiff(x, y, _) -> if x.id != y.id then min(x.id, y.id) else -1,
+  _ -> -1,
+};
+
+/// Returns `true` iff [c] is a distinct-variable `#utvDiff` constraint.
+///
+/// ## Params
+/// - [c]: UTVPI constraint.
+///
+/// ## Returns
+/// `true` for binary `Diff` with `x != y`.
+local is_binary_diff(c: UtvpiConstraint) -> bool = match c { #utvDiff(x, y, _) -> x.id != y.id, _ -> false };
+
+/// Extracts `(a, PairEntry)` from a distinct-variable binary constraint, or `#none`.
+///
+/// ## Params
+/// - [c]: UTVPI constraint.
+///
+/// ## Returns
+/// `#some(a, entry)` or `#none`.
+local pair_entry(c: UtvpiConstraint) -> #some(a: int, entry: PairEntry) | #none = match c {
+  #utvSum(x, y, bound) -> if x.id == y.id { #none } else {
+    a = min(x.id, y.id);
+    b = max(x.id, y.id);
+    #some(a:, entry: PairEntry(b:, kind: #pSum, bound:))
+  },
+  #utvNegSum(x, y, bound) -> if x.id == y.id { #none } else {
+    a = min(x.id, y.id);
+    b = max(x.id, y.id);
+    #some(a:, entry: PairEntry(b:, kind: #pNegSum, bound:))
+  },
+  #utvDiff(x, y, bound) -> if x.id == y.id { #none } else if x.id < y.id {
+    #some(a: x.id, entry: PairEntry(b: y.id, kind: #pDiffAb, bound:))
+  } else { #some(a: y.id, entry: PairEntry(b: x.id, kind: #pDiffBa, bound:)) },
+  _ -> #none,
+};
+
+/// Merges two adjacent sorted runs `[lo..mid)` and `[mid..hi)` of [PairEntry] by `b`.
+///
+/// ## Params
+/// - [arr]: Input entry slice.
+/// - [lo]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [hi]: End of right run.
+/// - [out]: Output accumulator.
+///
+/// ## Returns
+/// [out] extended with the merged sorted entries.
+local merge_pair_run(arr: [PairEntry], lo: int, mid: int, hi: int, out: [PairEntry]) -> [PairEntry] {
+  // Stable merge of two sorted partner-variable runs inside a bucket.
+  def_e = PairEntry(b: 0, kind: #pSum, bound: 0);
+  loop {
+    initial l = lo;
+    initial r = mid;
+    initial .acc = out;
+    while l < mid || r < hi;
+    if r >= hi {
+      el = arr[l] else #outOfBounds -> def_e;
+      acc' = acc.push(el);
+      l' = l + 1;
+    } else if l >= mid {
+      er = arr[r] else #outOfBounds -> def_e;
+      acc' = acc.push(er);
+      r' = r + 1;
+    } else {
+      el = arr[l] else #outOfBounds -> def_e;
+      er = arr[r] else #outOfBounds -> def_e;
+      if el.b <= er.b {
+        acc' = acc.push(el);
+        l' = l + 1;
+      } else {
+        acc' = acc.push(er);
+        r' = r + 1;
+      };
+    };
+  }.acc
+}
+
+/// Deterministic bottom-up $O(k \log k)$ merge sort of bucket entries by `b`.
+///
+/// ## Params
+/// - [bucket]: Unsorted bucket entries for a single variable `a`.
+///
+/// ## Returns
+/// Entries sorted by ascending `b`.
+local sort_pair_bucket(bucket: [PairEntry]) -> [PairEntry] {
+  // Iterative bottom-up merge sort guarantees O(k log k) worst-case bucket sorting.
+  n = bucket.len;
+  if n <= 1 { bucket } else {
+    loop {
+      initial width = 1;
+      initial .cur = bucket;
+      while width < n;
+      cur' = loop {
+        initial lo = 0;
+        initial .next: [PairEntry] = [];
+        while lo < n;
+        mid = min(lo + width, n);
+        hi = min(lo + 2 * width, n);
+        next' = merge_pair_run(cur, lo, mid, hi, next);
+        lo' = lo + 2 * width;
+      }.next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Updates an `OptInt` minimum slot with candidate [val].
+///
+/// ## Params
+/// - [slot]: Current optional minimum.
+/// - [val]: Candidate integer bound.
+///
+/// ## Returns
+/// Smaller `#some` value.
+local opt_min(slot: OptInt, val: int) -> OptInt = match slot {
+  #none -> #some(val:),
+  #some(cur) -> if val < cur then #some(val:) else slot,
+};
+
+/// Combines tightest same-pair bounds `(min_s, min_n, min_ab, min_ba)` into exact floor-tightened unary
+/// bounds on variables [a] and [b].
+///
+/// ## Params
+/// - [a]: Smaller variable index.
+/// - [b]: Larger variable index.
+/// - [min_s]: Tightest $a + b \le s$ bound.
+/// - [min_n]: Tightest $-a - b \le n$ bound.
+/// - [min_ab]: Tightest $a - b \le d_{ab}$ bound.
+/// - [min_ba]: Tightest $b - a \le d_{ba}$ bound.
+/// - [sb0]: Per-variable intervals consumed linearly.
+///
+/// ## Returns
+/// Updated per-variable intervals.
+local apply_pair_tightening(
+  a: int,
+  b: int,
+  min_s: OptInt,
+  min_n: OptInt,
+  min_ab: OptInt,
+  min_ba: OptInt,
+  sb0: [Interval],
+) -> [Interval] {
+  sb1 = match min_s {
+    #some(s) -> match min_ab {
+      #some(d) -> {
+        hi = floor_div(s + d, 2) else #divByZero -> 0;
+        set_iv(sb0, a, iv_meet(get_iv(sb0, a), iv_at_most(hi)))
+      },
+      #none -> sb0,
+    },
+    #none -> sb0,
+  };
+  sb2 = match min_s {
+    #some(s) -> match min_ba {
+      #some(d) -> {
+        hi = floor_div(s + d, 2) else #divByZero -> 0;
+        set_iv(sb1, b, iv_meet(get_iv(sb1, b), iv_at_most(hi)))
+      },
+      #none -> sb1,
+    },
+    #none -> sb1,
+  };
+  sb3 = match min_n {
+    #some(n) -> match min_ba {
+      #some(d) -> {
+        lo = -(floor_div(n + d, 2) else #divByZero -> 0);
+        set_iv(sb2, a, iv_meet(get_iv(sb2, a), iv_at_least(lo)))
+      },
+      #none -> sb2,
+    },
+    #none -> sb2,
+  };
+  match min_n {
+    #some(n) -> match min_ab {
+      #some(d) -> {
+        lo = -(floor_div(n + d, 2) else #divByZero -> 0);
+        set_iv(sb3, b, iv_meet(get_iv(sb3, b), iv_at_least(lo)))
+      },
+      #none -> sb3,
+    },
+    #none -> sb3,
+  }
+}
+
+/// Processes one sorted bucket of entries sharing smaller variable [a].
+///
+/// ## Params
+/// - [a]: Smaller variable index.
+/// - [bucket]: Entries for [a] sorted ascending by `b`.
+/// - [sb0]: Per-variable intervals consumed linearly.
+///
+/// ## Returns
+/// Updated per-variable intervals.
+local tighten_sorted_bucket(a: int, bucket: [PairEntry], sb0: [Interval]) -> [Interval] {
+  def_e = PairEntry(b: 0, kind: #pSum, bound: 0);
+  loop {
+    initial i = 0;
+    initial .sb = sb0;
+    while i < bucket.len;
+    b = (bucket[i] else #outOfBounds -> def_e).b;
+    grp = loop {
+      initial .j = i;
+      initial .ms: OptInt = #none;
+      initial .mn: OptInt = #none;
+      initial .mab: OptInt = #none;
+      initial .mba: OptInt = #none;
+      while j < bucket.len && (bucket[j] else #outOfBounds -> def_e).b == b;
+      e = bucket[j] else #outOfBounds -> def_e;
+      match e.kind {
+        #pSum -> {
+          ms' = opt_min(ms, e.bound);
+        },
+        #pNegSum -> {
+          mn' = opt_min(mn, e.bound);
+        },
+        #pDiffAb -> {
+          mab' = opt_min(mab, e.bound);
+        },
+        #pDiffBa -> {
+          mba' = opt_min(mba, e.bound);
+        },
+      };
+      j' = j + 1;
+    };
+    sb' = apply_pair_tightening(a, b, grp.ms, grp.mn, grp.mab, grp.mba, sb);
+    i' = grp.j;
+  }.sb
+}
+
+/// Derives exact $2x \le c$ and $-2x \le c$ bounds from pairs of constraints over the same unordered variable
+/// pair $\{a, b\}$ using linear-time bucketed grouping.
+///
+/// ## Params
+/// - [constraints]: UTVPI constraints.
+/// - [sb0]: Initial per-variable intervals.
+///
+/// ## Returns
+/// Tightened per-variable intervals.
+tighten_same_pair_bounds(constraints: [UtvpiConstraint], sb0: [Interval]) -> [Interval] {
+  var_count = sb0.len;
+  def_c: UtvpiConstraint = #utvUpper(var: VarId(id: 0), bound: 0);
+  p1 = loop i {
+    initial .cnt = repeat_int(var_count + 1, 0);
+    initial .has_sn = false;
+    initial .has_d = false;
+    while i < constraints.len;
+    c = constraints[i] else #outOfBounds -> def_c;
+    a = ordered_pair_a(c);
+    if a >= 0 {
+      cnt' = set_int(cnt, a + 1, get_int(cnt, a + 1, 0) + 1);
+      if is_binary_diff(c) {
+        has_d' = true;
+      } else {
+        has_sn' = true;
+      };
+    };
+  };
+  if !p1.has_d || !p1.has_sn { sb0 } else {
+    counts = loop {
+      initial i = 1;
+      initial .off = p1.cnt;
+      while i <= var_count;
+      off' = set_int(off, i, get_int(off, i, 0) + get_int(off, i - 1, 0));
+      i' = i + 1;
+    }.off;
+    total = get_int(counts, var_count, 0);
+    def_e = PairEntry(b: 0, kind: #pSum, bound: 0);
+    init_entries = loop i {
+      initial .es: [PairEntry] = [];
+      while i < total;
+      es' = es.push(def_e);
+    }.es;
+    entries = loop i {
+      initial cursor = counts.slice(0, var_count);
+      initial .es = init_entries;
+      while i < constraints.len;
+      c = constraints[i] else #outOfBounds -> def_c;
+      pe = pair_entry(c);
+      (cur1, es1) = match pe {
+        #none -> (cursor, es),
+        #some(a, entry) -> {
+          slot = get_int(cursor, a, 0);
+          (
+            set_int(cursor, a, slot + 1),
+            if slot >= 0 && slot < es.len then (es.set(slot, entry) else #outOfBounds -> []) else es,
+          )
+        },
+      };
+      cursor' = cur1;
+      es' = es1;
+    }.es;
+    loop a {
+      initial .sb = sb0;
+      while a < var_count;
+      st = get_int(counts, a, 0);
+      en = get_int(counts, a + 1, 0);
+      if en - st >= 2 {
+        // Same-pair tightening only triggers when >= 2 constraints share variable pair (a, b).
+        sorted = sort_pair_bucket(entries.slice(st, en));
+        sb' = tighten_sorted_bucket(a, sorted, sb);
+      };
+    }.sb
+  }
+}
+
+/// Appends 2-SAT implication edges for a single tight binary UTVPI constraint [c] between two odd-$q_i$
+/// half-integral variables.
+///
+/// ## Params
+/// - [c]: UTVPI constraint.
+/// - [q]: Doubled potential differences $q_i = h[2i] - h[2i + 1]$.
+/// - [odd_slot]: Slot index per variable (`-1` if $q_i$ is even).
+/// - [imp_from]: Implication graph edge sources.
+/// - [imp_to]: Implication graph edge destinations.
+///
+/// ## Returns
+/// Updated `(imp_from, imp_to)`.
+local push_tight_2sat_edges(
+  c: UtvpiConstraint,
+  q: [int],
+  odd_slot: [int],
+  imp_from: [int],
+  imp_to: [int],
+) -> ([int], [int]) = match c {
+  #utvDiff(x, y, bound) -> {
+    sx = get_int(odd_slot, x.id, -1);
+    sy = get_int(odd_slot, y.id, -1);
+    if sx >= 0 && sy >= 0 && get_int(q, x.id, 0) - get_int(q, y.id, 0) == bound * 2 {
+      (imp_from.push(2 * sx).push(2 * sy + 1), imp_to.push(2 * sy).push(2 * sx + 1))
+    } else { (imp_from, imp_to) }
+  },
+  #utvSum(x, y, bound) -> {
+    sx = get_int(odd_slot, x.id, -1);
+    sy = get_int(odd_slot, y.id, -1);
+    if sx >= 0 && sy >= 0 && get_int(q, x.id, 0) + get_int(q, y.id, 0) == bound * 2 {
+      (imp_from.push(2 * sx).push(2 * sy), imp_to.push(2 * sy + 1).push(2 * sx + 1))
+    } else { (imp_from, imp_to) }
+  },
+  #utvNegSum(x, y, bound) -> {
+    sx = get_int(odd_slot, x.id, -1);
+    sy = get_int(odd_slot, y.id, -1);
+    if sx >= 0 && sy >= 0 && -get_int(q, x.id, 0) - get_int(q, y.id, 0) == bound * 2 {
+      (imp_from.push(2 * sx + 1).push(2 * sy + 1), imp_to.push(2 * sy).push(2 * sx))
+    } else { (imp_from, imp_to) }
+  },
+  _ -> (imp_from, imp_to),
+};
+
+/// Constructs an exact integer model from doubled potentials [potentials] via $O(V + E)$ Tarjan SCC 2-SAT
+/// over tight constraints between half-integral (odd $q_i$) variables.
+///
+/// ## Params
+/// - [var_count]: Number of UTVPI variables $n$.
+/// - [constraints]: UTVPI constraints.
+/// - [potentials]: Certified doubled-graph model $p$ of length $2n$.
+///
+/// ## Returns
+/// Exact satisfying integer model `[int]`, or `#unsat` on 2-SAT parity contradiction.
+solve_integer_model_2sat(var_count: int, constraints: [UtvpiConstraint], potentials: [int]) -> [int]
+  | #unsat {
+  prep = loop i {
+    initial .q: [int] = [];
+    initial .model: [int] = [];
+    initial .odd_slot = repeat_int(var_count, -1);
+    initial .odd_vars: [int] = [];
+    while i < var_count;
+    qi = get_int(potentials, 2 * i, 0) - get_int(potentials, 2 * i + 1, 0);
+    fi = floor_div(qi, 2) else #divByZero -> 0;
+    if qi mod 2 != 0 {
+      odd_slot' = set_int(odd_slot, i, odd_vars.len);
+      odd_vars' = odd_vars.push(i);
+    };
+    q' = q.push(qi);
+    model' = model.push(fi);
+  };
+  if prep.odd_vars.len == 0 { prep.model } else {
+    def_c: UtvpiConstraint = #utvUpper(var: VarId(id: 0), bound: 0);
+    edges = loop i {
+      initial .ef: [int] = [];
+      initial .et: [int] = [];
+      while i < constraints.len;
+      c = constraints[i] else #outOfBounds -> def_c;
+      (ef1, et1) = push_tight_2sat_edges(c, prep.q, prep.odd_slot, ef, et);
+      ef' = ef1;
+      et' = et1;
+    };
+    scc = tarjan_scc(digraph_from_edges(prep.odd_vars.len * 2, edges.ef, edges.et));
+    fin = loop slot {
+      initial .m = prep.model;
+      initial .bad = false;
+      while !bad && slot < prep.odd_vars.len;
+      v = get_int(prep.odd_vars, slot, 0);
+      ct = get_int(scc.component_of, 2 * slot, 0);
+      cf = get_int(scc.component_of, 2 * slot + 1, 0);
+      if ct == cf {
+        bad' = true;
+      } else if ct < cf {
+        m' = set_int(m, v, get_int(m, v, 0) + 1);
+      };
+    };
+    if fin.bad then #unsat else fin.m
+  }
+}

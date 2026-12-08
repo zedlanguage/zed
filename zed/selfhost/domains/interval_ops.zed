@@ -1,0 +1,407 @@
+//! Internal arithmetic, division, remainder, and exponentiation transfer helpers for exact unbounded integer
+//! intervals.
+//!
+//! Mirrors `crates/zed-domains/src/interval_ops.rs` (plus division/remainder helpers split cleanly from
+//! `interval.rs` to keep every module well below 500 LOC). Operates on `Bound` endpoints and returns
+//! structural `#empty | #range(lo: Bound, hi: Bound)` intervals so `domains.interval` imports this module
+//! with zero circularity.
+
+import domains.bound.{
+  Bound,
+  bound_ge,
+  bound_gt,
+  bound_le,
+  bound_lt,
+  bound_max,
+  bound_min,
+  bound_mul_endpoint,
+  bound_neg,
+};
+
+import domains.core_ds.{get_int};
+
+import domains.core_num.{default_pow_max_bits, floor_div, pow_checked, rem_positive};
+
+/// Structural representation of an integer interval returned by transfer helpers.
+///
+/// Matches `domains.interval.Interval` structurally (`#empty | #range(lo: Bound, hi: Bound)`).
+///
+/// ## Variants
+/// - [#empty]: Bottom element ($\emptyset$).
+/// - [#range]: Non-empty closed interval $[\text{lo}, \text{hi}]$ with $\text{lo} \le \text{hi}$.
+type RawInterval = #empty | #range(lo: Bound, hi: Bound);
+
+/// Constructs a canonical closed [RawInterval] returning [#empty] if $\text{lo} > \text{hi}$,
+/// $\text{lo} = +\infty$, or $\text{hi} = -\infty$.
+///
+/// ## Params
+/// - [lo]: Inclusive lower endpoint.
+/// - [hi]: Inclusive upper endpoint.
+///
+/// ## Returns
+/// Normalized [RawInterval].
+local raw_closed(lo: Bound, hi: Bound) -> RawInterval {
+  bad_lo = match lo { #posInf -> true, _ -> false };
+  bad_hi = match hi { #negInf -> true, _ -> false };
+  if bound_gt(lo, hi) || bad_lo || bad_hi then #empty else #range(lo:, hi:)
+}
+
+/// Joins two [RawInterval] values into their convex hull $a \sqcup b$.
+///
+/// ## Params
+/// - [a]: Left interval.
+/// - [b]: Right interval.
+///
+/// ## Returns
+/// Convex hull [RawInterval].
+local raw_join(a: RawInterval, b: RawInterval) -> RawInterval = match a {
+  #empty -> b,
+  #range(l1, h1) -> match b {
+    #empty -> a,
+    #range(l2, h2) -> #range(lo: bound_min(l1, l2), hi: bound_max(h1, h2)),
+  },
+};
+
+/// Intersects two [RawInterval] values into $a \sqcap b$.
+///
+/// ## Params
+/// - [a]: Left interval.
+/// - [b]: Right interval.
+///
+/// ## Returns
+/// Exact intersection [RawInterval].
+local raw_meet(a: RawInterval, b: RawInterval) -> RawInterval = match a {
+  #empty -> #empty,
+  #range(l1, h1) -> match b {
+    #empty -> #empty,
+    #range(l2, h2) -> raw_closed(bound_max(l1, l2), bound_min(h1, h2)),
+  },
+};
+
+/// Negates a [RawInterval] into $-a$.
+///
+/// ## Params
+/// - [a]: Input interval.
+///
+/// ## Returns
+/// Negated [RawInterval].
+local raw_neg(a: RawInterval) -> RawInterval = match a {
+  #empty -> #empty,
+  #range(lo, hi) -> #range(lo: bound_neg(hi), hi: bound_neg(lo)),
+};
+
+/// Computes the exact enclosing interval $|a|$ of absolute values.
+///
+/// ## Params
+/// - [a]: Input interval.
+///
+/// ## Returns
+/// Non-negative enclosing [RawInterval].
+local raw_abs(a: RawInterval) -> RawInterval = match a {
+  #empty -> #empty,
+  #range(lo, hi) -> {
+    zero: Bound = #finite(v: 0);
+    if bound_ge(lo, zero) then a else if bound_le(hi, zero) then raw_neg(a) else #range(
+      lo: zero,
+      hi: bound_max(bound_neg(lo), hi),
+    )
+  },
+};
+
+/// Extracts the singleton integer value from [iv], or [#none] if empty/non-singleton.
+///
+/// ## Params
+/// - [iv]: Interval to inspect.
+///
+/// ## Returns
+/// Singleton integer or [#none].
+local raw_as_singleton(iv: RawInterval) -> int | #none = match iv {
+  #empty -> #none,
+  #range(lo, hi) -> match lo {
+    #finite(a) -> match hi { #finite(b) -> if a == b then a else #none, _ -> #none },
+    _ -> #none,
+  },
+};
+
+/// Evaluates one corner quotient $\lfloor \text{num} / \text{den} \rfloor$ for a strictly same-sign divisor
+/// range (`positive_div == true` means $\text{den} \ge 1$, else $\text{den} \le -1$).
+///
+/// ## Params
+/// - [num]: Numerator endpoint.
+/// - [den]: Strictly positive or strictly negative denominator endpoint.
+/// - [positive_div]: `true` when the divisor interval lies in $[1, +\infty)$.
+///
+/// ## Returns
+/// Exact corner quotient `Bound`.
+local div_corner(num: Bound, den: Bound, positive_div: bool) -> Bound = match num {
+  #finite(a) -> match den {
+    #finite(b) -> #finite(v: floor_div(a, b) else #divByZero -> 0),
+    #posInf -> if a < 0 then #finite(v: -1) else #finite(v: 0),
+    #negInf -> if a > 0 then #finite(v: -1) else #finite(v: 0),
+  },
+  #negInf -> if positive_div then #negInf else #posInf,
+  #posInf -> if positive_div then #posInf else #negInf,
+};
+
+/// Computes the exact enclosing interval of $\lfloor [l_1, h_1] / [c, d] \rfloor$ when the divisor $[c, d]$
+/// does not contain zero.
+///
+/// ## Params
+/// - [l1]: Dividend lower bound.
+/// - [h1]: Dividend upper bound.
+/// - [c]: Divisor lower bound.
+/// - [d]: Divisor upper bound.
+/// - [positive_div]: `true` when $c \ge 1$, `false` when $d \le -1$.
+///
+/// ## Returns
+/// Enclosing [RawInterval] for the same-sign division piece.
+div_same_sign(l1: Bound, h1: Bound, c: Bound, d: Bound, positive_div: bool) -> RawInterval {
+  c0 = div_corner(l1, c, positive_div);
+  c1 = div_corner(l1, d, positive_div);
+  c2 = div_corner(h1, c, positive_div);
+  c3 = div_corner(h1, d, positive_div);
+  lo = bound_min(bound_min(c0, c1), bound_min(c2, c3));
+  hi = bound_max(bound_max(c0, c1), bound_max(c2, c3));
+  raw_closed(lo, hi)
+}
+
+/// Exact forward interval multiplication $a \cdot b$ over four endpoint corners.
+///
+/// ## Params
+/// - [a]: Left factor interval.
+/// - [b]: Right factor interval.
+///
+/// ## Returns
+/// Exact product [RawInterval].
+mul_interval(a: RawInterval, b: RawInterval) -> RawInterval = match a {
+  #empty -> #empty,
+  #range(l1, h1) -> match b {
+    #empty -> #empty,
+    #range(l2, h2) -> {
+      c0 = bound_mul_endpoint(l1, l2);
+      c1 = bound_mul_endpoint(l1, h2);
+      c2 = bound_mul_endpoint(h1, l2);
+      c3 = bound_mul_endpoint(h1, h2);
+      lo = bound_min(bound_min(c0, c1), bound_min(c2, c3));
+      hi = bound_max(bound_max(c0, c1), bound_max(c2, c3));
+      #range(lo:, hi:)
+    },
+  },
+};
+
+/// Sound forward floor division $\lfloor a / b \rfloor$ over nonzero divisors.
+///
+/// ## Params
+/// - [a]: Dividend interval.
+/// - [b]: Divisor interval.
+///
+/// ## Returns
+/// Enclosing floor quotient [RawInterval].
+div_floor_interval(a: RawInterval, b: RawInterval) -> RawInterval = match a {
+  #empty -> #empty,
+  #range(l1, h1) -> match b {
+    #empty -> #empty,
+    #range(_, _) -> {
+      // Split divisor into strictly positive and strictly negative rays, excluding 0.
+      res_pos = match raw_meet(b, #range(lo: #finite(v: 1), hi: #posInf)) {
+        #empty -> #empty,
+        #range(c, d) -> div_same_sign(l1, h1, c, d, true),
+      };
+      res_neg = match raw_meet(b, #range(lo: #negInf, hi: #finite(v: -1))) {
+        #empty -> #empty,
+        #range(c, d) -> div_same_sign(l1, h1, c, d, false),
+      };
+      raw_join(res_pos, res_neg)
+    },
+  },
+};
+
+/// Sound forward Euclidean division matching `Int::div_euclid` ($a = q \cdot b + r$, $0 \le r < |b|$) over
+/// nonzero divisors.
+///
+/// ## Params
+/// - [a]: Dividend interval.
+/// - [b]: Divisor interval.
+///
+/// ## Returns
+/// Enclosing Euclidean quotient [RawInterval].
+div_euclid_interval(a: RawInterval, b: RawInterval) -> RawInterval = match a {
+  #empty -> #empty,
+  #range(l1, h1) -> match b {
+    #empty -> #empty,
+    #range(_, _) -> {
+      res_pos = match raw_meet(b, #range(lo: #finite(v: 1), hi: #posInf)) {
+        #empty -> #empty,
+        #range(c, d) -> div_same_sign(l1, h1, c, d, true),
+      };
+      // For b < 0, a.div_euclid(b) == -(a.div_floor(-b)).
+      res_neg = match raw_neg(raw_meet(b, #range(lo: #negInf, hi: #finite(v: -1)))) {
+        #empty -> #empty,
+        #range(c, d) -> raw_neg(div_same_sign(l1, h1, c, d, true)),
+      };
+      raw_join(res_pos, res_neg)
+    },
+  },
+};
+
+/// Sound forward Euclidean remainder $a \bmod b$ ($0 \le r < |b|$).
+///
+/// ## Params
+/// - [a]: Dividend interval.
+/// - [b]: Divisor interval.
+///
+/// ## Returns
+/// Enclosing remainder [RawInterval] (empty when $b = \emptyset$ or $b = [0, 0]$).
+rem_euclid_interval(a: RawInterval, b: RawInterval) -> RawInterval = match a {
+  #empty -> #empty,
+  #range(l1, h1) -> match b {
+    #empty -> #empty,
+    #range(_, _) -> match raw_as_singleton(b) {
+      #none -> {
+        max_d = raw_abs(b);
+        hi_from_d = match max_d { #range(_, #finite(d)) -> #finite(v: d - 1), _ -> #posInf };
+        hi = if bound_ge(l1, #finite(v: 0)) then bound_min(hi_from_d, h1) else hi_from_d;
+        raw_closed(#finite(v: 0), hi)
+      },
+      m -> if m == 0 { #empty } else {
+        m_abs = abs(m);
+        match raw_as_singleton(a) {
+          #none -> match l1 {
+            #finite(va) -> match h1 {
+              #finite(vb) -> {
+                qa = floor_div(va, m_abs) else #divByZero -> 0;
+                qb = floor_div(vb, m_abs) else #divByZero -> 1;
+                if qa == qb {
+                  ra = rem_positive(va, m_abs) else #nonPositiveModulus -> 0;
+                  rb = rem_positive(vb, m_abs) else #nonPositiveModulus -> 0;
+                  raw_closed(#finite(v: ra), #finite(v: rb))
+                } else { raw_closed(#finite(v: 0), #finite(v: m_abs - 1)) }
+              },
+              _ -> raw_closed(#finite(v: 0), #finite(v: m_abs - 1)),
+            },
+            _ -> raw_closed(#finite(v: 0), #finite(v: m_abs - 1)),
+          },
+          va -> {
+            r = rem_positive(va, m_abs) else #nonPositiveModulus -> 0;
+            #range(lo: #finite(v: r), hi: #finite(v: r))
+          },
+        }
+      },
+    },
+  },
+};
+
+/// Raises a single `Bound` endpoint to a non-negative integer power [exp], rounding outward
+/// (`round_down == true` toward $-\infty$, else toward $+\infty$) whenever exact exponentiation exceeds
+/// `default_pow_max_bits()`.
+///
+/// ## Params
+/// - [b]: Base endpoint.
+/// - [exp]: Non-negative integer exponent.
+/// - [round_down]: `true` when computing a lower bound, `false` for an upper bound.
+///
+/// ## Returns
+/// Exact or soundly widened power `Bound`.
+local pow_bound(b: Bound, exp: int, round_down: bool) -> Bound = match b {
+  #negInf -> if exp mod 2 == 1 then #negInf else #posInf,
+  #posInf -> #posInf,
+  #finite(n) -> match pow_checked(n, exp, default_pow_max_bits()) {
+    #negExponent -> #finite(v: 0),
+    #expOverflow -> if n < 0 && exp mod 2 == 1 {
+      if round_down then #negInf else #finite(v: -1)
+    } else if round_down { #finite(v: 0) } else { #posInf },
+    v -> #finite(v:),
+  },
+};
+
+/// Computes sound forward integer exponentiation $\text{iv}^{\text{exp}}$ ($0^0 = 1$).
+///
+/// Exact whenever endpoint powers fit within `default_pow_max_bits()`, and conservatively sound (widening
+/// overflowing outer endpoints to $\pm\infty$) otherwise.
+///
+/// ## Params
+/// - [iv]: Base integer interval.
+/// - [exp]: Non-negative exponent.
+///
+/// ## Returns
+/// Sound enclosing power [RawInterval].
+pow_interval(iv: RawInterval, exp: int) -> RawInterval = match iv {
+  #empty -> #empty,
+  #range(lo, hi) -> if exp == 0 { #range(lo: #finite(v: 1), hi: #finite(v: 1)) } else if exp == 1 {
+    iv
+  } else if exp mod 2 == 1 {
+    // Odd powers are monotonically increasing over all of Z.
+    raw_closed(pow_bound(lo, exp, true), pow_bound(hi, exp, false))
+  } else {
+    // Even powers split around 0: non-negative, non-positive, or straddling zero.
+    zero: Bound = #finite(v: 0);
+    if bound_ge(lo, zero) {
+      raw_closed(pow_bound(lo, exp, true), pow_bound(hi, exp, false))
+    } else if bound_le(hi, zero) { raw_closed(pow_bound(hi, exp, true), pow_bound(lo, exp, false)) } else {
+      hi_out = bound_max(pow_bound(lo, exp, false), pow_bound(hi, exp, false));
+      raw_closed(zero, hi_out)
+    }
+  },
+};
+
+/// Binary search partition point over ascending [xs] (`<= target` when [strict], else `< target`).
+///
+/// ## Params
+/// - [xs]: Ascending sorted integer array.
+/// - [target]: Pivot integer.
+/// - [strict]: `true` for `<= target` predicate, `false` for `< target`.
+///
+/// ## Returns
+/// Partition index in $0 \dots \text{xs.len}$.
+local partition_point(xs: [int], target: int, strict: bool) -> int = loop {
+  initial .lo = 0;
+  initial hi = xs.len;
+  while lo < hi;
+  mid = lo + (hi - lo) div 2;
+  v = get_int(xs, mid, 0);
+  go_right = if strict then v <= target else v < target;
+  if go_right {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+}.lo;
+
+/// Landmark-guided Cousot-Cousot widening $a \nabla_L \text{next}$ in $O(\log |L|)$.
+///
+/// ## Params
+/// - [a]: Previous abstract interval.
+/// - [next]: Next iterate interval.
+/// - [landmarks]: Sorted ascending integer thresholds.
+///
+/// ## Returns
+/// Widened [RawInterval].
+widen_with_interval(a: RawInterval, next: RawInterval, landmarks: [int]) -> RawInterval = match a {
+  #empty -> next,
+  #range(l1, h1) -> match next {
+    #empty -> a,
+    #range(l2, h2) -> {
+      // Lower bound retreats to largest landmark <= l2 if l2 < l1.
+      lo = if bound_lt(l2, l1) {
+        match l2 {
+          #finite(v) -> {
+            idx = partition_point(landmarks, v, true);
+            if idx > 0 then #finite(v: get_int(landmarks, idx - 1, 0)) else #negInf
+          },
+          _ -> #negInf,
+        }
+      } else { l1 };
+      // Upper bound advances to smallest landmark >= h2 if h2 > h1.
+      hi = if bound_gt(h2, h1) {
+        match h2 {
+          #finite(v) -> {
+            idx = partition_point(landmarks, v, false);
+            if idx < landmarks.len then #finite(v: get_int(landmarks, idx, 0)) else #posInf
+          },
+          _ -> #posInf,
+        }
+      } else { h1 };
+      #range(lo:, hi:)
+    },
+  },
+};

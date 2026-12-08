@@ -1,0 +1,445 @@
+//! Exact outward-rounded IEEE 754 endpoint arithmetic (`+`, `*`, `/`) for `FloatInterval`.
+//!
+//! Mirrors `crates/zed-domains/src/float_interval/ops.rs` line-by-line, handling subnormal residuals, finite
+//! overflow/underflow, signed zeros, and `0 / 0` / `Inf / Inf` NaN propagation without inward rounding across
+//! `f64`, `f32`, `f16`, and `bf16`.
+
+import domains.core_float_arith.{
+  f64_abs_ge,
+  f64_add_rn,
+  f64_bits_is_finite,
+  f64_bits_is_zero,
+  f64_cmp_numeric,
+  f64_decompose_nonzero,
+  f64_div_rn,
+  f64_mul_rn,
+  f64_sub_rn,
+};
+
+import domains.core_float_bits.{
+  FloatKind,
+  bits_is_infinite,
+  bits_is_nan,
+  bits_is_sign_negative,
+  bits_next_down,
+  bits_next_up,
+  f64_max_finite_bits,
+  f64_neg_inf_bits,
+  f64_pos_inf_bits,
+  f64_sign_bit,
+};
+
+import domains.core_num.{Ordering, int_cmp, ordering_rev};
+
+import domains.float_interval.carrier.{
+  CanonFloat,
+  FloatInterval,
+  cf_from_f64_down,
+  cf_from_f64_up,
+  cf_ge,
+  cf_gt,
+  cf_le,
+  cf_lt,
+  cf_max,
+  cf_min,
+  cf_neg_inf,
+  cf_neg_zero,
+  cf_pos_inf,
+  cf_pos_zero,
+  cf_to_f64_bits,
+};
+
+/// Compares exact magnitude $|x \cdot y|$ against $|\text{target}|$ for finite nonzero `f64`s.
+///
+/// ## Params
+/// - [x]: First factor `f64` bits.
+/// - [y]: Second factor `f64` bits.
+/// - [target]: Target `f64` bits.
+///
+/// ## Returns
+/// [#lt], [#eq], or [#gt] for $|x \cdot y| \lesseqgtr |\text{target}|$.
+local cmp_abs_product(x: int, y: int, target: int) -> Ordering {
+  dx = f64_decompose_nonzero(x);
+  dy = f64_decompose_nonzero(y);
+  dt = f64_decompose_nonzero(target);
+  prod = dx.mant * dy.mant;
+  shift = dt.exp - (dx.exp + dy.exp);
+  if shift >= 0 {
+    // Compare prod against dt.mant * 2^shift (cap enormous shifts cleanly: 2^120 > prod).
+    if shift > 120 then #lt else int_cmp(prod, shl(dt.mant, shift))
+  } else {
+    neg_sh = -shift;
+    if neg_sh > 120 then #gt else int_cmp(shl(prod, neg_sh), dt.mant)
+  }
+}
+
+/// Returns `(down, up)` `f64` bit bounds enclosing a finite overflow of sign [negative].
+///
+/// ## Params
+/// - [negative]: `true` when the overflowed value is negative.
+///
+/// ## Returns
+/// `(-Inf, -f64::MAX)` when negative, else `(f64::MAX, +Inf)`.
+local finite_overflow_f64(negative: bool) -> (int, int) = if negative then (
+  f64_neg_inf_bits(),
+  bitOr(f64_sign_bit(), f64_max_finite_bits()),
+) else (f64_max_finite_bits(), f64_pos_inf_bits());
+
+/// Returns `(down, up)` `f64` bit bounds enclosing a finite underflow to zero of sign [negative].
+///
+/// ## Params
+/// - [negative]: `true` when the underflowed value is negative.
+///
+/// ## Returns
+/// `((-0.0).next_down(), -0.0)` when negative, else `(+0.0, (+0.0).next_up())`.
+local finite_underflow_f64(negative: bool) -> (int, int) = if negative then (
+  bits_next_down(#f64, f64_sign_bit()),
+  f64_sign_bit(),
+) else (0, bits_next_up(#f64, 0));
+
+/// Dekker's overflow-free `FastTwoSum` rounding residual for finite `af`, `bf`, and `s = RN(af + bf)`.
+///
+/// ## Params
+/// - [af]: First addend `f64` bits.
+/// - [bf]: Second addend `f64` bits.
+/// - [s]: Rounded sum `f64` bits.
+///
+/// ## Returns
+/// Exact rounding error `small - (s - big)` as `f64` bits.
+local fast_two_sum_err(af: int, bf: int, s: int) -> int {
+  (big, small) = if f64_abs_ge(af, bf) then (af, bf) else (bf, af);
+  f64_sub_rn(small, f64_sub_rn(s, big))
+}
+
+/// Computes outward-down `f64` sum `af + bf` rounded toward $-\infty$.
+///
+/// ## Params
+/// - [af]: Left `f64` bits.
+/// - [bf]: Right `f64` bits.
+///
+/// ## Returns
+/// Lower-bound `f64` bit pattern.
+local add_f64_down(af: int, bf: int) -> int = if af == f64_neg_inf_bits() || bf == f64_neg_inf_bits() {
+  f64_neg_inf_bits()
+} else if af == f64_pos_inf_bits() || bf == f64_pos_inf_bits() { f64_pos_inf_bits() } else {
+  s = f64_add_rn(af, bf);
+  if !f64_bits_is_finite(s) {
+    (lo, _) = finite_overflow_f64(bits_is_sign_negative(#f64, s));
+    lo
+  } else if f64_cmp_numeric(fast_two_sum_err(af, bf, s), 0) < 0 { bits_next_down(#f64, s) } else { s }
+};
+
+/// Computes outward-up `f64` sum `af + bf` rounded toward $+\infty$.
+///
+/// ## Params
+/// - [af]: Left `f64` bits.
+/// - [bf]: Right `f64` bits.
+///
+/// ## Returns
+/// Upper-bound `f64` bit pattern.
+local add_f64_up(af: int, bf: int) -> int = if af == f64_pos_inf_bits() || bf == f64_pos_inf_bits() {
+  f64_pos_inf_bits()
+} else if af == f64_neg_inf_bits() || bf == f64_neg_inf_bits() { f64_neg_inf_bits() } else {
+  s = f64_add_rn(af, bf);
+  if !f64_bits_is_finite(s) {
+    (_, hi) = finite_overflow_f64(bits_is_sign_negative(#f64, s));
+    hi
+  } else if f64_cmp_numeric(fast_two_sum_err(af, bf, s), 0) > 0 { bits_next_up(#f64, s) } else { s }
+};
+
+/// Given nearest-rounded finite nonzero [approx] and exact $|\text{exact}| \lesseqgtr |\text{approx}|$,
+/// returns `(down, up)` enclosing the exact real value.
+///
+/// ## Params
+/// - [approx]: Nearest-rounded finite nonzero `f64` bits.
+/// - [exact_vs_approx_mag]: Comparison of exact magnitude against $|approx|$.
+///
+/// ## Returns
+/// Enclosing `(down_bits, up_bits)` pair.
+local outward_from_mag_cmp(approx: int, exact_vs_approx_mag: Ordering) -> (int, int) {
+  neg = bits_is_sign_negative(#f64, approx);
+  match exact_vs_approx_mag {
+    #eq -> (approx, approx),
+    #lt -> if neg then (approx, bits_next_up(#f64, approx)) else (bits_next_down(#f64, approx), approx),
+    #gt -> if neg then (bits_next_down(#f64, approx), approx) else (approx, bits_next_up(#f64, approx)),
+  }
+}
+
+/// Computes `(down, up)` `f64` bounds enclosing `af * bf`, or [#none] when `0 * Inf` yields NaN.
+///
+/// ## Params
+/// - [af]: Left factor `f64` bits.
+/// - [bf]: Right factor `f64` bits.
+///
+/// ## Returns
+/// `(down_bits, up_bits)` or [#none].
+local mul_f64_bounds(af: int, bf: int) -> (int, int) | #none {
+  p = f64_mul_rn(af, bf);
+  if bits_is_nan(#f64, p) { #none } else if !f64_bits_is_finite(p) {
+    if bits_is_infinite(#f64, af) || bits_is_infinite(#f64, bf) then (p, p) else finite_overflow_f64(
+      bits_is_sign_negative(#f64, p),
+    )
+  } else if f64_bits_is_zero(p) {
+    if f64_bits_is_zero(af) || f64_bits_is_zero(bf) then (p, p) else finite_underflow_f64(
+      bits_is_sign_negative(#f64, p),
+    )
+  } else { outward_from_mag_cmp(p, cmp_abs_product(af, bf, p)) }
+}
+
+/// Computes `(down, up)` `f64` bounds enclosing `af / bf`, or [#none] when `0/0` or `Inf/Inf` yields NaN.
+///
+/// ## Params
+/// - [af]: Dividend `f64` bits.
+/// - [bf]: Divisor `f64` bits.
+///
+/// ## Returns
+/// `(down_bits, up_bits)` or [#none].
+local div_f64_bounds(af: int, bf: int) -> (int, int) | #none {
+  q = f64_div_rn(af, bf);
+  if bits_is_nan(#f64, q) { #none } else if !f64_bits_is_finite(q) {
+    if bits_is_infinite(#f64, af) || f64_bits_is_zero(bf) then (q, q) else finite_overflow_f64(
+      bits_is_sign_negative(#f64, q),
+    )
+  } else if f64_bits_is_zero(q) {
+    if f64_bits_is_zero(af) || bits_is_infinite(#f64, bf) then (q, q) else finite_underflow_f64(
+      bits_is_sign_negative(#f64, q),
+    )
+  } else {
+    // |af / bf| vs |q| has the reverse ordering of |q * bf| vs |af|.
+    outward_from_mag_cmp(q, ordering_rev(cmp_abs_product(q, bf, af)))
+  }
+}
+
+/// Outward-down addition of two canonical endpoints in their shared carrier precision.
+///
+/// ## Params
+/// - [a]: Left endpoint.
+/// - [b]: Right endpoint.
+///
+/// ## Returns
+/// Rounded-down sum endpoint.
+add_endpoint_down(a: CanonFloat, b: CanonFloat) -> CanonFloat = cf_from_f64_down(
+  a.kind,
+  add_f64_down(cf_to_f64_bits(a), cf_to_f64_bits(b)),
+);
+
+/// Outward-up addition of two canonical endpoints in their shared carrier precision.
+///
+/// ## Params
+/// - [a]: Left endpoint.
+/// - [b]: Right endpoint.
+///
+/// ## Returns
+/// Rounded-up sum endpoint.
+add_endpoint_up(a: CanonFloat, b: CanonFloat) -> CanonFloat = cf_from_f64_up(
+  a.kind,
+  add_f64_up(cf_to_f64_bits(a), cf_to_f64_bits(b)),
+);
+
+/// Outward `(down, up)` product bounds for two canonical endpoints, or [#none] on NaN.
+///
+/// ## Params
+/// - [a]: Left factor endpoint.
+/// - [b]: Right factor endpoint.
+///
+/// ## Returns
+/// Enclosing `(down, up)` pair or [#none].
+mul_endpoint_bounds(a: CanonFloat, b: CanonFloat) -> (CanonFloat, CanonFloat) | #none = match mul_f64_bounds(
+  cf_to_f64_bits(a),
+  cf_to_f64_bits(b),
+) {
+  #none -> #none,
+  (d, u) -> (cf_from_f64_down(a.kind, d), cf_from_f64_up(a.kind, u)),
+};
+
+/// Outward `(down, up)` quotient bounds for two canonical endpoints, or [#none] on NaN.
+///
+/// ## Params
+/// - [a]: Dividend endpoint.
+/// - [b]: Divisor endpoint.
+///
+/// ## Returns
+/// Enclosing `(down, up)` pair or [#none].
+div_endpoint_bounds(a: CanonFloat, b: CanonFloat) -> (CanonFloat, CanonFloat) | #none = match div_f64_bounds(
+  cf_to_f64_bits(a),
+  cf_to_f64_bits(b),
+) {
+  #none -> #none,
+  (d, u) -> (cf_from_f64_down(a.kind, d), cf_from_f64_up(a.kind, u)),
+};
+
+/// Helper checking whether [iv] contains canonical non-NaN value [v].
+///
+/// ## Params
+/// - [iv]: Target float interval.
+/// - [v]: Non-NaN canonical float.
+///
+/// ## Returns
+/// `true` iff `iv.has_bounds && lo <= v <= hi`.
+local fiv_has_non_nan(iv: FloatInterval, v: CanonFloat) -> bool = iv.has_bounds
+  && cf_le(CanonFloat(kind: iv.kind, bits: iv.lo_bits), v)
+  && cf_le(v, CanonFloat(kind: iv.kind, bits: iv.hi_bits));
+
+/// Expands `(lo, hi)` to cover signed-zero products arising when [zero_side] contains $\pm 0.0$ and the other
+/// interval `[ol, oh]` contains finite negative or positive values.
+///
+/// ## Params
+/// - [zero_side]: Operand interval tested for `-0.0` / `+0.0`.
+/// - [ol]: Lower bound of the other operand.
+/// - [oh]: Upper bound of the other operand.
+/// - [lo]: Running lower bound.
+/// - [hi]: Running upper bound.
+///
+/// ## Returns
+/// Updated `(lo, hi)` bounds.
+include_zero_products(
+  zero_side: FloatInterval,
+  ol: CanonFloat,
+  oh: CanonFloat,
+  lo: CanonFloat,
+  hi: CanonFloat,
+) -> (CanonFloat, CanonFloat) {
+  k = zero_side.kind;
+  has_fin_neg = cf_le(ol, cf_neg_zero(k)) && cf_gt(oh, cf_neg_inf(k));
+  has_fin_pos = cf_ge(oh, cf_pos_zero(k)) && cf_lt(ol, cf_pos_inf(k));
+  may_pz = fiv_has_non_nan(zero_side, cf_pos_zero(k));
+  may_nz = fiv_has_non_nan(zero_side, cf_neg_zero(k));
+  prod_neg_zero = may_pz && has_fin_neg || may_nz && has_fin_pos;
+  prod_pos_zero = may_pz && has_fin_pos || may_nz && has_fin_neg;
+  lo1 = if prod_neg_zero then cf_min(lo, cf_neg_zero(k)) else lo;
+  hi1 = if prod_neg_zero then cf_max(hi, cf_neg_zero(k)) else hi;
+  lo2 = if prod_pos_zero then cf_min(lo1, cf_pos_zero(k)) else lo1;
+  hi2 = if prod_pos_zero then cf_max(hi1, cf_pos_zero(k)) else hi1;
+  (lo2, hi2)
+}
+
+/// Ensures signed-zero quotients ($\text{finite} / \pm\infty$) are included even when both numerator
+/// endpoints are $\pm\infty$ (so corners hit $\infty / \infty = \text{NaN}$).
+///
+/// ## Params
+/// - [l1]: Numerator lower endpoint.
+/// - [h1]: Numerator upper endpoint.
+/// - [rhs]: Divisor interval.
+/// - [lo]: Running lower bound.
+/// - [hi]: Running upper bound.
+///
+/// ## Returns
+/// Updated `(lo, hi)` bounds.
+local include_inf_div_zeros(
+  l1: CanonFloat,
+  h1: CanonFloat,
+  rhs: FloatInterval,
+  lo: CanonFloat,
+  hi: CanonFloat,
+) -> (CanonFloat, CanonFloat) {
+  k = rhs.kind;
+  has_fin_neg = cf_le(l1, cf_neg_zero(k)) && cf_gt(h1, cf_neg_inf(k));
+  has_fin_pos = cf_ge(h1, cf_pos_zero(k)) && cf_lt(l1, cf_pos_inf(k));
+  may_pi = fiv_has_non_nan(rhs, cf_pos_inf(k));
+  may_ni = fiv_has_non_nan(rhs, cf_neg_inf(k));
+  quot_neg_zero = may_pi && has_fin_neg || may_ni && has_fin_pos;
+  quot_pos_zero = may_pi && has_fin_pos || may_ni && has_fin_neg;
+  lo1 = if quot_neg_zero then cf_min(lo, cf_neg_zero(k)) else lo;
+  hi1 = if quot_neg_zero then cf_max(hi, cf_neg_zero(k)) else hi;
+  lo2 = if quot_pos_zero then cf_min(lo1, cf_pos_zero(k)) else lo1;
+  hi2 = if quot_pos_zero then cf_max(hi1, cf_pos_zero(k)) else hi1;
+  (lo2, hi2)
+}
+
+/// Folds one quotient corner `(a, b)` into running `(lo, hi)` bounds.
+///
+/// ## Params
+/// - [a]: Numerator endpoint.
+/// - [b]: Divisor endpoint.
+/// - [lo]: Running lower bound.
+/// - [hi]: Running upper bound.
+///
+/// ## Returns
+/// Updated `(lo, hi)` bounds.
+local fold_div_corner(a: CanonFloat, b: CanonFloat, lo: CanonFloat, hi: CanonFloat) -> (
+  CanonFloat,
+  CanonFloat,
+) = match div_endpoint_bounds(a, b) { #none -> (lo, hi), (d, u) -> (cf_min(lo, d), cf_max(hi, u)) };
+
+/// Folds all four division corners over one sign-restricted divisor piece `[dl, dh]`.
+///
+/// ## Params
+/// - [l1]: Numerator lower bound.
+/// - [h1]: Numerator upper bound.
+/// - [dl]: Divisor piece lower bound.
+/// - [dh]: Divisor piece upper bound.
+/// - [lo]: Running lower bound.
+/// - [hi]: Running upper bound.
+///
+/// ## Returns
+/// Updated `(lo, hi)` bounds.
+local fold_div_piece(
+  l1: CanonFloat,
+  h1: CanonFloat,
+  dl: CanonFloat,
+  dh: CanonFloat,
+  lo: CanonFloat,
+  hi: CanonFloat,
+) -> (CanonFloat, CanonFloat) {
+  (lo1, hi1) = fold_div_corner(l1, dl, lo, hi);
+  (lo2, hi2) = fold_div_corner(l1, dh, lo1, hi1);
+  (lo3, hi3) = fold_div_corner(h1, dl, lo2, hi2);
+  fold_div_corner(h1, dh, lo3, hi3)
+}
+
+/// Sound outward-rounded forward division `lhs / rhs` across all four IEEE 754 carriers.
+///
+/// Explicitly tracks $0 / 0$, $\infty / \infty$, signed zeros, and divisors touching or straddling $\pm 0.0$.
+///
+/// ## Params
+/// - [lhs]: Dividend `FloatInterval`.
+/// - [rhs]: Divisor `FloatInterval` (same precision as [lhs]).
+///
+/// ## Returns
+/// Sound enclosing quotient `FloatInterval`.
+div_interval(lhs: FloatInterval, rhs: FloatInterval) -> FloatInterval {
+  k = lhs.kind;
+  if !lhs.has_bounds && !lhs.may_nan || !rhs.has_bounds && !rhs.may_nan {
+    FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan: false)
+  } else {
+    may_nan0 = lhs.may_nan || rhs.may_nan;
+    if !lhs.has_bounds || !rhs.has_bounds {
+      FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan: may_nan0)
+    } else {
+      l1 = CanonFloat(kind: k, bits: lhs.lo_bits);
+      h1 = CanonFloat(kind: k, bits: lhs.hi_bits);
+      l2 = CanonFloat(kind: k, bits: rhs.lo_bits);
+      h2 = CanonFloat(kind: k, bits: rhs.hi_bits);
+      a_zero = fiv_has_non_nan(lhs, cf_neg_zero(k)) || fiv_has_non_nan(lhs, cf_pos_zero(k));
+      b_zero = fiv_has_non_nan(rhs, cf_neg_zero(k)) || fiv_has_non_nan(rhs, cf_pos_zero(k));
+      a_inf = fiv_has_non_nan(lhs, cf_neg_inf(k)) || fiv_has_non_nan(lhs, cf_pos_inf(k));
+      b_inf = fiv_has_non_nan(rhs, cf_neg_inf(k)) || fiv_has_non_nan(rhs, cf_pos_inf(k));
+      may_nan = may_nan0 || a_zero && b_zero || a_inf && b_inf;
+      // Intersect divisor with [-Inf, -0.0] and [+0.0, +Inf] separately to avoid discontinuity at 0.
+      neg_lo = cf_max(l2, cf_neg_inf(k));
+      neg_hi = cf_min(h2, cf_neg_zero(k));
+      pos_lo = cf_max(l2, cf_pos_zero(k));
+      pos_hi = cf_min(h2, cf_pos_inf(k));
+      (lo1, hi1) = if cf_le(neg_lo, neg_hi) then fold_div_piece(
+        l1,
+        h1,
+        neg_lo,
+        neg_hi,
+        cf_pos_inf(k),
+        cf_neg_inf(k),
+      ) else (cf_pos_inf(k), cf_neg_inf(k));
+      (lo2, hi2) = if cf_le(pos_lo, pos_hi) then fold_div_piece(l1, h1, pos_lo, pos_hi, lo1, hi1) else (
+        lo1,
+        hi1,
+      );
+      (lo3, hi3) = include_inf_div_zeros(l1, h1, rhs, lo2, hi2);
+      if cf_le(lo3, hi3) then FloatInterval(
+        kind: k,
+        has_bounds: true,
+        lo_bits: lo3.bits,
+        hi_bits: hi3.bits,
+        may_nan:,
+      ) else FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan: true)
+    }
+  }
+}

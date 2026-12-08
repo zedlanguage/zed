@@ -1,0 +1,337 @@
+//! Layer-0 arbitrary-precision integer number theory (`domains.core_num`), matching `crates/zed-num`
+//! semantics 1-to-1 for standalone `SyntaxMode::DotAssign` compilation prior to workspace-wide `selfhost.num`
+//! wiring.
+//!
+//! Provides exact floor/ceiling division, Euclidean modulo, iterative GCD and extended GCD, bit-width-checked
+//! LCM, Chinese Remainder Theorem (`crt`), and checked exponentiation.
+
+/// Default maximum combined congruence modulus bit width (`4096` bits).
+///
+/// ## Returns
+/// Default bit-width limit for [crt] and [lcm_checked].
+default_crt_max_bits() -> int = 4096;
+
+/// Default maximum bit width accepted by checked integer exponentiation (`2^20` bits).
+///
+/// ## Returns
+/// Default bit-width limit for [pow_checked].
+default_pow_max_bits() -> int = 1048576;
+
+/// Three-way total ordering result for exact numeric and bound comparisons.
+///
+/// ## Variants
+/// - [#lt]: Left operand is strictly less than right operand.
+/// - [#eq]: Operands are mathematically equal.
+/// - [#gt]: Left operand is strictly greater than right operand.
+type Ordering = #lt | #eq | #gt;
+
+/// Result of the extended Euclidean algorithm satisfying $a \cdot x + b \cdot y = g$ with
+/// $g = \gcd(|a|, |b|) \ge 0$.
+///
+/// ## Fields
+/// - [g]: Non-negative greatest common divisor.
+/// - [x]: Bezout coefficient for the first operand.
+/// - [y]: Bezout coefficient for the second operand.
+struct EgcdResult { g: int, x: int, y: int }
+
+/// Outcome of the refusal-safe two-congruence Chinese Remainder Theorem solver.
+///
+/// ## Variants
+/// - [#crtOk]: Consistent combined congruence $x \equiv \text{rem} \pmod{\text{modulus}}$.
+/// - [#crtNone]: Input congruences have empty intersection.
+/// - [#crtOverflow]: Combined modulus $\operatorname{lcm}(m_1, m_2)$ exceeds `max_bits`.
+/// - [#crtNonPos]: At least one input modulus is non-positive ($m_i \le 0$).
+type CrtOutcome = #crtOk(rem: int, modulus: int) | #crtNone | #crtOverflow(max_bits: int) | #crtNonPos;
+
+/// Compares two arbitrary-precision integers under standard total order.
+///
+/// ## Params
+/// - [a]: Left integer.
+/// - [b]: Right integer.
+///
+/// ## Returns
+/// [#lt], [#eq], or [#gt] according to $a \lesseqgtr b$.
+int_cmp(a: int, b: int) -> Ordering = if a < b then #lt else if a > b then #gt else #eq;
+
+/// Reverses a three-way [Ordering] (`#lt <-> #gt`, `#eq -> #eq`).
+///
+/// ## Params
+/// - [o]: Ordering to invert.
+///
+/// ## Returns
+/// Reversed ordering.
+ordering_rev(o: Ordering) -> Ordering = match o { #lt -> #gt, #eq -> #eq, #gt -> #lt };
+
+/// Formats an arbitrary-precision integer as decimal ASCII text.
+///
+/// ## Params
+/// - [n]: Integer to format.
+///
+/// ## Returns
+/// Canonical decimal string without leading zeros (except `"0"`).
+int_to_str(n: int) -> Utf8String = if n == 0 then "0" else if n < 0 then "-"
+  ++ nat_to_str(-n) else nat_to_str(n);
+
+/// Formats a strictly positive integer as decimal ASCII digits in $O(\log_{10} n)$.
+///
+/// ## Params
+/// - [n]: Strictly positive integer.
+///
+/// ## Returns
+/// Non-empty decimal digit string.
+local nat_to_str(n: int) -> Utf8String = loop {
+  // Accumulate least-significant decimal digits right-to-left.
+  initial rem = n;
+  initial .out: Utf8String = "";
+  while rem > 0;
+  digit = rem mod 10;
+  ch = from_codepoint(48 + digit);
+  out' = ch ++ out;
+  rem' = rem div 10;
+}.out;
+
+/// Computes the exact binary bit length $\lfloor \log_2 |n| \rfloor + 1$ (`0` for `0`).
+///
+/// Strips 64-bit limbs coarsely before finishing the low limb bit-by-bit.
+///
+/// ## Params
+/// - [n]: Arbitrary-precision integer.
+///
+/// ## Returns
+/// Exact number of significant bits of $|n|$ (`0` when $n = 0$).
+int_bit_len(n: int) -> int {
+  mag = abs(n);
+  if mag == 0 { 0 } else {
+    // Coarsely strip 64-bit limbs until the remaining value fits below 2^64.
+    limb_limit = shl(1, 64);
+    coarse = loop {
+      initial .cur = mag;
+      initial .bits = 0;
+      while cur >= limb_limit;
+      cur' = shr(cur, 64);
+      bits' = bits + 64;
+    };
+    // Finish the remaining low limb (< 64 bits) one bit at a time.
+    loop {
+      initial rem = coarse.cur;
+      initial .total = coarse.bits;
+      while rem > 0;
+      rem' = shr(rem, 1);
+      total' = total + 1;
+    }.total
+  }
+}
+
+/// Computes exact mathematical floor division $\lfloor a / b \rfloor$.
+///
+/// Uses Zed's Euclidean `div` for positive divisors and negates both operands when $b < 0$ via
+/// $\lfloor a / b \rfloor = \lfloor (-a) / (-b) \rfloor$.
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Divisor.
+///
+/// ## Returns
+/// Exact floor quotient $\lfloor a / b \rfloor$.
+///
+/// ## Fails
+/// - [#divByZero]: When [b] equals `0`.
+floor_div(a: int, b: int) -> int | #divByZero = if b == 0 then #divByZero else if b > 0 then a div b else -a
+  div -b;
+
+/// Computes exact mathematical ceiling division $\lceil a / b \rceil$.
+///
+/// Uses the identity $\lceil a / b \rceil = -\lfloor (-a) / b \rfloor$.
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Divisor.
+///
+/// ## Returns
+/// Exact ceiling quotient $\lceil a / b \rceil$.
+///
+/// ## Fails
+/// - [#divByZero]: When [b] equals `0`.
+ceil_div(a: int, b: int) -> int | #divByZero = if b == 0 then #divByZero else if b > 0 then -(-a
+  div b) else -(a div -b);
+
+/// Computes the canonical non-negative Euclidean remainder $a \bmod m \in [0, m - 1]$.
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [m]: Strictly positive modulus.
+///
+/// ## Returns
+/// Unique integer $r \in [0, m - 1]$ with $a \equiv r \pmod{m}$.
+///
+/// ## Fails
+/// - [#nonPositiveModulus]: When $m \le 0$.
+rem_positive(a: int, m: int) -> int | #nonPositiveModulus = if m <= 0 then #nonPositiveModulus else a mod m;
+
+/// Computes the non-negative greatest common divisor $\gcd(|a|, |b|)$ with $\gcd(0, 0) = 0$.
+///
+/// Runs iteratively in $O(\log \min(|a|, |b|))$ steps.
+///
+/// ## Params
+/// - [a]: First integer.
+/// - [b]: Second integer.
+///
+/// ## Returns
+/// Non-negative greatest common divisor.
+int_gcd(a: int, b: int) -> int = loop {
+  initial .x = abs(a);
+  initial y = abs(b);
+  while y > 0;
+  // Euclidean reduction step preserving gcd(x, y).
+  next_y = x mod y else #divByZero -> 0;
+  x' = y;
+  y' = next_y;
+}.x;
+
+/// Computes the extended Euclidean triple $(g, x, y)$ with $a x + b y = g \ge 0$.
+///
+/// Mirrors `zed_num::arith::egcd` bit-for-bit: reduces $|a|, |b|$ iteratively and restores input signs on
+/// exit.
+///
+/// ## Params
+/// - [a]: First integer.
+/// - [b]: Second integer.
+///
+/// ## Returns
+/// [EgcdResult] with `g == int_gcd(a, b)` and `a * x + b * y == g`.
+int_egcd(a: int, b: int) -> EgcdResult {
+  // Run iterative Euclidean descent on non-negative magnitudes.
+  st = loop {
+    initial .old_r = abs(a);
+    initial r = abs(b);
+    initial .old_s = 1;
+    initial s = 0;
+    initial .old_t = 0;
+    initial t = 1;
+    while r > 0;
+    q = old_r div r else #divByZero -> 0;
+    next_r = old_r - q * r;
+    next_s = old_s - q * s;
+    next_t = old_t - q * t;
+    old_r' = r;
+    r' = next_r;
+    old_s' = s;
+    s' = next_s;
+    old_t' = t;
+    t' = next_t;
+  };
+  // Restore input signs on the Bezout coefficients.
+  x_out = if a < 0 then -st.old_s else st.old_s;
+  y_out = if b < 0 then -st.old_t else st.old_t;
+  EgcdResult(g: st.old_r, x: x_out, y: y_out)
+}
+
+/// Computes $\operatorname{lcm}(|a|, |b|)$ with an upfront bit-width overflow check.
+///
+/// Mirrors `zed_num::arith::lcm_checked`, rejecting oversized products before allocation.
+///
+/// ## Params
+/// - [a]: First integer.
+/// - [b]: Second integer.
+/// - [max_bits]: Maximum permitted bit length of the result.
+///
+/// ## Returns
+/// Non-negative least common multiple (`0` when either operand is `0`).
+///
+/// ## Fails
+/// - [#modulusOverflow]: When either operand or the LCM exceeds [max_bits].
+lcm_checked(a: int, b: int, max_bits: int) -> int | #modulusOverflow = if a == 0 || b == 0 {
+  0
+} else if int_bit_len(a) > max_bits || int_bit_len(b) > max_bits { #modulusOverflow } else {
+  g = int_gcd(a, b);
+  a_div_g = floor_div(a, g) else #divByZero -> 0;
+  // Lower bound on bit length of |(a / g) * b| avoids oversized multiplication.
+  min_bits = int_bit_len(a_div_g) + int_bit_len(b) - 1;
+  if min_bits > max_bits { #modulusOverflow } else {
+    res = abs(a_div_g * b);
+    if int_bit_len(res) > max_bits then #modulusOverflow else res
+  }
+};
+
+/// Solves two congruences $x \equiv r_1 \pmod{m_1}$ and $x \equiv r_2 \pmod{m_2}$ with explicit bit-width
+/// enforcement (`max_bits`).
+///
+/// Supports both coprime and non-coprime positive moduli, mirroring `zed_num::arith::crt` bit-for-bit.
+///
+/// ## Params
+/// - [r1]: First residue.
+/// - [m1]: First positive modulus.
+/// - [r2]: Second residue.
+/// - [m2]: Second positive modulus.
+/// - [max_bits]: Maximum permitted bit width of $\operatorname{lcm}(m_1, m_2)$.
+///
+/// ## Returns
+/// [CrtOutcome] describing the combined congruence, empty intersection, or overflow.
+crt(r1: int, m1: int, r2: int, m2: int, max_bits: int) -> CrtOutcome = if m1 <= 0 || m2 <= 0 {
+  #crtNonPos
+} else if int_bit_len(m1) > max_bits || int_bit_len(m2) > max_bits { #crtOverflow(max_bits:) } else {
+  // Canonicalize input residues into [0, m_i).
+  r1_norm = r1 mod m1;
+  r2_norm = r2 mod m2;
+  eg = int_egcd(m1, m2);
+  diff = r2_norm - r1_norm;
+  if (diff mod eg.g else #divByZero -> 1) != 0 { #crtNone } else {
+    m1_div_g = m1 div eg.g else #divByZero -> 1;
+    m2_div_g = m2 div eg.g else #divByZero -> 1;
+    min_bits = int_bit_len(m1_div_g) + int_bit_len(m2) - 1;
+    if min_bits > max_bits { #crtOverflow(max_bits:) } else {
+      combined_mod = m1_div_g * m2;
+      if int_bit_len(combined_mod) > max_bits { #crtOverflow(max_bits:) } else {
+        step = diff div eg.g else #divByZero -> 0;
+        k = step * eg.x mod m2_div_g else #divByZero -> 0;
+        residue = (r1_norm + m1 * k) mod combined_mod else #divByZero -> 0;
+        #crtOk(rem: residue, modulus: combined_mod)
+      }
+    }
+  }
+};
+
+/// Computes checked integer exponentiation $\text{base}^{\text{exp}}$ ($0^0 = 1$) guarded by [max_bits] so
+/// unbounded powers never exhaust memory.
+///
+/// Mirrors `zed_num::int::convert::int_pow_checked` bit-for-bit.
+///
+/// ## Params
+/// - [base]: Arbitrary-precision integer base.
+/// - [exp]: Non-negative exponent.
+/// - [max_bits]: Maximum permitted bit length of intermediate and final values.
+///
+/// ## Returns
+/// Exact power $\text{base}^{\text{exp}}$.
+///
+/// ## Fails
+/// - [#negExponent]: When [exp] is strictly negative.
+/// - [#expOverflow]: When the exact result would exceed [max_bits] bits.
+pow_checked(base: int, exp: int, max_bits: int) -> int | #negExponent | #expOverflow = if exp < 0 {
+  #negExponent
+} else if exp == 0 { if max_bits <= 0 then #expOverflow else 1 } else if base == 0 { 0 } else if base == 1 {
+  if max_bits <= 0 then #expOverflow else 1
+} else if base == -1 { if max_bits <= 0 then #expOverflow else if exp mod 2 != 0 then -1 else 1 } else {
+  // Exact lower bound 1 + (bit_len(base) - 1) * exp rejects guaranteed overflows upfront.
+  b_bits = int_bit_len(base);
+  step = max(b_bits - 1, 1);
+  if step * exp + 1 > max_bits { #expOverflow } else {
+    st = loop {
+      initial .acc = 1;
+      initial cur = base;
+      initial rem = exp;
+      initial .over = false;
+      while rem > 0 && !over;
+      next_acc = if rem mod 2 != 0 then acc * cur else acc;
+      acc_over = rem mod 2 != 0 && int_bit_len(next_acc) > max_bits;
+      next_rem = shr(rem, 1);
+      next_cur = if !acc_over && next_rem > 0 then cur * cur else cur;
+      cur_over = !acc_over && next_rem > 0 && int_bit_len(next_cur) > max_bits;
+      acc' = next_acc;
+      cur' = next_cur;
+      rem' = next_rem;
+      over' = acc_over || cur_over;
+    };
+    if st.over then #expOverflow else st.acc
+  }
+};

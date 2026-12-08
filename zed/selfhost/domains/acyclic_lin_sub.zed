@@ -1,0 +1,414 @@
+//! Fixpoint singleton substitution and integer-equality normalization for `domains.acyclic_lin`
+//! (`domains.acyclic_lin_sub`).
+//!
+//! Mirrors `substitute_singletons_fixpoint`, `build_active_rows`, and `normalize_int_eq` from
+//! `crates/zed-domains/src/acyclic_lin_tree.rs` line-by-line in $O(V + E)$ using CSR incidence tables and an
+//! explicit index-head Kahn queue.
+
+import domains.acyclic_lin_unary.{
+  ActiveRow,
+  OptIntEq,
+  empty_linear_constraint,
+  empty_linear_term,
+  get_iv,
+  tighten_unary,
+};
+
+import domains.constraint.{LinearConstraint, LinearTerm};
+
+import domains.core_ds.{get_bool, get_int, repeat_bool, repeat_int, set_bool, set_int};
+
+import domains.core_num.{default_crt_max_bits, floor_div, int_gcd, lcm_checked, rem_positive};
+
+import domains.core_rat.{Rat, rat_from_int, rat_mul, rat_sub, rat_zero};
+
+import domains.interval.{Interval, iv_as_singleton};
+
+import domains.refusal.{DomainRefusal, refusal_modulus_overflow};
+
+/// Outcome of [normalize_int_eq].
+///
+/// ## Variants
+/// - [#normSome]: Primitive integer equation `(coeffs, rhs_int)`.
+/// - [#normUnsat]: $\gcd(|a_i|) \nmid b$ (exact integer unsatisfiability).
+/// - [#normErr]: Denominator LCM exceeded `default_crt_max_bits()`.
+local type NormEqOut = #normSome(coeffs: [int], rhs_int: int) | #normUnsat | #normErr(err: DomainRefusal);
+
+/// Outcome of [substitute_singletons_fixpoint] and [build_active_rows].
+///
+/// ## Variants
+/// - [#subActive]: Surviving non-singleton `rows` paired with tightened `bounds`.
+/// - [#subUnsat]: Exact integer unsatisfiability discovered during substitution/normalization.
+/// - [#subErr]: Deterministic modulus-overflow refusal.
+type SubFixpointOut = #subActive(bounds: [Interval], rows: [ActiveRow])
+  | #subUnsat
+  | #subErr(err: DomainRefusal);
+
+/// Flat CSR map from variable $v$ to `(row_index, term_index)` occurrences in `raw_multi`.
+///
+/// ## Fields
+/// - [offsets]: Per-variable CSR start offsets of length `var_count + 1`.
+/// - [row_ids]: Row indices aligned with [term_ids].
+/// - [term_ids]: Term slot indices within each row.
+local struct VarRowCsr { offsets: [int], row_ids: [int], term_ids: [int] }
+
+/// Builds a flat $O(V + E)$ CSR map from variables to their occurrences in [raw_multi].
+///
+/// ## Params
+/// - [var_count]: Total number of variables $V$.
+/// - [raw_multi]: Multi-variable constraints.
+///
+/// ## Returns
+/// [VarRowCsr] preserving ascending `(ri, ti)` order per variable.
+local build_var_row_csr(var_count: int, raw_multi: [LinearConstraint]) -> VarRowCsr {
+  def_c = empty_linear_constraint();
+  def_t = empty_linear_term();
+  // Pass 1: count occurrences per variable.
+  p1 = loop ri {
+    initial .cnt = repeat_int(var_count + 1, 0);
+    initial .total = 0;
+    while ri < raw_multi.len;
+    c = raw_multi[ri] else #outOfBounds -> def_c;
+    inner = loop ti {
+      initial .c1 = cnt;
+      while ti < c.terms.len;
+      t = c.terms[ti] else #outOfBounds -> def_t;
+      v = t.var.id;
+      c1' = set_int(c1, v + 1, get_int(c1, v + 1, 0) + 1);
+    }.c1;
+    cnt' = inner;
+    total' = total + c.terms.len;
+  };
+  // Pass 2: prefix-sum counts into CSR offsets.
+  offsets = loop {
+    initial i = 1;
+    initial .off = p1.cnt;
+    while i <= var_count;
+    off' = set_int(off, i, get_int(off, i, 0) + get_int(off, i - 1, 0));
+    i' = i + 1;
+  }.off;
+  // Pass 3: scatter (ri, ti) pairs in ascending row and term order.
+  p3 = loop ri {
+    initial cursor = offsets.slice(0, var_count);
+    initial .rids = repeat_int(p1.total, 0);
+    initial .tids = repeat_int(p1.total, 0);
+    while ri < raw_multi.len;
+    c = raw_multi[ri] else #outOfBounds -> def_c;
+    inner = loop ti {
+      initial .cur = cursor;
+      initial .r1 = rids;
+      initial .t1 = tids;
+      while ti < c.terms.len;
+      t = c.terms[ti] else #outOfBounds -> def_t;
+      v = t.var.id;
+      slot = get_int(cur, v, 0);
+      cur' = set_int(cur, v, slot + 1);
+      r1' = set_int(r1, slot, ri);
+      t1' = set_int(t1, slot, ti);
+    };
+    cursor' = inner.cur;
+    rids' = inner.r1;
+    tids' = inner.t1;
+  };
+  VarRowCsr(offsets:, row_ids: p3.rids, term_ids: p3.tids)
+}
+
+/// Clears rational denominators of $\sum c_i x_i = \text{rhs}$ into primitive integer form $\sum a_i x_i = b$
+/// with $\gcd(|a_i|) = 1$, refusing LCM overflow and detecting GCD UNSAT.
+///
+/// ## Params
+/// - [terms]: Active non-singleton terms of an equality row.
+/// - [rhs]: Adjusted exact rational right-hand side.
+///
+/// ## Returns
+/// [NormEqOut] with primitive integer coefficients or UNSAT/refusal.
+local normalize_int_eq(terms: [LinearTerm], rhs: Rat) -> NormEqOut {
+  max_bits = default_crt_max_bits();
+  def_t = empty_linear_term();
+  lcm_res = loop i {
+    initial .dlcm = rhs.den;
+    initial .ovf = false;
+    while !ovf && i < terms.len;
+    t = terms[i] else #outOfBounds -> def_t;
+    match lcm_checked(dlcm, t.coeff.den, max_bits) {
+      #modulusOverflow -> {
+        ovf' = true;
+      },
+      l -> {
+        dlcm' = l;
+      },
+    };
+  };
+  if lcm_res.ovf { #normErr(err: refusal_modulus_overflow(max_bits)) } else {
+    dlcm = lcm_res.dlcm;
+    scaled = loop i {
+      initial .cs: [int] = [];
+      initial .g = 0;
+      while i < terms.len;
+      t = terms[i] else #outOfBounds -> def_t;
+      sc = floor_div(dlcm, t.coeff.den) else #divByZero -> 0;
+      a = t.coeff.num * sc;
+      g' = int_gcd(g, a);
+      cs' = cs.push(a);
+    };
+    rhs_sc = floor_div(dlcm, rhs.den) else #divByZero -> 0;
+    b = rhs.num * rhs_sc;
+    g = scaled.g;
+    divisible = match rem_positive(b, g) { #nonPositiveModulus -> false, r -> r == 0 };
+    if !divisible { #normUnsat } else if g > 1 {
+      prim = loop i {
+        initial .out: [int] = [];
+        while i < scaled.cs.len;
+        a = get_int(scaled.cs, i, 0);
+        out' = out.push(floor_div(a, g) else #divByZero -> 0);
+      }.out;
+      #normSome(coeffs: prim, rhs_int: floor_div(b, g) else #divByZero -> 0)
+    } else { #normSome(coeffs: scaled.cs, rhs_int: b) }
+  }
+}
+
+/// Filters surviving non-done rows to remove substituted singletons and normalizes equalities.
+///
+/// ## Params
+/// - `bounds`: Tightened per-variable intervals.
+/// - [raw_multi]: Input multi-variable constraints.
+/// - [row_done]: Per-row completion flags.
+/// - [row_rhs]: Adjusted exact rational right-hand sides.
+/// - [subbed]: Per-variable substituted flags.
+///
+/// ## Returns
+/// [SubFixpointOut] carrying surviving `ActiveRow`s or UNSAT/refusal.
+local build_active_rows(
+  bounds: [Interval],
+  raw_multi: [LinearConstraint],
+  row_done: [bool],
+  row_rhs: [Rat],
+  subbed: [bool],
+) -> SubFixpointOut {
+  def_c = empty_linear_constraint();
+  def_t = empty_linear_term();
+  res = loop ri {
+    initial .active: [ActiveRow] = [];
+    initial .unsat = false;
+    initial .has_err = false;
+    initial .err_val = refusal_modulus_overflow(default_crt_max_bits());
+    while !unsat && !has_err && ri < raw_multi.len;
+    if !get_bool(row_done, ri, false) {
+      c = raw_multi[ri] else #outOfBounds -> def_c;
+      rhs_i = row_rhs[ri] else #outOfBounds -> rat_zero();
+      terms = loop ti {
+        initial .ts: [LinearTerm] = [];
+        while ti < c.terms.len;
+        t = c.terms[ti] else #outOfBounds -> def_t;
+        if !get_bool(subbed, t.var.id, false) {
+          ts' = ts.push(t);
+        };
+      }.ts;
+      match c.op {
+        #eq -> match normalize_int_eq(terms, rhs_i) {
+          #normUnsat -> {
+            unsat' = true;
+          },
+          #normErr(e) -> {
+            has_err' = true;
+            err_val' = e;
+          },
+          #normSome(coeffs, rhs_int) -> {
+            active' = active.push(
+              ActiveRow(terms:, op: c.op, rhs: rhs_i, int_eq: #someIntEq(coeffs:, rhs_int:)),
+            );
+          },
+        },
+        _ -> {
+          active' = active.push(ActiveRow(terms:, op: c.op, rhs: rhs_i, int_eq: #noIntEq));
+        },
+      };
+    };
+  };
+  if res.has_err { #subErr(err: res.err_val) } else if res.unsat { #subUnsat } else {
+    #subActive(bounds:, rows: res.active)
+  }
+}
+
+/// Finds the unique remaining non-substituted term in [c], or returns `#none`.
+///
+/// ## Params
+/// - [c]: Constraint whose `row_unsolved` just dropped to `1`.
+/// - [subbed]: Per-variable substituted flags.
+///
+/// ## Returns
+/// The surviving `LinearTerm` or `#none`.
+local find_unsubbed_term(c: LinearConstraint, subbed: [bool]) -> LinearTerm | #none {
+  def_t = empty_linear_term();
+  hit = loop ti {
+    initial .idx = -1;
+    while idx < 0 && ti < c.terms.len;
+    t = c.terms[ti] else #outOfBounds -> def_t;
+    if !get_bool(subbed, t.var.id, false) {
+      idx' = ti;
+    };
+  }.idx;
+  if hit < 0 then #none else (c.terms[hit] else #outOfBounds -> def_t)
+}
+
+/// Mutable state threaded across one variable substitution step in the Kahn fixpoint loop.
+///
+/// ## Fields
+/// - `bounds`: Per-variable integer intervals.
+/// - [row_rhs]: Remaining exact rational right-hand sides per row.
+/// - [row_unsolved]: Remaining non-substituted variable count per row.
+/// - [row_done]: Completion flag per row.
+/// - [queued]: Queue deduplication flag per variable.
+/// - [q]: FIFO queue of pinned singleton variables.
+/// - [unsat]: Whether exact unsatisfiability was discovered.
+local struct SubLoopState {
+  bounds: [Interval],
+  row_rhs: [Rat],
+  row_unsolved: [int],
+  row_done: [bool],
+  queued: [bool],
+  q: [int],
+  unsat: bool,
+}
+
+/// Substitutes pinned singleton variable [v] with value [val] across every incident row.
+///
+/// ## Params
+/// - [v]: Singleton variable index.
+/// - [val]: Exact integer value of [v].
+/// - [csr]: Variable-to-row CSR incidence map.
+/// - [raw_multi]: Multi-variable constraints.
+/// - [subbed]: Updated per-variable substituted flags.
+/// - [st]: Incoming [SubLoopState].
+///
+/// ## Returns
+/// Updated [SubLoopState].
+local step_singleton_var(
+  v: int,
+  val: int,
+  csr: VarRowCsr,
+  raw_multi: [LinearConstraint],
+  subbed: [bool],
+  st: SubLoopState,
+) -> SubLoopState {
+  def_c = empty_linear_constraint();
+  def_t = empty_linear_term();
+  val_rat = rat_from_int(val);
+  st_e = get_int(csr.offsets, v, 0);
+  en_e = get_int(csr.offsets, v + 1, 0);
+  step = loop {
+    initial e = st_e;
+    initial .b1 = st.bounds;
+    initial .rr1 = st.row_rhs;
+    initial .ru1 = st.row_unsolved;
+    initial .rd1 = st.row_done;
+    initial .qd1 = st.queued;
+    initial .q1 = st.q;
+    initial .u1 = false;
+    while !u1 && e < en_e;
+    ri = get_int(csr.row_ids, e, 0);
+    ti = get_int(csr.term_ids, e, 0);
+    if !get_bool(rd1, ri, false) {
+      c = raw_multi[ri] else #outOfBounds -> def_c;
+      t_cur = c.terms[ti] else #outOfBounds -> def_t;
+      cur_rhs = rr1[ri] else #outOfBounds -> rat_zero();
+      new_rhs = rat_sub(cur_rhs, rat_mul(t_cur.coeff, val_rat));
+      rr1' = if ri >= 0 && ri < rr1.len then (rr1.set(ri, new_rhs) else #outOfBounds -> []) else rr1;
+      rem = get_int(ru1, ri, 0) - 1;
+      ru1' = set_int(ru1, ri, rem);
+      if rem == 1 {
+        rd1' = set_bool(rd1, ri, true);
+        rem_opt = find_unsubbed_term(c, subbed);
+        has_rem = match rem_opt { #none -> false, _ -> true };
+        if has_rem {
+          rem_t = match rem_opt { #none -> def_t, rt -> rt };
+          (b2, ok) = tighten_unary(b1, rem_t, c.op, new_rhs);
+          b1' = b2;
+          if !ok {
+            u1' = true;
+          } else {
+            u_var = rem_t.var.id;
+            u_sing = match iv_as_singleton(get_iv(b2, u_var)) { #none -> false, _ -> true };
+            if !get_bool(qd1, u_var, false) && u_sing {
+              qd1' = set_bool(qd1, u_var, true);
+              q1' = q1.push(u_var);
+            };
+          };
+        };
+      };
+    };
+    e' = e + 1;
+  };
+  SubLoopState(
+    bounds: step.b1,
+    row_rhs: step.rr1,
+    row_unsolved: step.ru1,
+    row_done: step.rd1,
+    queued: step.qd1,
+    q: step.q1,
+    unsat: step.u1,
+  )
+}
+
+/// Substitutes all known and newly derived singleton variables out of [raw_multi] in $O(V + E)$ via Kahn
+/// `row_unsolved_deg <= 1` fixpoint elimination.
+///
+/// ## Params
+/// - [bounds0]: Initial per-variable intervals after unary pass.
+/// - [raw_multi]: Multi-variable equality and inequality constraints.
+///
+/// ## Returns
+/// [SubFixpointOut] with surviving non-singleton rows + tightened bounds, `#subUnsat`, or refusal.
+substitute_singletons_fixpoint(bounds0: [Interval], raw_multi: [LinearConstraint]) -> SubFixpointOut {
+  var_count = bounds0.len;
+  m = raw_multi.len;
+  def_c = empty_linear_constraint();
+  init_rows = loop ri {
+    initial .rrhs: [Rat] = [];
+    initial .runsol: [int] = [];
+    while ri < m;
+    c = raw_multi[ri] else #outOfBounds -> def_c;
+    rrhs' = rrhs.push(c.rhs);
+    runsol' = runsol.push(c.terms.len);
+  };
+  csr = build_var_row_csr(var_count, raw_multi);
+  seed = loop v {
+    initial .qd = repeat_bool(var_count, false);
+    initial .q: [int] = [];
+    while v < var_count;
+    is_sing = match iv_as_singleton(get_iv(bounds0, v)) { #none -> false, _ -> true };
+    if is_sing {
+      qd' = set_bool(qd, v, true);
+      q' = q.push(v);
+    };
+  };
+  init_st = SubLoopState(
+    bounds: bounds0,
+    row_rhs: init_rows.rrhs,
+    row_unsolved: init_rows.runsol,
+    row_done: repeat_bool(m, false),
+    queued: seed.qd,
+    q: seed.q,
+    unsat: false,
+  );
+  // Kahn fixpoint queue over singleton variables.
+  fin = loop {
+    initial .st = init_st;
+    initial .subbed = repeat_bool(var_count, false);
+    initial q_head = 0;
+    while !st.unsat && q_head < st.q.len;
+    v = get_int(st.q, q_head, 0);
+    q_head' = q_head + 1;
+    sub1 = set_bool(subbed, v, true);
+    subbed' = sub1;
+    sing = iv_as_singleton(get_iv(st.bounds, v));
+    has_sing = match sing { #none -> false, _ -> true };
+    if has_sing {
+      val = match sing { #none -> 0, x -> x };
+      st' = step_singleton_var(v, val, csr, raw_multi, sub1, st);
+    };
+  };
+  if fin.st.unsat { #subUnsat } else {
+    build_active_rows(fin.st.bounds, raw_multi, fin.st.row_done, fin.st.row_rhs, fin.subbed)
+  }
+}

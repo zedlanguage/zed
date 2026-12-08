@@ -1,0 +1,472 @@
+//! Generic iterative Bourdoncle Weak Topological Ordering (WTO) fixpoint solver (`domains.wto_solver`).
+//!
+//! Mirrors `crates/zed-domains/src/wto_solver.rs` line-by-line, running Bourdoncle's canonical two-phase
+//! iteration strategy on an explicit heap frame stack with zero empirical iteration budgets:
+//! - Phase 1 (Ascending): joins on first component-head entry and widens on subsequent growing revisits until
+//!   post-fixpoint stability.
+//! - Phase 2 (Descending): synchronous double-buffered narrowing rounds over each component using
+//!   generation-stamped frontiers in $O(H \cdot (|C| + |E_C|))$.
+
+import domains.core_ds.{DiGraph, digraph_reverse, digraph_succs, get_bool, get_int, repeat_int, set_int};
+
+import domains.core_wto.{WtoForest, bourdoncle_wto, bourdoncle_wto_all};
+
+import domains.wto_val.{
+  WtoSolveReport,
+  WtoVal,
+  get_wval,
+  pop_bool,
+  pop_int,
+  repeat_wval,
+  set_wval,
+  wval_eq,
+  wval_is_leq,
+  wval_join,
+  wval_narrow,
+  wval_widen,
+};
+
+/// Iteratively collects all vertex ids in a WTO component rooted at element [comp_idx] in deterministic
+/// Bourdoncle order without recursion.
+///
+/// ## Params
+/// - [wto]: Flat `WtoForest` arena.
+/// - [comp_idx]: Element index of the enclosing WTO component.
+///
+/// ## Returns
+/// Ordered vertex ids belonging to the component.
+local collect_component_nodes(wto: WtoForest, comp_idx: int) -> [int] {
+  head = get_int(wto.elem_head, comp_idx, 0);
+  first_child = get_int(wto.child_head, comp_idx, -1);
+  init_work: [int] = if first_child >= 0 then [first_child] else [];
+  loop {
+    initial .nodes: [int] = [head];
+    initial work = init_work;
+    while work.len > 0;
+    (rest, cur) = pop_int(work);
+    if cur >= 0 {
+      // Push sibling before child so LIFO pop visits children first in Bourdoncle order.
+      nxt = get_int(wto.elem_next, cur, -1);
+      w1 = if nxt >= 0 then rest.push(nxt) else rest;
+      ch = get_int(wto.child_head, cur, -1);
+      w2 = if get_bool(wto.elem_is_comp, cur, false) && ch >= 0 then w1.push(ch) else w1;
+      nodes' = nodes.push(get_int(wto.elem_head, cur, 0));
+      work' = w2;
+    } else {
+      work' = rest;
+    };
+  }.nodes
+}
+
+/// Enqueues [node] into [next_frontier] iff it lies inside component [comp_id] and has not yet been queued in
+/// narrowing round [round_id].
+///
+/// ## Params
+/// - [node]: Candidate vertex id.
+/// - [comp_id]: Active component generation stamp.
+/// - [round_id]: Active narrowing-round generation stamp.
+/// - [comp_stamp]: Per-vertex component stamp table.
+/// - [queued_stamp]: Per-vertex round stamp table.
+/// - [next_frontier]: Next narrowing frontier accumulator.
+///
+/// ## Returns
+/// Tuple `(updated_queued_stamp, updated_next_frontier)`.
+local enqueue_in_component(
+  node: int,
+  comp_id: int,
+  round_id: int,
+  comp_stamp: [int],
+  queued_stamp: [int],
+  next_frontier: [int],
+) -> ([int], [int]) = if get_int(comp_stamp, node, 0) == comp_id
+  && get_int(queued_stamp, node, 0) != round_id then (
+  set_int(queued_stamp, node, round_id),
+  next_frontier.push(node),
+) else (queued_stamp, next_frontier);
+
+/// Mutable state threaded through iterative Bourdoncle WTO execution.
+///
+/// ## Fields
+/// - [states]: Current per-vertex abstract states.
+/// - [comp_stamp]: Component membership generation stamps for Phase-2 narrowing.
+/// - [queued_stamp]: Round deduplication stamps for Phase-2 narrowing frontiers.
+/// - [comp_gen]: Monotonic component counter.
+/// - [round_gen]: Monotonic narrowing-round counter.
+/// - [evaluations]: Total transfer evaluations performed.
+/// - [widenings]: Total head widenings applied.
+/// - [narrowings]: Total narrowing refinements committed.
+local struct WtoRunState {
+  states: [WtoVal],
+  comp_stamp: [int],
+  queued_stamp: [int],
+  comp_gen: int,
+  round_gen: int,
+  evaluations: int,
+  widenings: int,
+  narrowings: int,
+}
+
+/// Result of evaluating one synchronous Phase-2 narrowing frontier pass.
+///
+/// ## Fields
+/// - [upd_nodes]: Vertex ids whose narrowed state changed.
+/// - [upd_vals]: Corresponding narrowed values to commit simultaneously.
+/// - [evals]: Updated total transfer evaluation counter.
+local struct NarrowEvalPass { upd_nodes: [int], upd_vals: [WtoVal], evals: int }
+
+/// Evaluates all vertices in [frontier] against the frozen start-of-round [states].
+///
+/// ## Params
+/// - [rev]: Reversed CFG `DiGraph` providing predecessor lists.
+/// - [frontier]: Active narrowing frontier vertices.
+/// - [states]: Snapshot of states at start of round.
+/// - [bot]: Bottom `WtoVal`.
+/// - [evals]: Current evaluation counter.
+/// - [transfer]: Node transfer function.
+///
+/// ## Returns
+/// [NarrowEvalPass] containing all pending synchronous updates.
+local narrow_eval_frontier(
+  rev: DiGraph,
+  frontier: [int],
+  states: [WtoVal],
+  bot: WtoVal,
+  evals: int,
+  transfer: (int, [int], [WtoVal]) -> WtoVal,
+) -> NarrowEvalPass {
+  pass = loop i {
+    initial .upd_nodes: [int] = [];
+    initial .upd_vals: [WtoVal] = [];
+    initial .ev = evals;
+    while i < frontier.len;
+    node = get_int(frontier, i, 0);
+    // Double-buffering: evaluate against unmodified start-of-round snapshot.
+    next = transfer(node, digraph_succs(rev, node), states);
+    old = get_wval(states, node, bot);
+    narrowed = wval_narrow(old, next);
+    ev' = ev + 1;
+    if !wval_eq(narrowed, old) {
+      upd_nodes' = upd_nodes.push(node);
+      upd_vals' = upd_vals.push(narrowed);
+    };
+  };
+  NarrowEvalPass(upd_nodes: pass.upd_nodes, upd_vals: pass.upd_vals, evals: pass.ev)
+}
+
+/// Result of committing a synchronous Phase-2 narrowing batch and seeding the next frontier.
+///
+/// ## Fields
+/// - [states]: Updated per-vertex abstract states.
+/// - [qs]: Updated round deduplication stamps.
+/// - [next_frontier]: Newly seeded frontier vertices for the next narrowing round.
+/// - [narrowings]: Updated total narrowing count.
+local struct NarrowCommitOut { states: [WtoVal], qs: [int], next_frontier: [int], narrowings: int }
+
+/// Commits all pending narrowed states simultaneously and enqueues changed vertices plus their in-component
+/// forward successors for the next round.
+///
+/// ## Params
+/// - [g]: Forward CFG `DiGraph`.
+/// - [pass]: Pending updates from [narrow_eval_frontier].
+/// - [states]: Current state table.
+/// - [cs]: Component membership stamp table.
+/// - [qs]: Round deduplication stamp table.
+/// - [comp_id]: Active component generation stamp.
+/// - [rid]: Active narrowing-round generation stamp.
+/// - [bot]: Bottom `WtoVal`.
+/// - [narrows]: Current narrowing count.
+///
+/// ## Returns
+/// [NarrowCommitOut] with committed states and next frontier.
+local narrow_commit_updates(
+  g: DiGraph,
+  pass: NarrowEvalPass,
+  states: [WtoVal],
+  cs: [int],
+  qs: [int],
+  comp_id: int,
+  rid: int,
+  bot: WtoVal,
+  narrows: int,
+) -> NarrowCommitOut {
+  commit = loop i {
+    initial .st_arr = states;
+    initial .qs_arr = qs;
+    initial .nf: [int] = [];
+    initial .nc = narrows;
+    while i < pass.upd_nodes.len;
+    node = get_int(pass.upd_nodes, i, 0);
+    val = get_wval(pass.upd_vals, i, bot);
+    st_arr' = set_wval(st_arr, node, val);
+    nc' = nc + 1;
+    // Re-queue changed node (self-loops / re-check) and every in-component successor.
+    (qs1, nf1) = enqueue_in_component(node, comp_id, rid, cs, qs_arr, nf);
+    succs = digraph_succs(g, node);
+    enq = loop j {
+      initial .q2 = qs1;
+      initial .f2 = nf1;
+      while j < succs.len;
+      (q3, f3) = enqueue_in_component(get_int(succs, j, 0), comp_id, rid, cs, q2, f2);
+      q2' = q3;
+      f2' = f3;
+    };
+    qs_arr' = enq.q2;
+    nf' = enq.f2;
+  };
+  NarrowCommitOut(states: commit.st_arr, qs: commit.qs_arr, next_frontier: commit.nf, narrowings: commit.nc)
+}
+
+/// Executes synchronous double-buffered Phase-2 narrowing rounds over component [comp_idx] in
+/// $O(H \cdot (|C| + |E_C|))$ using generation-stamped change frontiers.
+///
+/// ## Params
+/// - [g]: Forward CFG `DiGraph`.
+/// - [rev]: Reversed CFG `DiGraph` providing predecessor lists.
+/// - [wto]: Flat `WtoForest`.
+/// - [comp_idx]: Component element index to narrow.
+/// - [bot]: Bottom `WtoVal`.
+/// - [st]: Active [WtoRunState].
+/// - [transfer]: Node transfer function `(node, preds, states) -> next_state`.
+///
+/// ## Returns
+/// Updated [WtoRunState] after reaching exact Phase-2 narrowing fixpoint.
+local step_narrow_component(
+  g: DiGraph,
+  rev: DiGraph,
+  wto: WtoForest,
+  comp_idx: int,
+  bot: WtoVal,
+  st: WtoRunState,
+  transfer: (int, [int], [WtoVal]) -> WtoVal,
+) -> WtoRunState {
+  frontier0 = collect_component_nodes(wto, comp_idx);
+  comp_id = st.comp_gen + 1;
+  // Stamp every vertex in this component with comp_id for O(1) membership tests.
+  cs1 = loop i {
+    initial .cs = st.comp_stamp;
+    while i < frontier0.len;
+    cs' = set_int(cs, get_int(frontier0, i, 0), comp_id);
+  }.cs;
+  // Repeat synchronous narrowing rounds until no vertex state changes.
+  res = loop {
+    initial frontier = frontier0;
+    initial .states = st.states;
+    initial .qs = st.queued_stamp;
+    initial .rgen = st.round_gen;
+    initial .evals = st.evaluations;
+    initial .narrows = st.narrowings;
+    initial done = false;
+    while !done && frontier.len > 0;
+    pass = narrow_eval_frontier(rev, frontier, states, bot, evals, transfer);
+    evals' = pass.evals;
+    if pass.upd_nodes.len == 0 {
+      done' = true;
+    } else {
+      rid = rgen + 1;
+      co = narrow_commit_updates(g, pass, states, cs1, qs, comp_id, rid, bot, narrows);
+      states' = co.states;
+      qs' = co.qs;
+      rgen' = rid;
+      narrows' = co.narrowings;
+      frontier' = co.next_frontier;
+    };
+  };
+  WtoRunState(
+    states: res.states,
+    comp_stamp: cs1,
+    queued_stamp: res.qs,
+    comp_gen: comp_id,
+    round_gen: res.rgen,
+    evaluations: res.evals,
+    widenings: st.widenings,
+    narrowings: res.narrows,
+  )
+}
+
+/// Parallel frame-stack state for iterative Bourdoncle WTO traversal.
+///
+/// Frame kind tags: `0` = `Seq(elem_idx)`, `1` = `AscendHead(comp_idx, rev)`, `2` =
+/// `AscendAfterBody(comp_idx)`, `3` = `NarrowComponent(comp_idx)`.
+///
+/// ## Fields
+/// - [st]: Mutable solver [WtoRunState].
+/// - [fk]: Frame kind stack.
+/// - [fi]: Frame WTO element index stack.
+/// - [fr]: Frame revisited-head boolean stack.
+local struct WtoStack { st: WtoRunState, fk: [int], fi: [int], fr: [bool] }
+
+/// Processes a `Seq(idx)` frame by scheduling the next sibling and either entering a sub-component or
+/// evaluating an acyclic vertex directly.
+///
+/// ## Params
+/// - [rev]: Reversed CFG `DiGraph`.
+/// - [wto]: Flat `WtoForest`.
+/// - [idx]: Current WTO element index.
+/// - [ws]: Active [WtoStack] after popping the current frame.
+/// - [transfer]: Node transfer function.
+///
+/// ## Returns
+/// Updated [WtoStack].
+local step_wto_seq(
+  rev: DiGraph,
+  wto: WtoForest,
+  idx: int,
+  ws: WtoStack,
+  transfer: (int, [int], [WtoVal]) -> WtoVal,
+) -> WtoStack = if idx < 0 { ws } else {
+  nxt = get_int(wto.elem_next, idx, -1);
+  fk1 = if nxt >= 0 then ws.fk.push(0) else ws.fk;
+  fi1 = if nxt >= 0 then ws.fi.push(nxt) else ws.fi;
+  fr1 = if nxt >= 0 then ws.fr.push(false) else ws.fr;
+  if get_bool(wto.elem_is_comp, idx, false) {
+    WtoStack(st: ws.st, fk: fk1.push(1), fi: fi1.push(idx), fr: fr1.push(false))
+  } else {
+    v = get_int(wto.elem_head, idx, 0);
+    next = transfer(v, digraph_succs(rev, v), ws.st.states);
+    st1 = ws.st with { states = set_wval(ws.st.states, v, next), evaluations = ws.st.evaluations + 1 };
+    WtoStack(st: st1, fk: fk1, fi: fi1, fr: fr1)
+  }
+};
+
+/// Processes an `AscendHead(idx, rev_flag)` frame: joins on first entry, widens on growing revisits, and
+/// transitions to `NarrowComponent` once post-fixpoint holds.
+///
+/// ## Params
+/// - [rev]: Reversed CFG `DiGraph`.
+/// - [wto]: Flat `WtoForest`.
+/// - [idx]: Component element index.
+/// - [rev_flag]: Whether this head has already been evaluated at least once.
+/// - [bot]: Bottom `WtoVal`.
+/// - [ws]: Active [WtoStack] after popping the current frame.
+/// - [transfer]: Node transfer function.
+///
+/// ## Returns
+/// Updated [WtoStack].
+local step_wto_ascend_head(
+  rev: DiGraph,
+  wto: WtoForest,
+  idx: int,
+  rev_flag: bool,
+  bot: WtoVal,
+  ws: WtoStack,
+  transfer: (int, [int], [WtoVal]) -> WtoVal,
+) -> WtoStack {
+  head = get_int(wto.elem_head, idx, 0);
+  next = transfer(head, digraph_succs(rev, head), ws.st.states);
+  old = get_wval(ws.st.states, head, bot);
+  if rev_flag && wval_is_leq(next, old) {
+    // Ascending post-fixpoint reached at component head; schedule Phase-2 narrowing.
+    st1 = ws.st with { evaluations = ws.st.evaluations + 1 };
+    WtoStack(st: st1, fk: ws.fk.push(3), fi: ws.fi.push(idx), fr: ws.fr.push(true))
+  } else {
+    updated = if rev_flag then wval_widen(old, next) else wval_join(old, next);
+    add_w = if rev_flag then 1 else 0;
+    st1 = ws.st with {
+      states = set_wval(ws.st.states, head, updated),
+      evaluations = ws.st.evaluations + 1,
+      widenings = ws.st.widenings + add_w,
+    };
+    // Schedule AscendAfterBody, then run the component body (if non-empty).
+    body_hd = get_int(wto.child_head, idx, -1);
+    fk1 = ws.fk.push(2);
+    fi1 = ws.fi.push(idx);
+    fr1 = ws.fr.push(true);
+    WtoStack(
+      st: st1,
+      fk: if body_hd >= 0 then fk1.push(0) else fk1,
+      fi: if body_hd >= 0 then fi1.push(body_hd) else fi1,
+      fr: if body_hd >= 0 then fr1.push(false) else fr1,
+    )
+  }
+}
+
+/// Core iterative Bourdoncle WTO two-phase solver over an explicit heap frame stack.
+///
+/// ## Params
+/// - [g]: Forward CFG `DiGraph`.
+/// - [wto]: Precomputed `WtoForest`.
+/// - [bot]: Bottom `WtoVal` for the chosen lattice.
+/// - [transfer]: Transfer function `(node, preds, states) -> next_state`.
+///
+/// ## Returns
+/// Converged `WtoSolveReport`.
+run_wto_vals(
+  g: DiGraph,
+  wto: WtoForest,
+  bot: WtoVal,
+  transfer: (int, [int], [WtoVal]) -> WtoVal,
+) -> WtoSolveReport {
+  n = g.node_count;
+  rev = digraph_reverse(g);
+  init_st = WtoRunState(
+    states: repeat_wval(n, bot),
+    comp_stamp: repeat_int(n, 0),
+    queued_stamp: repeat_int(n, 0),
+    comp_gen: 0,
+    round_gen: 0,
+    evaluations: 0,
+    widenings: 0,
+    narrowings: 0,
+  );
+  init_ws = WtoStack(
+    st: init_st,
+    fk: if wto.root_head >= 0 then [0] else [],
+    fi: if wto.root_head >= 0 then [wto.root_head] else [],
+    fr: if wto.root_head >= 0 then [false] else [],
+  );
+  fin = loop {
+    initial .ws = init_ws;
+    while ws.fk.len > 0;
+    (fk0, kind) = pop_int(ws.fk);
+    (fi0, idx) = pop_int(ws.fi);
+    (fr0, rev_flag) = pop_bool(ws.fr);
+    popped = WtoStack(st: ws.st, fk: fk0, fi: fi0, fr: fr0);
+    if kind == 0 {
+      ws' = step_wto_seq(rev, wto, idx, popped, transfer);
+    } else if kind == 1 {
+      ws' = step_wto_ascend_head(rev, wto, idx, rev_flag, bot, popped, transfer);
+    } else if kind == 2 {
+      ws' = WtoStack(st: popped.st, fk: fk0.push(1), fi: fi0.push(idx), fr: fr0.push(true));
+    } else {
+      st1 = step_narrow_component(g, rev, wto, idx, bot, popped.st, transfer);
+      ws' = WtoStack(st: st1, fk: popped.fk, fi: popped.fi, fr: popped.fr);
+    };
+  }.ws.st;
+  WtoSolveReport(
+    states: fin.states,
+    evaluations: fin.evaluations,
+    widenings: fin.widenings,
+    narrowings: fin.narrowings,
+  )
+}
+
+/// Solves a Bourdoncle WTO fixpoint over vertices reachable from [entry] using `WtoVal`.
+///
+/// ## Params
+/// - [g]: Forward CFG `DiGraph`.
+/// - [entry]: Entry vertex id ($0 \le \text{entry} < g.\text{node\_count}$).
+/// - [bot]: Bottom `WtoVal` selecting the lattice.
+/// - [transfer]: Node transfer function `(node, preds, states) -> next`.
+///
+/// ## Returns
+/// `WtoSolveReport` on success, or `#nodeOutOfBounds` if [entry] is invalid.
+solve_wto(g: DiGraph, entry: int, bot: WtoVal, transfer: (int, [int], [WtoVal]) -> WtoVal) -> WtoSolveReport
+  | #nodeOutOfBounds = match bourdoncle_wto(g, entry) {
+  #nodeOutOfBounds -> #nodeOutOfBounds,
+  wto -> run_wto_vals(g, wto, bot, transfer),
+};
+
+/// Solves a Bourdoncle WTO fixpoint over every vertex in [g] using `WtoVal`.
+///
+/// ## Params
+/// - [g]: Forward CFG `DiGraph`.
+/// - [bot]: Bottom `WtoVal` selecting the lattice.
+/// - [transfer]: Node transfer function `(node, preds, states) -> next`.
+///
+/// ## Returns
+/// Converged `WtoSolveReport`.
+solve_wto_all(
+  g: DiGraph,
+  bot: WtoVal,
+  transfer: (int, [int], [WtoVal]) -> WtoVal,
+) -> WtoSolveReport = run_wto_vals(g, bourdoncle_wto_all(g), bot, transfer);

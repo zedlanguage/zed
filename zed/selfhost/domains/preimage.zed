@@ -1,0 +1,349 @@
+//! Exact backward preimage propagation for arithmetic and comparison guards (`domains.preimage`).
+//!
+//! Mirrors `crates/zed-domains/src/preimage.rs` line-by-line, tightening `ScalarDomain` environments under
+//! `x op c`, `x + y op c`, `x - y op c`, `k * x op c`, `x rem_euclid m == r`, and `x op y` guards across both
+//! integer and IEEE 754 float carriers.
+
+import domains.congruence.{cong_new};
+
+import domains.constraint.{CmpOp, VarId, cmp_eq};
+
+import domains.core_num.{default_crt_max_bits};
+
+import domains.interval.{
+  iv_add,
+  iv_as_singleton,
+  iv_at_least,
+  iv_at_most,
+  iv_meet,
+  iv_singleton,
+  iv_sub,
+  iv_top,
+};
+
+import domains.preimage_float.{narrow_float_same_var, narrow_float_var_cmp_var};
+
+import domains.preimage_int.{
+  Guard,
+  check_env_var,
+  extract_int_domain,
+  get_sdom,
+  meet_add_sub_congruences,
+  narrow_int_cmp_const,
+  narrow_scale_cmp_const,
+  set_sdom,
+  store_int_opt,
+};
+
+import domains.product.{idom_meet, idom_reduce};
+
+import domains.product_scalar.{ScalarDomain, sdom_is_bottom, sdom_meet};
+
+import domains.refusal.{DomainRefusal, refusal_invalid_constraint};
+
+/// Result of backward preimage narrowing over a `ScalarDomain` environment.
+///
+/// ## Variants
+/// - [#preEmpty]: Guard is provably unsatisfiable in the given environment.
+/// - [#preNarrowed]: Tightened per-variable `ScalarDomain`s.
+type PreimageOutcome = #preEmpty | #preNarrowed(env: [ScalarDomain]);
+
+/// Outcome of [narrow_guard] and [narrow_guards].
+///
+/// ## Variants
+/// - [#preOk]: Computed `outcome`.
+/// - [#preRefused]: Out-of-bounds variable, invalid modulus, or CRT overflow refusal.
+type PreimageOut = #preOk(outcome: PreimageOutcome) | #preRefused(err: DomainRefusal);
+
+/// Internal step result of applying one guard to an environment.
+///
+/// ## Variants
+/// - [#stepSat]: Consistent updated `env`.
+/// - [#stepEmpty]: Contradiction discovered.
+/// - [#stepErr]: Deterministic refusal.
+local type GuardStepOut = #stepSat(env: [ScalarDomain]) | #stepEmpty | #stepErr(err: DomainRefusal);
+
+/// Checks whether any variable in `env` is already `#bottom`.
+///
+/// ## Params
+/// - `env`: Scalar domain environment.
+///
+/// ## Returns
+/// `true` iff at least one entry is `#bottom`.
+local env_has_bottom(env: [ScalarDomain]) -> bool = loop i {
+  initial .hit = false;
+  while !hit && i < env.len;
+  if sdom_is_bottom(get_sdom(env, i)) {
+    hit' = true;
+  };
+}.hit;
+
+/// Tightens `(env[x], env[y])` under $x + y \mathbin{\text{op}} \text{rhs}$ (`is_add == true`) or
+/// $x - y \mathbin{\text{op}} \text{rhs}$ (`is_add == false`).
+///
+/// ## Params
+/// - `env`: Scalar environment.
+/// - [x]: Left variable.
+/// - [y]: Right variable.
+/// - [op]: Comparison operator.
+/// - [rhs]: Integer constant right-hand side.
+/// - [is_add]: `true` for addition, `false` for subtraction.
+///
+/// ## Returns
+/// [GuardStepOut].
+local narrow_add_sub(
+  env: [ScalarDomain],
+  x: VarId,
+  y: VarId,
+  op: CmpOp,
+  rhs: int,
+  is_add: bool,
+) -> GuardStepOut = match check_env_var(env, x) {
+  #err(e) -> #stepErr(err: e),
+  ix -> match check_env_var(env, y) {
+    #err(e) -> #stepErr(err: e),
+    iy -> match extract_int_domain(env, ix) {
+      #none -> #stepSat(env:),
+      dx -> match extract_int_domain(env, iy) {
+        #none -> #stepSat(env:),
+        dy -> if x.id == y.id {
+          coeff = if is_add then 2 else 0;
+          (env1, ok) = store_int_opt(env, ix, narrow_scale_cmp_const(dx, coeff, op, rhs));
+          if ok then #stepSat(env: env1) else #stepEmpty
+        } else if cmp_eq(op, #ne) {
+          sum_iv = if is_add then iv_add(dx.interval, dy.interval) else iv_sub(dx.interval, dy.interval);
+          holds = match iv_as_singleton(sum_iv) { #none -> true, v -> v != rhs };
+          if holds then #stepSat(env:) else #stepEmpty
+        } else {
+          rhs_iv = match op {
+            #eq -> iv_singleton(rhs),
+            #le -> iv_at_most(rhs),
+            #lt -> iv_at_most(rhs - 1),
+            #ge -> iv_at_least(rhs),
+            #gt -> iv_at_least(rhs + 1),
+            #ne -> iv_top(),
+          };
+          target_x = if is_add then iv_sub(rhs_iv, dy.interval) else iv_add(rhs_iv, dy.interval);
+          target_y = if is_add then iv_sub(rhs_iv, dx.interval) else iv_sub(dx.interval, rhs_iv);
+          match meet_add_sub_congruences(dx, dy, op, rhs, is_add) {
+            #cgErr(e) -> #stepErr(err: e),
+            #cgEmpty -> #stepEmpty,
+            #cgOk(cx, cy) -> {
+              nx = idom_reduce(iv_meet(dx.interval, target_x), cx, dx.finite);
+              (env1, ok1) = store_int_opt(env, ix, nx);
+              if !ok1 { #stepEmpty } else {
+                ny = idom_reduce(iv_meet(dy.interval, target_y), cy, dy.finite);
+                (env2, ok2) = store_int_opt(env1, iy, ny);
+                if ok2 then #stepSat(env: env2) else #stepEmpty
+              }
+            },
+          }
+        },
+      },
+    },
+  },
+};
+
+/// Returns `true` iff [s] is an `#intDom` scalar domain.
+///
+/// ## Params
+/// - [s]: Scalar domain value.
+///
+/// ## Returns
+/// `true` iff [s] is `#intDom(_)`.
+local is_int_scalar(s: ScalarDomain) -> bool = match s { #intDom(_) -> true, _ -> false };
+
+/// Narrowing helper for same-variable comparison `x op x`.
+///
+/// ## Params
+/// - `env`: Scalar environment.
+/// - [ix]: Variable index.
+/// - [op]: Comparison operator.
+///
+/// ## Returns
+/// [GuardStepOut].
+local narrow_same_var(env: [ScalarDomain], ix: int, op: CmpOp) -> GuardStepOut = match narrow_float_same_var(
+  env,
+  ix,
+  op,
+) {
+  #fpHandled(e1, holds) -> if holds then #stepSat(env: e1) else #stepEmpty,
+  #fpNotFloat -> {
+    holds = match get_sdom(env, ix) {
+      #top -> !cmp_eq(op, #lt) && !cmp_eq(op, #gt),
+      _ -> cmp_eq(op, #eq) || cmp_eq(op, #le) || cmp_eq(op, #ge),
+    };
+    if holds then #stepSat(env:) else #stepEmpty
+  },
+};
+
+/// Narrowing helper for distinct-variable `x op y` across float, equality, disequality, and integer ordering
+/// cases.
+///
+/// ## Params
+/// - `env`: Scalar environment.
+/// - [x]: Left variable.
+/// - [op]: Comparison operator.
+/// - [y]: Right variable.
+///
+/// ## Returns
+/// [GuardStepOut].
+local narrow_var_cmp_var(
+  env: [ScalarDomain],
+  x: VarId,
+  op: CmpOp,
+  y: VarId,
+) -> GuardStepOut = match check_env_var(env, x) {
+  #err(e) -> #stepErr(err: e),
+  ix -> match check_env_var(env, y) {
+    #err(e) -> #stepErr(err: e),
+    iy -> if x.id == y.id { narrow_same_var(env, ix, op) } else {
+      match narrow_float_var_cmp_var(env, ix, op, iy) {
+        #fpHandled(e1, holds) -> if holds then #stepSat(env: e1) else #stepEmpty,
+        #fpNotFloat -> if cmp_eq(op, #eq) {
+          match sdom_meet(get_sdom(env, ix), get_sdom(env, iy), default_crt_max_bits()) {
+            #refusal(e) -> #stepErr(err: e),
+            met -> if sdom_is_bottom(met) { #stepEmpty } else {
+              #stepSat(env: set_sdom(set_sdom(env, ix, met), iy, met))
+            },
+          }
+        } else if !is_int_scalar(get_sdom(env, ix)) && !is_int_scalar(get_sdom(env, iy)) {
+          #stepSat(env:)
+        } else {
+          match extract_int_domain(env, ix) {
+            #none -> #stepSat(env:),
+            dx -> match extract_int_domain(env, iy) {
+              #none -> #stepSat(env:),
+              dy -> if cmp_eq(op, #ne) {
+                (env1, ok1) = match iv_as_singleton(dy.interval) {
+                  #none -> (env, true),
+                  vy -> store_int_opt(env, ix, narrow_int_cmp_const(dx, #ne, vy)),
+                };
+                if !ok1 { #stepEmpty } else {
+                  (env2, ok2) = match iv_as_singleton(dx.interval) {
+                    #none -> (env1, true),
+                    vx -> store_int_opt(env1, iy, narrow_int_cmp_const(dy, #ne, vx)),
+                  };
+                  if ok2 then #stepSat(env: env2) else #stepEmpty
+                }
+              } else { narrow_add_sub(env, x, y, op, 0, false) },
+            },
+          }
+        },
+      }
+    },
+  },
+};
+
+/// Applies a single `Guard` to `env`.
+///
+/// ## Params
+/// - `env`: Scalar domain environment.
+/// - [guard]: Guard to apply.
+///
+/// ## Returns
+/// [GuardStepOut].
+// Dispatch each guard form to its integer or IEEE float backward transfer operator.
+
+local apply_guard_step(env: [ScalarDomain], guard: Guard) -> GuardStepOut = match guard {
+  #varCmpConst(var, op, rhs) -> match check_env_var(env, var) {
+    #err(e) -> #stepErr(err: e),
+    idx -> match extract_int_domain(env, idx) {
+      #none -> #stepSat(env:),
+      dom -> {
+        (env1, ok) = store_int_opt(env, idx, narrow_int_cmp_const(dom, op, rhs));
+        if ok then #stepSat(env: env1) else #stepEmpty
+      },
+    },
+  },
+  #scaleCmpConst(coeff, x, op, rhs) -> match check_env_var(env, x) {
+    #err(e) -> #stepErr(err: e),
+    idx -> match extract_int_domain(env, idx) {
+      #none -> #stepSat(env:),
+      dom -> {
+        (env1, ok) = store_int_opt(env, idx, narrow_scale_cmp_const(dom, coeff, op, rhs));
+        if ok then #stepSat(env: env1) else #stepEmpty
+      },
+    },
+  },
+  #modEq(x, modulus, rem) -> if modulus <= 0 {
+    #stepErr(err: refusal_invalid_constraint("ModEq guard requires a strictly positive modulus"))
+  } else if rem < 0 || rem >= modulus { #stepEmpty } else {
+    match check_env_var(env, x) {
+      #err(e) -> #stepErr(err: e),
+      idx -> match extract_int_domain(env, idx) {
+        #none -> #stepSat(env:),
+        dom -> match idom_reduce(iv_top(), cong_new(modulus, rem), #none) {
+          #none -> #stepEmpty,
+          target -> match idom_meet(dom, target, default_crt_max_bits()) {
+            #refusal(e) -> #stepErr(err: e),
+            #none -> #stepEmpty,
+            #some(met) -> #stepSat(env: set_sdom(env, idx, #intDom(d: met))),
+          },
+        },
+      },
+    }
+  },
+  #addCmpConst(x, y, op, rhs) -> narrow_add_sub(env, x, y, op, rhs, true),
+  #subCmpConst(x, y, op, rhs) -> narrow_add_sub(env, x, y, op, rhs, false),
+  #varCmpVar(x, op, y) -> narrow_var_cmp_var(env, x, op, y),
+};
+
+/// Tightens `env` by taking the sound backward preimage of [guard].
+///
+/// ## Params
+/// - `env`: Incoming per-variable `ScalarDomain` environment.
+/// - [guard]: Guard expression.
+///
+/// ## Returns
+/// [PreimageOut] carrying `#preEmpty`, `#preNarrowed`, or `#preRefused`.
+// Short-circuit immediately when any variable slot is already #bottom.
+
+narrow_guard(env: [ScalarDomain], guard: Guard) -> PreimageOut = if env_has_bottom(env) {
+  #preOk(outcome: #preEmpty)
+} else {
+  match apply_guard_step(env, guard) {
+    #stepErr(e) -> #preRefused(err: e),
+    #stepEmpty -> #preOk(outcome: #preEmpty),
+    #stepSat(next) -> #preOk(outcome: #preNarrowed(env: next)),
+  }
+};
+
+/// Sequentially narrows `env` by every guard in [guards] until empty, refused, or complete.
+///
+/// ## Params
+/// - `env`: Incoming per-variable `ScalarDomain` environment.
+/// - [guards]: Sequence of guard expressions.
+///
+/// ## Returns
+/// [PreimageOut] carrying `#preEmpty`, `#preNarrowed`, or `#preRefused`.
+// Apply guards sequentially, stopping at the first empty or refused step.
+
+narrow_guards(env: [ScalarDomain], guards: [Guard]) -> PreimageOut = if env_has_bottom(env) {
+  #preOk(outcome: #preEmpty)
+} else {
+  def_g: Guard = #varCmpConst(var: VarId(id: 0), op: #eq, rhs: 0);
+  fin = loop i {
+    initial .cur = env;
+    initial .empty = false;
+    initial .has_err = false;
+    initial .err_val = refusal_invalid_constraint("");
+    while !empty && !has_err && i < guards.len;
+    g = guards[i] else #outOfBounds -> def_g;
+    match apply_guard_step(cur, g) {
+      #stepSat(next) -> {
+        cur' = next;
+      },
+      #stepEmpty -> {
+        empty' = true;
+      },
+      #stepErr(e) -> {
+        has_err' = true;
+        err_val' = e;
+      },
+    };
+  };
+  if fin.has_err { #preRefused(err: fin.err_val) } else if fin.empty { #preOk(outcome: #preEmpty) } else {
+    #preOk(outcome: #preNarrowed(env: fin.cur))
+  }
+};

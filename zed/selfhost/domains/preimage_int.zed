@@ -1,0 +1,263 @@
+//! Guard IR, UTVPI guard translation, and integer-domain backward preimage helpers (`domains.preimage_int`).
+//!
+//! Mirrors `Guard`, `guard_to_utvpi`, `narrow_int_cmp_const`, `narrow_scale_cmp_const`, and
+//! `meet_add_sub_congruences` from `crates/zed-domains/src/preimage.rs` line-by-line.
+
+import domains.acyclic_lin_unary.{exclude_int};
+
+import domains.congruence.{Congruence, cong_add, cong_meet, cong_singleton, cong_sub};
+
+import domains.constraint.{
+  CmpOp,
+  UtvpiConstraint,
+  VarId,
+  cmp_eq,
+  cmp_flip,
+  utvpi_diff,
+  utvpi_lower,
+  utvpi_neg_sum,
+  utvpi_sum,
+  utvpi_upper,
+};
+
+import domains.core_num.{ceil_div, default_crt_max_bits, floor_div, rem_positive};
+
+import domains.finite_set.{fs_without};
+
+import domains.interval.{iv_at_least, iv_at_most, iv_meet, iv_singleton};
+
+import domains.product.{IntDomain, OptFinite, idom_reduce, idom_top};
+
+import domains.product_scalar.{ScalarDomain};
+
+import domains.refusal.{DomainRefusal, refusal_var_out_of_bounds};
+
+/// Guard expression whose truth tightens variable domains via backward preimage.
+///
+/// ## Variants
+/// - [#varCmpConst]: `var op rhs`.
+/// - [#addCmpConst]: `x + y op rhs`.
+/// - [#subCmpConst]: `x - y op rhs`.
+/// - [#scaleCmpConst]: `coeff * x op rhs`.
+/// - [#modEq]: `x rem_euclid modulus == rem` (`modulus >= 1`).
+/// - [#varCmpVar]: `x op y`.
+type Guard = #varCmpConst(var: VarId, op: CmpOp, rhs: int)
+  | #addCmpConst(x: VarId, y: VarId, op: CmpOp, rhs: int)
+  | #subCmpConst(x: VarId, y: VarId, op: CmpOp, rhs: int)
+  | #scaleCmpConst(coeff: int, x: VarId, op: CmpOp, rhs: int)
+  | #modEq(x: VarId, modulus: int, rem: int)
+  | #varCmpVar(x: VarId, op: CmpOp, y: VarId);
+
+/// Translates a relational [Guard] into zero or more exact `UtvpiConstraint`s when it fits cleanly inside the
+/// UTVPI fragment.
+///
+/// ## Params
+/// - [guard]: Guard expression to translate.
+///
+/// ## Returns
+/// Equivalent UTVPI constraint list (empty for non-UTVPI or `#ne` guards).
+guard_to_utvpi(guard: Guard) -> [UtvpiConstraint] = match guard {
+  #varCmpConst(var, op, rhs) -> match op {
+    #le -> [utvpi_upper(var, rhs)],
+    #lt -> [utvpi_upper(var, rhs - 1)],
+    #ge -> [utvpi_lower(var, rhs)],
+    #gt -> [utvpi_lower(var, rhs + 1)],
+    #eq -> [utvpi_upper(var, rhs), utvpi_lower(var, rhs)],
+    #ne -> [],
+  },
+  #addCmpConst(x, y, op, rhs) -> match op {
+    #le -> [utvpi_sum(x, y, rhs)],
+    #lt -> [utvpi_sum(x, y, rhs - 1)],
+    #ge -> [utvpi_neg_sum(x, y, -rhs)],
+    #gt -> [utvpi_neg_sum(x, y, -(rhs + 1))],
+    #eq -> [utvpi_sum(x, y, rhs), utvpi_neg_sum(x, y, -rhs)],
+    #ne -> [],
+  },
+  #subCmpConst(x, y, op, rhs) -> match op {
+    #le -> [utvpi_diff(x, y, rhs)],
+    #lt -> [utvpi_diff(x, y, rhs - 1)],
+    #ge -> [utvpi_diff(y, x, -rhs)],
+    #gt -> [utvpi_diff(y, x, -(rhs + 1))],
+    #eq -> [utvpi_diff(x, y, rhs), utvpi_diff(y, x, -rhs)],
+    #ne -> [],
+  },
+  #varCmpVar(x, op, y) -> match op {
+    #le -> [utvpi_diff(x, y, 0)],
+    #lt -> [utvpi_diff(x, y, -1)],
+    #ge -> [utvpi_diff(y, x, 0)],
+    #gt -> [utvpi_diff(y, x, -1)],
+    #eq -> [utvpi_diff(x, y, 0), utvpi_diff(y, x, 0)],
+    #ne -> [],
+  },
+  _ -> [],
+};
+
+/// Reads `env[idx]` with fallback `#bottom`.
+///
+/// ## Params
+/// - [env]: Scalar domain environment.
+/// - [idx]: Variable index.
+///
+/// ## Returns
+/// `ScalarDomain` at [idx].
+get_sdom(env: [ScalarDomain], idx: int) -> ScalarDomain = env[idx] else #outOfBounds -> #bottom;
+
+/// Linearly updates `env[idx] = val` with zero `RC=2` fallback aliasing.
+///
+/// ## Params
+/// - [env]: Scalar environment consumed linearly.
+/// - [idx]: Target variable index.
+/// - [val]: Replacement `ScalarDomain`.
+///
+/// ## Returns
+/// Updated environment array.
+set_sdom(env: [ScalarDomain], idx: int, val: ScalarDomain) -> [ScalarDomain] = if idx >= 0
+  && idx < env.len then (env.set(idx, val) else #outOfBounds -> []) else env;
+
+/// Validates variable index [v] against `env.len`.
+///
+/// ## Params
+/// - [env]: Scalar environment.
+/// - [v]: Variable identifier.
+///
+/// ## Returns
+/// Validated integer index or `#err` refusal.
+check_env_var(env: [ScalarDomain], v: VarId) -> int | #err(err: DomainRefusal) = if v.id < 0
+  || v.id >= env.len then #err(err: refusal_var_out_of_bounds(v.id, env.len)) else v.id;
+
+/// Extracts an `IntDomain` view of `env[idx]` (`#int` or `#top`), or `#none` for floats/bottom.
+///
+/// ## Params
+/// - [env]: Scalar environment.
+/// - [idx]: Variable index.
+///
+/// ## Returns
+/// `IntDomain` or `#none`.
+extract_int_domain(env: [ScalarDomain], idx: int) -> IntDomain | #none = match get_sdom(env, idx) {
+  #intDom(d) -> d,
+  #top -> idom_top(),
+  _ -> #none,
+};
+
+/// Writes an optional `IntDomain` into `env[idx]`, storing `#bottom` on `#none`.
+///
+/// ## Params
+/// - [env]: Scalar environment consumed linearly.
+/// - [idx]: Target variable index.
+/// - [dom]: Narrowed `IntDomain` or `#none`.
+///
+/// ## Returns
+/// Tuple `(updated_env, is_non_empty)`.
+store_int_opt(env: [ScalarDomain], idx: int, dom: IntDomain | #none) -> ([ScalarDomain], bool) = match dom {
+  #none -> (set_sdom(env, idx, #bottom), false),
+  d -> (set_sdom(env, idx, #intDom(d:)), true),
+};
+
+/// Tightens an `IntDomain` under `x op rhs`.
+///
+/// ## Params
+/// - [dom]: Input integer reduced product.
+/// - [op]: Comparison operator.
+/// - [rhs]: Integer constant right-hand side.
+///
+/// ## Returns
+/// Narrowed `IntDomain` or `#none` when empty.
+narrow_int_cmp_const(dom: IntDomain, op: CmpOp, rhs: int) -> IntDomain | #none {
+  // Tighten interval and optional finite-set component before re-reducing IntDomain.
+  (new_iv, new_fin) = match op {
+    #eq -> (iv_meet(dom.interval, iv_singleton(rhs)), dom.finite),
+    #ne -> {
+      nf: OptFinite = match dom.finite { #none -> #none, #some(s) -> #some(set: fs_without(s, rhs)) };
+      (exclude_int(dom.interval, rhs), nf)
+    },
+    #le -> (iv_meet(dom.interval, iv_at_most(rhs)), dom.finite),
+    #lt -> (iv_meet(dom.interval, iv_at_most(rhs - 1)), dom.finite),
+    #ge -> (iv_meet(dom.interval, iv_at_least(rhs)), dom.finite),
+    #gt -> (iv_meet(dom.interval, iv_at_least(rhs + 1)), dom.finite),
+  };
+  idom_reduce(new_iv, dom.congruence, new_fin)
+}
+
+// Scaled guards handle coeff == 0 directly and flip comparison direction when coeff < 0.
+
+/// Tightens an `IntDomain` under scaled comparison $\text{coeff} \cdot x \mathbin{\text{op}} \text{rhs}$.
+///
+/// ## Params
+/// - [dom]: Input integer reduced product.
+/// - [coeff]: Constant integer multiplier.
+/// - [op]: Comparison operator.
+/// - [rhs]: Integer right-hand side.
+///
+/// ## Returns
+/// Narrowed `IntDomain` or `#none` when empty.
+narrow_scale_cmp_const(dom: IntDomain, coeff: int, op: CmpOp, rhs: int) -> IntDomain | #none = if coeff == 0 {
+  holds = match op {
+    #lt -> 0 < rhs,
+    #le -> 0 <= rhs,
+    #eq -> rhs == 0,
+    #ne -> rhs != 0,
+    #ge -> 0 >= rhs,
+    #gt -> 0 > rhs,
+  };
+  if holds then dom else #none
+} else {
+  a = if coeff < 0 then -coeff else coeff;
+  eff_op = if coeff < 0 then cmp_flip(op) else op;
+  b = if coeff < 0 then -rhs else rhs;
+  // Now a > 0 and constraint is a * x eff_op b.
+  match eff_op {
+    #eq -> {
+      divisible = match rem_positive(b, a) { #nonPositiveModulus -> false, r -> r == 0 };
+      if !divisible then #none else narrow_int_cmp_const(dom, #eq, floor_div(b, a) else #divByZero -> 0)
+    },
+    #ne -> {
+      divisible = match rem_positive(b, a) { #nonPositiveModulus -> false, r -> r == 0 };
+      if !divisible then dom else narrow_int_cmp_const(dom, #ne, floor_div(b, a) else #divByZero -> 0)
+    },
+    #le -> narrow_int_cmp_const(dom, #le, floor_div(b, a) else #divByZero -> 0),
+    #lt -> narrow_int_cmp_const(dom, #le, floor_div(b - 1, a) else #divByZero -> 0),
+    #ge -> narrow_int_cmp_const(dom, #ge, ceil_div(b, a) else #divByZero -> 0),
+    #gt -> narrow_int_cmp_const(dom, #ge, ceil_div(b + 1, a) else #divByZero -> 0),
+  }
+};
+
+/// Outcome of [meet_add_sub_congruences].
+///
+/// ## Variants
+/// - [#cgOk]: Tightened congruences `(cx, cy)`.
+/// - [#cgEmpty]: Contradictory modular constraints.
+/// - [#cgErr]: CRT modulus-overflow refusal.
+type AddSubCongOut = #cgOk(cx: Congruence, cy: Congruence) | #cgEmpty | #cgErr(err: DomainRefusal);
+
+/// Tightens `(dx.congruence, dy.congruence)` under equality $x \pm y = \text{rhs}$.
+///
+/// ## Params
+/// - [dx]: Left integer domain.
+/// - [dy]: Right integer domain.
+/// - [op]: Comparison operator (no-op unless `#eq`).
+/// - [rhs]: Integer right-hand side.
+/// - [is_add]: `true` for $x + y$, `false` for $x - y$.
+///
+/// ## Returns
+/// [AddSubCongOut].
+meet_add_sub_congruences(
+  dx: IntDomain,
+  dy: IntDomain,
+  op: CmpOp,
+  rhs: int,
+  is_add: bool,
+) -> AddSubCongOut = if !cmp_eq(op, #eq) { #cgOk(cx: dx.congruence, cy: dy.congruence) } else {
+  rc = cong_singleton(rhs);
+  target_cx = if is_add then cong_sub(rc, dy.congruence) else cong_add(rc, dy.congruence);
+  target_cy = if is_add then cong_sub(rc, dx.congruence) else cong_sub(dx.congruence, rc);
+  max_bits = default_crt_max_bits();
+  match cong_meet(dx.congruence, target_cx, max_bits) {
+    #none -> #cgEmpty,
+    #refusal(e) -> #cgErr(err: e),
+    #some(mx) -> match cong_meet(dy.congruence, target_cy, max_bits) {
+      #none -> #cgEmpty,
+      #refusal(e) -> #cgErr(err: e),
+      #some(my) -> #cgOk(cx: mx, cy: my),
+    },
+  }
+};

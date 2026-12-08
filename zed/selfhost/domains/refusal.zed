@@ -1,0 +1,161 @@
+//! Deterministic structural refusal types for refinement and relational domains.
+//!
+//! Mirrors `crates/zed-domains/src/refusal.rs` line-by-line. Whenever a constraint system lies outside the
+//! provably exact $O(n \log n)$ tractable fragment (such as coupled multi-variable cycles or congruence
+//! moduli exceeding the bit limit), solvers return [DomainRefusal] carrying a plain-English reason and
+//! actionable repair hint instead of timing out, exhausting memory, or silently reporting UNSAT.
+
+import domains.core_num.{int_to_str};
+
+/// Structural category describing why a domain solver refused an input.
+///
+/// ## Variants
+/// - [#nonLinearTerm]: Constraint contains a nonlinear product or unsupported term form.
+/// - [#coupledDenseSystem]: Constraint system contains a coupled multi-variable cyclic core outside the
+///   tractable $O(n \log n)$ fragment.
+/// - [#modulusOverflow]: Combined congruence modulus (`lcm`) would exceed the configured bit limit.
+/// - [#unboundedSplit]: Exact integer solution requires unbounded case splitting over odd parity cycles or
+///   disjunctions.
+/// - [#varOutOfBounds]: Variable identifier exceeds the declared variable count.
+/// - [#invalidConstraint]: Constraint structure is malformed (e.g., zero modulus or empty terms).
+type RefusalKind = #nonLinearTerm
+  | #coupledDenseSystem
+  | #modulusOverflow
+  | #unboundedSplit
+  | #varOutOfBounds
+  | #invalidConstraint;
+
+/// Deterministic structural refusal returned when an exact $O(n \log n)$ solver cannot decide an input
+/// without superlinear blowup.
+///
+/// ## Fields
+/// - [kind]: Structural refusal category.
+/// - [reason]: Plain-English explanation of why the input was refused.
+/// - [repair_hint]: Actionable repair suggestion for the user or calling pass.
+struct DomainRefusal { kind: RefusalKind, reason: Utf8String, repair_hint: Utf8String }
+
+// Canonical PascalCase tags stay byte-identical to Rust RefusalKind Debug output.
+
+/// Returns the canonical variant name for [kind] matching Rust's `Debug` formatting.
+///
+/// ## Params
+/// - [kind]: Refusal kind tag.
+///
+/// ## Returns
+/// PascalCase kind label matching Rust `RefusalKind`.
+refusal_kind_name(kind: RefusalKind) -> Utf8String = match kind {
+  #nonLinearTerm -> "NonLinearTerm",
+  #coupledDenseSystem -> "CoupledDenseSystem",
+  #modulusOverflow -> "ModulusOverflow",
+  #unboundedSplit -> "UnboundedSplit",
+  #varOutOfBounds -> "VarOutOfBounds",
+  #invalidConstraint -> "InvalidConstraint",
+};
+
+/// Returns `true` iff two [RefusalKind] tags are equal.
+///
+/// ## Params
+/// - [a]: Left kind.
+/// - [b]: Right kind.
+///
+/// ## Returns
+/// `true` when [a] and [b] name the same refusal category.
+refusal_kind_eq(a: RefusalKind, b: RefusalKind) -> bool = refusal_kind_name(a) == refusal_kind_name(b);
+
+// Named constructors prevent ad-hoc refusal tags across relational and numeric solvers.
+
+/// Constructs a refusal for a nonlinear term.
+///
+/// ## Params
+/// - [detail]: Human-readable diagnostic explanation.
+///
+/// ## Returns
+/// [DomainRefusal] tagged [#nonLinearTerm].
+refusal_non_linear(detail: Utf8String) -> DomainRefusal = DomainRefusal(
+  kind: #nonLinearTerm,
+  reason: detail,
+  repair_hint: "introduce a named intermediate binding or factor the constraint into linear bounds",
+);
+
+/// Constructs a refusal for a coupled dense cyclic relational system.
+///
+/// ## Params
+/// - [detail]: Human-readable diagnostic explanation.
+///
+/// ## Returns
+/// [DomainRefusal] tagged [#coupledDenseSystem].
+refusal_coupled_dense_system(detail: Utf8String) -> DomainRefusal = DomainRefusal(
+  kind: #coupledDenseSystem,
+  reason: detail,
+  repair_hint: "add an explicit intermediate bound or split "
+    ++ "the coupled constraint cycle into acyclic steps",
+);
+
+/// Constructs a refusal for a congruence modulus bit-width overflow.
+///
+/// ## Params
+/// - [max_bits]: Maximum permitted modulus bit width that was exceeded.
+///
+/// ## Returns
+/// [DomainRefusal] tagged [#modulusOverflow].
+refusal_modulus_overflow(max_bits: int) -> DomainRefusal = DomainRefusal(
+  kind: #modulusOverflow,
+  reason: "combined congruence modulus exceeds " ++ int_to_str(max_bits) ++ "-bit structural limit",
+  repair_hint: "use smaller or compatible congruence moduli",
+);
+
+/// Constructs a refusal for an unbounded parity or disjunctive split.
+///
+/// ## Params
+/// - [detail]: Human-readable diagnostic explanation.
+///
+/// ## Returns
+/// [DomainRefusal] tagged [#unboundedSplit].
+refusal_unbounded_split(detail: Utf8String) -> DomainRefusal = DomainRefusal(
+  kind: #unboundedSplit,
+  reason: detail,
+  repair_hint: "add an explicit range or parity assertion on one variable in the cycle",
+);
+
+/// Constructs a refusal for an out-of-bounds variable handle.
+///
+/// ## Params
+/// - [var]: Out-of-bounds zero-based variable id.
+/// - [var_count]: Declared number of variables.
+///
+/// ## Returns
+/// [DomainRefusal] tagged [#varOutOfBounds].
+refusal_var_out_of_bounds(var: int, var_count: int) -> DomainRefusal = DomainRefusal(
+  kind: #varOutOfBounds,
+  reason: "variable v" ++ int_to_str(var) ++ " exceeds declared variable count " ++ int_to_str(var_count),
+  repair_hint: "declare all referenced variables before constructing the constraint system",
+);
+
+/// Constructs a refusal for a malformed constraint.
+///
+/// ## Params
+/// - [detail]: Human-readable diagnostic explanation.
+///
+/// ## Returns
+/// [DomainRefusal] tagged [#invalidConstraint].
+refusal_invalid_constraint(detail: Utf8String) -> DomainRefusal = DomainRefusal(
+  kind: #invalidConstraint,
+  reason: detail,
+  repair_hint: "ensure moduli are positive and constraints reference valid terms",
+);
+
+// Display formatting mirrors Rust RefusalKind + reason + repair_hint concatenation.
+
+/// Formats [r] matching Rust's `Display for DomainRefusal`: `"{kind:?}: {reason} (hint: {repair_hint})"`.
+///
+/// ## Params
+/// - [r]: Refusal to format.
+///
+/// ## Returns
+/// Formatted refusal string.
+refusal_display(r: DomainRefusal) -> Utf8String = refusal_kind_name(r.kind)
+  ++ ": "
+  ++ r.reason
+  ++ " (hint: "
+  ++ r.repair_hint
+  ++ ")";

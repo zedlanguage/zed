@@ -1,0 +1,329 @@
+//! Forward outward-rounded arithmetic (`+`, `-`, `*`, `/`, `neg`, `abs`, `min`, `max`) and widening/narrowing
+//! operators for `FloatInterval` (`domains.float_interval.arith`).
+//!
+//! Extracted from `domains.float_interval` to keep every file well below the 500 LOC ceiling while preserving
+//! 1-to-1 line-by-line parity with `crates/zed-domains/src/float_interval.rs`.
+
+import domains.float_interval.carrier.{
+  CanonFloat,
+  FloatInterval,
+  cf_abs,
+  cf_eq,
+  cf_ge,
+  cf_gt,
+  cf_le,
+  cf_lt,
+  cf_max,
+  cf_min,
+  cf_neg,
+  cf_neg_inf,
+  cf_neg_zero,
+  cf_pos_inf,
+  cf_pos_zero,
+};
+
+import domains.float_interval.ops.{
+  add_endpoint_down,
+  add_endpoint_up,
+  div_interval,
+  include_zero_products,
+  mul_endpoint_bounds,
+};
+
+/// Returns `true` when [iv] contains non-NaN value [v].
+///
+/// ## Params
+/// - [iv]: Float interval.
+/// - [v]: Non-NaN canonical float.
+///
+/// ## Returns
+/// `true` iff `iv.has_bounds && lo <= v <= hi`.
+local has_non_nan(iv: FloatInterval, v: CanonFloat) -> bool = iv.has_bounds
+  && cf_le(CanonFloat(kind: iv.kind, bits: iv.lo_bits), v)
+  && cf_le(v, CanonFloat(kind: iv.kind, bits: iv.hi_bits));
+
+/// Extracts `(lo, hi)` bounds of [iv], or [#none] when unbounded/empty.
+///
+/// ## Params
+/// - [iv]: Float interval.
+///
+/// ## Returns
+/// `(lo, hi)` pair or [#none].
+local get_bounds(iv: FloatInterval) -> (CanonFloat, CanonFloat) | #none = if iv.has_bounds then (
+  CanonFloat(kind: iv.kind, bits: iv.lo_bits),
+  CanonFloat(kind: iv.kind, bits: iv.hi_bits),
+) else #none;
+
+/// Empty (bottom) float interval for [iv]'s carrier kind.
+///
+/// ## Params
+/// - [iv]: Reference interval supplying carrier precision.
+///
+/// ## Returns
+/// Empty `FloatInterval`.
+local empty_like(iv: FloatInterval) -> FloatInterval = FloatInterval(
+  kind: iv.kind,
+  has_bounds: false,
+  lo_bits: 0,
+  hi_bits: 0,
+  may_nan: false,
+);
+
+/// Widening $a \nabla \text{next}$ expanding growing bounds directly to $\pm\infty$.
+///
+/// ## Params
+/// - [a]: Previous float interval.
+/// - [next]: Next iterate interval.
+///
+/// ## Returns
+/// Widened `FloatInterval`.
+fiv_widen_impl(a: FloatInterval, next: FloatInterval) -> FloatInterval {
+  // Unstable bounds jump immediately to -inf/+inf in IEEE totalOrder for finite termination.
+  k = a.kind;
+  may_nan = a.may_nan || next.may_nan;
+  match get_bounds(a) {
+    #none -> FloatInterval(
+      kind: k,
+      has_bounds: next.has_bounds,
+      lo_bits: next.lo_bits,
+      hi_bits: next.hi_bits,
+      may_nan:,
+    ),
+    (l1, h1) -> match get_bounds(next) {
+      #none -> FloatInterval(kind: k, has_bounds: true, lo_bits: l1.bits, hi_bits: h1.bits, may_nan:),
+      (l2, h2) -> {
+        lo = if cf_lt(l2, l1) then cf_neg_inf(k) else l1;
+        hi = if cf_gt(h2, h1) then cf_pos_inf(k) else h1;
+        FloatInterval(kind: k, has_bounds: true, lo_bits: lo.bits, hi_bits: hi.bits, may_nan:)
+      },
+    },
+  }
+}
+
+/// Narrowing $a \Delta \text{next}$ refining only $\pm\infty$ endpoints and `may_nan` with strictly finite
+/// descending chains (height $\le 4$).
+///
+/// ## Params
+/// - [a]: Widened float interval.
+/// - [next]: Re-evaluated iterate interval.
+///
+/// ## Returns
+/// Narrowed `FloatInterval`.
+fiv_narrow_impl(a: FloatInterval, next: FloatInterval) -> FloatInterval {
+  // Only replace infinite widened endpoints with finite bounds from the next iterate.
+  k = a.kind;
+  if !a.has_bounds && !a.may_nan || !next.has_bounds && !next.may_nan { empty_like(a) } else {
+    may_nan = a.may_nan && next.may_nan;
+    match get_bounds(a) {
+      #none -> FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan:),
+      (l1, h1) -> match get_bounds(next) {
+        #none -> FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan:),
+        (l2, h2) -> {
+          lo = if cf_eq(l1, cf_neg_inf(k)) then l2 else l1;
+          hi = if cf_eq(h1, cf_pos_inf(k)) then h2 else h1;
+          if cf_le(lo, hi) then FloatInterval(
+            kind: k,
+            has_bounds: true,
+            lo_bits: lo.bits,
+            hi_bits: hi.bits,
+            may_nan:,
+          ) else FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan:)
+        },
+      },
+    }
+  }
+}
+
+/// Exact forward negation $-a$.
+///
+/// ## Params
+/// - [a]: Input float interval.
+///
+/// ## Returns
+/// Negated `FloatInterval`.
+fiv_neg_impl(a: FloatInterval) -> FloatInterval = match get_bounds(a) {
+  #none -> a,
+  (lo, hi) -> FloatInterval(
+    kind: a.kind,
+    has_bounds: true,
+    lo_bits: cf_neg(hi).bits,
+    hi_bits: cf_neg(lo).bits,
+    may_nan: a.may_nan,
+  ),
+};
+
+/// Exact forward absolute value $|a|$.
+///
+/// ## Params
+/// - [a]: Input float interval.
+///
+/// ## Returns
+/// Non-negative `FloatInterval`.
+fiv_abs_impl(a: FloatInterval) -> FloatInterval = match get_bounds(a) {
+  #none -> a,
+  (lo, hi) -> {
+    k = a.kind;
+    (nlo, nhi) = if cf_ge(lo, cf_pos_zero(k)) then (lo, hi) else if cf_le(hi, cf_neg_zero(k)) then (
+      cf_abs(hi),
+      cf_abs(lo),
+    ) else (cf_pos_zero(k), cf_max(cf_abs(lo), cf_abs(hi)));
+    FloatInterval(kind: k, has_bounds: true, lo_bits: nlo.bits, hi_bits: nhi.bits, may_nan: a.may_nan)
+  },
+};
+
+/// Sound outward-rounded forward addition $a + b$.
+///
+/// ## Params
+/// - [a]: Left addend interval.
+/// - [b]: Right addend interval.
+///
+/// ## Returns
+/// Sound enclosing sum `FloatInterval`.
+fiv_add_impl(a: FloatInterval, b: FloatInterval) -> FloatInterval {
+  // Propagate NaN from (+inf) + (-inf) while computing outward-rounded endpoint sums.
+  k = a.kind;
+  if !a.has_bounds && !a.may_nan || !b.has_bounds && !b.may_nan { empty_like(a) } else {
+    may_nan0 = a.may_nan || b.may_nan;
+    match get_bounds(a) {
+      #none -> FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan: may_nan0),
+      (l1, h1) -> match get_bounds(b) {
+        #none -> FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan: may_nan0),
+        (l2, h2) -> {
+          pi = cf_pos_inf(k);
+          ni = cf_neg_inf(k);
+          if cf_eq(l1, pi) && cf_eq(h2, ni) || cf_eq(h1, ni) && cf_eq(l2, pi) {
+            FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan: true)
+          } else {
+            may_nan = may_nan0 || cf_eq(l1, ni) && cf_eq(h2, pi) || cf_eq(h1, pi) && cf_eq(l2, ni);
+            lo = add_endpoint_down(l1, l2);
+            hi = add_endpoint_up(h1, h2);
+            FloatInterval(kind: k, has_bounds: true, lo_bits: lo.bits, hi_bits: hi.bits, may_nan:)
+          }
+        },
+      },
+    }
+  }
+}
+
+/// Folds one multiplication corner `(x, y)` into running `(lo, hi)` bounds.
+///
+/// ## Params
+/// - [x]: Left endpoint.
+/// - [y]: Right endpoint.
+/// - [lo]: Running lower bound.
+/// - [hi]: Running upper bound.
+///
+/// ## Returns
+/// Updated `(lo, hi)` pair.
+local fold_mul_corner(x: CanonFloat, y: CanonFloat, lo: CanonFloat, hi: CanonFloat) -> (
+  CanonFloat,
+  CanonFloat,
+) = match mul_endpoint_bounds(x, y) { #none -> (lo, hi), (d, u) -> (cf_min(lo, d), cf_max(hi, u)) };
+
+/// Sound outward-rounded forward multiplication $a \cdot b$.
+///
+/// ## Params
+/// - [a]: Left factor interval.
+/// - [b]: Right factor interval.
+///
+/// ## Returns
+/// Sound enclosing product `FloatInterval`.
+fiv_mul_impl(a: FloatInterval, b: FloatInterval) -> FloatInterval {
+  // Detect 0 * inf indeterminate forms and take outward hull of all four corner products.
+  k = a.kind;
+  if !a.has_bounds && !a.may_nan || !b.has_bounds && !b.may_nan { empty_like(a) } else {
+    may_nan0 = a.may_nan || b.may_nan;
+    match get_bounds(a) {
+      #none -> FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan: may_nan0),
+      (l1, h1) -> match get_bounds(b) {
+        #none -> FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan: may_nan0),
+        (l2, h2) -> {
+          a_zero = has_non_nan(a, cf_neg_zero(k)) || has_non_nan(a, cf_pos_zero(k));
+          b_zero = has_non_nan(b, cf_neg_zero(k)) || has_non_nan(b, cf_pos_zero(k));
+          a_inf = has_non_nan(a, cf_neg_inf(k)) || has_non_nan(a, cf_pos_inf(k));
+          b_inf = has_non_nan(b, cf_neg_inf(k)) || has_non_nan(b, cf_pos_inf(k));
+          may_nan = may_nan0 || a_zero && b_inf || b_zero && a_inf;
+          (lo1, hi1) = fold_mul_corner(l1, l2, cf_pos_inf(k), cf_neg_inf(k));
+          (lo2, hi2) = fold_mul_corner(l1, h2, lo1, hi1);
+          (lo3, hi3) = fold_mul_corner(h1, l2, lo2, hi2);
+          (lo4, hi4) = fold_mul_corner(h1, h2, lo3, hi3);
+          (lo5, hi5) = include_zero_products(a, l2, h2, lo4, hi4);
+          (lo6, hi6) = include_zero_products(b, l1, h1, lo5, hi5);
+          if cf_le(lo6, hi6) then FloatInterval(
+            kind: k,
+            has_bounds: true,
+            lo_bits: lo6.bits,
+            hi_bits: hi6.bits,
+            may_nan:,
+          ) else FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan: true)
+        },
+      },
+    }
+  }
+}
+
+/// Sound outward-rounded forward division $a / b$.
+///
+/// ## Params
+/// - [a]: Dividend interval.
+/// - [b]: Divisor interval.
+///
+/// ## Returns
+/// Sound enclosing quotient `FloatInterval`.
+fiv_div_impl(a: FloatInterval, b: FloatInterval) -> FloatInterval = div_interval(a, b);
+
+/// Exact forward IEEE 754-2019 NaN-propagating `minimum` (ordering `-0.0 < +0.0`).
+///
+/// ## Params
+/// - [a]: Left float interval.
+/// - [b]: Right float interval.
+///
+/// ## Returns
+/// Forward minimum `FloatInterval`.
+fiv_min_impl(a: FloatInterval, b: FloatInterval) -> FloatInterval {
+  k = a.kind;
+  if !a.has_bounds && !a.may_nan || !b.has_bounds && !b.may_nan { empty_like(a) } else {
+    may_nan = a.may_nan || b.may_nan;
+    match get_bounds(a) {
+      #none -> FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan:),
+      (l1, h1) -> match get_bounds(b) {
+        #none -> FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan:),
+        (l2, h2) -> FloatInterval(
+          kind: k,
+          has_bounds: true,
+          lo_bits: cf_min(l1, l2).bits,
+          hi_bits: cf_min(h1, h2).bits,
+          may_nan:,
+        ),
+      },
+    }
+  }
+}
+
+/// Exact forward IEEE 754-2019 NaN-propagating `maximum` (ordering `-0.0 < +0.0`).
+///
+/// ## Params
+/// - [a]: Left float interval.
+/// - [b]: Right float interval.
+///
+/// ## Returns
+/// Forward maximum `FloatInterval`.
+fiv_max_impl(a: FloatInterval, b: FloatInterval) -> FloatInterval {
+  k = a.kind;
+  if !a.has_bounds && !a.may_nan || !b.has_bounds && !b.may_nan { empty_like(a) } else {
+    may_nan = a.may_nan || b.may_nan;
+    match get_bounds(a) {
+      #none -> FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan:),
+      (l1, h1) -> match get_bounds(b) {
+        #none -> FloatInterval(kind: k, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan:),
+        (l2, h2) -> FloatInterval(
+          kind: k,
+          has_bounds: true,
+          lo_bits: cf_max(l1, l2).bits,
+          hi_bits: cf_max(h1, h2).bits,
+          may_nan:,
+        ),
+      },
+    }
+  }
+}

@@ -1,0 +1,380 @@
+//! Self-hosted pure-Zed differential probes for relational solvers, Bourdoncle WTO, and backward preimage
+//! narrowing (`domains.core_tests_rel`).
+
+import domains.acyclic_lin.{acyclic_lin_add, acyclic_lin_new, acyclic_lin_solve};
+
+import domains.constraint.{
+  DiffConstraint,
+  LinearTerm,
+  UtvpiConstraint,
+  VarId,
+  diff_constraint_diff,
+  diff_constraint_lower,
+  diff_constraint_upper,
+  linear_constraint_new,
+  utvpi_diff,
+  utvpi_lower,
+  utvpi_neg_sum,
+  utvpi_sum,
+  utvpi_upper,
+};
+
+import domains.core_ds.{digraph_from_edges, get_int};
+
+import domains.core_rat.{rat_from_int};
+
+import domains.diff_graph.{DiffGraph, diff_graph_add, diff_graph_new, diff_graph_solve};
+
+import domains.float_interval.{fiv64_closed};
+
+import domains.float_interval.carrier.{cf_neg_zero, cf_pos_zero};
+
+import domains.interval.{Interval, iv_add, iv_empty, iv_from_i64, iv_join, iv_meet};
+
+import domains.preimage.{narrow_guard, narrow_guards};
+
+import domains.preimage_float.{narrow_float_cmp_const};
+
+import domains.preimage_int.{Guard, guard_to_utvpi};
+
+import domains.product_scalar.{ScalarDomain, sdom_float64, sdom_int_interval};
+
+import domains.refusal.{RefusalKind};
+
+import domains.utvpi.{UtvpiSolver, utvpi_add, utvpi_new, utvpi_solve};
+
+import domains.wto_solver.{solve_wto, solve_wto_all};
+
+import domains.wto_val.{get_wval, wto_bot_interval};
+
+/// Maps `RefusalKind` to a stable integer code `1..=6`.
+///
+/// ## Params
+/// - [k]: Refusal kind tag.
+///
+/// ## Returns
+/// Integer code matching the Rust test helper.
+local ref_code(k: RefusalKind) -> int = match k {
+  #nonLinearTerm -> 1,
+  #coupledDenseSystem -> 2,
+  #modulusOverflow -> 3,
+  #unboundedSplit -> 4,
+  #varOutOfBounds -> 5,
+  #invalidConstraint -> 6,
+};
+
+/// Extracts compact `(lo, hi)` sentinel endpoints from an `Interval`.
+///
+/// ## Params
+/// - [iv]: Interval to inspect.
+///
+/// ## Returns
+/// `(lo, hi)` pair with `-888`/`888` for infinities and `-999` for empty.
+local iv_lo_hi(iv: Interval) -> (int, int) = match iv {
+  #empty -> (-999, -999),
+  #range(lo, hi) -> (
+    match lo { #finite(v) -> v, #negInf -> -888, #posInf -> 888 },
+    match hi { #finite(v) -> v, #negInf -> -888, #posInf -> 888 },
+  ),
+};
+
+/// Appends a `DiffConstraint` to `DiffGraph`, returning the original graph on refusal.
+///
+/// ## Params
+/// - [g]: Difference graph.
+/// - [c]: Constraint to add.
+///
+/// ## Returns
+/// Updated `DiffGraph`.
+local dg_push(g: DiffGraph, c: DiffConstraint) -> DiffGraph = match diff_graph_add(g, c) {
+  #dgOk(g1) -> g1,
+  #dgRefused(_) -> g,
+};
+
+/// Appends a `UtvpiConstraint` to `UtvpiSolver`, returning the original solver on refusal.
+///
+/// ## Params
+/// - [s]: UTVPI solver.
+/// - [c]: Constraint to add.
+///
+/// ## Returns
+/// Updated `UtvpiSolver`.
+local ut_push(s: UtvpiSolver, c: UtvpiConstraint) -> UtvpiSolver = match utvpi_add(s, c) {
+  #utAddOk(s1) -> s1,
+  #utAddErr(_) -> s,
+};
+
+/// Probes Bourdoncle WTO two-phase widening + narrowing on a 3-node counter loop.
+///
+/// ## Returns
+/// `(lo1, hi1, lo2, hi2, evaluations, widenings, narrowings)`.
+probe_wto_loop() -> (int, int, int, int, int, int, int) {
+  // Build 3-node counter loop 0 -> 1 -> 2 -> 1 and run widening + narrowing.
+  cfg = digraph_from_edges(3, [0, 1, 2], [1, 2, 1]);
+  bot = wto_bot_interval();
+  rep = match solve_wto(
+    cfg,
+    0,
+    bot,
+    (node, _ps, states) -> if node == 0 { #wIv(iv: iv_from_i64(0, 0)) } else if node == 1 {
+      s0 = match get_wval(states, 0, bot) { #wIv(x) -> x, _ -> iv_empty() };
+      s2 = match get_wval(states, 2, bot) { #wIv(x) -> x, _ -> iv_empty() };
+      #wIv(iv: iv_join(s0, s2))
+    } else {
+      s1 = match get_wval(states, 1, bot) { #wIv(x) -> x, _ -> iv_empty() };
+      #wIv(iv: iv_add(iv_meet(s1, iv_from_i64(0, 9)), iv_from_i64(1, 1)))
+    },
+  ) {
+    #nodeOutOfBounds -> solve_wto_all(cfg, bot, (_n, _p, _s) -> bot),
+    r -> r,
+  };
+  (l1, h1) = iv_lo_hi(match get_wval(rep.states, 1, bot) { #wIv(x) -> x, _ -> iv_empty() });
+  (l2, h2) = iv_lo_hi(match get_wval(rep.states, 2, bot) { #wIv(x) -> x, _ -> iv_empty() });
+  (l1, h1, l2, h2, rep.evaluations, rep.widenings, rep.narrowings)
+}
+
+/// Probes satisfiable `DiffGraph` cases (`case_id == 0`: simple cycle, `3`: non-neg Dijkstra).
+///
+/// ## Params
+/// - [case_id]: Case index (`0` or `3`).
+///
+/// ## Returns
+/// 5-tuple summarizing the satisfiable solution.
+local probe_diff_sat(case_id: int) -> (int, int, int, int, int) = if case_id == 0 {
+  // Case 0: exact 2-node equality cycle; Case 3: non-negative Dijkstra SCC.
+  g0 = diff_graph_new(2);
+  g1 = dg_push(g0, diff_constraint_diff(VarId(id: 0), VarId(id: 1), 2));
+  g2 = dg_push(g1, diff_constraint_diff(VarId(id: 1), VarId(id: 0), -2));
+  g3 = dg_push(g2, diff_constraint_lower(VarId(id: 1), 3));
+  g4 = dg_push(g3, diff_constraint_upper(VarId(id: 0), 10));
+  match diff_graph_solve(g4) {
+    #dgSol(s) -> match s {
+      #sat(bs, m) -> {
+        (l0, h0) = iv_lo_hi(bs[0] else #outOfBounds -> iv_empty());
+        (1, l0, h0, get_int(m, 0, 0), get_int(m, 1, 0))
+      },
+      _ -> (0, 0, 0, 0, 0),
+    },
+    _ -> (-1, 0, 0, 0, 0),
+  }
+} else {
+  g0 = diff_graph_new(3);
+  g1 = dg_push(g0, diff_constraint_diff(VarId(id: 1), VarId(id: 0), 2));
+  g2 = dg_push(g1, diff_constraint_diff(VarId(id: 0), VarId(id: 1), 3));
+  g3 = dg_push(g2, diff_constraint_diff(VarId(id: 2), VarId(id: 1), 1));
+  g4 = dg_push(g3, diff_constraint_diff(VarId(id: 1), VarId(id: 2), 4));
+  g5 = dg_push(g4, diff_constraint_upper(VarId(id: 0), 10));
+  g6 = dg_push(g5, diff_constraint_lower(VarId(id: 2), 0));
+  match diff_graph_solve(g6) {
+    #dgSol(s) -> match s {
+      #sat(bs, m) -> {
+        (l0, h0) = iv_lo_hi(bs[0] else #outOfBounds -> iv_empty());
+        (l2, h2) = iv_lo_hi(bs[2] else #outOfBounds -> iv_empty());
+        (1, l0, h0, h2, get_int(m, 0, 0) + l2)
+      },
+      _ -> (0, 0, 0, 0, 0),
+    },
+    _ -> (-1, 0, 0, 0, 0),
+  }
+};
+
+/// Probes unsatisfiable and refused `DiffGraph` cases (`1`: neg cycle, `2`: conflict, `4`: refusal).
+///
+/// ## Params
+/// - [case_id]: Case index (`1`, `2`, or `4`).
+///
+/// ## Returns
+/// 5-tuple summarizing the witness or refusal code.
+local probe_diff_unsat(case_id: int) -> (int, int, int, int, int) = if case_id == 1 {
+  g0 = diff_graph_new(3);
+  g1 = dg_push(g0, diff_constraint_diff(VarId(id: 0), VarId(id: 1), 1));
+  g2 = dg_push(g1, diff_constraint_diff(VarId(id: 1), VarId(id: 2), -3));
+  g3 = dg_push(g2, diff_constraint_diff(VarId(id: 2), VarId(id: 0), 1));
+  match diff_graph_solve(g3) {
+    #dgSol(s) -> match s {
+      #unsat(w) -> match w { #negativeCycle(cyc, tw) -> (2, cyc.len, tw, 0, 0), _ -> (0, 0, 0, 0, 0) },
+      _ -> (0, 0, 0, 0, 0),
+    },
+    _ -> (-1, 0, 0, 0, 0),
+  }
+} else if case_id == 2 {
+  g0 = diff_graph_new(2);
+  g1 = dg_push(g0, diff_constraint_lower(VarId(id: 0), 5));
+  g2 = dg_push(g1, diff_constraint_upper(VarId(id: 1), 1));
+  g3 = dg_push(g2, diff_constraint_diff(VarId(id: 0), VarId(id: 1), 2));
+  match diff_graph_solve(g3) {
+    #dgSol(s) -> match s {
+      #unsat(w) -> match w { #boundConflict(v, lo, hi) -> (3, v.id, lo, hi, 0), _ -> (0, 0, 0, 0, 0) },
+      _ -> (0, 0, 0, 0, 0),
+    },
+    _ -> (-1, 0, 0, 0, 0),
+  }
+} else {
+  g0 = diff_graph_new(3);
+  g1 = dg_push(g0, diff_constraint_diff(VarId(id: 1), VarId(id: 0), 1));
+  g2 = dg_push(g1, diff_constraint_diff(VarId(id: 2), VarId(id: 1), 2));
+  g3 = dg_push(g2, diff_constraint_diff(VarId(id: 0), VarId(id: 2), -2));
+  g4 = dg_push(g3, diff_constraint_diff(VarId(id: 2), VarId(id: 0), 3));
+  match diff_graph_solve(g4) { #dgErr(e) -> (9, ref_code(e.kind), 0, 0, 0), #dgSol(_) -> (1, 0, 0, 0, 0) }
+};
+
+/// Dispatches all 5 canonical `DiffGraph` differential cases (`0..=4`).
+///
+/// ## Params
+/// - [case_id]: Case selector `0..=4`.
+///
+/// ## Returns
+/// 5-tuple summarizing the outcome.
+probe_diff_cases(case_id: int) -> (int, int, int, int, int) = if case_id == 0
+  || case_id == 3 then probe_diff_sat(case_id) else probe_diff_unsat(case_id);
+
+/// Probes `AcyclicLinearSolver` across forest congruence reduction, GCD UNSAT, and cycle refusal.
+///
+/// ## Params
+/// - [case_id]: Case index `0..=2`.
+///
+/// ## Returns
+/// 5-tuple summarizing the outcome.
+probe_acyclic(case_id: int) -> (int, int, int, int, int) {
+  // Cases 0..2: forest congruence reduction, GCD UNSAT, and bipartite cycle refusal.
+  if case_id == 0 {
+    s0 = acyclic_lin_new(2);
+    t0 = LinearTerm(var: VarId(id: 0), coeff: rat_from_int(2));
+    t1 = LinearTerm(var: VarId(id: 1), coeff: rat_from_int(3));
+    c1 = linear_constraint_new([t0, t1], #eq, rat_from_int(12));
+    c2 = linear_constraint_new([LinearTerm(var: VarId(id: 0), coeff: rat_from_int(1))], #ge, rat_from_int(1));
+    c3 = linear_constraint_new([LinearTerm(var: VarId(id: 0), coeff: rat_from_int(1))], #le, rat_from_int(5));
+    s1 = match acyclic_lin_add(s0, c1) { #linAddOk(x) -> x, _ -> s0 };
+    s2 = match acyclic_lin_add(s1, c2) { #linAddOk(x) -> x, _ -> s1 };
+    s3 = match acyclic_lin_add(s2, c3) { #linAddOk(x) -> x, _ -> s2 };
+    match acyclic_lin_solve(s3) {
+      #linSol(sol) -> match sol {
+        #linNarrowed(bs) -> {
+          (l0, h0) = iv_lo_hi(bs[0] else #outOfBounds -> iv_empty());
+          (l1, h1) = iv_lo_hi(bs[1] else #outOfBounds -> iv_empty());
+          (1, l0, h0, l1, h1)
+        },
+        #linUnsat -> (0, 0, 0, 0, 0),
+      },
+      #linRefused(e) -> (9, ref_code(e.kind), 0, 0, 0),
+    }
+  } else if case_id == 1 {
+    s0 = acyclic_lin_new(2);
+    t0 = LinearTerm(var: VarId(id: 0), coeff: rat_from_int(2));
+    t1 = LinearTerm(var: VarId(id: 1), coeff: rat_from_int(4));
+    s1 = match acyclic_lin_add(s0, linear_constraint_new([t0, t1], #eq, rat_from_int(3))) {
+      #linAddOk(x) -> x,
+      _ -> s0,
+    };
+    match acyclic_lin_solve(s1) {
+      #linSol(sol) -> match sol { #linUnsat -> (0, 0, 0, 0, 0), _ -> (1, 0, 0, 0, 0) },
+      #linRefused(e) -> (9, ref_code(e.kind), 0, 0, 0),
+    }
+  } else {
+    s0 = acyclic_lin_new(2);
+    a0 = LinearTerm(var: VarId(id: 0), coeff: rat_from_int(1));
+    a1 = LinearTerm(var: VarId(id: 1), coeff: rat_from_int(1));
+    b1 = LinearTerm(var: VarId(id: 1), coeff: rat_from_int(-1));
+    s1 = match acyclic_lin_add(s0, linear_constraint_new([a0, a1], #eq, rat_from_int(4))) {
+      #linAddOk(x) -> x,
+      _ -> s0,
+    };
+    s2 = match acyclic_lin_add(s1, linear_constraint_new([a0, b1], #eq, rat_from_int(2))) {
+      #linAddOk(x) -> x,
+      _ -> s1,
+    };
+    match acyclic_lin_solve(s2) { #linRefused(e) -> (9, ref_code(e.kind), 0, 0, 0), _ -> (1, 0, 0, 0, 0) }
+  }
+}
+
+/// Probes `UtvpiSolver` across same-pair odd diag, 2-SAT parity UNSAT, and 3-var derived diag.
+///
+/// ## Params
+/// - [case_id]: Case index `0..=2`.
+///
+/// ## Returns
+/// 5-tuple summarizing the outcome.
+probe_utvpi(case_id: int) -> (int, int, int, int, int) {
+  if case_id == 0 {
+    u0 = utvpi_new(2);
+    u1 = ut_push(u0, utvpi_sum(VarId(id: 0), VarId(id: 1), 3));
+    u2 = ut_push(u1, utvpi_diff(VarId(id: 0), VarId(id: 1), 0));
+    u3 = ut_push(u2, utvpi_lower(VarId(id: 0), 0));
+    u4 = ut_push(u3, utvpi_upper(VarId(id: 1), 5));
+    match utvpi_solve(u4) {
+      #utSol(sol) -> match sol {
+        #utSat(bs, m) -> {
+          (l0, h0) = iv_lo_hi(bs[0] else #outOfBounds -> iv_empty());
+          (1, l0, h0, get_int(m, 0, 0), get_int(m, 1, 0))
+        },
+        #utUnsat -> (0, 0, 0, 0, 0),
+      },
+      #utRefused(e) -> (9, ref_code(e.kind), 0, 0, 0),
+    }
+  } else if case_id == 1 {
+    u0 = utvpi_new(2);
+    u1 = ut_push(u0, utvpi_sum(VarId(id: 0), VarId(id: 1), 1));
+    u2 = ut_push(u1, utvpi_neg_sum(VarId(id: 0), VarId(id: 1), -1));
+    u3 = ut_push(u2, utvpi_diff(VarId(id: 0), VarId(id: 1), 0));
+    u4 = ut_push(u3, utvpi_diff(VarId(id: 1), VarId(id: 0), 0));
+    match utvpi_solve(u4) {
+      #utSol(sol) -> match sol { #utUnsat -> (0, 0, 0, 0, 0), _ -> (1, 0, 0, 0, 0) },
+      #utRefused(e) -> (9, ref_code(e.kind), 0, 0, 0),
+    }
+  } else {
+    u0 = utvpi_new(3);
+    u1 = ut_push(u0, utvpi_diff(VarId(id: 0), VarId(id: 1), 0));
+    u2 = ut_push(u1, utvpi_sum(VarId(id: 1), VarId(id: 2), 3));
+    u3 = ut_push(u2, utvpi_diff(VarId(id: 0), VarId(id: 2), 0));
+    u4 = ut_push(u3, utvpi_lower(VarId(id: 0), 0));
+    match utvpi_solve(u4) {
+      #utSol(sol) -> match sol {
+        #utSat(bs, _) -> {
+          (l0, h0) = iv_lo_hi(bs[0] else #outOfBounds -> iv_empty());
+          (1, l0, h0, 0, 0)
+        },
+        #utUnsat -> (0, 0, 0, 0, 0),
+      },
+      #utRefused(e) -> (9, ref_code(e.kind), 0, 0, 0),
+    }
+  }
+}
+
+/// Probes integer and IEEE 754 float backward preimage narrowing and `guard_to_utvpi`.
+///
+/// ## Returns
+/// 6-tuple matching the Rust differential oracle vector.
+probe_preimage() -> (int, int, int, int, int, int) {
+  env0: [ScalarDomain] = [sdom_int_interval(iv_from_i64(0, 10)), sdom_int_interval(iv_from_i64(0, 10))];
+  g1: Guard = #addCmpConst(x: VarId(id: 0), y: VarId(id: 1), op: #eq, rhs: 15);
+  g2: Guard = #modEq(x: VarId(id: 0), modulus: 2, rem: 0);
+  (l0, h0, mod0) = match narrow_guards(env0, [g1, g2]) {
+    #preOk(out) -> match out {
+      #preNarrowed(e) -> match e[0] else #outOfBounds -> #bottom {
+        #intDom(d) -> {
+          (lo, hi) = iv_lo_hi(d.interval);
+          (lo, hi, d.congruence.modulus)
+        },
+        _ -> (-1, -1, -1),
+      },
+      _ -> (-2, -2, -2),
+    },
+    _ -> (-3, -3, -3),
+  };
+  z_iv = fiv64_closed(cf_neg_zero(#f64).bits, cf_neg_zero(#f64).bits, true);
+  nz = narrow_float_cmp_const(z_iv, #eq, cf_pos_zero(#f64));
+  f_env: [ScalarDomain] = [sdom_float64(z_iv), #top];
+  f_ok = match narrow_guard(f_env, #varCmpVar(x: VarId(id: 0), op: #eq, y: VarId(id: 1))) {
+    #preOk(out) -> match out {
+      #preNarrowed(fe) -> match fe[1] else #outOfBounds -> #bottom {
+        #float64(tiv) -> if !tiv.may_nan
+          && tiv.lo_bits == cf_neg_zero(#f64).bits
+          && tiv.hi_bits == cf_pos_zero(#f64).bits then 1 else 0,
+        _ -> 0,
+      },
+      _ -> 0,
+    },
+    _ -> 0,
+  };
+  (l0, h0, mod0, if !nz.may_nan && nz.has_bounds then 1 else 0, f_ok, guard_to_utvpi(g1).len)
+}

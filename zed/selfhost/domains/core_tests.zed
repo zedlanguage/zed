@@ -1,0 +1,344 @@
+//! Self-hosted pure-Zed differential probes for scalar domains, float intervals, and the combined 4-way AOT
+//! ELF smoke workload (`domains.core_tests`).
+
+import domains.bound.{Bound};
+
+import domains.congruence.{
+  cong_add,
+  cong_display,
+  cong_join,
+  cong_meet,
+  cong_meet_default,
+  cong_mul,
+  cong_new,
+  cong_pow,
+  cong_scale,
+  cong_sub,
+};
+
+import domains.core_float_bits.{FloatKind};
+
+import domains.core_num.{default_crt_max_bits};
+
+import domains.core_tests_rel.{probe_acyclic, probe_diff_cases, probe_utvpi, probe_wto_loop};
+
+import domains.finite_set.{
+  fs_contains,
+  fs_diff,
+  fs_from_vec,
+  fs_intersect,
+  fs_is_subset_of,
+  fs_len,
+  fs_union,
+  fs_without,
+};
+
+import domains.float_interval.{
+  fiv64_closed,
+  fiv_abs,
+  fiv_add,
+  fiv_closed,
+  fiv_div,
+  fiv_eq,
+  fiv_join,
+  fiv_max,
+  fiv_meet,
+  fiv_min,
+  fiv_mul,
+  fiv_narrow,
+  fiv_neg,
+  fiv_sub,
+  fiv_widen,
+};
+
+import domains.float_interval.carrier.{FloatInterval, cf_from_bits};
+
+import domains.interval.{
+  Interval,
+  iv_abs,
+  iv_add,
+  iv_closed,
+  iv_display,
+  iv_div_euclid,
+  iv_div_floor,
+  iv_empty,
+  iv_from_i64,
+  iv_max,
+  iv_min,
+  iv_mul,
+  iv_narrow,
+  iv_pow,
+  iv_rem_euclid,
+  iv_sub,
+  iv_widen,
+};
+
+import domains.lib.{core_domains_catalog};
+
+import domains.product.{
+  dp_reduce,
+  idom_add,
+  idom_div_euclid,
+  idom_join,
+  idom_meet,
+  idom_mul,
+  idom_narrow,
+  idom_pow,
+  idom_reduce,
+  idom_rem_euclid,
+  idom_sub,
+  idom_top,
+  idom_widen,
+};
+
+import domains.product_scalar.{sdom_int_interval, sdom_is_bottom, sdom_join, sdom_meet};
+
+/// Encodes an `Interval` as `(is_non_empty, lo_tag, lo_val, hi_tag, hi_val)`.
+///
+/// ## Params
+/// - [iv]: Interval to encode.
+///
+/// ## Returns
+/// 5-tuple matching the Rust differential oracle encoding.
+local enc_iv(iv: Interval) -> (int, int, int, int, int) = match iv {
+  #empty -> (0, 0, 0, 0, 0),
+  #range(lo, hi) -> {
+    (lt, lv) = match lo { #negInf -> (-1, 0), #finite(v) -> (0, v), #posInf -> (1, 0) };
+    (ht, hv) = match hi { #negInf -> (-1, 0), #finite(v) -> (0, v), #posInf -> (1, 0) };
+    (1, lt, lv, ht, hv)
+  },
+};
+
+/// Decodes a `(tag, val)` pair back into a `Bound`.
+///
+/// ## Params
+/// - [t]: Tag (`-1` = $-\infty$, `0` = finite, `1` = $+\infty$).
+/// - [v]: Finite integer value when `t == 0`.
+///
+/// ## Returns
+/// Reconstructed `Bound`.
+local dec_b(t: int, v: int) -> Bound = if t < 0 then #negInf else if t > 0 then #posInf else #finite(v:);
+
+/// Decodes a compact integer code back into a `FloatKind`.
+///
+/// ## Params
+/// - [k]: Precision code (`0` = f64, `1` = f32, `2` = f16, `3` = bf16).
+///
+/// ## Returns
+/// Matching `FloatKind`.
+local dec_kind(k: int) -> FloatKind = if k == 0 then #f64 else if k == 1 then #f32 else if k
+  == 2 then #f16 else #bf16;
+
+/// Evaluates interval transfer operator [op] (`0..=11`) on two closed finite intervals.
+///
+/// ## Params
+/// - [op]: Transfer operator selector.
+/// - [a0]: Non-empty flag for left interval.
+/// - [a1]: Left lower bound.
+/// - [a2]: Left upper bound.
+/// - [b0]: Non-empty flag for right interval.
+/// - [b1]: Right lower bound (also exponent for `op == 6`).
+/// - [b2]: Right upper bound.
+///
+/// ## Returns
+/// Encoded 5-tuple of the resulting `Interval`.
+probe_iv_op(op: int, a0: int, a1: int, a2: int, b0: int, b1: int, b2: int) -> (int, int, int, int, int) {
+  // Decode compact tag/endpoint tuples and dispatch all 12 Interval transfer ops.
+  a = if a0 == 0 then iv_empty() else iv_closed(dec_b(0, a1), dec_b(0, a2));
+  b = if b0 == 0 then iv_empty() else iv_closed(dec_b(0, b1), dec_b(0, b2));
+  r = if op == 0 then iv_add(a, b) else if op == 1 then iv_sub(a, b) else if op == 2 then iv_mul(
+    a,
+    b,
+  ) else if op == 3 then iv_div_floor(a, b) else if op == 4 then iv_div_euclid(a, b) else if op
+    == 5 then iv_rem_euclid(a, b) else if op == 6 then iv_pow(a, b1) else if op == 7 then iv_widen(
+    a,
+    b,
+  ) else if op == 8 then iv_narrow(iv_widen(a, b), b) else if op == 9 then iv_abs(a) else if op
+    == 10 then iv_min(a, b) else iv_max(a, b);
+  enc_iv(r)
+}
+
+/// Formats `[lo, hi]` via `iv_display`.
+///
+/// ## Params
+/// - [lo]: Lower endpoint.
+/// - [hi]: Upper endpoint.
+///
+/// ## Returns
+/// Formatted display string.
+probe_iv_display(lo: int, hi: int) -> Utf8String = iv_display(iv_from_i64(lo, hi));
+
+/// Probes `Congruence` join, CRT meet (with [max_bits]), add, sub, mul, scale, and pow.
+///
+/// ## Params
+/// - [m1]: First modulus.
+/// - [r1]: First residue.
+/// - [m2]: Second modulus.
+/// - [r2]: Second residue.
+/// - [exp]: Scale / exponent integer.
+/// - [max_bits]: Maximum CRT modulus bit cap.
+///
+/// ## Returns
+/// 11-tuple summarizing every congruence operation output.
+probe_cong(m1: int, r1: int, m2: int, r2: int, exp: int, max_bits: int) -> (
+  int,
+  int,
+  int,
+  int,
+  int,
+  int,
+  int,
+  int,
+  int,
+  int,
+  int,
+) {
+  a = cong_new(m1, r1);
+  b = cong_new(m2, r2);
+  j = cong_join(a, b);
+  (mt, mm, mr) = match cong_meet(a, b, max_bits) {
+    #none -> (0, 0, 0),
+    #some(c) -> (1, c.modulus, c.residue),
+    #refusal(_) -> (2, 0, 0),
+  };
+  ad = cong_add(a, b);
+  sb = cong_sub(a, b);
+  ml = cong_mul(a, b);
+  sc = cong_scale(a, exp);
+  pw = cong_pow(a, exp);
+  (j.modulus, j.residue, mt, mm, mr, ad.modulus, sb.residue, ml.modulus, sc.modulus, pw.modulus, pw.residue)
+}
+
+/// Formats `cong_new(m, r)` via `cong_display`.
+///
+/// ## Params
+/// - [m]: Modulus.
+/// - [r]: Residue.
+///
+/// ## Returns
+/// Formatted display string.
+probe_cong_display(m: int, r: int) -> Utf8String = cong_display(cong_new(m, r));
+
+/// Probes `FiniteSet` canonicalization, union, intersect, diff, without, subset, and contains.
+///
+/// ## Returns
+/// 6-tuple of lengths and boolean indicators.
+probe_fset() -> (int, int, int, int, int, int) {
+  // Exercise deduplication, union, intersection, difference, and element removal.
+  s1 = fs_from_vec([9, -2, 4, 4, 1]);
+  s2 = fs_from_vec([1, 4, 7]);
+  u = fs_union(s1, s2);
+  inter = fs_intersect(s1, s2);
+  df = fs_diff(s1, s2);
+  wo = fs_without(s1, 4);
+  (
+    fs_len(u),
+    fs_len(inter),
+    fs_len(df),
+    fs_len(wo),
+    if fs_is_subset_of(inter, s1) then 1 else 0,
+    if fs_contains(wo, 4) then 1 else 0,
+  )
+}
+
+/// Probes `DomainProduct`, `IntDomain`, and `ScalarDomain` reduction and transfer ops.
+///
+/// ## Returns
+/// 10-tuple matching the Rust differential oracle vector.
+probe_product() -> (int, int, int, int, int, int, int, int, int, int) {
+  // Probe DomainProduct, IntDomain, and ScalarDomain reduced-product operations.
+  dp = dp_reduce(iv_from_i64(1, 10), cong_new(3, 2));
+  (dlo, dhi) = match enc_iv(dp.interval) { (_, _, l, _, h) -> (l, h) };
+  id1 = match idom_reduce(iv_from_i64(0, 10), cong_new(2, 1), #none) { #none -> idom_top(), d -> d };
+  id2 = match idom_reduce(iv_from_i64(3, 9), cong_new(3, 0), #none) { #none -> idom_top(), d -> d };
+  (mm, mr) = match idom_meet(id1, id2, default_crt_max_bits()) {
+    #some(m) -> (m.congruence.modulus, m.congruence.residue),
+    _ -> (-1, -1),
+  };
+  j = idom_join(id1, id2);
+  w = idom_widen(id1, j);
+  n_ok = match idom_narrow(w, j) { #none -> 0, d -> match enc_iv(d.interval) { (_, _, _, _, h) -> h } };
+  ad = idom_add(id1, id2);
+  sb = idom_sub(id1, id2);
+  ml = idom_mul(id1, id2);
+  dv = match idom_div_euclid(id1, id2) { #none -> 0, d -> match enc_iv(d.interval) { (_, _, _, _, h) -> h } };
+  rm = match idom_rem_euclid(id1, id2) { #none -> 0, d -> match enc_iv(d.interval) { (_, _, _, _, h) -> h } };
+  pw = idom_pow(id1, 2);
+  s1 = sdom_int_interval(iv_from_i64(0, 4));
+  s2 = sdom_int_interval(iv_from_i64(5, 9));
+  s_empty = match sdom_meet(s1, s2, default_crt_max_bits()) {
+    #refusal(_) -> 0,
+    s -> if sdom_is_bottom(s) then 1 else 0,
+  };
+  s_join_ok = if sdom_is_bottom(sdom_join(s1, s2)) then 0 else 1;
+  (
+    dlo,
+    dhi,
+    mm,
+    mr,
+    n_ok,
+    ad.congruence.residue,
+    sb.congruence.modulus,
+    ml.congruence.modulus + dv + rm,
+    pw.congruence.modulus,
+    s_empty * 10 + s_join_ok,
+  )
+}
+
+/// Probes `FloatInterval` operation [op] (`0..=11`) on carrier precision [k] (`0..=3`).
+///
+/// ## Params
+/// - [k]: Carrier precision tag (`0`=f64, `1`=f32, `2`=f16, `3`=bf16).
+/// - [op]: Operation selector.
+/// - [al]: Left lower raw IEEE bits.
+/// - [ah]: Left upper raw IEEE bits.
+/// - [an]: Left `may_nan` flag (`0`/`1`).
+/// - [bl]: Right lower raw IEEE bits.
+/// - [bh]: Right upper raw IEEE bits.
+/// - [bn]: Right `may_nan` flag (`0`/`1`).
+///
+/// ## Returns
+/// `(has_bounds, lo_bits, hi_bits, may_nan)` matching Rust bit-for-bit.
+probe_fiv(k: int, op: int, al: int, ah: int, an: int, bl: int, bh: int, bn: int) -> (int, int, int, int) {
+  // Dispatch all 12 FloatInterval ops across f64/f32/f16/bf16 raw bit encodings.
+  kind = dec_kind(k);
+  a = fiv_closed(cf_from_bits(kind, al), cf_from_bits(kind, ah), an != 0);
+  b = fiv_closed(cf_from_bits(kind, bl), cf_from_bits(kind, bh), bn != 0);
+  r: FloatInterval = if op == 0 then fiv_add(a, b) else if op == 1 then fiv_sub(a, b) else if op
+    == 2 then fiv_mul(a, b) else if op == 3 then fiv_div(a, b) else if op == 4 then fiv_neg(a) else if op
+    == 5 then fiv_abs(a) else if op == 6 then fiv_min(a, b) else if op == 7 then fiv_max(a, b) else if op
+    == 8 then fiv_join(a, b) else if op == 9 then fiv_meet(a, b) else if op == 10 then fiv_widen(
+    a,
+    b,
+  ) else fiv_narrow(fiv_widen(a, b), b);
+  (if r.has_bounds then 1 else 0, r.lo_bits, r.hi_bits, if r.may_nan then 1 else 0)
+}
+
+/// Combined 4-way differential & AOT ELF smoke workload exercising every core domain family.
+///
+/// ## Returns
+/// `7` when all seven domain families pass end-to-end.
+probe_four_way_smoke() -> int {
+  cat_ok = if core_domains_catalog().bound_ok then 1 else 0;
+  c_ok = match cong_meet_default(cong_new(4, 1), cong_new(6, 5)) {
+    #some(cm) -> if cm.modulus == 12 && cm.residue == 5 then 1 else 0,
+    _ -> 0,
+  };
+  b1 = 4607182418800017408;
+  b2 = 4611686018427387904;
+  b3 = 4613937818241073152;
+  f_sum = fiv_add(fiv64_closed(b1, b2, false), fiv64_closed(b1, b1, false));
+  f_ok = if fiv_eq(f_sum, fiv64_closed(b2, b3, false)) then 1 else 0;
+  (w_lo, w_hi, _, _, _, _, _) = probe_wto_loop();
+  w_ok = if w_lo == 0 && w_hi == 10 then 1 else 0;
+  (dg_tag, _, _, _, _) = probe_diff_cases(0);
+  (al_tag, _, _, _, _) = probe_acyclic(0);
+  (ut_tag, ut_lo, ut_hi, _, _) = probe_utvpi(0);
+  cat_ok
+    + c_ok
+    + f_ok
+    + w_ok
+    + (if dg_tag == 1 then 1 else 0)
+    + (if al_tag == 1 then 1 else 0)
+    + (if ut_tag == 1 && ut_lo == 0 && ut_hi == 1 then 1 else 0)
+}

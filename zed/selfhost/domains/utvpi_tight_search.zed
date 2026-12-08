@@ -1,0 +1,66 @@
+//! Direct condensed-SCC cross-edge map construction and integer diagonal bound application helpers
+//! (`domains.utvpi_tight_search`).
+//!
+//! Mirrors `crates/zed-domains/src/utvpi_tight_search.rs` line-by-line in $O(|\text{cross}|)$ time using
+//! keyed `Map((int, int), int)` lookups.
+
+import domains.acyclic_lin_unary.{get_iv, set_iv};
+
+import domains.core_ds.{get_int};
+
+import domains.core_num.{floor_div};
+
+import domains.interval.{Interval, iv_at_least, iv_at_most, iv_eq, iv_meet};
+
+/// Directed weighted cross edge `(u, v, w)` in the doubled UTVPI graph.
+///
+/// ## Fields
+/// - [u]: Source doubled vertex index.
+/// - [v]: Destination doubled vertex index.
+/// - [w]: Raw UTVPI constraint bound weight.
+struct CrossEdge { u: int, v: int, w: int }
+
+/// Builds an $O(|\text{cross}|)$ minimum-reduced-weight map `(src_scc, dst_scc) -> min_rw` for direct
+/// condensed cross edges.
+///
+/// Callers only perform keyed lookups in deterministic variable order (never iterating the map), preserving
+/// strict bit-for-bit determinism.
+///
+/// ## Params
+/// - [cross]: Active cross edges in the doubled graph.
+/// - [comp_of]: Zero-reduced-weight SCC id per doubled vertex.
+/// - [potentials]: Certified doubled-graph potentials $h$.
+///
+/// ## Returns
+/// Map from `(comp_of[u], comp_of[v])` to minimum reduced weight $w + h[u] - h[v]$.
+build_direct_cross_map(cross: [CrossEdge], comp_of: [int], potentials: [int]) -> Map((int, int), int) {
+  def_e = CrossEdge(u: 0, v: 0, w: 0);
+  loop i {
+    initial .m: Map((int, int), int) = Map();
+    while i < cross.len;
+    e = cross[i] else #outOfBounds -> def_e;
+    cu = get_int(comp_of, e.u, 0);
+    cv = get_int(comp_of, e.v, 0);
+    rw = e.w + get_int(potentials, e.u, 0) - get_int(potentials, e.v, 0);
+    key = (cu, cv);
+    m' = match m.get(key) { #notFound -> m.set(key, rw), cur -> if rw < cur then m.set(key, rw) else m };
+  }.m
+}
+
+/// Applies a derived diagonal bound $2 x_i \le \text{dist}$ (`for_upper == true`) or $-2 x_i \le \text{dist}$
+/// (`for_upper == false`) with exact integer floor tightening.
+///
+/// ## Params
+/// - [bounds]: Per-variable integer intervals consumed linearly.
+/// - [i]: Variable index.
+/// - [dist]: Derived diagonal distance bound.
+/// - [for_upper]: `true` to tighten upper bound, `false` for lower bound.
+///
+/// ## Returns
+/// Tuple `(updated_bounds, did_change)`.
+apply_diag_bound(bounds: [Interval], i: int, dist: int, for_upper: bool) -> ([Interval], bool) {
+  half = floor_div(dist, 2) else #divByZero -> 0;
+  cur = get_iv(bounds, i);
+  tightened = if for_upper then iv_meet(cur, iv_at_most(half)) else iv_meet(cur, iv_at_least(-half));
+  if !iv_eq(tightened, cur) { (set_iv(bounds, i, tightened), true) } else { (bounds, false) }
+}

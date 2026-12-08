@@ -1,0 +1,447 @@
+//! Exact unbounded integer interval domain ($[\text{lo}, \text{hi}]$ or $\emptyset$).
+//!
+//! Mirrors `crates/zed-domains/src/interval.rs` line-by-line in idiomatic `DotAssign` Zed. All endpoints use
+//! arbitrary-precision `int` via `Bound` with sound forward transfer functions (`+`, `-`, `*`, `div_floor`,
+//! `div_euclid`, `rem_euclid`, `pow`, `min`, `max`, `abs`, `neg`) and Cousot-Cousot widening/narrowing
+//! (including $O(\log |L|)$ landmark widening).
+
+import domains.bound.{
+  Bound,
+  bound_add_lower,
+  bound_add_upper,
+  bound_display,
+  bound_eq,
+  bound_ge,
+  bound_gt,
+  bound_le,
+  bound_max,
+  bound_min,
+  bound_neg,
+};
+
+import domains.interval_ops.{
+  div_euclid_interval,
+  div_floor_interval,
+  mul_interval,
+  pow_interval,
+  rem_euclid_interval,
+  widen_with_interval,
+};
+
+/// Closed exact integer interval $[\text{lo}, \text{hi}]$ or the empty set $\emptyset$.
+///
+/// Invariant: whenever [#range] is constructed via [iv_closed], $\text{lo} \le \text{hi}$,
+/// $\text{lo} \ne +\infty$, and $\text{hi} \ne -\infty$.
+///
+/// ## Variants
+/// - [#empty]: Bottom element ($\emptyset$).
+/// - [#range]: Non-empty closed interval $[\text{lo}, \text{hi}]$.
+type Interval = #empty | #range(lo: Bound, hi: Bound);
+
+/// Alias for [Interval] emphasizing exact unbounded integer semantics.
+type IntInterval = Interval;
+
+/// Returns the empty (bottom) interval $\emptyset$.
+///
+/// ## Returns
+/// Bottom [Interval].
+iv_empty() -> Interval = #empty;
+
+/// Returns the top interval $(-\infty, +\infty)$.
+///
+/// ## Returns
+/// Unbounded [Interval].
+iv_top() -> Interval = #range(lo: #negInf, hi: #posInf);
+
+/// Constructs the singleton interval $[n, n]$.
+///
+/// ## Params
+/// - [n]: Exact integer element.
+///
+/// ## Returns
+/// Singleton [Interval].
+iv_singleton(n: int) -> Interval = #range(lo: #finite(v: n), hi: #finite(v: n));
+
+/// Builds $[\text{lo}, \text{hi}]$, returning [#empty] if $\text{lo} > \text{hi}$, $\text{lo} = +\infty$, or
+/// $\text{hi} = -\infty$.
+///
+/// ## Params
+/// - [lo]: Inclusive lower endpoint.
+/// - [hi]: Inclusive upper endpoint.
+///
+/// ## Returns
+/// Canonical [Interval].
+iv_closed(lo: Bound, hi: Bound) -> Interval {
+  // Normalize inverted bounds and degenerate [+inf, ..] / [.., -inf] endpoints to #empty.
+  bad_lo = match lo { #posInf -> true, _ -> false };
+  bad_hi = match hi { #negInf -> true, _ -> false };
+  if bound_gt(lo, hi) || bad_lo || bad_hi then #empty else #range(lo:, hi:)
+}
+
+/// Convenience constructor for a finite closed interval $[\text{lo}, \text{hi}]$.
+///
+/// ## Params
+/// - [lo]: Finite inclusive lower bound.
+/// - [hi]: Finite inclusive upper bound.
+///
+/// ## Returns
+/// Canonical [Interval] (empty when $\text{lo} > \text{hi}$).
+iv_from_i64(lo: int, hi: int) -> Interval = iv_closed(#finite(v: lo), #finite(v: hi));
+
+/// Constructs the half-bounded interval $[\text{lo}, +\infty)$.
+///
+/// ## Params
+/// - [lo]: Finite lower endpoint.
+///
+/// ## Returns
+/// Half-bounded [Interval].
+iv_at_least(lo: int) -> Interval = #range(lo: #finite(v: lo), hi: #posInf);
+
+/// Constructs the half-bounded interval $(-\infty, \text{hi}]$.
+///
+/// ## Params
+/// - [hi]: Finite upper endpoint.
+///
+/// ## Returns
+/// Half-bounded [Interval].
+iv_at_most(hi: int) -> Interval = #range(lo: #negInf, hi: #finite(v: hi));
+
+/// Returns `true` when [iv] contains no integers.
+///
+/// ## Params
+/// - [iv]: Interval to inspect.
+///
+/// ## Returns
+/// `true` iff [iv] is [#empty].
+iv_is_empty(iv: Interval) -> bool = match iv { #empty -> true, #range(_, _) -> false };
+
+/// Returns `true` when [iv] is $(-\infty, +\infty)$.
+///
+/// ## Params
+/// - [iv]: Interval to inspect.
+///
+/// ## Returns
+/// `true` iff `lo == #negInf && hi == #posInf`.
+iv_is_top(iv: Interval) -> bool = match iv {
+  #empty -> false,
+  #range(lo, hi) -> match lo { #negInf -> match hi { #posInf -> true, _ -> false }, _ -> false },
+};
+
+/// Returns the lower endpoint of [iv], or [#none] when empty.
+///
+/// ## Params
+/// - [iv]: Interval to query.
+///
+/// ## Returns
+/// Lower `Bound` or [#none].
+iv_lo(iv: Interval) -> Bound | #none = match iv { #empty -> #none, #range(lo, _) -> lo };
+
+/// Returns the upper endpoint of [iv], or [#none] when empty.
+///
+/// ## Params
+/// - [iv]: Interval to query.
+///
+/// ## Returns
+/// Upper `Bound` or [#none].
+iv_hi(iv: Interval) -> Bound | #none = match iv { #empty -> #none, #range(_, hi) -> hi };
+
+/// Returns the sole integer contained in [iv] if it is a singleton, or [#none].
+///
+/// ## Params
+/// - [iv]: Interval to inspect.
+///
+/// ## Returns
+/// Unique integer value or [#none].
+iv_as_singleton(iv: Interval) -> int | #none = match iv {
+  #empty -> #none,
+  #range(lo, hi) -> match lo {
+    #finite(a) -> match hi { #finite(b) -> if a == b then a else #none, _ -> #none },
+    _ -> #none,
+  },
+};
+
+/// Returns exact cardinality (`0` if empty, $\text{hi} - \text{lo} + 1$ if finite, [#none] if unbounded).
+///
+/// ## Params
+/// - [iv]: Interval to measure.
+///
+/// ## Returns
+/// Exact cardinality or [#none].
+iv_width(iv: Interval) -> int | #none = match iv {
+  #empty -> 0,
+  #range(lo, hi) -> match lo { #finite(a) -> match hi { #finite(b) -> b - a + 1, _ -> #none }, _ -> #none },
+};
+
+/// Returns `true` iff [value] lies inside [iv].
+///
+/// ## Params
+/// - [iv]: Interval to test.
+/// - [value]: Candidate integer.
+///
+/// ## Returns
+/// `true` iff $\text{lo} \le \text{value} \le \text{hi}$.
+iv_contains(iv: Interval, value: int) -> bool = match iv {
+  #empty -> false,
+  #range(lo, hi) -> bound_le(lo, #finite(v: value)) && bound_le(#finite(v: value), hi),
+};
+
+/// Returns `true` iff $a = b$ as canonical intervals.
+///
+/// ## Params
+/// - [a]: Left interval.
+/// - [b]: Right interval.
+///
+/// ## Returns
+/// `true` iff both are empty or have identical bounds.
+iv_eq(a: Interval, b: Interval) -> bool = match a {
+  #empty -> iv_is_empty(b),
+  #range(l1, h1) -> match b { #empty -> false, #range(l2, h2) -> bound_eq(l1, l2) && bound_eq(h1, h2) },
+};
+
+/// Returns `true` iff $a \subseteq b$.
+///
+/// ## Params
+/// - [a]: Candidate sub-interval.
+/// - [b]: Candidate super-interval.
+///
+/// ## Returns
+/// `true` iff every integer in [a] lies in [b].
+iv_is_subset_of(a: Interval, b: Interval) -> bool = match a {
+  #empty -> true,
+  #range(l1, h1) -> match b { #empty -> false, #range(l2, h2) -> bound_le(l2, l1) && bound_le(h1, h2) },
+};
+
+/// Computes least upper bound (convex hull) $a \sqcup b$.
+///
+/// ## Params
+/// - [a]: Left interval.
+/// - [b]: Right interval.
+///
+/// ## Returns
+/// Convex hull [Interval].
+iv_join(a: Interval, b: Interval) -> Interval = match a {
+  #empty -> b,
+  #range(l1, h1) -> match b {
+    #empty -> a,
+    #range(l2, h2) -> #range(lo: bound_min(l1, l2), hi: bound_max(h1, h2)),
+  },
+};
+
+/// Computes greatest lower bound (exact intersection) $a \sqcap b$.
+///
+/// ## Params
+/// - [a]: Left interval.
+/// - [b]: Right interval.
+///
+/// ## Returns
+/// Exact intersection [Interval].
+iv_meet(a: Interval, b: Interval) -> Interval = match a {
+  #empty -> #empty,
+  #range(l1, h1) -> match b {
+    #empty -> #empty,
+    #range(l2, h2) -> iv_closed(bound_max(l1, l2), bound_min(h1, h2)),
+  },
+};
+
+// Meet intersects bounds tightly; widening accelerates unstable endpoints to landmarks or +-inf.
+
+/// Landmark-guided Cousot-Cousot widening $a \nabla_L \text{next}$ in $O(\log |L|)$.
+///
+/// Precondition: [landmarks] is sorted ascending. Growing upper bounds jump to the smallest landmark
+/// $\ge \text{next.hi}$ (or $+\infty$); decreasing lower bounds retreat to the largest landmark
+/// $\le \text{next.lo}$ (or $-\infty$).
+///
+/// ## Params
+/// - [a]: Previous abstract interval.
+/// - [next]: Next iterate interval.
+/// - [landmarks]: Sorted ascending integer thresholds.
+///
+/// ## Returns
+/// Widened [Interval].
+iv_widen_with(a: Interval, next: Interval, landmarks: [int]) -> Interval = widen_with_interval(
+  a,
+  next,
+  landmarks,
+);
+
+/// Standard Cousot-Cousot widening $a \nabla \text{next}$ converging in at most 2 steps.
+///
+/// ## Params
+/// - [a]: Previous abstract interval.
+/// - [next]: Next iterate interval.
+///
+/// ## Returns
+/// Widened [Interval].
+iv_widen(a: Interval, next: Interval) -> Interval = iv_widen_with(a, next, []);
+
+/// Cousot-Cousot narrowing $a \Delta \text{next}$ recovering finite endpoints from $\pm\infty$.
+///
+/// ## Params
+/// - [a]: Widened post-fixpoint interval.
+/// - [next]: Re-evaluated iterate interval.
+///
+/// ## Returns
+/// Narrowed [Interval].
+iv_narrow(a: Interval, next: Interval) -> Interval = match a {
+  #empty -> #empty,
+  #range(l1, h1) -> match next {
+    #empty -> #empty,
+    #range(l2, h2) -> {
+      lo = match l1 { #negInf -> l2, _ -> l1 };
+      hi = match h1 { #posInf -> h2, _ -> h1 };
+      iv_closed(lo, hi)
+    },
+  },
+};
+
+/// Exact forward negation $-a$.
+///
+/// ## Params
+/// - [a]: Input interval.
+///
+/// ## Returns
+/// Negated [Interval].
+iv_neg(a: Interval) -> Interval = match a {
+  #empty -> #empty,
+  #range(lo, hi) -> #range(lo: bound_neg(hi), hi: bound_neg(lo)),
+};
+
+/// Exact forward absolute value $|a|$.
+///
+/// ## Params
+/// - [a]: Input interval.
+///
+/// ## Returns
+/// Non-negative enclosing [Interval].
+iv_abs(a: Interval) -> Interval = match a {
+  #empty -> #empty,
+  #range(lo, hi) -> {
+    zero: Bound = #finite(v: 0);
+    if bound_ge(lo, zero) then a else if bound_le(hi, zero) then iv_neg(a) else #range(
+      lo: zero,
+      hi: bound_max(bound_neg(lo), hi),
+    )
+  },
+};
+
+/// Exact forward interval addition $a + b$.
+///
+/// ## Params
+/// - [a]: Left interval.
+/// - [b]: Right interval.
+///
+/// ## Returns
+/// Sum [Interval].
+iv_add(a: Interval, b: Interval) -> Interval = match a {
+  #empty -> #empty,
+  #range(l1, h1) -> match b {
+    #empty -> #empty,
+    #range(l2, h2) -> #range(lo: bound_add_lower(l1, l2), hi: bound_add_upper(h1, h2)),
+  },
+};
+
+/// Exact forward interval subtraction $a - b$.
+///
+/// ## Params
+/// - [a]: Minuend interval.
+/// - [b]: Subtrahend interval.
+///
+/// ## Returns
+/// Difference [Interval].
+iv_sub(a: Interval, b: Interval) -> Interval = iv_add(a, iv_neg(b));
+
+// Forward arithmetic transfers delegate non-trivial corner hulls to domains.interval_ops.
+
+/// Exact forward interval multiplication $a \cdot b$.
+///
+/// ## Params
+/// - [a]: Left factor interval.
+/// - [b]: Right factor interval.
+///
+/// ## Returns
+/// Product [Interval].
+iv_mul(a: Interval, b: Interval) -> Interval = mul_interval(a, b);
+
+/// Sound forward floor division $\lfloor a / b \rfloor$ over nonzero divisors.
+///
+/// ## Params
+/// - [a]: Dividend interval.
+/// - [b]: Divisor interval.
+///
+/// ## Returns
+/// Enclosing floor quotient [Interval].
+iv_div_floor(a: Interval, b: Interval) -> Interval = div_floor_interval(a, b);
+
+/// Sound forward Euclidean division matching `Int::div_euclid` over nonzero divisors.
+///
+/// ## Params
+/// - [a]: Dividend interval.
+/// - [b]: Divisor interval.
+///
+/// ## Returns
+/// Enclosing Euclidean quotient [Interval].
+iv_div_euclid(a: Interval, b: Interval) -> Interval = div_euclid_interval(a, b);
+
+/// Sound forward Euclidean remainder $a \bmod b$ ($0 \le r < |b|$).
+///
+/// ## Params
+/// - [a]: Dividend interval.
+/// - [b]: Divisor interval.
+///
+/// ## Returns
+/// Enclosing remainder [Interval].
+iv_rem_euclid(a: Interval, b: Interval) -> Interval = rem_euclid_interval(a, b);
+
+/// Sound forward integer exponentiation $a^{\text{exp}}$ ($0^0 = 1$).
+///
+/// ## Params
+/// - [a]: Base interval.
+/// - [exp]: Non-negative integer exponent.
+///
+/// ## Returns
+/// Enclosing power [Interval].
+iv_pow(a: Interval, exp: int) -> Interval = pow_interval(a, exp);
+
+/// Exact forward $\min(a, b)$.
+///
+/// ## Params
+/// - [a]: Left interval.
+/// - [b]: Right interval.
+///
+/// ## Returns
+/// Componentwise minimum [Interval].
+iv_min(a: Interval, b: Interval) -> Interval = match a {
+  #empty -> #empty,
+  #range(l1, h1) -> match b {
+    #empty -> #empty,
+    #range(l2, h2) -> #range(lo: bound_min(l1, l2), hi: bound_min(h1, h2)),
+  },
+};
+
+/// Exact forward $\max(a, b)$.
+///
+/// ## Params
+/// - [a]: Left interval.
+/// - [b]: Right interval.
+///
+/// ## Returns
+/// Componentwise maximum [Interval].
+iv_max(a: Interval, b: Interval) -> Interval = match a {
+  #empty -> #empty,
+  #range(l1, h1) -> match b {
+    #empty -> #empty,
+    #range(l2, h2) -> #range(lo: bound_max(l1, l2), hi: bound_max(h1, h2)),
+  },
+};
+
+/// Formats [iv] matching Rust's `Display for Interval` (`"empty"` or `"[lo, hi]"`).
+///
+/// ## Params
+/// - [iv]: Interval to format.
+///
+/// ## Returns
+/// Canonical string representation of [iv].
+iv_display(iv: Interval) -> Utf8String = match iv {
+  #empty -> "empty",
+  #range(lo, hi) -> "[" ++ bound_display(lo) ++ ", " ++ bound_display(hi) ++ "]",
+};

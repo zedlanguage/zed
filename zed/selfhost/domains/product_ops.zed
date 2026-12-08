@@ -1,0 +1,91 @@
+//! Internal reduced-product arithmetic and finite-subset helpers for `domains.product`.
+//!
+//! Mirrors `crates/zed-domains/src/product_ops.rs` line-by-line, keeping `domains.product` strictly acyclic
+//! (`product.zed` imports `product_ops.zed`).
+
+import domains.congruence.{Congruence, cong_contains, cong_new, cong_top};
+
+import domains.core_ds.{get_int};
+
+import domains.core_num.{floor_div, int_gcd, rem_positive};
+
+import domains.finite_set.{FiniteSet, fs_contains};
+
+import domains.interval.{Interval, iv_hi, iv_lo};
+
+/// Exact $O(|s_2|)$ subset check for a reduced `(interval, congruence)` pair (whose `finite` is absent, so
+/// `modulus >= 1`) against a finite set [s2].
+///
+/// ## Params
+/// - [interval]: Tightened integer interval component.
+/// - [congruence]: Tightened congruence component.
+/// - [s2]: Target sorted finite set.
+///
+/// ## Returns
+/// `true` iff every integer in `interval ∩ congruence` belongs to [s2].
+lattice_subset_of_finite(interval: Interval, congruence: Congruence, s2: FiniteSet) -> bool = match iv_lo(
+  interval,
+) {
+  #finite(lo) -> match iv_hi(interval) {
+    #finite(hi) -> {
+      m = congruence.modulus;
+      match floor_div(hi - lo, m) {
+        #divByZero -> fs_contains(s2, lo),
+        steps -> if steps >= s2.elems.len { false } else {
+          // Walk the arithmetic progression lo + k*m against sorted slice s2 in O(|s2|).
+          loop {
+            initial pos = 0;
+            initial cur = lo;
+            initial .ok = true;
+            while cur <= hi && ok;
+            pos_adv = loop {
+              initial .p = pos;
+              while p < s2.elems.len && get_int(s2.elems, p, 0) < cur;
+              p' = p + 1;
+            }.p;
+            if pos_adv >= s2.elems.len || get_int(s2.elems, pos_adv, 0) != cur {
+              ok' = false;
+            } else {
+              pos' = pos_adv + 1;
+              cur' = cur + m;
+            };
+          }.ok
+        },
+      }
+    },
+    _ -> false,
+  },
+  _ -> false,
+};
+
+/// Sound congruence for $x \bmod d$ preserving $\gcd(m_x, m_d)$ when every divisor in [rhs] is a multiple of
+/// $m_d$.
+///
+/// ## Params
+/// - [lhs]: Dividend congruence.
+/// - [rhs]: Divisor congruence.
+///
+/// ## Returns
+/// Sound remainder `Congruence`.
+rem_euclid_congruence(lhs: Congruence, rhs: Congruence) -> Congruence {
+  div_step = if rhs.modulus == 0 then abs(rhs.residue) else if rhs.residue == 0 then rhs.modulus else 0;
+  if div_step == 0 { cong_top() } else {
+    g = if lhs.modulus == 0 then div_step else int_gcd(lhs.modulus, div_step);
+    cong_new(g, lhs.residue)
+  }
+}
+
+/// Returns `true` iff two congruences have empty intersection, without computing `lcm`.
+///
+/// ## Params
+/// - [a]: Left congruence.
+/// - [b]: Right congruence.
+///
+/// ## Returns
+/// `true` iff $a \cap b = \emptyset$.
+congruences_disjoint(a: Congruence, b: Congruence) -> bool = if a.modulus == 0 {
+  !cong_contains(b, a.residue)
+} else if b.modulus == 0 { !cong_contains(a, b.residue) } else {
+  g = int_gcd(a.modulus, b.modulus);
+  (rem_positive(a.residue - b.residue, g) else #nonPositiveModulus -> 0) != 0
+};

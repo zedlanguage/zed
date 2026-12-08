@@ -1,0 +1,246 @@
+//! Exact software IEEE 754 binary64 arithmetic (`+`, `-`, `*`, `/`) on canonical 64-bit integer bit patterns
+//! (`domains.core_float_arith`).
+//!
+//! Uses Zed's arbitrary-precision `int` to implement exact round-to-nearest-ties-to-even binary64 operations
+//! (`f64_add_rn`, `f64_sub_rn`, `f64_mul_rn`, `f64_div_rn`) plus exact significand decomposition so
+//! `domains.float_interval.ops` achieves 100% bit-for-bit parity with Rust across all normal, subnormal,
+//! signed-zero, overflow, underflow, infinity, and NaN cases.
+
+import domains.core_float_bits.{
+  bits_is_finite,
+  bits_is_infinite,
+  bits_is_nan,
+  bits_is_sign_negative,
+  f64_canon_nan_bits,
+  f64_pos_inf_bits,
+  f64_sign_bit,
+  round_shr_rne,
+};
+
+import domains.core_num.{int_bit_len};
+
+/// Exact binary64 decomposition $|x| = \text{mant} \cdot 2^{\text{exp}}$ for finite nonzero `f64`.
+///
+/// ## Fields
+/// - [neg]: Sign bit (`true` when $x < 0$).
+/// - [mant]: Positive integer significand ($1 \le \text{mant} < 2^{53}$).
+/// - [exp]: Binary exponent ($-1074 \le \text{exp} \le 971$).
+struct F64Decomp { neg: bool, mant: int, exp: int }
+
+/// Decomposes a finite nonzero `f64` bit pattern into `(-1)^neg * mant * 2^exp`.
+///
+/// Mirrors `float_interval/ops.rs::decompose_finite_nonzero` with sign retained.
+///
+/// ## Params
+/// - [bits]: Canonical finite nonzero `f64` bit pattern.
+///
+/// ## Returns
+/// Exact [F64Decomp] triple.
+f64_decompose_nonzero(bits: int) -> F64Decomp {
+  neg = bits >= f64_sign_bit();
+  exp_bits = bitAnd(shr(bits, 52), 2047);
+  frac = bitAnd(bits, shl(1, 52) - 1);
+  if exp_bits == 0 then F64Decomp(neg:, mant: frac, exp: -1074) else F64Decomp(
+    neg:,
+    mant: bitOr(shl(1, 52), frac),
+    exp: exp_bits - 1075,
+  )
+}
+
+/// Returns `true` when `f64` [bits] represents `+0.0` or `-0.0`.
+///
+/// ## Params
+/// - [bits]: Canonical `f64` bit pattern.
+///
+/// ## Returns
+/// `true` iff magnitude bits are all zero.
+f64_bits_is_zero(bits: int) -> bool = bitAnd(bits, f64_sign_bit() - 1) == 0;
+
+/// Returns the negated `f64` bit pattern (preserving canonical NaN unchanged).
+///
+/// ## Params
+/// - [bits]: Canonical `f64` bit pattern.
+///
+/// ## Returns
+/// Bit pattern of `-x`.
+f64_bits_neg(bits: int) -> int = if bits_is_nan(#f64, bits) then bits else bitXor(bits, f64_sign_bit());
+
+/// Packs an exact positive real $v = \text{sig} \cdot 2^{\text{exp}}$ ($\text{sig} > 0$) into canonical IEEE
+/// 754 binary64 bits using round-to-nearest-ties-to-even.
+///
+/// Handles all normal values, subnormal rounding/carry-to-normal transitions, overflow to `±Inf`, and
+/// underflow to `±0.0`.
+///
+/// ## Params
+/// - [neg]: Output sign (`true` for negative).
+/// - [sig]: Strictly positive integer significand.
+/// - [exp]: Integer binary exponent.
+///
+/// ## Returns
+/// Exact IEEE 754 binary64 rounded bit pattern.
+f64_round_pack_rn(neg: bool, sig: int, exp: int) -> int {
+  sign_word = if neg then f64_sign_bit() else 0;
+  bl = int_bit_len(sig);
+  unbiased = exp + bl - 1;
+  if unbiased >= -1022 {
+    // Normal binary64 range (53-bit significand including implicit bit).
+    shift = bl - 53;
+    q0 = if shift <= 0 then shl(sig, -shift) else round_shr_rne(sig, shift);
+    carry = q0 == shl(1, 53);
+    q = if carry then shl(1, 52) else q0;
+    final_exp = if carry then unbiased + 1 else unbiased;
+    if final_exp > 1023 { bitOr(sign_word, f64_pos_inf_bits()) } else {
+      biased = final_exp + 1023;
+      frac = q - shl(1, 52);
+      bitOr(sign_word, bitOr(shl(biased, 52), frac))
+    }
+  } else {
+    // Subnormal or underflow range: ULP exponent fixed at -1074.
+    shift = -1074 - exp;
+    q = if shift <= 0 then shl(sig, -shift) else if shift > bl + 1 then 0 else round_shr_rne(sig, shift);
+    // Carry out of subnormal (q == 2^52) directly encodes smallest normal (exp_bits = 1).
+    bitOr(sign_word, q)
+  }
+}
+
+/// Exact IEEE 754 binary64 addition `a + b` under round-to-nearest-ties-to-even.
+///
+/// ## Params
+/// - [a]: Left canonical `f64` bit pattern.
+/// - [b]: Right canonical `f64` bit pattern.
+///
+/// ## Returns
+/// Canonical `f64` bit pattern of `RN(a + b)`.
+f64_add_rn(a: int, b: int) -> int {
+  if bits_is_nan(#f64, a) || bits_is_nan(#f64, b) { f64_canon_nan_bits() } else if bits_is_infinite(#f64, a)
+    || bits_is_infinite(#f64, b) {
+    if bits_is_infinite(#f64, a)
+      && bits_is_infinite(#f64, b)
+      && a != b then f64_canon_nan_bits() else if bits_is_infinite(#f64, a) then a else b
+  } else if f64_bits_is_zero(a) && f64_bits_is_zero(b) {
+    // IEEE 754 RN: (-0.0) + (-0.0) = -0.0; all other zero sums yield +0.0.
+    if bits_is_sign_negative(#f64, a) && bits_is_sign_negative(#f64, b) then f64_sign_bit() else 0
+  } else if f64_bits_is_zero(a) { b } else if f64_bits_is_zero(b) { a } else {
+    da = f64_decompose_nonzero(a);
+    db = f64_decompose_nonzero(b);
+    // Order operands so the larger exponent is on the left for sticky truncation.
+    (hi, lo) = if da.exp >= db.exp then (da, db) else (db, da);
+    gap = hi.exp - lo.exp;
+    // Any operand > 60 bits below hi collapses into a single sticky LSB at hi.exp - 60.
+    eff_exp = if gap > 60 then hi.exp - 60 else lo.exp;
+    hi_scaled = shl(hi.mant, max(hi.exp - eff_exp, 0));
+    lo_scaled = if gap > 60 then 1 else lo.mant;
+    s_hi = if hi.neg then -hi_scaled else hi_scaled;
+    s_lo = if lo.neg then -lo_scaled else lo_scaled;
+    sum = s_hi + s_lo;
+    // Exact cancellation under round-to-nearest-even always produces +0.0.
+    if sum == 0 then 0 else f64_round_pack_rn(sum < 0, abs(sum), eff_exp)
+  }
+}
+
+/// Exact IEEE 754 binary64 subtraction `a - b` under round-to-nearest-ties-to-even.
+///
+/// ## Params
+/// - [a]: Left canonical `f64` bit pattern.
+/// - [b]: Right canonical `f64` bit pattern.
+///
+/// ## Returns
+/// Canonical `f64` bit pattern of `RN(a - b)`.
+f64_sub_rn(a: int, b: int) -> int = f64_add_rn(a, f64_bits_neg(b));
+
+/// Exact IEEE 754 binary64 multiplication `a * b` under round-to-nearest-ties-to-even.
+///
+/// ## Params
+/// - [a]: Left canonical `f64` bit pattern.
+/// - [b]: Right canonical `f64` bit pattern.
+///
+/// ## Returns
+/// Canonical `f64` bit pattern of `RN(a * b)`.
+f64_mul_rn(a: int, b: int) -> int {
+  if bits_is_nan(#f64, a) || bits_is_nan(#f64, b) { f64_canon_nan_bits() } else {
+    neg = bits_is_sign_negative(#f64, a) != bits_is_sign_negative(#f64, b);
+    sign_word = if neg then f64_sign_bit() else 0;
+    a_zero = f64_bits_is_zero(a);
+    b_zero = f64_bits_is_zero(b);
+    a_inf = bits_is_infinite(#f64, a);
+    b_inf = bits_is_infinite(#f64, b);
+    if a_zero && b_inf || b_zero && a_inf { f64_canon_nan_bits() } else if a_inf || b_inf {
+      bitOr(sign_word, f64_pos_inf_bits())
+    } else if a_zero || b_zero { sign_word } else {
+      da = f64_decompose_nonzero(a);
+      db = f64_decompose_nonzero(b);
+      f64_round_pack_rn(neg, da.mant * db.mant, da.exp + db.exp)
+    }
+  }
+}
+
+/// Exact IEEE 754 binary64 division `a / b` under round-to-nearest-ties-to-even.
+///
+/// Dynamically shifts the dividend significand by $\max(0, 56 + \text{bl}(b) - \text{bl}(a))$ plus an exact
+/// sticky remainder bit so every normal/subnormal quotient carries $\ge 57$ bits and rounds identically to
+/// hardware IEEE 754 division.
+///
+/// ## Params
+/// - [a]: Dividend canonical `f64` bit pattern.
+/// - [b]: Divisor canonical `f64` bit pattern.
+///
+/// ## Returns
+/// Canonical `f64` bit pattern of `RN(a / b)`.
+f64_div_rn(a: int, b: int) -> int {
+  if bits_is_nan(#f64, a) || bits_is_nan(#f64, b) { f64_canon_nan_bits() } else {
+    neg = bits_is_sign_negative(#f64, a) != bits_is_sign_negative(#f64, b);
+    sign_word = if neg then f64_sign_bit() else 0;
+    a_zero = f64_bits_is_zero(a);
+    b_zero = f64_bits_is_zero(b);
+    a_inf = bits_is_infinite(#f64, a);
+    b_inf = bits_is_infinite(#f64, b);
+    if a_zero && b_zero || a_inf && b_inf { f64_canon_nan_bits() } else if a_inf || b_zero {
+      bitOr(sign_word, f64_pos_inf_bits())
+    } else if a_zero || b_inf { sign_word } else {
+      da = f64_decompose_nonzero(a);
+      db = f64_decompose_nonzero(b);
+      // Scale dynamically so q >= 2^55 (>= 57 bits with sticky) for all normal/subnormal pairs.
+      shift = max(0, 56 + int_bit_len(db.mant) - int_bit_len(da.mant));
+      scaled_num = shl(da.mant, shift);
+      q = scaled_num div db.mant else #divByZero -> 0;
+      rem = scaled_num mod db.mant else #divByZero -> 0;
+      sig = shl(q, 1) + (if rem != 0 then 1 else 0);
+      f64_round_pack_rn(neg, sig, da.exp - db.exp - shift - 1)
+    }
+  }
+}
+
+/// Compares two finite `f64` bit patterns by standard IEEE numeric ordering (`-0.0 == +0.0`).
+///
+/// Returns `-1` if $a < b$, `0` if $a == b$, and `1` if $a > b$.
+///
+/// ## Params
+/// - [a]: Left finite `f64` bit pattern.
+/// - [b]: Right finite `f64` bit pattern.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+f64_cmp_numeric(a: int, b: int) -> int = if f64_bits_is_zero(a) && f64_bits_is_zero(b) { 0 } else {
+  ka = if bits_is_sign_negative(#f64, a) then -bitAnd(a, f64_sign_bit() - 1) else a;
+  kb = if bits_is_sign_negative(#f64, b) then -bitAnd(b, f64_sign_bit() - 1) else b;
+  if ka < kb then -1 else if ka > kb then 1 else 0
+};
+
+/// Returns `true` iff `|a| >= |b|` for finite `f64` bit patterns.
+///
+/// ## Params
+/// - [a]: First finite `f64` bit pattern.
+/// - [b]: Second finite `f64` bit pattern.
+///
+/// ## Returns
+/// `true` iff $|a| \ge |b|$.
+f64_abs_ge(a: int, b: int) -> bool = bitAnd(a, f64_sign_bit() - 1) >= bitAnd(b, f64_sign_bit() - 1);
+
+/// Returns `true` when [bits] encodes a finite `f64` value (`!NaN && !Inf`).
+///
+/// ## Params
+/// - [bits]: Canonical `f64` bit pattern.
+///
+/// ## Returns
+/// `true` iff finite.
+f64_bits_is_finite(bits: int) -> bool = bits_is_finite(#f64, bits);

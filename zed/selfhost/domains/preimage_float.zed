@@ -1,0 +1,437 @@
+//! Exact IEEE 754 floating-point comparison preimage narrowing (`-0.0 == +0.0`, `NaN != NaN`, ordered
+//! comparisons exclude `NaN`) (`domains.preimage_float`).
+//!
+//! Mirrors `crates/zed-domains/src/preimage_float.rs` line-by-line across all four canonical IEEE 754
+//! carriers (`f64`, `f32`, `f16`, `bf16`).
+
+import domains.constraint.{CmpOp, cmp_eq, cmp_flip};
+
+import domains.float_interval.{
+  fiv_bounds,
+  fiv_closed,
+  fiv_empty,
+  fiv_is_empty,
+  fiv_may_neg_zero,
+  fiv_may_pos_zero,
+  fiv_meet,
+  fiv_nan_only,
+  fiv_singleton,
+};
+
+import domains.float_interval.carrier.{
+  CanonFloat,
+  FloatInterval,
+  cf_eq,
+  cf_lt,
+  cf_max,
+  cf_min,
+  cf_neg_inf,
+  cf_neg_zero,
+  cf_pos_inf,
+  cf_pos_zero,
+};
+
+import domains.product_scalar.{
+  ScalarDomain,
+  sdom_bf16,
+  sdom_float16,
+  sdom_float32,
+  sdom_float64,
+  sdom_is_bottom,
+};
+
+/// Result of attempting float-carrier preimage narrowing over a `ScalarDomain` environment.
+///
+/// ## Variants
+/// - [#fpHandled]: Float carrier matched; returns updated `env` and satisfiability flag `holds`.
+/// - [#fpNotFloat]: Operand(s) are not a compatible float pair; fall through to integer/generic path.
+type FloatPreimageStep = #fpHandled(env: [ScalarDomain], holds: bool) | #fpNotFloat;
+
+/// Wraps [iv] in the matching `ScalarDomain` variant according to `iv.kind`.
+///
+/// ## Params
+/// - [iv]: Float interval of precision `f64`, `f32`, `f16`, or `bf16`.
+///
+/// ## Returns
+/// Matching `ScalarDomain` (`#bottom` if [iv] is empty).
+local wrap_float_scalar(iv: FloatInterval) -> ScalarDomain = match iv.kind {
+  #f64 -> sdom_float64(iv),
+  #f32 -> sdom_float32(iv),
+  #f16 -> sdom_float16(iv),
+  #bf16 -> sdom_bf16(iv),
+};
+
+/// Reads `env[idx]` with fallback `#bottom`.
+///
+/// ## Params
+/// - `env`: Scalar environment array.
+/// - [idx]: Variable index.
+///
+/// ## Returns
+/// `ScalarDomain` at [idx].
+local get_sdom(env: [ScalarDomain], idx: int) -> ScalarDomain = env[idx] else #outOfBounds -> #bottom;
+
+/// Linearly updates `env[idx] = val` with zero `RC=2` fallback aliasing.
+///
+/// ## Params
+/// - `env`: Scalar environment consumed linearly.
+/// - [idx]: Target variable index.
+/// - [val]: Replacement `ScalarDomain`.
+///
+/// ## Returns
+/// Updated environment array.
+local set_sdom(env: [ScalarDomain], idx: int, val: ScalarDomain) -> [ScalarDomain] = if idx >= 0
+  && idx < env.len then (env.set(idx, val) else #outOfBounds -> []) else env;
+
+/// Returns `true` iff [v] is `-0.0` or `+0.0`.
+///
+/// ## Params
+/// - [v]: Canonical IEEE float.
+///
+/// ## Returns
+/// `true` for either signed zero.
+local is_zero(v: CanonFloat) -> bool = cf_eq(v, cf_neg_zero(v.kind)) || cf_eq(v, cf_pos_zero(v.kind));
+
+/// IEEE 754 strict less-than comparison (treating `-0.0 == +0.0`).
+///
+/// ## Params
+/// - [a]: Left non-NaN float.
+/// - [b]: Right non-NaN float.
+///
+/// ## Returns
+/// `true` iff $a <_{\text{IEEE}} b$.
+local ieee_lt(a: CanonFloat, b: CanonFloat) -> bool = cf_lt(a, b) && !(is_zero(a) && is_zero(b));
+
+/// Removes the `may_nan` flag from [iv], preserving non-NaN bounds.
+///
+/// ## Params
+/// - [iv]: Float interval.
+///
+/// ## Returns
+/// NaN-stripped `FloatInterval`, or empty if [iv] was NaN-only or empty.
+local strip_nan(iv: FloatInterval) -> FloatInterval = match fiv_bounds(iv) {
+  #none -> fiv_empty(iv.kind),
+  (lo, hi) -> fiv_closed(lo, hi, false),
+};
+
+/// Widens a NaN-free interval containing either `-0.0` or `+0.0` to include both signed zeros.
+///
+/// ## Params
+/// - [iv]: Float interval.
+///
+/// ## Returns
+/// Zero-widened NaN-free `FloatInterval`.
+local widen_signed_zeros(iv: FloatInterval) -> FloatInterval = match fiv_bounds(iv) {
+  #none -> fiv_empty(iv.kind),
+  (lo0, hi0) -> {
+    // IEEE 754 equality treats -0.0 == +0.0, so equality narrowing spans both zero bits.
+    lo = if fiv_may_neg_zero(iv) || fiv_may_pos_zero(iv) then cf_min(lo0, cf_neg_zero(iv.kind)) else lo0;
+    hi = if fiv_may_neg_zero(iv) || fiv_may_pos_zero(iv) then cf_max(hi0, cf_pos_zero(iv.kind)) else hi0;
+    fiv_closed(lo, hi, false)
+  },
+};
+
+/// Returns `true` iff [a] and [b] represent the exact same single non-NaN IEEE value (collapsing `-0.0` and
+/// `+0.0`).
+///
+/// ## Params
+/// - [a]: Left float interval.
+/// - [b]: Right float interval.
+///
+/// ## Returns
+/// `true` iff both non-NaN ranges collapse to the same IEEE numeric value.
+local same_ieee_singleton_bounds(a: FloatInterval, b: FloatInterval) -> bool = match fiv_bounds(a) {
+  #none -> false,
+  (la, ha) -> match fiv_bounds(b) {
+    #none -> false,
+    (lb, hb) -> if is_zero(la) && is_zero(ha) && is_zero(lb) && is_zero(hb) then true else cf_eq(la, ha)
+      && cf_eq(lb, hb)
+      && cf_eq(la, lb),
+  },
+};
+
+/// Pairwise preimage narrowing for IEEE 754 `a != b`.
+///
+/// ## Params
+/// - [a]: Left float interval.
+/// - [b]: Right float interval.
+///
+/// ## Returns
+/// Narrowed `(na, nb)` or `#none` when provably contradictory.
+local narrow_float_ne(a: FloatInterval, b: FloatInterval) -> (FloatInterval, FloatInterval)
+  | #none = if same_ieee_singleton_bounds(a, b) {
+  if !a.may_nan && !b.may_nan { #none } else if a.may_nan && !b.may_nan {
+    (fiv_nan_only(a.kind), b)
+  } else if !a.may_nan && b.may_nan { (a, fiv_nan_only(b.kind)) } else { (a, b) }
+} else { (a, b) };
+
+/// Pairwise preimage narrowing for IEEE 754 `a <= b`.
+///
+/// ## Params
+/// - [a]: Left float interval.
+/// - [b]: Right float interval.
+///
+/// ## Returns
+/// Narrowed `(na, nb)` or `#none` when unsatisfiable.
+local narrow_float_le(a: FloatInterval, b: FloatInterval) -> (FloatInterval, FloatInterval)
+  | #none = match fiv_bounds(a) {
+  #none -> #none,
+  (la, ha) -> match fiv_bounds(b) {
+    #none -> #none,
+    (lb, hb) -> {
+      hb_eff = if cf_eq(hb, cf_neg_zero(b.kind)) then cf_pos_zero(b.kind) else hb;
+      la_eff = if cf_eq(la, cf_pos_zero(a.kind)) then cf_neg_zero(a.kind) else la;
+      na = fiv_closed(la, cf_min(ha, hb_eff), false);
+      nb = fiv_closed(cf_max(lb, la_eff), hb, false);
+      if fiv_is_empty(na) || fiv_is_empty(nb) then #none else (na, nb)
+    },
+  },
+};
+
+/// Pairwise preimage narrowing for IEEE 754 `a < b`.
+///
+/// ## Params
+/// - [a]: Left float interval.
+/// - [b]: Right float interval.
+///
+/// ## Returns
+/// Narrowed `(na, nb)` or `#none` when unsatisfiable.
+local narrow_float_lt(a: FloatInterval, b: FloatInterval) -> (FloatInterval, FloatInterval)
+  | #none = match fiv_bounds(a) {
+  #none -> #none,
+  (la, ha) -> match fiv_bounds(b) {
+    #none -> #none,
+    (lb, hb) -> if !ieee_lt(la, hb) { #none } else {
+      ha_cap = if cf_eq(hb, cf_pos_zero(b.kind)) then cf_neg_zero(b.kind) else hb;
+      lb_cap = if cf_eq(la, cf_neg_zero(a.kind)) then cf_pos_zero(a.kind) else la;
+      na = fiv_closed(la, cf_min(ha, ha_cap), false);
+      nb = fiv_closed(cf_max(lb, lb_cap), hb, false);
+      if fiv_is_empty(na) || fiv_is_empty(nb) then #none else (na, nb)
+    },
+  },
+};
+
+/// Pairwise preimage narrowing for IEEE 754 `a op b` over two same-precision float intervals.
+///
+/// ## Params
+/// - [a]: Left float interval.
+/// - [op]: Comparison operator.
+/// - [b]: Right float interval.
+///
+/// ## Returns
+/// Narrowed `(na, nb)` or `#none` when unsatisfiable.
+local narrow_float_pair(a: FloatInterval, op: CmpOp, b: FloatInterval) -> (FloatInterval, FloatInterval)
+  | #none = match op {
+  #eq -> {
+    a_clean = strip_nan(a);
+    b_clean = strip_nan(b);
+    na = fiv_meet(a_clean, widen_signed_zeros(b_clean));
+    nb = fiv_meet(b_clean, widen_signed_zeros(a_clean));
+    if fiv_is_empty(na) || fiv_is_empty(nb) then #none else (na, nb)
+  },
+  #ne -> narrow_float_ne(a, b),
+  #le -> narrow_float_le(a, b),
+  #lt -> narrow_float_lt(a, b),
+  #ge -> match narrow_float_le(b, a) { #none -> #none, (nb, na) -> (na, nb) },
+  #gt -> match narrow_float_lt(b, a) { #none -> #none, (nb, na) -> (na, nb) },
+};
+
+/// Narrows a single float interval [iv] under IEEE 754 $x \mathbin{\text{op}} \text{rhs}$.
+///
+/// Obeys IEEE 754 comparison semantics across all four carriers (`f64`, `f32`, `f16`, `bf16`):
+/// `-0.0 == +0.0`, `NaN == NaN` is `false`, `NaN != NaN` is `true`, and ordered comparisons (`<`, `<=`, `>`,
+/// `>=`) always exclude `NaN`.
+///
+/// ## Params
+/// - [iv]: Input `FloatInterval`.
+/// - [op]: Comparison operator.
+/// - [rhs]: Constant `CanonFloat` of matching precision.
+///
+/// ## Returns
+/// Narrowed `FloatInterval` (empty if unsatisfiable).
+// Constant comparisons reuse pairwise float narrowing against a singleton interval.
+
+narrow_float_cmp_const(iv: FloatInterval, op: CmpOp, rhs: CanonFloat) -> FloatInterval = if fiv_is_empty(iv) {
+  fiv_empty(iv.kind)
+} else {
+  match narrow_float_pair(iv, op, fiv_singleton(rhs)) {
+    #none -> fiv_empty(iv.kind),
+    (narrowed, _) -> narrowed,
+  }
+};
+
+/// Narrows a float interval under same-variable comparison `x op x`.
+///
+/// ## Params
+/// - [iv]: Input `FloatInterval`.
+/// - [op]: Comparison operator.
+///
+/// ## Returns
+/// Narrowed `FloatInterval` or `#none` when unsatisfiable.
+local narrow_float_self(iv: FloatInterval, op: CmpOp) -> FloatInterval | #none = match op {
+  #eq -> {
+    clean = strip_nan(iv);
+    if fiv_is_empty(clean) then #none else clean
+  },
+  #le -> {
+    clean = strip_nan(iv);
+    if fiv_is_empty(clean) then #none else clean
+  },
+  #ge -> {
+    clean = strip_nan(iv);
+    if fiv_is_empty(clean) then #none else clean
+  },
+  #ne -> if iv.may_nan then fiv_nan_only(iv.kind) else #none,
+  #lt -> #none,
+  #gt -> #none,
+};
+
+/// Stores a narrowed `FloatInterval` result into `env[idx]`, writing `#bottom` on `#none`/empty.
+///
+/// ## Params
+/// - `env`: Scalar environment consumed linearly.
+/// - [idx]: Variable index.
+/// - [opt]: Optional narrowed `FloatInterval`.
+///
+/// ## Returns
+/// [FloatPreimageStep] `#fpHandled`.
+local store_float_opt(
+  env: [ScalarDomain],
+  idx: int,
+  opt: FloatInterval | #none,
+) -> FloatPreimageStep = match opt {
+  #none -> #fpHandled(env: set_sdom(env, idx, #bottom), holds: false),
+  iv -> {
+    d = wrap_float_scalar(iv);
+    if sdom_is_bottom(d) { #fpHandled(env: set_sdom(env, idx, #bottom), holds: false) } else {
+      #fpHandled(env: set_sdom(env, idx, d), holds: true)
+    }
+  },
+};
+
+/// Stores a pairwise narrowed float result into `(env[ix], env[iy])`.
+///
+/// ## Params
+/// - `env`: Scalar environment consumed linearly.
+/// - [ix]: Left variable index.
+/// - [iy]: Right variable index.
+/// - [res]: Optional narrowed `(na, nb)`.
+///
+/// ## Returns
+/// [FloatPreimageStep] `#fpHandled`.
+local store_float_pair(
+  env: [ScalarDomain],
+  ix: int,
+  iy: int,
+  res: (FloatInterval, FloatInterval) | #none,
+) -> FloatPreimageStep = match res {
+  #none -> #fpHandled(env: set_sdom(set_sdom(env, ix, #bottom), iy, #bottom), holds: false),
+  (na, nb) -> #fpHandled(
+    env: set_sdom(set_sdom(env, ix, wrap_float_scalar(na)), iy, wrap_float_scalar(nb)),
+    holds: true,
+  ),
+};
+
+/// Narrows a float variable [fi] paired against a `#top` variable [ti] under `fi op ti`.
+///
+/// ## Params
+/// - `env`: Scalar environment consumed linearly.
+/// - [fi]: Index of the float-typed variable.
+/// - [ti]: Index of the `#top` variable.
+/// - [iv]: Float interval of [fi].
+/// - [op]: Effective comparison operator (`fi op ti`).
+///
+/// ## Returns
+/// [FloatPreimageStep] `#fpHandled`.
+local narrow_float_vs_top(
+  env: [ScalarDomain],
+  fi: int,
+  ti: int,
+  iv: FloatInterval,
+  op: CmpOp,
+) -> FloatPreimageStep = if cmp_eq(op, #ne) { #fpHandled(env:, holds: true) } else {
+  clean = strip_nan(iv);
+  match fiv_bounds(clean) {
+    #none -> #fpHandled(env: set_sdom(set_sdom(env, fi, #bottom), ti, #bottom), holds: false),
+    (lo, hi) -> if cmp_eq(op, #gt) && cf_eq(hi, cf_neg_inf(iv.kind))
+      || cmp_eq(op, #lt) && cf_eq(lo, cf_pos_inf(iv.kind)) {
+      #fpHandled(env: set_sdom(set_sdom(env, fi, #bottom), ti, #bottom), holds: false)
+    } else {
+      env1 = set_sdom(env, fi, wrap_float_scalar(clean));
+      env2 = if cmp_eq(op, #eq) then set_sdom(
+        env1,
+        ti,
+        wrap_float_scalar(widen_signed_zeros(clean)),
+      ) else env1;
+      #fpHandled(env: env2, holds: true)
+    },
+  }
+};
+
+// Reflexive float guards (x == x, x != x) distinguish NaN from ordered float values.
+
+/// Narrows `env[ix]` for same-variable comparison `x op x` when `env[ix]` is a float carrier.
+///
+/// ## Params
+/// - `env`: Scalar environment.
+/// - [ix]: Variable index.
+/// - [op]: Comparison operator.
+///
+/// ## Returns
+/// `#fpHandled` for float carriers, or `#fpNotFloat` otherwise.
+narrow_float_same_var(env: [ScalarDomain], ix: int, op: CmpOp) -> FloatPreimageStep = match get_sdom(
+  env,
+  ix,
+) {
+  #float64(iv) -> store_float_opt(env, ix, narrow_float_self(iv, op)),
+  #float32(iv) -> store_float_opt(env, ix, narrow_float_self(iv, op)),
+  #float16(iv) -> store_float_opt(env, ix, narrow_float_self(iv, op)),
+  #bf16(iv) -> store_float_opt(env, ix, narrow_float_self(iv, op)),
+  _ -> #fpNotFloat,
+};
+
+/// Narrows `(env[ix], env[iy])` for distinct-variable comparison `x op y` when at least one side is a float
+/// carrier (matching precision or paired with `#top`).
+///
+/// ## Params
+/// - `env`: Scalar environment.
+/// - [ix]: Left variable index.
+/// - [op]: Comparison operator.
+/// - [iy]: Right variable index.
+///
+/// ## Returns
+/// `#fpHandled` for compatible float pairs, or `#fpNotFloat` otherwise.
+narrow_float_var_cmp_var(env: [ScalarDomain], ix: int, op: CmpOp, iy: int) -> FloatPreimageStep {
+  dx = get_sdom(env, ix);
+  dy = get_sdom(env, iy);
+  match dx {
+    #float64(a) -> match dy {
+      #float64(b) -> store_float_pair(env, ix, iy, narrow_float_pair(a, op, b)),
+      #top -> narrow_float_vs_top(env, ix, iy, a, op),
+      _ -> #fpNotFloat,
+    },
+    #float32(a) -> match dy {
+      #float32(b) -> store_float_pair(env, ix, iy, narrow_float_pair(a, op, b)),
+      #top -> narrow_float_vs_top(env, ix, iy, a, op),
+      _ -> #fpNotFloat,
+    },
+    #float16(a) -> match dy {
+      #float16(b) -> store_float_pair(env, ix, iy, narrow_float_pair(a, op, b)),
+      #top -> narrow_float_vs_top(env, ix, iy, a, op),
+      _ -> #fpNotFloat,
+    },
+    #bf16(a) -> match dy {
+      #bf16(b) -> store_float_pair(env, ix, iy, narrow_float_pair(a, op, b)),
+      #top -> narrow_float_vs_top(env, ix, iy, a, op),
+      _ -> #fpNotFloat,
+    },
+    #top -> match dy {
+      #float64(b) -> narrow_float_vs_top(env, iy, ix, b, cmp_flip(op)),
+      #float32(b) -> narrow_float_vs_top(env, iy, ix, b, cmp_flip(op)),
+      #float16(b) -> narrow_float_vs_top(env, iy, ix, b, cmp_flip(op)),
+      #bf16(b) -> narrow_float_vs_top(env, iy, ix, b, cmp_flip(op)),
+      _ -> #fpNotFloat,
+    },
+    _ -> #fpNotFloat,
+  }
+}

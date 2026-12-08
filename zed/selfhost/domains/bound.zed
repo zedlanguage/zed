@@ -1,0 +1,226 @@
+//! Exact unbounded integer interval endpoints ($-\infty$, finite `int`, $+\infty$).
+//!
+//! Mirrors `crates/zed-domains/src/bound.rs` line-by-line in idiomatic `SyntaxMode::DotAssign` Zed. Every
+//! endpoint comparison, negation, addition, corner multiplication, and floor division runs in exact arbitrary
+//! precision with $O(1)$ lattice operations.
+
+import domains.core_num.{Ordering, floor_div, int_cmp, int_to_str};
+
+/// Lower or upper endpoint of an exact unbounded integer interval.
+///
+/// Forms a total order $-\infty < \text{Finite}(n) < +\infty$ for all $n \in \mathbb{Z}$.
+///
+/// ## Variants
+/// - [#negInf]: Negative infinity ($-\infty$).
+/// - [#finite]: Exact inclusive arbitrary-precision integer endpoint.
+/// - [#posInf]: Positive infinity ($+\infty$).
+type Bound = #negInf | #finite(v: int) | #posInf;
+
+/// Extracts the finite integer payload if [b] is [#finite], or [#none] otherwise.
+///
+/// ## Params
+/// - [b]: Endpoint to inspect.
+///
+/// ## Returns
+/// Integer value when finite, or [#none] for $\pm\infty$.
+bound_as_finite(b: Bound) -> int | #none = match b { #finite(v) -> v, #negInf -> #none, #posInf -> #none };
+
+/// Returns `true` when [b] is [#finite].
+///
+/// ## Params
+/// - [b]: Endpoint to test.
+///
+/// ## Returns
+/// `true` iff [b] holds a finite integer.
+bound_is_finite(b: Bound) -> bool = match b { #finite(_) -> true, #negInf -> false, #posInf -> false };
+
+// Extended-integer endpoint arithmetic and total order over Z union {-inf, +inf}.
+
+/// Computes exact endpoint negation: $-(-\infty) = +\infty$, $-(+\infty) = -\infty$, and $-n = -n$.
+///
+/// ## Params
+/// - [b]: Endpoint to negate.
+///
+/// ## Returns
+/// Negated [Bound].
+bound_neg(b: Bound) -> Bound = match b {
+  #negInf -> #posInf,
+  #finite(n) -> #finite(v: -n),
+  #posInf -> #negInf,
+};
+
+// Lower and upper endpoint additions preserve conservative outward closure on infinities.
+
+/// Computes exact addition of two lower bounds (unbounded $-\infty$ if either is infinite).
+///
+/// ## Params
+/// - [a]: First lower bound.
+/// - [b]: Second lower bound.
+///
+/// ## Returns
+/// Lower bound of the interval sum.
+bound_add_lower(a: Bound, b: Bound) -> Bound = match a {
+  #finite(va) -> match b { #finite(vb) -> #finite(v: va + vb), #negInf -> #negInf, #posInf -> #negInf },
+  #negInf -> #negInf,
+  #posInf -> #negInf,
+};
+
+/// Computes exact addition of two upper bounds (unbounded $+\infty$ if either is infinite).
+///
+/// ## Params
+/// - [a]: First upper bound.
+/// - [b]: Second upper bound.
+///
+/// ## Returns
+/// Upper bound of the interval sum.
+bound_add_upper(a: Bound, b: Bound) -> Bound = match a {
+  #finite(va) -> match b { #finite(vb) -> #finite(v: va + vb), #negInf -> #posInf, #posInf -> #posInf },
+  #negInf -> #posInf,
+  #posInf -> #posInf,
+};
+
+/// Multiplies a finite integer [a] by an infinite endpoint [inf] under the interval corner convention
+/// $0 \cdot (\pm\infty) = 0$.
+///
+/// ## Params
+/// - [a]: Finite integer factor.
+/// - [inf]: Infinite endpoint (`#negInf` or `#posInf`).
+///
+/// ## Returns
+/// Exact signed product endpoint.
+local mul_finite_inf(a: int, inf: Bound) -> Bound = if a == 0 then #finite(v: 0) else if a
+  > 0 then inf else bound_neg(inf);
+
+// Endpoint multiplication applies exact integer sign rules with 0 * +-inf = 0.
+
+/// Computes exact multiplication of two endpoints for interval corner evaluation.
+///
+/// Follows the convention $0 \cdot (\pm\infty) = 0$ so multiplying $[0, 0]$ by $[-\infty, +\infty]$ yields
+/// $[0, 0]$.
+///
+/// ## Params
+/// - [a]: First endpoint.
+/// - [b]: Second endpoint.
+///
+/// ## Returns
+/// Corner product [Bound].
+bound_mul_endpoint(a: Bound, b: Bound) -> Bound = match a {
+  #finite(va) -> match b {
+    #finite(vb) -> #finite(v: va * vb),
+    #negInf -> mul_finite_inf(va, #negInf),
+    #posInf -> mul_finite_inf(va, #posInf),
+  },
+  #negInf -> match b { #finite(vb) -> mul_finite_inf(vb, #negInf), #negInf -> #posInf, #posInf -> #negInf },
+  #posInf -> match b { #finite(vb) -> mul_finite_inf(vb, #posInf), #negInf -> #negInf, #posInf -> #posInf },
+};
+
+/// Computes exact floor division of an endpoint [b] by a strictly nonzero finite integer [d].
+///
+/// ## Params
+/// - [b]: Dividend endpoint.
+/// - [d]: Strictly nonzero finite integer divisor.
+///
+/// ## Returns
+/// Floor quotient [Bound] ($\lfloor a / d \rfloor$, or sign-flipped infinity).
+bound_div_floor_by_nonzero(b: Bound, d: int) -> Bound = match b {
+  #finite(a) -> #finite(v: floor_div(a, d) else #divByZero -> 0),
+  #negInf -> if d > 0 then #negInf else #posInf,
+  #posInf -> if d > 0 then #posInf else #negInf,
+};
+
+/// Compares two [Bound] values under the total order $-\infty < \text{Finite}(n) < +\infty$.
+///
+/// ## Params
+/// - [a]: Left endpoint.
+/// - [b]: Right endpoint.
+///
+/// ## Returns
+/// [#lt], [#eq], or [#gt].
+bound_cmp(a: Bound, b: Bound) -> Ordering = match a {
+  #negInf -> match b { #negInf -> #eq, #finite(_) -> #lt, #posInf -> #lt },
+  #posInf -> match b { #posInf -> #eq, #negInf -> #gt, #finite(_) -> #gt },
+  #finite(va) -> match b { #negInf -> #gt, #posInf -> #lt, #finite(vb) -> int_cmp(va, vb) },
+};
+
+/// Returns `true` iff [a] and [b] represent the exact same [Bound].
+///
+/// ## Params
+/// - [a]: Left endpoint.
+/// - [b]: Right endpoint.
+///
+/// ## Returns
+/// `true` iff `bound_cmp(a, b) == #eq`.
+bound_eq(a: Bound, b: Bound) -> bool = match bound_cmp(a, b) { #eq -> true, #lt -> false, #gt -> false };
+
+/// Returns `true` iff $a < b$.
+///
+/// ## Params
+/// - [a]: Left endpoint.
+/// - [b]: Right endpoint.
+///
+/// ## Returns
+/// `true` iff `bound_cmp(a, b) == #lt`.
+bound_lt(a: Bound, b: Bound) -> bool = match bound_cmp(a, b) { #lt -> true, #eq -> false, #gt -> false };
+
+/// Returns `true` iff $a \le b$.
+///
+/// ## Params
+/// - [a]: Left endpoint.
+/// - [b]: Right endpoint.
+///
+/// ## Returns
+/// `true` iff `bound_cmp(a, b) != #gt`.
+bound_le(a: Bound, b: Bound) -> bool = match bound_cmp(a, b) { #gt -> false, #lt -> true, #eq -> true };
+
+/// Returns `true` iff $a > b$.
+///
+/// ## Params
+/// - [a]: Left endpoint.
+/// - [b]: Right endpoint.
+///
+/// ## Returns
+/// `true` iff `bound_cmp(a, b) == #gt`.
+bound_gt(a: Bound, b: Bound) -> bool = match bound_cmp(a, b) { #gt -> true, #lt -> false, #eq -> false };
+
+/// Returns `true` iff $a \ge b$.
+///
+/// ## Params
+/// - [a]: Left endpoint.
+/// - [b]: Right endpoint.
+///
+/// ## Returns
+/// `true` iff `bound_cmp(a, b) != #lt`.
+bound_ge(a: Bound, b: Bound) -> bool = match bound_cmp(a, b) { #lt -> false, #eq -> true, #gt -> true };
+
+/// Returns the smaller of two endpoints $\min(a, b)$.
+///
+/// ## Params
+/// - [a]: First endpoint.
+/// - [b]: Second endpoint.
+///
+/// ## Returns
+/// Minimum [Bound].
+bound_min(a: Bound, b: Bound) -> Bound = if bound_le(a, b) then a else b;
+
+/// Returns the larger of two endpoints $\max(a, b)$.
+///
+/// ## Params
+/// - [a]: First endpoint.
+/// - [b]: Second endpoint.
+///
+/// ## Returns
+/// Maximum [Bound].
+bound_max(a: Bound, b: Bound) -> Bound = if bound_ge(a, b) then a else b;
+
+/// Formats [b] matching Rust's `Display for Bound` (`"-inf"`, decimal integer, or `"+inf"`).
+///
+/// ## Params
+/// - [b]: Endpoint to format.
+///
+/// ## Returns
+/// Canonical string representation of [b].
+bound_display(b: Bound) -> Utf8String = match b {
+  #negInf -> "-inf",
+  #finite(n) -> int_to_str(n),
+  #posInf -> "+inf",
+};

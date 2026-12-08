@@ -1,0 +1,433 @@
+//! Linear $O(k)$ bipartite-tree interval and modular congruence propagation (`domains.acyclic_lin_tree`).
+//!
+//! Mirrors the propagation half of `crates/zed-domains/src/acyclic_lin_tree.rs` line-by-line:
+//! - Three ordered bipartite-tree sweeps (`order`, `order.rev()`, `order`).
+//! - $O(k)$ prefix/suffix modular congruence propagation using `solve_linear_cong`.
+//! - $O(k)$ pre-summed incremental interval propagation with `DomainProduct` reduction.
+
+import domains.acyclic_lin_unary.{
+  ActiveRow,
+  OptRat,
+  ScaledRat,
+  empty_active_row,
+  empty_linear_term,
+  get_cong,
+  get_iv,
+  other_bound_sum,
+  scale_interval_rat,
+  set_cong,
+  set_iv,
+  tighten_unary,
+  update_bound_sum,
+};
+
+import domains.congruence.{Congruence, cong_add, cong_meet, cong_new, cong_singleton, cong_sub, cong_top};
+
+import domains.constraint.{CmpOp, LinearTerm};
+
+import domains.core_ds.{get_int};
+
+import domains.core_num.{default_crt_max_bits, floor_div, int_egcd, rem_positive};
+
+import domains.core_rat.{Rat, rat_add, rat_sub, rat_zero};
+
+import domains.interval.{Interval, iv_as_singleton, iv_eq, iv_is_empty};
+
+import domains.product.{dp_reduce};
+
+import domains.refusal.{DomainRefusal, refusal_modulus_overflow};
+
+/// Outcome of congruence or forest propagation.
+///
+/// ## Variants
+/// - [#propOk]: Consistent updated `(bounds, congs)`.
+/// - [#propUnsat]: Empty interval or unsatisfiable congruence detected.
+/// - [#propErr]: Deterministic modulus-overflow refusal.
+type PropagateOut = #propOk(bounds: [Interval], congs: [Congruence])
+  | #propUnsat
+  | #propErr(err: DomainRefusal);
+
+/// Outcome of [propagate_forest_ordered].
+///
+/// ## Variants
+/// - [#forestSat]: Tightened consistent `bounds`.
+/// - [#forestUnsat]: Exact integer unsatisfiability.
+/// - [#forestErr]: Deterministic structural refusal.
+type ForestPropOut = #forestSat(bounds: [Interval]) | #forestUnsat | #forestErr(err: DomainRefusal);
+
+/// Solves $a \cdot x \equiv \text{target.residue} \pmod{\text{target.modulus}}$ ($a \ne 0$).
+///
+/// ## Params
+/// - [a]: Nonzero integer coefficient.
+/// - [target]: Target `Congruence` class for $a \cdot x$.
+///
+/// ## Returns
+/// Exact solution `Congruence`, or `#none` when no integer solution exists.
+local solve_linear_cong(a: int, target: Congruence) -> Congruence | #none = if target.modulus == 0 {
+  // Exact singleton case a * x = r requires |a| | r.
+  divisible = match rem_positive(target.residue, abs(a)) { #nonPositiveModulus -> false, r -> r == 0 };
+  if !divisible { #none } else { cong_singleton(floor_div(target.residue, a) else #divByZero -> 0) }
+} else {
+  eg = int_egcd(a, target.modulus);
+  divisible = match rem_positive(target.residue, eg.g) { #nonPositiveModulus -> false, r -> r == 0 };
+  if !divisible { #none } else {
+    m_new = floor_div(target.modulus, eg.g) else #divByZero -> 0;
+    r_div = floor_div(target.residue, eg.g) else #divByZero -> 0;
+    cong_new(m_new, r_div * eg.x)
+  }
+};
+
+/// Computes $O(k)$ prefix and suffix congruence sums for $\sum_i a_i x_i$.
+///
+/// ## Params
+/// - [congs]: Per-variable congruences.
+/// - [terms]: Active linear terms.
+/// - [coeffs]: Primitive integer coefficients aligned with [terms].
+///
+/// ## Returns
+/// Tuple `(prefix, suffix)` each of length $k + 1$.
+local build_cong_prefix_suffix(congs: [Congruence], terms: [LinearTerm], coeffs: [int]) -> (
+  [Congruence],
+  [Congruence],
+) {
+  k = terms.len;
+  def_t = empty_linear_term();
+  scaled = loop i {
+    initial .sc: [Congruence] = [];
+    while i < k;
+    t = terms[i] else #outOfBounds -> def_t;
+    a = get_int(coeffs, i, 0);
+    c = get_cong(congs, t.var.id);
+    sc' = sc.push(cong_new(abs(a) * c.modulus, a * c.residue));
+  }.sc;
+  prefix = loop i {
+    initial .pr: [Congruence] = [cong_singleton(0)];
+    while i < k;
+    prev = get_cong(pr, pr.len - 1);
+    pr' = pr.push(cong_add(prev, get_cong(scaled, i)));
+  }.pr;
+  init_suf = loop i {
+    initial .sf: [Congruence] = [];
+    while i <= k;
+    sf' = sf.push(cong_singleton(0));
+  }.sf;
+  suffix = loop step {
+    initial .sf = init_suf;
+    while step < k;
+    i = k - 1 - step;
+    val = cong_add(get_cong(scaled, i), get_cong(sf, i + 1));
+    sf' = set_cong(sf, i, val);
+  }.sf;
+  (prefix, suffix)
+}
+
+/// $O(k)$ prefix/suffix modular congruence propagation for primitive integer equality
+/// $\sum_i \text{coeffs}[i] \cdot x_i = \text{rhs\_int}$.
+///
+/// ## Params
+/// - [bounds0]: Per-variable intervals.
+/// - [congs0]: Per-variable congruences.
+/// - [terms]: Active linear terms.
+/// - [coeffs]: Primitive integer coefficients.
+/// - [rhs_int]: Integer right-hand side.
+///
+/// ## Returns
+/// [PropagateOut] with updated `(bounds, congs)`, `#propUnsat`, or modulus refusal.
+local propagate_row_congruences(
+  bounds0: [Interval],
+  congs0: [Congruence],
+  terms: [LinearTerm],
+  coeffs: [int],
+  rhs_int: int,
+) -> PropagateOut {
+  (prefix, suffix) = build_cong_prefix_suffix(congs0, terms, coeffs);
+  rhs_c = cong_singleton(rhs_int);
+  max_bits = default_crt_max_bits();
+  def_t = empty_linear_term();
+  res = loop i {
+    initial .bounds = bounds0;
+    initial .congs = congs0;
+    initial .unsat = false;
+    initial .has_err = false;
+    initial .err_val = refusal_modulus_overflow(max_bits);
+    while !unsat && !has_err && i < terms.len;
+    t = terms[i] else #outOfBounds -> def_t;
+    a = get_int(coeffs, i, 0);
+    other_sum = cong_add(get_cong(prefix, i), get_cong(suffix, i + 1));
+    target = cong_sub(rhs_c, other_sum);
+    match solve_linear_cong(a, target) {
+      #none -> {
+        unsat' = true;
+      },
+      derived -> {
+        v = t.var.id;
+        match cong_meet(get_cong(congs, v), derived, max_bits) {
+          #none -> {
+            unsat' = true;
+          },
+          #refusal(e) -> {
+            has_err' = true;
+            err_val' = e;
+          },
+          #some(met) -> {
+            reduced = dp_reduce(get_iv(bounds, v), met);
+            if iv_is_empty(reduced.interval) {
+              unsat' = true;
+            } else {
+              bounds' = set_iv(bounds, v, reduced.interval);
+              congs' = set_cong(congs, v, reduced.congruence);
+            };
+          },
+        };
+      },
+    };
+  };
+  if res.has_err { #propErr(err: res.err_val) } else if res.unsat { #propUnsat } else {
+    #propOk(bounds: res.bounds, congs: res.congs)
+  }
+}
+
+/// Applies derived bounds on [target] from aggregate sums `(sum_lo, sum_hi)` of all other terms.
+///
+/// ## Params
+/// - `bounds`: Interval table consumed linearly.
+/// - [target]: Target `LinearTerm`.
+/// - [op]: Row comparison operator.
+/// - [rhs]: Row exact rational right-hand side.
+/// - [sum_lo]: Lower bound sum of all other terms.
+/// - [sum_hi]: Upper bound sum of all other terms.
+///
+/// ## Returns
+/// Tuple `(updated_bounds, is_non_empty)`.
+local apply_target_bounds(
+  bounds: [Interval],
+  target: LinearTerm,
+  op: CmpOp,
+  rhs: Rat,
+  sum_lo: OptRat,
+  sum_hi: OptRat,
+) -> ([Interval], bool) = match op {
+  #eq -> {
+    (b1, ok1) = match sum_lo {
+      #some(lo) -> tighten_unary(bounds, target, #le, rat_sub(rhs, lo)),
+      #none -> (bounds, true),
+    };
+    if !ok1 { (b1, false) } else {
+      match sum_hi { #some(hi) -> tighten_unary(b1, target, #ge, rat_sub(rhs, hi)), #none -> (b1, true) }
+    }
+  },
+  #le -> match sum_lo {
+    #some(lo) -> tighten_unary(bounds, target, #le, rat_sub(rhs, lo)),
+    #none -> (bounds, true),
+  },
+  #lt -> match sum_lo {
+    #some(lo) -> tighten_unary(bounds, target, #lt, rat_sub(rhs, lo)),
+    #none -> (bounds, true),
+  },
+  #ge -> match sum_hi {
+    #some(hi) -> tighten_unary(bounds, target, #ge, rat_sub(rhs, hi)),
+    #none -> (bounds, true),
+  },
+  #gt -> match sum_hi {
+    #some(hi) -> tighten_unary(bounds, target, #gt, rat_sub(rhs, hi)),
+    #none -> (bounds, true),
+  },
+  #ne -> (bounds, true),
+};
+
+/// $O(k)$ pre-summed interval propagation for [row], updating aggregate sums incrementally in $O(1)$ whenever
+/// a variable tightens and reducing against its `Congruence`.
+///
+/// ## Params
+/// - [bounds0]: Per-variable intervals.
+/// - [congs0]: Per-variable congruences.
+/// - [row]: Active multi-variable row.
+///
+/// ## Returns
+/// Tuple `(updated_bounds, updated_congs, is_consistent)`.
+local propagate_row_intervals_linear(bounds0: [Interval], congs0: [Congruence], row: ActiveRow) -> (
+  [Interval],
+  [Congruence],
+  bool,
+) {
+  k = row.terms.len;
+  def_t = empty_linear_term();
+  def_s = ScaledRat(lo: #none, hi: #none);
+  pre = loop i {
+    initial .sc: [ScaledRat] = [];
+    initial .flo = rat_zero();
+    initial .ilo = 0;
+    initial .fhi = rat_zero();
+    initial .ihi = 0;
+    while i < k;
+    t = row.terms[i] else #outOfBounds -> def_t;
+    sr = scale_interval_rat(get_iv(bounds0, t.var.id), t.coeff);
+    match sr.lo {
+      #some(v) -> {
+        flo' = rat_add(flo, v);
+      },
+      #none -> {
+        ilo' = ilo + 1;
+      },
+    };
+    match sr.hi {
+      #some(v) -> {
+        fhi' = rat_add(fhi, v);
+      },
+      #none -> {
+        ihi' = ihi + 1;
+      },
+    };
+    sc' = sc.push(sr);
+  };
+  fin = loop i {
+    initial .bounds = bounds0;
+    initial .congs = congs0;
+    initial sc = pre.sc;
+    initial flo = pre.flo;
+    initial ilo = pre.ilo;
+    initial fhi = pre.fhi;
+    initial ihi = pre.ihi;
+    initial .ok = true;
+    while ok && i < k;
+    t = row.terms[i] else #outOfBounds -> def_t;
+    old_sr = sc[i] else #outOfBounds -> def_s;
+    sum_lo = other_bound_sum(flo, ilo, old_sr.lo);
+    sum_hi = other_bound_sum(fhi, ihi, old_sr.hi);
+    v = t.var.id;
+    prev = get_iv(bounds, v);
+    (b1, step_ok) = apply_target_bounds(bounds, t, row.op, row.rhs, sum_lo, sum_hi);
+    if !step_ok {
+      bounds' = b1;
+      ok' = false;
+    } else if !iv_eq(get_iv(b1, v), prev) {
+      reduced = dp_reduce(get_iv(b1, v), get_cong(congs, v));
+      if iv_is_empty(reduced.interval) {
+        bounds' = b1;
+        ok' = false;
+      } else {
+        bounds' = set_iv(b1, v, reduced.interval);
+        congs' = set_cong(congs, v, reduced.congruence);
+        new_sr = scale_interval_rat(reduced.interval, t.coeff);
+        (flo1, ilo1) = update_bound_sum(flo, ilo, old_sr.lo, new_sr.lo);
+        (fhi1, ihi1) = update_bound_sum(fhi, ihi, old_sr.hi, new_sr.hi);
+        flo' = flo1;
+        ilo' = ilo1;
+        fhi' = fhi1;
+        ihi' = ihi1;
+        sc' = if i >= 0 && i < sc.len then (sc.set(i, new_sr) else #outOfBounds -> []) else sc;
+      };
+    } else {
+      bounds' = b1;
+    };
+  };
+  (fin.bounds, fin.congs, fin.ok)
+}
+
+/// Propagates modular congruences (if equality) and pre-summed intervals for one active [row].
+///
+/// ## Params
+/// - `bounds`: Current intervals.
+/// - [congs]: Current congruences.
+/// - [row]: Active row to propagate.
+///
+/// ## Returns
+/// [PropagateOut].
+local propagate_row(bounds: [Interval], congs: [Congruence], row: ActiveRow) -> PropagateOut {
+  // Propagate integer congruence constraints before linear interval bounds.
+  after_cong = match row.int_eq {
+    #noIntEq -> #propOk(bounds:, congs:),
+    #someIntEq(coeffs, rhs_int) -> propagate_row_congruences(bounds, congs, row.terms, coeffs, rhs_int),
+  };
+  match after_cong {
+    #propUnsat -> #propUnsat,
+    #propErr(e) -> #propErr(err: e),
+    #propOk(b1, c1) -> {
+      (b2, c2, ok) = propagate_row_intervals_linear(b1, c1, row);
+      if ok then #propOk(bounds: b2, congs: c2) else #propUnsat
+    },
+  }
+}
+
+/// Runs a single directional sweep over [order] (forward when [rev] is `false`, backward when [rev] is
+/// `true`).
+///
+/// ## Params
+/// - [bounds0]: Incoming intervals.
+/// - [congs0]: Incoming congruences.
+/// - [rows]: Active multi-variable rows.
+/// - [order]: Peeled row order.
+/// - [rev]: Whether to traverse [order] in reverse.
+///
+/// ## Returns
+/// [PropagateOut] after sweeping all rows.
+local sweep_order(
+  bounds0: [Interval],
+  congs0: [Congruence],
+  rows: [ActiveRow],
+  order: [int],
+  rev: bool,
+) -> PropagateOut {
+  n = order.len;
+  def_row = empty_active_row();
+  res = loop step {
+    initial .bounds = bounds0;
+    initial .congs = congs0;
+    initial .unsat = false;
+    initial .has_err = false;
+    initial .err_val = refusal_modulus_overflow(default_crt_max_bits());
+    while !unsat && !has_err && step < n;
+    pos = if rev then n - 1 - step else step;
+    ci = get_int(order, pos, 0);
+    row = rows[ci] else #outOfBounds -> def_row;
+    match propagate_row(bounds, congs, row) {
+      #propOk(b1, c1) -> {
+        bounds' = b1;
+        congs' = c1;
+      },
+      #propUnsat -> {
+        unsat' = true;
+      },
+      #propErr(e) -> {
+        has_err' = true;
+        err_val' = e;
+      },
+    };
+  };
+  if res.has_err { #propErr(err: res.err_val) } else if res.unsat { #propUnsat } else {
+    #propOk(bounds: res.bounds, congs: res.congs)
+  }
+}
+
+/// Runs three linear bipartite-tree sweeps (`order`, `order.rev()`, `order`) propagating both $O(k)$
+/// pre-summed intervals and $O(k)$ prefix/suffix modular congruences.
+///
+/// ## Params
+/// - [bounds0]: Tightened intervals after singleton substitution.
+/// - [rows]: Surviving active rows.
+/// - [order]: Peeled acyclic row order.
+///
+/// ## Returns
+/// [ForestPropOut] with tightened bounds, `#forestUnsat`, or `#forestErr`.
+propagate_forest_ordered(bounds0: [Interval], rows: [ActiveRow], order: [int]) -> ForestPropOut {
+  // Seed singleton intervals as exact congruences, then sweep bottom-up and top-down.
+  congs0 = loop v {
+    initial .cs: [Congruence] = [];
+    while v < bounds0.len;
+    c = match iv_as_singleton(get_iv(bounds0, v)) { #none -> cong_top(), val -> cong_singleton(val) };
+    cs' = cs.push(c);
+  }.cs;
+  match sweep_order(bounds0, congs0, rows, order, false) {
+    #propUnsat -> #forestUnsat,
+    #propErr(e) -> #forestErr(err: e),
+    #propOk(b1, c1) -> match sweep_order(b1, c1, rows, order, true) {
+      #propUnsat -> #forestUnsat,
+      #propErr(e) -> #forestErr(err: e),
+      #propOk(b2, c2) -> match sweep_order(b2, c2, rows, order, false) {
+        #propUnsat -> #forestUnsat,
+        #propErr(e) -> #forestErr(err: e),
+        #propOk(b3, _) -> #forestSat(bounds: b3),
+      },
+    },
+  }
+}

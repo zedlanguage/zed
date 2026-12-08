@@ -1,0 +1,444 @@
+//! Bit-level IEEE 754 canonical float representation and width conversions for `f64`, `f32`, `f16`, and
+//! `bf16` (`domains.core_float_bits`), matching `crates/zed-num/src/float.rs` and
+//! `crates/zed-num/src/float16.rs` bit-for-bit.
+//!
+//! Represents every float by its exact unsigned IEEE 754 bit pattern inside Zed's unbounded `int` so `-0.0`,
+//! `+0.0`, subnormals, `±Inf`, and canonical quiet NaNs behave identically across kernel, JIT, and AOT
+//! execution tiers.
+
+import domains.core_num.{Ordering, int_bit_len, int_cmp};
+
+/// IEEE 754 floating-point precision tag shared by all canonical carriers.
+///
+/// ## Variants
+/// - [#f64]: IEEE 754 binary64 (11-bit exponent, 52-bit fraction).
+/// - [#f32]: IEEE 754 binary32 (8-bit exponent, 23-bit fraction).
+/// - [#f16]: IEEE 754 binary16 (5-bit exponent, 10-bit fraction).
+/// - [#bf16]: IEEE bfloat16 (8-bit exponent, 7-bit fraction).
+type FloatKind = #f64 | #f32 | #f16 | #bf16;
+
+// --- Bit Constants for `f64`, `f32`, `f16`, and `bf16` ---
+
+/// Returns the `f64` sign bit mask `0x8000_0000_0000_0000` ($2^{63}$).
+///
+/// ## Returns
+/// `f64` sign bit mask.
+f64_sign_bit() -> int = shl(1, 63);
+
+/// Returns the `f64` positive infinity bit pattern `0x7ff0_0000_0000_0000`.
+///
+/// ## Returns
+/// `f64` `+Inf` bits.
+f64_pos_inf_bits() -> int = shl(2047, 52);
+
+/// Returns the `f64` negative infinity bit pattern `0xfff0_0000_0000_0000`.
+///
+/// ## Returns
+/// `f64` `-Inf` bits.
+f64_neg_inf_bits() -> int = bitOr(f64_sign_bit(), f64_pos_inf_bits());
+
+/// Returns the canonical quiet NaN bit pattern for `f64` (`0x7ff8_0000_0000_0000`).
+///
+/// ## Returns
+/// Canonical `f64` quiet NaN bits.
+f64_canon_nan_bits() -> int = bitOr(f64_pos_inf_bits(), shl(1, 51));
+
+/// Returns the maximum finite `f64` bit pattern `0x7fef_ffff_ffff_ffff`.
+///
+/// ## Returns
+/// `f64::MAX` bits.
+f64_max_finite_bits() -> int = f64_pos_inf_bits() - 1;
+
+/// Returns the `f32` sign bit mask `0x8000_0000` ($2^{31}$).
+///
+/// ## Returns
+/// `f32` sign bit mask.
+f32_sign_bit() -> int = shl(1, 31);
+
+/// Returns the `f32` positive infinity bit pattern `0x7f80_0000`.
+///
+/// ## Returns
+/// `f32` `+Inf` bits.
+f32_pos_inf_bits() -> int = shl(255, 23);
+
+/// Returns the canonical quiet NaN bit pattern for `f32` (`0x7fc0_0000`).
+///
+/// ## Returns
+/// Canonical `f32` quiet NaN bits.
+f32_canon_nan_bits() -> int = bitOr(f32_pos_inf_bits(), shl(1, 22));
+
+/// Returns the 16-bit sign bit mask `0x8000` ($2^{15}$).
+///
+/// ## Returns
+/// 16-bit sign bit mask.
+f16_sign_bit() -> int = 32768;
+
+/// Returns the `f16` positive infinity bit pattern `0x7c00`.
+///
+/// ## Returns
+/// `f16` `+Inf` bits.
+f16_pos_inf_bits() -> int = 31744;
+
+/// Returns the canonical quiet NaN bit pattern for `f16` (`0x7e00`).
+///
+/// ## Returns
+/// Canonical `f16` quiet NaN bits.
+f16_canon_nan_bits() -> int = 32256;
+
+/// Returns the `bf16` positive infinity bit pattern `0x7f80`.
+///
+/// ## Returns
+/// `bf16` `+Inf` bits.
+bf16_pos_inf_bits() -> int = 32640;
+
+/// Returns the canonical quiet NaN bit pattern for `bf16` (`0x7fc0`).
+///
+/// ## Returns
+/// Canonical `bf16` quiet NaN bits.
+bf16_canon_nan_bits() -> int = 32704;
+
+// --- Parameterized Width Helpers (`f64`, `f32`, `f16`, `bf16`) ---
+
+/// Returns the sign-bit mask for [kind].
+///
+/// ## Params
+/// - [kind]: IEEE 754 precision tag.
+///
+/// ## Returns
+/// Unsigned sign-bit mask ($2^{W-1}$).
+kind_sign_bit(kind: FloatKind) -> int = match kind {
+  #f64 -> f64_sign_bit(),
+  #f32 -> f32_sign_bit(),
+  #f16 -> f16_sign_bit(),
+  #bf16 -> f16_sign_bit(),
+};
+
+/// Returns the positive-infinity bit pattern for [kind].
+///
+/// ## Params
+/// - [kind]: IEEE 754 precision tag.
+///
+/// ## Returns
+/// Unsigned `+Inf` bits.
+kind_pos_inf_bits(kind: FloatKind) -> int = match kind {
+  #f64 -> f64_pos_inf_bits(),
+  #f32 -> f32_pos_inf_bits(),
+  #f16 -> f16_pos_inf_bits(),
+  #bf16 -> bf16_pos_inf_bits(),
+};
+
+/// Returns the canonical quiet NaN bit pattern for [kind].
+///
+/// ## Params
+/// - [kind]: IEEE 754 precision tag.
+///
+/// ## Returns
+/// Unsigned canonical NaN bits.
+kind_canon_nan_bits(kind: FloatKind) -> int = match kind {
+  #f64 -> f64_canon_nan_bits(),
+  #f32 -> f32_canon_nan_bits(),
+  #f16 -> f16_canon_nan_bits(),
+  #bf16 -> bf16_canon_nan_bits(),
+};
+
+/// Returns the total bit width (`64`, `32`, or `16`) of [kind].
+///
+/// ## Params
+/// - [kind]: IEEE 754 precision tag.
+///
+/// ## Returns
+/// Bit width $W$.
+local kind_width(kind: FloatKind) -> int[16..=64] = match kind {
+  #f64 -> 64,
+  #f32 -> 32,
+  #f16 -> 16,
+  #bf16 -> 16,
+};
+
+/// Canonicalizes raw IEEE 754 bits for [kind], mapping any NaN payload to its canonical quiet NaN.
+///
+/// ## Params
+/// - [kind]: Precision tag.
+/// - [bits]: Raw unsigned IEEE 754 bit pattern.
+///
+/// ## Returns
+/// Canonicalized bit pattern.
+canon_bits(kind: FloatKind, bits: int) -> int {
+  sign = kind_sign_bit(kind);
+  mag = bitAnd(bits, sign - 1);
+  if mag > kind_pos_inf_bits(kind) then kind_canon_nan_bits(kind) else bitAnd(
+    bits,
+    shl(1, kind_width(kind)) - 1,
+  )
+}
+
+/// Returns `true` when [bits] encodes NaN under [kind].
+///
+/// ## Params
+/// - [kind]: Precision tag.
+/// - [bits]: Canonical bit pattern.
+///
+/// ## Returns
+/// `true` iff exponent is all ones and fraction is nonzero.
+bits_is_nan(kind: FloatKind, bits: int) -> bool = bitAnd(bits, kind_sign_bit(kind) - 1)
+  > kind_pos_inf_bits(kind);
+
+/// Returns `true` when [bits] encodes `+Inf` or `-Inf` under [kind].
+///
+/// ## Params
+/// - [kind]: Precision tag.
+/// - [bits]: Canonical bit pattern.
+///
+/// ## Returns
+/// `true` iff magnitude equals `+Inf`.
+bits_is_infinite(kind: FloatKind, bits: int) -> bool = bitAnd(bits, kind_sign_bit(kind) - 1)
+  == kind_pos_inf_bits(kind);
+
+/// Returns `true` when [bits] is neither NaN nor infinite under [kind].
+///
+/// ## Params
+/// - [kind]: Precision tag.
+/// - [bits]: Canonical bit pattern.
+///
+/// ## Returns
+/// `true` iff finite.
+bits_is_finite(kind: FloatKind, bits: int) -> bool = bitAnd(bits, kind_sign_bit(kind) - 1)
+  < kind_pos_inf_bits(kind);
+
+/// Returns `true` when the sign bit of [bits] is set (negative).
+///
+/// ## Params
+/// - [kind]: Precision tag.
+/// - [bits]: Canonical bit pattern.
+///
+/// ## Returns
+/// `true` iff negative sign bit is `1`.
+bits_is_sign_negative(kind: FloatKind, bits: int) -> bool = bits >= kind_sign_bit(kind);
+
+/// Maps canonical IEEE 754 [bits] for [kind] to a monotonic non-negative `totalOrder` key.
+///
+/// Satisfies $-\infty < -0.0 < +0.0 < +\infty < \text{NaN}$, matching Rust's `total_order_key` and
+/// `f64::total_cmp` bit-for-bit.
+///
+/// ## Params
+/// - [kind]: Precision tag.
+/// - [bits]: Canonical bit pattern.
+///
+/// ## Returns
+/// Monotonic unsigned `totalOrder` integer key.
+bits_total_order_key(kind: FloatKind, bits: int) -> int {
+  sign = kind_sign_bit(kind);
+  full_mask = shl(1, kind_width(kind)) - 1;
+  // Invert all bits for negative numbers and flip the sign bit for non-negative numbers.
+  if bits >= sign then full_mask - bits else bits + sign
+}
+
+/// Compares two canonical IEEE 754 bit patterns of [kind] under IEEE 754 `totalOrder`.
+///
+/// ## Params
+/// - [kind]: Precision tag.
+/// - [a]: Left canonical bit pattern.
+/// - [b]: Right canonical bit pattern.
+///
+/// ## Returns
+/// [#lt], [#eq], or [#gt] in `totalOrder`.
+bits_total_cmp(kind: FloatKind, a: int, b: int) -> Ordering = int_cmp(
+  bits_total_order_key(kind, a),
+  bits_total_order_key(kind, b),
+);
+
+/// Exact IEEE 754 `nextUp` on canonical bits for [kind].
+///
+/// ## Params
+/// - [kind]: Precision tag.
+/// - [bits]: Canonical bit pattern.
+///
+/// ## Returns
+/// Least representable value strictly greater than [bits] (or [bits] for `NaN`/`+Inf`).
+bits_next_up(kind: FloatKind, bits: int) -> int {
+  sign = kind_sign_bit(kind);
+  pinf = kind_pos_inf_bits(kind);
+  mag = bitAnd(bits, sign - 1);
+  if mag > pinf || bits == pinf then bits else if mag == 0 then 1 else if bits < sign then bits + 1 else bits
+    - 1
+}
+
+/// Exact IEEE 754 `nextDown` on canonical bits for [kind].
+///
+/// ## Params
+/// - [kind]: Precision tag.
+/// - [bits]: Canonical bit pattern.
+///
+/// ## Returns
+/// Greatest representable value strictly less than [bits] (or [bits] for `NaN`/`-Inf`).
+bits_next_down(kind: FloatKind, bits: int) -> int {
+  sign = kind_sign_bit(kind);
+  pinf = kind_pos_inf_bits(kind);
+  mag = bitAnd(bits, sign - 1);
+  if mag > pinf || bits == bitOr(sign, pinf) then bits else if mag == 0 then bitOr(sign, 1) else if bits
+    < sign then bits - 1 else bits + 1
+}
+
+// --- Exact Widening & Single-Step Round-to-Nearest-Ties-to-Even Conversions ---
+
+/// Exact widening conversion from canonical `f32` bits to canonical `f64` bits.
+///
+/// ## Params
+/// - [bits]: Canonical 32-bit IEEE 754 binary32 pattern.
+///
+/// ## Returns
+/// Exact equivalent 64-bit IEEE 754 binary64 pattern.
+f32_to_f64_bits(bits: int) -> int {
+  sign = if bits >= f32_sign_bit() then f64_sign_bit() else 0;
+  exp = bitAnd(shr(bits, 23), 255);
+  frac = bitAnd(bits, shl(1, 23) - 1);
+  if exp == 255 { if frac != 0 then f64_canon_nan_bits() else bitOr(sign, f64_pos_inf_bits()) } else if exp
+    == 0 {
+    if frac == 0 { sign } else {
+      // Normalize subnormal f32 mantissa into an exact normal f64.
+      bl = int_bit_len(frac);
+      shift = max(24 - bl, 0);
+      norm_frac = bitAnd(shl(frac, shift), shl(1, 23) - 1);
+      f64_exp = 1023 - 126 - shift;
+      bitOr(sign, bitOr(shl(f64_exp, 52), shl(norm_frac, 29)))
+    }
+  } else { bitOr(sign, bitOr(shl(exp + (1023 - 127), 52), shl(frac, 29))) }
+}
+
+/// Exact widening conversion from canonical `f16` bits to canonical `f64` bits.
+///
+/// ## Params
+/// - [bits]: Canonical 16-bit IEEE 754 binary16 pattern.
+///
+/// ## Returns
+/// Exact equivalent 64-bit IEEE 754 binary64 pattern.
+f16_to_f64_bits(bits: int) -> int {
+  sign = if bits >= f16_sign_bit() then f64_sign_bit() else 0;
+  exp = bitAnd(shr(bits, 10), 31);
+  frac = bitAnd(bits, 1023);
+  if exp == 31 { if frac != 0 then f64_canon_nan_bits() else bitOr(sign, f64_pos_inf_bits()) } else if exp
+    == 0 {
+    if frac == 0 { sign } else {
+      // Normalize subnormal f16 mantissa into an exact normal f64.
+      bl = int_bit_len(frac);
+      shift = max(11 - bl, 0);
+      norm_frac = bitAnd(shl(frac, shift), 1023);
+      f64_exp = 1023 - 14 - shift;
+      bitOr(sign, bitOr(shl(f64_exp, 52), shl(norm_frac, 42)))
+    }
+  } else { bitOr(sign, bitOr(shl(exp + (1023 - 15), 52), shl(frac, 42))) }
+}
+
+/// Exact widening conversion from canonical `bf16` bits to canonical `f64` bits.
+///
+/// ## Params
+/// - [bits]: Canonical 16-bit bfloat16 pattern.
+///
+/// ## Returns
+/// Exact equivalent 64-bit IEEE 754 binary64 pattern.
+bf16_to_f64_bits(bits: int) -> int = f32_to_f64_bits(shl(bits, 16));
+
+/// Rounds an exact positive integer significand right by [shift] (`shift >= 1`) using IEEE 754
+/// round-to-nearest-ties-to-even.
+///
+/// ## Params
+/// - [sig]: Strictly positive integer significand.
+/// - [shift]: Positive right-shift amount.
+///
+/// ## Returns
+/// Rounded integer quotient.
+round_shr_rne(sig: int, shift: int) -> int {
+  sh = max(shift, 1);
+  q = shr(sig, sh);
+  half = shl(1, sh - 1);
+  rem = sig - shl(q, sh);
+  if rem > half || rem == half && bitAnd(q, 1) != 0 then q + 1 else q
+}
+
+/// Converts `f64` bits to `f32` bits in a single round-to-nearest-ties-to-even step.
+///
+/// ## Params
+/// - [bits]: Canonical `f64` bit pattern.
+///
+/// ## Returns
+/// Rounded canonical `f32` bit pattern.
+f64_to_f32_rn(bits: int) -> int {
+  sign = if bits >= f64_sign_bit() then f32_sign_bit() else 0;
+  abs_bits = bitAnd(bits, f64_sign_bit() - 1);
+  if abs_bits > f64_pos_inf_bits() { f32_canon_nan_bits() } else if abs_bits == f64_pos_inf_bits() {
+    bitOr(sign, f32_pos_inf_bits())
+  } else {
+    exp = shr(abs_bits, 52) - 1023;
+    frac = bitAnd(abs_bits, shl(1, 52) - 1);
+    if exp > 127 { bitOr(sign, f32_pos_inf_bits()) } else if exp >= -126 {
+      // Normal f32 range: round 52-bit fraction down to 23 bits.
+      f_frac = round_shr_rne(frac, 29);
+      combined = shl(exp + 127, 23) + f_frac;
+      bitOr(sign, combined)
+    } else if exp < -150 { sign } else {
+      // Subnormal f32 range: include implicit leading 1 bit and shift to ULP 2^-149.
+      sig = bitOr(frac, shl(1, 52));
+      shift = -97 - exp;
+      q = round_shr_rne(sig, shift);
+      bitOr(sign, q)
+    }
+  }
+}
+
+/// Converts `f64` bits to `f16` bits in a single round-to-nearest-ties-to-even step, matching
+/// `CanonF16::from_f64` bit-for-bit without double rounding.
+///
+/// ## Params
+/// - [bits]: Canonical `f64` bit pattern.
+///
+/// ## Returns
+/// Rounded canonical `f16` bit pattern.
+f64_to_f16_rn(bits: int) -> int {
+  sign = if bits >= f64_sign_bit() then f16_sign_bit() else 0;
+  abs_bits = bitAnd(bits, f64_sign_bit() - 1);
+  if abs_bits > f64_pos_inf_bits() { f16_canon_nan_bits() } else if abs_bits == f64_pos_inf_bits() {
+    bitOr(sign, f16_pos_inf_bits())
+  } else {
+    exp = shr(abs_bits, 52) - 1023;
+    frac = bitAnd(abs_bits, shl(1, 52) - 1);
+    if exp > 15 { bitOr(sign, f16_pos_inf_bits()) } else if exp >= -14 {
+      h_frac = round_shr_rne(frac, 42);
+      combined = shl(exp + 15, 10) + h_frac;
+      bitOr(sign, combined)
+    } else if exp < -25 { sign } else {
+      sig = bitOr(frac, shl(1, 52));
+      shift = 28 - exp;
+      q = round_shr_rne(sig, shift);
+      bitOr(sign, q)
+    }
+  }
+}
+
+/// Converts `f64` bits to `bf16` bits in a single round-to-nearest-ties-to-even step, matching
+/// `CanonBf16::from_f64` bit-for-bit without double rounding.
+///
+/// ## Params
+/// - [bits]: Canonical `f64` bit pattern.
+///
+/// ## Returns
+/// Rounded canonical `bf16` bit pattern.
+f64_to_bf16_rn(bits: int) -> int {
+  sign = if bits >= f64_sign_bit() then f16_sign_bit() else 0;
+  abs_bits = bitAnd(bits, f64_sign_bit() - 1);
+  if abs_bits > f64_pos_inf_bits() { bf16_canon_nan_bits() } else if abs_bits == f64_pos_inf_bits() {
+    bitOr(sign, bf16_pos_inf_bits())
+  } else {
+    exp = shr(abs_bits, 52) - 1023;
+    frac = bitAnd(abs_bits, shl(1, 52) - 1);
+    if exp > 127 { bitOr(sign, bf16_pos_inf_bits()) } else if exp >= -126 {
+      bf_frac = round_shr_rne(frac, 45);
+      combined = shl(exp + 127, 7) + bf_frac;
+      bitOr(sign, combined)
+    } else if exp < -134 { sign } else {
+      sig = bitOr(frac, shl(1, 52));
+      shift = -81 - exp;
+      q = round_shr_rne(sig, shift);
+      bitOr(sign, q)
+    }
+  }
+}

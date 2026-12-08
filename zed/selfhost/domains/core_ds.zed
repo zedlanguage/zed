@@ -1,0 +1,407 @@
+//! Layer-0 CSR directed graphs, iterative Tarjan SCC decomposition, and linear-update array helpers
+//! (`domains.core_ds`), matching `crates/zed-ds` semantics 1-to-1 for standalone `SyntaxMode::DotAssign`
+//! compilation prior to `selfhost.ds` wiring.
+//!
+//! All array updates consume the receiver without `RC=2` fallback aliasing so Perceus mutates uniquely-owned
+//! buffers in place in $O(1)$.
+
+/// In-place integer array update with zero `RC=2` fallback aliasing.
+///
+/// ## Params
+/// - [arr]: Array consumed linearly for update.
+/// - [idx]: Target index ($0 \le \text{idx} < \text{arr.len}$).
+/// - [val]: Replacement integer element.
+///
+/// ## Returns
+/// Updated array (or empty array if [idx] is out of bounds).
+set_int(arr: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < arr.len then (arr.set(idx, val)
+  else #outOfBounds -> []) else arr;
+
+/// In-place boolean array update with zero `RC=2` fallback aliasing.
+///
+/// ## Params
+/// - [arr]: Array consumed linearly for update.
+/// - [idx]: Target index ($0 \le \text{idx} < \text{arr.len}$).
+/// - [val]: Replacement boolean element.
+///
+/// ## Returns
+/// Updated array (or empty array if [idx] is out of bounds).
+set_bool(arr: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < arr.len then (arr.set(idx, val)
+  else #outOfBounds -> []) else arr;
+
+/// Allocates a dense integer array of length [n] filled with [fill].
+///
+/// ## Params
+/// - [n]: Desired non-negative array length.
+/// - [fill]: Initial value stored in every slot.
+///
+/// ## Returns
+/// Array of length $\max(n, 0)$.
+repeat_int(n: int, fill: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(fill);
+}.out;
+
+/// Allocates a dense boolean array of length [n] filled with [fill].
+///
+/// ## Params
+/// - [n]: Desired non-negative array length.
+/// - [fill]: Initial boolean stored in every slot.
+///
+/// ## Returns
+/// Array of length $\max(n, 0)$.
+repeat_bool(n: int, fill: bool) -> [bool] = loop i {
+  initial .out: [bool] = [];
+  while i < n;
+  out' = out.push(fill);
+}.out;
+
+/// Builds the identity index array `[0, 1, ..., n - 1]`.
+///
+/// ## Params
+/// - [n]: Length of the array.
+///
+/// ## Returns
+/// Dense array with `out[i] == i`.
+iota_int(n: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(i);
+}.out;
+
+/// Reads `arr[idx]` with a deterministic fallback when out of range.
+///
+/// ## Params
+/// - [arr]: Integer array.
+/// - [idx]: Zero-based slot index.
+/// - [def]: Fallback integer when [idx] is out of bounds.
+///
+/// ## Returns
+/// Element at [idx], or [def].
+get_int(arr: [int], idx: int, def: int) -> int = arr[idx] else #outOfBounds -> def;
+
+/// Reads `arr[idx]` with a deterministic boolean fallback when out of range.
+///
+/// ## Params
+/// - [arr]: Boolean array.
+/// - [idx]: Zero-based slot index.
+/// - [def]: Fallback boolean when [idx] is out of bounds.
+///
+/// ## Returns
+/// Element at [idx], or [def].
+get_bool(arr: [bool], idx: int, def: bool) -> bool = arr[idx] else #outOfBounds -> def;
+
+// --- Compressed Sparse Row Directed Graph (`DiGraph`) ---
+
+/// Flat CSR directed graph over vertices $0 \dots \text{node\_count} - 1$.
+///
+/// ## Fields
+/// - [node_count]: Number of vertices $V$.
+/// - [offsets]: Prefix sums of out-degrees of length $V + 1$.
+/// - [targets]: Contiguous destination vertex list of length $E$.
+struct DiGraph { node_count: int, offsets: [int], targets: [int] }
+
+/// Builds a deterministic CSR [DiGraph] from parallel source/destination arrays in $O(V + E)$.
+///
+/// Preserves edge insertion order within each vertex's outgoing slice, matching
+/// `zed_ds::DiGraph::from_edges`.
+///
+/// ## Params
+/// - [node_count]: Total number of vertices $V$.
+/// - [froms]: Edge source vertices.
+/// - [tos]: Edge destination vertices (same length as [froms]).
+///
+/// ## Returns
+/// Constructed CSR [DiGraph].
+digraph_from_edges(node_count: int, froms: [int], tos: [int]) -> DiGraph {
+  m = froms.len;
+  // Pass 1: count outgoing edges per vertex into offsets[u + 1].
+  counts = loop i {
+    initial .cnt = repeat_int(node_count + 1, 0);
+    while i < m;
+    u = get_int(froms, i, 0);
+    if u >= 0 && u < node_count {
+      cnt' = set_int(cnt, u + 1, get_int(cnt, u + 1, 0) + 1);
+    };
+  }.cnt;
+  // Pass 2: prefix-sum out-degrees into CSR offsets.
+  offsets = loop {
+    initial i = 1;
+    initial .off = counts;
+    while i <= node_count;
+    off' = set_int(off, i, get_int(off, i, 0) + get_int(off, i - 1, 0));
+    i' = i + 1;
+  }.off;
+  // Pass 3: scatter destinations into their contiguous per-vertex slices.
+  placed = loop i {
+    initial cursor = offsets.slice(0, node_count);
+    initial .targets = repeat_int(m, 0);
+    while i < m;
+    u = get_int(froms, i, 0);
+    v = get_int(tos, i, 0);
+    if u >= 0 && u < node_count {
+      slot = get_int(cursor, u, 0);
+      cursor' = set_int(cursor, u, slot + 1);
+      targets' = set_int(targets, slot, v);
+    };
+  };
+  DiGraph(node_count:, offsets:, targets: placed.targets)
+}
+
+/// Builds the transpose graph $G^T$ reversing every edge $u \to v$ to $v \to u$ in $O(V + E)$.
+///
+/// ## Params
+/// - [g]: Input directed graph.
+///
+/// ## Returns
+/// Reversed CSR [DiGraph].
+digraph_reverse(g: DiGraph) -> DiGraph {
+  // Expand CSR edges into (v, u) source/destination arrays and rebuild CSR.
+  edges = loop u {
+    initial .rev_from: [int] = [];
+    initial .rev_to: [int] = [];
+    while u < g.node_count;
+    st = get_int(g.offsets, u, 0);
+    en = get_int(g.offsets, u + 1, 0);
+    inner = loop {
+      initial e = st;
+      initial .rf = rev_from;
+      initial .rt = rev_to;
+      while e < en;
+      v = get_int(g.targets, e, 0);
+      rf' = rf.push(v);
+      rt' = rt.push(u);
+      e' = e + 1;
+    };
+    rev_from' = inner.rf;
+    rev_to' = inner.rt;
+  };
+  digraph_from_edges(g.node_count, edges.rev_from, edges.rev_to)
+}
+
+/// Extracts the outgoing successor list of vertex [u] as a fresh slice.
+///
+/// ## Params
+/// - [g]: Directed graph.
+/// - [u]: Source vertex id.
+///
+/// ## Returns
+/// Array of destination vertex ids.
+digraph_succs(g: DiGraph, u: int) -> [int] = g.targets.slice(
+  get_int(g.offsets, u, 0),
+  get_int(g.offsets, u + 1, 0),
+);
+
+// --- Iterative Tarjan Strongly Connected Components (`O(V + E)`) ---
+
+/// Tarjan SCC decomposition in reverse topological order (sink SCCs first, root SCCs last).
+///
+/// Whenever an edge $u \to v$ crosses distinct SCCs, `component_of[v] < component_of[u]`.
+///
+/// ## Fields
+/// - [comp_count]: Total number of strongly connected components.
+/// - [comp_offsets]: Prefix-sum offsets into [comp_nodes] of length `comp_count + 1`.
+/// - [comp_nodes]: Flat vertex ids grouped by component in exact Tarjan emission order.
+/// - [component_of]: Dense map `component_of[u] -> comp_id`.
+struct SccResult { comp_count: int, comp_offsets: [int], comp_nodes: [int], component_of: [int] }
+
+/// Mutable state threaded through iterative Tarjan DFS traversal.
+///
+/// ## Fields
+/// - [index]: 1-based discovery index (`0` = unvisited).
+/// - [lowlink]: Lowest reachable discovery index on stack.
+/// - [on_stack]: Stack membership bitvector.
+/// - [t_stack]: Tarjan component stack.
+/// - [comp_offsets]: Prefix boundaries of emitted components.
+/// - [comp_nodes]: Emitted vertices flattened across components.
+/// - [component_of]: Dense vertex-to-component id map.
+/// - [next_index]: Monotonic discovery counter.
+local struct TarjanState {
+  index: [int],
+  lowlink: [int],
+  on_stack: [bool],
+  t_stack: [int],
+  comp_offsets: [int],
+  comp_nodes: [int],
+  component_of: [int],
+  next_index: int,
+}
+
+/// Pops one completed strongly connected component rooted at [u] off the Tarjan stack.
+///
+/// ## Params
+/// - [st]: Active Tarjan state.
+/// - [u]: Component root vertex (`lowlink[u] == index[u]`).
+///
+/// ## Returns
+/// Updated [TarjanState] with the new component recorded.
+local tarjan_emit_comp(st: TarjanState, u: int) -> TarjanState {
+  comp_id = st.comp_offsets.len - 1;
+  popped = loop {
+    initial .ts = st.t_stack;
+    initial .os = st.on_stack;
+    initial .cof = st.component_of;
+    initial .cn = st.comp_nodes;
+    initial done = false;
+    while !done && ts.len > 0;
+    // Pop top vertex w from Tarjan stack and assign it to comp_id.
+    (rest, w) = match ts.pop() { #empty -> ([], u), pair -> pair };
+    ts' = rest;
+    os' = set_bool(os, w, false);
+    cof' = set_int(cof, w, comp_id);
+    cn' = cn.push(w);
+    done' = w == u;
+  };
+  TarjanState(
+    index: st.index,
+    lowlink: st.lowlink,
+    on_stack: popped.os,
+    t_stack: popped.ts,
+    comp_offsets: st.comp_offsets.push(popped.cn.len),
+    comp_nodes: popped.cn,
+    component_of: popped.cof,
+    next_index: st.next_index,
+  )
+}
+
+/// Finishes vertex [u] on the Tarjan DFS stack, emitting an SCC when `lowlink[u] == index[u]` and propagating
+/// `lowlink[u]` back to the parent frame if present.
+///
+/// ## Params
+/// - [st]: Active Tarjan state.
+/// - [u]: Finished vertex id.
+/// - [u_rest]: DFS vertex stack after popping [u].
+///
+/// ## Returns
+/// Updated [TarjanState].
+local tarjan_finish_node(st: TarjanState, u: int, u_rest: [int]) -> TarjanState {
+  fin_low = get_int(st.lowlink, u, 0);
+  st_em = if fin_low == get_int(st.index, u, 0) then tarjan_emit_comp(st, u) else st;
+  if u_rest.len > 0 {
+    par = get_int(u_rest, u_rest.len - 1, 0);
+    p_low = get_int(st_em.lowlink, par, 0);
+    TarjanState(
+      index: st_em.index,
+      lowlink: set_int(st_em.lowlink, par, min(p_low, fin_low)),
+      on_stack: st_em.on_stack,
+      t_stack: st_em.t_stack,
+      comp_offsets: st_em.comp_offsets,
+      comp_nodes: st_em.comp_nodes,
+      component_of: st_em.component_of,
+      next_index: st_em.next_index,
+    )
+  } else { st_em }
+}
+
+/// Runs iterative Tarjan DFS starting from unvisited root [start].
+///
+/// ## Params
+/// - [g]: Input directed graph.
+/// - [st0]: Incoming Tarjan state.
+/// - [start]: Unvisited start vertex.
+///
+/// ## Returns
+/// Updated [TarjanState] after exploring everything reachable from [start].
+local tarjan_dfs_from(g: DiGraph, st0: TarjanState, start: int) -> TarjanState {
+  idx1 = st0.next_index + 1;
+  st_init = TarjanState(
+    index: set_int(st0.index, start, idx1),
+    lowlink: set_int(st0.lowlink, start, idx1),
+    on_stack: set_bool(st0.on_stack, start, true),
+    t_stack: st0.t_stack.push(start),
+    comp_offsets: st0.comp_offsets,
+    comp_nodes: st0.comp_nodes,
+    component_of: st0.component_of,
+    next_index: idx1,
+  );
+  // Explicit heap DFS stack of (vertex, edge_cursor) pairs avoiding recursion overflow.
+  loop {
+    initial .st = st_init;
+    initial dfs_u: [int] = [start];
+    initial dfs_e: [int] = [0];
+    while dfs_u.len > 0;
+    top = dfs_u.len - 1;
+    u = get_int(dfs_u, top, 0);
+    ei = get_int(dfs_e, top, 0);
+    e_start = get_int(g.offsets, u, 0);
+    e_end = get_int(g.offsets, u + 1, 0);
+    if e_start + ei < e_end {
+      w = get_int(g.targets, e_start + ei, 0);
+      dfs_e1 = set_int(dfs_e, top, ei + 1);
+      w_idx = get_int(st.index, w, 0);
+      if w_idx == 0 {
+        ni = st.next_index + 1;
+        st' = TarjanState(
+          index: set_int(st.index, w, ni),
+          lowlink: set_int(st.lowlink, w, ni),
+          on_stack: set_bool(st.on_stack, w, true),
+          t_stack: st.t_stack.push(w),
+          comp_offsets: st.comp_offsets,
+          comp_nodes: st.comp_nodes,
+          component_of: st.component_of,
+          next_index: ni,
+        );
+        dfs_u' = dfs_u.push(w);
+        dfs_e' = dfs_e1.push(0);
+      } else if get_bool(st.on_stack, w, false) {
+        u_low = get_int(st.lowlink, u, 0);
+        st' = TarjanState(
+          index: st.index,
+          lowlink: set_int(st.lowlink, u, min(u_low, w_idx)),
+          on_stack: st.on_stack,
+          t_stack: st.t_stack,
+          comp_offsets: st.comp_offsets,
+          comp_nodes: st.comp_nodes,
+          component_of: st.component_of,
+          next_index: st.next_index,
+        );
+        dfs_e' = dfs_e1;
+      } else {
+        dfs_e' = dfs_e1;
+      };
+    } else {
+      (u_rest, _) = match dfs_u.pop() { #empty -> ([], 0), p -> p };
+      (e_rest, _) = match dfs_e.pop() { #empty -> ([], 0), p -> p };
+      st' = tarjan_finish_node(st, u, u_rest);
+      dfs_u' = u_rest;
+      dfs_e' = e_rest;
+    };
+  }.st
+}
+
+/// Computes strongly connected components of [g] iteratively in $O(V + E)$.
+///
+/// Mirrors `zed_ds::tarjan_scc` bit-for-bit in reverse topological order.
+///
+/// ## Params
+/// - [g]: Directed graph.
+///
+/// ## Returns
+/// [SccResult] with components ordered sinks-first.
+tarjan_scc(g: DiGraph) -> SccResult {
+  n = g.node_count;
+  init_st = TarjanState(
+    index: repeat_int(n, 0),
+    lowlink: repeat_int(n, 0),
+    on_stack: repeat_bool(n, false),
+    t_stack: [],
+    comp_offsets: [0],
+    comp_nodes: [],
+    component_of: repeat_int(n, 0),
+    next_index: 0,
+  );
+  fin = loop start {
+    initial .st = init_st;
+    while start < n;
+    if get_int(st.index, start, 0) == 0 {
+      st' = tarjan_dfs_from(g, st, start);
+    };
+  }.st;
+  SccResult(
+    comp_count: fin.comp_offsets.len - 1,
+    comp_offsets: fin.comp_offsets,
+    comp_nodes: fin.comp_nodes,
+    component_of: fin.component_of,
+  )
+}

@@ -1,0 +1,265 @@
+//! Unified [ScalarDomain] combining reduced-product integers (`IntDomain`) and exact IEEE 754 `totalOrder`
+//! floating-point intervals (`FloatInterval`) across `f64`, `f32`, `f16`, and `bf16`.
+//!
+//! Mirrors the `ScalarDomain` half of `crates/zed-domains/src/product.rs` line-by-line to keep every file
+//! well below the 500 LOC ceiling.
+
+import domains.congruence.{Congruence, cong_top};
+
+import domains.finite_set.{FiniteSet};
+
+import domains.float_interval.{
+  fiv_eq,
+  fiv_is_empty,
+  fiv_is_subset_of,
+  fiv_join,
+  fiv_meet,
+  fiv_narrow,
+  fiv_widen,
+};
+
+import domains.float_interval.carrier.{FloatInterval};
+
+import domains.interval.{Interval, iv_top};
+
+import domains.product.{
+  IntDomain,
+  OptFinite,
+  idom_eq,
+  idom_is_subset_of,
+  idom_join,
+  idom_meet,
+  idom_narrow,
+  idom_reduce,
+  idom_widen,
+};
+
+import domains.refusal.{DomainRefusal};
+
+/// Unified scalar refinement domain combining reduced-product integers and exact IEEE 754 `totalOrder`
+/// floating-point intervals across all four float carriers.
+///
+/// ## Variants
+/// - [#bottom]: Empty bottom element ($\emptyset$).
+/// - [#intDom]: Non-empty mutually tightened integer domain.
+/// - [#float64]: Non-empty IEEE 754 `f64` interval.
+/// - [#float32]: Non-empty IEEE 754 `f32` interval.
+/// - [#float16]: Non-empty IEEE 754 `f16` interval.
+/// - [#bf16]: Non-empty IEEE `bf16` interval.
+/// - [#top]: Top element representing any scalar value.
+type ScalarDomain = #bottom
+  | #intDom(d: IntDomain)
+  | #float64(iv: FloatInterval)
+  | #float32(iv: FloatInterval)
+  | #float16(iv: FloatInterval)
+  | #bf16(iv: FloatInterval)
+  | #top;
+
+/// Constructs a canonical integer [ScalarDomain] from interval, congruence, and optional set.
+///
+/// ## Params
+/// - [interval]: Integer interval.
+/// - [congruence]: Linear congruence.
+/// - [finite]: Optional finite set.
+///
+/// ## Returns
+/// [#intDom] when non-empty, or [#bottom].
+sdom_int_reduced(
+  interval: Interval,
+  congruence: Congruence,
+  finite: OptFinite,
+) -> ScalarDomain = match idom_reduce(interval, congruence, finite) { #none -> #bottom, d -> #intDom(d:) };
+
+/// Constructs a canonical integer interval [ScalarDomain].
+///
+/// ## Params
+/// - [interval]: Integer interval.
+///
+/// ## Returns
+/// Canonical [ScalarDomain].
+sdom_int_interval(interval: Interval) -> ScalarDomain = sdom_int_reduced(interval, cong_top(), #none);
+
+/// Constructs a canonical finite-set integer [ScalarDomain].
+///
+/// ## Params
+/// - [set]: Sorted integer finite set.
+///
+/// ## Returns
+/// Canonical [ScalarDomain].
+sdom_int_set(set: FiniteSet) -> ScalarDomain = sdom_int_reduced(iv_top(), cong_top(), #some(set:));
+
+/// Constructs a canonical `f64` [ScalarDomain] (normalizing empty to [#bottom]).
+///
+/// ## Params
+/// - [iv]: `f64` float interval.
+///
+/// ## Returns
+/// [#float64] or [#bottom].
+sdom_float64(iv: FloatInterval) -> ScalarDomain = if fiv_is_empty(iv) then #bottom else #float64(iv:);
+
+/// Constructs a canonical `f32` [ScalarDomain] (normalizing empty to [#bottom]).
+///
+/// ## Params
+/// - [iv]: `f32` float interval.
+///
+/// ## Returns
+/// [#float32] or [#bottom].
+sdom_float32(iv: FloatInterval) -> ScalarDomain = if fiv_is_empty(iv) then #bottom else #float32(iv:);
+
+/// Constructs a canonical `f16` [ScalarDomain] (normalizing empty to [#bottom]).
+///
+/// ## Params
+/// - [iv]: `f16` float interval.
+///
+/// ## Returns
+/// [#float16] or [#bottom].
+sdom_float16(iv: FloatInterval) -> ScalarDomain = if fiv_is_empty(iv) then #bottom else #float16(iv:);
+
+/// Constructs a canonical `bf16` [ScalarDomain] (normalizing empty to [#bottom]).
+///
+/// ## Params
+/// - [iv]: `bf16` float interval.
+///
+/// ## Returns
+/// [#bf16] or [#bottom].
+sdom_bf16(iv: FloatInterval) -> ScalarDomain = if fiv_is_empty(iv) then #bottom else #bf16(iv:);
+
+/// Returns `true` when [s] is [#bottom].
+///
+/// ## Params
+/// - [s]: Scalar domain.
+///
+/// ## Returns
+/// `true` iff bottom.
+sdom_is_bottom(s: ScalarDomain) -> bool = match s { #bottom -> true, _ -> false };
+
+/// Returns `true` iff two [ScalarDomain] values are structurally identical.
+///
+/// ## Params
+/// - [a]: Left scalar domain.
+/// - [b]: Right scalar domain.
+///
+/// ## Returns
+/// `true` iff equal.
+sdom_eq(a: ScalarDomain, b: ScalarDomain) -> bool = match a {
+  #bottom -> match b { #bottom -> true, _ -> false },
+  #top -> match b { #top -> true, _ -> false },
+  #intDom(da) -> match b { #intDom(db) -> idom_eq(da, db), _ -> false },
+  #float64(ia) -> match b { #float64(ib) -> fiv_eq(ia, ib), _ -> false },
+  #float32(ia) -> match b { #float32(ib) -> fiv_eq(ia, ib), _ -> false },
+  #float16(ia) -> match b { #float16(ib) -> fiv_eq(ia, ib), _ -> false },
+  #bf16(ia) -> match b { #bf16(ib) -> fiv_eq(ia, ib), _ -> false },
+};
+
+// Bottom sits below all carriers; distinct non-bottom carriers are incomparable below #top.
+
+/// Returns `true` when $a \subseteq b$.
+///
+/// ## Params
+/// - [a]: Candidate sub-domain.
+/// - [b]: Candidate super-domain.
+///
+/// ## Returns
+/// `true` iff $a \subseteq b$.
+sdom_is_subset_of(a: ScalarDomain, b: ScalarDomain) -> bool = match a {
+  #bottom -> true,
+  _ -> match b {
+    #top -> true,
+    #bottom -> false,
+    #intDom(db) -> match a { #intDom(da) -> idom_is_subset_of(da, db), _ -> false },
+    #float64(ib) -> match a { #float64(ia) -> fiv_is_subset_of(ia, ib), _ -> false },
+    #float32(ib) -> match a { #float32(ia) -> fiv_is_subset_of(ia, ib), _ -> false },
+    #float16(ib) -> match a { #float16(ia) -> fiv_is_subset_of(ia, ib), _ -> false },
+    #bf16(ib) -> match a { #bf16(ia) -> fiv_is_subset_of(ia, ib), _ -> false },
+  },
+};
+
+// Joining mismatched numeric carriers widens conservatively to #top.
+
+/// Least upper bound $a \sqcup b$.
+///
+/// ## Params
+/// - [a]: Left scalar domain.
+/// - [b]: Right scalar domain.
+///
+/// ## Returns
+/// Joined [ScalarDomain].
+sdom_join(a: ScalarDomain, b: ScalarDomain) -> ScalarDomain = match a {
+  #bottom -> b,
+  #top -> #top,
+  #intDom(da) -> match b { #bottom -> a, #intDom(db) -> #intDom(d: idom_join(da, db)), _ -> #top },
+  #float64(ia) -> match b { #bottom -> a, #float64(ib) -> sdom_float64(fiv_join(ia, ib)), _ -> #top },
+  #float32(ia) -> match b { #bottom -> a, #float32(ib) -> sdom_float32(fiv_join(ia, ib)), _ -> #top },
+  #float16(ia) -> match b { #bottom -> a, #float16(ib) -> sdom_float16(fiv_join(ia, ib)), _ -> #top },
+  #bf16(ia) -> match b { #bottom -> a, #bf16(ib) -> sdom_bf16(fiv_join(ia, ib)), _ -> #top },
+};
+
+// Meeting mismatched numeric carriers yields #bottom without losing soundness.
+
+/// Greatest lower bound $a \sqcap b$ with explicit congruence bit-width limit [max_bits].
+///
+/// ## Params
+/// - [a]: Left scalar domain.
+/// - [b]: Right scalar domain.
+/// - [max_bits]: Maximum permitted congruence LCM bit width.
+///
+/// ## Returns
+/// Met [ScalarDomain] or `#refusal(err: DomainRefusal)`.
+sdom_meet(a: ScalarDomain, b: ScalarDomain, max_bits: int) -> ScalarDomain
+  | #refusal(err: DomainRefusal) = match a {
+  #bottom -> #bottom,
+  #top -> b,
+  #intDom(da) -> match b {
+    #top -> a,
+    #intDom(db) -> match idom_meet(da, db, max_bits) {
+      #none -> #bottom,
+      #refusal(err) -> #refusal(err:),
+      #some(d) -> #intDom(d:),
+    },
+    _ -> #bottom,
+  },
+  #float64(ia) -> match b { #top -> a, #float64(ib) -> sdom_float64(fiv_meet(ia, ib)), _ -> #bottom },
+  #float32(ia) -> match b { #top -> a, #float32(ib) -> sdom_float32(fiv_meet(ia, ib)), _ -> #bottom },
+  #float16(ia) -> match b { #top -> a, #float16(ib) -> sdom_float16(fiv_meet(ia, ib)), _ -> #bottom },
+  #bf16(ia) -> match b { #top -> a, #bf16(ib) -> sdom_bf16(fiv_meet(ia, ib)), _ -> #bottom },
+};
+
+/// Widening $a \nabla \text{next}$.
+///
+/// ## Params
+/// - [a]: Previous scalar domain.
+/// - [next]: Next iterate scalar domain.
+///
+/// ## Returns
+/// Widened [ScalarDomain].
+sdom_widen(a: ScalarDomain, next: ScalarDomain) -> ScalarDomain = match a {
+  #bottom -> next,
+  #top -> #top,
+  #intDom(da) -> match next { #bottom -> a, #intDom(db) -> #intDom(d: idom_widen(da, db)), _ -> #top },
+  #float64(ia) -> match next { #bottom -> a, #float64(ib) -> sdom_float64(fiv_widen(ia, ib)), _ -> #top },
+  #float32(ia) -> match next { #bottom -> a, #float32(ib) -> sdom_float32(fiv_widen(ia, ib)), _ -> #top },
+  #float16(ia) -> match next { #bottom -> a, #float16(ib) -> sdom_float16(fiv_widen(ia, ib)), _ -> #top },
+  #bf16(ia) -> match next { #bottom -> a, #bf16(ib) -> sdom_bf16(fiv_widen(ia, ib)), _ -> #top },
+};
+
+/// Narrowing $a \Delta \text{next}$.
+///
+/// ## Params
+/// - [a]: Widened post-fixpoint scalar domain.
+/// - [next]: Re-evaluated iterate scalar domain.
+///
+/// ## Returns
+/// Narrowed [ScalarDomain].
+sdom_narrow(a: ScalarDomain, next: ScalarDomain) -> ScalarDomain = match a {
+  #bottom -> #bottom,
+  #top -> next,
+  #intDom(da) -> match next {
+    #bottom -> #bottom,
+    #intDom(db) -> match idom_narrow(da, db) { #none -> #bottom, d -> #intDom(d:) },
+    _ -> a,
+  },
+  #float64(ia) -> match next { #bottom -> #bottom, #float64(ib) -> sdom_float64(fiv_narrow(ia, ib)), _ -> a },
+  #float32(ia) -> match next { #bottom -> #bottom, #float32(ib) -> sdom_float32(fiv_narrow(ia, ib)), _ -> a },
+  #float16(ia) -> match next { #bottom -> #bottom, #float16(ib) -> sdom_float16(fiv_narrow(ia, ib)), _ -> a },
+  #bf16(ia) -> match next { #bottom -> #bottom, #bf16(ib) -> sdom_bf16(fiv_narrow(ia, ib)), _ -> a },
+};

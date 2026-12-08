@@ -1,0 +1,312 @@
+//! Canonical IEEE 754 float carrier abstraction and shared [FloatInterval] representation across `f64`,
+//! `f32`, `f16`, and `bf16`.
+//!
+//! Mirrors `crates/zed-domains/src/float_interval/carrier.rs` line-by-line, supporting exact IEEE 754
+//! `totalOrder` ($-\infty < -0.0 < +0.0 < +\infty < \text{NaN}$) and sound directed outward rounding
+//! (`from_f64_down` / `from_f64_up`) across all four floating-point precisions.
+
+import domains.core_float_bits.{
+  FloatKind,
+  bf16_to_f64_bits,
+  bits_is_finite,
+  bits_is_infinite,
+  bits_is_nan,
+  bits_next_down,
+  bits_next_up,
+  bits_total_cmp,
+  canon_bits,
+  f16_to_f64_bits,
+  f32_to_f64_bits,
+  f64_to_bf16_rn,
+  f64_to_f16_rn,
+  f64_to_f32_rn,
+  kind_canon_nan_bits,
+  kind_pos_inf_bits,
+  kind_sign_bit,
+};
+
+import domains.core_num.{Ordering};
+
+/// Canonical IEEE 754 float value parameterized by precision `FloatKind`.
+///
+/// Invariant: [bits] is canonicalized via `canon_bits(kind, bits)` so every NaN payload collapses to the
+/// unique quiet NaN bit pattern of [kind].
+///
+/// ## Fields
+/// - [kind]: IEEE 754 precision tag (`#f64`, `#f32`, `#f16`, `#bf16`).
+/// - [bits]: Canonical unsigned IEEE 754 bit pattern.
+struct CanonFloat { kind: FloatKind, bits: int }
+
+/// Exact IEEE 754 `totalOrder` floating-point interval plus explicit `NaN` flag.
+///
+/// Invariant: whenever [has_bounds] is `true`, neither [lo_bits] nor [hi_bits] is NaN and
+/// $\text{lo\_bits} \le \text{hi\_bits}$ in IEEE 754 `totalOrder` ($-\infty < -0.0 < +0.0 < +\infty$).
+///
+/// ## Fields
+/// - [kind]: IEEE 754 precision carrier tag.
+/// - [has_bounds]: `true` when non-NaN bounds `[lo_bits, hi_bits]` are present.
+/// - [lo_bits]: Lower non-NaN `totalOrder` endpoint bits (`0` when `has_bounds == false`).
+/// - [hi_bits]: Upper non-NaN `totalOrder` endpoint bits (`0` when `has_bounds == false`).
+/// - [may_nan]: `true` when canonical `NaN` may belong to this interval.
+struct FloatInterval { kind: FloatKind, has_bounds: bool, lo_bits: int, hi_bits: int, may_nan: bool }
+
+/// Constructs a canonical [CanonFloat] from raw IEEE 754 bits of precision [kind].
+///
+/// ## Params
+/// - [kind]: IEEE 754 precision tag.
+/// - [bits]: Raw unsigned IEEE 754 bit pattern.
+///
+/// ## Returns
+/// Canonicalized [CanonFloat].
+cf_from_bits(kind: FloatKind, bits: int) -> CanonFloat = CanonFloat(kind:, bits: canon_bits(kind, bits));
+
+/// Negative infinity ($-\infty$) for precision [kind].
+///
+/// ## Params
+/// - [kind]: IEEE 754 precision tag.
+///
+/// ## Returns
+/// Canonical `-Inf`.
+cf_neg_inf(kind: FloatKind) -> CanonFloat = CanonFloat(
+  kind:,
+  bits: bitOr(kind_sign_bit(kind), kind_pos_inf_bits(kind)),
+);
+
+/// Positive infinity ($+\infty$) for precision [kind].
+///
+/// ## Params
+/// - [kind]: IEEE 754 precision tag.
+///
+/// ## Returns
+/// Canonical `+Inf`.
+cf_pos_inf(kind: FloatKind) -> CanonFloat = CanonFloat(kind:, bits: kind_pos_inf_bits(kind));
+
+/// Negative zero ($-0.0$) for precision [kind].
+///
+/// ## Params
+/// - [kind]: IEEE 754 precision tag.
+///
+/// ## Returns
+/// Canonical `-0.0`.
+cf_neg_zero(kind: FloatKind) -> CanonFloat = CanonFloat(kind:, bits: kind_sign_bit(kind));
+
+/// Positive zero ($+0.0$) for precision [kind].
+///
+/// ## Params
+/// - [kind]: IEEE 754 precision tag.
+///
+/// ## Returns
+/// Canonical `+0.0`.
+cf_pos_zero(kind: FloatKind) -> CanonFloat = CanonFloat(kind:, bits: 0);
+
+/// Canonical quiet NaN for precision [kind].
+///
+/// ## Params
+/// - [kind]: IEEE 754 precision tag.
+///
+/// ## Returns
+/// Canonical quiet NaN.
+cf_canon_nan(kind: FloatKind) -> CanonFloat = CanonFloat(kind:, bits: kind_canon_nan_bits(kind));
+
+/// Returns `true` when [x] is NaN.
+///
+/// ## Params
+/// - [x]: Canonical float value.
+///
+/// ## Returns
+/// `true` iff [x] is canonical NaN.
+cf_is_nan(x: CanonFloat) -> bool = bits_is_nan(x.kind, x.bits);
+
+/// Returns `true` when [x] is $+\infty$ or $-\infty$.
+///
+/// ## Params
+/// - [x]: Canonical float value.
+///
+/// ## Returns
+/// `true` iff [x] is infinite.
+cf_is_infinite(x: CanonFloat) -> bool = bits_is_infinite(x.kind, x.bits);
+
+/// Exact widening conversion from [x] to canonical `f64` bit pattern.
+///
+/// ## Params
+/// - [x]: Canonical float in any precision (`f64`, `f32`, `f16`, `bf16`).
+///
+/// ## Returns
+/// Exact 64-bit IEEE 754 binary64 bit pattern.
+cf_to_f64_bits(x: CanonFloat) -> int = match x.kind {
+  #f64 -> x.bits,
+  #f32 -> f32_to_f64_bits(x.bits),
+  #f16 -> f16_to_f64_bits(x.bits),
+  #bf16 -> bf16_to_f64_bits(x.bits),
+};
+
+/// Rounds a canonical `f64` bit pattern to [kind] via single-step round-to-nearest-even.
+///
+/// ## Params
+/// - [kind]: Target precision tag.
+/// - [val_f64]: Canonical `f64` bit pattern.
+///
+/// ## Returns
+/// Nearest-even rounded bits in [kind].
+local f64_to_kind_rn(kind: FloatKind, val_f64: int) -> int = match kind {
+  #f64 -> canon_bits(#f64, val_f64),
+  #f32 -> f64_to_f32_rn(val_f64),
+  #f16 -> f64_to_f16_rn(val_f64),
+  #bf16 -> f64_to_bf16_rn(val_f64),
+};
+
+/// Converts `f64` bit pattern [val_f64] to [kind], rounding outward toward $-\infty$.
+///
+/// Mirrors `CanonFloat::from_f64_down` across `f64`, `f32`, `f16`, and `bf16`: when [val_f64] is finite and
+/// the nearest-rounded result widens strictly above [val_f64] (including finite overflow to $+\infty$), steps
+/// one ULP down via `next_down`.
+///
+/// ## Params
+/// - [kind]: Target precision tag.
+/// - [val_f64]: Canonical `f64` bit pattern.
+///
+/// ## Returns
+/// Directed-down rounded [CanonFloat].
+cf_from_f64_down(kind: FloatKind, val_f64: int) -> CanonFloat = if bits_is_nan(#f64, val_f64) {
+  cf_canon_nan(kind)
+} else {
+  r = CanonFloat(kind:, bits: f64_to_kind_rn(kind, val_f64));
+  if bits_is_finite(#f64, val_f64) {
+    widened = cf_to_f64_bits(r);
+    // Step down by 1 ULP whenever nearest-even rounded strictly above val_f64.
+    if match bits_total_cmp(#f64, widened, val_f64) { #gt -> true, _ -> false } then CanonFloat(
+      kind:,
+      bits: bits_next_down(kind, r.bits),
+    ) else r
+  } else { r }
+};
+
+/// Converts `f64` bit pattern [val_f64] to [kind], rounding outward toward $+\infty$.
+///
+/// Mirrors `CanonFloat::from_f64_up` across `f64`, `f32`, `f16`, and `bf16`: when [val_f64] is finite and the
+/// nearest-rounded result widens strictly below [val_f64] (including finite overflow to $-\infty$), steps one
+/// ULP up via `next_up`.
+///
+/// ## Params
+/// - [kind]: Target precision tag.
+/// - [val_f64]: Canonical `f64` bit pattern.
+///
+/// ## Returns
+/// Directed-up rounded [CanonFloat].
+cf_from_f64_up(kind: FloatKind, val_f64: int) -> CanonFloat = if bits_is_nan(#f64, val_f64) {
+  cf_canon_nan(kind)
+} else {
+  r = CanonFloat(kind:, bits: f64_to_kind_rn(kind, val_f64));
+  if bits_is_finite(#f64, val_f64) {
+    widened = cf_to_f64_bits(r);
+    // Step up by 1 ULP whenever nearest-even rounded strictly below val_f64.
+    if match bits_total_cmp(#f64, widened, val_f64) { #lt -> true, _ -> false } then CanonFloat(
+      kind:,
+      bits: bits_next_up(kind, r.bits),
+    ) else r
+  } else { r }
+};
+
+/// Exact negation preserving signed zeros, infinities, and canonical NaN.
+///
+/// ## Params
+/// - [x]: Canonical float value.
+///
+/// ## Returns
+/// Negated [CanonFloat].
+cf_neg(x: CanonFloat) -> CanonFloat = if cf_is_nan(x) then x else CanonFloat(
+  kind: x.kind,
+  bits: bitXor(x.bits, kind_sign_bit(x.kind)),
+);
+
+/// Exact absolute value ($|-0.0| = +0.0$, preserving canonical NaN).
+///
+/// ## Params
+/// - [x]: Canonical float value.
+///
+/// ## Returns
+/// Non-negative [CanonFloat].
+cf_abs(x: CanonFloat) -> CanonFloat = if cf_is_nan(x) then x else CanonFloat(
+  kind: x.kind,
+  bits: bitAnd(x.bits, kind_sign_bit(x.kind) - 1),
+);
+
+/// Compares two same-kind [CanonFloat] values under IEEE 754 `totalOrder`.
+///
+/// ## Params
+/// - [a]: Left canonical float.
+/// - [b]: Right canonical float.
+///
+/// ## Returns
+/// [#lt], [#eq], or [#gt] under `totalOrder`.
+cf_cmp(a: CanonFloat, b: CanonFloat) -> Ordering = bits_total_cmp(a.kind, a.bits, b.bits);
+
+/// Returns `true` iff two same-kind canonical floats have identical bit patterns.
+///
+/// ## Params
+/// - [a]: Left canonical float.
+/// - [b]: Right canonical float.
+///
+/// ## Returns
+/// `true` iff `a.bits == b.bits`.
+cf_eq(a: CanonFloat, b: CanonFloat) -> bool = a.bits == b.bits;
+
+/// Returns `true` iff $a < b$ in IEEE 754 `totalOrder`.
+///
+/// ## Params
+/// - [a]: Left canonical float.
+/// - [b]: Right canonical float.
+///
+/// ## Returns
+/// `true` iff `cf_cmp(a, b) == #lt`.
+cf_lt(a: CanonFloat, b: CanonFloat) -> bool = match cf_cmp(a, b) { #lt -> true, _ -> false };
+
+/// Returns `true` iff $a \le b$ in IEEE 754 `totalOrder`.
+///
+/// ## Params
+/// - [a]: Left canonical float.
+/// - [b]: Right canonical float.
+///
+/// ## Returns
+/// `true` iff `cf_cmp(a, b) != #gt`.
+cf_le(a: CanonFloat, b: CanonFloat) -> bool = match cf_cmp(a, b) { #gt -> false, _ -> true };
+
+/// Returns `true` iff $a > b$ in IEEE 754 `totalOrder`.
+///
+/// ## Params
+/// - [a]: Left canonical float.
+/// - [b]: Right canonical float.
+///
+/// ## Returns
+/// `true` iff `cf_cmp(a, b) == #gt`.
+cf_gt(a: CanonFloat, b: CanonFloat) -> bool = match cf_cmp(a, b) { #gt -> true, _ -> false };
+
+/// Returns `true` iff $a \ge b$ in IEEE 754 `totalOrder`.
+///
+/// ## Params
+/// - [a]: Left canonical float.
+/// - [b]: Right canonical float.
+///
+/// ## Returns
+/// `true` iff `cf_cmp(a, b) != #lt`.
+cf_ge(a: CanonFloat, b: CanonFloat) -> bool = match cf_cmp(a, b) { #lt -> false, _ -> true };
+
+/// Returns the smaller of [a] and [b] in IEEE 754 `totalOrder`.
+///
+/// ## Params
+/// - [a]: Left canonical float.
+/// - [b]: Right canonical float.
+///
+/// ## Returns
+/// Minimum [CanonFloat] in `totalOrder`.
+cf_min(a: CanonFloat, b: CanonFloat) -> CanonFloat = if cf_le(a, b) then a else b;
+
+/// Returns the larger of [a] and [b] in IEEE 754 `totalOrder`.
+///
+/// ## Params
+/// - [a]: Left canonical float.
+/// - [b]: Right canonical float.
+///
+/// ## Returns
+/// Maximum [CanonFloat] in `totalOrder`.
+cf_max(a: CanonFloat, b: CanonFloat) -> CanonFloat = if cf_ge(a, b) then a else b;

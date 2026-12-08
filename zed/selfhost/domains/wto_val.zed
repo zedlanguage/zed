@@ -1,0 +1,197 @@
+//! Carrier union and lattice dispatch helpers for Bourdoncle WTO solving (`domains.wto_val`).
+//!
+//! Provides [WtoConfig], [WtoVal], [WtoSolveReport], and exact `AbstractDomain` dispatch across `Interval`,
+//! `FloatInterval`, `ScalarDomain`, and `IntDomain` so the iterative Bourdoncle WTO engine operates uniformly
+//! with zero duplication.
+
+import domains.core_float_bits.{FloatKind};
+
+import domains.float_interval.{fiv_empty, fiv_eq, fiv_is_subset_of, fiv_join, fiv_narrow, fiv_widen};
+
+import domains.float_interval.carrier.{FloatInterval};
+
+import domains.interval.{Interval, iv_empty, iv_eq, iv_is_subset_of, iv_join, iv_narrow, iv_widen};
+
+import domains.product_scalar.{ScalarDomain, sdom_eq, sdom_is_subset_of, sdom_join, sdom_narrow, sdom_widen};
+
+/// Canonical zero-budget configuration marker for Bourdoncle WTO solving.
+///
+/// ## Fields
+/// - [marker]: Zero-cost canonical configuration tag (`0`).
+struct WtoConfig { marker: int }
+
+/// Returns the default zero-budget [WtoConfig].
+///
+/// ## Returns
+/// Default [WtoConfig].
+wto_config_default() -> WtoConfig = WtoConfig(marker: 0);
+
+/// Unified carrier element allowing one exact Bourdoncle WTO engine to serve `Interval`, `FloatInterval`, and
+/// `ScalarDomain` with zero logic duplication.
+///
+/// ## Variants
+/// - [#wIv]: Unbounded exact integer interval.
+/// - [#wFiv]: IEEE 754 `totalOrder` float interval.
+/// - [#wSdom]: Unified scalar reduced-product domain.
+type WtoVal = #wIv(iv: Interval) | #wFiv(fiv: FloatInterval) | #wSdom(sd: ScalarDomain);
+
+/// Result returned by `solve_wto` and `solve_wto_all`.
+///
+/// ## Fields
+/// - [states]: Converged abstract state at every vertex $0 \dots V - 1$.
+/// - [evaluations]: Total node transfer evaluations performed.
+/// - [widenings]: Number of widening applications performed at component heads.
+/// - [narrowings]: Number of narrowing updates performed after ascending convergence.
+struct WtoSolveReport { states: [WtoVal], evaluations: int, widenings: int, narrowings: int }
+
+// Tagged lattice dispatch preserves monomorphic value semantics across Interval/Float/Scalar.
+
+/// Exact structural equality on [WtoVal].
+///
+/// ## Params
+/// - [a]: Left lattice element.
+/// - [b]: Right lattice element.
+///
+/// ## Returns
+/// `true` iff [a] and [b] represent the exact same abstract value.
+wval_eq(a: WtoVal, b: WtoVal) -> bool = match a {
+  #wIv(ia) -> match b { #wIv(ib) -> iv_eq(ia, ib), _ -> false },
+  #wFiv(fa) -> match b { #wFiv(fb) -> fiv_eq(fa, fb), _ -> false },
+  #wSdom(sa) -> match b { #wSdom(sb) -> sdom_eq(sa, sb), _ -> false },
+};
+
+/// Partial order check $a \sqsubseteq b$ on [WtoVal].
+///
+/// ## Params
+/// - [a]: Candidate smaller lattice value.
+/// - [b]: Candidate larger lattice value.
+///
+/// ## Returns
+/// `true` iff $a \sqsubseteq b$.
+wval_is_leq(a: WtoVal, b: WtoVal) -> bool = match a {
+  #wIv(ia) -> match b { #wIv(ib) -> iv_is_subset_of(ia, ib), _ -> false },
+  #wFiv(fa) -> match b { #wFiv(fb) -> fiv_is_subset_of(fa, fb), _ -> false },
+  #wSdom(sa) -> match b { #wSdom(sb) -> sdom_is_subset_of(sa, sb), _ -> false },
+};
+
+/// Least upper bound $a \sqcup b$ on [WtoVal].
+///
+/// ## Params
+/// - [a]: Left lattice value.
+/// - [b]: Right lattice value.
+///
+/// ## Returns
+/// Joined [WtoVal].
+wval_join(a: WtoVal, b: WtoVal) -> WtoVal = match a {
+  #wIv(ia) -> match b { #wIv(ib) -> #wIv(iv: iv_join(ia, ib)), _ -> a },
+  #wFiv(fa) -> match b { #wFiv(fb) -> #wFiv(fiv: fiv_join(fa, fb)), _ -> a },
+  #wSdom(sa) -> match b { #wSdom(sb) -> #wSdom(sd: sdom_join(sa, sb)), _ -> a },
+};
+
+// Widening accelerates ascending chains at WTO component heads to ensure convergence.
+
+/// Widening operator $a \nabla \text{next}$ on [WtoVal].
+///
+/// ## Params
+/// - [a]: Previous lattice value.
+/// - [next]: Next iterate lattice value.
+///
+/// ## Returns
+/// Widened [WtoVal].
+wval_widen(a: WtoVal, next: WtoVal) -> WtoVal = match a {
+  #wIv(ia) -> match next { #wIv(ib) -> #wIv(iv: iv_widen(ia, ib)), _ -> a },
+  #wFiv(fa) -> match next { #wFiv(fb) -> #wFiv(fiv: fiv_widen(fa, fb)), _ -> a },
+  #wSdom(sa) -> match next { #wSdom(sb) -> #wSdom(sd: sdom_widen(sa, sb)), _ -> a },
+};
+
+// Narrowing refines post-fixpoint widened bounds during the descending phase.
+
+/// Narrowing operator $a \Delta \text{next}$ on [WtoVal].
+///
+/// ## Params
+/// - [a]: Widened lattice value.
+/// - [next]: Re-evaluated iterate lattice value.
+///
+/// ## Returns
+/// Narrowed [WtoVal].
+wval_narrow(a: WtoVal, next: WtoVal) -> WtoVal = match a {
+  #wIv(ia) -> match next { #wIv(ib) -> #wIv(iv: iv_narrow(ia, ib)), _ -> a },
+  #wFiv(fa) -> match next { #wFiv(fb) -> #wFiv(fiv: fiv_narrow(fa, fb)), _ -> a },
+  #wSdom(sa) -> match next { #wSdom(sb) -> #wSdom(sd: sdom_narrow(sa, sb)), _ -> a },
+};
+
+/// Reads `states[idx]` with fallback [bot].
+///
+/// ## Params
+/// - [states]: Per-vertex state table.
+/// - [idx]: Vertex index.
+/// - [bot]: Fallback bottom element.
+///
+/// ## Returns
+/// State at [idx].
+get_wval(states: [WtoVal], idx: int, bot: WtoVal) -> WtoVal = states[idx] else #outOfBounds -> bot;
+
+/// Updates `states[idx]` linearly with zero `RC=2` fallback aliasing.
+///
+/// ## Params
+/// - [states]: State array consumed linearly.
+/// - [idx]: Target vertex index.
+/// - [val]: New lattice state.
+///
+/// ## Returns
+/// Updated state array.
+set_wval(states: [WtoVal], idx: int, val: WtoVal) -> [WtoVal] = if idx >= 0
+  && idx < states.len then (states.set(idx, val) else #outOfBounds -> []) else states;
+
+/// Allocates a state table of length [n] filled with bottom element [bot].
+///
+/// ## Params
+/// - [n]: Number of vertices.
+/// - [bot]: Bottom element.
+///
+/// ## Returns
+/// Initialized state array.
+repeat_wval(n: int, bot: WtoVal) -> [WtoVal] = loop i {
+  initial .out: [WtoVal] = [];
+  while i < n;
+  out' = out.push(bot);
+}.out;
+
+/// Convenience bottom constructor for solving WTO over `Interval`.
+///
+/// ## Returns
+/// `#wIv(iv: iv_empty())`.
+wto_bot_interval() -> WtoVal = #wIv(iv: iv_empty());
+
+/// Convenience bottom constructor for solving WTO over `FloatInterval` of precision [kind].
+///
+/// ## Params
+/// - [kind]: IEEE 754 precision tag.
+///
+/// ## Returns
+/// `#wFiv(fiv: fiv_empty(kind))`.
+wto_bot_float(kind: FloatKind) -> WtoVal = #wFiv(fiv: fiv_empty(kind));
+
+/// Pops the top integer from [xs], returning `([], -1)` when empty.
+///
+/// ## Params
+/// - [xs]: Integer stack.
+///
+/// ## Returns
+/// Tuple `(rest, popped_value)`.
+pop_int(xs: [int]) -> ([int], int) = match xs.pop() { #empty -> ([], -1), (rest, v) -> (rest, v) };
+
+/// Pops the top boolean from [xs], returning `([], false)` when empty.
+///
+/// ## Params
+/// - [xs]: Boolean stack.
+///
+/// ## Returns
+/// Tuple `(rest, popped_value)`.
+pop_bool(xs: [bool]) -> ([bool], bool) = match xs.pop() { #empty -> ([], false), (rest, v) -> (rest, v) };
+
+/// Convenience bottom constructor for solving WTO over `ScalarDomain`.
+///
+/// ## Returns
+/// `#wSdom(sd: #bottom)`.
+wto_bot_scalar() -> WtoVal = #wSdom(sd: #bottom);

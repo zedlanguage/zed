@@ -1,0 +1,428 @@
+//! Exact sparse difference-constraint solver ($x_j - x_i \le c$ and unary bounds) (`domains.diff_graph`).
+//!
+//! Mirrors `crates/zed-domains/src/diff_graph.rs` line-by-line:
+//! - Unary bounds are decoupled from binary variable SCCs so per-variable $[lo, hi]$ ranges never merge
+//!   independent variables into a coupled cycle.
+//! - Acyclic SCCs run in $O(V + E)$ topological shortest paths.
+//! - Simple cycles ($|E_C| = |C|$) run in $O(|C|)$ cycle sum + 2-pass propagation.
+//! - Non-negative SCCs run in $O((|C| + |E_C|) \log |C|)$ Dijkstra.
+//! - Mixed-sign SCCs run in strictly $O(|C| + |E_C|)$ non-positive-subgraph pass + Johnson-reweighted
+//!   Dijkstra, or emit `refusal_coupled_dense_system`.
+
+import domains.bound.{Bound};
+
+import domains.constraint.{DiffConstraint, VarId};
+
+import domains.core_ds.{SccResult, get_int, tarjan_scc};
+
+import domains.diff_csr.{
+  DiffSolution,
+  DiffUnsatWitness,
+  OptInt,
+  SccSchedule,
+  WeightedCsr,
+  build_weighted_csr,
+  get_opt_int,
+  relax_edge,
+  repeat_opt_int,
+};
+
+import domains.diff_scc.{prepare_sccs, propagate_scc_potentials};
+
+import domains.interval.{Interval, iv_closed};
+
+import domains.refusal.{DomainRefusal, refusal_var_out_of_bounds};
+
+/// Sparse difference-constraint system over variables $0 \dots \text{var\_count} - 1$.
+///
+/// ## Fields
+/// - [var_count]: Number of declared variables.
+/// - [constraints]: Accumulated difference and unary bound constraints.
+struct DiffGraph { var_count: int, constraints: [DiffConstraint] }
+
+/// Outcome of validating and adding a constraint to a [DiffGraph].
+///
+/// ## Variants
+/// - [#dgOk]: Updated `graph`.
+/// - [#dgRefused]: Out-of-bounds variable refusal `err`.
+type DiffAddOut = #dgOk(graph: DiffGraph) | #dgRefused(err: DomainRefusal);
+
+/// Outcome of solving a [DiffGraph].
+///
+/// ## Variants
+/// - [#dgSol]: Satisfiable model/bounds or verified unsatisfiability witness.
+/// - [#dgErr]: Deterministic structural refusal.
+type DiffSolveOut = #dgSol(sol: DiffSolution) | #dgErr(err: DomainRefusal);
+
+/// Creates an empty [DiffGraph] for [var_count] variables.
+///
+/// ## Params
+/// - [var_count]: Number of variables.
+///
+/// ## Returns
+/// Empty [DiffGraph].
+diff_graph_new(var_count: int) -> DiffGraph = DiffGraph(var_count:, constraints: []);
+
+/// Returns the number of declared variables in [g].
+///
+/// ## Params
+/// - [g]: Difference-constraint system.
+///
+/// ## Returns
+/// Variable count.
+diff_graph_var_count(g: DiffGraph) -> int = g.var_count;
+
+/// Validates that variable index [raw] lies in $0 \dots g.\text{var\_count} - 1$.
+///
+/// ## Params
+/// - [g]: Target [DiffGraph].
+/// - [raw]: Candidate variable index.
+///
+/// ## Returns
+/// `#ok` if valid, or `#err` with `refusal_var_out_of_bounds`.
+local check_var(g: DiffGraph, raw: int) -> #ok | #err(err: DomainRefusal) = if raw < 0
+  || raw >= g.var_count then #err(err: refusal_var_out_of_bounds(raw, g.var_count)) else #ok;
+
+/// Appends [constraint] to [g] after validating all referenced variable indices.
+///
+/// ## Params
+/// - [g]: Existing [DiffGraph].
+/// - [constraint]: Difference or unary constraint to add.
+///
+/// ## Returns
+/// [DiffAddOut] carrying the updated graph or an out-of-bounds refusal.
+diff_graph_add(g: DiffGraph, constraint: DiffConstraint) -> DiffAddOut = match constraint {
+  #diff(to, from, _) -> match check_var(g, to.id) {
+    #err(e) -> #dgRefused(err: e),
+    #ok -> match check_var(g, from.id) {
+      #err(e) -> #dgRefused(err: e),
+      #ok -> #dgOk(graph: DiffGraph(var_count: g.var_count, constraints: g.constraints.push(constraint))),
+    },
+  },
+  #upper(var, _) -> match check_var(g, var.id) {
+    #err(e) -> #dgRefused(err: e),
+    #ok -> #dgOk(graph: DiffGraph(var_count: g.var_count, constraints: g.constraints.push(constraint))),
+  },
+  #lower(var, _) -> match check_var(g, var.id) {
+    #err(e) -> #dgRefused(err: e),
+    #ok -> #dgOk(graph: DiffGraph(var_count: g.var_count, constraints: g.constraints.push(constraint))),
+  },
+};
+
+/// Appends a pre-validated [constraint] to [g] without re-checking bounds.
+///
+/// ## Params
+/// - [g]: Existing [DiffGraph].
+/// - [constraint]: Constraint whose variables are known to lie in `0..g.var_count`.
+///
+/// ## Returns
+/// Updated [DiffGraph].
+diff_graph_push_checked(g: DiffGraph, constraint: DiffConstraint) -> DiffGraph = DiffGraph(
+  var_count: g.var_count,
+  constraints: g.constraints.push(constraint),
+);
+
+/// Raw weighted edge `(u, v, w)` prior to deterministic sorting and deduplication.
+///
+/// ## Fields
+/// - [u]: Source vertex id.
+/// - [v]: Destination vertex id.
+/// - [w]: Edge weight.
+local struct RawEdge { u: int, v: int, w: int }
+
+/// Lexicographic less-or-equal comparator on `(u, v, w)` for stable merge sort.
+///
+/// ## Params
+/// - [a]: Left edge.
+/// - [b]: Right edge.
+///
+/// ## Returns
+/// `true` iff `(a.u, a.v, a.w) <= (b.u, b.v, b.w)`.
+local raw_edge_le(a: RawEdge, b: RawEdge) -> bool = a.u < b.u
+  || a.u == b.u && (a.v < b.v || a.v == b.v && a.w <= b.w);
+
+/// Merges two adjacent sorted runs `[lo..mid)` and `[mid..hi)` of [arr] into [out].
+///
+/// ## Params
+/// - [arr]: Input edge array.
+/// - [lo]: Start of left run.
+/// - [mid]: End of left run / start of right run.
+/// - [hi]: End of right run.
+/// - [out]: Destination accumulator.
+///
+/// ## Returns
+/// [out] extended with the merged sorted elements.
+local merge_raw_run(arr: [RawEdge], lo: int, mid: int, hi: int, out: [RawEdge]) -> [RawEdge] {
+  def = RawEdge(u: 0, v: 0, w: 0);
+  loop {
+    initial l = lo;
+    initial r = mid;
+    initial .acc = out;
+    while l < mid || r < hi;
+    if r >= hi {
+      el = arr[l] else #outOfBounds -> def;
+      acc' = acc.push(el);
+      l' = l + 1;
+    } else if l >= mid {
+      er = arr[r] else #outOfBounds -> def;
+      acc' = acc.push(er);
+      r' = r + 1;
+    } else {
+      el = arr[l] else #outOfBounds -> def;
+      er = arr[r] else #outOfBounds -> def;
+      if raw_edge_le(el, er) {
+        acc' = acc.push(el);
+        l' = l + 1;
+      } else {
+        acc' = acc.push(er);
+        r' = r + 1;
+      };
+    };
+  }.acc
+}
+
+/// Deterministic bottom-up $O(E \log E)$ merge sort of raw edges by `(u, v, w)`.
+///
+/// ## Params
+/// - [raw]: Unsorted raw edges.
+///
+/// ## Returns
+/// Edges sorted lexicographically by `(u, v, w)`.
+local sort_raw_edges(raw: [RawEdge]) -> [RawEdge] {
+  n = raw.len;
+  if n <= 1 { raw } else {
+    loop {
+      initial width = 1;
+      initial .cur = raw;
+      while width < n;
+      cur' = loop {
+        initial lo = 0;
+        initial .next: [RawEdge] = [];
+        while lo < n;
+        mid = min(lo + width, n);
+        hi = min(lo + 2 * width, n);
+        next' = merge_raw_run(cur, lo, mid, hi, next);
+        lo' = lo + 2 * width;
+      }.next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Decoupled unary bounds and deduplicated binary edges extracted from constraints.
+///
+/// ## Fields
+/// - [unary_hi]: Tightest direct upper bound $x_v \le c$ per variable.
+/// - [unary_neg_lo]: Tightest direct negated lower bound $-x_v \le -lo$ per variable.
+/// - [froms]: Deduplicated binary edge source vertices.
+/// - [tos]: Deduplicated binary edge target vertices.
+/// - [weights]: Deduplicated minimum binary edge weights.
+local struct DiffSystem {
+  unary_hi: [OptInt],
+  unary_neg_lo: [OptInt],
+  froms: [int],
+  tos: [int],
+  weights: [int],
+}
+
+/// Outcome of [extract_system].
+///
+/// ## Variants
+/// - [#sysOk]: Extracted `sys`.
+/// - [#sysUnsat]: Immediate negative self-loop `witness`.
+local type ExtractSysOut = #sysOk(sys: DiffSystem) | #sysUnsat(witness: DiffUnsatWitness);
+
+/// Decouples unary bounds, detects negative self-loops, sorts and deduplicates binary edges.
+///
+/// ## Params
+/// - [var_count]: Number of variables.
+/// - [constraints]: Input constraint slice.
+///
+/// ## Returns
+/// [ExtractSysOut] carrying either a [DiffSystem] or a negative self-loop witness.
+local extract_system(var_count: int, constraints: [DiffConstraint]) -> ExtractSysOut {
+  def_c = #upper(var: VarId(id: 0), bound: 0);
+  part = loop i {
+    initial .uhi = repeat_opt_int(var_count, #none);
+    initial .unlo = repeat_opt_int(var_count, #none);
+    initial .raw: [RawEdge] = [];
+    while i < constraints.len;
+    c = constraints[i] else #outOfBounds -> def_c;
+    match c {
+      #diff(to, from, bound) -> {
+        raw' = raw.push(RawEdge(u: from.id, v: to.id, w: bound));
+      },
+      #upper(var, bound) -> {
+        (uhi1, _) = relax_edge(uhi, var.id, bound);
+        uhi' = uhi1;
+      },
+      #lower(var, bound) -> {
+        (unlo1, _) = relax_edge(unlo, var.id, -bound);
+        unlo' = unlo1;
+      },
+    };
+  };
+  sorted = sort_raw_edges(part.raw);
+  def_e = RawEdge(u: 0, v: 0, w: 0);
+  dedup = loop i {
+    initial .fs: [int] = [];
+    initial .ts: [int] = [];
+    initial .ws: [int] = [];
+    initial last_u = -1;
+    initial last_v = -1;
+    initial .bad = false;
+    initial .bad_u = 0;
+    initial .bad_w = 0;
+    while !bad && i < sorted.len;
+    e = sorted[i] else #outOfBounds -> def_e;
+    if e.u == e.v {
+      if e.w < 0 {
+        bad' = true;
+        bad_u' = e.u;
+        bad_w' = e.w;
+      };
+    } else if e.u != last_u || e.v != last_v {
+      fs' = fs.push(e.u);
+      ts' = ts.push(e.v);
+      ws' = ws.push(e.w);
+      last_u' = e.u;
+      last_v' = e.v;
+    };
+  };
+  if dedup.bad {
+    #sysUnsat(witness: #negativeCycle(cycle: [VarId(id: dedup.bad_u)], total_weight: dedup.bad_w))
+  } else {
+    #sysOk(
+      sys: DiffSystem(
+        unary_hi: part.uhi,
+        unary_neg_lo: part.unlo,
+        froms: dedup.fs,
+        tos: dedup.ts,
+        weights: dedup.ws,
+      ),
+    )
+  }
+}
+
+/// Extracts a deterministic canonical integer model satisfying all unary and binary constraints via Pass 3
+/// (reverse potential propagation) and Pass 4 (forward propagation).
+///
+/// ## Params
+/// - [fwd]: Forward `WeightedCsr`.
+/// - [rev]: Reverse `WeightedCsr`.
+/// - [scc]: Tarjan `SccResult`.
+/// - [schedule]: Certified `SccSchedule`.
+/// - [dist_hi]: Tightened upper-bound potentials.
+/// - [dist_neg_lo]: Tightened negated lower-bound potentials.
+///
+/// ## Returns
+/// Canonical satisfying integer assignment of length `var_count`.
+local extract_model(
+  fwd: WeightedCsr,
+  rev: WeightedCsr,
+  scc: SccResult,
+  schedule: SccSchedule,
+  dist_hi: [OptInt],
+  dist_neg_lo: [OptInt],
+) -> [int] {
+  n = dist_hi.len;
+  neg_seed = loop v {
+    initial .nm: [OptInt] = [];
+    while v < n;
+    seed = match get_opt_int(dist_hi, v) {
+      #some(hi) -> #some(val: -hi),
+      #none -> get_opt_int(dist_neg_lo, v),
+    };
+    nm' = nm.push(seed);
+  }.nm;
+  neg_m = propagate_scc_potentials(rev, scc, schedule, false, neg_seed);
+  m_seed = loop v {
+    initial .ms: [OptInt] = [];
+    while v < n;
+    val = match get_opt_int(neg_m, v) { #some(d) -> -d, #none -> 0 };
+    ms' = ms.push(#some(val:));
+  }.ms;
+  m_fin = propagate_scc_potentials(fwd, scc, schedule, true, m_seed);
+  loop v {
+    initial .out: [int] = [];
+    while v < n;
+    val = match get_opt_int(m_fin, v) { #some(d) -> d, #none -> 0 };
+    out' = out.push(val);
+  }.out
+}
+
+/// Checks unary bound consistency across all variables and assembles per-variable `Interval`s.
+///
+/// ## Params
+/// - [var_count]: Number of variables.
+/// - [dist_hi]: Tightened upper-bound potentials.
+/// - [dist_neg_lo]: Tightened negated lower-bound potentials.
+///
+/// ## Returns
+/// Tightened `[Interval]` array on success, or `#boundConflict` witness.
+local check_bounds_and_build(var_count: int, dist_hi: [OptInt], dist_neg_lo: [OptInt]) -> #ok(
+  bounds: [Interval],
+)
+  | #conflict(witness: DiffUnsatWitness) {
+  res = loop v {
+    initial .bs: [Interval] = [];
+    initial .hit = false;
+    initial .cvar = 0;
+    initial .clo = 0;
+    initial .chi = 0;
+    while !hit && v < var_count;
+    lo_b: Bound = match get_opt_int(dist_neg_lo, v) { #none -> #negInf, #some(d) -> #finite(v: -d) };
+    hi_b: Bound = match get_opt_int(dist_hi, v) { #none -> #posInf, #some(d) -> #finite(v: d) };
+    conflict = match lo_b {
+      #finite(lo_i) -> match hi_b { #finite(hi_i) -> lo_i > hi_i, _ -> false },
+      _ -> false,
+    };
+    if conflict {
+      hit' = true;
+      cvar' = v;
+      clo' = match lo_b { #finite(x) -> x, _ -> 0 };
+      chi' = match hi_b { #finite(x) -> x, _ -> 0 };
+    } else {
+      bs' = bs.push(iv_closed(lo_b, hi_b));
+    };
+  };
+  if res.hit { #conflict(witness: #boundConflict(var: VarId(id: res.cvar), lo: res.clo, hi: res.chi)) } else {
+    #ok(bounds: res.bs)
+  }
+}
+
+/// Solves [g] exactly, returning either a verified satisfying model + tightened bounds, a verified
+/// unsatisfiability witness, or a deterministic structural refusal.
+///
+/// ## Params
+/// - [g]: Difference-constraint system.
+///
+/// ## Returns
+/// [DiffSolveOut] with solution or structural refusal.
+diff_graph_solve(g: DiffGraph) -> DiffSolveOut = match extract_system(g.var_count, g.constraints) {
+  #sysUnsat(w) -> #dgSol(sol: #unsat(witness: w)),
+  #sysOk(sys) -> {
+    fwd = build_weighted_csr(g.var_count, sys.froms, sys.tos, sys.weights);
+    scc = tarjan_scc(fwd.graph);
+    match prepare_sccs(fwd, scc, g.var_count) {
+      #schedErr(f) -> match f {
+        #sccWitness(w) -> #dgSol(sol: #unsat(witness: w)),
+        #sccRefused(e) -> #dgErr(err: e),
+      },
+      #schedOk(schedule) -> {
+        rev = build_weighted_csr(g.var_count, sys.tos, sys.froms, sys.weights);
+        // Pass 1 & 2: exact tight upper (hi*) and negated lower (-lo*) bounds.
+        dist_hi = propagate_scc_potentials(fwd, scc, schedule, true, sys.unary_hi);
+        dist_neg_lo = propagate_scc_potentials(rev, scc, schedule, false, sys.unary_neg_lo);
+        match check_bounds_and_build(g.var_count, dist_hi, dist_neg_lo) {
+          #conflict(w) -> #dgSol(sol: #unsat(witness: w)),
+          #ok(bounds) -> {
+            // Pass 3 & 4: canonical integer model satisfying all unary and binary constraints.
+            model = extract_model(fwd, rev, scc, schedule, dist_hi, dist_neg_lo);
+            #dgSol(sol: #sat(bounds:, model:))
+          },
+        }
+      },
+    }
+  },
+};

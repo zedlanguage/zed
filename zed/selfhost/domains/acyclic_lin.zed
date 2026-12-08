@@ -1,0 +1,454 @@
+//! Tractable $O((V + E) \log V)$ acyclic / triangular linear equality and inequality sound narrowing solver
+//! over exact `Rat` and integer `Interval`s (`domains.acyclic_lin`).
+//!
+//! Mirrors `crates/zed-domains/src/acyclic_lin.rs` line-by-line:
+//! - `#unsat` is mathematically exact over $\mathbb{Z}^n$.
+//! - `#narrowed` returns sound over-approximating integer intervals via Kahn degree-1 peeling and three
+//!   ordered bipartite-tree sweeps.
+//! - Coupled multi-variable cyclic ILP cores are deterministically refused via
+//!   `refusal_coupled_dense_system`.
+
+import domains.acyclic_lin_sub.{substitute_singletons_fixpoint};
+
+import domains.acyclic_lin_tree.{propagate_forest_ordered};
+
+import domains.acyclic_lin_unary.{
+  ActiveRow,
+  check_diseq_if_all_singletons,
+  default_top_bounds,
+  empty_active_row,
+  empty_linear_constraint,
+  empty_linear_term,
+  eval_const_cmp,
+  get_iv,
+  tighten_unary,
+};
+
+import domains.constraint.{LinearConstraint, linear_constraint_new};
+
+import domains.core_ds.{get_bool, get_int, repeat_bool, repeat_int, set_bool, set_int};
+
+import domains.core_rat.{rat_is_zero, rat_zero};
+
+import domains.core_uf_heap.{heap_empty, heap_pop, heap_push, uf_find, uf_new, uf_union};
+
+import domains.interval.{Interval, iv_is_empty};
+
+import domains.refusal.{
+  DomainRefusal,
+  refusal_coupled_dense_system,
+  refusal_invalid_constraint,
+  refusal_var_out_of_bounds,
+};
+
+/// Outcome of running [acyclic_lin_solve].
+///
+/// ## Variants
+/// - [#linUnsat]: Constraints are mathematically unsatisfiable over $\mathbb{Z}^n$.
+/// - [#linNarrowed]: Sound tightened per-variable integer intervals `0..var_count`.
+type LinearSolution = #linUnsat | #linNarrowed(bounds: [Interval]);
+
+/// Acyclic / triangular linear equality and inequality solver.
+///
+/// ## Fields
+/// - [bounds]: Initial per-variable integer bounds.
+/// - [constraints]: Canonicalized linear constraints added to the solver.
+struct AcyclicLinearSolver { bounds: [Interval], constraints: [LinearConstraint] }
+
+/// Outcome of validating and adding a constraint to an [AcyclicLinearSolver].
+///
+/// ## Variants
+/// - [#linAddOk]: Updated `solver`.
+/// - [#linAddErr]: Out-of-bounds variable or zero-coefficient refusal.
+type LinearAddOut = #linAddOk(solver: AcyclicLinearSolver) | #linAddErr(err: DomainRefusal);
+
+/// Outcome of [acyclic_lin_solve].
+///
+/// ## Variants
+/// - [#linSol]: Solved `sol` (`#linUnsat` or `#linNarrowed`).
+/// - [#linRefused]: Deterministic structural refusal `err`.
+type LinearSolveOut = #linSol(sol: LinearSolution) | #linRefused(err: DomainRefusal);
+
+/// Creates a solver with [var_count] unbounded variables $(-\infty, +\infty)$.
+///
+/// ## Params
+/// - [var_count]: Number of variables.
+///
+/// ## Returns
+/// Empty [AcyclicLinearSolver].
+acyclic_lin_new(var_count: int) -> AcyclicLinearSolver = AcyclicLinearSolver(
+  bounds: default_top_bounds(var_count),
+  constraints: [],
+);
+
+/// Creates a solver initialized with caller-supplied per-variable integer [bounds].
+///
+/// ## Params
+/// - [bounds]: Initial intervals for variables `0..bounds.len`.
+///
+/// ## Returns
+/// Initialized [AcyclicLinearSolver].
+acyclic_lin_with_bounds(bounds: [Interval]) -> AcyclicLinearSolver = AcyclicLinearSolver(
+  bounds:,
+  constraints: [],
+);
+
+/// Appends [constraint] after validating every referenced `VarId` and rejecting zero-coefficient terms.
+///
+/// ## Params
+/// - `solver`: Active [AcyclicLinearSolver].
+/// - [constraint]: Linear constraint to validate and canonicalize.
+///
+/// ## Returns
+/// [LinearAddOut] carrying the updated solver or a deterministic refusal.
+acyclic_lin_add(solver: AcyclicLinearSolver, constraint: LinearConstraint) -> LinearAddOut {
+  // Validate every term variable index against the solver bound vector.
+  n = solver.bounds.len;
+  def_t = empty_linear_term();
+  chk = loop i {
+    initial .has_err = false;
+    initial .err_val = refusal_invalid_constraint("");
+    while !has_err && i < constraint.terms.len;
+    t = constraint.terms[i] else #outOfBounds -> def_t;
+    if t.var.id < 0 || t.var.id >= n {
+      has_err' = true;
+      err_val' = refusal_var_out_of_bounds(t.var.id, n);
+    } else if rat_is_zero(t.coeff) {
+      has_err' = true;
+      err_val' = refusal_invalid_constraint("linear constraint term has zero coefficient");
+    };
+  };
+  if chk.has_err { #linAddErr(err: chk.err_val) } else {
+    canonical = linear_constraint_new(constraint.terms, constraint.op, constraint.rhs);
+    #linAddOk(
+      solver: AcyclicLinearSolver(bounds: solver.bounds, constraints: solver.constraints.push(canonical)),
+    )
+  }
+}
+
+/// Verifies that the variable-constraint bipartite graph of `rows` is a forest using `UnionFind`, refusing
+/// coupled cycles via `refusal_coupled_dense_system`.
+///
+/// ## Params
+/// - [var_count]: Number of variables $V$.
+/// - `rows`: Surviving active multi-variable rows.
+///
+/// ## Returns
+/// `#ok` when acyclic, or `#err` with a structural refusal.
+local verify_bipartite_forest(var_count: int, rows: [ActiveRow]) -> #ok | #err(err: DomainRefusal) {
+  // Union-Find over variable + constraint vertices detects any bipartite cycle in O(E alpha(V)).
+  total_nodes = var_count + rows.len;
+  if total_nodes > 4294967295 {
+    #err(err: refusal_coupled_dense_system("constraint graph exceeded u32 capacity"))
+  } else {
+    def_r = empty_active_row();
+    def_t = empty_linear_term();
+    res = loop ci {
+      initial uf = uf_new(total_nodes);
+      initial .cyclic = false;
+      while !cyclic && ci < rows.len;
+      row = rows[ci] else #outOfBounds -> def_r;
+      c_node = var_count + ci;
+      inner = loop ti {
+        initial .u1 = uf;
+        initial .cyc = false;
+        while !cyc && ti < row.terms.len;
+        t = row.terms[ti] else #outOfBounds -> def_t;
+        fa = uf_find(u1, t.var.id);
+        fb = uf_find(fa.uf, c_node);
+        if fa.root == fb.root {
+          u1' = fb.uf;
+          cyc' = true;
+        } else {
+          u1' = uf_union(fb.uf, t.var.id, c_node).uf;
+        };
+      };
+      uf' = inner.u1;
+      cyclic' = inner.cyc;
+    };
+    if res.cyclic {
+      #err(
+        err: refusal_coupled_dense_system(
+          "multi-variable linear constraints form a coupled cycle outside the acyclic fragment",
+        ),
+      )
+    } else { #ok }
+  }
+}
+
+/// Flat CSR variable-to-row adjacency table for leaf peeling.
+///
+/// ## Fields
+/// - [offsets]: Per-variable CSR start offsets of length `var_count + 1`.
+/// - [row_ids]: Incident row ids in ascending order per variable.
+/// - [var_deg]: Initial degree of each variable across `rows`.
+local struct PeelCsr { offsets: [int], row_ids: [int], var_deg: [int] }
+
+/// Builds a flat $O(V + E)$ CSR map from variables to incident rows in `rows`.
+///
+/// ## Params
+/// - [var_count]: Number of variables.
+/// - `rows`: Active rows.
+///
+/// ## Returns
+/// [PeelCsr] containing CSR slices and variable degrees.
+local build_peel_csr(var_count: int, rows: [ActiveRow]) -> PeelCsr {
+  def_r = empty_active_row();
+  def_t = empty_linear_term();
+  p1 = loop ci {
+    initial .deg = repeat_int(var_count, 0);
+    initial .cnt = repeat_int(var_count + 1, 0);
+    initial .tot = 0;
+    while ci < rows.len;
+    row = rows[ci] else #outOfBounds -> def_r;
+    inner = loop ti {
+      initial .d1 = deg;
+      initial .c1 = cnt;
+      while ti < row.terms.len;
+      t = row.terms[ti] else #outOfBounds -> def_t;
+      v = t.var.id;
+      d1' = set_int(d1, v, get_int(d1, v, 0) + 1);
+      c1' = set_int(c1, v + 1, get_int(c1, v + 1, 0) + 1);
+    };
+    deg' = inner.d1;
+    cnt' = inner.c1;
+    tot' = tot + row.terms.len;
+  };
+  offsets = loop {
+    initial i = 1;
+    initial .off = p1.cnt;
+    while i <= var_count;
+    off' = set_int(off, i, get_int(off, i, 0) + get_int(off, i - 1, 0));
+    i' = i + 1;
+  }.off;
+  rids = loop ci {
+    initial cursor = offsets.slice(0, var_count);
+    initial .out = repeat_int(p1.tot, 0);
+    while ci < rows.len;
+    row = rows[ci] else #outOfBounds -> def_r;
+    inner = loop ti {
+      initial .cur = cursor;
+      initial .o1 = out;
+      while ti < row.terms.len;
+      t = row.terms[ti] else #outOfBounds -> def_t;
+      v = t.var.id;
+      slot = get_int(cur, v, 0);
+      cur' = set_int(cur, v, slot + 1);
+      o1' = set_int(o1, slot, ci);
+    };
+    cursor' = inner.cur;
+    out' = inner.o1;
+  }.out;
+  PeelCsr(offsets:, row_ids: rids, var_deg: p1.deg)
+}
+
+/// Peels an acyclic forest by eliminating leaf variables ($\text{deg}(v) = 1$) in deterministic ascending
+/// variable order in $O((V + E) \log V)$.
+///
+/// ## Params
+/// - [var_count]: Number of variables.
+/// - `rows`: Surviving acyclic active rows.
+///
+/// ## Returns
+/// Deterministic row elimination order.
+local peel_acyclic_rows(var_count: int, rows: [ActiveRow]) -> [int] {
+  // Kahn leaf-peeling produces a bottom-up tree elimination order over rows.
+  csr = build_peel_csr(var_count, rows);
+  seed_h = loop v {
+    initial .h = heap_empty();
+    while v < var_count;
+    if get_int(csr.var_deg, v, 0) == 1 {
+      h' = heap_push(h, v, 0);
+    };
+  }.h;
+  def_r = empty_active_row();
+  def_t = empty_linear_term();
+  loop {
+    initial h = seed_h;
+    initial var_deg = csr.var_deg;
+    initial done = repeat_bool(rows.len, false);
+    initial .order: [int] = [];
+    initial stop = false;
+    while !stop;
+    match heap_pop(h) {
+      #heapEmpty -> {
+        stop' = true;
+      },
+      #heapItem(v, _, h1) -> if get_int(var_deg, v, 0) != 1 {
+        h' = h1;
+      } else {
+        st = get_int(csr.offsets, v, 0);
+        en = get_int(csr.offsets, v + 1, 0);
+        ci = loop {
+          initial e = st;
+          initial .found = -1;
+          while found < 0 && e < en;
+          cand = get_int(csr.row_ids, e, 0);
+          if !get_bool(done, cand, false) {
+            found' = cand;
+          };
+          e' = e + 1;
+        }.found;
+        if ci < 0 {
+          h' = h1;
+        } else {
+          done' = set_bool(done, ci, true);
+          order' = order.push(ci);
+          row = rows[ci] else #outOfBounds -> def_r;
+          upd = loop ti {
+            initial .vd = var_deg;
+            initial .h2 = h1;
+            while ti < row.terms.len;
+            t = row.terms[ti] else #outOfBounds -> def_t;
+            u = t.var.id;
+            cur_d = get_int(vd, u, 0);
+            next_d = if cur_d > 0 then cur_d - 1 else 0;
+            vd' = set_int(vd, u, next_d);
+            if next_d == 1 {
+              h2' = heap_push(h2, u, 0);
+            };
+          };
+          var_deg' = upd.vd;
+          h' = upd.h2;
+        };
+      },
+    };
+  }.order
+}
+
+/// Runs initial unary tightening and partitions constraints into multi-variable rows.
+///
+/// ## Params
+/// - [bounds0]: Initial per-variable intervals.
+/// - [constraints]: Solver constraint list.
+///
+/// ## Returns
+/// `#ok(bounds, raw_multi)` or `#unsat`.
+local run_initial_unary_pass(bounds0: [Interval], constraints: [LinearConstraint]) -> #ok(
+  bounds: [Interval],
+  raw_multi: [LinearConstraint],
+)
+  | #unsat {
+  def_c = empty_linear_constraint();
+  def_t = empty_linear_term();
+  res = loop i {
+    initial .bounds = bounds0;
+    initial .multi: [LinearConstraint] = [];
+    initial .unsat = false;
+    while !unsat && i < constraints.len;
+    c = constraints[i] else #outOfBounds -> def_c;
+    if c.terms.len == 0 {
+      if !eval_const_cmp(rat_zero(), c.op, c.rhs) {
+        unsat' = true;
+      };
+    } else if c.terms.len == 1 {
+      t = c.terms[0] else #outOfBounds -> def_t;
+      (b1, ok) = tighten_unary(bounds, t, c.op, c.rhs);
+      bounds' = b1;
+      if !ok {
+        unsat' = true;
+      };
+    } else {
+      match c.op {
+        #ne -> if !check_diseq_if_all_singletons(bounds, c) {
+          unsat' = true;
+        },
+        _ -> {
+          multi' = multi.push(c);
+        },
+      };
+    };
+  };
+  if res.unsat then #unsat else #ok(bounds: res.bounds, raw_multi: res.multi)
+}
+
+/// Re-checks ALL disequalities (including unary `x != c`) after forest narrowing.
+///
+/// ## Params
+/// - [bounds0]: Narrowed per-variable intervals.
+/// - [constraints]: Original solver constraints.
+///
+/// ## Returns
+/// `#ok(bounds)` or `#unsat`.
+local recheck_disequalities(bounds0: [Interval], constraints: [LinearConstraint]) -> #ok(bounds: [Interval])
+  | #unsat {
+  def_c = empty_linear_constraint();
+  def_t = empty_linear_term();
+  res = loop i {
+    initial .bounds = bounds0;
+    initial .unsat = false;
+    while !unsat && i < constraints.len;
+    c = constraints[i] else #outOfBounds -> def_c;
+    is_ne = match c.op { #ne -> true, _ -> false };
+    if is_ne {
+      if c.terms.len == 1 {
+        t = c.terms[0] else #outOfBounds -> def_t;
+        (b1, ok) = tighten_unary(bounds, t, #ne, c.rhs);
+        bounds' = b1;
+        if !ok {
+          unsat' = true;
+        };
+      } else if c.terms.len > 1 {
+        if !check_diseq_if_all_singletons(bounds, c) {
+          unsat' = true;
+        };
+      };
+    };
+  };
+  if res.unsat then #unsat else #ok(bounds: res.bounds)
+}
+
+/// Runs unary tightening, fixpoint singleton substitution, and unified $O((V + E) \log V)$ acyclic forest
+/// interval + congruence propagation, refusing coupled cyclic cores.
+///
+/// ## Params
+/// - `solver`: Configured [AcyclicLinearSolver].
+///
+/// ## Returns
+/// [LinearSolveOut] carrying `#linUnsat`, `#linNarrowed`, or `#linRefused`.
+acyclic_lin_solve(solver: AcyclicLinearSolver) -> LinearSolveOut {
+  // Short-circuit to UNSAT if any initial variable interval is already empty.
+  any_empty = loop i {
+    initial .e = false;
+    while !e && i < solver.bounds.len;
+    if iv_is_empty(get_iv(solver.bounds, i)) {
+      e' = true;
+    };
+  }.e;
+  if any_empty { #linSol(sol: #linUnsat) } else {
+    match run_initial_unary_pass(solver.bounds, solver.constraints) {
+      #unsat -> #linSol(sol: #linUnsat),
+      #ok(b0, raw_multi) -> {
+        after_multi: #ok(bounds: [Interval]) | #unsat | #refused(err: DomainRefusal) = if raw_multi.len == 0 {
+          #ok(bounds: b0)
+        } else {
+          match substitute_singletons_fixpoint(b0, raw_multi) {
+            #subErr(e) -> #refused(err: e),
+            #subUnsat -> #unsat,
+            #subActive(b1, active) -> if active.len == 0 { #ok(bounds: b1) } else {
+              match verify_bipartite_forest(b1.len, active) {
+                #err(e) -> #refused(err: e),
+                #ok -> {
+                  order = peel_acyclic_rows(b1.len, active);
+                  match propagate_forest_ordered(b1, active, order) {
+                    #forestErr(e) -> #refused(err: e),
+                    #forestUnsat -> #unsat,
+                    #forestSat(b2) -> #ok(bounds: b2),
+                  }
+                },
+              }
+            },
+          }
+        };
+        match after_multi {
+          #refused(e) -> #linRefused(err: e),
+          #unsat -> #linSol(sol: #linUnsat),
+          #ok(b_mid) -> match recheck_disequalities(b_mid, solver.constraints) {
+            #unsat -> #linSol(sol: #linUnsat),
+            #ok(b_fin) -> #linSol(sol: #linNarrowed(bounds: b_fin)),
+          },
+        }
+      },
+    }
+  }
+}

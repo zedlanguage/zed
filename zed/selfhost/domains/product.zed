@@ -1,0 +1,461 @@
+//! Granger reduced product integer domains: [DomainProduct] ($\text{Interval} \times \text{Congruence}$) and
+//! [IntDomain] ($\text{IntInterval} \times \text{Congruence} \times \text{FiniteSet}$).
+//!
+//! Mirrors the integer reduced-product half of `crates/zed-domains/src/product.rs` (plus `IntDomain::pow`
+//! from `product_ops.rs`) line-by-line. Unified `ScalarDomain` lives in `domains.product_scalar` to keep
+//! every file well below 500 LOC.
+
+import domains.bound.{Bound};
+
+import domains.congruence.{
+  Congruence,
+  cong_add,
+  cong_contains,
+  cong_eq,
+  cong_is_subset_of,
+  cong_is_top,
+  cong_join,
+  cong_meet,
+  cong_mul,
+  cong_new,
+  cong_pow,
+  cong_singleton,
+  cong_sub,
+  cong_top,
+};
+
+import domains.core_ds.{get_int};
+
+import domains.core_num.{rem_positive};
+
+import domains.finite_set.{
+  FiniteSet,
+  fs_contains,
+  fs_eq,
+  fs_filter,
+  fs_from_vec,
+  fs_intersect,
+  fs_is_subset_of,
+  fs_max,
+  fs_min,
+  fs_singleton,
+  fs_union,
+};
+
+import domains.interval.{
+  Interval,
+  iv_add,
+  iv_as_singleton,
+  iv_closed,
+  iv_contains,
+  iv_div_euclid,
+  iv_eq,
+  iv_is_empty,
+  iv_is_subset_of,
+  iv_join,
+  iv_meet,
+  iv_mul,
+  iv_narrow,
+  iv_neg,
+  iv_pow,
+  iv_rem_euclid,
+  iv_singleton,
+  iv_sub,
+  iv_top,
+  iv_widen,
+};
+
+import domains.product_ops.{congruences_disjoint, lattice_subset_of_finite, rem_euclid_congruence};
+
+import domains.refusal.{DomainRefusal};
+
+/// Reduced product of an exact `Interval` and `Congruence`.
+///
+/// ## Fields
+/// - [interval]: Interval component.
+/// - [congruence]: Congruence component.
+struct DomainProduct { interval: Interval, congruence: Congruence }
+
+/// Tightens finite interval endpoints to the nearest integers satisfying [congruence].
+///
+/// ## Params
+/// - [interval]: Input integer interval.
+/// - [congruence]: Input linear congruence.
+///
+/// ## Returns
+/// Mutually tightened [DomainProduct].
+dp_reduce(interval: Interval, congruence: Congruence) -> DomainProduct = match interval {
+  #empty -> DomainProduct(interval: #empty, congruence:),
+  #range(lo, hi) -> if congruence.modulus == 0 {
+    single = iv_singleton(congruence.residue);
+    DomainProduct(interval: iv_meet(interval, single), congruence:)
+  } else {
+    m = congruence.modulus;
+    r = congruence.residue;
+    // Round lower bound up to the next integer congruent to r (mod m).
+    new_lo = match lo {
+      #finite(a) -> {
+        rem = rem_positive(a - r, m) else #nonPositiveModulus -> 0;
+        if rem == 0 then #finite(v: a) else #finite(v: a + (m - rem))
+      },
+      other -> other,
+    };
+    // Round upper bound down to the previous integer congruent to r (mod m).
+    new_hi = match hi {
+      #finite(b) -> {
+        rem = rem_positive(b - r, m) else #nonPositiveModulus -> 0;
+        #finite(v: b - rem)
+      },
+      other -> other,
+    };
+    tight = iv_closed(new_lo, new_hi);
+    tight_cong = match iv_as_singleton(tight) { #none -> congruence, v -> cong_singleton(v) };
+    DomainProduct(interval: tight, congruence: tight_cong)
+  },
+};
+
+/// Optional finite-set carrier attached to an [IntDomain].
+///
+/// ## Variants
+/// - [#none]: No explicit finite set tracked.
+/// - [#some]: Exact sorted finite set tracked.
+type OptFinite = #none | #some(set: FiniteSet);
+
+/// Mutually tightened non-empty integer domain combining `Interval`, `Congruence`, and an optional exact
+/// `FiniteSet`.
+///
+/// Invariant: never empty (empty sets normalize to `#bottom` in `ScalarDomain`).
+///
+/// ## Fields
+/// - [interval]: Tightened interval component.
+/// - [congruence]: Tightened congruence component.
+/// - [finite]: Optional exact finite-set component.
+struct IntDomain { interval: Interval, congruence: Congruence, finite: OptFinite }
+
+/// Outcome of a refusal-safe [idom_meet] operation.
+///
+/// ## Variants
+/// - [#some]: Non-empty tightened [IntDomain].
+/// - [#none]: Empty intersection.
+/// - [#refusal]: Congruence modulus overflow or malformed constraint.
+type IntDomMeetOut = #some(dom: IntDomain) | #none | #refusal(err: DomainRefusal);
+
+/// Top integer domain $\mathbb{Z}$.
+///
+/// ## Returns
+/// Top [IntDomain].
+idom_top() -> IntDomain = IntDomain(interval: iv_top(), congruence: cong_top(), finite: #none);
+
+/// Exact singleton integer domain $\{n\}$.
+///
+/// ## Params
+/// - [n]: Sole member integer.
+///
+/// ## Returns
+/// Singleton [IntDomain].
+idom_singleton(n: int) -> IntDomain = IntDomain(
+  interval: iv_singleton(n),
+  congruence: cong_singleton(n),
+  finite: #some(set: fs_singleton(n)),
+);
+
+/// Mutually tightens [interval], [congruence], and optional [finite], returning [#none] when the intersection
+/// is empty.
+///
+/// ## Params
+/// - [interval]: Interval component.
+/// - [congruence]: Congruence component.
+/// - [finite]: Optional finite-set component.
+///
+/// ## Returns
+/// Reduced [IntDomain] or [#none].
+idom_reduce(interval: Interval, congruence: Congruence, finite: OptFinite) -> IntDomain | #none {
+  reduced_ic = dp_reduce(interval, congruence);
+  if iv_is_empty(reduced_ic.interval) { #none } else {
+    match finite {
+      #none -> {
+        fin: OptFinite = match iv_as_singleton(reduced_ic.interval) {
+          #none -> #none,
+          v -> #some(set: fs_singleton(v)),
+        };
+        IntDomain(interval: reduced_ic.interval, congruence: reduced_ic.congruence, finite: fin)
+      },
+      #some(set) -> {
+        filtered = fs_filter(
+          set,
+          x -> iv_contains(reduced_ic.interval, x) && cong_contains(reduced_ic.congruence, x),
+        );
+        match fs_min(filtered) {
+          #none -> #none,
+          lo_v -> match fs_max(filtered) {
+            #none -> #none,
+            hi_v -> {
+              tight_iv = iv_closed(#finite(v: lo_v), #finite(v: hi_v));
+              // Join singleton congruences of every surviving finite element.
+              tight_cong = loop {
+                initial i = 1;
+                initial .cg = cong_singleton(lo_v);
+                while i < filtered.elems.len;
+                cg' = cong_join(cg, cong_singleton(get_int(filtered.elems, i, 0)));
+                i' = i + 1;
+              }.cg;
+              IntDomain(interval: tight_iv, congruence: tight_cong, finite: #some(set: filtered))
+            },
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Returns `true` when [value] belongs to [d].
+///
+/// ## Params
+/// - [d]: Integer domain.
+/// - [value]: Candidate integer.
+///
+/// ## Returns
+/// `true` iff $\text{value} \in d$.
+idom_contains(d: IntDomain, value: int) -> bool = match d.finite {
+  #some(set) -> fs_contains(set, value),
+  #none -> iv_contains(d.interval, value) && cong_contains(d.congruence, value),
+};
+
+/// Returns `true` iff two [IntDomain] values are structurally equal.
+///
+/// ## Params
+/// - [a]: Left domain.
+/// - [b]: Right domain.
+///
+/// ## Returns
+/// `true` iff interval, congruence, and optional finite set are equal.
+idom_eq(a: IntDomain, b: IntDomain) -> bool = iv_eq(a.interval, b.interval)
+  && cong_eq(a.congruence, b.congruence)
+  && match a.finite {
+    #none -> match b.finite { #none -> true, #some(_) -> false },
+    #some(sa) -> match b.finite { #none -> false, #some(sb) -> fs_eq(sa, sb) },
+  };
+
+/// Returns `true` iff $a \subseteq b$.
+///
+/// ## Params
+/// - [a]: Candidate sub-domain.
+/// - [b]: Candidate super-domain.
+///
+/// ## Returns
+/// `true` iff every integer in [a] lies in [b].
+idom_is_subset_of(a: IntDomain, b: IntDomain) -> bool = match a.finite {
+  #some(s1) -> match b.finite {
+    #some(s2) -> fs_is_subset_of(s1, s2),
+    #none -> iv_is_subset_of(a.interval, b.interval)
+      && cong_is_subset_of(a.congruence, b.congruence)
+      && loop i {
+        initial .ok = true;
+        while i < s1.elems.len && ok;
+        x = get_int(s1.elems, i, 0);
+        if !iv_contains(b.interval, x) || !cong_contains(b.congruence, x) {
+          ok' = false;
+        };
+      }.ok,
+  },
+  #none -> match b.finite {
+    #some(s2) -> lattice_subset_of_finite(a.interval, a.congruence, s2),
+    #none -> iv_is_subset_of(a.interval, b.interval) && cong_is_subset_of(a.congruence, b.congruence),
+  },
+};
+
+/// Least upper bound $a \sqcup b$.
+///
+/// ## Params
+/// - [a]: Left integer domain.
+/// - [b]: Right integer domain.
+///
+/// ## Returns
+/// Joined [IntDomain].
+idom_join(a: IntDomain, b: IntDomain) -> IntDomain {
+  fin: OptFinite = match a.finite {
+    #some(sa) -> match b.finite { #some(sb) -> #some(set: fs_union(sa, sb)), #none -> #none },
+    #none -> #none,
+  };
+  IntDomain(
+    interval: iv_join(a.interval, b.interval),
+    congruence: cong_join(a.congruence, b.congruence),
+    finite: fin,
+  )
+}
+
+/// Greatest lower bound $a \sqcap b$ with explicit bit-width limit [max_bits].
+///
+/// ## Params
+/// - [a]: Left integer domain.
+/// - [b]: Right integer domain.
+/// - [max_bits]: Maximum permitted congruence LCM bit width.
+///
+/// ## Returns
+/// [IntDomMeetOut] carrying [#some], [#none], or [#refusal].
+idom_meet(a: IntDomain, b: IntDomain, max_bits: int) -> IntDomMeetOut {
+  iv = iv_meet(a.interval, b.interval);
+  if iv_is_empty(iv) { #none } else {
+    match cong_meet(a.congruence, b.congruence, max_bits) {
+      #none -> #none,
+      #refusal(err) -> #refusal(err:),
+      #some(cg) -> {
+        fin: OptFinite = match a.finite {
+          #some(sa) -> match b.finite {
+            #some(sb) -> #some(set: fs_intersect(sa, sb)),
+            #none -> #some(set: sa),
+          },
+          #none -> b.finite,
+        };
+        match idom_reduce(iv, cg, fin) { #none -> #none, dom -> #some(dom:) }
+      },
+    }
+  }
+}
+
+/// Widening $a \nabla \text{next}$ dropping finite-set tracking on growth so loops terminate.
+///
+/// ## Params
+/// - [a]: Previous integer domain.
+/// - [next]: Next iterate integer domain.
+///
+/// ## Returns
+/// Widened [IntDomain].
+idom_widen(a: IntDomain, next: IntDomain) -> IntDomain = if idom_is_subset_of(next, a) { a } else {
+  iv = iv_widen(a.interval, next.interval);
+  cg = cong_join(a.congruence, next.congruence);
+  idom_reduce(iv, cg, #none) else #none -> idom_top()
+};
+
+/// Narrowing $a \Delta \text{next}$ with strictly finite descending chains (height $\le 5$).
+///
+/// ## Params
+/// - [a]: Widened post-fixpoint integer domain.
+/// - [next]: Re-evaluated iterate integer domain.
+///
+/// ## Returns
+/// Narrowed [IntDomain] or [#none] when empty.
+idom_narrow(a: IntDomain, next: IntDomain) -> IntDomain | #none {
+  iv = iv_narrow(a.interval, next.interval);
+  if iv_is_empty(iv) { #none } else if !cong_is_top(a.congruence)
+    && congruences_disjoint(a.congruence, next.congruence) { #none } else {
+    cg = if cong_is_top(a.congruence) then next.congruence else a.congruence;
+    fin = match a.finite { #none -> next.finite, _ -> a.finite };
+    idom_reduce(iv, cg, fin)
+  }
+}
+
+/// Exact forward negation $-d$.
+///
+/// ## Params
+/// - [d]: Integer domain.
+///
+/// ## Returns
+/// Negated [IntDomain].
+idom_neg(d: IntDomain) -> IntDomain {
+  fin: OptFinite = match d.finite {
+    #none -> #none,
+    #some(s) -> {
+      negated = loop i {
+        initial .out: [int] = [];
+        while i < s.elems.len;
+        out' = out.push(-get_int(s.elems, i, 0));
+      }.out;
+      #some(set: fs_from_vec(negated))
+    },
+  };
+  IntDomain(
+    interval: iv_neg(d.interval),
+    congruence: cong_new(d.congruence.modulus, -d.congruence.residue),
+    finite: fin,
+  )
+}
+
+/// Exact forward addition $a + b$.
+///
+/// ## Params
+/// - [a]: Left integer domain.
+/// - [b]: Right integer domain.
+///
+/// ## Returns
+/// Reduced sum [IntDomain].
+idom_add(a: IntDomain, b: IntDomain) -> IntDomain = idom_reduce(
+  iv_add(a.interval, b.interval),
+  cong_add(a.congruence, b.congruence),
+  #none,
+)
+  else #none -> idom_top();
+
+/// Exact forward subtraction $a - b$.
+///
+/// ## Params
+/// - [a]: Minuend integer domain.
+/// - [b]: Subtrahend integer domain.
+///
+/// ## Returns
+/// Reduced difference [IntDomain].
+idom_sub(a: IntDomain, b: IntDomain) -> IntDomain = idom_reduce(
+  iv_sub(a.interval, b.interval),
+  cong_sub(a.congruence, b.congruence),
+  #none,
+)
+  else #none -> idom_top();
+
+/// Exact forward multiplication $a \cdot b$.
+///
+/// ## Params
+/// - [a]: Left factor integer domain.
+/// - [b]: Right factor integer domain.
+///
+/// ## Returns
+/// Reduced product [IntDomain].
+idom_mul(a: IntDomain, b: IntDomain) -> IntDomain = idom_reduce(
+  iv_mul(a.interval, b.interval),
+  cong_mul(a.congruence, b.congruence),
+  #none,
+)
+  else #none -> idom_top();
+
+/// Sound forward Euclidean division over nonzero divisors, returning [#none] when `b == {0}`.
+///
+/// ## Params
+/// - [a]: Dividend integer domain.
+/// - [b]: Divisor integer domain.
+///
+/// ## Returns
+/// Reduced quotient [IntDomain] or [#none].
+idom_div_euclid(a: IntDomain, b: IntDomain) -> IntDomain | #none {
+  iv = iv_div_euclid(a.interval, b.interval);
+  if iv_is_empty(iv) then #none else idom_reduce(iv, cong_top(), #none)
+}
+
+/// Sound forward Euclidean remainder preserving modular congruence when divisors share a step.
+///
+/// ## Params
+/// - [a]: Dividend integer domain.
+/// - [b]: Divisor integer domain.
+///
+/// ## Returns
+/// Reduced remainder [IntDomain] or [#none].
+idom_rem_euclid(a: IntDomain, b: IntDomain) -> IntDomain | #none {
+  iv = iv_rem_euclid(a.interval, b.interval);
+  if iv_is_empty(iv) { #none } else {
+    cg = rem_euclid_congruence(a.congruence, b.congruence);
+    idom_reduce(iv, cg, #none)
+  }
+}
+
+/// Sound forward integer power $d^{\text{exp}}$ preserving both interval and congruence precision.
+///
+/// ## Params
+/// - [d]: Base integer domain.
+/// - [exp]: Non-negative integer exponent.
+///
+/// ## Returns
+/// Reduced power [IntDomain].
+idom_pow(d: IntDomain, exp: int) -> IntDomain = idom_reduce(
+  iv_pow(d.interval, exp),
+  cong_pow(d.congruence, exp),
+  #none,
+)
+  else #none -> idom_top();

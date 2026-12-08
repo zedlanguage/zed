@@ -1,0 +1,197 @@
+//! Shared witness, solution, optional-distance, and weighted CSR types for `domains.diff_graph`,
+//! `domains.diff_scc`, and `domains.diff_scc_bfct` (`domains.diff_csr`).
+//!
+//! Factored out to keep the difference-constraint module dependency graph strictly acyclic while mirroring
+//! `WeightedCsr`, `DiffUnsatWitness`, `DiffSolution`, `SccFailure`, `build_weighted_csr`, and `relax_edge`
+//! from `diff_graph.rs` and `diff_scc.rs`.
+
+import domains.constraint.{VarId};
+
+import domains.core_ds.{DiGraph, digraph_from_edges, get_int, repeat_int, set_int};
+
+import domains.interval.{Interval};
+
+import domains.refusal.{DomainRefusal};
+
+/// Concrete witness explaining why a difference-constraint system is unsatisfiable.
+///
+/// ## Variants
+/// - [#negativeCycle]: Directed cycle `cycle[0] -> cycle[1] -> ... -> cycle[0]` whose edge weights sum to
+///   `total_weight < 0`.
+/// - [#boundConflict]: Contradictory tightened unary bounds `lo > hi` inferred for `var`.
+type DiffUnsatWitness = #negativeCycle(cycle: [VarId], total_weight: int)
+  | #boundConflict(var: VarId, lo: int, hi: int);
+
+/// Outcome of solving a difference-constraint system.
+///
+/// ## Variants
+/// - [#unsat]: System is mathematically unsatisfiable with verified `witness`.
+/// - [#sat]: System is satisfiable with tightened per-variable `bounds` and canonical `model`.
+type DiffSolution = #unsat(witness: DiffUnsatWitness) | #sat(bounds: [Interval], model: [int]);
+
+/// Failure mode returned by `prepare_sccs` and `solve_mixed_scc`.
+///
+/// ## Variants
+/// - [#sccWitness]: Verified negative-cycle unsatisfiability witness.
+/// - [#sccRefused]: Deterministic structural refusal for a mixed-sign SCC outside $O(|C| + |E_C|)$.
+type SccFailure = #sccWitness(witness: DiffUnsatWitness) | #sccRefused(err: DomainRefusal);
+
+/// Structural solver dispatch class for a single Tarjan SCC.
+///
+/// ## Variants
+/// - [#singleton]: Single-vertex SCC (acyclic internally).
+/// - [#simpleCycle]: Every vertex in the SCC has internal out-degree exactly `1`.
+/// - [#nonNegative]: Multi-cycle SCC where every internal edge weight is $\ge 0$.
+/// - [#reweighted]: Mixed-sign multi-cycle SCC certified with Johnson potentials $h$.
+type SccKind = #singleton | #simpleCycle | #nonNegative | #reweighted;
+
+/// Prepared SCC schedule and optional Johnson potentials for negative-edge SCCs.
+///
+/// ## Fields
+/// - [kinds]: Dispatch class per SCC id.
+/// - [has_potentials]: Whether [potentials] was allocated for at least one mixed-sign SCC.
+/// - [potentials]: Per-variable Johnson potential $h[v]$ when [has_potentials] is `true`.
+struct SccSchedule { kinds: [SccKind], has_potentials: bool, potentials: [int] }
+
+/// Outcome of `prepare_sccs`.
+///
+/// ## Variants
+/// - [#schedOk]: Certified `schedule`.
+/// - [#schedErr]: Negative-cycle witness or structural refusal.
+type PrepareSccsOut = #schedOk(schedule: SccSchedule) | #schedErr(failure: SccFailure);
+
+/// Optional arbitrary-precision integer potential (`Option<Int>`).
+///
+/// ## Variants
+/// - [#none]: Unreached / $+\infty$ potential.
+/// - [#some]: Finite shortest-path potential `val`.
+type OptInt = #none | #some(val: int);
+
+/// Flat CSR weighted directed graph built deterministically from parallel edge arrays.
+///
+/// Outgoing edges of vertex $u$ occupy indices `offsets[u] .. offsets[u + 1]` in both `graph.targets` and
+/// [weights].
+///
+/// ## Fields
+/// - [graph]: Underlying unweighted CSR `DiGraph`.
+/// - [offsets]: Per-vertex CSR start offsets of length $V + 1$.
+/// - [weights]: Edge weights aligned 1-to-1 with `graph.targets`.
+struct WeightedCsr { graph: DiGraph, offsets: [int], weights: [int] }
+
+/// Constructs a flat [WeightedCsr] in $O(V + E)$ preserving edge insertion order per vertex.
+///
+/// ## Params
+/// - [node_count]: Number of vertices $V$.
+/// - [froms]: Source vertices.
+/// - [tos]: Destination vertices (same length as [froms]).
+/// - [raw_weights]: Edge weights (same length as [froms]).
+///
+/// ## Returns
+/// Constructed [WeightedCsr].
+build_weighted_csr(node_count: int, froms: [int], tos: [int], raw_weights: [int]) -> WeightedCsr {
+  m = froms.len;
+  graph = digraph_from_edges(node_count, froms, tos);
+  // Reuse graph.offsets so target and weight slots match 1-to-1.
+  offsets = graph.offsets;
+  placed = loop i {
+    initial cursor = offsets.slice(0, node_count);
+    initial .weights = repeat_int(m, 0);
+    while i < m;
+    u = get_int(froms, i, 0);
+    w = get_int(raw_weights, i, 0);
+    if u >= 0 && u < node_count {
+      slot = get_int(cursor, u, 0);
+      cursor' = set_int(cursor, u, slot + 1);
+      weights' = set_int(weights, slot, w);
+    };
+  };
+  WeightedCsr(graph:, offsets:, weights: placed.weights)
+}
+
+/// Reads `dist[idx]` with fallback `#none`.
+///
+/// ## Params
+/// - [dist]: Per-vertex optional potential array.
+/// - [idx]: Vertex index.
+///
+/// ## Returns
+/// Potential at [idx], or `#none`.
+get_opt_int(dist: [OptInt], idx: int) -> OptInt = dist[idx] else #outOfBounds -> #none;
+
+/// Linearly updates `dist[idx] = val` with zero `RC=2` fallback aliasing.
+///
+/// ## Params
+/// - [dist]: Optional potential array consumed linearly.
+/// - [idx]: Target vertex index.
+/// - `val`: Replacement [OptInt].
+///
+/// ## Returns
+/// Updated optional potential array.
+set_opt_int(dist: [OptInt], idx: int, val: OptInt) -> [OptInt] = if idx >= 0 && idx < dist.len then (dist.set(
+  idx,
+  val,
+)
+  else #outOfBounds -> []) else dist;
+
+/// Allocates an [OptInt] array of length [n] filled with [fill].
+///
+/// ## Params
+/// - [n]: Array length.
+/// - [fill]: Initial [OptInt] element.
+///
+/// ## Returns
+/// Filled [OptInt] array.
+repeat_opt_int(n: int, fill: OptInt) -> [OptInt] = loop i {
+  initial .out: [OptInt] = [];
+  while i < n;
+  out' = out.push(fill);
+}.out;
+
+// Edge relaxation treats #none as +inf and returns whether the estimate strictly improved.
+
+/// Relaxes `dist[target]` with candidate finite potential [cand].
+///
+/// Updates `dist[target]` iff it was `#none` or strictly greater than [cand].
+///
+/// ## Params
+/// - [dist]: Optional potential array consumed linearly.
+/// - [target]: Target vertex index.
+/// - [cand]: Candidate finite potential.
+///
+/// ## Returns
+/// Tuple `(updated_dist, did_improve)`.
+relax_edge(dist: [OptInt], target: int, cand: int) -> ([OptInt], bool) = match get_opt_int(dist, target) {
+  #some(cur) -> if cur <= cand then (dist, false) else (set_opt_int(dist, target, #some(val: cand)), true),
+  #none -> (set_opt_int(dist, target, #some(val: cand)), true),
+};
+
+// Witness equality compares cycle vertex sequences and bound-conflict payloads exactly.
+
+/// Checks structural equality of two [DiffUnsatWitness] values.
+///
+/// ## Params
+/// - [a]: Left witness.
+/// - [b]: Right witness.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are identical.
+diff_witness_eq(a: DiffUnsatWitness, b: DiffUnsatWitness) -> bool = match a {
+  #negativeCycle(ca, wa) -> match b {
+    #negativeCycle(cb, wb) -> if wa != wb || ca.len != cb.len { false } else {
+      loop i {
+        initial .ok = true;
+        while ok && i < ca.len;
+        va = ca[i] else #outOfBounds -> VarId(id: -1);
+        vb = cb[i] else #outOfBounds -> VarId(id: -2);
+        if va.id != vb.id {
+          ok' = false;
+        };
+      }.ok
+    },
+    _ -> false,
+  },
+  #boundConflict(va, loa, hia) -> match b {
+    #boundConflict(vb, lob, hib) -> va.id == vb.id && loa == lob && hia == hib,
+    _ -> false,
+  },
+};

@@ -1,0 +1,185 @@
+//! Layer-0 canonical reduced exact rationals (`domains.core_rat`), matching `crates/zed-num/src/rat.rs`
+//! 1-to-1 for standalone `SyntaxMode::DotAssign` compilation prior to workspace-wide `selfhost.num` wiring.
+//!
+//! Every [Rat] maintains $\text{den} > 0$, $\gcd(|\text{num}|, \text{den}) = 1$, and
+//! $\text{num} = 0 \implies \text{den} = 1$.
+
+import domains.core_num.{Ordering, ceil_div, floor_div, int_cmp, int_gcd};
+
+/// Canonical reduced exact rational number $\frac{\text{num}}{\text{den}}$.
+///
+/// ## Fields
+/// - [num]: Signed numerator (`0` forces [den] to `1`).
+/// - [den]: Strictly positive denominator with $\gcd(|\text{num}|, \text{den}) = 1$.
+struct Rat { num: int, den: int }
+
+/// Returns the additive identity rational `0/1`.
+///
+/// ## Returns
+/// Canonical zero [Rat].
+rat_zero() -> Rat = Rat(num: 0, den: 1);
+
+/// Returns the multiplicative identity rational `1/1`.
+///
+/// ## Returns
+/// Canonical unit [Rat].
+rat_one() -> Rat = Rat(num: 1, den: 1);
+
+/// Embeds an arbitrary-precision integer as the canonical rational `n/1`.
+///
+/// ## Params
+/// - [n]: Integer value.
+///
+/// ## Returns
+/// Canonical [Rat] equal to [n].
+rat_from_int(n: int) -> Rat = Rat(num: n, den: 1);
+
+/// Constructs a canonical reduced rational $\frac{\text{num}}{\text{den}}$ with $\text{den} > 0$ and
+/// $\gcd(|\text{num}|, \text{den}) = 1$.
+///
+/// ## Params
+/// - [num]: Signed numerator.
+/// - [den]: Nonzero denominator.
+///
+/// ## Returns
+/// Reduced [Rat].
+///
+/// ## Fails
+/// - [#divByZero]: When [den] equals `0`.
+rat_new(num: int, den: int) -> Rat | #divByZero = if den == 0 { #divByZero } else if num == 0 {
+  Rat(num: 0, den: 1)
+} else {
+  // Move sign onto numerator and divide both components by gcd(|num|, |den|).
+  sn = if den < 0 then -num else num;
+  sd = if den < 0 then -den else den;
+  g = int_gcd(sn, sd);
+  rn = floor_div(sn, g) else #divByZero -> sn;
+  rd = floor_div(sd, g) else #divByZero -> sd;
+  Rat(num: rn, den: rd)
+};
+
+/// Returns `true` when [r] equals zero.
+///
+/// ## Params
+/// - [r]: Rational value.
+///
+/// ## Returns
+/// `true` iff `r.num == 0`.
+rat_is_zero(r: Rat) -> bool = r.num == 0;
+
+/// Returns `true` when [r] is strictly negative.
+///
+/// ## Params
+/// - [r]: Rational value.
+///
+/// ## Returns
+/// `true` iff `r.num < 0`.
+rat_is_negative(r: Rat) -> bool = r.num < 0;
+
+/// Returns `true` when [r] represents an exact integer (`den == 1`).
+///
+/// ## Params
+/// - [r]: Rational value.
+///
+/// ## Returns
+/// `true` iff `r.den == 1`.
+rat_is_integer(r: Rat) -> bool = r.den == 1;
+
+/// Exact rational negation $-r$.
+///
+/// ## Params
+/// - [r]: Rational value.
+///
+/// ## Returns
+/// Negated [Rat].
+rat_neg(r: Rat) -> Rat = Rat(num: -r.num, den: r.den);
+
+// Canonical gcd(|num|, den) == 1 with den > 0 makes structural equality exact.
+
+/// Exact rational equality check using canonical reduced representation.
+///
+/// ## Params
+/// - [a]: Left rational.
+/// - [b]: Right rational.
+///
+/// ## Returns
+/// `true` iff $a = b$.
+rat_eq(a: Rat, b: Rat) -> bool = a.num == b.num && a.den == b.den;
+
+/// Exact three-way comparison of two canonical rationals via cross-multiplication.
+///
+/// ## Params
+/// - [a]: Left rational.
+/// - [b]: Right rational.
+///
+/// ## Returns
+/// [#lt], [#eq], or [#gt] according to $a \lesseqgtr b$.
+rat_cmp(a: Rat, b: Rat) -> Ordering = int_cmp(a.num * b.den, b.num * a.den);
+
+/// Exact rational addition $a + b$.
+///
+/// ## Params
+/// - [a]: Left addend.
+/// - [b]: Right addend.
+///
+/// ## Returns
+/// Canonical reduced sum $a + b$.
+rat_add(a: Rat, b: Rat) -> Rat = rat_new(a.num * b.den + b.num * a.den, a.den * b.den)
+  else #divByZero -> rat_zero();
+
+/// Exact rational subtraction $a - b$.
+///
+/// ## Params
+/// - [a]: Minuend.
+/// - [b]: Subtrahend.
+///
+/// ## Returns
+/// Canonical reduced difference $a - b$.
+rat_sub(a: Rat, b: Rat) -> Rat = rat_new(a.num * b.den - b.num * a.den, a.den * b.den)
+  else #divByZero -> rat_zero();
+
+/// Exact rational multiplication $a \cdot b$.
+///
+/// ## Params
+/// - [a]: Left factor.
+/// - [b]: Right factor.
+///
+/// ## Returns
+/// Canonical reduced product $a \cdot b$.
+rat_mul(a: Rat, b: Rat) -> Rat = rat_new(a.num * b.num, a.den * b.den) else #divByZero -> rat_zero();
+
+/// Exact rational division $a / b$.
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Divisor.
+///
+/// ## Returns
+/// Canonical reduced quotient $a / b$.
+///
+/// ## Fails
+/// - [#divByZero]: When [b] equals zero.
+rat_div(a: Rat, b: Rat) -> Rat | #divByZero = if b.num == 0 then #divByZero else rat_new(
+  a.num * b.den,
+  a.den * b.num,
+);
+
+// Floor and ceiling round directly via exact Euclidean division on den > 0.
+
+/// Returns the greatest integer $\lfloor r \rfloor \le r$.
+///
+/// ## Params
+/// - [r]: Canonical rational (`r.den > 0`).
+///
+/// ## Returns
+/// Exact floor integer.
+rat_floor(r: Rat) -> int = floor_div(r.num, r.den) else #divByZero -> 0;
+
+/// Returns the least integer $\lceil r \rceil \ge r$.
+///
+/// ## Params
+/// - [r]: Canonical rational (`r.den > 0`).
+///
+/// ## Returns
+/// Exact ceiling integer.
+rat_ceil(r: Rat) -> int = ceil_div(r.num, r.den) else #divByZero -> 0;

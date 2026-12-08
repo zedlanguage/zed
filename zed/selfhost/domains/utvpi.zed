@@ -1,0 +1,365 @@
+//! Exact doubled-variable UTVPI ($\pm x \pm y \le c$) solver built directly on `DiffGraph` using the
+//! canonical $2n$-variable skew-symmetric encoding (`domains.utvpi`).
+//!
+//! Mirrors `crates/zed-domains/src/utvpi.rs` line-by-line:
+//! 1. Direct & same-pair integer tightening ($2x \le c \implies x \le \lfloor c / 2 \rfloor$).
+//! 2. Exact `DiffGraph` shortest-path propagation over all SCCs.
+//! 3. Zero-reduced-weight SCC and direct condensed cross diagonal tightening in $O(V + E)$.
+//! 4. Exact $O(V + E)$ 2-SAT half-integral rounding + final model verification.
+
+import domains.acyclic_lin_unary.{default_top_bounds, get_iv, set_iv};
+
+import domains.bound.{bound_as_finite};
+
+import domains.constraint.{
+  UtvpiConstraint,
+  VarId,
+  diff_constraint_diff,
+  diff_constraint_lower,
+  diff_constraint_upper,
+  utvpi_satisfied_by,
+};
+
+import domains.core_num.{floor_div};
+
+import domains.diff_graph.{DiffGraph, diff_graph_new, diff_graph_push_checked, diff_graph_solve};
+
+import domains.interval.{Interval, iv_at_least, iv_at_most, iv_hi, iv_is_empty, iv_lo, iv_meet, iv_neg};
+
+import domains.refusal.{DomainRefusal, refusal_invalid_constraint, refusal_var_out_of_bounds};
+
+import domains.utvpi_model.{solve_integer_model_2sat, tighten_same_pair_bounds};
+
+import domains.utvpi_tight.{tighten_derived_diagonals};
+
+/// Maximum valid UTVPI variable count (`(u32::MAX as usize) / 2 == 2_147_483_647`).
+///
+/// ## Returns
+/// Maximum permitted `var_count`.
+max_utvpi_vars() -> int = 2147483647;
+
+/// Outcome of solving a [UtvpiSolver].
+///
+/// ## Variants
+/// - [#utUnsat]: Constraints have no integer solution over $\mathbb{Z}^n$.
+/// - [#utSat]: Satisfiable with tightened integer `bounds` and verified canonical `model`.
+type UtvpiSolution = #utUnsat | #utSat(bounds: [Interval], model: [int]);
+
+/// Doubled-variable UTVPI solver ($\pm x \pm y \le c$, $x \le c$, $x \ge c$).
+///
+/// ## Fields
+/// - [var_count]: Number of declared variables $n$.
+/// - [constraints]: Accumulated UTVPI constraints.
+struct UtvpiSolver { var_count: int, constraints: [UtvpiConstraint] }
+
+/// Outcome of adding a constraint to a [UtvpiSolver].
+///
+/// ## Variants
+/// - [#utAddOk]: Updated `solver`.
+/// - [#utAddErr]: Out-of-bounds or capacity refusal.
+type UtvpiAddOut = #utAddOk(solver: UtvpiSolver) | #utAddErr(err: DomainRefusal);
+
+/// Outcome of [utvpi_solve].
+///
+/// ## Variants
+/// - [#utSol]: Solved `sol` (`#utUnsat` or `#utSat`).
+/// - [#utRefused]: Deterministic structural or capacity refusal.
+type UtvpiSolveOut = #utSol(sol: UtvpiSolution) | #utRefused(err: DomainRefusal);
+
+/// Positive doubled-variable vertex $x^+ = 2x$.
+///
+/// ## Params
+/// - [v]: Original `VarId`.
+///
+/// ## Returns
+/// Positive doubled `VarId`.
+local pos_var(v: VarId) -> VarId = VarId(id: v.id * 2);
+
+/// Negative doubled-variable vertex $x^- = 2x + 1$.
+///
+/// ## Params
+/// - [v]: Original `VarId`.
+///
+/// ## Returns
+/// Negative doubled `VarId`.
+local neg_var(v: VarId) -> VarId = VarId(id: v.id * 2 + 1);
+
+/// Creates an empty [UtvpiSolver] over variables $0 \dots \text{var\_count} - 1$.
+///
+/// ## Params
+/// - [var_count]: Number of declared variables.
+///
+/// ## Returns
+/// Empty [UtvpiSolver].
+utvpi_new(var_count: int) -> UtvpiSolver = UtvpiSolver(var_count:, constraints: []);
+
+/// Returns the number of declared variables in `solver`.
+///
+/// ## Params
+/// - `solver`: UTVPI solver.
+///
+/// ## Returns
+/// Variable count.
+utvpi_var_count(solver: UtvpiSolver) -> int = solver.var_count;
+
+/// Validates that variable index [raw] lies in `0..solver.var_count` and fits doubled `u32`.
+///
+/// ## Params
+/// - `solver`: Active [UtvpiSolver].
+/// - [raw]: Candidate variable index.
+///
+/// ## Returns
+/// `#ok` or `#err` refusal.
+local check_var(solver: UtvpiSolver, raw: int) -> #ok | #err(err: DomainRefusal) = if raw < 0
+  || raw >= solver.var_count { #err(err: refusal_var_out_of_bounds(raw, solver.var_count)) } else if raw * 2
+  + 1
+  > 4294967295 {
+  #err(err: refusal_invalid_constraint("UTVPI variable id exceeds doubled u32 graph capacity"))
+} else { #ok };
+
+/// Appends [constraint] to `solver` after validating all variable identifiers.
+///
+/// ## Params
+/// - `solver`: Active [UtvpiSolver].
+/// - [constraint]: UTVPI constraint to append.
+///
+/// ## Returns
+/// [UtvpiAddOut] with updated solver or deterministic refusal.
+utvpi_add(solver: UtvpiSolver, constraint: UtvpiConstraint) -> UtvpiAddOut = match constraint {
+  #utvDiff(x, y, _) -> match check_var(solver, x.id) {
+    #err(e) -> #utAddErr(err: e),
+    #ok -> match check_var(solver, y.id) {
+      #err(e) -> #utAddErr(err: e),
+      #ok -> #utAddOk(
+        solver: UtvpiSolver(var_count: solver.var_count, constraints: solver.constraints.push(constraint)),
+      ),
+    },
+  },
+  #utvSum(x, y, _) -> match check_var(solver, x.id) {
+    #err(e) -> #utAddErr(err: e),
+    #ok -> match check_var(solver, y.id) {
+      #err(e) -> #utAddErr(err: e),
+      #ok -> #utAddOk(
+        solver: UtvpiSolver(var_count: solver.var_count, constraints: solver.constraints.push(constraint)),
+      ),
+    },
+  },
+  #utvNegSum(x, y, _) -> match check_var(solver, x.id) {
+    #err(e) -> #utAddErr(err: e),
+    #ok -> match check_var(solver, y.id) {
+      #err(e) -> #utAddErr(err: e),
+      #ok -> #utAddOk(
+        solver: UtvpiSolver(var_count: solver.var_count, constraints: solver.constraints.push(constraint)),
+      ),
+    },
+  },
+  #utvUpper(var, _) -> match check_var(solver, var.id) {
+    #err(e) -> #utAddErr(err: e),
+    #ok -> #utAddOk(
+      solver: UtvpiSolver(var_count: solver.var_count, constraints: solver.constraints.push(constraint)),
+    ),
+  },
+  #utvLower(var, _) -> match check_var(solver, var.id) {
+    #err(e) -> #utAddErr(err: e),
+    #ok -> #utAddOk(
+      solver: UtvpiSolver(var_count: solver.var_count, constraints: solver.constraints.push(constraint)),
+    ),
+  },
+};
+
+/// Encodes one `UtvpiConstraint` into skew-symmetric `DiffGraph` edges or direct `self_bounds`.
+///
+/// ## Params
+/// - [c]: UTVPI constraint.
+/// - [diff]: Active `DiffGraph` over $2n$ vertices.
+/// - [sb]: Per-variable unary intervals.
+///
+/// ## Returns
+/// Updated `(diff, sb)`.
+local encode_constraint(c: UtvpiConstraint, diff: DiffGraph, sb: [Interval]) -> (
+  DiffGraph,
+  [Interval],
+) = match c {
+  #utvDiff(x, y, bound) -> {
+    d1 = diff_graph_push_checked(diff, diff_constraint_diff(pos_var(x), pos_var(y), bound));
+    d2 = diff_graph_push_checked(d1, diff_constraint_diff(neg_var(y), neg_var(x), bound));
+    (d2, sb)
+  },
+  #utvSum(x, y, bound) -> if x.id == y.id {
+    hi = floor_div(bound, 2) else #divByZero -> 0;
+    (diff, set_iv(sb, x.id, iv_meet(get_iv(sb, x.id), iv_at_most(hi))))
+  } else {
+    d1 = diff_graph_push_checked(diff, diff_constraint_diff(pos_var(x), neg_var(y), bound));
+    d2 = diff_graph_push_checked(d1, diff_constraint_diff(pos_var(y), neg_var(x), bound));
+    (d2, sb)
+  },
+  #utvNegSum(x, y, bound) -> if x.id == y.id {
+    lo = -(floor_div(bound, 2) else #divByZero -> 0);
+    (diff, set_iv(sb, x.id, iv_meet(get_iv(sb, x.id), iv_at_least(lo))))
+  } else {
+    d1 = diff_graph_push_checked(diff, diff_constraint_diff(neg_var(x), pos_var(y), bound));
+    d2 = diff_graph_push_checked(d1, diff_constraint_diff(neg_var(y), pos_var(x), bound));
+    (d2, sb)
+  },
+  #utvUpper(var, bound) -> (diff, set_iv(sb, var.id, iv_meet(get_iv(sb, var.id), iv_at_most(bound)))),
+  #utvLower(var, bound) -> (diff, set_iv(sb, var.id, iv_meet(get_iv(sb, var.id), iv_at_least(bound)))),
+};
+
+/// Builds the $2n$-vertex skew-symmetric `DiffGraph` from `solver` and unary [sb0].
+///
+/// ## Params
+/// - `solver`: Active [UtvpiSolver].
+/// - [sb0]: Initial unary bounds per variable.
+///
+/// ## Returns
+/// Tuple `(diff_graph, updated_self_bounds)`.
+local build_doubled_diff(solver: UtvpiSolver, sb0: [Interval]) -> (DiffGraph, [Interval]) {
+  // Encode each variable x_i into doubled nodes x_i^+ = 2i and x_i^- = 2i + 1.
+  def_c: UtvpiConstraint = #utvUpper(var: VarId(id: 0), bound: 0);
+  enc = loop i {
+    initial .d = diff_graph_new(solver.var_count * 2);
+    initial .sb = sb0;
+    while i < solver.constraints.len;
+    c = solver.constraints[i] else #outOfBounds -> def_c;
+    (d1, sb1) = encode_constraint(c, d, sb);
+    d' = d1;
+    sb' = sb1;
+  };
+  fin_d = loop i {
+    initial .d = enc.d;
+    while i < enc.sb.len;
+    v = VarId(id: i);
+    iv = get_iv(enc.sb, i);
+    d1 = match iv_hi(iv) {
+      #none -> d,
+      b -> match bound_as_finite(b) {
+        #none -> d,
+        hi -> {
+          da = diff_graph_push_checked(d, diff_constraint_upper(pos_var(v), hi));
+          diff_graph_push_checked(da, diff_constraint_lower(neg_var(v), -hi))
+        },
+      },
+    };
+    d' = match iv_lo(iv) {
+      #none -> d1,
+      b -> match bound_as_finite(b) {
+        #none -> d1,
+        lo -> {
+          da = diff_graph_push_checked(d1, diff_constraint_lower(pos_var(v), lo));
+          diff_graph_push_checked(da, diff_constraint_upper(neg_var(v), -lo))
+        },
+      },
+    };
+  }.d;
+  (fin_d, enc.sb)
+}
+
+/// Merges per-variable [self_bounds] with positive and negated negative doubled bounds.
+///
+/// ## Params
+/// - [self_bounds]: Direct per-variable bounds.
+/// - [doubled_bounds]: $2n$ intervals from `DiffGraph`.
+///
+/// ## Returns
+/// Tightened merged bounds of length $n$.
+local merge_doubled_bounds(self_bounds: [Interval], doubled_bounds: [Interval]) -> [Interval] = loop i {
+  initial .out: [Interval] = [];
+  while i < self_bounds.len;
+  sb = get_iv(self_bounds, i);
+  iv_pos = get_iv(doubled_bounds, 2 * i);
+  iv_neg = iv_neg(get_iv(doubled_bounds, 2 * i + 1));
+  out' = out.push(iv_meet(iv_meet(sb, iv_pos), iv_neg));
+}.out;
+
+/// Checks whether any interval in `bounds` is empty.
+///
+/// ## Params
+/// - `bounds`: Interval slice.
+///
+/// ## Returns
+/// `true` iff at least one interval is `#empty`.
+local any_empty_iv(bounds: [Interval]) -> bool = loop i {
+  initial .hit = false;
+  while !hit && i < bounds.len;
+  if iv_is_empty(get_iv(bounds, i)) {
+    hit' = true;
+  };
+}.hit;
+
+/// Verifies that integer `model` satisfies every constraint in [constraints], returning
+/// `refusal_invalid_constraint` rather than silently misclassifying an internal mismatch.
+///
+/// ## Params
+/// - [constraints]: Original UTVPI constraints.
+/// - `bounds`: Tightened per-variable bounds.
+/// - `model`: Candidate integer assignment.
+///
+/// ## Returns
+/// `#utSol(#utSat(...))` when valid, or `#utRefused`.
+utvpi_verify_model(constraints: [UtvpiConstraint], bounds: [Interval], model: [int]) -> UtvpiSolveOut {
+  // Confirm every original UTVPI constraint holds on the reconstructed integer assignment.
+  def_c: UtvpiConstraint = #utvUpper(var: VarId(id: 0), bound: 0);
+  ok = loop i {
+    initial .all_ok = true;
+    while all_ok && i < constraints.len;
+    c = constraints[i] else #outOfBounds -> def_c;
+    if !utvpi_satisfied_by(c, model) {
+      all_ok' = false;
+    };
+  }.all_ok;
+  if ok { #utSol(sol: #utSat(bounds:, model:)) } else {
+    #utRefused(err: refusal_invalid_constraint("internal: UTVPI model failed verification"))
+  }
+}
+
+/// Solves `solver` over $\mathbb{Z}^n$, propagating derived diagonal $2x \le c$ bounds and constructing a
+/// verified canonical integer model via $O(V + E)$ 2-SAT.
+///
+/// ## Params
+/// - `solver`: Configured [UtvpiSolver].
+///
+/// ## Returns
+/// [UtvpiSolveOut] carrying `#utUnsat`, `#utSat`, or a deterministic refusal.
+utvpi_solve(solver: UtvpiSolver) -> UtvpiSolveOut = if solver.var_count > max_utvpi_vars() {
+  #utRefused(err: refusal_invalid_constraint("UTVPI variable count exceeds doubled u32 graph capacity"))
+} else {
+  sb0 = tighten_same_pair_bounds(solver.constraints, default_top_bounds(solver.var_count));
+  (diff, sb1) = build_doubled_diff(solver, sb0);
+  if any_empty_iv(sb1) { #utSol(sol: #utUnsat) } else {
+    match diff_graph_solve(diff) {
+      #dgErr(e) -> #utRefused(err: e),
+      #dgSol(sol1) -> match sol1 {
+        #unsat(_) -> #utSol(sol: #utUnsat),
+        #sat(db1, dm1) -> {
+          // Tighten odd-parity diagonals, re-solve if bounds narrowed, then round model.
+          b1 = merge_doubled_bounds(sb1, db1);
+          (b_diag, changed) = tighten_derived_diagonals(solver.var_count, solver.constraints, dm1, b1);
+          stage2: #ok(bounds: [Interval], dm: [int]) | #unsat | #refused(err: DomainRefusal) = if !changed {
+            #ok(bounds: b_diag, dm: dm1)
+          } else if any_empty_iv(b_diag) { #unsat } else {
+            (diff2, b_diag2) = build_doubled_diff(solver, b_diag);
+            match diff_graph_solve(diff2) {
+              #dgErr(e) -> #refused(err: e),
+              #dgSol(sol2) -> match sol2 {
+                #unsat(_) -> #unsat,
+                #sat(db2, dm2) -> #ok(bounds: merge_doubled_bounds(b_diag2, db2), dm: dm2),
+              },
+            }
+          };
+          match stage2 {
+            #refused(e) -> #utRefused(err: e),
+            #unsat -> #utSol(sol: #utUnsat),
+            #ok(fin_bounds, fin_dm) -> match solve_integer_model_2sat(
+              solver.var_count,
+              solver.constraints,
+              fin_dm,
+            ) {
+              #unsat -> #utSol(sol: #utUnsat),
+              model -> utvpi_verify_model(solver.constraints, fin_bounds, model),
+            },
+          }
+        },
+      },
+    }
+  }
+};

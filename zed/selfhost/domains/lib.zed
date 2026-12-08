@@ -1,0 +1,158 @@
+//! Core abstract domains, Bourdoncle WTO fixpoints, and tractable $O(n \log n)$ relational constraint solvers
+//! facade (`domains.lib`).
+//!
+//! Mirrors the core abstract domains half of `crates/zed-domains/src/lib.rs`:
+//! - Scalar domains: `Bound`, `Interval`, `FloatInterval` (`f64`/`f32`/`f16`/`bf16`), `Congruence`,
+//!   `FiniteSet`, `DomainProduct`, `IntDomain`, `ScalarDomain`, `wto_solver`.
+//! - Relational core: `DiffGraph`, `UtvpiSolver`, `AcyclicLinearSolver`, backward `preimage` /
+//!   `preimage_float` narrowing, and structured `DomainRefusal` diagnostics.
+//!
+//! Extension domain modules (`injective`, `shapes`, `units`, `units_affine`) live in sibling modules under
+//! `domains.*` and are kept strictly decoupled from this core facade.
+
+import domains.acyclic_lin.{AcyclicLinearSolver, acyclic_lin_new};
+
+import domains.bound.{Bound, bound_is_finite};
+
+import domains.congruence.{Congruence, cong_top};
+
+import domains.constraint.{CmpOp, UtvpiConstraint, VarId, var_id};
+
+import domains.core_ds.{digraph_from_edges};
+
+import domains.diff_graph.{DiffGraph, diff_graph_new};
+
+import domains.finite_set.{FiniteSet, fs_empty};
+
+import domains.float_interval.{fiv_top};
+
+import domains.float_interval.carrier.{CanonFloat, FloatInterval};
+
+import domains.interval.{Interval, iv_top};
+
+import domains.preimage.{PreimageOut, narrow_guards};
+
+import domains.preimage_float.{narrow_float_cmp_const};
+
+import domains.preimage_int.{Guard, guard_to_utvpi};
+
+import domains.product.{IntDomain, idom_top};
+
+import domains.product_scalar.{ScalarDomain};
+
+import domains.refusal.{DomainRefusal, refusal_kind_name};
+
+import domains.utvpi.{UtvpiSolver, utvpi_new};
+
+import domains.wto_solver.{solve_wto_all};
+
+import domains.wto_val.{WtoConfig, WtoVal, wto_bot_interval, wto_config_default};
+
+/// Summary record verifying linkage across every core abstract domain submodule.
+///
+/// ## Fields
+/// - [bound_ok]: Finite check on a sample `Bound`.
+/// - [iv]: Sample top integer `Interval`.
+/// - [fiv]: Sample top binary64 `FloatInterval`.
+/// - [cong]: Sample top `Congruence`.
+/// - [fset]: Sample empty `FiniteSet`.
+/// - [idom]: Sample top `IntDomain`.
+/// - [sdom]: Sample top `ScalarDomain`.
+/// - [wto_cfg]: Default `WtoConfig`.
+/// - [wto_bot]: Default interval `WtoVal` bottom.
+/// - [diff]: Empty `DiffGraph`.
+/// - [utvpi]: Empty `UtvpiSolver`.
+/// - [acyclic]: Empty `AcyclicLinearSolver`.
+/// - [sample_var]: Sample `VarId`.
+struct CoreDomainsCatalog {
+  bound_ok: bool,
+  iv: Interval,
+  fiv: FloatInterval,
+  cong: Congruence,
+  fset: FiniteSet,
+  idom: IntDomain,
+  sdom: ScalarDomain,
+  wto_cfg: WtoConfig,
+  wto_bot: WtoVal,
+  diff: DiffGraph,
+  utvpi: UtvpiSolver,
+  acyclic: AcyclicLinearSolver,
+  sample_var: VarId,
+}
+
+/// Constructs a default [CoreDomainsCatalog] proving every core domain module links cleanly.
+///
+/// ## Returns
+/// Populated [CoreDomainsCatalog].
+core_domains_catalog() -> CoreDomainsCatalog {
+  // Instantiate every core abstract domain and solver to confirm end-to-end linkage.
+  b: Bound = #finite(v: 0);
+  CoreDomainsCatalog(
+    bound_ok: bound_is_finite(b),
+    iv: iv_top(),
+    fiv: fiv_top(#f64),
+    cong: cong_top(),
+    fset: fs_empty(),
+    idom: idom_top(),
+    sdom: #top,
+    wto_cfg: wto_config_default(),
+    wto_bot: wto_bot_interval(),
+    diff: diff_graph_new(0),
+    utvpi: utvpi_new(0),
+    acyclic: acyclic_lin_new(0),
+    sample_var: var_id(0),
+  )
+}
+
+/// Convenience facade re-export for `domains.preimage.narrow_guards`.
+///
+/// ## Params
+/// - [env]: Incoming per-variable `ScalarDomain` environment.
+/// - [guards]: Sequence of guards to apply.
+///
+/// ## Returns
+/// `PreimageOut`.
+core_narrow_guards(env: [ScalarDomain], guards: [Guard]) -> PreimageOut = narrow_guards(env, guards);
+
+/// Convenience facade re-export for `domains.preimage_int.guard_to_utvpi`.
+///
+/// ## Params
+/// - [g]: Guard expression.
+///
+/// ## Returns
+/// Translated UTVPI constraints.
+core_guard_to_utvpi(g: Guard) -> [UtvpiConstraint] = guard_to_utvpi(g);
+
+/// Convenience facade re-export for `domains.preimage_float.narrow_float_cmp_const`.
+///
+/// ## Params
+/// - [iv]: Input `FloatInterval`.
+/// - [op]: Comparison operator.
+/// - [rhs]: Constant `CanonFloat`.
+///
+/// ## Returns
+/// Narrowed `FloatInterval`.
+core_narrow_float_const(
+  iv: FloatInterval,
+  op: CmpOp,
+  rhs: CanonFloat,
+) -> FloatInterval = narrow_float_cmp_const(iv, op, rhs);
+
+/// Convenience facade re-export for `domains.refusal.refusal_kind_name`.
+///
+/// ## Params
+/// - [r]: Structured `DomainRefusal`.
+///
+/// ## Returns
+/// Stable canonical refusal kind name.
+core_refusal_name(r: DomainRefusal) -> Utf8String = refusal_kind_name(r.kind);
+
+/// Convenience facade re-export confirming `solve_wto_all` linkage on an empty graph.
+///
+/// ## Returns
+/// Total evaluation count (`0`) on an empty 0-node graph.
+core_wto_empty_evals() -> int {
+  // Empty CFG performs zero transfer evaluations under solve_wto_all.
+  g = digraph_from_edges(0, [], []);
+  solve_wto_all(g, wto_bot_interval(), (_n, _ps, _st) -> wto_bot_interval()).evaluations
+}

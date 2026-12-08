@@ -1,0 +1,448 @@
+//! Exact IEEE 754 `totalOrder` floating-point interval domain over `f64`, `f32`, `f16`, and `bf16`
+//! (`domains.float_interval`).
+//!
+//! Mirrors `crates/zed-domains/src/float_interval.rs` line-by-line, explicitly tracking `-0.0`, `+0.0`,
+//! `-Inf`, `+Inf`, and `NaN` with sound outward-rounded forward arithmetic (`+`, `-`, `*`, `/`, `neg`, `abs`,
+//! `min`, `max`), lattice operations, and finite-chain widening/narrowing.
+
+import domains.core_float_bits.{FloatKind};
+
+import domains.core_num.{int_to_str};
+
+import domains.float_interval.arith.{
+  fiv_abs_impl,
+  fiv_add_impl,
+  fiv_div_impl,
+  fiv_max_impl,
+  fiv_min_impl,
+  fiv_mul_impl,
+  fiv_narrow_impl,
+  fiv_neg_impl,
+  fiv_widen_impl,
+};
+
+import domains.float_interval.carrier.{
+  CanonFloat,
+  FloatInterval,
+  cf_from_bits,
+  cf_gt,
+  cf_is_nan,
+  cf_le,
+  cf_max,
+  cf_min,
+  cf_neg_inf,
+  cf_neg_zero,
+  cf_pos_inf,
+  cf_pos_zero,
+};
+
+/// Empty (bottom) float interval $\emptyset$ for carrier [kind].
+///
+/// ## Params
+/// - [kind]: IEEE 754 precision tag.
+///
+/// ## Returns
+/// Empty `FloatInterval`.
+fiv_empty(kind: FloatKind) -> FloatInterval = FloatInterval(
+  kind:,
+  has_bounds: false,
+  lo_bits: 0,
+  hi_bits: 0,
+  may_nan: false,
+);
+
+/// Top float interval $[-\infty, +\infty] \cup \{\text{NaN}\}$ for carrier [kind].
+///
+/// ## Params
+/// - [kind]: IEEE 754 precision tag.
+///
+/// ## Returns
+/// Top `FloatInterval`.
+fiv_top(kind: FloatKind) -> FloatInterval = FloatInterval(
+  kind:,
+  has_bounds: true,
+  lo_bits: cf_neg_inf(kind).bits,
+  hi_bits: cf_pos_inf(kind).bits,
+  may_nan: true,
+);
+
+/// Float interval containing only canonical `NaN` for carrier [kind].
+///
+/// ## Params
+/// - [kind]: IEEE 754 precision tag.
+///
+/// ## Returns
+/// NaN-only `FloatInterval`.
+fiv_nan_only(kind: FloatKind) -> FloatInterval = FloatInterval(
+  kind:,
+  has_bounds: false,
+  lo_bits: 0,
+  hi_bits: 0,
+  may_nan: true,
+);
+
+/// Singleton float interval $\{v\}$ (handling `-0.0`, `+0.0`, `±Inf`, and `NaN`).
+///
+/// ## Params
+/// - [v]: Canonical float value.
+///
+/// ## Returns
+/// Singleton `FloatInterval`.
+fiv_singleton(v: CanonFloat) -> FloatInterval = if cf_is_nan(v) then fiv_nan_only(v.kind) else FloatInterval(
+  kind: v.kind,
+  has_bounds: true,
+  lo_bits: v.bits,
+  hi_bits: v.bits,
+  may_nan: false,
+);
+
+/// Closed `totalOrder` interval $[\text{lo}, \text{hi}]$ with optional `NaN` inclusion.
+///
+/// ## Params
+/// - [lo]: Inclusive lower endpoint.
+/// - [hi]: Inclusive upper endpoint.
+/// - [may_nan]: Whether `NaN` belongs to the interval.
+///
+/// ## Returns
+/// Canonical `FloatInterval`.
+fiv_closed(lo: CanonFloat, hi: CanonFloat, may_nan: bool) -> FloatInterval = if cf_is_nan(lo)
+  || cf_is_nan(hi)
+  || cf_gt(lo, hi) then FloatInterval(
+  kind: lo.kind,
+  has_bounds: false,
+  lo_bits: 0,
+  hi_bits: 0,
+  may_nan:,
+) else FloatInterval(kind: lo.kind, has_bounds: true, lo_bits: lo.bits, hi_bits: hi.bits, may_nan:);
+
+/// Convenience constructor for a binary64 (`f64`) closed interval from raw IEEE bits.
+///
+/// ## Params
+/// - [lo_bits]: Lower `f64` bit pattern.
+/// - [hi_bits]: Upper `f64` bit pattern.
+/// - [may_nan]: Whether `NaN` is included.
+///
+/// ## Returns
+/// Canonical `f64` `FloatInterval`.
+fiv64_closed(lo_bits: int, hi_bits: int, may_nan: bool) -> FloatInterval = fiv_closed(
+  cf_from_bits(#f64, lo_bits),
+  cf_from_bits(#f64, hi_bits),
+  may_nan,
+);
+
+/// Convenience constructor for a binary32 (`f32`) closed interval from raw IEEE bits.
+///
+/// ## Params
+/// - [lo_bits]: Lower `f32` bit pattern.
+/// - [hi_bits]: Upper `f32` bit pattern.
+/// - [may_nan]: Whether `NaN` is included.
+///
+/// ## Returns
+/// Canonical `f32` `FloatInterval`.
+fiv32_closed(lo_bits: int, hi_bits: int, may_nan: bool) -> FloatInterval = fiv_closed(
+  cf_from_bits(#f32, lo_bits),
+  cf_from_bits(#f32, hi_bits),
+  may_nan,
+);
+
+/// Convenience constructor for a binary16 (`f16`) closed interval from raw IEEE bits.
+///
+/// ## Params
+/// - [lo_bits]: Lower `f16` bit pattern.
+/// - [hi_bits]: Upper `f16` bit pattern.
+/// - [may_nan]: Whether `NaN` is included.
+///
+/// ## Returns
+/// Canonical `f16` `FloatInterval`.
+fiv16_closed(lo_bits: int, hi_bits: int, may_nan: bool) -> FloatInterval = fiv_closed(
+  cf_from_bits(#f16, lo_bits),
+  cf_from_bits(#f16, hi_bits),
+  may_nan,
+);
+
+/// Convenience constructor for a bfloat16 (`bf16`) closed interval from raw IEEE bits.
+///
+/// ## Params
+/// - [lo_bits]: Lower `bf16` bit pattern.
+/// - [hi_bits]: Upper `bf16` bit pattern.
+/// - [may_nan]: Whether `NaN` is included.
+///
+/// ## Returns
+/// Canonical `bf16` `FloatInterval`.
+fiv_bf16_closed(lo_bits: int, hi_bits: int, may_nan: bool) -> FloatInterval = fiv_closed(
+  cf_from_bits(#bf16, lo_bits),
+  cf_from_bits(#bf16, hi_bits),
+  may_nan,
+);
+
+/// Returns `true` when [iv] contains no float values (not even `NaN`).
+///
+/// ## Params
+/// - [iv]: Float interval to test.
+///
+/// ## Returns
+/// `true` iff `!iv.has_bounds && !iv.may_nan`.
+fiv_is_empty(iv: FloatInterval) -> bool = !iv.has_bounds && !iv.may_nan;
+
+/// Returns the non-NaN `totalOrder` bounds `(lo, hi)`, or [#none] if absent.
+///
+/// ## Params
+/// - [iv]: Float interval to query.
+///
+/// ## Returns
+/// `(lo, hi)` pair of `CanonFloat`s or [#none].
+fiv_bounds(iv: FloatInterval) -> (CanonFloat, CanonFloat) | #none = if iv.has_bounds then (
+  CanonFloat(kind: iv.kind, bits: iv.lo_bits),
+  CanonFloat(kind: iv.kind, bits: iv.hi_bits),
+) else #none;
+
+/// Returns `true` when [value] lies inside [iv].
+///
+/// ## Params
+/// - [iv]: Float interval.
+/// - [value]: Candidate canonical float of the same precision.
+///
+/// ## Returns
+/// `true` iff `value` is a member of [iv].
+fiv_contains(iv: FloatInterval, value: CanonFloat) -> bool = if cf_is_nan(
+  value,
+) then iv.may_nan else match fiv_bounds(iv) {
+  #none -> false,
+  (lo, hi) -> cf_le(lo, value) && cf_le(value, hi),
+};
+
+/// Returns `true` when `-0.0` belongs to [iv].
+///
+/// ## Params
+/// - [iv]: Float interval.
+///
+/// ## Returns
+/// `true` iff `-0.0` is contained in [iv].
+fiv_may_neg_zero(iv: FloatInterval) -> bool = fiv_contains(iv, cf_neg_zero(iv.kind));
+
+/// Returns `true` when `+0.0` belongs to [iv].
+///
+/// ## Params
+/// - [iv]: Float interval.
+///
+/// ## Returns
+/// `true` iff `+0.0` is contained in [iv].
+fiv_may_pos_zero(iv: FloatInterval) -> bool = fiv_contains(iv, cf_pos_zero(iv.kind));
+
+/// Returns `true` when `-Inf` belongs to [iv].
+///
+/// ## Params
+/// - [iv]: Float interval.
+///
+/// ## Returns
+/// `true` iff `-Inf` is contained in [iv].
+fiv_may_neg_inf(iv: FloatInterval) -> bool = fiv_contains(iv, cf_neg_inf(iv.kind));
+
+/// Returns `true` when `+Inf` belongs to [iv].
+///
+/// ## Params
+/// - [iv]: Float interval.
+///
+/// ## Returns
+/// `true` iff `+Inf` is contained in [iv].
+fiv_may_pos_inf(iv: FloatInterval) -> bool = fiv_contains(iv, cf_pos_inf(iv.kind));
+
+/// Returns `true` when every member of [iv] is finite (no `NaN`, no `±Inf`).
+///
+/// ## Params
+/// - [iv]: Float interval.
+///
+/// ## Returns
+/// `true` iff finite-only.
+fiv_is_finite_only(iv: FloatInterval) -> bool = !iv.may_nan && !fiv_may_neg_inf(iv) && !fiv_may_pos_inf(iv);
+
+/// Returns `true` iff two same-carrier `FloatInterval` values are identical.
+///
+/// ## Params
+/// - [a]: Left float interval.
+/// - [b]: Right float interval.
+///
+/// ## Returns
+/// `true` iff bounds and `may_nan` match exactly.
+fiv_eq(a: FloatInterval, b: FloatInterval) -> bool = a.has_bounds == b.has_bounds
+  && a.may_nan == b.may_nan
+  && (!a.has_bounds || a.lo_bits == b.lo_bits && a.hi_bits == b.hi_bits);
+
+/// Returns `true` when $a \subseteq b$.
+///
+/// ## Params
+/// - [a]: Candidate sub-interval.
+/// - [b]: Candidate super-interval.
+///
+/// ## Returns
+/// `true` iff every member of [a] belongs to [b].
+fiv_is_subset_of(a: FloatInterval, b: FloatInterval) -> bool = if a.may_nan
+  && !b.may_nan then false else match fiv_bounds(a) {
+  #none -> true,
+  (l1, h1) -> match fiv_bounds(b) { #none -> false, (l2, h2) -> cf_le(l2, l1) && cf_le(h1, h2) },
+};
+
+/// Least upper bound $a \sqcup b$.
+///
+/// ## Params
+/// - [a]: Left float interval.
+/// - [b]: Right float interval.
+///
+/// ## Returns
+/// Join `FloatInterval`.
+fiv_join(a: FloatInterval, b: FloatInterval) -> FloatInterval {
+  // Lattice join unions both the totalOrder endpoint hull and the may_nan flag.
+  may_nan = a.may_nan || b.may_nan;
+  match fiv_bounds(a) {
+    #none -> FloatInterval(
+      kind: a.kind,
+      has_bounds: b.has_bounds,
+      lo_bits: b.lo_bits,
+      hi_bits: b.hi_bits,
+      may_nan:,
+    ),
+    (l1, h1) -> match fiv_bounds(b) {
+      #none -> FloatInterval(kind: a.kind, has_bounds: true, lo_bits: l1.bits, hi_bits: h1.bits, may_nan:),
+      (l2, h2) -> FloatInterval(
+        kind: a.kind,
+        has_bounds: true,
+        lo_bits: cf_min(l1, l2).bits,
+        hi_bits: cf_max(h1, h2).bits,
+        may_nan:,
+      ),
+    },
+  }
+}
+
+/// Greatest lower bound $a \sqcap b$.
+///
+/// ## Params
+/// - [a]: Left float interval.
+/// - [b]: Right float interval.
+///
+/// ## Returns
+/// Meet `FloatInterval`.
+fiv_meet(a: FloatInterval, b: FloatInterval) -> FloatInterval {
+  // Lattice meet intersects both the endpoint interval and the may_nan flag.
+  may_nan = a.may_nan && b.may_nan;
+  match fiv_bounds(a) {
+    #none -> FloatInterval(kind: a.kind, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan:),
+    (l1, h1) -> match fiv_bounds(b) {
+      #none -> FloatInterval(kind: a.kind, has_bounds: false, lo_bits: 0, hi_bits: 0, may_nan:),
+      (l2, h2) -> fiv_closed(cf_max(l1, l2), cf_min(h1, h2), may_nan),
+    },
+  }
+}
+
+/// Widening $a \nabla \text{next}$ expanding growing bounds directly to $\pm\infty$.
+///
+/// ## Params
+/// - [a]: Previous float interval.
+/// - [next]: Next iterate interval.
+///
+/// ## Returns
+/// Widened `FloatInterval`.
+fiv_widen(a: FloatInterval, next: FloatInterval) -> FloatInterval = fiv_widen_impl(a, next);
+
+/// Narrowing $a \Delta \text{next}$ refining only $\pm\infty$ endpoints and `may_nan`.
+///
+/// ## Params
+/// - [a]: Widened float interval.
+/// - [next]: Re-evaluated iterate interval.
+///
+/// ## Returns
+/// Narrowed `FloatInterval`.
+fiv_narrow(a: FloatInterval, next: FloatInterval) -> FloatInterval = fiv_narrow_impl(a, next);
+
+/// Exact forward negation $-a$.
+///
+/// ## Params
+/// - [a]: Input float interval.
+///
+/// ## Returns
+/// Negated `FloatInterval`.
+fiv_neg(a: FloatInterval) -> FloatInterval = fiv_neg_impl(a);
+
+/// Exact forward absolute value $|a|$.
+///
+/// ## Params
+/// - [a]: Input float interval.
+///
+/// ## Returns
+/// Non-negative `FloatInterval`.
+fiv_abs(a: FloatInterval) -> FloatInterval = fiv_abs_impl(a);
+
+/// Sound outward-rounded forward addition $a + b$.
+///
+/// ## Params
+/// - [a]: Left addend interval.
+/// - [b]: Right addend interval.
+///
+/// ## Returns
+/// Sound enclosing sum `FloatInterval`.
+fiv_add(a: FloatInterval, b: FloatInterval) -> FloatInterval = fiv_add_impl(a, b);
+
+/// Sound outward-rounded forward subtraction $a - b$.
+///
+/// ## Params
+/// - [a]: Minuend interval.
+/// - [b]: Subtrahend interval.
+///
+/// ## Returns
+/// Sound enclosing difference `FloatInterval`.
+fiv_sub(a: FloatInterval, b: FloatInterval) -> FloatInterval = fiv_add_impl(a, fiv_neg_impl(b));
+
+/// Sound outward-rounded forward multiplication $a \cdot b$.
+///
+/// ## Params
+/// - [a]: Left factor interval.
+/// - [b]: Right factor interval.
+///
+/// ## Returns
+/// Sound enclosing product `FloatInterval`.
+fiv_mul(a: FloatInterval, b: FloatInterval) -> FloatInterval = fiv_mul_impl(a, b);
+
+/// Sound outward-rounded forward division $a / b$.
+///
+/// ## Params
+/// - [a]: Dividend interval.
+/// - [b]: Divisor interval.
+///
+/// ## Returns
+/// Sound enclosing quotient `FloatInterval`.
+fiv_div(a: FloatInterval, b: FloatInterval) -> FloatInterval = fiv_div_impl(a, b);
+
+/// Exact forward IEEE 754-2019 NaN-propagating `minimum` (ordering `-0.0 < +0.0`).
+///
+/// ## Params
+/// - [a]: Left float interval.
+/// - [b]: Right float interval.
+///
+/// ## Returns
+/// Forward minimum `FloatInterval`.
+fiv_min(a: FloatInterval, b: FloatInterval) -> FloatInterval = fiv_min_impl(a, b);
+
+/// Exact forward IEEE 754-2019 NaN-propagating `maximum` (ordering `-0.0 < +0.0`).
+///
+/// ## Params
+/// - [a]: Left float interval.
+/// - [b]: Right float interval.
+///
+/// ## Returns
+/// Forward maximum `FloatInterval`.
+fiv_max(a: FloatInterval, b: FloatInterval) -> FloatInterval = fiv_max_impl(a, b);
+
+/// Formats a `FloatInterval` summary string (showing raw bit endpoints when bounded).
+///
+/// ## Params
+/// - [iv]: Float interval to format.
+///
+/// ## Returns
+/// Deterministic string representation of [iv].
+fiv_display(iv: FloatInterval) -> Utf8String = if !iv.has_bounds {
+  // Distinguish pure-NaN intervals from bottom when no non-NaN bounds exist.
+  if iv.may_nan then "{NaN}" else "empty"
+} else {
+  core = "[" ++ int_to_str(iv.lo_bits) ++ ", " ++ int_to_str(iv.hi_bits) ++ "]";
+  if iv.may_nan then core ++ " | NaN" else core
+};

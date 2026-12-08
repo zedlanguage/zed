@@ -1,0 +1,333 @@
+//! Unary linear bound tightening, constant comparisons, disequality checks, and shared active-row structures
+//! for `domains.acyclic_lin` (`domains.acyclic_lin_unary`).
+//!
+//! Factored out to keep the acyclic linear solver module hierarchy strictly acyclic while mirroring
+//! `eval_const_cmp`, `tighten_unary`, `exclude_int`, `check_diseq_if_all_singletons`, and `ActiveRow` from
+//! `acyclic_lin.rs` and `acyclic_lin_tree.rs`.
+
+import domains.bound.{Bound, bound_as_finite, bound_eq};
+
+import domains.congruence.{Congruence, cong_top};
+
+import domains.constraint.{CmpOp, LinearConstraint, LinearTerm, VarId, cmp_flip};
+
+import domains.core_rat.{
+  Rat,
+  rat_add,
+  rat_ceil,
+  rat_cmp,
+  rat_div,
+  rat_eq,
+  rat_floor,
+  rat_from_int,
+  rat_is_integer,
+  rat_is_negative,
+  rat_mul,
+  rat_sub,
+  rat_zero,
+};
+
+import domains.interval.{
+  Interval,
+  iv_as_singleton,
+  iv_at_least,
+  iv_at_most,
+  iv_closed,
+  iv_empty,
+  iv_is_empty,
+  iv_meet,
+  iv_singleton,
+  iv_top,
+};
+
+/// Optional normalized primitive integer equality $\sum_i a_i x_i = b$ with $\gcd(|a_i|) = 1$.
+///
+/// ## Variants
+/// - [#noIntEq]: Row is an inequality (not an equality).
+/// - [#someIntEq]: Primitive integer coefficients `coeffs` and integer right-hand side `rhs_int`.
+type OptIntEq = #noIntEq | #someIntEq(coeffs: [int], rhs_int: int);
+
+/// Reduced active multi-variable row with all singleton variables substituted out.
+///
+/// ## Fields
+/// - [terms]: Remaining non-singleton linear terms (at least two).
+/// - [op]: Relational comparison operator.
+/// - [rhs]: Adjusted exact rational right-hand side.
+/// - [int_eq]: Normalized primitive integer equality when `op == #eq`.
+struct ActiveRow { terms: [LinearTerm], op: CmpOp, rhs: Rat, int_eq: OptIntEq }
+
+/// Reads `bounds[idx]` with fallback `iv_empty()`.
+///
+/// ## Params
+/// - [bounds]: Per-variable interval table.
+/// - [idx]: Variable index.
+///
+/// ## Returns
+/// Interval at [idx], or `iv_empty()`.
+get_iv(bounds: [Interval], idx: int) -> Interval = bounds[idx] else #outOfBounds -> iv_empty();
+
+/// Linearly updates `bounds[idx] = iv` with zero `RC=2` fallback aliasing.
+///
+/// ## Params
+/// - [bounds]: Interval array consumed linearly.
+/// - [idx]: Target variable index.
+/// - [iv]: Replacement `Interval`.
+///
+/// ## Returns
+/// Updated interval array.
+set_iv(bounds: [Interval], idx: int, iv: Interval) -> [Interval] = if idx >= 0
+  && idx < bounds.len then (bounds.set(idx, iv) else #outOfBounds -> []) else bounds;
+
+/// Allocates an interval array of length [n] filled with [fill].
+///
+/// ## Params
+/// - [n]: Number of variables.
+/// - [fill]: Initial `Interval`.
+///
+/// ## Returns
+/// Initialized `[Interval]` array.
+repeat_iv(n: int, fill: Interval) -> [Interval] = loop i {
+  initial .out: [Interval] = [];
+  while i < n;
+  out' = out.push(fill);
+}.out;
+
+/// Reads `congs[idx]` with fallback `cong_top()`.
+///
+/// ## Params
+/// - [congs]: Per-variable congruence table.
+/// - [idx]: Variable index.
+///
+/// ## Returns
+/// Congruence at [idx], or `cong_top()`.
+get_cong(congs: [Congruence], idx: int) -> Congruence = congs[idx] else #outOfBounds -> cong_top();
+
+/// Linearly updates `congs[idx] = c` with zero `RC=2` fallback aliasing.
+///
+/// ## Params
+/// - [congs]: Congruence array consumed linearly.
+/// - [idx]: Target variable index.
+/// - [c]: Replacement `Congruence`.
+///
+/// ## Returns
+/// Updated congruence array.
+set_cong(congs: [Congruence], idx: int, c: Congruence) -> [Congruence] = if idx >= 0
+  && idx < congs.len then (congs.set(idx, c) else #outOfBounds -> []) else congs;
+
+/// Evaluates constant rational comparison $\text{lhs} \mathbin{\text{op}} \text{rhs}$.
+///
+/// ## Params
+/// - [lhs]: Left exact rational.
+/// - [op]: Comparison operator.
+/// - [rhs]: Right exact rational.
+///
+/// ## Returns
+/// `true` iff the comparison holds.
+eval_const_cmp(lhs: Rat, op: CmpOp, rhs: Rat) -> bool = match op {
+  #lt -> match rat_cmp(lhs, rhs) { #lt -> true, _ -> false },
+  #le -> match rat_cmp(lhs, rhs) { #gt -> false, _ -> true },
+  #eq -> rat_eq(lhs, rhs),
+  #ne -> !rat_eq(lhs, rhs),
+  #ge -> match rat_cmp(lhs, rhs) { #lt -> false, _ -> true },
+  #gt -> match rat_cmp(lhs, rhs) { #gt -> true, _ -> false },
+};
+
+/// Excludes integer [value] from endpoint positions of [iv] (returning `iv_empty()` on matching singletons,
+/// shrinking endpoint by 1 if matching `lo` or `hi`).
+///
+/// ## Params
+/// - [iv]: Integer interval.
+/// - [value]: Forbidden integer value.
+///
+/// ## Returns
+/// Sound tightened `Interval`.
+exclude_int(iv: Interval, value: int) -> Interval = match iv {
+  #empty -> #empty,
+  #range(lo, hi) -> {
+    // Only shrink endpoints; interior holes stay soundly over-approximated.
+    val_b: Bound = #finite(v: value);
+    if bound_eq(lo, val_b) && bound_eq(hi, val_b) { #empty } else if bound_eq(lo, val_b) {
+      iv_closed(#finite(v: value + 1), hi)
+    } else if bound_eq(hi, val_b) { iv_closed(lo, #finite(v: value - 1)) } else { iv }
+  },
+};
+
+/// Tightens `bounds[term.var]` for unary linear constraint
+/// $\text{coeff} \cdot x \mathbin{\text{op}} \text{rhs}$.
+///
+/// ## Params
+/// - [bounds]: Per-variable interval array consumed linearly.
+/// - [term]: Single variable linear term.
+/// - [op]: Comparison operator.
+/// - [rhs]: Exact rational right-hand side.
+///
+/// ## Returns
+/// Tuple `(updated_bounds, is_non_empty)`.
+tighten_unary(bounds: [Interval], term: LinearTerm, op: CmpOp, rhs: Rat) -> (
+  [Interval],
+  bool,
+) = match rat_div(rhs, term.coeff) {
+  #divByZero -> (bounds, eval_const_cmp(rat_zero(), op, rhs)),
+  ratio -> {
+    eff_op = if rat_is_negative(term.coeff) then cmp_flip(op) else op;
+    idx = term.var.id;
+    cur = get_iv(bounds, idx);
+    match eff_op {
+      #eq -> if !rat_is_integer(ratio) { (bounds, false) } else {
+        next = iv_meet(cur, iv_singleton(rat_floor(ratio)));
+        (set_iv(bounds, idx, next), !iv_is_empty(next))
+      },
+      #ne -> if !rat_is_integer(ratio) { (bounds, true) } else {
+        next = exclude_int(cur, rat_floor(ratio));
+        (set_iv(bounds, idx, next), !iv_is_empty(next))
+      },
+      #le -> {
+        next = iv_meet(cur, iv_at_most(rat_floor(ratio)));
+        (set_iv(bounds, idx, next), !iv_is_empty(next))
+      },
+      #lt -> {
+        hi = if rat_is_integer(ratio) then rat_floor(ratio) - 1 else rat_floor(ratio);
+        next = iv_meet(cur, iv_at_most(hi));
+        (set_iv(bounds, idx, next), !iv_is_empty(next))
+      },
+      #ge -> {
+        next = iv_meet(cur, iv_at_least(rat_ceil(ratio)));
+        (set_iv(bounds, idx, next), !iv_is_empty(next))
+      },
+      #gt -> {
+        lo = if rat_is_integer(ratio) then rat_ceil(ratio) + 1 else rat_ceil(ratio);
+        next = iv_meet(cur, iv_at_least(lo));
+        (set_iv(bounds, idx, next), !iv_is_empty(next))
+      },
+    }
+  },
+};
+
+/// Checks multi-variable disequality $\sum c_i x_i \ne \text{rhs}$ when every variable is already pinned to a
+/// singleton integer; returns `true` when any variable is non-singleton.
+///
+/// ## Params
+/// - [bounds]: Per-variable intervals.
+/// - [c]: Disequality `LinearConstraint`.
+///
+/// ## Returns
+/// `false` iff every variable is a singleton and the exact rational sum equals `c.rhs`.
+check_diseq_if_all_singletons(bounds: [Interval], c: LinearConstraint) -> bool {
+  // A disequality can only refute when every participating variable is fixed.
+  def_t = LinearTerm(var: VarId(id: 0), coeff: rat_zero());
+  res = loop i {
+    initial .sum = rat_zero();
+    initial .all_sing = true;
+    while all_sing && i < c.terms.len;
+    t = c.terms[i] else #outOfBounds -> def_t;
+    match iv_as_singleton(get_iv(bounds, t.var.id)) {
+      #none -> {
+        all_sing' = false;
+      },
+      v -> {
+        sum' = rat_add(sum, rat_mul(t.coeff, rat_from_int(v)));
+      },
+    };
+  };
+  if res.all_sing then !rat_eq(res.sum, c.rhs) else true
+}
+
+/// Optional exact rational endpoint (`Option<Rat>`).
+///
+/// ## Variants
+/// - [#none]: Infinite bound ($-\infty$ or $+\infty$).
+/// - [#some]: Finite exact rational endpoint `val`.
+type OptRat = #none | #some(val: Rat);
+
+/// Scaled interval rational endpoints `(lo, hi)` for a single term $c \cdot x$.
+///
+/// ## Fields
+/// - [lo]: Optional finite lower endpoint.
+/// - [hi]: Optional finite upper endpoint.
+struct ScaledRat { lo: OptRat, hi: OptRat }
+
+/// Scales an integer interval [iv] by exact rational coefficient [coeff], flipping endpoints when
+/// $\text{coeff} < 0$.
+///
+/// ## Params
+/// - [iv]: Integer interval.
+/// - [coeff]: Exact rational coefficient.
+///
+/// ## Returns
+/// [ScaledRat] lower and upper optional rational endpoints.
+scale_interval_rat(iv: Interval, coeff: Rat) -> ScaledRat = match iv {
+  #empty -> ScaledRat(lo: #none, hi: #none),
+  #range(lo, hi) -> {
+    // Negative coefficients reverse endpoint order when scaled.
+    r_lo: OptRat = match bound_as_finite(lo) {
+      #none -> #none,
+      n -> #some(val: rat_mul(rat_from_int(n), coeff)),
+    };
+    r_hi: OptRat = match bound_as_finite(hi) {
+      #none -> #none,
+      n -> #some(val: rat_mul(rat_from_int(n), coeff)),
+    };
+    if rat_is_negative(coeff) then ScaledRat(lo: r_hi, hi: r_lo) else ScaledRat(lo: r_lo, hi: r_hi)
+  },
+};
+
+/// Computes the exact finite sum of all terms EXCEPT the current term from aggregate `(fin_sum, inf_count)`
+/// and [self_val].
+///
+/// ## Params
+/// - [fin_sum]: Sum of all finite term endpoints.
+/// - [inf_count]: Number of infinite term endpoints.
+/// - [self_val]: Current term's endpoint.
+///
+/// ## Returns
+/// Finite sum of all other terms, or `#none` if any other term is infinite.
+other_bound_sum(fin_sum: Rat, inf_count: int, self_val: OptRat) -> OptRat = match self_val {
+  #some(v) -> if inf_count == 0 then #some(val: rat_sub(fin_sum, v)) else #none,
+  #none -> if inf_count == 1 then #some(val: fin_sum) else #none,
+};
+
+/// Incrementally updates aggregate `(fin_sum, inf_count)` when one term moves from [old_val] to [new_val] in
+/// $O(1)$.
+///
+/// ## Params
+/// - [fin_sum]: Current sum of finite endpoints.
+/// - [inf_count]: Current count of infinite endpoints.
+/// - [old_val]: Previous endpoint of the changed term.
+/// - [new_val]: Updated endpoint of the changed term.
+///
+/// ## Returns
+/// Tuple `(new_fin_sum, new_inf_count)`.
+update_bound_sum(fin_sum: Rat, inf_count: int, old_val: OptRat, new_val: OptRat) -> (Rat, int) {
+  (f1, c1) = match old_val {
+    #some(v) -> (rat_sub(fin_sum, v), inf_count),
+    #none -> (fin_sum, inf_count - 1),
+  };
+  match new_val { #some(v) -> (rat_add(f1, v), c1), #none -> (f1, c1 + 1) }
+}
+
+/// Returns a fresh `bounds` table initialized to `iv_top()` for [var_count] variables.
+///
+/// ## Params
+/// - [var_count]: Number of variables.
+///
+/// ## Returns
+/// Array of [var_count] top intervals.
+default_top_bounds(var_count: int) -> [Interval] = repeat_iv(var_count, iv_top());
+
+/// Typed fallback `LinearTerm` used for out-of-bounds array index defaults.
+///
+/// ## Returns
+/// Zero-coefficient fallback `LinearTerm`.
+empty_linear_term() -> LinearTerm = LinearTerm(var: VarId(id: 0), coeff: rat_zero());
+
+/// Typed fallback `LinearConstraint` whose `terms` carries exact type `[LinearTerm]`.
+///
+/// ## Returns
+/// Empty fallback `LinearConstraint`.
+empty_linear_constraint() -> LinearConstraint = LinearConstraint(terms: [], op: #eq, rhs: rat_zero());
+
+/// Typed fallback [ActiveRow] whose `terms` carries exact type `[LinearTerm]`.
+///
+/// ## Returns
+/// Empty fallback [ActiveRow].
+empty_active_row() -> ActiveRow = ActiveRow(terms: [], op: #eq, rhs: rat_zero(), int_eq: #noIntEq);

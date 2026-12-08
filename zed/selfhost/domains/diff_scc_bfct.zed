@@ -1,0 +1,365 @@
+//! Mixed-weight SCC negative-cycle detection and Johnson potential computation (`domains.diff_scc_bfct`).
+//!
+//! Mirrors `crates/zed-domains/src/diff_scc_bfct.rs` line-by-line in strictly $O(|C| + |E_C|)$ per
+//! mixed-weight SCC:
+//! 1. Tarjan SCC + topological pass on the non-positive subgraph $G_{\le 0}$: immediately extracts an exact
+//!    simple negative cycle via BFS whenever any $G_{\le 0}$ SCC contains a strictly negative edge, and
+//!    computes exact $G_{\le 0}$ potentials in one topological pass.
+//! 2. Single $O(|C| + |E_C|)$ verification scan over all internal edges: if any edge remains violated
+//!    ($\text{dist}[u] + w < \text{dist}[v]$), returns `refusal_coupled_dense_system` deterministically
+//!    instead of entering $\Theta(|C| \cdot |E_C|)$ relaxation.
+
+import domains.constraint.{VarId};
+
+import domains.core_ds.{SccResult, get_bool, get_int, repeat_bool, repeat_int, set_bool, set_int, tarjan_scc};
+
+import domains.diff_csr.{DiffUnsatWitness, SccFailure, WeightedCsr, build_weighted_csr};
+
+import domains.refusal.{refusal_coupled_dense_system};
+
+/// Local subgraph representation for a single mixed-weight SCC over local vertices $0 \dots k - 1$.
+///
+/// ## Fields
+/// - [adj]: All internal SCC edges as a local `WeightedCsr`.
+/// - [le0_from]: Source local indices of non-positive ($w \le 0$) internal edges.
+/// - [le0_to]: Target local indices of non-positive internal edges.
+/// - [le0_w]: Weights of non-positive internal edges.
+local struct LocalAdj { adj: WeightedCsr, le0_from: [int], le0_to: [int], le0_w: [int] }
+
+/// Extracts all internal edges and all non-positive ($w \le 0$) internal edges of SCC [cid].
+///
+/// ## Params
+/// - [csr]: Full forward weighted graph.
+/// - [comp_of]: Global `vertex -> scc_id` map.
+/// - [cid]: Target SCC id.
+/// - [comp]: Global vertex ids belonging to SCC [cid].
+/// - [local_idx]: Global `vertex -> local_slot` map within its SCC.
+///
+/// ## Returns
+/// [LocalAdj] storing local adjacency and $G_{\le 0}$ edge arrays.
+local build_local_adj(csr: WeightedCsr, comp_of: [int], cid: int, comp: [int], local_idx: [int]) -> LocalAdj {
+  k = comp.len;
+  collected = loop lu {
+    initial .af: [int] = [];
+    initial .at: [int] = [];
+    initial .aw: [int] = [];
+    initial .lf: [int] = [];
+    initial .lt: [int] = [];
+    initial .lw: [int] = [];
+    while lu < k;
+    u = get_int(comp, lu, 0);
+    st = get_int(csr.offsets, u, 0);
+    en = get_int(csr.offsets, u + 1, 0);
+    inner = loop {
+      initial e = st;
+      initial .af1 = af;
+      initial .at1 = at;
+      initial .aw1 = aw;
+      initial .lf1 = lf;
+      initial .lt1 = lt;
+      initial .lw1 = lw;
+      while e < en;
+      v = get_int(csr.graph.targets, e, 0);
+      if get_int(comp_of, v, -1) == cid {
+        lv = get_int(local_idx, v, 0);
+        w = get_int(csr.weights, e, 0);
+        af1' = af1.push(lu);
+        at1' = at1.push(lv);
+        aw1' = aw1.push(w);
+        if w <= 0 {
+          lf1' = lf1.push(lu);
+          lt1' = lt1.push(lv);
+          lw1' = lw1.push(w);
+        };
+      };
+      e' = e + 1;
+    };
+    af' = inner.af1;
+    at' = inner.at1;
+    aw' = inner.aw1;
+    lf' = inner.lf1;
+    lt' = inner.lt1;
+    lw' = inner.lw1;
+  };
+  LocalAdj(
+    adj: build_weighted_csr(k, collected.af, collected.at, collected.aw),
+    le0_from: collected.lf,
+    le0_to: collected.lt,
+    le0_w: collected.lw,
+  )
+}
+
+/// Checks in $O(|C| + |E_C|)$ whether any internal edge violates $\text{dist}[u] + w \ge \text{dist}[v]$.
+///
+/// ## Params
+/// - [adj]: Local SCC weighted graph.
+/// - `dist`: Candidate local potentials of length $k$.
+///
+/// ## Returns
+/// `true` iff at least one internal edge is violated.
+local has_violated_internal_edge(adj: WeightedCsr, dist: [int]) -> bool {
+  k = adj.graph.node_count;
+  loop lu {
+    initial .violated = false;
+    while !violated && lu < k;
+    du = get_int(dist, lu, 0);
+    st = get_int(adj.offsets, lu, 0);
+    en = get_int(adj.offsets, lu + 1, 0);
+    bad = loop {
+      initial e = st;
+      initial .found = false;
+      while !found && e < en;
+      lv = get_int(adj.graph.targets, e, 0);
+      w = get_int(adj.weights, e, 0);
+      if du + w < get_int(dist, lv, 0) {
+        found' = true;
+      };
+      e' = e + 1;
+    }.found;
+    if bad {
+      violated' = true;
+    };
+  }.violated
+}
+
+/// Runs BFS inside the $G_{\le 0}$ SCC of edge `neg_u -> neg_v` to extract a concrete simple negative cycle
+/// witness from [neg_v] back to [neg_u].
+///
+/// ## Params
+/// - [comp]: Global vertex ids of the enclosing SCC.
+/// - [le0_csr]: Non-positive subgraph `WeightedCsr`.
+/// - [sub_of]: $G_{\le 0}$ SCC id per local vertex.
+/// - [neg_u]: Local source of the strictly negative edge.
+/// - [neg_v]: Local target of the strictly negative edge.
+/// - [neg_w]: Weight of the strictly negative edge ($w < 0$).
+///
+/// ## Returns
+/// Verified `#negativeCycle` `DiffUnsatWitness`.
+local extract_le0_negative_cycle(
+  comp: [int],
+  le0_csr: WeightedCsr,
+  sub_of: [int],
+  neg_u: int,
+  neg_v: int,
+  neg_w: int,
+) -> DiffUnsatWitness {
+  target_scc = get_int(sub_of, neg_u, -1);
+  k = comp.len;
+  // BFS from neg_v to neg_u restricted to target_scc using an index-head queue.
+  bfs = loop {
+    initial q: [int] = [neg_v];
+    initial q_head = 0;
+    initial seen = set_bool(repeat_bool(k, false), neg_v, true);
+    initial .prev_u = repeat_int(k, -1);
+    initial .prev_w = repeat_int(k, 0);
+    initial done = false;
+    while !done && q_head < q.len;
+    u = get_int(q, q_head, 0);
+    q_head' = q_head + 1;
+    if u == neg_u {
+      done' = true;
+    } else {
+      st = get_int(le0_csr.offsets, u, 0);
+      en = get_int(le0_csr.offsets, u + 1, 0);
+      exp = loop {
+        initial e = st;
+        initial .q1 = q;
+        initial .s1 = seen;
+        initial .pu1 = prev_u;
+        initial .pw1 = prev_w;
+        while e < en;
+        v = get_int(le0_csr.graph.targets, e, 0);
+        if get_int(sub_of, v, -1) == target_scc && !get_bool(s1, v, false) {
+          w = get_int(le0_csr.weights, e, 0);
+          s1' = set_bool(s1, v, true);
+          pu1' = set_int(pu1, v, u);
+          pw1' = set_int(pw1, v, w);
+          q1' = q1.push(v);
+        };
+        e' = e + 1;
+      };
+      q' = exp.q1;
+      seen' = exp.s1;
+      prev_u' = exp.pu1;
+      prev_w' = exp.pw1;
+    };
+  };
+  // Reconstruct cycle path in reverse from neg_u back to neg_v, then reverse to forward order.
+  traced = loop {
+    initial cur = neg_u;
+    initial .rev_nodes: [VarId] = [];
+    initial .total_w = neg_w;
+    initial stop = false;
+    while !stop && cur != neg_v;
+    rev_nodes' = rev_nodes.push(VarId(id: get_int(comp, cur, 0)));
+    pu = get_int(bfs.prev_u, cur, -1);
+    if pu < 0 {
+      stop' = true;
+    } else {
+      total_w' = total_w + get_int(bfs.prev_w, cur, 0);
+      cur' = pu;
+    };
+  };
+  rev_full = traced.rev_nodes.push(VarId(id: get_int(comp, neg_v, 0)));
+  cycle = loop i {
+    initial .out: [VarId] = [];
+    while i < rev_full.len;
+    idx = rev_full.len - 1 - i;
+    v = rev_full[idx] else #outOfBounds -> VarId(id: 0);
+    out' = out.push(v);
+  }.out;
+  #negativeCycle(cycle:, total_weight: traced.total_w)
+}
+
+/// Outcome of the $O(|C| + |E_C|)$ non-positive-subgraph phase.
+///
+/// ## Variants
+/// - [#phaseOk]: Exact $G_{\le 0}$ potentials `dist`.
+/// - [#phaseWitness]: Extracted negative cycle `witness`.
+local type NonPosPhaseOut = #phaseOk(dist: [int]) | #phaseWitness(witness: DiffUnsatWitness);
+
+/// Relaxes potentials topologically over a $G_{\le 0}$ condensation DAG (all intra-SCC edges have weight
+/// $0$).
+///
+/// ## Params
+/// - [scc]: Tarjan SCC decomposition of $G_{\le 0}$.
+/// - [le0_csr]: Non-positive subgraph `WeightedCsr`.
+/// - [dist0]: Initial zero potentials of length $k$.
+///
+/// ## Returns
+/// Relaxed $G_{\le 0}$ potentials.
+local relax_le0_dag(scc: SccResult, le0_csr: WeightedCsr, dist0: [int]) -> [int] {
+  total = scc.comp_count;
+  loop step {
+    initial .dist = dist0;
+    while step < total;
+    sub_id = total - 1 - step;
+    c_start = get_int(scc.comp_offsets, sub_id, 0);
+    c_end = get_int(scc.comp_offsets, sub_id + 1, 0);
+    // Unify every vertex in a multi-node 0-weight SCC to its minimum potential.
+    dist1 = if c_end - c_start > 1 {
+      min_d = loop {
+        initial p = c_start + 1;
+        initial .md = get_int(dist, get_int(scc.comp_nodes, c_start, 0), 0);
+        while p < c_end;
+        d = get_int(dist, get_int(scc.comp_nodes, p, 0), 0);
+        if d < md {
+          md' = d;
+        };
+        p' = p + 1;
+      }.md;
+      loop {
+        initial p = c_start;
+        initial .d_arr = dist;
+        while p < c_end;
+        d_arr' = set_int(d_arr, get_int(scc.comp_nodes, p, 0), min_d);
+        p' = p + 1;
+      }.d_arr
+    } else { dist };
+    // Relax all outgoing inter-SCC non-positive edges from this component.
+    dist' = loop {
+      initial p = c_start;
+      initial .d_arr = dist1;
+      while p < c_end;
+      lu = get_int(scc.comp_nodes, p, 0);
+      du = get_int(d_arr, lu, 0);
+      st = get_int(le0_csr.offsets, lu, 0);
+      en = get_int(le0_csr.offsets, lu + 1, 0);
+      d_arr' = loop {
+        initial e = st;
+        initial .da = d_arr;
+        while e < en;
+        lv = get_int(le0_csr.graph.targets, e, 0);
+        if get_int(scc.component_of, lv, -1) != sub_id {
+          cand = du + get_int(le0_csr.weights, e, 0);
+          if cand < get_int(da, lv, 0) {
+            da' = set_int(da, lv, cand);
+          };
+        };
+        e' = e + 1;
+      }.da;
+      p' = p + 1;
+    }.d_arr;
+  }.dist
+}
+
+/// Runs the $O(|C| + |E_C|)$ Tarjan SCC check and topological relaxation on $G_{\le 0}$.
+///
+/// ## Params
+/// - [comp]: Global vertex ids of the enclosing SCC.
+/// - [local_adj]: Local adjacency and $G_{\le 0}$ edge lists.
+///
+/// ## Returns
+/// [NonPosPhaseOut] carrying either valid $G_{\le 0}$ potentials or a negative-cycle witness.
+local propagate_non_positive_phase(comp: [int], local_adj: LocalAdj) -> NonPosPhaseOut {
+  k = comp.len;
+  le0_csr = build_weighted_csr(k, local_adj.le0_from, local_adj.le0_to, local_adj.le0_w);
+  scc = tarjan_scc(le0_csr.graph);
+  // Check whether any G_{<=0} SCC contains a strictly negative internal edge.
+  neg_hit = loop i {
+    initial .hit = -1;
+    while hit < 0 && i < local_adj.le0_from.len;
+    lu = get_int(local_adj.le0_from, i, 0);
+    lv = get_int(local_adj.le0_to, i, 0);
+    w = get_int(local_adj.le0_w, i, 0);
+    if w < 0 && get_int(scc.component_of, lu, -1) == get_int(scc.component_of, lv, -2) {
+      hit' = i;
+    };
+  }.hit;
+  if neg_hit >= 0 {
+    lu = get_int(local_adj.le0_from, neg_hit, 0);
+    lv = get_int(local_adj.le0_to, neg_hit, 0);
+    w = get_int(local_adj.le0_w, neg_hit, 0);
+    #phaseWitness(witness: extract_le0_negative_cycle(comp, le0_csr, scc.component_of, lu, lv, w))
+  } else { #phaseOk(dist: relax_le0_dag(scc, le0_csr, repeat_int(k, 0))) }
+}
+
+/// Outcome of [solve_mixed_scc].
+///
+/// ## Variants
+/// - [#mixedOk]: Updated global Johnson `potentials` array.
+/// - [#mixedErr]: Negative-cycle witness or structural refusal.
+type MixedSccOut = #mixedOk(potentials: [int]) | #mixedErr(failure: SccFailure);
+
+/// Solves a mixed-weight SCC [comp] in strictly $O(|C| + |E_C|)$ for either valid Johnson potentials
+/// ($\text{dist}[u] + w \ge \text{dist}[v]$ for every internal edge), an exact negative cycle in $G_{\le 0}$,
+/// or `refusal_coupled_dense_system`.
+///
+/// ## Params
+/// - [csr]: Full forward `WeightedCsr`.
+/// - [comp_of]: Global `vertex -> scc_id` map.
+/// - [cid]: Active SCC id.
+/// - [comp]: Global vertex ids belonging to SCC [cid].
+/// - [local_idx]: Global `vertex -> local_slot` map.
+/// - `potentials`: Global Johnson potential array consumed linearly.
+///
+/// ## Returns
+/// [MixedSccOut] with updated `potentials` or an `SccFailure`.
+solve_mixed_scc(
+  csr: WeightedCsr,
+  comp_of: [int],
+  cid: int,
+  comp: [int],
+  local_idx: [int],
+  potentials: [int],
+) -> MixedSccOut {
+  local_adj = build_local_adj(csr, comp_of, cid, comp, local_idx);
+  match propagate_non_positive_phase(comp, local_adj) {
+    #phaseWitness(w) -> #mixedErr(failure: #sccWitness(witness: w)),
+    #phaseOk(dist) -> if has_violated_internal_edge(local_adj.adj, dist) {
+      #mixedErr(
+        failure: #sccRefused(
+          err: refusal_coupled_dense_system("mixed-sign SCC not resolved by non-positive-subgraph pass"),
+        ),
+      )
+    } else {
+      pots1 = loop li {
+        initial .ps = potentials;
+        while li < comp.len;
+        u = get_int(comp, li, 0);
+        ps' = set_int(ps, u, get_int(dist, li, 0));
+      }.ps;
+      #mixedOk(potentials: pots1)
+    },
+  }
+}

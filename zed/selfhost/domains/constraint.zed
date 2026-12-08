@@ -1,0 +1,371 @@
+//! Canonical relational constraint IR shared by difference-constraint, UTVPI, acyclic linear, and backward
+//! preimage solvers (`domains.constraint`).
+//!
+//! Mirrors `crates/zed-domains/src/constraint.rs` line-by-line, defining variable handles ([VarId]),
+//! comparison operators ([CmpOp]), difference constraints ([DiffConstraint]), UTVPI constraints
+//! ([UtvpiConstraint]), and canonical sorted linear constraints ([LinearTerm], [LinearConstraint]).
+
+import domains.core_ds.{get_int};
+
+import domains.core_num.{int_to_str};
+
+import domains.core_rat.{Rat, rat_add, rat_is_zero};
+
+/// Compact zero-based variable identifier for relational domain constraints.
+///
+/// ## Fields
+/// - [id]: Zero-based non-negative variable index.
+struct VarId { id: int }
+
+/// Constructs a [VarId] from a zero-based variable index.
+///
+/// ## Params
+/// - [id]: Zero-based variable index.
+///
+/// ## Returns
+/// Constructed [VarId].
+var_id(id: int) -> VarId = VarId(id:);
+
+/// Formats [v] matching Rust's `Display for VarId` (`"v{id}"`).
+///
+/// ## Params
+/// - [v]: Variable identifier.
+///
+/// ## Returns
+/// Formatted string `"v<id>"`.
+var_display(v: VarId) -> Utf8String = "v" ++ int_to_str(v.id);
+
+/// Comparison operator for scalar and linear constraints.
+///
+/// ## Variants
+/// - [#lt]: Strict less-than ($<$).
+/// - [#le]: Less-than-or-equal ($\le$).
+/// - [#eq]: Exact equality ($=$).
+/// - [#ne]: Disequality ($\ne$).
+/// - [#ge]: Greater-than-or-equal ($\ge$).
+/// - [#gt]: Strict greater-than ($>$).
+type CmpOp = #lt | #le | #eq | #ne | #ge | #gt;
+
+/// Flips operand direction ($a \mathbin{\text{op}} b \iff b \mathbin{\text{flip}(\text{op})} a$).
+///
+/// ## Params
+/// - [op]: Comparison operator.
+///
+/// ## Returns
+/// Direction-flipped [CmpOp].
+cmp_flip(op: CmpOp) -> CmpOp = match op {
+  #lt -> #gt,
+  #le -> #ge,
+  #eq -> #eq,
+  #ne -> #ne,
+  #ge -> #le,
+  #gt -> #lt,
+};
+
+/// Logical negation ($\neg(a \mathbin{\text{op}} b) \iff a \mathbin{\text{negate}(\text{op})} b$).
+///
+/// ## Params
+/// - [op]: Comparison operator.
+///
+/// ## Returns
+/// Logically negated [CmpOp].
+cmp_negate(op: CmpOp) -> CmpOp = match op {
+  #lt -> #ge,
+  #le -> #gt,
+  #eq -> #ne,
+  #ne -> #eq,
+  #ge -> #lt,
+  #gt -> #le,
+};
+
+/// Returns `true` iff two [CmpOp] operators are identical.
+///
+/// ## Params
+/// - [a]: Left operator.
+/// - [b]: Right operator.
+///
+/// ## Returns
+/// `true` when [a] and [b] name the same operator.
+cmp_eq(a: CmpOp, b: CmpOp) -> bool = match a {
+  #lt -> match b { #lt -> true, _ -> false },
+  #le -> match b { #le -> true, _ -> false },
+  #eq -> match b { #eq -> true, _ -> false },
+  #ne -> match b { #ne -> true, _ -> false },
+  #ge -> match b { #ge -> true, _ -> false },
+  #gt -> match b { #gt -> true, _ -> false },
+};
+
+// --- Difference Constraints (`DiffConstraint`) ---
+
+/// Difference constraint $\text{to} - \text{from} \le \text{bound}$ or unary bound ($x \le c$ / $x \ge c$).
+///
+/// ## Variants
+/// - [#diff]: Binary difference $\text{to} - \text{from} \le \text{bound}$.
+/// - [#upper]: Unary upper bound $\text{var} \le \text{bound}$.
+/// - [#lower]: Unary lower bound $\text{var} \ge \text{bound}$.
+type DiffConstraint = #diff(to: VarId, from: VarId, bound: int)
+  | #upper(var: VarId, bound: int)
+  | #lower(var: VarId, bound: int);
+
+/// Constructs the binary difference constraint $\text{to} - \text{from} \le \text{bound}$.
+///
+/// ## Params
+/// - [to]: Left-hand variable.
+/// - [from]: Subtracted variable.
+/// - [bound]: Inclusive integer upper bound.
+///
+/// ## Returns
+/// [DiffConstraint] tagged [#diff].
+diff_constraint_diff(to: VarId, from: VarId, bound: int) -> DiffConstraint = #diff(to:, from:, bound:);
+
+/// Constructs the unary upper bound constraint $\text{var} \le \text{bound}$.
+///
+/// ## Params
+/// - [var]: Constrained variable.
+/// - [bound]: Inclusive integer upper bound.
+///
+/// ## Returns
+/// [DiffConstraint] tagged [#upper].
+diff_constraint_upper(var: VarId, bound: int) -> DiffConstraint = #upper(var:, bound:);
+
+/// Constructs the unary lower bound constraint $\text{var} \ge \text{bound}$.
+///
+/// ## Params
+/// - [var]: Constrained variable.
+/// - [bound]: Inclusive integer lower bound.
+///
+/// ## Returns
+/// [DiffConstraint] tagged [#lower].
+diff_constraint_lower(var: VarId, bound: int) -> DiffConstraint = #lower(var:, bound:);
+
+// --- Unit Two-Variable Per Inequality Constraints (`UtvpiConstraint`) ---
+
+/// Unit Two-Variable Per Inequality (UTVPI) constraint over integers ($\pm x \pm y \le c$).
+///
+/// ## Variants
+/// - [#utvDiff]: $x - y \le \text{bound}$.
+/// - [#utvSum]: $x + y \le \text{bound}$ (canonicalized with $x \le y$).
+/// - [#utvNegSum]: $-x - y \le \text{bound}$ (canonicalized with $x \le y$).
+/// - [#utvUpper]: Unary upper bound $\text{var} \le \text{bound}$.
+/// - [#utvLower]: Unary lower bound $\text{var} \ge \text{bound}$.
+type UtvpiConstraint = #utvDiff(x: VarId, y: VarId, bound: int)
+  | #utvSum(x: VarId, y: VarId, bound: int)
+  | #utvNegSum(x: VarId, y: VarId, bound: int)
+  | #utvUpper(var: VarId, bound: int)
+  | #utvLower(var: VarId, bound: int);
+
+/// Constructs canonical $x - y \le \text{bound}$.
+///
+/// ## Params
+/// - [x]: Positive variable.
+/// - [y]: Negative variable.
+/// - [bound]: Inclusive integer upper bound.
+///
+/// ## Returns
+/// Canonical [UtvpiConstraint].
+utvpi_diff(x: VarId, y: VarId, bound: int) -> UtvpiConstraint = #utvDiff(x:, y:, bound:);
+
+/// Constructs canonical $x + y \le \text{bound}$ with $x \le y$ ordered deterministically.
+///
+/// ## Params
+/// - [x]: First variable.
+/// - [y]: Second variable.
+/// - [bound]: Inclusive integer upper bound.
+///
+/// ## Returns
+/// Canonical [UtvpiConstraint].
+utvpi_sum(x: VarId, y: VarId, bound: int) -> UtvpiConstraint = if x.id <= y.id then #utvSum(
+  x:,
+  y:,
+  bound:,
+) else #utvSum(x: y, y: x, bound:);
+
+/// Constructs canonical $-x - y \le \text{bound}$ with $x \le y$ ordered deterministically.
+///
+/// ## Params
+/// - [x]: First variable.
+/// - [y]: Second variable.
+/// - [bound]: Inclusive integer upper bound on $-x - y$.
+///
+/// ## Returns
+/// Canonical [UtvpiConstraint].
+utvpi_neg_sum(x: VarId, y: VarId, bound: int) -> UtvpiConstraint = if x.id <= y.id then #utvNegSum(
+  x:,
+  y:,
+  bound:,
+) else #utvNegSum(x: y, y: x, bound:);
+
+/// Constructs canonical unary upper bound $\text{var} \le \text{bound}$.
+///
+/// ## Params
+/// - [var]: Constrained variable.
+/// - [bound]: Inclusive upper bound.
+///
+/// ## Returns
+/// Canonical [UtvpiConstraint].
+utvpi_upper(var: VarId, bound: int) -> UtvpiConstraint = #utvUpper(var:, bound:);
+
+/// Constructs canonical unary lower bound $\text{var} \ge \text{bound}$.
+///
+/// ## Params
+/// - [var]: Constrained variable.
+/// - [bound]: Inclusive lower bound.
+///
+/// ## Returns
+/// Canonical [UtvpiConstraint].
+utvpi_lower(var: VarId, bound: int) -> UtvpiConstraint = #utvLower(var:, bound:);
+
+/// Evaluates whether integer assignment [model] satisfies UTVPI constraint [c].
+///
+/// ## Params
+/// - [c]: UTVPI constraint to check.
+/// - [model]: Per-variable integer assignment indexed by `VarId.id`.
+///
+/// ## Returns
+/// `true` iff [model] satisfies [c].
+utvpi_satisfied_by(c: UtvpiConstraint, model: [int]) -> bool = match c {
+  #utvDiff(x, y, bound) -> get_int(model, x.id, 0) - get_int(model, y.id, 0) <= bound,
+  #utvSum(x, y, bound) -> get_int(model, x.id, 0) + get_int(model, y.id, 0) <= bound,
+  #utvNegSum(x, y, bound) -> -get_int(model, x.id, 0) - get_int(model, y.id, 0) <= bound,
+  #utvUpper(var, bound) -> get_int(model, var.id, 0) <= bound,
+  #utvLower(var, bound) -> get_int(model, var.id, 0) >= bound,
+};
+
+// --- Canonical Linear Constraints (`LinearTerm`, `LinearConstraint`) ---
+
+/// Single linear term $\text{coeff} \cdot \text{var}$ with exact rational coefficient.
+///
+/// ## Fields
+/// - [var]: Variable identifier.
+/// - [coeff]: Exact rational coefficient.
+struct LinearTerm { var: VarId, coeff: Rat }
+
+/// Canonical linear constraint $\sum_i (\text{coeff}_i \cdot \text{var}_i) \mathbin{\text{op}} \text{rhs}$.
+///
+/// Invariant: [terms] are strictly sorted ascending by `var.id` with no duplicate variables and no zero
+/// coefficients.
+///
+/// ## Fields
+/// - [terms]: Canonical sorted nonzero terms.
+/// - [op]: Comparison operator.
+/// - [rhs]: Exact rational right-hand side.
+struct LinearConstraint { terms: [LinearTerm], op: CmpOp, rhs: Rat }
+
+/// Reads `terms[idx]` with a deterministic fallback term when out of range.
+///
+/// ## Params
+/// - [terms]: Term array.
+/// - [idx]: Zero-based slot index.
+///
+/// ## Returns
+/// [LinearTerm] at [idx].
+local get_term(terms: [LinearTerm], idx: int) -> LinearTerm = terms[idx]
+  else #outOfBounds -> LinearTerm(var: VarId(id: 0), coeff: Rat(num: 0, den: 1));
+
+/// Merges two [LinearTerm] slices sorted by `var.id` in $O(|a| + |b|)$.
+///
+/// ## Params
+/// - [a]: Left sorted term slice.
+/// - [b]: Right sorted term slice.
+///
+/// ## Returns
+/// Merged ascending term array.
+local merge_terms(a: [LinearTerm], b: [LinearTerm]) -> [LinearTerm] {
+  st = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [LinearTerm] = [];
+    while i < a.len && j < b.len;
+    ta = get_term(a, i);
+    tb = get_term(b, j);
+    if ta.var.id <= tb.var.id {
+      out' = out.push(ta);
+      i' = i + 1;
+    } else {
+      out' = out.push(tb);
+      j' = j + 1;
+    };
+  };
+  t1 = loop {
+    initial k = st.i;
+    initial .out = st.out;
+    while k < a.len;
+    out' = out.push(get_term(a, k));
+    k' = k + 1;
+  }.out;
+  loop {
+    initial k = st.j;
+    initial .out = t1;
+    while k < b.len;
+    out' = out.push(get_term(b, k));
+    k' = k + 1;
+  }.out
+}
+
+/// Sorts [LinearTerm] entries by ascending `var.id` via bottom-up merge sort in $O(k \log k)$.
+///
+/// ## Params
+/// - [raw]: Unsorted term array.
+///
+/// ## Returns
+/// Sorted term array.
+local sort_terms(raw: [LinearTerm]) -> [LinearTerm] = if raw.len <= 1 { raw } else {
+  n = raw.len;
+  loop {
+    initial width = 1;
+    initial .cur = raw;
+    while width < n;
+    next = loop {
+      initial start = 0;
+      initial .acc: [LinearTerm] = [];
+      while start < n;
+      mid = min(start + width, n);
+      end = min(start + 2 * width, n);
+      merged = merge_terms(cur.slice(start, mid), cur.slice(mid, end));
+      acc' = loop k {
+        initial .dst = acc;
+        while k < merged.len;
+        dst' = dst.push(get_term(merged, k));
+      }.dst;
+      start' = start + 2 * width;
+    }.acc;
+    cur' = next;
+    width' = width * 2;
+  }.cur
+};
+
+/// Constructs a canonical [LinearConstraint] by sorting terms by [VarId], merging duplicate variables via
+/// exact rational addition, and dropping zero coefficients.
+///
+/// ## Params
+/// - [raw_terms]: Raw unsorted terms (may contain duplicates or zeros).
+/// - [op]: Comparison operator.
+/// - [rhs]: Exact rational right-hand side.
+///
+/// ## Returns
+/// Canonical [LinearConstraint].
+linear_constraint_new(raw_terms: [LinearTerm], op: CmpOp, rhs: Rat) -> LinearConstraint {
+  sorted = sort_terms(raw_terms);
+  // Coalesce adjacent duplicate variables and drop terms summing to zero.
+  merged = loop i {
+    initial .acc: [LinearTerm] = [];
+    while i < sorted.len;
+    t = get_term(sorted, i);
+    if acc.len > 0 && get_term(acc, acc.len - 1).var.id == t.var.id {
+      prev = get_term(acc, acc.len - 1);
+      sum_c = rat_add(prev.coeff, t.coeff);
+      acc' = acc.set(acc.len - 1, LinearTerm(var: prev.var, coeff: sum_c)) else #outOfBounds -> [];
+    } else {
+      acc' = acc.push(t);
+    };
+  }.acc;
+  nonzero = loop i {
+    initial .out: [LinearTerm] = [];
+    while i < merged.len;
+    t = get_term(merged, i);
+    if !rat_is_zero(t.coeff) {
+      out' = out.push(t);
+    };
+  }.out;
+  LinearConstraint(terms: nonzero, op:, rhs:)
+}

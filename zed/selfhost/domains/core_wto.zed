@@ -1,0 +1,350 @@
+//! Almost-linear $O((V + E)\,\alpha(V))$ Bourdoncle Weak Topological Ordering (WTO) via Ramalingam
+//! loop-nesting forests (`domains.core_wto`), matching `crates/zed-ds/src/wto.rs` bit-for-bit for standalone
+//! `SyntaxMode::DotAssign` compilation prior to `selfhost.ds` wiring.
+//!
+//! Represents the recursive WTO forest as a flat arena (`WtoForest`) so deep loop towers never overflow the
+//! call stack and every traversal runs strictly iteratively.
+
+import domains.core_ds.{DiGraph, get_bool, get_int, iota_int, repeat_bool, repeat_int, set_bool, set_int};
+
+import domains.core_uf_heap.{UnionFind, uf_find, uf_new, uf_union};
+
+import domains.core_wto_dfs.{DfsForest, dfs_builder_new, dfs_finish, dfs_visit_root};
+
+/// Flat arena encoding a hierarchical Bourdoncle Weak Topological Ordering.
+///
+/// Each element `idx` in `0..elem_head.len` is either an acyclic vertex (`elem_is_comp[idx] == false`) or a
+/// strongly connected component headed by `elem_head[idx]` whose child WTO element indices form an intrusive
+/// linked list (`child_head[idx]` -> `elem_next[...]`) in exact Bourdoncle order.
+///
+/// ## Fields
+/// - [root_head]: First top-level WTO element index (`-1` when empty).
+/// - [elem_head]: Vertex id represented by each WTO element.
+/// - [elem_is_comp]: `true` when the element is a component, `false` when an acyclic vertex.
+/// - [elem_next]: Intrusive sibling next pointer (`-1` at end of sibling sequence).
+/// - [child_head]: First child WTO element index of a component body (`-1` if empty/vertex).
+struct WtoForest {
+  root_head: int,
+  elem_head: [int],
+  elem_is_comp: [bool],
+  elem_next: [int],
+  child_head: [int],
+}
+
+/// State for Ramalingam's bottom-up loop-nesting forest contraction.
+///
+/// ## Fields
+/// - [uf]: Union-find contracting discovered loop bodies into their header.
+/// - [header_of]: Representative loop header for each `uf` root.
+/// - [loop_parent]: Immediate enclosing loop header preorder (`0` = top-level).
+/// - [is_header]: `true` iff preorder `h` heads a nontrivial SCC / self-loop.
+/// - [in_body]: Generation stamp marking membership in the active header's body.
+/// - [act_head]: Activated cross-edge list heads indexed by header preorder.
+/// - [act_p]: Activated cross-edge source pool.
+/// - [act_next]: Activated cross-edge next pointer pool.
+local struct LoopNestState {
+  uf: UnionFind,
+  header_of: [int],
+  loop_parent: [int],
+  is_header: [bool],
+  in_body: [int],
+  act_head: [int],
+  act_p: [int],
+  act_next: [int],
+}
+
+/// Initializes a [LoopNestState] for [k] discovered DFS vertices.
+///
+/// ## Params
+/// - [k]: Number of reachable DFS vertices.
+///
+/// ## Returns
+/// Fresh [LoopNestState].
+local nest_new(k: int) -> LoopNestState {
+  len = k + 1;
+  LoopNestState(
+    uf: uf_new(len),
+    header_of: iota_int(len),
+    loop_parent: repeat_int(len, 0),
+    is_header: repeat_bool(len, false),
+    in_body: repeat_int(len, 0),
+    act_head: repeat_int(len, 0),
+    act_p: [0],
+    act_next: [0],
+  )
+}
+
+/// Enqueues loop-body candidate [cand]'s current header into [body] if not yet stamped.
+///
+/// ## Params
+/// - [uf]: Current contraction union-find.
+/// - [header_of]: Root-to-header map.
+/// - [in_body]: Per-header body stamp table.
+/// - [body]: Current BFS queue of loop-body members.
+/// - [cand]: Candidate preorder number.
+/// - [h]: Current header preorder number.
+///
+/// ## Returns
+/// Tuple `(uf, in_body, body)`.
+local nest_enqueue(uf: UnionFind, header_of: [int], in_body: [int], body: [int], cand: int, h: int) -> (
+  UnionFind,
+  [int],
+  [int],
+) {
+  f = uf_find(uf, cand);
+  rep = get_int(header_of, f.root, 0);
+  if rep != h && get_int(in_body, rep, 0) != h then (f.uf, set_int(in_body, rep, h), body.push(rep)) else (
+    f.uf,
+    in_body,
+    body,
+  )
+}
+
+/// Expands backward reachability inside [h]'s subtree and contracts its discovered loop body.
+///
+/// ## Params
+/// - [st]: Base loop-nesting state.
+/// - [uf0]: Union-find after seeding back-edges.
+/// - [ib0]: Body stamp table after seeding.
+/// - [body0]: Initial non-empty loop-body queue.
+/// - [ih0]: Header flags prior to marking [h].
+/// - [act_head]: Activated cross-edge heads.
+/// - [act_p]: Activated cross-edge sources.
+/// - [act_next]: Activated cross-edge next links.
+/// - [h]: Active loop header preorder.
+/// - [dfs]: Completed `DfsForest`.
+///
+/// ## Returns
+/// Updated [LoopNestState] with [h]'s body contracted.
+local nest_expand_and_contract(
+  st: LoopNestState,
+  uf0: UnionFind,
+  ib0: [int],
+  body0: [int],
+  ih0: [bool],
+  act_head: [int],
+  act_p: [int],
+  act_next: [int],
+  h: int,
+  dfs: DfsForest,
+) -> LoopNestState {
+  ih1 = set_bool(ih0, h, true);
+  // 3. Backward reachability inside h's subtree via tree parents + active cross-edges.
+  reach = loop {
+    initial qi = 0;
+    initial .uf = uf0;
+    initial .ib = ib0;
+    initial .body = body0;
+    while qi < body.len;
+    cur = get_int(body, qi, 0);
+    par = get_int(dfs.parent, cur, 0);
+    (u1, ib1, b1) = if par != 0 && par != h then nest_enqueue(uf, st.header_of, ib, body, par, h) else (
+      uf,
+      ib,
+      body,
+    );
+    xwalk = loop {
+      initial x_idx = get_int(act_head, cur, 0);
+      initial .ux = u1;
+      initial .ibx = ib1;
+      initial .bx = b1;
+      while x_idx != 0;
+      p_dfn = get_int(act_p, x_idx, 0);
+      (ux2, ibx2, bx2) = nest_enqueue(ux, st.header_of, ibx, bx, p_dfn, h);
+      ux' = ux2;
+      ibx' = ibx2;
+      bx' = bx2;
+      x_idx' = get_int(act_next, x_idx, 0);
+    };
+    uf' = xwalk.ux;
+    ib' = xwalk.ibx;
+    body' = xwalk.bx;
+    qi' = qi + 1;
+  };
+  // 4. Contract discovered loop body into h and record loop-nesting parent.
+  fin = loop i {
+    initial .uf = reach.uf;
+    initial .ho = st.header_of;
+    initial .lp = st.loop_parent;
+    while i < reach.body.len;
+    member = get_int(reach.body, i, 0);
+    un = uf_union(uf, h, member);
+    uf' = un.uf;
+    ho' = set_int(ho, un.root, h);
+    lp' = set_int(lp, member, h);
+  };
+  LoopNestState(
+    uf: fin.uf,
+    header_of: fin.ho,
+    loop_parent: fin.lp,
+    is_header: ih1,
+    in_body: reach.ib,
+    act_head:,
+    act_p:,
+    act_next:,
+  )
+}
+
+/// Processes candidate header [h] in reverse DFS preorder, activating LCA cross-edges and contracting its
+/// loop body when back-edges exist.
+///
+/// ## Params
+/// - [st]: Current loop-nesting state.
+/// - [h]: Candidate header preorder number ($1 \le h \le k$).
+/// - [dfs]: Completed `DfsForest`.
+///
+/// ## Returns
+/// Updated [LoopNestState].
+local nest_process_header(st: LoopNestState, h: int, dfs: DfsForest) -> LoopNestState {
+  // 1. Activate cross-edges p -> y whose LCA_T(p, y) == h onto find_header(y).
+  act = loop {
+    initial c_idx = get_int(dfs.cross_head, h, 0);
+    initial .uf = st.uf;
+    initial .ah = st.act_head;
+    initial .ap = st.act_p;
+    initial .an = st.act_next;
+    while c_idx != 0;
+    p_dfn = get_int(dfs.cross_p, c_idx, 0);
+    y_dfn = get_int(dfs.cross_y, c_idx, 0);
+    f = uf_find(uf, y_dfn);
+    y_top = get_int(st.header_of, f.root, 0);
+    nid = ap.len;
+    uf' = f.uf;
+    ap' = ap.push(p_dfn);
+    an' = an.push(get_int(ah, y_top, 0));
+    ah' = set_int(ah, y_top, nid);
+    c_idx' = get_int(dfs.cross_next, c_idx, 0);
+  };
+  // 2. Seed body from back-edges p -> h (self-loop marks h as a header).
+  seed = loop {
+    initial b_idx = get_int(dfs.back_head, h, 0);
+    initial .uf = act.uf;
+    initial .ib = st.in_body;
+    initial .body: [int] = [];
+    initial .ih = st.is_header;
+    while b_idx != 0;
+    p_dfn = get_int(dfs.back_src, b_idx, 0);
+    if p_dfn == h {
+      ih' = set_bool(ih, h, true);
+    } else {
+      (u2, ib2, b2) = nest_enqueue(uf, st.header_of, ib, body, p_dfn, h);
+      uf' = u2;
+      ib' = ib2;
+      body' = b2;
+    };
+    b_idx' = get_int(dfs.back_next, b_idx, 0);
+  };
+  if seed.body.len == 0 then LoopNestState(
+    uf: seed.uf,
+    header_of: st.header_of,
+    loop_parent: st.loop_parent,
+    is_header: seed.ih,
+    in_body: seed.ib,
+    act_head: act.ah,
+    act_p: act.ap,
+    act_next: act.an,
+  ) else nest_expand_and_contract(st, seed.uf, seed.ib, seed.body, seed.ih, act.ah, act.ap, act.an, h, dfs)
+}
+
+/// Emits the flat [WtoForest] from a completed `DfsForest` in ascending finish time.
+///
+/// Prepending onto each parent bucket's intrusive list in ascending DFS postorder yields descending finish
+/// time (reverse postorder) when walking forward.
+///
+/// ## Params
+/// - [dfs]: Completed `DfsForest`.
+///
+/// ## Returns
+/// Canonical [WtoForest] in Bourdoncle order.
+local emit_wto(dfs: DfsForest) -> WtoForest {
+  k = dfs.vertex.len - 1;
+  if k == 0 {
+    WtoForest(root_head: -1, elem_head: [], elem_is_comp: [], elem_next: [], child_head: [])
+  } else {
+    // Contract loops bottom-up in strictly descending DFS preorder.
+    nest = loop {
+      initial h = k;
+      initial .st = nest_new(k);
+      while h >= 1;
+      st' = nest_process_header(st, h, dfs);
+      h' = h - 1;
+    }.st;
+    // Bucket index 0 is root; each loop header gets its own bucket slot.
+    slots = loop {
+      initial u = 1;
+      initial .slot_of = repeat_int(k + 1, 0);
+      initial .b_head: [int] = [-1];
+      while u <= k;
+      if get_bool(nest.is_header, u, false) {
+        slot_of' = set_int(slot_of, u, b_head.len);
+        b_head' = b_head.push(-1);
+      };
+      u' = u + 1;
+    };
+    // Emit in ascending postorder; prepending reverses each bucket into RPO automatically.
+    emitted = loop i {
+      initial .eh: [int] = [];
+      initial .ec: [bool] = [];
+      initial .en: [int] = [];
+      initial .ch: [int] = [];
+      initial .bh = slots.b_head;
+      while i < dfs.postorder.len;
+      u = get_int(dfs.postorder, i, 0);
+      is_hdr = get_bool(nest.is_header, u, false);
+      body_hd = if is_hdr then get_int(bh, get_int(slots.slot_of, u, 0), -1) else -1;
+      par = get_int(nest.loop_parent, u, 0);
+      par_slot = if par == 0 then 0 else get_int(slots.slot_of, par, 0);
+      eid = eh.len;
+      eh' = eh.push(get_int(dfs.vertex, u, 0));
+      ec' = ec.push(is_hdr);
+      en' = en.push(get_int(bh, par_slot, -1));
+      ch' = ch.push(body_hd);
+      bh' = set_int(bh, par_slot, eid);
+    };
+    WtoForest(
+      root_head: get_int(emitted.bh, 0, -1),
+      elem_head: emitted.eh,
+      elem_is_comp: emitted.ec,
+      elem_next: emitted.en,
+      child_head: emitted.ch,
+    )
+  }
+}
+
+/// Computes Bourdoncle's Weak Topological Ordering over all vertices reachable from [entry].
+///
+/// Mirrors `zed_ds::bourdoncle_wto` bit-for-bit in $O((V + E)\,\alpha(V))$ time.
+///
+/// ## Params
+/// - [g]: Input directed graph.
+/// - [entry]: Starting vertex id ($0 \le \text{entry} < g.\text{node\_count}$).
+///
+/// ## Returns
+/// Canonical [WtoForest] over vertices reachable from [entry].
+///
+/// ## Fails
+/// - [#nodeOutOfBounds]: When [entry] is outside $0 \dots g.\text{node\_count} - 1$.
+bourdoncle_wto(g: DiGraph, entry: int) -> WtoForest | #nodeOutOfBounds = if entry < 0
+  || entry >= g.node_count { #nodeOutOfBounds } else {
+  b = dfs_visit_root(g, dfs_builder_new(g.node_count), entry);
+  emit_wto(dfs_finish(b))
+};
+
+/// Computes Bourdoncle's Weak Topological Ordering covering every vertex in [g].
+///
+/// Visits disconnected components deterministically in ascending vertex id order, matching
+/// `zed_ds::bourdoncle_wto_all` bit-for-bit.
+///
+/// ## Params
+/// - [g]: Input directed graph.
+///
+/// ## Returns
+/// Canonical [WtoForest] covering all vertices $0 \dots g.\text{node\_count} - 1$.
+bourdoncle_wto_all(g: DiGraph) -> WtoForest {
+  b = loop u {
+    initial .st = dfs_builder_new(g.node_count);
+    while u < g.node_count;
+    st' = dfs_visit_root(g, st, u);
+  }.st;
+  emit_wto(dfs_finish(b))
+}
