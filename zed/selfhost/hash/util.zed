@@ -1,0 +1,129 @@
+//! Utility deterministic 64-bit FNV-1a hash and [SplitMix64] PRNG (`zed/selfhost/hash/util.zed`).
+//!
+//! Mirrors `crates/zed-hash/src/util.rs` 1-to-1 with exact 64-bit unsigned wrap-around arithmetic matching
+//! IETF `draft-eastlake-fnv-21` §2 and Steele, Lea, & Flood (OOPSLA 2014).
+
+/// Returns the 64-bit unsigned bitmask $2^{64} - 1$.
+///
+/// ## Returns
+/// `0xFFFF_FFFF_FFFF_FFFF`.
+local u64_mask() -> int = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// Computes modular 64-bit unsigned addition $(a + b) \bmod 2^{64}$.
+///
+/// ## Params
+/// - [a]: First 64-bit unsigned integer.
+/// - [b]: Second 64-bit unsigned integer.
+///
+/// ## Returns
+/// Wrapped 64-bit sum.
+local u64_add(a: int, b: int) -> int = bitAnd(a + b, u64_mask());
+
+/// Computes modular 64-bit unsigned multiplication $(a \cdot b) \bmod 2^{64}$.
+///
+/// ## Params
+/// - [a]: First 64-bit unsigned integer.
+/// - [b]: Second 64-bit unsigned integer.
+///
+/// ## Returns
+/// Wrapped 64-bit product.
+local u64_mul(a: int, b: int) -> int = bitAnd(a * b, u64_mask());
+
+/// 64-bit FNV-1a hash (offset basis `0xcbf29ce484222325`, prime `0x100000001b3`).
+///
+/// Mirrors `zed_hash::fnv1a_64` (Fowler, Noll, & Vo, `draft-eastlake-fnv-21` §2).
+///
+/// ## Params
+/// - [bytes]: Raw unsigned byte array (`0..=255`).
+///
+/// ## Returns
+/// Exact 64-bit unsigned FNV-1a hash.
+fnv1a_64(bytes: [int]) -> int {
+  offset_basis = 0xcbf2_9ce4_8422_2325;
+  prime = 0x0100_0000_01b3;
+  // XOR each byte into the low 8 bits and multiply modulo 2^64 by the FNV-1a prime.
+  loop i {
+    initial .hash = offset_basis;
+    while i < bytes.len;
+    byte = bitAnd(bytes[i] else #outOfBounds -> 0, 0xFF);
+    hash' = u64_mul(bitXor(hash, byte), prime);
+  }.hash
+}
+
+/// Computes [fnv1a_64] directly over the raw UTF-8 bytes of [text].
+///
+/// ## Params
+/// - [text]: UTF-8 input string.
+///
+/// ## Returns
+/// Exact 64-bit unsigned FNV-1a hash.
+fnv1a_64_str(text: Utf8String) -> int {
+  bs = text.bytes();
+  offset_basis = 0xcbf2_9ce4_8422_2325;
+  prime = 0x0100_0000_01b3;
+  loop i {
+    initial .hash = offset_basis;
+    while i < bs.len;
+    byte = bs.get(i) else #outOfBounds -> 0;
+    hash' = u64_mul(bitXor(hash, byte), prime);
+  }.hash
+}
+
+/// Deterministic SplitMix64 generator for seeded property tests and fixtures.
+///
+/// Mirrors `zed_hash::SplitMix64` (Steele, Lea, & Flood, OOPSLA 2014).
+///
+/// ## Fields
+/// - [_tag]: Nominal structural brand tag `#splitMix64`.
+/// - [state]: Internal 64-bit unsigned generator state.
+struct SplitMix64 { local _tag: #splitMix64 = #splitMix64, state: int }
+
+/// Creates a [SplitMix64] generator initialized with [seed].
+///
+/// Mirrors `SplitMix64::new`.
+///
+/// ## Params
+/// - [seed]: Initial 64-bit seed.
+///
+/// ## Returns
+/// Initialized [SplitMix64] generator.
+splitmix64_new(seed: int) -> SplitMix64 = SplitMix64(state: bitAnd(seed, u64_mask()));
+
+/// Returns the current internal 64-bit generator state of [rng].
+///
+/// Mirrors `SplitMix64::state`.
+///
+/// ## Params
+/// - [rng]: Generator to inspect.
+///
+/// ## Returns
+/// Internal 64-bit unsigned state word.
+splitmix64_state(rng: SplitMix64) -> int = rng.state;
+
+/// Advances this [SplitMix64] state by $\gamma = \text{0x9e37\_79b9\_7f4a\_7c15}$ and returns
+/// `(next_rng, output_u64)`.
+///
+/// Mirrors `SplitMix64::next_u64`.
+///
+/// ## Returns
+/// Pair `(updated_generator, next_u64)`.
+SplitMix64.next_u64 -> (SplitMix64, int) {
+  gamma = 0x9e37_79b9_7f4a_7c15;
+  next_state = u64_add(this.state, gamma);
+  // Apply Stafford variant-13 mixing polynomial modulo 2^64.
+  z1 = u64_mul(bitXor(next_state, shr(next_state, 30)), 0xbf58_476d_1ce4_e5b9);
+  z2 = u64_mul(bitXor(z1, shr(z1, 27)), 0x94d0_49bb_1331_11eb);
+  out = bitAnd(bitXor(z2, shr(z2, 31)), u64_mask());
+  (SplitMix64(state: next_state), out)
+}
+
+/// Advances this [SplitMix64] state and returns the upper 32 bits of the next output.
+///
+/// Mirrors `SplitMix64::next_u32`.
+///
+/// ## Returns
+/// Pair `(updated_generator, next_u32)`.
+SplitMix64.next_u32 -> (SplitMix64, int) {
+  (next_rng, w) = this.next_u64;
+  (next_rng, bitAnd(shr(w, 32), 0xFFFF_FFFF))
+}

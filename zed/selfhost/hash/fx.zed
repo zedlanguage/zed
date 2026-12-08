@@ -1,0 +1,123 @@
+//! Fast deterministic `rustc-hash` 64-bit [FxHasher] mixer (`zed/selfhost/hash/fx.zed`).
+//!
+//! Mirrors the 64-bit FxHash multiply-rotate mixing primitive (`K = 0x517cc1b727220a95`) backing
+//! `rustc_hash::FxHashMap` and `rustc_hash::FxHashSet` re-exported by `crates/zed-hash/src/det.rs`.
+
+/// Returns the 64-bit unsigned bitmask $2^{64} - 1$.
+///
+/// ## Returns
+/// `0xFFFF_FFFF_FFFF_FFFF`.
+local u64_mask() -> int = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// Computes modular 64-bit unsigned multiplication $(a \cdot b) \bmod 2^{64}$.
+///
+/// ## Params
+/// - [a]: First 64-bit unsigned integer.
+/// - [b]: Second 64-bit unsigned integer.
+///
+/// ## Returns
+/// Wrapped 64-bit product.
+local u64_mul(a: int, b: int) -> int = bitAnd(a * b, u64_mask());
+
+/// Computes 64-bit left rotation $\operatorname{ROTL}_r(x)$ for $r \in [0, 64]$.
+///
+/// ## Params
+/// - [x]: 64-bit unsigned word.
+/// - [r]: Rotation distance in `0..=64`.
+///
+/// ## Returns
+/// Rotated 64-bit unsigned word.
+local u64_rotl(x: int, r: int[0..=64]) -> int {
+  u = bitAnd(x, u64_mask());
+  bitAnd(bitOr(shl(u, r), shr(u, 64 - r)), u64_mask())
+}
+
+/// Decodes up to 8 bytes from `bs[start .. start + count]` into a little-endian 64-bit word.
+///
+/// ## Params
+/// - [bs]: Source byte array.
+/// - [start]: Inclusive byte start index.
+/// - [count]: Valid byte count (`0..=8`).
+///
+/// ## Returns
+/// Little-endian 64-bit unsigned word.
+local u64_from_le_slice(bs: [int], start: int, count: int) -> int {
+  // Pack `count` bytes (0..=8) in little-endian bit positions, leaving higher bytes zero.
+  loop i {
+    initial .acc = 0;
+    while i < count;
+    b = bitAnd(bs[start + i] else #outOfBounds -> 0, 0xFF);
+    acc' = bitOr(acc, shl(b, i * 8));
+  }.acc
+}
+
+/// Fast deterministic `rustc-hash` 64-bit FxHash mixer (`K = 0x517cc1b727220a95`) backing lookup-only
+/// [hash.fast_map.FastHashMap] and [hash.fast_map.FastHashSet].
+///
+/// ## Fields
+/// - [_tag]: Nominal structural brand tag `#fxHasher`.
+/// - [hash]: Running 64-bit unsigned FxHash state.
+struct FxHasher { local _tag: #fxHasher = #fxHasher, hash: int }
+
+/// Creates a zero-initialized [FxHasher].
+///
+/// ## Returns
+/// Fresh [FxHasher] with `hash == 0`.
+fx_hasher_new() -> FxHasher = FxHasher(hash: 0);
+
+/// Absorbs one 64-bit word using `FxHash`: `(rotl64(hash, 5) ^ word) * 0x517cc1b727220a95`.
+///
+/// ## Params
+/// - [word]: 64-bit unsigned word.
+///
+/// ## Returns
+/// Updated [FxHasher].
+FxHasher.add_word(word: int) -> FxHasher {
+  // FxHash 64-bit mixing step: rotate left 5 bits, XOR word, multiply mod 2^64 by K.
+  fx_k = 0x517c_c1b7_2722_0a95;
+  w = bitAnd(word, u64_mask());
+  next = u64_mul(bitXor(u64_rotl(this.hash, 5), w), fx_k);
+  FxHasher(hash: next)
+}
+
+/// Absorbs a byte slice in 8-byte chunks plus remainder bytes into this [FxHasher].
+///
+/// ## Params
+/// - [bs]: Raw byte array (`0..=255`).
+///
+/// ## Returns
+/// Updated [FxHasher].
+FxHasher.add_bytes(bs: [int]) -> FxHasher {
+  h = this;
+  n = bs.len;
+  full = n div 8;
+  // Absorb complete 8-byte little-endian words first for throughput.
+  h1 = loop i {
+    initial .cur = h;
+    while i < full;
+    cur' = cur.add_word(u64_from_le_slice(bs, i * 8, 8));
+  }.cur;
+  // Fold any trailing 1..=7 bytes zero-padded to a single 64-bit word.
+  rem = n mod 8;
+  if rem > 0 then h1.add_word(u64_from_le_slice(bs, full * 8, rem)) else h1
+}
+
+/// Absorbs a UTF-8 string into this [FxHasher].
+///
+/// ## Params
+/// - [text]: UTF-8 string.
+///
+/// ## Returns
+/// Updated [FxHasher].
+FxHasher.add_str(text: Utf8String) -> FxHasher {
+  bs = text.bytes();
+  arr = for i in 0..<bs.len { bs.get(i) else #outOfBounds -> 0 };
+  // Append Rust's `0xFF` UTF-8 string terminator so concatenated strings stay domain-separated.
+  this.add_bytes(arr).add_word(0xFF)
+}
+
+/// Returns the current 64-bit FxHash value.
+///
+/// ## Returns
+/// 64-bit unsigned hash value.
+FxHasher.finish -> int = this.hash;

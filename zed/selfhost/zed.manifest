@@ -1,0 +1,5 @@
+// Package manifest for the self-hosting Zed compiler modules (`zed/selfhost/`).
+// Pure compiler modules declare zero ambient host capabilities (`PortCaps = []`).
+
+version = "0.1.0";
+compiler = "0.1.0";

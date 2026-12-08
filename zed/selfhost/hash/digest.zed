@@ -1,0 +1,249 @@
+//! 256-bit cryptographic [Digest] representation with canonical lowercase hex formatting, short prefixes,
+//! strict hex decoding, and total ordering (`zed/selfhost/hash/digest.zed`).
+//!
+//! Mirrors `crates/zed-hash/src/digest.rs` 1-to-1. Every [Digest] stores exactly 32 raw unsigned bytes
+//! (`0..=255`).
+
+import hash.error.{DigestParseError, hash_byte_to_hex};
+
+/// Byte length of a 256-bit [Digest] (`32`).
+///
+/// Mirrors `Digest::LEN`.
+///
+/// ## Returns
+/// `32`.
+digest_len() -> int = 32;
+
+/// Hexadecimal character length of a formatted [Digest] (`64`).
+///
+/// Mirrors `Digest::HEX_LEN`.
+///
+/// ## Returns
+/// `64`.
+digest_hex_len() -> int = 64;
+
+/// 256-bit BLAKE3 content digest for sources, ASTs, types, values, ZIR, and certificates.
+///
+/// Mirrors `zed_hash::Digest(pub [u8; 32])`.
+///
+/// ## Fields
+/// - [_tag]: Nominal structural brand tag `#digest`.
+/// - [bytes]: Exact 32-element array of unsigned bytes (`0..=255`).
+struct Digest { local _tag: #digest = #digest, bytes: [int] }
+
+/// Backwards-compatible alias for [Digest] used in content-addressing APIs.
+///
+/// Mirrors `pub type ContentAddress = Digest`.
+type ContentAddress = Digest;
+
+/// All-zero sentinel [Digest] (`32` zero bytes).
+///
+/// Mirrors `Digest::ZERO`.
+///
+/// ## Returns
+/// [Digest] whose 32 bytes are all `0`.
+digest_zero() -> Digest {
+  bs = for _i in 0..<32 { 0 };
+  Digest(bytes: bs)
+}
+
+/// Constructs a [Digest] directly from 32 raw bytes, normalizing each element to `0..=255`.
+///
+/// Mirrors `Digest::from_bytes` and `From<[u8; 32]>`. Shorter inputs are zero-padded and longer inputs are
+/// truncated to exact length `32`.
+///
+/// ## Params
+/// - [raw]: Raw byte array of length `32`.
+///
+/// ## Returns
+/// Canonical 32-byte [Digest].
+digest_from_bytes(raw: [int]) -> Digest {
+  bs = for i in 0..<32 { bitAnd(raw[i] else #outOfBounds -> 0, 0xFF) };
+  Digest(bytes: bs)
+}
+
+/// Returns the underlying 32-byte array of this [Digest].
+///
+/// Mirrors `Digest::as_bytes` and `AsRef<[u8]>`.
+///
+/// ## Returns
+/// 32-byte array `this.bytes`.
+Digest.as_bytes -> [int] = this.bytes;
+
+/// Consumes this [Digest] and returns its underlying 32 bytes.
+///
+/// Mirrors `Digest::into_bytes` and `From<Digest> for [u8; 32]`.
+///
+/// ## Returns
+/// 32-byte array `this.bytes`.
+Digest.into_bytes -> [int] = this.bytes;
+
+/// Formats this [Digest] as a canonical lowercase 64-character hexadecimal string.
+///
+/// Mirrors `Digest::to_hex`. Runs in $O(1)$ (`32` iterations) using constant-literal nibble lookup.
+///
+/// ## Returns
+/// 64-character lowercase hexadecimal `Utf8String`.
+Digest.to_hex -> Utf8String {
+  d = this;
+  // Append two lowercase hex characters for each of the 32 digest bytes.
+  loop i {
+    initial .out = "";
+    while i < 32;
+    b = d.bytes[i] else #outOfBounds -> 0;
+    out' = out ++ hash_byte_to_hex(b);
+  }.out
+}
+
+/// Formats the first 8 bytes of this [Digest] as a lowercase 16-character hex prefix.
+///
+/// Mirrors `Digest::to_short_hex`.
+///
+/// ## Returns
+/// 16-character lowercase hexadecimal prefix `Utf8String`.
+Digest.to_short_hex -> Utf8String {
+  d = this;
+  // Format bytes `0..8` matching `&digest.to_hex()[..16]`.
+  loop i {
+    initial .out = "";
+    while i < 8;
+    b = d.bytes[i] else #outOfBounds -> 0;
+    out' = out ++ hash_byte_to_hex(b);
+  }.out
+}
+
+/// Formats this [Digest] as a lowercase 64-character hexadecimal string.
+///
+/// Mirrors `fmt::Display for Digest`.
+///
+/// ## Returns
+/// Canonical 64-character lowercase hexadecimal string.
+Digest.to_string -> Utf8String = this.to_hex;
+
+/// Decodes one ASCII hexadecimal byte (`'0'..'9'`, `'a'..'f'`, `'A'..'F'`) into `0..=15`.
+///
+/// Mirrors `zed_hash::digest::decode_nibble`.
+///
+/// ## Params
+/// - [byte]: Raw ASCII byte value (`0..=255`).
+/// - [index]: Zero-based byte offset in the input string for error reporting.
+///
+/// ## Returns
+/// Nibble integer in `0..=15`.
+///
+/// ## Fails
+/// - [#invalidHexByte]: Returned when [byte] is not an ASCII hexadecimal digit.
+local decode_nibble(byte: int, index: int) -> int | DigestParseError {
+  if byte >= 48 && byte <= 57 { byte - 48 } else if byte >= 97 && byte <= 102 { byte - 87 } else if byte >= 65
+    && byte <= 70 { byte - 55 } else { #invalidHexByte(index:, byte:) }
+}
+
+/// Parses a 64-character ASCII hexadecimal string (lowercase or uppercase) into a [Digest].
+///
+/// Mirrors `Digest::from_hex`. Validates exact byte length `64` first, then decodes high and low nibbles
+/// left-to-right so errors report the earliest offending byte offset.
+///
+/// ## Params
+/// - [hex]: Candidate 64-byte ASCII hexadecimal string.
+///
+/// ## Returns
+/// Decoded 32-byte [Digest].
+///
+/// ## Fails
+/// - [#invalidLength]: Returned when `hex.byte_len != 64`.
+/// - [#invalidHexByte]: Returned on the first non-hex byte with its exact offset and value.
+digest_from_hex(hex: Utf8String) -> Digest | DigestParseError {
+  raw = hex.bytes();
+  if raw.len != digest_hex_len() { #invalidLength(actual: raw.len) } else {
+    // Decode 32 byte pairs left-to-right, short-circuiting on the first invalid byte.
+    st = loop i {
+      initial .out: [int] = [];
+      initial .bad_idx = -1;
+      initial .bad_byte = 0;
+      while i < 32 && bad_idx < 0;
+      hi_idx = i * 2;
+      lo_idx = hi_idx + 1;
+      hi_raw = raw.get(hi_idx) else #outOfBounds -> 0;
+      lo_raw = raw.get(lo_idx) else #outOfBounds -> 0;
+      match decode_nibble(hi_raw, hi_idx) {
+        #invalidHexByte(index, byte) -> {
+          bad_idx' = index;
+          bad_byte' = byte;
+        },
+        #invalidLength(_) -> {
+          bad_idx' = hi_idx;
+          bad_byte' = hi_raw;
+        },
+        hi -> match decode_nibble(lo_raw, lo_idx) {
+          #invalidHexByte(index, byte) -> {
+            bad_idx' = index;
+            bad_byte' = byte;
+          },
+          #invalidLength(_) -> {
+            bad_idx' = lo_idx;
+            bad_byte' = lo_raw;
+          },
+          lo -> {
+            out' = out.push(bitOr(shl(hi, 4), lo));
+          },
+        },
+      };
+    };
+    if st.bad_idx >= 0 { #invalidHexByte(index: st.bad_idx, byte: st.bad_byte) } else {
+      Digest(bytes: st.out)
+    }
+  }
+}
+
+/// Parses a [Digest] from a hexadecimal string (mirrors `FromStr for Digest`).
+///
+/// ## Params
+/// - [s]: Candidate 64-character hexadecimal string.
+///
+/// ## Returns
+/// Decoded [Digest].
+///
+/// ## Fails
+/// - [#invalidLength]: Returned when `s.byte_len != 64`.
+/// - [#invalidHexByte]: Returned on the first non-hex byte.
+digest_from_str(s: Utf8String) -> Digest | DigestParseError = digest_from_hex(s);
+
+/// Checks exact bytewise equality of two [Digest] values.
+///
+/// Mirrors `PartialEq` / `Eq` for `Digest`.
+///
+/// ## Params
+/// - [a]: Left-hand [Digest].
+/// - [b]: Right-hand [Digest].
+///
+/// ## Returns
+/// `true` iff all 32 bytes match.
+digest_eq(a: Digest, b: Digest) -> bool {
+  loop i {
+    initial .eq = true;
+    while i < 32 && eq;
+    ba = a.bytes[i] else #outOfBounds -> -1;
+    bb = b.bytes[i] else #outOfBounds -> -2;
+    eq' = ba == bb;
+  }.eq
+}
+
+/// Compares two [Digest] values in canonical unsigned lexicographic byte order.
+///
+/// Mirrors `PartialOrd` / `Ord` for `Digest`.
+///
+/// ## Params
+/// - [a]: Left-hand [Digest].
+/// - [b]: Right-hand [Digest].
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+digest_cmp(a: Digest, b: Digest) -> int {
+  loop i {
+    initial .ord = 0;
+    while i < 32 && ord == 0;
+    ba = a.bytes[i] else #outOfBounds -> 0;
+    bb = b.bytes[i] else #outOfBounds -> 0;
+    ord' = if ba < bb then -1 else if ba > bb then 1 else 0;
+  }.ord
+}

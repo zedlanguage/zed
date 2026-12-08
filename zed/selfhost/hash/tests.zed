@@ -1,0 +1,366 @@
+//! Comprehensive self-hosted unit test suite for `zed/selfhost/hash/` (`zed/selfhost/hash/tests.zed`).
+//!
+//! Mirrors every `#[cfg(test)]` suite across `crates/zed-hash/src/{digest,domain,error, hasher,det,util}.rs`
+//! plus official BLAKE3 multi-chunk streaming vectors (0B, 1B, 64B, 1024B, 1025B, 2048B, 2049B, 3072B).
+
+import hash.blake3.{blake3_hash, blake3_new};
+
+import hash.det.{
+  default_seed,
+  det_build_hasher_default,
+  det_build_hasher_new,
+  det_build_hasher_seed,
+  det_build_hasher_with_seed,
+  det_hasher_default,
+  det_hasher_eq,
+  det_hasher_hash_one_seeded_str,
+  det_hasher_hash_one_str,
+  det_hasher_hash_one_u64,
+  det_hasher_new,
+};
+
+import hash.digest.{
+  Digest,
+  digest_eq,
+  digest_from_bytes,
+  digest_from_hex,
+  digest_from_str,
+  digest_hex_len,
+  digest_zero,
+};
+
+import hash.domain.{domain_all, domain_as_str, domain_tag};
+
+import hash.error.{digest_parse_error_display};
+
+import hash.fast_map.{
+  fast_map_get,
+  fast_map_insert,
+  fast_map_len,
+  fast_map_new,
+  fast_set_contains,
+  fast_set_insert,
+  fast_set_len,
+  fast_set_new,
+};
+
+import hash.hasher.{hasher_hash_bytes, hasher_hash_str, hasher_new, hasher_with_domain};
+
+import hash.util.{fnv1a_64, fnv1a_64_str, splitmix64_new, splitmix64_state};
+
+/// Repeats UTF-8 string [s] exactly [count] times.
+///
+/// ## Params
+/// - [s]: Seed string.
+/// - [count]: Repetition count.
+///
+/// ## Returns
+/// Concatenated string.
+local repeat_str(s: Utf8String, count: int) -> Utf8String {
+  loop i {
+    initial .out = "";
+    while i < count;
+    out' = out ++ s;
+  }.out
+}
+
+/// Converts ASCII lowercase letters in [s] to uppercase for case-insensitive hex testing.
+///
+/// ## Params
+/// - [s]: Input ASCII string.
+///
+/// ## Returns
+/// Uppercased ASCII string.
+local ascii_upper(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  loop i {
+    initial .out = "";
+    while i < bs.len;
+    b = bs.get(i) else #outOfBounds -> 0;
+    up = if b >= 97 && b <= 122 then b - 32 else b;
+    ch = from_codepoint(if up >= 0 && up <= 127 then up else 63);
+    out' = out ++ ch;
+  }.out
+}
+
+/// Builds the official BLAKE3 test pattern `[0, 1, ..., 250, 0, 1, ...]` of length [len] (`i mod 251`,
+/// matching `blake3` official test vectors).
+///
+/// ## Params
+/// - [len]: Byte length.
+///
+/// ## Returns
+/// Official BLAKE3 test input array.
+b3_test_pattern(len: int) -> [int] = for i in 0..<len { i mod 251 };
+
+/// Mirrors `crates/zed-hash/src/digest.rs::tests`.
+///
+/// ## Returns
+/// `true` iff hex roundtrip, uppercase decoding, `ZERO`, and error cases all pass.
+test_digest_roundtrip_and_errors() -> bool {
+  raw = for i in 0..<32 { bitAnd(i * 7 + 0x0a, 0xFF) };
+  d = digest_from_bytes(raw);
+  hex = d.to_hex;
+  ok_rt = hex.byte_len == digest_hex_len()
+    && d.to_string == hex
+    && d.to_short_hex == hex.slice(0, 16)
+    && match digest_from_hex(hex) {
+      #invalidLength(_) -> false,
+      #invalidHexByte(_, _) -> false,
+      p -> digest_eq(p, d),
+    }
+    && match digest_from_hex(ascii_upper(hex)) {
+      #invalidLength(_) -> false,
+      #invalidHexByte(_, _) -> false,
+      p -> digest_eq(p, d),
+    }
+    && match digest_from_str(hex) {
+      #invalidLength(_) -> false,
+      #invalidHexByte(_, _) -> false,
+      p -> digest_eq(p, d),
+    }
+    && d.as_bytes.len == 32
+    && d.into_bytes.len == 32
+    && digest_zero().to_hex == repeat_str("0", 64);
+
+  bad_short = match digest_from_hex("abcd") { #invalidLength(n) -> n == 4, _ -> false };
+  bad_long = match digest_from_hex(repeat_str("0", 65)) { #invalidLength(n) -> n == 65, _ -> false };
+  bad_hi_str = repeat_str("a", 10) ++ "z" ++ repeat_str("a", 53);
+  bad_hi = match digest_from_hex(bad_hi_str) {
+    #invalidHexByte(index, byte) -> index == 10 && byte == 122,
+    _ -> false,
+  };
+  bad_lo_str = repeat_str("F", 11) ++ "/" ++ repeat_str("F", 52);
+  bad_lo = match digest_from_hex(bad_lo_str) {
+    #invalidHexByte(index, byte) -> index == 11 && byte == 47,
+    _ -> false,
+  };
+  err_msgs = digest_parse_error_display(#invalidLength(actual: 10))
+    == "invalid digest hex length: expected 64 bytes, got 10"
+    && digest_parse_error_display(#invalidHexByte(index: 3, byte: 103))
+      == "invalid hexadecimal byte 0x67 at offset 3";
+  ok_rt && bad_short && bad_long && bad_hi && bad_lo && err_msgs
+}
+
+/// Mirrors `crates/zed-hash/src/domain.rs::tests` and verifies mutual disjointness across all 8 typed domains
+/// and custom domains.
+///
+/// ## Returns
+/// `true` iff all 16 digests are pairwise distinct and all tags are unique.
+test_domains_and_disjointness() -> bool {
+  all = domain_all();
+  // Collect 16 digests: 8 typed domains + 8 custom domains using the same context string.
+  digests = loop i {
+    initial .acc: [Digest] = [];
+    while i < all.len;
+    dom = all[i] else #outOfBounds -> #source;
+    d_typed = hasher_hash_str(dom, "same payload");
+    d_custom = hasher_with_domain(domain_as_str(dom)).write_str("same payload").finish;
+    acc' = acc.push(d_typed).push(d_custom);
+  }.acc;
+  tags_ok = loop i {
+    initial .ok = true;
+    while i < all.len && ok;
+    dom = all[i] else #outOfBounds -> #source;
+    ok' = domain_tag(dom) == i + 1;
+  }.ok;
+  // Pairwise distinctness check across all 16 digests (`16 * 15 / 2 = 120` pairs).
+  distinct = loop i {
+    initial .ok = true;
+    while i < digests.len && ok;
+    di = digests[i] else #outOfBounds -> digest_zero();
+    row_ok = loop j {
+      initial .rok = true;
+      while j < digests.len && rok;
+      if j > i {
+        dj = digests[j] else #outOfBounds -> digest_zero();
+        rok' = !digest_eq(di, dj);
+      };
+    }.rok;
+    ok' = row_ok;
+  }.ok;
+  tags_ok && digests.len == 16 && distinct
+}
+
+/// Mirrors `crates/zed-hash/src/hasher.rs::tests` (framing, slices, options, variants, snapshot, and all
+/// primitive encoders including `u128`/`i128`).
+///
+/// ## Returns
+/// `true` iff every framed hasher injectivity and snapshot check passes.
+test_framed_hasher_injectivity_and_primitives() -> bool {
+  // Concatenation, zero-padding, empty vs absent, and str vs bytes separation.
+  h1 = hasher_new(#source).write_str("ab").write_str("c").finish;
+  h2 = hasher_new(#source).write_str("a").write_str("bc").finish;
+  basic = !digest_eq(h1, h2)
+    && !digest_eq(hasher_hash_bytes(#value, [97]), hasher_hash_bytes(#value, [97, 0]))
+    && !digest_eq(hasher_new(#value).finish, hasher_hash_bytes(#value, []))
+    && !digest_eq(hasher_hash_str(#value, "alpha"), hasher_hash_bytes(#value, [97, 108, 112, 104, 97]))
+    && !digest_eq(hasher_new(#kernelTerm).write_u64(42).finish, hasher_new(#kernelTerm).write_i64(42).finish);
+
+  // Nested slice / option / variant boundary separation (`KIND_END` framing).
+  g1: [[int]] = [[1], [2, 3]];
+  g2: [[int]] = [[1, 2], [3]];
+  nested_a = hasher_new(#ast).write_slice(
+    g1.len,
+    (h, idx) -> {
+      grp: [int] = g1[idx] else #outOfBounds -> [];
+      loop k {
+        initial .cur = h;
+        while k < grp.len;
+        cur' = cur.write_u8(grp[k] else #outOfBounds -> 0);
+      }.cur
+    },
+  ).finish;
+  nested_b = hasher_new(#ast).write_slice(
+    g2.len,
+    (h, idx) -> {
+      grp: [int] = g2[idx] else #outOfBounds -> [];
+      loop k {
+        initial .cur = h;
+        while k < grp.len;
+        cur' = cur.write_u8(grp[k] else #outOfBounds -> 0);
+      }.cur
+    },
+  ).finish;
+  opt_a = hasher_new(#ast).write_option(true, h -> h.write_u8(1)).write_u8(2).finish;
+  opt_b = hasher_new(#ast).write_option(true, h -> h.write_u8(1).write_u8(2)).finish;
+  var_a = hasher_new(#ast).write_variant(7, h -> h.write_u8(1)).write_u8(2).finish;
+  var_b = hasher_new(#ast).write_variant(7, h -> h.write_u8(1).write_u8(2)).finish;
+
+  // Snapshot equality across all primitive write methods.
+  u128_max = bitOr(shl(0xFFFF_FFFF_FFFF_FFFF, 64), 0xFFFF_FFFF_FFFF_FFFF);
+  i128_min = 0 - shl(1, 127);
+  i64_min = -9223372036854775807 - 1;
+  nested = hasher_hash_str(#module, "std.math");
+  full = hasher_new(#cert)
+    .write_tag(7)
+    .write_bool(true)
+    .write_bool(false)
+    .write_u8(255)
+    .write_u32(123456)
+    .write_u64(0xFFFF_FFFF_FFFF_FFFF)
+    .write_i64(i64_min)
+    .write_u128(u128_max)
+    .write_i128(i128_min)
+    .write_str("café 🦀")
+    .write_bytes([0, 1, 2, 3])
+    .write_digest(nested)
+    .write_address(nested);
+  snap_ok = digest_eq(full.snapshot, full.finish);
+  basic && !digest_eq(nested_a, nested_b) && !digest_eq(opt_a, opt_b) && !digest_eq(var_a, var_b) && snap_ok
+}
+
+/// Verifies official BLAKE3 single-chunk, exact-1024B, 1025B, 2048B, and multi-chunk streaming equivalence
+/// (`update(a ++ b) == update(a).update(b)`).
+///
+/// ## Returns
+/// `true` iff every official BLAKE3 vector and chunk-split check matches.
+test_blake3_official_vectors_and_streaming() -> bool {
+  v0 = digest_from_bytes(blake3_hash(b3_test_pattern(0))).to_hex;
+  v1 = digest_from_bytes(blake3_hash(b3_test_pattern(1))).to_hex;
+  v64 = digest_from_bytes(blake3_hash(b3_test_pattern(64))).to_hex;
+  v1024 = digest_from_bytes(blake3_hash(b3_test_pattern(1024))).to_hex;
+  v1025 = digest_from_bytes(blake3_hash(b3_test_pattern(1025))).to_hex;
+  v2048 = digest_from_bytes(blake3_hash(b3_test_pattern(2048))).to_hex;
+  v2049 = digest_from_bytes(blake3_hash(b3_test_pattern(2049))).to_hex;
+  v3072 = digest_from_bytes(blake3_hash(b3_test_pattern(3072))).to_hex;
+  // Streaming split test across chunk and block boundaries (0..37, 37..1024, 1024..2048).
+  p2048 = b3_test_pattern(2048);
+  streamed = blake3_new()
+    .update_range(p2048, 0, 37)
+    .update_range(p2048, 37, 1024)
+    .update_range(p2048, 1024, 1500)
+    .update_range(p2048, 1500, 2048).finalize;
+  v0 == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    && v1 == "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"
+    && v64 == "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"
+    && v1024 == "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"
+    && v1025 == "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"
+    && v2048 == "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"
+    && v2049 == "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"
+    && v3072 == "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2"
+    && digest_from_bytes(streamed).to_hex == v2048
+}
+
+/// Mirrors `crates/zed-hash/src/det.rs::tests` and `util.rs::tests`, verifying every pinned 64-bit
+/// `DetHasher` constant, `FastHashMap`/`FastHashSet`, `fnv1a_64`, and `SplitMix64`.
+///
+/// ## Returns
+/// `true` iff every deterministic hash, map/set, FNV-1a, and SplitMix64 check passes.
+test_det_hasher_fast_map_and_util() -> bool {
+  // Pinned fixed-width 64-bit reference digests from `crates/zed-hash/src/det.rs:272-275`.
+  pinned_neg1 = 0xfb26_fe0a_5a27_ba85;
+  pinned_i32_min = 0x3be9_61f2_d2a2_0947;
+  pinned_pos42 = 0x753f_4c21_2513_7c06;
+  pinned_zext32_neg1 = 0xb38d_4ef4_cd31_2a41;
+  bh = det_build_hasher_with_seed(99);
+  det_ok = det_hasher_eq(det_hasher_default(), det_hasher_new())
+    && det_build_hasher_seed(det_build_hasher_default()) == default_seed()
+    && det_build_hasher_seed(det_build_hasher_new()) == default_seed()
+    && det_build_hasher_seed(bh) == 99
+    && det_hasher_hash_one_str("compiler_symbol") == det_hasher_hash_one_str("compiler_symbol")
+    && det_hasher_hash_one_str("compiler_symbol") != det_hasher_hash_one_seeded_str(1, "compiler_symbol")
+    && bh.hash_one_str("compiler_symbol") == det_hasher_hash_one_seeded_str(99, "compiler_symbol")
+    && det_hasher_new().write([97]).finish != det_hasher_new().write([97, 0]).finish
+    && det_hasher_new().write([97, 98]).write([99]).finish
+      != det_hasher_new().write([97]).write([98, 99]).finish
+    && det_hasher_new().write_isize(-1).finish == pinned_neg1
+    && det_hasher_new().write_i64(-1).finish == pinned_neg1
+    && det_hasher_new().write_u64(0xFFFF_FFFF_FFFF_FFFF).finish == pinned_neg1
+    && det_hasher_new().write_u64(0xFFFF_FFFF).finish == pinned_zext32_neg1
+    && det_hasher_new().write_isize(-2147483648).finish == pinned_i32_min
+    && det_hasher_new().write_isize(42).finish == pinned_pos42
+    && det_hasher_hash_one_u64(0) != det_hasher_hash_one_u64(1);
+
+  // FastHashMap / FastHashSet lookup & growth verification.
+  m = loop i {
+    initial .acc = fast_map_insert(fast_map_insert(fast_map_new(), "alpha", 1), "beta", 2);
+    while i < 24;
+    acc' = fast_map_insert(acc, repeat_str("k", i + 1), i * 10);
+  }.acc;
+  s = loop i {
+    initial .acc = fast_set_insert(fast_set_new(), 42);
+    while i < 24;
+    acc' = fast_set_insert(acc, i * 3 + 100);
+  }.acc;
+  map_ok = (fast_map_get(m, "alpha") else #notFound -> 0) == 1
+    && (fast_map_get(m, "beta") else #notFound -> 0) == 2
+    && (fast_map_get(m, repeat_str("k", 20)) else #notFound -> 0) == 190
+    && fast_map_len(m) == 26
+    && fast_set_contains(s, 42)
+    && fast_set_contains(s, 169)
+    && fast_set_len(s) == 25;
+
+  // FNV-1a standard vectors + SplitMix64 determinism.
+  fnv_ok = fnv1a_64([]) == 0xcbf2_9ce4_8422_2325
+    && fnv1a_64([97]) == 0xaf63_dc4c_8601_ec8c
+    && fnv1a_64_str("foobar") == 0x8594_4171_f739_67e8;
+  sm_res = loop i {
+    initial .a = splitmix64_new(42);
+    initial .b = splitmix64_new(42);
+    initial .ok = splitmix64_state(splitmix64_new(42)) == 42;
+    while i < 16 && ok;
+    (na, va) = a.next_u64;
+    (nb, vb) = b.next_u64;
+    a' = na;
+    b' = nb;
+    ok' = va == vb;
+  };
+  (_, u32_a) = sm_res.a.next_u32;
+  (_, u32_b) = sm_res.b.next_u32;
+  sm_ok = sm_res.ok && splitmix64_state(sm_res.a) != 42 && u32_a == u32_b;
+  det_ok && map_ok && fnv_ok && sm_ok
+}
+
+/// Runs all mirrored unit test suites for `zed/selfhost/hash/`.
+///
+/// ## Returns
+/// `1` when all 5 suites pass, else `0`.
+hash_run_all_tests() -> int {
+  ok = test_digest_roundtrip_and_errors()
+    && test_domains_and_disjointness()
+    && test_framed_hasher_injectivity_and_primitives()
+    && test_blake3_official_vectors_and_streaming()
+    && test_det_hasher_fast_map_and_util();
+  if ok then 1 else 0
+}

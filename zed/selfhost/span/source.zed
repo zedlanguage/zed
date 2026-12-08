@@ -1,0 +1,275 @@
+//! Flat arena-indexed [SourceMap] of immutable [span.source_file.SourceFile] records
+//! (`zed/selfhost/span/source.zed`).
+//!
+//! Mirrors `SourceMap` in `crates/zed-span/src/source.rs`. Lookup by [span.types.FileId] is $O(1)$ dense
+//! array indexing with zero hashing and zero hidden global state.
+
+import span.line_index.{line_index_from_bytes};
+
+import span.source_file.{SourceFile};
+
+import span.types.{BytePos, FileId, LineCol, Span, SpanError, file_id_synthetic};
+
+import span.utf8.{is_valid_source_len};
+
+/// Flat owning arena of immutable [span.source_file.SourceFile] records addressed by [span.types.FileId].
+///
+/// Mirrors `zed_span::SourceMap`. Lookup by [span.types.FileId] is $O(1)$ array indexing with zero hashing
+/// and zero interior mutability.
+///
+/// ## Fields
+/// - [_tag]: Nominal structural brand tag `#sourceMap`.
+/// - [files]: Registered [span.source_file.SourceFile] entries in ascending `FileId` order.
+struct SourceMap { local _tag: #sourceMap = #sourceMap, files: [SourceFile] }
+
+/// Creates an empty [SourceMap].
+///
+/// Mirrors `SourceMap::new` and `SourceMap::default`.
+///
+/// ## Returns
+/// Empty [SourceMap] containing zero files.
+source_map_new() -> SourceMap = SourceMap(files: []);
+
+/// Returns all registered files in [map] in `FileId` order.
+///
+/// Mirrors `SourceMap::files`.
+///
+/// ## Params
+/// - [map]: Source map to inspect.
+///
+/// ## Returns
+/// Array of registered [span.source_file.SourceFile] entries.
+source_map_files(map: SourceMap) -> [SourceFile] = map.files;
+
+/// Shared checked registration helper enforcing [span.utf8.is_valid_source_len] and the `u32::MAX` file-count
+/// cap.
+///
+/// Mirrors `SourceMap::push_checked`.
+///
+/// ## Params
+/// - [map]: Existing [SourceMap].
+/// - [name]: Logical display name or path.
+/// - [text]: Raw UTF-8 source text.
+///
+/// ## Returns
+/// Updated `(SourceMap, FileId)` pair.
+///
+/// ## Fails
+/// - [#fileTooLarge]: Returned when `text.byte_len > max_source_len()`.
+/// - [#tooManyFiles]: Returned when `map.files.len >= file_id_synthetic().raw`.
+local push_checked(map: SourceMap, name: Utf8String, text: Utf8String) -> (SourceMap, FileId) | SpanError {
+  // Reject oversized files so 1-based EOF columns never alias `u32::MAX`.
+  if !is_valid_source_len(text.byte_len) { #fileTooLarge(name:, len: text.byte_len) } else {
+    raw_id = map.files.len;
+    // Reserve `FileId::SYNTHETIC` (`0xFFFF_FFFF`) as never assignable to a real file.
+    if raw_id >= file_id_synthetic().raw { #tooManyFiles } else {
+      id = FileId(raw: raw_id);
+      // Materialize flat UTF-8 `Bytes` once for both `LineIndex` construction and zero-copy slicing.
+      raw_bytes = text.bytes();
+      lines = line_index_from_bytes(raw_bytes);
+      sf = SourceFile(id:, name:, text:, raw_bytes:, lines:);
+      (SourceMap(files: map.files.push(sf)), id)
+    }
+  }
+}
+
+/// Adds a source file preserving its exact raw UTF-8 bytes so diagnostic spans always remain exact byte
+/// offsets into the original file.
+///
+/// Mirrors `SourceMap::add_file`. Line indexing treats `\r\n`, bare `\r`, and `\n` each as a single line
+/// break without rewriting the stored source text.
+///
+/// ## Params
+/// - [name]: Logical display name or path.
+/// - [source]: Raw UTF-8 source text.
+///
+/// ## Returns
+/// Updated `(SourceMap, FileId)` pair.
+///
+/// ## Fails
+/// - [#fileTooLarge]: Returned when [source] exceeds the `u32::MAX - 1` byte limit.
+/// - [#tooManyFiles]: Returned when the map already holds `u32::MAX` files.
+SourceMap.add_file(name: Utf8String, source: Utf8String) -> (SourceMap, FileId) | SpanError = push_checked(
+  this,
+  name,
+  source,
+);
+
+/// Adds a source file preserving its exact raw bytes (identical to [SourceMap.add_file]).
+///
+/// Mirrors `SourceMap::add_file_raw`.
+///
+/// ## Params
+/// - [name]: Logical display name or path.
+/// - [source]: Raw UTF-8 source text.
+///
+/// ## Returns
+/// Updated `(SourceMap, FileId)` pair.
+///
+/// ## Fails
+/// - [#fileTooLarge]: Returned when [source] exceeds the `u32::MAX - 1` byte limit.
+/// - [#tooManyFiles]: Returned when the map already holds `u32::MAX` files.
+SourceMap.add_file_raw(name: Utf8String, source: Utf8String) -> (SourceMap, FileId)
+  | SpanError = push_checked(this, name, source);
+
+/// Returns the number of registered source files in [map].
+///
+/// Mirrors `SourceMap::len`.
+///
+/// ## Params
+/// - [map]: Source map to inspect.
+///
+/// ## Returns
+/// Count of registered files `map.files.len`.
+source_map_len(map: SourceMap) -> int = map.files.len;
+
+/// Returns `true` when no files have been registered.
+///
+/// Mirrors `SourceMap::is_empty`.
+///
+/// ## Returns
+/// `true` iff `this.files.len == 0`.
+SourceMap.is_empty -> bool = this.files.len == 0;
+
+/// Looks up a [span.source_file.SourceFile] by [id] in $O(1)$ time.
+///
+/// Mirrors `SourceMap::get`. Returns `[#none]` for [span.types.file_id_synthetic] or any unknown identifier.
+///
+/// ## Params
+/// - [id]: [span.types.FileId] to look up.
+///
+/// ## Returns
+/// Matching [span.source_file.SourceFile].
+///
+/// ## Fails
+/// - [#none]: Returned for synthetic or out-of-range identifiers.
+SourceMap.get_file(id: FileId) -> SourceFile | #none {
+  sm = this;
+  if id.is_synthetic { #none } else { sm.files[id.index] else #outOfBounds -> #none }
+}
+
+/// Functional wrapper forwarding to [SourceMap.get_file].
+///
+/// ## Params
+/// - [map]: Source map to query.
+/// - [id]: [span.types.FileId] to look up.
+///
+/// ## Returns
+/// Matching [span.source_file.SourceFile].
+///
+/// ## Fails
+/// - [#none]: Returned for synthetic or out-of-range identifiers.
+source_map_get(map: SourceMap, id: FileId) -> SourceFile | #none = map.get_file(id);
+
+/// Returns the display name of [id], if registered.
+///
+/// Mirrors `SourceMap::file_name`.
+///
+/// ## Params
+/// - [id]: [span.types.FileId] to query.
+///
+/// ## Returns
+/// Logical display name string.
+///
+/// ## Fails
+/// - [#none]: Returned when [id] is synthetic or unregistered.
+SourceMap.file_name(id: FileId) -> Utf8String | #none = match this.get_file(id) {
+  #none -> #none,
+  sf -> sf.name,
+};
+
+/// Extracts the exact UTF-8 slice for [span] in $O(1)$ time. Never traps.
+///
+/// Mirrors `SourceMap::slice`.
+///
+/// ## Params
+/// - [span]: Half-open byte [span.types.Span].
+///
+/// ## Returns
+/// Exact UTF-8 slice.
+///
+/// ## Fails
+/// - [#none]: Returned when the file is missing or [span] is invalid/mid-scalar.
+SourceMap.slice_span(span: Span) -> Utf8String | #none = match this.get_file(span.file) {
+  #none -> #none,
+  sf -> sf.slice_span(span),
+};
+
+/// Functional wrapper forwarding to [SourceMap.slice_span].
+///
+/// ## Params
+/// - [map]: Source map to query.
+/// - [span]: Half-open byte [span.types.Span].
+///
+/// ## Returns
+/// Exact UTF-8 slice.
+///
+/// ## Fails
+/// - [#none]: Returned when the file is missing or [span] is invalid/mid-scalar.
+source_map_slice(map: SourceMap, span: Span) -> Utf8String | #none = map.slice_span(span);
+
+/// Extracts a UTF-8-safe clamped slice for [span] in $O(1)$ time. Never traps.
+///
+/// Mirrors `SourceMap::slice_clamped`.
+///
+/// ## Params
+/// - [span]: Half-open byte [span.types.Span].
+///
+/// ## Returns
+/// Clamped valid UTF-8 substring, or `""` when the file is missing.
+SourceMap.slice_clamped(span: Span) -> Utf8String = match this.get_file(span.file) {
+  #none -> "",
+  sf -> sf.slice_clamped(span),
+};
+
+/// Resolves `(file, pos)` to a one-based UTF-8 scalar [span.types.LineCol] in $O(1)$ time.
+///
+/// Mirrors `SourceMap::line_col`.
+///
+/// ## Params
+/// - [file]: Target [span.types.FileId].
+/// - [pos]: Zero-based UTF-8 [span.types.BytePos].
+///
+/// ## Returns
+/// Resolved one-based Unicode scalar [span.types.LineCol].
+///
+/// ## Fails
+/// - [#none]: Returned when [file] is synthetic or unregistered.
+SourceMap.line_col(file: FileId, pos: BytePos) -> LineCol | #none = match this.get_file(file) {
+  #none -> #none,
+  sf -> sf.line_col(pos),
+};
+
+/// Resolves `(file, pos)` to a one-based UTF-16 code-unit [span.types.LineCol].
+///
+/// ## Params
+/// - [file]: Target [span.types.FileId].
+/// - [pos]: Zero-based UTF-8 [span.types.BytePos].
+///
+/// ## Returns
+/// Resolved one-based UTF-16 [span.types.LineCol].
+///
+/// ## Fails
+/// - [#none]: Returned when [file] is synthetic or unregistered.
+SourceMap.line_col_utf16(file: FileId, pos: BytePos) -> LineCol | #none = match this.get_file(file) {
+  #none -> #none,
+  sf -> sf.line_col_utf16(pos),
+};
+
+/// Returns the text of one-based [line] in [file] in $O(1)$ time.
+///
+/// Mirrors `SourceMap::line_text`.
+///
+/// ## Params
+/// - [file]: Target [span.types.FileId].
+/// - [line]: One-based line number.
+///
+/// ## Returns
+/// Line text excluding trailing `\r`/`\n`.
+///
+/// ## Fails
+/// - [#none]: Returned when [file] is unknown or [line] is out of range.
+SourceMap.line_text(file: FileId, line: int) -> Utf8String | #none = match this.get_file(file) {
+  #none -> #none,
+  sf -> sf.line_text(line),
+};

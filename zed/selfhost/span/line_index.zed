@@ -1,0 +1,487 @@
+//! Line start table and $O(1)$ worst-case UTF-8 scalar and UTF-16 column index
+//! (`zed/selfhost/span/line_index.zed`).
+//!
+//! Mirrors `crates/zed-span/src/line_index.rs`. Builds `line_starts`, sparse UTF-8 continuation offsets
+//! `cont_bytes`, and a 128-byte coarse block directory (`line_blocks`, plus `cont_blocks` only when non-ASCII
+//! bytes exist) in a single $O(n)$ byte scan. Every [LineIndex.line_col] query binary-searches a bounded
+//! window of at most 129 entries ($\le 8$ comparisons), giving true worst-case $O(1)$ lookup independent of
+//! file size $n$.
+
+import span.types.{BytePos, LineCol, SpanError};
+
+import span.utf8.{
+  clamp_byte_pos,
+  floor_char_boundary,
+  is_char_boundary,
+  is_utf8_cont_byte,
+  is_valid_source_len,
+  max_source_len,
+};
+
+/// Log2 of the coarse block stride in bytes ($2^7 = 128$ bytes per block).
+///
+/// ## Returns
+/// `7`.
+local block_shift() -> int[7..=7] = 7;
+
+/// Bitmask detecting 128-byte block boundaries (`idx & 127 == 0`).
+///
+/// ## Returns
+/// `127`.
+local block_mask() -> int = 127;
+
+/// Returns the smaller of two integers.
+///
+/// ## Params
+/// - [a]: First integer.
+/// - [b]: Second integer.
+///
+/// ## Returns
+/// `a` when `a <= b`, else `b`.
+local min_int(a: int, b: int) -> int = if a <= b then a else b;
+
+/// Precomputed table of line start offsets, sparse UTF-8 continuation bytes, and 128-byte coarse block
+/// directories for worst-case $O(1)$ line and column resolution.
+///
+/// Mirrors `zed_span::LineIndex`. Pure-ASCII inputs keep [cont_bytes] and [cont_blocks] empty (zero extra
+/// allocation).
+///
+/// ## Fields
+/// - [_tag]: Nominal structural brand tag `#lineIndex`.
+/// - [line_starts]: Strictly increasing byte offsets of each 0-based line (`line_starts[0] == 0`).
+/// - [line_blocks]: For each 128-byte block `b`, `max { i : line_starts[i] <= b * 128 }`.
+/// - [cont_bytes]: Sorted byte offsets of UTF-8 continuation bytes (`(b & 0xC0) == 0x80`).
+/// - [cont_blocks]: For each block `b` (when non-ASCII), `|{ p in cont_bytes : p < b * 128 }|`.
+/// - [text_len]: Indexed source byte length (`<= max_source_len()`).
+struct LineIndex {
+  local _tag: #lineIndex = #lineIndex,
+  line_starts: [int],
+  line_blocks: [int],
+  cont_bytes: [int],
+  cont_blocks: [int],
+  text_len: int,
+}
+
+/// Builds the 128-byte coarse continuation-byte directory for non-ASCII files in $O(B + C)$.
+///
+/// ## Params
+/// - [cont_bytes]: Sorted UTF-8 continuation byte offsets.
+/// - [num_blocks]: Number of 128-byte coarse blocks covering the file.
+///
+/// ## Returns
+/// Directory mapping each block `b` to `|{ p in cont_bytes : p < b * 128 }|`.
+local build_cont_blocks(cont_bytes: [int], num_blocks: int) -> [int] {
+  if cont_bytes.len == 0 { [] } else {
+    c_len = cont_bytes.len;
+    // Sweep `ci` monotonically across all `num_blocks` boundaries in linear time.
+    loop b {
+      initial ci = 0;
+      initial .cb: [int] = [];
+      while b < num_blocks;
+      start_off = shl(b, block_shift());
+      next_ci = loop {
+        initial .k = ci;
+        while k < c_len && (cont_bytes[k] else #outOfBounds -> start_off) < start_off;
+        k' = k + 1;
+      }.k;
+      cb' = cb.push(next_ci);
+      ci' = next_ci;
+    }.cb
+  }
+}
+
+/// Builds a [LineIndex] for [source] in a single $O(n)$ byte scan, rejecting inputs exceeding
+/// [span.utf8.max_source_len] bytes.
+///
+/// Mirrors `LineIndex::try_new`.
+///
+/// ## Params
+/// - [source]: UTF-8 source text.
+///
+/// ## Returns
+/// Constructed [LineIndex].
+///
+/// ## Fails
+/// - [#fileTooLarge]: Returned when `source.byte_len > max_source_len()`.
+line_index_try_new(source: Utf8String) -> LineIndex | SpanError {
+  if !is_valid_source_len(source.byte_len) { #fileTooLarge(name: "<anonymous>", len: source.byte_len) } else {
+    line_index_new(source)
+  }
+}
+
+/// Builds a [LineIndex] from pre-materialized UTF-8 [bs] in a single $O(n)$ byte scan.
+///
+/// Shared by [line_index_new] and [span.source.SourceMap] so file registration materializes `Bytes` once.
+///
+/// ## Params
+/// - [bs]: Raw UTF-8 source bytes (clamped to [span.utf8.max_source_len]).
+///
+/// ## Returns
+/// Constructed [LineIndex] with $O(1)$ lookup tables.
+line_index_from_bytes(bs: Bytes) -> LineIndex {
+  clamped_len = min_int(bs.len, max_source_len());
+  num_blocks = shr(clamped_len, block_shift()) + 1;
+  // Single linear pass: record block directory entries, line starts, and UTF-8 cont bytes.
+  scan = loop idx {
+    initial .line_starts: [int] = [0];
+    initial .line_blocks: [int] = [];
+    initial .cont_bytes: [int] = [];
+    while idx < clamped_len;
+    byte = bs.get(idx) else #outOfBounds -> 0;
+    // Invariant: before inspecting `bytes[idx]`, `line_starts` contains every start <= `idx`.
+    next_lb = if bitAnd(idx, block_mask()) == 0 { line_blocks.push(line_starts.len - 1) } else {
+      line_blocks
+    };
+    is_lf = byte == 10;
+    is_bare_cr = byte == 13 && (idx + 1 >= clamped_len || (bs.get(idx + 1) else #outOfBounds -> 0) != 10);
+    if is_lf || is_bare_cr {
+      line_starts' = line_starts.push(idx + 1);
+      line_blocks' = next_lb;
+    } else if is_utf8_cont_byte(byte) {
+      cont_bytes' = cont_bytes.push(idx);
+      line_blocks' = next_lb;
+    } else {
+      line_blocks' = next_lb;
+    };
+  };
+  // Cover empty files (`text_len == 0`) and files whose length is an exact multiple of 128.
+  padded_lb = loop {
+    initial .lb = scan.line_blocks;
+    while lb.len < num_blocks;
+    lb' = lb.push(scan.line_starts.len - 1);
+  }.lb;
+  cont_blocks = build_cont_blocks(scan.cont_bytes, num_blocks);
+  LineIndex(
+    line_starts: scan.line_starts,
+    line_blocks: padded_lb,
+    cont_bytes: scan.cont_bytes,
+    cont_blocks:,
+    text_len: clamped_len,
+  )
+}
+
+/// Builds a [LineIndex] for [source] in a single $O(n)$ byte scan.
+///
+/// Mirrors `LineIndex::new`. Recognizes `\r\n`, bare `\r`, and `\n` each as a single line break while
+/// preserving original byte offsets verbatim.
+///
+/// ## Params
+/// - [source]: UTF-8 source text (clamped to [span.utf8.max_source_len]).
+///
+/// ## Returns
+/// Constructed [LineIndex] with $O(1)$ lookup tables.
+line_index_new(source: Utf8String) -> LineIndex = line_index_from_bytes(source.bytes());
+
+/// Returns the total number of indexed lines (at least `1`, even for empty input).
+///
+/// Mirrors `LineIndex::line_count`.
+///
+/// ## Returns
+/// Positive line count `this.line_starts.len`.
+LineIndex.line_count -> int = this.line_starts.len;
+
+/// Returns the indexed byte length of the source text.
+///
+/// Mirrors `LineIndex::text_len`.
+///
+/// ## Params
+/// - [idx]: Precomputed [LineIndex].
+///
+/// ## Returns
+/// Indexed byte length `idx.text_len`.
+line_index_text_len(idx: LineIndex) -> int = idx.text_len;
+
+/// Returns the starting [span.types.BytePos] of a one-based line number, or `[#none]` if out of range.
+///
+/// Mirrors `LineIndex::line_start`.
+///
+/// ## Params
+/// - [line]: One-based line number (`1..=line_count`).
+///
+/// ## Returns
+/// Start [span.types.BytePos] of [line].
+///
+/// ## Fails
+/// - [#none]: Returned when [line] is `< 1` or `> line_count`.
+LineIndex.line_start(line: int) -> BytePos | #none {
+  idx = this;
+  if line < 1 || line > idx.line_starts.len { #none } else {
+    BytePos(raw: idx.line_starts[line - 1] else #outOfBounds -> 0)
+  }
+}
+
+/// Binary searches sorted slice `arr[lo..hi]` for the first index `m` where `arr[m] > target`.
+///
+/// Mirrors `slice::partition_point(|&start| start <= target)` shifted by [lo].
+///
+/// ## Params
+/// - [arr]: Sorted array of byte offsets.
+/// - [lo]: Inclusive window lower bound.
+/// - [hi]: Exclusive window upper bound.
+/// - [target]: Query threshold.
+///
+/// ## Returns
+/// Partition index in `lo..=hi`.
+local partition_point_le(arr: [int], lo: int, hi: int, target: int) -> int {
+  loop {
+    initial .left = lo;
+    initial right = hi;
+    while left < right;
+    mid = left + shr(right - left, 1);
+    val = arr[mid] else #outOfBounds -> target + 1;
+    if val <= target {
+      left' = mid + 1;
+    } else {
+      right' = mid;
+    };
+  }.left
+}
+
+/// Binary searches sorted slice `arr[lo..hi]` for the first index `m` where `arr[m] >= target`.
+///
+/// Mirrors `slice::partition_point(|&p| p < target)` shifted by [lo].
+///
+/// ## Params
+/// - [arr]: Sorted array of byte offsets.
+/// - [lo]: Inclusive window lower bound.
+/// - [hi]: Exclusive window upper bound.
+/// - [target]: Query threshold.
+///
+/// ## Returns
+/// Partition index in `lo..=hi`.
+local partition_point_lt(arr: [int], lo: int, hi: int, target: int) -> int {
+  loop {
+    initial .left = lo;
+    initial right = hi;
+    while left < right;
+    mid = left + shr(right - left, 1);
+    val = arr[mid] else #outOfBounds -> target;
+    if val < target {
+      left' = mid + 1;
+    } else {
+      right' = mid;
+    };
+  }.left
+}
+
+/// Returns the 0-based line index containing byte offset [clamped] ($\le \text{text\_len}$) in worst-case
+/// $O(1)$ time ($\le 8$ comparisons over at most 129 entries).
+///
+/// Mirrors `LineIndex::line_index_of`.
+///
+/// ## Params
+/// - [idx]: Precomputed [LineIndex].
+/// - [clamped]: Byte offset clamped to `0..=idx.text_len`.
+///
+/// ## Returns
+/// Zero-based line index containing [clamped].
+local line_index_of(idx: LineIndex, clamped: int) -> int {
+  block = shr(clamped, block_shift());
+  lo = idx.line_blocks[block] else #outOfBounds -> 0;
+  hi = if block + 1 < idx.line_blocks.len {
+    min_int((idx.line_blocks[block + 1] else #outOfBounds -> 0) + 1, idx.line_starts.len)
+  } else { idx.line_starts.len };
+  pp = partition_point_le(idx.line_starts, lo, hi, clamped);
+  // Equivalent to `lo + window_pp.saturating_sub(1)`.
+  if pp > lo then pp - 1 else lo
+}
+
+/// Returns $|\{ p \in \text{cont\_bytes} : p < \text{pos} \}|$ for `pos <= text_len` in worst-case $O(1)$
+/// time.
+///
+/// Mirrors `LineIndex::count_cont_below`.
+///
+/// ## Params
+/// - [idx]: Precomputed [LineIndex].
+/// - [pos]: Query byte offset in `0..=idx.text_len`.
+///
+/// ## Returns
+/// Count of UTF-8 continuation bytes strictly preceding [pos].
+local count_cont_below(idx: LineIndex, pos: int) -> int {
+  block = shr(pos, block_shift());
+  lo = idx.cont_blocks[block] else #outOfBounds -> 0;
+  hi = if block + 1 < idx.cont_blocks.len {
+    idx.cont_blocks[block + 1] else #outOfBounds -> idx.cont_bytes.len
+  } else { idx.cont_bytes.len };
+  partition_point_lt(idx.cont_bytes, lo, hi, pos)
+}
+
+/// Resolves [clamped] to a snapped lead-byte offset and the number of UTF-8 continuation bytes strictly
+/// before it in $O(1)$ time.
+///
+/// ## Params
+/// - [idx]: Precomputed [LineIndex].
+/// - [clamped]: Clamped byte offset in `0..=idx.text_len`.
+///
+/// ## Returns
+/// Pair `(snapped_offset, cont_before_snapped)`.
+local snap_cont_offset(idx: LineIndex, clamped: int) -> (int, int) {
+  if idx.cont_bytes.len == 0 { (clamped, 0) } else {
+    pos_idx = count_cont_below(idx, clamped);
+    if pos_idx < idx.cont_bytes.len && (idx.cont_bytes[pos_idx] else #outOfBounds -> -1) == clamped {
+      // Snap backward over at most 3 continuation bytes to land on the scalar lead byte.
+      snapped = loop {
+        initial .cur = clamped;
+        initial k = pos_idx;
+        initial active = true;
+        while active && (idx.cont_bytes[k] else #outOfBounds -> -1) == cur;
+        next_cur = if cur > 0 then cur - 1 else 0;
+        cur' = next_cur;
+        if k == 0 {
+          active' = false;
+        } else {
+          k' = k - 1;
+        };
+      }.cur;
+      (snapped, count_cont_below(idx, snapped))
+    } else { (clamped, pos_idx) }
+  }
+}
+
+/// Resolves a byte [offset] into a one-based [span.types.LineCol] whose column counts Unicode scalar values
+/// in worst-case $O(1)$ time.
+///
+/// Mirrors `LineIndex::line_col`. Uses:
+/// $$\text{scalars}(\text{line\_start}..\text{clamped}) = (\text{clamped} - \text{line\_start})
+/// - \text{cont}(\text{clamped}) + \text{cont}(\text{line\_start}).$$
+///
+/// ## Params
+/// - [offset]: Zero-based UTF-8 [span.types.BytePos] to resolve.
+///
+/// ## Returns
+/// One-based Unicode scalar [span.types.LineCol].
+LineIndex.line_col(offset: BytePos) -> LineCol {
+  clamped = clamp_byte_pos(offset.raw, this.text_len);
+  (snapped, cont_before_clamped) = snap_cont_offset(this, clamped);
+  line_idx = line_index_of(this, snapped);
+  line_start = this.line_starts[line_idx] else #outOfBounds -> 0;
+  line = line_idx + 1;
+  // Subtract continuation bytes on this line from the raw byte column to obtain scalar col.
+  cont_on_line = if this.cont_bytes.len == 0 { 0 } else {
+    cont_before_line = count_cont_below(this, line_start);
+    if cont_before_clamped > cont_before_line then cont_before_clamped - cont_before_line else 0
+  };
+  byte_col = if snapped > line_start then snapped - line_start else 0;
+  scalar_col = (if byte_col > cont_on_line then byte_col - cont_on_line else 0) + 1;
+  LineCol(line:, col: scalar_col)
+}
+
+/// Resolves a byte [offset] into a one-based line and raw byte column in worst-case $O(1)$.
+///
+/// Mirrors `LineIndex::line_col_byte`.
+///
+/// ## Params
+/// - [offset]: Zero-based UTF-8 [span.types.BytePos] to resolve.
+///
+/// ## Returns
+/// One-based raw byte [span.types.LineCol].
+LineIndex.line_col_byte(offset: BytePos) -> LineCol {
+  clamped = clamp_byte_pos(offset.raw, this.text_len);
+  line_idx = line_index_of(this, clamped);
+  line_start = this.line_starts[line_idx] else #outOfBounds -> 0;
+  line = line_idx + 1;
+  col = (if clamped > line_start then clamped - line_start else 0) + 1;
+  LineCol(line:, col:)
+}
+
+/// Resolves a byte [offset] into a one-based line and UTF-16 code-unit column for LSP interoperability.
+///
+/// Reads bytes via `source.byte_at` with zero full-file allocation. BMP Unicode scalars (1-, 2-, and 3-byte
+/// UTF-8 sequences) advance the UTF-16 column by `1`, while supplementary-plane scalars (`>= 0xF0`) advance
+/// it by `2` (a UTF-16 surrogate pair).
+///
+/// ## Params
+/// - [source]: Original UTF-8 text indexed by `this`.
+/// - [offset]: Zero-based UTF-8 [span.types.BytePos] to resolve.
+///
+/// ## Returns
+/// One-based UTF-16 [span.types.LineCol].
+LineIndex.line_col_utf16(source: Utf8String, offset: BytePos) -> LineCol {
+  clamped = clamp_byte_pos(offset.raw, this.text_len);
+  snapped = floor_char_boundary(source, clamped);
+  line_idx = line_index_of(this, snapped);
+  line_start = this.line_starts[line_idx] else #outOfBounds -> 0;
+  line = line_idx + 1;
+  // Count UTF-16 code units along `[line_start, snapped)` via `byte_at` (zero full-file copy).
+  units = loop {
+    initial i = line_start;
+    initial .acc = 0;
+    while i < snapped;
+    b = source.byte_at(i) else #outOfBounds -> 0;
+    // Skip continuation bytes; 4-byte supplementary lead bytes (`>= 0xF0`) contribute 2 units.
+    step = if is_utf8_cont_byte(b) then 0 else if b >= 0xF0 then 2 else 1;
+    acc' = acc + step;
+    i' = i + 1;
+  }.acc;
+  LineCol(line:, col: units + 1)
+}
+
+/// Resolves [offset] to a one-based UTF-16 [span.types.LineCol] using cached [raw_bytes] in $O(\text{col})$
+/// time with zero allocation.
+///
+/// ## Params
+/// - [raw_bytes]: Cached raw UTF-8 `Bytes` buffer of the indexed source file.
+/// - [offset]: Zero-based UTF-8 [span.types.BytePos] to resolve.
+///
+/// ## Returns
+/// One-based UTF-16 [span.types.LineCol].
+LineIndex.line_col_utf16_bytes(raw_bytes: Bytes, offset: BytePos) -> LineCol {
+  limit = min_int(this.text_len, raw_bytes.len);
+  clamped = clamp_byte_pos(offset.raw, limit);
+  // Snap downward over at most 3 UTF-8 continuation bytes using O(1) `Bytes.get`.
+  snapped = loop {
+    initial .pos = clamped;
+    while pos > 0 && is_utf8_cont_byte(raw_bytes.get(pos) else #outOfBounds -> 0);
+    pos' = pos - 1;
+  }.pos;
+  line_idx = line_index_of(this, snapped);
+  line_start = this.line_starts[line_idx] else #outOfBounds -> 0;
+  units = loop {
+    initial i = line_start;
+    initial .acc = 0;
+    while i < snapped;
+    b = raw_bytes.get(i) else #outOfBounds -> 0;
+    step = if is_utf8_cont_byte(b) then 0 else if b >= 0xF0 then 2 else 1;
+    acc' = acc + step;
+    i' = i + 1;
+  }.acc;
+  LineCol(line: line_idx + 1, col: units + 1)
+}
+
+/// Returns the byte range `(start, end)` excluding trailing `\n`, `\r\n`, or bare `\r` for a one-based
+/// [line], or `[#none]` if out of range or if endpoints split a UTF-8 scalar in [source].
+///
+/// Mirrors `LineIndex::line_byte_range` in $O(1)$ time.
+///
+/// ## Params
+/// - [source]: Original UTF-8 source text.
+/// - [line]: One-based line number (`1..=line_count`).
+///
+/// ## Returns
+/// Half-open byte range `(start, end)` without trailing line terminator.
+///
+/// ## Fails
+/// - [#none]: Returned when [line] is out of range, exceeds [source] bounds, or splits a UTF-8 scalar.
+LineIndex.line_byte_range(source: Utf8String, line: int) -> (int, int) | #none {
+  li = this;
+  if line < 1 || line > li.line_starts.len { #none } else {
+    idx = line - 1;
+    start = li.line_starts[idx] else #outOfBounds -> 0;
+    raw_end = if idx + 1 < li.line_starts.len {
+      li.line_starts[idx + 1] else #outOfBounds -> source.byte_len
+    } else { source.byte_len };
+    // Match Rust `source.get(start..raw_end)?`: require valid bounds AND UTF-8 char boundaries.
+    in_bounds = start >= 0 && raw_end >= start && raw_end <= source.byte_len;
+    valid_utf8 = in_bounds && is_char_boundary(source, start) && is_char_boundary(source, raw_end);
+    if !valid_utf8 { #none } else {
+      // Strip at most one trailing `\n` (`10`) and then at most one trailing `\r` (`13`).
+      no_lf = if raw_end > start && (source.byte_at(raw_end - 1) else #outOfBounds -> 0) == 10 {
+        raw_end - 1
+      } else { raw_end };
+      trimmed = if no_lf > start && (source.byte_at(no_lf - 1) else #outOfBounds -> 0) == 13 {
+        no_lf - 1
+      } else { no_lf };
+      (start, trimmed)
+    }
+  }
+}

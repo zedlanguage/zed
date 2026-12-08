@@ -1,0 +1,92 @@
+//! Typed domain separation tags for structured BLAKE3 content addressing (`zed/selfhost/hash/domain.zed`).
+//!
+//! Mirrors `crates/zed-hash/src/domain.rs` 1-to-1. Every [Domain] maps to a unique, versioned BLAKE3
+//! key-derivation context string so identical payloads hashed under different domains occupy
+//! cryptographically independent hash spaces.
+
+/// Compiler artifact domain tag used to separate BLAKE3 hash spaces.
+///
+/// Mirrors `zed_hash::Domain` (`#[repr(u8)]` `1..=8`).
+///
+/// ## Variants
+/// - [#source]: Raw or normalized source text (`tag = 1`, `"zed.domain.source.v1"`).
+/// - [#ast]: Parsed abstract syntax trees (`tag = 2`, `"zed.domain.ast.v1"`).
+/// - [#type]: Canonical semantic types (`tag = 3`, `"zed.domain.type.v1"`).
+/// - [#value]: Concrete compile-time or runtime values (`tag = 4`, `"zed.domain.value.v1"`).
+/// - [#kernelTerm]: Core kernel terms (`tag = 5`, `"zed.domain.kernel_term.v1"`).
+/// - [#zir]: Zed intermediate representation graphs (`tag = 6`, `"zed.domain.zir.v1"`).
+/// - [#module]: Compiled module units and manifests (`tag = 7`, `"zed.domain.module.v1"`).
+/// - [#cert]: Proof and rewrite certificates (`tag = 8`, `"zed.domain.cert.v1"`).
+type Domain = #source | #ast | #type | #value | #kernelTerm | #zir | #module | #cert;
+
+/// Returns every defined [Domain] tag in declaration order.
+///
+/// Mirrors `Domain::ALL`.
+///
+/// ## Returns
+/// Eight-element array of all [Domain] tags in ascending tag order `1..=8`.
+domain_all() -> [Domain] = [#source, #ast, #type, #value, #kernelTerm, #zir, #module, #cert];
+
+/// Returns the stable numeric tag (`1..=8`) for [d].
+///
+/// Mirrors `Domain::tag`.
+///
+/// ## Params
+/// - [d]: Compiler artifact [Domain].
+///
+/// ## Returns
+/// Stable discriminant byte in `1..=8`.
+domain_tag(d: Domain) -> int = match d {
+  #source -> 1,
+  #ast -> 2,
+  #type -> 3,
+  #value -> 4,
+  #kernelTerm -> 5,
+  #zir -> 6,
+  #module -> 7,
+  #cert -> 8,
+};
+
+/// Returns the versioned BLAKE3 key-derivation context string for [d].
+///
+/// Mirrors `Domain::as_str`. Passed directly to [hash.blake3.blake3_new_derive_key].
+///
+/// ## Params
+/// - [d]: Compiler artifact [Domain].
+///
+/// ## Returns
+/// Exact versioned context string `"zed.domain.<name>.v1"`.
+domain_as_str(d: Domain) -> Utf8String = match d {
+  #source -> "zed.domain.source.v1",
+  #ast -> "zed.domain.ast.v1",
+  #type -> "zed.domain.type.v1",
+  #value -> "zed.domain.value.v1",
+  #kernelTerm -> "zed.domain.kernel_term.v1",
+  #zir -> "zed.domain.zir.v1",
+  #module -> "zed.domain.module.v1",
+  #cert -> "zed.domain.cert.v1",
+};
+
+/// Checks exact equality of two [Domain] values.
+///
+/// ## Params
+/// - [a]: Left-hand [Domain].
+/// - [b]: Right-hand [Domain].
+///
+/// ## Returns
+/// `true` iff both domains share the same tag.
+domain_eq(a: Domain, b: Domain) -> bool = domain_tag(a) == domain_tag(b);
+
+/// Compares two [Domain] values in declaration tag order (`1..=8`).
+///
+/// ## Params
+/// - [a]: Left-hand [Domain].
+/// - [b]: Right-hand [Domain].
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+domain_cmp(a: Domain, b: Domain) -> int {
+  ta = domain_tag(a);
+  tb = domain_tag(b);
+  if ta < tb then -1 else if ta > tb then 1 else 0
+}

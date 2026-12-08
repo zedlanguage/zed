@@ -1,0 +1,373 @@
+//! Core source file identifiers, byte offsets, half-open spans, line/column coordinates, and typed
+//! registration errors for Layer 0 (`zed/selfhost/span/types.zed`).
+//!
+//! Mirrors `crates/zed-span/src/lib.rs`. All identifier and span types are compact value records with zero
+//! external runtime dependencies and strictly $O(1)$ operations.
+
+/// Maximum 32-bit unsigned integer value ($2^{32} - 1 = 4294967295$).
+///
+/// Used as the sentinel value for [file_id_synthetic] and the upper bound for [SpanError] diagnostics.
+///
+/// ## Returns
+/// Exact integer `0xFFFF_FFFF` (`4294967295`).
+u32_max() -> int = 0xFFFF_FFFF;
+
+/// Formats an arbitrary-precision signed integer as canonical base-10 decimal text.
+///
+/// Avoids any ambient formatting runtime by emitting ASCII digits directly with `from_codepoint` in
+/// $O(\log_{10} |n|)$ steps.
+///
+/// ## Params
+/// - [n]: Signed integer to render in base 10.
+///
+/// ## Returns
+/// Canonical decimal `Utf8String` (e.g. `"-42"`, `"0"`, `"4294967295"`).
+span_int_to_dec(n: int) -> Utf8String {
+  // Handle zero and negative signs directly before extracting positive digits.
+  if n == 0 { "0" } else if n < 0 { "-" ++ span_int_to_dec(0 - n) } else {
+    // Collect least-significant base-10 digits into a reversed stack.
+    digits = loop {
+      initial rem = n;
+      initial .rev: [int] = [];
+      while rem > 0;
+      rev' = rev.push(rem mod 10);
+      rem' = rem div 10;
+    }.rev;
+    // Pop digits from most-significant to least-significant into UTF-8 text.
+    loop {
+      initial i = digits.len - 1;
+      initial .out = "";
+      while i >= 0;
+      // Mask to `0..=15` and guard `< 10` so `from_codepoint` is statically total.
+      d = bitAnd(digits[i] else #outOfBounds -> 0, 15);
+      ch = from_codepoint(if d < 10 then 48 + d else 48);
+      out' = out ++ ch;
+      i' = i - 1;
+    }.out
+  }
+}
+
+/// Compact identifier for a loaded source file in a compilation session.
+///
+/// Mirrors `zed_span::FileId(pub u32)`. Dense zero-based indices permit $O(1)$ array lookup in
+/// [span.source.SourceMap], while `0xFFFF_FFFF` denotes compiler-synthetic locations.
+///
+/// ## Fields
+/// - [_tag]: Nominal structural brand tag `#fileId`.
+/// - [raw]: Unsigned 32-bit file index (`0..=0xFFFF_FFFF`).
+struct FileId { local _tag: #fileId = #fileId, raw: int }
+
+/// Constructs a [FileId] by masking [raw] into the unsigned 32-bit range.
+///
+/// ## Params
+/// - [raw]: Zero-based dense file index or `0xFFFF_FFFF` sentinel.
+///
+/// ## Returns
+/// Normalized [FileId] whose [raw] field lies in `0..=0xFFFF_FFFF`.
+file_id_new(raw: int) -> FileId = FileId(raw: bitAnd(raw, 0xFFFF_FFFF));
+
+/// Sentinel [FileId] for synthetic or compiler-generated source locations.
+///
+/// Mirrors `FileId::SYNTHETIC = FileId(u32::MAX)`.
+///
+/// ## Returns
+/// [FileId] with `raw == 0xFFFF_FFFF`.
+file_id_synthetic() -> FileId = FileId(raw: 0xFFFF_FFFF);
+
+/// Returns the raw zero-based index for dense table indexing.
+///
+/// Mirrors `FileId::index`.
+///
+/// ## Returns
+/// Non-negative dense table index (`this.raw`).
+FileId.index -> int = this.raw;
+
+/// Returns `true` when this identifier represents a synthetic location.
+///
+/// Mirrors `FileId::is_synthetic`.
+///
+/// ## Returns
+/// `true` iff `this.raw == 0xFFFF_FFFF`.
+FileId.is_synthetic -> bool = this.raw == 0xFFFF_FFFF;
+
+/// Checks exact equality of two [FileId] values.
+///
+/// ## Params
+/// - [a]: Left-hand [FileId].
+/// - [b]: Right-hand [FileId].
+///
+/// ## Returns
+/// `true` iff [a] and [b] hold the same raw index.
+file_id_eq(a: FileId, b: FileId) -> bool = a.raw == b.raw;
+
+/// Compares two [FileId] values in total ascending order.
+///
+/// ## Params
+/// - [a]: Left-hand [FileId].
+/// - [b]: Right-hand [FileId].
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+file_id_cmp(a: FileId, b: FileId) -> int = if a.raw < b.raw then -1 else if a.raw > b.raw then 1 else 0;
+
+/// Zero-based UTF-8 byte offset inside a source file.
+///
+/// Mirrors `zed_span::BytePos(pub u32)`.
+///
+/// ## Fields
+/// - [_tag]: Nominal structural brand tag `#bytePos`.
+/// - [raw]: Unsigned 32-bit UTF-8 byte offset (`0..=0xFFFF_FFFF`).
+struct BytePos { local _tag: #bytePos = #bytePos, raw: int }
+
+/// Constructs a [BytePos] masked into the unsigned 32-bit range.
+///
+/// ## Params
+/// - [raw]: Zero-based UTF-8 byte offset.
+///
+/// ## Returns
+/// Normalized [BytePos] in `0..=0xFFFF_FFFF`.
+byte_pos_new(raw: int) -> BytePos = BytePos(raw: bitAnd(raw, 0xFFFF_FFFF));
+
+/// Returns the default zero offset (`BytePos(0)`).
+///
+/// Mirrors `BytePos::default`.
+///
+/// ## Returns
+/// [BytePos] at byte offset `0`.
+byte_pos_default() -> BytePos = BytePos(raw: 0);
+
+/// Returns the byte offset as a non-negative integer index.
+///
+/// Mirrors `BytePos::as_usize`.
+///
+/// ## Returns
+/// Byte offset `this.raw`.
+BytePos.as_usize -> int = this.raw;
+
+/// Checks exact equality of two [BytePos] offsets.
+///
+/// ## Params
+/// - [a]: Left-hand [BytePos].
+/// - [b]: Right-hand [BytePos].
+///
+/// ## Returns
+/// `true` iff both offsets are equal.
+byte_pos_eq(a: BytePos, b: BytePos) -> bool = a.raw == b.raw;
+
+/// Compares two [BytePos] offsets in total ascending order.
+///
+/// ## Params
+/// - [a]: Left-hand [BytePos].
+/// - [b]: Right-hand [BytePos].
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+byte_pos_cmp(a: BytePos, b: BytePos) -> int = if a.raw < b.raw then -1 else if a.raw > b.raw then 1 else 0;
+
+/// Half-open byte span $[start, end)$ within a single source file.
+///
+/// Mirrors `zed_span::Span`. Smart construction via [span_new] clamps inverted ranges so every span
+/// constructed through the public API satisfies `start.raw <= end.raw`.
+///
+/// ## Fields
+/// - [_tag]: Nominal structural brand tag `#span`.
+/// - [file]: Source file identifier containing this span.
+/// - [start]: Inclusive start UTF-8 byte offset.
+/// - [end]: Exclusive end UTF-8 byte offset.
+struct Span { local _tag: #span = #span, file: FileId, start: BytePos, end: BytePos }
+
+/// Creates a [Span] in [file] covering `[start, end)`.
+///
+/// Mirrors `Span::new`. If `end.raw < start.raw`, [end] is clamped up to [start] so the resulting span has
+/// non-negative byte length.
+///
+/// ## Params
+/// - [file]: Owning [FileId].
+/// - [start]: Inclusive start [BytePos].
+/// - [end]: Exclusive end [BytePos].
+///
+/// ## Returns
+/// Valid non-inverted [Span].
+span_new(file: FileId, start: BytePos, end: BytePos) -> Span {
+  // Clamp inverted endpoints so `span.start <= span.end` always holds.
+  clamped_end = if end.raw < start.raw then start else end;
+  Span(file:, start:, end: clamped_end)
+}
+
+/// Constructs a [Span] directly without clamping inverted endpoints.
+///
+/// Mirrors Rust struct-literal construction `Span { file, start, end }` used to test defensive handling of
+/// manually constructed inverted spans.
+///
+/// ## Params
+/// - [file]: Owning [FileId].
+/// - [start]: Raw start [BytePos].
+/// - [end]: Raw end [BytePos].
+///
+/// ## Returns
+/// Unclamped [Span].
+span_raw(file: FileId, start: BytePos, end: BytePos) -> Span = Span(file:, start:, end:);
+
+/// Creates a synthetic empty [Span] with no source file.
+///
+/// Mirrors `Span::synthetic`.
+///
+/// ## Returns
+/// Empty [Span] attached to [file_id_synthetic] at `0..0`.
+span_synthetic() -> Span = Span(file: file_id_synthetic(), start: BytePos(raw: 0), end: BytePos(raw: 0));
+
+/// Returns `true` when this [Span] belongs to [file_id_synthetic].
+///
+/// Mirrors `Span::is_synthetic`.
+///
+/// ## Returns
+/// `true` iff `this.file.is_synthetic`.
+Span.is_synthetic -> bool = this.file.is_synthetic;
+
+/// Returns the saturating byte length of [sp].
+///
+/// Mirrors `Span::len`, computing `end.saturating_sub(start)` so inverted spans yield `0`.
+///
+/// ## Params
+/// - [sp]: [Span] to measure.
+///
+/// ## Returns
+/// Non-negative byte length `max(0, end - start)`.
+span_len(sp: Span) -> int = if sp.end.raw > sp.start.raw then sp.end.raw - sp.start.raw else 0;
+
+/// Returns `true` when this [Span] covers zero bytes.
+///
+/// Mirrors `Span::is_empty`.
+///
+/// ## Returns
+/// `true` iff `start >= end`.
+Span.is_empty -> bool = this.start.raw >= this.end.raw;
+
+/// Returns the smallest [Span] covering both `this` and [other] when they belong to the same file, or `this`
+/// unchanged if their files differ.
+///
+/// Mirrors `Span::merge`.
+///
+/// ## Params
+/// - [other]: Second [Span] to merge with `this`.
+///
+/// ## Returns
+/// Hull [Span] in `this.file`, or `this` when `this.file != other.file`.
+Span.merge(other: Span) -> Span {
+  // Bind `this` before branching so `if` condition narrowing preserves `Span` type.
+  lhs = this;
+  // Refuse cross-file merges by returning the left operand unchanged.
+  if lhs.file.raw != other.file.raw { lhs } else {
+    lo = if lhs.start.raw <= other.start.raw then lhs.start else other.start;
+    hi = if lhs.end.raw >= other.end.raw then lhs.end else other.end;
+    Span(file: lhs.file, start: lo, end: hi)
+  }
+}
+
+/// Checks exact fieldwise equality of two [Span] values.
+///
+/// ## Params
+/// - [a]: Left-hand [Span].
+/// - [b]: Right-hand [Span].
+///
+/// ## Returns
+/// `true` iff `file`, `start`, and `end` are identical.
+span_eq(a: Span, b: Span) -> bool = a.file.raw == b.file.raw
+  && a.start.raw == b.start.raw
+  && a.end.raw == b.end.raw;
+
+/// Compares two [Span] values lexicographically by `(file, start, end)`.
+///
+/// ## Params
+/// - [a]: Left-hand [Span].
+/// - [b]: Right-hand [Span].
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+span_cmp(a: Span, b: Span) -> int {
+  fc = file_id_cmp(a.file, b.file);
+  if fc != 0 { fc } else {
+    sc = byte_pos_cmp(a.start, b.start);
+    if sc != 0 then sc else byte_pos_cmp(a.end, b.end)
+  }
+}
+
+/// One-based line and column coordinate in a source file.
+///
+/// Mirrors `zed_span::LineCol`. Both [line] and [col] are one-based; depending on the lookup method, [col]
+/// counts Unicode scalar values, raw bytes, or UTF-16 code units.
+///
+/// ## Fields
+/// - [_tag]: Nominal structural brand tag `#lineCol`.
+/// - [line]: One-based line number (`>= 1`).
+/// - [col]: One-based column offset from the start of the line (`>= 1`).
+struct LineCol { local _tag: #lineCol = #lineCol, line: int, col: int }
+
+/// Constructs a one-based [LineCol].
+///
+/// ## Params
+/// - [line]: One-based line number.
+/// - [col]: One-based column number.
+///
+/// ## Returns
+/// [LineCol] value.
+line_col_new(line: int, col: int) -> LineCol = LineCol(line:, col:);
+
+/// Formats a [LineCol] as `"<line>:<col>"`.
+///
+/// Mirrors `fmt::Display for LineCol`.
+///
+/// ## Returns
+/// Formatted string such as `"2:4"`.
+LineCol.to_string -> Utf8String = span_int_to_dec(this.line) ++ ":" ++ span_int_to_dec(this.col);
+
+/// Checks exact equality of two [LineCol] coordinates.
+///
+/// ## Params
+/// - [a]: Left-hand [LineCol].
+/// - [b]: Right-hand [LineCol].
+///
+/// ## Returns
+/// `true` iff both `line` and `col` match.
+line_col_eq(a: LineCol, b: LineCol) -> bool = a.line == b.line && a.col == b.col;
+
+/// Compares two [LineCol] values lexicographically by `(line, col)`.
+///
+/// ## Params
+/// - [a]: Left-hand [LineCol].
+/// - [b]: Right-hand [LineCol].
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+line_col_cmp(a: LineCol, b: LineCol) -> int = if a.line < b.line { -1 } else if a.line > b.line {
+  1
+} else if a.col < b.col { -1 } else if a.col > b.col { 1 } else { 0 };
+
+/// Typed errors returned by [span.source.SourceMap] and [span.line_index.LineIndex] registration operations.
+///
+/// Mirrors `zed_span::SpanError`.
+///
+/// ## Variants
+/// - [#fileTooLarge]: A source file exceeds the `u32::MAX` addressing limit of [BytePos].
+/// - [#tooManyFiles]: The source map reached the maximum addressable file count (`u32::MAX`).
+type SpanError = #fileTooLarge(name: Utf8String, len: int) | #tooManyFiles;
+
+/// Renders a human-readable diagnostic message for a [SpanError].
+///
+/// Mirrors `fmt::Display for SpanError` character-for-character.
+///
+/// ## Params
+/// - [err]: [SpanError] variant to format.
+///
+/// ## Returns
+/// Human-readable diagnostic string.
+span_error_display(err: SpanError) -> Utf8String = match err {
+  #fileTooLarge(name, len) -> "source file `"
+    ++ name
+    ++ "` is "
+    ++ span_int_to_dec(len)
+    ++ " bytes, exceeding the "
+    ++ span_int_to_dec(u32_max())
+    ++ " byte span limit",
+  #tooManyFiles -> "source map cannot hold more than " ++ span_int_to_dec(u32_max()) ++ " files",
+};

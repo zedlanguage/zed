@@ -1,0 +1,84 @@
+//! Typed hexadecimal digest parsing error definitions and display formatting (`zed/selfhost/hash/error.zed`).
+//!
+//! Mirrors `crates/zed-hash/src/error.rs` 1-to-1, producing character-for-character identical diagnostic
+//! messages with zero external formatting dependencies.
+
+/// Error returned when parsing a 64-character hexadecimal [hash.digest.Digest].
+///
+/// Mirrors `zed_hash::DigestParseError`.
+///
+/// ## Variants
+/// - [#invalidLength]: Input did not have the exact 64 ASCII bytes required for 256 bits.
+/// - [#invalidHexByte]: Input contained a non-hexadecimal byte at a zero-based offset.
+type DigestParseError = #invalidLength(actual: int) | #invalidHexByte(index: int, byte: int);
+
+/// Formats a signed arbitrary-precision integer in canonical base 10.
+///
+/// ## Params
+/// - [n]: Signed integer to render.
+///
+/// ## Returns
+/// Decimal `Utf8String`.
+hash_int_to_dec(n: int) -> Utf8String {
+  if n == 0 { "0" } else if n < 0 { "-" ++ hash_int_to_dec(0 - n) } else {
+    // Extract decimal digits least-significant first.
+    digits = loop {
+      initial rem = n;
+      initial .rev: [int] = [];
+      while rem > 0;
+      rev' = rev.push(rem mod 10);
+      rem' = rem div 10;
+    }.rev;
+    // Emit ASCII `'0'..'9'` from most-significant digit down.
+    loop {
+      initial i = digits.len - 1;
+      initial .out = "";
+      while i >= 0;
+      d = bitAnd(digits[i] else #outOfBounds -> 0, 15);
+      ch = from_codepoint(if d < 10 then 48 + d else 48);
+      out' = out ++ ch;
+      i' = i - 1;
+    }.out
+  }
+}
+
+/// Formats a single 4-bit nibble (`0..=15`) as a lowercase ASCII hexadecimal character.
+///
+/// Uses constant-literal total indexing (`"0123456789abcdef".char_at(n)`) with zero match ladders and zero
+/// runtime failure atoms.
+///
+/// ## Params
+/// - [n]: Nibble value (masked to `0..=15`).
+///
+/// ## Returns
+/// One-character lowercase hex string (`"0"`..`"f"`).
+hash_nibble_to_hex(n: int) -> Utf8String = "0123456789abcdef".char_at(bitAnd(n, 15));
+
+/// Formats an unsigned byte (`0..=255`) as two lowercase ASCII hexadecimal characters.
+///
+/// ## Params
+/// - [b]: Byte value (masked to `0..=255`).
+///
+/// ## Returns
+/// Two-character lowercase hex string (e.g. `0x67` -> `"67"`, `0x0a` -> `"0a"`).
+hash_byte_to_hex(b: int) -> Utf8String {
+  u = bitAnd(b, 0xFF);
+  hash_nibble_to_hex(shr(u, 4)) ++ hash_nibble_to_hex(bitAnd(u, 15))
+}
+
+/// Renders the exact human-readable error message for a [DigestParseError].
+///
+/// Mirrors `#[error(...)]` in `crates/zed-hash/src/error.rs` character-for-character.
+///
+/// ## Params
+/// - [err]: [DigestParseError] variant to display.
+///
+/// ## Returns
+/// Human-readable error string.
+digest_parse_error_display(err: DigestParseError) -> Utf8String = match err {
+  #invalidLength(actual) -> "invalid digest hex length: expected 64 bytes, got " ++ hash_int_to_dec(actual),
+  #invalidHexByte(index, byte) -> "invalid hexadecimal byte 0x"
+    ++ hash_byte_to_hex(byte)
+    ++ " at offset "
+    ++ hash_int_to_dec(index),
+};

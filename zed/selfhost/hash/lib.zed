@@ -1,0 +1,212 @@
+//! Public Layer-0 facade for domain-separated framed BLAKE3 content addressing, 256-bit digests,
+//! deterministic 64-bit hashers, lookup-only hash maps/sets, FNV-1a, and SplitMix64
+//! (`zed/selfhost/hash/lib.zed`).
+//!
+//! Mirrors `crates/zed-hash/src/lib.rs`, unifying [hash.error], [hash.digest], [hash.domain],
+//! [hash.blake3_compress], [hash.blake3], [hash.hasher], [hash.det], [hash.fast_map], and [hash.util] under
+//! one strictly acyclic entrypoint.
+
+import hash.blake3.{
+  Blake3Hasher,
+  blake3_derive_key,
+  blake3_hash,
+  blake3_hash_str,
+  blake3_keyed_hash,
+  blake3_new,
+  blake3_new_derive_key,
+  blake3_new_keyed,
+};
+
+import hash.det.{
+  DetBuildHasher,
+  DetHasher,
+  default_seed,
+  det_build_hasher_default,
+  det_build_hasher_new,
+  det_build_hasher_seed,
+  det_build_hasher_with_seed,
+  det_hasher_default,
+  det_hasher_eq,
+  det_hasher_hash_one_bytes,
+  det_hasher_hash_one_seeded_str,
+  det_hasher_hash_one_seeded_u64,
+  det_hasher_hash_one_str,
+  det_hasher_hash_one_u64,
+  det_hasher_new,
+  det_hasher_with_seed,
+};
+
+import hash.fx.{FxHasher, fx_hasher_new};
+
+import hash.digest.{
+  ContentAddress,
+  Digest,
+  digest_cmp,
+  digest_eq,
+  digest_from_bytes,
+  digest_from_hex,
+  digest_from_str,
+  digest_hex_len,
+  digest_len,
+  digest_zero,
+};
+
+import hash.domain.{Domain, domain_all, domain_as_str, domain_cmp, domain_eq, domain_tag};
+
+import hash.error.{DigestParseError, digest_parse_error_display};
+
+import hash.fast_map.{
+  FastHashMap,
+  FastHashSet,
+  FxHashMap,
+  FxHashSet,
+  fast_map_contains,
+  fast_map_get,
+  fast_map_insert,
+  fast_map_is_empty,
+  fast_map_len,
+  fast_map_new,
+  fast_map_remove,
+  fast_set_contains,
+  fast_set_insert,
+  fast_set_is_empty,
+  fast_set_len,
+  fast_set_new,
+  fast_set_remove,
+};
+
+import hash.hasher.{FramedHasher, Hasher, hasher_hash_bytes, hasher_hash_str, hasher_new, hasher_with_domain};
+
+import hash.util.{SplitMix64, fnv1a_64, fnv1a_64_str, splitmix64_new, splitmix64_state};
+
+/// Re-exported alias for [hash.digest.Digest].
+type HashDigest = Digest;
+
+/// Re-exported alias for [hash.digest.ContentAddress].
+type HashContentAddress = ContentAddress;
+
+/// Re-exported alias for [hash.domain.Domain].
+type HashDomain = Domain;
+
+/// Re-exported alias for [hash.error.DigestParseError].
+type HashDigestParseError = DigestParseError;
+
+/// Re-exported alias for [hash.hasher.Hasher].
+type HashFramedHasher = FramedHasher;
+
+/// Re-exported alias for [hash.det.DetHasher].
+type HashDetHasher = DetHasher;
+
+/// Re-exported alias for [hash.det.DetBuildHasher].
+type HashDetBuildHasher = DetBuildHasher;
+
+/// Re-exported alias for [hash.fx.FxHasher].
+type HashFxHasher = FxHasher;
+
+/// Re-exported alias for [hash.fast_map.FxHashMap].
+type HashFxMap = FxHashMap;
+
+/// Re-exported alias for [hash.fast_map.FastHashMap].
+type HashFastMap = FastHashMap;
+
+/// Re-exported alias for [hash.fast_map.FxHashSet].
+type HashFxSet = FxHashSet;
+
+/// Re-exported alias for [hash.fast_map.FastHashSet].
+type HashFastSet = FastHashSet;
+
+/// Re-exported alias for [hash.blake3.Blake3Hasher].
+type HashBlake3 = Blake3Hasher;
+
+/// Re-exported alias for [hash.util.SplitMix64].
+type HashSplitMix64 = SplitMix64;
+
+/// Verifies BLAKE3, framed [hash.hasher.Hasher], [hash.digest.Digest], and [hash.domain.Domain] facade
+/// exports.
+///
+/// ## Returns
+/// `true` iff all cryptographic facade checks pass.
+local smoke_crypto_part() -> bool {
+  empty_hex = digest_from_bytes(blake3_hash([])).to_hex;
+  abc_hex = digest_from_bytes(blake3_hash_str("abc")).to_hex;
+  key32 = for i in 0..<32 { i };
+  keyed_ok = blake3_keyed_hash(key32, [1, 2]).len == 32
+    && blake3_new_keyed(key32).update([1, 2]).finalize.len == 32
+    && blake3_derive_key("ctx", [1, 2]).len == 32
+    && blake3_new_derive_key("ctx").update([1, 2]).finalize.len == 32
+    && blake3_new().finalize.len == 32;
+  d0 = hasher_hash_str(#source, "hello");
+  d1 = hasher_hash_bytes(#source, [104, 101, 108, 108, 111]);
+  d2 = hasher_with_domain("custom").write_str("hello").finish;
+  d3 = hasher_new(#source).write_str("hello").finish;
+  rt_ok = match digest_from_str(d0.to_hex) {
+    #invalidLength(_) -> false,
+    #invalidHexByte(_, _) -> false,
+    parsed -> digest_eq(parsed, d0),
+  };
+  err_ok = match digest_from_hex("bad") {
+    #invalidLength(n) -> n == 3 && digest_parse_error_display(#invalidLength(actual: n)).byte_len > 0,
+    #invalidHexByte(_, _) -> false,
+    _ -> false,
+  };
+  dom_ok = domain_all().len == 8
+    && domain_tag(#cert) == 8
+    && domain_as_str(#source) == "zed.domain.source.v1"
+    && domain_eq(#ast, #ast)
+    && domain_cmp(#source, #cert) == -1
+    && digest_len() == 32
+    && digest_hex_len() == 64
+    && digest_cmp(digest_zero(), d0) <= 0;
+  empty_hex == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    && abc_hex == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    && keyed_ok
+    && !digest_eq(d0, d1)
+    && !digest_eq(d0, d2)
+    && digest_eq(d0, d3)
+    && rt_ok
+    && err_ok
+    && dom_ok
+}
+
+/// Verifies [hash.det.DetHasher], [hash.fx.FxHasher], [hash.fast_map.FastHashMap],
+/// [hash.fast_map.FastHashSet], FNV-1a, and [hash.util.SplitMix64] facade exports.
+///
+/// ## Returns
+/// `true` iff all deterministic non-cryptographic facade checks pass.
+local smoke_det_and_util_part() -> bool {
+  det_ok = det_hasher_eq(det_hasher_default(), det_hasher_new())
+    && det_build_hasher_seed(det_build_hasher_default()) == default_seed()
+    && det_build_hasher_seed(det_build_hasher_new()) == default_seed()
+    && det_build_hasher_with_seed(7).build_hasher.finish == det_hasher_with_seed(7).finish
+    && det_hasher_hash_one_str("x") == det_hasher_hash_one_seeded_str(default_seed(), "x")
+    && det_hasher_hash_one_u64(9) == det_hasher_hash_one_seeded_u64(default_seed(), 9)
+    && det_hasher_hash_one_bytes([1, 2]) != 0
+    && fx_hasher_new().add_str("k").finish != 0;
+  m0 = fast_map_new();
+  m1 = fast_map_insert(m0, "alpha", 1);
+  m2 = fast_map_remove(m1, "alpha");
+  s0 = fast_set_new();
+  s1 = fast_set_insert(s0, 42);
+  s2 = fast_set_remove(s1, 42);
+  coll_ok = fast_map_is_empty(m0)
+    && fast_map_len(m1) == 1
+    && fast_map_contains(m1, "alpha")
+    && (fast_map_get(m1, "alpha") else #notFound -> -1) == 1
+    && fast_map_is_empty(m2)
+    && fast_set_is_empty(s0)
+    && fast_set_len(s1) == 1
+    && fast_set_contains(s1, 42)
+    && fast_set_is_empty(s2);
+  (r1, v1) = splitmix64_new(42).next_u64;
+  util_ok = fnv1a_64([]) == 0xcbf2_9ce4_8422_2325
+    && fnv1a_64_str("foobar") == 0x8594_4171_f739_67e8
+    && splitmix64_state(r1) != 42
+    && v1 != 0;
+  det_ok && coll_ok && util_ok
+}
+
+/// Runs a compact smoke check exercising every re-exported Layer-0 hash facade binding.
+///
+/// ## Returns
+/// `1` when every smoke assertion holds, else `0`.
+hash_facade_smoke() -> int = if smoke_crypto_part() && smoke_det_and_util_part() then 1 else 0;

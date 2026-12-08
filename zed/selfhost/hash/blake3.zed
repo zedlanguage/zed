@@ -1,0 +1,491 @@
+//! Complete incremental streaming and multi-chunk Merkle-tree BLAKE3 hasher supporting standard hashing,
+//! keyed MAC mode, two-stage key derivation (`new_derive_key`), non-destructive snapshots, and
+//! arbitrary-length XOF output (`zed/selfhost/hash/blake3.zed`).
+//!
+//! Mirrors the official BLAKE3 reference algorithm (`ChunkState`, `Output`, `Hasher`) so
+//! `zed/selfhost/hash/hasher.zed` achieves bit-for-bit 32-byte digest parity with Rust `blake3::Hasher`
+//! across empty, single-block, 1024-byte, 1025-byte, multi-chunk, chunk-split streaming, and `derive_key`
+//! workloads.
+
+import hash.blake3_compress.{
+  b3_block_len,
+  b3_chunk_len,
+  b3_compress,
+  b3_first_8_words,
+  b3_flag_chunk_end,
+  b3_flag_chunk_start,
+  b3_flag_derive_key_context,
+  b3_flag_derive_key_material,
+  b3_flag_keyed_hash,
+  b3_flag_parent,
+  b3_flag_root,
+  b3_iv,
+  b3_out_len,
+  b3_words_from_bytes,
+  b3_words_from_key_bytes,
+  b3_words_to_bytes,
+};
+
+/// Deferred BLAKE3 compression output capable of producing either an 8-word internal chaining value or
+/// arbitrary-length XOF root output bytes.
+///
+/// ## Fields
+/// - [_tag]: Nominal structural brand tag `#b3Output`.
+/// - [input_cv]: 8-word input chaining value.
+/// - [block_words]: 16-word message or parent-pair block.
+/// - [counter]: 64-bit chunk counter (for leaves) or `0` (for parent nodes).
+/// - [block_len]: Valid input byte count in [block_words].
+/// - [flags]: Domain flags excluding [hash.blake3_compress.b3_flag_root].
+struct Blake3Output {
+  local _tag: #b3Output = #b3Output,
+  input_cv: [int],
+  block_words: [int],
+  counter: int,
+  block_len: int,
+  flags: int,
+}
+
+/// Computes the 8-word chaining value for a non-root leaf chunk or internal parent node.
+///
+/// ## Returns
+/// 8-word chaining value.
+Blake3Output.chaining_value -> [int] = b3_first_8_words(
+  b3_compress(this.input_cv, this.block_words, this.counter, this.block_len, this.flags),
+);
+
+/// Extracts [out_len] bytes of XOF root output by compressing output block counters `0, 1, 2, ...` with
+/// [hash.blake3_compress.b3_flag_root] set.
+///
+/// ## Params
+/// - [out_len]: Non-negative number of output bytes requested.
+///
+/// ## Returns
+/// Byte array of exact length `max(0, out_len)`.
+Blake3Output.root_bytes(out_len: int) -> [int] {
+  o = this;
+  want = if out_len < 0 then 0 else out_len;
+  root_flags = bitOr(o.flags, b3_flag_root());
+  // Emit 64 bytes per counter block until `want` bytes have been collected.
+  loop blk_ctr {
+    initial .out: [int] = [];
+    while out.len < want;
+    rem = want - out.len;
+    take = if rem < 64 then rem else 64;
+    words = b3_compress(o.input_cv, o.block_words, blk_ctr, o.block_len, root_flags);
+    chunk = b3_words_to_bytes(words, take);
+    out' = out.concat(chunk);
+  }.out
+}
+
+/// Incremental state for the active 1024-byte BLAKE3 leaf chunk.
+///
+/// ## Fields
+/// - [_tag]: Nominal structural brand tag `#b3ChunkState`.
+/// - [chaining_value]: Running 8-word chaining value across completed 64-byte blocks.
+/// - [chunk_counter]: Zero-based 64-bit chunk index in the input stream.
+/// - [block]: Buffered bytes of the current 64-byte block (`0..=64` bytes).
+/// - [blocks_compressed]: Number of 64-byte blocks already compressed in this chunk (`0..=15`).
+/// - [flags]: Base mode flags (`0`, `KEYED_HASH`, or `DERIVE_KEY_*`).
+struct Blake3ChunkState {
+  local _tag: #b3ChunkState = #b3ChunkState,
+  chaining_value: [int],
+  chunk_counter: int,
+  block: [int],
+  blocks_compressed: int,
+  flags: int,
+}
+
+/// Initializes a fresh [Blake3ChunkState] at [chunk_counter].
+///
+/// ## Params
+/// - [key_words]: 8-word initial chaining value (IV, key, or derived context key).
+/// - [chunk_counter]: Zero-based chunk index.
+/// - [flags]: Base mode flags.
+///
+/// ## Returns
+/// Empty [Blake3ChunkState] with zero buffered bytes.
+local chunk_state_new(
+  key_words: [int],
+  chunk_counter: int,
+  flags: int,
+) -> Blake3ChunkState = Blake3ChunkState(
+  chaining_value: key_words,
+  chunk_counter:,
+  block: [],
+  blocks_compressed: 0,
+  flags:,
+);
+
+/// Returns the total number of bytes ingested into [cs] so far (`0..=1024`).
+///
+/// ## Params
+/// - [cs]: Active [Blake3ChunkState].
+///
+/// ## Returns
+/// Total ingested byte count `64 * blocks_compressed + block.len`.
+local chunk_state_len(cs: Blake3ChunkState) -> int = b3_block_len() * cs.blocks_compressed + cs.block.len;
+
+/// Returns [hash.blake3_compress.b3_flag_chunk_start] on the first block of a chunk, else `0`.
+///
+/// ## Params
+/// - [cs]: Active [Blake3ChunkState].
+///
+/// ## Returns
+/// `1` when `blocks_compressed == 0`, otherwise `0`.
+local chunk_state_start_flag(cs: Blake3ChunkState) -> int = if cs.blocks_compressed
+  == 0 then b3_flag_chunk_start() else 0;
+
+/// Feeds bytes `input[start..end]` into [cs] (caller guarantees total chunk bytes $\le 1024$).
+///
+/// Compresses a full 64-byte block only when more bytes arrive, keeping the final block buffered so
+/// [chunk_state_output] can attach `CHUNK_END` (and `ROOT` if single-chunk).
+///
+/// ## Params
+/// - [cs]: Current [Blake3ChunkState].
+/// - [input]: Source byte array.
+/// - [start]: Inclusive byte start index.
+/// - [end]: Exclusive byte end index.
+///
+/// ## Returns
+/// Updated [Blake3ChunkState].
+local chunk_state_update(cs: Blake3ChunkState, input: [int], start: int, end: int) -> Blake3ChunkState {
+  loop {
+    initial .cur = cs;
+    initial pos = start;
+    while pos < end;
+    // Compress the pending 64-byte block before accepting the next byte of this chunk.
+    flushed = if cur.block.len == b3_block_len() {
+      block_words = b3_words_from_bytes(cur.block, 0, b3_block_len());
+      fl = bitOr(cur.flags, chunk_state_start_flag(cur));
+      raw = b3_compress(cur.chaining_value, block_words, cur.chunk_counter, b3_block_len(), fl);
+      empty_blk: [int] = [];
+      Blake3ChunkState(
+        chaining_value: b3_first_8_words(raw),
+        chunk_counter: cur.chunk_counter,
+        block: empty_blk,
+        blocks_compressed: cur.blocks_compressed + 1,
+        flags: cur.flags,
+      )
+    } else { cur };
+    want = b3_block_len() - flushed.block.len;
+    avail = end - pos;
+    take = if want < avail then want else avail;
+    // Append up to `take` masked bytes into the active 64-byte block buffer.
+    next_blk = loop k {
+      initial .acc: [int] = flushed.block;
+      while k < take;
+      acc' = acc.push(bitAnd(input[pos + k] else #outOfBounds -> 0, 0xFF));
+    }.acc;
+    cur' = Blake3ChunkState(
+      chaining_value: flushed.chaining_value,
+      chunk_counter: flushed.chunk_counter,
+      block: next_blk,
+      blocks_compressed: flushed.blocks_compressed,
+      flags: flushed.flags,
+    );
+    pos' = pos + take;
+  }.cur
+}
+
+/// Builds the [Blake3Output] finalizing [cs] with `CHUNK_END` attached.
+///
+/// ## Params
+/// - [cs]: Leaf [Blake3ChunkState] to finalize.
+///
+/// ## Returns
+/// Deferred [Blake3Output] for this chunk.
+local chunk_state_output(cs: Blake3ChunkState) -> Blake3Output {
+  block_words = b3_words_from_bytes(cs.block, 0, cs.block.len);
+  fl = bitOr(bitOr(cs.flags, chunk_state_start_flag(cs)), b3_flag_chunk_end());
+  Blake3Output(
+    input_cv: cs.chaining_value,
+    block_words:,
+    counter: cs.chunk_counter,
+    block_len: cs.block.len,
+    flags: fl,
+  )
+}
+
+/// Constructs a parent-node [Blake3Output] merging [left_cv] and [right_cv].
+///
+/// ## Params
+/// - [left_cv]: 8-word chaining value of the left subtree.
+/// - [right_cv]: 8-word chaining value of the right subtree.
+/// - [key_words]: 8-word base key/IV words.
+/// - [flags]: Base mode flags.
+///
+/// ## Returns
+/// Parent [Blake3Output] with `PARENT` flag set and counter `0`.
+local parent_output(left_cv: [int], right_cv: [int], key_words: [int], flags: int) -> Blake3Output {
+  block_words = left_cv.concat(right_cv);
+  Blake3Output(
+    input_cv: key_words,
+    block_words:,
+    counter: 0,
+    block_len: b3_block_len(),
+    flags: bitOr(flags, b3_flag_parent()),
+  )
+}
+
+/// Computes the 8-word chaining value of an internal Merkle parent merge.
+///
+/// ## Params
+/// - [left_cv]: 8-word left subtree chaining value.
+/// - [right_cv]: 8-word right subtree chaining value.
+/// - [key_words]: 8-word base key/IV words.
+/// - [flags]: Base mode flags.
+///
+/// ## Returns
+/// 8-word merged chaining value.
+local parent_cv(left_cv: [int], right_cv: [int], key_words: [int], flags: int) -> [int] = parent_output(
+  left_cv,
+  right_cv,
+  key_words,
+  flags,
+).chaining_value;
+
+/// Pushes a completed leaf [new_cv] onto the Merkle CV stack and greedily collapses every balanced
+/// power-of-two subtree signaled by trailing zero bits in [total_chunks].
+///
+/// ## Params
+/// - [stack]: Current Merkle stack of pending left-subtree CVs.
+/// - [new_cv]: Newly completed chunk chaining value.
+/// - [total_chunks]: Number of chunks completed so far (`chunk_counter + 1`).
+/// - [key_words]: 8-word base key/IV words.
+/// - [flags]: Base mode flags.
+///
+/// ## Returns
+/// Updated Merkle CV stack.
+local add_chunk_cv(
+  stack: [[int]],
+  new_cv: [int],
+  total_chunks: int,
+  key_words: [int],
+  flags: int,
+) -> [[int]] {
+  // Collapse while `total_chunks` is even; each trailing zero merges one complete subtree.
+  st = loop {
+    initial .cur_cv = new_cv;
+    initial .stk = stack;
+    initial tc = total_chunks;
+    while bitAnd(tc, 1) == 0 && stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        tc' = 1;
+      },
+      (rest, left_cv) -> {
+        cur_cv' = parent_cv(left_cv, cur_cv, key_words, flags);
+        stk' = rest;
+        tc' = shr(tc, 1);
+      },
+    };
+  };
+  st.stk.push(st.cur_cv)
+}
+
+/// Streaming incremental BLAKE3 hasher mirroring `blake3::Hasher`.
+///
+/// Immutable value semantics naturally preserve `snapshot`: calling [Blake3Hasher.finalize] never mutates the
+/// underlying chunk state or CV stack.
+///
+/// ## Fields
+/// - [_tag]: Nominal structural brand tag `#b3Hasher`.
+/// - [chunk_state]: Active 1024-byte leaf chunk state.
+/// - [key_words]: 8-word base key/IV words.
+/// - [cv_stack]: Merkle stack of pending subtree chaining values (depth $\le 54$).
+/// - [flags]: Base domain mode flags (`0`, `KEYED_HASH`, or `DERIVE_KEY_MATERIAL`).
+struct Blake3Hasher {
+  local _tag: #b3Hasher = #b3Hasher,
+  chunk_state: Blake3ChunkState,
+  key_words: [int],
+  cv_stack: [[int]],
+  flags: int,
+}
+
+/// Internal constructor initializing a [Blake3Hasher] from [key_words] and [flags].
+///
+/// ## Params
+/// - [key_words]: 8-word initial key or IV.
+/// - [flags]: Mode flags.
+///
+/// ## Returns
+/// Fresh [Blake3Hasher].
+local blake3_new_internal(key_words: [int], flags: int) -> Blake3Hasher = Blake3Hasher(
+  chunk_state: chunk_state_new(key_words, 0, flags),
+  key_words:,
+  cv_stack: [],
+  flags:,
+);
+
+/// Creates a standard unkeyed BLAKE3 hasher (mirrors `blake3::Hasher::new`).
+///
+/// ## Returns
+/// Fresh unkeyed [Blake3Hasher].
+blake3_new() -> Blake3Hasher = blake3_new_internal(b3_iv(), 0);
+
+/// Creates a keyed-hash MAC BLAKE3 hasher (mirrors `blake3::Hasher::new_keyed`).
+///
+/// ## Params
+/// - [key_bytes]: 32-byte secret key.
+///
+/// ## Returns
+/// Fresh keyed [Blake3Hasher].
+blake3_new_keyed(key_bytes: [int]) -> Blake3Hasher = blake3_new_internal(
+  b3_words_from_key_bytes(key_bytes),
+  b3_flag_keyed_hash(),
+);
+
+/// Creates a key-derivation BLAKE3 hasher under [context] (mirrors `blake3::Hasher::new_derive_key`).
+///
+/// Performs the exact two-stage BLAKE3 KDF:
+/// 1. Hashes [context] UTF-8 bytes with `DERIVE_KEY_CONTEXT` to produce a 32-byte key.
+/// 2. Initializes the returned hasher with those 8 key words and `DERIVE_KEY_MATERIAL`.
+///
+/// ## Params
+/// - [context]: Domain-separation context string (e.g. `"zed.domain.ast.v1"`).
+///
+/// ## Returns
+/// Key-derivation [Blake3Hasher].
+blake3_new_derive_key(context: Utf8String) -> Blake3Hasher {
+  // Stage 1: hash the context string under `DERIVE_KEY_CONTEXT` (`32`).
+  ctx_hasher = blake3_new_internal(b3_iv(), b3_flag_derive_key_context()).update_str(context);
+  ctx_key_bytes = ctx_hasher.finalize;
+  // Stage 2: seed key material mode with the derived 32-byte context key (`64`).
+  ctx_key_words = b3_words_from_key_bytes(ctx_key_bytes);
+  blake3_new_internal(ctx_key_words, b3_flag_derive_key_material())
+}
+
+/// Streams bytes `input[start..end]` into this [Blake3Hasher] in $O(\text{end} - \text{start})$.
+///
+/// ## Params
+/// - [input]: Byte array (`0..=255`).
+/// - [start]: Inclusive start offset.
+/// - [end]: Exclusive end offset.
+///
+/// ## Returns
+/// Updated [Blake3Hasher].
+Blake3Hasher.update_range(input: [int], start: int, end: int) -> Blake3Hasher {
+  h = this;
+  lo = if start < 0 then 0 else start;
+  hi = if end > input.len then input.len else end;
+  // Ingest chunk-by-chunk, rolling over completed 1024-byte chunks only when more bytes arrive.
+  st = loop {
+    initial .cs = h.chunk_state;
+    initial .stk = h.cv_stack;
+    initial pos = lo;
+    while pos < hi;
+    // If the active chunk is full (1024 bytes), finalize it and start the next chunk.
+    (cur_cs, cur_stk) = if chunk_state_len(cs) == b3_chunk_len() {
+      done_cv = chunk_state_output(cs).chaining_value;
+      total_chunks = cs.chunk_counter + 1;
+      next_stk = add_chunk_cv(stk, done_cv, total_chunks, h.key_words, h.flags);
+      (chunk_state_new(h.key_words, total_chunks, h.flags), next_stk)
+    } else { (cs, stk) };
+    want = b3_chunk_len() - chunk_state_len(cur_cs);
+    avail = hi - pos;
+    take = if want < avail then want else avail;
+    cs' = chunk_state_update(cur_cs, input, pos, pos + take);
+    stk' = cur_stk;
+    pos' = pos + take;
+  };
+  Blake3Hasher(chunk_state: st.cs, key_words: h.key_words, cv_stack: st.stk, flags: h.flags)
+}
+
+/// Streams all bytes of [input] into this [Blake3Hasher] (mirrors `blake3::Hasher::update`).
+///
+/// ## Params
+/// - [input]: Input byte slice (`0..=255`).
+///
+/// ## Returns
+/// Updated [Blake3Hasher].
+Blake3Hasher.update(input: [int]) -> Blake3Hasher = this.update_range(input, 0, input.len);
+
+/// Streams a Zed `Bytes` buffer into this [Blake3Hasher].
+///
+/// ## Params
+/// - [bs]: Raw `Bytes` buffer.
+///
+/// ## Returns
+/// Updated [Blake3Hasher].
+Blake3Hasher.update_bytes(bs: Bytes) -> Blake3Hasher {
+  arr = for i in 0..<bs.len { bs.get(i) else #outOfBounds -> 0 };
+  this.update(arr)
+}
+
+/// Streams the exact raw UTF-8 bytes of [text] into this [Blake3Hasher].
+///
+/// ## Params
+/// - [text]: UTF-8 string.
+///
+/// ## Returns
+/// Updated [Blake3Hasher].
+Blake3Hasher.update_str(text: Utf8String) -> Blake3Hasher = this.update_bytes(text.bytes());
+
+/// Finalizes the Merkle tree non-destructively and returns [out_len] XOF output bytes.
+///
+/// ## Params
+/// - [out_len]: Number of output bytes to generate.
+///
+/// ## Returns
+/// Byte array of length `max(0, out_len)`.
+Blake3Hasher.finalize_xof(out_len: int) -> [int] {
+  h = this;
+  // Start with the active leaf chunk and fold every pending left CV from top to bottom.
+  root_out = loop {
+    initial .out = chunk_state_output(h.chunk_state);
+    initial idx = h.cv_stack.len - 1;
+    while idx >= 0;
+    left_cv = h.cv_stack[idx] else #outOfBounds -> h.key_words;
+    out' = parent_output(left_cv, out.chaining_value, h.key_words, h.flags);
+    idx' = idx - 1;
+  }.out;
+  root_out.root_bytes(out_len)
+}
+
+/// Finalizes this [Blake3Hasher] non-destructively into a 32-byte BLAKE3-256 digest.
+///
+/// Mirrors `blake3::Hasher::finalize`.
+///
+/// ## Returns
+/// Exact 32-byte digest (`0..=255`).
+Blake3Hasher.finalize -> [int] = this.finalize_xof(b3_out_len());
+
+/// One-shot unkeyed BLAKE3-256 hash of byte array [input] (`mirrors blake3::hash`).
+///
+/// ## Params
+/// - [input]: Raw byte array (`0..=255`).
+///
+/// ## Returns
+/// Exact 32-byte BLAKE3 digest.
+blake3_hash(input: [int]) -> [int] = blake3_new().update(input).finalize;
+
+/// One-shot unkeyed BLAKE3-256 hash of UTF-8 string [text].
+///
+/// ## Params
+/// - [text]: UTF-8 input string.
+///
+/// ## Returns
+/// Exact 32-byte BLAKE3 digest.
+blake3_hash_str(text: Utf8String) -> [int] = blake3_new().update_str(text).finalize;
+
+/// One-shot keyed BLAKE3-256 MAC of [input] under 32-byte [key].
+///
+/// ## Params
+/// - [key]: 32-byte secret key.
+/// - [input]: Message bytes.
+///
+/// ## Returns
+/// Exact 32-byte BLAKE3 keyed MAC.
+blake3_keyed_hash(key: [int], input: [int]) -> [int] = blake3_new_keyed(key).update(input).finalize;
+
+/// One-shot BLAKE3 key derivation from [context] and [material] (`mirrors blake3::derive_key`).
+///
+/// ## Params
+/// - [context]: Domain-separation context string.
+/// - [material]: Input key material bytes.
+///
+/// ## Returns
+/// Exact 32-byte derived key.
+blake3_derive_key(context: Utf8String, material: [int]) -> [int] = blake3_new_derive_key(context).update(
+  material,
+).finalize;

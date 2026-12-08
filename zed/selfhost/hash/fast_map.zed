@@ -1,0 +1,474 @@
+//! Lookup-only deterministic `FxHashMap` / `FastHashMap` and `FxHashSet` / `FastHashSet` open-addressing hash
+//! tables (`zed/selfhost/hash/fast_map.zed`).
+//!
+//! Mirrors the lookup-only `FxHashMap` / `FastHashMap` / `FxHashSet` / `FastHashSet` surface of
+//! `crates/zed-hash/src/det.rs`. Backed by power-of-two linear probing hashed via [hash.fx.FxHasher] with
+//! zero Perceus `RC=2` `.set` fallbacks. Never iterate over unordered bucket arrays in order-sensitive code
+//! without sorting by a canonical key first.
+
+import hash.fx.{fx_hasher_new};
+
+/// Updates `arr[idx] = val` in place without keeping an `RC=2` alias in the fallback arm.
+///
+/// ## Params
+/// - [arr]: Owned integer array.
+/// - [idx]: Target index.
+/// - [val]: Replacement integer.
+///
+/// ## Returns
+/// Updated array (unchanged if [idx] is out of bounds).
+local set_int_unique(arr: [int], idx: int, val: int) -> [int] {
+  if idx >= 0 && idx < arr.len { arr.set(idx, val) else #outOfBounds -> [] } else { arr }
+}
+
+/// Updates `arr[idx] = val` in place for a string array without an `RC=2` fallback alias.
+///
+/// ## Params
+/// - [arr]: Owned string array.
+/// - [idx]: Target index.
+/// - [val]: Replacement string.
+///
+/// ## Returns
+/// Updated array (unchanged if [idx] is out of bounds).
+local set_str_unique(arr: [Utf8String], idx: int, val: Utf8String) -> [Utf8String] {
+  if idx >= 0 && idx < arr.len { arr.set(idx, val) else #outOfBounds -> [] } else { arr }
+}
+
+/// Slot state constant marking an empty bucket (`0`).
+///
+/// ## Returns
+/// `0`.
+local slot_empty() -> int = 0;
+
+/// Slot state constant marking an occupied bucket (`1`).
+///
+/// ## Returns
+/// `1`.
+local slot_full() -> int = 1;
+
+/// Slot state constant marking a deleted tombstone bucket (`2`).
+///
+/// ## Returns
+/// `2`.
+local slot_tomb() -> int = 2;
+
+/// Deterministic lookup-only open-addressing hash map from `Utf8String` keys to `int` values, mirroring
+/// `FxHashMap<&str, u32>` / `FastHashMap<&str, u32>`.
+///
+/// ## Fields
+/// - [_tag]: Nominal structural brand tag `#fastHashMap`.
+/// - [states]: Per-bucket state (`0=empty`, `1=occupied`, `2=tombstone`).
+/// - [keys]: Per-bucket key strings.
+/// - [vals]: Per-bucket integer values.
+/// - [count]: Number of live occupied entries.
+/// - [used]: Number of occupied + tombstone buckets controlling rehash threshold.
+struct FastHashMap {
+  local _tag: #fastHashMap = #fastHashMap,
+  states: [int],
+  keys: [Utf8String],
+  vals: [int],
+  count: int,
+  used: int,
+}
+
+/// Backwards-compatible alias mirroring `FxHashMap`.
+type FxHashMap = FastHashMap;
+
+/// Allocates a [FastHashMap] with exact power-of-two capacity [cap] ($\ge 8$).
+///
+/// ## Params
+/// - [cap]: Power-of-two bucket count.
+///
+/// ## Returns
+/// Empty [FastHashMap] with [cap] buckets.
+local fast_map_with_cap(cap: int) -> FastHashMap {
+  n = if cap < 8 then 8 else cap;
+  states = for _i in 0..<n { 0 };
+  keys = for _i in 0..<n { "" };
+  vals = for _i in 0..<n { 0 };
+  FastHashMap(states:, keys:, vals:, count: 0, used: 0)
+}
+
+/// Creates an empty [FastHashMap] with default initial capacity (`16` buckets).
+///
+/// ## Returns
+/// Empty [FastHashMap].
+fast_map_new() -> FastHashMap = fast_map_with_cap(16);
+
+/// Returns the number of live entries stored in [m].
+///
+/// ## Params
+/// - [m]: Map to inspect.
+///
+/// ## Returns
+/// Non-negative live entry count `m.count`.
+fast_map_len(m: FastHashMap) -> int = m.count;
+
+/// Returns `true` when [m] holds zero live entries.
+///
+/// ## Params
+/// - [m]: Map to inspect.
+///
+/// ## Returns
+/// `true` iff `m.count == 0`.
+fast_map_is_empty(m: FastHashMap) -> bool = m.count == 0;
+
+/// Inserts `(key, val)` into [m] without resizing (caller ensures load factor $< 0.75$).
+///
+/// ## Params
+/// - [m]: Target [FastHashMap].
+/// - [key]: Lookup key.
+/// - [val]: Associated integer value.
+///
+/// ## Returns
+/// Updated [FastHashMap].
+local fast_map_insert_no_grow(m: FastHashMap, key: Utf8String, val: int) -> FastHashMap {
+  cap = m.states.len;
+  mask = cap - 1;
+  start = bitAnd(fx_hasher_new().add_str(key).finish, mask);
+  // Linearly probe until finding `key` or `slot_empty`, reusing the earliest tombstone on miss.
+  probe = loop step {
+    initial .slot = -1;
+    initial .first_tomb = -1;
+    initial .found = false;
+    while step < cap && slot < 0;
+    idx = bitAnd(start + step, mask);
+    st = m.states[idx] else #outOfBounds -> 0;
+    if st == slot_empty() {
+      slot' = if first_tomb >= 0 then first_tomb else idx;
+    } else if st == slot_full() && (m.keys[idx] else #outOfBounds -> "") == key {
+      slot' = idx;
+      found' = true;
+    } else if st == slot_tomb() && first_tomb < 0 {
+      first_tomb' = idx;
+    };
+  };
+  target = if probe.slot >= 0 then probe.slot else start;
+  was_tomb = (m.states[target] else #outOfBounds -> 0) == slot_tomb();
+  next_states = set_int_unique(m.states, target, slot_full());
+  next_keys = set_str_unique(m.keys, target, key);
+  next_vals = set_int_unique(m.vals, target, val);
+  next_count = if probe.found then m.count else m.count + 1;
+  next_used = if probe.found || was_tomb then m.used else m.used + 1;
+  FastHashMap(states: next_states, keys: next_keys, vals: next_vals, count: next_count, used: next_used)
+}
+
+/// Rehashes all live entries of [m] into a clean table with zero tombstones, doubling capacity only when live
+/// occupancy is at least 50% so tombstone churn stays bounded in memory.
+///
+/// ## Params
+/// - [m]: Table whose occupied + tombstone load reached the 70% threshold.
+///
+/// ## Returns
+/// Rehashed [FastHashMap] with zero tombstones (`used == count`).
+local fast_map_rehash(m: FastHashMap) -> FastHashMap {
+  // Double only when live entries >= 50% of buckets; otherwise purge tombstones in place at same capacity.
+  next_cap = if m.count * 2 >= m.states.len then m.states.len * 2 else m.states.len;
+  fresh = fast_map_with_cap(next_cap);
+  // Copy only live `slot_full` buckets, discarding every tombstone slot.
+  loop i {
+    initial .acc = fresh;
+    while i < m.states.len;
+    st = m.states[i] else #outOfBounds -> 0;
+    if st == slot_full() {
+      k = m.keys[i] else #outOfBounds -> "";
+      v = m.vals[i] else #outOfBounds -> 0;
+      acc' = fast_map_insert_no_grow(acc, k, v);
+    };
+  }.acc
+}
+
+/// Inserts or updates `(key, val)` in [m], rehashing automatically when load (`used`) exceeds 70%.
+///
+/// ## Params
+/// - [m]: Existing [FastHashMap].
+/// - [key]: UTF-8 key.
+/// - [val]: Integer value.
+///
+/// ## Returns
+/// Updated [FastHashMap].
+fast_map_insert(m: FastHashMap, key: Utf8String, val: int) -> FastHashMap {
+  // Maintain `(used + 1) / cap < 0.70` so linear probe chains always terminate at an empty slot in O(1).
+  ready = if (m.used + 1) * 10 >= m.states.len * 7 then fast_map_rehash(m) else m;
+  fast_map_insert_no_grow(ready, key, val)
+}
+
+/// Looks up [key] in [m] in expected $O(1)$ time.
+///
+/// ## Params
+/// - [m]: [FastHashMap] to query.
+/// - [key]: UTF-8 lookup key.
+///
+/// ## Returns
+/// Associated integer value.
+///
+/// ## Fails
+/// - [#notFound]: Returned when [key] is absent from [m].
+fast_map_get(m: FastHashMap, key: Utf8String) -> int | #notFound {
+  cap = m.states.len;
+  mask = cap - 1;
+  start = bitAnd(fx_hasher_new().add_str(key).finish, mask);
+  // Probe across tombstones; stopping at `slot_empty` is sound because deletes only ever write tombstones.
+  hit = loop step {
+    initial .slot = -1;
+    initial done = false;
+    while step < cap && !done;
+    idx = bitAnd(start + step, mask);
+    st = m.states[idx] else #outOfBounds -> 0;
+    if st == slot_empty() {
+      done' = true;
+    } else if st == slot_full() && (m.keys[idx] else #outOfBounds -> "") == key {
+      slot' = idx;
+      done' = true;
+    };
+  }.slot;
+  if hit < 0 then #notFound else m.vals[hit] else #outOfBounds -> #notFound
+}
+
+/// Returns `true` iff [key] is present in [m].
+///
+/// ## Params
+/// - [m]: [FastHashMap] to query.
+/// - [key]: UTF-8 key.
+///
+/// ## Returns
+/// `true` when [key] exists in [m].
+fast_map_contains(m: FastHashMap, key: Utf8String) -> bool = match fast_map_get(m, key) {
+  #notFound -> false,
+  _ -> true,
+};
+
+/// Removes [key] from [m] using a tombstone marker, preserving probe chains.
+///
+/// ## Params
+/// - [m]: Existing [FastHashMap].
+/// - [key]: UTF-8 key to delete.
+///
+/// ## Returns
+/// Updated [FastHashMap].
+fast_map_remove(m: FastHashMap, key: Utf8String) -> FastHashMap {
+  cap = m.states.len;
+  mask = cap - 1;
+  start = bitAnd(fx_hasher_new().add_str(key).finish, mask);
+  hit = loop step {
+    initial .slot = -1;
+    initial done = false;
+    while step < cap && !done;
+    idx = bitAnd(start + step, mask);
+    st = m.states[idx] else #outOfBounds -> 0;
+    if st == slot_empty() {
+      done' = true;
+    } else if st == slot_full() && (m.keys[idx] else #outOfBounds -> "") == key {
+      slot' = idx;
+      done' = true;
+    };
+  }.slot;
+  // Keep `used` unchanged when replacing a live entry with a tombstone so load reflects probe chain length.
+  if hit < 0 { m } else {
+    FastHashMap(
+      states: set_int_unique(m.states, hit, slot_tomb()),
+      keys: m.keys,
+      vals: m.vals,
+      count: m.count - 1,
+      used: m.used,
+    )
+  }
+}
+
+/// Deterministic membership-only open-addressing hash set of integers, mirroring `FxHashSet<u32>` /
+/// `FastHashSet<u32>`.
+///
+/// ## Fields
+/// - [_tag]: Nominal structural brand tag `#fastHashSet`.
+/// - [states]: Per-bucket state (`0=empty`, `1=occupied`, `2=tombstone`).
+/// - [keys]: Per-bucket integer keys.
+/// - [count]: Number of live occupied elements.
+/// - [used]: Number of occupied + tombstone buckets.
+struct FastHashSet {
+  local _tag: #fastHashSet = #fastHashSet,
+  states: [int],
+  keys: [int],
+  count: int,
+  used: int,
+}
+
+/// Backwards-compatible alias mirroring `FxHashSet`.
+type FxHashSet = FastHashSet;
+
+/// Allocates a [FastHashSet] with power-of-two capacity [cap] ($\ge 8$).
+///
+/// ## Params
+/// - [cap]: Power-of-two bucket count.
+///
+/// ## Returns
+/// Empty [FastHashSet].
+local fast_set_with_cap(cap: int) -> FastHashSet {
+  n = if cap < 8 then 8 else cap;
+  states = for _i in 0..<n { 0 };
+  keys = for _i in 0..<n { 0 };
+  FastHashSet(states:, keys:, count: 0, used: 0)
+}
+
+/// Creates an empty [FastHashSet] with default initial capacity (`16` buckets).
+///
+/// ## Returns
+/// Empty [FastHashSet].
+fast_set_new() -> FastHashSet = fast_set_with_cap(16);
+
+/// Returns the number of live elements in [s].
+///
+/// ## Params
+/// - [s]: Set to inspect.
+///
+/// ## Returns
+/// Live element count `s.count`.
+fast_set_len(s: FastHashSet) -> int = s.count;
+
+/// Returns `true` when [s] contains zero elements.
+///
+/// ## Params
+/// - [s]: Set to inspect.
+///
+/// ## Returns
+/// `true` iff `s.count == 0`.
+fast_set_is_empty(s: FastHashSet) -> bool = s.count == 0;
+
+/// Inserts integer [key] into [s] without resizing.
+///
+/// ## Params
+/// - [s]: Target [FastHashSet].
+/// - [key]: Integer element.
+///
+/// ## Returns
+/// Updated [FastHashSet].
+local fast_set_insert_no_grow(s: FastHashSet, key: int) -> FastHashSet {
+  cap = s.states.len;
+  mask = cap - 1;
+  start = bitAnd(fx_hasher_new().add_word(key).finish, mask);
+  // Linearly probe until finding `key` or `slot_empty`, reusing the earliest tombstone on miss.
+  probe = loop step {
+    initial .slot = -1;
+    initial .first_tomb = -1;
+    initial .found = false;
+    while step < cap && slot < 0;
+    idx = bitAnd(start + step, mask);
+    st = s.states[idx] else #outOfBounds -> 0;
+    if st == slot_empty() {
+      slot' = if first_tomb >= 0 then first_tomb else idx;
+    } else if st == slot_full() && (s.keys[idx] else #outOfBounds -> 0) == key {
+      slot' = idx;
+      found' = true;
+    } else if st == slot_tomb() && first_tomb < 0 {
+      first_tomb' = idx;
+    };
+  };
+  if probe.found { s } else {
+    target = if probe.slot >= 0 then probe.slot else start;
+    was_tomb = (s.states[target] else #outOfBounds -> 0) == slot_tomb();
+    FastHashSet(
+      states: set_int_unique(s.states, target, slot_full()),
+      keys: set_int_unique(s.keys, target, key),
+      count: s.count + 1,
+      used: if was_tomb then s.used else s.used + 1,
+    )
+  }
+}
+
+/// Rehashes all live elements of [s] into a clean table with zero tombstones, doubling capacity only when
+/// live occupancy is at least 50% so repeated insert/remove churn stays bounded in memory.
+///
+/// ## Params
+/// - [s]: Set whose occupied + tombstone load reached the 70% threshold.
+///
+/// ## Returns
+/// Rehashed [FastHashSet] with zero tombstones (`used == count`).
+local fast_set_rehash(s: FastHashSet) -> FastHashSet {
+  // Double only when live elements >= 50% of buckets; otherwise compact tombstones at the same capacity.
+  next_cap = if s.count * 2 >= s.states.len then s.states.len * 2 else s.states.len;
+  fresh = fast_set_with_cap(next_cap);
+  // Re-insert only live `slot_full` elements so every tombstone is reclaimed.
+  loop i {
+    initial .acc = fresh;
+    while i < s.states.len;
+    if (s.states[i] else #outOfBounds -> 0) == slot_full() {
+      acc' = fast_set_insert_no_grow(acc, s.keys[i] else #outOfBounds -> 0);
+    };
+  }.acc
+}
+
+/// Inserts integer [key] into [s], rehashing automatically when load (`used`) exceeds 70%.
+///
+/// ## Params
+/// - [s]: Existing [FastHashSet].
+/// - [key]: Integer element to insert.
+///
+/// ## Returns
+/// Updated [FastHashSet].
+fast_set_insert(s: FastHashSet, key: int) -> FastHashSet {
+  // Keep `(used + 1) / cap < 0.70` so every probe chain terminates in expected O(1) steps.
+  ready = if (s.used + 1) * 10 >= s.states.len * 7 then fast_set_rehash(s) else s;
+  fast_set_insert_no_grow(ready, key)
+}
+
+/// Returns `true` iff [key] is a member of [s] in expected $O(1)$ time.
+///
+/// ## Params
+/// - [s]: [FastHashSet] to query.
+/// - [key]: Integer element.
+///
+/// ## Returns
+/// `true` iff [key] is present.
+fast_set_contains(s: FastHashSet, key: int) -> bool {
+  cap = s.states.len;
+  mask = cap - 1;
+  start = bitAnd(fx_hasher_new().add_word(key).finish, mask);
+  // Walk linearly past tombstones until matching `key` or reaching an untouched `slot_empty` bucket.
+  loop step {
+    initial .found = false;
+    initial done = false;
+    while step < cap && !done;
+    idx = bitAnd(start + step, mask);
+    st = s.states[idx] else #outOfBounds -> 0;
+    if st == slot_empty() {
+      done' = true;
+    } else if st == slot_full() && (s.keys[idx] else #outOfBounds -> 0) == key {
+      found' = true;
+      done' = true;
+    };
+  }.found
+}
+
+/// Removes integer [key] from [s] using a tombstone marker.
+///
+/// ## Params
+/// - [s]: Existing [FastHashSet].
+/// - [key]: Integer element to delete.
+///
+/// ## Returns
+/// Updated [FastHashSet].
+fast_set_remove(s: FastHashSet, key: int) -> FastHashSet {
+  cap = s.states.len;
+  mask = cap - 1;
+  start = bitAnd(fx_hasher_new().add_word(key).finish, mask);
+  hit = loop step {
+    initial .slot = -1;
+    initial done = false;
+    while step < cap && !done;
+    idx = bitAnd(start + step, mask);
+    st = s.states[idx] else #outOfBounds -> 0;
+    if st == slot_empty() {
+      done' = true;
+    } else if st == slot_full() && (s.keys[idx] else #outOfBounds -> 0) == key {
+      slot' = idx;
+      done' = true;
+    };
+  }.slot;
+  if hit < 0 { s } else {
+    FastHashSet(
+      states: set_int_unique(s.states, hit, slot_tomb()),
+      keys: s.keys,
+      count: s.count - 1,
+      used: s.used,
+    )
+  }
+}

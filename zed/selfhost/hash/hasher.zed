@@ -1,0 +1,482 @@
+//! Domain-separated, length-framed BLAKE3-256 structured [Hasher] (`zed/selfhost/hash/hasher.zed`).
+//!
+//! Mirrors `crates/zed-hash/src/hasher.rs` 1-to-1. Every write prefixes its payload with an explicit kind
+//! byte (`0x00..=0x0f`), every variable-length item is prefixed with its 64-bit little-endian byte/element
+//! length, and callback-framed payloads (`slice`, `option`, `variant`) terminate with `KIND_END = 0x0f`,
+//! making every structured write stream LL(1)-injective and bit-for-bit identical to Rust `zed_hash::Hasher`.
+
+import hash.blake3.{Blake3Hasher, blake3_new, blake3_new_derive_key};
+
+import hash.digest.{ContentAddress, Digest, digest_from_bytes};
+
+import hash.domain.{Domain, domain_as_str};
+
+/// Kind tag prefix for custom string domains (`0x00`).
+///
+/// ## Returns
+/// `0x00`.
+local kind_custom_domain() -> int = 0x00;
+
+/// Kind tag prefix for single discriminant tag bytes (`0x01`).
+///
+/// ## Returns
+/// `0x01`.
+local kind_tag() -> int = 0x01;
+
+/// Kind tag prefix for boolean flags (`0x02`).
+///
+/// ## Returns
+/// `0x02`.
+local kind_bool() -> int = 0x02;
+
+/// Kind tag prefix for unsigned 8-bit integers (`0x03`).
+///
+/// ## Returns
+/// `0x03`.
+local kind_u8() -> int = 0x03;
+
+/// Kind tag prefix for little-endian unsigned 32-bit integers (`0x04`).
+///
+/// ## Returns
+/// `0x04`.
+local kind_u32() -> int = 0x04;
+
+/// Kind tag prefix for little-endian unsigned 64-bit integers (`0x05`).
+///
+/// ## Returns
+/// `0x05`.
+local kind_u64() -> int = 0x05;
+
+/// Kind tag prefix for little-endian signed 64-bit integers (`0x06`).
+///
+/// ## Returns
+/// `0x06`.
+local kind_i64() -> int = 0x06;
+
+/// Kind tag prefix for little-endian unsigned 128-bit integers (`0x07`).
+///
+/// ## Returns
+/// `0x07`.
+local kind_u128() -> int = 0x07;
+
+/// Kind tag prefix for little-endian signed 128-bit integers (`0x08`).
+///
+/// ## Returns
+/// `0x08`.
+local kind_i128() -> int = 0x08;
+
+/// Kind tag prefix for length-framed raw byte slices (`0x09`).
+///
+/// ## Returns
+/// `0x09`.
+local kind_bytes() -> int = 0x09;
+
+/// Kind tag prefix for length-framed UTF-8 strings (`0x0a`).
+///
+/// ## Returns
+/// `0x0a`.
+local kind_str() -> int = 0x0a;
+
+/// Kind tag prefix for nested 32-byte [hash.digest.Digest] values (`0x0b`).
+///
+/// ## Returns
+/// `0x0b`.
+local kind_digest() -> int = 0x0b;
+
+/// Kind tag prefix for length-framed structured slices (`0x0c`).
+///
+/// ## Returns
+/// `0x0c`.
+local kind_slice() -> int = 0x0c;
+
+/// Kind tag prefix for tagged optional values (`0x0d`).
+///
+/// ## Returns
+/// `0x0d`.
+local kind_option() -> int = 0x0d;
+
+/// Kind tag prefix for enum variant discriminants and payloads (`0x0e`).
+///
+/// ## Returns
+/// `0x0e`.
+local kind_variant() -> int = 0x0e;
+
+/// Closing frame sentinel (`0x0f`) terminating callback-framed `slice`, `option`, and `variant` payloads so
+/// nested multi-write callbacks are LL(1)-injective.
+///
+/// ## Returns
+/// `0x0f`.
+local kind_end() -> int = 0x0f;
+
+/// Returns the 64-bit all-ones mask $2^{64} - 1$.
+///
+/// ## Returns
+/// `0xFFFF_FFFF_FFFF_FFFF`.
+local u64_mask() -> int = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// Returns the 128-bit all-ones mask $2^{128} - 1$.
+///
+/// ## Returns
+/// `(u64_mask << 64) | u64_mask`.
+local u128_mask() -> int = bitOr(shl(u64_mask(), 64), u64_mask());
+
+/// Encodes [val] (masked with [mask] for exact two's-complement width) as [count] little-endian unsigned
+/// bytes prefixed with [kind].
+///
+/// ## Params
+/// - [kind]: Leading type-tag byte.
+/// - [val]: Integer value (signed or unsigned).
+/// - [mask]: Bitmask matching the exact target integer width.
+/// - [count]: Number of little-endian payload bytes (`4`, `8`, or `16`).
+///
+/// ## Returns
+/// Byte array `[kind, le_0, ..., le_{count-1}]`.
+local tagged_le_bytes(kind: int, val: int, mask: int, count: int) -> [int] {
+  // Prefix every fixed-width integer with its unique `KIND_*` byte followed by little-endian bytes.
+  loop i {
+    initial cur = bitAnd(val, mask);
+    initial .out: [int] = [kind];
+    while i < count;
+    out' = out.push(bitAnd(cur, 0xFF));
+    cur' = shr(cur, 8);
+  }.out
+}
+
+/// Encodes a non-negative length [len] as 8 little-endian bytes clamped to `u64::MAX`.
+///
+/// Mirrors `Hasher::write_len`.
+///
+/// ## Params
+/// - [len]: Byte or element count.
+///
+/// ## Returns
+/// Eight little-endian bytes representing `clamp(len, 0, u64::MAX)`.
+local len_le_bytes(len: int) -> [int] {
+  clamped = if len < 0 then 0 else if len > u64_mask() then u64_mask() else len;
+  loop i {
+    initial cur = clamped;
+    initial .out: [int] = [];
+    while i < 8;
+    out' = out.push(bitAnd(cur, 0xFF));
+    cur' = shr(cur, 8);
+  }.out
+}
+
+/// Domain-separated, length-framed BLAKE3-256 structured hasher.
+///
+/// Mirrors `zed_hash::Hasher`.
+///
+/// ## Fields
+/// - [_tag]: Nominal structural brand tag `#framedHasher`.
+/// - [inner]: Underlying streaming [hash.blake3.Blake3Hasher].
+struct Hasher { local _tag: #framedHasher = #framedHasher, inner: Blake3Hasher }
+
+/// Backwards-compatible alias for [Hasher].
+///
+/// Mirrors `pub type FramedHasher = Hasher`.
+type FramedHasher = Hasher;
+
+/// Creates a structured [Hasher] initialized under a typed [hash.domain.Domain].
+///
+/// Mirrors `Hasher::new`. Uses BLAKE3's built-in key-derivation mode (`new_derive_key`) so every
+/// [hash.domain.Domain] occupies a cryptographically independent hash space.
+///
+/// ## Params
+/// - [domain]: Typed compiler artifact [hash.domain.Domain].
+///
+/// ## Returns
+/// Domain-initialized [Hasher].
+hasher_new(domain: Domain) -> Hasher = Hasher(inner: blake3_new_derive_key(domain_as_str(domain)));
+
+/// Creates a framed [Hasher] under a custom string domain separation tag.
+///
+/// Mirrors `Hasher::with_domain`: initializes standard unkeyed BLAKE3 and writes `[KIND_CUSTOM_DOMAIN]`,
+/// 8-byte LE `domain.byte_len`, and the raw UTF-8 domain bytes.
+///
+/// ## Params
+/// - [domain]: Custom domain separation string.
+///
+/// ## Returns
+/// Custom-domain [Hasher].
+hasher_with_domain(domain: Utf8String) -> Hasher {
+  // Frame custom domain string as `[KIND_CUSTOM_DOMAIN, le64(len), utf8_bytes]` on unkeyed BLAKE3.
+  h0 = blake3_new().update([kind_custom_domain()]);
+  h1 = h0.update(len_le_bytes(domain.byte_len));
+  Hasher(inner: h1.update_str(domain))
+}
+
+/// One-shot helper hashing a single byte slice under [domain].
+///
+/// Mirrors `Hasher::hash_bytes`.
+///
+/// ## Params
+/// - [domain]: Compiler artifact [hash.domain.Domain].
+/// - [bytes]: Raw byte array (`0..=255`).
+///
+/// ## Returns
+/// 256-bit [hash.digest.Digest].
+hasher_hash_bytes(domain: Domain, bytes: [int]) -> Digest = hasher_new(domain).write_bytes(bytes).finish;
+
+/// One-shot helper hashing a single UTF-8 string under [domain].
+///
+/// Mirrors `Hasher::hash_str`.
+///
+/// ## Params
+/// - [domain]: Compiler artifact [hash.domain.Domain].
+/// - [text]: UTF-8 string.
+///
+/// ## Returns
+/// 256-bit [hash.digest.Digest].
+hasher_hash_str(domain: Domain, text: Utf8String) -> Digest = hasher_new(domain).write_str(text).finish;
+
+/// Writes a single discriminant tag byte (`KIND_TAG = 0x01`).
+///
+/// Mirrors `Hasher::write_tag`.
+///
+/// ## Params
+/// - [tag]: Unsigned 8-bit discriminant tag.
+///
+/// ## Returns
+/// Updated [Hasher].
+Hasher.write_tag(tag: int) -> Hasher = Hasher(inner: this.inner.update([kind_tag(), bitAnd(tag, 0xFF)]));
+
+/// Writes a boolean flag (`0` for `false`, `1` for `true`; `KIND_BOOL = 0x02`).
+///
+/// Mirrors `Hasher::write_bool`.
+///
+/// ## Params
+/// - [value]: Boolean flag.
+///
+/// ## Returns
+/// Updated [Hasher].
+Hasher.write_bool(value: bool) -> Hasher = Hasher(
+  inner: this.inner.update([kind_bool(), if value then 1 else 0]),
+);
+
+/// Writes a single unsigned byte value (`KIND_U8 = 0x03`).
+///
+/// Mirrors `Hasher::write_u8`.
+///
+/// ## Params
+/// - [value]: Byte value (masked to `0..=255`).
+///
+/// ## Returns
+/// Updated [Hasher].
+Hasher.write_u8(value: int) -> Hasher = Hasher(inner: this.inner.update([kind_u8(), bitAnd(value, 0xFF)]));
+
+/// Writes a 32-bit unsigned integer in little-endian order (`KIND_U32 = 0x04`).
+///
+/// Mirrors `Hasher::write_u32`.
+///
+/// ## Params
+/// - [value]: Unsigned 32-bit integer.
+///
+/// ## Returns
+/// Updated [Hasher].
+Hasher.write_u32(value: int) -> Hasher = Hasher(
+  inner: this.inner.update(tagged_le_bytes(kind_u32(), value, 0xFFFF_FFFF, 4)),
+);
+
+/// Writes a 64-bit unsigned integer in little-endian order (`KIND_U64 = 0x05`).
+///
+/// Mirrors `Hasher::write_u64`.
+///
+/// ## Params
+/// - [value]: Unsigned 64-bit integer.
+///
+/// ## Returns
+/// Updated [Hasher].
+Hasher.write_u64(value: int) -> Hasher = Hasher(
+  inner: this.inner.update(tagged_le_bytes(kind_u64(), value, u64_mask(), 8)),
+);
+
+/// Writes a 64-bit signed integer in two's-complement little-endian order (`KIND_I64 = 0x06`).
+///
+/// Mirrors `Hasher::write_i64`.
+///
+/// ## Params
+/// - [value]: Signed 64-bit integer.
+///
+/// ## Returns
+/// Updated [Hasher].
+Hasher.write_i64(value: int) -> Hasher = Hasher(
+  inner: this.inner.update(tagged_le_bytes(kind_i64(), value, u64_mask(), 8)),
+);
+
+/// Writes a 128-bit unsigned integer in little-endian order (`KIND_U128 = 0x07`).
+///
+/// Mirrors `Hasher::write_u128`.
+///
+/// ## Params
+/// - [value]: Unsigned 128-bit integer.
+///
+/// ## Returns
+/// Updated [Hasher].
+Hasher.write_u128(value: int) -> Hasher = Hasher(
+  inner: this.inner.update(tagged_le_bytes(kind_u128(), value, u128_mask(), 16)),
+);
+
+/// Writes a 128-bit signed integer in two's-complement little-endian order (`KIND_I128 = 0x08`).
+///
+/// Mirrors `Hasher::write_i128`.
+///
+/// ## Params
+/// - [value]: Signed 128-bit integer.
+///
+/// ## Returns
+/// Updated [Hasher].
+Hasher.write_i128(value: int) -> Hasher = Hasher(
+  inner: this.inner.update(tagged_le_bytes(kind_i128(), value, u128_mask(), 16)),
+);
+
+/// Writes a length-framed byte slice (`KIND_BYTES = 0x09` + 8-byte LE length + bytes).
+///
+/// Mirrors `Hasher::write_bytes`.
+///
+/// ## Params
+/// - [bytes]: Byte array (`0..=255`).
+///
+/// ## Returns
+/// Updated [Hasher].
+Hasher.write_bytes(bytes: [int]) -> Hasher {
+  // Length-prefix bytes under `KIND_BYTES` so adjacent writes never collide (`["ab","c"] != ["a","bc"]`).
+  h = this;
+  h1 = h.inner.update([kind_bytes()]);
+  h2 = h1.update(len_le_bytes(bytes.len));
+  Hasher(inner: h2.update(bytes))
+}
+
+/// Writes a length-framed Zed `Bytes` buffer (`KIND_BYTES = 0x09`).
+///
+/// ## Params
+/// - [bs]: Raw `Bytes` buffer.
+///
+/// ## Returns
+/// Updated [Hasher].
+Hasher.write_raw_bytes(bs: Bytes) -> Hasher {
+  h = this;
+  h1 = h.inner.update([kind_bytes()]);
+  h2 = h1.update(len_le_bytes(bs.len));
+  Hasher(inner: h2.update_bytes(bs))
+}
+
+/// Writes a length-framed UTF-8 string (`KIND_STR = 0x0a` + 8-byte LE byte length + UTF-8).
+///
+/// Mirrors `Hasher::write_str`.
+///
+/// ## Params
+/// - [text]: UTF-8 string.
+///
+/// ## Returns
+/// Updated [Hasher].
+Hasher.write_str(text: Utf8String) -> Hasher {
+  h = this;
+  h1 = h.inner.update([kind_str()]);
+  h2 = h1.update(len_le_bytes(text.byte_len));
+  Hasher(inner: h2.update_str(text))
+}
+
+/// Writes a nested 256-bit [hash.digest.Digest] (`KIND_DIGEST = 0x0b` + 32 digest bytes).
+///
+/// Mirrors `Hasher::write_digest`.
+///
+/// ## Params
+/// - [digest]: Nested [hash.digest.Digest].
+///
+/// ## Returns
+/// Updated [Hasher].
+Hasher.write_digest(digest: Digest) -> Hasher {
+  h = this;
+  h1 = h.inner.update([kind_digest()]);
+  Hasher(inner: h1.update(digest.as_bytes))
+}
+
+/// Writes a nested [hash.digest.ContentAddress] (backwards-compatible helper).
+///
+/// Mirrors `Hasher::write_address`.
+///
+/// ## Params
+/// - [addr]: Nested [hash.digest.ContentAddress].
+///
+/// ## Returns
+/// Updated [Hasher].
+Hasher.write_address(addr: ContentAddress) -> Hasher = this.write_digest(addr);
+
+/// Writes a length-framed slice of [count] items using index-driven callback [encode], emitting `KIND_END`
+/// (`0x0f`) after every element so nested multi-write callbacks can never collide across element boundaries.
+///
+/// Mirrors `Hasher::write_slice`.
+///
+/// ## Params
+/// - [count]: Non-negative number of elements in the slice.
+/// - [encode]: Per-index encoder `(Hasher, int) -> Hasher` called for `0..<count`.
+///
+/// ## Returns
+/// Updated [Hasher].
+Hasher.write_slice(count: int, encode: (Hasher, int) -> Hasher) -> Hasher {
+  h = this;
+  n = if count < 0 then 0 else count;
+  h0 = Hasher(inner: h.inner.update([kind_slice()]).update(len_le_bytes(n)));
+  // Frame every item's callback output with an explicit closing `KIND_END` marker.
+  loop i {
+    initial .cur = h0;
+    while i < n;
+    after = encode(cur, i);
+    cur' = Hasher(inner: after.inner.update([kind_end()]));
+  }.cur
+}
+
+/// Writes a tagged optional value (`[KIND_OPTION, 0]` when absent, or `[KIND_OPTION, 1]` followed by [encode]
+/// and `KIND_END` when present).
+///
+/// Mirrors `Hasher::write_option`.
+///
+/// ## Params
+/// - [is_some]: `true` when the optional value is present, `false` for `None`.
+/// - [encode]: Payload encoder `(Hasher) -> Hasher` invoked only when [is_some] is `true`.
+///
+/// ## Returns
+/// Updated [Hasher].
+Hasher.write_option(is_some: bool, encode: Hasher -> Hasher) -> Hasher {
+  // Distinguish `None` (`0`) vs `Some` (`1` + payload + `KIND_END`) so nested options stay LL(1)-injective.
+  h = this;
+  if !is_some { Hasher(inner: h.inner.update([kind_option(), 0])) } else {
+    h1 = Hasher(inner: h.inner.update([kind_option(), 1]));
+    h2 = encode(h1);
+    Hasher(inner: h2.inner.update([kind_end()]))
+  }
+}
+
+/// Writes an enum variant tag paired with its structured payload encoder and closing `KIND_END` frame marker.
+///
+/// Mirrors `Hasher::write_variant`.
+///
+/// ## Params
+/// - [tag]: Unsigned 8-bit variant discriminant.
+/// - [encode_payload]: Payload encoder `(Hasher) -> Hasher`.
+///
+/// ## Returns
+/// Updated [Hasher].
+Hasher.write_variant(tag: int, encode_payload: Hasher -> Hasher) -> Hasher {
+  // Emit `[KIND_VARIANT, u8(tag)]`, payload bytes, and closing `KIND_END` to prevent cross-variant aliasing.
+  h = this;
+  h1 = Hasher(inner: h.inner.update([kind_variant(), bitAnd(tag, 0xFF)]));
+  h2 = encode_payload(h1);
+  Hasher(inner: h2.inner.update([kind_end()]))
+}
+
+/// Computes the current 256-bit [hash.digest.Digest] without invalidating this [Hasher].
+///
+/// Mirrors `Hasher::snapshot`.
+///
+/// ## Returns
+/// Snapshot [hash.digest.Digest].
+Hasher.snapshot -> Digest = digest_from_bytes(this.inner.finalize);
+
+/// Finalizes the framed stream into a 256-bit [hash.digest.Digest].
+///
+/// Mirrors `Hasher::finish`.
+///
+/// ## Returns
+/// Finalized [hash.digest.Digest].
+Hasher.finish -> Digest = digest_from_bytes(this.inner.finalize);

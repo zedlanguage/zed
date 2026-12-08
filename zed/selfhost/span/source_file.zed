@@ -1,0 +1,324 @@
+//! Single immutable [SourceFile] record with $O(1)$ line/column lookup and UTF-8-safe span slicing
+//! (`zed/selfhost/span/source_file.zed`).
+//!
+//! Mirrors `SourceFile` in `crates/zed-span/src/source.rs`. All slicing operations check file ownership and
+//! UTF-8 scalar boundaries and never trap.
+
+import span.line_index.{LineIndex};
+
+import span.types.{BytePos, FileId, LineCol, Span};
+
+import span.utf8.{clamp_byte_pos, is_char_boundary, is_utf8_cont_byte};
+
+/// Returns `true` when [idx] lies on a UTF-8 scalar boundary inside raw UTF-8 buffer [bs] in $O(1)$ time.
+///
+/// ## Params
+/// - [bs]: Valid UTF-8 raw byte buffer.
+/// - [idx]: Candidate byte offset.
+///
+/// ## Returns
+/// `true` iff [idx] is a valid UTF-8 scalar boundary in [bs].
+local bytes_char_boundary(bs: Bytes, idx: int) -> bool {
+  n = bs.len;
+  if idx < 0 || idx > n { false } else if idx == 0 || idx == n { true } else {
+    !is_utf8_cont_byte(bs.get(idx) else #outOfBounds -> 0)
+  }
+}
+
+/// Snaps [idx] downward to the nearest UTF-8 scalar boundary in [bs] in worst-case $O(1)$ ($\le 3$ steps).
+///
+/// ## Params
+/// - [bs]: Valid UTF-8 raw byte buffer.
+/// - [idx]: Byte offset to snap downward.
+///
+/// ## Returns
+/// Largest valid UTF-8 boundary $\le \min(\text{idx}, \text{bs.len})$.
+local bytes_floor_char_boundary(bs: Bytes, idx: int) -> int {
+  start = clamp_byte_pos(idx, bs.len);
+  // Step backward over at most 3 UTF-8 continuation bytes using O(1) `Bytes.get`.
+  loop {
+    initial .pos = start;
+    while pos > 0 && !bytes_char_boundary(bs, pos);
+    pos' = pos - 1;
+  }.pos
+}
+
+/// Snaps [idx] upward to the nearest UTF-8 scalar boundary in [bs] in worst-case $O(1)$ ($\le 3$ steps).
+///
+/// ## Params
+/// - [bs]: Valid UTF-8 raw byte buffer.
+/// - [idx]: Byte offset to snap upward.
+///
+/// ## Returns
+/// Smallest valid UTF-8 boundary $\ge \min(\text{idx}, \text{bs.len})$.
+local bytes_ceil_char_boundary(bs: Bytes, idx: int) -> int {
+  n = bs.len;
+  start = clamp_byte_pos(idx, n);
+  // Step forward over at most 3 UTF-8 continuation bytes using O(1) `Bytes.get`.
+  loop {
+    initial .pos = start;
+    while pos < n && !bytes_char_boundary(bs, pos);
+    pos' = pos + 1;
+  }.pos
+}
+
+/// Extracts UTF-8 substring `bs[start..end]` via $O(1)$ zero-copy `Bytes.slice` + $O(\text{len})$ string
+/// conversion, copying zero bytes outside `[start, end)`.
+///
+/// ## Params
+/// - [bs]: Cached raw UTF-8 `Bytes` of a [SourceFile].
+/// - [start]: Inclusive byte start offset.
+/// - [end]: Exclusive byte end offset.
+///
+/// ## Returns
+/// Valid UTF-8 slice for `[start, end)`.
+///
+/// ## Fails
+/// - [#none]: Returned when offsets are inverted, out of bounds, or mid-scalar.
+bytes_utf8_slice(bs: Bytes, start: int, end: int) -> Utf8String | #none {
+  n = bs.len;
+  // Reject inverted, out-of-bounds, or mid-character ranges before zero-copy `Bytes.slice`.
+  in_bounds = start >= 0 && end >= start && end <= n;
+  valid_utf8 = in_bounds && bytes_char_boundary(bs, start) && bytes_char_boundary(bs, end);
+  if !valid_utf8 { #none } else if start == end { "" } else {
+    str_from_bytes(bs.slice(start, end)) else #badEncoding -> #none
+  }
+}
+
+/// Extracts UTF-8 substring `text[start..end]` when `[start, end)` is in bounds and lies on valid UTF-8
+/// character boundaries.
+///
+/// Mirrors Rust `str::get(start..end)` with zero panics.
+///
+/// ## Params
+/// - [text]: Source UTF-8 string.
+/// - [start]: Inclusive byte start offset.
+/// - [end]: Exclusive byte end offset.
+///
+/// ## Returns
+/// Valid UTF-8 slice for `[start, end)`.
+///
+/// ## Fails
+/// - [#none]: Returned when offsets are inverted, out of bounds, or mid-scalar.
+utf8_byte_slice(text: Utf8String, start: int, end: int) -> Utf8String | #none {
+  n = text.byte_len;
+  // Reject inverted, out-of-bounds, or mid-character ranges before slicing raw bytes.
+  if start < 0 || end < start || end > n || !is_char_boundary(text, start) || !is_char_boundary(text, end) {
+    #none
+  } else if start == end { "" } else {
+    str_from_bytes(text.bytes().slice(start, end)) else #badEncoding -> #none
+  }
+}
+
+/// Single immutable source file owned by a [span.source.SourceMap].
+///
+/// Mirrors `zed_span::SourceFile`. Caches [raw_bytes] once at registration so every span slice, line text
+/// query, and UTF-16 column query avoids full-file flattening.
+///
+/// ## Fields
+/// - [_tag]: Nominal structural brand tag `#sourceFile`.
+/// - [id]: Dense [span.types.FileId] within the owning [span.source.SourceMap].
+/// - [name]: Logical display name or path of this file.
+/// - [text]: Full immutable raw UTF-8 source text.
+/// - [raw_bytes]: Cached flat UTF-8 `Bytes` backing zero-copy `Bytes.slice` queries.
+/// - [lines]: Precomputed $O(1)$ [span.line_index.LineIndex].
+struct SourceFile {
+  local _tag: #sourceFile = #sourceFile,
+  id: FileId,
+  name: Utf8String,
+  text: Utf8String,
+  raw_bytes: Bytes,
+  lines: LineIndex,
+}
+
+/// Returns the dense [span.types.FileId] of [sf].
+///
+/// Mirrors `SourceFile::id`.
+///
+/// ## Params
+/// - [sf]: Source file handle.
+///
+/// ## Returns
+/// File's [span.types.FileId].
+source_file_id(sf: SourceFile) -> FileId = sf.id;
+
+/// Returns the logical display name or path of [sf].
+///
+/// Mirrors `SourceFile::name`.
+///
+/// ## Params
+/// - [sf]: Source file handle.
+///
+/// ## Returns
+/// Logical file name string.
+source_file_name(sf: SourceFile) -> Utf8String = sf.name;
+
+/// Returns the full immutable UTF-8 source text of [sf].
+///
+/// Mirrors `SourceFile::text`.
+///
+/// ## Params
+/// - [sf]: Source file handle.
+///
+/// ## Returns
+/// Exact raw UTF-8 file text.
+source_file_text(sf: SourceFile) -> Utf8String = sf.text;
+
+/// Returns the precomputed [span.line_index.LineIndex] for [sf].
+///
+/// Mirrors `SourceFile::line_index`.
+///
+/// ## Params
+/// - [sf]: Source file handle.
+///
+/// ## Returns
+/// File's [span.line_index.LineIndex].
+source_file_line_index(sf: SourceFile) -> LineIndex = sf.lines;
+
+/// Returns the indexed byte length of [sf]'s source text.
+///
+/// Mirrors `SourceFile::len`.
+///
+/// ## Params
+/// - [sf]: Source file handle.
+///
+/// ## Returns
+/// Byte length `sf.lines.text_len`.
+source_file_len(sf: SourceFile) -> int = sf.lines.text_len;
+
+/// Returns `true` when this file's source text is empty.
+///
+/// Mirrors `SourceFile::is_empty`.
+///
+/// ## Returns
+/// `true` iff `this.lines.text_len == 0`.
+SourceFile.is_empty -> bool = this.lines.text_len == 0;
+
+/// Returns the total number of lines in this file (at least `1`).
+///
+/// Mirrors `SourceFile::line_count`.
+///
+/// ## Returns
+/// Line count from `this.lines.line_count`.
+SourceFile.line_count -> int = this.lines.line_count;
+
+/// Resolves [pos] in this file to a one-based UTF-8 scalar [span.types.LineCol] in $O(1)$.
+///
+/// Mirrors `SourceFile::line_col`.
+///
+/// ## Params
+/// - [pos]: Zero-based UTF-8 byte offset.
+///
+/// ## Returns
+/// One-based Unicode scalar [span.types.LineCol].
+SourceFile.line_col(pos: BytePos) -> LineCol = this.lines.line_col(pos);
+
+/// Resolves [pos] in this file to a one-based raw byte [span.types.LineCol] in $O(1)$.
+///
+/// ## Params
+/// - [pos]: Zero-based UTF-8 byte offset.
+///
+/// ## Returns
+/// One-based raw byte [span.types.LineCol].
+SourceFile.line_col_byte(pos: BytePos) -> LineCol = this.lines.line_col_byte(pos);
+
+/// Resolves [pos] in this file to a one-based UTF-16 code-unit [span.types.LineCol] using cached `raw_bytes`
+/// with zero full-file allocation.
+///
+/// ## Params
+/// - [pos]: Zero-based UTF-8 byte offset.
+///
+/// ## Returns
+/// One-based UTF-16 [span.types.LineCol].
+SourceFile.line_col_utf16(pos: BytePos) -> LineCol = this.lines.line_col_utf16_bytes(this.raw_bytes, pos);
+
+/// Returns the text of one-based [line] excluding trailing `\r`/`\n`, or `[#none]` if out of range, in
+/// $O(\text{line\_len})$ time with zero full-file copy.
+///
+/// Mirrors `SourceFile::line_text`.
+///
+/// ## Params
+/// - [line]: One-based line number.
+///
+/// ## Returns
+/// Line text without trailing line break.
+///
+/// ## Fails
+/// - [#none]: Returned when [line] is out of range.
+SourceFile.line_text(line: int) -> Utf8String | #none = match this.lines.line_byte_range(this.text, line) {
+  #none -> #none,
+  (start, end) -> bytes_utf8_slice(this.raw_bytes, start, end),
+};
+
+/// Extracts the exact UTF-8 slice for [span] in $O(\text{slice\_len})$ with zero full-file copy, returning
+/// `[#none]` if [span] belongs to another file, exceeds bounds, is inverted, or splits a UTF-8 scalar.
+///
+/// Mirrors `SourceFile::slice`. Never traps.
+///
+/// ## Params
+/// - [span]: Half-open byte [span.types.Span] to extract.
+///
+/// ## Returns
+/// Exact UTF-8 substring covered by [span].
+///
+/// ## Fails
+/// - [#none]: Returned on mismatched file, invalid bounds, or mid-UTF-8 offset.
+SourceFile.slice_span(span: Span) -> Utf8String | #none {
+  sf = this;
+  if span.file.raw != sf.id.raw { #none } else {
+    bytes_utf8_slice(sf.raw_bytes, span.start.as_usize, span.end.as_usize)
+  }
+}
+
+/// Functional wrapper forwarding to [SourceFile.slice_span].
+///
+/// ## Params
+/// - [sf]: Source file handle.
+/// - [span]: Half-open byte [span.types.Span].
+///
+/// ## Returns
+/// Exact UTF-8 substring covered by [span].
+///
+/// ## Fails
+/// - [#none]: Returned on mismatched file, invalid bounds, or mid-UTF-8 offset.
+source_file_slice(sf: SourceFile, span: Span) -> Utf8String | #none = sf.slice_span(span);
+
+/// Extracts a UTF-8-safe slice for [span] in $O(\text{slice\_len})$ with zero full-file copy by clamping
+/// out-of-bounds offsets and snapping mid-character offsets to scalar boundaries.
+///
+/// Mirrors `SourceFile::slice_clamped`. Returns `""` when `span.file != this.id` or when the span is inverted
+/// (`end < start`). Never traps.
+///
+/// ## Params
+/// - [span]: Half-open byte [span.types.Span] to extract safely.
+///
+/// ## Returns
+/// Valid UTF-8 substring, or `""` for mismatched or empty/inverted spans.
+SourceFile.slice_clamped(span: Span) -> Utf8String {
+  sf = this;
+  if span.file.raw != sf.id.raw { "" } else {
+    start = bytes_floor_char_boundary(sf.raw_bytes, span.start.as_usize);
+    raw_end = bytes_ceil_char_boundary(sf.raw_bytes, span.end.as_usize);
+    // Clamp `end >= start` so manually constructed inverted spans yield `""`.
+    end = if raw_end >= start then raw_end else start;
+    bytes_utf8_slice(sf.raw_bytes, start, end) else #none -> ""
+  }
+}
+
+/// Resolves both endpoints of [span] into one-based UTF-8 scalar [span.types.LineCol]s, returning `[#none]`
+/// if `span.file != this.id`.
+///
+/// Mirrors `SourceFile::span_lines`.
+///
+/// ## Params
+/// - [span]: Half-open byte [span.types.Span].
+///
+/// ## Returns
+/// Endpoint pair `(start_line_col, end_line_col)`.
+///
+/// ## Fails
+/// - [#none]: Returned when [span] belongs to a different file.
+SourceFile.span_lines(span: Span) -> (LineCol, LineCol) | #none {
+  sf = this;
+  if span.file.raw != sf.id.raw { #none } else { (sf.line_col(span.start), sf.line_col(span.end)) }
+}

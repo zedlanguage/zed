@@ -1,0 +1,198 @@
+//! Public Layer-0 facade for source file identifiers, byte offsets, spans, $O(1)$ block-indexed line/column
+//! resolution, and immutable source maps (`zed/selfhost/span/lib.zed`).
+//!
+//! Mirrors `crates/zed-span/src/lib.rs`, unifying [span.types], [span.line_index], and [span.source] under a
+//! single strictly acyclic crate entrypoint.
+
+import span.line_index.{LineIndex, line_index_new, line_index_text_len, line_index_try_new};
+
+import span.source.{
+  SourceMap,
+  source_map_files,
+  source_map_get,
+  source_map_len,
+  source_map_new,
+  source_map_slice,
+};
+
+import span.source_file.{
+  SourceFile,
+  source_file_id,
+  source_file_len,
+  source_file_line_index,
+  source_file_name,
+  source_file_slice,
+  source_file_text,
+};
+
+import span.types.{
+  BytePos,
+  FileId,
+  LineCol,
+  Span,
+  SpanError,
+  byte_pos_cmp,
+  byte_pos_default,
+  byte_pos_eq,
+  byte_pos_new,
+  file_id_cmp,
+  file_id_eq,
+  file_id_new,
+  file_id_synthetic,
+  line_col_cmp,
+  line_col_eq,
+  line_col_new,
+  span_cmp,
+  span_eq,
+  span_error_display,
+  span_int_to_dec,
+  span_len,
+  span_new,
+  span_raw,
+  span_synthetic,
+  u32_max,
+};
+
+import span.utf8.{
+  NormalizedText,
+  ceil_char_boundary,
+  floor_char_boundary,
+  is_char_boundary,
+  is_utf8_cont_byte,
+  is_valid_source_len,
+  max_source_len,
+  normalize_newlines,
+  normalize_newlines_cow,
+};
+
+/// Re-exported alias for [span.types.FileId].
+type SpanFileId = FileId;
+
+/// Re-exported alias for [span.types.BytePos].
+type SpanBytePos = BytePos;
+
+/// Re-exported alias for [span.types.Span].
+type SpanRange = Span;
+
+/// Re-exported alias for [span.types.LineCol].
+type SpanLineCol = LineCol;
+
+/// Re-exported alias for [span.types.SpanError].
+type SpanRegError = SpanError;
+
+/// Re-exported alias for [span.line_index.LineIndex].
+type SpanLineIndex = LineIndex;
+
+/// Re-exported alias for [span.utf8.NormalizedText].
+type SpanNormalizedText = NormalizedText;
+
+/// Re-exported alias for [span.source_file.SourceFile].
+type SpanSourceFile = SourceFile;
+
+/// Re-exported alias for [span.source.SourceMap].
+type SpanSourceMap = SourceMap;
+
+/// Constructs a [span.types.FileId] via the crate root facade.
+///
+/// ## Params
+/// - [raw]: Zero-based file index or `0xFFFF_FFFF` sentinel.
+///
+/// ## Returns
+/// Normalized [span.types.FileId].
+span_file_id(raw: int) -> FileId = file_id_new(raw);
+
+/// Constructs a [span.types.BytePos] via the crate root facade.
+///
+/// ## Params
+/// - [raw]: Zero-based UTF-8 byte offset.
+///
+/// ## Returns
+/// Normalized [span.types.BytePos].
+span_byte_pos(raw: int) -> BytePos = byte_pos_new(raw);
+
+/// Constructs an empty [span.source.SourceMap] via the crate root facade.
+///
+/// ## Returns
+/// Empty [span.source.SourceMap].
+span_source_map() -> SourceMap = source_map_new();
+
+/// Builds a [span.line_index.LineIndex] for [source] via the crate root facade.
+///
+/// ## Params
+/// - [source]: UTF-8 source text.
+///
+/// ## Returns
+/// Constructed [span.line_index.LineIndex].
+span_line_index(source: Utf8String) -> LineIndex = line_index_new(source);
+
+/// Runs a compact smoke check verifying all re-exported Layer-0 span facade bindings.
+///
+/// ## Returns
+/// `1` when every smoke assertion holds, else `0`.
+span_facade_smoke() -> int {
+  // Exercise core types, LineIndex, SourceMap, and error formatting through the facade.
+  m0 = span_source_map();
+  added = m0.add_file("smoke.zed", "let α = 😀;\r\nnext");
+  match added {
+    #fileTooLarge(_, _) -> 0,
+    #tooManyFiles -> 0,
+    (m1, fid) -> {
+      sp = span_new(fid, span_byte_pos(4), span_byte_pos(6));
+      sl = source_map_slice(m1, sp) else #none -> "";
+      // `"let α = 😀;\r\nnext"`: `\r\n` is bytes 14..16, so `'n'` starts at byte 16.
+      lc = m1.line_col(fid, span_byte_pos(16)) else #none -> line_col_new(0, 0);
+      u16 = m1.line_col_utf16(fid, span_byte_pos(13)) else #none -> line_col_new(0, 0);
+      norm = normalize_newlines("a\r\nb\rc");
+      idx = span_line_index("a\nb");
+      sf = source_map_get(m1, fid);
+      sf_ok = match sf {
+        #none -> false,
+        f -> source_file_id(f).raw == fid.raw
+          && source_file_name(f) == "smoke.zed"
+          && source_file_text(f).byte_len == 20
+          && source_file_len(f) == 20
+          && (source_file_slice(f, sp) else #none -> "") == "α"
+          && source_file_line_index(f).line_count == 2,
+      };
+      meta_ok = source_map_files(m1).len == 1
+        && source_map_len(m1) == 1
+        && span_len(sp) == 2
+        && span_file_id(0).raw == 0
+        && byte_pos_default().raw == 0
+        && byte_pos_eq(span_byte_pos(1), span_byte_pos(1))
+        && byte_pos_cmp(span_byte_pos(1), span_byte_pos(2)) == -1
+        && file_id_eq(fid, fid)
+        && file_id_cmp(fid, file_id_synthetic()) == -1
+        && span_eq(sp, span_raw(fid, span_byte_pos(4), span_byte_pos(6)))
+        && span_cmp(sp, span_synthetic()) == -1
+        && line_col_eq(lc, line_col_new(2, 1))
+        && line_col_cmp(lc, u16) == 1
+        && is_valid_source_len(max_source_len())
+        && line_index_text_len(idx) == 3
+        && floor_char_boundary("a😀b", 2) == 1
+        && ceil_char_boundary("a😀b", 2) == 5
+        && is_char_boundary("a😀b", 1)
+        && is_utf8_cont_byte(0x80)
+        && span_int_to_dec(u32_max()) == "4294967295"
+        && span_error_display(#tooManyFiles).byte_len > 0;
+      cow_ok = match normalize_newlines_cow("lf\nonly") {
+        #borrowed(s) -> s == "lf\nonly",
+        #owned(_) -> false,
+      };
+      try_ok = match line_index_try_new("ok") {
+        #fileTooLarge(_, _) -> false,
+        #tooManyFiles -> false,
+        li -> li.line_count == 1,
+      };
+      if sl == "α"
+        && lc.line == 2
+        && lc.col == 1
+        && u16.col == 11
+        && norm == "a\nb\nc"
+        && sf_ok
+        && meta_ok
+        && cow_ok
+        && try_ok { 1 } else { 0 }
+    },
+  }
+}
