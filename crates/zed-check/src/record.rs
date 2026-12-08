@@ -146,18 +146,9 @@ pub fn resolve_named_receiver_ty(
         .unwrap_or(env.arena.any)
 }
 
-enum ExpandStep {
-    Enter {
-        def_id: DefId,
-        from_import: bool,
-        span: Span,
-    },
-    Emit(RawStructField),
-    Exit(DefId),
-}
-
-/// Iteratively expands `StructField::Import` chains for `root_def`, reporting
-/// cyclic or unknown imported structs and returning raw fields in declaration order.
+/// Iteratively expands `StructField::Import` chains for `root_def` bottom-up
+/// per imported struct so intermediate default overrides propagate transitively
+/// (`Base -> Mid(override) -> Sub`), reporting cyclic or unknown imports.
 pub(crate) fn collect_raw_struct_fields(
     env: &mut TypeEnv,
     ast: &AstArena,
@@ -172,40 +163,29 @@ pub(crate) fn collect_raw_struct_fields(
     };
 
     let mut active: FastHashSet<DefId> = FastHashSet::default();
-    let mut visited: FastHashSet<DefId> = FastHashSet::default();
-    let mut stack = vec![ExpandStep::Enter {
-        def_id: root_def,
-        from_import: false,
-        span: root_span,
-    }];
+    let mut resolved: FastHashMap<DefId, Vec<RawStructField>> = FastHashMap::default();
+    let mut stack: Vec<(DefId, bool)> = vec![(root_def, false)];
     let mut raw_fields = Vec::new();
 
-    while let Some(step) = stack.pop() {
-        match step {
-            ExpandStep::Enter {
-                def_id,
-                from_import,
-                span,
-            } => {
-                if !active.insert(def_id) {
-                    env.push_diag(DiagDoc::error(
-                        E_UNKNOWN_TYPE,
-                        span,
-                        "cyclic `struct` import chain",
-                    ));
-                    continue;
-                }
-                if from_import && !visited.insert(def_id) {
-                    active.remove(&def_id);
-                    continue;
-                }
-                stack.push(ExpandStep::Exit(def_id));
-                push_struct_fields_rev(env, ast, interner, def_id, from_import, &mut stack);
+    while let Some((def_id, ready)) = stack.pop() {
+        if def_id != root_def && resolved.contains_key(&def_id) {
+            continue;
+        }
+        if !ready {
+            if !active.insert(def_id) {
+                continue;
             }
-            ExpandStep::Emit(raw) => raw_fields.push(raw),
-            ExpandStep::Exit(def_id) => {
-                active.remove(&def_id);
-            }
+            stack.push((def_id, true));
+            push_import_deps(env, ast, interner, def_id, &active, &resolved, &mut stack);
+            continue;
+        }
+        active.remove(&def_id);
+        let merged =
+            collect_single_struct_raw_fields(env, ast, def_id, &resolved, def_id != root_def);
+        if def_id == root_def {
+            raw_fields = merged;
+        } else {
+            resolved.insert(def_id, merged);
         }
     }
 
@@ -217,13 +197,14 @@ pub(crate) fn collect_raw_struct_fields(
     })
 }
 
-fn push_struct_fields_rev(
+fn push_import_deps(
     env: &mut TypeEnv,
     ast: &AstArena,
     interner: &Interner,
     def_id: DefId,
-    from_import: bool,
-    stack: &mut Vec<ExpandStep>,
+    active: &FastHashSet<DefId>,
+    resolved: &FastHashMap<DefId, Vec<RawStructField>>,
+    stack: &mut Vec<(DefId, bool)>,
 ) {
     let Some(&decl_id) = env.struct_ast_decls.get(&def_id) else {
         return;
@@ -232,47 +213,119 @@ fn push_struct_fields_rev(
         return;
     };
     for field in fields.iter().rev() {
+        let StructField::Import {
+            path, span: ispan, ..
+        } = field
+        else {
+            continue;
+        };
+        let target = (path.len() == 1)
+            .then(|| path[0])
+            .and_then(|sym| env.struct_by_name.get(&sym).copied());
+        if let Some(base_def) = target {
+            if active.contains(&base_def) {
+                env.push_diag(DiagDoc::error(
+                    E_UNKNOWN_TYPE,
+                    *ispan,
+                    "cyclic `struct` import chain",
+                ));
+            } else if !resolved.contains_key(&base_def) {
+                stack.push((base_def, false));
+            }
+        } else {
+            let display = path
+                .iter()
+                .map(|&s| interner.resolve(s).unwrap_or("?"))
+                .collect::<Vec<_>>()
+                .join(".");
+            env.push_diag(DiagDoc::error(
+                E_UNKNOWN_TYPE,
+                *ispan,
+                format!("unknown imported struct `{display}`"),
+            ));
+        }
+    }
+}
+
+fn collect_single_struct_raw_fields(
+    env: &TypeEnv,
+    ast: &AstArena,
+    def_id: DefId,
+    resolved: &FastHashMap<DefId, Vec<RawStructField>>,
+    dedup: bool,
+) -> Vec<RawStructField> {
+    let mut seen: FastHashMap<SymId, usize> = FastHashMap::default();
+    let mut out: Vec<RawStructField> = Vec::new();
+    let Some(&decl_id) = env.struct_ast_decls.get(&def_id) else {
+        return out;
+    };
+    let Some(Decl::Struct { fields, .. }) = ast.decl(decl_id) else {
+        return out;
+    };
+    for field in fields {
         match field {
             StructField::Typed {
                 name,
                 ty,
                 default,
-                span: fspan,
+                span,
                 ..
-            } => stack.push(ExpandStep::Emit(RawStructField {
-                name: *name,
-                ast_ty: *ty,
-                default: *default,
-                span: *fspan,
-                ty_span: ast.type_span(*ty),
-                from_import,
-            })),
-            StructField::Import {
-                path, span: ispan, ..
-            } => {
+            } => push_or_merge_raw(
+                &mut seen,
+                &mut out,
+                RawStructField {
+                    name: *name,
+                    ast_ty: *ty,
+                    default: *default,
+                    span: *span,
+                    ty_span: ast.type_span(*ty),
+                    from_import: false,
+                },
+                dedup,
+            ),
+            StructField::Import { path, .. } => {
                 let target = (path.len() == 1)
                     .then(|| path[0])
                     .and_then(|sym| env.struct_by_name.get(&sym).copied());
-                if let Some(base_def) = target {
-                    stack.push(ExpandStep::Enter {
-                        def_id: base_def,
-                        from_import: true,
-                        span: *ispan,
-                    });
-                } else {
-                    let display = path
-                        .iter()
-                        .map(|&s| interner.resolve(s).unwrap_or("?"))
-                        .collect::<Vec<_>>()
-                        .join(".");
-                    env.push_diag(DiagDoc::error(
-                        E_UNKNOWN_TYPE,
-                        *ispan,
-                        format!("unknown imported struct `{display}`"),
-                    ));
+                if let Some(base_def) = target
+                    && let Some(imp_fields) = resolved.get(&base_def)
+                {
+                    for &ff in imp_fields {
+                        let mut imported = ff;
+                        imported.from_import = true;
+                        push_or_merge_raw(&mut seen, &mut out, imported, dedup);
+                    }
                 }
             }
         }
+    }
+    out
+}
+
+fn push_or_merge_raw(
+    seen: &mut FastHashMap<SymId, usize>,
+    out: &mut Vec<RawStructField>,
+    ff: RawStructField,
+    dedup: bool,
+) {
+    if !dedup {
+        out.push(ff);
+        return;
+    }
+    if let Some(&idx) = seen.get(&ff.name) {
+        let existing = &mut out[idx];
+        if !ff.from_import {
+            existing.from_import = false;
+            existing.ast_ty = ff.ast_ty;
+            existing.span = ff.span;
+            existing.ty_span = ff.ty_span;
+        }
+        if ff.default.is_some() && (!ff.from_import || existing.default.is_none()) {
+            existing.default = ff.default;
+        }
+    } else {
+        seen.insert(ff.name, out.len());
+        out.push(ff);
     }
 }
 
@@ -416,20 +469,15 @@ pub fn check_struct_defaults(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl_i
                 FnContext::default(),
             );
             let dspan = inputs.ast.expr_span(def_expr).unwrap_or(field.span);
-            let _ = check_subtype_with_repairs(
-                env,
-                inputs.interner,
-                inputs.source,
-                dty,
-                CheckExpectation {
-                    expected: field.ty,
-                    expr_id: Some(def_expr),
-                    span: dspan,
-                    annot_span: field.ty_span,
-                    context: "struct field default type mismatch",
-                    is_return: false,
-                },
-            );
+            let exp = CheckExpectation {
+                expected: field.ty,
+                expr_id: Some(def_expr),
+                span: dspan,
+                annot_span: field.ty_span,
+                context: "struct field default type mismatch",
+                is_return: false,
+            };
+            let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, dty, exp);
         }
         if let Some(fdef) = env.binder_def(field.name, field.span) {
             env.set_def_type(fdef, field.ty);

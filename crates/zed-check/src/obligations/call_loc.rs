@@ -6,17 +6,18 @@
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, AstArena, BinOp, CallArg, Decl, DeclId, Expr, ExprId, PatId, StmtId, StructField,
+    AstArena, BinOp, CallArg, Decl, DeclId, Expr, ExprId, PatId, StmtId, StructField,
 };
 
-use super::call_loc_hash::effect::call_has_diag_effect;
+use super::call_loc_hash::effect::{call_has_diag_effect, classify_local_rhs_callable};
 use super::call_loc_hash::{
-    ScopedDiagEnv, collect_diag_fn_index, has_annot, is_diag_push_target, is_primed_loop_push,
-    peel_annots, sym_str,
+    ScopedDiagEnv, collect_diag_fn_index, expr_is_tainted, has_annot, is_diag_push_target,
+    is_primed_loop_push, peel_annots,
 };
-use super::call_loc_walk::{
-    push_index_keys, step_expr_compound, step_nested_decl, step_stmt, untaint_pattern,
+use super::call_loc_nested::{
+    push_annot_tasks, push_index_keys, seed_param_defaults, untaint_pattern,
 };
+use super::call_loc_walk::{push_iife_call_tasks, step_expr_compound, step_nested_decl, step_stmt};
 use super::model::{CallLocationEscapeKind, CallLocationViolation};
 
 /// Result of scanning a compilation unit for `callLocation` usage.
@@ -126,8 +127,10 @@ pub(super) enum Task {
     Stmt(StmtId, UseRole),
     Decl(DeclId, UseRole),
     BindLocal(SymId, bool, bool, bool),
+    BindParamDefault(SymId, ExprId, bool),
     UntaintPat(PatId),
     EnterScope,
+    EnterBlockScope(ExprId),
     PopScope,
     SetDiagRegion(bool),
     SetNestedCallable(bool),
@@ -254,31 +257,6 @@ fn seed_decl_root(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, inner_id: DeclId
     }
 }
 
-pub(super) fn seed_param_defaults(
-    ctx: &mut WalkCtx<'_>,
-    stack: &mut Vec<Task>,
-    params: &[zed_syntax::ast::Param],
-) {
-    for p in params {
-        if let Some(def) = p.default {
-            if ctx.is_direct_call_loc_expr(def) {
-                stack.push(Task::BindLocal(p.name, true, false, true));
-                if ctx.in_memoized {
-                    let sp = ctx.ast.expr_span(def).unwrap_or_else(Span::synthetic);
-                    ctx.record_observation(sp, UseRole::PureValue);
-                } else {
-                    ctx.valid_uses += 1;
-                }
-            } else {
-                stack.push(Task::BindLocal(p.name, false, false, true));
-                stack.push(Task::Expr(def, UseRole::PureValue));
-            }
-        } else {
-            stack.push(Task::BindLocal(p.name, false, false, true));
-        }
-    }
-}
-
 fn run_walk(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>) {
     while let Some(task) = stack.pop() {
         match task {
@@ -288,8 +266,23 @@ fn run_walk(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>) {
             Task::BindLocal(sym, tainted, is_impure, is_unk) => {
                 ctx.env.set_local_var(sym, tainted, is_impure, is_unk);
             }
+            Task::BindParamDefault(sym, def, classify_callable) => {
+                let tainted = expr_is_tainted(ctx.ast, def, ctx.interner, &ctx.env.tainted);
+                let (imp, unk) = if classify_callable {
+                    classify_local_rhs_callable(ctx.ast, ctx.interner, &mut ctx.env, def)
+                } else {
+                    (false, true)
+                };
+                ctx.env.set_local_var(sym, tainted, imp, unk);
+            }
             Task::UntaintPat(pid) => untaint_pattern(ctx, pid),
             Task::EnterScope => ctx.env.push_scope(),
+            Task::EnterBlockScope(eid) => {
+                ctx.env.push_scope();
+                if let Some(Expr::Block { stmts, .. }) = ctx.ast.expr(eid) {
+                    ctx.env.bind_block_structs(ctx.ast, stmts);
+                }
+            }
             Task::PopScope => ctx.env.pop_scope(),
             Task::SetDiagRegion(flag) => ctx.in_diag_region = flag,
             Task::SetNestedCallable(flag) => ctx.in_nested_callable = flag,
@@ -385,7 +378,7 @@ fn step_expr(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: ExprId, role: Use
                 .for_each(|a| push_arg(ctx, stack, a, UseRole::PureValue));
             stack.push(Task::Expr(*receiver, UseRole::PureValue));
         }
-        _ => step_expr_compound(ctx, stack, expr, role),
+        _ => step_expr_compound(ctx, stack, id, expr, role),
     }
 }
 
@@ -451,8 +444,10 @@ fn step_call_expr(
         }
         let arg_role = sink_arg_role(ctx, *sym, role);
         push_call_args_in_role(ctx, stack, None, args, arg_role);
+    } else if let Some(Expr::Lambda { params, body }) = ctx.ast.expr(callee) {
+        push_iife_call_tasks(ctx, stack, params, *body, args, role);
     } else {
-        if ctx.in_diag_region && !matches!(ctx.ast.expr(callee), Some(Expr::Lambda { .. })) {
+        if ctx.in_diag_region {
             ctx.record_diag_effect(
                 span,
                 "indirect call with unknown effect inside `@diagnostic` region",
@@ -472,28 +467,5 @@ pub(super) fn push_arg(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, arg: &CallA
             || (ctx.env.is_leaking_diag_fn(label) && !role.allows_diagnostic_sink()))
     {
         ctx.record_observation(arg.span, role);
-    }
-}
-
-pub(super) fn push_annot_tasks(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, annots: &[Annot]) {
-    let prev_diag = ctx.in_diag_region;
-    for a in annots {
-        let name = sym_str(ctx.interner, a.name);
-        let is_diag_annot = matches!(name, "log" | "diagnostic");
-        let role = if is_diag_annot || matches!(name, "ensure" | "invariant" | "law") {
-            UseRole::DiagnosticSink
-        } else {
-            UseRole::PureValue
-        };
-        let enter_diag = is_diag_annot && !prev_diag;
-        if enter_diag {
-            stack.push(Task::SetDiagRegion(false));
-        }
-        a.args
-            .iter()
-            .for_each(|arg| push_arg(ctx, stack, arg, role));
-        if enter_diag {
-            stack.push(Task::SetDiagRegion(true));
-        }
     }
 }

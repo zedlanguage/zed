@@ -13,16 +13,14 @@ use zed_syntax::ast::{CallArg, ExprId};
 
 use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
+use super::closure_env::{ClosureEnvMap, synth_hof_slots};
 use super::hof_carry::{OuterCaptures, param_bit};
 use super::lattice::TaintSet;
-use super::param_flow::{
-    ParamPathBind, collection_hof_synth_args, is_collection_cb_pos, make_param_sink_violation,
-};
+use super::param_flow::{ParamPathBind, make_param_sink_violation};
 use super::sink_demand::{
     is_method_meta, map_call_arg_param_indices, map_labels_to_meta_indices, map_sink_or_meta_slots,
     sink_slot_demands_clean,
 };
-use super::sink_unresolved::resolve_pun_def;
 use super::sinks::{TaintSinkRule, TaintViolation, make_param_violation};
 use super::transfer::{TaintVal, extract_secret_subset};
 
@@ -116,14 +114,22 @@ impl TaintBuilder<'_> {
     }
 
     /// Evaluates the return taint of a concrete HOF callback `tid` invoked with
-    /// `resolved_args` (honoring `@sanitizer` and captured outer parameters, `G-B6`).
+    /// `resolved_args` (honoring `@sanitizer`, captured outer parameters, and
+    /// closure capture environments, `G-B6` / `R6-R7-U5`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "HOF callback return evaluator applies summary, omitted defaults, and closure capture env"
+    )]
     pub(super) fn eval_hof_callback_ret_val(
         &self,
         tid: usize,
+        cb_expr: Option<ExprId>,
+        cb_val: TaintVal,
         labels: &[Option<SymId>],
         resolved_args: &[(Option<SymId>, TaintVal, Option<ExprId>, Span)],
         in_cs: bool,
         summaries: &[TaintSummary],
+        closure_envs: &ClosureEnvMap,
     ) -> TaintVal {
         let sum = summaries[tid];
         let in_sec = resolved_args
@@ -183,95 +189,8 @@ impl TaintBuilder<'_> {
             outer,
         };
         self.apply_captured_outer(tid, &mut out);
+        self.apply_closure_env_captures(tid, cb_expr, cb_val, closure_envs, &mut out);
         out
-    }
-
-    /// Records synthetic `ParamFnCall` entries for collection HOF callbacks
-    /// supplied via formal parameters or struct-parameter fields (`O-B4`/`G-B5`),
-    /// returning the indices of parameter callbacks and their combined `param_mask`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "collection HOF recorder scans parameter callbacks and emits synthetic ParamFnCall edges"
-    )]
-    pub(super) fn record_collection_hof_param_cbs(
-        &mut self,
-        call_eid: ExprId,
-        mname: &str,
-        recv_val: TaintVal,
-        args: &[CallArg],
-        arg_vals: &[TaintVal],
-        concrete_cb_indices: &[usize],
-        param_paths: &FastHashMap<DefId, ParamPathBind>,
-        expr_vals: &DenseMap<u32, TaintVal>,
-    ) -> (Vec<usize>, u64) {
-        let last_idx = args.len().saturating_sub(1);
-        let mut param_cb_indices = Vec::new();
-        let mut param_cb_infos: Vec<(u64, Vec<SymId>)> = Vec::new();
-        let mut cb_pmask = 0u64;
-        for (idx, arg) in args.iter().enumerate() {
-            if concrete_cb_indices.contains(&idx)
-                || !is_collection_cb_pos(self.interner, mname, arg, idx, last_idx)
-            {
-                continue;
-            }
-            let av = arg_vals.get(idx).copied().unwrap_or(TaintVal::CLEAN);
-            let access =
-                self.resolve_arg_param_access(call_eid, idx, arg, av, param_paths, expr_vals);
-            if let Some((pmask, path)) = access
-                && pmask != 0
-            {
-                param_cb_indices.push(idx);
-                cb_pmask |= pmask;
-                param_cb_infos.push((pmask, path));
-            }
-        }
-        if self.record_flows && !param_cb_infos.is_empty() {
-            let extra_val = arg_vals
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| {
-                    !concrete_cb_indices.contains(&i) && !param_cb_indices.contains(&i)
-                })
-                .fold(TaintVal::CLEAN, |acc, (_, &v)| acc.join(v));
-            let synth = collection_hof_synth_args(mname, recv_val, extra_val);
-            for (pmask, path) in param_cb_infos {
-                self.record_synthetic_param_fn_call(pmask, path, &synth);
-            }
-        }
-        (param_cb_indices, cb_pmask)
-    }
-
-    fn resolve_arg_param_access(
-        &self,
-        call_eid: ExprId,
-        idx: usize,
-        arg: &CallArg,
-        av: TaintVal,
-        param_paths: &FastHashMap<DefId, ParamPathBind>,
-        expr_vals: &DenseMap<u32, TaintVal>,
-    ) -> Option<(u64, Vec<SymId>)> {
-        if let Some(e) = arg.value {
-            if let Some(acc) = self.extract_param_field_access(e, param_paths, expr_vals) {
-                return Some(acc);
-            }
-            if let Some(cur_nid) = self.cur_eval_nid {
-                let flow = self.eval_expr_flow_in(e, Some(cur_nid));
-                if let Some(r) = flow.param_refs.iter().find(|r| r.owner_nid == cur_nid) {
-                    return Some((param_bit(r.param_idx), r.src_path.clone()));
-                }
-            }
-            None
-        } else if let Some(d) = resolve_pun_def(self.resolved, call_eid, idx, arg) {
-            if let Some(b) = param_paths.get(&d) {
-                Some((b.pmask, b.prefix.clone()))
-            } else if av.param_mask != 0 {
-                Some((av.param_mask, Vec::new()))
-            } else {
-                None
-            }
-        } else {
-            None
-        }
     }
 
     /// Checks declared parameter taint bounds on receiver, explicit args, and
@@ -493,5 +412,88 @@ impl TaintBuilder<'_> {
                 .filter(|&i| !is_method_meta(&self.nodes[i]));
         }
         self.find_sink_decl_nid(targets, sink_name)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "HOF outer-call helper synthesizes callback slots and dispatches captured outer calls"
+    )]
+    pub(super) fn eval_hof_outer_calls_if_any(
+        &mut self,
+        nid: usize,
+        mname: &str,
+        arg_expr: Option<ExprId>,
+        arg_span: Span,
+        recv_val: TaintVal,
+        extra_val: TaintVal,
+        in_cs: bool,
+        summaries: &[TaintSummary],
+        param_paths: &FastHashMap<DefId, ParamPathBind>,
+        expr_vals: &DenseMap<u32, TaintVal>,
+        closure_envs: &ClosureEnvMap,
+        violations: Option<&mut Vec<TaintViolation>>,
+    ) -> TaintVal {
+        if !self
+            .node_outer_param_fn_calls
+            .get(nid)
+            .is_some_and(|v| !v.is_empty())
+        {
+            return TaintVal::CLEAN;
+        }
+        let synth_slots = synth_hof_slots(mname, recv_val, extra_val, arg_span);
+        self.apply_callee_outer_param_calls(
+            nid,
+            arg_expr,
+            &synth_slots,
+            arg_span,
+            in_cs,
+            summaries,
+            param_paths,
+            expr_vals,
+            closure_envs,
+            violations,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "domain-taint combinator joins callback output into domain or value slot for rekey/reindex"
+    )]
+    pub(super) fn finish_domain_hof_val(
+        &self,
+        mname: &str,
+        arg_pos: usize,
+        arg_label: Option<SymId>,
+        recv_val: TaintVal,
+        cb: &TaintSummary,
+        cb_out_taint: TaintSet,
+        carried_secret: TaintSet,
+        cb_pmask: u64,
+        outer: OuterCaptures,
+    ) -> TaintVal {
+        let is_rekey_val_cb = matches!(mname, "rekey" | "reindex")
+            && match arg_label.and_then(|s| self.interner.resolve(s)) {
+                Some("val" | "value" | "valFn") => true,
+                Some("key" | "keyFn") => false,
+                _ => arg_pos > 0,
+            };
+        let (val, domain) = if is_rekey_val_cb {
+            (
+                recv_val.val.join(cb_out_taint),
+                recv_val.domain.join(cb.domain_taint),
+            )
+        } else {
+            (
+                recv_val.val,
+                recv_val.domain.join(cb_out_taint).join(cb.domain_taint),
+            )
+        };
+        TaintVal {
+            val,
+            domain,
+            secret: carried_secret.join(cb.secret_taint),
+            param_mask: recv_val.param_mask | cb_pmask,
+            outer,
+        }
     }
 }

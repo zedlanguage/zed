@@ -10,9 +10,10 @@
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
-use zed_syntax::ast::{AstArena, CallArg, DeclId, Expr, ExprId, PushTarget};
+use zed_syntax::ast::{AstArena, CallArg, DeclId, Expr, ExprId, PushTarget, StmtId};
 
 use crate::erased::{is_builtin_impure_name, supplied_struct_fields};
+use crate::struct_import::ScopedStructMap;
 
 use super::super::call_loc_hash_ast::is_diagnostic_name;
 
@@ -111,9 +112,9 @@ pub(in super::super) struct DiagFnIndex {
     pub(in super::super) plain_top: FastHashSet<SymId>,
     pub(in super::super) all_top_fns: FastHashSet<SymId>,
     pub(in super::super) user_top_free_names: FastHashSet<SymId>,
-    pub(in super::super) struct_names: FastHashSet<SymId>,
-    pub(in super::super) struct_field_order: FastHashMap<SymId, Vec<SymId>>,
-    pub(in super::super) impure_struct_defaults: FastHashMap<SymId, FastHashSet<SymId>>,
+    pub(in super::super) top_structs: FastHashMap<SymId, DeclId>,
+    pub(in super::super) struct_field_order: FastHashMap<DeclId, Vec<SymId>>,
+    pub(in super::super) impure_struct_defaults: FastHashMap<DeclId, FastHashSet<SymId>>,
     pub(in super::super) effectful_fns: FastHashSet<SymId>,
     pub(in super::super) impure_diag_fns: FastHashSet<SymId>,
     pub(in super::super) diag_observes_call_loc: FastHashSet<SymId>,
@@ -155,15 +156,15 @@ impl DiagFnIndex {
     /// effectful struct field default omitted.
     pub(in super::super) fn has_omitted_ctor_impure_default(
         &self,
-        sym: SymId,
+        struct_decl: DeclId,
         args: &[CallArg],
     ) -> bool {
-        let Some(impure_fields) = self.impure_struct_defaults.get(&sym) else {
+        let Some(impure_fields) = self.impure_struct_defaults.get(&struct_decl) else {
             return false;
         };
         let order = self
             .struct_field_order
-            .get(&sym)
+            .get(&struct_decl)
             .map_or(&[][..], Vec::as_slice);
         let supplied = supplied_struct_fields(order, args);
         impure_fields.iter().any(|f| !supplied.contains(f))
@@ -188,6 +189,7 @@ pub(in super::super) struct ScopedDiagEnv<'a> {
     local_diag: FastHashMap<SymId, LocalDiagFlags>,
     diag_undo: Vec<(SymId, Option<LocalDiagFlags>)>,
     diag_marks: Vec<usize>,
+    struct_scope: ScopedStructMap,
     diag_epoch: u64,
 }
 
@@ -201,6 +203,7 @@ impl<'a> ScopedDiagEnv<'a> {
             local_diag: FastHashMap::default(),
             diag_undo: Vec::new(),
             diag_marks: Vec::new(),
+            struct_scope: ScopedStructMap::from_top(&diag_index.top_structs),
             diag_epoch: 0,
         }
     }
@@ -222,9 +225,16 @@ impl<'a> ScopedDiagEnv<'a> {
     pub(in super::super) fn push_scope(&mut self) {
         self.taint_marks.push(self.taint_undo.len());
         self.diag_marks.push(self.diag_undo.len());
+        self.struct_scope.push_scope();
+    }
+
+    pub(in super::super) fn bind_block_structs(&mut self, ast: &AstArena, stmts: &[StmtId]) {
+        self.struct_scope.bind_block_structs(ast, stmts);
+        self.diag_epoch = self.diag_epoch.wrapping_add(1);
     }
 
     pub(in super::super) fn pop_scope(&mut self) {
+        self.struct_scope.pop_scope();
         if let Some(mark) = self.taint_marks.pop() {
             for (sym, prev) in self.taint_undo.drain(mark..).rev() {
                 if prev {
@@ -394,8 +404,12 @@ impl<'a> ScopedDiagEnv<'a> {
         args: &[CallArg],
         strict_unknown: bool,
     ) -> bool {
-        if !self.local_diag.contains_key(&sym) && self.diag_index.struct_names.contains(&sym) {
-            return self.diag_index.has_omitted_ctor_impure_default(sym, args);
+        if !self.local_diag.contains_key(&sym)
+            && let Some(struct_decl) = self.struct_scope.get(sym)
+        {
+            return self
+                .diag_index
+                .has_omitted_ctor_impure_default(struct_decl, args);
         }
         self.is_effectful_callee(interner, sym, strict_unknown)
     }
@@ -476,19 +490,4 @@ pub(in super::super) fn expr_is_tainted(
     false
 }
 
-pub(super) const fn is_pure_non_callable_expr(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Int(_)
-            | Expr::Rat(_)
-            | Expr::Float(_)
-            | Expr::String(_)
-            | Expr::Bool(_)
-            | Expr::Atom(_)
-            | Expr::Range { .. }
-            | Expr::StringInterp { .. }
-            | Expr::Is { .. }
-            | Expr::Unary { .. }
-            | Expr::Binary { .. }
-    )
-}
+pub(super) use super::effect_scope::is_pure_non_callable_expr;

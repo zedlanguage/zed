@@ -8,21 +8,22 @@
 
 #![forbid(unsafe_code)]
 
+mod run;
 mod scan;
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_syntax::ast::{
     AstArena, BindTarget, CallArg, Decl, DeclId, DisplayExpr, Expr, ExprId, PatId, PushTarget,
-    StmtId, StructField, Type, TypeId,
+    StmtId, Type, TypeId,
 };
+
+use crate::struct_import::{ScopedStructMap, UnitStructTable};
 
 use super::{is_builtin_impure_name, supplied_struct_fields};
 
-use self::scan::{
-    collect_top_meta, push_fn_scan_tasks, push_indexed_def_tasks, step_scan_expr, step_scan_pat,
-    step_scan_stmt,
-};
+use self::run::{run_scan, scan_struct_defaults};
+use self::scan::{collect_top_meta, push_fn_scan_tasks, push_indexed_def_tasks};
 
 /// Unit-wide purity and captured-variable index produced in a single `O(V + E)` pass.
 #[derive(Default)]
@@ -33,8 +34,8 @@ pub(super) struct PuritySummary {
     pub(super) impure_nested_decls: FastHashSet<DeclId>,
     pub(super) expr_captured_vars: FastHashMap<ExprId, Vec<SymId>>,
     pub(super) decl_captured_vars: FastHashMap<DeclId, Vec<SymId>>,
-    pub(super) struct_field_order: FastHashMap<SymId, Vec<SymId>>,
-    pub(super) impure_struct_defaults: FastHashMap<SymId, FastHashSet<SymId>>,
+    pub(super) struct_field_order: FastHashMap<DeclId, Vec<SymId>>,
+    pub(super) impure_struct_defaults: FastHashMap<DeclId, FastHashSet<SymId>>,
 }
 
 #[derive(Clone, Copy)]
@@ -42,13 +43,13 @@ enum OwnerRef {
     Top(SymId),
     Lambda(ExprId),
     NestedDecl(DeclId),
-    StructDefault(SymId, SymId),
+    StructDefault(DeclId, SymId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum WorkKey {
     Top(SymId),
-    StructDefault(SymId, SymId),
+    StructDefault(DeclId, SymId),
 }
 
 struct ActiveFrame {
@@ -64,7 +65,9 @@ enum ScanTask {
     Pat(PatId),
     BindLocal(SymId),
     EnterScope,
+    EnterBlockScope(ExprId),
     PopScope,
+    PushStructDefaultFrame(DeclId, SymId),
     PopFrame,
 }
 
@@ -83,8 +86,9 @@ struct PurityScanner<'a> {
     interner: &'a Interner,
     user_top_free_names: &'a FastHashSet<SymId>,
     user_top_all_names: &'a FastHashSet<SymId>,
-    struct_default_fields: &'a FastHashMap<SymId, Vec<SymId>>,
+    struct_default_fields: &'a FastHashMap<DeclId, Vec<SymId>>,
     type_aliases: &'a FastHashMap<SymId, TypeId>,
+    struct_scope: ScopedStructMap,
     summary: PuritySummary,
     callers_of: FastHashMap<WorkKey, Vec<OwnerRef>>,
     worklist: Vec<WorkKey>,
@@ -98,11 +102,13 @@ struct PurityScanner<'a> {
 impl PurityScanner<'_> {
     fn enter_scope(&mut self) {
         self.marks.push(self.undo.len());
+        self.struct_scope.push_scope();
         self.scope_depth += 1;
     }
 
     fn pop_scope(&mut self) {
         self.scope_depth = self.scope_depth.saturating_sub(1);
+        self.struct_scope.pop_scope();
         let Some(mark) = self.marks.pop() else {
             return;
         };
@@ -163,15 +169,19 @@ impl PurityScanner<'_> {
         }
     }
 
-    fn record_omitted_struct_defaults(&mut self, struct_sym: SymId, supplied: &FastHashSet<SymId>) {
-        let Some(def_fields) = self.struct_default_fields.get(&struct_sym) else {
+    fn record_omitted_struct_defaults(
+        &mut self,
+        struct_decl: DeclId,
+        supplied: &FastHashSet<SymId>,
+    ) {
+        let Some(def_fields) = self.struct_default_fields.get(&struct_decl) else {
             return;
         };
         for &fname in def_fields {
             if !supplied.contains(&fname) {
                 let entry = self
                     .callers_of
-                    .entry(WorkKey::StructDefault(struct_sym, fname))
+                    .entry(WorkKey::StructDefault(struct_decl, fname))
                     .or_default();
                 for frame in &self.frames {
                     entry.extend(frame.owners.iter().copied());
@@ -181,28 +191,34 @@ impl PurityScanner<'_> {
     }
 
     fn record_struct_ctor_call(&mut self, struct_sym: SymId, args: &[CallArg]) {
-        if self.local_depth.contains_key(&struct_sym)
-            || !self.struct_default_fields.contains_key(&struct_sym)
-        {
+        if self.local_depth.contains_key(&struct_sym) {
+            return;
+        }
+        let Some(struct_decl) = self.struct_scope.get(struct_sym) else {
+            return;
+        };
+        if !self.struct_default_fields.contains_key(&struct_decl) {
             return;
         }
         let order = self
             .summary
             .struct_field_order
-            .get(&struct_sym)
+            .get(&struct_decl)
             .map_or(&[][..], Vec::as_slice);
         let supplied = supplied_struct_fields(order, args);
-        self.record_omitted_struct_defaults(struct_sym, &supplied);
+        self.record_omitted_struct_defaults(struct_decl, &supplied);
     }
 
-    fn resolve_struct_type(&self, mut tid: TypeId) -> Option<SymId> {
+    fn resolve_struct_type(&self, mut tid: TypeId) -> Option<DeclId> {
         for _ in 0..32 {
             let sym = match self.ast.ty(tid)? {
                 Type::Name(path) | Type::Apply { path, .. } => *path.last()?,
                 _ => return None,
             };
-            if self.struct_default_fields.contains_key(&sym) {
-                return Some(sym);
+            if let Some(did) = self.struct_scope.get(sym)
+                && self.struct_default_fields.contains_key(&did)
+            {
+                return Some(did);
             }
             tid = *self.type_aliases.get(&sym)?;
         }
@@ -303,10 +319,10 @@ impl PurityScanner<'_> {
 pub(super) fn analyze_unit_purity(
     ast: &AstArena,
     top_decls: &[DeclId],
-    nested_types: &[DeclId],
+    struct_table: &UnitStructTable<'_>,
     interner: &Interner,
 ) -> PuritySummary {
-    let meta = collect_top_meta(ast, top_decls, nested_types);
+    let meta = collect_top_meta(ast, top_decls, struct_table);
     let mut scanner = PurityScanner {
         ast,
         interner,
@@ -314,6 +330,7 @@ pub(super) fn analyze_unit_purity(
         user_top_all_names: &meta.all_names,
         struct_default_fields: &meta.struct_default_fields,
         type_aliases: &meta.type_aliases,
+        struct_scope: ScopedStructMap::from_top(struct_table.top_by_name()),
         summary: PuritySummary {
             user_top_free_names: meta.free_names.clone(),
             struct_field_order: meta.struct_field_order,
@@ -328,17 +345,17 @@ pub(super) fn analyze_unit_purity(
         scope_depth: 0,
     };
 
-    for ((owner_s, owner_f), (sub_s, sub_f)) in meta.imported_default_edges {
+    for ((owner_d, owner_f), (sub_d, sub_f)) in meta.imported_default_edges {
         scanner
             .callers_of
-            .entry(WorkKey::StructDefault(owner_s, owner_f))
+            .entry(WorkKey::StructDefault(owner_d, owner_f))
             .or_default()
-            .push(OwnerRef::StructDefault(sub_s, sub_f));
+            .push(OwnerRef::StructDefault(sub_d, sub_f));
     }
 
     let mut stack = Vec::new();
     let mut kids = Vec::new();
-    for &raw_id in top_decls.iter().chain(nested_types.iter()) {
+    for &raw_id in top_decls {
         scan_top_decl(&mut scanner, raw_id, &mut stack, &mut kids);
     }
 
@@ -365,8 +382,8 @@ fn scan_top_decl(
     let Some(decl) = scanner.ast.decl(cur) else {
         return;
     };
-    if let Decl::Struct { name, fields, .. } = decl {
-        scan_struct_defaults(scanner, *name, fields, stack, kids);
+    if let Decl::Struct { fields, .. } = decl {
+        scan_struct_defaults(scanner, cur, fields, stack, kids);
         return;
     }
     stack.clear();
@@ -429,51 +446,4 @@ fn scan_top_decl(
     });
     run_scan(scanner, stack, kids);
     scanner.frames.clear();
-}
-
-fn scan_struct_defaults(
-    scanner: &mut PurityScanner<'_>,
-    struct_name: SymId,
-    fields: &[StructField],
-    stack: &mut Vec<ScanTask>,
-    kids: &mut Vec<ExprId>,
-) {
-    for f in fields {
-        if let StructField::Typed {
-            name: fname,
-            ty,
-            default: Some(def_expr),
-            ..
-        } = f
-        {
-            stack.clear();
-            stack.push(ScanTask::CheckStructLit(*ty, *def_expr));
-            stack.push(ScanTask::Expr(*def_expr));
-            scanner.frames.clear();
-            scanner.frames.push(ActiveFrame {
-                owners: vec![OwnerRef::StructDefault(struct_name, *fname)],
-                bind_depth: 0,
-                ret_ty: None,
-            });
-            run_scan(scanner, stack, kids);
-            scanner.frames.clear();
-        }
-    }
-}
-
-fn run_scan(scanner: &mut PurityScanner<'_>, stack: &mut Vec<ScanTask>, kids: &mut Vec<ExprId>) {
-    while let Some(task) = stack.pop() {
-        match task {
-            ScanTask::EnterScope => scanner.enter_scope(),
-            ScanTask::PopScope => scanner.pop_scope(),
-            ScanTask::PopFrame => {
-                scanner.frames.pop();
-            }
-            ScanTask::BindLocal(sym) => scanner.bind_local(sym),
-            ScanTask::Pat(pid) => step_scan_pat(scanner, pid, stack),
-            ScanTask::Stmt(sid) => step_scan_stmt(scanner, sid, stack, kids),
-            ScanTask::Expr(eid) => step_scan_expr(scanner, eid, stack, kids),
-            ScanTask::CheckStructLit(ty, eid) => scanner.record_struct_record_lit(ty, eid),
-        }
-    }
 }

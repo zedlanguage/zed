@@ -9,10 +9,8 @@ use zed_syntax::ast::{
     AstArena, BindTarget, CallArg, Decl, DeclId, ExprId, PushTarget, StructField,
 };
 
-use crate::erased::{
-    collect_nested_struct_and_type_decls, is_builtin_impure_name, supplied_struct_fields,
-};
-use crate::struct_import::UnitStructTable;
+use crate::erased::{is_builtin_impure_name, supplied_struct_fields};
+use crate::struct_import::{ScopedStructMap, UnitStructTable};
 
 use super::super::call_loc_hash_ast::{has_annot, is_diagnostic_name, peel_annots};
 use super::env::{CALL_LOCATION_IDENT, DiagFnIndex, sym_str};
@@ -21,13 +19,13 @@ use super::scan_step::{
     record_nested_capture, run_scan, scan_owned_expr,
 };
 
-type ImportedDefaultEdge = ((SymId, SymId), (SymId, SymId));
+type ImportedDefaultEdge = ((DeclId, SymId), (DeclId, SymId));
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum FnOwner {
     Top(SymId),
     Nested(DeclId),
-    StructDefault(SymId, SymId),
+    StructDefault(DeclId, SymId),
 }
 
 pub(super) struct OwnerFrame {
@@ -44,33 +42,34 @@ pub(in super::super) fn collect_diag_fn_index(
     top_decls: &[DeclId],
     interner: &Interner,
 ) -> DiagFnIndex {
-    let nested_types = collect_nested_struct_and_type_decls(ast, top_decls);
-    let all_struct_decls: Vec<DeclId> = top_decls
-        .iter()
-        .chain(nested_types.iter())
-        .copied()
-        .collect();
-    let struct_table = UnitStructTable::from_top_decls(ast, &all_struct_decls);
-    let mut top = TopClass::default();
+    let struct_table = UnitStructTable::from_unit(ast, top_decls);
+    let mut top = TopClass {
+        top_structs: struct_table.top_by_name().clone(),
+        ..TopClass::default()
+    };
     let mut imported_default_edges: Vec<ImportedDefaultEdge> = Vec::new();
-    for &did in &all_struct_decls {
-        classify_top_decl(
-            ast,
-            did,
-            interner,
-            &struct_table,
-            &mut top,
-            &mut imported_default_edges,
-        );
+    for &decl_id in struct_table.decl_order() {
+        let flat = struct_table.expand_fields(decl_id);
+        let mut order = Vec::with_capacity(flat.len());
+        for ff in flat {
+            order.push(ff.name);
+            if ff.default.is_some() && ff.owner_decl != decl_id {
+                imported_default_edges.push(((ff.owner_decl, ff.name), (decl_id, ff.name)));
+            }
+        }
+        top.struct_field_order.insert(decl_id, order);
+    }
+    for &did in top_decls {
+        classify_top_decl(ast, did, interner, &mut top);
     }
 
     let mut scanner = UnitScan::new(ast, interner, top);
-    for ((owner_s, owner_f), (sub_s, sub_f)) in imported_default_edges {
+    for ((owner_d, owner_f), (sub_d, sub_f)) in imported_default_edges {
         scanner
             .all_callers_of
-            .entry(FnOwner::StructDefault(owner_s, owner_f))
+            .entry(FnOwner::StructDefault(owner_d, owner_f))
             .or_default()
-            .push(FnOwner::StructDefault(sub_s, sub_f));
+            .push(FnOwner::StructDefault(sub_d, sub_f));
     }
     let mut stack = Vec::new();
     let mut kids = Vec::new();
@@ -92,15 +91,16 @@ struct TopClass {
     all_top_callables: FastHashSet<SymId>,
     user_top_free_names: FastHashSet<SymId>,
     top_can_observe_loc: FastHashSet<SymId>,
-    struct_names: FastHashSet<SymId>,
-    struct_field_order: FastHashMap<SymId, Vec<SymId>>,
+    top_structs: FastHashMap<SymId, DeclId>,
+    struct_field_order: FastHashMap<DeclId, Vec<SymId>>,
 }
 
 fn build_index(scanner: UnitScan<'_>) -> DiagFnIndex {
     let top = scanner.top;
     let mut effectful_fns = FastHashSet::default();
     let mut nested_effectful = FastHashSet::default();
-    let mut impure_struct_defaults: FastHashMap<SymId, FastHashSet<SymId>> = FastHashMap::default();
+    let mut impure_struct_defaults: FastHashMap<DeclId, FastHashSet<SymId>> =
+        FastHashMap::default();
     for owner in scanner.effectful_owners {
         match owner {
             FnOwner::Top(s) => {
@@ -109,8 +109,8 @@ fn build_index(scanner: UnitScan<'_>) -> DiagFnIndex {
             FnOwner::Nested(d) => {
                 nested_effectful.insert(d);
             }
-            FnOwner::StructDefault(s, f) => {
-                impure_struct_defaults.entry(s).or_default().insert(f);
+            FnOwner::StructDefault(d, f) => {
+                impure_struct_defaults.entry(d).or_default().insert(f);
             }
         }
     }
@@ -140,7 +140,7 @@ fn build_index(scanner: UnitScan<'_>) -> DiagFnIndex {
         plain_top: top.plain_top,
         all_top_fns: top.all_top_fns,
         user_top_free_names: top.user_top_free_names,
-        struct_names: top.struct_names,
+        top_structs: top.top_structs,
         struct_field_order: top.struct_field_order,
         impure_struct_defaults,
         effectful_fns,
@@ -153,14 +153,7 @@ fn build_index(scanner: UnitScan<'_>) -> DiagFnIndex {
     }
 }
 
-fn classify_top_decl(
-    ast: &AstArena,
-    did: DeclId,
-    interner: &Interner,
-    struct_table: &UnitStructTable<'_>,
-    top: &mut TopClass,
-    imported_default_edges: &mut Vec<ImportedDefaultEdge>,
-) {
+fn classify_top_decl(ast: &AstArena, did: DeclId, interner: &Interner, top: &mut TopClass) {
     let (annots, inner) = peel_annots(ast, did);
     let is_diag = has_annot(&annots, interner, "diagnostic") || has_annot(&annots, interner, "log");
     let is_law = has_annot(&annots, interner, "law");
@@ -199,16 +192,6 @@ fn classify_top_decl(
         }
         Some(Decl::Struct { name, .. }) => {
             top.user_top_free_names.insert(*name);
-            top.struct_names.insert(*name);
-            let flat = struct_table.expand_fields(*name);
-            let mut order = Vec::with_capacity(flat.len());
-            for ff in flat {
-                order.push(ff.name);
-                if ff.default.is_some() && ff.owner_struct != *name {
-                    imported_default_edges.push(((ff.owner_struct, ff.name), (*name, ff.name)));
-                }
-            }
-            top.struct_field_order.insert(*name, order);
             if !is_diag {
                 top.non_diag_top.insert(*name);
                 top.plain_top.insert(*name);
@@ -233,7 +216,7 @@ pub(super) enum LocalKind {
 }
 
 #[derive(Clone, Copy)]
-struct LocalEntry {
+pub(super) struct LocalEntry {
     depth: usize,
     kind: LocalKind,
 }
@@ -243,9 +226,10 @@ pub(super) struct UnitScan<'a> {
     pub(super) interner: &'a Interner,
     top: TopClass,
     pub(super) frames: Vec<OwnerFrame>,
-    local_depth: FastHashMap<SymId, LocalEntry>,
+    pub(super) local_depth: FastHashMap<SymId, LocalEntry>,
     undo: Vec<(SymId, Option<LocalEntry>)>,
     marks: Vec<usize>,
+    pub(super) struct_scope: ScopedStructMap,
     pub(super) scope_depth: usize,
     pub(super) effectful_owners: FastHashSet<FnOwner>,
     pub(super) loc_owners: FastHashSet<FnOwner>,
@@ -257,6 +241,7 @@ pub(super) struct UnitScan<'a> {
 
 impl<'a> UnitScan<'a> {
     fn new(ast: &'a AstArena, interner: &'a Interner, top: TopClass) -> Self {
+        let struct_scope = ScopedStructMap::from_top(&top.top_structs);
         Self {
             ast,
             interner,
@@ -265,6 +250,7 @@ impl<'a> UnitScan<'a> {
             local_depth: FastHashMap::default(),
             undo: Vec::new(),
             marks: Vec::new(),
+            struct_scope,
             scope_depth: 0,
             effectful_owners: FastHashSet::default(),
             loc_owners: FastHashSet::default(),
@@ -277,11 +263,13 @@ impl<'a> UnitScan<'a> {
 
     pub(super) fn enter_scope(&mut self) {
         self.marks.push(self.undo.len());
+        self.struct_scope.push_scope();
         self.scope_depth += 1;
     }
 
     pub(super) fn pop_scope(&mut self) {
         self.scope_depth = self.scope_depth.saturating_sub(1);
+        self.struct_scope.pop_scope();
         if let Some(mark) = self.marks.pop() {
             for (sym, prev) in self.undo.drain(mark..).rev() {
                 if let Some(v) = prev {
@@ -320,21 +308,23 @@ impl<'a> UnitScan<'a> {
         )
     }
 
-    pub(super) fn is_top_struct(&self, sym: SymId) -> bool {
-        !self.local_depth.contains_key(&sym) && self.top.struct_names.contains(&sym)
+    pub(super) fn resolve_struct_ctor(&self, sym: SymId) -> Option<DeclId> {
+        (!self.local_depth.contains_key(&sym))
+            .then(|| self.struct_scope.get(sym))
+            .flatten()
     }
 
-    pub(super) fn record_struct_ctor_call(&mut self, sym: SymId, args: &[CallArg]) {
+    pub(super) fn record_struct_ctor_call(&mut self, struct_decl: DeclId, args: &[CallArg]) {
         let Some(top_frame) = self.frames.last() else {
             return;
         };
         let owner = top_frame.owner;
-        if let Some(order) = self.top.struct_field_order.get(&sym) {
+        if let Some(order) = self.top.struct_field_order.get(&struct_decl) {
             let supplied = supplied_struct_fields(order, args);
             for &fname in order {
                 if !supplied.contains(&fname) {
                     self.all_callers_of
-                        .entry(FnOwner::StructDefault(sym, fname))
+                        .entry(FnOwner::StructDefault(struct_decl, fname))
                         .or_default()
                         .push(owner);
                 }
@@ -442,8 +432,8 @@ fn scan_top_decl(
             }
             return;
         }
-        Some(Decl::Struct { name, fields, .. }) => {
-            scan_top_struct_defaults(sc, *name, fields, stack, kids);
+        Some(Decl::Struct { fields, .. }) => {
+            scan_top_struct_defaults(sc, inner, fields, stack, kids);
             return;
         }
         Some(Decl::Expr(value)) => {
@@ -472,7 +462,7 @@ fn scan_top_decl(
 
 fn scan_top_struct_defaults(
     sc: &mut UnitScan<'_>,
-    name: SymId,
+    struct_decl: DeclId,
     fields: &[StructField],
     stack: &mut Vec<ScanTask>,
     kids: &mut Vec<ExprId>,
@@ -486,7 +476,7 @@ fn scan_top_struct_defaults(
         {
             scan_owned_expr(
                 sc,
-                FnOwner::StructDefault(name, *fname),
+                FnOwner::StructDefault(struct_decl, *fname),
                 false,
                 &[],
                 *def,

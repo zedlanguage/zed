@@ -9,20 +9,25 @@ use zed_resolve::{DefId, Resolution};
 use zed_syntax::ast::{CallArg, Expr, ExprId};
 
 use super::analyze::{TaintBuilder, TaintNodeKey};
-use super::field_flow::{finish_flow_with, project_flow_field};
+use super::flow_worklist::FlowReadDeps;
 use super::param_flow::{
-    ParamFlowRef, PathParamEntry, collect_block_exposed_and_returns, collect_loop_flow_fields,
+    ParamFlowRef, PathParamMap, collect_block_exposed_and_returns, collect_loop_flow_fields,
+};
+pub(super) use super::path_map::FlowWork;
+use super::path_map::{
+    IndexedPathMap, finish_flow_with, project_flow_field, schedule_fields_and_roots,
+    schedule_merged_kids,
 };
 use super::sink_unresolved::{expr_may_name_direct_sink, resolve_pun_def};
 use super::sink_val::is_non_flow_leaf;
-use super::{merge_path_entries, merge_u32s, merge_unique, push_unique_str, push_unique_u32};
+use super::{merge_u32s, merge_unique, push_unique_str, push_unique_u32};
 
 /// Maximum tracked nested field-path depth (`o.a.b.c...`) to guarantee bounded
 /// `O(1)` path length per expression.
 pub(super) const MAX_FIELD_PATH_DEPTH: usize = 16;
 
-pub(super) type PathSinkEntry = (Vec<SymId>, Vec<String>);
-pub(super) type PathFnEntry = (Vec<SymId>, Vec<u32>);
+pub(super) type PathSinkMap = IndexedPathMap<String>;
+pub(super) type PathFnMap = IndexedPathMap<u32>;
 
 /// Pattern or comprehension binder seeded from a source expression at `path`.
 #[derive(Clone, Debug)]
@@ -38,57 +43,33 @@ pub(super) struct PatFlowBind {
 pub(super) struct ExprFlowVal {
     pub(super) sinks: Vec<String>,
     pub(super) fns: Vec<u32>,
-    pub(super) field_sinks: Vec<PathSinkEntry>,
-    pub(super) field_fns: Vec<PathFnEntry>,
+    pub(super) field_sinks: PathSinkMap,
+    pub(super) field_fns: PathFnMap,
     pub(super) param_refs: Vec<ParamFlowRef>,
-    pub(super) field_param_refs: Vec<PathParamEntry>,
-}
-
-pub(super) enum FlowWork {
-    Visit(ExprId),
-    PushVal(ExprFlowVal),
-    FinishCall {
-        call_eid: ExprId,
-        callee: ExprId,
-    },
-    FinishCallArgs {
-        call_eid: ExprId,
-        cnids: Vec<u32>,
-        arg_count: usize,
-        param_offset: usize,
-    },
-    FinishCtor {
-        struct_sym: SymId,
-        fields: Vec<SymId>,
-        omitted: Vec<SymId>,
-    },
-    FinishRecord {
-        fields: Vec<SymId>,
-    },
-    FinishFieldsAndRoots {
-        fields: Vec<SymId>,
-        root_count: usize,
-    },
-    FinishField {
-        field: SymId,
-        allow_fallback: bool,
-    },
-    FinishWith {
-        paths: Vec<Vec<SymId>>,
-    },
-    Merge(usize),
+    pub(super) field_param_refs: PathParamMap,
 }
 
 impl TaintBuilder<'_> {
     /// Strictly iterative bottom-up computation of sinks, callable targets, and
     /// nested field flows for `root` with a zero-allocation fast path for leaves.
     pub(super) fn eval_expr_flow(&self, root: ExprId) -> ExprFlowVal {
-        self.eval_expr_flow_in(root, None)
+        self.eval_expr_flow_in_deps(root, None, None)
     }
 
     /// Evaluates expression value flow with optional enclosing callable `cur_fn_nid`
     /// so `Expr::This` inside methods binds parameter 0 (`C-B5`).
     pub(super) fn eval_expr_flow_in(&self, root: ExprId, cur_fn_nid: Option<u32>) -> ExprFlowVal {
+        self.eval_expr_flow_in_deps(root, cur_fn_nid, None)
+    }
+
+    /// Evaluates expression value flow while optionally recording every `DefId`,
+    /// `fn_nid`, and struct-default key read into `deps` for the `O(V + E)` worklist.
+    pub(super) fn eval_expr_flow_in_deps(
+        &self,
+        root: ExprId,
+        cur_fn_nid: Option<u32>,
+        mut deps: Option<&mut FlowReadDeps>,
+    ) -> ExprFlowVal {
         if self.effects.is_branch_dead(root) || is_non_flow_leaf(self.ast.expr(root)) {
             return ExprFlowVal::default();
         }
@@ -98,20 +79,39 @@ impl TaintBuilder<'_> {
         while let Some(step) = work.pop() {
             match step {
                 FlowWork::Visit(eid) => {
-                    self.visit_flow_expr(eid, cur_fn_nid, &mut work, &mut vals, &mut kids);
+                    self.visit_flow_expr(
+                        eid,
+                        cur_fn_nid,
+                        &mut work,
+                        &mut vals,
+                        &mut kids,
+                        deps.as_deref_mut(),
+                    );
                 }
                 FlowWork::PushVal(v) => vals.push(v),
                 FlowWork::FinishCall { call_eid, callee } => {
                     let cv = vals.pop().unwrap_or_default();
-                    self.finish_flow_call(call_eid, callee, cv, &mut work, &mut vals);
+                    self.finish_flow_call(
+                        call_eid,
+                        callee,
+                        cv,
+                        &mut work,
+                        &mut vals,
+                        deps.as_deref_mut(),
+                    );
                 }
-                other => self.finish_flow_step(other, &mut vals),
+                other => self.finish_flow_step(other, &mut vals, deps.as_deref_mut()),
             }
         }
         vals.pop().unwrap_or_default()
     }
 
-    fn finish_flow_step(&self, step: FlowWork, vals: &mut Vec<ExprFlowVal>) {
+    fn finish_flow_step(
+        &self,
+        step: FlowWork,
+        vals: &mut Vec<ExprFlowVal>,
+        deps: Option<&mut FlowReadDeps>,
+    ) {
         match step {
             FlowWork::FinishCallArgs {
                 call_eid,
@@ -119,16 +119,22 @@ impl TaintBuilder<'_> {
                 arg_count,
                 param_offset,
             } => {
-                let out =
-                    self.finish_flow_call_args(call_eid, &cnids, arg_count, param_offset, vals);
+                let out = self.finish_flow_call_args(
+                    call_eid,
+                    &cnids,
+                    arg_count,
+                    param_offset,
+                    vals,
+                    deps,
+                );
                 vals.push(out);
             }
             FlowWork::FinishCtor {
-                struct_sym,
+                struct_decl,
                 fields,
                 omitted,
             } => {
-                let out = self.finish_flow_ctor(struct_sym, &fields, &omitted, vals);
+                let out = self.finish_flow_ctor(struct_decl, &fields, &omitted, vals, deps);
                 vals.push(out);
             }
             FlowWork::FinishRecord { fields } => {
@@ -183,6 +189,7 @@ impl TaintBuilder<'_> {
         work: &mut Vec<FlowWork>,
         vals: &mut Vec<ExprFlowVal>,
         kids: &mut Vec<ExprId>,
+        deps: Option<&mut FlowReadDeps>,
     ) {
         if self.effects.is_branch_dead(eid) {
             vals.push(ExprFlowVal::default());
@@ -193,7 +200,7 @@ impl TaintBuilder<'_> {
             return;
         };
         match expr {
-            Expr::Name(sym) => vals.push(self.flow_for_name(eid, *sym)),
+            Expr::Name(sym) => vals.push(self.flow_for_name(eid, *sym, cur_fn_nid, deps)),
             Expr::This => {
                 let mut v = ExprFlowVal::default();
                 if let Some(owner_nid) = cur_fn_nid {
@@ -201,6 +208,7 @@ impl TaintBuilder<'_> {
                         owner_nid,
                         param_idx: 0,
                         src_path: Vec::new(),
+                        excluded_paths: Vec::new(),
                     });
                 }
                 vals.push(v);
@@ -215,7 +223,7 @@ impl TaintBuilder<'_> {
             Expr::Call { .. }
             | Expr::MethodCall { .. }
             | Expr::MutMethodCall { .. }
-            | Expr::InfixCall { .. } => self.visit_flow_call_expr(eid, expr, work, vals),
+            | Expr::InfixCall { .. } => self.visit_flow_call_expr(eid, expr, work, vals, deps),
             Expr::Block { stmts, tail: None } => {
                 let (fields, roots) = collect_block_exposed_and_returns(self.ast, stmts);
                 schedule_fields_and_roots(fields, roots, work, vals);
@@ -224,7 +232,7 @@ impl TaintBuilder<'_> {
                 let (fields, roots) = collect_loop_flow_fields(self.ast, self.interner, *body);
                 schedule_fields_and_roots(fields, roots, work, vals);
             }
-            Expr::Record(fields) => self.schedule_record_flow(eid, fields, work),
+            Expr::Record(fields) => self.schedule_record_flow(eid, fields, work, deps),
             Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
                 let allow_fallback = !self.is_structured_value_expr(*receiver);
                 work.push(FlowWork::FinishField {
@@ -255,13 +263,14 @@ impl TaintBuilder<'_> {
         expr: &Expr,
         work: &mut Vec<FlowWork>,
         vals: &mut Vec<ExprFlowVal>,
+        mut deps: Option<&mut FlowReadDeps>,
     ) {
         match expr {
             Expr::Call { callee, args } => {
-                if let Some(Expr::Name(s)) = self.ast.expr(*callee)
-                    && let Some(order) = self.flows.struct_field_order.get(s)
+                if let Some(struct_decl) = self.resolve_struct_ctor_decl(*callee)
+                    && let Some(order) = self.flows.struct_field_order.get(&struct_decl)
                 {
-                    self.schedule_ctor_flow(eid, *s, order, args, work);
+                    self.schedule_ctor_flow(eid, struct_decl, order, args, work, deps);
                 } else {
                     work.push(FlowWork::FinishCall {
                         call_eid: eid,
@@ -282,8 +291,11 @@ impl TaintBuilder<'_> {
             } => {
                 let mut cnids = Vec::new();
                 self.resolve_method_nodes(eid, *method, &mut cnids);
+                if let Some(d) = deps.as_deref_mut() {
+                    d.fns.extend(cnids.iter().copied());
+                }
                 if self.any_fn_has_param_ret_flows(&cnids) {
-                    self.schedule_call_arg_visits(eid, cnids, Some(*receiver), args, 1, work);
+                    self.schedule_call_arg_visits(eid, cnids, Some(*receiver), args, 1, work, deps);
                 } else {
                     vals.push(self.flow_from_fn_returns(&cnids));
                 }
@@ -295,6 +307,9 @@ impl TaintBuilder<'_> {
                     && let Some(cands) = self.fn_defs.get(op)
                 {
                     cnids.extend(cands.iter().copied());
+                }
+                if let Some(d) = deps {
+                    d.fns.extend(cnids.iter().copied());
                 }
                 if self.any_fn_has_param_ret_flows(&cnids) {
                     work.push(FlowWork::FinishCallArgs {
@@ -322,6 +337,10 @@ impl TaintBuilder<'_> {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "call argument scheduler queues receiver, value args, and punned def flows with optional dep tracking"
+    )]
     fn schedule_call_arg_visits(
         &self,
         call_eid: ExprId,
@@ -330,6 +349,7 @@ impl TaintBuilder<'_> {
         args: &[CallArg],
         param_offset: usize,
         work: &mut Vec<FlowWork>,
+        mut deps: Option<&mut FlowReadDeps>,
     ) {
         let arg_count = args.len() + usize::from(receiver.is_some());
         work.push(FlowWork::FinishCallArgs {
@@ -342,7 +362,9 @@ impl TaintBuilder<'_> {
             if let Some(v) = arg.value {
                 work.push(FlowWork::Visit(v));
             } else if let Some(d) = resolve_pun_def(self.resolved, call_eid, pos, arg) {
-                work.push(FlowWork::PushVal(self.flow_for_def(d)));
+                work.push(FlowWork::PushVal(
+                    self.flow_for_def_deps(d, deps.as_deref_mut()),
+                ));
             } else {
                 work.push(FlowWork::PushVal(ExprFlowVal::default()));
             }
@@ -352,10 +374,16 @@ impl TaintBuilder<'_> {
         }
     }
 
-    fn flow_for_name(&self, eid: ExprId, sym: SymId) -> ExprFlowVal {
+    fn flow_for_name(
+        &self,
+        eid: ExprId,
+        sym: SymId,
+        cur_owner: Option<u32>,
+        deps: Option<&mut FlowReadDeps>,
+    ) -> ExprFlowVal {
         let mut out = ExprFlowVal::default();
         if let Some(Resolution::Single(d)) = self.resolved.expr_resolution(eid) {
-            out = self.flow_for_def(*d);
+            out = self.flow_for_def_deps_in(*d, cur_owner.or(self.cur_eval_nid), deps);
         }
         if expr_may_name_direct_sink(self.resolved, eid)
             && let Some(name) = self.interner.resolve(sym)
@@ -367,22 +395,43 @@ impl TaintBuilder<'_> {
     }
 
     pub(super) fn flow_for_def(&self, def_id: DefId) -> ExprFlowVal {
+        self.flow_for_def_deps_in(def_id, self.cur_eval_nid, None)
+    }
+
+    pub(super) fn flow_for_def_deps(
+        &self,
+        def_id: DefId,
+        deps: Option<&mut FlowReadDeps>,
+    ) -> ExprFlowVal {
+        self.flow_for_def_deps_in(def_id, self.cur_eval_nid, deps)
+    }
+
+    fn flow_for_def_deps_in(
+        &self,
+        def_id: DefId,
+        cur_owner: Option<u32>,
+        deps: Option<&mut FlowReadDeps>,
+    ) -> ExprFlowVal {
+        if let Some(d) = deps {
+            d.defs.push(def_id);
+        }
         let mut out = ExprFlowVal::default();
         self.collect_def_sinks(def_id, &mut out.sinks);
         self.collect_def_fn_targets(def_id, &mut out.fns);
         if let Some(fs) = self.flows.local_field_sinks.get(&def_id) {
-            merge_path_entries(&mut out.field_sinks, fs);
+            out.field_sinks.merge_entries(fs);
         }
         if let Some(ff) = self.flows.local_field_fns.get(&def_id) {
-            merge_path_entries(&mut out.field_fns, ff);
+            out.field_fns.merge_entries(ff);
         }
-        if let Some(&(owner_nid, param_idx)) = self.flows.param_def_owner.get(&def_id) {
+        if let Some((owner_nid, param_idx)) = self.resolve_param_def_owner_in(def_id, cur_owner) {
             merge_unique(
                 &mut out.param_refs,
                 &[ParamFlowRef {
                     owner_nid,
                     param_idx,
                     src_path: Vec::new(),
+                    excluded_paths: Vec::new(),
                 }],
             );
         }
@@ -390,7 +439,7 @@ impl TaintBuilder<'_> {
             merge_unique(&mut out.param_refs, pr);
         }
         if let Some(fpr) = self.flows.local_field_param_refs.get(&def_id) {
-            merge_path_entries(&mut out.field_param_refs, fpr);
+            out.field_param_refs.merge_entries(fpr);
         }
         out
     }
@@ -402,14 +451,18 @@ impl TaintBuilder<'_> {
         mut cv: ExprFlowVal,
         work: &mut Vec<FlowWork>,
         vals: &mut Vec<ExprFlowVal>,
+        mut deps: Option<&mut FlowReadDeps>,
     ) {
         let mut resolved_nids = Vec::new();
         self.resolve_call_nodes(call_eid, Some(callee), &mut resolved_nids);
         merge_u32s(&mut cv.fns, &resolved_nids);
+        if let Some(d) = deps.as_deref_mut() {
+            d.fns.extend(cv.fns.iter().copied());
+        }
         if self.any_fn_has_param_ret_flows(&cv.fns)
             && let Some(Expr::Call { args, .. }) = self.ast.expr(call_eid)
         {
-            self.schedule_call_arg_visits(call_eid, cv.fns, None, args, 0, work);
+            self.schedule_call_arg_visits(call_eid, cv.fns, None, args, 0, work, deps);
         } else {
             vals.push(self.flow_from_fn_returns(&cv.fns));
         }
@@ -424,47 +477,10 @@ impl TaintBuilder<'_> {
                 | Expr::Loop { .. }
                 | Expr::Block { tail: None, .. },
             ) => true,
-            Some(Expr::Call { callee, .. }) => matches!(
-                self.ast.expr(*callee),
-                Some(Expr::Name(s)) if self.flows.struct_field_order.contains_key(s)
-            ),
+            Some(Expr::Call { callee, .. }) => self
+                .resolve_struct_ctor_decl(*callee)
+                .is_some_and(|did| self.flows.struct_field_order.contains_key(&did)),
             _ => false,
-        }
-    }
-}
-
-fn schedule_fields_and_roots(
-    fields: Vec<(SymId, ExprId)>,
-    roots: Vec<ExprId>,
-    work: &mut Vec<FlowWork>,
-    vals: &mut Vec<ExprFlowVal>,
-) {
-    if fields.is_empty() && roots.is_empty() {
-        vals.push(ExprFlowVal::default());
-        return;
-    }
-    let names: Vec<SymId> = fields.iter().map(|&(s, _)| s).collect();
-    work.push(FlowWork::FinishFieldsAndRoots {
-        fields: names,
-        root_count: roots.len(),
-    });
-    for r in roots.into_iter().rev() {
-        work.push(FlowWork::Visit(r));
-    }
-    for (_, e) in fields.into_iter().rev() {
-        work.push(FlowWork::Visit(e));
-    }
-}
-
-fn schedule_merged_kids(kids: &[ExprId], work: &mut Vec<FlowWork>, vals: &mut Vec<ExprFlowVal>) {
-    match kids {
-        [] => vals.push(ExprFlowVal::default()),
-        [one] => work.push(FlowWork::Visit(*one)),
-        many => {
-            work.push(FlowWork::Merge(many.len()));
-            for &k in many.iter().rev() {
-                work.push(FlowWork::Visit(k));
-            }
         }
     }
 }

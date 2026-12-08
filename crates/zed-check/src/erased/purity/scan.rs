@@ -18,57 +18,52 @@ use super::{ActiveFrame, OwnerRef, PurityScanner, ScanTask, is_primed_loop_push}
 pub(super) struct TopMeta {
     pub(super) free_names: FastHashSet<SymId>,
     pub(super) all_names: FastHashSet<SymId>,
-    pub(super) struct_field_order: FastHashMap<SymId, Vec<SymId>>,
-    pub(super) struct_default_fields: FastHashMap<SymId, Vec<SymId>>,
-    pub(super) imported_default_edges: Vec<((SymId, SymId), (SymId, SymId))>,
+    pub(super) struct_field_order: FastHashMap<DeclId, Vec<SymId>>,
+    pub(super) struct_default_fields: FastHashMap<DeclId, Vec<SymId>>,
+    pub(super) imported_default_edges: Vec<((DeclId, SymId), (DeclId, SymId))>,
     pub(super) type_aliases: FastHashMap<SymId, TypeId>,
 }
 
 pub(super) fn collect_top_meta(
     ast: &AstArena,
     top_decls: &[DeclId],
-    nested_types: &[DeclId],
+    struct_table: &UnitStructTable<'_>,
 ) -> TopMeta {
-    let all_decls: Vec<DeclId> = top_decls
-        .iter()
-        .chain(nested_types.iter())
-        .copied()
-        .collect();
-    let struct_table = UnitStructTable::from_top_decls(ast, &all_decls);
     let mut free_names = FastHashSet::default();
     let mut all_names = FastHashSet::default();
-    let mut struct_field_order: FastHashMap<SymId, Vec<SymId>> = FastHashMap::default();
-    let mut struct_default_fields: FastHashMap<SymId, Vec<SymId>> = FastHashMap::default();
-    let mut imported_default_edges: Vec<((SymId, SymId), (SymId, SymId))> = Vec::new();
+    let mut struct_field_order: FastHashMap<DeclId, Vec<SymId>> = FastHashMap::default();
+    let mut struct_default_fields: FastHashMap<DeclId, Vec<SymId>> = FastHashMap::default();
+    let mut imported_default_edges: Vec<((DeclId, SymId), (DeclId, SymId))> = Vec::new();
     let mut type_aliases: FastHashMap<SymId, TypeId> = FastHashMap::default();
-    for &raw_id in &all_decls {
+    for &decl_id in struct_table.decl_order() {
+        let flat = struct_table.expand_fields(decl_id);
+        let mut order = Vec::with_capacity(flat.len());
+        let mut defaults = Vec::new();
+        for ff in flat {
+            order.push(ff.name);
+            if ff.default.is_some() {
+                defaults.push(ff.name);
+                if ff.owner_decl != decl_id {
+                    imported_default_edges.push(((ff.owner_decl, ff.name), (decl_id, ff.name)));
+                }
+            }
+        }
+        struct_field_order.insert(decl_id, order);
+        if !defaults.is_empty() {
+            struct_default_fields.insert(decl_id, defaults);
+        }
+    }
+    for &raw_id in top_decls {
         let mut cur = raw_id;
         while let Some(Decl::Annotated { decl, .. }) = ast.decl(cur) {
             cur = *decl;
         }
         match ast.decl(cur) {
-            Some(Decl::Struct { name, .. }) => {
-                free_names.insert(*name);
-                all_names.insert(*name);
-                let flat = struct_table.expand_fields(*name);
-                let mut order = Vec::with_capacity(flat.len());
-                let mut defaults = Vec::new();
-                for ff in flat {
-                    order.push(ff.name);
-                    if ff.default.is_some() {
-                        defaults.push(ff.name);
-                        if ff.owner_struct != *name {
-                            imported_default_edges
-                                .push(((ff.owner_struct, ff.name), (*name, ff.name)));
-                        }
-                    }
-                }
-                struct_field_order.insert(*name, order);
-                if !defaults.is_empty() {
-                    struct_default_fields.insert(*name, defaults);
-                }
-            }
-            Some(Decl::Function { name, .. } | Decl::IndexedDef { name, .. }) => {
+            Some(
+                Decl::Struct { name, .. }
+                | Decl::Function { name, .. }
+                | Decl::IndexedDef { name, .. },
+            ) => {
                 free_names.insert(*name);
                 all_names.insert(*name);
             }
@@ -309,31 +304,8 @@ fn step_scan_nested_decl(
             stack.push(ScanTask::BindLocal(*name));
             push_indexed_def_tasks(stack, keys, *value, boundaries);
         }
-        Some(
-            Decl::Function {
-                name,
-                params,
-                ret_ty,
-                body,
-                ..
-            }
-            | Decl::Method {
-                name,
-                params,
-                ret_ty,
-                body,
-                ..
-            },
-        ) => {
-            let next_depth = scanner.scope_depth + 1;
-            scanner.bind_local(*name);
-            scanner.frames.push(ActiveFrame {
-                owners: vec![OwnerRef::NestedDecl(cur)],
-                bind_depth: next_depth,
-                ret_ty: *ret_ty,
-            });
-            stack.push(ScanTask::PopFrame);
-            push_fn_scan_tasks(stack, params, *ret_ty, *body);
+        Some(Decl::Struct { .. } | Decl::Function { .. } | Decl::Method { .. }) => {
+            super::run::step_scan_nested_struct_or_fn(scanner, cur, stack);
         }
         _ => {}
     }
@@ -426,7 +398,7 @@ fn step_scan_expr_scoped(
             for &s in stmts.iter().rev() {
                 stack.push(ScanTask::Stmt(s));
             }
-            stack.push(ScanTask::EnterScope);
+            stack.push(ScanTask::EnterBlockScope(eid));
         }
         Expr::Match { scrutinee, arms } => {
             for arm in arms.iter().rev() {

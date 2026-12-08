@@ -49,25 +49,17 @@ pub(crate) fn collect_nested_struct_and_type_decls(
             push_decl_exprs(decl, &mut expr_work);
         }
         while let Some(eid) = expr_work.pop() {
-            let Some(expr) = ast.expr(eid) else {
-                continue;
-            };
+            let Some(expr) = ast.expr(eid) else { continue };
             match expr {
                 Expr::Block { stmts, tail } => {
-                    if let Some(t) = tail {
-                        expr_work.push(*t);
-                    }
+                    expr_work.extend(tail.iter().copied());
                     for &sid in stmts.iter().rev() {
                         push_stmt_work(ast, sid, &mut decl_work, &mut expr_work);
                     }
                 }
                 Expr::Lambda { params, body } => {
                     expr_work.push(*body);
-                    for p in params.iter().rev() {
-                        if let Some(d) = p.default {
-                            expr_work.push(d);
-                        }
-                    }
+                    expr_work.extend(params.iter().rev().filter_map(|p| p.default));
                 }
                 _ => {
                     kids.clear();
@@ -223,10 +215,10 @@ pub(super) fn step_nested_decl(
             ));
             push_indexed_def_tasks(stack, keys, *value, boundaries, ctx);
         }
-        Decl::Struct { name, fields, .. } => {
+        Decl::Struct { fields, .. } => {
             let prev = state.this_struct;
-            state.this_struct = Some(*name);
-            audit_struct_defaults(state, *name, fields);
+            state.this_struct = Some(id);
+            audit_struct_defaults(state, id, fields);
             state.this_struct = prev;
         }
         Decl::Function { .. } | Decl::Method { .. } => {
@@ -261,11 +253,11 @@ fn step_nested_callable(
         return;
     };
     let origin = nested_decl_origin(state, id);
-    let ret_s = match ret_ty.and_then(|t| resolve_type_kind(state.ast, state.index, t)) {
+    let ret_s = match ret_ty.and_then(|t| resolve_type_kind(state.ast, &state.struct_scope, t)) {
         Some(RecvKind::Struct(s)) => Some(s),
         _ => None,
     };
-    push_scoped_params(state, stack, params, *body, ctx, ret_s);
+    push_scoped_params(state, stack, params, *body, ctx, ret_s, false);
     stack.push(WalkTask::BindLocal(
         *name,
         None,
@@ -279,14 +271,14 @@ fn step_nested_callable(
 /// struct directly shadows the field (`ff.from_import == false`).
 pub(super) fn propagate_transitive_erased(
     struct_table: &UnitStructTable<'_>,
-    struct_order: &[(SymId, Vec<FlattenedStructField>)],
-    own_erased: &mut FastHashMap<SymId, FastHashSet<SymId>>,
+    struct_order: &[(DeclId, SymId, Vec<FlattenedStructField>)],
+    own_erased: &mut FastHashMap<DeclId, FastHashSet<SymId>>,
 ) {
-    let mut importers_of: FastHashMap<SymId, Vec<SymId>> = FastHashMap::default();
-    let mut imported_fields: FastHashMap<SymId, FastHashSet<SymId>> = FastHashMap::default();
-    for (struct_name, flat) in struct_order {
-        for src in struct_table.direct_imports(*struct_name) {
-            importers_of.entry(src).or_default().push(*struct_name);
+    let mut importers_of: FastHashMap<DeclId, Vec<DeclId>> = FastHashMap::default();
+    let mut imported_fields: FastHashMap<DeclId, FastHashSet<SymId>> = FastHashMap::default();
+    for (decl_id, _, flat) in struct_order {
+        for &src in struct_table.direct_imports(*decl_id) {
+            importers_of.entry(src).or_default().push(*decl_id);
         }
         let imp_set: FastHashSet<SymId> = flat
             .iter()
@@ -294,13 +286,13 @@ pub(super) fn propagate_transitive_erased(
             .map(|ff| ff.name)
             .collect();
         if !imp_set.is_empty() {
-            imported_fields.insert(*struct_name, imp_set);
+            imported_fields.insert(*decl_id, imp_set);
         }
     }
-    let mut work: Vec<(SymId, SymId)> = Vec::new();
-    for (&s, fields) in own_erased.iter() {
+    let mut work: Vec<(DeclId, SymId)> = Vec::new();
+    for (&d, fields) in own_erased.iter() {
         for &f in fields {
-            work.push((s, f));
+            work.push((d, f));
         }
     }
     while let Some((src, fname)) = work.pop() {
@@ -320,14 +312,15 @@ pub(super) fn propagate_transitive_erased(
 
 /// Resolves chained top-level function type aliases and arrow-bearing struct
 /// types in `O(V + E)` via reverse-dependency worklist, regardless of
-/// declaration order, and populates per-field arrow metadata.
+/// declaration order, and populates per-field arrow metadata keyed by `DeclId`.
 pub(super) fn resolve_fn_type_aliases(
     ast: &AstArena,
     index: &mut ErasedIndex,
     aliases: &[(SymId, TypeId)],
-    struct_fields: &[(SymId, SymId, TypeId)],
+    struct_fields: &[(DeclId, SymId, TypeId)],
 ) {
     let mut rev_deps: FastHashMap<SymId, Vec<SymId>> = FastHashMap::default();
+    let mut struct_rev_deps: FastHashMap<SymId, Vec<DeclId>> = FastHashMap::default();
     let mut work: Vec<SymId> = Vec::new();
     let mut direct_refs: Vec<SymId> = Vec::new();
     for &(owner, ty_id) in aliases {
@@ -342,22 +335,35 @@ pub(super) fn resolve_fn_type_aliases(
             }
         }
     }
-    for &(struct_name, field_name, field_ty) in struct_fields {
-        index
-            .struct_declared_fields
-            .insert((struct_name, field_name));
+    for &(decl_id, field_name, field_ty) in struct_fields {
+        index.struct_declared_fields.insert((decl_id, field_name));
+        let sname = index.struct_decl_names.get(&decl_id).copied();
         direct_refs.clear();
         if collect_type_arrow_deps(ast, field_ty, &mut direct_refs) {
-            if index.fn_type_aliases.insert(struct_name) {
-                work.push(struct_name);
+            index.arrow_struct_decls.insert(decl_id);
+            if let Some(s) = sname
+                && index.top_structs.get(&s) == Some(&decl_id)
+                && index.fn_type_aliases.insert(s)
+            {
+                work.push(s);
             }
         } else {
             for &dep in &direct_refs {
-                rev_deps.entry(dep).or_default().push(struct_name);
+                struct_rev_deps.entry(dep).or_default().push(decl_id);
+                if let Some(s) = sname
+                    && index.top_structs.get(&s) == Some(&decl_id)
+                {
+                    rev_deps.entry(dep).or_default().push(s);
+                }
             }
         }
     }
     while let Some(sym) = work.pop() {
+        if let Some(decls) = struct_rev_deps.get(&sym) {
+            for &did in decls {
+                index.arrow_struct_decls.insert(did);
+            }
+        }
         if let Some(dependents) = rev_deps.get(&sym) {
             for &dep in dependents {
                 if index.fn_type_aliases.insert(dep) {
@@ -366,9 +372,9 @@ pub(super) fn resolve_fn_type_aliases(
             }
         }
     }
-    for &(struct_name, field_name, field_ty) in struct_fields {
-        if type_contains_arrow(ast, index, field_ty) {
-            index.arrow_fields.insert((struct_name, field_name));
+    for &(decl_id, field_name, field_ty) in struct_fields {
+        if type_contains_arrow(ast, index, None, field_ty) {
+            index.arrow_fields.insert((decl_id, field_name));
         }
     }
 }
@@ -413,7 +419,7 @@ fn collect_type_arrow_deps(ast: &AstArena, root: TypeId, refs: &mut Vec<SymId>) 
 pub(super) fn collect_callable_pat_binders(
     state: &WalkState<'_>,
     root: PatId,
-    root_struct: Option<SymId>,
+    root_struct: Option<DeclId>,
     out: &mut Vec<SymId>,
 ) {
     let mut stack = vec![(root, root_struct)];
@@ -426,9 +432,14 @@ pub(super) fn collect_callable_pat_binders(
             Pat::Is {
                 binder: Some(sym),
                 ty,
-            } if type_contains_arrow(state.ast, state.index, *ty) => out.push(*sym),
+            } if type_contains_arrow(state.ast, state.index, Some(&state.struct_scope), *ty) => {
+                out.push(*sym);
+            }
             Pat::Ctor { path, fields } => {
-                let owner = path.last().copied().or(cur_struct);
+                let owner = path
+                    .last()
+                    .and_then(|s| state.struct_scope.get(*s))
+                    .or(cur_struct);
                 push_callable_field_pats(state, fields, owner, &mut stack, out);
             }
             Pat::Record(fields) => {
@@ -457,21 +468,21 @@ pub(super) fn collect_callable_pat_binders(
 fn push_callable_field_pats(
     state: &WalkState<'_>,
     fields: &[zed_syntax::ast::PatField],
-    owner: Option<SymId>,
-    stack: &mut Vec<(PatId, Option<SymId>)>,
+    owner: Option<DeclId>,
+    stack: &mut Vec<(PatId, Option<DeclId>)>,
     out: &mut Vec<SymId>,
 ) {
     for f in fields {
-        if let Some(s) = owner
-            && state.index.struct_declared_fields.contains(&(s, f.name))
-            && !state.index.arrow_fields.contains(&(s, f.name))
+        if let Some(d) = owner
+            && state.index.struct_declared_fields.contains(&(d, f.name))
+            && !state.index.arrow_fields.contains(&(d, f.name))
         {
             continue;
         }
         let sub_struct = owner
-            .and_then(|s| state.index.field_kinds.get(&(s, f.name)).copied())
+            .and_then(|d| state.index.field_kinds.get(&(d, f.name)).copied())
             .and_then(|k| match k {
-                RecvKind::Struct(ns) => Some(ns),
+                RecvKind::Struct(nd) => Some(nd),
                 _ => None,
             });
         match f.pat {

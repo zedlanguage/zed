@@ -10,9 +10,9 @@ use zed_span::Span;
 use zed_syntax::ast::{BoundaryItem, DeclId, DisplayExpr, Expr, ExprId, IndexKey};
 
 use super::analyze::TaintBuilder;
+use super::closure_env::ParamFnCallArg;
 use super::lattice::TaintSet;
 use super::sink_unresolved::MappedArgSlot;
-use super::sink_val::ParamFnCallArg;
 use super::sinks::{TaintViolation, TaintViolationKind, make_sink_violation};
 use super::transfer::{TaintVal, is_domain_taint_method};
 use super::{E_TAINT_INVALID_FACET, TaintSummary};
@@ -41,7 +41,7 @@ pub(super) const fn all_params_mask(count: usize) -> u64 {
 
 /// Compact `Copy` multi-owner captured-parameter summary supporting up to 4
 /// distinct enclosing callables with fail-closed ancestor saturation beyond 4.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct OuterCaptures {
     pub(super) slots: [Option<(u32, u64)>; 4],
     pub(super) saturated: bool,
@@ -312,7 +312,6 @@ pub(super) fn is_non_flow_leaf(expr: Option<&Expr>) -> bool {
                 | Expr::String(_)
                 | Expr::Bool(_)
                 | Expr::Atom(_)
-                | Expr::This
                 | Expr::Unary { .. }
                 | Expr::Binary { .. }
                 | Expr::Range { .. }

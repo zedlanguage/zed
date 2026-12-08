@@ -14,13 +14,14 @@ use zed_syntax::ast::{
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 
 use super::TaintSummary;
-use super::analyze::TaintBuilder;
+use super::analyze::{TaintBuilder, TaintNodeKey};
+use super::closure_env::ClosureEnvMap;
 use super::hof_carry::push_indexed_extra_exprs;
 use super::param_flow::ParamPathBind;
 use super::sinks::TaintViolation;
 use super::transfer::{
-    TaintVal, apply_read_facet_taint, apply_with_facet_taint, collect_pat_binders,
-    direct_external_source_taint, extract_secret_subset,
+    TaintVal, apply_read_facet_taint, apply_with_facet_taint, direct_external_source_taint,
+    extract_secret_subset,
 };
 
 enum EvalWork {
@@ -51,16 +52,8 @@ impl<'a> TaintBuilder<'a> {
         let mut stack = vec![EvalWork::Enter(root)];
         let mut kids = Vec::new();
         let mut param_paths: FastHashMap<DefId, ParamPathBind> = FastHashMap::default();
-        let mut local_by_name: FastHashMap<&'a str, Vec<DefId>> = FastHashMap::default();
-        for &d in locals.keys() {
-            if let Some(name) = self
-                .resolved
-                .def(d)
-                .and_then(|info| self.interner.resolve(info.name))
-            {
-                local_by_name.entry(name).or_default().push(d);
-            }
-        }
+        let mut closure_envs = ClosureEnvMap::default();
+        let mut local_by_name = self.build_local_by_name(locals);
         while let Some(item) = stack.pop() {
             match item {
                 EvalWork::BindStmt(sid) => {
@@ -70,34 +63,34 @@ impl<'a> TaintBuilder<'a> {
                         locals,
                         &mut local_by_name,
                         &mut param_paths,
+                        &mut closure_envs,
                     );
                 }
                 EvalWork::BindMatchArm { pat, src } => {
-                    let tv = expr_vals.get(src.0).copied().unwrap_or(TaintVal::CLEAN);
-                    let mut binders = Vec::new();
-                    collect_pat_binders(self.ast, pat, &mut binders);
-                    for (sym, sp) in binders {
-                        if let Some(&d) = self.binder_defs.get(&(sym, sp)) {
-                            self.insert_local_taint(d, tv, false, locals, &mut local_by_name);
-                            self.record_local_capture_flow(d, tv);
-                        }
-                    }
-                    self.bind_match_param_paths(pat, src, &mut param_paths, expr_vals);
+                    self.bind_match_arm_locals(
+                        pat,
+                        src,
+                        expr_vals,
+                        locals,
+                        &mut local_by_name,
+                        &mut param_paths,
+                        &mut closure_envs,
+                    );
                 }
                 EvalWork::BindForGen {
                     binders,
                     iter,
                     span,
                 } => {
-                    let tv = expr_vals.get(iter.0).copied().unwrap_or(TaintVal::CLEAN);
-                    for b in binders {
-                        if let BindTarget::Name(sym) = b
-                            && let Some(&d) = self.binder_defs.get(&(sym, span))
-                        {
-                            self.insert_local_taint(d, tv, false, locals, &mut local_by_name);
-                            self.record_local_capture_flow(d, tv);
-                        }
-                    }
+                    self.bind_for_gen_locals(
+                        &binders,
+                        iter,
+                        span,
+                        expr_vals,
+                        locals,
+                        &mut local_by_name,
+                        &mut closure_envs,
+                    );
                 }
                 EvalWork::Enter(eid) => {
                     self.push_enter_children(eid, &mut stack, &mut kids, expr_vals);
@@ -110,6 +103,7 @@ impl<'a> TaintBuilder<'a> {
                         locals,
                         &param_paths,
                         expr_vals,
+                        &mut closure_envs,
                         violations.as_deref_mut(),
                     );
                     let _ = expr_vals.insert(eid.0, tv);
@@ -117,6 +111,23 @@ impl<'a> TaintBuilder<'a> {
             }
         }
         expr_vals.get(root.0).copied().unwrap_or(TaintVal::CLEAN)
+    }
+
+    fn build_local_by_name(
+        &self,
+        locals: &FastHashMap<DefId, TaintVal>,
+    ) -> FastHashMap<&'a str, Vec<DefId>> {
+        let mut out: FastHashMap<&'a str, Vec<DefId>> = FastHashMap::default();
+        for &d in locals.keys() {
+            if let Some(name) = self
+                .resolved
+                .def(d)
+                .and_then(|info| self.interner.resolve(info.name))
+            {
+                out.entry(name).or_default().push(d);
+            }
+        }
+        out
     }
 
     fn push_enter_children(
@@ -134,7 +145,11 @@ impl<'a> TaintBuilder<'a> {
             return;
         };
         if matches!(expr, Expr::Lambda { .. }) {
-            let _ = expr_vals.insert(eid.0, TaintVal::CLEAN);
+            let mut tv = TaintVal::CLEAN;
+            if let Some(&lnid) = self.node_idx.get(&TaintNodeKey::Lambda(eid)) {
+                self.apply_captured_outer(lnid as usize, &mut tv);
+            }
+            let _ = expr_vals.insert(eid.0, tv);
             return;
         }
         stack.push(EvalWork::Finish(eid));
@@ -228,6 +243,7 @@ impl<'a> TaintBuilder<'a> {
         locals: &FastHashMap<DefId, TaintVal>,
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         expr_vals: &DenseMap<u32, TaintVal>,
+        closure_envs: &mut ClosureEnvMap,
         violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let Some(expr) = self.ast.expr(eid) else {
@@ -243,6 +259,50 @@ impl<'a> TaintBuilder<'a> {
         );
         let base_val = TaintVal::from_set(src_t, extract_secret_subset(src_t, &self.lattice));
         let computed = match expr {
+            Expr::Call { .. }
+            | Expr::MethodCall { .. }
+            | Expr::MutMethodCall { .. }
+            | Expr::InfixCall { .. } => self.eval_call_like_expr(
+                eid,
+                expr,
+                in_cs,
+                summaries,
+                locals,
+                param_paths,
+                expr_vals,
+                closure_envs,
+                violations,
+            ),
+            Expr::WithFacet { base, facet, args } => {
+                closure_envs.copy_expr_to_expr(*base, eid);
+                let tv = self.live_val(*base, expr_vals);
+                apply_with_facet_taint(self.ast, tv, *facet, args, self.interner, &mut self.lattice)
+            }
+            _ => {
+                closure_envs.propagate_non_call(self.ast, self.resolved, eid);
+                self.eval_non_call_expr(eid, locals, expr_vals)
+            }
+        };
+        base_val.join(computed)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "call-like expression dispatcher routes function, method, and infix calls"
+    )]
+    fn eval_call_like_expr(
+        &mut self,
+        eid: ExprId,
+        expr: &Expr,
+        in_cs: bool,
+        summaries: &[TaintSummary],
+        locals: &FastHashMap<DefId, TaintVal>,
+        param_paths: &FastHashMap<DefId, ParamPathBind>,
+        expr_vals: &DenseMap<u32, TaintVal>,
+        closure_envs: &mut ClosureEnvMap,
+        violations: Option<&mut Vec<TaintViolation>>,
+    ) -> TaintVal {
+        match expr {
             Expr::Call { callee, args } => self.eval_call_taint(
                 eid,
                 *callee,
@@ -252,6 +312,7 @@ impl<'a> TaintBuilder<'a> {
                 locals,
                 param_paths,
                 expr_vals,
+                closure_envs,
                 violations,
             ),
             Expr::MethodCall {
@@ -273,6 +334,7 @@ impl<'a> TaintBuilder<'a> {
                 locals,
                 param_paths,
                 expr_vals,
+                closure_envs,
                 violations,
             ),
             Expr::InfixCall { op, lhs, rhs } => self.eval_infix_taint(
@@ -284,15 +346,11 @@ impl<'a> TaintBuilder<'a> {
                 summaries,
                 param_paths,
                 expr_vals,
+                closure_envs,
                 violations,
             ),
-            Expr::WithFacet { base, facet, args } => {
-                let tv = self.live_val(*base, expr_vals);
-                apply_with_facet_taint(self.ast, tv, *facet, args, self.interner, &mut self.lattice)
-            }
-            _ => self.eval_non_call_expr(eid, locals, expr_vals),
-        };
-        base_val.join(computed)
+            _ => TaintVal::CLEAN,
+        }
     }
 
     fn eval_non_call_expr(

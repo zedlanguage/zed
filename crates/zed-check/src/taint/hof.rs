@@ -11,13 +11,11 @@ use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{CallArg, ExprId};
 
-use crate::effects::is_builtin_or_unresolved_callee;
-
 use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
+use super::closure_env::{ClosureEnvMap, HofCallback};
 use super::hof_carry::{
-    OuterCaptures, carried_for_sanitizer_hof, combine_hof_value, hof_callback_arg_taints,
-    hof_callback_pmask,
+    carried_for_sanitizer_hof, combine_hof_value, hof_callback_arg_taints, hof_callback_pmask,
 };
 use super::lattice::TaintSet;
 use super::param_flow::ParamPathBind;
@@ -41,6 +39,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         expr_vals: &DenseMap<u32, TaintVal>,
+        closure_envs: &ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let (cb_indices, cb_targets) = self.collect_hof_callbacks(call_eid, args);
@@ -63,43 +62,27 @@ impl TaintBuilder<'_> {
         let carried_secret = recv_val.secret.join(extra_val.secret);
 
         if cb_targets.is_empty() {
-            let mut out = arg_vals.iter().copied().fold(recv_val, TaintVal::join);
-            out.param_mask |= param_cb_pmask;
-            return out;
+            return arg_vals.iter().copied().fold(recv_val, TaintVal::join);
         }
         let mut joined: Option<TaintVal> = None;
         for (arg_pos, target) in cb_targets {
-            let arg_label = args.get(arg_pos).and_then(|a| a.label);
-            let res = match target {
-                HofCallback::Sink { name, span } => self.eval_hof_sink_cb(
-                    &name,
-                    span,
-                    recv_val,
-                    extra_val,
-                    &cb_arg_taints,
-                    carried_secret,
-                    violations.as_deref_mut(),
-                ),
-                HofCallback::Node {
-                    nid,
-                    lam_eid,
-                    arg_span,
-                } => self.eval_hof_node_cb(
-                    mname,
-                    arg_pos,
-                    arg_label,
-                    nid,
-                    lam_eid,
-                    arg_span,
-                    recv_val,
-                    extra_val,
-                    &cb_arg_taints,
-                    carried_secret,
-                    in_cs,
-                    summaries,
-                    violations.as_deref_mut(),
-                ),
-            };
+            let res = self.eval_single_hof_target(
+                mname,
+                arg_pos,
+                target,
+                args,
+                arg_vals,
+                recv_val,
+                extra_val,
+                &cb_arg_taints,
+                carried_secret,
+                in_cs,
+                summaries,
+                param_paths,
+                expr_vals,
+                closure_envs,
+                violations.as_deref_mut(),
+            );
             joined = Some(joined.map_or(res, |acc| acc.join(res)));
         }
         let mut out = joined.unwrap_or(recv_val);
@@ -109,13 +92,77 @@ impl TaintBuilder<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "node callback evaluator records lambda param taint, enforces sanitizer/param contracts, and propagates summaries"
+        reason = "single HOF callback dispatcher routes sink callbacks and callable nodes"
+    )]
+    fn eval_single_hof_target(
+        &mut self,
+        mname: &str,
+        arg_pos: usize,
+        target: HofCallback,
+        args: &[CallArg],
+        arg_vals: &[TaintVal],
+        recv_val: TaintVal,
+        extra_val: TaintVal,
+        cb_arg_taints: &[TaintSet],
+        carried_secret: TaintSet,
+        in_cs: bool,
+        summaries: &[TaintSummary],
+        param_paths: &FastHashMap<DefId, ParamPathBind>,
+        expr_vals: &DenseMap<u32, TaintVal>,
+        closure_envs: &ClosureEnvMap,
+        violations: Option<&mut Vec<TaintViolation>>,
+    ) -> TaintVal {
+        let arg_label = args.get(arg_pos).and_then(|a| a.label);
+        let arg_expr = args.get(arg_pos).and_then(|a| a.value);
+        let arg_val = arg_vals.get(arg_pos).copied().unwrap_or(TaintVal::CLEAN);
+        match target {
+            HofCallback::Sink { name, span } => self.eval_hof_sink_cb(
+                &name,
+                span,
+                recv_val,
+                extra_val,
+                cb_arg_taints,
+                carried_secret,
+                violations,
+            ),
+            HofCallback::Node {
+                nid,
+                lam_eid,
+                arg_span,
+            } => self.eval_hof_node_cb(
+                mname,
+                arg_pos,
+                arg_label,
+                arg_expr,
+                arg_val,
+                nid,
+                lam_eid,
+                arg_span,
+                recv_val,
+                extra_val,
+                cb_arg_taints,
+                carried_secret,
+                in_cs,
+                summaries,
+                param_paths,
+                expr_vals,
+                closure_envs,
+                violations,
+            ),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "node callback evaluator records lambda param taint, enforces sanitizer/param contracts, outer calls, and summaries"
     )]
     fn eval_hof_node_cb(
         &mut self,
         mname: &str,
         arg_pos: usize,
         arg_label: Option<SymId>,
+        arg_expr: Option<ExprId>,
+        arg_val: TaintVal,
         nid: usize,
         lam_eid: Option<ExprId>,
         arg_span: Span,
@@ -125,6 +172,9 @@ impl TaintBuilder<'_> {
         carried_secret: TaintSet,
         in_cs: bool,
         summaries: &[TaintSummary],
+        param_paths: &FastHashMap<DefId, ParamPathBind>,
+        expr_vals: &DenseMap<u32, TaintVal>,
+        closure_envs: &ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         if let Some(eid) = lam_eid
@@ -139,6 +189,20 @@ impl TaintBuilder<'_> {
         let flows = [recv_val, extra_val];
         let vs_demand = violations.as_deref_mut();
         self.apply_hof_callback_sink_demands(nid, &cb, flows, cb_arg_taints, arg_span, vs_demand);
+        let outer_ret = self.eval_hof_outer_calls_if_any(
+            nid,
+            mname,
+            arg_expr,
+            arg_span,
+            recv_val,
+            extra_val,
+            in_cs,
+            summaries,
+            param_paths,
+            expr_vals,
+            closure_envs,
+            violations.as_deref_mut(),
+        );
         if cb.is_sanitizer {
             return self.eval_hof_sanitizer_cb(
                 mname,
@@ -149,11 +213,52 @@ impl TaintBuilder<'_> {
                 recv_val,
                 extra_val,
                 cb_arg_taints,
-                carried_secret,
+                carried_secret.join(outer_ret.secret),
                 in_cs,
                 violations.is_some(),
             );
         }
+        self.finish_hof_non_sanitizer_cb(
+            mname,
+            arg_pos,
+            arg_label,
+            arg_expr,
+            arg_val,
+            nid,
+            &cb,
+            arg_span,
+            recv_val,
+            extra_val,
+            cb_arg_taints,
+            carried_secret,
+            closure_envs,
+            violations,
+            outer_ret,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "non-sanitizer HOF callback finisher checks param bounds and combines value, domain, and closure captures"
+    )]
+    fn finish_hof_non_sanitizer_cb(
+        &mut self,
+        mname: &str,
+        arg_pos: usize,
+        arg_label: Option<SymId>,
+        arg_expr: Option<ExprId>,
+        arg_val: TaintVal,
+        nid: usize,
+        cb: &TaintSummary,
+        arg_span: Span,
+        recv_val: TaintVal,
+        extra_val: TaintVal,
+        cb_arg_taints: &[TaintSet],
+        carried_secret: TaintSet,
+        closure_envs: &ClosureEnvMap,
+        violations: Option<&mut Vec<TaintViolation>>,
+        outer_ret: TaintVal,
+    ) -> TaintVal {
         if let Some(vs) = violations {
             cb_arg_taints
                 .iter()
@@ -161,7 +266,7 @@ impl TaintBuilder<'_> {
                 .for_each(|(p, &a)| self.check_single_param_bound(nid, p, a, arg_span, vs));
         }
         let cb_out_taint = cb.apply_to_args(cb_arg_taints);
-        let cb_pmask = hof_callback_pmask(mname, &cb, recv_val, extra_val);
+        let cb_pmask = hof_callback_pmask(mname, cb, recv_val, extra_val);
         let outer = recv_val.outer.join(extra_val.outer);
         let mut out = if is_domain_taint_method(mname) {
             self.finish_domain_hof_val(
@@ -169,7 +274,7 @@ impl TaintBuilder<'_> {
                 arg_pos,
                 arg_label,
                 recv_val,
-                &cb,
+                cb,
                 cb_out_taint,
                 carried_secret,
                 cb_pmask,
@@ -180,7 +285,7 @@ impl TaintBuilder<'_> {
                 mname,
                 recv_val,
                 extra_val,
-                &cb,
+                cb,
                 cb_out_taint,
                 carried_secret,
                 cb_pmask,
@@ -188,49 +293,8 @@ impl TaintBuilder<'_> {
             )
         };
         self.apply_captured_outer(nid, &mut out);
-        out
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "domain-taint combinator joins callback output into domain or value slot for rekey/reindex"
-    )]
-    fn finish_domain_hof_val(
-        &self,
-        mname: &str,
-        arg_pos: usize,
-        arg_label: Option<SymId>,
-        recv_val: TaintVal,
-        cb: &TaintSummary,
-        cb_out_taint: TaintSet,
-        carried_secret: TaintSet,
-        cb_pmask: u64,
-        outer: OuterCaptures,
-    ) -> TaintVal {
-        let is_rekey_val_cb = matches!(mname, "rekey" | "reindex")
-            && match arg_label.and_then(|s| self.interner.resolve(s)) {
-                Some("val" | "value" | "valFn") => true,
-                Some("key" | "keyFn") => false,
-                _ => arg_pos > 0,
-            };
-        let (val, domain) = if is_rekey_val_cb {
-            (
-                recv_val.val.join(cb_out_taint),
-                recv_val.domain.join(cb.domain_taint),
-            )
-        } else {
-            (
-                recv_val.val,
-                recv_val.domain.join(cb_out_taint).join(cb.domain_taint),
-            )
-        };
-        TaintVal {
-            val,
-            domain,
-            secret: carried_secret.join(cb.secret_taint),
-            param_mask: recv_val.param_mask | cb_pmask,
-            outer,
-        }
+        self.apply_closure_env_captures(nid, arg_expr, arg_val, closure_envs, &mut out);
+        out.join(outer_ret)
     }
 
     #[expect(
@@ -295,6 +359,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         expr_vals: &DenseMap<u32, TaintVal>,
+        closure_envs: &mut ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let lhs_val = self.live_val(lhs, expr_vals);
@@ -340,6 +405,8 @@ impl TaintBuilder<'_> {
         }
         self.apply_resolved_callees(
             eid,
+            None,
+            TaintVal::CLEAN,
             &targets,
             None,
             &synth_args,
@@ -350,49 +417,9 @@ impl TaintBuilder<'_> {
             summaries,
             param_paths,
             expr_vals,
+            closure_envs,
             violations,
         )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "infix sink/sanitizer pre-check validates declared sinks and prelude sanitizers"
-    )]
-    fn check_infix_sink_or_sanitizer(
-        &mut self,
-        eid: ExprId,
-        op: SymId,
-        synth_args: &[CallArg; 2],
-        arg_vals: &[TaintVal; 2],
-        call_sp: Span,
-        in_cs: bool,
-        summaries: &[TaintSummary],
-        expr_vals: &DenseMap<u32, TaintVal>,
-        violations: Option<&mut Vec<TaintViolation>>,
-    ) -> Option<TaintVal> {
-        let name = self.interner.resolve(op)?;
-        if let Some(sink) = self.config.find_sink(name, false).cloned() {
-            let decl_nid = self.find_sink_decl_nid_by_name(name);
-            self.check_sink_call(
-                &sink, decl_nid, synth_args, arg_vals, call_sp, summaries, expr_vals, violations,
-            );
-            return None;
-        }
-        if is_builtin_or_unresolved_callee(self.resolved, eid)
-            && self.config.is_prelude_sanitizer(name)
-        {
-            let joined = arg_vals[0].join(arg_vals[1]);
-            if violations.is_some() {
-                self.record_prelude_sanitizer_use(name, call_sp, joined.effective());
-            }
-            let sec = if in_cs && self.config.strict_cryptosafe_secrets {
-                joined.secret
-            } else {
-                TaintSet::CLEAN
-            };
-            return Some(TaintVal::from_set(TaintSet::CLEAN, sec));
-        }
-        None
     }
 
     fn collect_hof_callbacks(
@@ -447,16 +474,4 @@ impl TaintBuilder<'_> {
         }
         (cb_indices, all_targets)
     }
-}
-
-enum HofCallback {
-    Node {
-        nid: usize,
-        lam_eid: Option<ExprId>,
-        arg_span: Span,
-    },
-    Sink {
-        name: String,
-        span: Span,
-    },
 }

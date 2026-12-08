@@ -16,33 +16,14 @@ use zed_syntax::ast::{CallArg, ExprId};
 
 use super::TaintSummary;
 use super::analyze::TaintBuilder;
+use super::closure_env::{ClosureEnvMap, ParamFnCall, ParamFnCallArg};
 use super::hof_carry::gather_call_arg;
 pub(super) use super::hof_carry::is_non_flow_leaf;
-use super::lattice::TaintSet;
 use super::param_flow::ParamPathBind;
 use super::sink_nested::MAX_FIELD_PATH_DEPTH;
 use super::sink_unresolved::MappedArgSlot;
 use super::sinks::TaintViolation;
 use super::transfer::TaintVal;
-
-/// Single argument inside a recorded call through a function-typed parameter.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct ParamFnCallArg {
-    pub(super) label: Option<SymId>,
-    pub(super) param_mask: u64,
-    pub(super) taint: TaintSet,
-}
-
-/// Records that a callable invokes its parameter `fn_param` (directly when
-/// `field_path` is empty, or via nested struct fields `(h.f)` / `(o.inner.f)`
-/// when non-empty) with argument list `args`, preserving labels for canonical
-/// slot assignment at caller sites (`O-B6`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct ParamFnCall {
-    pub(super) fn_param: usize,
-    pub(super) field_path: Vec<SymId>,
-    pub(super) args: Vec<ParamFnCallArg>,
-}
 
 impl TaintBuilder<'_> {
     /// Records direct or struct-field calls through a parameter value
@@ -176,7 +157,7 @@ impl TaintBuilder<'_> {
         );
     }
 
-    fn push_param_fn_call(&mut self, nid: usize, call: ParamFnCall) {
+    pub(super) fn push_param_fn_call(&mut self, nid: usize, call: ParamFnCall) {
         if let Some(seen) = self.node_param_fn_seen.get_mut(nid)
             && seen.insert(call.clone())
             && let Some(list) = self.node_param_fn_calls.get_mut(nid)
@@ -206,6 +187,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         expr_vals: &DenseMap<u32, TaintVal>,
+        closure_envs: &ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let has_callee = self
@@ -244,6 +226,7 @@ impl TaintBuilder<'_> {
                 summaries,
                 param_paths,
                 expr_vals,
+                closure_envs,
                 violations.as_deref_mut(),
             ));
         }
@@ -257,6 +240,7 @@ impl TaintBuilder<'_> {
                 summaries,
                 param_paths,
                 expr_vals,
+                closure_envs,
                 violations,
             ));
         }
@@ -277,6 +261,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         expr_vals: &DenseMap<u32, TaintVal>,
+        closure_envs: &ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let mut ret_out = TaintVal::CLEAN;
@@ -303,6 +288,7 @@ impl TaintBuilder<'_> {
                     summaries,
                     param_paths,
                     expr_vals,
+                    closure_envs,
                     violations.as_deref_mut(),
                 ));
             }
@@ -314,7 +300,7 @@ impl TaintBuilder<'_> {
         clippy::too_many_arguments,
         reason = "dispatches recorded parameter calls across matching slots and joins callback return taint"
     )]
-    fn dispatch_param_fn_call(
+    pub(super) fn dispatch_param_fn_call(
         &mut self,
         call: &ParamFnCall,
         slots: &[MappedArgSlot],
@@ -323,6 +309,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         expr_vals: &DenseMap<u32, TaintVal>,
+        closure_envs: &ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let range = if call.fn_param == 63 {
@@ -334,15 +321,21 @@ impl TaintBuilder<'_> {
         };
         let mut out = TaintVal::CLEAN;
         for fn_slot in &slots[range] {
-            out = out.join(self.dispatch_param_fn_slot(
+            let resolved_args: Vec<(Option<SymId>, TaintVal, Option<ExprId>, Span)> = call
+                .args
+                .iter()
+                .map(|a| gather_call_arg(a, slots, fn_slot.span))
+                .collect();
+            out = out.join(self.dispatch_resolved_param_fn_slot(
                 call,
                 fn_slot,
-                slots,
+                &resolved_args,
                 flows_ret,
                 in_cs,
                 summaries,
                 param_paths,
                 expr_vals,
+                closure_envs,
                 violations.as_deref_mut(),
             ));
         }
@@ -351,25 +344,21 @@ impl TaintBuilder<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "dispatches a concrete mapped callee slot against sinks, wrappers, and forwarded HOF chains"
+        reason = "dispatches a concrete mapped callee slot against sinks, wrappers, closure envs, and forwarded HOF chains"
     )]
-    fn dispatch_param_fn_slot(
+    pub(super) fn dispatch_resolved_param_fn_slot(
         &mut self,
         call: &ParamFnCall,
         fn_slot: &MappedArgSlot,
-        slots: &[MappedArgSlot],
+        resolved_args: &[(Option<SymId>, TaintVal, Option<ExprId>, Span)],
         flows_ret: bool,
         in_cs: bool,
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         expr_vals: &DenseMap<u32, TaintVal>,
+        closure_envs: &ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
-        let resolved_args: Vec<(Option<SymId>, TaintVal, Option<ExprId>, Span)> = call
-            .args
-            .iter()
-            .map(|a| gather_call_arg(a, slots, fn_slot.span))
-            .collect();
         let labels: Vec<Option<SymId>> = resolved_args.iter().map(|a| a.0).collect();
 
         let mut sink_names = Vec::new();
@@ -384,7 +373,7 @@ impl TaintBuilder<'_> {
             self.check_hof_sink_call(
                 sink_name,
                 &labels,
-                &resolved_args,
+                resolved_args,
                 fn_slot.span,
                 summaries,
                 expr_vals,
@@ -395,7 +384,7 @@ impl TaintBuilder<'_> {
             self.maybe_forward_slot_call(
                 fn_slot,
                 &call.field_path,
-                &resolved_args,
+                resolved_args,
                 param_paths,
                 expr_vals,
             );
@@ -411,17 +400,20 @@ impl TaintBuilder<'_> {
             self.check_hof_target_contract(
                 target_nid as usize,
                 &labels,
-                &resolved_args,
+                resolved_args,
                 summaries,
                 violations.as_deref_mut(),
             );
             if flows_ret {
                 cb_ret = cb_ret.join(self.eval_hof_callback_ret_val(
                     target_nid as usize,
+                    fn_slot.expr,
+                    fn_slot.val,
                     &labels,
-                    &resolved_args,
+                    resolved_args,
                     in_cs,
                     summaries,
+                    closure_envs,
                 ));
             }
         }

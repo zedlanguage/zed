@@ -9,18 +9,19 @@ use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{CallArg, Expr, ExprId, Param, RecordField};
-
-use crate::erased::supplied_struct_fields;
+use zed_syntax::ast::{BindTarget, CallArg, Expr, ExprId, InitTarget, Param, PatId, RecordField};
 
 use super::TaintSummary;
 use super::analyze::{CallableMeta, ParamTaintInfo, TaintBuilder, TaintNodeKey};
-use super::hof_carry::{OuterCaptures, param_bit};
+use super::closure_env::ClosureEnvMap;
+use super::hof_carry::OuterCaptures;
 use super::lattice::TaintSet;
 use super::param_flow::ParamPathBind;
 use super::sink_demand::map_call_arg_param_indices;
 use super::sinks::{TaintViolation, make_param_violation};
-use super::transfer::{TaintVal, extract_ast_type_taint, extract_secret_subset};
+use super::transfer::{
+    TaintVal, collect_pat_binders, extract_ast_type_taint, extract_secret_subset,
+};
 
 impl TaintBuilder<'_> {
     pub(super) fn build_param_infos(
@@ -182,41 +183,6 @@ impl TaintBuilder<'_> {
         })
     }
 
-    /// Interns a synthetic callable node for a direct struct field default expression.
-    pub(super) fn intern_struct_field_default_node(
-        &mut self,
-        struct_sym: SymId,
-        field_sym: SymId,
-        def_expr: ExprId,
-        declared_taint: Option<TaintSet>,
-        field_span: Span,
-        in_cs: bool,
-    ) -> u32 {
-        let sname = self.interner.resolve(struct_sym).unwrap_or("struct");
-        let fname = self.interner.resolve(field_sym).unwrap_or("field");
-        let name = format!("{sname}.{fname}");
-        let span = self.ast.expr_span(def_expr).unwrap_or(field_span);
-        let nid = self.intern_node(CallableMeta {
-            key: TaintNodeKey::StructFieldDefault(struct_sym, field_sym),
-            name,
-            span,
-            body: Some(def_expr),
-            extra_exprs: Vec::new(),
-            params: Vec::new(),
-            is_value_bind: false,
-            is_sanitizer: false,
-            in_cryptosafe: in_cs,
-            is_foreign_source: false,
-            declared_annot_taint: None,
-            declared_ret_taint: declared_taint,
-            ret_span: field_span,
-        });
-        self.flows
-            .struct_default_nodes
-            .insert((struct_sym, field_sym), nid);
-        nid
-    }
-
     /// Wires call-graph edges from `caller` to synthetic parameter-default nodes
     /// for any parameter of `callee_nid` omitted by `args`.
     pub(super) fn wire_omitted_param_default_edges(
@@ -242,74 +208,6 @@ impl TaintBuilder<'_> {
                 gb.add_edge(caller, DsNodeId(dnid));
             }
         }
-    }
-
-    /// Wires call-graph edges from `caller` to omitted struct field default
-    /// nodes (including fields inherited through `StructField::Import`).
-    pub(super) fn wire_omitted_struct_default_edges(
-        &self,
-        callee: ExprId,
-        args: &[CallArg],
-        caller: DsNodeId,
-        gb: &mut DiGraphBuilder,
-    ) {
-        let Some(Expr::Name(s)) = self.ast.expr(callee) else {
-            return;
-        };
-        let Some(order) = self.flows.struct_field_order.get(s) else {
-            return;
-        };
-        let supplied = supplied_struct_fields(order, args);
-        for &fname in order {
-            if !supplied.contains(&fname)
-                && let Some(&origin) = self.flows.struct_field_origin.get(&(*s, fname))
-                && let Some(&dnid) = self.flows.struct_default_nodes.get(&origin)
-            {
-                gb.add_edge(caller, DsNodeId(dnid));
-            }
-        }
-    }
-
-    /// Joins taint summaries of all omitted struct field defaults (including
-    /// imported struct fields) at a struct constructor call `S(args...)`.
-    pub(super) fn eval_struct_ctor_omitted_defaults(
-        &self,
-        callee: ExprId,
-        args: &[CallArg],
-        summaries: &[TaintSummary],
-    ) -> TaintVal {
-        let Some(Expr::Name(s)) = self.ast.expr(callee) else {
-            return TaintVal::CLEAN;
-        };
-        let Some(order) = self.flows.struct_field_order.get(s) else {
-            return TaintVal::CLEAN;
-        };
-        let supplied = supplied_struct_fields(order, args);
-        let mut out = TaintVal::CLEAN;
-        for &fname in order {
-            if !supplied.contains(&fname)
-                && let Some(&origin) = self.flows.struct_field_origin.get(&(*s, fname))
-                && let Some(&dnid) = self.flows.struct_default_nodes.get(&origin)
-            {
-                out = out.join(self.default_node_val(dnid as usize, summaries));
-            }
-        }
-        out
-    }
-
-    /// Converts a synthetic default node's summary (and any captured enclosing
-    /// parameter mask) into a [`TaintVal`] in the current caller's context.
-    pub(super) fn default_node_val(&self, dnid: usize, summaries: &[TaintSummary]) -> TaintVal {
-        let sum = summaries[dnid];
-        let mut tv = TaintVal {
-            val: sum.value_taint,
-            domain: sum.domain_taint,
-            secret: sum.secret_taint,
-            param_mask: 0,
-            outer: OuterCaptures::EMPTY,
-        };
-        self.apply_captured_outer(dnid, &mut tv);
-        tv
     }
 
     /// Reports a declared taint-bound violation on a `ParamDefault` or
@@ -415,40 +313,44 @@ impl TaintBuilder<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "unresolved call fallback records param calls, HOF sinks, and omitted struct defaults"
+        reason = "unresolved call fallback checks HOF sinks and omitted struct defaults"
     )]
     pub(super) fn eval_unresolved_call_taint(
         &mut self,
         call_eid: ExprId,
         callee: ExprId,
+        callee_val: TaintVal,
         args: &[CallArg],
         arg_vals: &[TaintVal],
         joined_args: TaintVal,
+        in_cs: bool,
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         expr_vals: &DenseMap<u32, TaintVal>,
-        violations: Option<&mut Vec<TaintViolation>>,
+        closure_envs: &mut ClosureEnvMap,
+        mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
-        let callee_val = self.live_val(callee, expr_vals);
-        if let Some((pmask, fpath)) =
-            self.extract_param_field_access(callee, param_paths, expr_vals)
-        {
-            self.record_param_fn_call(pmask, fpath, args, arg_vals);
-        } else if let Some(cur_nid) = self.cur_eval_nid
-            && let Some(r) = self
-                .eval_expr_flow_in(callee, Some(cur_nid))
-                .param_refs
-                .into_iter()
-                .find(|r| r.owner_nid == cur_nid)
-        {
-            self.record_param_fn_call(param_bit(r.param_idx), r.src_path, args, arg_vals);
-        } else {
-            self.record_param_fn_call(callee_val.param_mask, Vec::new(), args, arg_vals);
-        }
         self.check_unresolved_hof_sink_args(
-            call_eid, None, args, arg_vals, summaries, expr_vals, violations,
+            call_eid,
+            None,
+            args,
+            arg_vals,
+            summaries,
+            expr_vals,
+            violations.as_deref_mut(),
         );
-        let omitted_defaults = self.eval_struct_ctor_omitted_defaults(callee, args, summaries);
+        let omitted_defaults = self.eval_struct_ctor_omitted_defaults(
+            call_eid,
+            callee,
+            args,
+            arg_vals,
+            in_cs,
+            summaries,
+            param_paths,
+            expr_vals,
+            closure_envs,
+            violations,
+        );
         callee_val.join(joined_args).join(omitted_defaults)
     }
 
@@ -482,4 +384,95 @@ fn collect_mapped_outer_pmask(sum: &TaintSummary, mapped: &[(usize, TaintVal)]) 
         }
     }
     out
+}
+
+impl<'a> TaintBuilder<'a> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "initial statement binder updates local taint, capture flow, and closure environments"
+    )]
+    pub(super) fn bind_initial_target(
+        &mut self,
+        target: &InitTarget,
+        value: ExprId,
+        sp: Span,
+        tv: TaintVal,
+        locals: &mut FastHashMap<DefId, TaintVal>,
+        local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
+        closure_envs: &mut ClosureEnvMap,
+    ) {
+        match target {
+            InitTarget::Typed { name, .. } => {
+                if let Some(&d) = self.binder_defs.get(&(*name, sp)) {
+                    self.insert_local_taint(d, tv, false, locals, local_by_name);
+                    self.record_local_capture_flow(d, tv);
+                    closure_envs.copy_expr_to_local(value, d);
+                }
+            }
+            InitTarget::Names(vs) => {
+                let syms = vs.clone();
+                for sym in syms {
+                    if let Some(&d) = self.binder_defs.get(&(sym, sp)) {
+                        self.insert_local_taint(d, tv, false, locals, local_by_name);
+                        self.record_local_capture_flow(d, tv);
+                        closure_envs.copy_expr_to_local(value, d);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "match arm binder updates local taint, capture flows, param paths, and closure environments"
+    )]
+    pub(super) fn bind_match_arm_locals(
+        &mut self,
+        pat: PatId,
+        src: ExprId,
+        expr_vals: &DenseMap<u32, TaintVal>,
+        locals: &mut FastHashMap<DefId, TaintVal>,
+        local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
+        param_paths: &mut FastHashMap<DefId, ParamPathBind>,
+        closure_envs: &mut ClosureEnvMap,
+    ) {
+        let tv = expr_vals.get(src.0).copied().unwrap_or(TaintVal::CLEAN);
+        let mut binders = Vec::new();
+        collect_pat_binders(self.ast, pat, &mut binders);
+        for (sym, sp) in binders {
+            if let Some(&d) = self.binder_defs.get(&(sym, sp)) {
+                self.insert_local_taint(d, tv, false, locals, local_by_name);
+                self.record_local_capture_flow(d, tv);
+                closure_envs.copy_expr_to_local(src, d);
+            }
+        }
+        self.bind_match_param_paths(pat, src, param_paths, expr_vals);
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "for-generator binder updates local taint, capture flows, and closure environments"
+    )]
+    pub(super) fn bind_for_gen_locals(
+        &mut self,
+        binders: &[BindTarget],
+        iter: ExprId,
+        span: Span,
+        expr_vals: &DenseMap<u32, TaintVal>,
+        locals: &mut FastHashMap<DefId, TaintVal>,
+        local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
+        closure_envs: &mut ClosureEnvMap,
+    ) {
+        let tv = expr_vals.get(iter.0).copied().unwrap_or(TaintVal::CLEAN);
+        for b in binders {
+            if let BindTarget::Name(sym) = b
+                && let Some(&d) = self.binder_defs.get(&(*sym, span))
+            {
+                self.insert_local_taint(d, tv, false, locals, local_by_name);
+                self.record_local_capture_flow(d, tv);
+                closure_envs.copy_expr_to_local(iter, d);
+            }
+        }
+    }
 }

@@ -92,6 +92,21 @@ fn gen_taint_chain_source(n: usize) -> String {
     src
 }
 
+fn gen_taint_top_down_chain_source(n: usize) -> String {
+    let mut src = String::with_capacity(n.saturating_mul(110).saturating_add(128));
+    for i in 0..n.saturating_sub(1) {
+        let next = i + 1;
+        let _ = writeln!(src, "td_{i}(x: Utf8String) -> Utf8String = td_{next}(x);");
+    }
+    let last = n.saturating_sub(1);
+    let _ = writeln!(src, "td_{last}(x: Utf8String) -> Utf8String = x;");
+    let _ = writeln!(
+        src,
+        "td_driver(u: Utf8String with taint(#untrusted)) -> Utf8String = sqlQuery(\"SELECT $1\", td_0(u));"
+    );
+    src
+}
+
 fn gen_order_cap_chain_source(n: usize) -> String {
     let mut src = String::with_capacity(n.saturating_mul(240).saturating_add(256));
     src.push_str(
@@ -195,6 +210,28 @@ fn r6_taint_order_cap_pmu_scaling_and_negative_controls() -> TestRes {
     )?;
     eprintln!("{taint_rep:?}");
     assert_linear(&taint_rep, BytesExpectation::MustAllocate)?;
+
+    // 1b. `O(V + E)` top-down call chain (`td_0 -> td_1 -> ... -> td_{n-1}`, `R6-R7-U7`).
+    let td_rep = check_scaling_fresh(
+        "r6_taint_top_down_chain_128_to_1024",
+        128,
+        3,
+        |n| prepare_unit(&gen_taint_top_down_chain_source(n)),
+        |(parsed, resolved, typed, interner)| {
+            let table = analyze_unit_taint_with_config(
+                &parsed.arena,
+                &parsed.top_decls,
+                &resolved,
+                Some(&typed.selected_calls),
+                &typed.effects,
+                &interner,
+                &taint_cfg,
+            );
+            black_box((table, parsed, resolved, typed, interner))
+        },
+    )?;
+    eprintln!("{td_rep:?}");
+    assert_linear(&td_rep, BytesExpectation::MustAllocate)?;
 
     // 2. `O(V + E)` order-preservation, `@nonblocking`, and capability checking (`128 -> 1024`).
     let oc_cfg = OrderCapConfig {

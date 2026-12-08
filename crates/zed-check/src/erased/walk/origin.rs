@@ -8,6 +8,8 @@ use zed_syntax::ast::{
     AstArena, CallArg, DeclId, DisplayExpr, Expr, ExprId, Param, Type, TypeArg, TypeId,
 };
 
+use crate::struct_import::ScopedStructMap;
+
 pub(in super::super) use super::super::nested_decls::resolve_fn_type_aliases;
 use super::block_origin::{
     has_omitted_record_impure_arrow_default, has_unsupplied_impure_arrow_default,
@@ -41,11 +43,13 @@ impl CallableOrigin {
     }
 }
 
-/// Returns `true` iff `root` is or contains a function arrow type (`Type::Arrow`),
-/// resolving known unit-level function type aliases iteratively.
+/// Returns `true` iff `root` is or contains a function arrow type (`Type::Arrow`)
+/// or inferred placeholder (`Type::Infer`), resolving unit/scoped struct types
+/// and type aliases iteratively.
 pub(in super::super) fn type_contains_arrow(
     ast: &AstArena,
     index: &ErasedIndex,
+    struct_scope: Option<&ScopedStructMap>,
     root: TypeId,
 ) -> bool {
     let mut stack = vec![root];
@@ -54,20 +58,14 @@ pub(in super::super) fn type_contains_arrow(
             continue;
         };
         match ty {
-            Type::Arrow { .. } => return true,
+            Type::Arrow { .. } | Type::Infer => return true,
             Type::Name(path) => {
-                if path
-                    .last()
-                    .is_some_and(|s| index.fn_type_aliases.contains(s))
-                {
+                if name_has_arrow(index, struct_scope, path.last().copied()) {
                     return true;
                 }
             }
             Type::Apply { path, args } => {
-                if path
-                    .last()
-                    .is_some_and(|s| index.fn_type_aliases.contains(s))
-                {
+                if name_has_arrow(index, struct_scope, path.last().copied()) {
                     return true;
                 }
                 push_type_args(args, &mut stack);
@@ -94,6 +92,22 @@ pub(in super::super) fn type_contains_arrow(
     false
 }
 
+fn name_has_arrow(
+    index: &ErasedIndex,
+    struct_scope: Option<&ScopedStructMap>,
+    sym: Option<SymId>,
+) -> bool {
+    let Some(s) = sym else {
+        return false;
+    };
+    if let Some(scope) = struct_scope
+        && let Some(did) = scope.get(s)
+    {
+        return index.arrow_struct_decls.contains(&did);
+    }
+    index.fn_type_aliases.contains(&s)
+}
+
 pub(in super::super) fn push_type_args(args: &[TypeArg], stack: &mut Vec<TypeId>) {
     for a in args {
         stack.push(a.ty);
@@ -101,18 +115,22 @@ pub(in super::super) fn push_type_args(args: &[TypeArg], stack: &mut Vec<TypeId>
 }
 
 /// Determines the default [`CallableOrigin`] of a parameter declaration.
+/// Untyped lambda parameters (`param.ty.is_none()`) fail closed as [`CallableOrigin::UnknownFn`]
+/// (`R6-R7-U3`).
 pub(in super::super) fn param_origin(
     ast: &AstArena,
     index: &ErasedIndex,
+    struct_scope: &ScopedStructMap,
     param: &Param,
+    is_lambda: bool,
 ) -> CallableOrigin {
-    if param
-        .ty
-        .is_some_and(|tid| type_contains_arrow(ast, index, tid))
-    {
-        CallableOrigin::UnknownFn
-    } else {
-        CallableOrigin::UnknownParam
+    match param.ty {
+        None if is_lambda => CallableOrigin::UnknownFn,
+        None => CallableOrigin::UnknownParam,
+        Some(tid) if type_contains_arrow(ast, index, Some(struct_scope), tid) => {
+            CallableOrigin::UnknownFn
+        }
+        Some(_) => CallableOrigin::UnknownParam,
     }
 }
 
@@ -413,10 +431,11 @@ fn step_call_origin(
                 .join(CallableOrigin::UnknownParam)
         }
         Some(Expr::Name(sym)) => {
-            let is_ctor =
-                !state.var_structs.contains_key(sym) && state.index.struct_names.contains(sym);
-            let base = if is_ctor {
-                if has_unsupplied_impure_arrow_default(state.index, *sym, args) {
+            let ctor_decl = (!state.var_structs.contains_key(sym))
+                .then(|| state.struct_scope.get(*sym))
+                .flatten();
+            let base = if let Some(decl_id) = ctor_decl {
+                if has_unsupplied_impure_arrow_default(state.index, decl_id, args) {
                     CallableOrigin::Impure
                 } else {
                     CallableOrigin::KnownPure
@@ -453,18 +472,18 @@ pub(super) fn collect_arg_origins(
 
 pub(super) fn record_target_has_impure_default(
     state: &WalkState<'_>,
-    explicit_struct: Option<SymId>,
+    explicit_struct: Option<DeclId>,
     value: ExprId,
 ) -> bool {
-    explicit_struct.is_some_and(|s| match state.ast.expr(value) {
+    explicit_struct.is_some_and(|d| match state.ast.expr(value) {
         Some(Expr::Record(fields)) => {
-            has_omitted_record_impure_arrow_default(state.index, s, fields)
+            has_omitted_record_impure_arrow_default(state.index, d, fields)
         }
         Some(Expr::Display(DisplayExpr::Empty)) => {
-            has_omitted_record_impure_arrow_default(state.index, s, &[])
+            has_omitted_record_impure_arrow_default(state.index, d, &[])
         }
         Some(Expr::Block { stmts, tail: None }) if stmts.is_empty() => {
-            has_omitted_record_impure_arrow_default(state.index, s, &[])
+            has_omitted_record_impure_arrow_default(state.index, d, &[])
         }
         _ => false,
     })

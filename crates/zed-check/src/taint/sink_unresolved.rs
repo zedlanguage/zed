@@ -15,9 +15,7 @@ use super::sink_demand::map_call_arg_param_indices;
 use super::sink_nested::ExprFlowVal;
 use super::sinks::TaintViolation;
 use super::transfer::TaintVal;
-use super::{
-    TaintSummary, merge_path_entries, merge_strings, merge_u32s, push_unique_str, push_unique_u32,
-};
+use super::{TaintSummary, merge_strings, merge_u32s, push_unique_str, push_unique_u32};
 
 #[derive(Clone)]
 pub(super) struct MappedArgSlot {
@@ -392,10 +390,10 @@ impl TaintBuilder<'_> {
                 merge_u32s(&mut out.fns, f);
             }
             if let Some(fs) = self.flows.fn_ret_field_sinks.get(&cnid) {
-                merge_path_entries(&mut out.field_sinks, fs);
+                out.field_sinks.merge_entries(fs);
             }
             if let Some(ff) = self.flows.fn_ret_field_fns.get(&cnid) {
-                merge_path_entries(&mut out.field_fns, ff);
+                out.field_fns.merge_entries(ff);
             }
         }
         out
@@ -406,7 +404,7 @@ impl TaintBuilder<'_> {
     pub(super) fn collect_expr_all_fn_nids(&self, eid: ExprId, out: &mut Vec<u32>) {
         let flow = self.eval_expr_flow(eid);
         merge_u32s(out, &flow.fns);
-        for (_, fv) in &flow.field_fns {
+        for (_, fv) in flow.field_fns.iter() {
             merge_u32s(out, fv);
         }
     }
@@ -428,18 +426,10 @@ impl TaintBuilder<'_> {
         };
         let mut combined = slot.src_path.clone();
         combined.extend_from_slice(field_path);
-        for (_, sv) in flow
-            .field_sinks
-            .iter()
-            .filter(|(p, _)| p.as_slice() == combined.as_slice())
-        {
+        if let Some(sv) = flow.field_sinks.get(&combined) {
             merge_strings(sinks_out, sv);
         }
-        for (_, fv) in flow
-            .field_fns
-            .iter()
-            .filter(|(p, _)| p.as_slice() == combined.as_slice())
-        {
+        if let Some(fv) = flow.field_fns.get(&combined) {
             merge_u32s(fns_out, fv);
         }
     }

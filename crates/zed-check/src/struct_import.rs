@@ -1,17 +1,24 @@
-//! Strictly iterative, cycle-safe `StructField::Import` structural flattening
-//! shared across `@erased`, `callLocation`, and `taint` passes (`design/04-01 §4.2`).
+//! Strictly iterative, lexically scoped, cycle-safe `StructField::Import`
+//! structural flattening keyed by canonical `DeclId` and shared across
+//! `@erased`, `callLocation`, and `taint` passes (`design/04-01 §4.2`).
 
 #![forbid(unsafe_code)]
+
+mod collect;
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_span::Span;
-use zed_syntax::ast::{Annot, AstArena, CallArg, Decl, DeclId, ExprId, Param, StructField, TypeId};
+use zed_syntax::ast::{Annot, AstArena, Decl, DeclId, ExprId, Stmt, StmtId, StructField, TypeId};
+
+use self::collect::{peel_annots, push_decl_exprs, resolve_direct_imports, step_collect_expr};
 
 /// Single flattened `struct` field after iterative `StructField::Import` expansion.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FlattenedStructField {
-    /// Struct declaration that directly owns this typed field and its default.
+    /// Canonical inner `Decl::Struct` ID that directly owns this field and default.
+    pub(crate) owner_decl: DeclId,
+    /// Struct name of `owner_decl`.
     pub(crate) owner_struct: SymId,
     /// Whether declared `local`.
     pub(crate) local: bool,
@@ -19,7 +26,7 @@ pub(crate) struct FlattenedStructField {
     pub(crate) name: SymId,
     /// Field AST type.
     pub(crate) ty: TypeId,
-    /// Optional default initializer expression owned by `owner_struct`.
+    /// Optional default initializer expression owned by `owner_decl`.
     pub(crate) default: Option<ExprId>,
     /// Source span of the field declaration.
     pub(crate) span: Span,
@@ -27,121 +34,251 @@ pub(crate) struct FlattenedStructField {
     pub(crate) from_import: bool,
 }
 
-struct StructEntry<'a> {
-    annots: Vec<Annot>,
-    fields: &'a [StructField],
+/// Undo-logged lexical `SymId -> DeclId` map tracking in-scope `Decl::Struct`
+/// declarations across unit and block scopes in `O(1)` per binding.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScopedStructMap {
+    map: FastHashMap<SymId, DeclId>,
+    undo: Vec<(SymId, Option<DeclId>)>,
+    marks: Vec<usize>,
 }
 
-/// Unit-wide index of top-level `Decl::Struct` declarations supporting
-/// iterative, cycle-safe `O(V + E)` structural import expansion.
+impl ScopedStructMap {
+    /// Seeds a lexical struct scope from unit top-level `Decl::Struct` declarations.
+    #[must_use]
+    pub(crate) fn from_top(top_by_name: &FastHashMap<SymId, DeclId>) -> Self {
+        Self {
+            map: top_by_name.clone(),
+            undo: Vec::new(),
+            marks: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push_scope(&mut self) {
+        self.marks.push(self.undo.len());
+    }
+
+    pub(crate) fn pop_scope(&mut self) {
+        let Some(mark) = self.marks.pop() else {
+            return;
+        };
+        while self.undo.len() > mark {
+            if let Some((sym, prev)) = self.undo.pop() {
+                match prev {
+                    Some(d) => {
+                        self.map.insert(sym, d);
+                    }
+                    None => {
+                        self.map.remove(&sym);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn bind(&mut self, name: SymId, decl_id: DeclId) {
+        let prev = self.map.insert(name, decl_id);
+        self.undo.push((name, prev));
+    }
+
+    /// Binds every direct `Stmt::Decl` in `stmts` whose peeled declaration is
+    /// `Decl::Struct` into the current lexical scope.
+    pub(crate) fn bind_block_structs(&mut self, ast: &AstArena, stmts: &[StmtId]) {
+        for &sid in stmts {
+            if let Some(Stmt::Decl(raw_id)) = ast.stmt(sid)
+                && let Some((name, inner_id)) = peel_struct_decl_name(ast, *raw_id)
+            {
+                self.bind(name, inner_id);
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn get(&self, name: SymId) -> Option<DeclId> {
+        self.map.get(&name).copied()
+    }
+}
+
+/// Peels any `Decl::Annotated` wrappers and returns `(struct_name, inner_decl_id)`
+/// when the inner declaration is `Decl::Struct`.
+#[must_use]
+pub(crate) fn peel_struct_decl_name(ast: &AstArena, mut cur: DeclId) -> Option<(SymId, DeclId)> {
+    while let Some(Decl::Annotated { decl, .. }) = ast.decl(cur) {
+        cur = *decl;
+    }
+    match ast.decl(cur) {
+        Some(Decl::Struct { name, .. }) => Some((*name, cur)),
+        _ => None,
+    }
+}
+
+struct StructEntry<'a> {
+    name: SymId,
+    annots: Vec<Annot>,
+    fields: &'a [StructField],
+    import_slots: Vec<Option<DeclId>>,
+    direct_imports: Vec<DeclId>,
+}
+
+/// Unit-wide lexically scoped index of all top-level and nested `Decl::Struct`
+/// declarations keyed by canonical inner `DeclId`.
 pub(crate) struct UnitStructTable<'a> {
-    entries: FastHashMap<SymId, StructEntry<'a>>,
+    entries: FastHashMap<DeclId, StructEntry<'a>>,
+    top_by_name: FastHashMap<SymId, DeclId>,
+    decl_order: Vec<DeclId>,
+}
+
+enum CollectTask {
+    Decl(DeclId),
+    Expr(ExprId),
+    PopScope,
 }
 
 impl<'a> UnitStructTable<'a> {
-    /// Indexes every top-level `Decl::Struct` declaration in `top_decls`.
+    /// Indexes every top-level and block-local `Decl::Struct` in `top_decls`,
+    /// resolving each `StructField::Import` in its lexical declaration scope.
     #[must_use]
-    pub(crate) fn from_top_decls(ast: &'a AstArena, top_decls: &[DeclId]) -> Self {
-        let mut entries = FastHashMap::default();
+    pub(crate) fn from_unit(ast: &'a AstArena, top_decls: &[DeclId]) -> Self {
+        let mut entries: FastHashMap<DeclId, StructEntry<'a>> = FastHashMap::default();
+        let mut top_by_name: FastHashMap<SymId, DeclId> = FastHashMap::default();
+        let mut decl_order: Vec<DeclId> = Vec::new();
+        let mut scope = ScopedStructMap::default();
+
         for &raw_id in top_decls {
-            let mut annots = Vec::new();
-            let mut cur = raw_id;
-            while let Some(Decl::Annotated { annots: a, decl }) = ast.decl(cur) {
-                annots.extend(a.iter().cloned());
-                cur = *decl;
-            }
-            if let Some(Decl::Struct { name, fields, .. }) = ast.decl(cur) {
-                entries.insert(*name, StructEntry { annots, fields });
+            if let Some((name, inner_id)) = peel_struct_decl_name(ast, raw_id) {
+                top_by_name.insert(name, inner_id);
+                scope.bind(name, inner_id);
             }
         }
-        Self { entries }
+
+        let mut stack: Vec<CollectTask> = top_decls
+            .iter()
+            .rev()
+            .map(|&d| CollectTask::Decl(d))
+            .collect();
+        let mut kids: Vec<ExprId> = Vec::new();
+
+        while let Some(task) = stack.pop() {
+            match task {
+                CollectTask::PopScope => scope.pop_scope(),
+                CollectTask::Decl(raw_id) => {
+                    let (annots, inner_id) = peel_annots(ast, raw_id);
+                    let Some(decl) = ast.decl(inner_id) else {
+                        continue;
+                    };
+                    if let Decl::Struct { name, fields, .. } = decl {
+                        let (import_slots, direct_imports) = resolve_direct_imports(fields, &scope);
+                        if !entries.contains_key(&inner_id) {
+                            decl_order.push(inner_id);
+                        }
+                        entries.insert(
+                            inner_id,
+                            StructEntry {
+                                name: *name,
+                                annots,
+                                fields,
+                                import_slots,
+                                direct_imports,
+                            },
+                        );
+                    }
+                    push_decl_exprs(decl, &mut stack);
+                }
+                CollectTask::Expr(eid) => {
+                    step_collect_expr(ast, eid, &mut scope, &mut stack, &mut kids);
+                }
+            }
+        }
+
+        Self {
+            entries,
+            top_by_name,
+            decl_order,
+        }
     }
 
-    /// Returns the leading annotations attached to `struct_name`, if declared.
     #[must_use]
-    pub(crate) fn annots(&self, struct_name: SymId) -> &[Annot] {
+    pub(crate) fn decl_order(&self) -> &[DeclId] {
+        &self.decl_order
+    }
+
+    #[must_use]
+    pub(crate) fn top_by_name(&self) -> &FastHashMap<SymId, DeclId> {
+        &self.top_by_name
+    }
+
+    #[must_use]
+    pub(crate) fn name(&self, decl_id: DeclId) -> Option<SymId> {
+        self.entries.get(&decl_id).map(|e| e.name)
+    }
+
+    /// Returns the leading annotations attached to `decl_id`, if declared.
+    #[must_use]
+    pub(crate) fn annots(&self, decl_id: DeclId) -> &[Annot] {
         self.entries
-            .get(&struct_name)
+            .get(&decl_id)
             .map_or(&[][..], |e| e.annots.as_slice())
     }
 
-    /// Returns direct single-segment `StructField::Import` targets declared on
-    /// `struct_name` that resolve to a struct in this table.
+    /// Returns direct single-segment `StructField::Import` target `DeclId`s
+    /// resolved in `decl_id`'s lexical scope.
     #[must_use]
-    pub(crate) fn direct_imports(&self, struct_name: SymId) -> Vec<SymId> {
-        let Some(entry) = self.entries.get(&struct_name) else {
-            return Vec::new();
-        };
-        entry
-            .fields
-            .iter()
-            .filter_map(|f| match f {
-                StructField::Import { path, .. }
-                    if path.len() == 1 && self.entries.contains_key(&path[0]) =>
-                {
-                    Some(path[0])
-                }
-                _ => None,
-            })
-            .collect()
+    pub(crate) fn direct_imports(&self, decl_id: DeclId) -> &[DeclId] {
+        self.entries
+            .get(&decl_id)
+            .map_or(&[][..], |e| e.direct_imports.as_slice())
     }
 
-    /// Iteratively expands `StructField::Import` chains for `root_name` in
-    /// canonical first-seen declaration order (`record.rs:313-339, 378`),
-    /// resolving each imported struct's own direct overrides before merging into
-    /// its importer while guarding cycles and diamonds.
+    /// Iteratively expands `StructField::Import` chains for `root_decl` bottom-up
+    /// in canonical declaration order matching `record.rs`, guarding cycles/diamonds.
     #[must_use]
-    pub(crate) fn expand_fields(&self, root_name: SymId) -> Vec<FlattenedStructField> {
-        if !self.entries.contains_key(&root_name) {
+    pub(crate) fn expand_fields(&self, root_decl: DeclId) -> Vec<FlattenedStructField> {
+        if !self.entries.contains_key(&root_decl) {
             return Vec::new();
         }
-        let mut resolved: FastHashMap<SymId, Vec<FlattenedStructField>> = FastHashMap::default();
-        let mut active: FastHashSet<SymId> = FastHashSet::default();
-        let mut work = vec![(root_name, false)];
+        let mut resolved: FastHashMap<DeclId, Vec<FlattenedStructField>> = FastHashMap::default();
+        let mut active: FastHashSet<DeclId> = FastHashSet::default();
+        let mut work = vec![(root_decl, false)];
 
-        while let Some((name, ready)) = work.pop() {
-            if resolved.contains_key(&name) {
+        while let Some((did, ready)) = work.pop() {
+            if resolved.contains_key(&did) {
                 continue;
             }
             if !ready {
-                if !active.insert(name) {
+                if !active.insert(did) {
                     continue;
                 }
-                work.push((name, true));
-                if let Some(entry) = self.entries.get(&name) {
-                    for field in entry.fields.iter().rev() {
-                        if let StructField::Import { path, .. } = field
-                            && path.len() == 1
+                work.push((did, true));
+                if let Some(entry) = self.entries.get(&did) {
+                    for &imp in entry.direct_imports.iter().rev() {
+                        if self.entries.contains_key(&imp)
+                            && !resolved.contains_key(&imp)
+                            && !active.contains(&imp)
                         {
-                            let imp = path[0];
-                            if self.entries.contains_key(&imp)
-                                && !resolved.contains_key(&imp)
-                                && !active.contains(&imp)
-                            {
-                                work.push((imp, false));
-                            }
+                            work.push((imp, false));
                         }
                     }
                 }
                 continue;
             }
-            active.remove(&name);
-            let flat = self.build_single_struct_fields(name, &resolved);
-            resolved.insert(name, flat);
+            active.remove(&did);
+            let flat = self.build_single_struct_fields(did, &resolved);
+            resolved.insert(did, flat);
         }
-        resolved.remove(&root_name).unwrap_or_default()
+        resolved.remove(&root_decl).unwrap_or_default()
     }
 
     fn build_single_struct_fields(
         &self,
-        name: SymId,
-        resolved: &FastHashMap<SymId, Vec<FlattenedStructField>>,
+        decl_id: DeclId,
+        resolved: &FastHashMap<DeclId, Vec<FlattenedStructField>>,
     ) -> Vec<FlattenedStructField> {
         let mut seen: FastHashMap<SymId, usize> = FastHashMap::default();
         let mut out: Vec<FlattenedStructField> = Vec::new();
-        let Some(entry) = self.entries.get(&name) else {
+        let Some(entry) = self.entries.get(&decl_id) else {
             return out;
         };
+        let mut imp_cursor = 0usize;
         for field in entry.fields {
             match field {
                 StructField::Typed {
@@ -154,7 +291,8 @@ impl<'a> UnitStructTable<'a> {
                     &mut seen,
                     &mut out,
                     FlattenedStructField {
-                        owner_struct: name,
+                        owner_decl: decl_id,
+                        owner_struct: entry.name,
                         local: *local,
                         name: *fname,
                         ty: *ty,
@@ -163,9 +301,11 @@ impl<'a> UnitStructTable<'a> {
                         from_import: false,
                     },
                 ),
-                StructField::Import { path, .. } => {
-                    if path.len() == 1
-                        && let Some(imp_fields) = resolved.get(&path[0])
+                StructField::Import { path, .. } if path.len() == 1 => {
+                    let slot = entry.import_slots.get(imp_cursor).copied().flatten();
+                    imp_cursor += 1;
+                    if let Some(imp_decl) = slot
+                        && let Some(imp_fields) = resolved.get(&imp_decl)
                     {
                         for ff in imp_fields {
                             let mut imported = *ff;
@@ -174,6 +314,7 @@ impl<'a> UnitStructTable<'a> {
                         }
                     }
                 }
+                StructField::Import { .. } => {}
             }
         }
         out
@@ -195,6 +336,7 @@ fn merge_flat_field(
         }
         if ff.default.is_some() && (!ff.from_import || existing.default.is_none()) {
             existing.default = ff.default;
+            existing.owner_decl = ff.owner_decl;
             existing.owner_struct = ff.owner_struct;
         }
     } else {
@@ -203,51 +345,11 @@ fn merge_flat_field(
     }
 }
 
-/// Assigns explicit `args` to `params` using canonical named-before-positional
-/// slot matching (`crate::calls::assign_arg_slots`): labeled arguments bind
-/// their named parameter first, and unlabeled arguments fill remaining unbound
-/// parameter slots left-to-right in `O(P + A)`.
-#[must_use]
-pub(crate) fn assign_param_call_args<'a>(
-    params: &[Param],
-    args: &'a [CallArg],
-) -> Vec<Option<&'a CallArg>> {
-    let mut slots: Vec<Option<&'a CallArg>> = vec![None; params.len()];
-    if args.iter().any(|a| a.label.is_some()) {
-        let mut by_name: FastHashMap<SymId, usize> = FastHashMap::default();
-        for (idx, p) in params.iter().enumerate() {
-            by_name.entry(p.name).or_insert(idx);
-        }
-        for arg in args {
-            if let Some(lbl) = arg.label
-                && let Some(&idx) = by_name.get(&lbl)
-                && slots[idx].is_none()
-            {
-                slots[idx] = Some(arg);
-            }
-        }
-    }
-    let mut next_free = 0usize;
-    for arg in args {
-        if arg.label.is_some() {
-            continue;
-        }
-        while next_free < slots.len() && slots[next_free].is_some() {
-            next_free += 1;
-        }
-        if next_free < slots.len() {
-            slots[next_free] = Some(arg);
-            next_free += 1;
-        }
-    }
-    slots
-}
-
 #[cfg(test)]
 mod tests {
     use zed_intern::Interner;
     use zed_span::FileId;
-    use zed_syntax::parse_module;
+    use zed_syntax::{ast::DeclId, parse_module};
 
     use super::UnitStructTable;
 
@@ -261,35 +363,50 @@ struct Right { import Base, dup: int = 4, extra: int = 5 }
 struct Combined { import Missing, import Left, import Right, base_v: int = 9 }
 struct CycA { import CycB, a: int = 1 }
 struct CycB { import CycA, b: int = 2 }
+other() -> int = { struct Base { w: int = 0 } Base().w };
 "#;
         let mut interner = Interner::new();
         let parsed = parse_module(FileId(0), src, &mut interner);
         assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
-        let table = UnitStructTable::from_top_decls(&parsed.arena, &parsed.top_decls);
+        let table = UnitStructTable::from_unit(&parsed.arena, &parsed.top_decls);
 
-        let missing = interner.intern("NoSuchStruct");
+        let missing = DeclId(u32::MAX);
         assert!(table.annots(missing).is_empty());
         assert!(table.expand_fields(missing).is_empty());
 
-        let base = interner.intern("Base");
-        assert_eq!(table.annots(base).len(), 1);
+        let base_sym = interner.intern("Base");
+        let base_decl = table.top_by_name().get(&base_sym).copied();
+        assert!(base_decl.is_some());
+        if let Some(d) = base_decl {
+            assert_eq!(table.annots(d).len(), 1);
+            assert_eq!(table.name(d), Some(base_sym));
+        }
 
-        let combined = interner.intern("Combined");
-        let combined_fields = table.expand_fields(combined);
-        let names: Vec<&str> = combined_fields
-            .iter()
-            .filter_map(|f| interner.resolve(f.name))
-            .collect();
-        assert_eq!(names, vec!["sec", "base_v", "dup", "extra"]);
-        assert_eq!(combined_fields[1].owner_struct, combined);
-        assert!(!combined_fields[1].from_import);
+        let combined_decl = table
+            .top_by_name()
+            .get(&interner.intern("Combined"))
+            .copied();
+        assert!(combined_decl.is_some());
+        if let Some(cd) = combined_decl {
+            let combined_fields = table.expand_fields(cd);
+            let names: Vec<&str> = combined_fields
+                .iter()
+                .filter_map(|f| interner.resolve(f.name))
+                .collect();
+            assert_eq!(names, vec!["sec", "base_v", "dup", "extra"]);
+            assert_eq!(combined_fields[1].owner_decl, cd);
+            assert!(!combined_fields[1].from_import);
+        }
 
-        let cyc_a = interner.intern("CycA");
-        let cyc_names: Vec<&str> = table
-            .expand_fields(cyc_a)
-            .into_iter()
-            .filter_map(|f| interner.resolve(f.name))
-            .collect();
-        assert_eq!(cyc_names, vec!["b", "a"]);
+        let cyc_a = table.top_by_name().get(&interner.intern("CycA")).copied();
+        assert!(cyc_a.is_some());
+        if let Some(ca) = cyc_a {
+            let cyc_names: Vec<&str> = table
+                .expand_fields(ca)
+                .into_iter()
+                .filter_map(|f| interner.resolve(f.name))
+                .collect();
+            assert_eq!(cyc_names, vec!["b", "a"]);
+        }
     }
 }

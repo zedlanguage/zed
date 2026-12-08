@@ -23,13 +23,7 @@ use super::transfer::{
 
 impl TaintBuilder<'_> {
     pub(super) fn collect_unit(&mut self, top_decls: &[DeclId]) {
-        let nested_types = crate::erased::collect_nested_struct_and_type_decls(self.ast, top_decls);
-        let all_struct_decls: Vec<DeclId> = top_decls
-            .iter()
-            .chain(nested_types.iter())
-            .copied()
-            .collect();
-        let struct_table = UnitStructTable::from_top_decls(self.ast, &all_struct_decls);
+        let struct_table = UnitStructTable::from_unit(self.ast, top_decls);
         let mut decl_work: Vec<(DeclId, bool, bool, Option<u32>)> = top_decls
             .iter()
             .rev()
@@ -63,6 +57,7 @@ impl TaintBuilder<'_> {
         struct_table: &UnitStructTable<'_>,
         expr_work: &mut Vec<(ExprId, bool, Option<u32>)>,
     ) {
+        let raw_did = did;
         let mut annots = Vec::new();
         while let Some(Decl::Annotated { annots: a, decl }) = self.ast.decl(did) {
             annots.extend(a.iter().cloned());
@@ -97,41 +92,67 @@ impl TaintBuilder<'_> {
                     expr_work,
                 );
             }
-            Decl::Expr(e) => {
-                let owner = if is_top {
-                    Some(self.register_top_expr(did, *e, Vec::new(), span, in_cs, parent, meta))
-                } else {
-                    parent
-                };
-                expr_work.push((*e, in_cs, owner));
-            }
+            Decl::Expr(value) => self.collect_expr_or_push(
+                did,
+                *value,
+                &[],
+                span,
+                in_cs,
+                is_top,
+                parent,
+                meta,
+                expr_work,
+            ),
+            Decl::Push { target, value } => self.collect_expr_or_push(
+                did,
+                *value,
+                &target.keys,
+                span,
+                in_cs,
+                is_top,
+                parent,
+                meta,
+                expr_work,
+            ),
             Decl::Struct { name, fields, .. } => {
-                let mut raw_exprs = Vec::new();
-                self.collect_struct_decl(*name, fields, in_cs, struct_table, &mut raw_exprs);
-                for (e, cs) in raw_exprs {
-                    expr_work.push((e, cs, parent));
-                }
-            }
-            Decl::Push { target, value } => {
-                let owner = if is_top {
-                    Some(self.register_top_expr(
-                        did,
-                        *value,
-                        target.keys.clone(),
-                        span,
-                        in_cs,
-                        parent,
-                        meta,
-                    ))
-                } else {
-                    parent
-                };
-                expr_work.push((*value, in_cs, owner));
-                for &k in &target.keys {
-                    expr_work.push((k, in_cs, owner));
-                }
+                self.collect_struct_decl(
+                    did,
+                    raw_did,
+                    *name,
+                    fields,
+                    in_cs,
+                    struct_table,
+                    expr_work,
+                );
             }
             _ => {}
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "top-level expression and push declaration collection registers optional root node and enqueues expressions"
+    )]
+    fn collect_expr_or_push(
+        &mut self,
+        did: DeclId,
+        value: ExprId,
+        keys: &[ExprId],
+        span: Span,
+        in_cs: bool,
+        is_top: bool,
+        parent: Option<u32>,
+        meta: DeclTaintAnnots,
+        expr_work: &mut Vec<(ExprId, bool, Option<u32>)>,
+    ) {
+        let owner = if is_top {
+            Some(self.register_top_expr(did, value, keys.to_vec(), span, in_cs, parent, meta))
+        } else {
+            parent
+        };
+        expr_work.push((value, in_cs, owner));
+        for &k in keys {
+            expr_work.push((k, in_cs, owner));
         }
     }
 

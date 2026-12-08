@@ -23,6 +23,7 @@ pub(super) enum ScanTask {
     Pat(PatId),
     BindLocal(zed_intern::SymId, LocalKind),
     EnterScope,
+    EnterBlockScope(ExprId),
     PopScope,
     PushOwner(FnOwner, bool),
     PopFrame,
@@ -93,6 +94,12 @@ pub(super) fn run_scan(sc: &mut UnitScan<'_>, stack: &mut Vec<ScanTask>, kids: &
     while let Some(task) = stack.pop() {
         match task {
             ScanTask::EnterScope => sc.enter_scope(),
+            ScanTask::EnterBlockScope(eid) => {
+                sc.enter_scope();
+                if let Some(Expr::Block { stmts, .. }) = sc.ast.expr(eid) {
+                    sc.struct_scope.bind_block_structs(sc.ast, stmts);
+                }
+            }
             ScanTask::PopScope => sc.pop_scope(),
             ScanTask::PushOwner(owner, can_observe_loc) => {
                 sc.frames.push(OwnerFrame {
@@ -144,8 +151,8 @@ fn step_expr(
             match sc.ast.expr(*callee) {
                 Some(Expr::Name(s)) => {
                     let cname = sym_str(sc.interner, *s);
-                    if sc.is_top_struct(*s) {
-                        sc.record_struct_ctor_call(*s, args);
+                    if let Some(struct_decl) = sc.resolve_struct_ctor(*s) {
+                        sc.record_struct_ctor_call(struct_decl, args);
                     } else if sc.is_local_unknown_callable(*s)
                         || (is_hof_combinator_name(cname)
                             && args_have_unknown_callable(sc, cname, args))
@@ -194,7 +201,7 @@ fn step_expr(
                 sc.record_sym_ref(f.name, true);
             }
         }
-        _ if step_expr_scoped(expr, stack) => return,
+        _ if step_expr_scoped(eid, expr, stack) => return,
         _ => {}
     }
     kids.clear();
@@ -202,7 +209,7 @@ fn step_expr(
     stack.extend(kids.iter().copied().map(ScanTask::Expr));
 }
 
-fn step_expr_scoped(expr: &Expr, stack: &mut Vec<ScanTask>) -> bool {
+fn step_expr_scoped(eid: ExprId, expr: &Expr, stack: &mut Vec<ScanTask>) -> bool {
     match expr {
         Expr::Block { stmts, tail } => {
             stack.push(ScanTask::PopScope);
@@ -212,7 +219,7 @@ fn step_expr_scoped(expr: &Expr, stack: &mut Vec<ScanTask>) -> bool {
             for &s in stmts.iter().rev() {
                 stack.push(ScanTask::Stmt(s));
             }
-            stack.push(ScanTask::EnterScope);
+            stack.push(ScanTask::EnterBlockScope(eid));
         }
         Expr::Lambda { params, body } => push_fn_tasks(stack, params, *body),
         Expr::Match { scrutinee, arms } => {
@@ -376,7 +383,7 @@ fn step_nested_decl(sc: &mut UnitScan<'_>, did: DeclId, stack: &mut Vec<ScanTask
             }
             stack.push(ScanTask::Expr(*value));
         }
-        Some(Decl::Struct { name, fields, .. }) => {
+        Some(Decl::Struct { fields, .. }) => {
             for f in fields.iter().rev() {
                 if let StructField::Typed {
                     name: fn_,
@@ -387,7 +394,7 @@ fn step_nested_decl(sc: &mut UnitScan<'_>, did: DeclId, stack: &mut Vec<ScanTask
                     stack.extend([
                         ScanTask::PopFrame,
                         ScanTask::Expr(*d),
-                        ScanTask::PushOwner(FnOwner::StructDefault(*name, *fn_), false),
+                        ScanTask::PushOwner(FnOwner::StructDefault(inner, *fn_), false),
                     ]);
                 }
             }

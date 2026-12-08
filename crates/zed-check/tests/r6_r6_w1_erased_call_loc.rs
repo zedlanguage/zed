@@ -362,10 +362,11 @@ id_int(x: int) -> int = x;
             rep.refusals
         );
     }
-    let iife_swap = format!(
-        "{hdr}\nf() -> int = {{ @erased local _x = ((g: () -> int, a: int) -> g())(a: 0, impure_helper); 0 }};\n"
+    let iife_pos = format!(
+        "{hdr}\nf() -> int = {{ @erased local _x = ((g: () -> int, a: () -> int) -> g())(a: impure_helper, g: pure_helper); 0 }};\n"
     );
-    assert!(count_erased_code(&check_erased_src(&iife_swap), E_ERASED_IMPURE_EXPR) >= 1);
+    assert_type_valid("iife_pos_first_arg", &iife_pos);
+    assert!(count_erased_code(&check_erased_src(&iife_pos), E_ERASED_IMPURE_EXPR) >= 1);
     Ok(())
 }
 

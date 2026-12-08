@@ -8,8 +8,6 @@ use zed_syntax::ast::{
     AstArena, BindTarget, CallArg, Expr, ExprId, InitTarget, Param, Pat, PatId, Stmt, StmtId,
 };
 
-use crate::struct_import::assign_param_call_args;
-
 use super::effect::{EffFrame, classify_local_rhs_callable};
 use super::env::{ScopedDiagEnv, is_diag_push_target, is_primed_loop_push};
 use super::nested::{collect_indexed_exprs, step_scoped_decl_stmt};
@@ -50,7 +48,7 @@ pub(super) fn push_scoped_expr_frames(
                     in_loop,
                 });
             }
-            frames.push(EffFrame::EnterScope);
+            frames.push(EffFrame::EnterBlockScope(eid));
         }
         Expr::Match { .. } | Expr::Else { .. } => {
             push_match_or_else_frames(eid, expr, start_epoch, check_control, in_loop, frames);
@@ -222,20 +220,11 @@ fn push_iife_frames(
     in_loop: bool,
     frames: &mut Vec<EffFrame>,
 ) {
-    let mut param_binds = Vec::with_capacity(params.len());
-    let mut eval_kids = Vec::new();
-    for a in args {
-        if let Some(v) = a.value {
-            eval_kids.push(v);
-        }
-    }
-    let assigned = assign_param_call_args(params, args);
-    for (idx, p) in params.iter().enumerate() {
-        if let Some(d) = p.default {
-            eval_kids.push(d);
-        }
-        let matched = assigned[idx];
-        let (is_imp, is_unk) = if let Some(arg) = matched {
+    // Bind lambda-call arguments strictly by position (`R6-R7-U6`) and classify
+    // omitted defaults sequentially after preceding parameters are bound (`R6-R7-U4`).
+    let arg_flags: Vec<(bool, bool)> = args
+        .iter()
+        .map(|arg| {
             if let Some(v) = arg.value {
                 classify_local_rhs_callable(ast, interner, env, v)
             } else if let Some(lbl) = arg.label {
@@ -243,19 +232,20 @@ fn push_iife_frames(
             } else {
                 (false, true)
             }
-        } else if let Some(def) = p.default {
-            classify_local_rhs_callable(ast, interner, env, def)
-        } else {
-            (false, true)
-        };
-        param_binds.push((p.name, is_imp, is_unk));
-    }
+        })
+        .collect();
+    let eval_args: Vec<ExprId> = args.iter().filter_map(|a| a.value).collect();
+    let omitted_defaults = params
+        .iter()
+        .enumerate()
+        .filter(|(idx, p)| args.get(*idx).is_none() && p.default.is_some())
+        .count();
     frames.push(EffFrame::Finish {
         eid: call_eid,
         start_epoch,
         check_control,
         in_loop,
-        n: eval_kids.len() + 1,
+        n: eval_args.len() + omitted_defaults + 1,
     });
     frames.push(EffFrame::PopScope);
     frames.push(EffFrame::Eval {
@@ -263,11 +253,22 @@ fn push_iife_frames(
         check_control: false,
         in_loop: false,
     });
-    for (sym, imp, unk) in param_binds.into_iter().rev() {
-        frames.push(EffFrame::BindLocalFlags(sym, imp, unk));
+    for (idx, p) in params.iter().enumerate().rev() {
+        if let Some(&(imp, unk)) = arg_flags.get(idx) {
+            frames.push(EffFrame::BindLocalFlags(p.name, imp, unk));
+        } else if let Some(def) = p.default {
+            frames.push(EffFrame::BindLocalFromExpr(p.name, def));
+            frames.push(EffFrame::Eval {
+                eid: def,
+                check_control,
+                in_loop,
+            });
+        } else {
+            frames.push(EffFrame::BindLocalFlags(p.name, false, true));
+        }
     }
     frames.push(EffFrame::EnterScope);
-    for k in eval_kids.into_iter().rev() {
+    for k in eval_args.into_iter().rev() {
         frames.push(EffFrame::Eval {
             eid: k,
             check_control,
@@ -461,4 +462,21 @@ fn push_pat_fields(
 
 pub(super) fn bind_pat_unknown(ast: &AstArena, root: PatId, env: &mut ScopedDiagEnv<'_>) {
     for_each_pat_binder(ast, root, |sym| env.set_local_var(sym, false, false, true));
+}
+
+pub(super) const fn is_pure_non_callable_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Int(_)
+            | Expr::Rat(_)
+            | Expr::Float(_)
+            | Expr::String(_)
+            | Expr::Bool(_)
+            | Expr::Atom(_)
+            | Expr::Range { .. }
+            | Expr::StringInterp { .. }
+            | Expr::Is { .. }
+            | Expr::Unary { .. }
+            | Expr::Binary { .. }
+    )
 }

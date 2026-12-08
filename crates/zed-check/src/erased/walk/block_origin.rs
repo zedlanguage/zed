@@ -14,6 +14,7 @@ use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 use crate::erased::supplied_struct_fields;
 
 use super::super::nested_decls::collect_callable_pat_binders;
+use super::super::walk_step::push_nested_decl_exprs;
 use super::origin::{CallableOrigin, OriginFrame, nested_decl_origin};
 use super::{ErasedIndex, WalkState, infer_receiver_struct};
 
@@ -326,40 +327,40 @@ pub(super) fn step_loop_origin(
 
 pub(super) fn has_unsupplied_impure_arrow_default(
     index: &ErasedIndex,
-    struct_sym: SymId,
+    struct_decl: DeclId,
     args: &[CallArg],
 ) -> bool {
-    let Some(impure) = index.impure_struct_defaults.get(&struct_sym) else {
+    let Some(impure) = index.impure_struct_defaults.get(&struct_decl) else {
         return false;
     };
     let order = index
         .struct_field_order
-        .get(&struct_sym)
+        .get(&struct_decl)
         .map_or(&[][..], Vec::as_slice);
     let supplied = supplied_struct_fields(order, args);
     order.iter().any(|f| {
         impure.contains(f)
             && !supplied.contains(f)
-            && index.arrow_fields.contains(&(struct_sym, *f))
+            && index.arrow_fields.contains(&(struct_decl, *f))
     })
 }
 
 pub(super) fn has_omitted_record_impure_arrow_default(
     index: &ErasedIndex,
-    struct_sym: SymId,
+    struct_decl: DeclId,
     fields: &[RecordField],
 ) -> bool {
-    let Some(impure) = index.impure_struct_defaults.get(&struct_sym) else {
+    let Some(impure) = index.impure_struct_defaults.get(&struct_decl) else {
         return false;
     };
     let order = index
         .struct_field_order
-        .get(&struct_sym)
+        .get(&struct_decl)
         .map_or(&[][..], Vec::as_slice);
     order.iter().any(|f| {
         impure.contains(f)
             && !fields.iter().any(|rf| rf.name == *f)
-            && index.arrow_fields.contains(&(struct_sym, *f))
+            && index.arrow_fields.contains(&(struct_decl, *f))
     })
 }
 
@@ -447,12 +448,17 @@ fn expr_references_any_sym(ast: &AstArena, root: ExprId, syms: &[SymId]) -> bool
                     stack.push(*t);
                 }
                 for &sid in stmts {
-                    push_stmt_body_exprs(ast, sid, &mut stack);
+                    if let Some(Stmt::Decl(did)) = ast.stmt(sid) {
+                        push_nested_decl_exprs(ast, *did, &mut stack);
+                    } else {
+                        push_stmt_body_exprs(ast, sid, &mut stack);
+                    }
                 }
                 continue;
             }
-            Expr::Lambda { body, .. } => {
+            Expr::Lambda { params, body } => {
                 stack.push(*body);
+                stack.extend(params.iter().filter_map(|p| p.default));
                 continue;
             }
             _ => {}

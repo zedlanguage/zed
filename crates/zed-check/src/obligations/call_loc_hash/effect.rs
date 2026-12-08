@@ -29,6 +29,7 @@ pub(super) enum EffFrame {
     },
     OrValues(usize),
     EnterScope,
+    EnterBlockScope(ExprId),
     PopScope,
     EvalStmt {
         sid: StmtId,
@@ -36,6 +37,7 @@ pub(super) enum EffFrame {
         in_loop: bool,
     },
     BindLocalFlags(SymId, bool, bool),
+    BindLocalFromExpr(SymId, ExprId),
     BindPat(PatId),
 }
 
@@ -175,8 +177,18 @@ fn step_eff_loop(
 ) {
     match frame {
         EffFrame::EnterScope => env.push_scope(),
+        EffFrame::EnterBlockScope(eid) => {
+            env.push_scope();
+            if let Some(Expr::Block { stmts, .. }) = ast.expr(eid) {
+                env.bind_block_structs(ast, stmts);
+            }
+        }
         EffFrame::PopScope => env.pop_scope(),
         EffFrame::BindLocalFlags(sym, imp, unk) => env.set_local_var(sym, false, imp, unk),
+        EffFrame::BindLocalFromExpr(sym, expr_id) => {
+            let (imp, unk) = classify_local_rhs_callable(ast, interner, env, expr_id);
+            env.set_local_var(sym, false, imp, unk);
+        }
         EffFrame::BindPat(pid) => bind_pat_unknown(ast, pid, env),
         EffFrame::EvalStmt {
             sid,
@@ -346,6 +358,12 @@ pub(super) fn eval_lambda_body_effect(
     let saved = env.scope_depth();
     env.push_scope();
     for p in params {
+        if let Some(def) = p.default
+            && eval_non_diag_effect(ast, interner, env, None, def, false)
+        {
+            env.pop_scopes_to(saved);
+            return true;
+        }
         env.set_local_var(p.name, false, false, true);
     }
     let res = eval_non_diag_effect(ast, interner, env, None, body, false);

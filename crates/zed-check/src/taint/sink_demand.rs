@@ -384,13 +384,18 @@ pub(super) fn map_call_arg_param_indices(
     map_labels_to_meta_indices(meta, &labels, param_offset)
 }
 
-/// Maps argument label sequence `labels` onto `meta`'s parameter slots matching
-/// `crate::calls::assign_arg_slots` (named arguments first, then lowest unbound).
+/// Maps argument label sequence `labels` onto `meta`'s parameter slots:
+/// strictly positional for lambdas (`R6-R7-U6`, matching runtime and
+/// typechecker semantics), and named-before-positional (`assign_arg_slots`)
+/// for named functions/methods.
 pub(super) fn map_labels_to_meta_indices(
     meta: &CallableMeta,
     labels: &[Option<SymId>],
     param_offset: usize,
 ) -> Vec<usize> {
+    if matches!(meta.key, TaintNodeKey::Lambda(_)) {
+        return (0..labels.len()).map(|pos| param_offset + pos).collect();
+    }
     let slot_cap = meta.params.len().max(labels.len() + param_offset);
     let mut assigned = vec![false; slot_cap];
     for slot in assigned.iter_mut().take(param_offset.min(slot_cap)) {
@@ -448,16 +453,11 @@ pub(super) fn sink_slot_demands_clean(
     slot_offset: usize,
 ) -> bool {
     let lbl = label_sym.and_then(|s| interner.resolve(s));
-    if let (Some(meta), Some(lsym)) = (decl_meta, label_sym) {
-        let skip = if slot_offset == 0 && is_method_meta(meta) {
-            1
-        } else {
-            slot_offset
-        };
-        if meta.params.iter().skip(skip).any(|p| p.name == lsym) {
-            return rule.clean_arg_slots.contains(&slot)
-                || lbl.is_some_and(|l| rule.clean_arg_labels.iter().any(|c| c == l));
-        }
+    if let (Some(meta), Some(lsym)) = (decl_meta, label_sym)
+        && meta.params.iter().skip(slot_offset).any(|p| p.name == lsym)
+    {
+        return rule.clean_arg_slots.contains(&slot)
+            || lbl.is_some_and(|l| rule.clean_arg_labels.iter().any(|c| c == l));
     }
     rule.demands_clean_arg(slot, lbl)
 }

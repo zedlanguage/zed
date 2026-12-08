@@ -10,7 +10,7 @@ mod nested;
 pub(super) mod scan;
 mod scan_step;
 
-use zed_hash::{Digest, Domain, FastHashMap, FastHashSet, Hasher};
+use zed_hash::{Digest, Domain, FastHashMap, Hasher};
 use zed_intern::{Interner, SymId};
 use zed_syntax::ast::{
     Annot, AstArena, BindTarget, Decl, DeclId, Expr, ExprId, InitTarget, Param, Stmt, StmtId,
@@ -41,6 +41,7 @@ pub(super) enum HashTask {
     BindLocal(SymId, bool, bool, bool),
     BindNestedFn(SymId, bool, bool),
     EnterScope,
+    EnterBlockScope(ExprId),
     PopScope,
 }
 
@@ -127,9 +128,8 @@ pub fn semantic_ast_digest_erasing_call_location(
     let diag_index = collect_diag_fn_index(ast, top_decls, interner);
     let mut h = Hasher::new(Domain::Zir);
     h.write_str("zed.check.obligations.call_loc_erased.v1");
-    let empty = FastHashSet::default();
     for &did in top_decls {
-        hash_top_decl(&mut h, ast, interner, &diag_index, did, &empty);
+        hash_top_decl(&mut h, ast, interner, &diag_index, did);
     }
     h.finish()
 }
@@ -140,7 +140,6 @@ fn hash_top_decl(
     interner: &Interner,
     diag_index: &env::DiagFnIndex,
     did: DeclId,
-    empty: &FastHashSet<SymId>,
 ) {
     let (annots, inner) = peel_annots(ast, did);
     let is_diag = has_annot(&annots, interner, "diagnostic") || has_annot(&annots, interner, "log");
@@ -164,7 +163,7 @@ fn hash_top_decl(
         ) if !(is_diag && eff_annots.is_empty() && !diag_index.impure_diag_fns.contains(name)) => {
             h.write_tag(1);
             h.write_str(sym_str(interner, *name));
-            hash_fn_params_and_body(h, &mut hctx, params, *body, empty);
+            hash_fn_params_and_body(h, &mut hctx, params, *body);
         }
         Some(Decl::Bind { value, .. }) if !is_diag || !eff_annots.is_empty() => {
             h.write_tag(2);
@@ -213,17 +212,11 @@ fn hash_top_decl(
     }
 }
 
-fn hash_fn_params_and_body(
-    h: &mut Hasher,
-    hctx: &mut HashCtx<'_>,
-    params: &[Param],
-    body: ExprId,
-    outer_tainted: &FastHashSet<SymId>,
-) {
+fn hash_fn_params_and_body(h: &mut Hasher, hctx: &mut HashCtx<'_>, params: &[Param], body: ExprId) {
     let mut default_exprs = Vec::new();
     for p in params {
         if p.default
-            .is_some_and(|d| expr_is_tainted(hctx.ast, d, hctx.interner, outer_tainted))
+            .is_some_and(|d| expr_is_tainted(hctx.ast, d, hctx.interner, &hctx.env.tainted))
         {
             hctx.env.set_local_var(p.name, true, false, true);
             continue;
@@ -245,6 +238,12 @@ fn hash_expr_erasing_call_loc(h: &mut Hasher, hctx: &mut HashCtx<'_>, root: Expr
     while let Some(task) = stack.pop() {
         match task {
             HashTask::EnterScope => hctx.env.push_scope(),
+            HashTask::EnterBlockScope(eid) => {
+                hctx.env.push_scope();
+                if let Some(Expr::Block { stmts, .. }) = hctx.ast.expr(eid) {
+                    hctx.env.bind_block_structs(hctx.ast, stmts);
+                }
+            }
             HashTask::PopScope => hctx.env.pop_scope(),
             HashTask::BindLocal(sym, is_tainted, is_impure, is_unk) => {
                 hctx.env.set_local_var(sym, is_tainted, is_impure, is_unk);
@@ -317,7 +316,7 @@ fn step_hash_expr(h: &mut Hasher, hctx: &mut HashCtx<'_>, id: ExprId, stack: &mu
             }
             stack.push(HashTask::Expr(*callee));
         }
-        Expr::Block { stmts, tail } => hash_block_erased(h, hctx, stmts, *tail, stack),
+        Expr::Block { stmts, tail } => hash_block_erased(h, hctx, id, stmts, *tail, stack),
         Expr::Annotated {
             annots,
             expr: inner,
@@ -443,11 +442,13 @@ fn plan_block_stmt(hctx: &mut HashCtx<'_>, sid: StmtId) -> PlannedStmt {
 fn hash_block_erased(
     h: &mut Hasher,
     hctx: &mut HashCtx<'_>,
+    block_id: ExprId,
     stmts: &[StmtId],
     tail: Option<ExprId>,
     stack: &mut Vec<HashTask>,
 ) {
     hctx.env.push_scope();
+    hctx.env.bind_block_structs(hctx.ast, stmts);
     let mut planned: Vec<PlannedStmt> = Vec::with_capacity(stmts.len());
     let mut kept_count = 0usize;
     for &sid in stmts {
@@ -474,5 +475,5 @@ fn hash_block_erased(
         stack.extend(first.into_iter().rev());
         stack.extend(second.into_iter().rev());
     }
-    stack.push(HashTask::EnterScope);
+    stack.push(HashTask::EnterBlockScope(block_id));
 }

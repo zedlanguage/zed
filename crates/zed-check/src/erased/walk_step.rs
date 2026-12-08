@@ -3,21 +3,21 @@
 
 #![forbid(unsafe_code)]
 
-use zed_intern::SymId;
+use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, DisplayExpr, Expr, ExprId, FieldUpdate, InitTarget, Stmt, StmtId, StringPart,
+    AstArena, BindTarget, Decl, DeclId, DisplayExpr, Expr, ExprId, FieldUpdate, IndexKey,
+    InitTarget, Stmt, StmtId, StringPart, StructField,
 };
 
 use super::model::{ErasedRefusal, SpecContext};
 pub(super) use super::nested_decls::step_nested_decl;
 use super::walk::{
     CallableOrigin, RecvKind, WalkState, WalkTask, body_spec_context, check_empty_struct_default,
-    check_field_read, check_impure_name_use, check_item_read, expr_callable_origin,
-    infer_receiver_kind, infer_receiver_struct, push_annot_tasks, push_call_arg,
-    push_expr_with_target, push_index_keys, push_indexed_def_tasks, push_push_stmt_tasks,
-    push_scoped_params, resolve_type_kind, step_bind_targets, step_call, step_method_call,
-    step_record_fields, sym_str,
+    check_field_read, check_impure_name_use, expr_callable_origin, infer_receiver_kind,
+    infer_receiver_struct, push_annot_tasks, push_call_arg, push_expr_with_target, push_index_keys,
+    push_indexed_def_tasks, push_push_stmt_tasks, push_scoped_params, resolve_type_kind,
+    step_bind_targets, step_call, step_method_call, step_record_fields,
 };
 
 pub(super) fn step_expr(
@@ -25,7 +25,7 @@ pub(super) fn step_expr(
     stack: &mut Vec<WalkTask>,
     id: ExprId,
     ctx: SpecContext,
-    target: Option<SymId>,
+    target: Option<DeclId>,
 ) {
     let Some(expr) = state.ast.expr(id) else {
         return;
@@ -88,7 +88,7 @@ pub(super) fn step_expr(
             stack.push(WalkTask::Expr(*index, ctx));
             stack.push(WalkTask::Expr(*receiver, ctx));
         }
-        _ => step_expr_compound(state, stack, expr, span, ctx, target),
+        _ => step_expr_compound(state, stack, id, expr, span, ctx, target),
     }
 }
 
@@ -126,10 +126,11 @@ fn step_infix_call(
 fn step_expr_compound(
     state: &mut WalkState<'_>,
     stack: &mut Vec<WalkTask>,
+    id: ExprId,
     expr: &Expr,
     span: Span,
     ctx: SpecContext,
-    target: Option<SymId>,
+    target: Option<DeclId>,
 ) {
     match expr {
         Expr::Tuple(items)
@@ -170,9 +171,11 @@ fn step_expr_compound(
             for &s in stmts.iter().rev() {
                 stack.push(WalkTask::Stmt(s, ctx));
             }
-            stack.push(WalkTask::EnterScope);
+            stack.push(WalkTask::EnterBlockScope(id));
         }
-        Expr::Lambda { params, body } => push_scoped_params(state, stack, params, *body, ctx, None),
+        Expr::Lambda { params, body } => {
+            push_scoped_params(state, stack, params, *body, ctx, None, true);
+        }
         Expr::With { base, updates } => step_with_expr(state, stack, *base, updates, ctx),
         Expr::WithFacet { base, args, .. } => {
             for arg in args {
@@ -189,7 +192,7 @@ fn step_expr_control(
     stack: &mut Vec<WalkTask>,
     expr: &Expr,
     ctx: SpecContext,
-    target: Option<SymId>,
+    target: Option<DeclId>,
 ) {
     match expr {
         Expr::If {
@@ -379,13 +382,17 @@ fn step_initial_stmt(
     let mut init_struct = None;
     match target {
         InitTarget::Typed { name, ty } => {
-            let k = resolve_type_kind(state.ast, state.index, *ty);
+            let k = resolve_type_kind(state.ast, &state.struct_scope, *ty);
             if let Some(RecvKind::Struct(s)) = k {
                 init_struct = Some(s);
             }
             let init_origin = if rhs_origin == CallableOrigin::UnknownParam
-                && super::walk::type_contains_arrow(state.ast, state.index, *ty)
-            {
+                && super::walk::type_contains_arrow(
+                    state.ast,
+                    state.index,
+                    Some(&state.struct_scope),
+                    *ty,
+                ) {
                 CallableOrigin::UnknownFn
             } else {
                 rhs_origin
@@ -405,4 +412,84 @@ fn step_initial_stmt(
         }
     }
     push_expr_with_target(stack, value, ctx, init_struct);
+}
+
+pub(super) fn check_item_read(state: &mut WalkState<'_>, sym: SymId, span: Span, ctx: SpecContext) {
+    let (is_erased, owner) = if state.local_erased_items.contains(&sym) {
+        (true, "local")
+    } else if state.var_structs.contains_key(&sym) {
+        (false, "")
+    } else if state.index.erased_items.contains(&sym) {
+        (true, "unit")
+    } else {
+        (false, "")
+    };
+    if !is_erased {
+        return;
+    }
+    if ctx.allows_erased_read() {
+        state.spec_reads_verified += 1;
+        return;
+    }
+    state.refusals.push(ErasedRefusal::RuntimeRead {
+        span,
+        owner: owner.to_owned(),
+        field: sym_str(state.interner, sym).to_owned(),
+        is_field: false,
+    });
+}
+
+pub(super) fn sym_str(interner: &Interner, sym: SymId) -> &str {
+    interner.resolve(sym).unwrap_or("_")
+}
+
+pub(super) fn push_nested_decl_exprs(ast: &AstArena, mut cur: DeclId, out: &mut Vec<ExprId>) {
+    while let Some(Decl::Annotated { decl, .. }) = ast.decl(cur) {
+        cur = *decl;
+    }
+    match ast.decl(cur) {
+        Some(Decl::Function { params, body, .. } | Decl::Method { params, body, .. }) => {
+            out.push(*body);
+            out.extend(params.iter().filter_map(|p| p.default));
+        }
+        Some(Decl::Struct { fields, .. }) => {
+            for f in fields {
+                if let StructField::Typed {
+                    default: Some(d), ..
+                } = f
+                {
+                    out.push(*d);
+                }
+            }
+        }
+        Some(Decl::Bind { value, .. } | Decl::Expr(value)) => out.push(*value),
+        Some(Decl::Push { target, value }) => {
+            out.push(*value);
+            out.extend(target.keys.iter().copied());
+        }
+        Some(Decl::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => {
+            out.push(*value);
+            for k in keys {
+                match *k {
+                    IndexKey::Bound { iter, .. } => out.push(iter),
+                    IndexKey::Expr { expr, .. } => out.push(expr),
+                }
+            }
+            for b in boundaries {
+                out.push(b.value);
+                for k in &b.keys {
+                    match *k {
+                        IndexKey::Bound { iter, .. } => out.push(iter),
+                        IndexKey::Expr { expr, .. } => out.push(expr),
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }

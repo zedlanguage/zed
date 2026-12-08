@@ -13,21 +13,26 @@ use zed_syntax::ast::{
     AstArena, BindTarget, CallArg, Decl, Expr, ExprId, InitTarget, Stmt, StmtId,
 };
 
-use super::field_flow::project_flow_by_path;
+use super::closure_env::ParamFnCallArg;
 use super::lattice::{TaintLattice, TaintSet};
+use super::path_map::{
+    IndexedPathMap, filter_flow_excluded, project_excluded_paths, project_flow_by_path,
+};
 use super::sink_nested::{ExprFlowVal, MAX_FIELD_PATH_DEPTH};
-use super::sink_val::ParamFnCallArg;
 use super::sinks::{TaintSinkRule, TaintViolation, TaintViolationKind};
 use super::transfer::TaintVal;
-use super::{E_TAINT_PARAM_VIOLATION, merge_path_one, merge_unique};
+use super::{E_TAINT_PARAM_VIOLATION, merge_unique};
 
 /// Reference to parameter `param_idx` (or nested field `src_path` thereof)
-/// owned by callable node `owner_nid`.
+/// owned by callable node `owner_nid`, carrying any relative subpaths
+/// overwritten by `Expr::With` so overwritten fields never falsely inherit
+/// the base parameter's path (`R6-R7-U5`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ParamFlowRef {
     pub(super) owner_nid: u32,
     pub(super) param_idx: usize,
     pub(super) src_path: Vec<SymId>,
+    pub(super) excluded_paths: Vec<Vec<SymId>>,
 }
 
 /// Call-site-polymorphic summary edge describing how `param_idx`'s value (or
@@ -38,6 +43,7 @@ pub(super) struct FnParamRetFlow {
     pub(super) dst_path: Vec<SymId>,
     pub(super) param_idx: usize,
     pub(super) src_path: Vec<SymId>,
+    pub(super) excluded_paths: Vec<Vec<SymId>>,
 }
 
 /// Local alias derived from an enclosing parameter field path, tracking any
@@ -50,76 +56,66 @@ pub(super) struct ParamPathBind {
     pub(super) overwritten: Vec<Vec<SymId>>,
 }
 
-pub(super) type PathParamEntry = (Vec<SymId>, Vec<ParamFlowRef>);
+pub(super) type PathParamMap = IndexedPathMap<ParamFlowRef>;
 
 /// Attaches `child`'s parameter references under `prefix` inside `dst`.
 pub(super) fn attach_param_refs_under_path(
-    dst: &mut Vec<PathParamEntry>,
+    dst: &mut PathParamMap,
     prefix: &[SymId],
     child_direct: &[ParamFlowRef],
-    child_fields: &[PathParamEntry],
+    child_fields: &PathParamMap,
 ) {
     if prefix.is_empty() || prefix.len() > MAX_FIELD_PATH_DEPTH {
         return;
     }
     if !child_direct.is_empty() {
-        merge_path_one(dst, prefix, child_direct);
+        dst.merge_one(prefix, child_direct);
     }
-    for (sub, refs) in child_fields {
+    for (sub, refs) in child_fields.iter() {
         if prefix.len() + sub.len() <= MAX_FIELD_PATH_DEPTH {
             let mut full = Vec::with_capacity(prefix.len() + sub.len());
             full.extend_from_slice(prefix);
             full.extend_from_slice(sub);
-            merge_path_one(dst, &full, refs);
+            dst.merge_one(&full, refs);
         }
     }
 }
 
 /// Projects `src`'s direct parameter references by appending `.field` onto each
-/// `src_path` (e.g. `h.f` turns `(fn, 0, [])` into `(fn, 0, [f])`), and also
-/// extracts any `field_param_refs` at `[field]`.
+/// `src_path` (e.g. `h.f` turns `(fn, 0, [])` into `(fn, 0, [f])`), skipping any
+/// reference whose `excluded_paths` covers `[field]`, and extracts `field_param_refs`.
 pub(super) fn project_param_refs_field(
     src_direct: &[ParamFlowRef],
-    src_fields: &[PathParamEntry],
+    src_fields: &PathParamMap,
     field: SymId,
     direct_out: &mut Vec<ParamFlowRef>,
-    fields_out: &mut Vec<PathParamEntry>,
+    fields_out: &mut PathParamMap,
 ) {
-    for (p, refs) in src_fields {
-        if p.as_slice() == [field] {
-            merge_unique(direct_out, refs);
-        } else if p.first() == Some(&field) {
-            merge_path_one(fields_out, &p[1..], refs);
-        }
-    }
-    for r in src_direct {
-        if r.src_path.len() < MAX_FIELD_PATH_DEPTH {
-            let mut next = r.clone();
-            next.src_path.push(field);
-            merge_unique(direct_out, &[next]);
-        }
-    }
+    project_param_refs_path(src_direct, src_fields, &[field], direct_out, fields_out);
 }
 
 /// Projects `src`'s parameter references by non-empty `path` for pattern destructuring.
 pub(super) fn project_param_refs_path(
     src_direct: &[ParamFlowRef],
-    src_fields: &[PathParamEntry],
+    src_fields: &PathParamMap,
     path: &[SymId],
     direct_out: &mut Vec<ParamFlowRef>,
-    fields_out: &mut Vec<PathParamEntry>,
+    fields_out: &mut PathParamMap,
 ) {
-    for (p, refs) in src_fields {
+    for (p, refs) in src_fields.iter() {
         if p.as_slice() == path {
             merge_unique(direct_out, refs);
         } else if p.starts_with(path) {
-            merge_path_one(fields_out, &p[path.len()..], refs);
+            fields_out.merge_one(&p[path.len()..], refs);
         }
     }
     for r in src_direct {
-        if r.src_path.len() + path.len() <= MAX_FIELD_PATH_DEPTH {
+        if r.src_path.len() + path.len() <= MAX_FIELD_PATH_DEPTH
+            && let Some(rem_excluded) = project_excluded_paths(&r.excluded_paths, path)
+        {
             let mut next = r.clone();
             next.src_path.extend_from_slice(path);
+            next.excluded_paths = rem_excluded;
             merge_unique(direct_out, &[next]);
         }
     }
@@ -136,7 +132,10 @@ pub(super) fn apply_param_ret_flows(
         let Some(arg_flow) = slot_flows.get(f.param_idx) else {
             continue;
         };
-        let proj = project_flow_by_path(arg_flow, &f.src_path);
+        let mut proj = project_flow_by_path(arg_flow, &f.src_path);
+        if !f.excluded_paths.is_empty() {
+            filter_flow_excluded(&mut proj, &f.excluded_paths);
+        }
         if f.dst_path.is_empty() {
             out.merge_from(&proj);
         } else {
@@ -155,17 +154,19 @@ pub(super) fn extract_fn_param_ret_flows(fn_nid: u32, flow: &ExprFlowVal) -> Vec
                 dst_path: Vec::new(),
                 param_idx: r.param_idx,
                 src_path: r.src_path.clone(),
+                excluded_paths: r.excluded_paths.clone(),
             };
             merge_unique(&mut out, &[entry]);
         }
     }
-    for (dst, refs) in &flow.field_param_refs {
+    for (dst, refs) in flow.field_param_refs.iter() {
         for r in refs {
             if r.owner_nid == fn_nid {
                 let entry = FnParamRetFlow {
                     dst_path: dst.clone(),
                     param_idx: r.param_idx,
                     src_path: r.src_path.clone(),
+                    excluded_paths: r.excluded_paths.clone(),
                 };
                 merge_unique(&mut out, &[entry]);
             }

@@ -90,7 +90,7 @@ fn erased_pmu_scaling_and_negative_controls() -> BenchRes {
             let rep = check_unit_erased(&fx.parsed.arena, &fx.parsed.top_decls, &fx.interner);
             assert!(rep.is_ok());
             assert_eq!(rep.spec_reads_verified, fx.expected_spec_reads);
-            black_box(rep.spec_reads_verified)
+            black_box(rep)
         },
     )?;
     eprintln!(

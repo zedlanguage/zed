@@ -15,10 +15,9 @@ use super::model::{ErasedFieldSpec, ErasedLayoutPlan, ErasedRefusal, SpecContext
 use super::nested_decls::{collect_nested_struct_and_type_decls, propagate_transitive_erased};
 use super::purity::analyze_unit_purity;
 use super::walk::{
-    CallableOrigin, ErasedIndex, RecvKind, WalkState, audit_struct_defaults, body_spec_context,
-    param_origin, resolve_fn_type_aliases, resolve_index_kinds, resolve_type_kind, sym_str,
-    walk_annots, walk_expr, walk_expr_with_target, walk_param_defaults, walk_top_indexed_def,
-    walk_top_push,
+    ErasedIndex, RecvKind, WalkState, audit_struct_defaults, body_spec_context, param_origin,
+    resolve_fn_type_aliases, resolve_index_kinds, resolve_type_kind, sym_str, walk_annots,
+    walk_expr, walk_expr_with_target, walk_top_indexed_def, walk_top_push,
 };
 
 /// Result of running [`check_unit_erased`] on a parsed Zed module.
@@ -107,7 +106,7 @@ pub fn check_unit_erased(
         erased_decls,
         spec_reads_verified,
         refusals,
-        field_lookup: index.erased_fields,
+        field_lookup: index.report_erased_fields,
     }
 }
 
@@ -127,33 +126,37 @@ fn collect_unit_index(
 ) {
     let mut pending = PendingKinds::default();
     let nested_types = collect_nested_struct_and_type_decls(ast, top_decls);
-    let all_struct_decls: Vec<DeclId> = top_decls
-        .iter()
-        .chain(nested_types.iter())
-        .copied()
-        .collect();
-    let struct_table = UnitStructTable::from_top_decls(ast, &all_struct_decls);
-    let mut struct_order: Vec<(SymId, Vec<FlattenedStructField>)> = Vec::new();
-    let mut own_erased: FastHashMap<SymId, FastHashSet<SymId>> = FastHashMap::default();
-    for &decl_id in &all_struct_decls {
-        index_top_decl(
+    let struct_table = UnitStructTable::from_unit(ast, top_decls);
+    index.top_structs = struct_table.top_by_name().clone();
+    let mut struct_order: Vec<(DeclId, SymId, Vec<FlattenedStructField>)> = Vec::new();
+    let mut own_erased: FastHashMap<DeclId, FastHashSet<SymId>> = FastHashMap::default();
+    for &decl_id in struct_table.decl_order() {
+        let Some(name) = struct_table.name(decl_id) else {
+            continue;
+        };
+        index.struct_decl_names.insert(decl_id, name);
+        let flat = struct_table.expand_fields(decl_id);
+        let declared: FastHashSet<SymId> = flat.iter().map(|f| f.name).collect();
+        let erased_set = parse_struct_erased_fields(
             ast,
             interner,
-            decl_id,
-            &struct_table,
-            index,
-            &mut pending,
-            &mut struct_order,
-            &mut own_erased,
-            erased_decls,
+            name,
+            struct_table.annots(decl_id),
+            &declared,
             refusals,
         );
+        own_erased.insert(decl_id, erased_set);
+        struct_order.push((decl_id, name, flat));
+    }
+    for &decl_id in top_decls.iter().chain(nested_types.iter()) {
+        index_non_struct_decl(ast, interner, decl_id, index, &mut pending, erased_decls);
     }
     propagate_transitive_erased(&struct_table, &struct_order, &mut own_erased);
-    for (struct_name, flat_fields) in &struct_order {
+    for (decl_id, struct_name, flat_fields) in &struct_order {
         finalize_struct_erased(
             ast,
             interner,
+            *decl_id,
             *struct_name,
             flat_fields,
             &own_erased,
@@ -172,7 +175,7 @@ fn collect_unit_index(
         &pending.fn_rets,
         &pending.method_rets,
     );
-    let purity = analyze_unit_purity(ast, top_decls, &nested_types, interner);
+    let purity = analyze_unit_purity(ast, top_decls, &struct_table, interner);
     index.user_top_free_names = purity.user_top_free_names;
     index.impure_callables = purity.impure_callables;
     index.impure_exprs = purity.impure_exprs;
@@ -185,48 +188,25 @@ fn collect_unit_index(
 
 #[derive(Default)]
 struct PendingKinds {
-    struct_fields: Vec<(SymId, SymId, TypeId)>,
+    struct_fields: Vec<(DeclId, SymId, TypeId)>,
     fn_rets: Vec<(SymId, Option<TypeId>)>,
     method_rets: Vec<(SymId, SymId, Option<TypeId>)>,
     type_aliases: Vec<(SymId, TypeId)>,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pass-1 single-declaration indexer updates shared tables without duplicating traversal"
-)]
-fn index_top_decl(
+fn index_non_struct_decl(
     ast: &AstArena,
     interner: &Interner,
     decl_id: DeclId,
-    struct_table: &UnitStructTable<'_>,
     index: &mut ErasedIndex,
     pending: &mut PendingKinds,
-    struct_order: &mut Vec<(SymId, Vec<FlattenedStructField>)>,
-    own_erased: &mut FastHashMap<SymId, FastHashSet<SymId>>,
     erased_decls: &mut Vec<(SymId, Span)>,
-    refusals: &mut Vec<ErasedRefusal>,
 ) {
     let (annots, inner_id) = peel_annots(ast, decl_id);
     let inner_span = ast.decl_span(inner_id).unwrap_or_else(Span::synthetic);
     let is_spec_decl = body_spec_context(&annots, interner).is_some();
     let is_erased = has_erased_annot(&annots, interner);
     match ast.decl(inner_id) {
-        Some(Decl::Struct { name, .. }) => {
-            index.struct_names.insert(*name);
-            let flat = struct_table.expand_fields(*name);
-            let declared: FastHashSet<SymId> = flat.iter().map(|f| f.name).collect();
-            let erased_set = parse_struct_erased_fields(
-                ast,
-                interner,
-                *name,
-                struct_table.annots(*name),
-                &declared,
-                refusals,
-            );
-            own_erased.insert(*name, erased_set);
-            struct_order.push((*name, flat));
-        }
         Some(Decl::TypeAlias { name, ty, .. }) => pending.type_aliases.push((*name, *ty)),
         Some(Decl::Function { name, ret_ty, .. }) => {
             pending.fn_rets.push((*name, *ret_ty));
@@ -272,21 +252,23 @@ fn index_top_decl(
 fn finalize_struct_erased(
     ast: &AstArena,
     interner: &Interner,
+    decl_id: DeclId,
     struct_name: SymId,
     flat_fields: &[FlattenedStructField],
-    own_erased: &FastHashMap<SymId, FastHashSet<SymId>>,
+    own_erased: &FastHashMap<DeclId, FastHashSet<SymId>>,
     index: &mut ErasedIndex,
-    pending_struct_fields: &mut Vec<(SymId, SymId, TypeId)>,
+    pending_struct_fields: &mut Vec<(DeclId, SymId, TypeId)>,
     layouts: &mut Vec<ErasedLayoutPlan>,
     erased_specs: &mut Vec<ErasedFieldSpec>,
 ) {
-    let self_erased = own_erased.get(&struct_name);
+    let self_erased = own_erased.get(&decl_id);
     let mut typed_inputs: Vec<(SymId, bool, bool, u64)> = Vec::with_capacity(flat_fields.len());
     for ff in flat_fields {
-        pending_struct_fields.push((struct_name, ff.name, ff.ty));
+        pending_struct_fields.push((decl_id, ff.name, ff.ty));
         let is_erased = self_erased.is_some_and(|s| s.contains(&ff.name));
         if is_erased {
-            index.erased_fields.insert((struct_name, ff.name));
+            index.erased_fields.insert((decl_id, ff.name));
+            index.report_erased_fields.insert((struct_name, ff.name));
             index
                 .erased_field_any_owner
                 .entry(ff.name)
@@ -362,9 +344,9 @@ fn parse_struct_erased_fields(
     erased_set
 }
 
-fn resolve_struct_ty(ast: &AstArena, index: &ErasedIndex, ty: Option<TypeId>) -> Option<SymId> {
-    match ty.and_then(|t| resolve_type_kind(ast, index, t)) {
-        Some(RecvKind::Struct(s)) => Some(s),
+fn resolve_struct_ty(state: &WalkState<'_>, ty: Option<TypeId>) -> Option<DeclId> {
+    match ty.and_then(|t| resolve_type_kind(state.ast, &state.struct_scope, t)) {
+        Some(RecvKind::Struct(d)) => Some(d),
         _ => None,
     }
 }
@@ -383,15 +365,15 @@ fn audit_top_decl(
     state.fn_ctx = body_ctx;
 
     if let Some(Decl::Method { receiver, .. }) = ast.decl(inner_id)
-        && index.struct_names.contains(receiver)
+        && let Some(recv_decl) = state.struct_scope.get(*receiver)
     {
-        state.this_struct = Some(*receiver);
+        state.this_struct = Some(recv_decl);
     }
     match ast.decl(inner_id) {
-        Some(Decl::Struct { name, fields, .. }) => {
-            state.this_struct = Some(*name);
+        Some(Decl::Struct { fields, .. }) => {
+            state.this_struct = Some(inner_id);
             walk_annots(&mut state, &annots, SpecContext::Runtime);
-            audit_struct_defaults(&mut state, *name, fields);
+            audit_struct_defaults(&mut state, inner_id, fields);
         }
         Some(
             Decl::Function {
@@ -407,22 +389,15 @@ fn audit_top_decl(
                 ..
             },
         ) => {
-            walk_param_defaults(&mut state, params, body_ctx);
-            bind_top_params(
-                ast,
-                index,
-                params,
-                &mut state.var_structs,
-                &mut state.local_origins,
-            );
+            walk_and_bind_top_params(&mut state, params, body_ctx);
             walk_annots(&mut state, &annots, SpecContext::Runtime);
-            let tgt = resolve_struct_ty(ast, index, *ret_ty);
+            let tgt = resolve_struct_ty(&state, *ret_ty);
             state.fn_ret_struct = tgt;
             walk_expr_with_target(&mut state, *body, body_ctx, tgt);
         }
         Some(Decl::Bind { ty, value, .. }) => {
             walk_annots(&mut state, &annots, SpecContext::Runtime);
-            let tgt = resolve_struct_ty(ast, index, *ty);
+            let tgt = resolve_struct_ty(&state, *ty);
             walk_expr_with_target(&mut state, *value, body_ctx, tgt);
         }
         Some(Decl::Expr(expr)) => {
@@ -448,17 +423,20 @@ fn audit_top_decl(
     *spec_reads_verified = state.spec_reads_verified;
 }
 
-fn bind_top_params(
-    ast: &AstArena,
-    index: &ErasedIndex,
-    params: &[Param],
-    var_structs: &mut FastHashMap<SymId, Option<RecvKind>>,
-    local_origins: &mut FastHashMap<SymId, CallableOrigin>,
-) {
+/// Walks each top-level parameter default and binds that parameter strictly
+/// left-to-right so `p_i.default` sees `p_0..p_{i-1}` in `var_structs` and
+/// `local_origins` (`R6-R7-U3`).
+fn walk_and_bind_top_params(state: &mut WalkState<'_>, params: &[Param], ctx: SpecContext) {
     for p in params {
-        let kind = p.ty.and_then(|t| resolve_type_kind(ast, index, t));
-        var_structs.insert(p.name, kind);
-        local_origins.insert(p.name, param_origin(ast, index, p));
+        if let Some(def) = p.default {
+            let tgt = resolve_struct_ty(state, p.ty);
+            walk_expr_with_target(state, def, ctx, tgt);
+        }
+        let kind =
+            p.ty.and_then(|t| resolve_type_kind(state.ast, &state.struct_scope, t));
+        let origin = param_origin(state.ast, state.index, &state.struct_scope, p, false);
+        state.var_structs.insert(p.name, kind);
+        state.local_origins.insert(p.name, origin);
     }
 }
 

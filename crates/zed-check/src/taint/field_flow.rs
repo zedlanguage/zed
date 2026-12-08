@@ -9,19 +9,19 @@ use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
-use zed_syntax::ast::{CallArg, Expr, ExprId, Pat, PatId, RecordField};
+use zed_syntax::ast::{CallArg, DeclId, Expr, ExprId, Pat, PatId, RecordField};
 
 use crate::erased::supplied_struct_fields;
 
 use super::analyze::TaintBuilder;
-use super::param_flow::{
-    ParamPathBind, apply_param_ret_flows, project_param_refs_field, project_param_refs_path,
-};
+use super::flow_worklist::FlowReadDeps;
+use super::param_flow::{ParamPathBind, apply_param_ret_flows};
+use super::path_map::project_flow_by_path;
 use super::sink_demand::map_call_arg_param_indices;
 use super::sink_nested::{ExprFlowVal, FlowWork, MAX_FIELD_PATH_DEPTH};
 use super::sink_unresolved::resolve_pun_def;
 use super::transfer::TaintVal;
-use super::{merge_path_entries, merge_path_one, merge_strings, merge_u32s, merge_unique};
+use super::{merge_strings, merge_u32s};
 
 impl TaintBuilder<'_> {
     /// Peels nested `.field` / `?.field` suffixes and unmodified `Expr::With`
@@ -52,11 +52,8 @@ impl TaintBuilder<'_> {
                         continue;
                     }
                     for u in updates {
-                        if !u.path.is_empty() && u.path.starts_with(&fwd) {
-                            let rel = u.path[fwd.len()..].to_vec();
-                            if !rel.is_empty() {
-                                overwritten.push(rel);
-                            }
+                        if u.path.len() > fwd.len() && u.path.starts_with(&fwd) {
+                            overwritten.push(u.path[fwd.len()..].to_vec());
                         }
                     }
                     eid = *base;
@@ -87,11 +84,8 @@ impl TaintBuilder<'_> {
                 return None;
             }
             for ov in &prev.overwritten {
-                if ov.starts_with(&suffix) {
-                    let rel = ov[suffix.len()..].to_vec();
-                    if !rel.is_empty() {
-                        overwritten.push(rel);
-                    }
+                if ov.len() > suffix.len() && ov.starts_with(&suffix) {
+                    overwritten.push(ov[suffix.len()..].to_vec());
                 }
             }
             let mut prefix = prev.prefix.clone();
@@ -210,6 +204,7 @@ impl TaintBuilder<'_> {
         arg_count: usize,
         param_offset: usize,
         vals: &mut Vec<ExprFlowVal>,
+        mut deps: Option<&mut FlowReadDeps>,
     ) -> ExprFlowVal {
         let start = vals.len().saturating_sub(arg_count);
         let arg_flows: Vec<ExprFlowVal> = vals.drain(start..).collect();
@@ -257,6 +252,9 @@ impl TaintBuilder<'_> {
                     && !supplied[pidx]
                     && let Some(dnid) = p.default_nid
                 {
+                    if let Some(d) = deps.as_deref_mut() {
+                        d.fns.push(dnid);
+                    }
                     let mut df = self.flow_from_fn_returns(&[dnid]);
                     if let Some(dpf) = self.flows.fn_ret_param_flows.get(&dnid) {
                         apply_param_ret_flows(dpf, &slot_flows[..pidx], &mut df);
@@ -272,10 +270,11 @@ impl TaintBuilder<'_> {
     pub(super) fn schedule_ctor_flow(
         &self,
         ctor_eid: ExprId,
-        struct_sym: SymId,
+        struct_decl: DeclId,
         order: &[SymId],
         args: &[CallArg],
         work: &mut Vec<FlowWork>,
+        mut deps: Option<&mut FlowReadDeps>,
     ) {
         let supplied = supplied_struct_fields(order, args);
         let omitted: Vec<SymId> = order
@@ -308,7 +307,7 @@ impl TaintBuilder<'_> {
             ));
         }
         work.push(FlowWork::FinishCtor {
-            struct_sym,
+            struct_decl,
             fields: mapped_fields,
             omitted,
         });
@@ -316,7 +315,9 @@ impl TaintBuilder<'_> {
             if let Some(v) = expr_opt {
                 work.push(FlowWork::Visit(v));
             } else if let Some(d) = pun_def {
-                work.push(FlowWork::PushVal(self.flow_for_def(d)));
+                work.push(FlowWork::PushVal(
+                    self.flow_for_def_deps(d, deps.as_deref_mut()),
+                ));
             } else {
                 work.push(FlowWork::PushVal(ExprFlowVal::default()));
             }
@@ -325,23 +326,29 @@ impl TaintBuilder<'_> {
 
     pub(super) fn finish_flow_ctor(
         &self,
-        struct_sym: SymId,
+        struct_decl: DeclId,
         fields: &[SymId],
         omitted: &[SymId],
         vals: &mut Vec<ExprFlowVal>,
+        mut deps: Option<&mut FlowReadDeps>,
     ) -> ExprFlowVal {
         let start = vals.len().saturating_sub(fields.len());
         let mut out = ExprFlowVal::default();
+        let mut field_flows: FastHashMap<SymId, ExprFlowVal> = FastHashMap::default();
         for (&fname, child) in fields.iter().zip(vals.drain(start..)) {
             out.attach_under_path(&[fname], &child);
+            field_flows.entry(fname).or_default().merge_from(&child);
         }
         for &fname in omitted {
             let origin = self
                 .flows
                 .struct_field_origin
-                .get(&(struct_sym, fname))
+                .get(&(struct_decl, fname))
                 .copied()
-                .unwrap_or((struct_sym, fname));
+                .unwrap_or((struct_decl, fname));
+            if let Some(d) = deps.as_deref_mut() {
+                d.struct_defaults.push(origin);
+            }
             let mut def_child = ExprFlowVal::default();
             if let Some(sv) = self.flows.struct_default_sinks.get(&origin) {
                 merge_strings(&mut def_child.sinks, sv);
@@ -350,13 +357,31 @@ impl TaintBuilder<'_> {
                 merge_u32s(&mut def_child.fns, fv);
             }
             if let Some(fs) = self.flows.struct_default_field_sinks.get(&origin) {
-                merge_path_entries(&mut def_child.field_sinks, fs);
+                def_child.field_sinks.merge_entries(fs);
             }
             if let Some(ff) = self.flows.struct_default_field_fns.get(&origin) {
-                merge_path_entries(&mut def_child.field_fns, ff);
+                def_child.field_fns.merge_entries(ff);
+            }
+            if let Some(&dnid) = self.flows.struct_default_nodes.get(&origin) {
+                if let Some(d) = deps.as_deref_mut() {
+                    d.fns.push(dnid);
+                }
+                if let Some(pflows) = self.flows.fn_ret_param_flows.get(&dnid) {
+                    let prev_slots: Vec<ExprFlowVal> = self.nodes[dnid as usize]
+                        .params
+                        .iter()
+                        .map(|p| {
+                            field_flows
+                                .get(&p.name)
+                                .map_or_else(ExprFlowVal::default, |f| project_flow_by_path(f, &[]))
+                        })
+                        .collect();
+                    apply_param_ret_flows(pflows, &prev_slots, &mut def_child);
+                }
             }
             if !def_child.is_empty() {
                 out.attach_under_path(&[fname], &def_child);
+                field_flows.entry(fname).or_default().merge_from(&def_child);
             }
         }
         out
@@ -367,6 +392,7 @@ impl TaintBuilder<'_> {
         rec_eid: ExprId,
         fields: &[RecordField],
         work: &mut Vec<FlowWork>,
+        mut deps: Option<&mut FlowReadDeps>,
     ) {
         let names: Vec<SymId> = fields.iter().map(|f| f.name).collect();
         let mut sources = Vec::with_capacity(fields.len());
@@ -386,115 +412,12 @@ impl TaintBuilder<'_> {
             if let Some(v) = expr_opt {
                 work.push(FlowWork::Visit(v));
             } else if let Some(d) = pun_def {
-                work.push(FlowWork::PushVal(self.flow_for_def(d)));
+                work.push(FlowWork::PushVal(
+                    self.flow_for_def_deps(d, deps.as_deref_mut()),
+                ));
             } else {
                 work.push(FlowWork::PushVal(ExprFlowVal::default()));
             }
-        }
-    }
-}
-
-pub(super) fn project_flow_field(
-    rv: ExprFlowVal,
-    field: SymId,
-    allow_fallback: bool,
-) -> ExprFlowVal {
-    let had_fields =
-        !rv.field_sinks.is_empty() || !rv.field_fns.is_empty() || !rv.field_param_refs.is_empty();
-    let mut out = ExprFlowVal::default();
-    project_entries_by_path(
-        &rv.field_sinks,
-        &[field],
-        &mut out.sinks,
-        &mut out.field_sinks,
-    );
-    project_entries_by_path(&rv.field_fns, &[field], &mut out.fns, &mut out.field_fns);
-    project_param_refs_field(
-        &rv.param_refs,
-        &rv.field_param_refs,
-        field,
-        &mut out.param_refs,
-        &mut out.field_param_refs,
-    );
-    if !had_fields && allow_fallback {
-        out.sinks = rv.sinks;
-        out.fns = rv.fns;
-    }
-    out
-}
-
-pub(super) fn finish_flow_with(paths: &[Vec<SymId>], vals: &mut Vec<ExprFlowVal>) -> ExprFlowVal {
-    let total = 1 + paths.len();
-    let start = vals.len().saturating_sub(total);
-    let mut drained = vals.drain(start..);
-    let base = drained.next().unwrap_or_default();
-    let keep = |p: &Vec<SymId>| !paths.iter().any(|up| !up.is_empty() && p.starts_with(up));
-    let mut out = ExprFlowVal {
-        sinks: Vec::new(),
-        fns: Vec::new(),
-        field_sinks: base
-            .field_sinks
-            .into_iter()
-            .filter(|(p, _)| keep(p))
-            .collect(),
-        field_fns: base
-            .field_fns
-            .into_iter()
-            .filter(|(p, _)| keep(p))
-            .collect(),
-        param_refs: Vec::new(),
-        field_param_refs: base
-            .field_param_refs
-            .into_iter()
-            .filter(|(p, _)| keep(p))
-            .collect(),
-    };
-    for (upath, uval) in paths.iter().zip(drained) {
-        out.attach_under_path(upath, &uval);
-    }
-    out
-}
-
-pub(super) fn project_flow_by_path(flow: &ExprFlowVal, path: &[SymId]) -> ExprFlowVal {
-    if path.is_empty() {
-        return ExprFlowVal {
-            sinks: flow.sinks.clone(),
-            fns: flow.fns.clone(),
-            field_sinks: flow.field_sinks.clone(),
-            field_fns: flow.field_fns.clone(),
-            param_refs: flow.param_refs.clone(),
-            field_param_refs: flow.field_param_refs.clone(),
-        };
-    }
-    let mut out = ExprFlowVal::default();
-    project_entries_by_path(
-        &flow.field_sinks,
-        path,
-        &mut out.sinks,
-        &mut out.field_sinks,
-    );
-    project_entries_by_path(&flow.field_fns, path, &mut out.fns, &mut out.field_fns);
-    project_param_refs_path(
-        &flow.param_refs,
-        &flow.field_param_refs,
-        path,
-        &mut out.param_refs,
-        &mut out.field_param_refs,
-    );
-    out
-}
-
-fn project_entries_by_path<T: PartialEq + Clone>(
-    src: &[(Vec<SymId>, Vec<T>)],
-    path: &[SymId],
-    direct_out: &mut Vec<T>,
-    sub_out: &mut Vec<(Vec<SymId>, Vec<T>)>,
-) {
-    for (p, vals) in src {
-        if p.as_slice() == path {
-            merge_unique(direct_out, vals);
-        } else if p.starts_with(path) {
-            merge_path_one(sub_out, &p[path.len()..], vals);
         }
     }
 }

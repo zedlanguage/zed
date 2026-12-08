@@ -14,12 +14,13 @@ use zed_syntax::ast::{AstArena, DeclId, ExprId};
 
 use crate::effects::EffectTable;
 
+use super::closure_env::ParamFnCall;
 use super::hof_carry::{OuterCaptures, make_invalid_facet_violation, param_bit};
 use super::lattice::{TaintLattice, TaintSet};
+use super::outer_calls::OuterParamFnCall;
 use super::sink_flow::SinkFlowState;
-use super::sink_val::ParamFnCall;
 use super::sinks::{SanitizerAuditEntry, TaintConfig, TaintViolation, make_return_violation};
-use super::transfer::{TaintVal, extract_secret_subset, untrusted_id};
+use super::transfer::{TaintVal, extract_secret_subset};
 use super::{TaintSummary, TaintTable, compute_taint_summary_digest, tv_to_summary};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -28,7 +29,7 @@ pub(super) enum TaintNodeKey {
     Lambda(ExprId),
     TopDecl(DeclId),
     ParamDefault(ExprId),
-    StructFieldDefault(SymId, SymId),
+    StructFieldDefault(DeclId, SymId),
 }
 
 pub(super) struct CallableMeta {
@@ -93,6 +94,8 @@ pub(super) struct TaintBuilder<'a> {
     pub(super) node_sink_pmask: Vec<u64>,
     pub(super) node_param_fn_calls: Vec<Vec<ParamFnCall>>,
     pub(super) node_param_fn_seen: Vec<FastHashSet<ParamFnCall>>,
+    pub(super) node_outer_param_fn_calls: Vec<Vec<OuterParamFnCall>>,
+    pub(super) node_outer_param_fn_seen: Vec<FastHashSet<OuterParamFnCall>>,
 }
 
 /// Runs dead-branch-excluded `O(|AST| + V + E)` taint analysis over a unit using
@@ -206,6 +209,8 @@ impl<'a> TaintBuilder<'a> {
             node_sink_pmask: Vec::new(),
             node_param_fn_calls: Vec::new(),
             node_param_fn_seen: Vec::new(),
+            node_outer_param_fn_calls: Vec::new(),
+            node_outer_param_fn_seen: Vec::new(),
         }
     }
 
@@ -214,6 +219,8 @@ impl<'a> TaintBuilder<'a> {
         self.node_sink_pmask = vec![0; self.nodes.len()];
         self.node_param_fn_calls = vec![Vec::new(); self.nodes.len()];
         self.node_param_fn_seen = vec![FastHashSet::default(); self.nodes.len()];
+        self.node_outer_param_fn_calls = vec![Vec::new(); self.nodes.len()];
+        self.node_outer_param_fn_seen = vec![FastHashSet::default(); self.nodes.len()];
         let mut gb = DiGraphBuilder::with_nodes(self.nodes.len());
         let mut callees = Vec::new();
         for (nid, meta) in self.nodes.iter().enumerate() {
@@ -242,34 +249,6 @@ impl<'a> TaintBuilder<'a> {
             self.solve_cyclic_scc(comp, &graph, &mut summaries, &mut scratch_exprs);
         }
         (graph, summaries)
-    }
-
-    fn seed_summary(&self, meta: &CallableMeta) -> TaintSummary {
-        let mut val = meta.declared_annot_taint.unwrap_or(TaintSet::CLEAN);
-        if meta.is_foreign_source && meta.body.is_none() {
-            val = val.join(self.lattice.singleton(untrusted_id()));
-        }
-        if meta.body.is_none()
-            && let Some(rt) = meta.declared_ret_taint
-        {
-            val = val.join(rt);
-        }
-        let secret = extract_secret_subset(val, &self.lattice);
-        TaintSummary {
-            value_taint: if meta.is_sanitizer {
-                meta.declared_ret_taint.unwrap_or(TaintSet::CLEAN)
-            } else {
-                val
-            },
-            domain_taint: TaintSet::CLEAN,
-            secret_taint: secret,
-            param_to_return_mask: 0,
-            param_sink_mask: 0,
-            is_sanitizer: meta.is_sanitizer,
-            in_cryptosafe: meta.in_cryptosafe,
-            declared_return_taint: meta.declared_ret_taint,
-            digest: zed_hash::Digest::ZERO,
-        }
     }
 
     pub(super) fn compute_node_summary(

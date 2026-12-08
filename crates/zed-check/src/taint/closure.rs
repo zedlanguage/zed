@@ -15,6 +15,7 @@ use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 
 use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
+use super::flow_worklist::{join_summary, summary_changed};
 use super::lattice::TaintSet;
 use super::sinks::TaintViolation;
 use super::transfer::TaintVal;
@@ -52,10 +53,12 @@ impl<'a> TaintBuilder<'a> {
             in_q[pos] = false;
             let nid = comp[pos].index();
             let prev_pfc_len = self.node_param_fn_calls[nid].len();
+            let prev_opfc_len = self.node_outer_param_fn_calls[nid].len();
             let raw = self.compute_node_summary(nid, summaries, scratch_exprs);
             let joined = join_summary(&summaries[nid], &raw);
             if summary_changed(&summaries[nid], &joined)
                 || self.node_param_fn_calls[nid].len() != prev_pfc_len
+                || self.node_outer_param_fn_calls[nid].len() != prev_opfc_len
             {
                 summaries[nid] = joined;
                 for &pred_pos in &rev_in_comp[pos] {
@@ -102,7 +105,11 @@ impl<'a> TaintBuilder<'a> {
             queue.push_back(nid);
         }
         for (nid, m) in self.nodes.iter().enumerate() {
-            if matches!(m.key, TaintNodeKey::ParamDefault(_)) && !in_q[nid] {
+            if matches!(
+                m.key,
+                TaintNodeKey::ParamDefault(_) | TaintNodeKey::StructFieldDefault(_, _)
+            ) && !in_q[nid]
+            {
                 in_q[nid] = true;
                 queue.push_back(nid);
             }
@@ -118,10 +125,12 @@ impl<'a> TaintBuilder<'a> {
             in_q[nid] = false;
             let prev_cap = self.node_captured_pmask[nid];
             let prev_pfc_len = self.node_param_fn_calls[nid].len();
+            let prev_opfc_len = self.node_outer_param_fn_calls[nid].len();
             let raw = self.compute_node_summary(nid, &summaries, &mut scratch_exprs);
             let joined = join_summary(&summaries[nid], &raw);
             let cap_changed = self.node_captured_pmask[nid] != prev_cap
-                || self.node_param_fn_calls[nid].len() != prev_pfc_len;
+                || self.node_param_fn_calls[nid].len() != prev_pfc_len
+                || self.node_outer_param_fn_calls[nid].len() != prev_opfc_len;
             if summary_changed(&summaries[nid], &joined) || cap_changed {
                 summaries[nid] = joined;
                 for &pred in &rev[nid] {
@@ -475,26 +484,4 @@ impl<'a> TaintBuilder<'a> {
             }
         }
     }
-}
-
-pub(super) fn join_summary(prev: &TaintSummary, next: &TaintSummary) -> TaintSummary {
-    if next.is_sanitizer {
-        return *next;
-    }
-    TaintSummary {
-        value_taint: prev.value_taint.join(next.value_taint),
-        domain_taint: prev.domain_taint.join(next.domain_taint),
-        secret_taint: prev.secret_taint.join(next.secret_taint),
-        param_to_return_mask: prev.param_to_return_mask | next.param_to_return_mask,
-        param_sink_mask: prev.param_sink_mask | next.param_sink_mask,
-        ..*next
-    }
-}
-
-pub(super) fn summary_changed(prev: &TaintSummary, next: &TaintSummary) -> bool {
-    prev.value_taint != next.value_taint
-        || prev.domain_taint != next.domain_taint
-        || prev.secret_taint != next.secret_taint
-        || prev.param_to_return_mask != next.param_to_return_mask
-        || prev.param_sink_mask != next.param_sink_mask
 }

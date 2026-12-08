@@ -13,22 +13,27 @@
 mod analyze;
 mod bind_helpers;
 mod closure;
+mod closure_env;
 mod collect;
 mod defaults;
 mod eval;
 mod eval_call;
 mod field_flow;
+mod flow_worklist;
 mod hof;
 mod hof_carry;
 mod hof_dispatch;
 mod lattice;
+mod outer_calls;
 mod param_flow;
+mod path_map;
 mod sink_demand;
 mod sink_flow;
 mod sink_nested;
 mod sink_unresolved;
 mod sink_val;
 mod sinks;
+mod struct_defaults;
 mod transfer;
 
 use zed_diag::DiagBag;
@@ -390,34 +395,6 @@ fn merge_unique<T: PartialEq + Clone>(dst: &mut Vec<T>, src: &[T]) -> bool {
             dst.push(item.clone());
             changed = true;
         }
-    }
-    changed
-}
-
-fn merge_path_one<T: PartialEq + Clone>(
-    dst: &mut Vec<(Vec<SymId>, Vec<T>)>,
-    path: &[SymId],
-    vals: &[T],
-) -> bool {
-    if let Some((_, cur)) = dst.iter_mut().find(|(p, _)| p.as_slice() == path) {
-        return merge_unique(cur, vals);
-    }
-    let mut v = Vec::new();
-    merge_unique(&mut v, vals);
-    if !v.is_empty() {
-        dst.push((path.to_vec(), v));
-        return true;
-    }
-    false
-}
-
-fn merge_path_entries<T: PartialEq + Clone>(
-    dst: &mut Vec<(Vec<SymId>, Vec<T>)>,
-    src: &[(Vec<SymId>, Vec<T>)],
-) -> bool {
-    let mut changed = false;
-    for (p, vals) in src {
-        changed |= merge_path_one(dst, p, vals);
     }
     changed
 }
