@@ -226,7 +226,6 @@ main() -> int {
 `byte_to_hex`, `int_to_dec`, `bytes_to_hex`):
 
 ```zed
-// (pending: R9-04/string-char-primitives)
 // ✗ ANTI-PATTERN: unbounded `int`, 16-arm ladder, silent catch-all hiding out-of-range inputs
 // bad_hex(n: int) -> Utf8String = match n { 0 -> "0", ..., 14 -> "e", _ -> "f" };
 
@@ -236,13 +235,14 @@ my_hex(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else
 // ✓ IDIOMATIC: constant literal `char_at` is statically total for `n: int[0..=15]`
 my_hex_lut(n: int[0..=15]) -> Utf8String = "0123456789abcdef".char_at(n);
 
-// ✓ IDIOMATIC: prefer shared bounded prelude helpers directly
-format_byte(b: int[0..=255]) -> Utf8String = byte_to_hex(b);
+// ✓ IDIOMATIC: compose bounded nibble/digit primitives (or call `zed/prelude/text.zed`:
+//   `hex_nibble`, `hex_nibble_upper`, `dec_digit`, `ascii_str`, `byte_to_hex`, `int_to_dec`)
+format_byte(b: int[0..=255]) -> Utf8String = my_hex(shr(b, 4)) ++ my_hex(bitAnd(b, 15));
 
-format_count(n: int) -> Utf8String = int_to_dec(n);
+format_digit(d: int[0..=9]) -> Utf8String = from_codepoint(48 + d);
 ```
 
-*(Pending `R9-04/string-char-primitives`: `from_codepoint`, `Utf8String` char/slice/byte ops, `str_from_bytes`, and bounded hex/dec/ASCII prelude helpers — verified live by `R9-04c/verify-prompt-examples`.)*
+*(Built-in primitives `from_codepoint`, `str_from_bytes`, and `Utf8String.{char_at, slice, byte_at, bytes}` are backed by shared bounded hex/dec/ASCII helpers in `zed/prelude/text.zed`.)*
 
 ## 5. Pattern Matching, Occurrence Narrowing, & Failure Atoms ([`04-03 §2–§3`](./04-type-system-and-verification/03-checking-and-narrowing.md#2-occurrence-narrowing-and-failure-atom-bubbling), [`03-02 §2.6`](./03-core-calculus-and-semantics/02-values-and-equality.md#26-failure-as-data-and-atom-bubbling))
 
