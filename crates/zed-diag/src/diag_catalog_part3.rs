@@ -28,6 +28,11 @@ const SPEC_4_2: &str =
     "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §4.2";
 const SPEC_4_4: &str =
     "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §4.4";
+const SPEC_LEX_3_1: &str = "design/02-lexical-and-syntax/01-lexical-structure.md §3.1";
+const SPEC_GEN_4_1: &str =
+    "design/03-core-calculus-and-semantics/04-generations-and-recursion.md §4.1";
+const SPEC_GEN_4_3: &str =
+    "design/03-core-calculus-and-semantics/04-generations-and-recursion.md §4.3";
 
 pub(crate) const RULES_PART3: &[RuleExplain] = &[
     RuleExplain {
@@ -149,6 +154,56 @@ pub(crate) const RULES_PART3: &[RuleExplain] = &[
         bad_example: "f() -> int { local x = 1; x + 1 }",
         good_example: "f() -> int { x = 1; x + 1 }",
         typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_RES_RESERVED",
+        title: "Identifier uses compiler-reserved `__zed_` prefix",
+        severity: ERR,
+        summary: "Identifiers beginning with `__zed_` are reserved for internal compiler linking and test harnesses and cannot be declared in user code.",
+        spec_ref: SPEC_LEX_3_1,
+        bad_example: "__zed_helper(x: int) -> int = x + 1;",
+        good_example: "helper(x: int) -> int = x + 1;",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_SYN_BREAK_VALUE",
+        title: "`break;` cannot carry a value expression",
+        severity: ERR,
+        summary: "`break;` terminates the innermost enclosing `loop` or `for` without producing a value; remove the trailing expression and expose loop results via `initial .x = ...;`.",
+        spec_ref: SPEC_GEN_4_3,
+        bad_example: "loop i { initial .s = 0; if i == 3 { break s; }; s' = s + i; }",
+        good_example: "loop i { initial .s = 0; if i == 3 { break; }; s' = s + i; }",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_SYN_CARRY_FORWARD_KEYED",
+        title: "`with carryForward` on a keyed or frame-boundary `initial` declaration",
+        severity: ERR,
+        summary: "`with carryForward` applies only to unkeyed scalar `initial x = e;` declarations, never to keyed `initial .dp[0] = e;` or `::frames[-k]` boundaries.",
+        spec_ref: SPEC_GEN_4_1,
+        bad_example: "loop i { initial .dp[0] = 1 with carryForward; while i < 4; dp[i + 1] = dp[i]; }",
+        good_example: "loop i { initial .dp[0] = 1; while i < 4; dp[i + 1] = dp[i]; }",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_SYN_LOCAL_INITIAL",
+        title: "`local` cannot precede `initial`",
+        severity: ERR,
+        summary: "Loop `initial` bindings are already local by default unless marked with leading `.`; omit `local` before `initial`.",
+        spec_ref: SPEC_1_3,
+        bad_example: "loop i { local initial x = 0; while i < 4; x' = x + i; }",
+        good_example: "loop i { initial x = 0; while i < 4; x' = x + i; }",
+        typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_SYN_WILDCARD_INITIAL",
+        title: "Wildcard `_` is forbidden as an `initial` target",
+        severity: ERR,
+        summary: "Every `initial` declaration must bind a named generation variable updated by the enclosing loop rather than discarding with `_`.",
+        spec_ref: SPEC_GEN_4_1,
+        bad_example: "loop i { initial _ = 0; while i < 4; }",
+        good_example: "loop i { initial acc = 0; while i < 4; acc' = acc + i; }",
+        typical_safety: LOCAL,
     },
     RuleExplain {
         code: "E_TOP_LEVEL_DOT_BINDING",

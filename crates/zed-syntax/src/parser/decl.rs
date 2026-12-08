@@ -343,7 +343,9 @@ impl Parser<'_> {
         } else {
             Vec::new()
         };
-        self.expect(TokenKind::Eq);
+        if self.expect(TokenKind::Eq).is_some() {
+            let _ = self.eat(TokenKind::Pipe);
+        }
         let ty = self.parse_type();
         if self.expect(TokenKind::Semi).is_none() {
             self.sync_to_decl();
