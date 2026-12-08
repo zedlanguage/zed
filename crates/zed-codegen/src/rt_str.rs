@@ -274,6 +274,7 @@ mod tests {
     fn test_atoms() -> AtomTable {
         AtomTable {
             bad_encoding: 555,
+            not_finite: 556,
             out_of_bounds: 556,
             invalid: 557,
             type_mismatch: 558,
@@ -398,6 +399,7 @@ mod tests {
         let c: *mut RtContext = &raw mut ctx;
         let at = AtomTable {
             bad_encoding: 555,
+            not_finite: 556,
             out_of_bounds: 556,
             invalid: 557,
             type_mismatch: 558,

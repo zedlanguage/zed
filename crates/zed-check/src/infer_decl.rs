@@ -265,28 +265,16 @@ fn bind_callable_params(
     sig: Option<&FnSig>,
 ) {
     let param_offset = usize::from(decl.this_ty.is_some());
+    let def_ctx = FnContext {
+        this_ty: decl.this_ty,
+        ..FnContext::default()
+    };
     for (i, p) in decl.params.iter().enumerate() {
         let pty = sig
             .and_then(|s| s.params.get(i + param_offset).map(|ps| ps.ty))
             .unwrap_or(env.arena.any);
-        if let Some(pdef) = env.binder_def(p.name, p.span) {
-            env.set_def_type(pdef, pty);
-            env.bind_scope_sym(p.name, pdef);
-            crate::where_refine::bind_param_refinement(
-                env,
-                sig.map(|s| s.def_id),
-                i + param_offset,
-                pdef,
-            );
-        }
         if let Some(def_expr) = p.default {
-            let dty = check_expr_iter(
-                env,
-                inputs,
-                def_expr,
-                CheckMode::Check(pty),
-                FnContext::default(),
-            );
+            let dty = check_expr_iter(env, inputs, def_expr, CheckMode::Check(pty), def_ctx);
             let dspan = inputs.ast.expr_span(def_expr).unwrap_or(p.span);
             let _ = check_subtype_with_repairs(
                 env,
@@ -301,6 +289,16 @@ fn bind_callable_params(
                     context: "default parameter value mismatch",
                     is_return: false,
                 },
+            );
+        }
+        if let Some(pdef) = env.binder_def(p.name, p.span) {
+            env.set_def_type(pdef, pty);
+            env.bind_scope_sym(p.name, pdef);
+            crate::where_refine::bind_param_refinement(
+                env,
+                sig.map(|s| s.def_id),
+                i + param_offset,
+                pdef,
             );
         }
     }

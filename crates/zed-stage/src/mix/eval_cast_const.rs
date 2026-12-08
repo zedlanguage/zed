@@ -1,0 +1,248 @@
+//! Compile-time partial-evaluation folding for numeric/string casts (`A1`) and
+//! extended string methods (`A4`) over [`ConstVal`] (`R9-04c`).
+
+#![forbid(unsafe_code)]
+
+use zed_num::{
+    CanonF32, CanonF64, f64_to_int_trunc, format_f32_canonical, format_f64_canonical,
+    int_to_f32_round, int_to_f64_round, rat_to_f32_round, rat_to_f64_round, rat_to_int_trunc,
+};
+use zed_zir::{ConstVal, PrimOp};
+
+use crate::mix::eval_kernel::{KernelPrimOutcome, finish_const_outcome};
+
+/// Returns `true` when `op` is a pure, non-trapping cast or extended string
+/// primitive eligible for constant-body folding.
+#[must_use]
+pub(crate) const fn is_pure_non_trapping_cast_or_str_op(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::CastToF64
+            | PrimOp::CastToF32
+            | PrimOp::CastToStr
+            | PrimOp::CastF32ToStr
+            | PrimOp::StrCodepoints
+            | PrimOp::StrSplit
+            | PrimOp::StrLower
+            | PrimOp::StrUpper
+            | PrimOp::StrTrim
+    )
+}
+
+fn fold_cast_to_str(arg: &ConstVal, is_f32: bool) -> Option<ConstVal> {
+    match arg {
+        ConstVal::Str(s) => Some(ConstVal::Str(s.clone())),
+        ConstVal::Int(n) => Some(ConstVal::Str(n.to_string())),
+        ConstVal::Bool(b) => Some(ConstVal::Str(if *b { "true" } else { "false" }.to_owned())),
+        ConstVal::F32(f) => Some(ConstVal::Str(format_f32_canonical(f.get()))),
+        ConstVal::F64(f) => Some(ConstVal::Str(if is_f32 {
+            format_f32_canonical(f.get() as f32)
+        } else {
+            format_f64_canonical(f.get())
+        })),
+        ConstVal::Rat(r) => Some(ConstVal::Str(format!("{}/{}", r.num(), r.den()))),
+        _ => None,
+    }
+}
+
+/// Attempts compile-time folding of cast (`CastTo*`) and unary string
+/// transformation (`StrLower`, `StrUpper`, `StrTrim`) primitives over constants.
+///
+/// Non-finite `CastToInt` returns `KernelPrimOutcome::Residualize` so runtime
+/// `#notFinite` semantics match all four differential tiers identically.
+pub(crate) fn try_eval_cast_or_str_ext(
+    op: PrimOp,
+    args: &[ConstVal],
+    remaining_mem: usize,
+) -> Option<KernelPrimOutcome> {
+    let [arg] = args else {
+        return None;
+    };
+    if matches!(arg, ConstVal::Atom(_)) {
+        return (matches!(op, PrimOp::CastToInt) || is_pure_non_trapping_cast_or_str_op(op))
+            .then_some(KernelPrimOutcome::Residualize);
+    }
+    let folded = match op {
+        PrimOp::CastToInt => match arg {
+            ConstVal::Int(n) => Some(ConstVal::Int(n.clone())),
+            ConstVal::F64(f) => f64_to_int_trunc(f.get()).map(ConstVal::Int),
+            ConstVal::F32(f) => f64_to_int_trunc(f64::from(f.get())).map(ConstVal::Int),
+            ConstVal::Rat(r) => Some(ConstVal::Int(rat_to_int_trunc(r))),
+            _ => None,
+        },
+        PrimOp::CastToF64 => match arg {
+            ConstVal::F64(f) => Some(ConstVal::F64(CanonF64::new(f.get()))),
+            ConstVal::F32(f) => Some(ConstVal::F64(CanonF64::new(f64::from(f.get())))),
+            ConstVal::Int(n) => Some(ConstVal::F64(CanonF64::new(int_to_f64_round(n)))),
+            ConstVal::Rat(r) => Some(ConstVal::F64(CanonF64::new(rat_to_f64_round(r)))),
+            _ => None,
+        },
+        PrimOp::CastToF32 => match arg {
+            ConstVal::F32(f) => Some(ConstVal::F32(CanonF32::new(f.get()))),
+            ConstVal::F64(f) => Some(ConstVal::F32(CanonF32::new(f.get() as f32))),
+            ConstVal::Int(n) => Some(ConstVal::F32(CanonF32::new(int_to_f32_round(n)))),
+            ConstVal::Rat(r) => Some(ConstVal::F32(CanonF32::new(rat_to_f32_round(r)))),
+            _ => None,
+        },
+        PrimOp::CastToStr | PrimOp::CastF32ToStr => {
+            fold_cast_to_str(arg, matches!(op, PrimOp::CastF32ToStr))
+        }
+        PrimOp::StrLower => match arg {
+            ConstVal::Str(s) => Some(ConstVal::Str(s.to_lowercase())),
+            _ => None,
+        },
+        PrimOp::StrUpper => match arg {
+            ConstVal::Str(s) => Some(ConstVal::Str(s.to_uppercase())),
+            _ => None,
+        },
+        PrimOp::StrTrim => match arg {
+            ConstVal::Str(s) => Some(ConstVal::Str(s.trim().to_owned())),
+            _ => None,
+        },
+        _ => return None,
+    };
+    Some(match folded {
+        Some(c) => finish_const_outcome(c, remaining_mem),
+        None => KernelPrimOutcome::Residualize,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_intern::SymId;
+    use zed_num::{Int, Rat};
+
+    #[test]
+    fn fold_numeric_casts_cover_carriers_and_residualize_non_finite() {
+        let ev = |op, c| try_eval_cast_or_str_ext(op, &[c], 1024);
+        assert!(matches!(
+            ev(PrimOp::CastToInt, ConstVal::F64(CanonF64::new(-4.9))),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::Int(n), .. }) if n == Int::from(-4)
+        ));
+        assert!(matches!(
+            ev(PrimOp::CastToInt, ConstVal::F32(CanonF32::new(3.7))),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::Int(n), .. }) if n == Int::from(3)
+        ));
+        assert!(matches!(
+            ev(PrimOp::CastToInt, ConstVal::Int(Int::from(9))),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::Int(n), .. }) if n == Int::from(9)
+        ));
+        assert_eq!(
+            ev(PrimOp::CastToInt, ConstVal::F64(CanonF64::new(f64::NAN))),
+            Some(KernelPrimOutcome::Residualize)
+        );
+        assert_eq!(
+            ev(PrimOp::CastToInt, ConstVal::Atom(SymId(1))),
+            Some(KernelPrimOutcome::Residualize)
+        );
+        assert!(matches!(
+            ev(PrimOp::CastToF64, ConstVal::Int(Int::from(7))),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::F64(f), .. }) if f == CanonF64::new(7.0)
+        ));
+        assert!(matches!(
+            ev(PrimOp::CastToF64, ConstVal::F32(CanonF32::new(1.5))),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::F64(f), .. }) if f == CanonF64::new(1.5)
+        ));
+        assert!(matches!(
+            ev(PrimOp::CastToF64, ConstVal::F64(CanonF64::new(2.5))),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::F64(f), .. }) if f == CanonF64::new(2.5)
+        ));
+        assert!(matches!(
+            ev(PrimOp::CastToF32, ConstVal::Int(Int::from(7))),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::F32(f), .. }) if f == CanonF32::new(7.0)
+        ));
+        assert!(matches!(
+            ev(PrimOp::CastToF32, ConstVal::F64(CanonF64::new(0.1))),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::F32(f), .. }) if f == CanonF32::new(0.1_f32)
+        ));
+        assert!(matches!(
+            ev(PrimOp::CastToF32, ConstVal::F32(CanonF32::new(0.5))),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::F32(f), .. }) if f == CanonF32::new(0.5)
+        ));
+        if let Ok(r) = Rat::new(Int::from(5), Int::from(2)) {
+            assert!(matches!(
+                ev(PrimOp::CastToInt, ConstVal::Rat(r.clone())),
+                Some(KernelPrimOutcome::Evaluated { value: ConstVal::Int(n), .. }) if n == Int::from(2)
+            ));
+            assert!(matches!(
+                ev(PrimOp::CastToF64, ConstVal::Rat(r.clone())),
+                Some(KernelPrimOutcome::Evaluated { value: ConstVal::F64(f), .. }) if f == CanonF64::new(2.5)
+            ));
+            assert!(matches!(
+                ev(PrimOp::CastToF32, ConstVal::Rat(r)),
+                Some(KernelPrimOutcome::Evaluated { value: ConstVal::F32(f), .. }) if f == CanonF32::new(2.5)
+            ));
+        }
+    }
+
+    #[test]
+    fn fold_str_casts_and_methods_cover_carriers_and_residualize_bad_args() {
+        let ev = |op, c| try_eval_cast_or_str_ext(op, &[c], 1024);
+        if let Ok(r) = Rat::new(Int::from(5), Int::from(2)) {
+            assert!(matches!(
+                ev(PrimOp::CastToStr, ConstVal::Rat(r)),
+                Some(KernelPrimOutcome::Evaluated { value: ConstVal::Str(s), .. }) if s == "5/2"
+            ));
+        }
+        assert!(matches!(
+            ev(PrimOp::CastToStr, ConstVal::Bool(true)),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::Str(s), .. }) if s == "true"
+        ));
+        assert!(matches!(
+            ev(PrimOp::CastToStr, ConstVal::Bool(false)),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::Str(s), .. }) if s == "false"
+        ));
+        assert!(matches!(
+            ev(PrimOp::CastToStr, ConstVal::Int(Int::from(-9))),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::Str(s), .. }) if s == "-9"
+        ));
+        assert!(matches!(
+            ev(PrimOp::CastToStr, ConstVal::Str("ok".to_owned())),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::Str(s), .. }) if s == "ok"
+        ));
+        assert!(matches!(
+            ev(PrimOp::CastToStr, ConstVal::F64(CanonF64::new(1.5))),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::Str(s), .. }) if s == "1.5"
+        ));
+        assert!(matches!(
+            ev(PrimOp::CastF32ToStr, ConstVal::F32(CanonF32::new(0.1))),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::Str(s), .. }) if s == "0.1"
+        ));
+        assert!(matches!(
+            ev(PrimOp::CastF32ToStr, ConstVal::F64(CanonF64::new(f64::from(0.1_f32)))),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::Str(s), .. }) if s == "0.1"
+        ));
+        assert!(matches!(
+            ev(PrimOp::StrLower, ConstVal::Str("AbC".to_owned())),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::Str(s), .. }) if s == "abc"
+        ));
+        assert!(matches!(
+            ev(PrimOp::StrUpper, ConstVal::Str("AbC".to_owned())),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::Str(s), .. }) if s == "ABC"
+        ));
+        assert!(matches!(
+            ev(PrimOp::StrTrim, ConstVal::Str(" hi ".to_owned())),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::Str(s), .. }) if s == "hi"
+        ));
+        for bad_op in [
+            PrimOp::CastToInt,
+            PrimOp::CastToF64,
+            PrimOp::CastToF32,
+            PrimOp::CastToStr,
+            PrimOp::StrLower,
+            PrimOp::StrUpper,
+            PrimOp::StrTrim,
+        ] {
+            assert_eq!(
+                ev(bad_op, ConstVal::Unit),
+                Some(KernelPrimOutcome::Residualize)
+            );
+        }
+        assert_eq!(ev(PrimOp::Add, ConstVal::Unit), None);
+        assert_eq!(try_eval_cast_or_str_ext(PrimOp::CastToInt, &[], 1024), None);
+        assert!(is_pure_non_trapping_cast_or_str_op(PrimOp::CastToF64));
+        assert!(is_pure_non_trapping_cast_or_str_op(PrimOp::StrTrim));
+        assert!(!is_pure_non_trapping_cast_or_str_op(PrimOp::CastToInt));
+    }
+}

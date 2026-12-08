@@ -28,26 +28,39 @@ impl EvalSession<'_, '_> {
         prim: Prim,
         args: Vec<Value>,
     ) -> Result<EvalOutcome, EvalBreak> {
-        let val = match prim {
+        let pure_res = match prim {
+            Prim::MapMake => {
+                return self
+                    .eval_coll_make(true, prim, args)
+                    .map(EvalOutcome::Value);
+            }
+            Prim::SetMake => {
+                return self
+                    .eval_coll_make(false, prim, args)
+                    .map(EvalOutcome::Value);
+            }
+            Prim::MapInverse | Prim::MapImage | Prim::Classes(_) | Prim::ArrayToFamily => {
+                return self.eval_remap_prim(prim, args).map(EvalOutcome::Value);
+            }
             Prim::ArrayLen
             | Prim::ArrayPush
             | Prim::ArrayPop
             | Prim::ArraySet
             | Prim::ArraySlice
-            | Prim::ArrayConcat => eval_array_prim(&mut self.families, prim, args, self.atoms)?,
+            | Prim::ArrayConcat => eval_array_prim(&mut self.families, prim, args, self.atoms),
             Prim::BytesMake
             | Prim::BytesLen
             | Prim::BytesGet
             | Prim::BytesSlice
-            | Prim::BytesConcat => eval_bytes_prim(&mut self.families, prim, args, self.atoms)?,
-            Prim::RangeGet => eval_range_get(args, self.atoms)?,
-            Prim::RangeContains => eval_range_contains(args, self.atoms)?,
-            Prim::RangeSlice => eval_range_slice(args, self.atoms)?,
+            | Prim::BytesConcat => eval_bytes_prim(&mut self.families, prim, args, self.atoms),
+            Prim::RangeGet => eval_range_get(args, self.atoms),
+            Prim::RangeContains => eval_range_contains(args, self.atoms),
+            Prim::RangeSlice => eval_range_slice(args, self.atoms),
             Prim::IntervalSetMake => {
-                crate::interval_set::eval_interval_set_make(&self.families, args, self.atoms)?
+                crate::interval_set::eval_interval_set_make(&self.families, args, self.atoms)
             }
-            Prim::IntervalSetCount => crate::interval_set::eval_interval_set_count(args)?,
-            Prim::TestIntervalSet => crate::interval_set::eval_test_interval_set(args)?,
+            Prim::IntervalSetCount => crate::interval_set::eval_interval_set_count(args),
+            Prim::TestIntervalSet => crate::interval_set::eval_test_interval_set(args),
             Prim::StrFromCodepoint
             | Prim::StrCharAt
             | Prim::StrSlice
@@ -55,16 +68,23 @@ impl EvalSession<'_, '_> {
             | Prim::StrByteLen
             | Prim::StrBytes
             | Prim::StrFromBytes => {
-                crate::prim_str::eval_str_prim(&self.families, prim, args, self.atoms)?
+                crate::prim_str::eval_str_prim(&self.families, prim, args, self.atoms)
             }
-            Prim::MapMake => self.eval_coll_make(true, prim, args)?,
-            Prim::SetMake => self.eval_coll_make(false, prim, args)?,
-            Prim::MapInverse | Prim::MapImage | Prim::Classes(_) | Prim::ArrayToFamily => {
-                self.eval_remap_prim(prim, args)?
+            Prim::CastToInt
+            | Prim::CastToF64
+            | Prim::CastToF32
+            | Prim::CastToStr
+            | Prim::CastF32ToStr => crate::prim_cast::eval_cast_prim(prim, args, self.atoms),
+            Prim::StrCodepoints
+            | Prim::StrSplit
+            | Prim::StrLower
+            | Prim::StrUpper
+            | Prim::StrTrim => {
+                crate::prim_str_ext::eval_str_ext_prim(&mut self.families, prim, args, self.atoms)
             }
-            _ => self.eval_map_set_prim(prim, args)?,
+            _ => return self.eval_map_set_prim(prim, args).map(EvalOutcome::Value),
         };
-        Ok(EvalOutcome::Value(val))
+        pure_res.map(EvalOutcome::Value).map_err(EvalBreak::from)
     }
 
     fn materialize_checked(

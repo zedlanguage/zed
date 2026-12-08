@@ -89,7 +89,7 @@ fn gen_specialized_unit_src(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(
             src,
-            "h{i}(flag: bool, x: int) -> int = if flag {{ print(x); x }} else {{ x + {i} }};"
+            "h{i}(flag: bool, x: int) -> int = if flag {{ log <- Utf8String(x); x }} else {{ x + {i} }};"
         );
         let _ = writeln!(src, "c{i}(x: int) -> int = h{i}(false, x);");
     }

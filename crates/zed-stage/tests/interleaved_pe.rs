@@ -324,7 +324,7 @@ e4 = even(4);
 safe_div(x: int) -> int = if x == 0 { 1 } else { 10 / x };
 pick_union(b: bool) = if b { 1 } else { true };
 skip_arm() = if false { 1 / 0 };
-maybe_one(b: bool) = if b { print(1); };
+maybe_one(b: bool) = if b { stderr <- \"1\"; };
 ";
     let mut st_nar = compile_unit_interleaved(
         FileId(14),
@@ -464,4 +464,20 @@ a + b;
     assert_eq!(staged.metrics.max_check_executions, 1);
     assert_eq!(staged.metrics.poisoned_nodes, 0);
     assert!(staged.metrics.refused_cycles.is_empty());
+}
+
+#[test]
+fn interleaved_poisoned_default_poisons_fn_body_and_guarded_arm() {
+    let mut interner = Interner::new();
+    let src = "\
+cyc_a = cyc_b + 1;
+cyc_b = cyc_a + 1;
+flag = true;
+f(x: int = cyc_a) -> int = x + 1;
+g(x: int = cyc_a) -> int = if flag { x } else { 0 };
+";
+    let staged = compile_unit_interleaved(FileId(19), src, &mut interner, StageLimits::default())
+        .expect("poisoned default compiles to diagnostics");
+    assert!(staged.metrics.poisoned_nodes > 0);
+    assert!(!staged.metrics.refused_cycles.is_empty());
 }

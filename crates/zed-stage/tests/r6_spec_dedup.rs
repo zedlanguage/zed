@@ -157,7 +157,7 @@ fn distinct_spec_keys_folding_identically_merge_onto_one_shared_func() -> TestRe
     let src = r#"
 pick__spec_0(x: int) -> int = x;
 pick(mode: int, x: int) -> int =
-    if mode > 0 { x + 1 } else { print(x); x };
+    if mode > 0 { x + 1 } else { log <- Utf8String(x); x };
 
 call_a(x: int) -> int = pick(1, x);
 call_b(x: int) -> int = pick(2, x);
@@ -243,23 +243,23 @@ main() -> int = call_a(10) + call_b(20) + pick__spec_0(0);
 #[test]
 fn distinct_ops_facts_cryptosafe_sanitizers_fuel_and_callees_never_merge() -> TestRes {
     let src = r#"
-add_k(k: int, x: int) -> int = if k > 0 { x + k } else { print(x); x };
+add_k(k: int, x: int) -> int = if k > 0 { x + k } else { log <- Utf8String(x); x };
 
 @cryptosafe
 cs_pick(pub_flag: bool, s: int[0..=65535] with taint(#secret)) -> int =
-    if pub_flag { s + 1 } else { print(s); s };
+    if pub_flag { s + 1 } else { log <- Utf8String(s); s };
 @sanitizer
 san_pick(pub_flag: bool, x: int with taint(#sql)) -> int =
-    if pub_flag { x + 1 } else { print(x); x };
+    if pub_flag { x + 1 } else { log <- Utf8String(x); x };
 plain_pick(pub_flag: bool, x: int) -> int =
-    if pub_flag { x + 1 } else { print(x); x };
+    if pub_flag { x + 1 } else { log <- Utf8String(x); x };
 
 @grants(#net)
 net_leaf(x: int) -> int = x + 1;
 pure_leaf(x: int) -> int = x + 1;
 
-wrap_net(flag: bool, x: int) -> int = if flag { net_leaf(x) } else { print(x); x };
-wrap_pure(flag: bool, x: int) -> int = if flag { pure_leaf(x) } else { print(x); x };
+wrap_net(flag: bool, x: int) -> int = if flag { net_leaf(x) } else { log <- Utf8String(x); x };
+wrap_pure(flag: bool, x: int) -> int = if flag { pure_leaf(x) } else { log <- Utf8String(x); x };
 
 @fuel(10)
 f10(flag: bool, n: int) -> int | #fuelExhausted = if flag { n + 1 } else { f10(flag, n) };
@@ -399,19 +399,19 @@ main() -> int = u1(5) + u2(5) + u4(5) + u6(5) + u7(5) + u8(5);
 fn recursive_mutual_scc_dedup_and_asymmetric_four_cycle_separation() -> TestRes {
     let src = r#"
 inc_one(x: int) -> int = x + 1;
-countdown(mode: int, n: int) -> int = if n <= 0 { if mode > 0 { 0 } else { print(n); 0 } } else { inc_one(n) + countdown(mode, n - 1) };
+countdown(mode: int, n: int) -> int = if n <= 0 { if mode > 0 { 0 } else { log <- Utf8String(n); 0 } } else { inc_one(n) + countdown(mode, n - 1) };
 type Nat = #z | #s(Nat);
-depth(mode: int, t: Nat) -> int = match t { #z -> if mode > 0 { 0 } else { print(0); 0 }, #s(p) -> 1 + depth(mode, p) };
+depth(mode: int, t: Nat) -> int = match t { #z -> if mode > 0 { 0 } else { log <- "0"; 0 }, #s(p) -> 1 + depth(mode, p) };
 da(t: Nat) -> int = depth(1, t); db(t: Nat) -> int = depth(2, t);
-even_m(mode: int, n: int) -> bool = if n <= 0 { if mode > 0 { true } else { print(n); true } } else { odd_m(mode, n - 1) };
-odd_m(mode: int, n: int) -> bool = if n <= 0 { if mode > 0 { false } else { print(n); false } } else { even_m(mode, n - 1) };
+even_m(mode: int, n: int) -> bool = if n <= 0 { if mode > 0 { true } else { log <- Utf8String(n); true } } else { odd_m(mode, n - 1) };
+odd_m(mode: int, n: int) -> bool = if n <= 0 { if mode > 0 { false } else { log <- Utf8String(n); false } } else { even_m(mode, n - 1) };
 cd_a(n: int) -> int = countdown(1, n); cd_b(n: int) -> int = countdown(2, n);
 ev_a(n: int) -> bool = even_m(1, n); ev_b(n: int) -> bool = even_m(2, n);
 @cryptosafe
-c0(flag: bool, n: int) -> int = if n <= 0 { if flag { 0 } else { print(n); 0 } } else { c1(flag, n - 1) };
-c1(flag: bool, n: int) -> int = if n <= 0 { if flag { 0 } else { print(n); 0 } } else { c2(flag, n - 1) };
-c2(flag: bool, n: int) -> int = if n <= 0 { if flag { 0 } else { print(n); 0 } } else { c3(flag, n - 1) };
-c3(flag: bool, n: int) -> int = if n <= 0 { if flag { 0 } else { print(n); 0 } } else { c0(flag, n - 1) };
+c0(flag: bool, n: int) -> int = if n <= 0 { if flag { 0 } else { log <- Utf8String(n); 0 } } else { c1(flag, n - 1) };
+c1(flag: bool, n: int) -> int = if n <= 0 { if flag { 0 } else { log <- Utf8String(n); 0 } } else { c2(flag, n - 1) };
+c2(flag: bool, n: int) -> int = if n <= 0 { if flag { 0 } else { log <- Utf8String(n); 0 } } else { c3(flag, n - 1) };
+c3(flag: bool, n: int) -> int = if n <= 0 { if flag { 0 } else { log <- Utf8String(n); 0 } } else { c0(flag, n - 1) };
 run_cycle(n: int) -> int = c0(true, n);
 main() -> int = cd_a(5) + cd_b(4) + run_cycle(4) + da(#s(#z)) + db(#s(#z));
 "#;
@@ -479,16 +479,16 @@ main() -> int = cd_a(5) + cd_b(4) + run_cycle(4) + da(#s(#z)) + db(#s(#z));
 #[test]
 fn transitive_else_theta_lambda_callback_and_impure_args_deduplicate_soundly() -> TestRes {
     let src = r#"
-leaf(mode: int, x: int) -> int = if mode > 0 { x + 2 } else { print(x); x };
+leaf(mode: int, x: int) -> int = if mode > 0 { x + 2 } else { log <- Utf8String(x); x };
 hop(mode: int, x: int) -> int = leaf(mode, x * 2);
-else_pick(v: int | #a | #b | #err, x: int) -> int = v else #a -> x + 1 else #b -> x + 1 else #err -> { print(x); x + 9 };
-else_dyn(flag: bool, v: int | #a | #err, x: int) -> int = if flag { v else #a -> x + 1 else #err -> x + 2 } else { print(x); x };
-loop_pick(mode: int, n: int) -> int { if mode > 0 { local s = loop { initial a = n; initial acc = 0; while a > 0; a' = a - 1; acc' = acc + a; }; s.acc } else { print(n); 0 } }
-lam_pick(mode: int, x: int) -> int { if mode > 0 { local f = (y: int) -> y + x; f(3) } else { print(x); x } }
+else_pick(v: int | #a | #b | #err, x: int) -> int = v else #a -> x + 1 else #b -> x + 1 else #err -> { log <- Utf8String(x); x + 9 };
+else_dyn(flag: bool, v: int | #a | #err, x: int) -> int = if flag { v else #a -> x + 1 else #err -> x + 2 } else { log <- Utf8String(x); x };
+loop_pick(mode: int, n: int) -> int { if mode > 0 { local s = loop { initial a = n; initial acc = 0; while a > 0; a' = a - 1; acc' = acc + a; }; s.acc } else { log <- Utf8String(n); 0 } }
+lam_pick(mode: int, x: int) -> int { if mode > 0 { local f = (y: int) -> y + x; f(3) } else { log <- Utf8String(x); x } }
 apply_cb(cb: int -> int, x: int) -> int = cb(x);
 cb_one(x: int) -> int = x + 5;
 cb_two(x: int) -> int = x + 5;
-tag_pick(tag: Utf8String, x: int) -> int = if tag == "io" { print(x); x } else { x + 4 };
+tag_pick(tag: Utf8String, x: int) -> int = if tag == "io" { log <- Utf8String(x); x } else { x + 4 };
 h1(x: int) -> int = hop(1, x); h2(x: int) -> int = hop(2, x);
 ea(x: int) -> int = else_pick(#a, x); eb(x: int) -> int = else_pick(#b, x); en(x: int) -> int = else_pick(7, x);
 ed(v: int | #a | #err, x: int) -> int = else_dyn(true, v, x);
@@ -496,7 +496,7 @@ l1(n: int) -> int = loop_pick(1, n); l2(n: int) -> int = loop_pick(2, n);
 m1(x: int) -> int = lam_pick(1, x); m2(x: int) -> int = lam_pick(2, x);
 c1(x: int) -> int = apply_cb(cb_one, x); c2(x: int) -> int = apply_cb(cb_two, x);
 s1(x: int) -> int = tag_pick("alpha", x); s2(x: int) -> int = tag_pick("beta", x);
-impure_arg(x: int) -> int = leaf({ print(x); 1 }, x);
+impure_arg(x: int) -> int = leaf({ log <- Utf8String(x); 1 }, x);
 main() -> int = h1(3) + h2(4) + ea(2) + eb(3) + en(5) + ed(#a, 1) + loop_pick(1, 4) + loop_pick(2, 4) + lam_pick(1, 2) + lam_pick(2, 2) + c1(1) + c2(1) + s1(2) + s2(3);
 "#;
     let mut interner = Interner::new();
@@ -550,9 +550,9 @@ main() -> int = h1(3) + h2(4) + ea(2) + eb(3) + en(5) + ed(#a, 1) + loop_pick(1,
 
 #[test]
 fn incremental_early_cutoff_and_zero_overhead_dynamic_unit() -> TestRes {
-    let src_v1 = "pick(mode: int, x: int) -> int = if mode > 0 { x + 1 } else { print(x); x + 99 };\na(x: int) -> int = pick(1, x); b(x: int) -> int = pick(-1, x); main() -> int = a(5);";
-    let src_v2 = "pick(m: int, y: int) -> int = if m > 0 { y + 1 } else { print(y); y + 100 };\na(x: int) -> int = pick(1, x); b(x: int) -> int = pick(-1, x); main() -> int = a(5);";
-    let src_v3 = "pick(m: int, y: int) -> int = if m > 0 { y + 2 } else { print(y); y + 100 };\na(x: int) -> int = pick(1, x); b(x: int) -> int = pick(-1, x); main() -> int = a(5);";
+    let src_v1 = "pick(mode: int, x: int) -> int = if mode > 0 { x + 1 } else { log <- Utf8String(x); x + 99 };\na(x: int) -> int = pick(1, x); b(x: int) -> int = pick(-1, x); main() -> int = a(5);";
+    let src_v2 = "pick(m: int, y: int) -> int = if m > 0 { y + 1 } else { log <- Utf8String(y); y + 100 };\na(x: int) -> int = pick(1, x); b(x: int) -> int = pick(-1, x); main() -> int = a(5);";
+    let src_v3 = "pick(m: int, y: int) -> int = if m > 0 { y + 2 } else { log <- Utf8String(y); y + 100 };\na(x: int) -> int = pick(1, x); b(x: int) -> int = pick(-1, x); main() -> int = a(5);";
 
     let mut interner = Interner::new();
     let s1 = compile_ok(src_v1, &mut interner)?;
@@ -619,7 +619,7 @@ fn incremental_early_cutoff_and_zero_overhead_dynamic_unit() -> TestRes {
 #[test]
 fn stage_limits_and_direct_zir_load_param_remap_keypath_and_base_identity() -> TestRes {
     let src = r#"
-pick(mode: int, x: int) -> int = if mode > 0 { x + 1 } else { print(x); x };
+pick(mode: int, x: int) -> int = if mode > 0 { x + 1 } else { log <- Utf8String(x); x };
 a(x: int) -> int = pick(1, x);
 main() -> int = a(9);
 "#;
@@ -913,7 +913,7 @@ main() -> int = a(9);
     )?;
     assert_eq!(unsimp.spec_dedup.shared_after, 0);
     let as_unit = compile_ok(
-        "vlen(mode: int, xs: Vec(int)) -> int = if mode > 0 { xs.len } else { print(xs.len); 0 };\nmain() -> int = { local a = [1, 2, 3]; vlen(1, a) + vlen(2, a) };",
+        "vlen(mode: int, xs: Vec(int)) -> int = if mode > 0 { xs.len } else { log <- Utf8String(xs.len); 0 };\nmain() -> int = { local a = [1, 2, 3]; vlen(1, a) + vlen(2, a) };",
         &mut ci,
     )?;
     assert_eq!(as_unit.spec_dedup.shared_after, 1);
@@ -950,7 +950,7 @@ main() -> int = a(9);
     );
 
     // P0-1: colliding-alpha `@fuel(1)`/`@fuel(100)` callees with swapped dataflow + Gamma/Lambda/Theta/ElseHandle.
-    let p01_src = "@fuel(1) fa(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { fa(n - 1) };\n@fuel(100) fb(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { fb(n - 1) };\npa(flag: bool, n: int) -> int = if flag { local r1 = fa(n) else #fuelExhausted -> 1; local r2 = fb(n) else #fuelExhausted -> 1; local f = (k: int) -> k + r1; local s = loop { initial a = 1; initial acc = 0; while a > 0; a' = a - 1; acc' = acc + f(r2); }; r1 * 100 + r2 + s.acc } else { print(n); 0 };\npb(flag: bool, n: int) -> int = if flag { local r1 = fa(n) else #fuelExhausted -> 1; local r2 = fb(n) else #fuelExhausted -> 1; local f = (k: int) -> k + r2; local s = loop { initial a = 1; initial acc = 0; while a > 0; a' = a - 1; acc' = acc + f(r1); }; r2 * 100 + r1 + s.acc } else { print(n); 0 };\npa2(flag: bool, m: int) -> int = if flag { local r1 = fa(m) else #fuelExhausted -> 1; local r2 = fb(m) else #fuelExhausted -> 1; local f = (k: int) -> k + r1; local s = loop { initial a = 1; initial acc = 0; while a > 0; a' = a - 1; acc' = acc + f(r2); }; r1 * 100 + r2 + s.acc } else { print(m); 0 };\nca(n: int) -> int = pa(true, n); cb(n: int) -> int = pb(true, n); ca2(n: int) -> int = pa2(true, n);\nmain() -> int = ca(2) + cb(2) + ca2(2);";
+    let p01_src = "@fuel(1) fa(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { fa(n - 1) };\n@fuel(100) fb(n: int) -> int | #fuelExhausted = if n <= 0 { 0 } else { fb(n - 1) };\npa(flag: bool, n: int) -> int = if flag { local r1 = fa(n) else #fuelExhausted -> 1; local r2 = fb(n) else #fuelExhausted -> 1; local f = (k: int) -> k + r1; local s = loop { initial a = 1; initial acc = 0; while a > 0; a' = a - 1; acc' = acc + f(r2); }; r1 * 100 + r2 + s.acc } else { log <- Utf8String(n); 0 };\npb(flag: bool, n: int) -> int = if flag { local r1 = fa(n) else #fuelExhausted -> 1; local r2 = fb(n) else #fuelExhausted -> 1; local f = (k: int) -> k + r2; local s = loop { initial a = 1; initial acc = 0; while a > 0; a' = a - 1; acc' = acc + f(r1); }; r2 * 100 + r1 + s.acc } else { log <- Utf8String(n); 0 };\npa2(flag: bool, m: int) -> int = if flag { local r1 = fa(m) else #fuelExhausted -> 1; local r2 = fb(m) else #fuelExhausted -> 1; local f = (k: int) -> k + r1; local s = loop { initial a = 1; initial acc = 0; while a > 0; a' = a - 1; acc' = acc + f(r2); }; r1 * 100 + r2 + s.acc } else { log <- Utf8String(m); 0 };\nca(n: int) -> int = pa(true, n); cb(n: int) -> int = pb(true, n); ca2(n: int) -> int = pa2(true, n);\nmain() -> int = ca(2) + cb(2) + ca2(2);";
     let p01 = compile_ok(p01_src, &mut ci)?;
     let args2 = [ct.clone(), SpecArg::Const(ConstVal::Int(Int::from(2)))];
     assert_ne!(
@@ -963,7 +963,7 @@ main() -> int = a(9);
     );
 
     // P0-1B: cross-SCC and intra-SCC colliding callees + newly-split colliding peers.
-    let p01b_src = "@fuel(1) fa(n: int) -> int | #fuelExhausted = if n <= 0 { 2 } else { fa(n - 1) };\n@fuel(100) fb(n: int) -> int | #fuelExhausted = if n <= 0 { 2 } else { fb(n - 1) };\nu1(f: bool, n: int) -> int = if f { if n <= 0 { local a = fa(2) else #fuelExhausted -> 1; local b = fb(2) else #fuelExhausted -> 1; a * 10 + b } else { v1(f, n - 1) } } else { print(n); 0 };\nv1(f: bool, n: int) -> int = if f { if n <= 0 { 7 } else { u1(f, n - 1) } } else { print(n); 0 };\nu2(f: bool, n: int) -> int = if f { if n <= 0 { local a = fa(2) else #fuelExhausted -> 1; local b = fb(2) else #fuelExhausted -> 1; b * 10 + a } else { v2(f, n - 1) } } else { print(n); 0 };\nv2(f: bool, n: int) -> int = if f { if n <= 0 { 7 } else { u2(f, n - 1) } } else { print(n); 0 };\nw1(f: bool, n: int) -> int = if f { if n <= 0 { local a = fa(2) else #fuelExhausted -> 1; local b = fb(2) else #fuelExhausted -> 1; a * 10 + b } else if n == 1 { x1(f, n - 1) } else if n == 2 { x2(f, n - 1) } else if n == 3 { y1(f, n - 1) } else { y2(f, n - 1) } } else { print(n); 0 };\nw2(f: bool, n: int) -> int = if f { if n <= 0 { local a = fa(2) else #fuelExhausted -> 1; local b = fb(2) else #fuelExhausted -> 1; b * 10 + a } else if n == 1 { x1(f, n - 1) } else if n == 2 { x2(f, n - 1) } else if n == 3 { y1(f, n - 1) } else { y2(f, n - 1) } } else { print(n); 0 };\nx1(f: bool, n: int) -> int = if f { if n <= 0 { 7 } else { w1(f, n - 1) } } else { print(n); 0 };\nx2(f: bool, n: int) -> int = if f { if n <= 0 { 7 } else { w2(f, n - 1) } } else { print(n); 0 };\ny1(f: bool, n: int) -> int = if f { if n <= 0 { 9 } else { local a = w1(f, n - 1); local b = w2(f, n - 1); a * 100 + b } } else { print(n); 0 };\ny2(f: bool, n: int) -> int = if f { if n <= 0 { 9 } else { local a = w1(f, n - 1); local b = w2(f, n - 1); b * 100 + a } } else { print(n); 0 };\ndyn_one() -> int = { local s = loop { initial i = 0; while i < 1; i' = i + 1; }; s.i };\nrun(n: int) -> int = v1(true, n) + v2(true, n) + x1(true, n) + x2(true, n) + y1(true, n) + y2(true, n);\nmain() -> int = run(dyn_one());";
+    let p01b_src = "@fuel(1) fa(n: int) -> int | #fuelExhausted = if n <= 0 { 2 } else { fa(n - 1) };\n@fuel(100) fb(n: int) -> int | #fuelExhausted = if n <= 0 { 2 } else { fb(n - 1) };\nu1(f: bool, n: int) -> int = if f { if n <= 0 { local a = fa(2) else #fuelExhausted -> 1; local b = fb(2) else #fuelExhausted -> 1; a * 10 + b } else { v1(f, n - 1) } } else { log <- Utf8String(n); 0 };\nv1(f: bool, n: int) -> int = if f { if n <= 0 { 7 } else { u1(f, n - 1) } } else { log <- Utf8String(n); 0 };\nu2(f: bool, n: int) -> int = if f { if n <= 0 { local a = fa(2) else #fuelExhausted -> 1; local b = fb(2) else #fuelExhausted -> 1; b * 10 + a } else { v2(f, n - 1) } } else { log <- Utf8String(n); 0 };\nv2(f: bool, n: int) -> int = if f { if n <= 0 { 7 } else { u2(f, n - 1) } } else { log <- Utf8String(n); 0 };\nw1(f: bool, n: int) -> int = if f { if n <= 0 { local a = fa(2) else #fuelExhausted -> 1; local b = fb(2) else #fuelExhausted -> 1; a * 10 + b } else if n == 1 { x1(f, n - 1) } else if n == 2 { x2(f, n - 1) } else if n == 3 { y1(f, n - 1) } else { y2(f, n - 1) } } else { log <- Utf8String(n); 0 };\nw2(f: bool, n: int) -> int = if f { if n <= 0 { local a = fa(2) else #fuelExhausted -> 1; local b = fb(2) else #fuelExhausted -> 1; b * 10 + a } else if n == 1 { x1(f, n - 1) } else if n == 2 { x2(f, n - 1) } else if n == 3 { y1(f, n - 1) } else { y2(f, n - 1) } } else { log <- Utf8String(n); 0 };\nx1(f: bool, n: int) -> int = if f { if n <= 0 { 7 } else { w1(f, n - 1) } } else { log <- Utf8String(n); 0 };\nx2(f: bool, n: int) -> int = if f { if n <= 0 { 7 } else { w2(f, n - 1) } } else { log <- Utf8String(n); 0 };\ny1(f: bool, n: int) -> int = if f { if n <= 0 { 9 } else { local a = w1(f, n - 1); local b = w2(f, n - 1); a * 100 + b } } else { log <- Utf8String(n); 0 };\ny2(f: bool, n: int) -> int = if f { if n <= 0 { 9 } else { local a = w1(f, n - 1); local b = w2(f, n - 1); b * 100 + a } } else { log <- Utf8String(n); 0 };\ndyn_one() -> int = { local s = loop { initial i = 0; while i < 1; i' = i + 1; }; s.i };\nrun(n: int) -> int = v1(true, n) + v2(true, n) + x1(true, n) + x2(true, n) + y1(true, n) + y2(true, n);\nmain() -> int = run(dyn_one());";
     let p01b = compile_ok(p01b_src, &mut ci)?;
     let td = [ct, SpecArg::Dynamic];
     assert_ne!(lk_u(&p01b, &ci, "v1", &td)?, lk_u(&p01b, &ci, "v2", &td)?);

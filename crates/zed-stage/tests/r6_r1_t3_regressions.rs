@@ -47,7 +47,7 @@ clean_sql(flag: bool, x: int with taint(#sql)) -> int =
         @taint(#sql) local t = x;
         t + 1
     } else {
-        print(x);
+        log <- Utf8String(x);
         x
     };
 
@@ -56,7 +56,7 @@ pass_sql(flag: bool, x: int with taint(#sql)) -> int =
         @taint(#sql) local t = x;
         t + 1
     } else {
-        print(x);
+        log <- Utf8String(x);
         x
     };
 
@@ -147,18 +147,18 @@ get_flag_2hop() -> bool = get_flag();
 @cryptosafe
 caller_direct(pub_mode: bool, x: int) -> int =
     if pub_mode {
-        if get_flag() { x + 1 } else { print(x); x + 2 }
+        if get_flag() { x + 1 } else { log <- Utf8String(x); x + 2 }
     } else {
-        print(x);
+        log <- Utf8String(x);
         x
     };
 
 @cryptosafe
 caller_2hop(pub_mode: bool, x: int) -> int =
     if pub_mode {
-        if get_flag_2hop() { x + 1 } else { print(x); x + 2 }
+        if get_flag_2hop() { x + 1 } else { log <- Utf8String(x); x + 2 }
     } else {
-        print(x);
+        log <- Utf8String(x);
         x
     };
 

@@ -108,13 +108,13 @@ fn form2_trailing_sinks_overloads_methods_indexed_def_and_return_blocks() -> Tes
     let src = "\
 struct Boxed { v: int }
 Boxed.log_me() {
-  print(this.v);
+  log <- this.v;
 }
 log_v(x: int) {
-  print(x);
+  log <- x;
 }
 log_v(s: Utf8String) {
-  print(s);
+  log <- s;
 }
 with_return(x: int) -> int {
   local doubled = x * 2;
@@ -136,7 +136,7 @@ main() -> int {
   };
   local r4 = {
     a = 40;
-    print(a)
+    log_v(a)
   };
   r1.a + r2.a + r3.a + r4.a + with_return(5)
 }
@@ -153,7 +153,7 @@ check_ok(fail: bool) -> int | #fail {
 }
 main() {
   _ = check_ok(true);
-  print(\"unreachable\");
+  log <- \"unreachable\";
 }
 ";
     let fail_out = verify_uniform_three_way("form0_main_fallible_err", fail_main_src)?;
@@ -241,7 +241,7 @@ main() -> int {
   local r_semi = loop t {
     while t < 3;
     t * 10;
-    print(t);
+    log <- t;
   };
   local f_semi = for x in 0..<3 {
     local k = x + 1;
@@ -300,7 +300,7 @@ main() -> int {
   local c = loop t {
     while t < 2;
     initial s = 0;
-    print(s);
+    log <- s;
     s' = s + t + 1;
   };
   a + b + c.s
@@ -324,7 +324,7 @@ main() -> int {
     _ = x + 1;
     local p, q = (x, x * 3);
     val = p + q;
-    if x == 1 { print(x); }
+    if x == 1 { log <- x; }
   };
   local r2 = rows[2] else #outOfBounds -> { val = 0; };
 
@@ -392,12 +392,13 @@ fn collapsed_form2_semicolon_trailing_effect_and_for_parity() -> TestRes {
     // trailing `;`, trailing Form 0 effects, and inside `for` bodies must return
     // the collapsed record directly rather than `{ f: () }`.
     let src = "\
+emit_log(v: int | Utf8String) { log <- v; }
 mk_if_semi(c: bool) {
   if c { a = 1; b = 2; } else { a = 3; b = 4; };
 }
 mk_if_eff(c: bool) {
   if c { a = 1; b = 2; } else { a = 3; b = 4; };
-  print(\"x\")
+  emit_log(\"x\")
 }
 mk_nested_semi(t0: int) {
   local t = t0 + 1;
@@ -405,7 +406,7 @@ mk_nested_semi(t0: int) {
 }
 mk_match_eff(k: int) {
   match k { 1 -> { a = 5; b = 6; }, _ -> { a = 7; b = 8; } };
-  print(\"m\");
+  log <- \"m\";
 }
 main() -> int {
   local r1 = mk_if_semi(true);
@@ -417,7 +418,7 @@ main() -> int {
   };
   local f2 = for x in [1, 2] {
     if x == 1 { a = 4; } else { a = 6; };
-    print(\"f\")
+    emit_log(\"f\")
   };
   local f1_0 = f1[0] else #outOfBounds -> { a = 0; b = 0; };
   local f1_1 = f1[1] else #outOfBounds -> { a = 0; b = 0; };
@@ -445,45 +446,46 @@ fn bare_value_followed_by_effects_locals_and_ufcs_println_parity() -> TestRes {
     // statement-only effects (`println`, UFCS `"hi".println()`) or `local`
     // statements must evaluate trailing effects and still return the bare value.
     let src = "\
+emit_log(v: int | Utf8String) { log <- v; }
 ok_or_err(fail: bool) -> int | #err {
   if fail { #err } else { 5 }
 }
 b_tail_eff() -> int {
   42;
-  print(\"after\")
+  emit_log(\"after\")
 }
 b_semi_eff() -> int {
   42;
-  print(\"after\");
+  log <- \"after\";
 }
 b_trailing_local() -> int {
   42;
   local y = 1;
-  print(y);
+  log <- y;
 }
 b_ufcs_print() -> int {
   local x = 10;
   x + 5;
-  \"hi\".print()
+  \"hi\".emit_log()
 }
 b_prefix_guard_then_bare_and_post(fail: bool) -> int | #err {
   _ = ok_or_err(fail);
   99;
   local y = 2;
-  print(y);
+  log <- y;
 }
 b_prefix_if_return(early: bool) -> int {
-  if early { return 7; } else { 11; print(\"late\"); }
+  if early { return 7; } else { 11; log <- \"late\"; }
 }
 main() -> int {
   local xs = for x in [1, 2, 3] {
     x * 10;
-    print(\"step\");
+    log <- \"step\";
   };
   local ys = for x in [1, 2, 3] {
     x * 2;
     local k = x + 1;
-    print(k)
+    emit_log(k)
   };
   local x0 = xs[0] else #outOfBounds -> 0;
   local x1 = xs[1] else #outOfBounds -> 0;
@@ -558,9 +560,9 @@ err_pair(fail: bool) -> (int, int | #boom) {
   if fail { (5, #boom) } else { (5, 2) }
 }
 form0_fail(fail: bool) {
-  print(0);
+  log <- 0;
   if fail {
-    print(1);
+    log <- 1;
     _ = err_int(true);
   };
 }
@@ -578,12 +580,12 @@ f1_post_stmts_fail(fail: bool) -> int | #boom {
   form0_fail(false);
   _ = err_int(fail);
   local z = 1;
-  print(z);
+  log <- z;
 }
 f1_post_tuple_wild_fail(fail: bool) -> int | #boom {
   42;
   local p, _ = err_pair(fail);
-  print(p);
+  log <- p;
 }
 for_local_fn() -> int {
   local xs = for x in [1, 2, 3] {
@@ -676,29 +678,30 @@ main() -> int {
 #[test]
 fn annotated_decls_indirect_calls_and_multi_guards_parity() -> TestRes {
     let src = r#"
+emit_log(v: int | Utf8String) { log <- v; }
 err_int(fail: bool) -> int | #boom = if fail { #boom } else { 1 };
 form0_fail(fail: bool) {
-  print(0);
+  log <- 0;
   if fail {
-    print(1);
+    log <- 1;
     _ = err_int(true);
   };
 }
 indirect_and_lambda_calls(cb: (int) -> int) -> int {
   local a = {
     cb(4);
-    print("after_cb");
+    log <- "after_cb";
   };
   local b = {
     ((v: int) -> v + 2)(5);
-    print("after_lam");
+    log <- "after_lam";
   };
   a + b
 }
 post_annot_decl_fail(fail: bool) -> int | #boom {
   20;
   type LocalAlias = int;
-  @doc("eff") print(1);
+  @doc("eff") emit_log(1);
   @doc("bind") local _ = err_int(fail);
 }
 post_annot_expr_fail(fail: bool) -> int | #boom {
@@ -723,7 +726,7 @@ for_annotated_decls(fail_bind: bool, fail_expr: bool) -> int | #boom {
     type StepI = int;
     @doc("bind") local y = x + 1;
     @doc("tbind") local p, _ = (y, err_int(fail_bind && x == 2));
-    @doc("eff") print(p);
+    @doc("eff") emit_log(p);
     @doc("eff_fail") form0_fail(fail_expr && x == 2);
     p
   };
@@ -757,7 +760,8 @@ fn guard_if_prefix_kblock_and_post_seq_guard_if_parity() -> TestRes {
     // `if` in `post_stmts` / unsemicoloned `post_tail` across ZIR and `zed-kernel`.
     let src = r#"
 err_int(fail: bool) -> int | #boom = if fail { #boom } else { 1 };
-form0_fail(fail: bool) { print(0); if fail { print(1); _ = err_int(true); }; }
+emit_log(v: int | Utf8String) { log <- v; }
+form0_fail(fail: bool) { log <- 0; if fail { log <- 1; _ = err_int(true); }; }
 f1a(early: bool, fail: bool) -> int | #boom {
   @log if early { return 99; } else { 0; };
   42;
@@ -776,7 +780,7 @@ g1b(early: bool, fail: bool) -> int | #boom {
 h1c(early: bool) -> { a: int } {
   @log if early { return { a = 99; }; } else { a = 0; };
   a = 42;
-  print(a)
+  emit_log(a)
 }
 p4_f1_stmt(c: bool) -> int { 42; @log if c { return 99; } else { 0; }; }
 p4_f1_else_ret(c: bool) -> int { 42; @log if c { 0; } else { return 77; }; }
@@ -786,16 +790,16 @@ p4_f1_mix(c: bool, fail: bool) -> int | #boom {
   local k = 2; 40 + k; local x = 10;
   @log if c { return x + k; } else { 0; };
   _ = err_int(fail);
-  print("tail")
+  emit_log("tail")
 }
 p4_f2_stmt(c: bool) -> { a: int } { a = 42; @log if c { return { a = 99; }; } else { a = 0; }; }
 p4_f1_tail(x: int) -> int { if x == 1 { 42; if x == 2 { return 99; } } else { 10 } }
-p4_f1_else_tail(x: int) -> int { if x == 1 { 42; if x == 1 { print("ok") } else { return 77; } } else { 10 } }
+p4_f1_else_tail(x: int) -> int { if x == 1 { 42; if x == 1 { emit_log("ok") } else { return 77; } } else { 10 } }
 p4_f2_tail(x: int) -> { a: int } { if x == 1 { a = 42; if x == 2 { return { a = 99; }; } } else { a = 10; } }
 p4_f2_else_tail(x: int, fail: bool) -> { a: int } | #boom {
   if x == 1 { a = 42; if x == 1 { form0_fail(fail); } else { return { a = 99; }; } } else { a = 10; }
 }
-p4_dead_after_both_ret(c: bool) -> int { if c { return 31; } else { return 37; }; print("dead"); }
+p4_dead_after_both_ret(c: bool) -> int { if c { return 31; } else { return 37; }; log <- "dead"; }
 main() -> int {
   local r1 = f1a(false, true) else #boom -> 5;
   local r2 = f1a(true, true) else #boom -> 0;
@@ -841,12 +845,13 @@ fn kfor_indexed_def_and_loop_tail_annotated_effects_parity() -> TestRes {
     // `Decl::IndexedDef` inside `for`, unsemicoloned `loop` tail effects,
     // annotated `Decl::Expr`/`Decl::Push`, and `@doc(...) local h' = ...;`.
     let src = r#"
+emit_log(v: int | Utf8String) { log <- v; }
 touch(v: int) -> int = v + 1;
 loop_form0_tail() {
   loop i {
     while i < 3;
-    @doc("p") stdout <- touch(i);
-    print(touch(i))
+    @doc("p") log <- touch(i);
+    emit_log(touch(i))
   }
 }
 for_indexed_def() -> int {
@@ -867,8 +872,8 @@ loop_form2_tail_and_annot() -> int {
     @doc("u") local h' = h + 1;
     s' = s + h;
     local msg = s + t;
-    @doc("e") print(touch(t));
-    print(touch(msg))
+    @doc("e") emit_log(touch(t));
+    emit_log(touch(msg))
   };
   r.s
 }

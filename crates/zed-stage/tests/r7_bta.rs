@@ -621,7 +621,7 @@ inspect_all(x: int) -> int = {
 @cryptosafe
 cs_fn(k: bool with taint("secret"), u: int with taint(#untrusted), x: int) -> int =
     if k { x + u } else { x - u };
-imp_fn(x: int) -> int = { print(x); x };
+imp_fn(x: int) -> int = { stderr <- Utf8String(x); x };
 pure_fn(flag: bool, x: int) -> int = if flag { x + 1 } else { x + 2 };
 main() -> int = cs_fn(true, 1, 5) + pure_fn(true, 3);
 "#;

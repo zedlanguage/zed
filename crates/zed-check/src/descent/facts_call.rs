@@ -103,16 +103,15 @@ impl BodyWalker<'_> {
             }
             self.record_intra_scc_call(call_eid, target_def, receiver, args, in_tail);
         } else {
-            if let Some(def) = self.inputs.resolved.def(target_def)
-                && matches!(def.kind, zed_resolve::DefKind::Prelude { .. })
-                && self
-                    .inputs
-                    .interner
-                    .resolve(def.name)
-                    .is_some_and(super::facts_expr::alloc_ops::is_heap_allocating_prelude_fn)
-            {
-                self.out.has_heap_alloc = true;
-            }
+            self.out.has_heap_alloc |= super::facts_expr::alloc_ops::check_prelude_call_heap_alloc(
+                self.env,
+                self.inputs.resolved,
+                self.inputs.interner,
+                call_eid,
+                target_def,
+                receiver,
+                args,
+            );
             self.out.external_callees.push(target_def);
         }
         if let Some(recv_eid) = receiver {

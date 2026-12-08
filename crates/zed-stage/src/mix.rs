@@ -16,6 +16,7 @@ mod engine;
 mod env;
 mod equiv;
 mod equiv_domain;
+mod eval_cast_const;
 mod eval_kernel;
 mod eval_zir;
 mod local_hash;

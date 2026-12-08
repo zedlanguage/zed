@@ -415,7 +415,7 @@ pa(flag: bool, n: int) -> int = if flag {
     local r2 = fb(n) else #fuelExhausted -> 1;
     if (r1 > 0) &&& (r2 > 0) { r1 * 10 + r2 } else { 0 }
 } else {
-    print(n);
+    log <- Utf8String(n);
     0
 };
 
@@ -424,7 +424,7 @@ pb(flag: bool, n: int) -> int = if flag {
     local r2 = fb(n) else #fuelExhausted -> 1;
     if (r2 > 0) &&& (r1 > 0) { r2 * 10 + r1 } else { 0 }
 } else {
-    print(n);
+    log <- Utf8String(n);
     0
 };
 

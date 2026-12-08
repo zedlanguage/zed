@@ -21,14 +21,16 @@ use crate::dag_build::{BuiltUnitDag, IfJoinInfo, build_unit_compile_dag};
 use crate::eval_r1::{PeCache, PeEvalOutcome, PureFnTable};
 pub use crate::intrinsics_stage::compile_unit_interleaved;
 use crate::pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome};
-use crate::pipeline_pe::{elaborate_and_verify_folded, run_unit_specialization};
+use crate::pipeline_pe::{
+    bind_and_check_fn_params, elaborate_and_verify_folded, run_unit_specialization,
+};
 use crate::rec_effects::{
     RecEffectsTable, enforce_verified_rec_effects, publish_rec_effects_from_typed,
 };
 use crate::stage_guard::{check_stage_limit_errors, emit_blocked_check_diag};
 use crate::unit_env::{
-    bind_fn_params, check_top_bind_decl, finalize_staged_if_join_blocks, fn_return_ctx,
-    seed_unit_headers, verify_fn_return,
+    check_top_bind_decl, finalize_staged_if_join_blocks, fn_return_ctx, seed_unit_headers,
+    verify_fn_return,
 };
 use crate::unit_env_prune::prune_resolved_builtin_method_errors;
 use crate::{StageError, StageLimits};
@@ -377,17 +379,16 @@ impl InterleavedExecutor<'_> {
         def: Option<DefId>,
         expr: ExprId,
     ) -> CheckOutcome {
-        let diag_before = self.env.diags.len();
-        let mark = self.env.begin_tx();
-        let fn_ctx = bind_fn_params(self.env, &self.inputs, decl);
-        let mode = fn_ctx.ret_ty.map_or(CheckMode::Synth, CheckMode::Check);
+        let (diag_before, mark) = (self.env.diags.len(), self.env.begin_tx());
+        let fn_ctx =
+            bind_and_check_fn_params(self.env, &self.inputs, &self.known, &self.barrier, decl);
         let out = check_expr_frontier(
             self.env,
             &self.inputs,
             &self.known,
             &self.barrier,
             expr,
-            mode,
+            fn_ctx.ret_ty.map_or(CheckMode::Synth, CheckMode::Check),
             fn_ctx,
         );
         let Some(body_ty) = out.expr_ty.filter(|_| !out.blocked) else {
@@ -411,22 +412,21 @@ impl InterleavedExecutor<'_> {
         decl: DeclId,
         expr: ExprId,
     ) -> CheckOutcome {
-        let diag_before = self.env.diags.len();
-        let mark = self.env.begin_tx();
-        let fn_ctx = bind_fn_params(self.env, &self.inputs, decl);
+        let (diag_before, mark) = (self.env.diags.len(), self.env.begin_tx());
+        let fn_ctx =
+            bind_and_check_fn_params(self.env, &self.inputs, &self.known, &self.barrier, decl);
         if let Some(narrowed) = self.arm_narrowings.get(&node_id) {
             for &(def_id, ty) in narrowed {
                 self.env.set_narrowed(def_id, ty);
             }
         }
-        let mode = fn_ctx.ret_ty.map_or(CheckMode::Synth, CheckMode::Check);
         let out = check_expr_frontier(
             self.env,
             &self.inputs,
             &self.known,
             &self.barrier,
             expr,
-            mode,
+            fn_ctx.ret_ty.map_or(CheckMode::Synth, CheckMode::Check),
             fn_ctx,
         );
         let Some(arm_ty) = out.expr_ty.filter(|_| !out.blocked) else {

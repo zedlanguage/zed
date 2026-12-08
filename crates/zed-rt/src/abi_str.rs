@@ -7,8 +7,51 @@
 )]
 
 use crate::abi::{ctx_mut, error_atom};
+use crate::heap::{RtError, RtHeap};
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom};
+
+impl RtHeap {
+    /// Materializes Unicode scalar codepoints of `word` into a persistent `PVec`.
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live object owned by `self`.
+    pub unsafe fn rope_codepoints(&mut self, word: Word) -> Result<Word, RtError> {
+        self.rope_codepoints_inner(word)
+    }
+
+    /// Splits UTF-8 rope `word` by separator rope `sep` into a `PVec` of ropes.
+    ///
+    /// # Safety
+    /// Any heap pointer in `word` or `sep` must point to a live object owned by `self`.
+    pub unsafe fn rope_split(&mut self, word: Word, sep: Word) -> Result<Word, RtError> {
+        self.rope_split_inner(word, sep)
+    }
+
+    /// Returns the Unicode lowercase mapping of UTF-8 rope `word`.
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live object owned by `self`.
+    pub unsafe fn rope_lower(&mut self, word: Word) -> Result<Word, RtError> {
+        self.rope_lower_inner(word)
+    }
+
+    /// Returns the Unicode uppercase mapping of UTF-8 rope `word`.
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live object owned by `self`.
+    pub unsafe fn rope_upper(&mut self, word: Word) -> Result<Word, RtError> {
+        self.rope_upper_inner(word)
+    }
+
+    /// Trims leading and trailing Unicode whitespace from UTF-8 rope `word`.
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live object owned by `self`.
+    pub unsafe fn rope_trim(&mut self, word: Word) -> Result<Word, RtError> {
+        self.rope_trim_inner(word)
+    }
+}
 
 /// Allocates a single-codepoint `Utf8String` rope from Unicode scalar `cp` in `O(1)`.
 ///
@@ -110,5 +153,163 @@ pub unsafe extern "C" fn zed_rt_str_from_bytes(ctx: *mut RtContext, word: Word) 
     match c.heap.bytes_to_rope_inner(word) {
         Ok(w) => w,
         Err(ref err) => error_atom(err),
+    }
+}
+
+/// Materializes the Unicode scalar codepoints of `word` into a `PVec` of `int`.
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed; `word` must be a live word from `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_str_codepoints(ctx: *mut RtContext, word: Word) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.heap.rope_codepoints_inner(word) {
+        Ok(w) => w,
+        Err(ref err) => error_atom(err),
+    }
+}
+
+/// Splits UTF-8 rope `word` by separator rope `sep` into a `PVec` of ropes.
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed; `word` and `sep` must live in `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_str_split_sep(ctx: *mut RtContext, word: Word, sep: Word) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.heap.rope_split_inner(word, sep) {
+        Ok(w) => w,
+        Err(ref err) => error_atom(err),
+    }
+}
+
+/// Returns the Unicode lowercase mapping of UTF-8 rope `word`.
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed; `word` must be a live word from `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_str_lower(ctx: *mut RtContext, word: Word) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.heap.rope_lower_inner(word) {
+        Ok(w) => w,
+        Err(ref err) => error_atom(err),
+    }
+}
+
+/// Returns the Unicode uppercase mapping of UTF-8 rope `word`.
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed; `word` must be a live word from `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_str_upper(ctx: *mut RtContext, word: Word) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.heap.rope_upper_inner(word) {
+        Ok(w) => w,
+        Err(ref err) => error_atom(err),
+    }
+}
+
+/// Trims leading and trailing Unicode whitespace from UTF-8 rope `word`.
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed; `word` must be a live word from `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_str_trim(ctx: *mut RtContext, word: Word) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.heap.rope_trim_inner(word) {
+        Ok(w) => w,
+        Err(ref err) => error_atom(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abi_str_ext_entrypoints_cover_null_ok_err_and_rc_zero() {
+        let mut ctx = RtContext::default();
+        let ctx_p: *mut RtContext = &mut ctx;
+        let null: *mut RtContext = std::ptr::null_mut();
+        let tm = Word::atom(builtin_atom::TYPE_MISMATCH);
+        let unit = Word::unit();
+
+        // SAFETY: `ctx_p` is an exclusive valid `RtContext` pointer and `null` tests the null guard.
+        unsafe {
+            assert_eq!(zed_rt_str_codepoints(null, unit), tm);
+            assert_eq!(zed_rt_str_split_sep(null, unit, unit), tm);
+            assert_eq!(zed_rt_str_lower(null, unit), tm);
+            assert_eq!(zed_rt_str_upper(null, unit), tm);
+            assert_eq!(zed_rt_str_trim(null, unit), tm);
+
+            assert_eq!(zed_rt_str_codepoints(ctx_p, unit), tm);
+            assert_eq!(zed_rt_str_split_sep(ctx_p, unit, unit), tm);
+            assert_eq!(zed_rt_str_lower(ctx_p, unit), tm);
+            assert_eq!(zed_rt_str_upper(ctx_p, unit), tm);
+            assert_eq!(zed_rt_str_trim(ctx_p, unit), tm);
+
+            if let (Ok(s), Ok(sep)) = (
+                ctx.heap.alloc_rope_str("  Ab,Cd  "),
+                ctx.heap.alloc_rope_str(","),
+            ) {
+                let cp = zed_rt_str_codepoints(ctx_p, s);
+                assert!(ctx.heap.pvec_to_vec(cp).is_ok_and(|v| v.len() == 9));
+                let _ = ctx.heap.dec_rc(cp);
+
+                let lo = zed_rt_str_lower(ctx_p, s);
+                assert_eq!(ctx.heap.rope_to_string(lo), Ok("  ab,cd  ".to_owned()));
+                let _ = ctx.heap.dec_rc(lo);
+
+                let up = zed_rt_str_upper(ctx_p, s);
+                assert_eq!(ctx.heap.rope_to_string(up), Ok("  AB,CD  ".to_owned()));
+                let _ = ctx.heap.dec_rc(up);
+
+                let tr = zed_rt_str_trim(ctx_p, s);
+                assert_eq!(ctx.heap.rope_to_string(tr), Ok("Ab,Cd".to_owned()));
+                let sp = zed_rt_str_split_sep(ctx_p, tr, sep);
+                assert!(ctx.heap.pvec_to_vec(sp).is_ok_and(|v| v.len() == 2));
+                let _ = ctx.heap.dec_rc(sp);
+                let _ = ctx.heap.dec_rc(tr);
+
+                assert!(ctx.heap.rope_codepoints(s).is_ok_and(|w| {
+                    let _ = ctx.heap.dec_rc(w);
+                    true
+                }));
+                assert!(ctx.heap.rope_split(s, sep).is_ok_and(|w| {
+                    let _ = ctx.heap.dec_rc(w);
+                    true
+                }));
+                assert!(ctx.heap.rope_lower(s).is_ok_and(|w| {
+                    let _ = ctx.heap.dec_rc(w);
+                    true
+                }));
+                assert!(ctx.heap.rope_upper(s).is_ok_and(|w| {
+                    let _ = ctx.heap.dec_rc(w);
+                    true
+                }));
+                assert!(ctx.heap.rope_trim(s).is_ok_and(|w| {
+                    let _ = ctx.heap.dec_rc(w);
+                    true
+                }));
+
+                let _ = ctx.heap.dec_rc(s);
+                let _ = ctx.heap.dec_rc(sep);
+            }
+        }
+        assert_eq!(ctx.heap.live_objects(), 0);
     }
 }

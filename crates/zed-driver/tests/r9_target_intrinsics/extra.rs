@@ -433,7 +433,7 @@ fn t10_intrinsics_driver_error_and_fallback_paths() -> Result<(), Box<dyn std::e
     assert!(
         compile_source_with_cpu_tiers(
             "e7.zed",
-            "pick(m: int, x: int) -> int = if m > 0 { x + 1 } else { print(x); x }; a(x: int) -> int = pick(1, x); main() -> int = a(9);\n",
+            "pick(m: int, x: int) -> int = if m > 0 { x + 1 } else { log <- Utf8String(x); x }; a(x: int) -> int = pick(1, x); main() -> int = a(9);\n",
             &[],
             tiny,
         )
@@ -557,7 +557,7 @@ fn t11b_tree_shake_and_spec_dedup_intrinsic_edges() -> Result<(), Box<dyn std::e
 cs_pick(mode: int[0..=10], x: int[0..=100]) -> int[0..=100] =\n\
     if mode > 0 { x } else { 0 };\n\
 pick(mode: int, x: int) -> int =\n\
-    if mode > 0 { popcount(x) + 1 } else { print(x); x * 10 };\n\
+    if mode > 0 { popcount(x) + 1 } else { log <- Utf8String(x); x * 10 };\n\
 call_c1(x: int[0..=100]) -> int[0..=100] = cs_pick(1, x);\n\
 call_c2(x: int[0..=100]) -> int[0..=100] = cs_pick(2, x);\n\
 call_p1(x: int) -> int = pick(1, x);\n\

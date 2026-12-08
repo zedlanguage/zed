@@ -155,7 +155,7 @@ fn range_summary_carrier_hint(ctx: &KernelLowerer<'_>, eid: ExprId, expr: &Expr)
     }
 }
 
-fn coll_elem_carrier_hint(arena: &TypeArena, tid: TypeId) -> u8 {
+pub(crate) fn coll_elem_carrier_hint(arena: &TypeArena, tid: TypeId) -> u8 {
     let mut stack = vec![tid];
     let mut found: Option<u8> = None;
     while let Some(cur) = stack.pop() {
@@ -189,7 +189,7 @@ fn coll_elem_carrier_hint(arena: &TypeArena, tid: TypeId) -> u8 {
     found.unwrap_or(0)
 }
 
-fn scalar_carrier_hint(arena: &TypeArena, tid: TypeId) -> u8 {
+pub(crate) fn scalar_carrier_hint(arena: &TypeArena, tid: TypeId) -> u8 {
     let mut stack = vec![tid];
     let mut found: Option<u8> = None;
     while let Some(cur) = stack.pop() {
@@ -311,6 +311,11 @@ const fn plan_kcoll_prim(op: CollectionOp) -> KCollPrimPlan {
         CollectionOp::StrSlice => KCollPrimPlan::Simple(Prim::StrSlice, false, false),
         CollectionOp::StrByteAt => KCollPrimPlan::Simple(Prim::StrByteAt, false, false),
         CollectionOp::StrBytes => KCollPrimPlan::Simple(Prim::StrBytes, false, false),
+        CollectionOp::StrCodepoints => KCollPrimPlan::Simple(Prim::StrCodepoints, false, false),
+        CollectionOp::StrSplit => KCollPrimPlan::Simple(Prim::StrSplit, false, false),
+        CollectionOp::StrLower => KCollPrimPlan::Simple(Prim::StrLower, false, false),
+        CollectionOp::StrUpper => KCollPrimPlan::Simple(Prim::StrUpper, false, false),
+        CollectionOp::StrTrim => KCollPrimPlan::Simple(Prim::StrTrim, false, false),
         CollectionOp::RangeSlice => KCollPrimPlan::Simple(Prim::RangeSlice, false, false),
         CollectionOp::SeqMake => KCollPrimPlan::Simple(Prim::SeqMake, false, false),
         CollectionOp::SeqConcat => KCollPrimPlan::Simple(Prim::SeqConcat, false, false),

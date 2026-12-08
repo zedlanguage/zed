@@ -7,7 +7,7 @@
 use zed_domains::{Bound, Interval};
 use zed_intern::Interner;
 use zed_num::Int;
-use zed_types::TypeId;
+use zed_types::{Carrier, TypeId, without_atoms};
 
 use crate::calls::ResolvedCallArg;
 use crate::env::{FnSig, TypeEnv};
@@ -32,6 +32,16 @@ pub(crate) fn refine_prelude_return(
         return sig.ret_ty;
     };
     match (name, args) {
+        ("int", [a]) => {
+            let non_atom = env.arena.carriers(a.ty).diff(Carrier::Atom.mask());
+            if non_atom.diff(Carrier::Int.mask()).is_empty() {
+                without_atoms(&mut env.arena, a.ty)
+            } else if non_atom.diff(Carrier::Rat.mask()).is_empty() {
+                env.arena.int_ty
+            } else {
+                sig.ret_ty
+            }
+        }
         ("abs", [a]) => extract_int_domain(&env.arena, a.ty)
             .map_or(sig.ret_ty, |d| env.arena.int_interval(d.interval().abs())),
         ("min" | "max" | "bitOr" | "bitAnd" | "shr" | "shl", [a, b]) => {

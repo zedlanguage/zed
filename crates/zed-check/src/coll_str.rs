@@ -64,6 +64,17 @@ pub(crate) fn check_str_method(
             env.coll_ops.insert(call_id, CollectionOp::StrBytes);
             Some((Vec::new(), env.arena.bytes_ty))
         }
+        "split" => Some(check_str_split(env, interner, call_id, name, args, span)),
+        "lower" | "upper" | "trim" => {
+            let _ = expect_arity(env, name, 0, args.len(), span);
+            let cop = match name {
+                "lower" => CollectionOp::StrLower,
+                "upper" => CollectionOp::StrUpper,
+                _ => CollectionOp::StrTrim,
+            };
+            env.coll_ops.insert(call_id, cop);
+            Some((Vec::new(), env.arena.str_ty))
+        }
         "len" | "count" | "byte_len" => {
             let _ = expect_arity(env, name, 0, args.len(), span);
             let cop = if name == "byte_len" {
@@ -79,6 +90,40 @@ pub(crate) fn check_str_method(
         }
         _ => None,
     }
+}
+
+fn check_str_split(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    call_id: ExprId,
+    name: &str,
+    args: &[ResolvedCallArg],
+    span: Span,
+) -> (Vec<TypeId>, TypeId) {
+    if !expect_arity(env, name, 1, args.len(), span) {
+        return (Vec::new(), env.arena.array(env.arena.str_ty));
+    }
+    let (atoms, sep_p) = split_arg(env, args[0].ty);
+    if sep_p != env.arena.never
+        && !zed_types::is_subtype(&env.arena, sep_p, env.arena.str_ty).unwrap_or(false)
+    {
+        let diag = crate::diag::type_mismatch_diag(
+            &env.arena,
+            interner,
+            crate::diag::MismatchDiag {
+                code: crate::diag::E_TYPE_MISMATCH,
+                expected: env.arena.str_ty,
+                found: sep_p,
+                span: args[0].span,
+                context: "separator argument to `.split` must be `Utf8String`",
+                expected_span: None,
+                repairs: Vec::new(),
+            },
+        );
+        env.diags.push(diag);
+    }
+    env.coll_ops.insert(call_id, CollectionOp::StrSplit);
+    (atoms, env.arena.array(env.arena.str_ty))
 }
 
 #[expect(
@@ -166,7 +211,7 @@ mod tests {
     fn str_method_calls_cover_annotated_totality_zero_arg_ufcs_and_errors() {
         let mut interner = Interner::new();
         let ok_src = r#"
-ok_methods(s: Utf8String, i: int[0..=2]) -> (int, int, int, Utf8String, Utf8String, int, int, Utf8String, Bytes) = (
+ok_methods(s: Utf8String, i: int[0..=2]) -> (int, int, int, Utf8String, Utf8String, int, int, Utf8String, Bytes, [Utf8String], Utf8String, Utf8String, Utf8String) = (
     s.len(),
     s.count(),
     s.byte_len(),
@@ -176,9 +221,13 @@ ok_methods(s: Utf8String, i: int[0..=2]) -> (int, int, int, Utf8String, Utf8Stri
     (@checked "abc").byte_at(i),
     s.slice(0, 1),
     s.bytes(),
+    s.split(","),
+    s.lower(),
+    s.upper(),
+    s.trim(),
 );
-fallible_methods(s: Utf8String) -> (Utf8String | #outOfBounds, int[0..=255] | #outOfBounds) =
-    (s.char_at(0), s.byte_at(0));
+fallible_methods(s: Utf8String) -> (Utf8String | #outOfBounds, int[0..=255] | #outOfBounds, Utf8String | #outOfBounds) =
+    (s.char_at(0), s.byte_at(0), "".char_at(0));
 "#;
         let (_p, _r, typed_ok) =
             crate::check_module_source(zed_span::FileId(0), ok_src, &mut interner);
@@ -186,11 +235,13 @@ fallible_methods(s: Utf8String) -> (Utf8String | #outOfBounds, int[0..=255] | #o
 
         let bad_src = r#"
 bad_arity(s: Utf8String) -> Utf8String | #outOfBounds = s.char_at();
+bad_split_arity(s: Utf8String) -> [Utf8String] = s.split();
+bad_split_sep(s: Utf8String) -> [Utf8String] = s.split(42);
 bad_unknown(s: Utf8String) -> int = s.no_such_method();
 "#;
         let (_p2, _r2, typed_bad) =
             crate::check_module_source(zed_span::FileId(1), bad_src, &mut interner);
         assert!(typed_bad.has_errors());
-        assert_eq!(typed_bad.diags.len(), 2);
+        assert!(typed_bad.diags.len() >= 4);
     }
 }

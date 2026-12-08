@@ -222,7 +222,7 @@ fn multi_callsite_specialized_helpers_match_four_way_parity() -> TestRes {
     let src = r#"
 maybe_log(debug: bool, x: int) -> int {
     if debug {
-        print(x);
+        log <- Utf8String(x);
         x * 2
     } else {
         x + 10
@@ -231,12 +231,12 @@ maybe_log(debug: bool, x: int) -> int {
 
 match_pick(mode: int, x: int) -> int = match mode {
     0 -> x + 5,
-    m where m > 10 -> { print(x); x },
+    m where m > 10 -> { log <- Utf8String(x); x },
     _ -> x + 1,
 };
 
 sc_pick(flag: bool, x: int) -> int {
-    local p = flag && { print(x); true };
+    local p = flag && { log <- Utf8String(x); true };
     if p { x * 3 } else { x + 2 }
 }
 
@@ -261,14 +261,14 @@ main() -> int = pure_a(7) + pure_b(3) + pure_c(4);
 #[test]
 fn transitive_and_recursive_loop_invariant_specialization_match_four_way_parity() -> TestRes {
     let src = r#"
-dead_io(k: bool, x: int) -> int = if k { print(x); x } else { x };
+dead_io(k: bool, x: int) -> int = if k { log <- Utf8String(x); x } else { x };
 hop3(flag: bool, z: int) -> int = if flag { dead_io(true, z) } else { z + 3 };
 hop2(flag: bool, y: int) -> int = hop3(flag, y * 2);
 hop1(flag: bool, x: int) -> int = hop2(flag, x + 1);
 
 countdown(flag: bool, n: int) -> int =
     if n <= 0 {
-        if flag { print(n); 0 } else { 0 }
+        if flag { log <- Utf8String(n); 0 } else { 0 }
     } else {
         n + countdown(flag, n - 1)
     };
@@ -294,11 +294,11 @@ fn callbacks_else_cryptosafe_and_guard_match_four_way_parity() -> TestRes {
     let src = r#"
 apply(cb: int -> int, x: int) -> int = cb(x);
 pure_cb(x: int) -> int = x + 1;
-io_cb(x: int) -> int = { print(x); x + 2 };
+io_cb(x: int) -> int = { log <- Utf8String(x); x + 2 };
 
 // Opaque lambda & dynamic callback preserve WRITES when live, PURE when pruned.
 lam_helper(flag: bool, x: int) -> int =
-    if flag { x + 3 } else { apply((y: int) -> { print(y); y }, x) };
+    if flag { x + 3 } else { apply((y: int) -> { log <- Utf8String(y); y }, x) };
 dyn_cb_helper(flag: bool, x: int) -> int =
     if flag { x + 4 } else {
         local f = if x > 0 { io_cb } else { io_cb };
@@ -309,17 +309,17 @@ comp_callee(flag: bool, c: bool, x: int) -> int =
 
 // Non-disjoint `else` arms (`#a | #b` & `#ok(n)`) do NOT prune live `#err` handler.
 else_or(v: int | #a | #b | #err, x: int) -> int =
-    v else (#a | #b) -> x + 1 else #err -> { print(x); x + 2 };
+    v else (#a | #b) -> x + 1 else #err -> { log <- Utf8String(x); x + 2 };
 else_payload(v: int | #ok(int) | #err, x: int) -> int =
-    v else #ok(n) -> n + x else #err -> { print(x); x + 2 };
+    v else #ok(n) -> n + x else #err -> { log <- Utf8String(x); x + 2 };
 
 // @cryptosafe secret parameter MUST NOT leak its constant to a helper.
-cs_helper(flag: bool, x: int) -> int = if flag { print(x); x } else { x + 6 };
+cs_helper(flag: bool, x: int) -> int = if flag { log <- Utf8String(x); x } else { x + 6 };
 @cryptosafe
 cs_fwd(s: bool with taint(#secret), x: int) -> int = cs_helper(s, x);
 
 // `match` `where` guard binds pattern const into guard call specialization.
-guard_chk(n: int) -> bool = if n == 0 { true } else { print(n); false };
+guard_chk(n: int) -> bool = if n == 0 { true } else { log <- Utf8String(n); false };
 guard_match(v: int, x: int) -> int = match v {
     m where guard_chk(m) -> x + 7,
     _ -> x,

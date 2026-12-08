@@ -142,6 +142,7 @@ pub mod retained_port;
 pub mod rope;
 mod rope_balance;
 mod rope_ops;
+mod rope_text;
 pub mod seq;
 mod seq_bounds;
 mod seq_chunk;

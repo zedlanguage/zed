@@ -99,6 +99,8 @@ pub mod builtin_atom {
     pub const IO_UNSUPPORTED: u32 = 34;
     /// Unclassified OS error carrying its numeric platform code (`#other(code: int)`).
     pub const IO_OTHER: u32 = 35;
+    /// Non-finite IEEE float (`NaN` or `±Inf`) passed to `int(x)` (`#notFinite`).
+    pub const NOT_FINITE: u32 = 36;
 }
 
 /// C-ABI 16-byte tagged value word passed between generated native code and `zed-rt`.

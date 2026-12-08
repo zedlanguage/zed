@@ -213,29 +213,6 @@ pub(crate) fn step_local_decl(
     match step {
         Step::EnterLocalFnBody(spec) => enter_local_fn_body(env, inputs, callables, *spec, work),
         Step::FinishLocalFn(spec) => finish_local_fn(env, inputs, callables, *spec, vals),
-        Step::FinishLocalExpect {
-            expected,
-            expr_id,
-            annot_span,
-            span,
-            context,
-        } => {
-            let found = vals.pop().unwrap_or(env.arena.never);
-            let _ = check_subtype_with_repairs(
-                env,
-                inputs.interner,
-                inputs.source,
-                found,
-                CheckExpectation {
-                    expected,
-                    expr_id: Some(expr_id),
-                    span,
-                    annot_span,
-                    context,
-                    is_return: false,
-                },
-            );
-        }
         Step::FinishLocalContractPred { annot_name, span } => {
             let pred_ty = vals.pop().unwrap_or(env.arena.never);
             let pure = without_atoms(&mut env.arena, pred_ty);
@@ -318,21 +295,14 @@ fn schedule_local_callable(
         annots: inp.annots,
         proofs: inputs.ast.decl_proofs(inp.decl_id).to_vec(),
     })));
-    for (p, &pty) in inp.params.iter().zip(&param_tys).rev() {
-        if let Some(def_expr) = p.default {
-            work.push(Step::FinishLocalExpect {
-                expected: pty,
-                expr_id: def_expr,
-                annot_span: p.ty.and_then(|t| inputs.ast.type_span(t)),
-                span: inputs.ast.expr_span(def_expr).unwrap_or(p.span),
-                context: "default parameter value mismatch",
-            });
-            work.push(Step::EnterExpr {
-                id: def_expr,
-                mode: CheckMode::Check(pty),
-            });
-        }
-    }
+    prepass::check_local_callable_defaults(
+        env,
+        inputs,
+        def_id,
+        inp.params,
+        &param_tys,
+        inp.this_ty,
+    );
 }
 
 fn enter_local_fn_body(

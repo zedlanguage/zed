@@ -71,8 +71,10 @@ pub fn prim_opcode(op: PrimOp) -> Result<u32, CodegenError> {
         P::SeqConcat | P::SeqSlice | P::SeqSliceByKey | P::SeqSort | P::SeqChunkBy => None,
         P::SeqRangeSummary | P::SeqOrderedValues | P::PrefixScan | P::Join3 | P::JoinDiff => None,
         P::JoinNWay | P::BoxAllocZeroed | P::WriteHoleSlot | P::TargetHasIntrinsic(_) => None,
-        P::StrFromCodepoint | P::StrCharAt | P::StrSlice | P::StrByteAt => None,
-        P::StrLen | P::StrByteLen | P::StrBytes | P::StrFromBytes => None,
+        P::StrFromCodepoint | P::StrCharAt | P::StrSlice | P::StrByteAt | P::StrLen => None,
+        P::StrByteLen | P::StrBytes | P::StrFromBytes | P::StrCodepoints | P::StrSplit => None,
+        P::StrLower | P::StrUpper | P::StrTrim | P::CastToInt | P::CastToF64 => None,
+        P::CastToF32 | P::CastToStr | P::CastF32ToStr => None,
     };
     code.ok_or_else(|| {
         CodegenError::Backend(format!(

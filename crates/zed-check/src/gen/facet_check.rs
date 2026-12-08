@@ -8,8 +8,9 @@ use zed_num::Int;
 use zed_resolve::Resolution;
 use zed_span::Span;
 use zed_syntax::ast::{CallArg, Expr, ExprId, Stmt, StmtId};
-use zed_types::TypeId;
+use zed_types::{TypeId, extract_atoms, is_subtype, without_atoms};
 
+use crate::coll_ops::CollectionOp;
 use crate::env::TypeEnv;
 use crate::gen_check::indexed_check::enter_stmt_indexed_def;
 use crate::gen_check::retention::{BoundFacetValidation, validate_bound_facet};
@@ -74,9 +75,11 @@ pub(crate) fn finish_read_facet(
     span: Span,
     vals: &mut Vec<TypeId>,
 ) {
-    if !skip_recv_pop {
-        let _ = vals.pop();
-    }
+    let recv_ty = if skip_recv_pop {
+        env.arena.never
+    } else {
+        vals.pop().unwrap_or(env.arena.never)
+    };
     if skip_recv_pop {
         let frame_ty = match inputs.ast.expr(receiver) {
             Some(Expr::Name(sym)) => env
@@ -95,7 +98,7 @@ pub(crate) fn finish_read_facet(
 
     let loop_expr = resolve_loop_plan_expr(env, inputs, receiver);
     match inputs.interner.resolve(facet).unwrap_or("") {
-        "len" => finish_len_facet(env, id, loop_expr, vals),
+        "len" => finish_len_facet(env, id, loop_expr, recv_ty, vals),
         "frames" => finish_frames_facet(env, id, loop_expr, span, vals),
         "readsExternal" | "writesExternal" => record(env, id, env.arena.bool_ty, vals),
         _ => record(env, id, env.arena.any, vals),
@@ -114,6 +117,7 @@ fn finish_len_facet(
     env: &mut TypeEnv,
     id: ExprId,
     loop_expr: Option<ExprId>,
+    recv_ty: TypeId,
     vals: &mut Vec<TypeId>,
 ) {
     let ty = if let Some(lid) = loop_expr
@@ -127,7 +131,21 @@ fn finish_len_facet(
             env.arena.int_interval(Interval::at_least(Int::zero()))
         }
     } else {
-        env.arena.int_interval(Interval::at_least(Int::zero()))
+        let non_neg = env.arena.int_interval(Interval::at_least(Int::zero()));
+        let atoms = extract_atoms(&mut env.arena, recv_ty);
+        let pure = without_atoms(&mut env.arena, recv_ty);
+        if pure != env.arena.never
+            && is_subtype(&env.arena, pure, env.arena.str_ty).unwrap_or(false)
+        {
+            env.coll_ops.insert(id, CollectionOp::StrLen);
+            if atoms == env.arena.never {
+                non_neg
+            } else {
+                env.arena.union([non_neg, atoms])
+            }
+        } else {
+            non_neg
+        }
     };
     record(env, id, ty, vals);
 }

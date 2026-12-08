@@ -309,8 +309,9 @@ pub(crate) fn try_enter_gen_expr(
             true
         }
         Expr::ReadFacet { receiver, facet }
-            if matches!(ctx.interner.resolve(facet), Some("len" | "frames"))
-                || is_known_loop_receiver(ctx, receiver) =>
+            if ctx.typed.coll_op(eid).is_none()
+                && (matches!(ctx.interner.resolve(facet), Some("len" | "frames"))
+                    || is_known_loop_receiver(ctx, receiver)) =>
         {
             let resume_at = work.len();
             gen_state.frames.push(GenLowerFrame {

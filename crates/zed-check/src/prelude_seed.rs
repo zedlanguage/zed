@@ -113,7 +113,9 @@ pub(crate) fn seed_prelude_func(
     let high_scalar = a.int_interval(Interval::from_i64(0xE000, 0x10_FFFF));
     let unicode_scalar_ty = a.union([low_scalar, high_scalar]);
     let str_or_bad_enc = a.union([str_ty, env.bad_encoding_ty]);
+    let int_or_not_finite = a.union([int_ty, env.not_finite_ty]);
     let num_ty = a.union([int_ty, a.rat_ty, f64_ty, f32_ty]);
+    let str_cast_arg = a.union([int_ty, a.rat_ty, f64_ty, f32_ty, a.bool_ty, str_ty]);
     let (arr_any, set_any, map_any, rng_any) = (
         a.array(any_ty),
         a.set(any_ty),
@@ -138,10 +140,10 @@ pub(crate) fn seed_prelude_func(
         "round" | "floor" | "ceil" | "trunc" => (vec![f64_ty], int_ty),
         "show" => (vec![any_ty], str_ty),
         "print" => (vec![any_ty], unit_ty),
-        "int" => (vec![num_ty], int_ty),
+        "int" => (vec![num_ty], int_or_not_finite),
         "f64" => (vec![num_ty], f64_ty),
         "f32" => (vec![num_ty], f32_ty),
-        "Utf8String" => (vec![str_ty], str_ty),
+        "Utf8String" => (vec![str_cast_arg], str_ty),
         "from_codepoint" => (vec![unicode_scalar_ty], str_ty),
         "str_from_bytes" => (vec![a.bytes_ty], str_or_bad_enc),
         _ => return,
@@ -171,4 +173,44 @@ pub(crate) fn seed_prelude_func(
             ret_span: None,
         },
     );
+}
+
+pub(crate) struct EnvBuiltins {
+    pub(crate) arena: TypeArena,
+    pub(crate) remaps: crate::remap::RemapTable,
+    pub(crate) gen_plans: crate::GenTable,
+    pub(crate) interval_set_ty: TypeId,
+    pub(crate) main_args_ty: TypeId,
+    pub(crate) atoms: [(SymId, TypeId); 6],
+    pub(crate) errs_sym: SymId,
+}
+
+pub(crate) fn init_env_builtins(interner: &mut Interner) -> EnvBuiltins {
+    let mut arena = TypeArena::new();
+    let names = [
+        "divByZero",
+        "outOfBounds",
+        "notFound",
+        "empty",
+        "badEncoding",
+        "notFinite",
+    ];
+    let atoms = names.map(|n| {
+        let s = interner.intern(n);
+        (s, arena.atom(s))
+    });
+    let errs_sym = interner.intern("errs");
+    let interval_set_ty = crate::interval_set::make_interval_set_type(&mut arena, interner);
+    let main_args_ty = make_main_args_type(&mut arena, interner);
+    let remaps = crate::remap::RemapTable::new(&mut arena, interner);
+    let gen_plans = crate::GenTable::new(&mut arena, interner);
+    EnvBuiltins {
+        arena,
+        remaps,
+        gen_plans,
+        interval_set_ty,
+        main_args_ty,
+        atoms,
+        errs_sym,
+    }
 }

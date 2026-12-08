@@ -368,26 +368,6 @@ pub(crate) fn finish_kblock_default_body(
         .unwrap_or_else(|| ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span))
 }
 
-/// Lowers a builtin print/println/eprint/eprintln sink call in `zed-kernel`
-/// while strictly evaluating `arg_term` before returning `()`.
-#[must_use]
-pub(crate) fn emit_kprint_sink(
-    ctx: &mut KernelLowerer<'_>,
-    arg_term: TermId,
-    span: Span,
-) -> TermId {
-    let tmp = ctx.fresh_sym();
-    let unit = ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span);
-    ctx.arena.alloc_spanned(
-        Term::Let {
-            name: tmp,
-            value: arg_term,
-            body: unit,
-        },
-        span,
-    )
-}
-
 /// Returns `true` iff a top-level function is an unannotated `main` with a
 /// Form 0 (functionally empty, `writesExternal`) body whose implicit exit
 /// status is `0` (`design/03-02 §2.1`).

@@ -157,7 +157,7 @@ demo(x: int, flag: bool) -> int = {
         if flag {
             local y = k + 1;
             _ = (n: int) -> y + n;
-            print(k);
+            log <- Utf8String(k);
         };
         may(flag) else _ -> { x + k }
     };

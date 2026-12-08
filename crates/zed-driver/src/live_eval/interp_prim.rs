@@ -10,6 +10,7 @@ use zed_kernel::{BuiltinAtoms, Prim, Value, eval_prim_scalar, eval_prim_str, mer
 use zed_num::Int;
 use zed_zir::PrimOp;
 
+use crate::live_eval::interp_cast_str::try_eval_cast_or_str_ext;
 use crate::live_eval::types::LiveEvalError;
 
 const MAX_SHIFT_BITS: i64 = 1_048_576;
@@ -32,6 +33,9 @@ pub(crate) fn eval_zir_prim(
         return eval_prim_scalar(prim, args, atoms).map_err(|e| LiveEvalError::RuntimeError {
             reason: format!("kernel scalar prim `{op:?}` failed: {e}"),
         });
+    }
+    if let Some(res) = try_eval_cast_or_str_ext(op, args, atoms, remaining_mem) {
+        return res;
     }
     match op {
         PrimOp::Xor => eval_bool_xor(args, atoms),

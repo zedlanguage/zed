@@ -268,6 +268,10 @@ pub struct TypeEnv {
     pub bad_encoding_sym: SymId,
     /// Pre-interned `#badEncoding` atom type.
     pub bad_encoding_ty: TypeId,
+    /// Pre-interned `#notFinite` symbol.
+    pub not_finite_sym: SymId,
+    /// Pre-interned `#notFinite` atom type.
+    pub not_finite_ty: TypeId,
     /// Pre-interned `#errs` multi-failure atom symbol.
     pub errs_sym: SymId,
     /// Pre-interned canonical branded `IntervalSet` structural type.
@@ -286,7 +290,7 @@ impl TypeEnv {
     /// Creates a checking environment seeded from `resolved` and standard prelude signatures.
     #[must_use]
     pub fn new(resolved: &ResolvedUnit, interner: &mut Interner) -> Self {
-        let b = init_env_builtins(interner);
+        let b = crate::prelude_seed::init_env_builtins(interner);
         let mut env = Self {
             arena: b.arena,
             def_types: DenseMap::new(),
@@ -351,6 +355,8 @@ impl TypeEnv {
             empty_ty: b.atoms[3].1,
             bad_encoding_sym: b.atoms[4].0,
             bad_encoding_ty: b.atoms[4].1,
+            not_finite_sym: b.atoms[5].0,
+            not_finite_ty: b.atoms[5].1,
             errs_sym: b.errs_sym,
             interval_set_ty: b.interval_set_ty,
             main_args_ty: b.main_args_ty,
@@ -454,44 +460,5 @@ impl TypeEnv {
     /// Sets the active enclosing callable `DefId` for staged return-refinement checking.
     pub fn set_active_fn_def(&mut self, def: Option<DefId>) {
         self.active_fn_def = def;
-    }
-}
-
-struct EnvBuiltins {
-    arena: TypeArena,
-    remaps: RemapTable,
-    gen_plans: GenTable,
-    interval_set_ty: TypeId,
-    main_args_ty: TypeId,
-    atoms: [(SymId, TypeId); 5],
-    errs_sym: SymId,
-}
-
-fn init_env_builtins(interner: &mut Interner) -> EnvBuiltins {
-    let mut arena = TypeArena::new();
-    let names = [
-        "divByZero",
-        "outOfBounds",
-        "notFound",
-        "empty",
-        "badEncoding",
-    ];
-    let atoms = names.map(|n| {
-        let s = interner.intern(n);
-        (s, arena.atom(s))
-    });
-    let errs_sym = interner.intern("errs");
-    let interval_set_ty = crate::interval_set::make_interval_set_type(&mut arena, interner);
-    let main_args_ty = crate::prelude_seed::make_main_args_type(&mut arena, interner);
-    let remaps = RemapTable::new(&mut arena, interner);
-    let gen_plans = GenTable::new(&mut arena, interner);
-    EnvBuiltins {
-        arena,
-        remaps,
-        gen_plans,
-        interval_set_ty,
-        main_args_ty,
-        atoms,
-        errs_sym,
     }
 }

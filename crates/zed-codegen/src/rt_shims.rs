@@ -80,6 +80,7 @@ static DEFAULT_ATOMS: AtomTable = AtomTable {
     boundary: 31,
     fuel_exhausted: 32,
     bad_encoding: 33,
+    not_finite: builtin_atom::NOT_FINITE,
 };
 
 #[expect(

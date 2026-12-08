@@ -231,10 +231,10 @@ fn verify_four_way_with_pure_defs(
 fn dead_branch_if_match_else_short_circuit_and_pruned_form0_four_way_parity() -> TestRes {
     let src = r#"
 DEBUG = false;
-log_dead(x: int) -> int { print(x); x }
+log_dead(x: int) -> int { log <- Utf8String(x); x }
 maybe_log(x: int) {
     if DEBUG {
-        print(x);
+        log <- Utf8String(x);
     };
 }
 
@@ -285,10 +285,10 @@ main() -> int {
 fn dead_branch_hof_callback_transitive_pruned_and_cryptosafe_four_way_parity() -> TestRes {
     let src = r#"
 DEBUG = false;
-log_side(x: int) -> int { print(x); x }
+log_side(x: int) -> int { log <- Utf8String(x); x }
 maybe_log(x: int) {
     if DEBUG {
-        print(x);
+        log <- Utf8String(x);
     };
 }
 caller_pruned(x: int) {

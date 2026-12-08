@@ -266,6 +266,26 @@ pub enum PrimOp {
     StrBytes,
     /// Strict UTF-8 validation `str_from_bytes(bs) -> Utf8String | #badEncoding`.
     StrFromBytes,
+    /// Numeric cast `int(x) -> int | #notFinite` (truncates finite floats/rats toward zero).
+    CastToInt,
+    /// Numeric cast `f64(x) -> f64` (exact IEEE 754 round-to-nearest-even).
+    CastToF64,
+    /// Numeric cast `f32(x) -> f32` (single-rounded IEEE 754 `f32`).
+    CastToF32,
+    /// Canonical string cast `Utf8String(x)` for `int | f64 | bool | Utf8String | rat`.
+    CastToStr,
+    /// Canonical string cast `Utf8String(x: f32)` preserving `f32` decimal precision.
+    CastF32ToStr,
+    /// Unicode scalar array view `s::codepoints -> [int[0..=0xD7FF] | int[0xE000..=0x10FFFF]]`.
+    StrCodepoints,
+    /// String split `s.split(sep) -> [Utf8String]`.
+    StrSplit,
+    /// Unicode lowercase mapping `s.lower() -> Utf8String`.
+    StrLower,
+    /// Unicode uppercase mapping `s.upper() -> Utf8String`.
+    StrUpper,
+    /// Unicode whitespace trim `s.trim() -> Utf8String`.
+    StrTrim,
 }
 
 impl PrimOp {
@@ -295,6 +315,15 @@ impl PrimOp {
             | Self::StrByteLen
             | Self::StrBytes
             | Self::StrFromBytes
+            | Self::CastToInt
+            | Self::CastToF64
+            | Self::CastToF32
+            | Self::CastToStr
+            | Self::CastF32ToStr
+            | Self::StrCodepoints
+            | Self::StrLower
+            | Self::StrUpper
+            | Self::StrTrim
             | Self::RangeMakeOpen
             | Self::RangeLen
             | Self::AtomTag

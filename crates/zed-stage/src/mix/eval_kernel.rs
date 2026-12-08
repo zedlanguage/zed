@@ -82,16 +82,15 @@ pub(crate) fn eval_static_prim_via_kernel(
     }
 }
 
-fn finish_const_outcome(value: ConstVal, remaining_mem: usize) -> KernelPrimOutcome {
+pub(super) fn finish_const_outcome(value: ConstVal, remaining_mem: usize) -> KernelPrimOutcome {
     let bytes = const_val_mem_bytes(&value);
     if bytes > remaining_mem {
-        KernelPrimOutcome::MemoryLimitExceeded
-    } else {
-        KernelPrimOutcome::Evaluated {
-            value,
-            work: 1,
-            bytes,
-        }
+        return KernelPrimOutcome::MemoryLimitExceeded;
+    }
+    KernelPrimOutcome::Evaluated {
+        value,
+        work: 1,
+        bytes,
     }
 }
 
@@ -100,6 +99,9 @@ fn try_eval_non_kernel_scalar_prim(
     args: &[ConstVal],
     remaining_mem: usize,
 ) -> Option<KernelPrimOutcome> {
+    if let Some(res) = super::eval_cast_const::try_eval_cast_or_str_ext(op, args, remaining_mem) {
+        return Some(res);
+    }
     if args.iter().any(|a| matches!(a, ConstVal::F32(_))) {
         return Some(eval_f32_prim(op, args, remaining_mem));
     }
@@ -128,12 +130,10 @@ fn try_eval_non_kernel_scalar_prim(
 fn eval_f32_prim(op: PrimOp, args: &[ConstVal], remaining_mem: usize) -> KernelPrimOutcome {
     let ids = [ValueId(0), ValueId(1)];
     let lookup = |v: ValueId| args.get(v.index());
-    let ins = if args.len() == 1 {
-        &ids[..1]
-    } else if args.len() == 2 {
-        &ids[..2]
-    } else {
-        return KernelPrimOutcome::Residualize;
+    let ins = match args.len() {
+        1 => &ids[..1],
+        2 => &ids[..2],
+        _ => return KernelPrimOutcome::Residualize,
     };
     let Some(res) = eval_zir_prim_const(op, ins, lookup, 64) else {
         return KernelPrimOutcome::Residualize;

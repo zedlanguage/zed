@@ -575,7 +575,7 @@ fn interleave_multi_layer_driver_residual_introspection_and_hint_ceiling() -> Te
     let mut interner = Interner::new();
     let src = r#"
 DEBUG = false;
-log_side(x: int) -> int { print(x); x }
+log_side(x: int) -> int { log <- Utf8String(x); x }
 maybe_log(flag: bool, x: int) -> int = if flag { log_side(x) } else { x * 2 + 1 };
 helper(n: int) -> int = maybe_log(DEBUG, n) + maybe_log(false, n);
 main() -> int = helper(10);

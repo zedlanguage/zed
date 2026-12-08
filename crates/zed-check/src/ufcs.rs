@@ -259,7 +259,18 @@ fn match_candidate_with_checker(
                         format_type(arena, interner, param.ty),
                     ));
                 }
-                arg_param_tys[*arg_idx] = param.ty;
+                // Prelude `Utf8String` acts as exact `Utf8String(Utf8String)` when given
+                // a `Utf8String` argument (preserving exact overload ambiguity & specificity)
+                // while retaining the wider scalar union for `int`/`f64`/`f32`/`bool` casts.
+                let effective_param_ty = if sig.is_prelude
+                    && interner.resolve(sig.name) == Some("Utf8String")
+                    && checker.is_subtype(arg_ty, arena.str_ty).unwrap_or(false)
+                {
+                    arena.str_ty
+                } else {
+                    param.ty
+                };
+                arg_param_tys[*arg_idx] = effective_param_ty;
             }
             None if param.has_default => {}
             None => {

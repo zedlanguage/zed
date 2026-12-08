@@ -107,6 +107,14 @@ const fn prim_is_non_aliasing_scalar(op: PrimOp) -> bool {
             | PrimOp::StrByteLen
             | PrimOp::StrBytes
             | PrimOp::StrFromBytes
+            | PrimOp::CastToF64
+            | PrimOp::CastToF32
+            | PrimOp::CastF32ToStr
+            | PrimOp::StrCodepoints
+            | PrimOp::StrSplit
+            | PrimOp::StrLower
+            | PrimOp::StrUpper
+            | PrimOp::StrTrim
             | PrimOp::RangeMake { .. }
             | PrimOp::RangeMakeOpen
             | PrimOp::RangeLen

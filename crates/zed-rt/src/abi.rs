@@ -33,8 +33,9 @@ pub use crate::abi_ports::{
     zed_rt_port_stdout_write,
 };
 pub use crate::abi_str::{
-    zed_rt_str_char_at, zed_rt_str_from_bytes, zed_rt_str_from_codepoint, zed_rt_str_slice,
-    zed_rt_str_to_bytes,
+    zed_rt_str_char_at, zed_rt_str_codepoints, zed_rt_str_from_bytes, zed_rt_str_from_codepoint,
+    zed_rt_str_lower, zed_rt_str_slice, zed_rt_str_split_sep, zed_rt_str_to_bytes, zed_rt_str_trim,
+    zed_rt_str_upper,
 };
 pub use crate::cancel_group_abi::{
     PAR_BOOL_CANCELLED_ATOM, ParBoolLaneFn, zed_rt_ctx_is_cancelled,

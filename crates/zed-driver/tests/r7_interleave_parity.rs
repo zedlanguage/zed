@@ -349,7 +349,7 @@ fn interleaved_parallel_units_four_way_differential_parity() -> TestRes {
             name: "spec_fold.zed".to_owned(),
             source: r#"
 DEBUG = false;
-log_side(x: int) -> int { print(x); x }
+log_side(x: int) -> int { log <- Utf8String(x); x }
 maybe_log(flag: bool, x: int) -> int = if flag { log_side(x) } else { x * 3 + 6 };
 main() -> int = maybe_log(DEBUG, 12);
 "#

@@ -2,10 +2,13 @@
 //! display/index completion helpers shared with [`crate::infer`].
 
 use zed_diag::DiagDoc;
+use zed_domains::Interval;
+use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{DisplayExpr, Expr, ExprId};
-use zed_types::{FacetRegistry, TypeId, is_disjoint, is_subtype};
+use zed_types::{FacetRegistry, TypeId, extract_atoms, is_disjoint, is_subtype, without_atoms};
 
+use crate::coll_ops::CollectionOp;
 use crate::env::TypeEnv;
 use crate::infer::{CheckInputs, CheckMode, Step, record};
 use crate::infer_step::push_synth_rev;
@@ -21,7 +24,7 @@ pub(crate) fn enter_facet_expr(
     vals: &mut Vec<TypeId>,
 ) -> bool {
     match expr {
-        Expr::ReadFacet { receiver, .. } => {
+        Expr::ReadFacet { receiver, facet } => {
             if crate::intrinsics::is_target_intrinsics_expr(inputs.ast, inputs.interner, id) {
                 record(env, id, env.arena.any, vals);
                 return true;
@@ -30,6 +33,7 @@ pub(crate) fn enter_facet_expr(
                 id,
                 arg_count: 0,
                 keep_base: false,
+                facet: Some(*facet),
             });
             push_synth_rev(&[*receiver], work);
             true
@@ -40,6 +44,7 @@ pub(crate) fn enter_facet_expr(
                 id,
                 arg_count: arg_exprs.len(),
                 keep_base: true,
+                facet: None,
             });
             push_synth_rev(&arg_exprs, work);
             push_synth_rev(&[*base], work);
@@ -76,6 +81,7 @@ pub(crate) fn enter_facet_expr(
                 id,
                 arg_count: arg_exprs.len(),
                 keep_base: true,
+                facet: None,
             });
             push_synth_rev(&arg_exprs, work);
             push_synth_rev(&[*base], work);
@@ -86,19 +92,62 @@ pub(crate) fn enter_facet_expr(
 }
 
 /// Finishes `Step::FinishFacet`, consuming checked facet argument types and
-/// recording `base_ty` for `WithFacet` or `any` for `ReadFacet`.
+/// recording `base_ty` for `WithFacet`, runtime `Utf8String` views
+/// (`::u8`, `::codepoints`), or `any` for other static `ReadFacet` queries.
 pub(crate) fn finish_facet_expr(
     env: &mut TypeEnv,
+    interner: &Interner,
     id: ExprId,
     arg_count: usize,
     keep_base: bool,
+    facet: Option<SymId>,
     vals: &mut Vec<TypeId>,
 ) {
     let arg_start = vals.len().saturating_sub(arg_count);
     vals.truncate(arg_start);
     let base_ty = vals.pop().unwrap_or(env.arena.never);
-    let res = if keep_base { base_ty } else { env.arena.any };
+    let res = if keep_base {
+        base_ty
+    } else if let Some(ty) = try_check_str_read_facet(env, interner, id, base_ty, facet) {
+        ty
+    } else {
+        env.arena.any
+    };
     record(env, id, res, vals);
+}
+
+fn try_check_str_read_facet(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    id: ExprId,
+    recv_ty: TypeId,
+    facet: Option<SymId>,
+) -> Option<TypeId> {
+    let fname = facet.and_then(|s| interner.resolve(s))?;
+    if !matches!(fname, "u8" | "codepoints") {
+        return None;
+    }
+    let atoms = extract_atoms(&mut env.arena, recv_ty);
+    let pure = without_atoms(&mut env.arena, recv_ty);
+    if pure == env.arena.never || !is_subtype(&env.arena, pure, env.arena.str_ty).unwrap_or(false) {
+        return None;
+    }
+    let (cop, out_ty) = if fname == "u8" {
+        (CollectionOp::StrBytes, env.arena.bytes_ty)
+    } else {
+        let low = env.arena.int_interval(Interval::from_i64(0, 0xD7FF));
+        let high = env
+            .arena
+            .int_interval(Interval::from_i64(0xE000, 0x10_FFFF));
+        let cp_ty = env.arena.union([low, high]);
+        (CollectionOp::StrCodepoints, env.arena.array(cp_ty))
+    };
+    env.coll_ops.insert(id, cop);
+    Some(if atoms == env.arena.never {
+        out_ty
+    } else {
+        env.arena.union([out_ty, atoms])
+    })
 }
 
 /// Schedules synthesis for `Expr::Display` (`{}`, `{ 1, 2 }`, `{ k -> v }`).

@@ -150,13 +150,9 @@ fn route_step(
         | Step::FinishTuple { .. }
         | Step::FinishArray { .. }
         | Step::FinishDisplay { .. }
-        | Step::FinishIndex { .. } => step_finish_op(env, inputs, step, vals),
-        Step::FinishFacet {
-            id,
-            arg_count,
-            keep_base,
-        } => finish_facet_expr(env, id, arg_count, keep_base, vals),
-        Step::PopDiscard => drop(vals.pop()),
+        | Step::FinishIndex { .. }
+        | Step::FinishFacet { .. }
+        | Step::PopDiscard => step_finish_op(env, inputs, step, vals),
         Step::EnterBlock { .. }
         | Step::ExecStmt(_)
         | Step::FinishBindStmt { .. }
@@ -168,7 +164,6 @@ fn route_step(
         | Step::AfterIfElse(_) => step_block_and_if(env, inputs, callables, step, work, vals),
         Step::EnterLocalFnBody(_)
         | Step::FinishLocalFn(_)
-        | Step::FinishLocalExpect { .. }
         | Step::FinishLocalContractPred { .. } => {
             step_local_decl(env, inputs, callables, step, work, vals);
         }
@@ -211,6 +206,20 @@ fn route_step(
 }
 
 fn step_finish_op(env: &mut TypeEnv, inputs: &CheckInputs<'_>, step: Step, vals: &mut Vec<TypeId>) {
+    if let Step::FinishFacet {
+        id,
+        arg_count,
+        keep_base,
+        facet,
+    } = step
+    {
+        finish_facet_expr(env, inputs.interner, id, arg_count, keep_base, facet, vals);
+        return;
+    }
+    if matches!(step, Step::PopDiscard) {
+        let _ = vals.pop();
+        return;
+    }
     let (id, res) = match step {
         Step::FinishUnary { id, op, span } => {
             let arg = vals.pop().unwrap_or(env.arena.never);
@@ -299,42 +308,34 @@ fn enter_expr(
     if crate::gen_check::try_enter_gen_expr(env, inputs, id, expr, mode, span, work) {
         return;
     }
-    match expr {
-        Expr::Int(sym) => {
-            let ty = check_int_lit(env, inputs, *sym, mode, span);
-            record(env, id, ty, vals);
-        }
-        Expr::Rat(_) => record(env, id, env.arena.rat_ty, vals),
-        Expr::Float(sym) => {
-            let ty = check_float_lit(env, inputs, *sym, mode);
-            record(env, id, ty, vals);
-        }
+    let ty = match expr {
+        Expr::Int(sym) => check_int_lit(env, inputs, *sym, mode, span),
+        Expr::Rat(_) => env.arena.rat_ty,
+        Expr::Float(sym) => check_float_lit(env, inputs, *sym, mode),
+        Expr::String(_) => env.arena.str_ty,
+        Expr::Bool(b) => env.arena.bool_lit(*b),
+        Expr::Atom(sym) => env.arena.atom(*sym),
+        Expr::This => fn_ctx.this_ty.unwrap_or(env.arena.any),
         Expr::Unary {
             op: zed_syntax::ast::UnaryOp::Neg,
             operand,
-        } if try_enter_neg_lit(env, inputs, (id, *operand, mode, span), vals) => {}
-        Expr::String(_) => record(env, id, env.arena.str_ty, vals),
-        Expr::StringInterp { parts, .. } => enter_string_interp(id, parts, span, work),
-        Expr::Bool(b) => record(env, id, env.arena.bool_lit(*b), vals),
-        Expr::Atom(sym) => {
-            let ty = env.arena.atom(*sym);
-            record(env, id, ty, vals);
-        }
-        Expr::This => record(env, id, fn_ctx.this_ty.unwrap_or(env.arena.any), vals),
+        } if try_enter_neg_lit(env, inputs, (id, *operand, mode, span), vals) => return,
+        Expr::StringInterp { parts, .. } => return enter_string_interp(id, parts, span, work),
         Expr::Name(sym) => {
             if !env.gen_plans.dirty_families.is_empty() {
                 crate::gen_check::materialize_dirty_family(env, *sym);
             }
-            enter_name_expr(env, inputs, aliases, (id, *sym, mode, span), work, vals);
+            return enter_name_expr(env, inputs, aliases, (id, *sym, mode, span), work, vals);
         }
-        Expr::Display(d) => enter_display_expr(env, inputs, id, d, mode, work, vals),
-        e if enter_facet_expr(env, inputs, id, e, work, vals) => {}
-        e if is_any_synth_expr(e) => record(env, id, env.arena.any, vals),
+        Expr::Display(d) => return enter_display_expr(env, inputs, id, d, mode, work, vals),
+        e if enter_facet_expr(env, inputs, id, e, work, vals) => return,
+        e if is_any_synth_expr(e) => env.arena.any,
         _ if !enter_op_or_coll(inputs, id, expr, span, work) => {
-            enter_ctrl_or_call(env, inputs, id, expr, mode, span, work);
+            return enter_ctrl_or_call(env, inputs, id, expr, mode, span, work);
         }
-        _ => {}
-    }
+        _ => return,
+    };
+    record(env, id, ty, vals);
 }
 
 fn enter_op_or_coll(

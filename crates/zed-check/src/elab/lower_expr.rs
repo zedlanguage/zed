@@ -71,25 +71,15 @@ fn run_step(
             ctx.non_tail_depth = ctx.non_tail_depth.saturating_sub(1);
             Ok(())
         }
-        LowerStep::FinishUnary { op, fact, span } => finish_unary(ctx, op, fact, span, vals),
-        LowerStep::FinishBinary { op, fact, span } => finish_binary(ctx, op, fact, span, vals),
-        LowerStep::FinishTuple { .. }
+        LowerStep::FinishUnary { .. }
+        | LowerStep::FinishBinary { .. }
+        | LowerStep::FinishIs { .. }
+        | LowerStep::FinishTopBind { .. }
+        | LowerStep::FinishTuple { .. }
         | LowerStep::FinishArray { .. }
         | LowerStep::EnterBlock { .. }
         | LowerStep::FinishBlock { .. }
         | LowerStep::PopDiscard => run_value_or_block_step(ctx, step, work, vals),
-        LowerStep::FinishIs {
-            negated,
-            kind,
-            fact,
-            span,
-        } => finish_is(ctx, negated, kind, fact, span, vals),
-        LowerStep::FinishTopBind {
-            def_id,
-            tuple_slot,
-            fact,
-            span,
-        } => finish_top_bind(ctx, def_id, tuple_slot, fact, span, vals),
         LowerStep::FinishCall {
             call_id,
             kind,
@@ -97,6 +87,9 @@ fn run_step(
             ret_fact,
             span,
         } => finish_call(ctx, call_id, kind, arg_count, ret_fact, span, vals),
+        LowerStep::CallArgs(st) => {
+            crate::elab::lower_call_args::step_zir_call_args(ctx, *st, work, vals)
+        }
         LowerStep::ExecStmt(sid) => exec_stmt(ctx, sid, work, vals),
         LowerStep::FinishBindStmt { targets, span } => {
             let val = pop_val(vals);
@@ -144,6 +137,24 @@ fn run_value_or_block_step(
     vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
     match step {
+        LowerStep::FinishUnary { op, fact, span } => {
+            return finish_unary(ctx, op, fact, span, vals);
+        }
+        LowerStep::FinishBinary { op, fact, span } => {
+            return finish_binary(ctx, op, fact, span, vals);
+        }
+        LowerStep::FinishIs {
+            negated,
+            kind,
+            fact,
+            span,
+        } => return finish_is(ctx, negated, kind, fact, span, vals),
+        LowerStep::FinishTopBind {
+            def_id,
+            tuple_slot,
+            fact,
+            span,
+        } => return finish_top_bind(ctx, def_id, tuple_slot, fact, span, vals),
         LowerStep::FinishTuple { count, fact, span } => {
             let items = drain_vals(vals, count);
             let v = ctx.emit_prim(ctx.cur_region, PrimOp::TupleMake, &items, fact, span);

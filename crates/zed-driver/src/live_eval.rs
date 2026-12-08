@@ -12,6 +12,7 @@
 
 mod cap;
 mod interp;
+mod interp_cast_str;
 mod interp_ctrl;
 mod interp_prim;
 mod interp_topo;

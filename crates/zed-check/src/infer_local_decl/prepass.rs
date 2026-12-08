@@ -8,9 +8,54 @@ use zed_syntax::ast::{Decl, DeclId, Param, Stmt, StmtId};
 use zed_types::TypeId;
 
 use crate::env::{FnSig, ParamSig, TypeEnv};
-use crate::infer::CheckInputs;
+use crate::failure::{CheckExpectation, check_subtype_with_repairs};
+use crate::infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
 use crate::record::register_struct_decl;
 use crate::ty_lower::{lower_struct_by_def, lower_type};
+
+/// Checks block-local callable parameter defaults strictly left-to-right,
+/// binding each parameter's `def_type`, `scope_sym`, and refinement ONLY AFTER
+/// checking its own default expression (`R9-04c/A8`).
+pub(super) fn check_local_callable_defaults(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    def_id: Option<DefId>,
+    params: &[Param],
+    param_tys: &[TypeId],
+    this_ty: Option<TypeId>,
+) {
+    let mark = env.begin_tx();
+    let def_ctx = FnContext {
+        this_ty,
+        ..FnContext::default()
+    };
+    for (i, (p, &pty)) in params.iter().zip(param_tys).enumerate() {
+        if let Some(def_expr) = p.default {
+            let dty = check_expr_iter(env, inputs, def_expr, CheckMode::Check(pty), def_ctx);
+            let dspan = inputs.ast.expr_span(def_expr).unwrap_or(p.span);
+            let _ = check_subtype_with_repairs(
+                env,
+                inputs.interner,
+                inputs.source,
+                dty,
+                CheckExpectation {
+                    expected: pty,
+                    expr_id: Some(def_expr),
+                    span: dspan,
+                    annot_span: p.ty.and_then(|t| inputs.ast.type_span(t)),
+                    context: "default parameter value mismatch",
+                    is_return: false,
+                },
+            );
+        }
+        if let Some(pdef) = env.binder_def(p.name, p.span) {
+            env.set_def_type(pdef, pty);
+            env.bind_scope_sym(p.name, pdef);
+            crate::where_refine::bind_param_refinement(env, def_id, i, pdef);
+        }
+    }
+    env.rollback_branch_narrowings(mark);
+}
 
 /// Lowers parameter signatures, parameter types, and optional declared return type
 /// for a block-local callable declaration.

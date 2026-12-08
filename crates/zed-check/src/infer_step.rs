@@ -127,6 +127,7 @@ pub(crate) enum Step {
         id: ExprId,
         arg_count: usize,
         keep_base: bool,
+        facet: Option<SymId>,
     },
     EnterRecord {
         id: ExprId,
@@ -177,13 +178,6 @@ pub(crate) enum Step {
     },
     EnterLocalFnBody(Box<LocalFnBodySpec>),
     FinishLocalFn(Box<LocalFnFinishSpec>),
-    FinishLocalExpect {
-        expected: TypeId,
-        expr_id: ExprId,
-        annot_span: Option<Span>,
-        span: Span,
-        context: &'static str,
-    },
     FinishLocalContractPred {
         annot_name: SymId,
         span: Span,

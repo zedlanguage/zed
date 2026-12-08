@@ -41,7 +41,7 @@ fn gen_dedup_unit_src(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(
             src,
-            "f_{i}(mode: int, x: int) -> int = if mode > 0 {{ x + {k} }} else {{ print(x); x }};\n\
+            "f_{i}(mode: int, x: int) -> int = if mode > 0 {{ x + {k} }} else {{ log <- Utf8String(x); x }};\n\
              a_{i}(x: int) -> int = f_{i}(1, x);\n\
              b_{i}(x: int) -> int = f_{i}(2, x);",
             k = i + 1

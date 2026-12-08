@@ -492,7 +492,7 @@ fn interleave_driver_error_paths_residual_l1_hit_and_digest_coverage() -> TestRe
     //    shared spec lookup + L1 cache hit + non-residual hint read (`x::cost`) + multi-view sort!
     let src = r#"
 DEBUG = false;
-log_side(x: int) -> int { print(x); x }
+log_side(x: int) -> int { log <- Utf8String(x); x }
 maybe_log(flag: bool, x: int) -> int = if flag { log_side(x) } else { x * 2 + 1 };
 main() -> int = maybe_log(DEBUG, 10) + maybe_log(false, 20);
 "#;

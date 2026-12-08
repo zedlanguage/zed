@@ -166,20 +166,20 @@ fn spec_mask_relevance_projection_ignores_irrelevant_and_propagates_transitively
     let src = r#"
 struct Boxed { val: int }
 add(a: int, b: int) -> int = a + b;
-pick(flag: bool, x: int) -> int = if flag { print(x); x } else { x + 1 };
-alias_pick(flag: bool, unused: int) -> int { local _, b = (unused, flag); local g = !b; if g { unused + 1 } else { print(unused); unused } }
-match_pick(mode: int, x: int) -> int = match mode { m where m > 10 -> { print(x); x }, _ -> x };
-short_pick(flag: bool, x: int) -> bool = flag && { print(x); true };
-is_pick(v: int | #ok, x: int) -> int = if v is #ok { x } else { print(x); x };
+pick(flag: bool, x: int) -> int = if flag { stderr <- Utf8String(x); x } else { x + 1 };
+alias_pick(flag: bool, unused: int) -> int { local _, b = (unused, flag); local g = !b; if g { unused + 1 } else { stderr <- Utf8String(unused); unused } }
+match_pick(mode: int, x: int) -> int = match mode { m where m > 10 -> { stderr <- Utf8String(x); x }, _ -> x };
+short_pick(flag: bool, x: int) -> bool = flag && { stderr <- Utf8String(x); true };
+is_pick(v: int | #ok, x: int) -> int = if v is #ok { x } else { stderr <- Utf8String(x); x };
 hof_pick(cb: int -> int, x: int) -> int = cb(x);
-infix_pick(flag: bool, x: int) -> int = if flag { print(x); x } else { x };
-Boxed.meth_pick(flag: bool, x: int) -> int = if flag { print(x); this.val } else { x };
+infix_pick(flag: bool, x: int) -> int = if flag { stderr <- Utf8String(x); x } else { x };
+Boxed.meth_pick(flag: bool, x: int) -> int = if flag { stderr <- Utf8String(x); this.val } else { x };
 hop3(k: bool, x: int) -> int = pick(k, x); hop2(flag: bool, x: int) -> int = hop3(flag, x + 1);
 hop1(flag: bool, x: int) -> int = hop2(flag:, x: x * 2);
 use_infix(f: bool, x: int) -> int = f ~infix_pick~ x; use_meth(b: Boxed, f: bool, x: int) -> int = b.meth_pick(f, x);
 for_pick(limit: int, x: int) -> int { local _xs = for i in 0..<2 where i < limit { x }; x }
 loop_pick(stop: bool, x: int) -> int { local _r = loop t { initial s = stop; s' = s; while t < 1 && !s; }; x }
-else_pick(v: int | #err, x: int) -> int = v else #err -> { print(x); x };
+else_pick(v: int | #err, x: int) -> int = v else #err -> { stderr <- Utf8String(x); x };
 call_irrelevant_1() -> int = add(1, 2); call_irrelevant_2() -> int = add(3, 4);
 call_pick_a(x: int) -> int = pick(false, 10) + x; call_pick_b(x: int) -> int = pick(false, 20) + x;
 "#;
@@ -349,7 +349,7 @@ san_pure(x: int) -> int = clean_helper(false, x); ext_call(x: int) -> int = fore
 fn transitive_three_hop_specialization_skips_pruned_arms_and_stops_at_dynamic_frontier() -> TestRes
 {
     let src = r#"
-dead_deep(flag: bool, x: int) -> int = if flag { print(x); x } else { x };
+dead_deep(flag: bool, x: int) -> int = if flag { stderr <- Utf8String(x); x } else { x };
 dyn_leaf(n: int) -> int = if n > 0 { n + 1 } else { 0 };
 hop3(k: bool, z: int) -> int = if k { dead_deep(true, z) } else { dyn_leaf(z) };
 hop2(g: bool, y: int) -> int = hop3(g, y * 2);
@@ -450,14 +450,14 @@ fn recursive_knot_tying_and_loop_invariant_preserving_parameter_widening() -> Te
     let src = r#"
 countdown(flag: bool, n: int) -> int =
     if n <= 0 {
-        if flag { print(n); 0 } else { 0 }
+        if flag { stderr <- Utf8String(n); 0 } else { 0 }
     } else {
         countdown(flag, n - 1)
     };
 
 even_rec(flag: bool, n: int) -> int =
     if n <= 0 {
-        if flag { print(n); 1 } else { 1 }
+        if flag { stderr <- Utf8String(n); 1 } else { 1 }
     } else {
         odd_rec(flag, n - 1)
     };
@@ -466,7 +466,7 @@ odd_rec(flag: bool, n: int) -> int =
     if n <= 0 { 0 } else { even_rec(flag, n - 1) };
 
 vary_all(n: int) -> int =
-    if n <= 0 { print(0); 0 } else { vary_all(n - 1) };
+    if n <= 0 { stderr <- "0"; 0 } else { vary_all(n - 1) };
 
 call_knot(n: int) -> int = countdown(false, n);
 call_widen() -> int = countdown(false, 10);
@@ -523,7 +523,7 @@ dispatch(mode: int, x: int) -> int =
     if mode == 0 { x + 1 }
     else if mode == 1 { x + 2 }
     else if mode == 2 { x + 3 }
-    else { print(x); x };
+    else { stderr <- Utf8String(x); x };
 
 c0(x: int) -> int = dispatch(0, x);
 c1(x: int) -> int = dispatch(1, x);
@@ -698,7 +698,7 @@ fn zero_overhead_dynamic_call_invariant_and_direct_api() -> TestRes {
     let src = r#"
 add(a: int, b: int) -> int = a + b;
 mul(a: int, b: int) -> int = a * b;
-maybe_io(flag: bool, x: int) -> int = if flag { print(x); x } else { x + 1 };
+maybe_io(flag: bool, x: int) -> int = if flag { stderr <- Utf8String(x); x } else { x + 1 };
 caller(b: bool, x: int, y: int) -> int = maybe_io(b, add(x, mul(y, 2)));
 top_const = add(10, 20);
 "#;

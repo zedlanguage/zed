@@ -6,13 +6,14 @@ use zed_num::CanonF64;
 use zed_span::Span;
 use zed_syntax::ast::{BinOp, BindTarget, ElseArm, ExprId, MatchArm, Param, PatId, UnaryOp};
 
-use crate::elab::block_elab::{KBlockFinish, emit_kprint_sink};
+use crate::elab::block_elab::KBlockFinish;
 use crate::elab::block_plan::BlockStmtSlice;
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::kernel_bridge_coll::KCollStep;
 use crate::elab::kernel_bridge_r3::KR3Step;
 use crate::elab::kernel_bridge_record::KRecordStep;
 use crate::elab::kernel_bridge_remap::KRemapStep;
+use crate::elab::lower_cast::{PreludeCastKind, emit_kernel_prelude_cast, reject_if_ambient_stdio};
 use crate::elab::lower_ty::{parse_rat_lit, unescape_string_lit};
 use crate::elab::{ArgSource, ElabError};
 use crate::lit::{parse_float_lexeme, parse_int_lexeme};
@@ -25,7 +26,7 @@ pub(crate) enum KCallKind {
     Prelude {
         name: SymId,
         arg_is_str: bool,
-        identity_ok: bool,
+        cast_kind: Option<PreludeCastKind>,
     },
 }
 
@@ -62,6 +63,7 @@ pub(crate) enum KStep {
         span: Span,
     },
     EvalArg(ArgSource),
+    CallArgs(Box<crate::elab::kernel_call_args::KCallArgsState>),
     PushNonTail,
     PopNonTail,
     PushScopeMark,
@@ -345,11 +347,15 @@ pub(crate) fn emit_kprelude(
     ctx: &mut KernelLowerer<'_>,
     sym: SymId,
     arg_is_str: bool,
-    identity_ok: bool,
+    cast_kind: Option<PreludeCastKind>,
     args: &[TermId],
     span: Span,
 ) -> Result<TermId, ElabError> {
     let text = ctx.interner.resolve(sym).unwrap_or("");
+    reject_if_ambient_stdio(text, span)?;
+    if let (Some(kind), [x]) = (cast_kind, args) {
+        return Ok(emit_kernel_prelude_cast(ctx, kind, *x, span));
+    }
     if let Some(tid) = emit_kprelude_bit_op(ctx, text, args, span) {
         return Ok(tid);
     }
@@ -360,12 +366,6 @@ pub(crate) fn emit_kprelude(
         ("len", [x]) if arg_is_str => Ok(kprim(ctx, Prim::StrLen, vec![*x], span)),
         ("from_codepoint", [cp]) => Ok(kprim(ctx, Prim::StrFromCodepoint, vec![*cp], span)),
         ("str_from_bytes", [bs]) => Ok(kprim(ctx, Prim::StrFromBytes, vec![*bs], span)),
-        ("int" | "f64" | "f32" | "Utf8String", [x]) if identity_ok => Ok(*x),
-        ("print" | "println" | "eprint" | "eprintln", [x])
-            if !ctx.typed.blocks.block_forms.is_empty() =>
-        {
-            Ok(emit_kprint_sink(ctx, *x, span))
-        }
         _ => Err(ElabError::UnsupportedExpr {
             kind: "unsupported prelude function",
             span,

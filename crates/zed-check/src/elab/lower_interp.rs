@@ -12,6 +12,9 @@ use crate::elab::ElabError;
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_record::wrap_kcall_atom_bubbles;
 use crate::elab::kernel_bridge_step::{KStep, drain_terms};
+use crate::elab::lower_cast::{
+    classify_prelude_cast, emit_kernel_prelude_cast, emit_zir_prelude_cast,
+};
 use crate::elab::lower_expr_call::emit_guarded_call;
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, drain_vals};
 use crate::elab::lower_ty::lower_type_to_edge_fact;
@@ -122,7 +125,8 @@ pub(crate) fn finish_zir_string_interp(
                 let plan = plans.get(hole_idx);
                 hole_idx += 1;
                 let hole_span = ctx.ast.expr_span(h).unwrap_or(span);
-                lower_zir_hole_conv(ctx, plan, &raw_vals, &mut cursor, hole_span)?
+                let hole_ty = ctx.typed.expr_type(h);
+                lower_zir_hole_conv(ctx, plan, hole_ty, &raw_vals, &mut cursor, hole_span)?
             }
         };
         acc = Some(match acc {
@@ -152,6 +156,7 @@ pub(crate) fn finish_zir_string_interp(
 fn lower_zir_hole_conv(
     ctx: &mut ZirLowerer<'_>,
     plan: Option<&InterpHolePlan>,
+    hole_ty: Option<zed_types::TypeId>,
     raw_vals: &[ValueId],
     cursor: &mut usize,
     hole_span: Span,
@@ -163,8 +168,59 @@ fn lower_zir_hole_conv(
         None => EdgeFact::typed(ZirType::Str),
     };
     if let Some(def_id) = callee
-        && let Some(meta) = ctx.func_meta.get(&def_id)
+        && let Some(res) = try_lower_zir_hole_fn_conv(
+            ctx,
+            def_id,
+            &bubble,
+            &guard_fact,
+            raw_vals,
+            cursor,
+            hole_span,
+        )
     {
+        return res;
+    }
+    let val = raw_vals.get(*cursor).copied().unwrap_or(ValueId(0));
+    *cursor += 1;
+    if let Some(def_id) = callee
+        && ctx
+            .resolved
+            .def(def_id)
+            .is_some_and(|d| matches!(d.kind, DefKind::Prelude { is_func: true }))
+        && let Some(kind) = classify_prelude_cast(&ctx.typed.arena, "Utf8String", hole_ty)
+    {
+        let bubbles = [bubble];
+        let str_fact = EdgeFact::typed(ZirType::Str);
+        return emit_guarded_call(
+            ctx,
+            &[val],
+            Some(&bubbles),
+            &guard_fact,
+            hole_span,
+            &mut |c| {
+                Ok(emit_zir_prelude_cast(
+                    c,
+                    kind,
+                    val,
+                    str_fact.clone(),
+                    hole_span,
+                ))
+            },
+        );
+    }
+    Ok(val)
+}
+
+fn try_lower_zir_hole_fn_conv(
+    ctx: &mut ZirLowerer<'_>,
+    def_id: zed_resolve::DefId,
+    bubble: &AtomBubblePolicy,
+    guard_fact: &EdgeFact,
+    raw_vals: &[ValueId],
+    cursor: &mut usize,
+    hole_span: Span,
+) -> Option<Result<ValueId, ElabError>> {
+    if let Some(meta) = ctx.func_meta.get(&def_id) {
         let fid = meta.func_id;
         let ret_fact = meta.ret_fact.clone();
         let argc = 1 + meta
@@ -176,43 +232,53 @@ fn lower_zir_hole_conv(
         let end = (*cursor + argc).min(raw_vals.len());
         let args = &raw_vals[*cursor..end];
         *cursor = end;
-        let bubbles = [bubble];
-        return emit_guarded_call(ctx, args, Some(&bubbles), &guard_fact, hole_span, |c| {
-            Ok(c.emit_apply(
-                c.cur_region,
-                ApplyTarget::Direct(fid),
-                args,
-                &ret_fact,
-                hole_span,
-            ))
-        });
+        let bubbles = [bubble.clone()];
+        return Some(emit_guarded_call(
+            ctx,
+            args,
+            Some(&bubbles),
+            guard_fact,
+            hole_span,
+            &mut |c| {
+                Ok(c.emit_apply(
+                    c.cur_region,
+                    ApplyTarget::Direct(fid),
+                    args,
+                    &ret_fact,
+                    hole_span,
+                ))
+            },
+        ));
     }
-    if let Some(def_id) = callee
-        && let Some(&callee_val) = ctx.def_values.get(&def_id)
-    {
+    if let Some(&callee_val) = ctx.def_values.get(&def_id) {
         let argc = 1 + ctx.local_fn_params.get(&def_id).map_or(0, |ps| {
             ps.iter().skip(1).filter(|p| p.default.is_some()).count()
         });
         let end = (*cursor + argc).min(raw_vals.len());
         let args = &raw_vals[*cursor..end];
         *cursor = end;
-        let bubbles = [bubble];
-        return emit_guarded_call(ctx, args, Some(&bubbles), &guard_fact, hole_span, |c| {
-            let mut inputs = Vec::with_capacity(args.len() + 1);
-            inputs.push(callee_val);
-            inputs.extend_from_slice(args);
-            Ok(c.emit_apply(
-                c.cur_region,
-                ApplyTarget::Indirect,
-                &inputs,
-                &guard_fact,
-                hole_span,
-            ))
-        });
+        let bubbles = [bubble.clone()];
+        return Some(emit_guarded_call(
+            ctx,
+            args,
+            Some(&bubbles),
+            guard_fact,
+            hole_span,
+            &mut |c| {
+                let mut inputs = Vec::with_capacity(args.len() + 1);
+                inputs.push(callee_val);
+                inputs.extend_from_slice(args);
+                Ok(c.emit_apply(
+                    c.cur_region,
+                    ApplyTarget::Indirect,
+                    &inputs,
+                    guard_fact,
+                    hole_span,
+                ))
+            },
+        ));
     }
-    let val = raw_vals.get(*cursor).copied().unwrap_or(ValueId(0));
-    *cursor += 1;
-    Ok(val)
+    None
 }
 
 /// Schedules `zed-kernel` lowering of every `${expr}` hole (plus any defaulted
@@ -299,9 +365,18 @@ pub(crate) fn finish_kernel_string_interp(
                 let plan = plans.get(hole_idx);
                 hole_idx += 1;
                 let hole_span = ctx.ast.expr_span(h).unwrap_or(span);
+                let hole_ty = ctx.typed.expr_type(h);
                 let callee = plan.and_then(|p| p.callee);
                 let bubble = plan.map_or(AtomBubblePolicy::None, |p| p.bubble.clone());
-                lower_kernel_hole_conv(ctx, callee, bubble, &raw_terms, &mut cursor, hole_span)?
+                lower_kernel_hole_conv(
+                    ctx,
+                    callee,
+                    hole_ty,
+                    bubble,
+                    &raw_terms,
+                    &mut cursor,
+                    hole_span,
+                )?
             }
         };
         acc = Some(match acc {
@@ -328,6 +403,7 @@ pub(crate) fn finish_kernel_string_interp(
 fn lower_kernel_hole_conv(
     ctx: &mut KernelLowerer<'_>,
     callee: Option<zed_resolve::DefId>,
+    hole_ty: Option<zed_types::TypeId>,
     bubble: AtomBubblePolicy,
     raw_terms: &[TermId],
     cursor: &mut usize,
@@ -338,6 +414,21 @@ fn lower_kernel_hole_conv(
             .resolved
             .def(def_id)
             .is_some_and(|d| matches!(d.kind, DefKind::Prelude { is_func: true }));
+        if is_prelude {
+            let term = raw_terms.get(*cursor).copied().unwrap_or(TermId(0));
+            *cursor += 1;
+            if let Some(kind) = classify_prelude_cast(&ctx.typed.arena, "Utf8String", hole_ty) {
+                let bubbles = [bubble];
+                return wrap_kcall_atom_bubbles(
+                    ctx,
+                    vec![term],
+                    Some(&bubbles),
+                    hole_span,
+                    |c, args| Ok(emit_kernel_prelude_cast(c, kind, args[0], hole_span)),
+                );
+            }
+            return Ok(term);
+        }
         if !is_prelude {
             let sym = def_sym(def_id);
             let argc = ctx.func_infos.get(&def_id).map_or(1, |info| {

@@ -211,7 +211,7 @@ fn binary_decoder_exercises_all_tag_and_bounds_error_branches() {
     bad_prim.extend_from_slice(&0u32.to_le_bytes());
     bad_prim.extend_from_slice(&0u32.to_le_bytes());
     bad_prim.push(1); // Prim
-    bad_prim.push(99); // bad prim_op
+    bad_prim.push(250); // bad prim_op
     bad_prim.extend_from_slice(&[0u8; 16]);
     assert!(matches!(
         decode_binary(&bad_prim, &mut int),

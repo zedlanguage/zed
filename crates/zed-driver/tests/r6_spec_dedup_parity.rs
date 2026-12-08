@@ -288,7 +288,7 @@ fn verify_four_way_spec_dedup(
 fn deduplicated_multi_callsite_shares_one_func_across_four_way_parity() -> TestRes {
     let src = r#"
 pick(mode: int, x: int) -> int =
-    if mode > 0 { x + 1 } else { print(x); x * 10 };
+    if mode > 0 { x + 1 } else { log <- Utf8String(x); x * 10 };
 
 call_a(x: int) -> int = pick(1, x);
 call_b(x: int) -> int = pick(2, x);
@@ -311,21 +311,21 @@ fn deduplicated_recursive_and_mutual_scc_match_four_way_parity() -> TestRes {
     let src = r#"
 countdown(mode: int, n: int) -> int =
     if n <= 0 {
-        if mode > 0 { 0 } else { print(n); 0 }
+        if mode > 0 { 0 } else { log <- Utf8String(n); 0 }
     } else {
         n + countdown(mode, n - 1)
     };
 
 even_m(mode: int, n: int) -> int =
     if n <= 0 {
-        if mode > 0 { 1 } else { print(n); 1 }
+        if mode > 0 { 1 } else { log <- Utf8String(n); 1 }
     } else {
         odd_m(mode, n - 1)
     };
 
 odd_m(mode: int, n: int) -> int =
     if n <= 0 {
-        if mode > 0 { 0 } else { print(n); 0 }
+        if mode > 0 { 0 } else { log <- Utf8String(n); 0 }
     } else {
         even_m(mode, n - 1)
     };
@@ -351,13 +351,13 @@ main() -> int = countdown(1, 5) + countdown(2, 6) + even_m(1, 4) + even_m(2, 6);
 fn dead_param_elimination_else_and_heap_strings_match_four_way_parity() -> TestRes {
     let src = r#"
 else_pick(v: int | #a | #b | #err, x: int) -> int =
-    v else #a -> x + 3 else #b -> x + 3 else #err -> { print(x); x + 99 };
+    v else #a -> x + 3 else #b -> x + 3 else #err -> { log <- Utf8String(x); x + 99 };
 
 tag_pick(tag: Utf8String, x: int) -> int =
-    if tag == "io" { print(x); x } else { x * 2 + 1 };
+    if tag == "io" { log <- Utf8String(x); x } else { x * 2 + 1 };
 
 str_pick(mode: int, s: Utf8String) -> Utf8String =
-    if mode > 0 { s } else { print(s); s };
+    if mode > 0 { s } else { log <- Utf8String(s); s };
 
 ea(x: int) -> int = else_pick(#a, x);
 eb(x: int) -> int = else_pick(#b, x);
@@ -385,21 +385,21 @@ fn certified_recursive_dedup_and_fuel_soundness_four_way_parity() -> TestRes {
     let rec_src = r#"
 countdown(mode: int, n: int) -> int =
     if n <= 0 {
-        if mode > 0 { 0 } else { print(n); 0 }
+        if mode > 0 { 0 } else { log <- Utf8String(n); 0 }
     } else {
         n + countdown(mode, n - 1)
     };
 
 even_m(mode: int, n: int) -> int =
     if n <= 0 {
-        if mode > 0 { 1 } else { print(n); 1 }
+        if mode > 0 { 1 } else { log <- Utf8String(n); 1 }
     } else {
         odd_m(mode, n - 1)
     };
 
 odd_m(mode: int, n: int) -> int =
     if n <= 0 {
-        if mode > 0 { 0 } else { print(n); 0 }
+        if mode > 0 { 0 } else { log <- Utf8String(n); 0 }
     } else {
         even_m(mode, n - 1)
     };
@@ -456,7 +456,7 @@ pick_a(flag: bool, n: int) -> int =
         local r2 = f_b(n) else #fuelExhausted -> 1;
         r1 * 100 + r2
     } else {
-        print(n);
+        log <- Utf8String(n);
         0
     };
 
@@ -466,7 +466,7 @@ pick_b(flag: bool, n: int) -> int =
         local r2 = f_b(n) else #fuelExhausted -> 1;
         r2 * 100 + r1
     } else {
-        print(n);
+        log <- Utf8String(n);
         0
     };
 
@@ -476,7 +476,7 @@ pick_a_dup(flag: bool, m: int) -> int =
         local y = f_b(m) else #fuelExhausted -> 1;
         x * 100 + y
     } else {
-        print(m);
+        log <- Utf8String(m);
         0
     };
 
@@ -624,7 +624,7 @@ u1(flag: bool, n: int) -> int =
             v1(flag, n - 1)
         }
     } else {
-        print(n);
+        log <- Utf8String(n);
         0
     };
 
@@ -632,7 +632,7 @@ v1(flag: bool, n: int) -> int =
     if flag {
         if n <= 0 { 7 } else { u1(flag, n - 1) }
     } else {
-        print(n);
+        log <- Utf8String(n);
         0
     };
 
@@ -646,7 +646,7 @@ u2(flag: bool, n: int) -> int =
             v2(flag, n - 1)
         }
     } else {
-        print(n);
+        log <- Utf8String(n);
         0
     };
 
@@ -654,7 +654,7 @@ v2(flag: bool, n: int) -> int =
     if flag {
         if n <= 0 { 7 } else { u2(flag, n - 1) }
     } else {
-        print(n);
+        log <- Utf8String(n);
         0
     };
 
@@ -668,7 +668,7 @@ u1_dup(flag: bool, m: int) -> int =
             v1_dup(flag, m - 1)
         }
     } else {
-        print(m);
+        log <- Utf8String(m);
         0
     };
 
@@ -676,7 +676,7 @@ v1_dup(flag: bool, m: int) -> int =
     if flag {
         if m <= 0 { 7 } else { u1_dup(flag, m - 1) }
     } else {
-        print(m);
+        log <- Utf8String(m);
         0
     };
 
@@ -748,7 +748,7 @@ w1(flag: bool, n: int) -> int =
             y2(flag, n - 1)
         }
     } else {
-        print(n);
+        log <- Utf8String(n);
         0
     };
 
@@ -768,15 +768,15 @@ w2(flag: bool, n: int) -> int =
             y2(flag, n - 1)
         }
     } else {
-        print(n);
+        log <- Utf8String(n);
         0
     };
 
 x1(flag: bool, n: int) -> int =
-    if flag { if n <= 0 { 7 } else { w1(flag, n - 1) } } else { print(n); 0 };
+    if flag { if n <= 0 { 7 } else { w1(flag, n - 1) } } else { log <- Utf8String(n); 0 };
 
 x2(flag: bool, n: int) -> int =
-    if flag { if n <= 0 { 7 } else { w2(flag, n - 1) } } else { print(n); 0 };
+    if flag { if n <= 0 { 7 } else { w2(flag, n - 1) } } else { log <- Utf8String(n); 0 };
 
 y1(flag: bool, n: int) -> int =
     if flag {
@@ -788,7 +788,7 @@ y1(flag: bool, n: int) -> int =
             a * 100 + b
         }
     } else {
-        print(n);
+        log <- Utf8String(n);
         0
     };
 
@@ -802,7 +802,7 @@ y2(flag: bool, n: int) -> int =
             b * 100 + a
         }
     } else {
-        print(n);
+        log <- Utf8String(n);
         0
     };
 

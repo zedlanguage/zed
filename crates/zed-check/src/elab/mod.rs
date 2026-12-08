@@ -24,9 +24,12 @@ mod kernel_bridge_record;
 mod kernel_bridge_remap;
 mod kernel_bridge_step;
 mod kernel_bridge_with;
+mod kernel_call_args;
 mod lower_as_into;
 mod lower_as_into_fold;
 mod lower_as_into_kernel;
+mod lower_call_args;
+mod lower_cast;
 pub mod lower_closure;
 mod lower_closure_walk;
 mod lower_discard;
@@ -139,6 +142,17 @@ pub enum ElabError {
         /// Interned symbol of the binding.
         name: SymId,
         /// Binding source span.
+        span: Span,
+    },
+    /// Ambient stdio call (`print`, `println`, `eprint`, `eprintln`) was rejected
+    /// because Zed requires explicit capability port pushes (`m.stdout <-` / `m.stderr <-`).
+    #[error(
+        "ambient stdio call `{name}(...)` requires an explicit capability port at {span:?}; use `m.stdout <- ...` or `m.stderr <- ...` instead"
+    )]
+    AmbientStdioCapability {
+        /// Ambient stdio builtin name that was called.
+        name: String,
+        /// Source span of the rejected call.
         span: Span,
     },
     /// Emitted [`ZirModule`] failed structural validation.

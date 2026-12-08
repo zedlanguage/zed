@@ -337,40 +337,42 @@ fn is_pure_non_trapping_const_body_node(module: &ZirModule, nid: zed_zir::NodeId
     }
     match nd.kind {
         NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Return => true,
-        NodeKind::Prim(op) => matches!(
-            op,
-            PrimOp::Add
-                | PrimOp::Sub
-                | PrimOp::Mul
-                | PrimOp::Neg
-                | PrimOp::Abs
-                | PrimOp::And
-                | PrimOp::Or
-                | PrimOp::Not
-                | PrimOp::Xor
-                | PrimOp::BitAnd
-                | PrimOp::BitOr
-                | PrimOp::BitXor
-                | PrimOp::BitNot
-                | PrimOp::Eq
-                | PrimOp::Ne
-                | PrimOp::Lt
-                | PrimOp::Le
-                | PrimOp::Gt
-                | PrimOp::Ge
-                | PrimOp::IsAnyAtom
-                | PrimOp::AtomIs(_)
-                | PrimOp::AtomTag
-                | PrimOp::TupleMake
-                | PrimOp::ArrayMake
-                | PrimOp::RecordMake
-                | PrimOp::BytesLen
-                | PrimOp::BytesConcat
-                | PrimOp::StrLen
-                | PrimOp::StrByteLen
-                | PrimOp::StrBytes
-                | PrimOp::StrSlice
-        ),
+        NodeKind::Prim(op) => {
+            matches!(
+                op,
+                PrimOp::Add
+                    | PrimOp::Sub
+                    | PrimOp::Mul
+                    | PrimOp::Neg
+                    | PrimOp::Abs
+                    | PrimOp::And
+                    | PrimOp::Or
+                    | PrimOp::Not
+                    | PrimOp::Xor
+                    | PrimOp::BitAnd
+                    | PrimOp::BitOr
+                    | PrimOp::BitXor
+                    | PrimOp::BitNot
+                    | PrimOp::Eq
+                    | PrimOp::Ne
+                    | PrimOp::Lt
+                    | PrimOp::Le
+                    | PrimOp::Gt
+                    | PrimOp::Ge
+                    | PrimOp::IsAnyAtom
+                    | PrimOp::AtomIs(_)
+                    | PrimOp::AtomTag
+                    | PrimOp::TupleMake
+                    | PrimOp::ArrayMake
+                    | PrimOp::RecordMake
+                    | PrimOp::BytesLen
+                    | PrimOp::BytesConcat
+                    | PrimOp::StrLen
+                    | PrimOp::StrByteLen
+                    | PrimOp::StrBytes
+                    | PrimOp::StrSlice
+            ) || crate::mix::eval_cast_const::is_pure_non_trapping_cast_or_str_op(op)
+        }
         _ => false,
     }
 }

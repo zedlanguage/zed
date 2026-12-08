@@ -61,6 +61,16 @@ pub(crate) const fn prim_supported_in_m3(op: PrimOp) -> bool {
             | PrimOp::StrByteLen
             | PrimOp::StrBytes
             | PrimOp::StrFromBytes
+            | PrimOp::StrCodepoints
+            | PrimOp::StrSplit
+            | PrimOp::StrLower
+            | PrimOp::StrUpper
+            | PrimOp::StrTrim
+            | PrimOp::CastToInt
+            | PrimOp::CastToF64
+            | PrimOp::CastToF32
+            | PrimOp::CastToStr
+            | PrimOp::CastF32ToStr
             | PrimOp::AtomWrap(_)
             | PrimOp::AtomTag
             | PrimOp::AtomPayload

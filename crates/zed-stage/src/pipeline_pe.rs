@@ -1,8 +1,13 @@
 //! PE binding evaluation, `GuardSelect` static pruning, and inherited
 //! narrowing propagation methods for [`InterleavedExecutor`].
 
-use zed_check::TypedUnit;
-use zed_check::cone::{GuardDecision, KnownFacts, check_guard_frontier, const_val_to_type};
+use zed_check::cone::{
+    GuardDecision, KnownFacts, PendingPeBarrier, check_expr_frontier, check_guard_frontier,
+    const_val_to_type,
+};
+use zed_check::failure::{CheckExpectation, check_subtype_with_repairs};
+use zed_check::where_refine::bind_param_refinement;
+use zed_check::{CheckInputs, CheckMode, FnContext, TypeEnv, TypedUnit, resolve_named_receiver_ty};
 use zed_ds::Id;
 use zed_hash::FastHashMap;
 use zed_intern::Interner;
@@ -20,10 +25,118 @@ use crate::pipeline::InterleavedExecutor;
 use crate::rec_effects::{RecEffectsTable, reverify_rec_effects_against_zir};
 use crate::spec::{SpecConfig, SpecializedUnit, specialize_unit_with_config};
 use crate::stage_guard::{
-    apply_guard_decision, compute_guard_feeders, eval_cached_expr, limit_err_from_reason,
+    apply_guard_decision, compute_guard_feeders, emit_blocked_check_diag, eval_cached_expr,
+    limit_err_from_reason,
 };
 use crate::unit_env::{ElabFoldOut, bind_fn_params, elaborate_and_fold};
 use crate::{StageError, StageLimits};
+
+fn check_single_param_default(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    known: &KnownFacts,
+    barrier: &PendingPeBarrier,
+    p: &zed_syntax::ast::Param,
+    pty: zed_types::TypeId,
+    def_ctx: FnContext,
+) -> bool {
+    let Some(def_expr) = p.default else {
+        return false;
+    };
+    if env.expr_types.get(def_expr.0).is_some() {
+        return false;
+    }
+    let out = check_expr_frontier(
+        env,
+        inputs,
+        known,
+        barrier,
+        def_expr,
+        CheckMode::Check(pty),
+        def_ctx,
+    );
+    let Some(dty) = out.expr_ty.filter(|_| !out.blocked) else {
+        emit_blocked_check_diag(env, inputs, def_expr);
+        return true;
+    };
+    let dspan = inputs.ast.expr_span(def_expr).unwrap_or(p.span);
+    let _ = check_subtype_with_repairs(
+        env,
+        inputs.interner,
+        inputs.source,
+        dty,
+        CheckExpectation {
+            expected: pty,
+            expr_id: Some(def_expr),
+            span: dspan,
+            annot_span: p.ty.and_then(|t| inputs.ast.type_span(t)),
+            context: "default parameter value mismatch",
+            is_return: false,
+        },
+    );
+    false
+}
+
+/// Binds callable parameters left-to-right and typechecks any unchecked
+/// parameter default expressions in declaration order with `this_ty` and
+/// preceding parameters in scope (`R9-04c/A8`). Blocked defaults record a
+/// diagnostic in `env.diags` so callers poison cleanly via `has_new_error`.
+pub(crate) fn bind_and_check_fn_params(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    known: &KnownFacts,
+    barrier: &PendingPeBarrier,
+    decl_id: DeclId,
+) -> FnContext {
+    let id = crate::ast_walk::unwrap_decl_id(inputs.ast, decl_id);
+    let (params, ret_ty, this_ty) = match inputs.ast.decl(id) {
+        Some(Decl::Function { params, ret_ty, .. }) => (params.as_slice(), *ret_ty, None),
+        Some(Decl::Method {
+            receiver,
+            params,
+            ret_ty,
+            ..
+        }) => (
+            params.as_slice(),
+            *ret_ty,
+            Some(resolve_named_receiver_ty(env, inputs, *receiver)),
+        ),
+        _ => return FnContext::default(),
+    };
+    let span = inputs
+        .ast
+        .decl_span(id)
+        .unwrap_or_else(zed_span::Span::synthetic);
+    let fn_def = inputs.resolved.decl_def(id);
+    env.set_active_fn_def(fn_def);
+    let sig = fn_def.and_then(|d| env.fn_sigs.get(&d).cloned());
+    let offset = usize::from(this_ty.is_some());
+    let def_ctx = FnContext {
+        this_ty,
+        ..FnContext::default()
+    };
+    for (i, p) in params.iter().enumerate() {
+        let pty = sig
+            .as_ref()
+            .and_then(|s| s.params.get(i + offset).map(|ps| ps.ty))
+            .unwrap_or(env.arena.any);
+        let _ = check_single_param_default(env, inputs, known, barrier, p, pty, def_ctx);
+        if let Some(pdef) = env.binder_def(p.name, p.span) {
+            env.set_def_type(pdef, pty);
+            env.bind_scope_sym(p.name, pdef);
+            bind_param_refinement(env, fn_def, i + offset, pdef);
+        }
+    }
+    let declared_ret = ret_ty.and_then(|tid| {
+        sig.as_ref()
+            .map(|s| (s.ret_ty, inputs.ast.type_span(tid).unwrap_or(span)))
+    });
+    FnContext {
+        ret_ty: declared_ret.map(|(t, _)| t),
+        ret_span: declared_ret.map(|(_, s)| s),
+        this_ty,
+    }
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -46,7 +159,7 @@ pub(crate) fn elaborate_and_verify_folded(
         && !typed.has_errors()
         && refused_cycles.is_empty();
     let mut folded = if can_elab {
-        elaborate_and_fold(
+        match elaborate_and_fold(
             parsed,
             resolved,
             typed,
@@ -55,7 +168,27 @@ pub(crate) fn elaborate_and_verify_folded(
             settled_zero_arg,
             limits,
             interner,
-        )?
+        ) {
+            Ok(out) => out,
+            Err(StageError::Elab(zed_check::elab::ElabError::AmbientStdioCapability {
+                name,
+                span,
+            })) => {
+                let mut doc = zed_diag::DiagDoc::error(
+                    "E_CAP_UNGRANTED",
+                    span,
+                    format!(
+                        "ambient stdio call `{name}(...)` requires an explicit capability port"
+                    ),
+                );
+                doc.notes.push(
+                    "replace ambient stdio with an explicit port push such as `m.stdout <- ...;` or `m.stderr <- ...;`".to_owned(),
+                );
+                typed.diags.push(doc);
+                ElabFoldOut::default()
+            }
+            Err(err) => return Err(err),
+        }
     } else {
         ElabFoldOut::default()
     };

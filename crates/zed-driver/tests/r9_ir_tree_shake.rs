@@ -700,7 +700,7 @@ struct SubPair { import Pair, c: int = 2 }
 local def_b() -> int = 4;
 local _dead_rec(n: int) -> int = if n <= 0 { 0 } else { _dead_rec(n - 1) };
 local Pair._dead_method() -> int = this.a * 7;
-local dead_unit() { print(1); }
+local dead_unit() { log <- "1"; }
 local dead_else_u() -> int = 999;
 local base_x = 3;
 local p_lo, p_hi = (1, 2);

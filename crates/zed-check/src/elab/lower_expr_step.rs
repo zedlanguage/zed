@@ -74,7 +74,7 @@ pub(crate) enum CallFinishKind {
     Prelude {
         name: SymId,
         arg_is_str: bool,
-        identity_ok: bool,
+        cast_kind: Option<crate::elab::lower_cast::PreludeCastKind>,
     },
 }
 
@@ -165,6 +165,7 @@ pub(crate) enum LowerStep {
         ret_fact: EdgeFact,
         span: Span,
     },
+    CallArgs(Box<crate::elab::lower_call_args::ZirCallArgsState>),
     EnterBlock {
         stmts: BlockStmtSlice,
         tail: Option<ExprId>,

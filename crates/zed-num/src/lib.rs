@@ -9,6 +9,8 @@ use thiserror::Error;
 
 /// Exact integer arithmetic (`gcd`, `lcm`, `egcd`, `crt`, roots, floor/ceil division).
 pub mod arith;
+/// Exact IEEE 754 casts and canonical float formatting (`R9-04c/A1`).
+pub mod convert_cast;
 /// Canonical IEEE 754 `f64`/`f32` wrappers and faithfully rounded (`< 1 ulp`) `f64 ^ Int` exponentiation.
 pub mod float;
 /// Canonical IEEE 754 binary16 (`f16`) and bfloat16 (`bf16`) types.
@@ -22,6 +24,10 @@ pub mod rat;
 pub use arith::{
     DEFAULT_CRT_MAX_BITS, ceil_div, crt, crt_many, egcd, floor_div, gcd, iroot, isqrt, lcm,
     lcm_checked,
+};
+pub use convert_cast::{
+    f64_to_int_trunc, format_f32_canonical, format_f64_canonical, int_to_f32_round,
+    int_to_f64_round, rat_to_f32_round, rat_to_f64_round, rat_to_int_trunc,
 };
 pub use float::{
     CANON_F32_NAN_BITS, CANON_F64_NAN_BITS, CanonF32, CanonF64, FloatClass, float_pow_int,

@@ -9,11 +9,15 @@ use cranelift_module::{FuncId as ClifFuncId, Linkage, Module};
 use zed_zir::{PrimOp, ValueId};
 
 use crate::CodegenError;
-use crate::abi_map::{SsaVal, ValRepr, box_to_word, make_sig, unbox_from_word};
+use crate::abi_map::{
+    SsaVal, ValRepr, box_to_word, canonicalize_f32_ssa, canonicalize_f64_ssa, convert_repr,
+    make_sig, unbox_from_word,
+};
+use crate::rt_cast_str;
 use crate::rt_str;
 use crate::ssa_lower::FuncLowerCtx;
 
-/// Declared Cranelift `FuncId` handles for `Utf8String` primitive runtime shims.
+/// Declared Cranelift `FuncId` handles for `Utf8String` and cast runtime shims.
 #[derive(Clone, Copy, Debug)]
 pub struct StrRtSymbols {
     /// `zed_jit_str_from_codepoint_owned(ctx, atoms, cp) -> Word`
@@ -32,11 +36,30 @@ pub struct StrRtSymbols {
     pub bytes: ClifFuncId,
     /// `zed_jit_str_from_bytes_owned(ctx, atoms, bs) -> Word`
     pub from_bytes: ClifFuncId,
+    /// `zed_jit_cast_to_int_owned(ctx, atoms, v) -> Word`
+    pub cast_to_int: ClifFuncId,
+    /// `zed_jit_cast_to_f64(ctx, atoms, v) -> Word`
+    pub cast_to_f64: ClifFuncId,
+    /// `zed_jit_cast_to_f32(ctx, atoms, v) -> Word`
+    pub cast_to_f32: ClifFuncId,
+    /// `zed_jit_cast_to_str_owned(ctx, atoms, v, is_f32) -> Word`
+    pub cast_to_str: ClifFuncId,
+    /// `zed_jit_str_codepoints_owned(ctx, atoms, s) -> Word`
+    pub codepoints: ClifFuncId,
+    /// `zed_jit_str_split_owned(ctx, atoms, s, sep) -> Word`
+    pub split: ClifFuncId,
+    /// `zed_jit_str_lower_owned(ctx, atoms, s) -> Word`
+    pub lower: ClifFuncId,
+    /// `zed_jit_str_upper_owned(ctx, atoms, s) -> Word`
+    pub upper: ClifFuncId,
+    /// `zed_jit_str_trim_owned(ctx, atoms, s) -> Word`
+    pub trim: ClifFuncId,
 }
 
 const I64: Type = types::I64;
 const WORD: &[Type] = &[I64, I64];
 const W1: &[Type] = &[I64, I64, I64, I64];
+const W1_B: &[Type] = &[I64, I64, I64, I64, types::I8];
 const W2: &[Type] = &[I64, I64, I64, I64, I64, I64];
 const W3: &[Type] = &[I64, I64, I64, I64, I64, I64, I64, I64];
 
@@ -49,9 +72,18 @@ const STR_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_jit_str_byte_len", W1, WORD),
     ("zed_jit_str_bytes_owned", W1, WORD),
     ("zed_jit_str_from_bytes_owned", W1, WORD),
+    ("zed_jit_cast_to_int_owned", W1, WORD),
+    ("zed_jit_cast_to_f64", W1, WORD),
+    ("zed_jit_cast_to_f32", W1, WORD),
+    ("zed_jit_cast_to_str_owned", W1_B, WORD),
+    ("zed_jit_str_codepoints_owned", W1, WORD),
+    ("zed_jit_str_split_owned", W2, WORD),
+    ("zed_jit_str_lower_owned", W1, WORD),
+    ("zed_jit_str_upper_owned", W1, WORD),
+    ("zed_jit_str_trim_owned", W1, WORD),
 ];
 
-/// Registers all `Utf8String` primitive C-ABI symbols with Cranelift JIT.
+/// Registers all `Utf8String` and cast primitive C-ABI symbols with Cranelift JIT.
 pub(crate) fn register_str_rt_symbols(builder: &mut JITBuilder) {
     let entries: &[(&str, *const u8)] = &[
         (
@@ -83,13 +115,49 @@ pub(crate) fn register_str_rt_symbols(builder: &mut JITBuilder) {
             "zed_jit_str_from_bytes_owned",
             rt_str::zed_jit_str_from_bytes_owned as *const u8,
         ),
+        (
+            "zed_jit_cast_to_int_owned",
+            rt_cast_str::zed_jit_cast_to_int_owned as *const u8,
+        ),
+        (
+            "zed_jit_cast_to_f64",
+            rt_cast_str::zed_jit_cast_to_f64 as *const u8,
+        ),
+        (
+            "zed_jit_cast_to_f32",
+            rt_cast_str::zed_jit_cast_to_f32 as *const u8,
+        ),
+        (
+            "zed_jit_cast_to_str_owned",
+            rt_cast_str::zed_jit_cast_to_str_owned as *const u8,
+        ),
+        (
+            "zed_jit_str_codepoints_owned",
+            rt_cast_str::zed_jit_str_codepoints_owned as *const u8,
+        ),
+        (
+            "zed_jit_str_split_owned",
+            rt_cast_str::zed_jit_str_split_owned as *const u8,
+        ),
+        (
+            "zed_jit_str_lower_owned",
+            rt_cast_str::zed_jit_str_lower_owned as *const u8,
+        ),
+        (
+            "zed_jit_str_upper_owned",
+            rt_cast_str::zed_jit_str_upper_owned as *const u8,
+        ),
+        (
+            "zed_jit_str_trim_owned",
+            rt_cast_str::zed_jit_str_trim_owned as *const u8,
+        ),
     ];
     for &(name, ptr) in entries {
         builder.symbol(name, ptr);
     }
 }
 
-/// Declares all `Utf8String` primitive runtime symbols as imports in `module`.
+/// Declares all `Utf8String` and cast primitive runtime symbols as imports in `module`.
 pub(crate) fn declare_str_rt_symbols<M: Module>(
     module: &mut M,
 ) -> Result<StrRtSymbols, CodegenError> {
@@ -107,11 +175,20 @@ pub(crate) fn declare_str_rt_symbols<M: Module>(
         byte_len: ids[5],
         bytes: ids[6],
         from_bytes: ids[7],
+        cast_to_int: ids[8],
+        cast_to_f64: ids[9],
+        cast_to_f32: ids[10],
+        cast_to_str: ids[11],
+        codepoints: ids[12],
+        split: ids[13],
+        lower: ids[14],
+        upper: ids[15],
+        trim: ids[16],
     })
 }
 
-/// Lowers any `PrimOp::Str*` primitive into Cranelift SSA, returning `None`
-/// for non-string primitives.
+/// Lowers any `PrimOp::Str*` or `PrimOp::Cast*` primitive into Cranelift SSA,
+/// returning `None` for unrelated primitives.
 pub(crate) fn try_emit_str_prim<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
@@ -128,9 +205,94 @@ pub(crate) fn try_emit_str_prim<M: Module>(
         PrimOp::StrByteLen => emit_w1(fl, s.byte_len, inputs, out_repr),
         PrimOp::StrBytes => emit_w1(fl, s.bytes, inputs, out_repr),
         PrimOp::StrFromBytes => emit_w1(fl, s.from_bytes, inputs, out_repr),
+        PrimOp::CastToInt => emit_cast_to_int(fl, s.cast_to_int, inputs, out_repr),
+        PrimOp::CastToF64 => emit_cast_to_f64(fl, s.cast_to_f64, inputs, out_repr),
+        PrimOp::CastToF32 => emit_cast_to_f32(fl, s.cast_to_f32, inputs, out_repr),
+        PrimOp::CastToStr => emit_cast_to_str(fl, s.cast_to_str, inputs, false, out_repr),
+        PrimOp::CastF32ToStr => emit_cast_to_str(fl, s.cast_to_str, inputs, true, out_repr),
+        PrimOp::StrCodepoints => emit_w1(fl, s.codepoints, inputs, out_repr),
+        PrimOp::StrSplit => emit_w2(fl, s.split, inputs, out_repr),
+        PrimOp::StrLower => emit_w1(fl, s.lower, inputs, out_repr),
+        PrimOp::StrUpper => emit_w1(fl, s.upper, inputs, out_repr),
+        PrimOp::StrTrim => emit_w1(fl, s.trim, inputs, out_repr),
         _ => return None,
     };
     Some(out)
+}
+
+fn emit_cast_to_int<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    sym: ClifFuncId,
+    inputs: &[ValueId],
+    out_repr: ValRepr,
+) -> SsaVal {
+    if let Some(&vid) = inputs.first()
+        && let SsaVal::I64(n) = fl.val(vid)
+    {
+        return convert_repr(&mut fl.builder, SsaVal::I64(n), out_repr);
+    }
+    emit_w1(fl, sym, inputs, out_repr)
+}
+
+fn emit_cast_to_f64<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    sym: ClifFuncId,
+    inputs: &[ValueId],
+    out_repr: ValRepr,
+) -> SsaVal {
+    if let Some(&vid) = inputs.first() {
+        match fl.val(vid) {
+            SsaVal::F64(f) => return convert_repr(&mut fl.builder, SsaVal::F64(f), out_repr),
+            SsaVal::F32(f) => {
+                let v = fl.builder.ins().fpromote(types::F64, f);
+                let c = canonicalize_f64_ssa(&mut fl.builder, v);
+                return convert_repr(&mut fl.builder, SsaVal::F64(c), out_repr);
+            }
+            SsaVal::I64(n) => {
+                let v = fl.builder.ins().fcvt_from_sint(types::F64, n);
+                return convert_repr(&mut fl.builder, SsaVal::F64(v), out_repr);
+            }
+            _ => {}
+        }
+    }
+    emit_w1(fl, sym, inputs, out_repr)
+}
+
+fn emit_cast_to_f32<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    sym: ClifFuncId,
+    inputs: &[ValueId],
+    out_repr: ValRepr,
+) -> SsaVal {
+    if let Some(&vid) = inputs.first() {
+        match fl.val(vid) {
+            SsaVal::F32(f) => return convert_repr(&mut fl.builder, SsaVal::F32(f), out_repr),
+            SsaVal::F64(f) => {
+                let v = fl.builder.ins().fdemote(types::F32, f);
+                let c = canonicalize_f32_ssa(&mut fl.builder, v);
+                return convert_repr(&mut fl.builder, SsaVal::F32(c), out_repr);
+            }
+            SsaVal::I64(n) => {
+                let v = fl.builder.ins().fcvt_from_sint(types::F32, n);
+                return convert_repr(&mut fl.builder, SsaVal::F32(v), out_repr);
+            }
+            _ => {}
+        }
+    }
+    emit_w1(fl, sym, inputs, out_repr)
+}
+
+fn emit_cast_to_str<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    sym: ClifFuncId,
+    inputs: &[ValueId],
+    is_f32: bool,
+    out_repr: ValRepr,
+) -> SsaVal {
+    let (at, ap) = box_in(fl, inputs, 0);
+    let atoms_ptr = fl.atoms_ptr_val();
+    let flag = fl.builder.ins().iconst(types::I8, i64::from(is_f32));
+    call_unbox(fl, sym, &[fl.ctx_val, atoms_ptr, at, ap, flag], out_repr)
 }
 
 fn call_unbox<M: Module>(

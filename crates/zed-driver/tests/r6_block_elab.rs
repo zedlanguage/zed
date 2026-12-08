@@ -342,7 +342,7 @@ main() -> int {
     local k = 3;
     a = k + 1;
     b = k + 2;
-    if true { print(k); }
+    if true { log <- k; }
   };
   r.a * 10 + r.b
 }
@@ -466,15 +466,15 @@ fn form0_one_armed_if_print_sink_port_push_and_main_implicit_exit0() -> TestRes 
     let exit0_src = "\
 log_if(flag: bool, x: int) {
   if flag {
-    print(x);
+    log <- x;
   }
 }
 main() {
   local msg = \"uniform\";
-  print(msg);
+  log <- msg;
   log_if(true, 42);
   if false {
-    print(\"skipped\");
+    log <- \"skipped\";
   }
 }
 ";
@@ -494,7 +494,7 @@ main() {
 
     let explicit_unit_src = "\
 main() -> () {
-  print(\"explicit\");
+  log <- \"explicit\";
   ()
 }
 ";
@@ -509,7 +509,7 @@ check_ok(fail: bool) -> int | #fail {
 }
 main() {
   _ = check_ok(false);
-  print(\"done\");
+  log <- \"done\";
 }
 ";
     assert_eq!(
@@ -630,7 +630,7 @@ main() -> int {
 main() {
   loop i {
     while i < 3;
-    print(i);
+    log <- i;
   }
 }
 ";
@@ -702,7 +702,7 @@ main() -> int {
     let for_form0 = "\
 main() {
   for i in 0..<4 {
-    print(i);
+    log <- i;
   }
 }
 ";
@@ -862,24 +862,25 @@ fn collapsed_form2_trailing_effects_kfor_decl_and_fallible_discards_four_way_aot
     // (including UFCS `"hi".print()`), `Stmt::Decl` local functions in `for`,
     // and fallible trailing `post_effect` / `for`-body discards.
     let src = "\
+emit_log(v: int | Utf8String) { log <- v; }
 err_int(fail: bool) -> int | #boom {
   if fail { #boom } else { 7 }
 }
 form0_fail(fail: bool) {
-  print(0);
+  log <- 0;
   if fail {
-    print(1);
+    log <- 1;
     _ = err_int(true);
   };
 }
 collapsed_if(c: bool) {
   if c { a = 10; b = 2; } else { a = 30; b = 4; };
-  \"ok\".print()
+  \"ok\".emit_log()
 }
 bare_then_eff() -> int {
   42;
   local y = 1;
-  print(y);
+  log <- y;
 }
 f2_post_fail(fail: bool) -> { a: int, b: int } | #boom {
   a = 3;
@@ -891,7 +892,7 @@ for_discard_fail(fail: bool) -> int | #boom {
     double(v: int) -> int = v * 2;
     _ = err_int(fail && i == 1 && x == 2);
     double(i + x);
-    print(x);
+    log <- x;
   };
   xs.len()
 }
@@ -924,8 +925,9 @@ fn guard_if_kfor_indexed_def_loop_tail_and_post_return_four_way_aot() -> TestRes
     // diverging returns, local `Decl::IndexedDef` in `for`, and `loop` tail /
     // annotated effects together.
     let src = r#"
+emit_log(v: int | Utf8String) { log <- v; }
 err_int(fail: bool) -> int | #boom = if fail { #boom } else { 1 };
-form0_fail(fail: bool) { print(0); if fail { print(1); _ = err_int(true); }; }
+form0_fail(fail: bool) { log <- 0; if fail { log <- 1; _ = err_int(true); }; }
 f1a(early: bool, fail: bool) -> int | #boom {
   @log if early { return 99; } else { 0; };
   42;
@@ -939,7 +941,7 @@ g1b(early: bool, fail: bool) -> int | #boom {
 h1c(early: bool) -> { a: int } {
   @log if early { return { a = 99; }; } else { a = 0; };
   a = 42;
-  print(a)
+  emit_log(a)
 }
 p4_f1(c: bool) -> int { 42; @log if c { return 99; } else { 0; }; }
 p4_f2_tail(x: int) -> { a: int } { if x == 1 { a = 42; if x == 2 { return { a = 99; }; } } else { a = 10; } }
@@ -948,11 +950,11 @@ for_idx() -> int {
   (xs[0] else #outOfBounds -> 0) + (xs[1] else #outOfBounds -> 0)
 }
 loop_tail_annot() -> int {
-  loop i { while i < 2; print(i) };
+  loop i { while i < 2; emit_log(i) };
   local r = loop t {
     while t < 3; initial h = 1; initial s = 0;
     @doc("u") local h' = h + 1; s' = s + h;
-    @doc("e") print(t); print(s)
+    @doc("e") emit_log(t); emit_log(s)
   };
   r.s
 }

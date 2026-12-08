@@ -127,7 +127,7 @@ unit_ret(flag: bool) -> () = {
         return;
     };
     if !flag {
-        print(0);
+        log <- "0";
     };
     ()
 };

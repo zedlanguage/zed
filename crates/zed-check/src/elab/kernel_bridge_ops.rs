@@ -365,6 +365,9 @@ pub(crate) fn run_k_ctrl_step(
             arg_count,
             span,
         } => finish_kcall(ctx, call_id, kind, arg_count, span, vals),
+        KStep::CallArgs(st) => {
+            crate::elab::kernel_call_args::step_kernel_call_args(ctx, *st, work, vals)
+        }
         KStep::FinishBlock(fb) => finish_kblock(ctx, *fb, vals),
         KStep::FinishElse { arms, span } => finish_kelse(ctx, &arms, span, vals),
         KStep::FinishMatch {
@@ -489,10 +492,7 @@ fn finish_klambda(
     ctx.non_tail_depth = prev_non_tail;
     let arity = params.len();
     let raw = ctx.arena.alloc_spanned(Term::Lambda { params, body }, span);
-    let lam = match self_rec_sym {
-        Some(sym) => wrap_z_combinator(ctx, sym, raw, arity, span),
-        None => raw,
-    };
+    let lam = self_rec_sym.map_or(raw, |sym| wrap_z_combinator(ctx, sym, raw, arity, span));
     vals.push(lam);
     Ok(())
 }

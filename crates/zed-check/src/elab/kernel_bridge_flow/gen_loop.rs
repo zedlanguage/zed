@@ -291,7 +291,8 @@ pub(crate) fn try_enter_kgen_or_rec(
             Ok(true)
         }
         Expr::ReadFacet { receiver, facet }
-            if matches!(ctx.interner.resolve(*facet), Some("len" | "frames")) =>
+            if ctx.typed.coll_op(eid).is_none()
+                && matches!(ctx.interner.resolve(*facet), Some("len" | "frames")) =>
         {
             lower_kread_facet(ctx, *receiver, *facet, span, vals)?;
             Ok(true)

@@ -53,6 +53,7 @@ mod rt_archive_src;
 pub mod rt_arith;
 pub mod rt_atoms;
 mod rt_atoms_hole;
+pub mod rt_cast_str;
 pub mod rt_cli;
 pub mod rt_cmp;
 pub mod rt_coll;
@@ -435,7 +436,6 @@ pub fn eval_i64_jit(graph: &ZirGraph, opt: OptLevel) -> Result<i64, CodegenError
     let mut module = JITModule::new(builder);
     let func_id = lower_root_i64(&mut module, graph, true)?;
     module.finalize_definitions()?;
-
     let code_ptr = module.get_finalized_function(func_id);
     let mut overflowed: u8 = 0;
     #[expect(

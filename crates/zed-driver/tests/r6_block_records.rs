@@ -302,7 +302,7 @@ fn form0_emptiness_dead_blocks_transitive_effects_and_one_armed_if() -> TestRes 
     // 2. Direct external write, transitive call chain, and callback `writesExternal` accepted in Form 0
     //    through `zed-driver::compile_source`; plus pull/push port `readsExternal`/`writesExternal` facts.
     let driver_effects_src = "\
-leaf_write(s: Utf8String) { print(s); }
+leaf_write(s: Utf8String) { log <- s; }
 mid_write(s: Utf8String) { leaf_write(s); }
 top_write(c: bool) {
   if c {
@@ -312,12 +312,12 @@ top_write(c: bool) {
 }
 invoke(cb: int -> int, v: int) -> int { cb(v) }
 writer_cb(v: int) -> int {
-  print(v);
+  log <- v;
   v + 1
 }
 pure_cb(v: int) -> int { v + 1 }
 call_writer_cb(v: int) { _ = invoke(writer_cb, v); }
-call_lambda_cb(v: int) { _ = invoke(x -> { print(x); x + 1 }, v); }
+call_lambda_cb(v: int) { _ = invoke(x -> { log <- x; x + 1 }, v); }
 call_pure_cb(v: int) -> int { invoke(pure_cb, v) }
 ";
     let u_eff = compile_default(driver_effects_src)?;
@@ -415,7 +415,7 @@ emit_loop(c: bool) {
   if c {
     loop i {
       while i < 2;
-      print(i);
+      log <- i;
     };
   };
 }
@@ -513,7 +513,7 @@ main() -> int {
 single_rec() { a = 41 }
 effectful_local() {
   local t = 1;
-  print(t);
+  log <- t;
 }
 main() -> int {
   effectful_local();

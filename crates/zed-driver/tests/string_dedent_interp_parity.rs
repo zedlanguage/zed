@@ -256,18 +256,18 @@ fn string_interpolation_negative_controls_report_exact_hole_spans() -> TestRes {
     assert_eq!(res_span.start.as_usize(), missing_start);
     assert_eq!(res_span.end.as_usize(), missing_end);
 
-    // 2. Missing `Utf8String(int)` overload -> exact `E_TYPE_MISMATCH` on hole `42`.
-    let no_ov_src = "main() -> Utf8String = \"n = ${42}\";\n";
+    // 2. Missing `Utf8String((int, int))` overload -> exact `E_TYPE_MISMATCH` on hole `(4, 2)`.
+    let no_ov_src = "main() -> Utf8String = \"n = ${(4, 2)}\";\n";
     let compiled_no = compile_source("no_ov.zed", no_ov_src, CompileConfig::default())?;
     assert!(compiled_no.has_errors());
-    let num_start = no_ov_src.find("42").ok_or("42 offset")?;
-    let num_end = num_start + "42".len();
+    let num_start = no_ov_src.find("(4, 2)").ok_or("tuple offset")?;
+    let num_end = num_start + "(4, 2)".len();
     let ov_diag = compiled_no
         .diagnostics
         .as_slice()
         .iter()
         .find(|d| d.code == "E_TYPE_MISMATCH")
-        .ok_or("expected exact E_TYPE_MISMATCH diagnostic on hole `42`")?;
+        .ok_or("expected exact E_TYPE_MISMATCH diagnostic on hole `(4, 2)`")?;
     let ov_span = ov_diag.primary_span().ok_or("missing primary span")?;
     assert_eq!(ov_span.start.as_usize(), num_start);
     assert_eq!(ov_span.end.as_usize(), num_end);
@@ -530,23 +530,23 @@ fn multi_unit_string_interp_mangled_local_utf8_4way_parity_and_isolation() -> Te
         "tuple:(str:\"hello\",str:\"?\")",
     )?;
 
-    // Negative isolation control: non-entry unit lacking `Utf8String(int)` MUST NOT
-    // silently capture entry unit's `Utf8String(int)` after linking (pin exact code, file, span).
-    let leak_src = "bad(x: int) -> Utf8String = \"leak=${x}\";\n";
+    // Negative isolation control: non-entry unit lacking `Utf8String((int, int))` MUST NOT
+    // silently capture entry unit's `Utf8String((int, int))` after linking (pin exact code, file, span).
+    let leak_src = "bad(x: (int, int)) -> Utf8String = \"leak=${x}\";\n";
     fs::write(dir.join("leak.zed"), leak_src)?;
     let leak_main = dir.join("leak_main.zed");
     fs::write(
         &leak_main,
         concat!(
             "import leak.{bad};\n",
-            "Utf8String(x: int) -> Utf8String = \"captured\";\n",
-            "main() -> Utf8String = bad(1);\n",
+            "Utf8String(x: (int, int)) -> Utf8String = \"captured\";\n",
+            "main() -> Utf8String = bad((1, 2));\n",
         ),
     )?;
     let leak_ws = compile_workspace_file(&leak_main, PackageConfig::default())?;
     assert!(
         leak_ws.has_errors(),
-        "non-entry unit must not capture entry unit's Utf8String(int)"
+        "non-entry unit must not capture entry unit's Utf8String((int, int))"
     );
     let leak_diag = leak_ws.render_diagnostics(zed_driver::DiagFormat::Plain);
     let leak_err = leak_ws

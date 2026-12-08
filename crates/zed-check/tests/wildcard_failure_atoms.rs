@@ -93,7 +93,7 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
     );
     assert_eq!(
         eval_kernel(
-            "f(c: bool, x: int) = { if c { return 1; } else { _ = 1 div x; print(x); }; 7 };\n\
+            "f(c: bool, x: int) = { if c { return 1; } else { _ = 1 div x; stderr <- Utf8String(x); }; 7 };\n\
              main() -> int = f(false, 0) else #divByZero -> 77;"
         )?,
         Some(Value::Int(Int::from(77)))

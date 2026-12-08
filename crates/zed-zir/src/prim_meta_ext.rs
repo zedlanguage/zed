@@ -1,5 +1,5 @@
 //! Extended payload-free [`PrimOp`] binary wire tags and canonical text names
-//! (tags `50..=89` and `91..=98`; tag `90` is reserved for parameterized
+//! (tags `50..=89` and `91..=108`; tag `90` is reserved for parameterized
 //! [`PrimOp::TargetHasIntrinsic`]) split from [`crate::prim_meta`] to keep metadata compact.
 
 #![forbid(unsafe_code)]
@@ -56,6 +56,16 @@ pub(crate) const fn prim_ext_simple_meta(op: PrimOp) -> Option<(u8, &'static str
         PrimOp::StrByteLen => Some((96, "str-byte-len")),
         PrimOp::StrBytes => Some((97, "str-bytes")),
         PrimOp::StrFromBytes => Some((98, "str-from-bytes")),
+        PrimOp::CastToInt => Some((99, "cast-to-int")),
+        PrimOp::CastToF64 => Some((100, "cast-to-f64")),
+        PrimOp::CastToF32 => Some((101, "cast-to-f32")),
+        PrimOp::CastToStr => Some((102, "cast-to-str")),
+        PrimOp::CastF32ToStr => Some((103, "cast-f32-to-str")),
+        PrimOp::StrCodepoints => Some((104, "str-codepoints")),
+        PrimOp::StrSplit => Some((105, "str-split")),
+        PrimOp::StrLower => Some((106, "str-lower")),
+        PrimOp::StrUpper => Some((107, "str-upper")),
+        PrimOp::StrTrim => Some((108, "str-trim")),
         _ => None,
     }
 }
@@ -110,6 +120,16 @@ pub(crate) const fn prim_from_ext_tag(tag: u8) -> Option<PrimOp> {
         96 => Some(PrimOp::StrByteLen),
         97 => Some(PrimOp::StrBytes),
         98 => Some(PrimOp::StrFromBytes),
+        99 => Some(PrimOp::CastToInt),
+        100 => Some(PrimOp::CastToF64),
+        101 => Some(PrimOp::CastToF32),
+        102 => Some(PrimOp::CastToStr),
+        103 => Some(PrimOp::CastF32ToStr),
+        104 => Some(PrimOp::StrCodepoints),
+        105 => Some(PrimOp::StrSplit),
+        106 => Some(PrimOp::StrLower),
+        107 => Some(PrimOp::StrUpper),
+        108 => Some(PrimOp::StrTrim),
         _ => None,
     }
 }
@@ -164,6 +184,16 @@ pub(crate) fn prim_from_ext_text(name: &str) -> Option<PrimOp> {
         "str-byte-len" => Some(PrimOp::StrByteLen),
         "str-bytes" => Some(PrimOp::StrBytes),
         "str-from-bytes" => Some(PrimOp::StrFromBytes),
+        "cast-to-int" => Some(PrimOp::CastToInt),
+        "cast-to-f64" => Some(PrimOp::CastToF64),
+        "cast-to-f32" => Some(PrimOp::CastToF32),
+        "cast-to-str" => Some(PrimOp::CastToStr),
+        "cast-f32-to-str" => Some(PrimOp::CastF32ToStr),
+        "str-codepoints" => Some(PrimOp::StrCodepoints),
+        "str-split" => Some(PrimOp::StrSplit),
+        "str-lower" => Some(PrimOp::StrLower),
+        "str-upper" => Some(PrimOp::StrUpper),
+        "str-trim" => Some(PrimOp::StrTrim),
         _ => None,
     }
 }
@@ -174,7 +204,7 @@ mod tests {
 
     #[test]
     fn ext_simple_prims_round_trip_tags_and_names() {
-        for tag in (50u8..=89).chain(91u8..=98) {
+        for tag in (50u8..=89).chain(91u8..=108) {
             let op = prim_from_ext_tag(tag);
             assert!(op.is_some());
             if let Some(op) = op {
@@ -188,7 +218,7 @@ mod tests {
         }
         assert_eq!(prim_from_ext_tag(49), None);
         assert_eq!(prim_from_ext_tag(90), None);
-        assert_eq!(prim_from_ext_tag(99), None);
+        assert_eq!(prim_from_ext_tag(109), None);
         assert_eq!(prim_from_ext_text("no-such-prim"), None);
         assert_eq!(prim_ext_simple_meta(PrimOp::Add), None);
     }

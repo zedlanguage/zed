@@ -181,7 +181,7 @@ guard_chain(x: int) -> int = {
 
 guard_else_ret(x: int) -> int = {
     if x > 0 {
-        print(x + 10);
+        log <- Utf8String(x + 10);
     } else {
         return -9;
     };
@@ -246,9 +246,7 @@ fn defect_5_refuses_dynamic_non_atom_is_and_unsupported_prelude_stubs() -> TestR
         "dyn_is(x: int | Utf8String) -> bool = x is int;\n",
         "dyn_is_not(x: int | Utf8String) -> bool = x is not int;\n",
         "use_show(x: int) -> Utf8String = show(x);\n",
-        "use_print(s: Utf8String) -> () = print(s);\n",
         "use_round(x: f64) -> int = round(x);\n",
-        "use_coerce(x: f64) -> int = int(x);\n",
     ];
     for src in cases {
         let mut interner = Interner::new();
@@ -258,6 +256,23 @@ fn defect_5_refuses_dynamic_non_atom_is_and_unsupported_prelude_stubs() -> TestR
             "expected UnsupportedExpr for `{src}`"
         );
     }
+    let mut print_int = Interner::new();
+    let print_res = elaborate_module_source(
+        FileId(0),
+        "use_print(s: Utf8String) -> () = print(s);\n",
+        &mut print_int,
+    );
+    assert!(matches!(
+        print_res,
+        Err(ElabError::AmbientStdioCapability { ref name, .. }) if name == "print"
+    ));
+    let mut cast_int = Interner::new();
+    let cast_res = elaborate_module_source(
+        FileId(0),
+        "use_coerce(x: f64) -> int | #notFinite = int(x);\n",
+        &mut cast_int,
+    );
+    assert!(cast_res.is_ok(), "int(f64) -> int | #notFinite must lower");
     Ok(())
 }
 
@@ -340,7 +355,7 @@ nested_ret_block(x: int) -> int = {
         };
         _ = 99;
     } else {
-        print(x);
+        log <- Utf8String(x);
     };
     {
         if x == 0 { return 0; } else { return x + 1; };

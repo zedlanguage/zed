@@ -513,3 +513,48 @@ fn c_abi_str_extended_oom_and_invalid_utf8_paths() {
         assert_eq!(zed_rt_live_objects(optr), 0);
     }
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "exercising exported extern \"C\" zed_rt_str_{codepoints,split_sep,lower,upper,trim}"
+)]
+fn c_abi_str_a4_views_and_methods_cover_ok_and_error_paths() {
+    use zed_rt::abi::{
+        zed_rt_str_codepoints, zed_rt_str_lower, zed_rt_str_split_sep, zed_rt_str_trim,
+        zed_rt_str_upper,
+    };
+    let tm = Word::atom(builtin_atom::TYPE_MISMATCH);
+    let unit = Word::unit();
+    // SAFETY: Exercising null-context and valid stack-owned RtContext C-ABI entrypoints cleanly.
+    unsafe {
+        assert_eq!(zed_rt_str_codepoints(ptr::null_mut(), unit), tm);
+        assert_eq!(zed_rt_str_split_sep(ptr::null_mut(), unit, unit), tm);
+        assert_eq!(zed_rt_str_lower(ptr::null_mut(), unit), tm);
+        assert_eq!(zed_rt_str_upper(ptr::null_mut(), unit), tm);
+        assert_eq!(zed_rt_str_trim(ptr::null_mut(), unit), tm);
+
+        let mut ctx = RtContext::new(64);
+        let cptr: *mut RtContext = &mut ctx;
+        assert_eq!(zed_rt_str_codepoints(cptr, unit), tm);
+        assert_eq!(zed_rt_str_split_sep(cptr, unit, unit), tm);
+        assert_eq!(zed_rt_str_lower(cptr, unit), tm);
+        assert_eq!(zed_rt_str_upper(cptr, unit), tm);
+        assert_eq!(zed_rt_str_trim(cptr, unit), tm);
+
+        let s = zed_rt_str_new(cptr, b" Ab,Cd ".as_ptr(), 7);
+        let sep = zed_rt_str_new(cptr, b",".as_ptr(), 1);
+        for w in [
+            zed_rt_str_codepoints(cptr, s),
+            zed_rt_str_split_sep(cptr, s, sep),
+            zed_rt_str_lower(cptr, s),
+            zed_rt_str_upper(cptr, s),
+            zed_rt_str_trim(cptr, s),
+            s,
+            sep,
+        ] {
+            zed_rt_dec_rc(cptr, w);
+        }
+        assert_eq!(zed_rt_live_objects(cptr), 0);
+    }
+}

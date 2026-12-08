@@ -152,8 +152,8 @@ fn gen_form0_and_loop_for_unit(n: usize) -> String {
     let mut src = String::with_capacity(n * 110 + 160);
     let _ = writeln!(src, "main() {{");
     for i in 0..n {
-        let _ = writeln!(src, "  if {i} == 0 {{ print({i}); }};");
-        let _ = writeln!(src, "  for k in 0..<2 {{ print(k + {i}); }};");
+        let _ = writeln!(src, "  if {i} == 0 {{ log <- {i}; }};");
+        let _ = writeln!(src, "  for k in 0..<2 {{ log <- k + {i}; }};");
     }
     let _ = writeln!(src, "}}");
     src
@@ -302,7 +302,7 @@ fn scaling_form0_and_form3_compiled_loops_runtime_linear() -> TestRes {
 main() {{
   loop t {{
     while t < {iters};
-    if t < 0 {{ print(t); }};
+    if t < 0 {{ log <- t; }};
   }};
 }}
 "

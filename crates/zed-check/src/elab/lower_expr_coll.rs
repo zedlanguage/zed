@@ -323,9 +323,9 @@ pub(crate) fn collect_coll_sources(
             out.extend(args_to_sources(&args));
             Ok(out)
         }
-        Expr::Field { receiver, .. } | Expr::SafeField { receiver, .. } => {
-            Ok(vec![ArgSource::Expr(receiver)])
-        }
+        Expr::Field { receiver, .. }
+        | Expr::SafeField { receiver, .. }
+        | Expr::ReadFacet { receiver, .. } => Ok(vec![ArgSource::Expr(receiver)]),
         Expr::Index { receiver, index } => {
             Ok(vec![ArgSource::Expr(receiver), ArgSource::Expr(index)])
         }
@@ -410,6 +410,11 @@ const fn plan_coll_prim(op: CollectionOp) -> CollPrimPlan {
         CollectionOp::StrSlice => CollPrimPlan::Simple(PrimOp::StrSlice, false),
         CollectionOp::StrByteAt => CollPrimPlan::Simple(PrimOp::StrByteAt, false),
         CollectionOp::StrBytes => CollPrimPlan::Simple(PrimOp::StrBytes, false),
+        CollectionOp::StrCodepoints => CollPrimPlan::Simple(PrimOp::StrCodepoints, false),
+        CollectionOp::StrSplit => CollPrimPlan::Simple(PrimOp::StrSplit, false),
+        CollectionOp::StrLower => CollPrimPlan::Simple(PrimOp::StrLower, false),
+        CollectionOp::StrUpper => CollPrimPlan::Simple(PrimOp::StrUpper, false),
+        CollectionOp::StrTrim => CollPrimPlan::Simple(PrimOp::StrTrim, false),
         CollectionOp::RangeGet => CollPrimPlan::Simple(PrimOp::RangeGet, false),
         CollectionOp::RangeLen => CollPrimPlan::Simple(PrimOp::RangeLen, false),
         CollectionOp::RangeContains => CollPrimPlan::Simple(PrimOp::RangeContains, false),

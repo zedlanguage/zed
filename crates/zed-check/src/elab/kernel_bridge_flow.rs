@@ -32,15 +32,17 @@ use crate::elab::block_elab::{
 };
 use crate::elab::block_plan::{BlockEnding, BlockStmtSlice};
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
-use crate::elab::kernel_bridge_record::{enter_kstruct_ctor, wrap_kcall_atom_bubbles};
-use crate::elab::kernel_bridge_step::{
-    KBlockItem, KCallKind, KStep, drain_terms, emit_kprelude, pop_term,
-};
+use crate::elab::kernel_bridge_record::enter_kstruct_ctor;
+use crate::elab::kernel_bridge_step::{KBlockItem, KCallKind, KStep, drain_terms, pop_term};
 use crate::elab::kernel_bridge_with::wrap_atom_passthrough;
+use crate::elab::kernel_call_args::enter_kernel_two_phase_call;
+use crate::elab::lower_cast::classify_prelude_cast;
 use crate::elab::lower_discard::{classify_kbind_item, classify_kdiscard_item};
 use crate::elab::lower_local_decl::order::{order_kblock_chunks, raw_karg_sources};
 use crate::elab::lower_local_decl::{enter_kernel_local_decl, enter_klambda_impl, wrap_kdef_let};
-use crate::elab::{ArgSource, ElabError, match_call_args_at};
+use crate::elab::{ArgSource, ElabError};
+
+pub(crate) use crate::elab::kernel_call_args::finish_kcall;
 
 pub(crate) fn enter_klambda(
     ctx: &mut KernelLowerer<'_>,
@@ -383,25 +385,18 @@ pub(crate) fn enter_kselected_call(
     let arg_offset =
         usize::from(receiver.is_some() && matches!(ctx.ast.expr(call_id), Some(Expr::Call { .. })));
     if let Some(info) = ctx.func_infos.get(&def_id) {
-        let ordered = match_call_args_at(
-            Some(call_id),
+        let (params, is_method) = (info.params.clone(), info.is_method);
+        enter_kernel_two_phase_call(
+            call_id,
+            KCallKind::Direct(def_sym(def_id)),
+            params,
+            is_method,
             arg_offset,
-            &info.params,
-            info.is_method,
             receiver,
             args,
-        );
-        work.push(KStep::FinishCall {
-            call_id,
-            kind: KCallKind::Direct(def_sym(def_id)),
-            arg_count: ordered.len(),
             span,
-        });
-        work.push(KStep::PopNonTail);
-        for s in ordered.into_iter().rev() {
-            work.push(KStep::EvalArg(s));
-        }
-        work.push(KStep::PushNonTail);
+            work,
+        );
         return Ok(());
     }
     if let Some(info) = ctx.resolved.def(def_id)
@@ -412,18 +407,18 @@ pub(crate) fn enter_kselected_call(
             sources.push(ArgSource::Expr(recv));
         }
         sources.extend(raw_karg_sources(call_id, arg_offset, args));
-        let first_ty = sources.first().and_then(|s| match *s {
-            ArgSource::Expr(eid) | ArgSource::Default(eid) => ctx.typed.expr_type(eid),
-            ArgSource::Pun { .. } => None,
+        let first_ty = sources.first().and_then(|s| {
+            crate::elab::lower_cast::resolve_arg_source_type(ctx.typed, ctx.resolved, s)
         });
         let name_text = ctx.interner.resolve(info.name).unwrap_or("");
-        let (arg_is_str, identity_ok) = prelude_arg_flags(&ctx.typed.arena, name_text, first_ty);
+        let (arg_is_str, _) = prelude_arg_flags(&ctx.typed.arena, name_text, first_ty);
+        let cast_kind = classify_prelude_cast(&ctx.typed.arena, name_text, first_ty);
         work.push(KStep::FinishCall {
             call_id,
             kind: KCallKind::Prelude {
                 name: info.name,
                 arg_is_str,
-                identity_ok,
+                cast_kind,
             },
             arg_count: sources.len(),
             span,
@@ -439,62 +434,4 @@ pub(crate) fn enter_kselected_call(
         name: SymId(0),
         span,
     })
-}
-
-pub(crate) fn finish_kcall(
-    ctx: &mut KernelLowerer<'_>,
-    call_id: ExprId,
-    kind: KCallKind,
-    arg_count: usize,
-    span: Span,
-    vals: &mut Vec<TermId>,
-) -> Result<(), ElabError> {
-    let args = drain_terms(vals, arg_count);
-    let bubbles = ctx.typed.call_arg_bubbles(call_id);
-    let term = match kind {
-        KCallKind::Direct(sym) => {
-            let callee = ctx.arena.alloc_spanned(Term::Var(sym), span);
-            wrap_kcall_atom_bubbles(ctx, args, bubbles, span, |c, call_args| {
-                Ok(c.arena.alloc_spanned(
-                    Term::App {
-                        callee,
-                        args: call_args,
-                    },
-                    span,
-                ))
-            })?
-        }
-        KCallKind::Indirect => {
-            let callee = pop_term(vals);
-            wrap_kcall_atom_bubbles(ctx, args, bubbles, span, |c, call_args| {
-                Ok(c.arena.alloc_spanned(
-                    Term::App {
-                        callee,
-                        args: call_args,
-                    },
-                    span,
-                ))
-            })?
-        }
-        KCallKind::TargetHasIntrinsic => {
-            ctx.arena.alloc_spanned(Term::Lit(Value::Bool(false)), span)
-        }
-        KCallKind::Atom(name) => {
-            let payload = if args.len() > 1 {
-                vec![ctx.arena.alloc_spanned(Term::Tuple(args), span)]
-            } else {
-                args
-            };
-            ctx.arena.alloc_spanned(Term::Atom { name, payload }, span)
-        }
-        KCallKind::Prelude {
-            name,
-            arg_is_str,
-            identity_ok,
-        } => wrap_kcall_atom_bubbles(ctx, args, bubbles, span, |c, call_args| {
-            emit_kprelude(c, name, arg_is_str, identity_ok, &call_args, span)
-        })?,
-    };
-    vals.push(term);
-    Ok(())
 }

@@ -45,6 +45,9 @@ pub(crate) fn try_check_coll_field(
             (TypeNode::Bytes, "len" | "count") => (CollectionOp::BytesLen, non_neg),
             (TypeNode::Utf8String, "len" | "count") => (CollectionOp::StrLen, non_neg),
             (TypeNode::Utf8String, "byte_len") => (CollectionOp::StrByteLen, non_neg),
+            (TypeNode::Utf8String, "lower") => (CollectionOp::StrLower, env.arena.str_ty),
+            (TypeNode::Utf8String, "upper") => (CollectionOp::StrUpper, env.arena.str_ty),
+            (TypeNode::Utf8String, "trim") => (CollectionOp::StrTrim, env.arena.str_ty),
             (TypeNode::Set(_), "len" | "count") => (CollectionOp::SetLen, non_neg),
             (TypeNode::Range { .. }, "len" | "count") => {
                 require_finite(env, interner, fname, pure, span);

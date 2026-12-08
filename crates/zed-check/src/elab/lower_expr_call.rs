@@ -12,10 +12,15 @@ use zed_zir::{
 };
 
 use crate::atom_bubble::{AtomBubblePolicy, prelude_arg_flags};
+use crate::elab::lower_call_args::{enter_zir_two_phase_call, raw_arg_sources};
+use crate::elab::lower_cast::{
+    PreludeCastKind, classify_prelude_cast, emit_zir_prelude_cast, reject_if_ambient_stdio,
+    resolve_arg_source_type,
+};
 use crate::elab::lower_expr_record::{emit_atom_bubble_pred, enter_struct_ctor};
 use crate::elab::lower_expr_step::{CallFinishKind, LowerStep, ZirLowerer, drain_vals, pop_val};
 use crate::elab::lower_intrinsic::try_enter_target_has_intrinsic_zir;
-use crate::elab::{ArgSource, ElabError, match_call_args_at};
+use crate::elab::{ArgSource, ElabError};
 use crate::infer_step::PunSite;
 
 pub(crate) fn enter_call(
@@ -88,27 +93,26 @@ pub(crate) fn enter_selected_call(
     let arg_offset =
         usize::from(receiver.is_some() && matches!(ctx.ast.expr(call_id), Some(Expr::Call { .. })));
     if let Some(meta) = ctx.func_meta.get(&def_id) {
-        let ordered = match_call_args_at(
-            Some(call_id),
-            arg_offset,
-            &meta.ast_params,
+        let (params, is_method, kind) = (
+            meta.ast_params.clone(),
             meta.is_method,
-            receiver,
-            args,
+            CallFinishKind::Direct(meta.func_id),
         );
-        let kind = CallFinishKind::Direct(meta.func_id);
-        push_selected_call(ctx, call_id, kind, ordered, ret_fact, span, work);
+        enter_zir_two_phase_call(
+            ctx, call_id, kind, params, is_method, arg_offset, receiver, args, ret_fact, span, work,
+        );
         return Ok(());
     }
     if let Some(&callee_val) = ctx.def_values.get(&def_id) {
-        let ordered = match ctx.local_fn_params.get(&def_id) {
-            Some(params) => {
-                match_call_args_at(Some(call_id), arg_offset, params, false, receiver, args)
-            }
-            None => raw_arg_sources(call_id, arg_offset, args),
-        };
         let kind = CallFinishKind::LocalClosure(callee_val);
-        push_selected_call(ctx, call_id, kind, ordered, ret_fact, span, work);
+        if let Some(params) = ctx.local_fn_params.get(&def_id).cloned() {
+            enter_zir_two_phase_call(
+                ctx, call_id, kind, params, false, arg_offset, receiver, args, ret_fact, span, work,
+            );
+        } else {
+            let ordered = raw_arg_sources(call_id, arg_offset, args);
+            push_selected_call(ctx, call_id, kind, ordered, ret_fact, span, work);
+        }
         return Ok(());
     }
     if let Some(info) = ctx.resolved.def(def_id)
@@ -119,13 +123,16 @@ pub(crate) fn enter_selected_call(
             sources.push(ArgSource::Expr(recv));
         }
         sources.extend(raw_arg_sources(call_id, arg_offset, args));
-        let first_ty = sources.first().and_then(|s| arg_source_type(ctx, s));
+        let first_ty = sources
+            .first()
+            .and_then(|s| resolve_arg_source_type(ctx.typed, ctx.resolved, s));
         let name_text = ctx.interner.resolve(info.name).unwrap_or("");
-        let (arg_is_str, identity_ok) = prelude_arg_flags(&ctx.typed.arena, name_text, first_ty);
+        let (arg_is_str, _) = prelude_arg_flags(&ctx.typed.arena, name_text, first_ty);
+        let cast_kind = classify_prelude_cast(&ctx.typed.arena, name_text, first_ty);
         let kind = CallFinishKind::Prelude {
             name: info.name,
             arg_is_str,
-            identity_ok,
+            cast_kind,
         };
         push_selected_call(ctx, call_id, kind, sources, ret_fact, span, work);
         return Ok(());
@@ -159,13 +166,6 @@ fn push_selected_call(
     }
 }
 
-fn arg_source_type(ctx: &ZirLowerer<'_>, src: &ArgSource) -> Option<zed_types::TypeId> {
-    match *src {
-        ArgSource::Expr(eid) | ArgSource::Default(eid) => ctx.typed.expr_type(eid),
-        ArgSource::Pun { .. } => None,
-    }
-}
-
 pub(crate) fn eval_arg_source(
     ctx: &mut ZirLowerer<'_>,
     src: ArgSource,
@@ -193,11 +193,13 @@ fn eval_pun_source(
     let target = match sel {
         Some(Some(d)) => Some(d),
         Some(None) => None,
-        None => ctx
-            .scope_syms
-            .get(&sym)
-            .or_else(|| ctx.top_syms.get(&sym))
-            .copied(),
+        None => {
+            if let Some(&d) = ctx.scope_syms.get(&sym) {
+                Some(d)
+            } else {
+                ctx.top_syms.get(&sym).copied()
+            }
+        }
     };
     if sel == Some(None) || target.is_some_and(|d| ctx.overload_alias_defs.contains(&d)) {
         return Err(ElabError::UnsupportedExpr {
@@ -239,10 +241,27 @@ pub(crate) fn finish_call(
     vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
     let args = drain_vals(vals, arg_count);
-    let bubbles = ctx.typed.call_arg_bubbles(call_id);
-    let out = match kind {
+    finish_call_with_args(ctx, call_id, kind, args, None, ret_fact, span, vals)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call finalizer threads lowerer, call site, kind, args, optional bubble override, return fact, span, and value stack"
+)]
+pub(crate) fn finish_call_with_args(
+    ctx: &mut ZirLowerer<'_>,
+    call_id: ExprId,
+    kind: CallFinishKind,
+    args: Vec<ValueId>,
+    bubbles_override: Option<&[AtomBubblePolicy]>,
+    ret_fact: EdgeFact,
+    span: Span,
+    vals: &mut Vec<ValueId>,
+) -> Result<(), ElabError> {
+    let bubbles = bubbles_override.or_else(|| ctx.typed.call_arg_bubbles(call_id));
+    let out_res: Result<ValueId, ElabError> = match kind {
         CallFinishKind::Direct(fid) => {
-            emit_guarded_call(ctx, &args, bubbles, &ret_fact, span, |c| {
+            emit_guarded_call(ctx, &args, bubbles, &ret_fact, span, &mut |c| {
                 Ok(c.emit_apply(
                     c.cur_region,
                     ApplyTarget::Direct(fid),
@@ -250,46 +269,44 @@ pub(crate) fn finish_call(
                     &ret_fact,
                     span,
                 ))
-            })?
+            })
         }
         CallFinishKind::LocalClosure(callee) => {
-            emit_indirect_call(ctx, callee, &args, bubbles, &ret_fact, span)?
+            emit_indirect_call(ctx, callee, &args, bubbles, &ret_fact, span)
         }
         CallFinishKind::Indirect => {
             let callee = pop_val(vals);
-            emit_indirect_call(ctx, callee, &args, bubbles, &ret_fact, span)?
+            emit_indirect_call(ctx, callee, &args, bubbles, &ret_fact, span)
         }
-        CallFinishKind::TargetHasIntrinsic(id) => ctx.emit_prim(
+        CallFinishKind::TargetHasIntrinsic(id) => Ok(ctx.emit_prim(
             ctx.cur_region,
             PrimOp::TargetHasIntrinsic(id),
             &[],
             ret_fact,
             span,
-        ),
-        CallFinishKind::AtomWrap(tag) => {
-            if args.is_empty() {
-                ctx.emit_const(ctx.cur_region, ConstVal::Atom(tag), ret_fact, span)
-            } else {
-                ctx.emit_prim(ctx.cur_region, PrimOp::AtomWrap(tag), &args, ret_fact, span)
-            }
-        }
+        )),
+        CallFinishKind::AtomWrap(tag) => Ok(if args.is_empty() {
+            ctx.emit_const(ctx.cur_region, ConstVal::Atom(tag), ret_fact, span)
+        } else {
+            ctx.emit_prim(ctx.cur_region, PrimOp::AtomWrap(tag), &args, ret_fact, span)
+        }),
         CallFinishKind::Prelude {
             name,
             arg_is_str,
-            identity_ok,
-        } => emit_guarded_call(ctx, &args, bubbles, &ret_fact, span, |c| {
+            cast_kind,
+        } => emit_guarded_call(ctx, &args, bubbles, &ret_fact, span, &mut |c| {
             emit_prelude_call(
                 c,
                 name,
                 arg_is_str,
-                identity_ok,
+                cast_kind,
                 &args,
                 ret_fact.clone(),
                 span,
             )
-        })?,
+        }),
     };
-    vals.push(out);
+    vals.push(out_res?);
     Ok(())
 }
 
@@ -301,7 +318,7 @@ fn emit_indirect_call(
     ret_fact: &EdgeFact,
     span: Span,
 ) -> Result<ValueId, ElabError> {
-    emit_guarded_call(ctx, args, bubbles, ret_fact, span, |c| {
+    emit_guarded_call(ctx, args, bubbles, ret_fact, span, &mut |c| {
         let mut inputs = Vec::with_capacity(args.len() + 1);
         inputs.push(callee);
         inputs.extend_from_slice(args);
@@ -309,17 +326,14 @@ fn emit_indirect_call(
     })
 }
 
-pub(crate) fn emit_guarded_call<F>(
+pub(crate) fn emit_guarded_call(
     ctx: &mut ZirLowerer<'_>,
     args: &[ValueId],
     bubbles: Option<&[AtomBubblePolicy]>,
     ret_fact: &EdgeFact,
     span: Span,
-    emit_inner: F,
-) -> Result<ValueId, ElabError>
-where
-    F: FnOnce(&mut ZirLowerer<'_>) -> Result<ValueId, ElabError>,
-{
+    emit_inner: &mut dyn FnMut(&mut ZirLowerer<'_>) -> Result<ValueId, ElabError>,
+) -> Result<ValueId, ElabError> {
     let Some(policies) = bubbles else {
         return emit_inner(ctx);
     };
@@ -366,12 +380,16 @@ fn emit_prelude_call(
     ctx: &mut ZirLowerer<'_>,
     name: SymId,
     arg_is_str: bool,
-    identity_ok: bool,
+    cast_kind: Option<PreludeCastKind>,
     args: &[ValueId],
     ret_fact: EdgeFact,
     span: Span,
 ) -> Result<ValueId, ElabError> {
     let text = ctx.interner.resolve(name).unwrap_or("");
+    reject_if_ambient_stdio(text, span)?;
+    if let (Some(kind), [x]) = (cast_kind, args) {
+        return Ok(emit_zir_prelude_cast(ctx, kind, *x, ret_fact, span));
+    }
     match (text, args) {
         ("abs", [x]) => Ok(ctx.emit_prim(ctx.cur_region, PrimOp::Abs, &[*x], ret_fact, span)),
         ("from_codepoint" | "str_from_bytes", [x]) => {
@@ -394,13 +412,6 @@ fn emit_prelude_call(
         }
         ("len", [x]) if arg_is_str => {
             Ok(ctx.emit_prim(ctx.cur_region, PrimOp::StrLen, &[*x], ret_fact, span))
-        }
-        ("int" | "f64" | "f32" | "Utf8String", [x]) if identity_ok => Ok(*x),
-        ("print" | "println" | "eprint" | "eprintln", [_])
-            if !ctx.typed.blocks.block_forms.is_empty() =>
-        {
-            let uf = EdgeFact::typed(ZirType::Unit);
-            Ok(ctx.emit_const(ctx.cur_region, ConstVal::Unit, uf, span))
         }
         ("min" | "max", [a, b]) => {
             let op = if text == "min" {
@@ -478,20 +489,4 @@ pub(crate) fn bind_targets(
 
 pub(crate) fn collect_pat_atoms(seen: &mut BTreeSet<SymId>, tags: &[SymId]) -> Vec<SymId> {
     tags.iter().copied().filter(|t| seen.insert(*t)).collect()
-}
-
-fn raw_arg_sources(call_id: ExprId, arg_offset: usize, args: &[CallArg]) -> Vec<ArgSource> {
-    args.iter()
-        .enumerate()
-        .filter_map(|(i, a)| {
-            a.value.map(ArgSource::Expr).or_else(|| {
-                let idx = u32::try_from(i + arg_offset).unwrap_or(u32::MAX);
-                a.label.map(|sym| ArgSource::Pun {
-                    sym,
-                    span: a.span,
-                    site: Some(PunSite::CallArg(call_id, idx)),
-                })
-            })
-        })
-        .collect()
 }
