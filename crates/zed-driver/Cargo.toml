@@ -28,6 +28,8 @@ zed-zir.workspace = true
 
 [dev-dependencies]
 zed-benchkit.workspace = true
+zed-domains.workspace = true
+zed-ds.workspace = true
 
 [lints]
 workspace = true
