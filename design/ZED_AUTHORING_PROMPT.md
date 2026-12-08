@@ -187,7 +187,9 @@ Zed types are mathematical sets with semantic subtyping:
 ```zed
 // Exact bounded domain aliases (zero sentinel values; compile-time range enforcement).
 type Nibble = int[0..=15];
+
 type Byte = int[0..=255];
+
 type Scalar = int[0..=0xD7FF, 0xE000..=0x10FFFF];
 
 // Structural record with one unit-private field (`local`) and two statically bounded fields.

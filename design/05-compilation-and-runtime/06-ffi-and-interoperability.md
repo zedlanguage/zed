@@ -71,8 +71,11 @@ sqliteOpen: (path: Utf8String, out: Ptr(Ptr(Db))) -> i32 | #lost;
 ### 3.1 Example: `io_uring` Pinned-Page Lifecycle
 
 ```zed
-@foreign struct Ring {}
-@foreign struct Page { bytes: [u8] with length(4096) }
+@foreign
+struct Ring {}
+
+@foreign
+struct Page { bytes: [u8] with length(4096) }
 
 @foreign("uringshim", "ring_exit")
 ringExit: (ring: Ptr(Ring) with consumes()) -> #ok | #lost;
@@ -81,24 +84,21 @@ ringExit: (ring: Ptr(Ring) with consumes()) -> #ok | #lost;
 cancelAll: (ring: Ptr(Ring)) -> i32 | #lost;
 
 @foreign("uringshim", "ring_init")
-ringInit: (entries: u32) -> Ptr(Ring) | #none
-  with release(ring -> {
+ringInit: (entries: u32) -> Ptr(Ring) | #none with release(
+  ring -> {
     n = cancelAll(ring) else #lost -> 0;
-    @after(n) _ = ringExit(ring) else #lost -> #ok;
+    @after(n)
+    _ = ringExit(ring) else #lost -> #ok;
     #ok
-  });
+  },
+);
 
 @foreign("uringshim", "submit_read")
-submitRead: (
-  ring: Ptr(Ring),
-  fd: i32,
-  offset: u64,
-  page: Ptr(Page) with held(by: ring, aligned: 4096),
-) -> i32 | #lost;
+submitRead: (ring: Ptr(Ring), fd: i32, offset: u64, page: Ptr(Page) with held(by: ring, aligned: 4096)) -> i32
+  | #lost;
 
 @foreign("uringshim", "wait_read")
-waitRead: (ring: Ptr(Ring))
-  -> (i32, Ptr(Page) | #none with arg(1) with handedBack()) | #lost;
+waitRead: (ring: Ptr(Ring)) -> (i32, Ptr(Page) | #none with arg(1) with handedBack()) | #lost;
 
 @foreign("uringshim", "unregister_pages")
 unregisterPages: (ring: Ptr(Ring) with dropsHeld()) -> i32 | #lost;

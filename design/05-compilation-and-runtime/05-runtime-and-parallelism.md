@@ -185,13 +185,9 @@ Every emitted `ParFork` and `DagSchedule` MUST satisfy five static invariants ve
 
 ```zed
 @memoized
-fib: (n: i64[0..]) -> Int = match n {
-  0 -> 0,
-  1 -> 1,
-  k -> fib(k - 1) + fib(k - 2),
-};
+fib: (n: i64[0..]) -> int = match n { 0 -> 0, 1 -> 1, k -> fib(k - 1) + fib(k - 2) };
 
-table = @memoized [i in 0..N -> expensive(i)];
+table = @memoized for i in 0..<N { expensive(i) };
 ```
 
 1. **Key equality and hashing:**

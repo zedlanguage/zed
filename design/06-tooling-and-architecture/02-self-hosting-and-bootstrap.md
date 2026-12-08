@@ -12,7 +12,7 @@ Zed is designed from the beginning to compile itself. The initial implementation
 
 ### Structure of the Self-Hosted Compiler and `libzed` Standard Library
 
-The self-hosted codebase lives under `zed/compiler/` (mirroring the Rust crate DAG), consuming both the minimal compiled standard prelude (`zed/prelude/core.zed`, `zed/prelude/math.zed`, `zed/prelude/codec*.zed`) and the standalone **`libzed`** standard library repository (which holds the reusable standard library modules and runtime surface).
+The self-hosted codebase lives under `zed/compiler/` (mirroring the Rust crate DAG), consuming both the minimal compiled standard prelude (`zed/prelude/core.zed`, `zed/prelude/math.zed`, `zed/prelude/codec*.zed`) and the standalone sibling **`libzed`** standard library repository (completed in `R9-00`, resolved via `ZED_LIBZED_DIR` / `zed.manifest` using domain-qualified imports `import libzed.<domain>.<mod>` across `core`, `math`, `algo`, `text`, `sys`, `proto`, `codec`, and `vfs`, with flat `libzed.<mod>` imports rejected fail-closed).
 
 **Normative Two-Stage `libzed` Standard-Library Strategy:**
 

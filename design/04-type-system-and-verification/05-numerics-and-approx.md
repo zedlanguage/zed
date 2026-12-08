@@ -159,17 +159,26 @@ type Accum32 = Fixed(intBits: 9, fracBits: 23);  // Q9.23 in i32
 For workloads that store and compute directly on quantized tensors (ML weights, KV caches, vector search, codecs, TinyML), `Quant(elem:, scale:)` defines **exact packed memory layout, block scale format, and dequantization semantics** composable with `[T; d...]` and `layout(...)`:
 
 ```zed
-type WeightInt8   = Quant(elem: #i8,       scale: #perChannel(axis: 0, type: f32));
-type WeightInt4   = Quant(elem: #i4,       scale: #group(size: 128, type: f16, zeroPoint: #symmetric));
-type WeightBitNet = Quant(elem: #t1_58,    scale: #perTensor(type: f32));
-type WeightBinary = Quant(elem: #i1,       scale: #perChannel(axis: 0, type: f16));
-type BlockMxFp4   = Quant(elem: #fp4_e2m1, scale: #mx(block: 32, type: #e8m0));
-type BlockMxFp6   = Quant(elem: #fp6_e2m3, scale: #mx(block: 32, type: #e8m0));
-type BlockMxFp8   = Quant(elem: #fp8_e4m3, scale: #mx(block: 32, type: #e8m0));
-type BlockNvFp4   = Quant(elem: #fp4_e2m1, scale: #nvfp4(block: 16, type: #fp8_e4m3, outer: f32));
+type WeightInt8 = Quant(elem: #i8, scale: #perChannel(axis: 0, scaleType: f32));
 
-quantizeWeights(w: [f32; m, n], seed: u64) -> [BlockNvFp4; m, n] =
-  w.quantize(to: BlockNvFp4, rounding: #stochastic(seed:));
+type WeightInt4 = Quant(elem: #i4, scale: #group(size: 128, scaleType: f16, zeroPoint: #symmetric));
+
+type WeightBitNet = Quant(elem: #t1_58, scale: #perTensor(scaleType: f32));
+
+type WeightBinary = Quant(elem: #i1, scale: #perChannel(axis: 0, scaleType: f16));
+
+type BlockMxFp4 = Quant(elem: #fp4_e2m1, scale: #mx(block: 32, scaleType: #e8m0));
+
+type BlockMxFp6 = Quant(elem: #fp6_e2m3, scale: #mx(block: 32, scaleType: #e8m0));
+
+type BlockMxFp8 = Quant(elem: #fp8_e4m3, scale: #mx(block: 32, scaleType: #e8m0));
+
+type BlockNvFp4 = Quant(elem: #fp4_e2m1, scale: #nvfp4(block: 16, scaleType: #fp8_e4m3, outer: f32));
+
+quantizeWeights(w: [f32; m, n], seed: u64) -> [BlockNvFp4; m, n] = w.quantize(
+  to: BlockNvFp4,
+  rounding: #stochastic(seed:),
+);
 ```
 
 ### 6.1 Sub-Byte and Integer Quantization Formats
