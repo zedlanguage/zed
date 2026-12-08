@@ -1,0 +1,459 @@
+//! Value, type, unit-member, pattern-binder, parameter, annotation, and interpolated-string resolution
+//! helpers for `WalkCtx` (`zed/selfhost/resolve/`).
+//!
+//! Mirrors the name/type/unit lookup and binder step methods of `crates/zed-resolve/src/walk_aux.rs` 1-to-1,
+//! forming an acyclic foundation below `walk_gen.zed`, `walk_dot.zed`, `walk_aux.zed`, `walk_spec.zed`, and
+//! `walk_expr.zed`.
+
+import resolve.deps.ast.{AstArena, ast_decl};
+
+import resolve.deps.ast_expr.{AstStringPart};
+
+import resolve.deps.ast_ops.{AstAnnot, AstParam, AstTypeParamDecl, BindTarget};
+
+import resolve.deps.intern.{SymId, interner_get, interner_resolve_or_empty};
+
+import resolve.model.{DefId, DefKind, Resolution, UnitId};
+
+import resolve.model_err.{
+  ErrAmbiguousName,
+  ErrPrivateItem,
+  ErrUnknownImportItem,
+  ErrUnknownUnit,
+  ErrUnresolvedName,
+};
+
+import resolve.overload.{overload_intern_raws};
+
+import resolve.scopes.{env_define_type, env_define_value};
+
+import resolve.scopes_core.{env_get_def, env_lookup_value};
+
+import resolve.suggest.{env_suggest_type_typos, env_suggest_value_typos};
+
+import resolve.suggest_tier.{
+  env_has_non_prelude_value,
+  env_lookup_type_checked,
+  env_lookup_unit_alias,
+  env_lookup_value_checked,
+};
+
+import resolve.unit_exports.{exports_lookup_public_type, exports_lookup_public_value, exports_suggest_public};
+
+import resolve.units.{unit_graph_get};
+
+import resolve.walk_ctx.{WalkCtx, Work, ctx_push_error, max_typo_suggestions};
+
+import resolve.walk_push.{push_annot_args, wpush};
+
+import resolve.walk_unused.{
+  ctx_mark_def_read,
+  ctx_mark_overload_set_read,
+  ctx_mark_resolution_read,
+  ctx_record_must_read,
+};
+
+import span.types.{Span, span_synthetic};
+
+/// Binds a pattern variable [name] in the active scope, allowing rebinds in `Or` arms.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [pat_id]: Owning raw `PatId`, or `-1` for shorthand field / list-rest binders.
+/// - [name]: Bound variable symbol.
+/// - [span]: Pattern source span.
+/// - [allow_or_rebind]: `true` for non-first alternatives of an `Or` pattern.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+ctx_bind_pat_var(
+  ctx: WalkCtx,
+  pat_id: int,
+  name: SymId,
+  span: Span,
+  allow_or_rebind: bool,
+) -> WalkCtx = match env_define_value(ctx.env, name, #dkLocal, #visLocal, span, false, false) {
+  #defOk(env2, def_id) -> {
+    c1 = ctx with { env = env2 };
+    if pat_id >= 0 { c1 with { pat_res = c1.pat_res.set(pat_id, #resSingle(def_id)) } } else { c1 }
+  },
+  #defErr(env2, err) -> {
+    is_dup = match err { #errDuplicateDef(_) -> true, _ -> false };
+    if is_dup && allow_or_rebind {
+      // Reuse existing binding from earlier `Or` alternative without error.
+      if pat_id >= 0 {
+        lk = env_lookup_value(env2, name);
+        c1 = ctx with { env = lk[0] };
+        match lk[1] { #none -> c1, existing -> c1 with { pat_res = c1.pat_res.set(pat_id, existing) } }
+      } else { ctx with { env = env2 } }
+    } else { ctx_push_error(ctx with { env = env2 }, err) }
+  },
+};
+
+/// Binds a local variable target (`#bindName` or `#bindWild`), enforcing `MustRead`.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [target]: Binding target.
+/// - [span]: Binding site span.
+/// - [must_read]: `true` to register in Invariant 18 unused tracking.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+ctx_step_bind_local(ctx: WalkCtx, target: BindTarget, span: Span, must_read: bool) -> WalkCtx = match target {
+  #bindWild -> ctx,
+  #bindName(sym) -> match env_define_value(ctx.env, sym, #dkLocal, #visLocal, span, false, false) {
+    #defOk(env2, def_id) -> {
+      c1 = ctx with { env = env2 };
+      if must_read then ctx_record_must_read(c1, def_id, sym) else c1
+    },
+    #defErr(env2, err) -> ctx_push_error(ctx with { env = env2 }, err),
+  },
+};
+
+/// Schedules a callable/lambda parameter's type, optional default, and `#workDefineParam`.
+///
+/// ## Params
+/// - [param]: Parameter AST node.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated `[Work]` stack.
+step_bind_param(param: AstParam, work: [Work]) -> [Work] {
+  w1 = wpush(work, #workDefineParam(param.name, param.span));
+  w2: [Work] = if param.default_expr >= 0 then wpush(w1, #workExpr(param.default_expr)) else w1;
+  if param.ty >= 0 then wpush(w2, #workType(param.ty)) else w2
+}
+
+/// Defines a parameter [name] in the innermost callable scope (`DefKind::Param`).
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [name]: Parameter name symbol.
+/// - [span]: Parameter source span.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+ctx_step_define_param(ctx: WalkCtx, name: SymId, span: Span) -> WalkCtx = match env_define_value(
+  ctx.env,
+  name,
+  #dkParam,
+  #visLocal,
+  span,
+  false,
+  false,
+) {
+  #defOk(env2, _) -> ctx with { env = env2 },
+  #defErr(env2, err) -> ctx_push_error(ctx with { env = env2 }, err),
+};
+
+/// Defines a generic type parameter [tp] in the innermost type-parameter scope.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [tp]: Type parameter declaration node.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+ctx_step_bind_type_param(ctx: WalkCtx, tp: AstTypeParamDecl) -> WalkCtx = match env_define_type(
+  ctx.env,
+  tp.name,
+  #dkTypeParam,
+  #visLocal,
+  tp.span,
+  false,
+) {
+  #defOk(env2, _) -> ctx with { env = env2 },
+  #defErr(env2, err) -> ctx_push_error(ctx with { env = env2 }, err),
+};
+
+/// Returns a synthetic `AstAnnot` fallback for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `AstAnnot`.
+local dummy_annot() -> AstAnnot = AstAnnot(
+  name: SymId(raw: 0),
+  has_parens: false,
+  args: [],
+  span: span_synthetic(),
+);
+
+/// Schedules arguments of all `@annot` items on annotated declaration [decl_id].
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [decl_id]: Raw `DeclId` of the `#declAnnotated` wrapper.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated `[Work]` stack.
+step_resolve_annots(arena: AstArena, decl_id: int, work: [Work]) -> [Work] = match ast_decl(arena, decl_id) {
+  #declAnnotated(ann) -> {
+    annots: [AstAnnot] = ann.annots;
+    loop {
+      initial idx = annots.len;
+      initial .w: [Work] = work;
+      while idx > 0;
+      ni = idx - 1;
+      a: AstAnnot = annots[ni] else #outOfBounds -> dummy_annot();
+      w' = push_annot_args(a, w);
+      idx' = ni;
+    }.w
+  },
+  _ -> work,
+};
+
+/// Converts a `[DefId]` array into its parallel raw integer array.
+///
+/// ## Params
+/// - [defs]: Definition handle array.
+///
+/// ## Returns
+/// Raw `DefId` integers.
+local def_ids_to_raws(defs: [DefId]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < defs.len;
+  d = defs[i] else #outOfBounds -> DefId(raw: 0);
+  out' = out.push(d.raw);
+}.out;
+
+/// Resolves a qualified member `target_unit.member` in value position (falling back to type).
+///
+/// Checks public value exports first, then public type exports (e.g., struct constructors), emitting
+/// `#errPrivateItem` for `local` items or `#errUnknownImportItem` with suggestions.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [target_unit]: Imported unit handle.
+/// - [member]: Accessed member symbol.
+/// - [span]: Access site source span.
+///
+/// ## Returns
+/// Pair `(updated_ctx, Resolution)`.
+ctx_resolve_unit_value_member(ctx: WalkCtx, target_unit: UnitId, member: SymId, span: Span) -> (
+  WalkCtx,
+  Resolution,
+) = match unit_graph_get(ctx.units, target_unit) {
+  #none -> (ctx, #resError),
+  info -> match exports_lookup_public_value(info.exports, member) {
+    #pubValFound(defs) -> if defs.len == 1 {
+      d0 = defs[0] else #outOfBounds -> DefId(raw: 0);
+      (ctx, #resSingle(d0))
+    } else {
+      interned = overload_intern_raws(ctx.env.overloads, member, def_ids_to_raws(defs));
+      c1 = ctx with { env = ctx.env with { overloads = interned[0] } };
+      (c1, #resOverload(interned[1]))
+    },
+    #pubValPrivate -> (
+      ctx_push_error(ctx, #errPrivateItem(ErrPrivateItem(name: member, unit: info.name, span:))),
+      #resError,
+    ),
+    #pubValMissing -> match exports_lookup_public_type(info.exports, member) {
+      #pubTyFound(ty_def) -> (ctx, #resSingle(ty_def)),
+      #pubTyPrivate -> (
+        ctx_push_error(ctx, #errPrivateItem(ErrPrivateItem(name: member, unit: info.name, span:))),
+        #resError,
+      ),
+      #pubTyMissing -> {
+        query = interner_resolve_or_empty(ctx.interner, member);
+        suggs = exports_suggest_public(info.exports, ctx.interner, query, max_typo_suggestions());
+        c1 = ctx_push_error(
+          ctx,
+          #errUnknownImportItem(
+            ErrUnknownImportItem(unit: info.name, item: member, span:, suggestions: suggs),
+          ),
+        );
+        (c1, #resError)
+      },
+    },
+  },
+};
+
+/// Marks the root identifier of a `push` or `emit` target path as read or unit-qualified.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [path]: Dotted target path segments.
+/// - [span]: Statement or declaration span.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+ctx_check_push_target_root(ctx: WalkCtx, path: [SymId], span: Span) -> WalkCtx {
+  // Two-segment `unit_alias.port` resolves against target unit exports unless shadowed.
+  handled_qual = if path.len == 2 {
+    p0 = path[0] else #outOfBounds -> SymId(raw: 0);
+    if !env_has_non_prelude_value(ctx.env, p0) {
+      match env_lookup_unit_alias(ctx.env, p0) {
+        #none -> (ctx, false),
+        target_unit -> {
+          p1 = path[1] else #outOfBounds -> SymId(raw: 0);
+          (ctx_resolve_unit_value_member(ctx, target_unit, p1, span)[0], true)
+        },
+      }
+    } else { (ctx, false) }
+  } else { (ctx, false) };
+  if handled_qual[1] { handled_qual[0] } else if path.len > 0 {
+    first = path[0] else #outOfBounds -> SymId(raw: 0);
+    match env_lookup_value_checked(ctx.env, first) {
+      #checkedValFound(env2, res) -> ctx_mark_resolution_read(ctx with { env = env2 }, res),
+      #checkedValNone(env2) -> ctx with { env = env2 },
+      #checkedValAmbig(env2, _) -> ctx with { env = env2 },
+    }
+  } else { ctx }
+}
+
+/// Resolves an unqualified value-position reference [name] across values, unit aliases, and struct
+/// constructors (emitting ambiguity or typo-suggested unresolved diagnostics).
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [name]: Referenced symbol.
+/// - [span]: Reference source span.
+///
+/// ## Returns
+/// Pair `(updated_ctx, Resolution)`.
+ctx_resolve_value_ref(ctx: WalkCtx, name: SymId, span: Span) -> (
+  WalkCtx,
+  Resolution,
+) = match env_lookup_value_checked(ctx.env, name) {
+  #checkedValFound(env2, res) -> {
+    c1 = ctx_mark_resolution_read(ctx with { env = env2 }, res);
+    (c1, res)
+  },
+  #checkedValAmbig(env2, cands) -> (
+    ctx_push_error(
+      ctx with { env = env2 },
+      #errAmbiguousName(ErrAmbiguousName(name:, span:, candidates: cands)),
+    ),
+    #resError,
+  ),
+  #checkedValNone(env2) -> {
+    c1 = ctx with { env = env2 };
+    match env_lookup_unit_alias(c1.env, name) {
+      #none -> match env_lookup_type_checked(c1.env, name) {
+        #checkedTyFound(ty_def) -> {
+          is_struct = match env_get_def(c1.env, ty_def) {
+            #none -> false,
+            info -> match info.kind { #dkStruct -> true, _ -> c1.prelude_struct_defs.contains(ty_def.raw) },
+          };
+          if is_struct { (ctx_mark_def_read(c1, ty_def), #resSingle(ty_def)) } else {
+            sug = env_suggest_value_typos(c1.env, c1.interner, name, max_typo_suggestions());
+            c2 = ctx_push_error(
+              c1 with { env = sug[0] },
+              #errUnresolvedName(ErrUnresolvedName(name:, namespace: #nsValue, span:, suggestions: sug[1])),
+            );
+            (c2, #resError)
+          }
+        },
+        #checkedTyAmbig(cands) -> (
+          ctx_push_error(c1, #errAmbiguousName(ErrAmbiguousName(name:, span:, candidates: cands))),
+          #resError,
+        ),
+        #checkedTyNone -> {
+          sug = env_suggest_value_typos(c1.env, c1.interner, name, max_typo_suggestions());
+          c2 = ctx_push_error(
+            c1 with { env = sug[0] },
+            #errUnresolvedName(ErrUnresolvedName(name:, namespace: #nsValue, span:, suggestions: sug[1])),
+          );
+          (c2, #resError)
+        },
+      },
+      uid -> (c1, #resUnitQual(uid)),
+    }
+  },
+};
+
+/// Resolves a single-segment or `unit_alias.Type` type path in type/pattern position.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [path]: Dotted type path segments.
+/// - [span]: Reference source span.
+///
+/// ## Returns
+/// Pair `(updated_ctx, Resolution)`.
+ctx_resolve_type_path(ctx: WalkCtx, path: [SymId], span: Span) -> (WalkCtx, Resolution) = if path.len == 1 {
+  single = path[0] else #outOfBounds -> SymId(raw: 0);
+  match env_lookup_type_checked(ctx.env, single) {
+    #checkedTyFound(def_id) -> (ctx_mark_def_read(ctx, def_id), #resSingle(def_id)),
+    #checkedTyAmbig(cands) -> (
+      ctx_push_error(ctx, #errAmbiguousName(ErrAmbiguousName(name: single, span:, candidates: cands))),
+      #resError,
+    ),
+    #checkedTyNone -> {
+      sug = env_suggest_type_typos(ctx.env, ctx.interner, single, max_typo_suggestions());
+      c1 = ctx_push_error(
+        ctx with { env = sug[0] },
+        #errUnresolvedName(ErrUnresolvedName(name: single, namespace: #nsType, span:, suggestions: sug[1])),
+      );
+      (c1, #resError)
+    },
+  }
+} else if path.len == 2 {
+  unit_alias = path[0] else #outOfBounds -> SymId(raw: 0);
+  item = path[1] else #outOfBounds -> SymId(raw: 0);
+  match env_lookup_unit_alias(ctx.env, unit_alias) {
+    #none -> (ctx_push_error(ctx, #errUnknownUnit(ErrUnknownUnit(path:, span:))), #resError),
+    target_unit -> match unit_graph_get(ctx.units, target_unit) {
+      #none -> (ctx, #resError),
+      info -> match exports_lookup_public_type(info.exports, item) {
+        #pubTyFound(def_id) -> (ctx, #resSingle(def_id)),
+        #pubTyPrivate -> (
+          ctx_push_error(ctx, #errPrivateItem(ErrPrivateItem(name: item, unit: info.name, span:))),
+          #resError,
+        ),
+        #pubTyMissing -> {
+          query = interner_resolve_or_empty(ctx.interner, item);
+          suggs = exports_suggest_public(info.exports, ctx.interner, query, max_typo_suggestions());
+          c1 = ctx_push_error(
+            ctx,
+            #errUnknownImportItem(ErrUnknownImportItem(unit: info.name, item:, span:, suggestions: suggs)),
+          );
+          (c1, #resError)
+        },
+      },
+    },
+  }
+} else { (ctx_push_error(ctx, #errUnknownUnit(ErrUnknownUnit(path:, span:))), #resError) };
+
+/// Resolves an interpolated string expression (`"a=${x}"`), marking `Utf8String` read and scheduling all
+/// embedded hole expressions.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [id]: Interpolated string `ExprId`.
+/// - [parts]: Literal and hole segments.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_step_string_interp(ctx: WalkCtx, id: int, parts: [AstStringPart], work: [Work]) -> (WalkCtx, [Work]) {
+  c1 = match interner_get(ctx.interner, "Utf8String") {
+    #none -> ctx,
+    sym -> {
+      lk = env_lookup_value(ctx.env, sym);
+      base = ctx with { env = lk[0] };
+      match lk[1] {
+        #none -> base,
+        res -> {
+          marked = match res {
+            #resSingle(d) -> ctx_mark_def_read(base, d),
+            #resOverload(s) -> ctx_mark_overload_set_read(base, s),
+            _ -> base,
+          };
+          marked with { expr_res = marked.expr_res.set(id, res) }
+        },
+      }
+    },
+  };
+  w1 = loop {
+    initial idx = parts.len;
+    initial .w: [Work] = work;
+    while idx > 0;
+    ni = idx - 1;
+    pt: AstStringPart = parts[ni] else #outOfBounds -> #strLit(SymId(raw: 0));
+    w' = match pt { #strHole(hole) -> wpush(w, #workExpr(hole)), #strLit(_) -> w };
+    idx' = ni;
+  }.w;
+  (c1, w1)
+}

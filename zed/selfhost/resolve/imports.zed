@@ -1,0 +1,335 @@
+//! Pass-1b Tier-3 unit/selective import binding, top-level AST import extraction, and legacy acyclic-import
+//! graph verification (`zed/selfhost/resolve/`).
+//!
+//! Mirrors the import-binding, AST extraction, and `verify_acyclic_imports` portions of
+//! `crates/zed-resolve/src/imports.rs` 1-to-1. Top-level declaration pre-collection lives in
+//! `imports_top.zed`.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_decl, ast_decl_span};
+
+import resolve.deps.ast_ops.{ImportKind};
+
+import resolve.deps.ds.{digraph_add_edge, digraph_build, digraph_builder_new, topo_sort};
+
+import resolve.deps.intern.{SymId, interner_resolve_or_empty};
+
+import resolve.deps.sort.{sort_ints};
+
+import resolve.model.{DefId, UnitId};
+
+import resolve.model_err.{ErrPrivateItem, ErrUnknownImportItem, ErrUnknownUnit, ResolveError};
+
+import resolve.scopes.{env_register_method};
+
+import resolve.suggest_tier.{env_bind_selective_type, env_bind_selective_value, env_define_unit_alias};
+
+import resolve.unit_exports.{
+  ImportItem,
+  ImportSpec,
+  ImportTarget,
+  exports_all_public_methods,
+  exports_is_method,
+  exports_is_overloadable,
+  exports_lookup_public_type,
+  exports_lookup_public_value,
+  exports_suggest_public,
+  import_spec_qualifier,
+};
+
+import resolve.units.{unit_graph_get, unit_graph_lookup_path};
+
+import resolve.walk_bind.{unwrap_annotated_decl};
+
+import resolve.walk_ctx.{WalkCtx, ctx_push_error, max_typo_suggestions};
+
+import span.types.{Span, span_synthetic};
+
+/// Result of [verify_acyclic_imports] checking a legacy `SymId` import graph.
+///
+/// ## Variants
+/// - [#acyclicOk]: Graph is strictly acyclic.
+/// - [#acyclicErr]: Graph contains a directed cycle (`#errImportCycle`).
+type AcyclicResult = #acyclicOk | #acyclicErr(ResolveError);
+
+/// Binds one selectively imported item (`original [as local_name]`) from [target_id].
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [target_id]: Source compilation `UnitId`.
+/// - [item]: Selective `ImportItem`.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+local bind_selective_item(
+  ctx: WalkCtx,
+  target_id: UnitId,
+  item: ImportItem,
+) -> WalkCtx = match unit_graph_get(ctx.units, target_id) {
+  #none -> ctx,
+  target -> {
+    val_lk = exports_lookup_public_value(target.exports, item.original);
+    ty_lk = exports_lookup_public_type(target.exports, item.original);
+    // Bind matching public values (and register exported methods for UFCS).
+    after_val = match val_lk {
+      #pubValFound(defs) -> {
+        c1 = loop i {
+          initial .c = ctx;
+          while i < defs.len;
+          orig_def = defs[i] else #outOfBounds -> DefId(raw: 0);
+          ov = exports_is_overloadable(target.exports, orig_def);
+          is_m = exports_is_method(target.exports, orig_def);
+          c' = match env_bind_selective_value(c.env, item.local_name, orig_def, item.span, ov) {
+            #bindErr(env2, err) -> ctx_push_error(c with { env = env2 }, err),
+            #bindOk(env2) -> if is_m {
+              c with { env = env_register_method(env2, item.local_name, orig_def) }
+            } else { c with { env = env2 } },
+          };
+        }.c;
+        (c1, true)
+      },
+      _ -> (ctx, false),
+    };
+    // Bind matching public type/struct if exported under the same name.
+    after_ty = match ty_lk {
+      #pubTyFound(ty_def) -> (
+        after_val[0] with { env = env_bind_selective_type(after_val[0].env, item.local_name, ty_def) },
+        true,
+      ),
+      _ -> after_val,
+    };
+    if after_ty[1] { after_ty[0] } else {
+      val_priv = match val_lk { #pubValPrivate -> true, _ -> false };
+      ty_priv = match ty_lk { #pubTyPrivate -> true, _ -> false };
+      if val_priv || ty_priv {
+        ctx_push_error(
+          after_ty[0],
+          #errPrivateItem(ErrPrivateItem(name: item.original, unit: target.name, span: item.span)),
+        )
+      } else {
+        query = interner_resolve_or_empty(after_ty[0].interner, item.original);
+        suggs = exports_suggest_public(target.exports, after_ty[0].interner, query, max_typo_suggestions());
+        ctx_push_error(
+          after_ty[0],
+          #errUnknownImportItem(
+            ErrUnknownImportItem(unit: target.name, item: item.original, span: item.span, suggestions: suggs),
+          ),
+        )
+      }
+    }
+  },
+};
+
+/// Registers all publicly exported methods from [target_id] into [ctx] for cross-unit UFCS.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [target_id]: Imported unit handle.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+local register_unit_public_methods(ctx: WalkCtx, target_id: UnitId) -> WalkCtx = match unit_graph_get(
+  ctx.units,
+  target_id,
+) {
+  #none -> ctx,
+  info -> {
+    all_m = exports_all_public_methods(info.exports);
+    empty_ms: [DefId] = [];
+    loop i {
+      initial .c = ctx;
+      while i < all_m.len;
+      pair = all_m[i] else #outOfBounds -> (SymId(raw: 0), empty_ms);
+      m_name = pair[0];
+      m_defs: [DefId] = pair[1];
+      c' = loop j {
+        initial .c_in = c;
+        while j < m_defs.len;
+        def_id = m_defs[j] else #outOfBounds -> DefId(raw: 0);
+        c_in' = c_in with { env = env_register_method(c_in.env, m_name, def_id) };
+      }.c_in;
+    }.c
+  },
+};
+
+/// Binds a single `ImportSpec` into the currently active lexical scope.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [spec]: Import specification to bind.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+bind_single_import(ctx: WalkCtx, spec: ImportSpec) -> WalkCtx = match unit_graph_lookup_path(
+  ctx.units,
+  spec.path,
+) {
+  #none -> ctx_push_error(ctx, #errUnknownUnit(ErrUnknownUnit(path: spec.path, span: spec.span))),
+  target_id -> match spec.target {
+    #impUnit(_) -> {
+      c1 = match import_spec_qualifier(spec) {
+        #none -> ctx,
+        alias -> match env_define_unit_alias(ctx.env, alias, target_id, spec.span) {
+          #bindOk(env2) -> ctx with { env = env2 },
+          #bindErr(env2, err) -> ctx_push_error(ctx with { env = env2 }, err),
+        },
+      };
+      register_unit_public_methods(c1, target_id)
+    },
+    #impSelective(items) -> {
+      dummy_item = ImportItem(original: SymId(raw: 0), local_name: SymId(raw: 0), span: span_synthetic());
+      loop i {
+        initial .c = ctx;
+        while i < items.len;
+        item: ImportItem = items[i] else #outOfBounds -> dummy_item;
+        c' = bind_selective_item(c, target_id, item);
+      }.c
+    },
+  },
+};
+
+/// Pass 1b (Tier 3): binds top-level unit qualifiers and selective imports into [ctx].
+///
+/// ## Params
+/// - [ctx]: Active resolver context (positioned inside the unit's import tier scope).
+/// - [imports]: Top-level `ImportSpec` list in source order.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+bind_unit_imports(ctx: WalkCtx, imports: [ImportSpec]) -> WalkCtx {
+  dummy_spec = ImportSpec(path: [], target: #impUnit(-1), pin: -1, span: span_synthetic());
+  loop i {
+    initial .c = ctx;
+    while i < imports.len;
+    spec: ImportSpec = imports[i] else #outOfBounds -> dummy_spec;
+    c' = bind_single_import(c, spec);
+  }.c
+}
+
+/// Converts a parsed `Decl::Import` payload into an `ImportSpec`.
+///
+/// ## Params
+/// - [path]: Dotted unit path segments.
+/// - [kind]: Whole-unit or selective `ImportKind`.
+/// - [pin]: Optional `@hash("...")` pin symbol.
+/// - [span]: Import declaration span.
+///
+/// ## Returns
+/// Normalized `ImportSpec`.
+import_decl_to_spec(path: [SymId], kind: ImportKind, pin: SymId | #none, span: Span) -> ImportSpec {
+  target: ImportTarget = match kind {
+    #importUnit(alias_opt) -> match alias_opt { #none -> #impUnit(-1), al -> #impUnit(al.raw) },
+    #importSelective(names) -> {
+      items = loop i {
+        initial .out: [ImportItem] = [];
+        while i < names.len;
+        sym = names[i] else #outOfBounds -> SymId(raw: 0);
+        out' = out.push(ImportItem(original: sym, local_name: sym, span:));
+      }.out;
+      #impSelective(items)
+    },
+  };
+  pin_raw = match pin { #none -> -1, s -> s.raw };
+  ImportSpec(path:, target:, pin: pin_raw, span:)
+}
+
+/// Extracts all top-level `ImportSpec` declarations from [arena], unwrapping `@annot`.
+///
+/// ## Params
+/// - [arena]: Parsed unit `AstArena`.
+/// - [top_decls]: Top-level raw `DeclId`s in source order.
+///
+/// ## Returns
+/// Ordered top-level `[ImportSpec]` list.
+extract_imports_from_ast(arena: AstArena, top_decls: [int]) -> [ImportSpec] = loop i {
+  initial .specs: [ImportSpec] = [];
+  while i < top_decls.len;
+  cur = unwrap_annotated_decl(arena, get_int(top_decls, i, -1));
+  specs' = match ast_decl(arena, cur) {
+    #declImport(imp) -> {
+      span = ast_decl_span(arena, cur);
+      specs.push(import_decl_to_spec(imp.path, imp.kind, imp.pin, span))
+    },
+    _ -> specs,
+  };
+}.specs;
+
+/// Interns one symbol [sym] into `(sym_to_node, node_to_sym)` if not already present.
+///
+/// ## Params
+/// - [sym_to_node]: Map from raw `SymId` to dense node index.
+/// - [node_to_sym]: Dense array mapping node index to `SymId`.
+/// - [sym]: Symbol to intern.
+///
+/// ## Returns
+/// Updated `(sym_to_node, node_to_sym)` pair.
+local intern_sym_node(sym_to_node: Map(int, int), node_to_sym: [SymId], sym: SymId) -> (
+  Map(int, int),
+  [SymId],
+) = if sym_to_node.contains(sym.raw) { (sym_to_node, node_to_sym) } else {
+  (sym_to_node.set(sym.raw, node_to_sym.len), node_to_sym.push(sym))
+};
+
+/// Verifies that a legacy `SymId` module import graph [edges] is strictly acyclic.
+///
+/// Interns nodes deterministically in ascending key order matching Rust `BTreeMap` and runs `topo_sort` in
+/// `O((V + E) log V)`.
+///
+/// ## Params
+/// - [edges]: Map from raw `SymId` source to target `[SymId]` adjacency list.
+///
+/// ## Returns
+/// [AcyclicResult] (`#acyclicOk` or `#acyclicErr(#errImportCycle(sym))`).
+verify_acyclic_imports(edges: Map(int, [SymId])) -> AcyclicResult {
+  ks = sort_ints(edges.keys());
+  empty_s: [SymId] = [];
+  // Intern all source and destination symbols deterministically in ascending source order.
+  interned = loop i {
+    initial .sym_to_node: Map(int, int) = Map();
+    initial .node_to_sym: [SymId] = [];
+    while i < ks.len;
+    src = get_int(ks, i, 0);
+    s1 = intern_sym_node(sym_to_node, node_to_sym, SymId(raw: src));
+    targets: [SymId] = edges.get(src) else #notFound -> empty_s;
+    step = loop j {
+      initial .m: Map(int, int) = s1[0];
+      initial .ns: [SymId] = s1[1];
+      while j < targets.len;
+      dst = targets[j] else #outOfBounds -> SymId(raw: 0);
+      nxt = intern_sym_node(m, ns, dst);
+      m' = nxt[0];
+      ns' = nxt[1];
+    };
+    sym_to_node' = step.m;
+    node_to_sym' = step.ns;
+  };
+  built = loop i {
+    initial .b = digraph_builder_new(interned.node_to_sym.len);
+    while i < ks.len;
+    src = get_int(ks, i, 0);
+    u = interned.sym_to_node.get(src) else #notFound -> -1;
+    if u >= 0 {
+      targets: [SymId] = edges.get(src) else #notFound -> empty_s;
+      b' = loop j {
+        initial .cb = b;
+        while j < targets.len;
+        dst = targets[j] else #outOfBounds -> SymId(raw: 0);
+        v = interned.sym_to_node.get(dst.raw) else #notFound -> -1;
+        if v >= 0 {
+          cb' = digraph_add_edge(cb, u, v);
+        };
+      }.cb;
+    };
+  }.b;
+  match topo_sort(digraph_build(built)) {
+    #topoOk(_) -> #acyclicOk,
+    #topoCycle(cyc) -> {
+      n0 = get_int(cyc, 0, -1);
+      sym = if n0 >= 0 && n0 < interned.node_to_sym.len {
+        interned.node_to_sym[n0] else #outOfBounds -> SymId(raw: 0)
+      } else { SymId(raw: 0) };
+      #acyclicErr(#errImportCycle(sym))
+    },
+  }
+}

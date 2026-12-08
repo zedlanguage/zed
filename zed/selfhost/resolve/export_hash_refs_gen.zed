@@ -1,0 +1,428 @@
+//! Reference-collection helpers for generation `loop`, `initial`, `push`, `emit`, `without`, `IndexedDef`,
+//! type side tables/refinements, and `interface`/`law`/`proof` declarations.
+//!
+//! Mirrors `push_ref_*` helpers from
+//! `crates/zed-resolve/src/{export_hash_gen, export_hash_expr/data,walk_spec}.rs` 1-to-1.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena};
+
+import resolve.deps.ast_decl.{
+  AstArrayDim,
+  AstDecl,
+  AstIfaceField,
+  AstInterfaceMember,
+  AstTypeBound,
+  AstTypeFacet,
+};
+
+import resolve.deps.ast_expr.{AstForGen};
+
+import resolve.deps.ast_ops.{AstCallArg, AstTypeArg, BindTarget};
+
+import resolve.deps.ast_stmt.{
+  AstBoundaryItem,
+  AstBracketRefineItem,
+  AstIndexKey,
+  AstInitTarget,
+  AstPushTarget,
+  AstTypeWhereRefine,
+};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.export_hash_core.{
+  AlphaScope,
+  RefWork,
+  dummy_boundary_item,
+  dummy_call_arg,
+  dummy_index_key,
+  dummy_type_arg,
+  push_rw,
+};
+
+import resolve.export_hash_refs_util.{
+  push_call_arg_refs,
+  push_ref_law_scope,
+  push_single_path,
+  push_unshadowed,
+};
+
+import span.types.{span_synthetic};
+
+/// Schedules scoped reference collection for index [keys] and element [value].
+///
+/// ## Params
+/// - [keys]: Definition or boundary index keys.
+/// - [value]: Associated expression ID.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Updated `RefWork` stack.
+push_ref_scoped_index(keys: [AstIndexKey], value: int, work: [RefWork]) -> [RefWork] {
+  w0 = work.push(#rwPopScope).push(#rwExpr(value));
+  w1 = loop i {
+    initial .cw = w0;
+    while i < keys.len;
+    k: AstIndexKey = keys[keys.len - 1 - i] else #outOfBounds -> dummy_index_key();
+    cw' = match k {
+      #idxBound(b) -> cw.push(#rwBind(b.name)).push(#rwExpr(b.iter)),
+      #idxExpr(e) -> cw.push(#rwExpr(e)),
+    };
+  }.cw;
+  w1.push(#rwPushScope)
+}
+
+/// Schedules reference collection for an `IndexedDef` declaration or statement.
+///
+/// ## Params
+/// - [name]: Collection binder symbol.
+/// - [keys]: Definition index keys.
+/// - [value]: Recurrence expression ID.
+/// - [boundaries]: Boundary clauses.
+/// - [bind_nested]: `true` when nested (binds [name] in scope for self-reference).
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Updated `RefWork` stack.
+push_ref_indexed_def(
+  name: SymId,
+  keys: [AstIndexKey],
+  value: int,
+  boundaries: [AstBoundaryItem],
+  bind_nested: bool,
+  work: [RefWork],
+) -> [RefWork] {
+  // Push boundary clauses in reverse so LIFO walks primary definition before boundaries.
+  w0 = loop i {
+    initial .cw = work;
+    while i < boundaries.len;
+    b: AstBoundaryItem = boundaries[boundaries.len - 1 - i] else #outOfBounds -> dummy_boundary_item();
+    cw' = push_ref_scoped_index(b.keys, b.value, cw);
+  }.cw;
+  w1 = push_ref_scoped_index(keys, value, w0);
+  if bind_nested then w1.push(#rwBind(name)) else w1
+}
+
+/// Schedules reference collection for `Stmt::Initial` across all four `AstInitTarget` forms.
+///
+/// ## Params
+/// - [target]: Initializer target form.
+/// - [value]: Initializer expression ID.
+/// - [alpha]: Active `AlphaScope`.
+/// - [out]: Collected symbol buffer.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_out, updated_work)`.
+push_ref_initial(target: AstInitTarget, value: int, alpha: AlphaScope, out: [SymId], work: [RefWork]) -> (
+  [SymId],
+  [RefWork],
+) = match target {
+  #initTyped(it) -> (out, work.push(#rwBind(it.name)).push(#rwExpr(value)).push(#rwType(it.ty))),
+  #initNames(names) -> {
+    w0 = loop i {
+      initial .cw = work;
+      while i < names.len;
+      nm = names[names.len - 1 - i] else #outOfBounds -> SymId(raw: 0);
+      cw' = cw.push(#rwBind(nm));
+    }.cw;
+    (out, w0.push(#rwExpr(value)))
+  },
+  #initFrameBoundary(fb) -> {
+    out1 = push_unshadowed(fb.loop_name, alpha, out);
+    (out1, push_ref_scoped_index(fb.keys, value, work))
+  },
+  #initIndexed(ix) -> {
+    out1 = push_unshadowed(ix.name, alpha, out);
+    (out1, push_ref_scoped_index(ix.keys, value, work))
+  },
+};
+
+/// Schedules reference collection for `Stmt::Push` or `Decl::Push`.
+///
+/// ## Params
+/// - [target]: Destination push target.
+/// - [value]: Pushed expression ID.
+/// - [alpha]: Active `AlphaScope`.
+/// - [out]: Collected symbol buffer.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_out, updated_work)`.
+push_ref_push(target: AstPushTarget, value: int, alpha: AlphaScope, out: [SymId], work: [RefWork]) -> (
+  [SymId],
+  [RefWork],
+) {
+  out1 = if target.path.len > 0 {
+    first = target.path[0] else #outOfBounds -> SymId(raw: 0);
+    push_unshadowed(first, alpha, out)
+  } else { out };
+  w0 = work.push(#rwExpr(value));
+  w1 = loop i {
+    initial .cw = w0;
+    while i < target.keys.len;
+    cw' = cw.push(#rwExpr(get_int(target.keys, target.keys.len - 1 - i, -1)));
+  }.cw;
+  (out1, w1)
+}
+
+/// Schedules reference collection for `Expr::For` generators, optional guard, and body.
+///
+/// ## Params
+/// - [gens]: Generator clauses.
+/// - [guard]: Optional filter expression ID (`-1` when absent).
+/// - [body]: Comprehension body expression ID.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Updated `RefWork` stack.
+push_ref_for(gens: [AstForGen], guard: int, body: int, work: [RefWork]) -> [RefWork] {
+  w0 = push_rw(push_rw(work, #rwPopScope), #rwExpr(body));
+  w1: [RefWork] = if guard >= 0 then push_rw(w0, #rwExpr(guard)) else w0;
+  w2 = loop i {
+    initial .cw = w1;
+    while i < gens.len;
+    g: AstForGen = gens[gens.len - 1 - i]
+      else #outOfBounds -> AstForGen(binders: [], iter: -1, span: span_synthetic());
+    // Bind targets after evaluating `g.iter`, so push binders first in LIFO order.
+    c1 = loop j {
+      initial .bw = cw;
+      while j < g.binders.len;
+      t: BindTarget = g.binders[g.binders.len - 1 - j] else #outOfBounds -> #bindWild;
+      bw' = match t { #bindName(s) -> push_rw(bw, #rwBind(s)), #bindWild -> bw };
+    }.bw;
+    cw' = push_rw(c1, #rwExpr(g.iter));
+  }.cw;
+  push_rw(w2, #rwPushScope)
+}
+
+/// Schedules reference collection for `Expr::Loop`.
+///
+/// ## Params
+/// - [step_var]: Optional generation index variable symbol.
+/// - [body]: Loop body expression ID.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Updated `RefWork` stack.
+push_ref_loop(step_var: SymId | #none, body: int, work: [RefWork]) -> [RefWork] {
+  w0 = push_rw(push_rw(work, #rwPopScope), #rwExpr(body));
+  w1: [RefWork] = match step_var { #none -> w0, step -> push_rw(w0, #rwBind(step)) };
+  push_rw(w1, #rwPushScope)
+}
+
+/// Schedules reference collection for bracket and `where` refinements on type [id].
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Type ID.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Updated `RefWork` stack.
+push_ref_type_refines(arena: AstArena, id: int, work: [RefWork]) -> [RefWork] {
+  // Visit `where` clauses first (pushed in reverse so LIFO processes them after brackets).
+  w1 = match arena.type_where_map.get(id) {
+    #notFound -> work,
+    wrs -> loop i {
+      initial .cw = work;
+      while i < wrs.len;
+      wr: AstTypeWhereRefine = wrs[wrs.len - 1 - i]
+        else #outOfBounds -> AstTypeWhereRefine(binder: #none, pred: -1, span: span_synthetic());
+      cw' = match wr.binder {
+        #none -> cw.push(#rwExpr(wr.pred)),
+        b -> cw.push(#rwPopScope).push(#rwExpr(wr.pred)).push(#rwBind(b)).push(#rwPushScope),
+      };
+    }.cw,
+  };
+  // Then schedule bracket refinement expressions in reverse group and item order.
+  match arena.type_bracket_map.get(id) {
+    #notFound -> w1,
+    groups -> loop gi {
+      initial .cw = w1;
+      while gi < groups.len;
+      grp: [AstBracketRefineItem] = groups[groups.len - 1 - gi] else #outOfBounds -> [];
+      cw' = loop ii {
+        initial .gw = cw;
+        while ii < grp.len;
+        item: AstBracketRefineItem = grp[grp.len - 1 - ii] else #outOfBounds -> #brUnknownWord(SymId(raw: 0));
+        gw' = match item {
+          #brCmp(c) -> gw.push(#rwExpr(c.rhs)),
+          #brMeasure(m) -> match m.constraint {
+            #mcCmp(c) -> push_rw(gw, #rwExpr(c.rhs)),
+            #mcRange(r) -> {
+              g1: [RefWork] = if r.high >= 0 then push_rw(gw, #rwExpr(r.high)) else gw;
+              if r.low >= 0 then push_rw(g1, #rwExpr(r.low)) else g1
+            },
+          },
+          #brRange(r) -> {
+            g1: [RefWork] = if r.high >= 0 then push_rw(gw, #rwExpr(r.high)) else gw;
+            if r.low >= 0 then push_rw(g1, #rwExpr(r.low)) else g1
+          },
+          _ -> gw,
+        };
+      }.gw;
+    }.cw,
+  }
+}
+
+/// Schedules reference collection for parser side tables attached to type [id].
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Type ID.
+/// - [alpha]: Active `AlphaScope`.
+/// - [out]: Collected symbol buffer.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_out, updated_work)`.
+push_ref_type_side_tables(arena: AstArena, id: int, alpha: AlphaScope, out: [SymId], work: [RefWork]) -> (
+  [SymId],
+  [RefWork],
+) {
+  // 1. Array dimension extent expressions.
+  w1 = match arena.array_dims_map.get(id) {
+    #notFound -> work,
+    dims -> loop i {
+      initial .cw = work;
+      while i < dims.len;
+      d: AstArrayDim = dims[dims.len - 1 - i] else #outOfBounds -> AstArrayDim(name: #none, extent: -1);
+      if d.extent >= 0 {
+        cw' = cw.push(#rwExpr(d.extent));
+      };
+    }.cw,
+  };
+  // 2. Bounded morphism upper domain type.
+  w2 = match arena.arrow_upper_map.get(id) { #notFound -> w1, upper -> w1.push(#rwType(upper)) };
+  // 3. Attached `where T: Bound` type bounds.
+  w3 = match arena.type_bounds_map.get(id) {
+    #notFound -> w2,
+    bounds -> loop i {
+      initial .cw = w2;
+      while i < bounds.len;
+      b: AstTypeBound = bounds[bounds.len - 1 - i]
+        else #outOfBounds -> AstTypeBound(name: SymId(raw: 0), bound: -1);
+      cw' = cw.push(#rwType(b.bound));
+    }.cw,
+  };
+  // 4. Attached type-level facets and their call arguments.
+  st = match arena.type_facets_map.get(id) {
+    #notFound -> (out, w3),
+    facets -> {
+      r = loop fi {
+        initial .co = out;
+        initial .cw = w3;
+        while fi < facets.len;
+        f: AstTypeFacet = facets[facets.len - 1 - fi]
+          else #outOfBounds -> AstTypeFacet(facet: SymId(raw: 0), args: []);
+        ar = loop ai {
+          initial .ao = co;
+          initial .aw = cw;
+          while ai < f.args.len;
+          a: AstCallArg = f.args[f.args.len - 1 - ai] else #outOfBounds -> dummy_call_arg();
+          if a.value >= 0 {
+            aw' = aw.push(#rwExpr(a.value));
+          } else {
+            ao' = match a.label { #none -> ao, lbl -> push_unshadowed(lbl, alpha, ao) };
+          };
+        };
+        co' = ar.ao;
+        cw' = ar.aw;
+      };
+      (r.co, r.cw)
+    },
+  };
+  // 5. Bracket and `where` refinements.
+  (st[0], push_ref_type_refines(arena, id, st[1]))
+}
+
+/// Schedules reference collection for `Decl::Interface`, `Decl::Law`, and `Decl::Proof`.
+///
+/// ## Params
+/// - [decl]: Specification declaration node.
+/// - [out]: Collected symbol buffer.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_out, updated_work)`.
+push_ref_spec_decl(decl: AstDecl, out: [SymId], work: [RefWork]) -> ([SymId], [RefWork]) = match decl {
+  #declInterface(d) -> {
+    st = loop i {
+      initial .co = out;
+      initial .cw = work;
+      while i < d.members.len;
+      m: AstInterfaceMember = d.members[d.members.len - 1 - i]
+        else #outOfBounds -> #ifField(AstIfaceField(name: SymId(raw: 0), ty: -1, span: span_synthetic()));
+      match m {
+        #ifField(f) -> {
+          cw' = cw.push(#rwType(f.ty));
+        },
+        #ifImport(imp) -> {
+          co' = push_single_path(imp.path, co);
+          cw' = loop j {
+            initial .aw = cw;
+            while j < imp.args.len;
+            a: AstTypeArg = imp.args[imp.args.len - 1 - j] else #outOfBounds -> dummy_type_arg();
+            aw' = aw.push(#rwType(a.ty));
+          }.aw;
+        },
+        #ifLaw(lw) -> {
+          cw' = push_ref_law_scope(lw.params, lw.body, -1, cw);
+        },
+      };
+    };
+    (st.co, st.cw)
+  },
+  #declLaw(d) -> (out, push_ref_law_scope(d.params, d.body, d.proof_expr, work)),
+  #declProof(d) -> (out, push_ref_law_scope(d.params, d.body, -1, work)),
+  _ -> (out, work),
+};
+
+/// Schedules reference collection for `Stmt::Emit`.
+///
+/// ## Params
+/// - [target]: Optional push target.
+/// - [value]: Emitted expression ID.
+/// - [alpha]: Active `AlphaScope`.
+/// - [out]: Collected symbol buffer.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_out, updated_work)`.
+push_ref_emit(
+  target: AstPushTarget | #none,
+  value: int,
+  alpha: AlphaScope,
+  out: [SymId],
+  work: [RefWork],
+) -> ([SymId], [RefWork]) = match target {
+  #none -> (out, work.push(#rwExpr(value))),
+  t -> push_ref_push(t, value, alpha, out, work),
+};
+
+/// Schedules reference collection for `Expr::Without`.
+///
+/// ## Params
+/// - [base]: Base expression ID.
+/// - [has_args]: `true` when optional facet arguments are present.
+/// - [args]: Facet call arguments.
+/// - [alpha]: Active `AlphaScope`.
+/// - [out]: Collected symbol buffer.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_out, updated_work)`.
+push_ref_without(
+  base: int,
+  has_args: bool,
+  args: [AstCallArg],
+  alpha: AlphaScope,
+  out: [SymId],
+  work: [RefWork],
+) -> ([SymId], [RefWork]) {
+  st = if has_args then push_call_arg_refs(args, alpha, out, work) else (out, work);
+  (st[0], st[1].push(#rwExpr(base)))
+}

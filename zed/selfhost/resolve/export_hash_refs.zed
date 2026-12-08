@@ -1,0 +1,310 @@
+//! Scope-aware iterative AST symbol reference collector for local-helper SCCs.
+//!
+//! Mirrors `collect_decl_referenced_syms`, `step_ref_decl`, and `step_ref_stmt` from
+//! `crates/zed-resolve/src/export_hash_refs.rs` 1-to-1 with zero native recursion.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_decl, ast_expr, ast_pat, ast_stmt, ast_ty};
+
+import resolve.deps.ast_decl.{AstStructField, AstStructFieldTyped};
+
+import resolve.deps.ast_ops.{AstAnnot, AstTypeArg};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.export_hash_core.{
+  AlphaScope,
+  RefCollectEnv,
+  RefWork,
+  alpha_bind,
+  alpha_pop_scope,
+  alpha_push_scope,
+  alpha_scope_new,
+  dummy_annot,
+  dummy_type_arg,
+  push_rw,
+};
+
+import resolve.export_hash_refs_expr.{push_ref_expr, push_ref_pat, push_ref_type};
+
+import resolve.export_hash_refs_gen.{
+  push_ref_emit,
+  push_ref_indexed_def,
+  push_ref_initial,
+  push_ref_push,
+  push_ref_spec_decl,
+  push_ref_type_side_tables,
+};
+
+import resolve.export_hash_refs_util.{
+  push_bind_targets_ref,
+  push_call_arg_refs,
+  push_callable_refs,
+  push_ref_struct_laws,
+  push_single_path,
+};
+
+import span.types.{span_synthetic};
+
+/// Collects references for a `Decl::Struct` declaration including attached struct laws.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Struct declaration ID.
+/// - [fields]: Struct fields and embedded imports.
+/// - [out]: Collected symbol buffer.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_out, updated_work)`.
+local step_ref_struct_decl(
+  arena: AstArena,
+  id: int,
+  fields: [AstStructField],
+  out: [SymId],
+  work: [RefWork],
+) -> ([SymId], [RefWork]) {
+  laws = arena.struct_laws_map.get(id) else #notFound -> [];
+  w0 = push_ref_struct_laws(laws, work);
+  // Walk fields last-first: a typed field schedules its type and default; an import field records its path.
+  st = loop i {
+    initial .co = out;
+    initial .cw = w0;
+    while i < fields.len;
+    f: AstStructField = fields[fields.len - 1 - i]
+      else #outOfBounds -> #sfTyped(
+        AstStructFieldTyped(
+          local_kw: false,
+          name: SymId(raw: 0),
+          ty: -1,
+          default_expr: -1,
+          span: span_synthetic(),
+        ),
+      );
+    match f {
+      #sfTyped(sf) -> {
+        c1: [RefWork] = if sf.default_expr >= 0 then push_rw(cw, #rwExpr(sf.default_expr)) else cw;
+        cw' = push_rw(c1, #rwType(sf.ty));
+      },
+      #sfImport(imp) -> {
+        co' = push_single_path(imp.path, co);
+        // Schedule each type argument of the field's import.
+        cw' = loop j {
+          initial .aw = cw;
+          while j < imp.args.len;
+          a: AstTypeArg = imp.args[imp.args.len - 1 - j] else #outOfBounds -> dummy_type_arg();
+          aw' = aw.push(#rwType(a.ty));
+        }.aw;
+      },
+    };
+  };
+  (st.co, st.cw)
+}
+
+/// Dispatches one declaration node during symbol reference collection.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Declaration ID.
+/// - [bind_nested]: `true` when [id] is nested inside another declaration body.
+/// - [alpha]: Active `AlphaScope`.
+/// - [out]: Collected symbol buffer.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Triple `(updated_alpha, updated_out, updated_work)`.
+local step_ref_decl(
+  arena: AstArena,
+  id: int,
+  bind_nested: bool,
+  alpha: AlphaScope,
+  out: [SymId],
+  work: [RefWork],
+) -> (AlphaScope, [SymId], [RefWork]) = match ast_decl(arena, id) {
+  #declAnnotated(ad) -> {
+    w0 = work.push(#rwDecl(ad.decl));
+    // Scan each annotation of the annotated declaration.
+    st = loop i {
+      initial .co = out;
+      initial .cw = w0;
+      while i < ad.annots.len;
+      a: AstAnnot = ad.annots[ad.annots.len - 1 - i] else #outOfBounds -> dummy_annot();
+      r = push_call_arg_refs(a.args, alpha, co, cw);
+      co' = r[0];
+      cw' = r[1];
+    };
+    (alpha, st.co, st.cw)
+  },
+  #declFunction(d) -> {
+    a1 = if bind_nested then alpha_bind(alpha, d.name)[0] else alpha;
+    proofs = arena.decl_proofs_map.get(id) else #notFound -> [];
+    (a1, out, push_callable_refs(d.params, d.ret_ty, d.body, proofs, work))
+  },
+  #declMethod(d) -> {
+    proofs = arena.decl_proofs_map.get(id) else #notFound -> [];
+    (alpha, out.push(d.receiver), push_callable_refs(d.params, d.ret_ty, d.body, proofs, work))
+  },
+  #declBind(d) -> {
+    w0: [RefWork] = if bind_nested then push_bind_targets_ref(d.targets, work) else work;
+    w1 = push_rw(w0, #rwExpr(d.value));
+    w2: [RefWork] = if d.ty >= 0 then push_rw(w1, #rwType(d.ty)) else w1;
+    (alpha, out, w2)
+  },
+  #declIndexedDef(d) -> (
+    alpha,
+    out,
+    push_ref_indexed_def(d.name, d.keys, d.value, d.boundaries, bind_nested, work),
+  ),
+  #declPush(d) -> {
+    r = push_ref_push(d.target, d.value, alpha, out, work);
+    (alpha, r[0], r[1])
+  },
+  #declExpr(val) -> (alpha, out, work.push(#rwExpr(val))),
+  #declTypeAlias(d) -> (alpha, out, work.push(#rwType(d.ty))),
+  #declSignature(d) -> (alpha, out, work.push(#rwType(d.ty))),
+  #declStruct(d) -> {
+    r = step_ref_struct_decl(arena, id, d.fields, out, work);
+    (alpha, r[0], r[1])
+  },
+  #declInterface(d) -> {
+    r = push_ref_spec_decl(#declInterface(d), out, work);
+    (alpha, r[0], r[1])
+  },
+  #declLaw(d) -> {
+    r = push_ref_spec_decl(#declLaw(d), out, work);
+    (alpha, r[0], r[1])
+  },
+  #declProof(d) -> {
+    r = push_ref_spec_decl(#declProof(d), out, work);
+    (alpha, r[0], r[1])
+  },
+  _ -> (alpha, out, work),
+};
+
+/// Dispatches one statement node during symbol reference collection.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Statement ID.
+/// - [alpha]: Active `AlphaScope`.
+/// - [out]: Collected symbol buffer.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_out, updated_work)`.
+local step_ref_stmt(arena: AstArena, id: int, alpha: AlphaScope, out: [SymId], work: [RefWork]) -> (
+  [SymId],
+  [RefWork],
+) = match ast_stmt(arena, id) {
+  #stmtDecl(d) -> (out, work.push(#rwDecl(d))),
+  #stmtBind(sb) -> {
+    w0 = push_bind_targets_ref(sb.targets, work).push(#rwExpr(sb.value));
+    (out, if sb.ty >= 0 then w0.push(#rwType(sb.ty)) else w0)
+  },
+  #stmtInitial(si) -> push_ref_initial(si.target, si.value, alpha, out, work),
+  #stmtWhile(e) -> (out, work.push(#rwExpr(e))),
+  #stmtUntil(e) -> (out, work.push(#rwExpr(e))),
+  #stmtExpr(e) -> (out, work.push(#rwExpr(e))),
+  #stmtIndexedDef(sd) -> (out, push_ref_indexed_def(sd.name, sd.keys, sd.value, sd.boundaries, true, work)),
+  #stmtPush(sp) -> push_ref_push(sp.target, sp.value, alpha, out, work),
+  #stmtEmit(se) -> push_ref_emit(se.target, se.value, alpha, out, work),
+  #stmtReturn(es) -> {
+    // Push the statement's expressions last-first for source-order pops.
+    w1 = loop i {
+      initial .cw = work;
+      while i < es.len;
+      cw' = cw.push(#rwExpr(get_int(es, es.len - 1 - i, -1)));
+    }.cw;
+    (out, w1)
+  },
+  _ -> (out, work),
+};
+
+/// Iteratively collects all unshadowed value, method, field-UFCS, and single-segment type symbols referenced
+/// inside declaration [root] in source order.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [root]: Root declaration ID to traverse.
+/// - [env]: Unit `RefCollectEnv`.
+///
+/// ## Returns
+/// Ordered list of referenced `SymId`s.
+collect_decl_referenced_syms(
+  arena: AstArena,
+  root: int,
+  env: RefCollectEnv,
+) -> [SymId] = // Depth-first walk of the declaration subtree, collecting referenced free symbols.
+loop {
+  initial alpha = alpha_scope_new();
+  initial work: [RefWork] = [#rwDecl(root)];
+  initial is_root = true;
+  initial .out: [SymId] = [];
+  while work.len > 0;
+  popped = work.pop() else #empty -> ([], #rwPopScope);
+  w_rest: [RefWork] = popped[0];
+  item: RefWork = popped[1];
+  match item {
+    #rwPushScope -> {
+      alpha' = alpha_push_scope(alpha);
+      work' = w_rest;
+    },
+    #rwPopScope -> {
+      alpha' = alpha_pop_scope(alpha);
+      work' = w_rest;
+    },
+    #rwBind(sym) -> {
+      alpha' = alpha_bind(alpha, sym)[0];
+      work' = w_rest;
+    },
+    #rwDecl(id) -> {
+      is_annot = match ast_decl(arena, id) { #declAnnotated(_) -> true, _ -> false };
+      bind_nested = !is_root;
+      if !is_annot {
+        is_root' = false;
+      };
+      r = step_ref_decl(arena, id, bind_nested, alpha, out, w_rest);
+      alpha' = r[0];
+      out' = r[1];
+      work' = r[2];
+    },
+    #rwStmt(id) -> {
+      r = step_ref_stmt(arena, id, alpha, out, w_rest);
+      out' = r[0];
+      work' = r[1];
+    },
+    #rwExpr(id) -> match ast_expr(arena, id) {
+      #none -> {
+        work' = w_rest;
+      },
+      e -> {
+        r = push_ref_expr(arena, e, alpha, env, out, w_rest);
+        out' = r[0];
+        work' = r[1];
+      },
+    },
+    #rwType(id) -> match ast_ty(arena, id) {
+      #none -> {
+        work' = w_rest;
+      },
+      t -> {
+        r1 = push_ref_type_side_tables(arena, id, alpha, out, w_rest);
+        r2 = push_ref_type(t, r1[0], r1[1]);
+        out' = r2[0];
+        work' = r2[1];
+      },
+    },
+    #rwPat(id) -> match ast_pat(arena, id) {
+      #none -> {
+        work' = w_rest;
+      },
+      p -> {
+        r = push_ref_pat(p, alpha, out, w_rest);
+        alpha' = r[0];
+        out' = r[1];
+        work' = r[2];
+      },
+    },
+  };
+}.out;

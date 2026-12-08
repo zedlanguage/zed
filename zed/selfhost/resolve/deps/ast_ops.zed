@@ -1,0 +1,261 @@
+//! Surface syntax mode, operator enums with exact Rust tag numbering, annotations, and parameter/target AST
+//! nodes.
+//!
+//! Mirrors `crates/zed-syntax/src/ast/{expr,ty_pat,decl}.rs` operator and shared header definitions so export
+//! hashing and resolution match Rust `zed_resolve` bit-for-bit.
+//!
+//! Temporary Wave-1 model of `crates/zed-syntax`: the coordinator approved it as a declared temporary module
+//! until the pure-Zed `zed-syntax` port lands on `main`. Wave-2 deletes this file and imports the real port
+//! instead.
+
+import resolve.deps.intern.{SymId};
+
+import span.types.{Span};
+
+/// Surface syntax mode under which an AST arena was parsed.
+///
+/// ## Variants
+/// - [#legacy]: Traditional explicit-`local` syntax mode.
+/// - [#dotAssign]: Default-local / dot-exposed block binding mode.
+type SyntaxMode = #legacy | #dotAssign;
+
+/// Single target inside a binding declaration or statement (`x` or `_`).
+///
+/// ## Variants
+/// - [#bindName]: Named variable binder carrying its interned `SymId`.
+/// - [#bindWild]: Discarded wildcard `_`.
+type BindTarget = #bindName(SymId) | #bindWild;
+
+/// Import declaration target form (`import a.b [as alias]` or `import a.b.{x, y}`).
+///
+/// ## Variants
+/// - [#importUnit]: Whole-unit import with optional alias.
+/// - [#importSelective]: Selective item import listing symbol names.
+type ImportKind = #importUnit(SymId | #none) | #importSelective([SymId]);
+
+/// Unary prefix operator on expressions (`-` or `!`).
+///
+/// ## Variants
+/// - [#uNeg]: Arithmetic negation (`-`, tag `0`).
+/// - [#uNot]: Logical negation (`!`, tag `1`).
+type UnaryOp = #uNeg | #uNot;
+
+/// Binary operator on expressions (exact Rust `BinOp as u8` discriminant `0..=18`).
+///
+/// ## Variants
+/// - [#bOr]: Logical OR (`||`, tag `0`).
+/// - [#bAnd]: Logical AND (`&&`, tag `1`).
+/// - [#bEq]: Equality (`==`, tag `2`).
+/// - [#bNe]: Inequality (`!=`, tag `3`).
+/// - [#bLt]: Less-than (`<`, tag `4`).
+/// - [#bLe]: Less-or-equal (`<=`, tag `5`).
+/// - [#bGt]: Greater-than (`>`, tag `6`).
+/// - [#bGe]: Greater-or-equal (`>=`, tag `7`).
+/// - [#bIn]: Membership (`in`, tag `8`).
+/// - [#bNotIn]: Negated membership (`not in`, tag `9`).
+/// - [#bReduce]: Reduction (`><`, tag `10`).
+/// - [#bAdd]: Addition (`+`, tag `11`).
+/// - [#bSub]: Subtraction (`-`, tag `12`).
+/// - [#bConcat]: Concatenation (`++`, tag `13`).
+/// - [#bMul]: Multiplication (`*`, tag `14`).
+/// - [#bDiv]: Division (`/`, tag `15`).
+/// - [#bIntDiv]: Integer division (`div`, tag `16`).
+/// - [#bMod]: Modulo (`mod`, tag `17`).
+/// - [#bPow]: Exponentiation (`^`, tag `18`).
+type BinOp = #bOr
+  | #bAnd
+  | #bEq
+  | #bNe
+  | #bLt
+  | #bLe
+  | #bGt
+  | #bGe
+  | #bIn
+  | #bNotIn
+  | #bReduce
+  | #bAdd
+  | #bSub
+  | #bConcat
+  | #bMul
+  | #bDiv
+  | #bIntDiv
+  | #bMod
+  | #bPow;
+
+/// Parallel short-circuit boolean operator (`&&&` or `|||`).
+///
+/// ## Variants
+/// - [#parAnd]: Parallel logical AND (`&&&`, tag `0`).
+/// - [#parOr]: Parallel logical OR (`|||`, tag `1`).
+type ParBoolOp = #parAnd | #parOr;
+
+/// Range endpoint exclusivity (`..<`, `..=`, or `..`).
+///
+/// ## Variants
+/// - [#below]: Half-open `a..<b` (tag `0`).
+/// - [#through]: Closed `a..=b` (tag `1`).
+/// - [#open]: Open upper bound `a..` (tag `2`).
+type RangeKind = #below | #through | #open;
+
+/// Bracket refinement comparison operator (`<`, `<=`, `>`, `>=`, `==`).
+///
+/// ## Variants
+/// - [#rLt]: Strict less-than (tag `0`).
+/// - [#rLe]: Less-or-equal (tag `1`).
+/// - [#rGt]: Strict greater-than (tag `2`).
+/// - [#rGe]: Greater-or-equal (tag `3`).
+/// - [#rEq]: Equality (tag `4`).
+type RefineCmpOp = #rLt | #rLe | #rGt | #rGe | #rEq;
+
+/// Float classification keyword in bracket refinements (`finite`).
+///
+/// ## Variants
+/// - [#fFinite]: Finite IEEE-754 float values (tag `0`).
+type FloatClass = #fFinite;
+
+/// Bracket refinement measure keyword (`len`, `card`, `num`, `den`).
+///
+/// ## Variants
+/// - [#mLen]: Sequence/string/bytes length (`len`, tag `0`).
+/// - [#mCard]: Set/map cardinality (`card`, tag `1`).
+/// - [#mNum]: Rational numerator (`num`, tag `2`).
+/// - [#mDen]: Rational denominator (`den`, tag `3`).
+type RefineMeasure = #mLen | #mCard | #mNum | #mDen;
+
+/// Maps [UnaryOp] to its exact Rust `u8` discriminant for export hashing.
+///
+/// ## Params
+/// - [op]: Unary operator.
+///
+/// ## Returns
+/// Byte discriminant `0` or `1`.
+unary_op_tag(op: UnaryOp) -> int = match op { #uNeg -> 0, #uNot -> 1 };
+
+/// Maps [BinOp] to its exact Rust `u8` discriminant for export hashing.
+///
+/// ## Params
+/// - [op]: Binary operator.
+///
+/// ## Returns
+/// Byte discriminant `0..=18`.
+bin_op_tag(op: BinOp) -> int = match op {
+  #bOr -> 0,
+  #bAnd -> 1,
+  #bEq -> 2,
+  #bNe -> 3,
+  #bLt -> 4,
+  #bLe -> 5,
+  #bGt -> 6,
+  #bGe -> 7,
+  #bIn -> 8,
+  #bNotIn -> 9,
+  #bReduce -> 10,
+  #bAdd -> 11,
+  #bSub -> 12,
+  #bConcat -> 13,
+  #bMul -> 14,
+  #bDiv -> 15,
+  #bIntDiv -> 16,
+  #bMod -> 17,
+  #bPow -> 18,
+};
+
+/// Maps [ParBoolOp] to its exact Rust `u8` discriminant.
+///
+/// ## Params
+/// - [op]: Parallel boolean operator.
+///
+/// ## Returns
+/// Byte discriminant `0` or `1`.
+par_bool_op_tag(op: ParBoolOp) -> int = match op { #parAnd -> 0, #parOr -> 1 };
+
+/// Maps [RangeKind] to its exact Rust `u8` discriminant.
+///
+/// ## Params
+/// - [kind]: Range exclusivity variant.
+///
+/// ## Returns
+/// Byte discriminant `0`, `1`, or `2`.
+range_kind_tag(kind: RangeKind) -> int = match kind { #below -> 0, #through -> 1, #open -> 2 };
+
+/// Maps [RefineCmpOp] to its exact Rust `u8` discriminant.
+///
+/// ## Params
+/// - [op]: Refinement comparison operator.
+///
+/// ## Returns
+/// Byte discriminant `0..=4`.
+refine_cmp_op_tag(op: RefineCmpOp) -> int = match op {
+  #rLt -> 0,
+  #rLe -> 1,
+  #rGt -> 2,
+  #rGe -> 3,
+  #rEq -> 4,
+};
+
+/// Maps [FloatClass] to its exact Rust `u8` discriminant.
+///
+/// ## Params
+/// - [c]: Float class variant.
+///
+/// ## Returns
+/// Byte discriminant `0`.
+float_class_tag(c: FloatClass) -> int = match c { #fFinite -> 0 };
+
+/// Maps [RefineMeasure] to its exact Rust `u8` discriminant.
+///
+/// ## Params
+/// - [m]: Refinement measure variant.
+///
+/// ## Returns
+/// Byte discriminant `0..=3`.
+refine_measure_tag(m: RefineMeasure) -> int = match m { #mLen -> 0, #mCard -> 1, #mNum -> 2, #mDen -> 3 };
+
+/// One call or annotation argument (`val`, `label: val`, or punned `label:`).
+///
+/// ## Fields
+/// - [label]: Optional argument label symbol.
+/// - [value]: Expression ID (`-1` when punned `label:`).
+/// - [span]: Source span of the argument.
+struct AstCallArg { label: SymId | #none, value: int, span: Span }
+
+/// Annotation attached to a declaration, unit, or expression (`@name(...)`).
+///
+/// ## Fields
+/// - [name]: Interned annotation identifier.
+/// - [has_parens]: `true` when written with explicit `(...)`.
+/// - [args]: Argument list inside parentheses.
+/// - [span]: Source span of the annotation.
+struct AstAnnot { name: SymId, has_parens: bool, args: [AstCallArg], span: Span }
+
+/// Function, method, law, proof, or lambda parameter declaration.
+///
+/// ## Fields
+/// - [name]: Interned parameter name.
+/// - [is_pos]: `true` when marked position-only.
+/// - [ty]: Optional type ID (`-1` when omitted).
+/// - [default_expr]: Optional default expression ID (`-1` when omitted).
+/// - [span]: Source span of the parameter.
+struct AstParam { name: SymId, is_pos: bool, ty: int, default_expr: int, span: Span }
+
+/// Type parameter declared on a `struct`, `type`, or `interface`.
+///
+/// ## Fields
+/// - [name]: Type parameter symbol.
+/// - [is_pos]: `true` when marked position-only.
+/// - [span]: Source span of the type parameter.
+struct AstTypeParamDecl { name: SymId, is_pos: bool, span: Span }
+
+/// Single type argument in `Name(T)` or `Name(k: T)`.
+///
+/// ## Fields
+/// - [name]: Optional named type-argument label.
+/// - [ty]: Type ID of the argument.
+struct AstTypeArg { name: SymId | #none, ty: int }
+
+/// Signed numeric literal payload (`neg`, `text`) used in types and patterns.
+///
+/// ## Fields
+/// - [neg]: `true` when preceded by unary `-`.
+/// - [text]: Interned canonical numeric lexeme.
+struct AstSignedLit { neg: bool, text: SymId }

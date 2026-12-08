@@ -1,0 +1,313 @@
+//! Lexical scope entry/exit undo-trail mechanics and `O(1)` value/type lookup.
+//!
+//! Mirrors `current_scope`, `current_unit`, `in_method`, `enter_scope`, `exit_scope`, `alloc_def`,
+//! `lookup_value`, `lookup_type`, and `is_*_bound_in_current_scope` in `crates/zed-resolve/src/scopes.rs`
+//! 1-to-1.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.intern.{SymId, sym_set_remove};
+
+import resolve.model.{DefId, DefInfo, OverloadSetId, Resolution, Scope, ScopeId, ScopeKind, UnitId};
+
+import resolve.overload.{overload_intern_prefix, overload_list_slice};
+
+import resolve.scopes_types.{
+  ActiveScope,
+  LexicalEnv,
+  TrailEntry,
+  TyEntry,
+  UnitAliasEntry,
+  dummy_def_info,
+  dummy_scope,
+  dummy_ty_entry,
+  val_entry_new,
+};
+
+import span.types.{Span, span_synthetic};
+
+/// Returns the `DefInfo` for [id], or `#none` when out of bounds.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [id]: Definition handle.
+///
+/// ## Returns
+/// `DefInfo`, or `#none`.
+env_get_def(env: LexicalEnv, id: DefId) -> DefInfo | #none = if id.raw >= 0 && id.raw < env.defs.len {
+  env.defs[id.raw] else #outOfBounds -> dummy_def_info()
+} else { #none };
+
+/// Returns the innermost active `ScopeId` of [env].
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+///
+/// ## Returns
+/// Active `ScopeId` (defaults to `ScopeId(0)`).
+env_current_scope(env: LexicalEnv) -> ScopeId = if env.active_scopes.len == 0 { ScopeId(raw: 0) } else {
+  top = env.active_scopes[env.active_scopes.len - 1]
+    else #outOfBounds -> ActiveScope(
+      scope: ScopeId(raw: 0),
+      kind: #skPrelude,
+      unit: UnitId(raw: 0),
+      trail_mark: 0,
+    );
+  top.scope
+};
+
+/// Returns the active `UnitId` of [env].
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+///
+/// ## Returns
+/// Active `UnitId` (defaults to `UnitId(0)`).
+env_current_unit(env: LexicalEnv) -> UnitId = if env.active_scopes.len == 0 { UnitId(raw: 0) } else {
+  top = env.active_scopes[env.active_scopes.len - 1]
+    else #outOfBounds -> ActiveScope(
+      scope: ScopeId(raw: 0),
+      kind: #skPrelude,
+      unit: UnitId(raw: 0),
+      trail_mark: 0,
+    );
+  top.unit
+};
+
+/// Returns `true` when [env] is inside a method declaration body (`this` is valid).
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+///
+/// ## Returns
+/// `true` iff `env.method_depth > 0`.
+env_in_method(env: LexicalEnv) -> bool = env.method_depth > 0;
+
+/// Allocates [info] in `env.defs` and records its handle inside its owning scope.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [info]: Definition metadata to allocate.
+///
+/// ## Returns
+/// Pair `(updated_env, DefId)`.
+env_alloc_def(env: LexicalEnv, info: DefInfo) -> (LexicalEnv, DefId) {
+  def_id = DefId(raw: env.defs.len);
+  next_defs = env.defs.push(info);
+  s_raw = info.scope.raw;
+  next_scopes = if s_raw >= 0 && s_raw < env.scopes.len {
+    sc: Scope = env.scopes[s_raw] else #outOfBounds -> dummy_scope();
+    sc_defs: [DefId] = sc.defs;
+    updated = sc with { defs = sc_defs.push(def_id) };
+    env.scopes.set(s_raw, updated) else #outOfBounds -> []
+  } else { env.scopes };
+  (env with { defs = next_defs, scopes = next_scopes }, def_id)
+}
+
+/// Pushes a fresh lexical scope onto [env] in `O(1)`.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [kind]: New `ScopeKind`.
+/// - [unit]: Owning `UnitId`.
+/// - [span]: Source span covering the scope.
+///
+/// ## Returns
+/// Pair `(updated_env, ScopeId)`.
+env_enter_scope(env: LexicalEnv, kind: ScopeKind, unit: UnitId, span: Span) -> (LexicalEnv, ScopeId) {
+  parent = if env.active_scopes.len == 0 { -1 } else { env_current_scope(env).raw };
+  scope = ScopeId(raw: env.scopes.len);
+  next_scopes = env.scopes.push(Scope(parent:, kind:, unit:, span:, defs: []));
+  frame = ActiveScope(scope:, kind:, unit:, trail_mark: env.trail.len);
+  next_depth = match kind { #skMethod -> env.method_depth + 1, _ -> env.method_depth };
+  next_env = env with {
+    scopes = next_scopes,
+    active_scopes = env.active_scopes.push(frame),
+    method_depth = next_depth,
+  };
+  (next_env, scope)
+}
+
+/// Unwinds one `TrailEntry` from [env] when exiting a scope.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [entry]: Trail record to undo.
+///
+/// ## Returns
+/// Environment with the stack top popped.
+local unwind_trail_entry(env: LexicalEnv, entry: TrailEntry) -> LexicalEnv = match entry {
+  #trailValue(sym) -> match env.val_stacks.get(sym.raw) {
+    #notFound -> env,
+    st -> if st.len == 0 { env } else {
+      popped = st.slice(0, st.len - 1);
+      next_vis = if popped.len == 0 { sym_set_remove(env.visible_val_syms, sym) } else {
+        env.visible_val_syms
+      };
+      env with { val_stacks = env.val_stacks.set(sym.raw, popped), visible_val_syms = next_vis }
+    },
+  },
+  #trailType(sym) -> match env.ty_stacks.get(sym.raw) {
+    #notFound -> env,
+    st -> if st.len == 0 { env } else {
+      popped = st.slice(0, st.len - 1);
+      next_vis = if popped.len == 0 { sym_set_remove(env.visible_ty_syms, sym) } else { env.visible_ty_syms };
+      env with { ty_stacks = env.ty_stacks.set(sym.raw, popped), visible_ty_syms = next_vis }
+    },
+  },
+  #trailUnit(sym) -> match env.unit_stacks.get(sym.raw) {
+    #notFound -> env,
+    st -> if st.len == 0 { env } else {
+      env with { unit_stacks = env.unit_stacks.set(sym.raw, st.slice(0, st.len - 1)) }
+    },
+  },
+  #trailMethod(sym) -> match env.methods_by_name.get(sym.raw) {
+    #notFound -> env,
+    st -> if st.len == 0 { env } else {
+      env with { methods_by_name = env.methods_by_name.set(sym.raw, st.slice(0, st.len - 1)) }
+    },
+  },
+};
+
+/// Pops the innermost lexical scope (preserving root prelude) and unwinds its trail.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+///
+/// ## Returns
+/// Environment restored to parent scope.
+env_exit_scope(env: LexicalEnv) -> LexicalEnv = if env.active_scopes.len <= 1 { env } else {
+  last_idx = env.active_scopes.len - 1;
+  popped = env.active_scopes[last_idx]
+    else #outOfBounds -> ActiveScope(
+      scope: ScopeId(raw: 0),
+      kind: #skPrelude,
+      unit: UnitId(raw: 0),
+      trail_mark: 0,
+    );
+  next_depth = match popped.kind {
+    #skMethod -> if env.method_depth > 0 then env.method_depth - 1 else 0,
+    _ -> env.method_depth,
+  };
+  base = env with { active_scopes = env.active_scopes.slice(0, last_idx), method_depth = next_depth };
+  // Unwind trail entries in reverse LIFO order down to `popped.trail_mark`.
+  unwound = loop {
+    initial .cur = base;
+    initial idx = base.trail.len;
+    while idx > popped.trail_mark;
+    next_i = idx - 1;
+    tr = cur.trail[next_i] else #outOfBounds -> #trailUnit(SymId(raw: 0));
+    cur' = unwind_trail_entry(cur, tr);
+    idx' = next_i;
+  }.cur;
+  unwound with { trail = unwound.trail.slice(0, popped.trail_mark) }
+};
+
+/// Resolves [name] in the value namespace in `O(1)` amortized time, caching overload IDs.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [name]: Value symbol to resolve.
+///
+/// ## Returns
+/// Pair `(updated_env, Resolution | #none)`.
+env_lookup_value(env: LexicalEnv, name: SymId) -> (LexicalEnv, Resolution | #none) = match env.val_stacks.get(
+  name.raw,
+) {
+  #notFound -> (env, #none),
+  st -> if st.len == 0 { (env, #none) } else {
+    top_idx = st.len - 1;
+    entry = st[top_idx] else #outOfBounds -> val_entry_new(ScopeId(raw: 0), 0, 0, false);
+    if entry.ambiguous { (env, #none) } else if entry.len == 1 {
+      sl = overload_list_slice(env.overloads, entry.list_id, 1);
+      if sl.len == 0 { (env, #none) } else { (env, #resSingle(DefId(raw: get_int(sl, 0, 0)))) }
+    } else if entry.cached_overload >= 0 {
+      (env, #resOverload(OverloadSetId(raw: entry.cached_overload)))
+    } else {
+      interned = overload_intern_prefix(env.overloads, name, entry.list_id, entry.len);
+      ov_id = interned[1];
+      next_entry = entry with { cached_overload = ov_id.raw };
+      next_st = st.set(top_idx, next_entry) else #outOfBounds -> [];
+      next_env = env with { overloads = interned[0], val_stacks = env.val_stacks.set(name.raw, next_st) };
+      (next_env, #resOverload(ov_id))
+    }
+  },
+};
+
+/// Resolves [name] in the type namespace in `O(1)` time.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [name]: Type symbol to resolve.
+///
+/// ## Returns
+/// Resolved `DefId`, or `#none` when unbound or deferred-ambiguous.
+env_lookup_type(env: LexicalEnv, name: SymId) -> DefId | #none = match env.ty_stacks.get(name.raw) {
+  #notFound -> #none,
+  st -> if st.len == 0 { #none } else {
+    top: TyEntry = st[st.len - 1] else #outOfBounds -> dummy_ty_entry();
+    if top.ambiguous_defs.len == 0 then top.def else #none
+  },
+};
+
+/// Returns `true` if [name] is bound directly inside the current innermost value scope.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [name]: Value symbol.
+///
+/// ## Returns
+/// `true` iff top entry belongs to [env_current_scope].
+env_is_bound_in_current_scope(env: LexicalEnv, name: SymId) -> bool {
+  cur = env_current_scope(env);
+  match env.val_stacks.get(name.raw) {
+    #notFound -> false,
+    st -> if st.len == 0 { false } else {
+      top = st[st.len - 1] else #outOfBounds -> val_entry_new(ScopeId(raw: -1), 0, 0, false);
+      top.scope.raw == cur.raw
+    },
+  }
+}
+
+/// Returns `true` if [name] is bound as a type directly inside the current innermost scope.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [name]: Type symbol.
+///
+/// ## Returns
+/// `true` iff top type entry belongs to [env_current_scope].
+env_is_type_bound_in_current_scope(env: LexicalEnv, name: SymId) -> bool {
+  cur = env_current_scope(env);
+  match env.ty_stacks.get(name.raw) {
+    #notFound -> false,
+    st -> if st.len == 0 { false } else {
+      top: TyEntry = st[st.len - 1] else #outOfBounds -> dummy_ty_entry();
+      top.scope.raw == cur.raw
+    },
+  }
+}
+
+/// Returns `true` if [name] is bound as a unit qualifier directly inside the current scope.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [name]: Unit alias symbol.
+///
+/// ## Returns
+/// `true` iff top unit-alias entry belongs to [env_current_scope].
+env_is_unit_bound_in_current_scope(env: LexicalEnv, name: SymId) -> bool {
+  cur = env_current_scope(env);
+  match env.unit_stacks.get(name.raw) {
+    #notFound -> false,
+    st -> if st.len == 0 { false } else {
+      top = st[st.len - 1]
+        else #outOfBounds -> UnitAliasEntry(
+          scope: ScopeId(raw: -1),
+          unit: UnitId(raw: 0),
+          span: span_synthetic(),
+        );
+      top.scope.raw == cur.raw
+    },
+  }
+}

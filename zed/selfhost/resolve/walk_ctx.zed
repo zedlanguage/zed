@@ -1,0 +1,424 @@
+//! Shared worklist context, `Work` stack commands, and `AstArena` side-table accessors for the iterative
+//! lexical resolver (`zed/selfhost/resolve/`).
+//!
+//! Mirrors `MAX_TYPO_SUGGESTIONS`, `PunSite`, `Work`, `WalkCtx`, `WalkCtx::new`, and
+//! `WalkCtx::record_decl_def` from `crates/zed-resolve/src/walk.rs` and
+//! `crates/zed-resolve/src/walk_unused.rs` 1-to-1, plus `DotBindMeta` and refinement side-table lookups.
+
+import resolve.deps.arr.{get_int, set_int_at};
+
+import resolve.deps.ast.{AstArena};
+
+import resolve.deps.ast_decl.{AckTarget, AstStructLaw, DotBindMeta};
+
+import resolve.deps.ast_ops.{AstParam, AstTypeParamDecl, BindTarget};
+
+import resolve.deps.ast_stmt.{AstBracketRefineItem, AstTypeWhereRefine};
+
+import resolve.deps.intern.{StringInterner, SymId};
+
+import resolve.model.{DefId, Resolution, ScopeKind, UnitId};
+
+import resolve.model_err.{ResolveError};
+
+import resolve.scopes_types.{LexicalEnv};
+
+import resolve.units.{UnitGraph};
+
+import span.types.{Span, span_synthetic};
+
+/// Returns the maximum number of typo suggestions emitted per unresolved symbol.
+///
+/// Matches `MAX_TYPO_SUGGESTIONS = 3` in `crates/zed-resolve/src/walk.rs`.
+///
+/// ## Returns
+/// Maximum suggestion count (`3`).
+max_typo_suggestions() -> int = 3;
+
+/// Destination table for a punned shorthand reference resolved via [Work].
+///
+/// ## Variants
+/// - [#punCallArg]: Punned call argument `(expr_id, arg_idx)` (`f(x:)`).
+/// - [#punRecordField]: Punned record literal field `(expr_id, field_idx)` (`{ x }`).
+/// - [#punAnnot]: Punned argument inside an annotation (`@annot(x:)`).
+type PunSite = #punCallArg(int, int) | #punRecordField(int, int) | #punAnnot;
+
+/// Payload for `#workBindPatVar` binding a variable introduced by a pattern.
+///
+/// ## Fields
+/// - [pat_id]: Owning `PatId` raw index (`-1` when shorthand field or list rest).
+/// - [name]: Variable identifier symbol.
+/// - [span]: Source span of the pattern binder.
+/// - [allow_or_rebind]: `true` for non-first alternatives of an `Or` pattern.
+struct WorkBindPatVar { pat_id: int, name: SymId, span: Span, allow_or_rebind: bool }
+
+/// Payload for `#workBindLocal` introducing a local variable or wildcard.
+///
+/// ## Fields
+/// - [target]: Bound `BindTarget` (`#bindName` or `#bindWild`).
+/// - [span]: Source span of the binding site.
+/// - [must_read]: `true` when Invariant 18 requires at least one read before scope exit.
+struct WorkBindLocal { target: BindTarget, span: Span, must_read: bool }
+
+/// Payload for `#workResolvePun` resolving a punned shorthand value reference.
+///
+/// ## Fields
+/// - [site]: Target [PunSite] where the resolved handle is stored.
+/// - [name]: Punned identifier symbol.
+/// - [span]: Source span of the punned argument or field.
+struct WorkResolvePun { site: PunSite, name: SymId, span: Span }
+
+/// Explicit iterative worklist command processed LIFO by the resolver loop.
+///
+/// Mirrors `crate::walk::Work` 1-to-1 so arbitrarily deep ASTs resolve without native stack recursion.
+///
+/// ## Variants
+/// - [#workDecl]: Resolve declaration `(decl_id, is_top)`.
+/// - [#workStmt]: Resolve statement `stmt_id`.
+/// - [#workExpr]: Resolve expression `expr_id`.
+/// - [#workType]: Resolve type `type_id`.
+/// - [#workPat]: Resolve pattern `(pat_id, allow_or_rebind)`.
+/// - [#workBindPatVar]: Bind a pattern variable via [WorkBindPatVar].
+/// - [#workBindLocal]: Bind a local target via [WorkBindLocal].
+/// - [#workBindParam]: Schedule parameter type/default and `#workDefineParam`.
+/// - [#workDefineParam]: Define parameter `(name, span)` in active callable scope.
+/// - [#workBindTypeParam]: Define generic type parameter `AstTypeParamDecl`.
+/// - [#workResolveAnnots]: Resolve arguments on `@annot` wrapper `decl_id`.
+/// - [#workResolvePun]: Resolve punned shorthand via [WorkResolvePun].
+/// - [#workPropagateCall]: Propagate resolved callee handle `(call_id, callee_id)`.
+/// - [#workEnterDeclBody]: Mark `DefId` active for self-recursion unread tracking.
+/// - [#workLeaveDeclBody]: Unmark active `DefId` upon leaving its declaration body.
+/// - [#workEnterScope]: Push tracked lexical scope `(ScopeKind, Span)`.
+/// - [#workExitScope]: Audit unread bindings and pop innermost lexical scope.
+type Work = #workDecl(int, bool)
+  | #workStmt(int)
+  | #workExpr(int)
+  | #workType(int)
+  | #workPat(int, bool)
+  | #workBindPatVar(WorkBindPatVar)
+  | #workBindLocal(WorkBindLocal)
+  | #workBindParam(AstParam)
+  | #workDefineParam(SymId, Span)
+  | #workBindTypeParam(AstTypeParamDecl)
+  | #workResolveAnnots(int)
+  | #workResolvePun(WorkResolvePun)
+  | #workPropagateCall(int, int)
+  | #workEnterDeclBody(DefId)
+  | #workLeaveDeclBody(DefId)
+  | #workEnterScope(ScopeKind, Span)
+  | #workExitScope;
+
+/// Mutable resolution pass state threaded across the iterative worklist.
+///
+/// Mirrors `crate::walk::WalkCtx` field-for-field, using value-threaded updates with linear ownership
+/// (`RC=1`) for every dense buffer and lookup map.
+///
+/// ## Fields
+/// - [arena]: Parsed `AstArena` for the current compilation unit.
+/// - [interner]: Shared `StringInterner` for identifier spelling and prefix checks.
+/// - [units]: Workspace `UnitGraph` supplying imported unit export surfaces.
+/// - [unit]: Active `UnitId` currently being resolved.
+/// - [env]: Active `LexicalEnv` owning defs, scopes, stacks, and overload interner.
+/// - [expr_res]: Resolved handles keyed by raw `ExprId`.
+/// - [type_res]: Resolved handles keyed by raw `TypeId`.
+/// - [pat_res]: Resolved handles keyed by raw `PatId`.
+/// - [decl_defs]: Primary allocated `DefId` keyed by raw `DeclId`.
+/// - [decl_all_defs]: All unique `DefId`s allocated per raw `DeclId` in order.
+/// - [recorded_decl_defs]: Dense `O(1)` dedup table indexed by `def_id - base_def_idx` (`-1` none).
+/// - [call_arg_pun_res]: Resolutions for punned call arguments keyed by `(expr_id, arg_idx)`.
+/// - [record_field_pun_res]: Resolutions for punned record fields keyed by `(expr_id, field_idx)`.
+/// - [struct_import_res]: Resolutions for `StructField::Import` keyed by `(decl_id, field_idx)`.
+/// - [prelude_struct_defs]: Set of Tier-4 embedded prelude struct raw `DefId`s.
+/// - [base_def_idx]: `env.defs.len` snapshot when this unit pass began.
+/// - [read_defs]: Dense read bitset indexed by `def_id - base_def_idx`.
+/// - [marked_prefix]: Per-overload-chain marked prefix watermark keyed by `list_id`.
+/// - [pending_active]: Deferred active `local` candidates blocking prefix advancement per `list_id`.
+/// - [must_read_defs]: Stack of `MustRead` definitions checked on scope exit (Invariant 18).
+/// - [scope_must_read_marks]: Stack of [must_read_defs] lengths saved on scope entry.
+/// - [active_decl_counts]: Dense active-body nesting counters indexed by `def_id - base_def_idx`.
+/// - [errors]: Accumulated `ResolveError` diagnostics in discovery order.
+struct WalkCtx {
+  arena: AstArena,
+  interner: StringInterner,
+  units: UnitGraph,
+  unit: UnitId,
+  env: LexicalEnv,
+  expr_res: Map(int, Resolution),
+  type_res: Map(int, Resolution),
+  pat_res: Map(int, Resolution),
+  decl_defs: Map(int, DefId),
+  decl_all_defs: Map(int, [DefId]),
+  recorded_decl_defs: [int],
+  call_arg_pun_res: Map((int, int), Resolution),
+  record_field_pun_res: Map((int, int), Resolution),
+  struct_import_res: Map((int, int), Resolution),
+  prelude_struct_defs: Set(int),
+  base_def_idx: int,
+  read_defs: [bool],
+  marked_prefix: Map(int, int),
+  pending_active: Map(int, [(int, DefId)]),
+  must_read_defs: [DefId],
+  scope_must_read_marks: [int],
+  active_decl_counts: [int],
+  errors: [ResolveError],
+}
+
+/// Constructs a fresh [WalkCtx] for resolving [unit] inside [env].
+///
+/// Snapshots `base_def_idx = env.defs.len` so dense read-tracking and active-decl arrays index only
+/// definitions allocated during this unit pass.
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [interner]: Shared `StringInterner`.
+/// - [units]: Workspace `UnitGraph`.
+/// - [unit]: Compilation unit handle.
+/// - [env]: Active `LexicalEnv`.
+///
+/// ## Returns
+/// Initialized [WalkCtx].
+walk_ctx_new(
+  arena: AstArena,
+  interner: StringInterner,
+  units: UnitGraph,
+  unit: UnitId,
+  env: LexicalEnv,
+) -> WalkCtx = WalkCtx(
+  arena:,
+  interner:,
+  units:,
+  unit:,
+  env:,
+  expr_res: Map(),
+  type_res: Map(),
+  pat_res: Map(),
+  decl_defs: Map(),
+  decl_all_defs: Map(),
+  recorded_decl_defs: [],
+  call_arg_pun_res: Map(),
+  record_field_pun_res: Map(),
+  struct_import_res: Map(),
+  prelude_struct_defs: Set(),
+  base_def_idx: env.defs.len,
+  read_defs: [],
+  marked_prefix: Map(),
+  pending_active: Map(),
+  must_read_defs: [],
+  scope_must_read_marks: [],
+  active_decl_counts: [],
+  errors: [],
+);
+
+/// Returns a synthetic [Work] fallback used only for impossible `#empty` guards.
+///
+/// ## Returns
+/// Fallback `#workExitScope` item.
+dummy_work() -> Work = #workExitScope;
+
+/// Returns `true` when [ctx]'s `AstArena` was parsed in `SyntaxMode::DotAssign`.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+///
+/// ## Returns
+/// `true` iff `ctx.arena.syntax_mode` is `#dotAssign`.
+ctx_is_dot_assign(ctx: WalkCtx) -> bool = match ctx.arena.syntax_mode {
+  #dotAssign -> true,
+  #legacy -> false,
+};
+
+/// Appends one `ResolveError` [err] to [ctx]'s error list.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [err]: Diagnostic to record.
+///
+/// ## Returns
+/// Updated [WalkCtx].
+ctx_push_error(ctx: WalkCtx, err: ResolveError) -> WalkCtx = ctx with { errors = ctx.errors.push(err) };
+
+/// Grows integer table [xs] with [fill] so index [rel] is valid (`O(delta)`).
+///
+/// ## Params
+/// - [xs]: Owned dense integer array.
+/// - [rel]: Required valid index.
+/// - [fill]: Sentinel value for newly added slots.
+///
+/// ## Returns
+/// Array of length at least `rel + 1`.
+grow_ints(xs: [int], rel: int, fill: int) -> [int] = if rel < xs.len { xs } else {
+  // Extend linearly up to `rel + 1` preserving existing entries in place.
+  loop {
+    initial .cur = xs;
+    while cur.len <= rel;
+    cur' = cur.push(fill);
+  }.cur
+};
+
+/// Records [def_id] as an allocated definition for [decl_id] with `O(1)` dedup.
+///
+/// Mirrors `WalkCtx::record_decl_def`: always updates `decl_defs[decl_id]` and appends [def_id] to
+/// `decl_all_defs[decl_id]` unless already recorded for this declaration within the current unit's dense ID
+/// window.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [decl_id]: Raw `DeclId` index.
+/// - [def_id]: Newly allocated `DefId`.
+///
+/// ## Returns
+/// Updated [WalkCtx].
+ctx_record_decl_def(ctx: WalkCtx, decl_id: int, def_id: DefId) -> WalkCtx {
+  next_primary = ctx.decl_defs.set(decl_id, def_id);
+  empty_ds: [DefId] = [];
+  cur_list: [DefId] = ctx.decl_all_defs.get(decl_id) else #notFound -> empty_ds;
+  // Deduplicate unit-local DefIds in `O(1)` using `recorded_decl_defs[def - base]`.
+  if def_id.raw >= ctx.base_def_idx {
+    rel = def_id.raw - ctx.base_def_idx;
+    grown = grow_ints(ctx.recorded_decl_defs, rel, -1);
+    if get_int(grown, rel, -1) == decl_id {
+      ctx with {
+        decl_defs = next_primary,
+        decl_all_defs = ctx.decl_all_defs.set(decl_id, cur_list),
+        recorded_decl_defs = grown,
+      }
+    } else {
+      ctx with {
+        decl_defs = next_primary,
+        decl_all_defs = ctx.decl_all_defs.set(decl_id, cur_list.push(def_id)),
+        recorded_decl_defs = set_int_at(grown, rel, decl_id),
+      }
+    }
+  } else {
+    // Pre-existing (e.g. prelude) DefIds bypass unit-local dense dedup, matching Rust.
+    ctx with {
+      decl_defs = next_primary,
+      decl_all_defs = ctx.decl_all_defs.set(decl_id, cur_list.push(def_id)),
+    }
+  }
+}
+
+/// Reads optional `DotBindMeta` attached to statement [stmt_id] in [arena].
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [stmt_id]: Raw `StmtId` index.
+///
+/// ## Returns
+/// `DotBindMeta`, or `#none`.
+arena_stmt_dot_meta(arena: AstArena, stmt_id: int) -> DotBindMeta | #none = match arena.stmt_dot_metas.get(
+  stmt_id,
+) {
+  #notFound -> #none,
+  m -> m,
+};
+
+/// Reads optional `DotBindMeta` attached to declaration [decl_id] in [arena].
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [decl_id]: Raw `DeclId` index.
+///
+/// ## Returns
+/// `DotBindMeta`, or `#none`.
+arena_decl_dot_meta(arena: AstArena, decl_id: int) -> DotBindMeta | #none = match arena.decl_dot_metas.get(
+  decl_id,
+) {
+  #notFound -> #none,
+  m -> m,
+};
+
+/// Reads optional `AckTarget` for statement [stmt_id] in [arena].
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [stmt_id]: Raw `StmtId` index.
+///
+/// ## Returns
+/// `AckTarget`, or `#none`.
+arena_stmt_ack_target(arena: AstArena, stmt_id: int) -> AckTarget | #none = match arena_stmt_dot_meta(
+  arena,
+  stmt_id,
+) {
+  #none -> #none,
+  m -> m.ack_target,
+};
+
+/// Reads optional `AckTarget` for declaration [decl_id] in [arena].
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [decl_id]: Raw `DeclId` index.
+///
+/// ## Returns
+/// `AckTarget`, or `#none`.
+arena_decl_ack_target(arena: AstArena, decl_id: int) -> AckTarget | #none = match arena_decl_dot_meta(
+  arena,
+  decl_id,
+) {
+  #none -> #none,
+  m -> m.ack_target,
+};
+
+/// Reads laws attached to `struct` declaration [decl_id] in [arena].
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [decl_id]: Raw `DeclId` index.
+///
+/// ## Returns
+/// Array of `AstStructLaw` items (empty if none).
+arena_struct_laws(arena: AstArena, decl_id: int) -> [AstStructLaw] {
+  empty_ls: [AstStructLaw] = [];
+  arena.struct_laws_map.get(decl_id) else #notFound -> empty_ls
+}
+
+/// Reads trailing proof expression IDs attached to declaration [decl_id].
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [decl_id]: Raw `DeclId` index.
+///
+/// ## Returns
+/// Array of raw `ExprId`s (empty if none).
+arena_decl_proofs(arena: AstArena, decl_id: int) -> [int] {
+  empty_ps: [int] = [];
+  arena.decl_proofs_map.get(decl_id) else #notFound -> empty_ps
+}
+
+/// Reads trailing `where` refinement clauses attached to type [type_id].
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [type_id]: Raw `TypeId` index.
+///
+/// ## Returns
+/// Array of `AstTypeWhereRefine` items (empty if none).
+arena_type_where_refines(arena: AstArena, type_id: int) -> [AstTypeWhereRefine] {
+  empty_ws: [AstTypeWhereRefine] = [];
+  arena.type_where_map.get(type_id) else #notFound -> empty_ws
+}
+
+/// Reads bracket refinement groups attached to type [type_id].
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [type_id]: Raw `TypeId` index.
+///
+/// ## Returns
+/// Array of refinement groups (empty if none).
+arena_type_bracket_refines(arena: AstArena, type_id: int) -> [[AstBracketRefineItem]] {
+  empty_bs: [[AstBracketRefineItem]] = [];
+  arena.type_bracket_map.get(type_id) else #notFound -> empty_bs
+}
+
+/// Reads optional upper-domain `TypeId` attached to arrow type [type_id].
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [type_id]: Raw `TypeId` index.
+///
+/// ## Returns
+/// Upper-domain raw `TypeId`, or `-1` when absent.
+arena_arrow_domain_upper(arena: AstArena, type_id: int) -> int = arena.arrow_upper_map.get(type_id)
+  else #notFound -> -1;

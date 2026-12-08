@@ -1,0 +1,476 @@
+//! Iterative statement, expression, UFCS, and function-declaration resolution steps for `WalkCtx`
+//! (`zed/selfhost/resolve/`).
+//!
+//! Mirrors `crates/zed-resolve/src/walk_expr.rs` 1-to-1: handles all 12 `AstStmt` variants and all 39
+//! `AstExpr` variants, qualified unit member accesses, cached UFCS candidate recording,
+//! `target@has_intrinsic` / `target@intrinsics` suppression, and nested/top-level `Decl::Function`
+//! resolution.
+
+import resolve.deps.ast.{ast_decl, ast_expr, ast_expr_span, ast_stmt, ast_stmt_span};
+
+import resolve.deps.ast_decl.{AstTestCase};
+
+import resolve.deps.ast_expr.{AstExpr};
+
+import resolve.deps.ast_ops.{AstAnnot, AstCallArg, AstParam};
+
+import resolve.deps.intern.{SymId, interner_resolve};
+
+import resolve.model.{Resolution, UfcsResolution, UnitId};
+
+import resolve.scopes_core.{env_in_method, env_lookup_value};
+
+import resolve.suggest.{env_lookup_ufcs_set};
+
+import resolve.suggest_tier.{env_has_non_prelude_value, env_lookup_unit_alias};
+
+import resolve.walk_bind.{
+  ctx_bind_nested_value,
+  ctx_enter_block_with_local_fns,
+  decl_span_or,
+  schedule_callable,
+};
+
+import resolve.walk_ctx.{WalkCtx, Work, arena_decl_dot_meta, arena_stmt_dot_meta, ctx_push_error};
+
+import resolve.walk_dot.{ctx_push_stmt_ack_binding, ctx_push_stmt_initial, ctx_step_indexed_def_with_meta};
+
+import resolve.walk_gen.{ctx_push_scoped_bind, ctx_step_loop_expr};
+
+import resolve.walk_push.{
+  push_annot_args,
+  push_block,
+  push_call,
+  push_call_args,
+  push_exprs_rev,
+  push_if,
+  push_opt_pair,
+  push_pair,
+  push_record_fields,
+  push_with,
+  wpush,
+};
+
+import resolve.walk_push_gen.{push_display_expr, push_else, push_for, push_lambda, push_match};
+
+import resolve.walk_ref.{
+  ctx_check_push_target_root,
+  ctx_resolve_unit_value_member,
+  ctx_resolve_value_ref,
+  ctx_step_string_interp,
+};
+
+import resolve.walk_unused.{ctx_mark_overload_set_read};
+
+import span.types.{Span, span_synthetic};
+
+/// Returns a synthetic `AstAnnot` fallback for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `AstAnnot`.
+local dummy_expr_annot() -> AstAnnot = AstAnnot(
+  name: SymId(raw: 0),
+  has_parens: false,
+  args: [],
+  span: span_synthetic(),
+);
+
+/// Returns the target `UnitId` if [receiver] is an unshadowed unit-qualifier `Expr::Name`.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [receiver]: Receiver expression `ExprId`.
+///
+/// ## Returns
+/// Target `UnitId`, or `#none`.
+local unit_qualifier_receiver(ctx: WalkCtx, receiver: int) -> UnitId | #none = match ast_expr(
+  ctx.arena,
+  receiver,
+) {
+  #exprName(sym) -> if env_has_non_prelude_value(ctx.env, sym) { #none } else {
+    env_lookup_unit_alias(ctx.env, sym)
+  },
+  _ -> #none,
+};
+
+/// Records a cached UFCS `OverloadSetId` resolution for [expr_id] if candidates exist.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [expr_id]: Call or field expression `ExprId`.
+/// - [method_name]: Accessed method or function identifier.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+local record_ufcs_resolution(ctx: WalkCtx, expr_id: int, method_name: SymId) -> WalkCtx {
+  lk = env_lookup_ufcs_set(ctx.env, method_name);
+  c1 = ctx with { env = lk[0] };
+  match lk[1] {
+    #none -> c1,
+    set_id -> {
+      res: Resolution = #resUfcs(UfcsResolution(method_name:, candidates: set_id));
+      c2 = c1 with { expr_res = c1.expr_res.set(expr_id, res) };
+      ctx_mark_overload_set_read(c2, set_id)
+    },
+  }
+}
+
+/// Resolves a method call (`receiver.method(args)` or `receiver*.method(args)`).
+///
+/// Dispatches qualified `unit_alias.member(args)` directly against target unit exports; otherwise records
+/// UFCS candidates (leaving empty UFCS silent so callable fields reach typechecking).
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [call_id]: Call expression `ExprId`.
+/// - [receiver]: Receiver expression `ExprId`.
+/// - [method]: Method identifier symbol.
+/// - [args]: Call argument list.
+/// - [span]: Call source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_step_method_call(
+  ctx: WalkCtx,
+  call_id: int,
+  receiver: int,
+  method: SymId,
+  args: [AstCallArg],
+  span: Span,
+  work: [Work],
+) -> (WalkCtx, [Work]) = match unit_qualifier_receiver(ctx, receiver) {
+  #none -> {
+    c1 = record_ufcs_resolution(ctx, call_id, method);
+    w1 = wpush(push_call_args(call_id, args, work), #workExpr(receiver));
+    (c1, w1)
+  },
+  target_unit -> {
+    c1 = ctx with { expr_res = ctx.expr_res.set(receiver, #resUnitQual(target_unit)) };
+    r = ctx_resolve_unit_value_member(c1, target_unit, method, span);
+    c2 = r[0] with { expr_res = r[0].expr_res.set(call_id, r[1]) };
+    (c2, push_call_args(call_id, args, work))
+  },
+};
+
+/// Resolves a field or safe-field access (`receiver.field` / `receiver?.field`).
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [expr_id]: Field expression `ExprId`.
+/// - [receiver]: Receiver expression `ExprId`.
+/// - [field]: Member identifier symbol.
+/// - [span]: Expression source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_step_field_access(ctx: WalkCtx, expr_id: int, receiver: int, field: SymId, span: Span, work: [Work]) -> (
+  WalkCtx,
+  [Work],
+) = match unit_qualifier_receiver(ctx, receiver) {
+  #none -> {
+    c1 = record_ufcs_resolution(ctx, expr_id, field);
+    (c1, wpush(work, #workExpr(receiver)))
+  },
+  target_unit -> {
+    c1 = ctx with { expr_res = ctx.expr_res.set(receiver, #resUnitQual(target_unit)) };
+    r = ctx_resolve_unit_value_member(c1, target_unit, field, span);
+    (r[0] with { expr_res = r[0].expr_res.set(expr_id, r[1]) }, work)
+  },
+};
+
+/// Validates `this` usage, emitting `#errInvalidThis` when outside any method body.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [expr_id]: `Expr::This` `ExprId`.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+local step_this(ctx: WalkCtx, expr_id: int, span: Span) -> WalkCtx = if !env_in_method(ctx.env) {
+  c1 = ctx_push_error(ctx, #errInvalidThis(span));
+  c1 with { expr_res = c1.expr_res.set(expr_id, #resError) }
+} else { ctx };
+
+/// Resolves `receiver@facet`, exempting unshadowed `target@has_intrinsic`/`target@intrinsics`.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [receiver]: Receiver expression `ExprId`.
+/// - [facet]: Facet name symbol.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+local step_read_facet(ctx: WalkCtx, receiver: int, facet: SymId, work: [Work]) -> (WalkCtx, [Work]) {
+  is_target_facet = match interner_resolve(ctx.interner, facet) {
+    #none -> false,
+    s -> s == "has_intrinsic" || s == "intrinsics",
+  };
+  if !is_target_facet { (ctx, wpush(work, #workExpr(receiver))) } else {
+    match ast_expr(ctx.arena, receiver) {
+      #exprName(sym) -> {
+        is_target_name = match interner_resolve(ctx.interner, sym) { #none -> false, s -> s == "target" };
+        if is_target_name {
+          lk = env_lookup_value(ctx.env, sym);
+          c1 = ctx with { env = lk[0] };
+          match lk[1] { #none -> (c1, work), _ -> (c1, wpush(work, #workExpr(receiver))) }
+        } else { (ctx, wpush(work, #workExpr(receiver))) }
+      },
+      _ -> (ctx, wpush(work, #workExpr(receiver))),
+    }
+  }
+}
+
+/// Resolves one `AstStmt` node [stmt_id] across all 12 statement variants.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [stmt_id]: Raw `StmtId` index.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_step_stmt(ctx: WalkCtx, stmt_id: int, work: [Work]) -> (WalkCtx, [Work]) = match ast_stmt(
+  ctx.arena,
+  stmt_id,
+) {
+  #none -> (ctx, work),
+  stmt -> {
+    span = ast_stmt_span(ctx.arena, stmt_id);
+    match stmt {
+      #stmtBind(sb) -> {
+        exposed: [bool] = match arena_stmt_dot_meta(ctx.arena, stmt_id) {
+          #none -> [],
+          m -> m.exposed_targets,
+        };
+        ctx_push_scoped_bind(ctx, sb.local_kw, sb.targets, sb.ty, sb.value, true, exposed, span, work)
+      },
+      #stmtInitial(ini) -> (ctx, ctx_push_stmt_initial(ctx, stmt_id, ini.target, ini.value, span, work)),
+      #stmtWhile(cond) -> (ctx, wpush(work, #workExpr(cond))),
+      #stmtUntil(cond) -> (ctx, wpush(work, #workExpr(cond))),
+      #stmtBreak -> (ctx, work),
+      #stmtError -> (ctx, work),
+      #stmtIndexedDef(ix) -> {
+        exposed: [bool] = match arena_stmt_dot_meta(ctx.arena, stmt_id) {
+          #none -> [],
+          m -> m.exposed_targets,
+        };
+        (
+          ctx,
+          ctx_step_indexed_def_with_meta(
+            ctx,
+            ix.name,
+            ix.keys,
+            ix.value,
+            ix.boundaries,
+            false,
+            exposed,
+            span,
+            work,
+          ),
+        )
+      },
+      #stmtReturn(exprs) -> (ctx, push_exprs_rev(exprs, work)),
+      #stmtPush(ps) -> {
+        w1 = ctx_push_stmt_ack_binding(ctx, stmt_id, span, work);
+        w2 = push_exprs_rev(ps.target.keys, wpush(w1, #workExpr(ps.value)));
+        (ctx_check_push_target_root(ctx, ps.target.path, span), w2)
+      },
+      #stmtEmit(em) -> {
+        w1 = wpush(work, #workExpr(em.value));
+        match em.target {
+          #none -> (ctx, w1),
+          t -> (ctx_check_push_target_root(ctx, t.path, span), push_exprs_rev(t.keys, w1)),
+        }
+      },
+      #stmtExpr(e) -> (ctx, wpush(work, #workExpr(e))),
+      #stmtDecl(decl_id) -> match ast_decl(ctx.arena, decl_id) {
+        #declBind(db) -> {
+          dspan = decl_span_or(ctx.arena, decl_id, span);
+          exposed: [bool] = match arena_decl_dot_meta(ctx.arena, decl_id) {
+            #none -> [],
+            m -> m.exposed_targets,
+          };
+          ctx_push_scoped_bind(ctx, db.local_kw, db.targets, db.ty, db.value, true, exposed, dspan, work)
+        },
+        _ -> (ctx, wpush(work, #workDecl(decl_id, false))),
+      },
+    }
+  },
+};
+
+/// Resolves compound collection, block, facet, and control-flow `AstExpr` variants.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [expr_id]: Raw `ExprId` index.
+/// - [expr]: Extracted `AstExpr` node.
+/// - [span]: Expression source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+local step_expr_compound(ctx: WalkCtx, expr_id: int, expr: AstExpr, span: Span, work: [Work]) -> (
+  WalkCtx,
+  [Work],
+) = match expr {
+  #exprTuple(items) -> (ctx, push_exprs_rev(items, work)),
+  #exprArray(items) -> (ctx, push_exprs_rev(items, work)),
+  #exprParBool(pb) -> (ctx, push_exprs_rev(pb.operands, work)),
+  #exprAnnotated(ann) -> {
+    w1 = wpush(work, #workExpr(ann.expr));
+    annots: [AstAnnot] = ann.annots;
+    w2 = loop {
+      initial idx = annots.len;
+      initial .w: [Work] = w1;
+      while idx > 0;
+      ni = idx - 1;
+      a: AstAnnot = annots[ni] else #outOfBounds -> dummy_expr_annot();
+      w' = push_annot_args(a, w);
+      idx' = ni;
+    }.w;
+    (ctx, w2)
+  },
+  #exprRecord(fields) -> (ctx, push_record_fields(expr_id, fields, work)),
+  #exprDisplay(disp) -> (ctx, push_display_expr(disp, work)),
+  #exprBlock(blk) -> {
+    w1 = push_block(blk.stmts, blk.tail, work);
+    (ctx_enter_block_with_local_fns(ctx, blk.stmts, span), w1)
+  },
+  #exprLambda(lm) -> (ctx, push_lambda(lm.params, lm.body, span, work)),
+  #exprIf(ef) -> (ctx, push_if(ef.cond, ef.then_branch, ef.else_branch, work)),
+  #exprWith(ew) -> (ctx, push_with(ew.base, ew.updates, work)),
+  #exprWithFacet(wf) -> (ctx, wpush(push_call_args(expr_id, wf.args, work), #workExpr(wf.base))),
+  #exprWithout(wo) -> {
+    w1: [Work] = if wo.has_args then push_call_args(expr_id, wo.args, work) else work;
+    (ctx, wpush(w1, #workExpr(wo.base)))
+  },
+  #exprElse(el) -> (ctx, push_else(el.expr, el.arms, work)),
+  #exprMatch(mt) -> (ctx, push_match(mt.scrutinee, mt.arms, work)),
+  #exprFor(fr) -> (ctx, push_for(fr.gens, fr.guard, fr.body, span, work)),
+  #exprLoop(lp) -> ctx_step_loop_expr(ctx, lp.step_var, lp.body, span, work),
+  _ -> (ctx, work),
+};
+
+/// Resolves one `AstExpr` node [expr_id] across all 39 expression variants.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [expr_id]: Raw `ExprId` index.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_step_expr(ctx: WalkCtx, expr_id: int, work: [Work]) -> (WalkCtx, [Work]) = match ast_expr(
+  ctx.arena,
+  expr_id,
+) {
+  #none -> (ctx, work),
+  expr -> {
+    span = ast_expr_span(ctx.arena, expr_id);
+    match expr {
+      #exprInt(_) -> (ctx, work),
+      #exprRat(_) -> (ctx, work),
+      #exprFloat(_) -> (ctx, work),
+      #exprString(_) -> (ctx, work),
+      #exprBool(_) -> (ctx, work),
+      #exprAtom(_) -> (ctx, work),
+      #exprOpFunc(_) -> (ctx, work),
+      #exprError -> (ctx, work),
+      #exprStringInterp(parts) -> ctx_step_string_interp(ctx, expr_id, parts, work),
+      #exprName(sym) -> {
+        r = ctx_resolve_value_ref(ctx, sym, span);
+        (r[0] with { expr_res = r[0].expr_res.set(expr_id, r[1]) }, work)
+      },
+      #exprThis -> (step_this(ctx, expr_id, span), work),
+      #exprUnary(u) -> (ctx, wpush(work, #workExpr(u.operand))),
+      #exprReadFacet(rf) -> step_read_facet(ctx, rf.receiver, rf.facet, work),
+      #exprBinary(b) -> (ctx, push_pair(b.lhs, b.rhs, work)),
+      #exprIndex(ix) -> (ctx, push_pair(ix.receiver, ix.index, work)),
+      #exprIs(ei) -> (ctx, wpush(wpush(work, #workType(ei.ty)), #workExpr(ei.expr))),
+      #exprRange(rg) -> (ctx, push_opt_pair(rg.start, rg.end, work)),
+      #exprCall(c) -> (ctx, push_call(expr_id, c.callee, c.args, work)),
+      #exprInfixCall(ic) -> {
+        r = ctx_resolve_value_ref(ctx, ic.op, span);
+        c1 = r[0] with { expr_res = r[0].expr_res.set(expr_id, r[1]) };
+        (c1, push_pair(ic.lhs, ic.rhs, work))
+      },
+      #exprMethodCall(mc) -> ctx_step_method_call(ctx, expr_id, mc.receiver, mc.method, mc.args, span, work),
+      #exprMutMethodCall(mc) -> ctx_step_method_call(
+        ctx,
+        expr_id,
+        mc.receiver,
+        mc.method,
+        mc.args,
+        span,
+        work,
+      ),
+      #exprField(fl) -> ctx_step_field_access(ctx, expr_id, fl.receiver, fl.field, span, work),
+      #exprSafeField(fl) -> ctx_step_field_access(ctx, expr_id, fl.receiver, fl.field, span, work),
+      other -> step_expr_compound(ctx, expr_id, other, span, work),
+    }
+  },
+};
+
+/// Resolves a top-level or block-nested `Decl::Function` declaration.
+///
+/// Reuses the pre-bound `DefId` when already pre-declared by Pass 1 or `ctx_enter_block_with_local_fns`,
+/// otherwise binds a nested function def.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [decl_id]: Raw `DeclId`.
+/// - [local_kw]: Explicit `local` keyword flag.
+/// - [name]: Function name symbol.
+/// - [params]: Parameter list.
+/// - [ret_ty]: Optional return `TypeId` (`-1` when omitted).
+/// - [body]: Body `ExprId`.
+/// - [tests]: Inline test cases.
+/// - [annot_decls]: Enclosing `@annot` wrapper `DeclId`s.
+/// - [is_top]: `true` for unit top-level declarations.
+/// - [span]: Declaration source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_step_fn_decl(
+  ctx: WalkCtx,
+  decl_id: int,
+  local_kw: bool,
+  name: SymId,
+  params: [AstParam],
+  ret_ty: int,
+  body: int,
+  tests: [AstTestCase],
+  annot_decls: [int],
+  is_top: bool,
+  span: Span,
+  work: [Work],
+) -> (WalkCtx, [Work]) {
+  bound = if is_top {
+    owner_raw = if local_kw { match ctx.decl_defs.get(decl_id) { #notFound -> -1, d -> d.raw } } else { -1 };
+    (ctx, owner_raw)
+  } else {
+    match ctx.decl_defs.get(decl_id) {
+      #notFound -> ctx_bind_nested_value(ctx, name, #dkFunc, local_kw, span, true, decl_id),
+      existing -> (ctx, existing.raw),
+    }
+  };
+  w1 = schedule_callable(
+    bound[0].arena,
+    decl_id,
+    #skFunction,
+    params,
+    ret_ty,
+    body,
+    tests,
+    annot_decls,
+    bound[1],
+    span,
+    work,
+  );
+  (bound[0], w1)
+}

@@ -1,0 +1,324 @@
+//! Pure-Zed surface `AstExpr` expression AST node definitions.
+//!
+//! Mirrors `crates/zed-syntax/src/ast/expr.rs` completely (every literal, operator, call, UFCS, collection,
+//! control-flow, facet, and loop node).
+//!
+//! Temporary Wave-1 model of `crates/zed-syntax`: the coordinator approved it as a declared temporary module
+//! until the pure-Zed `zed-syntax` port lands on `main`. Wave-2 deletes this file and imports the real port
+//! instead.
+
+import resolve.deps.ast_ops.{
+  AstAnnot,
+  AstCallArg,
+  AstParam,
+  BinOp,
+  BindTarget,
+  ParBoolOp,
+  RangeKind,
+  UnaryOp,
+};
+
+import resolve.deps.intern.{SymId};
+
+import span.types.{Span};
+
+/// Segment inside an interpolated string literal `"a=${x}"`.
+///
+/// ## Variants
+/// - [#strLit]: Decoded literal text segment.
+/// - [#strHole]: Embedded expression ID inside `${...}`.
+type AstStringPart = #strLit(SymId) | #strHole(int);
+
+/// Display literal `{}` (empty), `{ a, b }` (set), or `{ k -> v }` (map).
+///
+/// ## Variants
+/// - [#dispEmpty]: Empty morphism display `{}`.
+/// - [#dispSet]: Set display element expression IDs.
+/// - [#dispMap]: Map display `(key_expr, val_expr)` pairs.
+type AstDisplayExpr = #dispEmpty | #dispSet([int]) | #dispMap([(int, int)]);
+
+/// Field entry in a record literal `{ a: e, b }`.
+///
+/// ## Fields
+/// - [name]: Field identifier.
+/// - [value]: Value expression ID (`-1` when punned).
+/// - [span]: Source span of the field.
+struct AstRecordField { name: SymId, value: int, span: Span }
+
+/// Functional update entry in `base with { a.b = e }`.
+///
+/// ## Fields
+/// - [path]: Dotted field path being updated.
+/// - [value]: Replacement value expression ID.
+struct AstFieldUpdate { path: [SymId], value: int }
+
+/// Arm of a `match` expression (`pat [if guard] -> body`).
+///
+/// ## Fields
+/// - [pat]: Pattern ID.
+/// - [guard]: Optional guard expression ID (`-1` when absent).
+/// - [body]: Arm result expression ID.
+/// - [span]: Source span of the arm.
+struct AstMatchArm { pat: int, guard: int, body: int, span: Span }
+
+/// Arm of a failure-handling `else` expression (`[pat ->] body`).
+///
+/// ## Fields
+/// - [pat]: Optional pattern ID (`-1` for bare arm).
+/// - [body]: Handler expression ID.
+/// - [span]: Source span of the arm.
+struct AstElseArm { pat: int, body: int, span: Span }
+
+/// Single generator clause inside a `for` comprehension (`x, y in iter`).
+///
+/// ## Fields
+/// - [binders]: Target binders introduced by this generator.
+/// - [iter]: Iterable expression ID.
+/// - [span]: Source span of the clause.
+struct AstForGen { binders: [BindTarget], iter: int, span: Span }
+
+/// Unary expression payload (`-x`, `!x`).
+///
+/// ## Fields
+/// - [op]: Unary operator.
+/// - [operand]: Operand expression ID.
+struct AstExprUnary { op: UnaryOp, operand: int }
+
+/// Binary expression payload (`lhs op rhs`).
+///
+/// ## Fields
+/// - [op]: Binary operator.
+/// - [lhs]: Left operand expression ID.
+/// - [rhs]: Right operand expression ID.
+struct AstExprBinary { op: BinOp, lhs: int, rhs: int }
+
+/// Function/constructor call payload (`callee(args...)`).
+///
+/// ## Fields
+/// - [callee]: Callee expression ID.
+/// - [args]: Argument list.
+struct AstExprCall { callee: int, args: [AstCallArg] }
+
+/// Method or mutating method call payload (`receiver.method(args)` / `receiver*.method(args)`).
+///
+/// ## Fields
+/// - [receiver]: Receiver expression ID.
+/// - [method]: Method identifier symbol.
+/// - [args]: Call argument list.
+struct AstExprMethodCall { receiver: int, method: SymId, args: [AstCallArg] }
+
+/// Field or safe-field access payload (`receiver.field` / `receiver?.field`).
+///
+/// ## Fields
+/// - [receiver]: Receiver expression ID.
+/// - [field]: Member identifier symbol.
+struct AstExprField { receiver: int, field: SymId }
+
+/// Indexing expression payload (`receiver[index]`).
+///
+/// ## Fields
+/// - [receiver]: Collection expression ID.
+/// - [index]: Index expression ID.
+struct AstExprIndex { receiver: int, index: int }
+
+/// Backtick infix call payload (``lhs `op` rhs``).
+///
+/// ## Fields
+/// - [op]: Operator function identifier.
+/// - [lhs]: Left operand expression ID.
+/// - [rhs]: Right operand expression ID.
+struct AstExprInfixCall { op: SymId, lhs: int, rhs: int }
+
+/// Facet read expression payload (`receiver@facet`).
+///
+/// ## Fields
+/// - [receiver]: Base expression ID.
+/// - [facet]: Facet identifier.
+struct AstExprReadFacet { receiver: int, facet: SymId }
+
+/// Parallel short-circuit boolean payload (`a &&& b` / `a ||| b`).
+///
+/// ## Fields
+/// - [op]: Parallel boolean operator.
+/// - [operands]: Operand expression IDs.
+struct AstExprParBool { op: ParBoolOp, operands: [int] }
+
+/// Annotated expression payload (`@annot expr`).
+///
+/// ## Fields
+/// - [annots]: Attached annotations.
+/// - [expr]: Inner expression ID.
+struct AstExprAnnotated { annots: [AstAnnot], expr: int }
+
+/// Type-test expression payload (`expr [not] is ty`).
+///
+/// ## Fields
+/// - [expr]: Tested expression ID.
+/// - [negated]: `true` for `is not`.
+/// - [ty]: Target type ID.
+struct AstExprIs { expr: int, negated: bool, ty: int }
+
+/// Range expression payload (`start..<end`, `start..=end`, `start..`).
+///
+/// ## Fields
+/// - [start]: Start expression ID.
+/// - [kind]: Range exclusivity.
+/// - [end]: Optional end expression ID (`-1` when open).
+struct AstExprRange { start: int, kind: RangeKind, end: int }
+
+/// Functional record update payload (`base with { updates... }`).
+///
+/// ## Fields
+/// - [base]: Base expression ID.
+/// - [updates]: Field updates.
+struct AstExprWith { base: int, updates: [AstFieldUpdate] }
+
+/// Facet attachment expression payload (`base with facet(args)`).
+///
+/// ## Fields
+/// - [base]: Base expression ID.
+/// - [facet]: Facet identifier.
+/// - [args]: Facet arguments.
+struct AstExprWithFacet { base: int, facet: SymId, args: [AstCallArg] }
+
+/// Facet removal expression payload (`base without facet[(args)]`).
+///
+/// ## Fields
+/// - [base]: Base expression ID.
+/// - [facet]: Facet identifier.
+/// - [has_args]: `true` when optional argument list is present.
+/// - [args]: Argument list (empty when [has_args] is `false`).
+struct AstExprWithout { base: int, facet: SymId, has_args: bool, args: [AstCallArg] }
+
+/// Block expression payload (`{ stmts...; [tail] }`).
+///
+/// ## Fields
+/// - [stmts]: Statement IDs in source order.
+/// - [tail]: Optional tail expression ID (`-1` when absent).
+struct AstExprBlock { stmts: [int], tail: int }
+
+/// Conditional expression payload (`if cond then/block else ...`).
+///
+/// ## Fields
+/// - [cond]: Condition expression ID.
+/// - [then_branch]: Then-branch expression ID.
+/// - [else_branch]: Optional else-branch expression ID (`-1` when absent).
+struct AstExprIf { cond: int, then_branch: int, else_branch: int }
+
+/// Lambda expression payload (`(params) -> body`).
+///
+/// ## Fields
+/// - [params]: Lambda parameter list.
+/// - [body]: Body expression ID.
+struct AstExprLambda { params: [AstParam], body: int }
+
+/// Failure-handling expression payload (`expr else arms...`).
+///
+/// ## Fields
+/// - [expr]: Fallible inner expression ID.
+/// - [arms]: Ordered failure handler arms.
+struct AstExprElse { expr: int, arms: [AstElseArm] }
+
+/// Pattern match expression payload (`match scrutinee { arms... }`).
+///
+/// ## Fields
+/// - [scrutinee]: Scrutinee expression ID.
+/// - [arms]: Ordered match arms.
+struct AstExprMatch { scrutinee: int, arms: [AstMatchArm] }
+
+/// `for` comprehension expression payload.
+///
+/// ## Fields
+/// - [gens]: Generator clauses.
+/// - [guard]: Optional filter expression ID (`-1` when absent).
+/// - [body]: Comprehension body expression ID.
+struct AstExprFor { gens: [AstForGen], guard: int, body: int }
+
+/// Generation `loop` expression payload (`loop [t] { ... }`).
+///
+/// ## Fields
+/// - [step_var]: Optional generation index variable symbol.
+/// - [body]: Loop body expression ID.
+struct AstExprLoop { step_var: SymId | #none, body: int }
+
+/// Complete surface expression AST node (`zed_syntax::ast::Expr`).
+///
+/// ## Variants
+/// - [#exprInt]: Integer literal lexeme.
+/// - [#exprRat]: Rational literal lexeme.
+/// - [#exprFloat]: Float literal lexeme.
+/// - [#exprString]: Raw string literal lexeme.
+/// - [#exprStringInterp]: Interpolated string parts.
+/// - [#exprBool]: Boolean literal.
+/// - [#exprAtom]: Atom literal `#tag`.
+/// - [#exprName]: Identifier reference.
+/// - [#exprThis]: Method receiver `this`.
+/// - [#exprUnary]: Unary operator expression.
+/// - [#exprBinary]: Binary operator expression.
+/// - [#exprCall]: Call expression.
+/// - [#exprMethodCall]: Method or UFCS call.
+/// - [#exprMutMethodCall]: Mutating `*.` method call.
+/// - [#exprField]: Field or UFCS access.
+/// - [#exprSafeField]: Null-safe `?.` field access.
+/// - [#exprIndex]: Indexing `a[i]`.
+/// - [#exprInfixCall]: Backtick infix call.
+/// - [#exprReadFacet]: Facet read `e@facet`.
+/// - [#exprOpFunc]: Operator-as-function `(+)` etc.
+/// - [#exprTuple]: Tuple literal.
+/// - [#exprArray]: Array literal.
+/// - [#exprRecord]: Record literal.
+/// - [#exprParBool]: Parallel boolean expression.
+/// - [#exprAnnotated]: Annotated expression.
+/// - [#exprDisplay]: Set/map/empty display literal.
+/// - [#exprIs]: Type-test expression.
+/// - [#exprRange]: Range expression.
+/// - [#exprWith]: Record `with` update.
+/// - [#exprWithFacet]: Facet `with` attachment.
+/// - [#exprWithout]: Facet `without` removal.
+/// - [#exprBlock]: Block expression.
+/// - [#exprIf]: Conditional expression.
+/// - [#exprLambda]: Lambda expression.
+/// - [#exprElse]: Failure-handling `else` expression.
+/// - [#exprMatch]: Pattern match expression.
+/// - [#exprFor]: `for` comprehension.
+/// - [#exprLoop]: Generation `loop`.
+/// - [#exprError]: Error-recovery node.
+type AstExpr = #exprInt(SymId)
+  | #exprRat(SymId)
+  | #exprFloat(SymId)
+  | #exprString(SymId)
+  | #exprStringInterp([AstStringPart])
+  | #exprBool(bool)
+  | #exprAtom(SymId)
+  | #exprName(SymId)
+  | #exprThis
+  | #exprUnary(AstExprUnary)
+  | #exprBinary(AstExprBinary)
+  | #exprCall(AstExprCall)
+  | #exprMethodCall(AstExprMethodCall)
+  | #exprMutMethodCall(AstExprMethodCall)
+  | #exprField(AstExprField)
+  | #exprSafeField(AstExprField)
+  | #exprIndex(AstExprIndex)
+  | #exprInfixCall(AstExprInfixCall)
+  | #exprReadFacet(AstExprReadFacet)
+  | #exprOpFunc(BinOp)
+  | #exprTuple([int])
+  | #exprArray([int])
+  | #exprRecord([AstRecordField])
+  | #exprParBool(AstExprParBool)
+  | #exprAnnotated(AstExprAnnotated)
+  | #exprDisplay(AstDisplayExpr)
+  | #exprIs(AstExprIs)
+  | #exprRange(AstExprRange)
+  | #exprWith(AstExprWith)
+  | #exprWithFacet(AstExprWithFacet)
+  | #exprWithout(AstExprWithout)
+  | #exprBlock(AstExprBlock)
+  | #exprIf(AstExprIf)
+  | #exprLambda(AstExprLambda)
+  | #exprElse(AstExprElse)
+  | #exprMatch(AstExprMatch)
+  | #exprFor(AstExprFor)
+  | #exprLoop(AstExprLoop)
+  | #exprError;

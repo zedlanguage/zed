@@ -1,0 +1,251 @@
+//! Type side-table metadata, bracket/`where` refinements, and arrow-type hashing helpers backing
+//! `export_hash_ty`.
+//!
+//! Mirrors `hash_bracket_item`, `hash_type_refines`, `hash_type_side_tables_prefix`, and `hash_arrow_type`
+//! from `crates/zed-resolve/src/{export_hash_expr/data,export_hash_gen}.rs`.
+
+import hash.hasher.{FramedHasher};
+
+import resolve.deps.ast.{AstArena};
+
+import resolve.deps.ast_decl.{AstTypeBound, AstTypeFacet};
+
+import resolve.deps.ast_ops.{float_class_tag, range_kind_tag, refine_cmp_op_tag, refine_measure_tag};
+
+import resolve.deps.ast_stmt.{AstBracketRefineItem, AstTypeWhereRefine};
+
+import resolve.deps.ast_ty.{AstArrowParam};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.export_hash_common.{hash_call_args};
+
+import resolve.export_hash_core.{HashWork, push_hw};
+
+import span.types.{span_synthetic};
+
+/// Hashes a single `AstBracketRefineItem` inside a bracket refinement group.
+///
+/// ## Params
+/// - [item]: Bracket refinement item (`Cmp`, `FloatClass`, `Measure`, `Range`, `UnknownWord`).
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+local hash_bracket_item(item: AstBracketRefineItem, h: FramedHasher, work: [HashWork]) -> (
+  FramedHasher,
+  [HashWork],
+) = match item {
+  #brCmp(c) -> {
+    has_b = match c.binder { #none -> false, _ -> true };
+    h1 = h.write_tag(0x01).write_bool(has_b).write_u8(refine_cmp_op_tag(c.op));
+    (h1, push_hw(work, #hwExpr(c.rhs)))
+  },
+  #brFloatClass(fc) -> (h.write_tag(0x02).write_u8(float_class_tag(fc)), work),
+  #brMeasure(m) -> {
+    h0 = h.write_tag(0x03).write_u8(refine_measure_tag(m.measure));
+    match m.constraint {
+      #mcRange(r) -> {
+        h1 = h0.write_tag(0x01).write_u8(range_kind_tag(r.kind));
+        h2 = h1.write_bool(r.low >= 0).write_bool(r.high >= 0);
+        w1: [HashWork] = if r.high >= 0 then push_hw(work, #hwExpr(r.high)) else work;
+        w2: [HashWork] = if r.low >= 0 then push_hw(w1, #hwExpr(r.low)) else w1;
+        (h2, w2)
+      },
+      #mcCmp(c) -> {
+        h1 = h0.write_tag(0x02).write_u8(refine_cmp_op_tag(c.op));
+        (h1, push_hw(work, #hwExpr(c.rhs)))
+      },
+    }
+  },
+  #brRange(r) -> {
+    h1 = h.write_tag(0x04).write_u8(range_kind_tag(r.kind));
+    h2 = h1.write_bool(r.low >= 0).write_bool(r.high >= 0);
+    w1: [HashWork] = if r.high >= 0 then push_hw(work, #hwExpr(r.high)) else work;
+    w2: [HashWork] = if r.low >= 0 then push_hw(w1, #hwExpr(r.low)) else w1;
+    (h2, w2)
+  },
+  #brUnknownWord(_) -> (h.write_tag(0x05), work),
+};
+
+/// Hashes optional bracket and `where` refinements on type [id] under prefix tag `0x88`.
+///
+/// Emits zero bytes when neither side table contains an entry for [id].
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Type ID.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+hash_type_refines(arena: AstArena, id: int, h: FramedHasher, work: [HashWork]) -> (FramedHasher, [HashWork]) {
+  has_br = arena.type_bracket_map.contains(id);
+  has_wr = arena.type_where_map.contains(id);
+  if !has_br && !has_wr { (h, work) } else {
+    groups: [[AstBracketRefineItem]] = arena.type_bracket_map.get(id) else #notFound -> [];
+    wrs: [AstTypeWhereRefine] = arena.type_where_map.get(id) else #notFound -> [];
+    h0 = h.write_tag(0x88).write_u64(groups.len);
+    // Hash bracket refinement groups and items in forward order.
+    br_st = loop gi {
+      initial .ch = h0;
+      initial .cw = work;
+      while gi < groups.len;
+      grp: [AstBracketRefineItem] = groups[gi] else #outOfBounds -> [];
+      gh0 = ch.write_u64(grp.len);
+      gs = loop ii {
+        initial .ih = gh0;
+        initial .iw = cw;
+        while ii < grp.len;
+        item: AstBracketRefineItem = grp[ii] else #outOfBounds -> #brUnknownWord(SymId(raw: 0));
+        r = hash_bracket_item(item, ih, iw);
+        ih' = r[0];
+        iw' = r[1];
+      };
+      ch' = gs.ih;
+      cw' = gs.iw;
+    };
+    // Hash trailing `where` clauses in reverse order matching Rust `wrs.iter().rev()`.
+    h1 = br_st.ch.write_u64(wrs.len);
+    wr_st = loop wi {
+      initial .ch = h1;
+      initial .cw = br_st.cw;
+      while wi < wrs.len;
+      wr: AstTypeWhereRefine = wrs[wrs.len - 1 - wi]
+        else #outOfBounds -> AstTypeWhereRefine(binder: #none, pred: -1, span: span_synthetic());
+      match wr.binder {
+        #none -> {
+          ch' = ch.write_bool(false);
+          cw' = push_hw(cw, #hwExpr(wr.pred));
+        },
+        b -> {
+          ch' = ch.write_bool(true);
+          cw' = push_hw(
+            push_hw(push_hw(push_hw(cw, #hwPopScope), #hwExpr(wr.pred)), #hwBindLocal(b)),
+            #hwPushScope,
+          );
+        },
+      };
+    };
+    (wr_st.ch, wr_st.cw)
+  }
+}
+
+/// Hashes optional type side-table metadata (`0x87`) and refinements (`0x88`) before the base tag.
+///
+/// Emits zero bytes when no side-table entry is present for type [id].
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Type ID.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+hash_type_side_tables_prefix(
+  arena: AstArena,
+  id: int,
+  interner: StringInterner,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (FramedHasher, [HashWork]) {
+  ref_st = hash_type_refines(arena, id, h, work);
+  h_ref = ref_st[0];
+  w_ref = ref_st[1];
+  has_facets = arena.type_facets_map.contains(id);
+  has_bounds = arena.type_bounds_map.contains(id);
+  has_grammar = arena.type_grammar_map.contains(id);
+  any_tuple = arena.any_tuple_types.contains(id);
+  any_payload = arena.any_payload_atoms.contains(id);
+  if !has_facets && !has_bounds && !has_grammar && !any_tuple && !any_payload { (h_ref, w_ref) } else {
+    h0 = h_ref.write_tag(0x87).write_bool(any_tuple).write_bool(any_payload);
+    h1 = match arena.type_grammar_map.get(id) {
+      #notFound -> h0.write_bool(false),
+      g -> h0.write_bool(true).write_str(interner_resolve_or_empty(interner, g)),
+    };
+    // Hash attached facets and their call arguments in forward order.
+    facets: [AstTypeFacet] = arena.type_facets_map.get(id) else #notFound -> [];
+    h2 = h1.write_u64(facets.len);
+    f_st = loop i {
+      initial .ch = h2;
+      initial .cw = w_ref;
+      while i < facets.len;
+      f: AstTypeFacet = facets[i] else #outOfBounds -> AstTypeFacet(facet: SymId(raw: 0), args: []);
+      ch1 = ch.write_str(interner_resolve_or_empty(interner, f.facet));
+      r = hash_call_args(f.args, interner, ch1, cw);
+      ch' = r[0];
+      cw' = r[1];
+    };
+    // Hash bound names in forward order and schedule bound type IDs in reverse.
+    bounds: [AstTypeBound] = arena.type_bounds_map.get(id) else #notFound -> [];
+    h3 = loop i {
+      initial .ch = f_st.ch.write_u64(bounds.len);
+      while i < bounds.len;
+      b: AstTypeBound = bounds[i] else #outOfBounds -> AstTypeBound(name: SymId(raw: 0), bound: -1);
+      ch' = ch.write_str(interner_resolve_or_empty(interner, b.name));
+    }.ch;
+    w3 = loop i {
+      initial .cw = f_st.cw;
+      while i < bounds.len;
+      b: AstTypeBound = bounds[bounds.len - 1 - i]
+        else #outOfBounds -> AstTypeBound(name: SymId(raw: 0), bound: -1);
+      cw' = push_hw(cw, #hwType(b.bound));
+    }.cw;
+    (h3, w3)
+  }
+}
+
+/// Hashes `Type::Arrow` (`0x83` ordinary arrow, `0x86` bounded morphism `L .. U -> R`).
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Arrow type ID.
+/// - [params]: Domain parameters.
+/// - [partial]: `true` for partial arrow `->?`.
+/// - [ret]: Codomain return type ID.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+hash_arrow_type(
+  arena: AstArena,
+  id: int,
+  params: [AstArrowParam],
+  partial: bool,
+  ret: int,
+  interner: StringInterner,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (FramedHasher, [HashWork]) {
+  upper = arena.arrow_upper_map.get(id) else #notFound -> -1;
+  has_upper = arena.arrow_upper_map.contains(id);
+  h0 = h.write_tag(if has_upper then 0x86 else 0x83).write_bool(partial).write_u64(params.len);
+  // Write parameter metadata in forward order.
+  h1 = loop i {
+    initial .ch = h0;
+    while i < params.len;
+    p: AstArrowParam = params[i] else #outOfBounds -> AstArrowParam(name: #none, is_pos: false, ty: -1);
+    c0 = ch.write_bool(p.is_pos);
+    ch' = match p.name {
+      #none -> c0.write_bool(false),
+      nm -> c0.write_bool(true).write_str(interner_resolve_or_empty(interner, nm)),
+    };
+  }.ch;
+  // Schedule return type, optional upper domain bound, then parameter types in reverse.
+  w0 = push_hw(work, #hwType(ret));
+  w1: [HashWork] = if has_upper then push_hw(w0, #hwType(upper)) else w0;
+  w2 = loop i {
+    initial .cw = w1;
+    while i < params.len;
+    p: AstArrowParam = params[params.len - 1 - i]
+      else #outOfBounds -> AstArrowParam(name: #none, is_pos: false, ty: -1);
+    cw' = push_hw(cw, #hwType(p.ty));
+  }.cw;
+  (h1, w2)
+}

@@ -1,0 +1,296 @@
+//! Data-constructor, control-flow expression, and `DotBindMeta` alpha-hashing helpers backing
+//! `export_hash_expr`.
+//!
+//! Mirrors `crates/zed-resolve/src/export_hash_expr/data.rs` 1-to-1 with exact Rust discriminant tags and
+//! framing order.
+
+import hash.hasher.{FramedHasher};
+
+import resolve.deps.arr.{get_bool, get_int};
+
+import resolve.deps.ast_decl.{DotBindMeta, RecDestructField, dot_meta_target_exposed};
+
+import resolve.deps.ast_expr.{AstDisplayExpr, AstExpr, AstFieldUpdate, AstRecordField};
+
+import resolve.deps.ast_ops.{AstAnnot, AstParam, BindTarget, par_bool_op_tag, range_kind_tag};
+
+import resolve.deps.ast_stmt.{AstStmt};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.export_hash_common.{hash_call_args, hash_sym_slice};
+
+import resolve.export_hash_core.{HashBindParam, HashWork, dummy_annot, dummy_param, push_hw};
+
+import resolve.export_hash_gen.{hash_step_expr_match_for, hash_with_facet_expr, hash_without_expr};
+
+import span.types.{span_synthetic};
+
+/// Hashes `DisplayExpr` variants (`0x5A` empty, `0x68` set, `0x85` map).
+///
+/// ## Params
+/// - [display]: Display expression payload.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+local hash_display_expr(display: AstDisplayExpr, h: FramedHasher, work: [HashWork]) -> (
+  FramedHasher,
+  [HashWork],
+) = match display {
+  #dispEmpty -> (h.write_tag(0x5A), work),
+  #dispSet(items) -> {
+    // Distinct tag `0x68` (disjoint from `Expr::Block = 0x5B`).
+    h1 = h.write_tag(0x68).write_u64(items.len);
+    w1 = loop i {
+      initial .cw = work;
+      while i < items.len;
+      cw' = push_hw(cw, #hwExpr(get_int(items, items.len - 1 - i, -1)));
+    }.cw;
+    (h1, w1)
+  },
+  #dispMap(entries) -> {
+    // Distinct tag `0x85` (disjoint from `Expr::If = 0x5C`).
+    h1 = h.write_tag(0x85).write_u64(entries.len);
+    w1 = loop i {
+      initial .cw = work;
+      while i < entries.len;
+      kv = entries[entries.len - 1 - i] else #outOfBounds -> (-1, -1);
+      cw' = push_hw(push_hw(cw, #hwExpr(kv[1])), #hwExpr(kv[0]));
+    }.cw;
+    (h1, w1)
+  },
+};
+
+/// Hashes `Expr::Block` (`0x5B`), `Expr::If` (`0x5C`), `Expr::Lambda` (`0x5D`), and delegates
+/// `Else`/`Match`/`For`/`Loop`/`Error` to `hash_step_expr_match_for`.
+///
+/// ## Params
+/// - [expr]: Control-flow expression node.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+local hash_step_expr_ctrl(expr: AstExpr, h: FramedHasher, work: [HashWork]) -> (
+  FramedHasher,
+  [HashWork],
+) = match expr {
+  #exprBlock(b) -> {
+    h0 = h.write_tag(0x5B).write_u64(b.stmts.len).write_bool(b.tail >= 0);
+    w0 = push_hw(work, #hwPopScope);
+    w1: [HashWork] = if b.tail >= 0 then push_hw(w0, #hwExpr(b.tail)) else w0;
+    w2 = loop i {
+      initial .cw = w1;
+      while i < b.stmts.len;
+      cw' = push_hw(cw, #hwStmt(get_int(b.stmts, b.stmts.len - 1 - i, -1)));
+    }.cw;
+    (h0, push_hw(w2, #hwPushScope))
+  },
+  #exprIf(x) -> {
+    h0 = h.write_tag(0x5C).write_bool(x.else_branch >= 0);
+    w0: [HashWork] = if x.else_branch >= 0 then push_hw(work, #hwExpr(x.else_branch)) else work;
+    (h0, push_hw(push_hw(w0, #hwExpr(x.then_branch)), #hwExpr(x.cond)))
+  },
+  #exprLambda(x) -> {
+    h0 = h.write_tag(0x5D).write_u64(x.params.len);
+    w0 = push_hw(push_hw(work, #hwPopScope), #hwExpr(x.body));
+    st = loop i {
+      initial .ch = h0;
+      initial .cw = w0;
+      while i < x.params.len;
+      p: AstParam = x.params[x.params.len - 1 - i] else #outOfBounds -> dummy_param();
+      c0 = ch.write_bool(p.is_pos);
+      ch' = c0.write_bool(p.ty >= 0).write_bool(p.default_expr >= 0);
+      // Multi-param non-`is_pos` lambda params expose their names.
+      w1: [HashWork] = if !p.is_pos && x.params.len >= 2 {
+        push_hw(cw, #hwBindParam(HashBindParam(name: p.name, public_name: true)))
+      } else { push_hw(cw, #hwBindLocal(p.name)) };
+      w2: [HashWork] = if p.default_expr >= 0 then push_hw(w1, #hwExpr(p.default_expr)) else w1;
+      cw' = if p.ty >= 0 then push_hw(w2, #hwType(p.ty)) else w2;
+    };
+    (st.ch, push_hw(st.cw, #hwPushScope))
+  },
+  other -> hash_step_expr_match_for(other, h, work),
+};
+
+/// Hashes `Expr::Is`, `Expr::Range`, `Expr::With`, `Expr::WithFacet`, and `Expr::Without`.
+///
+/// ## Params
+/// - [expr]: Expression node.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+local hash_step_expr_range_with(
+  expr: AstExpr,
+  interner: StringInterner,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (FramedHasher, [HashWork]) = match expr {
+  #exprIs(x) -> (
+    h.write_tag(0x58).write_bool(x.negated),
+    push_hw(push_hw(work, #hwType(x.ty)), #hwExpr(x.expr)),
+  ),
+  #exprRange(x) -> {
+    h1 = h.write_tag(0x59).write_u8(range_kind_tag(x.kind)).write_bool(x.end >= 0);
+    w0: [HashWork] = if x.end >= 0 then push_hw(work, #hwExpr(x.end)) else work;
+    (h1, push_hw(w0, #hwExpr(x.start)))
+  },
+  #exprWith(x) -> {
+    // Distinct tag `0x66` (disjoint from `DisplayExpr::Empty = 0x5A`).
+    h0 = h.write_tag(0x66).write_u64(x.updates.len);
+    st = loop i {
+      initial .ch = h0;
+      initial .cw = work;
+      while i < x.updates.len;
+      u: AstFieldUpdate = x.updates[x.updates.len - 1 - i]
+        else #outOfBounds -> AstFieldUpdate(path: [], value: -1);
+      ch' = hash_sym_slice(u.path, interner, ch);
+      cw' = push_hw(cw, #hwExpr(u.value));
+    };
+    (st.ch, push_hw(st.cw, #hwExpr(x.base)))
+  },
+  #exprWithFacet(x) -> hash_with_facet_expr(x.base, x.facet, x.args, interner, h, work),
+  #exprWithout(x) -> hash_without_expr(x.base, x.facet, x.has_args, x.args, interner, h, work),
+  other -> hash_step_expr_ctrl(other, h, work),
+};
+
+/// Hashes data-constructor, parallel-bool, annotated, display, and control-flow expressions.
+///
+/// ## Params
+/// - [expr]: Expression node.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+hash_step_expr_data(expr: AstExpr, interner: StringInterner, h: FramedHasher, work: [HashWork]) -> (
+  FramedHasher,
+  [HashWork],
+) = match expr {
+  #exprTuple(items) -> {
+    h1 = h.write_tag(0x55).write_u64(items.len);
+    w1 = loop i {
+      initial .cw = work;
+      while i < items.len;
+      cw' = push_hw(cw, #hwExpr(get_int(items, items.len - 1 - i, -1)));
+    }.cw;
+    (h1, w1)
+  },
+  #exprArray(items) -> {
+    h1 = h.write_tag(0x56).write_u64(items.len);
+    w1 = loop i {
+      initial .cw = work;
+      while i < items.len;
+      cw' = push_hw(cw, #hwExpr(get_int(items, items.len - 1 - i, -1)));
+    }.cw;
+    (h1, w1)
+  },
+  #exprRecord(fields) -> {
+    h0 = h.write_tag(0x57).write_u64(fields.len);
+    st = loop i {
+      initial .ch = h0;
+      initial .cw = work;
+      while i < fields.len;
+      f: AstRecordField = fields[fields.len - 1 - i]
+        else #outOfBounds -> AstRecordField(name: SymId(raw: 0), value: -1, span: span_synthetic());
+      ch' = ch.write_str(interner_resolve_or_empty(interner, f.name));
+      cw' = if f.value >= 0 then push_hw(cw, #hwExpr(f.value)) else push_hw(cw, #hwNameRef(f.name));
+    };
+    (st.ch, st.cw)
+  },
+  #exprParBool(x) -> {
+    h1 = h.write_tag(0x86).write_u8(par_bool_op_tag(x.op)).write_u64(x.operands.len);
+    w1 = loop i {
+      initial .cw = work;
+      while i < x.operands.len;
+      cw' = push_hw(cw, #hwExpr(get_int(x.operands, x.operands.len - 1 - i, -1)));
+    }.cw;
+    (h1, w1)
+  },
+  #exprAnnotated(x) -> {
+    h0 = h.write_tag(0x87).write_u64(x.annots.len);
+    w0 = push_hw(work, #hwExpr(x.expr));
+    st = loop i {
+      initial .ch = h0;
+      initial .cw = w0;
+      while i < x.annots.len;
+      a: AstAnnot = x.annots[x.annots.len - 1 - i] else #outOfBounds -> dummy_annot();
+      ch1 = ch.write_str(interner_resolve_or_empty(interner, a.name));
+      res = hash_call_args(a.args, interner, ch1, cw);
+      ch' = res[0];
+      cw' = res[1];
+    };
+    (st.ch, st.cw)
+  },
+  #exprDisplay(d) -> hash_display_expr(d, h, work),
+  other -> hash_step_expr_range_with(other, interner, h, work),
+};
+
+/// Hashes `DotBindMeta` (`0x7A`) side-table framing for `DotAssign` statements.
+///
+/// ## Params
+/// - [meta]: Statement `DotBindMeta`.
+/// - [stmt]: Underlying `AstStmt`.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+///
+/// ## Returns
+/// Updated `FramedHasher`.
+hash_dot_bind_meta(
+  meta: DotBindMeta,
+  stmt: AstStmt,
+  interner: StringInterner,
+  h: FramedHasher,
+) -> FramedHasher {
+  h0 = h.write_tag(0x7A).write_u64(meta.exposed_targets.len);
+  h1 = loop i {
+    initial .ch = h0;
+    while i < meta.exposed_targets.len;
+    ch' = ch.write_bool(get_bool(meta.exposed_targets, i, false));
+  }.ch;
+  // Hash exposed target identifiers verbatim because they form part of the block's record type.
+  h2 = match stmt {
+    #stmtBind(sb) -> loop i {
+      initial .ch = h1;
+      while i < sb.targets.len;
+      t: BindTarget = sb.targets[i] else #outOfBounds -> #bindWild;
+      if dot_meta_target_exposed(meta, i) {
+        ch' = match t {
+          #bindName(sym) -> ch.write_str(interner_resolve_or_empty(interner, sym)),
+          #bindWild -> ch,
+        };
+      };
+    }.ch,
+    _ -> h1,
+  };
+  // Match exact Rust destructuring framing (`0` plain, `1` tuple, `2` record without len prefix).
+  h3 = match meta.destruct {
+    #destructPlain -> h2.write_tag(0),
+    #destructTuple(we) -> h2.write_tag(1).write_bool(we),
+    #destructRecord(rm) -> {
+      hr0 = h2.write_tag(2).write_bool(rm.whole_exposed);
+      loop i {
+        initial .ch = hr0;
+        while i < rm.fields.len;
+        f: RecDestructField = rm.fields[i]
+          else #outOfBounds -> RecDestructField(field: SymId(raw: 0), exposed: false);
+        c1 = ch.write_str(interner_resolve_or_empty(interner, f.field));
+        ch' = c1.write_bool(f.exposed);
+      }.ch
+    },
+  };
+  // Emit optional acknowledged port-push target bytes only when `ack_target` is present.
+  match meta.ack_target {
+    #none -> h3,
+    ack -> {
+      ha = h3.write_bool(true).write_bool(ack.exposed);
+      if ack.exposed then ha.write_str(interner_resolve_or_empty(interner, ack.sym)) else ha
+    },
+  }
+}

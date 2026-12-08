@@ -1,0 +1,318 @@
+//! Iterative expression traversal helpers for exhaustive AST import extraction (`zed/selfhost/resolve/`).
+//!
+//! Mirrors the expression worklist helpers (`step_expr`, `step_expr_ops`, `step_expr_colls`,
+//! `push_annot_args`, `push_call_args`) of `crates/zed-resolve/src/imports_walk.rs` 1-to-1 so
+//! `imports_walk.zed` stays cleanly under 500 LOC.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_expr};
+
+import resolve.deps.ast_expr.{
+  AstElseArm,
+  AstExpr,
+  AstFieldUpdate,
+  AstForGen,
+  AstMatchArm,
+  AstRecordField,
+  AstStringPart,
+};
+
+import resolve.deps.ast_ops.{AstAnnot, AstCallArg, AstParam};
+
+import resolve.deps.intern.{SymId};
+
+import span.types.{span_synthetic};
+
+/// Explicit LIFO worklist item for exhaustive AST import extraction.
+///
+/// ## Variants
+/// - [#impDecl]: Visit declaration raw `DeclId`.
+/// - [#impStmt]: Visit statement raw `StmtId`.
+/// - [#impExpr]: Visit expression raw `ExprId`.
+type ImpWork = #impDecl(int) | #impStmt(int) | #impExpr(int);
+
+/// Appends one [ImpWork] item onto [work], keeping the array strictly `[ImpWork]`.
+///
+/// ## Params
+/// - [work]: Active extraction stack.
+/// - [item]: Work item to push.
+///
+/// ## Returns
+/// Updated `[ImpWork]` stack.
+ipush(work: [ImpWork], item: ImpWork) -> [ImpWork] = work.push(item);
+
+/// Pushes raw expression IDs in [items] onto [work] in reverse order.
+///
+/// ## Params
+/// - [items]: Raw `ExprId` list in source order.
+/// - [work]: Active extraction stack.
+///
+/// ## Returns
+/// Updated `[ImpWork]` stack.
+push_imp_exprs_rev(
+  items: [int],
+  work: [ImpWork],
+) -> [ImpWork] = // Push the expressions last-first so the stack pops them in source order.
+loop {
+  initial idx = items.len;
+  initial .w: [ImpWork] = work;
+  while idx > 0;
+  ni = idx - 1;
+  w' = ipush(w, #impExpr(get_int(items, ni, 0)));
+  idx' = ni;
+}.w;
+
+/// Schedules explicit call argument value expressions onto [work] in source order.
+///
+/// ## Params
+/// - [args]: Call argument list.
+/// - [work]: Active extraction stack.
+///
+/// ## Returns
+/// Updated `[ImpWork]` stack.
+push_imp_call_args(args: [AstCallArg], work: [ImpWork]) -> [ImpWork] {
+  dummy = AstCallArg(label: #none, value: -1, span: span_synthetic());
+  // Push each call argument last-first for source-order pops.
+  loop {
+    initial idx = args.len;
+    initial .w: [ImpWork] = work;
+    while idx > 0;
+    ni = idx - 1;
+    arg: AstCallArg = args[ni] else #outOfBounds -> dummy;
+    if arg.value >= 0 {
+      w' = ipush(w, #impExpr(arg.value));
+    };
+    idx' = ni;
+  }.w
+}
+
+/// Schedules annotation argument expressions onto [work] in source order.
+///
+/// ## Params
+/// - [annots]: Annotation list.
+/// - [work]: Active extraction stack.
+///
+/// ## Returns
+/// Updated `[ImpWork]` stack.
+push_imp_annots(annots: [AstAnnot], work: [ImpWork]) -> [ImpWork] {
+  dummy = AstAnnot(name: SymId(raw: 0), has_parens: false, args: [], span: span_synthetic());
+  // Push each annotation last-first for source-order pops.
+  loop {
+    initial idx = annots.len;
+    initial .w: [ImpWork] = work;
+    while idx > 0;
+    ni = idx - 1;
+    a: AstAnnot = annots[ni] else #outOfBounds -> dummy;
+    w' = push_imp_call_args(a.args, w);
+    idx' = ni;
+  }.w
+}
+
+/// Schedules parameter default expressions onto [work] in source order.
+///
+/// ## Params
+/// - [params]: Parameter list.
+/// - [work]: Active extraction stack.
+///
+/// ## Returns
+/// Updated `[ImpWork]` stack.
+push_imp_param_defaults(params: [AstParam], work: [ImpWork]) -> [ImpWork] {
+  dummy = AstParam(name: SymId(raw: 0), is_pos: false, ty: -1, default_expr: -1, span: span_synthetic());
+  // Push each parameter default last-first; absent defaults are skipped.
+  loop {
+    initial idx = params.len;
+    initial .w: [ImpWork] = work;
+    while idx > 0;
+    ni = idx - 1;
+    p: AstParam = params[ni] else #outOfBounds -> dummy;
+    if p.default_expr >= 0 {
+      w' = ipush(w, #impExpr(p.default_expr));
+    };
+    idx' = ni;
+  }.w
+}
+
+/// Visits collection, record, update, and annotation expressions for import extraction.
+///
+/// ## Params
+/// - [expr]: Extracted `AstExpr` node.
+/// - [work]: Active extraction stack.
+///
+/// ## Returns
+/// Updated `[ImpWork]` stack.
+local step_imp_expr_colls(expr: AstExpr, work: [ImpWork]) -> [ImpWork] = match expr {
+  #exprTuple(items) -> push_imp_exprs_rev(items, work),
+  #exprArray(items) -> push_imp_exprs_rev(items, work),
+  #exprParBool(pb) -> push_imp_exprs_rev(pb.operands, work),
+  #exprDisplay(disp) -> match disp {
+    #dispEmpty -> work,
+    #dispSet(items) -> push_imp_exprs_rev(items, work),
+    // Push each map entry's key and value, last entry first.
+    #dispMap(entries) -> loop {
+      initial idx = entries.len;
+      initial .w: [ImpWork] = work;
+      while idx > 0;
+      ni = idx - 1;
+      kv = entries[ni] else #outOfBounds -> (0, 0);
+      w' = ipush(ipush(w, #impExpr(kv[1])), #impExpr(kv[0]));
+      idx' = ni;
+    }.w,
+  },
+  #exprRecord(fields) -> {
+    dummy = AstRecordField(name: SymId(raw: 0), value: -1, span: span_synthetic());
+    // Push each record field value last-first.
+    loop {
+      initial idx = fields.len;
+      initial .w: [ImpWork] = work;
+      while idx > 0;
+      ni = idx - 1;
+      f: AstRecordField = fields[ni] else #outOfBounds -> dummy;
+      if f.value >= 0 {
+        w' = ipush(w, #impExpr(f.value));
+      };
+      idx' = ni;
+    }.w
+  },
+  #exprWith(ew) -> {
+    dummy = AstFieldUpdate(path: [], value: 0);
+    upds: [AstFieldUpdate] = ew.updates;
+    // Push each `with` update value last-first.
+    w1 = loop {
+      initial idx = upds.len;
+      initial .w: [ImpWork] = work;
+      while idx > 0;
+      ni = idx - 1;
+      u: AstFieldUpdate = upds[ni] else #outOfBounds -> dummy;
+      w' = ipush(w, #impExpr(u.value));
+      idx' = ni;
+    }.w;
+    ipush(w1, #impExpr(ew.base))
+  },
+  #exprAnnotated(ann) -> push_imp_annots(ann.annots, ipush(work, #impExpr(ann.expr))),
+  _ -> work,
+};
+
+/// Visits call, operator, indexing, field, range, and string-interp expressions.
+///
+/// ## Params
+/// - [expr]: Extracted `AstExpr` node.
+/// - [work]: Active extraction stack.
+///
+/// ## Returns
+/// Updated `[ImpWork]` stack.
+local step_imp_expr_ops(expr: AstExpr, work: [ImpWork]) -> [ImpWork] = match expr {
+  #exprCall(c) -> ipush(push_imp_call_args(c.args, work), #impExpr(c.callee)),
+  #exprMethodCall(mc) -> ipush(push_imp_call_args(mc.args, work), #impExpr(mc.receiver)),
+  #exprMutMethodCall(mc) -> ipush(push_imp_call_args(mc.args, work), #impExpr(mc.receiver)),
+  #exprWithFacet(wf) -> ipush(push_imp_call_args(wf.args, work), #impExpr(wf.base)),
+  #exprWithout(wo) -> {
+    w1: [ImpWork] = if wo.has_args then push_imp_call_args(wo.args, work) else work;
+    ipush(w1, #impExpr(wo.base))
+  },
+  #exprBinary(b) -> ipush(ipush(work, #impExpr(b.rhs)), #impExpr(b.lhs)),
+  #exprInfixCall(ic) -> ipush(ipush(work, #impExpr(ic.rhs)), #impExpr(ic.lhs)),
+  #exprIndex(ix) -> ipush(ipush(work, #impExpr(ix.index)), #impExpr(ix.receiver)),
+  #exprUnary(u) -> ipush(work, #impExpr(u.operand)),
+  #exprIs(ei) -> ipush(work, #impExpr(ei.expr)),
+  #exprField(fl) -> ipush(work, #impExpr(fl.receiver)),
+  #exprSafeField(fl) -> ipush(work, #impExpr(fl.receiver)),
+  #exprReadFacet(rf) -> ipush(work, #impExpr(rf.receiver)),
+  #exprRange(rg) -> {
+    w1: [ImpWork] = if rg.end >= 0 then ipush(work, #impExpr(rg.end)) else work;
+    ipush(w1, #impExpr(rg.start))
+  },
+  // Push the interpolated parts last-first.
+  #exprStringInterp(parts) -> loop {
+    initial idx = parts.len;
+    initial .w: [ImpWork] = work;
+    while idx > 0;
+    ni = idx - 1;
+    pt: AstStringPart = parts[ni] else #outOfBounds -> #strLit(SymId(raw: 0));
+    w' = match pt { #strHole(h) -> ipush(w, #impExpr(h)), #strLit(_) -> w };
+    idx' = ni;
+  }.w,
+  other -> step_imp_expr_colls(other, work),
+};
+
+/// Visits one expression [expr_id], pushing block/control-flow children onto [work].
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [expr_id]: Raw `ExprId`.
+/// - [work]: Active extraction stack.
+///
+/// ## Returns
+/// Updated `[ImpWork]` stack.
+step_imp_expr(arena: AstArena, expr_id: int, work: [ImpWork]) -> [ImpWork] = match ast_expr(arena, expr_id) {
+  #none -> work,
+  expr -> match expr {
+    #exprBlock(blk) -> {
+      w1: [ImpWork] = if blk.tail >= 0 then ipush(work, #impExpr(blk.tail)) else work;
+      stmts: [int] = blk.stmts;
+      // Push the block's statements last-first, on top of the tail expression.
+      loop {
+        initial idx = stmts.len;
+        initial .w: [ImpWork] = w1;
+        while idx > 0;
+        ni = idx - 1;
+        w' = ipush(w, #impStmt(get_int(stmts, ni, 0)));
+        idx' = ni;
+      }.w
+    },
+    #exprLambda(lm) -> push_imp_param_defaults(lm.params, ipush(work, #impExpr(lm.body))),
+    #exprIf(ef) -> {
+      w1: [ImpWork] = if ef.else_branch >= 0 { ipush(work, #impExpr(ef.else_branch)) } else { work };
+      ipush(ipush(w1, #impExpr(ef.then_branch)), #impExpr(ef.cond))
+    },
+    #exprMatch(mt) -> {
+      dummy = AstMatchArm(pat: 0, guard: -1, body: 0, span: span_synthetic());
+      arms: [AstMatchArm] = mt.arms;
+      // Push each match arm last-first.
+      w1 = loop {
+        initial idx = arms.len;
+        initial .w: [ImpWork] = work;
+        while idx > 0;
+        ni = idx - 1;
+        arm: AstMatchArm = arms[ni] else #outOfBounds -> dummy;
+        wa = ipush(w, #impExpr(arm.body));
+        w' = if arm.guard >= 0 then ipush(wa, #impExpr(arm.guard)) else wa;
+        idx' = ni;
+      }.w;
+      ipush(w1, #impExpr(mt.scrutinee))
+    },
+    #exprElse(el) -> {
+      dummy = AstElseArm(pat: -1, body: 0, span: span_synthetic());
+      arms: [AstElseArm] = el.arms;
+      // Push each `else` arm body last-first.
+      w1 = loop {
+        initial idx = arms.len;
+        initial .w: [ImpWork] = work;
+        while idx > 0;
+        ni = idx - 1;
+        arm: AstElseArm = arms[ni] else #outOfBounds -> dummy;
+        w' = ipush(w, #impExpr(arm.body));
+        idx' = ni;
+      }.w;
+      ipush(w1, #impExpr(el.expr))
+    },
+    #exprFor(fr) -> {
+      dummy = AstForGen(binders: [], iter: 0, span: span_synthetic());
+      w1 = ipush(work, #impExpr(fr.body));
+      w2: [ImpWork] = if fr.guard >= 0 then ipush(w1, #impExpr(fr.guard)) else w1;
+      gens: [AstForGen] = fr.gens;
+      // Push each comprehension generator last-first, on top of the body.
+      loop {
+        initial idx = gens.len;
+        initial .w: [ImpWork] = w2;
+        while idx > 0;
+        ni = idx - 1;
+        g: AstForGen = gens[ni] else #outOfBounds -> dummy;
+        w' = ipush(w, #impExpr(g.iter));
+        idx' = ni;
+      }.w
+    },
+    #exprLoop(lp) -> ipush(work, #impExpr(lp.body)),
+    other -> step_imp_expr_ops(other, work),
+  },
+};

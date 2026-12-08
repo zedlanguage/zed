@@ -1,0 +1,289 @@
+//! Exhaustive iterative AST import extractor backing `imports.zed` and workspace topological-order
+//! construction (`zed/selfhost/resolve/`).
+//!
+//! Mirrors `extract_all_imports_from_ast`, `step_decl`, `push_spec_decl_exprs`, `push_index_keys`, and
+//! `step_stmt` in `crates/zed-resolve/src/imports_walk.rs` 1-to-1 with zero native recursion. Expression
+//! traversal lives in `imports_walk_expr.zed` and workspace registration lives in `imports_ws.zed`.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_decl, ast_decl_span, ast_stmt};
+
+import resolve.deps.ast_decl.{
+  AstDecl,
+  AstIfaceField,
+  AstInterfaceMember,
+  AstStructField,
+  AstStructFieldTyped,
+  AstTestCase,
+};
+
+import resolve.deps.ast_stmt.{AstBoundaryItem, AstIndexKey};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.imports.{import_decl_to_spec};
+
+import resolve.imports_walk_expr.{
+  ImpWork,
+  ipush,
+  push_imp_annots,
+  push_imp_call_args,
+  push_imp_exprs_rev,
+  push_imp_param_defaults,
+  step_imp_expr,
+};
+
+import resolve.unit_exports.{ImportSpec};
+
+import span.types.{span_synthetic};
+
+/// Schedules index-key iterables and index expressions onto [work] in source order.
+///
+/// ## Params
+/// - [keys]: Index key clauses.
+/// - [work]: Active extraction stack.
+///
+/// ## Returns
+/// Updated `[ImpWork]` stack.
+local push_imp_index_keys(
+  keys: [AstIndexKey],
+  work: [ImpWork],
+) -> [ImpWork] = // Push the index keys last-first so the stack pops them in source order.
+loop {
+  initial idx = keys.len;
+  initial .w: [ImpWork] = work;
+  while idx > 0;
+  ni = idx - 1;
+  k: AstIndexKey = keys[ni] else #outOfBounds -> #idxExpr(0);
+  w' = match k { #idxBound(bk) -> ipush(w, #impExpr(bk.iter)), #idxExpr(e) -> ipush(w, #impExpr(e)) };
+  idx' = ni;
+}.w;
+
+/// Schedules boundary and body expressions of an `IndexedDef` onto [work].
+///
+/// ## Params
+/// - [keys]: Definition index keys.
+/// - [value]: Body expression `ExprId`.
+/// - [boundaries]: Boundary clauses.
+/// - [work]: Active extraction stack.
+///
+/// ## Returns
+/// Updated `[ImpWork]` stack.
+local push_imp_indexed_def(
+  keys: [AstIndexKey],
+  value: int,
+  boundaries: [AstBoundaryItem],
+  work: [ImpWork],
+) -> [ImpWork] {
+  dummy = AstBoundaryItem(keys: [], value: 0, span: span_synthetic());
+  // Push each boundary expression last-first for source-order pops.
+  w1 = loop {
+    initial idx = boundaries.len;
+    initial .w: [ImpWork] = work;
+    while idx > 0;
+    ni = idx - 1;
+    b: AstBoundaryItem = boundaries[ni] else #outOfBounds -> dummy;
+    w' = push_imp_index_keys(b.keys, ipush(w, #impExpr(b.value)));
+    idx' = ni;
+  }.w;
+  push_imp_index_keys(keys, ipush(w1, #impExpr(value)))
+}
+
+/// Schedules expression subtrees inside `interface`, `law`, and `proof` declarations.
+///
+/// ## Params
+/// - [decl]: Specification declaration node.
+/// - [work]: Active extraction stack.
+///
+/// ## Returns
+/// Updated `[ImpWork]` stack.
+local push_spec_decl_exprs(decl: AstDecl, work: [ImpWork]) -> [ImpWork] = match decl {
+  #declInterface(iface) -> {
+    dummy: AstInterfaceMember = #ifField(AstIfaceField(name: SymId(raw: 0), ty: 0, span: span_synthetic()));
+    members: [AstInterfaceMember] = iface.members;
+    // Push each spec member's expressions last-first for source-order pops.
+    loop {
+      initial idx = members.len;
+      initial .w: [ImpWork] = work;
+      while idx > 0;
+      ni = idx - 1;
+      m: AstInterfaceMember = members[ni] else #outOfBounds -> dummy;
+      w' = match m { #ifLaw(lw) -> ipush(w, #impExpr(lw.body)), _ -> w };
+      idx' = ni;
+    }.w
+  },
+  #declLaw(lw) -> {
+    w1: [ImpWork] = if lw.proof_expr >= 0 then ipush(work, #impExpr(lw.proof_expr)) else work;
+    ipush(w1, #impExpr(lw.body))
+  },
+  #declProof(pr) -> ipush(work, #impExpr(pr.body)),
+  _ -> work,
+};
+
+/// Schedules inline test cases of a callable declaration onto [work] in source order.
+///
+/// ## Params
+/// - [tests]: Inline test cases.
+/// - [work]: Active extraction stack.
+///
+/// ## Returns
+/// Updated `[ImpWork]` stack.
+local push_imp_tests(tests: [AstTestCase], work: [ImpWork]) -> [ImpWork] {
+  dummy = AstTestCase(input: 0, expected: 0);
+  // Push each inline test case last-first for source-order pops.
+  loop {
+    initial idx = tests.len;
+    initial .w: [ImpWork] = work;
+    while idx > 0;
+    ni = idx - 1;
+    tc: AstTestCase = tests[ni] else #outOfBounds -> dummy;
+    w' = ipush(ipush(w, #impExpr(tc.expected)), #impExpr(tc.input));
+    idx' = ni;
+  }.w
+}
+
+/// Visits one declaration [decl_id], recording `#declImport` specs and pushing child work.
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [decl_id]: Raw `DeclId`.
+/// - [specs]: Extracted `ImportSpec` accumulator.
+/// - [work]: Active extraction stack.
+///
+/// ## Returns
+/// Pair `(updated_specs, updated_work)`.
+local step_imp_decl(arena: AstArena, decl_id: int, specs: [ImportSpec], work: [ImpWork]) -> (
+  [ImportSpec],
+  [ImpWork],
+) = match ast_decl(arena, decl_id) {
+  #none -> (specs, work),
+  decl -> match decl {
+    #declImport(imp) -> {
+      span = ast_decl_span(arena, decl_id);
+      (specs.push(import_decl_to_spec(imp.path, imp.kind, imp.pin, span)), work)
+    },
+    #declAnnotated(ann) -> (specs, push_imp_annots(ann.annots, ipush(work, #impDecl(ann.decl)))),
+    #declUnitAnnot(a) -> (specs, push_imp_call_args(a.args, work)),
+    #declFunction(fn_d) -> {
+      w1 = push_imp_tests(fn_d.tests, work);
+      (specs, push_imp_param_defaults(fn_d.params, ipush(w1, #impExpr(fn_d.body))))
+    },
+    #declMethod(md) -> {
+      w1 = push_imp_tests(md.tests, work);
+      (specs, push_imp_param_defaults(md.params, ipush(w1, #impExpr(md.body))))
+    },
+    #declStruct(st) -> {
+      dummy_sf: AstStructField = #sfTyped(
+        AstStructFieldTyped(
+          local_kw: false,
+          name: SymId(raw: 0),
+          ty: 0,
+          default_expr: -1,
+          span: span_synthetic(),
+        ),
+      );
+      fields: [AstStructField] = st.fields;
+      // Push each struct field last-first for source-order pops.
+      w1 = loop {
+        initial idx = fields.len;
+        initial .w: [ImpWork] = work;
+        while idx > 0;
+        ni = idx - 1;
+        f: AstStructField = fields[ni] else #outOfBounds -> dummy_sf;
+        w' = match f {
+          #sfTyped(tf) -> if tf.default_expr >= 0 { ipush(w, #impExpr(tf.default_expr)) } else { w },
+          #sfImport(_) -> w,
+        };
+        idx' = ni;
+      }.w;
+      (specs, w1)
+    },
+    #declBind(db) -> (specs, ipush(work, #impExpr(db.value))),
+    #declExpr(e) -> (specs, ipush(work, #impExpr(e))),
+    #declPush(ps) -> (specs, push_imp_exprs_rev(ps.target.keys, ipush(work, #impExpr(ps.value)))),
+    #declIndexedDef(ix) -> (specs, push_imp_indexed_def(ix.keys, ix.value, ix.boundaries, work)),
+    #declInterface(_) -> (specs, push_spec_decl_exprs(decl, work)),
+    #declLaw(_) -> (specs, push_spec_decl_exprs(decl, work)),
+    #declProof(_) -> (specs, push_spec_decl_exprs(decl, work)),
+    #declTypeAlias(_) -> (specs, work),
+    #declSignature(_) -> (specs, work),
+    #declError -> (specs, work),
+  },
+};
+
+/// Visits one statement [stmt_id] and pushes its child declarations/expressions onto [work].
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [stmt_id]: Raw `StmtId`.
+/// - [work]: Active extraction stack.
+///
+/// ## Returns
+/// Updated `[ImpWork]` stack.
+local step_imp_stmt(arena: AstArena, stmt_id: int, work: [ImpWork]) -> [ImpWork] = match ast_stmt(
+  arena,
+  stmt_id,
+) {
+  #none -> work,
+  stmt -> match stmt {
+    #stmtDecl(d) -> ipush(work, #impDecl(d)),
+    #stmtBind(sb) -> ipush(work, #impExpr(sb.value)),
+    #stmtWhile(e) -> ipush(work, #impExpr(e)),
+    #stmtUntil(e) -> ipush(work, #impExpr(e)),
+    #stmtExpr(e) -> ipush(work, #impExpr(e)),
+    #stmtPush(ps) -> push_imp_exprs_rev(ps.target.keys, ipush(work, #impExpr(ps.value))),
+    #stmtEmit(em) -> {
+      w1 = ipush(work, #impExpr(em.value));
+      match em.target { #none -> w1, t -> push_imp_exprs_rev(t.keys, w1) }
+    },
+    #stmtInitial(ini) -> {
+      w1 = ipush(work, #impExpr(ini.value));
+      match ini.target {
+        #initFrameBoundary(fb) -> push_imp_index_keys(fb.keys, w1),
+        #initIndexed(ix) -> push_imp_index_keys(ix.keys, w1),
+        _ -> w1,
+      }
+    },
+    #stmtIndexedDef(ix) -> push_imp_indexed_def(ix.keys, ix.value, ix.boundaries, work),
+    #stmtReturn(es) -> push_imp_exprs_rev(es, work),
+    #stmtBreak -> work,
+    #stmtError -> work,
+  },
+};
+
+/// Extracts ALL `ImportSpec` declarations in source order, including nested `import` declarations inside any
+/// block or sub-expression (strictly iterative, zero recursion).
+///
+/// ## Params
+/// - [arena]: Parsed unit `AstArena`.
+/// - [top_decls]: Top-level raw `DeclId`s in source order.
+///
+/// ## Returns
+/// All extracted `[ImportSpec]` declarations in source order.
+extract_all_imports_from_ast(arena: AstArena, top_decls: [int]) -> [ImportSpec] {
+  // Seed the stack with the top-level declarations, last-first.
+  seed = loop {
+    initial idx = top_decls.len;
+    initial .w: [ImpWork] = [];
+    while idx > 0;
+    ni = idx - 1;
+    w' = ipush(w, #impDecl(get_int(top_decls, ni, 0)));
+    idx' = ni;
+  }.w;
+  // Depth-first walk: pop one work item, record any import, push its children.
+  loop {
+    initial .specs: [ImportSpec] = [];
+    initial work: [ImpWork] = seed;
+    while work.len > 0;
+    popped = work.pop() else #empty -> ([], #impDecl(-1));
+    item: ImpWork = popped[1];
+    step = match item {
+      #impDecl(id) -> step_imp_decl(arena, id, specs, popped[0]),
+      #impStmt(id) -> (specs, step_imp_stmt(arena, id, popped[0])),
+      #impExpr(id) -> (specs, step_imp_expr(arena, id, popped[0])),
+    };
+    specs' = step[0];
+    work' = step[1];
+  }.specs
+}

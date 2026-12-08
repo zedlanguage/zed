@@ -1,0 +1,247 @@
+//! Core resolution error types and deterministic diagnostic ordering for `zed-resolve`.
+//!
+//! Mirrors the `ResolveError` enum and `sort_key` / `span` methods in `crates/zed-resolve/src/model.rs`
+//! 1-to-1, keeping every file under 500 LOC.
+
+import resolve.deps.intern.{SymId};
+
+import resolve.model.{DefId, Namespace, TypoSuggestion, UnitId};
+
+import span.types.{Span, span_cmp, span_synthetic};
+
+/// Payload for [#errUnresolvedName].
+///
+/// ## Fields
+/// - [name]: Unresolved identifier symbol.
+/// - [namespace]: Namespace searched (`value`, `type`, or `unit`).
+/// - [span]: Source span of the unresolved reference.
+/// - [suggestions]: Deterministic typo suggestions from `SpellingIndex`.
+struct ErrUnresolvedName { name: SymId, namespace: Namespace, span: Span, suggestions: [TypoSuggestion] }
+
+/// Payload for [#errDuplicateDef].
+///
+/// ## Fields
+/// - [name]: Conflicting symbol name.
+/// - [namespace]: Namespace of the conflict.
+/// - [first]: Source span of the original declaration.
+/// - [second]: Source span of the duplicate declaration.
+struct ErrDuplicateDef { name: SymId, namespace: Namespace, first: Span, second: Span }
+
+/// Payload for [#errPrivateItem].
+///
+/// ## Fields
+/// - [name]: Private item name.
+/// - [unit]: Owning unit short name symbol.
+/// - [span]: Source span of the import or qualified access.
+struct ErrPrivateItem { name: SymId, unit: SymId, span: Span }
+
+/// Payload for [#errUnknownUnit].
+///
+/// ## Fields
+/// - [path]: Dotted unit path segments.
+/// - [span]: Source span of the import declaration.
+struct ErrUnknownUnit { path: [SymId], span: Span }
+
+/// Payload for [#errUnknownImportItem].
+///
+/// ## Fields
+/// - [unit]: Target unit short name symbol.
+/// - [item]: Missing item name.
+/// - [span]: Source span of the selective import or qualified reference.
+/// - [suggestions]: Deterministic typo suggestions from the target unit's public exports.
+struct ErrUnknownImportItem { unit: SymId, item: SymId, span: Span, suggestions: [TypoSuggestion] }
+
+/// Payload for [#errAmbiguousName].
+///
+/// ## Fields
+/// - [name]: Ambiguous symbol name.
+/// - [span]: Source span of the conflicting import or reference.
+/// - [candidates]: Conflicting candidate definitions in deterministic order.
+struct ErrAmbiguousName { name: SymId, span: Span, candidates: [DefId] }
+
+/// Payload for [#errUnitImportCycle].
+///
+/// ## Fields
+/// - [cycle]: Elementary directed cycle `[u0, ..., uk, u0]`.
+/// - [names]: Interned unit names corresponding to [cycle].
+struct ErrUnitImportCycle { cycle: [UnitId], names: [SymId] }
+
+/// Payload for [#errMissingCapability].
+///
+/// ## Fields
+/// - [capability]: Required capability symbol.
+/// - [unit]: Importing unit missing the grant.
+/// - [span]: Source span of the import declaration.
+struct ErrMissingCapability { capability: SymId, unit: UnitId, span: Span }
+
+/// Payload for [#errUnusedBinding].
+///
+/// ## Fields
+/// - [name]: Unused binding symbol.
+/// - [span]: Source span of the binding site.
+struct ErrUnusedBinding { name: SymId, span: Span }
+
+/// Structured errors detected during lexical, overload, or unit-import resolution.
+///
+/// ## Variants
+/// - [#errDuplicateBinding]: Duplicate binding in legacy `ScopeStack` (rank `0`).
+/// - [#errUnboundName]: Unbound identifier in legacy `ScopeStack` (rank `1`).
+/// - [#errImportCycle]: Legacy `SymId` module import cycle (rank `2`).
+/// - [#errUnresolvedName]: Unresolved identifier with typo suggestions (rank `3`).
+/// - [#errDuplicateDef]: Conflicting non-overloadable defs in same scope (rank `4`).
+/// - [#errPrivateItem]: Attempt to import/access a `local` item (rank `5`).
+/// - [#errUnknownUnit]: Unknown imported unit path (rank `6`).
+/// - [#errUnknownImportItem]: Missing item in target unit exports (rank `7`).
+/// - [#errAmbiguousName]: Ambiguous name collision across imports (rank `8`).
+/// - [#errUnitImportCycle]: Elementary cycle in multi-unit import graph (rank `9`).
+/// - [#errMissingCapability]: Importer lacks capability required by imported unit (rank `10`).
+/// - [#errInvalidThis]: `this` used outside a method body (rank `11`).
+/// - [#errUnusedBinding]: Unread block or `local` binding per Invariant 18 (rank `12`).
+type ResolveError = #errDuplicateBinding(SymId)
+  | #errUnboundName(SymId)
+  | #errImportCycle(SymId)
+  | #errUnresolvedName(ErrUnresolvedName)
+  | #errDuplicateDef(ErrDuplicateDef)
+  | #errPrivateItem(ErrPrivateItem)
+  | #errUnknownUnit(ErrUnknownUnit)
+  | #errUnknownImportItem(ErrUnknownImportItem)
+  | #errAmbiguousName(ErrAmbiguousName)
+  | #errUnitImportCycle(ErrUnitImportCycle)
+  | #errMissingCapability(ErrMissingCapability)
+  | #errInvalidThis(Span)
+  | #errUnusedBinding(ErrUnusedBinding);
+
+/// Returns the primary source `Span` associated with [err].
+///
+/// ## Params
+/// - [err]: Resolution error.
+///
+/// ## Returns
+/// Primary source span (or synthetic span for graph-level/legacy errors).
+resolve_error_span(err: ResolveError) -> Span = match err {
+  #errDuplicateBinding(_) -> span_synthetic(),
+  #errUnboundName(_) -> span_synthetic(),
+  #errImportCycle(_) -> span_synthetic(),
+  #errUnresolvedName(e) -> e.span,
+  #errDuplicateDef(e) -> e.second,
+  #errPrivateItem(e) -> e.span,
+  #errUnknownUnit(e) -> e.span,
+  #errUnknownImportItem(e) -> e.span,
+  #errAmbiguousName(e) -> e.span,
+  #errUnitImportCycle(_) -> span_synthetic(),
+  #errMissingCapability(e) -> e.span,
+  #errInvalidThis(sp) -> sp,
+  #errUnusedBinding(e) -> e.span,
+};
+
+/// Returns `(variant_rank, primary_sym_raw)` for deterministic diagnostic ordering.
+///
+/// Matches `ResolveError::sort_key` (`0..=12`, sentinel `4294967295` for empty paths).
+///
+/// ## Params
+/// - [err]: Resolution error.
+///
+/// ## Returns
+/// Pair `(rank, primary_sym_raw)`.
+resolve_error_rank_sym(err: ResolveError) -> (int, int) {
+  u32_max = 4294967295;
+  // Empty unit-path or cycle-name lists use `u32::MAX` to match Rust `unwrap_or(u32::MAX)`.
+  match err {
+    #errDuplicateBinding(s) -> (0, s.raw),
+    #errUnboundName(s) -> (1, s.raw),
+    #errImportCycle(s) -> (2, s.raw),
+    #errUnresolvedName(e) -> (3, e.name.raw),
+    #errDuplicateDef(e) -> (4, e.name.raw),
+    #errPrivateItem(e) -> (5, e.name.raw),
+    #errUnknownUnit(e) -> {
+      first = if e.path.len > 0 { (e.path[0] else #outOfBounds -> SymId(raw: u32_max)).raw } else { u32_max };
+      (6, first)
+    },
+    #errUnknownImportItem(e) -> (7, e.item.raw),
+    #errAmbiguousName(e) -> (8, e.name.raw),
+    #errUnitImportCycle(e) -> {
+      first = if e.names.len > 0 { (e.names[0] else #outOfBounds -> SymId(raw: u32_max)).raw } else {
+        u32_max
+      };
+      (9, first)
+    },
+    #errMissingCapability(e) -> (10, e.capability.raw),
+    #errInvalidThis(_) -> (11, 0),
+    #errUnusedBinding(e) -> (12, e.name.raw),
+  }
+}
+
+/// Compares two [ResolveError] values by canonical `(span, variant_rank, primary_sym)`.
+///
+/// ## Params
+/// - [a]: Left error.
+/// - [b]: Right error.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+resolve_error_cmp(a: ResolveError, b: ResolveError) -> int {
+  sc = span_cmp(resolve_error_span(a), resolve_error_span(b));
+  if sc != 0 { sc } else {
+    ka = resolve_error_rank_sym(a);
+    kb = resolve_error_rank_sym(b);
+    if ka[0] != kb[0] { if ka[0] < kb[0] then -1 else 1 } else if ka[1] != kb[1] {
+      if ka[1] < kb[1] then -1 else 1
+    } else { 0 }
+  }
+}
+
+/// Stably sorts [errs] by canonical [resolve_error_cmp] in `O(n log n)`.
+///
+/// ## Params
+/// - [errs]: Unsorted resolution errors.
+///
+/// ## Returns
+/// Deterministically sorted error array.
+sort_resolve_errors(errs: [ResolveError]) -> [ResolveError] {
+  n = errs.len;
+  if n <= 1 { errs } else {
+    // Bottom-up merge sort guarantees `O(n log n)` worst-case and preserves tie order.
+    loop {
+      initial .cur = errs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [ResolveError] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        merged = loop {
+          initial i = lo;
+          initial j = mid;
+          initial .run: [ResolveError] = [];
+          while i < mid || j < hi;
+          if i < mid {
+            ea = cur[i] else #outOfBounds -> #errInvalidThis(span_synthetic());
+            if j >= hi {
+              run' = run.push(ea);
+              i' = i + 1;
+            } else {
+              eb = cur[j] else #outOfBounds -> #errInvalidThis(span_synthetic());
+              if resolve_error_cmp(ea, eb) <= 0 {
+                run' = run.push(ea);
+                i' = i + 1;
+              } else {
+                run' = run.push(eb);
+                j' = j + 1;
+              };
+            };
+          } else {
+            eb = cur[j] else #outOfBounds -> #errInvalidThis(span_synthetic());
+            run' = run.push(eb);
+            j' = j + 1;
+          };
+        }.run;
+        out' = out ++ merged;
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}

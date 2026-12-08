@@ -1,0 +1,159 @@
+//! Shared scope-aware reference-collection utilities backing `export_hash_refs*`.
+//!
+//! Mirrors `push_unshadowed`, `push_single_path`, `push_call_arg_refs`, `push_bind_targets`,
+//! `push_callable_refs`, `push_ref_law_scope`, and `push_ref_struct_laws` from
+//! `crates/zed-resolve/src/{export_hash_refs, walk_spec}.rs` 1-to-1.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast_decl.{AstStructLaw};
+
+import resolve.deps.ast_ops.{AstCallArg, AstParam, BindTarget};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.export_hash_core.{AlphaScope, RefWork, alpha_lookup, dummy_call_arg, dummy_param, push_rw};
+
+import span.types.{span_synthetic};
+
+/// Appends [sym] to [out] iff it is not shadowed in [alpha].
+///
+/// ## Params
+/// - [sym]: Referenced symbol.
+/// - [alpha]: Active `AlphaScope`.
+/// - [out]: Collected symbol buffer.
+///
+/// ## Returns
+/// Updated symbol buffer.
+push_unshadowed(sym: SymId, alpha: AlphaScope, out: [SymId]) -> [SymId] = if alpha_lookup(alpha, sym)
+  < 0 then out.push(sym) else out;
+
+/// Appends the single symbol of a 1-segment type [path] onto [out].
+///
+/// ## Params
+/// - [path]: Dotted type path.
+/// - [out]: Collected symbol buffer.
+///
+/// ## Returns
+/// Updated symbol buffer.
+push_single_path(path: [SymId], out: [SymId]) -> [SymId] = if path.len == 1 {
+  s = path[0] else #outOfBounds -> SymId(raw: 0);
+  out.push(s)
+} else { out };
+
+/// Schedules reference collection for call arguments [args] in reverse LIFO order.
+///
+/// ## Params
+/// - [args]: Call argument list.
+/// - [alpha]: Active `AlphaScope`.
+/// - [out]: Collected symbol buffer.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_out, updated_work)`.
+push_call_arg_refs(args: [AstCallArg], alpha: AlphaScope, out: [SymId], work: [RefWork]) -> (
+  [SymId],
+  [RefWork],
+) {
+  st = loop i {
+    initial .co = out;
+    initial .cw = work;
+    while i < args.len;
+    a: AstCallArg = args[args.len - 1 - i] else #outOfBounds -> dummy_call_arg();
+    if a.value >= 0 {
+      cw' = cw.push(#rwExpr(a.value));
+    } else {
+      co' = match a.label { #none -> co, lbl -> push_unshadowed(lbl, alpha, co) };
+    };
+  };
+  (st.co, st.cw)
+}
+
+/// Schedules `[#rwBind]` items for every named target in [targets] in reverse order.
+///
+/// ## Params
+/// - [targets]: Binding targets.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Updated `RefWork` stack.
+push_bind_targets_ref(targets: [BindTarget], work: [RefWork]) -> [RefWork] = loop i {
+  initial .cw = work;
+  while i < targets.len;
+  t: BindTarget = targets[targets.len - 1 - i] else #outOfBounds -> #bindWild;
+  cw' = match t { #bindName(s) -> cw.push(#rwBind(s)), #bindWild -> cw };
+}.cw;
+
+/// Schedules scope-aware reference collection for a callable's params, ret type, body, and proofs.
+///
+/// ## Params
+/// - [params]: Parameter declarations.
+/// - [ret_ty]: Optional return type ID (`-1` when absent).
+/// - [body]: Body expression ID.
+/// - [proofs]: Trailing proof expression IDs.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Updated `RefWork` stack.
+push_callable_refs(params: [AstParam], ret_ty: int, body: int, proofs: [int], work: [RefWork]) -> [RefWork] {
+  w0 = push_rw(work, #rwPopScope);
+  // Push trailing proofs in reverse so LIFO visits them in source order after body.
+  w1 = loop i {
+    initial .cw = w0;
+    while i < proofs.len;
+    cw' = push_rw(cw, #rwExpr(get_int(proofs, proofs.len - 1 - i, -1)));
+  }.cw;
+  w2 = push_rw(w1, #rwExpr(body));
+  w3: [RefWork] = if ret_ty >= 0 then push_rw(w2, #rwType(ret_ty)) else w2;
+  // Push each parameter's type and default BEFORE its own binder so shadowing matches resolver.
+  w4 = loop i {
+    initial .cw = w3;
+    while i < params.len;
+    p: AstParam = params[params.len - 1 - i] else #outOfBounds -> dummy_param();
+    c1 = push_rw(cw, #rwBind(p.name));
+    c2: [RefWork] = if p.default_expr >= 0 then push_rw(c1, #rwExpr(p.default_expr)) else c1;
+    cw' = if p.ty >= 0 then push_rw(c2, #rwType(p.ty)) else c2;
+  }.cw;
+  push_rw(w4, #rwPushScope)
+}
+
+/// Schedules reference collection for a law or proof scope (`params`, `body`, optional `proof_id`).
+///
+/// ## Params
+/// - [params]: Parameter list.
+/// - [body]: Predicate or proof body expression ID.
+/// - [proof_id]: Optional inline proof expression ID (`-1` when absent).
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Updated `RefWork` stack.
+push_ref_law_scope(params: [AstParam], body: int, proof_id: int, work: [RefWork]) -> [RefWork] {
+  w0 = push_rw(work, #rwPopScope);
+  w1: [RefWork] = if proof_id >= 0 then push_rw(w0, #rwExpr(proof_id)) else w0;
+  w2 = push_rw(w1, #rwExpr(body));
+  w3 = loop i {
+    initial .cw = w2;
+    while i < params.len;
+    p: AstParam = params[params.len - 1 - i] else #outOfBounds -> dummy_param();
+    c1 = push_rw(cw, #rwBind(p.name));
+    c2: [RefWork] = if p.default_expr >= 0 then push_rw(c1, #rwExpr(p.default_expr)) else c1;
+    cw' = if p.ty >= 0 then push_rw(c2, #rwType(p.ty)) else c2;
+  }.cw;
+  push_rw(w3, #rwPushScope)
+}
+
+/// Schedules reference collection for every attached `AstStructLaw` in reverse order.
+///
+/// ## Params
+/// - [laws]: Laws attached to a `struct` declaration.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Updated `RefWork` stack.
+push_ref_struct_laws(laws: [AstStructLaw], work: [RefWork]) -> [RefWork] = loop i {
+  initial .cw = work;
+  while i < laws.len;
+  lw: AstStructLaw = laws[laws.len - 1 - i]
+    else #outOfBounds -> AstStructLaw(name: SymId(raw: 0), params: [], body: -1, span: span_synthetic());
+  cw' = push_ref_law_scope(lw.params, lw.body, -1, cw);
+}.cw;

@@ -1,0 +1,459 @@
+//! Default-local / dot-exposed block binding, type-alias, and type-refinement scheduling helpers for
+//! `WalkCtx` (`zed/selfhost/resolve/`).
+//!
+//! Mirrors `crates/zed-resolve/src/walk_dot.rs` 1-to-1: enforces per-target dot-exposure `MustRead` rules on
+//! `initial`, `Decl::Bind`, `IndexedDef`, and acknowledged port pushes (`[.]ack = port <- v;`), plus
+//! arrow-parameter unnamed `where` bindings and bracket-refinement bound/word resolution.
+
+import resolve.deps.arr.{get_bool};
+
+import resolve.deps.ast_decl.{AckTarget};
+
+import resolve.deps.ast_ops.{AstTypeParamDecl, BindTarget};
+
+import resolve.deps.ast_stmt.{
+  AstBoundaryItem,
+  AstBracketRefineItem,
+  AstIndexKey,
+  AstInitTarget,
+  AstPushTarget,
+  AstTypeWhereRefine,
+};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.model.{DefId};
+
+import resolve.suggest_tier.{env_lookup_value_checked};
+
+import resolve.walk_bind.{ctx_bind_nested_type};
+
+import resolve.walk_ctx.{
+  WalkCtx,
+  Work,
+  WorkBindLocal,
+  arena_decl_ack_target,
+  arena_decl_dot_meta,
+  arena_stmt_ack_target,
+  arena_stmt_dot_meta,
+  arena_type_bracket_refines,
+  arena_type_where_refines,
+  ctx_is_dot_assign,
+};
+
+import resolve.walk_gen.{ctx_push_scoped_bind};
+
+import resolve.walk_push.{push_bind_decl, push_exprs_rev, wpush};
+
+import resolve.walk_push_gen.{push_indexed_def, push_initial};
+
+import resolve.walk_ref.{ctx_check_push_target_root};
+
+import resolve.walk_unused.{ctx_mark_resolution_read};
+
+import span.types.{Span, span_synthetic};
+
+/// Pushes an acknowledged port-push binder (`[.]ack = port <- v;`) in `DotAssign` mode.
+///
+/// ## Params
+/// - [dot_assign]: `true` when parsing in `SyntaxMode::DotAssign`.
+/// - [ack]: Optional `AckTarget` from `DotBindMeta`.
+/// - [span]: Statement or declaration source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated `[Work]` stack.
+local push_ack_opt(
+  dot_assign: bool,
+  ack: AckTarget | #none,
+  span: Span,
+  work: [Work],
+) -> [Work] = if !dot_assign { work } else {
+  match ack {
+    #none -> work,
+    target -> wpush(
+      work,
+      #workBindLocal(WorkBindLocal(target: #bindName(target.sym), span:, must_read: !target.exposed)),
+    ),
+  }
+};
+
+/// Binds an acknowledged port-push target on statement [stmt_id] in `DotAssign` mode.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [stmt_id]: Raw `StmtId` of `Stmt::Push`.
+/// - [span]: Statement source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated `[Work]` stack.
+ctx_push_stmt_ack_binding(ctx: WalkCtx, stmt_id: int, span: Span, work: [Work]) -> [Work] = push_ack_opt(
+  ctx_is_dot_assign(ctx),
+  arena_stmt_ack_target(ctx.arena, stmt_id),
+  span,
+  work,
+);
+
+/// Binds an acknowledged port-push target on declaration [decl_id] in `DotAssign` mode.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [decl_id]: Raw `DeclId` of `Decl::Push`.
+/// - [span]: Declaration source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated `[Work]` stack.
+ctx_push_decl_ack_binding(ctx: WalkCtx, decl_id: int, span: Span, work: [Work]) -> [Work] = push_ack_opt(
+  ctx_is_dot_assign(ctx),
+  arena_decl_ack_target(ctx.arena, decl_id),
+  span,
+  work,
+);
+
+/// Schedules a `Stmt::Initial`, enforcing `must_read` on bare (non-exposed) `Typed`/`Names` loop-state
+/// variables in `DotAssign` mode.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [stmt_id]: Raw `StmtId` of `Stmt::Initial`.
+/// - [target]: Initializer target variant.
+/// - [value]: Initializer expression `ExprId`.
+/// - [span]: Statement source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated `[Work]` stack.
+ctx_push_stmt_initial(
+  ctx: WalkCtx,
+  stmt_id: int,
+  target: AstInitTarget,
+  value: int,
+  span: Span,
+  work: [Work],
+) -> [Work] = if !ctx_is_dot_assign(ctx) { push_initial(target, value, span, work) } else {
+  exposed_flags: [bool] = match arena_stmt_dot_meta(ctx.arena, stmt_id) {
+    #none -> [],
+    m -> m.exposed_targets,
+  };
+  match target {
+    #initTyped(it) -> {
+      exposed = get_bool(exposed_flags, 0, false);
+      wpush(
+        wpush(
+          wpush(work, #workBindLocal(WorkBindLocal(target: #bindName(it.name), span:, must_read: !exposed))),
+          #workExpr(value),
+        ),
+        #workType(it.ty),
+      )
+    },
+    #initNames(names) -> {
+      w1 = loop {
+        initial idx = names.len;
+        initial .w: [Work] = work;
+        while idx > 0;
+        ni = idx - 1;
+        nm = names[ni] else #outOfBounds -> SymId(raw: 0);
+        exposed = get_bool(exposed_flags, ni, false);
+        w' = wpush(w, #workBindLocal(WorkBindLocal(target: #bindName(nm), span:, must_read: !exposed)));
+        idx' = ni;
+      }.w;
+      wpush(w1, #workExpr(value))
+    },
+    _ -> push_initial(target, value, span, work),
+  }
+};
+
+/// Schedules a `Decl::Bind`, preserving top-level behavior while applying per-target dot-exposure and
+/// primed-update rules to non-top bindings.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [decl_id]: Raw `DeclId`.
+/// - [local_kw]: Explicit `local` keyword flag.
+/// - [targets]: Binding targets in source order.
+/// - [ty]: Optional annotation `TypeId` (`-1` when absent).
+/// - [value]: Initializer expression `ExprId`.
+/// - [is_top]: `true` for unit top-level declarations.
+/// - [span]: Declaration source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_step_decl_bind(
+  ctx: WalkCtx,
+  decl_id: int,
+  local_kw: bool,
+  targets: [BindTarget],
+  ty: int,
+  value: int,
+  is_top: bool,
+  span: Span,
+  work: [Work],
+) -> (WalkCtx, [Work]) = if !is_top && ctx_is_dot_assign(ctx) {
+  exposed: [bool] = match arena_decl_dot_meta(ctx.arena, decl_id) { #none -> [], m -> m.exposed_targets };
+  ctx_push_scoped_bind(ctx, local_kw, targets, ty, value, true, exposed, span, work)
+} else { (ctx, push_bind_decl(targets, ty, value, is_top, span, work)) };
+
+/// Schedules a `Stmt::IndexedDef` or `Decl::IndexedDef` with `DotAssign` exposure rules.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [name]: Collection name symbol.
+/// - [keys]: Definition index keys.
+/// - [value]: Element expression `ExprId`.
+/// - [boundaries]: Boundary clauses.
+/// - [is_top]: `true` for top-level declarations.
+/// - [exposed_targets]: Per-target dot-exposure flags (empty when absent).
+/// - [span]: Definition source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated `[Work]` stack.
+ctx_step_indexed_def_with_meta(
+  ctx: WalkCtx,
+  name: SymId,
+  keys: [AstIndexKey],
+  value: int,
+  boundaries: [AstBoundaryItem],
+  is_top: bool,
+  exposed_targets: [bool],
+  span: Span,
+  work: [Work],
+) -> [Work] {
+  exposed = get_bool(exposed_targets, 0, false);
+  must_read = !is_top && ctx_is_dot_assign(ctx) && !exposed;
+  push_indexed_def(name, keys, value, boundaries, is_top, must_read, span, work)
+}
+
+/// Schedules a `Decl::Push`, binding any non-top `DotAssign` ack target and checking root.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [decl_id]: Raw `DeclId`.
+/// - [target]: Destination `AstPushTarget`.
+/// - [value]: Pushed expression `ExprId`.
+/// - [is_top]: `true` for top-level push declarations.
+/// - [span]: Declaration source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_step_decl_push(
+  ctx: WalkCtx,
+  decl_id: int,
+  target: AstPushTarget,
+  value: int,
+  is_top: bool,
+  span: Span,
+  work: [Work],
+) -> (WalkCtx, [Work]) {
+  w1: [Work] = if !is_top { ctx_push_decl_ack_binding(ctx, decl_id, span, work) } else { work };
+  w2 = push_exprs_rev(target.keys, wpush(w1, #workExpr(value)));
+  c1 = ctx_check_push_target_root(ctx, target.path, span);
+  (c1, w2)
+}
+
+/// Returns a synthetic `AstTypeParamDecl` fallback for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `AstTypeParamDecl`.
+local dummy_type_param() -> AstTypeParamDecl = AstTypeParamDecl(
+  name: SymId(raw: 0),
+  is_pos: false,
+  span: span_synthetic(),
+);
+
+/// Schedules a `Decl::TypeAlias` declaration (both top-level and block-local).
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [decl_id]: Raw `DeclId`.
+/// - [local_kw]: Explicit `local` keyword flag.
+/// - [name]: Type alias name symbol.
+/// - [type_params]: Generic type parameters.
+/// - [ty]: Alias target `TypeId`.
+/// - [is_top]: `true` when already pre-declared at unit top level.
+/// - [span]: Declaration source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_step_type_alias_decl(
+  ctx: WalkCtx,
+  decl_id: int,
+  local_kw: bool,
+  name: SymId,
+  type_params: [AstTypeParamDecl],
+  ty: int,
+  is_top: bool,
+  span: Span,
+  work: [Work],
+) -> (WalkCtx, [Work]) {
+  bound = if is_top {
+    owner_raw = if local_kw { match ctx.decl_defs.get(decl_id) { #notFound -> -1, d -> d.raw } } else { -1 };
+    (ctx, owner_raw)
+  } else { ctx_bind_nested_type(ctx, name, #dkType, local_kw, span, decl_id) };
+  owner_raw = bound[1];
+  w1: [Work] = if owner_raw >= 0 { wpush(work, #workLeaveDeclBody(DefId(raw: owner_raw))) } else { work };
+  w2 = wpush(wpush(w1, #workExitScope), #workType(ty));
+  w3 = loop {
+    initial idx = type_params.len;
+    initial .w: [Work] = w2;
+    while idx > 0;
+    ni = idx - 1;
+    tp: AstTypeParamDecl = type_params[ni] else #outOfBounds -> dummy_type_param();
+    w' = wpush(w, #workBindTypeParam(tp));
+    idx' = ni;
+  }.w;
+  w4 = wpush(w3, #workEnterScope(#skTypeAlias, span));
+  w5: [Work] = if owner_raw >= 0 { wpush(w4, #workEnterDeclBody(DefId(raw: owner_raw))) } else { w4 };
+  (bound[0], w5)
+}
+
+/// Returns a synthetic `AstTypeWhereRefine` fallback for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `AstTypeWhereRefine`.
+local dummy_where_refine() -> AstTypeWhereRefine = AstTypeWhereRefine(
+  binder: #none,
+  pred: 0,
+  span: span_synthetic(),
+);
+
+/// Schedules an arrow parameter type, binding [pname] when an unnamed `where` clause uses it.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [pname]: Optional arrow parameter name (`#none` when the parameter is unnamed).
+/// - [ty]: Parameter `TypeId`.
+/// - [span]: Arrow type source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated `[Work]` stack.
+ctx_push_arrow_param_type(
+  ctx: WalkCtx,
+  pname: SymId | #none,
+  ty: int,
+  span: Span,
+  work: [Work],
+) -> [Work] = match pname {
+  #none -> wpush(work, #workType(ty)),
+  name -> {
+    wrs = arena_type_where_refines(ctx.arena, ty);
+    has_unnamed = loop i {
+      initial .found = false;
+      while i < wrs.len && !found;
+      wr: AstTypeWhereRefine = wrs[i] else #outOfBounds -> dummy_where_refine();
+      is_none = match wr.binder { #none -> true, _ -> false };
+      if is_none {
+        found' = true;
+      };
+    }.found;
+    if has_unnamed {
+      wpush(
+        wpush(
+          wpush(wpush(work, #workExitScope), #workType(ty)),
+          #workBindLocal(WorkBindLocal(target: #bindName(name), span:, must_read: false)),
+        ),
+        #workEnterScope(#skBlock, span),
+      )
+    } else { wpush(work, #workType(ty)) }
+  },
+};
+
+/// Applies one bracket refinement item [item] to `(ctx, work)`.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [item]: Single `AstBracketRefineItem`.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+local step_bracket_refine_item(ctx: WalkCtx, item: AstBracketRefineItem, work: [Work]) -> (
+  WalkCtx,
+  [Work],
+) = match item {
+  #brCmp(cmp) -> (ctx, wpush(work, #workExpr(cmp.rhs))),
+  #brMeasure(m) -> match m.constraint {
+    #mcCmp(cc) -> (ctx, wpush(work, #workExpr(cc.rhs))),
+    #mcRange(rg) -> {
+      w1: [Work] = if rg.high >= 0 then wpush(work, #workExpr(rg.high)) else work;
+      (ctx, if rg.low >= 0 then wpush(w1, #workExpr(rg.low)) else w1)
+    },
+  },
+  #brRange(rg) -> {
+    w1: [Work] = if rg.high >= 0 then wpush(work, #workExpr(rg.high)) else work;
+    (ctx, if rg.low >= 0 then wpush(w1, #workExpr(rg.low)) else w1)
+  },
+  #brFloatClass(_) -> (ctx, work),
+  #brUnknownWord(name) -> match env_lookup_value_checked(ctx.env, name) {
+    #checkedValFound(env2, r) -> (ctx_mark_resolution_read(ctx with { env = env2 }, r), work),
+    #checkedValNone(env2) -> (ctx with { env = env2 }, work),
+    #checkedValAmbig(env2, _) -> (ctx with { env = env2 }, work),
+  },
+};
+
+/// Schedules bracket refinement bound expressions and `where` predicates attached to [type_id].
+///
+/// Also marks any `UnknownWord` bracket identifier read when it resolves to an active value.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [type_id]: Raw `TypeId`.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_push_type_refine_work(ctx: WalkCtx, type_id: int, work: [Work]) -> (WalkCtx, [Work]) {
+  wrs = arena_type_where_refines(ctx.arena, type_id);
+  // Schedule trailing `where` refinement clauses in reverse LIFO order.
+  w1 = loop {
+    initial idx = wrs.len;
+    initial .w: [Work] = work;
+    while idx > 0;
+    ni = idx - 1;
+    wr: AstTypeWhereRefine = wrs[ni] else #outOfBounds -> dummy_where_refine();
+    w' = match wr.binder {
+      #none -> wpush(w, #workExpr(wr.pred)),
+      binder -> wpush(
+        wpush(
+          wpush(wpush(w, #workExitScope), #workExpr(wr.pred)),
+          #workBindLocal(WorkBindLocal(target: #bindName(binder), span: wr.span, must_read: false)),
+        ),
+        #workEnterScope(#skBlock, wr.span),
+      ),
+    };
+    idx' = ni;
+  }.w;
+  // Schedule bracket refinement group expressions and mark resolved unknown words read.
+  groups = arena_type_bracket_refines(ctx.arena, type_id);
+  res = loop {
+    initial gi = groups.len;
+    initial .cur = ctx;
+    initial .w: [Work] = w1;
+    while gi > 0;
+    ng = gi - 1;
+    empty_g: [AstBracketRefineItem] = [];
+    group: [AstBracketRefineItem] = groups[ng] else #outOfBounds -> empty_g;
+    step = loop {
+      initial ii = group.len;
+      initial .c = cur;
+      initial .cw: [Work] = w;
+      while ii > 0;
+      nk = ii - 1;
+      item: AstBracketRefineItem = group[nk] else #outOfBounds -> #brFloatClass(#fFinite);
+      nxt = step_bracket_refine_item(c, item, cw);
+      c' = nxt[0];
+      cw' = nxt[1];
+      ii' = nk;
+    };
+    cur' = step.c;
+    w' = step.cw;
+    gi' = ng;
+  };
+  (res.cur, res.w)
+}

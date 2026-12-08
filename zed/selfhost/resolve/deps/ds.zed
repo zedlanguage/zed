@@ -1,0 +1,471 @@
+//! Flat CSR directed graphs, strictly iterative Tarjan SCC, and deterministic Kahn topological sort with
+//! elementary cycle extraction.
+//!
+//! Mirrors `crates/zed-ds/src/{graph,scc,topo}.rs` (`O(V + E)` CSR build and Tarjan SCC, `O((V + E) log V)`
+//! deterministic Kahn `topo_sort` with cycle witness extraction, zero native recursion, zero `RC=2` array
+//! copies).
+//!
+//! Temporary Wave-1 model of `crates/zed-ds`: the coordinator approved it as a declared temporary module
+//! until the pure-Zed `zed-ds` port lands on `main`. Wave-2 deletes this file and imports the real port
+//! instead.
+
+import resolve.deps.arr.{fill_bools, fill_ints, get_bool, get_int, set_bool_at, set_int_at};
+
+/// Flat Compressed Sparse Row directed graph (`offsets[u]..offsets[u+1]` slices [targets]).
+///
+/// ## Fields
+/// - [node_count]: Number of vertices `0..node_count`.
+/// - [offsets]: CSR offset array of length `node_count + 1`.
+/// - [targets]: Flattened destination vertex array.
+struct DiGraph { node_count: int, offsets: [int], targets: [int] }
+
+/// Edge-list builder for constructing a flat CSR [DiGraph] in `O(V + E)`.
+///
+/// ## Fields
+/// - [node_count]: Number of vertices.
+/// - [srcs]: Parallel edge source vertex IDs.
+/// - [dsts]: Parallel edge destination vertex IDs.
+struct DiGraphBuilder { node_count: int, srcs: [int], dsts: [int] }
+
+/// Output of iterative Tarjan strongly connected components analysis.
+///
+/// Components are emitted in reverse topological order (sinks/callees first), matching `zed_ds::tarjan_scc`.
+///
+/// ## Fields
+/// - [components]: Array of components, each listing its vertex IDs.
+/// - [component_of]: Dense map from vertex ID to its component index.
+struct SccResult { components: [[int]], component_of: [int] }
+
+/// Result of deterministic topological sort: either ordered vertex IDs or a cycle witness.
+///
+/// ## Variants
+/// - [#topoOk]: Dependency-first topological vertex order.
+/// - [#topoCycle]: Elementary directed cycle `[u0, u1, ..., uk, u0]`.
+type TopoResult = #topoOk([int]) | #topoCycle([int]);
+
+/// Creates a [DiGraphBuilder] with [node_count] vertices and no edges.
+///
+/// ## Params
+/// - [node_count]: Number of vertices (clamped at `0`).
+///
+/// ## Returns
+/// Empty [DiGraphBuilder].
+digraph_builder_new(node_count: int) -> DiGraphBuilder = DiGraphBuilder(
+  node_count: if node_count < 0 then 0 else node_count,
+  srcs: [],
+  dsts: [],
+);
+
+/// Appends directed edge `src -> dst` to [b].
+///
+/// ## Params
+/// - [b]: Active graph builder.
+/// - [src]: Source vertex index.
+/// - [dst]: Destination vertex index.
+///
+/// ## Returns
+/// Updated [DiGraphBuilder].
+digraph_add_edge(b: DiGraphBuilder, src: int, dst: int) -> DiGraphBuilder = b with {
+  srcs = b.srcs.push(src),
+  dsts = b.dsts.push(dst),
+};
+
+/// Materializes [b] into a flat CSR [DiGraph] in `O(V + E)`.
+///
+/// ## Params
+/// - [b]: Populated graph builder.
+///
+/// ## Returns
+/// Immutable CSR [DiGraph].
+digraph_build(b: DiGraphBuilder) -> DiGraph {
+  n = b.node_count;
+  m = if b.srcs.len < b.dsts.len then b.srcs.len else b.dsts.len;
+  // Pass 1: compute out-degree per vertex.
+  deg = loop i {
+    initial .d = fill_ints(n, 0);
+    while i < m;
+    u = get_int(b.srcs, i, -1);
+    v = get_int(b.dsts, i, -1);
+    if u >= 0 && u < n && v >= 0 && v < n {
+      d' = set_int_at(d, u, get_int(d, u, 0) + 1);
+    };
+  }.d;
+  // Pass 2: prefix-sum degrees into CSR offsets.
+  offs = loop u {
+    initial .acc = 0;
+    initial .off = fill_ints(n + 1, 0);
+    while u < n;
+    du = get_int(deg, u, 0);
+    off' = set_int_at(off, u, acc);
+    acc' = acc + du;
+  };
+  offsets = set_int_at(offs.off, n, offs.acc);
+  // Pass 3: scatter edge destinations into contiguous CSR target ranges.
+  scattered = loop i {
+    initial cursor = offsets;
+    initial .tgt = fill_ints(offs.acc, 0);
+    while i < m;
+    u = get_int(b.srcs, i, -1);
+    v = get_int(b.dsts, i, -1);
+    if u >= 0 && u < n && v >= 0 && v < n {
+      pos = get_int(cursor, u, 0);
+      tgt' = set_int_at(tgt, pos, v);
+      cursor' = set_int_at(cursor, u, pos + 1);
+    };
+  };
+  DiGraph(node_count: n, offsets:, targets: scattered.tgt)
+}
+
+/// Returns the inclusive start index of vertex [u]'s outgoing edges in [g].
+///
+/// ## Params
+/// - [g]: CSR graph.
+/// - [u]: Vertex index.
+///
+/// ## Returns
+/// Start offset in `g.targets`.
+digraph_edge_start(g: DiGraph, u: int) -> int = get_int(g.offsets, u, 0);
+
+/// Returns the exclusive end index of vertex [u]'s outgoing edges in [g].
+///
+/// ## Params
+/// - [g]: CSR graph.
+/// - [u]: Vertex index.
+///
+/// ## Returns
+/// Exclusive end offset in `g.targets`.
+digraph_edge_end(g: DiGraph, u: int) -> int = get_int(g.offsets, u + 1, 0);
+
+/// Mutable state threaded through iterative Tarjan SCC traversal.
+///
+/// ## Fields
+/// - [next_idx]: Next DFS discovery counter.
+/// - [index]: Discovery index per vertex (`-1` if unvisited).
+/// - [low]: Low-link value per vertex.
+/// - [on_stack]: Tarjan stack membership flags.
+/// - [tarjan_stack]: Active SCC candidate vertex stack.
+/// - [components]: Completed SCCs in reverse topological order.
+/// - [component_of]: Vertex-to-component mapping.
+local struct TarjanState {
+  next_idx: int,
+  index: [int],
+  low: [int],
+  on_stack: [bool],
+  tarjan_stack: [int],
+  components: [[int]],
+  component_of: [int],
+}
+
+/// Pops one completed strongly connected component rooted at [root_u] from [s].
+///
+/// ## Params
+/// - [s]: Active Tarjan state.
+/// - [root_u]: Component root vertex where `low[root_u] == index[root_u]`.
+///
+/// ## Returns
+/// Updated [TarjanState] with the popped component recorded.
+local tarjan_pop_component(s: TarjanState, root_u: int) -> TarjanState {
+  comp_id = s.components.len;
+  popped = loop {
+    initial .ts = s.tarjan_stack;
+    initial .ons = s.on_stack;
+    initial .comp_of = s.component_of;
+    initial .comp: [int] = [];
+    initial done = false;
+    while !done && ts.len > 0;
+    p = ts.pop() else #empty -> ([], -1);
+    w = p[1];
+    ts' = p[0];
+    ons' = set_bool_at(ons, w, false);
+    comp_of' = set_int_at(comp_of, w, comp_id);
+    comp' = comp.push(w);
+    if w == root_u {
+      done' = true;
+    };
+  };
+  s with {
+    tarjan_stack = popped.ts,
+    on_stack = popped.ons,
+    component_of = popped.comp_of,
+    components = s.components.push(popped.comp),
+  }
+}
+
+/// Runs strictly iterative Tarjan SCC from root [start] updating [st] in `O(V + E)`.
+///
+/// ## Params
+/// - [g]: Input CSR directed graph.
+/// - [start]: Unvisited start vertex.
+/// - [st]: Running Tarjan state.
+///
+/// ## Returns
+/// Updated [TarjanState] after exploring everything reachable from [start].
+local tarjan_dfs_from(g: DiGraph, start: int, st: TarjanState) -> TarjanState {
+  // Seed DFS with `start` discovered at `next_idx` and edge cursor at `offsets[start]`.
+  st0 = st with {
+    next_idx = st.next_idx + 1,
+    index = set_int_at(st.index, start, st.next_idx),
+    low = set_int_at(st.low, start, st.next_idx),
+    on_stack = set_bool_at(st.on_stack, start, true),
+    tarjan_stack = st.tarjan_stack.push(start),
+  };
+  loop {
+    initial .s = st0;
+    initial frames_u: [int] = [start];
+    initial frames_e: [int] = [digraph_edge_start(g, start)];
+    while frames_u.len > 0;
+    top_i = frames_u.len - 1;
+    u = get_int(frames_u, top_i, 0);
+    e = get_int(frames_e, top_i, 0);
+    if e < digraph_edge_end(g, u) {
+      // Advance current frame's edge cursor before examining neighbor `v`.
+      fe1 = set_int_at(frames_e, top_i, e + 1);
+      v = get_int(g.targets, e, 0);
+      if get_int(s.index, v, -1) < 0 {
+        // Tree edge: discover `v` and push a new DFS frame.
+        ni = s.next_idx;
+        s' = s with {
+          next_idx = ni + 1,
+          index = set_int_at(s.index, v, ni),
+          low = set_int_at(s.low, v, ni),
+          on_stack = set_bool_at(s.on_stack, v, true),
+          tarjan_stack = s.tarjan_stack.push(v),
+        };
+        frames_u' = frames_u.push(v);
+        frames_e' = fe1.push(digraph_edge_start(g, v));
+      } else {
+        // Back/cross edge: relax `low[u]` when `v` is still on Tarjan's stack.
+        if get_bool(s.on_stack, v, false) {
+          iv = get_int(s.index, v, 0);
+          if iv < get_int(s.low, u, 0) {
+            s' = s with { low = set_int_at(s.low, u, iv) };
+          };
+        };
+        frames_e' = fe1;
+      };
+    } else {
+      // Post-order for `u`: pop frame, emit SCC if root, propagate low-link to parent.
+      pu = frames_u.pop() else #empty -> ([], 0);
+      pe = frames_e.pop() else #empty -> ([], 0);
+      frames_u' = pu[0];
+      frames_e' = pe[0];
+      s_post = if get_int(s.low, u, 0) == get_int(s.index, u, 0) { tarjan_pop_component(s, u) } else { s };
+      if pu[0].len > 0 {
+        parent = get_int(pu[0], pu[0].len - 1, 0);
+        lu = get_int(s_post.low, u, 0);
+        s' = if lu < get_int(s_post.low, parent, 0) {
+          s_post with { low = set_int_at(s_post.low, parent, lu) }
+        } else { s_post };
+      } else {
+        s' = s_post;
+      };
+    };
+  }.s
+}
+
+/// Computes strongly connected components of [g] in `O(V + E)` without native recursion.
+///
+/// ## Params
+/// - [g]: CSR directed graph.
+///
+/// ## Returns
+/// [SccResult] with components in reverse topological order.
+tarjan_scc(g: DiGraph) -> SccResult {
+  n = g.node_count;
+  init_st = TarjanState(
+    next_idx: 0,
+    index: fill_ints(n, -1),
+    low: fill_ints(n, 0),
+    on_stack: fill_bools(n, false),
+    tarjan_stack: [],
+    components: [],
+    component_of: fill_ints(n, 0),
+  );
+  fin = loop u {
+    initial .s = init_st;
+    while u < n;
+    if get_int(s.index, u, -1) < 0 {
+      s' = tarjan_dfs_from(g, u, s);
+    };
+  }.s;
+  SccResult(components: fin.components, component_of: fin.component_of)
+}
+
+/// Pushes [val] into a binary min-heap [heap] in `O(log n)`.
+///
+/// ## Params
+/// - [heap]: Min-heap integer array.
+/// - [val]: Vertex ID to insert.
+///
+/// ## Returns
+/// Updated min-heap.
+local min_heap_push(heap: [int], val: int) -> [int] {
+  h0 = heap.push(val);
+  loop {
+    initial .h = h0;
+    initial idx = h0.len - 1;
+    while idx > 0;
+    parent = (idx - 1) div 2;
+    pv = get_int(h, parent, 0);
+    cv = get_int(h, idx, 0);
+    if cv < pv {
+      h1 = set_int_at(h, parent, cv);
+      h' = set_int_at(h1, idx, pv);
+      idx' = parent;
+    } else {
+      idx' = 0;
+    };
+  }.h
+}
+
+/// Pops the minimum vertex ID from non-empty min-heap [heap] in `O(log n)`.
+///
+/// ## Params
+/// - [heap]: Non-empty min-heap array.
+///
+/// ## Returns
+/// Pair `(remaining_heap, min_val)`.
+local min_heap_pop(heap: [int]) -> ([int], int) {
+  top = get_int(heap, 0, 0);
+  popped = heap.pop() else #empty -> ([], 0);
+  if popped[0].len == 0 { ([], top) } else {
+    h0 = set_int_at(popped[0], 0, popped[1]);
+    n = h0.len;
+    sifted = loop {
+      initial .h = h0;
+      initial i = 0;
+      initial done = false;
+      while !done;
+      l = 2 * i + 1;
+      r = l + 1;
+      sm0 = if l < n && get_int(h, l, 0) < get_int(h, i, 0) then l else i;
+      sm = if r < n && get_int(h, r, 0) < get_int(h, sm0, 0) then r else sm0;
+      if sm != i {
+        vi = get_int(h, i, 0);
+        vs = get_int(h, sm, 0);
+        h1 = set_int_at(h, i, vs);
+        h' = set_int_at(h1, sm, vi);
+        i' = sm;
+      } else {
+        done' = true;
+      };
+    }.h;
+    (sifted, top)
+  }
+}
+
+/// Extracts an elementary directed cycle from the remaining non-zero-indegree subgraph.
+///
+/// ## Params
+/// - [g]: CSR graph containing at least one cycle.
+/// - [indeg]: Residual in-degree array from Kahn's algorithm.
+///
+/// ## Returns
+/// Elementary directed cycle `[u0, u1, ..., uk, u0]`.
+local extract_elementary_cycle(g: DiGraph, indeg: [int]) -> [int] {
+  n = g.node_count;
+  // Start at the smallest vertex that still has positive residual in-degree.
+  start = loop u {
+    initial .found = 0;
+    initial done = false;
+    while u < n && !done;
+    if get_int(indeg, u, 0) > 0 {
+      found' = u;
+      done' = true;
+    };
+  }.found;
+  // Walk outgoing edges restricted to positive-indegree vertices until a vertex repeats.
+  walk = loop {
+    initial cur = start;
+    initial pos = fill_ints(n, -1);
+    initial .path: [int] = [];
+    initial .closed_at = -1;
+    while closed_at < 0 && path.len <= n;
+    seen = get_int(pos, cur, -1);
+    if seen >= 0 {
+      closed_at' = seen;
+    } else {
+      pos' = set_int_at(pos, cur, path.len);
+      path' = path.push(cur);
+      e_s = digraph_edge_start(g, cur);
+      e_e = digraph_edge_end(g, cur);
+      // Pick the first outgoing neighbor still in the cyclic core.
+      nxt = loop {
+        initial e = e_s;
+        initial .pick = cur;
+        initial hit = false;
+        while e < e_e && !hit;
+        v = get_int(g.targets, e, cur);
+        if get_int(indeg, v, 0) > 0 {
+          pick' = v;
+          hit' = true;
+        };
+        e' = e + 1;
+      }.pick;
+      cur' = nxt;
+    };
+  };
+  c_start = if walk.closed_at < 0 then 0 else walk.closed_at;
+  core = walk.path.slice(c_start, walk.path.len);
+  core.push(get_int(core, 0, start))
+}
+
+/// Computes deterministic lexicographically smallest topological order of [g] in `O((V + E) log V)`.
+///
+/// Returns `[#topoCycle]` with an exact elementary cycle witness if [g] contains any cycle.
+///
+/// ## Params
+/// - [g]: CSR directed graph.
+///
+/// ## Returns
+/// `[#topoOk]` with ordered vertices, or `[#topoCycle]` with an elementary cycle.
+topo_sort(g: DiGraph) -> TopoResult {
+  n = g.node_count;
+  // Compute initial vertex in-degrees in `O(E)`.
+  indeg0 = loop e {
+    initial .d = fill_ints(n, 0);
+    while e < g.targets.len;
+    v = get_int(g.targets, e, -1);
+    if v >= 0 && v < n {
+      d' = set_int_at(d, v, get_int(d, v, 0) + 1);
+    };
+  }.d;
+  // Seed deterministic min-heap with all zero-indegree vertices.
+  heap0 = loop u {
+    initial .h: [int] = [];
+    while u < n;
+    if get_int(indeg0, u, 0) == 0 {
+      h' = min_heap_push(h, u);
+    };
+  }.h;
+  // Repeatedly pop smallest ready vertex and decrement neighbors' in-degrees.
+  res = loop {
+    initial h = heap0;
+    initial .indeg = indeg0;
+    initial .order: [int] = [];
+    while h.len > 0;
+    popped = min_heap_pop(h);
+    u = popped[1];
+    order' = order.push(u);
+    e_s = digraph_edge_start(g, u);
+    e_e = digraph_edge_end(g, u);
+    step = loop {
+      initial e = e_s;
+      initial .cur_h = popped[0];
+      initial .cur_d = indeg;
+      while e < e_e;
+      v = get_int(g.targets, e, -1);
+      if v >= 0 && v < n {
+        nd = get_int(cur_d, v, 0) - 1;
+        cur_d' = set_int_at(cur_d, v, nd);
+        if nd == 0 {
+          cur_h' = min_heap_push(cur_h, v);
+        };
+      };
+      e' = e + 1;
+    };
+    h' = step.cur_h;
+    indeg' = step.cur_d;
+  };
+  if res.order.len == n { #topoOk(res.order) } else { #topoCycle(extract_elementary_cycle(g, res.indeg)) }
+}

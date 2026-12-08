@@ -1,0 +1,271 @@
+//! Cached UFCS overload-set lookup and lazy `O(L)` `SpellingIndex` typo suggestions for `LexicalEnv`.
+//!
+//! Mirrors the UFCS lookup and typo-suggestion methods of `crates/zed-resolve/src/suggest.rs` 1-to-1.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.intern.{
+  StringInterner,
+  SymId,
+  SymSet,
+  interner_resolve,
+  sym_set_contains,
+  sym_set_new,
+  sym_set_sorted,
+};
+
+import resolve.deps.spelling.{
+  SpellingIndex,
+  SpellingSuggestion,
+  spelling_index_insert,
+  spelling_index_new,
+  spelling_query,
+};
+
+import resolve.model.{DefId, OverloadSetId, ScopeId, TypoSuggestion};
+
+import resolve.overload.{overload_intern_pair, overload_intern_prefix, overload_list_slice};
+
+import resolve.overload_arena.{overload_candidates_of};
+
+import resolve.overload_slice.{candidate_view_new, candidate_view_to_vec};
+
+import resolve.scopes_types.{LexicalEnv, UfcsCacheEntry, val_entry_new};
+
+/// Finds the innermost overloadable non-ambiguous value chain `(list_id, len)` for [name].
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [name]: Symbol name.
+///
+/// ## Returns
+/// `(list_id, len)`, or `(-1, 0)` when none exists.
+local overloadable_value_chain(env: LexicalEnv, name: SymId) -> (int, int) = match env.val_stacks.get(
+  name.raw,
+) {
+  #notFound -> (-1, 0),
+  // Search the value stack from the innermost entry outward for an overloadable, unambiguous chain.
+  st -> loop {
+    initial idx = st.len;
+    initial .res = (-1, 0);
+    while idx > 0 && res[0] < 0;
+    ni = idx - 1;
+    e = st[ni] else #outOfBounds -> val_entry_new(ScopeId(raw: 0), -1, 0, false);
+    if e.overloadable && !e.ambiguous {
+      res' = (e.list_id, e.len);
+    };
+    idx' = ni;
+  }.res,
+};
+
+/// Returns the active method chain `(list_id, len)` for [method_name], or `(-1, 0)`.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [method_name]: Method symbol.
+///
+/// ## Returns
+/// `(list_id, len)`, or `(-1, 0)`.
+local method_chain(env: LexicalEnv, method_name: SymId) -> (int, int) = match env.methods_by_name.get(
+  method_name.raw,
+) {
+  #notFound -> (-1, 0),
+  st -> if st.len == 0 { (-1, 0) } else { st[st.len - 1] else #outOfBounds -> (-1, 0) },
+};
+
+/// Interns and caches the canonical UFCS candidate set for [method_name] in `O(1)` amortized.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [method_name]: Method or free-function name after `.`.
+///
+/// ## Returns
+/// Pair `(updated_env, OverloadSetId | #none)`.
+env_lookup_ufcs_set(env: LexicalEnv, method_name: SymId) -> (LexicalEnv, OverloadSetId | #none) {
+  cm = method_chain(env, method_name);
+  cv = overloadable_value_chain(env, method_name);
+  hit = match env.cached_ufcs.get(method_name.raw) {
+    #notFound -> (-1, false),
+    c -> if c.m_list == cm[0] && c.m_len == cm[1] && c.v_list == cv[0] && c.v_len == cv[1] {
+      (c.set_id, true)
+    } else { (-1, false) },
+  };
+  if hit[1] { (env, if hit[0] >= 0 then OverloadSetId(raw: hit[0]) else #none) } else {
+    interned = if cm[0] < 0 && cv[0] < 0 { (env.overloads, -1) } else if cm[0] < 0 {
+      r = overload_intern_prefix(env.overloads, method_name, cv[0], cv[1]);
+      (r[0], r[1].raw)
+    } else if cv[0] < 0 {
+      r = overload_intern_prefix(env.overloads, method_name, cm[0], cm[1]);
+      (r[0], r[1].raw)
+    } else {
+      r = overload_intern_pair(env.overloads, method_name, cm[0], cm[1], cv[0], cv[1]);
+      (r[0], r[1].raw)
+    };
+    entry = UfcsCacheEntry(m_list: cm[0], m_len: cm[1], v_list: cv[0], v_len: cv[1], set_id: interned[1]);
+    next_env = env with {
+      overloads = interned[0],
+      cached_ufcs = env.cached_ufcs.set(method_name.raw, entry),
+    };
+    (next_env, if interned[1] >= 0 then OverloadSetId(raw: interned[1]) else #none)
+  }
+}
+
+/// Collects all visible UFCS candidates for [method_name] in sorted `DefId` order.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [method_name]: Method symbol.
+///
+/// ## Returns
+/// Sorted unique `[DefId]` array.
+env_lookup_ufcs(env: LexicalEnv, method_name: SymId) -> [DefId] {
+  cm = method_chain(env, method_name);
+  cv = overloadable_value_chain(env, method_name);
+  cached = match env.cached_ufcs.get(method_name.raw) {
+    #notFound -> (-2, false),
+    c -> if c.m_list == cm[0] && c.m_len == cm[1] && c.v_list == cv[0] && c.v_len == cv[1] {
+      (c.set_id, true)
+    } else { (-2, false) },
+  };
+  if cached[1] {
+    if cached[0] < 0 { [] } else {
+      match overload_candidates_of(env.overloads, OverloadSetId(raw: cached[0])) {
+        #none -> [],
+        view -> candidate_view_to_vec(view),
+      }
+    }
+  } else {
+    ms = if cm[0] >= 0 then overload_list_slice(env.overloads, cm[0], cm[1]) else [];
+    vs = if cv[0] >= 0 then overload_list_slice(env.overloads, cv[0], cv[1]) else [];
+    candidate_view_to_vec(candidate_view_new(ms, vs))
+  }
+}
+
+/// Lazily initializes or incrementally updates a `SpellingIndex` from visible/pending symbols.
+///
+/// ## Params
+/// - [has_idx]: Whether [idx] has been initialized.
+/// - [idx]: Current `SpellingIndex`.
+/// - [visible]: Currently visible `SymSet`.
+/// - [pending]: Pending newly visible symbols.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Updated `SpellingIndex`.
+local ensure_spelling_index(
+  has_idx: bool,
+  idx: SpellingIndex,
+  visible: SymSet,
+  pending: [SymId],
+  interner: StringInterner,
+) -> SpellingIndex = if !has_idx {
+  // Index every visible name for spelling suggestions, in ascending symbol order.
+  sorted = sym_set_sorted(visible);
+  loop i {
+    initial .cur = spelling_index_new();
+    while i < sorted.len;
+    sym = SymId(raw: get_int(sorted, i, 0));
+    cur' = spelling_index_insert(cur, interner, sym);
+  }.cur
+} else {
+  // Add the names still pending in this scope to the index.
+  loop i {
+    initial .cur = idx;
+    while i < pending.len;
+    sym = pending[i] else #outOfBounds -> SymId(raw: 0);
+    cur' = spelling_index_insert(cur, interner, sym);
+  }.cur
+};
+
+/// Queries [idx] for scoped typo suggestions restricted to [visible].
+///
+/// ## Params
+/// - [idx]: Populated `SpellingIndex`.
+/// - [interner]: String interner.
+/// - [text]: Unresolved identifier text.
+/// - [visible]: Currently visible `SymSet`.
+/// - [max_results]: Maximum suggestions to return.
+///
+/// ## Returns
+/// Ranked `[TypoSuggestion]`.
+local collect_scoped_suggestions(
+  idx: SpellingIndex,
+  interner: StringInterner,
+  text: Utf8String,
+  visible: SymSet,
+  max_results: int,
+) -> [TypoSuggestion] = if max_results <= 0 { [] } else if max_results == 1 {
+  hits = spelling_query(idx, interner, text, 1, true, true, visible);
+  if hits.len == 0 { [] } else {
+    s = hits[0] else #outOfBounds -> SpellingSuggestion(sym: SymId(raw: 0), distance: 1, kind: #oneEdit);
+    [TypoSuggestion(name: s.sym, distance: s.distance)]
+  }
+} else {
+  hits = spelling_query(idx, interner, text, max_results * 4, true, false, sym_set_new());
+  // Convert spelling hits into suggestions, stopping at `max_results`.
+  loop i {
+    initial .out: [TypoSuggestion] = [];
+    while i < hits.len && out.len < max_results;
+    s = hits[i] else #outOfBounds -> SpellingSuggestion(sym: SymId(raw: 0), distance: 1, kind: #oneEdit);
+    if sym_set_contains(visible, s.sym) {
+      out' = out.push(TypoSuggestion(name: s.sym, distance: s.distance));
+    };
+  }.out
+};
+
+/// Lazily builds/updates the value `SpellingIndex` and suggests up to [max_results] typos.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [interner]: String interner.
+/// - [query]: Unresolved symbol.
+/// - [max_results]: Maximum number of suggestions.
+///
+/// ## Returns
+/// Pair `(updated_env, [TypoSuggestion])`.
+env_suggest_value_typos(env: LexicalEnv, interner: StringInterner, query: SymId, max_results: int) -> (
+  LexicalEnv,
+  [TypoSuggestion],
+) = match interner_resolve(interner, query) {
+  #none -> (env, []),
+  text -> {
+    idx = ensure_spelling_index(
+      env.has_val_spelling,
+      env.val_spelling,
+      env.visible_val_syms,
+      env.pending_val_spelling,
+      interner,
+    );
+    next_env = env with { has_val_spelling = true, val_spelling = idx, pending_val_spelling = [] };
+    sugs = collect_scoped_suggestions(idx, interner, text, next_env.visible_val_syms, max_results);
+    (next_env, sugs)
+  },
+};
+
+/// Lazily builds/updates the type `SpellingIndex` and suggests up to [max_results] typos.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [interner]: String interner.
+/// - [query]: Unresolved type symbol.
+/// - [max_results]: Maximum number of suggestions.
+///
+/// ## Returns
+/// Pair `(updated_env, [TypoSuggestion])`.
+env_suggest_type_typos(env: LexicalEnv, interner: StringInterner, query: SymId, max_results: int) -> (
+  LexicalEnv,
+  [TypoSuggestion],
+) = match interner_resolve(interner, query) {
+  #none -> (env, []),
+  text -> {
+    idx = ensure_spelling_index(
+      env.has_ty_spelling,
+      env.ty_spelling,
+      env.visible_ty_syms,
+      env.pending_ty_spelling,
+      interner,
+    );
+    next_env = env with { has_ty_spelling = true, ty_spelling = idx, pending_ty_spelling = [] };
+    (next_env, collect_scoped_suggestions(idx, interner, text, next_env.visible_ty_syms, max_results))
+  },
+};

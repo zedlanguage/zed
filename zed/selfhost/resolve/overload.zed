@@ -1,0 +1,429 @@
+//! Append-only prefix-sharing [OverloadInterner] for `O(1)` amortized overload and two-chain UFCS candidate
+//! set deduplication.
+//!
+//! Mirrors the interner core of `crates/zed-resolve/src/overload.rs` 1-to-1: maintains monotonic sorted
+//! candidate chains with running 64-bit prefix hashes and prefix/pair/hash deduplication maps. Immutable
+//! arena views live in `overload_arena.zed`.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.deps.sort.{binary_search_int, sort_dedup_ints};
+
+import resolve.model.{DefId, OverloadSetId};
+
+/// One append-only sorted candidate chain paired with running prefix hashes.
+///
+/// ## Fields
+/// - [defs]: Strictly ascending raw `DefId` sequence.
+/// - [hashes]: Running 64-bit prefix hashes parallel to [defs].
+struct CandidateChain { defs: [int], hashes: [int] }
+
+/// Interner table entry with intrusive collision chain for hash deduplication.
+///
+/// ## Fields
+/// - [name]: Shared overload name.
+/// - [list]: Primary chain index.
+/// - [len]: Active prefix length in [list].
+/// - [second_list]: Secondary chain index (`-1` when single-chain).
+/// - [second_len]: Active prefix length in [second_list].
+/// - [next_same_hash]: Previous `OverloadSetId.raw` sharing `(name, len, hash)` (`-1` none).
+struct InternedEntry {
+  name: SymId,
+  list: int,
+  len: int,
+  second_list: int,
+  second_len: int,
+  next_same_hash: int,
+}
+
+/// Canonical deduplicating arena of `OverloadSet` values (`zed_resolve::OverloadInterner`).
+///
+/// ## Fields
+/// - [chains]: Append-only candidate chains with running prefix hashes.
+/// - [entries]: Interned entries indexed by `OverloadSetId.raw`.
+/// - [prefix_dedup]: Fast lookup `(sym, list, len) -> OverloadSetId.raw`.
+/// - [pair_dedup]: Fast lookup `(sym, l1, n1, l2, n2) -> OverloadSetId.raw`.
+/// - [hash_dedup]: Collision-chained lookup `(sym, len, hash) -> OverloadSetId.raw`.
+struct OverloadInterner {
+  chains: [CandidateChain],
+  entries: [InternedEntry],
+  prefix_dedup: Map((int, int, int), int),
+  pair_dedup: Map((int, int, int, int, int), int),
+  hash_dedup: Map((int, int, int), int),
+}
+
+/// Computes the 64-bit unsigned bitmask `(1 << 64) - 1`.
+///
+/// ## Returns
+/// 64-bit mask constant.
+local u64_mask() -> int = bitOr(shl(4294967295, 32), 4294967295);
+
+/// Mixes raw `DefId` [def_raw] into 64-bit rolling hash [acc] matching `mix_def_hash`.
+///
+/// ## Params
+/// - [acc]: Previous 64-bit rolling hash state.
+/// - [def_raw]: Raw `DefId` integer.
+///
+/// ## Returns
+/// Next 64-bit unsigned hash word.
+local mix_def_hash(acc: int, def_raw: int) -> int {
+  m = u64_mask();
+  // Exact constants from `crates/zed-resolve/src/overload.rs`: FNV prime & Fibonacci mix.
+  hash_prime = 1099511628211;
+  hash_mix = bitOr(shl(2654435769, 32), 2135587861);
+  prod = bitAnd(def_raw * hash_mix, m);
+  x = bitXor(acc, prod);
+  p = bitAnd(x * hash_prime, m);
+  // Rotate left 13 bits within 64-bit unsigned lane.
+  bitAnd(bitOr(shl(p, 13), shr(p, 51)), m)
+}
+
+/// Returns the initial FNV-1a 64-bit seed matching `HASH_SEED` (`0xcbf29ce484222325`).
+///
+/// ## Returns
+/// 64-bit seed word.
+local hash_seed() -> int = bitOr(shl(3421674724, 32), 2216829733);
+
+/// Hashes a sorted slice of raw `DefId`s using [mix_def_hash].
+///
+/// ## Params
+/// - [defs]: Raw `DefId` array.
+///
+/// ## Returns
+/// 64-bit rolling hash.
+local hash_def_slice(defs: [int]) -> int = loop i {
+  initial .acc = hash_seed();
+  while i < defs.len;
+  acc' = mix_def_hash(acc, get_int(defs, i, 0));
+}.acc;
+
+/// Creates an empty [OverloadInterner].
+///
+/// ## Returns
+/// Empty interner.
+overload_interner_new() -> OverloadInterner = OverloadInterner(
+  chains: [],
+  entries: [],
+  prefix_dedup: Map(),
+  pair_dedup: Map(),
+  hash_dedup: Map(),
+);
+
+/// Pushes a new sorted raw `DefId` chain into [interner], returning `(interner, list_id)`.
+///
+/// ## Params
+/// - [interner]: Active interner.
+/// - [defs]: Sorted unique raw `DefId` array.
+///
+/// ## Returns
+/// Pair `(updated_interner, list_id)`.
+local interner_push_chain(interner: OverloadInterner, defs: [int]) -> (OverloadInterner, int) {
+  hs = loop i {
+    initial acc = hash_seed();
+    initial .out: [int] = [];
+    while i < defs.len;
+    next_acc = mix_def_hash(acc, get_int(defs, i, 0));
+    out' = out.push(next_acc);
+    acc' = next_acc;
+  }.out;
+  id = interner.chains.len;
+  (interner with { chains = interner.chains.push(CandidateChain(defs:, hashes: hs)) }, id)
+}
+
+/// Updates chain slot [list_id] inside [chains] in-place (`RC=1`).
+///
+/// ## Params
+/// - [chains]: Owned chain array.
+/// - [list_id]: Target chain index.
+/// - [chain]: Replacement [CandidateChain].
+///
+/// ## Returns
+/// Updated chain array.
+local set_chain_at(
+  chains: [CandidateChain],
+  list_id: int,
+  chain: CandidateChain,
+) -> [CandidateChain] = if list_id >= 0 && list_id < chains.len {
+  chains.set(list_id, chain) else #outOfBounds -> []
+} else { chains };
+
+/// Returns an empty fallback [CandidateChain] for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Empty [CandidateChain].
+local dummy_chain() -> CandidateChain = CandidateChain(defs: [], hashes: []);
+
+/// Allocates a new single-element append-only candidate chain for [def_id].
+///
+/// ## Params
+/// - [interner]: Active interner.
+/// - [def_id]: Initial candidate `DefId`.
+///
+/// ## Returns
+/// Tuple `(updated_interner, list_id, len=1)`.
+overload_new_list(interner: OverloadInterner, def_id: DefId) -> (OverloadInterner, int, int) {
+  res = interner_push_chain(interner, [def_id.raw]);
+  (res[0], res[1], 1)
+}
+
+/// Appends [def_id] to `(list_id, cur_len)` in `O(1)` on monotonic tail growth or forks cleanly.
+///
+/// ## Params
+/// - [interner]: Active interner.
+/// - [list_id]: Existing chain slot.
+/// - [cur_len]: Active prefix length in [list_id].
+/// - [def_id]: Candidate `DefId` to insert.
+///
+/// ## Returns
+/// Tuple `(updated_interner, next_list_id, next_len)`.
+overload_append_or_fork(interner: OverloadInterner, list_id: int, cur_len: int, def_id: DefId) -> (
+  OverloadInterner,
+  int,
+  int,
+) = if list_id < 0 || list_id >= interner.chains.len { overload_new_list(interner, def_id) } else {
+  chain: CandidateChain = interner.chains[list_id] else #outOfBounds -> dummy_chain();
+  c_defs: [int] = chain.defs;
+  c_hashes: [int] = chain.hashes;
+  // Fast path 1: monotonic tail append at the live end of the chain.
+  if cur_len == c_defs.len && (c_defs.len == 0 || def_id.raw > get_int(c_defs, c_defs.len - 1, -1)) {
+    prev = if c_hashes.len > 0 { get_int(c_hashes, c_hashes.len - 1, hash_seed()) } else { hash_seed() };
+    next_c = CandidateChain(
+      defs: c_defs.push(def_id.raw),
+      hashes: c_hashes.push(mix_def_hash(prev, def_id.raw)),
+    );
+    next_i = interner with { chains = set_chain_at(interner.chains, list_id, next_c) };
+    (next_i, list_id, cur_len + 1)
+  } else if cur_len < c_defs.len
+    && get_int(c_defs, cur_len, -1) == def_id.raw
+    && (cur_len == 0 || def_id.raw > get_int(c_defs, cur_len - 1, -1)) {
+    // Fast path 2: next element already matches existing chain tail.
+    (interner, list_id, cur_len + 1)
+  } else {
+    bounded = if cur_len < c_defs.len then cur_len else c_defs.len;
+    prefix: [int] = c_defs.slice(0, bounded);
+    if bounded > 0 && get_int(prefix, bounded - 1, -1) == def_id.raw { (interner, list_id, cur_len) } else {
+      match binary_search_int(prefix, def_id.raw) {
+        #found(_) -> (interner, list_id, cur_len),
+        #insertAt(pos) -> {
+          head: [int] = prefix.slice(0, pos);
+          tail: [int] = prefix.slice(pos, bounded);
+          forked = head.push(def_id.raw) ++ tail;
+          pushed = interner_push_chain(interner, forked);
+          (pushed[0], pushed[1], forked.len)
+        },
+      }
+    }
+  }
+};
+
+/// Borrows the immutable sorted raw prefix `(list_id, len)` from [interner].
+///
+/// ## Params
+/// - [interner]: Active interner.
+/// - [list_id]: Chain index.
+/// - [len]: Prefix length.
+///
+/// ## Returns
+/// Sorted raw `DefId` slice.
+overload_list_slice(interner: OverloadInterner, list_id: int, len: int) -> [int] = if list_id < 0
+  || list_id >= interner.chains.len { [] } else {
+  chain: CandidateChain = interner.chains[list_id] else #outOfBounds -> dummy_chain();
+  c_defs: [int] = chain.defs;
+  end = if len < c_defs.len then len else c_defs.len;
+  if end <= 0 then [] else c_defs.slice(0, end)
+};
+
+/// Returns the precomputed prefix hash for `(list_id, len)` in `O(1)`.
+///
+/// ## Params
+/// - [interner]: Active interner.
+/// - [list_id]: Chain index.
+/// - [len]: Prefix length.
+///
+/// ## Returns
+/// 64-bit rolling prefix hash.
+local prefix_hash(interner: OverloadInterner, list_id: int, len: int) -> int = if len <= 0
+  || list_id < 0
+  || list_id >= interner.chains.len { hash_seed() } else {
+  chain: CandidateChain = interner.chains[list_id] else #outOfBounds -> dummy_chain();
+  get_int(chain.hashes, len - 1, hash_seed())
+};
+
+/// Checks equality of two integer slices in `O(n)`.
+///
+/// ## Params
+/// - [a]: First integer slice.
+/// - [b]: Second integer slice.
+///
+/// ## Returns
+/// `true` iff lengths and every element match.
+local eq_int_slices(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < a.len && ok;
+    if get_int(a, i, 0) != get_int(b, i, 0) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Searches collision chain for `(name, len, hash)` matching [target].
+///
+/// ## Params
+/// - [interner]: Active interner.
+/// - [key]: `(name.raw, len, hash)` hash-bucket key.
+/// - [target]: Target sorted raw `DefId` slice.
+///
+/// ## Returns
+/// Existing `OverloadSetId.raw`, or `-1` when not found.
+local find_by_hash(interner: OverloadInterner, key: (int, int, int), target: [int]) -> int {
+  head = interner.hash_dedup.get(key) else #notFound -> -1;
+  loop {
+    initial cur = head;
+    initial .found = -1;
+    while cur >= 0 && found < 0;
+    if cur >= interner.entries.len {
+      cur' = -1;
+    } else {
+      e = interner.entries[cur]
+        else #outOfBounds -> InternedEntry(
+          name: SymId(raw: 0),
+          list: 0,
+          len: 0,
+          second_list: -1,
+          second_len: 0,
+          next_same_hash: -1,
+        );
+      if e.second_list < 0 && eq_int_slices(overload_list_slice(interner, e.list, e.len), target) {
+        found' = cur;
+      } else {
+        cur' = e.next_same_hash;
+      };
+    };
+  }.found
+}
+
+/// Allocates a single-chain interned entry and updates `hash_dedup` and `prefix_dedup`.
+///
+/// ## Params
+/// - [interner]: Active interner.
+/// - [name]: Shared overload name.
+/// - [list]: Chain index.
+/// - [len]: Prefix length.
+/// - [hash]: 64-bit prefix hash.
+///
+/// ## Returns
+/// Pair `(updated_interner, OverloadSetId)`.
+local alloc_single(interner: OverloadInterner, name: SymId, list: int, len: int, hash: int) -> (
+  OverloadInterner,
+  OverloadSetId,
+) {
+  id_raw = interner.entries.len;
+  hkey = (name.raw, len, hash);
+  prev_head = interner.hash_dedup.get(hkey) else #notFound -> -1;
+  entry = InternedEntry(name:, list:, len:, second_list: -1, second_len: 0, next_same_hash: prev_head);
+  next = interner with {
+    entries = interner.entries.push(entry),
+    hash_dedup = interner.hash_dedup.set(hkey, id_raw),
+    prefix_dedup = interner.prefix_dedup.set((name.raw, list, len), id_raw),
+  };
+  (next, OverloadSetId(raw: id_raw))
+}
+
+/// Interns the sorted prefix `(list_id, len)` under [name] in `O(1)` amortized time.
+///
+/// ## Params
+/// - [interner]: Active interner.
+/// - [name]: Shared overload name.
+/// - [list_id]: Chain index.
+/// - [len]: Prefix length.
+///
+/// ## Returns
+/// Pair `(updated_interner, OverloadSetId)`.
+overload_intern_prefix(interner: OverloadInterner, name: SymId, list_id: int, len: int) -> (
+  OverloadInterner,
+  OverloadSetId,
+) {
+  pkey = (name.raw, list_id, len);
+  match interner.prefix_dedup.get(pkey) {
+    #notFound -> {
+      h = prefix_hash(interner, list_id, len);
+      hkey = (name.raw, len, h);
+      existing = find_by_hash(interner, hkey, overload_list_slice(interner, list_id, len));
+      if existing >= 0 {
+        next = interner with { prefix_dedup = interner.prefix_dedup.set(pkey, existing) };
+        (next, OverloadSetId(raw: existing))
+      } else { alloc_single(interner, name, list_id, len, h) }
+    },
+    existing -> (interner, OverloadSetId(raw: existing)),
+  }
+}
+
+/// Interns a lazy two-chain UFCS union `(l1, n1)` U `(l2, n2)` in `O(1)` time and space.
+///
+/// ## Params
+/// - [interner]: Active interner.
+/// - [name]: Shared method/function name.
+/// - [l1]: First chain index.
+/// - [n1]: First chain length.
+/// - [l2]: Second chain index.
+/// - [n2]: Second chain length.
+///
+/// ## Returns
+/// Pair `(updated_interner, OverloadSetId)`.
+overload_intern_pair(interner: OverloadInterner, name: SymId, l1: int, n1: int, l2: int, n2: int) -> (
+  OverloadInterner,
+  OverloadSetId,
+) {
+  // Normalize pair order so `(a, b)` and `(b, a)` deduplicate to one handle.
+  swap = l1 > l2 || l1 == l2 && n1 > n2;
+  a_l = if swap then l2 else l1;
+  a_n = if swap then n2 else n1;
+  b_l = if swap then l1 else l2;
+  b_n = if swap then n1 else n2;
+  key = (name.raw, a_l, a_n, b_l, b_n);
+  match interner.pair_dedup.get(key) {
+    #notFound -> {
+      id_raw = interner.entries.len;
+      entry = InternedEntry(
+        name:,
+        list: a_l,
+        len: a_n,
+        second_list: b_l,
+        second_len: b_n,
+        next_same_hash: -1,
+      );
+      next = interner with {
+        entries = interner.entries.push(entry),
+        pair_dedup = interner.pair_dedup.set(key, id_raw),
+      };
+      (next, OverloadSetId(raw: id_raw))
+    },
+    existing -> (interner, OverloadSetId(raw: existing)),
+  }
+}
+
+/// Interns `(name, candidates)` after canonically sorting and deduplicating [candidates].
+///
+/// ## Params
+/// - [interner]: Active interner.
+/// - [name]: Overload name.
+/// - [candidates]: Raw `DefId` candidate array.
+///
+/// ## Returns
+/// Pair `(updated_interner, OverloadSetId)`.
+overload_intern_raws(interner: OverloadInterner, name: SymId, candidates: [int]) -> (
+  OverloadInterner,
+  OverloadSetId,
+) {
+  sorted = sort_dedup_ints(candidates);
+  h = hash_def_slice(sorted);
+  hkey = (name.raw, sorted.len, h);
+  existing = find_by_hash(interner, hkey, sorted);
+  if existing >= 0 { (interner, OverloadSetId(raw: existing)) } else {
+    pushed = interner_push_chain(interner, sorted);
+    alloc_single(pushed[0], name, pushed[1], sorted.len, h)
+  }
+}

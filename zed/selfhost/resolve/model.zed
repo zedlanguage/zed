@@ -1,0 +1,274 @@
+//! Core arena handle types, definitions, scopes, overload sets, resolutions, and structured resolution errors
+//! for `zed/selfhost/resolve/`.
+//!
+//! Mirrors `crates/zed-resolve/src/model.rs` 1-to-1: defines `BindingId`, `DefId`, `ScopeId`, `UnitId`,
+//! `OverloadSetId`, `Visibility`, `Namespace`, `DefKind`, `DefInfo`, `ScopeKind`, `Scope`, `OverloadSet`,
+//! `Resolution`, `TypoSuggestion`, `ResolveError`, span extraction, and deterministic canonical error
+//! ordering (`resolve_error_sort_key`).
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.deps.text.{int_to_str};
+
+import span.types.{Span};
+
+/// Unique identifier for a resolved binding in legacy `ScopeStack`.
+///
+/// ## Fields
+/// - [raw]: Zero-based sequential binding handle.
+struct BindingId { raw: int }
+
+/// Compact handle for a definition stored in `LexicalEnv.defs`.
+///
+/// ## Fields
+/// - [raw]: Zero-based definition arena index.
+struct DefId { raw: int }
+
+/// Compact handle for a lexical scope stored in `LexicalEnv.scopes`.
+///
+/// ## Fields
+/// - [raw]: Zero-based scope arena index.
+struct ScopeId { raw: int }
+
+/// Compact handle for a compilation unit in `UnitGraph`.
+///
+/// ## Fields
+/// - [raw]: Zero-based unit arena index.
+struct UnitId { raw: int }
+
+/// Compact handle for a canonical deduplicated [OverloadSet].
+///
+/// ## Fields
+/// - [raw]: Zero-based overload-set arena index.
+struct OverloadSetId { raw: int }
+
+/// Visibility of a declaration within its defining unit.
+///
+/// ## Variants
+/// - [#visPublic]: Exported to importing units and external/documentation lookups.
+/// - [#visLocal]: Restricted to the defining unit (`local`); never exported.
+type Visibility = #visPublic | #visLocal;
+
+/// Separate symbol namespaces resolved independently by Zed's one-meaning-per-category rule.
+///
+/// ## Variants
+/// - [#nsValue]: Values, functions, methods, parameters, and local bindings.
+/// - [#nsType]: Named types, structs, type aliases, and type parameters.
+/// - [#nsUnit]: Imported unit qualifiers (`import a.b as alias`).
+type Namespace = #nsValue | #nsType | #nsUnit;
+
+/// Import definition metadata inside [DefKind].
+///
+/// ## Fields
+/// - [target_unit]: Imported source unit handle.
+/// - [target_def]: Original exported `DefId.raw` (`-1` when importing a whole unit).
+struct DefImportInfo { target_unit: UnitId, target_def: int }
+
+/// Semantic kind of a resolved definition (`zed_resolve::DefKind`).
+///
+/// ## Variants
+/// - [#dkValue]: Top-level immutable value binding or standalone type signature.
+/// - [#dkFunc]: Named function declaration (overloadable).
+/// - [#dkMethod]: Method declaration attached to receiver type `SymId` (overloadable/UFCS).
+/// - [#dkParam]: Function, method, or lambda parameter.
+/// - [#dkLocal]: Block-local binding, pattern variable, or `for` generator binder.
+/// - [#dkType]: Type alias or built-in primitive type.
+/// - [#dkTypeParam]: Generic type parameter on a `struct`, `type`, or `interface`.
+/// - [#dkStruct]: Struct declaration.
+/// - [#dkField]: Named field belonging to owning struct `DefId`.
+/// - [#dkImport]: Item or unit alias introduced by an `import` declaration.
+/// - [#dkPrelude]: Standard prelude symbol (`true` for overloadable func, `false` for type).
+type DefKind = #dkValue
+  | #dkFunc
+  | #dkMethod(SymId)
+  | #dkParam
+  | #dkLocal
+  | #dkType
+  | #dkTypeParam
+  | #dkStruct
+  | #dkField(DefId)
+  | #dkImport(DefImportInfo)
+  | #dkPrelude(bool);
+
+/// Metadata for a single definition allocated in the resolver's definition arena.
+///
+/// ## Fields
+/// - [name]: Interned identifier name.
+/// - [kind]: Semantic kind of this definition.
+/// - [visibility]: Visibility (`#visPublic` or `#visLocal`).
+/// - [unit]: Compilation unit owning this definition.
+/// - [scope]: Enclosing lexical scope where this definition was introduced.
+/// - [span]: Source span of the declaration or binding site.
+/// - [is_top]: `true` when declared at unit top level (preserved across `@annot` wrappers).
+struct DefInfo {
+  name: SymId,
+  kind: DefKind,
+  visibility: Visibility,
+  unit: UnitId,
+  scope: ScopeId,
+  span: Span,
+  is_top: bool,
+}
+
+/// Lexical scope category (`zed_resolve::ScopeKind`).
+///
+/// ## Variants
+/// - [#skPrelude]: Root or tier-4 prelude scope.
+/// - [#skUnit]: Unit top-level or import-tier scope.
+/// - [#skFunction]: Function body scope (holds parameters).
+/// - [#skMethod]: Method body scope (holds parameters and allows `this`).
+/// - [#skBlock]: Nested `{ ... }` block scope.
+/// - [#skLambda]: Lambda expression scope.
+/// - [#skMatchArm]: `match` or `else` arm scope.
+/// - [#skForLoop]: `for` comprehension or generation `loop` scope.
+/// - [#skStruct]: `struct` or `interface` type-parameter scope.
+/// - [#skTypeAlias]: `type` alias type-parameter scope.
+type ScopeKind = #skPrelude
+  | #skUnit
+  | #skFunction
+  | #skMethod
+  | #skBlock
+  | #skLambda
+  | #skMatchArm
+  | #skForLoop
+  | #skStruct
+  | #skTypeAlias;
+
+/// Single node in the lexical scope tree (`zed_resolve::Scope`).
+///
+/// ## Fields
+/// - [parent]: Parent scope raw index (`-1` for root prelude scope).
+/// - [kind]: Category of this scope.
+/// - [unit]: Unit owning this scope.
+/// - [span]: Source span covering this scope.
+/// - [defs]: Definition IDs directly declared in this scope in source order.
+struct Scope { parent: int, kind: ScopeKind, unit: UnitId, span: Span, defs: [DefId] }
+
+/// Owned canonically sorted, deduplicated candidate set (`CandidateSlice`).
+///
+/// ## Fields
+/// - [defs]: Sorted unique raw `DefId` integers (`O(log n)` binary search).
+struct CandidateSlice { defs: [int] }
+
+/// Canonical deduplicated set of overload candidates sharing a name.
+///
+/// ## Fields
+/// - [name]: Shared overload name.
+/// - [candidates]: Sorted, deduplicated [CandidateSlice].
+struct OverloadSet { name: SymId, candidates: CandidateSlice }
+
+/// UFCS resolution payload (`x.f(y)` or `x.f`) referencing an interned [OverloadSetId].
+///
+/// ## Fields
+/// - [method_name]: Method or function identifier after `.`.
+/// - [candidates]: Interned handle to the sorted, deduplicated candidate set.
+struct UfcsResolution { method_name: SymId, candidates: OverloadSetId }
+
+/// Resolved target recorded for an expression, type, or pattern node.
+///
+/// ## Variants
+/// - [#resSingle]: Uniquely resolved definition handle.
+/// - [#resOverload]: Multi-candidate overload set preserving every candidate arm.
+/// - [#resUfcs]: UFCS method call/field referencing an interned overload set.
+/// - [#resUnitQual]: Qualified unit prefix (`unit.item`).
+/// - [#resError]: Unresolved marker recorded alongside a `ResolveError`.
+type Resolution = #resSingle(DefId)
+  | #resOverload(OverloadSetId)
+  | #resUfcs(UfcsResolution)
+  | #resUnitQual(UnitId)
+  | #resError;
+
+/// Deterministic typo suggestion computed via `SpellingIndex`.
+///
+/// ## Fields
+/// - [name]: Suggested symbol handle in scope.
+/// - [distance]: Edit distance (`1` for one-slip edit or case/underscore fold).
+struct TypoSuggestion { name: SymId, distance: int }
+
+/// Formats a [DefId] as `"def#<n>"`.
+///
+/// ## Params
+/// - [id]: Definition handle.
+///
+/// ## Returns
+/// Canonical display string matching Rust `Display for DefId`.
+def_id_display(id: DefId) -> Utf8String = "def#" ++ int_to_str(id.raw);
+
+/// Formats a [ScopeId] as `"scope#<n>"`.
+///
+/// ## Params
+/// - [id]: Scope handle.
+///
+/// ## Returns
+/// Canonical display string matching Rust `Display for ScopeId`.
+scope_id_display(id: ScopeId) -> Utf8String = "scope#" ++ int_to_str(id.raw);
+
+/// Formats a [UnitId] as `"unit#<n>"`.
+///
+/// ## Params
+/// - [id]: Unit handle.
+///
+/// ## Returns
+/// Canonical display string matching Rust `Display for UnitId`.
+unit_id_display(id: UnitId) -> Utf8String = "unit#" ++ int_to_str(id.raw);
+
+/// Formats a [BindingId] as `"bind#<n>"`.
+///
+/// ## Params
+/// - [id]: Binding handle.
+///
+/// ## Returns
+/// Canonical display string matching Rust `Display for BindingId`.
+binding_id_display(id: BindingId) -> Utf8String = "bind#" ++ int_to_str(id.raw);
+
+/// Formats an [OverloadSetId] as `"overload#<n>"`.
+///
+/// ## Params
+/// - [id]: Overload-set handle.
+///
+/// ## Returns
+/// Canonical display string matching Rust `Display for OverloadSetId`.
+overload_set_id_display(id: OverloadSetId) -> Utf8String = "overload#" ++ int_to_str(id.raw);
+
+/// Formats a [Namespace] as `"value"`, `"type"`, or `"unit"`.
+///
+/// ## Params
+/// - [ns]: Namespace value.
+///
+/// ## Returns
+/// Lowercase namespace label.
+namespace_display(ns: Namespace) -> Utf8String = match ns {
+  #nsValue -> "value",
+  #nsType -> "type",
+  #nsUnit -> "unit",
+};
+
+/// Returns `true` when multiple declarations of [kind] merge into an [OverloadSet].
+///
+/// ## Params
+/// - [kind]: Semantic definition kind.
+///
+/// ## Returns
+/// `true` for functions, methods, and overloadable prelude functions.
+def_kind_is_overloadable(kind: DefKind) -> bool = match kind {
+  #dkFunc -> true,
+  #dkMethod(_) -> true,
+  #dkPrelude(is_func) -> is_func,
+  _ -> false,
+};
+
+/// Converts an array of raw integer IDs to an array of [DefId] handles.
+///
+/// ## Params
+/// - [raws]: Raw `DefId` integers.
+///
+/// ## Returns
+/// Array of wrapped [DefId] values.
+raws_to_def_ids(raws: [int]) -> [DefId] = loop i {
+  // Wrap each raw index in a `DefId`, keeping input order.
+  initial .out: [DefId] = [];
+  while i < raws.len;
+  out' = out.push(DefId(raw: get_int(raws, i, 0)));
+}.out;

@@ -1,0 +1,124 @@
+//! Per-node lookup accessors on `ResolutionTables` (`zed/selfhost/resolve/`).
+//!
+//! Mirrors the `ResolutionTables` lookup methods in `crates/zed-resolve/src/lookup.rs` 1-to-1: expression,
+//! UFCS, type, pattern, declaration, pun, and struct-import resolution lookups by AST node ID. Split from
+//! `lookup.zed` to keep both files under the 500-line limit.
+
+import resolve.model.{DefId, OverloadSetId, Resolution};
+
+import resolve.walk_tables.{ResolutionTables};
+
+/// Returns the `Resolution` recorded for [expr_id] in [tables], or `#none`.
+///
+/// ## Params
+/// - [tables]: Unit `ResolutionTables`.
+/// - [expr_id]: Raw `ExprId`.
+///
+/// ## Returns
+/// `Resolution`, or `#none`.
+lookup_expr_resolution(tables: ResolutionTables, expr_id: int) -> Resolution
+  | #none = match tables.expr_res.get(expr_id) { #notFound -> #none, r -> r };
+
+/// Returns the interned `OverloadSetId` for UFCS expression [expr_id] in [tables], or `#none`.
+///
+/// ## Params
+/// - [tables]: Unit `ResolutionTables`.
+/// - [expr_id]: Raw `ExprId`.
+///
+/// ## Returns
+/// `OverloadSetId`, or `#none`.
+lookup_expr_ufcs_set(tables: ResolutionTables, expr_id: int) -> OverloadSetId
+  | #none = match tables.expr_res.get(expr_id) {
+  #notFound -> #none,
+  r -> match r { #resUfcs(u) -> u.candidates, _ -> #none },
+};
+
+/// Returns the `Resolution` recorded for [type_id] in [tables], or `#none`.
+///
+/// ## Params
+/// - [tables]: Unit `ResolutionTables`.
+/// - [type_id]: Raw `TypeId`.
+///
+/// ## Returns
+/// `Resolution`, or `#none`.
+lookup_type_resolution(tables: ResolutionTables, type_id: int) -> Resolution
+  | #none = match tables.type_res.get(type_id) { #notFound -> #none, r -> r };
+
+/// Returns the `Resolution` recorded for [pat_id] in [tables], or `#none`.
+///
+/// ## Params
+/// - [tables]: Unit `ResolutionTables`.
+/// - [pat_id]: Raw `PatId`.
+///
+/// ## Returns
+/// `Resolution`, or `#none`.
+lookup_pat_resolution(tables: ResolutionTables, pat_id: int) -> Resolution | #none = match tables.pat_res.get(
+  pat_id,
+) {
+  #notFound -> #none,
+  r -> r,
+};
+
+/// Returns the primary `DefId` allocated for [decl_id] in [tables], or `#none`.
+///
+/// ## Params
+/// - [tables]: Unit `ResolutionTables`.
+/// - [decl_id]: Raw `DeclId`.
+///
+/// ## Returns
+/// Primary `DefId`, or `#none`.
+lookup_decl_def(tables: ResolutionTables, decl_id: int) -> DefId | #none = match tables.decl_defs.get(
+  decl_id,
+) {
+  #notFound -> #none,
+  d -> d,
+};
+
+/// Returns all `DefId`s allocated for [decl_id] in [tables] (empty when none).
+///
+/// ## Params
+/// - [tables]: Unit `ResolutionTables`.
+/// - [decl_id]: Raw `DeclId`.
+///
+/// ## Returns
+/// Allocated `[DefId]` array.
+lookup_decl_all_defs(tables: ResolutionTables, decl_id: int) -> [DefId] {
+  empty_ds: [DefId] = [];
+  tables.decl_all_defs.get(decl_id) else #notFound -> empty_ds
+}
+
+/// Returns the resolution recorded for punned call argument `(expr_id, arg_idx)`.
+///
+/// ## Params
+/// - [tables]: Unit `ResolutionTables`.
+/// - [expr_id]: Call expression raw `ExprId`.
+/// - [arg_idx]: Zero-based argument index.
+///
+/// ## Returns
+/// `Resolution`, or `#none`.
+lookup_call_arg_pun_resolution(tables: ResolutionTables, expr_id: int, arg_idx: int) -> Resolution
+  | #none = match tables.call_arg_pun_res.get((expr_id, arg_idx)) { #notFound -> #none, r -> r };
+
+/// Returns the resolution recorded for punned record field `(expr_id, field_idx)`.
+///
+/// ## Params
+/// - [tables]: Unit `ResolutionTables`.
+/// - [expr_id]: Record literal raw `ExprId`.
+/// - [field_idx]: Zero-based field index.
+///
+/// ## Returns
+/// `Resolution`, or `#none`.
+lookup_record_field_pun_resolution(tables: ResolutionTables, expr_id: int, field_idx: int) -> Resolution
+  | #none = match tables.record_field_pun_res.get((expr_id, field_idx)) { #notFound -> #none, r -> r };
+
+/// Returns the resolution recorded for `StructField::Import` at `(decl_id, field_idx)`.
+///
+/// ## Params
+/// - [tables]: Unit `ResolutionTables`.
+/// - [decl_id]: Struct raw `DeclId`.
+/// - [field_idx]: Zero-based struct field index.
+///
+/// ## Returns
+/// `Resolution`, or `#none`.
+lookup_struct_import_resolution(tables: ResolutionTables, decl_id: int, field_idx: int) -> Resolution
+  | #none = match tables.struct_import_res.get((decl_id, field_idx)) { #notFound -> #none, r -> r };

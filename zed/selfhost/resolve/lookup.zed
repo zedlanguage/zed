@@ -1,0 +1,391 @@
+//! Top-level single-unit and multi-unit workspace resolution producing immutable [ResolvedUnit] and
+//! [ResolvedWorkspace] lookup tables (`zed/selfhost/resolve/`).
+//!
+//! Mirrors `crates/zed-resolve/src/lookup.rs` 1-to-1: orchestrates single-unit and topological multi-unit
+//! workspace resolution with Tier-4 prelude injection, plus every lookup accessor on `ResolutionTables`,
+//! [ResolvedUnit], and [ResolvedWorkspace].
+
+import resolve.deps.ast.{AstArena};
+
+import resolve.deps.intern.{StringInterner, SymId};
+
+import resolve.imports.{extract_imports_from_ast};
+
+import resolve.imports_ws.{WorkspaceUnitInput, build_workspace_topo_graph, register_workspace_inputs};
+
+import resolve.model.{DefId, DefInfo, OverloadSetId, Resolution, Scope, ScopeId, UnitId};
+
+import resolve.model_err.{ResolveError, sort_resolve_errors};
+
+import resolve.overload_arena.{
+  ChainSlice,
+  OverloadArena,
+  OverloadSetView,
+  overload_arena_candidates_of,
+  overload_arena_get,
+  overload_into_arena,
+};
+
+import resolve.overload_slice.{CandidateView};
+
+import resolve.prelude.{PreludeConfig};
+
+import resolve.prelude_tier.{UnitPreludeSource, collect_prelude_reach, order_prelude_first};
+
+import resolve.scopes.{lexical_env_with_prelude};
+
+import resolve.scopes_types.{dummy_def_info, dummy_scope};
+
+import resolve.unit_exports.{ImportSpec, UnitExports, exports_lookup_public_doc};
+
+import resolve.units.{UnitGraph, unit_graph_get, unit_graph_new, unit_graph_set, unit_graph_topo_order};
+
+import resolve.walk_tables.{
+  ResolutionTables,
+  UnitResolution,
+  overload_arena_entry_chains,
+  resolve_single_in_env,
+  sorted_res_entries,
+};
+
+/// Immutable resolution tables produced for a single compilation unit (`ResolvedUnit`).
+///
+/// ## Fields
+/// - [unit]: Compilation `UnitId` resolved.
+/// - [root_scope]: Root lexical `ScopeId` for this unit.
+/// - [defs]: Arena of all `DefInfo` records (prelude + unit + locals).
+/// - [scopes]: Arena of all lexical `Scope` nodes.
+/// - [overloads]: Immutable `OverloadArena` of canonical deduplicated overload sets.
+/// - [exports]: Public export surface and private-name guard of this unit.
+/// - [tables]: AST node `ResolutionTables`.
+/// - [errors]: Deterministically sorted resolution errors.
+struct ResolvedUnit {
+  unit: UnitId,
+  root_scope: ScopeId,
+  defs: [DefInfo],
+  scopes: [Scope],
+  overloads: OverloadArena,
+  exports: UnitExports,
+  tables: ResolutionTables,
+  errors: [ResolveError],
+}
+
+/// Complete multi-unit workspace resolution sharing unified workspace-wide arenas.
+///
+/// ## Fields
+/// - [compile_order]: Dependency-first topological compilation order of all units.
+/// - [defs]: Workspace-wide `DefInfo` arena.
+/// - [scopes]: Workspace-wide `Scope` arena.
+/// - [overloads]: Workspace-wide `OverloadArena`.
+/// - [units]: Per-unit `UnitResolution` keyed by `UnitId.raw`.
+/// - [errors]: All graph, capability, and per-unit errors in canonical sorted order.
+struct ResolvedWorkspace {
+  compile_order: [UnitId],
+  defs: [DefInfo],
+  scopes: [Scope],
+  overloads: OverloadArena,
+  units: Map(int, UnitResolution),
+  errors: [ResolveError],
+}
+
+/// Borrows `DefInfo` by [id] from [u], or `#none` if out of bounds.
+///
+/// ## Params
+/// - [u]: Resolved unit.
+/// - [id]: Definition handle.
+///
+/// ## Returns
+/// `DefInfo`, or `#none`.
+resolved_unit_def(u: ResolvedUnit, id: DefId) -> DefInfo | #none = if id.raw >= 0 && id.raw < u.defs.len {
+  u.defs[id.raw] else #outOfBounds -> dummy_def_info()
+} else { #none };
+
+/// Borrows `Scope` by [id] from [u], or `#none` if out of bounds.
+///
+/// ## Params
+/// - [u]: Resolved unit.
+/// - [id]: Scope handle.
+///
+/// ## Returns
+/// `Scope`, or `#none`.
+resolved_unit_scope(u: ResolvedUnit, id: ScopeId) -> Scope | #none = if id.raw >= 0 && id.raw < u.scopes.len {
+  u.scopes[id.raw] else #outOfBounds -> dummy_scope()
+} else { #none };
+
+/// Borrows an `OverloadSetView` from [u] by handle [id].
+///
+/// ## Params
+/// - [u]: Resolved unit.
+/// - [id]: Overload-set handle.
+///
+/// ## Returns
+/// `OverloadSetView`, or `#none`.
+resolved_unit_overload_set(u: ResolvedUnit, id: OverloadSetId) -> OverloadSetView
+  | #none = overload_arena_get(u.overloads, id);
+
+/// Borrows a zero-copy `CandidateView` of [id] from [u] (empty if missing).
+///
+/// ## Params
+/// - [u]: Resolved unit.
+/// - [id]: Overload-set handle.
+///
+/// ## Returns
+/// `CandidateView`.
+resolved_unit_overload_candidates(
+  u: ResolvedUnit,
+  id: OverloadSetId,
+) -> CandidateView = overload_arena_candidates_of(u.overloads, id);
+
+/// Returns the underlying `(first_chain, second_chain)` `ChainSlice` descriptors for [id].
+///
+/// ## Params
+/// - [u]: Resolved unit.
+/// - [id]: Overload-set handle.
+///
+/// ## Returns
+/// `(ChainSlice, ChainSlice | #none)`, or `#none` when out of bounds.
+resolved_unit_overload_chains(u: ResolvedUnit, id: OverloadSetId) -> (ChainSlice, ChainSlice | #none)
+  | #none = overload_arena_entry_chains(u.overloads, id);
+
+/// Returns all expression resolutions in deterministic ascending `ExprId` order.
+///
+/// ## Params
+/// - [u]: Resolved unit.
+///
+/// ## Returns
+/// Sorted `[(expr_id, Resolution)]` array.
+resolved_unit_expr_resolutions(u: ResolvedUnit) -> [(int, Resolution)] = sorted_res_entries(
+  u.tables.expr_res,
+);
+
+/// Returns all type resolutions in deterministic ascending `TypeId` order.
+///
+/// ## Params
+/// - [u]: Resolved unit.
+///
+/// ## Returns
+/// Sorted `[(type_id, Resolution)]` array.
+resolved_unit_type_resolutions(u: ResolvedUnit) -> [(int, Resolution)] = sorted_res_entries(
+  u.tables.type_res,
+);
+
+/// Returns all pattern resolutions in deterministic ascending `PatId` order.
+///
+/// ## Params
+/// - [u]: Resolved unit.
+///
+/// ## Returns
+/// Sorted `[(pat_id, Resolution)]` array.
+resolved_unit_pat_resolutions(u: ResolvedUnit) -> [(int, Resolution)] = sorted_res_entries(u.tables.pat_res);
+
+/// Resolves a documentation/external reference strictly against [u]'s public exports.
+///
+/// ## Params
+/// - [u]: Resolved unit.
+/// - [name]: Referenced symbol.
+///
+/// ## Returns
+/// Matching `[DefId]` array, or `#none`.
+resolve_doc_reference(u: ResolvedUnit, name: SymId) -> [DefId] | #none = exports_lookup_public_doc(
+  u.exports,
+  name,
+);
+
+/// Returns `true` when [u] recorded at least one resolution error.
+///
+/// ## Params
+/// - [u]: Resolved unit.
+///
+/// ## Returns
+/// `true` iff `u.errors.len > 0`.
+resolved_unit_has_errors(u: ResolvedUnit) -> bool = u.errors.len > 0;
+
+/// Returns `true` when [ws] recorded any graph, capability, or unit error.
+///
+/// ## Params
+/// - [ws]: Resolved workspace.
+///
+/// ## Returns
+/// `true` iff `ws.errors.len > 0`.
+resolved_workspace_has_errors(ws: ResolvedWorkspace) -> bool = ws.errors.len > 0;
+
+/// Borrows a zero-copy `CandidateView` of [id] from [ws] (empty if missing).
+///
+/// ## Params
+/// - [ws]: Resolved workspace.
+/// - [id]: Overload-set handle.
+///
+/// ## Returns
+/// `CandidateView`.
+resolved_workspace_overload_candidates(
+  ws: ResolvedWorkspace,
+  id: OverloadSetId,
+) -> CandidateView = overload_arena_candidates_of(ws.overloads, id);
+
+/// Resolves a single unit against [prelude] and pre-populated dependency exports in [units].
+///
+/// ## Params
+/// - [unit]: Compilation unit handle.
+/// - [arena]: Unit `AstArena`.
+/// - [top_decls]: Top-level raw `DeclId`s.
+/// - [interner]: Shared `StringInterner`.
+/// - [prelude]: `PreludeConfig`.
+/// - [units]: Dependency `UnitGraph`.
+///
+/// ## Returns
+/// Immutable [ResolvedUnit].
+resolve_unit_with_graph(
+  unit: UnitId,
+  arena: AstArena,
+  top_decls: [int],
+  interner: StringInterner,
+  prelude: PreludeConfig,
+  units: UnitGraph,
+) -> ResolvedUnit {
+  env0 = lexical_env_with_prelude(prelude);
+  imports = match unit_graph_get(units, unit) {
+    #none -> extract_imports_from_ast(arena, top_decls),
+    u -> if u.imports.len > 0 then u.imports else extract_imports_from_ast(arena, top_decls),
+  };
+  res = resolve_single_in_env(
+    WorkspaceUnitInput(unit:, arena:, top_decls:),
+    imports,
+    interner,
+    units,
+    #preludeConfig(prelude),
+    env0,
+  );
+  env1 = res[0];
+  ures = res[1];
+  ResolvedUnit(
+    unit:,
+    root_scope: ures.root_scope,
+    defs: env1.defs,
+    scopes: env1.scopes,
+    overloads: overload_into_arena(env1.overloads),
+    exports: ures.exports,
+    tables: ures.tables,
+    errors: sort_resolve_errors(ures.errors),
+  )
+}
+
+/// Resolves a standalone compilation unit against [prelude].
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [top_decls]: Top-level raw `DeclId`s.
+/// - [interner]: Shared `StringInterner`.
+/// - [prelude]: `PreludeConfig`.
+///
+/// ## Returns
+/// Immutable [ResolvedUnit].
+resolve_unit(
+  arena: AstArena,
+  top_decls: [int],
+  interner: StringInterner,
+  prelude: PreludeConfig,
+) -> ResolvedUnit = resolve_unit_with_graph(
+  UnitId(raw: 0),
+  arena,
+  top_decls,
+  interner,
+  prelude,
+  unit_graph_new(),
+);
+
+/// Resolves a multi-unit workspace in topological order, injecting [prelude_units] (or `prelude.unit_*` when
+/// empty) at Tier 4 for every non-prelude unit.
+///
+/// ## Params
+/// - [graph]: Workspace `UnitGraph`.
+/// - [inputs]: Per-unit AST inputs.
+/// - [interner]: Shared `StringInterner`.
+/// - [prelude]: `PreludeConfig`.
+/// - [prelude_units]: Explicit compiled Tier-4 prelude unit handles.
+///
+/// ## Returns
+/// Pair `(updated_graph, ResolvedWorkspace)`.
+resolve_workspace_with_prelude(
+  graph: UnitGraph,
+  inputs: [WorkspaceUnitInput],
+  interner: StringInterner,
+  prelude: PreludeConfig,
+  prelude_units: [UnitId],
+) -> (UnitGraph, ResolvedWorkspace) {
+  reg = register_workspace_inputs(graph, inputs);
+  g0 = reg[0];
+  input_map = reg[1];
+  env0 = lexical_env_with_prelude(prelude);
+  topo_graph = build_workspace_topo_graph(g0, input_map);
+  match unit_graph_topo_order(topo_graph) {
+    #topoOrderErr(errs) -> (
+      g0,
+      ResolvedWorkspace(
+        compile_order: [],
+        defs: env0.defs,
+        scopes: env0.scopes,
+        overloads: overload_into_arena(env0.overloads),
+        units: Map(),
+        errors: errs,
+      ),
+    ),
+    #topoOrderOk(raw_order) -> {
+      prelude_reach = collect_prelude_reach(topo_graph, prelude_units);
+      compile_order = order_prelude_first(raw_order, prelude_reach);
+      done = loop i {
+        initial .g = g0;
+        initial .env = env0;
+        initial .rmap: Map(int, UnitResolution) = Map();
+        initial .all_errs: [ResolveError] = [];
+        while i < compile_order.len;
+        uid = compile_order[i] else #outOfBounds -> UnitId(raw: -1);
+        step = match input_map.get(uid.raw) {
+          #notFound -> (g, env, rmap, all_errs),
+          inp -> {
+            imps: [ImportSpec] = match unit_graph_get(g, uid) { #none -> [], u -> u.imports };
+            psrc: UnitPreludeSource = if prelude_reach.contains(uid.raw) {
+              #preludeNone
+            } else if prelude_units.len > 0 { #preludeUnits(prelude_units) } else { #preludeConfig(prelude) };
+            r = resolve_single_in_env(inp, imps, interner, g, psrc, env);
+            ures = r[1];
+            g1 = match unit_graph_get(g, uid) {
+              #none -> g,
+              info -> unit_graph_set(g, uid, info with { exports = ures.exports }),
+            };
+            (g1, r[0], rmap.set(uid.raw, ures), all_errs ++ ures.errors)
+          },
+        };
+        g' = step[0];
+        env' = step[1];
+        rmap' = step[2];
+        all_errs' = step[3];
+      };
+      ws = ResolvedWorkspace(
+        compile_order:,
+        defs: done.env.defs,
+        scopes: done.env.scopes,
+        overloads: overload_into_arena(done.env.overloads),
+        units: done.rmap,
+        errors: sort_resolve_errors(done.all_errs),
+      );
+      (done.g, ws)
+    },
+  }
+}
+
+/// Resolves a multi-unit workspace in topological dependency order using [prelude].
+///
+/// ## Params
+/// - [graph]: Workspace `UnitGraph`.
+/// - [inputs]: Per-unit AST inputs.
+/// - [interner]: Shared `StringInterner`.
+/// - [prelude]: `PreludeConfig`.
+///
+/// ## Returns
+/// Pair `(updated_graph, ResolvedWorkspace)`.
+resolve_workspace(
+  graph: UnitGraph,
+  inputs: [WorkspaceUnitInput],
+  interner: StringInterner,
+  prelude: PreludeConfig,
+) -> (UnitGraph, ResolvedWorkspace) = resolve_workspace_with_prelude(graph, inputs, interner, prelude, []);

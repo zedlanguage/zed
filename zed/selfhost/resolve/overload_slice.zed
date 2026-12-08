@@ -1,0 +1,256 @@
+//! Two-chain [CandidateView] and canonically sorted `CandidateSlice` helpers for overload and UFCS candidate
+//! sets.
+//!
+//! Mirrors `crates/zed-resolve/src/overload/slice.rs` 1-to-1: zero-materialization two-chain cardinality,
+//! `first`, `single`, `contains`, `as_single_slice`, `to_vec`, and `CandidateSlice` construction/queries in
+//! `O(1)` or `O(log n)`.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.sort.{binary_search_int, sort_dedup_ints};
+
+import resolve.model.{CandidateSlice, DefId, raws_to_def_ids};
+
+/// Zero-copy view over up to two sorted ascending unique raw `DefId` slices.
+///
+/// ## Fields
+/// - [first_defs]: First sorted ascending unique raw `DefId` slice.
+/// - [second_defs]: Second sorted ascending unique raw `DefId` slice.
+struct CandidateView { first_defs: [int], second_defs: [int] }
+
+/// Returns the empty [CandidateView].
+///
+/// ## Returns
+/// Empty two-chain view.
+candidate_view_empty() -> CandidateView = CandidateView(first_defs: [], second_defs: []);
+
+/// Constructs a [CandidateView] over two sorted ascending unique raw `DefId` chains.
+///
+/// ## Params
+/// - [first_defs]: First sorted unique chain.
+/// - [second_defs]: Second sorted unique chain.
+///
+/// ## Returns
+/// Combined [CandidateView].
+candidate_view_new(first_defs: [int], second_defs: [int]) -> CandidateView = CandidateView(
+  first_defs:,
+  second_defs:,
+);
+
+/// Returns `true` when [v] contains zero candidates (`O(1)`).
+///
+/// ## Params
+/// - [v]: Candidate view.
+///
+/// ## Returns
+/// `true` iff both chains are empty.
+candidate_view_is_empty(v: CandidateView) -> bool = v.first_defs.len == 0 && v.second_defs.len == 0;
+
+/// Merges two sorted unique raw `DefId` chains in `O(|a| + |b|)` without duplicates.
+///
+/// ## Params
+/// - [v]: Candidate view.
+///
+/// ## Returns
+/// Canonical sorted deduplicated raw `DefId` array.
+candidate_view_to_raw_vec(v: CandidateView) -> [int] = if v.second_defs.len == 0 {
+  v.first_defs
+} else if v.first_defs.len == 0 { v.second_defs } else {
+  a = v.first_defs;
+  b = v.second_defs;
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [int] = [];
+    while i < a.len || j < b.len;
+    if i < a.len && j < b.len {
+      x = get_int(a, i, 0);
+      y = get_int(b, j, 0);
+      if x < y {
+        out' = out.push(x);
+        i' = i + 1;
+      } else if x > y {
+        out' = out.push(y);
+        j' = j + 1;
+      } else {
+        out' = out.push(x);
+        i' = i + 1;
+        j' = j + 1;
+      };
+    } else if i < a.len {
+      out' = out.push(get_int(a, i, 0));
+      i' = i + 1;
+    } else {
+      out' = out.push(get_int(b, j, 0));
+      j' = j + 1;
+    };
+  }.out
+};
+
+/// Materializes all unique candidates in [v] as sorted ascending `DefId` handles.
+///
+/// ## Params
+/// - [v]: Candidate view.
+///
+/// ## Returns
+/// Sorted deduplicated `DefId` array.
+candidate_view_to_vec(v: CandidateView) -> [DefId] = raws_to_def_ids(candidate_view_to_raw_vec(v));
+
+/// Returns the exact count of distinct candidates in [v] (`O(1)` for single or disjoint chains).
+///
+/// ## Params
+/// - [v]: Candidate view.
+///
+/// ## Returns
+/// Cardinality of the union of both chains.
+candidate_view_len(v: CandidateView) -> int = if v.second_defs.len == 0 {
+  v.first_defs.len
+} else if v.first_defs.len == 0 { v.second_defs.len } else {
+  a_lo = get_int(v.first_defs, 0, 0);
+  a_hi = get_int(v.first_defs, v.first_defs.len - 1, 0);
+  b_lo = get_int(v.second_defs, 0, 0);
+  b_hi = get_int(v.second_defs, v.second_defs.len - 1, 0);
+  // Fast disjoint-range check matches Rust `CandidateView::len`.
+  if a_hi < b_lo || b_hi < a_lo { v.first_defs.len + v.second_defs.len } else {
+    candidate_view_to_raw_vec(v).len
+  }
+};
+
+/// Returns the smallest candidate `DefId` in [v] in `O(1)`, or `[#none]`.
+///
+/// ## Params
+/// - [v]: Candidate view.
+///
+/// ## Returns
+/// Minimum `DefId`, or `[#none]` when empty.
+candidate_view_first(v: CandidateView) -> DefId | #none = if v.first_defs.len == 0 && v.second_defs.len == 0 {
+  #none
+} else if v.second_defs.len == 0 { DefId(raw: get_int(v.first_defs, 0, 0)) } else if v.first_defs.len == 0 {
+  DefId(raw: get_int(v.second_defs, 0, 0))
+} else {
+  a = get_int(v.first_defs, 0, 0);
+  b = get_int(v.second_defs, 0, 0);
+  DefId(raw: if a <= b then a else b)
+};
+
+/// Returns the sole candidate `DefId` in `O(1)` iff cardinality of [v] is `1`.
+///
+/// ## Params
+/// - [v]: Candidate view.
+///
+/// ## Returns
+/// Sole `DefId`, or `[#none]` when empty or multi-candidate.
+candidate_view_single(v: CandidateView) -> DefId | #none = if v.first_defs.len == 0
+  && v.second_defs.len == 0 { #none } else if v.first_defs.len == 1 && v.second_defs.len == 0 {
+  DefId(raw: get_int(v.first_defs, 0, 0))
+} else if v.first_defs.len == 0 && v.second_defs.len == 1 {
+  DefId(raw: get_int(v.second_defs, 0, 0))
+} else if v.first_defs.len == 1 && v.second_defs.len == 1 {
+  a = get_int(v.first_defs, 0, 0);
+  b = get_int(v.second_defs, 0, 0);
+  if a == b then DefId(raw: a) else #none
+} else { #none };
+
+/// Returns `true` iff [target] appears in either chain of [v] (`O(log n)`).
+///
+/// ## Params
+/// - [v]: Candidate view.
+/// - [target]: Candidate `DefId` to test.
+///
+/// ## Returns
+/// Membership boolean.
+candidate_view_contains(v: CandidateView, target: DefId) -> bool {
+  in_a = match binary_search_int(v.first_defs, target.raw) { #found(_) -> true, #insertAt(_) -> false };
+  if in_a { true } else {
+    match binary_search_int(v.second_defs, target.raw) { #found(_) -> true, #insertAt(_) -> false }
+  }
+}
+
+/// Borrows a single contiguous raw slice when [v] has at most one non-empty chain.
+///
+/// ## Params
+/// - [v]: Candidate view.
+///
+/// ## Returns
+/// Single raw slice, or `[#none]` when both chains are non-empty.
+candidate_view_as_single_slice(v: CandidateView) -> [int] | #none = if v.second_defs.len == 0 {
+  v.first_defs
+} else if v.first_defs.len == 0 { v.second_defs } else { #none };
+
+/// Constructs a canonical sorted, deduplicated `CandidateSlice` from [defs].
+///
+/// ## Params
+/// - [defs]: Unsorted or possibly duplicated `DefId` array.
+///
+/// ## Returns
+/// Canonical `CandidateSlice`.
+candidate_slice_from_defs(defs: [DefId]) -> CandidateSlice {
+  raws = loop i {
+    initial .out: [int] = [];
+    while i < defs.len;
+    d = defs[i] else #outOfBounds -> DefId(raw: 0);
+    out' = out.push(d.raw);
+  }.out;
+  CandidateSlice(defs: sort_dedup_ints(raws))
+}
+
+/// Constructs a canonical sorted, deduplicated `CandidateSlice` from raw ints [raws].
+///
+/// ## Params
+/// - [raws]: Raw `DefId` integer array.
+///
+/// ## Returns
+/// Canonical `CandidateSlice`.
+candidate_slice_from_raws(raws: [int]) -> CandidateSlice = CandidateSlice(defs: sort_dedup_ints(raws));
+
+/// Returns a [CandidateView] over owned `CandidateSlice` [s].
+///
+/// ## Params
+/// - [s]: Owned candidate slice.
+///
+/// ## Returns
+/// Single-chain [CandidateView].
+candidate_slice_view(s: CandidateSlice) -> CandidateView = CandidateView(first_defs: s.defs, second_defs: []);
+
+/// Returns `true` when [s] contains no candidates.
+///
+/// ## Params
+/// - [s]: Candidate slice.
+///
+/// ## Returns
+/// `true` iff empty.
+candidate_slice_is_empty(s: CandidateSlice) -> bool = s.defs.len == 0;
+
+/// Returns the number of unique candidates in [s].
+///
+/// ## Params
+/// - [s]: Candidate slice.
+///
+/// ## Returns
+/// Exact candidate count.
+candidate_slice_len(s: CandidateSlice) -> int = s.defs.len;
+
+/// Returns `true` when [target] is present in [s] (`O(log n)`).
+///
+/// ## Params
+/// - [s]: Candidate slice.
+/// - [target]: Candidate `DefId`.
+///
+/// ## Returns
+/// Membership boolean.
+candidate_slice_contains(s: CandidateSlice, target: DefId) -> bool = match binary_search_int(
+  s.defs,
+  target.raw,
+) {
+  #found(_) -> true,
+  #insertAt(_) -> false,
+};
+
+/// Materializes [s] into a sorted ascending `DefId` array.
+///
+/// ## Params
+/// - [s]: Candidate slice.
+///
+/// ## Returns
+/// Sorted `DefId` array.
+candidate_slice_to_vec(s: CandidateSlice) -> [DefId] = raws_to_def_ids(s.defs);

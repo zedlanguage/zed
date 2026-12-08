@@ -1,0 +1,207 @@
+//! Pure-Zed AST statement, generation-key, and type-refinement node definitions.
+//!
+//! Mirrors `crates/zed-syntax/src/ast/{gen,ty_pat}.rs` statement and refinement variants cleanly under 300
+//! LOC.
+//!
+//! Temporary Wave-1 model of `crates/zed-syntax`: the coordinator approved it as a declared temporary module
+//! until the pure-Zed `zed-syntax` port lands on `main`. Wave-2 deletes this file and imports the real port
+//! instead.
+
+import resolve.deps.ast_ops.{BindTarget, FloatClass, RangeKind, RefineCmpOp, RefineMeasure};
+
+import resolve.deps.intern.{SymId};
+
+import span.types.{Span};
+
+/// Quantified index key payload (`name in iter`).
+///
+/// ## Fields
+/// - [name]: Bound index variable symbol.
+/// - [iter]: Domain expression ID.
+/// - [span]: Source span of the key.
+struct AstIndexKeyBound { name: SymId, iter: int, span: Span }
+
+/// Key entry in an `IndexedDef` or keyed `initial` (`k in iter` or `expr`).
+///
+/// ## Variants
+/// - [#idxBound]: Quantified binder `name in iter`.
+/// - [#idxExpr]: Concrete index expression ID.
+type AstIndexKey = #idxBound(AstIndexKeyBound) | #idxExpr(int);
+
+/// Boundary clause attached to an `IndexedDef`.
+///
+/// ## Fields
+/// - [keys]: Boundary key list.
+/// - [value]: Boundary value expression ID.
+/// - [span]: Source span of the boundary item.
+struct AstBoundaryItem { keys: [AstIndexKey], value: int, span: Span }
+
+/// Port or stream push target (`path[keys...]@port <- value`).
+///
+/// ## Fields
+/// - [path]: Dotted root and field path.
+/// - [port]: Optional explicit port facet name.
+/// - [keys]: Keyed index expressions.
+struct AstPushTarget { path: [SymId], port: SymId | #none, keys: [int] }
+
+/// Typed `initial x: T = e;` target payload.
+///
+/// ## Fields
+/// - [name]: State variable name.
+/// - [ty]: Declared type ID.
+struct AstInitTyped { name: SymId, ty: int }
+
+/// Loop frame boundary initializer payload.
+///
+/// ## Fields
+/// - [loop_name]: Target loop binding symbol.
+/// - [facet]: Facet name (`frames`, etc.).
+/// - [keys]: Boundary index keys.
+/// - [field]: Boundary field name.
+struct AstInitFrameBoundary { loop_name: SymId, facet: SymId, keys: [AstIndexKey], field: SymId }
+
+/// Indexed `initial name[keys] = e;` target payload.
+///
+/// ## Fields
+/// - [name]: Target table variable name.
+/// - [keys]: Boundary index keys.
+struct AstInitIndexed { name: SymId, keys: [AstIndexKey] }
+
+/// Target of a `Stmt::Initial` declaration inside a generation `loop`.
+///
+/// ## Variants
+/// - [#initTyped]: Typed scalar/state initializer `initial x: T = e;`.
+/// - [#initNames]: Untyped single or multi-name initializer `initial a, b = e;`.
+/// - [#initFrameBoundary]: Loop frame boundary `initial loop@facet[keys].field = e;`.
+/// - [#initIndexed]: Keyed array/table initial `initial name[keys] = e;`.
+type AstInitTarget = #initTyped(AstInitTyped)
+  | #initNames([SymId])
+  | #initFrameBoundary(AstInitFrameBoundary)
+  | #initIndexed(AstInitIndexed);
+
+/// Statement `Stmt::Bind` payload.
+///
+/// ## Fields
+/// - [local_kw]: `true` when written with explicit `local` keyword.
+/// - [targets]: Bound target list.
+/// - [ty]: Optional type annotation ID (`-1` when absent).
+/// - [value]: Initializer expression ID.
+struct AstStmtBind { local_kw: bool, targets: [BindTarget], ty: int, value: int }
+
+/// Statement `Stmt::Initial` payload.
+///
+/// ## Fields
+/// - [target]: Initializer target form.
+/// - [value]: Initializer expression ID.
+/// - [carry_forward]: `true` when carrying forward across generations.
+struct AstStmtInitial { target: AstInitTarget, value: int, carry_forward: bool }
+
+/// Statement `Stmt::IndexedDef` payload.
+///
+/// ## Fields
+/// - [name]: Bound collection name.
+/// - [keys]: Definition index keys.
+/// - [value]: Element expression ID.
+/// - [boundaries]: Optional boundary clauses.
+struct AstStmtIndexedDef { name: SymId, keys: [AstIndexKey], value: int, boundaries: [AstBoundaryItem] }
+
+/// Statement `Stmt::Push` payload (`target <- value`).
+///
+/// ## Fields
+/// - [target]: Destination push target.
+/// - [value]: Pushed expression ID.
+struct AstStmtPush { target: AstPushTarget, value: int }
+
+/// Statement `Stmt::Emit` payload (`emit [target <-] value`).
+///
+/// ## Fields
+/// - [target]: Optional destination push target.
+/// - [value]: Emitted expression ID.
+struct AstStmtEmit { target: AstPushTarget | #none, value: int }
+
+/// Complete surface statement AST node (`zed_syntax::ast::Stmt`).
+///
+/// ## Variants
+/// - [#stmtBind]: Binding statement (`x = e;` / `.x = e;`).
+/// - [#stmtInitial]: Generation loop `initial` statement.
+/// - [#stmtWhile]: Loop continuation guard `while cond;`.
+/// - [#stmtUntil]: Loop termination guard `until cond;`.
+/// - [#stmtBreak]: Loop exit `break;`.
+/// - [#stmtIndexedDef]: Indexed recurrence definition.
+/// - [#stmtReturn]: Explicit `return` statement.
+/// - [#stmtPush]: Port/stream push statement `target <- val;`.
+/// - [#stmtEmit]: Stream emit statement.
+/// - [#stmtExpr]: Expression statement.
+/// - [#stmtDecl]: Nested declaration statement.
+/// - [#stmtError]: Error-recovery node.
+type AstStmt = #stmtBind(AstStmtBind)
+  | #stmtInitial(AstStmtInitial)
+  | #stmtWhile(int)
+  | #stmtUntil(int)
+  | #stmtBreak
+  | #stmtIndexedDef(AstStmtIndexedDef)
+  | #stmtReturn([int])
+  | #stmtPush(AstStmtPush)
+  | #stmtEmit(AstStmtEmit)
+  | #stmtExpr(int)
+  | #stmtDecl(int)
+  | #stmtError;
+
+/// Bracket refinement range bound payload (`low..=high` / `low..<high`).
+///
+/// ## Fields
+/// - [low]: Optional lower-bound expression ID (`-1` when omitted).
+/// - [kind]: Range exclusivity.
+/// - [high]: Optional upper-bound expression ID (`-1` when omitted).
+struct AstRangeRefine { low: int, kind: RangeKind, high: int }
+
+/// Bracket refinement comparison payload (`op rhs`).
+///
+/// ## Fields
+/// - [op]: Comparison operator.
+/// - [rhs]: Right-hand bound expression ID.
+struct AstCmpConstraint { op: RefineCmpOp, rhs: int }
+
+/// Measure refinement constraint (`len 1..=80` or `len > 0`).
+///
+/// ## Variants
+/// - [#mcRange]: Range measure constraint.
+/// - [#mcCmp]: Comparison measure constraint.
+type AstMeasureConstraint = #mcRange(AstRangeRefine) | #mcCmp(AstCmpConstraint);
+
+/// Bracket refinement comparison item (`int[x <= 5]` / `f64[> 0.0]`).
+///
+/// ## Fields
+/// - [binder]: Optional refinement value binder.
+/// - [op]: Comparison operator.
+/// - [rhs]: Bound expression ID.
+struct AstBrCmp { binder: SymId | #none, op: RefineCmpOp, rhs: int }
+
+/// Bracket refinement measure item (`Utf8String[len 1..=80]`).
+///
+/// ## Fields
+/// - [measure]: Measure keyword (`len`, `card`, `num`, `den`).
+/// - [constraint]: Range or comparison constraint.
+struct AstBrMeasure { measure: RefineMeasure, constraint: AstMeasureConstraint }
+
+/// Single item inside a type bracket refinement group (`T[...]`).
+///
+/// ## Variants
+/// - [#brCmp]: Direct comparison bound.
+/// - [#brFloatClass]: Float class (`finite`).
+/// - [#brMeasure]: Measure constraint (`len`, `card`, `num`, `den`).
+/// - [#brRange]: Direct numeric range bound.
+/// - [#brUnknownWord]: Unrecognized refinement word (read-tracked).
+type AstBracketRefineItem = #brCmp(AstBrCmp)
+  | #brFloatClass(FloatClass)
+  | #brMeasure(AstBrMeasure)
+  | #brRange(AstRangeRefine)
+  | #brUnknownWord(SymId);
+
+/// Trailing `where [x ->] pred` type refinement clause.
+///
+/// ## Fields
+/// - [binder]: Optional binder symbol.
+/// - [pred]: Predicate expression ID.
+/// - [span]: Source span of the clause.
+struct AstTypeWhereRefine { binder: SymId | #none, pred: int, span: Span }

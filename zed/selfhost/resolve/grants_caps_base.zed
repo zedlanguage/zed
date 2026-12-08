@@ -1,0 +1,376 @@
+//! AST capability-name classifiers, annotation extractors, and control-flow worklist child pushers backing
+//! `grants_scan.zed` and `grants_graph.zed`.
+//!
+//! Mirrors the standalone classifiers of `crates/zed-resolve/src/grants_caps.rs` and
+//! `push_scan_ctrl_children` in `crates/zed-resolve/src/walk_spec.rs` 1-to-1.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_decl, ast_expr};
+
+import resolve.deps.ast_decl.{AstDecl};
+
+import resolve.deps.ast_expr.{AstElseArm, AstExpr, AstFieldUpdate, AstForGen, AstMatchArm};
+
+import resolve.deps.ast_ops.{AstAnnot, AstCallArg, AstParam};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.deps.str_decode.{decode_string_literal};
+
+import resolve.grants_model.{DirectCapabilityUse};
+
+import resolve.manifest_model.{Capability, capability_parse};
+
+import span.types.{Span, span_synthetic};
+
+/// Iterative worklist item for AST capability and callee scanning.
+///
+/// ## Variants
+/// - [#scanDecl]: Declaration ID.
+/// - [#scanStmt]: Statement ID.
+/// - [#scanExpr]: Expression ID.
+type ScanWork = #scanDecl(int) | #scanStmt(int) | #scanExpr(int);
+
+/// Maps a port member identifier (`stdout`, `files`, `socket`, ...) to its `Capability`.
+///
+/// ## Params
+/// - [name]: Member identifier text.
+///
+/// ## Returns
+/// Required `Capability`, or `#none`.
+port_member_capability(name: Utf8String) -> Capability | #none = if name == "stdout"
+  || name == "stderr"
+  || name == "stdin" { #capNamed("stdio") } else if name == "files" || name == "fs" {
+  #capPort("Files")
+} else if name == "socket" || name == "net" { #capPort("Socket") } else { #none };
+
+/// Maps a facet read identifier (`files`, `args`) to its `Capability`.
+///
+/// ## Params
+/// - [facet]: Facet name text.
+///
+/// ## Returns
+/// Required `Capability`, or `#none`.
+facet_port_capability(facet: Utf8String) -> Capability | #none = if facet == "files" {
+  #capPort("Files")
+} else if facet == "args" { #capPort("MainArgs") } else { #none };
+
+/// Returns the ambient `Capability` required by a direct call to builtin [name], if any.
+///
+/// ## Params
+/// - [name]: Builtin identifier text.
+///
+/// ## Returns
+/// Required `Capability`, or `#none`.
+builtin_call_capability(name: Utf8String) -> Capability | #none = if name == "print"
+  || name == "println"
+  || name == "eprint"
+  || name == "eprintln"
+  || name == "readLine" { #capNamed("stdio") } else if name == "readFile"
+  || name == "writeFile"
+  || name == "openFile"
+  || name == "deleteFile"
+  || name == "removeFile"
+  || name == "mkdir"
+  || name == "rmdir"
+  || name == "readDir" { #capPort("Files") } else if name == "now"
+  || name == "wallTime"
+  || name == "monotonicNow"
+  || name == "systemZone"
+  || name == "sleep"
+  || name == "clock" { #capPort("Clock") } else if name == "randomBytes" { #capPort("Random") } else if name
+  == "connect"
+  || name == "listen" { #capPort("Socket") } else if name == "spawn" || name == "run" || name == "osSpawn" {
+  #capPort("Process")
+} else if name == "getEnv" || name == "envVar" { #capNamed("env") } else { #none };
+
+/// Extracts direct capability demands from `@foreign`/`@store`/`@port`/`@capability`/`@requires`.
+///
+/// Fails closed to `<undecodable>` if the first annotation argument is missing or non-literal.
+///
+/// ## Params
+/// - [annot]: Annotation AST node.
+/// - [arena]: AST arena.
+/// - [interner]: String interner.
+/// - [caps]: Accumulated direct capability uses.
+///
+/// ## Returns
+/// Updated `[DirectCapabilityUse]` list.
+collect_annot_caps(
+  annot: AstAnnot,
+  arena: AstArena,
+  interner: StringInterner,
+  caps: [DirectCapabilityUse],
+) -> [DirectCapabilityUse] {
+  name = interner_resolve_or_empty(interner, annot.name);
+  fail_closed = "<undecodable>";
+  decoded: Utf8String | #none = if annot.args.len == 0 { #none } else {
+    a0: AstCallArg = annot.args[0]
+      else #outOfBounds -> AstCallArg(label: #none, value: -1, span: span_synthetic());
+    if a0.value < 0 { #none } else {
+      match ast_expr(arena, a0.value) {
+        #exprString(sym) -> decode_string_literal(interner_resolve_or_empty(interner, sym)),
+        _ -> #none,
+      }
+    }
+  };
+  arg_str = match decoded { #none -> fail_closed, s -> s };
+  if name == "foreign" {
+    caps.push(DirectCapabilityUse(capability: #capForeign(arg_str), span: annot.span))
+  } else if name == "store" {
+    caps.push(DirectCapabilityUse(capability: #capStore(arg_str), span: annot.span))
+  } else if name == "port" {
+    caps.push(DirectCapabilityUse(capability: #capPort(arg_str), span: annot.span))
+  } else if name == "capability" || name == "requires" {
+    cap = match decoded {
+      #none -> #capNamed(fail_closed),
+      raw -> match capability_parse(raw) { #capOk(c) -> c, #capErr(_) -> #capNamed(fail_closed) },
+    };
+    caps.push(DirectCapabilityUse(capability: cap, span: annot.span))
+  } else { caps }
+}
+
+/// Records `store(<backend>)` capability demand on `with store(...)` facet expressions.
+///
+/// Fails closed to `<unknown>` if the backend is dynamic.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [facet]: Facet name symbol.
+/// - [args]: Facet call arguments.
+/// - [span]: Expression span.
+/// - [interner]: String interner.
+/// - [caps]: Accumulated direct capability uses.
+///
+/// ## Returns
+/// Updated `[DirectCapabilityUse]` list.
+record_with_facet_cap(
+  arena: AstArena,
+  facet: SymId,
+  args: [AstCallArg],
+  span: Span,
+  interner: StringInterner,
+  caps: [DirectCapabilityUse],
+) -> [DirectCapabilityUse] = if interner_resolve_or_empty(interner, facet) != "store" { caps } else {
+  backend = if args.len == 0 { "<unknown>" } else {
+    a0: AstCallArg = args[0] else #outOfBounds -> AstCallArg(label: #none, value: -1, span: span_synthetic());
+    if a0.value < 0 { "<unknown>" } else {
+      match ast_expr(arena, a0.value) {
+        #exprCall(c) -> match ast_expr(arena, c.callee) {
+          #exprName(sym) -> interner_resolve_or_empty(interner, sym),
+          _ -> "<unknown>",
+        },
+        #exprName(sym) -> interner_resolve_or_empty(interner, sym),
+        _ -> "<unknown>",
+      }
+    }
+  };
+  caps.push(DirectCapabilityUse(capability: #capStore(backend), span:))
+};
+
+/// Checks a push/emit target `(path, port_raw)` for port-member capability demands.
+///
+/// ## Params
+/// - [path]: Push target path segments.
+/// - [port_raw]: Optional port symbol raw ID (`-1` when absent).
+/// - [span]: Statement or declaration span.
+/// - [interner]: String interner.
+/// - [caps]: Accumulated direct capability uses.
+///
+/// ## Returns
+/// Updated `[DirectCapabilityUse]` list.
+check_push_target_cap(
+  path: [SymId],
+  port_raw: int,
+  span: Span,
+  interner: StringInterner,
+  caps: [DirectCapabilityUse],
+) -> [DirectCapabilityUse] {
+  hit = loop i {
+    initial .found = false;
+    initial .cap: Capability = #capNamed("");
+    while i < path.len && !found;
+    seg = path[i] else #outOfBounds -> SymId(raw: 0);
+    res = match port_member_capability(interner_resolve_or_empty(interner, seg)) {
+      #none -> (false, cap),
+      c -> (true, c),
+    };
+    if res[0] {
+      found' = true;
+      cap' = res[1];
+    };
+  };
+  if hit.found { caps.push(DirectCapabilityUse(capability: hit.cap, span:)) } else if port_raw >= 0 {
+    match port_member_capability(interner_resolve_or_empty(interner, SymId(raw: port_raw))) {
+      #none -> caps,
+      c -> caps.push(DirectCapabilityUse(capability: c, span:)),
+    }
+  } else { caps }
+}
+
+/// Unwraps outer `#declAnnotated` layers, returning `(inner_decl_id, collected_annots)`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [decl_id]: Outer declaration ID.
+///
+/// ## Returns
+/// Pair `(inner_decl_id, [AstAnnot])`.
+unwrap_decl_annots(arena: AstArena, decl_id: int) -> (int, [AstAnnot]) {
+  res = loop {
+    initial .cur = decl_id;
+    initial .annots: [AstAnnot] = [];
+    initial done = false;
+    while !done;
+    match ast_decl(arena, cur) {
+      #declAnnotated(a) -> {
+        annots' = annots ++ a.annots;
+        cur' = a.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  (res.cur, res.annots)
+}
+
+/// Returns the human-readable declaration name for [decl_id] inside [arena].
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [decl_id]: Unwrapped declaration ID.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Identifier name, `"<bind>"`, or `"<unit>"`.
+decl_display_name(arena: AstArena, decl_id: int, interner: StringInterner) -> Utf8String = match ast_decl(
+  arena,
+  decl_id,
+) {
+  #declFunction(f) -> interner_resolve_or_empty(interner, f.name),
+  #declMethod(m) -> interner_resolve_or_empty(interner, m.name),
+  #declStruct(s) -> interner_resolve_or_empty(interner, s.name),
+  #declTypeAlias(t) -> interner_resolve_or_empty(interner, t.name),
+  #declIndexedDef(ix) -> interner_resolve_or_empty(interner, ix.name),
+  #declSignature(sg) -> interner_resolve_or_empty(interner, sg.name),
+  #declBind(b) -> loop i {
+    initial .found = false;
+    initial .out = "<bind>";
+    while i < b.targets.len && !found;
+    t = b.targets[i] else #outOfBounds -> #bindWild;
+    res = match t {
+      #bindName(s) -> (true, interner_resolve_or_empty(interner, s)),
+      #bindWild -> (false, out),
+    };
+    if res[0] {
+      found' = true;
+      out' = res[1];
+    };
+  }.out,
+  _ -> "<unit>",
+};
+
+/// Returns `true` when [decl_id] is marked `local`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [decl_id]: Unwrapped declaration ID.
+///
+/// ## Returns
+/// `true` iff `local_kw` is set on the declaration.
+decl_is_local(arena: AstArena, decl_id: int) -> bool = match ast_decl(arena, decl_id) {
+  #declFunction(f) -> f.local_kw,
+  #declMethod(m) -> m.local_kw,
+  #declStruct(s) -> s.local_kw,
+  #declTypeAlias(t) -> t.local_kw,
+  #declBind(b) -> b.local_kw,
+  #declIndexedDef(ix) -> ix.local_kw,
+  #declSignature(sg) -> sg.local_kw,
+  _ -> false,
+};
+
+/// Pushes child work items for control-flow expressions (`Block`, `Lambda`, `If`, `With`, `Else`, `Match`,
+/// `For`, `Loop`).
+///
+/// Mirrors `crates/zed-resolve/src/walk_spec.rs::push_scan_ctrl_children` 1-to-1.
+///
+/// ## Params
+/// - [expr]: Expression payload.
+/// - [work]: Iterative scan worklist.
+///
+/// ## Returns
+/// Updated worklist.
+push_scan_ctrl_children(expr: AstExpr, work: [ScanWork]) -> [ScanWork] = match expr {
+  #exprBlock(b) -> {
+    w0 = if b.tail >= 0 then work.push(#scanExpr(b.tail)) else work;
+    loop i {
+      initial .w = w0;
+      while i < b.stmts.len;
+      w' = w.push(#scanStmt(get_int(b.stmts, i, 0)));
+    }.w
+  },
+  #exprLambda(l) -> {
+    w0 = work.push(#scanExpr(l.body));
+    loop i {
+      initial .w = w0;
+      while i < l.params.len;
+      p = l.params[i]
+        else #outOfBounds -> AstParam(
+          name: SymId(raw: 0),
+          ty: -1,
+          default_expr: -1,
+          is_pos: false,
+          span: span_synthetic(),
+        );
+      if p.default_expr >= 0 {
+        w' = w.push(#scanExpr(p.default_expr));
+      };
+    }.w
+  },
+  #exprIf(ix) -> {
+    w0 = if ix.else_branch >= 0 then work.push(#scanExpr(ix.else_branch)) else work;
+    w0.push(#scanExpr(ix.then_branch)).push(#scanExpr(ix.cond))
+  },
+  #exprWith(wt) -> {
+    w0 = loop i {
+      initial .w = work;
+      while i < wt.updates.len;
+      u: AstFieldUpdate = wt.updates[i] else #outOfBounds -> AstFieldUpdate(path: [], value: -1);
+      w' = w.push(#scanExpr(u.value));
+    }.w;
+    w0.push(#scanExpr(wt.base))
+  },
+  #exprElse(el) -> {
+    w0 = loop i {
+      initial .w = work;
+      while i < el.arms.len;
+      a = el.arms[i] else #outOfBounds -> AstElseArm(pat: -1, body: -1, span: span_synthetic());
+      w' = w.push(#scanExpr(a.body));
+    }.w;
+    w0.push(#scanExpr(el.expr))
+  },
+  #exprMatch(mc) -> {
+    w0 = loop i {
+      initial .w = work;
+      while i < mc.arms.len;
+      a = mc.arms[i] else #outOfBounds -> AstMatchArm(pat: -1, guard: -1, body: -1, span: span_synthetic());
+      w1 = w.push(#scanExpr(a.body));
+      w' = if a.guard >= 0 then w1.push(#scanExpr(a.guard)) else w1;
+    }.w;
+    w0.push(#scanExpr(mc.scrutinee))
+  },
+  #exprFor(fr) -> {
+    w0 = work.push(#scanExpr(fr.body));
+    w1 = if fr.guard >= 0 then w0.push(#scanExpr(fr.guard)) else w0;
+    loop i {
+      initial .w = w1;
+      while i < fr.gens.len;
+      g: AstForGen = fr.gens[i] else #outOfBounds -> AstForGen(binders: [], iter: -1, span: span_synthetic());
+      w' = w.push(#scanExpr(g.iter));
+    }.w
+  },
+  #exprLoop(lp) -> work.push(#scanExpr(lp.body)),
+  _ -> work,
+};

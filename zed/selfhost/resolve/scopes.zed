@@ -1,0 +1,360 @@
+//! Value, method, and type definition builders and prelude seeding for `LexicalEnv`.
+//!
+//! Mirrors `with_prelude`, `define_value`, `bind_existing_value`, `register_method`, `define_type`, and
+//! `bind_existing_type` in `crates/zed-resolve/src/scopes.rs` 1-to-1.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.intern.{SymId, sym_set_insert, sym_set_new};
+
+import resolve.deps.spelling.{spelling_index_new};
+
+import resolve.model.{DefId, DefInfo, DefKind, ScopeId, UnitId, Visibility};
+
+import resolve.model_err.{ErrAmbiguousName, ErrDuplicateDef, ResolveError};
+
+import resolve.overload.{
+  overload_append_or_fork,
+  overload_interner_new,
+  overload_list_slice,
+  overload_new_list,
+};
+
+import resolve.prelude.{PreludeConfig};
+
+import resolve.scopes_core.{env_alloc_def, env_current_scope, env_current_unit, env_enter_scope};
+
+import resolve.scopes_types.{
+  LexicalEnv,
+  TyEntry,
+  UnitAliasEntry,
+  ValEntry,
+  can_merge_cross_scope_overloads,
+  dummy_def_info,
+  dummy_ty_entry,
+  val_entry_new,
+};
+
+import span.types.{Span, span_synthetic};
+
+/// Result of defining a new symbol in `LexicalEnv`.
+///
+/// ## Variants
+/// - [#defOk]: Successfully allocated and bound `(updated_env, DefId)`.
+/// - [#defErr]: Binding conflict carrying `(env_before_or_after_alloc, ResolveError)`.
+type DefResult = #defOk(LexicalEnv, DefId) | #defErr(LexicalEnv, ResolveError);
+
+/// Result of binding an already-allocated `DefId` in `LexicalEnv`.
+///
+/// ## Variants
+/// - [#bindOk]: Successfully bound, returning updated `LexicalEnv`.
+/// - [#bindErr]: Binding conflict carrying `(env, ResolveError)`.
+type BindResult = #bindOk(LexicalEnv) | #bindErr(LexicalEnv, ResolveError);
+
+/// Returns `true` when [name] is bound as a unit qualifier directly in [scope].
+///
+/// ## Params
+/// - [env]: Active environment.
+/// - [name]: Symbol to check.
+/// - [scope]: Target lexical scope.
+///
+/// ## Returns
+/// `true` if a unit alias with [name] exists in [scope].
+local has_unit_in_scope(env: LexicalEnv, name: SymId, scope: ScopeId) -> bool = match env.unit_stacks.get(
+  name.raw,
+) {
+  #notFound -> false,
+  st -> if st.len == 0 { false } else {
+    top = st[st.len - 1]
+      else #outOfBounds -> UnitAliasEntry(
+        scope: ScopeId(raw: -1),
+        unit: UnitId(raw: 0),
+        span: span_synthetic(),
+      );
+    top.scope.raw == scope.raw
+  },
+};
+
+/// Registers a method `DefId` under [method_name] for UFCS lookup in the current scope.
+///
+/// ## Params
+/// - [env]: Active environment.
+/// - [method_name]: Method identifier symbol.
+/// - [def_id]: Method definition handle.
+///
+/// ## Returns
+/// Updated `LexicalEnv` with method chain and undo trail recorded.
+env_register_method(env: LexicalEnv, method_name: SymId, def_id: DefId) -> LexicalEnv {
+  empty_m: [(int, int)] = [];
+  st: [(int, int)] = env.methods_by_name.get(method_name.raw) else #notFound -> empty_m;
+  app = if st.len > 0 {
+    prev = st[st.len - 1] else #outOfBounds -> (0, 0);
+    overload_append_or_fork(env.overloads, prev[0], prev[1], def_id)
+  } else { overload_new_list(env.overloads, def_id) };
+  next_st = st.push((app[1], app[2]));
+  env with {
+    overloads = app[0],
+    methods_by_name = env.methods_by_name.set(method_name.raw, next_st),
+    trail = env.trail.push(#trailMethod(method_name)),
+  }
+}
+
+/// Pushes a fresh single-candidate value entry onto `val_stacks[name]` and records trail.
+///
+/// ## Params
+/// - [env]: Active environment.
+/// - [name]: Value symbol.
+/// - [scope]: Current lexical scope.
+/// - [st]: Existing stack for [name].
+/// - [def_id]: Definition handle.
+/// - [overloadable]: Whether overloads may merge into this entry.
+///
+/// ## Returns
+/// Updated `LexicalEnv`.
+local push_fresh_value_entry(
+  env: LexicalEnv,
+  name: SymId,
+  scope: ScopeId,
+  st: [ValEntry],
+  def_id: DefId,
+  overloadable: bool,
+) -> LexicalEnv {
+  was_empty = st.len == 0;
+  created = overload_new_list(env.overloads, def_id);
+  next_st = st.push(val_entry_new(scope, created[1], created[2], overloadable));
+  next_vis = if was_empty then sym_set_insert(env.visible_val_syms, name) else env.visible_val_syms;
+  next_pending = if was_empty && env.has_val_spelling { env.pending_val_spelling.push(name) } else {
+    env.pending_val_spelling
+  };
+  env with {
+    overloads = created[0],
+    val_stacks = env.val_stacks.set(name.raw, next_st),
+    trail = env.trail.push(#trailValue(name)),
+    visible_val_syms = next_vis,
+    pending_val_spelling = next_pending,
+  }
+}
+
+/// Binds an already-allocated value [def_id] in the current scope, merging overloads cleanly.
+///
+/// ## Params
+/// - [env]: Active environment.
+/// - [name]: Value symbol.
+/// - [def_id]: Already-allocated `DefId`.
+/// - [span]: Binding site span.
+/// - [overloadable]: `true` for functions/methods/overloadable prelude funcs.
+///
+/// ## Returns
+/// [BindResult] with updated environment or duplicate/ambiguity error.
+env_bind_existing_value(
+  env: LexicalEnv,
+  name: SymId,
+  def_id: DefId,
+  span: Span,
+  overloadable: bool,
+) -> BindResult {
+  scope = env_current_scope(env);
+  if has_unit_in_scope(env, name, scope) {
+    #bindErr(env, #errAmbiguousName(ErrAmbiguousName(name:, span:, candidates: [def_id])))
+  } else {
+    empty_v: [ValEntry] = [];
+    st: [ValEntry] = env.val_stacks.get(name.raw) else #notFound -> empty_v;
+    if st.len == 0 { #bindOk(push_fresh_value_entry(env, name, scope, st, def_id, overloadable)) } else {
+      top_idx = st.len - 1;
+      top = st[top_idx] else #outOfBounds -> val_entry_new(ScopeId(raw: -1), 0, 0, false);
+      if top.scope.raw == scope.raw {
+        if overloadable && top.overloadable && !top.ambiguous {
+          app = overload_append_or_fork(env.overloads, top.list_id, top.len, def_id);
+          upd = top with { list_id = app[1], len = app[2], cached_overload = -1 };
+          next_st = st.set(top_idx, upd) else #outOfBounds -> [];
+          #bindOk(env with { overloads = app[0], val_stacks = env.val_stacks.set(name.raw, next_st) })
+        } else {
+          sl = overload_list_slice(env.overloads, top.list_id, top.len);
+          first = if sl.len > 0 {
+            d0 = get_int(sl, 0, -1);
+            if d0 >= 0 && d0 < env.defs.len {
+              (env.defs[d0] else #outOfBounds -> dummy_def_info()).span
+            } else { span_synthetic() }
+          } else { span_synthetic() };
+          #bindErr(env, #errDuplicateDef(ErrDuplicateDef(name:, namespace: #nsValue, first:, second: span)))
+        }
+      } else if overloadable
+        && top.overloadable
+        && !top.ambiguous
+        && can_merge_cross_scope_overloads(env.scopes, env.defs, env.overloads, top, scope) {
+        app = overload_append_or_fork(env.overloads, top.list_id, top.len, def_id);
+        next_st = st.push(val_entry_new(scope, app[1], app[2], true));
+        #bindOk(
+          env with {
+            overloads = app[0],
+            val_stacks = env.val_stacks.set(name.raw, next_st),
+            trail = env.trail.push(#trailValue(name)),
+          },
+        )
+      } else { #bindOk(push_fresh_value_entry(env, name, scope, st, def_id, overloadable)) }
+    }
+  }
+}
+
+/// Defines a value/function/method/local symbol in the current scope.
+///
+/// ## Params
+/// - [env]: Active environment.
+/// - [name]: Value symbol.
+/// - [kind]: Semantic `DefKind`.
+/// - [visibility]: `#visPublic` or `#visLocal`.
+/// - [span]: Declaration source span.
+/// - [is_top]: `true` for unit top-level declarations.
+/// - [overloadable]: `true` when overloads may merge.
+///
+/// ## Returns
+/// [DefResult] with `(updated_env, DefId)` or conflict error.
+env_define_value(
+  env: LexicalEnv,
+  name: SymId,
+  kind: DefKind,
+  visibility: Visibility,
+  span: Span,
+  is_top: bool,
+  overloadable: bool,
+) -> DefResult {
+  scope = env_current_scope(env);
+  unit = env_current_unit(env);
+  if has_unit_in_scope(env, name, scope) {
+    #defErr(env, #errAmbiguousName(ErrAmbiguousName(name:, span:, candidates: [])))
+  } else {
+    alloc = env_alloc_def(env, DefInfo(name:, kind:, visibility:, unit:, scope:, span:, is_top:));
+    def_id = alloc[1];
+    match env_bind_existing_value(alloc[0], name, def_id, span, overloadable) {
+      #bindErr(e2, err) -> #defErr(e2, err),
+      #bindOk(e2) -> {
+        e3 = match kind { #dkMethod(_) -> env_register_method(e2, name, def_id), _ -> e2 };
+        #defOk(e3, def_id)
+      },
+    }
+  }
+}
+
+/// Binds an already-allocated type [def_id] in the current type scope.
+///
+/// ## Params
+/// - [env]: Active environment.
+/// - [name]: Type symbol.
+/// - [def_id]: Type definition handle.
+/// - [span]: Declaration span.
+///
+/// ## Returns
+/// [BindResult] with updated environment or `#errDuplicateDef`.
+env_bind_existing_type(env: LexicalEnv, name: SymId, def_id: DefId, span: Span) -> BindResult {
+  scope = env_current_scope(env);
+  empty_t: [TyEntry] = [];
+  st: [TyEntry] = env.ty_stacks.get(name.raw) else #notFound -> empty_t;
+  has_dup = if st.len == 0 { false } else {
+    top: TyEntry = st[st.len - 1] else #outOfBounds -> dummy_ty_entry();
+    top.scope.raw == scope.raw
+  };
+  if has_dup {
+    top: TyEntry = st[st.len - 1] else #outOfBounds -> dummy_ty_entry();
+    first = if top.def.raw >= 0 && top.def.raw < env.defs.len {
+      (env.defs[top.def.raw] else #outOfBounds -> dummy_def_info()).span
+    } else { span_synthetic() };
+    #bindErr(env, #errDuplicateDef(ErrDuplicateDef(name:, namespace: #nsType, first:, second: span)))
+  } else {
+    was_empty = st.len == 0;
+    next_st = st.push(TyEntry(scope:, def: def_id, ambiguous_defs: []));
+    next_vis = if was_empty then sym_set_insert(env.visible_ty_syms, name) else env.visible_ty_syms;
+    next_pending = if was_empty && env.has_ty_spelling { env.pending_ty_spelling.push(name) } else {
+      env.pending_ty_spelling
+    };
+    #bindOk(
+      env with {
+        ty_stacks = env.ty_stacks.set(name.raw, next_st),
+        trail = env.trail.push(#trailType(name)),
+        visible_ty_syms = next_vis,
+        pending_ty_spelling = next_pending,
+      },
+    )
+  }
+}
+
+/// Defines a type, struct, or type parameter in the current scope.
+///
+/// ## Params
+/// - [env]: Active environment.
+/// - [name]: Type symbol.
+/// - [kind]: Semantic `DefKind`.
+/// - [visibility]: `#visPublic` or `#visLocal`.
+/// - [span]: Declaration source span.
+/// - [is_top]: `true` for unit top-level declarations.
+///
+/// ## Returns
+/// [DefResult] with `(updated_env, DefId)` or `#errDuplicateDef`.
+env_define_type(
+  env: LexicalEnv,
+  name: SymId,
+  kind: DefKind,
+  visibility: Visibility,
+  span: Span,
+  is_top: bool,
+) -> DefResult {
+  scope = env_current_scope(env);
+  unit = env_current_unit(env);
+  alloc = env_alloc_def(env, DefInfo(name:, kind:, visibility:, unit:, scope:, span:, is_top:));
+  match env_bind_existing_type(alloc[0], name, alloc[1], span) {
+    #bindOk(e2) -> #defOk(e2, alloc[1]),
+    #bindErr(e2, err) -> #defErr(e2, err),
+  }
+}
+
+/// Creates a `LexicalEnv` seeded with [prelude] in its root `ScopeId(0)` prelude scope.
+///
+/// ## Params
+/// - [prelude]: `PreludeConfig` specifying built-in types and functions.
+///
+/// ## Returns
+/// Initialized `LexicalEnv`.
+lexical_env_with_prelude(prelude: PreludeConfig) -> LexicalEnv {
+  empty = LexicalEnv(
+    defs: [],
+    scopes: [],
+    overloads: overload_interner_new(),
+    val_stacks: Map(),
+    ty_stacks: Map(),
+    unit_stacks: Map(),
+    methods_by_name: Map(),
+    cached_ufcs: Map(),
+    visible_val_syms: sym_set_new(),
+    visible_ty_syms: sym_set_new(),
+    trail: [],
+    active_scopes: [],
+    method_depth: 0,
+    has_val_spelling: false,
+    val_spelling: spelling_index_new(),
+    has_ty_spelling: false,
+    ty_spelling: spelling_index_new(),
+    pending_val_spelling: [],
+    pending_ty_spelling: [],
+  );
+  sp = span_synthetic();
+  entered = env_enter_scope(empty, #skPrelude, UnitId(raw: 0), sp)[0];
+  // Seed built-in primitive types into Tier-4 root prelude scope.
+  with_tys = loop i {
+    initial .e = entered;
+    while i < prelude.types.len;
+    ty_name = prelude.types[i] else #outOfBounds -> SymId(raw: 0);
+    e' = match env_define_type(e, ty_name, #dkPrelude(false), #visPublic, sp, true) {
+      #defOk(next, _) -> next,
+      #defErr(next, _) -> next,
+    };
+  }.e;
+  // Seed built-in overloadable functions into Tier-4 root prelude scope.
+  loop i {
+    initial .e = with_tys;
+    while i < prelude.funcs.len;
+    fn_name = prelude.funcs[i] else #outOfBounds -> SymId(raw: 0);
+    e' = match env_define_value(e, fn_name, #dkPrelude(true), #visPublic, sp, true, true) {
+      #defOk(next, _) -> next,
+      #defErr(next, _) -> next,
+    };
+  }.e
+}

@@ -1,0 +1,457 @@
+//! Expression, type, and pattern symbol reference collection helpers backing `export_hash_refs`.
+//!
+//! Mirrors `is_unit_alias_receiver`, `push_ref_expr`, `push_ref_expr_ctrl`, `push_ref_type`,
+//! `push_pat_field_refs`, and `push_ref_pat` from `crates/zed-resolve/src/export_hash_refs.rs` 1-to-1.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_expr};
+
+import resolve.deps.ast_expr.{
+  AstElseArm,
+  AstExpr,
+  AstFieldUpdate,
+  AstMatchArm,
+  AstRecordField,
+  AstStringPart,
+};
+
+import resolve.deps.ast_ops.{AstAnnot, AstTypeArg};
+
+import resolve.deps.ast_ty.{AstArrowParam, AstPat, AstPatField, AstRecordTypeField, AstType};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.export_hash_core.{
+  AlphaScope,
+  RefCollectEnv,
+  RefWork,
+  alpha_bind,
+  alpha_lookup,
+  dummy_annot,
+  dummy_pat_field,
+  dummy_type_arg,
+  push_rw,
+};
+
+import resolve.export_hash_refs_gen.{push_ref_for, push_ref_loop, push_ref_without};
+
+import resolve.export_hash_refs_util.{
+  push_call_arg_refs,
+  push_callable_refs,
+  push_single_path,
+  push_unshadowed,
+};
+
+import span.types.{span_synthetic};
+
+/// Returns `true` when [receiver] is an unshadowed imported whole-unit qualifier alias.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [receiver]: Receiver expression ID.
+/// - [alpha]: Active `AlphaScope`.
+/// - [env]: Unit `RefCollectEnv`.
+///
+/// ## Returns
+/// `true` iff [receiver] is `#exprName(sym)` belonging exclusively to `env.unit_aliases`.
+local is_unit_alias_receiver(
+  arena: AstArena,
+  receiver: int,
+  alpha: AlphaScope,
+  env: RefCollectEnv,
+) -> bool = match ast_expr(arena, receiver) {
+  #exprName(sym) -> {
+    raw = sym.raw;
+    if alpha_lookup(alpha, sym) >= 0 || env.local_syms.contains(raw) || env.top_non_local.contains(raw) {
+      false
+    } else { env.unit_aliases.contains(raw) }
+  },
+  _ -> false,
+};
+
+/// Pushes every expression ID in [xs] onto [work] in reverse order.
+///
+/// ## Params
+/// - [xs]: Expression ID list.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Updated `RefWork` stack.
+local push_rev_exprs(xs: [int], work: [RefWork]) -> [RefWork] = loop i {
+  initial .cw = work;
+  while i < xs.len;
+  cw' = cw.push(#rwExpr(get_int(xs, xs.len - 1 - i, -1)));
+}.cw;
+
+/// Pushes type IDs in [xs] onto [work] in reverse order.
+///
+/// ## Params
+/// - [xs]: Type ID list.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Updated `RefWork` stack.
+local push_rev_types(xs: [int], work: [RefWork]) -> [RefWork] = loop i {
+  initial .cw = work;
+  while i < xs.len;
+  cw' = cw.push(#rwType(get_int(xs, xs.len - 1 - i, -1)));
+}.cw;
+
+/// Pushes pattern IDs in [xs] onto [work] in reverse order.
+///
+/// ## Params
+/// - [xs]: Pattern ID list.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Updated `RefWork` stack.
+local push_rev_pats(xs: [int], work: [RefWork]) -> [RefWork] = loop i {
+  initial .cw = work;
+  while i < xs.len;
+  cw' = cw.push(#rwPat(get_int(xs, xs.len - 1 - i, -1)));
+}.cw;
+
+/// Collects references for control-flow and compound expression nodes.
+///
+/// ## Params
+/// - [expr]: Expression node.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Updated `RefWork` stack.
+local push_ref_expr_ctrl(expr: AstExpr, work: [RefWork]) -> [RefWork] = match expr {
+  #exprIs(x) -> work.push(#rwType(x.ty)).push(#rwExpr(x.expr)),
+  #exprUnary(x) -> work.push(#rwExpr(x.operand)),
+  #exprReadFacet(x) -> work.push(#rwExpr(x.receiver)),
+  #exprBinary(x) -> work.push(#rwExpr(x.rhs)).push(#rwExpr(x.lhs)),
+  #exprIndex(x) -> work.push(#rwExpr(x.index)).push(#rwExpr(x.receiver)),
+  #exprRange(x) -> {
+    w0: [RefWork] = if x.end >= 0 then push_rw(work, #rwExpr(x.end)) else work;
+    push_rw(w0, #rwExpr(x.start))
+  },
+  #exprTuple(xs) -> push_rev_exprs(xs, work),
+  #exprArray(xs) -> push_rev_exprs(xs, work),
+  #exprParBool(x) -> push_rev_exprs(x.operands, work),
+  #exprDisplay(d) -> match d {
+    #dispEmpty -> work,
+    #dispSet(xs) -> push_rev_exprs(xs, work),
+    #dispMap(entries) -> loop i {
+      initial .cw = work;
+      while i < entries.len;
+      kv = entries[entries.len - 1 - i] else #outOfBounds -> (-1, -1);
+      cw' = cw.push(#rwExpr(kv[1])).push(#rwExpr(kv[0]));
+    }.cw,
+  },
+  #exprLambda(x) -> push_callable_refs(x.params, -1, x.body, [], work),
+  #exprIf(x) -> {
+    w0: [RefWork] = if x.else_branch >= 0 then push_rw(work, #rwExpr(x.else_branch)) else work;
+    push_rw(push_rw(w0, #rwExpr(x.then_branch)), #rwExpr(x.cond))
+  },
+  #exprElse(x) -> {
+    w0 = loop i {
+      initial .cw = work;
+      while i < x.arms.len;
+      a: AstElseArm = x.arms[x.arms.len - 1 - i]
+        else #outOfBounds -> AstElseArm(pat: -1, body: -1, span: span_synthetic());
+      c1 = push_rw(push_rw(cw, #rwPopScope), #rwExpr(a.body));
+      c2: [RefWork] = if a.pat >= 0 then push_rw(c1, #rwPat(a.pat)) else c1;
+      cw' = push_rw(c2, #rwPushScope);
+    }.cw;
+    push_rw(w0, #rwExpr(x.expr))
+  },
+  #exprMatch(x) -> {
+    w0 = loop i {
+      initial .cw = work;
+      while i < x.arms.len;
+      a: AstMatchArm = x.arms[x.arms.len - 1 - i]
+        else #outOfBounds -> AstMatchArm(pat: -1, guard: -1, body: -1, span: span_synthetic());
+      c1 = push_rw(push_rw(cw, #rwPopScope), #rwExpr(a.body));
+      c2: [RefWork] = if a.guard >= 0 then push_rw(c1, #rwExpr(a.guard)) else c1;
+      cw' = push_rw(push_rw(c2, #rwPat(a.pat)), #rwPushScope);
+    }.cw;
+    push_rw(w0, #rwExpr(x.scrutinee))
+  },
+  #exprWith(x) -> {
+    w0 = loop i {
+      initial .cw = work;
+      while i < x.updates.len;
+      u: AstFieldUpdate = x.updates[x.updates.len - 1 - i]
+        else #outOfBounds -> AstFieldUpdate(path: [], value: -1);
+      cw' = cw.push(#rwExpr(u.value));
+    }.cw;
+    w0.push(#rwExpr(x.base))
+  },
+  #exprFor(x) -> push_ref_for(x.gens, x.guard, x.body, work),
+  #exprLoop(x) -> push_ref_loop(x.step_var, x.body, work),
+  _ -> work,
+};
+
+/// Appends [member] to [out] iff [receiver] is not an unshadowed imported unit qualifier.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [receiver]: Receiver expression ID.
+/// - [member]: Method or field symbol.
+/// - [alpha]: Active `AlphaScope`.
+/// - [env]: Unit `RefCollectEnv`.
+/// - [out]: Collected symbol buffer.
+///
+/// ## Returns
+/// Updated symbol buffer.
+local push_member_if_not_unit(
+  arena: AstArena,
+  receiver: int,
+  member: SymId,
+  alpha: AlphaScope,
+  env: RefCollectEnv,
+  out: [SymId],
+) -> [SymId] = if is_unit_alias_receiver(arena, receiver, alpha, env) then out else out.push(member);
+
+/// Collects references for member, record, annotated, and block expressions.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [expr]: Expression node.
+/// - [alpha]: Active `AlphaScope`.
+/// - [env]: Unit `RefCollectEnv`.
+/// - [out]: Collected symbol buffer.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_out, updated_work)`.
+local push_ref_expr_member(
+  arena: AstArena,
+  expr: AstExpr,
+  alpha: AlphaScope,
+  env: RefCollectEnv,
+  out: [SymId],
+  work: [RefWork],
+) -> ([SymId], [RefWork]) = match expr {
+  #exprMethodCall(x) -> {
+    out1 = push_member_if_not_unit(arena, x.receiver, x.method, alpha, env, out);
+    r = push_call_arg_refs(x.args, alpha, out1, work);
+    (r[0], push_rw(r[1], #rwExpr(x.receiver)))
+  },
+  #exprMutMethodCall(x) -> {
+    out1 = push_member_if_not_unit(arena, x.receiver, x.method, alpha, env, out);
+    r = push_call_arg_refs(x.args, alpha, out1, work);
+    (r[0], push_rw(r[1], #rwExpr(x.receiver)))
+  },
+  #exprField(x) -> (
+    push_member_if_not_unit(arena, x.receiver, x.field, alpha, env, out),
+    push_rw(work, #rwExpr(x.receiver)),
+  ),
+  #exprSafeField(x) -> (
+    push_member_if_not_unit(arena, x.receiver, x.field, alpha, env, out),
+    push_rw(work, #rwExpr(x.receiver)),
+  ),
+  #exprRecord(fields) -> {
+    st = loop i {
+      initial .co = out;
+      initial .cw = work;
+      while i < fields.len;
+      f: AstRecordField = fields[fields.len - 1 - i]
+        else #outOfBounds -> AstRecordField(name: SymId(raw: 0), value: -1, span: span_synthetic());
+      if f.value >= 0 {
+        cw' = push_rw(cw, #rwExpr(f.value));
+      } else {
+        co' = push_unshadowed(f.name, alpha, co);
+      };
+    };
+    (st.co, st.cw)
+  },
+  #exprAnnotated(x) -> {
+    w0 = push_rw(work, #rwExpr(x.expr));
+    st = loop i {
+      initial .co = out;
+      initial .cw = w0;
+      while i < x.annots.len;
+      a: AstAnnot = x.annots[x.annots.len - 1 - i] else #outOfBounds -> dummy_annot();
+      r = push_call_arg_refs(a.args, alpha, co, cw);
+      co' = r[0];
+      cw' = r[1];
+    };
+    (st.co, st.cw)
+  },
+  #exprBlock(x) -> {
+    w0 = push_rw(work, #rwPopScope);
+    w1: [RefWork] = if x.tail >= 0 then push_rw(w0, #rwExpr(x.tail)) else w0;
+    w2 = loop i {
+      initial .cw = w1;
+      while i < x.stmts.len;
+      cw' = push_rw(cw, #rwStmt(get_int(x.stmts, x.stmts.len - 1 - i, -1)));
+    }.cw;
+    (out, push_rw(w2, #rwPushScope))
+  },
+  other -> (out, push_ref_expr_ctrl(other, work)),
+};
+
+/// Dispatches one expression node during symbol reference collection.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [expr]: Expression node.
+/// - [alpha]: Active `AlphaScope`.
+/// - [env]: Unit `RefCollectEnv`.
+/// - [out]: Collected symbol buffer.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_out, updated_work)`.
+push_ref_expr(
+  arena: AstArena,
+  expr: AstExpr,
+  alpha: AlphaScope,
+  env: RefCollectEnv,
+  out: [SymId],
+  work: [RefWork],
+) -> ([SymId], [RefWork]) = match expr {
+  #exprName(s) -> (push_unshadowed(s, alpha, out), work),
+  #exprStringInterp(parts) -> {
+    out1 = if env.utf8_string_sym >= 0 { push_unshadowed(SymId(raw: env.utf8_string_sym), alpha, out) } else {
+      out
+    };
+    w1 = loop i {
+      initial .cw = work;
+      while i < parts.len;
+      pt: AstStringPart = parts[parts.len - 1 - i] else #outOfBounds -> #strLit(SymId(raw: 0));
+      cw' = match pt { #strHole(e) -> cw.push(#rwExpr(e)), #strLit(_) -> cw };
+    }.cw;
+    (out1, w1)
+  },
+  #exprInfixCall(x) -> (push_unshadowed(x.op, alpha, out), work.push(#rwExpr(x.rhs)).push(#rwExpr(x.lhs))),
+  #exprCall(x) -> {
+    r = push_call_arg_refs(x.args, alpha, out, work);
+    (r[0], r[1].push(#rwExpr(x.callee)))
+  },
+  #exprWithFacet(x) -> {
+    r = push_call_arg_refs(x.args, alpha, out, work);
+    (r[0], r[1].push(#rwExpr(x.base)))
+  },
+  #exprWithout(x) -> push_ref_without(x.base, x.has_args, x.args, alpha, out, work),
+  other -> push_ref_expr_member(arena, other, alpha, env, out, work),
+};
+
+/// Collects symbol references from a base `AstType` node.
+///
+/// ## Params
+/// - [ty]: Type AST node.
+/// - [out]: Collected symbol buffer.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_out, updated_work)`.
+push_ref_type(ty: AstType, out: [SymId], work: [RefWork]) -> ([SymId], [RefWork]) = match ty {
+  #tyName(path) -> (push_single_path(path, out), work),
+  #tyApply(a) -> {
+    w1 = loop i {
+      initial .cw = work;
+      while i < a.args.len;
+      ta: AstTypeArg = a.args[a.args.len - 1 - i] else #outOfBounds -> dummy_type_arg();
+      cw' = cw.push(#rwType(ta.ty));
+    }.cw;
+    (push_single_path(a.path, out), w1)
+  },
+  #tyAtomApply(a) -> {
+    w1 = loop i {
+      initial .cw = work;
+      while i < a.args.len;
+      ta: AstTypeArg = a.args[a.args.len - 1 - i] else #outOfBounds -> dummy_type_arg();
+      cw' = cw.push(#rwType(ta.ty));
+    }.cw;
+    (out, w1)
+  },
+  #tyRange(r) -> {
+    w0: [RefWork] = if r.high >= 0 then push_rw(work, #rwExpr(r.high)) else work;
+    w1: [RefWork] = if r.low >= 0 then push_rw(w0, #rwExpr(r.low)) else w0;
+    (out, push_rw(w1, #rwType(r.base)))
+  },
+  #tyArray(inner) -> (out, work.push(#rwType(inner))),
+  #tyNot(inner) -> (out, work.push(#rwType(inner))),
+  #tyTuple(xs) -> (out, push_rev_types(xs, work)),
+  #tyAnd(xs) -> (out, push_rev_types(xs, work)),
+  #tyOr(xs) -> (out, push_rev_types(xs, work)),
+  #tyRecord(fields) -> {
+    w1 = loop i {
+      initial .cw = work;
+      while i < fields.len;
+      f: AstRecordTypeField = fields[fields.len - 1 - i]
+        else #outOfBounds -> AstRecordTypeField(name: SymId(raw: 0), ty: -1);
+      cw' = cw.push(#rwType(f.ty));
+    }.cw;
+    (out, w1)
+  },
+  #tyDiff(d) -> (out, work.push(#rwType(d.excluded)).push(#rwType(d.base))),
+  #tyArrow(ar) -> {
+    w0 = work.push(#rwType(ar.ret));
+    w1 = loop i {
+      initial .cw = w0;
+      while i < ar.params.len;
+      p: AstArrowParam = ar.params[ar.params.len - 1 - i]
+        else #outOfBounds -> AstArrowParam(name: #none, is_pos: false, ty: -1);
+      cw' = cw.push(#rwType(p.ty));
+    }.cw;
+    (out, w1)
+  },
+  _ -> (out, work),
+};
+
+/// Schedules pattern field sub-patterns or shorthand binders in reverse order.
+///
+/// ## Params
+/// - [fields]: Pattern fields.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Updated `RefWork` stack.
+local push_pat_field_refs(fields: [AstPatField], work: [RefWork]) -> [RefWork] = loop i {
+  initial .cw = work;
+  while i < fields.len;
+  f: AstPatField = fields[fields.len - 1 - i] else #outOfBounds -> dummy_pat_field();
+  cw' = if f.pat >= 0 then cw.push(#rwPat(f.pat)) else cw.push(#rwBind(f.name));
+}.cw;
+
+/// Collects symbol references and introduces pattern binders for `AstPat`.
+///
+/// ## Params
+/// - [pat]: Pattern AST node.
+/// - [alpha]: Active `AlphaScope`.
+/// - [out]: Collected symbol buffer.
+/// - [work]: Active `RefWork` stack.
+///
+/// ## Returns
+/// Triple `(updated_alpha, updated_out, updated_work)`.
+push_ref_pat(pat: AstPat, alpha: AlphaScope, out: [SymId], work: [RefWork]) -> (
+  AlphaScope,
+  [SymId],
+  [RefWork],
+) = match pat {
+  #patName(sym) -> (alpha_bind(alpha, sym)[0], out, work),
+  #patCtor(c) -> (alpha, push_single_path(c.path, out), push_pat_field_refs(c.fields, work)),
+  #patAtom(a) -> {
+    w0 = push_pat_field_refs(a.fields, work);
+    w1 = loop i {
+      initial .cw = w0;
+      while i < a.pos_pats.len;
+      cw' = cw.push(#rwPat(get_int(a.pos_pats, a.pos_pats.len - 1 - i, -1)));
+    }.cw;
+    (alpha, out, w1)
+  },
+  #patRecord(fields) -> (alpha, out, push_pat_field_refs(fields, work)),
+  #patTuple(xs) -> (alpha, out, push_rev_pats(xs, work)),
+  #patOr(xs) -> (alpha, out, push_rev_pats(xs, work)),
+  #patList(l) -> {
+    w0: [RefWork] = match l.rest { #none -> work, s -> push_rw(work, #rwBind(s)) };
+    (alpha, out, push_rev_pats(l.items, w0))
+  },
+  #patIs(x) -> {
+    w0: [RefWork] = match x.binder { #none -> work, s -> push_rw(work, #rwBind(s)) };
+    (alpha, out, push_rw(w0, #rwType(x.ty)))
+  },
+  #patRange(r) -> {
+    w0: [RefWork] = if r.high >= 0 then push_rw(work, #rwPat(r.high)) else work;
+    (alpha, out, push_rw(w0, #rwPat(r.low)))
+  },
+  _ -> (alpha, out, work),
+};

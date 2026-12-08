@@ -1,0 +1,414 @@
+//! Generation `loop`, scoped binding, primed next-state update, and keyed `initial` resolution helpers for
+//! `WalkCtx` (`zed/selfhost/resolve/`).
+//!
+//! Mirrors the stateful `WalkCtx` methods of `crates/zed-resolve/src/walk_gen.rs` 1-to-1
+//! (`in_for_or_loop_scope`, `push_scoped_bind`, `define_loop_self_local`, `step_loop_expr`,
+//! `collect_first_keyed_loop_inits`, `push_loop_top_stmt`).
+
+import resolve.deps.arr.{get_bool, get_int};
+
+import resolve.deps.ast.{AstArena, ast_decl, ast_expr, ast_expr_span, ast_stmt, ast_stmt_span};
+
+import resolve.deps.ast_ops.{BindTarget};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.deps.str_decode.{primed_base_name};
+
+import resolve.model.{DefId, Scope};
+
+import resolve.scopes.{env_define_value};
+
+import resolve.scopes_core.{env_current_scope};
+
+import resolve.scopes_types.{dummy_scope};
+
+import resolve.walk_bind.{ctx_prebind_block_fns, decl_span_or};
+
+import resolve.walk_ctx.{
+  WalkCtx,
+  Work,
+  WorkBindLocal,
+  arena_stmt_dot_meta,
+  ctx_is_dot_assign,
+  ctx_push_error,
+};
+
+import resolve.walk_push.{wpush};
+
+import resolve.walk_push_gen.{push_initial};
+
+import resolve.walk_ref.{ctx_step_bind_local};
+
+import resolve.walk_unused.{ctx_enter_tracked_scope, ctx_record_must_read};
+
+import span.types.{Span};
+
+/// Returns `true` when the innermost callable-bounded lexical scope chain contains an active `#skForLoop`
+/// (`loop` or `for`) scope.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+///
+/// ## Returns
+/// `true` iff inside a `for` or `loop` without crossing a callable or unit boundary.
+ctx_in_for_or_loop_scope(ctx: WalkCtx) -> bool = loop {
+  initial cur = env_current_scope(ctx.env).raw;
+  initial .found = false;
+  initial done = false;
+  while cur >= 0 && cur < ctx.env.scopes.len && !done;
+  sc: Scope = ctx.env.scopes[cur] else #outOfBounds -> dummy_scope();
+  match sc.kind {
+    #skForLoop -> {
+      found' = true;
+      done' = true;
+    },
+    #skFunction -> {
+      done' = true;
+    },
+    #skMethod -> {
+      done' = true;
+    },
+    #skLambda -> {
+      done' = true;
+    },
+    #skUnit -> {
+      done' = true;
+    },
+    #skPrelude -> {
+      done' = true;
+    },
+    #skBlock -> {
+      cur' = sc.parent;
+    },
+    #skMatchArm -> {
+      cur' = sc.parent;
+    },
+    #skStruct -> {
+      cur' = sc.parent;
+    },
+    #skTypeAlias -> {
+      cur' = sc.parent;
+    },
+  };
+}.found;
+
+/// Pre-binds a single loop binding target (`walk = loop t { ... }`) in the active scope.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [sym]: Loop binding name.
+/// - [span]: Binding source span.
+/// - [must_read]: Whether Invariant 18 requires at least one external read.
+///
+/// ## Returns
+/// Pair `(updated_ctx, def_id_raw)` (`-1` on duplicate conflict).
+local define_loop_self_local(ctx: WalkCtx, sym: SymId, span: Span, must_read: bool) -> (
+  WalkCtx,
+  int,
+) = match env_define_value(ctx.env, sym, #dkLocal, #visLocal, span, false, false) {
+  #defOk(env2, def_id) -> {
+    c1 = ctx with { env = env2 };
+    c2 = if must_read then ctx_record_must_read(c1, def_id, sym) else c1;
+    (c2, def_id.raw)
+  },
+  #defErr(env2, err) -> (ctx_push_error(ctx with { env = env2 }, err), -1),
+};
+
+/// Schedules normal (non-self-loop) target bindings, value expression, and type annotation.
+///
+/// Exempts primed state updates (`x'`) inside an enclosing `for`/`loop` from `must_read` and applies
+/// per-target dot-exposure flags in `DotAssign` mode.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [local_kw]: Explicit `local` keyword flag.
+/// - [targets]: Target binder list in source order.
+/// - [ty]: Optional type annotation `TypeId` (`-1` when absent).
+/// - [value]: Initializer `ExprId`.
+/// - [default_must_read]: Baseline `must_read` flag for legacy mode.
+/// - [exposed_targets]: Per-target dot-exposure flags (empty when none).
+/// - [span]: Binding source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated `[Work]` stack.
+local push_scoped_bind_targets(
+  ctx: WalkCtx,
+  local_kw: bool,
+  targets: [BindTarget],
+  ty: int,
+  value: int,
+  default_must_read: bool,
+  exposed_targets: [bool],
+  span: Span,
+  work: [Work],
+) -> [Work] {
+  dot_assign = ctx_is_dot_assign(ctx);
+  // Lazily memoize `in_for_or_loop_scope` (`-1` unset, `0` false, `1` true).
+  w1 = loop {
+    initial idx = targets.len;
+    initial in_loop = -1;
+    initial .w: [Work] = work;
+    while idx > 0;
+    ni = idx - 1;
+    target: BindTarget = targets[ni] else #outOfBounds -> #bindWild;
+    exposed = dot_assign && get_bool(exposed_targets, ni, false);
+    has_prime = (dot_assign || !local_kw)
+      && match target {
+        #bindName(sym) -> match primed_base_name(ctx.interner, sym) { #none -> false, _ -> true },
+        #bindWild -> false,
+      };
+    next_in_loop = if has_prime && in_loop < 0 { if ctx_in_for_or_loop_scope(ctx) then 1 else 0 } else {
+      in_loop
+    };
+    is_primed_update = has_prime && next_in_loop == 1;
+    must_read = if dot_assign { !exposed && !is_primed_update } else {
+      default_must_read && !is_primed_update
+    };
+    w' = wpush(w, #workBindLocal(WorkBindLocal(target:, span:, must_read:)));
+    if next_in_loop != in_loop {
+      in_loop' = next_in_loop;
+    };
+    idx' = ni;
+  }.w;
+  w2 = wpush(w1, #workExpr(value));
+  if ty >= 0 then wpush(w2, #workType(ty)) else w2
+}
+
+/// Schedules a `Stmt::Bind` or non-top `Decl::Bind`, handling self-recursive loop bindings
+/// (`walk = loop t { ... }`) and primed next-state updates (`x'`).
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [local_kw]: Explicit `local` keyword flag.
+/// - [targets]: Binding targets in source order.
+/// - [ty]: Optional type annotation `TypeId` (`-1` when absent).
+/// - [value]: Initializer expression `ExprId`.
+/// - [default_must_read]: Baseline `must_read` flag for legacy mode.
+/// - [exposed_targets]: Per-target dot-exposure flags from `DotBindMeta` (empty if absent).
+/// - [span]: Binding source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_push_scoped_bind(
+  ctx: WalkCtx,
+  local_kw: bool,
+  targets: [BindTarget],
+  ty: int,
+  value: int,
+  default_must_read: bool,
+  exposed_targets: [bool],
+  span: Span,
+  work: [Work],
+) -> (WalkCtx, [Work]) {
+  dot_assign = ctx_is_dot_assign(ctx);
+  is_loop_rhs = match ast_expr(ctx.arena, value) { #exprLoop(_) -> true, _ -> false };
+  single_sym: SymId | #none = if targets.len == 1 && is_loop_rhs {
+    t0: BindTarget = targets[0] else #outOfBounds -> #bindWild;
+    match t0 { #bindName(s) -> s, #bindWild -> #none }
+  } else { #none };
+  match single_sym {
+    #none -> (
+      ctx,
+      push_scoped_bind_targets(
+        ctx,
+        local_kw,
+        targets,
+        ty,
+        value,
+        default_must_read,
+        exposed_targets,
+        span,
+        work,
+      ),
+    ),
+    loop_sym -> {
+      exposed = dot_assign && get_bool(exposed_targets, 0, false);
+      is_primed = match primed_base_name(ctx.interner, loop_sym) { #none -> false, _ -> true };
+      must_read = if dot_assign { !exposed && !is_primed } else {
+        default_must_read && (local_kw || !is_primed)
+      };
+      bound = define_loop_self_local(ctx, loop_sym, span, must_read);
+      if bound[1] >= 0 {
+        def_id = DefId(raw: bound[1]);
+        w1 = wpush(
+          wpush(wpush(work, #workLeaveDeclBody(def_id)), #workExpr(value)),
+          #workEnterDeclBody(def_id),
+        );
+        w2: [Work] = if ty >= 0 then wpush(w1, #workType(ty)) else w1;
+        (bound[0], w2)
+      } else {
+        // Mirror Rust fallthrough on duplicate loop binding definition.
+        (
+          bound[0],
+          push_scoped_bind_targets(
+            bound[0],
+            local_kw,
+            targets,
+            ty,
+            value,
+            default_must_read,
+            exposed_targets,
+            span,
+            work,
+          ),
+        )
+      }
+    },
+  }
+}
+
+/// Collects the first keyed `Stmt::Initial` (`FrameBoundary` or `Indexed`) statement ID for each state
+/// variable that has no unkeyed (`Typed` or `Names`) initializer.
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [stmts]: Top-level statement IDs of the loop body block.
+///
+/// ## Returns
+/// Set of raw `StmtId`s that should introduce their keyed state variable into scope.
+local collect_first_keyed_loop_inits(arena: AstArena, stmts: [int]) -> Set(int) {
+  // Pass 1: record every symbol already introduced by an unkeyed `initial`.
+  unkeyed = loop i {
+    initial .u: Set(int) = Set();
+    while i < stmts.len;
+    sid = get_int(stmts, i, -1);
+    u' = match ast_stmt(arena, sid) {
+      #stmtInitial(ini) -> match ini.target {
+        #initTyped(it) -> u.insert(it.name.raw),
+        #initNames(ns) -> loop j {
+          initial .cu = u;
+          while j < ns.len;
+          nm = ns[j] else #outOfBounds -> SymId(raw: 0);
+          cu' = cu.insert(nm.raw);
+        }.cu,
+        _ -> u,
+      },
+      _ -> u,
+    };
+  }.u;
+  // Pass 2: select the first keyed `initial` per remaining symbol.
+  loop i {
+    initial seen: Set(int) = Set();
+    initial .out: Set(int) = Set();
+    while i < stmts.len;
+    sid = get_int(stmts, i, -1);
+    sym_raw = match ast_stmt(arena, sid) {
+      #stmtInitial(ini) -> match ini.target {
+        #initFrameBoundary(fb) -> fb.field.raw,
+        #initIndexed(ix) -> ix.name.raw,
+        _ -> -1,
+      },
+      _ -> -1,
+    };
+    if sym_raw >= 0 && !unkeyed.contains(sym_raw) && !seen.contains(sym_raw) {
+      seen' = seen.insert(sym_raw);
+      out' = out.insert(sid);
+    };
+  }.out
+}
+
+/// Schedules one top-level statement [sid] inside a generation `loop` body block.
+///
+/// Applies loop-level `must_read` exemptions for legacy non-`local` bindings and binds first-seen keyed
+/// `initial` targets before resolving their boundary bodies.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [sid]: Raw `StmtId` inside the loop body.
+/// - [first_keyed]: Set of first-seen keyed `Stmt::Initial` IDs.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+local push_loop_top_stmt(ctx: WalkCtx, sid: int, first_keyed: Set(int), work: [Work]) -> (
+  WalkCtx,
+  [Work],
+) = match ast_stmt(ctx.arena, sid) {
+  #none -> (ctx, work),
+  stmt -> {
+    span = ast_stmt_span(ctx.arena, sid);
+    match stmt {
+      #stmtBind(sb) -> {
+        exposed: [bool] = match arena_stmt_dot_meta(ctx.arena, sid) { #none -> [], m -> m.exposed_targets };
+        ctx_push_scoped_bind(ctx, sb.local_kw, sb.targets, sb.ty, sb.value, sb.local_kw, exposed, span, work)
+      },
+      #stmtDecl(did) -> if !ctx_is_dot_assign(ctx) {
+        match ast_decl(ctx.arena, did) {
+          #declBind(db) -> if !db.local_kw {
+            dspan = decl_span_or(ctx.arena, did, span);
+            ctx_push_scoped_bind(ctx, false, db.targets, db.ty, db.value, false, [], dspan, work)
+          } else { (ctx, wpush(work, #workStmt(sid))) },
+          _ -> (ctx, wpush(work, #workStmt(sid))),
+        }
+      } else { (ctx, wpush(work, #workStmt(sid))) },
+      #stmtInitial(ini) -> if first_keyed.contains(sid) {
+        sym_opt: SymId | #none = match ini.target {
+          #initFrameBoundary(fb) -> fb.field,
+          #initIndexed(ix) -> ix.name,
+          _ -> #none,
+        };
+        w1: [Work] = match sym_opt {
+          #none -> work,
+          s -> wpush(work, #workBindLocal(WorkBindLocal(target: #bindName(s), span:, must_read: false))),
+        };
+        (ctx, push_initial(ini.target, ini.value, span, w1))
+      } else { (ctx, wpush(work, #workStmt(sid))) },
+      _ -> (ctx, wpush(work, #workStmt(sid))),
+    }
+  },
+};
+
+/// Resolves a generation `Expr::Loop` expression, handling both block and non-block bodies.
+///
+/// Enters `#skForLoop`, binds the optional generation step variable, pre-binds sibling local functions in
+/// block bodies, and schedules every loop statement with keyed initializer handling.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [step_var]: Optional step variable symbol (`#none` when unnamed).
+/// - [body]: Loop body `ExprId`.
+/// - [span]: Loop expression source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_step_loop_expr(ctx: WalkCtx, step_var: SymId | #none, body: int, span: Span, work: [Work]) -> (
+  WalkCtx,
+  [Work],
+) = match ast_expr(ctx.arena, body) {
+  #exprBlock(blk) -> {
+    body_span = if body >= 0 && body < ctx.arena.expr_spans.len { ast_expr_span(ctx.arena, body) } else {
+      span
+    };
+    c1 = ctx_enter_tracked_scope(ctx, #skForLoop, span);
+    c2 = match step_var { #none -> c1, t -> ctx_step_bind_local(c1, #bindName(t), span, false) };
+    c3 = ctx_prebind_block_fns(c2, blk.stmts, body_span);
+    first_keyed = collect_first_keyed_loop_inits(c3.arena, blk.stmts);
+    w1 = wpush(work, #workExitScope);
+    w2: [Work] = if blk.tail >= 0 then wpush(w1, #workExpr(blk.tail)) else w1;
+    stmts: [int] = blk.stmts;
+    res = loop {
+      initial idx = stmts.len;
+      initial .cur = c3;
+      initial .w: [Work] = w2;
+      while idx > 0;
+      ni = idx - 1;
+      step = push_loop_top_stmt(cur, get_int(stmts, ni, -1), first_keyed, w);
+      cur' = step[0];
+      w' = step[1];
+      idx' = ni;
+    };
+    (res.cur, res.w)
+  },
+  _ -> {
+    w1 = wpush(wpush(work, #workExitScope), #workExpr(body));
+    w2: [Work] = match step_var {
+      #none -> w1,
+      t -> wpush(w1, #workBindLocal(WorkBindLocal(target: #bindName(t), span:, must_read: false))),
+    };
+    (ctx, wpush(w2, #workEnterScope(#skForLoop, span)))
+  },
+};

@@ -1,0 +1,194 @@
+//! Pure-Zed surface `AstType` and `AstPat` AST node definitions.
+//!
+//! Mirrors `crates/zed-syntax/src/ast/ty_pat.rs` (`Type` and `Pat` enums plus every structured payload
+//! record).
+//!
+//! Temporary Wave-1 model of `crates/zed-syntax`: the coordinator approved it as a declared temporary module
+//! until the pure-Zed `zed-syntax` port lands on `main`. Wave-2 deletes this file and imports the real port
+//! instead.
+
+import resolve.deps.ast_ops.{AstSignedLit, AstTypeArg, RangeKind};
+
+import resolve.deps.intern.{SymId};
+
+import span.types.{Span};
+
+/// Record type field `name: Type`.
+///
+/// ## Fields
+/// - [name]: Field identifier.
+/// - [ty]: Field type ID.
+struct AstRecordTypeField { name: SymId, ty: int }
+
+/// Parameter entry inside an arrow type `(...) -> R`.
+///
+/// ## Fields
+/// - [name]: Optional parameter name.
+/// - [is_pos]: Position-only flag.
+/// - [ty]: Parameter type ID.
+struct AstArrowParam { name: SymId | #none, is_pos: bool, ty: int }
+
+/// Type application `path(args)`.
+///
+/// ## Fields
+/// - [path]: Dotted type path segments.
+/// - [args]: Type arguments.
+struct AstTyApply { path: [SymId], args: [AstTypeArg] }
+
+/// Parameterized atom type `#name(args)`.
+///
+/// ## Fields
+/// - [name]: Atom name.
+/// - [args]: Type arguments.
+struct AstTyAtomApply { name: SymId, args: [AstTypeArg] }
+
+/// Range type `base[low..=high]`.
+///
+/// ## Fields
+/// - [base]: Base type ID.
+/// - [low]: Optional lower-bound expression ID (`-1` when absent).
+/// - [kind]: Range exclusivity.
+/// - [high]: Optional upper-bound expression ID (`-1` when absent).
+struct AstTyRange { base: int, low: int, kind: RangeKind, high: int }
+
+/// Set-difference type `base \ excluded`.
+///
+/// ## Fields
+/// - [base]: Left type ID.
+/// - [excluded]: Excluded right-hand type ID.
+struct AstTyDiff { base: int, excluded: int }
+
+/// Function/morphism arrow type `(params) -> ret` or `(params) ->? ret`.
+///
+/// ## Fields
+/// - [params]: Domain parameter list.
+/// - [partial]: `true` for partial arrow `->?`.
+/// - [ret]: Codomain return type ID.
+struct AstTyArrow { params: [AstArrowParam], partial: bool, ret: int }
+
+/// Complete surface type AST node (`zed_syntax::ast::Type`).
+///
+/// ## Variants
+/// - [#tyName]: Named type path (`int`, `math.Vec2`).
+/// - [#tyApply]: Parameterized type application (`Map(int, int)`).
+/// - [#tyAtom]: Bare atom type (`#none`).
+/// - [#tyAtomApply]: Parameterized atom type (`#ok(int)`).
+/// - [#tyAnyAtom]: Top atom carrier (`#any`).
+/// - [#tyInfer]: Inferred type `_`.
+/// - [#tyLitInt]: Singleton integer literal type.
+/// - [#tyLitRat]: Singleton rational literal type.
+/// - [#tyLitFloat]: Singleton float literal type.
+/// - [#tyLitBool]: Singleton boolean literal type.
+/// - [#tyLitString]: Singleton string literal type.
+/// - [#tyRange]: Bounded numeric range type.
+/// - [#tyArray]: Array type `[T]`.
+/// - [#tyTuple]: Tuple type `(T1, T2)`.
+/// - [#tyRecord]: Record type `{ a: T }`.
+/// - [#tyNot]: Complement type `!T`.
+/// - [#tyAnd]: Intersection type `A & B`.
+/// - [#tyOr]: Union type `A | B`.
+/// - [#tyDiff]: Difference type `A \ B`.
+/// - [#tyArrow]: Function/morphism arrow type.
+/// - [#tyError]: Error-recovery node.
+type AstType = #tyName([SymId])
+  | #tyApply(AstTyApply)
+  | #tyAtom(SymId)
+  | #tyAtomApply(AstTyAtomApply)
+  | #tyAnyAtom
+  | #tyInfer
+  | #tyLitInt(AstSignedLit)
+  | #tyLitRat(AstSignedLit)
+  | #tyLitFloat(AstSignedLit)
+  | #tyLitBool(bool)
+  | #tyLitString(SymId)
+  | #tyRange(AstTyRange)
+  | #tyArray(int)
+  | #tyTuple([int])
+  | #tyRecord([AstRecordTypeField])
+  | #tyNot(int)
+  | #tyAnd([int])
+  | #tyOr([int])
+  | #tyDiff(AstTyDiff)
+  | #tyArrow(AstTyArrow)
+  | #tyError;
+
+/// Single field entry inside a record, struct, or atom pattern (`x` or `x: pat`).
+///
+/// ## Fields
+/// - [name]: Field identifier.
+/// - [pat]: Sub-pattern ID (`-1` when shorthand pun `x`).
+/// - [span]: Source span of the field entry.
+struct AstPatField { name: SymId, pat: int, span: Span }
+
+/// Atom pattern `#tag(pos_pats..., field: pat)`.
+///
+/// ## Fields
+/// - [name]: Atom tag symbol.
+/// - [fields]: Named field patterns.
+/// - [pos_pats]: Ordered payload sub-pattern IDs.
+struct AstPatAtom { name: SymId, fields: [AstPatField], pos_pats: [int] }
+
+/// Struct constructor pattern `Path(f: p, ...)`.
+///
+/// ## Fields
+/// - [path]: Dotted struct type path.
+/// - [fields]: Named field patterns.
+struct AstPatCtor { path: [SymId], fields: [AstPatField] }
+
+/// List/array destructuring pattern `[p1, p2, ..rest]`.
+///
+/// ## Fields
+/// - [items]: Element pattern IDs.
+/// - [rest]: Optional tail binder symbol.
+struct AstPatList { items: [int], rest: SymId | #none }
+
+/// Type-test pattern `[x is] T`.
+///
+/// ## Fields
+/// - [binder]: Optional variable binder symbol.
+/// - [ty]: Tested type ID.
+struct AstPatIs { binder: SymId | #none, ty: int }
+
+/// Range pattern `low..=high` or `low..<high`.
+///
+/// ## Fields
+/// - [low]: Lower endpoint pattern ID.
+/// - [kind]: Range exclusivity.
+/// - [high]: Optional upper endpoint pattern ID (`-1` when open).
+struct AstPatRange { low: int, kind: RangeKind, high: int }
+
+/// Complete surface pattern AST node (`zed_syntax::ast::Pat`).
+///
+/// ## Variants
+/// - [#patWild]: Wildcard `_`.
+/// - [#patName]: Variable binder `x`.
+/// - [#patBool]: Boolean literal pattern.
+/// - [#patInt]: Signed integer literal pattern.
+/// - [#patRat]: Signed rational literal pattern.
+/// - [#patFloat]: Signed float literal pattern.
+/// - [#patString]: String literal pattern.
+/// - [#patAtom]: Atom pattern `#tag(...)`.
+/// - [#patCtor]: Struct constructor pattern.
+/// - [#patTuple]: Tuple pattern `(p1, p2)`.
+/// - [#patList]: List pattern `[p1, ..rest]`.
+/// - [#patRecord]: Record pattern `{ a, b: p }`.
+/// - [#patOr]: Disjunctive pattern `p1 | p2`.
+/// - [#patIs]: Type-test pattern `x is T`.
+/// - [#patRange]: Range pattern `a..=b`.
+/// - [#patError]: Error-recovery node.
+type AstPat = #patWild
+  | #patName(SymId)
+  | #patBool(bool)
+  | #patInt(AstSignedLit)
+  | #patRat(AstSignedLit)
+  | #patFloat(AstSignedLit)
+  | #patString(SymId)
+  | #patAtom(AstPatAtom)
+  | #patCtor(AstPatCtor)
+  | #patTuple([int])
+  | #patList(AstPatList)
+  | #patRecord([AstPatField])
+  | #patOr([int])
+  | #patIs(AstPatIs)
+  | #patRange(AstPatRange)
+  | #patError;

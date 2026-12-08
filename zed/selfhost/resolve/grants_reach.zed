@@ -1,0 +1,457 @@
+//! Call-DAG BFS reachability, condensed SCC graph construction, and witness call-chain reconstruction backing
+//! `grants.zed` and `grants_dp.zed`.
+//!
+//! Mirrors `collect_entry_roots`, `bfs_reached_parents`, `build_reached_call_dag`, `reconstruct_chain`, and
+//! `reconstruct_dp_chain` in `crates/zed-resolve/src/grants_graph.rs` 1-to-1.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ds.{digraph_add_edge, digraph_build, digraph_builder_new, tarjan_scc};
+
+import resolve.deps.sort.{reverse_strs, sort_ints};
+
+import resolve.grants_model.{
+  DeclNode,
+  DenierPair,
+  ReachedCallDag,
+  UnitDenierPair,
+  UnitGrantInput,
+  dummy_decl_node,
+  dummy_unit_grant_input,
+  empty_denier_pair,
+};
+
+import resolve.model.{DefId, UnitId};
+
+/// Collects entry-point root `DefId`s (`main` if present in [entry_unit], else all public defs).
+///
+/// ## Params
+/// - [entry_unit]: Entry compilation unit.
+/// - [decl_nodes]: Map from `DefId.raw` to `DeclNode`.
+///
+/// ## Returns
+/// Deterministic ascending `[DefId]` entry roots.
+collect_entry_roots(entry_unit: UnitId, decl_nodes: Map(int, DeclNode)) -> [DefId] {
+  ks = sort_ints(decl_nodes.keys());
+  mains = loop i {
+    initial .out: [DefId] = [];
+    while i < ks.len;
+    k = get_int(ks, i, 0);
+    n: DeclNode = decl_nodes.get(k) else #notFound -> dummy_decl_node();
+    if n.unit.raw == entry_unit.raw && n.name == "main" {
+      out' = out.push(DefId(raw: k));
+    };
+  }.out;
+  if mains.len > 0 { mains } else {
+    loop i {
+      initial .out: [DefId] = [];
+      while i < ks.len;
+      k = get_int(ks, i, 0);
+      n: DeclNode = decl_nodes.get(k) else #notFound -> dummy_decl_node();
+      if n.unit.raw == entry_unit.raw && n.is_public {
+        out' = out.push(DefId(raw: k));
+      };
+    }.out
+  }
+}
+
+/// Runs BFS from [roots] over [decl_nodes], returning parent map (`DefId.raw -> parent_raw`, `-1` root).
+///
+/// ## Params
+/// - [roots]: Entry root `DefId`s.
+/// - [decl_nodes]: Map from `DefId.raw` to `DeclNode`.
+///
+/// ## Returns
+/// Reachability parent map `Map(int, int)`.
+bfs_reached_parents(roots: [DefId], decl_nodes: Map(int, DeclNode)) -> Map(int, int) {
+  seeded = loop i {
+    initial .parents: Map(int, int) = Map();
+    initial .q: [int] = [];
+    while i < roots.len;
+    r = (roots[i] else #outOfBounds -> DefId(raw: -1)).raw;
+    if decl_nodes.contains(r) && !parents.contains(r) {
+      parents' = parents.set(r, -1);
+      q' = q.push(r);
+    };
+  };
+  loop {
+    initial .parents = seeded.parents;
+    initial q = seeded.q;
+    initial head = 0;
+    while head < q.len;
+    cur = get_int(q, head, 0);
+    n: DeclNode = decl_nodes.get(cur) else #notFound -> dummy_decl_node();
+    cs: [DefId] = n.callees;
+    step = loop k {
+      initial .p = parents;
+      initial .cq = q;
+      while k < cs.len;
+      c = (cs[k] else #outOfBounds -> DefId(raw: -1)).raw;
+      if !p.contains(c) && decl_nodes.contains(c) {
+        p' = p.set(c, cur);
+        cq' = cq.push(c);
+      };
+    };
+    parents' = step.p;
+    q' = step.cq;
+    head' = head + 1;
+  }.parents
+}
+
+/// Indexes reached caller definitions into compact `0..defs.len` indices.
+///
+/// ## Params
+/// - [reached_parents]: Reachability parent map.
+/// - [decl_nodes]: Map from `DefId.raw` to `DeclNode`.
+/// - [inputs]: Per-unit grant inputs.
+///
+/// ## Returns
+/// Triple `(defs, def_to_idx, has_dep_manifest)`.
+local index_reached_defs(
+  reached_parents: Map(int, int),
+  decl_nodes: Map(int, DeclNode),
+  inputs: [UnitGrantInput],
+) -> ([DefId], Map(int, int), bool) {
+  ks = sort_ints(reached_parents.keys());
+  res = loop i {
+    initial .defs: [DefId] = [];
+    initial .def_to_idx: Map(int, int) = Map();
+    initial .has_dep = false;
+    while i < ks.len;
+    caller = get_int(ks, i, 0);
+    if decl_nodes.contains(caller) {
+      node: DeclNode = decl_nodes.get(caller) else #notFound -> dummy_decl_node();
+      idx = defs.len;
+      defs' = defs.push(DefId(raw: caller));
+      def_to_idx' = def_to_idx.set(caller, idx);
+      inp: UnitGrantInput = inputs[node.unit_idx] else #outOfBounds -> dummy_unit_grant_input();
+      if inp.is_dependency && inp.has_own_manifest {
+        has_dep' = true;
+      };
+    };
+  };
+  (res.defs, res.def_to_idx, res.has_dep)
+}
+
+/// Builds the condensed `ReachedCallDag` from BFS-reached nodes in `O(V + E)`.
+///
+/// ## Params
+/// - [reached_parents]: Reachability parent map from [bfs_reached_parents].
+/// - [decl_nodes]: Map from `DefId.raw` to `DeclNode`.
+/// - [inputs]: Per-unit grant inputs.
+/// - [unit_count]: Total number of units in `UnitGraph`.
+///
+/// ## Returns
+/// Populated `ReachedCallDag`.
+build_reached_call_dag(
+  reached_parents: Map(int, int),
+  decl_nodes: Map(int, DeclNode),
+  inputs: [UnitGrantInput],
+  unit_count: int,
+) -> ReachedCallDag {
+  idx_res = index_reached_defs(reached_parents, decl_nodes, inputs);
+  defs = idx_res[0];
+  def_to_idx = idx_res[1];
+  init_uadj = loop i {
+    initial .out: [[int]] = [];
+    while i < unit_count;
+    out' = out.push([]);
+  }.out;
+  built = loop u_ridx {
+    initial .adj: [[int]] = [];
+    initial .b = digraph_builder_new(defs.len);
+    initial .u_adj = init_uadj;
+    initial .u_seen: Set((int, int)) = Set();
+    initial .ub = digraph_builder_new(unit_count);
+    while u_ridx < defs.len;
+    caller = (defs[u_ridx] else #outOfBounds -> DefId(raw: 0)).raw;
+    node: DeclNode = decl_nodes.get(caller) else #notFound -> dummy_decl_node();
+    cs: [DefId] = node.callees;
+    step = loop k {
+      initial .row: [int] = [];
+      initial .cb = b;
+      initial .cua = u_adj;
+      initial .cus = u_seen;
+      initial .cub = ub;
+      while k < cs.len;
+      callee = (cs[k] else #outOfBounds -> DefId(raw: -1)).raw;
+      v_ridx = def_to_idx.get(callee) else #notFound -> -1;
+      if v_ridx >= 0 {
+        row' = row.push(v_ridx);
+        cb' = digraph_add_edge(cb, u_ridx, v_ridx);
+        if decl_nodes.contains(callee) {
+          cn: DeclNode = decl_nodes.get(callee) else #notFound -> dummy_decl_node();
+          eu = node.unit.raw;
+          ev = cn.unit.raw;
+          if ev != eu && eu >= 0 && eu < unit_count && ev >= 0 && ev < unit_count && !cus.contains((eu, ev)) {
+            cus' = cus.insert((eu, ev));
+            old_r: [int] = cua[eu] else #outOfBounds -> [];
+            cua' = cua.set(eu, old_r.push(ev)) else #outOfBounds -> [];
+            cub' = digraph_add_edge(cub, eu, ev);
+          };
+        };
+      };
+    };
+    adj' = adj.push(step.row);
+    b' = step.cb;
+    u_adj' = step.cua;
+    u_seen' = step.cus;
+    ub' = step.cub;
+  };
+  ReachedCallDag(
+    defs:,
+    def_to_idx:,
+    adj: built.adj,
+    scc: tarjan_scc(digraph_build(built.b)),
+    unit_adj: built.u_adj,
+    unit_scc: tarjan_scc(digraph_build(built.ub)),
+    has_dep_manifest: idx_res[2],
+  )
+}
+
+/// Reconstructs the shortest BFS call chain from entry root to [target].
+///
+/// ## Params
+/// - [target]: Target `DefId`.
+/// - [parents]: Parent map from [bfs_reached_parents].
+/// - [decl_nodes]: Map from `DefId.raw` to `DeclNode`.
+///
+/// ## Returns
+/// Forward call chain `[entry, ..., target]`.
+reconstruct_chain(target: DefId, parents: Map(int, int), decl_nodes: Map(int, DeclNode)) -> [Utf8String] {
+  rev = loop {
+    initial cur = target.raw;
+    initial .out: [Utf8String] = [];
+    while cur >= 0;
+    if decl_nodes.contains(cur) {
+      node: DeclNode = decl_nodes.get(cur) else #notFound -> dummy_decl_node();
+      out' = out.push(node.qualified_name);
+    };
+    cur' = parents.get(cur) else #notFound -> -1;
+  }.out;
+  reverse_strs(rev)
+}
+
+/// Reconstructs a full entry-to-target call chain passing through [denying_pkg_id].
+///
+/// ## Params
+/// - [target_def]: Offending callee `DefId`.
+/// - [denying_pkg_id]: `package_id` of the denying intermediate ancestor.
+/// - [state]: DP denier state vector.
+/// - [def_to_idx]: Reach-index lookup map.
+/// - [parents]: BFS parent map from entry roots.
+/// - [decl_nodes]: Map from `DefId.raw` to `DeclNode`.
+/// - [inputs]: Per-unit grant inputs.
+///
+/// ## Returns
+/// Complete call chain `[entry, ..., ancestor, ..., target]`.
+reconstruct_dp_chain(
+  target_def: DefId,
+  denying_pkg_id: int,
+  state: [DenierPair],
+  def_to_idx: Map(int, int),
+  parents: Map(int, int),
+  decl_nodes: Map(int, DeclNode),
+  inputs: [UnitGrantInput],
+) -> [Utf8String] {
+  traced = loop {
+    initial cur = target_def.raw;
+    initial .anc = target_def.raw;
+    initial .suffix_rev: [Utf8String] = [];
+    initial steps = 0;
+    initial done = false;
+    while !done && steps <= state.len;
+    ridx = def_to_idx.get(cur) else #notFound -> -1;
+    if ridx < 0 {
+      done' = true;
+    } else {
+      pair = state[ridx] else #outOfBounds -> empty_denier_pair();
+      m0 = pair.has0
+        && (inputs[pair.h0.unit_idx] else #outOfBounds -> dummy_unit_grant_input()).package_id
+          == denying_pkg_id;
+      m1 = pair.has1
+        && (inputs[pair.h1.unit_idx] else #outOfBounds -> dummy_unit_grant_input()).package_id
+          == denying_pkg_id;
+      if !m0 && !m1 {
+        done' = true;
+      } else {
+        hit = if m0 then pair.h0 else pair.h1;
+        anc' = hit.anc_def.raw;
+        if cur == hit.anc_def.raw {
+          done' = true;
+        } else {
+          if decl_nodes.contains(cur) {
+            dn: DeclNode = decl_nodes.get(cur) else #notFound -> dummy_decl_node();
+            suffix_rev' = suffix_rev.push(dn.qualified_name);
+          };
+          if hit.via_pred < 0 {
+            done' = true;
+          } else {
+            cur' = hit.via_pred;
+            steps' = steps + 1;
+          };
+        };
+      };
+    };
+  };
+  reconstruct_chain(DefId(raw: traced.anc), parents, decl_nodes) ++ reverse_strs(traced.suffix_rev)
+}
+
+/// Compares two unit indices by `(unit_paths[u], package_id)`.
+///
+/// ## Params
+/// - [a]: Left unit index.
+/// - [b]: Right unit index.
+/// - [inputs]: Per-unit grant inputs.
+/// - [paths]: Precomputed dotted unit paths.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+cmp_unit_denier(a: int, b: int, inputs: [UnitGrantInput], paths: [Utf8String]) -> int {
+  pa = paths[a] else #outOfBounds -> "";
+  pb = paths[b] else #outOfBounds -> "";
+  if pa < pb { -1 } else if pa > pb { 1 } else {
+    pka = (inputs[a] else #outOfBounds -> dummy_unit_grant_input()).package_id;
+    pkb = (inputs[b] else #outOfBounds -> dummy_unit_grant_input()).package_id;
+    if pka < pkb then -1 else if pka > pkb then 1 else 0
+  }
+}
+
+/// Sorts a `UnitDenierPair` so `u0 <= u1` when both slots are populated.
+///
+/// ## Params
+/// - [pair]: Input pair.
+/// - [inputs]: Per-unit grant inputs.
+/// - [paths]: Dotted unit paths.
+///
+/// ## Returns
+/// Ordered `UnitDenierPair`.
+local sort_unit_pair(
+  pair: UnitDenierPair,
+  inputs: [UnitGrantInput],
+  paths: [Utf8String],
+) -> UnitDenierPair = if pair.u0 >= 0
+  && pair.u1 >= 0
+  && cmp_unit_denier(pair.u1, pair.u0, inputs, paths) < 0 { UnitDenierPair(u0: pair.u1, u1: pair.u0) } else {
+  pair
+};
+
+/// Merges candidate unit index [cand] into a top-2 distinct-package `UnitDenierPair`.
+///
+/// ## Params
+/// - [pair]: Current unit denier pair.
+/// - [cand]: Candidate unit index.
+/// - [inputs]: Per-unit grant inputs.
+/// - [paths]: Precomputed dotted unit paths.
+///
+/// ## Returns
+/// Updated `UnitDenierPair`.
+local merge_unit_denier(
+  pair: UnitDenierPair,
+  cand: int,
+  inputs: [UnitGrantInput],
+  paths: [Utf8String],
+) -> UnitDenierPair {
+  cand_pkg = (inputs[cand] else #outOfBounds -> dummy_unit_grant_input()).package_id;
+  pkg0 = if pair.u0 >= 0 { (inputs[pair.u0] else #outOfBounds -> dummy_unit_grant_input()).package_id } else {
+    -1
+  };
+  pkg1 = if pair.u1 >= 0 { (inputs[pair.u1] else #outOfBounds -> dummy_unit_grant_input()).package_id } else {
+    -1
+  };
+  if pair.u0 >= 0 && pkg0 == cand_pkg {
+    if cmp_unit_denier(cand, pair.u0, inputs, paths) < 0 {
+      sort_unit_pair(UnitDenierPair(u0: cand, u1: pair.u1), inputs, paths)
+    } else { pair }
+  } else if pair.u1 >= 0 && pkg1 == cand_pkg {
+    if cmp_unit_denier(cand, pair.u1, inputs, paths) < 0 {
+      sort_unit_pair(UnitDenierPair(u0: pair.u0, u1: cand), inputs, paths)
+    } else { pair }
+  } else if pair.u0 < 0 { UnitDenierPair(u0: cand, u1: pair.u1) } else if pair.u1 < 0 {
+    sort_unit_pair(UnitDenierPair(u0: pair.u0, u1: cand), inputs, paths)
+  } else if cmp_unit_denier(cand, pair.u1, inputs, paths) < 0 {
+    sort_unit_pair(UnitDenierPair(u0: pair.u0, u1: cand), inputs, paths)
+  } else { pair }
+}
+
+/// Sets slot [idx] of `[UnitDenierPair]` in-place (`RC=1`).
+///
+/// ## Params
+/// - [xs]: Owned state array.
+/// - [idx]: Target index.
+/// - [v]: Replacement `UnitDenierPair`.
+///
+/// ## Returns
+/// Updated array.
+local set_up_at(xs: [UnitDenierPair], idx: int, v: UnitDenierPair) -> [UnitDenierPair] = if idx >= 0
+  && idx < xs.len then (xs.set(idx, v) else #outOfBounds -> []) else xs;
+
+/// Propagates top-2 distinct-package unit deniers forward over [dag]'s unit graph in `O(V_u + E_u)`.
+///
+/// ## Params
+/// - [dag]: Reached call DAG.
+/// - [unit_denies]: Per-input deny flags.
+/// - [unit_index]: Map from `UnitId.raw` to input index.
+/// - [inputs]: Per-unit grant inputs.
+/// - [unit_paths]: Precomputed dotted unit paths.
+///
+/// ## Returns
+/// Per-unit `[UnitDenierPair]` state vector indexed by `UnitId.raw`.
+propagate_deniers_unit(
+  dag: ReachedCallDag,
+  unit_denies: [bool],
+  unit_index: Map(int, int),
+  inputs: [UnitGrantInput],
+  unit_paths: [Utf8String],
+) -> [UnitDenierPair] {
+  init_st = loop i {
+    initial .out: [UnitDenierPair] = [];
+    while i < dag.unit_adj.len;
+    out' = out.push(UnitDenierPair(u0: -1, u1: -1));
+  }.out;
+  loop {
+    initial ci = dag.unit_scc.components.len;
+    initial .st = init_st;
+    while ci > 0;
+    comp_id = ci - 1;
+    comp: [int] = dag.unit_scc.components[comp_id] else #outOfBounds -> [];
+    step1 = loop j {
+      initial .cur = st;
+      initial .cb = UnitDenierPair(u0: -1, u1: -1);
+      while j < comp.len;
+      u = get_int(comp, j, 0);
+      pu0 = cur[u] else #outOfBounds -> UnitDenierPair(u0: -1, u1: -1);
+      pu = match unit_index.get(u) {
+        #notFound -> pu0,
+        u_idx -> if unit_denies[u_idx] else #outOfBounds -> false {
+          merge_unit_denier(pu0, u_idx, inputs, unit_paths)
+        } else { pu0 },
+      };
+      cur' = set_up_at(cur, u, pu);
+      cb1 = if pu.u0 >= 0 then merge_unit_denier(cb, pu.u0, inputs, unit_paths) else cb;
+      cb' = if pu.u1 >= 0 then merge_unit_denier(cb1, pu.u1, inputs, unit_paths) else cb1;
+    };
+    st2 = loop j {
+      initial .cur = step1.cur;
+      while j < comp.len;
+      cur' = set_up_at(cur, get_int(comp, j, 0), step1.cb);
+    }.cur;
+    st' = loop j {
+      initial .cur = st2;
+      while j < comp.len;
+      u = get_int(comp, j, 0);
+      pu = cur[u] else #outOfBounds -> UnitDenierPair(u0: -1, u1: -1);
+      edges: [int] = dag.unit_adj[u] else #outOfBounds -> [];
+      cur' = loop k {
+        initial .c2 = cur;
+        while k < edges.len;
+        v = get_int(edges, k, 0);
+        pv0 = c2[v] else #outOfBounds -> UnitDenierPair(u0: -1, u1: -1);
+        pv1 = if pu.u0 >= 0 then merge_unit_denier(pv0, pu.u0, inputs, unit_paths) else pv0;
+        pv2 = if pu.u1 >= 0 then merge_unit_denier(pv1, pu.u1, inputs, unit_paths) else pv1;
+        c2' = set_up_at(c2, v, pv2);
+      }.c2;
+    }.cur;
+    ci' = comp_id;
+  }.st
+}

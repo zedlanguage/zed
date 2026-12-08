@@ -1,0 +1,169 @@
+//! Framed BLAKE3-256 dependency package byte-tree hashing (`R2-03`).
+//!
+//! Mirrors `ByteEntryKind`, `PackageByteEntry`, and `hash_package_byte_entries` in
+//! `crates/zed-resolve/src/pins.rs` 1-to-1: sorts entries by `(rel_path, kind, content)` and hashes under
+//! `#source` with tag `0xB1`.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import resolve.deps.arr.{get_int};
+
+/// Entry kind for whole-package dependency byte pinning.
+///
+/// ## Variants
+/// - [#byteEntryFile]: Regular file (`0`).
+/// - [#byteEntrySymlink]: Symbolic link (`1`, content is link target bytes).
+type ByteEntryKind = #byteEntryFile | #byteEntrySymlink;
+
+/// Single file or symlink entry under a dependency package root.
+///
+/// ## Fields
+/// - [rel_path]: Slash-separated relative path from package root (`"geometry/shapes.zed"`).
+/// - [kind]: Regular file or symbolic link.
+/// - [content]: File bytes or symbolic link target bytes (`0..=255`).
+struct PackageByteEntry { rel_path: Utf8String, kind: ByteEntryKind, content: [int] }
+
+/// Returns the canonical wire byte for [kind] (`0` for file, `1` for symlink).
+///
+/// ## Params
+/// - [kind]: Entry kind.
+///
+/// ## Returns
+/// `0` or `1`.
+local byte_entry_kind_code(kind: ByteEntryKind) -> int = match kind {
+  #byteEntryFile -> 0,
+  #byteEntrySymlink -> 1,
+};
+
+/// Compares two byte arrays lexicographically.
+///
+/// ## Params
+/// - [a]: Left byte array.
+/// - [b]: Right byte array.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local cmp_byte_arrays(a: [int], b: [int]) -> int {
+  lim = if a.len < b.len then a.len else b.len;
+  // Compare the shared prefix byte by byte; the first difference decides.
+  diff = loop i {
+    initial .res = 0;
+    while i < lim && res == 0;
+    ba = get_int(a, i, 0);
+    bb = get_int(b, i, 0);
+    if ba != bb {
+      res' = if ba < bb then -1 else 1;
+    };
+  }.res;
+  if diff != 0 { diff } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+/// Compares two [PackageByteEntry] values by `(rel_path, kind, content)`.
+///
+/// ## Params
+/// - [a]: Left entry.
+/// - [b]: Right entry.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local cmp_package_entry(a: PackageByteEntry, b: PackageByteEntry) -> int = if a.rel_path < b.rel_path {
+  -1
+} else if a.rel_path > b.rel_path { 1 } else {
+  ka = byte_entry_kind_code(a.kind);
+  kb = byte_entry_kind_code(b.kind);
+  if ka != kb { if ka < kb then -1 else 1 } else { cmp_byte_arrays(a.content, b.content) }
+};
+
+/// Returns a synthetic fallback [PackageByteEntry] for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Dummy [PackageByteEntry].
+local dummy_byte_entry() -> PackageByteEntry = PackageByteEntry(
+  rel_path: "",
+  kind: #byteEntryFile,
+  content: [],
+);
+
+/// Stably sorts [entries] by [cmp_package_entry] in `O(n log n)`.
+///
+/// ## Params
+/// - [entries]: Unsorted package entries.
+///
+/// ## Returns
+/// Canonically sorted `[PackageByteEntry]`.
+local sort_package_entries(entries: [PackageByteEntry]) -> [PackageByteEntry] {
+  n = entries.len;
+  if n <= 1 { entries } else {
+    // Bottom-up merge sort: each pass merges adjacent runs of `width` entries, then doubles `width`.
+    loop {
+      initial .cur = entries;
+      initial width = 1;
+      while width < n;
+      // One pass: walk the entries in blocks of `2 * width` and merge each block's two halves.
+      next = loop {
+        initial lo = 0;
+        initial .out: [PackageByteEntry] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        // Stable two-way merge of `[lo, mid)` and `[mid, hi)`; ties take the left run first.
+        merged = loop {
+          initial i = lo;
+          initial j = mid;
+          initial .run: [PackageByteEntry] = [];
+          while i < mid || j < hi;
+          if i < mid {
+            ea: PackageByteEntry = cur[i] else #outOfBounds -> dummy_byte_entry();
+            if j >= hi {
+              run' = run.push(ea);
+              i' = i + 1;
+            } else {
+              eb: PackageByteEntry = cur[j] else #outOfBounds -> dummy_byte_entry();
+              if cmp_package_entry(ea, eb) <= 0 {
+                run' = run.push(ea);
+                i' = i + 1;
+              } else {
+                run' = run.push(eb);
+                j' = j + 1;
+              };
+            };
+          } else {
+            eb: PackageByteEntry = cur[j] else #outOfBounds -> dummy_byte_entry();
+            run' = run.push(eb);
+            j' = j + 1;
+          };
+        }.run;
+        out' = out ++ merged;
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Computes the canonical framed BLAKE3-256 byte-tree digest of a dependency package.
+///
+/// Independent of filesystem traversal order (`Domain::Source`, tag `0xB1`).
+///
+/// ## Params
+/// - [entries]: Package file and symlink entries.
+///
+/// ## Returns
+/// Framed 256-bit `Digest` matching Rust `hash_package_byte_entries` bit-for-bit.
+hash_package_byte_entries(entries: [PackageByteEntry]) -> Digest {
+  sorted = sort_package_entries(entries);
+  h0 = hasher_new(#source).write_tag(177).write_u64(sorted.len);
+  // Feed each sorted entry into the hasher; order is fixed by the sort above.
+  h1 = loop i {
+    initial .h = h0;
+    while i < sorted.len;
+    e: PackageByteEntry = sorted[i] else #outOfBounds -> dummy_byte_entry();
+    h_k = h.write_u8(byte_entry_kind_code(e.kind));
+    h_p = h_k.write_str(e.rel_path);
+    h' = h_p.write_bytes(e.content);
+  }.h;
+  h1.finish
+}

@@ -1,0 +1,114 @@
+//! Package grant verification entry point.
+//!
+//! Mirrors `check_package_grants` of `crates/zed-resolve/src/grants.rs` 1-to-1. The data types of that Rust
+//! file live in `grants_model.zed` (`GrantPolicy`, `UnitGrantInput`, `DirectCapabilityUse`, `GrantViolation`,
+//! `DeclNode`) and `grants_dp.zed` (`GrantCheckCtx`); its private checkers live in `grants_check.zed`
+//! (`check_reached_decl_caps`), `grants_dp.zed` (`check_fallback_caps`), and `grants_sort.zed` (the final
+//! sort and dedup). The re-exported `scan_unit_direct_capabilities` lives in `grants_scan.zed`.
+
+import resolve.deps.intern.{StringInterner};
+
+import resolve.deps.text.{str_join};
+
+import resolve.grants_check.{check_reached_decl_caps};
+
+import resolve.grants_dp.{GrantCheckCtx, check_fallback_caps};
+
+import resolve.grants_graph.{build_decl_graph};
+
+import resolve.grants_model.{
+  GrantPolicy,
+  GrantViolation,
+  UnitGrantInput,
+  dummy_unit_grant_input,
+  index_pkg_manifests,
+  manifest_grant_index_from,
+};
+
+import resolve.grants_reach.{bfs_reached_parents, build_reached_call_dag, collect_entry_roots};
+
+import resolve.grants_sort.{sort_dedup_violations};
+
+import resolve.lookup.{ResolvedWorkspace};
+
+import resolve.manifest_model.{PackageManifest, manifest_default};
+
+import resolve.model.{UnitId};
+
+import resolve.units.{UnitGraph};
+
+/// Verifies explicit capability grants along the multi-unit reached call DAG.
+///
+/// Builds the declaration graph, walks it from the entry roots, condenses the reached part into SCCs, checks
+/// every reached declaration and every unbound fallback demand against the root and dependency manifests,
+/// then sorts by `(span, unit_path, capability)` and drops repeats of the same `(unit, span, capability)`.
+///
+/// ## Params
+/// - [entry_unit]: Entry compilation unit.
+/// - [root_manifest]: Root package manifest, or `#none` for the empty default manifest.
+/// - [policy]: Which units need explicit grants.
+/// - [graph]: Unit dependency graph (only its unit count is used).
+/// - [resolved]: Resolved workspace.
+/// - [inputs]: Per-unit grant inputs.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Canonically sorted, deduplicated `[GrantViolation]`.
+check_package_grants(
+  entry_unit: UnitId,
+  root_manifest: PackageManifest | #none,
+  policy: GrantPolicy,
+  graph: UnitGraph,
+  resolved: ResolvedWorkspace,
+  inputs: [UnitGrantInput],
+  interner: StringInterner,
+) -> [GrantViolation] {
+  // Unit ID -> position in [inputs]; later duplicates overwrite earlier ones.
+  unit_index = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < inputs.len;
+    inp = inputs[i] else #outOfBounds -> dummy_unit_grant_input();
+    m' = m.set(inp.unit.raw, i);
+  }.m;
+  // Declaration graph, entry roots, BFS reachability, and the condensed DAG.
+  built = build_decl_graph(entry_unit, resolved, inputs, interner);
+  decl_nodes = built[0];
+  roots = collect_entry_roots(entry_unit, decl_nodes);
+  reached_parents = bfs_reached_parents(roots, decl_nodes);
+  dag = build_reached_call_dag(reached_parents, decl_nodes, inputs, graph.units.len);
+  // A missing root manifest checks against the empty default manifest.
+  active_root = match root_manifest { #none -> manifest_default(), pm -> pm };
+  pkg = index_pkg_manifests(inputs);
+  // A unit is a manifest unit iff it maps to a dependency manifest slot.
+  all_manifest_units = loop i {
+    initial .out: [bool] = [];
+    while i < pkg.unit_pkg.len;
+    slot = pkg.unit_pkg[i] else #outOfBounds -> -1;
+    out' = out.push(slot >= 0);
+  }.out;
+  unit_paths = loop i {
+    initial .out: [Utf8String] = [];
+    while i < inputs.len;
+    inp = inputs[i] else #outOfBounds -> dummy_unit_grant_input();
+    out' = out.push(str_join(inp.path, "."));
+  }.out;
+  ctx = GrantCheckCtx(
+    policy:,
+    active_root:,
+    root_idx: manifest_grant_index_from(active_root),
+    pkg_manifests: pkg.pkg_manifests,
+    pkg_indices: pkg.pkg_indices,
+    unit_pkg: pkg.unit_pkg,
+    all_manifest_units:,
+    unit_paths:,
+    reached_parents:,
+    decl_nodes:,
+    dag:,
+    unit_index:,
+    inputs:,
+  );
+  // Reached declarations first, then unbound fallback demands, as in Rust.
+  v1 = check_reached_decl_caps(ctx, []);
+  v2 = check_fallback_caps(entry_unit, ctx, built[1], graph.units.len, v1);
+  sort_dedup_violations(v2)
+}

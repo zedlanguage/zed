@@ -1,0 +1,419 @@
+//! Alpha-normalized hashing for generation `loop`, `initial`, keyed `push`, `emit`, `without`, `IndexedDef`,
+//! `with facet`, `else`, `match`, and `for` AST nodes.
+//!
+//! Mirrors hashing functions from `crates/zed-resolve/src/{export_hash_gen, walk_spec}.rs` bit-for-bit.
+
+import hash.hasher.{FramedHasher};
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast_expr.{AstElseArm, AstExpr, AstForGen, AstMatchArm};
+
+import resolve.deps.ast_ops.{AstCallArg, BindTarget};
+
+import resolve.deps.ast_stmt.{AstBoundaryItem, AstIndexKey, AstInitTarget, AstPushTarget};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.export_hash_common.{hash_call_args, hash_ident_ref, hash_sym_slice};
+
+import resolve.export_hash_core.{
+  AlphaScope,
+  HashWork,
+  LocalHashEnv,
+  dummy_boundary_item,
+  dummy_index_key,
+  push_hw,
+};
+
+import span.types.{span_synthetic};
+
+/// Writes length-prefixed discriminant tags (`0x74` bound, `0x75` expr) for [keys].
+///
+/// ## Params
+/// - [keys]: Index key list.
+/// - [h]: Active `FramedHasher`.
+///
+/// ## Returns
+/// Updated `FramedHasher`.
+local write_index_key_tags(keys: [AstIndexKey], h: FramedHasher) -> FramedHasher {
+  h0 = h.write_u64(keys.len);
+  loop i {
+    initial .ch = h0;
+    while i < keys.len;
+    k: AstIndexKey = keys[i] else #outOfBounds -> dummy_index_key();
+    ch' = match k { #idxBound(_) -> ch.write_tag(0x74), #idxExpr(_) -> ch.write_tag(0x75) };
+  }.ch
+}
+
+/// Schedules scoped hashing for index [keys] followed by associated expression [value].
+///
+/// ## Params
+/// - [keys]: Index keys.
+/// - [value]: Associated expression ID.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Updated `HashWork` stack.
+local push_scoped_index_hash(keys: [AstIndexKey], value: int, work: [HashWork]) -> [HashWork] {
+  w0 = push_hw(push_hw(work, #hwPopScope), #hwExpr(value));
+  w1 = loop i {
+    initial .cw = w0;
+    while i < keys.len;
+    k: AstIndexKey = keys[keys.len - 1 - i] else #outOfBounds -> dummy_index_key();
+    cw' = match k {
+      #idxBound(b) -> push_hw(push_hw(cw, #hwBindLocal(b.name)), #hwExpr(b.iter)),
+      #idxExpr(e) -> push_hw(cw, #hwExpr(e)),
+    };
+  }.cw;
+  push_hw(w1, #hwPushScope)
+}
+
+/// Hashes an `IndexedDef` declaration (`0x08`) or statement (`0x3C`).
+///
+/// ## Params
+/// - [tag]: Declaration (`0x08`) or statement (`0x3C`) tag byte.
+/// - [is_local]: `true` when marked `local`.
+/// - [name]: Collection binder symbol.
+/// - [keys]: Definition index keys.
+/// - [value]: Recurrence expression ID.
+/// - [boundaries]: Optional boundary clauses.
+/// - [include_name]: `true` to write the public name verbatim.
+/// - [bind_in_alpha]: `true` for nested self-referential definitions.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+hash_indexed_def(
+  tag: int,
+  is_local: bool,
+  name: SymId,
+  keys: [AstIndexKey],
+  value: int,
+  boundaries: [AstBoundaryItem],
+  include_name: bool,
+  bind_in_alpha: bool,
+  interner: StringInterner,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (FramedHasher, [HashWork]) {
+  h0 = h.write_tag(tag);
+  h1 = if bind_in_alpha && is_local then h0.write_tag(0x37) else h0;
+  h2 = if include_name then h1.write_str(interner_resolve_or_empty(interner, name)) else h1;
+  h3 = write_index_key_tags(keys, h2);
+  h4 = h3.write_u64(boundaries.len);
+  // Frame every boundary clause tag (`0x76`) and key tags in forward order.
+  h5 = loop i {
+    initial .ch = h4;
+    while i < boundaries.len;
+    b: AstBoundaryItem = boundaries[i] else #outOfBounds -> dummy_boundary_item();
+    ch' = write_index_key_tags(b.keys, ch.write_tag(0x76));
+  }.ch;
+  // Schedule boundary clauses in reverse, then primary recurrence, then optional local binder.
+  w0 = loop i {
+    initial .cw = work;
+    while i < boundaries.len;
+    b: AstBoundaryItem = boundaries[boundaries.len - 1 - i] else #outOfBounds -> dummy_boundary_item();
+    cw' = push_scoped_index_hash(b.keys, b.value, cw);
+  }.cw;
+  w1 = push_scoped_index_hash(keys, value, w0);
+  w2: [HashWork] = if bind_in_alpha then push_hw(w1, #hwBindLocal(name)) else w1;
+  (h5, w2)
+}
+
+/// Hashes a `Stmt::Initial` (`0x38`) statement with full target framing.
+///
+/// ## Params
+/// - [target]: Initializer target form.
+/// - [value]: Initializer expression ID.
+/// - [carry_forward]: `true` when carrying forward across generations.
+/// - [interner]: String interner.
+/// - [local_env]: Active `LocalHashEnv`.
+/// - [alpha]: Active value `AlphaScope`.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+hash_stmt_initial(
+  target: AstInitTarget,
+  value: int,
+  carry_forward: bool,
+  interner: StringInterner,
+  local_env: LocalHashEnv,
+  alpha: AlphaScope,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (FramedHasher, [HashWork]) {
+  h0 = h.write_tag(0x38).write_bool(carry_forward);
+  match target {
+    #initTyped(it) -> (
+      h0.write_tag(0x70),
+      push_hw(push_hw(push_hw(work, #hwBindLocal(it.name)), #hwExpr(value)), #hwType(it.ty)),
+    ),
+    #initNames(names) -> {
+      h1 = h0.write_tag(0x71).write_u64(names.len);
+      w0 = loop i {
+        initial .cw = work;
+        while i < names.len;
+        nm = names[names.len - 1 - i] else #outOfBounds -> SymId(raw: 0);
+        cw' = push_hw(cw, #hwBindLocal(nm));
+      }.cw;
+      (h1, push_hw(w0, #hwExpr(value)))
+    },
+    #initFrameBoundary(fb) -> {
+      h1 = hash_ident_ref(fb.loop_name, interner, local_env, alpha, h0.write_tag(0x72));
+      h2 = h1.write_str(interner_resolve_or_empty(interner, fb.facet));
+      h3 = h2.write_str(interner_resolve_or_empty(interner, fb.field));
+      (write_index_key_tags(fb.keys, h3), push_scoped_index_hash(fb.keys, value, work))
+    },
+    #initIndexed(ix) -> {
+      h1 = hash_ident_ref(ix.name, interner, local_env, alpha, h0.write_tag(0x73));
+      (write_index_key_tags(ix.keys, h1), push_scoped_index_hash(ix.keys, value, work))
+    },
+  }
+}
+
+/// Hashes a `Stmt::Push` (`0x32`), `Decl::Push` (`0x09`), or targeted `Stmt::Emit` (`0x3E`).
+///
+/// ## Params
+/// - [tag]: Push or emit discriminant tag byte.
+/// - [target]: Push destination target.
+/// - [value]: Pushed expression ID.
+/// - [interner]: String interner.
+/// - [local_env]: Active `LocalHashEnv`.
+/// - [alpha]: Active value `AlphaScope`.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+hash_push(
+  tag: int,
+  target: AstPushTarget,
+  value: int,
+  interner: StringInterner,
+  local_env: LocalHashEnv,
+  alpha: AlphaScope,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (FramedHasher, [HashWork]) {
+  h0 = h.write_tag(tag);
+  // Hash root segment via `hash_ident_ref` and remaining field segments verbatim.
+  h1 = if target.path.len > 0 {
+    first = target.path[0] else #outOfBounds -> SymId(raw: 0);
+    rest = target.path.slice(1, target.path.len);
+    hash_sym_slice(rest, interner, hash_ident_ref(first, interner, local_env, alpha, h0))
+  } else { h0 };
+  h2 = match target.port {
+    #none -> h1.write_bool(false),
+    p -> h1.write_bool(true).write_str(interner_resolve_or_empty(interner, p)),
+  };
+  h3 = h2.write_u64(target.keys.len);
+  w0 = push_hw(work, #hwExpr(value));
+  w1 = loop i {
+    initial .cw = w0;
+    while i < target.keys.len;
+    cw' = push_hw(cw, #hwExpr(get_int(target.keys, target.keys.len - 1 - i, -1)));
+  }.cw;
+  (h3, w1)
+}
+
+/// Hashes a `Stmt::Emit` statement (`0x3D` bare emit or `0x3E` targeted emit).
+///
+/// ## Params
+/// - [target]: Optional push destination target.
+/// - [value]: Emitted expression ID.
+/// - [interner]: String interner.
+/// - [local_env]: Active `LocalHashEnv`.
+/// - [alpha]: Active value `AlphaScope`.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+hash_emit_stmt(
+  target: AstPushTarget | #none,
+  value: int,
+  interner: StringInterner,
+  local_env: LocalHashEnv,
+  alpha: AlphaScope,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (FramedHasher, [HashWork]) = match target {
+  #none -> (h.write_tag(0x3D), push_hw(work, #hwExpr(value))),
+  t -> hash_push(0x3E, t, value, interner, local_env, alpha, h, work),
+};
+
+/// Hashes `Expr::Without` (`0x88`) facet removal expression.
+///
+/// ## Params
+/// - [base]: Base expression ID.
+/// - [facet]: Removed facet identifier.
+/// - [has_args]: `true` when optional argument list is present.
+/// - [args]: Facet call arguments.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+hash_without_expr(
+  base: int,
+  facet: SymId,
+  has_args: bool,
+  args: [AstCallArg],
+  interner: StringInterner,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (FramedHasher, [HashWork]) {
+  h0 = h.write_tag(0x88).write_str(interner_resolve_or_empty(interner, facet));
+  h1 = h0.write_bool(has_args);
+  res = if has_args then hash_call_args(args, interner, h1, work) else (h1, work);
+  (res[0], push_hw(res[1], #hwExpr(base)))
+}
+
+/// Hashes `Expr::Loop` (`0x63`) generation loop expression.
+///
+/// ## Params
+/// - [step_var]: Optional generation index variable symbol.
+/// - [body]: Loop body expression ID.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+hash_loop_expr(step_var: SymId | #none, body: int, h: FramedHasher, work: [HashWork]) -> (
+  FramedHasher,
+  [HashWork],
+) {
+  has_step = match step_var { #none -> false, _ -> true };
+  h1 = h.write_tag(0x63).write_bool(has_step);
+  w0 = push_hw(push_hw(work, #hwPopScope), #hwExpr(body));
+  w1: [HashWork] = match step_var { #none -> w0, step -> push_hw(w0, #hwBindLocal(step)) };
+  (h1, push_hw(w1, #hwPushScope))
+}
+
+/// Hashes `Expr::WithFacet` (`0x65`) facet attachment expression.
+///
+/// ## Params
+/// - [base]: Base expression ID.
+/// - [facet]: Attached facet symbol.
+/// - [args]: Facet arguments.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+hash_with_facet_expr(
+  base: int,
+  facet: SymId,
+  args: [AstCallArg],
+  interner: StringInterner,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (FramedHasher, [HashWork]) {
+  h0 = h.write_tag(0x65).write_str(interner_resolve_or_empty(interner, facet));
+  res = hash_call_args(args, interner, h0, work);
+  (res[0], push_hw(res[1], #hwExpr(base)))
+}
+
+/// Hashes `Expr::For` (`0x60`) comprehension generators, guard, and body.
+///
+/// ## Params
+/// - [gens]: Generator clauses.
+/// - [guard]: Optional filter expression ID (`-1` when absent).
+/// - [body]: Body expression ID.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+local hash_for_expr(gens: [AstForGen], guard: int, body: int, h: FramedHasher, work: [HashWork]) -> (
+  FramedHasher,
+  [HashWork],
+) {
+  h0 = h.write_tag(0x60).write_u64(gens.len).write_bool(guard >= 0);
+  w0 = push_hw(push_hw(work, #hwPopScope), #hwExpr(body));
+  w1: [HashWork] = if guard >= 0 then push_hw(w0, #hwExpr(guard)) else w0;
+  // Match Rust exact reverse generator & binder write + worklist order.
+  st = loop i {
+    initial .ch = h0;
+    initial .cw = w1;
+    while i < gens.len;
+    g: AstForGen = gens[gens.len - 1 - i]
+      else #outOfBounds -> AstForGen(binders: [], iter: -1, span: span_synthetic());
+    bh0 = ch.write_u64(g.binders.len);
+    bs = loop j {
+      initial .bh = bh0;
+      initial .bw = cw;
+      while j < g.binders.len;
+      b: BindTarget = g.binders[g.binders.len - 1 - j] else #outOfBounds -> #bindWild;
+      match b {
+        #bindName(sym) -> {
+          bh' = bh.write_tag(0x35);
+          bw' = push_hw(bw, #hwBindLocal(sym));
+        },
+        #bindWild -> {
+          bh' = bh.write_tag(0x36);
+        },
+      };
+    };
+    ch' = bs.bh;
+    cw' = push_hw(bs.bw, #hwExpr(g.iter));
+  };
+  (st.ch, push_hw(st.cw, #hwPushScope))
+}
+
+/// Hashes `Expr::Else` (`0x5E`), `Expr::Match` (`0x5F`), `Expr::For` (`0x60`), `Expr::Loop` (`0x63`), and
+/// `Expr::Error` (`0x61`).
+///
+/// ## Params
+/// - [expr]: Expression AST node.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+hash_step_expr_match_for(expr: AstExpr, h: FramedHasher, work: [HashWork]) -> (
+  FramedHasher,
+  [HashWork],
+) = match expr {
+  #exprElse(x) -> {
+    h0 = h.write_tag(0x5E).write_u64(x.arms.len);
+    st = loop i {
+      initial .ch = h0;
+      initial .cw = work;
+      while i < x.arms.len;
+      arm: AstElseArm = x.arms[x.arms.len - 1 - i]
+        else #outOfBounds -> AstElseArm(pat: -1, body: -1, span: span_synthetic());
+      ch' = ch.write_bool(arm.pat >= 0);
+      c1 = push_hw(push_hw(cw, #hwPopScope), #hwExpr(arm.body));
+      c2: [HashWork] = if arm.pat >= 0 then push_hw(c1, #hwPat(arm.pat)) else c1;
+      cw' = push_hw(c2, #hwPushScope);
+    };
+    (st.ch, push_hw(st.cw, #hwExpr(x.expr)))
+  },
+  #exprMatch(x) -> {
+    h0 = h.write_tag(0x5F).write_u64(x.arms.len);
+    st = loop i {
+      initial .ch = h0;
+      initial .cw = work;
+      while i < x.arms.len;
+      arm: AstMatchArm = x.arms[x.arms.len - 1 - i]
+        else #outOfBounds -> AstMatchArm(pat: -1, guard: -1, body: -1, span: span_synthetic());
+      ch' = ch.write_bool(arm.guard >= 0);
+      c1 = push_hw(push_hw(cw, #hwPopScope), #hwExpr(arm.body));
+      c2: [HashWork] = if arm.guard >= 0 then push_hw(c1, #hwExpr(arm.guard)) else c1;
+      cw' = push_hw(push_hw(c2, #hwPat(arm.pat)), #hwPushScope);
+    };
+    (st.ch, push_hw(st.cw, #hwExpr(x.scrutinee)))
+  },
+  #exprFor(x) -> hash_for_expr(x.gens, x.guard, x.body, h, work),
+  #exprLoop(x) -> hash_loop_expr(x.step_var, x.body, h, work),
+  #exprError -> (h.write_tag(0x61), work),
+  _ -> (h, work),
+};

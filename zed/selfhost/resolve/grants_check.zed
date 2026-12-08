@@ -1,0 +1,426 @@
+//! Reached-declaration capability grant checking, per-capability DP bucketing, and canonical violation
+//! deduplication/sorting backing `grants.zed`.
+//!
+//! Mirrors `check_reached_decl_caps`, `resolve_cap_targets_with_dp`, `resolve_cap_bucket`,
+//! `resolve_cap_targets_per_pkg`, `emit_dp_violation`, `push_decl_violations`, and violation sort/dedup in
+//! `crates/zed-resolve/src/grants.rs` 1-to-1.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.sort.{sort_strs};
+
+import resolve.grants_dp.{GrantCheckCtx, dep_allows, encode_slots_key};
+
+import resolve.grants_dp_core.{cmp_denier_hit, pick_denier_for_pkg, propagate_deniers_decl};
+
+import resolve.grants_model.{
+  DeclNode,
+  DenierHit,
+  DenierPair,
+  DirectCapabilityUse,
+  GrantViolation,
+  ManifestGrantIndex,
+  UnitGrantInput,
+  cap_grantors_allow_key,
+  cap_grantors_from_manifests,
+  dummy_decl_node,
+  dummy_unit_grant_input,
+  empty_denier_hit,
+  empty_denier_pair,
+  manifest_grant_index_allows,
+  unit_needs_grant,
+};
+
+import resolve.grants_reach.{reconstruct_chain, reconstruct_dp_chain};
+
+import resolve.manifest.{manifest_format_grant_addition};
+
+import resolve.manifest_model.{Capability, capability_display};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+/// Pending reached declaration capability demand awaiting intermediate-manifest checks.
+///
+/// ## Fields
+/// - [def_id]: Reached `DefId`.
+/// - [unit_idx]: Owning input index.
+/// - [spans]: Source spans of uses of this capability inside [def_id].
+local struct PendingDeclCap { def_id: DefId, unit_idx: int, spans: [Span] }
+
+/// Best intermediate-denier witness accumulated in per-package DP fallback mode.
+///
+/// ## Fields
+/// - [has]: Whether a witness has been recorded.
+/// - [hit]: Lexicographically smallest `DenierHit`.
+/// - [chain]: Reconstructed entry-to-target call chain.
+local struct WitnessEntry { has: bool, hit: DenierHit, chain: [Utf8String] }
+
+/// Returns a synthetic fallback [PendingDeclCap] for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Dummy [PendingDeclCap].
+local dummy_pending_decl() -> PendingDeclCap = PendingDeclCap(def_id: DefId(raw: 0), unit_idx: 0, spans: []);
+
+/// Appends one `GrantViolation` per source span in [spans] for declaration [node].
+///
+/// ## Params
+/// - [ctx]: Active `GrantCheckCtx`.
+/// - [node]: Offending `DeclNode`.
+/// - [cap]: Demanded `Capability`.
+/// - [spans]: Source spans of uses inside [node].
+/// - [call_chain]: Reconstructed call chain from entry root.
+/// - [has_denier]: Whether an intermediate dependency package denied the grant.
+/// - [denier_pkg]: Dotted name of the denying intermediate package.
+/// - [violations]: Accumulated violations.
+///
+/// ## Returns
+/// Updated `[GrantViolation]`.
+local push_decl_violations(
+  ctx: GrantCheckCtx,
+  node: DeclNode,
+  cap: Capability,
+  spans: [Span],
+  call_chain: [Utf8String],
+  has_denier: bool,
+  denier_pkg: Utf8String,
+  violations: [GrantViolation],
+) -> [GrantViolation] {
+  unit_path = ctx.unit_paths[node.unit_idx] else #outOfBounds -> "";
+  suggested = manifest_format_grant_addition(ctx.active_root, unit_path, cap);
+  loop i {
+    initial .vs = violations;
+    while i < spans.len;
+    sp = spans[i] else #outOfBounds -> span_synthetic();
+    vs' = vs.push(
+      GrantViolation(
+        unit: node.unit,
+        unit_path:,
+        capability: cap,
+        decl_name: node.name,
+        call_chain:,
+        span: sp,
+        has_denying_package: has_denier,
+        denying_package: denier_pkg,
+        suggested_grant_line: suggested,
+      ),
+    );
+  }.vs
+}
+
+/// Reconstructs the DP call chain through [denying_unit_idx] and emits violations for [def_id].
+///
+/// ## Params
+/// - [ctx]: Active `GrantCheckCtx`.
+/// - [def_id]: Offending declaration handle.
+/// - [cap]: Capability denied.
+/// - [spans]: Capability-use spans.
+/// - [denying_unit_idx]: Input index of denying ancestor unit.
+/// - [state]: DP denier propagation vector.
+/// - [violations]: Accumulated violations.
+///
+/// ## Returns
+/// Updated `[GrantViolation]`.
+local emit_dp_violation(
+  ctx: GrantCheckCtx,
+  def_id: DefId,
+  cap: Capability,
+  spans: [Span],
+  denying_unit_idx: int,
+  state: [DenierPair],
+  violations: [GrantViolation],
+) -> [GrantViolation] = if !ctx.decl_nodes.contains(def_id.raw) { violations } else {
+  node: DeclNode = ctx.decl_nodes.get(def_id.raw) else #notFound -> dummy_decl_node();
+  denying_pkg_id = (ctx.inputs[denying_unit_idx] else #outOfBounds -> dummy_unit_grant_input()).package_id;
+  chain = reconstruct_dp_chain(
+    def_id,
+    denying_pkg_id,
+    state,
+    ctx.dag.def_to_idx,
+    ctx.reached_parents,
+    ctx.decl_nodes,
+    ctx.inputs,
+  );
+  denier = ctx.unit_paths[denying_unit_idx] else #outOfBounds -> "";
+  push_decl_violations(ctx, node, cap, spans, chain, true, denier, violations)
+};
+
+/// Resolves one capability allow-bucket by running a single forward SCC DP pass.
+///
+/// ## Params
+/// - [ctx]: Active `GrantCheckCtx`.
+/// - [cap]: Capability being verified.
+/// - [bucket_targets]: Targets sharing the same authorizing-package set.
+/// - [violations]: Accumulated violations.
+///
+/// ## Returns
+/// Updated `[GrantViolation]`.
+local resolve_cap_bucket(
+  ctx: GrantCheckCtx,
+  cap: Capability,
+  bucket_targets: [PendingDeclCap],
+  violations: [GrantViolation],
+) -> [GrantViolation] = if bucket_targets.len == 0 { violations } else {
+  t0: PendingDeclCap = bucket_targets[0] else #outOfBounds -> dummy_pending_decl();
+  rep_path = (ctx.inputs[t0.unit_idx] else #outOfBounds -> dummy_unit_grant_input()).path;
+  p_denies = loop s {
+    initial .out: [bool] = [];
+    initial .any_d = false;
+    while s < ctx.pkg_indices.len;
+    idx = ctx.pkg_indices[s] else #outOfBounds -> ManifestGrantIndex(by_prefix: Map());
+    d = !manifest_grant_index_allows(idx, rep_path, cap);
+    out' = out.push(d);
+    if d {
+      any_d' = true;
+    };
+  };
+  if !p_denies.any_d { violations } else {
+    u_denies = loop k {
+      initial .out: [bool] = [];
+      while k < ctx.unit_pkg.len;
+      slot = get_int(ctx.unit_pkg, k, -1);
+      d = if slot >= 0 then (p_denies.out[slot] else #outOfBounds -> false) else false;
+      out' = out.push(d);
+    }.out;
+    state = propagate_deniers_decl(ctx.dag, u_denies, ctx.decl_nodes, ctx.inputs, ctx.unit_paths);
+    loop i {
+      initial .vs = violations;
+      while i < bucket_targets.len;
+      entry: PendingDeclCap = bucket_targets[i] else #outOfBounds -> dummy_pending_decl();
+      ridx = ctx.dag.def_to_idx.get(entry.def_id.raw) else #notFound -> -1;
+      if ridx >= 0 {
+        pair = state[ridx] else #outOfBounds -> empty_denier_pair();
+        inp_e = ctx.inputs[entry.unit_idx] else #outOfBounds -> dummy_unit_grant_input();
+        pkg = inp_e.package_id;
+        vs' = match pick_denier_for_pkg(pair, pkg, ctx.inputs) {
+          #none -> vs,
+          hit -> emit_dp_violation(ctx, entry.def_id, cap, entry.spans, hit.unit_idx, state, vs),
+        };
+      };
+    }.vs
+  }
+};
+
+/// Fallback per-package DP pass used when distinct allow-buckets exceed package count.
+///
+/// ## Params
+/// - [ctx]: Active `GrantCheckCtx`.
+/// - [cap]: Capability being verified.
+/// - [targets]: Remaining targets not immediately denied by the global pass.
+/// - [violations]: Accumulated violations.
+///
+/// ## Returns
+/// Updated `[GrantViolation]`.
+local resolve_cap_targets_per_pkg(
+  ctx: GrantCheckCtx,
+  cap: Capability,
+  targets: [PendingDeclCap],
+  violations: [GrantViolation],
+) -> [GrantViolation] {
+  empty_w = WitnessEntry(has: false, hit: empty_denier_hit(), chain: []);
+  init_w = loop i {
+    initial .out: [WitnessEntry] = [];
+    while i < targets.len;
+    out' = out.push(empty_w);
+  }.out;
+  best = loop p_slot {
+    initial .bw = init_w;
+    while p_slot < ctx.pkg_indices.len;
+    idx = ctx.pkg_indices[p_slot] else #outOfBounds -> ManifestGrantIndex(by_prefix: Map());
+    any_d = loop i {
+      initial .found = false;
+      while i < targets.len && !found;
+      e: PendingDeclCap = targets[i] else #outOfBounds -> dummy_pending_decl();
+      inp: UnitGrantInput = ctx.inputs[e.unit_idx] else #outOfBounds -> dummy_unit_grant_input();
+      if !manifest_grant_index_allows(idx, inp.path, cap) {
+        found' = true;
+      };
+    }.found;
+    if any_d {
+      u_denies = loop k {
+        initial .out: [bool] = [];
+        while k < ctx.unit_pkg.len;
+        out' = out.push(get_int(ctx.unit_pkg, k, -1) == p_slot);
+      }.out;
+      state = propagate_deniers_decl(ctx.dag, u_denies, ctx.decl_nodes, ctx.inputs, ctx.unit_paths);
+      bw' = loop i {
+        initial .cur = bw;
+        while i < targets.len;
+        e: PendingDeclCap = targets[i] else #outOfBounds -> dummy_pending_decl();
+        inp: UnitGrantInput = ctx.inputs[e.unit_idx] else #outOfBounds -> dummy_unit_grant_input();
+        ridx = ctx.dag.def_to_idx.get(e.def_id.raw) else #notFound -> -1;
+        if ridx >= 0 && !manifest_grant_index_allows(idx, inp.path, cap) {
+          pair = state[ridx] else #outOfBounds -> empty_denier_pair();
+          cur' = match pick_denier_for_pkg(pair, inp.package_id, ctx.inputs) {
+            #none -> cur,
+            hit -> {
+              old: WitnessEntry = cur[i] else #outOfBounds -> empty_w;
+              better = !old.has || cmp_denier_hit(hit, old.hit, ctx.inputs, ctx.unit_paths) < 0;
+              if better {
+                d_inp = ctx.inputs[hit.unit_idx] else #outOfBounds -> dummy_unit_grant_input();
+                d_pkg = d_inp.package_id;
+                chain = reconstruct_dp_chain(
+                  e.def_id,
+                  d_pkg,
+                  state,
+                  ctx.dag.def_to_idx,
+                  ctx.reached_parents,
+                  ctx.decl_nodes,
+                  ctx.inputs,
+                );
+                cur.set(i, WitnessEntry(has: true, hit:, chain:)) else #outOfBounds -> []
+              } else { cur }
+            },
+          };
+        };
+      }.cur;
+    };
+  }.bw;
+  loop i {
+    initial .vs = violations;
+    while i < targets.len;
+    w: WitnessEntry = best[i] else #outOfBounds -> empty_w;
+    e: PendingDeclCap = targets[i] else #outOfBounds -> dummy_pending_decl();
+    if w.has && ctx.decl_nodes.contains(e.def_id.raw) {
+      node: DeclNode = ctx.decl_nodes.get(e.def_id.raw) else #notFound -> dummy_decl_node();
+      denier = ctx.unit_paths[w.hit.unit_idx] else #outOfBounds -> "";
+      vs' = push_decl_violations(ctx, node, cap, e.spans, w.chain, true, denier, vs);
+    };
+  }.vs
+}
+
+/// Resolves all reached targets demanding [cap] using global fast-path + bucketed DP.
+///
+/// ## Params
+/// - [ctx]: Active `GrantCheckCtx`.
+/// - [cap]: Demanded `Capability`.
+/// - [targets]: Reached declarations demanding [cap].
+/// - [global_anc]: Precomputed all-manifest ancestor DP state.
+/// - [violations]: Accumulated violations.
+///
+/// ## Returns
+/// Updated `[GrantViolation]`.
+local resolve_cap_targets_with_dp(
+  ctx: GrantCheckCtx,
+  cap: Capability,
+  targets: [PendingDeclCap],
+  global_anc: [DenierPair],
+  violations: [GrantViolation],
+) -> [GrantViolation] {
+  grantors = cap_grantors_from_manifests(ctx.pkg_manifests, cap);
+  empty_ps: [PendingDeclCap] = [];
+  split = loop i {
+    initial .vs = violations;
+    initial .buckets: Map(Utf8String, [PendingDeclCap]) = Map();
+    initial .rem: [PendingDeclCap] = [];
+    while i < targets.len;
+    e: PendingDeclCap = targets[i] else #outOfBounds -> dummy_pending_decl();
+    ridx = ctx.dag.def_to_idx.get(e.def_id.raw) else #notFound -> -1;
+    if ridx >= 0 {
+      inp: UnitGrantInput = ctx.inputs[e.unit_idx] else #outOfBounds -> dummy_unit_grant_input();
+      pair = global_anc[ridx] else #outOfBounds -> empty_denier_pair();
+      step = match pick_denier_for_pkg(pair, inp.package_id, ctx.inputs) {
+        #none -> (vs, buckets, rem),
+        best -> if !dep_allows(ctx, best.unit_idx, inp.path, cap) {
+          next_vs = emit_dp_violation(ctx, e.def_id, cap, e.spans, best.unit_idx, global_anc, vs);
+          (next_vs, buckets, rem)
+        } else {
+          bk = encode_slots_key(cap_grantors_allow_key(grantors, inp.path));
+          cur: [PendingDeclCap] = buckets.get(bk) else #notFound -> empty_ps;
+          (vs, buckets.set(bk, cur.push(e)), rem.push(e))
+        },
+      };
+      vs' = step[0];
+      buckets' = step[1];
+      rem' = step[2];
+    };
+  };
+  bkeys = sort_strs(split.buckets.keys());
+  if bkeys.len > ctx.pkg_indices.len { resolve_cap_targets_per_pkg(ctx, cap, split.rem, split.vs) } else {
+    loop i {
+      initial .vs = split.vs;
+      while i < bkeys.len;
+      bk = bkeys[i] else #outOfBounds -> "";
+      bt: [PendingDeclCap] = split.buckets.get(bk) else #notFound -> empty_ps;
+      vs' = resolve_cap_bucket(ctx, cap, bt, vs);
+    }.vs
+  }
+}
+
+/// Checks all direct capability demands on reached declarations in [ctx].
+///
+/// ## Params
+/// - [ctx]: Active `GrantCheckCtx`.
+/// - [violations]: Accumulated violations.
+///
+/// ## Returns
+/// Updated `[GrantViolation]`.
+check_reached_decl_caps(ctx: GrantCheckCtx, violations: [GrantViolation]) -> [GrantViolation] {
+  empty_sp: [Span] = [];
+  empty_ps: [PendingDeclCap] = [];
+  scanned = loop i {
+    initial .vs = violations;
+    initial .pending: Map(Utf8String, [PendingDeclCap]) = Map();
+    initial .cap_by_key: Map(Utf8String, Capability) = Map();
+    while i < ctx.dag.defs.len;
+    def_id = ctx.dag.defs[i] else #outOfBounds -> DefId(raw: -1);
+    if ctx.decl_nodes.contains(def_id.raw) {
+      node: DeclNode = ctx.decl_nodes.get(def_id.raw) else #notFound -> dummy_decl_node();
+      inp: UnitGrantInput = ctx.inputs[node.unit_idx] else #outOfBounds -> dummy_unit_grant_input();
+      d_caps: [DirectCapabilityUse] = node.direct_caps;
+      if d_caps.len > 0 && unit_needs_grant(inp, ctx.policy) {
+        grouped = loop j {
+          initial .sp_map: Map(Utf8String, [Span]) = Map();
+          initial .c_map: Map(Utf8String, Capability) = Map();
+          while j < d_caps.len;
+          cu = d_caps[j]
+            else #outOfBounds -> DirectCapabilityUse(capability: #capNamed(""), span: span_synthetic());
+          k = capability_display(cu.capability);
+          cur: [Span] = sp_map.get(k) else #notFound -> empty_sp;
+          sp_map' = sp_map.set(k, cur.push(cu.span));
+          c_map' = c_map.set(k, cu.capability);
+        };
+        gkeys = sort_strs(grouped.sp_map.keys());
+        step = loop j {
+          initial .cvs = vs;
+          initial .cp = pending;
+          initial .ck = cap_by_key;
+          while j < gkeys.len;
+          k = gkeys[j] else #outOfBounds -> "";
+          cap = grouped.c_map.get(k) else #notFound -> #capNamed("");
+          sps: [Span] = grouped.sp_map.get(k) else #notFound -> empty_sp;
+          if !manifest_grant_index_allows(ctx.root_idx, inp.path, cap) {
+            chain = reconstruct_chain(def_id, ctx.reached_parents, ctx.decl_nodes);
+            cvs' = push_decl_violations(ctx, node, cap, sps, chain, false, "", cvs);
+          } else if inp.is_dependency && ctx.dag.has_dep_manifest {
+            cur: [PendingDeclCap] = cp.get(k) else #notFound -> empty_ps;
+            cp' = cp.set(k, cur.push(PendingDeclCap(def_id:, unit_idx: node.unit_idx, spans: sps)));
+            ck' = ck.set(k, cap);
+          };
+        };
+        vs' = step.cvs;
+        pending' = step.cp;
+        cap_by_key' = step.ck;
+      };
+    };
+  };
+  pkeys = sort_strs(scanned.pending.keys());
+  if pkeys.len == 0 { scanned.vs } else {
+    global_anc = propagate_deniers_decl(
+      ctx.dag,
+      ctx.all_manifest_units,
+      ctx.decl_nodes,
+      ctx.inputs,
+      ctx.unit_paths,
+    );
+    loop i {
+      initial .vs = scanned.vs;
+      while i < pkeys.len;
+      k = pkeys[i] else #outOfBounds -> "";
+      cap = scanned.cap_by_key.get(k) else #notFound -> #capNamed("");
+      targets: [PendingDeclCap] = scanned.pending.get(k) else #notFound -> empty_ps;
+      vs' = resolve_cap_targets_with_dp(ctx, cap, targets, global_anc, vs);
+    }.vs
+  }
+}

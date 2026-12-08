@@ -1,0 +1,172 @@
+//! Export-hash differential probe for `export_hash*.zed`.
+//!
+//! The fixture unit covers declaration tags `0x01..0x0B`, parameter tags `0x20`/`0x21`, the local slot tag
+//! `0xA0`, the multi-target tag `0xE5`, and the unit address tag `0xE1`. The Rust test builds the same nodes
+//! in the same order.
+
+import hash.digest.{digest_zero};
+
+import resolve.deps.ast.{AstArena};
+
+import resolve.deps.ast_decl.{
+  AstDeclAnnotated,
+  AstDeclBind,
+  AstDeclIndexedDef,
+  AstDeclMethod,
+  AstDeclPush,
+  AstDeclSignature,
+  AstDeclStruct,
+  AstDeclTypeAlias,
+  AstStructField,
+  AstStructFieldTyped,
+};
+
+import resolve.deps.ast_expr.{AstExprBinary, AstExprBlock, AstExprCall, AstExprLambda};
+
+import resolve.deps.ast_ops.{AstAnnot, AstCallArg, AstTypeParamDecl};
+
+import resolve.deps.ast_stmt.{AstIndexKeyBound, AstPushTarget, AstStmtBind};
+
+import resolve.deps.intern.{StringInterner};
+
+import resolve.export_hash.{compute_export_summaries, compute_unit_export_address};
+
+import resolve.export_hash_core.{ExportSummary};
+
+import resolve.tests.util.{arena_from, fun, intern_names, prm, s, sp0, text_checksum};
+
+/// Fixture names; the name at index `i` has `SymId` `i`.
+///
+/// ## Returns
+/// The names in interning order.
+export_names() -> [Utf8String] = [
+  "inline",
+  "f",
+  "a",
+  "b",
+  "int",
+  "x",
+  "Pt",
+  "norm",
+  "k",
+  "y",
+  "Box",
+  "T",
+  "p",
+  "q",
+  "sig",
+  "tbl",
+  "i",
+  "r",
+  "helper",
+  "g",
+  "lam",
+  "z",
+  "1",
+  "0",
+  "pusher",
+  "w",
+];
+
+/// Typed struct field [name] of type `int` (type ID `0`) with default expression [default_expr].
+///
+/// ## Params
+/// - [name]: Name symbol index.
+/// - [default_expr]: Default expression ID, or `-1`.
+///
+/// ## Returns
+/// The struct field.
+local fld(name: int, default_expr: int) -> AstStructField = #sfTyped(
+  AstStructFieldTyped(local_kw: false, name: s(name), ty: 0, default_expr:, span: sp0()),
+);
+
+/// Builds the fixture arena and its top-level declaration IDs.
+///
+/// ## Returns
+/// Pair `(arena, top_decls)`.
+export_fixture() -> (AstArena, [int]) {
+  exprs = [
+    #exprName(s(2)),
+    #exprName(s(3)),
+    #exprBinary(AstExprBinary(op: #bAdd, lhs: 0, rhs: 1)),
+    #exprName(s(5)),
+    #exprInt(s(22)),
+    #exprBinary(AstExprBinary(op: #bMul, lhs: 3, rhs: 4)),
+    #exprBlock(AstExprBlock(stmts: [0], tail: 5)),
+    #exprName(s(8)),
+    #exprInt(s(23)),
+    #exprInt(s(22)),
+    #exprName(s(16)),
+    #exprName(s(17)),
+    #exprInt(s(23)),
+    #exprInt(s(22)),
+    #exprInt(s(23)),
+    #exprBlock(AstExprBlock(stmts: [1], tail: 14)),
+    #exprName(s(25)),
+    #exprName(s(18)),
+    #exprName(s(21)),
+    #exprCall(AstExprCall(callee: 17, args: [AstCallArg(label: #none, value: 18, span: sp0())])),
+    #exprName(s(21)),
+    #exprLambda(AstExprLambda(params: [prm(21, false, -1)], body: 20)),
+  ];
+  stmts = [
+    #stmtBind(AstStmtBind(local_kw: false, targets: [#bindName(s(5))], ty: -1, value: 2)),
+    #stmtDecl(8),
+  ];
+  inline = AstAnnot(name: s(0), has_parens: false, args: [], span: sp0());
+  t_param = AstTypeParamDecl(name: s(11), is_pos: true, span: sp0());
+  key = #idxBound(AstIndexKeyBound(name: s(16), iter: 11, span: sp0()));
+  decls = [
+    fun(false, 1, [prm(2, true, 0), prm(3, false, 0)], 0, 6),
+    #declAnnotated(AstDeclAnnotated(annots: [inline], decl: 0)),
+    #declMethod(
+      AstDeclMethod(
+        local_kw: false,
+        receiver: s(6),
+        name: s(7),
+        params: [prm(8, false, 0)],
+        ret_ty: 0,
+        body: 7,
+        tests: [],
+      ),
+    ),
+    #declStruct(AstDeclStruct(local_kw: false, name: s(6), type_params: [], fields: [fld(5, -1), fld(9, 8)])),
+    #declTypeAlias(AstDeclTypeAlias(local_kw: false, name: s(10), type_params: [t_param], ty: 1)),
+    #declBind(
+      AstDeclBind(
+        local_kw: false,
+        targets: [#bindName(s(12)), #bindWild, #bindName(s(13))],
+        ty: -1,
+        value: 9,
+      ),
+    ),
+    #declSignature(AstDeclSignature(local_kw: false, name: s(14), ty: 0)),
+    #declIndexedDef(AstDeclIndexedDef(local_kw: false, name: s(15), keys: [key], value: 10, boundaries: [])),
+    #declPush(AstDeclPush(target: AstPushTarget(path: [s(15)], port: #none, keys: [12]), value: 13)),
+    fun(false, 24, [], 0, 15),
+    fun(true, 18, [prm(25, false, 0)], 0, 16),
+    fun(false, 19, [prm(21, false, 0)], 0, 19),
+    fun(false, 20, [], -1, 21),
+  ];
+  (arena_from(exprs, [#tyName([s(4)]), #tyName([s(11)])], stmts, decls), [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12])
+}
+
+/// Renders every export summary as `name:kind:hex;`, then `@` and the unit export address.
+///
+/// ## Returns
+/// The rendered summaries and address.
+probe_export() -> Utf8String {
+  fx = export_fixture();
+  it: StringInterner = intern_names(export_names());
+  sums = compute_export_summaries(fx[0], fx[1], it);
+  body = loop i {
+    initial .acc = "";
+    while i < sums.len;
+    e = sums[i] else #outOfBounds -> ExportSummary(name: "", kind: "", digest: digest_zero());
+    acc' = acc ++ e.name ++ ":" ++ e.kind ++ ":" ++ e.digest.to_hex ++ ";";
+  }.acc;
+  body ++ "@" ++ compute_unit_export_address(fx[0], fx[1], it).to_hex
+}
+
+/// Checksum of [probe_export] for the 4-way run.
+main() -> int = text_checksum(probe_export());

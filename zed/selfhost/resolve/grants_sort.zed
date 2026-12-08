@@ -1,0 +1,116 @@
+//! Deterministic sorting and deduplication of `GrantViolation` diagnostics.
+//!
+//! Mirrors the canonical `(span, unit_path, capability)` ordering and `(unit, span, capability)`
+//! deduplication at the end of `crates/zed-resolve/src/grants.rs::check_package_grants` 1-to-1.
+
+import resolve.grants_model.{GrantViolation};
+
+import resolve.manifest_model.{capability_cmp, capability_eq};
+
+import resolve.model.{UnitId};
+
+import span.types.{span_cmp, span_synthetic};
+
+/// Compares two `GrantViolation`s by canonical `(span, unit_path, capability)`.
+///
+/// ## Params
+/// - [a]: Left violation.
+/// - [b]: Right violation.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local cmp_violation(a: GrantViolation, b: GrantViolation) -> int {
+  sc = span_cmp(a.span, b.span);
+  if sc != 0 { sc } else if a.unit_path < b.unit_path { -1 } else if a.unit_path > b.unit_path { 1 } else {
+    capability_cmp(a.capability, b.capability)
+  }
+}
+
+/// Returns a synthetic fallback `GrantViolation` for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Dummy `GrantViolation`.
+local dummy_violation() -> GrantViolation = GrantViolation(
+  unit: UnitId(raw: 0),
+  unit_path: "",
+  capability: #capNamed(""),
+  decl_name: "",
+  call_chain: [],
+  span: span_synthetic(),
+  has_denying_package: false,
+  denying_package: "",
+  suggested_grant_line: "",
+);
+
+/// Stably sorts and deduplicates [violations] by `(unit, span, capability)`.
+///
+/// ## Params
+/// - [violations]: Unsorted grant violations.
+///
+/// ## Returns
+/// Canonically sorted and deduplicated `[GrantViolation]`.
+sort_dedup_violations(violations: [GrantViolation]) -> [GrantViolation] {
+  n = violations.len;
+  sorted = if n <= 1 { violations } else {
+    // Bottom-up merge sort: each pass merges adjacent runs of `width` elements, then doubles `width`.
+    loop {
+      initial .cur = violations;
+      initial width = 1;
+      while width < n;
+      // One pass: walk the array in blocks of `2 * width` and merge each block's two halves.
+      next = loop {
+        initial lo = 0;
+        initial .out: [GrantViolation] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        // Stable two-way merge of `[lo, mid)` and `[mid, hi)`; ties take the left run first.
+        merged = loop {
+          initial i = lo;
+          initial j = mid;
+          initial .run: [GrantViolation] = [];
+          while i < mid || j < hi;
+          if i < mid {
+            va: GrantViolation = cur[i] else #outOfBounds -> dummy_violation();
+            if j >= hi {
+              run' = run.push(va);
+              i' = i + 1;
+            } else {
+              vb: GrantViolation = cur[j] else #outOfBounds -> dummy_violation();
+              if cmp_violation(va, vb) <= 0 {
+                run' = run.push(va);
+                i' = i + 1;
+              } else {
+                run' = run.push(vb);
+                j' = j + 1;
+              };
+            };
+          } else {
+            vb: GrantViolation = cur[j] else #outOfBounds -> dummy_violation();
+            run' = run.push(vb);
+            j' = j + 1;
+          };
+        }.run;
+        out' = out ++ merged;
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  };
+  // Drop consecutive duplicates; the input is sorted, so equal keys are adjacent.
+  loop i {
+    initial .out: [GrantViolation] = [];
+    while i < sorted.len;
+    v: GrantViolation = sorted[i] else #outOfBounds -> dummy_violation();
+    dup = if out.len == 0 { false } else {
+      prev: GrantViolation = out[out.len - 1] else #outOfBounds -> dummy_violation();
+      prev.unit.raw == v.unit.raw
+        && span_cmp(prev.span, v.span) == 0
+        && capability_eq(prev.capability, v.capability)
+    };
+    if !dup {
+      out' = out.push(v);
+    };
+  }.out
+}

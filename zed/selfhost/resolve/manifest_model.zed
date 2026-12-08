@@ -1,0 +1,381 @@
+//! Data model, capability algebra, and error types for `zed.manifest` packages.
+//!
+//! Mirrors `MANIFEST_KEYS`, `CapabilityParseError`, `Capability`, `GrantEntry`, `LibraryEntry`,
+//! `PackageManifest`, and `ManifestError` in `crates/zed-resolve/src/manifest.rs` 1-to-1.
+
+import resolve.deps.text.{
+  is_ascii_alnum,
+  is_ascii_alpha,
+  str_byte,
+  str_join,
+  str_strip_prefix,
+  str_strip_suffix,
+  str_trim,
+};
+
+import span.types.{Span};
+
+/// Returns the allowed manifest binding keys in canonical sorted order.
+///
+/// ## Returns
+/// All 7 canonical `zed.manifest` key names.
+manifest_keys() -> [Utf8String] = [
+  "compiler",
+  "cprefix",
+  "grants",
+  "libraries",
+  "options",
+  "prelude",
+  "version",
+];
+
+/// Returns `true` when [s] is a valid Zed identifier segment (`[a-zA-Z_][a-zA-Z0-9_]*`).
+///
+/// ## Params
+/// - [s]: Candidate identifier string.
+///
+/// ## Returns
+/// `true` iff non-empty and matches ASCII identifier syntax.
+is_valid_zed_name(s: Utf8String) -> bool = if s.byte_len == 0 { false } else {
+  b0 = str_byte(s, 0);
+  if !(is_ascii_alpha(b0) || b0 == 95) { false } else {
+    // Every byte after the first must be ASCII alphanumeric or `_`; stop at the first other byte.
+    loop {
+      initial i = 1;
+      initial .ok = true;
+      while i < s.byte_len && ok;
+      b = str_byte(s, i);
+      if !(is_ascii_alnum(b) || b == 95) {
+        ok' = false;
+      };
+      i' = i + 1;
+    }.ok
+  }
+};
+
+/// Structured error returned when parsing a [Capability] token fails.
+///
+/// ## Variants
+/// - [#capErrEmpty]: Token was empty or whitespace-only.
+/// - [#capErrInvalidArg]: Parameterized capability `(kind, arg)` had invalid argument.
+/// - [#capErrInvalid]: Token did not match a valid Zed identifier or parameterized form.
+type CapabilityParseError = #capErrEmpty
+  | #capErrInvalidArg(Utf8String, Utf8String)
+  | #capErrInvalid(Utf8String);
+
+/// Formats a [CapabilityParseError] matching Rust `Display` output.
+///
+/// ## Params
+/// - [err]: Capability parse error.
+///
+/// ## Returns
+/// Diagnostic error message string.
+capability_parse_error_display(err: CapabilityParseError) -> Utf8String = match err {
+  #capErrEmpty -> "empty capability token",
+  #capErrInvalidArg(kind, arg) -> "invalid `" ++ kind ++ "(...)` argument `" ++ arg ++ "`",
+  #capErrInvalid(raw) -> "invalid capability `"
+    ++ raw
+    ++ "`; expected `stdio`, `fs`, `clock`, or `foreign(lib)` / `store(backend)` / `port(Kind)`",
+};
+
+/// Explicit capability granted to a unit or package in `zed.manifest`.
+///
+/// ## Variants
+/// - [#capNamed]: Named host/runtime capability (`stdio`, `fs`, `clock`, `net`, `env`, `rand`, `proc`).
+/// - [#capForeign]: Foreign library capability (`foreign(c)`, `foreign(sqlite)`).
+/// - [#capStore]: Persistent store backend capability (`store(postgres)`, `store(file)`).
+/// - [#capPort]: Declared port kind capability (`port(Socket)`, `port(Files)`, `port(MainArgs)`).
+type Capability = #capNamed(Utf8String)
+  | #capForeign(Utf8String)
+  | #capStore(Utf8String)
+  | #capPort(Utf8String);
+
+/// Strips `<prefix>(<arg>)` from [text] and trims `<arg>`.
+///
+/// ## Params
+/// - [text]: Trimmed capability token.
+/// - [prefix]: Expected call prefix (`"foreign"`, `"store"`, `"port"`).
+///
+/// ## Returns
+/// Trimmed argument inside parentheses, or `#none`.
+local strip_call_arg(text: Utf8String, prefix: Utf8String) -> Utf8String | #none = match str_strip_prefix(
+  text,
+  prefix,
+) {
+  #none -> #none,
+  rest -> match str_strip_prefix(rest, "(") {
+    #none -> #none,
+    after_open -> match str_strip_suffix(after_open, ")") { #none -> #none, inner -> str_trim(inner) },
+  },
+};
+
+/// Parses a single [Capability] token from a `grants` manifest entry.
+///
+/// ## Params
+/// - [raw]: Raw capability token text.
+///
+/// ## Returns
+/// `#capOk(Capability)` or `#capErr(CapabilityParseError)`.
+capability_parse(raw: Utf8String) -> #capOk(Capability) | #capErr(CapabilityParseError) {
+  trimmed = str_trim(raw);
+  if trimmed.byte_len == 0 { #capErr(#capErrEmpty) } else {
+    match strip_call_arg(trimmed, "foreign") {
+      #none -> match strip_call_arg(trimmed, "store") {
+        #none -> match strip_call_arg(trimmed, "port") {
+          #none -> if is_valid_zed_name(trimmed) { #capOk(#capNamed(trimmed)) } else {
+            #capErr(#capErrInvalid(trimmed))
+          },
+          arg -> if is_valid_zed_name(arg) { #capOk(#capPort(arg)) } else {
+            #capErr(#capErrInvalidArg("port", arg))
+          },
+        },
+        arg -> if is_valid_zed_name(arg) { #capOk(#capStore(arg)) } else {
+          #capErr(#capErrInvalidArg("store", arg))
+        },
+      },
+      arg -> if is_valid_zed_name(arg) { #capOk(#capForeign(arg)) } else {
+        #capErr(#capErrInvalidArg("foreign", arg))
+      },
+    }
+  }
+}
+
+/// Maps legacy short capability aliases (`clock`, `rand`, `proc`, `net`, `fs`) to canonical `#capPort`.
+///
+/// ## Params
+/// - [cap]: Input capability.
+///
+/// ## Returns
+/// Canonical [Capability] for grant matching.
+capability_canonical(cap: Capability) -> Capability = match cap {
+  #capNamed(name) -> if name == "clock" { #capPort("Clock") } else if name == "rand" {
+    #capPort("Random")
+  } else if name == "proc" { #capPort("Process") } else if name == "net" { #capPort("Socket") } else if name
+    == "fs" { #capPort("Files") } else { cap },
+  _ -> cap,
+};
+
+/// Formats [cap] in canonical manifest syntax (`stdio`, `foreign(c)`, `store(file)`, `port(Files)`).
+///
+/// ## Params
+/// - [cap]: Capability value.
+///
+/// ## Returns
+/// Formatted capability string.
+capability_display(cap: Capability) -> Utf8String = match cap {
+  #capNamed(name) -> name,
+  #capForeign(lib) -> "foreign(" ++ lib ++ ")",
+  #capStore(backend) -> "store(" ++ backend ++ ")",
+  #capPort(kind) -> "port(" ++ kind ++ ")",
+};
+
+/// Returns `(variant_rank, inner_text)` for exact Rust `Ord for Capability` ordering.
+///
+/// ## Params
+/// - [cap]: Capability value.
+///
+/// ## Returns
+/// Pair `(rank, payload)` where `Named=0 < Foreign=1 < Store=2 < Port=3`.
+local capability_key(cap: Capability) -> (int, Utf8String) = match cap {
+  #capNamed(s) -> (0, s),
+  #capForeign(s) -> (1, s),
+  #capStore(s) -> (2, s),
+  #capPort(s) -> (3, s),
+};
+
+/// Compares two [Capability] values matching Rust `Ord for Capability`.
+///
+/// ## Params
+/// - [a]: Left capability.
+/// - [b]: Right capability.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+capability_cmp(a: Capability, b: Capability) -> int {
+  ka = capability_key(a);
+  kb = capability_key(b);
+  if ka[0] != kb[0] { if ka[0] < kb[0] then -1 else 1 } else if ka[1] < kb[1] { -1 } else if ka[1] > kb[1] {
+    1
+  } else { 0 }
+}
+
+/// Returns `true` when [a] and [b] are structurally identical [Capability] values.
+///
+/// ## Params
+/// - [a]: Left capability.
+/// - [b]: Right capability.
+///
+/// ## Returns
+/// `true` iff `capability_cmp(a, b) == 0`.
+capability_eq(a: Capability, b: Capability) -> bool = capability_cmp(a, b) == 0;
+
+/// Inserts [cap] into a canonically sorted unique `[Capability]` array (`O(n)`).
+///
+/// ## Params
+/// - [caps]: Sorted unique capability array.
+/// - [cap]: Capability to insert.
+///
+/// ## Returns
+/// Sorted unique `[Capability]` array containing [cap].
+cap_set_insert(caps: [Capability], cap: Capability) -> [Capability] {
+  // Find whether the capability is already present before appending it.
+  pos = loop {
+    initial .idx = 0;
+    initial .dup = false;
+    while idx < caps.len && !dup;
+    c = caps[idx] else #outOfBounds -> #capNamed("");
+    ord = capability_cmp(c, cap);
+    if ord == 0 {
+      dup' = true;
+    } else if ord < 0 {
+      idx' = idx + 1;
+    } else {
+      break;
+    };
+  };
+  if pos.dup { caps } else {
+    head: [Capability] = caps.slice(0, pos.idx);
+    tail: [Capability] = caps.slice(pos.idx, caps.len);
+    head.push(cap) ++ tail
+  }
+}
+
+/// Single capability grant rule (`target.path: cap1, cap2;`).
+///
+/// ## Fields
+/// - [target]: Dotted unit or package target path (`["vendor", "geo"]`).
+/// - [capabilities]: Sorted unique granted capabilities (`BTreeSet<Capability>` order).
+/// - [span]: Span of the `grants` binding in `zed.manifest`.
+struct GrantEntry { target: [Utf8String], capabilities: [Capability], span: Span }
+
+/// Formats [entry]'s target path with `.` separators.
+///
+/// ## Params
+/// - [entry]: Grant entry.
+///
+/// ## Returns
+/// Dotted target path string.
+grant_entry_target_dotted(entry: GrantEntry) -> Utf8String = str_join(entry.target, ".");
+
+/// Returns `true` when [entry] applies to [unit_path] (exact match or package prefix).
+///
+/// ## Params
+/// - [entry]: Grant entry.
+/// - [unit_path]: Target unit path segments.
+///
+/// ## Returns
+/// `true` iff `entry.target` is a prefix of [unit_path].
+grant_entry_matches_unit(entry: GrantEntry, unit_path: [Utf8String]) -> bool = if entry.target.len
+  > unit_path.len { false } else {
+  // The entry's target must be a prefix of the unit path, segment by segment.
+  loop i {
+    initial .ok = true;
+    while i < entry.target.len && ok;
+    a = entry.target[i] else #outOfBounds -> "";
+    b = unit_path[i] else #outOfBounds -> "";
+    if a != b {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Foreign library target mapping (`lib: x86_64-linux = libc.so.6;`).
+///
+/// ## Fields
+/// - [name]: Logical library name used in `@foreign("lib", ...)`.
+/// - [targets]: Per-target library filenames (`<arch>-<os>` -> soname or path).
+/// - [span]: Span of the `libraries` binding in `zed.manifest`.
+struct LibraryEntry { name: Utf8String, targets: Map(Utf8String, Utf8String), span: Span }
+
+/// Parsed, validated contents of a `zed.manifest` file.
+///
+/// ## Fields
+/// - [has_prelude]: Whether `prelude` was bound.
+/// - [prelude]: Optional prelude unit path segments (`["std", "prelude"]`).
+/// - [grants]: Explicit capability grant rules.
+/// - [has_compiler]: Whether `compiler` was bound.
+/// - [compiler]: Compiler version requirement string.
+/// - [options]: Declared build option names in source order.
+/// - [has_cprefix]: Whether `cprefix` was bound.
+/// - [cprefix]: C library symbol prefix.
+/// - [has_version]: Whether `version` was bound.
+/// - [version]: Package release version string.
+/// - [libraries]: Foreign library target table.
+/// - [key_spans]: Source span of each bound manifest key.
+struct PackageManifest {
+  has_prelude: bool,
+  prelude: [Utf8String],
+  grants: [GrantEntry],
+  has_compiler: bool,
+  compiler: Utf8String,
+  options: [Utf8String],
+  has_cprefix: bool,
+  cprefix: Utf8String,
+  has_version: bool,
+  version: Utf8String,
+  libraries: [LibraryEntry],
+  key_spans: Map(Utf8String, Span),
+}
+
+/// Constructs an empty default [PackageManifest].
+///
+/// ## Returns
+/// Default empty manifest.
+manifest_default() -> PackageManifest = PackageManifest(
+  has_prelude: false,
+  prelude: [],
+  grants: [],
+  has_compiler: false,
+  compiler: "",
+  options: [],
+  has_cprefix: false,
+  cprefix: "",
+  has_version: false,
+  version: "",
+  libraries: [],
+  key_spans: Map(),
+);
+
+/// Structured validation error emitted while parsing `zed.manifest`.
+///
+/// ## Variants
+/// - [#mErrSyntax]: Underlying syntax error `(message, span)`.
+/// - [#mErrNonBindDecl]: Non-binding declaration appeared `(span)`.
+/// - [#mErrUnknownKey]: Unknown key `(key, span, has_suggestion, suggestion)`.
+/// - [#mErrDuplicateKey]: Duplicate key `(key, first, second)`.
+/// - [#mErrNonStringLiteral]: Key bound to non-string `(key, span)`.
+/// - [#mErrInvalidGrant]: Malformed `grants` `(detail, span)`.
+/// - [#mErrInvalidPrelude]: Malformed `prelude` path `(value, span)`.
+/// - [#mErrInvalidOption]: Malformed/duplicate `options` `(detail, span)`.
+/// - [#mErrInvalidCprefix]: Invalid `cprefix` `(value, span)`.
+/// - [#mErrInvalidLibrary]: Malformed `libraries` `(detail, span)`.
+type ManifestError = #mErrSyntax(Utf8String, Span)
+  | #mErrNonBindDecl(Span)
+  | #mErrUnknownKey(Utf8String, Span, bool, Utf8String)
+  | #mErrDuplicateKey(Utf8String, Span, Span)
+  | #mErrNonStringLiteral(Utf8String, Span)
+  | #mErrInvalidGrant(Utf8String, Span)
+  | #mErrInvalidPrelude(Utf8String, Span)
+  | #mErrInvalidOption(Utf8String, Span)
+  | #mErrInvalidCprefix(Utf8String, Span)
+  | #mErrInvalidLibrary(Utf8String, Span);
+
+/// Returns the primary source `Span` of [err].
+///
+/// ## Params
+/// - [err]: Manifest error.
+///
+/// ## Returns
+/// Primary `Span` (`second` for duplicate keys).
+manifest_error_span(err: ManifestError) -> Span = match err {
+  #mErrSyntax(_, sp) -> sp,
+  #mErrNonBindDecl(sp) -> sp,
+  #mErrUnknownKey(_, sp, _, _) -> sp,
+  #mErrDuplicateKey(_, _, second) -> second,
+  #mErrNonStringLiteral(_, sp) -> sp,
+  #mErrInvalidGrant(_, sp) -> sp,
+  #mErrInvalidPrelude(_, sp) -> sp,
+  #mErrInvalidOption(_, sp) -> sp,
+  #mErrInvalidCprefix(_, sp) -> sp,
+  #mErrInvalidLibrary(_, sp) -> sp,
+};

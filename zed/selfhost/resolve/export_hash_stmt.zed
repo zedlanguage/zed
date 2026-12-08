@@ -1,0 +1,161 @@
+//! Statement hashing for the alpha-normalized export content hash (`zed/selfhost/resolve/`).
+//!
+//! Mirrors the statement arms of `crates/zed-resolve/src/export_hash.rs` 1-to-1: `Stmt::Bind`, `initial`,
+//! indexed definitions, `push`, `emit`, and the simple statement forms, each prefixed by its `DotBindMeta`
+//! under `DotAssign` mode. Split from `export_hash_expr.zed` to keep both files under the 500-line limit.
+
+import hash.hasher.{FramedHasher};
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_stmt};
+
+import resolve.deps.ast_ops.{BindTarget};
+
+import resolve.deps.ast_stmt.{AstStmt};
+
+import resolve.deps.intern.{StringInterner};
+
+import resolve.export_hash_core.{AlphaScope, HashWork, LocalHashEnv, push_hw};
+
+import resolve.export_hash_expr_data.{hash_dot_bind_meta};
+
+import resolve.export_hash_gen.{hash_emit_stmt, hash_indexed_def, hash_push, hash_stmt_initial};
+
+/// Hashes a `Stmt::Bind` (`0x30`, optional `0x37` local flag) statement.
+///
+/// ## Params
+/// - [is_local]: `true` when written with explicit `local`.
+/// - [targets]: Binding targets.
+/// - [ty]: Optional type annotation ID (`-1` when absent).
+/// - [value]: Initializer expression ID.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+local hash_stmt_bind(
+  is_local: bool,
+  targets: [BindTarget],
+  ty: int,
+  value: int,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (FramedHasher, [HashWork]) {
+  h0 = h.write_tag(0x30);
+  h1 = if is_local then h0.write_tag(0x37) else h0;
+  h2 = h1.write_u64(targets.len).write_bool(ty >= 0);
+  // Match Rust reverse target loop writing `0x35`/`0x36` and pushing `BindLocal`.
+  st = loop i {
+    initial .ch = h2;
+    initial .cw = work;
+    while i < targets.len;
+    t: BindTarget = targets[targets.len - 1 - i] else #outOfBounds -> #bindWild;
+    match t {
+      #bindName(sym) -> {
+        ch' = ch.write_tag(0x35);
+        cw' = push_hw(cw, #hwBindLocal(sym));
+      },
+      #bindWild -> {
+        ch' = ch.write_tag(0x36);
+      },
+    };
+  };
+  w1 = push_hw(st.cw, #hwExpr(value));
+  w2: [HashWork] = if ty >= 0 then push_hw(w1, #hwType(ty)) else w1;
+  (st.ch, w2)
+}
+
+/// Hashes simple statement variants (`While`, `Until`, `Break`, `Return`, `Expr`, `Decl`, `Error`).
+///
+/// ## Params
+/// - [stmt]: Statement AST node.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+local hash_step_stmt_simple(stmt: AstStmt, h: FramedHasher, work: [HashWork]) -> (
+  FramedHasher,
+  [HashWork],
+) = match stmt {
+  #stmtWhile(e) -> (h.write_tag(0x39), push_hw(work, #hwExpr(e))),
+  #stmtUntil(e) -> (h.write_tag(0x3A), push_hw(work, #hwExpr(e))),
+  #stmtBreak -> (h.write_tag(0x3B), work),
+  #stmtReturn(exprs) -> {
+    h1 = h.write_tag(0x31).write_u64(exprs.len);
+    w1 = loop i {
+      initial .cw = work;
+      while i < exprs.len;
+      cw' = push_hw(cw, #hwExpr(get_int(exprs, exprs.len - 1 - i, -1)));
+    }.cw;
+    (h1, w1)
+  },
+  #stmtExpr(e) -> (h.write_tag(0x33), push_hw(work, #hwExpr(e))),
+  #stmtDecl(d) -> (h.write_tag(0x34), push_hw(work, #hwDecl(d))),
+  _ -> (h.write_tag(0x3F), work),
+};
+
+/// Hashes one `AstStmt` node [id], including `DotBindMeta` when in `#dotAssign` mode.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Statement ID.
+/// - [interner]: String interner.
+/// - [local_env]: Active `LocalHashEnv`.
+/// - [h]: Active `FramedHasher`.
+/// - [alpha]: Active value `AlphaScope`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+hash_step_stmt(
+  arena: AstArena,
+  id: int,
+  interner: StringInterner,
+  local_env: LocalHashEnv,
+  h: FramedHasher,
+  alpha: AlphaScope,
+  work: [HashWork],
+) -> (FramedHasher, [HashWork]) = match ast_stmt(arena, id) {
+  #none -> (h, work),
+  stmt -> {
+    // Prefix with `DotBindMeta` (`0x7A`) whenever parsed under `DotAssign` mode.
+    h0 = match arena.syntax_mode {
+      #dotAssign -> match arena.stmt_dot_metas.get(id) {
+        #notFound -> h,
+        meta -> hash_dot_bind_meta(meta, stmt, interner, h),
+      },
+      #legacy -> h,
+    };
+    match stmt {
+      #stmtBind(sb) -> hash_stmt_bind(sb.local_kw, sb.targets, sb.ty, sb.value, h0, work),
+      #stmtInitial(si) -> hash_stmt_initial(
+        si.target,
+        si.value,
+        si.carry_forward,
+        interner,
+        local_env,
+        alpha,
+        h0,
+        work,
+      ),
+      #stmtIndexedDef(sd) -> hash_indexed_def(
+        0x3C,
+        false,
+        sd.name,
+        sd.keys,
+        sd.value,
+        sd.boundaries,
+        false,
+        true,
+        interner,
+        h0,
+        work,
+      ),
+      #stmtPush(sp) -> hash_push(0x32, sp.target, sp.value, interner, local_env, alpha, h0, work),
+      #stmtEmit(se) -> hash_emit_stmt(se.target, se.value, interner, local_env, alpha, h0, work),
+      other -> hash_step_stmt_simple(other, h0, work),
+    }
+  },
+};

@@ -1,0 +1,240 @@
+//! Iterative type-node and pattern-node resolution steps for `WalkCtx`.
+//!
+//! Mirrors `WalkCtx::step_type` and `WalkCtx::step_pat` in `crates/zed-resolve/src/walk_aux.rs` 1-to-1,
+//! handling all 21 `AstType` variants and all 16 `AstPat` variants including refinements, arrow domain upper
+//! bounds, constructor paths, list-rest spans, and `Or` pattern rebinding.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{ast_pat, ast_pat_span, ast_ty, ast_type_span};
+
+import resolve.deps.ast_ops.{AstTypeArg};
+
+import resolve.deps.ast_ty.{AstArrowParam, AstRecordTypeField};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.walk_ctx.{WalkCtx, Work, arena_arrow_domain_upper};
+
+import resolve.walk_dot.{ctx_push_arrow_param_type, ctx_push_type_refine_work};
+
+import resolve.walk_push.{push_pat_fields, push_pat_slice, push_pat_var, wpush};
+
+import resolve.walk_ref.{ctx_bind_pat_var, ctx_resolve_type_path};
+
+import span.types.{span_new};
+
+/// Returns a synthetic `AstTypeArg` fallback for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `AstTypeArg`.
+local dummy_type_arg() -> AstTypeArg = AstTypeArg(name: #none, ty: 0);
+
+/// Returns a synthetic `AstRecordTypeField` fallback for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `AstRecordTypeField`.
+local dummy_rec_ty_field() -> AstRecordTypeField = AstRecordTypeField(name: SymId(raw: 0), ty: 0);
+
+/// Returns a synthetic `AstArrowParam` fallback for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `AstArrowParam`.
+local dummy_arrow_param() -> AstArrowParam = AstArrowParam(name: #none, is_pos: false, ty: 0);
+
+/// Schedules every type argument's `ty` ID in [args] onto [work] in source order.
+///
+/// ## Params
+/// - [args]: Type argument list.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated `[Work]` stack.
+local push_type_args(args: [AstTypeArg], work: [Work]) -> [Work] = loop {
+  initial idx = args.len;
+  initial .w: [Work] = work;
+  while idx > 0;
+  ni = idx - 1;
+  a: AstTypeArg = args[ni] else #outOfBounds -> dummy_type_arg();
+  w' = wpush(w, #workType(a.ty));
+  idx' = ni;
+}.w;
+
+/// Schedules every raw `TypeId` in [items] onto [work] in source order.
+///
+/// ## Params
+/// - [items]: Raw `TypeId` array.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated `[Work]` stack.
+local push_types_rev(items: [int], work: [Work]) -> [Work] = loop {
+  initial idx = items.len;
+  initial .w: [Work] = work;
+  while idx > 0;
+  ni = idx - 1;
+  w' = wpush(w, #workType(get_int(items, ni, 0)));
+  idx' = ni;
+}.w;
+
+/// Resolves one `AstType` node [type_id] and schedules its child types and refinements.
+///
+/// Covers all 21 `AstType` variants plus bracket/where refinements and arrow upper bounds.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [type_id]: Raw `TypeId` index.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_step_type(ctx: WalkCtx, type_id: int, work: [Work]) -> (WalkCtx, [Work]) = match ast_ty(
+  ctx.arena,
+  type_id,
+) {
+  #none -> (ctx, work),
+  ty -> {
+    span = ast_type_span(ctx.arena, type_id);
+    ref_step = ctx_push_type_refine_work(ctx, type_id, work);
+    c0 = ref_step[0];
+    w0 = ref_step[1];
+    match ty {
+      #tyName(path) -> {
+        r = ctx_resolve_type_path(c0, path, span);
+        (r[0] with { type_res = r[0].type_res.set(type_id, r[1]) }, w0)
+      },
+      #tyApply(ap) -> {
+        r = ctx_resolve_type_path(c0, ap.path, span);
+        c1 = r[0] with { type_res = r[0].type_res.set(type_id, r[1]) };
+        (c1, push_type_args(ap.args, w0))
+      },
+      #tyAtomApply(aa) -> (c0, push_type_args(aa.args, w0)),
+      #tyRange(rg) -> {
+        w1: [Work] = if rg.high >= 0 then wpush(w0, #workExpr(rg.high)) else w0;
+        w2: [Work] = if rg.low >= 0 then wpush(w1, #workExpr(rg.low)) else w1;
+        (c0, wpush(w2, #workType(rg.base)))
+      },
+      #tyArray(inner) -> (c0, wpush(w0, #workType(inner))),
+      #tyNot(inner) -> (c0, wpush(w0, #workType(inner))),
+      #tyTuple(items) -> (c0, push_types_rev(items, w0)),
+      #tyAnd(items) -> (c0, push_types_rev(items, w0)),
+      #tyOr(items) -> (c0, push_types_rev(items, w0)),
+      #tyRecord(fields) -> {
+        wf = loop {
+          initial idx = fields.len;
+          initial .w: [Work] = w0;
+          while idx > 0;
+          ni = idx - 1;
+          f: AstRecordTypeField = fields[ni] else #outOfBounds -> dummy_rec_ty_field();
+          w' = wpush(w, #workType(f.ty));
+          idx' = ni;
+        }.w;
+        (c0, wf)
+      },
+      #tyDiff(df) -> (c0, wpush(wpush(w0, #workType(df.excluded)), #workType(df.base))),
+      #tyArrow(ar) -> {
+        w1 = wpush(w0, #workType(ar.ret));
+        upper = arena_arrow_domain_upper(c0.arena, type_id);
+        w2: [Work] = if upper >= 0 then wpush(w1, #workType(upper)) else w1;
+        params: [AstArrowParam] = ar.params;
+        w3 = loop {
+          initial idx = params.len;
+          initial .w: [Work] = w2;
+          while idx > 0;
+          ni = idx - 1;
+          p: AstArrowParam = params[ni] else #outOfBounds -> dummy_arrow_param();
+          w' = ctx_push_arrow_param_type(c0, p.name, p.ty, span, w);
+          idx' = ni;
+        }.w;
+        (c0, w3)
+      },
+      #tyAtom(_) -> (c0, w0),
+      #tyAnyAtom -> (c0, w0),
+      #tyInfer -> (c0, w0),
+      #tyLitInt(_) -> (c0, w0),
+      #tyLitRat(_) -> (c0, w0),
+      #tyLitFloat(_) -> (c0, w0),
+      #tyLitBool(_) -> (c0, w0),
+      #tyLitString(_) -> (c0, w0),
+      #tyError -> (c0, w0),
+    }
+  },
+};
+
+/// Resolves one `AstPat` node [pat_id] and schedules its sub-patterns and binders.
+///
+/// Covers all 16 `AstPat` variants including constructor paths, list-rest spans, `is` type-test patterns, and
+/// `Or` pattern alternative rebinding.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [pat_id]: Raw `PatId` index.
+/// - [allow_or_rebind]: `true` for non-first alternatives inside an `Or` pattern.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_step_pat(ctx: WalkCtx, pat_id: int, allow_or_rebind: bool, work: [Work]) -> (
+  WalkCtx,
+  [Work],
+) = match ast_pat(ctx.arena, pat_id) {
+  #none -> (ctx, work),
+  pat -> {
+    span = ast_pat_span(ctx.arena, pat_id);
+    match pat {
+      #patName(sym) -> (ctx_bind_pat_var(ctx, pat_id, sym, span, allow_or_rebind), work),
+      #patCtor(ct) -> {
+        r = ctx_resolve_type_path(ctx, ct.path, span);
+        c1 = r[0] with { pat_res = r[0].pat_res.set(pat_id, r[1]) };
+        (c1, push_pat_fields(ct.fields, allow_or_rebind, work))
+      },
+      #patAtom(at) -> {
+        w1 = push_pat_fields(at.fields, allow_or_rebind, work);
+        (ctx, push_pat_slice(at.pos_pats, allow_or_rebind, w1))
+      },
+      #patRecord(fields) -> (ctx, push_pat_fields(fields, allow_or_rebind, work)),
+      #patTuple(items) -> (ctx, push_pat_slice(items, allow_or_rebind, work)),
+      #patList(ls) -> {
+        w1: [Work] = match ls.rest {
+          #none -> work,
+          sym -> {
+            // Empty list rest uses whole pattern span; non-empty uses closing point.
+            rest_span = if ls.items.len == 0 { span } else { span_new(span.file, span.end, span.end) };
+            push_pat_var(-1, sym, rest_span, allow_or_rebind, work)
+          },
+        };
+        (ctx, push_pat_slice(ls.items, allow_or_rebind, w1))
+      },
+      #patOr(alts) -> {
+        w1 = loop {
+          initial idx = alts.len;
+          initial .w: [Work] = work;
+          while idx > 0;
+          ni = idx - 1;
+          alt_id = get_int(alts, ni, 0);
+          w' = wpush(w, #workPat(alt_id, allow_or_rebind || ni > 0));
+          idx' = ni;
+        }.w;
+        (ctx, w1)
+      },
+      #patIs(pi) -> {
+        w1: [Work] = match pi.binder {
+          #none -> work,
+          sym -> push_pat_var(pat_id, sym, span, allow_or_rebind, work),
+        };
+        (ctx, wpush(w1, #workType(pi.ty)))
+      },
+      #patRange(rg) -> {
+        w1: [Work] = if rg.high >= 0 { wpush(work, #workPat(rg.high, allow_or_rebind)) } else { work };
+        (ctx, wpush(w1, #workPat(rg.low, allow_or_rebind)))
+      },
+      #patWild -> (ctx, work),
+      #patBool(_) -> (ctx, work),
+      #patInt(_) -> (ctx, work),
+      #patRat(_) -> (ctx, work),
+      #patFloat(_) -> (ctx, work),
+      #patString(_) -> (ctx, work),
+      #patError -> (ctx, work),
+    }
+  },
+};

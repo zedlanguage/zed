@@ -1,0 +1,453 @@
+//! Deletion-neighborhood and case/underscore-folded spelling suggestion index.
+//!
+//! Mirrors `crates/zed-intern/src/spelling/` with exact deterministic `(distance, text, sym)` ranking across
+//! exact matches, single-slip OSA edits (insert, delete, substitute, adjacent swap), and
+//! case/underscore-folded matches.
+//!
+//! Temporary Wave-1 model of `crates/zed-intern`: the coordinator approved it as a declared temporary module
+//! until the pure-Zed `zed-intern` port lands on `main`. Wave-2 deletes this file and imports the real port
+//! instead.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.intern.{StringInterner, SymId, SymSet, interner_resolve_or_empty, sym_set_contains};
+
+import resolve.deps.sort.{sorted_insert_unique_int};
+
+import resolve.deps.text.{is_ascii_upper, str_byte, str_slice_bytes};
+
+/// Classification of how a dictionary symbol matched a spelling query.
+///
+/// ## Variants
+/// - [#exact]: Identical spelling (`distance == 0`).
+/// - [#oneEdit]: Optimal string alignment distance 1 (insert, delete, substitute, swap).
+/// - [#caseFolded]: Equal after dropping `'_'` and ASCII lowercasing.
+type MatchKind = #exact | #oneEdit | #caseFolded;
+
+/// Single deterministic suggestion emitted by [SpellingIndex].
+///
+/// ## Fields
+/// - [sym]: Interned symbol handle.
+/// - [distance]: Edit distance (`0` exact, `1` one-edit or case-folded).
+/// - [kind]: Match classification.
+struct SpellingSuggestion { sym: SymId, distance: int, kind: MatchKind }
+
+/// Prefix-keyed deletion and case-fold spelling index (`SpellingIndex`).
+///
+/// ## Fields
+/// - [exact_buckets]: Exact word text to sorted matching raw symbol IDs.
+/// - [del_buckets]: Single-character deletion string to sorted matching raw symbol IDs.
+/// - [fold_buckets]: Underscore-stripped lowercase key to sorted matching raw symbol IDs.
+/// - [indexed]: Set of all symbol IDs inserted so far.
+struct SpellingIndex {
+  exact_buckets: Map(Utf8String, [int]),
+  del_buckets: Map(Utf8String, [int]),
+  fold_buckets: Map(Utf8String, [int]),
+  indexed: Set(int),
+}
+
+/// Computes the ASCII case-and-underscore folded key for [text] in `O(n)`.
+///
+/// ## Params
+/// - [text]: Input identifier string.
+///
+/// ## Returns
+/// Folded key string.
+local fold_ident_key(text: Utf8String) -> Utf8String {
+  n = text.byte_len;
+  loop i {
+    initial .out = "";
+    while i < n;
+    b = str_byte(text, i);
+    if b != 95 {
+      cp = if is_ascii_upper(b) then b + 32 else b;
+      ch = if cp >= 0 && cp <= 127 then from_codepoint(cp) else str_slice_bytes(text, i, i + 1);
+      out' = out ++ ch;
+    };
+  }.out
+}
+
+/// Returns `true` iff [a] and [b] are identical after case-and-underscore folding.
+///
+/// ## Params
+/// - [a]: First string.
+/// - [b]: Second string.
+///
+/// ## Returns
+/// `true` when folded keys match and are non-empty.
+matches_folded(a: Utf8String, b: Utf8String) -> bool {
+  fa = fold_ident_key(a);
+  fa.byte_len > 0 && fa == fold_ident_key(b)
+}
+
+/// Checks whether OSA (Damerau-Levenshtein) distance between [a] and [b] is `<= 1`.
+///
+/// ## Params
+/// - [a]: Query string.
+/// - [b]: Candidate string.
+///
+/// ## Returns
+/// `0` if equal, `1` if one edit apart, or `-1` if distance exceeds 1.
+osa_distance_le_one(a: Utf8String, b: Utf8String) -> int {
+  la = a.len;
+  lb = b.len;
+  if a == b { 0 } else if la - lb > 1 || lb - la > 1 { -1 } else if la == lb {
+    // Equal length: either 1 substitution or 1 adjacent transposition.
+    scan = loop i {
+      initial .diffs: [int] = [];
+      while i < la && diffs.len <= 2;
+      ca = a.char_at(i) else #outOfBounds -> "";
+      cb = b.char_at(i) else #outOfBounds -> "";
+      if ca != cb {
+        diffs' = diffs.push(i);
+      };
+    }.diffs;
+    if scan.len == 1 { 1 } else if scan.len == 2 {
+      p0 = get_int(scan, 0, 0);
+      p1 = get_int(scan, 1, 0);
+      a0 = a.char_at(p0) else #outOfBounds -> "";
+      a1 = a.char_at(p1) else #outOfBounds -> "";
+      b0 = b.char_at(p0) else #outOfBounds -> "";
+      b1 = b.char_at(p1) else #outOfBounds -> "";
+      if p1 == p0 + 1 && a0 == b1 && a1 == b0 then 1 else -1
+    } else { -1 }
+  } else {
+    // Length differs by 1: check whether shorter is a 1-deletion subsequence of longer.
+    short = if la < lb then a else b;
+    long = if la < lb then b else a;
+    ls = short.len;
+    ll = long.len;
+    st = loop {
+      initial i = 0;
+      initial j = 0;
+      initial .skipped = 0;
+      while i < ls && j < ll && skipped <= 1;
+      cs = short.char_at(i) else #outOfBounds -> "";
+      cl = long.char_at(j) else #outOfBounds -> "";
+      if cs == cl {
+        i' = i + 1;
+        j' = j + 1;
+      } else {
+        skipped' = skipped + 1;
+        j' = j + 1;
+      };
+    };
+    if st.skipped <= 1 then 1 else -1
+  }
+}
+
+/// Creates an empty [SpellingIndex].
+///
+/// ## Returns
+/// Empty spelling index.
+spelling_index_new() -> SpellingIndex = SpellingIndex(
+  exact_buckets: Map(),
+  del_buckets: Map(),
+  fold_buckets: Map(),
+  indexed: Set(),
+);
+
+/// Inserts [raw] into bucket map [m] under key [key].
+///
+/// ## Params
+/// - [m]: Bucket map from string key to raw symbol IDs.
+/// - [key]: Bucket key string.
+/// - [raw]: Raw symbol ID to append.
+///
+/// ## Returns
+/// Updated bucket map.
+local bucket_push(m: Map(Utf8String, [int]), key: Utf8String, raw: int) -> Map(Utf8String, [int]) {
+  cur = m.get(key) else #notFound -> [];
+  m.set(key, sorted_insert_unique_int(cur, raw))
+}
+
+/// Indexes [sym] (resolved through [it]) into [idx] in `O(L)` time.
+///
+/// ## Params
+/// - [idx]: Active spelling index.
+/// - [it]: Interner resolving [sym].
+/// - [sym]: Symbol to index.
+///
+/// ## Returns
+/// Updated [SpellingIndex].
+spelling_index_insert(
+  idx: SpellingIndex,
+  it: StringInterner,
+  sym: SymId,
+) -> SpellingIndex = if idx.indexed.contains(sym.raw) { idx } else {
+  text = interner_resolve_or_empty(it, sym);
+  n = text.len;
+  ex1 = bucket_push(idx.exact_buckets, text, sym.raw);
+  del1 = loop i {
+    initial .dm = idx.del_buckets;
+    while i < n;
+    deleted = text.slice(0, i) ++ text.slice(i + 1, n);
+    dm' = bucket_push(dm, deleted, sym.raw);
+  }.dm;
+  folded = fold_ident_key(text);
+  fold1 = if folded.byte_len > 0 { bucket_push(idx.fold_buckets, folded, sym.raw) } else { idx.fold_buckets };
+  SpellingIndex(
+    exact_buckets: ex1,
+    del_buckets: del1,
+    fold_buckets: fold1,
+    indexed: idx.indexed.insert(sym.raw),
+  )
+};
+
+/// Compares two [SpellingSuggestion] items by canonical `(distance, text, sym.raw)` order.
+///
+/// ## Params
+/// - [it]: Interner for lexicographic text comparison.
+/// - [a]: Left suggestion.
+/// - [b]: Right suggestion.
+///
+/// ## Returns
+/// `true` iff [a] strictly precedes [b].
+local suggestion_lt(it: StringInterner, a: SpellingSuggestion, b: SpellingSuggestion) -> bool = if a.distance
+  != b.distance { a.distance < b.distance } else {
+  ta = interner_resolve_or_empty(it, a.sym);
+  tb = interner_resolve_or_empty(it, b.sym);
+  if ta != tb then ta < tb else a.sym.raw < b.sym.raw
+};
+
+/// Inserts [cand] into sorted top-`max_results` suggestion array [top].
+///
+/// ## Params
+/// - [it]: Interner for tie-breaking comparison.
+/// - [top]: Current sorted top suggestions.
+/// - [cand]: Candidate suggestion to consider.
+/// - [max_results]: Maximum retained suggestions.
+///
+/// ## Returns
+/// Updated sorted suggestion list capped at [max_results].
+local insert_top_suggestion(
+  it: StringInterner,
+  top: [SpellingSuggestion],
+  cand: SpellingSuggestion,
+  max_results: int,
+) -> [SpellingSuggestion] {
+  pos = loop i {
+    initial .p = top.len;
+    initial done = false;
+    while i < top.len && !done;
+    cur = top[i] else #outOfBounds -> cand;
+    if suggestion_lt(it, cand, cur) {
+      p' = i;
+      done' = true;
+    };
+  }.p;
+  if pos >= max_results { top } else {
+    ins = top.slice(0, pos).push(cand) ++ top.slice(pos, top.len);
+    if ins.len > max_results then ins.slice(0, max_results) else ins
+  }
+}
+
+/// Evaluates raw candidate symbols [raws] against [query], updating `(seen, top)`.
+///
+/// ## Params
+/// - [it]: String interner.
+/// - [query]: Query text.
+/// - [raws]: Candidate raw symbol IDs.
+/// - [include_exact]: Whether exact distance-0 matches are admitted.
+/// - [has_vis]: Whether [vis] filter is active.
+/// - [vis]: Optional visible symbol set filter.
+/// - [seen]: Already-evaluated raw symbol IDs.
+/// - [top]: Current ranked suggestion list.
+/// - [max_results]: Maximum results retained.
+///
+/// ## Returns
+/// Pair `(updated_seen, updated_top)`.
+local probe_bucket_syms(
+  it: StringInterner,
+  query: Utf8String,
+  raws: [int],
+  include_exact: bool,
+  has_vis: bool,
+  vis: SymSet,
+  seen: Set(int),
+  top: [SpellingSuggestion],
+  max_results: int,
+) -> (Set(int), [SpellingSuggestion]) {
+  st = loop i {
+    initial .s = seen;
+    initial .t = top;
+    while i < raws.len;
+    raw = get_int(raws, i, -1);
+    if raw >= 0 && !s.contains(raw) && (!has_vis || sym_set_contains(vis, SymId(raw:))) {
+      s' = s.insert(raw);
+      cand_txt = interner_resolve_or_empty(it, SymId(raw:));
+      d = osa_distance_le_one(query, cand_txt);
+      if d == 0 && include_exact {
+        t' = insert_top_suggestion(
+          it,
+          t,
+          SpellingSuggestion(sym: SymId(raw:), distance: 0, kind: #exact),
+          max_results,
+        );
+      } else if d == 1 {
+        t' = insert_top_suggestion(
+          it,
+          t,
+          SpellingSuggestion(sym: SymId(raw:), distance: 1, kind: #oneEdit),
+          max_results,
+        );
+      } else if d < 0 && matches_folded(query, cand_txt) {
+        t' = insert_top_suggestion(
+          it,
+          t,
+          SpellingSuggestion(sym: SymId(raw:), distance: 1, kind: #caseFolded),
+          max_results,
+        );
+      };
+    };
+  };
+  (st.s, st.t)
+}
+
+/// Probes deletion and transposition neighborhoods of [query] inside [idx].
+///
+/// ## Params
+/// - [idx]: Populated spelling index.
+/// - [it]: Interner resolving indexed symbols.
+/// - [query]: Misspelled identifier text.
+/// - [include_exact]: Whether distance-0 matches are included.
+/// - [has_vis]: Whether [vis] filter is active.
+/// - [vis]: Visible symbol filter.
+/// - [seen0]: Initial seen raw symbol set.
+/// - [top0]: Initial ranked suggestion list.
+/// - [max_results]: Maximum retained suggestions.
+///
+/// ## Returns
+/// Pair `(seen, top)` after probing deletions and adjacent swaps.
+local probe_edits_and_swaps(
+  idx: SpellingIndex,
+  it: StringInterner,
+  query: Utf8String,
+  include_exact: bool,
+  has_vis: bool,
+  vis: SymSet,
+  seen0: Set(int),
+  top0: [SpellingSuggestion],
+  max_results: int,
+) -> (Set(int), [SpellingSuggestion]) {
+  n = query.len;
+  empty_arr: [int] = [];
+  // Probe every 1-character deletion against both exact (deletions) and del (substitutions).
+  r2 = loop i {
+    initial .seen = seen0;
+    initial .top = top0;
+    while i < n;
+    qdel = query.slice(0, i) ++ query.slice(i + 1, n);
+    p_ex = probe_bucket_syms(
+      it,
+      query,
+      idx.exact_buckets.get(qdel) else #notFound -> empty_arr,
+      include_exact,
+      has_vis,
+      vis,
+      seen,
+      top,
+      max_results,
+    );
+    p_dl = probe_bucket_syms(
+      it,
+      query,
+      idx.del_buckets.get(qdel) else #notFound -> empty_arr,
+      include_exact,
+      has_vis,
+      vis,
+      p_ex[0],
+      p_ex[1],
+      max_results,
+    );
+    seen' = p_dl[0];
+    top' = p_dl[1];
+  };
+  // Probe adjacent character swaps against exact buckets.
+  r3 = loop i {
+    initial .seen = r2.seen;
+    initial .top = r2.top;
+    while i + 1 < n;
+    c0 = query.char_at(i) else #outOfBounds -> "";
+    c1 = query.char_at(i + 1) else #outOfBounds -> "";
+    if c0 != c1 {
+      swapped = query.slice(0, i) ++ c1 ++ c0 ++ query.slice(i + 2, n);
+      p_sw = probe_bucket_syms(
+        it,
+        query,
+        idx.exact_buckets.get(swapped) else #notFound -> empty_arr,
+        include_exact,
+        has_vis,
+        vis,
+        seen,
+        top,
+        max_results,
+      );
+      seen' = p_sw[0];
+      top' = p_sw[1];
+    };
+  };
+  (r3.seen, r3.top)
+}
+
+/// Queries [idx] for up to [max_results] spelling suggestions for [query].
+///
+/// ## Params
+/// - [idx]: Populated spelling index.
+/// - [it]: Interner resolving indexed symbols.
+/// - [query]: Misspelled identifier text.
+/// - [max_results]: Maximum suggestions to return.
+/// - [include_exact]: `true` for `suggest`, `false` for `suggest_typos`.
+/// - [has_vis]: `true` when filtering strictly to [vis].
+/// - [vis]: Visible symbol filter (ignored when [has_vis] is `false`).
+///
+/// ## Returns
+/// Deterministically ranked [SpellingSuggestion] list.
+spelling_query(
+  idx: SpellingIndex,
+  it: StringInterner,
+  query: Utf8String,
+  max_results: int,
+  include_exact: bool,
+  has_vis: bool,
+  vis: SymSet,
+) -> [SpellingSuggestion] = if max_results <= 0 { [] } else {
+  empty_arr: [int] = [];
+  r0 = probe_bucket_syms(
+    it,
+    query,
+    idx.exact_buckets.get(query) else #notFound -> empty_arr,
+    include_exact,
+    has_vis,
+    vis,
+    Set(),
+    [],
+    max_results,
+  );
+  r1 = probe_bucket_syms(
+    it,
+    query,
+    idx.del_buckets.get(query) else #notFound -> empty_arr,
+    include_exact,
+    has_vis,
+    vis,
+    r0[0],
+    r0[1],
+    max_results,
+  );
+  r2 = probe_edits_and_swaps(idx, it, query, include_exact, has_vis, vis, r1[0], r1[1], max_results);
+  folded = fold_ident_key(query);
+  if folded.byte_len > 0 {
+    probe_bucket_syms(
+      it,
+      query,
+      idx.fold_buckets.get(folded) else #notFound -> empty_arr,
+      include_exact,
+      has_vis,
+      vis,
+      r2[0],
+      r2[1],
+      max_results,
+    )[1]
+  } else { r2[1] }
+};

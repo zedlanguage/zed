@@ -1,0 +1,238 @@
+//! Local-helper declaration group hashing, iterated 1-WL color refinement, and uniquely partitioned SCC
+//! finalization backing `export_hash_local`.
+//!
+//! Mirrors `SccHashCtx`, `hash_local_decl_entry`, `hash_local_decl_group`, `refine_scc_colors`, and
+//! `finalize_unique_scc` from `crates/zed-resolve/src/export_hash_local.rs` 1-to-1.
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_decl};
+
+import resolve.deps.intern.{StringInterner, SymId};
+
+import resolve.export_hash_common.{strip_annots};
+
+import resolve.export_hash_core.{LocalHashEnv};
+
+import resolve.export_hash_decl.{hash_decl_alpha};
+
+import resolve.export_hash_local_sort.{DigestIdx, sort_digest_idxs, sort_digests};
+
+/// One `(decl_id, target_idx)` declaration entry bound to a local helper symbol.
+///
+/// ## Fields
+/// - [decl_id]: Raw top-level declaration ID (including any `@annot` wrappers).
+/// - [target_idx]: Target index inside a multi-target `Decl::Bind` (`0` otherwise).
+struct DeclEntry { decl_id: int, target_idx: int }
+
+/// Shared read-only context passed through local-helper SCC canonicalization.
+///
+/// ## Fields
+/// - [local_syms]: Dense local helper symbols indexed by graph node ID `u`.
+/// - [local_decls]: Declaration entries owned by each local helper node `u`.
+/// - [sym_to_idx]: Reverse map from local helper `SymId.raw` to dense node ID.
+/// - [arena]: Source `AstArena`.
+/// - [interner]: String interner.
+/// - [unit_aliases]: Whole-unit import aliases `SymId.raw -> dotted path`.
+/// - [top_non_local]: Set of non-local top-level bound `SymId.raw` identifiers.
+struct SccHashCtx {
+  local_syms: [SymId],
+  local_decls: [[DeclEntry]],
+  sym_to_idx: Map(int, int),
+  arena: AstArena,
+  interner: StringInterner,
+  unit_aliases: Map(int, [SymId]),
+  top_non_local: Set(int),
+}
+
+/// Hashes a single local helper declaration entry, disambiguating multi-target `Decl::Bind` (`0xE5`).
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [decl_id]: Raw declaration ID.
+/// - [target_idx]: Target index inside `Decl::Bind`.
+/// - [interner]: String interner.
+/// - [env]: Active `LocalHashEnv`.
+///
+/// ## Returns
+/// Structural BLAKE3-256 `Digest` for this entry.
+hash_local_decl_entry(
+  arena: AstArena,
+  decl_id: int,
+  target_idx: int,
+  interner: StringInterner,
+  env: LocalHashEnv,
+) -> Digest {
+  base = hash_decl_alpha(arena, decl_id, interner, env, false);
+  inner = strip_annots(arena, decl_id);
+  is_multi_bind = match ast_decl(arena, inner) { #declBind(d) -> d.targets.len > 1, _ -> false };
+  if is_multi_bind {
+    h0 = hasher_new(#ast).write_tag(0xE5);
+    h0.write_digest(base).write_u64(target_idx).finish
+  } else { base }
+}
+
+/// Hashes all local declarations sharing one helper symbol, wrapping overload groups with `0xE2`.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [decls]: Declaration entries for one local symbol.
+/// - [interner]: String interner.
+/// - [env]: Active `LocalHashEnv`.
+///
+/// ## Returns
+/// Canonical `Digest` for the declaration group.
+hash_local_decl_group(
+  arena: AstArena,
+  decls: [DeclEntry],
+  interner: StringInterner,
+  env: LocalHashEnv,
+) -> Digest = if decls.len == 1 {
+  e = decls[0] else #outOfBounds -> DeclEntry(decl_id: -1, target_idx: 0);
+  hash_local_decl_entry(arena, e.decl_id, e.target_idx, interner, env)
+} else {
+  raw_parts = loop i {
+    initial .ps: [Digest] = [];
+    while i < decls.len;
+    e = decls[i] else #outOfBounds -> DeclEntry(decl_id: -1, target_idx: 0);
+    ps' = ps.push(hash_local_decl_entry(arena, e.decl_id, e.target_idx, interner, env));
+  }.ps;
+  parts = sort_digests(raw_parts);
+  h0 = hasher_new(#ast).write_tag(0xE2).write_u64(parts.len);
+  h1 = loop i {
+    initial .ch = h0;
+    while i < parts.len;
+    d: Digest = parts[i] else #outOfBounds -> digest_zero();
+    ch' = ch.write_digest(d);
+  }.ch;
+  h1.finish
+};
+
+/// Runs iterated 1-WL color refinement over [comp] until the partition stabilizes.
+///
+/// ## Params
+/// - [comp]: SCC member node indices.
+/// - [ctx]: Shared [SccHashCtx].
+/// - [resolved]: Previously resolved callee `SymId.raw -> Digest` map.
+///
+/// ## Returns
+/// Pair `(stabilized_slots, num_distinct_color_classes)`.
+refine_scc_colors(comp: [int], ctx: SccHashCtx, resolved: Map(int, Digest)) -> (Map(int, int), int) {
+  // Initialize every SCC member to color class `0`.
+  init_slots = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < comp.len;
+    u = get_int(comp, i, 0);
+    sym = ctx.local_syms[u] else #outOfBounds -> SymId(raw: 0);
+    m' = m.set(sym.raw, 0);
+  }.m;
+  res = loop {
+    initial .slots = init_slots;
+    initial prev_classes = 0;
+    initial .num_classes = 0;
+    initial done = false;
+    while !done;
+    // Re-hash every member under the current color assignment.
+    raw_ranked = loop i {
+      initial .rk: [DigestIdx] = [];
+      while i < comp.len;
+      u = get_int(comp, i, 0);
+      sym = ctx.local_syms[u] else #outOfBounds -> SymId(raw: 0);
+      decls: [DeclEntry] = ctx.local_decls[u] else #outOfBounds -> [];
+      env = LocalHashEnv(
+        resolved:,
+        self_sym: sym.raw,
+        scc_slots: slots,
+        unit_aliases: ctx.unit_aliases,
+        top_non_local: ctx.top_non_local,
+      );
+      d = hash_local_decl_group(ctx.arena, decls, ctx.interner, env);
+      rk' = rk.push(DigestIdx(digest: d, idx: u));
+    }.rk;
+    ranked = sort_digest_idxs(raw_ranked);
+    // Partition sorted digests into equivalence classes, keeping ties at equal rank.
+    dummy_di = DigestIdx(digest: digest_zero(), idx: 0);
+    part = loop pos {
+      initial .ns: Map(int, int) = Map();
+      initial rank_slot = 0;
+      initial .classes = 0;
+      while pos < ranked.len;
+      cur: DigestIdx = ranked[pos] else #outOfBounds -> dummy_di;
+      prev: DigestIdx = ranked[pos - 1] else #outOfBounds -> dummy_di;
+      next_rank = if pos == 0 || !digest_eq(prev.digest, cur.digest) {
+        classes' = classes + 1;
+        pos
+      } else { rank_slot };
+      rank_slot' = next_rank;
+      sym = ctx.local_syms[cur.idx] else #outOfBounds -> SymId(raw: 0);
+      ns' = ns.set(sym.raw, next_rank);
+    };
+    slots' = part.ns;
+    num_classes' = part.classes;
+    if part.classes == comp.len || part.classes <= prev_classes {
+      done' = true;
+    } else {
+      prev_classes' = part.classes;
+    };
+  };
+  (res.slots, res.num_classes)
+}
+
+/// Finalizes an SCC with unique canonical slot assignments (`0xE3` component + `0xE4` member).
+///
+/// ## Params
+/// - [comp]: SCC member node indices.
+/// - [canonical_slots]: Unique `SymId.raw -> slot` map.
+/// - [ctx]: Shared [SccHashCtx].
+/// - [resolved]: Running resolved map.
+///
+/// ## Returns
+/// Updated resolved map containing every member of [comp].
+finalize_unique_scc(
+  comp: [int],
+  canonical_slots: Map(int, int),
+  ctx: SccHashCtx,
+  resolved: Map(int, Digest),
+) -> Map(int, Digest) {
+  st = loop i {
+    initial .pass_syms: [SymId] = [];
+    initial .pass_digs: [Digest] = [];
+    while i < comp.len;
+    u = get_int(comp, i, 0);
+    sym = ctx.local_syms[u] else #outOfBounds -> SymId(raw: 0);
+    decls: [DeclEntry] = ctx.local_decls[u] else #outOfBounds -> [];
+    env = LocalHashEnv(
+      resolved:,
+      self_sym: sym.raw,
+      scc_slots: canonical_slots,
+      unit_aliases: ctx.unit_aliases,
+      top_non_local: ctx.top_non_local,
+    );
+    d = hash_local_decl_group(ctx.arena, decls, ctx.interner, env);
+    pass_syms' = pass_syms.push(sym);
+    pass_digs' = pass_digs.push(d);
+  };
+  sorted_members = sort_digests(st.pass_digs);
+  // Combine all sorted member digests into a component-wide digest (`0xE3`).
+  ch0 = hasher_new(#ast).write_tag(0xE3).write_u64(sorted_members.len);
+  ch1 = loop i {
+    initial .ch = ch0;
+    while i < sorted_members.len;
+    d: Digest = sorted_members[i] else #outOfBounds -> digest_zero();
+    ch' = ch.write_digest(d);
+  }.ch;
+  component_digest = ch1.finish;
+  // Bind each member to `0xE4(component_digest, member_digest)`.
+  loop i {
+    initial .res = resolved;
+    while i < st.pass_syms.len;
+    sym = st.pass_syms[i] else #outOfBounds -> SymId(raw: 0);
+    md: Digest = st.pass_digs[i] else #outOfBounds -> digest_zero();
+    mh = hasher_new(#ast).write_tag(0xE4).write_digest(component_digest).write_digest(md);
+    res' = res.set(sym.raw, mh.finish);
+  }.res
+}

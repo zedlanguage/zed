@@ -1,0 +1,272 @@
+//! Import-cycle and capability-grant differential probe for `cycles*.zed` and `grants*.zed`.
+//!
+//! The cycle graph has a three-unit cycle `a -> b -> c -> a` and a self-import `d -> d`. The grant workspace
+//! has the call chain `app.main -> geo.area -> io.read -> now()` across three packages. The Rust test builds
+//! the same graphs and nodes in the same order.
+
+import resolve.cycles.{canonical_import_cycles};
+
+import resolve.cycles_sort.{ImportCycleReport, format_dotted_path};
+
+import resolve.deps.ast.{AstArena};
+
+import resolve.deps.ast_decl.{AstDecl, AstDeclImport};
+
+import resolve.deps.ast_expr.{AstExprCall};
+
+import resolve.deps.intern.{StringInterner};
+
+import resolve.deps.text.{int_to_str, str_join};
+
+import resolve.grants.{check_package_grants};
+
+import resolve.grants_model.{GrantPolicy, GrantViolation, UnitGrantInput};
+
+import resolve.imports_ws.{WorkspaceUnitInput};
+
+import resolve.lookup.{resolve_workspace};
+
+import resolve.manifest_model.{GrantEntry, capability_display, manifest_default};
+
+import resolve.model.{UnitId};
+
+import resolve.prelude.{prelude_config_standard};
+
+import resolve.unit_exports.{ImportSpec};
+
+import resolve.units.{UnitGraph, unit_graph_add_import, unit_graph_add_unit, unit_graph_new};
+
+import resolve.tests.util.{arena_from, fun, intern_names, node_span, s, sp0, sp_text, text_checksum};
+
+/// Fixture names; the name at index `i` has `SymId` `i`.
+///
+/// ## Returns
+/// The names in interning order.
+graph_names() -> [Utf8String] = [
+  "a",
+  "b",
+  "c",
+  "d",
+  "io",
+  "geo",
+  "app",
+  "read",
+  "area",
+  "main",
+  "now",
+  "int",
+];
+
+/// Adds the whole-unit import `import <names[dst]>;` to unit [src] with span `node_span(lo)`.
+///
+/// ## Params
+/// - [g]: Unit graph.
+/// - [src]: Importing unit.
+/// - [dst]: Name symbol index of the imported unit.
+/// - [lo]: Span start.
+///
+/// ## Returns
+/// The updated graph.
+local add_imp(g: UnitGraph, src: int, dst: int, lo: int) -> UnitGraph = unit_graph_add_import(
+  g,
+  UnitId(raw: src),
+  ImportSpec(path: [s(dst)], target: #impUnit(-1), pin: -1, span: node_span(lo)),
+);
+
+/// Renders one cycle report as `ids|paths|spans|self` or `ids|paths|spans|multi`.
+///
+/// ## Params
+/// - [rep]: Cycle report.
+/// - [it]: Interner for path names.
+///
+/// ## Returns
+/// The rendered report.
+local render_cycle(rep: ImportCycleReport, it: StringInterner) -> Utf8String {
+  ids = loop k {
+    initial .out: [Utf8String] = [];
+    while k < rep.cycle.len;
+    u = rep.cycle[k] else #outOfBounds -> UnitId(raw: -1);
+    out' = out.push(int_to_str(u.raw));
+  }.out;
+  paths = loop k {
+    initial .out: [Utf8String] = [];
+    while k < rep.paths.len;
+    p = rep.paths[k] else #outOfBounds -> [];
+    out' = out.push(format_dotted_path(p, it));
+  }.out;
+  spans = loop k {
+    initial .out: [Utf8String] = [];
+    while k < rep.edge_spans.len;
+    out' = out.push(sp_text(rep.edge_spans[k] else #outOfBounds -> sp0()));
+  }.out;
+  flag = if rep.is_self_import then "self" else "multi";
+  str_join(ids, ",") ++ "|" ++ str_join(paths, ">") ++ "|" ++ str_join(spans, ",") ++ "|" ++ flag
+}
+
+/// Runs `canonical_import_cycles` and renders each report with [render_cycle], as `item;` each.
+///
+/// ## Returns
+/// The rendered reports.
+probe_cycles() -> Utf8String {
+  it = intern_names(graph_names());
+  g0 = loop i {
+    initial .g = unit_graph_new();
+    while i < 4;
+    g' = unit_graph_add_unit(g, [s(i)])[0];
+  }.g;
+  g = add_imp(add_imp(add_imp(add_imp(g0, 0, 1, 10), 1, 2, 11), 2, 0, 12), 3, 3, 13);
+  reps = canonical_import_cycles(g, it);
+  loop r {
+    initial .acc = "";
+    while r < reps.len;
+    rep = reps[r]
+      else #outOfBounds -> ImportCycleReport(cycle: [], paths: [], edge_spans: [], is_self_import: false);
+    acc' = acc ++ render_cycle(rep, it) ++ ";";
+  }.acc
+}
+
+/// One unit of the grant workspace: `import <names[imp]>.{<names[item]>};` when [imp] is not `-1`, then
+/// `<names[name]>() -> int = <names[callee]>();`.
+///
+/// ## Params
+/// - [imp]: Imported unit name index, or `-1`.
+/// - [item]: Imported item name index.
+/// - [name]: Function name index.
+/// - [callee]: Called function name index.
+///
+/// ## Returns
+/// Pair `(arena, top_decls)`.
+local grant_unit(imp: int, item: int, name: int, callee: int) -> (AstArena, [int]) {
+  exprs = [#exprName(s(callee)), #exprCall(AstExprCall(callee: 0, args: []))];
+  f = fun(false, name, [], 0, 1);
+  imp_decl = #declImport(AstDeclImport(path: [s(imp)], kind: #importSelective([s(item)]), pin: #none));
+  decls: [AstDecl] = if imp < 0 then [f] else [imp_decl, f];
+  (arena_from(exprs, [#tyName([s(11)])], [], decls), if imp < 0 then [0] else [0, 1])
+}
+
+/// Empty violation used as the out-of-bounds fallback.
+///
+/// ## Returns
+/// A violation with empty fields.
+local dummy_violation() -> GrantViolation = GrantViolation(
+  unit: UnitId(raw: -1),
+  unit_path: "",
+  capability: #capNamed(""),
+  decl_name: "",
+  call_chain: [],
+  span: sp0(),
+  has_denying_package: false,
+  denying_package: "",
+  suggested_grant_line: "",
+);
+
+/// Renders a grant violation with every field; a missing denying package renders as `-`.
+///
+/// ## Params
+/// - [v]: Violation.
+///
+/// ## Returns
+/// The rendered violation.
+local render_violation(v: GrantViolation) -> Utf8String = int_to_str(v.unit.raw)
+  ++ ":"
+  ++ v.unit_path
+  ++ ":"
+  ++ capability_display(v.capability)
+  ++ ":"
+  ++ v.decl_name
+  ++ ":"
+  ++ str_join(v.call_chain, ">")
+  ++ "@"
+  ++ sp_text(v.span)
+  ++ ":"
+  ++ (if v.has_denying_package then v.denying_package else "-")
+  ++ ":"
+  ++ v.suggested_grant_line;
+
+/// Resolves the grant workspace and renders `check_package_grants` for the root grant target [target]
+/// (granted `clock`) and [policy], as `item;` per violation.
+///
+/// ## Params
+/// - [target]: Dotted root grant target segments.
+/// - [policy]: Grant policy.
+///
+/// ## Returns
+/// The rendered violations.
+probe_grants(target: [Utf8String], policy: GrantPolicy) -> Utf8String {
+  pre = prelude_config_standard(intern_names(graph_names()));
+  it: StringInterner = pre[0];
+  io = grant_unit(-1, 0, 7, 10);
+  geo = grant_unit(4, 7, 8, 7);
+  app = grant_unit(5, 8, 9, 8);
+  g0 = loop i {
+    initial .g = unit_graph_new();
+    while i < 3;
+    g' = unit_graph_add_unit(g, [s(4 + i)])[0];
+  }.g;
+  ws_in = [
+    WorkspaceUnitInput(unit: UnitId(raw: 0), arena: io[0], top_decls: io[1]),
+    WorkspaceUnitInput(unit: UnitId(raw: 1), arena: geo[0], top_decls: geo[1]),
+    WorkspaceUnitInput(unit: UnitId(raw: 2), arena: app[0], top_decls: app[1]),
+  ];
+  rw = resolve_workspace(g0, ws_in, it, pre[1]);
+  empty = manifest_default();
+  inputs = [
+    UnitGrantInput(
+      unit: UnitId(raw: 0),
+      path: ["io"],
+      arena: io[0],
+      top_decls: io[1],
+      has_own_manifest: true,
+      own_manifest: empty,
+      package_id: 2,
+      is_dependency: true,
+      is_prelude: false,
+    ),
+    UnitGrantInput(
+      unit: UnitId(raw: 1),
+      path: ["geo"],
+      arena: geo[0],
+      top_decls: geo[1],
+      has_own_manifest: true,
+      own_manifest: empty,
+      package_id: 1,
+      is_dependency: true,
+      is_prelude: false,
+    ),
+    UnitGrantInput(
+      unit: UnitId(raw: 2),
+      path: ["app"],
+      arena: app[0],
+      top_decls: app[1],
+      has_own_manifest: false,
+      own_manifest: empty,
+      package_id: 0,
+      is_dependency: false,
+      is_prelude: false,
+    ),
+  ];
+  root = empty with { grants = [GrantEntry(target:, capabilities: [#capNamed("clock")], span: sp0())] };
+  vs = check_package_grants(UnitId(raw: 2), root, policy, rw[0], rw[1], inputs, it);
+  loop i {
+    initial .acc = "";
+    while i < vs.len;
+    acc' = acc ++ render_violation(vs[i] else #outOfBounds -> dummy_violation()) ++ ";";
+  }.acc
+}
+
+/// Every probe of this file, joined with `/`.
+///
+/// ## Returns
+/// The cycle reports and the grant violations for root targets `geo` and `io` under both policies.
+probe_graph() -> Utf8String = probe_cycles()
+  ++ "/"
+  ++ probe_grants(["geo"], #policyDepsOnly)
+  ++ "/"
+  ++ probe_grants(["geo"], #policyAllNonPrelude)
+  ++ "/"
+  ++ probe_grants(["io"], #policyDepsOnly)
+  ++ "/"
+  ++ probe_grants(["io"], #policyAllNonPrelude);
+
+/// Checksum of [probe_cycles] for the 4-way run.
+main() -> int = text_checksum(probe_cycles());

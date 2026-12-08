@@ -1,0 +1,417 @@
+//! Lightweight pure-Zed declaration parser for `zed.manifest` files and prelude source units
+//! (`deps/mini_parse.zed`).
+//!
+//! Builds real `AstArena` declarations (`#declBind`, `#declStruct`, `#declTypeAlias`, `#declFunction`,
+//! `#declMethod`, `#declSignature`, `#declExpr`) with exact source byte spans so `manifest.zed` and
+//! `prelude_load.zed` operate directly on raw UTF-8 source text.
+//!
+//! Limitation: for prelude units this parses declaration headers only. Function and method bodies become
+//! `#exprError`, so an export address computed from its output differs from Rust's full-parse address for
+//! every declaration whose digest covers a body, and so does `compute_embedded_prelude_hash`. Exact
+//! source-to-AST prelude hashing depends on the Wave-2 port of `crates/zed-syntax`, which replaces this file.
+//!
+//! Temporary Wave-1 model of `crates/zed-syntax`: the coordinator approved it as a declared temporary module
+//! until the pure-Zed `zed-syntax` port lands on `main`. Wave-2 deletes this file and imports the real port
+//! instead.
+
+import resolve.deps.ast.{AstArena, ast_arena_new, ast_push_decl, ast_push_expr, ast_push_type};
+
+import resolve.deps.ast_decl.{
+  AstDeclBind,
+  AstDeclFunction,
+  AstDeclMethod,
+  AstDeclSignature,
+  AstDeclStruct,
+  AstDeclTypeAlias,
+};
+
+import resolve.deps.ast_expr.{AstExpr};
+
+import resolve.deps.intern.{StringInterner, interner_intern};
+
+import resolve.deps.mini_lex.{MiniSyntaxError, MiniTok, lex_mini, skip_to_semi, tok_at};
+
+import resolve.deps.text.{str_byte, str_slice_bytes};
+
+import span.types.{BytePos, FileId, span_new};
+
+/// Output of parsing a Zed source file into an `AstArena`.
+///
+/// ## Fields
+/// - [arena]: Populated AST arena.
+/// - [top_decls]: Top-level declaration IDs in source order.
+/// - [errors]: Any lexical or syntax errors encountered.
+struct MiniParseOutput { arena: AstArena, top_decls: [int], errors: [MiniSyntaxError] }
+
+/// `true` when the `=` token [t] stands alone, so it starts a declaration body or bound value, rather than
+/// being part of a glued operator (`==`, `!=`, `<=`, `>=`, `..=`, `=>`).
+///
+/// ## Params
+/// - [source]: Raw UTF-8 source text.
+/// - [t]: A `#tokEq` token.
+///
+/// ## Returns
+/// `true` for a stand-alone `=`.
+local is_body_eq(source: Utf8String, t: MiniTok) -> bool {
+  // Byte before the `=`, or a space (32) at the start of the text.
+  before = if t.start > 0 then str_byte(source, t.start - 1) else 32;
+  // Byte after the `=`, or a space (32) at the end of the text.
+  after = if t.end < source.byte_len then str_byte(source, t.end) else 32;
+  // `=` (61), `!` (33), `<` (60), `>` (62), and `.` (46) glue to a following `=`.
+  glued_before = before == 61 || before == 33 || before == 60 || before == 62 || before == 46;
+  // `=` (61) and `>` (62) glue to a preceding `=`.
+  !glued_before && after != 61 && after != 62
+}
+
+/// Skips one top-level declaration that starts at token [start].
+///
+/// A declaration ends at the first `;` at bracket depth 0. When no stand-alone `=` has appeared at depth 0,
+/// it ends instead at the `}` that closes a depth-0 brace block: a `struct` body or the block body of a
+/// function or method.
+///
+/// ## Params
+/// - [source]: Raw UTF-8 source text.
+/// - [toks]: Token stream.
+/// - [start]: Index of the first token of the declaration.
+///
+/// ## Returns
+/// Pair `(next_idx, last_tok_end)`: the index just past the declaration and the end byte offset of its last
+/// token.
+local skip_decl_end(source: Utf8String, toks: [MiniTok], start: int) -> (int, int) {
+  st = loop {
+    initial .i = start;
+    initial depth = 0;
+    initial seen_eq = false;
+    initial .last_end = tok_at(toks, start).end;
+    initial done = false;
+    while i < toks.len && !done;
+    t = tok_at(toks, i);
+    last_end' = t.end;
+    match t.kind {
+      #tokEof -> {
+        done' = true;
+      },
+      #tokLParen -> {
+        depth' = depth + 1;
+        i' = i + 1;
+      },
+      #tokLBrace -> {
+        depth' = depth + 1;
+        i' = i + 1;
+      },
+      #tokRParen -> {
+        depth' = if depth > 0 then depth - 1 else 0;
+        i' = i + 1;
+      },
+      #tokRBrace -> {
+        // A brace block that closes back to depth 0 ends a declaration with no stand-alone `=`.
+        depth' = if depth > 0 then depth - 1 else 0;
+        done' = depth <= 1 && !seen_eq;
+        i' = i + 1;
+      },
+      #tokSemi -> {
+        // Only a `;` at depth 0 ends the declaration.
+        done' = depth == 0;
+        i' = i + 1;
+      },
+      #tokEq -> {
+        // A stand-alone `=` at depth 0 means the declaration now runs to its `;`.
+        seen_eq' = seen_eq || depth == 0 && is_body_eq(source, t);
+        i' = i + 1;
+      },
+      _ -> {
+        i' = i + 1;
+      },
+    };
+  };
+  (st.i, st.last_end)
+}
+
+/// Skips a top-level token that cannot start a declaration.
+///
+/// An `@name` or `@name(...)` attribute is skipped on its own, so the declaration it marks is parsed next. A
+/// stray `;` is skipped on its own. Any other token skips through the next `;` at depth 0.
+///
+/// ## Params
+/// - [source]: Raw UTF-8 source text.
+/// - [toks]: Token stream.
+/// - [idx]: Index of the token that cannot start a declaration.
+///
+/// ## Returns
+/// Index of the next token to parse.
+local skip_non_decl(source: Utf8String, toks: [MiniTok], idx: int) -> int {
+  t0 = tok_at(toks, idx);
+  is_semi = match t0.kind { #tokSemi -> true, _ -> false };
+  // `@` is byte 64; the attribute name follows it, then an optional argument list.
+  is_attr = t0.start < source.byte_len && str_byte(source, t0.start) == 64;
+  is_args = match tok_at(toks, idx + 2).kind { #tokLParen -> true, _ -> false };
+  if is_semi { idx + 1 } else if is_attr && is_args {
+    // Walk the balanced `(...)` argument list that starts at `idx + 2`.
+    loop {
+      initial .i = idx + 3;
+      initial depth = 1;
+      while i < toks.len && depth > 0;
+      depth' = match tok_at(toks, i).kind {
+        #tokLParen -> depth + 1,
+        #tokRParen -> depth - 1,
+        #tokEof -> 0,
+        _ -> depth,
+      };
+      i' = i + 1;
+    }.i
+  } else if is_attr { idx + 2 } else { skip_to_semi(toks, idx + 1)[0] }
+}
+
+/// Parses one top-level `key = expr;` binding inside a `zed.manifest` file.
+///
+/// ## Params
+/// - [file]: Source `FileId`.
+/// - [source]: Raw manifest text.
+/// - [toks]: Lexed token array.
+/// - [idx]: Index of the identifier token `key`.
+/// - [word0]: Lexeme text of `key`.
+/// - [it]: Active string interner.
+/// - [arena]: Active AST arena.
+/// - [decls]: Accumulated top-level declaration IDs.
+/// - [errs]: Accumulated syntax errors.
+///
+/// ## Returns
+/// Tuple `(next_idx, interner, arena, decls, errs)`.
+local parse_manifest_eq_item(
+  file: FileId,
+  source: Utf8String,
+  toks: [MiniTok],
+  idx: int,
+  word0: Utf8String,
+  it: StringInterner,
+  arena: AstArena,
+  decls: [int],
+  errs: [MiniSyntaxError],
+) -> (int, StringInterner, AstArena, [int], [MiniSyntaxError]) {
+  t0 = tok_at(toks, idx);
+  t2 = tok_at(toks, idx + 2);
+  t3 = tok_at(toks, idx + 3);
+  is_semi3 = match t3.kind { #tokSemi -> true, _ -> false };
+  if !is_semi3 {
+    sk = skip_to_semi(toks, idx + 2);
+    sp = span_new(file, BytePos(raw: t0.start), BytePos(raw: sk[1]));
+    is_bad = match t2.kind { #tokEof -> true, #tokSemi -> true, _ -> false };
+    if is_bad {
+      e1 = errs.push(MiniSyntaxError(message: "expected expression after `=`", span: sp));
+      (sk[0], it, arena, decls, e1)
+    } else {
+      // Non-string complex expression binding (e.g. `1 + 2` or `foo()`).
+      ir = interner_intern(it, word0);
+      vsp = span_new(file, BytePos(raw: t2.start), BytePos(raw: sk[1]));
+      er = ast_push_expr(arena, #exprInt(ir[1]), vsp);
+      bind = AstDeclBind(local_kw: false, targets: [#bindName(ir[1])], ty: -1, value: er[1]);
+      dr = ast_push_decl(er[0], #declBind(bind), sp);
+      (sk[0], ir[0], dr[0], decls.push(dr[1]), errs)
+    }
+  } else {
+    // Single-token value `key = val;` (string, integer, or identifier).
+    ir0 = interner_intern(it, word0);
+    val_txt = str_slice_bytes(source, t2.start, t2.end);
+    ir1 = interner_intern(ir0[0], val_txt);
+    vsp = span_new(file, BytePos(raw: t2.start), BytePos(raw: t2.end));
+    dsp = span_new(file, BytePos(raw: t0.start), BytePos(raw: t3.end));
+    vexpr: AstExpr = match t2.kind {
+      #tokStr -> #exprString(ir1[1]),
+      #tokInt -> #exprInt(ir1[1]),
+      _ -> #exprName(ir1[1]),
+    };
+    er = ast_push_expr(arena, vexpr, vsp);
+    bind = AstDeclBind(local_kw: false, targets: [#bindName(ir0[1])], ty: -1, value: er[1]);
+    dr = ast_push_decl(er[0], #declBind(bind), dsp);
+    (idx + 4, ir1[0], dr[0], decls.push(dr[1]), errs)
+  }
+}
+
+/// Parses a `zed.manifest` source string into a [MiniParseOutput] and updated interner.
+///
+/// ## Params
+/// - [file]: Source `FileId`.
+/// - [source]: Raw UTF-8 manifest text.
+/// - [interner]: Active string interner.
+///
+/// ## Returns
+/// Pair `(updated_interner, parse_output)`.
+parse_manifest_module(file: FileId, source: Utf8String, interner: StringInterner) -> (
+  StringInterner,
+  MiniParseOutput,
+) {
+  lexed = lex_mini(file, source);
+  toks = lexed[0];
+  st = loop {
+    initial idx = 0;
+    initial .it = interner;
+    initial .arena = ast_arena_new(#legacy);
+    initial .decls: [int] = [];
+    initial .errs = lexed[1];
+    while idx < toks.len;
+    t0 = tok_at(toks, idx);
+    match t0.kind {
+      #tokEof -> {
+        idx' = toks.len;
+      },
+      #tokIdent -> {
+        word0 = str_slice_bytes(source, t0.start, t0.end);
+        t1 = tok_at(toks, idx + 1);
+        is_eq = match t1.kind { #tokEq -> true, _ -> false };
+        if word0 != "local" && is_eq {
+          step = parse_manifest_eq_item(file, source, toks, idx, word0, it, arena, decls, errs);
+          idx' = step[0];
+          it' = step[1];
+          arena' = step[2];
+          decls' = step[3];
+          errs' = step[4];
+        } else {
+          // Reject `local` or non-`=` declarations as non-bind manifest entries.
+          sk = skip_decl_end(source, toks, idx);
+          sp = span_new(file, BytePos(raw: t0.start), BytePos(raw: sk[1]));
+          er = ast_push_expr(arena, #exprError, sp);
+          dr = ast_push_decl(er[0], #declExpr(er[1]), sp);
+          arena' = dr[0];
+          decls' = decls.push(dr[1]);
+          idx' = sk[0];
+        };
+      },
+      _ -> {
+        sp = span_new(file, BytePos(raw: t0.start), BytePos(raw: t0.end));
+        errs' = errs.push(MiniSyntaxError(message: "unexpected token in manifest", span: sp));
+        idx' = skip_to_semi(toks, idx + 1)[0];
+      },
+    };
+  };
+  (st.it, MiniParseOutput(arena: st.arena, top_decls: st.decls, errors: st.errs))
+}
+
+/// Parses one top-level declaration header for prelude unit scanning.
+///
+/// ## Params
+/// - [file]: Source `FileId`.
+/// - [source]: Raw UTF-8 unit text.
+/// - [toks]: Lexed tokens.
+/// - [idx]: Start token index of the declaration.
+/// - [it]: Active string interner.
+/// - [arena]: Active AST arena.
+/// - [decls]: Accumulated top-level declaration IDs.
+///
+/// ## Returns
+/// Tuple `(next_idx, interner, arena, decls)`.
+local parse_top_header_item(
+  file: FileId,
+  source: Utf8String,
+  toks: [MiniTok],
+  idx: int,
+  it: StringInterner,
+  arena: AstArena,
+  decls: [int],
+) -> (int, StringInterner, AstArena, [int]) {
+  t0 = tok_at(toks, idx);
+  w0 = str_slice_bytes(source, t0.start, t0.end);
+  is_loc = w0 == "local";
+  k_idx = if is_loc then idx + 1 else idx;
+  tk = tok_at(toks, k_idx);
+  wk = str_slice_bytes(source, tk.start, tk.end);
+  // A declaration ends at its depth-0 `;`, or at the `}` of a `struct` or block body.
+  sk = skip_decl_end(source, toks, k_idx);
+  sp = span_new(file, BytePos(raw: t0.start), BytePos(raw: sk[1]));
+  if wk == "struct" {
+    tn = tok_at(toks, k_idx + 1);
+    ir = interner_intern(it, str_slice_bytes(source, tn.start, tn.end));
+    ds = AstDeclStruct(local_kw: is_loc, name: ir[1], type_params: [], fields: []);
+    dr = ast_push_decl(arena, #declStruct(ds), sp);
+    (sk[0], ir[0], dr[0], decls.push(dr[1]))
+  } else if wk == "type" {
+    tn = tok_at(toks, k_idx + 1);
+    ir = interner_intern(it, str_slice_bytes(source, tn.start, tn.end));
+    tr = ast_push_type(arena, #tyInfer, sp);
+    dt = AstDeclTypeAlias(local_kw: is_loc, name: ir[1], type_params: [], ty: tr[1]);
+    dr = ast_push_decl(tr[0], #declTypeAlias(dt), sp);
+    (sk[0], ir[0], dr[0], decls.push(dr[1]))
+  } else {
+    tnxt = tok_at(toks, k_idx + 1);
+    ir = interner_intern(it, wk);
+    match tnxt.kind {
+      #tokLParen -> {
+        er = ast_push_expr(arena, #exprError, sp);
+        df = AstDeclFunction(local_kw: is_loc, name: ir[1], params: [], ret_ty: -1, body: er[1], tests: []);
+        dr = ast_push_decl(er[0], #declFunction(df), sp);
+        (sk[0], ir[0], dr[0], decls.push(dr[1]))
+      },
+      #tokDot -> {
+        tm = tok_at(toks, k_idx + 2);
+        ir2 = interner_intern(ir[0], str_slice_bytes(source, tm.start, tm.end));
+        er = ast_push_expr(arena, #exprError, sp);
+        dm = AstDeclMethod(
+          local_kw: is_loc,
+          receiver: ir[1],
+          name: ir2[1],
+          params: [],
+          ret_ty: -1,
+          body: er[1],
+          tests: [],
+        );
+        dr = ast_push_decl(er[0], #declMethod(dm), sp);
+        (sk[0], ir2[0], dr[0], decls.push(dr[1]))
+      },
+      #tokEq -> {
+        er = ast_push_expr(arena, #exprError, sp);
+        db = AstDeclBind(local_kw: is_loc, targets: [#bindName(ir[1])], ty: -1, value: er[1]);
+        dr = ast_push_decl(er[0], #declBind(db), sp);
+        (sk[0], ir[0], dr[0], decls.push(dr[1]))
+      },
+      #tokColon -> {
+        tr = ast_push_type(arena, #tyInfer, sp);
+        dg = AstDeclSignature(local_kw: is_loc, name: ir[1], ty: tr[1]);
+        dr = ast_push_decl(tr[0], #declSignature(dg), sp);
+        (sk[0], ir[0], dr[0], decls.push(dr[1]))
+      },
+      _ -> (sk[0], it, arena, decls),
+    }
+  }
+}
+
+/// Parses top-level declaration headers (`struct`, `type`, `fn`, `method`, `bind`, `sig`) from a prelude unit
+/// source [source] into an `AstArena`.
+///
+/// ## Params
+/// - [file]: Synthetic source `FileId`.
+/// - [source]: UTF-8 prelude unit text.
+/// - [interner]: Active string interner.
+///
+/// ## Returns
+/// Pair `(updated_interner, parse_output)`.
+parse_top_header_module(file: FileId, source: Utf8String, interner: StringInterner) -> (
+  StringInterner,
+  MiniParseOutput,
+) {
+  lexed = lex_mini(file, source);
+  toks = lexed[0];
+  st = loop {
+    initial idx = 0;
+    initial .it = interner;
+    initial .arena = ast_arena_new(#legacy);
+    initial .decls: [int] = [];
+    while idx < toks.len;
+    t0 = tok_at(toks, idx);
+    match t0.kind {
+      #tokEof -> {
+        idx' = toks.len;
+      },
+      #tokIdent -> {
+        step = parse_top_header_item(file, source, toks, idx, it, arena, decls);
+        idx' = step[0];
+        it' = step[1];
+        arena' = step[2];
+        decls' = step[3];
+      },
+      _ -> {
+        // Attributes, stray `;`, and other non-declaration tokens.
+        idx' = skip_non_decl(source, toks, idx);
+      },
+    };
+  };
+  (st.it, MiniParseOutput(arena: st.arena, top_decls: st.decls, errors: lexed[1]))
+}

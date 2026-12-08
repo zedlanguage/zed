@@ -1,0 +1,323 @@
+//! Invariant 18 unused block/`local` binding tracking and active-body recursion counters for `WalkCtx`
+//! (`zed/selfhost/resolve/`).
+//!
+//! Mirrors `crates/zed-resolve/src/walk_unused.rs` 1-to-1: tracks read bits densely per unit-local `DefId`,
+//! maintains `O(1)` amortized prefix watermarks over append-only overload/UFCS chains, and audits unread
+//! `MustRead` bindings upon every tracked scope exit.
+
+import resolve.deps.arr.{get_bool, get_int, set_bool_at, set_int_at};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve};
+
+import resolve.deps.text.{str_starts_with_byte};
+
+import resolve.model.{DefId, OverloadSetId, Resolution, ScopeKind};
+
+import resolve.model_err.{ErrUnusedBinding};
+
+import resolve.overload.{overload_list_slice};
+
+import resolve.overload_arena.{overload_entry_chains};
+
+import resolve.scopes_core.{env_enter_scope, env_exit_scope, env_get_def};
+
+import resolve.walk_ctx.{WalkCtx, grow_ints};
+
+import span.types.{Span};
+
+/// Returns `true` when [sym] is explicitly exempt from unused checks via leading `_`.
+///
+/// ## Params
+/// - [interner]: Shared `StringInterner`.
+/// - [sym]: Identifier symbol to check.
+///
+/// ## Returns
+/// `true` iff the resolved string begins with ASCII `'_'` (`95`).
+is_underscore_exempt(interner: StringInterner, sym: SymId) -> bool = match interner_resolve(interner, sym) {
+  #none -> false,
+  text -> str_starts_with_byte(text, 95),
+};
+
+/// Returns `true` when [id] is currently inside its own declaration body.
+///
+/// ## Params
+/// - [active_decl_counts]: Dense nesting counts indexed by `id.raw - base_def_idx`.
+/// - [base_def_idx]: First unit-local `DefId.raw` for this pass.
+/// - [id]: Definition handle to test.
+///
+/// ## Returns
+/// `true` iff `active_decl_counts[id.raw - base_def_idx] > 0`.
+is_active_decl(active_decl_counts: [int], base_def_idx: int, id: DefId) -> bool = if id.raw < base_def_idx {
+  false
+} else {
+  rel = id.raw - base_def_idx;
+  if rel < active_decl_counts.len then get_int(active_decl_counts, rel, 0) > 0 else false
+};
+
+/// Grows boolean bitset [xs] with `false` so index [rel] is valid.
+///
+/// ## Params
+/// - [xs]: Owned boolean array.
+/// - [rel]: Target slot index.
+///
+/// ## Returns
+/// Boolean array of length at least `rel + 1`.
+local grow_bools(xs: [bool], rel: int) -> [bool] = if rel < xs.len { xs } else {
+  loop {
+    initial .cur = xs;
+    while cur.len <= rel;
+    cur' = cur.push(false);
+  }.cur
+};
+
+/// Sets the read bit for [id] in [read_defs] unless [id] is outside this unit or active.
+///
+/// ## Params
+/// - [read_defs]: Dense read bitset for this unit pass.
+/// - [base_def_idx]: First unit-local `DefId.raw`.
+/// - [active_decl_counts]: Active declaration nesting counters.
+/// - [id]: Referenced `DefId`.
+///
+/// ## Returns
+/// Updated read bitset.
+mark_read_bit(
+  read_defs: [bool],
+  base_def_idx: int,
+  active_decl_counts: [int],
+  id: DefId,
+) -> [bool] = if id.raw < base_def_idx { read_defs } else if is_active_decl(
+  active_decl_counts,
+  base_def_idx,
+  id,
+) {
+  // Ignore self-references from inside the declaration's own body (Invariant 18).
+  read_defs
+} else {
+  rel = id.raw - base_def_idx;
+  grown = grow_bools(read_defs, rel);
+  set_bool_at(grown, rel, true)
+};
+
+/// Increments the active-body nesting count for [id] in `O(1)` time.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [id]: Definition whose body is being entered.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+ctx_enter_active_decl(ctx: WalkCtx, id: DefId) -> WalkCtx = if id.raw < ctx.base_def_idx { ctx } else {
+  rel = id.raw - ctx.base_def_idx;
+  grown = grow_ints(ctx.active_decl_counts, rel, 0);
+  cur = get_int(grown, rel, 0);
+  ctx with { active_decl_counts = set_int_at(grown, rel, cur + 1) }
+};
+
+/// Decrements the active-body nesting count for [id] (saturating at `0`) in `O(1)` time.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [id]: Definition whose body is being exited.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+ctx_leave_active_decl(ctx: WalkCtx, id: DefId) -> WalkCtx = if id.raw < ctx.base_def_idx { ctx } else {
+  rel = id.raw - ctx.base_def_idx;
+  if rel < ctx.active_decl_counts.len {
+    cur = get_int(ctx.active_decl_counts, rel, 0);
+    next_val = if cur > 0 then cur - 1 else 0;
+    ctx with { active_decl_counts = set_int_at(ctx.active_decl_counts, rel, next_val) }
+  } else { ctx }
+};
+
+/// Enters a lexical scope of [kind] and snapshots the `must_read_defs` stack mark.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [kind]: Lexical `ScopeKind`.
+/// - [span]: Scope source span.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+ctx_enter_tracked_scope(ctx: WalkCtx, kind: ScopeKind, span: Span) -> WalkCtx {
+  entered = env_enter_scope(ctx.env, kind, ctx.unit, span);
+  ctx with {
+    env = entered[0],
+    scope_must_read_marks = ctx.scope_must_read_marks.push(ctx.must_read_defs.len),
+  }
+}
+
+/// Emits `#errUnusedBinding` for every unread `MustRead` def pushed since [mark].
+///
+/// Unwinds `ctx.must_read_defs` back to `min(mark, must_read_defs.len)` after auditing.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [mark]: Saved `must_read_defs` stack watermark.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+ctx_check_unread_since(ctx: WalkCtx, mark: int) -> WalkCtx {
+  start = if mark < ctx.must_read_defs.len then mark else ctx.must_read_defs.len;
+  next_errs = loop {
+    initial i = start;
+    initial .errs = ctx.errors;
+    while i < ctx.must_read_defs.len;
+    def_id = ctx.must_read_defs[i] else #outOfBounds -> DefId(raw: -1);
+    was_read = if def_id.raw < ctx.base_def_idx { false } else {
+      rel = def_id.raw - ctx.base_def_idx;
+      if rel < ctx.read_defs.len then get_bool(ctx.read_defs, rel, false) else false
+    };
+    if !was_read {
+      errs' = match env_get_def(ctx.env, def_id) {
+        #none -> errs,
+        info -> errs.push(#errUnusedBinding(ErrUnusedBinding(name: info.name, span: info.span))),
+      };
+    };
+    i' = i + 1;
+  }.errs;
+  ctx with { must_read_defs = ctx.must_read_defs.slice(0, start), errors = next_errs }
+}
+
+/// Audits unread `MustRead` bindings in the exiting scope and pops it from `LexicalEnv`.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+ctx_exit_tracked_scope(ctx: WalkCtx) -> WalkCtx {
+  checked = if ctx.scope_must_read_marks.len > 0 {
+    popped = ctx.scope_must_read_marks.pop() else #empty -> ([], 0);
+    c1 = ctx with { scope_must_read_marks = popped[0] };
+    ctx_check_unread_since(c1, popped[1])
+  } else { ctx };
+  checked with { env = env_exit_scope(checked.env) }
+}
+
+/// Marks a single `DefId` as read unless currently inside its own declaration body.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [id]: Referenced `DefId`.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+ctx_mark_def_read(ctx: WalkCtx, id: DefId) -> WalkCtx = ctx with {
+  read_defs = mark_read_bit(ctx.read_defs, ctx.base_def_idx, ctx.active_decl_counts, id),
+};
+
+/// Advances prefix read-marking along append-only overload chain `(list_id, chain_len)`.
+///
+/// Stops before the first active `local` candidate to preserve Invariant 18 self-recursion tracking in `O(1)`
+/// amortized time while allowing active public overloads to mark later `local` sibling helpers as read.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [list_id]: Overload chain slot ID.
+/// - [chain_len]: Active prefix length in [list_id].
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+local ctx_mark_chain_read(ctx: WalkCtx, list_id: int, chain_len: int) -> WalkCtx {
+  prev = ctx.marked_prefix.get(list_id) else #notFound -> 0;
+  if prev >= chain_len { ctx } else {
+    empty_p: [(int, DefId)] = [];
+    has_pending = ctx.pending_active.contains(list_id);
+    cur_pending: [(int, DefId)] = ctx.pending_active.get(list_id) else #notFound -> empty_p;
+    still_blocked = if cur_pending.len > 0 {
+      last = cur_pending[cur_pending.len - 1] else #outOfBounds -> (0, DefId(raw: -1));
+      last[0] < chain_len && is_active_decl(ctx.active_decl_counts, ctx.base_def_idx, last[1])
+    } else { false };
+    if still_blocked { ctx } else {
+      // Clear stale pending blockers once their active declaration body exits.
+      base_pending = if has_pending { ctx.pending_active.set(list_id, empty_p) } else { ctx.pending_active };
+      cands = overload_list_slice(ctx.env.overloads, list_id, chain_len);
+      end = if chain_len < cands.len then chain_len else cands.len;
+      scan = loop {
+        initial i = prev;
+        initial .marked = prev;
+        initial .rds = ctx.read_defs;
+        initial .pend = base_pending;
+        initial halted = false;
+        while i < end && !halted;
+        def_id = DefId(raw: get_int(cands, i, 0));
+        if is_active_decl(ctx.active_decl_counts, ctx.base_def_idx, def_id) {
+          is_loc = match env_get_def(ctx.env, def_id) {
+            #none -> false,
+            info -> match info.visibility { #visLocal -> true, #visPublic -> false },
+          };
+          if is_loc {
+            // Active `local` overload halts prefix advance until body exits.
+            plist: [(int, DefId)] = pend.get(list_id) else #notFound -> empty_p;
+            pend' = pend.set(list_id, plist.push((marked, def_id)));
+            halted' = true;
+          } else {
+            // Public active overload is not MustRead; skip and continue.
+            marked' = marked + 1;
+          };
+        } else {
+          rds' = mark_read_bit(rds, ctx.base_def_idx, ctx.active_decl_counts, def_id);
+          marked' = marked + 1;
+        };
+        i' = i + 1;
+      };
+      next_prefix = if scan.marked > prev { ctx.marked_prefix.set(list_id, scan.marked) } else {
+        ctx.marked_prefix
+      };
+      ctx with { read_defs = scan.rds, pending_active = scan.pend, marked_prefix = next_prefix }
+    }
+  }
+}
+
+/// Marks every candidate definition in [set_id] as read in `O(1)` amortized time.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [set_id]: Interned `OverloadSetId`.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+ctx_mark_overload_set_read(ctx: WalkCtx, set_id: OverloadSetId) -> WalkCtx = match overload_entry_chains(
+  ctx.env.overloads,
+  set_id,
+) {
+  #none -> ctx,
+  pair -> {
+    c1 = pair[0];
+    ctx1 = ctx_mark_chain_read(ctx, c1.list_id, c1.defs.len);
+    match pair[1] { #none -> ctx1, c2 -> ctx_mark_chain_read(ctx1, c2.list_id, c2.defs.len) }
+  },
+};
+
+/// Marks every definition referenced by [res] as read.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [res]: Recorded `Resolution`.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+ctx_mark_resolution_read(ctx: WalkCtx, res: Resolution) -> WalkCtx = match res {
+  #resSingle(def_id) -> ctx_mark_def_read(ctx, def_id),
+  #resOverload(set_id) -> ctx_mark_overload_set_read(ctx, set_id),
+  #resUfcs(ufcs) -> ctx_mark_overload_set_read(ctx, ufcs.candidates),
+  #resUnitQual(_) -> ctx,
+  #resError -> ctx,
+};
+
+/// Registers [def_id] as requiring at least one read before its scope exits.
+///
+/// Symbols beginning with `_` are silently exempt per Invariant 18.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [def_id]: Definition handle to monitor.
+/// - [name]: Symbol name of [def_id].
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+ctx_record_must_read(ctx: WalkCtx, def_id: DefId, name: SymId) -> WalkCtx = if is_underscore_exempt(
+  ctx.interner,
+  name,
+) { ctx } else { ctx with { must_read_defs = ctx.must_read_defs.push(def_id) } };

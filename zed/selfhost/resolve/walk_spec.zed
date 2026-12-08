@@ -1,0 +1,313 @@
+//! Specification declaration resolution (`interface`, `law`, `proof`) for `WalkCtx`.
+//!
+//! Mirrors the resolution methods of `crates/zed-resolve/src/walk_spec.rs` 1-to-1 (`step_spec_decl`,
+//! `step_interface_decl`, `step_law_decl`, `step_proof_decl`). Export hashing and capability-scan helpers
+//! from `walk_spec.rs` are owned by sibling modules.
+
+import resolve.deps.ast_decl.{AstDecl, AstIfaceField, AstInterfaceMember, AstStructFieldImport};
+
+import resolve.deps.ast_ops.{AstParam, AstTypeArg, AstTypeParamDecl};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.model.{DefId, Visibility};
+
+import resolve.scopes.{env_define_value};
+
+import resolve.walk_bind.{ctx_bind_nested_type};
+
+import resolve.walk_ctx.{
+  WalkCtx,
+  Work,
+  WorkBindLocal,
+  ctx_is_dot_assign,
+  ctx_push_error,
+  ctx_record_decl_def,
+};
+
+import resolve.walk_push.{wpush};
+
+import resolve.walk_push_gen.{push_law_scope};
+
+import resolve.walk_ref.{ctx_resolve_type_path};
+
+import resolve.walk_unused.{ctx_enter_active_decl, ctx_leave_active_decl};
+
+import span.types.{Span, span_synthetic};
+
+/// Returns a synthetic `AstInterfaceMember` fallback for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `AstInterfaceMember`.
+local dummy_iface_member() -> AstInterfaceMember = #ifField(
+  AstIfaceField(name: SymId(raw: 0), ty: 0, span: span_synthetic()),
+);
+
+/// Returns a synthetic `AstTypeArg` fallback for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `AstTypeArg`.
+local dummy_spec_type_arg() -> AstTypeArg = AstTypeArg(name: #none, ty: 0);
+
+/// Returns a synthetic `AstTypeParamDecl` fallback for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `AstTypeParamDecl`.
+local dummy_spec_type_param() -> AstTypeParamDecl = AstTypeParamDecl(
+  name: SymId(raw: 0),
+  is_pos: false,
+  span: span_synthetic(),
+);
+
+/// Schedules an `interface` import member's type arguments and resolves its path.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [imp]: Embedded `AstStructFieldImport`.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+local step_iface_import_member(ctx: WalkCtx, imp: AstStructFieldImport, work: [Work]) -> (WalkCtx, [Work]) {
+  args: [AstTypeArg] = imp.args;
+  w1 = loop {
+    initial idx = args.len;
+    initial .w: [Work] = work;
+    while idx > 0;
+    ni = idx - 1;
+    a: AstTypeArg = args[ni] else #outOfBounds -> dummy_spec_type_arg();
+    w' = wpush(w, #workType(a.ty));
+    idx' = ni;
+  }.w;
+  r = ctx_resolve_type_path(ctx, imp.path, imp.span);
+  (r[0], w1)
+}
+
+/// Schedules interface laws, fields, and inherited imports in exact LIFO order.
+///
+/// ## Params
+/// - [ctx]: Active resolver context (already inside `owner_def` guard if applicable).
+/// - [members]: Interface members in source order.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+local push_iface_members(ctx: WalkCtx, members: [AstInterfaceMember], work: [Work]) -> (WalkCtx, [Work]) {
+  // Schedule laws first on the LIFO stack so fields bind before law bodies run.
+  w1 = loop {
+    initial idx = members.len;
+    initial .w: [Work] = work;
+    while idx > 0;
+    ni = idx - 1;
+    m: AstInterfaceMember = members[ni] else #outOfBounds -> dummy_iface_member();
+    w' = match m { #ifLaw(lw) -> push_law_scope(lw.params, lw.body, -1, lw.span, w), _ -> w };
+    idx' = ni;
+  }.w;
+  // Schedule required fields and inherited interface imports.
+  res = loop {
+    initial idx = members.len;
+    initial .cur = ctx;
+    initial .w: [Work] = w1;
+    while idx > 0;
+    ni = idx - 1;
+    m: AstInterfaceMember = members[ni] else #outOfBounds -> dummy_iface_member();
+    nxt = match m {
+      #ifField(f) -> (
+        cur,
+        wpush(
+          wpush(w, #workBindLocal(WorkBindLocal(target: #bindName(f.name), span: f.span, must_read: false))),
+          #workType(f.ty),
+        ),
+      ),
+      #ifImport(imp) -> step_iface_import_member(cur, imp, w),
+      #ifLaw(_) -> (cur, w),
+    };
+    cur' = nxt[0];
+    w' = nxt[1];
+    idx' = ni;
+  };
+  (res.cur, res.w)
+}
+
+/// Resolves a `Decl::Interface` declaration, binding nested interfaces and scheduling type parameters, field
+/// signatures, inherited imports, and algebraic laws.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [decl_id]: Raw `DeclId`.
+/// - [local_kw]: Explicit `local` keyword flag.
+/// - [name]: Interface name symbol.
+/// - [type_params]: Generic type parameters.
+/// - [members]: Interface members in source order.
+/// - [is_top]: `true` when already pre-declared at unit top level.
+/// - [span]: Declaration source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_step_interface_decl(
+  ctx: WalkCtx,
+  decl_id: int,
+  local_kw: bool,
+  name: SymId,
+  type_params: [AstTypeParamDecl],
+  members: [AstInterfaceMember],
+  is_top: bool,
+  span: Span,
+  work: [Work],
+) -> (WalkCtx, [Work]) {
+  bound = if is_top {
+    raw = if local_kw { match ctx.decl_defs.get(decl_id) { #notFound -> -1, d -> d.raw } } else { -1 };
+    (ctx, raw)
+  } else { ctx_bind_nested_type(ctx, name, #dkType, local_kw, span, decl_id) };
+  owner_raw = bound[1];
+  // Guard immediate `#ifImport` type-path lookups against marking `owner_def` read.
+  c0 = if owner_raw >= 0 { ctx_enter_active_decl(bound[0], DefId(raw: owner_raw)) } else { bound[0] };
+  w0: [Work] = if owner_raw >= 0 { wpush(work, #workLeaveDeclBody(DefId(raw: owner_raw))) } else { work };
+  mem_res = push_iface_members(c0, members, wpush(w0, #workExitScope));
+  c1 = if owner_raw >= 0 { ctx_leave_active_decl(mem_res[0], DefId(raw: owner_raw)) } else { mem_res[0] };
+  w3 = loop {
+    initial idx = type_params.len;
+    initial .w: [Work] = mem_res[1];
+    while idx > 0;
+    ni = idx - 1;
+    tp: AstTypeParamDecl = type_params[ni] else #outOfBounds -> dummy_spec_type_param();
+    w' = wpush(w, #workBindTypeParam(tp));
+    idx' = ni;
+  }.w;
+  w4 = wpush(w3, #workEnterScope(#skStruct, span));
+  w5: [Work] = if owner_raw >= 0 { wpush(w4, #workEnterDeclBody(DefId(raw: owner_raw))) } else { w4 };
+  (c1, w5)
+}
+
+/// Resolves a `Decl::Law` declaration, binding nested laws in the active scope.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [decl_id]: Raw `DeclId`.
+/// - [local_kw]: Explicit `local` keyword flag.
+/// - [name]: Law name symbol.
+/// - [params]: Law parameters.
+/// - [body]: Law predicate `ExprId`.
+/// - [proof_expr]: Optional inline proof `ExprId` (`-1` when absent).
+/// - [is_top]: `true` when already pre-declared at top level.
+/// - [span]: Declaration source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_step_law_decl(
+  ctx: WalkCtx,
+  decl_id: int,
+  local_kw: bool,
+  name: SymId,
+  params: [AstParam],
+  body: int,
+  proof_expr: int,
+  is_top: bool,
+  span: Span,
+  work: [Work],
+) -> (WalkCtx, [Work]) {
+  c1 = if !is_top {
+    vis: Visibility = if local_kw || ctx_is_dot_assign(ctx) then #visLocal else #visPublic;
+    match env_define_value(ctx.env, name, #dkValue, vis, span, false, false) {
+      #defOk(env2, def_id) -> ctx_record_decl_def(ctx with { env = env2 }, decl_id, def_id),
+      #defErr(env2, err) -> ctx_push_error(ctx with { env = env2 }, err),
+    }
+  } else { ctx };
+  (c1, push_law_scope(params, body, proof_expr, span, work))
+}
+
+/// Resolves a `Decl::Proof` declaration, binding named nested proofs in the active scope.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [decl_id]: Raw `DeclId`.
+/// - [local_kw]: Explicit `local` keyword flag.
+/// - [name]: Optional proof name (`#none` for anonymous proofs).
+/// - [params]: Proof parameters.
+/// - [body]: Proof expression `ExprId`.
+/// - [is_top]: `true` when already pre-declared at top level.
+/// - [span]: Declaration source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_step_proof_decl(
+  ctx: WalkCtx,
+  decl_id: int,
+  local_kw: bool,
+  name: SymId | #none,
+  params: [AstParam],
+  body: int,
+  is_top: bool,
+  span: Span,
+  work: [Work],
+) -> (WalkCtx, [Work]) {
+  c1 = if !is_top {
+    match name {
+      #none -> ctx,
+      sym -> {
+        vis: Visibility = if local_kw || ctx_is_dot_assign(ctx) then #visLocal else #visPublic;
+        match env_define_value(ctx.env, sym, #dkValue, vis, span, false, false) {
+          #defOk(env2, def_id) -> ctx_record_decl_def(ctx with { env = env2 }, decl_id, def_id),
+          #defErr(env2, err) -> ctx_push_error(ctx with { env = env2 }, err),
+        }
+      },
+    }
+  } else { ctx };
+  (c1, push_law_scope(params, body, -1, span, work))
+}
+
+/// Dispatches resolution for specification declarations (`interface`, `law`, `proof`).
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [decl_id]: Raw `DeclId`.
+/// - [decl]: Extracted `AstDecl` node.
+/// - [is_top]: `true` when declared at unit top level.
+/// - [span]: Declaration source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+ctx_step_spec_decl(ctx: WalkCtx, decl_id: int, decl: AstDecl, is_top: bool, span: Span, work: [Work]) -> (
+  WalkCtx,
+  [Work],
+) = match decl {
+  #declInterface(iface) -> ctx_step_interface_decl(
+    ctx,
+    decl_id,
+    iface.local_kw,
+    iface.name,
+    iface.type_params,
+    iface.members,
+    is_top,
+    span,
+    work,
+  ),
+  #declLaw(lw) -> ctx_step_law_decl(
+    ctx,
+    decl_id,
+    lw.local_kw,
+    lw.name,
+    lw.params,
+    lw.body,
+    lw.proof_expr,
+    is_top,
+    span,
+    work,
+  ),
+  #declProof(pr) -> ctx_step_proof_decl(
+    ctx,
+    decl_id,
+    pr.local_kw,
+    pr.name,
+    pr.params,
+    pr.body,
+    is_top,
+    span,
+    work,
+  ),
+  _ -> (ctx, work),
+};

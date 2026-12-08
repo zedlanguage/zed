@@ -1,0 +1,195 @@
+//! Immutable [OverloadArena] and zero-copy [OverloadSetView] projections over interned overload and two-chain
+//! UFCS candidate sets.
+//!
+//! Mirrors the `OverloadArena` / `OverloadSetView` / `entry_chains` / `into_arena` portion of
+//! `crates/zed-resolve/src/overload.rs` 1-to-1.
+
+import resolve.deps.intern.{SymId};
+
+import resolve.model.{CandidateSlice, OverloadSet, OverloadSetId};
+
+import resolve.overload.{CandidateChain, InternedEntry, OverloadInterner, overload_list_slice};
+
+import resolve.overload_slice.{
+  CandidateView,
+  candidate_view_empty,
+  candidate_view_new,
+  candidate_view_to_raw_vec,
+};
+
+/// Zero-copy view of an interned overload set inside [OverloadArena].
+///
+/// ## Fields
+/// - [name]: Shared overload name.
+/// - [candidates]: Sorted deduplicated two-chain `CandidateView`.
+struct OverloadSetView { name: SymId, candidates: CandidateView }
+
+/// Chain descriptor `(chain_id, prefix_slice)` returned by [overload_entry_chains].
+///
+/// ## Fields
+/// - [list_id]: Chain slot index.
+/// - [defs]: Immutable sorted prefix of raw `DefId`s.
+struct ChainSlice { list_id: int, defs: [int] }
+
+/// Compact arena entry referencing one or two append-only candidate chains.
+///
+/// ## Fields
+/// - [name]: Shared overload name.
+/// - [list]: Primary chain ID.
+/// - [len]: Active prefix length in [list].
+/// - [second_list]: Secondary chain ID for two-chain UFCS union (`-1` when absent).
+/// - [second_len]: Active prefix length in [second_list].
+struct ArenaEntry { name: SymId, list: int, len: int, second_list: int, second_len: int }
+
+/// Flat value-owned arena of interned overload sets (`zed_resolve::OverloadArena`).
+///
+/// ## Fields
+/// - [chains]: Append-only sorted raw `DefId` candidate chains.
+/// - [entries]: Interned overload-set descriptors indexed by `OverloadSetId.raw`.
+struct OverloadArena { chains: [[int]], entries: [ArenaEntry] }
+
+/// Returns up to two [ChainSlice] descriptors for [id] inside [interner] in `O(1)`.
+///
+/// ## Params
+/// - [interner]: Active `OverloadInterner`.
+/// - [id]: Overload-set handle.
+///
+/// ## Returns
+/// `(first_chain, second_chain | #none)`, or `#none` if out of bounds.
+overload_entry_chains(interner: OverloadInterner, id: OverloadSetId) -> (ChainSlice, ChainSlice | #none)
+  | #none = if id.raw < 0 || id.raw >= interner.entries.len { #none } else {
+  e = interner.entries[id.raw]
+    else #outOfBounds -> InternedEntry(
+      name: SymId(raw: 0),
+      list: 0,
+      len: 0,
+      second_list: -1,
+      second_len: 0,
+      next_same_hash: -1,
+    );
+  first = ChainSlice(list_id: e.list, defs: overload_list_slice(interner, e.list, e.len));
+  second: ChainSlice | #none = if e.second_list >= 0 {
+    ChainSlice(list_id: e.second_list, defs: overload_list_slice(interner, e.second_list, e.second_len))
+  } else { #none };
+  (first, second)
+};
+
+/// Borrows a zero-copy `CandidateView` for [id] in [interner] (`O(1)`).
+///
+/// ## Params
+/// - [interner]: Active `OverloadInterner`.
+/// - [id]: Overload-set handle.
+///
+/// ## Returns
+/// `CandidateView`, or `#none` when missing.
+overload_candidates_of(interner: OverloadInterner, id: OverloadSetId) -> CandidateView
+  | #none = match overload_entry_chains(interner, id) {
+  #none -> #none,
+  pair -> {
+    s2 = match pair[1] { #none -> [], c2 -> c2.defs };
+    candidate_view_new(pair[0].defs, s2)
+  },
+};
+
+/// Materializes an `OverloadSet` snapshot by handle [id].
+///
+/// ## Params
+/// - [interner]: Active `OverloadInterner`.
+/// - [id]: Overload-set handle.
+///
+/// ## Returns
+/// Owned `OverloadSet`, or `#none`.
+overload_interner_get(interner: OverloadInterner, id: OverloadSetId) -> OverloadSet | #none = if id.raw < 0
+  || id.raw >= interner.entries.len { #none } else {
+  e = interner.entries[id.raw]
+    else #outOfBounds -> InternedEntry(
+      name: SymId(raw: 0),
+      list: 0,
+      len: 0,
+      second_list: -1,
+      second_len: 0,
+      next_same_hash: -1,
+    );
+  match overload_candidates_of(interner, id) {
+    #none -> #none,
+    view -> OverloadSet(name: e.name, candidates: CandidateSlice(defs: candidate_view_to_raw_vec(view))),
+  }
+};
+
+/// Consumes [interner] and converts it into an immutable [OverloadArena] in `O(n)`.
+///
+/// ## Params
+/// - [interner]: Completed `OverloadInterner`.
+///
+/// ## Returns
+/// Flat [OverloadArena].
+overload_into_arena(interner: OverloadInterner) -> OverloadArena {
+  // Freeze each interned candidate chain into the arena's chain table.
+  chains = loop i {
+    initial .out: [[int]] = [];
+    while i < interner.chains.len;
+    c = interner.chains[i] else #outOfBounds -> CandidateChain(defs: [], hashes: []);
+    out' = out.push(c.defs);
+  }.out;
+  // Copy each interned overload entry into an `ArenaEntry`, keeping its index.
+  entries = loop i {
+    initial .out: [ArenaEntry] = [];
+    while i < interner.entries.len;
+    e = interner.entries[i]
+      else #outOfBounds -> InternedEntry(
+        name: SymId(raw: 0),
+        list: 0,
+        len: 0,
+        second_list: -1,
+        second_len: 0,
+        next_same_hash: -1,
+      );
+    out' = out.push(
+      ArenaEntry(
+        name: e.name,
+        list: e.list,
+        len: e.len,
+        second_list: e.second_list,
+        second_len: e.second_len,
+      ),
+    );
+  }.out;
+  OverloadArena(chains:, entries:)
+}
+
+/// Borrows an [OverloadSetView] from [arena] by handle [id] in `O(1)`.
+///
+/// ## Params
+/// - [arena]: Immutable overload arena.
+/// - [id]: Overload-set handle.
+///
+/// ## Returns
+/// [OverloadSetView], or `#none` when out of bounds.
+overload_arena_get(arena: OverloadArena, id: OverloadSetId) -> OverloadSetView | #none = if id.raw < 0
+  || id.raw >= arena.entries.len { #none } else {
+  e = arena.entries[id.raw]
+    else #outOfBounds -> ArenaEntry(name: SymId(raw: 0), list: 0, len: 0, second_list: -1, second_len: 0);
+  c1: [int] = arena.chains[e.list] else #outOfBounds -> [];
+  s1 = c1.slice(0, if e.len < c1.len then e.len else c1.len);
+  s2 = if e.second_list >= 0 {
+    c2: [int] = arena.chains[e.second_list] else #outOfBounds -> [];
+    c2.slice(0, if e.second_len < c2.len then e.second_len else c2.len)
+  } else { [] };
+  OverloadSetView(name: e.name, candidates: candidate_view_new(s1, s2))
+};
+
+/// Borrows a `CandidateView` from [arena] for [id], returning empty view when missing.
+///
+/// ## Params
+/// - [arena]: Immutable overload arena.
+/// - [id]: Overload-set handle.
+///
+/// ## Returns
+/// Zero-copy `CandidateView`.
+overload_arena_candidates_of(
+  arena: OverloadArena,
+  id: OverloadSetId,
+) -> CandidateView = match overload_arena_get(arena, id) {
+  #none -> candidate_view_empty(),
+  v -> v.candidates,
+};

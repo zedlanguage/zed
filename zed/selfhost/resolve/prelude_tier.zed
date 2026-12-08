@@ -1,0 +1,307 @@
+//! Tier-4 prelude unit reachability, prelude-first compilation ordering, and Tier-4 prelude export binding
+//! for `WalkCtx` (`zed/selfhost/resolve/`).
+//!
+//! Mirrors `UnitPreludeSource`, `collect_prelude_reach`, `order_prelude_first`, `bind_unit_prelude_tier`,
+//! `bind_config_unit_prelude`, and `bind_explicit_prelude_units` from
+//! `crates/zed-resolve/src/prelude_load.rs` 1-to-1, cleanly decoupled from `prelude_load.zed` so `walk.zed`
+//! and `lookup.zed` have zero circular dependencies.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.model.{DefId, UnitId};
+
+import resolve.prelude.{PreludeConfig};
+
+import resolve.scopes.{
+  env_bind_existing_type,
+  env_bind_existing_value,
+  env_define_type,
+  env_define_value,
+  env_register_method,
+};
+
+import resolve.scopes_core.{
+  env_is_bound_in_current_scope,
+  env_is_type_bound_in_current_scope,
+  env_is_unit_bound_in_current_scope,
+};
+
+import resolve.unit_exports.{
+  ImportSpec,
+  exports_is_method,
+  exports_is_overloadable,
+  exports_public_types,
+  exports_public_values,
+};
+
+import resolve.units.{UnitGraph, unit_graph_get, unit_graph_lookup_path};
+
+import resolve.walk_ctx.{WalkCtx};
+
+import span.types.{span_synthetic};
+
+/// Source of Tier-4 prelude exports bound before a unit's import tier (`design/04-03 §5.2`).
+///
+/// ## Variants
+/// - [#preludeUnits]: Explicit compiled prelude units whose public exports bind at Tier 4.
+/// - [#preludeConfig]: Embedded/configured `PreludeConfig` unit exports.
+/// - [#preludeNone]: No extra Tier-4 unit exports (used while resolving prelude units themselves).
+type UnitPreludeSource = #preludeUnits([UnitId]) | #preludeConfig(PreludeConfig) | #preludeNone;
+
+/// Computes the transitive closure of [prelude_units] and all units they import in [graph].
+///
+/// Units in the returned set are compiled before regular workspace units and do not receive their own exports
+/// re-injected at Tier 4.
+///
+/// ## Params
+/// - [graph]: Workspace `UnitGraph`.
+/// - [prelude_units]: Explicit Tier-4 prelude `UnitId`s.
+///
+/// ## Returns
+/// Set of raw `UnitId`s reachable from [prelude_units].
+collect_prelude_reach(graph: UnitGraph, prelude_units: [UnitId]) -> Set(int) {
+  // Seed BFS queue and reachability set with unique explicit prelude unit IDs.
+  seeded = loop i {
+    initial .reach: Set(int) = Set();
+    initial .q: [int] = [];
+    while i < prelude_units.len;
+    uid = prelude_units[i] else #outOfBounds -> UnitId(raw: -1);
+    if uid.raw >= 0 && !reach.contains(uid.raw) {
+      reach' = reach.insert(uid.raw);
+      q' = q.push(uid.raw);
+    };
+  };
+  dummy_spec = ImportSpec(path: [], target: #impUnit(-1), pin: -1, span: span_synthetic());
+  // BFS over each reachable unit's imports to include transitive prelude dependencies.
+  loop {
+    initial .reach = seeded.reach;
+    initial .q = seeded.q;
+    initial head = 0;
+    while head < q.len;
+    uid = UnitId(raw: get_int(q, head, -1));
+    step = match unit_graph_get(graph, uid) {
+      #none -> (reach, q),
+      info -> {
+        imps: [ImportSpec] = info.imports;
+        s = loop k {
+          initial .r = reach;
+          initial .cq = q;
+          while k < imps.len;
+          spec: ImportSpec = imps[k] else #outOfBounds -> dummy_spec;
+          dep_raw = match unit_graph_lookup_path(graph, spec.path) { #none -> -1, dep -> dep.raw };
+          if dep_raw >= 0 && !r.contains(dep_raw) {
+            r' = r.insert(dep_raw);
+            cq' = cq.push(dep_raw);
+          };
+        };
+        (s.r, s.cq)
+      },
+    };
+    reach' = step[0];
+    q' = step[1];
+    head' = head + 1;
+  }.reach
+}
+
+/// Stable-partitions topological order [raw_order] so units in [prelude_reach] come first.
+///
+/// ## Params
+/// - [raw_order]: Dependency-first topological `[UnitId]` order.
+/// - [prelude_reach]: Set of raw `UnitId`s belonging to the prelude closure.
+///
+/// ## Returns
+/// Partitioned `[UnitId]` compilation order.
+order_prelude_first(raw_order: [UnitId], prelude_reach: Set(int)) -> [UnitId] = if prelude_reach.len == 0 {
+  raw_order
+} else {
+  pre = loop i {
+    initial .out: [UnitId] = [];
+    while i < raw_order.len;
+    uid = raw_order[i] else #outOfBounds -> UnitId(raw: 0);
+    if prelude_reach.contains(uid.raw) {
+      out' = out.push(uid);
+    };
+  }.out;
+  loop i {
+    initial .out = pre;
+    while i < raw_order.len;
+    uid = raw_order[i] else #outOfBounds -> UnitId(raw: 0);
+    if !prelude_reach.contains(uid.raw) {
+      out' = out.push(uid);
+    };
+  }.out
+};
+
+/// Binds embedded/configured `PreludeConfig` unit types, structs, and values at Tier 4.
+///
+/// ## Params
+/// - [ctx]: Active resolver context (inside the unit's Tier-4 `#skPrelude` scope).
+/// - [cfg]: `PreludeConfig` listing `unit_types`, `unit_structs`, and `unit_values`.
+///
+/// ## Returns
+/// Updated `WalkCtx` with `prelude_struct_defs` populated for struct constructors.
+bind_config_unit_prelude(ctx: WalkCtx, cfg: PreludeConfig) -> WalkCtx {
+  sp = span_synthetic();
+  c1 = loop i {
+    initial .c = ctx;
+    while i < cfg.unit_types.len;
+    ty_sym = cfg.unit_types[i] else #outOfBounds -> SymId(raw: 0);
+    if !env_is_type_bound_in_current_scope(c.env, ty_sym) {
+      c' = match env_define_type(c.env, ty_sym, #dkPrelude(false), #visPublic, sp, true) {
+        #defOk(env2, _) -> c with { env = env2 },
+        #defErr(env2, _) -> c with { env = env2 },
+      };
+    };
+  }.c;
+  c2 = loop i {
+    initial .c = c1;
+    while i < cfg.unit_structs.len;
+    st_sym = cfg.unit_structs[i] else #outOfBounds -> SymId(raw: 0);
+    if !env_is_type_bound_in_current_scope(c.env, st_sym) {
+      c' = match env_define_type(c.env, st_sym, #dkPrelude(false), #visPublic, sp, true) {
+        #defOk(env2, def_id) -> c with {
+          env = env2,
+          prelude_struct_defs = c.prelude_struct_defs.insert(def_id.raw),
+        },
+        #defErr(env2, _) -> c with { env = env2 },
+      };
+    };
+  }.c;
+  loop i {
+    initial .c = c2;
+    while i < cfg.unit_values.len;
+    val_sym = cfg.unit_values[i] else #outOfBounds -> SymId(raw: 0);
+    if !env_is_bound_in_current_scope(c.env, val_sym) && !env_is_unit_bound_in_current_scope(c.env, val_sym) {
+      c' = match env_define_value(c.env, val_sym, #dkPrelude(true), #visPublic, sp, true, true) {
+        #defOk(env2, _) -> c with { env = env2 },
+        #defErr(env2, _) -> c with { env = env2 },
+      };
+    };
+  }.c
+}
+
+/// Collects value and type symbols already bound in the current scope prior to prelude units.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [prelude_units]: Explicit prelude `UnitId`s.
+///
+/// ## Returns
+/// Pair `(blocked_val_syms, blocked_type_syms)` as sets of raw `SymId`s.
+local collect_blocked_prelude_syms(ctx: WalkCtx, prelude_units: [UnitId]) -> (Set(int), Set(int)) {
+  empty_ds: [DefId] = [];
+  res = loop i {
+    initial .bvals: Set(int) = Set();
+    initial .btys: Set(int) = Set();
+    while i < prelude_units.len;
+    pid = prelude_units[i] else #outOfBounds -> UnitId(raw: -1);
+    step = match unit_graph_get(ctx.units, pid) {
+      #none -> (bvals, btys),
+      info -> {
+        pvals = exports_public_values(info.exports);
+        bv2 = loop j {
+          initial .bv = bvals;
+          while j < pvals.len;
+          pair = pvals[j] else #outOfBounds -> (SymId(raw: 0), empty_ds);
+          nm = pair[0];
+          if env_is_bound_in_current_scope(ctx.env, nm) || env_is_unit_bound_in_current_scope(ctx.env, nm) {
+            bv' = bv.insert(nm.raw);
+          };
+        }.bv;
+        ptys = exports_public_types(info.exports);
+        bt2 = loop j {
+          initial .bt = btys;
+          while j < ptys.len;
+          pair = ptys[j] else #outOfBounds -> (SymId(raw: 0), DefId(raw: 0));
+          if env_is_type_bound_in_current_scope(ctx.env, pair[0]) {
+            bt' = bt.insert(pair[0].raw);
+          };
+        }.bt;
+        (bv2, bt2)
+      },
+    };
+    bvals' = step[0];
+    btys' = step[1];
+  };
+  (res.bvals, res.btys)
+}
+
+/// Binds public value, method, and type exports of [prelude_units] into Tier 4 of [ctx].
+///
+/// Mirrors `bind_explicit_prelude_units` in `crates/zed-resolve/src/prelude_load.rs`: skips symbols already
+/// bound in the current Tier-4 scope while merging overloadable prelude functions across explicit prelude
+/// units and registering UFCS methods.
+///
+/// ## Params
+/// - [ctx]: Active resolver context (positioned inside the Tier-4 `#skPrelude` scope).
+/// - [prelude_units]: Compiled prelude unit handles registered in `ctx.units`.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+bind_prelude_unit_exports(ctx: WalkCtx, prelude_units: [UnitId]) -> WalkCtx {
+  blocked = collect_blocked_prelude_syms(ctx, prelude_units);
+  bvals = blocked[0];
+  btys = blocked[1];
+  sp = span_synthetic();
+  empty_ds: [DefId] = [];
+  loop i {
+    initial .c = ctx;
+    while i < prelude_units.len;
+    pid = prelude_units[i] else #outOfBounds -> UnitId(raw: -1);
+    c' = match unit_graph_get(c.units, pid) {
+      #none -> c,
+      info -> {
+        pvals = exports_public_values(info.exports);
+        c1 = loop j {
+          initial .cv = c;
+          while j < pvals.len;
+          pair = pvals[j] else #outOfBounds -> (SymId(raw: 0), empty_ds);
+          nm = pair[0];
+          defs: [DefId] = pair[1];
+          if !bvals.contains(nm.raw) {
+            cv' = loop k {
+              initial .cd = cv;
+              while k < defs.len;
+              orig_def = defs[k] else #outOfBounds -> DefId(raw: 0);
+              ov = exports_is_overloadable(info.exports, orig_def);
+              cd' = match env_bind_existing_value(cd.env, nm, orig_def, sp, ov) {
+                #bindOk(env2) -> if exports_is_method(info.exports, orig_def) {
+                  cd with { env = env_register_method(env2, nm, orig_def) }
+                } else { cd with { env = env2 } },
+                #bindErr(env2, _) -> cd with { env = env2 },
+              };
+            }.cd;
+          };
+        }.cv;
+        ptys = exports_public_types(info.exports);
+        loop j {
+          initial .ct = c1;
+          while j < ptys.len;
+          pair = ptys[j] else #outOfBounds -> (SymId(raw: 0), DefId(raw: 0));
+          if !btys.contains(pair[0].raw) && !env_is_type_bound_in_current_scope(ct.env, pair[0]) {
+            ct' = match env_bind_existing_type(ct.env, pair[0], pair[1], sp) {
+              #bindOk(env2) -> ct with { env = env2 },
+              #bindErr(env2, _) -> ct with { env = env2 },
+            };
+          };
+        }.ct
+      },
+    };
+  }.c
+}
+
+/// Binds the appropriate Tier-4 prelude exports selected by [source] into [ctx].
+///
+/// ## Params
+/// - [ctx]: Active resolver context (positioned inside the unit's Tier-4 `#skPrelude` scope).
+/// - [source]: Active [UnitPreludeSource].
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+bind_unit_prelude_tier(ctx: WalkCtx, source: UnitPreludeSource) -> WalkCtx = match source {
+  #preludeNone -> ctx,
+  #preludeConfig(cfg) -> bind_config_unit_prelude(ctx, cfg),
+  #preludeUnits(pids) -> bind_prelude_unit_exports(ctx, pids),
+};

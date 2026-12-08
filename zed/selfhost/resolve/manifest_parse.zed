@@ -1,0 +1,393 @@
+//! Field-level parsing helpers for `zed.manifest` (`grants`, `options`, `libraries`, dotted unit names,
+//! string literal unescaping, and typo key suggestions).
+//!
+//! Mirrors `crates/zed-resolve/src/manifest_parse.rs` 1-to-1.
+
+import resolve.deps.intern.{SymId, interner_intern, interner_new, interner_resolve, sym_set_new};
+
+import resolve.deps.spelling.{SpellingSuggestion, spelling_index_insert, spelling_index_new, spelling_query};
+
+import resolve.deps.str_decode.{decode_string_literal};
+
+import resolve.deps.text.{
+  is_ascii_digit,
+  is_ascii_lower,
+  str_byte,
+  str_split_byte,
+  str_split_once_byte,
+  str_strip_prefix,
+  str_strip_suffix,
+  str_trim,
+};
+
+import resolve.manifest_model.{
+  Capability,
+  CapabilityParseError,
+  GrantEntry,
+  LibraryEntry,
+  ManifestError,
+  PackageManifest,
+  cap_set_insert,
+  capability_parse,
+  capability_parse_error_display,
+  is_valid_zed_name,
+  manifest_keys,
+};
+
+import span.types.{Span};
+
+/// Structured error returned when validating a dotted unit path (`a.b.c`).
+///
+/// ## Variants
+/// - [#pathErrEmpty]: Unit path string was empty or whitespace-only.
+/// - [#pathErrInvalidSegment]: One dot-separated segment `(segment, full_path)` was invalid.
+type PathParseError = #pathErrEmpty | #pathErrInvalidSegment(Utf8String, Utf8String);
+
+/// Formats a [PathParseError] matching Rust `Display` output.
+///
+/// ## Params
+/// - [err]: Path parse error.
+///
+/// ## Returns
+/// Formatted error message.
+path_parse_error_display(err: PathParseError) -> Utf8String = match err {
+  #pathErrEmpty -> "empty unit path",
+  #pathErrInvalidSegment(seg, path) -> "invalid unit path segment `" ++ seg ++ "` in `" ++ path ++ "`",
+};
+
+/// Structured error returned when parsing a manifest `grants` specification.
+///
+/// ## Variants
+/// - [#grantsErrMissingColon]: Grant entry lacked `:` separator.
+/// - [#grantsErrPath]: Grant entry had invalid target unit path.
+/// - [#grantsErrCap]: Grant entry contained an invalid capability token.
+/// - [#grantsErrNoCaps]: Grant entry listed zero capabilities after `:`.
+type GrantsParseError = #grantsErrMissingColon(Utf8String)
+  | #grantsErrPath(PathParseError)
+  | #grantsErrCap(CapabilityParseError)
+  | #grantsErrNoCaps(Utf8String);
+
+/// Formats a [GrantsParseError] matching Rust `Display` output.
+///
+/// ## Params
+/// - [err]: Grants parse error.
+///
+/// ## Returns
+/// Formatted error message.
+grants_parse_error_display(err: GrantsParseError) -> Utf8String = match err {
+  #grantsErrMissingColon(e) -> "missing `:` in grant entry `" ++ e ++ "`",
+  #grantsErrPath(pe) -> path_parse_error_display(pe),
+  #grantsErrCap(ce) -> capability_parse_error_display(ce),
+  #grantsErrNoCaps(t) -> "grant entry for `" ++ t ++ "` lists no capabilities",
+};
+
+/// Validates a dotted unit path string (`geometry.shapes`).
+///
+/// ## Params
+/// - [raw]: Candidate dotted unit path.
+///
+/// ## Returns
+/// `#pathOk([Utf8String])` or `#pathErr(PathParseError)`.
+parse_dotted_name(raw: Utf8String) -> #pathOk([Utf8String]) | #pathErr(PathParseError) {
+  trimmed = str_trim(raw);
+  if trimmed.byte_len == 0 { #pathErr(#pathErrEmpty) } else {
+    parts = str_split_byte(trimmed, 46);
+    res = loop i {
+      initial .segs: [Utf8String] = [];
+      initial .has_err = false;
+      initial .bad = "";
+      while i < parts.len && !has_err;
+      p = parts[i] else #outOfBounds -> "";
+      if !is_valid_zed_name(p) {
+        has_err' = true;
+        bad' = p;
+      } else {
+        segs' = segs.push(p);
+      };
+    };
+    if res.has_err { #pathErr(#pathErrInvalidSegment(res.bad, trimmed)) } else { #pathOk(res.segs) }
+  }
+}
+
+/// Parses a `grants = "pkg.a: stdio, foreign(c); pkg.b: fs;"` string.
+///
+/// ## Params
+/// - [input]: Unescaped `grants` string value.
+/// - [span]: Span of the `grants` binding.
+///
+/// ## Returns
+/// `#grantsOk([GrantEntry])` or `#grantsErr(GrantsParseError)`.
+parse_grants_str(input: Utf8String, span: Span) -> #grantsOk([GrantEntry]) | #grantsErr(GrantsParseError) {
+  raw_entries = str_split_byte(input, 59);
+  res = loop i {
+    initial .entries: [GrantEntry] = [];
+    initial .has_err = false;
+    initial .err: GrantsParseError = #grantsErrMissingColon("");
+    while i < raw_entries.len && !has_err;
+    entry = str_trim(raw_entries[i] else #outOfBounds -> "");
+    if entry.byte_len > 0 {
+      match str_split_once_byte(entry, 58) {
+        #none -> {
+          has_err' = true;
+          err' = #grantsErrMissingColon(entry);
+        },
+        pair -> {
+          lhs = str_trim(pair[0]);
+          rhs = pair[1];
+          match parse_dotted_name(lhs) {
+            #pathErr(pe) -> {
+              has_err' = true;
+              err' = #grantsErrPath(pe);
+            },
+            #pathOk(target) -> {
+              toks = str_split_byte(rhs, 44);
+              parsed_caps = loop j {
+                initial .cs: [Capability] = [];
+                initial .c_bad = false;
+                initial .c_err: CapabilityParseError = #capErrEmpty;
+                while j < toks.len && !c_bad;
+                tok = toks[j] else #outOfBounds -> "";
+                match capability_parse(tok) {
+                  #capErr(ce) -> {
+                    c_bad' = true;
+                    c_err' = ce;
+                  },
+                  #capOk(c) -> {
+                    cs' = cap_set_insert(cs, c);
+                  },
+                };
+              };
+              if parsed_caps.c_bad {
+                has_err' = true;
+                err' = #grantsErrCap(parsed_caps.c_err);
+              } else if parsed_caps.cs.len == 0 {
+                has_err' = true;
+                err' = #grantsErrNoCaps(lhs);
+              } else {
+                entries' = entries.push(GrantEntry(target:, capabilities: parsed_caps.cs, span:));
+              };
+            },
+          };
+        },
+      };
+    };
+  };
+  if res.has_err then #grantsErr(res.err) else #grantsOk(res.entries)
+}
+
+/// Parses a comma-separated `options = "fast, counting";` manifest string.
+///
+/// ## Params
+/// - [input]: Unescaped `options` string value.
+///
+/// ## Returns
+/// `#optsOk([Utf8String])` or `#optsErr(Utf8String)`.
+parse_options_str(input: Utf8String) -> #optsOk([Utf8String]) | #optsErr(Utf8String) = if str_trim(
+  input,
+).byte_len
+  == 0 { #optsOk([]) } else {
+  parts = str_split_byte(input, 44);
+  res = loop i {
+    initial .out: [Utf8String] = [];
+    initial seen: Set(Utf8String) = Set();
+    initial .has_err = false;
+    initial .msg = "";
+    while i < parts.len && !has_err;
+    name = str_trim(parts[i] else #outOfBounds -> "");
+    if !is_valid_zed_name(name) {
+      has_err' = true;
+      msg' = "invalid build option name `" ++ name ++ "`";
+    } else if seen.contains(name) {
+      has_err' = true;
+      msg' = "duplicate build option `" ++ name ++ "`";
+    } else {
+      seen' = seen.insert(name);
+      out' = out.push(name);
+    };
+  };
+  if res.has_err then #optsErr(res.msg) else #optsOk(res.out)
+};
+
+/// Parses a `libraries = "sqlite: x86_64-linux = libsqlite3.so;"` manifest string.
+///
+/// ## Params
+/// - [input]: Unescaped `libraries` string value.
+/// - [span]: Span of the `libraries` binding.
+///
+/// ## Returns
+/// `#libsOk([LibraryEntry])` or `#libsErr(Utf8String)`.
+parse_libraries_str(input: Utf8String, span: Span) -> #libsOk([LibraryEntry]) | #libsErr(Utf8String) {
+  raw_entries = str_split_byte(input, 59);
+  res = loop i {
+    initial .entries: [LibraryEntry] = [];
+    initial .has_err = false;
+    initial .msg = "";
+    while i < raw_entries.len && !has_err;
+    entry = str_trim(raw_entries[i] else #outOfBounds -> "");
+    if entry.byte_len > 0 {
+      match str_split_once_byte(entry, 58) {
+        #none -> {
+          has_err' = true;
+          msg' = "missing `:` in library entry `" ++ entry ++ "`";
+        },
+        pair -> {
+          lib_name = str_trim(pair[0]);
+          rhs = pair[1];
+          if !is_valid_zed_name(lib_name) {
+            has_err' = true;
+            msg' = "invalid library name `" ++ lib_name ++ "`";
+          } else if lib_name == "c" {
+            has_err' = true;
+            msg' = "library name `c` is reserved for the target C runtime";
+          } else {
+            pairs = str_split_byte(rhs, 44);
+            tp = loop j {
+              initial .targets: Map(Utf8String, Utf8String) = Map();
+              initial .t_err = false;
+              initial .t_msg = "";
+              while j < pairs.len && !t_err;
+              p = str_trim(pairs[j] else #outOfBounds -> "");
+              match str_split_once_byte(p, 61) {
+                #none -> {
+                  t_err' = true;
+                  t_msg' = "missing `=` in target mapping `" ++ p ++ "`";
+                },
+                kv -> {
+                  tgt = str_trim(kv[0]);
+                  file = str_trim(kv[1]);
+                  if tgt.byte_len == 0 || file.byte_len == 0 {
+                    t_err' = true;
+                    t_msg' = "empty target or library file in `" ++ p ++ "`";
+                  } else if targets.contains(tgt) {
+                    t_err' = true;
+                    t_msg' = "duplicate target `" ++ tgt ++ "` for library `" ++ lib_name ++ "`";
+                  } else {
+                    targets' = targets.set(tgt, file);
+                  };
+                },
+              };
+            };
+            if tp.t_err {
+              has_err' = true;
+              msg' = tp.t_msg;
+            } else {
+              entries' = entries.push(LibraryEntry(name: lib_name, targets: tp.targets, span:));
+            };
+          };
+        },
+      };
+    };
+  };
+  if res.has_err then #libsErr(res.msg) else #libsOk(res.entries)
+}
+
+/// Unquotes and unescapes a lexed Zed string literal token (`"..."` or `"""..."""`).
+///
+/// ## Params
+/// - [raw]: Raw string literal lexeme including surrounding quotes.
+///
+/// ## Returns
+/// `#strOk(Utf8String)` or `#strErr(Utf8String)`.
+unescape_zed_string(raw: Utf8String) -> #strOk(Utf8String) | #strErr(Utf8String) {
+  is_triple = raw.byte_len >= 6
+    && match str_strip_prefix(raw, "\"\"\"") { #none -> false, _ -> true }
+    && match str_strip_suffix(raw, "\"\"\"") { #none -> false, _ -> true };
+  is_quoted = raw.byte_len >= 2 && str_byte(raw, 0) == 34 && str_byte(raw, raw.byte_len - 1) == 34;
+  if !is_triple && !is_quoted { #strErr("malformed string literal `" ++ raw ++ "`") } else {
+    match decode_string_literal(raw) {
+      #none -> #strErr("unterminated escape sequence in string literal"),
+      decoded -> #strOk(decoded),
+    }
+  }
+}
+
+/// Returns `true` when [s] matches `[a-z][a-z0-9]*`.
+///
+/// ## Params
+/// - [s]: Candidate `cprefix` string.
+///
+/// ## Returns
+/// `true` iff valid lowercase ASCII prefix.
+is_valid_cprefix(s: Utf8String) -> bool = if s.byte_len == 0 || !is_ascii_lower(str_byte(s, 0)) {
+  false
+} else {
+  loop {
+    initial i = 1;
+    initial .ok = true;
+    while i < s.byte_len && ok;
+    b = str_byte(s, i);
+    if !(is_ascii_lower(b) || is_ascii_digit(b)) {
+      ok' = false;
+    };
+    i' = i + 1;
+  }.ok
+};
+
+/// Suggests the single nearest valid manifest key for unknown key [query], if any.
+///
+/// ## Params
+/// - [query]: Unknown manifest key name.
+///
+/// ## Returns
+/// Pair `(has_suggestion, suggested_key)`.
+suggest_manifest_key(query: Utf8String) -> (bool, Utf8String) {
+  ks = manifest_keys();
+  built = loop i {
+    initial .it = interner_new();
+    initial .idx = spelling_index_new();
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> "";
+    r = interner_intern(it, k);
+    it' = r[0];
+    idx' = spelling_index_insert(idx, r[0], r[1]);
+  };
+  hits = spelling_query(built.idx, built.it, query, 1, false, false, sym_set_new());
+  if hits.len == 0 { (false, "") } else {
+    h = hits[0] else #outOfBounds -> SpellingSuggestion(sym: SymId(raw: 0), distance: 1, kind: #oneEdit);
+    match interner_resolve(built.it, h.sym) { #none -> (false, ""), name -> (true, name) }
+  }
+}
+
+/// Applies one validated `(key, value)` manifest entry to [manifest] or appends a `ManifestError`.
+///
+/// ## Params
+/// - [manifest]: Manifest accumulator.
+/// - [key]: Validated manifest key name.
+/// - [value]: Unescaped string literal value.
+/// - [span]: Declaration source span.
+/// - [errors]: Accumulated manifest errors.
+///
+/// ## Returns
+/// Pair `(updated_manifest, updated_errors)`.
+apply_manifest_field(
+  manifest: PackageManifest,
+  key: Utf8String,
+  value: Utf8String,
+  span: Span,
+  errors: [ManifestError],
+) -> (PackageManifest, [ManifestError]) = if key == "prelude" {
+  match parse_dotted_name(value) {
+    #pathOk(segs) -> (manifest with { has_prelude = true, prelude = segs }, errors),
+    #pathErr(_) -> (manifest, errors.push(#mErrInvalidPrelude(value, span))),
+  }
+} else if key == "grants" {
+  match parse_grants_str(value, span) {
+    #grantsOk(entries) -> (manifest with { grants = entries }, errors),
+    #grantsErr(err) -> (manifest, errors.push(#mErrInvalidGrant(grants_parse_error_display(err), span))),
+  }
+} else if key == "compiler" { (manifest with { has_compiler = true, compiler = value }, errors) } else if key
+  == "version" { (manifest with { has_version = true, version = value }, errors) } else if key == "options" {
+  match parse_options_str(value) {
+    #optsOk(opts) -> (manifest with { options = opts }, errors),
+    #optsErr(detail) -> (manifest, errors.push(#mErrInvalidOption(detail, span))),
+  }
+} else if key == "cprefix" {
+  if is_valid_cprefix(value) { (manifest with { has_cprefix = true, cprefix = value }, errors) } else {
+    (manifest, errors.push(#mErrInvalidCprefix(value, span)))
+  }
+} else if key == "libraries" {
+  match parse_libraries_str(value, span) {
+    #libsOk(libs) -> (manifest with { libraries = libs }, errors),
+    #libsErr(detail) -> (manifest, errors.push(#mErrInvalidLibrary(detail, span))),
+  }
+} else { (manifest, errors) };

@@ -1,0 +1,308 @@
+//! Core data structures, alpha-renaming environment, and worklist items for content-addressed BLAKE3 unit
+//! export hashing.
+//!
+//! Mirrors `ExportSummary`, `LocalHashEnv`, `HashWork`, `RefCollectEnv`, `RefWork`, and `AlphaScope` from
+//! `crates/zed-resolve/src/{export_hash, export_hash_refs,export_hash_ty}.rs`.
+
+import hash.digest.{Digest};
+
+import resolve.deps.ast_ops.{AstAnnot, AstCallArg, AstParam, AstTypeArg, AstTypeParamDecl};
+
+import resolve.deps.ast_stmt.{AstBoundaryItem, AstIndexKey};
+
+import resolve.deps.ast_ty.{AstPatField};
+
+import resolve.deps.intern.{SymId};
+
+import span.types.{span_synthetic};
+
+/// Summary of a single public exported declaration for re-pin change reports.
+///
+/// ## Fields
+/// - [name]: Exported item name.
+/// - [kind]: Static kind label (`"func"`, `"method"`, `"struct"`, `"type"`, `"interface"`, `"law"`,
+///   `"proof"`, `"value"`, or `"sig"`).
+/// - [digest]: Alpha-normalized structural BLAKE3-256 `Digest` of this export.
+struct ExportSummary { name: Utf8String, kind: Utf8String, digest: Digest }
+
+/// Resolution table for local top-level helpers, unit qualifiers, and active SCC slots.
+///
+/// ## Fields
+/// - [resolved]: Completed `SymId.raw -> Digest` map for callee local helpers.
+/// - [self_sym]: Raw `SymId` of the helper currently being hashed (`-1` when absent).
+/// - [scc_slots]: Active `SymId.raw -> slot` assignment for multi-node local SCCs.
+/// - [unit_aliases]: Whole-unit import alias `SymId.raw -> dotted unit path`.
+/// - [top_non_local]: Set of non-local top-level bound `SymId.raw` identifiers.
+struct LocalHashEnv {
+  resolved: Map(int, Digest),
+  self_sym: int,
+  scc_slots: Map(int, int),
+  unit_aliases: Map(int, [SymId]),
+  top_non_local: Set(int),
+}
+
+/// `O(1)`-lookup alpha-renaming environment backed by per-symbol slot stacks and an undo trail.
+///
+/// ## Fields
+/// - [bindings]: Map from `SymId.raw` to its stack of active alpha slot indices.
+/// - [trail]: Append-only undo log of bound `SymId.raw` entries in bind order.
+/// - [scope_marks]: Stack of [trail] lengths marking each nested lexical scope boundary.
+/// - [next_slot]: Next monotonically allocated alpha slot (saturates at `u32::MAX`).
+struct AlphaScope { bindings: Map(int, [int]), trail: [int], scope_marks: [int], next_slot: int }
+
+/// Payload for `[#hwBindParam]` in [HashWork] distinguishing public vs alpha-renamed params.
+///
+/// ## Fields
+/// - [name]: Parameter symbol handle.
+/// - [public_name]: `true` when the parameter name is part of the public call interface.
+struct HashBindParam { name: SymId, public_name: bool }
+
+/// Explicit LIFO worklist item for strictly iterative AST alpha-hashing.
+///
+/// ## Variants
+/// - [#hwDecl]: Hash declaration `DeclId`.
+/// - [#hwStmt]: Hash statement `StmtId`.
+/// - [#hwExpr]: Hash expression `ExprId`.
+/// - [#hwNameRef]: Hash an identifier reference `SymId`.
+/// - [#hwType]: Hash type `TypeId`.
+/// - [#hwPat]: Hash pattern `PatId`.
+/// - [#hwBindLocal]: Bind a local symbol into [AlphaScope] and emit tag `0xA0`.
+/// - [#hwBindParam]: Bind a parameter symbol and emit tag `0x20` (named) or `0x21` (alpha).
+/// - [#hwPushScope]: Push a fresh value [AlphaScope] frame.
+/// - [#hwPopScope]: Pop the innermost value [AlphaScope] frame.
+/// - [#hwPopTypeScope]: Pop the innermost type-parameter [AlphaScope] frame.
+type HashWork = #hwDecl(int)
+  | #hwStmt(int)
+  | #hwExpr(int)
+  | #hwNameRef(SymId)
+  | #hwType(int)
+  | #hwPat(int)
+  | #hwBindLocal(SymId)
+  | #hwBindParam(HashBindParam)
+  | #hwPushScope
+  | #hwPopScope
+  | #hwPopTypeScope;
+
+/// Explicit LIFO worklist item for scope-aware local-helper symbol reference collection.
+///
+/// ## Variants
+/// - [#rwDecl]: Collect references in declaration `DeclId`.
+/// - [#rwStmt]: Collect references in statement `StmtId`.
+/// - [#rwExpr]: Collect references in expression `ExprId`.
+/// - [#rwType]: Collect references in type `TypeId`.
+/// - [#rwPat]: Collect references in pattern `PatId`.
+/// - [#rwBind]: Bind a shadowed local symbol into the collector's [AlphaScope].
+/// - [#rwPushScope]: Push a fresh lexical scope frame.
+/// - [#rwPopScope]: Pop the innermost lexical scope frame.
+type RefWork = #rwDecl(int)
+  | #rwStmt(int)
+  | #rwExpr(int)
+  | #rwType(int)
+  | #rwPat(int)
+  | #rwBind(SymId)
+  | #rwPushScope
+  | #rwPopScope;
+
+/// Read-only unit context disambiguating unshadowed unit qualifiers during reference collection.
+///
+/// ## Fields
+/// - [unit_aliases]: Whole-unit import alias `SymId.raw -> dotted unit path`.
+/// - [top_non_local]: Non-local top-level bound `SymId.raw` names.
+/// - [local_syms]: Map from top-level `local` helper `SymId.raw` to dense SCC node index.
+/// - [utf8_string_sym]: Raw `SymId` of `"Utf8String"` if interned, or `-1`.
+struct RefCollectEnv {
+  unit_aliases: Map(int, [SymId]),
+  top_non_local: Set(int),
+  local_syms: Map(int, int),
+  utf8_string_sym: int,
+}
+
+/// Constructs an empty [LocalHashEnv] with no local bindings or aliases.
+///
+/// ## Returns
+/// Empty [LocalHashEnv] (`self_sym = -1`).
+local_hash_env_empty() -> LocalHashEnv = LocalHashEnv(
+  resolved: Map(),
+  self_sym: -1,
+  scc_slots: Map(),
+  unit_aliases: Map(),
+  top_non_local: Set(),
+);
+
+/// Returns `true` iff [sym] refers to a local top-level helper in [local_env].
+///
+/// ## Params
+/// - [sym]: Candidate identifier symbol.
+/// - [local_env]: Active [LocalHashEnv].
+///
+/// ## Returns
+/// `true` when [sym] matches `self_sym`, `scc_slots`, or `resolved`.
+has_local_binding(sym: SymId, local_env: LocalHashEnv) -> bool {
+  // Check self-recursion, active SCC slot assignment, and previously resolved callee map.
+  raw = sym.raw;
+  local_env.self_sym == raw || local_env.scc_slots.contains(raw) || local_env.resolved.contains(raw)
+}
+
+/// Creates a fresh empty [AlphaScope] with root scope mark `0`.
+///
+/// ## Returns
+/// Initialized [AlphaScope].
+alpha_scope_new() -> AlphaScope = AlphaScope(bindings: Map(), trail: [], scope_marks: [0], next_slot: 0);
+
+/// Pushes a nested lexical scope mark onto [sc] in `O(1)`.
+///
+/// ## Params
+/// - [sc]: Active [AlphaScope].
+///
+/// ## Returns
+/// Updated [AlphaScope] recording `sc.trail.len`.
+alpha_push_scope(sc: AlphaScope) -> AlphaScope = sc with { scope_marks = sc.scope_marks.push(sc.trail.len) };
+
+/// Pops the innermost nested scope from [sc], undoing every binding introduced since its mark.
+///
+/// ## Params
+/// - [sc]: Active [AlphaScope].
+///
+/// ## Returns
+/// Restored [AlphaScope] (no-op if only the root mark remains).
+alpha_pop_scope(sc: AlphaScope) -> AlphaScope = if sc.scope_marks.len <= 1 {
+  // Never pop the sentinel root mark at index 0.
+  sc
+} else {
+  popped_m = sc.scope_marks.pop() else #empty -> ([], 0);
+  mark = popped_m[1];
+  // Unwind trail entries back to `mark`, popping each symbol's innermost slot stack.
+  st = loop {
+    initial .tr = sc.trail;
+    initial .bm = sc.bindings;
+    while tr.len > mark;
+    p = tr.pop() else #empty -> ([], -1);
+    sym_raw = p[1];
+    tr' = p[0];
+    bm' = match bm.get(sym_raw) {
+      #notFound -> bm,
+      stk -> {
+        ps = stk.pop() else #empty -> ([], 0);
+        bm.set(sym_raw, ps[0])
+      },
+    };
+  };
+  sc with { bindings = st.bm, trail = st.tr, scope_marks = popped_m[0] }
+};
+
+/// Binds [sym] to the next monotonic alpha slot inside [sc] in `O(1)`.
+///
+/// ## Params
+/// - [sc]: Active [AlphaScope].
+/// - [sym]: Symbol to bind.
+///
+/// ## Returns
+/// Pair `(updated_scope, assigned_slot)`.
+alpha_bind(sc: AlphaScope, sym: SymId) -> (AlphaScope, int) {
+  slot = sc.next_slot;
+  // Match Rust `u32::saturating_add(1)` saturation at `0xFFFF_FFFF`.
+  next_s = if slot < 4294967295 then slot + 1 else 4294967295;
+  cur_stk: [int] = sc.bindings.get(sym.raw) else #notFound -> [];
+  next_sc = sc with {
+    bindings = sc.bindings.set(sym.raw, cur_stk.push(slot)),
+    trail = sc.trail.push(sym.raw),
+    next_slot = next_s,
+  };
+  (next_sc, slot)
+}
+
+/// Looks up the innermost active alpha slot for [sym] in [sc], or `-1` if unbound.
+///
+/// ## Params
+/// - [sc]: Active [AlphaScope].
+/// - [sym]: Symbol to query.
+///
+/// ## Returns
+/// Non-negative alpha slot index, or `-1` when not bound in [sc].
+alpha_lookup(sc: AlphaScope, sym: SymId) -> int = match sc.bindings.get(sym.raw) {
+  #notFound -> -1,
+  stk -> if stk.len == 0 then -1 else stk[stk.len - 1] else #outOfBounds -> -1,
+};
+
+/// Appends [item] onto [HashWork] stack [w] preserving concrete `[HashWork]` element type.
+///
+/// ## Params
+/// - [w]: Active worklist stack.
+/// - [item]: Work item to push.
+///
+/// ## Returns
+/// Updated `[HashWork]` stack.
+push_hw(w: [HashWork], item: HashWork) -> [HashWork] = w.push(item);
+
+/// Appends [item] onto [RefWork] stack [w] preserving concrete `[RefWork]` element type.
+///
+/// ## Params
+/// - [w]: Active worklist stack.
+/// - [item]: Work item to push.
+///
+/// ## Returns
+/// Updated `[RefWork]` stack.
+push_rw(w: [RefWork], item: RefWork) -> [RefWork] = w.push(item);
+
+/// Returns a synthetic `AstCallArg` fallback for unreachable `#outOfBounds` handlers.
+///
+/// ## Returns
+/// Dummy `AstCallArg`.
+dummy_call_arg() -> AstCallArg = AstCallArg(label: #none, value: -1, span: span_synthetic());
+
+/// Returns a synthetic `AstAnnot` fallback for unreachable `#outOfBounds` handlers.
+///
+/// ## Returns
+/// Dummy `AstAnnot`.
+dummy_annot() -> AstAnnot = AstAnnot(
+  name: SymId(raw: 0),
+  has_parens: false,
+  args: [],
+  span: span_synthetic(),
+);
+
+/// Returns a synthetic `AstParam` fallback for unreachable `#outOfBounds` handlers.
+///
+/// ## Returns
+/// Dummy `AstParam`.
+dummy_param() -> AstParam = AstParam(
+  name: SymId(raw: 0),
+  is_pos: false,
+  ty: -1,
+  default_expr: -1,
+  span: span_synthetic(),
+);
+
+/// Returns a synthetic `AstTypeParamDecl` fallback for unreachable `#outOfBounds` handlers.
+///
+/// ## Returns
+/// Dummy `AstTypeParamDecl`.
+dummy_type_param() -> AstTypeParamDecl = AstTypeParamDecl(
+  name: SymId(raw: 0),
+  is_pos: false,
+  span: span_synthetic(),
+);
+
+/// Returns a synthetic `AstTypeArg` fallback for unreachable `#outOfBounds` handlers.
+///
+/// ## Returns
+/// Dummy `AstTypeArg`.
+dummy_type_arg() -> AstTypeArg = AstTypeArg(name: #none, ty: -1);
+
+/// Returns a synthetic `AstPatField` fallback for unreachable `#outOfBounds` handlers.
+///
+/// ## Returns
+/// Dummy `AstPatField`.
+dummy_pat_field() -> AstPatField = AstPatField(name: SymId(raw: 0), pat: -1, span: span_synthetic());
+
+/// Returns a synthetic `AstIndexKey` fallback for unreachable `#outOfBounds` handlers.
+///
+/// ## Returns
+/// Dummy `AstIndexKey`.
+dummy_index_key() -> AstIndexKey = #idxExpr(-1);
+
+/// Returns a synthetic `AstBoundaryItem` fallback for unreachable `#outOfBounds` handlers.
+///
+/// ## Returns
+/// Dummy `AstBoundaryItem`.
+dummy_boundary_item() -> AstBoundaryItem = AstBoundaryItem(keys: [], value: -1, span: span_synthetic());

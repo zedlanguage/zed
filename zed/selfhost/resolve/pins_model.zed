@@ -1,0 +1,182 @@
+//! Core `zed.pins` lockfile data types, pin kinds, and parse error variants.
+//!
+//! Mirrors `InvalidPinKind`, `PinKind`, `PinEntry`, `PinParseError`, `PinSource`, `PinMismatch`, `PinIndex`,
+//! `PinFile`, and `parse_strict_lowercase_hex` in `crates/zed-resolve/src/pins.rs` 1-to-1.
+
+import hash.digest.{Digest, digest_from_hex, digest_zero};
+
+import resolve.deps.text.{is_ascii_alnum, is_ascii_digit, str_byte};
+
+import span.types.{Span, span_synthetic};
+
+/// Structured error returned when parsing a [PinKind] token fails.
+///
+/// ## Fields
+/// - [raw]: Rejected token text.
+struct InvalidPinKind { raw: Utf8String }
+
+/// Kind tag for a line in `zed.pins`.
+///
+/// ## Variants
+/// - [#pinUnit]: Export content address of an imported unit (`"unit"`).
+/// - [#pinPrelude]: Export content address of configured prelude unit (`"prelude"`).
+/// - [#pinBytes]: Whole-package byte tree hash of a dependency (`"bytes"`).
+/// - [#pinFile]: Build-time input file content hash (`"file"`).
+/// - [#pinUnknown]: Forward-compatible unknown pin kind preserved verbatim.
+type PinKind = #pinUnit | #pinPrelude | #pinBytes | #pinFile | #pinUnknown(Utf8String);
+
+/// Returns the canonical ASCII tag string written in `zed.pins`.
+///
+/// ## Params
+/// - [kind]: Pin kind.
+///
+/// ## Returns
+/// ASCII tag string.
+pin_kind_as_str(kind: PinKind) -> Utf8String = match kind {
+  #pinUnit -> "unit",
+  #pinPrelude -> "prelude",
+  #pinBytes -> "bytes",
+  #pinFile -> "file",
+  #pinUnknown(raw) -> raw,
+};
+
+/// Returns `true` when two [PinKind] values are equal.
+///
+/// ## Params
+/// - [a]: Left kind.
+/// - [b]: Right kind.
+///
+/// ## Returns
+/// `true` iff their canonical tag strings match.
+pin_kind_eq(a: PinKind, b: PinKind) -> bool = pin_kind_as_str(a) == pin_kind_as_str(b);
+
+/// Parses a [PinKind] token, preserving unknown `[A-Za-z0-9_-]+` tokens verbatim.
+///
+/// ## Params
+/// - [raw]: Raw token string.
+///
+/// ## Returns
+/// `#pinKindOk(PinKind)` or `#pinKindErr(InvalidPinKind)`.
+pin_kind_parse(raw: Utf8String) -> #pinKindOk(PinKind) | #pinKindErr(InvalidPinKind) = if raw.byte_len == 0 {
+  #pinKindErr(InvalidPinKind(raw:))
+} else {
+  // Every byte must be ASCII alphanumeric, `_`, or `-`; `ok` turns false at the first other byte.
+  valid = loop i {
+    initial .ok = true;
+    while i < raw.byte_len && ok;
+    b = str_byte(raw, i);
+    if !(is_ascii_alnum(b) || b == 95 || b == 45) {
+      ok' = false;
+    };
+  }.ok;
+  if !valid { #pinKindErr(InvalidPinKind(raw:)) } else if raw == "unit" { #pinKindOk(#pinUnit) } else if raw
+    == "prelude" { #pinKindOk(#pinPrelude) } else if raw == "bytes" { #pinKindOk(#pinBytes) } else if raw
+    == "file" { #pinKindOk(#pinFile) } else { #pinKindOk(#pinUnknown(raw)) }
+};
+
+/// Single parsed line in a `zed.pins` lockfile.
+///
+/// ## Fields
+/// - [kind]: Pin category.
+/// - [digest]: 256-bit BLAKE3 content digest.
+/// - [key]: Target key (dotted unit path, package name, or relative file path).
+/// - [line]: One-based line number (`0` for programmatically synthesized entries).
+/// - [span]: Byte span covering this line in `zed.pins`.
+struct PinEntry { kind: PinKind, digest: Digest, key: Utf8String, line: int, span: Span }
+
+/// Returns a synthetic fallback [PinEntry] for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Dummy [PinEntry].
+dummy_pin_entry() -> PinEntry = PinEntry(
+  kind: #pinUnit,
+  digest: digest_zero(),
+  key: "",
+  line: 0,
+  span: span_synthetic(),
+);
+
+/// Structured parse error emitted when reading a malformed `zed.pins` file.
+///
+/// ## Variants
+/// - [#pinErrMalformed]: `(line, span, detail)` when line did not match `<kind> <hex> <key>`.
+/// - [#pinErrInvalidDigest]: `(line, span, raw)` when digest was not 64 lowercase hex digits.
+/// - [#pinErrDuplicate]: `(kind, key, first_line, second_line, span)` on duplicate `(kind, key)`.
+type PinParseError = #pinErrMalformed(int, Span, Utf8String)
+  | #pinErrInvalidDigest(int, Span, Utf8String)
+  | #pinErrDuplicate(PinKind, Utf8String, int, int, Span);
+
+/// Returns the source `Span` of [err].
+///
+/// ## Params
+/// - [err]: Pin parse error.
+///
+/// ## Returns
+/// Source `Span`.
+pin_parse_error_span(err: PinParseError) -> Span = match err {
+  #pinErrMalformed(_, sp, _) -> sp,
+  #pinErrInvalidDigest(_, sp, _) -> sp,
+  #pinErrDuplicate(_, _, _, _, sp) -> sp,
+};
+
+/// Where a stale or tampered pin originated.
+///
+/// ## Variants
+/// - [#pinSourceInline]: Inline `import foo.bar @hash("...");` annotation.
+/// - [#pinSourceFile]: Entry in the `zed.pins` lockfile.
+type PinSource = #pinSourceInline | #pinSourceFile;
+
+/// Mismatch or tamper finding comparing a pinned digest against actual content.
+///
+/// ## Fields
+/// - [kind]: Pin category.
+/// - [key]: Target key.
+/// - [has_expected]: `false` when strict verification found an unpinned target.
+/// - [expected]: Expected pinned digest when [has_expected] is `true`.
+/// - [actual]: Freshly computed BLAKE3 digest.
+/// - [span]: Source span of the pin or import statement.
+/// - [source]: Origin ([PinSource]).
+struct PinMismatch {
+  kind: PinKind,
+  key: Utf8String,
+  has_expected: bool,
+  expected: Digest,
+  actual: Digest,
+  span: Span,
+  source: PinSource,
+}
+
+/// Lookup-only `O(1)` index over a [PinFile].
+///
+/// ## Fields
+/// - [by_key]: Lookup map from `(kind_str, key)` to entry index in `PinFile.entries`.
+/// - [entries]: Backed entry array.
+struct PinIndex { by_key: Map((Utf8String, Utf8String), int), entries: [PinEntry] }
+
+/// Parsed and canonically serializable `zed.pins` lockfile.
+///
+/// ## Fields
+/// - [entries]: Entries stored in canonical `(kind_str, key)` order.
+struct PinFile { entries: [PinEntry] }
+
+/// Validates and parses a strict 64-character lowercase hexadecimal digest.
+///
+/// ## Params
+/// - [raw]: Candidate hex digest string.
+///
+/// ## Returns
+/// `#hexOk(Digest)` or `#hexErr`.
+parse_strict_lowercase_hex(raw: Utf8String) -> #hexOk(Digest) | #hexErr {
+  // Reject any byte outside `0-9a-f` before delegating to `digest_from_hex`, as Rust does.
+  lower = loop i {
+    initial .ok = raw.byte_len == 64;
+    while i < raw.byte_len && ok;
+    b = str_byte(raw, i);
+    ok' = is_ascii_digit(b) || b >= 97 && b <= 102;
+  }.ok;
+  if lower then match digest_from_hex(raw) {
+    #invalidLength(_) -> #hexErr,
+    #invalidHexByte(_, _) -> #hexErr,
+    d -> #hexOk(d),
+  } else #hexErr
+}

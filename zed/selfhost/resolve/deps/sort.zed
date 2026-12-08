@@ -1,0 +1,256 @@
+//! Deterministic iterative sorting, binary search, and deduplication utilities.
+//!
+//! Provides strictly iterative `O(n log n)` bottom-up merge sorts and `O(log n)` binary search helpers over
+//! `int` and `Utf8String` arrays for `zed/selfhost/resolve/`.
+//!
+//! Port-local helper module: it models Rust standard-library operations (`slice::sort`, `binary_search`,
+//! `str` methods, `Vec` indexing), not a Zed crate, so no other port provides it.
+
+import resolve.deps.arr.{get_int, get_str};
+
+/// Binary searches sorted ascending array [xs] for [target] in `O(log n)`.
+///
+/// ## Params
+/// - [xs]: Sorted ascending integer array.
+/// - [target]: Value to locate.
+///
+/// ## Returns
+/// `[#found]` with matching index, or `[#insertAt]` with insertion position.
+binary_search_int(xs: [int], target: int) -> #found(int) | #insertAt(int) {
+  st = loop {
+    initial .lo = 0;
+    initial hi = xs.len;
+    initial .hit = -1;
+    while lo < hi && hit < 0;
+    mid = lo + (hi - lo) div 2;
+    v = get_int(xs, mid, 0);
+    if v == target {
+      hit' = mid;
+    } else if v < target {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  };
+  if st.hit >= 0 then #found(st.hit) else #insertAt(st.lo)
+}
+
+/// Inserts [val] into sorted ascending array [xs] if not already present, preserving order.
+///
+/// ## Params
+/// - [xs]: Sorted ascending unique integer array.
+/// - [val]: Value to insert.
+///
+/// ## Returns
+/// Sorted unique array containing [val].
+sorted_insert_unique_int(xs: [int], val: int) -> [int] = match binary_search_int(xs, val) {
+  #found(_) -> xs,
+  #insertAt(pos) -> {
+    // Fast path for monotonic tail append (`O(1)`).
+    if pos == xs.len { xs.push(val) } else {
+      head = xs.slice(0, pos).push(val);
+      loop i {
+        initial .out = head;
+        while i < xs.len - pos;
+        out' = out.push(get_int(xs, pos + i, 0));
+      }.out
+    }
+  },
+};
+
+/// Merges two adjacent sorted runs inside [xs] during bottom-up iterative merge sort.
+///
+/// ## Params
+/// - [xs]: Source integer array.
+/// - [lo]: Inclusive start of left run.
+/// - [mid]: Exclusive end of left run / inclusive start of right run.
+/// - [hi]: Exclusive end of right run.
+///
+/// ## Returns
+/// Merged sorted slice of length `hi - lo`.
+local merge_int_runs(xs: [int], lo: int, mid: int, hi: int) -> [int] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial .out: [int] = [];
+  while i < mid || j < hi;
+  if i < mid && (j >= hi || get_int(xs, i, 0) <= get_int(xs, j, 0)) {
+    out' = out.push(get_int(xs, i, 0));
+    i' = i + 1;
+  } else {
+    out' = out.push(get_int(xs, j, 0));
+    j' = j + 1;
+  };
+}.out;
+
+/// Sorts [xs] in ascending order using iterative bottom-up merge sort in `O(n log n)`.
+///
+/// ## Params
+/// - [xs]: Input integer array.
+///
+/// ## Returns
+/// Sorted ascending integer array.
+sort_ints(xs: [int]) -> [int] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [int] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        out' = out ++ merge_int_runs(cur, lo, mid, hi);
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Sorts and deduplicates [xs] in ascending order in `O(n log n)`.
+///
+/// ## Params
+/// - [xs]: Input integer array.
+///
+/// ## Returns
+/// Sorted unique integer array.
+sort_dedup_ints(xs: [int]) -> [int] {
+  s = sort_ints(xs);
+  loop i {
+    initial .out: [int] = [];
+    while i < s.len;
+    v = get_int(s, i, 0);
+    if i == 0 || v != get_int(s, i - 1, 0) {
+      out' = out.push(v);
+    };
+  }.out
+}
+
+/// Merges two adjacent sorted string runs inside [xs] in `O(hi - lo)`.
+///
+/// ## Params
+/// - [xs]: Source string array.
+/// - [lo]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [hi]: End of right run.
+///
+/// ## Returns
+/// Merged lexicographically sorted string array.
+local merge_str_runs(xs: [Utf8String], lo: int, mid: int, hi: int) -> [Utf8String] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial .out: [Utf8String] = [];
+  while i < mid || j < hi;
+  a = get_str(xs, i, "");
+  b = get_str(xs, j, "");
+  if i < mid && (j >= hi || a <= b) {
+    out' = out.push(a);
+    i' = i + 1;
+  } else {
+    out' = out.push(b);
+    j' = j + 1;
+  };
+}.out;
+
+/// Sorts [xs] lexicographically in ascending order in `O(n log n)`.
+///
+/// ## Params
+/// - [xs]: Input string array.
+///
+/// ## Returns
+/// Lexicographically sorted string array.
+sort_strs(xs: [Utf8String]) -> [Utf8String] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [Utf8String] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        out' = out ++ merge_str_runs(cur, lo, mid, hi);
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Sorts and deduplicates [xs] lexicographically in `O(n log n)`.
+///
+/// ## Params
+/// - [xs]: Input string array.
+///
+/// ## Returns
+/// Sorted unique string array.
+sort_dedup_strs(xs: [Utf8String]) -> [Utf8String] {
+  s = sort_strs(xs);
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < s.len;
+    v = get_str(s, i, "");
+    prev = get_str(s, i - 1, "");
+    if i == 0 || v != prev {
+      out' = out.push(v);
+    };
+  }.out
+}
+
+/// Binary searches sorted string array [xs] for [target] in `O(log n)`.
+///
+/// ## Params
+/// - [xs]: Sorted ascending string array.
+/// - [target]: Target string.
+///
+/// ## Returns
+/// `true` iff [target] is present in [xs].
+binary_search_str_contains(xs: [Utf8String], target: Utf8String) -> bool = loop {
+  initial lo = 0;
+  initial hi = xs.len;
+  initial .found = false;
+  while lo < hi && !found;
+  mid = lo + (hi - lo) div 2;
+  v = get_str(xs, mid, "");
+  if v == target {
+    found' = true;
+  } else if v < target {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+}.found;
+
+/// Reverses integer array [xs] in `O(n)`.
+///
+/// ## Params
+/// - [xs]: Input integer array.
+///
+/// ## Returns
+/// Reversed copy of [xs].
+reverse_ints(xs: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < xs.len;
+  out' = out.push(get_int(xs, xs.len - 1 - i, 0));
+}.out;
+
+/// Reverses string array [xs] in `O(n)`.
+///
+/// ## Params
+/// - [xs]: Input string array.
+///
+/// ## Returns
+/// Reversed copy of [xs].
+reverse_strs(xs: [Utf8String]) -> [Utf8String] = loop i {
+  initial .out: [Utf8String] = [];
+  while i < xs.len;
+  out' = out.push(get_str(xs, xs.len - 1 - i, ""));
+}.out;

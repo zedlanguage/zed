@@ -1,0 +1,272 @@
+//! Pure `Utf8String` scanning, slicing, splitting, trimming, and formatting helpers.
+//!
+//! Zero ambient capabilities (`PortCaps = []`). Provides linear-time byte-indexed string operations shared by
+//! manifest parsing, pin parsing, string literal decoding, and spelling suggestions across
+//! `zed/selfhost/resolve/`.
+//!
+//! Port-local helper module: it models Rust standard-library operations (`slice::sort`, `binary_search`,
+//! `str` methods, `Vec` indexing), not a Zed crate, so no other port provides it.
+
+import resolve.deps.arr.{get_str};
+
+/// Reads byte [i] of [s], returning `-1` when out of bounds.
+///
+/// ## Params
+/// - [s]: UTF-8 string.
+/// - [i]: Zero-based byte offset.
+///
+/// ## Returns
+/// Unsigned byte value in `0..=255`, or `-1` if out of bounds.
+str_byte(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> -1;
+
+/// Returns `true` iff ASCII byte [b] is whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`, `0x0B`, `0x0C`).
+///
+/// ## Params
+/// - [b]: Byte codepoint value.
+///
+/// ## Returns
+/// `true` for ASCII whitespace bytes.
+is_ascii_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12;
+
+/// Returns `true` iff ASCII byte [b] is a lowercase letter `'a'..='z'`.
+///
+/// ## Params
+/// - [b]: Byte codepoint value.
+///
+/// ## Returns
+/// `true` when `97 <= b <= 122`.
+is_ascii_lower(b: int) -> bool = b >= 97 && b <= 122;
+
+/// Returns `true` iff ASCII byte [b] is an uppercase letter `'A'..='Z'`.
+///
+/// ## Params
+/// - [b]: Byte codepoint value.
+///
+/// ## Returns
+/// `true` when `65 <= b <= 90`.
+is_ascii_upper(b: int) -> bool = b >= 65 && b <= 90;
+
+/// Returns `true` iff ASCII byte [b] is a decimal digit `'0'..='9'`.
+///
+/// ## Params
+/// - [b]: Byte codepoint value.
+///
+/// ## Returns
+/// `true` when `48 <= b <= 57`.
+is_ascii_digit(b: int) -> bool = b >= 48 && b <= 57;
+
+/// Returns `true` iff ASCII byte [b] is alphabetic (`'a'..='z'` or `'A'..='Z'`).
+///
+/// ## Params
+/// - [b]: Byte codepoint value.
+///
+/// ## Returns
+/// `true` for ASCII letters.
+is_ascii_alpha(b: int) -> bool = is_ascii_lower(b) || is_ascii_upper(b);
+
+/// Returns `true` iff ASCII byte [b] is alphanumeric (`[a-zA-Z0-9]`).
+///
+/// ## Params
+/// - [b]: Byte codepoint value.
+///
+/// ## Returns
+/// `true` for ASCII letters and digits.
+is_ascii_alnum(b: int) -> bool = is_ascii_alpha(b) || is_ascii_digit(b);
+
+/// Extracts UTF-8 substring covering byte range `[lo, hi)` of [s] in `O(hi - lo)`.
+///
+/// ## Params
+/// - [s]: Input string.
+/// - [lo]: Inclusive start byte offset.
+/// - [hi]: Exclusive end byte offset.
+///
+/// ## Returns
+/// Decoded UTF-8 slice (empty string if `[lo, hi)` is empty or invalid UTF-8).
+str_slice_bytes(s: Utf8String, lo: int, hi: int) -> Utf8String {
+  n = s.byte_len;
+  a = if lo < 0 then 0 else if lo > n then n else lo;
+  b = if hi < a then a else if hi > n then n else hi;
+  if a >= b { "" } else if a == 0 && b == n { s } else {
+    // Slice underlying UTF-8 byte buffer and decode directly.
+    bs = s.bytes().slice(a, b);
+    str_from_bytes(bs) else #badEncoding -> ""
+  }
+}
+
+/// Trims leading and trailing ASCII whitespace from [s] in `O(n)` time.
+///
+/// ## Params
+/// - [s]: Input string.
+///
+/// ## Returns
+/// Trimmed substring slice of [s].
+str_trim(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  // Advance left cursor across leading ASCII whitespace.
+  lo = loop {
+    initial .i = 0;
+    while i < n && is_ascii_ws(str_byte(s, i));
+    i' = i + 1;
+  }.i;
+  // Retreat right cursor across trailing ASCII whitespace.
+  hi = loop {
+    initial .j = n;
+    while j > lo && is_ascii_ws(str_byte(s, j - 1));
+    j' = j - 1;
+  }.j;
+  str_slice_bytes(s, lo, hi)
+}
+
+/// Splits [s] at every occurrence of single-byte delimiter [delim_byte] in `O(n)`.
+///
+/// Matches Rust `str::split(delim)`: always returns at least 1 segment.
+///
+/// ## Params
+/// - [s]: Input string.
+/// - [delim_byte]: ASCII delimiter byte (e.g., `46` for `'.'`, `59` for `';'`).
+///
+/// ## Returns
+/// Array of substring segments between delimiters.
+str_split_byte(s: Utf8String, delim_byte: int) -> [Utf8String] {
+  n = s.byte_len;
+  st = loop i {
+    initial .start = 0;
+    initial .out: [Utf8String] = [];
+    while i < n;
+    if str_byte(s, i) == delim_byte {
+      out' = out.push(str_slice_bytes(s, start, i));
+      start' = i + 1;
+    };
+  };
+  // Emit final trailing segment after the last delimiter (or whole string).
+  st.out.push(str_slice_bytes(s, st.start, n))
+}
+
+/// Splits [s] on the first occurrence of [delim_byte], returning `(lhs, rhs)` or `[#none]`.
+///
+/// ## Params
+/// - [s]: Input string.
+/// - [delim_byte]: ASCII separator byte.
+///
+/// ## Returns
+/// `(lhs, rhs)` pair around the first match, or `[#none]` if absent.
+str_split_once_byte(s: Utf8String, delim_byte: int) -> (Utf8String, Utf8String) | #none {
+  n = s.byte_len;
+  pos = loop i {
+    initial .found = -1;
+    while i < n && found < 0;
+    if str_byte(s, i) == delim_byte {
+      found' = i;
+    };
+  }.found;
+  if pos < 0 { #none } else { (str_slice_bytes(s, 0, pos), str_slice_bytes(s, pos + 1, n)) }
+}
+
+/// Joins [parts] with separator [sep] in `O(total_bytes)` time.
+///
+/// ## Params
+/// - [parts]: Array of string pieces to concatenate.
+/// - [sep]: Separator inserted between adjacent pieces.
+///
+/// ## Returns
+/// Concatenated `Utf8String`.
+str_join(parts: [Utf8String], sep: Utf8String) -> Utf8String = loop i {
+  initial .acc = "";
+  while i < parts.len;
+  piece = get_str(parts, i, "");
+  acc' = if i == 0 then piece else acc ++ sep ++ piece;
+}.acc;
+
+/// Strips literal byte prefix [prefix] from [s], returning `[#none]` when absent.
+///
+/// ## Params
+/// - [s]: Input string.
+/// - [prefix]: Expected leading string.
+///
+/// ## Returns
+/// Remaining suffix after [prefix], or `[#none]`.
+str_strip_prefix(s: Utf8String, prefix: Utf8String) -> Utf8String | #none {
+  pn = prefix.byte_len;
+  if pn > s.byte_len { #none } else {
+    // Verify every prefix byte matches before slicing.
+    ok = loop i {
+      initial .matched = true;
+      while i < pn && matched;
+      matched' = str_byte(s, i) == str_byte(prefix, i);
+    }.matched;
+    if ok then str_slice_bytes(s, pn, s.byte_len) else #none
+  }
+}
+
+/// Strips literal byte suffix [suffix] from [s], returning `[#none]` when absent.
+///
+/// ## Params
+/// - [s]: Input string.
+/// - [suffix]: Expected trailing string.
+///
+/// ## Returns
+/// Leading prefix before [suffix], or `[#none]`.
+str_strip_suffix(s: Utf8String, suffix: Utf8String) -> Utf8String | #none {
+  sn = suffix.byte_len;
+  n = s.byte_len;
+  if sn > n { #none } else {
+    base = n - sn;
+    // Verify every suffix byte matches before slicing.
+    ok = loop i {
+      initial .matched = true;
+      while i < sn && matched;
+      matched' = str_byte(s, base + i) == str_byte(suffix, i);
+    }.matched;
+    if ok then str_slice_bytes(s, 0, base) else #none
+  }
+}
+
+/// Formats non-negative or negative integer [n] in canonical base-10 decimal.
+///
+/// ## Params
+/// - [n]: Signed integer value.
+///
+/// ## Returns
+/// Decimal representation without leading `+`.
+int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
+  neg = n < 0;
+  mag = if neg then -n else n;
+  // Collect base-10 digits least-significant first, then prepend.
+  digits = loop {
+    initial rem = mag;
+    initial .acc = "";
+    while rem > 0;
+    d = rem mod 10;
+    // Clamp ensures static scalar interval `48..=57`.
+    cp = if d >= 0 && d <= 9 then 48 + d else 48;
+    acc' = from_codepoint(cp) ++ acc;
+    rem' = rem div 10;
+  }.acc;
+  if neg then "-" ++ digits else digits
+};
+
+/// Formats one byte [b] in `0..=255` as two lowercase hex digits.
+///
+/// ## Params
+/// - [b]: Byte value in `0..=255`.
+///
+/// ## Returns
+/// Two-character lowercase hexadecimal string.
+byte_hex(b: int) -> Utf8String {
+  clamped = bitAnd(b, 255);
+  hi = shr(clamped, 4);
+  lo = bitAnd(clamped, 15);
+  c_hi = if hi >= 0 && hi <= 9 then 48 + hi else if hi >= 10 && hi <= 15 then 87 + hi else 48;
+  c_lo = if lo >= 0 && lo <= 9 then 48 + lo else if lo >= 10 && lo <= 15 then 87 + lo else 48;
+  from_codepoint(c_hi) ++ from_codepoint(c_lo)
+}
+
+/// Returns `true` iff [s] starts with byte [b].
+///
+/// ## Params
+/// - [s]: Input string.
+/// - [b]: Expected leading ASCII byte.
+///
+/// ## Returns
+/// `true` when `s.byte_len > 0` and first byte equals [b].
+str_starts_with_byte(s: Utf8String, b: int) -> bool = s.byte_len > 0 && str_byte(s, 0) == b;

@@ -1,0 +1,292 @@
+//! Lightweight pure-Zed lexer and balanced-delimiter scanner for `zed.manifest` and prelude source headers
+//! (`deps/mini_lex.zed`).
+//!
+//! Splits out lexical scanning so both `deps/mini_lex.zed` and `deps/mini_parse.zed` stay strictly under 350
+//! LOC.
+//!
+//! Temporary Wave-1 model of `crates/zed-syntax`: the coordinator approved it as a declared temporary module
+//! until the pure-Zed `zed-syntax` port lands on `main`. Wave-2 deletes this file and imports the real port
+//! instead.
+
+import resolve.deps.text.{is_ascii_alnum, is_ascii_alpha, is_ascii_digit, is_ascii_ws, str_byte};
+
+import span.types.{BytePos, FileId, Span, span_new};
+
+/// Single syntax error produced by the pure-Zed manifest/module scanner or parser.
+///
+/// ## Fields
+/// - [message]: Diagnostic detail string.
+/// - [span]: Source byte span of the offending token or region.
+struct MiniSyntaxError { message: Utf8String, span: Span }
+
+/// Token tag produced by the manifest/top-level scanner.
+///
+/// ## Variants
+/// - [#tokIdent]: Identifier or keyword (`[a-zA-Z_][a-zA-Z0-9_]*`).
+/// - [#tokStr]: Quoted or triple-quoted string literal raw token text.
+/// - [#tokInt]: Integer literal lexeme.
+/// - [#tokEq]: `=` token.
+/// - [#tokSemi]: `;` token.
+/// - [#tokColon]: `:` token.
+/// - [#tokDot]: `.` token.
+/// - [#tokLParen]: `(` token.
+/// - [#tokRParen]: `)` token.
+/// - [#tokLBrace]: `{` token.
+/// - [#tokRBrace]: `}` token.
+/// - [#tokComma]: `,` token.
+/// - [#tokOther]: Single punctuation symbol.
+/// - [#tokEof]: End-of-file sentinel.
+type TokKind = #tokIdent
+  | #tokStr
+  | #tokInt
+  | #tokEq
+  | #tokSemi
+  | #tokColon
+  | #tokDot
+  | #tokLParen
+  | #tokRParen
+  | #tokLBrace
+  | #tokRBrace
+  | #tokComma
+  | #tokOther
+  | #tokEof;
+
+/// One lexed token with its exact byte range in source.
+///
+/// ## Fields
+/// - [kind]: Token category.
+/// - [start]: Inclusive byte start.
+/// - [end]: Exclusive byte end.
+struct MiniTok { kind: TokKind, start: int, end: int }
+
+/// Skips whitespace and `//` or `/* ... */` comments starting at [pos].
+///
+/// ## Params
+/// - [src]: Source string.
+/// - [pos]: Current byte offset.
+///
+/// ## Returns
+/// Byte offset of the next non-trivia character or `src.byte_len`.
+local skip_ws_and_comments(src: Utf8String, pos: int) -> int {
+  n = src.byte_len;
+  // Advance past whitespace, `//` line comments, and `/* */` block comments.
+  loop {
+    initial .i = pos;
+    initial done = false;
+    while i < n && !done;
+    b = str_byte(src, i);
+    if is_ascii_ws(b) {
+      i' = i + 1;
+    } else if b == 47 && i + 1 < n && str_byte(src, i + 1) == 47 {
+      // A line comment runs up to (not including) the next newline byte (10).
+      j = loop {
+        initial .k = i + 2;
+        while k < n && str_byte(src, k) != 10;
+        k' = k + 1;
+      }.k;
+      i' = j;
+    } else if b == 47 && i + 1 < n && str_byte(src, i + 1) == 42 {
+      // A block comment runs to the first `*/`; `closed` records whether it was found.
+      j = loop {
+        initial .k = i + 2;
+        initial closed = false;
+        while k < n && !closed;
+        if str_byte(src, k) == 42 && k + 1 < n && str_byte(src, k + 1) == 47 {
+          k' = k + 2;
+          closed' = true;
+        } else {
+          k' = k + 1;
+        };
+      }.k;
+      i' = j;
+    } else {
+      done' = true;
+    };
+  }.i
+}
+
+/// Scans a single-quoted `"..."` or triple-quoted `"""..."""` string starting at [start].
+///
+/// ## Params
+/// - [src]: Source text.
+/// - [start]: Byte index of opening `"` (`34`).
+///
+/// ## Returns
+/// Pair `(end_offset, closed_ok)`.
+local scan_string(src: Utf8String, start: int) -> (int, bool) {
+  n = src.byte_len;
+  is_triple = start + 2 < n && str_byte(src, start + 1) == 34 && str_byte(src, start + 2) == 34;
+  if is_triple {
+    // Triple-quoted string: scan for the closing `"""`.
+    st = loop {
+      initial .i = start + 3;
+      initial .closed = false;
+      while i < n && !closed;
+      b = str_byte(src, i);
+      if b == 92 && i + 1 < n {
+        i' = i + 2;
+      } else if b == 34 && i + 2 < n && str_byte(src, i + 1) == 34 && str_byte(src, i + 2) == 34 {
+        i' = i + 3;
+        closed' = true;
+      } else {
+        i' = i + 1;
+      };
+    };
+    (st.i, st.closed)
+  } else {
+    // Plain string: scan for the closing quote, skipping escaped bytes.
+    st = loop {
+      initial .i = start + 1;
+      initial .closed = false;
+      while i < n && !closed;
+      b = str_byte(src, i);
+      if b == 92 && i + 1 < n {
+        i' = i + 2;
+      } else if b == 34 {
+        i' = i + 1;
+        closed' = true;
+      } else if b == 10 {
+        break;
+      } else {
+        i' = i + 1;
+      };
+    };
+    (st.i, st.closed)
+  }
+}
+
+/// Maps a single ASCII punctuation byte [b] to its [TokKind].
+///
+/// ## Params
+/// - [b]: ASCII byte code.
+///
+/// ## Returns
+/// Matching [TokKind].
+local classify_punct(b: int) -> TokKind = if b == 61 { #tokEq } else if b == 59 { #tokSemi } else if b == 58 {
+  #tokColon
+} else if b == 46 { #tokDot } else if b == 40 { #tokLParen } else if b == 41 { #tokRParen } else if b == 123 {
+  #tokLBrace
+} else if b == 125 { #tokRBrace } else if b == 44 { #tokComma } else { #tokOther };
+
+/// Lexes [src] into a flat [MiniTok] stream plus any unterminated-string errors.
+///
+/// ## Params
+/// - [file]: Source `FileId`.
+/// - [src]: UTF-8 source text.
+///
+/// ## Returns
+/// Pair `(tokens, syntax_errors)`.
+lex_mini(file: FileId, src: Utf8String) -> ([MiniTok], [MiniSyntaxError]) {
+  n = src.byte_len;
+  // Main lexer loop: each step emits one token or one error and advances `pos`.
+  st = loop {
+    initial pos = 0;
+    initial .toks: [MiniTok] = [];
+    initial .errs: [MiniSyntaxError] = [];
+    while pos < n;
+    s = skip_ws_and_comments(src, pos);
+    if s >= n {
+      pos' = n;
+    } else {
+      b = str_byte(src, s);
+      if is_ascii_alpha(b) || b == 95 {
+        // Identifier tail: ASCII letters, digits, and `_`.
+        e = loop {
+          initial .k = s + 1;
+          while k < n && (is_ascii_alnum(str_byte(src, k)) || str_byte(src, k) == 95);
+          k' = k + 1;
+        }.k;
+        toks' = toks.push(MiniTok(kind: #tokIdent, start: s, end: e));
+        pos' = e;
+      } else if b == 34 {
+        sr = scan_string(src, s);
+        if !sr[1] {
+          sp = span_new(file, BytePos(raw: s), BytePos(raw: sr[0]));
+          errs' = errs.push(MiniSyntaxError(message: "unterminated string literal", span: sp));
+        };
+        toks' = toks.push(MiniTok(kind: #tokStr, start: s, end: sr[0]));
+        pos' = sr[0];
+      } else if is_ascii_digit(b) {
+        // Number tail: ASCII digits and `_` separators.
+        e = loop {
+          initial .k = s + 1;
+          while k < n && (is_ascii_digit(str_byte(src, k)) || str_byte(src, k) == 95);
+          k' = k + 1;
+        }.k;
+        toks' = toks.push(MiniTok(kind: #tokInt, start: s, end: e));
+        pos' = e;
+      } else {
+        kind = classify_punct(b);
+        toks' = toks.push(MiniTok(kind:, start: s, end: s + 1));
+        pos' = s + 1;
+      };
+    };
+  };
+  eof = MiniTok(kind: #tokEof, start: n, end: n);
+  (st.toks.push(eof), st.errs)
+}
+
+/// Reads token [idx] from [toks], returning an EOF token if out of bounds.
+///
+/// ## Params
+/// - [toks]: Token stream.
+/// - [idx]: Token index.
+///
+/// ## Returns
+/// Token at [idx] or `#tokEof`.
+tok_at(toks: [MiniTok], idx: int) -> MiniTok = toks[idx]
+  else #outOfBounds -> MiniTok(kind: #tokEof, start: 0, end: 0);
+
+/// Skips balanced delimiters until top-level `;` or EOF, returning index past `;`.
+///
+/// ## Params
+/// - [toks]: Token stream.
+/// - [start]: Start token index.
+///
+/// ## Returns
+/// Pair `(next_idx, last_tok_end)`.
+skip_to_semi(toks: [MiniTok], start: int) -> (int, int) {
+  // Scan to the `;` that ends this declaration at bracket depth 0, tracking the last token end.
+  st = loop {
+    initial .i = start;
+    initial depth = 0;
+    initial .last_end = tok_at(toks, start).end;
+    initial done = false;
+    while i < toks.len && !done;
+    t = tok_at(toks, i);
+    last_end' = t.end;
+    match t.kind {
+      #tokEof -> {
+        done' = true;
+      },
+      #tokLParen -> {
+        depth' = depth + 1;
+        i' = i + 1;
+      },
+      #tokLBrace -> {
+        depth' = depth + 1;
+        i' = i + 1;
+      },
+      #tokRParen -> {
+        depth' = if depth > 0 then depth - 1 else 0;
+        i' = i + 1;
+      },
+      #tokRBrace -> {
+        depth' = if depth > 0 then depth - 1 else 0;
+        i' = i + 1;
+      },
+      #tokSemi -> {
+        if depth == 0 {
+          i' = i + 1;
+          done' = true;
+        } else {
+          i' = i + 1;
+        };
+      },
+      _ -> {
+        i' = i + 1;
+      },
+    };
+  };
+  (st.i, st.last_end)
+}

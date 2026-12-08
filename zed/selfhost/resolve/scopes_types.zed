@@ -1,0 +1,250 @@
+//! Core `LexicalEnv` arena structures, entry types, and cross-scope overload rules.
+//!
+//! Mirrors the data structures of `crates/zed-resolve/src/scopes.rs` and `can_merge_cross_scope_overloads` /
+//! `UfcsCacheEntry` from `crates/zed-resolve/src/suggest.rs` 1-to-1.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.intern.{SymId, SymSet};
+
+import resolve.deps.spelling.{SpellingIndex};
+
+import resolve.model.{DefId, DefInfo, Scope, ScopeId, ScopeKind, UnitId};
+
+import resolve.overload.{OverloadInterner, overload_list_slice};
+
+import span.types.{Span, span_synthetic};
+
+/// Active value-namespace binding entry on a symbol's undo-trail stack.
+///
+/// ## Fields
+/// - [scope]: Lexical scope introducing this entry.
+/// - [list_id]: Append-only candidate chain index inside `OverloadInterner`.
+/// - [len]: Active prefix length inside [list_id].
+/// - [overloadable]: `true` when additional overloadable functions may merge here.
+/// - [ambiguous]: `true` when selective imports caused a deferred use-site conflict.
+/// - [cached_overload]: Cached `OverloadSetId.raw`, or `-1` when uncached.
+struct ValEntry {
+  scope: ScopeId,
+  list_id: int,
+  len: int,
+  overloadable: bool,
+  ambiguous: bool,
+  cached_overload: int,
+}
+
+/// Active type-namespace binding entry on a symbol's undo-trail stack.
+///
+/// ## Fields
+/// - [scope]: Lexical scope introducing this entry.
+/// - [def]: Primary resolved type `DefId`.
+/// - [ambiguous_defs]: Conflicting selectively imported type `DefId`s (empty when unambiguous).
+struct TyEntry { scope: ScopeId, def: DefId, ambiguous_defs: [DefId] }
+
+/// Active unit-qualifier alias entry on a symbol's undo-trail stack.
+///
+/// ## Fields
+/// - [scope]: Lexical scope introducing this alias.
+/// - [unit]: Target compilation `UnitId`.
+/// - [span]: Source span of the `import` declaration.
+struct UnitAliasEntry { scope: ScopeId, unit: UnitId, span: Span }
+
+/// Single undo-trail record pushed whenever a scope modifies a binding stack.
+///
+/// ## Variants
+/// - [#trailValue]: Pushed onto `val_stacks[sym]`.
+/// - [#trailType]: Pushed onto `ty_stacks[sym]`.
+/// - [#trailUnit]: Pushed onto `unit_stacks[sym]`.
+/// - [#trailMethod]: Pushed onto `methods_by_name[sym]`.
+type TrailEntry = #trailValue(SymId) | #trailType(SymId) | #trailUnit(SymId) | #trailMethod(SymId);
+
+/// Active lexical scope frame recording its undo-trail watermark.
+///
+/// ## Fields
+/// - [scope]: Arena handle of this scope.
+/// - [kind]: Scope category (`#skMethod` increments `method_depth`).
+/// - [unit]: Owning compilation unit handle.
+/// - [trail_mark]: Length of `trail` upon entering this scope.
+struct ActiveScope { scope: ScopeId, kind: ScopeKind, unit: UnitId, trail_mark: int }
+
+/// Cached UFCS candidate-set state for one method name (`O(1)` lookup across chain switches).
+///
+/// ## Fields
+/// - [m_list]: Cached method chain ID (`-1` when none).
+/// - [m_len]: Cached method chain length (`0` when none).
+/// - [v_list]: Cached overloadable value chain ID (`-1` when none).
+/// - [v_len]: Cached overloadable value chain length (`0` when none).
+/// - [set_id]: Interned `OverloadSetId.raw`, or `-1` when empty.
+struct UfcsCacheEntry { m_list: int, m_len: int, v_list: int, v_len: int, set_id: int }
+
+/// `O(1)`-lookup lexical environment backed by per-symbol undo-trail stacks.
+///
+/// ## Fields
+/// - [defs]: Arena of every allocated `DefInfo`.
+/// - [scopes]: Arena of every created `Scope`.
+/// - [overloads]: Append-only `OverloadInterner` deduplicating candidate sets.
+/// - [val_stacks]: Per-symbol value binding stacks keyed by `SymId.raw`.
+/// - [ty_stacks]: Per-symbol type binding stacks keyed by `SymId.raw`.
+/// - [unit_stacks]: Per-symbol unit-alias stacks keyed by `SymId.raw`.
+/// - [methods_by_name]: Per-method-name `(list_id, len)` stacks keyed by `SymId.raw`.
+/// - [cached_ufcs]: Cached UFCS overload-set lookups keyed by `SymId.raw`.
+/// - [visible_val_syms]: Currently visible value symbols for typo suggestions.
+/// - [visible_ty_syms]: Currently visible type symbols for typo suggestions.
+/// - [trail]: Undo trail unwound on `env_exit_scope`.
+/// - [active_scopes]: Stack of active lexical scopes (root prelude at index `0`).
+/// - [method_depth]: Count of enclosing `#skMethod` scopes (`> 0` permits `this`).
+/// - [has_val_spelling]: Whether [val_spelling] has been lazily initialized.
+/// - [val_spelling]: Lazy `SpellingIndex` for visible value symbols.
+/// - [has_ty_spelling]: Whether [ty_spelling] has been lazily initialized.
+/// - [ty_spelling]: Lazy `SpellingIndex` for visible type symbols.
+/// - [pending_val_spelling]: Newly visible value symbols awaiting indexing.
+/// - [pending_ty_spelling]: Newly visible type symbols awaiting indexing.
+struct LexicalEnv {
+  defs: [DefInfo],
+  scopes: [Scope],
+  overloads: OverloadInterner,
+  val_stacks: Map(int, [ValEntry]),
+  ty_stacks: Map(int, [TyEntry]),
+  unit_stacks: Map(int, [UnitAliasEntry]),
+  methods_by_name: Map(int, [(int, int)]),
+  cached_ufcs: Map(int, UfcsCacheEntry),
+  visible_val_syms: SymSet,
+  visible_ty_syms: SymSet,
+  trail: [TrailEntry],
+  active_scopes: [ActiveScope],
+  method_depth: int,
+  has_val_spelling: bool,
+  val_spelling: SpellingIndex,
+  has_ty_spelling: bool,
+  ty_spelling: SpellingIndex,
+  pending_val_spelling: [SymId],
+  pending_ty_spelling: [SymId],
+}
+
+/// Constructs a fresh unambiguous [ValEntry] with uncached overload set.
+///
+/// ## Params
+/// - [scope]: Introducing lexical scope.
+/// - [list_id]: Candidate chain ID.
+/// - [len]: Candidate prefix length.
+/// - [overloadable]: Whether further overloads may merge into this entry.
+///
+/// ## Returns
+/// Initialized [ValEntry].
+val_entry_new(scope: ScopeId, list_id: int, len: int, overloadable: bool) -> ValEntry = ValEntry(
+  scope:,
+  list_id:,
+  len:,
+  overloadable:,
+  ambiguous: false,
+  cached_overload: -1,
+);
+
+/// Returns a synthetic fallback `DefInfo` used only for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `DefInfo`.
+dummy_def_info() -> DefInfo = DefInfo(
+  name: SymId(raw: 0),
+  kind: #dkValue,
+  visibility: #visLocal,
+  unit: UnitId(raw: 0),
+  scope: ScopeId(raw: 0),
+  span: span_synthetic(),
+  is_top: false,
+);
+
+/// Returns a synthetic fallback `Scope` used only for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `Scope`.
+dummy_scope() -> Scope = Scope(
+  parent: -1,
+  kind: #skBlock,
+  unit: UnitId(raw: 0),
+  span: span_synthetic(),
+  defs: [],
+);
+
+/// Returns a synthetic fallback [TyEntry] used only for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic [TyEntry].
+dummy_ty_entry() -> TyEntry = TyEntry(scope: ScopeId(raw: -1), def: DefId(raw: 0), ambiguous_defs: []);
+
+/// Returns `true` when [info] is a synthetic non-root `DefKind::Prelude` entry.
+///
+/// ## Params
+/// - [info]: Definition metadata.
+///
+/// ## Returns
+/// `true` iff `info.kind` is `#dkPrelude(_)` and `info.scope.raw != 0`.
+local is_synthetic_prelude_entry(info: DefInfo) -> bool = match info.kind {
+  #dkPrelude(_) -> info.scope.raw != 0,
+  _ -> false,
+};
+
+/// Returns `true` when cross-scope function overload merging applies (`design/04-03`).
+///
+/// Tiers (2)-(3) (`#skUnit`) and explicit manifest Tier-4 preludes (non-root `#skPrelude` without synthetic
+/// prelude entries) merge with outer Tiers (2)-(4), while synthetic embedded-prelude entries and Tier-1 block
+/// scopes shadow in `O(1)`.
+///
+/// ## Params
+/// - [scopes]: Scope arena.
+/// - [defs]: Definition arena.
+/// - [overloads]: Overload interner.
+/// - [outer]: Outer [ValEntry] on the symbol stack.
+/// - [inner]: Inner `ScopeId` being bound into.
+///
+/// ## Returns
+/// `true` when [inner] may merge overloads with [outer].
+can_merge_cross_scope_overloads(
+  scopes: [Scope],
+  defs: [DefInfo],
+  overloads: OverloadInterner,
+  outer: ValEntry,
+  inner: ScopeId,
+) -> bool {
+  inner_allows = if inner.raw < 0 || inner.raw >= scopes.len { false } else {
+    sc: Scope = scopes[inner.raw] else #outOfBounds -> dummy_scope();
+    match sc.kind {
+      #skUnit -> true,
+      #skPrelude -> if inner.raw == 0 { false } else if sc.defs.len == 0 { true } else {
+        sc_defs: [DefId] = sc.defs;
+        last_def = sc_defs[sc_defs.len - 1] else #outOfBounds -> DefId(raw: -1);
+        if last_def.raw < 0 || last_def.raw >= defs.len { true } else {
+          info = defs[last_def.raw] else #outOfBounds -> dummy_def_info();
+          !is_synthetic_prelude_entry(info)
+        }
+      },
+      _ -> false,
+    }
+  };
+  if !inner_allows || outer.scope.raw < 0 || outer.scope.raw >= scopes.len { false } else {
+    osc: Scope = scopes[outer.scope.raw] else #outOfBounds -> dummy_scope();
+    match osc.kind {
+      #skUnit -> true,
+      #skPrelude -> if outer.scope.raw == 0 { true } else {
+        sl = overload_list_slice(overloads, outer.list_id, outer.len);
+        if sl.len == 0 { false } else {
+          // Every candidate must be an in-range def that is not a synthetic prelude entry.
+          loop i {
+            initial .ok = true;
+            while i < sl.len && ok;
+            d_raw = get_int(sl, i, -1);
+            if d_raw < 0 || d_raw >= defs.len {
+              ok' = false;
+            } else {
+              info = defs[d_raw] else #outOfBounds -> dummy_def_info();
+              if is_synthetic_prelude_entry(info) {
+                ok' = false;
+              };
+            };
+          }.ok
+        }
+      },
+      _ -> false,
+    }
+  }
+}

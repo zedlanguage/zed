@@ -1,0 +1,344 @@
+//! Pure-Zed declaration AST nodes and `DotAssign` binding metadata.
+//!
+//! Mirrors `crates/zed-syntax/src/ast/{decl,dot_assign,spec_meta}.rs`.
+//!
+//! Temporary Wave-1 model of `crates/zed-syntax`: the coordinator approved it as a declared temporary module
+//! until the pure-Zed `zed-syntax` port lands on `main`. Wave-2 deletes this file and imports the real port
+//! instead.
+
+import resolve.deps.arr.{get_bool};
+
+import resolve.deps.ast_ops.{
+  AstAnnot,
+  AstCallArg,
+  AstParam,
+  AstTypeArg,
+  AstTypeParamDecl,
+  BindTarget,
+  ImportKind,
+};
+
+import resolve.deps.ast_stmt.{AstBoundaryItem, AstIndexKey, AstPushTarget};
+
+import resolve.deps.intern.{SymId};
+
+import span.types.{Span};
+
+/// Inline `test { input -> expected }` case attached to a callable declaration.
+///
+/// ## Fields
+/// - [input]: Test input expression ID.
+/// - [expected]: Expected output expression ID.
+struct AstTestCase { input: int, expected: int }
+
+/// Typed field inside a `struct` declaration (`[local] name: Type [= default]`).
+///
+/// ## Fields
+/// - [local_kw]: `true` when field is private (`local`).
+/// - [name]: Field identifier.
+/// - [ty]: Field type ID.
+/// - [default_expr]: Optional default expression ID (`-1` when absent).
+/// - [span]: Source span of the field.
+struct AstStructFieldTyped { local_kw: bool, name: SymId, ty: int, default_expr: int, span: Span }
+
+/// Embedded struct import inside a `struct` declaration (`import Path(args)`).
+///
+/// ## Fields
+/// - [path]: Dotted type path to imported struct/interface.
+/// - [args]: Type arguments.
+/// - [span]: Source span of the field import.
+struct AstStructFieldImport { path: [SymId], args: [AstTypeArg], span: Span }
+
+/// Member field of a `struct` declaration.
+///
+/// ## Variants
+/// - [#sfTyped]: Typed field with optional default.
+/// - [#sfImport]: Embedded struct/interface import.
+type AstStructField = #sfTyped(AstStructFieldTyped) | #sfImport(AstStructFieldImport);
+
+/// Law attached to a `struct` declaration.
+///
+/// ## Fields
+/// - [name]: Law name symbol.
+/// - [params]: Law parameters.
+/// - [body]: Law predicate expression ID.
+/// - [span]: Source span of the law.
+struct AstStructLaw { name: SymId, params: [AstParam], body: int, span: Span }
+
+/// Required field member of an `interface` declaration.
+///
+/// ## Fields
+/// - [name]: Field name.
+/// - [ty]: Field type ID.
+/// - [span]: Source span of the field.
+struct AstIfaceField { name: SymId, ty: int, span: Span }
+
+/// Law member of an `interface` declaration.
+///
+/// ## Fields
+/// - [name]: Law name.
+/// - [params]: Law parameters.
+/// - [body]: Law predicate expression ID.
+/// - [span]: Source span of the law.
+struct AstIfaceLaw { name: SymId, params: [AstParam], body: int, span: Span }
+
+/// Member inside an `interface` declaration.
+///
+/// ## Variants
+/// - [#ifField]: Required field signature.
+/// - [#ifImport]: Inherited interface import.
+/// - [#ifLaw]: Required algebraic law.
+type AstInterfaceMember = #ifField(AstIfaceField) | #ifImport(AstStructFieldImport) | #ifLaw(AstIfaceLaw);
+
+/// Annotated declaration wrapper (`@annot decl`).
+///
+/// ## Fields
+/// - [annots]: Attached annotations.
+/// - [decl]: Wrapped inner declaration ID.
+struct AstDeclAnnotated { annots: [AstAnnot], decl: int }
+
+/// Function declaration payload.
+///
+/// ## Fields
+/// - [local_kw]: `true` when marked `local`.
+/// - [name]: Function name symbol.
+/// - [params]: Parameter list.
+/// - [ret_ty]: Optional return type ID (`-1` when omitted).
+/// - [body]: Body expression ID.
+/// - [tests]: Inline test cases.
+struct AstDeclFunction {
+  local_kw: bool,
+  name: SymId,
+  params: [AstParam],
+  ret_ty: int,
+  body: int,
+  tests: [AstTestCase],
+}
+
+/// Method declaration payload (`Receiver.name(params) -> ret = body`).
+///
+/// ## Fields
+/// - [local_kw]: `true` when marked `local`.
+/// - [receiver]: Receiver type name symbol.
+/// - [name]: Method name symbol.
+/// - [params]: Parameter list.
+/// - [ret_ty]: Optional return type ID (`-1` when omitted).
+/// - [body]: Body expression ID.
+/// - [tests]: Inline test cases.
+struct AstDeclMethod {
+  local_kw: bool,
+  receiver: SymId,
+  name: SymId,
+  params: [AstParam],
+  ret_ty: int,
+  body: int,
+  tests: [AstTestCase],
+}
+
+/// Struct declaration payload.
+///
+/// ## Fields
+/// - [local_kw]: `true` when marked `local`.
+/// - [name]: Struct name symbol.
+/// - [type_params]: Generic type parameters.
+/// - [fields]: Declared fields and imports.
+struct AstDeclStruct {
+  local_kw: bool,
+  name: SymId,
+  type_params: [AstTypeParamDecl],
+  fields: [AstStructField],
+}
+
+/// Type alias declaration payload (`[local] type Name(T) = ty;`).
+///
+/// ## Fields
+/// - [local_kw]: `true` when marked `local`.
+/// - [name]: Alias name symbol.
+/// - [type_params]: Generic type parameters.
+/// - [ty]: Target type ID.
+struct AstDeclTypeAlias { local_kw: bool, name: SymId, type_params: [AstTypeParamDecl], ty: int }
+
+/// Interface declaration payload.
+///
+/// ## Fields
+/// - [local_kw]: `true` when marked `local`.
+/// - [name]: Interface name symbol.
+/// - [type_params]: Generic type parameters.
+/// - [members]: Fields, imports, and laws.
+struct AstDeclInterface {
+  local_kw: bool,
+  name: SymId,
+  type_params: [AstTypeParamDecl],
+  members: [AstInterfaceMember],
+}
+
+/// Law declaration payload (`[local] law name(params) = body [proof p];`).
+///
+/// ## Fields
+/// - [local_kw]: `true` when marked `local`.
+/// - [name]: Law name symbol.
+/// - [params]: Law parameters.
+/// - [body]: Law predicate expression ID.
+/// - [proof_expr]: Optional inline proof expression ID (`-1` when absent).
+struct AstDeclLaw { local_kw: bool, name: SymId, params: [AstParam], body: int, proof_expr: int }
+
+/// Proof declaration payload (`[local] proof [name](params) = body;`).
+///
+/// ## Fields
+/// - [local_kw]: `true` when marked `local`.
+/// - [name]: Optional proof name symbol.
+/// - [params]: Proof parameters.
+/// - [body]: Proof expression ID.
+struct AstDeclProof { local_kw: bool, name: SymId | #none, params: [AstParam], body: int }
+
+/// Top-level or nested binding declaration payload.
+///
+/// ## Fields
+/// - [local_kw]: `true` when marked `local`.
+/// - [targets]: Bound target list.
+/// - [ty]: Optional type annotation ID (`-1` when omitted).
+/// - [value]: Initializer expression ID.
+struct AstDeclBind { local_kw: bool, targets: [BindTarget], ty: int, value: int }
+
+/// Indexed definition declaration payload.
+///
+/// ## Fields
+/// - [local_kw]: `true` when marked `local`.
+/// - [name]: Collection name symbol.
+/// - [keys]: Definition keys.
+/// - [value]: Element expression ID.
+/// - [boundaries]: Boundary clauses.
+struct AstDeclIndexedDef {
+  local_kw: bool,
+  name: SymId,
+  keys: [AstIndexKey],
+  value: int,
+  boundaries: [AstBoundaryItem],
+}
+
+/// Push declaration payload (`target <- value;`).
+///
+/// ## Fields
+/// - [target]: Destination push target.
+/// - [value]: Pushed expression ID.
+struct AstDeclPush { target: AstPushTarget, value: int }
+
+/// Standalone type signature declaration payload (`[local] name: Type;`).
+///
+/// ## Fields
+/// - [local_kw]: `true` when marked `local`.
+/// - [name]: Declared name symbol.
+/// - [ty]: Declared type ID.
+struct AstDeclSignature { local_kw: bool, name: SymId, ty: int }
+
+/// Import declaration payload (`import a.b [as c | .{...}] [@hash("...")];`).
+///
+/// ## Fields
+/// - [path]: Dotted unit path segments.
+/// - [kind]: Whole-unit or selective import form.
+/// - [pin]: Optional `@hash` string symbol.
+struct AstDeclImport { path: [SymId], kind: ImportKind, pin: SymId | #none }
+
+/// Complete surface declaration AST node (`zed_syntax::ast::Decl`).
+///
+/// ## Variants
+/// - [#declAnnotated]: Annotation wrapper around another declaration.
+/// - [#declFunction]: Named function declaration.
+/// - [#declMethod]: Receiver-attached method declaration.
+/// - [#declStruct]: Struct declaration.
+/// - [#declTypeAlias]: Type alias declaration.
+/// - [#declInterface]: Interface declaration.
+/// - [#declLaw]: Algebraic law declaration.
+/// - [#declProof]: Proof declaration.
+/// - [#declBind]: Immutable binding declaration.
+/// - [#declIndexedDef]: Indexed recurrence declaration.
+/// - [#declPush]: Top-level port push declaration.
+/// - [#declSignature]: Standalone type signature.
+/// - [#declUnitAnnot]: Unit-level annotation.
+/// - [#declExpr]: Bare expression declaration.
+/// - [#declImport]: Unit or selective import declaration.
+/// - [#declError]: Error-recovery node.
+type AstDecl = #declAnnotated(AstDeclAnnotated)
+  | #declFunction(AstDeclFunction)
+  | #declMethod(AstDeclMethod)
+  | #declStruct(AstDeclStruct)
+  | #declTypeAlias(AstDeclTypeAlias)
+  | #declInterface(AstDeclInterface)
+  | #declLaw(AstDeclLaw)
+  | #declProof(AstDeclProof)
+  | #declBind(AstDeclBind)
+  | #declIndexedDef(AstDeclIndexedDef)
+  | #declPush(AstDeclPush)
+  | #declSignature(AstDeclSignature)
+  | #declUnitAnnot(AstAnnot)
+  | #declExpr(int)
+  | #declImport(AstDeclImport)
+  | #declError;
+
+/// Record destructuring field entry inside [BindDestructShape].
+///
+/// ## Fields
+/// - [field]: Record field name symbol.
+/// - [exposed]: `true` when dot-exposed (`.field`).
+struct RecDestructField { field: SymId, exposed: bool }
+
+/// Record destructuring shape payload.
+///
+/// ## Fields
+/// - [whole_exposed]: `true` when written with whole-group leading dot `.{ ... }`.
+/// - [fields]: Per-field exposure entries.
+struct RecDestructMeta { whole_exposed: bool, fields: [RecDestructField] }
+
+/// Destructuring shape metadata for `DotAssign` bindings.
+///
+/// ## Variants
+/// - [#destructPlain]: Standard comma-separated or typed binding.
+/// - [#destructTuple]: Tuple destructuring (`whole_exposed` flag).
+/// - [#destructRecord]: Record destructuring (`whole_exposed`, `fields`).
+type BindDestructShape = #destructPlain | #destructTuple(bool) | #destructRecord(RecDestructMeta);
+
+/// Optional acknowledged port-push target (`[.]ack = port <- v;`).
+///
+/// ## Fields
+/// - [sym]: Acknowledgment variable symbol.
+/// - [exposed]: `true` when dot-exposed.
+struct AckTarget { sym: SymId, exposed: bool }
+
+/// Per-statement/declaration `DotAssign` binding metadata (`zed_syntax::DotBindMeta`).
+///
+/// ## Fields
+/// - [exposed_targets]: Per-target dot-exposure flags.
+/// - [destruct]: Destructuring shape metadata.
+/// - [ack_target]: Optional acknowledged port-push target.
+struct DotBindMeta { exposed_targets: [bool], destruct: BindDestructShape, ack_target: AckTarget | #none }
+
+/// Named/sized array dimension metadata (`[T; N]` / `[T; rows: N]`).
+///
+/// ## Fields
+/// - [name]: Optional dimension name symbol.
+/// - [extent]: Optional extent expression ID (`-1` when omitted).
+struct AstArrayDim { name: SymId | #none, extent: int }
+
+/// Type-level facet attachment (`T with facet(args)`).
+///
+/// ## Fields
+/// - [facet]: Facet name symbol.
+/// - [args]: Call arguments attached to the facet.
+struct AstTypeFacet { facet: SymId, args: [AstCallArg] }
+
+/// Named type-parameter bound (`where T: Bound`).
+///
+/// ## Fields
+/// - [name]: Bounded type parameter name.
+/// - [bound]: Bound type ID.
+struct AstTypeBound { name: SymId, bound: int }
+
+/// Returns `true` when target index [idx] in [meta] is dot-exposed.
+///
+/// ## Params
+/// - [meta]: Binding metadata.
+/// - [idx]: Zero-based target index.
+///
+/// ## Returns
+/// Exposure flag at [idx] (`false` if out of bounds).
+dot_meta_target_exposed(meta: DotBindMeta, idx: int) -> bool = get_bool(meta.exposed_targets, idx, false);

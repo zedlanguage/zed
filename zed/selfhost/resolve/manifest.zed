@@ -1,0 +1,238 @@
+//! Top-level `zed.manifest` parser and validator.
+//!
+//! Mirrors `parse_manifest` and `extract_bind_entry` in `crates/zed-resolve/src/manifest.rs` 1-to-1, parsing
+//! raw UTF-8 `zed.manifest` text into a validated `PackageManifest` or structured `[ManifestError]` list.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_decl, ast_decl_span, ast_expr, ast_expr_span};
+
+import resolve.deps.intern.{StringInterner, interner_new, interner_resolve_or_empty};
+
+import resolve.deps.mini_lex.{MiniSyntaxError};
+
+import resolve.deps.mini_parse.{parse_manifest_module};
+
+import resolve.deps.sort.{sort_strs};
+
+import resolve.deps.text.{str_join};
+
+import resolve.manifest_model.{
+  Capability,
+  GrantEntry,
+  ManifestError,
+  PackageManifest,
+  cap_set_insert,
+  capability_display,
+  grant_entry_matches_unit,
+  grant_entry_target_dotted,
+  manifest_default,
+  manifest_keys,
+};
+
+import resolve.manifest_parse.{apply_manifest_field, suggest_manifest_key, unescape_zed_string};
+
+import span.types.{FileId, Span, span_synthetic};
+
+/// Returns a synthetic fallback `GrantEntry` for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Dummy `GrantEntry`.
+local dummy_grant_entry() -> GrantEntry = GrantEntry(target: [], capabilities: [], span: span_synthetic());
+
+/// Returns the sorted unique union of capabilities granted by [pm] to [unit_path].
+///
+/// ## Params
+/// - [pm]: Parsed manifest.
+/// - [unit_path]: Unit path segments.
+///
+/// ## Returns
+/// Sorted unique `[Capability]` array.
+manifest_granted_for_unit(
+  pm: PackageManifest,
+  unit_path: [Utf8String],
+) -> [Capability] = // Union the capabilities of every grant entry whose target matches the unit.
+loop i {
+  initial .caps: [Capability] = [];
+  while i < pm.grants.len;
+  e: GrantEntry = pm.grants[i] else #outOfBounds -> dummy_grant_entry();
+  if grant_entry_matches_unit(e, unit_path) {
+    e_caps: [Capability] = e.capabilities;
+    // Insert this entry's capabilities into the running set (duplicates are skipped).
+    caps' = loop j {
+      initial .acc = caps;
+      while j < e_caps.len;
+      c = e_caps[j] else #outOfBounds -> #capNamed("");
+      acc' = cap_set_insert(acc, c);
+    }.acc;
+  };
+}.caps;
+
+/// Formats a canonical `grants = "...";` manifest line adding [cap] for [target].
+///
+/// ## Params
+/// - [pm]: Existing package manifest.
+/// - [target]: Dotted target unit path.
+/// - [cap]: Capability to add.
+///
+/// ## Returns
+/// Formatted `grants = "...";` line matching Rust `PackageManifest::format_grant_addition`.
+manifest_format_grant_addition(pm: PackageManifest, target: Utf8String, cap: Capability) -> Utf8String {
+  empty_caps: [Capability] = [];
+  // Group the existing grants by target so the new grant can be merged in.
+  merged0 = loop i {
+    initial .m: Map(Utf8String, [Capability]) = Map();
+    while i < pm.grants.len;
+    e: GrantEntry = pm.grants[i] else #outOfBounds -> dummy_grant_entry();
+    dotted = grant_entry_target_dotted(e);
+    cur: [Capability] = m.get(dotted) else #notFound -> empty_caps;
+    e_caps: [Capability] = e.capabilities;
+    // Insert each capability of this entry into the target's capability set.
+    upd = loop j {
+      initial .acc = cur;
+      while j < e_caps.len;
+      c = e_caps[j] else #outOfBounds -> #capNamed("");
+      acc' = cap_set_insert(acc, c);
+    }.acc;
+    m' = m.set(dotted, upd);
+  }.m;
+  cur_t: [Capability] = merged0.get(target) else #notFound -> empty_caps;
+  merged = merged0.set(target, cap_set_insert(cur_t, cap));
+  sorted_targets = sort_strs(merged.keys());
+  // Render one `target = [caps]` line per target, in sorted target order.
+  parts = loop i {
+    initial .out: [Utf8String] = [];
+    while i < sorted_targets.len;
+    tgt = sorted_targets[i] else #outOfBounds -> "";
+    cs: [Capability] = merged.get(tgt) else #notFound -> empty_caps;
+    // Render each capability of the current target as text.
+    strs = loop j {
+      initial .s: [Utf8String] = [];
+      while j < cs.len;
+      c = cs[j] else #outOfBounds -> #capNamed("");
+      s' = s.push(capability_display(c));
+    }.s;
+    out' = out.push(tgt ++ ": " ++ str_join(strs, ", ") ++ ";");
+  }.out;
+  "grants = \"" ++ str_join(parts, " ") ++ "\";"
+}
+
+/// Result of parsing a `zed.manifest` file.
+///
+/// ## Variants
+/// - [#manifestOk]: Validated `PackageManifest`.
+/// - [#manifestErr]: Non-empty list of structured `ManifestError` diagnostics.
+type ManifestParseResult = #manifestOk(PackageManifest) | #manifestErr([ManifestError]);
+
+/// Returns `true` when [key] appears in `manifest_keys()`.
+///
+/// ## Params
+/// - [key]: Candidate binding key.
+///
+/// ## Returns
+/// `true` iff [key] is one of the 7 allowed manifest keys.
+local is_known_manifest_key(key: Utf8String) -> bool {
+  ks = manifest_keys();
+  // Linear scan of the known manifest keys; stops at the first match.
+  loop i {
+    initial .found = false;
+    while i < ks.len && !found;
+    if (ks[i] else #outOfBounds -> "") == key {
+      found' = true;
+    };
+  }.found
+}
+
+/// Extracts `(key_name, value_expr_id)` from a plain top-level `key = expr;` binding.
+///
+/// Rejects `local`, typed, multi-target, wildcard, and non-bind declarations.
+///
+/// ## Params
+/// - [arena]: Parsed AST arena.
+/// - [interner]: String interner.
+/// - [decl_id]: Top-level declaration ID.
+///
+/// ## Returns
+/// `#bindEntry(key, value_expr_id)` or `#notBindEntry`.
+local extract_bind_entry(arena: AstArena, interner: StringInterner, decl_id: int) -> #bindEntry(
+  Utf8String,
+  int,
+)
+  | #notBindEntry = match ast_decl(arena, decl_id) {
+  #declBind(b) -> if b.local_kw || b.ty >= 0 || b.targets.len != 1 { #notBindEntry } else {
+    t0 = b.targets[0] else #outOfBounds -> #bindWild;
+    match t0 {
+      #bindName(key_sym) -> #bindEntry(interner_resolve_or_empty(interner, key_sym), b.value),
+      #bindWild -> #notBindEntry,
+    }
+  },
+  _ -> #notBindEntry,
+};
+
+/// Parses and validates a `zed.manifest` source file from raw UTF-8 text.
+///
+/// ## Params
+/// - [file_id]: Source `FileId` for spans.
+/// - [source]: Raw UTF-8 `zed.manifest` contents.
+///
+/// ## Returns
+/// [ManifestParseResult] carrying a validated `PackageManifest` or `[ManifestError]`.
+parse_manifest(file_id: FileId, source: Utf8String) -> ManifestParseResult {
+  parsed_pair = parse_manifest_module(file_id, source, interner_new());
+  interner = parsed_pair[0];
+  parsed = parsed_pair[1];
+  // Convert each parser syntax error into a manifest error.
+  syn_errs = loop i {
+    initial .out: [ManifestError] = [];
+    while i < parsed.errors.len;
+    e = parsed.errors[i] else #outOfBounds -> MiniSyntaxError(message: "", span: span_synthetic());
+    out' = out.push(#mErrSyntax(e.message, e.span));
+  }.out;
+  if syn_errs.len > 0 { #manifestErr(syn_errs) } else {
+    // Apply each top-level `key = value;` binding to the manifest, collecting errors.
+    res = loop i {
+      initial .manifest = manifest_default();
+      initial .errors: [ManifestError] = [];
+      while i < parsed.top_decls.len;
+      decl_id = get_int(parsed.top_decls, i, 0);
+      decl_span = ast_decl_span(parsed.arena, decl_id);
+      match extract_bind_entry(parsed.arena, interner, decl_id) {
+        #notBindEntry -> {
+          errors' = errors.push(#mErrNonBindDecl(decl_span));
+        },
+        #bindEntry(key, val_expr) -> match manifest.key_spans.get(key) {
+          #notFound -> if !is_known_manifest_key(key) {
+            sug = suggest_manifest_key(key);
+            errors' = errors.push(#mErrUnknownKey(key, decl_span, sug[0], sug[1]));
+          } else {
+            m1 = manifest with { key_spans = manifest.key_spans.set(key, decl_span) };
+            val_span = ast_expr_span(parsed.arena, val_expr);
+            match ast_expr(parsed.arena, val_expr) {
+              #exprString(raw_sym) -> match unescape_zed_string(
+                interner_resolve_or_empty(interner, raw_sym),
+              ) {
+                #strOk(text) -> {
+                  applied = apply_manifest_field(m1, key, text, decl_span, errors);
+                  manifest' = applied[0];
+                  errors' = applied[1];
+                },
+                #strErr(msg) -> {
+                  manifest' = m1;
+                  errors' = errors.push(#mErrSyntax(msg, val_span));
+                },
+              },
+              _ -> {
+                manifest' = m1;
+                errors' = errors.push(#mErrNonStringLiteral(key, val_span));
+              },
+            };
+          },
+          first -> {
+            errors' = errors.push(#mErrDuplicateKey(key, first, decl_span));
+          },
+        },
+      };
+    };
+    if res.errors.len == 0 then #manifestOk(res.manifest) else #manifestErr(res.errors)
+  }
+}

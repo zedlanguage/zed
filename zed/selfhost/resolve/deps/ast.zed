@@ -1,0 +1,293 @@
+//! Flat [AstArena] storage and side-table accessors mirroring `zed_syntax::ast::AstArena`.
+//!
+//! Stores declarations, statements, expressions, types, patterns, their spans, and every parser side table
+//! (`DotBindMeta`, struct laws, proofs, refinements, facets, bounds, matching grammar, array dimensions, and
+//! arrow domain uppers).
+//!
+//! Temporary Wave-1 model of `crates/zed-syntax`: the coordinator approved it as a declared temporary module
+//! until the pure-Zed `zed-syntax` port lands on `main`. Wave-2 deletes this file and imports the real port
+//! instead.
+
+import resolve.deps.arr.{get_span};
+
+import resolve.deps.ast_decl.{AstArrayDim, AstDecl, AstStructLaw, AstTypeBound, AstTypeFacet, DotBindMeta};
+
+import resolve.deps.ast_expr.{AstExpr};
+
+import resolve.deps.ast_ops.{SyntaxMode};
+
+import resolve.deps.ast_stmt.{AstBracketRefineItem, AstStmt, AstTypeWhereRefine};
+
+import resolve.deps.ast_ty.{AstPat, AstType};
+
+import resolve.deps.intern.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+/// Flat AST arena mirroring `zed_syntax::ast::AstArena` with every side table.
+///
+/// ## Fields
+/// - [syntax_mode]: Surface syntax mode (`#legacy` or `#dotAssign`).
+/// - [decls]: Declaration nodes indexed by `DeclId`.
+/// - [decl_spans]: Source spans parallel to [decls].
+/// - [stmts]: Statement nodes indexed by `StmtId`.
+/// - [stmt_spans]: Source spans parallel to [stmts].
+/// - [exprs]: Expression nodes indexed by `ExprId`.
+/// - [expr_spans]: Source spans parallel to [exprs].
+/// - [types]: Type nodes indexed by `TypeId`.
+/// - [type_spans]: Source spans parallel to [types].
+/// - [pats]: Pattern nodes indexed by `PatId`.
+/// - [pat_spans]: Source spans parallel to [pats].
+/// - [stmt_dot_metas]: Side map from `StmtId` to `DotBindMeta`.
+/// - [decl_dot_metas]: Side map from `DeclId` to `DotBindMeta`.
+/// - [struct_laws_map]: Side map from `DeclId` to attached `AstStructLaw` list.
+/// - [decl_proofs_map]: Side map from `DeclId` to trailing proof expression IDs.
+/// - [type_where_map]: Side map from `TypeId` to `AstTypeWhereRefine` list.
+/// - [type_bracket_map]: Side map from `TypeId` to bracket refinement groups.
+/// - [type_facets_map]: Side map from `TypeId` to `AstTypeFacet` list.
+/// - [type_bounds_map]: Side map from `TypeId` to `AstTypeBound` list.
+/// - [type_grammar_map]: Side map from `TypeId` to matching grammar symbol.
+/// - [any_tuple_types]: Set of `TypeId`s tagged `is_any_tuple_type`.
+/// - [any_payload_atoms]: Set of `TypeId`s tagged `is_any_payload_atom`.
+/// - [array_dims_map]: Side map from `TypeId` to `AstArrayDim` list.
+/// - [arrow_upper_map]: Side map from `TypeId` to upper domain bound `TypeId`.
+struct AstArena {
+  syntax_mode: SyntaxMode,
+  decls: [AstDecl],
+  decl_spans: [Span],
+  stmts: [AstStmt],
+  stmt_spans: [Span],
+  exprs: [AstExpr],
+  expr_spans: [Span],
+  types: [AstType],
+  type_spans: [Span],
+  pats: [AstPat],
+  pat_spans: [Span],
+  stmt_dot_metas: Map(int, DotBindMeta),
+  decl_dot_metas: Map(int, DotBindMeta),
+  struct_laws_map: Map(int, [AstStructLaw]),
+  decl_proofs_map: Map(int, [int]),
+  type_where_map: Map(int, [AstTypeWhereRefine]),
+  type_bracket_map: Map(int, [[AstBracketRefineItem]]),
+  type_facets_map: Map(int, [AstTypeFacet]),
+  type_bounds_map: Map(int, [AstTypeBound]),
+  type_grammar_map: Map(int, SymId),
+  any_tuple_types: Set(int),
+  any_payload_atoms: Set(int),
+  array_dims_map: Map(int, [AstArrayDim]),
+  arrow_upper_map: Map(int, int),
+}
+
+/// Constructs an empty [AstArena] with [mode].
+///
+/// ## Params
+/// - [mode]: Surface `SyntaxMode`.
+///
+/// ## Returns
+/// Empty [AstArena].
+ast_arena_new(mode: SyntaxMode) -> AstArena = AstArena(
+  syntax_mode: mode,
+  decls: [],
+  decl_spans: [],
+  stmts: [],
+  stmt_spans: [],
+  exprs: [],
+  expr_spans: [],
+  types: [],
+  type_spans: [],
+  pats: [],
+  pat_spans: [],
+  stmt_dot_metas: Map(),
+  decl_dot_metas: Map(),
+  struct_laws_map: Map(),
+  decl_proofs_map: Map(),
+  type_where_map: Map(),
+  type_bracket_map: Map(),
+  type_facets_map: Map(),
+  type_bounds_map: Map(),
+  type_grammar_map: Map(),
+  any_tuple_types: Set(),
+  any_payload_atoms: Set(),
+  array_dims_map: Map(),
+  arrow_upper_map: Map(),
+);
+
+/// Appends [decl] with [span] into [arena], returning `(updated_arena, decl_id)`.
+///
+/// ## Params
+/// - [arena]: Active arena.
+/// - [decl]: Declaration node.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Pair `(arena, decl_id)`.
+ast_push_decl(arena: AstArena, decl: AstDecl, span: Span) -> (AstArena, int) {
+  id = arena.decls.len;
+  (arena with { decls = arena.decls.push(decl), decl_spans = arena.decl_spans.push(span) }, id)
+}
+
+/// Appends [stmt] with [span] into [arena], returning `(updated_arena, stmt_id)`.
+///
+/// ## Params
+/// - [arena]: Active arena.
+/// - [stmt]: Statement node.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Pair `(arena, stmt_id)`.
+ast_push_stmt(arena: AstArena, stmt: AstStmt, span: Span) -> (AstArena, int) {
+  id = arena.stmts.len;
+  (arena with { stmts = arena.stmts.push(stmt), stmt_spans = arena.stmt_spans.push(span) }, id)
+}
+
+/// Appends [expr] with [span] into [arena], returning `(updated_arena, expr_id)`.
+///
+/// ## Params
+/// - [arena]: Active arena.
+/// - [expr]: Expression node.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Pair `(arena, expr_id)`.
+ast_push_expr(arena: AstArena, expr: AstExpr, span: Span) -> (AstArena, int) {
+  id = arena.exprs.len;
+  (arena with { exprs = arena.exprs.push(expr), expr_spans = arena.expr_spans.push(span) }, id)
+}
+
+/// Appends [ty] with [span] into [arena], returning `(updated_arena, type_id)`.
+///
+/// ## Params
+/// - [arena]: Active arena.
+/// - [ty]: Type node.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Pair `(arena, type_id)`.
+ast_push_type(arena: AstArena, ty: AstType, span: Span) -> (AstArena, int) {
+  id = arena.types.len;
+  (arena with { types = arena.types.push(ty), type_spans = arena.type_spans.push(span) }, id)
+}
+
+/// Appends [pat] with [span] into [arena], returning `(updated_arena, pat_id)`.
+///
+/// ## Params
+/// - [arena]: Active arena.
+/// - [pat]: Pattern node.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// Pair `(arena, pat_id)`.
+ast_push_pat(arena: AstArena, pat: AstPat, span: Span) -> (AstArena, int) {
+  id = arena.pats.len;
+  (arena with { pats = arena.pats.push(pat), pat_spans = arena.pat_spans.push(span) }, id)
+}
+
+/// Reads declaration [id] from [arena], returning `[#none]` if out of bounds.
+///
+/// ## Params
+/// - [arena]: Source arena.
+/// - [id]: Declaration index.
+///
+/// ## Returns
+/// `AstDecl` or `[#none]`.
+ast_decl(arena: AstArena, id: int) -> AstDecl | #none = if id < 0
+  || id >= arena.decls.len then #none else arena.decls[id]
+  else #outOfBounds -> #none;
+
+/// Reads statement [id] from [arena], returning `[#none]` if out of bounds.
+///
+/// ## Params
+/// - [arena]: Source arena.
+/// - [id]: Statement index.
+///
+/// ## Returns
+/// `AstStmt` or `[#none]`.
+ast_stmt(arena: AstArena, id: int) -> AstStmt | #none = if id < 0
+  || id >= arena.stmts.len then #none else arena.stmts[id]
+  else #outOfBounds -> #none;
+
+/// Reads expression [id] from [arena], returning `[#none]` if out of bounds.
+///
+/// ## Params
+/// - [arena]: Source arena.
+/// - [id]: Expression index.
+///
+/// ## Returns
+/// `AstExpr` or `[#none]`.
+ast_expr(arena: AstArena, id: int) -> AstExpr | #none = if id < 0
+  || id >= arena.exprs.len then #none else arena.exprs[id]
+  else #outOfBounds -> #none;
+
+/// Reads type [id] from [arena], returning `[#none]` if out of bounds.
+///
+/// ## Params
+/// - [arena]: Source arena.
+/// - [id]: Type index.
+///
+/// ## Returns
+/// `AstType` or `[#none]`.
+ast_ty(arena: AstArena, id: int) -> AstType | #none = if id < 0
+  || id >= arena.types.len then #none else arena.types[id]
+  else #outOfBounds -> #none;
+
+/// Reads pattern [id] from [arena], returning `[#none]` if out of bounds.
+///
+/// ## Params
+/// - [arena]: Source arena.
+/// - [id]: Pattern index.
+///
+/// ## Returns
+/// `AstPat` or `[#none]`.
+ast_pat(arena: AstArena, id: int) -> AstPat | #none = if id < 0
+  || id >= arena.pats.len then #none else arena.pats[id]
+  else #outOfBounds -> #none;
+
+/// Reads declaration span [id], falling back to synthetic span.
+///
+/// ## Params
+/// - [arena]: Source arena.
+/// - [id]: Declaration index.
+///
+/// ## Returns
+/// Recorded `Span` or synthetic span.
+ast_decl_span(arena: AstArena, id: int) -> Span = get_span(arena.decl_spans, id, span_synthetic());
+
+/// Reads statement span [id], falling back to synthetic span.
+///
+/// ## Params
+/// - [arena]: Source arena.
+/// - [id]: Statement index.
+///
+/// ## Returns
+/// Recorded `Span` or synthetic span.
+ast_stmt_span(arena: AstArena, id: int) -> Span = get_span(arena.stmt_spans, id, span_synthetic());
+
+/// Reads expression span [id], falling back to synthetic span.
+///
+/// ## Params
+/// - [arena]: Source arena.
+/// - [id]: Expression index.
+///
+/// ## Returns
+/// Recorded `Span` or synthetic span.
+ast_expr_span(arena: AstArena, id: int) -> Span = get_span(arena.expr_spans, id, span_synthetic());
+
+/// Reads type span [id], falling back to synthetic span.
+///
+/// ## Params
+/// - [arena]: Source arena.
+/// - [id]: Type index.
+///
+/// ## Returns
+/// Recorded `Span` or synthetic span.
+ast_type_span(arena: AstArena, id: int) -> Span = get_span(arena.type_spans, id, span_synthetic());
+
+/// Reads pattern span [id], falling back to synthetic span.
+///
+/// ## Params
+/// - [arena]: Source arena.
+/// - [id]: Pattern index.
+///
+/// ## Returns
+/// Recorded `Span` or synthetic span.
+ast_pat_span(arena: AstArena, id: int) -> Span = get_span(arena.pat_spans, id, span_synthetic());

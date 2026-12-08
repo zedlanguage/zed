@@ -1,0 +1,227 @@
+//! Cycle witness types, path formatting, and deterministic canonical sorters for multi-unit import cycle
+//! diagnostics.
+//!
+//! Mirrors `ImportCycleReport`, `format_dotted_path`, and edge/report sorting in
+//! `crates/zed-resolve/src/cycles.rs` 1-to-1.
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve};
+
+import resolve.model.{UnitId};
+
+import span.types.{Span, span_cmp, span_synthetic};
+
+/// Canonical directed cycle witness in a multi-unit import graph.
+///
+/// ## Fields
+/// - [cycle]: Elementary directed cycle `[u0, u1, ..., uk, u0]` in importer-to-dependency order.
+/// - [paths]: Full dotted symbol paths matching each unit in [cycle].
+/// - [edge_spans]: Source spans of each import edge `cycle[i] -> cycle[i + 1]`.
+/// - [is_self_import]: `true` when this witness represents a direct self-import (`u -> u`).
+struct ImportCycleReport { cycle: [UnitId], paths: [[SymId]], edge_spans: [Span], is_self_import: bool }
+
+/// One directed import edge `(target_unit, import_span)` in canonical adjacency lists.
+///
+/// ## Fields
+/// - [dst]: Target dependency `UnitId`.
+/// - [span]: Source span of the import statement.
+struct CycleEdge { dst: UnitId, span: Span }
+
+/// Formats a dotted unit path (`["geometry", "shapes"]` -> `"geometry.shapes"`).
+///
+/// ## Params
+/// - [segs]: Dotted unit path segments.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Dot-joined unit path string (`"<unknown>"` for missing symbols).
+format_dotted_path(
+  segs: [SymId],
+  interner: StringInterner,
+) -> Utf8String = // Join the path segments with `.`.
+loop i {
+  initial .acc = "";
+  while i < segs.len;
+  sym = segs[i] else #outOfBounds -> SymId(raw: 0);
+  part = match interner_resolve(interner, sym) { #none -> "<unknown>", s -> s };
+  acc' = if i == 0 then part else acc ++ "." ++ part;
+}.acc;
+
+/// Formats [report] as `"a.b -> c.d -> a.b"`.
+///
+/// ## Params
+/// - [report]: Cycle witness report.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Arrow-separated canonical cycle chain string.
+cycle_report_format_chain(
+  report: ImportCycleReport,
+  interner: StringInterner,
+) -> Utf8String = // Join the cycle's unit paths with ` -> `.
+loop i {
+  initial .acc = "";
+  while i < report.paths.len;
+  p = report.paths[i] else #outOfBounds -> [];
+  part = format_dotted_path(p, interner);
+  acc' = if i == 0 then part else acc ++ " -> " ++ part;
+}.acc;
+
+/// Compares two [CycleEdge]s by `(dotted_names[dst], span)`.
+///
+/// ## Params
+/// - [a]: Left edge.
+/// - [b]: Right edge.
+/// - [names]: Precomputed dotted unit names indexed by `UnitId.raw`.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local cmp_cycle_edge(a: CycleEdge, b: CycleEdge, names: [Utf8String]) -> int {
+  na = names[a.dst.raw] else #outOfBounds -> "";
+  nb = names[b.dst.raw] else #outOfBounds -> "";
+  if na < nb { -1 } else if na > nb { 1 } else { span_cmp(a.span, b.span) }
+}
+
+/// Stably sorts [edges] by [cmp_cycle_edge] using iterative bottom-up merge sort.
+///
+/// ## Params
+/// - [edges]: Unsorted outgoing edges for one unit.
+/// - [names]: Dotted unit names.
+///
+/// ## Returns
+/// Deterministically sorted edge list.
+sort_cycle_edges(edges: [CycleEdge], names: [Utf8String]) -> [CycleEdge] {
+  n = edges.len;
+  if n <= 1 { edges } else {
+    dummy = CycleEdge(dst: UnitId(raw: 0), span: span_synthetic());
+    // Bottom-up merge sort: each pass merges adjacent runs of `width` edges, then doubles `width`.
+    loop {
+      initial .cur = edges;
+      initial width = 1;
+      while width < n;
+      // One pass: walk the edges in blocks of `2 * width` and merge each block's two halves.
+      next = loop {
+        initial lo = 0;
+        initial .out: [CycleEdge] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        // Stable two-way merge of `[lo, mid)` and `[mid, hi)`; ties take the left run first.
+        merged = loop {
+          initial i = lo;
+          initial j = mid;
+          initial .run: [CycleEdge] = [];
+          while i < mid || j < hi;
+          if i < mid {
+            ea = cur[i] else #outOfBounds -> dummy;
+            if j >= hi {
+              run' = run.push(ea);
+              i' = i + 1;
+            } else {
+              eb = cur[j] else #outOfBounds -> dummy;
+              if cmp_cycle_edge(ea, eb, names) <= 0 {
+                run' = run.push(ea);
+                i' = i + 1;
+              } else {
+                run' = run.push(eb);
+                j' = j + 1;
+              };
+            };
+          } else {
+            eb = cur[j] else #outOfBounds -> dummy;
+            run' = run.push(eb);
+            j' = j + 1;
+          };
+        }.run;
+        out' = out ++ merged;
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Compares two [ImportCycleReport]s by `(dotted_names[first], !is_self_import)`.
+///
+/// ## Params
+/// - [a]: Left report.
+/// - [b]: Right report.
+/// - [names]: Dotted unit names.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local cmp_cycle_report(a: ImportCycleReport, b: ImportCycleReport, names: [Utf8String]) -> int {
+  ka = if a.cycle.len > 0 {
+    u = a.cycle[0] else #outOfBounds -> UnitId(raw: 0);
+    names[u.raw] else #outOfBounds -> ""
+  } else { "" };
+  kb = if b.cycle.len > 0 {
+    u = b.cycle[0] else #outOfBounds -> UnitId(raw: 0);
+    names[u.raw] else #outOfBounds -> ""
+  } else { "" };
+  if ka < kb { -1 } else if ka > kb { 1 } else {
+    sa = if a.is_self_import then 0 else 1;
+    sb = if b.is_self_import then 0 else 1;
+    if sa < sb then -1 else if sa > sb then 1 else 0
+  }
+}
+
+/// Stably sorts [reports] by [cmp_cycle_report].
+///
+/// ## Params
+/// - [reports]: Unsorted cycle reports.
+/// - [names]: Dotted unit names.
+///
+/// ## Returns
+/// Deterministically sorted cycle reports.
+sort_cycle_reports(reports: [ImportCycleReport], names: [Utf8String]) -> [ImportCycleReport] {
+  n = reports.len;
+  if n <= 1 { reports } else {
+    dummy = ImportCycleReport(cycle: [], paths: [], edge_spans: [], is_self_import: false);
+    // Bottom-up merge sort: each pass merges adjacent runs of `width` reports, then doubles `width`.
+    loop {
+      initial .cur = reports;
+      initial width = 1;
+      while width < n;
+      // One pass: walk the reports in blocks of `2 * width` and merge each block's two halves.
+      next = loop {
+        initial lo = 0;
+        initial .out: [ImportCycleReport] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        // Stable two-way merge of `[lo, mid)` and `[mid, hi)`; ties take the left run first.
+        merged = loop {
+          initial i = lo;
+          initial j = mid;
+          initial .run: [ImportCycleReport] = [];
+          while i < mid || j < hi;
+          if i < mid {
+            ra = cur[i] else #outOfBounds -> dummy;
+            if j >= hi {
+              run' = run.push(ra);
+              i' = i + 1;
+            } else {
+              rb = cur[j] else #outOfBounds -> dummy;
+              if cmp_cycle_report(ra, rb, names) <= 0 {
+                run' = run.push(ra);
+                i' = i + 1;
+              } else {
+                run' = run.push(rb);
+                j' = j + 1;
+              };
+            };
+          } else {
+            rb = cur[j] else #outOfBounds -> dummy;
+            run' = run.push(rb);
+            j' = j + 1;
+          };
+        }.run;
+        out' = out ++ merged;
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}

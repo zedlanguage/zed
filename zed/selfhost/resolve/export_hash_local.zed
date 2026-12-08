@@ -1,0 +1,385 @@
+//! SCC-ordered alpha-normalized hashing for top-level `local` declarations backing `export_hash`.
+//!
+//! Mirrors `compute_local_helper_hashes`, `hash_local_scc`, `finalize_rooted_scc`, and `rooted_scc_order`
+//! from `crates/zed-resolve/src/export_hash_local.rs` 1-to-1.
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena};
+
+import resolve.deps.ds.{DiGraph, digraph_add_edge, digraph_build, digraph_builder_new, tarjan_scc};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_get, interner_resolve_or_empty};
+
+import resolve.export_hash_common.{decl_bound_syms, is_local_decl, strip_annots};
+
+import resolve.export_hash_core.{LocalHashEnv, RefCollectEnv};
+
+import resolve.export_hash_local_sort.{DigestIdx, NamedSym, sort_digest_idxs, sort_named_syms};
+
+import resolve.export_hash_local_wl.{
+  DeclEntry,
+  SccHashCtx,
+  finalize_unique_scc,
+  hash_local_decl_entry,
+  hash_local_decl_group,
+  refine_scc_colors,
+};
+
+import resolve.export_hash_refs.{collect_decl_referenced_syms};
+
+/// Collects references for local helper node [u] in canonical order during rooted BFS traversal.
+///
+/// ## Params
+/// - [u]: Node index.
+/// - [wl_slots]: Stabilized 1-WL color slots.
+/// - [ctx]: Shared `SccHashCtx`.
+/// - [ref_env]: Prebuilt `RefCollectEnv`.
+/// - [resolved]: Previously resolved callee map.
+///
+/// ## Returns
+/// Ordered referenced symbols emitted by node [u].
+local collect_rooted_node_refs(
+  u: int,
+  wl_slots: Map(int, int),
+  ctx: SccHashCtx,
+  ref_env: RefCollectEnv,
+  resolved: Map(int, Digest),
+) -> [SymId] {
+  decls: [DeclEntry] = ctx.local_decls[u] else #outOfBounds -> [];
+  if decls.len <= 1 {
+    loop i {
+      initial .out: [SymId] = [];
+      while i < decls.len;
+      e = decls[i] else #outOfBounds -> DeclEntry(decl_id: -1, target_idx: 0);
+      out' = out ++ collect_decl_referenced_syms(ctx.arena, e.decl_id, ref_env);
+    }.out
+  } else {
+    sym = ctx.local_syms[u] else #outOfBounds -> SymId(raw: 0);
+    env = LocalHashEnv(
+      resolved:,
+      self_sym: sym.raw,
+      scc_slots: wl_slots,
+      unit_aliases: ctx.unit_aliases,
+      top_non_local: ctx.top_non_local,
+    );
+    raw_ord = loop i {
+      initial .xs: [DigestIdx] = [];
+      while i < decls.len;
+      e = decls[i] else #outOfBounds -> DeclEntry(decl_id: -1, target_idx: 0);
+      d = hash_local_decl_entry(ctx.arena, e.decl_id, e.target_idx, ctx.interner, env);
+      xs' = xs.push(DigestIdx(digest: d, idx: e.decl_id));
+    }.xs;
+    ordered = sort_digest_idxs(raw_ord);
+    dummy_di = DigestIdx(digest: digest_zero(), idx: -1);
+    loop i {
+      initial .out: [SymId] = [];
+      while i < ordered.len;
+      item: DigestIdx = ordered[i] else #outOfBounds -> dummy_di;
+      out' = out ++ collect_decl_referenced_syms(ctx.arena, item.idx, ref_env);
+    }.out
+  }
+}
+
+/// Computes canonical rooted BFS discovery order and slot map starting from [root_u].
+///
+/// ## Params
+/// - [root_u]: Entry node index in the symmetric SCC.
+/// - [in_comp]: Set of node indices belonging to this SCC.
+/// - [wl_slots]: Stabilized 1-WL color slots.
+/// - [ctx]: Shared `SccHashCtx`.
+/// - [resolved]: Previously resolved callee map.
+///
+/// ## Returns
+/// Pair `(visit_order, rooted_slots)`.
+local rooted_scc_order(
+  root_u: int,
+  in_comp: Set(int),
+  wl_slots: Map(int, int),
+  ctx: SccHashCtx,
+  resolved: Map(int, Digest),
+) -> ([int], Map(int, int)) {
+  root_sym = ctx.local_syms[root_u] else #outOfBounds -> SymId(raw: 0);
+  utf8_sym = match interner_get(ctx.interner, "Utf8String") { #none -> -1, s -> s.raw };
+  ref_env = RefCollectEnv(
+    unit_aliases: ctx.unit_aliases,
+    top_non_local: ctx.top_non_local,
+    local_syms: ctx.sym_to_idx,
+    utf8_string_sym: utf8_sym,
+  );
+  // BFS with explicit index cursor `q_head` for `O(1)` dequeue.
+  bfs = loop {
+    initial .slots: Map(int, int) = Map().set(root_sym.raw, 0);
+    initial .order: [int] = [root_u];
+    initial queue: [int] = [root_u];
+    initial q_head = 0;
+    while q_head < queue.len;
+    u = get_int(queue, q_head, 0);
+    q_head' = q_head + 1;
+    refs = collect_rooted_node_refs(u, wl_slots, ctx, ref_env, resolved);
+    step = loop ri {
+      initial .cs = slots;
+      initial .co = order;
+      initial .cq = queue;
+      while ri < refs.len;
+      sym = refs[ri] else #outOfBounds -> SymId(raw: 0);
+      v = ctx.sym_to_idx.get(sym.raw) else #notFound -> -1;
+      if v >= 0 && in_comp.contains(v) && !cs.contains(sym.raw) {
+        cs' = cs.set(sym.raw, co.len);
+        co' = co.push(v);
+        cq' = cq.push(v);
+      };
+    };
+    slots' = step.cs;
+    order' = step.co;
+    queue' = step.cq;
+  };
+  (bfs.order, bfs.slots)
+}
+
+/// Finalizes a symmetric tie SCC by hashing all members in rooted BFS order per entry (`0xE6`).
+///
+/// ## Params
+/// - [comp]: SCC member node indices.
+/// - [wl_slots]: Stabilized 1-WL color slots.
+/// - [ctx]: Shared `SccHashCtx`.
+/// - [resolved]: Running resolved map.
+///
+/// ## Returns
+/// Updated resolved map containing every member of [comp].
+local finalize_rooted_scc(
+  comp: [int],
+  wl_slots: Map(int, int),
+  ctx: SccHashCtx,
+  resolved: Map(int, Digest),
+) -> Map(int, Digest) {
+  in_comp = loop i {
+    initial .s: Set(int) = Set();
+    while i < comp.len;
+    s' = s.insert(get_int(comp, i, 0));
+  }.s;
+  // Compute every root's digest against the unmodified `resolved` map first.
+  computed = loop i {
+    initial .syms: [SymId] = [];
+    initial .digs: [Digest] = [];
+    while i < comp.len;
+    root_u = get_int(comp, i, 0);
+    ro = rooted_scc_order(root_u, in_comp, wl_slots, ctx, resolved);
+    ord = ro[0];
+    r_slots = ro[1];
+    h0 = hasher_new(#ast).write_tag(0xE6).write_u64(ord.len);
+    h1 = loop oi {
+      initial .ch = h0;
+      while oi < ord.len;
+      u = get_int(ord, oi, 0);
+      sym = ctx.local_syms[u] else #outOfBounds -> SymId(raw: 0);
+      decls: [DeclEntry] = ctx.local_decls[u] else #outOfBounds -> [];
+      env = LocalHashEnv(
+        resolved:,
+        self_sym: sym.raw,
+        scc_slots: r_slots,
+        unit_aliases: ctx.unit_aliases,
+        top_non_local: ctx.top_non_local,
+      );
+      d = hash_local_decl_group(ctx.arena, decls, ctx.interner, env);
+      ch' = ch.write_digest(d);
+    }.ch;
+    root_sym = ctx.local_syms[root_u] else #outOfBounds -> SymId(raw: 0);
+    syms' = syms.push(root_sym);
+    digs' = digs.push(h1.finish);
+  };
+  loop i {
+    initial .res = resolved;
+    while i < computed.syms.len;
+    sym = computed.syms[i] else #outOfBounds -> SymId(raw: 0);
+    d: Digest = computed.digs[i] else #outOfBounds -> digest_zero();
+    res' = res.set(sym.raw, d);
+  }.res
+}
+
+/// Canonicalizes one strongly connected component [comp] of local top-level helpers.
+///
+/// ## Params
+/// - [comp]: SCC member node indices.
+/// - [ctx]: Shared `SccHashCtx`.
+/// - [resolved]: Previously resolved callee map.
+///
+/// ## Returns
+/// Updated resolved map with digests for every node in [comp].
+local hash_local_scc(comp: [int], ctx: SccHashCtx, resolved: Map(int, Digest)) -> Map(
+  int,
+  Digest,
+) = if comp.len == 1 {
+  u = get_int(comp, 0, 0);
+  sym = ctx.local_syms[u] else #outOfBounds -> SymId(raw: 0);
+  decls: [DeclEntry] = ctx.local_decls[u] else #outOfBounds -> [];
+  env = LocalHashEnv(
+    resolved:,
+    self_sym: sym.raw,
+    scc_slots: Map(),
+    unit_aliases: ctx.unit_aliases,
+    top_non_local: ctx.top_non_local,
+  );
+  d = hash_local_decl_group(ctx.arena, decls, ctx.interner, env);
+  resolved.set(sym.raw, d)
+} else if comp.len > 16 {
+  // Above `MAX_CANON_SCC = 16`, sort deterministically by identifier name (`O(n log n)`).
+  raw_names = loop i {
+    initial .ns: [NamedSym] = [];
+    while i < comp.len;
+    u = get_int(comp, i, 0);
+    sym = ctx.local_syms[u] else #outOfBounds -> SymId(raw: 0);
+    ns' = ns.push(NamedSym(name: interner_resolve_or_empty(ctx.interner, sym), sym:));
+  }.ns;
+  by_name = sort_named_syms(raw_names);
+  dummy_ns = NamedSym(name: "", sym: SymId(raw: 0));
+  slots = loop rank {
+    initial .m: Map(int, int) = Map();
+    while rank < by_name.len;
+    entry: NamedSym = by_name[rank] else #outOfBounds -> dummy_ns;
+    m' = m.set(entry.sym.raw, rank);
+  }.m;
+  finalize_unique_scc(comp, slots, ctx, resolved)
+} else {
+  // Stage 1: iterated 1-WL color refinement until partition stabilization.
+  wl = refine_scc_colors(comp, ctx, resolved);
+  if wl[1] == comp.len { finalize_unique_scc(comp, wl[0], ctx, resolved) } else {
+    finalize_rooted_scc(comp, wl[0], ctx, resolved)
+  }
+};
+
+/// Groups top-level `local` declarations into dense helper-index tables.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [top_decls]: Top-level declaration IDs.
+///
+/// ## Returns
+/// Triple `(sym_to_idx, local_syms, local_decls)`.
+local group_local_decls(arena: AstArena, top_decls: [int]) -> (Map(int, int), [SymId], [[DeclEntry]]) {
+  grouped = loop i {
+    initial .sym_to_idx: Map(int, int) = Map();
+    initial .local_syms: [SymId] = [];
+    initial .local_decls: [[DeclEntry]] = [];
+    while i < top_decls.len;
+    raw_id = get_int(top_decls, i, -1);
+    inner = strip_annots(arena, raw_id);
+    if is_local_decl(arena, inner) {
+      bound = decl_bound_syms(arena, inner);
+      step = loop bi {
+        initial .sm = sym_to_idx;
+        initial .ls = local_syms;
+        initial .ld = local_decls;
+        while bi < bound.len;
+        pair = bound[bi] else #outOfBounds -> (SymId(raw: 0), 0);
+        sym = pair[0];
+        entry = DeclEntry(decl_id: raw_id, target_idx: pair[1]);
+        match sm.get(sym.raw) {
+          #notFound -> {
+            sm' = sm.set(sym.raw, ls.len);
+            ls' = ls.push(sym);
+            ld' = ld.push([entry]);
+          },
+          idx -> {
+            cur: [DeclEntry] = ld[idx] else #outOfBounds -> [];
+            updated = cur.push(entry);
+            ld' = if idx >= 0 && idx < ld.len { ld.set(idx, updated) else #outOfBounds -> [] } else { ld };
+          },
+        };
+      };
+      sym_to_idx' = step.sm;
+      local_syms' = step.ls;
+      local_decls' = step.ld;
+    };
+  };
+  (grouped.sym_to_idx, grouped.local_syms, grouped.local_decls)
+}
+
+/// Builds the directed `caller -> callee` local-helper dependency CSR `DiGraph`.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [local_decls]: Declaration entries per dense local helper node.
+/// - [sym_to_idx]: Map from local helper `SymId.raw` to dense node ID.
+/// - [ref_env]: Prebuilt `RefCollectEnv`.
+///
+/// ## Returns
+/// Materialized CSR `DiGraph` over `0..local_decls.len`.
+local build_local_dep_graph(
+  arena: AstArena,
+  local_decls: [[DeclEntry]],
+  sym_to_idx: Map(int, int),
+  ref_env: RefCollectEnv,
+) -> DiGraph {
+  gb = loop u {
+    initial .b = digraph_builder_new(local_decls.len);
+    while u < local_decls.len;
+    decls: [DeclEntry] = local_decls[u] else #outOfBounds -> [];
+    refs = loop di {
+      initial .rs: [SymId] = [];
+      while di < decls.len;
+      e = decls[di] else #outOfBounds -> DeclEntry(decl_id: -1, target_idx: 0);
+      rs' = rs ++ collect_decl_referenced_syms(arena, e.decl_id, ref_env);
+    }.rs;
+    b' = loop ri {
+      initial .cb = b;
+      while ri < refs.len;
+      sym = refs[ri] else #outOfBounds -> SymId(raw: 0);
+      v = sym_to_idx.get(sym.raw) else #notFound -> -1;
+      if v >= 0 && v != u {
+        cb' = digraph_add_edge(cb, u, v);
+      };
+    }.cb;
+  }.b;
+  digraph_build(gb)
+}
+
+/// Computes alpha-normalized digests for all top-level `local` declarations in callee-first SCC topological
+/// order (`O(V + E)`).
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [top_decls]: Top-level declaration IDs.
+/// - [interner]: String interner.
+/// - [unit_aliases]: Whole-unit import aliases `SymId.raw -> dotted path`.
+/// - [top_non_local]: Set of non-local top-level bound `SymId.raw` identifiers.
+///
+/// ## Returns
+/// Map from local helper `SymId.raw` to its canonical BLAKE3-256 `Digest`.
+compute_local_helper_hashes(
+  arena: AstArena,
+  top_decls: [int],
+  interner: StringInterner,
+  unit_aliases: Map(int, [SymId]),
+  top_non_local: Set(int),
+) -> Map(int, Digest) {
+  grouped = group_local_decls(arena, top_decls);
+  sym_to_idx = grouped[0];
+  local_syms = grouped[1];
+  local_decls = grouped[2];
+  if local_syms.len == 0 { Map() } else {
+    utf8_sym = match interner_get(interner, "Utf8String") { #none -> -1, s -> s.raw };
+    ref_env = RefCollectEnv(unit_aliases:, top_non_local:, local_syms: sym_to_idx, utf8_string_sym: utf8_sym);
+    scc = tarjan_scc(build_local_dep_graph(arena, local_decls, sym_to_idx, ref_env));
+    ctx = SccHashCtx(
+      local_syms:,
+      local_decls:,
+      sym_to_idx:,
+      arena:,
+      interner:,
+      unit_aliases:,
+      top_non_local:,
+    );
+    // Hash SCCs in Tarjan reverse topological order (callees before callers).
+    loop ci {
+      initial .res: Map(int, Digest) = Map();
+      while ci < scc.components.len;
+      comp: [int] = scc.components[ci] else #outOfBounds -> [];
+      res' = hash_local_scc(comp, ctx, res);
+    }.res
+  }
+}

@@ -1,0 +1,152 @@
+//! Shared helpers for the differential probes in `zed/selfhost/resolve/tests/`.
+//!
+//! `crates/zed-driver/tests/r8_selfhost_port_resolve.rs` builds the same AST fixtures in Rust with the same
+//! node order, the same interned names, and the same span layout, so node IDs, `SymId`s, and spans agree.
+
+import resolve.deps.ast.{AstArena, ast_arena_new, ast_push_decl, ast_push_expr, ast_push_stmt, ast_push_type};
+
+import resolve.deps.ast_decl.{AstDecl, AstDeclFunction};
+
+import resolve.deps.ast_expr.{AstExpr};
+
+import resolve.deps.ast_ops.{AstParam};
+
+import resolve.deps.ast_stmt.{AstStmt};
+
+import resolve.deps.ast_ty.{AstType};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_intern, interner_new, sym_id};
+
+import resolve.deps.text.{int_to_str, str_byte};
+
+import span.types.{Span, byte_pos_new, file_id_new, span_new};
+
+/// Span `lo..lo + 1` in file `0`.
+///
+/// ## Params
+/// - [lo]: Start byte offset.
+///
+/// ## Returns
+/// One-byte span starting at [lo].
+node_span(lo: int) -> Span = span_new(file_id_new(0), byte_pos_new(lo), byte_pos_new(lo + 1));
+
+/// Empty span `0..0` in file `0`, used for parameters, arguments, and annotations.
+///
+/// ## Returns
+/// Empty span at offset `0`.
+sp0() -> Span = span_new(file_id_new(0), byte_pos_new(0), byte_pos_new(0));
+
+/// Renders a span as `start..end`.
+///
+/// ## Params
+/// - [s]: Span to render.
+///
+/// ## Returns
+/// The text `start..end`.
+sp_text(s: Span) -> Utf8String = int_to_str(s.start.raw) ++ ".." ++ int_to_str(s.end.raw);
+
+/// Interns [names] in order into a fresh interner, so the name at index `i` gets `SymId` `i`.
+///
+/// ## Params
+/// - [names]: Names to intern.
+///
+/// ## Returns
+/// The filled interner.
+intern_names(names: [Utf8String]) -> StringInterner = loop i {
+  initial .it = interner_new();
+  while i < names.len;
+  n = names[i] else #outOfBounds -> "";
+  it' = interner_intern(it, n)[0];
+}.it;
+
+/// Builds an arena from node tables. Node `i` of each table gets ID `i` and the span `node_span(base + i)`,
+/// with base `0` for expressions, `300` for types, `500` for statements, and `800` for declarations.
+///
+/// ## Params
+/// - [exprs]: Expression nodes.
+/// - [types]: Type nodes.
+/// - [stmts]: Statement nodes.
+/// - [decls]: Declaration nodes.
+///
+/// ## Returns
+/// The arena holding every node.
+arena_from(exprs: [AstExpr], types: [AstType], stmts: [AstStmt], decls: [AstDecl]) -> AstArena {
+  a0 = loop i {
+    initial .a = ast_arena_new(#dotAssign);
+    while i < exprs.len;
+    e = exprs[i] else #outOfBounds -> #exprError;
+    a' = ast_push_expr(a, e, node_span(i))[0];
+  }.a;
+  a1 = loop i {
+    initial .a = a0;
+    while i < types.len;
+    t = types[i] else #outOfBounds -> #tyError;
+    a' = ast_push_type(a, t, node_span(300 + i))[0];
+  }.a;
+  a2 = loop i {
+    initial .a = a1;
+    while i < stmts.len;
+    s = stmts[i] else #outOfBounds -> #stmtError;
+    a' = ast_push_stmt(a, s, node_span(500 + i))[0];
+  }.a;
+  loop i {
+    initial .a = a2;
+    while i < decls.len;
+    d = decls[i] else #outOfBounds -> #declError;
+    a' = ast_push_decl(a, d, node_span(800 + i))[0];
+  }.a
+}
+
+/// Shorthand for `SymId` [raw].
+///
+/// ## Params
+/// - [raw]: Index into the interned name list.
+///
+/// ## Returns
+/// The symbol.
+s(raw: int) -> SymId = sym_id(raw);
+
+/// Function parameter named by symbol [name] with type ID [ty] (`-1` for none) and no default.
+///
+/// ## Params
+/// - [name]: Name symbol index.
+/// - [is_pos]: `true` for a parameter passed by position.
+/// - [ty]: Type ID, or `-1`.
+///
+/// ## Returns
+/// The parameter.
+prm(name: int, is_pos: bool, ty: int) -> AstParam = AstParam(
+  name: sym_id(name),
+  is_pos:,
+  ty:,
+  default_expr: -1,
+  span: sp0(),
+);
+
+/// Function declaration with no test cases.
+///
+/// ## Params
+/// - [local_kw]: `true` for a `local` function.
+/// - [name]: Name symbol index.
+/// - [params]: Parameters.
+/// - [ret_ty]: Return type ID, or `-1`.
+/// - [body]: Body expression ID.
+///
+/// ## Returns
+/// The declaration.
+fun(local_kw: bool, name: int, params: [AstParam], ret_ty: int, body: int) -> AstDecl = #declFunction(
+  AstDeclFunction(local_kw:, name: sym_id(name), params:, ret_ty:, body:, tests: []),
+);
+
+/// Polynomial checksum of the bytes of [text] masked to 31 bits, used as a 4-way `main` result.
+///
+/// ## Params
+/// - [text]: Text to sum.
+///
+/// ## Returns
+/// The checksum.
+text_checksum(text: Utf8String) -> int = loop i {
+  initial .acc = 0;
+  while i < text.byte_len;
+  acc' = bitAnd(acc * 31 + str_byte(text, i), 0x7FFF_FFFF);
+}.acc;

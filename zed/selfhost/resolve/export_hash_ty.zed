@@ -1,0 +1,317 @@
+//! Exhaustive type and struct declaration alpha-hashing helpers backing `export_hash_decl`.
+//!
+//! Mirrors type and struct hashing from `crates/zed-resolve/src/export_hash_ty.rs` 1-to-1: every `AstType`
+//! and `AstStructField` variant emits its exact Rust tag byte and complete structural framing.
+
+import hash.hasher.{FramedHasher};
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_ty};
+
+import resolve.deps.ast_decl.{AstArrayDim, AstStructField, AstStructFieldTyped};
+
+import resolve.deps.ast_ops.{AstTypeArg, AstTypeParamDecl, range_kind_tag};
+
+import resolve.deps.ast_ty.{AstRecordTypeField, AstType};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.export_hash_common.{hash_lit, hash_signed_lit, hash_type_params, hash_type_path};
+
+import resolve.export_hash_core.{
+  AlphaScope,
+  HashWork,
+  LocalHashEnv,
+  alpha_push_scope,
+  dummy_type_arg,
+  push_hw,
+};
+
+import resolve.export_hash_ty_meta.{hash_arrow_type, hash_type_side_tables_prefix};
+
+import span.types.{span_synthetic};
+
+/// Frames named/unnamed type arguments and schedules their `TypeId`s in reverse.
+///
+/// ## Params
+/// - [args]: Type argument list.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+local hash_type_args(args: [AstTypeArg], interner: StringInterner, h: FramedHasher, work: [HashWork]) -> (
+  FramedHasher,
+  [HashWork],
+) {
+  h0 = h.write_u64(args.len);
+  h1 = loop i {
+    initial .ch = h0;
+    while i < args.len;
+    arg: AstTypeArg = args[i] else #outOfBounds -> dummy_type_arg();
+    ch' = match arg.name {
+      #none -> ch.write_bool(false),
+      nm -> ch.write_bool(true).write_str(interner_resolve_or_empty(interner, nm)),
+    };
+  }.ch;
+  w1 = loop i {
+    initial .cw = work;
+    while i < args.len;
+    arg: AstTypeArg = args[args.len - 1 - i] else #outOfBounds -> dummy_type_arg();
+    cw' = push_hw(cw, #hwType(arg.ty));
+  }.cw;
+  (h1, w1)
+}
+
+/// Writes [tag] and length prefix for [items], scheduling each `TypeId` in reverse.
+///
+/// ## Params
+/// - [tag]: Variant discriminant byte (`0x7D`, `0x80`, or `0x81`).
+/// - [items]: Member type IDs.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+local hash_type_list(tag: int, items: [int], h: FramedHasher, work: [HashWork]) -> (
+  FramedHasher,
+  [HashWork],
+) {
+  h1 = h.write_tag(tag).write_u64(items.len);
+  w1 = loop i {
+    initial .cw = work;
+    while i < items.len;
+    cw' = push_hw(cw, #hwType(get_int(items, items.len - 1 - i, -1)));
+  }.cw;
+  (h1, w1)
+}
+
+/// Hashes `Type::Array` (`0x7C` unsized, `0x85` sized/named dimensions) and schedules element type.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Array type ID.
+/// - [inner]: Element type ID.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+local hash_array_type(
+  arena: AstArena,
+  id: int,
+  inner: int,
+  interner: StringInterner,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (FramedHasher, [HashWork]) = match arena.array_dims_map.get(id) {
+  #notFound -> (h.write_tag(0x7C), push_hw(work, #hwType(inner))),
+  dims -> {
+    h0 = h.write_tag(0x85).write_u64(dims.len);
+    h1 = loop i {
+      initial .ch = h0;
+      while i < dims.len;
+      d: AstArrayDim = dims[i] else #outOfBounds -> AstArrayDim(name: #none, extent: -1);
+      c0 = match d.name {
+        #none -> ch.write_bool(false),
+        nm -> ch.write_bool(true).write_str(interner_resolve_or_empty(interner, nm)),
+      };
+      ch' = c0.write_bool(d.extent >= 0);
+    }.ch;
+    w1 = loop i {
+      initial .cw = work;
+      while i < dims.len;
+      d: AstArrayDim = dims[dims.len - 1 - i] else #outOfBounds -> AstArrayDim(name: #none, extent: -1);
+      if d.extent >= 0 {
+        cw' = push_hw(cw, #hwExpr(d.extent));
+      };
+    }.cw;
+    (h1, push_hw(w1, #hwType(inner)))
+  },
+};
+
+/// Hashes compound `AstType` variants (`0x7B..0x86`).
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Type ID.
+/// - [ty]: Compound type node.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+local hash_step_type_compound(
+  arena: AstArena,
+  id: int,
+  ty: AstType,
+  interner: StringInterner,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (FramedHasher, [HashWork]) = match ty {
+  #tyRange(r) -> {
+    h1 = h.write_tag(0x7B).write_u8(range_kind_tag(r.kind));
+    h2 = h1.write_bool(r.low >= 0).write_bool(r.high >= 0);
+    w1: [HashWork] = if r.high >= 0 then push_hw(work, #hwExpr(r.high)) else work;
+    w2: [HashWork] = if r.low >= 0 then push_hw(w1, #hwExpr(r.low)) else w1;
+    (h2, push_hw(w2, #hwType(r.base)))
+  },
+  #tyArray(inner) -> hash_array_type(arena, id, inner, interner, h, work),
+  #tyTuple(items) -> hash_type_list(0x7D, items, h, work),
+  #tyRecord(fields) -> {
+    h0 = h.write_tag(0x7E).write_u64(fields.len);
+    h1 = loop i {
+      initial .ch = h0;
+      while i < fields.len;
+      f: AstRecordTypeField = fields[i] else #outOfBounds -> AstRecordTypeField(name: SymId(raw: 0), ty: -1);
+      ch' = ch.write_str(interner_resolve_or_empty(interner, f.name));
+    }.ch;
+    w1 = loop i {
+      initial .cw = work;
+      while i < fields.len;
+      f: AstRecordTypeField = fields[fields.len - 1 - i]
+        else #outOfBounds -> AstRecordTypeField(name: SymId(raw: 0), ty: -1);
+      cw' = push_hw(cw, #hwType(f.ty));
+    }.cw;
+    (h1, w1)
+  },
+  #tyNot(inner) -> (h.write_tag(0x7F), push_hw(work, #hwType(inner))),
+  #tyAnd(items) -> hash_type_list(0x80, items, h, work),
+  #tyOr(items) -> hash_type_list(0x81, items, h, work),
+  #tyDiff(d) -> (h.write_tag(0x82), push_hw(push_hw(work, #hwType(d.excluded)), #hwType(d.base))),
+  #tyArrow(ar) -> hash_arrow_type(arena, id, ar.params, ar.partial, ar.ret, interner, h, work),
+  #tyError -> (h.write_tag(0x84), work),
+  _ -> (h, work),
+};
+
+/// Hashes one `AstType` node [id] including its optional side-table prefix.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Type ID.
+/// - [interner]: String interner.
+/// - [local_env]: Active `LocalHashEnv`.
+/// - [ty_alpha]: Active type-parameter `AlphaScope`.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+hash_step_type(
+  arena: AstArena,
+  id: int,
+  interner: StringInterner,
+  local_env: LocalHashEnv,
+  ty_alpha: AlphaScope,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (FramedHasher, [HashWork]) = match ast_ty(arena, id) {
+  #none -> (h, work),
+  ty -> {
+    pre = hash_type_side_tables_prefix(arena, id, interner, h, work);
+    h0 = pre[0];
+    w0 = pre[1];
+    match ty {
+      #tyName(path) -> (hash_type_path(path, interner, local_env, ty_alpha, h0.write_tag(0x70)), w0),
+      #tyApply(a) -> {
+        h1 = hash_type_path(a.path, interner, local_env, ty_alpha, h0.write_tag(0x71));
+        hash_type_args(a.args, interner, h1, w0)
+      },
+      #tyAtom(sym) -> (hash_lit(0x72, sym, interner, h0), w0),
+      #tyAtomApply(a) -> {
+        h1 = h0.write_tag(0x73).write_str(interner_resolve_or_empty(interner, a.name));
+        hash_type_args(a.args, interner, h1, w0)
+      },
+      #tyAnyAtom -> (h0.write_tag(0x74), w0),
+      #tyInfer -> (h0.write_tag(0x75), w0),
+      #tyLitInt(sl) -> (hash_signed_lit(0x76, sl.neg, sl.text, interner, h0), w0),
+      #tyLitRat(sl) -> (hash_signed_lit(0x77, sl.neg, sl.text, interner, h0), w0),
+      #tyLitFloat(sl) -> (hash_signed_lit(0x78, sl.neg, sl.text, interner, h0), w0),
+      #tyLitBool(b) -> (h0.write_tag(0x79).write_bool(b), w0),
+      #tyLitString(s) -> (hash_lit(0x7A, s, interner, h0), w0),
+      other -> hash_step_type_compound(arena, id, other, interner, h0, w0),
+    }
+  },
+};
+
+/// Hashes a `Decl::Struct` declaration (`0x04`) with type params and fields (`0x10`, `0x11`).
+///
+/// ## Params
+/// - [name]: Struct name symbol.
+/// - [include_name]: `true` to write the public struct name verbatim.
+/// - [type_params]: Generic type parameters.
+/// - [fields]: Struct fields and embedded imports.
+/// - [interner]: String interner.
+/// - [local_env]: Active `LocalHashEnv`.
+/// - [ty_alpha]: Active type-parameter `AlphaScope`.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Triple `(updated_ty_alpha, updated_hasher, updated_work)`.
+hash_struct_decl(
+  name: SymId,
+  include_name: bool,
+  type_params: [AstTypeParamDecl],
+  fields: [AstStructField],
+  interner: StringInterner,
+  local_env: LocalHashEnv,
+  ty_alpha: AlphaScope,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (AlphaScope, FramedHasher, [HashWork]) {
+  h0 = h.write_tag(0x04);
+  h1 = if include_name then h0.write_str(interner_resolve_or_empty(interner, name)) else h0;
+  ta0 = alpha_push_scope(ty_alpha);
+  w0 = push_hw(work, #hwPopTypeScope);
+  tp_res = hash_type_params(type_params, interner, ta0, h1);
+  ta1 = tp_res[0];
+  h2 = tp_res[1].write_u64(fields.len);
+  // Match Rust exact reverse field loop writing field headers and scheduling types/defaults.
+  st = loop i {
+    initial .ch = h2;
+    initial .cw = w0;
+    while i < fields.len;
+    f: AstStructField = fields[fields.len - 1 - i]
+      else #outOfBounds -> #sfTyped(
+        AstStructFieldTyped(
+          local_kw: false,
+          name: SymId(raw: 0),
+          ty: -1,
+          default_expr: -1,
+          span: span_synthetic(),
+        ),
+      );
+    match f {
+      #sfTyped(sf) -> {
+        c0 = ch.write_tag(0x10).write_bool(sf.local_kw);
+        c1 = c0.write_bool(sf.default_expr >= 0);
+        ch' = c1.write_str(interner_resolve_or_empty(interner, sf.name));
+        w_d: [HashWork] = if sf.default_expr >= 0 then push_hw(cw, #hwExpr(sf.default_expr)) else cw;
+        cw' = push_hw(w_d, #hwType(sf.ty));
+      },
+      #sfImport(imp) -> {
+        c0 = hash_type_path(imp.path, interner, local_env, ta1, ch.write_tag(0x11));
+        c1 = c0.write_u64(imp.args.len);
+        ar = loop j {
+          initial .ah = c1;
+          initial .aw = cw;
+          while j < imp.args.len;
+          arg: AstTypeArg = imp.args[imp.args.len - 1 - j] else #outOfBounds -> dummy_type_arg();
+          ah' = match arg.name {
+            #none -> ah.write_bool(false),
+            nm -> ah.write_bool(true).write_str(interner_resolve_or_empty(interner, nm)),
+          };
+          aw' = push_hw(aw, #hwType(arg.ty));
+        };
+        ch' = ar.ah;
+        cw' = ar.aw;
+      },
+    };
+  };
+  (ta1, st.ch, st.cw)
+}

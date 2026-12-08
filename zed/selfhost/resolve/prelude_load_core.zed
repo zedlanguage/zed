@@ -1,0 +1,355 @@
+//! Prelude unit data structures, deterministic BLAKE3 bundle hashing, declaration export collection, and
+//! `LoadedPrelude` queries (`R2-04`).
+//!
+//! Mirrors `PreludeUnitData`, `LoadedPrelude`, `compute_prelude_bundle_hash`, `collect_decl_names`, and the
+//! `LoadedPrelude` methods in `crates/zed-resolve/src/prelude_load.rs` 1-to-1. The unit loaders live in
+//! `prelude_load.zed`; `collect_prelude_reach` and `order_prelude_first` live in `prelude_tier.zed`.
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_arena_new, ast_decl};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.deps.mini_parse.{MiniParseOutput};
+
+import resolve.deps.sort.{binary_search_int, sort_dedup_strs};
+
+import resolve.prelude.{PreludeConfig, prelude_config_standard, sort_dedup_syms};
+
+import span.types.{FileId};
+
+/// Parsed and content-addressed representation of a single prelude unit.
+///
+/// ## Fields
+/// - [path]: Path segments (`["prelude", "core"]`).
+/// - [dotted]: Canonical dotted name (`"prelude.core"`).
+/// - [file_id]: Synthetic `FileId` assigned during parsing.
+/// - [source]: Raw UTF-8 source text.
+/// - [parsed]: Parsed AST arena and syntax errors.
+/// - [export_address]: Alpha-normalized framed BLAKE3 export content address (`#module`).
+/// - [public_values]: Sorted deduplicated public value/function/method symbols.
+/// - [public_types]: Sorted deduplicated public type/struct symbols.
+/// - [public_structs]: Sorted deduplicated public struct symbols (subset of [public_types]).
+/// - [local_values]: Sorted deduplicated `local` value/function symbols.
+/// - [local_types]: Sorted deduplicated `local` type/struct symbols.
+struct PreludeUnitData {
+  path: [Utf8String],
+  dotted: Utf8String,
+  file_id: FileId,
+  source: Utf8String,
+  parsed: MiniParseOutput,
+  export_address: Digest,
+  public_values: [SymId],
+  public_types: [SymId],
+  public_structs: [SymId],
+  local_values: [SymId],
+  local_types: [SymId],
+}
+
+/// Pure, immutable loaded prelude bundle containing all parsed units and bundle digest.
+///
+/// ## Fields
+/// - [units]: Loaded prelude units in canonical order.
+/// - [content_hash]: Framed BLAKE3 bundle digest (`#module`).
+struct LoadedPrelude { units: [PreludeUnitData], content_hash: Digest }
+
+/// Collected public/local symbol tables returned by [collect_decl_names].
+///
+/// ## Fields
+/// - [pub_vals]: Sorted deduplicated public value/function/method symbols.
+/// - [pub_tys]: Sorted deduplicated public type/struct symbols.
+/// - [pub_structs]: Sorted deduplicated public struct symbols.
+/// - [loc_vals]: Sorted deduplicated `local` value/function symbols.
+/// - [loc_tys]: Sorted deduplicated `local` type/struct symbols.
+struct CollectedDeclNames {
+  pub_vals: [SymId],
+  pub_tys: [SymId],
+  pub_structs: [SymId],
+  loc_vals: [SymId],
+  loc_tys: [SymId],
+}
+
+/// Computes a framed BLAKE3 bundle digest (`Domain::Module`) over ordered prelude tuples.
+///
+/// Matches `crates/zed-resolve/src/prelude_load.rs::compute_prelude_bundle_hash` bit-for-bit.
+///
+/// ## Params
+/// - [entries]: Ordered `(dotted_path, source_text, export_address)` tuples.
+///
+/// ## Returns
+/// Framed 256-bit BLAKE3 `Digest`.
+compute_prelude_bundle_hash(entries: [(Utf8String, Utf8String, Digest)]) -> Digest {
+  h0 = hasher_new(#module).write_str("zed-prelude-bundle-v1").write_u64(entries.len);
+  // Frame each `(dotted, source, address)` tuple in bundle order.
+  h1 = loop i {
+    initial .h = h0;
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> ("", "", digest_zero());
+    h' = h.write_str(e[0]).write_str(e[1]).write_digest(e[2]);
+  }.h;
+  h1.finish
+}
+
+/// Unwraps `#declAnnotated` layers around [raw_id] to locate the underlying declaration ID.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [raw_id]: Top-level declaration ID.
+///
+/// ## Returns
+/// Unwrapped inner declaration ID.
+local unwrap_annotated_id(
+  arena: AstArena,
+  raw_id: int,
+) -> int = // Peel `#declAnnotated` wrappers until a non-annotated declaration is reached.
+loop {
+  initial .id = raw_id;
+  initial done = false;
+  while !done;
+  match ast_decl(arena, id) {
+    #declAnnotated(a) -> {
+      id' = a.decl;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.id;
+
+/// Collects sorted deduplicated public and `local` value/type/struct names from [top_decls].
+///
+/// ## Params
+/// - [arena]: Parsed AST arena.
+/// - [top_decls]: Top-level declaration IDs.
+///
+/// ## Returns
+/// [CollectedDeclNames].
+collect_decl_names(arena: AstArena, top_decls: [int]) -> CollectedDeclNames {
+  // Sort each top-level declaration's names into public or local, value or type.
+  res = loop i {
+    initial .pub_vals: [SymId] = [];
+    initial .pub_tys: [SymId] = [];
+    initial .pub_structs: [SymId] = [];
+    initial .loc_vals: [SymId] = [];
+    initial .loc_tys: [SymId] = [];
+    while i < top_decls.len;
+    id = unwrap_annotated_id(arena, get_int(top_decls, i, 0));
+    step = match ast_decl(arena, id) {
+      #declFunction(f) -> if f.local_kw {
+        (pub_vals, pub_tys, pub_structs, loc_vals.push(f.name), loc_tys)
+      } else { (pub_vals.push(f.name), pub_tys, pub_structs, loc_vals, loc_tys) },
+      #declMethod(m) -> if m.local_kw {
+        (pub_vals, pub_tys, pub_structs, loc_vals.push(m.name), loc_tys)
+      } else { (pub_vals.push(m.name), pub_tys, pub_structs, loc_vals, loc_tys) },
+      #declSignature(sg) -> if sg.local_kw {
+        (pub_vals, pub_tys, pub_structs, loc_vals.push(sg.name), loc_tys)
+      } else { (pub_vals.push(sg.name), pub_tys, pub_structs, loc_vals, loc_tys) },
+      #declBind(b) -> {
+        // Collect the names bound by this `bind`; wildcards bind nothing.
+        names = loop j {
+          initial .ns: [SymId] = [];
+          while j < b.targets.len;
+          t = b.targets[j] else #outOfBounds -> #bindWild;
+          ns' = match t { #bindName(sym) -> ns.push(sym), #bindWild -> ns };
+        }.ns;
+        if b.local_kw { (pub_vals, pub_tys, pub_structs, loc_vals ++ names, loc_tys) } else {
+          (pub_vals ++ names, pub_tys, pub_structs, loc_vals, loc_tys)
+        }
+      },
+      #declStruct(st) -> if st.local_kw {
+        (pub_vals, pub_tys, pub_structs, loc_vals, loc_tys.push(st.name))
+      } else { (pub_vals, pub_tys.push(st.name), pub_structs.push(st.name), loc_vals, loc_tys) },
+      #declTypeAlias(ta) -> if ta.local_kw {
+        (pub_vals, pub_tys, pub_structs, loc_vals, loc_tys.push(ta.name))
+      } else { (pub_vals, pub_tys.push(ta.name), pub_structs, loc_vals, loc_tys) },
+      _ -> (pub_vals, pub_tys, pub_structs, loc_vals, loc_tys),
+    };
+    pub_vals' = step[0];
+    pub_tys' = step[1];
+    pub_structs' = step[2];
+    loc_vals' = step[3];
+    loc_tys' = step[4];
+  };
+  CollectedDeclNames(
+    pub_vals: sort_dedup_syms(res.pub_vals),
+    pub_tys: sort_dedup_syms(res.pub_tys),
+    pub_structs: sort_dedup_syms(res.pub_structs),
+    loc_vals: sort_dedup_syms(res.loc_vals),
+    loc_tys: sort_dedup_syms(res.loc_tys),
+  )
+}
+
+/// Returns `true` when sorted `[SymId]` array [syms] contains [target].
+///
+/// ## Params
+/// - [syms]: Sorted `[SymId]` array.
+/// - [target]: Queried symbol.
+///
+/// ## Returns
+/// `true` iff present.
+local syms_sorted_contains(syms: [SymId], target: SymId) -> bool {
+  // Extract the raw ints so a binary search can run on them.
+  raws = loop i {
+    initial .out: [int] = [];
+    while i < syms.len;
+    out' = out.push((syms[i] else #outOfBounds -> SymId(raw: -1)).raw);
+  }.out;
+  match binary_search_int(raws, target.raw) { #found(_) -> true, #insertAt(_) -> false }
+}
+
+/// Returns `true` when [sym] is a publicly exported value/function from [lp].
+///
+/// ## Params
+/// - [lp]: Loaded prelude bundle.
+/// - [sym]: Queried symbol.
+///
+/// ## Returns
+/// `true` if exported by any unit in [lp].
+loaded_prelude_contains_public_value(
+  lp: LoadedPrelude,
+  sym: SymId,
+) -> bool = // Scan the units until one exports the symbol as a public value.
+loop i {
+  initial .found = false;
+  while i < lp.units.len && !found;
+  u = lp.units[i] else #outOfBounds -> dummy_prelude_unit();
+  if syms_sorted_contains(u.public_values, sym) {
+    found' = true;
+  };
+}.found;
+
+/// Returns `true` when [sym] is a publicly exported type/struct from [lp].
+///
+/// ## Params
+/// - [lp]: Loaded prelude bundle.
+/// - [sym]: Queried symbol.
+///
+/// ## Returns
+/// `true` if exported by any unit in [lp].
+loaded_prelude_contains_public_type(
+  lp: LoadedPrelude,
+  sym: SymId,
+) -> bool = // Scan the units until one exports the symbol as a public type.
+loop i {
+  initial .found = false;
+  while i < lp.units.len && !found;
+  u = lp.units[i] else #outOfBounds -> dummy_prelude_unit();
+  if syms_sorted_contains(u.public_types, sym) {
+    found' = true;
+  };
+}.found;
+
+/// Returns `true` when [sym] is a publicly exported struct from [lp].
+///
+/// ## Params
+/// - [lp]: Loaded prelude bundle.
+/// - [sym]: Queried symbol.
+///
+/// ## Returns
+/// `true` if exported as a struct by any unit in [lp].
+loaded_prelude_contains_public_struct(
+  lp: LoadedPrelude,
+  sym: SymId,
+) -> bool = // Scan the units until one exports the symbol as a public struct.
+loop i {
+  initial .found = false;
+  while i < lp.units.len && !found;
+  u = lp.units[i] else #outOfBounds -> dummy_prelude_unit();
+  if syms_sorted_contains(u.public_structs, sym) {
+    found' = true;
+  };
+}.found;
+
+/// Builds a `PreludeConfig` combining compiler built-ins and all public exports of [lp].
+///
+/// ## Params
+/// - [lp]: Loaded prelude bundle.
+/// - [interner]: Active string interner.
+///
+/// ## Returns
+/// Pair `(updated_interner, PreludeConfig)`.
+loaded_prelude_to_config(lp: LoadedPrelude, interner: StringInterner) -> (StringInterner, PreludeConfig) {
+  base = prelude_config_standard(interner);
+  cfg0 = base[1];
+  // Start from the standard tables and add every unit's public exports.
+  acc = loop i {
+    initial .utys: [SymId] = cfg0.unit_types;
+    initial .usts: [SymId] = cfg0.unit_structs;
+    initial .uvals: [SymId] = cfg0.unit_values;
+    while i < lp.units.len;
+    u = lp.units[i] else #outOfBounds -> dummy_prelude_unit();
+    u_tys: [SymId] = u.public_types;
+    u_sts: [SymId] = u.public_structs;
+    u_vals: [SymId] = u.public_values;
+    // Each public type goes to `unit_structs` if it is a struct, else to `unit_types`.
+    step = loop j {
+      initial .ts = utys;
+      initial .ss = usts;
+      while j < u_tys.len;
+      sym = u_tys[j] else #outOfBounds -> SymId(raw: 0);
+      if syms_sorted_contains(u_sts, sym) {
+        ss' = ss.push(sym);
+      } else {
+        ts' = ts.push(sym);
+      };
+    };
+    utys' = step.ts;
+    usts' = step.ss;
+    uvals' = uvals ++ u_vals;
+  };
+  cfg = cfg0 with {
+    unit_types = sort_dedup_syms(acc.utys),
+    unit_structs = sort_dedup_syms(acc.usts),
+    unit_values = sort_dedup_syms(acc.uvals),
+  };
+  (base[0], cfg)
+}
+
+/// Returns sorted deduplicated public export names across all prelude units in [lp].
+///
+/// ## Params
+/// - [lp]: Loaded prelude bundle.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Sorted unique `[Utf8String]`.
+loaded_prelude_exported_names(lp: LoadedPrelude, interner: StringInterner) -> [Utf8String] {
+  // Gather the public type and value names of every unit.
+  raw = loop i {
+    initial .out: [Utf8String] = [];
+    while i < lp.units.len;
+    u = lp.units[i] else #outOfBounds -> dummy_prelude_unit();
+    syms: [SymId] = u.public_types ++ u.public_values;
+    // Resolve each symbol to its text.
+    out' = loop j {
+      initial .acc = out;
+      while j < syms.len;
+      sym = syms[j] else #outOfBounds -> SymId(raw: 0);
+      acc' = acc.push(interner_resolve_or_empty(interner, sym));
+    }.acc;
+  }.out;
+  sort_dedup_strs(raw)
+}
+
+/// Returns a synthetic fallback [PreludeUnitData] for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Dummy [PreludeUnitData].
+dummy_prelude_unit() -> PreludeUnitData = PreludeUnitData(
+  path: [],
+  dotted: "",
+  file_id: FileId(raw: 0),
+  source: "",
+  parsed: MiniParseOutput(arena: ast_arena_new(#legacy), top_decls: [], errors: []),
+  export_address: digest_zero(),
+  public_values: [],
+  public_types: [],
+  public_structs: [],
+  local_values: [],
+  local_types: [],
+);

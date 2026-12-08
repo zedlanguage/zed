@@ -1,0 +1,153 @@
+//! Specification-declaration (`interface`, `law`, `proof`) alpha-hashing helpers backing `export_hash_decl`.
+//!
+//! Mirrors `hash_spec_decl` and `push_hash_law_body` from `crates/zed-resolve/src/walk_spec.rs` bit-for-bit.
+
+import hash.hasher.{FramedHasher};
+
+import resolve.deps.ast_decl.{AstDecl, AstDeclInterface, AstIfaceField, AstInterfaceMember};
+
+import resolve.deps.ast_ops.{AstParam, AstTypeArg};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.export_hash_common.{hash_sym_slice, hash_type_params};
+
+import resolve.export_hash_core.{
+  AlphaScope,
+  HashWork,
+  alpha_push_scope,
+  dummy_param,
+  dummy_type_arg,
+  push_hw,
+};
+
+import span.types.{span_synthetic};
+
+/// Frames a law or proof parameter list, predicate body, and optional proof expression.
+///
+/// ## Params
+/// - [params]: Parameter list.
+/// - [body]: Predicate or proof body expression ID.
+/// - [proof_id]: Optional inline proof expression ID (`-1` when absent).
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+local push_hash_law_body(params: [AstParam], body: int, proof_id: int, h: FramedHasher, work: [HashWork]) -> (
+  FramedHasher,
+  [HashWork],
+) {
+  h1 = h.write_u64(params.len).write_bool(proof_id >= 0);
+  w0 = push_hw(work, #hwPopScope);
+  w1: [HashWork] = if proof_id >= 0 then push_hw(w0, #hwExpr(proof_id)) else w0;
+  w2 = push_hw(w1, #hwExpr(body));
+  w3 = loop i {
+    initial .cw = w2;
+    while i < params.len;
+    p: AstParam = params[params.len - 1 - i] else #outOfBounds -> dummy_param();
+    c1 = push_hw(cw, #hwBindLocal(p.name));
+    c2: [HashWork] = if p.default_expr >= 0 then push_hw(c1, #hwExpr(p.default_expr)) else c1;
+    cw' = if p.ty >= 0 then push_hw(c2, #hwType(p.ty)) else c2;
+  }.cw;
+  (h1, push_hw(w3, #hwPushScope))
+}
+
+/// Hashes `Decl::Interface` (`0x0C`) type parameters and members in Rust's exact reverse order.
+///
+/// ## Params
+/// - [d]: Interface declaration payload.
+/// - [include_name]: `true` to write the public interface name verbatim.
+/// - [interner]: String interner.
+/// - [ty_alpha]: Active type-parameter `AlphaScope`.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Triple `(updated_ty_alpha, updated_hasher, updated_work)`.
+local hash_interface_decl(
+  d: AstDeclInterface,
+  include_name: bool,
+  interner: StringInterner,
+  ty_alpha: AlphaScope,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (AlphaScope, FramedHasher, [HashWork]) {
+  h0 = h.write_tag(0x0C);
+  h1 = if include_name then h0.write_str(interner_resolve_or_empty(interner, d.name)) else h0;
+  ta0 = alpha_push_scope(ty_alpha);
+  w0 = push_hw(work, #hwPopTypeScope);
+  tp = hash_type_params(d.type_params, interner, ta0, h1);
+  ta1 = tp[0];
+  h2 = tp[1].write_u64(d.members.len);
+  // Match Rust `members.iter().rev()` byte stream and `InterfaceMember::Import` framing.
+  st = loop i {
+    initial .ch = h2;
+    initial .cw = w0;
+    while i < d.members.len;
+    m: AstInterfaceMember = d.members[d.members.len - 1 - i]
+      else #outOfBounds -> #ifField(AstIfaceField(name: SymId(raw: 0), ty: -1, span: span_synthetic()));
+    match m {
+      #ifField(f) -> {
+        ch' = ch.write_tag(0x01).write_str(interner_resolve_or_empty(interner, f.name));
+        cw' = push_hw(cw, #hwType(f.ty));
+      },
+      #ifImport(imp) -> {
+        ch' = hash_sym_slice(imp.path, interner, ch.write_tag(0x02));
+        cw' = loop j {
+          initial .aw = cw;
+          while j < imp.args.len;
+          a: AstTypeArg = imp.args[imp.args.len - 1 - j] else #outOfBounds -> dummy_type_arg();
+          aw' = push_hw(aw, #hwType(a.ty));
+        }.aw;
+      },
+      #ifLaw(lw) -> {
+        ch1 = ch.write_tag(0x03).write_str(interner_resolve_or_empty(interner, lw.name));
+        r = push_hash_law_body(lw.params, lw.body, -1, ch1, cw);
+        ch' = r[0];
+        cw' = r[1];
+      },
+    };
+  };
+  (ta1, st.ch, st.cw)
+}
+
+/// Hashes `Decl::Interface` (`0x0C`), `Decl::Law` (`0x0D`), and `Decl::Proof` (`0x0E`).
+///
+/// ## Params
+/// - [decl]: Specification declaration node.
+/// - [include_name]: `true` to hash the public declaration name verbatim.
+/// - [interner]: String interner.
+/// - [ty_alpha]: Active type-parameter `AlphaScope`.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Triple `(updated_ty_alpha, updated_hasher, updated_work)`.
+hash_spec_decl(
+  decl: AstDecl,
+  include_name: bool,
+  interner: StringInterner,
+  ty_alpha: AlphaScope,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (AlphaScope, FramedHasher, [HashWork]) = match decl {
+  #declInterface(d) -> hash_interface_decl(d, include_name, interner, ty_alpha, h, work),
+  #declLaw(d) -> {
+    h0 = h.write_tag(0x0D);
+    h1 = if include_name { h0.write_str(interner_resolve_or_empty(interner, d.name)) } else { h0 };
+    r = push_hash_law_body(d.params, d.body, d.proof_expr, h1, work);
+    (ty_alpha, r[0], r[1])
+  },
+  #declProof(d) -> {
+    has_nm = match d.name { #none -> false, _ -> true };
+    h0 = h.write_tag(0x0E).write_bool(has_nm);
+    h1 = match d.name {
+      #none -> h0,
+      sym -> if include_name { h0.write_str(interner_resolve_or_empty(interner, sym)) } else { h0 },
+    };
+    r = push_hash_law_body(d.params, d.body, -1, h1, work);
+    (ty_alpha, r[0], r[1])
+  },
+  _ -> (ty_alpha, h, work),
+};

@@ -1,0 +1,162 @@
+//! Multi-unit workspace input registration and exhaustive topological dependency graph construction
+//! (`zed/selfhost/resolve/`).
+//!
+//! Mirrors `WorkspaceUnitInput`, `register_workspace_inputs`, and `build_workspace_topo_graph` from
+//! `crates/zed-resolve/src/lookup.rs` and `crates/zed-resolve/src/imports_walk.rs` 1-to-1.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_arena_new};
+
+import resolve.deps.intern.{SymId, sym_set_sorted};
+
+import resolve.deps.text.{int_to_str};
+
+import resolve.imports.{extract_imports_from_ast};
+
+import resolve.imports_walk.{extract_all_imports_from_ast};
+
+import resolve.model.{UnitId};
+
+import resolve.unit_exports.{ImportSpec};
+
+import resolve.units.{
+  UnitGraph,
+  dummy_unit_info,
+  unit_graph_add_import,
+  unit_graph_add_unit,
+  unit_graph_get,
+  unit_graph_grant_capability,
+  unit_graph_new,
+  unit_graph_require_capability,
+};
+
+import span.types.{Span, span_synthetic};
+
+/// Per-unit AST input slice for multi-unit workspace resolution (`WorkspaceUnitInput`).
+///
+/// ## Fields
+/// - [unit]: Unit handle registered in `UnitGraph`.
+/// - [arena]: Parsed `AstArena` for this unit.
+/// - [top_decls]: Top-level raw `DeclId` list of this unit.
+struct WorkspaceUnitInput { unit: UnitId, arena: AstArena, top_decls: [int] }
+
+/// Returns a synthetic [WorkspaceUnitInput] fallback for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic [WorkspaceUnitInput].
+dummy_workspace_input() -> WorkspaceUnitInput = WorkspaceUnitInput(
+  unit: UnitId(raw: 0),
+  arena: ast_arena_new(#legacy),
+  top_decls: [],
+);
+
+/// Registers all workspace inputs into a lookup map and auto-extracts top-level AST imports for units whose
+/// `UnitInfo.imports` list is still empty.
+///
+/// ## Params
+/// - [graph]: Active `UnitGraph` to update.
+/// - [inputs]: Workspace unit inputs.
+///
+/// ## Returns
+/// Pair `(updated_graph, input_map_by_unit_raw)`.
+register_workspace_inputs(graph: UnitGraph, inputs: [WorkspaceUnitInput]) -> (
+  UnitGraph,
+  Map(int, WorkspaceUnitInput),
+) {
+  res = loop i {
+    initial .g = graph;
+    initial .imap: Map(int, WorkspaceUnitInput) = Map();
+    while i < inputs.len;
+    inp: WorkspaceUnitInput = inputs[i] else #outOfBounds -> dummy_workspace_input();
+    imap' = imap.set(inp.unit.raw, inp);
+    needs_extract = match unit_graph_get(g, inp.unit) { #none -> false, info -> info.imports.len == 0 };
+    if needs_extract {
+      specs = extract_imports_from_ast(inp.arena, inp.top_decls);
+      dummy_sp = ImportSpec(path: [], target: #impUnit(-1), pin: -1, span: span_synthetic());
+      g' = loop k {
+        initial .cg = g;
+        while k < specs.len;
+        spec: ImportSpec = specs[k] else #outOfBounds -> dummy_sp;
+        cg' = unit_graph_add_import(cg, inp.unit, spec);
+      }.cg;
+    };
+  };
+  (res.g, res.imap)
+}
+
+/// Encodes a `Span` into a canonical deduplication key string (`"file:start:end"`).
+///
+/// ## Params
+/// - [sp]: Source `Span`.
+///
+/// ## Returns
+/// Canonical string key uniquely identifying [sp].
+local span_key(sp: Span) -> Utf8String = int_to_str(sp.file.raw)
+  ++ ":"
+  ++ int_to_str(sp.start.raw)
+  ++ ":"
+  ++ int_to_str(sp.end.raw);
+
+/// Builds a cloned `UnitGraph` augmented with all nested block-level imports from [input_map] (deduplicated
+/// by source `Span`) for topological dependency ordering.
+///
+/// ## Params
+/// - [graph]: Base `UnitGraph`.
+/// - [input_map]: Per-unit AST inputs keyed by `UnitId.raw`.
+///
+/// ## Returns
+/// Augmented `UnitGraph` capturing both top-level and nested imports.
+build_workspace_topo_graph(graph: UnitGraph, input_map: Map(int, WorkspaceUnitInput)) -> UnitGraph {
+  dummy_sp = ImportSpec(path: [], target: #impUnit(-1), pin: -1, span: span_synthetic());
+  loop u {
+    initial .topo = unit_graph_new();
+    while u < graph.units.len;
+    info = graph.units[u] else #outOfBounds -> dummy_unit_info();
+    added = unit_graph_add_unit(topo, info.path);
+    tid = added[1];
+    // Copy granted and required capabilities onto the cloned unit node.
+    granted = sym_set_sorted(info.granted_capabilities);
+    t1 = loop c {
+      initial .ct = added[0];
+      while c < granted.len;
+      cap = SymId(raw: get_int(granted, c, 0));
+      ct' = unit_graph_grant_capability(ct, tid, cap);
+    }.ct;
+    required = sym_set_sorted(info.required_capabilities);
+    t2 = loop c {
+      initial .ct = t1;
+      while c < required.len;
+      cap = SymId(raw: get_int(required, c, 0));
+      ct' = unit_graph_require_capability(ct, tid, cap);
+    }.ct;
+    // Seed existing top-level imports and record their spans for deduplication.
+    imps: [ImportSpec] = info.imports;
+    seeded = loop k {
+      initial .ct = t2;
+      initial .seen: Set(Utf8String) = Set();
+      while k < imps.len;
+      spec: ImportSpec = imps[k] else #outOfBounds -> dummy_sp;
+      seen' = seen.insert(span_key(spec.span));
+      ct' = unit_graph_add_import(ct, tid, spec);
+    };
+    // Append any nested imports not already seen by span.
+    topo' = match input_map.get(u) {
+      #notFound -> seeded.ct,
+      inp -> {
+        all_specs = extract_all_imports_from_ast(inp.arena, inp.top_decls);
+        loop k {
+          initial .ct = seeded.ct;
+          initial seen = seeded.seen;
+          while k < all_specs.len;
+          spec: ImportSpec = all_specs[k] else #outOfBounds -> dummy_sp;
+          sk = span_key(spec.span);
+          if !seen.contains(sk) {
+            seen' = seen.insert(sk);
+            ct' = unit_graph_add_import(ct, tid, spec);
+          };
+        }.ct
+      },
+    };
+  }.topo
+}

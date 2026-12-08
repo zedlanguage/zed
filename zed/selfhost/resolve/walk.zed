@@ -1,0 +1,294 @@
+//! Explicit iterative worklist resolver loop and declaration dispatcher (`zed/selfhost/resolve/`).
+//!
+//! Mirrors `crates/zed-resolve/src/walk.rs` 1-to-1: drives the LIFO `Work` stack without native recursion
+//! (`ctx_resolve_top_decls`, `drain_work`), unwraps `@annot` wrappers preserving callable scopes, resolves
+//! `Decl::Method` receiver types and `Decl::Struct` fields/imports/laws, and enforces top-level `local`
+//! unread checks upon unit completion.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{ast_decl, ast_decl_span};
+
+import resolve.deps.ast_decl.{AstDeclIndexedDef};
+
+import resolve.imports.{bind_single_import, import_decl_to_spec};
+
+import resolve.walk_aux.{ctx_step_pat, ctx_step_type};
+
+import resolve.walk_bind.{decl_span_or};
+
+import resolve.walk_ctx.{WalkCtx, Work, arena_decl_dot_meta, dummy_work};
+
+import resolve.walk_decl.{step_struct_decl, try_step_callable};
+
+import resolve.walk_dot.{
+  ctx_step_decl_bind,
+  ctx_step_decl_push,
+  ctx_step_indexed_def_with_meta,
+  ctx_step_type_alias_decl,
+};
+
+import resolve.walk_expr.{ctx_step_expr, ctx_step_stmt};
+
+import resolve.walk_push.{push_annot_args, wpush};
+
+import resolve.walk_ref.{
+  ctx_bind_pat_var,
+  ctx_resolve_value_ref,
+  ctx_step_bind_local,
+  ctx_step_bind_type_param,
+  ctx_step_define_param,
+  step_bind_param,
+  step_resolve_annots,
+};
+
+import resolve.walk_spec.{ctx_step_spec_decl};
+
+import resolve.walk_unused.{
+  ctx_check_unread_since,
+  ctx_enter_active_decl,
+  ctx_enter_tracked_scope,
+  ctx_exit_tracked_scope,
+  ctx_leave_active_decl,
+};
+
+import span.types.{Span, span_synthetic};
+
+/// Unwraps chained `@annot` wrappers around [first_inner], keeping callable annotations inside the callable's
+/// parameter scope.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [annot_id]: Outermost `#declAnnotated` `DeclId`.
+/// - [first_inner]: First wrapped inner `DeclId`.
+/// - [is_top]: `true` for top-level declarations.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+local step_annotated_decl(ctx: WalkCtx, annot_id: int, first_inner: int, is_top: bool, work: [Work]) -> (
+  WalkCtx,
+  [Work],
+) {
+  unwrapped = loop {
+    initial .ids: [int] = [annot_id];
+    initial .inner = first_inner;
+    initial done = false;
+    while !done;
+    match ast_decl(ctx.arena, inner) {
+      #declAnnotated(ann) -> {
+        ids' = ids.push(inner);
+        inner' = ann.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  span = decl_span_or(ctx.arena, unwrapped.inner, span_synthetic());
+  tried = try_step_callable(ctx, unwrapped.inner, unwrapped.ids, is_top, span, work);
+  if tried[2] { (tried[0], tried[1]) } else {
+    w1 = loop {
+      initial idx = unwrapped.ids.len;
+      initial .w: [Work] = tried[1];
+      while idx > 0;
+      ni = idx - 1;
+      w' = wpush(w, #workResolveAnnots(get_int(unwrapped.ids, ni, 0)));
+      idx' = ni;
+    }.w;
+    (tried[0], wpush(w1, #workDecl(unwrapped.inner, is_top)))
+  }
+}
+
+/// Schedules a `Decl::IndexedDef` [ix] with its `DotAssign` exposure flags.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [decl_id]: Raw `DeclId`.
+/// - [ix]: Indexed definition payload.
+/// - [is_top]: `true` when declared at unit top level.
+/// - [span]: Declaration span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(ctx, updated_work)`; the context is unchanged.
+local step_indexed_def_decl(
+  ctx: WalkCtx,
+  decl_id: int,
+  ix: AstDeclIndexedDef,
+  is_top: bool,
+  span: Span,
+  work: [Work],
+) -> (WalkCtx, [Work]) {
+  // Declarations without `DotAssign` metadata expose no targets.
+  exposed: [bool] = match arena_decl_dot_meta(ctx.arena, decl_id) { #none -> [], m -> m.exposed_targets };
+  (
+    ctx,
+    ctx_step_indexed_def_with_meta(
+      ctx,
+      ix.name,
+      ix.keys,
+      ix.value,
+      ix.boundaries,
+      is_top,
+      exposed,
+      span,
+      work,
+    ),
+  )
+}
+
+/// Dispatches resolution for one declaration [decl_id] across all 16 `AstDecl` variants.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [decl_id]: Raw `DeclId`.
+/// - [is_top]: `true` when declared at unit top level.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+local step_decl(ctx: WalkCtx, decl_id: int, is_top: bool, work: [Work]) -> (WalkCtx, [Work]) = match ast_decl(
+  ctx.arena,
+  decl_id,
+) {
+  #none -> (ctx, work),
+  decl -> {
+    span = ast_decl_span(ctx.arena, decl_id);
+    match decl {
+      #declAnnotated(ann) -> step_annotated_decl(ctx, decl_id, ann.decl, is_top, work),
+      #declFunction(_) -> {
+        r = try_step_callable(ctx, decl_id, [], is_top, span, work);
+        (r[0], r[1])
+      },
+      #declMethod(_) -> {
+        r = try_step_callable(ctx, decl_id, [], is_top, span, work);
+        (r[0], r[1])
+      },
+      #declStruct(st) -> step_struct_decl(
+        ctx,
+        decl_id,
+        st.local_kw,
+        st.name,
+        st.type_params,
+        st.fields,
+        is_top,
+        span,
+        work,
+      ),
+      #declTypeAlias(ta) -> ctx_step_type_alias_decl(
+        ctx,
+        decl_id,
+        ta.local_kw,
+        ta.name,
+        ta.type_params,
+        ta.ty,
+        is_top,
+        span,
+        work,
+      ),
+      #declInterface(_) -> ctx_step_spec_decl(ctx, decl_id, decl, is_top, span, work),
+      #declLaw(_) -> ctx_step_spec_decl(ctx, decl_id, decl, is_top, span, work),
+      #declProof(_) -> ctx_step_spec_decl(ctx, decl_id, decl, is_top, span, work),
+      #declBind(db) -> ctx_step_decl_bind(
+        ctx,
+        decl_id,
+        db.local_kw,
+        db.targets,
+        db.ty,
+        db.value,
+        is_top,
+        span,
+        work,
+      ),
+      #declIndexedDef(ix) -> step_indexed_def_decl(ctx, decl_id, ix, is_top, span, work),
+      #declPush(ps) -> ctx_step_decl_push(ctx, decl_id, ps.target, ps.value, is_top, span, work),
+      #declSignature(sg) -> (ctx, wpush(work, #workType(sg.ty))),
+      #declUnitAnnot(a) -> (ctx, push_annot_args(a, work)),
+      #declExpr(e) -> (ctx, wpush(work, #workExpr(e))),
+      #declImport(imp) -> if !is_top {
+        spec = import_decl_to_spec(imp.path, imp.kind, imp.pin, span);
+        (bind_single_import(ctx, spec), work)
+      } else { (ctx, work) },
+      #declError -> (ctx, work),
+    }
+  },
+};
+
+/// Executes a single popped `Work` command against `(ctx, work)`.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [item]: Popped `Work` item.
+/// - [work]: Remaining worklist stack.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_work)`.
+local step_work_item(ctx: WalkCtx, item: Work, work: [Work]) -> (WalkCtx, [Work]) = match item {
+  #workDecl(id, is_top) -> step_decl(ctx, id, is_top, work),
+  #workStmt(id) -> ctx_step_stmt(ctx, id, work),
+  #workExpr(id) -> ctx_step_expr(ctx, id, work),
+  #workType(id) -> ctx_step_type(ctx, id, work),
+  #workPat(id, allow) -> ctx_step_pat(ctx, id, allow, work),
+  #workBindPatVar(bp) -> (ctx_bind_pat_var(ctx, bp.pat_id, bp.name, bp.span, bp.allow_or_rebind), work),
+  #workBindLocal(bl) -> (ctx_step_bind_local(ctx, bl.target, bl.span, bl.must_read), work),
+  #workBindParam(p) -> (ctx, step_bind_param(p, work)),
+  #workDefineParam(name, span) -> (ctx_step_define_param(ctx, name, span), work),
+  #workBindTypeParam(tp) -> (ctx_step_bind_type_param(ctx, tp), work),
+  #workResolveAnnots(id) -> (ctx, step_resolve_annots(ctx.arena, id, work)),
+  #workResolvePun(rp) -> {
+    r = ctx_resolve_value_ref(ctx, rp.name, rp.span);
+    c1 = match rp.site {
+      #punCallArg(expr, idx) -> r[0] with { call_arg_pun_res = r[0].call_arg_pun_res.set((expr, idx), r[1]) },
+      #punRecordField(expr, idx) -> r[0] with {
+        record_field_pun_res = r[0].record_field_pun_res.set((expr, idx), r[1]),
+      },
+      #punAnnot -> r[0],
+    };
+    (c1, work)
+  },
+  #workPropagateCall(call_id, callee) -> {
+    c1 = match ctx.expr_res.get(callee) {
+      #notFound -> ctx,
+      res -> {
+        should_prop = match res { #resSingle(_) -> true, #resOverload(_) -> true, _ -> false };
+        if should_prop { ctx with { expr_res = ctx.expr_res.set(call_id, res) } } else { ctx }
+      },
+    };
+    (c1, work)
+  },
+  #workEnterDeclBody(def_id) -> (ctx_enter_active_decl(ctx, def_id), work),
+  #workLeaveDeclBody(def_id) -> (ctx_leave_active_decl(ctx, def_id), work),
+  #workEnterScope(kind, span) -> (ctx_enter_tracked_scope(ctx, kind, span), work),
+  #workExitScope -> (ctx_exit_tracked_scope(ctx), work),
+};
+
+/// Resolves all top-level declarations in [top_decls] iteratively without native recursion, then runs the
+/// unit-level Invariant 18 unread binding check.
+///
+/// ## Params
+/// - [ctx]: Active resolver context (after Pass-1 pre-declaration).
+/// - [top_decls]: Top-level raw `DeclId`s in source order.
+///
+/// ## Returns
+/// Completed `WalkCtx` containing all recorded resolution tables and errors.
+ctx_resolve_top_decls(ctx: WalkCtx, top_decls: [int]) -> WalkCtx {
+  seed = loop {
+    initial idx = top_decls.len;
+    initial .w: [Work] = [];
+    while idx > 0;
+    ni = idx - 1;
+    w' = wpush(w, #workDecl(get_int(top_decls, ni, 0), true));
+    idx' = ni;
+  }.w;
+  drained = loop {
+    initial .cur = ctx;
+    initial work: [Work] = seed;
+    while work.len > 0;
+    popped = work.pop() else #empty -> ([], dummy_work());
+    nxt = step_work_item(cur, popped[1], popped[0]);
+    cur' = nxt[0];
+    work' = nxt[1];
+  }.cur;
+  ctx_check_unread_since(drained, 0)
+}

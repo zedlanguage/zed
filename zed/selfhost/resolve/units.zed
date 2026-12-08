@@ -1,0 +1,349 @@
+//! Multi-unit dependency graph (`UnitGraph`), capability validation, and `O(V + E)` topological ordering and
+//! Tarjan SCC decomposition.
+//!
+//! Mirrors `UnitInfo` and `UnitGraph` in `crates/zed-resolve/src/units.rs` 1-to-1.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ds.{
+  DiGraph,
+  SccResult,
+  digraph_add_edge,
+  digraph_build,
+  digraph_builder_new,
+  tarjan_scc,
+  topo_sort,
+};
+
+import resolve.deps.intern.{SymId, SymSet, sym_set_contains, sym_set_insert, sym_set_new, sym_set_sorted};
+
+import resolve.deps.sort.{reverse_ints};
+
+import resolve.deps.text.{int_to_str};
+
+import resolve.model.{UnitId};
+
+import resolve.model_err.{
+  ErrMissingCapability,
+  ErrUnitImportCycle,
+  ErrUnknownUnit,
+  ResolveError,
+  sort_resolve_errors,
+};
+
+import resolve.unit_exports.{ImportSpec, UnitExports, unit_exports_new};
+
+import span.types.{span_synthetic};
+
+/// Metadata for a single compilation unit registered in [UnitGraph].
+///
+/// ## Fields
+/// - [id]: Compact handle of this unit.
+/// - [name]: Primary short unit name (last segment of [path]).
+/// - [path]: Full dotted unit path.
+/// - [imports]: Import declarations issued by this unit in source order.
+/// - [granted_capabilities]: Capabilities granted to this unit.
+/// - [required_capabilities]: Capabilities required from any unit importing this unit.
+/// - [exports]: Exported public symbols and private-name table.
+struct UnitInfo {
+  id: UnitId,
+  name: SymId,
+  path: [SymId],
+  imports: [ImportSpec],
+  granted_capabilities: SymSet,
+  required_capabilities: SymSet,
+  exports: UnitExports,
+}
+
+/// Multi-unit dependency graph supporting imports, capability grants, and topo/SCC queries.
+///
+/// ## Fields
+/// - [units]: Arena of [UnitInfo] indexed by `UnitId.raw`.
+/// - [by_path]: Injective lookup index from encoded dotted path key to `UnitId.raw`.
+struct UnitGraph { units: [UnitInfo], by_path: Map(Utf8String, int) }
+
+/// Result of computing a dependency-first topological compilation order.
+///
+/// ## Variants
+/// - [#topoOrderOk]: Deterministic dependency-first `[UnitId]` list.
+/// - [#topoOrderErr]: Canonically sorted `[ResolveError]` diagnostics.
+type TopoOrderResult = #topoOrderOk([UnitId]) | #topoOrderErr([ResolveError]);
+
+/// Encodes a dotted `[SymId]` path into a canonical injective map key.
+///
+/// ## Params
+/// - [path]: Dotted symbol path.
+///
+/// ## Returns
+/// Dot-separated raw symbol ID string (e.g. `"3.7"`).
+local encode_path_key(path: [SymId]) -> Utf8String = loop i {
+  initial .acc = "";
+  while i < path.len;
+  seg = path[i] else #outOfBounds -> SymId(raw: 0);
+  piece = int_to_str(seg.raw);
+  acc' = if i == 0 then piece else acc ++ "." ++ piece;
+}.acc;
+
+/// Returns a synthetic fallback [UnitInfo] for impossible `#outOfBounds` handlers.
+///
+/// ## Returns
+/// Dummy [UnitInfo].
+dummy_unit_info() -> UnitInfo = UnitInfo(
+  id: UnitId(raw: 0),
+  name: SymId(raw: 0),
+  path: [],
+  imports: [],
+  granted_capabilities: sym_set_new(),
+  required_capabilities: sym_set_new(),
+  exports: unit_exports_new(),
+);
+
+/// Creates an empty [UnitGraph].
+///
+/// ## Returns
+/// Empty unit graph.
+unit_graph_new() -> UnitGraph = UnitGraph(units: [], by_path: Map());
+
+/// Registers a unit with dotted [path], or returns its existing `UnitId`.
+///
+/// ## Params
+/// - [g]: Active unit graph.
+/// - [path]: Dotted unit path segments.
+///
+/// ## Returns
+/// Pair `(updated_graph, UnitId)`.
+unit_graph_add_unit(g: UnitGraph, path: [SymId]) -> (UnitGraph, UnitId) {
+  key = encode_path_key(path);
+  match g.by_path.get(key) {
+    #notFound -> {
+      name = if path.len > 0 { path[path.len - 1] else #outOfBounds -> SymId(raw: 0) } else { SymId(raw: 0) };
+      id = UnitId(raw: g.units.len);
+      info = UnitInfo(
+        id:,
+        name:,
+        path:,
+        imports: [],
+        granted_capabilities: sym_set_new(),
+        required_capabilities: sym_set_new(),
+        exports: unit_exports_new(),
+      );
+      next_g = g with { units = g.units.push(info), by_path = g.by_path.set(key, id.raw) };
+      (next_g, id)
+    },
+    existing -> (g, UnitId(raw: existing)),
+  }
+}
+
+/// Borrows [UnitInfo] by handle [id], or `#none` when out of bounds.
+///
+/// ## Params
+/// - [g]: Unit graph.
+/// - [id]: Target unit handle.
+///
+/// ## Returns
+/// [UnitInfo], or `#none`.
+unit_graph_get(g: UnitGraph, id: UnitId) -> UnitInfo | #none = if id.raw >= 0 && id.raw < g.units.len {
+  g.units[id.raw] else #outOfBounds -> dummy_unit_info()
+} else { #none };
+
+/// Replaces the [UnitInfo] stored at [id] in-place (`RC=1`).
+///
+/// ## Params
+/// - [g]: Unit graph.
+/// - [id]: Target unit handle.
+/// - [info]: Replacement [UnitInfo].
+///
+/// ## Returns
+/// Updated [UnitGraph].
+unit_graph_set(g: UnitGraph, id: UnitId, info: UnitInfo) -> UnitGraph = if id.raw >= 0
+  && id.raw < g.units.len { g with { units = g.units.set(id.raw, info) else #outOfBounds -> [] } } else { g };
+
+/// Looks up a registered unit by its dotted [path].
+///
+/// ## Params
+/// - [g]: Unit graph.
+/// - [path]: Dotted unit path.
+///
+/// ## Returns
+/// Registered `UnitId`, or `#none`.
+unit_graph_lookup_path(g: UnitGraph, path: [SymId]) -> UnitId | #none = match g.by_path.get(
+  encode_path_key(path),
+) {
+  #notFound -> #none,
+  raw -> UnitId(raw:),
+};
+
+/// Attaches an `ImportSpec` [spec] to [importer].
+///
+/// ## Params
+/// - [g]: Unit graph.
+/// - [importer]: Importing unit handle.
+/// - [spec]: Import specification to append.
+///
+/// ## Returns
+/// Updated [UnitGraph].
+unit_graph_add_import(g: UnitGraph, importer: UnitId, spec: ImportSpec) -> UnitGraph = if importer.raw >= 0
+  && importer.raw < g.units.len {
+  info = g.units[importer.raw] else #outOfBounds -> dummy_unit_info();
+  imps: [ImportSpec] = info.imports;
+  unit_graph_set(g, importer, info with { imports = imps.push(spec) })
+} else { g };
+
+/// Grants [capability] to [unit].
+///
+/// ## Params
+/// - [g]: Unit graph.
+/// - [unit]: Target unit handle.
+/// - [capability]: Granted capability symbol.
+///
+/// ## Returns
+/// Updated [UnitGraph].
+unit_graph_grant_capability(g: UnitGraph, unit: UnitId, capability: SymId) -> UnitGraph = if unit.raw >= 0
+  && unit.raw < g.units.len {
+  info = g.units[unit.raw] else #outOfBounds -> dummy_unit_info();
+  unit_graph_set(
+    g,
+    unit,
+    info with { granted_capabilities = sym_set_insert(info.granted_capabilities, capability) },
+  )
+} else { g };
+
+/// Declares that importing [unit] requires [capability].
+///
+/// ## Params
+/// - [g]: Unit graph.
+/// - [unit]: Target unit handle.
+/// - [capability]: Required capability symbol.
+///
+/// ## Returns
+/// Updated [UnitGraph].
+unit_graph_require_capability(g: UnitGraph, unit: UnitId, capability: SymId) -> UnitGraph = if unit.raw >= 0
+  && unit.raw < g.units.len {
+  info = g.units[unit.raw] else #outOfBounds -> dummy_unit_info();
+  unit_graph_set(
+    g,
+    unit,
+    info with { required_capabilities = sym_set_insert(info.required_capabilities, capability) },
+  )
+} else { g };
+
+/// Validates that every importer holds every capability required by its imported units.
+///
+/// ## Params
+/// - [g]: Unit graph.
+///
+/// ## Returns
+/// Missing-capability `ResolveError` list.
+unit_graph_check_capabilities(g: UnitGraph) -> [ResolveError] = loop u {
+  initial .errors: [ResolveError] = [];
+  while u < g.units.len;
+  importer = g.units[u] else #outOfBounds -> dummy_unit_info();
+  imp_id = UnitId(raw: u);
+  errors' = loop k {
+    initial .acc = errors;
+    while k < importer.imports.len;
+    spec = importer.imports[k]
+      else #outOfBounds -> ImportSpec(path: [], target: #impUnit(-1), pin: -1, span: span_synthetic());
+    acc' = match unit_graph_lookup_path(g, spec.path) {
+      #none -> acc,
+      target_id -> match unit_graph_get(g, target_id) {
+        #none -> acc,
+        target -> {
+          required = sym_set_sorted(target.required_capabilities);
+          loop c {
+            initial .e2 = acc;
+            while c < required.len;
+            cap = SymId(raw: get_int(required, c, 0));
+            if !sym_set_contains(importer.granted_capabilities, cap) {
+              e2' = e2.push(
+                #errMissingCapability(ErrMissingCapability(capability: cap, unit: imp_id, span: spec.span)),
+              );
+            };
+          }.e2
+        },
+      },
+    };
+  }.acc;
+}.errors;
+
+/// Builds a flat CSR `DiGraph` with edges `dependency -> importer` in `O(V + E)`.
+///
+/// Also reports `#errUnknownUnit` for every import whose path is not registered.
+///
+/// ## Params
+/// - [g]: Unit graph.
+///
+/// ## Returns
+/// Pair `(digraph, unknown_unit_errors)`.
+unit_graph_build_digraph(g: UnitGraph) -> (DiGraph, [ResolveError]) {
+  built = loop u {
+    initial .builder = digraph_builder_new(g.units.len);
+    initial .errors: [ResolveError] = [];
+    while u < g.units.len;
+    info = g.units[u] else #outOfBounds -> dummy_unit_info();
+    step = loop k {
+      initial .b = builder;
+      initial .es = errors;
+      while k < info.imports.len;
+      spec = info.imports[k]
+        else #outOfBounds -> ImportSpec(path: [], target: #impUnit(-1), pin: -1, span: span_synthetic());
+      match unit_graph_lookup_path(g, spec.path) {
+        #none -> {
+          es' = es.push(#errUnknownUnit(ErrUnknownUnit(path: spec.path, span: spec.span)));
+        },
+        dep_id -> {
+          b' = digraph_add_edge(b, dep_id.raw, u);
+        },
+      };
+    };
+    builder' = step.b;
+    errors' = step.es;
+  };
+  (digraph_build(built.builder), built.errors)
+}
+
+/// Computes a deterministic dependency-first topological compilation order.
+///
+/// ## Params
+/// - [g]: Unit graph.
+///
+/// ## Returns
+/// [TopoOrderResult] carrying ordered `[UnitId]` or canonically sorted errors.
+unit_graph_topo_order(g: UnitGraph) -> TopoOrderResult {
+  built = unit_graph_build_digraph(g);
+  errs0 = built[1] ++ unit_graph_check_capabilities(g);
+  match topo_sort(built[0]) {
+    #topoOk(order) -> if errs0.len == 0 {
+      uids = loop i {
+        initial .out: [UnitId] = [];
+        while i < order.len;
+        out' = out.push(UnitId(raw: get_int(order, i, 0)));
+      }.out;
+      #topoOrderOk(uids)
+    } else { #topoOrderErr(sort_resolve_errors(errs0)) },
+    #topoCycle(cycle_nodes) -> {
+      // Reverse `dependency -> importer` cycle back to `importer -> dependency` order.
+      rev = reverse_ints(cycle_nodes);
+      cyc = loop i {
+        initial .us: [UnitId] = [];
+        initial .ns: [SymId] = [];
+        while i < rev.len;
+        uid = UnitId(raw: get_int(rev, i, 0));
+        nm = match unit_graph_get(g, uid) { #none -> SymId(raw: 0), info -> info.name };
+        us' = us.push(uid);
+        ns' = ns.push(nm);
+      };
+      all_errs = errs0.push(#errUnitImportCycle(ErrUnitImportCycle(cycle: cyc.us, names: cyc.ns)));
+      #topoOrderErr(sort_resolve_errors(all_errs))
+    },
+  }
+}
+
+/// Computes strongly connected components of [g]'s dependency graph in `O(V + E)`.
+///
+/// ## Params
+/// - [g]: Unit graph.
+///
+/// ## Returns
+/// `SccResult` from `tarjan_scc`.
+unit_graph_strongly_connected(g: UnitGraph) -> SccResult = tarjan_scc(unit_graph_build_digraph(g)[0]);

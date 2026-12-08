@@ -1,0 +1,224 @@
+//! Per-declaration capability and call-edge graph construction backing `grants.zed`.
+//!
+//! Mirrors `FallbackCaps`, `build_decl_graph`, `collect_bound_decl_defs`, and `insert_decl_nodes` of
+//! `crates/zed-resolve/src/grants_graph.rs` 1-to-1. The other items of that Rust file are ported elsewhere:
+//! `ManifestGrantIndex`, `CapGrantors`, and `index_pkg_manifests` in `grants_model.zed`; `ReachedCallDag`,
+//! `build_reached_call_dag`, `collect_entry_roots`, `bfs_reached_parents`, `reconstruct_chain`, and
+//! `reconstruct_dp_chain` in `grants_reach.zed`.
+//!
+//! Rust's `DenseMap<DefId, DeclNode>` is `Map(int, DeclNode)` keyed by `DefId.raw`.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast_ops.{AstAnnot};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.deps.text.{str_join};
+
+import resolve.grants_caps_base.{collect_annot_caps, decl_display_name, decl_is_local, unwrap_decl_annots};
+
+import resolve.grants_model.{DeclNode, DirectCapabilityUse, UnitGrantInput, dummy_unit_grant_input};
+
+import resolve.grants_scan.{collect_decl_subtree};
+
+import resolve.lookup.{ResolvedWorkspace};
+
+import resolve.lookup_tables.{lookup_decl_all_defs, lookup_decl_def};
+
+import resolve.model.{DefId, UnitId};
+
+import resolve.scopes_types.{dummy_def_info};
+
+import resolve.walk_tables.{UnitResolution};
+
+import span.types.{span_synthetic};
+
+/// Per-unit `(decl_name, use)` capability demands of declarations that bind no definition, indexed by
+/// position in the grant input list.
+type FallbackCaps = [[(Utf8String, DirectCapabilityUse)]];
+
+/// Returns the definitions bound by top-level declaration [inner] (or its annotated wrapper [raw_id]): every
+/// bound target first, then the single primary definition.
+///
+/// ## Params
+/// - [unit_res]: Unit resolution tables.
+/// - [inner]: Declaration ID after peeling annotations.
+/// - [raw_id]: Original top-level declaration ID.
+///
+/// ## Returns
+/// Bound `DefId`s, or `[]` when the declaration binds nothing.
+collect_bound_decl_defs(unit_res: UnitResolution, inner: int, raw_id: int) -> [DefId] {
+  // Multi-target bindings are recorded under the unwrapped ID first.
+  all_inner = lookup_decl_all_defs(unit_res.tables, inner);
+  all_raw = lookup_decl_all_defs(unit_res.tables, raw_id);
+  if all_inner.len > 0 { all_inner } else if all_raw.len > 0 { all_raw } else {
+    // Fall back to the single primary definition, unwrapped ID first.
+    match lookup_decl_def(unit_res.tables, inner) {
+      #none -> match lookup_decl_def(unit_res.tables, raw_id) { #none -> [], d -> [d] },
+      d -> [d],
+    }
+  }
+}
+
+/// Inserts one `DeclNode` per definition in [bound_defs], deriving each node's name from the workspace
+/// definition (or [proto].name when the ID is out of range).
+///
+/// ## Params
+/// - [bound_defs]: Definitions bound by the declaration.
+/// - [entry_unit]: Entry compilation unit (its names stay unqualified).
+/// - [unit_dotted]: Dotted path of the declaring unit.
+/// - [proto]: Node prototype carrying unit, index, fallback name, visibility, caps, and callees; `name` and
+///   `qualified_name` are replaced per definition.
+/// - [resolved]: Resolved workspace.
+/// - [interner]: String interner.
+/// - [decl_nodes]: Accumulated nodes keyed by `DefId.raw`.
+///
+/// ## Returns
+/// Updated node map (later inserts overwrite earlier ones, as `DenseMap::insert`).
+insert_decl_nodes(
+  bound_defs: [DefId],
+  entry_unit: UnitId,
+  unit_dotted: Utf8String,
+  proto: DeclNode,
+  resolved: ResolvedWorkspace,
+  interner: StringInterner,
+  decl_nodes: Map(int, DeclNode),
+) -> Map(int, DeclNode) = loop i {
+  initial .nodes = decl_nodes;
+  while i < bound_defs.len;
+  def_id = bound_defs[i] else #outOfBounds -> DefId(raw: -1);
+  // Name from the definition arena; out-of-range IDs keep the display name.
+  def_name = if def_id.raw >= 0 && def_id.raw < resolved.defs.len {
+    info = resolved.defs[def_id.raw] else #outOfBounds -> dummy_def_info();
+    interner_resolve_or_empty(interner, info.name)
+  } else { proto.name };
+  // Entry-unit names stay bare; others are prefixed by their dotted unit path.
+  qualified_name = if proto.unit.raw == entry_unit.raw { def_name } else { unit_dotted ++ "." ++ def_name };
+  nodes' = nodes.set(def_id.raw, proto with { name = def_name, qualified_name = qualified_name });
+}.nodes;
+
+/// Folds `collect_annot_caps` over [annots] into a fresh capability list.
+///
+/// ## Params
+/// - [annots]: Peeled annotations.
+/// - [inp]: Grant input owning the arena.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Annotation capability demands in annotation order.
+local annot_caps_of(
+  annots: [AstAnnot],
+  inp: UnitGrantInput,
+  interner: StringInterner,
+) -> [DirectCapabilityUse] = loop j {
+  initial .c: [DirectCapabilityUse] = [];
+  while j < annots.len;
+  an: AstAnnot = annots[j]
+    else #outOfBounds -> AstAnnot(name: SymId(raw: 0), has_parens: false, args: [], span: span_synthetic());
+  c' = collect_annot_caps(an, inp.arena, interner, c);
+}.c;
+
+/// Builds the declaration nodes and fallback demands of one resolved unit.
+///
+/// ## Params
+/// - [entry_unit]: Entry compilation unit.
+/// - [resolved]: Resolved workspace.
+/// - [inp]: Grant input of this unit.
+/// - [u_idx]: Position of [inp] in the grant input list.
+/// - [unit_res]: Resolution tables of this unit.
+/// - [interner]: String interner.
+/// - [decl_nodes]: Accumulated nodes keyed by `DefId.raw`.
+///
+/// ## Returns
+/// Pair `(decl_nodes, unit_fallback)`.
+local graph_unit(
+  entry_unit: UnitId,
+  resolved: ResolvedWorkspace,
+  inp: UnitGrantInput,
+  u_idx: int,
+  unit_res: UnitResolution,
+  interner: StringInterner,
+  decl_nodes: Map(int, DeclNode),
+) -> (Map(int, DeclNode), [(Utf8String, DirectCapabilityUse)]) {
+  unit_dotted = str_join(inp.path, ".");
+  st = loop i {
+    initial .nodes = decl_nodes;
+    initial .fb: [(Utf8String, DirectCapabilityUse)] = [];
+    while i < inp.top_decls.len;
+    raw_id = get_int(inp.top_decls, i, -1);
+    un = unwrap_decl_annots(inp.arena, raw_id);
+    inner = un[0];
+    // Annotation demands precede body demands; callees come from resolution.
+    scanned = collect_decl_subtree(
+      inp.arena,
+      inner,
+      interner,
+      unit_res,
+      resolved,
+      annot_caps_of(un[1], inp, interner),
+      [],
+    );
+    fallback_name = decl_display_name(inp.arena, inner, interner);
+    bound_defs = collect_bound_decl_defs(unit_res, inner, raw_id);
+    if bound_defs.len > 0 {
+      proto = DeclNode(
+        unit: inp.unit,
+        unit_idx: u_idx,
+        name: fallback_name,
+        qualified_name: fallback_name,
+        is_public: !decl_is_local(inp.arena, inner),
+        direct_caps: scanned[0],
+        callees: scanned[1],
+      );
+      nodes' = insert_decl_nodes(bound_defs, entry_unit, unit_dotted, proto, resolved, interner, nodes);
+    } else {
+      // Unbound declarations keep their demands under the display name.
+      fb' = loop k {
+        initial .f = fb;
+        while k < scanned[0].len;
+        cu = scanned[0][k]
+          else #outOfBounds -> DirectCapabilityUse(capability: #capNamed(""), span: span_synthetic());
+        f' = f.push((fallback_name, cu));
+      }.f;
+    };
+  };
+  (st.nodes, st.fb)
+}
+
+/// Builds the workspace declaration graph: one `DeclNode` per bound definition with its direct capability
+/// demands and resolved callees, plus per-unit fallback demands for declarations that bind nothing.
+///
+/// ## Params
+/// - [entry_unit]: Entry compilation unit.
+/// - [resolved]: Resolved workspace.
+/// - [inputs]: Per-unit grant inputs.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Pair `(decl_nodes, fallback)`; units without a resolution contribute no nodes and an empty fallback list.
+build_decl_graph(
+  entry_unit: UnitId,
+  resolved: ResolvedWorkspace,
+  inputs: [UnitGrantInput],
+  interner: StringInterner,
+) -> (Map(int, DeclNode), FallbackCaps) {
+  st = loop u_idx {
+    initial .nodes: Map(int, DeclNode) = Map();
+    initial .fallback: FallbackCaps = [];
+    while u_idx < inputs.len;
+    inp = inputs[u_idx] else #outOfBounds -> dummy_unit_grant_input();
+    match resolved.units.get(inp.unit.raw) {
+      // Unresolved units are skipped but keep their fallback slot.
+      #notFound -> {
+        fallback' = fallback.push([]);
+      },
+      unit_res -> {
+        r = graph_unit(entry_unit, resolved, inp, u_idx, unit_res, interner, nodes);
+        nodes' = r[0];
+        fallback' = fallback.push(r[1]);
+      },
+    };
+  };
+  (st.nodes, st.fallback)
+}

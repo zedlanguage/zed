@@ -1,0 +1,239 @@
+//! Differential probes for `manifest*.zed` and `grants_caps_base.zed`: dotted names, Zed names, string
+//! escapes, capabilities, builtin call capabilities, grant strings, grant edits, and whole manifests.
+
+import resolve.deps.text.{int_to_str, str_join};
+
+import resolve.grants_caps_base.{builtin_call_capability};
+
+import resolve.manifest.{manifest_format_grant_addition, manifest_granted_for_unit, parse_manifest};
+
+import resolve.manifest_model.{
+  Capability,
+  GrantEntry,
+  LibraryEntry,
+  ManifestError,
+  PackageManifest,
+  capability_display,
+  capability_parse,
+  capability_parse_error_display,
+  is_valid_zed_name,
+  manifest_default,
+};
+
+import resolve.manifest_parse.{
+  grants_parse_error_display,
+  parse_dotted_name,
+  parse_grants_str,
+  path_parse_error_display,
+  unescape_zed_string,
+};
+
+import resolve.tests.util.{sp_text, text_checksum};
+
+import span.types.{file_id_new, span_synthetic};
+
+/// Renders `parse_dotted_name`.
+///
+/// ## Params
+/// - [raw]: Dotted name text.
+///
+/// ## Returns
+/// `ok:` and the `|`-joined segments, or `err:` and the error.
+probe_dotted(raw: Utf8String) -> Utf8String = match parse_dotted_name(raw) {
+  #pathOk(segs) -> "ok:" ++ str_join(segs, "|"),
+  #pathErr(e) -> "err:" ++ path_parse_error_display(e),
+};
+
+/// Renders `is_valid_zed_name` as `"0"` or `"1"`.
+///
+/// ## Params
+/// - [text]: Candidate name.
+///
+/// ## Returns
+/// `"1"` for a valid name, else `"0"`.
+probe_name(text: Utf8String) -> Utf8String = if is_valid_zed_name(text) then "1" else "0";
+
+/// Renders `unescape_zed_string`.
+///
+/// ## Params
+/// - [raw]: String literal text.
+///
+/// ## Returns
+/// `ok:` and the value, or `err:` and the message.
+probe_unescape(raw: Utf8String) -> Utf8String = match unescape_zed_string(raw) {
+  #strOk(v) -> "ok:" ++ v,
+  #strErr(m) -> "err:" ++ m,
+};
+
+/// Renders `capability_parse`.
+///
+/// ## Params
+/// - [raw]: Capability text.
+///
+/// ## Returns
+/// `ok:` and the capability, or `err:` and the error.
+probe_capability(raw: Utf8String) -> Utf8String = match capability_parse(raw) {
+  #capOk(c) -> "ok:" ++ capability_display(c),
+  #capErr(e) -> "err:" ++ capability_parse_error_display(e),
+};
+
+/// Renders `builtin_call_capability`.
+///
+/// ## Params
+/// - [name]: Builtin function name.
+///
+/// ## Returns
+/// The capability, or `<none>`.
+probe_builtin_cap(name: Utf8String) -> Utf8String = match builtin_call_capability(name) {
+  #none -> "<none>",
+  c -> capability_display(c),
+};
+
+/// Joins displayed capabilities with `,`.
+///
+/// ## Params
+/// - [caps]: Capabilities.
+///
+/// ## Returns
+/// The joined capabilities.
+local render_caps(caps: [Capability]) -> Utf8String = loop i {
+  initial .acc = "";
+  while i < caps.len;
+  c = caps[i] else #outOfBounds -> #capNamed("");
+  acc' = if i == 0 then capability_display(c) else acc ++ "," ++ capability_display(c);
+}.acc;
+
+/// Renders grant entries as `target=caps;` items.
+///
+/// ## Params
+/// - [entries]: Grant entries.
+///
+/// ## Returns
+/// The rendered entries.
+local render_grants(entries: [GrantEntry]) -> Utf8String = loop i {
+  initial .acc = "";
+  while i < entries.len;
+  g = entries[i] else #outOfBounds -> GrantEntry(target: [], capabilities: [], span: span_synthetic());
+  acc' = acc ++ str_join(g.target, ".") ++ "=" ++ render_caps(g.capabilities) ++ ";";
+}.acc;
+
+/// Renders `parse_grants_str`.
+///
+/// ## Params
+/// - [input]: Grants text.
+///
+/// ## Returns
+/// `ok:` and the entries, or `err:` and the error.
+probe_grants(input: Utf8String) -> Utf8String = match parse_grants_str(input, span_synthetic()) {
+  #grantsOk(es) -> "ok:" ++ render_grants(es),
+  #grantsErr(e) -> "err:" ++ grants_parse_error_display(e),
+};
+
+/// Parses [input] as the grants of a manifest, then renders the grant line that adds `clock` to `geo.io` and
+/// the number of capabilities granted to unit `geo.io`.
+///
+/// ## Params
+/// - [input]: Grants text.
+///
+/// ## Returns
+/// `line|count`, or `err`.
+probe_grant_ops(input: Utf8String) -> Utf8String = match parse_grants_str(input, span_synthetic()) {
+  #grantsOk(es) -> {
+    pm = manifest_default() with { grants = es };
+    manifest_format_grant_addition(pm, "geo.io", #capNamed("clock"))
+      ++ "|"
+      ++ int_to_str(manifest_granted_for_unit(pm, ["geo", "io"]).len)
+  },
+  #grantsErr(_) -> "err",
+};
+
+/// Renders one manifest error with its key fields and span.
+///
+/// ## Params
+/// - [e]: Manifest error.
+///
+/// ## Returns
+/// The rendered error.
+local render_err(e: ManifestError) -> Utf8String = match e {
+  #mErrSyntax(_, _) -> "syntax",
+  #mErrNonBindDecl(sp) -> "nonbind@" ++ sp_text(sp),
+  #mErrUnknownKey(k, sp, has, sug) -> "unknown:"
+    ++ k
+    ++ ":"
+    ++ (if has then sug else "-")
+    ++ "@"
+    ++ sp_text(sp),
+  #mErrDuplicateKey(k, a, b) -> "dup:" ++ k ++ "@" ++ sp_text(a) ++ "," ++ sp_text(b),
+  #mErrNonStringLiteral(k, sp) -> "nonstr:" ++ k ++ "@" ++ sp_text(sp),
+  #mErrInvalidGrant(d, sp) -> "grant:" ++ d ++ "@" ++ sp_text(sp),
+  #mErrInvalidPrelude(v, sp) -> "prelude:" ++ v ++ "@" ++ sp_text(sp),
+  #mErrInvalidOption(d, sp) -> "option:" ++ d ++ "@" ++ sp_text(sp),
+  #mErrInvalidCprefix(v, sp) -> "cprefix:" ++ v ++ "@" ++ sp_text(sp),
+  #mErrInvalidLibrary(d, sp) -> "library:" ++ d ++ "@" ++ sp_text(sp),
+};
+
+/// Renders libraries as `name[target]=file;` items for one target key.
+///
+/// ## Params
+/// - [libs]: Library entries.
+/// - [target]: Target key.
+///
+/// ## Returns
+/// The rendered libraries.
+local render_libs(libs: [LibraryEntry], target: Utf8String) -> Utf8String = loop i {
+  initial .acc = "";
+  while i < libs.len;
+  l = libs[i] else #outOfBounds -> LibraryEntry(name: "", targets: Map(), span: span_synthetic());
+  file = l.targets.get(target) else #notFound -> "-";
+  acc' = acc ++ l.name ++ "[" ++ target ++ "]=" ++ file ++ ";";
+}.acc;
+
+/// Renders every manifest field.
+///
+/// ## Params
+/// - [m]: Manifest.
+/// - [target]: Library target key.
+///
+/// ## Returns
+/// The rendered manifest.
+local render_manifest(m: PackageManifest, target: Utf8String) -> Utf8String = "prelude="
+  ++ (if m.has_prelude then str_join(m.prelude, ".") else "-")
+  ++ " compiler="
+  ++ (if m.has_compiler then m.compiler else "-")
+  ++ " options="
+  ++ str_join(m.options, ",")
+  ++ " cprefix="
+  ++ (if m.has_cprefix then m.cprefix else "-")
+  ++ " version="
+  ++ (if m.has_version then m.version else "-")
+  ++ " grants="
+  ++ render_grants(m.grants)
+  ++ " libs="
+  ++ render_libs(m.libraries, target);
+
+/// Renders `parse_manifest`.
+///
+/// ## Params
+/// - [src]: Manifest source.
+/// - [target]: Library target key.
+///
+/// ## Returns
+/// `ok:` and the fields, or `err:` and `item;` per error.
+probe_manifest(src: Utf8String, target: Utf8String) -> Utf8String = match parse_manifest(
+  file_id_new(0),
+  src,
+) {
+  #manifestOk(m) -> "ok:" ++ render_manifest(m, target),
+  #manifestErr(errs) -> loop i {
+    initial .acc = "err:";
+    while i < errs.len;
+    e = errs[i] else #outOfBounds -> #mErrSyntax("", span_synthetic());
+    acc' = acc ++ render_err(e) ++ ";";
+  }.acc,
+};
+
+/// Checksum of fixed grant edits and the `connect` builtin capability, for the 4-way run.
+main() -> int {
+  grants = "geo: net, fs; geo.io: port(Files);";
+  text_checksum(probe_grant_ops(grants) ++ probe_builtin_cap("connect"))
+}

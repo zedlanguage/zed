@@ -1,0 +1,401 @@
+//! Shared identifier/literal/path/annotation framing helpers and declaration classification predicates
+//! backing `export_hash*`.
+//!
+//! Mirrors shared framing and declaration-classification helpers from
+//! `crates/zed-resolve/src/{export_hash_expr,export_hash_local,export_hash_ty}.rs`.
+
+import hash.hasher.{FramedHasher};
+
+import resolve.deps.ast.{AstArena, ast_decl};
+
+import resolve.deps.ast_ops.{AstAnnot, AstCallArg, AstTypeParamDecl, BindTarget};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.export_hash_core.{
+  AlphaScope,
+  HashWork,
+  LocalHashEnv,
+  alpha_bind,
+  alpha_lookup,
+  dummy_annot,
+  dummy_call_arg,
+  dummy_type_param,
+};
+
+/// Hashes a free or local-helper symbol reference [sym] using [local_env].
+///
+/// Emits `0x49` for direct self-recursion, `0x62` + `u32` slot for an active multi-node SCC peer, `0x47` +
+/// nested `Digest` for a resolved local helper, or `0x48` + UTF-8 spelling for any external/public/free
+/// identifier.
+///
+/// ## Params
+/// - [sym]: Referenced identifier symbol.
+/// - [interner]: String interner.
+/// - [local_env]: Active `LocalHashEnv`.
+/// - [h]: Active `FramedHasher`.
+///
+/// ## Returns
+/// Updated `FramedHasher`.
+hash_local_ref(
+  sym: SymId,
+  interner: StringInterner,
+  local_env: LocalHashEnv,
+  h: FramedHasher,
+) -> FramedHasher {
+  raw = sym.raw;
+  if local_env.self_sym == raw {
+    // Direct self-reference inside a local helper declaration.
+    h.write_tag(0x49)
+  } else {
+    match local_env.scc_slots.get(raw) {
+      #notFound -> match local_env.resolved.get(raw) {
+        #notFound -> {
+          // External, public, or prelude identifier hashed by spelling.
+          h1 = h.write_tag(0x48);
+          h1.write_str(interner_resolve_or_empty(interner, sym))
+        },
+        local_digest -> {
+          // Resolved callee local helper inlined by structural digest.
+          h1 = h.write_tag(0x47);
+          h1.write_digest(local_digest)
+        },
+      },
+      scc_slot -> {
+        // Mutual peer inside the current local helper SCC.
+        h1 = h.write_tag(0x62);
+        h1.write_u32(scc_slot)
+      },
+    }
+  }
+}
+
+/// Hashes an identifier reference [sym], checking value [alpha] before [local_env].
+///
+/// ## Params
+/// - [sym]: Referenced identifier symbol.
+/// - [interner]: String interner.
+/// - [local_env]: Active `LocalHashEnv`.
+/// - [alpha]: Active value `AlphaScope`.
+/// - [h]: Active `FramedHasher`.
+///
+/// ## Returns
+/// Updated `FramedHasher`.
+hash_ident_ref(
+  sym: SymId,
+  interner: StringInterner,
+  local_env: LocalHashEnv,
+  alpha: AlphaScope,
+  h: FramedHasher,
+) -> FramedHasher {
+  slot = alpha_lookup(alpha, sym);
+  if slot >= 0 {
+    // Alpha-bound local variable or parameter hashed by canonical slot.
+    h1 = h.write_tag(0x46);
+    h1.write_u32(slot)
+  } else { hash_local_ref(sym, interner, local_env, h) }
+}
+
+/// Writes discriminant [tag] followed by the UTF-8 spelling of [sym].
+///
+/// ## Params
+/// - [tag]: Variant discriminant byte.
+/// - [sym]: Literal or atom lexeme symbol.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+///
+/// ## Returns
+/// Updated `FramedHasher`.
+hash_lit(tag: int, sym: SymId, interner: StringInterner, h: FramedHasher) -> FramedHasher {
+  h1 = h.write_tag(tag);
+  h1.write_str(interner_resolve_or_empty(interner, sym))
+}
+
+/// Writes discriminant [tag], negation flag [neg], and lexeme spelling of [text].
+///
+/// ## Params
+/// - [tag]: Variant discriminant byte.
+/// - [neg]: `true` when preceded by unary `-`.
+/// - [text]: Canonical numeric lexeme symbol.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+///
+/// ## Returns
+/// Updated `FramedHasher`.
+hash_signed_lit(tag: int, neg: bool, text: SymId, interner: StringInterner, h: FramedHasher) -> FramedHasher {
+  h1 = h.write_tag(tag);
+  h2 = h1.write_bool(neg);
+  h2.write_str(interner_resolve_or_empty(interner, text))
+}
+
+/// Writes length-prefixed UTF-8 spellings for every symbol in [syms].
+///
+/// ## Params
+/// - [syms]: Ordered symbol slice.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+///
+/// ## Returns
+/// Updated `FramedHasher`.
+hash_sym_slice(syms: [SymId], interner: StringInterner, h: FramedHasher) -> FramedHasher {
+  h0 = h.write_u64(syms.len);
+  loop i {
+    initial .ch = h0;
+    while i < syms.len;
+    s = syms[i] else #outOfBounds -> SymId(raw: 0);
+    ch' = ch.write_str(interner_resolve_or_empty(interner, s));
+  }.ch
+}
+
+/// Hashes a type path [path], normalizing single-segment type params (`0x69`) and locals (`0x6A`).
+///
+/// Multi-segment paths are framed under tag `0x6B` via [hash_sym_slice].
+///
+/// ## Params
+/// - [path]: Dotted type path segments.
+/// - [interner]: String interner.
+/// - [local_env]: Active `LocalHashEnv`.
+/// - [ty_alpha]: Active type-parameter `AlphaScope`.
+/// - [h]: Active `FramedHasher`.
+///
+/// ## Returns
+/// Updated `FramedHasher`.
+hash_type_path(
+  path: [SymId],
+  interner: StringInterner,
+  local_env: LocalHashEnv,
+  ty_alpha: AlphaScope,
+  h: FramedHasher,
+) -> FramedHasher = if path.len == 1 {
+  sym = path[0] else #outOfBounds -> SymId(raw: 0);
+  slot = alpha_lookup(ty_alpha, sym);
+  if slot >= 0 {
+    // Single-segment type parameter bound in `ty_alpha`.
+    h1 = h.write_tag(0x69);
+    h1.write_u32(slot)
+  } else {
+    // Single-segment type name resolved via `local_env`.
+    h1 = h.write_tag(0x6A);
+    hash_local_ref(sym, interner, local_env, h1)
+  }
+} else {
+  // Empty or qualified dotted path hashed verbatim by segments.
+  h1 = h.write_tag(0x6B);
+  hash_sym_slice(path, interner, h1)
+};
+
+/// Frames call argument labels in forward order and schedules values onto [work] in reverse.
+///
+/// ## Params
+/// - [args]: Argument list.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+hash_call_args(args: [AstCallArg], interner: StringInterner, h: FramedHasher, work: [HashWork]) -> (
+  FramedHasher,
+  [HashWork],
+) {
+  h0 = h.write_u64(args.len);
+  // Write label presence and label text for every argument in forward order.
+  h1 = loop i {
+    initial .ch = h0;
+    while i < args.len;
+    arg: AstCallArg = args[i] else #outOfBounds -> dummy_call_arg();
+    ch' = match arg.label {
+      #none -> ch.write_bool(false),
+      lbl -> {
+        ch_b = ch.write_bool(true);
+        ch_b.write_str(interner_resolve_or_empty(interner, lbl))
+      },
+    };
+  }.ch;
+  // Push argument value expressions (or punned label name refs) in reverse for LIFO traversal.
+  w1 = loop i {
+    initial .cw = work;
+    while i < args.len;
+    arg: AstCallArg = args[args.len - 1 - i] else #outOfBounds -> dummy_call_arg();
+    if arg.value >= 0 {
+      cw' = cw.push(#hwExpr(arg.value));
+    } else {
+      cw' = match arg.label { #none -> cw, lbl -> cw.push(#hwNameRef(lbl)) };
+    };
+  }.cw;
+  (h1, w1)
+}
+
+/// Frames declaration annotations in forward order and schedules their argument values onto [work].
+///
+/// ## Params
+/// - [annots]: Attached `AstAnnot` list.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+hash_annots(annots: [AstAnnot], interner: StringInterner, h: FramedHasher, work: [HashWork]) -> (
+  FramedHasher,
+  [HashWork],
+) {
+  h0 = h.write_u64(annots.len);
+  st = loop i {
+    initial .ch = h0;
+    initial .cw = work;
+    while i < annots.len;
+    a: AstAnnot = annots[i] else #outOfBounds -> dummy_annot();
+    ch1 = ch.write_str(interner_resolve_or_empty(interner, a.name));
+    ch2 = ch1.write_bool(a.has_parens);
+    res = hash_call_args(a.args, interner, ch2, cw);
+    ch' = res[0];
+    cw' = res[1];
+  };
+  (st.ch, st.cw)
+}
+
+/// Binds and hashes declaration type parameters into [ty_alpha].
+///
+/// ## Params
+/// - [params]: Generic type parameters.
+/// - [interner]: String interner.
+/// - [ty_alpha]: Active type-parameter `AlphaScope`.
+/// - [h]: Active `FramedHasher`.
+///
+/// ## Returns
+/// Pair `(updated_ty_alpha, updated_hasher)`.
+hash_type_params(
+  params: [AstTypeParamDecl],
+  interner: StringInterner,
+  ty_alpha: AlphaScope,
+  h: FramedHasher,
+) -> (AlphaScope, FramedHasher) {
+  h0 = h.write_u64(params.len);
+  st = loop i {
+    initial .ta = ty_alpha;
+    initial .ch = h0;
+    while i < params.len;
+    p: AstTypeParamDecl = params[i] else #outOfBounds -> dummy_type_param();
+    bound = alpha_bind(ta, p.name);
+    ta' = bound[0];
+    slot = bound[1];
+    // Write `is_pos`, then the alpha slot of an `is_pos` type param or the name of any other.
+    ch1 = ch.write_bool(p.is_pos);
+    ch' = if p.is_pos { ch1.write_u32(slot) } else {
+      ch1.write_str(interner_resolve_or_empty(interner, p.name))
+    };
+  };
+  (st.ta, st.ch)
+}
+
+/// Unwraps any leading `@annot` wrappers from declaration [id].
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Starting declaration ID.
+///
+/// ## Returns
+/// Innermost non-annotated `DeclId`.
+strip_annots(arena: AstArena, id: int) -> int = loop {
+  initial .cur = id;
+  initial done = false;
+  while !done;
+  match ast_decl(arena, cur) {
+    #declAnnotated(ad) -> {
+      cur' = ad.decl;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Returns `true` iff declaration [id] carries the `local` visibility modifier.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Unwrapped declaration ID.
+///
+/// ## Returns
+/// `true` for `local` declarations.
+is_local_decl(arena: AstArena, id: int) -> bool = match ast_decl(arena, id) {
+  #declFunction(d) -> d.local_kw,
+  #declMethod(d) -> d.local_kw,
+  #declStruct(d) -> d.local_kw,
+  #declTypeAlias(d) -> d.local_kw,
+  #declInterface(d) -> d.local_kw,
+  #declLaw(d) -> d.local_kw,
+  #declProof(d) -> d.local_kw,
+  #declBind(d) -> d.local_kw,
+  #declIndexedDef(d) -> d.local_kw,
+  #declSignature(d) -> d.local_kw,
+  _ -> false,
+};
+
+/// Returns `true` iff declaration [id] never contributes to the public export surface.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Unwrapped declaration ID.
+///
+/// ## Returns
+/// `true` for imports, pushes, unit annotations, bare expressions, and errors.
+is_non_export_decl(arena: AstArena, id: int) -> bool = match ast_decl(arena, id) {
+  #declImport(_) -> true,
+  #declPush(_) -> true,
+  #declUnitAnnot(_) -> true,
+  #declExpr(_) -> true,
+  #declError -> true,
+  _ -> false,
+};
+
+/// Collects every `(SymId, target_idx)` bound by declaration [id].
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Unwrapped declaration ID.
+///
+/// ## Returns
+/// Array of `(bound_sym, target_index)` pairs in declaration order.
+decl_bound_syms(arena: AstArena, id: int) -> [(SymId, int)] = match ast_decl(arena, id) {
+  #declFunction(d) -> [(d.name, 0)],
+  #declMethod(d) -> [(d.name, 0)],
+  #declStruct(d) -> [(d.name, 0)],
+  #declTypeAlias(d) -> [(d.name, 0)],
+  #declInterface(d) -> [(d.name, 0)],
+  #declLaw(d) -> [(d.name, 0)],
+  #declProof(d) -> match d.name { #none -> [], nm -> [(nm, 0)] },
+  #declIndexedDef(d) -> [(d.name, 0)],
+  #declSignature(d) -> [(d.name, 0)],
+  #declBind(d) -> loop i {
+    initial .out: [(SymId, int)] = [];
+    while i < d.targets.len;
+    t: BindTarget = d.targets[i] else #outOfBounds -> #bindWild;
+    out' = match t { #bindName(s) -> out.push((s, i)), #bindWild -> out };
+  }.out,
+  _ -> [],
+};
+
+/// Returns the canonical export summary kind string for [id], or `""` if non-exportable.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Unwrapped declaration ID.
+///
+/// ## Returns
+/// Kind label (`"func"`, `"method"`, `"struct"`, `"type"`, `"interface"`, `"law"`, `"proof"`, `"value"`,
+/// `"sig"`), or `""`.
+export_decl_kind(arena: AstArena, id: int) -> Utf8String = match ast_decl(arena, id) {
+  #declFunction(_) -> "func",
+  #declMethod(_) -> "method",
+  #declStruct(_) -> "struct",
+  #declTypeAlias(_) -> "type",
+  #declInterface(_) -> "interface",
+  #declLaw(_) -> "law",
+  #declProof(_) -> "proof",
+  #declBind(_) -> "value",
+  #declIndexedDef(_) -> "value",
+  #declSignature(_) -> "sig",
+  _ -> "",
+};

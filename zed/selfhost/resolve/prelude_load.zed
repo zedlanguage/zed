@@ -1,0 +1,195 @@
+//! Prelude unit loaders: parse, content-address, and collect the exports of an ordered list of prelude units
+//! (`R2-04`).
+//!
+//! Mirrors `EmbeddedPreludeUnit`, `EMBEDDED_PRELUDE_UNITS`, `load_embedded_prelude`, `load_prelude_units`,
+//! and `compute_embedded_prelude_hash` in `crates/zed-resolve/src/prelude_load.rs` 1-to-1.
+//!
+//! Port constraint: Zed has no `include_str!`, so the embedded loaders take the nine prelude source texts as
+//! an argument, in the order given by [embedded_prelude_unit_names]. Parsing uses `deps.mini_parse`, this
+//! package's model of `zed_syntax::parse_module`.
+//!
+//! Limitation: `deps.mini_parse` parses declaration headers only and turns function bodies into `#exprError`.
+//! The per-unit export addresses, and so the digests returned by [load_prelude_units],
+//! [load_embedded_prelude], and [compute_embedded_prelude_hash], are therefore not equal to Rust's for real
+//! prelude sources. What does match Rust: the exported name sets and the bundle-hash framing given the same
+//! per-unit addresses. Exact source-to-AST prelude hashing depends on the Wave-2 `zed-syntax` port.
+
+import hash.digest.{Digest};
+
+import resolve.deps.arr.{get_str};
+
+import resolve.deps.intern.{StringInterner, interner_new};
+
+import resolve.deps.mini_parse.{parse_top_header_module};
+
+import resolve.export_hash.{compute_unit_export_address};
+
+import resolve.prelude_load_core.{
+  LoadedPrelude,
+  PreludeUnitData,
+  collect_decl_names,
+  compute_prelude_bundle_hash,
+};
+
+import span.types.{FileId};
+
+/// Largest `u32` value; Rust `saturating_add` on `FileId` clamps here.
+local u32_max() -> int = 0xFFFF_FFFF;
+
+/// One embedded standard prelude unit descriptor.
+///
+/// ## Fields
+/// - [path]: Path segments identifying the unit (`["prelude", "core"]`).
+/// - [dotted]: Canonical dotted name (`"prelude.core"`).
+/// - [source]: UTF-8 Zed source text of the unit.
+struct EmbeddedPreludeUnit { path: [Utf8String], dotted: Utf8String, source: Utf8String }
+
+/// Returns the short names of the nine embedded prelude units in canonical order.
+///
+/// ## Returns
+/// Unit names; unit `n` has path `["prelude", n]` and dotted name `"prelude.n"`.
+embedded_prelude_unit_names() -> [Utf8String] = [
+  "core",
+  "math",
+  "codec",
+  "codec_bin",
+  "codec_text",
+  "algebras",
+  "linalg",
+  "interval_set",
+  "text",
+];
+
+/// Builds the ordered embedded prelude unit table (Rust `EMBEDDED_PRELUDE_UNITS`).
+///
+/// ## Params
+/// - [sources]: Source text of each unit, ordered as [embedded_prelude_unit_names].
+///
+/// ## Returns
+/// One [EmbeddedPreludeUnit] per name; a missing source becomes `""`.
+embedded_prelude_units(sources: [Utf8String]) -> [EmbeddedPreludeUnit] {
+  names = embedded_prelude_unit_names();
+  loop i {
+    initial .out: [EmbeddedPreludeUnit] = [];
+    while i < names.len;
+    // The macro in Rust builds both the path and the dotted name from one literal.
+    name = get_str(names, i, "");
+    unit = EmbeddedPreludeUnit(
+      path: ["prelude", name],
+      dotted: "prelude." ++ name,
+      source: get_str(sources, i, ""),
+    );
+    out' = out.push(unit);
+  }.out
+}
+
+/// Parses and content-addresses one prelude unit.
+///
+/// ## Params
+/// - [spec]: `(path, dotted, source)` unit description.
+/// - [file_id]: Synthetic `FileId` assigned to the unit.
+/// - [interner]: Active string interner.
+///
+/// ## Returns
+/// Pair `(updated_interner, unit_data)`.
+local load_prelude_unit(
+  spec: ([Utf8String], Utf8String, Utf8String),
+  file_id: FileId,
+  interner: StringInterner,
+) -> (StringInterner, PreludeUnitData) {
+  // Parse first: parsing interns every identifier the export hash reads.
+  parsed_pair = parse_top_header_module(file_id, spec[2], interner);
+  it = parsed_pair[0];
+  parsed = parsed_pair[1];
+  // The export address reads the interner but does not extend it.
+  export_address = compute_unit_export_address(parsed.arena, parsed.top_decls, it);
+  names = collect_decl_names(parsed.arena, parsed.top_decls);
+  unit = PreludeUnitData(
+    path: spec[0],
+    dotted: spec[1],
+    file_id:,
+    source: spec[2],
+    parsed:,
+    export_address:,
+    public_values: names.pub_vals,
+    public_types: names.pub_tys,
+    public_structs: names.pub_structs,
+    local_values: names.loc_vals,
+    local_types: names.loc_tys,
+  );
+  (it, unit)
+}
+
+/// Parses and content-addresses an explicit list of `(path, dotted, source)` prelude units (Rust
+/// `load_prelude_units`).
+///
+/// ## Params
+/// - [specs]: Ordered `(path, dotted, source)` unit descriptions.
+/// - [interner]: Active string interner.
+/// - [base_file_id]: `FileId` of the first unit; unit `i` gets `base_file_id + i`.
+///
+/// ## Returns
+/// Pair `(updated_interner, loaded_prelude)`.
+load_prelude_units(
+  specs: [([Utf8String], Utf8String, Utf8String)],
+  interner: StringInterner,
+  base_file_id: int,
+) -> (StringInterner, LoadedPrelude) {
+  st = loop i {
+    initial .it = interner;
+    initial .units: [PreludeUnitData] = [];
+    initial .entries: [(Utf8String, Utf8String, Digest)] = [];
+    while i < specs.len;
+    spec = specs[i] else #outOfBounds -> ([], "", "");
+    // Rust `u32::saturating_add`: the file ID never exceeds `u32::MAX`.
+    raw_file = if base_file_id + i > u32_max() then u32_max() else base_file_id + i;
+    loaded = load_prelude_unit(spec, FileId(raw: raw_file), it);
+    unit = loaded[1];
+    it' = loaded[0];
+    // The bundle hash covers the dotted name, the full source, and the address.
+    entries' = entries.push((unit.dotted, unit.source, unit.export_address));
+    units' = units.push(unit);
+  };
+  (st.it, LoadedPrelude(units: st.units, content_hash: compute_prelude_bundle_hash(st.entries)))
+}
+
+/// Parses and content-addresses the embedded standard prelude (Rust `load_embedded_prelude`).
+///
+/// ## Params
+/// - [sources]: Source text of each unit, ordered as [embedded_prelude_unit_names].
+/// - [interner]: Active string interner.
+/// - [base_file_id]: `FileId` of the first unit.
+///
+/// ## Returns
+/// Pair `(updated_interner, loaded_prelude)`.
+load_embedded_prelude(sources: [Utf8String], interner: StringInterner, base_file_id: int) -> (
+  StringInterner,
+  LoadedPrelude,
+) {
+  units = embedded_prelude_units(sources);
+  // Convert the descriptor table into the tuple form `load_prelude_units` takes.
+  specs = loop i {
+    initial .out: [([Utf8String], Utf8String, Utf8String)] = [];
+    while i < units.len;
+    u = units[i] else #outOfBounds -> EmbeddedPreludeUnit(path: [], dotted: "", source: "");
+    out' = out.push((u.path, u.dotted, u.source));
+  }.out;
+  load_prelude_units(specs, interner, base_file_id)
+}
+
+/// Computes the framed BLAKE3 content hash of the embedded standard prelude with a fresh interner and base
+/// `FileId` `0` (Rust `compute_embedded_prelude_hash`).
+///
+/// Not yet equal to the Rust digest: the header-only `deps.mini_parse` changes each per-unit export address
+/// (see the module docs). Equality depends on the Wave-2 `zed-syntax` port.
+///
+/// ## Params
+/// - [sources]: Source text of each unit, ordered as [embedded_prelude_unit_names].
+///
+/// ## Returns
+/// Bundle `Digest` (`#module` domain).
+compute_embedded_prelude_hash(sources: [Utf8String]) -> Digest {
+  // A fresh interner makes the digest independent of earlier interning.
+  loaded = load_embedded_prelude(sources, interner_new(), 0);
+  loaded[1].content_hash
+}

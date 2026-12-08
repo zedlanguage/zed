@@ -1,0 +1,357 @@
+//! Iterative AST capability and call-edge scanner backing `grants.zed` and `grants_graph.zed`.
+//!
+//! Mirrors `scan_unit_direct_capabilities`, `collect_decl_subtree`, `step_scan_decl`, `step_scan_stmt`,
+//! `push_indexed_scan`, and `push_scan_keys` of `crates/zed-resolve/src/grants_scan.rs` 1-to-1. The
+//! expression step lives in `grants_scan_expr.zed`.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_decl, ast_decl_span, ast_stmt, ast_stmt_span};
+
+import resolve.deps.ast_decl.{AstStructField, AstStructFieldImport};
+
+import resolve.deps.ast_ops.{AstAnnot, AstParam};
+
+import resolve.deps.ast_stmt.{AstBoundaryItem, AstIndexKey, AstPushTarget};
+
+import resolve.deps.intern.{StringInterner, SymId};
+
+import resolve.grants_caps.{record_resolution_callees};
+
+import resolve.grants_caps_base.{
+  ScanWork,
+  check_push_target_cap,
+  collect_annot_caps,
+  decl_display_name,
+  unwrap_decl_annots,
+};
+
+import resolve.grants_model.{DirectCapabilityUse};
+
+import resolve.grants_scan_expr.{ScanAcc, ScanCtx, step_scan_expr};
+
+import resolve.lookup.{ResolvedWorkspace};
+
+import resolve.lookup_tables.{lookup_struct_import_resolution};
+
+import resolve.model.{DefId};
+
+import resolve.walk_tables.{UnitResolution};
+
+import span.types.{Span, span_synthetic};
+
+/// Pushes the iterator or key expression of every index key in [keys].
+///
+/// ## Params
+/// - [keys]: Index keys.
+/// - [work]: Worklist.
+///
+/// ## Returns
+/// Extended worklist.
+push_scan_keys(keys: [AstIndexKey], work: [ScanWork]) -> [ScanWork] = loop i {
+  initial .w = work;
+  while i < keys.len;
+  k: AstIndexKey = keys[i] else #outOfBounds -> #idxExpr(-1);
+  w' = match k {
+    // A bound key `i in iter` scans its iterator expression.
+    #idxBound(b) -> w.push(#scanExpr(b.iter)),
+    #idxExpr(e) -> w.push(#scanExpr(e)),
+  };
+}.w;
+
+/// Pushes the value, keys, and boundary items of an indexed definition.
+///
+/// ## Params
+/// - [keys]: Index keys.
+/// - [value]: Body expression ID.
+/// - [boundaries]: Boundary items.
+/// - [work]: Worklist.
+///
+/// ## Returns
+/// Extended worklist.
+push_indexed_scan(
+  keys: [AstIndexKey],
+  value: int,
+  boundaries: [AstBoundaryItem],
+  work: [ScanWork],
+) -> [ScanWork] {
+  w0 = push_scan_keys(keys, work.push(#scanExpr(value)));
+  loop i {
+    initial .w = w0;
+    while i < boundaries.len;
+    b: AstBoundaryItem = boundaries[i]
+      else #outOfBounds -> AstBoundaryItem(keys: [], value: -1, span: span_synthetic());
+    // Each boundary pushes its value before its keys, as in Rust.
+    w' = push_scan_keys(b.keys, w.push(#scanExpr(b.value)));
+  }.w
+}
+
+/// Records port-member demand of a push or emit [target], then queues its key expressions followed by [value]
+/// (when `value >= 0`).
+///
+/// ## Params
+/// - [ctx]: Scanner context.
+/// - [target]: Push or emit target.
+/// - [value]: Pushed value expression ID, or `-1` to queue keys only.
+/// - [span]: Declaration or statement span.
+/// - [acc]: Scanner state.
+///
+/// ## Returns
+/// Updated scanner state.
+local scan_push_target(ctx: ScanCtx, target: AstPushTarget, value: int, span: Span, acc: ScanAcc) -> ScanAcc {
+  // `check_push_target_cap` takes the optional port as a raw ID (`-1` when absent).
+  port_raw = match target.port { #none -> -1, p -> p.raw };
+  caps = check_push_target_cap(target.path, port_raw, span, ctx.interner, acc.caps);
+  // Keys are queued in order, then the value (Rust: `keys.chain([value])`).
+  w0 = loop i {
+    initial .w = acc.work;
+    while i < target.keys.len;
+    w' = w.push(#scanExpr(get_int(target.keys, i, -1)));
+  }.w;
+  w1 = if value >= 0 then w0.push(#scanExpr(value)) else w0;
+  ScanAcc(caps:, callees: acc.callees, work: w1)
+}
+
+/// Scans the fields of struct declaration [id]: typed defaults are queued, and embedded `import` fields
+/// record their resolved callees when resolution is known.
+///
+/// ## Params
+/// - [ctx]: Scanner context.
+/// - [id]: Struct declaration ID.
+/// - [fields]: Struct fields.
+/// - [acc]: Scanner state.
+///
+/// ## Returns
+/// Updated scanner state.
+local scan_struct_fields(
+  ctx: ScanCtx,
+  id: int,
+  fields: [AstStructField],
+  acc: ScanAcc,
+) -> ScanAcc = loop f_idx {
+  initial .a = acc;
+  while f_idx < fields.len;
+  field: AstStructField = fields[f_idx]
+    else #outOfBounds -> #sfImport(AstStructFieldImport(path: [], args: [], span: span_synthetic()));
+  a' = match field {
+    // A typed field contributes only its default expression, if any.
+    #sfTyped(t) -> if t.default_expr >= 0 { a with { work = a.work.push(#scanExpr(t.default_expr)) } } else {
+      a
+    },
+    // An embedded import links to the imported struct when both halves resolve.
+    #sfImport(_) -> match ctx.unit_res {
+      #none -> a,
+      ures -> match ctx.workspace {
+        #none -> a,
+        ws -> match lookup_struct_import_resolution(ures.tables, id, f_idx) {
+          #none -> a,
+          res -> a with { callees = record_resolution_callees(res, ws, a.callees) },
+        },
+      },
+    },
+  };
+}.a;
+
+/// Queues a function or method body followed by every parameter default expression.
+///
+/// ## Params
+/// - [body]: Body expression ID.
+/// - [params]: Parameters.
+/// - [work]: Worklist.
+///
+/// ## Returns
+/// Extended worklist.
+local push_fn_scan(body: int, params: [AstParam], work: [ScanWork]) -> [ScanWork] = loop i {
+  initial .w = work.push(#scanExpr(body));
+  while i < params.len;
+  p: AstParam = params[i]
+    else #outOfBounds -> AstParam(
+      name: SymId(raw: 0),
+      is_pos: false,
+      ty: -1,
+      default_expr: -1,
+      span: span_synthetic(),
+    );
+  // Only parameters with a default contribute an expression.
+  if p.default_expr >= 0 {
+    w' = w.push(#scanExpr(p.default_expr));
+  };
+}.w;
+
+/// Folds `collect_annot_caps` over [annots].
+///
+/// ## Params
+/// - [ctx]: Scanner context.
+/// - [annots]: Annotations.
+/// - [caps]: Accumulated capability uses.
+///
+/// ## Returns
+/// Updated capability list.
+local collect_all_annot_caps(
+  ctx: ScanCtx,
+  annots: [AstAnnot],
+  caps: [DirectCapabilityUse],
+) -> [DirectCapabilityUse] = loop i {
+  initial .c = caps;
+  while i < annots.len;
+  an: AstAnnot = annots[i]
+    else #outOfBounds -> AstAnnot(name: SymId(raw: 0), has_parens: false, args: [], span: span_synthetic());
+  c' = collect_annot_caps(an, ctx.arena, ctx.interner, c);
+}.c;
+
+/// Processes one declaration worklist item.
+///
+/// ## Params
+/// - [ctx]: Scanner context.
+/// - [id]: Declaration ID.
+/// - [acc]: Scanner state.
+///
+/// ## Returns
+/// Updated scanner state (unchanged for out-of-range IDs and leaf declarations).
+step_scan_decl(ctx: ScanCtx, id: int, acc: ScanAcc) -> ScanAcc {
+  span = ast_decl_span(ctx.arena, id);
+  match ast_decl(ctx.arena, id) {
+    // Annotation demands first, then the wrapped declaration.
+    #declAnnotated(an) -> ScanAcc(
+      caps: collect_all_annot_caps(ctx, an.annots, acc.caps),
+      callees: acc.callees,
+      work: acc.work.push(#scanDecl(an.decl)),
+    ),
+    #declUnitAnnot(a) -> acc with { caps = collect_annot_caps(a, ctx.arena, ctx.interner, acc.caps) },
+    #declFunction(f) -> acc with { work = push_fn_scan(f.body, f.params, acc.work) },
+    #declMethod(m) -> acc with { work = push_fn_scan(m.body, m.params, acc.work) },
+    #declBind(b) -> acc with { work = acc.work.push(#scanExpr(b.value)) },
+    #declExpr(e) -> acc with { work = acc.work.push(#scanExpr(e)) },
+    #declIndexedDef(ix) -> acc with { work = push_indexed_scan(ix.keys, ix.value, ix.boundaries, acc.work) },
+    #declPush(p) -> scan_push_target(ctx, p.target, p.value, span, acc),
+    #declStruct(s) -> scan_struct_fields(ctx, id, s.fields, acc),
+    // Type aliases, interfaces, laws, proofs, imports, signatures, and errors carry no scanned expressions;
+    // out-of-range IDs (`#none`) are skipped.
+    _ -> acc,
+  }
+}
+
+/// Processes one statement worklist item.
+///
+/// ## Params
+/// - [ctx]: Scanner context.
+/// - [id]: Statement ID.
+/// - [acc]: Scanner state.
+///
+/// ## Returns
+/// Updated scanner state (unchanged for out-of-range IDs, `break`, and errors).
+step_scan_stmt(ctx: ScanCtx, id: int, acc: ScanAcc) -> ScanAcc {
+  span = ast_stmt_span(ctx.arena, id);
+  match ast_stmt(ctx.arena, id) {
+    #stmtBind(b) -> acc with { work = acc.work.push(#scanExpr(b.value)) },
+    #stmtWhile(e) -> acc with { work = acc.work.push(#scanExpr(e)) },
+    #stmtUntil(e) -> acc with { work = acc.work.push(#scanExpr(e)) },
+    #stmtExpr(e) -> acc with { work = acc.work.push(#scanExpr(e)) },
+    #stmtInitial(ini) -> {
+      // The initial value is queued before any frame-boundary or indexed keys.
+      w0 = acc.work.push(#scanExpr(ini.value));
+      acc with {
+        work = match ini.target {
+          #initFrameBoundary(fb) -> push_scan_keys(fb.keys, w0),
+          #initIndexed(ix) -> push_scan_keys(ix.keys, w0),
+          _ -> w0,
+        },
+      }
+    },
+    #stmtIndexedDef(ix) -> acc with { work = push_indexed_scan(ix.keys, ix.value, ix.boundaries, acc.work) },
+    #stmtReturn(exprs) -> acc with {
+      work = loop i {
+        initial .w = acc.work;
+        while i < exprs.len;
+        w' = w.push(#scanExpr(get_int(exprs, i, -1)));
+      }.w,
+    },
+    #stmtPush(p) -> scan_push_target(ctx, p.target, p.value, span, acc),
+    #stmtEmit(em) -> {
+      // An emit target behaves like a push target without its value; the value is queued afterward whether or
+      // not a target is present.
+      a1 = match em.target { #none -> acc, t -> scan_push_target(ctx, t, -1, span, acc) };
+      a1 with { work = a1.work.push(#scanExpr(em.value)) }
+    },
+    #stmtDecl(d) -> acc with { work = acc.work.push(#scanDecl(d)) },
+    // `break`, errors, and out-of-range IDs carry nothing to scan.
+    _ -> acc,
+  }
+}
+
+/// Scans the subtree rooted at declaration [root], collecting capability demands and, when resolution is
+/// supplied, callee definitions.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [root]: Root declaration ID.
+/// - [interner]: String interner.
+/// - [unit_res]: Optional unit resolution tables.
+/// - [workspace]: Optional resolved workspace.
+/// - [caps]: Capability uses accumulated so far.
+/// - [callees]: Callees accumulated so far.
+///
+/// ## Returns
+/// Pair `(caps, callees)` after the scan.
+collect_decl_subtree(
+  arena: AstArena,
+  root: int,
+  interner: StringInterner,
+  unit_res: UnitResolution | #none,
+  workspace: ResolvedWorkspace | #none,
+  caps: [DirectCapabilityUse],
+  callees: [DefId],
+) -> ([DirectCapabilityUse], [DefId]) {
+  ctx = ScanCtx(arena:, interner:, unit_res:, workspace:);
+  // LIFO worklist seeded with the root declaration.
+  done = loop {
+    initial .a = ScanAcc(caps:, callees:, work: [#scanDecl(root)]);
+    while a.work.len > 0;
+    popped = a.work.pop() else #empty -> ([], #scanDecl(-1));
+    rest = a with { work = popped[0] };
+    a' = match popped[1] {
+      #scanDecl(d) -> step_scan_decl(ctx, d, rest),
+      #scanStmt(s) -> step_scan_stmt(ctx, s, rest),
+      #scanExpr(e) -> step_scan_expr(ctx, e, rest),
+    };
+  }.a;
+  (done.caps, done.callees)
+}
+
+/// Scans a single unit's AST iteratively without resolution and returns every direct capability demand keyed
+/// by its top-level declaration display name.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [top_decls]: Top-level declaration IDs.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `(decl_name, use)` pairs in declaration order, annotation demands first.
+scan_unit_direct_capabilities(arena: AstArena, top_decls: [int], interner: StringInterner) -> [(
+  Utf8String,
+  DirectCapabilityUse,
+)] = loop i {
+  initial .out: [(Utf8String, DirectCapabilityUse)] = [];
+  while i < top_decls.len;
+  // Peel annotation wrappers; their demands are recorded before the body's.
+  un = unwrap_decl_annots(arena, get_int(top_decls, i, -1));
+  inner = un[0];
+  decl_name = decl_display_name(arena, inner, interner);
+  caps0 = loop j {
+    initial .c: [DirectCapabilityUse] = [];
+    while j < un[1].len;
+    an: AstAnnot = un[1][j]
+      else #outOfBounds -> AstAnnot(name: SymId(raw: 0), has_parens: false, args: [], span: span_synthetic());
+    c' = collect_annot_caps(an, arena, interner, c);
+  }.c;
+  scanned = collect_decl_subtree(arena, inner, interner, #none, #none, caps0, []);
+  // Tag every demand of this declaration with its display name.
+  out' = loop k {
+    initial .o = out;
+    while k < scanned[0].len;
+    cu = scanned[0][k]
+      else #outOfBounds -> DirectCapabilityUse(capability: #capNamed(""), span: span_synthetic());
+    o' = o.push((decl_name, cu));
+  }.o;
+}.out;

@@ -1,0 +1,389 @@
+//! Canonical `zed.pins` lockfile parser, index, updater, and serializer (`R2-03`).
+//!
+//! Mirrors `PinFile` and `PinIndex` operations in `crates/zed-resolve/src/pins.rs` 1-to-1; core types live in
+//! `pins_model.zed` and byte-tree hashing lives in `pins_hash.zed`.
+
+import hash.digest.{Digest, digest_zero};
+
+import resolve.deps.text.{str_split_byte, str_strip_suffix};
+
+import resolve.pins_model.{
+  PinEntry,
+  PinFile,
+  PinIndex,
+  PinKind,
+  PinParseError,
+  dummy_pin_entry,
+  parse_strict_lowercase_hex,
+  pin_kind_as_str,
+  pin_kind_eq,
+  pin_kind_parse,
+};
+
+import span.types.{BytePos, FileId, Span, span_new, span_synthetic};
+
+/// Creates an empty `PinFile`.
+///
+/// ## Returns
+/// Empty lockfile.
+pin_file_new() -> PinFile = PinFile(entries: []);
+
+/// Builds a lookup-only `O(1)` `PinIndex` over all entries of [pf].
+///
+/// ## Params
+/// - [pf]: Lockfile.
+///
+/// ## Returns
+/// Populated `PinIndex`.
+pin_file_index(pf: PinFile) -> PinIndex {
+  // Map each `(kind, key)` pair to its entry index.
+  m = loop i {
+    initial .by_key: Map((Utf8String, Utf8String), int) = Map();
+    while i < pf.entries.len;
+    e: PinEntry = pf.entries[i] else #outOfBounds -> dummy_pin_entry();
+    by_key' = by_key.set((pin_kind_as_str(e.kind), e.key), i);
+  }.by_key;
+  PinIndex(by_key: m, entries: pf.entries)
+}
+
+/// Looks up an entry by `(kind, key)` in [idx] in `O(1)` amortized time.
+///
+/// ## Params
+/// - [idx]: Built `PinIndex`.
+/// - [kind]: Pin kind.
+/// - [key]: Pin key.
+///
+/// ## Returns
+/// Matching `PinEntry`, or `#none`.
+pin_index_get(idx: PinIndex, kind: PinKind, key: Utf8String) -> PinEntry | #none = match idx.by_key.get(
+  (pin_kind_as_str(kind), key),
+) {
+  #notFound -> #none,
+  pos -> if pos >= 0 && pos < idx.entries.len {
+    idx.entries[pos] else #outOfBounds -> dummy_pin_entry()
+  } else { #none },
+};
+
+/// Returns `true` if `(kind, key)` is present in [idx].
+///
+/// ## Params
+/// - [idx]: Built `PinIndex`.
+/// - [kind]: Pin kind.
+/// - [key]: Pin key.
+///
+/// ## Returns
+/// `true` if present.
+pin_index_contains(idx: PinIndex, kind: PinKind, key: Utf8String) -> bool = idx.by_key.contains(
+  (pin_kind_as_str(kind), key),
+);
+
+/// Parses one non-trailing line of `zed.pins`.
+///
+/// ## Params
+/// - [file_id]: Lockfile `FileId`.
+/// - [line]: Trimmed-CR line text.
+/// - [line_no]: 1-based line number.
+/// - [line_start]: Starting byte offset of [line].
+/// - [line_span]: Byte span of [line].
+/// - [seen]: Duplicate-detection map `(kind_raw, key_raw) -> first_line`.
+/// - [entries]: Accumulated `PinEntry` list.
+/// - [errors]: Accumulated `PinParseError` list.
+///
+/// ## Returns
+/// Triple `(seen, entries, errors)`.
+local parse_pin_line(
+  file_id: FileId,
+  line: Utf8String,
+  line_no: int,
+  line_start: int,
+  line_span: Span,
+  seen: Map((Utf8String, Utf8String), int),
+  entries: [PinEntry],
+  errors: [PinParseError],
+) -> (Map((Utf8String, Utf8String), int), [PinEntry], [PinParseError]) {
+  fmt_msg = "expected `<kind> <64-lowercase-hex> <key>` separated by single spaces";
+  if line.byte_len == 0 {
+    (
+      seen,
+      entries,
+      errors.push(#pinErrMalformed(line_no, line_span, "blank lines are not permitted in `zed.pins`")),
+    )
+  } else {
+    parts = str_split_byte(line, 32);
+    if parts.len != 3 { (seen, entries, errors.push(#pinErrMalformed(line_no, line_span, fmt_msg))) } else {
+      kind_raw = parts[0] else #outOfBounds -> "";
+      hex_raw = parts[1] else #outOfBounds -> "";
+      key_raw = parts[2] else #outOfBounds -> "";
+      if kind_raw.byte_len == 0 || hex_raw.byte_len == 0 || key_raw.byte_len == 0 {
+        (seen, entries, errors.push(#pinErrMalformed(line_no, line_span, fmt_msg)))
+      } else {
+        match pin_kind_parse(kind_raw) {
+          #pinKindErr(e) -> (
+            seen,
+            entries,
+            errors.push(#pinErrMalformed(line_no, line_span, "invalid pin kind `" ++ e.raw ++ "`")),
+          ),
+          #pinKindOk(kind) -> {
+            hex_start = line_start + kind_raw.byte_len + 1;
+            hex_end = hex_start + hex_raw.byte_len;
+            hex_span = span_new(file_id, BytePos(raw: hex_start), BytePos(raw: hex_end));
+            match parse_strict_lowercase_hex(hex_raw) {
+              #hexErr -> (seen, entries, errors.push(#pinErrInvalidDigest(line_no, hex_span, hex_raw))),
+              #hexOk(digest) -> {
+                dk = (kind_raw, key_raw);
+                match seen.get(dk) {
+                  #notFound -> (
+                    seen.set(dk, line_no),
+                    entries.push(PinEntry(kind:, digest:, key: key_raw, line: line_no, span: line_span)),
+                    errors,
+                  ),
+                  first_line -> (
+                    seen,
+                    entries,
+                    errors.push(#pinErrDuplicate(kind, key_raw, first_line, line_no, line_span)),
+                  ),
+                }
+              },
+            }
+          },
+        }
+      }
+    }
+  }
+}
+
+/// Parses a `zed.pins` file in `O(n)` time, validating format, hex digests, and duplicates.
+///
+/// ## Params
+/// - [file_id]: Source `FileId`.
+/// - [text]: Raw UTF-8 `zed.pins` contents.
+///
+/// ## Returns
+/// `#pinsOk(PinFile)` or `#pinsErr([PinParseError])`.
+pin_file_parse(file_id: FileId, text: Utf8String) -> #pinsOk(PinFile) | #pinsErr([PinParseError]) {
+  lines = str_split_byte(text, 10);
+  total = lines.len;
+  // Parse the file line by line; `seen` maps each `(kind, key)` to its first line to detect duplicates.
+  st = loop idx {
+    initial offset = 0;
+    initial seen: Map((Utf8String, Utf8String), int) = Map();
+    initial .entries: [PinEntry] = [];
+    initial .errors: [PinParseError] = [];
+    while idx < total;
+    raw_line = lines[idx] else #outOfBounds -> "";
+    line = match str_strip_suffix(raw_line, "\r") { #none -> raw_line, s -> s };
+    line_no = idx + 1;
+    line_start = offset;
+    line_end = offset + line.byte_len;
+    line_span = span_new(file_id, BytePos(raw: line_start), BytePos(raw: line_end));
+    offset' = offset + raw_line.byte_len + 1;
+    if !(line.byte_len == 0 && line_no == total) {
+      step = parse_pin_line(file_id, line, line_no, line_start, line_span, seen, entries, errors);
+      seen' = step[0];
+      entries' = step[1];
+      errors' = step[2];
+    };
+  };
+  if st.errors.len == 0 then #pinsOk(PinFile(entries: st.entries)) else #pinsErr(st.errors)
+}
+
+/// Compares two `PinEntry` values by canonical `(kind_str, key)`.
+///
+/// ## Params
+/// - [a]: Left entry.
+/// - [b]: Right entry.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local cmp_pin_entry(a: PinEntry, b: PinEntry) -> int {
+  ka = pin_kind_as_str(a.kind);
+  kb = pin_kind_as_str(b.kind);
+  if ka < kb { -1 } else if ka > kb { 1 } else if a.key < b.key { -1 } else if a.key > b.key { 1 } else { 0 }
+}
+
+/// Sorts [entries] canonically by `(kind.as_str(), key)` in `O(n log n)` via merge sort.
+///
+/// ## Params
+/// - [entries]: Unsorted entries.
+///
+/// ## Returns
+/// Canonically sorted `[PinEntry]`.
+local sort_pin_entries(entries: [PinEntry]) -> [PinEntry] {
+  n = entries.len;
+  if n <= 1 { entries } else {
+    // Bottom-up merge sort: each pass merges adjacent runs of `width` entries, then doubles `width`.
+    loop {
+      initial .cur = entries;
+      initial width = 1;
+      while width < n;
+      // One pass: walk the entries in blocks of `2 * width` and merge each block's two halves.
+      next = loop {
+        initial lo = 0;
+        initial .out: [PinEntry] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        // Stable two-way merge of `[lo, mid)` and `[mid, hi)`; ties take the left run first.
+        merged = loop {
+          initial i = lo;
+          initial j = mid;
+          initial .run: [PinEntry] = [];
+          while i < mid || j < hi;
+          if i < mid {
+            ea: PinEntry = cur[i] else #outOfBounds -> dummy_pin_entry();
+            if j >= hi {
+              run' = run.push(ea);
+              i' = i + 1;
+            } else {
+              eb: PinEntry = cur[j] else #outOfBounds -> dummy_pin_entry();
+              if cmp_pin_entry(ea, eb) <= 0 {
+                run' = run.push(ea);
+                i' = i + 1;
+              } else {
+                run' = run.push(eb);
+                j' = j + 1;
+              };
+            };
+          } else {
+            eb: PinEntry = cur[j] else #outOfBounds -> dummy_pin_entry();
+            run' = run.push(eb);
+            j' = j + 1;
+          };
+        }.run;
+        out' = out ++ merged;
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Looks up an entry by `(kind, key)` in [pf].
+///
+/// ## Params
+/// - [pf]: Lockfile.
+/// - [kind]: Pin kind.
+/// - [key]: Pin key.
+///
+/// ## Returns
+/// Matching `PinEntry`, or `#none`.
+pin_file_get(pf: PinFile, kind: PinKind, key: Utf8String) -> PinEntry | #none {
+  // Linear search for the first entry with a matching key.
+  found = loop i {
+    initial .idx = -1;
+    while i < pf.entries.len && idx < 0;
+    e: PinEntry = pf.entries[i] else #outOfBounds -> dummy_pin_entry();
+    if pin_kind_eq(e.kind, kind) && e.key == key {
+      idx' = i;
+    };
+  }.idx;
+  if found >= 0 then (pf.entries[found] else #outOfBounds -> dummy_pin_entry()) else #none
+}
+
+/// Sorts all entries of [pf] canonically by `(kind_str, key)`.
+///
+/// ## Params
+/// - [pf]: Lockfile.
+///
+/// ## Returns
+/// Sorted `PinFile`.
+pin_file_sort_canonical(pf: PinFile) -> PinFile = PinFile(entries: sort_pin_entries(pf.entries));
+
+/// Inserts or replaces an entry for `(kind, key)` in [pf], maintaining canonical order.
+///
+/// ## Params
+/// - [pf]: Lockfile.
+/// - [kind]: Pin kind.
+/// - [key]: Pin key.
+/// - [digest]: BLAKE3 digest.
+///
+/// ## Returns
+/// Updated canonically sorted `PinFile`.
+pin_file_upsert(
+  pf: PinFile,
+  kind: PinKind,
+  key: Utf8String,
+  digest: Digest,
+) -> PinFile = pin_file_upsert_many(pf, [(kind, key, digest)]);
+
+/// Batch-upserts `(kind, key, digest)` entries into [pf] with a single canonical sort.
+///
+/// ## Params
+/// - [pf]: Lockfile.
+/// - [updates]: Batch of `(kind, key, digest)` triples.
+///
+/// ## Returns
+/// Updated canonically sorted `PinFile`.
+pin_file_upsert_many(pf: PinFile, updates: [(PinKind, Utf8String, Digest)]) -> PinFile {
+  // Index the existing entries by key.
+  by_key0 = loop i {
+    initial .m: Map((Utf8String, Utf8String), int) = Map();
+    while i < pf.entries.len;
+    e: PinEntry = pf.entries[i] else #outOfBounds -> dummy_pin_entry();
+    m' = m.set((pin_kind_as_str(e.kind), e.key), i);
+  }.m;
+  // Apply each update: replace the entry with the same key, or append a new one.
+  updated = loop i {
+    initial .entries = pf.entries;
+    initial .m = by_key0;
+    while i < updates.len;
+    upd = updates[i] else #outOfBounds -> (#pinUnit, "", digest_zero());
+    k = (pin_kind_as_str(upd[0]), upd[1]);
+    match m.get(k) {
+      #notFound -> {
+        idx = entries.len;
+        m' = m.set(k, idx);
+        entries' = entries.push(
+          PinEntry(kind: upd[0], digest: upd[2], key: upd[1], line: 0, span: span_synthetic()),
+        );
+      },
+      idx -> if idx >= 0 && idx < entries.len {
+        old: PinEntry = entries[idx] else #outOfBounds -> dummy_pin_entry();
+        entries' = entries.set(idx, old with { digest = upd[2] }) else #outOfBounds -> [];
+      },
+    };
+  }.entries;
+  PinFile(entries: sort_pin_entries(updated))
+}
+
+/// Removes the entry matching `(kind, key)` from [pf], returning `(updated_pf, removed)`.
+///
+/// ## Params
+/// - [pf]: Lockfile.
+/// - [kind]: Pin kind.
+/// - [key]: Pin key.
+///
+/// ## Returns
+/// Pair `(updated_pin_file, was_removed)`.
+pin_file_remove(pf: PinFile, kind: PinKind, key: Utf8String) -> (PinFile, bool) {
+  // Keep every entry whose key differs from the removed one.
+  kept = loop i {
+    initial .out: [PinEntry] = [];
+    while i < pf.entries.len;
+    e: PinEntry = pf.entries[i] else #outOfBounds -> dummy_pin_entry();
+    if !(pin_kind_eq(e.kind, kind) && e.key == key) {
+      out' = out.push(e);
+    };
+  }.out;
+  (PinFile(entries: kept), kept.len != pf.entries.len)
+}
+
+/// Serializes [pf] canonically with `\n` line endings.
+///
+/// ## Params
+/// - [pf]: Lockfile.
+///
+/// ## Returns
+/// Canonical UTF-8 `zed.pins` text.
+pin_file_format_canonical(pf: PinFile) -> Utf8String {
+  sorted = sort_pin_entries(pf.entries);
+  // Render each sorted entry as one line.
+  loop i {
+    initial .out = "";
+    while i < sorted.len;
+    e: PinEntry = sorted[i] else #outOfBounds -> dummy_pin_entry();
+    line = pin_kind_as_str(e.kind) ++ " " ++ e.digest.to_hex ++ " " ++ e.key ++ "\n";
+    out' = out ++ line;
+  }.out
+}

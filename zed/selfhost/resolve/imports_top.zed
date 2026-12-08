@@ -1,0 +1,407 @@
+//! Pass-1a order-independent top-level declaration pre-collection (`zed/selfhost/resolve/`).
+//!
+//! Mirrors `collect_top_decls`, `register_top_struct`, `register_top_spec`, `register_top_type_alias`,
+//! `register_top_value`, and `register_struct_fields` from `crates/zed-resolve/src/imports.rs` 1-to-1,
+//! preserving `is_top` across `@annot` wrappers and deferring standalone signatures until value/function
+//! declarations are registered.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{ast_decl, ast_decl_span};
+
+import resolve.deps.ast_decl.{AstStructField, AstStructFieldTyped};
+
+import resolve.deps.ast_ops.{BindTarget};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.model.{DefId, DefInfo, DefKind, Visibility};
+
+import resolve.scopes.{env_define_type, env_define_value};
+
+import resolve.scopes_core.{
+  env_alloc_def,
+  env_current_scope,
+  env_current_unit,
+  env_is_bound_in_current_scope,
+};
+
+import resolve.unit_exports.{
+  UnitExports,
+  exports_add_local_type,
+  exports_add_local_value,
+  exports_add_public_func,
+  exports_add_public_method,
+  exports_add_public_type,
+  exports_add_public_value,
+};
+
+import resolve.walk_bind.{unwrap_annotated_decl};
+
+import resolve.walk_ctx.{WalkCtx, ctx_push_error, ctx_record_decl_def};
+
+import resolve.walk_unused.{ctx_record_must_read};
+
+import span.types.{Span, span_synthetic};
+
+/// Deferred standalone top-level type signature awaiting value-collision check.
+///
+/// ## Fields
+/// - [decl_id]: Raw `DeclId` of the signature.
+/// - [local_kw]: Explicit `local` visibility flag.
+/// - [name]: Declared value symbol.
+/// - [span]: Signature source span.
+local struct DeferredSig { decl_id: int, local_kw: bool, name: SymId, span: Span }
+
+/// Maps a boolean [local_kw] flag to `Visibility` (`#visLocal` or `#visPublic`).
+///
+/// ## Params
+/// - [local_kw]: `true` when marked `local`.
+///
+/// ## Returns
+/// Corresponding `Visibility`.
+local vis_of(local_kw: bool) -> Visibility = if local_kw then #visLocal else #visPublic;
+
+/// Allocates `DefKind::Field` entries for every typed field on struct [owner].
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [owner]: Owning struct `DefId`.
+/// - [fields]: Declared struct fields.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+local register_struct_fields(ctx: WalkCtx, owner: DefId, fields: [AstStructField]) -> WalkCtx {
+  scope = env_current_scope(ctx.env);
+  unit = env_current_unit(ctx.env);
+  dummy_sf: AstStructField = #sfTyped(
+    AstStructFieldTyped(
+      local_kw: false,
+      name: SymId(raw: 0),
+      ty: 0,
+      default_expr: -1,
+      span: span_synthetic(),
+    ),
+  );
+  loop i {
+    initial .cur = ctx;
+    while i < fields.len;
+    fld: AstStructField = fields[i] else #outOfBounds -> dummy_sf;
+    cur' = match fld {
+      #sfTyped(tf) -> {
+        alloc = env_alloc_def(
+          cur.env,
+          DefInfo(
+            name: tf.name,
+            kind: #dkField(owner),
+            visibility: vis_of(tf.local_kw),
+            unit:,
+            scope:,
+            span: tf.span,
+            is_top: false,
+          ),
+        );
+        cur with { env = alloc[0] }
+      },
+      #sfImport(_) -> cur,
+    };
+  }.cur
+}
+
+/// Registers a top-level value, function, or method declaration and updates [exports].
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [decl_id]: Raw `DeclId`.
+/// - [name]: Declared symbol.
+/// - [kind]: Semantic `DefKind`.
+/// - [local_kw]: Explicit `local` visibility flag.
+/// - [span]: Declaration source span.
+/// - [overloadable]: `true` for functions and methods.
+/// - [exports]: Unit export surface being built.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_exports)`.
+local register_top_value(
+  ctx: WalkCtx,
+  decl_id: int,
+  name: SymId,
+  kind: DefKind,
+  local_kw: bool,
+  span: Span,
+  overloadable: bool,
+  exports: UnitExports,
+) -> (WalkCtx, UnitExports) = match env_define_value(
+  ctx.env,
+  name,
+  kind,
+  vis_of(local_kw),
+  span,
+  true,
+  overloadable,
+) {
+  #defOk(env2, def_id) -> {
+    c1 = ctx_record_decl_def(ctx with { env = env2 }, decl_id, def_id);
+    if local_kw { (ctx_record_must_read(c1, def_id, name), exports_add_local_value(exports, name)) } else {
+      is_method = match kind { #dkMethod(_) -> true, _ -> false };
+      ex1 = if is_method { exports_add_public_method(exports, name, def_id) } else if overloadable {
+        exports_add_public_func(exports, name, def_id)
+      } else { exports_add_public_value(exports, name, def_id) };
+      (c1, ex1)
+    }
+  },
+  #defErr(env2, err) -> (ctx_push_error(ctx with { env = env2 }, err), exports),
+};
+
+/// Registers a top-level `struct` declaration, its fields, and its export entry.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [decl_id]: Raw `DeclId`.
+/// - [name]: Struct name symbol.
+/// - [local_kw]: Explicit `local` visibility flag.
+/// - [span]: Declaration source span.
+/// - [fields]: Struct fields.
+/// - [exports]: Unit export surface.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_exports)`.
+local register_top_struct(
+  ctx: WalkCtx,
+  decl_id: int,
+  name: SymId,
+  local_kw: bool,
+  span: Span,
+  fields: [AstStructField],
+  exports: UnitExports,
+) -> (WalkCtx, UnitExports) = match env_define_type(ctx.env, name, #dkStruct, vis_of(local_kw), span, true) {
+  #defOk(env2, struct_def) -> {
+    c1 = ctx_record_decl_def(ctx with { env = env2 }, decl_id, struct_def);
+    pair = if local_kw {
+      (ctx_record_must_read(c1, struct_def, name), exports_add_local_type(exports, name))
+    } else { (c1, exports_add_public_type(exports, name, struct_def)) };
+    (register_struct_fields(pair[0], struct_def, fields), pair[1])
+  },
+  #defErr(env2, err) -> (ctx_push_error(ctx with { env = env2 }, err), exports),
+};
+
+/// Registers a top-level `type` alias or `interface` declaration and updates [exports].
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [decl_id]: Raw `DeclId`.
+/// - [name]: Type name symbol.
+/// - [local_kw]: Explicit `local` visibility flag.
+/// - [span]: Declaration source span.
+/// - [exports]: Unit export surface.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_exports)`.
+local register_top_type_alias(
+  ctx: WalkCtx,
+  decl_id: int,
+  name: SymId,
+  local_kw: bool,
+  span: Span,
+  exports: UnitExports,
+) -> (WalkCtx, UnitExports) = match env_define_type(ctx.env, name, #dkType, vis_of(local_kw), span, true) {
+  #defOk(env2, def_id) -> {
+    c1 = ctx_record_decl_def(ctx with { env = env2 }, decl_id, def_id);
+    if local_kw { (ctx_record_must_read(c1, def_id, name), exports_add_local_type(exports, name)) } else {
+      (c1, exports_add_public_type(exports, name, def_id))
+    }
+  },
+  #defErr(env2, err) -> (ctx_push_error(ctx with { env = env2 }, err), exports),
+};
+
+/// Registers a top-level `law` or named `proof` declaration (exempt from `MustRead`).
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [decl_id]: Raw `DeclId`.
+/// - [name]: Law or proof name symbol.
+/// - [local_kw]: Explicit `local` visibility flag.
+/// - [span]: Declaration source span.
+/// - [exports]: Unit export surface.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_exports)`.
+local register_top_spec(
+  ctx: WalkCtx,
+  decl_id: int,
+  name: SymId,
+  local_kw: bool,
+  span: Span,
+  exports: UnitExports,
+) -> (WalkCtx, UnitExports) = match env_define_value(
+  ctx.env,
+  name,
+  #dkValue,
+  vis_of(local_kw),
+  span,
+  true,
+  false,
+) {
+  #defOk(env2, def_id) -> {
+    c1 = ctx_record_decl_def(ctx with { env = env2 }, decl_id, def_id);
+    ex1 = if local_kw { exports_add_local_value(exports, name) } else {
+      exports_add_public_value(exports, name, def_id)
+    };
+    (c1, ex1)
+  },
+  #defErr(env2, err) -> (ctx_push_error(ctx with { env = env2 }, err), exports),
+};
+
+/// Registers all named targets of a top-level `Decl::Bind` declaration.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [decl_id]: Raw `DeclId`.
+/// - [local_kw]: Explicit `local` visibility flag.
+/// - [targets]: Bound target list.
+/// - [span]: Declaration source span.
+/// - [exports]: Unit export surface.
+///
+/// ## Returns
+/// Pair `(updated_ctx, updated_exports)`.
+local register_top_bind(
+  ctx: WalkCtx,
+  decl_id: int,
+  local_kw: bool,
+  targets: [BindTarget],
+  span: Span,
+  exports: UnitExports,
+) -> (WalkCtx, UnitExports) {
+  res = loop i {
+    initial .c = ctx;
+    initial .ex = exports;
+    while i < targets.len;
+    t: BindTarget = targets[i] else #outOfBounds -> #bindWild;
+    nxt = match t {
+      #bindName(sym) -> register_top_value(c, decl_id, sym, #dkValue, local_kw, span, false, ex),
+      #bindWild -> (c, ex),
+    };
+    c' = nxt[0];
+    ex' = nxt[1];
+  };
+  (res.c, res.ex)
+}
+
+/// Registers one unwrapped top-level declaration into [ctx] and [exports], collecting deferred standalone
+/// signatures.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [exports]: Unit export surface.
+/// - [sigs]: Deferred signature accumulator.
+/// - [decl_id]: Unwrapped top-level `DeclId`.
+///
+/// ## Returns
+/// Triple `(updated_ctx, updated_exports, updated_sigs)`.
+local collect_one_top_decl(ctx: WalkCtx, exports: UnitExports, sigs: [DeferredSig], decl_id: int) -> (
+  WalkCtx,
+  UnitExports,
+  [DeferredSig],
+) = match ast_decl(ctx.arena, decl_id) {
+  #none -> (ctx, exports, sigs),
+  decl -> {
+    span = ast_decl_span(ctx.arena, decl_id);
+    match decl {
+      #declFunction(fn_d) -> {
+        r = register_top_value(ctx, decl_id, fn_d.name, #dkFunc, fn_d.local_kw, span, true, exports);
+        (r[0], r[1], sigs)
+      },
+      #declMethod(md) -> {
+        r = register_top_value(
+          ctx,
+          decl_id,
+          md.name,
+          #dkMethod(md.receiver),
+          md.local_kw,
+          span,
+          true,
+          exports,
+        );
+        (r[0], r[1], sigs)
+      },
+      #declStruct(st) -> {
+        r = register_top_struct(ctx, decl_id, st.name, st.local_kw, span, st.fields, exports);
+        (r[0], r[1], sigs)
+      },
+      #declTypeAlias(ta) -> {
+        r = register_top_type_alias(ctx, decl_id, ta.name, ta.local_kw, span, exports);
+        (r[0], r[1], sigs)
+      },
+      #declInterface(iface) -> {
+        r = register_top_type_alias(ctx, decl_id, iface.name, iface.local_kw, span, exports);
+        (r[0], r[1], sigs)
+      },
+      #declLaw(lw) -> {
+        r = register_top_spec(ctx, decl_id, lw.name, lw.local_kw, span, exports);
+        (r[0], r[1], sigs)
+      },
+      #declProof(pr) -> match pr.name {
+        #none -> (ctx, exports, sigs),
+        nm -> {
+          r = register_top_spec(ctx, decl_id, nm, pr.local_kw, span, exports);
+          (r[0], r[1], sigs)
+        },
+      },
+      #declBind(db) -> {
+        r = register_top_bind(ctx, decl_id, db.local_kw, db.targets, span, exports);
+        (r[0], r[1], sigs)
+      },
+      #declIndexedDef(ix) -> {
+        r = register_top_value(ctx, decl_id, ix.name, #dkValue, ix.local_kw, span, false, exports);
+        (r[0], r[1], sigs)
+      },
+      #declSignature(sg) -> (
+        ctx,
+        exports,
+        sigs.push(DeferredSig(decl_id:, local_kw: sg.local_kw, name: sg.name, span:)),
+      ),
+      _ -> (ctx, exports, sigs),
+    }
+  },
+};
+
+/// Pass 1a: pre-declares all order-independent top-level declarations (preserving `is_top` across `@annot`
+/// wrappers) and populates [exports].
+///
+/// Standalone type signatures (`name: Type;`) bind only when no value or function with the same name was
+/// declared in the unit.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [top_decls]: Unit top-level raw `DeclId`s in source order.
+/// - [exports]: Initial `UnitExports`.
+///
+/// ## Returns
+/// Pair `(updated_ctx, populated_exports)`.
+collect_top_decls(ctx: WalkCtx, top_decls: [int], exports: UnitExports) -> (WalkCtx, UnitExports) {
+  pass1 = loop i {
+    initial .c = ctx;
+    initial .ex = exports;
+    initial .sigs: [DeferredSig] = [];
+    while i < top_decls.len;
+    id = unwrap_annotated_decl(c.arena, get_int(top_decls, i, -1));
+    nxt = collect_one_top_decl(c, ex, sigs, id);
+    c' = nxt[0];
+    ex' = nxt[1];
+    sigs' = nxt[2];
+  };
+  dummy_sig = DeferredSig(decl_id: 0, local_kw: false, name: SymId(raw: 0), span: span_synthetic());
+  // Bind standalone signatures only when no matching value/function was declared in this unit.
+  pass2 = loop i {
+    initial .c = pass1.c;
+    initial .ex = pass1.ex;
+    while i < pass1.sigs.len;
+    sg: DeferredSig = pass1.sigs[i] else #outOfBounds -> dummy_sig;
+    if !env_is_bound_in_current_scope(c.env, sg.name) {
+      r = register_top_value(c, sg.decl_id, sg.name, #dkValue, sg.local_kw, sg.span, false, ex);
+      c' = r[0];
+      ex' = r[1];
+    };
+  };
+  (pass2.c, pass2.ex)
+}

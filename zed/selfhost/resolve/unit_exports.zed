@@ -1,0 +1,380 @@
+//! Public export surface and private-name guard (`UnitExports`) for one compilation unit.
+//!
+//! Mirrors `PublicLookup`, `ImportItem`, `ImportTarget`, `ImportSpec`, and `UnitExports` in
+//! `crates/zed-resolve/src/units.rs` 1-to-1, strictly isolating `Visibility::Public` items from
+//! `Visibility::Local` items.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.intern.{StringInterner, SymId, SymSet, sym_set_contains, sym_set_insert, sym_set_new};
+
+import resolve.deps.sort.{sort_ints, sorted_insert_unique_int};
+
+import resolve.deps.spelling.{SpellingSuggestion, spelling_index_insert, spelling_index_new, spelling_query};
+
+import resolve.model.{DefId, TypoSuggestion, raws_to_def_ids};
+
+import span.types.{Span};
+
+/// Result of looking up a public value slice inside another unit's export surface.
+///
+/// ## Variants
+/// - [#pubValFound]: Item is publicly exported with sorted unique `[DefId]`s.
+/// - [#pubValPrivate]: Item exists in the target unit, but is marked `local`.
+/// - [#pubValMissing]: No value item with this name exists in the target unit.
+type PublicValLookup = #pubValFound([DefId]) | #pubValPrivate | #pubValMissing;
+
+/// Result of looking up a public type inside another unit's export surface.
+///
+/// ## Variants
+/// - [#pubTyFound]: Type/struct is publicly exported as `DefId`.
+/// - [#pubTyPrivate]: Type exists in the target unit, but is marked `local`.
+/// - [#pubTyMissing]: No type with this name exists in the target unit.
+type PublicTyLookup = #pubTyFound(DefId) | #pubTyPrivate | #pubTyMissing;
+
+/// Single selective import entry (`a` or `a as b`).
+///
+/// ## Fields
+/// - [original]: Exported item name in the target unit.
+/// - [local_name]: Local binding name introduced into the importing unit.
+/// - [span]: Source span of the import item.
+struct ImportItem { original: SymId, local_name: SymId, span: Span }
+
+/// Form of a unit import declaration.
+///
+/// ## Variants
+/// - [#impUnit]: Whole-unit import (`alias_raw >= 0` for explicit alias, `-1` for default last segment).
+/// - [#impSelective]: Selective item import (`import a.b.{x, y as z}`).
+type ImportTarget = #impUnit(int) | #impSelective([ImportItem]);
+
+/// Parsed or programmatically constructed import declaration belonging to a unit.
+///
+/// ## Fields
+/// - [path]: Dotted unit path (`a.b`).
+/// - [target]: Whole-unit or selective target form.
+/// - [pin]: Optional `@hash("...")` pin symbol raw ID (`-1` when absent).
+/// - [span]: Source span of the import declaration.
+struct ImportSpec { path: [SymId], target: ImportTarget, pin: int, span: Span }
+
+/// Returns the effective qualifier `SymId` for a whole-unit [spec], or `#none` for selective.
+///
+/// ## Params
+/// - [spec]: Import specification.
+///
+/// ## Returns
+/// Effective qualifier `SymId`, or `#none`.
+import_spec_qualifier(spec: ImportSpec) -> SymId | #none = match spec.target {
+  #impUnit(alias_raw) -> if alias_raw >= 0 { SymId(raw: alias_raw) } else if spec.path.len > 0 {
+    spec.path[spec.path.len - 1] else #outOfBounds -> SymId(raw: 0)
+  } else { #none },
+  #impSelective(_) -> #none,
+};
+
+/// Public export surface and private-name guard of a single compilation unit.
+///
+/// ## Fields
+/// - [values]: Publicly exported value/function/method raw `DefId`s keyed by `SymId.raw`.
+/// - [types]: Publicly exported type/struct raw `DefId` keyed by `SymId.raw`.
+/// - [methods]: Publicly exported method raw `DefId`s keyed by method `SymId.raw`.
+/// - [overloadable_defs]: Set of exported overloadable raw `DefId`s.
+/// - [method_defs]: Set of exported method raw `DefId`s.
+/// - [local_values]: Names of `local` (private) value items for privacy diagnostics.
+/// - [local_types]: Names of `local` (private) type items for privacy diagnostics.
+struct UnitExports {
+  values: Map(int, [int]),
+  types: Map(int, int),
+  methods: Map(int, [int]),
+  overloadable_defs: Set(int),
+  method_defs: Set(int),
+  local_values: SymSet,
+  local_types: SymSet,
+}
+
+/// Creates an empty [UnitExports] table.
+///
+/// ## Returns
+/// Empty export surface.
+unit_exports_new() -> UnitExports = UnitExports(
+  values: Map(),
+  types: Map(),
+  methods: Map(),
+  overloadable_defs: Set(),
+  method_defs: Set(),
+  local_values: sym_set_new(),
+  local_types: sym_set_new(),
+);
+
+/// Registers a publicly exported non-overloadable value definition [def_id] under [name].
+///
+/// ## Params
+/// - [ex]: Target export table.
+/// - [name]: Exported value symbol.
+/// - [def_id]: Definition handle.
+///
+/// ## Returns
+/// Updated [UnitExports].
+exports_add_public_value(ex: UnitExports, name: SymId, def_id: DefId) -> UnitExports {
+  empty_l: [int] = [];
+  cur: [int] = ex.values.get(name.raw) else #notFound -> empty_l;
+  next = sorted_insert_unique_int(cur, def_id.raw);
+  ex with { values = ex.values.set(name.raw, next) }
+}
+
+/// Registers a publicly exported overloadable function definition [def_id] under [name].
+///
+/// ## Params
+/// - [ex]: Target export table.
+/// - [name]: Exported function symbol.
+/// - [def_id]: Definition handle.
+///
+/// ## Returns
+/// Updated [UnitExports].
+exports_add_public_func(ex: UnitExports, name: SymId, def_id: DefId) -> UnitExports {
+  e1 = exports_add_public_value(ex, name, def_id);
+  e1 with { overloadable_defs = e1.overloadable_defs.insert(def_id.raw) }
+}
+
+/// Registers a publicly exported method definition [def_id] under [name] for overload/UFCS.
+///
+/// ## Params
+/// - [ex]: Target export table.
+/// - [name]: Exported method symbol.
+/// - [def_id]: Method definition handle.
+///
+/// ## Returns
+/// Updated [UnitExports].
+exports_add_public_method(ex: UnitExports, name: SymId, def_id: DefId) -> UnitExports {
+  e1 = exports_add_public_func(ex, name, def_id);
+  empty_l: [int] = [];
+  cur: [int] = e1.methods.get(name.raw) else #notFound -> empty_l;
+  next = sorted_insert_unique_int(cur, def_id.raw);
+  e1 with { method_defs = e1.method_defs.insert(def_id.raw), methods = e1.methods.set(name.raw, next) }
+}
+
+/// Returns `true` when [def_id] was exported as an overloadable function or method.
+///
+/// ## Params
+/// - [ex]: Export table.
+/// - [def_id]: Definition handle.
+///
+/// ## Returns
+/// `true` iff [def_id] is in `overloadable_defs`.
+exports_is_overloadable(ex: UnitExports, def_id: DefId) -> bool = ex.overloadable_defs.contains(def_id.raw);
+
+/// Returns `true` when [def_id] was exported as a method declaration.
+///
+/// ## Params
+/// - [ex]: Export table.
+/// - [def_id]: Definition handle.
+///
+/// ## Returns
+/// `true` iff [def_id] is in `method_defs`.
+exports_is_method(ex: UnitExports, def_id: DefId) -> bool = ex.method_defs.contains(def_id.raw);
+
+/// Registers a publicly exported type or struct definition [def_id] under [name].
+///
+/// ## Params
+/// - [ex]: Export table.
+/// - [name]: Exported type symbol.
+/// - [def_id]: Type definition handle.
+///
+/// ## Returns
+/// Updated [UnitExports].
+exports_add_public_type(ex: UnitExports, name: SymId, def_id: DefId) -> UnitExports = ex with {
+  types = ex.types.set(name.raw, def_id.raw),
+};
+
+/// Records a `local` value [name] without exposing its `DefId`.
+///
+/// ## Params
+/// - [ex]: Export table.
+/// - [name]: Private value symbol.
+///
+/// ## Returns
+/// Updated [UnitExports].
+exports_add_local_value(ex: UnitExports, name: SymId) -> UnitExports = ex with {
+  local_values = sym_set_insert(ex.local_values, name),
+};
+
+/// Records a `local` type [name] without exposing its `DefId`.
+///
+/// ## Params
+/// - [ex]: Export table.
+/// - [name]: Private type symbol.
+///
+/// ## Returns
+/// Updated [UnitExports].
+exports_add_local_type(ex: UnitExports, name: SymId) -> UnitExports = ex with {
+  local_types = sym_set_insert(ex.local_types, name),
+};
+
+/// Looks up a public value/function export [name], distinguishing private `local` items.
+///
+/// ## Params
+/// - [ex]: Export table.
+/// - [name]: Queried value symbol.
+///
+/// ## Returns
+/// [PublicValLookup].
+exports_lookup_public_value(ex: UnitExports, name: SymId) -> PublicValLookup = match ex.values.get(name.raw) {
+  #notFound -> if sym_set_contains(ex.local_values, name) then #pubValPrivate else #pubValMissing,
+  raws -> #pubValFound(raws_to_def_ids(raws)),
+};
+
+/// Looks up a public type/struct export [name], distinguishing private `local` items.
+///
+/// ## Params
+/// - [ex]: Export table.
+/// - [name]: Queried type symbol.
+///
+/// ## Returns
+/// [PublicTyLookup].
+exports_lookup_public_type(ex: UnitExports, name: SymId) -> PublicTyLookup = match ex.types.get(name.raw) {
+  #notFound -> if sym_set_contains(ex.local_types, name) then #pubTyPrivate else #pubTyMissing,
+  raw -> #pubTyFound(DefId(raw:)),
+};
+
+/// Resolves a documentation/external reference strictly against public exports (never `local`).
+///
+/// ## Params
+/// - [ex]: Export table.
+/// - [name]: Queried symbol.
+///
+/// ## Returns
+/// Matching `[DefId]` list, or `#none` when no public item matches.
+exports_lookup_public_doc(ex: UnitExports, name: SymId) -> [DefId] | #none {
+  empty_l: [int] = [];
+  v_raws: [int] = ex.values.get(name.raw) else #notFound -> empty_l;
+  base = raws_to_def_ids(v_raws);
+  merged = match ex.types.get(name.raw) {
+    #notFound -> base,
+    t_raw -> {
+      // Skip the type's own def when the value list already holds it.
+      has_dup = loop i {
+        initial .seen = false;
+        while i < base.len && !seen;
+        d = base[i] else #outOfBounds -> DefId(raw: -1);
+        if d.raw == t_raw {
+          seen' = true;
+        };
+      }.seen;
+      if has_dup then base else base.push(DefId(raw: t_raw))
+    },
+  };
+  if merged.len == 0 then #none else merged
+}
+
+/// Returns all publicly exported `(SymId, [DefId])` values in deterministic `SymId` order.
+///
+/// ## Params
+/// - [ex]: Export table.
+///
+/// ## Returns
+/// Sorted list of `(name, defs)` pairs.
+exports_public_values(ex: UnitExports) -> [(SymId, [DefId])] {
+  ks = sort_ints(ex.values.keys());
+  // Pair each public value name (in key order) with its definition list.
+  loop i {
+    initial .out: [(SymId, [DefId])] = [];
+    while i < ks.len;
+    k = get_int(ks, i, 0);
+    empty_l: [int] = [];
+    raws: [int] = ex.values.get(k) else #notFound -> empty_l;
+    out' = out.push((SymId(raw: k), raws_to_def_ids(raws)));
+  }.out
+}
+
+/// Returns all publicly exported `(SymId, DefId)` types in deterministic `SymId` order.
+///
+/// ## Params
+/// - [ex]: Export table.
+///
+/// ## Returns
+/// Sorted list of `(name, def_id)` pairs.
+exports_public_types(ex: UnitExports) -> [(SymId, DefId)] {
+  ks = sort_ints(ex.types.keys());
+  // Pair each public type name (in key order) with its single definition.
+  loop i {
+    initial .out: [(SymId, DefId)] = [];
+    while i < ks.len;
+    k = get_int(ks, i, 0);
+    d = ex.types.get(k) else #notFound -> 0;
+    out' = out.push((SymId(raw: k), DefId(raw: d)));
+  }.out
+}
+
+/// Returns publicly exported methods matching [name].
+///
+/// ## Params
+/// - [ex]: Export table.
+/// - [name]: Method name symbol.
+///
+/// ## Returns
+/// Sorted `[DefId]` array (empty if none).
+exports_public_methods(ex: UnitExports, name: SymId) -> [DefId] {
+  empty_l: [int] = [];
+  raws: [int] = ex.methods.get(name.raw) else #notFound -> empty_l;
+  raws_to_def_ids(raws)
+}
+
+/// Returns all publicly exported `(method_name, defs)` in deterministic `SymId` order.
+///
+/// ## Params
+/// - [ex]: Export table.
+///
+/// ## Returns
+/// Sorted list of `(name, defs)` pairs.
+exports_all_public_methods(ex: UnitExports) -> [(SymId, [DefId])] {
+  ks = sort_ints(ex.methods.keys());
+  // Pair each method name (in key order) with its method definitions.
+  loop i {
+    initial .out: [(SymId, [DefId])] = [];
+    while i < ks.len;
+    k = get_int(ks, i, 0);
+    empty_l: [int] = [];
+    raws: [int] = ex.methods.get(k) else #notFound -> empty_l;
+    out' = out.push((SymId(raw: k), raws_to_def_ids(raws)));
+  }.out
+}
+
+/// Suggests near-spelling public exports using `O(L)` `SpellingIndex`.
+///
+/// ## Params
+/// - [ex]: Target unit export table.
+/// - [interner]: String interner.
+/// - [query]: Unresolved item text.
+/// - [max_results]: Maximum suggestions to return.
+///
+/// ## Returns
+/// Ranked `[TypoSuggestion]` array.
+exports_suggest_public(
+  ex: UnitExports,
+  interner: StringInterner,
+  query: Utf8String,
+  max_results: int,
+) -> [TypoSuggestion] {
+  v_ks = sort_ints(ex.values.keys());
+  t_ks = sort_ints(ex.types.keys());
+  if max_results <= 0 || v_ks.len == 0 && t_ks.len == 0 { [] } else {
+    // Index every public value name for typo suggestions.
+    idx1 = loop i {
+      initial .cur = spelling_index_new();
+      while i < v_ks.len;
+      cur' = spelling_index_insert(cur, interner, SymId(raw: get_int(v_ks, i, 0)));
+    }.cur;
+    // Add every public type name to the same spelling index.
+    idx2 = loop i {
+      initial .cur = idx1;
+      while i < t_ks.len;
+      cur' = spelling_index_insert(cur, interner, SymId(raw: get_int(t_ks, i, 0)));
+    }.cur;
+    hits = spelling_query(idx2, interner, query, max_results, false, false, sym_set_new());
+    // Turn each spelling hit into a `TypoSuggestion`.
+    loop i {
+      initial .out: [TypoSuggestion] = [];
+      while i < hits.len;
+      h = hits[i] else #outOfBounds -> SpellingSuggestion(sym: SymId(raw: 0), distance: 1, kind: #oneEdit);
+      out' = out.push(TypoSuggestion(name: h.sym, distance: h.distance));
+    }.out
+  }
+}

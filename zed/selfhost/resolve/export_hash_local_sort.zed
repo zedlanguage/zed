@@ -1,0 +1,377 @@
+//! Deterministic iterative `O(n log n)` bottom-up merge sorts for digests, 1-WL color refinement entries,
+//! named symbols, and export summaries.
+//!
+//! Backs `export_hash_local` and `export_hash` with stable lexicographic orders matching Rust `Ord` on
+//! `Digest`, `(&str, SymId)`, `ExportSummary`, and `BTreeMap<(&str, &str), Vec<Digest>>`.
+
+import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.export_hash_core.{ExportSummary};
+
+/// Pair `(digest, idx)` sorted stably by `digest` during 1-WL color refinement.
+///
+/// ## Fields
+/// - [digest]: Member or overload structural BLAKE3-256 `Digest`.
+/// - [idx]: Associated node or declaration index.
+struct DigestIdx { digest: Digest, idx: int }
+
+/// Pair `(name, sym)` sorted lexicographically for large-SCC (`> 16`) deterministic slots.
+///
+/// ## Fields
+/// - [name]: Resolved UTF-8 identifier spelling.
+/// - [sym]: Interned symbol handle.
+struct NamedSym { name: Utf8String, sym: SymId }
+
+/// Bucket of ordered digests grouped under one `(name, kind)` export key.
+///
+/// ## Fields
+/// - [name]: Exported item name.
+/// - [kind]: Exported item kind label.
+/// - [digests]: Digests belonging to `(name, kind)` in input order.
+struct GroupedSummary { name: Utf8String, kind: Utf8String, digests: [Digest] }
+
+/// Returns `true` iff digest arrays [a] and [b] have equal lengths and byte-identical entries.
+///
+/// ## Params
+/// - [a]: Left digest array.
+/// - [b]: Right digest array.
+///
+/// ## Returns
+/// `true` when every corresponding `Digest` matches.
+digest_list_eq(a: [Digest], b: [Digest]) -> bool = if a.len != b.len { false } else {
+  loop i {
+    initial .same = true;
+    while i < a.len && same;
+    da: Digest = a[i] else #outOfBounds -> digest_zero();
+    db: Digest = b[i] else #outOfBounds -> digest_zero();
+    if !digest_eq(da, db) {
+      same' = false;
+    };
+  }.same
+};
+
+/// Merges two adjacent sorted `Digest` runs inside [xs] in `O(hi - lo)`.
+///
+/// ## Params
+/// - [xs]: Source digest array.
+/// - [lo]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [hi]: End of right run.
+///
+/// ## Returns
+/// Merged ascending digest slice.
+local merge_digest_runs(xs: [Digest], lo: int, mid: int, hi: int) -> [Digest] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial .out: [Digest] = [];
+  while i < mid || j < hi;
+  da: Digest = xs[i] else #outOfBounds -> digest_zero();
+  db: Digest = xs[j] else #outOfBounds -> digest_zero();
+  if i < mid && (j >= hi || digest_cmp(da, db) <= 0) {
+    out' = out.push(da);
+    i' = i + 1;
+  } else {
+    out' = out.push(db);
+    j' = j + 1;
+  };
+}.out;
+
+/// Sorts [xs] in ascending byte-lexicographic `Digest` order in `O(n log n)`.
+///
+/// ## Params
+/// - [xs]: Unsorted digest array.
+///
+/// ## Returns
+/// Sorted ascending digest array.
+sort_digests(xs: [Digest]) -> [Digest] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [Digest] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        out' = out ++ merge_digest_runs(cur, lo, mid, hi);
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Merges two adjacent sorted [DigestIdx] runs stably by `digest`.
+///
+/// ## Params
+/// - [xs]: Source array.
+/// - [lo]: Left start.
+/// - [mid]: Split point.
+/// - [hi]: Right end.
+///
+/// ## Returns
+/// Merged slice.
+local merge_digest_idx_runs(xs: [DigestIdx], lo: int, mid: int, hi: int) -> [DigestIdx] {
+  dummy = DigestIdx(digest: digest_zero(), idx: 0);
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out: [DigestIdx] = [];
+    while i < mid || j < hi;
+    a: DigestIdx = xs[i] else #outOfBounds -> dummy;
+    b: DigestIdx = xs[j] else #outOfBounds -> dummy;
+    if i < mid && (j >= hi || digest_cmp(a.digest, b.digest) <= 0) {
+      out' = out.push(a);
+      i' = i + 1;
+    } else {
+      out' = out.push(b);
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Stably sorts [xs] in ascending `digest` order in `O(n log n)`.
+///
+/// ## Params
+/// - [xs]: Unsorted [DigestIdx] array.
+///
+/// ## Returns
+/// Stably sorted [DigestIdx] array.
+sort_digest_idxs(xs: [DigestIdx]) -> [DigestIdx] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [DigestIdx] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        out' = out ++ merge_digest_idx_runs(cur, lo, mid, hi);
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Compares two [NamedSym] entries by `(name, sym.raw)`.
+///
+/// ## Params
+/// - [a]: Left entry.
+/// - [b]: Right entry.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local cmp_named_sym(a: NamedSym, b: NamedSym) -> int = if a.name < b.name { -1 } else if a.name > b.name {
+  1
+} else if a.sym.raw < b.sym.raw { -1 } else if a.sym.raw > b.sym.raw { 1 } else { 0 };
+
+/// Merges two adjacent sorted [NamedSym] runs.
+///
+/// ## Params
+/// - [xs]: Source array.
+/// - [lo]: Left start.
+/// - [mid]: Split point.
+/// - [hi]: Right end.
+///
+/// ## Returns
+/// Merged slice.
+local merge_named_sym_runs(xs: [NamedSym], lo: int, mid: int, hi: int) -> [NamedSym] {
+  dummy = NamedSym(name: "", sym: SymId(raw: 0));
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out: [NamedSym] = [];
+    while i < mid || j < hi;
+    a: NamedSym = xs[i] else #outOfBounds -> dummy;
+    b: NamedSym = xs[j] else #outOfBounds -> dummy;
+    if i < mid && (j >= hi || cmp_named_sym(a, b) <= 0) {
+      out' = out.push(a);
+      i' = i + 1;
+    } else {
+      out' = out.push(b);
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Sorts [xs] lexicographically by `(name, sym.raw)` in `O(n log n)`.
+///
+/// ## Params
+/// - [xs]: Unsorted [NamedSym] array.
+///
+/// ## Returns
+/// Sorted [NamedSym] array.
+sort_named_syms(xs: [NamedSym]) -> [NamedSym] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [NamedSym] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        out' = out ++ merge_named_sym_runs(cur, lo, mid, hi);
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Compares two `ExportSummary` values by `(name, kind, digest)`.
+///
+/// ## Params
+/// - [a]: Left summary.
+/// - [b]: Right summary.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local cmp_export_summary(a: ExportSummary, b: ExportSummary) -> int = if a.name < b.name { -1 } else if a.name
+  > b.name { 1 } else if a.kind < b.kind { -1 } else if a.kind > b.kind { 1 } else {
+  digest_cmp(a.digest, b.digest)
+};
+
+/// Merges two adjacent sorted `ExportSummary` runs.
+///
+/// ## Params
+/// - [xs]: Source array.
+/// - [lo]: Left start.
+/// - [mid]: Split point.
+/// - [hi]: Right end.
+///
+/// ## Returns
+/// Merged slice.
+local merge_summary_runs(xs: [ExportSummary], lo: int, mid: int, hi: int) -> [ExportSummary] {
+  dummy = ExportSummary(name: "", kind: "", digest: digest_zero());
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out: [ExportSummary] = [];
+    while i < mid || j < hi;
+    a: ExportSummary = xs[i] else #outOfBounds -> dummy;
+    b: ExportSummary = xs[j] else #outOfBounds -> dummy;
+    if i < mid && (j >= hi || cmp_export_summary(a, b) <= 0) {
+      out' = out.push(a);
+      i' = i + 1;
+    } else {
+      out' = out.push(b);
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Sorts [xs] lexicographically by `(name, kind, digest)` in `O(n log n)`.
+///
+/// ## Params
+/// - [xs]: Unsorted `ExportSummary` array.
+///
+/// ## Returns
+/// Canonically sorted `ExportSummary` array.
+sort_export_summaries(xs: [ExportSummary]) -> [ExportSummary] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [ExportSummary] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        out' = out ++ merge_summary_runs(cur, lo, mid, hi);
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Compares two [GroupedSummary] buckets by `(name, kind)`.
+///
+/// ## Params
+/// - [a]: Left bucket.
+/// - [b]: Right bucket.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local cmp_grouped_summary(a: GroupedSummary, b: GroupedSummary) -> int = if a.name < b.name {
+  -1
+} else if a.name > b.name { 1 } else if a.kind < b.kind { -1 } else if a.kind > b.kind { 1 } else { 0 };
+
+/// Merges two adjacent sorted [GroupedSummary] runs.
+///
+/// ## Params
+/// - [xs]: Source array.
+/// - [lo]: Left start.
+/// - [mid]: Split point.
+/// - [hi]: Right end.
+///
+/// ## Returns
+/// Merged slice.
+local merge_grouped_runs(xs: [GroupedSummary], lo: int, mid: int, hi: int) -> [GroupedSummary] {
+  dummy = GroupedSummary(name: "", kind: "", digests: []);
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out: [GroupedSummary] = [];
+    while i < mid || j < hi;
+    a: GroupedSummary = xs[i] else #outOfBounds -> dummy;
+    b: GroupedSummary = xs[j] else #outOfBounds -> dummy;
+    if i < mid && (j >= hi || cmp_grouped_summary(a, b) <= 0) {
+      out' = out.push(a);
+      i' = i + 1;
+    } else {
+      out' = out.push(b);
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Sorts [xs] lexicographically by `(name, kind)` in `O(n log n)`.
+///
+/// ## Params
+/// - [xs]: Unsorted [GroupedSummary] buckets.
+///
+/// ## Returns
+/// Sorted [GroupedSummary] buckets matching Rust `BTreeMap` iteration order.
+sort_grouped_summaries(xs: [GroupedSummary]) -> [GroupedSummary] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .out: [GroupedSummary] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + 2 * width < n then lo + 2 * width else n;
+        out' = out ++ merge_grouped_runs(cur, lo, mid, hi);
+        lo' = lo + 2 * width;
+      }.out;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}

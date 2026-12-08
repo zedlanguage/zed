@@ -1,0 +1,173 @@
+//! Per-unit resolution table containers, 4-tier single-unit resolution driver, and arena chain/sorted-entry
+//! projection helpers (`zed/selfhost/resolve/`).
+//!
+//! Mirrors `ResolutionTables`, `UnitResolution`, `resolve_single_in_env`, and `OverloadArena` chain/entry
+//! helpers backing `crates/zed-resolve/src/lookup.rs` so `lookup.zed` stays strictly under 500 LOC while
+//! exporting every public API.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.intern.{StringInterner, SymId};
+
+import resolve.deps.sort.{sort_ints};
+
+import resolve.imports.{bind_unit_imports};
+
+import resolve.imports_top.{collect_top_decls};
+
+import resolve.imports_ws.{WorkspaceUnitInput};
+
+import resolve.model.{DefId, OverloadSetId, Resolution, ScopeId};
+
+import resolve.model_err.{ResolveError, sort_resolve_errors};
+
+import resolve.overload_arena.{ArenaEntry, ChainSlice, OverloadArena};
+
+import resolve.prelude_tier.{UnitPreludeSource, bind_unit_prelude_tier};
+
+import resolve.scopes_core.{env_enter_scope, env_exit_scope};
+
+import resolve.scopes_types.{LexicalEnv};
+
+import resolve.unit_exports.{ImportSpec, UnitExports, unit_exports_new};
+
+import resolve.units.{UnitGraph};
+
+import resolve.walk.{ctx_resolve_top_decls};
+
+import resolve.walk_ctx.{walk_ctx_new};
+
+import span.types.{span_synthetic};
+
+/// Immutable per-unit AST node resolution tables shared by `ResolvedUnit` and [UnitResolution].
+///
+/// ## Fields
+/// - [expr_res]: Resolutions keyed by raw `ExprId`.
+/// - [type_res]: Resolutions keyed by raw `TypeId`.
+/// - [pat_res]: Resolutions keyed by raw `PatId`.
+/// - [decl_defs]: Primary allocated `DefId` keyed by raw `DeclId`.
+/// - [decl_all_defs]: All allocated `DefId`s keyed by raw `DeclId`.
+/// - [call_arg_pun_res]: Punned call-argument resolutions keyed by `(expr_id, arg_idx)`.
+/// - [record_field_pun_res]: Punned record-field resolutions keyed by `(expr_id, field_idx)`.
+/// - [struct_import_res]: `StructField::Import` resolutions keyed by `(decl_id, field_idx)`.
+struct ResolutionTables {
+  expr_res: Map(int, Resolution),
+  type_res: Map(int, Resolution),
+  pat_res: Map(int, Resolution),
+  decl_defs: Map(int, DefId),
+  decl_all_defs: Map(int, [DefId]),
+  call_arg_pun_res: Map((int, int), Resolution),
+  record_field_pun_res: Map((int, int), Resolution),
+  struct_import_res: Map((int, int), Resolution),
+}
+
+/// Per-unit resolution tables stored inside `ResolvedWorkspace` (`UnitResolution`).
+///
+/// ## Fields
+/// - [root_scope]: Root lexical `ScopeId` for this unit.
+/// - [exports]: Public export surface of this unit.
+/// - [tables]: AST node [ResolutionTables].
+/// - [errors]: Deterministically sorted errors emitted while resolving this unit.
+struct UnitResolution {
+  root_scope: ScopeId,
+  exports: UnitExports,
+  tables: ResolutionTables,
+  errors: [ResolveError],
+}
+
+/// Collects `(raw_id, Resolution)` entries from [res_map] in deterministic ascending ID order.
+///
+/// ## Params
+/// - [res_map]: Resolution map keyed by raw AST ID.
+///
+/// ## Returns
+/// Sorted `[(int, Resolution)]` array.
+sorted_res_entries(res_map: Map(int, Resolution)) -> [(int, Resolution)] {
+  ks = sort_ints(res_map.keys());
+  loop i {
+    initial .out: [(int, Resolution)] = [];
+    while i < ks.len;
+    k = get_int(ks, i, 0);
+    out' = match res_map.get(k) { #notFound -> out, r -> out.push((k, r)) };
+  }.out
+}
+
+/// Returns the underlying `(first_chain, second_chain)` `ChainSlice` descriptors for [id].
+///
+/// ## Params
+/// - [overloads]: Immutable `OverloadArena`.
+/// - [id]: Overload-set handle.
+///
+/// ## Returns
+/// `(ChainSlice, ChainSlice | #none)`, or `#none` when out of bounds.
+overload_arena_entry_chains(overloads: OverloadArena, id: OverloadSetId) -> (ChainSlice, ChainSlice | #none)
+  | #none = if id.raw < 0 || id.raw >= overloads.entries.len { #none } else {
+  dummy_e = ArenaEntry(name: SymId(raw: 0), list: 0, len: 0, second_list: -1, second_len: 0);
+  e: ArenaEntry = overloads.entries[id.raw] else #outOfBounds -> dummy_e;
+  empty_c: [int] = [];
+  c1: [int] = overloads.chains[e.list] else #outOfBounds -> empty_c;
+  s1 = c1.slice(0, if e.len < c1.len then e.len else c1.len);
+  first = ChainSlice(list_id: e.list, defs: s1);
+  second: ChainSlice | #none = if e.second_list >= 0 {
+    c2: [int] = overloads.chains[e.second_list] else #outOfBounds -> empty_c;
+    s2 = c2.slice(0, if e.second_len < c2.len then e.second_len else c2.len);
+    ChainSlice(list_id: e.second_list, defs: s2)
+  } else { #none };
+  (first, second)
+};
+
+/// Resolves one compilation unit inside shared [env] with normative 4-tier scope nesting.
+///
+/// Tier 4 (prelude) < Tier 3 (top-level imports) < Tier 2 (unit top level) < Tier 1 (blocks).
+///
+/// ## Params
+/// - [input]: Unit AST input slice.
+/// - [imports]: Top-level imports of this unit.
+/// - [interner]: Shared `StringInterner`.
+/// - [units]: Workspace `UnitGraph`.
+/// - [prelude_src]: Tier-4 `UnitPreludeSource`.
+/// - [env]: Shared `LexicalEnv`.
+///
+/// ## Returns
+/// Pair `(updated_env, UnitResolution)`.
+resolve_single_in_env(
+  input: WorkspaceUnitInput,
+  imports: [ImportSpec],
+  interner: StringInterner,
+  units: UnitGraph,
+  prelude_src: UnitPreludeSource,
+  env: LexicalEnv,
+) -> (LexicalEnv, UnitResolution) {
+  sp = span_synthetic();
+  // Enter Tier-4 prelude tier before creating WalkCtx so `base_def_idx` snapshots post-prelude.
+  e_pre = env_enter_scope(env, #skPrelude, input.unit, sp)[0];
+  ctx0 = walk_ctx_new(input.arena, interner, units, input.unit, e_pre);
+  ctx1 = bind_unit_prelude_tier(ctx0, prelude_src);
+  // Enter Tier-3 import tier and bind top-level imports.
+  e_imp = env_enter_scope(ctx1.env, #skUnit, input.unit, sp)[0];
+  ctx2 = bind_unit_imports(ctx1 with { env = e_imp }, imports);
+  // Enter Tier-2 unit root scope, pre-declare top-level items, and walk bodies.
+  root_ent = env_enter_scope(ctx2.env, #skUnit, input.unit, sp);
+  root_scope = root_ent[1];
+  collected = collect_top_decls(ctx2 with { env = root_ent[0] }, input.top_decls, unit_exports_new());
+  ctx_done = ctx_resolve_top_decls(collected[0], input.top_decls);
+  // Unwind Tier-2, Tier-3, and Tier-4 scopes cleanly back to root prelude.
+  env_out = env_exit_scope(env_exit_scope(env_exit_scope(ctx_done.env)));
+  tables = ResolutionTables(
+    expr_res: ctx_done.expr_res,
+    type_res: ctx_done.type_res,
+    pat_res: ctx_done.pat_res,
+    decl_defs: ctx_done.decl_defs,
+    decl_all_defs: ctx_done.decl_all_defs,
+    call_arg_pun_res: ctx_done.call_arg_pun_res,
+    record_field_pun_res: ctx_done.record_field_pun_res,
+    struct_import_res: ctx_done.struct_import_res,
+  );
+  ures = UnitResolution(
+    root_scope:,
+    exports: collected[1],
+    tables:,
+    errors: sort_resolve_errors(ctx_done.errors),
+  );
+  (env_out, ures)
+}

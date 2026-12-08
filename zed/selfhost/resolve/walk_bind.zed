@@ -1,0 +1,265 @@
+//! Nested declaration binding, block local-function pre-binding, and callable worklist scheduling for
+//! `WalkCtx` (`zed/selfhost/resolve/`).
+//!
+//! Mirrors `bind_nested_value`, `bind_nested_type` (`walk_expr.rs`), `enter_block_with_local_fns`, and
+//! `schedule_callable` (`walk_unused.rs`) 1-to-1 so block-local functions, structs, type aliases, and
+//! callables share one acyclic foundation.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_decl, ast_decl_span, ast_stmt};
+
+import resolve.deps.ast_decl.{AstTestCase};
+
+import resolve.deps.ast_ops.{AstParam};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.model.{DefId, DefKind, ScopeKind, Visibility};
+
+import resolve.scopes.{env_define_type, env_define_value};
+
+import resolve.walk_ctx.{WalkCtx, Work, ctx_is_dot_assign, ctx_push_error, ctx_record_decl_def};
+
+import resolve.walk_push.{wpush};
+
+import resolve.walk_push_gen.{push_decl_proofs};
+
+import resolve.walk_unused.{ctx_enter_tracked_scope, ctx_record_must_read};
+
+import span.types.{Span, span_synthetic};
+
+/// Reads `decl_span(decl_id)` from [arena], falling back to [fallback] if out of bounds.
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [decl_id]: Raw `DeclId`.
+/// - [fallback]: Span used when [decl_id] has no recorded span.
+///
+/// ## Returns
+/// Declaration span or [fallback].
+decl_span_or(arena: AstArena, decl_id: int, fallback: Span) -> Span = if decl_id >= 0
+  && decl_id < arena.decl_spans.len { ast_decl_span(arena, decl_id) } else { fallback };
+
+/// Unwraps chained `#declAnnotated` wrappers starting at [raw_decl] iteratively.
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [raw_decl]: Starting raw `DeclId`.
+///
+/// ## Returns
+/// Innermost non-annotated `DeclId`.
+unwrap_annotated_decl(arena: AstArena, raw_decl: int) -> int = loop {
+  initial .cur = raw_decl;
+  initial done = false;
+  while !done;
+  match ast_decl(arena, cur) {
+    #declAnnotated(ann) -> {
+      cur' = ann.decl;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Defines a block-nested value, function, or method declaration inside the active scope.
+///
+/// Enforces `DotAssign` default-local visibility and records `MustRead` for local nested declarations
+/// (Invariant 18).
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [name]: Declared symbol name.
+/// - [kind]: Semantic `DefKind`.
+/// - [local_kw]: Explicit `local` keyword flag.
+/// - [span]: Declaration source span.
+/// - [overloadable]: `true` for functions and methods.
+/// - [decl_id]: Raw `DeclId` for recording in `decl_defs`.
+///
+/// ## Returns
+/// Pair `(updated_ctx, def_id_raw)` where `def_id_raw == -1` on conflict error.
+ctx_bind_nested_value(
+  ctx: WalkCtx,
+  name: SymId,
+  kind: DefKind,
+  local_kw: bool,
+  span: Span,
+  overloadable: bool,
+  decl_id: int,
+) -> (WalkCtx, int) {
+  is_loc = local_kw || ctx_is_dot_assign(ctx);
+  vis: Visibility = if is_loc then #visLocal else #visPublic;
+  match env_define_value(ctx.env, name, kind, vis, span, false, overloadable) {
+    #defOk(env2, def_id) -> {
+      c1 = ctx_record_decl_def(ctx with { env = env2 }, decl_id, def_id);
+      c2 = if is_loc then ctx_record_must_read(c1, def_id, name) else c1;
+      (c2, def_id.raw)
+    },
+    #defErr(env2, err) -> (ctx_push_error(ctx with { env = env2 }, err), -1),
+  }
+}
+
+/// Defines a block-nested `struct`, `type`, or `interface` inside the active type scope.
+///
+/// Enforces `DotAssign` default-local visibility and records `MustRead` for local nested type declarations
+/// (Invariant 18).
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [name]: Declared type symbol.
+/// - [kind]: Semantic `DefKind` (`#dkStruct` or `#dkType`).
+/// - [local_kw]: Explicit `local` keyword flag.
+/// - [span]: Declaration source span.
+/// - [decl_id]: Raw `DeclId` for recording in `decl_defs`.
+///
+/// ## Returns
+/// Pair `(updated_ctx, def_id_raw)` where `def_id_raw == -1` on conflict error.
+ctx_bind_nested_type(ctx: WalkCtx, name: SymId, kind: DefKind, local_kw: bool, span: Span, decl_id: int) -> (
+  WalkCtx,
+  int,
+) {
+  is_loc = local_kw || ctx_is_dot_assign(ctx);
+  vis: Visibility = if is_loc then #visLocal else #visPublic;
+  match env_define_type(ctx.env, name, kind, vis, span, false) {
+    #defOk(env2, def_id) -> {
+      c1 = ctx_record_decl_def(ctx with { env = env2 }, decl_id, def_id);
+      c2 = if is_loc then ctx_record_must_read(c1, def_id, name) else c1;
+      (c2, def_id.raw)
+    },
+    #defErr(env2, err) -> (ctx_push_error(ctx with { env = env2 }, err), -1),
+  }
+}
+
+/// Pre-binds all same-block `Decl::Function` statements inside an already-entered scope.
+///
+/// Shared by [ctx_enter_block_with_local_fns] and generation-loop body resolution so sibling local function
+/// overloads see each other across forward calls while bindings, structs, and type aliases remain strictly
+/// sequential.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [stmts]: Block statement IDs in source order.
+/// - [fallback_span]: Span used if a declaration span is missing.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+ctx_prebind_block_fns(ctx: WalkCtx, stmts: [int], fallback_span: Span) -> WalkCtx = loop i {
+  initial .cur = ctx;
+  while i < stmts.len;
+  sid = get_int(stmts, i, -1);
+  cur' = match ast_stmt(cur.arena, sid) {
+    #stmtDecl(raw_decl) -> {
+      decl_id = unwrap_annotated_decl(cur.arena, raw_decl);
+      match ast_decl(cur.arena, decl_id) {
+        #declFunction(fn_d) -> {
+          dspan = decl_span_or(cur.arena, decl_id, fallback_span);
+          ctx_bind_nested_value(cur, fn_d.name, #dkFunc, fn_d.local_kw, dspan, true, decl_id)[0]
+        },
+        _ -> cur,
+      }
+    },
+    _ -> cur,
+  };
+}.cur;
+
+/// Enters a `#skBlock` scope and pre-binds all same-block `Decl::Function` declarations.
+///
+/// ## Params
+/// - [ctx]: Active resolver context.
+/// - [stmts]: Block statement IDs in source order.
+/// - [span]: Block source span.
+///
+/// ## Returns
+/// Updated `WalkCtx`.
+ctx_enter_block_with_local_fns(ctx: WalkCtx, stmts: [int], span: Span) -> WalkCtx {
+  c1 = ctx_enter_tracked_scope(ctx, #skBlock, span);
+  ctx_prebind_block_fns(c1, stmts, span)
+}
+
+/// Returns a synthetic `AstTestCase` fallback for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `AstTestCase`.
+local dummy_test_case() -> AstTestCase = AstTestCase(input: 0, expected: 0);
+
+/// Returns a synthetic `AstParam` fallback for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `AstParam`.
+local dummy_callable_param() -> AstParam = AstParam(
+  name: SymId(raw: 0),
+  is_pos: false,
+  ty: -1,
+  default_expr: -1,
+  span: span_synthetic(),
+);
+
+/// Schedules a function or method body, parameters, return type, annotations, proofs, and tests.
+///
+/// Mirrors `WalkCtx::schedule_callable` in exact LIFO execution order so active-body tracking
+/// (`owner_def_raw >= 0`), scope entry/exit, and inline tests execute identically.
+///
+/// ## Params
+/// - [arena]: Unit `AstArena`.
+/// - [decl_id]: Raw `DeclId` of the callable.
+/// - [kind]: `#skFunction` or `#skMethod`.
+/// - [params]: Callable parameter list.
+/// - [ret_ty]: Optional return `TypeId` (`-1` when omitted).
+/// - [body]: Body `ExprId`.
+/// - [tests]: Inline `test` cases.
+/// - [annot_decls]: Enclosing `@annot` wrapper `DeclId`s.
+/// - [owner_def_raw]: Active-body `DefId.raw` (`-1` when not tracked).
+/// - [span]: Declaration source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated `[Work]` stack.
+schedule_callable(
+  arena: AstArena,
+  decl_id: int,
+  kind: ScopeKind,
+  params: [AstParam],
+  ret_ty: int,
+  body: int,
+  tests: [AstTestCase],
+  annot_decls: [int],
+  owner_def_raw: int,
+  span: Span,
+  work: [Work],
+) -> [Work] {
+  // Inline test cases run outside the callable's active-body self-read guard.
+  w1 = loop {
+    initial idx = tests.len;
+    initial .w: [Work] = work;
+    while idx > 0;
+    ni = idx - 1;
+    tc: AstTestCase = tests[ni] else #outOfBounds -> dummy_test_case();
+    w' = wpush(wpush(w, #workExpr(tc.expected)), #workExpr(tc.input));
+    idx' = ni;
+  }.w;
+  w2: [Work] = if owner_def_raw >= 0 { wpush(w1, #workLeaveDeclBody(DefId(raw: owner_def_raw))) } else { w1 };
+  w3 = wpush(w2, #workExitScope);
+  w4 = push_decl_proofs(arena, decl_id, w3);
+  w5 = wpush(w4, #workExpr(body));
+  w6 = loop {
+    initial idx = annot_decls.len;
+    initial .w: [Work] = w5;
+    while idx > 0;
+    ni = idx - 1;
+    w' = wpush(w, #workResolveAnnots(get_int(annot_decls, ni, 0)));
+    idx' = ni;
+  }.w;
+  w7: [Work] = if ret_ty >= 0 then wpush(w6, #workType(ret_ty)) else w6;
+  w8 = loop {
+    initial idx = params.len;
+    initial .w: [Work] = w7;
+    while idx > 0;
+    ni = idx - 1;
+    p: AstParam = params[ni] else #outOfBounds -> dummy_callable_param();
+    w' = wpush(w, #workBindParam(p));
+    idx' = ni;
+  }.w;
+  w9 = wpush(w8, #workEnterScope(kind, span));
+  if owner_def_raw >= 0 then wpush(w9, #workEnterDeclBody(DefId(raw: owner_def_raw))) else w9
+}

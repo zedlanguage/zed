@@ -1,0 +1,180 @@
+//! Exhaustive pattern alpha-hashing helpers backing `export_hash_decl`.
+//!
+//! Mirrors `hash_step_pat`, `hash_step_pat_compound`, `hash_pat_list`, and `hash_pat_fields` from
+//! `crates/zed-resolve/src/export_hash_ty.rs` 1-to-1.
+
+import hash.hasher.{FramedHasher};
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_pat};
+
+import resolve.deps.ast_ops.{range_kind_tag};
+
+import resolve.deps.ast_ty.{AstPat, AstPatField};
+
+import resolve.deps.intern.{StringInterner, interner_resolve_or_empty};
+
+import resolve.export_hash_common.{hash_lit, hash_signed_lit, hash_type_path};
+
+import resolve.export_hash_core.{AlphaScope, HashWork, LocalHashEnv, alpha_bind, dummy_pat_field, push_hw};
+
+/// Writes [tag] and length prefix for pattern list [items], scheduling each in reverse.
+///
+/// ## Params
+/// - [tag]: Pattern discriminant (`0x99` tuple or `0x9C` or-pattern).
+/// - [items]: Sub-pattern IDs.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+local hash_pat_list(tag: int, items: [int], h: FramedHasher, work: [HashWork]) -> (FramedHasher, [HashWork]) {
+  h1 = h.write_tag(tag).write_u64(items.len);
+  // Push the sub-patterns in reverse so the stack pops them in source order.
+  w1 = loop i {
+    initial .cw = work;
+    while i < items.len;
+    cw' = push_hw(cw, #hwPat(get_int(items, items.len - 1 - i, -1)));
+  }.cw;
+  (h1, w1)
+}
+
+/// Frames pattern field names in forward order and schedules sub-patterns or binders in reverse.
+///
+/// ## Params
+/// - [fields]: Pattern field entries.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+local hash_pat_fields(fields: [AstPatField], interner: StringInterner, h: FramedHasher, work: [HashWork]) -> (
+  FramedHasher,
+  [HashWork],
+) {
+  // Hash each field name after the framed field count.
+  h1 = loop i {
+    initial .ch = h.write_u64(fields.len);
+    while i < fields.len;
+    f: AstPatField = fields[i] else #outOfBounds -> dummy_pat_field();
+    ch' = ch.write_str(interner_resolve_or_empty(interner, f.name));
+  }.ch;
+  // Push fields in reverse; a field without a sub-pattern binds its name as a local.
+  w1 = loop i {
+    initial .cw = work;
+    while i < fields.len;
+    f: AstPatField = fields[fields.len - 1 - i] else #outOfBounds -> dummy_pat_field();
+    cw' = if f.pat >= 0 then push_hw(cw, #hwPat(f.pat)) else push_hw(cw, #hwBindLocal(f.name));
+  }.cw;
+  (h1, w1)
+}
+
+/// Hashes compound `AstPat` variants (`0x97..0x9F`).
+///
+/// ## Params
+/// - [pat]: Compound pattern node.
+/// - [interner]: String interner.
+/// - [local_env]: Active `LocalHashEnv`.
+/// - [ty_alpha]: Active type-parameter `AlphaScope`.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+local hash_step_pat_compound(
+  pat: AstPat,
+  interner: StringInterner,
+  local_env: LocalHashEnv,
+  ty_alpha: AlphaScope,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (FramedHasher, [HashWork]) = match pat {
+  #patAtom(a) -> {
+    h0 = h.write_tag(0x97).write_str(interner_resolve_or_empty(interner, a.name)).write_u64(a.pos_pats.len);
+    res = hash_pat_fields(a.fields, interner, h0, work);
+    // Push the constructor's `pos_pats` in reverse for source-order pops.
+    w1 = loop i {
+      initial .cw = res[1];
+      while i < a.pos_pats.len;
+      cw' = push_hw(cw, #hwPat(get_int(a.pos_pats, a.pos_pats.len - 1 - i, -1)));
+    }.cw;
+    (res[0], w1)
+  },
+  #patCtor(c) -> {
+    h0 = hash_type_path(c.path, interner, local_env, ty_alpha, h.write_tag(0x98));
+    hash_pat_fields(c.fields, interner, h0, work)
+  },
+  #patTuple(items) -> hash_pat_list(0x99, items, h, work),
+  #patList(l) -> {
+    has_rest = match l.rest { #none -> false, _ -> true };
+    h0 = h.write_tag(0x9A).write_u64(l.items.len).write_bool(has_rest);
+    w0: [HashWork] = match l.rest { #none -> work, sym -> push_hw(work, #hwBindLocal(sym)) };
+    // Push the list element patterns in reverse for source-order pops.
+    w1 = loop i {
+      initial .cw = w0;
+      while i < l.items.len;
+      cw' = push_hw(cw, #hwPat(get_int(l.items, l.items.len - 1 - i, -1)));
+    }.cw;
+    (h0, w1)
+  },
+  #patRecord(fields) -> hash_pat_fields(fields, interner, h.write_tag(0x9B), work),
+  #patOr(items) -> hash_pat_list(0x9C, items, h, work),
+  #patIs(x) -> {
+    has_b = match x.binder { #none -> false, _ -> true };
+    h0 = h.write_tag(0x9D).write_bool(has_b);
+    w0: [HashWork] = match x.binder { #none -> work, sym -> push_hw(work, #hwBindLocal(sym)) };
+    (h0, push_hw(w0, #hwType(x.ty)))
+  },
+  #patRange(r) -> {
+    h0 = h.write_tag(0x9E).write_u8(range_kind_tag(r.kind)).write_bool(r.high >= 0);
+    w0: [HashWork] = if r.high >= 0 then push_hw(work, #hwPat(r.high)) else work;
+    (h0, push_hw(w0, #hwPat(r.low)))
+  },
+  #patError -> (h.write_tag(0x9F), work),
+  _ -> (h, work),
+};
+
+/// Hashes one `AstPat` node [id], binding variable patterns into value [alpha].
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Pattern ID.
+/// - [interner]: String interner.
+/// - [local_env]: Active `LocalHashEnv`.
+/// - [ty_alpha]: Active type-parameter `AlphaScope`.
+/// - [h]: Active `FramedHasher`.
+/// - [alpha]: Active value `AlphaScope`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Triple `(updated_hasher, updated_alpha, updated_work)`.
+hash_step_pat(
+  arena: AstArena,
+  id: int,
+  interner: StringInterner,
+  local_env: LocalHashEnv,
+  ty_alpha: AlphaScope,
+  h: FramedHasher,
+  alpha: AlphaScope,
+  work: [HashWork],
+) -> (FramedHasher, AlphaScope, [HashWork]) = match ast_pat(arena, id) {
+  #none -> (h, alpha, work),
+  pat -> match pat {
+    #patWild -> (h.write_tag(0x90), alpha, work),
+    #patName(sym) -> {
+      b = alpha_bind(alpha, sym);
+      (h.write_tag(0x91).write_u32(b[1]), b[0], work)
+    },
+    #patBool(b) -> (h.write_tag(0x92).write_bool(b), alpha, work),
+    #patInt(sl) -> (hash_signed_lit(0x93, sl.neg, sl.text, interner, h), alpha, work),
+    #patRat(sl) -> (hash_signed_lit(0x94, sl.neg, sl.text, interner, h), alpha, work),
+    #patFloat(sl) -> (hash_signed_lit(0x95, sl.neg, sl.text, interner, h), alpha, work),
+    #patString(s) -> (hash_lit(0x96, s, interner, h), alpha, work),
+    other -> {
+      res = hash_step_pat_compound(other, interner, local_env, ty_alpha, h, work);
+      (res[0], alpha, res[1])
+    },
+  },
+};

@@ -1,0 +1,293 @@
+//! Prelude configuration, standard built-in/embedded symbol tables, and backwards-compatible `ScopeStack`.
+//!
+//! Mirrors `crates/zed-resolve/src/prelude.rs` 1-to-1: preserves every standard type (`24`), every standard
+//! function (`20`), every embedded prelude export (`214`), type alias (`26`), and struct (`17`) name
+//! verbatim!
+
+import resolve.deps.arr.{get_int, get_str};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_intern};
+
+import resolve.deps.sort.{binary_search_str_contains, sort_dedup_ints};
+
+import resolve.model.{BindingId};
+
+import resolve.model_err.{ResolveError};
+
+import resolve.prelude_names.{
+  embedded_prelude_export_names,
+  embedded_prelude_struct_names,
+  embedded_prelude_type_names,
+  standard_prelude_funcs,
+  standard_prelude_types,
+};
+
+/// Backwards-compatible lexical scope stack keyed by `SymId` (`zed_resolve::ScopeStack`).
+///
+/// ## Fields
+/// - [frames]: Stack of scope frames mapping raw `SymId` to raw `BindingId`.
+/// - [next_id]: Next monotonically increasing binding counter.
+struct ScopeStack { frames: [Map(int, int)], next_id: int }
+
+/// Configuration specifying which prelude types, functions, and Tier-4 unit exports seed a `LexicalEnv`
+/// (`zed_resolve::PreludeConfig`).
+///
+/// ## Fields
+/// - [types]: Interned compiler built-in prelude type symbols.
+/// - [funcs]: Interned compiler built-in overloadable prelude function symbols.
+/// - [unit_types]: Interned Tier-4 prelude-unit exported type alias symbols.
+/// - [unit_structs]: Interned Tier-4 prelude-unit exported struct symbols.
+/// - [unit_values]: Interned Tier-4 prelude-unit exported value/function symbols.
+struct PreludeConfig {
+  types: [SymId],
+  funcs: [SymId],
+  unit_types: [SymId],
+  unit_structs: [SymId],
+  unit_values: [SymId],
+}
+
+/// Creates a [ScopeStack] with one empty root scope frame.
+///
+/// ## Returns
+/// Initialized [ScopeStack].
+scope_stack_new() -> ScopeStack = ScopeStack(frames: [Map()], next_id: 0);
+
+/// Pushes a nested empty lexical scope frame onto [st].
+///
+/// ## Params
+/// - [st]: Active scope stack.
+///
+/// ## Returns
+/// Updated [ScopeStack].
+scope_stack_push(st: ScopeStack) -> ScopeStack = st with { frames = st.frames.push(Map()) };
+
+/// Pops the innermost lexical scope frame from [st], preserving the root frame.
+///
+/// ## Params
+/// - [st]: Active scope stack.
+///
+/// ## Returns
+/// Updated [ScopeStack].
+scope_stack_pop(st: ScopeStack) -> ScopeStack = if st.frames.len > 1 {
+  empty_m: Map(int, int) = Map();
+  p = st.frames.pop() else #empty -> ([], empty_m);
+  st with { frames = p[0] }
+} else { st };
+
+/// Binds [name] in the innermost scope of [st], rejecting same-scope duplicates.
+///
+/// ## Params
+/// - [st]: Active scope stack.
+/// - [name]: Symbol to bind.
+///
+/// ## Returns
+/// `(updated_stack, BindingId)` or `[#scopeErr]` with `ResolveError`.
+scope_stack_define(st: ScopeStack, name: SymId) -> (ScopeStack, BindingId)
+  | #scopeErr(ResolveError) = if st.frames.len == 0 { #scopeErr(#errUnboundName(name)) } else {
+  top_idx = st.frames.len - 1;
+  empty_m: Map(int, int) = Map();
+  top = st.frames[top_idx] else #outOfBounds -> empty_m;
+  if top.contains(name.raw) { #scopeErr(#errDuplicateBinding(name)) } else {
+    id = BindingId(raw: st.next_id);
+    updated_top = top.set(name.raw, id.raw);
+    next_frames = st.frames.set(top_idx, updated_top) else #outOfBounds -> [];
+    (ScopeStack(frames: next_frames, next_id: st.next_id + 1), id)
+  }
+};
+
+/// Resolves [name] from innermost to outermost scope frame in [st].
+///
+/// ## Params
+/// - [st]: Scope stack to search.
+/// - [name]: Symbol handle.
+///
+/// ## Returns
+/// Matching `BindingId`, or `[#none]` if unbound.
+scope_stack_lookup(st: ScopeStack, name: SymId) -> BindingId | #none {
+  found = loop {
+    initial idx = st.frames.len - 1;
+    initial .hit = -1;
+    while idx >= 0 && hit < 0;
+    empty_m: Map(int, int) = Map();
+    frame = st.frames[idx] else #outOfBounds -> empty_m;
+    match frame.get(name.raw) {
+      #notFound -> {
+        idx' = idx - 1;
+      },
+      raw -> {
+        hit' = raw;
+      },
+    };
+  }.hit;
+  if found >= 0 then BindingId(raw: found) else #none
+}
+
+/// Creates an empty [PreludeConfig] with no pre-populated definitions.
+///
+/// ## Returns
+/// Empty prelude configuration.
+prelude_config_empty() -> PreludeConfig = PreludeConfig(
+  types: [],
+  funcs: [],
+  unit_types: [],
+  unit_structs: [],
+  unit_values: [],
+);
+
+/// Interns an array of string names into [it], returning `(updated_interner, syms)`.
+///
+/// ## Params
+/// - [it]: Active string interner.
+/// - [names]: String list to intern.
+///
+/// ## Returns
+/// Pair `(interner, SymId_array)`.
+local intern_all_names(it: StringInterner, names: [Utf8String]) -> (StringInterner, [SymId]) {
+  st = loop i {
+    initial .cur = it;
+    initial .out: [SymId] = [];
+    while i < names.len;
+    r = interner_intern(cur, get_str(names, i, ""));
+    cur' = r[0];
+    out' = out.push(r[1]);
+  };
+  (st.cur, st.out)
+}
+
+/// Sorts and deduplicates an array of `SymId`s by ascending raw ID.
+///
+/// ## Params
+/// - [syms]: Input symbol array.
+///
+/// ## Returns
+/// Canonical sorted unique symbol array.
+sort_dedup_syms(syms: [SymId]) -> [SymId] {
+  raws = loop i {
+    initial .out: [int] = [];
+    while i < syms.len;
+    s = syms[i] else #outOfBounds -> SymId(raw: 0);
+    out' = out.push(s.raw);
+  }.out;
+  sorted = sort_dedup_ints(raws);
+  loop i {
+    initial .out: [SymId] = [];
+    while i < sorted.len;
+    out' = out.push(SymId(raw: get_int(sorted, i, 0)));
+  }.out
+}
+
+/// Creates the standard Zed [PreludeConfig] by interning built-in type and function names.
+///
+/// ## Params
+/// - [interner]: Active string interner.
+///
+/// ## Returns
+/// Pair `(updated_interner, PreludeConfig)`.
+prelude_config_standard(interner: StringInterner) -> (StringInterner, PreludeConfig) {
+  rt = intern_all_names(interner, standard_prelude_types());
+  rf = intern_all_names(rt[0], standard_prelude_funcs());
+  cfg = PreludeConfig(types: rt[1], funcs: rf[1], unit_types: [], unit_structs: [], unit_values: []);
+  (rf[0], cfg)
+}
+
+/// Creates the embedded standard [PreludeConfig] populated with all `zed/prelude/*.zed` exports.
+///
+/// ## Params
+/// - [interner]: Active string interner.
+///
+/// ## Returns
+/// Pair `(updated_interner, PreludeConfig)`.
+prelude_config_embedded_standard(interner: StringInterner) -> (StringInterner, PreludeConfig) {
+  base = prelude_config_standard(interner);
+  ty_names = embedded_prelude_type_names();
+  st_names = embedded_prelude_struct_names();
+  ex_names = embedded_prelude_export_names();
+  r_ty = intern_all_names(base[0], ty_names);
+  r_st = intern_all_names(r_ty[0], st_names);
+  // Filter export names excluding type aliases and structs for `unit_values`.
+  val_names = loop i {
+    initial .out: [Utf8String] = [];
+    while i < ex_names.len;
+    nm = get_str(ex_names, i, "");
+    if !binary_search_str_contains(ty_names, nm) && !binary_search_str_contains(st_names, nm) {
+      out' = out.push(nm);
+    };
+  }.out;
+  r_vl = intern_all_names(r_st[0], val_names);
+  cfg = base[1] with {
+    unit_types = sort_dedup_syms(r_ty[1]),
+    unit_structs = sort_dedup_syms(r_st[1]),
+    unit_values = sort_dedup_syms(r_vl[1]),
+  };
+  (r_vl[0], cfg)
+}
+
+/// Adds a custom prelude type symbol (Rust `PreludeConfig::add_type`).
+///
+/// ## Params
+/// - [cfg]: Prelude configuration to extend.
+/// - [name]: Interned type name.
+///
+/// ## Returns
+/// [cfg] with [name] appended to `types`.
+prelude_config_add_type(
+  cfg: PreludeConfig,
+  name: SymId,
+) -> PreludeConfig = // Appends without sorting, exactly like the Rust `Vec::push`.
+cfg with { types = cfg.types.push(name) };
+
+/// Adds a custom overloadable prelude function symbol (Rust `PreludeConfig::add_func`).
+///
+/// ## Params
+/// - [cfg]: Prelude configuration to extend.
+/// - [name]: Interned function name.
+///
+/// ## Returns
+/// [cfg] with [name] appended to `funcs`.
+prelude_config_add_func(
+  cfg: PreludeConfig,
+  name: SymId,
+) -> PreludeConfig = // Duplicates are kept; lookups scan the whole list.
+cfg with { funcs = cfg.funcs.push(name) };
+
+/// Adds a Tier-4 prelude-unit exported type symbol (Rust `PreludeConfig::add_unit_type`).
+///
+/// ## Params
+/// - [cfg]: Prelude configuration to extend.
+/// - [name]: Interned type name.
+///
+/// ## Returns
+/// [cfg] with [name] appended to `unit_types`.
+prelude_config_add_unit_type(
+  cfg: PreludeConfig,
+  name: SymId,
+) -> PreludeConfig = // Callers sort and deduplicate once after all additions.
+cfg with { unit_types = cfg.unit_types.push(name) };
+
+/// Adds a Tier-4 prelude-unit exported struct symbol (Rust `PreludeConfig::add_unit_struct`).
+///
+/// ## Params
+/// - [cfg]: Prelude configuration to extend.
+/// - [name]: Interned struct name.
+///
+/// ## Returns
+/// [cfg] with [name] appended to `unit_structs`.
+prelude_config_add_unit_struct(
+  cfg: PreludeConfig,
+  name: SymId,
+) -> PreludeConfig = // Callers sort and deduplicate once after all additions.
+cfg with { unit_structs = cfg.unit_structs.push(name) };
+
+/// Adds a Tier-4 prelude-unit exported value or function symbol (Rust `PreludeConfig::add_unit_value`).
+///
+/// ## Params
+/// - [cfg]: Prelude configuration to extend.
+/// - [name]: Interned value or function name.
+///
+/// ## Returns
+/// [cfg] with [name] appended to `unit_values`.
+prelude_config_add_unit_value(
+  cfg: PreludeConfig,
+  name: SymId,
+) -> PreludeConfig = // Callers sort and deduplicate once after all additions.
+cfg with { unit_values = cfg.unit_values.push(name) };

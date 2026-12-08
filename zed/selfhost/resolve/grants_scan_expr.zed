@@ -1,0 +1,449 @@
+//! Expression step of the iterative capability and call-edge scanner backing `grants_scan.zed`.
+//!
+//! Mirrors `ScanCtx`, `resolve_expr_shadowing`, `step_scan_expr`, `scan_field_access`, `scan_call_args`,
+//! `scan_record_fields`, `maybe_record_builtin_cap`, and `push_expr_children` of
+//! `crates/zed-resolve/src/grants_scan.rs` 1-to-1.
+//!
+//! Rust threads `&mut Vec` accumulators (`caps`, `callees`, `work`); this port threads them by value inside
+//! one `ScanAcc` record and returns the updated record.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_expr, ast_expr_span};
+
+import resolve.deps.ast_expr.{AstExpr, AstExprMethodCall, AstRecordField};
+
+import resolve.deps.ast_ops.{AstAnnot, AstCallArg};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.grants_caps.{
+  are_all_user_defs,
+  is_shadowed_by_user,
+  receiver_is_ambient_port,
+  record_resolution_callees,
+};
+
+import resolve.grants_caps_base.{
+  ScanWork,
+  builtin_call_capability,
+  collect_annot_caps,
+  facet_port_capability,
+  port_member_capability,
+  push_scan_ctrl_children,
+  record_with_facet_cap,
+};
+
+import resolve.grants_model.{DirectCapabilityUse};
+
+import resolve.lookup.{ResolvedWorkspace};
+
+import resolve.lookup_tables.{
+  lookup_call_arg_pun_resolution,
+  lookup_expr_resolution,
+  lookup_expr_ufcs_set,
+  lookup_record_field_pun_resolution,
+};
+
+import resolve.model.{DefId, Resolution};
+
+import resolve.overload_arena.{overload_arena_get};
+
+import resolve.overload_slice.{candidate_view_to_vec};
+
+import resolve.walk_tables.{UnitResolution};
+
+import span.types.{Span, span_synthetic};
+
+/// Read-only scanner context (`ScanCtx`).
+///
+/// ## Fields
+/// - [arena]: AST arena of the scanned unit.
+/// - [interner]: String interner.
+/// - [unit_res]: Optional unit resolution tables (`#none` for resolution-free scans).
+/// - [workspace]: Optional resolved workspace (`#none` for resolution-free scans).
+struct ScanCtx {
+  arena: AstArena,
+  interner: StringInterner,
+  unit_res: UnitResolution | #none,
+  workspace: ResolvedWorkspace | #none,
+}
+
+/// Mutable scanner state threaded through every step.
+///
+/// ## Fields
+/// - [caps]: Accumulated direct capability uses.
+/// - [callees]: Accumulated callee definitions.
+/// - [work]: LIFO worklist of pending AST nodes.
+struct ScanAcc { caps: [DirectCapabilityUse], callees: [DefId], work: [ScanWork] }
+
+/// Pair of unit resolution and workspace, present only when both are known.
+///
+/// ## Fields
+/// - [ures]: Unit resolution tables.
+/// - [ws]: Resolved workspace.
+local struct ScanRes { ures: UnitResolution, ws: ResolvedWorkspace }
+
+/// Returns the `(unit_res, workspace)` pair when both are present, mirroring Rust's
+/// `if let (Some(ures), Some(ws)) = (ctx.unit_res, ctx.workspace)`.
+///
+/// ## Params
+/// - [ctx]: Scanner context.
+///
+/// ## Returns
+/// `ScanRes`, or `#none` when either half is missing.
+local scan_res(ctx: ScanCtx) -> ScanRes | #none = match ctx.unit_res {
+  #none -> #none,
+  ures -> match ctx.workspace { #none -> #none, ws -> ScanRes(ures:, ws:) },
+};
+
+/// Appends one `#scanExpr` item per ID in [ids], in order.
+///
+/// ## Params
+/// - [ids]: Expression IDs.
+/// - [work]: Worklist.
+///
+/// ## Returns
+/// Extended worklist.
+local push_exprs(ids: [int], work: [ScanWork]) -> [ScanWork] = loop i {
+  initial .w = work;
+  while i < ids.len;
+  w' = w.push(#scanExpr(get_int(ids, i, -1)));
+}.w;
+
+/// Records the builtin capability of [sym] unless the name is shadowed by user code.
+///
+/// ## Params
+/// - [sym]: Identifier symbol.
+/// - [shadowed_by_user]: Whether a user definition shadows the builtin.
+/// - [span]: Use-site span.
+/// - [interner]: String interner.
+/// - [caps]: Accumulated capability uses.
+///
+/// ## Returns
+/// Updated capability list.
+maybe_record_builtin_cap(
+  sym: SymId,
+  shadowed_by_user: bool,
+  span: Span,
+  interner: StringInterner,
+  caps: [DirectCapabilityUse],
+) -> [DirectCapabilityUse] = if shadowed_by_user { caps } else {
+  match builtin_call_capability(interner_resolve_or_empty(interner, sym)) {
+    #none -> caps,
+    cap -> caps.push(DirectCapabilityUse(capability: cap, span:)),
+  }
+};
+
+/// Records callees of expression [id] and reports whether its name is shadowed by user definitions (UFCS set
+/// first, then the plain resolution).
+///
+/// ## Params
+/// - [ctx]: Scanner context.
+/// - [id]: Expression ID.
+/// - [expr]: Expression payload.
+/// - [callees]: Accumulated callees.
+///
+/// ## Returns
+/// Pair `(shadowed_by_user, callees)`.
+resolve_expr_shadowing(ctx: ScanCtx, id: int, expr: AstExpr, callees: [DefId]) -> (
+  bool,
+  [DefId],
+) = match scan_res(ctx) {
+  // Without both resolution halves nothing is shadowed and no edges are known.
+  #none -> (false, callees),
+  r -> {
+    // Methods count as user shadows only at method-call sites.
+    allow_method = match expr { #exprMethodCall(_) -> true, _ -> false };
+    // A UFCS set takes priority over the plain resolution when it is interned.
+    ufcs = match lookup_expr_ufcs_set(r.ures.tables, id) {
+      #none -> #none,
+      set_id -> overload_arena_get(r.ws.overloads, set_id),
+    };
+    match ufcs {
+      #none -> match lookup_expr_resolution(r.ures.tables, id) {
+        #none -> (false, callees),
+        res -> (is_shadowed_by_user(res, r.ws, allow_method), record_resolution_callees(res, r.ws, callees)),
+      },
+      set -> (
+        are_all_user_defs(set.candidates, r.ws, allow_method),
+        callees ++ candidate_view_to_vec(set.candidates),
+      ),
+    }
+  },
+};
+
+/// Records callees and the builtin capability of a punned argument or field [sym].
+///
+/// ## Params
+/// - [ctx]: Scanner context.
+/// - [res]: Recorded pun resolution (`#none` when absent or unresolved).
+/// - [sym]: Punned identifier.
+/// - [span]: Pun span.
+/// - [acc]: Scanner state.
+///
+/// ## Returns
+/// Updated scanner state.
+local record_pun(
+  ctx: ScanCtx,
+  res: Resolution | #none,
+  sym: SymId,
+  span: Span,
+  acc: ScanAcc,
+) -> ScanAcc = match scan_res(ctx) {
+  #none -> acc with { caps = maybe_record_builtin_cap(sym, false, span, ctx.interner, acc.caps) },
+  r -> match res {
+    #none -> acc with { caps = maybe_record_builtin_cap(sym, false, span, ctx.interner, acc.caps) },
+    rr -> {
+      // Pun sites never allow methods to shadow a builtin.
+      shadowed = is_shadowed_by_user(rr, r.ws, false);
+      ScanAcc(
+        caps: maybe_record_builtin_cap(sym, shadowed, span, ctx.interner, acc.caps),
+        callees: record_resolution_callees(rr, r.ws, acc.callees),
+        work: acc.work,
+      )
+    },
+  },
+};
+
+/// Scans call arguments: explicit values are queued, punned labels are resolved.
+///
+/// ## Params
+/// - [ctx]: Scanner context.
+/// - [expr_id]: Owning call expression ID.
+/// - [args]: Call arguments.
+/// - [acc]: Scanner state.
+///
+/// ## Returns
+/// Updated scanner state.
+scan_call_args(ctx: ScanCtx, expr_id: int, args: [AstCallArg], acc: ScanAcc) -> ScanAcc = loop idx {
+  initial .a = acc;
+  while idx < args.len;
+  arg: AstCallArg = args[idx]
+    else #outOfBounds -> AstCallArg(label: #none, value: -1, span: span_synthetic());
+  a' = if arg.value >= 0 { a with { work = a.work.push(#scanExpr(arg.value)) } } else {
+    match arg.label {
+      // Neither a value nor a label: nothing to scan.
+      #none -> a,
+      sym -> {
+        res = match scan_res(ctx) {
+          #none -> #none,
+          r -> lookup_call_arg_pun_resolution(r.ures.tables, expr_id, idx),
+        };
+        record_pun(ctx, res, sym, arg.span, a)
+      },
+    }
+  };
+}.a;
+
+/// Scans record literal fields: explicit values are queued, punned names are resolved.
+///
+/// ## Params
+/// - [ctx]: Scanner context.
+/// - [expr_id]: Owning record expression ID.
+/// - [fields]: Record fields.
+/// - [acc]: Scanner state.
+///
+/// ## Returns
+/// Updated scanner state.
+scan_record_fields(ctx: ScanCtx, expr_id: int, fields: [AstRecordField], acc: ScanAcc) -> ScanAcc = loop idx {
+  initial .a = acc;
+  while idx < fields.len;
+  f: AstRecordField = fields[idx]
+    else #outOfBounds -> AstRecordField(name: SymId(raw: 0), value: -1, span: span_synthetic());
+  a' = if f.value >= 0 { a with { work = a.work.push(#scanExpr(f.value)) } } else {
+    res = match scan_res(ctx) {
+      #none -> #none,
+      r -> lookup_record_field_pun_resolution(r.ures.tables, expr_id, idx),
+    };
+    record_pun(ctx, res, f.name, f.span, a)
+  };
+}.a;
+
+/// Scans a field access: ambient port members and resolved builtin names add demands.
+///
+/// ## Params
+/// - [ctx]: Scanner context.
+/// - [id]: Field expression ID.
+/// - [receiver]: Receiver expression ID.
+/// - [field]: Field symbol.
+/// - [shadowed_by_user]: Shadowing flag from `resolve_expr_shadowing`.
+/// - [span]: Field expression span.
+/// - [acc]: Scanner state.
+///
+/// ## Returns
+/// Updated scanner state.
+scan_field_access(
+  ctx: ScanCtx,
+  id: int,
+  receiver: int,
+  field: SymId,
+  shadowed_by_user: bool,
+  span: Span,
+  acc: ScanAcc,
+) -> ScanAcc {
+  // `io.stdout`-style members of an ambient root demand the member capability.
+  caps0 = if receiver_is_ambient_port(ctx.arena, receiver, ctx.interner, ctx.unit_res, ctx.workspace) {
+    match port_member_capability(interner_resolve_or_empty(ctx.interner, field)) {
+      #none -> acc.caps,
+      cap -> acc.caps.push(DirectCapabilityUse(capability: cap, span:)),
+    }
+  } else { acc.caps };
+  // Only a unit resolution (no workspace needed) decides whether the field is resolved.
+  resolved = match ctx.unit_res {
+    #none -> false,
+    u -> match lookup_expr_ufcs_set(u.tables, id) {
+      #none -> match lookup_expr_resolution(u.tables, id) { #none -> false, _ -> true },
+      _ -> true,
+    },
+  };
+  caps1 = if resolved { maybe_record_builtin_cap(field, shadowed_by_user, span, ctx.interner, caps0) } else {
+    caps0
+  };
+  ScanAcc(caps: caps1, callees: acc.callees, work: acc.work.push(#scanExpr(receiver)))
+}
+
+/// Scans the annotations of an `#exprAnnotated` node, then queues the inner expression.
+///
+/// ## Params
+/// - [ctx]: Scanner context.
+/// - [id]: Annotated expression ID.
+/// - [annots]: Annotations.
+/// - [inner]: Inner expression ID.
+/// - [acc]: Scanner state.
+///
+/// ## Returns
+/// Updated scanner state.
+local scan_expr_annots(ctx: ScanCtx, id: int, annots: [AstAnnot], inner: int, acc: ScanAcc) -> ScanAcc {
+  a1 = loop i {
+    initial .a = acc;
+    while i < annots.len;
+    an: AstAnnot = annots[i]
+      else #outOfBounds -> AstAnnot(name: SymId(raw: 0), has_parens: false, args: [], span: span_synthetic());
+    // Annotation demand first, then the annotation's own arguments.
+    a2 = a with { caps = collect_annot_caps(an, ctx.arena, ctx.interner, a.caps) };
+    a' = scan_call_args(ctx, id, an.args, a2);
+  }.a;
+  a1 with { work = a1.work.push(#scanExpr(inner)) }
+}
+
+/// Processes one expression worklist item.
+///
+/// ## Params
+/// - [ctx]: Scanner context.
+/// - [id]: Expression ID.
+/// - [acc]: Scanner state.
+///
+/// ## Returns
+/// Updated scanner state (unchanged for out-of-range IDs).
+step_scan_expr(ctx: ScanCtx, id: int, acc: ScanAcc) -> ScanAcc = match ast_expr(ctx.arena, id) {
+  #none -> acc,
+  expr -> {
+    span = ast_expr_span(ctx.arena, id);
+    sh = resolve_expr_shadowing(ctx, id, expr, acc.callees);
+    shadowed = sh[0];
+    a = acc with { callees = sh[1] };
+    match expr {
+      #exprName(sym) -> a with { caps = maybe_record_builtin_cap(sym, shadowed, span, ctx.interner, a.caps) },
+      #exprCall(c) -> {
+        a1 = scan_call_args(ctx, id, c.args, a);
+        a1 with { work = a1.work.push(#scanExpr(c.callee)) }
+      },
+      #exprWithFacet(wf) -> {
+        // `with store(...)` demands the store backend before arguments scan.
+        caps = record_with_facet_cap(ctx.arena, wf.facet, wf.args, span, ctx.interner, a.caps);
+        a1 = scan_call_args(ctx, id, wf.args, a with { caps = caps });
+        a1 with { work = a1.work.push(#scanExpr(wf.base)) }
+      },
+      #exprMethodCall(m) -> step_scan_method(ctx, id, m, shadowed, span, a),
+      #exprMutMethodCall(m) -> step_scan_method(ctx, id, m, shadowed, span, a),
+      #exprInfixCall(ic) -> ScanAcc(
+        caps: maybe_record_builtin_cap(ic.op, shadowed, span, ctx.interner, a.caps),
+        callees: a.callees,
+        work: a.work.push(#scanExpr(ic.rhs)).push(#scanExpr(ic.lhs)),
+      ),
+      #exprField(f) -> scan_field_access(ctx, id, f.receiver, f.field, shadowed, span, a),
+      #exprSafeField(f) -> scan_field_access(ctx, id, f.receiver, f.field, shadowed, span, a),
+      #exprReadFacet(rf) -> {
+        caps = match facet_port_capability(interner_resolve_or_empty(ctx.interner, rf.facet)) {
+          #none -> a.caps,
+          cap -> a.caps.push(DirectCapabilityUse(capability: cap, span:)),
+        };
+        ScanAcc(caps:, callees: a.callees, work: a.work.push(#scanExpr(rf.receiver)))
+      },
+      #exprAnnotated(an) -> scan_expr_annots(ctx, id, an.annots, an.expr, a),
+      #exprWithout(wo) -> {
+        a1 = if wo.has_args then scan_call_args(ctx, id, wo.args, a) else a;
+        a1 with { work = a1.work.push(#scanExpr(wo.base)) }
+      },
+      #exprRecord(fields) -> scan_record_fields(ctx, id, fields, a),
+      other -> a with { work = push_expr_children(other, a.work) },
+    }
+  },
+};
+
+/// Scans a method or mutating-method call: builtin method name, arguments, receiver.
+///
+/// ## Params
+/// - [ctx]: Scanner context.
+/// - [id]: Call expression ID.
+/// - [m]: Method-call payload (receiver, method symbol, arguments).
+/// - [shadowed]: Shadowing flag from `resolve_expr_shadowing`.
+/// - [span]: Call span.
+/// - [acc]: Scanner state.
+///
+/// ## Returns
+/// Updated scanner state.
+local step_scan_method(
+  ctx: ScanCtx,
+  id: int,
+  m: AstExprMethodCall,
+  shadowed: bool,
+  span: Span,
+  acc: ScanAcc,
+) -> ScanAcc {
+  // Builtin method name first, then arguments, then the receiver, as in Rust.
+  a1 = acc with { caps = maybe_record_builtin_cap(m.method, shadowed, span, ctx.interner, acc.caps) };
+  a2 = scan_call_args(ctx, id, m.args, a1);
+  a2 with { work = a2.work.push(#scanExpr(m.receiver)) }
+}
+
+/// Pushes child expressions of non-capability expression kinds onto [work].
+///
+/// ## Params
+/// - [expr]: Expression payload.
+/// - [work]: Worklist.
+///
+/// ## Returns
+/// Extended worklist (control-flow kinds delegate to `push_scan_ctrl_children`).
+push_expr_children(expr: AstExpr, work: [ScanWork]) -> [ScanWork] = match expr {
+  #exprUnary(u) -> work.push(#scanExpr(u.operand)),
+  #exprIs(i) -> work.push(#scanExpr(i.expr)),
+  // Binary and index push the right operand first so the left pops first.
+  #exprBinary(b) -> work.push(#scanExpr(b.rhs)).push(#scanExpr(b.lhs)),
+  #exprIndex(ix) -> work.push(#scanExpr(ix.index)).push(#scanExpr(ix.receiver)),
+  #exprRange(r) -> {
+    w0 = if r.end >= 0 then work.push(#scanExpr(r.end)) else work;
+    w0.push(#scanExpr(r.start))
+  },
+  #exprStringInterp(parts) -> loop i {
+    initial .w = work;
+    while i < parts.len;
+    p = parts[i] else #outOfBounds -> #strHole(-1);
+    w' = match p { #strHole(h) -> w.push(#scanExpr(h)), #strLit(_) -> w };
+  }.w,
+  #exprTuple(items) -> push_exprs(items, work),
+  #exprArray(items) -> push_exprs(items, work),
+  #exprParBool(pb) -> push_exprs(pb.operands, work),
+  #exprDisplay(d) -> match d {
+    #dispSet(items) -> push_exprs(items, work),
+    #dispMap(entries) -> loop i {
+      initial .w = work;
+      while i < entries.len;
+      kv = entries[i] else #outOfBounds -> (-1, -1);
+      w' = w.push(#scanExpr(kv[0])).push(#scanExpr(kv[1]));
+    }.w,
+    #dispEmpty -> work,
+  },
+  other -> push_scan_ctrl_children(other, work),
+};

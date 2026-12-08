@@ -1,0 +1,320 @@
+//! Normative Zed string literal dedent (`design/02-01 §6.2`), escape decoding (`§6.3`), and primed-identifier
+//! stripping helpers.
+//!
+//! Mirrors `crates/zed-syntax/src/lexer/string_decode.rs::decode_string_literal` and
+//! `crates/zed-syntax/src/ast/gen.rs::primed_base_name` byte-for-byte.
+//!
+//! Temporary Wave-1 model of `crates/zed-syntax`: the coordinator approved it as a declared temporary module
+//! until the pure-Zed `zed-syntax` port lands on `main`. Wave-2 deletes this file and imports the real port
+//! instead.
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve};
+
+import resolve.deps.text.{str_byte, str_slice_bytes, str_strip_prefix, str_strip_suffix};
+
+/// Validated triple-quoted canonical dedent geometry for a closed `"""..."""` literal.
+///
+/// ## Fields
+/// - [first_line_start]: Byte offset after opening line break.
+/// - [content_end]: Exclusive byte offset before closing line break.
+/// - [prefix]: Indentation prefix preceding closing `"""`.
+local struct TripleDedent { first_line_start: int, content_end: int, prefix: Utf8String }
+
+/// Returns the byte offset immediately after an opening `\r\n`, `\n`, or `\r` break.
+///
+/// ## Params
+/// - [raw]: Full string literal token.
+/// - [open_end]: Byte offset after opening `"""`.
+/// - [close_start]: Byte offset of closing `"""`.
+///
+/// ## Returns
+/// Byte offset after opening line break, or `-1` if no immediate line break exists.
+local opening_break_end(raw: Utf8String, open_end: int, close_start: int) -> int = if open_end
+  >= close_start { -1 } else {
+  b0 = str_byte(raw, open_end);
+  if b0 == 13 && open_end + 1 < close_start && str_byte(raw, open_end + 1) == 10 { open_end + 2 } else if b0
+    == 10
+    || b0 == 13 { open_end + 1 } else { -1 }
+};
+
+/// Analyzes whether a closed `"""..."""` literal has canonical triple-quote dedent geometry.
+///
+/// ## Params
+/// - [raw]: Full triple-quoted string literal token.
+/// - [open_end]: Byte offset immediately after opening `"""` (`3`).
+/// - [close_start]: Byte offset of closing `"""` (`raw.byte_len - 3`).
+///
+/// ## Returns
+/// [TripleDedent] descriptor, or `[#none]` if not canonical multiline dedent.
+local analyze_triple_dedent(raw: Utf8String, open_end: int, close_start: int) -> TripleDedent | #none {
+  first = opening_break_end(raw, open_end, close_start);
+  if first < 0 { #none } else {
+    // Scan backward from closing `"""` across spaces (`32`) and tabs (`9`).
+    scan = loop {
+      initial .pos = close_start;
+      initial .ok = true;
+      while pos > first && ok;
+      prev = str_byte(raw, pos - 1);
+      if prev == 10 || prev == 13 {
+        // Reached line break preceding the closing delimiter line.
+        break;
+      } else if prev == 32 || prev == 9 {
+        pos' = pos - 1;
+      } else {
+        ok' = false;
+      };
+    };
+    if !scan.ok { #none } else {
+      close_line = scan.pos;
+      prefix = str_slice_bytes(raw, close_line, close_start);
+      content_end = if close_line == first { first } else if close_line >= first + 2
+        && str_byte(raw, close_line - 2) == 13
+        && str_byte(raw, close_line - 1) == 10 { close_line - 2 } else { close_line - 1 };
+      TripleDedent(first_line_start: first, content_end:, prefix:)
+    }
+  }
+}
+
+/// Normalizes all `\r\n` and `\r` line endings inside [s] to `\n`.
+///
+/// ## Params
+/// - [s]: Raw string slice.
+///
+/// ## Returns
+/// String with LF-only line endings.
+local normalize_line_breaks(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  loop {
+    initial i = 0;
+    initial .out = "";
+    while i < n;
+    if str_byte(s, i) == 13 {
+      out' = out ++ "\n";
+      i' = if i + 1 < n && str_byte(s, i + 1) == 10 then i + 2 else i + 1;
+    } else {
+      // Batch contiguous non-CR bytes in one slice append.
+      end = loop {
+        initial .j = i;
+        while j < n && str_byte(s, j) != 13;
+        j' = j + 1;
+      }.j;
+      out' = out ++ str_slice_bytes(s, i, end);
+      i' = end;
+    };
+  }.out
+}
+
+/// Strips canonical triple-quote indentation [prefix] from every line of [content].
+///
+/// ## Params
+/// - [content]: Dedent content body between opening and closing line breaks.
+/// - [prefix]: Closing-delimiter indentation prefix.
+///
+/// ## Returns
+/// Dedented, LF-normalized string ready for escape decoding.
+local dedent_content(content: Utf8String, prefix: Utf8String) -> Utf8String {
+  n = content.byte_len;
+  plen = prefix.byte_len;
+  loop {
+    initial pos = 0;
+    initial .out = "";
+    while pos < n;
+    // Locate end of current line (`\n` or `\r`).
+    eol = loop {
+      initial .j = pos;
+      while j < n && str_byte(content, j) != 10 && str_byte(content, j) != 13;
+      j' = j + 1;
+    }.j;
+    brk_len = if eol < n {
+      if str_byte(content, eol) == 13 && eol + 1 < n && str_byte(content, eol + 1) == 10 { 2 } else { 1 }
+    } else { 0 };
+    // Blank lines (only spaces/tabs) collapse to empty lines without prefix errors.
+    is_blank = loop {
+      initial j = pos;
+      initial .blank = true;
+      while j < eol && blank;
+      b = str_byte(content, j);
+      if b != 32 && b != 9 {
+        blank' = false;
+      };
+      j' = j + 1;
+    }.blank;
+    line_txt = if is_blank { "" } else {
+      line = str_slice_bytes(content, pos, eol);
+      match str_strip_prefix(line, prefix) { #none -> line, stripped -> stripped }
+    };
+    // Ensure `plen` stays referenced cleanly via explicit empty-prefix fast check.
+    emitted = if plen == 0 && !is_blank then str_slice_bytes(content, pos, eol) else line_txt;
+    out' = if brk_len > 0 then out ++ emitted ++ "\n" else out ++ emitted;
+    pos' = eol + brk_len;
+  }.out
+}
+
+/// Parses a single hex digit byte into `0..=15`, or `-1` if not hexadecimal.
+///
+/// ## Params
+/// - [b]: ASCII byte.
+///
+/// ## Returns
+/// Hex digit value `0..=15`, or `-1`.
+local hex_digit_any(b: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 {
+  b - 87
+} else if b >= 65 && b <= 70 { b - 55 } else { -1 };
+
+/// Attempts to decode a `\u{H..H}` Unicode scalar escape starting at `inner[pos]`.
+///
+/// Matches Rust `decode_unicode_escape`: returns `(decoded_str, next_byte_pos)`. Falls back to literal `"u"`
+/// when braces/digits/scalar range are invalid.
+///
+/// ## Params
+/// - [inner]: Unquoted string content.
+/// - [pos]: Byte offset immediately after `\u`.
+///
+/// ## Returns
+/// Pair `(emitted_string, next_pos)`.
+local decode_unicode_escape(inner: Utf8String, pos: int) -> (Utf8String, int) {
+  n = inner.byte_len;
+  if pos >= n || str_byte(inner, pos) != 123 { ("u", pos) } else {
+    // Parse 1..=6 hex digits inside `{...}`.
+    st = loop {
+      initial .i = pos + 1;
+      initial .code = 0;
+      initial .digits = 0;
+      initial done = false;
+      while digits < 6 && i < n && !done;
+      d = hex_digit_any(str_byte(inner, i));
+      if d < 0 {
+        done' = true;
+      } else {
+        code' = code * 16 + d;
+        digits' = digits + 1;
+        i' = i + 1;
+      };
+    };
+    code = st.code;
+    valid_scalar = st.digits > 0
+      && st.i < n
+      && str_byte(inner, st.i) == 125
+      && (code >= 0 && code <= 55295 || code >= 57344 && code <= 1114111);
+    if valid_scalar {
+      // Narrow local scalar `code` directly for static `from_codepoint` interval check.
+      cp_str = if code >= 0 && code <= 55295 { from_codepoint(code) } else if code >= 57344
+        && code <= 1114111 { from_codepoint(code) } else { "u" };
+      (cp_str, st.i + 1)
+    } else { ("u", pos) }
+  }
+}
+
+/// Decodes Zed string escape sequences (`\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\$`, `\u{...}`).
+///
+/// Returns `[#none]` on a trailing unterminated backslash.
+///
+/// ## Params
+/// - [inner]: String content between quotes (after triple-dedent if applicable).
+///
+/// ## Returns
+/// Decoded UTF-8 string, or `[#none]` on unterminated escape.
+decode_escapes(inner: Utf8String) -> Utf8String | #none {
+  n = inner.byte_len;
+  st = loop {
+    initial i = 0;
+    initial .out = "";
+    initial .ok = true;
+    while i < n && ok;
+    b = str_byte(inner, i);
+    if b != 92 {
+      // Batch contiguous non-backslash bytes cleanly.
+      end = loop {
+        initial .j = i;
+        while j < n && str_byte(inner, j) != 92;
+        j' = j + 1;
+      }.j;
+      out' = out ++ str_slice_bytes(inner, i, end);
+      i' = end;
+    } else if i + 1 >= n {
+      ok' = false;
+    } else {
+      esc = str_byte(inner, i + 1);
+      if esc == 110 {
+        out' = out ++ "\n";
+        i' = i + 2;
+      } else if esc == 114 {
+        out' = out ++ "\r";
+        i' = i + 2;
+      } else if esc == 116 {
+        out' = out ++ "\t";
+        i' = i + 2;
+      } else if esc == 48 {
+        out' = out ++ from_codepoint(0);
+        i' = i + 2;
+      } else if esc == 92 {
+        out' = out ++ "\\";
+        i' = i + 2;
+      } else if esc == 34 {
+        out' = out ++ "\"";
+        i' = i + 2;
+      } else if esc == 36 {
+        out' = out ++ "$";
+        i' = i + 2;
+      } else if esc == 117 {
+        u_res = decode_unicode_escape(inner, i + 2);
+        out' = out ++ u_res[0];
+        i' = u_res[1];
+      } else {
+        // Decode one full UTF-8 scalar after `\` verbatim (matching Rust `other => out.push(other)`).
+        step_bytes = if esc < 128 { 1 } else if esc < 224 { 2 } else if esc < 240 { 3 } else { 4 };
+        end_b = if i + 1 + step_bytes <= n then i + 1 + step_bytes else n;
+        out' = out ++ str_slice_bytes(inner, i + 1, end_b);
+        i' = end_b;
+      };
+    };
+  };
+  if st.ok then st.out else #none
+}
+
+/// Decodes a raw Zed string literal (`"..."` or `"""..."""`), applying canonical triple-string dedent before
+/// escape decoding.
+///
+/// ## Params
+/// - [raw]: Lexed string literal token text.
+///
+/// ## Returns
+/// Decoded UTF-8 string, or `[#none]` on unterminated escape.
+decode_string_literal(raw: Utf8String) -> Utf8String | #none {
+  n = raw.byte_len;
+  is_triple = n >= 6 && str_slice_bytes(raw, 0, 3) == "\"\"\"" && str_slice_bytes(raw, n - 3, n) == "\"\"\"";
+  if is_triple {
+    open_end = 3;
+    close_start = n - 3;
+    match analyze_triple_dedent(raw, open_end, close_start) {
+      #none -> decode_escapes(normalize_line_breaks(str_slice_bytes(raw, open_end, close_start))),
+      d -> {
+        content = str_slice_bytes(raw, d.first_line_start, d.content_end);
+        decode_escapes(dedent_content(content, d.prefix))
+      },
+    }
+  } else {
+    inner = if n >= 2 && str_byte(raw, 0) == 34 && str_byte(raw, n - 1) == 34 {
+      str_slice_bytes(raw, 1, n - 1)
+    } else { raw };
+    decode_escapes(inner)
+  }
+}
+
+/// Strips a trailing `'` from a primed identifier `x'`, returning base name or `[#none]`.
+///
+/// Mirrors `crates/zed-syntax/src/ast/gen.rs::primed_base_name`.
+///
+/// ## Params
+/// - [it]: String interner.
+/// - [sym]: Candidate primed identifier symbol.
+///
+/// ## Returns
+/// Non-empty base identifier text, or `[#none]`.
+primed_base_name(it: StringInterner, sym: SymId) -> Utf8String | #none = match interner_resolve(it, sym) {
+  #none -> #none,
+  name -> match str_strip_suffix(name, "'") {
+    #none -> #none,
+    base -> if base.byte_len > 0 then base else #none,
+  },
+};

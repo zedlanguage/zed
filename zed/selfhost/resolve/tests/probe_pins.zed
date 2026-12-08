@@ -1,0 +1,117 @@
+//! Differential probes for `pins*.zed`: pin file parsing and canonical formatting, strict hex digests, and
+//! package byte hashing.
+
+import resolve.deps.text.{int_to_str};
+
+import resolve.pins.{pin_file_format_canonical, pin_file_parse};
+
+import resolve.pins_hash.{PackageByteEntry, hash_package_byte_entries};
+
+import resolve.pins_model.{PinParseError, parse_strict_lowercase_hex, pin_kind_as_str};
+
+import resolve.tests.util.{sp_text, text_checksum};
+
+import span.types.{file_id_new, span_synthetic};
+
+/// Renders one pin parse error with all its fields.
+///
+/// ## Params
+/// - [e]: Pin parse error.
+///
+/// ## Returns
+/// The rendered error.
+local render_pin_err(e: PinParseError) -> Utf8String = match e {
+  #pinErrMalformed(line, sp, detail) -> "malformed:"
+    ++ int_to_str(line)
+    ++ ":"
+    ++ detail
+    ++ "@"
+    ++ sp_text(sp),
+  #pinErrInvalidDigest(line, sp, raw) -> "digest:" ++ int_to_str(line) ++ ":" ++ raw ++ "@" ++ sp_text(sp),
+  #pinErrDuplicate(kind, key, first, second, sp) -> "dup:"
+    ++ pin_kind_as_str(kind)
+    ++ ":"
+    ++ key
+    ++ ":"
+    ++ int_to_str(first)
+    ++ ":"
+    ++ int_to_str(second)
+    ++ "@"
+    ++ sp_text(sp),
+};
+
+/// Renders `pin_file_parse` followed by `pin_file_format_canonical`.
+///
+/// ## Params
+/// - [text]: Pin file text.
+///
+/// ## Returns
+/// `ok:` and the canonical text, or `err:` and `item;` per error.
+probe_pins(text: Utf8String) -> Utf8String = match pin_file_parse(file_id_new(0), text) {
+  #pinsOk(pf) -> "ok:" ++ pin_file_format_canonical(pf),
+  #pinsErr(errs) -> loop i {
+    initial .acc = "err:";
+    while i < errs.len;
+    e = errs[i] else #outOfBounds -> #pinErrMalformed(0, span_synthetic(), "");
+    acc' = acc ++ render_pin_err(e) ++ ";";
+  }.acc,
+};
+
+/// Renders `parse_strict_lowercase_hex`.
+///
+/// ## Params
+/// - [raw]: Hex text.
+///
+/// ## Returns
+/// The digest hex, or `<none>`.
+probe_hex(raw: Utf8String) -> Utf8String = match parse_strict_lowercase_hex(raw) {
+  #hexOk(d) -> d.to_hex,
+  #hexErr -> "<none>",
+};
+
+/// Fixed byte entries: unsorted, with duplicate paths, mixed kinds, and empty content.
+///
+/// ## Returns
+/// The six entries.
+local byte_entries() -> [PackageByteEntry] = [
+  PackageByteEntry(rel_path: "src/b.zed", kind: #byteEntryFile, content: [98, 10]),
+  PackageByteEntry(rel_path: "src/a.zed", kind: #byteEntryFile, content: [97]),
+  PackageByteEntry(rel_path: "link", kind: #byteEntrySymlink, content: [115, 114, 99]),
+  PackageByteEntry(rel_path: "src/a.zed", kind: #byteEntrySymlink, content: []),
+  PackageByteEntry(rel_path: "src/a.zed", kind: #byteEntryFile, content: [0, 255]),
+  PackageByteEntry(rel_path: "", kind: #byteEntryFile, content: []),
+];
+
+/// Hashes the first [n] fixed byte entries.
+///
+/// ## Params
+/// - [n]: Number of entries.
+///
+/// ## Returns
+/// The digest hex.
+probe_bytes(n: int) -> Utf8String {
+  all = byte_entries();
+  first = loop i {
+    initial .out: [PackageByteEntry] = [];
+    while i < n && i < all.len;
+    e = all[i] else #outOfBounds -> PackageByteEntry(rel_path: "", kind: #byteEntryFile, content: []);
+    out' = out.push(e);
+  }.out;
+  hash_package_byte_entries(first).to_hex
+}
+
+/// Checksum of the hash of all fixed byte entries and of a fixed pin file, for the 4-way run.
+main() -> int {
+  h1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  h2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+  pins = "prelude "
+    ++ h2
+    ++ " prelude.core\nunit "
+    ++ h1
+    ++ " b.unit\nunit "
+    ++ h2
+    ++ " a.unit\nbytes "
+    ++ h1
+    ++ " dep\n";
+  text_checksum(probe_bytes(6) ++ probe_pins(pins))
+}

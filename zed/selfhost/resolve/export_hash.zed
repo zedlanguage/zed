@@ -1,0 +1,259 @@
+//! Alpha-normalized framed BLAKE3 content addressing for unit export surfaces.
+//!
+//! Mirrors `crates/zed-resolve/src/export_hash.rs` 1-to-1: provides [compute_unit_export_address],
+//! [compute_export_summaries], and [diff_export_summaries] bit-for-bit.
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_decl};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.deps.text.{int_to_str};
+
+import resolve.export_hash_common.{
+  decl_bound_syms,
+  export_decl_kind,
+  is_local_decl,
+  is_non_export_decl,
+  strip_annots,
+};
+
+import resolve.export_hash_core.{ExportSummary, LocalHashEnv};
+
+import resolve.export_hash_decl.{hash_decl_alpha};
+
+import resolve.export_hash_local.{compute_local_helper_hashes};
+
+import resolve.export_hash_local_sort.{
+  GroupedSummary,
+  digest_list_eq,
+  sort_export_summaries,
+  sort_grouped_summaries,
+};
+
+/// Collects top-level whole-unit import aliases (`import pkg.a [as alias]`) and non-local top-level bound
+/// symbol names for unit-qualifier disambiguation.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [top_decls]: Top-level declaration IDs.
+///
+/// ## Returns
+/// Pair `(unit_aliases, top_non_local)`.
+local collect_unit_hash_context(arena: AstArena, top_decls: [int]) -> (Map(int, [SymId]), Set(int)) {
+  st = loop i {
+    initial .aliases: Map(int, [SymId]) = Map();
+    initial .top_nl: Set(int) = Set();
+    while i < top_decls.len;
+    raw_id = get_int(top_decls, i, -1);
+    inner = strip_annots(arena, raw_id);
+    match ast_decl(arena, inner) {
+      #declImport(imp) -> {
+        qual_raw = match imp.kind {
+          #importUnit(alias_opt) -> match alias_opt {
+            #none -> if imp.path.len > 0 {
+              last = imp.path[imp.path.len - 1] else #outOfBounds -> SymId(raw: -1);
+              last.raw
+            } else { -1 },
+            al -> al.raw,
+          },
+          #importSelective(_) -> -1,
+        };
+        if qual_raw >= 0 {
+          aliases' = aliases.set(qual_raw, imp.path);
+        };
+      },
+      // Every other declaration (an out-of-bounds ID included) binds its names when non-local;
+      // `decl_bound_syms` yields `[]` for kinds that bind nothing.
+      _ -> if !is_local_decl(arena, inner) {
+        bound = decl_bound_syms(arena, inner);
+        top_nl' = loop bi {
+          initial .s = top_nl;
+          while bi < bound.len;
+          pair = bound[bi] else #outOfBounds -> (SymId(raw: 0), 0);
+          s' = s.insert(pair[0].raw);
+        }.s;
+      },
+    };
+  };
+  (st.aliases, st.top_nl)
+}
+
+/// Computes canonical per-export digests in sorted order.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [top_decls]: Top-level declaration IDs.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Canonically sorted `[ExportSummary]` list matching Rust `zed_resolve`.
+compute_export_summaries(arena: AstArena, top_decls: [int], interner: StringInterner) -> [ExportSummary] {
+  ctx = collect_unit_hash_context(arena, top_decls);
+  unit_aliases = ctx[0];
+  top_non_local = ctx[1];
+  local_hashes = compute_local_helper_hashes(arena, top_decls, interner, unit_aliases, top_non_local);
+  env = LocalHashEnv(resolved: local_hashes, self_sym: -1, scc_slots: Map(), unit_aliases:, top_non_local:);
+  raw = loop i {
+    initial .out: [ExportSummary] = [];
+    while i < top_decls.len;
+    raw_id = get_int(top_decls, i, -1);
+    inner = strip_annots(arena, raw_id);
+    if !is_local_decl(arena, inner) && !is_non_export_decl(arena, inner) {
+      kind = export_decl_kind(arena, inner);
+      bound = decl_bound_syms(arena, inner);
+      if kind.byte_len > 0 && bound.len > 0 {
+        base_digest = hash_decl_alpha(arena, raw_id, interner, env, true);
+        multi = bound.len > 1;
+        out' = loop bi {
+          initial .co = out;
+          while bi < bound.len;
+          pair = bound[bi] else #outOfBounds -> (SymId(raw: 0), 0);
+          dig = if multi {
+            // Disambiguate each exported name in a multi-target binding (`0xE5`).
+            h0 = hasher_new(#ast).write_tag(0xE5);
+            h0.write_digest(base_digest).write_u64(pair[1]).finish
+          } else { base_digest };
+          co' = co.push(
+            ExportSummary(name: interner_resolve_or_empty(interner, pair[0]), kind:, digest: dig),
+          );
+        }.co;
+      };
+    };
+  }.out;
+  sort_export_summaries(raw)
+}
+
+/// Computes the canonical framed BLAKE3-256 content address (`Domain::Module`, `0xE1`) of all publicly
+/// exported declarations.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [top_decls]: Top-level declaration IDs.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// 32-byte `Domain::Module` BLAKE3-256 `Digest`.
+compute_unit_export_address(arena: AstArena, top_decls: [int], interner: StringInterner) -> Digest {
+  summaries = compute_export_summaries(arena, top_decls, interner);
+  h0 = hasher_new(#module).write_tag(0xE1).write_u64(summaries.len);
+  dummy = ExportSummary(name: "", kind: "", digest: digest_zero());
+  h1 = loop i {
+    initial .ch = h0;
+    while i < summaries.len;
+    item: ExportSummary = summaries[i] else #outOfBounds -> dummy;
+    c1 = ch.write_str(item.name);
+    c2 = c1.write_str(item.kind);
+    ch' = c2.write_digest(item.digest);
+  }.ch;
+  h1.finish
+}
+
+/// Encodes `(name, kind)` into a length-framed injective map lookup key.
+///
+/// ## Params
+/// - [name]: Exported item name.
+/// - [kind]: Exported item kind label.
+///
+/// ## Returns
+/// Unambiguous string key safe even if [name] contains separator bytes.
+local summary_group_key(name: Utf8String, kind: Utf8String) -> Utf8String = int_to_str(name.byte_len)
+  ++ ":"
+  ++ name
+  ++ ":"
+  ++ kind;
+
+/// Groups [items] by `(name, kind)` sorted lexicographically, preserving per-bucket digest order.
+///
+/// ## Params
+/// - [items]: Export summary array.
+///
+/// ## Returns
+/// Pair `(sorted_buckets, key_to_bucket_index)`.
+local group_summaries(items: [ExportSummary]) -> ([GroupedSummary], Map(Utf8String, int)) {
+  dummy_s = ExportSummary(name: "", kind: "", digest: digest_zero());
+  dummy_g = GroupedSummary(name: "", kind: "", digests: []);
+  built = loop i {
+    initial .buckets: [GroupedSummary] = [];
+    initial .idx_map: Map(Utf8String, int) = Map();
+    while i < items.len;
+    item: ExportSummary = items[i] else #outOfBounds -> dummy_s;
+    key = summary_group_key(item.name, item.kind);
+    match idx_map.get(key) {
+      #notFound -> {
+        idx_map' = idx_map.set(key, buckets.len);
+        buckets' = buckets.push(GroupedSummary(name: item.name, kind: item.kind, digests: [item.digest]));
+      },
+      pos -> {
+        cur: GroupedSummary = buckets[pos] else #outOfBounds -> dummy_g;
+        upd = cur with { digests = cur.digests.push(item.digest) };
+        buckets' = if pos >= 0 && pos < buckets.len { buckets.set(pos, upd) else #outOfBounds -> [] } else {
+          buckets
+        };
+      },
+    };
+  };
+  sorted = sort_grouped_summaries(built.buckets);
+  sorted_idx = loop i {
+    initial .m: Map(Utf8String, int) = Map();
+    while i < sorted.len;
+    g: GroupedSummary = sorted[i] else #outOfBounds -> dummy_g;
+    m' = m.set(summary_group_key(g.name, g.kind), i);
+  }.m;
+  (sorted, sorted_idx)
+}
+
+/// Computes a deterministic list of human-readable export deltas between [old] and [new].
+///
+/// Emits `"removed <kind> `<name>`"` and `"changed <kind> `<name>`"` in sorted `(name, kind)` order of [old],
+/// followed by `"added <kind> `<name>`"` in sorted `(name, kind)` order of [new], matching Rust
+/// `diff_export_summaries` verbatim.
+///
+/// ## Params
+/// - [old]: Previous export summary list.
+/// - [new]: Updated export summary list.
+///
+/// ## Returns
+/// Ordered human-readable change descriptions.
+diff_export_summaries(old: [ExportSummary], new: [ExportSummary]) -> [Utf8String] {
+  dummy_g = GroupedSummary(name: "", kind: "", digests: []);
+  old_g = group_summaries(old);
+  new_g = group_summaries(new);
+  old_buckets = old_g[0];
+  old_idx = old_g[1];
+  new_buckets = new_g[0];
+  new_idx = new_g[1];
+  // Pass 1: report removed and changed items in sorted `(name, kind)` order of `old`.
+  d1 = loop i {
+    initial .diffs: [Utf8String] = [];
+    while i < old_buckets.len;
+    og: GroupedSummary = old_buckets[i] else #outOfBounds -> dummy_g;
+    key = summary_group_key(og.name, og.kind);
+    match new_idx.get(key) {
+      #notFound -> {
+        diffs' = diffs.push("removed " ++ og.kind ++ " `" ++ og.name ++ "`");
+      },
+      np -> {
+        ng: GroupedSummary = new_buckets[np] else #outOfBounds -> dummy_g;
+        if !digest_list_eq(og.digests, ng.digests) {
+          diffs' = diffs.push("changed " ++ og.kind ++ " `" ++ og.name ++ "`");
+        };
+      },
+    };
+  }.diffs;
+  // Pass 2: report newly added items in sorted `(name, kind)` order of `new`.
+  loop i {
+    initial .diffs = d1;
+    while i < new_buckets.len;
+    ng: GroupedSummary = new_buckets[i] else #outOfBounds -> dummy_g;
+    key = summary_group_key(ng.name, ng.kind);
+    if !old_idx.contains(key) {
+      diffs' = diffs.push("added " ++ ng.kind ++ " `" ++ ng.name ++ "`");
+    };
+  }.diffs
+}

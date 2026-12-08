@@ -1,0 +1,333 @@
+//! Canonical Tarjan SCC and shortest-cycle diagnostics for multi-unit import graphs.
+//!
+//! Mirrors `crates/zed-resolve/src/cycles.rs` 1-to-1: produces deterministic cycle witnesses independent of
+//! unit discovery or insertion order, reporting direct self-imports and the shortest elementary cycle per
+//! multi-node SCC starting from the lexicographically smallest dotted unit path.
+
+import resolve.cycles_sort.{
+  CycleEdge,
+  ImportCycleReport,
+  format_dotted_path,
+  sort_cycle_edges,
+  sort_cycle_reports,
+};
+
+import resolve.deps.arr.{fill_ints, get_int, set_int_at};
+
+import resolve.deps.ds.{DiGraph, digraph_add_edge, digraph_build, digraph_builder_new, tarjan_scc};
+
+import resolve.deps.intern.{StringInterner, SymId};
+
+import resolve.deps.sort.{reverse_ints};
+
+import resolve.model.{UnitId};
+
+import resolve.unit_exports.{ImportSpec};
+
+import resolve.units.{UnitGraph, dummy_unit_info, unit_graph_get, unit_graph_lookup_path};
+
+import span.types.{Span, span_synthetic};
+
+/// Returns the dotted `[SymId]` path of [uid] inside [graph], or `[]` if missing.
+///
+/// ## Params
+/// - [graph]: Unit graph.
+/// - [uid]: Unit handle.
+///
+/// ## Returns
+/// Dotted path segments.
+local unit_path(graph: UnitGraph, uid: UnitId) -> [SymId] = match unit_graph_get(graph, uid) {
+  #none -> [],
+  info -> info.path,
+};
+
+/// Builds sorted importer-to-dependency adjacency, dotted names, and `DiGraph`.
+///
+/// ## Params
+/// - [graph]: Multi-unit graph.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Triple `(adj, dotted_names, digraph)`.
+local build_cycle_adjacency(graph: UnitGraph, interner: StringInterner) -> (
+  [[CycleEdge]],
+  [Utf8String],
+  DiGraph,
+) {
+  n = graph.units.len;
+  // Render each unit's dotted name for tie-breaking.
+  names = loop u {
+    initial .out: [Utf8String] = [];
+    while u < n;
+    info = graph.units[u] else #outOfBounds -> dummy_unit_info();
+    out' = out.push(format_dotted_path(info.path, interner));
+  }.out;
+  // Build each unit's sorted outgoing edge list and feed it to the graph builder.
+  built = loop u {
+    initial .adj: [[CycleEdge]] = [];
+    initial .b = digraph_builder_new(n);
+    while u < n;
+    info = graph.units[u] else #outOfBounds -> dummy_unit_info();
+    // Resolve each import of the unit to an edge; unresolved imports are skipped.
+    raw_edges = loop k {
+      initial .es: [CycleEdge] = [];
+      while k < info.imports.len;
+      spec = info.imports[k]
+        else #outOfBounds -> ImportSpec(path: [], target: #impUnit(-1), pin: -1, span: span_synthetic());
+      es' = match unit_graph_lookup_path(graph, spec.path) {
+        #none -> es,
+        dep_id -> es.push(CycleEdge(dst: dep_id, span: spec.span)),
+      };
+    }.es;
+    sorted_e = sort_cycle_edges(raw_edges, names);
+    // Add each sorted edge to the graph builder.
+    b' = loop k {
+      initial .cb = b;
+      while k < sorted_e.len;
+      e = sorted_e[k] else #outOfBounds -> CycleEdge(dst: UnitId(raw: 0), span: span_synthetic());
+      cb' = digraph_add_edge(cb, u, e.dst.raw);
+    }.cb;
+    adj' = adj.push(sorted_e);
+  };
+  (built.adj, names, digraph_build(built.b))
+}
+
+/// Collects direct self-import reports (`u -> u`) at each unit's first self-import span.
+///
+/// ## Params
+/// - [graph]: Unit graph.
+/// - [adj]: Sorted outgoing edge lists.
+///
+/// ## Returns
+/// Self-import `[ImportCycleReport]` list.
+local collect_self_imports(
+  graph: UnitGraph,
+  adj: [[CycleEdge]],
+) -> [ImportCycleReport] = // Report every unit that imports itself.
+loop u {
+  initial .out: [ImportCycleReport] = [];
+  while u < adj.len;
+  edges: [CycleEdge] = adj[u] else #outOfBounds -> [];
+  // Find the first self edge of this unit and keep its span.
+  hit = loop k {
+    initial .found = false;
+    initial .sp = span_synthetic();
+    while k < edges.len && !found;
+    e = edges[k] else #outOfBounds -> CycleEdge(dst: UnitId(raw: -1), span: span_synthetic());
+    if e.dst.raw == u {
+      found' = true;
+      sp' = e.span;
+    };
+  };
+  if hit.found {
+    uid = UnitId(raw: u);
+    p = unit_path(graph, uid);
+    out' = out.push(
+      ImportCycleReport(cycle: [uid, uid], paths: [p, p], edge_spans: [hit.sp], is_self_import: true),
+    );
+  };
+}.out;
+
+/// Replaces span slot [idx] inside [xs] in-place (`RC=1`).
+///
+/// ## Params
+/// - [xs]: Owned span array.
+/// - [idx]: Target index.
+/// - [v]: Replacement span.
+///
+/// ## Returns
+/// Updated span array.
+local set_span_at(xs: [Span], idx: int, v: Span) -> [Span] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Reconstructs an `ImportCycleReport` from BFS predecessor tables once a closing edge is found.
+///
+/// ## Params
+/// - [graph]: Unit graph.
+/// - [start]: Starting unit index of the cycle.
+/// - [close_u]: Last unit index before closing edge back to [start].
+/// - [close_sp]: Source span of the closing import edge.
+/// - [prev_node]: BFS predecessor node table.
+/// - [prev_span]: BFS predecessor span table.
+///
+/// ## Returns
+/// Canonical `ImportCycleReport`.
+local trace_cycle_report(
+  graph: UnitGraph,
+  start: int,
+  close_u: int,
+  close_sp: Span,
+  prev_node: [int],
+  prev_span: [Span],
+) -> ImportCycleReport {
+  // Follow the BFS predecessor links from the closing node back to `start`.
+  trace = loop {
+    initial cur = close_u;
+    initial .rev_nodes: [int] = [close_u];
+    initial .rev_spans: [Span] = [close_sp];
+    while cur != start;
+    p = get_int(prev_node, cur, start);
+    sp = prev_span[cur] else #outOfBounds -> span_synthetic();
+    rev_spans' = rev_spans.push(sp);
+    rev_nodes' = rev_nodes.push(p);
+    cur' = p;
+  };
+  fwd_nodes = reverse_ints(trace.rev_nodes).push(start);
+  // Reverse the collected spans into forward order.
+  fwd_spans = loop i {
+    initial .out: [Span] = [];
+    while i < trace.rev_spans.len;
+    idx = trace.rev_spans.len - 1 - i;
+    out' = out.push(trace.rev_spans[idx] else #outOfBounds -> span_synthetic());
+  }.out;
+  // Build the cycle's unit IDs and their path names in forward order.
+  built = loop i {
+    initial .cyc: [UnitId] = [];
+    initial .ps: [[SymId]] = [];
+    while i < fwd_nodes.len;
+    uid = UnitId(raw: get_int(fwd_nodes, i, 0));
+    cyc' = cyc.push(uid);
+    ps' = ps.push(unit_path(graph, uid));
+  };
+  ImportCycleReport(cycle: built.cyc, paths: built.ps, edge_spans: fwd_spans, is_self_import: false)
+}
+
+/// Runs BFS from [start] restricted to SCC [stamp] to find the shortest elementary cycle.
+///
+/// ## Params
+/// - [graph]: Unit graph.
+/// - [adj]: Sorted outgoing edge lists.
+/// - [start]: Lexicographically smallest starting node in this SCC.
+/// - [stamp]: Active SCC stamp (`comp_idx + 1`).
+/// - [scc_stamp]: Node-to-SCC stamp table.
+/// - [bfs_stamp]: Reusable BFS visited-stamp buffer.
+/// - [prev_node]: Reusable predecessor node buffer.
+/// - [prev_span]: Reusable predecessor import-span buffer.
+///
+/// ## Returns
+/// Tuple `(updated_bfs_stamp, updated_prev_node, updated_prev_span, ImportCycleReport | #none)`.
+local shortest_scc_cycle(
+  graph: UnitGraph,
+  adj: [[CycleEdge]],
+  start: int,
+  stamp: int,
+  scc_stamp: [int],
+  bfs_stamp: [int],
+  prev_node: [int],
+  prev_span: [Span],
+) -> ([int], [int], [Span], ImportCycleReport | #none) {
+  bfs0 = set_int_at(bfs_stamp, start, stamp);
+  // BFS inside one strongly connected component until an edge returns to `start`.
+  search = loop {
+    initial .bs = bfs0;
+    initial .pn = prev_node;
+    initial .ps = prev_span;
+    initial q: [int] = [start];
+    initial head = 0;
+    initial .closed = false;
+    initial .close_u = 0;
+    initial .close_sp = span_synthetic();
+    while head < q.len && !closed;
+    u = get_int(q, head, 0);
+    edges: [CycleEdge] = adj[u] else #outOfBounds -> [];
+    // Relax each outgoing edge of the popped node; stop when one closes the cycle.
+    step = loop k {
+      initial .cbs = bs;
+      initial .cpn = pn;
+      initial .cps = ps;
+      initial .cq = q;
+      initial .cfound = false;
+      initial .cu = 0;
+      initial .csp = span_synthetic();
+      while k < edges.len && !cfound;
+      e = edges[k] else #outOfBounds -> CycleEdge(dst: UnitId(raw: -1), span: span_synthetic());
+      v = e.dst.raw;
+      if v != u && get_int(scc_stamp, v, 0) == stamp {
+        if v == start {
+          cfound' = true;
+          cu' = u;
+          csp' = e.span;
+        } else if get_int(cbs, v, 0) != stamp {
+          cbs' = set_int_at(cbs, v, stamp);
+          cpn' = set_int_at(cpn, v, u);
+          cps' = set_span_at(cps, v, e.span);
+          cq' = cq.push(v);
+        };
+      };
+    };
+    bs' = step.cbs;
+    pn' = step.cpn;
+    ps' = step.cps;
+    q' = step.cq;
+    if step.cfound {
+      closed' = true;
+      close_u' = step.cu;
+      close_sp' = step.csp;
+    } else {
+      head' = head + 1;
+    };
+  };
+  if !search.closed { (search.bs, search.pn, search.ps, #none) } else {
+    rep = trace_cycle_report(graph, start, search.close_u, search.close_sp, search.pn, search.ps);
+    (search.bs, search.pn, search.ps, rep)
+  }
+}
+
+/// Computes canonical shortest-cycle witnesses across all SCCs of [graph] in `O(V + E)`.
+///
+/// ## Params
+/// - [graph]: Multi-unit dependency graph.
+/// - [interner]: String interner for canonical path sorting.
+///
+/// ## Returns
+/// Deterministically sorted `[ImportCycleReport]` witnesses.
+canonical_import_cycles(graph: UnitGraph, interner: StringInterner) -> [ImportCycleReport] {
+  n = graph.units.len;
+  if n == 0 { [] } else {
+    built = build_cycle_adjacency(graph, interner);
+    adj = built[0];
+    names = built[1];
+    scc = tarjan_scc(built[2]);
+    self_reps = collect_self_imports(graph, adj);
+    // Every node starts with a synthetic predecessor span.
+    init_spans = loop i {
+      initial .out: [Span] = [];
+      while i < n;
+      out' = out.push(span_synthetic());
+    }.out;
+    // Process each strongly connected component; each gets its own stamp.
+    res = loop ci {
+      initial .reps = self_reps;
+      initial .scc_st = fill_ints(n, 0);
+      initial .bfs_st = fill_ints(n, 0);
+      initial .pnode = fill_ints(n, 0);
+      initial .pspan = init_spans;
+      while ci < scc.components.len;
+      comp: [int] = scc.components[ci] else #outOfBounds -> [];
+      if comp.len >= 2 {
+        stamp = ci + 1;
+        // Stamp the component's nodes and pick the node with the smallest name as the start.
+        marked = loop j {
+          initial .st = scc_st;
+          initial .best = get_int(comp, 0, 0);
+          while j < comp.len;
+          idx = get_int(comp, j, 0);
+          st' = set_int_at(st, idx, stamp);
+          n_idx = names[idx] else #outOfBounds -> "";
+          n_best = names[best] else #outOfBounds -> "";
+          if n_idx < n_best {
+            best' = idx;
+          };
+        };
+        scc_st' = marked.st;
+        found = shortest_scc_cycle(graph, adj, marked.best, stamp, marked.st, bfs_st, pnode, pspan);
+        bfs_st' = found[0];
+        pnode' = found[1];
+        pspan' = found[2];
+        reps' = match found[3] { #none -> reps, rep -> reps.push(rep) };
+      };
+    }.reps;
+    sort_cycle_reports(res, names)
+  }
+}

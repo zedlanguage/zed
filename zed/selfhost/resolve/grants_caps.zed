@@ -1,0 +1,218 @@
+//! Resolution-aware capability helpers backing `grants_scan.zed` and `grants_graph.zed`.
+//!
+//! Mirrors `receiver_is_ambient_port`, `are_all_user_defs`, `is_shadowed_by_user`, and
+//! `record_resolution_callees` of `crates/zed-resolve/src/grants_caps.rs` 1-to-1. The resolution-free
+//! classifiers of the same Rust file live in `grants_caps_base.zed`.
+//!
+//! Rust passes `Option<&UnitResolution>` and `Option<&ResolvedWorkspace>`; this port passes
+//! `UnitResolution | #none` and `ResolvedWorkspace | #none` with the same meaning.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast.{AstArena, ast_expr};
+
+import resolve.deps.intern.{StringInterner, interner_resolve_or_empty};
+
+import resolve.lookup.{ResolvedWorkspace};
+
+import resolve.lookup_tables.{lookup_expr_resolution};
+
+import resolve.model.{DefId, Resolution};
+
+import resolve.overload_arena.{overload_arena_get};
+
+import resolve.overload_slice.{
+  CandidateView,
+  candidate_view_new,
+  candidate_view_to_raw_vec,
+  candidate_view_to_vec,
+};
+
+import resolve.scopes_types.{dummy_def_info};
+
+import resolve.walk_tables.{UnitResolution};
+
+/// Returns `true` iff [raw] names a `#dkPrelude` definition in [ws].
+///
+/// Mirrors `ws.defs.get(def).is_some_and(|i| matches!(i.kind, DefKind::Prelude { .. }))`.
+///
+/// ## Params
+/// - [ws]: Resolved workspace owning the definition arena.
+/// - [raw]: Raw `DefId` integer.
+///
+/// ## Returns
+/// `false` for out-of-range IDs and for every non-prelude kind.
+local def_is_prelude(
+  ws: ResolvedWorkspace,
+  raw: int,
+) -> bool = // An out-of-range ID has no `DefInfo`, which Rust's `is_some_and` maps to `false`.
+if raw < 0 || raw >= ws.defs.len { false } else {
+  // The range test above makes the fallback unreachable; it only satisfies `else`.
+  info = ws.defs[raw] else #outOfBounds -> dummy_def_info();
+  match info.kind { #dkPrelude(_) -> true, _ -> false }
+};
+
+/// Returns `true` iff [raw] names a user (non-prelude) definition, rejecting methods unless [allow_method] is
+/// set.
+///
+/// ## Params
+/// - [ws]: Resolved workspace owning the definition arena.
+/// - [raw]: Raw `DefId` integer.
+/// - [allow_method]: Whether `#dkMethod` definitions count as user definitions.
+///
+/// ## Returns
+/// `false` for out-of-range IDs, prelude definitions, and disallowed methods.
+local def_is_user(
+  ws: ResolvedWorkspace,
+  raw: int,
+  allow_method: bool,
+) -> bool = // A missing definition can never shadow a builtin.
+if raw < 0 || raw >= ws.defs.len { false } else {
+  // The range test above makes the fallback unreachable; it only satisfies `else`.
+  info = ws.defs[raw] else #outOfBounds -> dummy_def_info();
+  match info.kind {
+    // Prelude symbols are the builtins themselves, never a user shadow.
+    #dkPrelude(_) -> false,
+    // Methods shadow only when the use site is a method call.
+    #dkMethod(_) -> allow_method,
+    _ -> true,
+  }
+};
+
+/// Returns `true` iff the bare receiver name is one of the ambient port roots (`io`, `sys`, `os`, `std`,
+/// `stdio`, `fs`, `net`, `env`, `port`).
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [receiver]: Receiver `ExprId`.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `false` when the receiver is not an `#exprName`.
+local receiver_name_is_ambient(
+  arena: AstArena,
+  receiver: int,
+  interner: StringInterner,
+) -> bool = match ast_expr(arena, receiver) {
+  #exprName(sym) -> {
+    // Compare the interned text against the fixed ambient root set.
+    t = interner_resolve_or_empty(interner, sym);
+    t == "io"
+      || t == "sys"
+      || t == "os"
+      || t == "std"
+      || t == "stdio"
+      || t == "fs"
+      || t == "net"
+      || t == "env"
+      || t == "port"
+  },
+  _ -> false,
+};
+
+/// Returns `true` iff [receiver] denotes an ambient port root.
+///
+/// With both a unit resolution and a workspace, the decision follows the recorded resolution: a unit
+/// qualifier or a prelude definition is ambient, anything else is not. Without them, the bare receiver name
+/// is compared to the fixed ambient root set.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [receiver]: Receiver `ExprId`.
+/// - [interner]: String interner.
+/// - [unit_res]: Optional unit resolution tables.
+/// - [workspace]: Optional resolved workspace.
+///
+/// ## Returns
+/// `true` for ambient receivers.
+receiver_is_ambient_port(
+  arena: AstArena,
+  receiver: int,
+  interner: StringInterner,
+  unit_res: UnitResolution | #none,
+  workspace: ResolvedWorkspace | #none,
+) -> bool = match unit_res {
+  // No resolution: fall back to the syntactic name test.
+  #none -> receiver_name_is_ambient(arena, receiver, interner),
+  ures -> match workspace {
+    // Rust requires both options to be present before trusting resolutions.
+    #none -> receiver_name_is_ambient(arena, receiver, interner),
+    ws -> match lookup_expr_resolution(ures.tables, receiver) {
+      #resUnitQual(_) -> true,
+      #resSingle(d) -> def_is_prelude(ws, d.raw),
+      // Overloads, UFCS sets, errors, and unrecorded receivers are not ambient.
+      _ -> false,
+    },
+  },
+};
+
+/// Returns `true` iff [defs] is non-empty and every member is a user definition (non-prelude, and non-method
+/// unless [allow_method]).
+///
+/// ## Params
+/// - [defs]: Candidate view to test.
+/// - [ws]: Resolved workspace owning the definition arena.
+/// - [allow_method]: Whether method definitions count as user definitions.
+///
+/// ## Returns
+/// `false` for an empty view.
+are_all_user_defs(defs: CandidateView, ws: ResolvedWorkspace, allow_method: bool) -> bool {
+  // Materialize the canonical ascending candidate order once.
+  raws = candidate_view_to_raw_vec(defs);
+  // An empty set never shadows; otherwise every member must qualify.
+  raws.len > 0
+    && loop i {
+      initial .ok = true;
+      while i < raws.len && ok;
+      ok' = def_is_user(ws, get_int(raws, i, -1), allow_method);
+    }.ok
+}
+
+/// Returns `true` iff resolution [res] points only at user definitions, so that a builtin of the same name is
+/// shadowed.
+///
+/// ## Params
+/// - [res]: Recorded resolution.
+/// - [ws]: Resolved workspace.
+/// - [allow_method]: Whether method definitions count as user definitions.
+///
+/// ## Returns
+/// `false` for unit qualifiers, errors, and missing overload sets.
+is_shadowed_by_user(res: Resolution, ws: ResolvedWorkspace, allow_method: bool) -> bool = match res {
+  // A single definition is tested as a one-element view.
+  #resSingle(d) -> are_all_user_defs(candidate_view_new([d.raw], []), ws, allow_method),
+  #resOverload(set_id) -> match overload_arena_get(ws.overloads, set_id) {
+    #none -> false,
+    set -> are_all_user_defs(set.candidates, ws, allow_method),
+  },
+  #resUfcs(u) -> match overload_arena_get(ws.overloads, u.candidates) {
+    #none -> false,
+    set -> are_all_user_defs(set.candidates, ws, allow_method),
+  },
+  #resUnitQual(_) -> false,
+  #resError -> false,
+};
+
+/// Appends every callee definition named by [res] to [callees].
+///
+/// ## Params
+/// - [res]: Recorded resolution.
+/// - [ws]: Resolved workspace.
+/// - [callees]: Accumulated callee definitions.
+///
+/// ## Returns
+/// [callees] extended with the single definition or all overload candidates in ascending order; unchanged for
+/// unit qualifiers, errors, and missing sets.
+record_resolution_callees(res: Resolution, ws: ResolvedWorkspace, callees: [DefId]) -> [DefId] = match res {
+  #resSingle(d) -> callees.push(d),
+  #resOverload(set_id) -> match overload_arena_get(ws.overloads, set_id) {
+    #none -> callees,
+    set -> callees ++ candidate_view_to_vec(set.candidates),
+  },
+  #resUfcs(u) -> match overload_arena_get(ws.overloads, u.candidates) {
+    #none -> callees,
+    set -> callees ++ candidate_view_to_vec(set.candidates),
+  },
+  #resUnitQual(_) -> callees,
+  #resError -> callees,
+};

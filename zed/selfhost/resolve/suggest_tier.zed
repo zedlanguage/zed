@@ -1,0 +1,409 @@
+//! Unit-qualifier binding, selective-import tiering, and ambiguity-checked lookups for `LexicalEnv`.
+//!
+//! Mirrors the unit-alias, selective-import, and checked-lookup methods of
+//! `crates/zed-resolve/src/suggest.rs` 1-to-1.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.intern.{SymId, sym_set_insert};
+
+import resolve.deps.sort.{binary_search_int, sort_dedup_ints};
+
+import resolve.model.{DefId, Resolution, Scope, ScopeId, UnitId, raws_to_def_ids};
+
+import resolve.model_err.{ErrAmbiguousName, ErrDuplicateDef};
+
+import resolve.overload.{overload_append_or_fork, overload_list_slice, overload_new_list};
+
+import resolve.scopes.{BindResult};
+
+import resolve.scopes_core.{env_current_scope, env_lookup_value};
+
+import resolve.scopes_types.{
+  LexicalEnv,
+  TyEntry,
+  UnitAliasEntry,
+  ValEntry,
+  can_merge_cross_scope_overloads,
+  dummy_def_info,
+  dummy_scope,
+  dummy_ty_entry,
+  val_entry_new,
+};
+
+import span.types.{Span, span_synthetic};
+
+/// Result of checked value lookup distinguishing unbound from deferred ambiguity.
+///
+/// ## Variants
+/// - [#checkedValFound]: Unambiguous `Resolution` returned with updated `LexicalEnv`.
+/// - [#checkedValNone]: Symbol not bound in value namespace.
+/// - [#checkedValAmbig]: Deferred selective-import conflict carrying candidate `DefId`s.
+type CheckedValLookup = #checkedValFound(LexicalEnv, Resolution)
+  | #checkedValNone(LexicalEnv)
+  | #checkedValAmbig(LexicalEnv, [DefId]);
+
+/// Result of checked type lookup distinguishing unbound from deferred ambiguity.
+///
+/// ## Variants
+/// - [#checkedTyFound]: Unambiguous type `DefId`.
+/// - [#checkedTyNone]: Symbol not bound in type namespace.
+/// - [#checkedTyAmbig]: Deferred selective-import conflict carrying sorted unique `DefId`s.
+type CheckedTyLookup = #checkedTyFound(DefId) | #checkedTyNone | #checkedTyAmbig([DefId]);
+
+/// Returns raw `DefId`s bound directly in [scope] under [name], or `[]` if none.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [name]: Value symbol.
+/// - [scope]: Target scope.
+///
+/// ## Returns
+/// Sorted raw `DefId` slice in [scope] (empty if unbound in [scope]).
+env_same_scope_value_defs(env: LexicalEnv, name: SymId, scope: ScopeId) -> [int] = match env.val_stacks.get(
+  name.raw,
+) {
+  #notFound -> [],
+  st -> if st.len == 0 { [] } else {
+    top = st[st.len - 1] else #outOfBounds -> val_entry_new(ScopeId(raw: -1), 0, 0, false);
+    if top.scope.raw == scope.raw { overload_list_slice(env.overloads, top.list_id, top.len) } else { [] }
+  },
+};
+
+/// Binds a unit qualifier alias (`import a.b [as alias]`) in the current scope.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [alias]: Qualifier symbol name.
+/// - [unit]: Target `UnitId`.
+/// - [span]: Source span of the import declaration.
+///
+/// ## Returns
+/// `BindResult` with updated environment or `#errAmbiguousName` / `#errDuplicateDef`.
+env_define_unit_alias(env: LexicalEnv, alias: SymId, unit: UnitId, span: Span) -> BindResult {
+  scope = env_current_scope(env);
+  same_vals = env_same_scope_value_defs(env, alias, scope);
+  if same_vals.len > 0 {
+    #bindErr(
+      env,
+      #errAmbiguousName(ErrAmbiguousName(name: alias, span:, candidates: raws_to_def_ids(same_vals))),
+    )
+  } else {
+    empty_u: [UnitAliasEntry] = [];
+    st: [UnitAliasEntry] = env.unit_stacks.get(alias.raw) else #notFound -> empty_u;
+    has_same = if st.len == 0 { false } else {
+      top = st[st.len - 1]
+        else #outOfBounds -> UnitAliasEntry(
+          scope: ScopeId(raw: -1),
+          unit: UnitId(raw: 0),
+          span: span_synthetic(),
+        );
+      top.scope.raw == scope.raw
+    };
+    if has_same {
+      top = st[st.len - 1]
+        else #outOfBounds -> UnitAliasEntry(
+          scope: ScopeId(raw: -1),
+          unit: UnitId(raw: 0),
+          span: span_synthetic(),
+        );
+      if top.unit.raw == unit.raw { #bindOk(env) } else {
+        #bindErr(
+          env,
+          #errDuplicateDef(ErrDuplicateDef(name: alias, namespace: #nsUnit, first: top.span, second: span)),
+        )
+      }
+    } else {
+      next_st = st.push(UnitAliasEntry(scope:, unit:, span:));
+      #bindOk(
+        env with {
+          unit_stacks = env.unit_stacks.set(alias.raw, next_st),
+          trail = env.trail.push(#trailUnit(alias)),
+        },
+      )
+    }
+  }
+}
+
+/// Resolves a unit qualifier alias [name] in `O(1)` time.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [name]: Qualifier symbol.
+///
+/// ## Returns
+/// Target `UnitId`, or `#none`.
+env_lookup_unit_alias(env: LexicalEnv, name: SymId) -> UnitId | #none = match env.unit_stacks.get(name.raw) {
+  #notFound -> #none,
+  st -> if st.len == 0 { #none } else {
+    (st[st.len - 1]
+      else #outOfBounds -> UnitAliasEntry(
+        scope: ScopeId(raw: 0),
+        unit: UnitId(raw: 0),
+        span: span_synthetic(),
+      )).unit
+  },
+};
+
+/// Pushes a new non-merged value entry for a selective import.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [name]: Local binding symbol.
+/// - [scope]: Current lexical scope.
+/// - [st]: Existing stack for [name].
+/// - [def_id]: Imported `DefId`.
+/// - [overloadable]: Whether overloads may merge.
+///
+/// ## Returns
+/// Updated `LexicalEnv`.
+local push_selective_val_fresh(
+  env: LexicalEnv,
+  name: SymId,
+  scope: ScopeId,
+  st: [ValEntry],
+  def_id: DefId,
+  overloadable: bool,
+) -> LexicalEnv {
+  was_empty = st.len == 0;
+  created = overload_new_list(env.overloads, def_id);
+  next_st = st.push(val_entry_new(scope, created[1], created[2], overloadable));
+  next_vis = if was_empty then sym_set_insert(env.visible_val_syms, name) else env.visible_val_syms;
+  next_pending = if was_empty && env.has_val_spelling { env.pending_val_spelling.push(name) } else {
+    env.pending_val_spelling
+  };
+  env with {
+    overloads = created[0],
+    val_stacks = env.val_stacks.set(name.raw, next_st),
+    trail = env.trail.push(#trailValue(name)),
+    visible_val_syms = next_vis,
+    pending_val_spelling = next_pending,
+  }
+}
+
+/// Binds a selectively imported value into the current scope tier.
+///
+/// Merges overloadable functions and defers non-function same-tier conflicts to use sites.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [name]: Local binding name introduced by the import.
+/// - [def_id]: Imported `DefId`.
+/// - [span]: Import item source span.
+/// - [overloadable]: `true` when the imported definition is overloadable.
+///
+/// ## Returns
+/// `BindResult` with updated environment or `#errAmbiguousName` on unit-alias collision.
+env_bind_selective_value(
+  env: LexicalEnv,
+  name: SymId,
+  def_id: DefId,
+  span: Span,
+  overloadable: bool,
+) -> BindResult {
+  scope = env_current_scope(env);
+  unit_clash = match env.unit_stacks.get(name.raw) {
+    #notFound -> false,
+    ust -> if ust.len == 0 { false } else {
+      (ust[ust.len - 1]
+        else #outOfBounds -> UnitAliasEntry(
+          scope: ScopeId(raw: -1),
+          unit: UnitId(raw: 0),
+          span: span_synthetic(),
+        )).scope.raw
+        == scope.raw
+    },
+  };
+  if unit_clash {
+    #bindErr(env, #errAmbiguousName(ErrAmbiguousName(name:, span:, candidates: [def_id])))
+  } else {
+    empty_v: [ValEntry] = [];
+    st: [ValEntry] = env.val_stacks.get(name.raw) else #notFound -> empty_v;
+    if st.len > 0 {
+      top_idx = st.len - 1;
+      top = st[top_idx] else #outOfBounds -> val_entry_new(ScopeId(raw: -1), 0, 0, false);
+      if top.scope.raw == scope.raw {
+        cur_sl = overload_list_slice(env.overloads, top.list_id, top.len);
+        match binary_search_int(cur_sl, def_id.raw) {
+          #found(_) -> #bindOk(env),
+          #insertAt(_) -> {
+            app = overload_append_or_fork(env.overloads, top.list_id, top.len, def_id);
+            keep_ov = overloadable && top.overloadable && !top.ambiguous;
+            upd = ValEntry(
+              scope: top.scope,
+              list_id: app[1],
+              len: app[2],
+              overloadable: if keep_ov then top.overloadable else false,
+              ambiguous: if keep_ov then top.ambiguous else true,
+              cached_overload: -1,
+            );
+            next_st = st.set(top_idx, upd) else #outOfBounds -> [];
+            #bindOk(env with { overloads = app[0], val_stacks = env.val_stacks.set(name.raw, next_st) })
+          },
+        }
+      } else if overloadable
+        && top.overloadable
+        && !top.ambiguous
+        && can_merge_cross_scope_overloads(env.scopes, env.defs, env.overloads, top, scope) {
+        app = overload_append_or_fork(env.overloads, top.list_id, top.len, def_id);
+        next_st = st.push(val_entry_new(scope, app[1], app[2], true));
+        #bindOk(
+          env with {
+            overloads = app[0],
+            val_stacks = env.val_stacks.set(name.raw, next_st),
+            trail = env.trail.push(#trailValue(name)),
+          },
+        )
+      } else { #bindOk(push_selective_val_fresh(env, name, scope, st, def_id, overloadable)) }
+    } else { #bindOk(push_selective_val_fresh(env, name, scope, st, def_id, overloadable)) }
+  }
+}
+
+/// Returns `true` when [defs] already contains [target].
+///
+/// ## Params
+/// - [defs]: Candidate `DefId` array.
+/// - [target]: Target `DefId`.
+///
+/// ## Returns
+/// `true` if found.
+local defs_contains(defs: [DefId], target: DefId) -> bool = loop i {
+  initial .found = false;
+  while i < defs.len && !found;
+  d = defs[i] else #outOfBounds -> DefId(raw: -1);
+  if d.raw == target.raw {
+    found' = true;
+  };
+}.found;
+
+/// Binds a selectively imported type into the current tier, deferring conflicts to use sites.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [name]: Local binding symbol.
+/// - [def_id]: Imported type `DefId`.
+///
+/// ## Returns
+/// Updated `LexicalEnv`.
+env_bind_selective_type(env: LexicalEnv, name: SymId, def_id: DefId) -> LexicalEnv {
+  scope = env_current_scope(env);
+  empty_t: [TyEntry] = [];
+  st: [TyEntry] = env.ty_stacks.get(name.raw) else #notFound -> empty_t;
+  same_tier = if st.len == 0 { false } else {
+    top: TyEntry = st[st.len - 1] else #outOfBounds -> dummy_ty_entry();
+    top.scope.raw == scope.raw
+  };
+  if same_tier {
+    top_idx = st.len - 1;
+    top: TyEntry = st[top_idx] else #outOfBounds -> dummy_ty_entry();
+    ambs: [DefId] = top.ambiguous_defs;
+    if top.def.raw == def_id.raw || defs_contains(ambs, def_id) { env } else {
+      amb0: [DefId] = if ambs.len == 0 then [top.def] else ambs;
+      upd = top with { ambiguous_defs = amb0.push(def_id) };
+      next_st = st.set(top_idx, upd) else #outOfBounds -> [];
+      env with { ty_stacks = env.ty_stacks.set(name.raw, next_st) }
+    }
+  } else {
+    was_empty = st.len == 0;
+    next_st = st.push(TyEntry(scope:, def: def_id, ambiguous_defs: []));
+    next_vis = if was_empty then sym_set_insert(env.visible_ty_syms, name) else env.visible_ty_syms;
+    next_pending = if was_empty && env.has_ty_spelling { env.pending_ty_spelling.push(name) } else {
+      env.pending_ty_spelling
+    };
+    env with {
+      ty_stacks = env.ty_stacks.set(name.raw, next_st),
+      trail = env.trail.push(#trailType(name)),
+      visible_ty_syms = next_vis,
+      pending_ty_spelling = next_pending,
+    }
+  }
+}
+
+/// Resolves [name] in the value namespace, exposing deferred selective-import ambiguity.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [name]: Value symbol.
+///
+/// ## Returns
+/// [CheckedValLookup].
+env_lookup_value_checked(env: LexicalEnv, name: SymId) -> CheckedValLookup {
+  is_amb = match env.val_stacks.get(name.raw) {
+    #notFound -> false,
+    st -> if st.len == 0 { false } else {
+      (st[st.len - 1] else #outOfBounds -> val_entry_new(ScopeId(raw: 0), 0, 0, false)).ambiguous
+    },
+  };
+  if is_amb {
+    empty_v: [ValEntry] = [];
+    st: [ValEntry] = env.val_stacks.get(name.raw) else #notFound -> empty_v;
+    top = st[st.len - 1] else #outOfBounds -> val_entry_new(ScopeId(raw: 0), 0, 0, false);
+    #checkedValAmbig(env, raws_to_def_ids(overload_list_slice(env.overloads, top.list_id, top.len)))
+  } else {
+    res = env_lookup_value(env, name);
+    match res[1] { #none -> #checkedValNone(res[0]), r -> #checkedValFound(res[0], r) }
+  }
+}
+
+/// Resolves [name] in the type namespace, exposing deferred selective-import ambiguity.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [name]: Type symbol.
+///
+/// ## Returns
+/// [CheckedTyLookup].
+env_lookup_type_checked(env: LexicalEnv, name: SymId) -> CheckedTyLookup = match env.ty_stacks.get(name.raw) {
+  #notFound -> #checkedTyNone,
+  st -> if st.len == 0 { #checkedTyNone } else {
+    top: TyEntry = st[st.len - 1] else #outOfBounds -> dummy_ty_entry();
+    ambs: [DefId] = top.ambiguous_defs;
+    if ambs.len > 0 {
+      raws = loop i {
+        initial .out: [int] = [];
+        while i < ambs.len;
+        d = ambs[i] else #outOfBounds -> DefId(raw: 0);
+        out' = out.push(d.raw);
+      }.out;
+      #checkedTyAmbig(raws_to_def_ids(sort_dedup_ints(raws)))
+    } else { #checkedTyFound(top.def) }
+  },
+};
+
+/// Returns `true` if [name] is currently bound as a non-prelude value/local/param.
+///
+/// ## Params
+/// - [env]: Active `LexicalEnv`.
+/// - [name]: Value symbol.
+///
+/// ## Returns
+/// `true` iff top entry lives in a non-prelude scope and contains a non-prelude def.
+env_has_non_prelude_value(env: LexicalEnv, name: SymId) -> bool = match env.val_stacks.get(name.raw) {
+  #notFound -> false,
+  st -> if st.len == 0 { false } else {
+    top = st[st.len - 1] else #outOfBounds -> val_entry_new(ScopeId(raw: -1), 0, 0, false);
+    non_prelude_scope = if top.scope.raw < 0 || top.scope.raw >= env.scopes.len { false } else {
+      sc: Scope = env.scopes[top.scope.raw] else #outOfBounds -> dummy_scope();
+      match sc.kind { #skPrelude -> false, _ -> true }
+    };
+    if !non_prelude_scope { false } else {
+      sl = overload_list_slice(env.overloads, top.list_id, top.len);
+      loop {
+        initial idx = sl.len;
+        initial .found = false;
+        while idx > 0 && !found;
+        ni = idx - 1;
+        d_raw = get_int(sl, ni, -1);
+        // As in Rust, a def ID outside `defs` has no `Prelude` kind, so it counts as non-prelude.
+        is_p = if d_raw < 0 || d_raw >= env.defs.len { false } else {
+          info = env.defs[d_raw] else #outOfBounds -> dummy_def_info();
+          match info.kind { #dkPrelude(_) -> true, _ -> false }
+        };
+        if !is_p {
+          found' = true;
+        };
+        idx' = ni;
+      }.found
+    }
+  },
+};

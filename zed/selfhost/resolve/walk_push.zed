@@ -1,0 +1,327 @@
+//! Pure LIFO worklist push helpers for expressions, calls, blocks, bindings, and patterns
+//! (`zed/selfhost/resolve/`).
+//!
+//! Mirrors the expression, call-argument, record-field, block, binding, and pattern worklist schedulers from
+//! `crates/zed-resolve/src/walk_expr.rs` and `crates/zed-resolve/src/walk_aux.rs` 1-to-1.
+//! Generation/control-flow schedulers live in `walk_push_gen.zed`.
+
+import resolve.deps.arr.{get_int};
+
+import resolve.deps.ast_expr.{AstFieldUpdate, AstRecordField};
+
+import resolve.deps.ast_ops.{AstAnnot, AstCallArg, BindTarget};
+
+import resolve.deps.ast_ty.{AstPatField};
+
+import resolve.deps.intern.{SymId};
+
+import resolve.walk_ctx.{PunSite, Work, WorkBindLocal, WorkBindPatVar, WorkResolvePun};
+
+import span.types.{Span, span_synthetic};
+
+/// Appends one `Work` item onto [work], keeping the array type strictly `[Work]`.
+///
+/// ## Params
+/// - [work]: Active worklist stack.
+/// - [item]: Work item to push.
+///
+/// ## Returns
+/// Updated `[Work]` stack.
+wpush(work: [Work], item: Work) -> [Work] = work.push(item);
+
+/// Pushes every expression ID in [items] onto [work] in reverse order (LIFO left-to-right).
+///
+/// ## Params
+/// - [items]: Raw `ExprId` list in source order.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated worklist stack.
+push_exprs_rev(items: [int], work: [Work]) -> [Work] = loop {
+  initial idx = items.len;
+  initial .w: [Work] = work;
+  while idx > 0;
+  ni = idx - 1;
+  w' = wpush(w, #workExpr(get_int(items, ni, 0)));
+  idx' = ni;
+}.w;
+
+/// Pushes [lhs] then [rhs] in source order (pushing [rhs] first onto LIFO [work]).
+///
+/// ## Params
+/// - [lhs]: Left operand `ExprId`.
+/// - [rhs]: Right operand `ExprId`.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated worklist stack.
+push_pair(lhs: int, rhs: int, work: [Work]) -> [Work] = wpush(wpush(work, #workExpr(rhs)), #workExpr(lhs));
+
+/// Pushes [first] and optional [second] (`>= 0`) onto LIFO [work] in source order.
+///
+/// ## Params
+/// - [first]: Primary `ExprId`.
+/// - [second]: Optional secondary `ExprId` (`-1` when absent).
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated worklist stack.
+push_opt_pair(first: int, second: int, work: [Work]) -> [Work] {
+  w1: [Work] = if second >= 0 then wpush(work, #workExpr(second)) else work;
+  wpush(w1, #workExpr(first))
+}
+
+/// Returns a synthetic `AstCallArg` fallback for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `AstCallArg`.
+local dummy_call_arg() -> AstCallArg = AstCallArg(label: #none, value: -1, span: span_synthetic());
+
+/// Schedules call or annotation arguments onto [work], including punned shorthand lookups.
+///
+/// When [call_id] is non-negative, punned `label:` arguments record `#punCallArg(call_id, idx)`; when
+/// [call_id] is `-1`, punned arguments inside annotations use `#punAnnot`.
+///
+/// ## Params
+/// - [call_id]: Owning call `ExprId` (`-1` for annotations).
+/// - [args]: Argument list in source order.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated worklist stack.
+push_call_args(call_id: int, args: [AstCallArg], work: [Work]) -> [Work] = loop {
+  initial idx = args.len;
+  initial .w: [Work] = work;
+  while idx > 0;
+  ni = idx - 1;
+  arg: AstCallArg = args[ni] else #outOfBounds -> dummy_call_arg();
+  // Explicit value expression takes precedence over punned label shorthand.
+  if arg.value >= 0 {
+    w' = wpush(w, #workExpr(arg.value));
+  } else {
+    w' = match arg.label {
+      #none -> w,
+      lbl -> {
+        site: PunSite = if call_id >= 0 then #punCallArg(call_id, ni) else #punAnnot;
+        wpush(w, #workResolvePun(WorkResolvePun(site:, name: lbl, span: arg.span)))
+      },
+    };
+  };
+  idx' = ni;
+}.w;
+
+/// Schedules argument expressions for annotation [annot] onto [work].
+///
+/// ## Params
+/// - [annot]: Annotation node.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated worklist stack.
+push_annot_args(annot: AstAnnot, work: [Work]) -> [Work] = push_call_args(-1, annot.args, work);
+
+/// Schedules a call expression: resolves [callee], then [args], then propagates callee handle.
+///
+/// ## Params
+/// - [call_id]: Call expression `ExprId`.
+/// - [callee]: Callee expression `ExprId`.
+/// - [args]: Call argument list.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated worklist stack.
+push_call(call_id: int, callee: int, args: [AstCallArg], work: [Work]) -> [Work] {
+  w1 = wpush(work, #workPropagateCall(call_id, callee));
+  w2 = push_call_args(call_id, args, w1);
+  wpush(w2, #workExpr(callee))
+}
+
+/// Returns a synthetic `AstRecordField` fallback for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `AstRecordField`.
+local dummy_record_field() -> AstRecordField = AstRecordField(
+  name: SymId(raw: 0),
+  value: -1,
+  span: span_synthetic(),
+);
+
+/// Schedules record literal fields onto [work], including punned field lookups.
+///
+/// ## Params
+/// - [expr_id]: Enclosing record expression `ExprId`.
+/// - [fields]: Record literal fields in source order.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated worklist stack.
+push_record_fields(expr_id: int, fields: [AstRecordField], work: [Work]) -> [Work] = loop {
+  initial idx = fields.len;
+  initial .w: [Work] = work;
+  while idx > 0;
+  ni = idx - 1;
+  fld: AstRecordField = fields[ni] else #outOfBounds -> dummy_record_field();
+  if fld.value >= 0 {
+    w' = wpush(w, #workExpr(fld.value));
+  } else {
+    site: PunSite = #punRecordField(expr_id, ni);
+    w' = wpush(w, #workResolvePun(WorkResolvePun(site:, name: fld.name, span: fld.span)));
+  };
+  idx' = ni;
+}.w;
+
+/// Schedules block body statements, optional tail expression, and closing `#workExitScope`.
+///
+/// ## Params
+/// - [stmts]: Block statement IDs in source order.
+/// - [tail]: Optional tail `ExprId` (`-1` when absent).
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated worklist stack.
+push_block(stmts: [int], tail: int, work: [Work]) -> [Work] {
+  w1 = wpush(work, #workExitScope);
+  w2: [Work] = if tail >= 0 then wpush(w1, #workExpr(tail)) else w1;
+  loop {
+    initial idx = stmts.len;
+    initial .w: [Work] = w2;
+    while idx > 0;
+    ni = idx - 1;
+    w' = wpush(w, #workStmt(get_int(stmts, ni, 0)));
+    idx' = ni;
+  }.w
+}
+
+/// Schedules an `if` conditional in source order (`cond`, `then_branch`, optional `else_branch`).
+///
+/// ## Params
+/// - [cond]: Condition `ExprId`.
+/// - [then_branch]: Then-branch `ExprId`.
+/// - [else_branch]: Optional else-branch `ExprId` (`-1` when absent).
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated worklist stack.
+push_if(cond: int, then_branch: int, else_branch: int, work: [Work]) -> [Work] {
+  w1: [Work] = if else_branch >= 0 then wpush(work, #workExpr(else_branch)) else work;
+  wpush(wpush(w1, #workExpr(then_branch)), #workExpr(cond))
+}
+
+/// Returns a synthetic `AstFieldUpdate` fallback for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `AstFieldUpdate`.
+local dummy_field_update() -> AstFieldUpdate = AstFieldUpdate(path: [], value: 0);
+
+/// Schedules a functional record `with` update (`base`, then each update value in source order).
+///
+/// ## Params
+/// - [base]: Base record `ExprId`.
+/// - [updates]: Field updates in source order.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated worklist stack.
+push_with(base: int, updates: [AstFieldUpdate], work: [Work]) -> [Work] {
+  w1 = loop {
+    initial idx = updates.len;
+    initial .w: [Work] = work;
+    while idx > 0;
+    ni = idx - 1;
+    upd: AstFieldUpdate = updates[ni] else #outOfBounds -> dummy_field_update();
+    w' = wpush(w, #workExpr(upd.value));
+    idx' = ni;
+  }.w;
+  wpush(w1, #workExpr(base))
+}
+
+/// Schedules legacy/top-level `Decl::Bind` type annotation, value expression, and local targets.
+///
+/// ## Params
+/// - [targets]: Binding targets in source order.
+/// - [ty]: Optional annotation `TypeId` (`-1` when absent).
+/// - [value]: Initializer `ExprId`.
+/// - [is_top]: `true` when already pre-declared in Pass 1 at unit top level.
+/// - [span]: Declaration source span.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated worklist stack.
+push_bind_decl(targets: [BindTarget], ty: int, value: int, is_top: bool, span: Span, work: [Work]) -> [Work] {
+  w1: [Work] = if !is_top {
+    loop {
+      initial idx = targets.len;
+      initial .w: [Work] = work;
+      while idx > 0;
+      ni = idx - 1;
+      t: BindTarget = targets[ni] else #outOfBounds -> #bindWild;
+      w' = wpush(w, #workBindLocal(WorkBindLocal(target: t, span:, must_read: true)));
+      idx' = ni;
+    }.w
+  } else { work };
+  w2 = wpush(w1, #workExpr(value));
+  if ty >= 0 then wpush(w2, #workType(ty)) else w2
+}
+
+/// Schedules a slice of pattern IDs onto [work] in source order.
+///
+/// ## Params
+/// - [pats]: Raw `PatId` list.
+/// - [allow_or_rebind]: Whether duplicate pattern bindings inside `Or` arms are allowed.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated worklist stack.
+push_pat_slice(pats: [int], allow_or_rebind: bool, work: [Work]) -> [Work] = loop {
+  initial idx = pats.len;
+  initial .w: [Work] = work;
+  while idx > 0;
+  ni = idx - 1;
+  w' = wpush(w, #workPat(get_int(pats, ni, 0), allow_or_rebind));
+  idx' = ni;
+}.w;
+
+/// Schedules a single pattern variable binding onto [work].
+///
+/// ## Params
+/// - [pat_id]: Owning `PatId` raw index (`-1` when absent).
+/// - [name]: Variable name symbol.
+/// - [span]: Binding site span.
+/// - [allow_or_rebind]: `true` inside non-first `Or` pattern alternatives.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated worklist stack.
+push_pat_var(pat_id: int, name: SymId, span: Span, allow_or_rebind: bool, work: [Work]) -> [Work] = wpush(
+  work,
+  #workBindPatVar(WorkBindPatVar(pat_id:, name:, span:, allow_or_rebind:)),
+);
+
+/// Returns a synthetic `AstPatField` fallback for impossible `#outOfBounds` guards.
+///
+/// ## Returns
+/// Synthetic `AstPatField`.
+local dummy_pat_field() -> AstPatField = AstPatField(name: SymId(raw: 0), pat: -1, span: span_synthetic());
+
+/// Schedules named record/struct/atom pattern fields onto [work] in source order.
+///
+/// ## Params
+/// - [fields]: Pattern field entries.
+/// - [allow_or_rebind]: `true` inside non-first `Or` pattern alternatives.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// Updated worklist stack.
+push_pat_fields(fields: [AstPatField], allow_or_rebind: bool, work: [Work]) -> [Work] = loop {
+  initial idx = fields.len;
+  initial .w: [Work] = work;
+  while idx > 0;
+  ni = idx - 1;
+  f: AstPatField = fields[ni] else #outOfBounds -> dummy_pat_field();
+  if f.pat >= 0 {
+    w' = wpush(w, #workPat(f.pat, allow_or_rebind));
+  } else {
+    w' = push_pat_var(-1, f.name, f.span, allow_or_rebind, w);
+  };
+  idx' = ni;
+}.w;

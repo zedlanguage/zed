@@ -1,0 +1,179 @@
+//! Contiguous UTF-8 string interner and deterministic dense symbol set.
+//!
+//! Mirrors `crates/zed-intern/src/{interner,sym_set}.rs`: provides [SymId], [StringInterner], and [SymSet]
+//! with `O(1)` membership, insert, and remove, and deterministic ascending iteration order.
+//!
+//! Temporary Wave-1 model of `crates/zed-intern`: the coordinator approved it as a declared temporary module
+//! until the pure-Zed `zed-intern` port lands on `main`. Wave-2 deletes this file and imports the real port
+//! instead.
+
+import resolve.deps.arr.{get_str};
+
+import resolve.deps.sort.{sort_dedup_ints};
+
+/// Compact interned identifier handle (`SymId`).
+///
+/// ## Fields
+/// - [raw]: Zero-based sequential interner table index.
+struct SymId { raw: int }
+
+/// Contiguous string interner mapping unique UTF-8 strings to sequential [SymId]s.
+///
+/// ## Fields
+/// - [strings]: Dense table indexed by `SymId.raw`.
+/// - [lookup]: Reverse map from string text to raw symbol index.
+struct StringInterner { strings: [Utf8String], lookup: Map(Utf8String, int) }
+
+/// Symbol membership set with `O(1)` membership check, insert, and remove, and deterministic order.
+///
+/// ## Fields
+/// - [members]: Hash set of raw symbol IDs; the only membership structure.
+/// - [ordered]: Append-only insertion log of raw symbol IDs. It may hold removed or repeated IDs; read the
+///   ascending members with [sym_set_sorted].
+struct SymSet { members: Set(int), ordered: [int] }
+
+/// Constructs a [SymId] from raw integer index [raw].
+///
+/// ## Params
+/// - [raw]: Zero-based interner index.
+///
+/// ## Returns
+/// [SymId] wrapping [raw].
+sym_id(raw: int) -> SymId = SymId(raw:);
+
+/// Creates an empty [StringInterner].
+///
+/// ## Returns
+/// Empty interner with zero entries.
+interner_new() -> StringInterner = StringInterner(strings: [], lookup: Map());
+
+/// Returns the number of interned symbols in [it].
+///
+/// ## Params
+/// - [it]: Interner to inspect.
+///
+/// ## Returns
+/// Total interned symbol count.
+interner_len(it: StringInterner) -> int = it.strings.len;
+
+/// Interns [text] into [it], returning `(updated_interner, sym)`.
+///
+/// ## Params
+/// - [it]: Active interner.
+/// - [text]: UTF-8 string to intern.
+///
+/// ## Returns
+/// Pair of updated [StringInterner] and canonical [SymId].
+interner_intern(it: StringInterner, text: Utf8String) -> (StringInterner, SymId) = match it.lookup.get(text) {
+  #notFound -> {
+    id = it.strings.len;
+    next = it with { strings = it.strings.push(text), lookup = it.lookup.set(text, id) };
+    (next, SymId(raw: id))
+  },
+  raw -> (it, SymId(raw:)),
+};
+
+/// Looks up [text] in [it] without mutating, returning `[#none]` if absent.
+///
+/// ## Params
+/// - [it]: Interner to query.
+/// - [text]: Candidate string.
+///
+/// ## Returns
+/// Existing [SymId], or `[#none]`.
+interner_get(it: StringInterner, text: Utf8String) -> SymId | #none = match it.lookup.get(text) {
+  #notFound -> #none,
+  raw -> SymId(raw:),
+};
+
+/// Resolves [sym] back to its UTF-8 string, or `[#none]` if out of bounds.
+///
+/// ## Params
+/// - [it]: Interner owning [sym].
+/// - [sym]: Symbol handle.
+///
+/// ## Returns
+/// Interned string, or `[#none]`.
+interner_resolve(it: StringInterner, sym: SymId) -> Utf8String | #none = if sym.raw < 0
+  || sym.raw >= it.strings.len { #none } else { it.strings[sym.raw] else #outOfBounds -> #none };
+
+/// Resolves [sym] to its string text, returning `""` when missing.
+///
+/// ## Params
+/// - [it]: Interner owning [sym].
+/// - [sym]: Symbol handle.
+///
+/// ## Returns
+/// Interned string, or empty string on invalid handle.
+interner_resolve_or_empty(it: StringInterner, sym: SymId) -> Utf8String = get_str(it.strings, sym.raw, "");
+
+/// Creates an empty [SymSet].
+///
+/// ## Returns
+/// Empty symbol set.
+sym_set_new() -> SymSet = SymSet(members: Set(), ordered: []);
+
+/// Returns `true` iff [sym] belongs to [s] in `O(1)`.
+///
+/// ## Params
+/// - [s]: Symbol set.
+/// - [sym]: Target symbol handle.
+///
+/// ## Returns
+/// Membership boolean.
+sym_set_contains(s: SymSet, sym: SymId) -> bool = s.members.contains(sym.raw);
+
+/// Inserts [sym] into [s] in `O(1)`, appending it to the insertion log.
+///
+/// ## Params
+/// - [s]: Active symbol set.
+/// - [sym]: Symbol handle to insert.
+///
+/// ## Returns
+/// Updated [SymSet].
+sym_set_insert(s: SymSet, sym: SymId) -> SymSet = if s.members.contains(sym.raw) { s } else {
+  SymSet(members: s.members.insert(sym.raw), ordered: s.ordered.push(sym.raw))
+};
+
+/// Removes [sym] from [s] in `O(1)` if present (the insertion log keeps its stale entry).
+///
+/// ## Params
+/// - [s]: Active symbol set.
+/// - [sym]: Symbol handle to remove.
+///
+/// ## Returns
+/// Updated [SymSet].
+sym_set_remove(s: SymSet, sym: SymId) -> SymSet = if !s.members.contains(sym.raw) { s } else {
+  SymSet(members: s.members.remove(sym.raw), ordered: s.ordered)
+};
+
+/// Returns the number of symbols in [s].
+///
+/// ## Params
+/// - [s]: Symbol set.
+///
+/// ## Returns
+/// Cardinality of [s].
+sym_set_len(s: SymSet) -> int = s.members.len;
+
+/// Returns the raw IDs of the current members of [s] in ascending order.
+///
+/// Costs `O(k log k)` for an insertion log of length `k`, matching the ascending iteration of Rust
+/// `SymSet::iter`.
+///
+/// ## Params
+/// - [s]: Symbol set.
+///
+/// ## Returns
+/// Sorted, duplicate-free raw IDs of the members of [s].
+sym_set_sorted(s: SymSet) -> [int] = sort_dedup_ints(
+  loop i {
+    // Keep only log entries that are still members.
+    initial .out: [int] = [];
+    while i < s.ordered.len;
+    x = s.ordered[i] else #outOfBounds -> -1;
+    if s.members.contains(x) {
+      out' = out.push(x);
+    };
+  }.out,
+);
