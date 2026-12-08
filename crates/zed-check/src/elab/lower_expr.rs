@@ -115,6 +115,10 @@ fn run_step(
             finish_return_stmt(ctx, count, fact, span, vals);
             Ok(())
         }
+        LowerStep::FinishPortPush(port, span) => {
+            crate::elab::block_elab::stdio_push::finish_zir_port_push(ctx, port, span, vals);
+            Ok(())
+        }
         LowerStep::Record(rs) => run_record_step(ctx, rs, work, vals),
         LowerStep::Coll(cs) => crate::elab::lower_expr_coll::run_coll_step(ctx, cs, vals),
         LowerStep::Remap(rs) => crate::elab::lower_remap::run_remap_step(ctx, *rs, vals),

@@ -10,6 +10,7 @@ mod kfor_ops;
 mod kfor_wrap;
 pub(crate) mod kloop;
 mod resolve_check;
+pub(crate) mod stdio_push;
 pub(crate) mod ty_cache;
 pub(crate) mod zloop;
 

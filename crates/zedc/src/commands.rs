@@ -1,14 +1,93 @@
 //! Subcommand helpers for `zedc` (`fmt`, `test`, `replay`, and shared I/O).
 
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use zed_driver::{
-    AotOutputMode, FormatFileStatus, OptLevel, PackageConfig, PortCaps, ReplayLog, RunConfig,
-    compile_workspace_file, format_path, replay_jit, run_tests_file,
+    AotOutputMode, FormatFileStatus, JsonWriter, OptLevel, PackageConfig, PortCaps, ReplayLog,
+    RunConfig, SyntaxMode, compile_workspace_file, format_path, replay_jit, run_tests_file,
 };
+
+/// Carries a non-zero exit code from a `main(m: MainArgs)` program executed via
+/// `zedc run` so `zedc` propagates it silently without an extra `Error:` prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CliExitCode(pub(crate) u8);
+
+impl std::fmt::Display for CliExitCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "program exited with status {}", self.0)
+    }
+}
+
+impl std::error::Error for CliExitCode {}
+
+pub(crate) fn format_json_error_payload(msg: &str) -> String {
+    let trimmed = msg.trim();
+    let looks_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+    if looks_json {
+        return trimmed.to_owned();
+    }
+    let mut w = JsonWriter::with_capacity(96 + trimmed.len());
+    w.begin_obj();
+    w.field_str("schema", "zedc.error.v1");
+    w.field_str("error", trimmed);
+    w.end_obj();
+    w.finish()
+}
+
+pub(crate) fn normalize_top_level_format_args(
+    args: impl IntoIterator<Item = OsString>,
+) -> Vec<OsString> {
+    let raw: Vec<OsString> = args.into_iter().collect();
+    if raw.len() < 2 {
+        return raw;
+    }
+    let first = raw[1].to_str();
+    if first == Some("--format") {
+        let mut out = Vec::with_capacity(raw.len());
+        out.push(raw[0].clone());
+        out.push(OsString::from("fmt"));
+        out.extend_from_slice(&raw[2..]);
+        return out;
+    }
+    if let Some(rest) = first.and_then(|s| s.strip_prefix("--format=")) {
+        let mut out = Vec::with_capacity(raw.len() + 1);
+        out.push(raw[0].clone());
+        out.push(OsString::from("fmt"));
+        if !rest.is_empty() {
+            out.push(OsString::from(rest));
+        }
+        out.extend_from_slice(&raw[2..]);
+        return out;
+    }
+    if first == Some("--check") {
+        let second = raw.get(2).and_then(|s| s.to_str());
+        if second == Some("--format") {
+            let mut out = Vec::with_capacity(raw.len());
+            out.push(raw[0].clone());
+            out.push(OsString::from("fmt"));
+            out.push(OsString::from("--check"));
+            out.extend_from_slice(&raw[3..]);
+            return out;
+        }
+        if let Some(rest) = second.and_then(|s| s.strip_prefix("--format=")) {
+            let mut out = Vec::with_capacity(raw.len() + 1);
+            out.push(raw[0].clone());
+            out.push(OsString::from("fmt"));
+            out.push(OsString::from("--check"));
+            if !rest.is_empty() {
+                out.push(OsString::from(rest));
+            }
+            out.extend_from_slice(&raw[3..]);
+            return out;
+        }
+    }
+    raw
+}
 
 pub(crate) struct RunArgs<'a> {
     pub(crate) file: &'a Path,
@@ -18,6 +97,8 @@ pub(crate) struct RunArgs<'a> {
     pub(crate) enable_proof_opts: bool,
     pub(crate) remarks: Option<&'a str>,
     pub(crate) deny_warnings: bool,
+    pub(crate) syntax_mode: SyntaxMode,
+    pub(crate) cli_args: &'a [String],
 }
 
 pub(crate) struct BuildArgs<'a> {
@@ -31,6 +112,7 @@ pub(crate) struct BuildArgs<'a> {
     pub(crate) remarks: Option<&'a str>,
     pub(crate) deny_warnings: bool,
     pub(crate) cpu_tiers: Option<&'a str>,
+    pub(crate) syntax_mode: SyntaxMode,
 }
 
 pub(crate) fn read_source(file: &Path) -> Result<(String, String)> {

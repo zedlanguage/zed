@@ -7,9 +7,44 @@ use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_resolve::{DefId, DefKind, PreludeConfig, ResolvedUnit};
 use zed_span::Span;
-use zed_types::TypeId;
+use zed_types::{TypeArena, TypeId};
 
 use crate::env::{FnSig, ParamSig, TypeEnv};
+
+/// Builds the canonical structural record type for prelude `MainArgs`
+/// (`design/03-06 §6.4`) and pre-interns its five capability field names.
+#[must_use]
+pub fn make_main_args_type(arena: &mut TypeArena, interner: &mut Interner) -> TypeId {
+    let str_ty = arena.str_ty;
+    let str_arr = arena.array(str_ty);
+    let env_map = arena.map(str_ty, str_ty);
+    arena.record([
+        (interner.intern("args"), str_arr),
+        (interner.intern("env"), env_map),
+        (interner.intern("stderr"), str_arr),
+        (interner.intern("stdin"), str_arr),
+        (interner.intern("stdout"), str_arr),
+    ])
+}
+
+/// Lowers prelude named structural types (`IntervalSet`, `MainArgs`) when not
+/// shadowed by a user `struct` or `type` declaration.
+pub(crate) fn lower_prelude_named_type(
+    env: &mut TypeEnv,
+    name: &str,
+    is_user_def: bool,
+    span: Span,
+) -> Option<TypeId> {
+    if let Some(ty) = crate::interval_set::lower_interval_set_named_type(env, name, span) {
+        return Some(ty);
+    }
+    if name == "MainArgs" && !is_user_def {
+        env.resolved_builtin_spans.insert(span);
+        Some(env.main_args_ty)
+    } else {
+        None
+    }
+}
 
 /// Builds the standard prelude augmented with built-in collection type names
 /// (`Map`, `Set`, `Range`, `Vec`), constructors (`Map`, `Set`, `Bytes`), and

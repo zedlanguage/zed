@@ -271,6 +271,7 @@ pub(crate) enum LowerStep {
     FinishStringInterp(crate::elab::lower_interp::ZirInterpStep),
     DiscardGuard(Box<crate::elab::lower_discard::DiscardGuardStep>),
     FinishMustConsume(SymId, Span),
+    FinishPortPush(SymId, Span),
 }
 
 pub(crate) struct ZirLowerer<'a> {
@@ -297,6 +298,7 @@ pub(crate) struct ZirLowerer<'a> {
     pub(crate) non_tail_depth: u32,
     pub(crate) overload_alias_defs: FastHashSet<DefId>,
     pub(crate) must_consume_seeds: Vec<(ValueId, SymId)>,
+    pub(crate) port_states: FastHashMap<(RegionId, SymId), ValueId>,
     pub(crate) ty_cache: TypeFactCache,
     pub(crate) first_err: Option<ElabError>,
 }
@@ -332,6 +334,7 @@ impl<'a> ZirLowerer<'a> {
             non_tail_depth: 0,
             overload_alias_defs: FastHashSet::default(),
             must_consume_seeds: Vec::new(),
+            port_states: FastHashMap::default(),
             ty_cache: TypeFactCache::new(),
             first_err: None,
         }
@@ -432,18 +435,15 @@ pub(crate) fn emit_float_lit(
     vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
     let raw = ctx.interner.resolve(sym).unwrap_or("");
-    let (val, kind) = parse_float_lexeme(raw, false).ok_or(ElabError::InvalidLiteral {
-        kind: "float",
-        span,
-    })?;
+    let err = |kind| ElabError::InvalidLiteral { kind, span };
+    let (val, kind) = parse_float_lexeme(raw, false).ok_or_else(|| err("float"))?;
     let c = match kind {
         FloatKind::F64 => ConstVal::F64(CanonF64::new(val)),
         FloatKind::F32 | FloatKind::F16 | FloatKind::Bf16 => {
             ConstVal::F32(CanonF32::new(val as f32))
         }
     };
-    let v = ctx.emit_const(ctx.cur_region, c, fact, span);
-    vals.push(v);
+    vals.push(ctx.emit_const(ctx.cur_region, c, fact, span));
     Ok(())
 }
 
@@ -464,8 +464,7 @@ pub(crate) fn emit_str_lit(
     } else {
         ConstVal::Str(text)
     };
-    let v = ctx.emit_const(ctx.cur_region, c, fact, span);
-    vals.push(v);
+    vals.push(ctx.emit_const(ctx.cur_region, c, fact, span));
     Ok(())
 }
 

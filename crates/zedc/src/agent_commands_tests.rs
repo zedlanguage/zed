@@ -240,6 +240,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         remarks: None,
         deny_warnings: false,
         cpu_tiers: None,
+        dot_assign: false,
     });
     let Err(blocked_err) = blocked_res else {
         return Err(anyhow!("expected TargetBlocker error for --target gpu"));
@@ -260,6 +261,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         remarks: None,
         deny_warnings: false,
         cpu_tiers: None,
+        dot_assign: false,
     })?;
     assert!(cpu_ok.contains("built "));
 
@@ -276,6 +278,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         opt: CliOptLevel::Fast,
         remarks: None,
         deny_warnings: false,
+        dot_assign: false,
     })?;
     assert!(plan.contains("local-control-or-fallback"));
     let default_plan = execute(Command::Check {
@@ -288,6 +291,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         opt: CliOptLevel::Fast,
         remarks: None,
         deny_warnings: false,
+        dot_assign: false,
     })?;
     assert!(default_plan.contains("proof-waiver"));
 

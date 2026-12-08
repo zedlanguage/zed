@@ -4,22 +4,20 @@
 //! PIC ELF `.o` objects with `.rodata` constant pools, an optional C `main` entry
 //! shim invoking `zed_aot_run`, and DWARF5 line-program debug sections.
 
-use cranelift_codegen::ir::{InstBuilder, SourceLoc, types};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use object::{Object, ObjectSection, ObjectSymbol, SectionKind};
 use zed_intern::Interner;
 use zed_rt::PortCaps;
-use zed_span::{SourceMap, Span};
+use zed_span::SourceMap;
 use zed_zir::{ModuleRcPlan, ShareRoots, ShareStats, ZirModule};
 
-use crate::abi_map::{AtomTable, aot_run_sig, declare_rt_symbols, make_sig};
+use crate::abi_map::{AtomTable, declare_rt_symbols};
 use crate::dwarf5::frame::UnwindObjectModule;
 use crate::dwarf5::{DwarfSummary, emit_dwarf5_sections_with_cfi};
+use crate::obj_emit_main::{build_aot_cli_spec, emit_main_shim};
 use crate::proof_opts::{OptStats, analyze_module_opts};
-use crate::ssa_entry::extract_compiled_debug;
-use crate::ssa_lower::{FuncDebugInfo, LowerOpts, lower_module_inner};
+use crate::ssa_lower::{LowerOpts, lower_module_inner};
 use crate::ssa_lower_fuel::FuelLimits;
 use crate::tail_call::prepare_module_with_overrides;
 use crate::{CodegenError, OptLevel, backend_err};
@@ -364,9 +362,14 @@ fn emit_module_object_inner(
             .entry
             .and_then(|fid| lowered.funcs.get(fid).copied())
             .ok_or(CodegenError::MissingEntry)?;
-        if let Some(main_dbg) =
-            emit_main_shim(&mut obj_mod, entry_meta.wrapper_id, entry_meta.span, config)?
-        {
+        let cli_spec = build_aot_cli_spec(zir, rc, entry_meta.zir_id, names);
+        if let Some(main_dbg) = emit_main_shim(
+            &mut obj_mod,
+            entry_meta.wrapper_id,
+            entry_meta.span,
+            cli_spec,
+            config,
+        )? {
             lowered.debug_funcs.push(main_dbg);
         }
     }
@@ -425,65 +428,4 @@ fn define_atoms_rodata<M: Module>(
     atoms_desc.define(atoms.to_le_bytes().to_vec().into_boxed_slice());
     obj_mod.define_data(atoms_did, &atoms_desc)?;
     Ok(atoms_did)
-}
-
-fn emit_main_shim<M: Module>(
-    obj_mod: &mut M,
-    entry_wrapper: cranelift_module::FuncId,
-    entry_span: Span,
-    config: &AotConfig,
-) -> Result<Option<FuncDebugInfo>, CodegenError> {
-    if decode_port_caps(encode_port_caps(&config.port_caps)) != config.port_caps {
-        return Err(CodegenError::UnencodableCaps);
-    }
-    let run_sig = aot_run_sig(obj_mod);
-    let run_id = obj_mod.declare_function("zed_aot_run", Linkage::Import, &run_sig)?;
-
-    let main_sig = make_sig(obj_mod, &[], &[types::I32]);
-    let main_id = obj_mod.declare_function("main", Linkage::Export, &main_sig)?;
-
-    let target_cfg = obj_mod.target_config();
-    let mut ctx = obj_mod.make_context();
-    ctx.func.signature = main_sig;
-    let span_table = if entry_span.is_synthetic() {
-        Vec::new()
-    } else {
-        vec![entry_span]
-    };
-    let mut fb_ctx = FunctionBuilderContext::new();
-    {
-        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
-        if !span_table.is_empty() {
-            builder.set_srcloc(SourceLoc::new(0));
-        }
-        let entry = builder.create_block();
-        builder.switch_to_block(entry);
-        builder.seal_block(entry);
-
-        let wrap_ref = obj_mod.declare_func_in_func(entry_wrapper, builder.func);
-        let run_ref = obj_mod.declare_func_in_func(run_id, builder.func);
-        let entry_addr = builder.ins().func_addr(types::I64, wrap_ref);
-        let stack_v = builder
-            .ins()
-            .iconst(types::I32, i64::from(config.stack_limit));
-        let caps_v = builder
-            .ins()
-            .iconst(types::I32, i64::from(encode_port_caps(&config.port_caps)));
-        let mode_v = builder.ins().iconst(types::I32, config.output_mode as i64);
-        let call = builder
-            .ins()
-            .call(run_ref, &[entry_addr, stack_v, caps_v, mode_v]);
-        let code = builder.inst_results(call)[0];
-        builder.ins().return_(&[code]);
-        builder.finalize(target_cfg);
-    }
-
-    obj_mod.define_function(main_id, &mut ctx)?;
-    let dbg = if config.emit_dwarf {
-        extract_compiled_debug(main_id, "main".to_owned(), entry_span, &span_table, &ctx)
-    } else {
-        None
-    };
-    obj_mod.clear_context(&mut ctx);
-    Ok(dbg)
 }

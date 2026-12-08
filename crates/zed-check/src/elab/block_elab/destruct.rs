@@ -9,11 +9,12 @@ use zed_intern::SymId;
 use zed_kernel::{Term, TermId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    AstArena, BindDestructShape, BindTarget, Decl, DotBindMeta, ExprId, Stmt, StmtId,
+    AstArena, BindDestructShape, BindTarget, Decl, DotBindMeta, ExprId, PushTarget, Stmt, StmtId,
 };
 use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, ValueId, ValueRepr, ZirModule, ZirType};
 
 use crate::elab::ElabError;
+use crate::elab::block_elab::stdio_push::stdio_push_port_sym;
 use crate::elab::kernel_bridge::{KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_flow::gen_loop::{klet, ktuple_get, kvar};
 use crate::elab::kernel_bridge_step::{KBlockItem, KStep};
@@ -253,11 +254,13 @@ pub(crate) fn wrap_kbind(
     )
 }
 
-/// Schedules ZIR lowering for a `Stmt::Push` / `Decl::Push`, evaluating and
-/// discarding the pushed value and binding any acknowledgment target
+/// Schedules ZIR lowering for a `Stmt::Push` / `Decl::Push`, emitting a real
+/// `PortCall { op: PortOp::Push }` for `stdout`/`stderr` targets (or discarding
+/// other push values) and binding any acknowledgment target
 /// (`[.]ack = port <- val;`) to `ConstVal::Unit` in scope afterwards.
 pub(crate) fn push_zir_push_stmt(
     ctx: &mut ZirLowerer<'_>,
+    target: Option<&PushTarget>,
     ack: Option<(SymId, bool)>,
     e: ExprId,
     span: Span,
@@ -279,25 +282,52 @@ pub(crate) fn push_zir_push_stmt(
             name: ack_sym,
         });
     }
-    work.extend([
-        LowerStep::PopDiscard,
-        LowerStep::PopNonTail,
-        LowerStep::EnterExpr(e),
-    ]);
+    let finish = match target.and_then(|t| stdio_push_port_sym(ctx.interner, t)) {
+        Some(port) => LowerStep::FinishPortPush(port, span),
+        None => LowerStep::PopDiscard,
+    };
+    work.extend([finish, LowerStep::PopNonTail, LowerStep::EnterExpr(e)]);
     ctx.non_tail_depth += 1;
 }
 
-/// Schedules `zed-kernel` lowering for a `Stmt::Push` / `Decl::Push`,
-/// evaluating and discarding the pushed value and binding any acknowledgment
-/// target (`[.]ack = port <- val;`) to `Term::Lit(Value::Unit)` afterwards.
+/// Schedules `zed-kernel` lowering for a `Stmt::Push` / `Decl::Push`, emitting
+/// `Term::Port(PortOp::Push)` for `stdout`/`stderr` targets (or discarding
+/// other push values) and binding any acknowledgment target
+/// (`[.]ack = port <- val;`) afterwards.
 pub(crate) fn push_kpush_stmt(
     ctx: &mut KernelLowerer<'_>,
+    target: Option<&PushTarget>,
     ack: Option<(SymId, bool)>,
     e: ExprId,
     span: Span,
     items: &mut Vec<KBlockItem>,
     stmt_chunks: &mut Vec<Vec<KStep>>,
 ) {
+    if let Some(port) = target.and_then(|t| stdio_push_port_sym(ctx.interner, t)) {
+        if let Some((ack_sym, _)) = ack {
+            let synth = ctx.binder_or_fresh(ack_sym, span);
+            stmt_chunks.push(vec![
+                KStep::BindLocalSym {
+                    name: ack_sym,
+                    synth,
+                },
+                KStep::FinishPortPush(port, span),
+                KStep::PopNonTail,
+                KStep::EnterExpr(e),
+                KStep::PushNonTail,
+            ]);
+            items.push(KBlockItem::BindDef { sym: synth, span });
+        } else {
+            items.push(KBlockItem::Discard);
+            stmt_chunks.push(vec![
+                KStep::FinishPortPush(port, span),
+                KStep::PopNonTail,
+                KStep::EnterExpr(e),
+                KStep::PushNonTail,
+            ]);
+        }
+        return;
+    }
     items.push(KBlockItem::Discard);
     let Some((ack_sym, _)) = ack else {
         stmt_chunks.push(vec![

@@ -38,6 +38,7 @@ pub mod intrinsics_driver;
 pub mod live_eval;
 pub mod live_patch;
 pub mod oracle;
+pub mod oracle_cli;
 pub mod oracle_opt;
 mod oracle_port;
 pub mod pin_ops;
@@ -149,6 +150,10 @@ pub use oracle::{
     R3OptOracleReport, inspect_compiled_function, run_r3_opt_differential_oracle,
     verify_differential, verify_native_parity, verify_port_replay_parity,
 };
+pub use oracle_cli::{
+    CliOracleReport, CliRunOutput, alloc_jit_main_args, build_kernel_main_args, entry_arity,
+    run_jit_with_cli_args, verify_cli_differential_with_mode,
+};
 pub use oracle_port::verify_port_replay_with_host;
 pub use pin_ops::{
     PinReport, collect_package_byte_entries, compute_package_bytes_digest, splice_inline_hash_pins,
@@ -227,6 +232,7 @@ pub use zed_resolve::{Capability, GrantPolicy, PackageManifest, PinEntry, PinFil
 pub use zed_rt::{
     DEFAULT_STACK_LIMIT, OwnedWord, PortCaps, ReleaseError, ReplayLog, StdPortHost, WordRef,
 };
+pub use zed_syntax::SyntaxMode;
 
 /// Execution backend selected for `zedc run`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

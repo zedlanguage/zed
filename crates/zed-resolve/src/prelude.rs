@@ -87,6 +87,7 @@ pub const STANDARD_PRELUDE_TYPES: &[&str] = &[
     "Float",
     "Num",
     "IntervalSet",
+    "MainArgs",
 ];
 
 /// Standard overloadable prelude functions registered in the default Zed prelude.

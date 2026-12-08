@@ -124,6 +124,7 @@ pub(crate) fn eval_kernel_main_with_fuel(unit: &mut CompiledUnit) -> Result<Valu
         MemoryPorts::new(),
         BuiltinAtoms::from_interner(&mut unit.interner),
     );
+    zed_check::elab::KernelOracle::register_stdio_outputs(&mut ports, &mut unit.interner);
     EvalSession::new(
         &arena,
         BTreeMap::new(),

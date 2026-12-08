@@ -316,12 +316,20 @@ pub fn entry_wrapper_sig<M: Module>(module: &M) -> Signature {
 }
 
 /// Builds the C-ABI signature for the AOT runtime driver:
-/// `zed_aot_run(entry: I64, stack_limit: I32, caps_bits: I32, output_mode: I32) -> I32`.
+/// `zed_aot_run(entry: I64, stack_limit: I32, caps_bits: I32, output_mode: I32, cli_spec: I64, argc: I32, argv: I64) -> I32`.
 #[must_use]
 pub(crate) fn aot_run_sig<M: Module>(module: &M) -> Signature {
     make_sig(
         module,
-        &[types::I64, types::I32, types::I32, types::I32],
+        &[
+            types::I64,
+            types::I32,
+            types::I32,
+            types::I32,
+            types::I64,
+            types::I32,
+            types::I64,
+        ],
         &[types::I32],
     )
 }

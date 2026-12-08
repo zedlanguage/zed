@@ -10,6 +10,7 @@ pub const ARCHIVE_RT_MODULES: &[&str] = &[
     "rt_shims",
     "rt_atoms",
     "rt_atoms_hole",
+    "rt_cli",
     "rt_arith",
     "rt_cmp",
     "rt_coll",
@@ -128,8 +129,7 @@ pub mod abi_map {
 "#;
 
 const ARCHIVE_SHIMS_SUFFIX: &str = r#"
-use std::io::Write as _;
-use zed_rt::{PortCaps, RtContext, StdPortHost, Word, abi};
+use zed_rt::{RtContext, Word, abi};
 use abi_map::AtomTable;
 
 #[expect(unsafe_code, reason = "retaining zed-rt C-ABI symbols in staticlib archive")]
@@ -275,35 +275,11 @@ pub unsafe extern "C" fn zed_aot_run(
     stack_limit: u32,
     caps_bits: i32,
     output_mode: i32,
+    cli_spec: *const rt_cli::AotCliSpec,
+    argc: i32,
+    argv: *const *const u8,
 ) -> i32 {
-    let caps = PortCaps {
-        stdin: (caps_bits & 1) != 0,
-        stdout: (caps_bits & 2) != 0,
-        stderr: (caps_bits & 4) != 0,
-        clock: (caps_bits & 8) != 0,
-        ..PortCaps::default()
-    };
-    let mut ctx = RtContext::new(stack_limit).with_ports(Box::new(StdPortHost::new(caps)));
-    // SAFETY: `entry` is the Cranelift-emitted `zed_entry_*` C-ABI wrapper in the linked executable;
-    // `ret` is an owned live Word returned by `entry` belonging to `ctx.heap`.
-    unsafe {
-        let ret = entry(&raw mut ctx, std::ptr::null(), 0);
-        let mut exit_code: i32 = 0;
-        if output_mode == 1 {
-            let formatted = rt_cmp::format_word_canonical(&ctx, ret);
-            let _ = writeln!(std::io::stdout(), "{formatted}");
-        } else if output_mode == 2 {
-            if let Some(n) = ret.as_int() {
-                exit_code = n as i32;
-            } else if rt_shims::user_atom_id_of(&ctx, ret).is_some() {
-                exit_code = 1;
-            }
-        }
-        let _ = ctx.heap.dec_rc(ret);
-        if ctx.heap.live_objects() != 0 {
-            return 2;
-        }
-        exit_code
-    }
+    // SAFETY: Forwarding Cranelift-generated `main(argc, argv)` arguments to `rt_cli::run_aot_entry`.
+    unsafe { rt_cli::run_aot_entry(entry, stack_limit, caps_bits, output_mode, cli_spec, argc, argv) }
 }
 "#;

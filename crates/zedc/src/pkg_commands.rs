@@ -1,18 +1,19 @@
 //! Multi-unit `check`/`run`/`build` and `pin` subcommand handlers for `zedc` (`R2-03`).
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::{Result, bail};
 use zed_driver::{
     BuildConfig, DiagFormat, OptLevel, PackageConfig, RemarkFilter, RepairSafety, RunConfig,
-    StdPortHost, build_aot, build_aot_with_cpu_tiers, compile_workspace_file, fix_plan_workspace,
-    parse_cpu_tiers_flag, parse_max_safety, pin_workspace, render_target_blocker,
-    render_unit_opt_remarks, render_workspace_diagnostics_with_remarks, run_jit, run_jit_recorded,
-    validate_target_request,
+    StdPortHost, SyntaxMode, build_aot, build_aot_with_cpu_tiers, compile_workspace_file,
+    fix_plan_workspace, parse_cpu_tiers_flag, parse_max_safety, pin_workspace,
+    render_target_blocker, render_unit_opt_remarks, render_workspace_diagnostics_with_remarks,
+    run_jit_recorded, run_jit_with_cli_args, validate_target_request,
 };
 
-use crate::commands::{BuildArgs, RunArgs, default_cli_caps, write_bytes};
+use crate::commands::{BuildArgs, CliExitCode, RunArgs, default_cli_caps, write_bytes};
 
 /// Runs `zedc pin <path> [--check] [--repin]`.
 pub(crate) fn cmd_pin(path: &Path, check: bool, repin: bool) -> Result<String> {
@@ -69,6 +70,7 @@ pub(crate) struct CheckOpts<'a> {
     pub(crate) opt: OptLevel,
     pub(crate) remarks: Option<&'a str>,
     pub(crate) deny_warnings: bool,
+    pub(crate) syntax_mode: SyntaxMode,
 }
 
 /// Runs `zedc check <file> [--format ...] [--json] [--fix-plan [--max-safety <tier>]] [--verify-pins] [--remarks <filter>] [--deny-warnings]`
@@ -77,6 +79,7 @@ pub(crate) fn cmd_check_pkg(opts: &CheckOpts<'_>) -> Result<String> {
     let remark_filter = RemarkFilter::parse(opts.remarks.unwrap_or("none"))?;
     let cfg = PackageConfig {
         verify_pins: opts.verify_pins,
+        syntax_mode: opts.syntax_mode,
         ..PackageConfig::default()
     };
     let ws = compile_workspace_file(opts.file, cfg)?;
@@ -134,6 +137,7 @@ pub(crate) fn cmd_run_pkg(args: &RunArgs<'_>, verify_pins: bool) -> Result<Strin
     let remark_filter = RemarkFilter::parse(args.remarks.unwrap_or("none"))?;
     let cfg = PackageConfig {
         verify_pins,
+        syntax_mode: args.syntax_mode,
         ..PackageConfig::default()
     };
     let ws = compile_workspace_file(args.file, cfg)?;
@@ -161,14 +165,33 @@ pub(crate) fn cmd_run_pkg(args: &RunArgs<'_>, verify_pins: bool) -> Result<Strin
         enable_proof_opts: args.enable_proof_opts,
         use_residual: true,
     };
-    let out = if let Some(log_path) = args.replay_record {
+    if let Some(log_path) = args.replay_record {
         let (out, log) = run_jit_recorded(unit, &run_cfg, StdPortHost::new(caps))?;
         write_bytes(log_path, &log.encode())?;
-        out
+        return Ok(out.surface);
+    }
+    let arg0 = args.file.to_string_lossy().into_owned();
+    let mut cli_refs: Vec<&str> = Vec::with_capacity(1 + args.cli_args.len());
+    cli_refs.push(&arg0);
+    for a in args.cli_args {
+        cli_refs.push(a.as_str());
+    }
+    let out = run_jit_with_cli_args(
+        unit,
+        &run_cfg,
+        &cli_refs,
+        Some(Box::new(StdPortHost::new(caps))),
+    )?;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    if out.cli_entry && out.exit_code != 0 {
+        return Err(CliExitCode((out.exit_code & 0xff) as u8).into());
+    }
+    if out.suppress_return_print {
+        Ok(String::new())
     } else {
-        run_jit(unit, &run_cfg, Some(Box::new(StdPortHost::new(caps))))?
-    };
-    Ok(out.surface)
+        Ok(out.run.surface)
+    }
 }
 
 /// Runs `zedc build <file> -o <out> ... [--target ...] [--backend ...] [--verify-pins] [--remarks <filter>] [--deny-warnings]`.
@@ -188,6 +211,7 @@ pub(crate) fn cmd_build_pkg(
     }
     let cfg = PackageConfig {
         verify_pins,
+        syntax_mode: args.syntax_mode,
         ..PackageConfig::default()
     };
     let ws = compile_workspace_file(args.file, cfg)?;

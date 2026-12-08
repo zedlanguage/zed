@@ -17,6 +17,7 @@ fn check_cmd(file: PathBuf, format: CliDiagFormat, verify_pins: bool) -> Command
         opt: CliOptLevel::Fast,
         remarks: None,
         deny_warnings: false,
+        dot_assign: false,
     }
 }
 
@@ -44,6 +45,7 @@ fn build_cmd(
         remarks: None,
         deny_warnings: false,
         cpu_tiers: None,
+        dot_assign: false,
     }
 }
 
@@ -63,6 +65,8 @@ fn run_cmd(
         verify_pins,
         remarks: None,
         deny_warnings: false,
+        dot_assign: false,
+        args: Vec::new(),
     }
 }
 
@@ -493,6 +497,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         opt: CliOptLevel::Speed,
         remarks: Some("all".to_owned()),
         deny_warnings: true,
+        dot_assign: false,
     })?;
     assert!(chk.contains("remark[R_OPT_TAILCALL]:"));
 
@@ -508,6 +513,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             opt: CliOptLevel::Fast,
             remarks: None,
             deny_warnings: true,
+            dot_assign: false,
         })
         .is_err()
     );
@@ -522,6 +528,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             opt: CliOptLevel::Fast,
             remarks: Some("bogus".to_owned()),
             deny_warnings: false,
+            dot_assign: false,
         })
         .is_err()
     );
@@ -536,6 +543,8 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         verify_pins: false,
         remarks: Some("tailcall".to_owned()),
         deny_warnings: true,
+        dot_assign: false,
+        args: Vec::new(),
     })?;
     assert_eq!(run_ok, "55");
     assert_eq!(
@@ -548,6 +557,8 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             verify_pins: false,
             remarks: Some("reuse".to_owned()),
             deny_warnings: true,
+            dot_assign: false,
+            args: Vec::new(),
         })?,
         "55"
     );
@@ -561,6 +572,8 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             verify_pins: false,
             remarks: Some("bogus".to_owned()),
             deny_warnings: false,
+            dot_assign: false,
+            args: Vec::new(),
         })
         .is_err()
     );
@@ -574,6 +587,8 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             verify_pins: false,
             remarks: None,
             deny_warnings: true,
+            dot_assign: false,
+            args: Vec::new(),
         })
         .is_err()
     );
@@ -595,6 +610,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         remarks: Some("all".to_owned()),
         deny_warnings: true,
         cpu_tiers: None,
+        dot_assign: false,
     })?;
     assert!(built.contains("remark[R_OPT_TAILCALL]:") && built.contains("built "));
     let built_no_rem = execute(Command::Build {
@@ -612,6 +628,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         remarks: Some("reuse".to_owned()),
         deny_warnings: true,
         cpu_tiers: None,
+        dot_assign: false,
     })?;
     assert!(!built_no_rem.contains("remark[") && built_no_rem.contains("built "));
     assert!(
@@ -630,6 +647,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             remarks: Some("bogus".to_owned()),
             deny_warnings: false,
             cpu_tiers: None,
+            dot_assign: false,
         })
         .is_err()
     );
@@ -651,6 +669,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             remarks: None,
             deny_warnings: false,
             cpu_tiers: None,
+            dot_assign: false,
         })
         .is_err()
     );
@@ -671,6 +690,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
                 remarks: None,
                 deny_warnings: true,
                 cpu_tiers: None,
+                dot_assign: false,
             })
             .is_err()
         );
@@ -722,6 +742,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         remarks: None,
         deny_warnings: false,
         cpu_tiers: Some("baseline,v3".to_owned()),
+        dot_assign: false,
     })?;
     assert!(tiers_build.contains("built "));
     assert!(
@@ -740,6 +761,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             remarks: None,
             deny_warnings: false,
             cpu_tiers: Some("bogus_tier_name".to_owned()),
+            dot_assign: false,
         })
         .is_err()
     );

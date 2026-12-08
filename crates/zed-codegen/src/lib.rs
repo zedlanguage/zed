@@ -38,6 +38,7 @@ mod loop_gen_ref;
 pub mod match_gen;
 mod match_plan;
 pub mod obj_emit;
+mod obj_emit_main;
 pub mod opt_summary;
 /// Native Cranelift JIT/AOT lowering and `R7-00` policy bridge for `ParFork` and `DagSchedule` (`R7-02b/par-fork-plan`).
 pub mod par_fork;
@@ -52,6 +53,7 @@ mod rt_archive_src;
 pub mod rt_arith;
 pub mod rt_atoms;
 mod rt_atoms_hole;
+pub mod rt_cli;
 pub mod rt_cmp;
 pub mod rt_coll;
 pub mod rt_coll_map;
@@ -461,11 +463,9 @@ pub fn emit_object(graph: &ZirGraph, opt: OptLevel) -> Result<Vec<u8>, CodegenEr
     let _func_id = lower_root_i64(&mut module, graph, false)?;
     module.finish().emit().map_err(backend_err)
 }
-
 pub(crate) trait JitEntry6 {
     fn entry_ptr(&self) -> *const u8;
 }
-
 impl JitEntry6 for simd::CompiledSimdKernel {
     fn entry_ptr(&self) -> *const u8 {
         simd::CompiledSimdKernel::entry_ptr(self)

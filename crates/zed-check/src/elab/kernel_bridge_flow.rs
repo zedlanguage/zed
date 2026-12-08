@@ -154,9 +154,10 @@ pub(crate) fn push_kprefix_stmt(
             ]);
             items.push(classify_kdiscard_item(ctx, e, sspan));
         }
-        Stmt::Push { value: e, .. } => {
+        Stmt::Push { target, value: e } => {
             destruct::push_kpush_stmt(
                 ctx,
+                Some(&target),
                 ctx.ast.stmt_ack_target(sid),
                 e,
                 sspan,

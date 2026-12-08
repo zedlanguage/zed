@@ -475,8 +475,10 @@ fn lower_named_type(ctx: &mut LowerCtx<'_>, tid: AstTypeId, path: &[SymId], span
     }
     if path.len() == 1
         && let Some(name) = ctx.interner.resolve(path[0])
-        && let Some(prim) = lower_builtin_type_name(&mut ctx.env.arena, name)
-            .or_else(|| crate::interval_set::lower_interval_set_named_type(ctx.env, name, span))
+        && let Some(prim) = lower_builtin_type_name(&mut ctx.env.arena, name).or_else(|| {
+            let user_def = is_user_type_def(ctx.resolved, tid);
+            crate::prelude_seed::lower_prelude_named_type(ctx.env, name, user_def, span)
+        })
     {
         if matches!(name, "NaN" | "String" | "Utf8String") {
             ctx.env.resolved_builtin_spans.insert(span);

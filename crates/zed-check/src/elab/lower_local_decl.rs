@@ -86,8 +86,14 @@ pub(crate) fn exec_zir_local_decl(
         Decl::Function {
             name, params, body, ..
         } => enter_zir_local_fn(ctx, decl_id, name, params, body, dspan, work),
-        Decl::Expr(e) | Decl::Push { value: e, .. } => {
-            push_zir_push_stmt(ctx, ctx.ast.decl_ack_target(decl_id), e, dspan, work, vals);
+        Decl::Expr(e) => {
+            let ack = ctx.ast.decl_ack_target(decl_id);
+            push_zir_push_stmt(ctx, None, ack, e, dspan, work, vals);
+            Ok(())
+        }
+        Decl::Push { target, value: e } => {
+            let ack = ctx.ast.decl_ack_target(decl_id);
+            push_zir_push_stmt(ctx, Some(&target), ack, e, dspan, work, vals);
             Ok(())
         }
         Decl::Method { .. } => Err(ElabError::UnsupportedExpr {
@@ -221,16 +227,7 @@ pub(crate) fn enter_kernel_local_decl(
     let dspan = ctx.ast.decl_span(decl_id).unwrap_or(stmt_span);
     match decl {
         Decl::Bind { targets, value, .. } => {
-            stmt_chunks.push(vec![
-                KStep::BindKStmt {
-                    targets: targets.clone(),
-                    span: dspan,
-                },
-                KStep::PopNonTail,
-                KStep::EnterExpr(value),
-                KStep::PushNonTail,
-            ]);
-            items.push(classify_kbind_item(ctx, targets, value, dspan));
+            push_kbind_stmt(ctx, targets, value, dspan, items, stmt_chunks);
             Ok(())
         }
         Decl::Function {
@@ -256,9 +253,10 @@ pub(crate) fn enter_kernel_local_decl(
             items.push(classify_kdiscard_item(ctx, e, dspan));
             Ok(())
         }
-        Decl::Push { value: e, .. } => {
+        Decl::Push { target, value: e } => {
             push_kpush_stmt(
                 ctx,
+                Some(&target),
                 ctx.ast.decl_ack_target(decl_id),
                 e,
                 dspan,
@@ -286,6 +284,26 @@ pub(crate) fn enter_kernel_local_decl(
         ),
         _ => Ok(()),
     }
+}
+
+fn push_kbind_stmt(
+    ctx: &KernelLowerer<'_>,
+    targets: Vec<zed_syntax::ast::BindTarget>,
+    value: ExprId,
+    dspan: Span,
+    items: &mut Vec<KBlockItem>,
+    stmt_chunks: &mut Vec<Vec<KStep>>,
+) {
+    stmt_chunks.push(vec![
+        KStep::BindKStmt {
+            targets: targets.clone(),
+            span: dspan,
+        },
+        KStep::PopNonTail,
+        KStep::EnterExpr(value),
+        KStep::PushNonTail,
+    ]);
+    items.push(classify_kbind_item(ctx, targets, value, dspan));
 }
 
 fn enter_kernel_indexed_decl(

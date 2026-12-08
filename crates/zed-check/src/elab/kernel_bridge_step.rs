@@ -75,6 +75,7 @@ pub(crate) enum KStep {
         synth: SymId,
     },
     PushUnit(Span),
+    FinishPortPush(SymId, Span),
     EnterKLambda {
         params: Vec<Param>,
         body: ExprId,
@@ -422,6 +423,23 @@ fn kint(ctx: &mut KernelLowerer<'_>, val: zed_num::Int, span: Span) -> TermId {
     ctx.arena.alloc_spanned(Term::Lit(Value::Int(val)), span)
 }
 
+fn kif(
+    ctx: &mut KernelLowerer<'_>,
+    cond: TermId,
+    then_br: TermId,
+    else_br: TermId,
+    span: Span,
+) -> TermId {
+    ctx.arena.alloc_spanned(
+        Term::If {
+            cond,
+            then_br,
+            else_br,
+        },
+        span,
+    )
+}
+
 fn emit_kprelude_shift(
     ctx: &mut KernelLowerer<'_>,
     is_shl: bool,
@@ -430,8 +448,10 @@ fn emit_kprelude_shift(
     span: Span,
 ) -> TermId {
     let (sa_sym, sb_sym) = (ctx.fresh_sym(), ctx.fresh_sym());
-    let sa = ctx.arena.alloc_spanned(Term::Var(sa_sym), span);
-    let sb = ctx.arena.alloc_spanned(Term::Var(sb_sym), span);
+    let (sa, sb) = (
+        ctx.arena.alloc_spanned(Term::Var(sa_sym), span),
+        ctx.arena.alloc_spanned(Term::Var(sb_sym), span),
+    );
     let zero = kint(ctx, zed_num::Int::zero(), span);
     let two = kint(ctx, zed_num::Int::from(2), span);
     let pow2 = kprim(ctx, Prim::Pow, vec![two, sb], span);
@@ -442,44 +462,16 @@ fn emit_kprelude_shift(
         let abs_a = kprim(ctx, Prim::Abs, vec![sa], span);
         let one = kint(ctx, zed_num::Int::one(), span);
         let a_zero = kprim(ctx, Prim::Lt, vec![abs_a, one], span);
-        ctx.arena.alloc_spanned(
-            Term::If {
-                cond: a_zero,
-                then_br: zero,
-                else_br: normal,
-            },
-            span,
-        )
+        kif(ctx, a_zero, zero, normal, span)
     } else {
         let cap = kint(ctx, zed_num::Int::from(zed_num::DEFAULT_POW_MAX_BITS), span);
         let huge_b = kprim(ctx, Prim::Ge, vec![sb, cap], span);
         let neg_a = kprim(ctx, Prim::Lt, vec![sa, zero], span);
         let neg_one = kint(ctx, zed_num::Int::from(-1), span);
-        let sat = ctx.arena.alloc_spanned(
-            Term::If {
-                cond: neg_a,
-                then_br: neg_one,
-                else_br: zero,
-            },
-            span,
-        );
-        ctx.arena.alloc_spanned(
-            Term::If {
-                cond: huge_b,
-                then_br: sat,
-                else_br: normal,
-            },
-            span,
-        )
+        let sat = kif(ctx, neg_a, neg_one, zero, span);
+        kif(ctx, huge_b, sat, normal, span)
     };
-    let body = ctx.arena.alloc_spanned(
-        Term::If {
-            cond: neg_b,
-            then_br: normal,
-            else_br: non_neg,
-        },
-        span,
-    );
+    let body = kif(ctx, neg_b, normal, non_neg, span);
     let let_b = ctx.arena.alloc_spanned(
         Term::Let {
             name: sb_sym,

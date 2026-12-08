@@ -410,6 +410,9 @@ fn finish_kterm_step(
             }
         }
         KStep::FinishUnary { op, span } => return finish_kunary(ctx, op, span, vals),
+        KStep::FinishPortPush(port, span) => {
+            crate::elab::block_elab::stdio_push::finish_kport_push(ctx, port, span, vals);
+        }
         KStep::FinishBinary { op, use_fdiv, span } => {
             return finish_kbinary(ctx, op, use_fdiv, span, vals);
         }

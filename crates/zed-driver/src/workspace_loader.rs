@@ -16,7 +16,7 @@ use zed_resolve::{
 };
 use zed_span::{FileId, SourceMap, Span};
 use zed_stage::StageLimits;
-use zed_syntax::{ParseOutput, parse_module};
+use zed_syntax::{ParseOutput, SyntaxMode, parse_module_with_mode};
 
 use crate::diag_bridge::{resolve_errors_to_docs, syntax_errors_to_docs};
 use crate::pin_ops::verify_loaded_unit_pins;
@@ -44,6 +44,8 @@ pub struct PackageConfig {
     pub verify_pins: bool,
     /// Capability grant enforcement policy across loaded units.
     pub grant_policy: GrantPolicy,
+    /// Surface syntax mode (`Legacy` by default, or `DotAssign`).
+    pub syntax_mode: SyntaxMode,
 }
 
 impl Default for PackageConfig {
@@ -52,6 +54,7 @@ impl Default for PackageConfig {
             stage_limits: StageLimits::default(),
             verify_pins: false,
             grant_policy: GrantPolicy::AllNonPrelude,
+            syntax_mode: SyntaxMode::Legacy,
         }
     }
 }
@@ -138,6 +141,7 @@ struct LoaderState<'a> {
     diagnostics: DiagBag,
     overlays: &'a BTreeMap<PathBuf, String>,
     allow_test_harness: bool,
+    syntax_mode: SyntaxMode,
 }
 
 /// Loads `entry_file` and all transitively imported units, verifying manifest
@@ -157,19 +161,7 @@ pub(crate) fn load_workspace_with_overlays_opts(
     allow_test_harness: bool,
 ) -> Result<LoadedWorkspace, DriverError> {
     let abs_entry = fs::canonicalize(entry_file).unwrap_or_else(|_| entry_file.to_path_buf());
-    let mut st = LoaderState {
-        package_root: discover_package_root(&abs_entry),
-        sources: SourceMap::new(),
-        interner: Interner::new(),
-        graph: UnitGraph::new(),
-        units: Vec::new(),
-        loaded_by_dotted: BTreeMap::new(),
-        dep_roots: BTreeMap::new(),
-        dep_manifests: BTreeMap::new(),
-        diagnostics: DiagBag::new(),
-        overlays,
-        allow_test_harness,
-    };
+    let mut st = new_loader_state(&abs_entry, config, overlays, allow_test_harness);
 
     let (manifest, manifest_file_id, manifest_source) = load_root_manifest(
         st.package_root.as_deref(),
@@ -229,6 +221,28 @@ pub(crate) fn load_workspace_with_overlays_opts(
         pin_mismatches,
         diagnostics: st.diagnostics,
     })
+}
+
+fn new_loader_state<'a>(
+    abs_entry: &Path,
+    config: &PackageConfig,
+    overlays: &'a BTreeMap<PathBuf, String>,
+    allow_test_harness: bool,
+) -> LoaderState<'a> {
+    LoaderState {
+        package_root: discover_package_root(abs_entry),
+        sources: SourceMap::new(),
+        interner: Interner::new(),
+        graph: UnitGraph::new(),
+        units: Vec::new(),
+        loaded_by_dotted: BTreeMap::new(),
+        dep_roots: BTreeMap::new(),
+        dep_manifests: BTreeMap::new(),
+        diagnostics: DiagBag::new(),
+        overlays,
+        allow_test_harness,
+        syntax_mode: config.syntax_mode,
+    }
 }
 
 fn populate_import_graphs(st: &mut LoaderState<'_>, entry_unit: UnitId) -> UnitGraph {
@@ -435,7 +449,7 @@ fn register_and_load_unit(
         .sources
         .add_file_raw(disk_path.display().to_string(), &source)
         .map_err(io_err)?;
-    let parsed = parse_module(file_id, &source, &mut st.interner);
+    let parsed = parse_module_with_mode(file_id, &source, &mut st.interner, st.syntax_mode);
     for doc in syntax_errors_to_docs(&parsed.errors) {
         st.diagnostics.push(doc);
     }

@@ -19,19 +19,19 @@ mod rewrite_commands;
 #[cfg(test)]
 mod rewrite_commands_tests;
 
-use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-use zed_driver::{AotOutputMode, DEFAULT_STACK_LIMIT, DiagFormat, JsonWriter, OptLevel};
+use zed_driver::{AotOutputMode, DEFAULT_STACK_LIMIT, DiagFormat, OptLevel, SyntaxMode};
 
 use crate::agent_commands::{
     DevArgs, EditArgs, QueryArgs, SkillsArgs, ViewArgs, cmd_dev, cmd_edit, cmd_query, cmd_skills,
     cmd_view,
 };
-use crate::commands::{BuildArgs, RunArgs, cmd_fmt, cmd_replay, cmd_test};
+use crate::commands::{BuildArgs, CliExitCode, RunArgs, cmd_fmt, cmd_replay, cmd_test};
+pub(crate) use crate::commands::{format_json_error_payload, normalize_top_level_format_args};
 use crate::inspect_commands::{
     ExplainArgs, InspectArgs, MemArgs, SizeArgs, TargetsArgs, cmd_explain, cmd_inspect, cmd_mem,
     cmd_size, cmd_targets,
@@ -127,6 +127,12 @@ pub(crate) enum Command {
         /// Treat `Severity::Warning` diagnostics as fatal errors (never triggered by `Severity::Remark`).
         #[arg(long)]
         deny_warnings: bool,
+        /// Parse using default-local / dot-exposed assignment syntax (`SyntaxMode::DotAssign`).
+        #[arg(long)]
+        dot_assign: bool,
+        /// Program CLI arguments forwarded to `main(m: MainArgs)` (`m.args[1..]`) after `--`.
+        #[arg(last = true)]
+        args: Vec<String>,
     },
     /// Compile a Zed file or multi-unit package into a standalone native ELF executable via LLD.
     Build {
@@ -171,6 +177,9 @@ pub(crate) enum Command {
         /// Optional comma-separated CPU tiers (`baseline,v3`, `baseline,v3,v4`, `multi`).
         #[arg(long)]
         cpu_tiers: Option<String>,
+        /// Parse using default-local / dot-exposed assignment syntax (`SyntaxMode::DotAssign`).
+        #[arg(long)]
+        dot_assign: bool,
     },
     /// Run multi-unit loading, grant/pin verification, and interleaved checking.
     Check {
@@ -200,6 +209,9 @@ pub(crate) enum Command {
         /// Treat `Severity::Warning` diagnostics as fatal errors (never triggered by `Severity::Remark`).
         #[arg(long)]
         deny_warnings: bool,
+        /// Parse using default-local / dot-exposed assignment syntax (`SyntaxMode::DotAssign`).
+        #[arg(long)]
+        dot_assign: bool,
     },
     /// Compute, write, or verify framed BLAKE3 `@hash` import pins and `zed.pins`.
     Pin {
@@ -282,6 +294,7 @@ pub(crate) fn execute(command: Command) -> Result<String> {
             remarks,
             deny_warnings,
             cpu_tiers,
+            dot_assign,
         } => {
             let args = BuildArgs {
                 file: &file,
@@ -294,6 +307,7 @@ pub(crate) fn execute(command: Command) -> Result<String> {
                 remarks: remarks.as_deref(),
                 deny_warnings,
                 cpu_tiers: cpu_tiers.as_deref(),
+                syntax_mode: syntax_mode_flag(dot_assign),
             };
             cmd_build_pkg(
                 &args,
@@ -337,6 +351,8 @@ fn execute_pkg_command(command: Command) -> Result<String> {
             verify_pins,
             remarks,
             deny_warnings,
+            dot_assign,
+            args: cli_args,
         } => {
             let args = RunArgs {
                 file: &file,
@@ -346,6 +362,8 @@ fn execute_pkg_command(command: Command) -> Result<String> {
                 enable_proof_opts: !no_proof_opts,
                 remarks: remarks.as_deref(),
                 deny_warnings,
+                syntax_mode: syntax_mode_flag(dot_assign),
+                cli_args: &cli_args,
             };
             cmd_run_pkg(&args, verify_pins)
         }
@@ -359,6 +377,7 @@ fn execute_pkg_command(command: Command) -> Result<String> {
             opt,
             remarks,
             deny_warnings,
+            dot_assign,
         } => cmd_check_pkg(&CheckOpts {
             file: &file,
             format: format.into(),
@@ -369,6 +388,7 @@ fn execute_pkg_command(command: Command) -> Result<String> {
             opt: opt.into(),
             remarks: remarks.as_deref(),
             deny_warnings,
+            syntax_mode: syntax_mode_flag(dot_assign),
         }),
         _ => Ok(String::new()),
     }
@@ -398,69 +418,12 @@ pub(crate) fn command_wants_json(command: &Command) -> bool {
     }
 }
 
-pub(crate) fn format_json_error_payload(msg: &str) -> String {
-    let trimmed = msg.trim();
-    let looks_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
-        || (trimmed.starts_with('[') && trimmed.ends_with(']'));
-    if looks_json {
-        return trimmed.to_owned();
+const fn syntax_mode_flag(dot_assign: bool) -> SyntaxMode {
+    if dot_assign {
+        SyntaxMode::DotAssign
+    } else {
+        SyntaxMode::Legacy
     }
-    let mut w = JsonWriter::with_capacity(96 + trimmed.len());
-    w.begin_obj();
-    w.field_str("schema", "zedc.error.v1");
-    w.field_str("error", trimmed);
-    w.end_obj();
-    w.finish()
-}
-
-pub(crate) fn normalize_top_level_format_args(
-    args: impl IntoIterator<Item = OsString>,
-) -> Vec<OsString> {
-    let raw: Vec<OsString> = args.into_iter().collect();
-    if raw.len() < 2 {
-        return raw;
-    }
-    let first = raw[1].to_str();
-    if first == Some("--format") {
-        let mut out = Vec::with_capacity(raw.len());
-        out.push(raw[0].clone());
-        out.push(OsString::from("fmt"));
-        out.extend_from_slice(&raw[2..]);
-        return out;
-    }
-    if let Some(rest) = first.and_then(|s| s.strip_prefix("--format=")) {
-        let mut out = Vec::with_capacity(raw.len() + 1);
-        out.push(raw[0].clone());
-        out.push(OsString::from("fmt"));
-        if !rest.is_empty() {
-            out.push(OsString::from(rest));
-        }
-        out.extend_from_slice(&raw[2..]);
-        return out;
-    }
-    if first == Some("--check") {
-        let second = raw.get(2).and_then(|s| s.to_str());
-        if second == Some("--format") {
-            let mut out = Vec::with_capacity(raw.len());
-            out.push(raw[0].clone());
-            out.push(OsString::from("fmt"));
-            out.push(OsString::from("--check"));
-            out.extend_from_slice(&raw[3..]);
-            return out;
-        }
-        if let Some(rest) = second.and_then(|s| s.strip_prefix("--format=")) {
-            let mut out = Vec::with_capacity(raw.len() + 1);
-            out.push(raw[0].clone());
-            out.push(OsString::from("fmt"));
-            out.push(OsString::from("--check"));
-            if !rest.is_empty() {
-                out.push(OsString::from(rest));
-            }
-            out.extend_from_slice(&raw[3..]);
-            return out;
-        }
-    }
-    raw
 }
 
 fn main() -> ExitCode {
@@ -474,6 +437,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => {
+            if let Some(code) = err.downcast_ref::<CliExitCode>() {
+                return ExitCode::from(code.0);
+            }
             let msg = format!("{err:#}");
             if wants_json {
                 eprintln!("{}", format_json_error_payload(&msg));

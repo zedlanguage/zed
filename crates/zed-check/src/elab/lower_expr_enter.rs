@@ -459,9 +459,10 @@ pub(crate) fn exec_stmt(
             ]);
             ctx.non_tail_depth += 1;
         }
-        Stmt::Push { value: e, .. } => {
+        Stmt::Push { target, value: e } => {
             crate::elab::block_elab::destruct::push_zir_push_stmt(
                 ctx,
+                Some(&target),
                 ctx.ast.stmt_ack_target(sid),
                 e,
                 span,

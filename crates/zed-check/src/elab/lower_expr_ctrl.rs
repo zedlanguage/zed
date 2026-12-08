@@ -237,6 +237,7 @@ fn after_if_cond(
     let parent = ctx.cur_region;
     let then_mark = ctx.mark_scope();
     let (then_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    crate::elab::block_elab::stdio_push::inherit_parent_port_states(ctx, parent, then_rid);
     ctx.cur_region = then_rid;
     work.push(LowerStep::AfterIfThen {
         parent,
@@ -272,6 +273,7 @@ fn after_if_then(
     ctx.rollback_scope(then_mark);
     let else_mark = ctx.mark_scope();
     let (else_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+    crate::elab::block_elab::stdio_push::inherit_parent_port_states(ctx, parent, else_rid);
     ctx.cur_region = else_rid;
     work.push(LowerStep::FinishIfElse {
         parent,
@@ -305,7 +307,9 @@ fn finish_if_else(
     ctx.set_region_results(else_rid, &[else_val]);
     ctx.rollback_scope(else_mark);
     ctx.cur_region = parent;
-    let out = ctx.emit_gamma(parent, cond_val, &[], &[else_rid, then_rid], &fact, span);
+    let out = crate::elab::block_elab::stdio_push::emit_if_gamma_with_ports(
+        ctx, parent, cond_val, else_rid, then_rid, &fact, span,
+    );
     vals.push(out);
     Ok(())
 }

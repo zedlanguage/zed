@@ -102,6 +102,7 @@ fn verify_uniform_four_way(tag: &str, src: &str) -> Result<FourWayOutcome, Box<d
         .ok_or_else(|| format!("[{tag}] missing kernel entry"))?;
     let mut env = BTreeMap::new();
     let mut ports = MemoryPorts::default();
+    zed_check::elab::KernelOracle::register_stdio_outputs(&mut ports, &mut interner);
     let k_atoms = BuiltinAtoms::from_interner(&mut interner);
     let k_val = eval_with_ports_and_interner(
         &elab.kernel.arena,
@@ -237,6 +238,7 @@ fn verify_uniform_three_way_jit_kernel(tag: &str, src: &str) -> Result<String, B
         .ok_or_else(|| format!("[{tag}] missing kernel entry"))?;
     let mut env = BTreeMap::new();
     let mut ports = MemoryPorts::default();
+    zed_check::elab::KernelOracle::register_stdio_outputs(&mut ports, &mut interner);
     let k_atoms = BuiltinAtoms::from_interner(&mut interner);
     let k_val = eval_with_ports_and_interner(
         &elab.kernel.arena,

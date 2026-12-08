@@ -16,8 +16,7 @@ use self::interp::{collect_import_erasure_edits, collect_unit_string_interp_edit
 
 use crate::diag_bridge::{DiagFormat, render_diagnostics};
 use crate::pipeline::{
-    BuildConfig, BuildOutput, CompileConfig, CompiledUnit, RunConfig, RunOutput, build_aot,
-    compile_source, run_jit,
+    BuildConfig, BuildOutput, CompileConfig, CompiledUnit, RunConfig, RunOutput, build_aot, run_jit,
 };
 use crate::unit_link_map::{
     LinkedSpanMap, collect_field_link_edit, collect_pun_edits, collect_type_and_pat_edits,
@@ -163,7 +162,7 @@ pub(crate) fn compile_workspace_with_overlays_opts(
         && !config.verify_pins
         && !source_has_imports(&source)
     {
-        let unit = compile_source(&name, &source, cfg)?;
+        let unit = crate::compile_source_with_mode(&name, &source, cfg, config.syntax_mode)?;
         let diags = unit.diagnostics.clone();
         return ok_ws(None, None, Some(unit), diags, None);
     }
@@ -174,7 +173,7 @@ pub(crate) fn compile_workspace_with_overlays_opts(
     }
     let (linked, mut span_map) = link_workspace_to_source_mapped(&ws);
     cfg.use_prelude = ws_uses_prelude(&ws);
-    let mut unit = compile_source(&name, &linked, cfg)?;
+    let mut unit = crate::compile_source_with_mode(&name, &linked, cfg, config.syntax_mode)?;
     remap_compiled_unit_spans(&mut span_map, &ws, &mut unit);
     let diags = unit.diagnostics.clone();
     ok_ws(Some(ws), Some(linked), Some(unit), diags, Some(span_map))

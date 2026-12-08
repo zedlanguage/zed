@@ -235,6 +235,7 @@ fn dwarf5_left_edge_and_no_lp_units_port_caps_roundtrip_and_failed_archive_build
         "rt_join_ops.rs",
         "rt_join_nway.rs",
         "rt_remap.rs",
+        "rt_cli.rs",
     ] {
         fs::write(fake_ws.join("crates/zed-codegen/src").join(f), "")?;
     }

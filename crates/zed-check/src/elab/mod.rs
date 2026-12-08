@@ -77,7 +77,7 @@ use zed_ds::DenseMap;
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_kernel::{
-    BuiltinAtoms, EvalConfig, KernelError, MemoryPorts, Term, TermArena, TermId, Value,
+    BuiltinAtoms, Commutes, EvalConfig, KernelError, MemoryPorts, Term, TermArena, TermId, Value,
     eval_with_ports,
 };
 use zed_resolve::{DefId, DefKind, ResolvedUnit};
@@ -86,6 +86,7 @@ use zed_syntax::ast::{AstArena, CallArg, Decl, DeclId, ExprId, Param, Stmt};
 use zed_zir::{FuncId, ModuleRcPlan, RcPlanError, ZirError, ZirModule};
 
 pub use block_elab::prune_uniform_excused_resolve_errors;
+pub use block_elab::stdio_push::stdio_push_port_sym;
 pub use kernel_bridge::lower_unit_to_kernel;
 pub use lower_closure::{CaptureScratch, CaptureSet, compute_lambda_captures};
 pub use lower_expr::lower_unit_to_zir;
@@ -168,6 +169,15 @@ pub struct KernelOracle {
 }
 
 impl KernelOracle {
+    /// Registers `"stdout"` and `"stderr"` non-commuting output ports on `ports`
+    /// so `Term::Port(PortOp::Push)` statements execute cleanly in `zed-kernel`.
+    pub fn register_stdio_outputs(ports: &mut MemoryPorts, interner: &mut Interner) {
+        let stdout = interner.intern("stdout");
+        let stderr = interner.intern("stderr");
+        ports.add_output(stdout, Commutes::None, None);
+        ports.add_output(stderr, Commutes::None, None);
+    }
+
     /// Evaluates the module entry term (if present) using [`zed_kernel::eval_with_ports`].
     pub fn eval_entry(&self, interner: &mut Interner) -> Result<Option<Value>, KernelError> {
         let Some(entry) = self.entry else {
@@ -176,6 +186,7 @@ impl KernelOracle {
         let atoms = BuiltinAtoms::from_interner(interner);
         let mut env = BTreeMap::new();
         let mut ports = MemoryPorts::new();
+        Self::register_stdio_outputs(&mut ports, interner);
         let val = eval_with_ports(
             &self.arena,
             entry,
@@ -194,10 +205,24 @@ impl KernelOracle {
         args: &[Value],
         interner: &mut Interner,
     ) -> Result<Value, KernelError> {
+        let mut ports = MemoryPorts::new();
+        Self::register_stdio_outputs(&mut ports, interner);
+        self.eval_call_with_ports(func_name, args, &mut ports, interner)
+    }
+
+    /// Evaluates a named top-level function against caller-supplied [`MemoryPorts`]
+    /// so callers can inspect committed `stdout` / `stderr` entries for parity.
+    pub fn eval_call_with_ports(
+        &self,
+        func_name: SymId,
+        args: &[Value],
+        ports: &mut MemoryPorts,
+        interner: &mut Interner,
+    ) -> Result<Value, KernelError> {
         let Some(&(_, _, fn_sym)) = self.functions.iter().find(|&&(n, _, _)| n == func_name) else {
             return Err(KernelError::UnboundVar(func_name));
         };
-        self.eval_call_sym(fn_sym, args, interner)
+        self.eval_call_sym_with_ports(fn_sym, args, ports, interner)
     }
 
     /// Evaluates a specific top-level callable [`DefId`] (disambiguating overloads)
@@ -211,13 +236,16 @@ impl KernelOracle {
         let Some(&(_, _, fn_sym)) = self.functions.iter().find(|&&(_, d, _)| d == def_id) else {
             return Err(KernelError::UnboundVar(SymId(def_id.0)));
         };
-        self.eval_call_sym(fn_sym, args, interner)
+        let mut ports = MemoryPorts::new();
+        Self::register_stdio_outputs(&mut ports, interner);
+        self.eval_call_sym_with_ports(fn_sym, args, &mut ports, interner)
     }
 
-    fn eval_call_sym(
+    fn eval_call_sym_with_ports(
         &self,
         fn_sym: SymId,
         args: &[Value],
+        ports: &mut MemoryPorts,
         interner: &mut Interner,
     ) -> Result<Value, KernelError> {
         let mut arena = self.arena.clone();
@@ -240,15 +268,7 @@ impl KernelOracle {
         }
         let atoms = BuiltinAtoms::from_interner(interner);
         let mut env = BTreeMap::new();
-        let mut ports = MemoryPorts::new();
-        eval_with_ports(
-            &arena,
-            body,
-            &mut env,
-            &mut ports,
-            atoms,
-            EvalConfig::default(),
-        )
+        eval_with_ports(&arena, body, &mut env, ports, atoms, EvalConfig::default())
     }
 }
 
