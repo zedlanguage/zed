@@ -1,0 +1,380 @@
+//! Source-domain coverage verification, linear overlap Diophantine witness synthesis, and congruence/domain
+//! arithmetic helpers for `domains.injective.piecewise`.
+//!
+//! Mirrors `crates/zed-domains/src/injective/piecewise_cover.rs` and the exact congruence/domain meet
+//! operations from `crates/zed-domains/src/{congruence,product}.rs`.
+
+import domains.injective.bit_swizzle_eval.{OptInt, opt_int_none, opt_int_some};
+
+import domains.injective.eval.{OptIntPair, opt_int_pair_none, pick_int_in_domain};
+
+import domains.shapes.ext_dom.{
+  Bound,
+  DomainRefusal,
+  Interval,
+  bound_cmp,
+  bound_eq,
+  bound_neg,
+  iv_closed,
+  iv_hi,
+  iv_is_empty,
+  iv_lo,
+  iv_meet,
+  iv_singleton,
+  iv_sub,
+  refusal_modulus_overflow,
+};
+
+import domains.shapes.ext_dom_int.{
+  Congruence,
+  IntDomain,
+  OptFiniteSet,
+  cong_contains,
+  cong_new,
+  idom_contains,
+  idom_reduce,
+  opt_fset_none,
+};
+
+import domains.units.ext_num.{ceil_div, egcd, floor_div, gcd, lcm_checked, rem_euclid};
+
+/// Active linear piecewise branch $a \cdot k + b$ restricted to its non-empty source domain [dom], together
+/// with its exact forward image interval and congruence.
+///
+/// ## Fields
+/// - [dom]: Reduced non-empty source domain for this branch.
+/// - [a]: Integer slope $a$.
+/// - [b]: Integer offset $b$.
+/// - [img_iv]: Exact forward image interval $a \cdot \text{dom}.\text{interval} + b$.
+/// - [img_cong]: Exact forward image congruence $a \cdot \text{dom}.\text{congruence} + b$.
+struct LinearPiece { dom: IntDomain, a: int, b: int, img_iv: Interval, img_cong: Congruence }
+
+/// Tagged result of exact CRT congruence meet (`#cong | #empty | #refused`).
+///
+/// ## Variants
+/// - [#cong]: Exact intersection congruence.
+/// - [#empty]: Congruences are mathematically inconsistent.
+/// - [#refused]: Combined modulus exceeded `max_bits`.
+type CongMeetOutcome = #cong(c: Congruence) | #empty | #refused(dr: DomainRefusal);
+
+/// Tagged result of exact `IntDomain` meet (`#dom | #empty | #refused`).
+///
+/// ## Variants
+/// - [#dom]: Reduced non-empty intersection domain.
+/// - [#empty]: Intersection is empty.
+/// - [#refused]: Combined congruence modulus exceeded `max_bits`.
+type IntDomMeetOutcome = #dom(d: IntDomain) | #empty | #refused(dr: DomainRefusal);
+
+/// Exact forward congruence addition $a + b$ (`modulus = gcd(m1, m2)`).
+///
+/// ## Params
+/// - [a]: Left congruence.
+/// - [b]: Right congruence.
+///
+/// ## Returns
+/// Canonical sum `Congruence`.
+cong_add(a: Congruence, b: Congruence) -> Congruence = cong_new(
+  a.residue + b.residue,
+  gcd(a.modulus, b.modulus),
+);
+
+/// Exact forward congruence multiplication $a \cdot b$ (`modulus = gcd(m1 * m2, |m1 * r2|, |m2 * r1|)`).
+///
+/// ## Params
+/// - [a]: Left congruence.
+/// - [b]: Right congruence.
+///
+/// ## Returns
+/// Canonical product `Congruence`.
+cong_mul(a: Congruence, b: Congruence) -> Congruence {
+  m1_m2 = a.modulus * b.modulus;
+  m1_r2 = abs(a.modulus * b.residue);
+  m2_r1 = abs(b.modulus * a.residue);
+  m = gcd(gcd(m1_m2, m1_r2), m2_r1);
+  cong_new(a.residue * b.residue, m)
+}
+
+/// Exact refusal-safe CRT congruence meet $a \sqcap b$ with `max_bits` modulus guard.
+///
+/// ## Params
+/// - [a]: First congruence.
+/// - [b]: Second congruence.
+/// - [max_bits]: Maximum permitted combined modulus bit-width.
+///
+/// ## Returns
+/// Tagged [CongMeetOutcome] (`#cong`, `#empty`, or `#refused`).
+cong_meet_tagged(a: Congruence, b: Congruence, max_bits: int) -> CongMeetOutcome = if a.modulus == 0 {
+  if cong_contains(b, a.residue) then #cong(c: a) else #empty
+} else if b.modulus == 0 { if cong_contains(a, b.residue) then #cong(c: b) else #empty } else {
+  e = egcd(a.modulus, b.modulus);
+  diff = b.residue - a.residue;
+  rem_g = rem_euclid(diff, e.g) else #divByZero -> 1;
+  if rem_g != 0 { #empty } else {
+    match lcm_checked(a.modulus, b.modulus, max_bits) {
+      #overflow -> #refused(dr: refusal_modulus_overflow(max_bits)),
+      l -> {
+        m2_red = floor_div(b.modulus, e.g) else #divByZero -> 1;
+        k_raw = (floor_div(diff, e.g) else #divByZero -> 0) * e.x;
+        k = rem_euclid(k_raw, m2_red) else #divByZero -> 0;
+        x = rem_euclid(a.residue + a.modulus * k, l) else #divByZero -> 0;
+        #cong(c: Congruence(residue: x, modulus: l))
+      },
+    }
+  }
+};
+
+/// Two-pointer sorted set intersection $A \cap B$ in $O(|A| + |B|)$ time.
+///
+/// ## Params
+/// - [a]: First strictly ascending integer array.
+/// - [b]: Second strictly ascending integer array.
+///
+/// ## Returns
+/// Strictly ascending intersection array.
+local intersect_sorted_ints(a: [int], b: [int]) -> [int] = loop {
+  initial i = 0;
+  initial j = 0;
+  initial .out: [int] = [];
+  while i < a.len() && j < b.len();
+  va = a[i] else #outOfBounds -> 0;
+  vb = b[j] else #outOfBounds -> 0;
+  if va < vb {
+    i' = i + 1;
+  } else if va > vb {
+    j' = j + 1;
+  } else {
+    out' = out.push(va);
+    i' = i + 1;
+    j' = j + 1;
+  };
+}.out;
+
+/// Greatest lower bound $a \sqcap b$ of two reduced `IntDomain` values with CRT bit bound.
+///
+/// Mirrors `crates/zed-domains/src/product.rs::IntDomain::meet`.
+///
+/// ## Params
+/// - [a]: First integer domain.
+/// - [b]: Second integer domain.
+/// - [max_bits]: Maximum permitted congruence modulus bit-width.
+///
+/// ## Returns
+/// Tagged [IntDomMeetOutcome] (`#dom`, `#empty`, or `#refused`).
+idom_meet_bounded(a: IntDomain, b: IntDomain, max_bits: int) -> IntDomMeetOutcome {
+  iv = iv_meet(a.interval, b.interval);
+  if iv_is_empty(iv) { #empty } else {
+    match cong_meet_tagged(a.congruence, b.congruence, max_bits) {
+      #empty -> #empty,
+      #refused(dr) -> #refused(dr:),
+      #cong(cg) -> {
+        fin = if a.finite.has && b.finite.has {
+          OptFiniteSet(has: true, elems: intersect_sorted_ints(a.finite.elems, b.finite.elems))
+        } else if a.finite.has { a.finite } else if b.finite.has { b.finite } else { opt_fset_none() };
+        match idom_reduce(iv, cg, fin) { #empty -> #empty, dom -> #dom(d: dom) }
+      },
+    }
+  }
+}
+
+/// Exact equality of two optional `Bound` endpoints (`#none` vs `Bound`).
+///
+/// ## Params
+/// - [a]: Left optional bound.
+/// - [b]: Right optional bound.
+///
+/// ## Returns
+/// `true` iff both are `#none` or both carry equal `Bound` values.
+local opt_bound_eq(a: Bound | #none, b: Bound | #none) -> bool = match a {
+  #none -> match b { #none -> true, _ -> false },
+  ba -> match b { #none -> false, bb -> bound_eq(ba, bb) },
+};
+
+/// Verifies that pairwise-disjoint sorted [pieces] (each already intersected with [base_dom]) cover every
+/// integer in [base_dom] with zero gaps.
+///
+/// ## Params
+/// - [base_dom]: Full integer domain of the switched coordinate.
+/// - [pieces]: Non-empty array of active pieces sorted by source lower bound.
+///
+/// ## Returns
+/// `true` iff the union of [pieces] equals [base_dom].
+covers_source_domain(base_dom: IntDomain, pieces: [LinearPiece]) -> bool = if base_dom.finite.has {
+  covered = loop i {
+    initial .sum = 0;
+    while i < pieces.len();
+    add = match pieces[i] {
+      #outOfBounds -> 0,
+      p -> if p.dom.finite.has then p.dom.finite.elems.len() else 0,
+    };
+    sum' = sum + add;
+  }.sum;
+  covered == base_dom.finite.elems.len()
+} else if pieces.len() == 0 { false } else {
+  first_lo = match pieces[0] { #outOfBounds -> #none, p -> iv_lo(p.dom.interval) };
+  last_hi = match pieces[pieces.len() - 1] { #outOfBounds -> #none, p -> iv_hi(p.dom.interval) };
+  if !opt_bound_eq(first_lo, iv_lo(base_dom.interval)) || !opt_bound_eq(last_hi, iv_hi(base_dom.interval)) {
+    false
+  } else {
+    step = base_dom.congruence.modulus;
+    // Check that no adjacent pair leaves a gap of size `>= step`.
+    loop i {
+      initial .ok = true;
+      while i + 1 < pieces.len() && ok;
+      h0_opt = match pieces[i] { #outOfBounds -> #none, p -> iv_hi(p.dom.interval) };
+      l1_opt = match pieces[i + 1] { #outOfBounds -> #none, p -> iv_lo(p.dom.interval) };
+      gap = match h0_opt {
+        #finite(h0) -> match l1_opt { #finite(l1) -> h0 + step < l1, _ -> false },
+        _ -> false,
+      };
+      if gap {
+        ok' = false;
+      };
+    }.ok
+  }
+};
+
+/// Ceiling-divides finite bound [b] by positive divisor [d], leaving infinities unchanged.
+///
+/// ## Params
+/// - [b]: Extended bound.
+/// - [d]: Positive divisor ($d > 0$).
+///
+/// ## Returns
+/// Divided extended `Bound`.
+local div_bound_ceil(b: Bound, d: int) -> Bound = match b {
+  #finite(v) -> #finite(v: ceil_div(v, d) else #divByZero -> v),
+  other -> other,
+};
+
+/// Floor-divides finite bound [b] by positive divisor [d], leaving infinities unchanged.
+///
+/// ## Params
+/// - [b]: Extended bound.
+/// - [d]: Positive divisor ($d > 0$).
+///
+/// ## Returns
+/// Divided extended `Bound`.
+local div_bound_floor(b: Bound, d: int) -> Bound = match b {
+  #finite(v) -> #finite(v: floor_div(v, d) else #divByZero -> v),
+  other -> other,
+};
+
+/// Computes the exact integer parameter interval
+/// $\{k \in \mathbb{Z} : x_0 + k \cdot \text{step} \in \text{dom}\}$.
+///
+/// ## Params
+/// - [x0]: Particular integer solution.
+/// - [step]: Non-zero integer parameter step.
+/// - [dom]: Target coordinate interval.
+///
+/// ## Returns
+/// Exact valid `Interval` for parameter $k$.
+local param_interval_for_linear(x0: int, step: int, dom: Interval) -> Interval {
+  shifted = iv_sub(dom, iv_singleton(x0));
+  lo = match iv_lo(shifted) { #none -> #negInf, b -> b };
+  hi = match iv_hi(shifted) { #none -> #posInf, b -> b };
+  (new_lo, new_hi) = if step > 0 { (div_bound_ceil(lo, step), div_bound_floor(hi, step)) } else {
+    neg_s = -step;
+    (div_bound_ceil(bound_neg(hi), neg_s), div_bound_floor(bound_neg(lo), neg_s))
+  };
+  iv_closed(new_lo, new_hi)
+}
+
+/// Picks one canonical integer belonging to non-empty `Interval` [iv].
+///
+/// ## Params
+/// - [iv]: Candidate interval.
+///
+/// ## Returns
+/// Present `OptInt` when [iv] is non-empty, else absent.
+local pick_int_in_interval(iv: Interval) -> OptInt = if iv_is_empty(iv) { opt_int_none() } else {
+  match iv_lo(iv) {
+    #finite(lo) -> opt_int_some(lo),
+    _ -> match iv_hi(iv) { #finite(hi) -> opt_int_some(hi), _ -> opt_int_some(0) },
+  }
+};
+
+/// Solves $b_c = a \cdot x_2 + b_l$ for a constant piece [const_p] against a non-constant piece [lin_p].
+///
+/// ## Params
+/// - [const_p]: Constant piece (`a == 0`).
+/// - [lin_p]: Linear piece (`a != 0`).
+///
+/// ## Returns
+/// Present `OptIntPair` `(x1, x2)` with `x1 != x2` and matching images, else absent.
+local solve_const_vs_linear(const_p: LinearPiece, lin_p: LinearPiece) -> OptIntPair {
+  x1 = pick_int_in_domain(const_p.dom);
+  diff = const_p.b - lin_p.b;
+  abs_a = abs(lin_p.a);
+  rem = rem_euclid(diff, abs_a) else #divByZero -> 1;
+  if rem != 0 { opt_int_pair_none() } else {
+    x2 = floor_div(diff, lin_p.a) else #divByZero -> x1;
+    if x1 != x2 && idom_contains(lin_p.dom, x2) { OptIntPair(has: true, a: x1, b: x2) } else {
+      opt_int_pair_none()
+    }
+  }
+}
+
+/// Solves $a_1 x_1 + b_1 = a_2 x_2 + b_2$ with $x_1 \in p_1.\text{dom}$, $x_2 \in p_2.\text{dom}$, and
+/// $x_1 \ne x_2$ via the extended Euclidean algorithm.
+///
+/// ## Params
+/// - [p1]: First linear piece.
+/// - [p2]: Second linear piece.
+///
+/// ## Returns
+/// Present `OptIntPair` `(x1, x2)` witnessing an exact overlap, or absent.
+find_linear_overlap_witness(p1: LinearPiece, p2: LinearPiece) -> OptIntPair = if p1.a == 0 && p2.a == 0 {
+  x1 = pick_int_in_domain(p1.dom);
+  x2 = pick_int_in_domain(p2.dom);
+  if p1.b == p2.b && x1 != x2 { OptIntPair(has: true, a: x1, b: x2) } else { opt_int_pair_none() }
+} else if p1.a == 0 { solve_const_vs_linear(p1, p2) } else if p2.a == 0 {
+  swapped = solve_const_vs_linear(p2, p1);
+  if swapped.has then OptIntPair(has: true, a: swapped.b, b: swapped.a) else opt_int_pair_none()
+} else {
+  rhs = p2.b - p1.b;
+  e = egcd(p1.a, -p2.a);
+  rem = rem_euclid(rhs, e.g) else #divByZero -> 1;
+  if rem != 0 { opt_int_pair_none() } else {
+    scale = floor_div(rhs, e.g) else #divByZero -> 0;
+    x1_0 = e.x * scale;
+    x2_0 = e.y * scale;
+    step1 = floor_div(p2.a, e.g) else #divByZero -> 1;
+    step2 = floor_div(p1.a, e.g) else #divByZero -> 1;
+    k_iv = iv_meet(
+      param_interval_for_linear(x1_0, step1, p1.dom.interval),
+      param_interval_for_linear(x2_0, step2, p2.dom.interval),
+    );
+    k_opt = pick_int_in_interval(k_iv);
+    if !k_opt.has { opt_int_pair_none() } else {
+      x1 = x1_0 + k_opt.val * step1;
+      x2 = x2_0 + k_opt.val * step2;
+      if x1 != x2 && idom_contains(p1.dom, x1) && idom_contains(p2.dom, x2) {
+        OptIntPair(has: true, a: x1, b: x2)
+      } else { opt_int_pair_none() }
+    }
+  }
+};
+
+/// Picks two distinct integers inside reduced `IntDomain` [id], or returns absent if singleton.
+///
+/// ## Params
+/// - [id]: Reduced integer domain.
+///
+/// ## Returns
+/// Present `OptIntPair` with `a != b`, or absent if `|id| <= 1`.
+pick_two_ints_in_int_domain(id: IntDomain) -> OptIntPair = if id.finite.has {
+  if id.finite.elems.len() >= 2 {
+    a = id.finite.elems[0] else #outOfBounds -> 0;
+    b = id.finite.elems[1] else #outOfBounds -> 0;
+    OptIntPair(has: true, a:, b:)
+  } else { opt_int_pair_none() }
+} else {
+  m = id.congruence.modulus;
+  a = pick_int_in_domain(id);
+  b = a + m;
+  if idom_contains(id, b) { OptIntPair(has: true, a:, b:) } else {
+    c = a - m;
+    if idom_contains(id, c) { OptIntPair(has: true, a: c, b: a) } else { opt_int_pair_none() }
+  }
+};

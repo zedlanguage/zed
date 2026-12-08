@@ -1,0 +1,179 @@
+//! Binary min-heap and $O(m \log m)$ interval-order sorting utilities for the Catalog Entry 5 piecewise
+//! sweep-line verifier (`piecewise_sweep.zed`).
+//!
+//! Split from `piecewise_sweep.zed` so every module remains strictly below 500 LOC.
+
+import domains.injective.piecewise_cover.{LinearPiece};
+
+import domains.shapes.ext_dom.{Bound, Interval, bound_cmp, iv_hi, iv_lo};
+
+import domains.units.ext_num.{Ordering, int_cmp, ord_then};
+
+/// Active sweep-line expiration entry `(hi, idx)` ordered by `(hi, idx)` ascending.
+///
+/// ## Fields
+/// - [hi]: Upper bound of piece image interval.
+/// - [idx]: Index into the active `LinearPiece` array.
+struct BoundHeapEntry { hi: Bound, idx: int }
+
+/// Lexicographic ordering of two intervals by `(lo, hi)` matching `piecewise.rs::cmp_interval_lo`.
+///
+/// ## Params
+/// - [a]: Left interval.
+/// - [b]: Right interval.
+///
+/// ## Returns
+/// Exact three-way `Ordering`.
+cmp_interval_lo(a: Interval, b: Interval) -> Ordering {
+  a_lo = match iv_lo(a) { #none -> #posInf, v -> v };
+  b_lo = match iv_lo(b) { #none -> #posInf, v -> v };
+  a_hi = match iv_hi(a) { #none -> #negInf, v -> v };
+  b_hi = match iv_hi(b) { #none -> #negInf, v -> v };
+  ord_then(bound_cmp(a_lo, b_lo), bound_cmp(a_hi, b_hi))
+}
+
+/// Returns `true` iff heap entry [a] is strictly smaller than [b].
+///
+/// ## Params
+/// - [a]: Left entry.
+/// - [b]: Right entry.
+///
+/// ## Returns
+/// `true` when `(a.hi, a.idx) < (b.hi, b.idx)`.
+local heap_entry_lt(a: BoundHeapEntry, b: BoundHeapEntry) -> bool = ord_then(
+  bound_cmp(a.hi, b.hi),
+  int_cmp(a.idx, b.idx),
+)
+  == #lt;
+
+/// Swaps indices [i] and [j] in a [BoundHeapEntry] array linearly without RC=2 copies.
+///
+/// ## Params
+/// - [xs]: Heap array.
+/// - [i]: First valid index.
+/// - [j]: Second valid index.
+///
+/// ## Returns
+/// Updated heap array.
+local swap_heap(xs: [BoundHeapEntry], i: int, j: int) -> [BoundHeapEntry] = if i == j { xs } else {
+  dummy = BoundHeapEntry(hi: #posInf, idx: 0);
+  a = xs[i] else #outOfBounds -> dummy;
+  b = xs[j] else #outOfBounds -> dummy;
+  s1: [BoundHeapEntry] = xs.set(i, b) else #outOfBounds -> [];
+  s1.set(j, a) else #outOfBounds -> []
+};
+
+/// Pushes [item] onto binary min-heap [heap] in $O(\log n)$ time.
+///
+/// ## Params
+/// - [heap]: Existing min-heap array.
+/// - [item]: New expiration entry.
+///
+/// ## Returns
+/// Updated min-heap array.
+bound_heap_push(heap: [BoundHeapEntry], item: BoundHeapEntry) -> [BoundHeapEntry] {
+  dummy = BoundHeapEntry(hi: #posInf, idx: 0);
+  h0 = heap.push(item);
+  loop {
+    initial .h = h0;
+    initial i = h0.len() - 1;
+    initial done = false;
+    while i > 0 && !done;
+    p = (i - 1) div 2;
+    cur = h[i] else #outOfBounds -> dummy;
+    par = h[p] else #outOfBounds -> dummy;
+    if heap_entry_lt(cur, par) {
+      h' = swap_heap(h, i, p);
+      i' = p;
+    } else {
+      done' = true;
+    };
+  }.h
+}
+
+/// Pops the minimum entry from non-empty binary min-heap [heap] in $O(\log n)$ time.
+///
+/// ## Params
+/// - [heap]: Non-empty min-heap array.
+///
+/// ## Returns
+/// Updated min-heap array with the minimum root removed.
+bound_heap_pop(heap: [BoundHeapEntry]) -> [BoundHeapEntry] = if heap.len() <= 1 { [] } else {
+  dummy = BoundHeapEntry(hi: #posInf, idx: 0);
+  last_idx = heap.len() - 1;
+  last = heap[last_idx] else #outOfBounds -> dummy;
+  shrunk = heap.slice(0, last_idx);
+  h0: [BoundHeapEntry] = shrunk.set(0, last) else #outOfBounds -> [];
+  n = h0.len();
+  // Sift root down to restore the min-heap invariant.
+  loop {
+    initial .h = h0;
+    initial i = 0;
+    initial done = false;
+    while !done;
+    l = 2 * i + 1;
+    r = 2 * i + 2;
+    cur = h[i] else #outOfBounds -> dummy;
+    best1 = if l < n && heap_entry_lt(h[l] else #outOfBounds -> dummy, cur) then l else i;
+    best1_val = h[best1] else #outOfBounds -> dummy;
+    best = if r < n && heap_entry_lt(h[r] else #outOfBounds -> dummy, best1_val) { r } else { best1 };
+    if best != i {
+      h' = swap_heap(h, i, best);
+      i' = best;
+    } else {
+      done' = true;
+    };
+  }.h
+};
+
+/// Merges two index arrays sorted by `pieces[i].img_iv` lower bound ascending.
+///
+/// ## Params
+/// - [left]: First sorted index slice.
+/// - [right]: Second sorted index slice.
+/// - [pieces]: Piece table.
+///
+/// ## Returns
+/// Merged index array sorted by image interval lower bound.
+local merge_img_order(left: [int], right: [int], pieces: [LinearPiece]) -> [int] = loop {
+  initial i = 0;
+  initial j = 0;
+  initial .out: [int] = [];
+  while i < left.len() || j < right.len();
+  if i >= left.len() {
+    out' = out.push(right[j] else #outOfBounds -> 0);
+    j' = j + 1;
+  } else if j >= right.len() {
+    out' = out.push(left[i] else #outOfBounds -> 0);
+    i' = i + 1;
+  } else {
+    li = left[i] else #outOfBounds -> 0;
+    rj = right[j] else #outOfBounds -> 0;
+    iv_l = match pieces[li] { #outOfBounds -> #empty, p -> p.img_iv };
+    iv_r = match pieces[rj] { #outOfBounds -> #empty, p -> p.img_iv };
+    if cmp_interval_lo(iv_l, iv_r) != #gt {
+      out' = out.push(li);
+      i' = i + 1;
+    } else {
+      out' = out.push(rj);
+      j' = j + 1;
+    };
+  };
+}.out;
+
+/// Deterministic $O(m \log m)$ merge sort of piece indices by image interval lower bound.
+///
+/// ## Params
+/// - [idxs]: Piece index slice.
+/// - [pieces]: Piece table.
+///
+/// ## Returns
+/// Index array sorted by `cmp_interval_lo(pieces[i].img_iv, pieces[j].img_iv)`.
+sort_by_img(idxs: [int], pieces: [LinearPiece]) -> [int] = if idxs.len() <= 1 { idxs } else {
+  mid = idxs.len() div 2;
+  merge_img_order(
+    sort_by_img(idxs.slice(0, mid), pieces),
+    sort_by_img(idxs.slice(mid, idxs.len()), pieces),
+    pieces,
+  )
+};

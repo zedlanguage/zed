@@ -1,0 +1,413 @@
+//! Core propagation, unary tightening, singleton fixpoint substitution, and bipartite forest verification
+//! helpers backing `domains.shapes.ext_acyclic`.
+//!
+//! Split from `ext_acyclic.zed` so every module stays strictly below 500 LOC.
+
+import domains.shapes.ext_dom.{
+  DomainRefusal,
+  Interval,
+  bound_eq,
+  iv_as_singleton,
+  iv_at_least,
+  iv_at_most,
+  iv_closed,
+  iv_eq,
+  iv_hi,
+  iv_is_empty,
+  iv_lo,
+  iv_meet,
+  iv_singleton,
+  iv_top,
+  refusal_coupled_dense,
+};
+
+import domains.shapes.ext_dom_int.{CmpOp, LinearConstraint, LinearTerm, VarId};
+
+import domains.units.ext_intern.{uf_new, uf_union};
+
+import domains.units.ext_rat.{
+  Rat,
+  rat_add,
+  rat_ceil,
+  rat_cmp,
+  rat_div,
+  rat_eq,
+  rat_floor,
+  rat_from_int,
+  rat_is_int,
+  rat_is_neg,
+  rat_mul,
+  rat_sub,
+  rat_zero,
+};
+
+/// Exact rational bound `BoundRat` for interval propagation over multi-variable rows.
+///
+/// ## Variants
+/// - [#negInf]: $-\infty$.
+/// - [#fin]: Finite exact rational bound.
+/// - [#posInf]: $+\infty$.
+type BoundRat = #negInf | #fin(r: Rat) | #posInf;
+
+/// Evaluates `lhs op rhs` over exact rationals.
+///
+/// ## Params
+/// - [lhs]: Left rational.
+/// - [op]: Comparison operator.
+/// - [rhs]: Right rational.
+///
+/// ## Returns
+/// Truth value of the comparison.
+eval_rat_cmp(lhs: Rat, op: CmpOp, rhs: Rat) -> bool {
+  o = rat_cmp(lhs, rhs);
+  match op {
+    #lt -> o == #lt,
+    #le -> o != #gt,
+    #eq -> o == #eq,
+    #ne -> o != #eq,
+    #ge -> o != #lt,
+    #gt -> o == #gt,
+  }
+}
+
+/// Flips inequality direction when dividing both sides by a negative coefficient.
+///
+/// ## Params
+/// - [op]: Original operator.
+///
+/// ## Returns
+/// Flipped `CmpOp`.
+local flip_cmp(op: CmpOp) -> CmpOp = match op {
+  #lt -> #gt,
+  #le -> #ge,
+  #eq -> #eq,
+  #ne -> #ne,
+  #ge -> #le,
+  #gt -> #lt,
+};
+
+/// Removes a single boundary integer [v] from [iv] when it sits on an endpoint.
+///
+/// ## Params
+/// - [iv]: Interval.
+/// - [v]: Forbidden integer value.
+///
+/// ## Returns
+/// Tightened `Interval`.
+local exclude_int(iv: Interval, v: int) -> Interval = match iv {
+  #empty -> #empty,
+  #range(lo, hi) -> {
+    vb = #finite(v:);
+    if bound_eq(lo, vb) && bound_eq(hi, vb) { #empty } else if bound_eq(lo, vb) {
+      iv_closed(#finite(v: v + 1), hi)
+    } else if bound_eq(hi, vb) { iv_closed(lo, #finite(v: v - 1)) } else { iv }
+  },
+};
+
+/// Tightens `bounds[term.var]` for `term.coeff * x op rhs`, returning `#unsat` on contradiction.
+///
+/// ## Params
+/// - [bounds]: Current intervals.
+/// - [term]: Single linear term.
+/// - [op]: Comparison operator.
+/// - [rhs]: Right-hand side rational.
+///
+/// ## Returns
+/// `#ok(bounds:)` or `#unsat`.
+tighten_unary(bounds: [Interval], term: LinearTerm, op: CmpOp, rhs: Rat) -> #ok(bounds: [Interval])
+  | #unsat = match rat_div(rhs, term.coeff) {
+  #divByZero -> if eval_rat_cmp(rat_zero(), op, rhs) then #ok(bounds:) else #unsat,
+  ratio -> {
+    eff = if rat_is_neg(term.coeff) then flip_cmp(op) else op;
+    idx = term.var.raw;
+    cur = bounds[idx] else #outOfBounds -> iv_top();
+    next = match eff {
+      #eq -> if !rat_is_int(ratio) then #empty else iv_meet(cur, iv_singleton(rat_floor(ratio))),
+      #ne -> if !rat_is_int(ratio) then cur else exclude_int(cur, rat_floor(ratio)),
+      #le -> iv_meet(cur, iv_at_most(rat_floor(ratio))),
+      #lt -> {
+        hi = if rat_is_int(ratio) then rat_floor(ratio) - 1 else rat_floor(ratio);
+        iv_meet(cur, iv_at_most(hi))
+      },
+      #ge -> iv_meet(cur, iv_at_least(rat_ceil(ratio))),
+      #gt -> {
+        lo = if rat_is_int(ratio) then rat_ceil(ratio) + 1 else rat_ceil(ratio);
+        iv_meet(cur, iv_at_least(lo))
+      },
+    };
+    if iv_is_empty(next) { #unsat } else {
+      nb: [Interval] = bounds.set(idx, next) else #outOfBounds -> [];
+      #ok(bounds: nb)
+    }
+  },
+};
+
+/// Checks a multi-variable disequality when all referenced variables are singletons.
+///
+/// ## Params
+/// - [bounds]: Current intervals.
+/// - [c]: Disequality constraint (`c.op == #ne`).
+///
+/// ## Returns
+/// `false` iff all variables are singletons and their sum equals `c.rhs`.
+check_diseq_singletons(bounds: [Interval], c: LinearConstraint) -> bool {
+  st = loop i {
+    initial .all_fixed = true;
+    initial .sum = rat_zero();
+    while i < c.terms.len() && all_fixed;
+    t = c.terms[i] else #outOfBounds -> LinearTerm(var: VarId(raw: 0), coeff: rat_zero());
+    match iv_as_singleton(bounds[t.var.raw] else #outOfBounds -> iv_top()) {
+      #none -> {
+        all_fixed' = false;
+      },
+      v -> {
+        sum' = rat_add(sum, rat_mul(t.coeff, rat_from_int(v)));
+      },
+    };
+  };
+  !st.all_fixed || !rat_eq(st.sum, c.rhs)
+}
+
+/// Dummy empty `LinearConstraint` helper used only in unreachable `#outOfBounds` fallbacks.
+///
+/// ## Returns
+/// Empty `0 == 0` `LinearConstraint`.
+empty_lin_con() -> LinearConstraint = LinearConstraint(terms: [], op: #eq, rhs: rat_zero());
+
+/// Performs one singleton-substitution pass over [cur_rows].
+///
+/// ## Params
+/// - [b]: Current intervals.
+/// - [cur_rows]: Active multi-variable constraints.
+///
+/// ## Returns
+/// `#ok(bounds:, rows:, changed:)` or `#unsat`.
+local subst_singletons_pass(b: [Interval], cur_rows: [LinearConstraint]) -> #ok(
+  bounds: [Interval],
+  rows: [LinearConstraint],
+  changed: bool,
+)
+  | #unsat {
+  pass = loop ri {
+    initial .pb = b;
+    initial .kept: [LinearConstraint] = [];
+    initial .changed = false;
+    initial .bad = false;
+    while ri < cur_rows.len() && !bad;
+    r = cur_rows[ri] else #outOfBounds -> empty_lin_con();
+    red = loop ti {
+      initial .rem: [LinearTerm] = [];
+      initial .rhs = r.rhs;
+      initial .stripped = false;
+      while ti < r.terms.len();
+      t = r.terms[ti] else #outOfBounds -> LinearTerm(var: VarId(raw: 0), coeff: rat_zero());
+      match iv_as_singleton(pb[t.var.raw] else #outOfBounds -> iv_top()) {
+        #none -> {
+          rem' = rem.push(t);
+        },
+        v -> {
+          rhs' = rat_sub(rhs, rat_mul(t.coeff, rat_from_int(v)));
+          stripped' = true;
+        },
+      };
+    };
+    if red.rem.len() == 0 {
+      if !eval_rat_cmp(rat_zero(), r.op, red.rhs) {
+        bad' = true;
+      } else {
+        changed' = true;
+      };
+    } else if red.rem.len() == 1 {
+      only = red.rem[0] else #outOfBounds -> LinearTerm(var: VarId(raw: 0), coeff: rat_zero());
+      match tighten_unary(pb, only, r.op, red.rhs) {
+        #unsat -> {
+          bad' = true;
+        },
+        #ok(nb) -> {
+          pb' = nb;
+          changed' = true;
+        },
+      };
+    } else {
+      kept' = kept.push(LinearConstraint(terms: red.rem, op: r.op, rhs: red.rhs));
+      if red.stripped {
+        changed' = true;
+      };
+    };
+  };
+  if pass.bad then #unsat else #ok(bounds: pass.pb, rows: pass.kept, changed: pass.changed)
+}
+
+/// Substitutes singleton variables out of [rows] to fixpoint, tightening any newly unary rows.
+///
+/// ## Params
+/// - [bounds]: Current intervals.
+/// - [rows]: Multi-variable constraints (`op != #ne`).
+///
+/// ## Returns
+/// `#ok(bounds:, rows:)` or `#unsat`.
+subst_singletons_fixpoint(bounds: [Interval], rows: [LinearConstraint]) -> #ok(
+  bounds: [Interval],
+  rows: [LinearConstraint],
+)
+  | #unsat {
+  max_iters = bounds.len() + rows.len() + 2;
+  st = loop iter {
+    initial .b = bounds;
+    initial .cur_rows = rows;
+    initial .unsat = false;
+    initial done = false;
+    while iter < max_iters && !unsat && !done;
+    match subst_singletons_pass(b, cur_rows) {
+      #unsat -> {
+        unsat' = true;
+      },
+      #ok(nb, nr, ch) -> {
+        b' = nb;
+        cur_rows' = nr;
+        if !ch {
+          done' = true;
+        };
+      },
+    };
+  };
+  if st.unsat then #unsat else #ok(bounds: st.b, rows: st.cur_rows)
+}
+
+/// Verifies that the variable-constraint bipartite incidence graph of [rows] is a forest.
+///
+/// ## Params
+/// - [var_count]: Number of variables.
+/// - [rows]: Active multi-variable constraints.
+///
+/// ## Returns
+/// `#acyclic` or `#cyclic(ref:)` with `#coupledDenseSystem`.
+verify_bipartite_forest(var_count: int, rows: [LinearConstraint]) -> #acyclic | #cyclic(ref: DomainRefusal) {
+  total_nodes = var_count + rows.len();
+  st = loop ri {
+    initial .uf = uf_new(total_nodes);
+    initial .cyclic = false;
+    while ri < rows.len() && !cyclic;
+    r = rows[ri] else #outOfBounds -> empty_lin_con();
+    c_node = var_count + ri;
+    inner = loop ti {
+      initial .iuf = uf;
+      initial .hit = false;
+      while ti < r.terms.len() && !hit;
+      t = r.terms[ti] else #outOfBounds -> LinearTerm(var: VarId(raw: 0), coeff: rat_zero());
+      (nuf, merged) = uf_union(iuf, t.var.raw, c_node);
+      iuf' = nuf;
+      if !merged {
+        hit' = true;
+      };
+    };
+    uf' = inner.iuf;
+    if inner.hit {
+      cyclic' = true;
+    };
+  };
+  if st.cyclic {
+    #cyclic(
+      ref: refusal_coupled_dense(
+        "coupled multi-variable cyclic linear core outside the acyclic O((V+E) log V) fragment",
+      ),
+    )
+  } else { #acyclic }
+}
+
+/// Multiplies integer [iv] by rational [coeff], returning `(lo, hi)` in [BoundRat].
+///
+/// ## Params
+/// - [iv]: Non-empty integer interval.
+/// - [coeff]: Non-zero rational coefficient.
+///
+/// ## Returns
+/// Scaled rational interval `(lo, hi)`.
+local scale_iv_rat(iv: Interval, coeff: Rat) -> (BoundRat, BoundRat) {
+  lo_r = match iv_lo(iv) {
+    #finite(v) -> #fin(r: rat_mul(rat_from_int(v), coeff)),
+    _ -> if rat_is_neg(coeff) then #posInf else #negInf,
+  };
+  hi_r = match iv_hi(iv) {
+    #finite(v) -> #fin(r: rat_mul(rat_from_int(v), coeff)),
+    _ -> if rat_is_neg(coeff) then #negInf else #posInf,
+  };
+  if rat_is_neg(coeff) then (hi_r, lo_r) else (lo_r, hi_r)
+}
+
+/// Adds two [BoundRat] values.
+///
+/// ## Params
+/// - [a]: Left bound.
+/// - [b]: Right bound.
+///
+/// ## Returns
+/// Sum [BoundRat].
+local brat_add(a: BoundRat, b: BoundRat) -> BoundRat = match a {
+  #negInf -> #negInf,
+  #posInf -> #posInf,
+  #fin(ra) -> match b { #negInf -> #negInf, #posInf -> #posInf, #fin(rb) -> #fin(r: rat_add(ra, rb)) },
+};
+
+/// Propagates interval bounds across one constraint row for every variable appearing in it.
+///
+/// ## Params
+/// - [bounds]: Current intervals.
+/// - [row]: Active linear constraint.
+///
+/// ## Returns
+/// `#ok(bounds:, changed:)` or `#unsat`.
+propagate_row(bounds: [Interval], row: LinearConstraint) -> #ok(bounds: [Interval], changed: bool) | #unsat {
+  use_upper = row.op == #eq || row.op == #le || row.op == #lt;
+  use_lower = row.op == #eq || row.op == #ge || row.op == #gt;
+  up_op: CmpOp = if row.op == #lt then #lt else #le;
+  lo_op: CmpOp = if row.op == #gt then #gt else #ge;
+  st = loop k {
+    initial .b = bounds;
+    initial .ch = false;
+    initial .bad = false;
+    while k < row.terms.len() && !bad;
+    tk = row.terms[k] else #outOfBounds -> LinearTerm(var: VarId(raw: 0), coeff: rat_zero());
+    others = loop j {
+      initial .olo: BoundRat = #fin(r: rat_zero());
+      initial .ohi: BoundRat = #fin(r: rat_zero());
+      while j < row.terms.len();
+      if j != k {
+        tj = row.terms[j] else #outOfBounds -> LinearTerm(var: VarId(raw: 0), coeff: rat_zero());
+        (s_lo, s_hi) = scale_iv_rat(b[tj.var.raw] else #outOfBounds -> iv_top(), tj.coeff);
+        olo' = brat_add(olo, s_lo);
+        ohi' = brat_add(ohi, s_hi);
+      };
+    };
+    r1 = if use_upper {
+      match others.olo { #fin(ol) -> tighten_unary(b, tk, up_op, rat_sub(row.rhs, ol)), _ -> #ok(bounds: b) }
+    } else { #ok(bounds: b) };
+    match r1 {
+      #unsat -> {
+        bad' = true;
+      },
+      #ok(nb1) -> {
+        r2 = if use_lower {
+          match others.ohi {
+            #fin(oh) -> tighten_unary(nb1, tk, lo_op, rat_sub(row.rhs, oh)),
+            _ -> #ok(bounds: nb1),
+          }
+        } else { #ok(bounds: nb1) };
+        match r2 {
+          #unsat -> {
+            bad' = true;
+          },
+          #ok(nb2) -> {
+            old_v = b[tk.var.raw] else #outOfBounds -> iv_top();
+            new_v = nb2[tk.var.raw] else #outOfBounds -> iv_top();
+            if !iv_eq(new_v, old_v) {
+              ch' = true;
+            };
+            b' = nb2;
+          },
+        };
+      },
+    };
+  };
+  if st.bad then #unsat else #ok(bounds: st.b, changed: st.ch)
+}

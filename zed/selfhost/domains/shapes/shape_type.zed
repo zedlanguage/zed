@@ -1,0 +1,201 @@
+//! Core dependent tensor shape data types ([OptSymId], [ShapeAxis], [TensorShape]) and validation /
+//! transposition primitives (`design/04-05 §8.4`).
+//!
+//! Split from `shapes/ops.zed` (mirroring the `ShapeAxis` + `TensorShape` portion of
+//! `crates/zed-domains/src/shapes/ops.rs`) so every module stays strictly below 500 LOC.
+
+import domains.shapes.errors.{ShapeError, shape_res_is_ok};
+
+import domains.shapes.size_expr.{SizeExpr, size_as_const, size_from_int};
+
+import domains.units.ext_intern.{SymId};
+
+/// Optional interned axis level name (`SymId`) boxed uniformly across call boundaries.
+///
+/// ## Fields
+/// - [has]: `true` when [sym] holds a level name.
+/// - [sym]: Interned symbol identifier when [has] is `true`.
+struct OptSymId { has: bool, sym: SymId }
+
+/// Absent axis level name.
+///
+/// ## Returns
+/// `OptSymId(has: false, sym: SymId(raw: 0))`.
+opt_sym_none() -> OptSymId = OptSymId(has: false, sym: SymId(raw: 0));
+
+/// Present axis level name wrapping [sym].
+///
+/// ## Params
+/// - [sym]: Interned axis name.
+///
+/// ## Returns
+/// `OptSymId(has: true, sym:)`.
+opt_sym_some(sym: SymId) -> OptSymId = OptSymId(has: true, sym:);
+
+/// Chooses the first present optional symbol between [a] and [b].
+///
+/// ## Params
+/// - [a]: Preferred optional symbol.
+/// - [b]: Fallback optional symbol.
+///
+/// ## Returns
+/// [a] if present, otherwise [b].
+opt_sym_or(a: OptSymId, b: OptSymId) -> OptSymId = if a.has then a else b;
+
+/// Single axis of a dependent tensor shape (`[T; name: d]` or `[T; d]`).
+///
+/// ## Fields
+/// - [name]: Optional level name (`n:`, `h:`, `w:`, `c:`).
+/// - [extent]: Axis extent expression (`int[0..]`, wildcard, symbolic, affine, or nonlinear).
+struct ShapeAxis { name: OptSymId, extent: SizeExpr }
+
+/// Creates an unnamed [ShapeAxis] with [extent].
+///
+/// ## Params
+/// - [extent]: Axis extent expression.
+///
+/// ## Returns
+/// Unnamed [ShapeAxis].
+axis_unnamed(extent: SizeExpr) -> ShapeAxis = ShapeAxis(name: opt_sym_none(), extent:);
+
+/// Creates a named [ShapeAxis] (`name: extent`).
+///
+/// ## Params
+/// - [name]: Interned axis label.
+/// - [extent]: Axis extent expression.
+///
+/// ## Returns
+/// Named [ShapeAxis].
+axis_named(name: SymId, extent: SizeExpr) -> ShapeAxis = ShapeAxis(name: opt_sym_some(name), extent:);
+
+/// Canonical $k$-level dependent tensor shape `[T; d1, ..., dk]`, equivalent to nested exact morphisms
+/// `int[0..<d1] -> ... -> int[0..<dk] -> T` (`§8.4`).
+///
+/// ## Fields
+/// - [axes]: Ordered axes from outermost (`0`) to innermost (`rank - 1`).
+struct TensorShape { axes: [ShapeAxis] }
+
+/// Rank-0 scalar shape `[]`.
+///
+/// ## Returns
+/// Empty [TensorShape].
+shape_scalar() -> TensorShape = TensorShape(axes: []);
+
+/// Rank-1 vector shape `[T; extent]`.
+///
+/// ## Params
+/// - [extent]: Vector length expression.
+///
+/// ## Returns
+/// Rank-1 [TensorShape].
+shape_vector(extent: SizeExpr) -> TensorShape = TensorShape(axes: [axis_unnamed(extent)]);
+
+/// Rank-2 matrix shape `[T; rows, cols]`.
+///
+/// ## Params
+/// - [rows]: Row extent expression.
+/// - [cols]: Column extent expression.
+///
+/// ## Returns
+/// Rank-2 [TensorShape].
+shape_matrix(rows: SizeExpr, cols: SizeExpr) -> TensorShape = TensorShape(
+  axes: [axis_unnamed(rows), axis_unnamed(cols)],
+);
+
+/// Validates that every static constant axis extent in [shape] is non-negative ($\ge 0$).
+///
+/// ## Params
+/// - [shape]: Tensor shape to validate.
+///
+/// ## Returns
+/// `#ok` if all static extents are $\ge 0$, or `#err(#negativeExtent(...))`.
+shape_validate_static_nonneg(shape: TensorShape) -> #ok | #err(err: ShapeError) = loop i {
+  initial .res: #ok | #err(err: ShapeError) = #ok;
+  while i < shape.axes.len() && shape_res_is_ok(res);
+  ax = shape.axes[i] else #outOfBounds -> axis_unnamed(size_from_int(0));
+  next_res: #ok | #err(err: ShapeError) = match size_as_const(ax.extent) {
+    #none -> #ok,
+    c -> if c < 0 then #err(err: #negativeExtent(axis: i, value: c)) else #ok,
+  };
+  res' = next_res;
+}.res;
+
+/// Constructs a [TensorShape] from explicit [axes] after verifying static extents are $\ge 0$.
+///
+/// ## Params
+/// - [axes]: Ordered shape axes.
+///
+/// ## Returns
+/// `#ok(shape:)` or `#err(err:)`.
+shape_new(axes: [ShapeAxis]) -> #ok(shape: TensorShape) | #err(err: ShapeError) {
+  s = TensorShape(axes:);
+  match shape_validate_static_nonneg(s) { #err(e) -> #err(err: e), #ok -> #ok(shape: s) }
+}
+
+/// Returns the tensor rank (number of axes) of [shape].
+///
+/// ## Params
+/// - [shape]: Tensor shape.
+///
+/// ## Returns
+/// Non-negative rank $k$.
+shape_rank(shape: TensorShape) -> int = shape.axes.len();
+
+/// Looks up the first axis index matching [name], returning `-1` if absent.
+///
+/// ## Params
+/// - [shape]: Tensor shape.
+/// - [name]: Target level label.
+///
+/// ## Returns
+/// Zero-based axis index, or `-1` when not found.
+shape_axis_index_by_name(shape: TensorShape, name: SymId) -> int = loop i {
+  initial .found = -1;
+  while i < shape.axes.len() && found < 0;
+  ax = shape.axes[i] else #outOfBounds -> axis_unnamed(size_from_int(0));
+  if ax.name.has && ax.name.sym.raw == name.raw {
+    found' = i;
+  };
+}.found;
+
+/// Returns `#some(dims:)` when every axis is a static constant integer, else `#none`.
+///
+/// ## Params
+/// - [shape]: Tensor shape.
+///
+/// ## Returns
+/// `#some(dims:)` or `#none`.
+shape_static_dims(shape: TensorShape) -> #some(dims: [int]) | #none {
+  st = loop i {
+    initial .dims: [int] = [];
+    initial .all_const = true;
+    while i < shape.axes.len() && all_const;
+    ax = shape.axes[i] else #outOfBounds -> axis_unnamed(size_from_int(0));
+    match size_as_const(ax.extent) {
+      #none -> {
+        all_const' = false;
+      },
+      c -> {
+        dims' = dims.push(c);
+      },
+    };
+  };
+  if st.all_const then #some(dims: st.dims) else #none
+}
+
+/// Swaps the output-group `(0..m)` and input-group `(m..2m)` of a $2m$-level linear operator shape.
+///
+/// ## Params
+/// - [shape]: Operator tensor shape of even rank $2m \ge 2$.
+///
+/// ## Returns
+/// `#ok(shape:)` transposed [TensorShape], or `#err(#nonInvertibleRank(...))`.
+shape_transpose_2m(shape: TensorShape) -> #ok(shape: TensorShape) | #err(err: ShapeError) {
+  k = shape.axes.len();
+  if k < 2 || k mod 2 != 0 { #err(err: #nonInvertibleRank(op: "transpose_2m", rank: k)) } else {
+    m = k div 2;
+    head = shape.axes.slice(m, k);
+    tail = shape.axes.slice(0, m);
+    #ok(shape: TensorShape(axes: head.concat(tail)))
+  }
+}

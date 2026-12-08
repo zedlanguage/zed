@@ -1,0 +1,345 @@
+//! Sparse Kahn degree-1 row peeling and residual system construction for Catalog Entry 8 (`k -> A * k + b`
+//! full-column-rank analysis).
+//!
+//! Mirrors `AffineRow`, `ResidualSystem`, `peel_degree_one_rows`, and `build_residual_system` from
+//! `crates/zed-domains/src/injective/affine.rs` in pure `SyntaxMode::DotAssign` Zed with an exact $O(\log m)$
+//! binary min-heap.
+
+/// Single non-zero sparse matrix term `(col, coeff)` in an [AffineRow].
+///
+/// ## Fields
+/// - [col]: Local active column index in `0..d`.
+/// - [coeff]: Non-zero integer coefficient.
+struct AffineTerm { col: int, coeff: int }
+
+/// Sparse linear row containing sorted `(active_col, nonzero_coeff)` terms.
+///
+/// ## Fields
+/// - [terms]: Non-zero terms of the linear row.
+struct AffineRow { terms: [AffineTerm] }
+
+/// Result of Kahn degree-1 row peeling over $d$ active columns.
+///
+/// ## Fields
+/// - [col_fixed]: Boolean mask (`len == d`) marking peeled columns.
+/// - [fixed_count]: Total number of columns peeled via degree-1 pivots.
+/// - [all_unit_pivots]: `true` iff every peeled pivot coefficient satisfied `|c| == 1`.
+struct PeelResult { col_fixed: [bool], fixed_count: int, all_unit_pivots: bool }
+
+/// Compacted residual sparse system remaining after degree-1 Kahn peeling.
+///
+/// ## Fields
+/// - [unpeeled_cols]: Mapping `rem_col -> global_active_col`.
+/// - [rem_rows]: Non-empty residual rows re-indexed into `0..unpeeled_cols.len()`.
+/// - [col_deg]: Number of residual rows mentioning each residual column.
+struct ResidualSystem { unpeeled_cols: [int], rem_rows: [AffineRow], col_deg: [int] }
+
+/// Swaps indices [i] and [j] in integer array [xs] linearly without RC=2 copies.
+///
+/// ## Params
+/// - [xs]: Integer array.
+/// - [i]: First valid index.
+/// - [j]: Second valid index.
+///
+/// ## Returns
+/// Updated array with elements swapped.
+local swap_int_heap(xs: [int], i: int, j: int) -> [int] = if i == j { xs } else {
+  a = xs[i] else #outOfBounds -> 0;
+  b = xs[j] else #outOfBounds -> 0;
+  s1: [int] = xs.set(i, b) else #outOfBounds -> [];
+  s1.set(j, a) else #outOfBounds -> []
+};
+
+/// Pushes row index [val] into integer binary min-heap [heap] in $O(\log m)$ time.
+///
+/// ## Params
+/// - [heap]: Current min-heap array.
+/// - [val]: Row index to insert.
+///
+/// ## Returns
+/// Updated min-heap array.
+local int_heap_push(heap: [int], val: int) -> [int] {
+  h0 = heap.push(val);
+  loop {
+    initial .h = h0;
+    initial i = h0.len() - 1;
+    initial done = false;
+    while i > 0 && !done;
+    p = (i - 1) div 2;
+    cur = h[i] else #outOfBounds -> 0;
+    par = h[p] else #outOfBounds -> 0;
+    if cur < par {
+      h' = swap_int_heap(h, i, p);
+      i' = p;
+    } else {
+      done' = true;
+    };
+  }.h
+}
+
+/// Pops the minimum row index from non-empty binary min-heap [heap] in $O(\log m)$ time.
+///
+/// ## Params
+/// - [heap]: Non-empty min-heap array.
+///
+/// ## Returns
+/// Updated min-heap array with minimum element removed.
+local int_heap_pop(heap: [int]) -> [int] = if heap.len() <= 1 { [] } else {
+  last_idx = heap.len() - 1;
+  last = heap[last_idx] else #outOfBounds -> 0;
+  shrunk = heap.slice(0, last_idx);
+  h0: [int] = shrunk.set(0, last) else #outOfBounds -> [];
+  n = h0.len();
+  loop {
+    initial .h = h0;
+    initial i = 0;
+    initial done = false;
+    while !done;
+    l = 2 * i + 1;
+    r = 2 * i + 2;
+    cur = h[i] else #outOfBounds -> 0;
+    best1 = if l < n && (h[l] else #outOfBounds -> cur) < cur then l else i;
+    b1v = h[best1] else #outOfBounds -> cur;
+    best = if r < n && (h[r] else #outOfBounds -> b1v) < b1v then r else best1;
+    if best != i {
+      h' = swap_int_heap(h, i, best);
+      i' = best;
+    } else {
+      done' = true;
+    };
+  }.h
+};
+
+/// Allocates a length-[n] array filled with integer [val].
+///
+/// ## Params
+/// - [n]: Array length.
+/// - [val]: Initial integer value.
+///
+/// ## Returns
+/// Length-[n] integer array.
+fill_ints(n: int, val: int) -> [int] = loop i {
+  initial .acc: [int] = [];
+  while i < n;
+  acc' = acc.push(val);
+}.acc;
+
+/// Allocates a length-[n] array filled with boolean [val].
+///
+/// ## Params
+/// - [n]: Array length.
+/// - [val]: Initial boolean value.
+///
+/// ## Returns
+/// Length-[n] boolean array.
+local fill_bools(n: int, val: bool) -> [bool] = loop i {
+  initial .acc: [bool] = [];
+  while i < n;
+  acc' = acc.push(val);
+}.acc;
+
+/// Allocates a length-[n] array of empty integer buckets `[[int]]`.
+///
+/// ## Params
+/// - [n]: Number of buckets.
+///
+/// ## Returns
+/// Length-[n] array of empty `[int]` arrays.
+fill_int_buckets(n: int) -> [[int]] = loop i {
+  initial .acc: [[int]] = [];
+  while i < n;
+  empty_b: [int] = [];
+  acc' = acc.push(empty_b);
+}.acc;
+
+/// Safely extracts the `[AffineTerm]` slice from `rows[idx]` with concrete array type.
+///
+/// ## Params
+/// - [rows]: Sparse affine row table.
+/// - [idx]: Row index.
+///
+/// ## Returns
+/// Row terms array (`[]` when out of bounds).
+row_terms_at(rows: [AffineRow], idx: int) -> [AffineTerm] {
+  empty_t: [AffineTerm] = [];
+  (rows[idx] else #outOfBounds -> AffineRow(terms: empty_t)).terms
+}
+
+/// Builds column-to-row adjacency buckets, per-row active counts, and initial degree-1 min-heap.
+///
+/// ## Params
+/// - [d]: Number of active columns.
+/// - [rows]: Sparse affine rows.
+///
+/// ## Returns
+/// Triple `(col_rows, row_rem, init_heap)`.
+local init_peel_graph(d: int, rows: [AffineRow]) -> ([[int]], [int], [int]) {
+  st = loop r_idx {
+    initial .col_rows = fill_int_buckets(d);
+    initial .row_rem: [int] = [];
+    initial .heap: [int] = [];
+    while r_idx < rows.len();
+    terms = row_terms_at(rows, r_idx);
+    inner = loop j {
+      initial .cr = col_rows;
+      initial .active = 0;
+      while j < terms.len();
+      t = terms[j] else #outOfBounds -> AffineTerm(col: -1, coeff: 0);
+      if t.coeff != 0 && t.col >= 0 && t.col < d {
+        empty_b: [int] = [];
+        bucket: [int] = cr[t.col] else #outOfBounds -> empty_b;
+        next_b = bucket.push(r_idx);
+        cr' = cr.set(t.col, next_b) else #outOfBounds -> [];
+        active' = active + 1;
+      };
+    };
+    col_rows' = inner.cr;
+    row_rem' = row_rem.push(inner.active);
+    if inner.active == 1 {
+      heap' = int_heap_push(heap, r_idx);
+    };
+  };
+  (st.col_rows, st.row_rem, st.heap)
+}
+
+/// Finds the unique remaining unfixed non-zero pivot term in [terms].
+///
+/// ## Params
+/// - [terms]: Row terms.
+/// - [col_fixed]: Mask of already-peeled columns.
+///
+/// ## Returns
+/// Triple `(found, pivot_col, pivot_coeff)`.
+local find_pivot_term(terms: [AffineTerm], col_fixed: [bool]) -> (bool, int, int) {
+  st = loop j {
+    initial .found = false;
+    initial .pcol = -1;
+    initial .pcoeff = 0;
+    while j < terms.len() && !found;
+    t = terms[j] else #outOfBounds -> AffineTerm(col: -1, coeff: 0);
+    is_fix = col_fixed[t.col] else #outOfBounds -> true;
+    if t.coeff != 0 && !is_fix {
+      found' = true;
+      pcol' = t.col;
+      pcoeff' = t.coeff;
+    };
+  };
+  (st.found, st.pcol, st.pcoeff)
+}
+
+/// Decrements active row counts across all rows incident to `pivot_col`, pushing any newly degree-1 rows onto
+/// [heap].
+///
+/// ## Params
+/// - [incident]: Row indices touching `pivot_col`.
+/// - [row_rem]: Current remaining column count per row.
+/// - [heap]: Active degree-1 row min-heap.
+///
+/// ## Returns
+/// Updated `(row_rem, heap)` pair.
+local decrement_incident_rows(incident: [int], row_rem: [int], heap: [int]) -> ([int], [int]) {
+  st = loop j {
+    initial .rr = row_rem;
+    initial .hp = heap;
+    while j < incident.len();
+    r2 = incident[j] else #outOfBounds -> -1;
+    if r2 >= 0 && r2 < rr.len() {
+      cur = rr[r2] else #outOfBounds -> 0;
+      nxt = if cur > 0 then cur - 1 else 0;
+      rr' = rr.set(r2, nxt) else #outOfBounds -> [];
+      if nxt == 1 {
+        hp' = int_heap_push(hp, r2);
+      };
+    };
+  };
+  (st.rr, st.hp)
+}
+
+/// Performs deterministic Kahn degree-1 row peeling over [rows] in $O((m + d + \text{nnz}) \log m)$.
+///
+/// ## Params
+/// - [d]: Number of active columns.
+/// - [rows]: Sparse integer affine rows.
+///
+/// ## Returns
+/// [PeelResult] recording peeled columns, peeled count, and whether all pivots are $\pm 1$.
+peel_degree_one_rows(d: int, rows: [AffineRow]) -> PeelResult {
+  (col_rows, row_rem0, heap0) = init_peel_graph(d, rows);
+  st = loop {
+    initial .col_fixed = fill_bools(d, false);
+    initial .fixed_count = 0;
+    initial .all_unit = true;
+    initial row_rem = row_rem0;
+    initial heap = heap0;
+    while heap.len() > 0;
+    r_idx = heap[0] else #outOfBounds -> 0;
+    hp1 = int_heap_pop(heap);
+    rem_cnt = row_rem[r_idx] else #outOfBounds -> 0;
+    if rem_cnt != 1 {
+      heap' = hp1;
+    } else {
+      terms = row_terms_at(rows, r_idx);
+      (found, pcol, pcoeff) = find_pivot_term(terms, col_fixed);
+      if !found {
+        heap' = hp1;
+      } else {
+        empty_b: [int] = [];
+        incident: [int] = col_rows[pcol] else #outOfBounds -> empty_b;
+        (rr2, hp2) = decrement_incident_rows(incident, row_rem, hp1);
+        col_fixed' = col_fixed.set(pcol, true) else #outOfBounds -> [];
+        fixed_count' = fixed_count + 1;
+        all_unit' = all_unit && abs(pcoeff) == 1;
+        row_rem' = rr2;
+        heap' = hp2;
+      };
+    };
+  };
+  PeelResult(col_fixed: st.col_fixed, fixed_count: st.fixed_count, all_unit_pivots: st.all_unit)
+}
+
+/// Compacts all unpeeled columns and non-empty residual rows after Kahn peeling.
+///
+/// ## Params
+/// - [d]: Original active column count.
+/// - [col_fixed]: Peeled-column boolean mask from [peel_degree_one_rows].
+/// - [rows]: Original sparse affine rows.
+///
+/// ## Returns
+/// Compacted [ResidualSystem] with exact residual column degrees.
+build_residual_system(d: int, col_fixed: [bool], rows: [AffineRow]) -> ResidualSystem {
+  map_st = loop c {
+    initial .unpeeled: [int] = [];
+    initial .g2r = fill_ints(d, -1);
+    while c < d;
+    fixed = col_fixed[c] else #outOfBounds -> true;
+    if !fixed {
+      rc = unpeeled.len();
+      g2r' = g2r.set(c, rc) else #outOfBounds -> [];
+      unpeeled' = unpeeled.push(c);
+    };
+  };
+  rem_d = map_st.unpeeled.len();
+  row_st = loop r_idx {
+    initial .rem_rows: [AffineRow] = [];
+    initial .col_deg = fill_ints(rem_d, 0);
+    while r_idx < rows.len();
+    terms = row_terms_at(rows, r_idx);
+    inner = loop j {
+      initial .rt: [AffineTerm] = [];
+      initial .cd = col_deg;
+      while j < terms.len();
+      t = terms[j] else #outOfBounds -> AffineTerm(col: -1, coeff: 0);
+      rc = map_st.g2r[t.col] else #outOfBounds -> -1;
+      if rc >= 0 && t.coeff != 0 {
+        rt' = rt.push(AffineTerm(col: rc, coeff: t.coeff));
+        cur_d = cd[rc] else #outOfBounds -> 0;
+        cd' = cd.set(rc, cur_d + 1) else #outOfBounds -> [];
+      };
+    };
+    col_deg' = inner.cd;
+    if inner.rt.len() > 0 {
+      rem_rows' = rem_rows.push(AffineRow(terms: inner.rt));
+    };
+  };
+  ResidualSystem(unpeeled_cols: map_st.unpeeled, rem_rows: row_st.rem_rows, col_deg: row_st.col_deg)
+}

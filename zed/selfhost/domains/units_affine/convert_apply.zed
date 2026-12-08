@@ -1,0 +1,110 @@
+//! Compiled conversion plan execution ([apply_conversion]) over exact `int`/`rat` and bit-exact IEEE 754
+//! `f64`/`f32` scalar constants (`§4.7`, `§4.9`, `§4.12.6`).
+//!
+//! Factored from `crates/zed-domains/src/units_affine/convert_log.rs` so both `convert_apply.zed` and
+//! `convert_log.zed` stay strictly below 450 LOC.
+
+import domains.units.ext_intern.{f32_from_bits, f32_is_zero, f64_from_bits, f64_is_zero};
+
+import domains.units.ext_num.{ceil_div};
+
+import domains.units.ext_rat.{rat_add, rat_mul};
+
+import domains.units_affine.convert_types.{AffineTransform, ApplyResult, ConversionPlan, LogTransform};
+
+import domains.units_affine.float_core.{f32_add, f32_mul, f64_add, f64_mul};
+
+import domains.units_affine.types.{ConstNumericVal, cval_from_f32, cval_from_f64, cval_kind, nkind_name};
+
+/// Applies a compiled affine [tr] to scalar constant [val] with exact IEEE 754 bit parity.
+///
+/// Preserves signed `-0.0` on linear (`offset == 0.0`) float multiplications identically to Rust
+/// `if o == 0.0 { x * s } else { x * s + o }`.
+///
+/// ## Params
+/// - [tr]: Compiled `AffineTransform`.
+/// - [val]: Scalar value matching the plan's numeric kind.
+///
+/// ## Returns
+/// Converted `ConstNumericVal`.
+local apply_affine_transform(tr: AffineTransform, val: ConstNumericVal) -> ConstNumericVal = match tr {
+  #exactRat(scale, offset) -> match val {
+    #rat(r) -> #rat(val: rat_add(rat_mul(r, scale), offset)),
+    _ -> val,
+  },
+  #exactInt(scale, offset) -> match val { #int(n) -> #int(val: n * scale + offset), _ -> val },
+  #bitToByteCeil -> match val { #int(n) -> #int(val: ceil_div(n, 8) else #divByZero -> 0), _ -> val },
+  #floatSingleRounded(s64_b, o64_b, s32_b, o32_b) -> match val {
+    #f64(x) -> {
+      s = f64_from_bits(s64_b);
+      o = f64_from_bits(o64_b);
+      res = if f64_is_zero(o) then f64_mul(x, s) else f64_add(f64_mul(x, s), o);
+      cval_from_f64(res)
+    },
+    #f32(x) -> {
+      s = f32_from_bits(s32_b);
+      o = f32_from_bits(o32_b);
+      res = if f32_is_zero(o) then f32_mul(x, s) else f32_add(f32_mul(x, s), o);
+      cval_from_f32(res)
+    },
+    _ -> val,
+  },
+};
+
+/// Applies a compiled logarithmic [tr] to scalar constant [val] with exact IEEE 754 bit parity.
+///
+/// ## Params
+/// - [tr]: Compiled `LogTransform`.
+/// - [val]: Scalar value matching the plan's numeric kind.
+///
+/// ## Returns
+/// Converted `ConstNumericVal`.
+local apply_log_transform(tr: LogTransform, val: ConstNumericVal) -> ConstNumericVal = match tr {
+  #exactRat(base_scale, shift) -> match val {
+    #rat(r) -> #rat(val: rat_add(rat_mul(r, base_scale), shift)),
+    _ -> val,
+  },
+  #exactInt(shift) -> match val { #int(n) -> #int(val: n + shift), _ -> val },
+  #floatSingleRounded(bs64_b, sh64_b, bs32_b, sh32_b) -> match val {
+    #f64(x) -> {
+      bs = f64_from_bits(bs64_b);
+      sh = f64_from_bits(sh64_b);
+      cval_from_f64(f64_add(f64_mul(x, bs), sh))
+    },
+    #f32(x) -> {
+      bs = f32_from_bits(bs32_b);
+      sh = f32_from_bits(sh32_b);
+      cval_from_f32(f32_add(f32_mul(x, bs), sh))
+    },
+    _ -> val,
+  },
+};
+
+/// Applies a compiled `ConversionPlan` to a concrete `ConstNumericVal` (`§4.7`, `§4.9`, `§4.12`).
+///
+/// Rejects mismatched numeric representations with `#numericTypeMismatch`.
+///
+/// ## Params
+/// - [plan]: Compiled conversion plan.
+/// - [val]: Input scalar constant.
+///
+/// ## Returns
+/// `#ok(val:)` with converted value, or `#err(#numericTypeMismatch(...))`.
+apply_conversion(plan: ConversionPlan, val: ConstNumericVal) -> ApplyResult {
+  vk = cval_kind(val);
+  if vk != plan.numeric_kind {
+    #err(
+      err: #numericTypeMismatch(
+        lhs: vk,
+        rhs: plan.numeric_kind,
+        repairs: [nkind_name(plan.numeric_kind) ++ "(x)"],
+      ),
+    )
+  } else {
+    match plan.transform {
+      #identity -> #ok(val:),
+      #linear(tr) -> #ok(val: apply_affine_transform(tr, val)),
+      #log(tr) -> #ok(val: apply_log_transform(tr, val)),
+    }
+  }
+}

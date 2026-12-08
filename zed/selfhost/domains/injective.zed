@@ -1,0 +1,452 @@
+//! Fixed spec-versioned 10-entry algebraic injectivity witness catalog, deterministic structural collision
+//! counterexamples, and tractable refusal rules for `reindex` / collection remapping (`R3-02a`).
+//!
+//! Mirrors `crates/zed-domains/src/injective.rs` in pure `SyntaxMode::DotAssign` Zed, dispatching across all
+//! ten catalog entries and forwarding the public bit-swizzle API.
+
+import domains.injective.bit_swizzle.{
+  Gf2SolveOutcome,
+  OptMaskVec,
+  apply_gf2_masks,
+  is_diagonal_identity_basis,
+  max_swizzle_width,
+  solve_gf2_stack,
+  swizzle_basis_masks,
+  verify_gf2_inverse,
+  width_mask,
+};
+
+import domains.injective.bit_swizzle_check.{check_bit_swizzle};
+
+import domains.injective.bit_swizzle_eval.{
+  OptInt,
+  OptOuterAffine,
+  eval_bit_swizzle_int,
+  invert_bit_swizzle_int,
+};
+
+import domains.injective.eval_verify.{constant_collision, dropped_or_refuse};
+
+import domains.injective.facet.{check_unique_field, check_verified_call};
+
+import domains.injective.packing.{check_contiguous_mod, check_div_alone};
+
+import domains.injective.packing_stride.{check_euclidean_packing};
+
+import domains.injective.piecewise.{check_piecewise_monotone};
+
+import domains.injective.power.{check_int_pow};
+
+import domains.injective.tuple.{check_tuple_expr};
+
+import domains.injective.types.{
+  CheckMode,
+  EdgeInvertibility,
+  InjectivityOutcome,
+  InjectivityWitness,
+  IntTerm,
+  KeyDomain,
+  KeyExpr,
+  RatTerm,
+  edge_invertibility_meet,
+  injectivity_catalog_version,
+};
+
+import domains.injective.types_ops.{key_domain_is_empty, key_domain_is_singleton, trivial_identity_witness};
+
+import domains.units.ext_rat.{Rat, rat_add, rat_zero};
+
+/// Checks Catalog Entry 1 (`#tag(tag_id, inner)`) by verifying [inner] and wrapping the proven witness or
+/// tagging any verified collision output.
+///
+/// ## Params
+/// - [tag_id]: Interned/numeric atom tag identifier.
+/// - [inner]: Wrapped payload key expression.
+/// - [domains]: Full source coordinate domains.
+/// - [active]: Sorted active non-singleton coordinate indices.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// Proven `#dTagged` witness, tagged `#collision`, or `#refused`.
+local check_tagged(
+  tag_id: int,
+  inner: KeyExpr,
+  domains: [KeyDomain],
+  active: [int],
+  mode: CheckMode,
+) -> InjectivityOutcome = match check_expr_for_active(inner, domains, active, mode) {
+  #proven(sub) -> #proven(
+    witness: InjectivityWitness(
+      catalog_version: injectivity_catalog_version(),
+      entry: #identity,
+      invertibility: edge_invertibility_meet(sub.invertibility, #injective),
+      requires_collision_atom: sub.requires_collision_atom,
+      sub_witnesses: [sub],
+      detail: #dTagged(tag_id:),
+    ),
+  ),
+  #collision(col) -> #collision(col: col with { shared_output = #wTag(tag_id:, payload: col.shared_output) }),
+  #refused(refusal) -> #refused(refusal:),
+};
+
+/// Checks integer linear map `offset + sum(c_j * k_j)` under Entry 5 (univariate monotone affine) or Entry 7
+/// (generalized mixed-radix Euclidean packing).
+///
+/// ## Params
+/// - [expr]: Full `#intLinear` key expression.
+/// - [terms]: Linear `(coord, coeff)` terms.
+/// - [offset]: Additive integer offset.
+/// - [domains]: Full source coordinate domains.
+/// - [active]: Sorted active coordinate indices.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// Proven monotone/packing witness, verified collision, or deterministic refusal.
+local check_int_linear(
+  expr: KeyExpr,
+  terms: [IntTerm],
+  offset: int,
+  domains: [KeyDomain],
+  active: [int],
+  mode: CheckMode,
+) -> InjectivityOutcome = if active.len() == 1 {
+  c = active[0] else #outOfBounds -> -1;
+  dom = domains[c] else #outOfBounds -> #unbounded;
+  is_int = match dom { #intDom(_) -> true, _ -> false };
+  if !is_int { dropped_or_refuse(expr, domains, active, #strictMonotone, mode) } else {
+    slope = loop i {
+      initial .acc = 0;
+      while i < terms.len();
+      t = terms[i] else #outOfBounds -> IntTerm(coord: -1, coeff: 0);
+      if t.coord == c {
+        acc' = acc + t.coeff;
+      };
+    }.acc;
+    if slope == 0 {
+      constant_collision(
+        expr,
+        domains,
+        active,
+        #strictMonotone,
+        "zero linear slope maps every input key to a constant",
+        mode,
+      )
+    } else {
+      inv: EdgeInvertibility = if abs(slope) == 1 then #bijective else #injective;
+      #proven(
+        witness: InjectivityWitness(
+          catalog_version: injectivity_catalog_version(),
+          entry: #strictMonotone,
+          invertibility: inv,
+          requires_collision_atom: false,
+          sub_witnesses: [],
+          detail: #dMonotoneIntAffine(slope:, offset:),
+        ),
+      )
+    }
+  }
+} else {
+  match check_euclidean_packing(expr, terms, domains, active, mode) {
+    #matched(outcome) -> outcome,
+    #noMatch -> dropped_or_refuse(expr, domains, active, #euclideanPackUnpack, mode),
+  }
+};
+
+/// Checks rational linear map `offset + sum(c_j * k_j)` under Entry 5 (univariate strictly monotone rational
+/// affine).
+///
+/// ## Params
+/// - [expr]: Full `#ratLinear` key expression.
+/// - [terms]: Linear `(coord, coeff)` rational terms.
+/// - [offset]: Additive rational offset.
+/// - [domains]: Full source coordinate domains.
+/// - [active]: Sorted active coordinate indices.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// Proven rational affine witness, constant collision, or deterministic refusal.
+local check_rat_linear(
+  expr: KeyExpr,
+  terms: [RatTerm],
+  offset: Rat,
+  domains: [KeyDomain],
+  active: [int],
+  mode: CheckMode,
+) -> InjectivityOutcome = if active.len() == 1 {
+  c = active[0] else #outOfBounds -> -1;
+  dom = domains[c] else #outOfBounds -> #unbounded;
+  (ok_dom, inv): (bool, EdgeInvertibility) = match dom {
+    #ratDom(_) -> (true, #bijective),
+    #intDom(_) -> (true, #injective),
+    _ -> (false, #injective),
+  };
+  if !ok_dom { dropped_or_refuse(expr, domains, active, #strictMonotone, mode) } else {
+    slope = loop i {
+      initial .acc = rat_zero();
+      while i < terms.len();
+      t = terms[i] else #outOfBounds -> RatTerm(coord: -1, coeff: rat_zero());
+      if t.coord == c {
+        acc' = rat_add(acc, t.coeff);
+      };
+    }.acc;
+    if slope.num == 0 {
+      constant_collision(
+        expr,
+        domains,
+        active,
+        #strictMonotone,
+        "zero rational slope maps every input key to a constant",
+        mode,
+      )
+    } else {
+      #proven(
+        witness: InjectivityWitness(
+          catalog_version: injectivity_catalog_version(),
+          entry: #strictMonotone,
+          invertibility: inv,
+          requires_collision_atom: false,
+          sub_witnesses: [],
+          detail: #dMonotoneRatAffine(slope:, offset:),
+        ),
+      )
+    }
+  }
+} else { dropped_or_refuse(expr, domains, active, #strictMonotone, mode) };
+
+/// Reports a constant-map collision or refusal for `#constInt`, `#constRat`, and `#constTag`.
+///
+/// ## Params
+/// - [expr]: Constant key expression.
+/// - [domains]: Full source coordinate domain array.
+/// - [active]: Sorted active coordinate indices.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// Verified `#collision` in `#full` mode, or `#refused`.
+local check_constant_expr(
+  expr: KeyExpr,
+  domains: [KeyDomain],
+  active: [int],
+  mode: CheckMode,
+) -> InjectivityOutcome = constant_collision(
+  expr,
+  domains,
+  active,
+  #identity,
+  "constant key map sends every input key to a single output key",
+  mode,
+);
+
+/// Dispatches [expr] against all 10 catalog entries for the sorted non-singleton active coordinate subset
+/// [active] under [mode].
+///
+/// ## Params
+/// - [expr]: Key-mapping expression.
+/// - [domains]: Full source coordinate domain array.
+/// - [active]: Sorted active non-singleton coordinate indices.
+/// - [mode]: Active `CheckMode` (`#full` or `#proveOnly`).
+///
+/// ## Returns
+/// Proven `InjectivityWitness`, verified `CollisionCounterexample`, or `InjectivityRefusal`.
+check_expr_for_active(
+  expr: KeyExpr,
+  domains: [KeyDomain],
+  active: [int],
+  mode: CheckMode,
+) -> InjectivityOutcome {
+  a0 = active[0] else #outOfBounds -> -1;
+  match expr {
+    #coord(c) -> if active.len() == 1 && a0 == c {
+      #proven(witness: trivial_identity_witness(#bijective))
+    } else { dropped_or_refuse(expr, domains, active, #identity, mode) },
+    #constInt(_) -> check_constant_expr(expr, domains, active, mode),
+    #constRat(_) -> check_constant_expr(expr, domains, active, mode),
+    #constTag(_) -> check_constant_expr(expr, domains, active, mode),
+    #tag(tag_id, inner) -> check_tagged(tag_id, inner, domains, active, mode),
+    #tuple(_) -> check_tuple_expr(expr, domains, active, mode, check_expr_for_active),
+    #intLinear(terms, offset) -> check_int_linear(expr, terms, offset, domains, active, mode),
+    #ratLinear(terms, offset) -> check_rat_linear(expr, terms, offset, domains, active, mode),
+    #intPow(coord, exp) -> if active.len() == 1 && a0 == coord {
+      check_int_pow(expr, coord, exp, domains, mode)
+    } else { dropped_or_refuse(expr, domains, active, #strictMonotone, mode) },
+    #modExpr(inner, modulus) -> check_contiguous_mod(expr, inner, modulus, domains, active, mode),
+    #divExpr(inner, divisor) -> check_div_alone(
+      expr,
+      inner,
+      divisor,
+      domains,
+      active,
+      mode,
+      check_expr_for_active,
+    ),
+    #piecewise(coord, branches) -> if active.len() == 1 && a0 == coord {
+      check_piecewise_monotone(expr, coord, branches, domains, mode)
+    } else { dropped_or_refuse(expr, domains, active, #strictMonotone, mode) },
+    #verifiedCall(tid, args, g, bij) -> check_verified_call(
+      tid,
+      args,
+      g,
+      bij,
+      domains,
+      active,
+      mode,
+      check_expr_for_active,
+    ),
+    #uniqueField(fid, rc, g, tr) -> check_unique_field(fid, rc, g, tr, active),
+    #bitSwizzle(c, w, bm, oa) -> check_bit_swizzle(expr, c, w, bm, oa, domains, active, mode),
+    #opaque(_, _) -> dropped_or_refuse(expr, domains, active, #wideningResidue, mode),
+  }
+}
+
+/// Checks whether [expr] is injective over coordinate domains [domains] using Zed's fixed spec-versioned
+/// 10-entry algebraic injectivity catalog.
+///
+/// Short-circuits immediately to a bijective `#identity` witness whenever any coordinate domain is empty or
+/// every coordinate domain is a singleton.
+///
+/// ## Params
+/// - [expr]: Pure algebraic key-mapping expression.
+/// - [domains]: Source key coordinate domains `0..d`.
+///
+/// ## Returns
+/// `InjectivityOutcome`: `#proven`, `#collision`, or `#refused`.
+check_injective(expr: KeyExpr, domains: [KeyDomain]) -> InjectivityOutcome {
+  has_empty = loop i {
+    initial .emp = false;
+    while i < domains.len() && !emp;
+    d = domains[i] else #outOfBounds -> #unbounded;
+    if key_domain_is_empty(d) {
+      emp' = true;
+    };
+  }.emp;
+  if has_empty { #proven(witness: trivial_identity_witness(#bijective)) } else {
+    active = loop i {
+      initial .acc: [int] = [];
+      while i < domains.len();
+      d = domains[i] else #outOfBounds -> #unbounded;
+      if !key_domain_is_singleton(d) {
+        acc' = acc.push(i);
+      };
+    }.acc;
+    if active.len() == 0 { #proven(witness: trivial_identity_witness(#bijective)) } else {
+      check_expr_for_active(expr, domains, active, #full)
+    }
+  }
+}
+
+/// Public forwarding export of `bit_swizzle::max_swizzle_width`.
+///
+/// ## Returns
+/// Maximum GF(2) bit-swizzle width (`64`).
+injective_max_swizzle_width() -> int = max_swizzle_width();
+
+/// Public forwarding export of `bit_swizzle::width_mask`.
+///
+/// ## Params
+/// - [width_bits]: Bit width $W \in [0, 64]$.
+///
+/// ## Returns
+/// Bitmask $2^W - 1$ (`0` for `0`).
+injective_width_mask(width_bits: int) -> int = width_mask(width_bits);
+
+/// Public forwarding export of `bit_swizzle::is_diagonal_identity_basis`.
+///
+/// ## Params
+/// - [width_bits]: Declared bit width $W$.
+/// - [basis_masks]: Column basis masks.
+///
+/// ## Returns
+/// `true` iff [basis_masks] equals $I_W$.
+injective_is_diagonal_identity_basis(
+  width_bits: int,
+  basis_masks: [int],
+) -> bool = is_diagonal_identity_basis(width_bits, basis_masks);
+
+/// Public forwarding export of `bit_swizzle::apply_gf2_masks`.
+///
+/// ## Params
+/// - [x]: Non-negative bit-vector input.
+/// - [masks]: Column basis masks.
+///
+/// ## Returns
+/// GF(2)-linear image bitmask.
+injective_apply_gf2_masks(x: int, masks: [int]) -> int = apply_gf2_masks(x, masks);
+
+/// Public forwarding export of `bit_swizzle::swizzle_basis_masks`.
+///
+/// ## Params
+/// - [bits]: Field width.
+/// - [base]: Field bit offset.
+/// - [shift]: Right shift amount.
+/// - [width_bits]: Total swizzle width.
+///
+/// ## Returns
+/// `OptMaskVec` containing column basis masks when valid.
+injective_swizzle_basis_masks(
+  bits: int,
+  base: int,
+  shift: int,
+  width_bits: int,
+) -> OptMaskVec = swizzle_basis_masks(bits, base, shift, width_bits);
+
+/// Public forwarding export of `bit_swizzle::solve_gf2_stack`.
+///
+/// ## Params
+/// - [width_bits]: Declared bit width $W \in [1, 64]$.
+/// - [basis_masks]: Forward GF(2) column basis masks.
+///
+/// ## Returns
+/// `Gf2SolveOutcome` with exact inverse or kernel vector.
+injective_solve_gf2_stack(width_bits: int, basis_masks: [int]) -> Gf2SolveOutcome = solve_gf2_stack(
+  width_bits,
+  basis_masks,
+);
+
+/// Public forwarding export of `bit_swizzle::verify_gf2_inverse`.
+///
+/// ## Params
+/// - [width_bits]: Declared bit width $W \in [1, 64]$.
+/// - [basis_masks]: Forward column basis masks.
+/// - [inverse_masks]: Candidate inverse column basis masks.
+///
+/// ## Returns
+/// `true` iff $M M^{-1} = M^{-1} M = I_W$.
+injective_verify_gf2_inverse(
+  width_bits: int,
+  basis_masks: [int],
+  inverse_masks: [int],
+) -> bool = verify_gf2_inverse(width_bits, basis_masks, inverse_masks);
+
+/// Public forwarding export of `bit_swizzle_eval::eval_bit_swizzle_int`.
+///
+/// ## Params
+/// - [val]: Input integer key.
+/// - [width_bits]: Swizzle width $W \in [1, 64]$.
+/// - [basis_masks]: Forward GF(2) column basis masks.
+/// - [outer_affine]: Optional two-level outer affine `(stride, offset)`.
+///
+/// ## Returns
+/// Present `OptInt` with exact output integer, or absent if invalid.
+injective_eval_bit_swizzle_int(
+  val: int,
+  width_bits: int,
+  basis_masks: [int],
+  outer_affine: OptOuterAffine,
+) -> OptInt = eval_bit_swizzle_int(val, width_bits, basis_masks, outer_affine);
+
+/// Public forwarding export of `bit_swizzle_eval::invert_bit_swizzle_int`.
+///
+/// ## Params
+/// - [out]: Swizzled output integer.
+/// - [width_bits]: Swizzle width $W \in [1, 64]$.
+/// - [inverse_masks]: Exact inverse GF(2) column basis masks.
+/// - [outer_affine]: Optional two-level outer affine `(stride, offset)`.
+///
+/// ## Returns
+/// Present `OptInt` with exact preimage integer, or absent if out of image or invalid.
+injective_invert_bit_swizzle_int(
+  out: int,
+  width_bits: int,
+  inverse_masks: [int],
+  outer_affine: OptOuterAffine,
+) -> OptInt = invert_bit_swizzle_int(out, width_bits, inverse_masks, outer_affine);

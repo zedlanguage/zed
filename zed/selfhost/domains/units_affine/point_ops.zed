@@ -1,0 +1,396 @@
+//! Affine point unit algebra (`§4.10`, $O(1)$ per operation).
+//!
+//! Mirrors `crates/zed-domains/src/units_affine/point_ops.rs` line-for-line in pure `SyntaxMode::DotAssign`
+//! Zed, including fail-closed validation on missing point declarations or zero scale factors.
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.ext_rat.{Rat, rat_inv, rat_one};
+
+import domains.units.registry.{UnitRegistry, reg_decl, reg_resolved_by_axis};
+
+import domains.units.types.{Unit, UnitDeclId, unit_eq, unit_is_point, unit_one};
+
+import domains.units_affine.cmp.{plan_cross_unit_cmp, point_vs_non_point_cmp_err};
+
+import domains.units_affine.print_core.{print_canonical_base_form};
+
+import domains.units_affine.types.{CmpKind, OptUnit, UnitsAffineError, opt_bounds_none};
+
+/// Operations checked under the affine point unit rules (`§4.10`).
+///
+/// ## Variants
+/// - [#add]: Binary addition (`Reading + Difference` or `Difference + Reading`).
+/// - [#sub]: Binary subtraction (`Reading - Reading -> Difference`, `Reading - Difference -> Reading`).
+/// - [#minMax]: `min`/`max` over readings in the exact same point unit.
+/// - [#cmp]: Ordering or equality comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`).
+/// - [#neg]: Unary negation `-reading` (always rejected).
+/// - [#abs]: Absolute value `abs(reading)` (always rejected).
+/// - [#mul]: Multiplication `*` (always rejected).
+/// - [#div]: Division `/` (always rejected).
+/// - [#pow]: Power `^` (always rejected).
+/// - [#sqrt]: Square root `sqrt` (always rejected).
+/// - [#instantiateVarInProduct]: Instantiating a unit variable to a point unit in a product (rejected).
+type AffinePointOp = #add
+  | #sub
+  | #minMax
+  | #cmp(kind: CmpKind)
+  | #neg
+  | #abs
+  | #mul
+  | #div
+  | #pow
+  | #sqrt
+  | #instantiateVarInProduct;
+
+/// Outcome of a verified $O(1)$ affine point unit operation (`§4.10`).
+///
+/// `scale` is the exact rational multiplier required by lowering/evaluation:
+/// - `reading +- diff` (`#add`, `#sub`): $1 / \text{point\_def.factor}$ (e.g. $9/5$ for `°F +- K`),
+/// - `reading - reading` (`#sub`): $\text{point\_def.factor}$ (e.g. $5/9$ for `°F - °F`),
+/// - `#minMax` and `#cmp`: $1$.
+///
+/// ## Fields
+/// - [result_unit]: Resulting physical `Unit` of the operation.
+/// - [scale]: Exact rational scale factor.
+struct PointOpOutcome { result_unit: Unit, scale: Rat }
+
+/// Result of checking an affine point unit operation.
+///
+/// ## Variants
+/// - [#ok]: Verified [PointOpOutcome].
+/// - [#err]: Structured `UnitsAffineError`.
+type PointOpResult = #ok(outcome: PointOpOutcome) | #err(err: UnitsAffineError);
+
+/// Result of checking `reading +- difference` via [check_point_shift].
+///
+/// ## Variants
+/// - [#ok]: Resulting reading `Unit` and exact rational delta scale $1 / \text{factor}$.
+/// - [#err]: Structured `UnitsAffineError`.
+type PointShiftResult = #ok(unit: Unit, scale: Rat) | #err(err: UnitsAffineError);
+
+/// Internal result of extracting a required right-hand unit operand.
+///
+/// ## Variants
+/// - [#ok]: Present right-hand `Unit`.
+/// - [#err]: Missing operand `#pointUnitError`.
+type RequireRhsResult = #ok(unit: Unit) | #err(err: UnitsAffineError);
+
+/// Internal result of reading a point declaration's non-zero scale factor or reciprocal.
+///
+/// ## Variants
+/// - [#ok]: Exact rational scale (`factor` or `1 / factor`).
+/// - [#err]: Fail-closed `#pointUnitError` on missing declaration or zero factor.
+type DeclScaleResult = #ok(scale: Rat) | #err(err: UnitsAffineError);
+
+/// Constructs a `#pointUnitError` `UnitsAffineError`.
+///
+/// ## Params
+/// - [op]: Surface operation name.
+/// - [reason]: Human-readable rejection reason.
+/// - [repairs]: Closed deterministic repair menu.
+///
+/// ## Returns
+/// `#pointUnitError` `UnitsAffineError`.
+local point_err(
+  op: Utf8String,
+  reason: Utf8String,
+  repairs: [Utf8String],
+) -> UnitsAffineError = #pointUnitError(op:, reason:, repairs:);
+
+/// Extracts the required right-hand operand from [rhs], failing with `#pointUnitError` if absent.
+///
+/// ## Params
+/// - [op]: Operation name for diagnostics.
+/// - [rhs]: Optional right-hand unit wrapper.
+///
+/// ## Returns
+/// `#ok(unit:)` or `#err(#pointUnitError(...))`.
+local require_rhs(op: Utf8String, rhs: OptUnit) -> RequireRhsResult = if rhs.has { #ok(unit: rhs.val) } else {
+  #err(err: point_err(op, "missing right-hand operand", []))
+};
+
+/// Produces the closed repair menu `["t.to(\"<underlying>\")"]` for a point unit [pt].
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [pt]: Affine point unit.
+///
+/// ## Returns
+/// Single-element repair array when registered, else empty array.
+local point_to_underlying_repair(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  pt: Unit,
+) -> [Utf8String] = match pt.form {
+  #point(axis, _) -> match reg_resolved_by_axis(reg, axis) {
+    #none -> [],
+    res -> ["t.to(\"" ++ print_canonical_base_form(res.underlying_linear, reg, interner) ++ "\")"],
+  },
+  _ -> [],
+};
+
+/// Looks up the exact scale factor of point declaration [decl_id] (`1 / factor` when [invert] is `true`,
+/// `factor` otherwise), failing closed on missing declaration or zero factor.
+///
+/// ## Params
+/// - [reg]: Unit registry.
+/// - [decl_id]: Declaration identifier of the point unit.
+/// - [op]: Operation tag for diagnostics (`"shift"` or `"sub"`).
+/// - [invert]: `true` for `1 / factor`, `false` for `factor`.
+///
+/// ## Returns
+/// `#ok(scale:)` or `#err(#pointUnitError(...))`.
+local point_decl_scale(
+  reg: UnitRegistry,
+  decl_id: UnitDeclId,
+  op: Utf8String,
+  invert: bool,
+) -> DeclScaleResult = match reg_decl(reg, decl_id) {
+  #none -> #err(err: point_err(op, "point unit declaration is missing", [])),
+  decl -> match rat_inv(decl.factor) {
+    #divByZero -> #err(err: point_err(op, "point unit scale factor must be non-zero", [])),
+    inv -> #ok(scale: if invert then inv else decl.factor),
+  },
+};
+
+/// Returns the underlying linear unit and forward difference scale `decl.factor` for `reading - reading`
+/// subtraction of identical point readings.
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [pt]: Affine point unit.
+///
+/// ## Returns
+/// `#ok(outcome:)` or `#err(#pointUnitError(...))`.
+local point_underlying_linear_and_scale(reg: UnitRegistry, pt: Unit) -> PointOpResult = match pt.form {
+  #point(axis, _) -> match reg_resolved_by_axis(reg, axis) {
+    #none -> #err(err: point_err("sub", "unregistered point axis", [])),
+    res -> match point_decl_scale(reg, res.decl_id, "sub", false) {
+      #err(e) -> #err(err: e),
+      #ok(scale) -> #ok(outcome: PointOpOutcome(result_unit: res.underlying_linear, scale:)),
+    },
+  },
+  _ -> #err(err: point_err("sub", "unregistered point axis", [])),
+};
+
+/// Checks `reading +- difference` (`§4.10.2`), requiring [diff] to match the point unit's exact
+/// `underlying_linear` unit (after alias expansion, rejecting scaled names like `mK`).
+///
+/// Returns `#ok(unit: reading, scale: 1 / point_def.factor)` so e.g.
+/// $32\,^\circ\text{F} + 10\,\text{K} = 32 + 10 \cdot \frac{9}{5} = 50\,^\circ\text{F}$.
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [reading]: Affine point reading unit.
+/// - [diff]: Linear difference unit.
+///
+/// ## Returns
+/// `#ok(unit:, scale:)` or `#err(#pointUnitError(...))`.
+check_point_shift(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  reading: Unit,
+  diff: Unit,
+) -> PointShiftResult = match reading.form {
+  #point(axis, _) -> match reg_resolved_by_axis(reg, axis) {
+    #none -> #err(err: point_err("shift", "point unit axis is not registered", [])),
+    res -> if !unit_eq(diff, res.underlying_linear) {
+      u_str = print_canonical_base_form(res.underlying_linear, reg, interner);
+      reason = "difference must be in exact underlying linear unit `"
+        ++ u_str
+        ++ "` (scaled units do not convert implicitly)";
+      #err(err: point_err("shift", reason, ["d.to(\"" ++ u_str ++ "\")"]))
+    } else {
+      match point_decl_scale(reg, res.decl_id, "shift", true) {
+        #err(e) -> #err(err: e),
+        #ok(delta_scale) -> #ok(unit: reading, scale: delta_scale),
+      }
+    },
+  },
+  _ -> #err(err: point_err("shift", "expected an affine point reading", [])),
+};
+
+/// Checks `lhs + rhs` where at least one operand is an affine point unit (`§4.10.2`).
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [lhs]: Left operand unit.
+/// - [rhs]: Right operand unit.
+///
+/// ## Returns
+/// `#ok(outcome:)` or `#err(err:)`.
+local check_point_add(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  lhs: Unit,
+  rhs: Unit,
+) -> PointOpResult = if unit_is_point(lhs) && unit_is_point(rhs) {
+  #err(
+    err: point_err(
+      "add",
+      "cannot add two affine point readings directly",
+      point_to_underlying_repair(reg, interner, lhs),
+    ),
+  )
+} else {
+  sh = if unit_is_point(lhs) { check_point_shift(reg, interner, lhs, rhs) } else {
+    check_point_shift(reg, interner, rhs, lhs)
+  };
+  match sh {
+    #err(e) -> #err(err: e),
+    #ok(result_unit, scale) -> #ok(outcome: PointOpOutcome(result_unit:, scale:)),
+  }
+};
+
+/// Checks `lhs - rhs` where at least one operand is an affine point unit (`§4.10.2`).
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [lhs]: Left operand unit.
+/// - [rhs]: Right operand unit.
+///
+/// ## Returns
+/// `#ok(outcome:)` or `#err(err:)`.
+local check_point_sub(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  lhs: Unit,
+  rhs: Unit,
+) -> PointOpResult = if unit_is_point(lhs) && unit_is_point(rhs) {
+  if !unit_eq(lhs, rhs) {
+    #err(
+      err: point_err(
+        "sub",
+        "subtracting two readings requires the exact same point unit",
+        point_to_underlying_repair(reg, interner, lhs),
+      ),
+    )
+  } else { point_underlying_linear_and_scale(reg, lhs) }
+} else if unit_is_point(lhs) {
+  match check_point_shift(reg, interner, lhs, rhs) {
+    #err(e) -> #err(err: e),
+    #ok(result_unit, scale) -> #ok(outcome: PointOpOutcome(result_unit:, scale:)),
+  }
+} else {
+  #err(
+    err: point_err(
+      "sub",
+      "cannot subtract a point reading from a linear difference",
+      point_to_underlying_repair(reg, interner, rhs),
+    ),
+  )
+};
+
+/// Checks relational comparison between operands where at least one is a point unit (`§4.10.4`).
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [lhs]: Left operand unit.
+/// - [rhs]: Right operand unit.
+/// - [kind]: Comparison operator.
+///
+/// ## Returns
+/// `#ok(outcome:)` with unit `1` and scale `1`, or `#err(err:)`.
+local check_point_cmp(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  lhs: Unit,
+  rhs: Unit,
+  kind: CmpKind,
+) -> PointOpResult = if unit_is_point(lhs) && unit_is_point(rhs) {
+  match plan_cross_unit_cmp(reg, interner, lhs, rhs, #rat, #rat, opt_bounds_none(), kind) {
+    #err(e) -> #err(err: e),
+    #ok(_) -> #ok(outcome: PointOpOutcome(result_unit: unit_one(), scale: rat_one())),
+  }
+} else if unit_is_point(lhs) { #err(err: point_vs_non_point_cmp_err(reg, interner, lhs, kind, true)) } else {
+  #err(err: point_vs_non_point_cmp_err(reg, interner, rhs, kind, false))
+};
+
+/// Rejects any linear operation forbidden on affine point units (`§4.10.3`).
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [op_name]: Surface operation name.
+/// - [lhs]: Left operand unit.
+/// - [rhs]: Optional right operand wrapper.
+///
+/// ## Returns
+/// `#err(#pointUnitError(...))` with repair converting the point reading to its underlying unit.
+local reject_forbidden_point_op(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  op_name: Utf8String,
+  lhs: Unit,
+  rhs: OptUnit,
+) -> PointOpResult {
+  pt = if unit_is_point(lhs) { lhs } else if rhs.has && unit_is_point(rhs.val) { rhs.val } else { lhs };
+  #err(
+    err: point_err(
+      op_name,
+      "linear operation is forbidden on affine point units",
+      point_to_underlying_repair(reg, interner, pt),
+    ),
+  )
+}
+
+/// Checks an $O(1)$ affine point unit operation (`§4.10`) and returns the resulting [PointOpOutcome]
+/// containing both the resulting `Unit` and exact rational `scale`.
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [op]: Affine point operation to check.
+/// - [lhs]: Left (or sole) operand unit.
+/// - [rhs]: Optional right-hand operand wrapped in `OptUnit`.
+///
+/// ## Returns
+/// `#ok(outcome:)` or structured `#err(err:)`.
+check_point_op(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  op: AffinePointOp,
+  lhs: Unit,
+  rhs: OptUnit,
+) -> PointOpResult = match op {
+  #add -> match require_rhs("add", rhs) {
+    #err(e) -> #err(err: e),
+    #ok(r) -> check_point_add(reg, interner, lhs, r),
+  },
+  #sub -> match require_rhs("sub", rhs) {
+    #err(e) -> #err(err: e),
+    #ok(r) -> check_point_sub(reg, interner, lhs, r),
+  },
+  #minMax -> match require_rhs("minMax", rhs) {
+    #err(e) -> #err(err: e),
+    #ok(r) -> if unit_is_point(lhs) && unit_eq(lhs, r) {
+      #ok(outcome: PointOpOutcome(result_unit: lhs, scale: rat_one()))
+    } else {
+      pt = if unit_is_point(lhs) then lhs else r;
+      #err(
+        err: point_err(
+          "minMax",
+          "point-unit min/max requires identical point units",
+          point_to_underlying_repair(reg, interner, pt),
+        ),
+      )
+    },
+  },
+  #cmp(kind) -> match require_rhs("cmp", rhs) {
+    #err(e) -> #err(err: e),
+    #ok(r) -> check_point_cmp(reg, interner, lhs, r, kind),
+  },
+  #neg -> reject_forbidden_point_op(reg, interner, "neg", lhs, rhs),
+  #abs -> reject_forbidden_point_op(reg, interner, "abs", lhs, rhs),
+  #mul -> reject_forbidden_point_op(reg, interner, "mul", lhs, rhs),
+  #div -> reject_forbidden_point_op(reg, interner, "div", lhs, rhs),
+  #pow -> reject_forbidden_point_op(reg, interner, "pow", lhs, rhs),
+  #sqrt -> reject_forbidden_point_op(reg, interner, "sqrt", lhs, rhs),
+  #instantiateVarInProduct -> reject_forbidden_point_op(reg, interner, "instantiateVar", lhs, rhs),
+};

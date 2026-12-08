@@ -1,0 +1,162 @@
+//! Strictly iterative $O((V + E)\,\alpha(V))$ integer-offset union-find for difference equalities $x - y = c$
+//! maintaining $\text{val}[x] = \text{val}[\text{root}(x)] + \delta[x]$.
+//!
+//! Mirrors `crates/zed-domains/src/shapes/offset_uf.rs` line-for-line in `DotAssign` Zed.
+
+import domains.shapes.errors.{ShapeAssign, ShapeWitness, witness_with_assignments};
+
+import domains.shapes.expr.{SizeVarId, size_var_display};
+
+import domains.units.ext_num.{int_to_dec};
+
+/// Weighted disjoint-set forest tracking exact affine offsets $x - y = c$.
+///
+/// ## Fields
+/// - [parent]: Parent variable index (`parent[i] == i` at roots).
+/// - [rank]: Tree rank upper bound per root.
+/// - [delta]: Exact integer offset invariant `val[x] == val[parent[x]] + delta[x]`.
+struct OffsetUnionFind { parent: [int], rank: [int], delta: [int] }
+
+/// Initializes an [OffsetUnionFind] forest with [var_count] singleton variables `0..var_count`.
+///
+/// ## Params
+/// - [var_count]: Number of size variables.
+///
+/// ## Returns
+/// Fresh [OffsetUnionFind] with zero offsets and ranks.
+ouf_new(var_count: int) -> OffsetUnionFind {
+  n = if var_count < 0 then 0 else var_count;
+  st = loop i {
+    initial .parent: [int] = [];
+    initial .rank: [int] = [];
+    initial .delta: [int] = [];
+    while i < n;
+    parent' = parent.push(i);
+    rank' = rank.push(0);
+    delta' = delta.push(0);
+  };
+  OffsetUnionFind(parent: st.parent, rank: st.rank, delta: st.delta)
+}
+
+/// Read-only iterative find (no path compression) returning `(root, offset)` such that
+/// $\text{val}[x] = \text{val}[\text{root}] + \text{offset}$.
+///
+/// ## Params
+/// - [uf]: Offset union-find forest.
+/// - [x]: Query size variable.
+///
+/// ## Returns
+/// Pair `(root, offset)`.
+ouf_find_const(uf: OffsetUnionFind, x: SizeVarId) -> (SizeVarId, int) {
+  st = loop {
+    initial .cur = x.raw;
+    initial .acc = 0;
+    initial done = false;
+    while !done;
+    p = uf.parent[cur] else #outOfBounds -> cur;
+    if p == cur {
+      done' = true;
+    } else {
+      acc' = acc + (uf.delta[cur] else #outOfBounds -> 0);
+      cur' = p;
+    };
+  };
+  (SizeVarId(raw: st.cur), st.acc)
+}
+
+/// Iteratively finds `(root, offset)` with full path compression, updating `parent` and `delta` along the
+/// traversed path.
+///
+/// ## Params
+/// - [uf]: Offset union-find forest.
+/// - [x]: Query size variable.
+///
+/// ## Returns
+/// Triple `(compressed_uf, root, offset)` with `val[x] == val[root] + offset`.
+ouf_find(uf: OffsetUnionFind, x: SizeVarId) -> (OffsetUnionFind, SizeVarId, int) {
+  // Phase 1: walk upward collecting path nodes until reaching the root.
+  up = loop {
+    initial .cur = x.raw;
+    initial .path: [int] = [];
+    initial done = false;
+    while !done;
+    p = uf.parent[cur] else #outOfBounds -> cur;
+    if p == cur {
+      done' = true;
+    } else {
+      path' = path.push(cur);
+      cur' = p;
+    };
+  };
+  root = up.cur;
+  // Phase 2: compress from highest non-root node downward so every delta accumulates from root.
+  comp = loop {
+    initial idx = up.path.len() - 1;
+    initial .parent = uf.parent;
+    initial .delta = uf.delta;
+    while idx >= 0;
+    node = up.path[idx] else #outOfBounds -> root;
+    p = parent[node] else #outOfBounds -> root;
+    combined = (delta[node] else #outOfBounds -> 0) + (delta[p] else #outOfBounds -> 0);
+    nd: [int] = delta.set(node, combined) else #outOfBounds -> [];
+    np: [int] = parent.set(node, root) else #outOfBounds -> [];
+    delta' = nd;
+    parent' = np;
+    idx' = idx - 1;
+  };
+  out_uf = uf with { parent = comp.parent, delta = comp.delta };
+  (out_uf, SizeVarId(raw: root), comp.delta[x.raw] else #outOfBounds -> 0)
+}
+
+/// Asserts exact integer difference $\text{val}[x] - \text{val}[y] = \text{diff}$.
+///
+/// ## Params
+/// - [uf]: Offset union-find forest.
+/// - [x]: Left size variable.
+/// - [y]: Right size variable.
+/// - [diff]: Required exact offset `val[x] - val[y]`.
+///
+/// ## Returns
+/// `#ok(uf:)` on consistency, or `#err(witness:)` on inconsistent offset cycle.
+ouf_union_diff(uf: OffsetUnionFind, x: SizeVarId, y: SizeVarId, diff: int) -> #ok(uf: OffsetUnionFind)
+  | #err(witness: ShapeWitness) {
+  (uf1, rx, dx) = ouf_find(uf, x);
+  (uf2, ry, dy) = ouf_find(uf1, y);
+  if rx.raw == ry.raw {
+    existing = dx - dy;
+    if existing != diff {
+      detail = "inconsistent offset cycle: `"
+        ++ size_var_display(x)
+        ++ " - "
+        ++ size_var_display(y)
+        ++ "` is already `"
+        ++ int_to_dec(existing)
+        ++ "`, cannot also equal `"
+        ++ int_to_dec(diff)
+        ++ "`";
+      #err(
+        witness: witness_with_assignments(
+          [ShapeAssign(var: x, value: dx), ShapeAssign(var: y, value: dy)],
+          detail,
+        ),
+      )
+    } else { #ok(uf: uf2) }
+  } else {
+    ix = rx.raw;
+    iy = ry.raw;
+    rank_x = uf2.rank[ix] else #outOfBounds -> 0;
+    rank_y = uf2.rank[iy] else #outOfBounds -> 0;
+    if rank_x < rank_y {
+      np: [int] = uf2.parent.set(ix, iy) else #outOfBounds -> [];
+      nd: [int] = uf2.delta.set(ix, diff + dy - dx) else #outOfBounds -> [];
+      #ok(uf: uf2 with { parent = np, delta = nd })
+    } else {
+      np: [int] = uf2.parent.set(iy, ix) else #outOfBounds -> [];
+      nd: [int] = uf2.delta.set(iy, dx - dy - diff) else #outOfBounds -> [];
+      nr: [int] = if rank_x == rank_y { uf2.rank.set(ix, rank_x + 1) else #outOfBounds -> [] } else {
+        uf2.rank
+      };
+      #ok(uf: OffsetUnionFind(parent: np, rank: nr, delta: nd))
+    }
+  }
+}

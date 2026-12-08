@@ -1,0 +1,153 @@
+//! Exact forward evaluation and exact inversion for Catalog Entry 10 pure and two-level affine+XOR
+//! bit-swizzle maps.
+//!
+//! Split from `bit_swizzle_check.zed` so `eval.zed` can evaluate `KeyExpr::BitSwizzle` without any circular
+//! import between `eval` and `bit_swizzle_check`. Mirrors `eval_bit_swizzle_int` and `invert_bit_swizzle_int`
+//! in `crates/zed-domains/src/injective/bit_swizzle_check.rs`.
+
+import domains.injective.bit_swizzle.{apply_gf2_masks, validate_basis, width_mask};
+
+import domains.units.ext_num.{floor_div, int_pow2, rem_euclid};
+
+/// Optional exact integer value passed cleanly across function boundaries.
+///
+/// ## Fields
+/// - [has]: `true` when [val] holds a valid integer result.
+/// - [val]: Exact integer payload (`0` when absent).
+struct OptInt { has: bool, val: int }
+
+/// Optional two-level outer affine parameters `(stride, offset)` applied to $\lfloor k / 2^W \rfloor$ in
+/// Catalog Entry 10.
+///
+/// ## Fields
+/// - [has]: `true` when an outer affine layer is active.
+/// - [stride]: Outer integer stride multiplier.
+/// - [offset]: Outer integer additive offset.
+struct OptOuterAffine { has: bool, stride: int, offset: int }
+
+/// Constructs an absent [OptInt].
+///
+/// ## Returns
+/// `OptInt(has: false, val: 0)`.
+opt_int_none() -> OptInt = OptInt(has: false, val: 0);
+
+/// Constructs a present [OptInt] wrapping [val].
+///
+/// ## Params
+/// - [val]: Exact integer value.
+///
+/// ## Returns
+/// `OptInt(has: true, val:)`.
+opt_int_some(val: int) -> OptInt = OptInt(has: true, val:);
+
+/// Constructs an absent [OptOuterAffine].
+///
+/// ## Returns
+/// `OptOuterAffine(has: false, stride: 0, offset: 0)`.
+opt_outer_none() -> OptOuterAffine = OptOuterAffine(has: false, stride: 0, offset: 0);
+
+/// Constructs a present [OptOuterAffine] carrying [stride] and [offset].
+///
+/// ## Params
+/// - [stride]: Outer stride integer.
+/// - [offset]: Outer offset integer.
+///
+/// ## Returns
+/// `OptOuterAffine(has: true, stride:, offset:)`.
+opt_outer_some(stride: int, offset: int) -> OptOuterAffine = OptOuterAffine(has: true, stride:, offset:);
+
+/// Computes $2^{\text{width\_bits}}$ as an exact arbitrary-precision integer.
+///
+/// ## Params
+/// - [width_bits]: Bit width $W \in [0, 64]$.
+///
+/// ## Returns
+/// Exact integer $2^W$.
+two_pow(width_bits: int) -> int = int_pow2(width_bits);
+
+/// Validates that arbitrary-precision integer [n] fits in unsigned 64-bit range $[0, 2^{64})$.
+///
+/// ## Params
+/// - [n]: Exact integer candidate.
+///
+/// ## Returns
+/// [OptInt] carrying [n] when $0 \le n < 2^{64}$, or absent otherwise.
+int_to_u64_opt(n: int) -> OptInt = if n < 0 || n >= int_pow2(64) { opt_int_none() } else { opt_int_some(n) };
+
+/// Evaluates a pure or two-level affine+XOR bit-swizzle at exact integer [val].
+///
+/// Computes $B(v \bmod 2^W)$ when [outer_affine] is absent, or
+/// $\text{stride} \cdot \lfloor v / 2^W \rfloor + \text{offset} + B(v \bmod 2^W)$ when present.
+///
+/// ## Params
+/// - [val]: Input integer key.
+/// - [width_bits]: Swizzle width $W \in [1, 64]$.
+/// - [basis_masks]: Forward GF(2) column basis masks of length $W$.
+/// - [outer_affine]: Optional two-level outer affine `(stride, offset)`.
+///
+/// ## Returns
+/// Present [OptInt] with exact output integer, or absent if [basis_masks] is invalid.
+eval_bit_swizzle_int(
+  val: int,
+  width_bits: int,
+  basis_masks: [int],
+  outer_affine: OptOuterAffine,
+) -> OptInt = match validate_basis(width_bits, basis_masks) {
+  #err(_) -> opt_int_none(),
+  #ok(_) -> {
+    modulus = two_pow(width_bits);
+    r_raw = rem_euclid(val, modulus) else #divByZero -> -1;
+    r_opt = int_to_u64_opt(r_raw);
+    if !r_opt.has { opt_int_none() } else {
+      swizzled = apply_gf2_masks(r_opt.val, basis_masks);
+      if !outer_affine.has { opt_int_some(swizzled) } else {
+        q = floor_div(val, modulus) else #divByZero -> 0;
+        opt_int_some(outer_affine.stride * q + outer_affine.offset + swizzled)
+      }
+    }
+  },
+};
+
+/// Exact inverse of [eval_bit_swizzle_int] for full-rank pure or two-level maps ($|\text{stride}| \ge 2^W$).
+///
+/// ## Params
+/// - [out]: Swizzled output integer.
+/// - [width_bits]: Swizzle width $W \in [1, 64]$.
+/// - [inverse_masks]: Exact inverse GF(2) column basis masks of length $W$.
+/// - [outer_affine]: Optional two-level outer affine `(stride, offset)`.
+///
+/// ## Returns
+/// Present [OptInt] with exact preimage integer, or absent if [out] lies outside the image or parameters fail
+/// validation.
+invert_bit_swizzle_int(
+  out: int,
+  width_bits: int,
+  inverse_masks: [int],
+  outer_affine: OptOuterAffine,
+) -> OptInt = match validate_basis(width_bits, inverse_masks) {
+  #err(_) -> opt_int_none(),
+  #ok(_) -> {
+    modulus = two_pow(width_bits);
+    wmask = width_mask(width_bits);
+    if !outer_affine.has {
+      s_opt = int_to_u64_opt(out);
+      if !s_opt.has || bitAnd(s_opt.val, wmask) != s_opt.val { opt_int_none() } else {
+        opt_int_some(apply_gf2_masks(s_opt.val, inverse_masks))
+      }
+    } else {
+      abs_s = abs(outer_affine.stride);
+      if abs_s < modulus { opt_int_none() } else {
+        // Separate tile quotient `q_abs` and in-tile remainder `rem` modulo `|stride|`.
+        shifted = out - outer_affine.offset;
+        q_abs = floor_div(shifted, abs_s) else #divByZero -> 0;
+        rem = rem_euclid(shifted, abs_s) else #divByZero -> -1;
+        s_opt = int_to_u64_opt(rem);
+        if !s_opt.has || bitAnd(s_opt.val, wmask) != s_opt.val { opt_int_none() } else {
+          q = if outer_affine.stride < 0 then -q_abs else q_abs;
+          r = apply_gf2_masks(s_opt.val, inverse_masks);
+          opt_int_some(q * modulus + r)
+        }
+      }
+    }
+  },
+};

@@ -1,0 +1,268 @@
+//! AST types and factor/product/denominator parsers for normative `UnitText` (`§4.2`).
+//!
+//! Mirrors the AST definitions and factor-level parsing helpers of `crates/zed-domains/src/units/parse.rs`
+//! (lines 24–66, 262–393), split from `parse.zed` so every module stays comfortably below the 500 LOC
+//! ceiling.
+
+import domains.units.ext_rat.{Rat, rat_one};
+
+import domains.units.parse_num.{parse_unit_power, suggest_parenthesized_denom};
+
+import domains.units.parse_num_utf8.{
+  Cursor,
+  cp_to_str,
+  cur_advance_ascii,
+  cur_next_char,
+  cur_peek_cp,
+  cur_peek_str,
+  cur_slice_chars,
+  is_ascii_digit,
+  is_unit_alpha,
+  parse_err,
+};
+
+import domains.units.prefix.{OptStr};
+
+import domains.units.types.{LogBase, UnitError};
+
+/// One parsed `UnitFactor = UnitName ("^" UnitPower)?`.
+///
+/// ## Fields
+/// - [name]: Raw unit spelling as written in `UnitText`.
+/// - [power]: Exact rational exponent (defaults to `1`).
+struct ParsedUnitFactor { name: Utf8String, power: Rat }
+
+/// Parsed linear unit product/quotient (`UnitLinear`).
+///
+/// ## Fields
+/// - [numerator]: Numerator factors (empty represents dimensionless `"1"`).
+/// - [denominator]: Denominator factors (empty when there is no `/` division).
+struct ParsedUnitLinear { numerator: [ParsedUnitFactor], denominator: [ParsedUnitFactor] }
+
+/// Parsed top-level `UnitText` AST (`§4.2`).
+///
+/// ## Variants
+/// - [#empty]: Empty string `""` (dimensionless `1`, no kind).
+/// - [#kindOnly]: Bare kind `"#ratio"` (dimensionless `1` with trailing kind).
+/// - [#linear]: Linear unit with optional trailing kind (`"m^2 s^-1"`, `"N m #torque"`).
+/// - [#log]: Logarithmic unit (`"log(m)"`, `"log10(mol/L)"`, `"log2(1/s)"`).
+type ParsedUnitText = #empty
+  | #kindOnly(kind: Utf8String)
+  | #linear(linear: ParsedUnitLinear, kind: OptStr)
+  | #log(base: LogBase, inner: ParsedUnitLinear);
+
+/// Parse result for a single unit name or kind atom string.
+///
+/// ## Variants
+/// - [#ok]: Parsed string and advanced cursor.
+type StrParseResult = #ok(cur: Cursor, text: Utf8String) | UnitError;
+
+/// Parse result for a single [ParsedUnitFactor].
+///
+/// ## Variants
+/// - [#ok]: Parsed factor and advanced cursor.
+type FactorParseResult = #ok(cur: Cursor, factor: ParsedUnitFactor) | UnitError;
+
+/// Parse result for a product factor list `[ParsedUnitFactor]`.
+///
+/// ## Variants
+/// - [#ok]: Parsed factor sequence and advanced cursor.
+type FactorsParseResult = #ok(cur: Cursor, factors: [ParsedUnitFactor]) | UnitError;
+
+/// Parse result for a [ParsedUnitLinear].
+///
+/// ## Variants
+/// - [#ok]: Parsed linear unit and advanced cursor.
+type LinearParseResult = #ok(cur: Cursor, linear: ParsedUnitLinear) | UnitError;
+
+/// Result of parsing a top-level `UnitText` string (`§4.2`).
+///
+/// ## Variants
+/// - [#ok]: Parsed [ParsedUnitText] AST.
+type ParseUnitTextResult = #ok(parsed: ParsedUnitText) | UnitError;
+
+/// Returns `true` iff [cp] is a product separator (`' '`, `'*'`, or `'·'` `U+00B7`).
+///
+/// ## Params
+/// - [cp]: Unicode scalar code point (`-1` at EOF).
+///
+/// ## Returns
+/// `true` for ASCII space, asterisk, or middle dot.
+is_product_sep(cp: int) -> bool = cp == 32 || cp == 42 || cp == 183;
+
+/// Returns `true` iff [cp] is allowed after the leading character of an alphabetic `UnitName` or `UnitKind`
+/// (`alpha | digit | '_'`).
+///
+/// ## Params
+/// - [cp]: Unicode scalar code point.
+///
+/// ## Returns
+/// `true` for letters, ASCII digits, and `_`.
+local is_unit_ident_cont(cp: int) -> bool = is_unit_alpha(cp) || is_ascii_digit(cp) || cp == 95;
+
+/// Parses one `UnitName` token from [cur] strictly per `§4.2`.
+///
+/// ## Params
+/// - [cur]: Parser cursor.
+///
+/// ## Returns
+/// `#ok(cur:, text:)` or `#parseError`.
+parse_unit_name(cur: Cursor) -> StrParseResult {
+  start_char = cur.char_pos;
+  first = cur_peek_cp(cur);
+  if first < 0 { parse_err(cur.input, "expected unit name", []) } else if first == 37
+    || first == 8451
+    || first == 8242
+    || first == 8243
+    || first == 39
+    || first == 34 {
+    // Single-char symbol names: `%`, `℃`, `′`, `″`, `'`, `"`.
+    (c1, _) = cur_next_char(cur);
+    #ok(cur: c1, text: cur_slice_chars(c1, start_char, c1.char_pos))
+  } else if first == 176 {
+    // Degree symbol `°` (`U+00B0`) followed by zero or more `alpha` scalars (`°`, `°C`, `°K`).
+    (c1, _) = cur_next_char(cur);
+    c2 = loop {
+      initial .c = c1;
+      while is_unit_alpha(cur_peek_cp(c));
+      (nc, _) = cur_next_char(c);
+      c' = nc;
+    }.c;
+    #ok(cur: c2, text: cur_slice_chars(c2, start_char, c2.char_pos))
+  } else if is_unit_alpha(first) {
+    // Standard identifier unit name: `alpha (alpha | digit | "_")*`.
+    (c1, _) = cur_next_char(cur);
+    c2 = loop {
+      initial .c = c1;
+      while is_unit_ident_cont(cur_peek_cp(c));
+      (nc, _) = cur_next_char(c);
+      c' = nc;
+    }.c;
+    #ok(cur: c2, text: cur_slice_chars(c2, start_char, c2.char_pos))
+  } else {
+    parse_err(cur.input, "unexpected character `" ++ cp_to_str(first) ++ "` where unit name was expected", [])
+  }
+}
+
+/// Parses a `UnitKind = "#" alpha (alpha | digit | "_")*` atom from [cur].
+///
+/// ## Params
+/// - [cur]: Parser cursor positioned at `#`.
+///
+/// ## Returns
+/// `#ok(cur:, text:)` containing the kind name WITHOUT leading `#`, or `#parseError`.
+parse_unit_kind(cur: Cursor) -> StrParseResult = if cur_peek_cp(cur) != 35 {
+  parse_err(cur.input, "expected `#` for unit kind", [])
+} else {
+  c1 = cur_advance_ascii(cur, 1);
+  start_char = c1.char_pos;
+  if !is_unit_alpha(cur_peek_cp(c1)) {
+    parse_err(cur.input, "kind atom after `#` must start with a letter", [])
+  } else {
+    (c2, _) = cur_next_char(c1);
+    c3 = loop {
+      initial .c = c2;
+      while is_unit_ident_cont(cur_peek_cp(c));
+      (nc, _) = cur_next_char(c);
+      c' = nc;
+    }.c;
+    #ok(cur: c3, text: cur_slice_chars(c3, start_char, c3.char_pos))
+  }
+};
+
+/// Parses one `UnitFactor = UnitName ("^" UnitPower)?` from [cur].
+///
+/// ## Params
+/// - [cur]: Parser cursor.
+///
+/// ## Returns
+/// `#ok(cur:, factor:)` or `#parseError`.
+parse_unit_factor(cur: Cursor) -> FactorParseResult = match parse_unit_name(cur) {
+  #ok(c1, name) -> if cur_peek_cp(c1) == 94 {
+    // Explicit `^` exponent.
+    c2 = cur_advance_ascii(c1, 1);
+    match parse_unit_power(c2) {
+      #ok(c3, power) -> #ok(cur: c3, factor: ParsedUnitFactor(name:, power:)),
+      err -> err,
+    }
+  } else { #ok(cur: c1, factor: ParsedUnitFactor(name:, power: rat_one())) },
+  err -> err,
+};
+
+/// Parses one `UnitProduct = UnitFactor sep (" " | "*" | "·")` from [cur].
+///
+/// ## Params
+/// - [cur]: Parser cursor.
+/// - [in_log]: `true` when parsing inside `log(...)` so `)` terminates the product.
+///
+/// ## Returns
+/// `#ok(cur:, factors:)` or `#parseError`.
+parse_unit_product(cur: Cursor, in_log: bool) -> FactorsParseResult = match parse_unit_factor(cur) {
+  #ok(c1, first) -> {
+    st = loop {
+      initial .c = c1;
+      initial .factors: [ParsedUnitFactor] = [first];
+      initial .err: UnitError | #none = #none;
+      initial has_err = false;
+      initial done = false;
+      while !done && !has_err;
+      if cur_peek_str(c, " #") || cur_peek_str(c, " /") {
+        done' = true;
+      } else {
+        sep = cur_peek_cp(c);
+        if sep < 0 || !is_product_sep(sep) || in_log && sep == 41 {
+          done' = true;
+        } else {
+          (c_after_sep, _) = cur_next_char(c);
+          match parse_unit_factor(c_after_sep) {
+            #ok(c_next, fac) -> {
+              c' = c_next;
+              factors' = factors.push(fac);
+            },
+            e -> {
+              err' = e;
+              has_err' = true;
+            },
+          };
+        };
+      };
+    };
+    match st.err { #none -> #ok(cur: st.c, factors: st.factors), e -> e }
+  },
+  err -> err,
+};
+
+/// Parses the denominator after `/` (`UnitFactor | "(" UnitProduct ")"`), emitting a closed parenthesization
+/// repair suggestion for unparenthesized multi-factor denominators.
+///
+/// ## Params
+/// - [cur]: Parser cursor positioned immediately after `/`.
+/// - [in_log]: `true` when parsing inside `log(...)`.
+///
+/// ## Returns
+/// `#ok(cur:, factors:)` or `#parseError`.
+parse_denominator(cur: Cursor, in_log: bool) -> FactorsParseResult = if cur_peek_cp(cur) == 40 {
+  c1 = cur_advance_ascii(cur, 1);
+  match parse_unit_product(c1, false) {
+    #ok(c2, prod) -> if cur_peek_cp(c2) != 41 {
+      parse_err(cur.input, "expected closing `)` after denominator product", [])
+    } else { #ok(cur: cur_advance_ascii(c2, 1), factors: prod) },
+    err -> err,
+  }
+} else {
+  den_start = cur.char_pos;
+  match parse_unit_factor(cur) {
+    #ok(c1, first) -> {
+      next_cp = cur_peek_cp(c1);
+      has_more = is_product_sep(next_cp)
+        && !cur_peek_str(c1, " #")
+        && !cur_peek_str(c1, " /")
+        && !(in_log && next_cp == 41);
+      if has_more {
+        repair = suggest_parenthesized_denom(cur.input, den_start);
+        parse_err(cur.input, "multi-factor denominator must be parenthesized", [repair])
+      } else { #ok(cur: c1, factors: [first]) }
+    },
+    err -> err,
+  }
+};

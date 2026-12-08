@@ -1,0 +1,405 @@
+//! Catalog Entry 10 core: exact $O(W^2)$ ($W \le 64$) GF(2) Gaussian elimination, basis mask generation, and
+//! two-sided inverse certificate replay.
+//!
+//! Mirrors `crates/zed-domains/src/injective/bit_swizzle.rs` in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! Complexity:
+//! - [apply_gf2_masks]: $O(W)$ bit-linear evaluation.
+//! - [solve_gf2_stack]: $O(W^2)$ Gauss-Jordan elimination over $\mathbb{F}_2^W$.
+//! - [verify_gf2_inverse]: $O(W^2)$ two-sided check $M M^{-1} = M^{-1} M = I_W$.
+
+import domains.units.ext_num.{int_pow2, safe_shl, safe_shr};
+
+/// Maximum supported bit width ($64$) for Entry 10 GF(2) bit-swizzle maps.
+///
+/// ## Returns
+/// Exact constant `64`.
+max_swizzle_width() -> int = 64;
+
+/// Outcome of $O(W^2)$ GF(2) Gauss-Jordan elimination.
+///
+/// ## Fields
+/// - `width_bits`: Declared bit width $W \in [1, 64]$.
+/// - [rank]: Matrix rank over $\mathbb{F}_2$ (`rank == width_bits` iff invertible).
+/// - [kernel_vec]: Minimal non-zero kernel vector $v$ when `rank < width_bits` (`0` if full rank).
+/// - [inverse_cols]: Exact inverse column basis masks (`len == width_bits` when full rank, else `[]`).
+struct Gf2SolveResult { width_bits: int, rank: int, kernel_vec: int, inverse_cols: [int] }
+
+/// Optional mask vector used for [swizzle_basis_masks] and [gf2_inverse_opt].
+///
+/// ## Fields
+/// - [has]: `true` when [masks] holds a valid basis mask array.
+/// - [masks]: Column basis masks when [has] is `true` (empty otherwise).
+struct OptMaskVec { has: bool, masks: [int] }
+
+/// Result of validating a GF(2) column basis array against `width_bits`.
+///
+/// ## Variants
+/// - [#ok]: Validation succeeded with bit width `w`.
+/// - [#err]: Validation failed with deterministic diagnostic message `msg`.
+type ValidateBasisResult = #ok(w: int) | #err(msg: Utf8String);
+
+/// Result of [solve_gf2_stack].
+///
+/// ## Variants
+/// - [#ok]: Elimination succeeded with `res`.
+/// - [#err]: Input basis failed validation with message `msg`.
+type Gf2SolveOutcome = #ok(res: Gf2SolveResult) | #err(msg: Utf8String);
+
+/// Returns `true` iff the GF(2) map in `res` has full rank $W$.
+///
+/// ## Params
+/// - `res`: Result from [solve_gf2_stack].
+///
+/// ## Returns
+/// `true` when `res.rank == res.width_bits`.
+gf2_is_invertible(res: Gf2SolveResult) -> bool = res.rank == res.width_bits;
+
+/// Returns the active inverse column masks when `res` is invertible.
+///
+/// ## Params
+/// - `res`: Result from [solve_gf2_stack].
+///
+/// ## Returns
+/// [OptMaskVec] carrying `res.inverse_cols` when full rank, or absent otherwise.
+gf2_inverse_opt(res: Gf2SolveResult) -> OptMaskVec = if gf2_is_invertible(res) {
+  OptMaskVec(has: true, masks: res.inverse_cols)
+} else { OptMaskVec(has: false, masks: []) };
+
+/// Bitmask covering the lowest `width_bits` bits ($2^W - 1$ for $1 \le W \le 64$, `0` for `0`).
+///
+/// ## Params
+/// - `width_bits`: Bit width in `0..=64` (values above `64` saturate to $2^{64} - 1$).
+///
+/// ## Returns
+/// Exact non-negative bitmask integer.
+width_mask(width_bits: int) -> int = if width_bits <= 0 { 0 } else if width_bits >= max_swizzle_width() {
+  int_pow2(max_swizzle_width()) - 1
+} else { int_pow2(width_bits) - 1 };
+
+/// Returns `true` iff [basis_masks] is the `width_bits`-bit diagonal identity matrix $I_W$.
+///
+/// ## Params
+/// - `width_bits`: Declared bit width $W \in [1, 64]$.
+/// - [basis_masks]: Candidate column basis masks.
+///
+/// ## Returns
+/// `true` when `basis_masks[j] == 2^j` for every $0 \le j < W$.
+is_diagonal_identity_basis(width_bits: int, basis_masks: [int]) -> bool = if width_bits < 1
+  || width_bits > max_swizzle_width()
+  || basis_masks.len() != width_bits { false } else {
+  loop j {
+    initial .ok = true;
+    while j < width_bits && ok;
+    m = basis_masks[j] else #outOfBounds -> -1;
+    if m != int_pow2(j) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Evaluates the GF(2)-linear map defined by column basis [masks] at non-negative integer [x].
+///
+/// Computes $\bigoplus_{j : \text{bit}_j(x) = 1} \text{masks}[j]$.
+///
+/// ## Params
+/// - [x]: Non-negative unsigned bit-vector input.
+/// - [masks]: Column basis masks (`masks[j]` is image of $2^j$).
+///
+/// ## Returns
+/// Exact GF(2)-linear image bitmask.
+apply_gf2_masks(x: int, masks: [int]) -> int {
+  n = masks.len();
+  // Scan set bits of `x` from LSB upward until either `rem == 0` or `j == n`.
+  loop {
+    initial rem = x;
+    initial j = 0;
+    initial .acc = 0;
+    while rem > 0 && j < n;
+    m = masks[j] else #outOfBounds -> 0;
+    acc' = if bitAnd(rem, 1) != 0 then bitXor(acc, m) else acc;
+    rem' = safe_shr(rem, 1);
+    j' = j + 1;
+  }.acc
+}
+
+/// Builds column basis masks for `Swizzle(bits, base, shift)` computing
+/// $r \oplus ((r \gg \text{shift}) \mathbin{\&} \text{mask})$.
+///
+/// ## Params
+/// - [bits]: Width of the destination bitfield (`>= 1`).
+/// - [base]: Starting bit offset of the destination bitfield.
+/// - [shift]: Non-negative right shift amount.
+/// - `width_bits`: Total swizzle width $W \in [1, 64]$.
+///
+/// ## Returns
+/// [OptMaskVec] carrying the $W$ column masks, or absent if parameters are out of range.
+swizzle_basis_masks(bits: int, base: int, shift: int, width_bits: int) -> OptMaskVec = if width_bits < 1
+  || width_bits > max_swizzle_width()
+  || bits <= 0
+  || base < 0
+  || shift < 0
+  || base + bits > width_bits { OptMaskVec(has: false, masks: []) } else {
+  wmask = width_mask(width_bits);
+  field_mask = bitAnd(safe_shl(width_mask(bits), base), wmask);
+  // Evaluate the swizzle formula on each standard basis vector `e_j = 1 << j`.
+  out = loop j {
+    initial .acc: [int] = [];
+    while j < width_bits;
+    x = int_pow2(j);
+    shifted = if shift < 64 then safe_shr(x, shift) else 0;
+    col = bitAnd(bitXor(x, bitAnd(shifted, field_mask)), wmask);
+    acc' = acc.push(col);
+  }.acc;
+  OptMaskVec(has: true, masks: out)
+};
+
+/// Validates that `width_bits` lies in `1..=64`, [basis_masks] has length `width_bits`, and no mask sets bits
+/// outside `0..width_bits` or is negative.
+///
+/// ## Params
+/// - `width_bits`: Declared swizzle width.
+/// - [basis_masks]: Candidate column basis masks.
+///
+/// ## Returns
+/// [#ok] with validated width, or [#err] with exact diagnostic message.
+validate_basis(width_bits: int, basis_masks: [int]) -> ValidateBasisResult = if width_bits < 1
+  || width_bits > max_swizzle_width() {
+  #err(msg: "GF(2) bit-swizzle width must lie in 1..=64")
+} else if basis_masks.len() != width_bits {
+  #err(msg: "GF(2) bit-swizzle basis mask count must equal width_bits")
+} else {
+  wmask = width_mask(width_bits);
+  bad = loop j {
+    initial .found = false;
+    while j < width_bits && !found;
+    m = basis_masks[j] else #outOfBounds -> -1;
+    if m < 0 || bitAnd(m, wmask) != m {
+      found' = true;
+    };
+  }.found;
+  if bad { #err(msg: "GF(2) bit-swizzle basis mask sets bits outside declared width") } else {
+    #ok(w: width_bits)
+  }
+};
+
+/// Swaps indices [i] and [j] inside integer array [xs] linearly without RC=2 fallback copies.
+///
+/// ## Params
+/// - [xs]: Source array.
+/// - [i]: First valid index.
+/// - [j]: Second valid index.
+///
+/// ## Returns
+/// Updated array with elements at [i] and [j] exchanged.
+local swap_ints(xs: [int], i: int, j: int) -> [int] = if i == j { xs } else {
+  a = xs[i] else #outOfBounds -> 0;
+  b = xs[j] else #outOfBounds -> 0;
+  s1: [int] = xs.set(i, b) else #outOfBounds -> [];
+  s1.set(j, a) else #outOfBounds -> []
+};
+
+/// Transposes column basis masks into row-major form and builds the $W \times W$ identity matrix.
+///
+/// ## Params
+/// - `w`: Validated bit width $W$.
+/// - [basis_masks]: Column basis masks of length $W$.
+///
+/// ## Returns
+/// Pair `(mat, inv)` of length-$W$ row bitmask arrays.
+local init_gf2_matrices(w: int, basis_masks: [int]) -> ([int], [int]) {
+  st = loop r {
+    initial .mat: [int] = [];
+    initial .inv: [int] = [];
+    while r < w;
+    // Pack bit `r` of every column mask `c` into bit `c` of row `r`.
+    row = loop c {
+      initial .bits = 0;
+      while c < w;
+      cm = basis_masks[c] else #outOfBounds -> 0;
+      bit = bitAnd(safe_shr(cm, r), 1);
+      bits' = if bit != 0 then bitOr(bits, int_pow2(c)) else bits;
+    }.bits;
+    mat' = mat.push(row);
+    inv' = inv.push(int_pow2(r));
+  };
+  (st.mat, st.inv)
+}
+
+/// Finds the first row index $r \in [\text{start}, w)$ whose [col] bit is `1`, or `-1`.
+///
+/// ## Params
+/// - [mat]: Row bitmask matrix.
+/// - [start]: First candidate row index.
+/// - `w`: Total row count.
+/// - [col]: Bit column index to probe.
+///
+/// ## Returns
+/// First matching row index, or `-1` if no pivot exists in column [col].
+local find_pivot_row(mat: [int], start: int, w: int, col: int) -> int = loop {
+  initial r = start;
+  initial .found = -1;
+  while r < w && found < 0;
+  rv = mat[r] else #outOfBounds -> 0;
+  if bitAnd(safe_shr(rv, col), 1) == 1 {
+    found' = r;
+  };
+  r' = r + 1;
+}.found;
+
+/// Eliminates bit [col] from every row `other != pivot_row` in both [mat] and [inv].
+///
+/// ## Params
+/// - [mat]: Row bitmask matrix.
+/// - [inv]: Companion inverse row bitmask matrix.
+/// - `w`: Matrix dimension.
+/// - [pivot_row]: Pivot row index.
+/// - [col]: Pivot column index.
+///
+/// ## Returns
+/// Updated `(mat, inv)` pair after XOR elimination.
+local eliminate_col(mat: [int], inv: [int], w: int, pivot_row: int, col: int) -> ([int], [int]) {
+  pm = mat[pivot_row] else #outOfBounds -> 0;
+  pi = inv[pivot_row] else #outOfBounds -> 0;
+  st = loop other {
+    initial .m = mat;
+    initial .iv = inv;
+    while other < w;
+    mv = m[other] else #outOfBounds -> 0;
+    ivv = iv[other] else #outOfBounds -> 0;
+    if other != pivot_row && bitAnd(safe_shr(mv, col), 1) == 1 {
+      m' = m.set(other, bitXor(mv, pm)) else #outOfBounds -> [];
+      iv' = iv.set(other, bitXor(ivv, pi)) else #outOfBounds -> [];
+    };
+  };
+  (st.m, st.iv)
+}
+
+/// Transposes row-major inverse bitmasks [inv] back into column basis masks of length `w`.
+///
+/// ## Params
+/// - [inv]: Row-major inverse matrix of length `w`.
+/// - `w`: Matrix dimension.
+///
+/// ## Returns
+/// Length-`w` array of inverse column basis masks.
+local transpose_inverse_cols(inv: [int], w: int) -> [int] = loop j {
+  initial .cols: [int] = [];
+  while j < w;
+  // Bit `i` of column `j` is bit `j` of row `i` in `inv`.
+  col_bits = loop i {
+    initial .acc = 0;
+    while i < w;
+    rv = inv[i] else #outOfBounds -> 0;
+    acc' = if bitAnd(safe_shr(rv, j), 1) != 0 then bitOr(acc, int_pow2(i)) else acc;
+  }.acc;
+  cols' = cols.push(col_bits);
+}.cols;
+
+/// Builds the minimal non-zero kernel vector from reduced row echelon form when `rank < w`.
+///
+/// ## Params
+/// - [mat]: RREF row matrix.
+/// - [pivot_col]: Pivot column index per pivot row `0..pivot_row`.
+/// - [pivot_mask]: Bitmask of columns that received pivots.
+/// - [pivot_row]: Rank of the matrix (`< w`).
+/// - `w`: Total bit width.
+///
+/// ## Returns
+/// Non-zero kernel bit-vector $v$ satisfying $M v = 0$.
+local extract_kernel_vec(mat: [int], pivot_col: [int], pivot_mask: int, pivot_row: int, w: int) -> int {
+  // Pick the lowest free column `c` with bit `c` clear in `pivot_mask`.
+  free_col = loop c {
+    initial .fc = -1;
+    while c < w && fc < 0;
+    if bitAnd(safe_shr(pivot_mask, c), 1) == 0 {
+      fc' = c;
+    };
+  }.fc;
+  col_idx = if free_col < 0 then 0 else free_col;
+  // Set bit `col_idx` and every pivot column whose RREF row has bit `col_idx` set.
+  loop r {
+    initial .kv = int_pow2(col_idx);
+    while r < pivot_row;
+    rv = mat[r] else #outOfBounds -> 0;
+    pc = pivot_col[r] else #outOfBounds -> 0;
+    if bitAnd(safe_shr(rv, col_idx), 1) == 1 {
+      kv' = bitOr(kv, int_pow2(pc));
+    };
+  }.kv
+}
+
+/// Exact $O(W^2)$ GF(2) Gauss-Jordan solver computing either the exact inverse column basis (when full rank)
+/// or a minimal non-zero kernel vector (when rank-deficient).
+///
+/// ## Params
+/// - `width_bits`: Declared swizzle width $W \in [1, 64]$.
+/// - [basis_masks]: Forward GF(2) column basis masks of length $W$.
+///
+/// ## Returns
+/// [#ok] with [Gf2SolveResult], or [#err] if basis validation fails.
+solve_gf2_stack(width_bits: int, basis_masks: [int]) -> Gf2SolveOutcome = match validate_basis(
+  width_bits,
+  basis_masks,
+) {
+  #err(msg) -> #err(msg:),
+  #ok(w) -> {
+    (mat0, inv0) = init_gf2_matrices(w, basis_masks);
+    // Gauss-Jordan elimination column by column in ascending order `0..w`.
+    st = loop col {
+      initial .mat = mat0;
+      initial .inv = inv0;
+      initial .pivot_row = 0;
+      initial .pivot_col: [int] = [];
+      initial .pivot_mask = 0;
+      while col < w;
+      found = find_pivot_row(mat, pivot_row, w, col);
+      if found >= 0 {
+        m1 = swap_ints(mat, pivot_row, found);
+        i1 = swap_ints(inv, pivot_row, found);
+        (m2, i2) = eliminate_col(m1, i1, w, pivot_row, col);
+        mat' = m2;
+        inv' = i2;
+        pivot_col' = pivot_col.push(col);
+        pivot_mask' = bitOr(pivot_mask, int_pow2(col));
+        pivot_row' = pivot_row + 1;
+      };
+    };
+    if st.pivot_row == w {
+      inv_cols = transpose_inverse_cols(st.inv, w);
+      #ok(res: Gf2SolveResult(width_bits:, rank: width_bits, kernel_vec: 0, inverse_cols: inv_cols))
+    } else {
+      kv = extract_kernel_vec(st.mat, st.pivot_col, st.pivot_mask, st.pivot_row, w);
+      #ok(res: Gf2SolveResult(width_bits:, rank: st.pivot_row, kernel_vec: kv, inverse_cols: []))
+    }
+  },
+};
+
+/// Two-sided certificate replay check verifying $M \cdot M^{-1} = M^{-1} \cdot M = I_W$.
+///
+/// ## Params
+/// - `width_bits`: Declared bit width $W \in [1, 64]$.
+/// - [basis_masks]: Forward GF(2) column basis masks.
+/// - [inverse_masks]: Candidate inverse GF(2) column basis masks.
+///
+/// ## Returns
+/// `true` iff both bases are valid and mutually inverse on every standard basis vector.
+verify_gf2_inverse(width_bits: int, basis_masks: [int], inverse_masks: [int]) -> bool = match validate_basis(
+  width_bits,
+  basis_masks,
+) {
+  #err(_) -> false,
+  #ok(w) -> match validate_basis(width_bits, inverse_masks) {
+    #err(_) -> false,
+    #ok(_) -> loop j {
+      initial .ok = true;
+      while j < w && ok;
+      e = int_pow2(j);
+      bm = basis_masks[j] else #outOfBounds -> 0;
+      im = inverse_masks[j] else #outOfBounds -> 0;
+      if apply_gf2_masks(bm, inverse_masks) != e || apply_gf2_masks(im, basis_masks) != e {
+        ok' = false;
+      };
+    }.ok,
+  },
+};

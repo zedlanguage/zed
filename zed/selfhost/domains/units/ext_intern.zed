@@ -1,0 +1,379 @@
+//! Shared Layer-0 adapters for string interning ([SymId], [StringInterner]), disjoint-set union-find
+//! ([UnionFind]), and exact bit-level IEEE 754 `f64`/`f32` scalars ([CanonF64], [CanonF32]) matching
+//! `crates/zed-{intern,ds,num}/src/**`.
+//!
+//! Placed inside `zed/selfhost/domains/units/` so all extended-domain modules compile standalone under
+//! `SyntaxMode::DotAssign` before Layer-0 integration rewires imports.
+
+import domains.units.ext_num.{Ordering, int_cmp};
+
+/// Lexicographically compares two `Utf8String` values by unsigned UTF-8 byte order.
+///
+/// ## Params
+/// - [a]: Left string.
+/// - [b]: Right string.
+///
+/// ## Returns
+/// Exact UTF-8 byte-wise `Ordering` matching Rust `str::cmp`.
+str_cmp(a: Utf8String, b: Utf8String) -> Ordering {
+  la = a.byte_len();
+  lb = b.byte_len();
+  limit = min(la, lb);
+  st = loop i {
+    initial .ord: Ordering = #eq;
+    while i < limit && ord == #eq;
+    ba = a.byte_at(i) else _ -> 0;
+    bb = b.byte_at(i) else _ -> 0;
+    if ba < bb {
+      ord' = #lt;
+    } else if ba > bb {
+      ord' = #gt;
+    };
+  };
+  if st.ord != #eq then st.ord else int_cmp(la, lb)
+}
+
+/// Dense interned symbol identifier matching `zed_intern::SymId`.
+///
+/// ## Fields
+/// - [raw]: Zero-based dense symbol index.
+struct SymId { raw: int }
+
+/// Bijective UTF-8 string interner assigning deterministic sequential [SymId] handles.
+///
+/// ## Fields
+/// - [strings]: Contiguous array mapping `SymId.raw -> Utf8String`.
+/// - [lookup]: Hash map mapping `Utf8String -> SymId.raw`.
+struct StringInterner { strings: [Utf8String], lookup: Utf8String ->? int }
+
+/// Creates an empty [StringInterner].
+///
+/// ## Returns
+/// Fresh interner containing zero symbols.
+interner_new() -> StringInterner = StringInterner(strings: [], lookup: Map());
+
+/// Interns [s], returning the updated interner and its unique [SymId].
+///
+/// ## Params
+/// - [it]: Current interner state.
+/// - [s]: UTF-8 string to intern.
+///
+/// ## Returns
+/// Pair `(next_interner, sym_id)` with `O(1)` amortized lookup.
+interner_intern(it: StringInterner, s: Utf8String) -> (StringInterner, SymId) = match it.lookup.get(s) {
+  #notFound -> {
+    // Assign the next dense sequential index and update both tables.
+    id = it.strings.len();
+    next = it with { strings = it.strings.push(s), lookup = it.lookup.set(s, id) };
+    (next, SymId(raw: id))
+  },
+  raw -> (it, SymId(raw:)),
+};
+
+/// Looks up [s] in [it] without mutating the interner.
+///
+/// ## Params
+/// - [it]: Interner to query.
+/// - [s]: Symbol text.
+///
+/// ## Returns
+/// Matching [SymId], or [#notFound] when absent.
+interner_lookup(it: StringInterner, s: Utf8String) -> SymId | #notFound = match it.lookup.get(s) {
+  #notFound -> #notFound,
+  raw -> SymId(raw:),
+};
+
+/// Resolves [id] back to its interned `Utf8String`.
+///
+/// ## Params
+/// - [it]: Interner containing [id].
+/// - [id]: Dense symbol handle.
+///
+/// ## Returns
+/// Interned string, or [#outOfBounds] if [id] is invalid.
+interner_resolve(it: StringInterner, id: SymId) -> Utf8String | #outOfBounds = if id.raw < 0
+  || id.raw >= it.strings.len() then #outOfBounds else it.strings[id.raw];
+
+/// Disjoint-set union-find structure with path halving and union by rank (`O(alpha(N))`).
+///
+/// Mirrors `crates/zed-ds/src/union_find.rs`.
+///
+/// ## Fields
+/// - [parent]: Parent index for each element (`parent[i] == i` at roots).
+/// - [rank]: Upper-bound tree rank for each root.
+struct UnionFind { parent: [int], rank: [int] }
+
+/// Initializes a [UnionFind] forest with [n] singleton sets `0..n`.
+///
+/// ## Params
+/// - [n]: Number of elements (clamped to `0` if negative).
+///
+/// ## Returns
+/// [UnionFind] with `parent[i] == i` and `rank[i] == 0`.
+uf_new(n: int) -> UnionFind {
+  count = if n < 0 then 0 else n;
+  st = loop i {
+    initial .parent: [int] = [];
+    initial .rank: [int] = [];
+    while i < count;
+    parent' = parent.push(i);
+    rank' = rank.push(0);
+  };
+  UnionFind(parent: st.parent, rank: st.rank)
+}
+
+/// Returns the canonical root representative of [x] without mutating [uf].
+///
+/// ## Params
+/// - [uf]: Union-find forest.
+/// - [x]: Element index in `0..uf.parent.len()`.
+///
+/// ## Returns
+/// Canonical root element index.
+uf_find_readonly(uf: UnionFind, x: int) -> int = loop {
+  initial .cur = x;
+  initial done = false;
+  while !done;
+  p = uf.parent[cur] else _ -> cur;
+  if p == cur {
+    done' = true;
+  } else {
+    cur' = p;
+  };
+}.cur;
+
+/// Finds the canonical root representative of [x] with path compression.
+///
+/// ## Params
+/// - [uf]: Union-find forest.
+/// - [x]: Element index.
+///
+/// ## Returns
+/// Pair `(compressed_uf, root)`.
+uf_find(uf: UnionFind, x: int) -> (UnionFind, int) {
+  root = uf_find_readonly(uf, x);
+  // Walk from `x` to `root`, pointing every visited node directly to `root`.
+  next_parent = loop {
+    initial cur = x;
+    initial .p = uf.parent;
+    while cur != root;
+    nxt = p[cur] else _ -> root;
+    p' = p.set(cur, root) else _ -> [];
+    cur' = nxt;
+  }.p;
+  (uf with { parent = next_parent }, root)
+}
+
+/// Unions the equivalence classes containing [a] and [b] by rank.
+///
+/// ## Params
+/// - [uf]: Union-find forest.
+/// - [a]: First element index.
+/// - [b]: Second element index.
+///
+/// ## Returns
+/// Pair `(next_uf, merged)` where `merged` is `true` iff [a] and [b] were previously disjoint.
+uf_union(uf: UnionFind, a: int, b: int) -> (UnionFind, bool) {
+  (uf1, ra) = uf_find(uf, a);
+  (uf2, rb) = uf_find(uf1, b);
+  if ra == rb { (uf2, false) } else {
+    rank_a = uf2.rank[ra] else _ -> 0;
+    rank_b = uf2.rank[rb] else _ -> 0;
+    if rank_a < rank_b {
+      p2 = uf2.parent.set(ra, rb) else _ -> [];
+      (uf2 with { parent = p2 }, true)
+    } else if rank_a > rank_b {
+      p2 = uf2.parent.set(rb, ra) else _ -> [];
+      (uf2 with { parent = p2 }, true)
+    } else {
+      p2 = uf2.parent.set(rb, ra) else _ -> [];
+      r2 = uf2.rank.set(ra, rank_a + 1) else _ -> [];
+      (UnionFind(parent: p2, rank: r2), true)
+    }
+  }
+}
+
+/// Exact IEEE 754 binary64 value represented by its unsigned 64-bit bit pattern (`f64::to_bits`).
+///
+/// Mirrors `zed_num::CanonF64` with bit-for-bit exactness across subnormals, `-0.0`, `+-inf`, and canonical
+/// quiet NaN (`0x7FF8_0000_0000_0000`).
+///
+/// ## Fields
+/// - [bits]: Non-negative integer in `0 .. 2^64`.
+struct CanonF64 { bits: int }
+
+/// Exact IEEE 754 binary32 value represented by its unsigned 32-bit bit pattern (`f32::to_bits`).
+///
+/// Mirrors `zed_num::CanonF32` with canonical quiet NaN (`0x7FC0_0000`).
+///
+/// ## Fields
+/// - [bits]: Non-negative integer in `0 .. 2^32`.
+struct CanonF32 { bits: int }
+
+/// Canonical quiet NaN bit pattern for IEEE 754 binary64 (`0x7FF8_0000_0000_0000`).
+///
+/// ## Returns
+/// Canonical `CanonF64` quiet NaN.
+f64_canon_nan() -> CanonF64 = CanonF64(bits: 9221120237041090560);
+
+/// Canonical quiet NaN bit pattern for IEEE 754 binary32 (`0x7FC0_0000`).
+///
+/// ## Returns
+/// Canonical `CanonF32` quiet NaN.
+f32_canon_nan() -> CanonF32 = CanonF32(bits: 2143289344);
+
+/// Returns `true` iff [v] is an IEEE 754 binary64 NaN (`exp == 0x7FF && frac != 0`).
+///
+/// ## Params
+/// - [v]: Binary64 bit representation.
+///
+/// ## Returns
+/// `true` iff [v] is NaN.
+f64_is_nan(v: CanonF64) -> bool {
+  exp = bitAnd(shr(v.bits, 52), 2047);
+  frac = bitAnd(v.bits, 4503599627370495);
+  exp == 2047 && frac != 0
+}
+
+/// Returns `true` iff [v] is an IEEE 754 binary64 infinity (`exp == 0x7FF && frac == 0`).
+///
+/// ## Params
+/// - [v]: Binary64 bit representation.
+///
+/// ## Returns
+/// `true` iff [v] is `+inf` or `-inf`.
+f64_is_inf(v: CanonF64) -> bool {
+  exp = bitAnd(shr(v.bits, 52), 2047);
+  frac = bitAnd(v.bits, 4503599627370495);
+  exp == 2047 && frac == 0
+}
+
+/// Returns `true` iff [v] is `+0.0` or `-0.0` (all 63 magnitude bits zero).
+///
+/// ## Params
+/// - [v]: Binary64 bit representation.
+///
+/// ## Returns
+/// `true` for `+0.0` and `-0.0`.
+f64_is_zero(v: CanonF64) -> bool = bitAnd(v.bits, 9223372036854775807) == 0;
+
+/// Returns `true` iff the sign bit (bit 63) of [v] is set.
+///
+/// ## Params
+/// - [v]: Binary64 bit representation.
+///
+/// ## Returns
+/// `true` when bit 63 is `1`.
+f64_is_sign_neg(v: CanonF64) -> bool = shr(v.bits, 63) != 0;
+
+/// Canonicalizes an arbitrary 64-bit IEEE 754 pattern [bits] (mapping all NaNs to canonical qNaN).
+///
+/// ## Params
+/// - [bits]: Unsigned 64-bit pattern.
+///
+/// ## Returns
+/// Canonical [CanonF64].
+f64_from_bits(bits: int) -> CanonF64 {
+  raw = CanonF64(bits:);
+  if f64_is_nan(raw) then f64_canon_nan() else raw
+}
+
+/// IEEE 754 partial comparison matching Rust `f64::partial_cmp` (`-0.0 == +0.0`, NaN -> `#none`).
+///
+/// ## Params
+/// - [a]: Left binary64 operand.
+/// - [b]: Right binary64 operand.
+///
+/// ## Returns
+/// `Ordering` or [#none] if either operand is NaN.
+f64_partial_cmp(a: CanonF64, b: CanonF64) -> Ordering | #none = if f64_is_nan(a) || f64_is_nan(b) {
+  #none
+} else if f64_is_zero(a) && f64_is_zero(b) {
+  // IEEE 754 treats `-0.0 == +0.0` under `partial_cmp`.
+  #eq
+} else {
+  neg_a = f64_is_sign_neg(a);
+  neg_b = f64_is_sign_neg(b);
+  if neg_a && !neg_b { #lt } else if !neg_a && neg_b { #gt } else {
+    // Same-sign IEEE 754 floats preserve monotone ordering over magnitude bits.
+    mag_a = bitAnd(a.bits, 9223372036854775807);
+    mag_b = bitAnd(b.bits, 9223372036854775807);
+    if neg_a then int_cmp(mag_b, mag_a) else int_cmp(mag_a, mag_b)
+  }
+};
+
+/// Returns `true` iff [v] is an IEEE 754 binary32 NaN (`exp == 0xFF && frac != 0`).
+///
+/// ## Params
+/// - [v]: Binary32 bit representation.
+///
+/// ## Returns
+/// `true` iff [v] is NaN.
+f32_is_nan(v: CanonF32) -> bool {
+  exp = bitAnd(shr(v.bits, 23), 255);
+  frac = bitAnd(v.bits, 8388607);
+  exp == 255 && frac != 0
+}
+
+/// Returns `true` iff [v] is an IEEE 754 binary32 infinity (`exp == 0xFF && frac == 0`).
+///
+/// ## Params
+/// - [v]: Binary32 bit representation.
+///
+/// ## Returns
+/// `true` iff [v] is `+inf` or `-inf`.
+f32_is_inf(v: CanonF32) -> bool {
+  exp = bitAnd(shr(v.bits, 23), 255);
+  frac = bitAnd(v.bits, 8388607);
+  exp == 255 && frac == 0
+}
+
+/// Returns `true` iff [v] is `+0.0f32` or `-0.0f32`.
+///
+/// ## Params
+/// - [v]: Binary32 bit representation.
+///
+/// ## Returns
+/// `true` when bits `0..31` are all zero.
+f32_is_zero(v: CanonF32) -> bool = bitAnd(v.bits, 2147483647) == 0;
+
+/// Returns `true` iff the sign bit (bit 31) of [v] is set.
+///
+/// ## Params
+/// - [v]: Binary32 bit representation.
+///
+/// ## Returns
+/// `true` when bit 31 is `1`.
+f32_is_sign_neg(v: CanonF32) -> bool = shr(v.bits, 31) != 0;
+
+/// Canonicalizes an arbitrary 32-bit IEEE 754 pattern [bits].
+///
+/// ## Params
+/// - [bits]: Unsigned 32-bit pattern.
+///
+/// ## Returns
+/// Canonical [CanonF32].
+f32_from_bits(bits: int) -> CanonF32 {
+  raw = CanonF32(bits:);
+  if f32_is_nan(raw) then f32_canon_nan() else raw
+}
+
+/// IEEE 754 partial comparison matching Rust `f32::partial_cmp` (`-0.0 == +0.0`, NaN -> `#none`).
+///
+/// ## Params
+/// - [a]: Left binary32 operand.
+/// - [b]: Right binary32 operand.
+///
+/// ## Returns
+/// `Ordering` or [#none] if either operand is NaN.
+f32_partial_cmp(a: CanonF32, b: CanonF32) -> Ordering | #none = if f32_is_nan(a) || f32_is_nan(b) {
+  #none
+} else if f32_is_zero(a) && f32_is_zero(b) { #eq } else {
+  neg_a = f32_is_sign_neg(a);
+  neg_b = f32_is_sign_neg(b);
+  if neg_a && !neg_b { #lt } else if !neg_a && neg_b { #gt } else {
+    mag_a = bitAnd(a.bits, 2147483647);
+    mag_b = bitAnd(b.bits, 2147483647);
+    if neg_a then int_cmp(mag_b, mag_a) else int_cmp(mag_a, mag_b)
+  }
+};

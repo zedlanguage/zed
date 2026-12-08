@@ -1,0 +1,248 @@
+//! Data structures, alias priority ranking, merge sort, normalization, and directory-key utilities for
+//! `ShortestUnitIndex` (`§4.13`).
+//!
+//! Factored out of `crates/zed-domains/src/units_affine/shortest.rs` so both `shortest_types.zed` and
+//! `shortest.zed` stay strictly below 450 LOC.
+
+import domains.units.ext_intern.{SymId, str_cmp};
+
+import domains.units.ext_num.{Ordering, int_cmp, int_to_dec, ord_then};
+
+import domains.units.ext_rat.{rat_inv, rat_mul, rat_one, rat_zero};
+
+import domains.units.types.{UnitAxisId};
+
+import domains.units.vec.{UnitVec, UnitVecEntry, uvec_one};
+
+/// Deterministic alias priority rank: prelude aliases first (in normative SI derived order), followed by
+/// program aliases in Unicode code-point order.
+///
+/// ## Fields
+/// - [is_program]: `false` for prelude priority aliases, `true` for all other aliases.
+/// - [prelude_idx]: Index in the 17-entry prelude priority table (`999999` for program aliases).
+/// - [name]: Alias symbol name (empty for prelude priority aliases, symbol for program aliases).
+struct AliasRank { is_program: bool, prelude_idx: int, name: Utf8String }
+
+/// One indexed linear alias declaration sorted by ascending [AliasRank].
+///
+/// ## Fields
+/// - [name]: Primary alias symbol name.
+/// - [rank]: Canonical priority rank.
+/// - [kind]: Optional semantic kind atom attached to the alias.
+/// - [vec]: Non-empty canonical exponent vector of the alias.
+struct IndexedAlias { name: Utf8String, rank: AliasRank, kind: SymId | #none, vec: UnitVec }
+
+/// Shortest single-alias representation returned by `shortest_index_query`.
+///
+/// ## Fields
+/// - [rendered]: Rendered canonical string (e.g. `"J"`, `"N m"`, `"J/K"`, `"Gy"`).
+/// - [factor_count]: Number of unit factors (`1` for $A^p$, `2` for $A^p b^q$).
+struct ShortestForm { rendered: Utf8String, factor_count: int }
+
+/// Single deleted-axis candidate recorded in `any_del_dir` during index construction.
+///
+/// ## Fields
+/// - [alias_idx]: Index into `ShortestUnitIndex.aliases` (minimum-rank alias first).
+/// - [coord]: Coordinate axis deleted from the alias to reach this normalized direction hash.
+struct DelCandidate { alias_idx: int, coord: UnitAxisId }
+
+/// Best 2-factor match `(alias_idx, coord, coord_name)` found across deleted-axis probes.
+///
+/// ## Fields
+/// - [has]: `true` when at least one candidate match exists.
+/// - [alias_idx]: Winning alias index (lower is higher priority).
+/// - [coord]: Residual single coordinate axis.
+/// - [coord_name]: Display symbol of [coord] (secondary lexicographic tie-breaker).
+struct BestAliasMatch { has: bool, alias_idx: int, coord: UnitAxisId, coord_name: Utf8String }
+
+/// $O(\sum s \log s)$ single-alias shortest-form index partitioned by semantic kind (`§4.13`).
+///
+/// ## Fields
+/// - [aliases]: Linear non-dimensionless aliases sorted strictly by [AliasRank].
+/// - [exact_dir]: Maps `(kind, dir_hash)` key to best alias index matching exact direction.
+/// - [del_axis_dir]: Maps `(kind, del_hash, coord)` key to best alias index with `coord` deleted.
+/// - [any_del_dir]: Maps `(kind, del_hash)` key to best `(alias_idx, coord)` after any 1 deletion.
+struct ShortestUnitIndex {
+  aliases: [IndexedAlias],
+  exact_dir: Utf8String ->? int,
+  del_axis_dir: Utf8String ->? int,
+  any_del_dir: Utf8String ->? DelCandidate,
+}
+
+/// Computes the canonical [AliasRank] for alias symbol [name] against the 17 normative SI prelude derived
+/// units (`N`, `J`, `W`, `Pa`, `Hz`, `C`, `V`, `Ω`, `F`, `S`, `Wb`, `T`, `H`, `kat`, `Bq`, `Gy`, `Sv`).
+///
+/// ## Params
+/// - [name]: Alias symbol name.
+///
+/// ## Returns
+/// Canonical [AliasRank].
+alias_rank(name: Utf8String) -> AliasRank {
+  prelude = ["N", "J", "W", "Pa", "Hz", "C", "V", "Ω", "F", "S", "Wb", "T", "H", "kat", "Bq", "Gy", "Sv"];
+  pos = loop i {
+    initial .found = -1;
+    while i < prelude.len() && found < 0;
+    if (prelude[i] else #outOfBounds -> "") == name {
+      found' = i;
+    };
+  }.found;
+  if pos >= 0 { AliasRank(is_program: false, prelude_idx: pos, name: "") } else {
+    AliasRank(is_program: true, prelude_idx: 999999, name:)
+  }
+}
+
+/// Total ordering on [AliasRank] (`is_program`, then `prelude_idx`, then `name`).
+///
+/// ## Params
+/// - [a]: Left rank.
+/// - [b]: Right rank.
+///
+/// ## Returns
+/// Canonical `Ordering`.
+local rank_cmp(a: AliasRank, b: AliasRank) -> Ordering {
+  p_ord = if a.is_program == b.is_program { #eq } else if !a.is_program { #lt } else { #gt };
+  ord_then(p_ord, ord_then(int_cmp(a.prelude_idx, b.prelude_idx), str_cmp(a.name, b.name)))
+}
+
+/// Dummy placeholder [IndexedAlias] for array indexing fallback arms.
+///
+/// ## Returns
+/// Empty placeholder [IndexedAlias].
+dummy_alias() -> IndexedAlias = IndexedAlias(
+  name: "",
+  rank: AliasRank(is_program: true, prelude_idx: 0, name: ""),
+  kind: #none,
+  vec: uvec_one(),
+);
+
+/// Merges two sorted [IndexedAlias] slices by ascending [AliasRank].
+///
+/// ## Params
+/// - [left]: Sorted left slice.
+/// - [right]: Sorted right slice.
+///
+/// ## Returns
+/// Merged sorted array.
+local merge_aliases(left: [IndexedAlias], right: [IndexedAlias]) -> [IndexedAlias] {
+  nl = left.len();
+  nr = right.len();
+  d = dummy_alias();
+  st = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [IndexedAlias] = [];
+    while i < nl && j < nr;
+    le = left[i] else #outOfBounds -> d;
+    re = right[j] else #outOfBounds -> d;
+    if rank_cmp(le.rank, re.rank) != #gt {
+      out' = out.push(le);
+      i' = i + 1;
+    } else {
+      out' = out.push(re);
+      j' = j + 1;
+    };
+  };
+  tail_l = loop {
+    initial k = st.i;
+    initial .out = st.out;
+    while k < nl;
+    out' = out.push(left[k] else #outOfBounds -> d);
+    k' = k + 1;
+  }.out;
+  loop {
+    initial k = st.j;
+    initial .out = tail_l;
+    while k < nr;
+    out' = out.push(right[k] else #outOfBounds -> d);
+    k' = k + 1;
+  }.out
+}
+
+/// Deterministic $O(n \log n)$ merge sort of [IndexedAlias] entries by ascending [AliasRank].
+///
+/// ## Params
+/// - [xs]: Unsorted alias entries.
+///
+/// ## Returns
+/// Sorted alias entries.
+sort_aliases(xs: [IndexedAlias]) -> [IndexedAlias] {
+  n = xs.len();
+  if n <= 1 { xs } else {
+    mid = n div 2;
+    merge_aliases(sort_aliases(xs.slice(0, mid)), sort_aliases(xs.slice(mid, n)))
+  }
+}
+
+/// Normalizes non-empty sorted [entries] by dividing every exponent by the first entry's exponent so
+/// collinear exponent vectors share one unique ray representation.
+///
+/// ## Params
+/// - [entries]: Canonical sorted non-zero `(axis, exp)` entries.
+///
+/// ## Returns
+/// Normalized entry array with `out[0].exp == 1` (empty when [entries] is empty).
+normalize_entries(entries: [UnitVecEntry]) -> [UnitVecEntry] = if entries.len() == 0 { [] } else {
+  first = entries[0] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_one());
+  inv = rat_inv(first.exp) else #divByZero -> rat_one();
+  loop i {
+    initial .out: [UnitVecEntry] = [];
+    while i < entries.len();
+    e = entries[i] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero());
+    out' = out.push(UnitVecEntry(axis: e.axis, exp: rat_mul(e.exp, inv)));
+  }.out
+};
+
+/// Bijective map key encoding `(kind, hash128)`.
+///
+/// ## Params
+/// - [kind]: Optional semantic kind atom.
+/// - [hash]: 128-bit unsigned treap Merkle hash.
+///
+/// ## Returns
+/// Key string for `exact_dir` and `any_del_dir`.
+dir_key(kind: SymId | #none, hash: int) -> Utf8String = match kind {
+  #none -> "N:" ++ int_to_dec(hash),
+  s -> "S" ++ int_to_dec(s.raw) ++ ":" ++ int_to_dec(hash),
+};
+
+/// Bijective map key encoding `(kind, hash128, coord)`.
+///
+/// ## Params
+/// - [kind]: Optional semantic kind atom.
+/// - [hash]: 128-bit unsigned treap Merkle hash.
+/// - [coord]: Deleted coordinate axis.
+///
+/// ## Returns
+/// Key string for `del_axis_dir`.
+del_axis_key(kind: SymId | #none, hash: int, coord: UnitAxisId) -> Utf8String = dir_key(kind, hash)
+  ++ ":"
+  ++ int_to_dec(coord.raw);
+
+/// Inserts [idx] into [m] at [key] only if [key] is not already occupied (first-rank wins).
+///
+/// ## Params
+/// - [m]: Directory map.
+/// - [key]: Canonical lookup key.
+/// - [idx]: Candidate alias index.
+///
+/// ## Returns
+/// Updated directory map.
+insert_first_idx(m: Utf8String ->? int, key: Utf8String, idx: int) -> Utf8String ->? int = match m.get(key) {
+  #notFound -> m.set(key, idx),
+  _ -> m,
+};
+
+/// Inserts [cand] into `any_del_dir` [m] at [key] only if [key] is not already occupied.
+///
+/// ## Params
+/// - [m]: Any-deletion directory map.
+/// - [key]: Canonical `(kind, hash)` lookup key.
+/// - [cand]: Candidate `(alias_idx, coord)` pair.
+///
+/// ## Returns
+/// Updated directory map.
+insert_first_del(
+  m: Utf8String ->? DelCandidate,
+  key: Utf8String,
+  cand: DelCandidate,
+) -> Utf8String ->? DelCandidate = match m.get(key) { #notFound -> m.set(key, cand), _ -> m };

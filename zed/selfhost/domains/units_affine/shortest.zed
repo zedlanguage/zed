@@ -1,0 +1,448 @@
+//! $O(\sum s \log s)$ build / $O(d \log d)$ query single-alias shortest-form unit index backed by a
+//! hash-consed unique-representation treap (`§4.13`).
+//!
+//! Mirrors the build, probe, verification, and rendering routines of
+//! `crates/zed-domains/src/units_affine/shortest.rs` line-for-line in pure `SyntaxMode::DotAssign` Zed. Core
+//! data structures and sorting live in `shortest_types.zed`.
+
+import domains.units.base_exp.{bexp_one};
+
+import domains.units.def.{OptResolvedDef, opt_resolved_none, unit_def_base};
+
+import domains.units.ext_intern.{StringInterner, SymId, str_cmp};
+
+import domains.units.ext_rat.{
+  Rat,
+  rat_abs,
+  rat_div,
+  rat_eq,
+  rat_is_one,
+  rat_is_pos,
+  rat_mul,
+  rat_neg,
+  rat_one,
+  rat_zero,
+};
+
+import domains.units.registry.{UnitRegistry};
+
+import domains.units.types.{Unit, UnitAxisId, opt_sym_eq, unit_is_linear};
+
+import domains.units.vec.{
+  UnitVec,
+  UnitVecEntry,
+  uvec_add_scaled,
+  uvec_as_single_axis,
+  uvec_exponent,
+  uvec_is_one,
+};
+
+import domains.units_affine.print_core.{DisplayTerm, append_kind, axis_display_name, format_pos_neg_terms};
+
+import domains.units_affine.shortest_types.{
+  BestAliasMatch,
+  DelCandidate,
+  IndexedAlias,
+  ShortestForm,
+  ShortestUnitIndex,
+  alias_rank,
+  del_axis_key,
+  dir_key,
+  dummy_alias,
+  insert_first_del,
+  insert_first_idx,
+  normalize_entries,
+  sort_aliases,
+};
+
+import domains.units_affine.treap.{
+  TreapId,
+  TreapPool,
+  treap_build_sorted,
+  treap_delete,
+  treap_node_hash,
+  treap_pool_new,
+};
+
+/// Indexes one sorted [alias] (at rank position [idx]) into the three treap-hashed directories in
+/// $O(s \log s)$ time.
+///
+/// ## Params
+/// - [idx]: Sorted alias index.
+/// - [alias]: Alias entry to index.
+/// - [pool]: Shared hash-consed treap pool.
+/// - [exact_dir]: Exact direction directory.
+/// - [del_axis_dir]: Axis-specific deletion directory.
+/// - [any_del_dir]: Any-axis deletion directory.
+///
+/// ## Returns
+/// Updated tuple `(pool, exact_dir, del_axis_dir, any_del_dir)`.
+local index_one_alias(
+  idx: int,
+  alias: IndexedAlias,
+  pool: TreapPool,
+  exact_dir: Utf8String ->? int,
+  del_axis_dir: Utf8String ->? int,
+  any_del_dir: Utf8String ->? DelCandidate,
+) -> (TreapPool, Utf8String ->? int, Utf8String ->? int, Utf8String ->? DelCandidate) {
+  entries = alias.vec.entries;
+  norm = normalize_entries(entries);
+  (p1, root) = treap_build_sorted(pool, norm);
+  h_exact = treap_node_hash(p1, root);
+  ex1 = insert_first_idx(exact_dir, dir_key(alias.kind, h_exact), idx);
+  if entries.len() < 2 { (p1, ex1, del_axis_dir, any_del_dir) } else {
+    // Dropping entry `0` requires re-normalizing `entries[1..]` by entry `1`'s exponent.
+    norm_drop0 = normalize_entries(entries.slice(1, entries.len()));
+    (p2, r0) = treap_build_sorted(p1, norm_drop0);
+    h0 = treap_node_hash(p2, r0);
+    e0 = entries[0] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_one());
+    b0 = UnitAxisId(raw: e0.axis);
+    da1 = insert_first_idx(del_axis_dir, del_axis_key(alias.kind, h0, b0), idx);
+    ad1 = insert_first_del(any_del_dir, dir_key(alias.kind, h0), DelCandidate(alias_idx: idx, coord: b0));
+    // Dropping any `i >= 1` preserves entry `0` (`exp == 1`), so persistent delete suffices.
+    st = loop {
+      initial j = 1;
+      initial .p = p2;
+      initial .da = da1;
+      initial .ad = ad1;
+      while j < entries.len();
+      ej = entries[j] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_one());
+      bi = UnitAxisId(raw: ej.axis);
+      (pn, del_root) = treap_delete(p, root, bi);
+      hi = treap_node_hash(pn, del_root);
+      p' = pn;
+      da' = insert_first_idx(da, del_axis_key(alias.kind, hi, bi), idx);
+      ad' = insert_first_del(ad, dir_key(alias.kind, hi), DelCandidate(alias_idx: idx, coord: bi));
+      j' = j + 1;
+    };
+    (st.p, ex1, st.da, st.ad)
+  }
+}
+
+/// Builds the shortest-form index once over all resolved linear aliases in [reg] in $O(\sum s \log s)$ time
+/// (`§4.13`).
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+///
+/// ## Returns
+/// Populated `ShortestUnitIndex`.
+shortest_index_build(reg: UnitRegistry) -> ShortestUnitIndex {
+  n_decls = reg.decls.len();
+  empty_opt = opt_resolved_none(bexp_one());
+  raw_aliases = loop i {
+    initial .acc: [IndexedAlias] = [];
+    while i < n_decls;
+    opt: OptResolvedDef = reg.resolved_decls[i] else #outOfBounds -> empty_opt;
+    if opt.has && opt.val.kind == #alias && unit_is_linear(opt.val.unit) && !uvec_is_one(opt.val.unit.vec) {
+      def = reg.decls[i] else #outOfBounds -> unit_def_base("");
+      acc' = acc.push(
+        IndexedAlias(
+          name: def.name,
+          rank: alias_rank(def.name),
+          kind: opt.val.unit.kind,
+          vec: opt.val.unit.vec,
+        ),
+      );
+    };
+  }.acc;
+  aliases = sort_aliases(raw_aliases);
+  d = dummy_alias();
+  built = loop i {
+    initial .pool = treap_pool_new();
+    initial .ex: Utf8String ->? int = Map();
+    initial .da: Utf8String ->? int = Map();
+    initial .ad: Utf8String ->? DelCandidate = Map();
+    while i < aliases.len();
+    al = aliases[i] else #outOfBounds -> d;
+    (p2, ex2, da2, ad2) = index_one_alias(i, al, pool, ex, da, ad);
+    pool' = p2;
+    ex' = ex2;
+    da' = da2;
+    ad' = ad2;
+  };
+  ShortestUnitIndex(aliases:, exact_dir: built.ex, del_axis_dir: built.da, any_del_dir: built.ad)
+}
+
+/// Returns the number of linear aliases indexed in [idx].
+///
+/// ## Params
+/// - [idx]: Shortest-form index.
+///
+/// ## Returns
+/// Total count of indexed aliases.
+shortest_index_alias_count(idx: ShortestUnitIndex) -> int = idx.aliases.len();
+
+/// Updates [best] if `(alias_idx, axis_display_name(reg, coord))` strictly improves on [best].
+///
+/// ## Params
+/// - [best]: Best 2-factor match found so far.
+/// - [alias_idx]: Candidate alias index.
+/// - [coord]: Residual coordinate axis.
+/// - [reg]: Unit registry for display-name tie-breaking.
+///
+/// ## Returns
+/// Updated `BestAliasMatch`.
+local consider_best(
+  best: BestAliasMatch,
+  alias_idx: int,
+  coord: UnitAxisId,
+  reg: UnitRegistry,
+) -> BestAliasMatch {
+  b_name = axis_display_name(reg, coord);
+  better = !best.has
+    || alias_idx < best.alias_idx
+    || alias_idx == best.alias_idx && str_cmp(b_name, best.coord_name) == #lt;
+  if better then BestAliasMatch(has: true, alias_idx:, coord:, coord_name: b_name) else best
+}
+
+/// Probes `exact_dir` and `del_axis_dir` for one deleted-axis direction hash [del_hash].
+///
+/// ## Params
+/// - [idx]: Shortest-form index.
+/// - [kind]: Target semantic kind.
+/// - [del_hash]: 128-bit Merkle hash after deleting [coord].
+/// - [coord]: Deleted coordinate axis.
+/// - [best]: Current best candidate.
+/// - [reg]: Unit registry.
+///
+/// ## Returns
+/// Updated `BestAliasMatch`.
+local probe_deleted_dir(
+  idx: ShortestUnitIndex,
+  kind: SymId | #none,
+  del_hash: int,
+  coord: UnitAxisId,
+  best: BestAliasMatch,
+  reg: UnitRegistry,
+) -> BestAliasMatch {
+  b1 = match idx.exact_dir.get(dir_key(kind, del_hash)) {
+    #notFound -> best,
+    ai -> consider_best(best, ai, coord, reg),
+  };
+  match idx.del_axis_dir.get(del_axis_key(kind, del_hash, coord)) {
+    #notFound -> b1,
+    ai -> consider_best(b1, ai, coord, reg),
+  }
+}
+
+/// Exact verification that $v = a^p$ for some non-zero rational $p$.
+///
+/// ## Params
+/// - [v]: Target unit vector.
+/// - [a]: Candidate alias vector.
+///
+/// ## Returns
+/// Exact power `Rat` $p$, or [#none] when not collinear.
+local verify_exact_pow(v: UnitVec, a: UnitVec) -> Rat | #none {
+  n = v.entries.len();
+  if n != a.entries.len() || n == 0 { #none } else {
+    v0 = v.entries[0] else #outOfBounds -> UnitVecEntry(axis: -1, exp: rat_zero());
+    a0 = a.entries[0] else #outOfBounds -> UnitVecEntry(axis: -2, exp: rat_zero());
+    if v0.axis != a0.axis { #none } else {
+      match rat_div(v0.exp, a0.exp) {
+        #divByZero -> #none,
+        p -> {
+          ok = loop i {
+            initial .good = true;
+            while i < n && good;
+            ve = v.entries[i] else #outOfBounds -> UnitVecEntry(axis: -1, exp: rat_zero());
+            ae = a.entries[i] else #outOfBounds -> UnitVecEntry(axis: -2, exp: rat_zero());
+            if ve.axis != ae.axis || !rat_eq(ve.exp, rat_mul(ae.exp, p)) {
+              good' = false;
+            };
+          }.good;
+          if ok then p else #none
+        },
+      }
+    }
+  }
+}
+
+/// Exact verification that $v = a^p \cdot b^q$ with residual single axis [b].
+///
+/// ## Params
+/// - [v]: Target unit vector.
+/// - [a]: Candidate alias vector.
+/// - [b]: Residual single coordinate axis.
+///
+/// ## Returns
+/// Pair `(p, q)` or [#none] when the decomposition does not hold.
+local verify_alias_plus_coord(v: UnitVec, a: UnitVec, b: UnitAxisId) -> (Rat, Rat) | #none {
+  first = loop i {
+    initial .found = false;
+    initial .ax = 0;
+    initial .exp = rat_zero();
+    while i < v.entries.len() && !found;
+    e = v.entries[i] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero());
+    if e.axis != b.raw {
+      found' = true;
+      ax' = e.axis;
+      exp' = e.exp;
+    };
+  };
+  if !first.found { #none } else {
+    a_coeff = uvec_exponent(a, first.ax);
+    match rat_div(first.exp, a_coeff) {
+      #divByZero -> #none,
+      p -> {
+        residual = uvec_add_scaled(v, a, rat_neg(p));
+        match uvec_as_single_axis(residual) {
+          #none -> #none,
+          only -> if only.axis == b.raw then (p, only.exp) else #none,
+        }
+      },
+    }
+  }
+}
+
+/// Renders single-factor alias form $A^p$ (omitting trailing `#kind` when $p = 1$ and the alias already
+/// carries the target kind).
+///
+/// ## Params
+/// - [alias]: Winning alias.
+/// - [p]: Non-zero rational power.
+/// - [kind]: Target unit kind.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Rendered canonical shortest-form string.
+local render_alias_pow(
+  alias: IndexedAlias,
+  p: Rat,
+  kind: SymId | #none,
+  interner: StringInterner,
+) -> Utf8String {
+  (pos, neg) = if rat_is_pos(p) { ([DisplayTerm(name: alias.name, exp: p)], []) } else {
+    ([], [DisplayTerm(name: alias.name, exp: rat_abs(p))])
+  };
+  body = format_pos_neg_terms(pos, neg);
+  if rat_is_one(p) && opt_sym_eq(alias.kind, kind) then body else append_kind(body, kind, interner)
+}
+
+/// Renders two-factor alias form $A^p b^q$ with canonical `#kind` suffix.
+///
+/// ## Params
+/// - [alias]: Winning alias.
+/// - [p]: Rational power on [alias].
+/// - [b_name]: Display name of residual coordinate axis.
+/// - [q]: Rational power on residual coordinate axis.
+/// - [kind]: Target unit kind.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Rendered canonical shortest-form string.
+local render_alias_plus_coord(
+  alias: IndexedAlias,
+  p: Rat,
+  b_name: Utf8String,
+  q: Rat,
+  kind: SymId | #none,
+  interner: StringInterner,
+) -> Utf8String {
+  p1: [DisplayTerm] = if rat_is_pos(p) then [DisplayTerm(name: alias.name, exp: p)] else [];
+  n1: [DisplayTerm] = if !rat_is_pos(p) then [DisplayTerm(name: alias.name, exp: rat_abs(p))] else [];
+  pos = if rat_is_pos(q) then p1.push(DisplayTerm(name: b_name, exp: q)) else p1;
+  neg = if !rat_is_pos(q) then n1.push(DisplayTerm(name: b_name, exp: rat_abs(q))) else n1;
+  append_kind(format_pos_neg_terms(pos, neg), kind, interner)
+}
+
+/// Searches for a 2-factor representation $A^p b^q$ for a unit with $d \ge 3$ coordinates via $O(d \log d)$
+/// deleted-axis treap probes.
+///
+/// ## Params
+/// - [idx]: Built shortest-form index.
+/// - [unit]: Target linear unit with $d \ge 3$.
+/// - [pool]: Treap pool holding [root].
+/// - [root]: Full normalized treap root of [unit].
+/// - [h_dir]: Full normalized 128-bit direction hash of [unit].
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// 2-factor `ShortestForm` or [#none].
+local query_two_factor(
+  idx: ShortestUnitIndex,
+  unit: Unit,
+  pool: TreapPool,
+  root: TreapId,
+  h_dir: int,
+  reg: UnitRegistry,
+  interner: StringInterner,
+) -> ShortestForm | #none {
+  entries = unit.vec.entries;
+  d = entries.len();
+  empty_best = BestAliasMatch(has: false, alias_idx: 0, coord: UnitAxisId(raw: 0), coord_name: "");
+  b0 = match idx.any_del_dir.get(dir_key(unit.kind, h_dir)) {
+    #notFound -> empty_best,
+    cand -> consider_best(empty_best, cand.alias_idx, cand.coord, reg),
+  };
+  norm_drop0 = normalize_entries(entries.slice(1, d));
+  (p2, r0) = treap_build_sorted(pool, norm_drop0);
+  h0 = treap_node_hash(p2, r0);
+  e0 = entries[0] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_one());
+  b1 = probe_deleted_dir(idx, unit.kind, h0, UnitAxisId(raw: e0.axis), b0, reg);
+  best = loop {
+    initial j = 1;
+    initial .p = p2;
+    initial .cur = b1;
+    while j < d;
+    ej = entries[j] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_one());
+    bi = UnitAxisId(raw: ej.axis);
+    (pn, del_root) = treap_delete(p, root, bi);
+    hi = treap_node_hash(pn, del_root);
+    p' = pn;
+    cur' = probe_deleted_dir(idx, unit.kind, hi, bi, cur, reg);
+    j' = j + 1;
+  }.cur;
+  if !best.has { #none } else {
+    al = idx.aliases[best.alias_idx] else #outOfBounds -> dummy_alias();
+    match verify_alias_plus_coord(unit.vec, al.vec, best.coord) {
+      #none -> #none,
+      (p, q) -> ShortestForm(
+        rendered: render_alias_plus_coord(al, p, best.coord_name, q, unit.kind, interner),
+        factor_count: 2,
+      ),
+    }
+  }
+}
+
+/// Queries the single-alias shortest form ($A^p$ or $A^p b^q$) strictly shorter than the base form of [unit]
+/// in $O(d \log d)$ time (`§4.13`).
+///
+/// ## Params
+/// - [idx]: Built `ShortestUnitIndex`.
+/// - [unit]: Target resolved unit.
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Strictly shorter `ShortestForm`, or [#none] when the base form is already shortest.
+shortest_index_query(
+  idx: ShortestUnitIndex,
+  unit: Unit,
+  reg: UnitRegistry,
+  interner: StringInterner,
+) -> ShortestForm | #none = if !unit_is_linear(unit) || unit.vec.entries.len() <= 1 { #none } else {
+  entries = unit.vec.entries;
+  norm = normalize_entries(entries);
+  (p1, root) = treap_build_sorted(treap_pool_new(), norm);
+  h_dir = treap_node_hash(p1, root);
+  exact_hit: ShortestForm | #none = match idx.exact_dir.get(dir_key(unit.kind, h_dir)) {
+    #notFound -> #none,
+    ai -> {
+      al = idx.aliases[ai] else #outOfBounds -> dummy_alias();
+      match verify_exact_pow(unit.vec, al.vec) {
+        #none -> #none,
+        p -> ShortestForm(rendered: render_alias_pow(al, p, unit.kind, interner), factor_count: 1),
+      }
+    },
+  };
+  match exact_hit {
+    #none -> if entries.len() == 2 {
+      // A 2-factor representation does not strictly improve on a 2-axis base form.
+      #none
+    } else { query_two_factor(idx, unit, p1, root, h_dir, reg, interner) },
+    hit -> hit,
+  }
+};

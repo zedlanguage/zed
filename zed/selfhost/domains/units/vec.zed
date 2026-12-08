@@ -1,0 +1,398 @@
+//! Exact canonical sparse rational exponent vectors over $\mathbb{Q}^n$ (`§4.1`).
+//!
+//! Mirrors `crates/zed-domains/src/units/vec.rs` line-for-line in idiomatic `DotAssign` Zed.
+//!
+//! Invariants:
+//! - Entries in [UnitVec] are stored in strictly ascending raw `axis` order (`int`).
+//! - Every stored exponent `Rat` is strictly non-zero (`exp.num != 0`).
+//! - Dimensionless `1` is uniquely represented by the empty array `entries == []`.
+//! - Binary merge operations ([uvec_mul], [uvec_div], [uvec_add_scaled]) run in $O(|u| + |v|)$ time; point
+//!   lookup ([uvec_exponent]) runs in $O(\log |u|)$ time.
+
+import domains.units.ext_num.{Ordering, int_cmp, ord_then};
+
+import domains.units.ext_rat.{
+  Rat,
+  rat_add,
+  rat_cmp,
+  rat_eq,
+  rat_from_int,
+  rat_is_one,
+  rat_is_zero,
+  rat_mul,
+  rat_neg,
+  rat_new,
+  rat_one,
+  rat_zero,
+};
+
+/// One non-zero `(axis, exponent)` coordinate entry in a canonical [UnitVec].
+///
+/// ## Fields
+/// - [axis]: Zero-based raw `UnitAxisId` index.
+/// - [exp]: Strictly non-zero rational exponent on [axis].
+struct UnitVecEntry { axis: int, exp: Rat }
+
+/// Canonical sorted sparse exponent vector mapping raw `UnitAxisId` to non-zero `Rat`.
+///
+/// ## Fields
+/// - [entries]: Strictly sorted array of non-zero [UnitVecEntry] items.
+struct UnitVec { entries: [UnitVecEntry] }
+
+/// Dimensionless zero vector $0 \in \mathbb{Q}^n$ (printed as `1`).
+///
+/// ## Returns
+/// Empty [UnitVec].
+uvec_one() -> UnitVec = UnitVec(entries: []);
+
+/// Unit vector with exponent $1$ on a single coordinate [axis].
+///
+/// ## Params
+/// - [axis]: Raw `UnitAxisId` index.
+///
+/// ## Returns
+/// Single-entry [UnitVec] `axis^1`.
+uvec_from_axis(axis: int) -> UnitVec = UnitVec(entries: [UnitVecEntry(axis:, exp: rat_one())]);
+
+/// Merges two already-sorted [UnitVecEntry] slices by ascending `axis` (helper for merge sort).
+///
+/// ## Params
+/// - [left]: Sorted left slice.
+/// - [right]: Sorted right slice.
+///
+/// ## Returns
+/// Merged sorted array preserving all entries before canonical dedup.
+local merge_raw_entries(left: [UnitVecEntry], right: [UnitVecEntry]) -> [UnitVecEntry] {
+  nl = left.len();
+  nr = right.len();
+  // Standard two-pointer merge in `O(|left| + |right|)` time.
+  st = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [UnitVecEntry] = [];
+    while i < nl && j < nr;
+    le = left[i] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
+    re = right[j] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
+    if le.axis <= re.axis {
+      out' = out.push(le);
+      i' = i + 1;
+    } else {
+      out' = out.push(re);
+      j' = j + 1;
+    };
+  };
+  // Drain remaining left entries.
+  tail_l = loop {
+    initial k = st.i;
+    initial .out = st.out;
+    while k < nl;
+    out' = out.push(left[k] else _ -> UnitVecEntry(axis: 0, exp: rat_zero()));
+    k' = k + 1;
+  }.out;
+  // Drain remaining right entries.
+  loop {
+    initial k = st.j;
+    initial .out = tail_l;
+    while k < nr;
+    out' = out.push(right[k] else _ -> UnitVecEntry(axis: 0, exp: rat_zero()));
+    k' = k + 1;
+  }.out
+}
+
+/// Deterministic $O(n \log n)$ merge sort of raw [UnitVecEntry] pairs by ascending `axis`.
+///
+/// ## Params
+/// - [raw]: Unsorted entry array.
+///
+/// ## Returns
+/// Entry array sorted by ascending `axis`.
+local sort_raw_entries(raw: [UnitVecEntry]) -> [UnitVecEntry] {
+  n = raw.len();
+  if n <= 1 { raw } else {
+    mid = n div 2;
+    left = sort_raw_entries(raw.slice(0, mid));
+    right = sort_raw_entries(raw.slice(mid, n));
+    merge_raw_entries(left, right)
+  }
+}
+
+/// Constructs a canonical [UnitVec] from arbitrary `(axis, exp)` entries, summing duplicate axes and dropping
+/// entries whose summed exponent equals zero.
+///
+/// ## Params
+/// - [raw]: Unsorted raw [UnitVecEntry] pairs.
+///
+/// ## Returns
+/// Canonical strictly-sorted non-zero [UnitVec].
+uvec_from_entries(raw: [UnitVecEntry]) -> UnitVec {
+  sorted = sort_raw_entries(raw);
+  n = sorted.len();
+  // Collapse consecutive duplicate axes and drop cancelled zeros in a single linear pass.
+  entries = loop i {
+    initial .acc: [UnitVecEntry] = [];
+    while i < n;
+    cur = sorted[i] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
+    if !rat_is_zero(cur.exp) {
+      alen = acc.len();
+      if alen > 0 {
+        last = acc[alen - 1] else _ -> UnitVecEntry(axis: -1, exp: rat_zero());
+        if last.axis == cur.axis {
+          summed = rat_add(last.exp, cur.exp);
+          if rat_is_zero(summed) {
+            acc' = acc.slice(0, alen - 1);
+          } else {
+            acc' = acc.set(alen - 1, UnitVecEntry(axis: cur.axis, exp: summed)) else _ -> [];
+          };
+        } else {
+          acc' = acc.push(cur);
+        };
+      } else {
+        acc' = acc.push(cur);
+      };
+    };
+  }.acc;
+  UnitVec(entries:)
+}
+
+/// Returns `true` iff [v] is dimensionless `1` (the empty vector).
+///
+/// ## Params
+/// - [v]: Unit vector.
+///
+/// ## Returns
+/// `v.entries.len() == 0`.
+uvec_is_one(v: UnitVec) -> bool = v.entries.len() == 0;
+
+/// Returns the number of non-zero coordinate axes in [v].
+///
+/// ## Params
+/// - [v]: Unit vector.
+///
+/// ## Returns
+/// Count of non-zero entries.
+uvec_len(v: UnitVec) -> int = v.entries.len();
+
+/// Looks up the exact exponent on [axis] (`0` if absent) via binary search in $O(\log d)$ time.
+///
+/// ## Params
+/// - [v]: Canonical unit vector.
+/// - [axis]: Raw `UnitAxisId` to query.
+///
+/// ## Returns
+/// Exact `Rat` exponent on [axis], or `0` when absent.
+uvec_exponent(v: UnitVec, axis: int) -> Rat {
+  st = loop {
+    initial lo = 0;
+    initial hi = v.entries.len();
+    initial .found = false;
+    initial .val = rat_zero();
+    while lo < hi && !found;
+    mid = (lo + hi) div 2;
+    e = v.entries[mid] else _ -> UnitVecEntry(axis: -1, exp: rat_zero());
+    if e.axis == axis {
+      found' = true;
+      val' = e.exp;
+    } else if e.axis < axis {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  };
+  st.val
+}
+
+/// If [v] has exactly one non-zero axis, returns that [UnitVecEntry]; otherwise [#none].
+///
+/// ## Params
+/// - [v]: Canonical unit vector.
+///
+/// ## Returns
+/// Single [UnitVecEntry] or [#none].
+uvec_as_single_axis(v: UnitVec) -> UnitVecEntry | #none = if v.entries.len() == 1 then (v.entries[0]
+  else _ -> #none) else #none;
+
+/// Exact structural equality over canonical [UnitVec] values.
+///
+/// ## Params
+/// - [a]: Left unit vector.
+/// - [b]: Right unit vector.
+///
+/// ## Returns
+/// `true` iff both vectors have identical entries.
+uvec_eq(a: UnitVec, b: UnitVec) -> bool = if a.entries.len() != b.entries.len() { false } else {
+  n = a.entries.len();
+  loop i {
+    initial .same = true;
+    while i < n && same;
+    ea = a.entries[i] else _ -> UnitVecEntry(axis: -1, exp: rat_zero());
+    eb = b.entries[i] else _ -> UnitVecEntry(axis: -2, exp: rat_zero());
+    if ea.axis != eb.axis || !rat_eq(ea.exp, eb.exp) {
+      same' = false;
+    };
+  }.same
+};
+
+/// Canonical lexicographic total ordering over [UnitVec] values matching Rust `Ord`.
+///
+/// ## Params
+/// - [a]: Left unit vector.
+/// - [b]: Right unit vector.
+///
+/// ## Returns
+/// Lexicographic `Ordering` over `(axis, exp)` sequences.
+uvec_cmp(a: UnitVec, b: UnitVec) -> Ordering {
+  na = a.entries.len();
+  nb = b.entries.len();
+  limit = if na < nb then na else nb;
+  st = loop i {
+    initial .ord: Ordering = #eq;
+    while i < limit && ord == #eq;
+    ea = a.entries[i] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
+    eb = b.entries[i] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
+    step = ord_then(int_cmp(ea.axis, eb.axis), rat_cmp(ea.exp, eb.exp));
+    if step != #eq {
+      ord' = step;
+    };
+  };
+  if st.ord != #eq then st.ord else int_cmp(na, nb)
+}
+
+/// Two-pointer linear combination `lhs + rhs_scale * rhs` in $\mathbb{Q}^n$ ($O(|u| + |v|)$).
+///
+/// ## Params
+/// - [lhs]: Left unit vector.
+/// - [rhs]: Right unit vector.
+/// - [rhs_scale]: Non-zero scalar multiplier applied to [rhs].
+///
+/// ## Returns
+/// Canonical merged [UnitVec] with zero cancellations dropped.
+local combine_linear(lhs: UnitVec, rhs: UnitVec, rhs_scale: Rat) -> UnitVec {
+  nl = lhs.entries.len();
+  nr = rhs.entries.len();
+  // Advance two indices over strictly ascending axis arrays, dropping cancelled zeros.
+  st = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [UnitVecEntry] = [];
+    while i < nl && j < nr;
+    le = lhs.entries[i] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
+    re = rhs.entries[j] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
+    if le.axis < re.axis {
+      out' = out.push(le);
+      i' = i + 1;
+    } else if le.axis > re.axis {
+      out' = out.push(UnitVecEntry(axis: re.axis, exp: rat_mul(re.exp, rhs_scale)));
+      j' = j + 1;
+    } else {
+      sum = rat_add(le.exp, rat_mul(re.exp, rhs_scale));
+      if !rat_is_zero(sum) {
+        out' = out.push(UnitVecEntry(axis: le.axis, exp: sum));
+      };
+      i' = i + 1;
+      j' = j + 1;
+    };
+  };
+  // Append any unconsumed left entries verbatim.
+  tail_l = loop {
+    initial k = st.i;
+    initial .out = st.out;
+    while k < nl;
+    out' = out.push(lhs.entries[k] else _ -> UnitVecEntry(axis: 0, exp: rat_zero()));
+    k' = k + 1;
+  }.out;
+  // Append any unconsumed right entries scaled by `rhs_scale`.
+  final_out = loop {
+    initial k = st.j;
+    initial .out = tail_l;
+    while k < nr;
+    re = rhs.entries[k] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
+    out' = out.push(UnitVecEntry(axis: re.axis, exp: rat_mul(re.exp, rhs_scale)));
+    k' = k + 1;
+  }.out;
+  UnitVec(entries: final_out)
+}
+
+/// Power $u^{\text{exp}}$, i.e. scalar multiplication $\text{exp} \cdot u$ in $\mathbb{Q}^n$ ($O(|u|)$).
+///
+/// ## Params
+/// - [v]: Base unit vector.
+/// - [exp]: Rational exponent.
+///
+/// ## Returns
+/// Scaled [UnitVec] (`1` when `exp == 0` or `v == 1`).
+uvec_pow(v: UnitVec, exp: Rat) -> UnitVec = if rat_is_zero(exp) || uvec_is_one(v) {
+  uvec_one()
+} else if rat_is_one(exp) { v } else {
+  n = v.entries.len();
+  entries = loop i {
+    initial .acc: [UnitVecEntry] = [];
+    while i < n;
+    e = v.entries[i] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
+    acc' = acc.push(UnitVecEntry(axis: e.axis, exp: rat_mul(e.exp, exp)));
+  }.acc;
+  UnitVec(entries:)
+};
+
+/// Product $u \cdot v$, i.e. vector addition $u + v$ in $\mathbb{Q}^n$ ($O(|u| + |v|)$).
+///
+/// ## Params
+/// - [lhs]: Left factor.
+/// - [rhs]: Right factor.
+///
+/// ## Returns
+/// Product [UnitVec].
+uvec_mul(lhs: UnitVec, rhs: UnitVec) -> UnitVec = combine_linear(lhs, rhs, rat_one());
+
+/// Quotient $u / v$, i.e. vector subtraction $u - v$ in $\mathbb{Q}^n$ ($O(|u| + |v|)$).
+///
+/// ## Params
+/// - [lhs]: Numerator vector.
+/// - [rhs]: Denominator vector.
+///
+/// ## Returns
+/// Quotient [UnitVec].
+uvec_div(lhs: UnitVec, rhs: UnitVec) -> UnitVec = combine_linear(lhs, rhs, rat_from_int(-1));
+
+/// Exact affine combination $\text{lhs} + \text{scale} \cdot \text{rhs}$ in $\mathbb{Q}^n$.
+///
+/// ## Params
+/// - [lhs]: Base vector.
+/// - [rhs]: Scaled vector.
+/// - [scale]: Rational multiplier applied to [rhs].
+///
+/// ## Returns
+/// Canonical combined [UnitVec].
+uvec_add_scaled(lhs: UnitVec, rhs: UnitVec, scale: Rat) -> UnitVec = if rat_is_zero(scale)
+  || uvec_is_one(rhs) { lhs } else if uvec_is_one(lhs) { uvec_pow(rhs, scale) } else {
+  combine_linear(lhs, rhs, scale)
+};
+
+/// Square root $\sqrt{u} = u^{1/2}$ in $\mathbb{Q}^n$ ($O(|u|)$).
+///
+/// ## Params
+/// - [v]: Radicand unit vector.
+///
+/// ## Returns
+/// Square-root [UnitVec].
+uvec_sqrt(v: UnitVec) -> UnitVec {
+  half = rat_new(1, 2) else _ -> rat_zero();
+  uvec_pow(v, half)
+}
+
+/// Multiplicative inverse $1 / u = -u$ in $\mathbb{Q}^n$ ($O(|u|)$).
+///
+/// ## Params
+/// - [v]: Unit vector.
+///
+/// ## Returns
+/// Inverted [UnitVec].
+uvec_inv(v: UnitVec) -> UnitVec = if uvec_is_one(v) { uvec_one() } else {
+  n = v.entries.len();
+  entries = loop i {
+    initial .acc: [UnitVecEntry] = [];
+    while i < n;
+    e = v.entries[i] else _ -> UnitVecEntry(axis: 0, exp: rat_zero());
+    acc' = acc.push(UnitVecEntry(axis: e.axis, exp: rat_neg(e.exp)));
+  }.acc;
+  UnitVec(entries:)
+};

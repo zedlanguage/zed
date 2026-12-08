@@ -1,0 +1,263 @@
+//! Logarithmic unit algebra implementing all six normative rules (`§4.12`).
+//!
+//! Mirrors `crates/zed-domains/src/units_affine/log_ops.rs` line-for-line in pure `SyntaxMode::DotAssign`
+//! Zed. Every operation executes in $O(|u| + |w|)$ time over canonical sparse exponent vectors.
+
+import domains.units.ext_rat.{rat_inv};
+
+import domains.units.types.{
+  LogBase,
+  Unit,
+  unit_eq,
+  unit_is_dimensionless_unkinded,
+  unit_is_log,
+  unit_linear,
+  unit_log,
+  unit_one,
+};
+
+import domains.units.vec.{uvec_div, uvec_inv, uvec_mul, uvec_pow};
+
+import domains.units_affine.types.{
+  CmpKind,
+  OptRat,
+  OptUnit,
+  UnitsAffineError,
+  log_base_debug_name,
+  log_fn_name,
+};
+
+/// Operations governed by the six normative logarithmic unit rules (`§4.12`).
+///
+/// ## Variants
+/// - [#add]: $\log_b(u) + \log_b(w) \to \log_b(u \cdot w)$ or $\log_b(u) + 1 \to \log_b(u)$.
+/// - [#sub]: $\log_b(u) - \log_b(w) \to \log_b(u / w)$, $\log_b(u) - 1 \to \log_b(u)$, or
+///   $1 - \log_b(u) \to \log_b(1/u)$.
+/// - [#neg]: Unary $-\log_b(u) \to \log_b(1/u)$.
+/// - [#scaleMul]: Multiplication by compile-time scalar $k$: $\log_b(u^k)$ (runtime rejected).
+/// - [#scaleDiv]: Division by compile-time scalar $k \ne 0$: $\log_b(u^{1/k})$ (runtime rejected).
+/// - [#cmp]: Relational comparison (`==`..`>=`) over identical logarithmic units.
+/// - [#minMax]: `min` / `max` over identical logarithmic units.
+/// - [#roundOrCast]: Rounding (`floor`, `ceil`, `round`, `trunc`) preserving the log unit.
+/// - [#inverseExp]: Inverse exponential (`exp`, `2.0^y`, `10.0^y`) recovering linear $u$.
+/// - [#mulLog]: Forbidden product of two logarithmic units.
+/// - [#divLog]: Forbidden quotient of two logarithmic units.
+/// - [#pow]: Forbidden power of a logarithmic unit.
+/// - [#abs]: Forbidden `abs` on a logarithmic unit.
+/// - [#sqrt]: Forbidden `sqrt` on a logarithmic unit.
+/// - [#nestedLog]: Forbidden nested $\log(\log(u))$.
+/// - [#instantiateVar]: Forbidden instantiation of a unit variable to a logarithmic unit.
+type LogUnitOp = #add
+  | #sub
+  | #neg
+  | #scaleMul(const_scalar: OptRat)
+  | #scaleDiv(const_scalar: OptRat)
+  | #cmp(kind: CmpKind)
+  | #minMax
+  | #roundOrCast
+  | #inverseExp(base: LogBase)
+  | #mulLog
+  | #divLog
+  | #pow
+  | #abs
+  | #sqrt
+  | #nestedLog
+  | #instantiateVar;
+
+/// Result of checking a logarithmic unit operation (`#ok(unit)` or `#err(err)`).
+///
+/// ## Variants
+/// - [#ok]: Verified resulting `Unit`.
+/// - [#err]: Structured `UnitsAffineError` diagnostic.
+type LogOpResult = #ok(val: Unit) | #err(err: UnitsAffineError);
+
+/// Constructs a `#err(#logUnitError(...))` result with [op], [reason], and [repairs].
+///
+/// ## Params
+/// - [op]: Surface operation tag (`"add"`, `"sub"`, `"scaleMul"`, etc.).
+/// - [reason]: Human-readable rejection reason.
+/// - [repairs]: Closed deterministic repair menu.
+///
+/// ## Returns
+/// Error variant of [LogOpResult].
+local log_err(op: Utf8String, reason: Utf8String, repairs: [Utf8String]) -> LogOpResult = #err(
+  err: #logUnitError(op:, reason:, repairs:),
+);
+
+/// Extracts the required right-hand operand from [rhs], failing with `#logUnitError` if absent.
+///
+/// ## Params
+/// - [op]: Operation name for diagnostics.
+/// - [rhs]: Optional right-hand unit wrapper.
+///
+/// ## Returns
+/// `#ok(val: rhs.val)` if present, else `#err(#logUnitError(...))`.
+local require_log_rhs(op: Utf8String, rhs: OptUnit) -> LogOpResult = if rhs.has then #ok(
+  val: rhs.val,
+) else log_err(op, "missing right-hand operand", []);
+
+/// Checks logarithmic addition (`is_sub == false`) or subtraction (`is_sub == true`).
+///
+/// Enforces matching log bases and handles dimensionless `1` shifts: $\log_b(u) \pm 1 = \log_b(u)$,
+/// $1 + \log_b(u) = \log_b(u)$, and $1 - \log_b(u) = \log_b(1/u)$.
+///
+/// ## Params
+/// - [lhs]: Left operand unit.
+/// - [rhs]: Right operand unit.
+/// - [is_sub]: `true` for subtraction, `false` for addition.
+///
+/// ## Returns
+/// Verified [LogOpResult].
+local check_log_add_sub(lhs: Unit, rhs: Unit, is_sub: bool) -> LogOpResult {
+  op = if is_sub then "sub" else "add";
+  bad_msg = "logarithmic addition/subtraction requires matching log units or dimensionless `1`";
+  match lhs.form {
+    #log(b1) -> match rhs.form {
+      #log(b2) -> if b1 != b2 {
+        // Distinct log bases cannot be combined without explicit conversion.
+        log_err(
+          op,
+          "cannot combine logarithmic units with differing bases",
+          ["rhs.to(\"" ++ log_fn_name(b1) ++ "(...)\")"],
+        )
+      } else {
+        vec = if is_sub then uvec_div(lhs.vec, rhs.vec) else uvec_mul(lhs.vec, rhs.vec);
+        #ok(val: unit_log(b1, vec))
+      },
+      #linear -> if unit_is_dimensionless_unkinded(rhs) { #ok(val: lhs) } else { log_err(op, bad_msg, []) },
+      _ -> log_err(op, bad_msg, []),
+    },
+    #linear -> match rhs.form {
+      #log(b2) -> if unit_is_dimensionless_unkinded(lhs) {
+        // `1 - log_b(u) = log_b(1/u)` while `1 + log_b(u) = log_b(u)`.
+        #ok(val: if is_sub then unit_log(b2, uvec_inv(rhs.vec)) else rhs)
+      } else { log_err(op, bad_msg, []) },
+      _ -> log_err(op, bad_msg, []),
+    },
+    _ -> log_err(op, bad_msg, []),
+  }
+}
+
+/// Checks compile-time scalar multiplication (`is_div == false`) or division (`is_div == true`) of a
+/// logarithmic unit (`§4.12`).
+///
+/// Runtime scalar factors are rejected because the resulting unit exponent $u^k$ must be statically
+/// determined at compile time.
+///
+/// ## Params
+/// - [lhs]: Logarithmic operand unit.
+/// - [const_scalar]: Optional compile-time rational scalar $k$.
+/// - [is_div]: `true` for division ($\log_b(u^{1/k})$), `false` for multiplication ($\log_b(u^k)$).
+///
+/// ## Returns
+/// Scaled logarithmic `Unit` (normalized to `1` if $k = 0$) wrapped in [LogOpResult].
+local check_log_scale(lhs: Unit, const_scalar: OptRat, is_div: bool) -> LogOpResult {
+  op = if is_div then "scaleDiv" else "scaleMul";
+  match lhs.form {
+    #log(base) -> if !const_scalar.has {
+      log_err(op, "scaling a logarithmic unit by a runtime value is forbidden", [])
+    } else if is_div {
+      match rat_inv(const_scalar.val) {
+        #divByZero -> log_err(op, "cannot divide a logarithmic unit by zero", []),
+        inv -> #ok(val: unit_log(base, uvec_pow(lhs.vec, inv))),
+      }
+    } else { #ok(val: unit_log(base, uvec_pow(lhs.vec, const_scalar.val))) },
+    _ -> log_err(op, "expected a logarithmic unit", []),
+  }
+}
+
+/// Checks inverse exponential (`exp`, `2.0^y`, `10.0^y`) on [lhs] against [exp_base] (`§4.12`).
+///
+/// Dimensionless `1` yields `1`; a matching $\log_b(u)$ yields linear $u$; a mismatched log base yields a
+/// diagnostic with closed repairs to match either the exponential or the unit.
+///
+/// ## Params
+/// - [lhs]: Exponent operand unit.
+/// - [exp_base]: Base of the exponential operator.
+///
+/// ## Returns
+/// Resulting linear `Unit` wrapped in [LogOpResult].
+local check_log_inverse(lhs: Unit, exp_base: LogBase) -> LogOpResult = if unit_is_dimensionless_unkinded(
+  lhs,
+) { #ok(val: unit_one()) } else {
+  match lhs.form {
+    #log(base) -> if base == exp_base { #ok(val: unit_linear(lhs.vec, #none)) } else {
+      matching_expr = match base { #natural -> "exp(y)", #base2 -> "2.0^y", #base10 -> "10.0^y" };
+      reason = "base mismatch: inverse "
+        ++ log_base_debug_name(exp_base)
+        ++ " cannot invert "
+        ++ log_base_debug_name(base)
+        ++ " unit";
+      log_err("inverseExp", reason, [matching_expr, "y.to(\"" ++ log_fn_name(exp_base) ++ "(...)\")"])
+    },
+    _ -> log_err("inverseExp", "inverse exponential requires `1` or a matching logarithmic unit", []),
+  }
+};
+
+/// Rejects any of the seven unconditionally forbidden logarithmic operations (`§4.12`).
+///
+/// ## Params
+/// - [name]: Surface operation name (`"mul"`, `"div"`, `"pow"`, `"abs"`, `"sqrt"`, `"nestedLog"`, or
+///   `"instantiateVar"`).
+///
+/// ## Returns
+/// Error variant of [LogOpResult].
+local reject_forbidden_log_op(name: Utf8String) -> LogOpResult = log_err(
+  name,
+  "operation is forbidden on logarithmic units",
+  [],
+);
+
+/// Checks logarithmic operation [op] on [lhs] and optional [rhs] against all six normative logarithmic unit
+/// rules (`§4.12`).
+///
+/// ## Params
+/// - [op]: Logarithmic operation to validate.
+/// - [lhs]: Left (or sole) operand unit.
+/// - [rhs]: Optional right-hand operand wrapped in `OptUnit`.
+///
+/// ## Returns
+/// `#ok(val)` with resulting `Unit`, or `#err(err)` with structured `UnitsAffineError`.
+check_log_op(op: LogUnitOp, lhs: Unit, rhs: OptUnit) -> LogOpResult = match op {
+  #add -> match require_log_rhs("add", rhs) {
+    #err(e) -> #err(err: e),
+    #ok(r) -> check_log_add_sub(lhs, r, false),
+  },
+  #sub -> match require_log_rhs("sub", rhs) {
+    #err(e) -> #err(err: e),
+    #ok(r) -> check_log_add_sub(lhs, r, true),
+  },
+  #neg -> match lhs.form {
+    #log(base) -> #ok(val: unit_log(base, uvec_inv(lhs.vec))),
+    _ -> log_err("neg", "expected a logarithmic unit", []),
+  },
+  #scaleMul(const_scalar) -> check_log_scale(lhs, const_scalar, false),
+  #scaleDiv(const_scalar) -> check_log_scale(lhs, const_scalar, true),
+  #cmp(_) -> match require_log_rhs("cmp", rhs) {
+    #err(e) -> #err(err: e),
+    #ok(r) -> if unit_is_log(lhs) && unit_eq(lhs, r) { #ok(val: unit_one()) } else {
+      log_err(
+        "cmp",
+        "logarithmic comparison requires matching logarithmic units",
+        ["y > log(1.0 with units(...))"],
+      )
+    },
+  },
+  #minMax -> match require_log_rhs("minMax", rhs) {
+    #err(e) -> #err(err: e),
+    #ok(r) -> if unit_is_log(lhs) && unit_eq(lhs, r) { #ok(val: lhs) } else {
+      log_err("minMax", "logarithmic min/max requires identical logarithmic units", [])
+    },
+  },
+  #roundOrCast -> if unit_is_log(lhs) { #ok(val: lhs) } else {
+    log_err("roundOrCast", "expected a logarithmic unit", [])
+  },
+  #inverseExp(exp_base) -> check_log_inverse(lhs, exp_base),
+  #mulLog -> reject_forbidden_log_op("mul"),
+  #divLog -> reject_forbidden_log_op("div"),
+  #pow -> reject_forbidden_log_op("pow"),
+  #abs -> reject_forbidden_log_op("abs"),
+  #sqrt -> reject_forbidden_log_op("sqrt"),
+  #nestedLog -> reject_forbidden_log_op("nestedLog"),
+  #instantiateVar -> reject_forbidden_log_op("instantiateVar"),
+};

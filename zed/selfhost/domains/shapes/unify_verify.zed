@@ -1,0 +1,186 @@
+//! GCD equality normalization and post-narrowing singleton verification helpers for `domains.shapes.unify`
+//! and `domains.shapes.unify_solve`.
+//!
+//! Split from `unify_solve.zed` (mirroring `crates/zed-domains/src/shapes/unify_solve.rs`) so every module
+//! stays strictly below 500 LOC.
+
+import domains.shapes.errors.{ShapeError, shape_res_is_ok, witness_constant};
+
+import domains.shapes.expr.{AffineSize, AffineTerm, SizeVarId, aff_display, aff_new, aff_zero};
+
+import domains.shapes.ext_dom.{Interval, iv_as_singleton, iv_top};
+
+import domains.shapes.ext_dom_int.{CmpOp};
+
+import domains.units.ext_num.{floor_div, gcd, int_to_dec, rem_euclid};
+
+/// Linear inequality pair `expr op 0`.
+///
+/// ## Fields
+/// - [expr]: Canonical affine left-hand side.
+/// - [op]: Relational operator against `0`.
+struct ShapeIneq { expr: AffineSize, op: CmpOp }
+
+/// Formats a `CmpOp` matching Rust `Debug` (`"Lt"`, `"Le"`, `"Eq"`, `"Ne"`, `"Ge"`, `"Gt"`).
+///
+/// ## Params
+/// - [op]: Comparison operator.
+///
+/// ## Returns
+/// Debug variant name string.
+cmp_op_debug(op: CmpOp) -> Utf8String = match op {
+  #lt -> "Lt",
+  #le -> "Le",
+  #eq -> "Eq",
+  #ne -> "Ne",
+  #ge -> "Ge",
+  #gt -> "Gt",
+};
+
+/// Evaluates `v op 0` for integer [v].
+///
+/// ## Params
+/// - [v]: Integer value.
+/// - [op]: Comparison operator.
+///
+/// ## Returns
+/// Truth value of `v op 0`.
+eval_cmp_zero(v: int, op: CmpOp) -> bool = match op {
+  #lt -> v < 0,
+  #le -> v <= 0,
+  #eq -> v == 0,
+  #ne -> v != 0,
+  #ge -> v >= 0,
+  #gt -> v > 0,
+};
+
+/// Constructs an `#unsatConstraints` `ShapeError` from constant witness and detail strings.
+///
+/// ## Params
+/// - [witness]: Witness summary.
+/// - [detail]: Human-readable explanation.
+///
+/// ## Returns
+/// `#unsatConstraints` `ShapeError`.
+shape_unsat_err(witness: Utf8String, detail: Utf8String) -> ShapeError = #unsatConstraints(
+  witness: witness_constant(witness),
+  detail:,
+);
+
+/// Divides an affine equality $\sum c_i v_i + c_0 = 0$ by $g = \gcd(|c_i|)$.
+///
+/// Returns `#err(#unsatConstraints(...))` if $g > 1$ does not divide $c_0$.
+///
+/// ## Params
+/// - [eq]: Canonical affine equality left-hand side.
+///
+/// ## Returns
+/// `#ok(eq:)` normalized `AffineSize`, or `#err(err:)` on integer divisibility contradiction.
+gcd_normalize_eq(eq: AffineSize) -> #ok(eq: AffineSize) | #err(err: ShapeError) = if eq.terms.len() < 2 {
+  #ok(eq:)
+} else {
+  first = eq.terms[0] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 1);
+  g = loop i {
+    initial .acc = abs(first.coeff);
+    while i < eq.terms.len() && acc != 1;
+    if i > 0 {
+      t = eq.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+      acc' = gcd(acc, abs(t.coeff));
+    };
+  }.acc;
+  if g <= 1 { #ok(eq:) } else if (rem_euclid(eq.constant, g) else _ -> 0) != 0 {
+    es = aff_display(eq);
+    #err(
+      err: shape_unsat_err(
+        "no integer solution for `" ++ es ++ " == 0` (gcd " ++ int_to_dec(g) ++ " does not divide constant)",
+        "integer divisibility contradiction in `" ++ es ++ " == 0`",
+      ),
+    )
+  } else {
+    new_const = floor_div(eq.constant, g) else _ -> 0;
+    terms = loop i {
+      initial .acc: [AffineTerm] = [];
+      while i < eq.terms.len();
+      t = eq.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+      acc' = acc.push(AffineTerm(var: t.var, coeff: floor_div(t.coeff, g) else _ -> 0));
+    }.acc;
+    #ok(eq: aff_new(new_const, terms))
+  }
+};
+
+/// Evaluates [expr] when every referenced variable is fixed to a singleton in [bounds].
+///
+/// ## Params
+/// - [bounds]: Solved variable intervals.
+/// - [expr]: Affine expression.
+///
+/// ## Returns
+/// Concrete evaluated integer or `#none`.
+local eval_fixed(bounds: [Interval], expr: AffineSize) -> int | #none {
+  st = loop i {
+    initial .acc = expr.constant;
+    initial .ok = true;
+    while i < expr.terms.len() && ok;
+    t = expr.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+    match iv_as_singleton(bounds[t.var.raw] else #outOfBounds -> iv_top()) {
+      #none -> {
+        ok' = false;
+      },
+      v -> {
+        acc' = acc + t.coeff * v;
+      },
+    };
+  };
+  if st.ok then st.acc else #none
+}
+
+/// Checks a single constraint `(expr, op)` when all referenced variables are singletons.
+///
+/// ## Params
+/// - [bounds]: Solved variable intervals.
+/// - [expr]: Affine expression.
+/// - [op]: Comparison operator.
+///
+/// ## Returns
+/// `#ok` if consistent, or `#err(err:)` if violated.
+local check_fixed_constraint(bounds: [Interval], expr: AffineSize, op: CmpOp) -> #ok
+  | #err(err: ShapeError) = match eval_fixed(bounds, expr) {
+  #none -> #ok,
+  v -> if !eval_cmp_zero(v, op) {
+    es = aff_display(expr);
+    #err(
+      err: shape_unsat_err(
+        "`" ++ es ++ "` evaluated to `" ++ int_to_dec(v) ++ "`",
+        "size constraint `" ++ es ++ " " ++ cmp_op_debug(op) ++ " 0` violated after narrowing",
+      ),
+    )
+  } else { #ok },
+};
+
+/// Verifies every original equality and inequality whose variables narrowed to singletons.
+///
+/// ## Params
+/// - [bounds]: Final solved intervals.
+/// - [equalities]: Original affine equalities.
+/// - [inequalities]: Original affine inequalities.
+///
+/// ## Returns
+/// `#ok` if all singleton constraints hold, or `#err(err:)`.
+verify_solved_singletons(bounds: [Interval], equalities: [AffineSize], inequalities: [ShapeIneq]) -> #ok
+  | #err(err: ShapeError) {
+  r1 = loop i {
+    initial .res: #ok | #err(err: ShapeError) = #ok;
+    while i < equalities.len() && shape_res_is_ok(res);
+    eq = equalities[i] else #outOfBounds -> aff_zero();
+    res' = check_fixed_constraint(bounds, eq, #eq);
+  }.res;
+  match r1 {
+    #err(e) -> #err(err: e),
+    #ok -> loop i {
+      initial .res: #ok | #err(err: ShapeError) = #ok;
+      while i < inequalities.len() && shape_res_is_ok(res);
+      iq = inequalities[i] else #outOfBounds -> ShapeIneq(expr: aff_zero(), op: #eq);
+      res' = check_fixed_constraint(bounds, iq.expr, iq.op);
+    }.res,
+  }
+}

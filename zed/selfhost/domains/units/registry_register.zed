@@ -1,0 +1,280 @@
+//! Atomic `UnitDef` and `UnitSpelling` registration, preflight collision checking, and prefix spelling
+//! expansion (`§4.3`–`§4.4`).
+//!
+//! Mirrors the registration and preflight methods of `crates/zed-domains/src/units/registry.rs`, split from
+//! `registry.zed` so every module stays strictly under the 500 LOC ceiling.
+
+import domains.units.def.{
+  UnitDef,
+  UnitSpelling,
+  UnitSpellingTarget,
+  opt_unit_none,
+  unit_def_base,
+  unit_def_base_symbols,
+  unit_def_derived,
+  unit_def_eq,
+  unit_def_validate_laws,
+  unit_spelling_eq,
+};
+
+import domains.units.parse.{is_valid_unit_name};
+
+import domains.units.prefix.{collect_prefix_spellings, lookup_prefix, prefix_factor};
+
+import domains.units.registry.{UnitRegistry, reg_insert_decl_record, reg_target_label};
+
+import domains.units.types.{UnitDeclId, UnitError};
+
+/// Result of registering one `UnitDef` into a `UnitRegistry`.
+///
+/// ## Variants
+/// - [#ok]: Updated registry and assigned `UnitDeclId`.
+type RegisterDefResult = #ok(reg: UnitRegistry, id: UnitDeclId) | UnitError;
+
+/// Result of registering one `UnitSpelling` into a `UnitRegistry`.
+///
+/// ## Variants
+/// - [#ok]: Updated registry and assigned index into `spelling_exprs`.
+type RegisterSpellingResult = #ok(reg: UnitRegistry, idx: int) | UnitError;
+
+/// Internal result of checking candidate spellings during preflight collision audit.
+///
+/// ## Variants
+/// - [#ok]: Updated batch-local seen-spelling owner map.
+type PreflightMapResult = #ok(seen: Utf8String ->? Utf8String) | UnitError;
+
+/// Verifies that one candidate [spelling] belonging to [owner] collides with neither existing registry
+/// spellings nor a distinct owner within the same registration batch.
+///
+/// ## Params
+/// - [reg]: Existing registry.
+/// - [seen]: Batch-local spelling -> owner map.
+/// - [spelling]: Candidate spelling string.
+/// - [owner]: Primary symbol owning [spelling].
+///
+/// ## Returns
+/// Updated [seen] map, or `#spellingCollision`.
+local check_preflight_spelling(
+  reg: UnitRegistry,
+  seen: Utf8String ->? Utf8String,
+  spelling: Utf8String,
+  owner: Utf8String,
+) -> PreflightMapResult = match reg.spellings.get(spelling) {
+  #notFound -> match seen.get(spelling) {
+    #notFound -> #ok(seen: seen.set(spelling, owner)),
+    prev_owner -> if prev_owner != owner {
+      #spellingCollision(spelling:, first: prev_owner, second: owner)
+    } else { #ok(seen: seen.set(spelling, owner)) },
+  },
+  existing -> #spellingCollision(spelling:, first: reg_target_label(reg, existing), second: owner),
+};
+
+/// Preflight-checks a slice of candidate spellings [names] for one [owner].
+///
+/// ## Params
+/// - [reg]: Existing registry.
+/// - [seen]: Current batch-local owner map.
+/// - [names]: Candidate spellings.
+/// - [owner]: Primary symbol owning [names].
+///
+/// ## Returns
+/// Updated [seen] map, or `#spellingCollision`.
+local check_preflight_batch(
+  reg: UnitRegistry,
+  seen: Utf8String ->? Utf8String,
+  names: [Utf8String],
+  owner: Utf8String,
+) -> PreflightMapResult {
+  st = loop i {
+    initial .cur = seen;
+    initial .err: UnitError | #none = #none;
+    initial has_err = false;
+    while i < names.len() && !has_err;
+    sp = names[i] else #outOfBounds -> "";
+    match check_preflight_spelling(reg, cur, sp, owner) {
+      #ok(next_seen) -> {
+        cur' = next_seen;
+      },
+      e -> {
+        err' = e;
+        has_err' = true;
+      },
+    };
+  };
+  match st.err { #none -> #ok(seen: st.cur), e -> e }
+}
+
+/// Atomically preflight-checks all base and generated prefixed spellings of [def] before mutating [reg].
+///
+/// ## Params
+/// - [reg]: Existing registry.
+/// - [def]: Validated unit declaration.
+///
+/// ## Returns
+/// `#ok` when completely collision-free, or `#spellingCollision`.
+local preflight_def_collisions(reg: UnitRegistry, def: UnitDef) -> #ok | UnitError {
+  base_syms = unit_def_base_symbols(def);
+  match check_preflight_batch(reg, Map(), base_syms, def.name) {
+    #ok(seen1) -> match check_preflight_batch(reg, seen1, def.words, def.name) {
+      #ok(seen2) -> {
+        st = loop i {
+          initial .cur = seen2;
+          initial .err: UnitError | #none = #none;
+          initial has_err = false;
+          while i < def.prefixes.len() && !has_err;
+          p_sym = def.prefixes[i] else #outOfBounds -> "";
+          step_res: PreflightMapResult = match lookup_prefix(p_sym) {
+            #none -> #ok(seen: cur),
+            pdef -> {
+              pref_name = pdef.symbol ++ def.name;
+              sps = collect_prefix_spellings(pdef, base_syms, def.words);
+              check_preflight_batch(reg, cur, sps, pref_name)
+            },
+          };
+          match step_res {
+            #ok(next_seen) -> {
+              cur' = next_seen;
+            },
+            e -> {
+              err' = e;
+              has_err' = true;
+            },
+          };
+        };
+        match st.err { #none -> #ok, e -> e }
+      },
+      err -> err,
+    },
+    err -> err,
+  }
+}
+
+/// Inserts all spellings in [names] mapping to [target] into `(spellings, spelling_keys)`, pushing each newly
+/// added key onto `spelling_keys` at most once.
+///
+/// ## Params
+/// - [reg]: Registry to update.
+/// - [names]: Spelling keys to insert.
+/// - [target]: Target record.
+///
+/// ## Returns
+/// Updated `UnitRegistry`.
+local insert_spelling_batch(
+  reg: UnitRegistry,
+  names: [Utf8String],
+  target: UnitSpellingTarget,
+) -> UnitRegistry {
+  st = loop i {
+    initial .sp = reg.spellings;
+    initial .keys = reg.spelling_keys;
+    while i < names.len();
+    s = names[i] else #outOfBounds -> "";
+    already = sp.contains(s);
+    sp' = sp.set(s, target);
+    if !already {
+      keys' = keys.push(s);
+    };
+  };
+  reg with { spellings = st.sp, spelling_keys = st.keys }
+}
+
+/// Registers all declared prefixed unit declarations and spellings for [def] (`§4.4`).
+///
+/// ## Params
+/// - [reg]: Registry after base declaration insertion.
+/// - [def]: Base unit declaration carrying `prefixes`.
+///
+/// ## Returns
+/// Updated `UnitRegistry` containing all generated prefixed declarations and spellings.
+local register_prefixed_defs(reg: UnitRegistry, def: UnitDef) -> UnitRegistry {
+  base_syms = unit_def_base_symbols(def);
+  loop i {
+    initial .cur = reg;
+    while i < def.prefixes.len();
+    p_sym = def.prefixes[i] else #outOfBounds -> "";
+    next_reg = match lookup_prefix(p_sym) {
+      #none -> cur,
+      pdef -> {
+        pref_name = pdef.symbol ++ def.name;
+        p_unit = unit_def_derived(pref_name, def.name) with { factor = prefix_factor(pdef) };
+        (r1, pid) = reg_insert_decl_record(cur, p_unit);
+        sps = collect_prefix_spellings(pdef, base_syms, def.words);
+        insert_spelling_batch(r1, sps, #decl(id: pid))
+      },
+    };
+    cur' = next_reg;
+  }.cur
+}
+
+/// Registers a `UnitDef` atomically (enforcing all `§4.3` laws, diamond import coherence, collision-freedom
+/// across base and prefixed spellings, and generating all declared prefixed spellings per `§4.4`).
+///
+/// ## Params
+/// - [reg]: Current registry.
+/// - [def]: Unit declaration to register.
+///
+/// ## Returns
+/// `#ok(reg:, id:)` or structured `UnitError`.
+reg_register_def(reg: UnitRegistry, def: UnitDef) -> RegisterDefResult = match unit_def_validate_laws(def) {
+  #ok -> match reg.decl_by_name.get(def.name) {
+    #notFound -> match preflight_def_collisions(reg, def) {
+      #ok -> {
+        (r1, base_id) = reg_insert_decl_record(reg, def);
+        target: UnitSpellingTarget = #decl(id: base_id);
+        r2 = insert_spelling_batch(r1, unit_def_base_symbols(def), target);
+        r3 = insert_spelling_batch(r2, def.words, target);
+        r4 = register_prefixed_defs(r3, def) with { expanded = false };
+        #ok(reg: r4, id: base_id)
+      },
+      err -> err,
+    },
+    existing_id -> {
+      existing = reg.decls[existing_id.raw] else #outOfBounds -> unit_def_base("");
+      if unit_def_eq(existing, def) { #ok(reg:, id: existing_id) } else {
+        #conflictingDeclaration(name: def.name)
+      }
+    },
+  },
+  err -> err,
+};
+
+/// Registers a `UnitSpelling` (`§4.3`), supporting identical diamond imports and rejecting conflicting
+/// spellings or collisions.
+///
+/// ## Params
+/// - [reg]: Current registry.
+/// - [sp]: Alternative spelling declaration.
+///
+/// ## Returns
+/// `#ok(reg:, idx:)` or structured `UnitError`.
+reg_register_spelling(reg: UnitRegistry, sp: UnitSpelling) -> RegisterSpellingResult = if !is_valid_unit_name(
+  sp.spelling,
+) { #invalidUnitName(decl: sp.spelling, name: sp.spelling) } else {
+  match reg.spelling_by_name.get(sp.spelling) {
+    #notFound -> match reg.spellings.get(sp.spelling) {
+      #notFound -> {
+        idx = reg.spelling_exprs.len();
+        next_reg = reg with {
+          spellings = reg.spellings.set(sp.spelling, #spellingExpr(idx:)),
+          spelling_keys = reg.spelling_keys.push(sp.spelling),
+          spelling_exprs = reg.spelling_exprs.push(sp),
+          spelling_by_name = reg.spelling_by_name.set(sp.spelling, idx),
+          resolved_spellings = reg.resolved_spellings.push(opt_unit_none()),
+          expanded = false,
+        };
+        #ok(reg: next_reg, idx:)
+      },
+      existing -> #spellingCollision(
+        spelling: sp.spelling,
+        first: reg_target_label(reg, existing),
+        second: sp.spelling,
+      ),
+    },
+    existing_idx -> {
+      existing = reg.spelling_exprs[existing_idx] else #outOfBounds -> UnitSpelling(spelling: "", means: "");
+      if unit_spelling_eq(existing, sp) { #ok(reg:, idx: existing_idx) } else {
+        #conflictingDeclaration(name: sp.spelling)
+      }
+    },
+  }
+};

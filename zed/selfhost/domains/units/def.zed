@@ -1,0 +1,446 @@
+//! `UnitDef`, `UnitSpelling`, and resolved unit declaration records (`§4.3`).
+//!
+//! Mirrors `crates/zed-domains/src/units/def.rs` line-for-line in pure `DotAssign` Zed, along with uniform
+//! optional wrapper structs and `UnitOpContext` so `registry.zed`, `expand.zed`, `ops.zed`, and
+//! `units_affine/*` form a strictly acyclic module DAG.
+
+import domains.units.base_exp.{BaseExpansion};
+
+import domains.units.ext_intern.{SymId};
+
+import domains.units.ext_rat.{Rat, rat_eq, rat_is_one, rat_is_pos, rat_is_zero, rat_one, rat_zero};
+
+import domains.units.parse.{is_valid_unit_name};
+
+import domains.units.prefix.{OptStr, lookup_prefix, opt_str_eq, opt_str_none};
+
+import domains.units.types.{Unit, UnitAxisId, UnitDeclId, UnitError, unit_one};
+
+/// Optional `UnitAxisId` wrapper avoiding mixed `HeapRc | #none` array/param unions.
+///
+/// ## Fields
+/// - [has]: `true` when [val] carries a valid coordinate axis identifier.
+/// - [val]: Coordinate axis payload (`UnitAxisId(raw: 0)` when absent).
+struct OptAxisId { has: bool, val: UnitAxisId }
+
+/// Constructs an absent [OptAxisId].
+///
+/// ## Returns
+/// `OptAxisId(has: false, val: UnitAxisId(raw: 0))`.
+opt_axis_none() -> OptAxisId = OptAxisId(has: false, val: UnitAxisId(raw: 0));
+
+/// Constructs a present [OptAxisId] wrapping [val].
+///
+/// ## Params
+/// - [val]: Coordinate axis identifier.
+///
+/// ## Returns
+/// `OptAxisId(has: true, val:)`.
+opt_axis_some(val: UnitAxisId) -> OptAxisId = OptAxisId(has: true, val:);
+
+/// Optional interned `SymId` wrapper avoiding mixed `HeapRc | #none` struct/param unions.
+///
+/// ## Fields
+/// - [has]: `true` when [val] carries a valid interned symbol identifier.
+/// - [val]: Interned symbol payload (`SymId(raw: 0)` when absent).
+struct OptSymId { has: bool, val: SymId }
+
+/// Constructs an absent [OptSymId].
+///
+/// ## Returns
+/// `OptSymId(has: false, val: SymId(raw: 0))`.
+opt_sym_id_none() -> OptSymId = OptSymId(has: false, val: SymId(raw: 0));
+
+/// Constructs a present [OptSymId] wrapping [val].
+///
+/// ## Params
+/// - [val]: Interned symbol identifier.
+///
+/// ## Returns
+/// `OptSymId(has: true, val:)`.
+opt_sym_id_some(val: SymId) -> OptSymId = OptSymId(has: true, val:);
+
+/// Optional `Unit` wrapper for storage inside `UnitRegistry.resolved_spellings`.
+///
+/// ## Fields
+/// - [has]: `true` when [val] carries a resolved `Unit`.
+/// - [val]: Resolved `Unit` payload (`unit_one()` when absent).
+struct OptUnit { has: bool, val: Unit }
+
+/// Constructs an absent [OptUnit].
+///
+/// ## Returns
+/// `OptUnit(has: false, val: unit_one())`.
+opt_unit_none() -> OptUnit = OptUnit(has: false, val: unit_one());
+
+/// Constructs a present [OptUnit] wrapping [val].
+///
+/// ## Params
+/// - [val]: Resolved `Unit`.
+///
+/// ## Returns
+/// `OptUnit(has: true, val:)`.
+opt_unit_some(val: Unit) -> OptUnit = OptUnit(has: true, val:);
+
+/// Target of a `UnitDef` declaration (`#base` or a defining `UnitText`, `§4.3`).
+///
+/// ## Variants
+/// - [#base]: Declares a new `#base` coordinate axis in $\mathbb{Q}^n$.
+/// - [#expr]: Declares an alias, scaled unit, or point unit in terms of another `UnitText`.
+type UnitDefTarget = #base | #expr(text: Utf8String);
+
+/// Normative 4-way classification of a `UnitDef` (`§4.3`).
+///
+/// ## Variants
+/// - [#base]: `unit == #base` — independent coordinate axis.
+/// - [#alias]: `factor == 1 && pi_power == 0 && offset == 0` with `UnitText` — expanded away.
+/// - [#point]: `offset != 0` — affine point unit (`§4.10`).
+/// - [#scaled]: Non-unit scale or `pi_power != 0` with `offset == 0` — own scaled coordinate.
+type UnitDeclKind = #base | #alias | #point | #scaled;
+
+/// Compile-time unit declaration matching `struct UnitDef` (`§4.3`).
+///
+/// ## Fields
+/// - [name]: Primary canonical symbol (`UnitName`).
+/// - [unit]: `#base` or defining `UnitText`.
+/// - [factor]: Exact rational scale factor (`law positive: factor > 0r`).
+/// - [pi_power]: Integer power of $\pi$ (`piPower: int = 0`).
+/// - [offset]: Exact additive offset (`offset: rat = 0r`; non-zero => point unit).
+/// - [ascii]: Optional ASCII spelling (`ascii: UnitName | #none`).
+/// - [symbols]: Additional symbol spellings (`symbols: [UnitName]`).
+/// - [words]: English/eponymous word spellings (`words: [UnitName]`).
+/// - [prefixes]: Explicitly permitted SI/IEC prefix symbols (`prefixes: [UnitName]`).
+/// - [value_name]: Optional prelude/program binding name (`meterUnit`, `char16Unit`, ...).
+struct UnitDef {
+  name: Utf8String,
+  unit: UnitDefTarget,
+  factor: Rat,
+  pi_power: int,
+  offset: Rat,
+  ascii: OptStr,
+  symbols: [Utf8String],
+  words: [Utf8String],
+  prefixes: [Utf8String],
+  value_name: OptStr,
+}
+
+/// Alternative spelling declaration matching `struct UnitSpelling` (`§4.3`).
+///
+/// ## Fields
+/// - [spelling]: Whole spelling key (`UnitName`).
+/// - [means]: Defining `UnitText` (e.g. `"μm"`, `"kΩ"`, `"K"`).
+struct UnitSpelling { spelling: Utf8String, means: Utf8String }
+
+/// Target stored in the prebuilt whole-name spelling lookup table (`§4.4`).
+///
+/// ## Variants
+/// - [#decl]: Resolves to a registered `UnitDef` (base, alias, point, or scaled/prefixed).
+/// - [#spellingExpr]: Resolves to a registered `UnitSpelling` expression (`spelling_exprs[idx]`).
+type UnitSpellingTarget = #decl(id: UnitDeclId) | #spellingExpr(idx: int);
+
+/// Memoized expansion result for one `UnitDeclId`.
+///
+/// ## Fields
+/// - [decl_id]: Originating declaration identifier.
+/// - [kind]: Declaration classification (`#base`, `#alias`, `#point`, `#scaled`).
+/// - [axis]: Coordinate axis assigned to `#base`/`#scaled`/`#point`, or absent for `#alias`.
+/// - [unit]: Canonical `Unit` value when referencing this declaration directly.
+/// - [underlying_linear]: Underlying linear `Unit` (e.g. `K` for `°C`; defining target for scaled).
+/// - [base_expansion]: Full base-expanded dimension and exact symbolic scale factor.
+struct ResolvedUnitDef {
+  decl_id: UnitDeclId,
+  kind: UnitDeclKind,
+  axis: OptAxisId,
+  unit: Unit,
+  underlying_linear: Unit,
+  base_expansion: BaseExpansion,
+}
+
+/// Optional [ResolvedUnitDef] wrapper for storage inside `UnitRegistry.resolved_decls`.
+///
+/// ## Fields
+/// - [has]: `true` when [val] carries a memoized [ResolvedUnitDef].
+/// - [val]: Resolved declaration record (only meaningful when [has] is `true`).
+struct OptResolvedDef { has: bool, val: ResolvedUnitDef }
+
+/// Constructs an absent [OptResolvedDef] using a deterministic placeholder record.
+///
+/// ## Params
+/// - [empty_exp]: Identity `BaseExpansion` (`bexp_one()`).
+///
+/// ## Returns
+/// `OptResolvedDef` with `has == false`.
+opt_resolved_none(empty_exp: BaseExpansion) -> OptResolvedDef = OptResolvedDef(
+  has: false,
+  val: ResolvedUnitDef(
+    decl_id: UnitDeclId(raw: 0),
+    kind: #alias,
+    axis: opt_axis_none(),
+    unit: unit_one(),
+    underlying_linear: unit_one(),
+    base_expansion: empty_exp,
+  ),
+);
+
+/// Constructs a present [OptResolvedDef] wrapping [val].
+///
+/// ## Params
+/// - [val]: Memoized [ResolvedUnitDef].
+///
+/// ## Returns
+/// `OptResolvedDef(has: true, val:)`.
+opt_resolved_some(val: ResolvedUnitDef) -> OptResolvedDef = OptResolvedDef(has: true, val:);
+
+/// Ambient axis and kind identifiers needed by `§4.1` and `§4.8` operator transfer rules.
+///
+/// ## Fields
+/// - [rad_axis]: Coordinate axis of `rad` (`#base`), if declared.
+/// - [ratio_kind]: Interned symbol of `#ratio`, if declared.
+struct UnitOpContext { rad_axis: OptAxisId, ratio_kind: OptSymId }
+
+/// Constructs an empty [UnitOpContext] with neither `rad` axis nor `#ratio` kind.
+///
+/// ## Returns
+/// Empty [UnitOpContext].
+unit_op_context_empty() -> UnitOpContext = UnitOpContext(
+  rad_axis: opt_axis_none(),
+  ratio_kind: opt_sym_id_none(),
+);
+
+/// Constructs a `#base` [UnitDef] with unit scale (`factor = 1, pi_power = 0, offset = 0`).
+///
+/// ## Params
+/// - [name]: Primary canonical unit symbol.
+///
+/// ## Returns
+/// Base [UnitDef].
+unit_def_base(name: Utf8String) -> UnitDef = UnitDef(
+  name:,
+  unit: #base,
+  factor: rat_one(),
+  pi_power: 0,
+  offset: rat_zero(),
+  ascii: opt_str_none(),
+  symbols: [],
+  words: [],
+  prefixes: [],
+  value_name: opt_str_none(),
+);
+
+/// Constructs a derived [UnitDef] referencing [unit_text] with default unit scale.
+///
+/// ## Params
+/// - [name]: Primary canonical unit symbol.
+/// - [unit_text]: Defining `UnitText` expression.
+///
+/// ## Returns
+/// Derived [UnitDef].
+unit_def_derived(name: Utf8String, unit_text: Utf8String) -> UnitDef = UnitDef(
+  name:,
+  unit: #expr(text: unit_text),
+  factor: rat_one(),
+  pi_power: 0,
+  offset: rat_zero(),
+  ascii: opt_str_none(),
+  symbols: [],
+  words: [],
+  prefixes: [],
+  value_name: opt_str_none(),
+);
+
+/// Classifies [def] into `#base`, `#alias`, `#point`, or `#scaled` (`§4.3`).
+///
+/// ## Params
+/// - [def]: Unit declaration to classify.
+///
+/// ## Returns
+/// Normative [UnitDeclKind].
+unit_def_classify(def: UnitDef) -> UnitDeclKind = match def.unit {
+  #base -> #base,
+  #expr(_) -> if !rat_is_zero(def.offset) { #point } else if rat_is_one(def.factor) && def.pi_power == 0 {
+    #alias
+  } else { #scaled },
+};
+
+/// Checks every element of [names] against `is_valid_unit_name`, returning the first invalid entry wrapped in
+/// `#invalidUnitName` or `#ok`.
+///
+/// ## Params
+/// - [decl_name]: Enclosing declaration name for error reporting.
+/// - [names]: Candidate unit name spellings.
+///
+/// ## Returns
+/// `#ok` when every name is valid, or `#invalidUnitName`.
+local validate_name_list(decl_name: Utf8String, names: [Utf8String]) -> #ok | UnitError {
+  n = names.len();
+  found = loop i {
+    initial .err: UnitError | #none = #none;
+    initial has_err = false;
+    while i < n && !has_err;
+    s = names[i] else #outOfBounds -> "";
+    if !is_valid_unit_name(s) {
+      err' = #invalidUnitName(decl: decl_name, name: s);
+      has_err' = true;
+    };
+  }.err;
+  match found { #none -> #ok, e -> e }
+}
+
+/// Checks every declared prefix symbol in [prefixes] against the normative SI/IEC table.
+///
+/// ## Params
+/// - [decl_name]: Enclosing declaration name for error reporting.
+/// - [prefixes]: Prefix symbol list.
+///
+/// ## Returns
+/// `#ok` when every prefix is normative, or `#unknownPrefix`.
+local validate_prefix_list(decl_name: Utf8String, prefixes: [Utf8String]) -> #ok | UnitError {
+  n = prefixes.len();
+  found = loop i {
+    initial .err: UnitError | #none = #none;
+    initial has_err = false;
+    while i < n && !has_err;
+    p = prefixes[i] else #outOfBounds -> "";
+    is_missing = match lookup_prefix(p) { #none -> true, _ -> false };
+    if is_missing {
+      err' = #unknownPrefix(name: decl_name, prefix: p);
+      has_err' = true;
+    };
+  }.err;
+  match found { #none -> #ok, e -> e }
+}
+
+/// Validates all three normative `UnitDef` laws plus `UnitName` and prefix validity (`§4.3`–`§4.4`).
+///
+/// ## Params
+/// - [def]: Unit declaration to validate.
+///
+/// ## Returns
+/// `#ok` when all laws hold, or the first violated `UnitError`.
+unit_def_validate_laws(def: UnitDef) -> #ok | UnitError = if !rat_is_pos(def.factor) {
+  #nonPositiveFactor(name: def.name, factor: def.factor)
+} else if unit_def_target_is_base(def.unit)
+  && (!rat_is_one(def.factor) || def.pi_power != 0 || !rat_is_zero(def.offset)) {
+  #baseNotUnitScale(name: def.name)
+} else if !rat_is_zero(def.offset) && def.prefixes.len() > 0 {
+  #pointUnitHasPrefixes(name: def.name)
+} else if !is_valid_unit_name(def.name) {
+  #invalidUnitName(decl: def.name, name: def.name)
+} else if def.ascii.has && !is_valid_unit_name(def.ascii.val) {
+  #invalidUnitName(decl: def.name, name: def.ascii.val)
+} else {
+  match validate_name_list(def.name, def.symbols) {
+    #ok -> match validate_name_list(def.name, def.words) {
+      #ok -> validate_prefix_list(def.name, def.prefixes),
+      err -> err,
+    },
+    err -> err,
+  }
+};
+
+/// Returns `true` iff [t] is `#base`.
+///
+/// ## Params
+/// - [t]: Declaration target.
+///
+/// ## Returns
+/// `true` for `#base`, `false` for `#expr(...)`.
+local unit_def_target_is_base(t: UnitDefTarget) -> bool = match t { #base -> true, #expr(_) -> false };
+
+/// Returns `true` iff [xs] contains string [needle].
+///
+/// ## Params
+/// - [xs]: String array.
+/// - [needle]: Target string.
+///
+/// ## Returns
+/// `true` when any element equals [needle].
+local str_vec_contains(xs: [Utf8String], needle: Utf8String) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len() && !found;
+  if (xs[i] else #outOfBounds -> "") == needle {
+    found' = true;
+  };
+}.found;
+
+/// Collects deduplicated base symbols (`name`, `symbols`, and optional `ascii`) in declaration order for
+/// prefix spelling generation (`§4.4`).
+///
+/// ## Params
+/// - [def]: Unit declaration.
+///
+/// ## Returns
+/// Deduplicated base symbol array starting with `def.name`.
+unit_def_base_symbols(def: UnitDef) -> [Utf8String] {
+  with_syms = loop i {
+    initial .out: [Utf8String] = [def.name];
+    while i < def.symbols.len();
+    s = def.symbols[i] else #outOfBounds -> "";
+    if !str_vec_contains(out, s) {
+      out' = out.push(s);
+    };
+  }.out;
+  if def.ascii.has && !str_vec_contains(with_syms, def.ascii.val) { with_syms.push(def.ascii.val) } else {
+    with_syms
+  }
+}
+
+/// Structural equality over two `[Utf8String]` arrays.
+///
+/// ## Params
+/// - [a]: Left array.
+/// - [b]: Right array.
+///
+/// ## Returns
+/// `true` iff lengths and every corresponding string match.
+local str_vec_eq(a: [Utf8String], b: [Utf8String]) -> bool = if a.len() != b.len() { false } else {
+  loop i {
+    initial .same = true;
+    while i < a.len() && same;
+    if (a[i] else #outOfBounds -> "") != (b[i] else #outOfBounds -> "") {
+      same' = false;
+    };
+  }.same
+};
+
+/// Structural equality over [UnitDefTarget] values.
+///
+/// ## Params
+/// - [a]: Left target.
+/// - [b]: Right target.
+///
+/// ## Returns
+/// `true` iff both are `#base` or both are `#expr` with equal text.
+unit_def_target_eq(a: UnitDefTarget, b: UnitDefTarget) -> bool = match a {
+  #base -> match b { #base -> true, #expr(_) -> false },
+  #expr(ta) -> match b { #base -> false, #expr(tb) -> ta == tb },
+};
+
+/// Exact structural equality over [UnitDef] declarations (for diamond import coherence).
+///
+/// ## Params
+/// - [a]: Left declaration.
+/// - [b]: Right declaration.
+///
+/// ## Returns
+/// `true` iff every field of [a] and [b] matches identically.
+unit_def_eq(a: UnitDef, b: UnitDef) -> bool = a.name == b.name
+  && unit_def_target_eq(a.unit, b.unit)
+  && rat_eq(a.factor, b.factor)
+  && a.pi_power == b.pi_power
+  && rat_eq(a.offset, b.offset)
+  && opt_str_eq(a.ascii, b.ascii)
+  && str_vec_eq(a.symbols, b.symbols)
+  && str_vec_eq(a.words, b.words)
+  && str_vec_eq(a.prefixes, b.prefixes)
+  && opt_str_eq(a.value_name, b.value_name);
+
+/// Exact structural equality over [UnitSpelling] declarations.
+///
+/// ## Params
+/// - [a]: Left spelling.
+/// - [b]: Right spelling.
+///
+/// ## Returns
+/// `true` iff both `spelling` and `means` match identically.
+unit_spelling_eq(a: UnitSpelling, b: UnitSpelling) -> bool = a.spelling == b.spelling && a.means == b.means;

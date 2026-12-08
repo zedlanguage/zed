@@ -1,0 +1,215 @@
+//! Exact $O(V + E)$ rational gain-graph cycle checker and primitive integer kernel denominator clearing for
+//! 2-variable Catalog Entry 8 residual components.
+//!
+//! Mirrors `TwoVarResult`, `solve_two_var_local`, and `clear_kernel_denominators` from
+//! `crates/zed-domains/src/injective/affine.rs` in pure `SyntaxMode::DotAssign` Zed.
+
+import domains.injective.affine_peel.{AffineRow, AffineTerm, fill_ints, row_terms_at};
+
+import domains.injective.types.{OptRat};
+
+import domains.injective.types_ops.{injective_crt_max_bits, opt_rat_none, opt_rat_some};
+
+import domains.shapes.ext_dom.{DomainRefusal, refusal_modulus_overflow};
+
+import domains.units.ext_num.{floor_div, gcd, int_bit_len, lcm_checked};
+
+import domains.units.ext_rat.{Rat, rat_eq, rat_mul, rat_new, rat_one, rat_zero};
+
+/// Weighted directed edge $x_{\text{to}} = \text{weight} \cdot x_u$ in a 2-variable gain graph.
+///
+/// ## Fields
+/// - [to]: Destination local vertex index.
+/// - [weight]: Exact rational gain ratio $-a/b$.
+struct GainEdge { to: int, weight: Rat }
+
+/// Outcome of analyzing a connected 2-variable residual component.
+///
+/// ## Variants
+/// - [#fullRank]: Contradictory cycle gain proves trivial kernel $x = 0$.
+/// - [#kernel]: Primitive integer kernel vector proving rank deficiency.
+/// - [#refused]: Exact gain ratio or denominator LCM exceeded `DEFAULT_CRT_MAX_BITS`.
+type TwoVarResult = #fullRank | #kernel(vals: [int]) | #refused(dr: DomainRefusal);
+
+/// Clears denominators of consistent rational potentials [phi] via `lcm_checked` and reduces the resulting
+/// non-zero integer kernel vector by its global GCD.
+///
+/// ## Params
+/// - [d]: Total active coordinate count.
+/// - [unpeeled_cols]: Mapping `rem_col -> global_active_col`.
+/// - [cols]: Residual column indices belonging to this component.
+/// - [phi]: Rational potential assigned to each local vertex.
+///
+/// ## Returns
+/// `#kernel` with primitive integer kernel vector, or `#refused` on modulus overflow.
+local clear_kernel_denominators(d: int, unpeeled_cols: [int], cols: [int], phi: [OptRat]) -> TwoVarResult {
+  max_bits = injective_crt_max_bits();
+  lcm_st = loop i {
+    initial .den = 1;
+    initial .overflow = false;
+    while i < phi.len() && !overflow;
+    r_opt = phi[i] else #outOfBounds -> opt_rat_none();
+    if r_opt.has {
+      match lcm_checked(den, r_opt.val.den, max_bits) {
+        #overflow -> {
+          overflow' = true;
+        },
+        nxt -> {
+          den' = nxt;
+        },
+      };
+    };
+  };
+  if lcm_st.overflow { #refused(dr: refusal_modulus_overflow(max_bits)) } else {
+    k_st = loop li {
+      initial .kernel = fill_ints(d, 0);
+      initial .g = 0;
+      while li < cols.len();
+      r_opt = phi[li] else #outOfBounds -> opt_rat_none();
+      if r_opt.has {
+        rc = cols[li] else #outOfBounds -> 0;
+        global_c = unpeeled_cols[rc] else #outOfBounds -> 0;
+        scale = floor_div(lcm_st.den, r_opt.val.den) else #divByZero -> 1;
+        val = r_opt.val.num * scale;
+        g' = gcd(g, val);
+        kernel' = kernel.set(global_c, val) else #outOfBounds -> [];
+      };
+    };
+    reduced = if k_st.g > 1 {
+      loop i {
+        initial .out: [int] = [];
+        while i < k_st.kernel.len();
+        v = k_st.kernel[i] else #outOfBounds -> 0;
+        out' = out.push(if v != 0 then (floor_div(v, k_st.g) else #divByZero -> v) else 0);
+      }.out
+    } else { k_st.kernel };
+    #kernel(vals: reduced)
+  }
+}
+
+/// Safely fetches adjacency bucket `adj[idx]` with concrete `[GainEdge]` type.
+///
+/// ## Params
+/// - [adj]: Adjacency bucket list.
+/// - [idx]: Vertex index.
+///
+/// ## Returns
+/// Edge array for vertex [idx].
+local adj_edges_at(adj: [[GainEdge]], idx: int) -> [GainEdge] {
+  empty_e: [GainEdge] = [];
+  adj[idx] else #outOfBounds -> empty_e
+}
+
+/// Builds the bidirectional rational gain graph for a connected 2-variable component.
+///
+/// ## Params
+/// - [local_n]: Number of vertices in the component.
+/// - [row_ids]: Residual row indices belonging to the component.
+/// - [rem_rows]: Full residual row list.
+/// - [rem_to_local]: Mapping `rem_col -> local_vertex`.
+///
+/// ## Returns
+/// Adjacency list `[[GainEdge]]` of length [local_n].
+local build_gain_adj(
+  local_n: int,
+  row_ids: [int],
+  rem_rows: [AffineRow],
+  rem_to_local: [int],
+) -> [[GainEdge]] {
+  init_adj = loop i {
+    initial .acc: [[GainEdge]] = [];
+    while i < local_n;
+    empty_e: [GainEdge] = [];
+    acc' = acc.push(empty_e);
+  }.acc;
+  dummy_t = AffineTerm(col: 0, coeff: 1);
+  loop i {
+    initial .adj = init_adj;
+    while i < row_ids.len();
+    ri = row_ids[i] else #outOfBounds -> 0;
+    terms = row_terms_at(rem_rows, ri);
+    if terms.len() >= 2 {
+      t0 = terms[0] else #outOfBounds -> dummy_t;
+      t1 = terms[1] else #outOfBounds -> dummy_t;
+      u = rem_to_local[t0.col] else #outOfBounds -> 0;
+      v = rem_to_local[t1.col] else #outOfBounds -> 0;
+      w_uv = rat_new(-t0.coeff, t1.coeff) else #divByZero -> rat_zero();
+      w_vu = rat_new(-t1.coeff, t0.coeff) else #divByZero -> rat_zero();
+      au = adj_edges_at(adj, u).push(GainEdge(to: v, weight: w_uv));
+      adj1: [[GainEdge]] = adj.set(u, au) else #outOfBounds -> [];
+      av = adj_edges_at(adj1, v).push(GainEdge(to: u, weight: w_vu));
+      adj' = adj1.set(v, av) else #outOfBounds -> [];
+    };
+  }.adj
+}
+
+/// Runs exact $O(V + E)$ BFS gain propagation over a connected 2-variable component.
+///
+/// ## Params
+/// - [d]: Total active coordinate count.
+/// - [unpeeled_cols]: Mapping `rem_col -> global_active_col`.
+/// - [cols]: Component residual columns.
+/// - [row_ids]: Component residual row indices.
+/// - [rem_rows]: Full residual row table.
+/// - [rem_to_local]: Mapping `rem_col -> local_vertex`.
+///
+/// ## Returns
+/// [TwoVarResult]: `#fullRank`, `#kernel`, or `#refused`.
+solve_two_var_local(
+  d: int,
+  unpeeled_cols: [int],
+  cols: [int],
+  row_ids: [int],
+  rem_rows: [AffineRow],
+  rem_to_local: [int],
+) -> TwoVarResult {
+  local_n = cols.len();
+  adj = build_gain_adj(local_n, row_ids, rem_rows, rem_to_local);
+  phi_empty = loop i {
+    initial .acc: [OptRat] = [];
+    while i < local_n;
+    acc' = acc.push(opt_rat_none());
+  }.acc;
+  phi0: [OptRat] = phi_empty.set(0, opt_rat_some(rat_one())) else #outOfBounds -> [];
+  max_bits = injective_crt_max_bits();
+  // BFS over `(queue, head)` checking multiplicative gain consistency around all cycles.
+  bfs = loop {
+    initial .phi = phi0;
+    initial queue: [int] = [0];
+    initial head = 0;
+    initial .status = 0;
+    while head < queue.len() && status == 0;
+    u = queue[head] else #outOfBounds -> 0;
+    pu_opt = phi[u] else #outOfBounds -> opt_rat_some(rat_one());
+    pu = if pu_opt.has then pu_opt.val else rat_one();
+    edges = adj_edges_at(adj, u);
+    inner = loop j {
+      initial .ph = phi;
+      initial .q = queue;
+      initial .st = 0;
+      while j < edges.len() && st == 0;
+      edge = edges[j] else #outOfBounds -> GainEdge(to: 0, weight: rat_one());
+      expected = rat_mul(pu, edge.weight);
+      if int_bit_len(expected.num) > max_bits || int_bit_len(expected.den) > max_bits {
+        st' = 2;
+      } else {
+        pv_opt = ph[edge.to] else #outOfBounds -> opt_rat_none();
+        if pv_opt.has {
+          if !rat_eq(pv_opt.val, expected) {
+            st' = 1;
+          };
+        } else {
+          ph' = ph.set(edge.to, opt_rat_some(expected)) else #outOfBounds -> [];
+          q' = q.push(edge.to);
+        };
+      };
+    };
+    phi' = inner.ph;
+    queue' = inner.q;
+    status' = inner.st;
+    head' = head + 1;
+  };
+  if bfs.status == 1 { #fullRank } else if bfs.status == 2 {
+    #refused(dr: refusal_modulus_overflow(max_bits))
+  } else { clear_kernel_denominators(d, unpeeled_cols, cols, bfs.phi) }
+}

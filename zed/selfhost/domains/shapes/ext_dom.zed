@@ -1,0 +1,428 @@
+//! Shared Layer-1 core abstract domain adapters for bounds, intervals, structural refusals, and relational
+//! constraint descriptors matching `crates/zed-domains/src/{bound,interval, refusal,constraint}.rs`.
+//!
+//! Split with `ext_dom_int.zed` (`Congruence`, `FiniteSet`, `IntDomain`) so every module stays strictly below
+//! 500 LOC.
+
+import domains.units.ext_num.{Ordering, int_cmp, int_to_dec};
+
+/// Extended integer interval bound in $\mathbb{Z} \cup \{-\infty, +\infty\}$.
+///
+/// ## Variants
+/// - [#negInf]: Negative infinity $-\infty$.
+/// - [#finite]: Finite integer bound.
+/// - [#posInf]: Positive infinity $+\infty$.
+type Bound = #negInf | #finite(v: int) | #posInf;
+
+/// Exact structural equality for two [Bound] endpoints.
+///
+/// ## Params
+/// - [a]: Left bound.
+/// - [b]: Right bound.
+///
+/// ## Returns
+/// `true` iff both bounds are identical.
+bound_eq(a: Bound, b: Bound) -> bool = match a {
+  #negInf -> match b { #negInf -> true, _ -> false },
+  #posInf -> match b { #posInf -> true, _ -> false },
+  #finite(va) -> match b { #finite(vb) -> va == vb, _ -> false },
+};
+
+/// Total order on extended integer bounds $-\infty < v < +\infty$.
+///
+/// ## Params
+/// - [a]: Left bound.
+/// - [b]: Right bound.
+///
+/// ## Returns
+/// Exact `Ordering` of [a] vs [b].
+bound_cmp(a: Bound, b: Bound) -> Ordering = match a {
+  #negInf -> match b { #negInf -> #eq, _ -> #lt },
+  #posInf -> match b { #posInf -> #eq, _ -> #gt },
+  #finite(va) -> match b { #negInf -> #gt, #posInf -> #lt, #finite(vb) -> int_cmp(va, vb) },
+};
+
+/// Minimum of two extended bounds.
+///
+/// ## Params
+/// - [a]: First bound.
+/// - [b]: Second bound.
+///
+/// ## Returns
+/// Smaller of [a] and [b].
+bound_min(a: Bound, b: Bound) -> Bound = if bound_cmp(a, b) == #gt then b else a;
+
+/// Maximum of two extended bounds.
+///
+/// ## Params
+/// - [a]: First bound.
+/// - [b]: Second bound.
+///
+/// ## Returns
+/// Larger of [a] and [b].
+bound_max(a: Bound, b: Bound) -> Bound = if bound_cmp(a, b) == #lt then b else a;
+
+/// Negation of an extended bound (`-(-inf) = +inf`, `-(+inf) = -inf`).
+///
+/// ## Params
+/// - [a]: Bound to negate.
+///
+/// ## Returns
+/// Negated [Bound].
+bound_neg(a: Bound) -> Bound = match a {
+  #negInf -> #posInf,
+  #posInf -> #negInf,
+  #finite(v) -> #finite(v: -v),
+};
+
+/// Addition of two non-conflicting bounds.
+///
+/// ## Params
+/// - [a]: Left bound.
+/// - [b]: Right bound.
+///
+/// ## Returns
+/// Sum [Bound].
+bound_add(a: Bound, b: Bound) -> Bound = match a {
+  #negInf -> #negInf,
+  #posInf -> #posInf,
+  #finite(va) -> match b { #negInf -> #negInf, #posInf -> #posInf, #finite(vb) -> #finite(v: va + vb) },
+};
+
+/// Exact integer interval lattice element: either `#empty` or closed range $[lo, hi]$ ($lo \le hi$).
+///
+/// ## Variants
+/// - [#empty]: Bottom (empty set $\emptyset$).
+/// - [#range]: Non-empty closed interval $[lo, hi]$.
+type Interval = #empty | #range(lo: Bound, hi: Bound);
+
+/// Empty interval $\emptyset$.
+///
+/// ## Returns
+/// `#empty`.
+iv_empty() -> Interval = #empty;
+
+/// Unbounded top interval $[-\infty, +\infty] = \mathbb{Z}$.
+///
+/// ## Returns
+/// `#range(lo: #negInf, hi: #posInf)`.
+iv_top() -> Interval = #range(lo: #negInf, hi: #posInf);
+
+/// Canonical closed interval $[lo, hi]$, normalizing inverted bounds ($lo > hi$) to `#empty`.
+///
+/// ## Params
+/// - [lo]: Lower bound.
+/// - [hi]: Upper bound.
+///
+/// ## Returns
+/// Normalized [Interval].
+iv_closed(lo: Bound, hi: Bound) -> Interval = if bound_cmp(lo, hi) == #gt then #empty else #range(lo:, hi:);
+
+/// Exact singleton integer interval $\{n\}$.
+///
+/// ## Params
+/// - [n]: Singleton integer value.
+///
+/// ## Returns
+/// Closed interval $[n, n]$.
+iv_singleton(n: int) -> Interval = #range(lo: #finite(v: n), hi: #finite(v: n));
+
+/// Finite closed interval $[lo, hi]$ from raw integers.
+///
+/// ## Params
+/// - [lo]: Lower integer bound.
+/// - [hi]: Upper integer bound.
+///
+/// ## Returns
+/// Normalized [Interval].
+iv_from_ints(lo: int, hi: int) -> Interval = iv_closed(#finite(v: lo), #finite(v: hi));
+
+/// Half-bounded lower interval $[lo, +\infty)$.
+///
+/// ## Params
+/// - [lo]: Finite lower bound.
+///
+/// ## Returns
+/// `[lo, +inf]`.
+iv_at_least(lo: int) -> Interval = #range(lo: #finite(v: lo), hi: #posInf);
+
+/// Half-bounded upper interval $(-\infty, hi]$.
+///
+/// ## Params
+/// - [hi]: Finite upper bound.
+///
+/// ## Returns
+/// `[-inf, hi]`.
+iv_at_most(hi: int) -> Interval = #range(lo: #negInf, hi: #finite(v: hi));
+
+/// Returns `true` iff [iv] is `#empty`.
+///
+/// ## Params
+/// - [iv]: Interval to inspect.
+///
+/// ## Returns
+/// `true` when empty.
+iv_is_empty(iv: Interval) -> bool = match iv { #empty -> true, #range(_, _) -> false };
+
+/// Returns the lower bound of [iv], or [#none] when empty.
+///
+/// ## Params
+/// - [iv]: Interval.
+///
+/// ## Returns
+/// Lower [Bound] or [#none].
+iv_lo(iv: Interval) -> Bound | #none = match iv { #empty -> #none, #range(lo, _) -> lo };
+
+/// Returns the upper bound of [iv], or [#none] when empty.
+///
+/// ## Params
+/// - [iv]: Interval.
+///
+/// ## Returns
+/// Upper [Bound] or [#none].
+iv_hi(iv: Interval) -> Bound | #none = match iv { #empty -> #none, #range(_, hi) -> hi };
+
+/// Returns the unique integer $v$ if [iv] is the singleton $[v, v]$, otherwise [#none].
+///
+/// ## Params
+/// - [iv]: Interval.
+///
+/// ## Returns
+/// Exact singleton integer or [#none].
+iv_as_singleton(iv: Interval) -> int | #none = match iv {
+  #range(#finite(a), #finite(b)) -> if a == b then a else #none,
+  _ -> #none,
+};
+
+/// Returns `true` iff integer [x] belongs to [iv].
+///
+/// ## Params
+/// - [iv]: Interval.
+/// - [x]: Candidate integer.
+///
+/// ## Returns
+/// `true` when $lo \le x \le hi$.
+iv_contains(iv: Interval, x: int) -> bool = match iv {
+  #empty -> false,
+  #range(lo, hi) -> bound_cmp(lo, #finite(v: x)) != #gt && bound_cmp(#finite(v: x), hi) != #gt,
+};
+
+/// Exact structural equality for two intervals.
+///
+/// ## Params
+/// - [a]: Left interval.
+/// - [b]: Right interval.
+///
+/// ## Returns
+/// `true` iff both intervals represent the exact same set.
+iv_eq(a: Interval, b: Interval) -> bool = match a {
+  #empty -> iv_is_empty(b),
+  #range(la, ha) -> match b { #empty -> false, #range(lb, hb) -> bound_eq(la, lb) && bound_eq(ha, hb) },
+};
+
+/// Subset test $a \subseteq b$ over intervals.
+///
+/// ## Params
+/// - [a]: Candidate subset.
+/// - [b]: Candidate superset.
+///
+/// ## Returns
+/// `true` iff every element of [a] belongs to [b].
+iv_is_subset_of(a: Interval, b: Interval) -> bool = match a {
+  #empty -> true,
+  #range(la, ha) -> match b {
+    #empty -> false,
+    #range(lb, hb) -> bound_cmp(lb, la) != #gt && bound_cmp(ha, hb) != #gt,
+  },
+};
+
+/// Interval join (convex hull) $a \sqcup b$.
+///
+/// ## Params
+/// - [a]: First interval.
+/// - [b]: Second interval.
+///
+/// ## Returns
+/// Smallest interval containing both [a] and [b].
+iv_join(a: Interval, b: Interval) -> Interval = match a {
+  #empty -> b,
+  #range(la, ha) -> match b {
+    #empty -> a,
+    #range(lb, hb) -> #range(lo: bound_min(la, lb), hi: bound_max(ha, hb)),
+  },
+};
+
+/// Interval meet (exact intersection) $a \sqcap b$.
+///
+/// ## Params
+/// - [a]: First interval.
+/// - [b]: Second interval.
+///
+/// ## Returns
+/// Exact intersection interval (or `#empty`).
+iv_meet(a: Interval, b: Interval) -> Interval = match a {
+  #empty -> #empty,
+  #range(la, ha) -> match b {
+    #empty -> #empty,
+    #range(lb, hb) -> iv_closed(bound_max(la, lb), bound_min(ha, hb)),
+  },
+};
+
+/// Interval addition $a + b$.
+///
+/// ## Params
+/// - [a]: First interval.
+/// - [b]: Second interval.
+///
+/// ## Returns
+/// Exact Minkowski sum interval.
+iv_add(a: Interval, b: Interval) -> Interval = match a {
+  #empty -> #empty,
+  #range(la, ha) -> match b {
+    #empty -> #empty,
+    #range(lb, hb) -> iv_closed(bound_add(la, lb), bound_add(ha, hb)),
+  },
+};
+
+/// Interval negation $-a$.
+///
+/// ## Params
+/// - [a]: Interval.
+///
+/// ## Returns
+/// Exact negated interval $[-hi, -lo]$.
+iv_neg(a: Interval) -> Interval = match a {
+  #empty -> #empty,
+  #range(lo, hi) -> #range(lo: bound_neg(hi), hi: bound_neg(lo)),
+};
+
+/// Interval subtraction $a - b$.
+///
+/// ## Params
+/// - [a]: Minuend interval.
+/// - [b]: Subtrahend interval.
+///
+/// ## Returns
+/// Exact difference interval $a + (-b)$.
+iv_sub(a: Interval, b: Interval) -> Interval = iv_add(a, iv_neg(b));
+
+/// Multiplies a bound [b] by a strictly positive constant [k].
+///
+/// ## Params
+/// - [b]: Extended bound.
+/// - [k]: Positive integer multiplier ($k > 0$).
+///
+/// ## Returns
+/// Scaled bound.
+local bound_mul_pos(b: Bound, k: int) -> Bound = match b {
+  #negInf -> #negInf,
+  #posInf -> #posInf,
+  #finite(v) -> #finite(v: v * k),
+};
+
+/// Scales interval [iv] by integer constant [k].
+///
+/// ## Params
+/// - [iv]: Interval.
+/// - [k]: Integer multiplier.
+///
+/// ## Returns
+/// Exact scaled interval $k \cdot \text{iv}$.
+iv_mul_const(iv: Interval, k: int) -> Interval = match iv {
+  #empty -> #empty,
+  #range(lo, hi) -> if k == 0 { iv_singleton(0) } else if k > 0 {
+    #range(lo: bound_mul_pos(lo, k), hi: bound_mul_pos(hi, k))
+  } else { #range(lo: bound_neg(bound_mul_pos(hi, -k)), hi: bound_neg(bound_mul_pos(lo, -k))) },
+};
+
+/// Structural refusal category matching `crates/zed-domains/src/refusal.rs::RefusalKind`.
+///
+/// ## Variants
+/// - [#nonLinearTerm]: Nonlinear product or unsupported term form.
+/// - [#coupledDenseSystem]: Coupled multi-variable cyclic core outside $O(n \log n)$ fragment.
+/// - [#modulusOverflow]: Combined congruence modulus exceeds bit bound.
+/// - [#unboundedSplit]: Exact integer solution requires unbounded case splitting.
+/// - [#varOutOfBounds]: Variable identifier exceeds declared count.
+/// - [#invalidConstraint]: Malformed constraint structure.
+type RefusalKind = #nonLinearTerm
+  | #coupledDenseSystem
+  | #modulusOverflow
+  | #unboundedSplit
+  | #varOutOfBounds
+  | #invalidConstraint;
+
+/// Returns the canonical kebab-case refusal kind name matching `shapes.rs::kind_name`.
+///
+/// ## Params
+/// - [k]: Refusal category.
+///
+/// ## Returns
+/// Canonical string tag.
+refusal_kind_name(k: RefusalKind) -> Utf8String = match k {
+  #nonLinearTerm -> "non-linear-term",
+  #coupledDenseSystem -> "coupled-dense-system",
+  #modulusOverflow -> "modulus-overflow",
+  #unboundedSplit -> "unbounded-split",
+  #varOutOfBounds -> "var-out-of-bounds",
+  #invalidConstraint -> "invalid-constraint",
+};
+
+/// Deterministic structural refusal returned when an exact $O(n \log n)$ solver refuses input.
+///
+/// ## Fields
+/// - [kind]: Structural refusal category.
+/// - [reason]: Plain-English explanation of why input was refused.
+/// - [repair_hint]: Actionable repair suggestion.
+struct DomainRefusal { kind: RefusalKind, reason: Utf8String, repair_hint: Utf8String }
+
+/// Constructs a nonlinear-term [DomainRefusal].
+///
+/// ## Params
+/// - [detail]: Human-readable explanation.
+///
+/// ## Returns
+/// [DomainRefusal] with `#nonLinearTerm`.
+refusal_non_linear(detail: Utf8String) -> DomainRefusal = DomainRefusal(
+  kind: #nonLinearTerm,
+  reason: detail,
+  repair_hint: "introduce a named intermediate binding or factor the constraint into linear bounds",
+);
+
+/// Constructs a coupled dense system [DomainRefusal].
+///
+/// ## Params
+/// - [detail]: Human-readable explanation.
+///
+/// ## Returns
+/// [DomainRefusal] with `#coupledDenseSystem`.
+refusal_coupled_dense(detail: Utf8String) -> DomainRefusal = DomainRefusal(
+  kind: #coupledDenseSystem,
+  reason: detail,
+  repair_hint: "add an explicit intermediate bound or split the coupled constraint cycle",
+);
+
+/// Constructs a modulus-overflow [DomainRefusal].
+///
+/// ## Params
+/// - [max_bits]: Exceeded bit-width bound.
+///
+/// ## Returns
+/// [DomainRefusal] with `#modulusOverflow`.
+refusal_modulus_overflow(max_bits: int) -> DomainRefusal = DomainRefusal(
+  kind: #modulusOverflow,
+  reason: "combined congruence modulus exceeds " ++ int_to_dec(max_bits) ++ "-bit limit",
+  repair_hint: "use smaller or compatible congruence moduli",
+);
+
+/// Constructs an unbounded-split [DomainRefusal].
+///
+/// ## Params
+/// - [detail]: Human-readable explanation.
+///
+/// ## Returns
+/// [DomainRefusal] with `#unboundedSplit`.
+refusal_unbounded_split(detail: Utf8String) -> DomainRefusal = DomainRefusal(
+  kind: #unboundedSplit,
+  reason: detail,
+  repair_hint: "add an explicit range or parity assertion on one variable in the cycle",
+);

@@ -1,0 +1,409 @@
+//! Concrete witness value sampling and pure algebraic key-expression evaluation for self-verifying collision
+//! counterexamples.
+//!
+//! Mirrors the sampling and evaluation half of `crates/zed-domains/src/injective/eval.rs` in pure
+//! `SyntaxMode::DotAssign` Zed. Opaque-invariance and collision verification helpers reside in
+//! `eval_verify.zed`.
+
+import domains.injective.bit_swizzle_eval.{eval_bit_swizzle_int};
+
+import domains.injective.types.{IntTerm, KeyDomain, KeyExpr, PieceBranch, RatTerm, WitnessVal};
+
+import domains.injective.types_ops.{injective_pow_max_bits};
+
+import domains.shapes.ext_dom.{iv_contains, iv_hi, iv_lo};
+
+import domains.shapes.ext_dom_int.{FiniteSet, IntDomain, fset_contains, idom_contains};
+
+import domains.units.ext_num.{div_euclid, int_pow_checked, rem_euclid};
+
+import domains.units.ext_rat.{Rat, rat_add, rat_from_int, rat_mul, rat_one, rat_zero};
+
+/// Optional pair of exact integers `(a, b)` returned by [pick_two_ints_with_diff].
+///
+/// ## Fields
+/// - [has]: `true` when [a] and [b] hold a valid pair.
+/// - [a]: First integer element.
+/// - [b]: Second integer element (`b - a == diff`).
+struct OptIntPair { has: bool, a: int, b: int }
+
+/// Optional pair of distinct `WitnessVal` values returned by [pick_two_distinct_vals].
+///
+/// ## Fields
+/// - [has]: `true` when [a] and [b] hold distinct valid elements.
+/// - [a]: First witness value.
+/// - [b]: Second witness value.
+struct OptWitnessPair { has: bool, a: WitnessVal, b: WitnessVal }
+
+/// Optional `WitnessVal` returned by [eval_key_expr].
+///
+/// ## Fields
+/// - [has]: `true` when [val] holds an evaluated witness value.
+/// - [val]: Evaluated `WitnessVal` (`#wOpaqueVal` when absent).
+struct OptWitnessVal { has: bool, val: WitnessVal }
+
+/// Constructs an absent [OptIntPair].
+///
+/// ## Returns
+/// `OptIntPair(has: false, a: 0, b: 0)`.
+opt_int_pair_none() -> OptIntPair = OptIntPair(has: false, a: 0, b: 0);
+
+/// Constructs an absent [OptWitnessPair].
+///
+/// ## Returns
+/// `OptWitnessPair(has: false, a: #wOpaqueVal, b: #wOpaqueVal)`.
+opt_witness_pair_none() -> OptWitnessPair = OptWitnessPair(has: false, a: #wOpaqueVal, b: #wOpaqueVal);
+
+/// Constructs an absent [OptWitnessVal].
+///
+/// ## Returns
+/// `OptWitnessVal(has: false, val: #wOpaqueVal)`.
+opt_witness_val_none() -> OptWitnessVal = OptWitnessVal(has: false, val: #wOpaqueVal);
+
+/// Constructs a present [OptWitnessVal] wrapping [val].
+///
+/// ## Params
+/// - [val]: Evaluated `WitnessVal`.
+///
+/// ## Returns
+/// `OptWitnessVal(has: true, val:)`.
+opt_witness_val_some(val: WitnessVal) -> OptWitnessVal = OptWitnessVal(has: true, val:);
+
+/// Picks one canonical integer belonging to reduced non-empty `IntDomain` [id].
+///
+/// Prefers the minimum finite-set element when present, then finite lower bound, then finite upper bound, and
+/// finally the canonical congruence residue.
+///
+/// ## Params
+/// - [id]: Reduced non-empty integer domain.
+///
+/// ## Returns
+/// Canonical member integer of [id].
+pick_int_in_domain(id: IntDomain) -> int = if id.finite.has && id.finite.elems.len() > 0 {
+  id.finite.elems[0] else #outOfBounds -> id.congruence.residue
+} else {
+  match iv_lo(id.interval) {
+    #finite(lo) -> lo,
+    _ -> match iv_hi(id.interval) { #finite(hi) -> hi, _ -> id.congruence.residue },
+  }
+};
+
+/// Picks one canonical witness element from a single non-empty `KeyDomain` [dom].
+///
+/// ## Params
+/// - [dom]: Non-empty source coordinate domain.
+///
+/// ## Returns
+/// Canonical representative `WitnessVal`.
+pick_default_val(dom: KeyDomain) -> WitnessVal = match dom {
+  #intDom(id) -> #wInt(v: pick_int_in_domain(id)),
+  #ratDom(singleton) -> #wRat(v: if singleton.has then singleton.val else rat_zero()),
+  #finite(_) -> #wOpaqueIdx(idx: 0),
+  #unbounded -> #wOpaqueIdx(idx: 0),
+  #tupleDom(elems) -> {
+    vals = loop i {
+      initial .acc: [WitnessVal] = [];
+      while i < elems.len();
+      el = elems[i] else #outOfBounds -> #unbounded;
+      acc' = acc.push(pick_default_val(el));
+    }.acc;
+    #wTuple(vals:)
+  },
+};
+
+/// Picks one canonical witness value from every coordinate domain in [domains].
+///
+/// ## Params
+/// - [domains]: Coordinate domain array.
+///
+/// ## Returns
+/// Witness vector aligned 1-to-1 with [domains].
+default_witness_vec(domains: [KeyDomain]) -> [WitnessVal] = loop i {
+  initial .acc: [WitnessVal] = [];
+  while i < domains.len();
+  d = domains[i] else #outOfBounds -> #unbounded;
+  acc' = acc.push(pick_default_val(d));
+}.acc;
+
+/// Picks two integers `(a, b)` in [dom] satisfying `b - a == diff` (`diff != 0`).
+///
+/// ## Params
+/// - [dom]: Candidate coordinate domain (must be `#intDom`).
+/// - [diff]: Required signed difference `b - a`.
+///
+/// ## Returns
+/// Present [OptIntPair] when such a pair exists in [dom], or absent otherwise.
+pick_two_ints_with_diff(dom: KeyDomain, diff: int) -> OptIntPair = match dom {
+  #intDom(id) -> if id.finite.has {
+    // Scan sorted finite elements in ascending order with `O(log |S|)` partner lookup.
+    fs = FiniteSet(elems: id.finite.elems);
+    loop i {
+      initial .res = opt_int_pair_none();
+      while i < id.finite.elems.len() && !res.has;
+      x = id.finite.elems[i] else #outOfBounds -> 0;
+      y = x + diff;
+      if fset_contains(fs, y) {
+        res' = OptIntPair(has: true, a: x, b: y);
+      };
+    }.res
+  } else {
+    base = pick_int_in_domain(id);
+    cand_b = base + diff;
+    if idom_contains(id, cand_b) { OptIntPair(has: true, a: base, b: cand_b) } else {
+      cand_a = base - diff;
+      if idom_contains(id, cand_a) { OptIntPair(has: true, a: cand_a, b: base) } else { opt_int_pair_none() }
+    }
+  },
+  _ -> opt_int_pair_none(),
+};
+
+/// Picks two distinct tuple witness values differing in the first non-singleton element.
+///
+/// ## Params
+/// - [elems]: Component coordinate domains.
+///
+/// ## Returns
+/// Present [OptWitnessPair] if at least one component has `>= 2` values, else absent.
+local pick_two_distinct_tuple_vals(elems: [KeyDomain]) -> OptWitnessPair {
+  st = loop i {
+    initial .v1: [WitnessVal] = [];
+    initial .v2: [WitnessVal] = [];
+    initial .varied = false;
+    while i < elems.len();
+    e = elems[i] else #outOfBounds -> #unbounded;
+    pair = if !varied then pick_two_distinct_vals(e) else opt_witness_pair_none();
+    if pair.has {
+      v1' = v1.push(pair.a);
+      v2' = v2.push(pair.b);
+      varied' = true;
+    } else {
+      d = pick_default_val(e);
+      v1' = v1.push(d);
+      v2' = v2.push(d);
+    };
+  };
+  if st.varied { OptWitnessPair(has: true, a: #wTuple(vals: st.v1), b: #wTuple(vals: st.v2)) } else {
+    opt_witness_pair_none()
+  }
+}
+
+/// Picks two distinct witness values from [dom].
+///
+/// ## Params
+/// - [dom]: Source coordinate domain.
+///
+/// ## Returns
+/// Present [OptWitnessPair] with `a != b`, or absent when [dom] is empty or singleton.
+pick_two_distinct_vals(dom: KeyDomain) -> OptWitnessPair = match dom {
+  #intDom(id) -> if id.finite.has {
+    if id.finite.elems.len() >= 2 {
+      a = id.finite.elems[0] else #outOfBounds -> 0;
+      b = id.finite.elems[1] else #outOfBounds -> 0;
+      OptWitnessPair(has: true, a: #wInt(v: a), b: #wInt(v: b))
+    } else { opt_witness_pair_none() }
+  } else {
+    pair = pick_two_ints_with_diff(dom, id.congruence.modulus);
+    if pair.has { OptWitnessPair(has: true, a: #wInt(v: pair.a), b: #wInt(v: pair.b)) } else {
+      opt_witness_pair_none()
+    }
+  },
+  #ratDom(singleton) -> if !singleton.has {
+    OptWitnessPair(has: true, a: #wRat(v: rat_zero()), b: #wRat(v: rat_one()))
+  } else { opt_witness_pair_none() },
+  #finite(card) -> if card >= 2 {
+    OptWitnessPair(has: true, a: #wOpaqueIdx(idx: 0), b: #wOpaqueIdx(idx: 1))
+  } else { opt_witness_pair_none() },
+  #unbounded -> OptWitnessPair(has: true, a: #wOpaqueIdx(idx: 0), b: #wOpaqueIdx(idx: 1)),
+  #tupleDom(elems) -> pick_two_distinct_tuple_vals(elems),
+};
+
+/// Collapses a 1-element coordinate vector into a scalar `WitnessVal`, or wraps `!= 1` elements as `#wTuple`.
+///
+/// ## Params
+/// - [vals]: Coordinate witness vector.
+///
+/// ## Returns
+/// Scalar `WitnessVal` when `vals.len() == 1`, otherwise `#wTuple(vals:)`.
+build_tuple_witness_val(vals: [WitnessVal]) -> WitnessVal = if vals.len() == 1 then (vals[0]
+  else #outOfBounds -> #wOpaqueVal) else #wTuple(vals:);
+
+/// Extracts an integer from `coords[coord]`, returning `(ok, val)`.
+///
+/// ## Params
+/// - [coords]: Concrete coordinate vector.
+/// - [coord]: Coordinate index.
+///
+/// ## Returns
+/// Pair `(true, v)` when `coords[coord]` is `#wInt(v)`, else `(false, 0)`.
+local coord_int(coords: [WitnessVal], coord: int) -> (bool, int) = if coord < 0 || coord >= coords.len() {
+  (false, 0)
+} else { match coords[coord] { #wInt(v) -> (true, v), _ -> (false, 0) } };
+
+/// Evaluates [expr] at [coords] and unwraps an exact integer result.
+///
+/// ## Params
+/// - [expr]: Subexpression expected to yield an integer.
+/// - [coords]: Concrete coordinate vector.
+///
+/// ## Returns
+/// Pair `(true, v)` when evaluation yields `#wInt(v)`, else `(false, 0)`.
+local eval_int(expr: KeyExpr, coords: [WitnessVal]) -> (bool, int) {
+  ev = eval_key_expr(expr, coords);
+  if !ev.has { (false, 0) } else { match ev.val { #wInt(v) -> (true, v), _ -> (false, 0) } }
+}
+
+/// Evaluates an integer linear combination `offset + sum(coeff_j * k_j)` at [coords].
+///
+/// ## Params
+/// - [terms]: Linear `(coord, coeff)` terms.
+/// - [offset]: Additive integer offset.
+/// - [coords]: Concrete coordinate vector.
+///
+/// ## Returns
+/// Present [OptWitnessVal] carrying `#wInt`, or absent if a referenced coordinate is non-integer.
+local eval_int_linear(terms: [IntTerm], offset: int, coords: [WitnessVal]) -> OptWitnessVal {
+  st = loop i {
+    initial .acc = offset;
+    initial .ok = true;
+    while i < terms.len() && ok;
+    t = terms[i] else #outOfBounds -> IntTerm(coord: -1, coeff: 0);
+    (has_v, v) = coord_int(coords, t.coord);
+    if has_v {
+      acc' = acc + t.coeff * v;
+    } else {
+      ok' = false;
+    };
+  };
+  if st.ok then opt_witness_val_some(#wInt(v: st.acc)) else opt_witness_val_none()
+}
+
+/// Evaluates a rational linear combination `offset + sum(coeff_j * k_j)` at [coords], lifting integer
+/// coordinates via `rat_from_int`.
+///
+/// ## Params
+/// - [terms]: Linear `(coord, coeff)` rational terms.
+/// - [offset]: Additive rational offset.
+/// - [coords]: Concrete coordinate vector.
+///
+/// ## Returns
+/// Present [OptWitnessVal] carrying `#wRat`, or absent if a referenced coordinate is non-numeric.
+local eval_rat_linear(terms: [RatTerm], offset: Rat, coords: [WitnessVal]) -> OptWitnessVal {
+  st = loop i {
+    initial .acc = offset;
+    initial .ok = true;
+    while i < terms.len() && ok;
+    t = terms[i] else #outOfBounds -> RatTerm(coord: -1, coeff: rat_zero());
+    (has_r, r) = if t.coord < 0 || t.coord >= coords.len() { (false, rat_zero()) } else {
+      match coords[t.coord] {
+        #wRat(rv) -> (true, rv),
+        #wInt(iv) -> (true, rat_from_int(iv)),
+        _ -> (false, rat_zero()),
+      }
+    };
+    if has_r {
+      acc' = rat_add(acc, rat_mul(t.coeff, r));
+    } else {
+      ok' = false;
+    };
+  };
+  if st.ok then opt_witness_val_some(#wRat(v: st.acc)) else opt_witness_val_none()
+}
+
+/// Evaluates a piecewise integer map by selecting the first branch containing `coords[coord]`.
+///
+/// ## Params
+/// - [coord]: Switched coordinate index.
+/// - [branches]: Guarded piecewise branches.
+/// - [coords]: Concrete coordinate vector.
+///
+/// ## Returns
+/// Evaluated output of the matching branch, or absent if no branch contains `coords[coord]`.
+local eval_piecewise(coord: int, branches: [PieceBranch], coords: [WitnessVal]) -> OptWitnessVal {
+  (has_v, v) = coord_int(coords, coord);
+  if !has_v { opt_witness_val_none() } else {
+    hit = loop i {
+      initial .idx = -1;
+      while i < branches.len() && idx < 0;
+      in_dom = match branches[i] { #outOfBounds -> false, br -> iv_contains(br.domain, v) };
+      if in_dom {
+        idx' = i;
+      };
+    }.idx;
+    if hit < 0 { opt_witness_val_none() } else {
+      match branches[hit] { #outOfBounds -> opt_witness_val_none(), br -> eval_key_expr(br.expr, coords) }
+    }
+  }
+}
+
+/// Evaluates a pure algebraic `KeyExpr` at concrete coordinate vector [coords] for self-verifying every
+/// emitted `CollisionCounterexample`.
+///
+/// ## Params
+/// - [expr]: Key-mapping expression.
+/// - [coords]: Concrete input coordinate values.
+///
+/// ## Returns
+/// Present [OptWitnessVal] on successful evaluation, or absent if evaluation is undefined.
+eval_key_expr(expr: KeyExpr, coords: [WitnessVal]) -> OptWitnessVal = match expr {
+  #coord(c) -> if c >= 0 && c < coords.len() {
+    opt_witness_val_some(coords[c] else #outOfBounds -> #wOpaqueVal)
+  } else { opt_witness_val_none() },
+  #constInt(n) -> opt_witness_val_some(#wInt(v: n)),
+  #constRat(r) -> opt_witness_val_some(#wRat(v: r)),
+  #constTag(t) -> opt_witness_val_some(#wTag(tag_id: t, payload: #wTuple(vals: []))),
+  #tag(tag_id, inner) -> {
+    ev = eval_key_expr(inner, coords);
+    if ev.has then opt_witness_val_some(#wTag(tag_id:, payload: ev.val)) else opt_witness_val_none()
+  },
+  #tuple(elems) -> {
+    st = loop i {
+      initial .out: [WitnessVal] = [];
+      initial .ok = true;
+      while i < elems.len() && ok;
+      e = elems[i] else #outOfBounds -> #constInt(n: 0);
+      ev = eval_key_expr(e, coords);
+      if ev.has {
+        out' = out.push(ev.val);
+      } else {
+        ok' = false;
+      };
+    };
+    if st.ok then opt_witness_val_some(#wTuple(vals: st.out)) else opt_witness_val_none()
+  },
+  #intLinear(terms, offset) -> eval_int_linear(terms, offset, coords),
+  #ratLinear(terms, offset) -> eval_rat_linear(terms, offset, coords),
+  #intPow(coord, exp) -> {
+    (has_v, v) = coord_int(coords, coord);
+    if !has_v { opt_witness_val_none() } else {
+      match int_pow_checked(v, exp, injective_pow_max_bits()) {
+        #overflow -> opt_witness_val_none(),
+        res -> opt_witness_val_some(#wInt(v: res)),
+      }
+    }
+  },
+  #modExpr(inner, modulus) -> {
+    (has_v, v) = eval_int(inner, coords);
+    if !has_v || modulus <= 0 { opt_witness_val_none() } else {
+      r = rem_euclid(v, modulus) else #divByZero -> 0;
+      opt_witness_val_some(#wInt(v: r))
+    }
+  },
+  #divExpr(inner, divisor) -> {
+    (has_v, v) = eval_int(inner, coords);
+    if !has_v || divisor == 0 { opt_witness_val_none() } else {
+      q = div_euclid(v, divisor) else #divByZero -> 0;
+      opt_witness_val_some(#wInt(v: q))
+    }
+  },
+  #piecewise(coord, branches) -> eval_piecewise(coord, branches, coords),
+  #bitSwizzle(coord, width_bits, basis_masks, outer_affine) -> {
+    (has_v, v) = coord_int(coords, coord);
+    if !has_v { opt_witness_val_none() } else {
+      ev = eval_bit_swizzle_int(v, width_bits, basis_masks, outer_affine);
+      if ev.has then opt_witness_val_some(#wInt(v: ev.val)) else opt_witness_val_none()
+    }
+  },
+  #verifiedCall(_, _, _, _) -> opt_witness_val_some(#wOpaqueVal),
+  #uniqueField(_, _, _, _) -> opt_witness_val_some(#wOpaqueVal),
+  #opaque(_, _) -> opt_witness_val_some(#wOpaqueVal),
+};

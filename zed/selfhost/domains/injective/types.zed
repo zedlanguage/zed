@@ -1,0 +1,341 @@
+//! Public data types for Zed's fixed spec-versioned 10-entry algebraic injectivity witness catalog
+//! (`R3-02a`).
+//!
+//! Mirrors `crates/zed-domains/src/injective/types.rs` in pure `SyntaxMode::DotAssign` Zed. Methods and
+//! equality helpers reside in `domains.injective.types_ops` so every module remains strictly below 500 LOC.
+
+import domains.injective.bit_swizzle_eval.{OptOuterAffine};
+
+import domains.shapes.ext_dom.{DomainRefusal, Interval};
+
+import domains.shapes.ext_dom_int.{IntDomain};
+
+import domains.units.ext_rat.{Rat};
+
+/// Spec-versioned identifier of the fixed 10-entry injectivity witness catalog (`2`).
+///
+/// ## Returns
+/// Exact catalog version `2`.
+injectivity_catalog_version() -> int = 2;
+
+/// One of the ten normative entries in Zed's fixed injectivity witness catalog.
+///
+/// ## Variants
+/// - [#identity]: Entry 1: `k -> k` or constant-tagged injection `k -> #tag(k)`.
+/// - [#tuplePermute]: Entry 2: coordinate tupling, permutation, and re-association.
+/// - [#componentProduct]: Entry 3: componentwise product `(a, b) -> (f(a), g(b))`.
+/// - [#wideningResidue]: Entry 4: widening `k -> (g(k, v), k)` retaining an injective residue.
+/// - [#strictMonotone]: Entry 5: strictly monotone integer/rational arithmetic, powers, or piecewise maps.
+/// - [#contiguousMod]: Entry 6: contiguous Euclidean modulo on a window of length $\le p$.
+/// - [#euclideanPackUnpack]: Entry 7: Euclidean affine packing or unpacking.
+/// - [#fullColumnRankAffine]: Entry 8: full-column-rank integer affine map `A * k + b`.
+/// - [#verifiedFacet]: Entry 9: verified `@injective` function or proven / `#transactional` `unique` field.
+/// - [#bitSwizzleAffine]: Entry 10: GF(2)-linear bit-swizzle or two-level affine+XOR bijection.
+type CatalogEntry = #identity
+  | #tuplePermute
+  | #componentProduct
+  | #wideningResidue
+  | #strictMonotone
+  | #contiguousMod
+  | #euclideanPackUnpack
+  | #fullColumnRankAffine
+  | #verifiedFacet
+  | #bitSwizzleAffine;
+
+/// Returns the 1-based spec catalog number (`1..=10`) for [entry].
+///
+/// ## Params
+/// - [entry]: Catalog entry tag.
+///
+/// ## Returns
+/// Integer in `1..=10`.
+catalog_entry_number(entry: CatalogEntry) -> int = match entry {
+  #identity -> 1,
+  #tuplePermute -> 2,
+  #componentProduct -> 3,
+  #wideningResidue -> 4,
+  #strictMonotone -> 5,
+  #contiguousMod -> 6,
+  #euclideanPackUnpack -> 7,
+  #fullColumnRankAffine -> 8,
+  #verifiedFacet -> 9,
+  #bitSwizzleAffine -> 10,
+};
+
+/// Push-pull edge invertibility tier derived from an injectivity witness.
+///
+/// ## Variants
+/// - [#bijective]: Tier 1: closed-form $O(1)$ bijection $\varphi, \varphi^{-1}$.
+/// - [#injective]: Tier 2: injective with analytic inverse or monotone $O(\log n)$ bisection.
+/// - [#finitelyInvertible]: Tier 3: non-injective with statically bounded finite preimage.
+/// - [#backlinked]: Tier 4: general widening or data-dependent preimage (backlinked).
+type EdgeInvertibility = #bijective | #injective | #finitelyInvertible | #backlinked;
+
+/// Compositional meet (weakest tier along a chain of edges).
+///
+/// ## Params
+/// - [a]: Left invertibility tier.
+/// - [b]: Right invertibility tier.
+///
+/// ## Returns
+/// Weakest of [a] and [b] in the total order `#bijective > #injective > #finitelyInvertible > #backlinked`.
+edge_invertibility_meet(a: EdgeInvertibility, b: EdgeInvertibility) -> EdgeInvertibility = if a == #backlinked
+  || b == #backlinked { #backlinked } else if a == #finitelyInvertible || b == #finitelyInvertible {
+  #finitelyInvertible
+} else if a == #injective || b == #injective { #injective } else { #bijective };
+
+/// Evidence grade of a `@injective` or `unique` facet claim (Catalog Entry 9).
+///
+/// ## Variants
+/// - [#axiom]: Kernel specification axiom.
+/// - [#checkedExhaustive]: Exhaustively enumerated over its entire finite domain.
+/// - [#proved]: Mechanically proved and rechecked by `zed-verify`.
+/// - [#bounded]: Checked only on a finite bounded instance (below proof grade).
+/// - [#obligated]: Sampled property test obligation (below proof grade).
+/// - [#assumed]: Explicit `@assume` waiver (below proof grade).
+/// - [#unknown]: Unchecked / unknown.
+type FacetProofGrade = #axiom | #checkedExhaustive | #proved | #bounded | #obligated | #assumed | #unknown;
+
+/// Returns `true` iff [grade] meets proof grade (`#axiom | #checkedExhaustive | #proved`).
+///
+/// ## Params
+/// - [grade]: Facet proof grade.
+///
+/// ## Returns
+/// `true` for proof-grade evidence.
+facet_grade_is_proof_grade(grade: FacetProofGrade) -> bool = match grade {
+  #axiom -> true,
+  #checkedExhaustive -> true,
+  #proved -> true,
+  _ -> false,
+};
+
+/// Returns the canonical variant name matching Rust `Debug` formatting for [grade].
+///
+/// ## Params
+/// - [grade]: Facet proof grade.
+///
+/// ## Returns
+/// PascalCase grade identifier string.
+facet_grade_name(grade: FacetProofGrade) -> Utf8String = match grade {
+  #axiom -> "Axiom",
+  #checkedExhaustive -> "CheckedExhaustive",
+  #proved -> "Proved",
+  #bounded -> "Bounded",
+  #obligated -> "Obligated",
+  #assumed -> "Assumed",
+  #unknown -> "Unknown",
+};
+
+/// Controls whether non-proven checks synthesize a concrete collision counterexample (`#full`) or
+/// short-circuit to `#refused` (`#proveOnly`) on non-isolated sub-expressions.
+///
+/// ## Variants
+/// - [#full]: Spend $O(d)$ work constructing and self-verifying collision counterexamples.
+/// - [#proveOnly]: Short-circuit directly to refusal when a proof fails.
+type CheckMode = #full | #proveOnly;
+
+/// Returns `true` iff [mode] requests concrete collision synthesis (`#full`).
+///
+/// ## Params
+/// - [mode]: Active check mode.
+///
+/// ## Returns
+/// `true` when `mode == #full`.
+check_mode_wants_collision(mode: CheckMode) -> bool = mode == #full;
+
+/// Optional exact rational value passed cleanly across function boundaries.
+///
+/// ## Fields
+/// - [has]: `true` when [val] holds a pinned singleton rational.
+/// - [val]: Exact rational payload (`0/1` when absent).
+struct OptRat { has: bool, val: Rat }
+
+/// Abstract domain of a single source key coordinate.
+///
+/// ## Variants
+/// - [#intDom]: Exact integer domain (`Interval x Congruence x Option<FiniteSet>`).
+/// - [#ratDom]: Exact rational domain (unbounded when `singleton` is absent).
+/// - [#finite]: Opaque finite domain with known exact cardinality `card`.
+/// - [#unbounded]: Opaque unbounded domain (e.g. `Utf8String`).
+/// - [#tupleDom]: Nested product key domain.
+type KeyDomain = #intDom(id: IntDomain)
+  | #ratDom(singleton: OptRat)
+  | #finite(card: int)
+  | #unbounded
+  | #tupleDom(elems: [KeyDomain]);
+
+/// Concrete witness value used in verified [CollisionCounterexample] records.
+///
+/// ## Variants
+/// - [#wInt]: Exact integer value.
+/// - [#wRat]: Exact rational value.
+/// - [#wOpaqueIdx]: Distinct symbolic member `#idx` of a non-numeric domain.
+/// - [#wTag]: Tagged atom `#tag(payload)`.
+/// - [#wTuple]: Positional tuple value.
+/// - [#wOpaqueVal]: Invariant opaque value confirmed independent of differing coordinates.
+type WitnessVal = #wInt(v: int)
+  | #wRat(v: Rat)
+  | #wOpaqueIdx(idx: int)
+  | #wTag(tag_id: int, payload: WitnessVal)
+  | #wTuple(vals: [WitnessVal])
+  | #wOpaqueVal;
+
+/// Single integer linear term `coeff * k_coord`.
+///
+/// ## Fields
+/// - `coord`: Source key coordinate index.
+/// - [coeff]: Exact integer coefficient.
+struct IntTerm { coord: int, coeff: int }
+
+/// Single rational linear term `coeff * k_coord`.
+///
+/// ## Fields
+/// - `coord`: Source key coordinate index.
+/// - [coeff]: Exact rational coefficient.
+struct RatTerm { coord: int, coeff: Rat }
+
+/// One guarded branch of a piecewise integer key map (Catalog Entry 5).
+///
+/// ## Fields
+/// - [domain]: Guarded integer interval on which [expr] applies.
+/// - [expr]: Pure key expression active on [domain].
+struct PieceBranch { domain: Interval, expr: KeyExpr }
+
+/// Pure algebraic key-mapping IR over source key coordinates `0..d`.
+///
+/// ## Variants
+/// - [#coord]: Source key coordinate $k_c$.
+/// - [#constInt]: Integer constant.
+/// - [#constRat]: Rational constant.
+/// - [#constTag]: Constant atom tag `#tag`.
+/// - [#tag]: Constant-tagged injection `#tag(inner)`.
+/// - [#tuple]: Tuple constructor `(e0, e1, ...)`.
+/// - [#intLinear]: Integer affine combination $\text{offset} + \sum c_j k_j$.
+/// - [#ratLinear]: Rational affine combination $\text{offset} + \sum c_j k_j$.
+/// - [#intPow]: Integer power $k_{\text{coord}}^{\text{exp}}$.
+/// - [#modExpr]: Euclidean modulo `inner mod modulus` ($\text{modulus} > 0$).
+/// - [#divExpr]: Euclidean floor division `inner div divisor` ($\text{divisor} > 0$).
+/// - [#piecewise]: Piecewise map over disjoint integer intervals of `coord`.
+/// - [#verifiedCall]: Call to a declared `@injective` function (Catalog Entry 9).
+/// - [#uniqueField]: Projection of a struct field carrying a `unique` constraint (Catalog Entry 9).
+/// - [#bitSwizzle]: GF(2)-linear bit-swizzle or two-level affine+XOR map (Catalog Entry 10).
+/// - [#opaque]: Non-catalog or value-dependent subexpression $g(k, v)$.
+type KeyExpr = #coord(c: int)
+  | #constInt(n: int)
+  | #constRat(r: Rat)
+  | #constTag(t: int)
+  | #tag(tag_id: int, inner: KeyExpr)
+  | #tuple(elems: [KeyExpr])
+  | #intLinear(terms: [IntTerm], offset: int)
+  | #ratLinear(terms: [RatTerm], offset: Rat)
+  | #intPow(coord: int, exp: int)
+  | #modExpr(inner: KeyExpr, modulus: int)
+  | #divExpr(inner: KeyExpr, divisor: int)
+  | #piecewise(coord: int, branches: [PieceBranch])
+  | #verifiedCall(target_id: int, args: [KeyExpr], grade: FacetProofGrade, bijective: bool)
+  | #uniqueField(field_id: int, receiver_coord: int, grade: FacetProofGrade, transactional: bool)
+  | #bitSwizzle(coord: int, width_bits: int, basis_masks: [int], outer_affine: OptOuterAffine)
+  | #opaque(depends_on_value: bool, depends_on_coords: [int]);
+
+/// Structural witness metadata recorded inside an [InjectivityWitness].
+///
+/// ## Variants
+/// - [#dIdentity]: Entry 1: bare identity (or trivial empty/singleton domain).
+/// - [#dTagged]: Entry 1: tagged injection `#tag(inner)`.
+/// - [#dPermutation]: Entry 2: coordinate permutation/re-association.
+/// - [#dComponentProduct]: Entry 3: componentwise product over disjoint coordinate partitions.
+/// - [#dResidue]: Entry 4: widening retaining an injective residue alongside extra fields.
+/// - [#dMonotoneIntAffine]: Entry 5: strictly monotone integer affine $a k + b$.
+/// - [#dMonotoneRatAffine]: Entry 5: strictly monotone rational affine $a k + b$.
+/// - [#dMonotonePower]: Entry 5: strictly monotone integer power $k^{\text{exp}}$.
+/// - [#dPiecewiseMonotone]: Entry 5: piecewise strictly monotone map on disjoint intervals.
+/// - [#dContiguousMod]: Entry 6: contiguous Euclidean modulo on window of length $\le p$.
+/// - [#dEuclideanStride]: Entry 7: Euclidean packing with outer stride $W$.
+/// - [#dEuclideanUnpack]: Entry 7: Euclidean unpacking `(idx div W, idx mod W)`.
+/// - [#dAffineRank]: Entry 8: full-column-rank integer affine map $A k + b$.
+/// - [#dVerifiedCall]: Entry 9: verified `@injective` function call.
+/// - [#dUniqueField]: Entry 9: proven or `#transactional` `unique` field projection.
+/// - [#dBitSwizzle]: Entry 10: GF(2)-linear bit-swizzle with exact inverse basis masks.
+type WitnessDetail = #dIdentity
+  | #dTagged(tag_id: int)
+  | #dPermutation(order: [int])
+  | #dComponentProduct(groups: int)
+  | #dResidue(output_arity: int)
+  | #dMonotoneIntAffine(slope: int, offset: int)
+  | #dMonotoneRatAffine(slope: Rat, offset: Rat)
+  | #dMonotonePower(exp: int)
+  | #dPiecewiseMonotone(branch_count: int)
+  | #dContiguousMod(modulus: int)
+  | #dEuclideanStride(stride: int)
+  | #dEuclideanUnpack(divisor: int)
+  | #dAffineRank(rank: int, rows: int)
+  | #dVerifiedCall(target_id: int, grade: FacetProofGrade)
+  | #dUniqueField(field_id: int, grade: FacetProofGrade, transactional: bool)
+  | #dBitSwizzle(width_bits: int, basis_masks: [int], inverse_masks: [int], outer_affine: OptOuterAffine);
+
+/// Verified witness proving a key map is injective over its declared domain.
+///
+/// ## Fields
+/// - [catalog_version]: Spec catalog version ([injectivity_catalog_version]).
+/// - [entry]: Catalog entry discharging injectivity.
+/// - [invertibility]: Push-pull invertibility tier of the remap edge.
+/// - [requires_collision_atom]: `true` iff a `#transactional` unique constraint surfaces `| #collision`.
+/// - [sub_witnesses]: Child witnesses for composite entries.
+/// - [detail]: Entry-specific parameters for certificate hashing and replay.
+struct InjectivityWitness {
+  catalog_version: int,
+  entry: CatalogEntry,
+  invertibility: EdgeInvertibility,
+  requires_collision_atom: bool,
+  sub_witnesses: [InjectivityWitness],
+  detail: WitnessDetail,
+}
+
+/// Verified concrete collision pair (`first_key != second_key`, identical output).
+///
+/// ## Fields
+/// - [first_key]: First distinct input key inside the declared domain.
+/// - [second_key]: Second distinct input key inside the declared domain.
+/// - [shared_output]: Identical output key produced for both input keys.
+/// - [nearest_entry]: Nearest catalog entry that failed.
+/// - [reason]: Plain-English explanation of the collision.
+struct CollisionCounterexample {
+  first_key: WitnessVal,
+  second_key: WitnessVal,
+  shared_output: WitnessVal,
+  nearest_entry: CatalogEntry,
+  reason: Utf8String,
+}
+
+/// Optional `DomainRefusal` passed cleanly across function boundaries.
+///
+/// ## Fields
+/// - [has]: `true` when [val] holds an underlying domain refusal.
+/// - [val]: Underlying `DomainRefusal` payload.
+struct OptDomainRefusal { has: bool, val: DomainRefusal }
+
+/// Deterministic structural refusal when injectivity cannot be proved or refuted inside the fixed tractable
+/// catalog.
+///
+/// ## Fields
+/// - [nearest_entry]: Nearest catalog entry that the key map failed to match.
+/// - [domain_refusal]: Underlying `DomainRefusal` when a relational/bit-width boundary fired.
+/// - [reason]: Plain-English explanation of why the catalog refused the map.
+/// - [repair_hint]: Actionable repair hint.
+struct InjectivityRefusal {
+  nearest_entry: CatalogEntry,
+  domain_refusal: OptDomainRefusal,
+  reason: Utf8String,
+  repair_hint: Utf8String,
+}
+
+/// Result of checking a key map against the fixed injectivity catalog.
+///
+/// ## Variants
+/// - [#proven]: Mathematically proved injective over `domains`.
+/// - [#collision]: Verified concrete counterexample proving non-injectivity on `domains`.
+/// - [#refused]: Deterministically refused outside the tractable catalog.
+type InjectivityOutcome = #proven(witness: InjectivityWitness)
+  | #collision(col: CollisionCounterexample)
+  | #refused(refusal: InjectivityRefusal);

@@ -1,0 +1,305 @@
+//! Catalog Entry 7: generalized mixed-radix Euclidean packing $\sum_i c_i k_i$ over $\ge 2$ active integer
+//! coordinates.
+//!
+//! Mirrors `check_euclidean_packing`, `int_domain_span`, and `try_packing_collision` from
+//! `crates/zed-domains/src/injective/packing.rs` in pure `SyntaxMode::DotAssign` Zed.
+
+import domains.injective.bit_swizzle_eval.{OptInt, opt_int_none, opt_int_some};
+
+import domains.injective.eval.{default_witness_vec, pick_two_ints_with_diff};
+
+import domains.injective.eval_verify.{
+  OptCollision,
+  opt_collision_none,
+  set_witness_at,
+  verify_collision_pair,
+};
+
+import domains.injective.types.{
+  CheckMode,
+  InjectivityOutcome,
+  InjectivityWitness,
+  IntTerm,
+  KeyDomain,
+  KeyExpr,
+  check_mode_wants_collision,
+  injectivity_catalog_version,
+};
+
+import domains.injective.types_ops.{int_bsearch};
+
+import domains.shapes.ext_dom.{iv_hi, iv_lo};
+
+import domains.units.ext_num.{floor_div, gcd};
+
+/// Optional `InjectivityOutcome` returned by speculative catalog matchers.
+///
+/// ## Variants
+/// - [#noMatch]: Matcher did not produce a conclusive outcome.
+/// - [#matched]: Matcher produced an exact `InjectivityOutcome`.
+type OptOutcome = #noMatch | #matched(outcome: InjectivityOutcome);
+
+/// Returns `true` iff [o] is `#noMatch` (avoids recursive equality on `InjectivityOutcome`).
+///
+/// ## Params
+/// - [o]: Optional outcome value.
+///
+/// ## Returns
+/// `true` when [o] is `#noMatch`.
+opt_outcome_is_none(o: OptOutcome) -> bool = match o { #noMatch -> true, #matched(_) -> false };
+
+/// Coordinate term sorted by ascending coefficient magnitude `|coeff|`.
+///
+/// ## Fields
+/// - [coord]: Active source coordinate index.
+/// - [abs_c]: Exact absolute value `|coeff| > 0`.
+/// - [coeff]: Exact signed coefficient.
+struct WeightedTerm { coord: int, abs_c: int, coeff: int }
+
+/// Compares two [WeightedTerm] entries by `(abs_c, coord)` ascending.
+///
+/// ## Params
+/// - [a]: Left term.
+/// - [b]: Right term.
+///
+/// ## Returns
+/// `true` iff [a] precedes or equals [b].
+local weighted_le(a: WeightedTerm, b: WeightedTerm) -> bool = if a.abs_c != b.abs_c then a.abs_c
+  < b.abs_c else a.coord <= b.coord;
+
+/// Merges two sorted [WeightedTerm] arrays in $O(|left| + |right|)$ time.
+///
+/// ## Params
+/// - [left]: First sorted array.
+/// - [right]: Second sorted array.
+///
+/// ## Returns
+/// Combined sorted [WeightedTerm] array.
+local merge_weighted(left: [WeightedTerm], right: [WeightedTerm]) -> [WeightedTerm] {
+  dummy = WeightedTerm(coord: 0, abs_c: 0, coeff: 0);
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [WeightedTerm] = [];
+    while i < left.len() || j < right.len();
+    if i >= left.len() {
+      out' = out.push(right[j] else #outOfBounds -> dummy);
+      j' = j + 1;
+    } else if j >= right.len() {
+      out' = out.push(left[i] else #outOfBounds -> dummy);
+      i' = i + 1;
+    } else {
+      a = left[i] else #outOfBounds -> dummy;
+      b = right[j] else #outOfBounds -> dummy;
+      if weighted_le(a, b) {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
+    };
+  }.out
+}
+
+/// Deterministic $O(d \log d)$ merge sort for [WeightedTerm] arrays.
+///
+/// ## Params
+/// - [xs]: Unsorted term array.
+///
+/// ## Returns
+/// Term array sorted by ascending `(abs_c, coord)`.
+local sort_weighted(xs: [WeightedTerm]) -> [WeightedTerm] = if xs.len() <= 1 { xs } else {
+  mid = xs.len() div 2;
+  merge_weighted(sort_weighted(xs.slice(0, mid)), sort_weighted(xs.slice(mid, xs.len())))
+};
+
+/// Returns the finite integer span `hi - lo` of integer coordinate domain [dom], or absent.
+///
+/// ## Params
+/// - [dom]: Coordinate `KeyDomain`.
+///
+/// ## Returns
+/// Present `OptInt` carrying `hi - lo` when finitely bounded, else absent.
+local int_domain_span(dom: KeyDomain) -> OptInt = match dom {
+  #intDom(id) -> match iv_lo(id.interval) {
+    #finite(lo) -> match iv_hi(id.interval) { #finite(hi) -> opt_int_some(hi - lo), _ -> opt_int_none() },
+    _ -> opt_int_none(),
+  },
+  _ -> opt_int_none(),
+};
+
+/// Synthesizes a concrete Euclidean packing collision between adjacent sorted terms `weighted[outer_idx - 1]`
+/// and `weighted[outer_idx]`.
+///
+/// ## Params
+/// - [expr]: Full integer linear key expression.
+/// - [weighted]: Sorted non-zero weighted terms.
+/// - [outer_idx]: Outer term index (`>= 1`).
+/// - [domains]: Full coordinate domain array.
+///
+/// ## Returns
+/// Present `OptCollision` if a verified counterexample fits inside [domains], else absent.
+local try_packing_collision(
+  expr: KeyExpr,
+  weighted: [WeightedTerm],
+  outer_idx: int,
+  domains: [KeyDomain],
+) -> OptCollision {
+  dummy = WeightedTerm(coord: 0, abs_c: 1, coeff: 1);
+  inner = weighted[outer_idx - 1] else #outOfBounds -> dummy;
+  outer = weighted[outer_idx] else #outOfBounds -> dummy;
+  g = gcd(inner.coeff, outer.coeff);
+  if g == 0 { opt_collision_none() } else {
+    step_inner = floor_div(outer.coeff, g) else #divByZero -> 0;
+    step_outer = -(floor_div(inner.coeff, g) else #divByZero -> 0);
+    inner_dom = domains[inner.coord] else #outOfBounds -> #unbounded;
+    outer_dom = domains[outer.coord] else #outOfBounds -> #unbounded;
+    p_in = pick_two_ints_with_diff(inner_dom, step_inner);
+    p_out = pick_two_ints_with_diff(outer_dom, step_outer);
+    if !p_in.has || !p_out.has { opt_collision_none() } else {
+      k1_a = set_witness_at(default_witness_vec(domains), inner.coord, #wInt(v: p_in.a));
+      k1 = set_witness_at(k1_a, outer.coord, #wInt(v: p_out.a));
+      k2_a = set_witness_at(default_witness_vec(domains), inner.coord, #wInt(v: p_in.b));
+      k2 = set_witness_at(k2_a, outer.coord, #wInt(v: p_out.b));
+      verify_collision_pair(
+        expr,
+        k1,
+        k2,
+        #euclideanPackUnpack,
+        "Euclidean packing inner coordinate width meets or exceeds outer stride",
+      )
+    }
+  }
+}
+
+/// Accumulates active coordinate sums from [terms] in $O(|terms| \log d)$ time.
+///
+/// ## Params
+/// - [terms]: Raw linear terms.
+/// - [active_coords]: Sorted active coordinate indices.
+///
+/// ## Returns
+/// Array of summed integer coefficients aligned with [active_coords].
+local sum_active_coeffs(terms: [IntTerm], active_coords: [int]) -> [int] {
+  zeros = loop i {
+    initial .acc: [int] = [];
+    while i < active_coords.len();
+    acc' = acc.push(0);
+  }.acc;
+  loop i {
+    initial .sums = zeros;
+    while i < terms.len();
+    t = terms[i] else #outOfBounds -> IntTerm(coord: -1, coeff: 0);
+    pos = int_bsearch(active_coords, t.coord);
+    if pos >= 0 {
+      cur = sums[pos] else #outOfBounds -> 0;
+      sums' = sums.set(pos, cur + t.coeff) else #outOfBounds -> [];
+    };
+  }.sums
+}
+
+/// Builds and sorts non-zero [WeightedTerm] entries for all active coordinates, returning
+/// `(all_nonzero, sorted_terms)`.
+///
+/// ## Params
+/// - [active_coords]: Sorted active coordinate indices.
+/// - [sums]: Accumulated coefficients aligned with [active_coords].
+///
+/// ## Returns
+/// Pair `(true, sorted)` when every active coordinate has non-zero coefficient, else `(false, [])`.
+local build_sorted_weighted(active_coords: [int], sums: [int]) -> (bool, [WeightedTerm]) {
+  st = loop i {
+    initial .ok = true;
+    initial .acc: [WeightedTerm] = [];
+    while i < active_coords.len() && ok;
+    c = active_coords[i] else #outOfBounds -> 0;
+    coeff = sums[i] else #outOfBounds -> 0;
+    if coeff == 0 {
+      ok' = false;
+    } else {
+      acc' = acc.push(WeightedTerm(coord: c, abs_c: abs(coeff), coeff:));
+    };
+  };
+  if st.ok then (true, sort_weighted(st.acc)) else (false, [])
+}
+
+/// Checks Catalog Entry 7 (generalized mixed-radix Euclidean packing) on a single `#intLinear` expression
+/// over $\ge 2$ active coordinates.
+///
+/// ## Params
+/// - [expr]: Full integer linear key expression.
+/// - [terms]: Linear `(coord, coeff)` terms.
+/// - [domains]: Full source coordinate domains.
+/// - [active_coords]: Sorted active coordinate indices (`len >= 2`).
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// `#matched` with proven Entry 7 witness or verified packing collision, or `#noMatch`.
+check_euclidean_packing(
+  expr: KeyExpr,
+  terms: [IntTerm],
+  domains: [KeyDomain],
+  active_coords: [int],
+  mode: CheckMode,
+) -> OptOutcome {
+  // Require every active coordinate to carry an exact integer domain.
+  all_int = loop i {
+    initial .ok = true;
+    while i < active_coords.len() && ok;
+    c = active_coords[i] else #outOfBounds -> -1;
+    dom = domains[c] else #outOfBounds -> #unbounded;
+    is_i = match dom { #intDom(_) -> true, _ -> false };
+    if !is_i {
+      ok' = false;
+    };
+  }.ok;
+  if !all_int { #noMatch } else {
+    sums = sum_active_coeffs(terms, active_coords);
+    (ok_nz, weighted) = build_sorted_weighted(active_coords, sums);
+    if !ok_nz || weighted.len() < 2 { #noMatch } else {
+      // Verify strict mixed-radix separation: each outer `|c_idx| > sum_{i < idx} |c_i| * span_i`.
+      dummy = WeightedTerm(coord: 0, abs_c: 1, coeff: 1);
+      st = loop idx {
+        initial .max_span = 0;
+        initial .failed = false;
+        initial .fail_idx = 0;
+        while idx < weighted.len() && !failed;
+        wt = weighted[idx] else #outOfBounds -> dummy;
+        if idx > 0 && wt.abs_c <= max_span {
+          failed' = true;
+          fail_idx' = idx;
+        } else if idx + 1 < weighted.len() {
+          dom = domains[wt.coord] else #outOfBounds -> #unbounded;
+          w_opt = int_domain_span(dom);
+          if !w_opt.has {
+            failed' = true;
+            fail_idx' = idx + 1;
+          } else {
+            max_span' = max_span + wt.abs_c * w_opt.val;
+          };
+        };
+      };
+      if st.failed {
+        if check_mode_wants_collision(mode) {
+          col = try_packing_collision(expr, weighted, st.fail_idx, domains);
+          if col.has then #matched(outcome: #collision(col: col.col)) else #noMatch
+        } else { #noMatch }
+      } else {
+        w1 = weighted[1] else #outOfBounds -> dummy;
+        #matched(
+          outcome: #proven(
+            witness: InjectivityWitness(
+              catalog_version: injectivity_catalog_version(),
+              entry: #euclideanPackUnpack,
+              invertibility: #injective,
+              requires_collision_atom: false,
+              sub_witnesses: [],
+              detail: #dEuclideanStride(stride: w1.abs_c),
+            ),
+          ),
+        )
+      }
+    }
+  }
+}

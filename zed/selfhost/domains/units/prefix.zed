@@ -1,0 +1,318 @@
+//! Normative SI decimal and IEC 80000-13 binary prefix table and spelling generation helpers (`§4.4`).
+//!
+//! Mirrors `crates/zed-domains/src/units/prefix.rs` line-for-line in pure `DotAssign` Zed. Provides exact
+//! rational prefix scale factors ($10^p$ or $2^p$), Unicode micro normalization (`µ`/`u` -> `μ`), and
+//! deterministic prefixed spelling expansion.
+
+import domains.units.ext_num.{int_pow_unbounded};
+
+import domains.units.ext_rat.{Rat, rat_from_int, rat_new, rat_one};
+
+/// Optional UTF-8 string wrapper avoiding mixed `HeapRc | #none` parameter unions.
+///
+/// ## Fields
+/// - [has]: `true` when [val] carries a present string, `false` when absent.
+/// - [val]: String payload when [has] is `true` (empty string otherwise).
+struct OptStr { has: bool, val: Utf8String }
+
+/// Constructs an absent [OptStr].
+///
+/// ## Returns
+/// `OptStr(has: false, val: "")`.
+opt_str_none() -> OptStr = OptStr(has: false, val: "");
+
+/// Constructs a present [OptStr] wrapping [val].
+///
+/// ## Params
+/// - [val]: Present UTF-8 string value.
+///
+/// ## Returns
+/// `OptStr(has: true, val:)`.
+opt_str_some(val: Utf8String) -> OptStr = OptStr(has: true, val:);
+
+/// Structural equality over [OptStr] values.
+///
+/// ## Params
+/// - [a]: Left optional string.
+/// - [b]: Right optional string.
+///
+/// ## Returns
+/// `true` iff both are absent or both are present with identical strings.
+opt_str_eq(a: OptStr, b: OptStr) -> bool = a.has == b.has && (!a.has || a.val == b.val);
+
+/// Optional integer wrapper for decimal/binary prefix exponents.
+///
+/// ## Fields
+/// - [has]: `true` when [val] is present.
+/// - [val]: Integer payload when [has] is `true` (`0` otherwise).
+struct OptInt { has: bool, val: int }
+
+/// Constructs an absent [OptInt].
+///
+/// ## Returns
+/// `OptInt(has: false, val: 0)`.
+opt_int_none() -> OptInt = OptInt(has: false, val: 0);
+
+/// Constructs a present [OptInt] wrapping [val].
+///
+/// ## Params
+/// - [val]: Present integer value.
+///
+/// ## Returns
+/// `OptInt(has: true, val:)`.
+opt_int_some(val: int) -> OptInt = OptInt(has: true, val:);
+
+/// One normative SI decimal or IEC 80000-13 binary prefix (`§4.4`).
+///
+/// ## Fields
+/// - [symbol]: Primary prefix symbol (`"y"`..`"Y"`, `"Ki"`..`"Ei"`, `"μ"` `U+03BC` for micro).
+/// - [ascii]: Optional ASCII symbol (`opt_str_some("u")` for micro).
+/// - [name]: Lowercase prefix word (`"yocto"`, `"micro"`, `"kilo"`, `"kibi"`, ...).
+/// - [pow10]: Decimal exponent $p$ ($10^p$) for SI prefixes, or absent for IEC binary prefixes.
+/// - [pow2]: Binary exponent $p$ ($2^p$) for IEC prefixes, or absent for SI prefixes.
+struct PrefixDef { symbol: Utf8String, ascii: OptStr, name: Utf8String, pow10: OptInt, pow2: OptInt }
+
+/// Computes the exact rational power $\text{base}^{\text{exp}}$ for any signed integer [exp].
+///
+/// ## Params
+/// - [base]: Positive integer base (`10` or `2`).
+/// - [exp]: Signed integer exponent.
+///
+/// ## Returns
+/// Exact reduced `Rat` equal to $\text{base}^{\text{exp}}$.
+rat_pow_base(base: int, exp: int) -> Rat {
+  mag = int_pow_unbounded(base, abs(exp));
+  if exp >= 0 then rat_from_int(mag) else (rat_new(1, mag) else _ -> rat_one())
+}
+
+/// Returns the exact rational scale factor of [pdef] ($10^p$ for SI, $2^p$ for IEC).
+///
+/// ## Params
+/// - [pdef]: Normative prefix definition.
+///
+/// ## Returns
+/// Exact positive rational scale factor.
+prefix_factor(pdef: PrefixDef) -> Rat = if pdef.pow10.has { rat_pow_base(10, pdef.pow10.val) } else {
+  rat_pow_base(2, if pdef.pow2.has then pdef.pow2.val else 0)
+};
+
+/// Builds one SI decimal [PrefixDef] entry ($10^p$).
+///
+/// ## Params
+/// - [symbol]: Primary prefix symbol.
+/// - [ascii]: Optional ASCII fallback symbol.
+/// - [name]: Lowercase English prefix word.
+/// - [p]: Signed power of 10.
+///
+/// ## Returns
+/// SI decimal [PrefixDef].
+local mk_si(symbol: Utf8String, ascii: OptStr, name: Utf8String, p: int) -> PrefixDef = PrefixDef(
+  symbol:,
+  ascii:,
+  name:,
+  pow10: opt_int_some(p),
+  pow2: opt_int_none(),
+);
+
+/// Builds one IEC 80000-13 binary [PrefixDef] entry ($2^p$).
+///
+/// ## Params
+/// - [symbol]: Primary IEC prefix symbol (`"Ki"`..`"Ei"`).
+/// - [name]: Lowercase binary prefix word.
+/// - [p]: Non-negative power of 2.
+///
+/// ## Returns
+/// IEC binary [PrefixDef].
+local mk_iec(symbol: Utf8String, name: Utf8String, p: int) -> PrefixDef = PrefixDef(
+  symbol:,
+  ascii: opt_str_none(),
+  name:,
+  pow10: opt_int_none(),
+  pow2: opt_int_some(p),
+);
+
+/// Complete normative SI + IEC 80000-13 prefix table (`§4.4`: 18 SI prefixes yocto–yotta step $10^3$ plus
+/// centi/deci, excluding deca/hecto/ronna/ronto/quetta/quecto, plus 6 IEC binary prefixes `Ki`–`Ei`, total 24
+/// entries).
+///
+/// ## Returns
+/// Ordered array of all 24 normative [PrefixDef] records.
+si_iec_prefixes() -> [PrefixDef] = [
+  mk_si("y", opt_str_none(), "yocto", -24),
+  mk_si("z", opt_str_none(), "zepto", -21),
+  mk_si("a", opt_str_none(), "atto", -18),
+  mk_si("f", opt_str_none(), "femto", -15),
+  mk_si("p", opt_str_none(), "pico", -12),
+  mk_si("n", opt_str_none(), "nano", -9),
+  mk_si("μ", opt_str_some("u"), "micro", -6),
+  mk_si("m", opt_str_none(), "milli", -3),
+  mk_si("c", opt_str_none(), "centi", -2),
+  mk_si("d", opt_str_none(), "deci", -1),
+  mk_si("k", opt_str_none(), "kilo", 3),
+  mk_si("M", opt_str_none(), "mega", 6),
+  mk_si("G", opt_str_none(), "giga", 9),
+  mk_si("T", opt_str_none(), "tera", 12),
+  mk_si("P", opt_str_none(), "peta", 15),
+  mk_si("E", opt_str_none(), "exa", 18),
+  mk_si("Z", opt_str_none(), "zetta", 21),
+  mk_si("Y", opt_str_none(), "yotta", 24),
+  mk_iec("Ki", "kibi", 10),
+  mk_iec("Mi", "mebi", 20),
+  mk_iec("Gi", "gibi", 30),
+  mk_iec("Ti", "tebi", 40),
+  mk_iec("Pi", "pebi", 50),
+  mk_iec("Ei", "exbi", 60),
+];
+
+/// Looks up a normative prefix by symbol (accepting `μ` `U+03BC`, `µ` `U+00B5`, and `u` for micro).
+///
+/// ## Params
+/// - [sym]: Prefix symbol string to resolve.
+///
+/// ## Returns
+/// Matching [PrefixDef], or [#none] when [sym] is not a normative prefix.
+lookup_prefix(sym: Utf8String) -> PrefixDef | #none {
+  norm = if sym == "µ" || sym == "u" then "μ" else sym;
+  table = si_iec_prefixes();
+  n = table.len();
+  loop i {
+    initial .res: PrefixDef | #none = #none;
+    initial found = false;
+    while i < n && !found;
+    p = table[i] else #outOfBounds -> mk_si("", opt_str_none(), "", 0);
+    if p.symbol == norm {
+      res' = p;
+      found' = true;
+    };
+  }.res
+}
+
+/// Decodes the first Unicode scalar code point of non-empty UTF-8 string [s].
+///
+/// ## Params
+/// - [s]: Non-empty UTF-8 string.
+///
+/// ## Returns
+/// Scalar code point in `0..=0x10FFFF`, or `-1` if [s] is empty.
+local first_codepoint(s: Utf8String) -> int {
+  b0 = s.byte_at(0) else #outOfBounds -> -1;
+  if b0 < 0 { -1 } else if b0 < 128 { b0 } else if b0 < 224 {
+    b1 = s.byte_at(1) else #outOfBounds -> 128;
+    (b0 - 192) * 64 + (b1 - 128)
+  } else if b0 < 240 {
+    b1 = s.byte_at(1) else #outOfBounds -> 128;
+    b2 = s.byte_at(2) else #outOfBounds -> 128;
+    (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+  } else {
+    b1 = s.byte_at(1) else #outOfBounds -> 128;
+    b2 = s.byte_at(2) else #outOfBounds -> 128;
+    b3 = s.byte_at(3) else #outOfBounds -> 128;
+    (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+  }
+}
+
+/// Safely converts [v] into a single-character `Utf8String` when in BMP non-surrogate range.
+///
+/// ## Params
+/// - [v]: Integer code point candidate.
+/// - [fallback]: Fallback string if [v] is outside `0..=55295`.
+///
+/// ## Returns
+/// Single-character `Utf8String`.
+local safe_bmp_char(v: int, fallback: Utf8String) -> Utf8String = if v >= 0 && v <= 55295 then from_codepoint(
+  v,
+) else fallback;
+
+/// Uppercases one Unicode scalar [cp] matching Rust `char::to_uppercase` across ASCII, Latin-1 Supplement
+/// (including `å`->`Å`, `ø`->`Ø`, `ß`->`"SS"`, `µ`->`Μ`, `ÿ`->`Ÿ`), Greek, and Cyrillic.
+///
+/// ## Params
+/// - [cp]: Unicode scalar code point.
+/// - [orig]: Original single-character string fallback when [cp] has no uppercase mapping.
+///
+/// ## Returns
+/// Uppercased UTF-8 string for the first character.
+local uppercase_scalar(cp: int, orig: Utf8String) -> Utf8String = if cp >= 97 && cp <= 122 {
+  // ASCII `a..=z` -> `A..=Z`.
+  safe_bmp_char(cp - 32, orig)
+} else if cp >= 224 && cp <= 246 || cp >= 248 && cp <= 254 {
+  // Latin-1 lowercase (`à..=ö`, `ø..=þ`) -> uppercase (`À..=Ö`, `Ø..=Þ`).
+  safe_bmp_char(cp - 32, orig)
+} else if cp == 223 {
+  // `ß` (`U+00DF`) uppercases to `"SS"`.
+  "SS"
+} else if cp == 181 {
+  // `µ` (`U+00B5`) uppercases to Greek capital Mu `Μ` (`U+039C`).
+  "Μ"
+} else if cp == 255 {
+  // `ÿ` (`U+00FF`) uppercases to `Ÿ` (`U+0178`).
+  "Ÿ"
+} else if cp >= 945 && cp <= 961 || cp >= 963 && cp <= 971 {
+  // Greek lowercase `α..=ρ`, `σ..=ϋ` -> uppercase.
+  safe_bmp_char(cp - 32, orig)
+} else if cp == 962 {
+  // Greek final sigma `ς` -> `Σ`.
+  "Σ"
+} else if cp >= 1072 && cp <= 1103 {
+  // Cyrillic lowercase `а..=я` -> uppercase `А..=Я`.
+  safe_bmp_char(cp - 32, orig)
+} else if cp >= 1104 && cp <= 1119 {
+  // Cyrillic extended lowercase `ѐ..=џ` -> uppercase `Ѐ..=Џ`.
+  safe_bmp_char(cp - 80, orig)
+} else { orig };
+
+/// Uppercases the first Unicode scalar of [w], preserving all remaining characters verbatim.
+///
+/// ## Params
+/// - [w]: Word spelling string.
+///
+/// ## Returns
+/// [w] with its leading character uppercased (matching `prefix.rs::capitalize_first`).
+capitalize_first(w: Utf8String) -> Utf8String {
+  n = w.len();
+  if n == 0 { "" } else {
+    head = w.char_at(0) else #outOfBounds -> "";
+    cp = first_codepoint(head);
+    up = uppercase_scalar(cp, head);
+    if n == 1 then up else up ++ w.slice(1, n)
+  }
+}
+
+/// Generates all prefixed symbol and word spellings for [pdef] applied to [base_syms] and [words], including
+/// `μ`/`µ`/`u` micro symbol variants and camel-cased word spellings (`§4.4`).
+///
+/// ## Params
+/// - [pdef]: Normative prefix definition.
+/// - [base_syms]: Base unit primary/extra/ASCII symbol spellings.
+/// - [words]: Base unit English/eponymous word spellings.
+///
+/// ## Returns
+/// Deterministic list of generated prefixed spellings in declaration order.
+collect_prefix_spellings(pdef: PrefixDef, base_syms: [Utf8String], words: [Utf8String]) -> [Utf8String] {
+  p_syms: [Utf8String] = if pdef.symbol == "μ" then ["μ", "µ", "u"] else [pdef.symbol];
+  // Phase 1: combine each prefix symbol variant with every base symbol.
+  with_syms = loop i {
+    initial .out: [Utf8String] = [];
+    while i < p_syms.len();
+    ps = p_syms[i] else #outOfBounds -> "";
+    out' = loop j {
+      initial .acc = out;
+      while j < base_syms.len();
+      bs = base_syms[j] else #outOfBounds -> "";
+      acc' = acc.push(ps ++ bs);
+    }.acc;
+  }.out;
+  // Phase 2: combine lowercase prefix word with each base word and capitalized form.
+  loop k {
+    initial .out = with_syms;
+    while k < words.len();
+    w = words[k] else #outOfBounds -> "";
+    out1 = out.push(pdef.name ++ w);
+    cap_w = capitalize_first(w);
+    if cap_w != w {
+      out' = out1.push(pdef.name ++ cap_w);
+    } else {
+      out' = out1;
+    };
+  }.out
+}

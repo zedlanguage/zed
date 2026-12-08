@@ -1,0 +1,415 @@
+//! Tuple orchestration (Catalog Entries 2, 3, 4, 7-unpack, and 8-linear) with $O(1)$ coordinate-index lookup
+//! and $O(d)$ single-coordinate component product.
+//!
+//! Mirrors `crates/zed-domains/src/injective/tuple.rs` in pure `SyntaxMode::DotAssign` Zed (delegating
+//! sub-matchers to `tuple_parts.zed` and component partitioning to `tuple_groups.zed`).
+
+import domains.injective.affine_peel.{fill_ints};
+
+import domains.injective.eval_verify.{
+  OptCollision,
+  dropped_or_refuse,
+  opt_collision_none,
+  verify_collision_pair,
+};
+
+import domains.injective.expr_coords.{referenced_active_coords};
+
+import domains.injective.packing_stride.{OptOutcome};
+
+import domains.injective.tuple_groups.{MultiGroup, partition_component_groups};
+
+import domains.injective.tuple_parts.{
+  flatten_tuple,
+  try_euclidean_unpack,
+  try_single_residue,
+  try_tuple_affine_rank,
+  try_tuple_permute,
+  wrap_residue,
+};
+
+import domains.injective.types.{
+  CheckMode,
+  CollisionCounterexample,
+  EdgeInvertibility,
+  InjectivityOutcome,
+  InjectivityWitness,
+  KeyDomain,
+  KeyExpr,
+  WitnessVal,
+  check_mode_wants_collision,
+  edge_invertibility_meet,
+  injectivity_catalog_version,
+};
+
+/// Mutable state threaded through component-group witness accumulation.
+///
+/// ## Fields
+/// - [covered]: Active coordinate coverage bit-vector.
+/// - [used_elems]: Tuple element usage bit-vector.
+/// - [chosen]: Proven sub-witnesses collected for disjoint coordinate groups.
+struct CompAcc { covered: [bool], used_elems: [bool], chosen: [InjectivityWitness] }
+
+/// Lifts a collision on an isolated component sub-expression up to the full tuple [full_expr].
+///
+/// ## Params
+/// - [full_expr]: Enclosing tuple key expression.
+/// - [col]: Component collision counterexample.
+///
+/// ## Returns
+/// Present `OptCollision` if verified against [full_expr], else absent.
+local lift_component_collision(full_expr: KeyExpr, col: CollisionCounterexample) -> OptCollision {
+  k1: [WitnessVal] = match col.first_key { #wTuple(v) -> v, other -> [other] };
+  k2: [WitnessVal] = match col.second_key { #wTuple(v) -> v, other -> [other] };
+  verify_collision_pair(full_expr, k1, k2, col.nearest_entry, col.reason)
+}
+
+/// Attempts to prove one element in [indices] injective over [group_coords], updating [acc], or lifts an
+/// isolated collision back to [expr].
+///
+/// ## Params
+/// - [expr]: Full tuple expression.
+/// - [flat]: Flattened tuple elements.
+/// - [indices]: Candidate element indices referencing [group_coords].
+/// - [group_coords]: Disjoint active coordinate subset.
+/// - [isolated]: `true` when no other tuple element touches [group_coords].
+/// - [domains]: Full source coordinate domains.
+/// - [coord_to_active]: Lookup table `coord -> active_pos`.
+/// - [mode]: Active `CheckMode`.
+/// - [acc]: Accumulated component coverage and witnesses.
+/// - [check_fn]: Recursive active-expression checker callback.
+///
+/// ## Returns
+/// Pair `(next_acc, opt_collision)`.
+local try_group_elems(
+  expr: KeyExpr,
+  flat: [KeyExpr],
+  indices: [int],
+  group_coords: [int],
+  isolated: bool,
+  domains: [KeyDomain],
+  coord_to_active: [int],
+  mode: CheckMode,
+  acc: CompAcc,
+  check_fn: (KeyExpr, [KeyDomain], [int], CheckMode) -> InjectivityOutcome,
+) -> (CompAcc, OptCollision) {
+  sub_mode: CheckMode = if isolated && check_mode_wants_collision(mode) { #full } else { #proveOnly };
+  st = loop i {
+    initial .cur_acc = acc;
+    initial .col = opt_collision_none();
+    initial done = false;
+    while i < indices.len() && !done;
+    ei = indices[i] else #outOfBounds -> 0;
+    elem = flat[ei] else #outOfBounds -> #constInt(n: 0);
+    (next_acc, next_col, next_done) = match check_fn(elem, domains, group_coords, sub_mode) {
+      #proven(w) -> {
+        cov2 = loop j {
+          initial .cv = cur_acc.covered;
+          while j < group_coords.len();
+          c = group_coords[j] else #outOfBounds -> 0;
+          pos = coord_to_active[c] else #outOfBounds -> 0;
+          cv' = cv.set(pos, true) else #outOfBounds -> [];
+        }.cv;
+        used2: [bool] = cur_acc.used_elems.set(ei, true) else #outOfBounds -> [];
+        a2 = CompAcc(covered: cov2, used_elems: used2, chosen: cur_acc.chosen.push(w));
+        (a2, col, true)
+      },
+      #collision(c) -> if isolated {
+        lifted = lift_component_collision(expr, c);
+        if lifted.has then (cur_acc, lifted, true) else (cur_acc, col, false)
+      } else { (cur_acc, col, false) },
+      #refused(_) -> (cur_acc, col, false),
+    };
+    cur_acc' = next_acc;
+    col' = next_col;
+    done' = next_done;
+  };
+  (st.cur_acc, st.col)
+}
+
+/// Finalizes a Catalog Entry 3 `#componentProduct` witness when `>= 2` disjoint groups cover all active
+/// coordinates (wrapping in `#wideningResidue` if unused elements remain).
+///
+/// ## Params
+/// - [acc]: Accumulated component coverage and witnesses.
+/// - [flat]: Flattened tuple elements.
+///
+/// ## Returns
+/// `#matched` with proven Entry 3/4 witness, or `#noMatch`.
+local finalize_component_product(acc: CompAcc, flat: [KeyExpr]) -> OptOutcome {
+  all_cov = loop i {
+    initial .ok = true;
+    while i < acc.covered.len() && ok;
+    if !(acc.covered[i] else #outOfBounds -> false) {
+      ok' = false;
+    };
+  }.ok;
+  if acc.chosen.len() < 2 || !all_cov { #noMatch } else {
+    st = loop i {
+      initial .inv: EdgeInvertibility = #bijective;
+      initial .req = false;
+      while i < acc.chosen.len();
+      (next_inv, next_req) = match acc.chosen[i] {
+        #outOfBounds -> (inv, req),
+        w -> (edge_invertibility_meet(inv, w.invertibility), req || w.requires_collision_atom),
+      };
+      inv' = next_inv;
+      req' = next_req;
+    };
+    all_used = loop i {
+      initial .ok = true;
+      while i < acc.used_elems.len() && ok;
+      if !(acc.used_elems[i] else #outOfBounds -> false) {
+        ok' = false;
+      };
+    }.ok;
+    prod = InjectivityWitness(
+      catalog_version: injectivity_catalog_version(),
+      entry: #componentProduct,
+      invertibility: st.inv,
+      requires_collision_atom: st.req,
+      sub_witnesses: acc.chosen,
+      detail: #dComponentProduct(groups: acc.chosen.len()),
+    );
+    final_w = if all_used then prod else wrap_residue(prod, flat);
+    #matched(outcome: #proven(witness: final_w))
+  }
+}
+
+/// Checks whether every coordinate in [coords] is currently uncovered in [covered].
+///
+/// ## Params
+/// - [coords]: Candidate coordinate subset.
+/// - [covered]: Active coordinate coverage array.
+/// - [coord_to_active]: Lookup table `coord -> active_pos`.
+///
+/// ## Returns
+/// `true` iff no coordinate in [coords] is already covered.
+local all_coords_uncovered(coords: [int], covered: [bool], coord_to_active: [int]) -> bool = loop j {
+  initial .ok = true;
+  while j < coords.len() && ok;
+  c = coords[j] else #outOfBounds -> 0;
+  pos = coord_to_active[c] else #outOfBounds -> 0;
+  if covered[pos] else #outOfBounds -> true {
+    ok' = false;
+  };
+}.ok;
+
+/// Checks whether every coordinate in [coords] is referenced by strictly one tuple element.
+///
+/// ## Params
+/// - [coords]: Candidate coordinate subset.
+/// - [coord_elem_count]: Per-active-position element reference counts.
+/// - [coord_to_active]: Lookup table `coord -> active_pos`.
+///
+/// ## Returns
+/// `true` iff every coordinate in [coords] has count `1`.
+local all_coords_isolated(coords: [int], coord_elem_count: [int], coord_to_active: [int]) -> bool = loop j {
+  initial .ok = true;
+  while j < coords.len() && ok;
+  c = coords[j] else #outOfBounds -> 0;
+  pos = coord_to_active[c] else #outOfBounds -> 0;
+  if (coord_elem_count[pos] else #outOfBounds -> 0) != 1 {
+    ok' = false;
+  };
+}.ok;
+
+/// Runs Phase 2 of Catalog Entry 3 component product over lexicographically sorted multi-groups.
+///
+/// ## Params
+/// - [expr]: Full tuple expression.
+/// - [flat]: Flattened tuple elements.
+/// - [multi_groups]: Lexicographically sorted multi-coordinate groups.
+/// - [coord_elem_count]: Per-active-position element reference counts.
+/// - [domains]: Full coordinate domains.
+/// - [coord_to_active]: Lookup table `coord -> active_pos`.
+/// - [mode]: Active `CheckMode`.
+/// - [acc0]: State produced by Phase 1 (single-coordinate groups).
+/// - [check_fn]: Recursive active-expression checker callback.
+///
+/// ## Returns
+/// `#matched` with proven witness or lifted isolated collision, else `#noMatch`.
+local run_multi_group_phase(
+  expr: KeyExpr,
+  flat: [KeyExpr],
+  multi_groups: [MultiGroup],
+  coord_elem_count: [int],
+  domains: [KeyDomain],
+  coord_to_active: [int],
+  mode: CheckMode,
+  acc0: CompAcc,
+  check_fn: (KeyExpr, [KeyDomain], [int], CheckMode) -> InjectivityOutcome,
+) -> OptOutcome {
+  empty_ints: [int] = [];
+  dummy_g = MultiGroup(coords: empty_ints, indices: empty_ints);
+  s2 = loop gi {
+    initial .acc = acc0;
+    initial .col = opt_collision_none();
+    while gi < multi_groups.len() && !col.has;
+    grp = multi_groups[gi] else #outOfBounds -> dummy_g;
+    if all_coords_uncovered(grp.coords, acc.covered, coord_to_active) {
+      isolated = all_coords_isolated(grp.coords, coord_elem_count, coord_to_active);
+      (acc2, col2) = try_group_elems(
+        expr,
+        flat,
+        grp.indices,
+        grp.coords,
+        isolated,
+        domains,
+        coord_to_active,
+        mode,
+        acc,
+        check_fn,
+      );
+      acc' = acc2;
+      col' = col2;
+    };
+  };
+  if s2.col.has { #matched(outcome: #collision(col: s2.col.col)) } else {
+    finalize_component_product(s2.acc, flat)
+  }
+}
+
+/// Checks Catalog Entry 3 componentwise product across single-coordinate and multi-coordinate disjoint
+/// coordinate partitions.
+///
+/// ## Params
+/// - [expr]: Full tuple expression.
+/// - [flat]: Flattened tuple elements.
+/// - [elem_coords]: Referenced active coordinates per flattened element.
+/// - [domains]: Full source coordinate domains.
+/// - [active]: Sorted active coordinate indices.
+/// - [coord_to_active]: Lookup table `coord -> active_pos`.
+/// - [mode]: Active `CheckMode`.
+/// - [check_fn]: Recursive active-expression checker callback.
+///
+/// ## Returns
+/// `#matched` with proven witness or lifted isolated collision, else `#noMatch`.
+local try_component_product(
+  expr: KeyExpr,
+  flat: [KeyExpr],
+  elem_coords: [[int]],
+  domains: [KeyDomain],
+  active: [int],
+  coord_to_active: [int],
+  mode: CheckMode,
+  check_fn: (KeyExpr, [KeyDomain], [int], CheckMode) -> InjectivityOutcome,
+) -> OptOutcome {
+  parts = partition_component_groups(flat, elem_coords, active.len(), coord_to_active);
+  init_cov = loop i {
+    initial .a: [bool] = [];
+    while i < active.len();
+    a' = a.push(false);
+  }.a;
+  init_used = loop i {
+    initial .a: [bool] = [];
+    while i < flat.len();
+    a' = a.push(false);
+  }.a;
+  acc0 = CompAcc(covered: init_cov, used_elems: init_used, chosen: []);
+  // Phase 1: check all single-coordinate component groups in ascending active-position order.
+  s1 = loop pos {
+    initial .acc = acc0;
+    initial .col = opt_collision_none();
+    while pos < parts.single_elems.len() && !col.has;
+    empty_i: [int] = [];
+    indices: [int] = parts.single_elems[pos] else #outOfBounds -> empty_i;
+    if indices.len() > 0 {
+      c = active[pos] else #outOfBounds -> 0;
+      isolated = (parts.coord_elem_count[pos] else #outOfBounds -> 0) == 1;
+      (acc2, col2) = try_group_elems(
+        expr,
+        flat,
+        indices,
+        [c],
+        isolated,
+        domains,
+        coord_to_active,
+        mode,
+        acc,
+        check_fn,
+      );
+      acc' = acc2;
+      col' = col2;
+    };
+  };
+  if s1.col.has { #matched(outcome: #collision(col: s1.col.col)) } else {
+    run_multi_group_phase(
+      expr,
+      flat,
+      parts.multi_groups,
+      parts.coord_elem_count,
+      domains,
+      coord_to_active,
+      mode,
+      s1.acc,
+      check_fn,
+    )
+  }
+}
+
+/// Orchestrates Catalog Entries 2 (permutation), 7-unpack, 4-residue, 3-component-product, and 8-affine on a
+/// tuple key expression [expr].
+///
+/// ## Params
+/// - [expr]: Tuple key expression.
+/// - [domains]: Full source coordinate domains.
+/// - [active]: Sorted active coordinate indices.
+/// - [mode]: Active `CheckMode`.
+/// - [check_fn]: Recursive active-expression checker callback.
+///
+/// ## Returns
+/// Proven witness, verified collision counterexample, or deterministic refusal.
+check_tuple_expr(
+  expr: KeyExpr,
+  domains: [KeyDomain],
+  active: [int],
+  mode: CheckMode,
+  check_fn: (KeyExpr, [KeyDomain], [int], CheckMode) -> InjectivityOutcome,
+) -> InjectivityOutcome {
+  flat = flatten_tuple(expr);
+  coord_to_active = loop pos {
+    initial .mp = fill_ints(domains.len(), -1);
+    while pos < active.len();
+    c = active[pos] else #outOfBounds -> -1;
+    if c >= 0 && c < mp.len() {
+      mp' = mp.set(c, pos) else #outOfBounds -> [];
+    };
+  }.mp;
+  match try_tuple_permute(flat, active, coord_to_active) {
+    #matched(out) -> out,
+    #noMatch -> match try_euclidean_unpack(flat, domains, active, check_fn) {
+      #matched(out) -> out,
+      #noMatch -> {
+        elem_coords = loop i {
+          initial .acc: [[int]] = [];
+          while i < flat.len();
+          e = flat[i] else #outOfBounds -> #constInt(n: 0);
+          acc' = acc.push(referenced_active_coords(e, active));
+        }.acc;
+        res_single = if flat.len() >= 2 {
+          try_single_residue(flat, elem_coords, domains, active, check_fn)
+        } else { #noMatch };
+        match res_single {
+          #matched(out) -> out,
+          #noMatch -> match try_component_product(
+            expr,
+            flat,
+            elem_coords,
+            domains,
+            active,
+            coord_to_active,
+            mode,
+            check_fn,
+          ) {
+            #matched(out) -> out,
+            #noMatch -> match try_tuple_affine_rank(expr, flat, domains, active, coord_to_active, mode) {
+              #matched(out) -> out,
+              #noMatch -> dropped_or_refuse(expr, domains, active, #tuplePermute, mode),
+            },
+          },
+        }
+      },
+    },
+  }
+}

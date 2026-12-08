@@ -1,0 +1,333 @@
+//! Catalog Entry 6 (contiguous Euclidean modulo) and bare division check (`inner div divisor`).
+//!
+//! Mirrors the Entry 6 and `check_div_alone` sections of `crates/zed-domains/src/injective/packing.rs` in
+//! pure `SyntaxMode::DotAssign` Zed. Generalized mixed-radix Euclidean packing (Entry 7) resides in
+//! `packing_stride.zed`.
+
+import domains.injective.eval.{default_witness_vec, pick_int_in_domain, pick_two_ints_with_diff};
+
+import domains.injective.eval_verify.{
+  constant_collision,
+  dropped_or_refuse,
+  opt_collision_none,
+  set_witness_at,
+  verify_collision_pair,
+};
+
+import domains.injective.types.{
+  CheckMode,
+  InjectivityOutcome,
+  InjectivityRefusal,
+  InjectivityWitness,
+  IntTerm,
+  KeyDomain,
+  KeyExpr,
+  check_mode_wants_collision,
+  injectivity_catalog_version,
+};
+
+import domains.injective.types_ops.{
+  opt_domain_refusal_none,
+  opt_domain_refusal_some,
+  refusal_invalid_constraint,
+};
+
+import domains.shapes.ext_dom.{iv_hi, iv_lo};
+
+import domains.shapes.ext_dom_int.{IntDomain, idom_contains};
+
+import domains.units.ext_num.{floor_div, gcd, rem_euclid};
+
+/// Constructs a proven Catalog Entry 6 (`#contiguousMod`) witness for [modulus].
+///
+/// ## Params
+/// - [modulus]: Strictly positive modulus $p > 0$.
+///
+/// ## Returns
+/// `#proven` outcome carrying `#dContiguousMod`.
+local mod_proven_witness(modulus: int) -> InjectivityOutcome = #proven(
+  witness: InjectivityWitness(
+    catalog_version: injectivity_catalog_version(),
+    entry: #contiguousMod,
+    invertibility: #injective,
+    requires_collision_atom: false,
+    sub_witnesses: [],
+    detail: #dContiguousMod(modulus:),
+  ),
+);
+
+/// Extracts `(slope, offset)` along coordinate [c] from an affine modulo operand [inner].
+///
+/// ## Params
+/// - [inner]: Dividend expression inside `inner mod modulus`.
+/// - [c]: Active coordinate index.
+///
+/// ## Returns
+/// Triple `(ok, a, b)` representing $a \cdot k_c + b$, or `(false, 0, 0)` if non-affine.
+local extract_mod_linear(inner: KeyExpr, c: int) -> (bool, int, int) = match inner {
+  #coord(k) -> if k == c then (true, 1, 0) else (false, 0, 0),
+  #intLinear(terms, offset) -> {
+    slope = loop i {
+      initial .acc = 0;
+      while i < terms.len();
+      t = terms[i] else #outOfBounds -> IntTerm(coord: -1, coeff: 0);
+      if t.coord == c {
+        acc' = acc + t.coeff;
+      };
+    }.acc;
+    (true, slope, offset)
+  },
+  _ -> (false, 0, 0),
+};
+
+/// Checks $(a \cdot x + b) \bmod p$ for exact injectivity over finite element list [elems].
+///
+/// Uses an `O(1)` amortized residue map `seen: int ->? int` to detect the first colliding pair.
+///
+/// ## Params
+/// - [expr]: Full modulo key expression.
+/// - [c]: Active coordinate index.
+/// - [a]: Non-zero integer slope.
+/// - [b]: Additive offset.
+/// - [modulus]: Positive integer modulus $p > 0$.
+/// - [elems]: Sorted finite domain elements.
+/// - [domains]: Full source coordinate domains.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// Proven witness, verified collision on duplicate residue, or refusal.
+local check_mod_finite_set(
+  expr: KeyExpr,
+  c: int,
+  a: int,
+  b: int,
+  modulus: int,
+  elems: [int],
+  domains: [KeyDomain],
+  mode: CheckMode,
+) -> InjectivityOutcome {
+  st = loop i {
+    initial seen: int ->? int = Map();
+    initial .hit = false;
+    initial .prev_x = 0;
+    initial .cur_x = 0;
+    while i < elems.len() && !hit;
+    x = elems[i] else #outOfBounds -> 0;
+    out = rem_euclid(a * x + b, modulus) else #divByZero -> 0;
+    match seen.get(out) {
+      #notFound -> {
+        seen' = seen.set(out, x);
+      },
+      px -> {
+        hit' = true;
+        prev_x' = px;
+        cur_x' = x;
+      },
+    };
+  };
+  if !st.hit { mod_proven_witness(modulus) } else {
+    col = if check_mode_wants_collision(mode) {
+      k1 = set_witness_at(default_witness_vec(domains), c, #wInt(v: st.prev_x));
+      k2 = set_witness_at(default_witness_vec(domains), c, #wInt(v: st.cur_x));
+      verify_collision_pair(expr, k1, k2, #contiguousMod, "distinct keys in finite domain collide modulo `p`")
+    } else { opt_collision_none() };
+    if col.has { #collision(col: col.col) } else {
+      #refused(
+        refusal: InjectivityRefusal(
+          nearest_entry: #contiguousMod,
+          domain_refusal: opt_domain_refusal_none(),
+          reason: "distinct keys in finite domain collide modulo `p`",
+          repair_hint: "refine the key domain or widen with `.group(...)`",
+        ),
+      )
+    }
+  }
+}
+
+/// Checks $(a \cdot x + b) \bmod p$ on a reduced interval-congruence domain [id] using the exact minimal
+/// collision period $m_c \cdot (p / \gcd(|a m_c|, p))$.
+///
+/// ## Params
+/// - [expr]: Full modulo key expression.
+/// - [c]: Active coordinate index.
+/// - [a]: Non-zero integer slope.
+/// - [modulus]: Positive integer modulus $p > 0$.
+/// - [id]: Reduced integer domain without finite-set enumeration.
+/// - [domains]: Full source coordinate domains.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// Proven witness if span $< \text{step}_k$, verified wrap-around collision, or refusal.
+local check_mod_interval(
+  expr: KeyExpr,
+  c: int,
+  a: int,
+  modulus: int,
+  id: IntDomain,
+  domains: [KeyDomain],
+  mode: CheckMode,
+) -> InjectivityOutcome {
+  cong_m = id.congruence.modulus;
+  am = abs(a * cong_m);
+  g = gcd(am, modulus);
+  step_t = floor_div(modulus, g) else #divByZero -> 1;
+  step_k = cong_m * step_t;
+  fits = match iv_lo(id.interval) {
+    #finite(lo) -> match iv_hi(id.interval) { #finite(hi) -> hi - lo < step_k, _ -> false },
+    _ -> false,
+  };
+  if fits { mod_proven_witness(modulus) } else {
+    col = if check_mode_wants_collision(mode) {
+      dom = domains[c] else #outOfBounds -> #unbounded;
+      pair = pick_two_ints_with_diff(dom, step_k);
+      if pair.has {
+        k1 = set_witness_at(default_witness_vec(domains), c, #wInt(v: pair.a));
+        k2 = set_witness_at(default_witness_vec(domains), c, #wInt(v: pair.b));
+        verify_collision_pair(
+          expr,
+          k1,
+          k2,
+          #contiguousMod,
+          "domain span exceeds modulo period `p`, causing wrap-around collision",
+        )
+      } else { opt_collision_none() }
+    } else { opt_collision_none() };
+    if col.has { #collision(col: col.col) } else {
+      #refused(
+        refusal: InjectivityRefusal(
+          nearest_entry: #contiguousMod,
+          domain_refusal: opt_domain_refusal_none(),
+          reason: "cannot prove key domain fits within a contiguous window of length `<= p`",
+          repair_hint: "refine the key domain to an interval of length `<= p` "
+            ++ "or widen with `.group(...)`",
+        ),
+      )
+    }
+  }
+}
+
+/// Checks Catalog Entry 6 (`inner mod modulus` over a contiguous window of length $\le p$).
+///
+/// ## Params
+/// - [expr]: Full `#modExpr` key expression.
+/// - [inner]: Dividend expression.
+/// - [modulus]: Integer modulus (must satisfy `modulus > 0`).
+/// - [domains]: Full source coordinate domains.
+/// - [active]: Active non-singleton coordinate indices.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// Proven Entry 6 witness, verified wrap-around/constant collision, or deterministic refusal.
+check_contiguous_mod(
+  expr: KeyExpr,
+  inner: KeyExpr,
+  modulus: int,
+  domains: [KeyDomain],
+  active: [int],
+  mode: CheckMode,
+) -> InjectivityOutcome = if modulus <= 0 {
+  #refused(
+    refusal: InjectivityRefusal(
+      nearest_entry: #contiguousMod,
+      domain_refusal: opt_domain_refusal_some(
+        refusal_invalid_constraint("modulo witness requires a strictly positive modulus `p > 0`"),
+      ),
+      reason: "non-positive modulus is invalid for contiguous modulo",
+      repair_hint: "use a positive integer modulus `p >= 1`",
+    ),
+  )
+} else if active.len() != 1 { dropped_or_refuse(expr, domains, active, #contiguousMod, mode) } else {
+  c = active[0] else #outOfBounds -> -1;
+  dom = domains[c] else #outOfBounds -> #unbounded;
+  match dom {
+    #intDom(id) -> {
+      (ok_lin, a, b) = extract_mod_linear(inner, c);
+      if !ok_lin {
+        #refused(
+          refusal: InjectivityRefusal(
+            nearest_entry: #contiguousMod,
+            domain_refusal: opt_domain_refusal_none(),
+            reason: "modulo operand is not an affine integer expression",
+            repair_hint: "use `k mod p` over an interval of length `<= p`, " ++ "or widen with `.group(...)`",
+          ),
+        )
+      } else if a == 0 {
+        constant_collision(
+          expr,
+          domains,
+          [c],
+          #contiguousMod,
+          "constant expression modulo `p` maps every input key to the same residue",
+          mode,
+        )
+      } else if id.finite.has {
+        check_mod_finite_set(expr, c, a, b, modulus, id.finite.elems, domains, mode)
+      } else { check_mod_interval(expr, c, a, modulus, id, domains, mode) }
+    },
+    _ -> #refused(
+      refusal: InjectivityRefusal(
+        nearest_entry: #contiguousMod,
+        domain_refusal: opt_domain_refusal_none(),
+        reason: "contiguous modulo requires an integer key domain",
+        repair_hint: "narrow the key domain to an integer range of length `<= p`",
+      ),
+    ),
+  }
+};
+
+/// Checks bare `inner div divisor` (bijective via [check_fn] only when `divisor == 1`, synthesizing an
+/// adjacent-key collision for `k div W` when `W > 1`).
+///
+/// ## Params
+/// - [expr]: Full `#divExpr` key expression.
+/// - [inner]: Dividend subexpression.
+/// - [divisor]: Integer divisor $W$.
+/// - [domains]: Full source coordinate domains.
+/// - [active]: Active non-singleton coordinate indices.
+/// - [mode]: Active `CheckMode`.
+/// - [check_fn]: Recursive active-expression checker callback.
+///
+/// ## Returns
+/// Proven witness (for `divisor == 1`), verified collision, or deterministic refusal.
+check_div_alone(
+  expr: KeyExpr,
+  inner: KeyExpr,
+  divisor: int,
+  domains: [KeyDomain],
+  active: [int],
+  mode: CheckMode,
+  check_fn: (KeyExpr, [KeyDomain], [int], CheckMode) -> InjectivityOutcome,
+) -> InjectivityOutcome = if divisor == 1 { check_fn(inner, domains, active, mode) } else {
+  a0 = active[0] else #outOfBounds -> -1;
+  col = if check_mode_wants_collision(mode) && divisor > 1 && active.len() == 1 {
+    match inner {
+      #coord(c) -> if c == a0 {
+        dom = domains[c] else #outOfBounds -> #unbounded;
+        match dom {
+          #intDom(id) -> {
+            x1 = pick_int_in_domain(id);
+            x2 = x1 + 1;
+            q1 = floor_div(x1, divisor) else #divByZero -> 0;
+            q2 = floor_div(x2, divisor) else #divByZero -> 1;
+            if idom_contains(id, x2) && q1 == q2 {
+              k1 = set_witness_at(default_witness_vec(domains), c, #wInt(v: x1));
+              k2 = set_witness_at(default_witness_vec(domains), c, #wInt(v: x2));
+              verify_collision_pair(
+                expr,
+                k1,
+                k2,
+                #euclideanPackUnpack,
+                "integer division by `W > 1` merges adjacent keys " ++ "without retaining `k mod W`",
+              )
+            } else { opt_collision_none() }
+          },
+          _ -> opt_collision_none(),
+        }
+      } else { opt_collision_none() },
+      _ -> opt_collision_none(),
+    }
+  } else { opt_collision_none() };
+  if col.has { #collision(col: col.col) } else {
+    dropped_or_refuse(expr, domains, active, #euclideanPackUnpack, mode)
+  }
+};

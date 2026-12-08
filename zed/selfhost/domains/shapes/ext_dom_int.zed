@@ -1,0 +1,342 @@
+//! Shared Layer-1 integer reduced-product domain adapter ([Congruence], [FiniteSet], [IntDomain]) matching
+//! `crates/zed-domains/src/{congruence,finite_set,product}.rs`.
+//!
+//! Split cleanly from `ext_dom.zed` to stay strictly below 500 LOC per file.
+
+import domains.shapes.ext_dom.{
+  Bound,
+  DomainRefusal,
+  Interval,
+  iv_as_singleton,
+  iv_closed,
+  iv_contains,
+  iv_from_ints,
+  iv_is_empty,
+  iv_meet,
+  iv_singleton,
+  iv_top,
+  refusal_modulus_overflow,
+};
+
+import domains.units.ext_num.{egcd, floor_div, gcd, lcm_checked, rem_euclid};
+
+import domains.units.ext_rat.{Rat};
+
+/// Exact integer congruence $x \equiv \text{residue} \pmod{\text{modulus}}$ (`modulus == 0` encodes singleton
+/// `{residue}`; `modulus == 1` encodes top $\mathbb{Z}$).
+///
+/// ## Fields
+/// - [residue]: Canonical residue ($0 \le \text{residue} < \text{modulus}$ when $\text{modulus} > 0$).
+/// - [modulus]: Non-negative modulus (`0` singleton, `1` top).
+struct Congruence { residue: int, modulus: int }
+
+/// Top congruence $\mathbb{Z}$ ($0 \pmod 1$).
+///
+/// ## Returns
+/// `Congruence(residue: 0, modulus: 1)`.
+cong_top() -> Congruence = Congruence(residue: 0, modulus: 1);
+
+/// Exact singleton congruence $\{c\}$ ($c \pmod 0$).
+///
+/// ## Params
+/// - [c]: Exact integer value.
+///
+/// ## Returns
+/// `Congruence(residue: c, modulus: 0)`.
+cong_singleton(c: int) -> Congruence = Congruence(residue: c, modulus: 0);
+
+/// Canonical congruence $r \pmod m$ (`m >= 0`).
+///
+/// ## Params
+/// - [r]: Raw residue.
+/// - [m]: Non-negative modulus (`0` yields singleton `{r}`).
+///
+/// ## Returns
+/// Canonical [Congruence].
+cong_new(r: int, m: int) -> Congruence = if m <= 0 { Congruence(residue: r, modulus: 0) } else {
+  Congruence(residue: rem_euclid(r, m) else _ -> 0, modulus: m)
+};
+
+/// Returns `true` iff integer [x] satisfies congruence [c].
+///
+/// ## Params
+/// - [c]: Congruence constraint.
+/// - [x]: Candidate integer.
+///
+/// ## Returns
+/// `true` when $x \equiv c.\text{residue} \pmod{c.\text{modulus}}$.
+cong_contains(c: Congruence, x: int) -> bool = if c.modulus == 0 { x == c.residue } else {
+  (rem_euclid(x, c.modulus) else _ -> -1) == c.residue
+};
+
+/// Exact congruence join $a \sqcup b$.
+///
+/// ## Params
+/// - [a]: Left congruence.
+/// - [b]: Right congruence.
+///
+/// ## Returns
+/// Least upper bound congruence.
+cong_join(a: Congruence, b: Congruence) -> Congruence {
+  m = gcd(gcd(a.modulus, b.modulus), abs(a.residue - b.residue));
+  cong_new(a.residue, m)
+}
+
+/// Exact CRT congruence meet $a \sqcap b$ with `max_bits` modulus guard.
+///
+/// ## Params
+/// - [a]: First congruence.
+/// - [b]: Second congruence.
+/// - [max_bits]: Maximum permitted combined modulus bit-width.
+///
+/// ## Returns
+/// Combined [Congruence], [#empty] if inconsistent, or `DomainRefusal` on modulus overflow.
+cong_meet_bounded(a: Congruence, b: Congruence, max_bits: int) -> Congruence
+  | #empty
+  | DomainRefusal = if a.modulus == 0 { if cong_contains(b, a.residue) then a else #empty } else if b.modulus
+  == 0 { if cong_contains(a, b.residue) then b else #empty } else {
+  e = egcd(a.modulus, b.modulus);
+  diff = b.residue - a.residue;
+  if (rem_euclid(diff, e.g) else _ -> 1) != 0 { #empty } else {
+    match lcm_checked(a.modulus, b.modulus, max_bits) {
+      #overflow -> refusal_modulus_overflow(max_bits),
+      l -> {
+        m2_red = floor_div(b.modulus, e.g) else _ -> 1;
+        k_raw = (floor_div(diff, e.g) else _ -> 0) * e.x;
+        k = rem_euclid(k_raw, m2_red) else _ -> 0;
+        x = rem_euclid(a.residue + a.modulus * k, l) else _ -> 0;
+        Congruence(residue: x, modulus: l)
+      },
+    }
+  }
+};
+
+/// Canonical sorted deduplicated finite integer set matching `crates/zed-domains/src/finite_set.rs`.
+///
+/// ## Fields
+/// - [elems]: Strictly ascending array of integers.
+struct FiniteSet { elems: [int] }
+
+/// Exact singleton finite set $\{v\}$.
+///
+/// ## Params
+/// - [v]: Integer element.
+///
+/// ## Returns
+/// `FiniteSet(elems: [v])`.
+fset_singleton(v: int) -> FiniteSet = FiniteSet(elems: [v]);
+
+/// Binary-search membership test in $O(\log |s|)$ time.
+///
+/// ## Params
+/// - [s]: Canonical sorted finite set.
+/// - [x]: Candidate integer.
+///
+/// ## Returns
+/// `true` iff [x] appears in [s].
+fset_contains(s: FiniteSet, x: int) -> bool = loop {
+  initial lo = 0;
+  initial hi = s.elems.len();
+  initial .found = false;
+  while lo < hi && !found;
+  mid = (lo + hi) div 2;
+  v = s.elems[mid] else _ -> 0;
+  if v == x {
+    found' = true;
+  } else if v < x {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+}.found;
+
+/// Optional exact finite integer set (always boxed consistently across call boundaries).
+///
+/// ## Fields
+/// - [has]: `true` when [elems] holds an exact finite element set.
+/// - [elems]: Strictly ascending array of integers when [has] is `true`.
+struct OptFiniteSet { has: bool, elems: [int] }
+
+/// Absent finite set (`None`).
+///
+/// ## Returns
+/// `OptFiniteSet(has: false, elems: [])`.
+opt_fset_none() -> OptFiniteSet = OptFiniteSet(has: false, elems: []);
+
+/// Present finite set wrapping [fs].
+///
+/// ## Params
+/// - [fs]: Non-empty canonical [FiniteSet].
+///
+/// ## Returns
+/// `OptFiniteSet(has: true, elems: fs.elems)`.
+opt_fset_some(fs: FiniteSet) -> OptFiniteSet = OptFiniteSet(has: true, elems: fs.elems);
+
+/// Mutually tightened non-empty integer domain (`Interval x Congruence x Option<FiniteSet>`).
+///
+/// Mirrors `crates/zed-domains/src/product.rs::IntDomain`.
+///
+/// ## Fields
+/// - [interval]: Tightened interval component (never `#empty`).
+/// - [congruence]: Tightened congruence component.
+/// - [finite]: Optional exact finite set of elements.
+struct IntDomain { interval: Interval, congruence: Congruence, finite: OptFiniteSet }
+
+/// Top integer domain $\mathbb{Z}$.
+///
+/// ## Returns
+/// Unbounded [IntDomain].
+idom_top() -> IntDomain = IntDomain(interval: iv_top(), congruence: cong_top(), finite: opt_fset_none());
+
+/// Exact singleton integer domain $\{n\}$.
+///
+/// ## Params
+/// - [n]: Exact integer.
+///
+/// ## Returns
+/// Singleton [IntDomain].
+idom_singleton(n: int) -> IntDomain = IntDomain(
+  interval: iv_singleton(n),
+  congruence: cong_singleton(n),
+  finite: opt_fset_some(fset_singleton(n)),
+);
+
+/// Tightens closed interval endpoints `[lo, hi]` to nearest integers satisfying `congruence`.
+///
+/// ## Params
+/// - [lo]: Lower bound.
+/// - [hi]: Upper bound.
+/// - [congruence]: Active congruence constraint.
+///
+/// ## Returns
+/// Granger-reduced `Interval`.
+local granger_reduce_bounds(lo: Bound, hi: Bound, congruence: Congruence) -> Interval = if congruence.modulus
+  == 0 { iv_meet(iv_closed(lo, hi), iv_singleton(congruence.residue)) } else {
+  m = congruence.modulus;
+  r = congruence.residue;
+  new_lo = match lo {
+    #finite(a) -> {
+      rem = rem_euclid(a - r, m) else _ -> 0;
+      if rem == 0 then #finite(v: a) else #finite(v: a + (m - rem))
+    },
+    other -> other,
+  };
+  new_hi = match hi {
+    #finite(b) -> {
+      rem = rem_euclid(b - r, m) else _ -> 0;
+      #finite(v: b - rem)
+    },
+    other -> other,
+  };
+  iv_closed(new_lo, new_hi)
+};
+
+/// Filters a finite set [fs] against tightened [iv] and [cg], tightening all three components.
+///
+/// ## Params
+/// - [iv]: Reduced non-empty interval.
+/// - [cg]: Reduced congruence.
+/// - [fs]: Candidate finite set.
+///
+/// ## Returns
+/// Tightened non-empty [IntDomain] or `#empty`.
+local reduce_with_finite(iv: Interval, cg: Congruence, fs: FiniteSet) -> IntDomain | #empty {
+  kept = loop i {
+    initial .acc: [int] = [];
+    while i < fs.elems.len();
+    x = fs.elems[i] else _ -> 0;
+    if iv_contains(iv, x) && cong_contains(cg, x) {
+      acc' = acc.push(x);
+    };
+  }.acc;
+  if kept.len() == 0 { #empty } else {
+    mn = kept[0] else _ -> 0;
+    mx = kept[kept.len() - 1] else _ -> mn;
+    fc = loop i {
+      initial .c = cong_singleton(mn);
+      while i < kept.len();
+      c' = cong_join(c, cong_singleton(kept[i] else _ -> mn));
+    }.c;
+    IntDomain(interval: iv_from_ints(mn, mx), congruence: fc, finite: OptFiniteSet(has: true, elems: kept))
+  }
+}
+
+/// Mutually reduces [interval], [congruence], and optional [finite], returning `#empty` if empty.
+///
+/// ## Params
+/// - [interval]: Candidate interval.
+/// - [congruence]: Candidate congruence.
+/// - [finite]: Optional candidate finite set.
+///
+/// ## Returns
+/// Tightened non-empty [IntDomain], or `#empty`.
+idom_reduce(interval: Interval, congruence: Congruence, finite: OptFiniteSet) -> IntDomain
+  | #empty = match interval {
+  #empty -> #empty,
+  #range(lo, hi) -> {
+    reduced_iv = granger_reduce_bounds(lo, hi, congruence);
+    if iv_is_empty(reduced_iv) { #empty } else {
+      tight_cong = match iv_as_singleton(reduced_iv) { #none -> congruence, v -> cong_singleton(v) };
+      if !finite.has {
+        fin = match iv_as_singleton(reduced_iv) {
+          #none -> opt_fset_none(),
+          v -> opt_fset_some(fset_singleton(v)),
+        };
+        IntDomain(interval: reduced_iv, congruence: tight_cong, finite: fin)
+      } else { reduce_with_finite(reduced_iv, tight_cong, FiniteSet(elems: finite.elems)) }
+    }
+  },
+};
+
+/// Builds a non-empty [IntDomain] from a non-empty `Interval`, or `#empty` if empty.
+///
+/// ## Params
+/// - [iv]: Interval.
+///
+/// ## Returns
+/// Tightened [IntDomain] or `#empty`.
+idom_from_interval(iv: Interval) -> IntDomain | #empty = idom_reduce(iv, cong_top(), opt_fset_none());
+
+/// Returns `true` iff integer [x] belongs to [d].
+///
+/// ## Params
+/// - [d]: Integer domain.
+/// - [x]: Candidate integer.
+///
+/// ## Returns
+/// Membership truth value.
+idom_contains(d: IntDomain, x: int) -> bool = if d.finite.has {
+  fset_contains(FiniteSet(elems: d.finite.elems), x)
+} else { iv_contains(d.interval, x) && cong_contains(d.congruence, x) };
+
+/// Exact relational comparison operator matching `crates/zed-domains/src/constraint.rs::CmpOp`.
+///
+/// ## Variants
+/// - [#lt]: Strict less-than `<`.
+/// - [#le]: Less-than-or-equal `<=`.
+/// - [#eq]: Equality `==`.
+/// - [#ne]: Disequality `!=`.
+/// - [#ge]: Greater-than-or-equal `>=`.
+/// - [#gt]: Strict greater-than `>`.
+type CmpOp = #lt | #le | #eq | #ne | #ge | #gt;
+
+/// Dense variable identifier for relational solvers (`VarId`).
+///
+/// ## Fields
+/// - [raw]: Zero-based dense variable index.
+struct VarId { raw: int }
+
+/// Single linear term `coeff * var` in a [LinearConstraint].
+///
+/// ## Fields
+/// - [var]: Variable identifier.
+/// - [coeff]: Exact rational coefficient.
+struct LinearTerm { var: VarId, coeff: Rat }
+
+/// Exact linear constraint $\sum c_i v_i \;\text{op}\; \text{rhs}$.
+///
+/// ## Fields
+/// - [terms]: Non-zero linear terms.
+/// - [op]: Comparison operator.
+/// - [rhs]: Exact rational right-hand side.
+struct LinearConstraint { terms: [LinearTerm], op: CmpOp, rhs: Rat }

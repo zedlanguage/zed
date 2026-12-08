@@ -1,0 +1,311 @@
+//! Top-level memoized DFS alias expansion, `UnitText` resolution, `#base` vector expansion, and $O(t \log t)$
+//! lookalike collision verification (`§4.2`–`§4.6`, `§4.8`).
+//!
+//! Mirrors the public entry points of `crates/zed-domains/src/units/expand.rs` and
+//! `registry.rs::verify_lookalike_collision_free` in pure `DotAssign` Zed.
+
+import domains.units.base_exp.{BaseExpansion};
+
+import domains.units.def.{opt_sym_id_some};
+
+import domains.units.expand_dfs.{NodeKey, dfs_expand_from};
+
+import domains.units.expand_eval.{
+  UnitResolveResult,
+  reg_eval_parsed_text,
+  reg_expand_unit_to_base,
+  reg_expand_vec_to_base,
+};
+
+import domains.units.ext_intern.{StringInterner, interner_intern, str_cmp};
+
+import domains.units.ext_num.{ord_then};
+
+import domains.units.parse.{parse_unit_text};
+
+import domains.units.parse_num.{fold_unit_lookalikes};
+
+import domains.units.registry.{UnitRegistry, reg_target_unit};
+
+import domains.units.types.{Unit, UnitError, unit_eq, unit_one};
+
+import domains.units.vec.{UnitVec};
+
+/// Result of expanding a `UnitRegistry` or verifying lookalike collision-freedom.
+///
+/// ## Variants
+/// - [#ok]: Expanded registry and updated string interner.
+type ExpandResult = #ok(reg: UnitRegistry, interner: StringInterner) | UnitError;
+
+/// Result of resolving a `UnitText` string into its canonical `Unit`.
+///
+/// ## Variants
+/// - [#ok]: Expanded registry, updated interner, and canonical `Unit`.
+type ResolveTextResult = #ok(reg: UnitRegistry, interner: StringInterner, unit: Unit) | UnitError;
+
+/// Result of resolving a `UnitText` string into both `Unit` and full `BaseExpansion`.
+///
+/// ## Variants
+/// - [#ok]: Expanded registry, updated interner, and `UnitResolveResult`.
+type ResolveFullResult = #ok(reg: UnitRegistry, interner: StringInterner, res: UnitResolveResult) | UnitError;
+
+/// Internal row used by the $O(t \log t)$ lookalike collision audit.
+///
+/// ## Fields
+/// - [folded]: Lookalike-folded spelling key.
+/// - [spelling]: Original registered spelling string.
+/// - [unit]: Resolved canonical `Unit` for [spelling].
+struct LookalikeRow { folded: Utf8String, spelling: Utf8String, unit: Unit }
+
+/// Allocates a zero-filled `[int]` array of length [n].
+///
+/// ## Params
+/// - [n]: Length of array.
+///
+/// ## Returns
+/// Array of [n] zeros.
+local zero_states(n: int) -> [int] = loop i {
+  initial .acc: [int] = [];
+  while i < n;
+  acc' = acc.push(0);
+}.acc;
+
+/// Runs iterative $O(|\text{decls}| + |\text{spellings}|)$ memoized DFS alias expansion across all registered
+/// declarations and `UnitSpelling` entries, rejecting cycles with the full cycle chain (`§4.3`).
+///
+/// ## Params
+/// - [reg]: Registry to expand.
+/// - [interner]: String interner (interns `"ratio"` and any declaration `#kind` atoms).
+///
+/// ## Returns
+/// `#ok(reg:, interner:)` or `UnitError`.
+reg_ensure_expanded(reg: UnitRegistry, interner: StringInterner) -> ExpandResult = if reg.expanded {
+  #ok(reg:, interner:)
+} else {
+  (it0, ratio_sym) = interner_intern(interner, "ratio");
+  r0 = reg with { ratio_kind = opt_sym_id_some(ratio_sym) };
+  n_decls = r0.decls.len();
+  n_spell = r0.spelling_exprs.len();
+  // Phase 1: expand every declaration node.
+  p1 = loop i {
+    initial .r = r0;
+    initial .it = it0;
+    initial .ds = zero_states(n_decls);
+    initial .ss = zero_states(n_spell);
+    initial .err: UnitError | #none = #none;
+    initial has_err = false;
+    while i < n_decls && !has_err;
+    if (ds[i] else #outOfBounds -> 0) == 0 {
+      match dfs_expand_from(r, NodeKey(is_spelling: false, idx: i), ds, ss, it) {
+        #ok(r1, it1, ds1, ss1) -> {
+          r' = r1;
+          it' = it1;
+          ds' = ds1;
+          ss' = ss1;
+        },
+        e -> {
+          err' = e;
+          has_err' = true;
+        },
+      };
+    };
+  };
+  match p1.err {
+    #none -> {
+      // Phase 2: expand every `UnitSpelling` expression node.
+      p2 = loop j {
+        initial .r = p1.r;
+        initial .it = p1.it;
+        initial .ds = p1.ds;
+        initial .ss = p1.ss;
+        initial .err: UnitError | #none = #none;
+        initial has_err = false;
+        while j < n_spell && !has_err;
+        if (ss[j] else #outOfBounds -> 0) == 0 {
+          match dfs_expand_from(r, NodeKey(is_spelling: true, idx: j), ds, ss, it) {
+            #ok(r1, it1, ds1, ss1) -> {
+              r' = r1;
+              it' = it1;
+              ds' = ds1;
+              ss' = ss1;
+            },
+            e -> {
+              err' = e;
+              has_err' = true;
+            },
+          };
+        };
+      };
+      match p2.err { #none -> #ok(reg: p2.r with { expanded = true }, interner: p2.it), e -> e }
+    },
+    e -> e,
+  }
+};
+
+/// Parses and resolves a `UnitText` string into both its canonical `Unit` and its full `BaseExpansion`
+/// (`§4.1`–`§4.6`).
+///
+/// ## Params
+/// - [reg]: Unit registry (auto-expanded if needed).
+/// - [text]: Compile-time `UnitText` string.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `#ok(reg:, interner:, res:)` or `UnitError`.
+reg_resolve_text_full(
+  reg: UnitRegistry,
+  text: Utf8String,
+  interner: StringInterner,
+) -> ResolveFullResult = match reg_ensure_expanded(reg, interner) {
+  #ok(r1, it1) -> match parse_unit_text(text) {
+    #ok(parsed) -> match reg_eval_parsed_text(r1, parsed, it1) {
+      #ok(it2, res) -> #ok(reg: r1, interner: it2, res:),
+      err -> err,
+    },
+    err -> err,
+  },
+  err -> err,
+};
+
+/// Parses and resolves a `UnitText` string into its canonical `Unit` (`§4.1`–`§4.6`).
+///
+/// ## Params
+/// - [reg]: Unit registry (auto-expanded if needed).
+/// - [text]: Compile-time `UnitText` string.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `#ok(reg:, interner:, unit:)` or `UnitError`.
+reg_resolve_text(
+  reg: UnitRegistry,
+  text: Utf8String,
+  interner: StringInterner,
+) -> ResolveTextResult = match reg_resolve_text_full(reg, text, interner) {
+  #ok(r1, it1, res) -> #ok(reg: r1, interner: it1, unit: res.unit),
+  err -> err,
+};
+
+/// Re-exports `reg_expand_vec_to_base` for single-module consumer imports (`units_affine/*`).
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [vec]: Coordinate exponent vector.
+///
+/// ## Returns
+/// Full `#base` `BaseExpansion`.
+expand_vec_to_base(reg: UnitRegistry, vec: UnitVec) -> BaseExpansion = reg_expand_vec_to_base(reg, vec);
+
+/// Re-exports `reg_expand_unit_to_base` for single-module consumer imports.
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [unit]: Resolved unit.
+///
+/// ## Returns
+/// Full `#base` `BaseExpansion`.
+expand_unit_to_base(reg: UnitRegistry, unit: Unit) -> BaseExpansion = reg_expand_unit_to_base(reg, unit);
+
+/// Merges two sorted [LookalikeRow] slices by `(folded, spelling)` ascending.
+///
+/// ## Params
+/// - [left]: Sorted left slice.
+/// - [right]: Sorted right slice.
+///
+/// ## Returns
+/// Merged sorted array.
+local merge_lookalike_rows(left: [LookalikeRow], right: [LookalikeRow]) -> [LookalikeRow] {
+  nl = left.len();
+  nr = right.len();
+  dummy = LookalikeRow(folded: "", spelling: "", unit: unit_one());
+  st = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [LookalikeRow] = [];
+    while i < nl && j < nr;
+    le = left[i] else #outOfBounds -> dummy;
+    re = right[j] else #outOfBounds -> dummy;
+    ord = ord_then(str_cmp(le.folded, re.folded), str_cmp(le.spelling, re.spelling));
+    if ord != #gt {
+      out' = out.push(le);
+      i' = i + 1;
+    } else {
+      out' = out.push(re);
+      j' = j + 1;
+    };
+  };
+  tail_l = loop {
+    initial k = st.i;
+    initial .out = st.out;
+    while k < nl;
+    out' = out.push(left[k] else #outOfBounds -> dummy);
+    k' = k + 1;
+  }.out;
+  loop {
+    initial k = st.j;
+    initial .out = tail_l;
+    while k < nr;
+    out' = out.push(right[k] else #outOfBounds -> dummy);
+    k' = k + 1;
+  }.out
+}
+
+/// Deterministic $O(t \log t)$ merge sort of [LookalikeRow] entries by `(folded, spelling)`.
+///
+/// ## Params
+/// - [rows]: Unsorted rows.
+///
+/// ## Returns
+/// Sorted rows.
+local sort_lookalike_rows(rows: [LookalikeRow]) -> [LookalikeRow] {
+  n = rows.len();
+  if n <= 1 { rows } else {
+    mid = n div 2;
+    merge_lookalike_rows(sort_lookalike_rows(rows.slice(0, mid)), sort_lookalike_rows(rows.slice(mid, n)))
+  }
+}
+
+/// Verifies in $O(t \log t)$ time that no two registered spellings folding to the same Unicode lookalike
+/// string resolve to distinct semantic units (`§4.4` rule 3).
+///
+/// ## Params
+/// - [reg]: Unit registry (auto-expanded if needed).
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `#ok(reg:, interner:)` when collision-free, or `#spellingCollision`.
+reg_verify_lookalike_collision_free(
+  reg: UnitRegistry,
+  interner: StringInterner,
+) -> ExpandResult = match reg_ensure_expanded(reg, interner) {
+  #ok(r1, it1) -> {
+    keys = r1.spelling_keys;
+    raw_rows = loop i {
+      initial .acc: [LookalikeRow] = [];
+      while i < keys.len();
+      sp = keys[i] else #outOfBounds -> "";
+      next_acc = match r1.spellings.get(sp) {
+        #notFound -> acc,
+        target -> match reg_target_unit(r1, target) {
+          #none -> acc,
+          u -> acc.push(LookalikeRow(folded: fold_unit_lookalikes(sp), spelling: sp, unit: u)),
+        },
+      };
+      acc' = next_acc;
+    }.acc;
+    sorted = sort_lookalike_rows(raw_rows);
+    dummy = LookalikeRow(folded: "", spelling: "", unit: unit_one());
+    err = loop i {
+      initial .found: UnitError | #none = #none;
+      initial has_err = false;
+      while i + 1 < sorted.len() && !has_err;
+      a = sorted[i] else #outOfBounds -> dummy;
+      b = sorted[i + 1] else #outOfBounds -> dummy;
+      if a.folded == b.folded && !unit_eq(a.unit, b.unit) {
+        found' = #spellingCollision(spelling: a.folded, first: a.spelling, second: b.spelling);
+        has_err' = true;
+      };
+    }.found;
+    match err { #none -> #ok(reg: r1, interner: it1), e -> e }
+  },
+  err -> err,
+};

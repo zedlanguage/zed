@@ -1,0 +1,377 @@
+//! Core operator types and algebraic/bitwise unit transfer helpers (`§4.1`, `§4.8`, `§4.10`).
+//!
+//! Mirrors the type definitions and linear/algebraic operator rules of `crates/zed-domains/src/units/ops.rs`,
+//! split from `ops.zed` so every module stays strictly under the 500 LOC ceiling.
+
+import domains.units.def.{UnitOpContext};
+
+import domains.units.ext_intern.{SymId};
+
+import domains.units.ext_num.{int_to_dec};
+
+import domains.units.ext_rat.{Rat, rat_zero};
+
+import domains.units.prefix.{OptInt};
+
+import domains.units.types.{
+  LogBase,
+  Unit,
+  UnitError,
+  opt_sym_eq,
+  unit_is_dimensionless_unkinded,
+  unit_is_linear,
+  unit_is_point,
+  unit_linear,
+  unit_one,
+};
+
+import domains.units.vec.{uvec_div, uvec_eq, uvec_is_one, uvec_mul, uvec_pow, uvec_sqrt};
+
+/// Optional exact rational wrapper for compile-time constant exponents in `#pow`.
+///
+/// ## Fields
+/// - [has]: `true` when [val] carries a statically known rational exponent.
+/// - [val]: Exponent payload (`0` when absent).
+struct OptRat { has: bool, val: Rat }
+
+/// Constructs an absent [OptRat].
+///
+/// ## Returns
+/// `OptRat(has: false, val: rat_zero())`.
+opt_rat_none() -> OptRat = OptRat(has: false, val: rat_zero());
+
+/// Constructs a present [OptRat] wrapping [val].
+///
+/// ## Params
+/// - [val]: Static rational exponent.
+///
+/// ## Returns
+/// `OptRat(has: true, val:)`.
+opt_rat_some(val: Rat) -> OptRat = OptRat(has: true, val:);
+
+/// Operations governed by the `§4.1` and `§4.8` linear unit transfer table.
+///
+/// ## Variants
+/// - [#mul]: Binary multiplication `a * b`.
+/// - [#div]: Binary exact/float division `a / b`.
+/// - [#intDiv]: Binary integer division `a div b`.
+/// - [#pow]: Exponentiation `x ^ e` with optional compile-time rational `const_exp`.
+/// - [#sqrt]: Square root `sqrt(x)`.
+/// - [#add]: Addition `a + b`.
+/// - [#sub]: Subtraction `a - b`.
+/// - [#minMax]: `min`, `max`, `mod`, `floatMod`, `gcd`, `hypot`, `clamp`.
+/// - [#fma]: Fused multiply-add `fma(a, b, c)` (same rule as `a * b + c`).
+/// - [#cmp]: Same-unit comparison -> unitless `1`.
+/// - [#neg]: Unary negation `-x` or absolute value `abs(x)`.
+/// - [#roundOrCast]: Rounding (`floor`, `ceil`, `round`, `trunc`, `awayFromZero`) or cast.
+/// - [#shift]: Bit shift `shl(x, k)` / `shr(x, k)`.
+/// - [#bitwise]: Bitwise operators (`bitAnd`, `bitOr`, `bitXor`, `popcount`, ...).
+/// - [#trig]: Forward trigonometric functions `sin`, `cos`, `tan`.
+/// - [#invTrig]: Inverse trigonometric functions `asin`, `acos`, `atan`.
+/// - [#atan2]: Two-argument arctangent `atan2(y, x)`.
+/// - [#exp]: Exponential `exp(x)` (`1 -> 1`, `log(u) -> u`).
+/// - [#hyperbolic]: Hyperbolic / transcendental (`sinh`, `cosh`, `tanh`, `log1p`, `expm1`).
+/// - [#log]: Logarithms `log`, `log2`, `log10`.
+/// - [#sumReduce]: Additive reduction `>< (+)` over elements of uniform unit `u`.
+/// - [#prodReduce]: Multiplicative reduction `>< (*)` with optional compile-time `const_len`.
+type UnitOp = #mul
+  | #div
+  | #intDiv
+  | #pow(const_exp: OptRat)
+  | #sqrt
+  | #add
+  | #sub
+  | #minMax
+  | #fma
+  | #cmp
+  | #neg
+  | #roundOrCast
+  | #shift
+  | #bitwise
+  | #trig
+  | #invTrig
+  | #atan2
+  | #exp
+  | #hyperbolic
+  | #log(base: LogBase)
+  | #sumReduce
+  | #prodReduce(const_len: OptInt);
+
+/// Result of checking a unit operator application or cross-unit comparison.
+///
+/// ## Variants
+/// - [#ok]: Resulting canonical `Unit`.
+type UnitOpResult = #ok(unit: Unit) | UnitError;
+
+/// Constructs a `#invalidOp` `UnitError` diagnostic.
+///
+/// ## Params
+/// - [op]: Operator name.
+/// - [reason]: Diagnostic reason string.
+///
+/// ## Returns
+/// `#invalidOp(op:, reason:)`.
+op_err(op: Utf8String, reason: Utf8String) -> UnitError = #invalidOp(op:, reason:);
+
+/// Validates operand count equals [expected], returning `#ok` or `#invalidOp`.
+///
+/// ## Params
+/// - [op]: Operator name.
+/// - [args]: Operand unit slice.
+/// - [expected]: Required exact arity.
+///
+/// ## Returns
+/// `#ok` or `#invalidOp`.
+require_arity(op: Utf8String, args: [Unit], expected: int) -> #ok | UnitError = if args.len() != expected {
+  op_err(op, "expected " ++ int_to_dec(expected) ++ " operand(s), got " ++ int_to_dec(args.len()))
+} else { #ok };
+
+/// Ensures [u] has `#linear` algebraic form, rejecting point and logarithmic units.
+///
+/// ## Params
+/// - [op]: Operator name.
+/// - [u]: Operand unit.
+///
+/// ## Returns
+/// `#ok(unit:)` or `#invalidOp`.
+require_linear(op: Utf8String, u: Unit) -> UnitOpResult = if !unit_is_linear(u) {
+  op_err(op, "requires linear (non-point, non-log) units")
+} else { #ok(unit: u) };
+
+/// Returns `true` iff [u] is dimensionless `1 #ratio` in [ctx].
+///
+/// ## Params
+/// - [u]: Operand unit.
+/// - [ctx]: Ambient operator context carrying `#ratio` symbol.
+///
+/// ## Returns
+/// `true` iff [u] is linear, empty exponent vector, and has kind `#ratio`.
+is_dimensionless_ratio(u: Unit, ctx: UnitOpContext) -> bool = unit_is_linear(u)
+  && uvec_is_one(u.vec)
+  && ctx.ratio_kind.has
+  && opt_sym_eq(u.kind, ctx.ratio_kind.val);
+
+/// Combines semantic kinds across `*` / `/` per `§4.8`: dimensionless `1` or `1 #ratio` acts as an identity
+/// preserving the other operand's kind; otherwise kinds clear to `#none`.
+///
+/// ## Params
+/// - [a]: Left operand unit.
+/// - [b]: Right operand unit.
+/// - [ctx]: Ambient operator context.
+///
+/// ## Returns
+/// Resulting optional kind atom.
+local combine_mul_div_kind(a: Unit, b: Unit, ctx: UnitOpContext) -> SymId
+  | #none = if unit_is_dimensionless_unkinded(a) { b.kind } else if unit_is_dimensionless_unkinded(b) {
+  a.kind
+} else if is_dimensionless_ratio(a, ctx) { b.kind } else if is_dimensionless_ratio(b, ctx) { a.kind } else {
+  #none
+};
+
+/// Checks binary multiplication or division (`*`, `/`, `div`) over two linear units.
+///
+/// ## Params
+/// - [op]: Operator name.
+/// - [args]: Operand array (length 2).
+/// - [is_div]: `true` for `/` or `div`, `false` for `*`.
+/// - [ctx]: Ambient operator context.
+///
+/// ## Returns
+/// Product/quotient `Unit` or `#invalidOp`.
+check_mul_div(
+  op: Utf8String,
+  args: [Unit],
+  is_div: bool,
+  ctx: UnitOpContext,
+) -> UnitOpResult = match require_arity(op, args, 2) {
+  #ok -> {
+    a0 = args[0] else #outOfBounds -> unit_one();
+    b0 = args[1] else #outOfBounds -> unit_one();
+    match require_linear(op, a0) {
+      #ok(a) -> match require_linear(op, b0) {
+        #ok(b) -> {
+          vec = if is_div then uvec_div(a.vec, b.vec) else uvec_mul(a.vec, b.vec);
+          kind = combine_mul_div_kind(a, b, ctx);
+          #ok(unit: unit_linear(vec, kind))
+        },
+        err -> err,
+      },
+      err -> err,
+    }
+  },
+  err -> err,
+};
+
+/// Checks exponentiation `x ^ e` with optional compile-time constant rational exponent.
+///
+/// ## Params
+/// - [args]: `[base, exp]` operands.
+/// - `const_exp`: Statically known rational exponent, or absent for runtime exponent.
+///
+/// ## Returns
+/// Scaled power `Unit` or `#invalidOp`.
+check_pow(args: [Unit], const_exp: OptRat) -> UnitOpResult = match require_arity("pow", args, 2) {
+  #ok -> {
+    a0 = args[0] else #outOfBounds -> unit_one();
+    b0 = args[1] else #outOfBounds -> unit_one();
+    match require_linear("pow", a0) {
+      #ok(base) -> match require_linear("pow", b0) {
+        #ok(exp_u) -> if !unit_is_dimensionless_unkinded(exp_u) {
+          op_err("pow", "exponent must be dimensionless `1` (no kind)")
+        } else if const_exp.has {
+          #ok(unit: unit_linear(uvec_pow(base.vec, const_exp.val), #none))
+        } else if !unit_is_dimensionless_unkinded(base) {
+          op_err("pow", "runtime exponent requires base operand in `1` (no kind)")
+        } else { #ok(unit: unit_one()) },
+        err -> err,
+      },
+      err -> err,
+    }
+  },
+  err -> err,
+};
+
+/// Checks square root `sqrt(x)` on one linear unit (`u^(1/2)`, clearing kind).
+///
+/// ## Params
+/// - [args]: Singleton operand array.
+///
+/// ## Returns
+/// Square-root `Unit` or `#invalidOp`.
+check_sqrt(args: [Unit]) -> UnitOpResult = match require_arity("sqrt", args, 1) {
+  #ok -> match require_linear("sqrt", args[0] else #outOfBounds -> unit_one()) {
+    #ok(u) -> #ok(unit: unit_linear(uvec_sqrt(u.vec), #none)),
+    err -> err,
+  },
+  err -> err,
+};
+
+/// Checks n-ary (`>= 1`) operations requiring identical linear vectors and kinds.
+///
+/// ## Params
+/// - [op]: Operator name (`add`, `sub`, `minMax`, `cmp`, `fma`, `atan2`).
+/// - [args]: Non-empty operand array.
+///
+/// ## Returns
+/// Common linear `Unit` or `#invalidOp`.
+check_same_linear(op: Utf8String, args: [Unit]) -> UnitOpResult = if args.len() == 0 {
+  op_err(op, "expected at least 1 operand")
+} else {
+  match require_linear(op, args[0] else #outOfBounds -> unit_one()) {
+    #ok(first) -> {
+      st = loop {
+        initial i = 1;
+        initial .err: UnitError | #none = #none;
+        initial has_err = false;
+        while i < args.len() && !has_err;
+        u = args[i] else #outOfBounds -> unit_one();
+        match require_linear(op, u) {
+          #ok(cur) -> if !uvec_eq(cur.vec, first.vec) || !opt_sym_eq(cur.kind, first.kind) {
+            err' = op_err(op, "operands must share identical unit vectors and kinds");
+            has_err' = true;
+          },
+          e -> {
+            err' = e;
+            has_err' = true;
+          },
+        };
+        i' = i + 1;
+      };
+      match st.err { #none -> #ok(unit: first), e -> e }
+    },
+    err -> err,
+  }
+};
+
+/// Checks fused multiply-add `fma(a, b, c)` (`a * b + c`).
+///
+/// ## Params
+/// - [args]: Three operands `[a, b, c]`.
+/// - [ctx]: Ambient operator context.
+///
+/// ## Returns
+/// Common linear `Unit` or `#invalidOp`.
+check_fma(args: [Unit], ctx: UnitOpContext) -> UnitOpResult = match require_arity("fma", args, 3) {
+  #ok -> {
+    a = args[0] else #outOfBounds -> unit_one();
+    b = args[1] else #outOfBounds -> unit_one();
+    c = args[2] else #outOfBounds -> unit_one();
+    match check_mul_div("fma", [a, b], false, ctx) {
+      #ok(prod) -> check_same_linear("fma", [prod, c]),
+      err -> err,
+    }
+  },
+  err -> err,
+};
+
+/// Checks unary linear preservation (`neg`, `abs`, `sumReduce`).
+///
+/// ## Params
+/// - [op]: Operator name.
+/// - [args]: Singleton operand array.
+///
+/// ## Returns
+/// Operand `Unit` or `#invalidOp`.
+check_unary_linear(op: Utf8String, args: [Unit]) -> UnitOpResult = match require_arity(op, args, 1) {
+  #ok -> require_linear(op, args[0] else #outOfBounds -> unit_one()),
+  err -> err,
+};
+
+/// Checks rounding/casting (rejects affine point units; preserves linear and log units).
+///
+/// ## Params
+/// - [args]: Singleton operand array.
+///
+/// ## Returns
+/// Preserved `Unit` or `#invalidOp`.
+check_round_or_cast(args: [Unit]) -> UnitOpResult = match require_arity("roundOrCast", args, 1) {
+  #ok -> {
+    u = args[0] else #outOfBounds -> unit_one();
+    if unit_is_point(u) {
+      op_err("roundOrCast", "point units cannot be rounded or cast as linear magnitudes")
+    } else { #ok(unit: u) }
+  },
+  err -> err,
+};
+
+/// Checks bit shifts `shl(x, k)` / `shr(x, k)` (`x` linear, `k` dimensionless unkinded).
+///
+/// ## Params
+/// - [args]: `[x, k]` operands.
+///
+/// ## Returns
+/// Preserved unit of `x`, or `#invalidOp`.
+check_shift(args: [Unit]) -> UnitOpResult = match require_arity("shift", args, 2) {
+  #ok -> {
+    x0 = args[0] else #outOfBounds -> unit_one();
+    k0 = args[1] else #outOfBounds -> unit_one();
+    match require_linear("shift", x0) {
+      #ok(x) -> if !unit_is_dimensionless_unkinded(k0) {
+        op_err("shift", "shift count must be in `1` (no kind)")
+      } else { #ok(unit: x) },
+      err -> err,
+    }
+  },
+  err -> err,
+};
+
+/// Checks bitwise operators (all operands must be dimensionless `1` with no kind).
+///
+/// ## Params
+/// - [args]: Non-empty operand array.
+///
+/// ## Returns
+/// Dimensionless `1` or `#invalidOp`.
+check_bitwise(args: [Unit]) -> UnitOpResult = if args.len() == 0 {
+  op_err("bitwise", "expected at least 1 operand")
+} else {
+  st = loop i {
+    initial .bad = false;
+    while i < args.len() && !bad;
+    u = args[i] else #outOfBounds -> unit_one();
+    if !unit_is_dimensionless_unkinded(u) {
+      bad' = true;
+    };
+  };
+  if st.bad { op_err("bitwise", "all operands must be in `1` (no kind)") } else { #ok(unit: unit_one()) }
+};

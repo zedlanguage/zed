@@ -1,0 +1,428 @@
+//! Tractable $O((V + E) \log V)$ affine tensor-size unification solver backed by weighted integer-offset
+//! union-find, `UtvpiSolver`, `AcyclicLinearSolver`, and exact non-negative integer `Interval`s
+//! (`design/04-05 §8.4`).
+//!
+//! Mirrors `crates/zed-domains/src/shapes/unify.rs` (`ShapeSolution`, `ShapeUnifier`).
+
+import domains.shapes.errors.{
+  ShapeError,
+  obligation_nonlinear_eq,
+  opt_witness_some,
+  shape_res_is_ok,
+  witness_constant,
+};
+
+import domains.shapes.expr.{
+  AffineSize,
+  AffineTerm,
+  SizeVarId,
+  aff_as_const,
+  aff_new,
+  aff_sub,
+  aff_zero,
+  size_var_display,
+};
+
+import domains.shapes.ext_dom.{Interval, iv_as_singleton, iv_at_least, iv_is_empty, iv_meet, iv_top};
+
+import domains.shapes.ext_dom_int.{CmpOp};
+
+import domains.shapes.offset_uf.{OffsetUnionFind, ouf_find_const, ouf_new};
+
+import domains.shapes.size_expr.{SizeExpr, size_display, size_eq, size_is_nonlinear, size_to_affine};
+
+import domains.shapes.unify_pass.{handle_collapsed_ineq, rewrite_eqs_pass, rewrite_via_uf, sync_uf_bounds};
+
+import domains.shapes.unify_solve.{solve_active_constraints};
+
+import domains.shapes.unify_verify.{ShapeIneq, verify_solved_singletons};
+
+import domains.units.ext_num.{int_to_dec};
+
+/// Solved affine tensor-size environment with exact tightened `int[0..]` bounds and canonical variable
+/// equivalences.
+///
+/// ## Fields
+/// - [bounds]: Tightened non-negative integer intervals `0..var_count`.
+/// - [uf]: Compressed integer-offset union-find equivalence forest.
+struct ShapeSolution { bounds: [Interval], uf: OffsetUnionFind }
+
+/// Returns the tightened integer interval ($\ge 0$) for size variable [v], or `#none`.
+///
+/// ## Params
+/// - [sol]: Solved shape environment.
+/// - [v]: Size variable handle.
+///
+/// ## Returns
+/// `#some(iv:)` or `#none` when out of range.
+sol_bounds(sol: ShapeSolution, v: SizeVarId) -> #some(iv: Interval) | #none = if v.raw < 0
+  || v.raw >= sol.bounds.len() { #none } else { #some(iv: sol.bounds[v.raw] else #outOfBounds -> iv_top()) };
+
+/// Substitutes canonical equivalence offsets and solved singletons into affine [aff].
+///
+/// ## Params
+/// - [sol]: Solved shape environment.
+/// - [aff]: Input affine size expression.
+///
+/// ## Returns
+/// Canonicalized `AffineSize`.
+local sol_canonicalize_affine(sol: ShapeSolution, aff: AffineSize) -> AffineSize {
+  st = loop i {
+    initial .c = aff.constant;
+    initial .raw: [AffineTerm] = [];
+    while i < aff.terms.len();
+    t = aff.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+    (root, delta) = ouf_find_const(sol.uf, t.var);
+    c1 = c + t.coeff * delta;
+    iv = sol.bounds[root.raw] else #outOfBounds -> iv_top();
+    match iv_as_singleton(iv) {
+      #none -> {
+        c' = c1;
+        raw' = raw.push(AffineTerm(var: root, coeff: t.coeff));
+      },
+      val -> {
+        c' = c1 + t.coeff * val;
+      },
+    };
+  };
+  aff_new(st.c, st.raw)
+}
+
+/// Evaluates [expr] to a concrete non-negative integer when all variables cancel or narrow to singletons;
+/// returns `#none` otherwise.
+///
+/// ## Params
+/// - [sol]: Solved shape environment.
+/// - [expr]: Size expression.
+///
+/// ## Returns
+/// Concrete integer value or `#none`.
+sol_resolved_const(sol: ShapeSolution, expr: SizeExpr) -> int | #none = match size_to_affine(expr) {
+  #none -> #none,
+  #some(aff) -> aff_as_const(sol_canonicalize_affine(sol, aff)),
+};
+
+/// Substitutes canonical equivalence offsets and solved singletons into [expr].
+///
+/// ## Params
+/// - [sol]: Solved shape environment.
+/// - [expr]: Size expression.
+///
+/// ## Returns
+/// Canonical `SizeExpr` (unchanged for nonlinear expressions).
+sol_canonical_expr(sol: ShapeSolution, expr: SizeExpr) -> SizeExpr = match size_to_affine(expr) {
+  #none -> expr,
+  #some(aff) -> #affine(aff: sol_canonicalize_affine(sol, aff)),
+};
+
+/// Returns `#ok(equal: true)` when [lhs] and [rhs] are provably equal under [sol], `#ok(equal: false)` when
+/// distinct or unproved, and `#err(#structuralRefusal)` for non-identical nonlinear size expressions.
+///
+/// ## Params
+/// - [sol]: Solved shape environment.
+/// - [lhs]: Left size expression.
+/// - [rhs]: Right size expression.
+///
+/// ## Returns
+/// `#ok(equal:)` or `#err(err:)`.
+sol_are_provably_equal(sol: ShapeSolution, lhs: SizeExpr, rhs: SizeExpr) -> #ok(equal: bool)
+  | #err(err: ShapeError) = if size_is_nonlinear(lhs) || size_is_nonlinear(rhs) {
+  if size_eq(lhs, rhs) { #ok(equal: true) } else {
+    #err(
+      err: #structuralRefusal(
+        obligation: obligation_nonlinear_eq(
+          lhs,
+          rhs,
+          "nonlinear tensor size equality requires an explicit proof obligation",
+        ),
+      ),
+    )
+  }
+} else {
+  match size_to_affine(lhs) {
+    #none -> #ok(equal: false),
+    #some(la) -> match size_to_affine(rhs) {
+      #none -> #ok(equal: false),
+      #some(ra) -> {
+        diff = sol_canonicalize_affine(sol, aff_sub(la, ra));
+        #ok(equal: diff.terms.len() == 0 && diff.constant == 0)
+      },
+    },
+  }
+};
+
+/// Incremental affine size unifier over non-negative integer size variables (`int[0..]`).
+///
+/// ## Fields
+/// - [var_bounds]: Per-variable initial intervals (default `[0, +inf]`).
+/// - [equalities]: Linear equalities `expr == 0`.
+/// - [inequalities]: Linear inequalities `expr op 0`.
+struct ShapeUnifier { var_bounds: [Interval], equalities: [AffineSize], inequalities: [ShapeIneq] }
+
+/// Creates an empty [ShapeUnifier].
+///
+/// ## Returns
+/// Fresh unifier with zero variables and constraints.
+unifier_new() -> ShapeUnifier = ShapeUnifier(var_bounds: [], equalities: [], inequalities: []);
+
+/// Allocates a fresh size variable constrained to `int[0..]`.
+///
+/// ## Params
+/// - [u]: Current unifier.
+///
+/// ## Returns
+/// Pair `(next_unifier, var_id)`.
+unifier_fresh_var(u: ShapeUnifier) -> (ShapeUnifier, SizeVarId) {
+  id = SizeVarId(raw: u.var_bounds.len());
+  next = u with { var_bounds = u.var_bounds.push(iv_at_least(0)) };
+  (next, id)
+}
+
+/// Returns the number of allocated size variables in [u].
+///
+/// ## Params
+/// - [u]: Shape unifier.
+///
+/// ## Returns
+/// Variable count.
+unifier_var_count(u: ShapeUnifier) -> int = u.var_bounds.len();
+
+/// Tightens [var]'s domain in [u] to intersect [interval].
+///
+/// ## Params
+/// - [u]: Current unifier.
+/// - [var]: Target size variable.
+/// - [interval]: Intersecting interval.
+///
+/// ## Returns
+/// `#ok(unifier:)` or `#err(err:)`.
+unifier_constrain_var_interval(u: ShapeUnifier, var: SizeVarId, interval: Interval) -> #ok(
+  unifier: ShapeUnifier,
+)
+  | #err(err: ShapeError) = if var.raw < 0 || var.raw >= u.var_bounds.len() {
+  vs = size_var_display(var);
+  #err(
+    err: #unsatConstraints(
+      witness: witness_constant("unknown size variable `" ++ vs ++ "`"),
+      detail: "size variable `" ++ vs ++ "` is out of range",
+    ),
+  )
+} else {
+  cur = u.var_bounds[var.raw] else #outOfBounds -> iv_top();
+  next = iv_meet(cur, interval);
+  if iv_is_empty(next) {
+    vs = size_var_display(var);
+    #err(
+      err: #unsatConstraints(
+        witness: witness_constant("empty domain for `" ++ vs ++ "`"),
+        detail: "conflicting bounds for size variable `" ++ vs ++ "`",
+      ),
+    )
+  } else {
+    nb: [Interval] = u.var_bounds.set(var.raw, next) else #outOfBounds -> [];
+    #ok(unifier: u with { var_bounds = nb })
+  }
+};
+
+/// Adds an exact size equality `lhs == rhs` for [axis].
+///
+/// ## Params
+/// - [u]: Current unifier.
+/// - [axis]: Zero-based axis index.
+/// - [lhs]: Left size expression.
+/// - [rhs]: Right size expression.
+///
+/// ## Returns
+/// `#ok(unifier:)` or `#err(err:)`.
+unifier_unify_size(u: ShapeUnifier, axis: int, lhs: SizeExpr, rhs: SizeExpr) -> #ok(unifier: ShapeUnifier)
+  | #err(err: ShapeError) = if size_is_nonlinear(lhs) || size_is_nonlinear(rhs) {
+  if size_eq(lhs, rhs) { #ok(unifier: u) } else {
+    ls = size_display(lhs);
+    rs = size_display(rhs);
+    #err(
+      err: #structuralRefusal(
+        obligation: obligation_nonlinear_eq(
+          lhs,
+          rhs,
+          "nonlinear dimension unification `" ++ ls ++ " == " ++ rs ++ "` on axis " ++ int_to_dec(axis),
+        ),
+      ),
+    )
+  }
+} else {
+  match size_to_affine(lhs) {
+    #none -> #ok(unifier: u),
+    #some(la) -> match size_to_affine(rhs) {
+      #none -> #ok(unifier: u),
+      #some(ra) -> {
+        diff = aff_sub(la, ra);
+        if diff.terms.len() == 0 {
+          if diff.constant == 0 { #ok(unifier: u) } else {
+            ls = size_display(lhs);
+            rs = size_display(rhs);
+            #err(
+              err: #dimensionMismatch(
+                axis:,
+                lhs: ls,
+                rhs: rs,
+                witness: opt_witness_some(
+                  witness_constant("constant mismatch: `" ++ ls ++ "` != `" ++ rs ++ "`"),
+                ),
+              ),
+            )
+          }
+        } else { #ok(unifier: u with { equalities = u.equalities.push(diff) }) }
+      },
+    },
+  }
+};
+
+/// Adds a linear inequality `lhs op rhs` (`<=`, `<`, `>=`, `>`, `==`, `!=`).
+///
+/// ## Params
+/// - [u]: Current unifier.
+/// - [lhs]: Left size expression.
+/// - [op]: Comparison operator.
+/// - [rhs]: Right size expression.
+///
+/// ## Returns
+/// `#ok(unifier:)` or `#err(err:)`.
+unifier_add_cmp(u: ShapeUnifier, lhs: SizeExpr, op: CmpOp, rhs: SizeExpr) -> #ok(unifier: ShapeUnifier)
+  | #err(err: ShapeError) = if size_is_nonlinear(lhs) || size_is_nonlinear(rhs) {
+  #err(
+    err: #structuralRefusal(
+      obligation: obligation_nonlinear_eq(
+        lhs,
+        rhs,
+        "nonlinear size inequality requires an explicit proof obligation",
+      ),
+    ),
+  )
+} else {
+  match size_to_affine(lhs) {
+    #none -> #ok(unifier: u),
+    #some(la) -> match size_to_affine(rhs) {
+      #none -> #ok(unifier: u),
+      #some(ra) -> {
+        diff = aff_sub(la, ra);
+        if op == #eq { #ok(unifier: u with { equalities = u.equalities.push(diff) }) } else {
+          #ok(unifier: u with { inequalities = u.inequalities.push(ShapeIneq(expr: diff, op:)) })
+        }
+      },
+    },
+  }
+};
+
+/// Rewrites active inequalities via [uf] and handles collapsed constant rows.
+///
+/// ## Params
+/// - [uf]: Offset union-find forest.
+/// - [bounds]: Current intervals.
+/// - [aineqs]: Active inequalities.
+/// - [init_prog]: Prior progress flag.
+///
+/// ## Returns
+/// `#ok(uf:, ineqs:, prog:)` or `#err(err:)`.
+local rewrite_ineqs_pass(
+  uf: OffsetUnionFind,
+  bounds: [Interval],
+  aineqs: [ShapeIneq],
+  init_prog: bool,
+) -> #ok(uf: OffsetUnionFind, ineqs: [ShapeIneq], prog: bool) | #err(err: ShapeError) {
+  st = loop j {
+    initial .iu = uf;
+    initial .niq: [ShapeIneq] = [];
+    initial .prog = init_prog;
+    initial .res: #ok | #err(err: ShapeError) = #ok;
+    while j < aineqs.len() && shape_res_is_ok(res);
+    iq = aineqs[j] else #outOfBounds -> ShapeIneq(expr: aff_zero(), op: #eq);
+    (nu, rw) = rewrite_via_uf(iu, bounds, iq.expr);
+    iu' = nu;
+    match handle_collapsed_ineq(rw, iq.op) {
+      #err(e) -> {
+        res' = #err(err: e);
+      },
+      #ok(handled) -> if handled {
+        prog' = true;
+      } else {
+        niq' = niq.push(ShapeIneq(expr: rw, op: iq.op));
+      },
+    };
+  };
+  match st.res { #err(e) -> #err(err: e), #ok -> #ok(uf: st.iu, ineqs: st.niq, prog: st.prog) }
+}
+
+/// Solves the accumulated affine shape system in strictly $O((V + E) \log V)$ time.
+///
+/// ## Params
+/// - [u]: Accumulated [ShapeUnifier].
+///
+/// ## Returns
+/// `#ok(sol:)` [ShapeSolution] on satisfiability, or `#err(err:)` on UNSAT / structural refusal.
+unifier_solve(u: ShapeUnifier) -> #ok(sol: ShapeSolution) | #err(err: ShapeError) {
+  n = u.var_bounds.len();
+  max_iters = n + 4;
+  st = loop iter {
+    initial .b = u.var_bounds;
+    initial .uf = ouf_new(n);
+    initial .aeqs = u.equalities;
+    initial .aineqs = u.inequalities;
+    initial done = false;
+    initial .res: #ok | #err(err: ShapeError) = #ok;
+    while iter < max_iters && !done && shape_res_is_ok(res);
+    match rewrite_eqs_pass(uf, b, aeqs) {
+      #err(e) -> {
+        res' = #err(err: e);
+      },
+      #ok(u1, b1, neqs, p1) -> match sync_uf_bounds(u1, b1) {
+        #err(e) -> {
+          res' = #err(err: e);
+        },
+        #ok(u2, b2, p2) -> match rewrite_ineqs_pass(u2, b2, aineqs, p1 || p2) {
+          #err(e) -> {
+            res' = #err(err: e);
+          },
+          #ok(u3, niq, prog) -> if prog {
+            uf' = u3;
+            b' = b2;
+            aeqs' = neqs;
+            aineqs' = niq;
+          } else if neqs.len() == 0 && niq.len() == 0 {
+            uf' = u3;
+            b' = b2;
+            aeqs' = neqs;
+            aineqs' = niq;
+            done' = true;
+          } else {
+            match solve_active_constraints(b2, neqs, niq) {
+              #err(e) -> {
+                res' = #err(err: e);
+              },
+              #ok(b3, sn) -> match sync_uf_bounds(u3, b3) {
+                #err(e) -> {
+                  res' = #err(err: e);
+                },
+                #ok(u4, b4, sync_n) -> {
+                  uf' = u4;
+                  b' = b4;
+                  aeqs' = neqs;
+                  aineqs' = niq;
+                  if !sn && !sync_n {
+                    done' = true;
+                  };
+                },
+              },
+            }
+          },
+        },
+      },
+    };
+  };
+  match st.res {
+    #err(e) -> #err(err: e),
+    #ok -> match verify_solved_singletons(st.b, u.equalities, u.inequalities) {
+      #err(e) -> #err(err: e),
+      #ok -> #ok(sol: ShapeSolution(bounds: st.b, uf: st.uf)),
+    },
+  }
+}

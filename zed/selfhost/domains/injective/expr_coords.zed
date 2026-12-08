@@ -1,0 +1,163 @@
+//! Iterative active-coordinate extraction and value-dependency inspection for algebraic `KeyExpr` trees.
+//!
+//! Mirrors `referenced_active_coords` and `expr_depends_on_value` from `crates/zed-domains/src/injective.rs`
+//! in pure `SyntaxMode::DotAssign` Zed.
+
+import domains.injective.types.{IntTerm, KeyExpr, RatTerm};
+
+import domains.injective.types_ops.{int_bsearch, sort_dedup_ints};
+
+import domains.units.ext_rat.{rat_zero};
+
+/// Appends [coord] to [out] iff [coord] is present in sorted array [active].
+///
+/// ## Params
+/// - [coord]: Candidate source coordinate index.
+/// - [active]: Strictly ascending active coordinate indices.
+/// - [out]: Accumulated referenced coordinate array.
+///
+/// ## Returns
+/// Updated coordinate array.
+local record_active(coord: int, active: [int], out: [int]) -> [int] = if int_bsearch(active, coord)
+  >= 0 then out.push(coord) else out;
+
+/// Pushes every expression in [es] onto DFS [stack].
+///
+/// ## Params
+/// - [stack]: Current expression traversal stack.
+/// - [es]: Child expressions to push.
+///
+/// ## Returns
+/// Extended traversal stack.
+push_key_exprs(stack: [KeyExpr], es: [KeyExpr]) -> [KeyExpr] = loop i {
+  initial .st = stack;
+  while i < es.len();
+  e = es[i] else #outOfBounds -> #constInt(n: 0);
+  st' = st.push(e);
+}.st;
+
+/// Records all active coordinates with non-zero integer coefficients in [terms].
+///
+/// ## Params
+/// - [terms]: Integer linear terms.
+/// - [active]: Sorted active coordinate array.
+/// - [seen]: Accumulated coordinate list.
+///
+/// ## Returns
+/// Updated coordinate list.
+local record_int_terms(terms: [IntTerm], active: [int], seen: [int]) -> [int] = loop i {
+  initial .acc = seen;
+  while i < terms.len();
+  t = terms[i] else #outOfBounds -> IntTerm(coord: -1, coeff: 0);
+  acc' = if t.coeff != 0 then record_active(t.coord, active, acc) else acc;
+}.acc;
+
+/// Records all active coordinates with non-zero rational coefficients in [terms].
+///
+/// ## Params
+/// - [terms]: Rational linear terms.
+/// - [active]: Sorted active coordinate array.
+/// - [seen]: Accumulated coordinate list.
+///
+/// ## Returns
+/// Updated coordinate list.
+local record_rat_terms(terms: [RatTerm], active: [int], seen: [int]) -> [int] = loop i {
+  initial .acc = seen;
+  while i < terms.len();
+  t = terms[i] else #outOfBounds -> RatTerm(coord: -1, coeff: rat_zero());
+  acc' = if t.coeff.num != 0 then record_active(t.coord, active, acc) else acc;
+}.acc;
+
+/// Collects all sorted, deduplicated coordinates from [active] referenced by [expr].
+///
+/// Mirrors `crates/zed-domains/src/injective.rs::referenced_active_coords`.
+///
+/// ## Params
+/// - [expr]: Key expression to traverse iteratively.
+/// - [active]: Strictly ascending active coordinate indices.
+///
+/// ## Returns
+/// Strictly ascending deduplicated array of referenced active coordinates.
+referenced_active_coords(expr: KeyExpr, active: [int]) -> [int] {
+  raw = loop {
+    initial stack: [KeyExpr] = [expr];
+    initial .seen: [int] = [];
+    while stack.len() > 0;
+    top_idx = stack.len() - 1;
+    cur = stack[top_idx] else #outOfBounds -> #constInt(n: 0);
+    rest = stack.slice(0, top_idx);
+    (next_stack, next_seen) = match cur {
+      #coord(c) -> (rest, record_active(c, active, seen)),
+      #intPow(c, _) -> (rest, record_active(c, active, seen)),
+      #bitSwizzle(c, _, _, _) -> (rest, record_active(c, active, seen)),
+      #uniqueField(_, c, _, _) -> (rest, record_active(c, active, seen)),
+      #intLinear(terms, _) -> (rest, record_int_terms(terms, active, seen)),
+      #ratLinear(terms, _) -> (rest, record_rat_terms(terms, active, seen)),
+      #tag(_, inner) -> (rest.push(inner), seen),
+      #modExpr(inner, _) -> (rest.push(inner), seen),
+      #divExpr(inner, _) -> (rest.push(inner), seen),
+      #tuple(es) -> (push_key_exprs(rest, es), seen),
+      #verifiedCall(_, es, _, _) -> (push_key_exprs(rest, es), seen),
+      #piecewise(coord, branches) -> {
+        st2 = loop i {
+          initial .st = rest;
+          while i < branches.len();
+          br_e = match branches[i] { #outOfBounds -> #constInt(n: 0), br -> br.expr };
+          st' = st.push(br_e);
+        }.st;
+        (st2, record_active(coord, active, seen))
+      },
+      #opaque(_, deps) -> {
+        s2 = loop i {
+          initial .acc = seen;
+          while i < deps.len();
+          c = deps[i] else #outOfBounds -> -1;
+          acc' = record_active(c, active, acc);
+        }.acc;
+        (rest, s2)
+      },
+      _ -> (rest, seen),
+    };
+    stack' = next_stack;
+    seen' = next_seen;
+  }.seen;
+  sort_dedup_ints(raw)
+}
+
+/// Returns `true` iff any nested subexpression of [expr] reads the collection entry value `v`.
+///
+/// Mirrors `crates/zed-domains/src/injective.rs::expr_depends_on_value`.
+///
+/// ## Params
+/// - [expr]: Key expression to inspect.
+///
+/// ## Returns
+/// `true` when any reachable `#opaque` node sets `depends_on_value == true`.
+expr_depends_on_value(expr: KeyExpr) -> bool = loop {
+  initial stack: [KeyExpr] = [expr];
+  initial .dep = false;
+  while stack.len() > 0 && !dep;
+  top_idx = stack.len() - 1;
+  cur = stack[top_idx] else #outOfBounds -> #constInt(n: 0);
+  rest = stack.slice(0, top_idx);
+  (next_stack, found) = match cur {
+    #opaque(on_val, _) -> (rest, on_val),
+    #tag(_, inner) -> (rest.push(inner), false),
+    #modExpr(inner, _) -> (rest.push(inner), false),
+    #divExpr(inner, _) -> (rest.push(inner), false),
+    #tuple(es) -> (push_key_exprs(rest, es), false),
+    #verifiedCall(_, es, _, _) -> (push_key_exprs(rest, es), false),
+    #piecewise(_, branches) -> {
+      st2 = loop i {
+        initial .st = rest;
+        while i < branches.len();
+        br_e = match branches[i] { #outOfBounds -> #constInt(n: 0), br -> br.expr };
+        st' = st.push(br_e);
+      }.st;
+      (st2, false)
+    },
+    _ -> (rest, false),
+  };
+  stack' = next_stack;
+  dep' = found;
+}.dep;

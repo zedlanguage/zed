@@ -1,0 +1,449 @@
+//! Hash-consed unique-representation treap ($O(s)$ Cartesian-tree build, $O(\log s)$ persistent delete/join,
+//! 128-bit structural Merkle hash) for `ShortestUnitIndex` (`§4.13`).
+//!
+//! Mirrors `crates/zed-domains/src/units_affine/treap.rs` line-for-line in pure `SyntaxMode::DotAssign` Zed,
+//! achieving bit-for-bit identical 128-bit Merkle hashes and priority tie-breaking with the Rust
+//! implementation.
+
+import domains.units.ext_num.{int_to_dec, safe_shl, safe_shr};
+
+import domains.units.ext_rat.{Rat, rat_zero};
+
+import domains.units.types.{UnitAxisId};
+
+import domains.units.vec.{UnitVecEntry};
+
+/// Dense node handle inside a [TreapPool] (`0` denotes the empty sentinel treap).
+///
+/// ## Fields
+/// - [raw]: Zero-based node index in `TreapPool.nodes`.
+struct TreapId { raw: int }
+
+/// Sentinel [TreapId] representing the empty treap (`raw == 0`).
+///
+/// ## Returns
+/// Canonical empty [TreapId].
+empty_treap() -> TreapId = TreapId(raw: 0);
+
+/// One interned treap node storing an axis-exponent pair, child handles, and 128-bit Merkle hash.
+///
+/// ## Fields
+/// - [axis]: Coordinate axis key (BST-ordered strictly ascending).
+/// - [exp]: Normalized non-zero rational exponent on [axis].
+/// - [left]: Left child [TreapId] (`empty_treap()` if absent).
+/// - [right]: Right child [TreapId] (`empty_treap()` if absent).
+/// - [hash]: Non-negative 128-bit unsigned structural Merkle hash in $[0, 2^{128})$.
+struct TreapNode { axis: UnitAxisId, exp: Rat, left: TreapId, right: TreapId, hash: int }
+
+/// Hash-consed unique-representation treap pool over canonical sorted `(UnitAxisId, Rat)` vectors.
+///
+/// ## Fields
+/// - [nodes]: Contiguous node arena with the empty sentinel at index `0`.
+/// - [intern]: Structural hash-consing table mapping canonical key strings to dense [TreapId]s.
+struct TreapPool { nodes: [TreapNode], intern: Utf8String ->? int }
+
+/// Explicit post-order stack frame for iterative Cartesian tree materialization.
+///
+/// ## Fields
+/// - [idx]: Entry index in the input sorted array.
+/// - [expanded]: `false` on first visit (push children), `true` on second visit (build node).
+struct BuildFrame { idx: int, expanded: bool }
+
+/// Explicit descent path frame for persistent iterative `delete` and `join`.
+///
+/// ## Fields
+/// - [node_id]: Ancestor node handle along the spine.
+/// - [go_left]: `true` when the rebuilt subtree replaces the left child, `false` for right.
+struct SpineFrame { node_id: TreapId, go_left: bool }
+
+/// Wraps an arbitrary integer to unsigned 64-bit modular arithmetic $[0, 2^{64})$.
+///
+/// ## Params
+/// - [x]: Arbitrary integer.
+///
+/// ## Returns
+/// Lower 64 bits of [x] as a non-negative integer.
+local u64_wrap(x: int) -> int = bitAnd(x, 18446744073709551615);
+
+/// Unsigned 64-bit left rotation by [k] bits ($0 < k < 64$).
+///
+/// ## Params
+/// - [x]: Unsigned 64-bit integer.
+/// - [k]: Rotation shift count in $1..63$.
+///
+/// ## Returns
+/// Rotated unsigned 64-bit integer matching Rust `u64::rotate_left`.
+local u64_rotl(x: int, k: int) -> int = u64_wrap(bitOr(safe_shl(x, k), safe_shr(x, 64 - k)));
+
+/// SplitMix64 bijective 64-bit avalanche mixer matching Rust `treap::mix64`.
+///
+/// ## Params
+/// - [x]: Unsigned 64-bit input.
+///
+/// ## Returns
+/// Fully avalanched unsigned 64-bit output.
+local mix64(x: int) -> int {
+  // Exact SplitMix64 constants: 0xBF58476D1CE4E5B9 and 0x94D049BB133111EB.
+  x1 = u64_wrap(bitXor(x, shr(x, 30)) * 13787848793156543929);
+  x2 = u64_wrap(bitXor(x1, shr(x1, 27)) * 10723151780598845931);
+  u64_wrap(bitXor(x2, shr(x2, 31)))
+}
+
+/// Returns `true` iff the deterministic treap heap priority of [a] is strictly less than [b].
+///
+/// Compares `(mix64(axis + 0x9E3779B97F4A7C15), axis)` lexicographically.
+///
+/// ## Params
+/// - [a]: Left axis identifier.
+/// - [b]: Right axis identifier.
+///
+/// ## Returns
+/// `true` iff `treap_prio(a) < treap_prio(b)`.
+local treap_prio_lt(a: UnitAxisId, b: UnitAxisId) -> bool {
+  ha = mix64(u64_wrap(a.raw + 11400714819323198485));
+  hb = mix64(u64_wrap(b.raw + 11400714819323198485));
+  ha < hb || ha == hb && a.raw < b.raw
+}
+
+/// Hashes an arbitrary-precision integer [n] into a pair of 64-bit words matching Rust `treap::hash_int_pair`
+/// bit-for-bit across both small `i64` and big-int paths.
+///
+/// ## Params
+/// - [n]: Signed arbitrary-precision integer.
+///
+/// ## Returns
+/// Pair `(h1, h2)` of unsigned 64-bit hash words.
+local hash_int_pair(n: int) -> (int, int) = if n >= -9223372036854775808 && n <= 9223372036854775807 {
+  // Small `i64` fast path: convert signed 64-bit value to two's-complement `u64`.
+  u = if n < 0 then n + 18446744073709551616 else n;
+  h1 = mix64(bitXor(u, 2611923443488327891));
+  h2 = mix64(bitXor(u64_wrap(u * 11400714819323198485), 1376283091369227076));
+  (h1, h2)
+} else {
+  // Multi-precision fallback hashes canonical decimal ASCII bytes identically to Rust.
+  s = int_to_dec(n);
+  len = s.byte_len();
+  st = loop i {
+    initial .h1 = 5871781006564002453;
+    initial .h2 = 11820042282909446608;
+    while i < len;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    h1' = mix64(bitXor(h1, b));
+    h2' = mix64(u64_wrap(h2 * 31 + b));
+  };
+  (st.h1, st.h2)
+};
+
+/// Combines node label `(axis, exp)` with child 128-bit Merkle hashes `(left, right)` into the exact 128-bit
+/// structural Merkle hash matching Rust `treap::combine_node_hash`.
+///
+/// ## Params
+/// - [axis]: Node coordinate axis.
+/// - [exp]: Node normalized rational exponent.
+/// - [left]: Left child 128-bit Merkle hash.
+/// - [right]: Right child 128-bit Merkle hash.
+///
+/// ## Returns
+/// 128-bit unsigned Merkle hash in $[0, 2^{128})$.
+local combine_node_hash(axis: UnitAxisId, exp: Rat, left: int, right: int) -> int {
+  (n1, n2) = hash_int_pair(exp.num);
+  (d1, d2) = hash_int_pair(exp.den);
+  left_lo = u64_wrap(left);
+  left_hi = u64_wrap(shr(left, 64));
+  right_lo = u64_wrap(right);
+  right_hi = u64_wrap(shr(right, 64));
+  ax_lo = mix64(u64_wrap(axis.raw + 11400714819323198485));
+  ax_hi = mix64(u64_wrap(axis.raw * 5871781006564002453));
+  lo = mix64(
+    bitXor(bitXor(bitXor(bitXor(left_lo, ax_lo), u64_rotl(n1, 13)), u64_rotl(d1, 29)), u64_rotl(right_lo, 7)),
+  );
+  hi = mix64(
+    bitXor(
+      bitXor(bitXor(bitXor(left_hi, ax_hi), u64_rotl(n2, 19)), u64_rotl(d2, 41)),
+      u64_rotl(right_hi, 11),
+    ),
+  );
+  bitOr(lo, shl(hi, 64))
+}
+
+/// Canonical hash-consing key string encoding `(axis, exp, left, right)` bijectively.
+///
+/// ## Params
+/// - [axis]: Node axis.
+/// - [exp]: Node rational exponent.
+/// - [left]: Left child handle.
+/// - [right]: Right child handle.
+///
+/// ## Returns
+/// Bijective key string for `TreapPool.intern`.
+local treap_key_str(axis: UnitAxisId, exp: Rat, left: TreapId, right: TreapId) -> Utf8String = int_to_dec(
+  axis.raw,
+)
+  ++ ":"
+  ++ int_to_dec(exp.num)
+  ++ "/"
+  ++ int_to_dec(exp.den)
+  ++ ":"
+  ++ int_to_dec(left.raw)
+  ++ ":"
+  ++ int_to_dec(right.raw);
+
+/// Empty sentinel [TreapNode] with SHA-256 initial vector 128-bit hash
+/// `0x6A09_E667_F3BC_C908_BB67_AE85_84CA_A73B`.
+///
+/// ## Returns
+/// Sentinel [TreapNode].
+local sentinel_node() -> TreapNode = TreapNode(
+  axis: UnitAxisId(raw: 4294967295),
+  exp: rat_zero(),
+  left: empty_treap(),
+  right: empty_treap(),
+  hash: bitOr(13503953896175478587, shl(7640891576956012808, 64)),
+);
+
+/// Initializes a fresh [TreapPool] seeded with the empty sentinel at index `0`.
+///
+/// ## Returns
+/// Fresh [TreapPool].
+treap_pool_new() -> TreapPool = TreapPool(nodes: [sentinel_node()], intern: Map());
+
+/// Returns the 128-bit structural Merkle hash of node [id] in [pool] in $O(1)$ time.
+///
+/// ## Params
+/// - [pool]: Treap pool arena.
+/// - [id]: Node handle.
+///
+/// ## Returns
+/// 128-bit unsigned Merkle hash.
+treap_node_hash(pool: TreapPool, id: TreapId) -> int {
+  n = pool.nodes[id.raw] else #outOfBounds -> sentinel_node();
+  n.hash
+}
+
+/// Interns or reuses the unique treap node `(axis, exp, left, right)` in [pool].
+///
+/// ## Params
+/// - [pool]: Current treap pool.
+/// - [axis]: Node coordinate axis.
+/// - [exp]: Node rational exponent.
+/// - [left]: Left child handle.
+/// - [right]: Right child handle.
+///
+/// ## Returns
+/// Pair `(next_pool, node_id)` guaranteeing maximal structural sharing.
+local treap_make_node(pool: TreapPool, axis: UnitAxisId, exp: Rat, left: TreapId, right: TreapId) -> (
+  TreapPool,
+  TreapId,
+) {
+  key = treap_key_str(axis, exp, left, right);
+  match pool.intern.get(key) {
+    #notFound -> {
+      hash = combine_node_hash(axis, exp, treap_node_hash(pool, left), treap_node_hash(pool, right));
+      raw = pool.nodes.len();
+      node = TreapNode(axis:, exp:, left:, right:, hash:);
+      next = pool with { nodes = pool.nodes.push(node), intern = pool.intern.set(key, raw) };
+      (next, TreapId(raw:))
+    },
+    raw -> (pool, TreapId(raw:)),
+  }
+}
+
+/// Materializes a pre-computed Cartesian tree `(root, left_c, right_c)` bottom-up into hash-consed treap
+/// nodes in $O(s)$ iterative post-order.
+///
+/// ## Params
+/// - [pool]: Current treap pool.
+/// - [entries]: Sorted input entries.
+/// - [root]: Root index in `0..entries.len()`.
+/// - [left_c]: Left child index per entry (`-1` if absent).
+/// - [right_c]: Right child index per entry (`-1` if absent).
+///
+/// ## Returns
+/// Pair `(next_pool, root_treap_id)`.
+local materialize_cartesian(
+  pool: TreapPool,
+  entries: [UnitVecEntry],
+  root: int,
+  left_c: [int],
+  right_c: [int],
+) -> (TreapPool, TreapId) {
+  n = entries.len();
+  init_built = loop i {
+    initial .arr: [TreapId] = [];
+    while i < n;
+    arr' = arr.push(empty_treap());
+  }.arr;
+  // Explicit post-order stack avoids recursion depth limits on wide unit vectors.
+  st = loop {
+    initial .p = pool;
+    initial .built = init_built;
+    initial order = [BuildFrame(idx: root, expanded: false)];
+    while order.len() > 0;
+    top_idx = order.len() - 1;
+    frame = order[top_idx] else #outOfBounds -> BuildFrame(idx: 0, expanded: true);
+    popped = order.slice(0, top_idx);
+    li = left_c[frame.idx] else #outOfBounds -> -1;
+    ri = right_c[frame.idx] else #outOfBounds -> -1;
+    if frame.expanded {
+      l_id = if li < 0 then empty_treap() else (built[li] else #outOfBounds -> empty_treap());
+      r_id = if ri < 0 then empty_treap() else (built[ri] else #outOfBounds -> empty_treap());
+      ent = entries[frame.idx] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero());
+      (p2, nid) = treap_make_node(p, UnitAxisId(raw: ent.axis), ent.exp, l_id, r_id);
+      p' = p2;
+      built' = built.set(frame.idx, nid) else #outOfBounds -> [];
+      order' = popped;
+    } else {
+      s1 = popped.push(BuildFrame(idx: frame.idx, expanded: true));
+      s2 = if ri >= 0 then s1.push(BuildFrame(idx: ri, expanded: false)) else s1;
+      order' = if li >= 0 then s2.push(BuildFrame(idx: li, expanded: false)) else s2;
+    };
+  };
+  (st.p, st.built[root] else #outOfBounds -> empty_treap())
+}
+
+/// Classic $O(s)$ iterative Cartesian-tree stack construction for strictly sorted [entries].
+///
+/// Produces the unique hash-consed treap determined by BST order on `axis` and max-heap order on
+/// `treap_prio(axis)`.
+///
+/// ## Params
+/// - [pool]: Current treap pool.
+/// - [entries]: Canonical entries sorted strictly ascending by `axis`.
+///
+/// ## Returns
+/// Pair `(next_pool, root_id)` (`empty_treap()` when [entries] is empty).
+treap_build_sorted(pool: TreapPool, entries: [UnitVecEntry]) -> (TreapPool, TreapId) {
+  n = entries.len();
+  if n == 0 { (pool, empty_treap()) } else {
+    // Initialize child pointer arrays to `-1` (absent).
+    init_c = loop i {
+      initial .l: [int] = [];
+      initial .r: [int] = [];
+      while i < n;
+      l' = l.push(-1);
+      r' = r.push(-1);
+    };
+    // Monotone right-spine stack builds the Cartesian tree in strictly `O(n)` pops.
+    cart = loop i {
+      initial .left_c = init_c.l;
+      initial .right_c = init_c.r;
+      initial .stack: [int] = [];
+      while i < n;
+      ent_i = entries[i] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero());
+      ax_i = UnitAxisId(raw: ent_i.axis);
+      pop_st = loop {
+        initial .st = stack;
+        initial .last = -1;
+        initial done = false;
+        while st.len() > 0 && !done;
+        top = st[st.len() - 1] else #outOfBounds -> 0;
+        ent_t = entries[top] else #outOfBounds -> UnitVecEntry(axis: 0, exp: rat_zero());
+        if treap_prio_lt(UnitAxisId(raw: ent_t.axis), ax_i) {
+          last' = top;
+          st' = st.slice(0, st.len() - 1);
+        } else {
+          done' = true;
+        };
+      };
+      left_c' = left_c.set(i, pop_st.last) else #outOfBounds -> [];
+      if pop_st.st.len() > 0 {
+        parent = pop_st.st[pop_st.st.len() - 1] else #outOfBounds -> 0;
+        right_c' = right_c.set(parent, i) else #outOfBounds -> [];
+      };
+      stack' = pop_st.st.push(i);
+    };
+    root_idx = cart.stack[0] else #outOfBounds -> 0;
+    materialize_cartesian(pool, entries, root_idx, cart.left_c, cart.right_c)
+  }
+}
+
+/// Rebuilds nodes bottom-up along a recorded spine [frames] starting from child [child_id].
+///
+/// ## Params
+/// - [pool]: Current treap pool.
+/// - [frames]: Recorded ancestor spine from root down to parent.
+/// - [child_id]: Replacement subtree handle for the deepest frame.
+///
+/// ## Returns
+/// Pair `(next_pool, rebuilt_root)`.
+local rebuild_spine(pool: TreapPool, frames: [SpineFrame], child_id: TreapId) -> (TreapPool, TreapId) {
+  st = loop {
+    initial .p = pool;
+    initial .cur = child_id;
+    initial idx = frames.len() - 1;
+    while idx >= 0;
+    fr = frames[idx] else #outOfBounds -> SpineFrame(node_id: empty_treap(), go_left: false);
+    pn = p.nodes[fr.node_id.raw] else #outOfBounds -> sentinel_node();
+    (p2, next_id) = if fr.go_left { treap_make_node(p, pn.axis, pn.exp, cur, pn.right) } else {
+      treap_make_node(p, pn.axis, pn.exp, pn.left, cur)
+    };
+    p' = p2;
+    cur' = next_id;
+    idx' = idx - 1;
+  };
+  (st.p, st.cur)
+}
+
+/// Persistent $O(\log s)$ treap join merging all-smaller subtree [a] and all-larger [b].
+///
+/// ## Params
+/// - [pool]: Current treap pool.
+/// - [a]: Left treap (all axes strictly less than all axes in [b]).
+/// - [b]: Right treap.
+///
+/// ## Returns
+/// Pair `(next_pool, joined_root)`.
+local treap_join(pool: TreapPool, a: TreapId, b: TreapId) -> (TreapPool, TreapId) {
+  walk = loop {
+    initial .ca = a;
+    initial .cb = b;
+    initial .frames: [SpineFrame] = [];
+    while ca.raw != 0 && cb.raw != 0;
+    na = pool.nodes[ca.raw] else #outOfBounds -> sentinel_node();
+    nb = pool.nodes[cb.raw] else #outOfBounds -> sentinel_node();
+    if !treap_prio_lt(na.axis, nb.axis) {
+      frames' = frames.push(SpineFrame(node_id: ca, go_left: false));
+      ca' = na.right;
+    } else {
+      frames' = frames.push(SpineFrame(node_id: cb, go_left: true));
+      cb' = nb.left;
+    };
+  };
+  leaf = if walk.ca.raw != 0 then walk.ca else walk.cb;
+  rebuild_spine(pool, walk.frames, leaf)
+}
+
+/// Persistent $O(\log s)$ deletion of [target] from a hash-consed treap rooted at [root].
+///
+/// Returns [root] unchanged if [target] is not present.
+///
+/// ## Params
+/// - [pool]: Current treap pool.
+/// - [root]: Root treap handle.
+/// - [target]: Coordinate axis to delete.
+///
+/// ## Returns
+/// Pair `(next_pool, updated_root)`.
+treap_delete(pool: TreapPool, root: TreapId, target: UnitAxisId) -> (TreapPool, TreapId) {
+  walk = loop {
+    initial .cur = root;
+    initial .path: [SpineFrame] = [];
+    initial .found = false;
+    while cur.raw != 0 && !found;
+    node = pool.nodes[cur.raw] else #outOfBounds -> sentinel_node();
+    if target.raw < node.axis.raw {
+      path' = path.push(SpineFrame(node_id: cur, go_left: true));
+      cur' = node.left;
+    } else if target.raw > node.axis.raw {
+      path' = path.push(SpineFrame(node_id: cur, go_left: false));
+      cur' = node.right;
+    } else {
+      found' = true;
+    };
+  };
+  if !walk.found { (pool, root) } else {
+    hit = pool.nodes[walk.cur.raw] else #outOfBounds -> sentinel_node();
+    (p1, joined) = treap_join(pool, hit.left, hit.right);
+    rebuild_spine(p1, walk.path, joined)
+  }
+}

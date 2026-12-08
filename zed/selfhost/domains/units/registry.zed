@@ -1,0 +1,262 @@
+//! Top-level [UnitRegistry] data structure and $O(1)$ / $O(|\text{name}|)$ lookup and metadata accessors
+//! (`§4.3`–`§4.6`).
+//!
+//! Mirrors the struct definition and query methods of `crates/zed-domains/src/units/registry.rs`. Atomic
+//! declaration/spelling registration (`reg_register_def`, `reg_register_spelling`) lives in
+//! `registry_register.zed`, and expansion/lookalike auditing lives in `expand.zed`, keeping every module
+//! cleanly under 500 LOC with an acyclic dependency graph.
+
+import domains.units.base_exp.{bexp_one};
+
+import domains.units.def.{
+  OptAxisId,
+  OptResolvedDef,
+  OptSymId,
+  OptUnit,
+  ResolvedUnitDef,
+  UnitDef,
+  UnitOpContext,
+  UnitSpelling,
+  UnitSpellingTarget,
+  opt_axis_none,
+  opt_axis_some,
+  opt_resolved_none,
+  opt_sym_id_none,
+  opt_unit_none,
+  unit_def_classify,
+};
+
+import domains.units.types.{Unit, UnitAxisId, UnitDeclId};
+
+/// Top-level unit declaration registry and whole-name spelling table (`§4.3`–`§4.6`).
+///
+/// ## Fields
+/// - [decls]: Contiguous array of registered `UnitDef` entries (base + prefixed).
+/// - [decl_by_name]: Primary name -> `UnitDeclId` lookup map.
+/// - [spellings]: Whole-name spelling -> `UnitSpellingTarget` lookup map (`O(|name|)`).
+/// - [spelling_keys]: Deduplicated list of all registered spelling keys in insertion order.
+/// - [spelling_exprs]: Registered `UnitSpelling` alias records.
+/// - [spelling_by_name]: Spelling key -> index in [spelling_exprs].
+/// - [axes]: Coordinate axis index -> owning `UnitDeclId` (`#base`, `#scaled`, `#point`).
+/// - [axis_of_decl]: Per-declaration optional coordinate axis (`has == false` for aliases).
+/// - [resolved_decls]: Memoized per-declaration `ResolvedUnitDef` records.
+/// - [resolved_spellings]: Memoized per-spelling resolved `Unit` records.
+/// - [rad_axis]: Coordinate axis of `rad` (`#base`), if declared.
+/// - [ratio_kind]: Interned symbol of `#ratio`, populated on expansion.
+/// - [expanded]: `true` iff all currently registered declarations/spellings are expanded.
+struct UnitRegistry {
+  decls: [UnitDef],
+  decl_by_name: Utf8String ->? UnitDeclId,
+  spellings: Utf8String ->? UnitSpellingTarget,
+  spelling_keys: [Utf8String],
+  spelling_exprs: [UnitSpelling],
+  spelling_by_name: Utf8String ->? int,
+  axes: [UnitDeclId],
+  axis_of_decl: [OptAxisId],
+  resolved_decls: [OptResolvedDef],
+  resolved_spellings: [OptUnit],
+  rad_axis: OptAxisId,
+  ratio_kind: OptSymId,
+  expanded: bool,
+}
+
+/// Creates an empty [UnitRegistry].
+///
+/// ## Returns
+/// Fresh empty [UnitRegistry] with zero declarations and `expanded == false`.
+reg_new() -> UnitRegistry = UnitRegistry(
+  decls: [],
+  decl_by_name: Map(),
+  spellings: Map(),
+  spelling_keys: [],
+  spelling_exprs: [],
+  spelling_by_name: Map(),
+  axes: [],
+  axis_of_decl: [],
+  resolved_decls: [],
+  resolved_spellings: [],
+  rad_axis: opt_axis_none(),
+  ratio_kind: opt_sym_id_none(),
+  expanded: false,
+);
+
+/// Whole-name $O(|\text{name}|)$ hash-table lookup (`§4.4`).
+///
+/// ## Params
+/// - [reg]: Registry to query.
+/// - [name]: Candidate unit spelling.
+///
+/// ## Returns
+/// Matching `UnitSpellingTarget`, or [#notFound] if undeclared.
+reg_lookup_name(reg: UnitRegistry, name: Utf8String) -> UnitSpellingTarget | #notFound = reg.spellings.get(
+  name,
+);
+
+/// Total number of unique registered whole-name spellings in the lookup table.
+///
+/// ## Params
+/// - [reg]: Registry to inspect.
+///
+/// ## Returns
+/// Exact spelling count.
+reg_spelling_count(reg: UnitRegistry) -> int = reg.spelling_keys.len();
+
+/// Total number of declared `UnitDef` entries (including generated prefixed defs).
+///
+/// ## Params
+/// - [reg]: Registry to inspect.
+///
+/// ## Returns
+/// Declaration count.
+reg_decl_count(reg: UnitRegistry) -> int = reg.decls.len();
+
+/// Total number of coordinate axes (`#base`, `#scaled`, and `#point`).
+///
+/// ## Params
+/// - [reg]: Registry to inspect.
+///
+/// ## Returns
+/// Axis count.
+reg_axis_count(reg: UnitRegistry) -> int = reg.axes.len();
+
+/// Returns the declaration metadata for [id], or [#none] when out of bounds.
+///
+/// ## Params
+/// - [reg]: Registry to query.
+/// - [id]: Declaration identifier.
+///
+/// ## Returns
+/// `UnitDef` or [#none].
+reg_decl(reg: UnitRegistry, id: UnitDeclId) -> UnitDef | #none = if id.raw < 0 || id.raw >= reg.decls.len() {
+  #none
+} else { reg.decls[id.raw] else #outOfBounds -> #none };
+
+/// Returns the canonical primary symbol name for coordinate [axis], or [#none].
+///
+/// ## Params
+/// - [reg]: Registry to query.
+/// - [axis]: Coordinate axis identifier.
+///
+/// ## Returns
+/// Canonical unit symbol string or [#none].
+reg_axis_name(reg: UnitRegistry, axis: UnitAxisId) -> Utf8String | #none = if axis.raw < 0
+  || axis.raw >= reg.axes.len() { #none } else {
+  did = reg.axes[axis.raw] else #outOfBounds -> UnitDeclId(raw: -1);
+  match reg_decl(reg, did) { #none -> #none, d -> d.name }
+};
+
+/// Returns the coordinate axis assigned to [decl_id], or [#none] for aliases / invalid IDs.
+///
+/// ## Params
+/// - [reg]: Registry to query.
+/// - [decl_id]: Declaration identifier.
+///
+/// ## Returns
+/// `UnitAxisId` or [#none].
+reg_axis_of(reg: UnitRegistry, decl_id: UnitDeclId) -> UnitAxisId | #none = if decl_id.raw < 0
+  || decl_id.raw >= reg.axis_of_decl.len() { #none } else {
+  opt = reg.axis_of_decl[decl_id.raw] else #outOfBounds -> opt_axis_none();
+  if opt.has then opt.val else #none
+};
+
+/// Returns the memoized `ResolvedUnitDef` for [decl_id] after expansion, or [#none].
+///
+/// ## Params
+/// - [reg]: Registry to query.
+/// - [decl_id]: Declaration identifier.
+///
+/// ## Returns
+/// `ResolvedUnitDef` or [#none].
+reg_resolved_decl(reg: UnitRegistry, decl_id: UnitDeclId) -> ResolvedUnitDef | #none = if decl_id.raw < 0
+  || decl_id.raw >= reg.resolved_decls.len() { #none } else {
+  opt = reg.resolved_decls[decl_id.raw] else #outOfBounds -> opt_resolved_none(bexp_one());
+  if opt.has then opt.val else #none
+};
+
+/// Returns the memoized `ResolvedUnitDef` owning coordinate [axis], or [#none].
+///
+/// ## Params
+/// - [reg]: Registry to query.
+/// - [axis]: Coordinate axis identifier.
+///
+/// ## Returns
+/// `ResolvedUnitDef` or [#none].
+reg_resolved_by_axis(reg: UnitRegistry, axis: UnitAxisId) -> ResolvedUnitDef | #none = if axis.raw < 0
+  || axis.raw >= reg.axes.len() { #none } else {
+  did = reg.axes[axis.raw] else #outOfBounds -> UnitDeclId(raw: -1);
+  reg_resolved_decl(reg, did)
+};
+
+/// Returns the `UnitOpContext` (`rad` axis and `#ratio` kind) for operator transfer rules.
+///
+/// ## Params
+/// - [reg]: Registry to query.
+///
+/// ## Returns
+/// `UnitOpContext` snapshot.
+reg_op_context(reg: UnitRegistry) -> UnitOpContext = UnitOpContext(
+  rad_axis: reg.rad_axis,
+  ratio_kind: reg.ratio_kind,
+);
+
+/// Returns the display label (primary symbol or spelling key) for [target].
+///
+/// ## Params
+/// - [reg]: Registry containing [target].
+/// - [target]: Whole-name spelling target.
+///
+/// ## Returns
+/// Primary declaration name or spelling string (`""` if out of bounds).
+reg_target_label(reg: UnitRegistry, target: UnitSpellingTarget) -> Utf8String = match target {
+  #decl(id) -> match reg_decl(reg, id) { #none -> "", d -> d.name },
+  #spellingExpr(idx) -> if idx < 0 || idx >= reg.spelling_exprs.len() { "" } else {
+    (reg.spelling_exprs[idx] else #outOfBounds -> UnitSpelling(spelling: "", means: "")).spelling
+  },
+};
+
+/// Returns the resolved `Unit` for [target], or [#none] if not yet expanded.
+///
+/// ## Params
+/// - [reg]: Expanded registry.
+/// - [target]: Whole-name spelling target.
+///
+/// ## Returns
+/// Resolved `Unit` or [#none].
+reg_target_unit(reg: UnitRegistry, target: UnitSpellingTarget) -> Unit | #none = match target {
+  #decl(id) -> match reg_resolved_decl(reg, id) { #none -> #none, r -> r.unit },
+  #spellingExpr(idx) -> if idx < 0 || idx >= reg.resolved_spellings.len() { #none } else {
+    opt = reg.resolved_spellings[idx] else #outOfBounds -> opt_unit_none();
+    if opt.has then opt.val else #none
+  },
+};
+
+/// Appends one declaration record to [reg], assigning a coordinate axis when non-alias.
+///
+/// ## Params
+/// - [reg]: Registry to update.
+/// - [def]: Validated unit declaration.
+///
+/// ## Returns
+/// Pair `(updated_registry, decl_id)`.
+reg_insert_decl_record(reg: UnitRegistry, def: UnitDef) -> (UnitRegistry, UnitDeclId) {
+  id = UnitDeclId(raw: reg.decls.len());
+  kind = unit_def_classify(def);
+  (axes1, axis_opt, rad1) = match kind {
+    #alias -> (reg.axes, opt_axis_none(), reg.rad_axis),
+    _ -> {
+      ax = UnitAxisId(raw: reg.axes.len());
+      next_axes = reg.axes.push(id);
+      next_rad = if def.name == "rad" && kind == #base { opt_axis_some(ax) } else { reg.rad_axis };
+      (next_axes, opt_axis_some(ax), next_rad)
+    },
+  };
+  next_reg = reg with {
+    decl_by_name = reg.decl_by_name.set(def.name, id),
+    decls = reg.decls.push(def),
+    axes = axes1,
+    axis_of_decl = reg.axis_of_decl.push(axis_opt),
+    resolved_decls = reg.resolved_decls.push(opt_resolved_none(bexp_one())),
+    rad_axis = rad1,
+  };
+  (next_reg, id)
+}

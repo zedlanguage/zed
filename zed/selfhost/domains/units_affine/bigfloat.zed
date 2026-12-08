@@ -1,0 +1,380 @@
+//! High-precision (160-bit) binary floating-point core arithmetic over arbitrary-precision `int` for
+//! single-rounded evaluation of irrational symbolic unit conversion factors (`§4.9`, `§4.12`).
+//!
+//! Mirrors the core representation, constants, arithmetic, roots, and IEEE 754 conversion methods of
+//! `crates/zed-domains/src/units_affine/bigfloat.rs` line-for-line. Transcendental functions (`ln`, `exp`)
+//! and `BaseExpansion` evaluators live in `bigfloat_trans.zed` so every module stays strictly under 500 LOC.
+
+import domains.units.ext_intern.{CanonF32, CanonF64};
+
+import domains.units.ext_num.{
+  Ordering,
+  div_euclid,
+  int_bit_len,
+  int_cmp,
+  int_is_odd,
+  int_pow2,
+  iroot,
+  mul_pow2,
+  safe_shr,
+};
+
+import domains.units.ext_rat.{Rat, rat_from_int, rat_is_neg, rat_is_zero, rat_new, rat_zero};
+
+import domains.units_affine.float_core.{
+  f32_neg_inf,
+  f32_neg_zero,
+  f32_pos_inf,
+  f32_pos_zero,
+  f64_neg_inf,
+  f64_neg_zero,
+  f64_pos_inf,
+  f64_pos_zero,
+  rat_to_f32_exact,
+  rat_to_f64_exact,
+};
+
+/// Working binary significand precision (`160` bits).
+///
+/// ## Returns
+/// `160`.
+bf_prec() -> int = 160;
+
+/// Positive saturation exponent (`i64::MAX / 4 = 2305843009213693951`).
+///
+/// ## Returns
+/// Maximum saturated binary exponent.
+bf_exp_sat_pos() -> int = 2305843009213693951;
+
+/// Negative saturation exponent (`i64::MIN / 4 = -2305843009213693952`).
+///
+/// ## Returns
+/// Minimum saturated binary exponent.
+bf_exp_sat_neg() -> int = -2305843009213693952;
+
+/// High-precision (~160-bit) binary floating-point value
+/// $(-1)^{\text{neg}} \cdot \text{mant} \cdot 2^{\text{exp}}$.
+///
+/// ## Fields
+/// - [neg]: Sign flag (`false` for zero and positive numbers, `true` for negative).
+/// - [mant]: Non-negative arbitrary-precision integer significand (truncated to $\le 160$ bits).
+/// - [exp]: Saturated signed binary exponent in $[\text{EXP\_SAT\_NEG}, \text{EXP\_SAT\_POS}]$.
+struct BigFloat { neg: bool, mant: int, exp: int }
+
+/// Clamps [e] into `[bf_exp_sat_neg(), bf_exp_sat_pos()]` matching Rust `clamp_exp`.
+///
+/// ## Params
+/// - [e]: Unclamped binary exponent.
+///
+/// ## Returns
+/// Saturated exponent.
+bf_clamp_exp(e: int) -> int = if e < bf_exp_sat_neg() { bf_exp_sat_neg() } else if e > bf_exp_sat_pos() {
+  bf_exp_sat_pos()
+} else { e };
+
+/// Parses a lowercase hexadecimal ASCII string [hex] into a non-negative `int`.
+///
+/// ## Params
+/// - [hex]: Lowercase hexadecimal digits `[0-9a-f]+`.
+///
+/// ## Returns
+/// Exact unsigned integer value.
+local parse_hex_int(hex: Utf8String) -> int {
+  n = hex.byte_len();
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    b = hex.byte_at(i) else #outOfBounds -> 48;
+    d = if b >= 48 && b <= 57 then b - 48 else b - 97 + 10;
+    acc' = acc * 16 + d;
+  }.acc
+}
+
+/// Normalizes [x] so zero has `(neg: false, mant: 0, exp: 0)` and any non-zero significand has bit-length
+/// $\le 160$, adjusting and clamping `exp` identically to Rust `BigFloat::normalize`.
+///
+/// ## Params
+/// - [x]: Unnormalized [BigFloat].
+///
+/// ## Returns
+/// Normalized [BigFloat].
+bf_normalize(x: BigFloat) -> BigFloat = if x.mant == 0 { BigFloat(neg: false, mant: 0, exp: 0) } else {
+  bits = int_bit_len(x.mant);
+  if bits > bf_prec() {
+    drop = bits - bf_prec();
+    d = int_pow2(drop);
+    q = div_euclid(x.mant, d) else #divByZero -> 0;
+    BigFloat(neg: x.neg, mant: q, exp: bf_clamp_exp(x.exp + drop))
+  } else { BigFloat(neg: x.neg, mant: x.mant, exp: bf_clamp_exp(x.exp)) }
+};
+
+/// Constructs and normalizes a [BigFloat] from `(neg, mant, exp)`.
+///
+/// ## Params
+/// - [neg]: Sign flag.
+/// - [mant]: Non-negative integer significand.
+/// - [exp]: Signed binary exponent.
+///
+/// ## Returns
+/// Normalized [BigFloat].
+bf_from_parts(neg: bool, mant: int, exp: int) -> BigFloat = bf_normalize(BigFloat(neg:, mant:, exp:));
+
+/// Constructs a positive [BigFloat] from a 160-bit fractional hexadecimal constant [hex].
+///
+/// ## Params
+/// - [hex]: Hexadecimal integer representing $\operatorname{round}(c \cdot 2^{160})$.
+///
+/// ## Returns
+/// Normalized [BigFloat] equal to $\text{val} \cdot 2^{-160}$.
+local bf_from_hex_const(hex: Utf8String) -> BigFloat = bf_from_parts(false, parse_hex_int(hex), -160);
+
+/// Zero [BigFloat] ($0$).
+///
+/// ## Returns
+/// `BigFloat(neg: false, mant: 0, exp: 0)`.
+bf_zero() -> BigFloat = BigFloat(neg: false, mant: 0, exp: 0);
+
+/// Unit [BigFloat] ($1$).
+///
+/// ## Returns
+/// Normalized [BigFloat] equal to $1$.
+bf_one() -> BigFloat = bf_from_parts(false, 1, 0);
+
+/// Constructs a non-negative [BigFloat] from non-negative integer [n].
+///
+/// ## Params
+/// - [n]: Non-negative integer.
+///
+/// ## Returns
+/// Normalized [BigFloat].
+bf_from_positive_int(n: int) -> BigFloat = bf_from_parts(false, n, 0);
+
+/// Constructs a signed [BigFloat] from signed integer [v].
+///
+/// ## Params
+/// - [v]: Signed integer.
+///
+/// ## Returns
+/// Normalized [BigFloat].
+bf_from_int(v: int) -> BigFloat = bf_from_parts(v < 0, abs(v), 0);
+
+/// Exact 160-bit fractional $\pi$ ($\operatorname{round}(\pi \cdot 2^{160}) \cdot 2^{-160}$).
+///
+/// ## Returns
+/// 160-bit [BigFloat] approximation of $\pi$.
+bf_pi() -> BigFloat = bf_from_hex_const("3243f6a8885a308d313198a2e03707344a4093822");
+
+/// Exact 160-bit fractional $\ln(2)$ ($\operatorname{round}(\ln 2 \cdot 2^{160}) \cdot 2^{-160}$).
+///
+/// ## Returns
+/// 160-bit [BigFloat] approximation of $\ln 2$.
+bf_ln2() -> BigFloat = bf_from_hex_const("b17217f7d1cf79abc9e3b39803f2f6af40f34326");
+
+/// Exact 160-bit fractional $\ln(10)$ ($\operatorname{round}(\ln 10 \cdot 2^{160}) \cdot 2^{-160}$).
+///
+/// ## Returns
+/// 160-bit [BigFloat] approximation of $\ln 10$.
+bf_ln10() -> BigFloat = bf_from_hex_const("24d763776aaa2b05ba95b58ae0b4c28a38a3fb3e7");
+
+/// Exact negation $-x$ (zero remains non-negative).
+///
+/// ## Params
+/// - [x]: Input [BigFloat].
+///
+/// ## Returns
+/// Negated [BigFloat].
+bf_neg(x: BigFloat) -> BigFloat = if x.mant == 0 then bf_zero() else x with { neg = !x.neg };
+
+/// Returns the most-significant bit exponent $\text{exp} + \operatorname{bit\_len}(\text{mant}) - 1$.
+///
+/// ## Params
+/// - [x]: Non-zero [BigFloat].
+///
+/// ## Returns
+/// Signed leading-bit binary exponent.
+bf_top_exp(x: BigFloat) -> int = x.exp + int_bit_len(x.mant) - 1;
+
+/// Converts an arbitrary exact `Rat` to a 160-bit [BigFloat] matching Rust `BigFloat::from_rat`.
+///
+/// ## Params
+/// - [r]: Canonical exact rational.
+///
+/// ## Returns
+/// Normalized [BigFloat].
+bf_from_rat(r: Rat) -> BigFloat = if rat_is_zero(r) { bf_zero() } else {
+  num = abs(r.num);
+  den = r.den;
+  shift = int_bit_len(den) - int_bit_len(num) + bf_prec() + 2;
+  q = if shift >= 0 { div_euclid(mul_pow2(num, shift), den) else #divByZero -> 0 } else {
+    scaled_d = mul_pow2(den, -shift);
+    div_euclid(num, scaled_d) else #divByZero -> 0
+  };
+  bf_from_parts(rat_is_neg(r), q, bf_clamp_exp(-shift))
+};
+
+/// Multiplies two [BigFloat] values at 160-bit precision.
+///
+/// ## Params
+/// - [a]: Left factor.
+/// - [b]: Right factor.
+///
+/// ## Returns
+/// Normalized product $a \cdot b$.
+bf_mul(a: BigFloat, b: BigFloat) -> BigFloat = if a.mant == 0 || b.mant == 0 { bf_zero() } else {
+  bf_from_parts(a.neg != b.neg, a.mant * b.mant, bf_clamp_exp(a.exp + b.exp))
+};
+
+/// Divides [a] by [b] at 160-bit precision (`0` when either operand is zero).
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Divisor.
+///
+/// ## Returns
+/// Normalized quotient $a / b$.
+bf_div(a: BigFloat, b: BigFloat) -> BigFloat = if a.mant == 0 || b.mant == 0 { bf_zero() } else {
+  raw_shift = int_bit_len(b.mant) - int_bit_len(a.mant) + bf_prec() + 4;
+  shift = if raw_shift > 0 then raw_shift else 0;
+  q = div_euclid(mul_pow2(a.mant, shift), b.mant) else #divByZero -> 0;
+  bf_from_parts(a.neg != b.neg, q, bf_clamp_exp(a.exp - b.exp - shift))
+};
+
+/// Adds two [BigFloat] values at 160-bit precision with alignment cutoff beyond `PREC + 16`.
+///
+/// ## Params
+/// - [a]: Left addend.
+/// - [b]: Right addend.
+///
+/// ## Returns
+/// Normalized sum $a + b$.
+bf_add(a: BigFloat, b: BigFloat) -> BigFloat = if a.mant == 0 { b } else if b.mant == 0 { a } else {
+  (hi, lo) = if bf_top_exp(a) >= bf_top_exp(b) then (a, b) else (b, a);
+  if bf_top_exp(hi) - bf_top_exp(lo) > bf_prec() + 16 { hi } else {
+    (big, small) = if a.exp >= b.exp then (a, b) else (b, a);
+    diff = big.exp - small.exp;
+    sa = mul_pow2(big.mant, diff);
+    signed_a = if big.neg then -sa else sa;
+    signed_b = if small.neg then -small.mant else small.mant;
+    sum = signed_a + signed_b;
+    if sum == 0 then bf_zero() else bf_from_parts(sum < 0, abs(sum), small.exp)
+  }
+};
+
+/// Raises [base] to a signed integer power [exp] via iterative binary exponentiation.
+///
+/// ## Params
+/// - [base]: Base [BigFloat].
+/// - [exp]: Signed integer exponent.
+///
+/// ## Returns
+/// Normalized power $\text{base}^{\text{exp}}$.
+bf_pow_i64(base: BigFloat, exp: int) -> BigFloat = if exp == 0 { bf_one() } else {
+  acc = loop {
+    initial .res = bf_one();
+    initial cur = base;
+    initial e = abs(exp);
+    while e > 0;
+    if int_is_odd(e) {
+      res' = bf_mul(res, cur);
+    };
+    ne = safe_shr(e, 1);
+    e' = ne;
+    if ne > 0 {
+      cur' = bf_mul(cur, cur);
+    };
+  }.res;
+  if exp < 0 then bf_div(bf_one(), acc) else acc
+};
+
+/// Computes the positive $d$-th root $\sqrt[d]{x}$ of a positive [BigFloat] at 160-bit precision.
+///
+/// ## Params
+/// - [x]: Strictly positive [BigFloat].
+/// - [d]: Positive integer root degree ($d \ge 1$).
+///
+/// ## Returns
+/// Normalized [BigFloat] approximation of $x^{1/d}$.
+bf_nth_root(x: BigFloat, d: int) -> BigFloat {
+  raw_need = d * bf_prec() - int_bit_len(x.mant);
+  need_bits = if raw_need > 0 then raw_need else 0;
+  target_exp = div_euclid(x.exp - need_bits, d) else #divByZero -> 0;
+  raw_shift = x.exp - target_exp * d;
+  shift = if raw_shift > 0 then raw_shift else 0;
+  scaled = mul_pow2(x.mant, shift);
+  root = iroot(scaled, d) else #invalidRoot -> 1;
+  bf_normalize(BigFloat(neg: false, mant: root, exp: bf_clamp_exp(target_exp)))
+}
+
+/// Raises a positive [BigFloat] to a small rational power $p / d$.
+///
+/// ## Params
+/// - [x]: Positive base [BigFloat].
+/// - [p]: Signed integer numerator exponent.
+/// - [d]: Positive integer denominator root degree.
+///
+/// ## Returns
+/// Normalized [BigFloat] approximation of $x^{p/d}$.
+bf_pow_small_rat(x: BigFloat, p: int, d: int) -> BigFloat {
+  root = if d <= 1 then x else bf_nth_root(x, d);
+  bf_pow_i64(root, p)
+}
+
+/// Compares two positive [BigFloat] values [a] and [b] by exact magnitude.
+///
+/// ## Params
+/// - [a]: Positive left operand.
+/// - [b]: Positive right operand.
+///
+/// ## Returns
+/// Exact `Ordering` of [a] vs [b].
+bf_cmp_positive(a: BigFloat, b: BigFloat) -> Ordering {
+  l_top = bf_top_exp(a);
+  r_top = bf_top_exp(b);
+  if l_top != r_top { int_cmp(l_top, r_top) } else {
+    diff = a.exp - b.exp;
+    if diff >= 0 { int_cmp(mul_pow2(a.mant, diff), b.mant) } else { int_cmp(a.mant, mul_pow2(b.mant, -diff)) }
+  }
+}
+
+/// Converts [x] into its exact canonical dyadic `Rat` value.
+///
+/// ## Params
+/// - [x]: Input [BigFloat].
+///
+/// ## Returns
+/// Exact reduced `Rat` equal to $(-1)^{\text{neg}} \cdot \text{mant} \cdot 2^{\text{exp}}$.
+local bf_to_exact_rat(x: BigFloat) -> Rat {
+  signed = if x.neg then -x.mant else x.mant;
+  if x.exp >= 0 { rat_from_int(mul_pow2(signed, x.exp)) } else {
+    den = int_pow2(-x.exp);
+    rat_new(signed, den) else #divByZero -> rat_zero()
+  }
+}
+
+/// Rounds [x] once (RNTE) to an IEEE 754 binary64 `CanonF64` matching Rust `BigFloat::to_f64`.
+///
+/// ## Params
+/// - [x]: 160-bit [BigFloat].
+///
+/// ## Returns
+/// Single-rounded `CanonF64` (exact `+-inf` on overflow, signed `+-0.0` on extreme underflow).
+bf_to_f64(x: BigFloat) -> CanonF64 = if x.mant == 0 { f64_pos_zero() } else {
+  top = bf_top_exp(x);
+  if top > 1023 { if x.neg then f64_neg_inf() else f64_pos_inf() } else if top < -1075 {
+    if x.neg then f64_neg_zero() else f64_pos_zero()
+  } else { rat_to_f64_exact(bf_to_exact_rat(x)) }
+};
+
+/// Rounds [x] once (RNTE) to an IEEE 754 binary32 `CanonF32` matching Rust `BigFloat::to_f32`.
+///
+/// ## Params
+/// - [x]: 160-bit [BigFloat].
+///
+/// ## Returns
+/// Single-rounded `CanonF32` (exact `+-inf` on overflow, signed `+-0.0f32` on extreme underflow).
+bf_to_f32(x: BigFloat) -> CanonF32 = if x.mant == 0 { f32_pos_zero() } else {
+  top = bf_top_exp(x);
+  if top > 127 { if x.neg then f32_neg_inf() else f32_pos_inf() } else if top < -150 {
+    if x.neg then f32_neg_zero() else f32_pos_zero()
+  } else { rat_to_f32_exact(bf_to_exact_rat(x)) }
+};

@@ -1,0 +1,214 @@
+//! Normative top-level `UnitText` parser entry points (`§4.2`).
+//!
+//! Mirrors `crates/zed-domains/src/units/parse.rs` (lines 68–260, 394–403), building on `parse_factors.zed`,
+//! `parse_num.zed`, and `parse_num_utf8.zed` so every module stays strictly under the 500 LOC ceiling.
+
+import domains.units.parse_factors.{
+  FactorsParseResult,
+  LinearParseResult,
+  ParseUnitTextResult,
+  ParsedUnitLinear,
+  parse_denominator,
+  parse_unit_kind,
+  parse_unit_name,
+  parse_unit_product,
+};
+
+import domains.units.parse_num.{collapse_slash_spaces, fold_unit_lookalikes};
+
+import domains.units.parse_num_utf8.{
+  Cursor,
+  cur_advance_ascii,
+  cur_is_eof,
+  cur_new,
+  cur_peek_cp,
+  cur_peek_str,
+  cur_rest,
+  parse_err,
+  str_contains_cp,
+  str_ends_with,
+  str_replace_cp,
+  str_starts_with,
+};
+
+import domains.units.prefix.{opt_str_none, opt_str_some};
+
+import domains.units.types.{LogBase, UnitError};
+
+/// Internal match result for a logarithmic unit prefix (`log10(`, `log2(`, `log(`).
+///
+/// ## Variants
+/// - [#some]: Matched `LogBase` and ASCII prefix length (`6`, `5`, or `4`).
+/// - [#none]: Input does not start with a logarithmic unit prefix.
+type LogPrefixMatch = #some(base: LogBase, prefix_len: int) | #none;
+
+/// Re-exports Unicode lookalike folding from `parse_num.zed` (`§4.4`).
+///
+/// ## Params
+/// - [s]: Raw unit spelling string.
+///
+/// ## Returns
+/// Lookalike-folded canonical UTF-8 string.
+parse_fold_unit_lookalikes(s: Utf8String) -> Utf8String = fold_unit_lookalikes(s);
+
+/// Returns `true` iff a leading `'1'` at [cur] stands as a standalone dimensionless numerator (`"1"`,
+/// `"1/s"`, `"1 #ratio"`, `"1)"`).
+///
+/// ## Params
+/// - [cur]: Cursor positioned at `'1'`.
+///
+/// ## Returns
+/// `true` when the character immediately following `'1'` terminates the numerator.
+local is_one_boundary(cur: Cursor) -> bool {
+  after = cur_advance_ascii(cur, 1);
+  nxt = cur_peek_cp(after);
+  if nxt < 0 || nxt == 47 || nxt == 41 { true } else if nxt == 32 {
+    cur_peek_str(after, " #") || cur_peek_str(after, " /")
+  } else { false }
+}
+
+/// Parses a `UnitLinear = (UnitProduct | "1") ("/" (UnitFactor | "(" UnitProduct ")"))?`.
+///
+/// ## Params
+/// - [cur]: Parser cursor.
+/// - [in_log]: `true` when parsing inside `log(...)`.
+///
+/// ## Returns
+/// `#ok(cur:, linear:)` or `#parseError`.
+local parse_unit_linear(cur: Cursor, in_log: bool) -> LinearParseResult {
+  num_res: FactorsParseResult = if cur_peek_cp(cur) == 49 && is_one_boundary(cur) {
+    #ok(cur: cur_advance_ascii(cur, 1), factors: [])
+  } else { parse_unit_product(cur, in_log) };
+  match num_res {
+    #ok(c1, numerator) -> if cur_peek_str(c1, " /") {
+      parse_err(cur.input, "spaces are not allowed around `/`", [collapse_slash_spaces(cur.input)])
+    } else if cur_peek_cp(c1) == 47 {
+      c2 = cur_advance_ascii(c1, 1);
+      if cur_peek_cp(c2) == 32 {
+        parse_err(cur.input, "spaces are not allowed around `/`", [collapse_slash_spaces(cur.input)])
+      } else {
+        match parse_denominator(c2, in_log) {
+          #ok(c3, denominator) -> #ok(cur: c3, linear: ParsedUnitLinear(numerator:, denominator:)),
+          err -> err,
+        }
+      }
+    } else { #ok(cur: c1, linear: ParsedUnitLinear(numerator:, denominator: [])) },
+    err -> err,
+  }
+}
+
+/// Matches a leading logarithmic unit prefix (`log10(`, `log2(`, or `log(`).
+///
+/// ## Params
+/// - [input]: Full `UnitText` string.
+///
+/// ## Returns
+/// `#some(base:, prefix_len:)` or `#none`.
+local match_log_prefix(input: Utf8String) -> LogPrefixMatch = if str_starts_with(input, "log10(") {
+  #some(base: #base10, prefix_len: 6)
+} else if str_starts_with(input, "log2(") { #some(base: #base2, prefix_len: 5) } else if str_starts_with(
+  input,
+  "log(",
+) { #some(base: #natural, prefix_len: 4) } else { #none };
+
+/// Parses a `UnitLog = ("log10" | "log2" | "log") "(" UnitLinear ")"` expression.
+///
+/// ## Params
+/// - [input]: Original full `UnitText` string.
+/// - [base]: Matched `LogBase`.
+/// - [prefix_len]: ASCII length of the matched `"log*("` prefix.
+///
+/// ## Returns
+/// `#ok(parsed: #log(base:, inner:))` or `#parseError`.
+local parse_unit_log(input: Utf8String, base: LogBase, prefix_len: int) -> ParseUnitTextResult {
+  c0 = cur_advance_ascii(cur_new(input), prefix_len);
+  match parse_unit_linear(c0, true) {
+    #ok(c1, inner) -> if cur_peek_str(c1, " #") {
+      parse_err(input, "logarithmic unit cannot carry a kind atom inside `log(...)`", [])
+    } else if cur_peek_cp(c1) != 41 {
+      parse_err(input, "expected closing `)` for logarithmic unit", [])
+    } else {
+      c2 = cur_advance_ascii(c1, 1);
+      if !cur_is_eof(c2) {
+        parse_err(input, "logarithmic unit cannot be combined with trailing factors or kinds", [])
+      } else { #ok(parsed: #log(base:, inner:)) }
+    },
+    err -> err,
+  }
+}
+
+/// Builds the trailing-text diagnostic when unconsumed characters remain after parsing.
+///
+/// ## Params
+/// - [input]: Full `UnitText` string.
+/// - [rest]: Remaining unconsumed suffix.
+/// - [already_has_kind]: `true` when one trailing `#kind` atom was already parsed.
+///
+/// ## Returns
+/// Structured `#parseError`.
+local unexpected_tail_error(
+  input: Utf8String,
+  rest: Utf8String,
+  already_has_kind: bool,
+) -> UnitError = if already_has_kind && str_starts_with(rest, " #") {
+  parse_err(input, "at most one kind atom is allowed", [])
+} else { parse_err(input, "unexpected trailing text `" ++ rest ++ "`", []) };
+
+/// Returns `true` iff [name] matches the normative `UnitName` grammar (`§4.2`) and contains no forbidden
+/// Greek capital Kappa (`U+039A`).
+///
+/// ## Params
+/// - [name]: Candidate unit name string.
+///
+/// ## Returns
+/// `true` when [name] is a single valid `UnitName` with zero trailing characters.
+is_valid_unit_name(name: Utf8String) -> bool = if name.byte_len() == 0 || str_contains_cp(name, 922) {
+  false
+} else { match parse_unit_name(cur_new(name)) { #ok(cur, _) -> cur_is_eof(cur), _ -> false } };
+
+/// Parses a compile-time `UnitText` string strictly according to `§4.2`, returning structured errors with
+/// closed repair suggestions on malformed input.
+///
+/// ## Params
+/// - [input]: Raw `UnitText` string.
+///
+/// ## Returns
+/// `#ok(parsed:)` with `ParsedUnitText` AST, or `#parseError` `UnitError`.
+parse_unit_text(input: Utf8String) -> ParseUnitTextResult = if str_contains_cp(input, 922) {
+  // Forbid Greek capital Kappa `Κ` (`U+039A`), suggesting Latin `K`.
+  parse_err(
+    input,
+    "Greek capital Kappa `Κ` (U+039A) is forbidden in unit text; use Latin `K`",
+    [str_replace_cp(input, 922, "K")],
+  )
+} else if input.byte_len() == 0 { #ok(parsed: #empty) } else if str_starts_with(input, "ln(")
+  && str_ends_with(input, ")") {
+  // Closed repair: `ln(...)` -> `log(...)`.
+  rest = input.slice(3, input.len());
+  parse_err(input, "use `log(...)` instead of `ln(...)` for natural logarithmic units", ["log(" ++ rest])
+} else if str_starts_with(input, "#") {
+  match parse_unit_kind(cur_new(input)) {
+    #ok(c1, kind) -> if !cur_is_eof(c1) {
+      parse_err(input, "unexpected trailing characters after kind atom", [])
+    } else { #ok(parsed: #kindOnly(kind:)) },
+    err -> err,
+  }
+} else {
+  match match_log_prefix(input) {
+    #some(base, prefix_len) -> parse_unit_log(input, base, prefix_len),
+    #none -> match parse_unit_linear(cur_new(input), false) {
+      #ok(c1, linear) -> if cur_peek_str(c1, " #") {
+        c2 = cur_advance_ascii(c1, 1);
+        match parse_unit_kind(c2) {
+          #ok(c3, kind_name) -> if !cur_is_eof(c3) { unexpected_tail_error(input, cur_rest(c3), true) } else {
+            #ok(parsed: #linear(linear:, kind: opt_str_some(kind_name)))
+          },
+          err -> err,
+        }
+      } else if !cur_is_eof(c1) { unexpected_tail_error(input, cur_rest(c1), false) } else {
+        #ok(parsed: #linear(linear:, kind: opt_str_none()))
+      },
+      err -> err,
+    },
+  }
+};

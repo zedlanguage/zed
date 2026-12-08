@@ -1,0 +1,430 @@
+//! Catalog Entry 10 dispatcher: domain checks, two-level affine+XOR stride verification, and concrete
+//! kernel/overlap collision counterexamples.
+//!
+//! Mirrors `crates/zed-domains/src/injective/bit_swizzle_check.rs` in pure `SyntaxMode::DotAssign` Zed
+//! (forwarding `eval_bit_swizzle_int` and `invert_bit_swizzle_int` from `bit_swizzle_eval.zed`).
+
+import domains.injective.bit_swizzle.{apply_gf2_masks, gf2_inverse_opt, solve_gf2_stack};
+
+import domains.injective.bit_swizzle_eval.{
+  OptInt,
+  OptOuterAffine,
+  eval_bit_swizzle_int,
+  int_to_u64_opt,
+  invert_bit_swizzle_int,
+  opt_outer_none,
+  two_pow,
+};
+
+import domains.injective.eval.{
+  OptIntPair,
+  default_witness_vec,
+  opt_int_pair_none,
+  pick_int_in_domain,
+  pick_two_ints_with_diff,
+};
+
+import domains.injective.eval_verify.{
+  OptCollision,
+  dropped_or_refuse,
+  opt_collision_none,
+  set_witness_at,
+  verify_collision_pair,
+};
+
+import domains.injective.types.{
+  CheckMode,
+  EdgeInvertibility,
+  InjectivityOutcome,
+  InjectivityRefusal,
+  InjectivityWitness,
+  KeyDomain,
+  KeyExpr,
+  check_mode_wants_collision,
+  injectivity_catalog_version,
+};
+
+import domains.injective.types_ops.{opt_domain_refusal_none};
+
+import domains.shapes.ext_dom.{iv_hi, iv_lo};
+
+import domains.shapes.ext_dom_int.{IntDomain, idom_contains};
+
+import domains.units.ext_num.{floor_div, rem_euclid};
+
+/// Forwarding wrapper for `eval_bit_swizzle_int` matching Rust module visibility.
+///
+/// ## Params
+/// - [val]: Input integer key.
+/// - [width_bits]: Swizzle width $W \in [1, 64]$.
+/// - [basis_masks]: Forward GF(2) column basis masks.
+/// - [outer_affine]: Optional two-level outer affine `(stride, offset)`.
+///
+/// ## Returns
+/// Present `OptInt` with swizzled output, or absent if basis is invalid.
+eval_swizzle_int(
+  val: int,
+  width_bits: int,
+  basis_masks: [int],
+  outer_affine: OptOuterAffine,
+) -> OptInt = eval_bit_swizzle_int(val, width_bits, basis_masks, outer_affine);
+
+/// Forwarding wrapper for `invert_bit_swizzle_int` matching Rust module visibility.
+///
+/// ## Params
+/// - [out]: Swizzled output integer.
+/// - [width_bits]: Swizzle width $W \in [1, 64]$.
+/// - [inverse_masks]: Exact inverse GF(2) column basis masks.
+/// - [outer_affine]: Optional two-level outer affine `(stride, offset)`.
+///
+/// ## Returns
+/// Present `OptInt` with preimage integer, or absent if out of image or invalid.
+invert_swizzle_int(
+  out: int,
+  width_bits: int,
+  inverse_masks: [int],
+  outer_affine: OptOuterAffine,
+) -> OptInt = invert_bit_swizzle_int(out, width_bits, inverse_masks, outer_affine);
+
+/// Constructs a proven Entry 10 `InjectivityOutcome`.
+///
+/// ## Params
+/// - [invertibility]: Push-pull invertibility tier.
+/// - [width_bits]: Swizzle bit width $W$.
+/// - [basis_masks]: Forward GF(2) column masks.
+/// - [inverse_masks]: Exact inverse GF(2) column masks.
+/// - [outer_affine]: Optional two-level outer affine parameters.
+///
+/// ## Returns
+/// `#proven` outcome carrying `#dBitSwizzle`.
+local proven_swizzle(
+  invertibility: EdgeInvertibility,
+  width_bits: int,
+  basis_masks: [int],
+  inverse_masks: [int],
+  outer_affine: OptOuterAffine,
+) -> InjectivityOutcome = #proven(
+  witness: InjectivityWitness(
+    catalog_version: injectivity_catalog_version(),
+    entry: #bitSwizzleAffine,
+    invertibility:,
+    requires_collision_atom: false,
+    sub_witnesses: [],
+    detail: #dBitSwizzle(width_bits:, basis_masks:, inverse_masks:, outer_affine:),
+  ),
+);
+
+/// Constructs a canonical Entry 10 refusal outcome with [reason].
+///
+/// ## Params
+/// - [reason]: Plain-English refusal reason.
+///
+/// ## Returns
+/// `#refused` outcome for `#bitSwizzleAffine`.
+local refuse_swizzle(reason: Utf8String) -> InjectivityOutcome = #refused(
+  refusal: InjectivityRefusal(
+    nearest_entry: #bitSwizzleAffine,
+    domain_refusal: opt_domain_refusal_none(),
+    reason:,
+    repair_hint: "use a full-rank 1..=64-bit GF(2) swizzle (with |outer_stride| >= 2^W) "
+      ++ "or widen with `.group(...)`",
+  ),
+);
+
+/// Builds and self-verifies an Entry 10 collision for integers [a] and [b] at [coord].
+///
+/// ## Params
+/// - [expr]: Bit-swizzle key expression.
+/// - [coord]: Active source coordinate index.
+/// - [a]: First colliding integer value.
+/// - [b]: Second colliding integer value.
+/// - [domains]: Full coordinate domain array.
+/// - [reason]: Plain-English collision explanation.
+///
+/// ## Returns
+/// Present `OptCollision` if verified, else absent.
+local make_col(
+  expr: KeyExpr,
+  coord: int,
+  a: int,
+  b: int,
+  domains: [KeyDomain],
+  reason: Utf8String,
+) -> OptCollision {
+  k1 = set_witness_at(default_witness_vec(domains), coord, #wInt(v: a));
+  k2 = set_witness_at(default_witness_vec(domains), coord, #wInt(v: b));
+  verify_collision_pair(expr, k1, k2, #bitSwizzleAffine, reason)
+}
+
+/// Returns `true` iff [id]'s interval is finitely bounded inside $[0, \text{modulus})$.
+///
+/// ## Params
+/// - [id]: Integer domain of the swizzled coordinate.
+/// - [modulus]: Exact power of two $2^W$.
+///
+/// ## Returns
+/// `true` when $0 \le lo \le hi < 2^W$.
+local fits_within_width(id: IntDomain, modulus: int) -> bool = match iv_lo(id.interval) {
+  #finite(lo) -> match iv_hi(id.interval) { #finite(hi) -> lo >= 0 && hi < modulus, _ -> false },
+  _ -> false,
+};
+
+/// Returns `true` iff [id]'s interval lies entirely inside a single $2^W$ tile
+/// ($\lfloor lo / 2^W \rfloor = \lfloor hi / 2^W \rfloor$).
+///
+/// ## Params
+/// - [id]: Integer domain of the swizzled coordinate.
+/// - [modulus]: Exact power of two $2^W$.
+///
+/// ## Returns
+/// `true` when both endpoints are finite and share the same tile quotient.
+local same_tile_domain(id: IntDomain, modulus: int) -> bool = match iv_lo(id.interval) {
+  #finite(lo) -> match iv_hi(id.interval) {
+    #finite(hi) -> {
+      q_lo = floor_div(lo, modulus) else #divByZero -> 0;
+      q_hi = floor_div(hi, modulus) else #divByZero -> 1;
+      q_lo == q_hi
+    },
+    _ -> false,
+  },
+  _ -> false,
+};
+
+/// Synthesizes two colliding inputs across adjacent $2^W$ tiles when `|stride| < 2^W`.
+///
+/// ## Params
+/// - [stride]: Outer affine stride ($|\text{stride}| < 2^W$).
+/// - [modulus]: Exact power of two $2^W$.
+/// - [inverse_masks]: Exact inverse GF(2) column masks $B^{-1}$.
+/// - [id]: Integer domain of the swizzled coordinate.
+/// - [dom]: Full coordinate `KeyDomain`.
+///
+/// ## Returns
+/// Present `OptIntPair` `(a, b)` inside [id] colliding under the two-level map, or absent.
+local find_stride_overlap(
+  stride: int,
+  modulus: int,
+  inverse_masks: [int],
+  id: IntDomain,
+  dom: KeyDomain,
+) -> OptIntPair = if stride == 0 { pick_two_ints_with_diff(dom, modulus) } else {
+  abs_opt = int_to_u64_opt(abs(stride));
+  if !abs_opt.has { opt_int_pair_none() } else {
+    // Invert `|stride|` through `B^{-1}` so adjacent tiles collide at identical output.
+    r_step = apply_gf2_masks(abs_opt.val, inverse_masks);
+    q_base = floor_div(pick_int_in_domain(id), modulus) else #divByZero -> 0;
+    base_tile = q_base * modulus;
+    (a, b) = if stride < 0 { (base_tile, base_tile + modulus + r_step) } else {
+      (base_tile + r_step, base_tile + modulus)
+    };
+    if idom_contains(id, a) && idom_contains(id, b) { OptIntPair(has: true, a:, b:) } else {
+      opt_int_pair_none()
+    }
+  }
+};
+
+/// Completes checking a full-rank pure $W$-bit GF(2) swizzle (no outer affine layer).
+///
+/// ## Params
+/// - [expr]: Bit-swizzle key expression.
+/// - [coord]: Active coordinate index.
+/// - [width_bits]: Swizzle width $W$.
+/// - [basis_masks]: Forward GF(2) column masks.
+/// - [inverse_masks]: Inverse GF(2) column masks.
+/// - [modulus]: Exact integer $2^W$.
+/// - [id]: Coordinate integer domain.
+/// - [domains]: Full domain array.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// Proven bijective witness, wrap-around collision, or refusal.
+local finish_pure(
+  expr: KeyExpr,
+  coord: int,
+  width_bits: int,
+  basis_masks: [int],
+  inverse_masks: [int],
+  modulus: int,
+  id: IntDomain,
+  domains: [KeyDomain],
+  mode: CheckMode,
+) -> InjectivityOutcome = if fits_within_width(id, modulus) {
+  proven_swizzle(#bijective, width_bits, basis_masks, inverse_masks, opt_outer_none())
+} else {
+  col = if check_mode_wants_collision(mode) {
+    dom = domains[coord] else #outOfBounds -> #unbounded;
+    pair = pick_two_ints_with_diff(dom, modulus);
+    if pair.has { make_col(expr, coord, pair.a, pair.b, domains, "domain exceeds 2^W swizzle width") } else {
+      opt_collision_none()
+    }
+  } else { opt_collision_none() };
+  if col.has { #collision(col: col.col) } else {
+    refuse_swizzle("pure W-bit swizzle requires key domain within [0, 2^W)")
+  }
+};
+
+/// Completes checking a full-rank pure or two-level GF(2) swizzle against domain and stride bounds.
+///
+/// ## Params
+/// - [expr]: Bit-swizzle key expression.
+/// - [coord]: Active coordinate index.
+/// - [width_bits]: Swizzle width $W$.
+/// - [basis_masks]: Forward GF(2) column masks.
+/// - [inverse_masks]: Inverse GF(2) column masks.
+/// - [outer_affine]: Optional two-level outer affine `(stride, offset)`.
+/// - [modulus]: Exact integer $2^W$.
+/// - [id]: Coordinate integer domain.
+/// - [domains]: Full domain array.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// Proven witness, adjacent-tile collision, or refusal.
+local finish_invertible(
+  expr: KeyExpr,
+  coord: int,
+  width_bits: int,
+  basis_masks: [int],
+  inverse_masks: [int],
+  outer_affine: OptOuterAffine,
+  modulus: int,
+  id: IntDomain,
+  domains: [KeyDomain],
+  mode: CheckMode,
+) -> InjectivityOutcome = if !outer_affine.has {
+  finish_pure(expr, coord, width_bits, basis_masks, inverse_masks, modulus, id, domains, mode)
+} else {
+  abs_s = abs(outer_affine.stride);
+  if abs_s >= modulus {
+    tier: EdgeInvertibility = if abs_s == modulus then #bijective else #injective;
+    proven_swizzle(tier, width_bits, basis_masks, inverse_masks, outer_affine)
+  } else if same_tile_domain(id, modulus) {
+    proven_swizzle(#injective, width_bits, basis_masks, inverse_masks, outer_affine)
+  } else {
+    col = if check_mode_wants_collision(mode) {
+      dom = domains[coord] else #outOfBounds -> #unbounded;
+      pair = find_stride_overlap(outer_affine.stride, modulus, inverse_masks, id, dom);
+      if pair.has {
+        make_col(expr, coord, pair.a, pair.b, domains, "two-level outer stride < 2^W overlaps adjacent tiles")
+      } else { opt_collision_none() }
+    } else { opt_collision_none() };
+    if col.has { #collision(col: col.col) } else {
+      refuse_swizzle("two-level affine+XOR swizzle requires |outer_stride| >= 2^W")
+    }
+  }
+};
+
+/// Synthesizes a concrete collision along non-zero kernel vector [kernel_vec] for a rank-deficient GF(2)
+/// matrix, or refuses when no domain pair fits.
+///
+/// ## Params
+/// - [expr]: Bit-swizzle key expression.
+/// - [coord]: Active coordinate index.
+/// - [kernel_vec]: Minimal non-zero GF(2) kernel vector.
+/// - [modulus]: Exact integer $2^W$.
+/// - [id]: Coordinate integer domain.
+/// - [domains]: Full domain array.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// Verified `#collision` along [kernel_vec], or `#refused`.
+local kernel_collision(
+  expr: KeyExpr,
+  coord: int,
+  kernel_vec: int,
+  modulus: int,
+  id: IntDomain,
+  domains: [KeyDomain],
+  mode: CheckMode,
+) -> InjectivityOutcome = if !check_mode_wants_collision(mode) {
+  refuse_swizzle("GF(2) bit-swizzle matrix is rank-deficient")
+} else {
+  // First attempt the canonical `(0, kernel_vec)` pair when both lie inside `id`.
+  col0 = if idom_contains(id, 0) && idom_contains(id, kernel_vec) {
+    make_col(
+      expr,
+      coord,
+      0,
+      kernel_vec,
+      domains,
+      "rank-deficient GF(2) bit-swizzle maps 0 and kernel vector to the same key",
+    )
+  } else { opt_collision_none() };
+  if col0.has { #collision(col: col0.col) } else {
+    // Otherwise perturb a canonical member `base` inside its `2^W` tile by `kernel_vec`.
+    base = pick_int_in_domain(id);
+    r_int = rem_euclid(base, modulus) else #divByZero -> -1;
+    r_opt = int_to_u64_opt(r_int);
+    col1 = if r_opt.has {
+      partner = base - r_int + bitXor(r_opt.val, kernel_vec);
+      if idom_contains(id, partner) {
+        make_col(
+          expr,
+          coord,
+          base,
+          partner,
+          domains,
+          "rank-deficient GF(2) bit-swizzle collides along non-zero kernel vector",
+        )
+      } else { opt_collision_none() }
+    } else { opt_collision_none() };
+    if col1.has { #collision(col: col1.col) } else {
+      refuse_swizzle("GF(2) bit-swizzle matrix is rank-deficient")
+    }
+  }
+};
+
+/// Checks Catalog Entry 10 (`#bitSwizzle`) over [domains] and [active].
+///
+/// ## Params
+/// - [expr]: Bit-swizzle key expression.
+/// - [coord]: Source coordinate index.
+/// - [width_bits]: Swizzle bit width $W \in [1, 64]$.
+/// - [basis_masks]: Forward GF(2) column basis masks.
+/// - [outer_affine]: Optional two-level outer affine `(stride, offset)`.
+/// - [domains]: Full coordinate domains.
+/// - [active]: Active non-singleton coordinate indices.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// Proven Entry 10 witness, verified collision, or deterministic refusal.
+check_bit_swizzle(
+  expr: KeyExpr,
+  coord: int,
+  width_bits: int,
+  basis_masks: [int],
+  outer_affine: OptOuterAffine,
+  domains: [KeyDomain],
+  active: [int],
+  mode: CheckMode,
+) -> InjectivityOutcome = match solve_gf2_stack(width_bits, basis_masks) {
+  #err(msg) -> refuse_swizzle(msg),
+  #ok(solve) -> {
+    a0 = active[0] else #outOfBounds -> -1;
+    if active.len() != 1 || a0 != coord {
+      dropped_or_refuse(expr, domains, active, #bitSwizzleAffine, mode)
+    } else {
+      dom = domains[coord] else #outOfBounds -> #unbounded;
+      match dom {
+        #intDom(id) -> {
+          modulus = two_pow(width_bits);
+          inv_opt = gf2_inverse_opt(solve);
+          if inv_opt.has {
+            finish_invertible(
+              expr,
+              coord,
+              width_bits,
+              basis_masks,
+              inv_opt.masks,
+              outer_affine,
+              modulus,
+              id,
+              domains,
+              mode,
+            )
+          } else { kernel_collision(expr, coord, solve.kernel_vec, modulus, id, domains, mode) }
+        },
+        _ -> refuse_swizzle("GF(2) bit-swizzle witness requires an integer key domain"),
+      }
+    }
+  },
+};

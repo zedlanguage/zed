@@ -1,0 +1,201 @@
+//! Disjoint single-coordinate and lexicographically ordered multi-coordinate partition grouping for Catalog
+//! Entry 3 component products (`tuple.zed`).
+//!
+//! Mirrors `ComponentPartitions` and `partition_component_groups` from
+//! `crates/zed-domains/src/injective/tuple.rs` with deterministic $O(k \log k)$ lexicographic sorting
+//! matching Rust `BTreeMap<Vec<u32>, Vec<usize>>`.
+
+import domains.injective.affine_peel.{fill_int_buckets, fill_ints};
+
+import domains.injective.types.{KeyExpr};
+
+import domains.units.ext_num.{Ordering, int_cmp};
+
+/// Raw `(coords, elem_idx)` entry before lexicographic grouping of multi-coordinate elements.
+///
+/// ## Fields
+/// - [coords]: Strictly ascending referenced active coordinates (`len >= 2`).
+/// - [elem_idx]: Index of the tuple element in `flat`.
+struct MultiEntry { coords: [int], elem_idx: int }
+
+/// Grouped multi-coordinate partition bucket matching one entry of Rust `BTreeMap<Vec<u32>, Vec<usize>>`.
+///
+/// ## Fields
+/// - [coords]: Strictly ascending coordinate subset.
+/// - [indices]: Element indices in `flat` referencing exactly [coords].
+struct MultiGroup { coords: [int], indices: [int] }
+
+/// Disjoint single-coordinate and multi-coordinate tuple partitions for Catalog Entry 3.
+///
+/// ## Fields
+/// - [single_elems]: Per-active-position list of tuple elements referencing only that coordinate.
+/// - [multi_groups]: Lexicographically sorted multi-coordinate element groups.
+/// - [coord_elem_count]: Total count of tuple elements referencing each active position.
+struct ComponentPartitions { single_elems: [[int]], multi_groups: [MultiGroup], coord_elem_count: [int] }
+
+/// Lexicographically compares two strictly ascending coordinate arrays [a] and [b].
+///
+/// ## Params
+/// - [a]: Left coordinate array.
+/// - [b]: Right coordinate array.
+///
+/// ## Returns
+/// Exact three-way `Ordering` matching Rust `Vec<u32>::cmp`.
+local coords_cmp(a: [int], b: [int]) -> Ordering {
+  limit = min(a.len(), b.len());
+  st = loop i {
+    initial .ord: Ordering = #eq;
+    while i < limit && ord == #eq;
+    va = a[i] else #outOfBounds -> 0;
+    vb = b[i] else #outOfBounds -> 0;
+    ord' = int_cmp(va, vb);
+  };
+  if st.ord != #eq then st.ord else int_cmp(a.len(), b.len())
+}
+
+/// Returns `true` iff [a] precedes or equals [b] by `(coords, elem_idx)`.
+///
+/// ## Params
+/// - [a]: Left multi-coordinate entry.
+/// - [b]: Right multi-coordinate entry.
+///
+/// ## Returns
+/// `true` when `a <= b` in exact lexicographic order.
+local multi_entry_le(a: MultiEntry, b: MultiEntry) -> bool = match coords_cmp(a.coords, b.coords) {
+  #lt -> true,
+  #gt -> false,
+  #eq -> a.elem_idx <= b.elem_idx,
+};
+
+/// Merges two sorted [MultiEntry] slices in $O(|left| + |right|)$ time.
+///
+/// ## Params
+/// - [left]: First sorted slice.
+/// - [right]: Second sorted slice.
+///
+/// ## Returns
+/// Combined sorted [MultiEntry] array.
+local merge_multi_entries(left: [MultiEntry], right: [MultiEntry]) -> [MultiEntry] {
+  empty_c: [int] = [];
+  dummy = MultiEntry(coords: empty_c, elem_idx: 0);
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [MultiEntry] = [];
+    while i < left.len() || j < right.len();
+    if i >= left.len() {
+      out' = out.push(right[j] else #outOfBounds -> dummy);
+      j' = j + 1;
+    } else if j >= right.len() {
+      out' = out.push(left[i] else #outOfBounds -> dummy);
+      i' = i + 1;
+    } else {
+      a = left[i] else #outOfBounds -> dummy;
+      b = right[j] else #outOfBounds -> dummy;
+      if multi_entry_le(a, b) {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
+    };
+  }.out
+}
+
+/// Deterministic $O(k \log k)$ merge sort of [MultiEntry] records by `(coords, elem_idx)`.
+///
+/// ## Params
+/// - [xs]: Unsorted multi-coordinate entries.
+///
+/// ## Returns
+/// Sorted [MultiEntry] array.
+local sort_multi_entries(xs: [MultiEntry]) -> [MultiEntry] = if xs.len() <= 1 { xs } else {
+  mid = xs.len() div 2;
+  merge_multi_entries(sort_multi_entries(xs.slice(0, mid)), sort_multi_entries(xs.slice(mid, xs.len())))
+};
+
+/// Collapses sorted [MultiEntry] items with equal `coords` into canonical [MultiGroup] buckets.
+///
+/// ## Params
+/// - [sorted]: Lexicographically sorted [MultiEntry] list.
+///
+/// ## Returns
+/// Deduplicated [MultiGroup] array in exact `BTreeMap` key order.
+local group_multi_entries(sorted: [MultiEntry]) -> [MultiGroup] = if sorted.len() == 0 { [] } else {
+  empty_c: [int] = [];
+  dummy = MultiEntry(coords: empty_c, elem_idx: 0);
+  first = sorted[0] else #outOfBounds -> dummy;
+  st = loop i {
+    initial .groups: [MultiGroup] = [];
+    initial .cur_coords = first.coords;
+    initial .cur_idxs: [int] = [first.elem_idx];
+    while i + 1 < sorted.len();
+    nxt = sorted[i + 1] else #outOfBounds -> dummy;
+    if coords_cmp(cur_coords, nxt.coords) == #eq {
+      cur_idxs' = cur_idxs.push(nxt.elem_idx);
+    } else {
+      groups' = groups.push(MultiGroup(coords: cur_coords, indices: cur_idxs));
+      cur_coords' = nxt.coords;
+      cur_idxs' = [nxt.elem_idx];
+    };
+  };
+  st.groups.push(MultiGroup(coords: st.cur_coords, indices: st.cur_idxs))
+};
+
+/// Partitions flattened tuple elements into single-coordinate and multi-coordinate groups, recording exact
+/// per-coordinate reference counts across all elements.
+///
+/// ## Params
+/// - [flat]: Flattened tuple elements.
+/// - [elem_coords]: Referenced active coordinates per flattened element.
+/// - [active_len]: Count of active coordinates.
+/// - [coord_to_active]: Lookup table `coord -> active_pos`.
+///
+/// ## Returns
+/// Canonical [ComponentPartitions] structure.
+partition_component_groups(
+  flat: [KeyExpr],
+  elem_coords: [[int]],
+  active_len: int,
+  coord_to_active: [int],
+) -> ComponentPartitions {
+  st = loop idx {
+    initial .single_elems = fill_int_buckets(active_len);
+    initial .raw_multi: [MultiEntry] = [];
+    initial .counts = fill_ints(active_len, 0);
+    while idx < elem_coords.len();
+    empty_c: [int] = [];
+    coords: [int] = elem_coords[idx] else #outOfBounds -> empty_c;
+    // Count every reference to each active coordinate (including opaque elements).
+    next_counts = loop j {
+      initial .cnt = counts;
+      while j < coords.len();
+      c = coords[j] else #outOfBounds -> 0;
+      pos = coord_to_active[c] else #outOfBounds -> -1;
+      if pos >= 0 {
+        cur = cnt[pos] else #outOfBounds -> 0;
+        cnt' = cnt.set(pos, cur + 1) else #outOfBounds -> [];
+      };
+    }.cnt;
+    counts' = next_counts;
+    elem = flat[idx] else #outOfBounds -> #constInt(n: 0);
+    is_op = match elem { #opaque(_, _) -> true, _ -> false };
+    if !is_op && coords.len() > 0 && coords.len() < active_len {
+      if coords.len() == 1 {
+        c0 = coords[0] else #outOfBounds -> 0;
+        pos0 = coord_to_active[c0] else #outOfBounds -> 0;
+        empty_b: [int] = [];
+        old_b: [int] = single_elems[pos0] else #outOfBounds -> empty_b;
+        single_elems' = single_elems.set(pos0, old_b.push(idx)) else #outOfBounds -> [];
+      } else {
+        raw_multi' = raw_multi.push(MultiEntry(coords:, elem_idx: idx));
+      };
+    };
+  };
+  ComponentPartitions(
+    single_elems: st.single_elems,
+    multi_groups: group_multi_entries(sort_multi_entries(st.raw_multi)),
+    coord_elem_count: st.counts,
+  )
+}

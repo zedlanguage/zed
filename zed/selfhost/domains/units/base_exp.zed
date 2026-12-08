@@ -1,0 +1,401 @@
+//! Exact `BaseExpansion` symbolic scale arithmetic (`§4.9`, `§4.11`).
+//!
+//! Mirrors the `BaseExpansion` core of `crates/zed-domains/src/units/repairs.rs` line-for-line in pure
+//! `SyntaxMode::DotAssign` Zed, placed in its own module so `units/def.zed`, `units/expand.zed`,
+//! `units/repairs.zed`, and `units_affine/*` share it without circular imports.
+//!
+//! Represents $r \cdot \pi^{p} \cdot \prod_i b_i^{q_i} \cdot \vec{v}$ where every axis in `base_vec` is a
+//! `#base` coordinate and `fractional_factors` holds any remaining non-integer positive rational powers
+//! $(b_i, q_i)$ with $b_i \ne 1$.
+
+import domains.units.ext_num.{
+  Ordering,
+  ceil_div,
+  floor_div,
+  gcd,
+  int_bit_len,
+  int_cmp,
+  int_is_odd,
+  int_pow2,
+  safe_shr,
+};
+
+import domains.units.ext_rat.{
+  Rat,
+  rat_add,
+  rat_eq,
+  rat_from_int,
+  rat_is_int,
+  rat_is_one,
+  rat_is_zero,
+  rat_mul,
+  rat_new,
+  rat_one,
+  rat_pow_checked,
+  rat_zero,
+};
+
+import domains.units.vec.{UnitVec, uvec_add_scaled, uvec_eq, uvec_from_axis, uvec_one};
+
+/// Maximum bit-width permitted for exact rational scale factors (`4096` bits).
+///
+/// ## Returns
+/// Exact cap `4096`.
+local max_factor_bits() -> int = 4096;
+
+/// Maximum root degree permitted when collapsing fractional radical factors (`256`).
+///
+/// ## Returns
+/// Exact cap `256`.
+local max_root_degree() -> int = 256;
+
+/// One remaining non-integer positive rational power `base ^ exp` in a [BaseExpansion].
+///
+/// ## Fields
+/// - [base]: Positive rational base ($\ne 1$).
+/// - [exp]: Non-zero non-integer rational exponent.
+struct FracFactor { base: Rat, exp: Rat }
+
+/// Exact full `#base`-expanded representation of a unit (`§4.9`, `§4.11`).
+///
+/// Represents $r \cdot \pi^p \cdot \prod_i b_i^{q_i} \cdot \vec{v}$ where every coordinate of [base_vec] is a
+/// `#base` axis.
+///
+/// ## Fields
+/// - [base_vec]: Exponent vector strictly in `#base` coordinate axes.
+/// - [rational_factor]: Exact rational scale factor from integer-power contributions.
+/// - [pi_power]: Exact rational power of $\pi$.
+/// - [fractional_factors]: Remaining non-integer rational powers $(b_i, q_i)$ with $b_i \ne 1$.
+struct BaseExpansion {
+  base_vec: UnitVec,
+  rational_factor: Rat,
+  pi_power: Rat,
+  fractional_factors: [FracFactor],
+}
+
+/// Identity base expansion ($1$).
+///
+/// ## Returns
+/// [BaseExpansion] representing dimensionless `1`.
+bexp_one() -> BaseExpansion = BaseExpansion(
+  base_vec: uvec_one(),
+  rational_factor: rat_one(),
+  pi_power: rat_zero(),
+  fractional_factors: [],
+);
+
+/// Base expansion of a single `#base` coordinate axis ($1 \cdot \text{axis}^1$).
+///
+/// ## Params
+/// - [axis]: Raw `UnitAxisId` index.
+///
+/// ## Returns
+/// Unit-scale [BaseExpansion] on [axis].
+bexp_from_base_axis(axis: int) -> BaseExpansion = BaseExpansion(
+  base_vec: uvec_from_axis(axis),
+  rational_factor: rat_one(),
+  pi_power: rat_zero(),
+  fractional_factors: [],
+);
+
+/// Multiplies [be] by $\text{factor} \cdot \pi^{\text{pi\_power}}$.
+///
+/// ## Params
+/// - [be]: Base expansion to scale.
+/// - [factor]: Positive rational factor.
+/// - [pi_power]: Integer power of $\pi$.
+///
+/// ## Returns
+/// Scaled [BaseExpansion].
+bexp_scaled(be: BaseExpansion, factor: Rat, pi_power: int) -> BaseExpansion = be with {
+  rational_factor = rat_mul(be.rational_factor, factor),
+  pi_power = rat_add(be.pi_power, rat_from_int(pi_power)),
+};
+
+/// Removes element at [pos] from [xs] via swap-remove matching Rust `Vec::swap_remove`.
+///
+/// ## Params
+/// - [xs]: Non-empty array of [FracFactor].
+/// - [pos]: Valid index in `0..xs.len()`.
+///
+/// ## Returns
+/// Array with element [pos] removed in `O(1)` swaps.
+local swap_remove_frac(xs: [FracFactor], pos: int) -> [FracFactor] {
+  n = xs.len();
+  if pos < 0 || pos >= n { xs } else if pos == n - 1 { xs.slice(0, n - 1) } else {
+    last = xs[n - 1] else _ -> FracFactor(base: rat_one(), exp: rat_zero());
+    replaced: [FracFactor] = xs.set(pos, last) else _ -> [];
+    replaced.slice(0, n - 1)
+  }
+}
+
+/// Finds the index of [base] in [factors], or `-1` if absent.
+///
+/// ## Params
+/// - [factors]: Existing fractional factors.
+/// - [base]: Rational base to locate.
+///
+/// ## Returns
+/// Index in `0..factors.len()`, or `-1`.
+local find_frac_base(factors: [FracFactor], base: Rat) -> int = loop i {
+  initial .found = -1;
+  while i < factors.len() && found < 0;
+  f = factors[i] else _ -> FracFactor(base: rat_zero(), exp: rat_zero());
+  if rat_eq(f.base, base) {
+    found' = i;
+  };
+}.found;
+
+/// Incorporates $\text{base}^{\text{exp}}$ into [out], folding integer powers into `rational_factor` when
+/// within `max_factor_bits()`.
+///
+/// ## Params
+/// - [out]: Accumulator base expansion.
+/// - [base]: Positive rational base.
+/// - [exp]: Rational exponent.
+///
+/// ## Returns
+/// Updated [BaseExpansion].
+local apply_factor_pow(out: BaseExpansion, base: Rat, exp: Rat) -> BaseExpansion = if rat_is_zero(exp)
+  || rat_is_one(base) { out } else if rat_is_int(exp) {
+  match rat_pow_checked(base, exp.num, max_factor_bits()) {
+    #divByZero -> apply_factor_pow_frac(out, base, exp),
+    #overflow -> apply_factor_pow_frac(out, base, exp),
+    powered -> out with { rational_factor = rat_mul(out.rational_factor, powered) },
+  }
+} else { apply_factor_pow_frac(out, base, exp) };
+
+/// Merges a non-integer or oversized power `(base, exp)` into `out.fractional_factors`.
+///
+/// ## Params
+/// - [out]: Accumulator base expansion.
+/// - [base]: Positive rational base.
+/// - [exp]: Rational exponent.
+///
+/// ## Returns
+/// Updated [BaseExpansion].
+local apply_factor_pow_frac(out: BaseExpansion, base: Rat, exp: Rat) -> BaseExpansion {
+  pos = find_frac_base(out.fractional_factors, base);
+  if pos >= 0 {
+    prev = out.fractional_factors[pos] else _ -> FracFactor(base:, exp: rat_zero());
+    combined = rat_add(prev.exp, exp);
+    if rat_is_zero(combined) {
+      out with { fractional_factors = swap_remove_frac(out.fractional_factors, pos) }
+    } else if rat_is_int(combined) {
+      match rat_pow_checked(base, combined.num, max_factor_bits()) {
+        #divByZero -> out with {
+          fractional_factors = out.fractional_factors.set(pos, FracFactor(base:, exp: combined)) else _ -> [],
+        },
+        #overflow -> out with {
+          fractional_factors = out.fractional_factors.set(pos, FracFactor(base:, exp: combined)) else _ -> [],
+        },
+        powered -> out with {
+          rational_factor = rat_mul(out.rational_factor, powered),
+          fractional_factors = swap_remove_frac(out.fractional_factors, pos),
+        },
+      }
+    } else {
+      out with {
+        fractional_factors = out.fractional_factors.set(pos, FracFactor(base:, exp: combined)) else _ -> [],
+      }
+    }
+  } else { out with { fractional_factors = out.fractional_factors.push(FracFactor(base:, exp:)) } }
+}
+
+/// Computes $\text{lhs} \cdot \text{other}^{\text{exp}}$ exactly.
+///
+/// ## Params
+/// - [lhs]: Base expansion accumulator.
+/// - [other]: Factor base expansion.
+/// - [exp]: Rational exponent applied to [other].
+///
+/// ## Returns
+/// Combined [BaseExpansion].
+bexp_mul_pow(lhs: BaseExpansion, other: BaseExpansion, exp: Rat) -> BaseExpansion = if rat_is_zero(exp) {
+  lhs
+} else {
+  // Combine base-axis vector and `pi` exponent first, then fold rational and fractional bases.
+  with_vec = lhs with {
+    base_vec = uvec_add_scaled(lhs.base_vec, other.base_vec, exp),
+    pi_power = rat_add(lhs.pi_power, rat_mul(other.pi_power, exp)),
+  };
+  with_rat = apply_factor_pow(with_vec, other.rational_factor, exp);
+  n = other.fractional_factors.len();
+  loop i {
+    initial .acc = with_rat;
+    while i < n;
+    ff = other.fractional_factors[i] else _ -> FracFactor(base: rat_one(), exp: rat_zero());
+    acc' = apply_factor_pow(acc, ff.base, rat_mul(ff.exp, exp));
+  }.acc
+};
+
+/// Compares $\text{base}^{\text{exp}}$ against [target] with early-exit overflow cutoff.
+///
+/// ## Params
+/// - [base]: Positive integer candidate root.
+/// - [exp]: Positive integer degree.
+/// - [target]: Target positive integer.
+///
+/// ## Returns
+/// Exact `Ordering` of $\text{base}^{\text{exp}}$ vs [target].
+local cmp_pow(base: int, exp: int, target: int) -> Ordering {
+  st = loop {
+    initial .acc = 1;
+    initial p = base;
+    initial e = exp;
+    initial .exceeded = false;
+    while e > 0 && !exceeded;
+    (acc1, ex1) = if int_is_odd(e) {
+      na = acc * p;
+      if na > target then (acc, true) else (na, false)
+    } else { (acc, false) };
+    ne = safe_shr(e, 1);
+    (p2, ex2) = if !ex1 && ne > 0 {
+      np = p * p;
+      if np > target then (p, true) else (np, false)
+    } else { (p, ex1) };
+    acc' = acc1;
+    p' = p2;
+    e' = ne;
+    exceeded' = ex2;
+  };
+  if st.exceeded then #gt else int_cmp(st.acc, target)
+}
+
+/// Returns the exact integer $d$-th root of positive [target] iff $\text{root}^d = \text{target}$.
+///
+/// ## Params
+/// - [target]: Positive integer.
+/// - [d]: Positive root degree.
+///
+/// ## Returns
+/// Exact $d$-th root integer, or [#none] when [target] is not a perfect $d$-th power.
+local exact_nth_root(target: int, d: int) -> int | #none = if d <= 1 || target == 1 { target } else {
+  bits = int_bit_len(target);
+  lo_shift = floor_div(if bits > 0 then bits - 1 else 0, d) else _ -> 0;
+  hi_shift = ceil_div(bits, d) else _ -> 0;
+  // Binary search in `[2^lo_shift, 2^hi_shift]` matching Rust `exact_nth_root`.
+  st = loop {
+    initial lo = int_pow2(lo_shift);
+    initial hi = int_pow2(hi_shift);
+    initial .ans: int | #none = #none;
+    initial done = false;
+    while lo <= hi && !done;
+    mid = (lo + hi) div 2;
+    match cmp_pow(mid, d, target) {
+      #eq -> {
+        ans' = mid;
+        done' = true;
+      },
+      #lt -> {
+        lo' = mid + 1;
+      },
+      #gt -> {
+        hi' = mid - 1;
+      },
+    };
+  };
+  st.ans
+};
+
+/// Collapses fractional factors $\prod b_i^{q_i}$ into a single exact `Rat` when their common root is exact
+/// and within bit/degree caps; returns [#none] otherwise.
+///
+/// ## Params
+/// - [factors]: Remaining fractional factors.
+///
+/// ## Returns
+/// Collapsed exact `Rat` or [#none].
+local resolve_fractional_factors(factors: [FracFactor]) -> Rat | #none = if factors.len() == 0 {
+  rat_one()
+} else {
+  // Compute LCM of exponent denominators bounded by `max_root_degree()`.
+  d_st = loop i {
+    initial .d = 1;
+    initial .ok = true;
+    while i < factors.len() && ok;
+    ff = factors[i] else _ -> FracFactor(base: rat_one(), exp: rat_zero());
+    g = gcd(d, ff.exp.den);
+    nd = (floor_div(d, g) else _ -> 1) * ff.exp.den;
+    if nd <= 0 || nd > max_root_degree() {
+      ok' = false;
+    } else {
+      d' = nd;
+    };
+  };
+  if !d_st.ok { #none } else {
+    // Raise product to the common degree `d` and test exact integer `d`-th roots.
+    p_st = loop i {
+      initial .prod = rat_one();
+      initial .ok = true;
+      while i < factors.len() && ok;
+      ff = factors[i] else _ -> FracFactor(base: rat_one(), exp: rat_zero());
+      mult = floor_div(d_st.d, ff.exp.den) else _ -> 1;
+      scaled_exp = ff.exp.num * mult;
+      match rat_pow_checked(ff.base, scaled_exp, max_factor_bits()) {
+        #divByZero -> {
+          ok' = false;
+        },
+        #overflow -> {
+          ok' = false;
+        },
+        term -> {
+          np = rat_mul(prod, term);
+          if int_bit_len(np.num) > max_factor_bits() || int_bit_len(np.den) > max_factor_bits() {
+            ok' = false;
+          } else {
+            prod' = np;
+          };
+        },
+      };
+    };
+    if !p_st.ok { #none } else {
+      match exact_nth_root(p_st.prod.num, d_st.d) {
+        #none -> #none,
+        u -> match exact_nth_root(p_st.prod.den, d_st.d) {
+          #none -> #none,
+          v -> rat_new(u, v) else _ -> rat_one(),
+        },
+      }
+    }
+  }
+};
+
+/// Returns the exact rational ratio `lhs / rhs` when both expansions share identical `#base` dimensions,
+/// `pi_power == 0`, and all fractional radicals collapse rationally; else [#none].
+///
+/// ## Params
+/// - [lhs]: Numerator base expansion.
+/// - [rhs]: Denominator base expansion.
+///
+/// ## Returns
+/// Exact rational conversion ratio, or [#none].
+bexp_rational_ratio_to(lhs: BaseExpansion, rhs: BaseExpansion) -> Rat | #none = if !uvec_eq(
+  lhs.base_vec,
+  rhs.base_vec,
+) { #none } else {
+  ratio = bexp_mul_pow(lhs, rhs, rat_from_int(-1));
+  if !rat_is_zero(ratio.pi_power) { #none } else {
+    match resolve_fractional_factors(ratio.fractional_factors) {
+      #none -> #none,
+      extra -> rat_mul(ratio.rational_factor, extra),
+    }
+  }
+};
+
+/// Returns `true` iff [lhs] and [rhs] share identical `#base` dimensions and a purely rational conversion
+/// ratio.
+///
+/// ## Params
+/// - [lhs]: Left expansion.
+/// - [rhs]: Right expansion.
+///
+/// ## Returns
+/// `true` when [bexp_rational_ratio_to] succeeds.
+bexp_has_rational_ratio_to(lhs: BaseExpansion, rhs: BaseExpansion) -> bool = match bexp_rational_ratio_to(
+  lhs,
+  rhs,
+) {
+  #none -> false,
+  _ -> true,
+};

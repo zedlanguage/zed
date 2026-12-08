@@ -1,0 +1,256 @@
+//! Decidable polynomial-time generic unit inference solver ([UnitInferSolver]) over $\mathbb{Q}$ (`§4.1`).
+//!
+//! Mirrors the `UnitInferSolver` API of `crates/zed-domains/src/units/infer.rs` (lines 166–270), delegating
+//! two-phase Markowitz sparse Gaussian elimination to `infer_solve.zed` and term/solution algebra to
+//! `infer_terms.zed`.
+
+import domains.units.ext_rat.{Rat, rat_from_int, rat_zero};
+
+import domains.units.infer_heap.{HeapEntry, heap_push};
+
+import domains.units.infer_solve.{SparseRow, back_substitute, forward_eliminate};
+
+import domains.units.infer_terms.{
+  UnitConstraint,
+  UnitSolution,
+  UnitTerm,
+  VarCoeff,
+  add_scaled_vars,
+  mismatch_err,
+  uconstraint_eq,
+  uterm_div,
+  uterm_mul,
+  uterm_one,
+  uterm_pow,
+  uterm_sqrt,
+};
+
+import domains.units.types.{UnitError, UnitVarId};
+
+import domains.units.vec.{uvec_div, uvec_is_one};
+
+/// Exact sparse Gaussian elimination unit-inference solver over $\mathbb{Q}$ (`§4.1`).
+///
+/// ## Fields
+/// - [var_count]: High-water count of unit variables `0..var_count`.
+/// - [constraints]: Collected linear unit equality constraints.
+struct UnitInferSolver { var_count: int, constraints: [UnitConstraint] }
+
+/// Result of solving a [UnitInferSolver] linear constraint system.
+///
+/// ## Variants
+/// - [#ok]: Unique most-general `UnitSolution` (particular solution + free kernel basis).
+type UnitSolveResult = #ok(solution: UnitSolution) | UnitError;
+
+/// Creates an empty [UnitInferSolver].
+///
+/// ## Returns
+/// Fresh solver with zero variables and zero constraints.
+solver_new() -> UnitInferSolver = UnitInferSolver(var_count: 0, constraints: []);
+
+/// Allocates a fresh polymorphic unit variable in [s].
+///
+/// ## Params
+/// - [s]: Current solver state.
+///
+/// ## Returns
+/// Pair `(next_solver, fresh_var_id)`.
+solver_fresh_var(s: UnitInferSolver) -> (UnitInferSolver, UnitVarId) {
+  id = UnitVarId(raw: s.var_count);
+  (s with { var_count = s.var_count + 1 }, id)
+}
+
+/// Ensures `s.var_count` covers at least [n] variables (`0..n`).
+///
+/// ## Params
+/// - [s]: Current solver state.
+/// - [n]: Minimum variable count.
+///
+/// ## Returns
+/// Updated [UnitInferSolver].
+solver_ensure_vars(s: UnitInferSolver, n: int) -> UnitInferSolver = if n > s.var_count then s with {
+  var_count = n,
+} else s;
+
+/// Updates `var_count` to cover every unit variable occurring in [term].
+///
+/// ## Params
+/// - [cur_count]: Current variable count.
+/// - [term]: Unit term to scan.
+///
+/// ## Returns
+/// Updated variable count.
+local observe_term_vars(cur_count: int, term: UnitTerm) -> int {
+  dummy = VarCoeff(var: UnitVarId(raw: 0), coeff: rat_zero());
+  loop i {
+    initial .vc = cur_count;
+    while i < term.vars.len();
+    v = (term.vars[i] else #outOfBounds -> dummy).var;
+    need = v.raw + 1;
+    if need > vc {
+      vc' = need;
+    };
+  }.vc
+}
+
+/// Adds an equality constraint `lhs == rhs` to [s].
+///
+/// ## Params
+/// - [s]: Current solver state.
+/// - [lhs]: Left-hand unit term.
+/// - [rhs]: Right-hand unit term.
+///
+/// ## Returns
+/// Updated [UnitInferSolver].
+solver_add_eq(s: UnitInferSolver, lhs: UnitTerm, rhs: UnitTerm) -> UnitInferSolver {
+  vc1 = observe_term_vars(s.var_count, lhs);
+  vc2 = observe_term_vars(vc1, rhs);
+  s with { var_count = vc2, constraints = s.constraints.push(uconstraint_eq(lhs, rhs)) }
+}
+
+/// Adds the constraint `out == a * b` to [s].
+///
+/// ## Params
+/// - [s]: Current solver state.
+/// - [out]: Result unit term.
+/// - [a]: Left factor term.
+/// - [b]: Right factor term.
+///
+/// ## Returns
+/// Updated [UnitInferSolver].
+solver_add_mul(
+  s: UnitInferSolver,
+  out: UnitTerm,
+  a: UnitTerm,
+  b: UnitTerm,
+) -> UnitInferSolver = solver_add_eq(s, out, uterm_mul(a, b));
+
+/// Adds the constraint `out == a / b` to [s].
+///
+/// ## Params
+/// - [s]: Current solver state.
+/// - [out]: Result unit term.
+/// - [a]: Numerator term.
+/// - [b]: Denominator term.
+///
+/// ## Returns
+/// Updated [UnitInferSolver].
+solver_add_div(
+  s: UnitInferSolver,
+  out: UnitTerm,
+  a: UnitTerm,
+  b: UnitTerm,
+) -> UnitInferSolver = solver_add_eq(s, out, uterm_div(a, b));
+
+/// Adds the constraint `out == base ^ exp` to [s].
+///
+/// ## Params
+/// - [s]: Current solver state.
+/// - [out]: Result unit term.
+/// - [base]: Base unit term.
+/// - [exp]: Rational exponent.
+///
+/// ## Returns
+/// Updated [UnitInferSolver].
+solver_add_pow(
+  s: UnitInferSolver,
+  out: UnitTerm,
+  base: UnitTerm,
+  exp: Rat,
+) -> UnitInferSolver = solver_add_eq(s, out, uterm_pow(base, exp));
+
+/// Adds the constraint `out == sqrt(arg)` to [s].
+///
+/// ## Params
+/// - [s]: Current solver state.
+/// - [out]: Result unit term.
+/// - [arg]: Radicand unit term.
+///
+/// ## Returns
+/// Updated [UnitInferSolver].
+solver_add_sqrt(s: UnitInferSolver, out: UnitTerm, arg: UnitTerm) -> UnitInferSolver = solver_add_eq(
+  s,
+  out,
+  uterm_sqrt(arg),
+);
+
+/// Registers every variable in [lhs] into `(col_rows, col_deg)` for newly built row [row_id].
+///
+/// ## Params
+/// - [col_rows]: Per-column row incidence lists.
+/// - [col_deg]: Per-column active degrees.
+/// - [lhs]: Row variable terms.
+/// - [row_id]: Newly appended row index.
+///
+/// ## Returns
+/// Updated `(col_rows, col_deg)` pair.
+local index_row_vars(col_rows: [[int]], col_deg: [int], lhs: [VarCoeff], row_id: int) -> ([[int]], [int]) {
+  dummy = VarCoeff(var: UnitVarId(raw: 0), coeff: rat_zero());
+  st = loop i {
+    initial .cr = col_rows;
+    initial .cd = col_deg;
+    while i < lhs.len();
+    idx = (lhs[i] else #outOfBounds -> dummy).var.raw;
+    list: [int] = cr[idx] else #outOfBounds -> [];
+    prev = cd[idx] else #outOfBounds -> 0;
+    cr' = cr.set(idx, list.push(row_id)) else #outOfBounds -> [];
+    cd' = cd.set(idx, prev + 1) else #outOfBounds -> [];
+  };
+  (st.cr, st.cd)
+}
+
+/// Solves the constraint system [s] via exact two-phase sparse Gaussian elimination over $\mathbb{Q}$,
+/// returning either the unique most-general `UnitSolution` or an exact `#dimensionMismatch` `UnitError`.
+///
+/// ## Params
+/// - [s]: Constraint system to solve.
+///
+/// ## Returns
+/// `#ok(solution:)` or `#dimensionMismatch`.
+solver_solve(s: UnitInferSolver) -> UnitSolveResult {
+  num_vars = s.var_count;
+  // Allocate initial empty column incidence lists and zero degree counters.
+  init_cols = loop i {
+    initial .cr: [[int]] = [];
+    initial .cd: [int] = [];
+    while i < num_vars;
+    cr' = cr.push([]);
+    cd' = cd.push(0);
+  };
+  dummy_c = uconstraint_eq(uterm_one(), uterm_one());
+  neg_one = rat_from_int(-1);
+  // Normalize each constraint `lhs == rhs` into `lhs.vars - rhs.vars = rhs.known / lhs.known`.
+  build = loop idx {
+    initial .rows: [SparseRow] = [];
+    initial .cr = init_cols.cr;
+    initial .cd = init_cols.cd;
+    initial .hp: [HeapEntry] = [];
+    initial .err: UnitError | #none = #none;
+    initial has_err = false;
+    while idx < s.constraints.len() && !has_err;
+    c = s.constraints[idx] else #outOfBounds -> dummy_c;
+    lhs = add_scaled_vars(c.lhs.vars, c.rhs.vars, neg_one);
+    rhs = uvec_div(c.rhs.known, c.lhs.known);
+    if lhs.len() == 0 {
+      if !uvec_is_one(rhs) {
+        err' = mismatch_err(rhs, idx);
+        has_err' = true;
+      };
+    } else {
+      row_id = rows.len();
+      nnz = lhs.len();
+      (cr1, cd1) = index_row_vars(cr, cd, lhs, row_id);
+      rows' = rows.push(SparseRow(lhs:, rhs:, active: true, origin: idx, version: 0));
+      cr' = cr1;
+      cd' = cd1;
+      hp' = heap_push(hp, HeapEntry(nnz:, row_id:, version: 0));
+    };
+  };
+  match build.err {
+    #none -> match forward_eliminate(build.rows, build.cr, build.cd, build.hp) {
+      #ok(rows_final, pivot_order) -> #ok(solution: back_substitute(num_vars, rows_final, pivot_order)),
+      err -> err,
+    },
+    e -> e,
+  }
+}

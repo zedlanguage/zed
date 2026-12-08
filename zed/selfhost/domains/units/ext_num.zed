@@ -1,0 +1,439 @@
+//! Exact arbitrary-precision integer number theory, ordering, and string helpers shared across
+//! `zed/selfhost/domains/{injective,shapes,units,units_affine}/`.
+//!
+//! Mirrors `crates/zed-num/src/{arith,int}.rs` in pure `SyntaxMode::DotAssign` Zed so all extended-domain
+//! modules compile standalone before integration rewires imports to `num.*`.
+//!
+//! Complexity:
+//! - [gcd] and [egcd]: $O(\log \min(|a|, |b|))$ strictly iterative.
+//! - [int_bit_len] and [iroot]: $O(\log \text{bits}(|n|))$ / $O(\log |n|)$.
+
+/// Three-way total ordering result matching Rust `std::cmp::Ordering`.
+///
+/// ## Variants
+/// - [#lt]: Left operand is strictly less than right operand.
+/// - [#eq]: Operands are equal.
+/// - [#gt]: Left operand is strictly greater than right operand.
+type Ordering = #lt | #eq | #gt;
+
+/// Default maximum combined congruence modulus bit-width (`1024` bits) for CRT merges.
+///
+/// ## Returns
+/// Exact structural refusal threshold $1024$.
+default_crt_max_bits() -> int = 1024;
+
+/// Default maximum integer exponentiation bit-width (`4096` bits) for checked powers.
+///
+/// ## Returns
+/// Exact structural refusal threshold $4096$.
+default_pow_max_bits() -> int = 4096;
+
+/// Compares two arbitrary-precision integers [a] and [b].
+///
+/// ## Params
+/// - [a]: Left integer operand.
+/// - [b]: Right integer operand.
+///
+/// ## Returns
+/// [#lt] if $a < b$, [#gt] if $a > b$, or [#eq] if $a = b$.
+int_cmp(a: int, b: int) -> Ordering = if a < b then #lt else if a > b then #gt else #eq;
+
+/// Reverses a three-way [Ordering] value ([o]).
+///
+/// ## Params
+/// - [o]: Ordering to invert.
+///
+/// ## Returns
+/// [#gt] for [#lt], [#lt] for [#gt], and [#eq] for [#eq].
+ord_rev(o: Ordering) -> Ordering = match o { #lt -> #gt, #eq -> #eq, #gt -> #lt };
+
+/// Lexicographically chains two [Ordering] values ([a] then [b]).
+///
+/// ## Params
+/// - [a]: Primary ordering.
+/// - [b]: Tie-breaker ordering used only when [a] is [#eq].
+///
+/// ## Returns
+/// [a] if non-equal, otherwise [b].
+ord_then(a: Ordering, b: Ordering) -> Ordering = match a { #eq -> b, other -> other };
+
+/// Returns `true` iff [n] is odd ($n \equiv 1 \pmod 2$).
+///
+/// ## Params
+/// - [n]: Arbitrary integer.
+///
+/// ## Returns
+/// `true` when bit `0` of [n] is `1`.
+int_is_odd(n: int) -> bool = bitAnd(n, 1) != 0;
+
+/// Returns `true` iff [n] is even ($n \equiv 0 \pmod 2$).
+///
+/// ## Params
+/// - [n]: Arbitrary integer.
+///
+/// ## Returns
+/// `true` when bit `0` of [n] is `0`.
+int_is_even(n: int) -> bool = bitAnd(n, 1) == 0;
+
+/// Safe logical right shift by non-negative [k] (returns [x] when `k <= 0`).
+///
+/// ## Params
+/// - [x]: Integer operand.
+/// - [k]: Shift amount.
+///
+/// ## Returns
+/// `shr(x, k)` for `k > 0`, else [x].
+safe_shr(x: int, k: int) -> int = if k > 0 then shr(x, k) else x;
+
+/// Safe logical left shift by non-negative [k] (returns [x] when `k <= 0`).
+///
+/// ## Params
+/// - [x]: Integer operand.
+/// - [k]: Shift amount.
+///
+/// ## Returns
+/// `shl(x, k)` for `k > 0`, else [x].
+safe_shl(x: int, k: int) -> int = if k > 0 then shl(x, k) else x;
+
+/// Exact mathematical floor division $\lfloor a / b \rfloor$ (`#divByZero` if `b == 0`).
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Non-zero divisor.
+///
+/// ## Returns
+/// Exact quotient $\lfloor a / b \rfloor$.
+///
+/// ## Fails
+/// - [#divByZero]: When [b] is zero.
+floor_div(a: int, b: int) -> int | #divByZero = if b == 0 { #divByZero } else {
+  q = a div b;
+  rem = a - q * b;
+  if rem == 0 || rem > 0 == b > 0 then q else q - 1
+};
+
+/// Exact mathematical ceiling division $\lceil a / b \rceil$ (`#divByZero` if `b == 0`).
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Non-zero divisor.
+///
+/// ## Returns
+/// Exact quotient $\lceil a / b \rceil$.
+///
+/// ## Fails
+/// - [#divByZero]: When [b] is zero.
+ceil_div(a: int, b: int) -> int | #divByZero = if b == 0 { #divByZero } else {
+  q = a div b;
+  rem = a - q * b;
+  if rem == 0 || rem > 0 != b > 0 then q else q + 1
+};
+
+/// Exact Euclidean division returning $q$ such that $a = q \cdot b + r$ with $0 \le r < |b|$.
+///
+/// Matches Rust `Int::div_euclid`: floor division for $b > 0$, ceiling division for $b < 0$.
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Non-zero divisor.
+///
+/// ## Returns
+/// Exact Euclidean quotient.
+///
+/// ## Fails
+/// - [#divByZero]: When [b] is zero.
+div_euclid(a: int, b: int) -> int | #divByZero = if b == 0 { #divByZero } else if b > 0 {
+  floor_div(a, b)
+} else { ceil_div(a, b) };
+
+/// Exact Euclidean remainder $r \in [0, |b|)$ satisfying $a = q \cdot b + r$.
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Non-zero divisor.
+///
+/// ## Returns
+/// Canonical non-negative remainder in $[0, |b|)$.
+///
+/// ## Fails
+/// - [#divByZero]: When [b] is zero.
+rem_euclid(a: int, b: int) -> int | #divByZero = if b == 0 { #divByZero } else {
+  q = div_euclid(a, b) else _ -> 0;
+  a - q * b
+};
+
+/// Extended Euclidean algorithm result satisfying $a \cdot x + b \cdot y = g$ with $g \ge 0$.
+///
+/// ## Fields
+/// - [g]: Non-negative greatest common divisor $\gcd(|a|, |b|)$.
+/// - [x]: Bézout coefficient for $a$.
+/// - [y]: Bézout coefficient for $b$.
+struct Egcd { g: int, x: int, y: int }
+
+/// Computes the non-negative greatest common divisor $\gcd(|a|, |b|)$ iteratively in $O(\log \min(|a|, |b|))$
+/// steps.
+///
+/// ## Params
+/// - [a]: First integer.
+/// - [b]: Second integer.
+///
+/// ## Returns
+/// Non-negative $\gcd(|a|, |b|)$ (`0` when both operands are `0`).
+gcd(a: int, b: int) -> int = loop {
+  initial .cur = abs(a);
+  initial rem = abs(b);
+  while rem != 0;
+  next_rem = cur mod rem else _ -> 0;
+  cur' = rem;
+  rem' = next_rem;
+}.cur;
+
+/// Strictly iterative extended Euclidean algorithm in $O(\log \min(|a|, |b|))$ steps.
+///
+/// ## Params
+/// - [a]: First integer.
+/// - [b]: Second integer.
+///
+/// ## Returns
+/// [Egcd] triple $(g, x, y)$ with $g \ge 0$ and $a \cdot x + b \cdot y = g$.
+egcd(a: int, b: int) -> Egcd {
+  st = loop {
+    initial .old_r = a;
+    initial r = b;
+    initial .old_s = 1;
+    initial s = 0;
+    initial .old_t = 0;
+    initial t = 1;
+    while r != 0;
+    q = floor_div(old_r, r) else _ -> 0;
+    old_r' = r;
+    r' = old_r - q * r;
+    old_s' = s;
+    s' = old_s - q * s;
+    old_t' = t;
+    t' = old_t - q * t;
+  };
+  if st.old_r < 0 { Egcd(g: -st.old_r, x: -st.old_s, y: -st.old_t) } else {
+    Egcd(g: st.old_r, x: st.old_s, y: st.old_t)
+  }
+}
+
+/// Returns the exact binary bit-length $\lceil \log_2(|n| + 1) \rceil$ of $|n|$ (`0` for `0`).
+///
+/// ## Params
+/// - [n]: Arbitrary integer.
+///
+/// ## Returns
+/// Number of binary bits required to represent $|n|$ (`0` when `n == 0`).
+int_bit_len(n: int) -> int {
+  mag = abs(n);
+  if mag == 0 { 0 } else {
+    // Phase 1: double shift stride until `mag >> step == 0`.
+    hi_step = loop {
+      initial .step = 1;
+      while safe_shr(mag, step) != 0;
+      step' = step * 2;
+    }.step;
+    // Phase 2: binary-narrow exact bit index in `[0, hi_step)`.
+    loop {
+      initial .lo = 0;
+      initial hi = hi_step;
+      while lo + 1 < hi;
+      mid = (lo + hi) div 2;
+      if safe_shr(mag, mid) != 0 {
+        lo' = mid;
+      } else {
+        hi' = mid;
+      };
+    }.lo
+      + 1
+  }
+}
+
+/// Computes $2^{\text{shift}}$ for non-negative [shift].
+///
+/// ## Params
+/// - [shift]: Non-negative bit exponent.
+///
+/// ## Returns
+/// Exact integer $2^{\text{shift}}$ (`1` when `shift <= 0`).
+int_pow2(shift: int) -> int = safe_shl(1, shift);
+
+/// Computes $x \cdot 2^{\text{shift}}$ for non-negative [shift].
+///
+/// ## Params
+/// - [x]: Integer multiplicand.
+/// - [shift]: Non-negative left shift amount.
+///
+/// ## Returns
+/// Exact integer $x \cdot 2^{\text{shift}}$.
+mul_pow2(x: int, shift: int) -> int = safe_shl(x, shift);
+
+/// Computes $\operatorname{lcm}(|a|, |b|)$, refusing with [#overflow] if inputs or result exceed [max_bits]
+/// binary bits.
+///
+/// ## Params
+/// - [a]: First integer.
+/// - [b]: Second integer.
+/// - [max_bits]: Maximum permitted bit-length.
+///
+/// ## Returns
+/// Non-negative $\operatorname{lcm}(|a|, |b|)$ (`0` when either operand is `0`).
+///
+/// ## Fails
+/// - [#overflow]: When either input or the resulting LCM exceeds [max_bits] bits.
+lcm_checked(a: int, b: int, max_bits: int) -> int | #overflow = if a == 0 || b == 0 { 0 } else if int_bit_len(
+  a,
+)
+  > max_bits
+  || int_bit_len(b) > max_bits { #overflow } else {
+  g = gcd(a, b);
+  a_div_g = floor_div(abs(a), g) else _ -> 0;
+  min_bits = int_bit_len(a_div_g) + int_bit_len(b) - 1;
+  if min_bits > max_bits { #overflow } else {
+    res = abs(a_div_g * b);
+    if int_bit_len(res) > max_bits then #overflow else res
+  }
+};
+
+/// Single bounded multiplication `a * b` refusing with `#overflow` when result exceeds `max_bits`.
+///
+/// ## Params
+/// - [a]: First factor.
+/// - [b]: Second factor.
+/// - [max_bits]: Maximum bit-width ceiling.
+///
+/// ## Returns
+/// Exact product `a * b`, or `#overflow`.
+local mul_checked_bits(a: int, b: int, max_bits: int) -> int | #overflow = if a == 0 || b == 0 {
+  0
+} else if int_bit_len(a) + int_bit_len(b) - 1 > max_bits { #overflow } else {
+  prod = a * b;
+  if int_bit_len(prod) > max_bits then #overflow else prod
+};
+
+/// Computes $\text{base}^{\text{exp}}$ for non-negative [exp], refusing with [#overflow] if any intermediate
+/// or final value exceeds [max_bits] binary bits.
+///
+/// ## Params
+/// - [base]: Integer base.
+/// - [exp]: Non-negative exponent.
+/// - [max_bits]: Maximum permitted bit-length.
+///
+/// ## Returns
+/// Exact integer $\text{base}^{\text{exp}}$.
+///
+/// ## Fails
+/// - [#overflow]: When [exp] is negative or the result exceeds [max_bits] bits.
+int_pow_checked(base: int, exp: int, max_bits: int) -> int | #overflow = if exp < 0 { #overflow } else if exp
+  == 0 { 1 } else if base == 0 { 0 } else if base == 1 { 1 } else if base == -1 {
+  if int_is_odd(exp) then -1 else 1
+} else {
+  // Iterative binary exponentiation with single-write commit per loop iteration.
+  st = loop {
+    initial .acc = 1;
+    initial cur = base;
+    initial e = exp;
+    initial .ok = true;
+    while e > 0 && ok;
+    step1 = if int_is_odd(e) then mul_checked_bits(acc, cur, max_bits) else acc;
+    (ok1, acc1) = match step1 { #overflow -> (false, acc), v -> (true, v) };
+    ne = safe_shr(e, 1);
+    step2 = if ok1 && ne > 0 then mul_checked_bits(cur, cur, max_bits) else cur;
+    (ok2, cur2) = match step2 { #overflow -> (false, cur), v -> (ok1, v) };
+    acc' = acc1;
+    cur' = cur2;
+    e' = ne;
+    ok' = ok2;
+  };
+  if st.ok then st.acc else #overflow
+};
+
+/// Unchecked binary exponentiation $\text{base}^{\text{exp}}$ for non-negative [exp].
+///
+/// ## Params
+/// - [base]: Integer base.
+/// - [exp]: Non-negative integer exponent.
+///
+/// ## Returns
+/// Exact integer $\text{base}^{\text{exp}}$ (`1` for `exp <= 0`).
+int_pow_unbounded(base: int, exp: int) -> int = loop {
+  initial .acc = 1;
+  initial cur = base;
+  initial e = exp;
+  while e > 0;
+  if int_is_odd(e) {
+    acc' = acc * cur;
+  };
+  ne = safe_shr(e, 1);
+  e' = ne;
+  if ne > 0 {
+    cur' = cur * cur;
+  };
+}.acc;
+
+/// Exact integer $k$-th root matching `zed_num::iroot`: returns $r$ truncated toward zero such that
+/// $|r|^k \le |n| < (|r| + 1)^k$ with $\operatorname{sgn}(r) = \operatorname{sgn}(n)$.
+///
+/// ## Params
+/// - [n]: Radicand integer.
+/// - [k]: Positive root degree ($k \ge 1$).
+///
+/// ## Returns
+/// Exact truncated integer $k$-th root.
+///
+/// ## Fails
+/// - [#invalidRoot]: When $k \le 0$ or when $n < 0$ with even $k$.
+iroot(n: int, k: int) -> int | #invalidRoot = if k <= 0 { #invalidRoot } else if k == 1 { n } else if n == 0 {
+  0
+} else if n < 0 && int_is_even(k) { #invalidRoot } else {
+  mag = abs(n);
+  bits = int_bit_len(mag);
+  root_mag = if k >= bits { 1 } else {
+    // Integer Newton iteration strictly decreasing from above the true root.
+    init_shift = ceil_div(bits, k) else _ -> 1;
+    x0 = safe_shl(1, init_shift);
+    loop {
+      initial .x = x0;
+      initial done = false;
+      while !done;
+      pk = int_pow_unbounded(x, k - 1);
+      q = floor_div(mag, pk) else _ -> 0;
+      nx = floor_div((k - 1) * x + q, k) else _ -> 0;
+      if nx >= x {
+        done' = true;
+      } else {
+        x' = nx;
+      };
+    }.x
+  };
+  if n < 0 then -root_mag else root_mag
+};
+
+/// Formats an arbitrary-precision signed integer [n] into canonical base-10 decimal text.
+///
+/// ## Params
+/// - [n]: Signed integer to format.
+///
+/// ## Returns
+/// Canonical decimal `Utf8String` (`"0"` for zero, leading `"-"` for negatives).
+int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else {
+  neg = n < 0;
+  rev = loop {
+    initial cur = abs(n);
+    initial .digits: [int] = [];
+    while cur > 0;
+    digits' = digits.push(cur mod 10);
+    cur' = cur div 10;
+  }.digits;
+  body = loop {
+    initial idx = rev.len() - 1;
+    initial .out = "";
+    while idx >= 0;
+    d = rev[idx] else _ -> 0;
+    ch = if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0";
+    out' = out ++ ch;
+    idx' = idx - 1;
+  }.out;
+  if neg then "-" ++ body else body
+};

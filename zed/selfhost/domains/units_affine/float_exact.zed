@@ -1,0 +1,224 @@
+//! Exact RNTE rational-to-float rounding (`§4.9`), single-rounded symbolic scale evaluation, and exact
+//! error-free cross-unit float comparisons (`§4.10`, `§4.11`).
+//!
+//! Mirrors `crates/zed-domains/src/units_affine/float_exact.rs` in pure `SyntaxMode::DotAssign` Zed using
+//! bit-exact `CanonF64` and `CanonF32` scalars.
+
+import domains.units.base_exp.{BaseExpansion, bexp_one, bexp_rational_ratio_to};
+
+import domains.units.ext_intern.{
+  CanonF32,
+  CanonF64,
+  f32_is_inf,
+  f32_is_nan,
+  f32_is_sign_neg,
+  f32_is_zero,
+  f32_partial_cmp,
+  f64_is_inf,
+  f64_is_nan,
+  f64_is_sign_neg,
+  f64_is_zero,
+  f64_partial_cmp,
+};
+
+import domains.units.ext_num.{Ordering, int_bit_len, int_cmp, mul_pow2, ord_rev};
+
+import domains.units.ext_rat.{Rat, rat_add, rat_cmp, rat_eq, rat_mul};
+
+import domains.units_affine.bigfloat.{bf_to_f32, bf_to_f64};
+
+import domains.units_affine.bigfloat_trans.{eval_expansion_bigfloat};
+
+import domains.units_affine.float_core.{
+  decompose_f32,
+  decompose_f64,
+  f32_to_exact_rat,
+  f64_to_exact_rat,
+  rat_to_f32_exact,
+  rat_to_f64_exact,
+};
+
+/// Re-exports exact IEEE 754 RNTE conversion of [r] to `CanonF64` (`§4.9`).
+///
+/// ## Params
+/// - [r]: Arbitrary exact rational.
+///
+/// ## Returns
+/// Bit-exact `CanonF64`.
+exact_rat_to_f64(r: Rat) -> CanonF64 = rat_to_f64_exact(r);
+
+/// Re-exports exact IEEE 754 RNTE conversion of [r] to `CanonF32` (`§4.9`).
+///
+/// ## Params
+/// - [r]: Arbitrary exact rational.
+///
+/// ## Returns
+/// Bit-exact `CanonF32`.
+exact_rat_to_f32(r: Rat) -> CanonF32 = rat_to_f32_exact(r);
+
+/// Evaluates the symbolic composite factor $r \cdot \pi^k \cdot \prod_i b_i^{q_i}$ of [ratio_exp] at 160-bit
+/// precision and rounds ONCE to `CanonF64` (`§4.9`).
+///
+/// When [ratio_exp] simplifies to an exact rational ratio, bypasses `BigFloat` and rounds directly via
+/// `rat_to_f64_exact`.
+///
+/// ## Params
+/// - [ratio_exp]: Dimensionless `BaseExpansion` representing the conversion factor.
+///
+/// ## Returns
+/// Single-rounded `CanonF64`.
+eval_expansion_factor_f64(ratio_exp: BaseExpansion) -> CanonF64 = match bexp_rational_ratio_to(
+  ratio_exp,
+  bexp_one(),
+) {
+  #none -> bf_to_f64(eval_expansion_bigfloat(ratio_exp)),
+  exact -> rat_to_f64_exact(exact),
+};
+
+/// Evaluates the symbolic composite factor $r \cdot \pi^k \cdot \prod_i b_i^{q_i}$ of [ratio_exp] at 160-bit
+/// precision and rounds ONCE to `CanonF32` (`§4.9`).
+///
+/// When [ratio_exp] simplifies to an exact rational ratio, bypasses `BigFloat` and rounds directly via
+/// `rat_to_f32_exact`.
+///
+/// ## Params
+/// - [ratio_exp]: Dimensionless `BaseExpansion` representing the conversion factor.
+///
+/// ## Returns
+/// Single-rounded `CanonF32`.
+eval_expansion_factor_f32(ratio_exp: BaseExpansion) -> CanonF32 = match bexp_rational_ratio_to(
+  ratio_exp,
+  bexp_one(),
+) {
+  #none -> bf_to_f32(eval_expansion_bigfloat(ratio_exp)),
+  exact -> rat_to_f32_exact(exact),
+};
+
+/// Exact comparison of `(mx * 2^ex) * p` vs `(my * 2^ey) * q` for same-sign finite non-zero decomposed IEEE
+/// 754 floats and strictly positive integers `p, q`.
+///
+/// Compares leading bit exponents first to reject wide magnitude gaps in $O(1)$ before aligning by the
+/// exponent difference.
+///
+/// ## Params
+/// - [mx]: Signed non-zero significand of left operand.
+/// - [ex]: Binary exponent of left operand.
+/// - [p]: Strictly positive integer scale for left operand.
+/// - [my]: Signed non-zero significand of right operand.
+/// - [ey]: Binary exponent of right operand.
+/// - [q]: Strictly positive integer scale for right operand.
+///
+/// ## Returns
+/// Exact total `Ordering` of $x \cdot p$ vs $y \cdot q$.
+local cmp_exact_decomposed(mx: int, ex: int, p: int, my: int, ey: int, q: int) -> Ordering {
+  lhs = mx * p;
+  rhs = my * q;
+  neg = lhs < 0;
+  l_top = int_bit_len(lhs) + ex;
+  r_top = int_bit_len(rhs) + ey;
+  if l_top != r_top {
+    mag_ord = int_cmp(l_top, r_top);
+    if neg then ord_rev(mag_ord) else mag_ord
+  } else if ex >= ey { int_cmp(mul_pow2(lhs, ex - ey), rhs) } else { int_cmp(lhs, mul_pow2(rhs, ey - ex)) }
+}
+
+/// Exact comparison of $x \cdot p$ vs $y \cdot q$ for IEEE 754 `CanonF64` operands and strictly positive
+/// exact integers `p, q` (`§4.11`).
+///
+/// Propagates NaN as [#none], treats `-0.0 == +0.0`, preserves signed infinity ordering, and computes the
+/// exact error-free mathematical ordering via significand-exponent decomposition.
+///
+/// ## Params
+/// - [x]: Left binary64 value.
+/// - [p]: Positive integer scale for [x].
+/// - [y]: Right binary64 value.
+/// - [q]: Positive integer scale for [y].
+///
+/// ## Returns
+/// Exact `Ordering` of $x \cdot p$ vs $y \cdot q$, or [#none] if either operand is NaN.
+cmp_float_scaled_f64(x: CanonF64, p: int, y: CanonF64, q: int) -> Ordering | #none = if f64_is_nan(x)
+  || f64_is_nan(y) { #none } else if f64_is_inf(x)
+  || f64_is_inf(y)
+  || f64_is_zero(x)
+  || f64_is_zero(y)
+  || f64_is_sign_neg(x) != f64_is_sign_neg(y) {
+  // Positive scales `p, q > 0` preserve infinity, zero, and opposite-sign ordering.
+  f64_partial_cmp(x, y)
+} else {
+  (mx, ex) = decompose_f64(x);
+  (my, ey) = decompose_f64(y);
+  cmp_exact_decomposed(mx, ex, p, my, ey, q)
+};
+
+/// Exact comparison of $x \cdot p$ vs $y \cdot q$ for IEEE 754 `CanonF32` operands and strictly positive
+/// exact integers `p, q` (`§4.11`).
+///
+/// Propagates NaN as [#none], treats `-0.0f32 == +0.0f32`, preserves signed infinity ordering, and computes
+/// the exact error-free mathematical ordering.
+///
+/// ## Params
+/// - [x]: Left binary32 value.
+/// - [p]: Positive integer scale for [x].
+/// - [y]: Right binary32 value.
+/// - [q]: Positive integer scale for [y].
+///
+/// ## Returns
+/// Exact `Ordering` of $x \cdot p$ vs $y \cdot q$, or [#none] if either operand is NaN.
+cmp_float_scaled_f32(x: CanonF32, p: int, y: CanonF32, q: int) -> Ordering | #none = if f32_is_nan(x)
+  || f32_is_nan(y) { #none } else if f32_is_inf(x)
+  || f32_is_inf(y)
+  || f32_is_zero(x)
+  || f32_is_zero(y)
+  || f32_is_sign_neg(x) != f32_is_sign_neg(y) { f32_partial_cmp(x, y) } else {
+  (mx, ex) = decompose_f32(x);
+  (my, ey) = decompose_f32(y);
+  cmp_exact_decomposed(mx, ex, p, my, ey, q)
+};
+
+/// Exact comparison of affine point readings $x \cdot s_1 + o_1$ vs $y \cdot s_2 + o_2$ on IEEE 754
+/// `CanonF64` (`§4.10`).
+///
+/// Propagates NaN as [#none] and handles identical affine maps and infinities directly.
+///
+/// ## Params
+/// - [x]: Left binary64 reading.
+/// - [s1]: Positive rational scale of left point unit.
+/// - [o1]: Rational offset of left point unit.
+/// - [y]: Right binary64 reading.
+/// - [s2]: Positive rational scale of right point unit.
+/// - [o2]: Rational offset of right point unit.
+///
+/// ## Returns
+/// Exact `Ordering` or [#none] on NaN.
+cmp_float_affine_f64(x: CanonF64, s1: Rat, o1: Rat, y: CanonF64, s2: Rat, o2: Rat) -> Ordering
+  | #none = if f64_is_nan(x) || f64_is_nan(y) { #none } else if rat_eq(s1, s2) && rat_eq(o1, o2)
+  || f64_is_inf(x)
+  || f64_is_inf(y) { f64_partial_cmp(x, y) } else {
+  xr = f64_to_exact_rat(x);
+  yr = f64_to_exact_rat(y);
+  rat_cmp(rat_add(rat_mul(xr, s1), o1), rat_add(rat_mul(yr, s2), o2))
+};
+
+/// Exact comparison of affine point readings $x \cdot s_1 + o_1$ vs $y \cdot s_2 + o_2$ on IEEE 754
+/// `CanonF32` (`§4.10`).
+///
+/// Propagates NaN as [#none] and handles identical affine maps and infinities directly.
+///
+/// ## Params
+/// - [x]: Left binary32 reading.
+/// - [s1]: Positive rational scale of left point unit.
+/// - [o1]: Rational offset of left point unit.
+/// - [y]: Right binary32 reading.
+/// - [s2]: Positive rational scale of right point unit.
+/// - [o2]: Rational offset of right point unit.
+///
+/// ## Returns
+/// Exact `Ordering` or [#none] on NaN.
+cmp_float_affine_f32(x: CanonF32, s1: Rat, o1: Rat, y: CanonF32, s2: Rat, o2: Rat) -> Ordering
+  | #none = if f32_is_nan(x) || f32_is_nan(y) { #none } else if rat_eq(s1, s2) && rat_eq(o1, o2)
+  || f32_is_inf(x)
+  || f32_is_inf(y) { f32_partial_cmp(x, y) } else {
+  xr = f32_to_exact_rat(x);
+  yr = f32_to_exact_rat(y);
+  rat_cmp(rat_add(rat_mul(xr, s1), o1), rat_add(rat_mul(yr, s2), o2))
+};

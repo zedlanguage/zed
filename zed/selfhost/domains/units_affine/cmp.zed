@@ -1,0 +1,384 @@
+//! Exact cross-unit comparison planning (`§4.10.4`, `§4.11`).
+//!
+//! Mirrors the planning types, strategy selection, and diagnostic repair menus of
+//! `crates/zed-domains/src/units_affine/cmp.rs` line-for-line in pure `SyntaxMode::DotAssign` Zed. Concrete
+//! evaluation lives in `cmp_eval.zed` so every file stays strictly below 500 LOC.
+
+import domains.units.base_exp.{BaseExpansion, bexp_mul_pow, bexp_rational_ratio_to};
+
+import domains.units.expand.{expand_vec_to_base};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.ext_rat.{Rat, rat_from_int, rat_is_one, rat_mul, rat_one, rat_zero};
+
+import domains.units.registry.{UnitRegistry, reg_resolved_by_axis};
+
+import domains.units.types.{Unit, opt_sym_eq, unit_eq, unit_is_dimensionless_unkinded, unit_linear};
+
+import domains.units.vec.{uvec_div, uvec_eq};
+
+import domains.units_affine.convert_types.{describe_irrational_factor, unit_affine_base_parts};
+
+import domains.units_affine.print_core.{print_canonical_base_form};
+
+import domains.units_affine.types.{
+  CmpKind,
+  NumericKind,
+  OptIntBounds,
+  UnitsAffineError,
+  cmp_symbol,
+  log_fn_name,
+  nkind_is_float,
+  nkind_name,
+};
+
+/// Exact comparison strategy produced by [plan_cross_unit_cmp] (`§4.11`).
+///
+/// ## Variants
+/// - [#sameUnit]: Identical unit (linear, point, or log): compare directly with zero scaling.
+/// - [#scaleLhsByInt]: `lhs` is exact integer multiple $p$ of `rhs`: compare $x \cdot p$ vs $y$.
+/// - [#scaleRhsByInt]: `rhs` is exact integer multiple $q$ of `lhs`: compare $x$ vs $y \cdot q$.
+/// - [#scaleBoth]: Reduced rational ratio $p / q$ ($p > 1, q > 1$): compare $x \cdot p$ vs $y \cdot q$.
+/// - [#affinePointExact]: Rationally related affine points: compare $x s_1 + o_1$ vs $y s_2 + o_2$.
+type CmpStrategy = #sameUnit
+  | #scaleLhsByInt(mul: int)
+  | #scaleRhsByInt(mul: int)
+  | #scaleBoth(lhs_mul: int, rhs_mul: int)
+  | #affinePointExact(lhs_scale: Rat, lhs_offset: Rat, rhs_scale: Rat, rhs_offset: Rat);
+
+/// Compiled plan for exact cross-unit comparison (`§4.11`).
+///
+/// ## Fields
+/// - [numeric_kind]: Numeric type shared by both operands.
+/// - [strategy]: Exact comparison strategy.
+struct CrossUnitCmpPlan { numeric_kind: NumericKind, strategy: CmpStrategy }
+
+/// Result of planning an exact cross-unit comparison.
+///
+/// ## Variants
+/// - [#ok]: Compiled [CrossUnitCmpPlan].
+/// - [#err]: Structured `UnitsAffineError`.
+type CmpPlanResult = #ok(plan: CrossUnitCmpPlan) | #err(err: UnitsAffineError);
+
+/// Builds the normative point-vs-non-point comparison rejection diagnostic with closed bidirectional
+/// conversion repairs (`§4.10.4`).
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [pt]: Affine point unit operand.
+/// - [op]: Comparison operator.
+/// - [point_on_left]: `true` when [pt] is on the left side of [op].
+///
+/// ## Returns
+/// `#crossUnitCmpError` `UnitsAffineError`.
+point_vs_non_point_cmp_err(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  pt: Unit,
+  op: CmpKind,
+  point_on_left: bool,
+) -> UnitsAffineError {
+  pt_s = print_canonical_base_form(pt, reg, interner);
+  under_s = match pt.form {
+    #point(axis, _) -> match reg_resolved_by_axis(reg, axis) {
+      #none -> "K",
+      res -> print_canonical_base_form(res.underlying_linear, reg, interner),
+    },
+    _ -> "K",
+  };
+  sym = cmp_symbol(op);
+  repairs = if point_on_left {
+    ["t.to(\"" ++ under_s ++ "\") " ++ sym ++ " x", "t " ++ sym ++ " x.to(\"" ++ pt_s ++ "\")"]
+  } else { ["x " ++ sym ++ " t.to(\"" ++ under_s ++ "\")", "x.to(\"" ++ pt_s ++ "\") " ++ sym ++ " t"] };
+  #crossUnitCmpError(
+    reason: "cannot compare point reading `" ++ pt_s ++ "` directly with non-point unit",
+    repairs:,
+  )
+}
+
+/// Computes closed numeric-type mismatch repairs (`§4.11`), offering lossless float conversion only when an
+/// `int` operand is statically bounded within the float's exact integer range ($[-2^{53}, 2^{53}]$ for `f64`,
+/// $[-2^{24}, 2^{24}]$ for `f32`).
+///
+/// ## Params
+/// - [lhs]: Left numeric kind.
+/// - [rhs]: Right numeric kind.
+/// - [int_bounds]: Optional static bounds on the integer operand.
+///
+/// ## Returns
+/// Closed repair suggestion list.
+local mismatched_numeric_repairs(
+  lhs: NumericKind,
+  rhs: NumericKind,
+  int_bounds: OptIntBounds,
+) -> [Utf8String] {
+  is_int_vs_float = lhs == #int && nkind_is_float(rhs) || rhs == #int && nkind_is_float(lhs);
+  if is_int_vs_float {
+    fk = if nkind_is_float(lhs) then lhs else rhs;
+    max_exact = if fk == #f64 then 9007199254740992 else 16777216;
+    min_exact = -max_exact;
+    if int_bounds.has && int_bounds.lo >= min_exact && int_bounds.hi <= max_exact {
+      [nkind_name(fk) ++ "(x)", "compare in `rat`"]
+    } else { ["compare in `rat`"] }
+  } else { ["convert both operands to one numeric type"] }
+}
+
+/// Standard `#logUnitError` when two operands do not share matching logarithmic base/inner unit.
+///
+/// ## Returns
+/// `#err(#logUnitError(...))` [CmpPlanResult].
+local log_cmp_mismatch_err() -> CmpPlanResult = #err(
+  err: #logUnitError(
+    op: "cmp",
+    reason: "logarithmic comparison requires matching base and inner unit",
+    repairs: [],
+  ),
+);
+
+/// Plans comparison when at least one operand is a logarithmic unit (`§4.12`).
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [lhs_unit]: Left unit.
+/// - [rhs_unit]: Right unit.
+/// - [num]: Shared numeric kind.
+/// - [op]: Comparison operator.
+///
+/// ## Returns
+/// `#ok(plan:)` for matching log units, or `#err(#logUnitError(...))`.
+local plan_log_cmp(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  lhs_unit: Unit,
+  rhs_unit: Unit,
+  num: NumericKind,
+  op: CmpKind,
+) -> CmpPlanResult = match lhs_unit.form {
+  #log(lb) -> match rhs_unit.form {
+    #log(rb) -> if lb == rb && uvec_eq(lhs_unit.vec, rhs_unit.vec) {
+      #ok(plan: CrossUnitCmpPlan(numeric_kind: num, strategy: #sameUnit))
+    } else { log_cmp_mismatch_err() },
+    #linear -> if unit_is_dimensionless_unkinded(rhs_unit) {
+      inner = print_canonical_base_form(unit_linear(lhs_unit.vec, #none), reg, interner);
+      rep = "y " ++ cmp_symbol(op) ++ " " ++ log_fn_name(lb) ++ "(1.0 with units(\"" ++ inner ++ "\"))";
+      #err(
+        err: #logUnitError(
+          op: "cmp",
+          reason: "cannot compare a logarithmic unit against bare dimensionless `0`",
+          repairs: [rep],
+        ),
+      )
+    } else { log_cmp_mismatch_err() },
+    _ -> log_cmp_mismatch_err(),
+  },
+  #linear -> match rhs_unit.form {
+    #log(rb) -> if unit_is_dimensionless_unkinded(lhs_unit) {
+      inner = print_canonical_base_form(unit_linear(rhs_unit.vec, #none), reg, interner);
+      rep = log_fn_name(rb) ++ "(1.0 with units(\"" ++ inner ++ "\")) " ++ cmp_symbol(op) ++ " y";
+      #err(
+        err: #logUnitError(
+          op: "cmp",
+          reason: "cannot compare bare dimensionless `0` against a logarithmic unit",
+          repairs: [rep],
+        ),
+      )
+    } else { log_cmp_mismatch_err() },
+    _ -> log_cmp_mismatch_err(),
+  },
+  _ -> log_cmp_mismatch_err(),
+};
+
+/// Plans comparison between two affine point units (`§4.10.4`), emitting `#sameUnit` when identical or
+/// `#affinePointExact` when rationally related in their common `#base`.
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [lhs_unit]: Left point unit.
+/// - [rhs_unit]: Right point unit.
+/// - [num]: Shared numeric kind.
+///
+/// ## Returns
+/// `#ok(plan:)` or `#err(err:)`.
+local plan_point_cmp(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  lhs_unit: Unit,
+  rhs_unit: Unit,
+  num: NumericKind,
+) -> CmpPlanResult = if unit_eq(lhs_unit, rhs_unit) {
+  #ok(plan: CrossUnitCmpPlan(numeric_kind: num, strategy: #sameUnit))
+} else {
+  (l_exp, l_uexp, l_off) = unit_affine_base_parts(reg, lhs_unit);
+  (r_exp, r_uexp, r_off) = unit_affine_base_parts(reg, rhs_unit);
+  if !uvec_eq(l_exp.base_vec, r_exp.base_vec) {
+    missing = uvec_div(r_exp.base_vec, l_exp.base_vec);
+    #err(
+      err: #incompatibleDimensions(
+        src: print_canonical_base_form(lhs_unit, reg, interner),
+        dst: print_canonical_base_form(rhs_unit, reg, interner),
+        missing_ratio: print_canonical_base_form(unit_linear(missing, #none), reg, interner),
+      ),
+    )
+  } else {
+    base_id = BaseExpansion(
+      base_vec: l_exp.base_vec,
+      rational_factor: rat_one(),
+      pi_power: rat_zero(),
+      fractional_factors: [],
+    );
+    ls_o = bexp_rational_ratio_to(l_exp, base_id);
+    lu_o = bexp_rational_ratio_to(l_uexp, base_id);
+    rs_o = bexp_rational_ratio_to(r_exp, base_id);
+    ru_o = bexp_rational_ratio_to(r_uexp, base_id);
+    irrat_err = {
+      src_s = print_canonical_base_form(lhs_unit, reg, interner);
+      dst_s = print_canonical_base_form(rhs_unit, reg, interner);
+      #err(
+        err: #irrationalConversion(
+          src: src_s,
+          dst: dst_s,
+          factor_desc: "irrational point-unit ratio",
+          repairs: ["a.to(\"" ++ dst_s ++ "\")", "b.to(\"" ++ src_s ++ "\")"],
+        ),
+      )
+    };
+    match ls_o {
+      #none -> irrat_err,
+      ls -> match lu_o {
+        #none -> irrat_err,
+        lu -> match rs_o {
+          #none -> irrat_err,
+          rs -> match ru_o {
+            #none -> irrat_err,
+            ru -> #ok(
+              plan: CrossUnitCmpPlan(
+                numeric_kind: num,
+                strategy: #affinePointExact(
+                  lhs_scale: ls,
+                  lhs_offset: rat_mul(l_off, lu),
+                  rhs_scale: rs,
+                  rhs_offset: rat_mul(r_off, ru),
+                ),
+              ),
+            ),
+          },
+        },
+      },
+    }
+  }
+};
+
+/// Plans comparison between two linear units (`§4.11`), emitting `#sameUnit`, `#scaleLhsByInt`,
+/// `#scaleRhsByInt`, or `#scaleBoth` when rationally related, and rejecting incompatible dimensions or
+/// irrational ratios.
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [lhs_unit]: Left linear unit.
+/// - [rhs_unit]: Right linear unit.
+/// - [num]: Shared numeric kind.
+///
+/// ## Returns
+/// `#ok(plan:)` or `#err(err:)`.
+local plan_linear_cmp(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  lhs_unit: Unit,
+  rhs_unit: Unit,
+  num: NumericKind,
+) -> CmpPlanResult = if uvec_eq(lhs_unit.vec, rhs_unit.vec) {
+  #ok(plan: CrossUnitCmpPlan(numeric_kind: num, strategy: #sameUnit))
+} else {
+  l_exp = expand_vec_to_base(reg, lhs_unit.vec);
+  r_exp = expand_vec_to_base(reg, rhs_unit.vec);
+  if !uvec_eq(l_exp.base_vec, r_exp.base_vec) {
+    missing = uvec_div(r_exp.base_vec, l_exp.base_vec);
+    #err(
+      err: #incompatibleDimensions(
+        src: print_canonical_base_form(lhs_unit, reg, interner),
+        dst: print_canonical_base_form(rhs_unit, reg, interner),
+        missing_ratio: print_canonical_base_form(unit_linear(missing, #none), reg, interner),
+      ),
+    )
+  } else {
+    match bexp_rational_ratio_to(l_exp, r_exp) {
+      #none -> {
+        ratio_exp = bexp_mul_pow(l_exp, r_exp, rat_from_int(-1));
+        src_s = print_canonical_base_form(lhs_unit, reg, interner);
+        dst_s = print_canonical_base_form(rhs_unit, reg, interner);
+        #err(
+          err: #irrationalConversion(
+            src: src_s,
+            dst: dst_s,
+            factor_desc: describe_irrational_factor(ratio_exp),
+            repairs: ["a.to(\"" ++ dst_s ++ "\")", "b.to(\"" ++ src_s ++ "\")"],
+          ),
+        )
+      },
+      ratio -> {
+        strategy: CmpStrategy = if rat_is_one(ratio) { #sameUnit } else if ratio.den == 1 {
+          #scaleLhsByInt(mul: ratio.num)
+        } else if ratio.num == 1 { #scaleRhsByInt(mul: ratio.den) } else {
+          #scaleBoth(lhs_mul: ratio.num, rhs_mul: ratio.den)
+        };
+        #ok(plan: CrossUnitCmpPlan(numeric_kind: num, strategy:))
+      },
+    }
+  }
+};
+
+/// Plans an exact cross-unit comparison (`§4.11`), enforcing all four normative rejections: mismatched
+/// numeric kinds, differing semantic kinds, point-vs-non-point comparisons, and incompatible dimensions or
+/// irrational ratios.
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [lhs_unit]: Left unit.
+/// - [rhs_unit]: Right unit.
+/// - [lhs_num]: Left numeric kind.
+/// - [rhs_num]: Right numeric kind.
+/// - [int_bounds]: Optional static integer bounds for lossless float-cast repair menus.
+/// - [op]: Relational comparison operator.
+///
+/// ## Returns
+/// `#ok(plan:)` or structured `#err(err:)` diagnostic.
+plan_cross_unit_cmp(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  lhs_unit: Unit,
+  rhs_unit: Unit,
+  lhs_num: NumericKind,
+  rhs_num: NumericKind,
+  int_bounds: OptIntBounds,
+  op: CmpKind,
+) -> CmpPlanResult = if lhs_num != rhs_num {
+  #err(
+    err: #numericTypeMismatch(
+      lhs: lhs_num,
+      rhs: rhs_num,
+      repairs: mismatched_numeric_repairs(lhs_num, rhs_num, int_bounds),
+    ),
+  )
+} else if !opt_sym_eq(lhs_unit.kind, rhs_unit.kind) {
+  #err(err: #crossUnitCmpError(reason: "cannot compare units with differing kinds", repairs: []))
+} else {
+  match lhs_unit.form {
+    #log(_) -> plan_log_cmp(reg, interner, lhs_unit, rhs_unit, lhs_num, op),
+    #point(_, _) -> match rhs_unit.form {
+      #log(_) -> plan_log_cmp(reg, interner, lhs_unit, rhs_unit, lhs_num, op),
+      #point(_, _) -> plan_point_cmp(reg, interner, lhs_unit, rhs_unit, lhs_num),
+      #linear -> #err(err: point_vs_non_point_cmp_err(reg, interner, lhs_unit, op, true)),
+    },
+    #linear -> match rhs_unit.form {
+      #log(_) -> plan_log_cmp(reg, interner, lhs_unit, rhs_unit, lhs_num, op),
+      #point(_, _) -> #err(err: point_vs_non_point_cmp_err(reg, interner, rhs_unit, op, false)),
+      #linear -> plan_linear_cmp(reg, interner, lhs_unit, rhs_unit, lhs_num),
+    },
+  }
+};

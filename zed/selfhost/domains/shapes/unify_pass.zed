@@ -1,0 +1,373 @@
+//! UF rewrite, unit-difference absorption, bidirectional bound sync, and collapsed equality/inequality
+//! handling passes backing `domains.shapes.unify`.
+//!
+//! Mirrors helper functions of `crates/zed-domains/src/shapes/unify.rs` (`try_absorb_unit_diff`,
+//! `sync_uf_bounds`, `rewrite_via_uf`, `handle_collapsed_eq`, `handle_collapsed_ineq`), split from
+//! `shapes/unify.zed` so every module stays strictly below 500 LOC.
+
+import domains.shapes.errors.{
+  ShapeAssign,
+  ShapeError,
+  shape_res_is_ok,
+  witness_constant,
+  witness_with_assignments,
+};
+
+import domains.shapes.expr.{
+  AffineSize,
+  AffineTerm,
+  SizeVarId,
+  aff_display,
+  aff_new,
+  aff_zero,
+  size_var_display,
+};
+
+import domains.shapes.ext_dom.{
+  Bound,
+  Interval,
+  iv_as_singleton,
+  iv_closed,
+  iv_eq,
+  iv_is_empty,
+  iv_meet,
+  iv_singleton,
+  iv_top,
+};
+
+import domains.shapes.ext_dom_int.{CmpOp};
+
+import domains.shapes.offset_uf.{OffsetUnionFind, ouf_find, ouf_union_diff};
+
+import domains.shapes.unify_verify.{ShapeIneq, cmp_op_debug, eval_cmp_zero, gcd_normalize_eq};
+
+import domains.units.ext_num.{floor_div, int_to_dec, rem_euclid};
+
+/// One root-and-offset entry `(root, delta)` cached for `sync_uf_bounds`.
+///
+/// ## Fields
+/// - [root]: Canonical equivalence-class root.
+/// - [delta]: Exact integer offset `val[i] - val[root]`.
+struct RootDelta { root: SizeVarId, delta: int }
+
+/// Absorbs unit difference equality `v0 - v1 + c == 0` into [uf].
+///
+/// ## Params
+/// - [uf]: Offset union-find forest.
+/// - [eq]: Normalized affine equality.
+///
+/// ## Returns
+/// `#ok(uf:, absorbed:)` or `#err(err:)`.
+try_absorb_unit_diff(uf: OffsetUnionFind, eq: AffineSize) -> #ok(uf: OffsetUnionFind, absorbed: bool)
+  | #err(err: ShapeError) = if eq.terms.len() != 2 { #ok(uf:, absorbed: false) } else {
+  t0 = eq.terms[0] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+  t1 = eq.terms[1] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+  if t0.coeff == 1 && t1.coeff == -1 {
+    match ouf_union_diff(uf, t0.var, t1.var, -eq.constant) {
+      #err(w) -> #err(err: #unsatConstraints(witness: w, detail: w.detail)),
+      #ok(nuf) -> #ok(uf: nuf, absorbed: true),
+    }
+  } else if t0.coeff == -1 && t1.coeff == 1 {
+    match ouf_union_diff(uf, t1.var, t0.var, -eq.constant) {
+      #err(w) -> #err(err: #unsatConstraints(witness: w, detail: w.detail)),
+      #ok(nuf) -> #ok(uf: nuf, absorbed: true),
+    }
+  } else { #ok(uf:, absorbed: false) }
+};
+
+/// Shifts an extended bound [b] by integer offset [delta].
+///
+/// ## Params
+/// - [b]: Extended bound.
+/// - [delta]: Integer shift.
+///
+/// ## Returns
+/// Shifted `Bound`.
+local shift_bound(b: Bound, delta: int) -> Bound = match b {
+  #negInf -> #negInf,
+  #posInf -> #posInf,
+  #finite(v) -> #finite(v: v + delta),
+};
+
+/// Shifts an interval [iv] by integer offset [delta].
+///
+/// ## Params
+/// - [iv]: Interval.
+/// - [delta]: Integer shift.
+///
+/// ## Returns
+/// Shifted `Interval`.
+local shift_interval(iv: Interval, delta: int) -> Interval = match iv {
+  #empty -> #empty,
+  #range(lo, hi) -> iv_closed(shift_bound(lo, delta), shift_bound(hi, delta)),
+};
+
+/// Synchronizes interval bounds bidirectionally across every equivalence class in [uf].
+///
+/// ## Params
+/// - [uf]: Offset union-find forest.
+/// - [bounds]: Current variable intervals.
+///
+/// ## Returns
+/// `#ok(uf:, bounds:, changed:)` or `#err(err:)`.
+sync_uf_bounds(uf: OffsetUnionFind, bounds: [Interval]) -> #ok(
+  uf: OffsetUnionFind,
+  bounds: [Interval],
+  changed: bool,
+)
+  | #err(err: ShapeError) {
+  n = bounds.len();
+  r_st = loop i {
+    initial .cuf = uf;
+    initial .roots: [RootDelta] = [];
+    while i < n;
+    (nuf, r, d) = ouf_find(cuf, SizeVarId(raw: i));
+    cuf' = nuf;
+    roots' = roots.push(RootDelta(root: r, delta: d));
+  };
+  // Pass 1: pull shifted member bounds onto class roots.
+  p1 = loop i {
+    initial .b = bounds;
+    initial .ch = false;
+    initial .res: #ok | #err(err: ShapeError) = #ok;
+    while i < n && shape_res_is_ok(res);
+    rd = r_st.roots[i] else #outOfBounds -> RootDelta(root: SizeVarId(raw: 0), delta: 0);
+    shifted = shift_interval(b[i] else #outOfBounds -> iv_top(), -rd.delta);
+    cur_r = b[rd.root.raw] else #outOfBounds -> iv_top();
+    next_r = iv_meet(cur_r, shifted);
+    if iv_is_empty(next_r) {
+      rs = size_var_display(rd.root);
+      res' = #err(
+        err: #unsatConstraints(
+          witness: witness_constant("equivalence class root `" ++ rs ++ "` has empty non-negative domain"),
+          detail: "conflicting non-negative size bounds on `" ++ rs ++ "`",
+        ),
+      );
+    } else if !iv_eq(next_r, cur_r) {
+      nb: [Interval] = b.set(rd.root.raw, next_r) else #outOfBounds -> [];
+      b' = nb;
+      ch' = true;
+    };
+  };
+  match p1.res {
+    #err(e) -> #err(err: e),
+    #ok -> {
+      // Pass 2: push tightened root bounds back onto every member.
+      p2 = loop i {
+        initial .b = p1.b;
+        initial .ch = p1.ch;
+        while i < n;
+        rd = r_st.roots[i] else #outOfBounds -> RootDelta(root: SizeVarId(raw: 0), delta: 0);
+        shifted = shift_interval(b[rd.root.raw] else #outOfBounds -> iv_top(), rd.delta);
+        cur_i = b[i] else #outOfBounds -> iv_top();
+        next_i = iv_meet(cur_i, shifted);
+        if !iv_eq(next_i, cur_i) {
+          nb: [Interval] = b.set(i, next_i) else #outOfBounds -> [];
+          b' = nb;
+          ch' = true;
+        };
+      };
+      #ok(uf: r_st.cuf, bounds: p2.b, changed: p2.ch)
+    },
+  }
+}
+
+/// Rewrites [expr] via [uf] and known singletons in [bounds].
+///
+/// ## Params
+/// - [uf]: Offset union-find forest.
+/// - [bounds]: Current intervals.
+/// - [expr]: Affine expression.
+///
+/// ## Returns
+/// Pair `(next_uf, rewritten_expr)`.
+rewrite_via_uf(uf: OffsetUnionFind, bounds: [Interval], expr: AffineSize) -> (OffsetUnionFind, AffineSize) {
+  st = loop i {
+    initial .cuf = uf;
+    initial .c = expr.constant;
+    initial .raw: [AffineTerm] = [];
+    while i < expr.terms.len();
+    t = expr.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+    (nuf, r, d) = ouf_find(cuf, t.var);
+    cuf' = nuf;
+    c1 = c + t.coeff * d;
+    match iv_as_singleton(bounds[r.raw] else #outOfBounds -> iv_top()) {
+      #none -> {
+        c' = c1;
+        raw' = raw.push(AffineTerm(var: r, coeff: t.coeff));
+      },
+      val -> {
+        c' = c1 + t.coeff * val;
+      },
+    };
+  };
+  (st.cuf, aff_new(st.c, st.raw))
+}
+
+/// Handles 0-term and 1-term collapsed equalities, updating [bounds] or emitting UNSAT.
+///
+/// ## Params
+/// - [bounds]: Current intervals.
+/// - [eq]: Rewritten normalized equality.
+///
+/// ## Returns
+/// `#ok(bounds:, handled:)` or `#err(err:)`.
+handle_collapsed_eq(bounds: [Interval], eq: AffineSize) -> #ok(bounds: [Interval], handled: bool)
+  | #err(err: ShapeError) = if eq.terms.len() == 0 {
+  if eq.constant == 0 { #ok(bounds:, handled: true) } else {
+    cs = int_to_dec(eq.constant);
+    #err(
+      err: #unsatConstraints(
+        witness: witness_constant("contradictory constant equality `" ++ cs ++ " == 0`"),
+        detail: "shape equality reduces to `" ++ cs ++ " == 0`",
+      ),
+    )
+  }
+} else if eq.terms.len() == 1 {
+  t = eq.terms[0] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 1);
+  rhs = -eq.constant;
+  if t.coeff == 0 { #ok(bounds:, handled: true) } else if (rem_euclid(rhs, t.coeff) else _ -> 0) != 0 {
+    #err(
+      err: #unsatConstraints(
+        witness: witness_constant(
+          "no integer solution for `"
+            ++ int_to_dec(t.coeff)
+            ++ " * "
+            ++ size_var_display(t.var)
+            ++ " == "
+            ++ int_to_dec(rhs)
+            ++ "`",
+        ),
+        detail: "non-integer size solution required for `" ++ aff_display(eq) ++ " == 0`",
+      ),
+    )
+  } else {
+    val = floor_div(rhs, t.coeff) else _ -> 0;
+    if val < 0 {
+      vs = size_var_display(t.var);
+      vals = int_to_dec(val);
+      #err(
+        err: #unsatConstraints(
+          witness: witness_with_assignments(
+            [ShapeAssign(var: t.var, value: val)],
+            "size variable `" ++ vs ++ "` forced to negative `" ++ vals ++ "`",
+          ),
+          detail: "size variable `" ++ vs ++ "` must be non-negative, solved to `" ++ vals ++ "`",
+        ),
+      )
+    } else {
+      cur = bounds[t.var.raw] else #outOfBounds -> iv_top();
+      next = iv_meet(cur, iv_singleton(val));
+      if iv_is_empty(next) {
+        vs = size_var_display(t.var);
+        vals = int_to_dec(val);
+        #err(
+          err: #unsatConstraints(
+            witness: witness_with_assignments(
+              [ShapeAssign(var: t.var, value: val)],
+              "`" ++ vs ++ " == " ++ vals ++ "` conflicts with existing bounds",
+            ),
+            detail: "conflicting size assignment `" ++ vs ++ " == " ++ vals ++ "`",
+          ),
+        )
+      } else {
+        nb: [Interval] = bounds.set(t.var.raw, next) else #outOfBounds -> [];
+        #ok(bounds: nb, handled: true)
+      }
+    }
+  }
+} else { #ok(bounds:, handled: false) };
+
+/// Evaluates a constant collapsed inequality `c op 0`.
+///
+/// ## Params
+/// - [expr]: Rewritten affine expression.
+/// - [op]: Comparison operator.
+///
+/// ## Returns
+/// `#ok(handled:)` or `#err(err:)`.
+handle_collapsed_ineq(expr: AffineSize, op: CmpOp) -> #ok(handled: bool)
+  | #err(err: ShapeError) = if expr.terms.len() != 0 { #ok(handled: false) } else if eval_cmp_zero(
+  expr.constant,
+  op,
+) { #ok(handled: true) } else {
+  #err(
+    err: #unsatConstraints(
+      witness: witness_constant(
+        "contradictory size inequality `" ++ int_to_dec(expr.constant) ++ " " ++ cmp_op_debug(op) ++ " 0`",
+      ),
+      detail: "size inequality `" ++ aff_display(expr) ++ " " ++ cmp_op_debug(op) ++ " 0` is false",
+    ),
+  )
+};
+
+/// Runs one UF rewrite / GCD-normalize / unit-diff absorption pass over `active_eqs`.
+///
+/// ## Params
+/// - [uf]: Current offset union-find.
+/// - [bounds]: Current intervals.
+/// - [active_eqs]: Active equalities.
+///
+/// ## Returns
+/// `#ok(uf:, bounds:, eqs:, progress:)` or `#err(err:)`.
+rewrite_eqs_pass(uf: OffsetUnionFind, bounds: [Interval], active_eqs: [AffineSize]) -> #ok(
+  uf: OffsetUnionFind,
+  bounds: [Interval],
+  eqs: [AffineSize],
+  progress: bool,
+)
+  | #err(err: ShapeError) {
+  st = loop i {
+    initial .cuf = uf;
+    initial .b = bounds;
+    initial .out: [AffineSize] = [];
+    initial .prog = false;
+    initial .res: #ok | #err(err: ShapeError) = #ok;
+    while i < active_eqs.len() && shape_res_is_ok(res);
+    eq = active_eqs[i] else #outOfBounds -> aff_zero();
+    match try_absorb_unit_diff(cuf, eq) {
+      #err(e) -> {
+        res' = #err(err: e);
+      },
+      #ok(u1, absorbed) -> if absorbed {
+        cuf' = u1;
+        prog' = true;
+      } else {
+        (u2, rw) = rewrite_via_uf(u1, b, eq);
+        match gcd_normalize_eq(rw) {
+          #err(e) -> {
+            res' = #err(err: e);
+          },
+          #ok(norm) -> match try_absorb_unit_diff(u2, norm) {
+            #err(e) -> {
+              res' = #err(err: e);
+            },
+            #ok(u3, abs2) -> if abs2 {
+              cuf' = u3;
+              prog' = true;
+            } else {
+              match handle_collapsed_eq(b, norm) {
+                #err(e) -> {
+                  res' = #err(err: e);
+                },
+                #ok(nb, handled) -> {
+                  cuf' = u3;
+                  b' = nb;
+                  if handled {
+                    prog' = true;
+                  } else {
+                    out' = out.push(norm);
+                  };
+                },
+              }
+            },
+          },
+        }
+      },
+    };
+  };
+  match st.res {
+    #err(e) -> #err(err: e),
+    #ok -> #ok(uf: st.cuf, bounds: st.b, eqs: st.out, progress: st.prog),
+  }
+}

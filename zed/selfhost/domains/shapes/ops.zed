@@ -1,0 +1,311 @@
+//! Domain-level exact tensor shape rules (`matmul`, `dot`, `norm`, `cross`, `inv`, `solve`, entrywise
+//! `+`/`-`) enforcing exact morphism domain invariance and Hurwitz's theorem (`design/04-05 §8.4`).
+//!
+//! Mirrors the shape-rule functions of `crates/zed-domains/src/shapes/ops.rs`.
+
+import domains.shapes.errors.{ShapeError, shape_res_is_ok};
+
+import domains.shapes.expr.{aff_const};
+
+import domains.shapes.shape_type.{
+  ShapeAxis,
+  TensorShape,
+  axis_unnamed,
+  opt_sym_or,
+  shape_scalar,
+  shape_transpose_2m,
+  shape_validate_static_nonneg,
+};
+
+import domains.shapes.size_expr.{SizeExpr, size_as_const, size_display, size_from_int};
+
+import domains.shapes.unify.{ShapeUnifier, sol_resolved_const, unifier_solve, unifier_unify_size};
+
+import domains.units.ext_num.{int_to_dec};
+
+/// Exact invariant shape equality (`lhs.rank == rhs.rank` and `lhs[i] == rhs[i]` for every axis `i`).
+///
+/// ## Params
+/// - [u]: Current unifier.
+/// - [lhs]: Left tensor shape.
+/// - [rhs]: Right tensor shape.
+/// - [context]: Operation label for rank-mismatch diagnostics.
+///
+/// ## Returns
+/// `#ok(unifier:, shape:)` or `#err(err:)`.
+unify_exact_shapes(u: ShapeUnifier, lhs: TensorShape, rhs: TensorShape, context: Utf8String) -> #ok(
+  unifier: ShapeUnifier,
+  shape: TensorShape,
+)
+  | #err(err: ShapeError) = match shape_validate_static_nonneg(lhs) {
+  #err(e) -> #err(err: e),
+  #ok -> match shape_validate_static_nonneg(rhs) {
+    #err(e) -> #err(err: e),
+    #ok -> if lhs.axes.len() != rhs.axes.len() {
+      #err(err: #rankMismatch(expected: lhs.axes.len(), actual: rhs.axes.len(), context:))
+    } else {
+      st = loop i {
+        initial .cu = u;
+        initial .out: [ShapeAxis] = [];
+        initial .res: #ok | #err(err: ShapeError) = #ok;
+        while i < lhs.axes.len() && shape_res_is_ok(res);
+        la = lhs.axes[i] else #outOfBounds -> axis_unnamed(size_from_int(0));
+        ra = rhs.axes[i] else #outOfBounds -> axis_unnamed(size_from_int(0));
+        match unifier_unify_size(cu, i, la.extent, ra.extent) {
+          #err(e) -> {
+            res' = #err(err: e);
+          },
+          #ok(nu) -> {
+            cu' = nu;
+            chosen = match size_as_const(la.extent) { #none -> ra.extent, _ -> la.extent };
+            out' = out.push(ShapeAxis(name: opt_sym_or(la.name, ra.name), extent: chosen));
+          },
+        };
+      };
+      match st.res { #err(e) -> #err(err: e), #ok -> #ok(unifier: st.cu, shape: TensorShape(axes: st.out)) }
+    },
+  },
+};
+
+/// Entrywise `+` / `-` shape check (exact rank and invariant axis-by-axis equality).
+///
+/// ## Params
+/// - [u]: Current unifier.
+/// - [lhs]: Left tensor shape.
+/// - [rhs]: Right tensor shape.
+///
+/// ## Returns
+/// `#ok(unifier:, shape:)` or `#err(err:)`.
+check_entrywise_shapes(u: ShapeUnifier, lhs: TensorShape, rhs: TensorShape) -> #ok(
+  unifier: ShapeUnifier,
+  shape: TensorShape,
+)
+  | #err(err: ShapeError) = unify_exact_shapes(u, lhs, rhs, "entrywise tensor op");
+
+/// Tensor contraction `matmul`: `lhs: (r1..rp, c)` (`rank >= 1`), `rhs: (c, k1..kq)` (`rank >= 1`) yields
+/// output shape `(r1..rp, k1..kq)` and contracted dimension `c`.
+///
+/// ## Params
+/// - [u]: Current unifier.
+/// - [lhs]: Left tensor shape.
+/// - [rhs]: Right tensor shape.
+///
+/// ## Returns
+/// `#ok(unifier:, shape:, contracted:)` or `#err(err:)`.
+check_matmul_shapes(u: ShapeUnifier, lhs: TensorShape, rhs: TensorShape) -> #ok(
+  unifier: ShapeUnifier,
+  shape: TensorShape,
+  contracted: SizeExpr,
+)
+  | #err(err: ShapeError) = match shape_validate_static_nonneg(lhs) {
+  #err(e) -> #err(err: e),
+  #ok -> match shape_validate_static_nonneg(rhs) {
+    #err(e) -> #err(err: e),
+    #ok -> if lhs.axes.len() < 1 {
+      #err(err: #rankTooLow(op: "matmul", min_rank: 1, actual: lhs.axes.len()))
+    } else if rhs.axes.len() < 1 {
+      #err(err: #rankTooLow(op: "matmul", min_rank: 1, actual: rhs.axes.len()))
+    } else {
+      p = lhs.axes.len() - 1;
+      la = lhs.axes[p] else #outOfBounds -> axis_unnamed(size_from_int(0));
+      ra = rhs.axes[0] else #outOfBounds -> axis_unnamed(size_from_int(0));
+      match unifier_unify_size(u, p, la.extent, ra.extent) {
+        #err(e) -> #err(err: e),
+        #ok(nu) -> {
+          contracted = match size_as_const(la.extent) { #none -> ra.extent, _ -> la.extent };
+          axes = lhs.axes.slice(0, p).concat(rhs.axes.slice(1, rhs.axes.len()));
+          #ok(unifier: nu, shape: TensorShape(axes:), contracted:)
+        },
+      }
+    },
+  },
+};
+
+/// Inner / Frobenius product `dot`: requires identical rank ($\ge 1$) and exact shape, returning scalar shape
+/// `[]`.
+///
+/// ## Params
+/// - [u]: Current unifier.
+/// - [lhs]: Left tensor shape.
+/// - [rhs]: Right tensor shape.
+///
+/// ## Returns
+/// `#ok(unifier:, shape:)` or `#err(err:)`.
+check_dot_shapes(u: ShapeUnifier, lhs: TensorShape, rhs: TensorShape) -> #ok(
+  unifier: ShapeUnifier,
+  shape: TensorShape,
+)
+  | #err(err: ShapeError) = if lhs.axes.len() < 1 {
+  #err(err: #rankTooLow(op: "dot", min_rank: 1, actual: lhs.axes.len()))
+} else {
+  match unify_exact_shapes(u, lhs, rhs, "dot") {
+    #err(e) -> #err(err: e),
+    #ok(nu, _) -> #ok(unifier: nu, shape: shape_scalar()),
+  }
+};
+
+/// Norm `norm(u)`: validates non-negative static extents (`rank >= 1`), returning scalar shape.
+///
+/// ## Params
+/// - [shape]: Input tensor shape.
+///
+/// ## Returns
+/// `#ok(shape:)` scalar `TensorShape` or `#err(err:)`.
+check_norm_shape(shape: TensorShape) -> #ok(shape: TensorShape)
+  | #err(err: ShapeError) = match shape_validate_static_nonneg(shape) {
+  #err(e) -> #err(err: e),
+  #ok -> if shape.axes.len() < 1 {
+    #err(err: #rankTooLow(op: "norm", min_rank: 1, actual: shape.axes.len()))
+  } else { #ok(shape: shape_scalar()) },
+};
+
+/// Cross product `cross(u, v)` (`§8.4`): by Hurwitz's theorem, strictly defined for rank-1 vectors of
+/// dimension `3` or `7` ONLY.
+///
+/// ## Params
+/// - [u]: Current unifier.
+/// - [lhs]: Left vector shape.
+/// - [rhs]: Right vector shape.
+///
+/// ## Returns
+/// `#ok(unifier:, shape:)` or `#err(err:)`.
+check_cross_shapes(u: ShapeUnifier, lhs: TensorShape, rhs: TensorShape) -> #ok(
+  unifier: ShapeUnifier,
+  shape: TensorShape,
+)
+  | #err(err: ShapeError) = match shape_validate_static_nonneg(lhs) {
+  #err(e) -> #err(err: e),
+  #ok -> match shape_validate_static_nonneg(rhs) {
+    #err(e) -> #err(err: e),
+    #ok -> if lhs.axes.len() != 1 {
+      #err(err: #rankMismatch(expected: 1, actual: lhs.axes.len(), context: "cross"))
+    } else if rhs.axes.len() != 1 {
+      #err(err: #rankMismatch(expected: 1, actual: rhs.axes.len(), context: "cross"))
+    } else {
+      match unify_exact_shapes(u, lhs, rhs, "cross") {
+        #err(e) -> #err(err: e),
+        #ok(nu, merged) -> match unifier_solve(nu) {
+          #err(e) -> #err(err: e),
+          #ok(sol) -> {
+            ax0 = merged.axes[0] else #outOfBounds -> axis_unnamed(size_from_int(0));
+            match sol_resolved_const(sol, ax0.extent) {
+              #none -> #err(
+                err: #crossDimensionInvalid(
+                  actual: size_display(ax0.extent) ++ " (must be statically proved equal to 3 or 7)",
+                ),
+              ),
+              c -> if c == 3 || c == 7 {
+                #ok(
+                  unifier: nu,
+                  shape: TensorShape(axes: [ShapeAxis(name: ax0.name, extent: #affine(aff: aff_const(c)))]),
+                )
+              } else { #err(err: #crossDimensionInvalid(actual: int_to_dec(c))) },
+            }
+          },
+        },
+      }
+    },
+  },
+};
+
+/// Matrix / $2m$-level operator inverse `inv(a)` (`§8.4`): requires even rank $2m \ge 2$, enforces squareness
+/// $r_i = c_i$, and returns transposed shape `(c1..cm, r1..rm)`.
+///
+/// ## Params
+/// - [u]: Current unifier.
+/// - [shape]: Operator tensor shape.
+///
+/// ## Returns
+/// `#ok(unifier:, shape:)` or `#err(err:)`.
+check_inv_shape(u: ShapeUnifier, shape: TensorShape) -> #ok(unifier: ShapeUnifier, shape: TensorShape)
+  | #err(err: ShapeError) = match shape_validate_static_nonneg(shape) {
+  #err(e) -> #err(err: e),
+  #ok -> {
+    k = shape.axes.len();
+    if k < 2 || k mod 2 != 0 { #err(err: #nonInvertibleRank(op: "inv", rank: k)) } else {
+      m = k div 2;
+      st = loop i {
+        initial .cu = u;
+        initial .res: #ok | #err(err: ShapeError) = #ok;
+        while i < m && shape_res_is_ok(res);
+        la = shape.axes[i] else #outOfBounds -> axis_unnamed(size_from_int(0));
+        ra = shape.axes[m + i] else #outOfBounds -> axis_unnamed(size_from_int(0));
+        match unifier_unify_size(cu, i, la.extent, ra.extent) {
+          #err(e) -> {
+            res' = #err(err: e);
+          },
+          #ok(nu) -> {
+            cu' = nu;
+          },
+        };
+      };
+      match st.res {
+        #err(e) -> #err(err: e),
+        #ok -> match shape_transpose_2m(shape) {
+          #err(e) -> #err(err: e),
+          #ok(ts) -> #ok(unifier: st.cu, shape: ts),
+        },
+      }
+    }
+  },
+};
+
+/// Linear system `solve(a, b)` (`§8.4`): `a` is a $2m$-level square operator `(r1..rm, c1..cm)`, `b` has
+/// shape `(r1..rm, k1..kq)` (`b.rank >= m`); unifies `a[0..m] == a[m..2m]` and `a[0..m] == b[0..m]`,
+/// returning `(c1..cm, k1..kq)`.
+///
+/// ## Params
+/// - [u]: Current unifier.
+/// - [a_shape]: Operator tensor shape.
+/// - [b_shape]: Right-hand side tensor shape.
+///
+/// ## Returns
+/// `#ok(unifier:, shape:)` or `#err(err:)`.
+check_solve_shapes(u: ShapeUnifier, a_shape: TensorShape, b_shape: TensorShape) -> #ok(
+  unifier: ShapeUnifier,
+  shape: TensorShape,
+)
+  | #err(err: ShapeError) = match shape_validate_static_nonneg(a_shape) {
+  #err(e) -> #err(err: e),
+  #ok -> match shape_validate_static_nonneg(b_shape) {
+    #err(e) -> #err(err: e),
+    #ok -> {
+      k = a_shape.axes.len();
+      if k < 2 || k mod 2 != 0 { #err(err: #nonInvertibleRank(op: "solve", rank: k)) } else {
+        m = k div 2;
+        if b_shape.axes.len() < m {
+          #err(err: #rankTooLow(op: "solve", min_rank: m, actual: b_shape.axes.len()))
+        } else {
+          st = loop i {
+            initial .cu = u;
+            initial .res: #ok | #err(err: ShapeError) = #ok;
+            while i < m && shape_res_is_ok(res);
+            ai = a_shape.axes[i] else #outOfBounds -> axis_unnamed(size_from_int(0));
+            am = a_shape.axes[m + i] else #outOfBounds -> axis_unnamed(size_from_int(0));
+            bi = b_shape.axes[i] else #outOfBounds -> axis_unnamed(size_from_int(0));
+            match unifier_unify_size(cu, i, ai.extent, am.extent) {
+              #err(e) -> {
+                res' = #err(err: e);
+              },
+              #ok(u1) -> match unifier_unify_size(u1, i, ai.extent, bi.extent) {
+                #err(e) -> {
+                  res' = #err(err: e);
+                },
+                #ok(u2) -> {
+                  cu' = u2;
+                },
+              },
+            };
+          };
+          match st.res {
+            #err(e) -> #err(err: e),
+            #ok -> {
+              axes = a_shape.axes.slice(m, k).concat(b_shape.axes.slice(m, b_shape.axes.len()));
+              #ok(unifier: st.cu, shape: TensorShape(axes:))
+            },
+          }
+        }
+      }
+    },
+  },
+};

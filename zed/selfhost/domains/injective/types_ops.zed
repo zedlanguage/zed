@@ -1,0 +1,333 @@
+//! Domain predicates, witness inspection, structural equality, and shared sorting utilities for
+//! `zed/selfhost/domains/injective/`.
+//!
+//! Mirrors the impl methods of `crates/zed-domains/src/injective/types.rs` (`KeyDomain::is_empty`,
+//! `KeyDomain::is_singleton`, `InjectivityWitness::is_affine`) and core constructors/utilities of
+//! `crates/zed-domains/src/injective.rs`.
+
+import domains.injective.bit_swizzle.{is_diagonal_identity_basis};
+
+import domains.injective.types.{
+  EdgeInvertibility,
+  InjectivityWitness,
+  KeyDomain,
+  OptDomainRefusal,
+  OptRat,
+  WitnessVal,
+  injectivity_catalog_version,
+};
+
+import domains.shapes.ext_dom.{DomainRefusal, iv_as_singleton};
+
+import domains.units.ext_num.{int_pow2};
+
+import domains.units.ext_rat.{Rat, rat_eq, rat_zero};
+
+/// Default CRT modulus bit-width bound matching Rust `zed_num::DEFAULT_CRT_MAX_BITS` (`4096`).
+///
+/// ## Returns
+/// Exact bit bound `4096`.
+injective_crt_max_bits() -> int = 4096;
+
+/// Default integer power bit-width bound matching Rust `zed_num::DEFAULT_POW_MAX_BITS` (`1 << 20`).
+///
+/// ## Returns
+/// Exact bit bound `1048576`.
+injective_pow_max_bits() -> int = 1048576;
+
+/// Constructs an absent `OptRat`.
+///
+/// ## Returns
+/// `OptRat(has: false, val: rat_zero())`.
+opt_rat_none() -> OptRat = OptRat(has: false, val: rat_zero());
+
+/// Constructs a present `OptRat` wrapping [val].
+///
+/// ## Params
+/// - [val]: Exact canonical rational.
+///
+/// ## Returns
+/// `OptRat(has: true, val:)`.
+opt_rat_some(val: Rat) -> OptRat = OptRat(has: true, val:);
+
+/// Constructs a malformed-constraint `DomainRefusal` matching Rust `DomainRefusal::invalid_constraint`.
+///
+/// ## Params
+/// - [detail]: Plain-English explanation of the malformed constraint.
+///
+/// ## Returns
+/// `DomainRefusal` tagged with `#invalidConstraint`.
+refusal_invalid_constraint(detail: Utf8String) -> DomainRefusal = DomainRefusal(
+  kind: #invalidConstraint,
+  reason: detail,
+  repair_hint: "ensure moduli are positive and constraints reference valid terms",
+);
+
+/// Constructs an absent `OptDomainRefusal`.
+///
+/// ## Returns
+/// Absent `OptDomainRefusal` wrapper.
+opt_domain_refusal_none() -> OptDomainRefusal = OptDomainRefusal(
+  has: false,
+  val: refusal_invalid_constraint(""),
+);
+
+/// Constructs a present `OptDomainRefusal` wrapping [val].
+///
+/// ## Params
+/// - [val]: Underlying domain refusal.
+///
+/// ## Returns
+/// Present `OptDomainRefusal` wrapper.
+opt_domain_refusal_some(val: DomainRefusal) -> OptDomainRefusal = OptDomainRefusal(has: true, val:);
+
+/// Constructs a trivial Entry 1 identity witness with tier [invertibility].
+///
+/// ## Params
+/// - [invertibility]: Push-pull invertibility tier.
+///
+/// ## Returns
+/// `InjectivityWitness` with `#identity` and `#dIdentity`.
+trivial_identity_witness(invertibility: EdgeInvertibility) -> InjectivityWitness = InjectivityWitness(
+  catalog_version: injectivity_catalog_version(),
+  entry: #identity,
+  invertibility:,
+  requires_collision_atom: false,
+  sub_witnesses: [],
+  detail: #dIdentity,
+);
+
+/// Returns `true` iff [dom] contains zero values.
+///
+/// Mirrors `KeyDomain::is_empty`.
+///
+/// ## Params
+/// - [dom]: Source coordinate key domain.
+///
+/// ## Returns
+/// `true` for `#finite(0)` or a tuple containing an empty coordinate domain.
+key_domain_is_empty(dom: KeyDomain) -> bool = match dom {
+  #finite(card) -> card == 0,
+  #tupleDom(elems) -> loop i {
+    initial .empty = false;
+    while i < elems.len() && !empty;
+    el = elems[i] else #outOfBounds -> #unbounded;
+    if key_domain_is_empty(el) {
+      empty' = true;
+    };
+  }.empty,
+  _ -> false,
+};
+
+/// Returns `true` iff [dom] contains at most one value.
+///
+/// Mirrors `KeyDomain::is_singleton`.
+///
+/// ## Params
+/// - [dom]: Source coordinate key domain.
+///
+/// ## Returns
+/// `true` for singleton intervals, pinned rationals, finite cardinality `<= 1`, or tuples whose elements are
+/// all singletons.
+key_domain_is_singleton(dom: KeyDomain) -> bool = match dom {
+  #intDom(id) -> match iv_as_singleton(id.interval) { #none -> false, _ -> true },
+  #ratDom(singleton) -> singleton.has,
+  #finite(card) -> card <= 1,
+  #unbounded -> false,
+  #tupleDom(elems) -> loop i {
+    initial .all_sing = true;
+    while i < elems.len() && all_sing;
+    el = elems[i] else #outOfBounds -> #unbounded;
+    if !key_domain_is_singleton(el) {
+      all_sing' = false;
+    };
+  }.all_sing,
+};
+
+/// Checks whether a single `InjectivityWitness` node is affine without recursing into `#dComponentProduct`
+/// children (those are pushed onto the iterative stack by [witness_is_affine]).
+///
+/// ## Params
+/// - [w]: Witness node to classify.
+///
+/// ## Returns
+/// `true` iff [w] represents an affine map (or component product to be traversed).
+local witness_node_is_affine(w: InjectivityWitness) -> bool = match w.detail {
+  #dIdentity -> true,
+  #dPermutation(_) -> true,
+  #dMonotoneIntAffine(_, _) -> true,
+  #dMonotoneRatAffine(_, _) -> true,
+  #dEuclideanStride(_) -> true,
+  #dEuclideanUnpack(_) -> true,
+  #dAffineRank(_, _) -> true,
+  #dMonotonePower(exp) -> exp == 1,
+  #dComponentProduct(_) -> true,
+  #dBitSwizzle(width_bits, basis_masks, _, outer_affine) -> {
+    diag_ok = is_diagonal_identity_basis(width_bits, basis_masks);
+    stride_ok = !outer_affine.has || outer_affine.stride == int_pow2(width_bits);
+    diag_ok && stride_ok
+  },
+  _ -> false,
+};
+
+/// Returns `true` iff [witness] proves an integer/rational-affine map safe for linear stride-stepping passes.
+///
+/// Returns `false` whenever Entry 10 carries non-diagonal XOR masks or non-$2^W$ outer stride. Mirrors
+/// `InjectivityWitness::is_affine` iteratively with explicit stack traversal.
+///
+/// ## Params
+/// - [witness]: Proven injectivity witness tree.
+///
+/// ## Returns
+/// `true` iff every node in [witness] is purely affine.
+witness_is_affine(witness: InjectivityWitness) -> bool = loop {
+  initial stack: [InjectivityWitness] = [witness];
+  initial .ok = true;
+  while stack.len() > 0 && ok;
+  top_idx = stack.len() - 1;
+  cur = stack[top_idx] else #outOfBounds -> witness;
+  rest = stack.slice(0, top_idx);
+  if !witness_node_is_affine(cur) {
+    ok' = false;
+    stack' = rest;
+  } else {
+    // Expand child witnesses strictly for component products, matching Rust.
+    next_stack = match cur.detail {
+      #dComponentProduct(_) -> loop i {
+        initial .st = rest;
+        while i < cur.sub_witnesses.len();
+        sub = cur.sub_witnesses[i] else #outOfBounds -> witness;
+        st' = st.push(sub);
+      }.st,
+      _ -> rest,
+    };
+    stack' = next_stack;
+  };
+}.ok;
+
+/// Exact structural equality for two `WitnessVal` values.
+///
+/// ## Params
+/// - [a]: Left witness value.
+/// - [b]: Right witness value.
+///
+/// ## Returns
+/// `true` iff [a] and [b] are structurally equal.
+witness_val_eq(a: WitnessVal, b: WitnessVal) -> bool = match a {
+  #wInt(va) -> match b { #wInt(vb) -> va == vb, _ -> false },
+  #wRat(ra) -> match b { #wRat(rb) -> rat_eq(ra, rb), _ -> false },
+  #wOpaqueIdx(ia) -> match b { #wOpaqueIdx(ib) -> ia == ib, _ -> false },
+  #wTag(ta, pa) -> match b { #wTag(tb, pb) -> ta == tb && witness_val_eq(pa, pb), _ -> false },
+  #wTuple(va) -> match b { #wTuple(vb) -> witness_vec_eq(va, vb), _ -> false },
+  #wOpaqueVal -> match b { #wOpaqueVal -> true, _ -> false },
+};
+
+/// Elementwise structural equality for two `WitnessVal` arrays.
+///
+/// ## Params
+/// - [a]: Left witness vector.
+/// - [b]: Right witness vector.
+///
+/// ## Returns
+/// `true` iff lengths match and every element pair satisfies [witness_val_eq].
+witness_vec_eq(a: [WitnessVal], b: [WitnessVal]) -> bool = if a.len() != b.len() { false } else {
+  loop i {
+    initial .eq = true;
+    while i < a.len() && eq;
+    va = a[i] else #outOfBounds -> #wOpaqueVal;
+    vb = b[i] else #outOfBounds -> #wOpaqueVal;
+    if !witness_val_eq(va, vb) {
+      eq' = false;
+    };
+  }.eq
+};
+
+/// Binary search for [target] inside strictly ascending integer array [sorted].
+///
+/// ## Params
+/// - [sorted]: Ascending integer array.
+/// - [target]: Integer value to locate.
+///
+/// ## Returns
+/// Zero-based index where [target] occurs, or `-1` if absent.
+int_bsearch(sorted: [int], target: int) -> int = loop {
+  initial lo = 0;
+  initial hi = sorted.len();
+  initial .found = -1;
+  while lo < hi && found < 0;
+  mid = (lo + hi) div 2;
+  v = sorted[mid] else #outOfBounds -> 0;
+  if v == target {
+    found' = mid;
+  } else if v < target {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+}.found;
+
+/// Merges two ascending integer arrays [left] and [right] in $O(|left| + |right|)$ time.
+///
+/// ## Params
+/// - [left]: First sorted array.
+/// - [right]: Second sorted array.
+///
+/// ## Returns
+/// Combined ascending integer array.
+local merge_ints(left: [int], right: [int]) -> [int] = loop {
+  initial i = 0;
+  initial j = 0;
+  initial .out: [int] = [];
+  while i < left.len() || j < right.len();
+  if i >= left.len() {
+    out' = out.push(right[j] else #outOfBounds -> 0);
+    j' = j + 1;
+  } else if j >= right.len() {
+    out' = out.push(left[i] else #outOfBounds -> 0);
+    i' = i + 1;
+  } else {
+    a = left[i] else #outOfBounds -> 0;
+    b = right[j] else #outOfBounds -> 0;
+    if a <= b {
+      out' = out.push(a);
+      i' = i + 1;
+    } else {
+      out' = out.push(b);
+      j' = j + 1;
+    };
+  };
+}.out;
+
+/// Deterministic $O(n \log n)$ merge sort for integer arrays.
+///
+/// ## Params
+/// - [xs]: Unsorted integer array.
+///
+/// ## Returns
+/// Ascending sorted integer array.
+sort_ints(xs: [int]) -> [int] = if xs.len() <= 1 { xs } else {
+  mid = xs.len() div 2;
+  left = sort_ints(xs.slice(0, mid));
+  right = sort_ints(xs.slice(mid, xs.len()));
+  merge_ints(left, right)
+};
+
+/// Sorts [xs] ascending and removes consecutive duplicates in $O(n \log n)$ time.
+///
+/// ## Params
+/// - [xs]: Arbitrary integer array.
+///
+/// ## Returns
+/// Strictly ascending deduplicated integer array.
+sort_dedup_ints(xs: [int]) -> [int] {
+  s = sort_ints(xs);
+  loop i {
+    initial .out: [int] = [];
+    while i < s.len();
+    v = s[i] else #outOfBounds -> 0;
+    prev = if out.len() > 0 then (out[out.len() - 1] else #outOfBounds -> 0) else v - 1;
+    if out.len() == 0 || v != prev {
+      out' = out.push(v);
+    };
+  }.out
+}

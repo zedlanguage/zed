@@ -1,0 +1,396 @@
+//! Complete normative prelude units table (`§4.5`–`§4.6`): **948 collision-free entries** (`877` physical +
+//! `71` information/text), verified collision-free after Unicode lookalike folding in $O(t \log t)$.
+//!
+//! Mirrors `crates/zed-domains/src/units/prelude.rs` line-for-line in pure `DotAssign` Zed.
+
+import domains.units.def.{UnitDef, UnitSpelling, unit_def_base, unit_def_derived};
+
+import domains.units.expand.{reg_ensure_expanded, reg_verify_lookalike_collision_free};
+
+import domains.units.ext_intern.{StringInterner, SymId, interner_intern};
+
+import domains.units.prelude_ext.{extra_scaled_defs, rat_i};
+
+import domains.units.prefix.{OptStr, opt_str_none, opt_str_some};
+
+import domains.units.registry.{UnitRegistry, reg_axis_of, reg_lookup_name, reg_new};
+
+import domains.units.registry_register.{reg_register_def, reg_register_spelling};
+
+import domains.units.types.{UnitAxisId, UnitError};
+
+/// Normative count of physical unit spellings in the prelude (`§4.4` rule 3: `877`).
+///
+/// ## Returns
+/// `877`.
+prelude_physical_spelling_count() -> int = 877;
+
+/// Normative count of information and text unit spellings in the prelude (`§4.4` rule 3: `71`).
+///
+/// ## Returns
+/// `71`.
+prelude_info_spelling_count() -> int = 71;
+
+/// Normative total collision-free spellings in the prelude (`877 + 71 = 948`, `§4.4` rule 3).
+///
+/// ## Returns
+/// `948`.
+prelude_total_spelling_count() -> int = prelude_physical_spelling_count() + prelude_info_spelling_count();
+
+/// Key prelude base-axis and semantic kind handles for convenient $O(1)$ checker access.
+///
+/// ## Fields
+/// - [meter]: `m` (meter) base axis.
+/// - [kilogram]: `kg` (kilogram) base axis.
+/// - [second]: `s` (second) base axis.
+/// - [ampere]: `A` (ampere) base axis.
+/// - [kelvin]: `K` (kelvin) base axis.
+/// - [mole]: `mol` (mole) base axis.
+/// - [candela]: `cd` (candela) base axis.
+/// - [radian]: `rad` (radian) base axis.
+/// - [steradian]: `sr` (steradian) base axis.
+/// - [byte]: `B` (byte) base axis.
+/// - [codepoint]: `codepoint` (Unicode scalar value) base axis.
+/// - [char16]: `char16` (UTF-16 code unit) base axis.
+/// - [kind_activity]: `#activity` kind atom (`Bq`).
+/// - [kind_absorbed_dose]: `#absorbedDose` kind atom (`Gy`).
+/// - [kind_dose_equivalent]: `#doseEquivalent` kind atom (`Sv`).
+/// - [kind_ratio]: `#ratio` kind atom (`%`).
+struct PreludeIds {
+  meter: UnitAxisId,
+  kilogram: UnitAxisId,
+  second: UnitAxisId,
+  ampere: UnitAxisId,
+  kelvin: UnitAxisId,
+  mole: UnitAxisId,
+  candela: UnitAxisId,
+  radian: UnitAxisId,
+  steradian: UnitAxisId,
+  byte: UnitAxisId,
+  codepoint: UnitAxisId,
+  char16: UnitAxisId,
+  kind_activity: SymId,
+  kind_absorbed_dose: SymId,
+  kind_dose_equivalent: SymId,
+  kind_ratio: SymId,
+}
+
+/// Result of building or registering the complete normative prelude `UnitRegistry`.
+///
+/// ## Variants
+/// - [#ok]: Expanded, collision-verified registry, updated interner, and [PreludeIds].
+type PreludeBuildResult = #ok(reg: UnitRegistry, interner: StringInterner, ids: PreludeIds) | UnitError;
+
+/// Helper constructing one `#base` prelude `UnitDef`.
+///
+/// ## Params
+/// - [name]: Primary symbol.
+/// - [vname]: Value binding name.
+/// - [words]: Word spellings.
+/// - [prefixes]: Permitted SI/IEC prefixes.
+///
+/// ## Returns
+/// Base `UnitDef`.
+local base_row(
+  name: Utf8String,
+  vname: Utf8String,
+  words: [Utf8String],
+  prefixes: [Utf8String],
+) -> UnitDef = unit_def_base(name) with {
+  value_name = opt_str_some(vname),
+  words = words,
+  prefixes = prefixes,
+};
+
+/// Helper constructing one SI derived alias `UnitDef`.
+///
+/// ## Params
+/// - [name]: Primary symbol.
+/// - [unit]: Defining `UnitText`.
+/// - [vname]: Value binding name.
+/// - [ascii]: Optional ASCII symbol spelling.
+/// - [words]: Word spellings.
+/// - [prefixes]: Permitted SI/IEC prefixes.
+///
+/// ## Returns
+/// Derived alias `UnitDef`.
+local alias_row(
+  name: Utf8String,
+  unit: Utf8String,
+  vname: Utf8String,
+  ascii: OptStr,
+  words: [Utf8String],
+  prefixes: [Utf8String],
+) -> UnitDef = unit_def_derived(name, unit) with {
+  value_name = opt_str_some(vname),
+  ascii = ascii,
+  words = words,
+  prefixes = prefixes,
+};
+
+/// All 12 normative `#base` unit declarations (`m`..`sr`, `B`, `codepoint`, `char16`).
+///
+/// ## Returns
+/// Ordered array of 12 base `UnitDef` declarations.
+local prelude_base_defs() -> [UnitDef] = [
+  base_row("m", "meterUnit", ["metre", "meter"], ["f", "p", "n", "μ", "m", "c", "d", "k"]),
+  base_row("kg", "kilogramUnit", ["kilogram", "kiloGram"], []),
+  base_row("s", "secondUnit", ["second"], ["a", "f", "p", "n", "μ", "m"]),
+  base_row("A", "ampereUnit", ["ampere", "Ampere", "ampère", "Ampère"], ["f", "p", "n", "μ", "m", "k", "M"]),
+  base_row("K", "kelvinUnit", ["kelvin", "Kelvin"], ["n", "μ", "m"]),
+  base_row("mol", "moleUnit", ["mole"], ["f", "p", "n", "μ", "m", "k"]),
+  base_row("cd", "candelaUnit", ["candela"], ["m"]),
+  base_row("rad", "radianUnit", ["radian"], ["n", "μ", "m"]),
+  base_row("sr", "steradianUnit", ["steradian"], ["μ", "m"]),
+  base_row(
+    "B",
+    "byteUnit",
+    ["byte"],
+    ["k", "M", "G", "T", "P", "E", "Z", "Y", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei"],
+  ),
+  base_row("codepoint", "codepointUnit", [], []),
+  base_row("char16", "char16Unit", [], []),
+];
+
+/// First half of SI derived alias declarations (9 entries: `Hz` through `Ω`).
+///
+/// ## Returns
+/// 9 SI derived alias `UnitDef` records.
+local si_derived_defs_a() -> [UnitDef] = [
+  alias_row("Hz", "1/s", "hertzUnit", opt_str_none(), ["hertz", "Hertz"], ["μ", "m", "k", "M", "G", "T"]),
+  alias_row(
+    "N",
+    "kg m/s^2",
+    "newtonUnit",
+    opt_str_none(),
+    ["newton", "Newton"],
+    ["p", "n", "μ", "m", "k", "M"],
+  ),
+  alias_row("Pa", "N/m^2", "pascalUnit", opt_str_none(), ["pascal", "Pascal"], ["μ", "m", "k", "M", "G"]),
+  alias_row(
+    "J",
+    "N m",
+    "jouleUnit",
+    opt_str_none(),
+    ["joule", "Joule"],
+    ["n", "μ", "m", "k", "M", "G", "T", "P", "E"],
+  ),
+  alias_row(
+    "W",
+    "J/s",
+    "wattUnit",
+    opt_str_none(),
+    ["watt", "Watt"],
+    ["p", "n", "μ", "m", "k", "M", "G", "T"],
+  ),
+  alias_row("C", "A s", "coulombUnit", opt_str_none(), ["coulomb", "Coulomb"], ["p", "n", "μ", "m"]),
+  alias_row("V", "W/A", "voltUnit", opt_str_none(), ["volt", "Volt"], ["n", "μ", "m", "k", "M"]),
+  alias_row("F", "C/V", "faradUnit", opt_str_none(), ["farad", "Farad"], ["f", "p", "n", "μ", "m"]),
+  alias_row("Ω", "V/A", "ohmUnit", opt_str_some("Ohm"), ["ohm"], ["μ", "m", "k", "M", "G"]),
+];
+
+/// Second half of SI derived alias declarations (8 entries: `S` through `kat`) plus `°C`.
+///
+/// ## Returns
+/// 8 SI derived aliases plus affine point unit `°C`.
+local si_derived_defs_b() -> [UnitDef] = [
+  alias_row("S", "A/V", "siemensUnit", opt_str_none(), ["siemens", "Siemens"], ["p", "n", "μ", "m"]),
+  alias_row("Wb", "V s", "weberUnit", opt_str_none(), ["weber", "Weber"], ["n", "μ", "m"]),
+  alias_row("T", "Wb/m^2", "teslaUnit", opt_str_none(), ["tesla", "Tesla"], ["f", "p", "n", "μ", "m"]),
+  alias_row("H", "Wb/A", "henryUnit", opt_str_none(), ["henry", "Henry"], ["p", "n", "μ", "m"]),
+  alias_row(
+    "Bq",
+    "1/s #activity",
+    "becquerelUnit",
+    opt_str_none(),
+    ["becquerel", "Becquerel"],
+    ["m", "k", "M", "G", "T", "P"],
+  ),
+  alias_row("Gy", "J/kg #absorbedDose", "grayUnit", opt_str_none(), ["gray", "Gray"], ["μ", "m"]),
+  alias_row(
+    "Sv",
+    "J/kg #doseEquivalent",
+    "sievertUnit",
+    opt_str_none(),
+    ["sievert", "Sievert"],
+    ["n", "μ", "m"],
+  ),
+  alias_row("kat", "mol/s", "katalUnit", opt_str_none(), ["katal"], ["p", "n", "μ", "m"]),
+  unit_def_derived("°C", "K") with {
+    offset = rat_i(27315, 100),
+    ascii = opt_str_some("degC"),
+    symbols = ["℃"],
+    words = ["celsius", "Celsius"],
+    value_name = opt_str_some("celsiusUnit"),
+  },
+];
+
+/// Normative alternative `UnitSpelling` table (7 entries).
+///
+/// ## Returns
+/// All 7 normative `UnitSpelling` entries.
+local prelude_spellings() -> [UnitSpelling] = [
+  UnitSpelling(spelling: "°K", means: "K"),
+  UnitSpelling(spelling: "degK", means: "K"),
+  UnitSpelling(spelling: "micron", means: "μm"),
+  UnitSpelling(spelling: "fermi", means: "fm"),
+  UnitSpelling(spelling: "Fermi", means: "fm"),
+  UnitSpelling(spelling: "kilohm", means: "kΩ"),
+  UnitSpelling(spelling: "megohm", means: "MΩ"),
+];
+
+/// Registers every `UnitDef` in [defs] into [reg] sequentially.
+///
+/// ## Params
+/// - [reg]: Current registry.
+/// - [defs]: Declarations to register.
+///
+/// ## Returns
+/// `#ok(reg:)` or the first `UnitError`.
+local register_def_batch(reg: UnitRegistry, defs: [UnitDef]) -> #ok(reg: UnitRegistry) | UnitError {
+  st = loop i {
+    initial .r = reg;
+    initial .err: UnitError | #none = #none;
+    initial has_err = false;
+    while i < defs.len() && !has_err;
+    def = defs[i] else #outOfBounds -> unit_def_base("");
+    match reg_register_def(r, def) {
+      #ok(r1, _) -> {
+        r' = r1;
+      },
+      e -> {
+        err' = e;
+        has_err' = true;
+      },
+    };
+  };
+  match st.err { #none -> #ok(reg: st.r), e -> e }
+}
+
+/// Registers every `UnitSpelling` in [sps] into [reg] sequentially.
+///
+/// ## Params
+/// - [reg]: Current registry.
+/// - [sps]: Alternative spellings to register.
+///
+/// ## Returns
+/// `#ok(reg:)` or the first `UnitError`.
+local register_spelling_batch(reg: UnitRegistry, sps: [UnitSpelling]) -> #ok(reg: UnitRegistry) | UnitError {
+  dummy = UnitSpelling(spelling: "", means: "");
+  st = loop i {
+    initial .r = reg;
+    initial .err: UnitError | #none = #none;
+    initial has_err = false;
+    while i < sps.len() && !has_err;
+    sp = sps[i] else #outOfBounds -> dummy;
+    match reg_register_spelling(r, sp) {
+      #ok(r1, _) -> {
+        r' = r1;
+      },
+      e -> {
+        err' = e;
+        has_err' = true;
+      },
+    };
+  };
+  match st.err { #none -> #ok(reg: st.r), e -> e }
+}
+
+/// Looks up the coordinate `UnitAxisId` for a registered base unit symbol [name].
+///
+/// ## Params
+/// - [reg]: Populated registry.
+/// - [name]: Base unit symbol.
+///
+/// ## Returns
+/// Assigned `UnitAxisId` (or `UnitAxisId(raw: 0)` if missing).
+local lookup_base_axis(reg: UnitRegistry, name: Utf8String) -> UnitAxisId = match reg_lookup_name(reg, name) {
+  #decl(id) -> match reg_axis_of(reg, id) { #none -> UnitAxisId(raw: 0), ax -> ax },
+  _ -> UnitAxisId(raw: 0),
+};
+
+/// Collects all 12 base axes and 4 semantic kind handles into [PreludeIds].
+///
+/// ## Params
+/// - [reg]: Expanded prelude registry.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Pair `(updated_interner, prelude_ids)`.
+local collect_prelude_ids(reg: UnitRegistry, interner: StringInterner) -> (StringInterner, PreludeIds) {
+  (it1, kind_activity) = interner_intern(interner, "activity");
+  (it2, kind_absorbed_dose) = interner_intern(it1, "absorbedDose");
+  (it3, kind_dose_equivalent) = interner_intern(it2, "doseEquivalent");
+  (it4, kind_ratio) = interner_intern(it3, "ratio");
+  ids = PreludeIds(
+    meter: lookup_base_axis(reg, "m"),
+    kilogram: lookup_base_axis(reg, "kg"),
+    second: lookup_base_axis(reg, "s"),
+    ampere: lookup_base_axis(reg, "A"),
+    kelvin: lookup_base_axis(reg, "K"),
+    mole: lookup_base_axis(reg, "mol"),
+    candela: lookup_base_axis(reg, "cd"),
+    radian: lookup_base_axis(reg, "rad"),
+    steradian: lookup_base_axis(reg, "sr"),
+    byte: lookup_base_axis(reg, "B"),
+    codepoint: lookup_base_axis(reg, "codepoint"),
+    char16: lookup_base_axis(reg, "char16"),
+    kind_activity:,
+    kind_absorbed_dose:,
+    kind_dose_equivalent:,
+    kind_ratio:,
+  );
+  (it4, ids)
+}
+
+/// Registers the complete normative `§4.5`–`§4.6` prelude declarations and spellings into [reg], expands all
+/// aliases, and verifies $O(t \log t)$ lookalike collision-freedom.
+///
+/// ## Params
+/// - [reg]: Target unit registry.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `#ok(reg:, interner:, ids:)` or `UnitError`.
+register_prelude_into(
+  reg: UnitRegistry,
+  interner: StringInterner,
+) -> PreludeBuildResult = match register_def_batch(reg, prelude_base_defs()) {
+  #ok(r1) -> match register_def_batch(r1, si_derived_defs_a()) {
+    #ok(r2) -> match register_def_batch(r2, si_derived_defs_b()) {
+      #ok(r3) -> match register_def_batch(r3, extra_scaled_defs()) {
+        #ok(r4) -> match register_spelling_batch(r4, prelude_spellings()) {
+          #ok(r5) -> match reg_ensure_expanded(r5, interner) {
+            #ok(r6, it1) -> match reg_verify_lookalike_collision_free(r6, it1) {
+              #ok(r7, it2) -> {
+                (it3, ids) = collect_prelude_ids(r7, it2);
+                #ok(reg: r7, interner: it3, ids:)
+              },
+              err -> err,
+            },
+            err -> err,
+          },
+          err -> err,
+        },
+        err -> err,
+      },
+      err -> err,
+    },
+    err -> err,
+  },
+  err -> err,
+};
+
+/// Builds the complete normative `§4.5`–`§4.6` prelude `UnitRegistry` (`948` collision-free spellings = `877`
+/// physical + `71` information/text), runs full memoized expansion, and verifies $O(t \log t)$ lookalike
+/// collision-freedom.
+///
+/// ## Params
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `#ok(reg:, interner:, ids:)` or `UnitError`.
+build_prelude_registry(interner: StringInterner) -> PreludeBuildResult = register_prelude_into(
+  reg_new(),
+  interner,
+);

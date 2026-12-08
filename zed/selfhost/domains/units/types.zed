@@ -1,0 +1,253 @@
+//! Core identifier, algebraic form, graded unit, and error types for Zed's physical, information, and text
+//! units algebra (`§4.1`–`§4.6`, `§4.8`, `§4.10`, `§4.12`).
+//!
+//! Mirrors the core type definitions in `crates/zed-domains/src/units.rs` so both
+//! `zed/selfhost/domains/units/*` and `zed/selfhost/domains/units_affine/*` share one canonical non-circular
+//! type layer.
+
+import domains.units.ext_intern.{SymId};
+
+import domains.units.ext_rat.{Rat, rat_eq};
+
+import domains.units.vec.{UnitVec, uvec_eq, uvec_from_axis, uvec_is_one, uvec_one};
+
+/// Dense identifier for a coordinate axis in $\mathbb{Q}^n$ (`#base`, scaled, or point).
+///
+/// ## Fields
+/// - [raw]: Zero-based coordinate axis index.
+struct UnitAxisId { raw: int }
+
+/// Dense identifier for a registered `UnitDef` declaration inside a `UnitRegistry`.
+///
+/// ## Fields
+/// - [raw]: Zero-based declaration index.
+struct UnitDeclId { raw: int }
+
+/// Dense identifier for a polymorphic unit variable during generic unit inference (`§4.1`).
+///
+/// ## Fields
+/// - [raw]: Zero-based unit variable index.
+struct UnitVarId { raw: int }
+
+/// Logarithmic base for logarithmic units (`§4.12`: `log`, `log2`, `log10`).
+///
+/// ## Variants
+/// - [#natural]: Natural logarithm $\ln(u)$ (base $e$).
+/// - [#base2]: Binary logarithm $\log_2(u)$ (base $2$).
+/// - [#base10]: Common logarithm $\log_{10}(u)$ (base $10$).
+type LogBase = #natural | #base2 | #base10;
+
+/// Algebraic form of a resolved [Unit] (`§4.1`, `§4.10`, `§4.12`).
+///
+/// ## Variants
+/// - [#linear]: Standard linear unit in $\mathbb{Q}^n$.
+/// - [#point]: Affine point unit ($\text{offset} \ne 0$, e.g. `°C` with offset `273.15 K`).
+/// - [#log]: Logarithmic unit $\log_b(u)$ where $u \ne 1$ is stored in `Unit.vec`.
+type UnitForm = #linear | #point(axis: UnitAxisId, offset: Rat) | #log(base: LogBase);
+
+/// Canonical resolved unit value (`§4.1`, `§4.8`, `§4.10`, `§4.12`).
+///
+/// ## Fields
+/// - [vec]: Sparse sorted non-zero rational exponent vector over declared coordinates.
+/// - [kind]: Optional interned semantic kind atom (`#torque`, `#activity`, `#ratio`, ...).
+/// - [form]: Algebraic form (linear, affine point, or logarithmic).
+struct Unit { vec: UnitVec, kind: SymId | #none, form: UnitForm }
+
+/// Unit paired with the `§4.6` one-bit `assumedUnits(u)` assumption flag.
+///
+/// ## Fields
+/// - [unit]: Underlying resolved [Unit].
+/// - [assumed]: `true` for `assumedUnits(u)`, `false` for strict `units(u)`.
+struct GradedUnit { unit: Unit, assumed: bool }
+
+/// Typed error union for unit parsing, registration, expansion, algebra, and inference.
+///
+/// ## Variants
+/// - [#parseError]: Malformed `UnitText` grammar with closed deterministic repairs.
+/// - [#undeclaredUnit]: Undeclared unit spelling with closed deterministic repairs.
+/// - [#nonPositiveFactor]: `UnitDef` violates `factor > 0r`.
+/// - [#baseNotUnitScale]: Base unit has non-unit factor, non-zero `piPower`, or non-zero offset.
+/// - [#pointUnitHasPrefixes]: Point unit with non-zero offset declares prefixes.
+/// - [#unknownPrefix]: Declaration references unknown prefix outside normative SI/IEC table.
+/// - [#invalidUnitName]: Unit name fails the `UnitName` grammar.
+/// - [#conflictingDeclaration]: Conflicting redeclaration of `UnitDef` or `UnitSpelling`.
+/// - [#spellingCollision]: Two distinct unit meanings collide on a spelling or lookalike.
+/// - [#aliasCycle]: Cyclic alias chain detected during memoized DFS expansion.
+/// - [#pointUnitInCompound]: Point unit used inside compound product, power, or log unit.
+/// - [#conflictingKinds]: Conflicting or duplicate kind atom on one `UnitText`.
+/// - [#invalidOp]: Operator transfer rule violation.
+/// - [#dimensionMismatch]: Unsatisfiable linear unit constraint system during inference.
+/// - [#invalidReduceLen]: Negative or unsupported constant count in `ProdReduce`.
+type UnitError = #parseError(input: Utf8String, reason: Utf8String, repairs: [Utf8String])
+  | #undeclaredUnit(name: Utf8String, repairs: [Utf8String])
+  | #nonPositiveFactor(name: Utf8String, factor: Rat)
+  | #baseNotUnitScale(name: Utf8String)
+  | #pointUnitHasPrefixes(name: Utf8String)
+  | #unknownPrefix(name: Utf8String, prefix: Utf8String)
+  | #invalidUnitName(decl: Utf8String, name: Utf8String)
+  | #conflictingDeclaration(name: Utf8String)
+  | #spellingCollision(spelling: Utf8String, first: Utf8String, second: Utf8String)
+  | #aliasCycle(cycle: [Utf8String])
+  | #pointUnitInCompound(name: Utf8String)
+  | #conflictingKinds
+  | #invalidOp(op: Utf8String, reason: Utf8String)
+  | #dimensionMismatch(mismatch: UnitVec, mismatch_axes: [UnitAxisId], constraint_index: int)
+  | #invalidReduceLen(len: int);
+
+/// Dimensionless unit `1` with no kind and linear form ($0 \in \mathbb{Q}^n$).
+///
+/// ## Returns
+/// Canonical dimensionless linear [Unit].
+unit_one() -> Unit = Unit(vec: uvec_one(), kind: #none, form: #linear);
+
+/// Creates a linear [Unit] with exponent vector [vec] and optional semantic [kind].
+///
+/// ## Params
+/// - [vec]: Canonical sparse exponent vector.
+/// - [kind]: Optional semantic kind atom or [#none].
+///
+/// ## Returns
+/// Linear [Unit].
+unit_linear(vec: UnitVec, kind: SymId | #none) -> Unit = Unit(vec:, kind:, form: #linear);
+
+/// Creates a linear single-axis unit $\text{axis}^1$ with optional [kind].
+///
+/// ## Params
+/// - [axis]: Coordinate axis identifier.
+/// - [kind]: Optional semantic kind atom or [#none].
+///
+/// ## Returns
+/// Single-axis linear [Unit].
+unit_axis(axis: UnitAxisId, kind: SymId | #none) -> Unit = Unit(
+  vec: uvec_from_axis(axis.raw),
+  kind:,
+  form: #linear,
+);
+
+/// Creates an affine point unit (`§4.10`).
+///
+/// ## Params
+/// - [axis]: Point unit's own axis identifier in the registry.
+/// - [offset]: Exact additive offset relative to the underlying linear unit.
+/// - [kind]: Optional semantic kind atom or [#none].
+///
+/// ## Returns
+/// Affine point [Unit].
+unit_point(axis: UnitAxisId, offset: Rat, kind: SymId | #none) -> Unit = Unit(
+  vec: uvec_from_axis(axis.raw),
+  kind:,
+  form: #point(axis:, offset:),
+);
+
+/// Creates a logarithmic unit $\log_{\text{base}}(\text{vec})$, normalizing $\log_b(1)$ to `1`.
+///
+/// ## Params
+/// - [base]: Logarithm base (`#natural`, `#base2`, or `#base10`).
+/// - [vec]: Underlying linear exponent vector.
+///
+/// ## Returns
+/// Normalized logarithmic [Unit] (or dimensionless `1` when [vec] is `1`).
+unit_log(base: LogBase, vec: UnitVec) -> Unit = if uvec_is_one(vec) then unit_one() else Unit(
+  vec:,
+  kind: #none,
+  form: #log(base:),
+);
+
+/// Returns `true` iff [u] has `#linear` algebraic form.
+///
+/// ## Params
+/// - [u]: Resolved unit.
+///
+/// ## Returns
+/// `true` when `u.form` is `#linear`.
+unit_is_linear(u: Unit) -> bool = match u.form { #linear -> true, _ -> false };
+
+/// Returns `true` iff [u] has `#point` algebraic form.
+///
+/// ## Params
+/// - [u]: Resolved unit.
+///
+/// ## Returns
+/// `true` when `u.form` is `#point(...)`.
+unit_is_point(u: Unit) -> bool = match u.form { #point(_, _) -> true, _ -> false };
+
+/// Returns `true` iff [u] has `#log` algebraic form.
+///
+/// ## Params
+/// - [u]: Resolved unit.
+///
+/// ## Returns
+/// `true` when `u.form` is `#log(...)`.
+unit_is_log(u: Unit) -> bool = match u.form { #log(_) -> true, _ -> false };
+
+/// Returns `true` iff [u] is dimensionless `1` with no kind and linear form.
+///
+/// ## Params
+/// - [u]: Resolved unit.
+///
+/// ## Returns
+/// `true` when linear, empty exponent vector, and `#none` kind.
+unit_is_dimensionless_unkinded(u: Unit) -> bool = match u.kind {
+  #none -> unit_is_linear(u) && uvec_is_one(u.vec),
+  _ -> false,
+};
+
+/// Compares two optional semantic kind atoms for exact equality.
+///
+/// ## Params
+/// - [a]: Left optional kind.
+/// - [b]: Right optional kind.
+///
+/// ## Returns
+/// `true` iff both are `#none` or wrap identical `SymId` values.
+opt_sym_eq(a: SymId | #none, b: SymId | #none) -> bool = match a {
+  #none -> match b { #none -> true, _ -> false },
+  sa -> match b { #none -> false, sb -> sa.raw == sb.raw },
+};
+
+/// Compares two [UnitForm] values for exact structural equality.
+///
+/// ## Params
+/// - [a]: Left form.
+/// - [b]: Right form.
+///
+/// ## Returns
+/// `true` iff algebraic forms and payloads match identically.
+unit_form_eq(a: UnitForm, b: UnitForm) -> bool = match a {
+  #linear -> match b { #linear -> true, _ -> false },
+  #point(ax_a, off_a) -> match b {
+    #point(ax_b, off_b) -> ax_a.raw == ax_b.raw && rat_eq(off_a, off_b),
+    _ -> false,
+  },
+  #log(ba) -> match b { #log(bb) -> ba == bb, _ -> false },
+};
+
+/// Compares two [Unit] values for exact structural equality.
+///
+/// ## Params
+/// - [a]: Left unit.
+/// - [b]: Right unit.
+///
+/// ## Returns
+/// `true` iff `vec`, `kind`, and `form` all match.
+unit_eq(a: Unit, b: Unit) -> bool = uvec_eq(a.vec, b.vec)
+  && opt_sym_eq(a.kind, b.kind)
+  && unit_form_eq(a.form, b.form);
+
+/// Constructs a strict `units(u)` graded unit (`assumed = false`).
+///
+/// ## Params
+/// - [unit]: Underlying unit.
+///
+/// ## Returns
+/// Strict [GradedUnit].
+graded_unit_strict(unit: Unit) -> GradedUnit = GradedUnit(unit:, assumed: false);
+
+/// Constructs an `assumedUnits(u)` graded unit (`assumed = true`).
+///
+/// ## Params
+/// - [unit]: Underlying unit.
+///
+/// ## Returns
+/// Assumed [GradedUnit].
+graded_unit_assumed(unit: Unit) -> GradedUnit = GradedUnit(unit:, assumed: true);

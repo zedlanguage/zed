@@ -1,0 +1,261 @@
+//! Declarative table of all 42 non-SI time, angle, common, astronomical, atomic, CGS, pressure, and
+//! information prelude unit declarations (`§4.5`).
+//!
+//! Mirrors `crates/zed-domains/src/units/prelude_ext.rs` line-for-line in pure `DotAssign` Zed.
+
+import domains.units.def.{UnitDef, unit_def_derived};
+
+import domains.units.ext_rat.{Rat, rat_from_int, rat_mul, rat_new, rat_one};
+
+import domains.units.prefix.{OptStr, opt_str_none, opt_str_some, rat_pow_base};
+
+/// Exact rational scale factor constructor $n / d$ (defaults to `1` if `d == 0`).
+///
+/// ## Params
+/// - [n]: Integer numerator.
+/// - [d]: Non-zero integer denominator.
+///
+/// ## Returns
+/// Canonical reduced `Rat` $n / d$.
+rat_i(n: int, d: int) -> Rat = rat_new(n, d) else _ -> rat_one();
+
+/// Exact rational power of ten $10^{\text{exp}}$.
+///
+/// ## Params
+/// - [exp]: Signed decimal exponent.
+///
+/// ## Returns
+/// Exact reduced `Rat` $10^{\text{exp}}$.
+local rat_pow10(exp: int) -> Rat = rat_pow_base(10, exp);
+
+/// Exact scientific-notation rational $m \cdot 10^p$.
+///
+/// ## Params
+/// - [m]: Integer mantissa.
+/// - [p]: Signed power of ten.
+///
+/// ## Returns
+/// Exact reduced `Rat` $m \cdot 10^p$.
+local rat_sci(m: int, p: int) -> Rat = rat_mul(rat_from_int(m), rat_pow10(p));
+
+/// Exact Debye scale factor $10^{-21} / 299\,792\,458\ \text{C}\cdot\text{m}$.
+///
+/// ## Returns
+/// Exact reduced `Rat` for `1 D` in `C m`.
+local rat_debye() -> Rat = rat_mul(rat_pow10(-21), rat_i(1, 299792458));
+
+/// Full constructor for one scaled prelude `UnitDef` entry.
+///
+/// ## Params
+/// - [name]: Primary symbol.
+/// - [unit]: Defining `UnitText`.
+/// - [factor]: Positive rational scale factor.
+/// - [pi_power]: Integer power of $\pi$.
+/// - [vname]: Prelude value binding name.
+/// - [ascii]: Optional ASCII symbol spelling.
+/// - [symbols]: Extra symbol spellings.
+/// - [words]: Word spellings.
+/// - [prefixes]: Permitted SI/IEC prefixes.
+///
+/// ## Returns
+/// Configured `UnitDef`.
+local frow(
+  name: Utf8String,
+  unit: Utf8String,
+  factor: Rat,
+  pi_power: int,
+  vname: Utf8String,
+  ascii: OptStr,
+  symbols: [Utf8String],
+  words: [Utf8String],
+  prefixes: [Utf8String],
+) -> UnitDef = unit_def_derived(name, unit) with {
+  factor = factor,
+  pi_power = pi_power,
+  value_name = opt_str_some(vname),
+  ascii = ascii,
+  symbols = symbols,
+  words = words,
+  prefixes = prefixes,
+};
+
+/// Shorthand constructor for a scaled prelude `UnitDef` with `pi_power = 0`, no ASCII override, and no extra
+/// symbols.
+///
+/// ## Params
+/// - [name]: Primary symbol.
+/// - [unit]: Defining `UnitText`.
+/// - [factor]: Positive rational scale factor.
+/// - [vname]: Prelude value binding name.
+/// - [words]: Word spellings.
+/// - [prefixes]: Permitted SI/IEC prefixes.
+///
+/// ## Returns
+/// Configured `UnitDef`.
+local srow(
+  name: Utf8String,
+  unit: Utf8String,
+  factor: Rat,
+  vname: Utf8String,
+  words: [Utf8String],
+  prefixes: [Utf8String],
+) -> UnitDef = frow(name, unit, factor, 0, vname, opt_str_none(), [], words, prefixes);
+
+/// Shared prefix list `["k", "M", "G"]`.
+///
+/// ## Returns
+/// `["k", "M", "G"]`.
+local km_g() -> [Utf8String] = ["k", "M", "G"];
+
+/// Shared prefix list `["μ", "m"]`.
+///
+/// ## Returns
+/// `["μ", "m"]`.
+local u_m() -> [Utf8String] = ["μ", "m"];
+
+/// Shared Angstrom word spellings (ASCII and diacritic variants).
+///
+/// ## Returns
+/// All 8 normative Angstrom word spellings.
+local angstrom_words() -> [Utf8String] = [
+  "angstrom",
+  "Angstrom",
+  "angström",
+  "Angström",
+  "ångstrom",
+  "Ångstrom",
+  "ångström",
+  "Ångström",
+];
+
+/// Time, mass-gram, and plane-angle scaled prelude rows (11 entries: `g` through `turn`).
+///
+/// ## Returns
+/// First 11 scaled prelude `UnitDef` records.
+local rows_time_angle() -> [UnitDef] = [
+  srow("g", "kg", rat_i(1, 1000), "gramUnit", ["gram"], ["p", "n", "μ", "m"]),
+  srow("min", "s", rat_i(60, 1), "minuteUnit", ["minute"], []),
+  srow("h", "s", rat_i(3600, 1), "hourUnit", ["hour"], []),
+  srow("d", "s", rat_i(86400, 1), "dayUnit", ["day"], []),
+  frow("a", "s", rat_i(31557600, 1), 0, "yearUnit", opt_str_none(), ["yr"], ["annum", "year"], km_g()),
+  frow("°", "rad", rat_i(1, 180), 1, "degreeUnit", opt_str_some("deg"), [], ["degree"], []),
+  frow("′", "°", rat_i(1, 60), 0, "arcminuteUnit", opt_str_some("arcmin"), ["'"], ["arcminute"], []),
+  frow("″", "′", rat_i(1, 60), 0, "arcsecondUnit", opt_str_some("arcsec"), ["\""], ["arcsecond"], []),
+  srow("mas", "″", rat_i(1, 1000), "milliarcsecondUnit", ["milliarcsecond", "milliArcsecond"], []),
+  frow(
+    "μas",
+    "″",
+    rat_i(1, 1000000),
+    0,
+    "microarcsecondUnit",
+    opt_str_some("uas"),
+    ["µas"],
+    ["microarcsecond", "microArcsecond"],
+    [],
+  ),
+  srow("turn", "°", rat_i(360, 1), "turnUnit", [], []),
+];
+
+/// Common, energy, astronomical, and nuclear-area scaled prelude rows (10 entries: `%`–`b`).
+///
+/// ## Returns
+/// Next 10 scaled prelude `UnitDef` records.
+local rows_common_astro() -> [UnitDef] = [
+  srow("%", "#ratio", rat_i(1, 100), "percentUnit", ["percent"], []),
+  srow("ha", "m^2", rat_pow10(4), "hectareUnit", ["hectare"], []),
+  frow(
+    "L",
+    "m^3",
+    rat_i(1, 1000),
+    0,
+    "literUnit",
+    opt_str_none(),
+    ["l", "ℓ"],
+    ["litre", "liter"],
+    ["n", "μ", "m", "c", "d"],
+  ),
+  srow("t", "kg", rat_i(1000, 1), "tonneUnit", ["tonne"], km_g()),
+  srow(
+    "eV",
+    "J",
+    rat_sci(1602176634, -28),
+    "electronvoltUnit",
+    ["electronvolt"],
+    ["μ", "m", "k", "M", "G", "T", "P", "E"],
+  ),
+  srow("au", "m", rat_i(149597870700, 1), "astronomicalUnitUnit", ["astronomicalUnit"], []),
+  srow("ly", "m", rat_i(9460730472580800, 1), "lightyearUnit", ["lightyear"], km_g()),
+  frow("pc", "au", rat_i(648000, 1), -1, "parsecUnit", opt_str_none(), [], ["parsec"], km_g()),
+  frow("Å", "m", rat_pow10(-10), 0, "angstromUnit", opt_str_some("Ang"), [], angstrom_words(), []),
+  srow("b", "m^2", rat_pow10(-28), "barnUnit", ["barn"], ["a", "f", "p", "n", "μ", "m"]),
+];
+
+/// Radiological, spectroscopic, and CGS scaled prelude rows (14 entries: `Ci` through `Oe`).
+///
+/// ## Returns
+/// Next 14 scaled prelude `UnitDef` records.
+local rows_atomic_cgs() -> [UnitDef] = [
+  srow("Ci", "Bq", rat_sci(37, 9), "curieUnit", ["curie", "Curie"], ["p", "n", "μ", "m", "k"]),
+  srow("R", "C/kg", rat_sci(258, -6), "roentgenUnit", ["roentgen", "Roentgen", "röntgen", "Röntgen"], u_m()),
+  srow("radiationRad", "Gy", rat_i(1, 100), "radiationRadUnit", [], []),
+  srow("rem", "Sv", rat_i(1, 100), "remUnit", ["rem"], ["m"]),
+  srow("D", "C m", rat_debye(), "debyeUnit", ["debye", "Debye"], []),
+  srow("Jy", "W/(m^2 Hz)", rat_pow10(-26), "janskyUnit", ["jansky", "Jansky"], ["n", "μ", "m"]),
+  srow("erg", "J", rat_pow10(-7), "ergUnit", [], []),
+  srow("dyn", "N", rat_pow10(-5), "dyneUnit", ["dyne"], []),
+  srow("P", "Pa s", rat_i(1, 10), "poiseUnit", ["poise", "Poise"], ["c"]),
+  srow("St", "m^2/s", rat_pow10(-4), "stokesUnit", ["stokes", "Stokes"], ["c"]),
+  srow("Gal", "m/s^2", rat_i(1, 100), "galileoUnit", ["galileo", "Galileo"], u_m()),
+  srow("G", "T", rat_pow10(-4), "gaussUnit", ["gauss", "Gauss"], ["μ", "m", "k"]),
+  srow("Mx", "Wb", rat_pow10(-8), "maxwellUnit", ["maxwell", "Maxwell"], []),
+  frow(
+    "Oe",
+    "A/m",
+    rat_i(250, 1),
+    -1,
+    "oerstedUnit",
+    opt_str_none(),
+    [],
+    ["oersted", "Oersted", "ørsted", "Ørsted"],
+    ["k"],
+  ),
+];
+
+/// Pressure, permeability, sedimentation, and information scaled rows (7 entries: `bar`–`bit`).
+///
+/// ## Returns
+/// Final 7 scaled prelude `UnitDef` records.
+local rows_pressure_info() -> [UnitDef] = [
+  srow("bar", "Pa", rat_pow10(5), "barUnit", ["bar"], ["m", "k", "M"]),
+  srow("atm", "Pa", rat_i(101325, 1), "atmosphereUnit", ["atmosphere"], []),
+  srow("Torr", "Pa", rat_i(101325, 760), "torrUnit", ["torr"], u_m()),
+  srow("mmHg", "Pa", rat_sci(133322387415, -9), "millimeterOfMercuryUnit", [], []),
+  frow("darcy", "m^2", rat_sci(9869233, -19), 0, "darcyUnit", opt_str_none(), ["Darcy"], [], []),
+  frow("svedberg", "s", rat_pow10(-13), 0, "svedbergUnit", opt_str_none(), ["Svedberg"], [], []),
+  srow("bit", "B", rat_i(1, 8), "bitUnit", ["bit"], ["k", "M", "G", "T", "Ki", "Mi", "Gi", "Ti"]),
+];
+
+/// Appends every `UnitDef` in [src] onto [dst] preserving exact order.
+///
+/// ## Params
+/// - [dst]: Accumulator declaration array.
+/// - [src]: Source slice to append.
+///
+/// ## Returns
+/// Concatenated ``UnitDef`` array.
+local append_defs(dst: [UnitDef], src: [UnitDef]) -> [UnitDef] = loop i {
+  initial .out = dst;
+  while i < src.len();
+  d = src[i] else #outOfBounds -> srow("", "", rat_one(), "", [], []);
+  out' = out.push(d);
+}.out;
+
+/// Returns all 42 non-SI scaled prelude `UnitDef` declarations in exact normative order.
+///
+/// ## Returns
+/// Ordered array of all 42 `EXTRA_SCALED_ROWS` `UnitDef` declarations.
+extra_scaled_defs() -> [UnitDef] {
+  d1 = append_defs(rows_time_angle(), rows_common_astro());
+  d2 = append_defs(d1, rows_atomic_cgs());
+  append_defs(d2, rows_pressure_info())
+}

@@ -1,0 +1,209 @@
+//! Exact acyclic / triangular linear equality and inequality narrowing solver adapter matching
+//! `crates/zed-domains/src/acyclic_lin.rs`.
+//!
+//! Coordinates unary tightening, singleton fixpoint substitution, bipartite forest cycle detection
+//! (`#coupledDenseSystem`), fixpoint interval propagation, and disequality checks.
+
+import domains.shapes.ext_acyclic_ops.{
+  check_diseq_singletons,
+  empty_lin_con,
+  eval_rat_cmp,
+  propagate_row,
+  subst_singletons_fixpoint,
+  tighten_unary,
+  verify_bipartite_forest,
+};
+
+import domains.shapes.ext_dom.{DomainRefusal, Interval, iv_is_empty, iv_top};
+
+import domains.shapes.ext_dom_int.{LinearConstraint, LinearTerm, VarId};
+
+import domains.units.ext_rat.{rat_zero};
+
+/// Outcome of running [acyclic_solve].
+///
+/// ## Variants
+/// - [#unsat]: Constraints have no integer solution.
+/// - [#narrowed]: Acyclic propagation succeeded with sound tightened `bounds`.
+/// - [#refusal]: Coupled cyclic core refused deterministically.
+type LinearSolution = #unsat | #narrowed(bounds: [Interval]) | #refusal(ref: DomainRefusal);
+
+/// Acyclic / triangular linear equality and inequality solver.
+///
+/// ## Fields
+/// - `bounds`: Initial per-variable integer intervals `0..var_count`.
+/// - [constraints]: Accumulated linear constraints.
+struct AcyclicLinearSolver { bounds: [Interval], constraints: [LinearConstraint] }
+
+/// Creates a solver initialized with caller-supplied per-variable integer `bounds`.
+///
+/// ## Params
+/// - `bounds`: Per-variable integer intervals.
+///
+/// ## Returns
+/// Fresh [AcyclicLinearSolver].
+acyclic_with_bounds(bounds: [Interval]) -> AcyclicLinearSolver = AcyclicLinearSolver(
+  bounds:,
+  constraints: [],
+);
+
+/// Appends [c] to [solver].
+///
+/// ## Params
+/// - [solver]: Current solver state.
+/// - [c]: Linear constraint to add.
+///
+/// ## Returns
+/// Updated [AcyclicLinearSolver].
+acyclic_add(solver: AcyclicLinearSolver, c: LinearConstraint) -> AcyclicLinearSolver = solver with {
+  constraints = solver.constraints.push(c),
+};
+
+/// Propagates interval bounds over acyclic [active] rows to fixpoint.
+///
+/// ## Params
+/// - [n]: Variable count.
+/// - [b_init]: Initial bounds after singleton substitution.
+/// - [active]: Acyclic multi-variable constraints.
+///
+/// ## Returns
+/// `#ok(bounds:)` or `#unsat`.
+local propagate_acyclic_fixpoint(n: int, b_init: [Interval], active: [LinearConstraint]) -> #ok(
+  bounds: [Interval],
+)
+  | #unsat {
+  max_p = 2 * n + 4;
+  prop = loop iter {
+    initial .pb = b_init;
+    initial .bad = false;
+    initial done = false;
+    while iter < max_p && !bad && !done;
+    sweep = loop ri {
+      initial .sb = pb;
+      initial .sch = false;
+      initial .sbad = false;
+      while ri < active.len() && !sbad;
+      r = active[ri] else #outOfBounds -> empty_lin_con();
+      match propagate_row(sb, r) {
+        #unsat -> {
+          sbad' = true;
+        },
+        #ok(nb, ch) -> {
+          sb' = nb;
+          if ch {
+            sch' = true;
+          };
+        },
+      };
+    };
+    if sweep.sbad {
+      bad' = true;
+    } else {
+      pb' = sweep.sb;
+      if !sweep.sch {
+        done' = true;
+      };
+    };
+  };
+  if prop.bad then #unsat else #ok(bounds: prop.pb)
+}
+
+/// Re-verifies all disequalities (`op == #ne`) after interval narrowing.
+///
+/// ## Params
+/// - [b_fin]: Narrowed intervals.
+/// - [constraints]: Original solver constraints.
+///
+/// ## Returns
+/// `#narrowed(bounds:)` or `#unsat`.
+local verify_disequalities(b_fin: [Interval], constraints: [LinearConstraint]) -> LinearSolution {
+  p3 = loop i {
+    initial .b = b_fin;
+    initial .bad = false;
+    while i < constraints.len() && !bad;
+    c = constraints[i] else #outOfBounds -> empty_lin_con();
+    if c.op == #ne && c.terms.len() > 0 {
+      if c.terms.len() == 1 {
+        only = c.terms[0] else #outOfBounds -> LinearTerm(var: VarId(raw: 0), coeff: rat_zero());
+        match tighten_unary(b, only, #ne, c.rhs) {
+          #unsat -> {
+            bad' = true;
+          },
+          #ok(nb) -> {
+            b' = nb;
+          },
+        };
+      } else if !check_diseq_singletons(b, c) {
+        bad' = true;
+      };
+    };
+  };
+  if p3.bad then #unsat else #narrowed(bounds: p3.b)
+}
+
+/// Runs unary tightening, singleton fixpoint substitution, bipartite forest cycle check, interval propagation
+/// to fixpoint, and post-narrowing disequality checks.
+///
+/// ## Params
+/// - [solver]: Accumulated [AcyclicLinearSolver].
+///
+/// ## Returns
+/// [LinearSolution] (`#unsat`, `#narrowed(bounds:)`, or `#refusal(ref:)`).
+acyclic_solve(solver: AcyclicLinearSolver) -> LinearSolution {
+  n = solver.bounds.len();
+  init_empty = loop i {
+    initial .bad = false;
+    while i < n && !bad;
+    if iv_is_empty(solver.bounds[i] else #outOfBounds -> iv_top()) {
+      bad' = true;
+    };
+  }.bad;
+  if init_empty { #unsat } else {
+    // Phase 1: unary tightening and collect multi-variable non-disequality rows.
+    p1 = loop i {
+      initial .b = solver.bounds;
+      initial .multi: [LinearConstraint] = [];
+      initial .unsat = false;
+      while i < solver.constraints.len() && !unsat;
+      c = solver.constraints[i] else #outOfBounds -> empty_lin_con();
+      if c.terms.len() == 0 {
+        if !eval_rat_cmp(rat_zero(), c.op, c.rhs) {
+          unsat' = true;
+        };
+      } else if c.terms.len() == 1 {
+        only = c.terms[0] else #outOfBounds -> LinearTerm(var: VarId(raw: 0), coeff: rat_zero());
+        match tighten_unary(b, only, c.op, c.rhs) {
+          #unsat -> {
+            unsat' = true;
+          },
+          #ok(nb) -> {
+            b' = nb;
+          },
+        };
+      } else if c.op == #ne {
+        if !check_diseq_singletons(b, c) {
+          unsat' = true;
+        };
+      } else {
+        multi' = multi.push(c);
+      };
+    };
+    if p1.unsat { #unsat } else if p1.multi.len() == 0 {
+      verify_disequalities(p1.b, solver.constraints)
+    } else {
+      // Phase 2: singleton fixpoint + bipartite forest check + interval narrowing.
+      match subst_singletons_fixpoint(p1.b, p1.multi) {
+        #unsat -> #unsat,
+        #ok(b_sub, active) -> if active.len() == 0 { verify_disequalities(b_sub, solver.constraints) } else {
+          match verify_bipartite_forest(n, active) {
+            #cyclic(ref) -> #refusal(ref:),
+            #acyclic -> match propagate_acyclic_fixpoint(n, b_sub, active) {
+              #unsat -> #unsat,
+              #ok(b_fin) -> verify_disequalities(b_fin, solver.constraints),
+            },
+          }
+        },
+      }
+    }
+  }
+}

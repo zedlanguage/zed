@@ -1,0 +1,184 @@
+//! Catalog Entry 5: strictly monotone integer powers $k^{\text{exp}}$ (odd exponents globally monotone; even
+//! exponents monotone on $\mathbb{Z}_{\ge 0}$ or $\mathbb{Z}_{\le 0}$, with concrete symmetric $(-c, +c)$
+//! collision witnesses otherwise).
+//!
+//! Mirrors `crates/zed-domains/src/injective/power.rs` in pure `SyntaxMode::DotAssign` Zed.
+
+import domains.injective.bit_swizzle_eval.{OptInt, opt_int_none, opt_int_some};
+
+import domains.injective.eval.{default_witness_vec};
+
+import domains.injective.eval_verify.{
+  constant_collision,
+  opt_collision_none,
+  set_witness_at,
+  verify_collision_pair,
+};
+
+import domains.injective.types.{
+  CheckMode,
+  InjectivityOutcome,
+  InjectivityRefusal,
+  InjectivityWitness,
+  KeyDomain,
+  KeyExpr,
+  check_mode_wants_collision,
+  injectivity_catalog_version,
+};
+
+import domains.injective.types_ops.{opt_domain_refusal_none, trivial_identity_witness};
+
+import domains.shapes.ext_dom.{bound_cmp, iv_hi, iv_lo};
+
+import domains.shapes.ext_dom_int.{FiniteSet, IntDomain, fset_contains, idom_contains};
+
+import domains.units.ext_num.{int_is_odd, int_to_dec, rem_euclid};
+
+/// Constructs a proven `#strictMonotone` power witness for exponent [exp].
+///
+/// ## Params
+/// - [exp]: Positive integer exponent (`>= 2`).
+///
+/// ## Returns
+/// Proven `InjectivityOutcome` with `#injective` tier and `#dMonotonePower`.
+local monotone_power_witness(exp: int) -> InjectivityOutcome = #proven(
+  witness: InjectivityWitness(
+    catalog_version: injectivity_catalog_version(),
+    entry: #strictMonotone,
+    invertibility: #injective,
+    requires_collision_atom: false,
+    sub_witnesses: [],
+    detail: #dMonotonePower(exp:),
+  ),
+);
+
+/// Searches [id] for a positive integer $c > 0$ such that both $+c$ and $-c$ belong to [id].
+///
+/// Checks `1` first, then scans any exact finite set, and finally inspects congruence symmetry
+/// ($2r \equiv 0 \pmod m$).
+///
+/// ## Params
+/// - [id]: Reduced integer domain spanning both signs.
+///
+/// ## Returns
+/// Present `OptInt` carrying $c > 0$, or absent if no symmetric pair exists in [id].
+local pick_symmetric_positive(id: IntDomain) -> OptInt = if idom_contains(id, 1) && idom_contains(id, -1) {
+  opt_int_some(1)
+} else if id.finite.has {
+  fs = FiniteSet(elems: id.finite.elems);
+  loop i {
+    initial .found = opt_int_none();
+    while i < id.finite.elems.len() && !found.has;
+    v = id.finite.elems[i] else #outOfBounds -> 0;
+    if v > 0 && fset_contains(fs, -v) {
+      found' = opt_int_some(v);
+    };
+  }.found
+} else {
+  m = id.congruence.modulus;
+  r = id.congruence.residue;
+  if m == 0 { opt_int_none() } else {
+    // Only residue `0` (candidate `m`) or half-modulus `2r == 0 (mod m)` (candidate `r`) satisfies
+    // `-c == c (mod m)` for positive `c`.
+    rem2 = rem_euclid(r + r, m) else #divByZero -> 1;
+    cand = if r == 0 { m } else if rem2 == 0 { r } else { 0 };
+    if cand > 0 && idom_contains(id, cand) && idom_contains(id, -cand) { opt_int_some(cand) } else {
+      opt_int_none()
+    }
+  }
+};
+
+/// Checks even integer power $k^{\text{exp}}$ ($\text{exp} \ge 2$ even) against sign bounds, synthesizing a
+/// verified $(-c, +c)$ collision when [id] spans both signs.
+///
+/// ## Params
+/// - [expr]: Power key expression.
+/// - [coord]: Active integer coordinate index.
+/// - [exp]: Positive even exponent.
+/// - [id]: Integer domain of [coord].
+/// - [domains]: Full coordinate domain array.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// Proven monotone power witness, symmetric collision, or refusal.
+local check_even_int_pow(
+  expr: KeyExpr,
+  coord: int,
+  exp: int,
+  id: IntDomain,
+  domains: [KeyDomain],
+  mode: CheckMode,
+) -> InjectivityOutcome {
+  non_neg = match iv_lo(id.interval) { #none -> false, lo -> bound_cmp(lo, #finite(v: 0)) != #lt };
+  non_pos = match iv_hi(id.interval) { #none -> false, hi -> bound_cmp(hi, #finite(v: 0)) != #gt };
+  if non_neg || non_pos { monotone_power_witness(exp) } else {
+    col = if check_mode_wants_collision(mode) {
+      c_opt = pick_symmetric_positive(id);
+      if c_opt.has {
+        k1 = set_witness_at(default_witness_vec(domains), coord, #wInt(v: -c_opt.val));
+        k2 = set_witness_at(default_witness_vec(domains), coord, #wInt(v: c_opt.val));
+        verify_collision_pair(
+          expr,
+          k1,
+          k2,
+          #strictMonotone,
+          "even power maps opposite signs `-c` and `+c` to the same output",
+        )
+      } else { opt_collision_none() }
+    } else { opt_collision_none() };
+    if col.has { #collision(col: col.col) } else {
+      #refused(
+        refusal: InjectivityRefusal(
+          nearest_entry: #strictMonotone,
+          domain_refusal: opt_domain_refusal_none(),
+          reason: "even power `k^" ++ int_to_dec(exp) ++ "` is not strictly monotone over both signs",
+          repair_hint: "restrict the key domain to `int[0..]` or `int[..=0]`, "
+            ++ "or widen with `.group(...)`",
+        ),
+      )
+    }
+  }
+}
+
+/// Checks Catalog Entry 5 on `#intPow(coord:, exp:)`.
+///
+/// ## Params
+/// - [expr]: Full key expression.
+/// - [coord]: Active coordinate index.
+/// - [exp]: Non-negative integer exponent.
+/// - [domains]: Full source coordinate domains.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// Proven witness, verified collision, or deterministic refusal.
+check_int_pow(
+  expr: KeyExpr,
+  coord: int,
+  exp: int,
+  domains: [KeyDomain],
+  mode: CheckMode,
+) -> InjectivityOutcome {
+  dom = domains[coord] else #outOfBounds -> #unbounded;
+  match dom {
+    #intDom(id) -> if exp == 0 {
+      constant_collision(
+        expr,
+        domains,
+        [coord],
+        #strictMonotone,
+        "zero exponent maps every input key to `1`",
+        mode,
+      )
+    } else if exp == 1 { #proven(witness: trivial_identity_witness(#bijective)) } else if int_is_odd(exp) {
+      monotone_power_witness(exp)
+    } else { check_even_int_pow(expr, coord, exp, id, domains, mode) },
+    _ -> #refused(
+      refusal: InjectivityRefusal(
+        nearest_entry: #strictMonotone,
+        domain_refusal: opt_domain_refusal_none(),
+        reason: "monotone integer power witness requires an exact integer key domain",
+        repair_hint: "use an exact `int` key domain or widen with `.group(...)`",
+      ),
+    ),
+  }
+}

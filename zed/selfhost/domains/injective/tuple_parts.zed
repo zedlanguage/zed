@@ -1,0 +1,402 @@
+//! Tuple sub-matchers for Catalog Entries 2 (permutation), 4 (widening residue), 7-unpack
+//! (`(idx div W, idx mod W)`), and 8 (sparse integer affine rank).
+//!
+//! Mirrors `flatten_tuple`, `try_tuple_permute`, `try_euclidean_unpack`, `try_single_residue`,
+//! `try_tuple_affine_rank`, `to_affine_row`, and `wrap_residue` from
+//! `crates/zed-domains/src/injective/tuple.rs`.
+
+import domains.injective.affine.{check_full_column_rank_affine};
+
+import domains.injective.affine_peel.{AffineRow, AffineTerm};
+
+import domains.injective.expr_coords.{expr_depends_on_value};
+
+import domains.injective.expr_key.{key_expr_canon_key};
+
+import domains.injective.packing_stride.{OptOutcome, opt_outcome_is_none};
+
+import domains.injective.types.{
+  CheckMode,
+  EdgeInvertibility,
+  InjectivityOutcome,
+  InjectivityWitness,
+  IntTerm,
+  KeyDomain,
+  KeyExpr,
+  edge_invertibility_meet,
+  injectivity_catalog_version,
+};
+
+import domains.injective.types_ops.{sort_dedup_ints};
+
+import domains.units.ext_num.{int_to_dec};
+
+/// Optional `AffineRow` returned by [to_affine_row].
+///
+/// ## Fields
+/// - [has]: `true` when [row] represents an exact integer linear row.
+/// - [row]: Parsed sparse `AffineRow`.
+struct OptAffineRow { has: bool, row: AffineRow }
+
+/// Flattens nested `#tuple` expressions iteratively in exact left-to-right order.
+///
+/// ## Params
+/// - [expr]: Root key expression.
+///
+/// ## Returns
+/// Flat array of non-tuple leaf expressions in original traversal order.
+flatten_tuple(expr: KeyExpr) -> [KeyExpr] = loop {
+  initial stack: [KeyExpr] = [expr];
+  initial .out: [KeyExpr] = [];
+  while stack.len() > 0;
+  top_idx = stack.len() - 1;
+  cur = stack[top_idx] else #outOfBounds -> #constInt(n: 0);
+  rest = stack.slice(0, top_idx);
+  (next_stack, next_out) = match cur {
+    #tuple(elems) -> {
+      // Push tuple children in reverse so popping visits them left-to-right.
+      st2 = loop {
+        initial idx = elems.len() - 1;
+        initial .st = rest;
+        while idx >= 0;
+        el = elems[idx] else #outOfBounds -> #constInt(n: 0);
+        st' = st.push(el);
+        idx' = idx - 1;
+      }.st;
+      (st2, out)
+    },
+    other -> (rest, out.push(other)),
+  };
+  stack' = next_stack;
+  out' = next_out;
+}.out;
+
+/// Wraps an injective residue witness [sub] in a Catalog Entry 4 (`#wideningResidue`) witness.
+///
+/// Downgrades invertibility to `#backlinked` whenever any flattened element reads the collection entry value
+/// `v`, otherwise meets with `#injective`.
+///
+/// ## Params
+/// - [sub]: Proven witness covering all active coordinates via a subset of elements.
+/// - [flat]: Full flattened tuple element array.
+///
+/// ## Returns
+/// Wrapped Entry 4 `InjectivityWitness`.
+wrap_residue(sub: InjectivityWitness, flat: [KeyExpr]) -> InjectivityWitness {
+  has_val_dep = loop i {
+    initial .dep = false;
+    while i < flat.len() && !dep;
+    e = flat[i] else #outOfBounds -> #constInt(n: 0);
+    if expr_depends_on_value(e) {
+      dep' = true;
+    };
+  }.dep;
+  inv: EdgeInvertibility = if has_val_dep { #backlinked } else {
+    edge_invertibility_meet(sub.invertibility, #injective)
+  };
+  InjectivityWitness(
+    catalog_version: injectivity_catalog_version(),
+    entry: #wideningResidue,
+    invertibility: inv,
+    requires_collision_atom: sub.requires_collision_atom,
+    sub_witnesses: [sub],
+    detail: #dResidue(output_arity: flat.len()),
+  )
+}
+
+/// Checks Catalog Entry 2 (pure coordinate permutation / re-association over [flat]).
+///
+/// ## Params
+/// - [flat]: Flattened tuple elements.
+/// - [active]: Sorted active coordinate indices.
+/// - [coord_to_active]: Lookup table `coord -> active_pos` (`-1` for non-active).
+///
+/// ## Returns
+/// `#matched` with `#tuplePermute` witness iff every element is `#coord` and all active coordinates appear at
+/// least once, else `#noMatch`.
+try_tuple_permute(flat: [KeyExpr], active: [int], coord_to_active: [int]) -> OptOutcome {
+  init_seen = loop i {
+    initial .acc: [bool] = [];
+    while i < active.len();
+    acc' = acc.push(false);
+  }.acc;
+  st = loop i {
+    initial .ok = true;
+    initial .order: [int] = [];
+    initial seen = init_seen;
+    initial .seen_count = 0;
+    while i < flat.len() && ok;
+    elem = flat[i] else #outOfBounds -> #constInt(n: 0);
+    match elem {
+      #coord(c) -> {
+        order' = order.push(c);
+        pos = if c >= 0 && c < coord_to_active.len() { coord_to_active[c] else #outOfBounds -> -1 } else {
+          -1
+        };
+        if pos >= 0 {
+          already = seen[pos] else #outOfBounds -> true;
+          if !already {
+            seen' = seen.set(pos, true) else #outOfBounds -> [];
+            seen_count' = seen_count + 1;
+          };
+        };
+      },
+      _ -> {
+        ok' = false;
+      },
+    };
+  };
+  if !st.ok || st.seen_count != active.len() { #noMatch } else {
+    inv: EdgeInvertibility = if st.order.len() == active.len() then #bijective else #injective;
+    #matched(
+      outcome: #proven(
+        witness: InjectivityWitness(
+          catalog_version: injectivity_catalog_version(),
+          entry: #tuplePermute,
+          invertibility: inv,
+          requires_collision_atom: false,
+          sub_witnesses: [],
+          detail: #dPermutation(order: st.order),
+        ),
+      ),
+    )
+  }
+}
+
+/// Indexes all positive-modulus `#modExpr` elements of [flat] by canonical `(modulus, inner)` key.
+///
+/// ## Params
+/// - [flat]: Flattened tuple elements.
+///
+/// ## Returns
+/// Pair `(mods_by_key, count)` for $O(1)$ amortized unpack lookup.
+local index_mod_exprs(flat: [KeyExpr]) -> (Utf8String ->? int, int) {
+  st = loop j {
+    initial .mp: Utf8String ->? int = Map();
+    initial .cnt = 0;
+    while j < flat.len();
+    ej = flat[j] else #outOfBounds -> #constInt(n: 0);
+    (next_mp, next_cnt) = match ej {
+      #modExpr(inner, modulus) -> if modulus > 0 {
+        key = int_to_dec(modulus) ++ "|" ++ key_expr_canon_key(inner);
+        prev = mp.get(key) else #notFound -> -1;
+        if prev < 0 then (mp.set(key, j), cnt + 1) else (mp, cnt)
+      } else { (mp, cnt) },
+      _ -> (mp, cnt),
+    };
+    mp' = next_mp;
+    cnt' = next_cnt;
+  };
+  (st.mp, st.cnt)
+}
+
+/// Returns `true` iff every active coordinate in [active] has an `#intDom` domain.
+///
+/// ## Params
+/// - [domains]: Full source coordinate domains.
+/// - [active]: Sorted active coordinate indices.
+///
+/// ## Returns
+/// `true` when all active coordinates are exact integers.
+local all_active_are_int(domains: [KeyDomain], active: [int]) -> bool = loop i {
+  initial .ok = true;
+  while i < active.len() && ok;
+  c = active[i] else #outOfBounds -> -1;
+  dom = domains[c] else #outOfBounds -> #unbounded;
+  is_i = match dom { #intDom(_) -> true, _ -> false };
+  if !is_i {
+    ok' = false;
+  };
+}.ok;
+
+/// Checks Catalog Entry 7 Euclidean unpacking `(d_in div W, d_in mod W)` in $O(m)$ amortized time.
+///
+/// Indexes all positive-modulus `#modExpr` elements by canonical `(modulus, inner)` key, then verifies the
+/// matching `#divExpr` inner expression via [check_fn] in `#proveOnly` mode.
+///
+/// ## Params
+/// - [flat]: Flattened tuple elements.
+/// - [domains]: Full source coordinate domains.
+/// - [active]: Sorted active coordinate indices.
+/// - [check_fn]: Recursive active-expression checker callback.
+///
+/// ## Returns
+/// `#matched` with `#dEuclideanUnpack` (wrapped in `#dResidue` when `flat.len() != 2`), or `#noMatch`.
+try_euclidean_unpack(
+  flat: [KeyExpr],
+  domains: [KeyDomain],
+  active: [int],
+  check_fn: (KeyExpr, [KeyDomain], [int], CheckMode) -> InjectivityOutcome,
+) -> OptOutcome = if !all_active_are_int(domains, active) { #noMatch } else {
+  (mods_mp, mod_cnt) = index_mod_exprs(flat);
+  if mod_cnt == 0 { #noMatch } else {
+    loop i {
+      initial checked: Utf8String ->? int = Map();
+      initial .found: OptOutcome = #noMatch;
+      while i < flat.len() && opt_outcome_is_none(found);
+      ei = flat[i] else #outOfBounds -> #constInt(n: 0);
+      (next_chk, next_found) = match ei {
+        #divExpr(d_in, divisor) -> {
+          in_key = key_expr_canon_key(d_in);
+          pair_key = int_to_dec(divisor) ++ "|" ++ in_key;
+          has_mod = (mods_mp.get(pair_key) else #notFound -> -1) >= 0;
+          seen_in = (checked.get(in_key) else #notFound -> -1) >= 0;
+          if !has_mod || seen_in { (checked, found) } else {
+            chk2 = checked.set(in_key, 1);
+            res = match check_fn(d_in, domains, active, #proveOnly) {
+              #proven(sub) -> {
+                unpack = InjectivityWitness(
+                  catalog_version: injectivity_catalog_version(),
+                  entry: #euclideanPackUnpack,
+                  invertibility: sub.invertibility,
+                  requires_collision_atom: sub.requires_collision_atom,
+                  sub_witnesses: [sub],
+                  detail: #dEuclideanUnpack(divisor:),
+                );
+                w = if flat.len() == 2 then unpack else wrap_residue(unpack, flat);
+                #matched(outcome: #proven(witness: w))
+              },
+              _ -> #noMatch,
+            };
+            (chk2, res)
+          }
+        },
+        _ -> (checked, found),
+      };
+      checked' = next_chk;
+      found' = next_found;
+    }.found
+  }
+};
+
+/// Checks whether any single non-opaque tuple element covers all [active] coordinates and is independently
+/// proved injective (Catalog Entry 4 widening residue).
+///
+/// ## Params
+/// - [flat]: Flattened tuple elements (`len >= 2`).
+/// - [elem_coords]: Referenced active coordinates per flattened element.
+/// - [domains]: Full source coordinate domains.
+/// - [active]: Sorted active coordinate indices.
+/// - [check_fn]: Recursive active-expression checker callback.
+///
+/// ## Returns
+/// `#matched` with `#wideningResidue` witness if a single element proves injectivity, else `#noMatch`.
+try_single_residue(
+  flat: [KeyExpr],
+  elem_coords: [[int]],
+  domains: [KeyDomain],
+  active: [int],
+  check_fn: (KeyExpr, [KeyDomain], [int], CheckMode) -> InjectivityOutcome,
+) -> OptOutcome = loop idx {
+  initial .found: OptOutcome = #noMatch;
+  while idx < flat.len() && opt_outcome_is_none(found);
+  elem = flat[idx] else #outOfBounds -> #constInt(n: 0);
+  is_op = match elem { #opaque(_, _) -> true, _ -> false };
+  empty_c: [int] = [];
+  ec: [int] = elem_coords[idx] else #outOfBounds -> empty_c;
+  if !is_op && ec.len() >= active.len() {
+    found' = match check_fn(elem, domains, active, #proveOnly) {
+      #proven(sub) -> #matched(outcome: #proven(witness: wrap_residue(sub, flat))),
+      _ -> found,
+    };
+  };
+}.found;
+
+/// Converts a single flattened tuple element [elem] into a canonical sorted sparse `AffineRow`.
+///
+/// Merges duplicate active coordinates and strips zero net coefficients.
+///
+/// ## Params
+/// - [elem]: Flattened tuple element expression.
+/// - [coord_to_active]: Lookup table `coord -> active_pos` (`-1` when non-active).
+///
+/// ## Returns
+/// Present [OptAffineRow] for `#coord`, `#constInt`, and `#intLinear`, else absent.
+local to_affine_row(elem: KeyExpr, coord_to_active: [int]) -> OptAffineRow {
+  empty_row = AffineRow(terms: []);
+  match elem {
+    #coord(c) -> if c < 0 || c >= coord_to_active.len() { OptAffineRow(has: false, row: empty_row) } else {
+      pos = coord_to_active[c] else #outOfBounds -> -1;
+      if pos < 0 { OptAffineRow(has: true, row: empty_row) } else {
+        OptAffineRow(has: true, row: AffineRow(terms: [AffineTerm(col: pos, coeff: 1)]))
+      }
+    },
+    #constInt(_) -> OptAffineRow(has: true, row: empty_row),
+    #intLinear(terms, _) -> {
+      st = loop i {
+        initial .mp: int ->? int = Map();
+        initial .keys: [int] = [];
+        while i < terms.len();
+        t = terms[i] else #outOfBounds -> IntTerm(coord: -1, coeff: 0);
+        pos = if t.coord >= 0 && t.coord < coord_to_active.len() {
+          coord_to_active[t.coord] else #outOfBounds -> -1
+        } else { -1 };
+        if pos >= 0 {
+          prev = mp.get(pos) else #notFound -> 0;
+          is_new = match mp.get(pos) { #notFound -> true, _ -> false };
+          mp' = mp.set(pos, prev + t.coeff);
+          if is_new {
+            keys' = keys.push(pos);
+          };
+        };
+      };
+      sorted_pos = sort_dedup_ints(st.keys);
+      out_terms = loop i {
+        initial .acc: [AffineTerm] = [];
+        while i < sorted_pos.len();
+        p = sorted_pos[i] else #outOfBounds -> 0;
+        v = st.mp.get(p) else #notFound -> 0;
+        if v != 0 {
+          acc' = acc.push(AffineTerm(col: p, coeff: v));
+        };
+      }.acc;
+      OptAffineRow(has: true, row: AffineRow(terms: out_terms))
+    },
+    _ -> OptAffineRow(has: false, row: empty_row),
+  }
+}
+
+/// Checks Catalog Entry 8 (full-column-rank integer affine map) across the affine rows of [flat].
+///
+/// ## Params
+/// - [expr]: Full tuple key expression.
+/// - [flat]: Flattened tuple elements.
+/// - [domains]: Full source coordinate domains.
+/// - [active]: Sorted active coordinate indices.
+/// - [coord_to_active]: Lookup table `coord -> active_pos`.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// `#matched` when Entry 8 proves injectivity (or refutes/refuses a purely affine tuple), else `#noMatch`.
+try_tuple_affine_rank(
+  expr: KeyExpr,
+  flat: [KeyExpr],
+  domains: [KeyDomain],
+  active: [int],
+  coord_to_active: [int],
+  mode: CheckMode,
+) -> OptOutcome = if !all_active_are_int(domains, active) { #noMatch } else {
+  st = loop i {
+    initial .rows: [AffineRow] = [];
+    initial .non_linear = 0;
+    while i < flat.len();
+    elem = flat[i] else #outOfBounds -> #constInt(n: 0);
+    r_opt = to_affine_row(elem, coord_to_active);
+    if r_opt.has {
+      rows' = rows.push(r_opt.row);
+    } else {
+      non_linear' = non_linear + 1;
+    };
+  };
+  if st.rows.len() == 0 { #noMatch } else {
+    rank_mode: CheckMode = if st.non_linear == 0 then mode else #proveOnly;
+    match check_full_column_rank_affine(expr, st.rows, active, domains, rank_mode) {
+      #proven(w) -> {
+        final_w = if st.non_linear == 0 then w else wrap_residue(w, flat);
+        #matched(outcome: #proven(witness: final_w))
+      },
+      #collision(c) -> if st.non_linear == 0 { #matched(outcome: #collision(col: c)) } else { #noMatch },
+      #refused(r) -> if st.non_linear == 0 { #matched(outcome: #refused(refusal: r)) } else { #noMatch },
+    }
+  }
+};

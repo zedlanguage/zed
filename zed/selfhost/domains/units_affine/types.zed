@@ -1,0 +1,308 @@
+//! Core scalar numeric kinds, constant values, comparison operators, optional parameter wrappers, and
+//! structured error diagnostics for affine and logarithmic unit algebra.
+//!
+//! Mirrors the core definitions in `crates/zed-domains/src/units_affine.rs` (`§4.7`, `§4.9`–`§4.13`) in pure
+//! `SyntaxMode::DotAssign` Zed. Placed in a dedicated leaf module so every submodule under
+//! `domains.units_affine.*` imports these types without circular dependencies.
+
+import domains.units.ext_intern.{CanonF32, CanonF64, f32_from_bits, f64_from_bits};
+
+import domains.units.ext_num.{Ordering};
+
+import domains.units.ext_rat.{Rat, rat_zero};
+
+import domains.units.types.{LogBase, Unit, unit_one};
+
+/// Scalar numeric representation carrying a unit (`§4.7`, `§4.9`, `§4.11`, `§4.12`).
+///
+/// ## Variants
+/// - [#int]: Exact arbitrary-precision integer (`int`).
+/// - [#rat]: Exact canonical rational (`rat`).
+/// - [#f64]: IEEE 754 binary64 floating point (`f64`).
+/// - [#f32]: IEEE 754 binary32 floating point (`f32`).
+type NumericKind = #int | #rat | #f64 | #f32;
+
+/// Returns `true` iff [kind] is a floating-point representation ([#f64] or [#f32]).
+///
+/// ## Params
+/// - [kind]: Numeric representation tag.
+///
+/// ## Returns
+/// `true` for [#f64] and [#f32]; `false` for [#int] and [#rat].
+nkind_is_float(kind: NumericKind) -> bool = match kind { #f64 -> true, #f32 -> true, _ -> false };
+
+/// Returns the surface Zed type name for [kind] used in diagnostics and repairs.
+///
+/// ## Params
+/// - [kind]: Numeric representation tag.
+///
+/// ## Returns
+/// `"int"`, `"rat"`, `"f64"`, or `"f32"`.
+nkind_name(kind: NumericKind) -> Utf8String = match kind {
+  #int -> "int",
+  #rat -> "rat",
+  #f64 -> "f64",
+  #f32 -> "f32",
+};
+
+/// Returns `true` iff [a] and [b] represent the same [NumericKind].
+///
+/// ## Params
+/// - [a]: Left numeric kind.
+/// - [b]: Right numeric kind.
+///
+/// ## Returns
+/// `true` when [a] equals [b].
+nkind_eq(a: NumericKind, b: NumericKind) -> bool = a == b;
+
+/// Compile-time or runtime scalar value paired with a unit (`§4.7`, `§4.9`, `§4.11`).
+///
+/// ## Variants
+/// - [#int]: Exact arbitrary-precision integer value.
+/// - [#rat]: Exact canonical rational value.
+/// - [#f64]: Canonical IEEE 754 binary64 value (`CanonF64`).
+/// - [#f32]: Canonical IEEE 754 binary32 value (`CanonF32`).
+type ConstNumericVal = #int(val: int) | #rat(val: Rat) | #f64(val: CanonF64) | #f32(val: CanonF32);
+
+/// Wraps a canonical `CanonF64` into [#f64], canonicalizing any NaN payload.
+///
+/// ## Params
+/// - [v]: Binary64 value.
+///
+/// ## Returns
+/// Canonical [#f64] variant of [ConstNumericVal].
+cval_from_f64(v: CanonF64) -> ConstNumericVal = #f64(val: f64_from_bits(v.bits));
+
+/// Wraps a canonical `CanonF32` into [#f32], canonicalizing any NaN payload.
+///
+/// ## Params
+/// - [v]: Binary32 value.
+///
+/// ## Returns
+/// Canonical [#f32] variant of [ConstNumericVal].
+cval_from_f32(v: CanonF32) -> ConstNumericVal = #f32(val: f32_from_bits(v.bits));
+
+/// Wraps raw unsigned 64-bit IEEE 754 [bits] into a canonical [#f64] [ConstNumericVal].
+///
+/// ## Params
+/// - [bits]: Unsigned 64-bit IEEE 754 pattern.
+///
+/// ## Returns
+/// Canonical [#f64] variant with canonical quiet NaN on any NaN pattern.
+cval_from_f64_bits(bits: int) -> ConstNumericVal = #f64(val: f64_from_bits(bits));
+
+/// Wraps raw unsigned 32-bit IEEE 754 [bits] into a canonical [#f32] [ConstNumericVal].
+///
+/// ## Params
+/// - [bits]: Unsigned 32-bit IEEE 754 pattern.
+///
+/// ## Returns
+/// Canonical [#f32] variant with canonical quiet NaN on any NaN pattern.
+cval_from_f32_bits(bits: int) -> ConstNumericVal = #f32(val: f32_from_bits(bits));
+
+/// Returns the [NumericKind] discriminant of [val].
+///
+/// ## Params
+/// - [val]: Scalar constant value.
+///
+/// ## Returns
+/// Matching [NumericKind] tag.
+cval_kind(val: ConstNumericVal) -> NumericKind = match val {
+  #int(_) -> #int,
+  #rat(_) -> #rat,
+  #f64(_) -> #f64,
+  #f32(_) -> #f32,
+};
+
+/// Relational comparison operator (`§4.10`, `§4.11`, `§4.12`).
+///
+/// ## Variants
+/// - [#eq]: Equality `==`.
+/// - [#ne]: Inequality `!=`.
+/// - [#lt]: Strict less-than `<`.
+/// - [#le]: Less-than-or-equal `<=`.
+/// - [#gt]: Strict greater-than `>`.
+/// - [#ge]: Greater-than-or-equal `>=`.
+type CmpKind = #eq | #ne | #lt | #le | #gt | #ge;
+
+/// Returns the surface Zed operator spelling for [op].
+///
+/// ## Params
+/// - [op]: Relational comparison kind.
+///
+/// ## Returns
+/// Surface operator symbol (`"=="`, `"!="`, `"<"`, `"<="`, `">"`, or `">="`).
+cmp_symbol(op: CmpKind) -> Utf8String = match op {
+  #eq -> "==",
+  #ne -> "!=",
+  #lt -> "<",
+  #le -> "<=",
+  #gt -> ">",
+  #ge -> ">=",
+};
+
+/// Evaluates [op] against an IEEE-aware partial `Ordering` (`#none` denotes NaN).
+///
+/// Under IEEE 754 semantics, only [#ne] evaluates to `true` when [ord] is [#none].
+///
+/// ## Params
+/// - [op]: Comparison operator.
+/// - [ord]: Partial ordering result or [#none] for unordered NaN operands.
+///
+/// ## Returns
+/// Boolean truth value of the comparison.
+cmp_apply_ord(op: CmpKind, ord: Ordering | #none) -> bool = match ord {
+  #none -> op == #ne,
+  #lt -> op == #ne || op == #lt || op == #le,
+  #eq -> op == #eq || op == #le || op == #ge,
+  #gt -> op == #ne || op == #gt || op == #ge,
+};
+
+/// Structured errors and closed repair menus for `§4.7` and `§4.9`–`§4.13`.
+///
+/// ## Variants
+/// - [#incompatibleDimensions]: Base-expanded physical dimensions differ (`§4.9`).
+/// - [#lossyImplicitRescale]: Implicit argument rescaling would lose precision (`§4.7`).
+/// - [#implicitKindChange]: Implicit rescaling attempted to cross unit kinds (`§4.7`).
+/// - [#implicitIntoPointUnit]: Implicit rescaling from non-point into point unit (`§4.7`).
+/// - [#unitlessToStrictUnits]: Unitless argument passed to strict `units(u)` (`§4.7`).
+/// - [#unitVariableRescaleForbidden]: Polymorphic unit variable never rescales (`§4.7`).
+/// - [#irrationalConversion]: Irrational factor rejected on exact `int`/`rat` (`§4.9`, `§4.11`).
+/// - [#nonIntegerConversion]: Non-integer rational ratio rejected on `int` (`§4.9`).
+/// - [#pointUnitError]: Forbidden or malformed affine point unit operation (`§4.10`).
+/// - [#crossUnitCmpError]: Rejected cross-unit comparison (`§4.10`, `§4.11`).
+/// - [#numericTypeMismatch]: Mismatched numeric kinds in comparison or conversion (`§4.11`).
+/// - [#logUnitError]: Rejected logarithmic unit operation or conversion (`§4.12`).
+type UnitsAffineError = #incompatibleDimensions(src: Utf8String, dst: Utf8String, missing_ratio: Utf8String)
+  | #lossyImplicitRescale(src: Utf8String, dst: Utf8String, repairs: [Utf8String])
+  | #implicitKindChange(src: Utf8String, dst: Utf8String, repairs: [Utf8String])
+  | #implicitIntoPointUnit(src: Utf8String, dst: Utf8String, repairs: [Utf8String])
+  | #unitlessToStrictUnits(dst: Utf8String, repairs: [Utf8String])
+  | #unitVariableRescaleForbidden
+  | #irrationalConversion(src: Utf8String, dst: Utf8String, factor_desc: Utf8String, repairs: [Utf8String])
+  | #nonIntegerConversion(src: Utf8String, dst: Utf8String, ratio: Rat, repairs: [Utf8String])
+  | #pointUnitError(op: Utf8String, reason: Utf8String, repairs: [Utf8String])
+  | #crossUnitCmpError(reason: Utf8String, repairs: [Utf8String])
+  | #numericTypeMismatch(lhs: NumericKind, rhs: NumericKind, repairs: [Utf8String])
+  | #logUnitError(op: Utf8String, reason: Utf8String, repairs: [Utf8String]);
+
+/// Uniform struct wrapper for an optional `Unit` parameter (avoids mixed scalar/RC unions).
+///
+/// ## Fields
+/// - [has]: `true` when [val] carries a present `Unit`.
+/// - [val]: Payload `Unit` (valid only when [has] is `true`).
+struct OptUnit { has: bool, val: Unit }
+
+/// Constructs an absent [OptUnit].
+///
+/// ## Returns
+/// `OptUnit(has: false, val: unit_one())`.
+opt_unit_none() -> OptUnit = OptUnit(has: false, val: unit_one());
+
+/// Wraps a present `Unit` inside [OptUnit].
+///
+/// ## Params
+/// - [val]: Present unit value.
+///
+/// ## Returns
+/// `OptUnit(has: true, val:)`.
+opt_unit_some(val: Unit) -> OptUnit = OptUnit(has: true, val:);
+
+/// Uniform struct wrapper for an optional `Rat` parameter.
+///
+/// ## Fields
+/// - [has]: `true` when [val] carries a present `Rat`.
+/// - [val]: Payload `Rat` (valid only when [has] is `true`).
+struct OptRat { has: bool, val: Rat }
+
+/// Constructs an absent [OptRat].
+///
+/// ## Returns
+/// `OptRat(has: false, val: rat_zero())`.
+opt_rat_none() -> OptRat = OptRat(has: false, val: rat_zero());
+
+/// Wraps a present `Rat` inside [OptRat].
+///
+/// ## Params
+/// - [val]: Present rational value.
+///
+/// ## Returns
+/// `OptRat(has: true, val:)`.
+opt_rat_some(val: Rat) -> OptRat = OptRat(has: true, val:);
+
+/// Uniform struct wrapper for an optional [ConstNumericVal] parameter or folded constant.
+///
+/// ## Fields
+/// - [has]: `true` when [val] carries a present [ConstNumericVal].
+/// - [val]: Payload scalar constant (valid only when [has] is `true`).
+struct OptConstVal { has: bool, val: ConstNumericVal }
+
+/// Constructs an absent [OptConstVal].
+///
+/// ## Returns
+/// `OptConstVal(has: false, val: #int(val: 0))`.
+opt_cval_none() -> OptConstVal = OptConstVal(has: false, val: #int(val: 0));
+
+/// Wraps a present [ConstNumericVal] inside [OptConstVal].
+///
+/// ## Params
+/// - [val]: Present constant scalar value.
+///
+/// ## Returns
+/// `OptConstVal(has: true, val:)`.
+opt_cval_some(val: ConstNumericVal) -> OptConstVal = OptConstVal(has: true, val:);
+
+/// Uniform struct wrapper for optional inclusive integer range bounds `[lo, hi]`.
+///
+/// Used by cross-unit comparison planning to decide whether `f64(x)` / `f32(x)` is guaranteed lossless for an
+/// integer operand (`§4.11`).
+///
+/// ## Fields
+/// - [has]: `true` when bounds `[lo, hi]` are known.
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound.
+struct OptIntBounds { has: bool, lo: int, hi: int }
+
+/// Constructs an absent [OptIntBounds].
+///
+/// ## Returns
+/// `OptIntBounds(has: false, lo: 0, hi: 0)`.
+opt_bounds_none() -> OptIntBounds = OptIntBounds(has: false, lo: 0, hi: 0);
+
+/// Wraps inclusive integer bounds `[lo, hi]` inside [OptIntBounds].
+///
+/// ## Params
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound.
+///
+/// ## Returns
+/// `OptIntBounds(has: true, lo:, hi:)`.
+opt_bounds_some(lo: int, hi: int) -> OptIntBounds = OptIntBounds(has: true, lo:, hi:);
+
+/// Returns the surface logarithm function name for [base] (`"log"`, `"log2"`, or `"log10"`).
+///
+/// ## Params
+/// - [base]: Logarithmic base tag.
+///
+/// ## Returns
+/// Surface function spelling matching `§4.12`.
+log_fn_name(base: LogBase) -> Utf8String = match base {
+  #natural -> "log",
+  #base2 -> "log2",
+  #base10 -> "log10",
+};
+
+/// Returns the debug variant name for [base] (`"Natural"`, `"Base2"`, or `"Base10"`).
+///
+/// Matches Rust `Debug` formatting used in `§4.12` base-mismatch diagnostics.
+///
+/// ## Params
+/// - [base]: Logarithmic base tag.
+///
+/// ## Returns
+/// Variant name string.
+log_base_debug_name(base: LogBase) -> Utf8String = match base {
+  #natural -> "Natural",
+  #base2 -> "Base2",
+  #base10 -> "Base10",
+};

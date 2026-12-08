@@ -1,0 +1,306 @@
+//! Numeric exponent parsing, closed repair suggestions, and Unicode lookalike folding helpers for `parse.zed`
+//! (`§4.2`, `§4.4`).
+//!
+//! Mirrors `crates/zed-domains/src/units/parse_num.rs` line-for-line in pure `DotAssign` Zed.
+
+import domains.units.ext_num.{int_pow_unbounded, int_to_dec};
+
+import domains.units.ext_rat.{Rat, rat_from_int, rat_is_int, rat_new, rat_zero};
+
+import domains.units.parse_num_utf8.{
+  Cursor,
+  cp_to_str,
+  cur_advance_ascii,
+  cur_next_char,
+  cur_peek_cp,
+  cur_slice_chars,
+  is_ascii_digit,
+  parse_err,
+  str_find_substr_char,
+  str_starts_with,
+  utf8_decode_at,
+};
+
+import domains.units.types.{UnitError};
+
+/// Result of parsing a rational exponent `Rat` and advancing a `Cursor`.
+///
+/// ## Variants
+/// - [#ok]: Parsed rational exponent and advanced cursor.
+type PowerParseResult = #ok(cur: Cursor, val: Rat) | UnitError;
+
+/// Result of parsing a signed or non-zero integer and advancing a `Cursor`.
+///
+/// ## Variants
+/// - [#ok]: Parsed integer and advanced cursor.
+type IntParseResult = #ok(cur: Cursor, val: int) | UnitError;
+
+/// Result of reading a non-empty ASCII digit run and advancing a `Cursor`.
+///
+/// ## Variants
+/// - [#ok]: Digit substring and advanced cursor.
+type DigitsParseResult = #ok(cur: Cursor, digits: Utf8String) | UnitError;
+
+/// Folds Unicode lookalike unit code points for $O(t \log t)$ collision checking (`§4.4`).
+///
+/// Maps `U+00B5` (`µ`) -> `U+03BC` (`μ`), `U+212B` (ANGSTROM SIGN) -> `U+00C5` (`Å`), `U+2126` (OHM SIGN) ->
+/// `U+03A9` (`Ω`), `U+2103` (`℃`) -> `"°C"`, `U+212A` (KELVIN SIGN) -> `"K"`, and `U+039A` (`Κ`) -> `"K"`.
+///
+/// ## Params
+/// - [s]: Raw unit spelling string.
+///
+/// ## Returns
+/// Lookalike-folded canonical UTF-8 string.
+fold_unit_lookalikes(s: Utf8String) -> Utf8String {
+  blen = s.byte_len();
+  loop {
+    initial bpos = 0;
+    initial .out = "";
+    while bpos < blen;
+    d = utf8_decode_at(s, bpos);
+    if d.width <= 0 {
+      bpos' = blen;
+    } else {
+      piece = if d.cp == 181 {
+        // `U+00B5` MICRO SIGN -> `U+03BC` GREEK SMALL LETTER MU.
+        "μ"
+      } else if d.cp == 8491 {
+        // `U+212B` ANGSTROM SIGN -> `U+00C5` LATIN CAPITAL LETTER A WITH RING ABOVE.
+        "Å"
+      } else if d.cp == 8486 {
+        // `U+2126` OHM SIGN -> `U+03A9` GREEK CAPITAL LETTER OMEGA.
+        "Ω"
+      } else if d.cp == 8451 {
+        // `U+2103` DEGREE CELSIUS -> `"°C"`.
+        "°C"
+      } else if d.cp == 8490 || d.cp == 922 {
+        // `U+212A` KELVIN SIGN and `U+039A` GREEK CAPITAL KAPPA -> `"K"`.
+        "K"
+      } else { cp_to_str(d.cp) };
+      out' = out ++ piece;
+      bpos' = bpos + d.width;
+    };
+  }.out
+}
+
+/// Parses a non-empty run of ASCII decimal digits from [cur].
+///
+/// ## Params
+/// - [cur]: Parser cursor.
+///
+/// ## Returns
+/// `#ok(cur:, digits:)` or `#parseError` when no digit is present.
+local read_ascii_digits(cur: Cursor) -> DigitsParseResult {
+  start_char = cur.char_pos;
+  end_cur = loop {
+    initial .c = cur;
+    while is_ascii_digit(cur_peek_cp(c));
+    (nc, _) = cur_next_char(c);
+    c' = nc;
+  }.c;
+  if end_cur.char_pos == start_char { parse_err(cur.input, "expected integer exponent", []) } else {
+    #ok(cur: end_cur, digits: cur_slice_chars(end_cur, start_char, end_cur.char_pos))
+  }
+}
+
+/// Parses an arbitrary-precision unsigned base-10 ASCII digit string into an exact `int`.
+///
+/// ## Params
+/// - [digits]: String consisting exclusively of ASCII digits `'0'`..`'9'`.
+///
+/// ## Returns
+/// Non-negative exact integer value.
+parse_unsigned_decimal(digits: Utf8String) -> int {
+  n = digits.byte_len();
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    b = digits.byte_at(i) else #outOfBounds -> 48;
+    acc' = acc * 10 + (b - 48);
+  }.acc
+}
+
+/// Parses a signed integer `"-"? digit+` from [cur].
+///
+/// ## Params
+/// - [cur]: Parser cursor.
+///
+/// ## Returns
+/// `#ok(cur:, val:)` or `#parseError`.
+local parse_signed_int(cur: Cursor) -> IntParseResult {
+  neg = cur_peek_cp(cur) == 45;
+  c1 = if neg then cur_advance_ascii(cur, 1) else cur;
+  match read_ascii_digits(c1) {
+    #ok(c2, digits) -> {
+      v = parse_unsigned_decimal(digits);
+      #ok(cur: c2, val: if neg then -v else v)
+    },
+    err -> err,
+  }
+}
+
+/// Parses a strictly positive `Nonzero = "0"* ("1".."9") digit*` integer from [cur].
+///
+/// ## Params
+/// - [cur]: Parser cursor.
+///
+/// ## Returns
+/// `#ok(cur:, val:)` or `#parseError` when all digits are `'0'`.
+local parse_nonzero_int(cur: Cursor) -> IntParseResult = match read_ascii_digits(cur) {
+  #ok(c2, digits) -> {
+    n = digits.byte_len();
+    has_nz = loop i {
+      initial .nz = false;
+      while i < n && !nz;
+      b = digits.byte_at(i) else #outOfBounds -> 48;
+      if b != 48 {
+        nz' = true;
+      };
+    }.nz;
+    if !has_nz { parse_err(cur.input, "exponent denominator must be non-zero", []) } else {
+      #ok(cur: c2, val: parse_unsigned_decimal(digits))
+    }
+  },
+  err -> err,
+};
+
+/// Builds a closed deterministic rational repair suggestion for a forbidden decimal exponent (e.g. `m^1.5` ->
+/// `m^(3/2)`, `m^-0.5` -> `m^(-1/2)`).
+///
+/// ## Params
+/// - [input]: Original full `UnitText` string.
+/// - [exp_start]: Inclusive starting scalar index of the decimal exponent.
+/// - [exp_end]: Exclusive ending scalar index of the decimal exponent.
+/// - [int_part]: Parsed signed integer part before `.`.
+/// - [frac_str]: Non-empty ASCII fractional digit string after `.`.
+///
+/// ## Returns
+/// Singleton array containing the repaired `UnitText` string.
+local decimal_exp_repair(
+  input: Utf8String,
+  exp_start: int,
+  exp_end: int,
+  int_part: int,
+  frac_str: Utf8String,
+) -> [Utf8String] {
+  tail_from_exp = input.slice(exp_start, input.len());
+  neg = str_starts_with(tail_from_exp, "-");
+  scale = int_pow_unbounded(10, frac_str.byte_len());
+  frac_int = parse_unsigned_decimal(frac_str);
+  total_num = abs(int_part) * scale + frac_int;
+  signed_num = if neg then -total_num else total_num;
+  r = rat_new(signed_num, scale) else _ -> rat_zero();
+  replacement = if rat_is_int(r) { int_to_dec(r.num) } else {
+    "(" ++ int_to_dec(r.num) ++ "/" ++ int_to_dec(r.den) ++ ")"
+  };
+  prefix = input.slice(0, exp_start);
+  suffix = input.slice(exp_end, input.len());
+  [prefix ++ replacement ++ suffix]
+}
+
+/// Parses a `UnitPower = "-"? digit+ | "(" "-"? digit+ "/" Nonzero ")"` exponent from [cur], rejecting
+/// decimal exponents with an exact rational repair suggestion (`§4.2`).
+///
+/// ## Params
+/// - [cur]: Parser cursor positioned immediately after `^`.
+///
+/// ## Returns
+/// `#ok(cur:, val:)` with exact reduced `Rat` exponent, or `#parseError`.
+parse_unit_power(cur: Cursor) -> PowerParseResult = if cur_peek_cp(cur) == 40 {
+  // Parenthesized rational exponent `(` signed_int `/` nonzero_int `)`.
+  c1 = cur_advance_ascii(cur, 1);
+  match parse_signed_int(c1) {
+    #ok(c2, num) -> if cur_peek_cp(c2) != 47 {
+      parse_err(cur.input, "expected `/` in rational unit exponent", [])
+    } else {
+      c3 = cur_advance_ascii(c2, 1);
+      match parse_nonzero_int(c3) {
+        #ok(c4, den) -> if cur_peek_cp(c4) != 41 {
+          parse_err(cur.input, "expected closing `)` in rational unit exponent", [])
+        } else {
+          c5 = cur_advance_ascii(c4, 1);
+          #ok(cur: c5, val: rat_new(num, den) else _ -> rat_zero())
+        },
+        err -> err,
+      }
+    },
+    err -> err,
+  }
+} else {
+  // Integer exponent (with diagnostic + rational repair if followed by decimal `.`).
+  exp_start = cur.char_pos;
+  match parse_signed_int(cur) {
+    #ok(c1, int_part) -> if cur_peek_cp(c1) == 46 {
+      c2 = cur_advance_ascii(c1, 1);
+      frac_start = c2.char_pos;
+      c3 = loop {
+        initial .c = c2;
+        while is_ascii_digit(cur_peek_cp(c));
+        (nc, _) = cur_next_char(c);
+        c' = nc;
+      }.c;
+      frac_str = cur_slice_chars(c3, frac_start, c3.char_pos);
+      repairs = if frac_str.byte_len() > 0 {
+        decimal_exp_repair(cur.input, exp_start, c3.char_pos, int_part, frac_str)
+      } else { [] };
+      parse_err(cur.input, "decimal exponents are forbidden; write an exact rational `(p/q)`", repairs)
+    } else { #ok(cur: c1, val: rat_from_int(int_part)) },
+    err -> err,
+  }
+};
+
+/// Removes all occurrences of [needle] by replacing them with [repl] until fixpoint.
+///
+/// ## Params
+/// - [input]: Source string.
+/// - [needle]: Two-character pattern (`" /"` or `"/ "`).
+/// - [repl]: Shorter replacement (`"/"`).
+///
+/// ## Returns
+/// Rewritten string containing zero occurrences of [needle].
+local replace_until_clean(input: Utf8String, needle: Utf8String, repl: Utf8String) -> Utf8String = loop {
+  initial .cur = input;
+  initial done = false;
+  while !done;
+  idx = str_find_substr_char(cur, needle);
+  if idx < 0 {
+    done' = true;
+  } else {
+    nlen = needle.len();
+    clen = cur.len();
+    cur' = cur.slice(0, idx) ++ repl ++ cur.slice(idx + nlen, clen);
+  };
+}.cur;
+
+/// Collapses all illegal spaces immediately before or after `/` for closed repair hints.
+///
+/// ## Params
+/// - [input]: Original `UnitText` string containing spaces around `/`.
+///
+/// ## Returns
+/// Repaired string with `" /"` and `"/ "` normalized to `"/"`.
+collapse_slash_spaces(input: Utf8String) -> Utf8String {
+  s1 = replace_until_clean(input, " /", "/");
+  replace_until_clean(s1, "/ ", "/")
+}
+
+/// Wraps an unparenthesized multi-factor denominator in parentheses while keeping any trailing `" #kind"`
+/// suffix outside the parentheses (e.g. `J/kg K #heat` -> `J/(kg K) #heat`).
+///
+/// ## Params
+/// - [input]: Original full `UnitText` string.
+/// - [den_start_char]: Inclusive character index where the denominator begins.
+///
+/// ## Returns
+/// Repaired `UnitText` string with parenthesized denominator.
+suggest_parenthesized_denom(input: Utf8String, den_start_char: int) -> Utf8String {
+  n = input.len();
+  prefix = input.slice(0, den_start_char);
+  tail = input.slice(den_start_char, n);
+  kind_idx = str_find_substr_char(tail, " #");
+  if kind_idx >= 0 {
+    den_body = tail.slice(0, kind_idx);
+    kind_tail = tail.slice(kind_idx, tail.len());
+    prefix ++ "(" ++ den_body ++ ")" ++ kind_tail
+  } else { prefix ++ "(" ++ tail ++ ")" }
+}

@@ -1,0 +1,87 @@
+//! Canonical base-form unit printing, diagnostic unit formatting with $O(d \log d)$ single-alias shortest
+//! forms, diagnostic byte printing, and SI Brochure §5.4.3 string interpolation formatting (`§4.13`).
+//!
+//! Mirrors the public API of `crates/zed-domains/src/units_affine/print.rs` in pure `SyntaxMode::DotAssign`
+//! Zed, delegating core formatting to `print_core.zed` and single-alias lookup to `shortest.zed` with zero
+//! circular imports.
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.registry.{UnitRegistry};
+
+import domains.units.types.{Unit};
+
+import domains.units_affine.print_core.{
+  format_diagnostic_bytes,
+  format_interpolated_unit,
+  print_canonical_base_form,
+};
+
+import domains.units_affine.shortest.{shortest_index_query};
+
+import domains.units_affine.shortest_types.{ShortestUnitIndex};
+
+/// Formats [unit] for diagnostics: canonical base form followed in parentheses by its $O(d \log d)$
+/// single-alias shortest form when distinct (e.g. `kg m^2/s^2 (J)`, `§4.13`).
+///
+/// ## Params
+/// - [unit]: Resolved unit to format.
+/// - [index]: Built shortest-form index over [reg].
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner for kind atoms.
+///
+/// ## Returns
+/// Diagnostic unit display string.
+format_diagnostic_unit(
+  unit: Unit,
+  index: ShortestUnitIndex,
+  reg: UnitRegistry,
+  interner: StringInterner,
+) -> Utf8String {
+  base = print_canonical_base_form(unit, reg, interner);
+  match shortest_index_query(index, unit, reg, interner) {
+    #none -> base,
+    short -> if short.rendered != base then base ++ " (" ++ short.rendered ++ ")" else base,
+  }
+}
+
+/// Re-exports canonical base-form printing for `units_affine.zed` facade callers (`§4.13`).
+///
+/// ## Params
+/// - [unit]: Resolved unit.
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Canonical base-form string.
+print_base_form(
+  unit: Unit,
+  reg: UnitRegistry,
+  interner: StringInterner,
+) -> Utf8String = print_canonical_base_form(unit, reg, interner);
+
+/// Re-exports diagnostic byte printing for `units_affine.zed` facade callers (`§4.13`).
+///
+/// ## Params
+/// - [bytes]: Signed exact integer byte count.
+///
+/// ## Returns
+/// Diagnostic byte string (e.g. `"8388608 B (8 MiB)"`).
+print_diagnostic_bytes(bytes: int) -> Utf8String = format_diagnostic_bytes(bytes);
+
+/// Re-exports SI Brochure §5.4.3 string interpolation formatting (`§4.13`).
+///
+/// ## Params
+/// - [num_text]: Pre-formatted scalar text.
+/// - [unit]: Resolved unit.
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Interpolated scalar+unit string.
+print_interpolated_unit(
+  num_text: Utf8String,
+  unit: Unit,
+  reg: UnitRegistry,
+  interner: StringInterner,
+) -> Utf8String = format_interpolated_unit(num_text, unit, reg, interner);

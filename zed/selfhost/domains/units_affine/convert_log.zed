@@ -1,0 +1,378 @@
+//! Logarithmic `.to(t)` conversion planning (`§4.12.6`).
+//!
+//! Mirrors the logarithmic planning routines of `crates/zed-domains/src/units_affine/convert_log.rs`
+//! line-for-line in pure `SyntaxMode::DotAssign` Zed. Plan execution (`apply_conversion`) lives in
+//! `convert_apply.zed`, and shared conversion types/relations live in `convert_types.zed`.
+
+import domains.units.base_exp.{BaseExpansion, FracFactor, bexp_mul_pow, bexp_one, bexp_rational_ratio_to};
+
+import domains.units.expand.{expand_vec_to_base};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.ext_num.{div_euclid, floor_div, gcd, int_bit_len, rem_euclid};
+
+import domains.units.ext_rat.{
+  Rat,
+  rat_from_int,
+  rat_is_int,
+  rat_is_one,
+  rat_is_zero,
+  rat_mul,
+  rat_new,
+  rat_one,
+  rat_pow_checked,
+  rat_zero,
+};
+
+import domains.units.registry.{UnitRegistry};
+
+import domains.units.types.{LogBase, Unit, unit_linear};
+
+import domains.units.vec.{uvec_div, uvec_eq};
+
+import domains.units_affine.bigfloat.{
+  BigFloat,
+  bf_div,
+  bf_ln10,
+  bf_ln2,
+  bf_one,
+  bf_to_f32,
+  bf_to_f64,
+  bf_zero,
+};
+
+import domains.units_affine.bigfloat_trans.{eval_expansion_ln};
+
+import domains.units_affine.convert_types.{ConversionPlan, ConversionPlanResult};
+
+import domains.units_affine.print_core.{print_canonical_base_form};
+
+import domains.units_affine.types.{
+  NumericKind,
+  OptRat,
+  UnitsAffineError,
+  log_base_debug_name,
+  nkind_is_float,
+  opt_rat_none,
+  opt_rat_some,
+};
+
+/// Returns the 160-bit natural logarithm $\ln(b)$ for logarithmic base [b] (`1`, `ln2`, `ln10`).
+///
+/// ## Params
+/// - [b]: Logarithmic base.
+///
+/// ## Returns
+/// 160-bit `BigFloat` value of $\ln(b)$.
+local log_base_ln(b: LogBase) -> BigFloat = match b {
+  #natural -> bf_one(),
+  #base2 -> bf_ln2(),
+  #base10 -> bf_ln10(),
+};
+
+/// Computes exact integer logarithm $k \ge 0$ such that $\text{base}^k = n$, or [#none].
+///
+/// ## Params
+/// - [n]: Positive integer ($n \ge 1$).
+/// - [base]: Positive integer base (`2` or `10`).
+///
+/// ## Returns
+/// Exact integer $k$, or [#none] when [n] is not an exact power of [base].
+local exact_int_log_pos(n: int, base: int) -> int | #none {
+  st = loop {
+    initial cur = n;
+    initial .k = 0;
+    initial .ok = true;
+    while cur > 1 && ok;
+    rem = rem_euclid(cur, base) else #divByZero -> 1;
+    if rem != 0 {
+      ok' = false;
+    } else {
+      cur' = div_euclid(cur, base) else #divByZero -> 1;
+      k' = k + 1;
+    };
+  };
+  if st.ok then st.k else #none
+}
+
+/// Computes exact signed integer logarithm $\log_{\text{base}}(r) \in \mathbb{Z}$, or [#none].
+///
+/// ## Params
+/// - [r]: Positive canonical rational.
+/// - [base]: Integer base (`2` or `10`).
+///
+/// ## Returns
+/// Exact integer exponent $k$ with $r = \text{base}^k$, or [#none].
+local exact_int_log_rat(r: Rat, base: int) -> int | #none = if rat_is_one(r) { 0 } else if rat_is_int(r) {
+  exact_int_log_pos(r.num, base)
+} else if r.num == 1 { match exact_int_log_pos(r.den, base) { #none -> #none, k -> -k } } else { #none };
+
+/// Computes the LCM of exponent denominators in [factors], returning `-1` if it exceeds `256`.
+///
+/// ## Params
+/// - [factors]: Fractional radical factors.
+///
+/// ## Returns
+/// Common positive denominator in $1..256$, or `-1` on cap overflow.
+local common_radical_lcm(factors: [FracFactor]) -> int {
+  n = factors.len();
+  st = loop i {
+    initial .d = 1;
+    initial .ok = true;
+    while i < n && ok;
+    ff = factors[i] else #outOfBounds -> FracFactor(base: rat_one(), exp: rat_zero());
+    g = gcd(d, ff.exp.den);
+    nd = (floor_div(d, g) else #divByZero -> 1) * ff.exp.den;
+    if nd <= 0 || nd > 256 {
+      ok' = false;
+    } else {
+      d' = nd;
+    };
+  };
+  if st.ok then st.d else -1
+}
+
+/// Raises `ratio_exp.rational_factor * prod(b_i^q_i)` to integer power [d_int] under the `4096`-bit cap,
+/// returning absent `OptRat` on overflow.
+///
+/// ## Params
+/// - [ratio_exp]: Scale expansion without $\pi$ power.
+/// - [d_int]: Common denominator in $1..256$.
+///
+/// ## Returns
+/// Present `OptRat` with exact product, or absent `OptRat` on bit-width overflow.
+local fold_radical_product(ratio_exp: BaseExpansion, d_int: int) -> OptRat {
+  max_bits = 4096;
+  n = ratio_exp.fractional_factors.len();
+  match rat_pow_checked(ratio_exp.rational_factor, d_int, max_bits) {
+    #divByZero -> opt_rat_none(),
+    #overflow -> opt_rat_none(),
+    p0 -> {
+      st = loop i {
+        initial .prod = p0;
+        initial .ok = true;
+        while i < n && ok;
+        ff = ratio_exp.fractional_factors[i]
+          else #outOfBounds -> FracFactor(base: rat_one(), exp: rat_zero());
+        mult = floor_div(d_int, ff.exp.den) else #divByZero -> 1;
+        scaled = ff.exp.num * mult;
+        match rat_pow_checked(ff.base, scaled, max_bits) {
+          #divByZero -> {
+            ok' = false;
+          },
+          #overflow -> {
+            ok' = false;
+          },
+          term -> {
+            np = rat_mul(prod, term);
+            if int_bit_len(np.num) > max_bits || int_bit_len(np.den) > max_bits {
+              ok' = false;
+            } else {
+              prod' = np;
+            };
+          },
+        };
+      };
+      if st.ok then opt_rat_some(st.prod) else opt_rat_none()
+    },
+  }
+}
+
+/// Computes exact rational $\log_{\text{base}}(\text{ratio\_exp}) \in \mathbb{Q}$ when the base-expanded
+/// ratio has zero $\pi$-power and bounded radical denominators ($\le 256$) collapsing to an exact rational
+/// power of `2` or `10`.
+///
+/// ## Params
+/// - [base]: Target logarithmic base.
+/// - [ratio_exp]: Dimensionless `BaseExpansion` of `src / dst`.
+///
+/// ## Returns
+/// Present `OptRat` with exact shift $\log_{\text{base}}(\text{ratio})$, or absent `OptRat`.
+local exact_log_base_rat(base: LogBase, ratio_exp: BaseExpansion) -> OptRat = if !rat_is_zero(
+  ratio_exp.pi_power,
+) { opt_rat_none() } else if ratio_exp.fractional_factors.len() == 0
+  && rat_is_one(ratio_exp.rational_factor) { opt_rat_some(rat_zero()) } else {
+  base_int = match base { #natural -> 0, #base2 -> 2, #base10 -> 10 };
+  if base_int == 0 { opt_rat_none() } else {
+    d_int = common_radical_lcm(ratio_exp.fractional_factors);
+    if d_int < 0 { opt_rat_none() } else {
+      prod_opt = fold_radical_product(ratio_exp, d_int);
+      if !prod_opt.has { opt_rat_none() } else {
+        match exact_int_log_rat(prod_opt.val, base_int) {
+          #none -> opt_rat_none(),
+          k -> match rat_new(k, d_int) { #divByZero -> opt_rat_none(), r -> opt_rat_some(r) },
+        }
+      }
+    }
+  }
+};
+
+/// Result of attempting exact (`int`/`rat` or zero-shift identity) logarithmic conversion planning.
+///
+/// ## Variants
+/// - [#some]: Exact `ConversionPlan` resolved.
+/// - [#none]: Fall through to floating-point single-rounded log planning.
+/// - [#err]: Structured `UnitsAffineError` (e.g. non-integer log shift on `int`).
+type ExactLogShiftResult = #some(plan: ConversionPlan) | #none | #err(err: UnitsAffineError);
+
+/// Plans an exact logarithmic shift when `b1 == b2` and `log_b(ratio)` is rational (`§4.12.6`).
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [src_unit]: Source logarithmic unit.
+/// - [dst_unit]: Destination logarithmic unit.
+/// - [numeric_kind]: Scalar numeric kind.
+/// - [shift_rat]: Exact rational shift $\log_b(\text{ratio})$.
+///
+/// ## Returns
+/// [ExactLogShiftResult] (`#some` for exact plans or zero-shift identity, `#none` for float non-zero shifts,
+/// or `#err(#nonIntegerConversion)` for non-integer `int` shifts).
+local plan_exact_log_shift(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  src_unit: Unit,
+  dst_unit: Unit,
+  numeric_kind: NumericKind,
+  shift_rat: Rat,
+) -> ExactLogShiftResult = if rat_is_zero(shift_rat) {
+  #some(plan: ConversionPlan(numeric_kind:, dst_unit:, transform: #identity))
+} else {
+  match numeric_kind {
+    #rat -> #some(
+      plan: ConversionPlan(
+        numeric_kind:,
+        dst_unit:,
+        transform: #log(tr: #exactRat(base_scale: rat_one(), shift: shift_rat)),
+      ),
+    ),
+    #int -> if rat_is_int(shift_rat) {
+      #some(
+        plan: ConversionPlan(numeric_kind:, dst_unit:, transform: #log(tr: #exactInt(shift: shift_rat.num))),
+      )
+    } else {
+      #err(
+        err: #nonIntegerConversion(
+          src: print_canonical_base_form(src_unit, reg, interner),
+          dst: print_canonical_base_form(dst_unit, reg, interner),
+          ratio: shift_rat,
+          repairs: ["convert to `rat`"],
+        ),
+      )
+    },
+    _ -> #none,
+  }
+};
+
+/// Builds a single-rounded floating-point logarithmic conversion plan computing
+/// `base_scale = ln(b1) / ln(b2)` and `shift = ln(ratio_exp) / ln(b2)` at 160-bit precision.
+///
+/// ## Params
+/// - [b1]: Source logarithmic base.
+/// - [b2]: Destination logarithmic base.
+/// - [ratio_exp]: Dimensionless scale ratio expansion `src / dst`.
+/// - [dst_unit]: Destination logarithmic unit.
+/// - [numeric_kind]: Floating-point numeric kind (`#f64` or `#f32`).
+///
+/// ## Returns
+/// Compiled floating-point `ConversionPlan`.
+local build_float_log_plan(
+  b1: LogBase,
+  b2: LogBase,
+  ratio_exp: BaseExpansion,
+  dst_unit: Unit,
+  numeric_kind: NumericKind,
+) -> ConversionPlan {
+  ln_b1 = log_base_ln(b1);
+  ln_b2 = log_base_ln(b2);
+  base_scale = if b1 == b2 then bf_one() else bf_div(ln_b1, ln_b2);
+  is_unit_ratio = match bexp_rational_ratio_to(ratio_exp, bexp_one()) { #none -> false, r -> rat_is_one(r) };
+  shift_bf = if is_unit_ratio then bf_zero() else bf_div(eval_expansion_ln(ratio_exp), ln_b2);
+  ConversionPlan(
+    numeric_kind:,
+    dst_unit:,
+    transform: #log(
+      tr: #floatSingleRounded(
+        base_scale_f64_bits: bf_to_f64(base_scale).bits,
+        shift_f64_bits: bf_to_f64(shift_bf).bits,
+        base_scale_f32_bits: bf_to_f32(base_scale).bits,
+        shift_f32_bits: bf_to_f32(shift_bf).bits,
+      ),
+    ),
+  )
+}
+
+/// Standard `#logUnitError` when `.to(...)` mixes a logarithmic unit with a non-logarithmic unit.
+///
+/// ## Returns
+/// `#err(#logUnitError(...))` `ConversionPlanResult`.
+local log_to_form_err() -> ConversionPlanResult = #err(
+  err: #logUnitError(
+    op: "to",
+    reason: "logarithmic `.to(...)` requires both source and destination to be logarithmic",
+    repairs: [],
+  ),
+);
+
+/// Plans an explicit `.to(t)` conversion between two logarithmic units (`§4.12.6`).
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [src_unit]: Source unit (must be `#log`).
+/// - [dst_unit]: Destination unit (must be `#log`).
+/// - [numeric_kind]: Scalar numeric kind.
+///
+/// ## Returns
+/// `#ok(plan:)` or structured `#err(err:)` diagnostic.
+plan_log_conversion(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  src_unit: Unit,
+  dst_unit: Unit,
+  numeric_kind: NumericKind,
+) -> ConversionPlanResult = match src_unit.form {
+  #log(b1) -> match dst_unit.form {
+    #log(b2) -> {
+      s_exp = expand_vec_to_base(reg, src_unit.vec);
+      d_exp = expand_vec_to_base(reg, dst_unit.vec);
+      if !uvec_eq(s_exp.base_vec, d_exp.base_vec) {
+        missing = uvec_div(d_exp.base_vec, s_exp.base_vec);
+        #err(
+          err: #incompatibleDimensions(
+            src: print_canonical_base_form(src_unit, reg, interner),
+            dst: print_canonical_base_form(dst_unit, reg, interner),
+            missing_ratio: print_canonical_base_form(unit_linear(missing, #none), reg, interner),
+          ),
+        )
+      } else {
+        ratio_exp = bexp_mul_pow(s_exp, d_exp, rat_from_int(-1));
+        exact_shift = if b1 == b2 then exact_log_base_rat(b2, ratio_exp) else opt_rat_none();
+        early: ExactLogShiftResult = if exact_shift.has {
+          plan_exact_log_shift(reg, interner, src_unit, dst_unit, numeric_kind, exact_shift.val)
+        } else { #none };
+        match early {
+          #some(plan) -> #ok(plan:),
+          #err(e) -> #err(err: e),
+          #none -> if !nkind_is_float(numeric_kind) {
+            desc_str = "logarithmic conversion from "
+              ++ log_base_debug_name(b1)
+              ++ " to "
+              ++ log_base_debug_name(b2);
+            #err(
+              err: #irrationalConversion(
+                src: print_canonical_base_form(src_unit, reg, interner),
+                dst: print_canonical_base_form(dst_unit, reg, interner),
+                factor_desc: desc_str,
+                repairs: ["convert to `f64`"],
+              ),
+            )
+          } else { #ok(plan: build_float_log_plan(b1, b2, ratio_exp, dst_unit, numeric_kind)) },
+        }
+      }
+    },
+    _ -> log_to_form_err(),
+  },
+  _ -> log_to_form_err(),
+};

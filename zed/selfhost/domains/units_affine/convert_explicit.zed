@@ -1,0 +1,231 @@
+//! Explicit `.to(t)` conversion planning across linear, affine point, and logarithmic units (`§4.9`, `§4.10`,
+//! `§4.12.6`).
+//!
+//! Factored from `crates/zed-domains/src/units_affine/convert.rs` so both `convert_explicit.zed` and
+//! `convert.zed` stay strictly below 450 LOC.
+
+import domains.units.base_exp.{BaseExpansion, bexp_one, bexp_rational_ratio_to};
+
+import domains.units.ext_intern.{StringInterner};
+
+import domains.units.ext_rat.{Rat, rat_is_int, rat_is_one, rat_is_zero};
+
+import domains.units.registry.{UnitRegistry, reg_axis_name};
+
+import domains.units.types.{Unit, UnitAxisId, unit_is_linear, unit_is_log};
+
+import domains.units.vec.{uvec_as_single_axis};
+
+import domains.units_affine.convert_log.{plan_log_conversion};
+
+import domains.units_affine.convert_types.{
+  ConversionPlan,
+  ConversionPlanResult,
+  compute_linear_point_relation,
+  describe_irrational_factor,
+  eval_offset_float,
+};
+
+import domains.units_affine.float_core.{rat_to_f32_exact, rat_to_f64_exact};
+
+import domains.units_affine.float_exact.{eval_expansion_factor_f32, eval_expansion_factor_f64};
+
+import domains.units_affine.print_core.{print_canonical_base_form};
+
+import domains.units_affine.types.{NumericKind, nkind_is_float};
+
+/// Returns `true` iff [src] is exact linear `bit^1` and [dst] is exact linear `B^1` (the normative `§4.9`
+/// `int` ceiling-byte exception).
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [src]: Source unit.
+/// - [dst]: Destination unit.
+///
+/// ## Returns
+/// `true` iff `src == bit` and `dst == B`.
+local is_bit_to_byte(reg: UnitRegistry, src: Unit, dst: Unit) -> bool = if !unit_is_linear(src)
+  || !unit_is_linear(dst) { false } else {
+  match uvec_as_single_axis(src.vec) {
+    #none -> false,
+    se -> match uvec_as_single_axis(dst.vec) {
+      #none -> false,
+      de -> {
+        sn = match reg_axis_name(reg, UnitAxisId(raw: se.axis)) { #none -> "", s -> s };
+        dn = match reg_axis_name(reg, UnitAxisId(raw: de.axis)) { #none -> "", s -> s };
+        rat_is_one(se.exp) && rat_is_one(de.exp) && sn == "bit" && dn == "B"
+      },
+    },
+  }
+};
+
+/// Dispatches exact rational linear or affine point conversions across `rat`, `int`, `f64`, `f32`.
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [src_unit]: Source unit.
+/// - [dst_unit]: Destination unit.
+/// - [numeric_kind]: Scalar numeric kind.
+/// - [scale_rat]: Exact rational scale factor `src / dst`.
+/// - [offset_rat]: Exact rational additive offset in destination units.
+/// - [src_str]: Pre-formatted source unit name for diagnostics.
+/// - [dst_str]: Pre-formatted destination unit name for diagnostics.
+///
+/// ## Returns
+/// `#ok(plan:)` or `#err(#nonIntegerConversion(...))`.
+local plan_rational_linear_conversion(
+  reg: UnitRegistry,
+  src_unit: Unit,
+  dst_unit: Unit,
+  numeric_kind: NumericKind,
+  scale_rat: Rat,
+  offset_rat: Rat,
+  src_str: Utf8String,
+  dst_str: Utf8String,
+) -> ConversionPlanResult = if rat_is_one(scale_rat) && rat_is_zero(offset_rat) {
+  #ok(plan: ConversionPlan(numeric_kind:, dst_unit:, transform: #identity))
+} else {
+  match numeric_kind {
+    #rat -> #ok(
+      plan: ConversionPlan(
+        numeric_kind:,
+        dst_unit:,
+        transform: #linear(tr: #exactRat(scale: scale_rat, offset: offset_rat)),
+      ),
+    ),
+    #int -> if is_bit_to_byte(reg, src_unit, dst_unit) && rat_is_zero(offset_rat) {
+      #ok(plan: ConversionPlan(numeric_kind:, dst_unit:, transform: #linear(tr: #bitToByteCeil)))
+    } else if rat_is_int(scale_rat) && rat_is_int(offset_rat) {
+      #ok(
+        plan: ConversionPlan(
+          numeric_kind:,
+          dst_unit:,
+          transform: #linear(tr: #exactInt(scale: scale_rat.num, offset: offset_rat.num)),
+        ),
+      )
+    } else {
+      #err(
+        err: #nonIntegerConversion(
+          src: src_str,
+          dst: dst_str,
+          ratio: scale_rat,
+          repairs: ["rat(x).to(\"" ++ dst_str ++ "\")"],
+        ),
+      )
+    },
+    _ -> #ok(
+      plan: ConversionPlan(
+        numeric_kind:,
+        dst_unit:,
+        transform: #linear(
+          tr: #floatSingleRounded(
+            scale_f64_bits: rat_to_f64_exact(scale_rat).bits,
+            offset_f64_bits: rat_to_f64_exact(offset_rat).bits,
+            scale_f32_bits: rat_to_f32_exact(scale_rat).bits,
+            offset_f32_bits: rat_to_f32_exact(offset_rat).bits,
+          ),
+        ),
+      ),
+    ),
+  }
+};
+
+/// Plans a float single-rounded conversion or emits `#irrationalConversion` on exact `int`/`rat`.
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [src_unit]: Source unit.
+/// - [dst_unit]: Destination unit.
+/// - [ratio_exp]: Symbolic scale expansion `src / dst`.
+/// - [numeric_kind]: Scalar numeric kind.
+/// - [src_str]: Formatted source unit text.
+/// - [dst_str]: Formatted destination unit text.
+///
+/// ## Returns
+/// `#ok(plan:)` on floats, or `#err(#irrationalConversion(...))` on `int`/`rat`.
+local plan_irrational_or_float(
+  reg: UnitRegistry,
+  src_unit: Unit,
+  dst_unit: Unit,
+  ratio_exp: BaseExpansion,
+  numeric_kind: NumericKind,
+  src_str: Utf8String,
+  dst_str: Utf8String,
+) -> ConversionPlanResult = if !nkind_is_float(numeric_kind) {
+  #err(
+    err: #irrationalConversion(
+      src: src_str,
+      dst: dst_str,
+      factor_desc: describe_irrational_factor(ratio_exp),
+      repairs: ["f64(x).to(\"" ++ dst_str ++ "\")"],
+    ),
+  )
+} else {
+  s64 = eval_expansion_factor_f64(ratio_exp);
+  s32 = eval_expansion_factor_f32(ratio_exp);
+  (o64, o32) = eval_offset_float(reg, src_unit, dst_unit);
+  #ok(
+    plan: ConversionPlan(
+      numeric_kind:,
+      dst_unit:,
+      transform: #linear(
+        tr: #floatSingleRounded(
+          scale_f64_bits: s64.bits,
+          offset_f64_bits: o64.bits,
+          scale_f32_bits: s32.bits,
+          offset_f32_bits: o32.bits,
+        ),
+      ),
+    ),
+  )
+};
+
+/// Plans an explicit `.to(t)` conversion (`§4.9`, `§4.10`, `§4.12.6`).
+///
+/// Dispatches logarithmic conversions to `plan_log_conversion`, collapses exact rational scale/offset pairs
+/// via [plan_rational_linear_conversion], rejects irrational factors on `int`/`rat`, and rounds irrational
+/// composite factors ONCE from 160-bit `BigFloat` on floats.
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [src_unit]: Source resolved unit.
+/// - [dst_unit]: Destination resolved unit.
+/// - [numeric_kind]: Scalar numeric kind of the operand.
+///
+/// ## Returns
+/// `#ok(plan:)` or structured `#err(err:)` diagnostic.
+plan_explicit_conversion(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  src_unit: Unit,
+  dst_unit: Unit,
+  numeric_kind: NumericKind,
+) -> ConversionPlanResult = if unit_is_log(src_unit) || unit_is_log(dst_unit) {
+  plan_log_conversion(reg, interner, src_unit, dst_unit, numeric_kind)
+} else {
+  match compute_linear_point_relation(reg, interner, src_unit, dst_unit) {
+    #err(e) -> #err(err: e),
+    #ok(ratio_exp, offset_rat_opt) -> {
+      src_str = print_canonical_base_form(src_unit, reg, interner);
+      dst_str = print_canonical_base_form(dst_unit, reg, interner);
+      match bexp_rational_ratio_to(ratio_exp, bexp_one()) {
+        #none -> plan_irrational_or_float(reg, src_unit, dst_unit, ratio_exp, numeric_kind, src_str, dst_str),
+        scale_rat -> if offset_rat_opt.has {
+          plan_rational_linear_conversion(
+            reg,
+            src_unit,
+            dst_unit,
+            numeric_kind,
+            scale_rat,
+            offset_rat_opt.val,
+            src_str,
+            dst_str,
+          )
+        } else {
+          plan_irrational_or_float(reg, src_unit, dst_unit, ratio_exp, numeric_kind, src_str, dst_str)
+        },
+      }
+    },
+  }
+};

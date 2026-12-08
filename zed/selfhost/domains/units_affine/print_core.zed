@@ -1,0 +1,338 @@
+//! Core canonical base-form unit printing, diagnostic byte formatting, and SI Brochure §5.4.3 string
+//! interpolation formatting (`§4.13`).
+//!
+//! Mirrors the core formatting routines of `crates/zed-domains/src/units_affine/print.rs` line-for-line in
+//! pure `SyntaxMode::DotAssign` Zed, factored out so `shortest.zed` and `print.zed` share formatting helpers
+//! without circular imports.
+
+import domains.units.ext_intern.{StringInterner, SymId, interner_resolve, str_cmp};
+
+import domains.units.ext_num.{div_euclid, int_to_dec, rem_euclid};
+
+import domains.units.ext_rat.{Rat, rat_abs, rat_is_int, rat_is_one, rat_is_pos, rat_zero};
+
+import domains.units.registry.{UnitRegistry, reg_axis_name, reg_resolved_by_axis};
+
+import domains.units.types.{Unit, UnitAxisId, opt_sym_eq, unit_is_dimensionless_unkinded};
+
+import domains.units.vec.{UnitVec, UnitVecEntry, uvec_as_single_axis, uvec_is_one};
+
+import domains.units_affine.types.{log_fn_name};
+
+/// One display factor `(name, positive_exp)` sorted lexicographically by Unicode code-point order.
+///
+/// ## Fields
+/// - [name]: Display symbol name of the factor.
+/// - [exp]: Strictly positive rational exponent.
+struct DisplayTerm { name: Utf8String, exp: Rat }
+
+/// Optional exact diagnostic byte-unit division candidate `(quotient, label)`.
+///
+/// ## Fields
+/// - [has]: `true` when an exact divisor has been found.
+/// - [quot]: Positive exact integer quotient.
+/// - [label]: Prefixed byte unit symbol (`"kB"`..`"YB"` or `"KiB"`..`"EiB"`).
+struct BestByteUnit { has: bool, quot: int, label: Utf8String }
+
+/// Resolves the canonical display name of coordinate [axis] in [reg], falling back to `"u<axis>"` if [axis]
+/// is not registered.
+///
+/// ## Params
+/// - [reg]: Unit registry.
+/// - [axis]: Coordinate axis identifier.
+///
+/// ## Returns
+/// Canonical unit symbol string.
+axis_display_name(reg: UnitRegistry, axis: UnitAxisId) -> Utf8String = match reg_axis_name(reg, axis) {
+  #none -> "u" ++ int_to_dec(axis.raw),
+  s -> s,
+};
+
+/// Appends trailing `" #<kind>"` to [body] when [kind] is present.
+///
+/// ## Params
+/// - [body]: Rendered unit body text.
+/// - [kind]: Optional interned semantic kind atom.
+/// - [interner]: String interner resolving [kind].
+///
+/// ## Returns
+/// Unit text with optional trailing kind suffix.
+append_kind(body: Utf8String, kind: SymId | #none, interner: StringInterner) -> Utf8String = match kind {
+  #none -> body,
+  k -> body ++ " #" ++ (interner_resolve(interner, k) else #outOfBounds -> "kind"),
+};
+
+/// Formats one `(name, positive_exp)` unit factor according to `§4.13` rules: bare `name` for exponent `1`,
+/// `name^n` for integer $n$, and `name^(p/q)` for rational $p/q$.
+///
+/// ## Params
+/// - [name]: Unit symbol name.
+/// - [exp]: Strictly positive rational exponent.
+///
+/// ## Returns
+/// Formatted factor string.
+format_factor(name: Utf8String, exp: Rat) -> Utf8String = if rat_is_one(exp) { name } else if rat_is_int(
+  exp,
+) { name ++ "^" ++ int_to_dec(exp.num) } else {
+  name ++ "^(" ++ int_to_dec(exp.num) ++ "/" ++ int_to_dec(exp.den) ++ ")"
+};
+
+/// Merges two sorted [DisplayTerm] slices in ascending UTF-8 / Unicode code-point order of `name`.
+///
+/// ## Params
+/// - [left]: Sorted left slice.
+/// - [right]: Sorted right slice.
+///
+/// ## Returns
+/// Merged sorted array.
+local merge_terms(left: [DisplayTerm], right: [DisplayTerm]) -> [DisplayTerm] {
+  nl = left.len();
+  nr = right.len();
+  dummy = DisplayTerm(name: "", exp: rat_zero());
+  st = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [DisplayTerm] = [];
+    while i < nl && j < nr;
+    le = left[i] else #outOfBounds -> dummy;
+    re = right[j] else #outOfBounds -> dummy;
+    if str_cmp(le.name, re.name) != #gt {
+      out' = out.push(le);
+      i' = i + 1;
+    } else {
+      out' = out.push(re);
+      j' = j + 1;
+    };
+  };
+  tail_l = loop {
+    initial k = st.i;
+    initial .out = st.out;
+    while k < nl;
+    out' = out.push(left[k] else #outOfBounds -> dummy);
+    k' = k + 1;
+  }.out;
+  loop {
+    initial k = st.j;
+    initial .out = tail_l;
+    while k < nr;
+    out' = out.push(right[k] else #outOfBounds -> dummy);
+    k' = k + 1;
+  }.out
+}
+
+/// Deterministic $O(n \log n)$ merge sort of [DisplayTerm] entries by ascending Unicode name order.
+///
+/// ## Params
+/// - [terms]: Unsorted display terms.
+///
+/// ## Returns
+/// Sorted display terms.
+local sort_terms(terms: [DisplayTerm]) -> [DisplayTerm] {
+  n = terms.len();
+  if n <= 1 { terms } else {
+    mid = n div 2;
+    merge_terms(sort_terms(terms.slice(0, mid)), sort_terms(terms.slice(mid, n)))
+  }
+}
+
+/// Joins formatted [DisplayTerm] items with single spaces.
+///
+/// ## Params
+/// - [terms]: Sorted non-empty display terms.
+///
+/// ## Returns
+/// Space-separated factor string.
+local join_formatted_terms(terms: [DisplayTerm]) -> Utf8String {
+  dummy = DisplayTerm(name: "", exp: rat_zero());
+  loop i {
+    initial .out = "";
+    while i < terms.len();
+    t = terms[i] else #outOfBounds -> dummy;
+    part = format_factor(t.name, t.exp);
+    out' = if i == 0 then part else out ++ " " ++ part;
+  }.out
+}
+
+/// Formats positive-exponent terms [pos] and negative-exponent terms [neg] into canonical `§4.13`
+/// product/quotient text.
+///
+/// Sorts both lists in Unicode code-point order, renders `"1"` if [pos] is empty, and parenthesizes the
+/// denominator whenever [neg] has more than one factor.
+///
+/// ## Params
+/// - [pos]: Numerator factors (positive exponents).
+/// - [neg]: Denominator factors (already negated to positive exponents).
+///
+/// ## Returns
+/// Canonical linear unit text.
+format_pos_neg_terms(pos: [DisplayTerm], neg: [DisplayTerm]) -> Utf8String {
+  s_pos = sort_terms(pos);
+  s_neg = sort_terms(neg);
+  num_str = if s_pos.len() == 0 then "1" else join_formatted_terms(s_pos);
+  if s_neg.len() == 0 { num_str } else if s_neg.len() == 1 {
+    only = s_neg[0] else #outOfBounds -> DisplayTerm(name: "", exp: rat_zero());
+    num_str ++ "/" ++ format_factor(only.name, only.exp)
+  } else { num_str ++ "/(" ++ join_formatted_terms(s_neg) ++ ")" }
+}
+
+/// Formats a canonical linear exponent vector [vec] into `§4.13` canonical base form.
+///
+/// ## Params
+/// - [vec]: Canonical sparse exponent vector.
+/// - [reg]: Unit registry resolving axis names.
+///
+/// ## Returns
+/// Canonical unit product/quotient string (`"1"` when dimensionless).
+format_linear_vec(vec: UnitVec, reg: UnitRegistry) -> Utf8String = if uvec_is_one(vec) { "1" } else {
+  n = vec.entries.len();
+  dummy = UnitVecEntry(axis: 0, exp: rat_zero());
+  split = loop i {
+    initial .pos: [DisplayTerm] = [];
+    initial .neg: [DisplayTerm] = [];
+    while i < n;
+    e = vec.entries[i] else #outOfBounds -> dummy;
+    name = axis_display_name(reg, UnitAxisId(raw: e.axis));
+    if rat_is_pos(e.exp) {
+      pos' = pos.push(DisplayTerm(name:, exp: e.exp));
+    } else {
+      neg' = neg.push(DisplayTerm(name:, exp: rat_abs(e.exp)));
+    };
+  };
+  format_pos_neg_terms(split.pos, split.neg)
+};
+
+/// Formats [unit] in its canonical base form (`§4.13`).
+///
+/// - Aliases expanded, scaled names and semantic kind preserved.
+/// - Positive-exponent names in Unicode code-point order (or `1`), then `/` and negative-exponent names
+///   (parenthesized when `> 1`).
+/// - Bare integer powers, parenthesized rational powers, trailing `#kind`.
+/// - Single scaled or point names carrying their own declaration's kind print bare (`%`, `kBq`).
+///
+/// ## Params
+/// - [unit]: Resolved unit value.
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner for kind atoms.
+///
+/// ## Returns
+/// Canonical base-form unit string.
+print_canonical_base_form(
+  unit: Unit,
+  reg: UnitRegistry,
+  interner: StringInterner,
+) -> Utf8String = match unit.form {
+  #point(axis, _) -> {
+    name = axis_display_name(reg, axis);
+    own_kind = match reg_resolved_by_axis(reg, axis) { #none -> #none, r -> r.unit.kind };
+    if !opt_sym_eq(unit.kind, own_kind) then append_kind(name, unit.kind, interner) else name
+  },
+  #log(base) -> log_fn_name(base) ++ "(" ++ format_linear_vec(unit.vec, reg) ++ ")",
+  #linear -> {
+    bare_own_kind = match uvec_as_single_axis(unit.vec) {
+      #none -> false,
+      only -> if !rat_is_one(only.exp) { false } else {
+        match unit.kind {
+          #none -> false,
+          _ -> {
+            own_kind = match reg_resolved_by_axis(reg, UnitAxisId(raw: only.axis)) {
+              #none -> #none,
+              r -> r.unit.kind,
+            };
+            opt_sym_eq(own_kind, unit.kind)
+          },
+        }
+      },
+    };
+    if bare_own_kind {
+      only = uvec_as_single_axis(unit.vec);
+      ax = match only { #none -> 0, e -> e.axis };
+      axis_display_name(reg, UnitAxisId(raw: ax))
+    } else { append_kind(format_linear_vec(unit.vec, reg), unit.kind, interner) }
+  },
+};
+
+/// Updates [best] when [div_val] evenly divides [abs_b] with a strictly smaller positive quotient.
+///
+/// ## Params
+/// - [abs_b]: Non-negative byte magnitude.
+/// - [div_val]: Positive candidate divisor ($1000^k$ or $1024^k$).
+/// - [label]: Unit label for [div_val].
+/// - [best]: Best exact divisor found so far.
+///
+/// ## Returns
+/// Updated [BestByteUnit].
+local try_byte_divisor(
+  abs_b: int,
+  div_val: int,
+  label: Utf8String,
+  best: BestByteUnit,
+) -> BestByteUnit = if abs_b < div_val { best } else {
+  rem = rem_euclid(abs_b, div_val) else #divByZero -> 1;
+  if rem != 0 { best } else {
+    q = div_euclid(abs_b, div_val) else #divByZero -> 0;
+    if !best.has || q < best.quot then BestByteUnit(has: true, quot: q, label:) else best
+  }
+};
+
+/// Diagnostic byte printing (`§4.13`): prints `{bytes} B`, followed in parentheses by the unique decimal
+/// (`kB`..`YB`) or binary (`KiB`..`EiB`) prefixed byte unit yielding the smallest exact integer $\ge 1$ when
+/// exact (e.g. `8388608 B (8 MiB)`, `125000000 B (125 MB)`).
+///
+/// No tie is possible because $1000^a \ne 1024^b$ for all $a, b \ge 1$.
+///
+/// ## Params
+/// - [bytes]: Signed exact integer byte count.
+///
+/// ## Returns
+/// Canonical diagnostic byte string.
+format_diagnostic_bytes(bytes: int) -> Utf8String = if bytes == 0 { "0 B" } else {
+  abs_b = abs(bytes);
+  dec_labels = ["kB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"];
+  bin_labels = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+  after_dec = loop i {
+    initial d = 1;
+    initial .best = BestByteUnit(has: false, quot: 0, label: "");
+    while i < dec_labels.len();
+    nd = d * 1000;
+    lbl = dec_labels[i] else #outOfBounds -> "";
+    best' = try_byte_divisor(abs_b, nd, lbl, best);
+    d' = nd;
+  }.best;
+  final_best = loop i {
+    initial d = 1;
+    initial .best = after_dec;
+    while i < bin_labels.len();
+    nd = d * 1024;
+    lbl = bin_labels[i] else #outOfBounds -> "";
+    best' = try_byte_divisor(abs_b, nd, lbl, best);
+    d' = nd;
+  }.best;
+  if final_best.has {
+    q = if bytes < 0 then -final_best.quot else final_best.quot;
+    int_to_dec(bytes) ++ " B (" ++ int_to_dec(q) ++ " " ++ final_best.label ++ ")"
+  } else { int_to_dec(bytes) ++ " B" }
+};
+
+/// String interpolation formatting (`"${x}"`, `§4.13`): formats [num_text], one space, and its canonical unit
+/// (`"3 m"`, `"25 %"`, `"23 B"`), omitting the space before angular `°`, `′`, and `″` per SI Brochure §5.4.3
+/// (`"90°"`, `"30′"`, `"15″"`), and printing dimensionless unkinded `1` bare.
+///
+/// ## Params
+/// - [num_text]: Pre-formatted scalar text.
+/// - [unit]: Resolved unit.
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Interpolated scalar+unit string.
+format_interpolated_unit(
+  num_text: Utf8String,
+  unit: Unit,
+  reg: UnitRegistry,
+  interner: StringInterner,
+) -> Utf8String = if unit_is_dimensionless_unkinded(unit) { num_text } else {
+  unit_str = print_canonical_base_form(unit, reg, interner);
+  if unit_str == "°" || unit_str == "′" || unit_str == "″" { num_text ++ unit_str } else {
+    num_text ++ " " ++ unit_str
+  }
+};

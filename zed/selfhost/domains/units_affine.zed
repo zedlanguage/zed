@@ -1,0 +1,414 @@
+//! Lossless argument rescaling, explicit `.to(t)` conversions, affine point units, exact cross-unit
+//! comparisons (error-free float comparisons), logarithmic unit algebra, and canonical $O(d \log d)$
+//! shortest-form printing (`§4.7`, `§4.9`–`§4.13`).
+//!
+//! Top-level facade mirroring `crates/zed-domains/src/units_affine.rs` in pure `SyntaxMode::DotAssign` Zed,
+//! exposing every public entry point across:
+//! - `domains.units_affine.types`: `NumericKind`, `ConstNumericVal`, `CmpKind`, `UnitsAffineError`
+//! - `domains.units_affine.float_core` / `float_exact`: exact RNTE rounding & error-free float cmp
+//! - `domains.units_affine.bigfloat` / `bigfloat_trans`: 160-bit `BigFloat` & `BaseExpansion` eval
+//! - `domains.units_affine.log_ops`: all 6 normative logarithmic unit operator rules
+//! - `domains.units_affine.point_ops`: all $O(1)$ affine point unit operator rules
+//! - `domains.units_affine.treap` / `shortest` / `print_core` / `print`: canonical printing & index
+//! - `domains.units_affine.convert_types` / `convert_log` / `convert`: `.to(t)` & implicit rescaling
+//! - `domains.units_affine.cmp` / `cmp_eval`: exact cross-unit comparison planning & evaluation
+
+import domains.units.base_exp.{BaseExpansion};
+
+import domains.units.ext_intern.{CanonF32, CanonF64, StringInterner};
+
+import domains.units.ext_num.{Ordering};
+
+import domains.units.ext_rat.{Rat};
+
+import domains.units.registry.{UnitRegistry};
+
+import domains.units.types.{Unit};
+
+import domains.units_affine.cmp.{CmpPlanResult, CrossUnitCmpPlan, plan_cross_unit_cmp};
+
+import domains.units_affine.cmp_eval.{CmpEvalResult, eval_cross_unit_cmp};
+
+import domains.units_affine.convert.{plan_implicit_rescale};
+
+import domains.units_affine.convert_apply.{apply_conversion};
+
+import domains.units_affine.convert_explicit.{plan_explicit_conversion};
+
+import domains.units_affine.convert_types.{
+  ApplyResult,
+  ConversionPlan,
+  ConversionPlanResult,
+  RescalePlanResult,
+};
+
+import domains.units_affine.float_core.{rat_to_f32_exact, rat_to_f64_exact};
+
+import domains.units_affine.float_exact.{
+  cmp_float_affine_f32,
+  cmp_float_affine_f64,
+  cmp_float_scaled_f32,
+  cmp_float_scaled_f64,
+  eval_expansion_factor_f32,
+  eval_expansion_factor_f64,
+};
+
+import domains.units_affine.log_ops.{LogOpResult, LogUnitOp, check_log_op};
+
+import domains.units_affine.point_ops.{
+  AffinePointOp,
+  PointOpResult,
+  PointShiftResult,
+  check_point_op,
+  check_point_shift,
+};
+
+import domains.units_affine.print.{format_diagnostic_unit};
+
+import domains.units_affine.print_core.{
+  format_diagnostic_bytes,
+  format_interpolated_unit,
+  print_canonical_base_form,
+};
+
+import domains.units_affine.shortest.{shortest_index_build, shortest_index_query};
+
+import domains.units_affine.shortest_types.{ShortestForm, ShortestUnitIndex};
+
+import domains.units_affine.types.{CmpKind, ConstNumericVal, NumericKind, OptConstVal, OptIntBounds, OptUnit};
+
+/// Facade entry for exact RNTE `Rat -> CanonF64` conversion (`§4.9`).
+///
+/// ## Params
+/// - [r]: Arbitrary exact rational.
+///
+/// ## Returns
+/// Bit-exact `CanonF64`.
+ua_rat_to_f64_exact(r: Rat) -> CanonF64 = rat_to_f64_exact(r);
+
+/// Facade entry for exact RNTE `Rat -> CanonF32` conversion (`§4.9`).
+///
+/// ## Params
+/// - [r]: Arbitrary exact rational.
+///
+/// ## Returns
+/// Bit-exact `CanonF32`.
+ua_rat_to_f32_exact(r: Rat) -> CanonF32 = rat_to_f32_exact(r);
+
+/// Facade entry for single-rounded 160-bit symbolic scale evaluation to `CanonF64` (`§4.9`).
+///
+/// ## Params
+/// - [ratio_exp]: Dimensionless `BaseExpansion`.
+///
+/// ## Returns
+/// Single-rounded `CanonF64`.
+ua_eval_expansion_factor_f64(ratio_exp: BaseExpansion) -> CanonF64 = eval_expansion_factor_f64(ratio_exp);
+
+/// Facade entry for single-rounded 160-bit symbolic scale evaluation to `CanonF32` (`§4.9`).
+///
+/// ## Params
+/// - [ratio_exp]: Dimensionless `BaseExpansion`.
+///
+/// ## Returns
+/// Single-rounded `CanonF32`.
+ua_eval_expansion_factor_f32(ratio_exp: BaseExpansion) -> CanonF32 = eval_expansion_factor_f32(ratio_exp);
+
+/// Facade entry for exact scaled binary64 comparison $x \cdot p$ vs $y \cdot q$ (`§4.11`).
+///
+/// ## Params
+/// - [x]: Left binary64 operand.
+/// - [p]: Positive integer scale for [x].
+/// - [y]: Right binary64 operand.
+/// - [q]: Positive integer scale for [y].
+///
+/// ## Returns
+/// Exact `Ordering` or [#none] on NaN.
+ua_cmp_float_scaled_f64(x: CanonF64, p: int, y: CanonF64, q: int) -> Ordering | #none = cmp_float_scaled_f64(
+  x,
+  p,
+  y,
+  q,
+);
+
+/// Facade entry for exact scaled binary32 comparison $x \cdot p$ vs $y \cdot q$ (`§4.11`).
+///
+/// ## Params
+/// - [x]: Left binary32 operand.
+/// - [p]: Positive integer scale for [x].
+/// - [y]: Right binary32 operand.
+/// - [q]: Positive integer scale for [y].
+///
+/// ## Returns
+/// Exact `Ordering` or [#none] on NaN.
+ua_cmp_float_scaled_f32(x: CanonF32, p: int, y: CanonF32, q: int) -> Ordering | #none = cmp_float_scaled_f32(
+  x,
+  p,
+  y,
+  q,
+);
+
+/// Facade entry for exact affine binary64 comparison $x s_1 + o_1$ vs $y s_2 + o_2$ (`§4.10`).
+///
+/// ## Params
+/// - [x]: Left binary64 reading.
+/// - [s1]: Left rational scale.
+/// - [o1]: Left rational offset.
+/// - [y]: Right binary64 reading.
+/// - [s2]: Right rational scale.
+/// - [o2]: Right rational offset.
+///
+/// ## Returns
+/// Exact `Ordering` or [#none] on NaN.
+ua_cmp_float_affine_f64(x: CanonF64, s1: Rat, o1: Rat, y: CanonF64, s2: Rat, o2: Rat) -> Ordering
+  | #none = cmp_float_affine_f64(x, s1, o1, y, s2, o2);
+
+/// Facade entry for exact affine binary32 comparison $x s_1 + o_1$ vs $y s_2 + o_2$ (`§4.10`).
+///
+/// ## Params
+/// - [x]: Left binary32 reading.
+/// - [s1]: Left rational scale.
+/// - [o1]: Left rational offset.
+/// - [y]: Right binary32 reading.
+/// - [s2]: Right rational scale.
+/// - [o2]: Right rational offset.
+///
+/// ## Returns
+/// Exact `Ordering` or [#none] on NaN.
+ua_cmp_float_affine_f32(x: CanonF32, s1: Rat, o1: Rat, y: CanonF32, s2: Rat, o2: Rat) -> Ordering
+  | #none = cmp_float_affine_f32(x, s1, o1, y, s2, o2);
+
+/// Facade entry for logarithmic unit operator checking (`§4.12`).
+///
+/// ## Params
+/// - [op]: Logarithmic operation.
+/// - [lhs]: Left operand unit.
+/// - [rhs]: Optional right operand wrapper.
+///
+/// ## Returns
+/// `LogOpResult`.
+ua_check_log_op(op: LogUnitOp, lhs: Unit, rhs: OptUnit) -> LogOpResult = check_log_op(op, lhs, rhs);
+
+/// Facade entry for $O(1)$ affine point unit operator checking (`§4.10`).
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [op]: Affine point operation.
+/// - [lhs]: Left operand unit.
+/// - [rhs]: Optional right operand wrapper.
+///
+/// ## Returns
+/// `PointOpResult`.
+ua_check_point_op(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  op: AffinePointOp,
+  lhs: Unit,
+  rhs: OptUnit,
+) -> PointOpResult = check_point_op(reg, interner, op, lhs, rhs);
+
+/// Facade entry for `reading +- difference` affine shift checking (`§4.10.2`).
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [reading]: Affine point reading unit.
+/// - [diff]: Linear difference unit.
+///
+/// ## Returns
+/// `PointShiftResult`.
+ua_check_point_shift(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  reading: Unit,
+  diff: Unit,
+) -> PointShiftResult = check_point_shift(reg, interner, reading, diff);
+
+/// Facade entry for implicit lossless argument rescale planning (`§4.7`).
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [src_unit]: Source argument unit.
+/// - [dst_unit]: Destination parameter unit.
+/// - [numeric_kind]: Scalar numeric kind.
+/// - [const_val]: Optional compile-time constant argument.
+/// - [dst_is_assumed_units]: `true` for `assumedUnits(...)`.
+/// - [dst_is_unit_var]: `true` for polymorphic unit variable parameter.
+///
+/// ## Returns
+/// `RescalePlanResult`.
+ua_plan_implicit_rescale(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  src_unit: Unit,
+  dst_unit: Unit,
+  numeric_kind: NumericKind,
+  const_val: OptConstVal,
+  dst_is_assumed_units: bool,
+  dst_is_unit_var: bool,
+) -> RescalePlanResult = plan_implicit_rescale(
+  reg,
+  interner,
+  src_unit,
+  dst_unit,
+  numeric_kind,
+  const_val,
+  dst_is_assumed_units,
+  dst_is_unit_var,
+);
+
+/// Facade entry for explicit `.to(t)` conversion planning (`§4.9`, `§4.10`, `§4.12.6`).
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [src_unit]: Source unit.
+/// - [dst_unit]: Destination unit.
+/// - [numeric_kind]: Scalar numeric kind.
+///
+/// ## Returns
+/// `ConversionPlanResult`.
+ua_plan_explicit_conversion(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  src_unit: Unit,
+  dst_unit: Unit,
+  numeric_kind: NumericKind,
+) -> ConversionPlanResult = plan_explicit_conversion(reg, interner, src_unit, dst_unit, numeric_kind);
+
+/// Facade entry for applying a compiled `ConversionPlan` to a concrete `ConstNumericVal`.
+///
+/// ## Params
+/// - [plan]: Compiled conversion plan.
+/// - [val]: Scalar value.
+///
+/// ## Returns
+/// `ApplyResult`.
+ua_apply_conversion(plan: ConversionPlan, val: ConstNumericVal) -> ApplyResult = apply_conversion(plan, val);
+
+/// Facade entry for exact cross-unit comparison planning (`§4.10.4`, `§4.11`).
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [lhs_unit]: Left unit.
+/// - [rhs_unit]: Right unit.
+/// - [lhs_num]: Left numeric kind.
+/// - [rhs_num]: Right numeric kind.
+/// - [int_bounds]: Optional integer bounds.
+/// - [op]: Relational comparison operator.
+///
+/// ## Returns
+/// `CmpPlanResult`.
+ua_plan_cross_unit_cmp(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  lhs_unit: Unit,
+  rhs_unit: Unit,
+  lhs_num: NumericKind,
+  rhs_num: NumericKind,
+  int_bounds: OptIntBounds,
+  op: CmpKind,
+) -> CmpPlanResult = plan_cross_unit_cmp(reg, interner, lhs_unit, rhs_unit, lhs_num, rhs_num, int_bounds, op);
+
+/// Facade entry for concrete exact cross-unit comparison evaluation (`§4.10`, `§4.11`).
+///
+/// ## Params
+/// - [plan]: Compiled comparison plan.
+/// - [lhs]: Left scalar value.
+/// - [rhs]: Right scalar value.
+/// - [op]: Relational comparison operator.
+///
+/// ## Returns
+/// `CmpEvalResult`.
+ua_eval_cross_unit_cmp(
+  plan: CrossUnitCmpPlan,
+  lhs: ConstNumericVal,
+  rhs: ConstNumericVal,
+  op: CmpKind,
+) -> CmpEvalResult = eval_cross_unit_cmp(plan, lhs, rhs, op);
+
+/// Facade entry for building the $O(\sum s \log s)$ `ShortestUnitIndex` (`§4.13`).
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+///
+/// ## Returns
+/// Populated `ShortestUnitIndex`.
+ua_build_shortest_index(reg: UnitRegistry) -> ShortestUnitIndex = shortest_index_build(reg);
+
+/// Facade entry for querying single-alias shortest forms in $O(d \log d)$ time (`§4.13`).
+///
+/// ## Params
+/// - [index]: Built shortest-form index.
+/// - [unit]: Target unit.
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Strictly shorter `ShortestForm`, or [#none].
+ua_query_shortest(
+  index: ShortestUnitIndex,
+  unit: Unit,
+  reg: UnitRegistry,
+  interner: StringInterner,
+) -> ShortestForm | #none = shortest_index_query(index, unit, reg, interner);
+
+/// Facade entry for canonical base-form unit printing (`§4.13`).
+///
+/// ## Params
+/// - [unit]: Resolved unit.
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Canonical base-form string.
+ua_print_canonical_base_form(
+  unit: Unit,
+  reg: UnitRegistry,
+  interner: StringInterner,
+) -> Utf8String = print_canonical_base_form(unit, reg, interner);
+
+/// Facade entry for diagnostic unit printing with shortest-form parenthetical (`§4.13`).
+///
+/// ## Params
+/// - [unit]: Resolved unit.
+/// - [index]: Built shortest-form index.
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Diagnostic unit string.
+ua_format_diagnostic_unit(
+  unit: Unit,
+  index: ShortestUnitIndex,
+  reg: UnitRegistry,
+  interner: StringInterner,
+) -> Utf8String = format_diagnostic_unit(unit, index, reg, interner);
+
+/// Facade entry for diagnostic byte printing (`§4.13`).
+///
+/// ## Params
+/// - [bytes]: Signed exact integer byte count.
+///
+/// ## Returns
+/// Diagnostic byte string.
+ua_format_diagnostic_bytes(bytes: int) -> Utf8String = format_diagnostic_bytes(bytes);
+
+/// Facade entry for SI Brochure §5.4.3 string interpolation formatting (`§4.13`).
+///
+/// ## Params
+/// - [num_text]: Pre-formatted scalar text.
+/// - [unit]: Resolved unit.
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Interpolated scalar+unit string.
+ua_format_interpolated_unit(
+  num_text: Utf8String,
+  unit: Unit,
+  reg: UnitRegistry,
+  interner: StringInterner,
+) -> Utf8String = format_interpolated_unit(num_text, unit, reg, interner);

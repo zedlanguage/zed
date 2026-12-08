@@ -1,0 +1,139 @@
+//! Catalog Entry 9: verified `@injective` function calls and proven or `#transactional` `unique` field
+//! projections.
+//!
+//! Mirrors `crates/zed-domains/src/injective/facet.rs` in pure `SyntaxMode::DotAssign` Zed without circular
+//! module imports by accepting the recursive checker callback `check_fn`.
+
+import domains.injective.types.{
+  CheckMode,
+  EdgeInvertibility,
+  FacetProofGrade,
+  InjectivityOutcome,
+  InjectivityRefusal,
+  InjectivityWitness,
+  KeyDomain,
+  KeyExpr,
+  edge_invertibility_meet,
+  facet_grade_is_proof_grade,
+  facet_grade_name,
+  injectivity_catalog_version,
+};
+
+import domains.injective.types_ops.{opt_domain_refusal_none};
+
+/// Checks Catalog Entry 9 (`@injective` verified function call).
+///
+/// Requires [grade] to meet proof grade (`#axiom | #checkedExhaustive | #proved`) and checks injectivity of
+/// the argument expression tuple via `check_fn`.
+///
+/// ## Params
+/// - [target_id]: Target callable identifier.
+/// - [args]: Argument key expressions passed to the callee.
+/// - [grade]: Evidence grade of the `@injective` facet claim.
+/// - [bijective]: `true` when the callee is also proved bijective.
+/// - [domains]: Full source coordinate domains.
+/// - [active]: Active non-singleton coordinate indices.
+/// - [mode]: Active `CheckMode`.
+/// - `check_fn`: Recursive active-expression checker callback.
+///
+/// ## Returns
+/// Proven `#verifiedFacet` witness, lifted collision with opaque shared output, or refusal.
+check_verified_call(
+  target_id: int,
+  args: [KeyExpr],
+  grade: FacetProofGrade,
+  bijective: bool,
+  domains: [KeyDomain],
+  active: [int],
+  mode: CheckMode,
+  check_fn: (KeyExpr, [KeyDomain], [int], CheckMode) -> InjectivityOutcome,
+) -> InjectivityOutcome = if !facet_grade_is_proof_grade(grade) {
+  #refused(
+    refusal: InjectivityRefusal(
+      nearest_entry: #verifiedFacet,
+      domain_refusal: opt_domain_refusal_none(),
+      reason: "`@injective` claim has grade `" ++ facet_grade_name(grade) ++ "`, below required proof grade",
+      repair_hint: "prove `@injective` via `proof { ... }`, widen with `.group(...)`, or reduce with `><`",
+    ),
+  )
+} else {
+  arg_expr: KeyExpr = if args.len() == 1 { args[0] else #outOfBounds -> #tuple(elems: args) } else {
+    #tuple(elems: args)
+  };
+  match check_fn(arg_expr, domains, active, mode) {
+    #proven(sub) -> {
+      call_inv: EdgeInvertibility = if bijective then #bijective else #injective;
+      #proven(
+        witness: InjectivityWitness(
+          catalog_version: injectivity_catalog_version(),
+          entry: #verifiedFacet,
+          invertibility: edge_invertibility_meet(sub.invertibility, call_inv),
+          requires_collision_atom: sub.requires_collision_atom,
+          sub_witnesses: [sub],
+          detail: #dVerifiedCall(target_id:, grade:),
+        ),
+      )
+    },
+    #collision(col) -> #collision(col: col with { shared_output = #wOpaqueVal }),
+    #refused(refusal) -> #refused(refusal:),
+  }
+};
+
+/// Checks Catalog Entry 9 (proven or `#transactional` `unique` struct field projection).
+///
+/// Requires [active] to consist solely of [receiver_coord], and either proof-grade evidence or
+/// `#transactional` status (which sets `requires_collision_atom = true` and tier `#backlinked` when below
+/// proof grade).
+///
+/// ## Params
+/// - [field_id]: Field identifier.
+/// - [receiver_coord]: Coordinate index holding the receiver struct/record.
+/// - [grade]: Evidence grade of the `unique` claim.
+/// - [transactional]: `true` for `#transactional` store unique constraints.
+/// - [active]: Active non-singleton coordinate indices.
+///
+/// ## Returns
+/// Proven `#verifiedFacet` witness or deterministic refusal.
+check_unique_field(
+  field_id: int,
+  receiver_coord: int,
+  grade: FacetProofGrade,
+  transactional: bool,
+  active: [int],
+) -> InjectivityOutcome {
+  a0 = active[0] else #outOfBounds -> -1;
+  if active.len() != 1 || a0 != receiver_coord {
+    #refused(
+      refusal: InjectivityRefusal(
+        nearest_entry: #verifiedFacet,
+        domain_refusal: opt_domain_refusal_none(),
+        reason: "unique field projection does not cover all active source coordinates",
+        repair_hint: "retain remaining source coordinates or widen with `.group(...)`",
+      ),
+    )
+  } else if facet_grade_is_proof_grade(grade) || transactional {
+    req_atom = transactional && !facet_grade_is_proof_grade(grade);
+    inv: EdgeInvertibility = if req_atom then #backlinked else #injective;
+    #proven(
+      witness: InjectivityWitness(
+        catalog_version: injectivity_catalog_version(),
+        entry: #verifiedFacet,
+        invertibility: inv,
+        requires_collision_atom: req_atom,
+        sub_witnesses: [],
+        detail: #dUniqueField(field_id:, grade:, transactional:),
+      ),
+    )
+  } else {
+    #refused(
+      refusal: InjectivityRefusal(
+        nearest_entry: #verifiedFacet,
+        domain_refusal: opt_domain_refusal_none(),
+        reason: "`unique` field claim has grade `"
+          ++ facet_grade_name(grade)
+          ++ "`, below required proof grade",
+        repair_hint: "prove the `unique` invariant, mark `#transactional`, or widen with `.group(...)`",
+      ),
+    )
+  }
+}

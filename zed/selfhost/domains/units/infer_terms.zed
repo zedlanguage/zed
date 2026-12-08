@@ -1,0 +1,296 @@
+//! Linear unit expressions ([UnitTerm]), equality constraints ([UnitConstraint]), and most-general solutions
+//! ([UnitSolution]) for polymorphic unit inference (`§4.1`).
+//!
+//! Mirrors `crates/zed-domains/src/units/infer.rs` (lines 19–157, 409–465), split from `infer.zed` and
+//! `infer_solve.zed` so every module stays strictly below 500 LOC.
+
+import domains.units.ext_rat.{
+  Rat,
+  rat_add,
+  rat_from_int,
+  rat_is_one,
+  rat_is_zero,
+  rat_mul,
+  rat_new,
+  rat_one,
+  rat_zero,
+};
+
+import domains.units.types.{UnitAxisId, UnitError, UnitVarId};
+
+import domains.units.vec.{UnitVec, UnitVecEntry, uvec_add_scaled, uvec_one, uvec_pow};
+
+/// One non-zero `(var, coeff)` pair inside a canonical sorted sparse [UnitTerm] or row.
+///
+/// ## Fields
+/// - [var]: Polymorphic unit variable identifier.
+/// - [coeff]: Strictly non-zero rational coefficient on [var].
+struct VarCoeff { var: UnitVarId, coeff: Rat }
+
+/// Linear unit expression $\sum c_j v_j + \text{known}$ over unit variables and concrete axes.
+///
+/// ## Fields
+/// - [vars]: Strictly ascending-by-`var.raw` sparse non-zero [VarCoeff] terms.
+/// - [known]: Concrete exponent vector in $\mathbb{Q}^n$.
+struct UnitTerm { vars: [VarCoeff], known: UnitVec }
+
+/// Linear equality constraint `lhs == rhs` between two [UnitTerm] values.
+///
+/// ## Fields
+/// - [lhs]: Left-hand unit term.
+/// - [rhs]: Right-hand unit term.
+struct UnitConstraint { lhs: UnitTerm, rhs: UnitTerm }
+
+/// Exact most-general solution of a linear unit constraint system (`§4.1`).
+///
+/// ## Fields
+/// - [subst]: Substitution for each `UnitVarId(i)` in `0..var_count`.
+/// - [free_vars]: Sorted free unit variables forming the kernel basis.
+struct UnitSolution { subst: [UnitTerm], free_vars: [UnitVarId] }
+
+/// Dimensionless constant unit term `1`.
+///
+/// ## Returns
+/// Empty-vars, dimensionless [UnitTerm].
+uterm_one() -> UnitTerm = UnitTerm(vars: [], known: uvec_one());
+
+/// Single polymorphic unit variable $v^1$.
+///
+/// ## Params
+/// - [v]: Polymorphic unit variable identifier.
+///
+/// ## Returns
+/// Unit term representing `v^1`.
+uterm_var(v: UnitVarId) -> UnitTerm = UnitTerm(vars: [VarCoeff(var: v, coeff: rat_one())], known: uvec_one());
+
+/// Concrete known unit vector with zero free variables.
+///
+/// ## Params
+/// - [known]: Concrete exponent vector.
+///
+/// ## Returns
+/// Concrete [UnitTerm].
+uterm_known(known: UnitVec) -> UnitTerm = UnitTerm(vars: [], known:);
+
+/// Looks up the rational coefficient of [target] in strictly sorted [lhs] via binary search in
+/// $O(\log |\text{lhs}|)$ time.
+///
+/// ## Params
+/// - [lhs]: Sorted sparse variable coefficient vector.
+/// - [target]: Unit variable to query.
+///
+/// ## Returns
+/// Rational coefficient, or [#none] when [target] is absent.
+find_var_coeff(lhs: [VarCoeff], target: UnitVarId) -> Rat | #none {
+  dummy = VarCoeff(var: UnitVarId(raw: -1), coeff: rat_zero());
+  st = loop {
+    initial lo = 0;
+    initial hi = lhs.len();
+    initial .found = false;
+    initial .val = rat_zero();
+    while lo < hi && !found;
+    mid = (lo + hi) div 2;
+    e = lhs[mid] else #outOfBounds -> dummy;
+    if e.var.raw == target.raw {
+      found' = true;
+      val' = e.coeff;
+    } else if e.var.raw < target.raw {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  };
+  if st.found then st.val else #none
+}
+
+/// Two-pointer exact sparse linear combination `lhs + scale * rhs` over sorted `[VarCoeff]` vectors in
+/// $O(|\text{lhs}| + |\text{rhs}|)$ time, dropping cancelled zeros.
+///
+/// ## Params
+/// - [lhs]: Sorted left sparse variable terms.
+/// - [rhs]: Sorted right sparse variable terms.
+/// - [scale]: Rational multiplier applied to [rhs].
+///
+/// ## Returns
+/// Canonical strictly sorted non-zero `[VarCoeff]`.
+add_scaled_vars(lhs: [VarCoeff], rhs: [VarCoeff], scale: Rat) -> [VarCoeff] = if rat_is_zero(scale)
+  || rhs.len() == 0 { lhs } else {
+  nl = lhs.len();
+  nr = rhs.len();
+  dummy = VarCoeff(var: UnitVarId(raw: 0), coeff: rat_zero());
+  st = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [VarCoeff] = [];
+    while i < nl && j < nr;
+    le = lhs[i] else #outOfBounds -> dummy;
+    re = rhs[j] else #outOfBounds -> dummy;
+    if le.var.raw < re.var.raw {
+      out' = out.push(le);
+      i' = i + 1;
+    } else if le.var.raw > re.var.raw {
+      out' = out.push(VarCoeff(var: re.var, coeff: rat_mul(re.coeff, scale)));
+      j' = j + 1;
+    } else {
+      sum = rat_add(le.coeff, rat_mul(re.coeff, scale));
+      if !rat_is_zero(sum) {
+        out' = out.push(VarCoeff(var: le.var, coeff: sum));
+      };
+      i' = i + 1;
+      j' = j + 1;
+    };
+  };
+  tail_l = loop {
+    initial k = st.i;
+    initial .out = st.out;
+    while k < nl;
+    out' = out.push(lhs[k] else #outOfBounds -> dummy);
+    k' = k + 1;
+  }.out;
+  loop {
+    initial k = st.j;
+    initial .out = tail_l;
+    while k < nr;
+    re = rhs[k] else #outOfBounds -> dummy;
+    out' = out.push(VarCoeff(var: re.var, coeff: rat_mul(re.coeff, scale)));
+    k' = k + 1;
+  }.out
+};
+
+/// Exact affine combination `lhs + scale * rhs` in $\mathbb{Q}^V \oplus \mathbb{Q}^n$.
+///
+/// ## Params
+/// - [lhs]: Base unit term.
+/// - [rhs]: Scaled unit term.
+/// - [scale]: Rational multiplier applied to [rhs].
+///
+/// ## Returns
+/// Canonical combined [UnitTerm].
+uterm_add_scaled(lhs: UnitTerm, rhs: UnitTerm, scale: Rat) -> UnitTerm = if rat_is_zero(scale) { lhs } else {
+  UnitTerm(
+    vars: add_scaled_vars(lhs.vars, rhs.vars, scale),
+    known: uvec_add_scaled(lhs.known, rhs.known, scale),
+  )
+};
+
+/// Product `lhs * rhs` (vector addition in $\mathbb{Q}^V \oplus \mathbb{Q}^n$).
+///
+/// ## Params
+/// - [lhs]: Left factor.
+/// - [rhs]: Right factor.
+///
+/// ## Returns
+/// Product [UnitTerm].
+uterm_mul(lhs: UnitTerm, rhs: UnitTerm) -> UnitTerm = uterm_add_scaled(lhs, rhs, rat_one());
+
+/// Quotient `lhs / rhs` (vector subtraction in $\mathbb{Q}^V \oplus \mathbb{Q}^n$).
+///
+/// ## Params
+/// - [lhs]: Numerator term.
+/// - [rhs]: Denominator term.
+///
+/// ## Returns
+/// Quotient [UnitTerm].
+uterm_div(lhs: UnitTerm, rhs: UnitTerm) -> UnitTerm = uterm_add_scaled(lhs, rhs, rat_from_int(-1));
+
+/// Power `t ^ exp` (scalar multiplication by [exp]).
+///
+/// ## Params
+/// - [t]: Base unit term.
+/// - [exp]: Rational exponent.
+///
+/// ## Returns
+/// Scaled [UnitTerm].
+uterm_pow(t: UnitTerm, exp: Rat) -> UnitTerm = if rat_is_zero(exp) { uterm_one() } else if rat_is_one(exp) {
+  t
+} else {
+  dummy = VarCoeff(var: UnitVarId(raw: 0), coeff: rat_zero());
+  vars = loop i {
+    initial .acc: [VarCoeff] = [];
+    while i < t.vars.len();
+    e = t.vars[i] else #outOfBounds -> dummy;
+    acc' = acc.push(VarCoeff(var: e.var, coeff: rat_mul(e.coeff, exp)));
+  }.acc;
+  UnitTerm(vars:, known: uvec_pow(t.known, exp))
+};
+
+/// Square root `t ^ (1/2)`.
+///
+/// ## Params
+/// - [t]: Radicand unit term.
+///
+/// ## Returns
+/// Square-root [UnitTerm].
+uterm_sqrt(t: UnitTerm) -> UnitTerm {
+  half = rat_new(1, 2) else _ -> rat_zero();
+  uterm_pow(t, half)
+}
+
+/// Returns `true` iff [t] contains zero remaining free unit variables.
+///
+/// ## Params
+/// - [t]: Unit term.
+///
+/// ## Returns
+/// `t.vars.len() == 0`.
+uterm_is_concrete(t: UnitTerm) -> bool = t.vars.len() == 0;
+
+/// Constructs an equality constraint `lhs == rhs`.
+///
+/// ## Params
+/// - [lhs]: Left-hand term.
+/// - [rhs]: Right-hand term.
+///
+/// ## Returns
+/// [UnitConstraint].
+uconstraint_eq(lhs: UnitTerm, rhs: UnitTerm) -> UnitConstraint = UnitConstraint(lhs:, rhs:);
+
+/// Returns the resolved [UnitTerm] for variable [v], or [#none] if out of bounds.
+///
+/// ## Params
+/// - [sol]: Unit solution.
+/// - [v]: Unit variable identifier.
+///
+/// ## Returns
+/// Resolved [UnitTerm] or [#none].
+usol_get(sol: UnitSolution, v: UnitVarId) -> UnitTerm | #none = if v.raw < 0 || v.raw >= sol.subst.len() {
+  #none
+} else { sol.subst[v.raw] else #outOfBounds -> #none };
+
+/// Applies substitution [sol] to an arbitrary [UnitTerm].
+///
+/// ## Params
+/// - [sol]: Solved unit substitution.
+/// - [term]: Arbitrary unit term.
+///
+/// ## Returns
+/// Substituted canonical [UnitTerm].
+usol_apply(sol: UnitSolution, term: UnitTerm) -> UnitTerm {
+  dummy = VarCoeff(var: UnitVarId(raw: 0), coeff: rat_zero());
+  loop i {
+    initial .out = uterm_known(term.known);
+    while i < term.vars.len();
+    e = term.vars[i] else #outOfBounds -> dummy;
+    sub = match usol_get(sol, e.var) { #none -> uterm_var(e.var), s -> s };
+    out' = uterm_add_scaled(out, sub, e.coeff);
+  }.out
+}
+
+/// Constructs a `#dimensionMismatch` diagnostic with the exact conflicting axis list.
+///
+/// ## Params
+/// - [mismatch]: Non-zero residual exponent vector (`0 = mismatch`).
+/// - [constraint_index]: Originating constraint index where inconsistency emerged.
+///
+/// ## Returns
+/// `#dimensionMismatch` `UnitError`.
+mismatch_err(mismatch: UnitVec, constraint_index: int) -> UnitError {
+  dummy = UnitVecEntry(axis: 0, exp: rat_zero());
+  mismatch_axes = loop i {
+    initial .acc: [UnitAxisId] = [];
+    while i < mismatch.entries.len();
+    e = mismatch.entries[i] else #outOfBounds -> dummy;
+    acc' = acc.push(UnitAxisId(raw: e.axis));
+  }.acc;
+  #dimensionMismatch(mismatch:, mismatch_axes:, constraint_index:)
+}

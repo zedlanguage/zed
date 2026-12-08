@@ -1,0 +1,260 @@
+//! Canonical reduced exact rational arithmetic ([Rat]) matching `crates/zed-num/src/rat.rs`.
+//!
+//! Split from `ext_num.zed` so every module stays comfortably below the 500 LOC ceiling.
+//!
+//! Invariants:
+//! - Every [Rat] satisfies $\text{den} > 0$ and $\gcd(|\text{num}|, \text{den}) = 1$.
+//! - Zero is uniquely represented as `Rat(num: 0, den: 1)`.
+
+import domains.units.ext_num.{Ordering, ceil_div, floor_div, gcd, int_cmp, int_pow_checked, int_to_dec};
+
+/// Canonical reduced exact rational number $\text{num} / \text{den}$.
+///
+/// ## Fields
+/// - [num]: Signed integer numerator.
+/// - [den]: Strictly positive integer denominator ($\text{den} > 0$, $\gcd(|\text{num}|, \text{den}) = 1$).
+struct Rat { num: int, den: int }
+
+/// Canonical rational zero $0/1$.
+///
+/// ## Returns
+/// `Rat(num: 0, den: 1)`.
+rat_zero() -> Rat = Rat(num: 0, den: 1);
+
+/// Canonical rational one $1/1$.
+///
+/// ## Returns
+/// `Rat(num: 1, den: 1)`.
+rat_one() -> Rat = Rat(num: 1, den: 1);
+
+/// Lifts an exact integer [n] into a canonical [Rat] $n/1$.
+///
+/// ## Params
+/// - [n]: Integer value.
+///
+/// ## Returns
+/// `Rat(num: n, den: 1)`.
+rat_from_int(n: int) -> Rat = Rat(num: n, den: 1);
+
+/// Constructs a canonical reduced [Rat] from [num] and [den].
+///
+/// ## Params
+/// - [num]: Raw integer numerator.
+/// - [den]: Non-zero integer denominator.
+///
+/// ## Returns
+/// Reduced [Rat] with positive denominator and coprime components.
+///
+/// ## Fails
+/// - [#divByZero]: When [den] is zero.
+rat_new(num: int, den: int) -> Rat | #divByZero = if den == 0 { #divByZero } else if num == 0 {
+  Rat(num: 0, den: 1)
+} else {
+  // Flip signs when denominator is negative, then divide both by `gcd(|num|, |den|)`.
+  sn = if den < 0 then -num else num;
+  sd = if den < 0 then -den else den;
+  g = gcd(sn, sd);
+  rn = floor_div(sn, g) else _ -> sn;
+  rd = floor_div(sd, g) else _ -> sd;
+  Rat(num: rn, den: rd)
+};
+
+/// Returns `true` iff [r] equals zero.
+///
+/// ## Params
+/// - [r]: Canonical rational.
+///
+/// ## Returns
+/// `r.num == 0`.
+rat_is_zero(r: Rat) -> bool = r.num == 0;
+
+/// Returns `true` iff [r] equals one.
+///
+/// ## Params
+/// - [r]: Canonical rational.
+///
+/// ## Returns
+/// `r.num == 1 && r.den == 1`.
+rat_is_one(r: Rat) -> bool = r.num == 1 && r.den == 1;
+
+/// Returns `true` iff $r > 0$.
+///
+/// ## Params
+/// - [r]: Canonical rational.
+///
+/// ## Returns
+/// `r.num > 0`.
+rat_is_pos(r: Rat) -> bool = r.num > 0;
+
+/// Returns `true` iff $r < 0$.
+///
+/// ## Params
+/// - [r]: Canonical rational.
+///
+/// ## Returns
+/// `r.num < 0`.
+rat_is_neg(r: Rat) -> bool = r.num < 0;
+
+/// Returns `true` iff [r] is an exact integer ($\text{den} = 1$).
+///
+/// ## Params
+/// - [r]: Canonical rational.
+///
+/// ## Returns
+/// `r.den == 1`.
+rat_is_int(r: Rat) -> bool = r.den == 1;
+
+/// Exact negation $-r$.
+///
+/// ## Params
+/// - [r]: Canonical rational.
+///
+/// ## Returns
+/// Negated canonical [Rat].
+rat_neg(r: Rat) -> Rat = Rat(num: -r.num, den: r.den);
+
+/// Exact absolute value $|r|$.
+///
+/// ## Params
+/// - [r]: Canonical rational.
+///
+/// ## Returns
+/// Non-negative canonical [Rat].
+rat_abs(r: Rat) -> Rat = Rat(num: abs(r.num), den: r.den);
+
+/// Exact equality $a = b$ over canonical rationals.
+///
+/// ## Params
+/// - [a]: Left rational.
+/// - [b]: Right rational.
+///
+/// ## Returns
+/// `true` iff numerators and denominators match.
+rat_eq(a: Rat, b: Rat) -> bool = a.num == b.num && a.den == b.den;
+
+/// Exact total ordering of two canonical rationals via cross-multiplication $a_n b_d \gtrless b_n a_d$.
+///
+/// ## Params
+/// - [a]: Left rational.
+/// - [b]: Right rational.
+///
+/// ## Returns
+/// Exact `Ordering` of [a] relative to [b].
+rat_cmp(a: Rat, b: Rat) -> Ordering = int_cmp(a.num * b.den, b.num * a.den);
+
+/// Exact rational addition $a + b$.
+///
+/// ## Params
+/// - [a]: Left addend.
+/// - [b]: Right addend.
+///
+/// ## Returns
+/// Canonical reduced sum $a + b$.
+rat_add(a: Rat, b: Rat) -> Rat = rat_new(a.num * b.den + b.num * a.den, a.den * b.den) else _ -> rat_zero();
+
+/// Exact rational subtraction $a - b$.
+///
+/// ## Params
+/// - [a]: Minuend.
+/// - [b]: Subtrahend.
+///
+/// ## Returns
+/// Canonical reduced difference $a - b$.
+rat_sub(a: Rat, b: Rat) -> Rat = rat_new(a.num * b.den - b.num * a.den, a.den * b.den) else _ -> rat_zero();
+
+/// Exact rational multiplication $a \cdot b$.
+///
+/// ## Params
+/// - [a]: Left factor.
+/// - [b]: Right factor.
+///
+/// ## Returns
+/// Canonical reduced product $a \cdot b$.
+rat_mul(a: Rat, b: Rat) -> Rat = rat_new(a.num * b.num, a.den * b.den) else _ -> rat_zero();
+
+/// Exact rational division $a / b$.
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Non-zero divisor.
+///
+/// ## Returns
+/// Canonical reduced quotient $a / b$.
+///
+/// ## Fails
+/// - [#divByZero]: When [b] is zero.
+rat_div(a: Rat, b: Rat) -> Rat | #divByZero = if b.num == 0 { #divByZero } else {
+  rat_new(a.num * b.den, a.den * b.num)
+};
+
+/// Exact rational reciprocal $1 / r$.
+///
+/// ## Params
+/// - [r]: Non-zero rational.
+///
+/// ## Returns
+/// Canonical reciprocal $1 / r$.
+///
+/// ## Fails
+/// - [#divByZero]: When [r] is zero.
+rat_inv(r: Rat) -> Rat | #divByZero = rat_div(rat_one(), r);
+
+/// Exact checked integer power $r^e$ (`e` may be negative for non-zero [r]), refusing with [#overflow] if
+/// either numerator or denominator exceeds [max_bits] binary bits.
+///
+/// ## Params
+/// - [r]: Rational base.
+/// - [exp]: Signed integer exponent.
+/// - [max_bits]: Maximum permitted bit-length for numerator and denominator.
+///
+/// ## Returns
+/// Canonical reduced power $r^{\text{exp}}$.
+///
+/// ## Fails
+/// - [#divByZero]: When `r == 0` and `exp < 0`.
+/// - [#overflow]: When intermediate or final numerator/denominator exceeds [max_bits] bits.
+rat_pow_checked(r: Rat, exp: int, max_bits: int) -> Rat | #divByZero | #overflow = if exp == 0 {
+  rat_one()
+} else if exp < 0 {
+  if r.num == 0 { #divByZero } else {
+    inv = rat_inv(r) else _ -> rat_zero();
+    rat_pow_checked(inv, -exp, max_bits)
+  }
+} else {
+  match int_pow_checked(r.num, exp, max_bits) {
+    #overflow -> #overflow,
+    pn -> match int_pow_checked(r.den, exp, max_bits) {
+      #overflow -> #overflow,
+      pd -> rat_new(pn, pd) else _ -> #overflow,
+    },
+  }
+};
+
+/// Exact floor $\lfloor r \rfloor$ of canonical rational [r].
+///
+/// ## Params
+/// - [r]: Canonical rational.
+///
+/// ## Returns
+/// Largest integer $\le r$.
+rat_floor(r: Rat) -> int = floor_div(r.num, r.den) else _ -> 0;
+
+/// Exact ceiling $\lceil r \rceil$ of canonical rational [r].
+///
+/// ## Params
+/// - [r]: Canonical rational.
+///
+/// ## Returns
+/// Smallest integer $\ge r$.
+rat_ceil(r: Rat) -> int = ceil_div(r.num, r.den) else _ -> 0;
+
+/// Formats [r] canonically (`"n"` when integer, `"n/d"` otherwise).
+///
+/// ## Params
+/// - [r]: Canonical rational.
+///
+/// ## Returns
+/// Canonical string representation matching Rust `Rat::Display`.
+rat_to_dec(r: Rat) -> Utf8String = if r.den == 1 then int_to_dec(r.num) else int_to_dec(r.num)
+  ++ "/"
+  ++ int_to_dec(r.den);

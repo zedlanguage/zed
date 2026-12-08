@@ -1,0 +1,207 @@
+//! Structured error, counterexample witness, and proof-obligation types for dependent tensor shapes
+//! (`design/04-05 §8.4`).
+//!
+//! Mirrors `crates/zed-domains/src/shapes.rs` (`ShapeWitness`, `ShapeProofObligation`, `ShapeError`,
+//! `RefusalKind::kind_name`, and `SizeExpr::const_nonneg`).
+
+import domains.shapes.expr.{SizeVarId, aff_const};
+
+import domains.shapes.ext_dom.{DomainRefusal, RefusalKind, refusal_non_linear};
+
+import domains.shapes.size_expr.{SizeExpr, size_display, size_from_int};
+
+/// One concrete variable assignment `(var, value)` inside a [ShapeWitness].
+///
+/// ## Fields
+/// - [var]: Size variable identifier.
+/// - [value]: Concrete integer assignment or offset observed.
+struct ShapeAssign { var: SizeVarId, value: int }
+
+/// Concrete witness explaining a shape mismatch or unsatisfiable size constraint.
+///
+/// ## Fields
+/// - [assignments]: Concrete integer assignments observed.
+/// - [detail]: Human-readable summary of the contradiction.
+struct ShapeWitness { assignments: [ShapeAssign], detail: Utf8String }
+
+/// Optional [ShapeWitness] wrapper (uniformly boxed across call boundaries).
+///
+/// ## Fields
+/// - [has]: `true` when [witness] is populated.
+/// - [witness]: Payload witness when [has] is `true`.
+struct OptShapeWitness { has: bool, witness: ShapeWitness }
+
+/// Optional `SizeExpr` wrapper (uniformly boxed across call boundaries).
+///
+/// ## Fields
+/// - [has]: `true` when [expr] is populated.
+/// - [expr]: Payload size expression when [has] is `true`.
+struct OptSizeExpr { has: bool, expr: SizeExpr }
+
+/// Constructs an absent [OptShapeWitness].
+///
+/// ## Returns
+/// Empty [OptShapeWitness].
+opt_witness_none() -> OptShapeWitness = OptShapeWitness(
+  has: false,
+  witness: ShapeWitness(assignments: [], detail: ""),
+);
+
+/// Wraps [w] into a present [OptShapeWitness].
+///
+/// ## Params
+/// - [w]: Concrete witness.
+///
+/// ## Returns
+/// Present [OptShapeWitness].
+opt_witness_some(w: ShapeWitness) -> OptShapeWitness = OptShapeWitness(has: true, witness: w);
+
+/// Constructs an absent [OptSizeExpr].
+///
+/// ## Returns
+/// Empty [OptSizeExpr].
+opt_size_none() -> OptSizeExpr = OptSizeExpr(has: false, expr: size_from_int(0));
+
+/// Wraps [e] into a present [OptSizeExpr].
+///
+/// ## Params
+/// - [e]: Size expression.
+///
+/// ## Returns
+/// Present [OptSizeExpr].
+opt_size_some(e: SizeExpr) -> OptSizeExpr = OptSizeExpr(has: true, expr: e);
+
+/// Constructs a witness with no variable assignments (constant contradiction).
+///
+/// ## Params
+/// - [detail]: Human-readable contradiction summary.
+///
+/// ## Returns
+/// [ShapeWitness] with empty assignment list.
+witness_constant(detail: Utf8String) -> ShapeWitness = ShapeWitness(assignments: [], detail:);
+
+/// Constructs a witness citing specific variable assignments.
+///
+/// ## Params
+/// - [assignments]: Concrete `(var, value)` entries.
+/// - [detail]: Human-readable summary.
+///
+/// ## Returns
+/// [ShapeWitness].
+witness_with_assignments(assignments: [ShapeAssign], detail: Utf8String) -> ShapeWitness = ShapeWitness(
+  assignments:,
+  detail:,
+);
+
+/// Structured proof obligation emitted when a shape constraint leaves the exact $O((V + E) \log V)$ affine
+/// fragment (`n * m == p` or coupled dense linear cycle).
+///
+/// ## Fields
+/// - [lhs]: Optional left-hand size expression.
+/// - [rhs]: Optional right-hand size expression.
+/// - [refusal]: Underlying deterministic `DomainRefusal`.
+/// - [obligation]: Human-readable proof obligation statement.
+struct ShapeProofObligation {
+  lhs: OptSizeExpr,
+  rhs: OptSizeExpr,
+  refusal: DomainRefusal,
+  obligation: Utf8String,
+}
+
+/// Constructs a proof obligation for a nonlinear size equality `lhs == rhs`.
+///
+/// ## Params
+/// - [lhs]: Left-hand size expression.
+/// - [rhs]: Right-hand size expression.
+/// - [detail]: Detailed refusal message.
+///
+/// ## Returns
+/// [ShapeProofObligation] wrapping `#nonLinearTerm`.
+obligation_nonlinear_eq(
+  lhs: SizeExpr,
+  rhs: SizeExpr,
+  detail: Utf8String,
+) -> ShapeProofObligation = ShapeProofObligation(
+  lhs: opt_size_some(lhs),
+  rhs: opt_size_some(rhs),
+  refusal: refusal_non_linear(detail),
+  obligation: "prove `" ++ size_display(lhs) ++ " == " ++ size_display(rhs) ++ "`",
+);
+
+/// Constructs a proof obligation wrapping an existing `DomainRefusal`.
+///
+/// ## Params
+/// - [refusal]: Deterministic refusal from UTVPI or acyclic-linear solver.
+/// - [obligation]: Human-readable obligation statement.
+///
+/// ## Returns
+/// [ShapeProofObligation].
+obligation_from_refusal(
+  refusal: DomainRefusal,
+  obligation: Utf8String,
+) -> ShapeProofObligation = ShapeProofObligation(
+  lhs: opt_size_none(),
+  rhs: opt_size_none(),
+  refusal:,
+  obligation:,
+);
+
+/// Errors produced by dependent tensor shape validation, unification, and linear-algebra shape rules
+/// (`§8.4`).
+///
+/// ## Variants
+/// - [#negativeExtent]: Static or folded axis extent is `< 0`.
+/// - [#nonIntegerExtent]: Axis extent is not an integer expression.
+/// - [#rankMismatch]: Incompatible tensor ranks for an exact-shape operation.
+/// - [#dimensionMismatch]: Exact invariant dimension mismatch on a single axis.
+/// - [#unsatConstraints]: Collected affine size constraints are unsatisfiable over `int[0..]`.
+/// - [#crossDimensionInvalid]: `cross` dimension is neither 3 nor 7 (Hurwitz's theorem).
+/// - [#rankTooLow]: Operator requires higher minimum rank.
+/// - [#nonInvertibleRank]: `inv` / `solve` / `transpose_2m` requires even rank `2m >= 2`.
+/// - [#structuralRefusal]: Deterministic structural refusal emitting a [ShapeProofObligation].
+type ShapeError = #negativeExtent(axis: int, value: int)
+  | #nonIntegerExtent(axis: int, detail: Utf8String)
+  | #rankMismatch(expected: int, actual: int, context: Utf8String)
+  | #dimensionMismatch(axis: int, lhs: Utf8String, rhs: Utf8String, witness: OptShapeWitness)
+  | #unsatConstraints(witness: ShapeWitness, detail: Utf8String)
+  | #crossDimensionInvalid(actual: Utf8String)
+  | #rankTooLow(op: Utf8String, min_rank: int, actual: int)
+  | #nonInvertibleRank(op: Utf8String, rank: int)
+  | #structuralRefusal(obligation: ShapeProofObligation);
+
+/// Constructs a validated non-negative constant extent `c >= 0` (`SizeExpr::const_nonneg`).
+///
+/// ## Params
+/// - [axis]: Zero-based axis index reported on error.
+/// - [value]: Constant integer extent.
+///
+/// ## Returns
+/// `#ok(expr:)` or `#err(err: #negativeExtent(...))`.
+size_const_nonneg(axis: int, value: int) -> #ok(expr: SizeExpr) | #err(err: ShapeError) = if value < 0 {
+  #err(err: #negativeExtent(axis:, value:))
+} else { #ok(expr: #affine(aff: aff_const(value))) };
+
+/// Returns `true` iff unit shape result [r] is `#ok` (avoids structural `==` on recursive errors).
+///
+/// ## Params
+/// - [r]: Unit shape result.
+///
+/// ## Returns
+/// `true` for `#ok`, `false` for `#err(_)`.
+shape_res_is_ok(r: #ok | #err(err: ShapeError)) -> bool = match r { #ok -> true, #err(_) -> false };
+
+/// Short human-readable label for refusal diagnostics matching `shapes.rs::RefusalKind::kind_name`.
+///
+/// ## Params
+/// - [k]: Refusal category.
+///
+/// ## Returns
+/// Canonical label (`"nonlinear-size"`, `"coupled-dense-system"`, etc.).
+shape_refusal_kind_name(k: RefusalKind) -> Utf8String = match k {
+  #nonLinearTerm -> "nonlinear-size",
+  #coupledDenseSystem -> "coupled-dense-system",
+  #modulusOverflow -> "modulus-overflow",
+  #unboundedSplit -> "unbounded-split",
+  #varOutOfBounds -> "var-out-of-bounds",
+  #invalidConstraint -> "invalid-constraint",
+};

@@ -1,0 +1,420 @@
+//! UTF-8 scalar cursor, Unicode `UnitName` letter classification, and string utilities shared by
+//! `parse_num.zed`, `parse.zed`, and `repairs.zed` (`§4.2`, `§4.4`).
+//!
+//! Split out of `parse_num.zed` so every module stays well below the 500 LOC ceiling and avoids any circular
+//! dependency between `parse.zed` and `parse_num.zed`.
+
+import domains.units.types.{UnitError};
+
+/// Decoded Unicode scalar code point and its UTF-8 byte width (`0` at EOF).
+///
+/// ## Fields
+/// - [cp]: Unicode scalar code point in `0..=0x10FFFF`, or `-1` at EOF.
+/// - [width]: Byte length (`1`..`4`) of the encoded scalar, or `0` at EOF.
+struct DecodedChar { cp: int, width: int }
+
+/// Decodes one UTF-8 scalar starting at byte offset [bpos] in [s] in $O(1)$ time.
+///
+/// ## Params
+/// - [s]: Source UTF-8 string.
+/// - [bpos]: Zero-based byte offset.
+///
+/// ## Returns
+/// [DecodedChar] with `cp == -1, width == 0` when [bpos] is out of bounds.
+utf8_decode_at(s: Utf8String, bpos: int) -> DecodedChar {
+  b0 = s.byte_at(bpos) else #outOfBounds -> -1;
+  if b0 < 0 { DecodedChar(cp: -1, width: 0) } else if b0 < 128 { DecodedChar(cp: b0, width: 1) } else if b0
+    < 224 {
+    b1 = s.byte_at(bpos + 1) else #outOfBounds -> 128;
+    DecodedChar(cp: (b0 - 192) * 64 + (b1 - 128), width: 2)
+  } else if b0 < 240 {
+    b1 = s.byte_at(bpos + 1) else #outOfBounds -> 128;
+    b2 = s.byte_at(bpos + 2) else #outOfBounds -> 128;
+    DecodedChar(cp: (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128), width: 3)
+  } else {
+    b1 = s.byte_at(bpos + 1) else #outOfBounds -> 128;
+    b2 = s.byte_at(bpos + 2) else #outOfBounds -> 128;
+    b3 = s.byte_at(bpos + 3) else #outOfBounds -> 128;
+    DecodedChar(cp: (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128), width: 4)
+  }
+}
+
+/// Converts a BMP non-surrogate code point (`0..=55295`) into a 1-char string (`""` otherwise).
+///
+/// ## Params
+/// - [cp]: Unicode scalar candidate.
+///
+/// ## Returns
+/// Single-character `Utf8String` or `""`.
+local cp_to_bmp(cp: int) -> Utf8String = if cp >= 0 && cp <= 55295 then from_codepoint(cp) else "";
+
+/// Converts a high-BMP or supplementary scalar (`57344..=1114111`) into a 1-char string.
+///
+/// ## Params
+/// - [cp]: Unicode scalar candidate.
+///
+/// ## Returns
+/// Single-character `Utf8String` or `""`.
+local cp_to_supp(cp: int) -> Utf8String = if cp >= 57344 && cp <= 1114111 then from_codepoint(cp) else "";
+
+/// Converts a Unicode scalar code point [cp] into a single-character `Utf8String`.
+///
+/// ## Params
+/// - [cp]: Unicode scalar code point.
+///
+/// ## Returns
+/// Single-character `Utf8String`, or `""` if [cp] is outside valid Unicode scalar ranges.
+cp_to_str(cp: int) -> Utf8String = if cp >= 0 && cp <= 55295 then cp_to_bmp(cp) else cp_to_supp(cp);
+
+/// Dual byte/char cursor over a `UnitText` string matching Rust `parse::Cursor`.
+///
+/// Tracks both [byte_pos] (for $O(1)$ UTF-8 peeking) and [char_pos] (for exact `Utf8String.slice` extraction
+/// without re-scanning from index 0).
+///
+/// ## Fields
+/// - [input]: Original full `UnitText` string.
+/// - [byte_pos]: Current UTF-8 byte offset (`0..=byte_len`).
+/// - [char_pos]: Current Unicode scalar index (`0..=char_len`).
+/// - [byte_len]: Total UTF-8 byte length of [input].
+/// - [char_len]: Total Unicode scalar count of [input].
+struct Cursor { input: Utf8String, byte_pos: int, char_pos: int, byte_len: int, char_len: int }
+
+/// Initializes a [Cursor] at position `0` of [input].
+///
+/// ## Params
+/// - [input]: Source `UnitText` string.
+///
+/// ## Returns
+/// Fresh [Cursor] positioned at the start of [input].
+cur_new(input: Utf8String) -> Cursor = Cursor(
+  input:,
+  byte_pos: 0,
+  char_pos: 0,
+  byte_len: input.byte_len(),
+  char_len: input.len(),
+);
+
+/// Returns `true` iff [cur] has reached or passed the end of its input.
+///
+/// ## Params
+/// - [cur]: Parser cursor.
+///
+/// ## Returns
+/// `cur.byte_pos >= cur.byte_len`.
+cur_is_eof(cur: Cursor) -> bool = cur.byte_pos >= cur.byte_len;
+
+/// Peeks the Unicode scalar code point at [cur] without advancing (`-1` at EOF).
+///
+/// ## Params
+/// - [cur]: Parser cursor.
+///
+/// ## Returns
+/// Next Unicode scalar code point, or `-1` at EOF.
+cur_peek_cp(cur: Cursor) -> int = if cur.byte_pos >= cur.byte_len then -1 else utf8_decode_at(
+  cur.input,
+  cur.byte_pos,
+).cp;
+
+/// Returns the unconsumed suffix of [cur] as a `Utf8String`.
+///
+/// ## Params
+/// - [cur]: Parser cursor.
+///
+/// ## Returns
+/// Remaining substring starting at `cur.char_pos`.
+cur_rest(cur: Cursor) -> Utf8String = cur.input.slice(cur.char_pos, cur.char_len);
+
+/// Extracts the character range `[start_char, end_char)` from `cur.input`.
+///
+/// ## Params
+/// - [cur]: Parser cursor.
+/// - [start_char]: Inclusive starting scalar index.
+/// - [end_char]: Exclusive ending scalar index.
+///
+/// ## Returns
+/// Substring spanning `[start_char, end_char)`.
+cur_slice_chars(cur: Cursor, start_char: int, end_char: int) -> Utf8String = cur.input.slice(
+  start_char,
+  end_char,
+);
+
+/// Returns `true` iff [s] matches [pat] byte-for-byte starting at byte offset [bpos].
+///
+/// ## Params
+/// - [s]: Haystack string.
+/// - [bpos]: Starting byte offset in [s].
+/// - [pat]: Prefix pattern string.
+///
+/// ## Returns
+/// `true` when all bytes of [pat] match starting at [bpos].
+str_matches_bytes_at(s: Utf8String, bpos: int, pat: Utf8String) -> bool {
+  plen = pat.byte_len();
+  slen = s.byte_len();
+  if bpos < 0 || bpos + plen > slen { false } else {
+    loop i {
+      initial .ok = true;
+      while i < plen && ok;
+      sb = s.byte_at(bpos + i) else #outOfBounds -> -1;
+      pb = pat.byte_at(i) else #outOfBounds -> -2;
+      if sb != pb {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Returns `true` iff the remaining text at [cur] starts with [pat].
+///
+/// ## Params
+/// - [cur]: Parser cursor.
+/// - [pat]: Literal prefix to check.
+///
+/// ## Returns
+/// `true` when [pat] occurs immediately at `cur.byte_pos`.
+cur_peek_str(cur: Cursor, pat: Utf8String) -> bool = str_matches_bytes_at(cur.input, cur.byte_pos, pat);
+
+/// Advances [cur] by [n] ASCII bytes/characters (call only on known 1-byte ASCII tokens).
+///
+/// ## Params
+/// - [cur]: Parser cursor.
+/// - [n]: Non-negative ASCII byte/char count to skip.
+///
+/// ## Returns
+/// Advanced [Cursor] clamped at EOF.
+cur_advance_ascii(cur: Cursor, n: int) -> Cursor = cur with {
+  byte_pos = min(cur.byte_pos + n, cur.byte_len),
+  char_pos = min(cur.char_pos + n, cur.char_len),
+};
+
+/// Consumes one Unicode scalar from [cur], returning `(next_cursor, codepoint)`.
+///
+/// ## Params
+/// - [cur]: Parser cursor.
+///
+/// ## Returns
+/// Pair `(advanced_cur, cp)` where `cp == -1` if already at EOF.
+cur_next_char(cur: Cursor) -> (Cursor, int) = if cur.byte_pos >= cur.byte_len { (cur, -1) } else {
+  d = utf8_decode_at(cur.input, cur.byte_pos);
+  if d.width <= 0 { (cur, -1) } else {
+    next = cur with {
+      byte_pos = min(cur.byte_pos + d.width, cur.byte_len),
+      char_pos = min(cur.char_pos + 1, cur.char_len),
+    };
+    (next, d.cp)
+  }
+};
+
+/// Returns `true` iff [s] begins with [pat].
+///
+/// ## Params
+/// - [s]: Input string.
+/// - [pat]: Prefix string.
+///
+/// ## Returns
+/// `true` when [s] starts with [pat].
+str_starts_with(s: Utf8String, pat: Utf8String) -> bool = str_matches_bytes_at(s, 0, pat);
+
+/// Returns `true` iff [s] ends with [pat].
+///
+/// ## Params
+/// - [s]: Input string.
+/// - [pat]: Suffix string.
+///
+/// ## Returns
+/// `true` when [s] ends with [pat].
+str_ends_with(s: Utf8String, pat: Utf8String) -> bool {
+  slen = s.byte_len();
+  plen = pat.byte_len();
+  if plen > slen then false else str_matches_bytes_at(s, slen - plen, pat)
+}
+
+/// Returns `true` iff [s] contains Unicode scalar [target_cp].
+///
+/// ## Params
+/// - [s]: Input UTF-8 string.
+/// - [target_cp]: Scalar code point to search for.
+///
+/// ## Returns
+/// `true` if any scalar in [s] equals [target_cp].
+str_contains_cp(s: Utf8String, target_cp: int) -> bool {
+  blen = s.byte_len();
+  loop {
+    initial bpos = 0;
+    initial .found = false;
+    while bpos < blen && !found;
+    d = utf8_decode_at(s, bpos);
+    if d.width <= 0 {
+      bpos' = blen;
+    } else if d.cp == target_cp {
+      found' = true;
+      bpos' = blen;
+    } else {
+      bpos' = bpos + d.width;
+    };
+  }.found
+}
+
+/// Replaces every occurrence of Unicode scalar [target_cp] in [s] with [repl].
+///
+/// ## Params
+/// - [s]: Input UTF-8 string.
+/// - [target_cp]: Scalar code point to replace.
+/// - [repl]: Replacement string.
+///
+/// ## Returns
+/// Rewritten UTF-8 string.
+str_replace_cp(s: Utf8String, target_cp: int, repl: Utf8String) -> Utf8String {
+  blen = s.byte_len();
+  loop {
+    initial bpos = 0;
+    initial .out = "";
+    while bpos < blen;
+    d = utf8_decode_at(s, bpos);
+    if d.width <= 0 {
+      bpos' = blen;
+    } else if d.cp == target_cp {
+      out' = out ++ repl;
+      bpos' = bpos + d.width;
+    } else {
+      out' = out ++ cp_to_str(d.cp);
+      bpos' = bpos + d.width;
+    };
+  }.out
+}
+
+/// Finds the first Unicode scalar index where [pat] occurs in [s], or `-1` if absent.
+///
+/// ## Params
+/// - [s]: Haystack string.
+/// - [pat]: Non-empty needle string.
+///
+/// ## Returns
+/// Zero-based character index of first occurrence, or `-1`.
+str_find_substr_char(s: Utf8String, pat: Utf8String) -> int {
+  blen = s.byte_len();
+  plen = pat.byte_len();
+  if plen == 0 { 0 } else if plen > blen { -1 } else {
+    loop {
+      initial bpos = 0;
+      initial cpos = 0;
+      initial .found = -1;
+      while bpos + plen <= blen && found < 0;
+      if str_matches_bytes_at(s, bpos, pat) {
+        found' = cpos;
+      } else {
+        d = utf8_decode_at(s, bpos);
+        bpos' = bpos + (if d.width > 0 then d.width else 1);
+        cpos' = cpos + 1;
+      };
+    }.found
+  }
+}
+
+/// Returns `true` iff [cp] is an ASCII decimal digit (`'0'`..`'9'`).
+///
+/// ## Params
+/// - [cp]: Unicode scalar code point.
+///
+/// ## Returns
+/// `cp >= 48 && cp <= 57`.
+is_ascii_digit(cp: int) -> bool = cp >= 48 && cp <= 57;
+
+/// Checks Unicode Letterlike Symbols that belong to General Category `L` (including `ℓ` `U+2113`, OHM SIGN
+/// `U+2126`, KELVIN SIGN `U+212A`, ANGSTROM SIGN `U+212B`).
+///
+/// ## Params
+/// - [cp]: Unicode scalar code point.
+///
+/// ## Returns
+/// `true` iff [cp] is a letter code point in the `U+2100..=U+214F` block.
+local is_letterlike_alpha(cp: int) -> bool = cp == 8450
+  || cp == 8455
+  || cp >= 8458 && cp <= 8467
+  || cp == 8469
+  || cp >= 8473 && cp <= 8477
+  || cp == 8484
+  || cp == 8486
+  || cp == 8488
+  || cp >= 8490 && cp <= 8493
+  || cp >= 8495 && cp <= 8505
+  || cp >= 8508 && cp <= 8511
+  || cp >= 8517 && cp <= 8521
+  || cp == 8526;
+
+/// Checks excluded non-letter `Alphabetic` symbols (`§4.2` / `parse_num.rs:35-43`: Runic calendar symbols,
+/// Roman numerals, circled Latin letters, Suzhou numerals).
+///
+/// ## Params
+/// - [cp]: Unicode scalar code point.
+///
+/// ## Returns
+/// `true` iff [cp] must be excluded from `UnitName` `alpha`.
+local is_excluded_non_letter(cp: int) -> bool = cp >= 5870 && cp <= 5872
+  || cp >= 8544 && cp <= 8584
+  || cp >= 9398 && cp <= 9449
+  || cp == 12295
+  || cp >= 12321 && cp <= 12329
+  || cp >= 12344 && cp <= 12346;
+
+/// Returns `true` iff [cp] is a Unicode letter (`alpha` = General Category `L`, excluding non-letter
+/// `Alphabetic` symbols like Roman numerals and circled letters).
+///
+/// Mirrors `crates/zed-domains/src/units/parse_num.rs::is_unit_alpha`.
+///
+/// ## Params
+/// - [cp]: Unicode scalar code point (`-1` for EOF).
+///
+/// ## Returns
+/// `true` iff [cp] is accepted as a `UnitName` alphabetic character.
+is_unit_alpha(cp: int) -> bool = if cp < 0 || is_excluded_non_letter(cp) { false } else if cp >= 65
+  && cp <= 90
+  || cp >= 97 && cp <= 122 {
+  // ASCII Latin letters `A..=Z`, `a..=z`.
+  true
+} else if cp == 170 || cp == 181 || cp == 186 {
+  // `ª` (`U+00AA`), `µ` (`U+00B5` MICRO SIGN, Category `Ll`), `º` (`U+00BA`).
+  true
+} else if cp >= 192 && cp <= 214 || cp >= 216 && cp <= 246 || cp >= 248 && cp <= 687 {
+  // Latin-1 Supplement letters (`Å`, `å`, `é`, `è`, `ö`, `ø`, `Ø`, ...), Latin Ext-A/B, IPA.
+  true
+} else if cp >= 880
+  && cp <= 1023
+  && cp != 884
+  && cp != 885
+  && cp != 894
+  && cp != 900
+  && cp != 901
+  && cp != 903 {
+  // Greek & Coptic letters (`μ`, `Ω`, `Κ`, ...), excluding non-letter punctuation/tonos.
+  true
+} else if cp >= 1024 && cp <= 1327 && (cp < 1154 || cp > 1161) {
+  // Cyrillic letters (excluding combining marks `U+0482..=U+0489`).
+  true
+} else if is_letterlike_alpha(cp) {
+  // Unicode Letterlike Symbols (`U+2113`, `U+2126`, `U+212A`, `U+212B`, etc.).
+  true
+} else if cp >= 1424 && cp <= 1791 || cp >= 2304 && cp <= 4351 || cp >= 7680 && cp <= 8191 {
+  // Hebrew, Arabic, Indic, Georgian, Latin Extended Additional, Greek Extended.
+  true
+} else {
+  // CJK Unified Ideographs, Hiragana, Katakana, Hangul Syllables.
+  cp >= 12353 && cp <= 12543
+    || cp >= 13312 && cp <= 19903
+    || cp >= 19968 && cp <= 40959
+    || cp >= 44032 && cp <= 55203
+};
+
+/// Constructs a structured `#parseError` `UnitError` diagnostic.
+///
+/// ## Params
+/// - [input]: Original `UnitText` string.
+/// - [reason]: Human-readable diagnostic explanation.
+/// - [repairs]: Closed deterministic repair suggestions.
+///
+/// ## Returns
+/// `#parseError(input:, reason:, repairs:)` `UnitError`.
+parse_err(input: Utf8String, reason: Utf8String, repairs: [Utf8String]) -> UnitError = #parseError(
+  input:,
+  reason:,
+  repairs:,
+);

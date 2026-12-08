@@ -1,0 +1,339 @@
+//! Opaque-invariance checks, collision self-verification, and dropped-coordinate / constant collision
+//! synthesis.
+//!
+//! Mirrors the verification half of `crates/zed-domains/src/injective/eval.rs` and `dropped_or_refuse` from
+//! `crates/zed-domains/src/injective.rs`.
+
+import domains.injective.eval.{
+  build_tuple_witness_val,
+  default_witness_vec,
+  eval_key_expr,
+  pick_two_distinct_vals,
+};
+
+import domains.injective.expr_coords.{push_key_exprs, referenced_active_coords};
+
+import domains.injective.types.{
+  CatalogEntry,
+  CheckMode,
+  CollisionCounterexample,
+  InjectivityOutcome,
+  InjectivityRefusal,
+  KeyDomain,
+  KeyExpr,
+  WitnessVal,
+  check_mode_wants_collision,
+};
+
+import domains.injective.types_ops.{int_bsearch, opt_domain_refusal_none, witness_val_eq, witness_vec_eq};
+
+import domains.units.ext_num.{int_to_dec};
+
+/// Optional verified `CollisionCounterexample` passed cleanly across call boundaries.
+///
+/// ## Fields
+/// - [has]: `true` when [col] holds a self-verified collision counterexample.
+/// - [col]: Verified `CollisionCounterexample` payload.
+struct OptCollision { has: bool, col: CollisionCounterexample }
+
+/// Constructs an absent [OptCollision].
+///
+/// ## Returns
+/// Absent [OptCollision] wrapper.
+opt_collision_none() -> OptCollision = OptCollision(
+  has: false,
+  col: CollisionCounterexample(
+    first_key: #wOpaqueVal,
+    second_key: #wOpaqueVal,
+    shared_output: #wOpaqueVal,
+    nearest_entry: #identity,
+    reason: "",
+  ),
+);
+
+/// Constructs a present [OptCollision] wrapping [col].
+///
+/// ## Params
+/// - [col]: Self-verified `CollisionCounterexample`.
+///
+/// ## Returns
+/// Present [OptCollision] wrapper.
+opt_collision_some(col: CollisionCounterexample) -> OptCollision = OptCollision(has: true, col:);
+
+/// Updates element [idx] of [xs] to [v] without holding an RC=2 fallback reference.
+///
+/// ## Params
+/// - [xs]: Witness value vector (consumed linearly when `idx` is in bounds).
+/// - [idx]: Target index.
+/// - [v]: Replacement `WitnessVal`.
+///
+/// ## Returns
+/// Updated witness vector.
+set_witness_at(xs: [WitnessVal], idx: int, v: WitnessVal) -> [WitnessVal] = if idx >= 0 && idx < xs.len() {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Compares `k1.get(c)` and `k2.get(c)` for equality (matching Rust `Option<&WitnessVal>` equality).
+///
+/// ## Params
+/// - [k1]: First concrete key vector.
+/// - [k2]: Second concrete key vector.
+/// - [c]: Coordinate index.
+///
+/// ## Returns
+/// `true` iff both vectors are out of bounds at [c] or hold equal `WitnessVal`s at [c].
+local opt_coord_eq(k1: [WitnessVal], k2: [WitnessVal], c: int) -> bool {
+  in1 = c >= 0 && c < k1.len();
+  in2 = c >= 0 && c < k2.len();
+  if !in1 && !in2 { true } else if in1 != in2 { false } else {
+    v1 = k1[c] else #outOfBounds -> #wOpaqueVal;
+    v2 = k2[c] else #outOfBounds -> #wOpaqueVal;
+    witness_val_eq(v1, v2)
+  }
+}
+
+/// Verifies that every call argument evaluates identically under [k1] and [k2] and pushes them onto [stack]
+/// for recursive opaque checking.
+///
+/// ## Params
+/// - [args]: Argument expressions of a `#verifiedCall`.
+/// - [k1]: First input key vector.
+/// - [k2]: Second input key vector.
+/// - [stack]: Current DFS traversal stack.
+///
+/// ## Returns
+/// Pair `(all_equal, extended_stack)`.
+local check_call_args_invariant(args: [KeyExpr], k1: [WitnessVal], k2: [WitnessVal], stack: [KeyExpr]) -> (
+  bool,
+  [KeyExpr],
+) {
+  st = loop i {
+    initial .ok = true;
+    initial .acc = stack;
+    while i < args.len() && ok;
+    a = args[i] else #outOfBounds -> #constInt(n: 0);
+    ev1 = eval_key_expr(a, k1);
+    ev2 = eval_key_expr(a, k2);
+    if ev1.has && ev2.has && witness_val_eq(ev1.val, ev2.val) {
+      acc' = acc.push(a);
+    } else {
+      ok' = false;
+    };
+  };
+  (st.ok, st.acc)
+}
+
+/// Checks whether every opaque/call/field subexpression in [expr] depends solely on coordinates where [k1]
+/// and [k2] agree.
+///
+/// Mirrors `crates/zed-domains/src/injective/eval.rs::opaque_is_invariant`.
+///
+/// ## Params
+/// - [expr]: Key expression to inspect.
+/// - [k1]: First concrete input key vector.
+/// - [k2]: Second concrete input key vector.
+///
+/// ## Returns
+/// `true` iff all opaque, unique-field, and verified-call subexpressions are guaranteed invariant.
+opaque_is_invariant(expr: KeyExpr, k1: [WitnessVal], k2: [WitnessVal]) -> bool = loop {
+  initial stack: [KeyExpr] = [expr];
+  initial .ok = true;
+  while stack.len() > 0 && ok;
+  top_idx = stack.len() - 1;
+  cur = stack[top_idx] else #outOfBounds -> #constInt(n: 0);
+  rest = stack.slice(0, top_idx);
+  (next_ok, next_stack) = match cur {
+    #opaque(on_val, deps) -> if on_val { (false, rest) } else {
+      all_eq = loop i {
+        initial .eq = true;
+        while i < deps.len() && eq;
+        c = deps[i] else #outOfBounds -> -1;
+        if !opt_coord_eq(k1, k2, c) {
+          eq' = false;
+        };
+      }.eq;
+      (all_eq, rest)
+    },
+    #uniqueField(_, receiver_coord, _, _) -> (opt_coord_eq(k1, k2, receiver_coord), rest),
+    #verifiedCall(_, args, _, _) -> check_call_args_invariant(args, k1, k2, rest),
+    #tuple(args) -> (true, push_key_exprs(rest, args)),
+    #tag(_, inner) -> (true, rest.push(inner)),
+    #modExpr(inner, _) -> (true, rest.push(inner)),
+    #divExpr(inner, _) -> (true, rest.push(inner)),
+    #piecewise(_, branches) -> {
+      st2 = loop i {
+        initial .st = rest;
+        while i < branches.len();
+        br_e = match branches[i] { #outOfBounds -> #constInt(n: 0), br -> br.expr };
+        st' = st.push(br_e);
+      }.st;
+      (true, st2)
+    },
+    _ -> (true, rest),
+  };
+  ok' = next_ok;
+  stack' = next_stack;
+}.ok;
+
+/// Self-verifies `k1_vals != k2_vals`, [opaque_is_invariant], and `eval(k1) == eval(k2)`.
+///
+/// ## Params
+/// - [expr]: Key expression under test.
+/// - [k1_vals]: First concrete input coordinate vector.
+/// - [k2_vals]: Second concrete input coordinate vector.
+/// - [nearest_entry]: Nearest catalog entry that failed.
+/// - [reason]: Plain-English collision explanation.
+///
+/// ## Returns
+/// Present [OptCollision] iff the counterexample is mathematically verified.
+verify_collision_pair(
+  expr: KeyExpr,
+  k1_vals: [WitnessVal],
+  k2_vals: [WitnessVal],
+  nearest_entry: CatalogEntry,
+  reason: Utf8String,
+) -> OptCollision = if witness_vec_eq(k1_vals, k2_vals) || !opaque_is_invariant(expr, k1_vals, k2_vals) {
+  opt_collision_none()
+} else {
+  out1 = eval_key_expr(expr, k1_vals);
+  out2 = eval_key_expr(expr, k2_vals);
+  if out1.has && out2.has && witness_val_eq(out1.val, out2.val) {
+    opt_collision_some(
+      CollisionCounterexample(
+        first_key: build_tuple_witness_val(k1_vals),
+        second_key: build_tuple_witness_val(k2_vals),
+        shared_output: out1.val,
+        nearest_entry:,
+        reason:,
+      ),
+    )
+  } else { opt_collision_none() }
+};
+
+/// Builds a concrete collision for a constant expression by varying only a coordinate owned by [active]
+/// (never perturbing sibling coordinates).
+///
+/// ## Params
+/// - [expr]: Constant key expression.
+/// - [domains]: Full source coordinate domains.
+/// - [active]: Active non-singleton coordinate indices.
+/// - [nearest_entry]: Nearest catalog entry.
+/// - [reason]: Collision / refusal explanation.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// `#collision` when a verified pair is found in `#full` mode, otherwise `#refused`.
+constant_collision(
+  expr: KeyExpr,
+  domains: [KeyDomain],
+  active: [int],
+  nearest_entry: CatalogEntry,
+  reason: Utf8String,
+  mode: CheckMode,
+) -> InjectivityOutcome {
+  found = if check_mode_wants_collision(mode) {
+    loop i {
+      initial .res = opt_collision_none();
+      while i < active.len() && !res.has;
+      idx = active[i] else #outOfBounds -> -1;
+      if idx >= 0 && idx < domains.len() {
+        dom = domains[idx] else #outOfBounds -> #unbounded;
+        pair = pick_two_distinct_vals(dom);
+        if pair.has {
+          k1 = set_witness_at(default_witness_vec(domains), idx, pair.a);
+          k2 = set_witness_at(default_witness_vec(domains), idx, pair.b);
+          cand = verify_collision_pair(expr, k1, k2, nearest_entry, reason);
+          if cand.has {
+            res' = cand;
+          };
+        };
+      };
+    }.res
+  } else { opt_collision_none() };
+  if found.has { #collision(col: found.col) } else {
+    #refused(
+      refusal: InjectivityRefusal(
+        nearest_entry:,
+        domain_refusal: opt_domain_refusal_none(),
+        reason:,
+        repair_hint: "widen with `.group(...)`, reduce with `><`, or preserve the source key",
+      ),
+    )
+  }
+}
+
+/// Builds a concrete collision witness when active coordinate [dropped] is ignored by [expr].
+///
+/// ## Params
+/// - [expr]: Key expression ignoring [dropped].
+/// - [dropped]: Ignored active source coordinate index.
+/// - [domains]: Full source coordinate domains.
+/// - [nearest_entry]: Nearest catalog entry.
+///
+/// ## Returns
+/// Present [OptCollision] if two distinct keys yield identical output, else absent.
+dropped_coord_collision(
+  expr: KeyExpr,
+  dropped: int,
+  domains: [KeyDomain],
+  nearest_entry: CatalogEntry,
+) -> OptCollision = if dropped < 0 || dropped >= domains.len() { opt_collision_none() } else {
+  dom = domains[dropped] else #outOfBounds -> #unbounded;
+  pair = pick_two_distinct_vals(dom);
+  if !pair.has { opt_collision_none() } else {
+    k1 = set_witness_at(default_witness_vec(domains), dropped, pair.a);
+    k2 = set_witness_at(default_witness_vec(domains), dropped, pair.b);
+    msg = "output key map drops source coordinate "
+      ++ int_to_dec(dropped)
+      ++ ", causing distinct keys to collide";
+    verify_collision_pair(expr, k1, k2, nearest_entry, msg)
+  }
+};
+
+/// Synthesizes a dropped-coordinate collision if any active coordinate is unused by [expr] in `#full` mode,
+/// otherwise returns the canonical catalog refusal.
+///
+/// Mirrors `crates/zed-domains/src/injective.rs::dropped_or_refuse`.
+///
+/// ## Params
+/// - [expr]: Key expression that failed catalog matching.
+/// - [domains]: Full source coordinate domains.
+/// - [active]: Active non-singleton coordinate indices.
+/// - [nearest_entry]: Nearest catalog entry.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// `#collision` on verified dropped-coordinate collision, else `#refused`.
+dropped_or_refuse(
+  expr: KeyExpr,
+  domains: [KeyDomain],
+  active: [int],
+  nearest_entry: CatalogEntry,
+  mode: CheckMode,
+) -> InjectivityOutcome {
+  found = if check_mode_wants_collision(mode) {
+    used = referenced_active_coords(expr, active);
+    loop i {
+      initial .res = opt_collision_none();
+      while i < active.len() && !res.has;
+      c = active[i] else #outOfBounds -> -1;
+      if int_bsearch(used, c) < 0 {
+        cand = dropped_coord_collision(expr, c, domains, nearest_entry);
+        if cand.has {
+          res' = cand;
+        };
+      };
+    }.res
+  } else { opt_collision_none() };
+  if found.has { #collision(col: found.col) } else {
+    #refused(
+      refusal: InjectivityRefusal(
+        nearest_entry:,
+        domain_refusal: opt_domain_refusal_none(),
+        reason: "key map does not match any entry of the fixed 9-entry injectivity catalog",
+        repair_hint: "widen with `.group(...)`, aggregate with `><`, "
+          ++ "or attach a verified `@injective` witness",
+      ),
+    )
+  }
+}

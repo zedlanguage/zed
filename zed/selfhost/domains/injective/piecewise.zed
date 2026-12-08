@@ -1,0 +1,315 @@
+//! Catalog Entry 5: $O(m \log m)$ piecewise disjoint-interval and disjoint-image verification driver.
+//!
+//! Mirrors `check_piecewise_monotone`, `collect_linear_pieces`, and `extract_univariate_int_linear` from
+//! `crates/zed-domains/src/injective/piecewise.rs` in pure `SyntaxMode::DotAssign` Zed.
+
+import domains.injective.eval.{default_witness_vec, opt_int_pair_none};
+
+import domains.injective.eval_verify.{opt_collision_none, set_witness_at, verify_collision_pair};
+
+import domains.injective.packing_stride.{OptOutcome, opt_outcome_is_none};
+
+import domains.injective.piecewise_cover.{
+  LinearPiece,
+  cong_add,
+  cong_mul,
+  covers_source_domain,
+  idom_meet_bounded,
+  pick_two_ints_in_int_domain,
+};
+
+import domains.injective.piecewise_heap.{cmp_interval_lo};
+
+import domains.injective.piecewise_sweep.{piecewise_refusal, verify_disjoint_images};
+
+import domains.injective.types.{
+  CheckMode,
+  InjectivityOutcome,
+  InjectivityRefusal,
+  IntTerm,
+  KeyDomain,
+  KeyExpr,
+  PieceBranch,
+  check_mode_wants_collision,
+};
+
+import domains.injective.types_ops.{injective_crt_max_bits, opt_domain_refusal_some};
+
+import domains.shapes.ext_dom.{iv_add, iv_is_empty, iv_meet, iv_mul_const, iv_singleton};
+
+import domains.shapes.ext_dom_int.{IntDomain, cong_singleton, cong_top, idom_reduce, opt_fset_none};
+
+import domains.units.ext_num.{int_to_dec};
+
+/// Outcome of collecting and validating active linear pieces across all branches.
+///
+/// ## Variants
+/// - [#pieces]: All non-empty active linear pieces collected cleanly.
+/// - [#early]: Early collision or refusal encountered while validating a branch.
+type PieceCollect = #pieces(ps: [LinearPiece]) | #early(outcome: InjectivityOutcome);
+
+/// Extracts univariate integer affine `(ok, a, b)` ($a \cdot k_{\text{coord}} + b$) from [expr], rejecting
+/// any non-zero dependency on other coordinates.
+///
+/// ## Params
+/// - [expr]: Branch body expression.
+/// - [coord]: Active switched coordinate index.
+///
+/// ## Returns
+/// Triple `(ok, slope, offset)` or `(false, 0, 0)` when non-univariate or non-linear.
+local extract_univariate_int_linear(expr: KeyExpr, coord: int) -> (bool, int, int) = match expr {
+  #coord(c) -> if c == coord then (true, 1, 0) else (false, 0, 0),
+  #constInt(n) -> (true, 0, n),
+  #intLinear(terms, offset) -> {
+    st = loop i {
+      initial .ok = true;
+      initial .slope = 0;
+      while i < terms.len() && ok;
+      t = terms[i] else #outOfBounds -> IntTerm(coord: -1, coeff: 0);
+      if t.coord == coord {
+        slope' = slope + t.coeff;
+      } else if t.coeff != 0 {
+        ok' = false;
+      };
+    };
+    if st.ok then (true, st.slope, offset) else (false, 0, 0)
+  },
+  _ -> (false, 0, 0),
+};
+
+/// Processes one non-empty active piecewise branch [br] at [idx] over [active_dom].
+///
+/// ## Params
+/// - [expr]: Full piecewise key expression.
+/// - [coord]: Active switched coordinate index.
+/// - [idx]: Branch index for diagnostic messages.
+/// - [br]: Guarded branch specification.
+/// - [active_dom]: Intersected non-empty source domain for this branch.
+/// - [domains]: Full coordinate domain array.
+/// - [mode]: Active `CheckMode`.
+/// - [acc]: Accumulated active linear pieces.
+///
+/// ## Returns
+/// Pair `(opt_early, pieces_after_push)` where `opt_early` is `#matched` on error/collision.
+local process_active_branch(
+  expr: KeyExpr,
+  coord: int,
+  idx: int,
+  br: PieceBranch,
+  active_dom: IntDomain,
+  domains: [KeyDomain],
+  mode: CheckMode,
+  acc: [LinearPiece],
+) -> (OptOutcome, [LinearPiece]) {
+  (ok_lin, a, b) = extract_univariate_int_linear(br.expr, coord);
+  if !ok_lin {
+    early = piecewise_refusal(
+      "piecewise branch " ++ int_to_dec(idx) ++ " is not a strictly monotone linear map",
+      "use strictly monotone linear branches `a * k + b` (`a != 0`) or `.group(...)`",
+    );
+    (#matched(outcome: early), acc)
+  } else {
+    // Reject constant branches covering `>= 2` domain elements, synthesizing a collision in `#full`.
+    const_pair = if a == 0 then pick_two_ints_in_int_domain(active_dom) else opt_int_pair_none();
+    if a == 0 && const_pair.has {
+      col = if check_mode_wants_collision(mode) {
+        k1 = set_witness_at(default_witness_vec(domains), coord, #wInt(v: const_pair.a));
+        k2 = set_witness_at(default_witness_vec(domains), coord, #wInt(v: const_pair.b));
+        verify_collision_pair(
+          expr,
+          k1,
+          k2,
+          #strictMonotone,
+          "piecewise branch is constant over multiple keys",
+        )
+      } else { opt_collision_none() };
+      early = if col.has { #collision(col: col.col) } else {
+        piecewise_refusal(
+          "piecewise branch is constant over multiple keys",
+          "use strictly monotone branches or widen with `.group(...)`",
+        )
+      };
+      (#matched(outcome: early), acc)
+    } else {
+      img_iv = iv_add(iv_mul_const(active_dom.interval, a), iv_singleton(b));
+      img_cong = cong_add(cong_mul(active_dom.congruence, cong_singleton(a)), cong_singleton(b));
+      piece = LinearPiece(dom: active_dom, a:, b:, img_iv:, img_cong:);
+      (#noMatch, acc.push(piece))
+    }
+  }
+}
+
+/// Collects all active non-empty `LinearPiece` entries from [branches] intersected with [base_dom].
+///
+/// ## Params
+/// - [expr]: Full piecewise key expression.
+/// - [coord]: Active switched coordinate index.
+/// - [branches]: Guarded piecewise branches.
+/// - [base_dom]: Base integer domain of [coord].
+/// - [domains]: Full coordinate domain array.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// `#pieces` on success or `#early` on refusal/collision.
+local collect_linear_pieces(
+  expr: KeyExpr,
+  coord: int,
+  branches: [PieceBranch],
+  base_dom: IntDomain,
+  domains: [KeyDomain],
+  mode: CheckMode,
+) -> PieceCollect {
+  st = loop idx {
+    initial .acc: [LinearPiece] = [];
+    initial .early: OptOutcome = #noMatch;
+    while idx < branches.len() && opt_outcome_is_none(early);
+    (next_early, next_acc) = match branches[idx] {
+      #outOfBounds -> (early, acc),
+      br -> match idom_reduce(br.domain, cong_top(), opt_fset_none()) {
+        #empty -> (early, acc),
+        br_dom -> match idom_meet_bounded(br_dom, base_dom, injective_crt_max_bits()) {
+          #empty -> (early, acc),
+          #refused(dr) -> (
+            #matched(
+              outcome: #refused(
+                refusal: InjectivityRefusal(
+                  nearest_entry: #strictMonotone,
+                  domain_refusal: opt_domain_refusal_some(dr),
+                  reason: "piecewise branch " ++ int_to_dec(idx) ++ " exceeded congruence bit bound",
+                  repair_hint: "use compatible congruence moduli or widen with `.group(...)`",
+                ),
+              ),
+            ),
+            acc,
+          ),
+          #dom(active_dom) -> process_active_branch(expr, coord, idx, br, active_dom, domains, mode, acc),
+        },
+      },
+    };
+    early' = next_early;
+    acc' = next_acc;
+  };
+  match st.early { #matched(outcome) -> #early(outcome:), #noMatch -> #pieces(ps: st.acc) }
+}
+
+/// Merges two `LinearPiece` slices sorted by source domain lower bound ascending.
+///
+/// ## Params
+/// - [left]: First sorted piece slice.
+/// - [right]: Second sorted piece slice.
+///
+/// ## Returns
+/// Combined sorted piece array.
+local merge_pieces_by_dom(left: [LinearPiece], right: [LinearPiece]) -> [LinearPiece] = loop {
+  initial i = 0;
+  initial j = 0;
+  initial .out: [LinearPiece] = [];
+  while i < left.len() || j < right.len();
+  if i >= left.len() {
+    out' = match right[j] { #outOfBounds -> out, p -> out.push(p) };
+    j' = j + 1;
+  } else if j >= right.len() {
+    out' = match left[i] { #outOfBounds -> out, p -> out.push(p) };
+    i' = i + 1;
+  } else {
+    (next_out, di, dj) = match left[i] {
+      #outOfBounds -> (out, 1, 0),
+      pl -> match right[j] {
+        #outOfBounds -> (out, 0, 1),
+        pr -> if cmp_interval_lo(pl.dom.interval, pr.dom.interval) != #gt { (out.push(pl), 1, 0) } else {
+          (out.push(pr), 0, 1)
+        },
+      },
+    };
+    out' = next_out;
+    i' = i + di;
+    j' = j + dj;
+  };
+}.out;
+
+/// Deterministic $O(m \log m)$ merge sort of `LinearPiece` entries by source interval lower bound.
+///
+/// ## Params
+/// - [ps]: Unsorted piece array.
+///
+/// ## Returns
+/// Piece array sorted by `cmp_interval_lo(p.dom.interval, q.dom.interval)`.
+local sort_pieces_by_dom(ps: [LinearPiece]) -> [LinearPiece] = if ps.len() <= 1 { ps } else {
+  mid = ps.len() div 2;
+  merge_pieces_by_dom(sort_pieces_by_dom(ps.slice(0, mid)), sort_pieces_by_dom(ps.slice(mid, ps.len())))
+};
+
+/// Checks whether sorted [pieces] have pairwise-disjoint source intervals.
+///
+/// ## Params
+/// - [pieces]: Pieces sorted by source interval lower bound.
+///
+/// ## Returns
+/// `true` iff no adjacent pair of source intervals overlaps.
+local intervals_are_disjoint(pieces: [LinearPiece]) -> bool = loop i {
+  initial .ok = true;
+  while i + 1 < pieces.len() && ok;
+  iv0 = match pieces[i] { #outOfBounds -> #empty, p -> p.dom.interval };
+  iv1 = match pieces[i + 1] { #outOfBounds -> #empty, p -> p.dom.interval };
+  if !iv_is_empty(iv_meet(iv0, iv1)) {
+    ok' = false;
+  };
+}.ok;
+
+/// Checks Catalog Entry 5 on a piecewise integer map over disjoint intervals in $O(m \log m)$ time.
+///
+/// ## Params
+/// - [expr]: Full `#piecewise` key expression.
+/// - [coord]: Active switched coordinate index.
+/// - [branches]: Guarded piecewise branches.
+/// - [domains]: Full coordinate domain array.
+/// - [mode]: Active `CheckMode`.
+///
+/// ## Returns
+/// Proven `#dPiecewiseMonotone` witness, verified overlap collision, or deterministic refusal.
+check_piecewise_monotone(
+  expr: KeyExpr,
+  coord: int,
+  branches: [PieceBranch],
+  domains: [KeyDomain],
+  mode: CheckMode,
+) -> InjectivityOutcome = if branches.len() == 0 {
+  piecewise_refusal(
+    "piecewise key map has no branches",
+    "provide at least one monotone branch or widen with `.group(...)`",
+  )
+} else {
+  dom = domains[coord] else #outOfBounds -> #unbounded;
+  match dom {
+    #intDom(base_dom) -> match collect_linear_pieces(expr, coord, branches, base_dom, domains, mode) {
+      #early(early) -> early,
+      #pieces(raw_pieces) -> if raw_pieces.len() == 0 {
+        piecewise_refusal(
+          "piecewise branches cover none of the source key domain",
+          "cover every value in the source key domain with exhaustive disjoint branches",
+        )
+      } else {
+        pieces = sort_pieces_by_dom(raw_pieces);
+        if !intervals_are_disjoint(pieces) {
+          piecewise_refusal(
+            "piecewise branches have overlapping input intervals",
+            "partition branches over pairwise-disjoint intervals",
+          )
+        } else {
+          out = verify_disjoint_images(expr, coord, pieces, domains, mode);
+          is_proven = match out { #proven(_) -> true, _ -> false };
+          if is_proven && !covers_source_domain(base_dom, pieces) {
+            piecewise_refusal(
+              "piecewise branches do not cover the entire source key domain",
+              "add branches covering all remaining keys in the source domain",
+            )
+          } else { out }
+        }
+      },
+    },
+    _ -> piecewise_refusal(
+      "piecewise monotone witness requires an integer key domain",
+      "narrow the key type to an integer domain or widen with `.group(...)`",
+    ),
+  }
+};

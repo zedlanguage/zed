@@ -1,0 +1,222 @@
+//! Transcendental 160-bit `BigFloat` functions (`ln`, `ln_rat`, `exp`) and symbolic `BaseExpansion`
+//! evaluators (`eval_expansion_ln`, `eval_expansion_bigfloat`) for `§4.9` and `§4.12.6`.
+//!
+//! Mirrors the transcendental and expansion-evaluation half of
+//! `crates/zed-domains/src/units_affine/bigfloat.rs` line-for-line in pure `SyntaxMode::DotAssign` Zed.
+
+import domains.units.base_exp.{BaseExpansion, FracFactor};
+
+import domains.units.ext_num.{div_euclid, int_bit_len, int_pow2};
+
+import domains.units.ext_rat.{Rat, rat_is_one, rat_is_pos, rat_is_zero, rat_new, rat_one, rat_zero};
+
+import domains.units_affine.bigfloat.{
+  BigFloat,
+  bf_add,
+  bf_clamp_exp,
+  bf_cmp_positive,
+  bf_div,
+  bf_exp_sat_neg,
+  bf_exp_sat_pos,
+  bf_from_int,
+  bf_from_parts,
+  bf_from_positive_int,
+  bf_from_rat,
+  bf_ln2,
+  bf_mul,
+  bf_neg,
+  bf_one,
+  bf_pi,
+  bf_pow_small_rat,
+  bf_prec,
+  bf_top_exp,
+  bf_zero,
+};
+
+/// Maximum root denominator evaluated directly via `bf_nth_root` before falling back to `exp(ln)`.
+///
+/// ## Returns
+/// `32`.
+local max_direct_root_den() -> int = 32;
+
+/// Maximum absolute integer power numerator evaluated directly before falling back to `exp(ln)`.
+///
+/// ## Returns
+/// `1024`.
+local max_direct_pow_num() -> int = 1024;
+
+/// Rounds a `BigFloat` to the nearest signed 64-bit integer matching Rust `BigFloat::round_to_i64`.
+///
+/// ## Params
+/// - [x]: Input `BigFloat` (called from [bf_exp] on `self / ln2` with `exp < 0`).
+///
+/// ## Returns
+/// Rounded signed integer.
+local bf_round_to_i64(x: BigFloat) -> int = if x.mant == 0 || bf_top_exp(x) < -1 { 0 } else {
+  s = if -x.exp > 1 then -x.exp else 1;
+  half = int_pow2(s - 1);
+  d = int_pow2(s);
+  mag = div_euclid(x.mant + half, d) else #divByZero -> 0;
+  if x.neg then -mag else mag
+};
+
+/// Natural logarithm $\ln(x)$ of a strictly positive `BigFloat` at ~160-bit precision.
+///
+/// Reduces $x = m \cdot 2^k$ into $m \in [3/4, 3/2]$ so $t = (m - 1)/(m + 1) \in [-1/7, 1/5]$, then evaluates
+/// $2 \sum_{j=0}^{42} t^{2j+1} / (2j+1) + k \ln 2$ for $< 2^{-197}$ tail error.
+///
+/// ## Params
+/// - [x]: Strictly positive `BigFloat`.
+///
+/// ## Returns
+/// 160-bit `BigFloat` approximation of $\ln(x)$.
+bf_ln(x: BigFloat) -> BigFloat {
+  bits = int_bit_len(x.mant);
+  k0 = x.exp + bits - 1;
+  m0 = BigFloat(neg: false, mant: x.mant, exp: 1 - bits);
+  three_halves = bf_from_rat(rat_new(3, 2) else #divByZero -> rat_one());
+  (m, k) = if bf_cmp_positive(m0, three_halves) == #gt { (m0 with { exp = m0.exp - 1 }, k0 + 1) } else {
+    (m0, k0)
+  };
+  one = bf_one();
+  neg_one = bf_neg(one);
+  t = bf_div(bf_add(m, neg_one), bf_add(m, one));
+  t2 = bf_mul(t, t);
+  // 42 iterations of the atanh series reach > 195 bits of precision on `|t| <= 1/5`.
+  series = loop {
+    initial step = 1;
+    initial term = t;
+    initial .sum = t;
+    while step <= 42;
+    nt = bf_mul(term, t2);
+    denom = bf_from_positive_int(2 * step + 1);
+    sum' = bf_add(sum, bf_div(nt, denom));
+    term' = nt;
+    step' = step + 1;
+  }.sum;
+  doubled = if series.mant != 0 { series with { exp = bf_clamp_exp(series.exp + 1) } } else { series };
+  if k == 0 then doubled else bf_add(doubled, bf_mul(bf_from_int(k), bf_ln2()))
+}
+
+/// Antisymmetric natural logarithm $\ln(r)$ for a positive `Rat`, guaranteeing
+/// `bf_ln_rat(1 / r) == -bf_ln_rat(r)` exactly.
+///
+/// ## Params
+/// - [r]: Positive canonical rational (`0` returned if `r == 1` or `r <= 0`).
+///
+/// ## Returns
+/// 160-bit `BigFloat` value of $\ln(r)$.
+bf_ln_rat(r: Rat) -> BigFloat = if rat_is_one(r) || !rat_is_pos(r) { bf_zero() } else if r.num < r.den {
+  // Invert `r < 1` so `ln_rat(1/r)` negates `ln_rat(r)` with zero asymmetric drift.
+  inv = rat_new(r.den, r.num) else #divByZero -> rat_one();
+  bf_neg(bf_ln(bf_from_rat(inv)))
+} else { bf_ln(bf_from_rat(r)) };
+
+/// Exponential $e^x$ at ~160-bit precision with saturation on extreme arguments (`top_exp >= 20`).
+///
+/// Range-reduces $x = k \ln 2 + r$ with $|r| \le \frac{1}{2} \ln 2$, evaluates the Taylor series up to
+/// $n = 40$ (tail $< 2^{-219}$), and scales the result exponent by $+k$.
+///
+/// ## Params
+/// - [x]: Arbitrary `BigFloat` exponent.
+///
+/// ## Returns
+/// 160-bit `BigFloat` approximation of $e^x$.
+bf_exp(x: BigFloat) -> BigFloat = if x.mant == 0 { bf_one() } else if bf_top_exp(x) >= 20 {
+  sat = if x.neg then bf_exp_sat_neg() else bf_exp_sat_pos();
+  bf_from_parts(false, 1, sat)
+} else {
+  k = bf_round_to_i64(bf_div(x, bf_ln2()));
+  r = if k == 0 { x } else {
+    kl = bf_neg(bf_mul(bf_from_int(k), bf_ln2()));
+    bf_add(x, kl)
+  };
+  min_term_exp = -bf_prec() - 16;
+  sum = loop {
+    initial n = 1;
+    initial .acc = bf_one();
+    initial term = bf_one();
+    initial done = false;
+    while n <= 40 && !done;
+    nt = bf_div(bf_mul(term, r), bf_from_positive_int(n));
+    if nt.mant == 0 || bf_top_exp(nt) < min_term_exp {
+      done' = true;
+    } else {
+      acc' = bf_add(acc, nt);
+      term' = nt;
+      n' = n + 1;
+    };
+  }.acc;
+  sum with { exp = bf_clamp_exp(sum.exp + k) }
+};
+
+/// Checks whether rational exponent [q] qualifies for direct root-and-power evaluation
+/// ($1 \le \text{den} \le 32$ and $|\text{num}| \le 1024$).
+///
+/// ## Params
+/// - [q]: Canonical rational exponent.
+///
+/// ## Returns
+/// `true` iff direct evaluation is within caps.
+local is_small_exp(q: Rat) -> bool = q.den >= 1
+  && q.den <= max_direct_root_den()
+  && abs(q.num) <= max_direct_pow_num();
+
+/// Evaluates $\ln(r \cdot \pi^k \cdot \prod_i b_i^{q_i})$ directly in log-space without materializing
+/// intermediate exponentials (`§4.12.6`).
+///
+/// ## Params
+/// - [ratio_exp]: Symbolic base expansion of the positive scale ratio.
+///
+/// ## Returns
+/// 160-bit `BigFloat` value of $\ln(\text{scale})$.
+eval_expansion_ln(ratio_exp: BaseExpansion) -> BigFloat {
+  s0 = bf_ln_rat(ratio_exp.rational_factor);
+  s1 = if rat_is_zero(ratio_exp.pi_power) { s0 } else {
+    bf_add(s0, bf_mul(bf_from_rat(ratio_exp.pi_power), bf_ln(bf_pi())))
+  };
+  n = ratio_exp.fractional_factors.len();
+  loop i {
+    initial .sum = s1;
+    while i < n;
+    ff = ratio_exp.fractional_factors[i] else #outOfBounds -> FracFactor(base: rat_one(), exp: rat_zero());
+    term = bf_mul(bf_from_rat(ff.exp), bf_ln_rat(ff.base));
+    sum' = bf_add(sum, term);
+  }.sum
+}
+
+/// Evaluates the full symbolic composite factor $r \cdot \pi^k \cdot \prod_i b_i^{q_i}$ at 160-bit precision
+/// (`§4.9`).
+///
+/// Uses direct root-and-power multiplication when all rational exponents are small, and falls back to
+/// `bf_exp(eval_expansion_ln(ratio_exp))` for large degrees or exponents.
+///
+/// ## Params
+/// - [ratio_exp]: Symbolic base expansion of the conversion ratio.
+///
+/// ## Returns
+/// 160-bit `BigFloat` value ready for single rounding to `f64` or `f32`.
+eval_expansion_bigfloat(ratio_exp: BaseExpansion) -> BigFloat {
+  n = ratio_exp.fractional_factors.len();
+  all_small = loop i {
+    initial .ok = is_small_exp(ratio_exp.pi_power);
+    while i < n && ok;
+    ff = ratio_exp.fractional_factors[i] else #outOfBounds -> FracFactor(base: rat_one(), exp: rat_zero());
+    if !is_small_exp(ff.exp) {
+      ok' = false;
+    };
+  }.ok;
+  if !all_small { bf_exp(eval_expansion_ln(ratio_exp)) } else {
+    acc0 = bf_from_rat(ratio_exp.rational_factor);
+    acc1 = if ratio_exp.pi_power.num != 0 {
+      bf_mul(acc0, bf_pow_small_rat(bf_pi(), ratio_exp.pi_power.num, ratio_exp.pi_power.den))
+    } else { acc0 };
+    loop i {
+      initial .acc = acc1;
+      while i < n;
+      ff = ratio_exp.fractional_factors[i] else #outOfBounds -> FracFactor(base: rat_one(), exp: rat_zero());
+      b_bf = bf_from_rat(ff.base);
+      acc' = bf_mul(acc, bf_pow_small_rat(b_bf, ff.exp.num, ff.exp.den));
+    }.acc
+  }
+}

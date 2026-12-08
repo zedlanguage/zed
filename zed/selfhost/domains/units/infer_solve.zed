@@ -1,0 +1,376 @@
+//! Exact two-phase sparse Gaussian elimination (Markowitz minimum-degree pivoting with $O(\log n)$ versioned
+//! min-heap + reverse back-substitution) over $\mathbb{Q}$ (`§4.1`).
+//!
+//! Mirrors `crates/zed-domains/src/units/infer.rs` (lines 159–164, 272–407) with identical pivot selection,
+//! tie-breaking, and $O(n \log n)$ sparse complexity.
+
+import domains.units.ext_rat.{Rat, rat_abs, rat_inv, rat_is_one, rat_mul, rat_neg, rat_one, rat_zero};
+
+import domains.units.infer_heap.{HeapEntry, heap_pop, heap_push};
+
+import domains.units.infer_terms.{
+  UnitSolution,
+  UnitTerm,
+  VarCoeff,
+  add_scaled_vars,
+  find_var_coeff,
+  mismatch_err,
+  uterm_add_scaled,
+  uterm_known,
+  uterm_one,
+  uterm_var,
+};
+
+import domains.units.types.{UnitError, UnitVarId};
+
+import domains.units.vec.{UnitVec, uvec_add_scaled, uvec_is_one, uvec_one, uvec_pow};
+
+/// One sparse linear equation row $\sum c_j v_j = \text{rhs}$ during elimination.
+///
+/// ## Fields
+/// - [lhs]: Sorted non-zero variable coefficients.
+/// - [rhs]: Right-hand concrete exponent vector.
+/// - [active]: `true` while row remains unpivoted and non-empty.
+/// - [origin]: Originating constraint index for mismatch diagnostics.
+/// - [version]: Monotonic mutation counter for lazy min-heap invalidation.
+struct SparseRow { lhs: [VarCoeff], rhs: UnitVec, active: bool, origin: int, version: int }
+
+/// Recorded pivot `(piv_var, row_id)` in forward elimination order for Phase 2 back-substitution.
+///
+/// ## Fields
+/// - [piv_var]: Pivoted unit variable solved by `rows[row_id]`.
+/// - [row_id]: Index of normalized pivot row in `rows`.
+struct PivotPair { piv_var: UnitVarId, row_id: int }
+
+/// Result of eliminating one pivot variable from all active candidate rows.
+///
+/// ## Variants
+/// - [#ok]: Updated sparse tableau state (`rows`, `col_rows`, `col_deg`, `heap`).
+type ElimStateResult = #ok(rows: [SparseRow], col_rows: [[int]], col_deg: [int], heap: [HeapEntry])
+  | UnitError;
+
+/// Result of full Phase 1 forward triangularization.
+///
+/// ## Variants
+/// - [#ok]: Final normalized rows and ordered pivot sequence.
+type ForwardResult = #ok(rows: [SparseRow], pivot_order: [PivotPair]) | UnitError;
+
+/// Compares two Markowitz pivot candidates `(col_deg[v], |c| != 1, Reverse(v))`.
+///
+/// ## Params
+/// - [cand]: Candidate variable/coefficient pair.
+/// - [best]: Current best pair.
+/// - [col_deg]: Active column degree array.
+///
+/// ## Returns
+/// `true` iff [cand] is strictly preferred over [best].
+local pivot_better(cand: VarCoeff, best: VarCoeff, col_deg: [int]) -> bool {
+  cd = col_deg[cand.var.raw] else #outOfBounds -> 0;
+  bd = col_deg[best.var.raw] else #outOfBounds -> 0;
+  if cd != bd { cd < bd } else {
+    c_nu = !rat_is_one(rat_abs(cand.coeff));
+    b_nu = !rat_is_one(rat_abs(best.coeff));
+    if c_nu != b_nu { !c_nu } else {
+      // Higher `UnitVarId` pivots out first so lower IDs remain free kernel basis vars.
+      cand.var.raw > best.var.raw
+    }
+  }
+}
+
+/// Selects the minimum-degree Markowitz pivot variable from non-empty row [lhs].
+///
+/// ## Params
+/// - [lhs]: Non-empty sorted sparse row coefficients.
+/// - [col_deg]: Active column degree per variable.
+///
+/// ## Returns
+/// Chosen pivot `VarCoeff`, or [#none] if [lhs] is empty.
+local pick_pivot_var(lhs: [VarCoeff], col_deg: [int]) -> VarCoeff | #none = if lhs.len() == 0 { #none } else {
+  dummy = VarCoeff(var: UnitVarId(raw: 0), coeff: rat_one());
+  first = lhs[0] else #outOfBounds -> dummy;
+  loop {
+    initial i = 1;
+    initial .best = first;
+    while i < lhs.len();
+    item = lhs[i] else #outOfBounds -> dummy;
+    if pivot_better(item, best, col_deg) {
+      best' = item;
+    };
+    i' = i + 1;
+  }.best
+};
+
+/// Normalizes [row] by dividing every `lhs` coefficient and scaling `rhs` by `1 / piv_coeff`.
+///
+/// ## Params
+/// - [row]: Active pivot row.
+/// - [piv_coeff]: Non-zero pivot coefficient.
+///
+/// ## Returns
+/// Normalized [SparseRow] with pivot coefficient equal to `1`.
+local normalize_row(row: SparseRow, piv_coeff: Rat) -> SparseRow = if rat_is_one(piv_coeff) { row } else {
+  inv = rat_inv(piv_coeff) else _ -> rat_one();
+  dummy = VarCoeff(var: UnitVarId(raw: 0), coeff: rat_zero());
+  new_lhs = loop i {
+    initial .acc: [VarCoeff] = [];
+    while i < row.lhs.len();
+    e = row.lhs[i] else #outOfBounds -> dummy;
+    acc' = acc.push(VarCoeff(var: e.var, coeff: rat_mul(e.coeff, inv)));
+  }.acc;
+  row with { lhs = new_lhs, rhs = uvec_pow(row.rhs, inv) }
+};
+
+/// Decrements active `col_deg` by 1 (clamped at 0) for every variable occurring in [lhs].
+///
+/// ## Params
+/// - [col_deg]: Current column degrees.
+/// - [lhs]: Variable terms being deactivated or replaced.
+///
+/// ## Returns
+/// Updated `col_deg` array.
+local dec_col_degs(col_deg: [int], lhs: [VarCoeff]) -> [int] {
+  dummy = VarCoeff(var: UnitVarId(raw: 0), coeff: rat_zero());
+  loop i {
+    initial .deg = col_deg;
+    while i < lhs.len();
+    e = lhs[i] else #outOfBounds -> dummy;
+    prev = deg[e.var.raw] else #outOfBounds -> 0;
+    nv = if prev > 0 then prev - 1 else 0;
+    deg' = deg.set(e.var.raw, nv) else #outOfBounds -> [];
+  }.deg
+}
+
+/// Registers newly active variables of [new_lhs] in `(col_rows, col_deg)` after eliminating [piv_var] from
+/// [target_id].
+///
+/// ## Params
+/// - [col_rows]: Per-column row incidence lists.
+/// - [col_deg]: Per-column active degrees.
+/// - [old_lhs]: Row terms prior to elimination.
+/// - [new_lhs]: Row terms after elimination.
+/// - [piv_var]: Eliminated pivot variable.
+/// - [target_id]: Updated row index.
+///
+/// ## Returns
+/// Updated `(col_rows, col_deg)` pair.
+local update_fill_in(
+  col_rows: [[int]],
+  col_deg: [int],
+  old_lhs: [VarCoeff],
+  new_lhs: [VarCoeff],
+  piv_var: UnitVarId,
+  target_id: int,
+) -> ([[int]], [int]) {
+  dummy = VarCoeff(var: UnitVarId(raw: 0), coeff: rat_zero());
+  st = loop i {
+    initial .cr = col_rows;
+    initial .cd = col_deg;
+    while i < new_lhs.len();
+    e = new_lhs[i] else #outOfBounds -> dummy;
+    idx = e.var.raw;
+    prev_deg = cd[idx] else #outOfBounds -> 0;
+    cd' = cd.set(idx, prev_deg + 1) else #outOfBounds -> [];
+    needs_inc = idx != piv_var.raw && match find_var_coeff(old_lhs, e.var) { #none -> true, _ -> false };
+    if needs_inc {
+      list: [int] = cr[idx] else #outOfBounds -> [];
+      cr' = cr.set(idx, list.push(target_id)) else #outOfBounds -> [];
+    };
+  };
+  (st.cr, st.cd)
+}
+
+/// Inactive empty [SparseRow] placeholder with typed empty `lhs`.
+///
+/// ## Returns
+/// Inactive empty [SparseRow].
+local dummy_sparse_row() -> SparseRow {
+  empty: [VarCoeff] = [];
+  SparseRow(lhs: empty, rhs: uvec_one(), active: false, origin: 0, version: 0)
+}
+
+/// Eliminates normalized pivot row [piv_row_id] (`piv_var`) from every active row incident on [piv_var],
+/// updating degrees, fill-in lists, and the lazy min-heap.
+///
+/// ## Params
+/// - [rows]: Sparse row table.
+/// - [col_rows]: Column incidence lists.
+/// - [col_deg]: Column active degrees.
+/// - [heap]: Versioned min-heap.
+/// - [piv_var]: Pivoted variable.
+/// - [piv_row_id]: Normalized pivot row index.
+///
+/// ## Returns
+/// `#ok(rows:, col_rows:, col_deg:, heap:)` or `#dimensionMismatch`.
+local eliminate_pivot_from_active(
+  rows: [SparseRow],
+  col_rows: [[int]],
+  col_deg: [int],
+  heap: [HeapEntry],
+  piv_var: UnitVarId,
+  piv_row_id: int,
+) -> ElimStateResult {
+  dummy_row = dummy_sparse_row();
+  candidates: [int] = col_rows[piv_var.raw] else #outOfBounds -> [];
+  empty_ints: [int] = [];
+  cr0: [[int]] = col_rows.set(piv_var.raw, empty_ints) else #outOfBounds -> [];
+  piv_row = rows[piv_row_id] else #outOfBounds -> dummy_row;
+  st = loop i {
+    initial .rs = rows;
+    initial .cr = cr0;
+    initial .cd = col_deg;
+    initial .hp = heap;
+    initial .err: UnitError | #none = #none;
+    initial has_err = false;
+    while i < candidates.len() && !has_err;
+    tid = candidates[i] else #outOfBounds -> -1;
+    trow = if tid >= 0 && tid < rs.len() then (rs[tid] else #outOfBounds -> dummy_row) else dummy_row;
+    if tid != piv_row_id && trow.active {
+      alpha_opt = find_var_coeff(trow.lhs, piv_var);
+      has_alpha = match alpha_opt { #none -> false, _ -> true };
+      if has_alpha {
+        alpha = match alpha_opt { #none -> rat_zero(), a -> a };
+        old_lhs = trow.lhs;
+        cd1 = dec_col_degs(cd, old_lhs);
+        neg_alpha = rat_neg(alpha);
+        new_lhs = add_scaled_vars(old_lhs, piv_row.lhs, neg_alpha);
+        new_rhs = uvec_add_scaled(trow.rhs, piv_row.rhs, neg_alpha);
+        nver = trow.version + 1;
+        if new_lhs.len() == 0 {
+          empty_vc: [VarCoeff] = [];
+          dead = trow with { lhs = empty_vc, rhs = new_rhs, active = false, version = nver };
+          rs' = rs.set(tid, dead) else #outOfBounds -> [];
+          cd' = cd1;
+          if !uvec_is_one(new_rhs) {
+            err' = mismatch_err(new_rhs, trow.origin);
+            has_err' = true;
+          };
+        } else {
+          upd = trow with { lhs = new_lhs, rhs = new_rhs, version = nver };
+          rs' = rs.set(tid, upd) else #outOfBounds -> [];
+          (cr2, cd2) = update_fill_in(cr, cd1, old_lhs, new_lhs, piv_var, tid);
+          cr' = cr2;
+          cd' = cd2;
+          hp' = heap_push(hp, HeapEntry(nnz: new_lhs.len(), row_id: tid, version: nver));
+        };
+      };
+    };
+  };
+  match st.err { #none -> #ok(rows: st.rs, col_rows: st.cr, col_deg: st.cd, heap: st.hp), e -> e }
+}
+
+/// Phase 1 sparse Markowitz forward triangularization over $\mathbb{Q}$.
+///
+/// ## Params
+/// - [rows]: Initial non-empty sparse rows.
+/// - [col_rows]: Initial column incidence lists.
+/// - [col_deg]: Initial column degrees.
+/// - [heap]: Initial min-heap of `(nnz, row_id, version)` entries.
+///
+/// ## Returns
+/// `#ok(rows:, pivot_order:)` or `#dimensionMismatch`.
+forward_eliminate(rows: [SparseRow], col_rows: [[int]], col_deg: [int], heap: [HeapEntry]) -> ForwardResult {
+  dummy_row = dummy_sparse_row();
+  st = loop {
+    initial .rs = rows;
+    initial .cr = col_rows;
+    initial .cd = col_deg;
+    initial .hp = heap;
+    initial .pivs: [PivotPair] = [];
+    initial .err: UnitError | #none = #none;
+    initial has_err = false;
+    while hp.len() > 0 && !has_err;
+    (entry, hp1) = heap_pop(hp);
+    row = rs[entry.row_id] else #outOfBounds -> dummy_row;
+    // Skip stale lazy-deleted heap entries whose row was deactivated or modified.
+    if !row.active || row.version != entry.version {
+      hp' = hp1;
+    } else {
+      match pick_pivot_var(row.lhs, cd) {
+        #none -> {
+          hp' = hp1;
+        },
+        piv -> {
+          norm = normalize_row(row, piv.coeff) with { active = false };
+          rs1: [SparseRow] = rs.set(entry.row_id, norm) else #outOfBounds -> [];
+          cd1 = dec_col_degs(cd, norm.lhs);
+          pivs1 = pivs.push(PivotPair(piv_var: piv.var, row_id: entry.row_id));
+          match eliminate_pivot_from_active(rs1, cr, cd1, hp1, piv.var, entry.row_id) {
+            #ok(rs2, cr2, cd2, hp2) -> {
+              rs' = rs2;
+              cr' = cr2;
+              cd' = cd2;
+              hp' = hp2;
+              pivs' = pivs1;
+            },
+            e -> {
+              err' = e;
+              has_err' = true;
+            },
+          };
+        },
+      };
+    };
+  };
+  match st.err { #none -> #ok(rows: st.rs, pivot_order: st.pivs), e -> e }
+}
+
+/// Phase 2 reverse back-substitution computing the unique most-general `UnitSolution` (particular solution +
+/// canonical free kernel variables).
+///
+/// ## Params
+/// - [num_vars]: Total number of unit variables `0..num_vars`.
+/// - [rows]: Triangularized rows after Phase 1.
+/// - [pivot_order]: Ordered pivots from Phase 1.
+///
+/// ## Returns
+/// Complete `UnitSolution`.
+back_substitute(num_vars: int, rows: [SparseRow], pivot_order: [PivotPair]) -> UnitSolution {
+  dummy_piv = PivotPair(piv_var: UnitVarId(raw: 0), row_id: 0);
+  dummy_row = dummy_sparse_row();
+  dummy_vc = VarCoeff(var: UnitVarId(raw: 0), coeff: rat_zero());
+  // Mark which variables were pivoted out.
+  is_piv0 = loop i {
+    initial .acc: [bool] = [];
+    while i < num_vars;
+    acc' = acc.push(false);
+  }.acc;
+  is_pivot = loop i {
+    initial .p = is_piv0;
+    while i < pivot_order.len();
+    pv = (pivot_order[i] else #outOfBounds -> dummy_piv).piv_var;
+    p' = p.set(pv.raw, true) else #outOfBounds -> [];
+  }.p;
+  // Initialize free variables to themselves and pivot variables to `1`.
+  init = loop i {
+    initial .free: [UnitVarId] = [];
+    initial .sub: [UnitTerm] = [];
+    while i < num_vars;
+    v = UnitVarId(raw: i);
+    if is_pivot[i] else #outOfBounds -> false {
+      sub' = sub.push(uterm_one());
+    } else {
+      free' = free.push(v);
+      sub' = sub.push(uterm_var(v));
+    };
+  };
+  // Back-substitute in exact reverse pivot order.
+  final_sub = loop {
+    initial k = pivot_order.len() - 1;
+    initial .sub = init.sub;
+    while k >= 0;
+    pair = pivot_order[k] else #outOfBounds -> dummy_piv;
+    row = rows[pair.row_id] else #outOfBounds -> dummy_row;
+    acc = loop j {
+      initial .t = uterm_known(row.rhs);
+      while j < row.lhs.len();
+      vc = row.lhs[j] else #outOfBounds -> dummy_vc;
+      if vc.var.raw != pair.piv_var.raw {
+        dep_term = sub[vc.var.raw] else #outOfBounds -> uterm_one();
+        t' = uterm_add_scaled(t, dep_term, rat_neg(vc.coeff));
+      };
+    }.t;
+    sub' = sub.set(pair.piv_var.raw, acc) else #outOfBounds -> [];
+    k' = k - 1;
+  }.sub;
+  UnitSolution(subst: final_sub, free_vars: init.free)
+}

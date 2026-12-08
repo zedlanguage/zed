@@ -1,0 +1,418 @@
+//! Exact doubled-variable UTVPI (`+-x +- y <= c`, `x <= c`, `x >= c`) solver adapter matching
+//! `crates/zed-domains/src/{utvpi,utvpi_model,utvpi_tight,diff_graph}.rs`.
+//!
+//! Uses the canonical $2n$-node skew-symmetric encoding ($x^+ = 2i$, $x^- = 2i + 1$) with:
+//! 1. Direct & same-pair integer tightening ($2x \le c \implies x \le \lfloor c / 2 \rfloor$).
+//! 2. Exact Bellman-Ford shortest paths over the $(2n + 1)$-node difference graph plus diagonal tightening
+//!    ($2x \le d(x^-, x^+)$ and $-2x \le d(x^+, x^-)$) to fixpoint.
+
+import domains.shapes.ext_dom.{
+  Bound,
+  DomainRefusal,
+  Interval,
+  bound_cmp,
+  bound_neg,
+  iv_at_least,
+  iv_at_most,
+  iv_closed,
+  iv_eq,
+  iv_hi,
+  iv_is_empty,
+  iv_lo,
+  iv_meet,
+  iv_top,
+};
+
+import domains.shapes.ext_dom_int.{VarId};
+
+import domains.units.ext_num.{floor_div};
+
+/// One Unit Two-Variable Per Inequality (UTVPI) constraint over integer variables.
+///
+/// ## Variants
+/// - [#diff]: $x - y \le \text{bound}$.
+/// - [#sum]: $x + y \le \text{bound}$.
+/// - [#negSum]: $-x - y \le \text{bound}$.
+/// - [#upper]: $x \le \text{bound}$.
+/// - [#lower]: $x \ge \text{bound}$.
+type UtvpiConstraint = #diff(x: VarId, y: VarId, bound: int)
+  | #sum(x: VarId, y: VarId, bound: int)
+  | #negSum(x: VarId, y: VarId, bound: int)
+  | #upper(var: VarId, bound: int)
+  | #lower(var: VarId, bound: int);
+
+/// Outcome of running [utvpi_solve].
+///
+/// ## Variants
+/// - [#unsat]: System has no integer solution.
+/// - [#sat]: System is satisfiable with tightened integer `bounds` for `0..var_count`.
+/// - [#refusal]: Deterministic structural refusal.
+type UtvpiSolution = #unsat | #sat(bounds: [Interval]) | #refusal(ref: DomainRefusal);
+
+/// Directed weighted edge $u \to v$ with weight $w$ encoding $d[v] \le d[u] + w$.
+///
+/// ## Fields
+/// - [src]: Source node index in `0..2n+1`.
+/// - [dst]: Destination node index in `0..2n+1`.
+/// - [w]: Exact integer edge weight.
+struct DiffEdge { src: int, dst: int, w: int }
+
+/// Doubled-variable UTVPI solver accumulating constraints over variables `0..var_count`.
+///
+/// ## Fields
+/// - [var_count]: Number of declared variables.
+/// - [constraints]: Accumulated UTVPI constraints.
+struct UtvpiSolver { var_count: int, constraints: [UtvpiConstraint] }
+
+/// Creates an empty [UtvpiSolver] for [var_count] integer variables.
+///
+/// ## Params
+/// - [var_count]: Number of variables ($n \ge 0$).
+///
+/// ## Returns
+/// Empty [UtvpiSolver].
+utvpi_new(var_count: int) -> UtvpiSolver = UtvpiSolver(
+  var_count: if var_count < 0 then 0 else var_count,
+  constraints: [],
+);
+
+/// Appends [c] to [solver].
+///
+/// ## Params
+/// - [solver]: Current solver state.
+/// - [c]: Constraint to add.
+///
+/// ## Returns
+/// Updated [UtvpiSolver].
+utvpi_add(solver: UtvpiSolver, c: UtvpiConstraint) -> UtvpiSolver = solver with {
+  constraints = solver.constraints.push(c),
+};
+
+/// Encodes one UTVPI constraint [c] into `(edges, bounds)` using the $2n$ doubled graph.
+///
+/// ## Params
+/// - [c]: Constraint to encode.
+/// - [edges]: Accumulated edge array.
+/// - `bounds`: Accumulated unary bounds.
+///
+/// ## Returns
+/// Updated `(edges, bounds)`.
+local encode_one_utvpi(c: UtvpiConstraint, edges: [DiffEdge], bounds: [Interval]) -> (
+  [DiffEdge],
+  [Interval],
+) = match c {
+  #diff(x, y, b) -> {
+    px = 2 * x.raw;
+    nx = 2 * x.raw + 1;
+    py = 2 * y.raw;
+    ny = 2 * y.raw + 1;
+    // `x - y <= b` encodes `py -> px (b)` and `nx -> ny (b)`.
+    e1 = edges.push(DiffEdge(src: py, dst: px, w: b));
+    (e1.push(DiffEdge(src: nx, dst: ny, w: b)), bounds)
+  },
+  #sum(x, y, b) -> if x.raw == y.raw {
+    hi = floor_div(b, 2) else _ -> 0;
+    cur = bounds[x.raw] else #outOfBounds -> iv_top();
+    nb: [Interval] = bounds.set(x.raw, iv_meet(cur, iv_at_most(hi))) else #outOfBounds -> [];
+    (edges, nb)
+  } else {
+    px = 2 * x.raw;
+    nx = 2 * x.raw + 1;
+    py = 2 * y.raw;
+    ny = 2 * y.raw + 1;
+    // `x + y <= b` encodes `ny -> px (b)` and `nx -> py (b)`.
+    e1 = edges.push(DiffEdge(src: ny, dst: px, w: b));
+    (e1.push(DiffEdge(src: nx, dst: py, w: b)), bounds)
+  },
+  #negSum(x, y, b) -> if x.raw == y.raw {
+    lo = -(floor_div(b, 2) else _ -> 0);
+    cur = bounds[x.raw] else #outOfBounds -> iv_top();
+    nb: [Interval] = bounds.set(x.raw, iv_meet(cur, iv_at_least(lo))) else #outOfBounds -> [];
+    (edges, nb)
+  } else {
+    px = 2 * x.raw;
+    nx = 2 * x.raw + 1;
+    py = 2 * y.raw;
+    ny = 2 * y.raw + 1;
+    // `-x - y <= b` encodes `py -> nx (b)` and `px -> ny (b)`.
+    e1 = edges.push(DiffEdge(src: py, dst: nx, w: b));
+    (e1.push(DiffEdge(src: px, dst: ny, w: b)), bounds)
+  },
+  #upper(v, b) -> {
+    cur = bounds[v.raw] else #outOfBounds -> iv_top();
+    nb: [Interval] = bounds.set(v.raw, iv_meet(cur, iv_at_most(b))) else #outOfBounds -> [];
+    (edges, nb)
+  },
+  #lower(v, b) -> {
+    cur = bounds[v.raw] else #outOfBounds -> iv_top();
+    nb: [Interval] = bounds.set(v.raw, iv_meet(cur, iv_at_least(b))) else #outOfBounds -> [];
+    (edges, nb)
+  },
+};
+
+/// Builds the $2n$-node edge list and initial per-variable unary bounds from [constraints].
+///
+/// ## Params
+/// - [var_count]: Number of variables $n$.
+/// - [constraints]: UTVPI constraints.
+///
+/// ## Returns
+/// Pair `(edges, self_bounds)`.
+local encode_utvpi(var_count: int, constraints: [UtvpiConstraint]) -> ([DiffEdge], [Interval]) {
+  init_b = loop i {
+    initial .acc: [Interval] = [];
+    while i < var_count;
+    acc' = acc.push(iv_top());
+  }.acc;
+  st = loop i {
+    initial .edges: [DiffEdge] = [];
+    initial .bounds = init_b;
+    while i < constraints.len();
+    c = constraints[i] else #outOfBounds -> #upper(var: VarId(raw: 0), bound: 0);
+    (ne, nb) = encode_one_utvpi(c, edges, bounds);
+    edges' = ne;
+    bounds' = nb;
+  };
+  (st.edges, st.bounds)
+}
+
+/// Performs one full Bellman-Ford relaxation pass over [edges], returning `(next_dist, changed)`.
+///
+/// ## Params
+/// - [dist]: Current shortest-path upper bounds (`#posInf` means unreachable).
+/// - [edges]: Directed weighted edges.
+///
+/// ## Returns
+/// Updated distances and change flag.
+local relax_edges(dist: [Bound], edges: [DiffEdge]) -> ([Bound], bool) {
+  st = loop i {
+    initial .d = dist;
+    initial .changed = false;
+    while i < edges.len();
+    e = edges[i] else #outOfBounds -> DiffEdge(src: 0, dst: 0, w: 0);
+    du = d[e.src] else #outOfBounds -> #posInf;
+    (nd, ch) = match du {
+      #finite(uval) -> {
+        cand = #finite(v: uval + e.w);
+        dv = d[e.dst] else #outOfBounds -> #posInf;
+        if bound_cmp(cand, dv) == #lt {
+          upd: [Bound] = d.set(e.dst, cand) else #outOfBounds -> [];
+          (upd, true)
+        } else { (d, false) }
+      },
+      _ -> (d, false),
+    };
+    d' = nd;
+    if ch {
+      changed' = true;
+    };
+  };
+  (st.d, st.changed)
+}
+
+/// Computes single-source shortest paths from [src] over `m` nodes using Bellman-Ford.
+///
+/// Returns `#negCycle` if any negative cycle is reachable from [src], otherwise `#ok(dist:)`.
+///
+/// ## Params
+/// - [m]: Node count ($2n + 1$).
+/// - [src]: Source node index.
+/// - [edges]: Graph edges.
+///
+/// ## Returns
+/// `#ok(dist:)` or `#negCycle`.
+local sssp_bellman_ford(m: int, src: int, edges: [DiffEdge]) -> #ok(dist: [Bound]) | #negCycle {
+  init_d = loop i {
+    initial .acc: [Bound] = [];
+    while i < m;
+    acc' = acc.push(if i == src then #finite(v: 0) else #posInf);
+  }.acc;
+  // Relax at most `m - 1` rounds; stop early upon convergence.
+  st = loop iter {
+    initial .d = init_d;
+    initial done = false;
+    while iter < m && !done;
+    (nd, ch) = relax_edges(d, edges);
+    d' = nd;
+    if !ch {
+      done' = true;
+    };
+  };
+  // One extra relaxation detects a negative-weight cycle.
+  (_, still_ch) = relax_edges(st.d, edges);
+  if still_ch then #negCycle else #ok(dist: st.d)
+}
+
+/// Appends unary bound edges to [base_edges] using virtual zero node `m = 2n`.
+///
+/// ## Params
+/// - [m]: Base doubled-node count ($2n$).
+/// - [base_edges]: Binary difference edges.
+/// - `bounds`: Per-variable intervals.
+///
+/// ## Returns
+/// Extended edge list over `m + 1` nodes.
+local add_unary_edges(m: int, base_edges: [DiffEdge], bounds: [Interval]) -> [DiffEdge] = loop i {
+  initial .edges = base_edges;
+  while i < bounds.len();
+  iv = bounds[i] else #outOfBounds -> iv_top();
+  px = 2 * i;
+  nx = 2 * i + 1;
+  e1: [DiffEdge] = match iv_hi(iv) {
+    #finite(hi) -> {
+      ea = edges.push(DiffEdge(src: m, dst: px, w: hi));
+      ea.push(DiffEdge(src: nx, dst: m, w: hi))
+    },
+    _ -> edges,
+  };
+  e2: [DiffEdge] = match iv_lo(iv) {
+    #finite(lo) -> {
+      ea = e1.push(DiffEdge(src: px, dst: m, w: -lo));
+      ea.push(DiffEdge(src: m, dst: nx, w: -lo))
+    },
+    _ -> e1,
+  };
+  edges' = e2;
+}.edges;
+
+/// Tightens variable bounds from zero-reference shortest paths `d_zero`.
+///
+/// ## Params
+/// - [n]: Variable count.
+/// - [d_zero]: Distances from virtual zero node `2n`.
+/// - `bounds`: Current intervals.
+///
+/// ## Returns
+/// `#ok(bounds:, changed:)` or `#unsat`.
+local tighten_from_zero(n: int, d_zero: [Bound], bounds: [Interval]) -> #ok(bounds: [Interval], changed: bool)
+  | #unsat {
+  st = loop i {
+    initial .b = bounds;
+    initial .ch = false;
+    initial .empty = false;
+    while i < n && !empty;
+    cur = b[i] else #outOfBounds -> iv_top();
+    hi_b = d_zero[2 * i] else #outOfBounds -> #posInf;
+    lo_raw = d_zero[2 * i + 1] else #outOfBounds -> #posInf;
+    next_iv = iv_meet(cur, iv_closed(bound_neg(lo_raw), hi_b));
+    if iv_is_empty(next_iv) {
+      empty' = true;
+    } else if !iv_eq(next_iv, cur) {
+      nb: [Interval] = b.set(i, next_iv) else #outOfBounds -> [];
+      b' = nb;
+      ch' = true;
+    };
+  };
+  if st.empty then #unsat else #ok(bounds: st.b, changed: st.ch)
+}
+
+/// Tightens variable bounds via cross-diagonal distances $2x \le d(x^-, x^+)$ and $-2x \le d(x^+, x^-)$.
+///
+/// ## Params
+/// - [n]: Variable count.
+/// - [edges]: Full `(2n + 1)`-node edge list.
+/// - `bounds`: Current intervals.
+/// - [init_ch]: Initial change flag from zero-reference pass.
+///
+/// ## Returns
+/// `#ok(bounds:, changed:)` or `#unsat`.
+local tighten_diagonals(n: int, edges: [DiffEdge], bounds: [Interval], init_ch: bool) -> #ok(
+  bounds: [Interval],
+  changed: bool,
+)
+  | #unsat {
+  nodes = 2 * n + 1;
+  st = loop i {
+    initial .b = bounds;
+    initial .ch = init_ch;
+    initial .unsat = false;
+    while i < n && !unsat;
+    px = 2 * i;
+    nx = 2 * i + 1;
+    match sssp_bellman_ford(nodes, nx, edges) {
+      #negCycle -> {
+        unsat' = true;
+      },
+      #ok(d_neg) -> match sssp_bellman_ford(nodes, px, edges) {
+        #negCycle -> {
+          unsat' = true;
+        },
+        #ok(d_pos) -> {
+          cur = b[i] else #outOfBounds -> iv_top();
+          hi_diag = match d_neg[px] else #outOfBounds -> #posInf {
+            #finite(w) -> #finite(v: floor_div(w, 2) else _ -> 0),
+            _ -> #posInf,
+          };
+          lo_diag = match d_pos[nx] else #outOfBounds -> #posInf {
+            #finite(w) -> #finite(v: -(floor_div(w, 2) else _ -> 0)),
+            _ -> #negInf,
+          };
+          next_iv = iv_meet(cur, iv_closed(lo_diag, hi_diag));
+          if iv_is_empty(next_iv) {
+            unsat' = true;
+          } else if !iv_eq(next_iv, cur) {
+            nb: [Interval] = b.set(i, next_iv) else #outOfBounds -> [];
+            b' = nb;
+            ch' = true;
+          };
+        },
+      },
+    };
+  };
+  if st.unsat then #unsat else #ok(bounds: st.b, changed: st.ch)
+}
+
+/// Solves [solver] over $\mathbb{Z}^n$, propagating unary and integer-tightened diagonal bounds until
+/// fixpoint.
+///
+/// ## Params
+/// - [solver]: Accumulated UTVPI constraint system.
+///
+/// ## Returns
+/// [UtvpiSolution] (`#unsat`, `#sat(bounds:)`, or `#refusal(ref:)`).
+utvpi_solve(solver: UtvpiSolver) -> UtvpiSolution {
+  n = solver.var_count;
+  if n == 0 { #sat(bounds: []) } else {
+    (base_edges, init_b) = encode_utvpi(n, solver.constraints);
+    has_empty = loop i {
+      initial .bad = false;
+      while i < n && !bad;
+      if iv_is_empty(init_b[i] else #outOfBounds -> iv_top()) {
+        bad' = true;
+      };
+    }.bad;
+    if has_empty { #unsat } else {
+      max_rounds = 2 * n + 2;
+      nodes = 2 * n + 1;
+      st = loop iter {
+        initial .b = init_b;
+        initial .unsat = false;
+        initial done = false;
+        while iter < max_rounds && !unsat && !done;
+        edges = add_unary_edges(2 * n, base_edges, b);
+        match sssp_bellman_ford(nodes, 2 * n, edges) {
+          #negCycle -> {
+            unsat' = true;
+          },
+          #ok(d_zero) -> match tighten_from_zero(n, d_zero, b) {
+            #unsat -> {
+              unsat' = true;
+            },
+            #ok(b1, ch1) -> match tighten_diagonals(n, edges, b1, ch1) {
+              #unsat -> {
+                unsat' = true;
+              },
+              #ok(b2, ch2) -> {
+                b' = b2;
+                if !ch2 {
+                  done' = true;
+                };
+              },
+            },
+          },
+        };
+      };
+      if st.unsat then #unsat else #sat(bounds: st.b)
+    }
+  }
+}

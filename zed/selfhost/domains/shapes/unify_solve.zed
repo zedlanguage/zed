@@ -1,0 +1,361 @@
+//! Active-variable UTVPI and acyclic-linear solver phases for `domains.shapes.unify`.
+//!
+//! Mirrors the active solver orchestration of `crates/zed-domains/src/shapes/unify_solve.rs`.
+
+import domains.shapes.errors.{ShapeError, obligation_from_refusal};
+
+import domains.shapes.expr.{AffineSize, AffineTerm, SizeVarId, aff_zero};
+
+import domains.shapes.ext_acyclic.{acyclic_add, acyclic_solve, acyclic_with_bounds};
+
+import domains.shapes.ext_dom.{DomainRefusal, Interval, iv_eq, iv_hi, iv_lo, iv_meet, iv_top};
+
+import domains.shapes.ext_dom_int.{CmpOp, LinearConstraint, LinearTerm, VarId};
+
+import domains.shapes.ext_utvpi.{UtvpiConstraint, UtvpiSolver, utvpi_add, utvpi_new, utvpi_solve};
+
+import domains.shapes.unify_verify.{ShapeIneq, shape_unsat_err};
+
+import domains.units.ext_rat.{rat_from_int};
+
+/// Constructs a `#structuralRefusal` `ShapeError` wrapping [refusal] and [obligation].
+///
+/// ## Params
+/// - [refusal]: Underlying domain refusal.
+/// - [obligation]: Proof obligation summary.
+///
+/// ## Returns
+/// `#structuralRefusal` `ShapeError`.
+local refusal_err(refusal: DomainRefusal, obligation: Utf8String) -> ShapeError = #structuralRefusal(
+  obligation: obligation_from_refusal(refusal, obligation),
+);
+
+/// Returns `true` iff `(expr, op)` is a 2-variable unit-coefficient UTVPI constraint (`op != #ne`).
+///
+/// ## Params
+/// - [expr]: Affine expression.
+/// - [op]: Comparison operator.
+///
+/// ## Returns
+/// `true` iff `expr` has 2 terms with coefficients in `{-1, +1}` and `op != #ne`.
+local is_utvpi_constraint(expr: AffineSize, op: CmpOp) -> bool = if expr.terms.len() != 2 || op == #ne {
+  false
+} else {
+  t0 = expr.terms[0] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+  t1 = expr.terms[1] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+  (t0.coeff == 1 || t0.coeff == -1) && (t1.coeff == 1 || t1.coeff == -1)
+};
+
+/// Appends one `+-x +- y <= bound` UTVPI constraint to [utvpi].
+///
+/// ## Params
+/// - [utvpi]: Solver state.
+/// - [x]: Local first variable.
+/// - [x_pos]: `true` for `+x`, `false` for `-x`.
+/// - [y]: Local second variable.
+/// - [y_pos]: `true` for `+y`, `false` for `-y`.
+/// - [bound]: Exact integer upper bound.
+///
+/// ## Returns
+/// Updated `UtvpiSolver`.
+local push_utvpi_le(
+  utvpi: UtvpiSolver,
+  x: VarId,
+  x_pos: bool,
+  y: VarId,
+  y_pos: bool,
+  bound: int,
+) -> UtvpiSolver {
+  c: UtvpiConstraint = if x_pos && y_pos { #sum(x:, y:, bound:) } else if x_pos && !y_pos {
+    #diff(x:, y:, bound:)
+  } else if !x_pos && y_pos { #diff(x: y, y: x, bound:) } else { #negSum(x:, y:, bound:) };
+  utvpi_add(utvpi, c)
+}
+
+/// Encodes `(expr, op)` into [utvpi] if it belongs to the UTVPI fragment.
+///
+/// ## Params
+/// - [utvpi]: Current solver.
+/// - [local_of]: Mapping `SizeVarId.raw -> local VarId.raw`.
+/// - [expr]: Affine expression.
+/// - [op]: Comparison operator.
+///
+/// ## Returns
+/// Pair `(next_solver, pushed)`.
+local push_utvpi_constraint(utvpi: UtvpiSolver, local_of: int ->? int, expr: AffineSize, op: CmpOp) -> (
+  UtvpiSolver,
+  bool,
+) = if !is_utvpi_constraint(expr, op) { (utvpi, false) } else {
+  t0 = expr.terms[0] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+  t1 = expr.terms[1] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+  x = VarId(raw: local_of.get(t0.var.raw) else #notFound -> 0);
+  y = VarId(raw: local_of.get(t1.var.raw) else #notFound -> 0);
+  rhs = -expr.constant;
+  c0_pos = t0.coeff == 1;
+  c1_pos = t1.coeff == 1;
+  next = match op {
+    #le -> push_utvpi_le(utvpi, x, c0_pos, y, c1_pos, rhs),
+    #lt -> push_utvpi_le(utvpi, x, c0_pos, y, c1_pos, rhs - 1),
+    #ge -> push_utvpi_le(utvpi, x, !c0_pos, y, !c1_pos, -rhs),
+    #gt -> push_utvpi_le(utvpi, x, !c0_pos, y, !c1_pos, -rhs - 1),
+    _ -> {
+      u1 = push_utvpi_le(utvpi, x, c0_pos, y, c1_pos, rhs);
+      push_utvpi_le(u1, x, !c0_pos, y, !c1_pos, -rhs)
+    },
+  };
+  (next, true)
+};
+
+/// Converts an active affine constraint `(expr, op)` to a `LinearConstraint` over local `VarId`s.
+///
+/// ## Params
+/// - [local_of]: Mapping `SizeVarId.raw -> local VarId.raw`.
+/// - [expr]: Affine left-hand side.
+/// - [op]: Comparison operator.
+///
+/// ## Returns
+/// Exact rational `LinearConstraint`.
+local to_linear_constraint(local_of: int ->? int, expr: AffineSize, op: CmpOp) -> LinearConstraint {
+  terms = loop i {
+    initial .acc: [LinearTerm] = [];
+    while i < expr.terms.len();
+    t = expr.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+    lv = VarId(raw: local_of.get(t.var.raw) else #notFound -> 0);
+    acc' = acc.push(LinearTerm(var: lv, coeff: rat_from_int(t.coeff)));
+  }.acc;
+  LinearConstraint(terms:, op:, rhs: rat_from_int(-expr.constant))
+}
+
+/// Merges local solver output bounds [local_bounds] back into global [bounds].
+///
+/// ## Params
+/// - [bounds]: Global intervals.
+/// - [global_of]: Active global variables `local_idx -> SizeVarId`.
+/// - [local_bounds]: Tightened local intervals.
+///
+/// ## Returns
+/// Pair `(next_bounds, narrowed)`.
+local merge_local_bounds(bounds: [Interval], global_of: [SizeVarId], local_bounds: [Interval]) -> (
+  [Interval],
+  bool,
+) {
+  st = loop i {
+    initial .b = bounds;
+    initial .narrowed = false;
+    while i < global_of.len();
+    gv = global_of[i] else #outOfBounds -> SizeVarId(raw: 0);
+    cur = b[gv.raw] else #outOfBounds -> iv_top();
+    lb = local_bounds[i] else #outOfBounds -> iv_top();
+    next = iv_meet(cur, lb);
+    if !iv_eq(next, cur) {
+      nb: [Interval] = b.set(gv.raw, next) else #outOfBounds -> [];
+      b' = nb;
+      narrowed' = true;
+    };
+  };
+  (st.b, st.narrowed)
+}
+
+/// Runs the active-variable UTVPI solver phase and meets tightened intervals back into [bounds].
+///
+/// ## Params
+/// - [bounds]: Global variable bounds.
+/// - [local_of]: Map `global_var -> local_var`.
+/// - [global_of]: Active global variables `local_idx -> SizeVarId`.
+/// - [eqs]: Active affine equalities.
+/// - [ineqs]: Active affine inequalities.
+///
+/// ## Returns
+/// `#ok(bounds:, has_utvpi:, narrowed:)` or `#err(err:)`.
+local run_utvpi_phase(
+  bounds: [Interval],
+  local_of: int ->? int,
+  global_of: [SizeVarId],
+  eqs: [AffineSize],
+  ineqs: [ShapeIneq],
+) -> #ok(bounds: [Interval], has_utvpi: bool, narrowed: bool) | #err(err: ShapeError) {
+  u0 = loop i {
+    initial .u = utvpi_new(global_of.len());
+    while i < global_of.len();
+    gv = global_of[i] else #outOfBounds -> SizeVarId(raw: 0);
+    lv = VarId(raw: i);
+    iv = bounds[gv.raw] else #outOfBounds -> iv_top();
+    u1 = match iv_lo(iv) { #finite(lo) -> utvpi_add(u, #lower(var: lv, bound: lo)), _ -> u };
+    u2 = match iv_hi(iv) { #finite(hi) -> utvpi_add(u1, #upper(var: lv, bound: hi)), _ -> u1 };
+    u' = u2;
+  }.u;
+  st_eq = loop i {
+    initial .u = u0;
+    initial .has = false;
+    while i < eqs.len();
+    eq = eqs[i] else #outOfBounds -> aff_zero();
+    (nu, pushed) = push_utvpi_constraint(u, local_of, eq, #eq);
+    u' = nu;
+    if pushed {
+      has' = true;
+    };
+  };
+  st_all = loop i {
+    initial .u = st_eq.u;
+    initial .has = st_eq.has;
+    while i < ineqs.len();
+    iq = ineqs[i] else #outOfBounds -> ShapeIneq(expr: aff_zero(), op: #eq);
+    (nu, pushed) = push_utvpi_constraint(u, local_of, iq.expr, iq.op);
+    u' = nu;
+    if pushed {
+      has' = true;
+    };
+  };
+  if !st_all.has { #ok(bounds:, has_utvpi: false, narrowed: false) } else {
+    match utvpi_solve(st_all.u) {
+      #unsat -> #err(
+        err: shape_unsat_err(
+          "UTVPI size constraints are unsatisfiable",
+          "affine 2-variable shape constraints have no non-negative integer solution",
+        ),
+      ),
+      #sat(u_bounds) -> {
+        (nb, narrowed) = merge_local_bounds(bounds, global_of, u_bounds);
+        #ok(bounds: nb, has_utvpi: true, narrowed:)
+      },
+      #refusal(r) -> #err(err: refusal_err(r, "UTVPI size system exceeded solver bounds")),
+    }
+  }
+}
+
+/// Runs the active-variable acyclic linear solver phase on non-UTVPI constraints.
+///
+/// ## Params
+/// - [bounds]: Global variable bounds.
+/// - [local_of]: Map `global_var -> local_var`.
+/// - [global_of]: Active global variables.
+/// - [eqs]: Active equalities.
+/// - [ineqs]: Active inequalities.
+///
+/// ## Returns
+/// `#ok(bounds:, narrowed:)` or `#err(err:)`.
+local run_acyclic_linear_phase(
+  bounds: [Interval],
+  local_of: int ->? int,
+  global_of: [SizeVarId],
+  eqs: [AffineSize],
+  ineqs: [ShapeIneq],
+) -> #ok(bounds: [Interval], narrowed: bool) | #err(err: ShapeError) {
+  active_b = loop i {
+    initial .acc: [Interval] = [];
+    while i < global_of.len();
+    gv = global_of[i] else #outOfBounds -> SizeVarId(raw: 0);
+    acc' = acc.push(bounds[gv.raw] else #outOfBounds -> iv_top());
+  }.acc;
+  st_eq = loop i {
+    initial .lin = acyclic_with_bounds(active_b);
+    initial .has = false;
+    while i < eqs.len();
+    eq = eqs[i] else #outOfBounds -> aff_zero();
+    if !is_utvpi_constraint(eq, #eq) {
+      lin' = acyclic_add(lin, to_linear_constraint(local_of, eq, #eq));
+      has' = true;
+    };
+  };
+  st_all = loop i {
+    initial .lin = st_eq.lin;
+    initial .has = st_eq.has;
+    while i < ineqs.len();
+    iq = ineqs[i] else #outOfBounds -> ShapeIneq(expr: aff_zero(), op: #eq);
+    if !is_utvpi_constraint(iq.expr, iq.op) {
+      lin' = acyclic_add(lin, to_linear_constraint(local_of, iq.expr, iq.op));
+      has' = true;
+    };
+  };
+  if !st_all.has { #ok(bounds:, narrowed: false) } else {
+    match acyclic_solve(st_all.lin) {
+      #unsat -> #err(
+        err: shape_unsat_err(
+          "linear shape constraints have no integer solution",
+          "affine tensor shape constraints are unsatisfiable over `int[0..]`",
+        ),
+      ),
+      #narrowed(lin_bounds) -> {
+        (nb, narrowed) = merge_local_bounds(bounds, global_of, lin_bounds);
+        #ok(bounds: nb, narrowed:)
+      },
+      #refusal(r) -> #err(
+        err: refusal_err(r, "coupled cyclic tensor size constraints require an explicit proof obligation"),
+      ),
+    }
+  }
+}
+
+/// Interns all variables appearing in [terms] into `(local_of, global_of)`.
+///
+/// ## Params
+/// - [local_of]: Current map `global_raw -> local_raw`.
+/// - [global_of]: Current array of global `SizeVarId`.
+/// - [terms]: Affine terms to scan.
+///
+/// ## Returns
+/// Updated `(local_of, global_of)`.
+local intern_terms(local_of: int ->? int, global_of: [SizeVarId], terms: [AffineTerm]) -> (
+  int ->? int,
+  [SizeVarId],
+) {
+  st = loop i {
+    initial .loc = local_of;
+    initial .glob = global_of;
+    while i < terms.len();
+    t = terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+    if !loc.contains(t.var.raw) {
+      id = glob.len();
+      loc' = loc.set(t.var.raw, id);
+      glob' = glob.push(t.var);
+    };
+  };
+  (st.loc, st.glob)
+}
+
+/// Runs UTVPI + acyclic linear solving (plus a second UTVPI round if linear solving narrowed bounds and UTVPI
+/// constraints were present).
+///
+/// ## Params
+/// - [bounds]: Global variable bounds.
+/// - [eqs]: Active equalities.
+/// - [ineqs]: Active inequalities.
+///
+/// ## Returns
+/// `#ok(bounds:, narrowed:)` or `#err(err:)`.
+solve_active_constraints(bounds: [Interval], eqs: [AffineSize], ineqs: [ShapeIneq]) -> #ok(
+  bounds: [Interval],
+  narrowed: bool,
+)
+  | #err(err: ShapeError) {
+  s1 = loop i {
+    initial .loc: int ->? int = Map();
+    initial .glob: [SizeVarId] = [];
+    while i < eqs.len();
+    eq = eqs[i] else #outOfBounds -> aff_zero();
+    (nl, ng) = intern_terms(loc, glob, eq.terms);
+    loc' = nl;
+    glob' = ng;
+  };
+  s2 = loop i {
+    initial .loc = s1.loc;
+    initial .glob = s1.glob;
+    while i < ineqs.len();
+    iq = ineqs[i] else #outOfBounds -> ShapeIneq(expr: aff_zero(), op: #eq);
+    (nl, ng) = intern_terms(loc, glob, iq.expr.terms);
+    loc' = nl;
+    glob' = ng;
+  };
+  match run_utvpi_phase(bounds, s2.loc, s2.glob, eqs, ineqs) {
+    #err(e) -> #err(err: e),
+    #ok(b1, has_u, n1) -> match run_acyclic_linear_phase(b1, s2.loc, s2.glob, eqs, ineqs) {
+      #err(e) -> #err(err: e),
+      #ok(b2, n2) -> if has_u && n2 {
+        match run_utvpi_phase(b2, s2.loc, s2.glob, eqs, ineqs) {
+          #err(e) -> #err(err: e),
+          #ok(b3, _, n3) -> #ok(bounds: b3, narrowed: n1 || n2 || n3),
+        }
+      } else { #ok(bounds: b2, narrowed: n1 || n2) },
+    },
+  }
+}

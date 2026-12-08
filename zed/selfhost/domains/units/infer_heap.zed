@@ -1,0 +1,93 @@
+//! $O(\log n)$ binary min-heap on `(nnz, row_id, version)` matching Rust `BTreeSet<(usize, usize)>` priority
+//! order for Markowitz sparse Gaussian elimination (`§4.1`).
+//!
+//! Split from `infer_solve.zed` so every module stays comfortably below the 500 LOC cap.
+
+/// Priority queue entry ordered by `(nnz, row_id)` ascending (matching `BTreeSet<(usize, usize)>`).
+///
+/// ## Fields
+/// - [nnz]: Number of non-zero variable terms in `rows[row_id].lhs`.
+/// - [row_id]: Row index in `rows`.
+/// - [version]: Snapshot of `rows[row_id].version` when inserted (stale entries skipped on pop).
+struct HeapEntry { nnz: int, row_id: int, version: int }
+
+/// Strict min-heap ordering on `(nnz, row_id)` matching Rust `BTreeSet<(usize, usize)>`.
+///
+/// ## Params
+/// - [a]: Left heap entry.
+/// - [b]: Right heap entry.
+///
+/// ## Returns
+/// `true` iff [a] has strictly higher priority than [b].
+local heap_lt(a: HeapEntry, b: HeapEntry) -> bool = a.nnz < b.nnz || a.nnz == b.nnz && a.row_id < b.row_id;
+
+/// Pushes [entry] into binary min-heap [heap] in $O(\log n)$ time with zero `RC=2` copies.
+///
+/// ## Params
+/// - [heap]: Existing binary min-heap array.
+/// - [entry]: Entry to insert.
+///
+/// ## Returns
+/// Updated min-heap array.
+heap_push(heap: [HeapEntry], entry: HeapEntry) -> [HeapEntry] {
+  dummy = HeapEntry(nnz: 0, row_id: 0, version: 0);
+  h0 = heap.push(entry);
+  loop {
+    initial .h = h0;
+    initial idx = h0.len() - 1;
+    initial done = false;
+    while idx > 0 && !done;
+    parent = (idx - 1) div 2;
+    cur = h[idx] else #outOfBounds -> dummy;
+    par = h[parent] else #outOfBounds -> dummy;
+    if heap_lt(cur, par) {
+      h1: [HeapEntry] = h.set(idx, par) else #outOfBounds -> [];
+      h2: [HeapEntry] = h1.set(parent, cur) else #outOfBounds -> [];
+      h' = h2;
+      idx' = parent;
+    } else {
+      done' = true;
+    };
+  }.h
+}
+
+/// Pops the minimum [HeapEntry] from non-empty binary min-heap [heap] in $O(\log n)$ time.
+///
+/// ## Params
+/// - [heap]: Non-empty min-heap array.
+///
+/// ## Returns
+/// Pair `(min_entry, remaining_heap)`.
+heap_pop(heap: [HeapEntry]) -> (HeapEntry, [HeapEntry]) {
+  dummy = HeapEntry(nnz: 0, row_id: 0, version: 0);
+  top = heap[0] else #outOfBounds -> dummy;
+  n = heap.len();
+  if n <= 1 { (top, []) } else {
+    last = heap[n - 1] else #outOfBounds -> dummy;
+    trimmed = heap.slice(0, n - 1);
+    h0: [HeapEntry] = trimmed.set(0, last) else #outOfBounds -> [];
+    m = h0.len();
+    sifted = loop {
+      initial .h = h0;
+      initial idx = 0;
+      initial done = false;
+      while !done;
+      l = 2 * idx + 1;
+      r = l + 1;
+      cur = h[idx] else #outOfBounds -> dummy;
+      best_i = if l < m && heap_lt(h[l] else #outOfBounds -> dummy, cur) then l else idx;
+      best_v = h[best_i] else #outOfBounds -> dummy;
+      best2 = if r < m && heap_lt(h[r] else #outOfBounds -> dummy, best_v) then r else best_i;
+      if best2 == idx {
+        done' = true;
+      } else {
+        swap_v = h[best2] else #outOfBounds -> dummy;
+        h1: [HeapEntry] = h.set(idx, swap_v) else #outOfBounds -> [];
+        h2: [HeapEntry] = h1.set(best2, cur) else #outOfBounds -> [];
+        h' = h2;
+        idx' = best2;
+      };
+    }.h;
+    (top, sifted)
+  }
+}

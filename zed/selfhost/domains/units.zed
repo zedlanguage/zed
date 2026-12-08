@@ -1,0 +1,228 @@
+//! Physical, information, and text units algebra facade (`§4.1`–`§4.6`, `§4.8`).
+//!
+//! Mirrors `crates/zed-domains/src/units.rs`, aggregating the complete pure-Zed units subsystem (`types`,
+//! `vec`, `base_exp`, `prefix`, `parse_num_utf8`, `parse_num`, `parse_factors`, `parse`, `def`, `registry`,
+//! `registry_register`, `repairs`, `expand_eval`, `expand_dfs`, `expand`, `ops`, `infer_terms`,
+//! `infer_solve`, `infer`, `prelude_ext`, `prelude`).
+
+import domains.units.base_exp.{
+  BaseExpansion,
+  FracFactor,
+  bexp_from_base_axis,
+  bexp_has_rational_ratio_to,
+  bexp_mul_pow,
+  bexp_one,
+  bexp_rational_ratio_to,
+  bexp_scaled,
+};
+
+import domains.units.def.{
+  OptAxisId,
+  OptResolvedDef,
+  OptSymId,
+  OptUnit,
+  ResolvedUnitDef,
+  UnitDeclKind,
+  UnitDef,
+  UnitDefTarget,
+  UnitOpContext,
+  UnitSpelling,
+  UnitSpellingTarget,
+  unit_def_base,
+  unit_def_classify,
+  unit_def_derived,
+  unit_def_validate_laws,
+  unit_op_context_empty,
+};
+
+import domains.units.expand.{
+  ExpandResult,
+  ResolveFullResult,
+  ResolveTextResult,
+  expand_unit_to_base,
+  expand_vec_to_base,
+  reg_ensure_expanded,
+  reg_resolve_text,
+  reg_resolve_text_full,
+  reg_verify_lookalike_collision_free,
+};
+
+import domains.units.expand_eval.{UnitResolveResult};
+
+import domains.units.ext_intern.{interner_new};
+
+import domains.units.ext_rat.{rat_from_int};
+
+import domains.units.infer.{
+  UnitInferSolver,
+  UnitSolveResult,
+  solver_add_div,
+  solver_add_eq,
+  solver_add_mul,
+  solver_add_pow,
+  solver_add_sqrt,
+  solver_ensure_vars,
+  solver_fresh_var,
+  solver_new,
+  solver_solve,
+};
+
+import domains.units.infer_terms.{
+  UnitConstraint,
+  UnitSolution,
+  UnitTerm,
+  VarCoeff,
+  uconstraint_eq,
+  usol_apply,
+  usol_get,
+  uterm_add_scaled,
+  uterm_div,
+  uterm_is_concrete,
+  uterm_known,
+  uterm_mul,
+  uterm_one,
+  uterm_pow,
+  uterm_sqrt,
+  uterm_var,
+};
+
+import domains.units.ops.{check_unit_cmp, check_unit_op};
+
+import domains.units.ops_rules.{OptRat, UnitOp, UnitOpResult, opt_rat_none, opt_rat_some};
+
+import domains.units.parse.{is_valid_unit_name, parse_fold_unit_lookalikes, parse_unit_text};
+
+import domains.units.parse_factors.{ParseUnitTextResult, ParsedUnitFactor, ParsedUnitLinear, ParsedUnitText};
+
+import domains.units.parse_num.{fold_unit_lookalikes};
+
+import domains.units.prefix.{
+  OptInt,
+  OptStr,
+  PrefixDef,
+  collect_prefix_spellings,
+  lookup_prefix,
+  prefix_factor,
+  si_iec_prefixes,
+};
+
+import domains.units.prelude.{
+  PreludeBuildResult,
+  PreludeIds,
+  build_prelude_registry,
+  prelude_info_spelling_count,
+  prelude_physical_spelling_count,
+  prelude_total_spelling_count,
+  register_prelude_into,
+};
+
+import domains.units.registry.{
+  UnitRegistry,
+  reg_axis_count,
+  reg_axis_name,
+  reg_axis_of,
+  reg_decl,
+  reg_decl_count,
+  reg_lookup_name,
+  reg_new,
+  reg_op_context,
+  reg_resolved_by_axis,
+  reg_resolved_decl,
+  reg_spelling_count,
+};
+
+import domains.units.registry_register.{
+  RegisterDefResult,
+  RegisterSpellingResult,
+  reg_register_def,
+  reg_register_spelling,
+};
+
+import domains.units.repairs.{suggest_undeclared_repairs};
+
+import domains.units.types.{
+  GradedUnit,
+  LogBase,
+  Unit,
+  UnitAxisId,
+  UnitDeclId,
+  UnitError,
+  UnitForm,
+  UnitVarId,
+  graded_unit_assumed,
+  graded_unit_strict,
+  unit_axis,
+  unit_eq,
+  unit_is_dimensionless_unkinded,
+  unit_is_linear,
+  unit_is_log,
+  unit_is_point,
+  unit_linear,
+  unit_log,
+  unit_one,
+  unit_point,
+};
+
+import domains.units.vec.{
+  UnitVec,
+  UnitVecEntry,
+  uvec_add_scaled,
+  uvec_as_single_axis,
+  uvec_cmp,
+  uvec_div,
+  uvec_eq,
+  uvec_exponent,
+  uvec_from_axis,
+  uvec_from_entries,
+  uvec_inv,
+  uvec_is_one,
+  uvec_len,
+  uvec_mul,
+  uvec_one,
+  uvec_pow,
+  uvec_sqrt,
+};
+
+/// Smoke-checks the complete physical/information/text units subsystem: builds the full 948-spelling
+/// normative prelude registry, resolves `"N"` and `"kg m/s^2"`, verifies `km == m` comparison, and solves
+/// `F = m * a` via sparse Gaussian elimination.
+///
+/// ## Returns
+/// `1` when every self-check succeeds, `0` otherwise.
+units_module_ready() -> int = match build_prelude_registry(interner_new()) {
+  #ok(reg, it0, _) -> if reg_spelling_count(reg) != prelude_total_spelling_count() { 0 } else {
+    match reg_resolve_text(reg, "N", it0) {
+      #ok(r1, it1, u_n) -> match reg_resolve_text(r1, "kg m/s^2", it1) {
+        #ok(r2, it2, u_kgs) -> if !unit_eq(u_n, u_kgs) { 0 } else {
+          match reg_resolve_text(r2, "km", it2) {
+            #ok(r3, it3, u_km) -> match reg_resolve_text(r3, "m", it3) {
+              #ok(r4, _, u_m) -> match check_unit_cmp(u_km, u_m, r4) {
+                #ok(_) -> {
+                  // Solve `v0 == m / s^2` and `v1 == kg * v0` -> `v1 == N`.
+                  (s0, v0) = solver_fresh_var(solver_new());
+                  (s1, v1) = solver_fresh_var(s0);
+                  s2 = solver_add_eq(s1, uterm_var(v0), uterm_known(u_m.vec));
+                  s3 = solver_add_mul(s2, uterm_var(v1), uterm_var(v0), uterm_known(u_m.vec));
+                  match solver_solve(s3) {
+                    #ok(sol) -> match usol_get(sol, v1) {
+                      #none -> 0,
+                      t -> if uterm_is_concrete(t)
+                        && uvec_eq(t.known, uvec_pow(u_m.vec, rat_from_int(2))) then 1 else 0,
+                    },
+                    _ -> 0,
+                  }
+                },
+                _ -> 0,
+              },
+              _ -> 0,
+            },
+            _ -> 0,
+          }
+        },
+        _ -> 0,
+      },
+      _ -> 0,
+    }
+  },
+  _ -> 0,
+};

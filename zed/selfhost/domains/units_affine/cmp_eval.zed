@@ -1,0 +1,135 @@
+//! Concrete exact evaluation of compiled `CrossUnitCmpPlan` values (`§4.10`, `§4.11`).
+//!
+//! Mirrors `eval_cross_unit_cmp`, `eval_scaled_ord`, and `eval_affine_ord` in
+//! `crates/zed-domains/src/units_affine/cmp.rs` line-for-line in pure `SyntaxMode::DotAssign` Zed.
+
+import domains.units.ext_intern.{f32_partial_cmp, f64_partial_cmp};
+
+import domains.units.ext_num.{Ordering, int_cmp};
+
+import domains.units.ext_rat.{Rat, rat_add, rat_cmp, rat_from_int, rat_mul};
+
+import domains.units_affine.cmp.{CrossUnitCmpPlan};
+
+import domains.units_affine.float_exact.{
+  cmp_float_affine_f32,
+  cmp_float_affine_f64,
+  cmp_float_scaled_f32,
+  cmp_float_scaled_f64,
+};
+
+import domains.units_affine.types.{CmpKind, ConstNumericVal, UnitsAffineError, cmp_apply_ord, cval_kind};
+
+/// Result of evaluating a compiled cross-unit comparison on concrete scalar operands.
+///
+/// ## Variants
+/// - [#ok]: Exact boolean comparison outcome (IEEE 754 NaN-aware).
+/// - [#err]: `#numericTypeMismatch` diagnostic if operand kinds disagree with the plan.
+type CmpEvalResult = #ok(res: bool) | #err(err: UnitsAffineError);
+
+/// Evaluates exact partial ordering of $a \cdot p$ vs $b \cdot q$ for same-kind scalar values and positive
+/// exact integer multipliers `p, q`.
+///
+/// ## Params
+/// - [lhs]: Left scalar constant.
+/// - [p]: Positive integer multiplier on [lhs].
+/// - [rhs]: Right scalar constant.
+/// - [q]: Positive integer multiplier on [rhs].
+///
+/// ## Returns
+/// Exact `Ordering`, or [#none] for NaN or mismatched kinds.
+local eval_scaled_ord(lhs: ConstNumericVal, p: int, rhs: ConstNumericVal, q: int) -> Ordering
+  | #none = match lhs {
+  #int(a) -> match rhs { #int(b) -> int_cmp(a * p, b * q), _ -> #none },
+  #rat(a) -> match rhs {
+    #rat(b) -> rat_cmp(rat_mul(a, rat_from_int(p)), rat_mul(b, rat_from_int(q))),
+    _ -> #none,
+  },
+  #f64(a) -> match rhs { #f64(b) -> cmp_float_scaled_f64(a, p, b, q), _ -> #none },
+  #f32(a) -> match rhs { #f32(b) -> cmp_float_scaled_f32(a, p, b, q), _ -> #none },
+};
+
+/// Evaluates exact partial ordering of affine readings $a \cdot s_1 + o_1$ vs $b \cdot s_2 + o_2$ across
+/// `int`, `rat`, `f64`, and `f32`.
+///
+/// ## Params
+/// - [lhs]: Left scalar reading.
+/// - [s1]: Left positive rational scale.
+/// - [o1]: Left rational offset.
+/// - [rhs]: Right scalar reading.
+/// - [s2]: Right positive rational scale.
+/// - [o2]: Right rational offset.
+///
+/// ## Returns
+/// Exact `Ordering`, or [#none] for NaN or mismatched kinds.
+local eval_affine_ord(
+  lhs: ConstNumericVal,
+  s1: Rat,
+  o1: Rat,
+  rhs: ConstNumericVal,
+  s2: Rat,
+  o2: Rat,
+) -> Ordering | #none = match lhs {
+  #int(a) -> match rhs {
+    #int(b) -> {
+      ar = rat_add(rat_mul(rat_from_int(a), s1), o1);
+      br = rat_add(rat_mul(rat_from_int(b), s2), o2);
+      rat_cmp(ar, br)
+    },
+    _ -> #none,
+  },
+  #rat(a) -> match rhs {
+    #rat(b) -> rat_cmp(rat_add(rat_mul(a, s1), o1), rat_add(rat_mul(b, s2), o2)),
+    _ -> #none,
+  },
+  #f64(a) -> match rhs { #f64(b) -> cmp_float_affine_f64(a, s1, o1, b, s2, o2), _ -> #none },
+  #f32(a) -> match rhs { #f32(b) -> cmp_float_affine_f32(a, s1, o1, b, s2, o2), _ -> #none },
+};
+
+/// Evaluates direct same-unit ordering between two same-kind scalar values.
+///
+/// ## Params
+/// - [lhs]: Left scalar constant.
+/// - [rhs]: Right scalar constant.
+///
+/// ## Returns
+/// Exact `Ordering`, or [#none] for NaN or mismatched kinds.
+local eval_same_unit_ord(lhs: ConstNumericVal, rhs: ConstNumericVal) -> Ordering | #none = match lhs {
+  #int(a) -> match rhs { #int(b) -> int_cmp(a, b), _ -> #none },
+  #rat(a) -> match rhs { #rat(b) -> rat_cmp(a, b), _ -> #none },
+  #f64(a) -> match rhs { #f64(b) -> f64_partial_cmp(a, b), _ -> #none },
+  #f32(a) -> match rhs { #f32(b) -> f32_partial_cmp(a, b), _ -> #none },
+};
+
+/// Evaluates an exact cross-unit comparison (`§4.10`, `§4.11`) on concrete values [lhs] and [rhs] using
+/// compiled [plan] and operator [op].
+///
+/// ## Params
+/// - [plan]: Compiled `CrossUnitCmpPlan`.
+/// - [lhs]: Left scalar value.
+/// - [rhs]: Right scalar value.
+/// - [op]: Relational comparison operator.
+///
+/// ## Returns
+/// `#ok(res:)` boolean outcome, or `#err(#numericTypeMismatch(...))`.
+eval_cross_unit_cmp(
+  plan: CrossUnitCmpPlan,
+  lhs: ConstNumericVal,
+  rhs: ConstNumericVal,
+  op: CmpKind,
+) -> CmpEvalResult {
+  lk = cval_kind(lhs);
+  rk = cval_kind(rhs);
+  if lk != plan.numeric_kind || rk != plan.numeric_kind {
+    #err(err: #numericTypeMismatch(lhs: lk, rhs: rk, repairs: []))
+  } else {
+    ord = match plan.strategy {
+      #sameUnit -> eval_same_unit_ord(lhs, rhs),
+      #scaleLhsByInt(p) -> eval_scaled_ord(lhs, p, rhs, 1),
+      #scaleRhsByInt(q) -> eval_scaled_ord(lhs, 1, rhs, q),
+      #scaleBoth(lhs_mul, rhs_mul) -> eval_scaled_ord(lhs, lhs_mul, rhs, rhs_mul),
+      #affinePointExact(ls, lo, rs, ro) -> eval_affine_ord(lhs, ls, lo, rhs, rs, ro),
+    };
+    #ok(res: cmp_apply_ord(op, ord))
+  }
+}

@@ -1,0 +1,340 @@
+//! Core IEEE 754 bit-exact RNTE rational-to-float packing, exact dyadic decomposition, and bit-for-bit exact
+//! `CanonF64`/`CanonF32` multiply/add arithmetic (`§4.9`, `§4.11`).
+//!
+//! Factored out of `crates/zed-domains/src/units_affine/float_exact.rs` so both `units_affine/bigfloat.zed`
+//! and `units_affine/float_exact.zed` share exact IEEE 754 packing without circular imports.
+
+import domains.units.ext_intern.{
+  CanonF32,
+  CanonF64,
+  f32_canon_nan,
+  f32_is_inf,
+  f32_is_nan,
+  f32_is_sign_neg,
+  f32_is_zero,
+  f64_canon_nan,
+  f64_is_inf,
+  f64_is_nan,
+  f64_is_sign_neg,
+  f64_is_zero,
+};
+
+import domains.units.ext_num.{
+  Ordering,
+  div_euclid,
+  int_bit_len,
+  int_cmp,
+  int_is_odd,
+  int_pow2,
+  mul_pow2,
+  safe_shl,
+  safe_shr,
+};
+
+import domains.units.ext_rat.{
+  Rat,
+  rat_add,
+  rat_from_int,
+  rat_is_neg,
+  rat_is_zero,
+  rat_mul,
+  rat_new,
+  rat_zero,
+};
+
+/// Canonical positive zero `+0.0` in IEEE 754 binary64 (`0x0000_0000_0000_0000`).
+///
+/// ## Returns
+/// `CanonF64(bits: 0)`.
+f64_pos_zero() -> CanonF64 = CanonF64(bits: 0);
+
+/// Canonical negative zero `-0.0` in IEEE 754 binary64 (`0x8000_0000_0000_0000`).
+///
+/// ## Returns
+/// `CanonF64` with only sign bit 63 set.
+f64_neg_zero() -> CanonF64 = CanonF64(bits: 9223372036854775808);
+
+/// Canonical positive infinity `+inf` in IEEE 754 binary64 (`0x7FF0_0000_0000_0000`).
+///
+/// ## Returns
+/// Positive infinity `CanonF64`.
+f64_pos_inf() -> CanonF64 = CanonF64(bits: 9218868437227405312);
+
+/// Canonical negative infinity `-inf` in IEEE 754 binary64 (`0xFFF0_0000_0000_0000`).
+///
+/// ## Returns
+/// Negative infinity `CanonF64`.
+f64_neg_inf() -> CanonF64 = CanonF64(bits: 18442240474082181120);
+
+/// Canonical positive zero `+0.0f32` in IEEE 754 binary32 (`0x0000_0000`).
+///
+/// ## Returns
+/// `CanonF32(bits: 0)`.
+f32_pos_zero() -> CanonF32 = CanonF32(bits: 0);
+
+/// Canonical negative zero `-0.0f32` in IEEE 754 binary32 (`0x8000_0000`).
+///
+/// ## Returns
+/// `CanonF32` with only sign bit 31 set.
+f32_neg_zero() -> CanonF32 = CanonF32(bits: 2147483648);
+
+/// Canonical positive infinity `+inf` in IEEE 754 binary32 (`0x7F80_0000`).
+///
+/// ## Returns
+/// Positive infinity `CanonF32`.
+f32_pos_inf() -> CanonF32 = CanonF32(bits: 2139095040);
+
+/// Canonical negative infinity `-inf` in IEEE 754 binary32 (`0xFF80_0000`).
+///
+/// ## Returns
+/// Negative infinity `CanonF32`.
+f32_neg_inf() -> CanonF32 = CanonF32(bits: 4286578688);
+
+/// Compares `num / den` against $2^e$ using exact bit shifts without floating-point rounding.
+///
+/// ## Params
+/// - [num]: Positive numerator integer.
+/// - [den]: Positive denominator integer.
+/// - [e]: Signed binary exponent.
+///
+/// ## Returns
+/// Exact `Ordering` of `num / den` relative to $2^e$.
+local cmp_shifted(num: int, den: int, e: int) -> Ordering = if e >= 0 then int_cmp(
+  num,
+  mul_pow2(den, e),
+) else int_cmp(mul_pow2(num, -e), den);
+
+/// Computes exact quotient, remainder, and effective denominator for
+/// $\lfloor (\text{num} / \text{den}) \cdot 2^{-\text{shift}} \rfloor$.
+///
+/// ## Params
+/// - [num]: Positive numerator integer.
+/// - [den]: Positive denominator integer.
+/// - [shift]: Signed bit shift.
+///
+/// ## Returns
+/// Triple `(quotient, remainder, effective_denom)` with $0 \le \text{remainder} < \text{effective\_denom}$.
+local div_rem_shifted(num: int, den: int, shift: int) -> (int, int, int) {
+  (n, d) = if shift >= 0 then (num, mul_pow2(den, shift)) else (mul_pow2(num, -shift), den);
+  q = div_euclid(n, d) else #divByZero -> 0;
+  rem = n - q * d;
+  (q, rem, d)
+}
+
+/// Rounds a positive rational `num / den` to the nearest IEEE 754 magnitude bit pattern (ties to even) for
+/// arbitrary format parameters `(prec, e_min, e_max, bias)`.
+///
+/// ## Params
+/// - [num]: Strictly positive numerator integer.
+/// - [den]: Strictly positive denominator integer.
+/// - [prec]: Total significand precision bits (`53` for binary64, `24` for binary32).
+/// - [e_min]: Minimum normal exponent (`-1022` for binary64, `-126` for binary32).
+/// - [e_max]: Maximum normal exponent (`1023` for binary64, `127` for binary32).
+/// - [bias]: Exponent bias (`1023` for binary64, `127` for binary32).
+///
+/// ## Returns
+/// Unsigned magnitude IEEE 754 bit pattern (sign bit clear).
+local pack_ieee_from_ratio(num: int, den: int, prec: int, e_min: int, e_max: int, bias: int) -> int {
+  inf_bits = safe_shl(e_max + bias + 1, prec - 1);
+  diff = int_bit_len(num) - int_bit_len(den);
+  if diff > e_max + 1 { inf_bits } else if diff < e_min - prec { 0 } else {
+    // Exact binary exponent `floor(log2(num / den))` is either `diff` or `diff - 1`.
+    e = if cmp_shifted(num, den, diff) == #lt then diff - 1 else diff;
+    if e > e_max { inf_bits } else if e < e_min - prec { 0 } else {
+      subnormal = e < e_min;
+      shift = if subnormal then e_min - (prec - 1) else e - (prec - 1);
+      (q, rem, denom) = div_rem_shifted(num, den, shift);
+      // Round-to-nearest ties-to-even check against `2 * rem` vs `denom`.
+      two_rem = rem + rem;
+      round_up = match int_cmp(two_rem, denom) { #gt -> true, #eq -> int_is_odd(q), #lt -> false };
+      sig = if round_up then q + 1 else q;
+      limit = int_pow2(prec);
+      if subnormal {
+        // Rounding up at the top of the subnormal range promotes to min normal.
+        if sig >= safe_shr(limit, 1) then int_pow2(prec - 1) else sig
+      } else {
+        // Carry out of `2^prec` increments exponent and may overflow to infinity.
+        (final_sig, final_exp) = if sig >= limit { (safe_shr(sig, 1), e + 1) } else { (sig, e) };
+        if final_exp > e_max { inf_bits } else {
+          biased = final_exp + bias;
+          mant_mask = int_pow2(prec - 1) - 1;
+          bitOr(safe_shl(biased, prec - 1), bitAnd(final_sig, mant_mask))
+        }
+      }
+    }
+  }
+}
+
+/// Exact IEEE 754 round-to-nearest-ties-to-even conversion of an arbitrary `Rat` to `CanonF64`.
+///
+/// Matches Rust `float_exact::rat_to_f64_exact(r).to_bits()` bit-for-bit across normals, subnormals,
+/// underflow, and overflow to `+-inf`.
+///
+/// ## Params
+/// - [r]: Arbitrary exact rational.
+///
+/// ## Returns
+/// Bit-exact `CanonF64` representation.
+rat_to_f64_exact(r: Rat) -> CanonF64 = if rat_is_zero(r) { f64_pos_zero() } else {
+  neg = rat_is_neg(r);
+  bits = pack_ieee_from_ratio(abs(r.num), r.den, 53, -1022, 1023, 1023);
+  sign = if neg then 9223372036854775808 else 0;
+  CanonF64(bits: bitOr(sign, bits))
+};
+
+/// Exact IEEE 754 round-to-nearest-ties-to-even conversion of an arbitrary `Rat` to `CanonF32`.
+///
+/// Matches Rust `float_exact::rat_to_f32_exact(r).to_bits()` bit-for-bit across normals, subnormals,
+/// underflow, and overflow to `+-inf`.
+///
+/// ## Params
+/// - [r]: Arbitrary exact rational.
+///
+/// ## Returns
+/// Bit-exact `CanonF32` representation.
+rat_to_f32_exact(r: Rat) -> CanonF32 = if rat_is_zero(r) { f32_pos_zero() } else {
+  neg = rat_is_neg(r);
+  bits = pack_ieee_from_ratio(abs(r.num), r.den, 24, -126, 127, 127);
+  sign = if neg then 2147483648 else 0;
+  CanonF32(bits: bitOr(sign, bits))
+};
+
+/// Decomposes a finite `CanonF64` into exact `(mantissa, exp)` such that $v = m \cdot 2^e$.
+///
+/// ## Params
+/// - [v]: Finite binary64 scalar.
+///
+/// ## Returns
+/// Pair `(m, e)` with signed integer significand $m$ and binary exponent $e$.
+decompose_f64(v: CanonF64) -> (int, int) {
+  neg = f64_is_sign_neg(v);
+  biased = bitAnd(shr(v.bits, 52), 2047);
+  frac = bitAnd(v.bits, 4503599627370495);
+  (mag, exp) = if biased == 0 { (frac, -1074) } else { (bitOr(4503599627370496, frac), biased - 1075) };
+  (if neg then -mag else mag, exp)
+}
+
+/// Decomposes a finite `CanonF32` into exact `(mantissa, exp)` such that $v = m \cdot 2^e$.
+///
+/// ## Params
+/// - [v]: Finite binary32 scalar.
+///
+/// ## Returns
+/// Pair `(m, e)` with signed integer significand $m$ and binary exponent $e$.
+decompose_f32(v: CanonF32) -> (int, int) {
+  neg = f32_is_sign_neg(v);
+  biased = bitAnd(shr(v.bits, 23), 255);
+  frac = bitAnd(v.bits, 8388607);
+  (mag, exp) = if biased == 0 { (frac, -149) } else { (bitOr(8388608, frac), biased - 150) };
+  (if neg then -mag else mag, exp)
+}
+
+/// Converts a decomposed dyadic rational $m \cdot 2^e$ into an exact canonical `Rat`.
+///
+/// ## Params
+/// - [m]: Signed integer significand.
+/// - [e]: Signed power-of-two exponent.
+///
+/// ## Returns
+/// Exact reduced `Rat` equal to $m \cdot 2^e$.
+decomposed_to_rat(m: int, e: int) -> Rat = if e >= 0 { rat_from_int(mul_pow2(m, e)) } else {
+  rat_new(m, int_pow2(-e)) else #divByZero -> rat_zero()
+};
+
+/// Converts a finite `CanonF64` to its exact mathematical `Rat` value.
+///
+/// ## Params
+/// - [v]: Finite binary64 scalar.
+///
+/// ## Returns
+/// Exact reduced `Rat` (`0` for `+0.0` and `-0.0`).
+f64_to_exact_rat(v: CanonF64) -> Rat = if f64_is_zero(v) { rat_zero() } else {
+  (m, e) = decompose_f64(v);
+  decomposed_to_rat(m, e)
+};
+
+/// Converts a finite `CanonF32` to its exact mathematical `Rat` value.
+///
+/// ## Params
+/// - [v]: Finite binary32 scalar.
+///
+/// ## Returns
+/// Exact reduced `Rat` (`0` for `+0.0f32` and `-0.0f32`).
+f32_to_exact_rat(v: CanonF32) -> Rat = if f32_is_zero(v) { rat_zero() } else {
+  (m, e) = decompose_f32(v);
+  decomposed_to_rat(m, e)
+};
+
+/// Bit-exact IEEE 754 binary64 multiplication `a * b` (RNTE, exact NaN/inf/`-0.0` rules).
+///
+/// ## Params
+/// - [a]: Left binary64 operand.
+/// - [b]: Right binary64 operand.
+///
+/// ## Returns
+/// Bit-exact IEEE 754 product matching Rust `a * b` with canonical quiet NaN.
+f64_mul(a: CanonF64, b: CanonF64) -> CanonF64 = if f64_is_nan(a) || f64_is_nan(b) { f64_canon_nan() } else {
+  neg = f64_is_sign_neg(a) != f64_is_sign_neg(b);
+  if f64_is_inf(a) || f64_is_inf(b) {
+    if f64_is_zero(a) || f64_is_zero(b) { f64_canon_nan() } else if neg { f64_neg_inf() } else {
+      f64_pos_inf()
+    }
+  } else if f64_is_zero(a) || f64_is_zero(b) { if neg then f64_neg_zero() else f64_pos_zero() } else {
+    rat_to_f64_exact(rat_mul(f64_to_exact_rat(a), f64_to_exact_rat(b)))
+  }
+};
+
+/// Bit-exact IEEE 754 binary64 addition `a + b` (RNTE, exact NaN/inf/`-0.0` rules).
+///
+/// ## Params
+/// - [a]: Left binary64 operand.
+/// - [b]: Right binary64 operand.
+///
+/// ## Returns
+/// Bit-exact IEEE 754 sum matching Rust `a + b` with canonical quiet NaN.
+f64_add(a: CanonF64, b: CanonF64) -> CanonF64 = if f64_is_nan(a) || f64_is_nan(b) {
+  f64_canon_nan()
+} else if f64_is_inf(a) && f64_is_inf(b) {
+  if f64_is_sign_neg(a) != f64_is_sign_neg(b) then f64_canon_nan() else a
+} else if f64_is_inf(a) { a } else if f64_is_inf(b) { b } else if f64_is_zero(a) && f64_is_zero(b) {
+  if f64_is_sign_neg(a) && f64_is_sign_neg(b) then f64_neg_zero() else f64_pos_zero()
+} else if f64_is_zero(a) { b } else if f64_is_zero(b) { a } else {
+  rat_to_f64_exact(rat_add(f64_to_exact_rat(a), f64_to_exact_rat(b)))
+};
+
+/// Bit-exact IEEE 754 binary32 multiplication `a * b` (RNTE, exact NaN/inf/`-0.0` rules).
+///
+/// ## Params
+/// - [a]: Left binary32 operand.
+/// - [b]: Right binary32 operand.
+///
+/// ## Returns
+/// Bit-exact IEEE 754 product matching Rust `a * b` with canonical quiet NaN.
+f32_mul(a: CanonF32, b: CanonF32) -> CanonF32 = if f32_is_nan(a) || f32_is_nan(b) { f32_canon_nan() } else {
+  neg = f32_is_sign_neg(a) != f32_is_sign_neg(b);
+  if f32_is_inf(a) || f32_is_inf(b) {
+    if f32_is_zero(a) || f32_is_zero(b) { f32_canon_nan() } else if neg { f32_neg_inf() } else {
+      f32_pos_inf()
+    }
+  } else if f32_is_zero(a) || f32_is_zero(b) { if neg then f32_neg_zero() else f32_pos_zero() } else {
+    rat_to_f32_exact(rat_mul(f32_to_exact_rat(a), f32_to_exact_rat(b)))
+  }
+};
+
+/// Bit-exact IEEE 754 binary32 addition `a + b` (RNTE, exact NaN/inf/`-0.0` rules).
+///
+/// ## Params
+/// - [a]: Left binary32 operand.
+/// - [b]: Right binary32 operand.
+///
+/// ## Returns
+/// Bit-exact IEEE 754 sum matching Rust `a + b` with canonical quiet NaN.
+f32_add(a: CanonF32, b: CanonF32) -> CanonF32 = if f32_is_nan(a) || f32_is_nan(b) {
+  f32_canon_nan()
+} else if f32_is_inf(a) && f32_is_inf(b) {
+  if f32_is_sign_neg(a) != f32_is_sign_neg(b) then f32_canon_nan() else a
+} else if f32_is_inf(a) { a } else if f32_is_inf(b) { b } else if f32_is_zero(a) && f32_is_zero(b) {
+  if f32_is_sign_neg(a) && f32_is_sign_neg(b) then f32_neg_zero() else f32_pos_zero()
+} else if f32_is_zero(a) { b } else if f32_is_zero(b) { a } else {
+  rat_to_f32_exact(rat_add(f32_to_exact_rat(a), f32_to_exact_rat(b)))
+};

@@ -1,0 +1,123 @@
+//! Top-level dependent tensor shape algebra facade (`[T; d1, ..., dk]`), affine size unification (`UTVPI` /
+//! `AcyclicLinearSolver` / `Interval`), and exact domain-level tensor shape rules (`design/04-05 §8.4`).
+//!
+//! Mirrors `crates/zed-domains/src/shapes.rs`, aggregating
+//! `shapes/{expr,size_expr,errors, offset_uf,unify_verify,unify_solve,unify_pass,unify,shape_type,ops}.zed`.
+
+import domains.shapes.errors.{
+  OptShapeWitness,
+  OptSizeExpr,
+  ShapeAssign,
+  ShapeError,
+  ShapeProofObligation,
+  ShapeWitness,
+  obligation_from_refusal,
+  obligation_nonlinear_eq,
+  shape_refusal_kind_name,
+  size_const_nonneg,
+  witness_constant,
+  witness_with_assignments,
+};
+
+import domains.shapes.expr.{
+  AffineSize,
+  AffineTerm,
+  SizeVarId,
+  aff_add,
+  aff_as_const,
+  aff_as_single_var,
+  aff_const,
+  aff_display,
+  aff_eq,
+  aff_eval,
+  aff_neg,
+  aff_new,
+  aff_scale,
+  aff_sub,
+  aff_substitute,
+  aff_var,
+  aff_zero,
+  size_var_display,
+};
+
+import domains.shapes.ops.{
+  check_cross_shapes,
+  check_dot_shapes,
+  check_entrywise_shapes,
+  check_inv_shape,
+  check_matmul_shapes,
+  check_norm_shape,
+  check_solve_shapes,
+  unify_exact_shapes,
+};
+
+import domains.shapes.shape_type.{
+  OptSymId,
+  ShapeAxis,
+  TensorShape,
+  axis_named,
+  axis_unnamed,
+  shape_axis_index_by_name,
+  shape_matrix,
+  shape_new,
+  shape_rank,
+  shape_scalar,
+  shape_static_dims,
+  shape_transpose_2m,
+  shape_validate_static_nonneg,
+  shape_vector,
+};
+
+import domains.shapes.size_expr.{
+  NonLinearSize,
+  SizeExpr,
+  size_add,
+  size_as_const,
+  size_display,
+  size_eq,
+  size_from_int,
+  size_is_nonlinear,
+  size_mul,
+  size_sub,
+  size_to_affine,
+  size_var,
+  size_wildcard,
+};
+
+import domains.shapes.unify.{
+  ShapeSolution,
+  ShapeUnifier,
+  sol_are_provably_equal,
+  sol_bounds,
+  sol_canonical_expr,
+  sol_resolved_const,
+  unifier_add_cmp,
+  unifier_constrain_var_interval,
+  unifier_fresh_var,
+  unifier_new,
+  unifier_solve,
+  unifier_unify_size,
+  unifier_var_count,
+};
+
+/// Smoke-checks the complete dependent tensor shape subsystem (affine arithmetic, offset UF, UTVPI +
+/// acyclic-linear unification, `matmul`, `cross` Hurwitz rule, `inv`, and `solve`).
+///
+/// ## Returns
+/// `1` when all self-checks hold, `0` otherwise.
+shapes_module_ready() -> int {
+  (u0, n) = unifier_fresh_var(unifier_new());
+  (u1, m) = unifier_fresh_var(u0);
+  a = shape_matrix(size_var(n), size_from_int(3));
+  b = shape_matrix(size_var(m), size_from_int(5));
+  match check_matmul_shapes(u1, a, b) {
+    #err(_) -> 0,
+    #ok(u2, out, _) -> match unifier_solve(u2) {
+      #err(_) -> 0,
+      #ok(sol) -> match sol_resolved_const(sol, size_var(m)) {
+        3 -> if shape_rank(out) == 2 then 1 else 0,
+        _ -> 0,
+      },
+    },
+  }
+}

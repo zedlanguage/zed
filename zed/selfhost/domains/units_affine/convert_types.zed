@@ -1,0 +1,297 @@
+//! Shared conversion plan types (`AffineTransform`, `LogTransform`, `ConversionTransform`, `ConversionPlan`,
+//! `RescalePlan`) and affine base-expansion relation helpers used by `convert.zed`, `convert_log.zed`, and
+//! `cmp.zed` (`§4.7`, `§4.9`, `§4.10`, `§4.12.6`).
+//!
+//! Factored from `crates/zed-domains/src/units_affine/{convert,convert_log}.rs` so all planning and
+//! evaluation modules form a strictly acyclic dependency DAG.
+
+import domains.units.base_exp.{
+  BaseExpansion,
+  FracFactor,
+  bexp_from_base_axis,
+  bexp_mul_pow,
+  bexp_one,
+  bexp_rational_ratio_to,
+};
+
+import domains.units.expand.{expand_vec_to_base};
+
+import domains.units.ext_intern.{CanonF32, CanonF64, StringInterner};
+
+import domains.units.ext_rat.{
+  Rat,
+  rat_from_int,
+  rat_is_zero,
+  rat_mul,
+  rat_one,
+  rat_sub,
+  rat_to_dec,
+  rat_zero,
+};
+
+import domains.units.registry.{UnitRegistry, reg_resolved_by_axis};
+
+import domains.units.types.{Unit, unit_linear};
+
+import domains.units.vec.{uvec_div, uvec_eq};
+
+import domains.units_affine.bigfloat.{bf_add, bf_from_rat, bf_mul, bf_neg, bf_to_f32, bf_to_f64, bf_zero};
+
+import domains.units_affine.bigfloat_trans.{eval_expansion_bigfloat};
+
+import domains.units_affine.float_core.{f32_pos_zero, f64_pos_zero};
+
+import domains.units_affine.print_core.{print_canonical_base_form};
+
+import domains.units_affine.types.{
+  ConstNumericVal,
+  NumericKind,
+  OptConstVal,
+  OptRat,
+  UnitsAffineError,
+  opt_rat_none,
+  opt_rat_some,
+};
+
+/// Compiled affine transformation $x \mapsto x \cdot \text{scale} + \text{offset}$ (or $\lceil x / 8 \rceil$
+/// for `int` `bit -> B`).
+///
+/// ## Variants
+/// - [#exactRat]: Exact rational scale and offset (for `rat`).
+/// - [#exactInt]: Exact integer scale and offset (for `int`).
+/// - [#bitToByteCeil]: Normative `§4.9` `int` exception `(n with units("bit")).to("B") == ceil(n / 8)`.
+/// - [#floatSingleRounded]: Single-rounded composite scale and offset bits (for `f64` / `f32`).
+type AffineTransform = #exactRat(scale: Rat, offset: Rat)
+  | #exactInt(scale: int, offset: int)
+  | #bitToByteCeil
+  | #floatSingleRounded(scale_f64_bits: int, offset_f64_bits: int, scale_f32_bits: int, offset_f32_bits: int);
+
+/// Compiled logarithmic unit transformation $y \mapsto y \cdot \text{base\_scale} + \text{shift}$
+/// (`§4.12.6`).
+///
+/// ## Variants
+/// - [#exactRat]: Exact rational log conversion ($b_1 = b_2$ and $\log_b(\text{ratio}) \in \mathbb{Q}$).
+/// - [#exactInt]: Exact integer log conversion ($b_1 = b_2$ and $\log_b(\text{ratio}) \in \mathbb{Z}$).
+/// - [#floatSingleRounded]: Single-rounded composite float log conversion bits.
+type LogTransform = #exactRat(base_scale: Rat, shift: Rat)
+  | #exactInt(shift: int)
+  | #floatSingleRounded(
+    base_scale_f64_bits: int,
+    shift_f64_bits: int,
+    base_scale_f32_bits: int,
+    shift_f32_bits: int,
+  );
+
+/// Unified transformation emitted by `plan_implicit_rescale` and `plan_explicit_conversion`.
+///
+/// ## Variants
+/// - [#identity]: Zero-cost identity (same scale & offset, or kind-only / `assumedUnits` adoption).
+/// - [#linear]: Linear or affine point conversion (`§4.7`, `§4.9`, `§4.10`).
+/// - [#log]: Logarithmic unit conversion (`§4.12.6`).
+type ConversionTransform = #identity | #linear(tr: AffineTransform) | #log(tr: LogTransform);
+
+/// Compile-time plan for an explicit `.to(t)` conversion (`§4.9`, `§4.10`, `§4.12.6`).
+///
+/// ## Fields
+/// - [numeric_kind]: Numeric representation of the operand.
+/// - [dst_unit]: Destination resolved unit.
+/// - [transform]: Compiled conversion transformation.
+struct ConversionPlan { numeric_kind: NumericKind, dst_unit: Unit, transform: ConversionTransform }
+
+/// Compile-time plan for an implicit lossless argument rescale (`§4.7`).
+///
+/// ## Fields
+/// - [conversion]: Underlying explicit [ConversionPlan].
+/// - [folded_const]: Compile-time folded constant value (zero runtime cost when `has == true`).
+struct RescalePlan { conversion: ConversionPlan, folded_const: OptConstVal }
+
+/// Result of planning an explicit `.to(t)` conversion.
+///
+/// ## Variants
+/// - [#ok]: Compiled [ConversionPlan].
+/// - [#err]: Structured `UnitsAffineError`.
+type ConversionPlanResult = #ok(plan: ConversionPlan) | #err(err: UnitsAffineError);
+
+/// Result of planning an implicit lossless argument rescale.
+///
+/// ## Variants
+/// - [#ok]: Compiled [RescalePlan].
+/// - [#err]: Structured `UnitsAffineError`.
+type RescalePlanResult = #ok(plan: RescalePlan) | #err(err: UnitsAffineError);
+
+/// Result of applying a compiled [ConversionPlan] to a concrete `ConstNumericVal`.
+///
+/// ## Variants
+/// - [#ok]: Converted `ConstNumericVal`.
+/// - [#err]: Structured `UnitsAffineError` (e.g. `#numericTypeMismatch`).
+type ApplyResult = #ok(val: ConstNumericVal) | #err(err: UnitsAffineError);
+
+/// Result of computing the exact linear/affine base-expansion relation between two units.
+///
+/// ## Variants
+/// - [#ok]: Relative scale `BaseExpansion` and optional exact rational offset.
+/// - [#err]: `#incompatibleDimensions` diagnostic.
+type LinearPointRelationResult = #ok(scale_exp: BaseExpansion, offset_rat: OptRat)
+  | #err(err: UnitsAffineError);
+
+/// Returns `true` iff [plan] incurs zero runtime operations (folded constant or identity).
+///
+/// ## Params
+/// - [plan]: Compiled rescale plan.
+///
+/// ## Returns
+/// `true` when `plan.folded_const.has` or `plan.conversion.transform` is `#identity`.
+rescale_is_zero_cost(plan: RescalePlan) -> bool = if plan.folded_const.has { true } else {
+  match plan.conversion.transform { #identity -> true, _ -> false }
+};
+
+/// Constructs a zero-cost identity [RescalePlan] carrying optional [const_val].
+///
+/// ## Params
+/// - [numeric_kind]: Numeric representation of the operand.
+/// - [dst_unit]: Destination unit.
+/// - [const_val]: Optional compile-time scalar constant.
+///
+/// ## Returns
+/// Identity [RescalePlan].
+rescale_identity(
+  numeric_kind: NumericKind,
+  dst_unit: Unit,
+  const_val: OptConstVal,
+) -> RescalePlan = RescalePlan(
+  conversion: ConversionPlan(numeric_kind:, dst_unit:, transform: #identity),
+  folded_const: const_val,
+);
+
+/// Extracts `(unit_exp, underlying_linear_exp, offset)` for linear, log, or affine point unit [unit] in
+/// [reg].
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [unit]: Resolved unit.
+///
+/// ## Returns
+/// Triple `(base_exp, underlying_exp, offset)`.
+unit_affine_base_parts(reg: UnitRegistry, unit: Unit) -> (
+  BaseExpansion,
+  BaseExpansion,
+  Rat,
+) = match unit.form {
+  #point(axis, offset) -> match reg_resolved_by_axis(reg, axis) {
+    #none -> {
+      b = bexp_from_base_axis(axis.raw);
+      (b, b, offset)
+    },
+    res -> {
+      under_exp = expand_vec_to_base(reg, res.underlying_linear.vec);
+      (res.base_expansion, under_exp, offset)
+    },
+  },
+  _ -> (expand_vec_to_base(reg, unit.vec), bexp_one(), rat_zero()),
+};
+
+/// Computes the exact symbolic scale ratio `src / dst` and optional exact rational offset
+/// `(s_off * (s_under / dst) - d_off * (d_under / dst))` between [src_unit] and [dst_unit].
+///
+/// Rejects incompatible `#base` physical dimensions with `#incompatibleDimensions` including the canonical
+/// missing base-unit ratio `dst / src`.
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [interner]: String interner.
+/// - [src_unit]: Source unit.
+/// - [dst_unit]: Destination unit.
+///
+/// ## Returns
+/// `#ok(scale_exp:, offset_rat:)` or `#err(#incompatibleDimensions(...))`.
+compute_linear_point_relation(
+  reg: UnitRegistry,
+  interner: StringInterner,
+  src_unit: Unit,
+  dst_unit: Unit,
+) -> LinearPointRelationResult {
+  (s_exp, s_uexp, s_off) = unit_affine_base_parts(reg, src_unit);
+  (d_exp, d_uexp, d_off) = unit_affine_base_parts(reg, dst_unit);
+  if !uvec_eq(s_exp.base_vec, d_exp.base_vec) {
+    missing = uvec_div(d_exp.base_vec, s_exp.base_vec);
+    #err(
+      err: #incompatibleDimensions(
+        src: print_canonical_base_form(src_unit, reg, interner),
+        dst: print_canonical_base_form(dst_unit, reg, interner),
+        missing_ratio: print_canonical_base_form(unit_linear(missing, #none), reg, interner),
+      ),
+    )
+  } else {
+    scale_exp = bexp_mul_pow(s_exp, d_exp, rat_from_int(-1));
+    offset_rat = if rat_is_zero(s_off) && rat_is_zero(d_off) { opt_rat_some(rat_zero()) } else {
+      s_term = if rat_is_zero(s_off) { opt_rat_some(rat_zero()) } else {
+        match bexp_rational_ratio_to(s_uexp, d_exp) {
+          #none -> opt_rat_none(),
+          r -> opt_rat_some(rat_mul(s_off, r)),
+        }
+      };
+      d_term = if rat_is_zero(d_off) { opt_rat_some(rat_zero()) } else {
+        match bexp_rational_ratio_to(d_uexp, d_exp) {
+          #none -> opt_rat_none(),
+          r -> opt_rat_some(rat_mul(d_off, r)),
+        }
+      };
+      if s_term.has && d_term.has { opt_rat_some(rat_sub(s_term.val, d_term.val)) } else { opt_rat_none() }
+    };
+    #ok(scale_exp:, offset_rat:)
+  }
+}
+
+/// Evaluates the affine conversion offset between [src_unit] and [dst_unit] at 160-bit precision and rounds
+/// ONCE to `CanonF64` and `CanonF32`.
+///
+/// ## Params
+/// - [reg]: Expanded unit registry.
+/// - [src_unit]: Source unit.
+/// - [dst_unit]: Destination unit.
+///
+/// ## Returns
+/// Pair `(offset_f64, offset_f32)`.
+eval_offset_float(reg: UnitRegistry, src_unit: Unit, dst_unit: Unit) -> (CanonF64, CanonF32) {
+  (_, s_uexp, s_off) = unit_affine_base_parts(reg, src_unit);
+  (d_exp, d_uexp, d_off) = unit_affine_base_parts(reg, dst_unit);
+  if rat_is_zero(s_off) && rat_is_zero(d_off) { (f64_pos_zero(), f32_pos_zero()) } else {
+    s_bf = if rat_is_zero(s_off) { bf_zero() } else {
+      rel = bexp_mul_pow(s_uexp, d_exp, rat_from_int(-1));
+      bf_mul(bf_from_rat(s_off), eval_expansion_bigfloat(rel))
+    };
+    d_bf = if rat_is_zero(d_off) { bf_zero() } else {
+      rel = bexp_mul_pow(d_uexp, d_exp, rat_from_int(-1));
+      bf_neg(bf_mul(bf_from_rat(d_off), eval_expansion_bigfloat(rel)))
+    };
+    total = bf_add(s_bf, d_bf);
+    (bf_to_f64(total), bf_to_f32(total))
+  }
+}
+
+/// Formats a symbolic human-readable description of the irrational part of [exp] (e.g.
+/// `"pi^(1) * (2)^(1/2)"`) for `#irrationalConversion` diagnostics.
+///
+/// ## Params
+/// - [exp]: Symbolic base expansion containing $\pi$ or fractional radical factors.
+///
+/// ## Returns
+/// Symbolic factor description string (or `"irrational factor"` when empty).
+describe_irrational_factor(exp: BaseExpansion) -> Utf8String {
+  p0: [Utf8String] = if rat_is_zero(exp.pi_power) { [] } else { ["pi^(" ++ rat_to_dec(exp.pi_power) ++ ")"] };
+  n = exp.fractional_factors.len();
+  parts = loop i {
+    initial .acc = p0;
+    while i < n;
+    ff = exp.fractional_factors[i] else #outOfBounds -> FracFactor(base: rat_one(), exp: rat_zero());
+    acc' = acc.push("(" ++ rat_to_dec(ff.base) ++ ")^(" ++ rat_to_dec(ff.exp) ++ ")");
+  }.acc;
+  if parts.len() == 0 { "irrational factor" } else {
+    loop i {
+      initial .out = "";
+      while i < parts.len();
+      s = parts[i] else #outOfBounds -> "";
+      out' = if i == 0 then s else out ++ " * " ++ s;
+    }.out
+  }
+}
