@@ -620,6 +620,7 @@ main() -> (int, int, Utf8String) = {
   (b0 + b1 + b2, 3, "r5-port-audit-ok")
 };
 "#;
+    let aot_caps = PortCaps::stdio().with_clock(true);
     let caps = PortCaps::stdio()
         .with_clock(true)
         .with_log(true)
@@ -630,8 +631,9 @@ main() -> (int, int, Utf8String) = {
             PortRange::new(8000, 9000)?,
         ))
         .allow_proc_spawn(ProcGrant::new("/usr/bin/echo")?);
-    let mock = MockPortHost::new(caps.clone()).with_clock(10_000, 50_000, 100);
-    let report = verify_mock_four_way_parity("r5_port_audit_4way", zed_src, caps.clone(), mock)?;
+    let mock = MockPortHost::new(aot_caps.clone()).with_clock(10_000, 50_000, 100);
+    let report =
+        verify_mock_four_way_parity("r5_port_audit_4way", zed_src, aot_caps.clone(), mock)?;
     assert_eq!(
         report.oracle.kernel_canonical,
         "tuple:(int:300,int:3,str:\"r5-port-audit-ok\")"
@@ -703,14 +705,14 @@ main() -> (int, int, Utf8String) = {
     b.set_region_results(rid, &[s3[1]])?;
     let module = b.finish();
     let rc_plan = plan_module_rc(&module)?;
-    let port_host = MockPortHost::new(caps.clone()).with_clock(5_000, 77_000, 250);
+    let port_host = MockPortHost::new(aot_caps.clone()).with_clock(5_000, 77_000, 250);
     let zir_rep = verify_mock_port_zir_parity(
         "r5_audit_zir_ports",
         &module,
         &rc_plan,
         atoms,
         &interner,
-        caps.clone(),
+        aot_caps,
         port_host,
     )?;
     assert_eq!(zir_rep.events_verified, 3);

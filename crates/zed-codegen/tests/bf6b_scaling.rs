@@ -273,7 +273,7 @@ fn build_pvec_concat_jit() -> Result<(JitModule, zed_zir::FuncId, zed_zir::FuncI
     let (fid_u, rid_u, psu) = b.begin_function(
         interner.intern("concat_arr_unique_lhs"),
         &[ParamSpec::new(arr_f.clone()), ParamSpec::new(arr_f.clone())],
-        false,
+        true,
         sp,
     )?;
     let (_, z) = b.emit_const(rid_u, ConstVal::Int(Int::from(0)), bounded_i64(0, 0), sp)?;

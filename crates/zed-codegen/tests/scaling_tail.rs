@@ -177,7 +177,7 @@ fn build_contify_and_tail_batch(
         let (fid, root, params) = b.begin_function(
             name,
             &[ParamSpec::new(int_f.clone()), ParamSpec::new(int_f.clone())],
-            i == 0,
+            true,
             sp,
         )?;
         if i == 0 {
