@@ -12,28 +12,28 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, AstArena, BoundaryItem, CallArg, DeclId, Expr, ExprId, IndexKey, PatId, PushTarget,
-    RecordField, StmtId,
+    Annot, AstArena, BoundaryItem, DeclId, ExprId, IndexKey, PatId, PushTarget, StmtId,
 };
 
-use crate::struct_import::ScopedStructMap;
+use crate::struct_import::{FlattenedStructField, ScopedStructMap};
 
+pub(super) use super::arrow::{resolve_fn_type_aliases, type_contains_arrow};
+use super::is_builtin_impure_name;
 use super::model::{ErasedRefusal, SpecContext};
 pub(super) use super::recv::{
     RecvKind, infer_receiver_kind, infer_receiver_struct, resolve_index_kinds, resolve_type_kind,
     step_pat,
 };
+pub(super) use super::recv_block::audit_struct_defaults;
 use super::walk_step::{step_expr, step_nested_decl, step_stmt};
-use super::{is_builtin_impure_name, supplied_struct_fields};
 
 pub(super) use self::call_purity::{
-    audit_struct_defaults, body_spec_context, check_empty_struct_default, check_impure_name_use,
-    push_annot_tasks, push_call_arg, push_expr_with_target, push_scoped_params, step_bind_targets,
-    step_call, step_method_call, step_record_fields,
+    body_spec_context, check_empty_struct_default, check_impure_name_use, push_annot_tasks,
+    push_call_arg, push_expr_with_target, push_scoped_params, step_bind_targets, step_call,
+    step_method_call, step_record_fields,
 };
 pub(super) use self::origin::{
     CallableOrigin, expr_callable_origin, nested_decl_origin, param_origin,
-    resolve_fn_type_aliases, type_contains_arrow,
 };
 
 /// Read-only index of `@erased` declarations, struct fields, return shapes,
@@ -58,7 +58,10 @@ pub(super) struct ErasedIndex {
     pub(super) expr_captured_vars: FastHashMap<ExprId, Vec<SymId>>,
     pub(super) decl_captured_vars: FastHashMap<DeclId, Vec<SymId>>,
     pub(super) struct_field_order: FastHashMap<DeclId, Vec<SymId>>,
+    pub(super) struct_flat_fields: FastHashMap<DeclId, Vec<FlattenedStructField>>,
     pub(super) impure_struct_defaults: FastHashMap<DeclId, FastHashSet<SymId>>,
+    pub(super) struct_default_captured_vars: FastHashMap<(DeclId, SymId), Vec<SymId>>,
+    pub(super) struct_default_has_call: FastHashSet<(DeclId, SymId)>,
     pub(super) struct_declared_fields: FastHashSet<(DeclId, SymId)>,
     pub(super) arrow_fields: FastHashSet<(DeclId, SymId)>,
 }
@@ -69,6 +72,12 @@ impl ErasedIndex {
             .get(&decl_id)
             .copied()
             .unwrap_or(SymId(0))
+    }
+
+    pub(super) fn is_top_struct(&self, decl_id: DeclId) -> bool {
+        self.struct_decl_names
+            .get(&decl_id)
+            .is_some_and(|name| self.top_structs.get(name) == Some(&decl_id))
     }
 
     pub(super) fn owner_for_erased_field(
@@ -103,43 +112,6 @@ impl ErasedIndex {
             return true;
         }
         !self.user_top_free_names.contains(&sym) && is_builtin_impure_name(interner, sym)
-    }
-
-    /// Returns the first field name on `struct_decl` whose default expression is
-    /// impure and is NOT explicitly supplied by `args` (canonical named-before-positional).
-    pub(super) fn first_unsupplied_impure_default(
-        &self,
-        struct_decl: DeclId,
-        args: &[CallArg],
-    ) -> Option<SymId> {
-        let impure = self.impure_struct_defaults.get(&struct_decl)?;
-        let order = self
-            .struct_field_order
-            .get(&struct_decl)
-            .map_or(&[][..], Vec::as_slice);
-        let supplied = supplied_struct_fields(order, args);
-        order
-            .iter()
-            .copied()
-            .find(|f| impure.contains(f) && !supplied.contains(f))
-    }
-
-    /// Returns the first field name on `struct_decl` whose default expression is
-    /// impure and is omitted from record literal `fields`.
-    pub(super) fn first_omitted_record_impure_default(
-        &self,
-        struct_decl: DeclId,
-        fields: &[RecordField],
-    ) -> Option<SymId> {
-        let impure = self.impure_struct_defaults.get(&struct_decl)?;
-        let order = self
-            .struct_field_order
-            .get(&struct_decl)
-            .map_or(&[][..], Vec::as_slice);
-        order
-            .iter()
-            .copied()
-            .find(|f| impure.contains(f) && !fields.iter().any(|rf| rf.name == *f))
     }
 }
 
@@ -224,6 +196,14 @@ impl<'a> WalkState<'a> {
         self.origin_epoch = self.origin_epoch.wrapping_add(1);
     }
 
+    pub(super) fn bind_struct(&mut self, sym: SymId, decl_id: DeclId) {
+        self.struct_scope.bind(sym, decl_id);
+        if let Some(prev) = self.var_structs.remove(&sym) {
+            self.scope_undo.push((sym, Some(prev)));
+        }
+        self.origin_epoch = self.origin_epoch.wrapping_add(1);
+    }
+
     pub(super) fn enter_scope(&mut self) {
         self.scope_marks.push(self.scope_undo.len());
         self.erased_marks.push(self.erased_undo.len());
@@ -232,7 +212,7 @@ impl<'a> WalkState<'a> {
     }
 
     pub(super) fn pop_scope(&mut self) {
-        self.struct_scope.pop_scope();
+        let mut changed = self.struct_scope.pop_scope();
         if let Some(mark) = self.scope_marks.pop() {
             while self.scope_undo.len() > mark {
                 if let Some((sym, prev)) = self.scope_undo.pop() {
@@ -259,7 +239,6 @@ impl<'a> WalkState<'a> {
             }
         }
         if let Some(mark) = self.origin_marks.pop() {
-            let mut changed = false;
             while self.origin_undo.len() > mark {
                 if let Some((sym, prev)) = self.origin_undo.pop() {
                     changed = true;
@@ -273,9 +252,9 @@ impl<'a> WalkState<'a> {
                     }
                 }
             }
-            if changed {
-                self.origin_epoch = self.origin_epoch.wrapping_add(1);
-            }
+        }
+        if changed {
+            self.origin_epoch = self.origin_epoch.wrapping_add(1);
         }
     }
 
@@ -310,7 +289,6 @@ pub(super) enum WalkTask {
     BindLocalFromExpr(SymId, Option<RecvKind>, ExprId),
     BindForElem(SymId, ExprId),
     EnterScope,
-    EnterBlockScope(ExprId),
     PopScope,
     SetFnCtx(SpecContext, Option<DeclId>),
 }
@@ -436,12 +414,6 @@ fn run_worklist(state: &mut WalkState<'_>, stack: &mut Vec<WalkTask>) {
                 state.bind_local(sym, elem_kind, false, elem_origin);
             }
             WalkTask::EnterScope => state.enter_scope(),
-            WalkTask::EnterBlockScope(eid) => {
-                state.enter_scope();
-                if let Some(Expr::Block { stmts, .. }) = state.ast.expr(eid) {
-                    state.struct_scope.bind_block_structs(state.ast, stmts);
-                }
-            }
             WalkTask::PopScope => state.pop_scope(),
             WalkTask::SetFnCtx(fc, ret_s) => {
                 state.fn_ctx = fc;

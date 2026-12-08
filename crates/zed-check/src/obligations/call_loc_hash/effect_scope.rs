@@ -48,7 +48,7 @@ pub(super) fn push_scoped_expr_frames(
                     in_loop,
                 });
             }
-            frames.push(EffFrame::EnterBlockScope(eid));
+            frames.push(EffFrame::EnterScope);
         }
         Expr::Match { .. } | Expr::Else { .. } => {
             push_match_or_else_frames(eid, expr, start_epoch, check_control, in_loop, frames);

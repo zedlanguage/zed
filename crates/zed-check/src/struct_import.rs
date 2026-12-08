@@ -5,13 +5,21 @@
 #![forbid(unsafe_code)]
 
 mod collect;
+mod raw;
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_span::Span;
-use zed_syntax::ast::{Annot, AstArena, Decl, DeclId, ExprId, Stmt, StmtId, StructField, TypeId};
+use zed_syntax::ast::{Annot, AstArena, Decl, DeclId, ExprId, StructField, TypeId};
 
-use self::collect::{peel_annots, push_decl_exprs, resolve_direct_imports, step_collect_expr};
+use self::collect::{
+    collect_field_type_structs, peel_annots, push_decl_exprs, resolve_direct_imports,
+    step_collect_expr,
+};
+pub(crate) use self::raw::{
+    RawStructField, StructLowerPlan, collect_raw_fields, collect_raw_struct_fields,
+    merge_field_spans,
+};
 
 /// Single flattened `struct` field after iterative `StructField::Import` expansion.
 #[derive(Clone, Copy, Debug)]
@@ -58,10 +66,11 @@ impl ScopedStructMap {
         self.marks.push(self.undo.len());
     }
 
-    pub(crate) fn pop_scope(&mut self) {
+    pub(crate) fn pop_scope(&mut self) -> bool {
         let Some(mark) = self.marks.pop() else {
-            return;
+            return false;
         };
+        let changed = self.undo.len() > mark;
         while self.undo.len() > mark {
             if let Some((sym, prev)) = self.undo.pop() {
                 match prev {
@@ -74,6 +83,7 @@ impl ScopedStructMap {
                 }
             }
         }
+        changed
     }
 
     pub(crate) fn bind(&mut self, name: SymId, decl_id: DeclId) {
@@ -81,16 +91,9 @@ impl ScopedStructMap {
         self.undo.push((name, prev));
     }
 
-    /// Binds every direct `Stmt::Decl` in `stmts` whose peeled declaration is
-    /// `Decl::Struct` into the current lexical scope.
-    pub(crate) fn bind_block_structs(&mut self, ast: &AstArena, stmts: &[StmtId]) {
-        for &sid in stmts {
-            if let Some(Stmt::Decl(raw_id)) = ast.stmt(sid)
-                && let Some((name, inner_id)) = peel_struct_decl_name(ast, *raw_id)
-            {
-                self.bind(name, inner_id);
-            }
-        }
+    #[must_use]
+    pub(crate) fn in_nested_scope(&self) -> bool {
+        !self.marks.is_empty()
     }
 
     #[must_use]
@@ -126,6 +129,7 @@ pub(crate) struct UnitStructTable<'a> {
     entries: FastHashMap<DeclId, StructEntry<'a>>,
     top_by_name: FastHashMap<SymId, DeclId>,
     decl_order: Vec<DeclId>,
+    field_ty_structs: FastHashMap<(DeclId, SymId), DeclId>,
 }
 
 enum CollectTask {
@@ -142,6 +146,7 @@ impl<'a> UnitStructTable<'a> {
         let mut entries: FastHashMap<DeclId, StructEntry<'a>> = FastHashMap::default();
         let mut top_by_name: FastHashMap<SymId, DeclId> = FastHashMap::default();
         let mut decl_order: Vec<DeclId> = Vec::new();
+        let mut field_ty_structs: FastHashMap<(DeclId, SymId), DeclId> = FastHashMap::default();
         let mut scope = ScopedStructMap::default();
 
         for &raw_id in top_decls {
@@ -160,14 +165,26 @@ impl<'a> UnitStructTable<'a> {
 
         while let Some(task) = stack.pop() {
             match task {
-                CollectTask::PopScope => scope.pop_scope(),
+                CollectTask::PopScope => {
+                    let _ = scope.pop_scope();
+                }
                 CollectTask::Decl(raw_id) => {
                     let (annots, inner_id) = peel_annots(ast, raw_id);
                     let Some(decl) = ast.decl(inner_id) else {
                         continue;
                     };
                     if let Decl::Struct { name, fields, .. } = decl {
+                        if scope.in_nested_scope() {
+                            scope.bind(*name, inner_id);
+                        }
                         let (import_slots, direct_imports) = resolve_direct_imports(fields, &scope);
+                        collect_field_type_structs(
+                            ast,
+                            inner_id,
+                            fields,
+                            &scope,
+                            &mut field_ty_structs,
+                        );
                         if !entries.contains_key(&inner_id) {
                             decl_order.push(inner_id);
                         }
@@ -194,7 +211,19 @@ impl<'a> UnitStructTable<'a> {
             entries,
             top_by_name,
             decl_order,
+            field_ty_structs,
         }
+    }
+
+    /// Resolves a struct type name referenced in `owner_decl`'s field types
+    /// within `owner_decl`'s lexical `ScopedStructMap` (`R6-R8-U2`).
+    #[must_use]
+    pub(crate) fn resolve_field_type_struct(
+        &self,
+        owner_decl: DeclId,
+        sym: SymId,
+    ) -> Option<DeclId> {
+        self.field_ty_structs.get(&(owner_decl, sym)).copied()
     }
 
     #[must_use]

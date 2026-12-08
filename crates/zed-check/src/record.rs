@@ -6,17 +6,21 @@
 //! recursion).
 
 use zed_diag::DiagDoc;
-use zed_hash::{FastHashMap, FastHashSet};
+use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, Decl, DeclId, ExprId, StructField, TypeId as AstTypeId};
+use zed_syntax::ast::{Decl, DeclId, ExprId};
 use zed_types::{TypeId, format_type, is_equiv};
 
-use crate::diag::{E_DUPLICATE_FIELD, E_UNKNOWN_TYPE};
+use crate::diag::E_DUPLICATE_FIELD;
 use crate::env::TypeEnv;
 use crate::failure::{CheckExpectation, check_subtype_with_repairs};
 use crate::infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
+pub(crate) use crate::struct_import::{
+    RawStructField, StructLowerPlan, collect_raw_fields, collect_raw_struct_fields,
+    merge_field_spans,
+};
 use crate::ty_lower::{lower_builtin_type_name, lower_struct_by_def};
 
 /// Metadata for a single lowered field inside a [`StructInfo`].
@@ -30,6 +34,8 @@ pub struct StructFieldInfo {
     pub default: Option<ExprId>,
     /// Source span of the field declaration.
     pub span: Span,
+    /// Additional merged imported/overridden field binder spans (`R6-R8-U1`).
+    pub alias_spans: Vec<Span>,
     /// Optional source span of the field's type annotation.
     pub ty_span: Option<Span>,
 }
@@ -49,26 +55,6 @@ pub struct StructInfo {
     pub record_ty: TypeId,
     /// Source span of the `struct` declaration.
     pub span: Span,
-}
-
-/// Unlowered field collected during iterative `struct` `import` expansion.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RawStructField {
-    pub(crate) name: SymId,
-    pub(crate) ast_ty: AstTypeId,
-    pub(crate) default: Option<ExprId>,
-    pub(crate) span: Span,
-    pub(crate) ty_span: Option<Span>,
-    pub(crate) from_import: bool,
-}
-
-/// Plan queued onto `ty_lower::LowerCtx` to finish lowering a `struct` without recursion.
-#[derive(Clone, Debug)]
-pub(crate) struct StructLowerPlan {
-    pub(crate) def_id: DefId,
-    pub(crate) name: SymId,
-    pub(crate) span: Span,
-    pub(crate) raw_fields: Vec<RawStructField>,
 }
 
 /// Grouped prefix tree for `base with { path = expr, ... }` updates.
@@ -91,17 +77,27 @@ pub fn register_struct_decl(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut dec
     while let Some(Decl::Annotated { decl, .. }) = inputs.ast.decl(decl_id) {
         decl_id = *decl;
     }
+    let is_top = |def_id: DefId| {
+        inputs
+            .resolved
+            .def(def_id)
+            .is_some_and(|info| info.scope == inputs.resolved.root_scope)
+    };
     match inputs.ast.decl(decl_id) {
         Some(Decl::Struct { name, .. }) => {
             if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
                 env.struct_ast_decls.insert(def_id, decl_id);
-                env.struct_by_name.insert(*name, def_id);
+                if is_top(def_id) {
+                    env.struct_by_name.insert(*name, def_id);
+                }
             }
         }
         Some(Decl::TypeAlias { name, ty, .. }) => {
             if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
                 env.type_aliases.insert(def_id, *ty);
-                env.type_alias_by_name.insert(*name, def_id);
+                if is_top(def_id) {
+                    env.type_alias_by_name.insert(*name, def_id);
+                }
             }
         }
         _ => {}
@@ -145,189 +141,6 @@ pub fn resolve_named_receiver_ty(
         .resolve(receiver)
         .and_then(|s| lower_builtin_type_name(&mut env.arena, s))
         .unwrap_or(env.arena.any)
-}
-
-/// Iteratively expands `StructField::Import` chains for `root_def` bottom-up
-/// per imported struct so intermediate default overrides propagate transitively
-/// (`Base -> Mid(override) -> Sub`), reporting cyclic or unknown imports.
-pub(crate) fn collect_raw_struct_fields(
-    env: &mut TypeEnv,
-    ast: &AstArena,
-    interner: &Interner,
-    root_def: DefId,
-) -> Option<StructLowerPlan> {
-    let root_decl = *env.struct_ast_decls.get(&root_def)?;
-    let root_span = ast.decl_span(root_decl).unwrap_or_else(Span::synthetic);
-    let root_name = match ast.decl(root_decl) {
-        Some(Decl::Struct { name, .. }) => *name,
-        _ => return None,
-    };
-
-    let mut active: FastHashSet<DefId> = FastHashSet::default();
-    let mut resolved: FastHashMap<DefId, Vec<RawStructField>> = FastHashMap::default();
-    let mut stack: Vec<(DefId, bool)> = vec![(root_def, false)];
-    let mut raw_fields = Vec::new();
-
-    while let Some((def_id, ready)) = stack.pop() {
-        if def_id != root_def && resolved.contains_key(&def_id) {
-            continue;
-        }
-        if !ready {
-            if !active.insert(def_id) {
-                continue;
-            }
-            stack.push((def_id, true));
-            push_import_deps(env, ast, interner, def_id, &active, &resolved, &mut stack);
-            continue;
-        }
-        active.remove(&def_id);
-        let merged =
-            collect_single_struct_raw_fields(env, ast, def_id, &resolved, def_id != root_def);
-        if def_id == root_def {
-            raw_fields = merged;
-        } else {
-            resolved.insert(def_id, merged);
-        }
-    }
-
-    Some(StructLowerPlan {
-        def_id: root_def,
-        name: root_name,
-        span: root_span,
-        raw_fields,
-    })
-}
-
-fn push_import_deps(
-    env: &mut TypeEnv,
-    ast: &AstArena,
-    interner: &Interner,
-    def_id: DefId,
-    active: &FastHashSet<DefId>,
-    resolved: &FastHashMap<DefId, Vec<RawStructField>>,
-    stack: &mut Vec<(DefId, bool)>,
-) {
-    let Some(&decl_id) = env.struct_ast_decls.get(&def_id) else {
-        return;
-    };
-    let Some(Decl::Struct { fields, .. }) = ast.decl(decl_id) else {
-        return;
-    };
-    for field in fields.iter().rev() {
-        let StructField::Import {
-            path, span: ispan, ..
-        } = field
-        else {
-            continue;
-        };
-        let target = (path.len() == 1)
-            .then(|| path[0])
-            .and_then(|sym| env.struct_by_name.get(&sym).copied());
-        if let Some(base_def) = target {
-            if active.contains(&base_def) {
-                env.push_diag(DiagDoc::error(
-                    E_UNKNOWN_TYPE,
-                    *ispan,
-                    "cyclic `struct` import chain",
-                ));
-            } else if !resolved.contains_key(&base_def) {
-                stack.push((base_def, false));
-            }
-        } else {
-            let display = path
-                .iter()
-                .map(|&s| interner.resolve(s).unwrap_or("?"))
-                .collect::<Vec<_>>()
-                .join(".");
-            env.push_diag(DiagDoc::error(
-                E_UNKNOWN_TYPE,
-                *ispan,
-                format!("unknown imported struct `{display}`"),
-            ));
-        }
-    }
-}
-
-fn collect_single_struct_raw_fields(
-    env: &TypeEnv,
-    ast: &AstArena,
-    def_id: DefId,
-    resolved: &FastHashMap<DefId, Vec<RawStructField>>,
-    dedup: bool,
-) -> Vec<RawStructField> {
-    let mut seen: FastHashMap<SymId, usize> = FastHashMap::default();
-    let mut out: Vec<RawStructField> = Vec::new();
-    let Some(&decl_id) = env.struct_ast_decls.get(&def_id) else {
-        return out;
-    };
-    let Some(Decl::Struct { fields, .. }) = ast.decl(decl_id) else {
-        return out;
-    };
-    for field in fields {
-        match field {
-            StructField::Typed {
-                name,
-                ty,
-                default,
-                span,
-                ..
-            } => push_or_merge_raw(
-                &mut seen,
-                &mut out,
-                RawStructField {
-                    name: *name,
-                    ast_ty: *ty,
-                    default: *default,
-                    span: *span,
-                    ty_span: ast.type_span(*ty),
-                    from_import: false,
-                },
-                dedup,
-            ),
-            StructField::Import { path, .. } => {
-                let target = (path.len() == 1)
-                    .then(|| path[0])
-                    .and_then(|sym| env.struct_by_name.get(&sym).copied());
-                if let Some(base_def) = target
-                    && let Some(imp_fields) = resolved.get(&base_def)
-                {
-                    for &ff in imp_fields {
-                        let mut imported = ff;
-                        imported.from_import = true;
-                        push_or_merge_raw(&mut seen, &mut out, imported, dedup);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-fn push_or_merge_raw(
-    seen: &mut FastHashMap<SymId, usize>,
-    out: &mut Vec<RawStructField>,
-    ff: RawStructField,
-    dedup: bool,
-) {
-    if !dedup {
-        out.push(ff);
-        return;
-    }
-    if let Some(&idx) = seen.get(&ff.name) {
-        let existing = &mut out[idx];
-        if !ff.from_import {
-            existing.from_import = false;
-            existing.ast_ty = ff.ast_ty;
-            existing.span = ff.span;
-            existing.ty_span = ff.ty_span;
-        }
-        if ff.default.is_some() && (!ff.from_import || existing.default.is_none()) {
-            existing.default = ff.default;
-        }
-    } else {
-        seen.insert(ff.name, out.len());
-        out.push(ff);
-    }
 }
 
 /// Finalizes a lowered `struct`, checking duplicate fields and diamond-import
@@ -389,6 +202,7 @@ fn finish_struct_with_ty(
             ty: fty,
             default: raw.default,
             span: raw.span,
+            alias_spans: raw.alias_spans,
             ty_span: raw.ty_span,
         });
     }
@@ -430,6 +244,12 @@ fn handle_duplicate_struct_field(
     let fname = interner.resolve(raw.name).unwrap_or("?");
     if prev_imported || raw.from_import {
         if is_equiv(&env.arena, existing.ty, fty).unwrap_or(false) {
+            merge_field_spans(
+                &mut existing.span,
+                &mut existing.ty_span,
+                &mut existing.alias_spans,
+                &raw,
+            );
             if (!raw.from_import && raw.default.is_some()) || existing.default.is_none() {
                 existing.default = raw.default;
             }
@@ -487,9 +307,16 @@ pub fn check_struct_defaults(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl_i
                 (def_expr, dty, dspan),
             );
         }
-        if let Some(fdef) = env.binder_def(field.name, field.span) {
-            env.set_def_type(fdef, field.ty);
-            env.bind_scope_sym(field.name, fdef);
+        for sp in field
+            .alias_spans
+            .iter()
+            .copied()
+            .chain(std::iter::once(field.span))
+        {
+            if let Some(fdef) = env.binder_def(field.name, sp) {
+                env.set_def_type(fdef, field.ty);
+                env.bind_scope_sym(field.name, fdef);
+            }
         }
     }
     crate::infer_decl::spec_decls::check_struct_laws(env, inputs, decl_id);

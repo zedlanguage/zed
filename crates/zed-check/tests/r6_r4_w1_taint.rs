@@ -103,6 +103,7 @@ slot1_clean(tag: Utf8String, cmd: Utf8String with taint(#clean)) -> Utf8String =
 run_sql(sql: Utf8String with taint(#clean), params: Utf8String) -> Utf8String = sql;
 app_lp(f: (Utf8String, Utf8String) -> Utf8String, x: Utf8String) -> Utf8String = f(tag: "t", x);
 app_lp_clean(f: (Utf8String, Utf8String) -> Utf8String, x: Utf8String) -> Utf8String = f(cmd: "c", x);
+app_lp_pos_clean(f: (Utf8String, Utf8String) -> Utf8String, x: Utf8String) -> Utf8String = f(x, "c");
 "#;
 
     // Type-valid bad cases (ALL `parse=0 resolve=0 typed=[]`!).
@@ -179,13 +180,25 @@ ok_controls(u: Utf8String with taint(#untrusted)) -> Utf8String = {{
         t_ok.diags
     );
 
-    let ok_hof = format!(
-        "{hdr}\nok_hof(u: Utf8String with taint(#untrusted)) -> Utf8String = app_lp_clean(slot1sink, u);\n"
+    // Indirect `Ty::Fn` calls bind positionally across all 4 runtime backends (`R6-R8-U5`),
+    // so `app_lp_clean(slot1sink, u)` passes `"c"` to slot 0 (`tag`) and `u` to slot 1 (`cmd`, clean-only).
+    let bad_hof = format!(
+        "{hdr}\nbad_hof(u: Utf8String with taint(#untrusted)) -> Utf8String = app_lp_clean(slot1sink, u);\n"
     );
-    let t_oh = run_taint("u3a_clean_app_lp_clean", &ok_hof, Some(&cfg), false);
+    let t_bh = run_taint("u3a_pos_indirect_app_lp_clean", &bad_hof, Some(&cfg), false);
+    assert!(
+        diag_codes(&t_bh).contains(&E_TAINT_SINK_VIOLATION),
+        "indirect `f(cmd: \"c\", x)` binds positionally (`slot 1 = u`) and MUST emit {E_TAINT_SINK_VIOLATION}, got {:?}",
+        t_bh.diags
+    );
+
+    let ok_hof = format!(
+        "{hdr}\nok_hof(u: Utf8String with taint(#untrusted)) -> Utf8String = app_lp_pos_clean(slot1sink, u);\n"
+    );
+    let t_oh = run_taint("u3a_clean_app_lp_pos_clean", &ok_hof, Some(&cfg), true);
     assert!(
         t_oh.violations.is_empty(),
-        "app_lp_clean(slot1sink, u) MUST have 0 violations, got {:?}",
+        "app_lp_pos_clean(slot1sink, u) passes `u` to slot 0 (`tag`) and `\"c\"` to slot 1 (`cmd`) -> 0 violations, got {:?}",
         t_oh.diags
     );
     Ok(())

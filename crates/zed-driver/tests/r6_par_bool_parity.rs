@@ -3,6 +3,8 @@
 //! branch-free `full_scan`, failure-atom bubbling, `ZirView` introspection, and
 //! direct `zed-kernel` `Term::ParBool` tests for `R6-00b/par-bool-rt-lower`.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::time::{Duration, Instant};

@@ -5,80 +5,184 @@
 
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
-use zed_syntax::ast::{
-    AstArena, BindTarget, CallArg, Decl, DeclId, Expr, ExprId, InitTarget, RecordField, Stmt,
-    StmtId,
-};
+use zed_syntax::ast::{BindTarget, Decl, DeclId, Expr, ExprId, InitTarget, Stmt, StmtId};
 
-use crate::effects::{push_non_block_children, push_stmt_body_exprs};
-use crate::erased::supplied_struct_fields;
-
+use super::super::arrow::expr_references_any_sym;
 use super::super::nested_decls::collect_callable_pat_binders;
-use super::super::walk_step::push_nested_decl_exprs;
 use super::origin::{CallableOrigin, OriginFrame, nested_decl_origin};
-use super::{ErasedIndex, WalkState, infer_receiver_struct};
+use super::{WalkState, infer_receiver_struct};
 
 #[derive(Clone, Copy)]
 enum BlockLocal {
-    Expr(ExprId),
+    Expr(ExprId, usize),
     NestedDecl(DeclId),
 }
 
-/// Resolves a block's returned callable origin across local bindings, nested
-/// functions, `Stmt::Return` statements, and control-flow subexpressions
-/// (`If`/`Match`/`Else`/`Loop`/`For`/inner blocks) while stopping at inner
-/// function/lambda boundaries.
-pub(super) fn step_block_origin(
-    state: &WalkState<'_>,
+/// Plans origin-evaluation frames for an `Expr::Block`, sequentially bringing
+/// block-local `Decl::Struct` declarations into scope for every statement and
+/// tail expression that follows them (`R6-R8-U2`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single block-origin planner threads state, cache key, and frame/value stacks"
+)]
+pub(super) fn push_block_origin_frames(
+    state: &mut WalkState<'_>,
+    eid: ExprId,
     stmts: &[StmtId],
     tail: Option<ExprId>,
-    kids: &mut Vec<ExprId>,
-    ret_kids: &mut Vec<ExprId>,
-) -> CallableOrigin {
+    frames: &mut Vec<OriginFrame>,
+    vals: &mut Vec<CallableOrigin>,
+    epoch: u64,
+    cache_ok: bool,
+) {
     if stmts.is_empty() {
         if let Some(t) = tail {
-            kids.push(t);
+            push_origin_children(frames, eid, CallableOrigin::KnownPure, &[t], &[], false);
+        } else {
+            if cache_ok {
+                state
+                    .origin_cache
+                    .insert(eid, (epoch, CallableOrigin::KnownPure));
+            }
+            vals.push(CallableOrigin::KnownPure);
         }
-        return CallableOrigin::KnownPure;
+        return;
     }
     let mut locals: FastHashMap<SymId, BlockLocal> = FastHashMap::default();
+    let mut block_structs: Vec<(SymId, DeclId)> = Vec::new();
+    let mut kids: Vec<(ExprId, bool, usize)> = Vec::new();
     let mut res = CallableOrigin::KnownPure;
     for &sid in stmts {
-        match state.ast.stmt(sid) {
-            Some(Stmt::Bind { targets, value, .. }) => {
-                record_bind_targets(targets, *value, &mut locals);
-                ret_kids.push(*value);
-            }
-            Some(Stmt::Initial { target, value, .. }) => {
-                match target {
-                    InitTarget::Typed { name, .. } => {
-                        locals.insert(*name, BlockLocal::Expr(*value));
-                    }
-                    InitTarget::Names(names) => {
-                        for &n in names {
-                            locals.insert(n, BlockLocal::Expr(*value));
-                        }
-                    }
-                    InitTarget::FrameBoundary { .. } | InitTarget::Indexed { .. } => {}
-                }
-                ret_kids.push(*value);
-            }
-            Some(Stmt::Decl(did)) => record_block_decl_local(state, *did, &mut locals, ret_kids),
-            Some(Stmt::Return(vals)) => {
-                for &v in vals {
-                    res = res.join(resolve_block_val(state, v, &locals, stmts.len(), kids));
-                }
-            }
-            Some(Stmt::Expr(e) | Stmt::While(e) | Stmt::Until(e) | Stmt::Push { value: e, .. }) => {
-                ret_kids.push(*e);
-            }
-            _ => {}
-        }
+        scan_block_stmt_origin(
+            state,
+            sid,
+            stmts.len(),
+            &mut locals,
+            &mut block_structs,
+            &mut kids,
+            &mut res,
+        );
     }
     if let Some(t) = tail {
-        res = res.join(resolve_block_val(state, t, &locals, stmts.len(), kids));
+        let prefix = block_structs.len();
+        res = res.join(resolve_block_val(
+            state,
+            t,
+            prefix,
+            &locals,
+            stmts.len(),
+            &mut kids,
+        ));
     }
-    res
+    emit_block_origin_frames(
+        state,
+        eid,
+        res,
+        &block_structs,
+        &kids,
+        frames,
+        vals,
+        epoch,
+        cache_ok,
+    );
+}
+
+fn scan_block_stmt_origin(
+    state: &WalkState<'_>,
+    sid: StmtId,
+    stmt_count: usize,
+    locals: &mut FastHashMap<SymId, BlockLocal>,
+    block_structs: &mut Vec<(SymId, DeclId)>,
+    kids: &mut Vec<(ExprId, bool, usize)>,
+    res: &mut CallableOrigin,
+) {
+    let prefix = block_structs.len();
+    match state.ast.stmt(sid) {
+        Some(Stmt::Bind { targets, value, .. }) => {
+            record_bind_targets(targets, *value, prefix, locals);
+            kids.push((*value, true, prefix));
+        }
+        Some(Stmt::Initial { target, value, .. }) => {
+            match target {
+                InitTarget::Typed { name, .. } => {
+                    locals.insert(*name, BlockLocal::Expr(*value, prefix));
+                }
+                InitTarget::Names(names) => {
+                    for &n in names {
+                        locals.insert(n, BlockLocal::Expr(*value, prefix));
+                    }
+                }
+                InitTarget::FrameBoundary { .. } | InitTarget::Indexed { .. } => {}
+            }
+            kids.push((*value, true, prefix));
+        }
+        Some(Stmt::Decl(did)) => {
+            record_block_decl_local(state, *did, prefix, locals, block_structs, kids);
+        }
+        Some(Stmt::Return(vals_e)) => {
+            for &v in vals_e {
+                *res = res.join(resolve_block_val(
+                    state, v, prefix, locals, stmt_count, kids,
+                ));
+            }
+        }
+        Some(Stmt::Expr(e) | Stmt::While(e) | Stmt::Until(e) | Stmt::Push { value: e, .. }) => {
+            kids.push((*e, true, prefix));
+        }
+        _ => {}
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits block finish, struct-scope, and child origin frames together"
+)]
+fn emit_block_origin_frames(
+    state: &mut WalkState<'_>,
+    eid: ExprId,
+    res: CallableOrigin,
+    block_structs: &[(SymId, DeclId)],
+    kids: &[(ExprId, bool, usize)],
+    frames: &mut Vec<OriginFrame>,
+    vals: &mut Vec<CallableOrigin>,
+    epoch: u64,
+    cache_ok: bool,
+) {
+    if kids.is_empty() {
+        if cache_ok {
+            state.origin_cache.insert(eid, (epoch, res));
+        }
+        vals.push(res);
+        return;
+    }
+    frames.push(OriginFrame::Finish(eid, res, kids.len()));
+    if block_structs.is_empty() {
+        for &(k, is_ret, _) in kids.iter().rev() {
+            frames.push(if is_ret {
+                OriginFrame::RetEval(k)
+            } else {
+                OriginFrame::Eval(k)
+            });
+        }
+        return;
+    }
+    frames.push(OriginFrame::PopStructScope);
+    for level in (0..=block_structs.len()).rev() {
+        for &(k, is_ret, pfx) in kids.iter().rev() {
+            if pfx == level {
+                frames.push(if is_ret {
+                    OriginFrame::RetEval(k)
+                } else {
+                    OriginFrame::Eval(k)
+                });
+            }
+        }
+        if level > 0 {
+            let (sname, sdid) = block_structs[level - 1];
+            frames.push(OriginFrame::BindStruct(sname, sdid));
+        }
+    }
+    frames.push(OriginFrame::PushStructScope);
 }
 
 /// Collects direct `Stmt::Return` value origins and child control-flow
@@ -198,11 +302,12 @@ pub(super) fn push_origin_children(
 fn record_bind_targets(
     targets: &[BindTarget],
     value: ExprId,
+    prefix: usize,
     locals: &mut FastHashMap<SymId, BlockLocal>,
 ) {
     for t in targets {
         if let BindTarget::Name(sym) = t {
-            locals.insert(*sym, BlockLocal::Expr(value));
+            locals.insert(*sym, BlockLocal::Expr(value, prefix));
         }
     }
 }
@@ -210,20 +315,26 @@ fn record_bind_targets(
 fn record_block_decl_local(
     state: &WalkState<'_>,
     mut cur: DeclId,
+    prefix: usize,
     locals: &mut FastHashMap<SymId, BlockLocal>,
-    ret_kids: &mut Vec<ExprId>,
+    block_structs: &mut Vec<(SymId, DeclId)>,
+    kids: &mut Vec<(ExprId, bool, usize)>,
 ) {
     while let Some(Decl::Annotated { decl, .. }) = state.ast.decl(cur) {
         cur = *decl;
     }
     match state.ast.decl(cur) {
         Some(Decl::Bind { targets, value, .. }) => {
-            record_bind_targets(targets, *value, locals);
-            ret_kids.push(*value);
+            record_bind_targets(targets, *value, prefix, locals);
+            kids.push((*value, true, prefix));
         }
-        Some(Decl::Expr(e) | Decl::Push { value: e, .. }) => ret_kids.push(*e),
+        Some(Decl::Expr(e) | Decl::Push { value: e, .. }) => kids.push((*e, true, prefix)),
         Some(Decl::Function { name, .. } | Decl::Method { name, .. }) => {
             locals.insert(*name, BlockLocal::NestedDecl(cur));
+        }
+        Some(Decl::Struct { name, .. }) => {
+            block_structs.push((*name, cur));
+            locals.remove(name);
         }
         _ => {}
     }
@@ -251,17 +362,19 @@ fn is_scalar_origin_expr(expr: Option<&Expr>) -> bool {
 fn resolve_block_val(
     state: &WalkState<'_>,
     mut cur: ExprId,
+    mut cur_prefix: usize,
     locals: &FastHashMap<SymId, BlockLocal>,
     max_hops: usize,
-    kids: &mut Vec<ExprId>,
+    kids: &mut Vec<(ExprId, bool, usize)>,
 ) -> CallableOrigin {
     for _ in 0..=max_hops {
         if let Some(Expr::Name(sym)) = state.ast.expr(cur)
             && let Some(&entry) = locals.get(sym)
         {
             match entry {
-                BlockLocal::Expr(next) => {
+                BlockLocal::Expr(next, pfx) => {
                     cur = next;
+                    cur_prefix = pfx;
                     continue;
                 }
                 BlockLocal::NestedDecl(did) => return nested_decl_origin(state, did),
@@ -272,12 +385,12 @@ fn resolve_block_val(
     if is_scalar_origin_expr(state.ast.expr(cur)) {
         return CallableOrigin::KnownPure;
     }
-    kids.push(cur);
+    kids.push((cur, false, cur_prefix));
     let mut res = CallableOrigin::KnownPure;
     if !matches!(state.ast.expr(cur), Some(Expr::Name(_))) {
         for &entry in locals.values() {
             match entry {
-                BlockLocal::Expr(e) => kids.push(e),
+                BlockLocal::Expr(e, pfx) => kids.push((e, false, pfx)),
                 BlockLocal::NestedDecl(did) => res = res.join(nested_decl_origin(state, did)),
             }
         }
@@ -323,45 +436,6 @@ pub(super) fn step_loop_origin(
         kids.push(*t);
     }
     res
-}
-
-pub(super) fn has_unsupplied_impure_arrow_default(
-    index: &ErasedIndex,
-    struct_decl: DeclId,
-    args: &[CallArg],
-) -> bool {
-    let Some(impure) = index.impure_struct_defaults.get(&struct_decl) else {
-        return false;
-    };
-    let order = index
-        .struct_field_order
-        .get(&struct_decl)
-        .map_or(&[][..], Vec::as_slice);
-    let supplied = supplied_struct_fields(order, args);
-    order.iter().any(|f| {
-        impure.contains(f)
-            && !supplied.contains(f)
-            && index.arrow_fields.contains(&(struct_decl, *f))
-    })
-}
-
-pub(super) fn has_omitted_record_impure_arrow_default(
-    index: &ErasedIndex,
-    struct_decl: DeclId,
-    fields: &[RecordField],
-) -> bool {
-    let Some(impure) = index.impure_struct_defaults.get(&struct_decl) else {
-        return false;
-    };
-    let order = index
-        .struct_field_order
-        .get(&struct_decl)
-        .map_or(&[][..], Vec::as_slice);
-    order.iter().any(|f| {
-        impure.contains(f)
-            && !fields.iter().any(|rf| rf.name == *f)
-            && index.arrow_fields.contains(&(struct_decl, *f))
-    })
 }
 
 pub(super) fn step_branch_origin(
@@ -410,62 +484,4 @@ pub(super) fn step_branch_origin(
         _ => {}
     }
     CallableOrigin::KnownPure
-}
-
-fn expr_references_any_sym(ast: &AstArena, root: ExprId, syms: &[SymId]) -> bool {
-    const MAX_SCAN: usize = 64;
-    let mut stack = vec![root];
-    let mut kids = Vec::new();
-    let mut steps = 0usize;
-    while let Some(eid) = stack.pop() {
-        if steps >= MAX_SCAN {
-            return true;
-        }
-        steps += 1;
-        let Some(expr) = ast.expr(eid) else {
-            continue;
-        };
-        match expr {
-            Expr::Name(s) if syms.contains(s) => return true,
-            Expr::Call { args, .. }
-            | Expr::MethodCall { args, .. }
-            | Expr::MutMethodCall { args, .. }
-                if args
-                    .iter()
-                    .any(|a| a.value.is_none() && a.label.is_some_and(|l| syms.contains(&l))) =>
-            {
-                return true;
-            }
-            Expr::Record(fs)
-                if fs
-                    .iter()
-                    .any(|f| f.value.is_none() && syms.contains(&f.name)) =>
-            {
-                return true;
-            }
-            Expr::Block { stmts, tail } => {
-                if let Some(t) = tail {
-                    stack.push(*t);
-                }
-                for &sid in stmts {
-                    if let Some(Stmt::Decl(did)) = ast.stmt(sid) {
-                        push_nested_decl_exprs(ast, *did, &mut stack);
-                    } else {
-                        push_stmt_body_exprs(ast, sid, &mut stack);
-                    }
-                }
-                continue;
-            }
-            Expr::Lambda { params, body } => {
-                stack.push(*body);
-                stack.extend(params.iter().filter_map(|p| p.default));
-                continue;
-            }
-            _ => {}
-        }
-        kids.clear();
-        push_non_block_children(expr, &mut kids);
-        stack.extend(kids.iter().copied());
-    }
-    false
 }

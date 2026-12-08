@@ -452,7 +452,8 @@ impl TaintBuilder<'_> {
         if let Some(sink) = self.config.find_sink(name, false).cloned() {
             let decl_nid = self.find_sink_decl_nid_by_name(name);
             self.check_sink_call(
-                &sink, decl_nid, synth_args, arg_vals, call_sp, summaries, expr_vals, violations,
+                &sink, decl_nid, synth_args, arg_vals, false, call_sp, summaries, expr_vals,
+                violations,
             );
             return None;
         }

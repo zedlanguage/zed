@@ -319,6 +319,10 @@ pub(super) fn step_scoped_decl_stmt(
             collect_indexed_exprs(keys, *value, boundaries, &mut annot_exprs);
             push_stmt_expr_list(&annot_exprs, check_control, in_loop, frames, vals);
         }
+        Some(Decl::Struct { name, .. }) => {
+            env.bind_struct(*name, inner);
+            push_stmt_expr_list(&annot_exprs, check_control, in_loop, frames, vals);
+        }
         Some(Decl::Expr(e)) => {
             annot_exprs.push(*e);
             push_stmt_expr_list(&annot_exprs, check_control, in_loop, frames, vals);
@@ -375,9 +379,14 @@ pub(in super::super) fn plan_nested_decl_stmt(hctx: &mut HashCtx<'_>, did: DeclI
                 bind_first: true,
             }
         }
-        Some(Decl::Struct { .. }) => {
+        Some(Decl::Struct { name, .. }) => {
+            hctx.env.bind_struct(*name, inner);
             annot_tasks.push(HashTask::NestedDecl(inner));
-            PlannedStmt::tasks(annot_tasks)
+            PlannedStmt {
+                tasks: annot_tasks,
+                binds: vec![HashTask::BindStruct(*name, inner)],
+                bind_first: true,
+            }
         }
         Some(Decl::Push { target, value }) => {
             let diag_erasable = is_diag_push_target(target, &hctx.env, hctx.interner)

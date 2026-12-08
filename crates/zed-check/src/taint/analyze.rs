@@ -14,7 +14,7 @@ use zed_syntax::ast::{AstArena, DeclId, ExprId};
 
 use crate::effects::EffectTable;
 
-use super::closure_env::ParamFnCall;
+use super::closure_env::{ParamFnCall, PathClosureEnv};
 use super::hof_carry::{OuterCaptures, make_invalid_facet_violation, param_bit};
 use super::lattice::{TaintLattice, TaintSet};
 use super::outer_calls::OuterParamFnCall;
@@ -96,6 +96,7 @@ pub(super) struct TaintBuilder<'a> {
     pub(super) node_param_fn_seen: Vec<FastHashSet<ParamFnCall>>,
     pub(super) node_outer_param_fn_calls: Vec<Vec<OuterParamFnCall>>,
     pub(super) node_outer_param_fn_seen: Vec<FastHashSet<OuterParamFnCall>>,
+    pub(super) node_ret_closure_env: Vec<PathClosureEnv>,
 }
 
 /// Runs dead-branch-excluded `O(|AST| + V + E)` taint analysis over a unit using
@@ -211,6 +212,7 @@ impl<'a> TaintBuilder<'a> {
             node_param_fn_seen: Vec::new(),
             node_outer_param_fn_calls: Vec::new(),
             node_outer_param_fn_seen: Vec::new(),
+            node_ret_closure_env: Vec::new(),
         }
     }
 
@@ -221,6 +223,7 @@ impl<'a> TaintBuilder<'a> {
         self.node_param_fn_seen = vec![FastHashSet::default(); self.nodes.len()];
         self.node_outer_param_fn_calls = vec![Vec::new(); self.nodes.len()];
         self.node_outer_param_fn_seen = vec![FastHashSet::default(); self.nodes.len()];
+        self.node_ret_closure_env = vec![PathClosureEnv::default(); self.nodes.len()];
         let mut gb = DiGraphBuilder::with_nodes(self.nodes.len());
         let mut callees = Vec::new();
         for (nid, meta) in self.nodes.iter().enumerate() {

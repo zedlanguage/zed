@@ -4,18 +4,16 @@
 #![forbid(unsafe_code)]
 
 use zed_intern::SymId;
-use zed_syntax::ast::{
-    AstArena, CallArg, DeclId, DisplayExpr, Expr, ExprId, Param, Type, TypeArg, TypeId,
-};
+use zed_syntax::ast::{CallArg, DeclId, DisplayExpr, Expr, ExprId, Param};
 
 use crate::struct_import::ScopedStructMap;
 
-pub(in super::super) use super::super::nested_decls::resolve_fn_type_aliases;
+use super::super::arrow::{type_contains_arrow, unsupplied_ctor_default_origin};
 use super::block_origin::{
-    has_omitted_record_impure_arrow_default, has_unsupplied_impure_arrow_default,
-    push_origin_children, step_block_origin, step_branch_origin, step_loop_origin, step_ret_origin,
+    push_block_origin_frames, push_origin_children, step_branch_origin, step_loop_origin,
+    step_ret_origin,
 };
-use super::{ErasedIndex, RecvKind, WalkState};
+use super::{ErasedIndex, RecvKind, WalkState, infer_receiver_struct};
 
 /// Static effect origin tracked per local binding and expression inside `@erased`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,82 +41,11 @@ impl CallableOrigin {
     }
 }
 
-/// Returns `true` iff `root` is or contains a function arrow type (`Type::Arrow`)
-/// or inferred placeholder (`Type::Infer`), resolving unit/scoped struct types
-/// and type aliases iteratively.
-pub(in super::super) fn type_contains_arrow(
-    ast: &AstArena,
-    index: &ErasedIndex,
-    struct_scope: Option<&ScopedStructMap>,
-    root: TypeId,
-) -> bool {
-    let mut stack = vec![root];
-    while let Some(tid) = stack.pop() {
-        let Some(ty) = ast.ty(tid) else {
-            continue;
-        };
-        match ty {
-            Type::Arrow { .. } | Type::Infer => return true,
-            Type::Name(path) => {
-                if name_has_arrow(index, struct_scope, path.last().copied()) {
-                    return true;
-                }
-            }
-            Type::Apply { path, args } => {
-                if name_has_arrow(index, struct_scope, path.last().copied()) {
-                    return true;
-                }
-                push_type_args(args, &mut stack);
-            }
-            Type::AtomApply { args, .. } => push_type_args(args, &mut stack),
-            Type::Array(inner) | Type::Not(inner) | Type::Range { base: inner, .. } => {
-                stack.push(*inner);
-            }
-            Type::Tuple(items) | Type::And(items) | Type::Or(items) => {
-                stack.extend(items.iter().copied());
-            }
-            Type::Record(fields) => {
-                for f in fields {
-                    stack.push(f.ty);
-                }
-            }
-            Type::Diff { base, without } => {
-                stack.push(*base);
-                stack.push(*without);
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-fn name_has_arrow(
-    index: &ErasedIndex,
-    struct_scope: Option<&ScopedStructMap>,
-    sym: Option<SymId>,
-) -> bool {
-    let Some(s) = sym else {
-        return false;
-    };
-    if let Some(scope) = struct_scope
-        && let Some(did) = scope.get(s)
-    {
-        return index.arrow_struct_decls.contains(&did);
-    }
-    index.fn_type_aliases.contains(&s)
-}
-
-pub(in super::super) fn push_type_args(args: &[TypeArg], stack: &mut Vec<TypeId>) {
-    for a in args {
-        stack.push(a.ty);
-    }
-}
-
 /// Determines the default [`CallableOrigin`] of a parameter declaration.
 /// Untyped lambda parameters (`param.ty.is_none()`) fail closed as [`CallableOrigin::UnknownFn`]
 /// (`R6-R7-U3`).
 pub(in super::super) fn param_origin(
-    ast: &AstArena,
+    ast: &zed_syntax::ast::AstArena,
     index: &ErasedIndex,
     struct_scope: &ScopedStructMap,
     param: &Param,
@@ -146,7 +73,10 @@ pub(in super::super) fn nested_decl_origin(
     captured_vars_origin(state, state.index.decl_captured_vars.get(&decl_id))
 }
 
-fn captured_vars_origin(state: &WalkState<'_>, vars: Option<&Vec<SymId>>) -> CallableOrigin {
+pub(in super::super) fn captured_vars_origin(
+    state: &WalkState<'_>,
+    vars: Option<&Vec<SymId>>,
+) -> CallableOrigin {
     let mut acc = CallableOrigin::KnownPure;
     if let Some(captured) = vars {
         for &sym in captured {
@@ -165,6 +95,19 @@ pub(super) enum OriginFrame {
     Finish(ExprId, CallableOrigin, usize),
     RetEval(ExprId),
     RetFinish(ExprId, CallableOrigin, usize),
+    PushStructScope,
+    BindStruct(SymId, DeclId),
+    PopStructScope,
+}
+
+struct OriginMachine {
+    frames: Vec<OriginFrame>,
+    vals: Vec<CallableOrigin>,
+    kids: Vec<ExprId>,
+    ret_kids: Vec<ExprId>,
+    temp_struct_depth: usize,
+    temp_var_undo: Vec<(SymId, Option<RecvKind>)>,
+    temp_var_marks: Vec<usize>,
 }
 
 /// Strictly iterative epoch-memoized `O(V + E)` classifier of an expression's
@@ -179,73 +122,149 @@ pub(in super::super) fn expr_callable_origin(
     {
         return cached;
     }
-    let mut frames = vec![OriginFrame::Eval(root)];
-    let mut vals: Vec<CallableOrigin> = Vec::new();
-    let mut kids: Vec<ExprId> = Vec::new();
-    let mut ret_kids: Vec<ExprId> = Vec::new();
-    while let Some(frame) = frames.pop() {
-        match frame {
-            OriginFrame::Eval(eid) => {
-                if let Some(&(ep, cached)) = state.origin_cache.get(&eid)
-                    && ep == epoch
-                {
-                    vals.push(cached);
-                    continue;
-                }
-                kids.clear();
-                ret_kids.clear();
-                let base = match state.ast.expr(eid) {
-                    Some(expr) => step_expr_origin(state, eid, expr, &mut kids, &mut ret_kids),
-                    None => CallableOrigin::KnownPure,
-                };
-                if kids.is_empty() && ret_kids.is_empty() {
-                    state.origin_cache.insert(eid, (epoch, base));
-                    vals.push(base);
-                } else {
-                    push_origin_children(&mut frames, eid, base, &kids, &ret_kids, false);
-                }
-            }
-            OriginFrame::Finish(eid, base, n) => {
-                let acc = join_drained_origins(&mut vals, base, n);
-                state.origin_cache.insert(eid, (epoch, acc));
-                vals.push(acc);
-            }
-            OriginFrame::RetEval(eid) => {
-                if let Some(&(ep, cached)) = state.ret_origin_cache.get(&eid)
-                    && ep == epoch
-                {
-                    vals.push(cached);
-                    continue;
-                }
-                kids.clear();
-                ret_kids.clear();
-                if let Some(expr) = state.ast.expr(eid) {
-                    step_ret_origin(state, expr, &mut kids, &mut ret_kids);
-                }
-                if kids.is_empty() && ret_kids.is_empty() {
-                    state
-                        .ret_origin_cache
-                        .insert(eid, (epoch, CallableOrigin::KnownPure));
-                    vals.push(CallableOrigin::KnownPure);
-                } else {
-                    push_origin_children(
-                        &mut frames,
-                        eid,
-                        CallableOrigin::KnownPure,
-                        &kids,
-                        &ret_kids,
-                        true,
-                    );
-                }
-            }
-            OriginFrame::RetFinish(eid, base, n) => {
-                let acc = join_drained_origins(&mut vals, base, n);
-                state.ret_origin_cache.insert(eid, (epoch, acc));
-                vals.push(acc);
+    let mut m = OriginMachine {
+        frames: vec![OriginFrame::Eval(root)],
+        vals: Vec::new(),
+        kids: Vec::new(),
+        ret_kids: Vec::new(),
+        temp_struct_depth: 0,
+        temp_var_undo: Vec::new(),
+        temp_var_marks: Vec::new(),
+    };
+    while let Some(frame) = m.frames.pop() {
+        step_origin_frame(state, epoch, &mut m, frame);
+    }
+    m.vals.pop().unwrap_or(CallableOrigin::KnownPure)
+}
+
+fn step_origin_frame(
+    state: &mut WalkState<'_>,
+    epoch: u64,
+    m: &mut OriginMachine,
+    frame: OriginFrame,
+) {
+    let cache_ok = m.temp_struct_depth == 0;
+    match frame {
+        OriginFrame::PushStructScope => {
+            state.struct_scope.push_scope();
+            m.temp_var_marks.push(m.temp_var_undo.len());
+            m.temp_struct_depth += 1;
+        }
+        OriginFrame::BindStruct(sym, did) => {
+            state.struct_scope.bind(sym, did);
+            if let Some(prev) = state.var_structs.remove(&sym) {
+                m.temp_var_undo.push((sym, prev));
             }
         }
+        OriginFrame::PopStructScope => {
+            let _ = state.struct_scope.pop_scope();
+            m.temp_struct_depth = m.temp_struct_depth.saturating_sub(1);
+            if let Some(mark) = m.temp_var_marks.pop() {
+                while m.temp_var_undo.len() > mark {
+                    if let Some((sym, prev)) = m.temp_var_undo.pop() {
+                        state.var_structs.insert(sym, prev);
+                    }
+                }
+            }
+        }
+        OriginFrame::Eval(eid) => step_eval_origin_frame(state, epoch, cache_ok, m, eid),
+        OriginFrame::Finish(eid, base, n) => {
+            let acc = join_drained_origins(&mut m.vals, base, n);
+            if cache_ok {
+                state.origin_cache.insert(eid, (epoch, acc));
+            }
+            m.vals.push(acc);
+        }
+        OriginFrame::RetEval(eid) => step_ret_origin_frame(state, epoch, cache_ok, m, eid),
+        OriginFrame::RetFinish(eid, base, n) => {
+            let acc = join_drained_origins(&mut m.vals, base, n);
+            if cache_ok {
+                state.ret_origin_cache.insert(eid, (epoch, acc));
+            }
+            m.vals.push(acc);
+        }
     }
-    vals.pop().unwrap_or(CallableOrigin::KnownPure)
+}
+
+fn step_eval_origin_frame(
+    state: &mut WalkState<'_>,
+    epoch: u64,
+    cache_ok: bool,
+    m: &mut OriginMachine,
+    eid: ExprId,
+) {
+    if cache_ok
+        && let Some(&(ep, cached)) = state.origin_cache.get(&eid)
+        && ep == epoch
+    {
+        m.vals.push(cached);
+        return;
+    }
+    if let Some(Expr::Block { stmts, tail }) = state.ast.expr(eid) {
+        push_block_origin_frames(
+            state,
+            eid,
+            stmts,
+            *tail,
+            &mut m.frames,
+            &mut m.vals,
+            epoch,
+            cache_ok,
+        );
+        return;
+    }
+    m.kids.clear();
+    m.ret_kids.clear();
+    let base = match state.ast.expr(eid) {
+        Some(expr) => step_expr_origin(state, eid, expr, &mut m.kids),
+        None => CallableOrigin::KnownPure,
+    };
+    if m.kids.is_empty() && m.ret_kids.is_empty() {
+        if cache_ok {
+            state.origin_cache.insert(eid, (epoch, base));
+        }
+        m.vals.push(base);
+    } else {
+        push_origin_children(&mut m.frames, eid, base, &m.kids, &m.ret_kids, false);
+    }
+}
+
+fn step_ret_origin_frame(
+    state: &mut WalkState<'_>,
+    epoch: u64,
+    cache_ok: bool,
+    m: &mut OriginMachine,
+    eid: ExprId,
+) {
+    if cache_ok
+        && let Some(&(ep, cached)) = state.ret_origin_cache.get(&eid)
+        && ep == epoch
+    {
+        m.vals.push(cached);
+        return;
+    }
+    m.kids.clear();
+    m.ret_kids.clear();
+    if let Some(expr) = state.ast.expr(eid) {
+        step_ret_origin(state, expr, &mut m.kids, &mut m.ret_kids);
+    }
+    if m.kids.is_empty() && m.ret_kids.is_empty() {
+        if cache_ok {
+            state
+                .ret_origin_cache
+                .insert(eid, (epoch, CallableOrigin::KnownPure));
+        }
+        m.vals.push(CallableOrigin::KnownPure);
+    } else {
+        push_origin_children(
+            &mut m.frames,
+            eid,
+            CallableOrigin::KnownPure,
+            &m.kids,
+            &m.ret_kids,
+            true,
+        );
+    }
 }
 
 fn join_drained_origins(
@@ -265,11 +284,19 @@ fn step_expr_origin(
     eid: ExprId,
     expr: &Expr,
     kids: &mut Vec<ExprId>,
-    ret_kids: &mut Vec<ExprId>,
 ) -> CallableOrigin {
     match expr {
         Expr::Name(sym) => state.callable_origin_of_name(*sym),
-        Expr::This => CallableOrigin::UnknownParam,
+        Expr::This => {
+            if state
+                .this_struct
+                .is_some_and(|d| state.index.arrow_struct_decls.contains(&d))
+            {
+                CallableOrigin::UnknownFn
+            } else {
+                CallableOrigin::UnknownParam
+            }
+        }
         Expr::Lambda { .. } => {
             if state.index.impure_exprs.contains(&eid) {
                 CallableOrigin::Impure
@@ -280,7 +307,7 @@ fn step_expr_origin(
         Expr::If { .. } | Expr::Match { .. } | Expr::Else { .. } | Expr::For { .. } => {
             step_branch_origin(state, expr, kids)
         }
-        Expr::Block { stmts, tail } => step_block_origin(state, stmts, *tail, kids, ret_kids),
+        Expr::Block { .. } => CallableOrigin::KnownPure,
         Expr::Array(items) | Expr::Tuple(items) => {
             kids.extend(items.iter().copied());
             CallableOrigin::KnownPure
@@ -393,14 +420,7 @@ fn step_field_origin(
     field: SymId,
     kids: &mut Vec<ExprId>,
 ) -> CallableOrigin {
-    let recv_struct = match state.ast.expr(receiver) {
-        Some(Expr::Name(sym)) => match state.var_structs.get(sym).copied().flatten() {
-            Some(RecvKind::Struct(s)) => Some(s),
-            _ => None,
-        },
-        Some(Expr::This) => state.this_struct,
-        _ => None,
-    };
+    let recv_struct = infer_receiver_struct(state, receiver);
     if let Some(s) = recv_struct
         && state.index.struct_declared_fields.contains(&(s, field))
         && !state.index.arrow_fields.contains(&(s, field))
@@ -436,11 +456,7 @@ fn step_call_origin(
                 .then(|| state.struct_scope.get(*sym))
                 .flatten();
             let base = if let Some(decl_id) = ctor_decl {
-                if has_unsupplied_impure_arrow_default(state.index, decl_id, args) {
-                    CallableOrigin::Impure
-                } else {
-                    CallableOrigin::KnownPure
-                }
+                unsupplied_ctor_default_origin(state, decl_id, args)
             } else {
                 state
                     .callable_origin_of_name(*sym)
@@ -469,23 +485,4 @@ pub(super) fn collect_arg_origins(
         }
     }
     res
-}
-
-pub(super) fn record_target_has_impure_default(
-    state: &WalkState<'_>,
-    explicit_struct: Option<DeclId>,
-    value: ExprId,
-) -> bool {
-    explicit_struct.is_some_and(|d| match state.ast.expr(value) {
-        Some(Expr::Record(fields)) => {
-            has_omitted_record_impure_arrow_default(state.index, d, fields)
-        }
-        Some(Expr::Display(DisplayExpr::Empty)) => {
-            has_omitted_record_impure_arrow_default(state.index, d, &[])
-        }
-        Some(Expr::Block { stmts, tail: None }) if stmts.is_empty() => {
-            has_omitted_record_impure_arrow_default(state.index, d, &[])
-        }
-        _ => false,
-    })
 }

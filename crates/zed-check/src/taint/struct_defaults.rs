@@ -59,11 +59,11 @@ impl TaintBuilder<'_> {
         struct_table: &UnitStructTable<'_>,
         expr_work: &mut Vec<(ExprId, bool, Option<u32>)>,
     ) {
-        if let Some(def_id) = self
-            .resolved
-            .decl_def(did)
-            .or_else(|| self.resolved.decl_def(raw_did))
-        {
+        let def_opt = match self.resolved.decl_def(did) {
+            Some(d) => Some(d),
+            None => self.resolved.decl_def(raw_did),
+        };
+        if let Some(def_id) = def_opt {
             self.flows.struct_decl_by_def.insert(def_id, did);
         }
         self.flows
@@ -213,13 +213,24 @@ impl TaintBuilder<'_> {
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let Some(struct_decl) = self.resolve_struct_ctor_decl(callee) else {
+            if matches!(self.ast.expr(callee), Some(Expr::Atom(_)))
+                && (!closure_envs.is_empty() || !self.value_bind_nodes.is_empty())
+            {
+                self.propagate_atom_ctor_closure_envs(call_eid, args, closure_envs);
+            }
             return TaintVal::CLEAN;
         };
         let Some(order) = self.flows.struct_field_order.get(&struct_decl).cloned() else {
             return TaintVal::CLEAN;
         };
         let call_span = self.ast.expr_span(call_eid).unwrap_or_else(Span::synthetic);
-        let mut field_slots = self.map_ctor_arg_slots(call_eid, &order, args, arg_vals);
+        let mut field_slots =
+            self.map_ctor_arg_slots(call_eid, &order, args, arg_vals, closure_envs);
+        for (&fname, slot) in &field_slots {
+            if let Some(ce) = &slot.carried_env {
+                closure_envs.attach_expr_field_env(call_eid, &[fname], ce);
+            }
+        }
         let supplied = supplied_struct_fields(&order, args);
         let mut out = TaintVal::CLEAN;
         for &fname in &order {
@@ -270,21 +281,18 @@ impl TaintBuilder<'_> {
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let dnid_usize = dnid as usize;
-        let prev_slots: Vec<MappedArgSlot> = self.nodes[dnid_usize]
-            .params
-            .iter()
-            .map(|p| {
-                field_slots.get(&p.name).cloned().unwrap_or(MappedArgSlot {
-                    expr: None,
-                    pun_def: None,
-                    src_path: Vec::new(),
-                    val: TaintVal::CLEAN,
-                    span: call_span,
-                })
-            })
-            .collect();
+        let prev_slots = self.build_struct_default_prev_slots(dnid_usize, field_slots, call_span);
         let prev_vals: Vec<TaintVal> = prev_slots.iter().map(|s| s.val).collect();
         let mut out = self.eval_omitted_param_default(dnid_usize, summaries, &prev_vals);
+        let ret_env = self
+            .node_ret_closure_env
+            .get(dnid_usize)
+            .filter(|e| !e.is_empty())
+            .map(|e| e.instantiate_with_slots(&prev_slots, 0))
+            .filter(|e| !e.is_empty());
+        if let Some(re) = &ret_env {
+            closure_envs.attach_expr_field_env(call_eid, &[fname], re);
+        }
         field_slots.insert(
             fname,
             MappedArgSlot {
@@ -293,6 +301,7 @@ impl TaintBuilder<'_> {
                 src_path: Vec::new(),
                 val: out,
                 span: call_span,
+                carried_env: ret_env.map(Box::new),
             },
         );
         let sum = summaries[dnid_usize];
@@ -310,25 +319,42 @@ impl TaintBuilder<'_> {
             }
         }
         if !prev_slots.is_empty() {
-            let dcalls = self.node_param_fn_calls[dnid_usize].clone();
-            for call in dcalls {
-                out = out.join(self.dispatch_param_fn_call(
-                    &call,
-                    &prev_slots,
-                    true,
-                    in_cs,
-                    summaries,
-                    param_paths,
-                    expr_vals,
-                    closure_envs,
-                    violations.as_deref_mut(),
-                ));
-            }
-            if self.struct_default_has_capturing_closure(origin, dnid) {
-                closure_envs.push_expr_binding(call_eid, dnid, prev_slots);
-            }
+            out = out.join(self.dispatch_struct_default_calls(
+                dnid_usize,
+                &prev_slots,
+                in_cs,
+                summaries,
+                param_paths,
+                expr_vals,
+                closure_envs,
+                violations,
+            ));
+            self.attach_struct_default_closure_bindings(
+                call_eid,
+                fname,
+                origin,
+                dnid,
+                &prev_slots,
+                closure_envs,
+            );
         }
         out
+    }
+
+    fn build_struct_default_prev_slots(
+        &self,
+        dnid_usize: usize,
+        field_slots: &FastHashMap<SymId, MappedArgSlot>,
+        call_span: Span,
+    ) -> Vec<MappedArgSlot> {
+        self.nodes[dnid_usize]
+            .params
+            .iter()
+            .map(|p| match field_slots.get(&p.name) {
+                Some(slot) => slot.clone(),
+                None => MappedArgSlot::plain(None, None, TaintVal::CLEAN, call_span),
+            })
+            .collect()
     }
 
     fn map_ctor_arg_slots(
@@ -337,6 +363,7 @@ impl TaintBuilder<'_> {
         order: &[SymId],
         args: &[CallArg],
         arg_vals: &[TaintVal],
+        closure_envs: &ClosureEnvMap,
     ) -> FastHashMap<SymId, MappedArgSlot> {
         let mut map = FastHashMap::default();
         let mut next_pos = 0usize;
@@ -356,72 +383,29 @@ impl TaintBuilder<'_> {
                 f
             };
             let tv = arg_vals.get(pos).copied().unwrap_or(TaintVal::CLEAN);
+            let pun_def = resolve_pun_def(self.resolved, call_eid, pos, arg);
+            let carried_env = closure_envs
+                .get_expr_or_def(
+                    arg.value,
+                    pun_def,
+                    &self.value_bind_nodes,
+                    &self.node_ret_closure_env,
+                )
+                .filter(|c| !c.is_empty())
+                .map(|c| Box::new(c.clone()));
             map.insert(
                 fname,
                 MappedArgSlot {
                     expr: arg.value,
-                    pun_def: resolve_pun_def(self.resolved, call_eid, pos, arg),
+                    pun_def,
                     src_path: Vec::new(),
                     val: tv,
                     span: arg.span,
+                    carried_env,
                 },
             );
         }
         map
-    }
-
-    fn struct_default_has_capturing_closure(&self, origin: (DeclId, SymId), dnid: u32) -> bool {
-        let captures = |lnid: u32| {
-            let idx = lnid as usize;
-            self.node_outer_param_fn_calls
-                .get(idx)
-                .is_some_and(|v| v.iter().any(|c| c.owner_nid == dnid))
-                || self
-                    .node_captured_pmask
-                    .get(idx)
-                    .is_some_and(|c| c.slots.iter().flatten().any(|&(o, _)| o == dnid))
-        };
-        if self
-            .flows
-            .struct_default_fns
-            .get(&origin)
-            .is_some_and(|v| v.iter().any(|&f| captures(f)))
-        {
-            return true;
-        }
-        self.flows
-            .struct_default_field_fns
-            .get(&origin)
-            .is_some_and(|m| m.iter().any(|(_, v)| v.iter().any(|&f| captures(f))))
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "method sink precheck resolves optional method sink rule and checks arguments"
-    )]
-    pub(super) fn check_method_sink_if_needed(
-        &mut self,
-        call_eid: ExprId,
-        mname: &str,
-        targets: &[u32],
-        receiver: ExprId,
-        recv_val: TaintVal,
-        args: &[CallArg],
-        arg_vals: &[TaintVal],
-        summaries: &[TaintSummary],
-        expr_vals: &DenseMap<u32, TaintVal>,
-        violations: Option<&mut Vec<TaintViolation>>,
-    ) {
-        let call_span = self.ast.expr_span(call_eid).unwrap_or_else(Span::synthetic);
-        if !self.is_user_run_method(mname, call_eid)
-            && let Some(sink) = self.config.find_sink(mname, true).cloned()
-        {
-            let decl_nid = self.find_method_sink_decl_nid(call_eid, targets, mname);
-            self.check_method_sink_call(
-                &sink, decl_nid, receiver, recv_val, args, arg_vals, call_span, summaries,
-                expr_vals, violations,
-            );
-        }
     }
 
     #[expect(
@@ -437,6 +421,7 @@ impl TaintBuilder<'_> {
         args: &[CallArg],
         arg_vals: &[TaintVal],
         param_offset: usize,
+        positional: bool,
         recv_span: Span,
         call_span: Span,
         all_in_secret: TaintSet,
@@ -452,6 +437,7 @@ impl TaintBuilder<'_> {
                 args,
                 arg_vals,
                 param_offset,
+                positional,
                 recv_span,
                 call_span,
                 summaries,
@@ -464,11 +450,45 @@ impl TaintBuilder<'_> {
             args,
             arg_vals,
             param_offset,
+            positional,
             all_in_secret,
             summaries,
         );
         self.apply_captured_and_lambda_flows(nid, &mut call_val, &mapped_taints);
-        self.apply_closure_env_captures(nid, callee_expr, callee_val, closure_envs, &mut call_val);
+        self.apply_closure_env_captures(
+            nid,
+            callee_expr,
+            None,
+            callee_val,
+            closure_envs,
+            &mut call_val,
+        );
         call_val.join(cb_ret).join(outer_ret)
+    }
+
+    fn propagate_atom_ctor_closure_envs(
+        &self,
+        call_eid: ExprId,
+        args: &[CallArg],
+        closure_envs: &mut ClosureEnvMap,
+    ) {
+        for (pos, arg) in args.iter().enumerate() {
+            let pun_def = resolve_pun_def(self.resolved, call_eid, pos, arg);
+            let env = closure_envs
+                .get_expr_or_def(
+                    arg.value,
+                    pun_def,
+                    &self.value_bind_nodes,
+                    &self.node_ret_closure_env,
+                )
+                .cloned();
+            if let Some(ce) = env {
+                if let Some(label) = arg.label {
+                    closure_envs.attach_expr_field_env(call_eid, &[label], &ce);
+                } else {
+                    closure_envs.merge_expr_env(call_eid, &ce);
+                }
+            }
+        }
     }
 }

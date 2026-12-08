@@ -15,9 +15,10 @@ use zed_syntax::ast::{CallArg, Expr, ExprId};
 
 use super::TaintSummary;
 use super::analyze::{CallableMeta, TaintBuilder, TaintNodeKey};
+pub(super) use super::closure_env_ret::{is_method_meta, map_sink_or_meta_slots};
 use super::hof_carry::param_bit;
 use super::lattice::TaintSet;
-use super::param_flow::{make_param_sink_violation, map_sink_call_arg_slots};
+use super::param_flow::make_param_sink_violation;
 use super::sinks::{TaintSinkRule, TaintViolation, make_sink_violation};
 use super::transfer::TaintVal;
 
@@ -53,12 +54,17 @@ impl TaintBuilder<'_> {
         decl_nid: Option<usize>,
         args: &[CallArg],
         arg_vals: &[TaintVal],
+        positional: bool,
         call_span: Span,
         summaries: &[TaintSummary],
         expr_vals: &DenseMap<u32, TaintVal>,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
-        let labels: Vec<Option<SymId>> = args.iter().map(|a| a.label).collect();
+        let labels: Vec<Option<SymId>> = if positional {
+            vec![None; args.len()]
+        } else {
+            args.iter().map(|a| a.label).collect()
+        };
         let decl_meta_is_method = decl_nid
             .and_then(|i| self.nodes.get(i))
             .is_some_and(is_method_meta);
@@ -81,11 +87,11 @@ impl TaintBuilder<'_> {
                 supplied_vals[slot + skip] = Some(av);
             }
             let decl_meta = decl_nid.and_then(|i| self.nodes.get(i));
-            if !sink_slot_demands_clean(rule, decl_meta, self.interner, slot, arg.label, 0) {
-                continue;
+            let eff_label = (!positional).then_some(arg.label).flatten();
+            if sink_slot_demands_clean(rule, decl_meta, self.interner, slot, eff_label, 0) {
+                let (tv, span) = self.sink_slot_val(rule, arg.value, av, arg.span, expr_vals);
+                self.record_and_report_sink(rule, slot, tv, span, violations.as_deref_mut());
             }
-            let (tv, span) = self.sink_slot_val(rule, arg.value, av, arg.span, expr_vals);
-            self.record_and_report_sink(rule, slot, tv, span, violations.as_deref_mut());
         }
         self.check_omitted_sink_defaults(
             rule,
@@ -233,6 +239,7 @@ impl TaintBuilder<'_> {
         args: &[CallArg],
         arg_vals: &[TaintVal],
         param_offset: usize,
+        positional: bool,
         recv_span: Span,
         call_span: Span,
         summaries: &[TaintSummary],
@@ -261,7 +268,8 @@ impl TaintBuilder<'_> {
                 extra_slots.push((idx, tv, recv_span));
             }
         }
-        let param_indices = map_call_arg_param_indices(&self.nodes[nid], args, param_offset);
+        let param_indices =
+            map_call_arg_param_indices_mode(&self.nodes[nid], args, param_offset, positional);
         for (pos, arg) in args.iter().enumerate() {
             let pidx = param_indices[pos];
             if let Some(&tv) = arg_vals.get(pos + param_offset) {
@@ -372,14 +380,23 @@ impl TaintBuilder<'_> {
     }
 }
 
-/// Maps each explicit `CallArg` (`args[pos]`) to its canonical callee parameter
-/// index (`>= param_offset`), binding named arguments first and filling
-/// remaining unbound parameter slots left-to-right with unlabeled arguments.
 pub(super) fn map_call_arg_param_indices(
     meta: &CallableMeta,
     args: &[CallArg],
     param_offset: usize,
 ) -> Vec<usize> {
+    map_call_arg_param_indices_mode(meta, args, param_offset, false)
+}
+
+pub(super) fn map_call_arg_param_indices_mode(
+    meta: &CallableMeta,
+    args: &[CallArg],
+    param_offset: usize,
+    positional: bool,
+) -> Vec<usize> {
+    if positional || matches!(meta.key, TaintNodeKey::Lambda(_)) {
+        return (0..args.len()).map(|pos| param_offset + pos).collect();
+    }
     let labels: Vec<Option<SymId>> = args.iter().map(|a| a.label).collect();
     map_labels_to_meta_indices(meta, &labels, param_offset)
 }
@@ -434,12 +451,6 @@ pub(super) fn map_labels_to_meta_indices(
     out
 }
 
-pub(super) fn is_method_meta(meta: &CallableMeta) -> bool {
-    meta.params
-        .first()
-        .is_some_and(|p| p.name == SymId(u32::MAX))
-}
-
 /// Returns `true` iff argument at canonical `slot` (with optional AST label)
 /// demands `#clean`. When a sink's declared `meta` is known and `label_sym`
 /// matches an explicit parameter of `meta`, canonical slot membership decides
@@ -460,26 +471,4 @@ pub(super) fn sink_slot_demands_clean(
             || lbl.is_some_and(|l| rule.clean_arg_labels.iter().any(|c| c == l));
     }
     rule.demands_clean_arg(slot, lbl)
-}
-
-/// Maps sink-call argument labels to canonical slots using the sink's declared
-/// parameter list when present (`assign_arg_slots`), falling back to a fail-closed
-/// mapping for undeclared built-in/custom sinks.
-pub(super) fn map_sink_or_meta_slots(
-    decl_meta: Option<&CallableMeta>,
-    rule: &TaintSinkRule,
-    interner: &Interner,
-    labels: &[Option<SymId>],
-    slot_offset: usize,
-) -> Vec<usize> {
-    if let Some(meta) = decl_meta {
-        if slot_offset == 0 && is_method_meta(meta) {
-            return map_labels_to_meta_indices(meta, labels, 1)
-                .into_iter()
-                .map(|i| i.saturating_sub(1))
-                .collect();
-        }
-        return map_labels_to_meta_indices(meta, labels, slot_offset);
-    }
-    map_sink_call_arg_slots(rule, interner, labels, slot_offset)
 }

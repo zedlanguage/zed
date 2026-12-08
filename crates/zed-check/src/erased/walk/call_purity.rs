@@ -6,17 +6,17 @@
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, BindTarget, CallArg, DeclId, Expr, ExprId, Param, RecordField, StructField, TypeId,
+    Annot, BindTarget, CallArg, DeclId, Expr, ExprId, Param, RecordField, TypeId,
 };
 
-use super::super::model::{ErasedRefusal, SpecContext};
-use super::origin::{
-    CallableOrigin, expr_callable_origin, param_origin, record_target_has_impure_default,
-    type_contains_arrow,
+use super::super::arrow::{
+    first_omitted_record_impure_default, first_unsupplied_impure_default,
+    record_target_default_origin, type_contains_arrow,
 };
+use super::super::model::{ErasedRefusal, SpecContext};
+use super::origin::{CallableOrigin, expr_callable_origin, param_origin};
 use super::{
-    RecvKind, WalkState, WalkTask, check_item_read, infer_receiver_kind, resolve_type_kind,
-    sym_str, walk_expr_with_target,
+    RecvKind, WalkState, WalkTask, check_item_read, infer_receiver_kind, resolve_type_kind, sym_str,
 };
 
 /// Checks a non-callee `Expr::Name(sym)` reference for impure callable escape.
@@ -65,7 +65,7 @@ pub(in super::super) fn step_call(
                 .flatten();
             if ctx.requires_pure_expr()
                 && let Some(d) = ctor_decl
-                && let Some(fname) = state.index.first_unsupplied_impure_default(d, args)
+                && let Some(fname) = first_unsupplied_impure_default(state, d, args)
             {
                 state.refusals.push(ErasedRefusal::ImpureExpr {
                     span,
@@ -308,7 +308,7 @@ pub(in super::super) fn step_record_fields(
 ) {
     if ctx.requires_pure_expr()
         && let Some(d) = target_struct
-        && let Some(fname) = state.index.first_omitted_record_impure_default(d, fields)
+        && let Some(fname) = first_omitted_record_impure_default(state, d, fields)
     {
         state.refusals.push(ErasedRefusal::ImpureExpr {
             span,
@@ -354,7 +354,7 @@ pub(in super::super) fn check_empty_struct_default(
 ) {
     if ctx.requires_pure_expr()
         && let Some(d) = target_struct
-        && let Some(fname) = state.index.first_omitted_record_impure_default(d, &[])
+        && let Some(fname) = first_omitted_record_impure_default(state, d, &[])
     {
         state.refusals.push(ErasedRefusal::ImpureExpr {
             span,
@@ -382,11 +382,8 @@ pub(in super::super) fn step_bind_targets(
         _ => None,
     };
     let single_kind = explicit_kind.or_else(|| infer_receiver_kind(state, value));
-    let raw_origin = if record_target_has_impure_default(state, explicit_struct, value) {
-        CallableOrigin::Impure
-    } else {
-        expr_callable_origin(state, value)
-    };
+    let raw_origin = record_target_default_origin(state, explicit_struct, value)
+        .join(expr_callable_origin(state, value));
     let rhs_origin = if raw_origin == CallableOrigin::UnknownParam
         && ty.is_some_and(|t| {
             type_contains_arrow(state.ast, state.index, Some(&state.struct_scope), t)
@@ -434,52 +431,4 @@ pub(in super::super) fn push_scoped_params(
     }
     stack.push(WalkTask::EnterScope);
     stack.push(WalkTask::SetFnCtx(ctx, ret_struct));
-}
-
-/// Audits struct field default expressions with sibling fields lexically bound
-/// so non-erased defaults reading `@erased` sibling fields fail closed while
-/// `@erased` defaults may read sibling ghost fields.
-pub(in super::super) fn audit_struct_defaults(
-    state: &mut WalkState<'_>,
-    struct_decl: DeclId,
-    fields: &[StructField],
-) {
-    state.enter_scope();
-    for f in fields {
-        if let StructField::Typed {
-            name: fname, ty, ..
-        } = f
-        {
-            let is_erased = state.index.erased_fields.contains(&(struct_decl, *fname));
-            let kind = resolve_type_kind(state.ast, &state.struct_scope, *ty);
-            let origin =
-                if type_contains_arrow(state.ast, state.index, Some(&state.struct_scope), *ty) {
-                    CallableOrigin::UnknownFn
-                } else {
-                    CallableOrigin::UnknownParam
-                };
-            state.bind_local(*fname, kind, is_erased, origin);
-        }
-    }
-    for f in fields {
-        if let StructField::Typed {
-            name: fname,
-            ty,
-            default: Some(def_expr),
-            ..
-        } = f
-        {
-            let fctx = if state.index.erased_fields.contains(&(struct_decl, *fname)) {
-                SpecContext::ErasedExpr
-            } else {
-                SpecContext::Runtime
-            };
-            let tgt = match resolve_type_kind(state.ast, &state.struct_scope, *ty) {
-                Some(RecvKind::Struct(d)) => Some(d),
-                _ => None,
-            };
-            walk_expr_with_target(state, *def_expr, fctx, tgt);
-        }
-    }
-    state.pop_scope();
 }

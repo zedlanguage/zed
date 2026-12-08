@@ -152,30 +152,42 @@ fn collect_unit_index(
         index_non_struct_decl(ast, interner, decl_id, index, &mut pending, erased_decls);
     }
     propagate_transitive_erased(&struct_table, &struct_order, &mut own_erased);
-    for (decl_id, struct_name, flat_fields) in &struct_order {
+    for (decl_id, struct_name, flat_fields) in struct_order {
         finalize_struct_erased(
             ast,
             interner,
-            *decl_id,
-            *struct_name,
-            flat_fields,
+            decl_id,
+            struct_name,
+            &flat_fields,
             &own_erased,
             index,
             &mut pending.struct_fields,
             layouts,
             erased_fields,
         );
+        index.struct_flat_fields.insert(decl_id, flat_fields);
     }
 
-    resolve_fn_type_aliases(ast, index, &pending.type_aliases, &pending.struct_fields);
+    resolve_fn_type_aliases(
+        ast,
+        &struct_table,
+        index,
+        &pending.type_aliases,
+        &pending.struct_fields,
+    );
     resolve_index_kinds(
         ast,
+        &struct_table,
         index,
         &pending.struct_fields,
         &pending.fn_rets,
         &pending.method_rets,
     );
     let purity = analyze_unit_purity(ast, top_decls, &struct_table, interner);
+    attach_unit_purity(index, purity);
+}
+
+fn attach_unit_purity(index: &mut ErasedIndex, purity: super::purity::PuritySummary) {
     index.user_top_free_names = purity.user_top_free_names;
     index.impure_callables = purity.impure_callables;
     index.impure_exprs = purity.impure_exprs;
@@ -184,11 +196,13 @@ fn collect_unit_index(
     index.decl_captured_vars = purity.decl_captured_vars;
     index.struct_field_order = purity.struct_field_order;
     index.impure_struct_defaults = purity.impure_struct_defaults;
+    index.struct_default_captured_vars = purity.struct_default_captured_vars;
+    index.struct_default_has_call = purity.struct_default_has_call;
 }
 
 #[derive(Default)]
 struct PendingKinds {
-    struct_fields: Vec<(DeclId, SymId, TypeId)>,
+    struct_fields: Vec<(DeclId, DeclId, SymId, TypeId)>,
     fn_rets: Vec<(SymId, Option<TypeId>)>,
     method_rets: Vec<(SymId, SymId, Option<TypeId>)>,
     type_aliases: Vec<(SymId, TypeId)>,
@@ -257,14 +271,14 @@ fn finalize_struct_erased(
     flat_fields: &[FlattenedStructField],
     own_erased: &FastHashMap<DeclId, FastHashSet<SymId>>,
     index: &mut ErasedIndex,
-    pending_struct_fields: &mut Vec<(DeclId, SymId, TypeId)>,
+    pending_struct_fields: &mut Vec<(DeclId, DeclId, SymId, TypeId)>,
     layouts: &mut Vec<ErasedLayoutPlan>,
     erased_specs: &mut Vec<ErasedFieldSpec>,
 ) {
     let self_erased = own_erased.get(&decl_id);
     let mut typed_inputs: Vec<(SymId, bool, bool, u64)> = Vec::with_capacity(flat_fields.len());
     for ff in flat_fields {
-        pending_struct_fields.push((decl_id, ff.name, ff.ty));
+        pending_struct_fields.push((decl_id, ff.owner_decl, ff.name, ff.ty));
         let is_erased = self_erased.is_some_and(|s| s.contains(&ff.name));
         if is_erased {
             index.erased_fields.insert((decl_id, ff.name));
@@ -370,10 +384,10 @@ fn audit_top_decl(
         state.this_struct = Some(recv_decl);
     }
     match ast.decl(inner_id) {
-        Some(Decl::Struct { fields, .. }) => {
+        Some(Decl::Struct { .. }) => {
             state.this_struct = Some(inner_id);
             walk_annots(&mut state, &annots, SpecContext::Runtime);
-            audit_struct_defaults(&mut state, inner_id, fields);
+            audit_struct_defaults(&mut state, inner_id);
         }
         Some(
             Decl::Function {

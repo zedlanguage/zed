@@ -9,18 +9,18 @@ use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
     AstArena, BoundaryItem, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget, Pat, PatId, Stmt,
-    StmtId, StructField, Type, TypeId,
+    StmtId, StructField,
 };
 
 use crate::effects::push_non_block_children;
 use crate::struct_import::{FlattenedStructField, UnitStructTable};
 
+use super::arrow::type_contains_arrow;
 use super::model::SpecContext;
-use super::walk::origin::{push_type_args, type_contains_arrow};
 use super::walk::{
-    CallableOrigin, ErasedIndex, RecvKind, WalkState, WalkTask, audit_struct_defaults,
-    body_spec_context, nested_decl_origin, push_annot_tasks, push_indexed_def_tasks,
-    push_push_stmt_tasks, push_scoped_params, resolve_type_kind, step_bind_targets,
+    CallableOrigin, RecvKind, WalkState, WalkTask, audit_struct_defaults, body_spec_context,
+    nested_decl_origin, push_annot_tasks, push_indexed_def_tasks, push_push_stmt_tasks,
+    push_scoped_params, resolve_type_kind, step_bind_targets,
 };
 
 /// Collects every nested `Stmt::Decl(did)` inside `top_decls` whose peeled
@@ -221,10 +221,11 @@ pub(super) fn step_nested_decl(
             ));
             push_indexed_def_tasks(stack, keys, *value, boundaries, ctx);
         }
-        Decl::Struct { fields, .. } => {
+        Decl::Struct { name, .. } => {
+            state.bind_struct(*name, id);
             let prev = state.this_struct;
             state.this_struct = Some(id);
-            audit_struct_defaults(state, id, fields);
+            audit_struct_defaults(state, id);
             state.this_struct = prev;
         }
         Decl::Function { .. } | Decl::Method { .. } => {
@@ -316,103 +317,42 @@ pub(super) fn propagate_transitive_erased(
     }
 }
 
-/// Resolves chained top-level function type aliases and arrow-bearing struct
-/// types in `O(V + E)` via reverse-dependency worklist, regardless of
-/// declaration order, and populates per-field arrow metadata keyed by `DeclId`.
-pub(super) fn resolve_fn_type_aliases(
-    ast: &AstArena,
-    index: &mut ErasedIndex,
-    aliases: &[(SymId, TypeId)],
-    struct_fields: &[(DeclId, SymId, TypeId)],
-) {
-    let mut rev_deps: FastHashMap<SymId, Vec<SymId>> = FastHashMap::default();
-    let mut struct_rev_deps: FastHashMap<SymId, Vec<DeclId>> = FastHashMap::default();
-    let mut work: Vec<SymId> = Vec::new();
-    let mut direct_refs: Vec<SymId> = Vec::new();
-    for &(owner, ty_id) in aliases {
-        direct_refs.clear();
-        if collect_type_arrow_deps(ast, ty_id, &mut direct_refs) {
-            if index.fn_type_aliases.insert(owner) {
-                work.push(owner);
-            }
-        } else {
-            for &dep in &direct_refs {
-                rev_deps.entry(dep).or_default().push(owner);
-            }
-        }
-    }
-    for &(decl_id, field_name, field_ty) in struct_fields {
-        index.struct_declared_fields.insert((decl_id, field_name));
-        let sname = index.struct_decl_names.get(&decl_id).copied();
-        direct_refs.clear();
-        if collect_type_arrow_deps(ast, field_ty, &mut direct_refs) {
-            index.arrow_struct_decls.insert(decl_id);
-            if let Some(s) = sname
-                && index.top_structs.get(&s) == Some(&decl_id)
-                && index.fn_type_aliases.insert(s)
-            {
-                work.push(s);
-            }
-        } else {
-            for &dep in &direct_refs {
-                struct_rev_deps.entry(dep).or_default().push(decl_id);
-                if let Some(s) = sname
-                    && index.top_structs.get(&s) == Some(&decl_id)
-                {
-                    rev_deps.entry(dep).or_default().push(s);
-                }
-            }
-        }
-    }
-    while let Some(sym) = work.pop() {
-        if let Some(decls) = struct_rev_deps.get(&sym) {
-            for &did in decls {
-                index.arrow_struct_decls.insert(did);
-            }
-        }
-        if let Some(dependents) = rev_deps.get(&sym) {
-            for &dep in dependents {
-                if index.fn_type_aliases.insert(dep) {
-                    work.push(dep);
-                }
-            }
-        }
-    }
-    for &(decl_id, field_name, field_ty) in struct_fields {
-        if type_contains_arrow(ast, index, None, field_ty) {
-            index.arrow_fields.insert((decl_id, field_name));
-        }
-    }
-}
-
-fn collect_type_arrow_deps(ast: &AstArena, root: TypeId, refs: &mut Vec<SymId>) -> bool {
+/// Returns `true` iff pattern `root` binds at least one identifier.
+pub(super) fn pat_binds_any(ast: &AstArena, root: PatId) -> bool {
     let mut stack = vec![root];
-    while let Some(tid) = stack.pop() {
-        let Some(ty) = ast.ty(tid) else {
+    while let Some(pid) = stack.pop() {
+        let Some(pat) = ast.pat(pid) else {
             continue;
         };
-        match ty {
-            Type::Arrow { .. } => return true,
-            Type::Name(path) => refs.extend(path.last().copied()),
-            Type::Apply { path, args } => {
-                refs.extend(path.last().copied());
-                push_type_args(args, &mut stack);
+        match pat {
+            Pat::Name(_)
+            | Pat::Is {
+                binder: Some(_), ..
             }
-            Type::AtomApply { args, .. } => push_type_args(args, &mut stack),
-            Type::Array(inner) | Type::Not(inner) | Type::Range { base: inner, .. } => {
-                stack.push(*inner);
+            | Pat::List { rest: Some(_), .. } => {
+                return true;
             }
-            Type::Tuple(items) | Type::And(items) | Type::Or(items) => {
-                stack.extend(items.iter().copied());
-            }
-            Type::Record(fields) => {
+            Pat::Ctor { fields, .. } | Pat::Record(fields) => {
                 for f in fields {
-                    stack.push(f.ty);
+                    match f.pat {
+                        Some(sub) => stack.push(sub),
+                        None => return true,
+                    }
                 }
             }
-            Type::Diff { base, without } => {
-                stack.push(*base);
-                stack.push(*without);
+            Pat::Atom {
+                fields, positional, ..
+            } => {
+                for f in fields {
+                    match f.pat {
+                        Some(sub) => stack.push(sub),
+                        None => return true,
+                    }
+                }
+                stack.extend(positional.iter().copied());
+            }
+            Pat::Tuple(items) | Pat::Or(items) | Pat::List { items, rest: None } => {
+                stack.extend(items.iter().copied());
             }
             _ => {}
         }

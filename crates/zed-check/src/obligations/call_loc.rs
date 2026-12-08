@@ -130,7 +130,6 @@ pub(super) enum Task {
     BindParamDefault(SymId, ExprId, bool),
     UntaintPat(PatId),
     EnterScope,
-    EnterBlockScope(ExprId),
     PopScope,
     SetDiagRegion(bool),
     SetNestedCallable(bool),
@@ -277,12 +276,6 @@ fn run_walk(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>) {
             }
             Task::UntaintPat(pid) => untaint_pattern(ctx, pid),
             Task::EnterScope => ctx.env.push_scope(),
-            Task::EnterBlockScope(eid) => {
-                ctx.env.push_scope();
-                if let Some(Expr::Block { stmts, .. }) = ctx.ast.expr(eid) {
-                    ctx.env.bind_block_structs(ctx.ast, stmts);
-                }
-            }
             Task::PopScope => ctx.env.pop_scope(),
             Task::SetDiagRegion(flag) => ctx.in_diag_region = flag,
             Task::SetNestedCallable(flag) => ctx.in_nested_callable = flag,
@@ -378,7 +371,7 @@ fn step_expr(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: ExprId, role: Use
                 .for_each(|a| push_arg(ctx, stack, a, UseRole::PureValue));
             stack.push(Task::Expr(*receiver, UseRole::PureValue));
         }
-        _ => step_expr_compound(ctx, stack, id, expr, role),
+        _ => step_expr_compound(ctx, stack, expr, role),
     }
 }
 

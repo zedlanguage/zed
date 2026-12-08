@@ -47,6 +47,17 @@ pub(super) enum FlowWork {
     Merge(usize),
 }
 
+// Equal-output performance crossover (`RUST_STANDARDS.md §4`):
+// Let `entries: Vec<(Vec<SymId>, Vec<T>)>` have distinct keys `k_0, ..., k_{n-1}`.
+// Invariant: whenever `index == Some(m)`, `m` is an exact bijection
+// `{ (entries[i].0, i) | 0 <= i < entries.len() }`, maintained on construction
+// (`from_entries`), on upgrade (`entries.len() == PATH_INDEX_THRESHOLD`), and on
+// every insertion (`merge_one` inserts `(key, entries.len())` right before `push`).
+// Consequently, `get(path)` and `merge_one(path, vals)` yield identical lookup
+// results, mutated slot indices, and deterministic `entries` insertion order for
+// both `n < PATH_INDEX_THRESHOLD` (linear scan) and `n >= PATH_INDEX_THRESHOLD`
+// (hash-indexed lookup); `iter()` and `into_entries()` read `entries` directly and
+// never depend on `index`.
 const PATH_INDEX_THRESHOLD: usize = 8;
 
 /// Deterministic insertion-ordered map from field paths (`Vec<SymId>`) to
@@ -58,6 +69,14 @@ pub(super) struct IndexedPathMap<T> {
     entries: Vec<(Vec<SymId>, Vec<T>)>,
     index: Option<FastHashMap<Vec<SymId>, usize>>,
 }
+
+impl<T: PartialEq> PartialEq for IndexedPathMap<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl<T: Eq> Eq for IndexedPathMap<T> {}
 
 impl<T> Default for IndexedPathMap<T> {
     fn default() -> Self {
@@ -348,6 +367,39 @@ pub(super) fn schedule_merged_kids(
             for &k in many.iter().rev() {
                 work.push(FlowWork::Visit(k));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IndexedPathMap, PATH_INDEX_THRESHOLD};
+    use zed_intern::SymId;
+
+    #[test]
+    fn indexed_path_map_equal_output_across_crossover_7_8_9() {
+        assert_eq!(PATH_INDEX_THRESHOLD, 8);
+        for n in [7usize, 8, 9] {
+            let mut inc: IndexedPathMap<u32> = IndexedPathMap::default();
+            let mut raw = Vec::new();
+            for i in 0..n {
+                let path = vec![SymId(i as u32), SymId((i + 100) as u32)];
+                assert!(inc.merge_one(&path, &[i as u32]));
+                assert!(!inc.merge_one(&path, &[i as u32]));
+                assert!(inc.merge_one(&path, &[(i + 10) as u32]));
+                raw.push((path, vec![i as u32, (i + 10) as u32]));
+            }
+            let built = IndexedPathMap::from_entries(raw.clone());
+            assert_eq!(inc.index.is_some(), n >= PATH_INDEX_THRESHOLD);
+            assert_eq!(built.index.is_some(), n >= PATH_INDEX_THRESHOLD);
+            assert_eq!(inc, built);
+            for (path, expected) in &raw {
+                assert_eq!(inc.get(path), Some(expected.as_slice()));
+                assert_eq!(built.get(path), Some(expected.as_slice()));
+            }
+            assert_eq!(inc.get(&[SymId(999)]), None);
+            assert_eq!(built.get(&[SymId(999)]), None);
+            assert_eq!(inc.into_entries(), built.into_entries());
         }
     }
 }

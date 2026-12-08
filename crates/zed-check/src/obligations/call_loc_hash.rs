@@ -25,7 +25,7 @@ pub(super) use self::scan::collect_diag_fn_index;
 pub(super) use super::call_loc_hash_ast::{has_annot, peel_annots};
 use super::call_loc_hash_ast::{
     hash_expr_compound, hash_top_indexed_header, hash_top_push_header, hash_top_struct_header,
-    step_hash_nested_fn,
+    push_scoped_param_hash, step_hash_nested_fn,
 };
 
 pub(super) fn write_sym_lit(h: &mut Hasher, tag: u8, s: SymId, interner: &Interner) {
@@ -40,8 +40,8 @@ pub(super) enum HashTask {
     StmtDecl(StmtId),
     BindLocal(SymId, bool, bool, bool),
     BindNestedFn(SymId, bool, bool),
+    BindStruct(SymId, DeclId),
     EnterScope,
-    EnterBlockScope(ExprId),
     PopScope,
 }
 
@@ -213,37 +213,28 @@ fn hash_top_decl(
 }
 
 fn hash_fn_params_and_body(h: &mut Hasher, hctx: &mut HashCtx<'_>, params: &[Param], body: ExprId) {
-    let mut default_exprs = Vec::new();
-    for p in params {
-        if p.default
-            .is_some_and(|d| expr_is_tainted(hctx.ast, d, hctx.interner, &hctx.env.tainted))
-        {
-            hctx.env.set_local_var(p.name, true, false, true);
-            continue;
-        }
-        hctx.env.set_local_var(p.name, false, false, true);
-        h.write_str(sym_str(hctx.interner, p.name));
-        if let Some(def) = p.default {
-            default_exprs.push(def);
-        }
-    }
-    for def in default_exprs {
-        hash_expr_erasing_call_loc(h, hctx, def);
-    }
-    hash_expr_erasing_call_loc(h, hctx, body);
+    let mut stack = Vec::new();
+    push_scoped_param_hash(
+        h,
+        hctx.ast,
+        hctx.interner,
+        &mut hctx.env.tainted,
+        params,
+        body,
+        &mut stack,
+    );
+    run_hash_stack(h, hctx, &mut stack);
 }
 
 fn hash_expr_erasing_call_loc(h: &mut Hasher, hctx: &mut HashCtx<'_>, root: ExprId) {
     let mut stack = vec![HashTask::Expr(root)];
+    run_hash_stack(h, hctx, &mut stack);
+}
+
+fn run_hash_stack(h: &mut Hasher, hctx: &mut HashCtx<'_>, stack: &mut Vec<HashTask>) {
     while let Some(task) = stack.pop() {
         match task {
             HashTask::EnterScope => hctx.env.push_scope(),
-            HashTask::EnterBlockScope(eid) => {
-                hctx.env.push_scope();
-                if let Some(Expr::Block { stmts, .. }) = hctx.ast.expr(eid) {
-                    hctx.env.bind_block_structs(hctx.ast, stmts);
-                }
-            }
             HashTask::PopScope => hctx.env.pop_scope(),
             HashTask::BindLocal(sym, is_tainted, is_impure, is_unk) => {
                 hctx.env.set_local_var(sym, is_tainted, is_impure, is_unk);
@@ -251,21 +242,24 @@ fn hash_expr_erasing_call_loc(h: &mut Hasher, hctx: &mut HashCtx<'_>, root: Expr
             HashTask::BindNestedFn(sym, is_diag, is_impure) => {
                 hctx.env.set_local_diag(sym, is_diag, false, is_impure);
             }
+            HashTask::BindStruct(sym, decl_id) => {
+                hctx.env.bind_struct(sym, decl_id);
+            }
             HashTask::NestedFn(inner_id) => step_hash_nested_fn(
                 h,
                 hctx.ast,
                 hctx.interner,
-                &hctx.env.tainted,
+                &mut hctx.env.tainted,
                 inner_id,
-                &mut stack,
+                stack,
             ),
             HashTask::NestedDecl(inner_id) => {
-                step_hash_nested_decl(h, hctx.ast, hctx.interner, inner_id, &mut stack);
+                step_hash_nested_decl(h, hctx.ast, hctx.interner, inner_id, stack);
             }
             HashTask::StmtDecl(sid) => {
-                step_hash_stmt_decl(h, hctx.ast, hctx.interner, sid, &mut stack);
+                step_hash_stmt_decl(h, hctx.ast, hctx.interner, sid, stack);
             }
-            HashTask::Expr(id) => step_hash_expr(h, hctx, id, &mut stack),
+            HashTask::Expr(id) => step_hash_expr(h, hctx, id, stack),
         }
     }
 }
@@ -316,7 +310,7 @@ fn step_hash_expr(h: &mut Hasher, hctx: &mut HashCtx<'_>, id: ExprId, stack: &mu
             }
             stack.push(HashTask::Expr(*callee));
         }
-        Expr::Block { stmts, tail } => hash_block_erased(h, hctx, id, stmts, *tail, stack),
+        Expr::Block { stmts, tail } => hash_block_erased(h, hctx, stmts, *tail, stack),
         Expr::Annotated {
             annots,
             expr: inner,
@@ -331,7 +325,14 @@ fn step_hash_expr(h: &mut Hasher, hctx: &mut HashCtx<'_>, id: ExprId, stack: &mu
                 }
             }
         }
-        _ => hash_expr_compound(h, hctx.ast, expr, hctx.interner, stack),
+        _ => hash_expr_compound(
+            h,
+            hctx.ast,
+            expr,
+            hctx.interner,
+            &mut hctx.env.tainted,
+            stack,
+        ),
     }
 }
 
@@ -442,13 +443,11 @@ fn plan_block_stmt(hctx: &mut HashCtx<'_>, sid: StmtId) -> PlannedStmt {
 fn hash_block_erased(
     h: &mut Hasher,
     hctx: &mut HashCtx<'_>,
-    block_id: ExprId,
     stmts: &[StmtId],
     tail: Option<ExprId>,
     stack: &mut Vec<HashTask>,
 ) {
     hctx.env.push_scope();
-    hctx.env.bind_block_structs(hctx.ast, stmts);
     let mut planned: Vec<PlannedStmt> = Vec::with_capacity(stmts.len());
     let mut kept_count = 0usize;
     for &sid in stmts {
@@ -475,5 +474,5 @@ fn hash_block_erased(
         stack.extend(first.into_iter().rev());
         stack.extend(second.into_iter().rev());
     }
-    stack.push(HashTask::EnterBlockScope(block_id));
+    stack.push(HashTask::EnterScope);
 }

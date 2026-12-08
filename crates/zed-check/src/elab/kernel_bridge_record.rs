@@ -47,7 +47,7 @@ pub(crate) struct KStructCtorState {
     call_id: ExprId,
     fields: Vec<StructFieldInfo>,
     supplied: FastHashMap<SymId, TermId>,
-    bindings: Vec<(SymId, SymId, TermId, AtomBubblePolicy)>,
+    bindings: Vec<(SymId, SymId, Vec<SymId>, TermId, AtomBubblePolicy)>,
     next_idx: usize,
     awaiting_default: bool,
     mark: usize,
@@ -242,18 +242,18 @@ fn step_kstruct_ctor(
         st.awaiting_default = false;
         let term = pop_term(vals);
         let field = &st.fields[st.next_idx];
-        let bsym = bind_kstruct_field(ctx, field);
+        let (bsym, aliases) = bind_kstruct_field(ctx, field);
         st.bindings
-            .push((field.name, bsym, term, AtomBubblePolicy::None));
+            .push((field.name, bsym, aliases, term, AtomBubblePolicy::None));
         st.next_idx += 1;
     }
 
     while st.next_idx < st.fields.len() {
         let field = &st.fields[st.next_idx];
         if let Some(&term) = st.supplied.get(&field.name) {
-            let bsym = bind_kstruct_field(ctx, field);
+            let (bsym, aliases) = bind_kstruct_field(ctx, field);
             let bubble = ctx.typed.ctor_arg_bubble(st.call_id, field.name);
-            st.bindings.push((field.name, bsym, term, bubble));
+            st.bindings.push((field.name, bsym, aliases, term, bubble));
             st.next_idx += 1;
         } else if let Some(def_expr) = field.default {
             st.awaiting_default = true;
@@ -274,10 +274,21 @@ fn step_kstruct_ctor(
     let rec_fields: Vec<(SymId, TermId)> = st
         .bindings
         .iter()
-        .map(|&(fname, bsym, _, _)| (fname, ctx.arena.alloc_spanned(Term::Var(bsym), st.span)))
+        .map(|(fname, bsym, _, _, _)| (*fname, ctx.arena.alloc_spanned(Term::Var(*bsym), st.span)))
         .collect();
     let mut term = ctx.arena.alloc_spanned(Term::Record(rec_fields), st.span);
-    for (_, bsym, val_term, bubble) in st.bindings.into_iter().rev() {
+    for (_, bsym, aliases, val_term, bubble) in st.bindings.into_iter().rev() {
+        for asym in aliases.into_iter().rev() {
+            let vref = ctx.arena.alloc_spanned(Term::Var(bsym), st.span);
+            term = ctx.arena.alloc_spanned(
+                Term::Let {
+                    name: asym,
+                    value: vref,
+                    body: term,
+                },
+                st.span,
+            );
+        }
         term = wrap_ctor_atom_bubble(ctx, bsym, &bubble, term, st.span);
         term = ctx.arena.alloc_spanned(
             Term::Let {
@@ -412,11 +423,20 @@ fn wrap_filtered_atom_bubble(
     )
 }
 
-fn bind_kstruct_field(ctx: &mut KernelLowerer<'_>, field: &StructFieldInfo) -> SymId {
+fn bind_kstruct_field(ctx: &mut KernelLowerer<'_>, field: &StructFieldInfo) -> (SymId, Vec<SymId>) {
     let synth = match ctx.binder_defs.get(&(field.name, field.span)).copied() {
         Some(d) => def_sym(d),
         None => ctx.fresh_sym(),
     };
+    let mut aliases = Vec::new();
+    for &sp in &field.alias_spans {
+        if let Some(&d) = ctx.binder_defs.get(&(field.name, sp)) {
+            let asym = def_sym(d);
+            if asym != synth && !aliases.contains(&asym) {
+                aliases.push(asym);
+            }
+        }
+    }
     ctx.bind_scope(field.name, synth);
-    synth
+    (synth, aliases)
 }

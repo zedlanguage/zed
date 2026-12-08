@@ -88,7 +88,7 @@ pub(super) fn step_expr(
             stack.push(WalkTask::Expr(*index, ctx));
             stack.push(WalkTask::Expr(*receiver, ctx));
         }
-        _ => step_expr_compound(state, stack, id, expr, span, ctx, target),
+        _ => step_expr_compound(state, stack, expr, span, ctx, target),
     }
 }
 
@@ -126,7 +126,6 @@ fn step_infix_call(
 fn step_expr_compound(
     state: &mut WalkState<'_>,
     stack: &mut Vec<WalkTask>,
-    id: ExprId,
     expr: &Expr,
     span: Span,
     ctx: SpecContext,
@@ -171,7 +170,7 @@ fn step_expr_compound(
             for &s in stmts.iter().rev() {
                 stack.push(WalkTask::Stmt(s, ctx));
             }
-            stack.push(WalkTask::EnterBlockScope(id));
+            stack.push(WalkTask::EnterScope);
         }
         Expr::Lambda { params, body } => {
             push_scoped_params(state, stack, params, *body, ctx, None, true);

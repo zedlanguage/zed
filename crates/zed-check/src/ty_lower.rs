@@ -20,7 +20,7 @@ pub use crate::lit::{
     eval_const_f64, eval_const_int, lower_builtin_type_name, parse_float_lexeme,
     parse_float_singleton, parse_int_lexeme,
 };
-use crate::record::{StructLowerPlan, collect_raw_struct_fields, finish_struct_lowering};
+use crate::record::{StructLowerPlan, collect_raw_fields, finish_struct_lowering};
 use crate::where_refine::{
     lower_type_refinements, merge_and_refinements, propagate_alias_refinement,
 };
@@ -119,7 +119,7 @@ pub(crate) fn lower_struct_by_def(
     if let Some(info) = env.struct_defs.get(&def_id) {
         return Some(info.record_ty);
     }
-    let plan = collect_raw_struct_fields(env, ast, interner, def_id)?;
+    let plan = collect_raw_fields(env, ast, Some(resolved), interner, def_id)?;
     let mut ctx = LowerCtx {
         env,
         ast,

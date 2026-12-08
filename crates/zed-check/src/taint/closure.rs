@@ -54,11 +54,13 @@ impl<'a> TaintBuilder<'a> {
             let nid = comp[pos].index();
             let prev_pfc_len = self.node_param_fn_calls[nid].len();
             let prev_opfc_len = self.node_outer_param_fn_calls[nid].len();
+            let prev_env_len = self.node_ret_closure_env[nid].binding_count();
             let raw = self.compute_node_summary(nid, summaries, scratch_exprs);
             let joined = join_summary(&summaries[nid], &raw);
             if summary_changed(&summaries[nid], &joined)
                 || self.node_param_fn_calls[nid].len() != prev_pfc_len
                 || self.node_outer_param_fn_calls[nid].len() != prev_opfc_len
+                || self.node_ret_closure_env[nid].binding_count() != prev_env_len
             {
                 summaries[nid] = joined;
                 for &pred_pos in &rev_in_comp[pos] {
@@ -126,11 +128,13 @@ impl<'a> TaintBuilder<'a> {
             let prev_cap = self.node_captured_pmask[nid];
             let prev_pfc_len = self.node_param_fn_calls[nid].len();
             let prev_opfc_len = self.node_outer_param_fn_calls[nid].len();
+            let prev_env_len = self.node_ret_closure_env[nid].binding_count();
             let raw = self.compute_node_summary(nid, &summaries, &mut scratch_exprs);
             let joined = join_summary(&summaries[nid], &raw);
             let cap_changed = self.node_captured_pmask[nid] != prev_cap
                 || self.node_param_fn_calls[nid].len() != prev_pfc_len
-                || self.node_outer_param_fn_calls[nid].len() != prev_opfc_len;
+                || self.node_outer_param_fn_calls[nid].len() != prev_opfc_len
+                || self.node_ret_closure_env[nid].binding_count() != prev_env_len;
             if summary_changed(&summaries[nid], &joined) || cap_changed {
                 summaries[nid] = joined;
                 for &pred in &rev[nid] {
@@ -222,13 +226,8 @@ impl<'a> TaintBuilder<'a> {
                     self.resolve_method_nodes(eid, *method, callees);
                     (args, 1, Some(*receiver))
                 }
-                Expr::InfixCall { op, lhs, rhs } => {
+                Expr::InfixCall { lhs, rhs, .. } => {
                     self.resolve_call_nodes(eid, None, callees);
-                    if callees.is_empty()
-                        && let Some(cands) = self.fn_defs.get(op)
-                    {
-                        callees.extend(cands.iter().copied());
-                    }
                     for &side in &[*lhs, *rhs] {
                         let mut side_fns = Vec::new();
                         self.resolve_call_nodes(side, Some(side), &mut side_fns);
@@ -461,6 +460,7 @@ impl<'a> TaintBuilder<'a> {
         targets: &[u32],
         args: &[CallArg],
         arg_vals: &[TaintVal],
+        positional: bool,
         call_span: zed_span::Span,
         summaries: &[TaintSummary],
         expr_vals: &DenseMap<u32, TaintVal>,
@@ -476,6 +476,7 @@ impl<'a> TaintBuilder<'a> {
                     decl_nid,
                     args,
                     arg_vals,
+                    positional,
                     call_span,
                     summaries,
                     expr_vals,

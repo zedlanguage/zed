@@ -10,7 +10,7 @@
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
-use zed_syntax::ast::{AstArena, CallArg, DeclId, Expr, ExprId, PushTarget, StmtId};
+use zed_syntax::ast::{AstArena, CallArg, DeclId, Expr, ExprId, PushTarget};
 
 use crate::erased::{is_builtin_impure_name, supplied_struct_fields};
 use crate::struct_import::ScopedStructMap;
@@ -228,13 +228,19 @@ impl<'a> ScopedDiagEnv<'a> {
         self.struct_scope.push_scope();
     }
 
-    pub(in super::super) fn bind_block_structs(&mut self, ast: &AstArena, stmts: &[StmtId]) {
-        self.struct_scope.bind_block_structs(ast, stmts);
+    pub(in super::super) fn bind_struct(&mut self, name: SymId, decl_id: DeclId) {
+        self.struct_scope.bind(name, decl_id);
+        if self.tainted.remove(&name) {
+            self.taint_undo.push((name, true));
+        }
+        if let Some(prev) = self.local_diag.remove(&name) {
+            self.diag_undo.push((name, Some(prev)));
+        }
         self.diag_epoch = self.diag_epoch.wrapping_add(1);
     }
 
     pub(in super::super) fn pop_scope(&mut self) {
-        self.struct_scope.pop_scope();
+        let mut changed = self.struct_scope.pop_scope();
         if let Some(mark) = self.taint_marks.pop() {
             for (sym, prev) in self.taint_undo.drain(mark..).rev() {
                 if prev {
@@ -245,7 +251,6 @@ impl<'a> ScopedDiagEnv<'a> {
             }
         }
         if let Some(mark) = self.diag_marks.pop() {
-            let mut changed = false;
             for (sym, prev) in self.diag_undo.drain(mark..).rev() {
                 changed = true;
                 match prev {
@@ -257,9 +262,9 @@ impl<'a> ScopedDiagEnv<'a> {
                     }
                 }
             }
-            if changed {
-                self.diag_epoch = self.diag_epoch.wrapping_add(1);
-            }
+        }
+        if changed {
+            self.diag_epoch = self.diag_epoch.wrapping_add(1);
         }
     }
 

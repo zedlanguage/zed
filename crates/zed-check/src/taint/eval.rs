@@ -110,6 +110,13 @@ impl<'a> TaintBuilder<'a> {
                 }
             }
         }
+        if self.record_flows
+            && let Some(cur_nid) = self.cur_eval_nid
+            && let Some(ret_env) = closure_envs.expr_env.get(&root.0)
+            && !ret_env.is_empty()
+        {
+            self.node_ret_closure_env[cur_nid as usize].merge_from(ret_env);
+        }
         expr_vals.get(root.0).copied().unwrap_or(TaintVal::CLEAN)
     }
 
@@ -279,7 +286,13 @@ impl<'a> TaintBuilder<'a> {
                 apply_with_facet_taint(self.ast, tv, *facet, args, self.interner, &mut self.lattice)
             }
             _ => {
-                closure_envs.propagate_non_call(self.ast, self.resolved, eid);
+                closure_envs.propagate_non_call(
+                    self.ast,
+                    self.resolved,
+                    &self.value_bind_nodes,
+                    &self.node_ret_closure_env,
+                    eid,
+                );
                 self.eval_non_call_expr(eid, locals, expr_vals)
             }
         };

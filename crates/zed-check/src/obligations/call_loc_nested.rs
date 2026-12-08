@@ -3,14 +3,18 @@
 
 #![forbid(unsafe_code)]
 
+use zed_hash::{FastHashSet, Hasher};
 use zed_intern::SymId;
 use zed_span::Span;
-use zed_syntax::ast::{Annot, BindTarget, DeclId, Expr, ExprId, IndexKey, PatId, StructField};
+use zed_syntax::ast::{
+    Annot, AstArena, BindTarget, DeclId, Expr, ExprId, IndexKey, Param, PatId, StructField, Type,
+    TypeId,
+};
 
 use super::call_loc::{Task, UseRole, WalkCtx, push_arg};
 use super::call_loc_hash::effect::classify_local_rhs_callable;
 use super::call_loc_hash::effect_scope::for_each_pat_binder;
-use super::call_loc_hash::{expr_is_tainted, has_annot, sym_str};
+use super::call_loc_hash::{HashTask, expr_is_tainted, has_annot, sym_str};
 
 pub(super) fn seed_param_defaults(
     ctx: &mut WalkCtx<'_>,
@@ -174,4 +178,99 @@ pub(super) fn push_index_keys(stack: &mut Vec<Task>, keys: &[IndexKey]) {
             IndexKey::Expr { expr, .. } => stack.push(Task::Expr(*expr, UseRole::PureValue)),
         }
     }
+}
+
+/// Returns `true` iff `tid` is an unambiguously non-callable scalar/literal AST type.
+pub(super) fn is_scalar_type_id(
+    ast: &AstArena,
+    interner: &zed_intern::Interner,
+    tid: TypeId,
+) -> bool {
+    match ast.ty(tid) {
+        Some(Type::Name(path)) if path.len() == 1 => matches!(
+            sym_str(interner, path[0]),
+            "int"
+                | "f32"
+                | "f64"
+                | "bool"
+                | "rat"
+                | "Utf8String"
+                | "String"
+                | "Bytes"
+                | "char"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "Range"
+        ),
+        Some(
+            Type::LitInt { .. }
+            | Type::LitRat { .. }
+            | Type::LitFloat { .. }
+            | Type::LitBool(_)
+            | Type::LitString(_)
+            | Type::Atom(_)
+            | Type::Range { .. },
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Hashes non-`callLocation` parameters and pushes interleaved scoped
+/// default-expression, local-binding, and body tasks onto `stack` in `O(|params|)`.
+pub(super) fn push_scoped_param_hash(
+    h: &mut Hasher,
+    ast: &AstArena,
+    interner: &zed_intern::Interner,
+    tainted: &mut FastHashSet<SymId>,
+    params: &[Param],
+    body: ExprId,
+    stack: &mut Vec<HashTask>,
+) {
+    let mut undo: Vec<(SymId, bool)> = Vec::with_capacity(params.len());
+    let mut plan: Vec<(SymId, Option<ExprId>, bool)> = Vec::with_capacity(params.len());
+    let mut kept_count = 0u64;
+    for p in params {
+        let is_tainted = p
+            .default
+            .is_some_and(|d| expr_is_tainted(ast, d, interner, tainted));
+        let prev = tainted.contains(&p.name);
+        if is_tainted {
+            tainted.insert(p.name);
+            plan.push((p.name, None, true));
+        } else {
+            tainted.remove(&p.name);
+            kept_count += 1;
+            plan.push((p.name, p.default, false));
+        }
+        undo.push((p.name, prev));
+    }
+    for (sym, prev) in undo.into_iter().rev() {
+        if prev {
+            tainted.insert(sym);
+        } else {
+            tainted.remove(&sym);
+        }
+    }
+    h.write_u64(kept_count);
+    for &(pname, def, is_tainted) in &plan {
+        if !is_tainted {
+            h.write_str(sym_str(interner, pname));
+            h.write_tag(u8::from(def.is_some()));
+        }
+    }
+    stack.push(HashTask::PopScope);
+    stack.push(HashTask::Expr(body));
+    for &(pname, def, is_tainted) in plan.iter().rev() {
+        stack.push(HashTask::BindLocal(pname, is_tainted, false, true));
+        if let Some(d) = def {
+            stack.push(HashTask::Expr(d));
+        }
+    }
+    stack.push(HashTask::EnterScope);
 }

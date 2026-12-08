@@ -296,21 +296,24 @@ f() -> int = {
 
 #[test]
 fn r6_r7_u4_call_loc_lambda_defaults_sibling_escape_and_pure_iife_zero_fp() -> TestRes {
-    // 1. Lambda parameter default effect inside `@diagnostic` and `@log(...)` digest.
+    // 1. Well-typed 1-arg lambda with default inside `@diagnostic` and `@log(...)` digest.
     let lam_def_diag = format!(
         "{HDR}
 @diagnostic
-d() -> int | #notFound = ([1].map((_x: int, _d: int = impure_helper()) -> 0))[0];
+d() -> int | #notFound = ([1].map((_d: int = impure_helper()) -> 0))[0];
 "
     );
+    assert_type_valid("u4_lam_def_diag", &lam_def_diag);
     assert!(
         count_oblig_code(&check_oblig_src(&lam_def_diag), E_CALL_LOCATION_ESCAPE) >= 1,
         "impure lambda parameter default inside @diagnostic must be refused"
     );
     let lam_def_log_a = format!(
-        "{HDR}\nf() -> int = {{ log([1].map((_x: int, _d: int = impure_helper()) -> 0)); 0 }};\n"
+        "{HDR}\nf() -> int | #notFound = {{ _ = log(([1].map((_d: int = impure_helper()) -> 0))[0]); 0 }};\n"
     );
-    let lam_def_log_b = format!("{HDR}\nf() -> int = 0;\n");
+    let lam_def_log_b = format!("{HDR}\nf() -> int | #notFound = 0;\n");
+    assert_type_valid("u4_lam_def_log_a", &lam_def_log_a);
+    assert_type_valid("u4_lam_def_log_b", &lam_def_log_b);
     assert_ne!(
         digest_src(&lam_def_log_a),
         digest_src(&lam_def_log_b),

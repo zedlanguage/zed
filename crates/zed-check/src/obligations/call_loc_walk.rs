@@ -82,7 +82,6 @@ pub(super) fn push_iife_call_tasks(
 pub(super) fn step_expr_compound(
     ctx: &mut WalkCtx<'_>,
     stack: &mut Vec<Task>,
-    id: ExprId,
     expr: &Expr,
     role: UseRole,
 ) {
@@ -96,7 +95,7 @@ pub(super) fn step_expr_compound(
             for &s in stmts.iter().rev() {
                 stack.push(Task::Stmt(s, role));
             }
-            stack.push(Task::EnterBlockScope(id));
+            stack.push(Task::EnterScope);
         }
         Expr::Lambda { params, body } => {
             let prev_nested = ctx.in_nested_callable;
@@ -415,7 +414,10 @@ pub(super) fn step_nested_decl(
         Some(Decl::Push { target, value }) => {
             step_push_stmt(ctx, stack, target, *value, span, role)
         }
-        Some(Decl::Struct { fields, .. }) => step_nested_struct_decl(ctx, stack, fields),
+        Some(Decl::Struct { name, fields, .. }) => {
+            ctx.env.bind_struct(*name, inner_id);
+            step_nested_struct_decl(ctx, stack, fields);
+        }
         Some(Decl::IndexedDef {
             name,
             keys,

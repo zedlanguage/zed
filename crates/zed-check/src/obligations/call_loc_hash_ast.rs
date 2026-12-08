@@ -10,7 +10,8 @@ use zed_syntax::ast::{
     Pat, PatId, PushTarget, StringPart, StructField,
 };
 
-use super::call_loc_hash::{HashTask, expr_is_tainted, sym_str, write_sym_lit};
+use super::call_loc_hash::{HashTask, sym_str, write_sym_lit};
+pub(super) use super::call_loc_nested::push_scoped_param_hash;
 
 pub(super) fn is_diagnostic_name(interner: &Interner, sym: SymId) -> bool {
     matches!(
@@ -53,22 +54,12 @@ fn push_pat_untaint_tasks(ast: &AstArena, root: PatId, out: &mut Vec<HashTask>) 
                 binder: Some(sym), ..
             } => out.push(HashTask::BindLocal(*sym, false, false, true)),
             Pat::Ctor { fields, .. } | Pat::Record(fields) => {
-                for f in fields {
-                    match f.pat {
-                        Some(sub) => pstack.push(sub),
-                        None => out.push(HashTask::BindLocal(f.name, false, false, true)),
-                    }
-                }
+                push_pat_field_untaint(fields, &mut pstack, out);
             }
             Pat::Atom {
                 fields, positional, ..
             } => {
-                for f in fields {
-                    match f.pat {
-                        Some(sub) => pstack.push(sub),
-                        None => out.push(HashTask::BindLocal(f.name, false, false, true)),
-                    }
-                }
+                push_pat_field_untaint(fields, &mut pstack, out);
                 pstack.extend(positional.iter().copied());
             }
             Pat::Tuple(items) | Pat::Or(items) => pstack.extend(items.iter().copied()),
@@ -83,11 +74,25 @@ fn push_pat_untaint_tasks(ast: &AstArena, root: PatId, out: &mut Vec<HashTask>) 
     }
 }
 
+fn push_pat_field_untaint(
+    fields: &[zed_syntax::ast::PatField],
+    pstack: &mut Vec<PatId>,
+    out: &mut Vec<HashTask>,
+) {
+    for f in fields {
+        match f.pat {
+            Some(sub) => pstack.push(sub),
+            None => out.push(HashTask::BindLocal(f.name, false, false, true)),
+        }
+    }
+}
+
 pub(super) fn hash_expr_compound(
     h: &mut Hasher,
     ast: &AstArena,
     expr: &Expr,
     interner: &Interner,
+    tainted: &mut FastHashSet<SymId>,
     stack: &mut Vec<HashTask>,
 ) {
     match expr {
@@ -155,11 +160,18 @@ pub(super) fn hash_expr_compound(
             stack.push(HashTask::Expr(*rhs));
             stack.push(HashTask::Expr(*lhs));
         }
-        _ => hash_expr_data(h, expr, interner, stack),
+        _ => hash_expr_data(h, ast, expr, interner, tainted, stack),
     }
 }
 
-fn hash_expr_data(h: &mut Hasher, expr: &Expr, interner: &Interner, stack: &mut Vec<HashTask>) {
+fn hash_expr_data(
+    h: &mut Hasher,
+    ast: &AstArena,
+    expr: &Expr,
+    interner: &Interner,
+    tainted: &mut FastHashSet<SymId>,
+    stack: &mut Vec<HashTask>,
+) {
     match expr {
         Expr::Tuple(es) => {
             h.write_tag(27);
@@ -206,24 +218,22 @@ fn hash_expr_data(h: &mut Hasher, expr: &Expr, interner: &Interner, stack: &mut 
             }
             stack.push(HashTask::Expr(*base));
         }
-        _ => hash_expr_loops(h, expr, interner, stack),
+        _ => hash_expr_loops(h, ast, expr, interner, tainted, stack),
     }
 }
 
-fn hash_expr_loops(h: &mut Hasher, expr: &Expr, interner: &Interner, stack: &mut Vec<HashTask>) {
+fn hash_expr_loops(
+    h: &mut Hasher,
+    ast: &AstArena,
+    expr: &Expr,
+    interner: &Interner,
+    tainted: &mut FastHashSet<SymId>,
+    stack: &mut Vec<HashTask>,
+) {
     match expr {
         Expr::Lambda { params, body } => {
             h.write_tag(32);
-            h.write_u64(params.len() as u64);
-            for p in params {
-                h.write_str(sym_str(interner, p.name));
-            }
-            stack.push(HashTask::PopScope);
-            stack.push(HashTask::Expr(*body));
-            for p in params {
-                stack.push(HashTask::BindLocal(p.name, false, false, true));
-            }
-            stack.push(HashTask::EnterScope);
+            push_scoped_param_hash(h, ast, interner, tainted, params, *body, stack);
         }
         Expr::Loop { step_var, body } => {
             h.write_tag(33);
@@ -421,7 +431,7 @@ pub(super) fn step_hash_nested_fn(
     h: &mut Hasher,
     ast: &AstArena,
     interner: &Interner,
-    tainted: &FastHashSet<SymId>,
+    tainted: &mut FastHashSet<SymId>,
     inner_id: DeclId,
     stack: &mut Vec<HashTask>,
 ) {
@@ -438,34 +448,5 @@ pub(super) fn step_hash_nested_fn(
     };
     h.write_tag(46);
     h.write_str(sym_str(interner, *name));
-    let mut kept_params: Vec<(SymId, Option<ExprId>)> = Vec::new();
-    let mut tainted_params: Vec<SymId> = Vec::new();
-    for p in params {
-        if p.default
-            .is_some_and(|d| expr_is_tainted(ast, d, interner, tainted))
-        {
-            tainted_params.push(p.name);
-        } else {
-            kept_params.push((p.name, p.default));
-        }
-    }
-    h.write_u64(kept_params.len() as u64);
-    for &(pname, def) in &kept_params {
-        h.write_str(sym_str(interner, pname));
-        h.write_tag(u8::from(def.is_some()));
-    }
-    stack.push(HashTask::PopScope);
-    stack.push(HashTask::Expr(*body));
-    for &(pname, _) in &kept_params {
-        stack.push(HashTask::BindLocal(pname, false, false, true));
-    }
-    for tname in tainted_params {
-        stack.push(HashTask::BindLocal(tname, true, false, true));
-    }
-    stack.push(HashTask::EnterScope);
-    for &(_, def) in kept_params.iter().rev() {
-        if let Some(d) = def {
-            stack.push(HashTask::Expr(d));
-        }
-    }
+    push_scoped_param_hash(h, ast, interner, tainted, params, *body, stack);
 }

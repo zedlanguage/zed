@@ -105,11 +105,8 @@ pub(super) fn push_fn_scan_tasks(
         stack.push(ScanTask::CheckStructLit(rt, body));
     }
     stack.push(ScanTask::Expr(body));
-    for p in params {
+    for p in params.iter().rev() {
         stack.push(ScanTask::BindLocal(p.name));
-    }
-    stack.push(ScanTask::EnterScope);
-    for p in params {
         if let Some(def) = p.default {
             if let Some(t) = p.ty {
                 stack.push(ScanTask::CheckStructLit(t, def));
@@ -117,6 +114,7 @@ pub(super) fn push_fn_scan_tasks(
             stack.push(ScanTask::Expr(def));
         }
     }
+    stack.push(ScanTask::EnterScope);
 }
 
 pub(super) fn push_index_key_tasks(stack: &mut Vec<ScanTask>, keys: &[IndexKey]) {
@@ -339,6 +337,7 @@ pub(super) fn step_scan_expr(
             return;
         }
         Expr::Call { callee, args } => {
+            scanner.mark_active_struct_default_call();
             if let Some(Expr::Name(s)) = scanner.ast.expr(*callee) {
                 scanner.record_struct_ctor_call(*s, args);
             }
@@ -353,6 +352,7 @@ pub(super) fn step_scan_expr(
             record_punned_args(scanner, args);
         }
         Expr::MethodCall { method, args, .. } => {
+            scanner.mark_active_struct_default_call();
             scanner.record_symbol_ref(*method, false);
             record_punned_args(scanner, args);
         }
@@ -360,7 +360,10 @@ pub(super) fn step_scan_expr(
             scanner.mark_active_impure();
             record_punned_args(scanner, args);
         }
-        Expr::InfixCall { op, .. } => scanner.record_symbol_ref(*op, true),
+        Expr::InfixCall { op, .. } => {
+            scanner.mark_active_struct_default_call();
+            scanner.record_symbol_ref(*op, true);
+        }
         Expr::Record(fields) => {
             for f in fields {
                 if f.value.is_none() {
@@ -406,7 +409,7 @@ fn step_scan_expr_scoped(
             for &s in stmts.iter().rev() {
                 stack.push(ScanTask::Stmt(s));
             }
-            stack.push(ScanTask::EnterBlockScope(eid));
+            stack.push(ScanTask::EnterScope);
         }
         Expr::Match { scrutinee, arms } => {
             for arm in arms.iter().rev() {

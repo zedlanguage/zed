@@ -11,19 +11,39 @@ use zed_span::Span;
 use zed_syntax::ast::{CallArg, DisplayExpr, Expr, ExprId, Stmt};
 
 use super::analyze::{TaintBuilder, TaintNodeKey};
-use super::sink_demand::map_call_arg_param_indices;
+use super::closure_env::{ClosureEnvMap, PathClosureEnv};
+use super::sink_demand::map_call_arg_param_indices_mode;
 use super::sink_nested::ExprFlowVal;
 use super::sinks::TaintViolation;
 use super::transfer::TaintVal;
 use super::{TaintSummary, merge_strings, merge_u32s, push_unique_str, push_unique_u32};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct MappedArgSlot {
     pub(super) expr: Option<ExprId>,
     pub(super) pun_def: Option<DefId>,
     pub(super) src_path: Vec<SymId>,
     pub(super) val: TaintVal,
     pub(super) span: Span,
+    pub(super) carried_env: Option<Box<PathClosureEnv>>,
+}
+
+impl MappedArgSlot {
+    pub(super) fn plain(
+        expr: Option<ExprId>,
+        pun_def: Option<DefId>,
+        val: TaintVal,
+        span: Span,
+    ) -> Self {
+        Self {
+            expr,
+            pun_def,
+            src_path: Vec::new(),
+            val,
+            span,
+            carried_env: None,
+        }
+    }
 }
 
 impl TaintBuilder<'_> {
@@ -89,24 +109,12 @@ impl TaintBuilder<'_> {
                 .ast
                 .expr_span(recv_expr)
                 .unwrap_or_else(Span::synthetic);
-            operands.push(MappedArgSlot {
-                expr: Some(recv_expr),
-                pun_def: None,
-                src_path: Vec::new(),
-                val: recv_val,
-                span: sp,
-            });
+            operands.push(MappedArgSlot::plain(Some(recv_expr), None, recv_val, sp));
         }
         for (i, arg) in args.iter().enumerate() {
             let av = arg_vals.get(i).copied().unwrap_or(TaintVal::CLEAN);
             let pun_def = resolve_pun_def(self.resolved, call_eid, i, arg);
-            operands.push(MappedArgSlot {
-                expr: arg.value,
-                pun_def,
-                src_path: Vec::new(),
-                val: av,
-                span: arg.span,
-            });
+            operands.push(MappedArgSlot::plain(arg.value, pun_def, av, arg.span));
         }
         operands
     }
@@ -289,33 +297,37 @@ impl TaintBuilder<'_> {
         args: &[CallArg],
         arg_vals: &[TaintVal],
         param_offset: usize,
+        positional: bool,
         recv_span: Span,
         summaries: &[TaintSummary],
+        closure_envs: &ClosureEnvMap,
     ) -> (Vec<MappedArgSlot>, Vec<bool>) {
         let meta = &self.nodes[callee_nid];
         let call_span = self.ast.expr_span(call_eid).unwrap_or(recv_span);
-        let param_indices = map_call_arg_param_indices(meta, args, param_offset);
+        let param_indices = map_call_arg_param_indices_mode(meta, args, param_offset, positional);
         let max_idx = param_indices.iter().copied().max().map_or(0, |m| m + 1);
         let slot_count = meta.params.len().max(arg_vals.len()).max(max_idx);
         let mut supplied = vec![false; slot_count];
-        let mut slots = vec![
-            MappedArgSlot {
-                expr: None,
-                pun_def: None,
-                src_path: Vec::new(),
-                val: TaintVal::CLEAN,
-                span: call_span,
-            };
-            slot_count
-        ];
+        let mut slots =
+            vec![MappedArgSlot::plain(None, None, TaintVal::CLEAN, call_span); slot_count];
         for idx in 0..param_offset.min(arg_vals.len()) {
             supplied[idx] = true;
+            let ex = if idx == 0 { receiver_expr } else { None };
+            let ce = if let Some(e) = ex
+                && let Some(c) = closure_envs.expr_env.get(&e.0)
+                && !c.is_empty()
+            {
+                Some(Box::new(c.clone()))
+            } else {
+                None
+            };
             slots[idx] = MappedArgSlot {
-                expr: if idx == 0 { receiver_expr } else { None },
+                expr: ex,
                 pun_def: None,
                 src_path: Vec::new(),
                 val: arg_vals[idx],
                 span: recv_span,
+                carried_env: ce,
             };
         }
         for (pos, arg) in args.iter().enumerate() {
@@ -324,12 +336,18 @@ impl TaintBuilder<'_> {
                 && let Some(&av) = arg_vals.get(pos + param_offset)
             {
                 supplied[pidx] = true;
+                let pun_def = resolve_pun_def(self.resolved, call_eid, pos, arg);
+                let ce = self
+                    .lookup_closure_env(closure_envs, arg.value, pun_def)
+                    .filter(|c| !c.is_empty())
+                    .map(|c| Box::new(c.clone()));
                 slots[pidx] = MappedArgSlot {
                     expr: arg.value,
-                    pun_def: resolve_pun_def(self.resolved, call_eid, pos, arg),
+                    pun_def,
                     src_path: Vec::new(),
                     val: av,
                     span: arg.span,
+                    carried_env: ce,
                 };
             }
         }
@@ -355,13 +373,13 @@ impl TaintBuilder<'_> {
                 let dtv =
                     self.eval_omitted_param_default(dnid as usize, summaries, &prev_vals[..pidx]);
                 prev_vals[pidx] = dtv;
-                let mut slot = MappedArgSlot {
-                    expr: p.default_expr,
-                    pun_def: None,
-                    src_path: Vec::new(),
-                    val: dtv,
-                    span: call_span,
-                };
+                let mut carried = self
+                    .node_ret_closure_env
+                    .get(dnid as usize)
+                    .filter(|e| !e.is_empty())
+                    .map(|e| e.instantiate_with_slots(&slots[..pidx], 0))
+                    .filter(|e| !e.is_empty());
+                let mut slot = MappedArgSlot::plain(p.default_expr, None, dtv, call_span);
                 if let Some(flows) = self.flows.fn_ret_param_flows.get(&dnid)
                     && let Some(rf) = flows
                         .iter()
@@ -370,11 +388,20 @@ impl TaintBuilder<'_> {
                     let src = &slots[rf.param_idx];
                     let mut combined_path = src.src_path.clone();
                     combined_path.extend_from_slice(&rf.src_path);
+                    if let Some(sce) = &src.carried_env {
+                        let proj = sce.project_path(&combined_path);
+                        if !proj.is_empty() {
+                            carried
+                                .get_or_insert_with(PathClosureEnv::default)
+                                .merge_from(&proj);
+                        }
+                    }
                     slot.expr = src.expr;
                     slot.pun_def = src.pun_def;
                     slot.src_path = combined_path;
                     slot.span = src.span;
                 }
+                slot.carried_env = carried.map(Box::new);
                 slots[pidx] = slot;
             }
         }

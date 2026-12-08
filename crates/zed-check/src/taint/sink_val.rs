@@ -20,7 +20,6 @@ use super::closure_env::{ClosureEnvMap, ParamFnCall, ParamFnCallArg};
 use super::hof_carry::gather_call_arg;
 pub(super) use super::hof_carry::is_non_flow_leaf;
 use super::param_flow::ParamPathBind;
-use super::sink_nested::MAX_FIELD_PATH_DEPTH;
 use super::sink_unresolved::MappedArgSlot;
 use super::sinks::TaintViolation;
 use super::transfer::TaintVal;
@@ -44,10 +43,10 @@ impl TaintBuilder<'_> {
         let call_args: Vec<ParamFnCallArg> = args
             .iter()
             .enumerate()
-            .map(|(pos, arg)| {
+            .map(|(pos, _)| {
                 let av = arg_vals.get(pos).copied().unwrap_or(TaintVal::CLEAN);
                 ParamFnCallArg {
-                    label: arg.label,
+                    label: None,
                     param_mask: av.param_mask,
                     taint: av.effective(),
                 }
@@ -139,10 +138,10 @@ impl TaintBuilder<'_> {
             param_mask: recv_val.param_mask,
             taint: recv_val.effective(),
         });
-        for (pos, arg) in args.iter().enumerate() {
+        for (pos, _) in args.iter().enumerate() {
             let av = arg_vals.get(pos).copied().unwrap_or(TaintVal::CLEAN);
             call_args.push(ParamFnCallArg {
-                label: arg.label,
+                label: None,
                 param_mask: av.param_mask,
                 taint: av.effective(),
             });
@@ -182,6 +181,7 @@ impl TaintBuilder<'_> {
         args: &[CallArg],
         arg_vals: &[TaintVal],
         param_offset: usize,
+        positional: bool,
         recv_span: Span,
         in_cs: bool,
         summaries: &[TaintSummary],
@@ -211,8 +211,10 @@ impl TaintBuilder<'_> {
             args,
             arg_vals,
             param_offset,
+            positional,
             recv_span,
             summaries,
+            closure_envs,
         );
         let mut ret_out = TaintVal::CLEAN;
         let calls = self.node_param_fn_calls[callee_nid].clone();
@@ -310,6 +312,37 @@ impl TaintBuilder<'_> {
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         expr_vals: &DenseMap<u32, TaintVal>,
         closure_envs: &ClosureEnvMap,
+        violations: Option<&mut Vec<TaintViolation>>,
+    ) -> TaintVal {
+        self.dispatch_param_fn_call_at(
+            call,
+            slots,
+            flows_ret,
+            in_cs,
+            summaries,
+            param_paths,
+            expr_vals,
+            closure_envs,
+            0,
+            violations,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "depth-bounded dispatcher resolves matching parameter slots and joins callback return taint"
+    )]
+    pub(super) fn dispatch_param_fn_call_at(
+        &mut self,
+        call: &ParamFnCall,
+        slots: &[MappedArgSlot],
+        flows_ret: bool,
+        in_cs: bool,
+        summaries: &[TaintSummary],
+        param_paths: &FastHashMap<DefId, ParamPathBind>,
+        expr_vals: &DenseMap<u32, TaintVal>,
+        closure_envs: &ClosureEnvMap,
+        depth: u8,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let range = if call.fn_param == 63 {
@@ -336,6 +369,7 @@ impl TaintBuilder<'_> {
                 param_paths,
                 expr_vals,
                 closure_envs,
+                depth,
                 violations.as_deref_mut(),
             ));
         }
@@ -357,9 +391,10 @@ impl TaintBuilder<'_> {
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         expr_vals: &DenseMap<u32, TaintVal>,
         closure_envs: &ClosureEnvMap,
+        depth: u8,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
-        let labels: Vec<Option<SymId>> = resolved_args.iter().map(|a| a.0).collect();
+        let labels: Vec<Option<SymId>> = vec![None; resolved_args.len()];
 
         let mut sink_names = Vec::new();
         let mut fn_nodes = Vec::new();
@@ -389,6 +424,16 @@ impl TaintBuilder<'_> {
                 expr_vals,
             );
         }
+        let slot_env_proj = fn_slot
+            .carried_env
+            .as_deref()
+            .or_else(|| self.lookup_closure_env(closure_envs, fn_slot.expr, fn_slot.pun_def))
+            .map(|ce| {
+                let mut combined = fn_slot.src_path.clone();
+                combined.extend_from_slice(&call.field_path);
+                ce.project_path(&combined)
+            })
+            .filter(|e| !e.is_empty());
         let mut cb_ret = TaintVal::CLEAN;
         for target_nid in fn_nodes {
             if sink_names
@@ -397,87 +442,22 @@ impl TaintBuilder<'_> {
             {
                 continue;
             }
-            self.check_hof_target_contract(
+            cb_ret = cb_ret.join(self.dispatch_param_fn_target(
                 target_nid as usize,
+                fn_slot,
+                slot_env_proj.as_ref(),
                 &labels,
                 resolved_args,
+                flows_ret,
+                in_cs,
                 summaries,
+                param_paths,
+                expr_vals,
+                closure_envs,
+                depth,
                 violations.as_deref_mut(),
-            );
-            if flows_ret {
-                cb_ret = cb_ret.join(self.eval_hof_callback_ret_val(
-                    target_nid as usize,
-                    fn_slot.expr,
-                    fn_slot.val,
-                    &labels,
-                    resolved_args,
-                    in_cs,
-                    summaries,
-                    closure_envs,
-                ));
-            }
+            ));
         }
         cb_ret
-    }
-
-    fn maybe_forward_slot_call(
-        &mut self,
-        fn_slot: &MappedArgSlot,
-        callee_path: &[SymId],
-        resolved_args: &[(Option<SymId>, TaintVal, Option<ExprId>, Span)],
-        param_paths: &FastHashMap<DefId, ParamPathBind>,
-        expr_vals: &DenseMap<u32, TaintVal>,
-    ) {
-        let access = if let Some(e) = fn_slot.expr {
-            self.extract_param_field_access(e, param_paths, expr_vals)
-        } else if let Some(d) = fn_slot.pun_def {
-            param_paths
-                .get(&d)
-                .map(|b| (b.pmask, b.prefix.clone()))
-                .or_else(|| {
-                    (fn_slot.val.param_mask != 0).then_some((fn_slot.val.param_mask, Vec::new()))
-                })
-        } else {
-            (fn_slot.val.param_mask != 0).then_some((fn_slot.val.param_mask, Vec::new()))
-        };
-        if let Some((pmask, mut prefix)) = access
-            && pmask != 0
-            && prefix.len() + fn_slot.src_path.len() + callee_path.len() <= MAX_FIELD_PATH_DEPTH
-        {
-            prefix.extend_from_slice(&fn_slot.src_path);
-            prefix.extend_from_slice(callee_path);
-            self.forward_param_fn_call(pmask, prefix, resolved_args);
-        }
-    }
-
-    fn forward_param_fn_call(
-        &mut self,
-        fn_pmask: u64,
-        field_path: Vec<SymId>,
-        resolved_args: &[(Option<SymId>, TaintVal, Option<ExprId>, Span)],
-    ) {
-        let Some(cur_nid) = self.cur_eval_nid else {
-            return;
-        };
-        let fwd_args: Vec<ParamFnCallArg> = resolved_args
-            .iter()
-            .map(|&(label, tv, _, _)| ParamFnCallArg {
-                label,
-                param_mask: tv.param_mask,
-                taint: tv.effective(),
-            })
-            .collect();
-        for caller_fn_param in 0..64 {
-            if (fn_pmask >> caller_fn_param) & 1 != 0 {
-                self.push_param_fn_call(
-                    cur_nid as usize,
-                    ParamFnCall {
-                        fn_param: caller_fn_param,
-                        field_path: field_path.clone(),
-                        args: fwd_args.clone(),
-                    },
-                );
-            }
-        }
     }
 }

@@ -6,9 +6,11 @@
 use zed_intern::SymId;
 use zed_syntax::ast::{AstArena, DeclId, Expr, ExprId, Pat, PatId, Type, TypeId};
 
-use crate::struct_import::ScopedStructMap;
+use crate::struct_import::{ScopedStructMap, UnitStructTable};
 
 use super::model::SpecContext;
+use super::nested_decls::pat_binds_any;
+use super::recv_block::resolve_block_recv_kind;
 use super::walk::{
     CallableOrigin, ErasedIndex, WalkState, WalkTask, check_field_read, type_contains_arrow,
 };
@@ -22,52 +24,10 @@ pub(super) enum RecvKind {
 }
 
 #[derive(Clone, Copy)]
-enum RecvStep {
+pub(super) enum RecvStep {
     Method(SymId),
     Field(SymId),
     Index,
-}
-
-pub(super) fn pat_binds_any(ast: &AstArena, root: PatId) -> bool {
-    let mut stack = vec![root];
-    while let Some(pid) = stack.pop() {
-        let Some(pat) = ast.pat(pid) else {
-            continue;
-        };
-        match pat {
-            Pat::Name(_)
-            | Pat::Is {
-                binder: Some(_), ..
-            }
-            | Pat::List { rest: Some(_), .. } => {
-                return true;
-            }
-            Pat::Ctor { fields, .. } | Pat::Record(fields) => {
-                for f in fields {
-                    match f.pat {
-                        Some(sub) => stack.push(sub),
-                        None => return true,
-                    }
-                }
-            }
-            Pat::Atom {
-                fields, positional, ..
-            } => {
-                for f in fields {
-                    match f.pat {
-                        Some(sub) => stack.push(sub),
-                        None => return true,
-                    }
-                }
-                stack.extend(positional.iter().copied());
-            }
-            Pat::Tuple(items) | Pat::Or(items) | Pat::List { items, rest: None } => {
-                stack.extend(items.iter().copied());
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 enum StepResult {
@@ -76,7 +36,7 @@ enum StepResult {
     Fail,
 }
 
-fn resolve_recv_leaf(state: &WalkState<'_>, expr: &Expr) -> Option<RecvKind> {
+pub(super) fn resolve_recv_leaf(state: &WalkState<'_>, expr: &Expr) -> Option<RecvKind> {
     match expr {
         Expr::This => state.this_struct.map(RecvKind::Struct),
         Expr::Name(sym) => state.var_structs.get(sym).copied().flatten(),
@@ -168,9 +128,21 @@ fn expand_recv_expr(
         Expr::Block {
             stmts,
             tail: Some(t),
-        } if stmts.is_empty() => {
-            pending.push((*t, steps));
-            return StepResult::Continue;
+        } => {
+            if stmts.is_empty() {
+                pending.push((*t, steps));
+                return StepResult::Continue;
+            }
+            let Some(mut kind) = resolve_block_recv_kind(state, stmts, *t) else {
+                return StepResult::Fail;
+            };
+            while let Some(step) = steps.pop() {
+                let Some(next) = apply_recv_step(state, kind, step) else {
+                    return StepResult::Fail;
+                };
+                kind = next;
+            }
+            return StepResult::Leaf(kind);
         }
         Expr::With { base: t, .. }
         | Expr::WithFacet { base: t, .. }
@@ -213,7 +185,11 @@ pub(super) fn infer_receiver_kind(state: &WalkState<'_>, root: ExprId) -> Option
     resolved
 }
 
-fn apply_recv_step(state: &WalkState<'_>, kind: RecvKind, step: RecvStep) -> Option<RecvKind> {
+pub(super) fn apply_recv_step(
+    state: &WalkState<'_>,
+    kind: RecvKind,
+    step: RecvStep,
+) -> Option<RecvKind> {
     match (kind, step) {
         (RecvKind::Struct(s), RecvStep::Method(m)) => {
             if state.var_structs.contains_key(&m) {
@@ -239,7 +215,7 @@ pub(super) fn infer_receiver_struct(state: &WalkState<'_>, root: ExprId) -> Opti
     }
 }
 
-fn named_type_sym(ast: &AstArena, ty_id: TypeId) -> Option<SymId> {
+pub(super) fn named_type_sym(ast: &AstArena, ty_id: TypeId) -> Option<SymId> {
     match ast.ty(ty_id)? {
         Type::Name(path) | Type::Apply { path, .. } => path.last().copied(),
         _ => None,
@@ -263,16 +239,35 @@ pub(super) fn resolve_type_kind(
     }
 }
 
+fn resolve_struct_field_kind(
+    ast: &AstArena,
+    struct_table: &UnitStructTable<'_>,
+    owner_decl: DeclId,
+    ty_id: TypeId,
+) -> Option<RecvKind> {
+    match ast.ty(ty_id)? {
+        Type::Array(elem) => named_type_sym(ast, *elem)
+            .and_then(|s| struct_table.resolve_field_type_struct(owner_decl, s))
+            .map(RecvKind::ArrayOf),
+        Type::Record(_) => Some(RecvKind::AnonRecord),
+        Type::Name(_) | Type::Apply { .. } => named_type_sym(ast, ty_id)
+            .and_then(|s| struct_table.resolve_field_type_struct(owner_decl, s))
+            .map(RecvKind::Struct),
+        _ => None,
+    }
+}
+
 pub(super) fn resolve_index_kinds(
     ast: &AstArena,
+    struct_table: &UnitStructTable<'_>,
     index: &mut ErasedIndex,
-    pending_struct_fields: &[(DeclId, SymId, TypeId)],
+    pending_struct_fields: &[(DeclId, DeclId, SymId, TypeId)],
     pending_fn_rets: &[(SymId, Option<TypeId>)],
     pending_method_rets: &[(SymId, SymId, Option<TypeId>)],
 ) {
     let top_scope = ScopedStructMap::from_top(&index.top_structs);
-    for &(struct_decl, field_sym, ty_id) in pending_struct_fields {
-        if let Some(kind) = resolve_type_kind(ast, &top_scope, ty_id) {
+    for &(struct_decl, owner_decl, field_sym, ty_id) in pending_struct_fields {
+        if let Some(kind) = resolve_struct_field_kind(ast, struct_table, owner_decl, ty_id) {
             index.field_kinds.insert((struct_decl, field_sym), kind);
         }
     }

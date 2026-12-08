@@ -3,9 +3,11 @@
 
 #![forbid(unsafe_code)]
 
+use zed_hash::FastHashMap;
+use zed_intern::SymId;
 use zed_syntax::ast::{
     Annot, AstArena, BoundaryItem, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget, Stmt, StmtId,
-    StructField,
+    StructField, Type, TypeArg, TypeId,
 };
 
 use crate::effects::push_non_block_children;
@@ -34,7 +36,6 @@ pub(super) fn step_collect_expr(
     match expr {
         Expr::Block { stmts, tail } => {
             scope.push_scope();
-            scope.bind_block_structs(ast, stmts);
             stack.push(CollectTask::PopScope);
             if let Some(t) = tail {
                 stack.push(CollectTask::Expr(*t));
@@ -77,6 +78,65 @@ pub(super) fn resolve_direct_imports(
         }
     }
     (slots, direct)
+}
+
+/// Records the lexical `DeclId` resolution of every struct type name referenced
+/// inside `owner_decl`'s direct typed field annotations (`O(|fields|)`).
+pub(super) fn collect_field_type_structs(
+    ast: &AstArena,
+    owner_decl: DeclId,
+    fields: &[StructField],
+    scope: &ScopedStructMap,
+    out: &mut FastHashMap<(DeclId, SymId), DeclId>,
+) {
+    let mut stack: Vec<TypeId> = Vec::new();
+    for f in fields {
+        if let StructField::Typed { ty, .. } = f {
+            stack.push(*ty);
+        }
+    }
+    while let Some(tid) = stack.pop() {
+        let Some(ty) = ast.ty(tid) else {
+            continue;
+        };
+        match ty {
+            Type::Name(path) => {
+                if let Some(&sym) = path.last()
+                    && let Some(target) = scope.get(sym)
+                {
+                    out.insert((owner_decl, sym), target);
+                }
+            }
+            Type::Apply { path, args } => {
+                if let Some(&sym) = path.last()
+                    && let Some(target) = scope.get(sym)
+                {
+                    out.insert((owner_decl, sym), target);
+                }
+                push_type_args(args, &mut stack);
+            }
+            Type::AtomApply { args, .. } => push_type_args(args, &mut stack),
+            Type::Array(inner) | Type::Not(inner) | Type::Range { base: inner, .. } => {
+                stack.push(*inner);
+            }
+            Type::Tuple(items) | Type::And(items) | Type::Or(items) => {
+                stack.extend(items.iter().copied());
+            }
+            Type::Record(rfields) => stack.extend(rfields.iter().map(|rf| rf.ty)),
+            Type::Diff { base, without } => stack.extend([*base, *without]),
+            Type::Arrow { params, ret, .. } => {
+                stack.push(*ret);
+                stack.extend(params.iter().map(|p| p.ty));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_type_args(args: &[TypeArg], out: &mut Vec<TypeId>) {
+    for a in args {
+        out.push(a.ty);
+    }
 }
 
 pub(super) fn push_decl_exprs(decl: &Decl, out: &mut Vec<CollectTask>) {

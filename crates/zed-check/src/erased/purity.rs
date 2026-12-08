@@ -36,6 +36,8 @@ pub(super) struct PuritySummary {
     pub(super) decl_captured_vars: FastHashMap<DeclId, Vec<SymId>>,
     pub(super) struct_field_order: FastHashMap<DeclId, Vec<SymId>>,
     pub(super) impure_struct_defaults: FastHashMap<DeclId, FastHashSet<SymId>>,
+    pub(super) struct_default_captured_vars: FastHashMap<(DeclId, SymId), Vec<SymId>>,
+    pub(super) struct_default_has_call: FastHashSet<(DeclId, SymId)>,
 }
 
 #[derive(Clone, Copy)]
@@ -65,7 +67,6 @@ enum ScanTask {
     Pat(PatId),
     BindLocal(SymId),
     EnterScope,
-    EnterBlockScope(ExprId),
     PopScope,
     PushStructDefaultFrame(DeclId, SymId),
     PopFrame,
@@ -108,7 +109,7 @@ impl PurityScanner<'_> {
 
     fn pop_scope(&mut self) {
         self.scope_depth = self.scope_depth.saturating_sub(1);
-        self.struct_scope.pop_scope();
+        let _ = self.struct_scope.pop_scope();
         let Some(mark) = self.marks.pop() else {
             return;
         };
@@ -121,6 +122,23 @@ impl PurityScanner<'_> {
                     None => {
                         self.local_depth.remove(&sym);
                     }
+                }
+            }
+        }
+    }
+
+    fn bind_struct(&mut self, sym: SymId, decl_id: DeclId) {
+        self.struct_scope.bind(sym, decl_id);
+        if let Some(prev) = self.local_depth.remove(&sym) {
+            self.undo.push((sym, Some(prev)));
+        }
+    }
+
+    fn mark_active_struct_default_call(&mut self) {
+        if let Some(frame) = self.frames.last() {
+            for &owner in &frame.owners {
+                if let OwnerRef::StructDefault(d, f) = owner {
+                    self.summary.struct_default_has_call.insert((d, f));
                 }
             }
         }
@@ -294,7 +312,14 @@ impl PurityScanner<'_> {
                                     .or_default()
                                     .push(sym);
                             }
-                            OwnerRef::Top(_) | OwnerRef::StructDefault(_, _) => {}
+                            OwnerRef::StructDefault(d, f) => {
+                                self.summary
+                                    .struct_default_captured_vars
+                                    .entry((d, f))
+                                    .or_default()
+                                    .push(sym);
+                            }
+                            OwnerRef::Top(_) => {}
                         }
                     }
                 }
@@ -345,7 +370,7 @@ pub(super) fn analyze_unit_purity(
         scope_depth: 0,
     };
 
-    for ((owner_d, owner_f), (sub_d, sub_f)) in meta.imported_default_edges {
+    for &((owner_d, owner_f), (sub_d, sub_f)) in &meta.imported_default_edges {
         scanner
             .callers_of
             .entry(WorkKey::StructDefault(owner_d, owner_f))
@@ -357,6 +382,32 @@ pub(super) fn analyze_unit_purity(
     let mut kids = Vec::new();
     for &raw_id in top_decls {
         scan_top_decl(&mut scanner, raw_id, &mut stack, &mut kids);
+    }
+
+    for ((owner_d, owner_f), (sub_d, sub_f)) in meta.imported_default_edges {
+        if scanner
+            .summary
+            .struct_default_has_call
+            .contains(&(owner_d, owner_f))
+        {
+            scanner
+                .summary
+                .struct_default_has_call
+                .insert((sub_d, sub_f));
+        }
+        if let Some(vars) = scanner
+            .summary
+            .struct_default_captured_vars
+            .get(&(owner_d, owner_f))
+            .cloned()
+        {
+            scanner
+                .summary
+                .struct_default_captured_vars
+                .entry((sub_d, sub_f))
+                .or_default()
+                .extend(vars);
+        }
     }
 
     while let Some(callee) = scanner.worklist.pop() {

@@ -405,8 +405,15 @@ fn emit_atom_tag_disjunction(
 }
 
 fn bind_struct_field_local(ctx: &mut ZirLowerer<'_>, field: &StructFieldInfo, val: ValueId) {
-    if let Some(&def_id) = ctx.binder_defs.get(&(field.name, field.span)) {
-        ctx.bind_local(def_id, Some(field.name), val);
+    for sp in field
+        .alias_spans
+        .iter()
+        .copied()
+        .chain(std::iter::once(field.span))
+    {
+        if let Some(&def_id) = ctx.binder_defs.get(&(field.name, sp)) {
+            ctx.bind_local(def_id, Some(field.name), val);
+        }
     }
 }
 

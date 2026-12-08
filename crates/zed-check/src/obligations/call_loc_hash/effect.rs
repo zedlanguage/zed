@@ -29,7 +29,6 @@ pub(super) enum EffFrame {
     },
     OrValues(usize),
     EnterScope,
-    EnterBlockScope(ExprId),
     PopScope,
     EvalStmt {
         sid: StmtId,
@@ -177,12 +176,6 @@ fn step_eff_loop(
 ) {
     match frame {
         EffFrame::EnterScope => env.push_scope(),
-        EffFrame::EnterBlockScope(eid) => {
-            env.push_scope();
-            if let Some(Expr::Block { stmts, .. }) = ast.expr(eid) {
-                env.bind_block_structs(ast, stmts);
-            }
-        }
         EffFrame::PopScope => env.pop_scope(),
         EffFrame::BindLocalFlags(sym, imp, unk) => env.set_local_var(sym, false, imp, unk),
         EffFrame::BindLocalFromExpr(sym, expr_id) => {

@@ -13,13 +13,13 @@ use zed_syntax::ast::{CallArg, ExprId};
 
 use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
-use super::closure_env::{ClosureEnvMap, synth_hof_slots};
+use super::closure_env::{ClosureEnvMap, PathClosureEnv, synth_hof_slots};
 use super::hof_carry::{OuterCaptures, param_bit};
 use super::lattice::TaintSet;
 use super::param_flow::{ParamPathBind, make_param_sink_violation};
 use super::sink_demand::{
-    is_method_meta, map_call_arg_param_indices, map_labels_to_meta_indices, map_sink_or_meta_slots,
-    sink_slot_demands_clean,
+    is_method_meta, map_call_arg_param_indices_mode, map_labels_to_meta_indices,
+    map_sink_or_meta_slots, sink_slot_demands_clean,
 };
 use super::sinks::{TaintSinkRule, TaintViolation, make_param_violation};
 use super::transfer::{TaintVal, extract_secret_subset};
@@ -124,6 +124,7 @@ impl TaintBuilder<'_> {
         &self,
         tid: usize,
         cb_expr: Option<ExprId>,
+        explicit_env: Option<&PathClosureEnv>,
         cb_val: TaintVal,
         labels: &[Option<SymId>],
         resolved_args: &[(Option<SymId>, TaintVal, Option<ExprId>, Span)],
@@ -189,7 +190,7 @@ impl TaintBuilder<'_> {
             outer,
         };
         self.apply_captured_outer(tid, &mut out);
-        self.apply_closure_env_captures(tid, cb_expr, cb_val, closure_envs, &mut out);
+        self.apply_closure_env_captures(tid, cb_expr, explicit_env, cb_val, closure_envs, &mut out);
         out
     }
 
@@ -205,6 +206,7 @@ impl TaintBuilder<'_> {
         args: &[CallArg],
         arg_vals: &[TaintVal],
         param_offset: usize,
+        positional: bool,
         recv_span: Span,
         call_span: Span,
         summaries: &[TaintSummary],
@@ -221,7 +223,7 @@ impl TaintBuilder<'_> {
             }
             self.check_single_param_bound(nid, idx, tv.effective(), recv_span, violations);
         }
-        let param_indices = map_call_arg_param_indices(meta, args, param_offset);
+        let param_indices = map_call_arg_param_indices_mode(meta, args, param_offset, positional);
         for (pos, arg) in args.iter().enumerate() {
             let pidx = param_indices[pos];
             let tv = arg_vals
@@ -423,6 +425,7 @@ impl TaintBuilder<'_> {
         nid: usize,
         mname: &str,
         arg_expr: Option<ExprId>,
+        explicit_env: Option<&PathClosureEnv>,
         arg_span: Span,
         recv_val: TaintVal,
         extra_val: TaintVal,
@@ -444,6 +447,7 @@ impl TaintBuilder<'_> {
         self.apply_callee_outer_param_calls(
             nid,
             arg_expr,
+            explicit_env,
             &synth_slots,
             arg_span,
             in_cs,
@@ -451,49 +455,37 @@ impl TaintBuilder<'_> {
             param_paths,
             expr_vals,
             closure_envs,
+            0,
             violations,
         )
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "domain-taint combinator joins callback output into domain or value slot for rekey/reindex"
+        reason = "method sink precheck resolves optional method sink rule and checks arguments"
     )]
-    pub(super) fn finish_domain_hof_val(
-        &self,
+    pub(super) fn check_method_sink_if_needed(
+        &mut self,
+        call_eid: ExprId,
         mname: &str,
-        arg_pos: usize,
-        arg_label: Option<SymId>,
+        targets: &[u32],
+        receiver: ExprId,
         recv_val: TaintVal,
-        cb: &TaintSummary,
-        cb_out_taint: TaintSet,
-        carried_secret: TaintSet,
-        cb_pmask: u64,
-        outer: OuterCaptures,
-    ) -> TaintVal {
-        let is_rekey_val_cb = matches!(mname, "rekey" | "reindex")
-            && match arg_label.and_then(|s| self.interner.resolve(s)) {
-                Some("val" | "value" | "valFn") => true,
-                Some("key" | "keyFn") => false,
-                _ => arg_pos > 0,
-            };
-        let (val, domain) = if is_rekey_val_cb {
-            (
-                recv_val.val.join(cb_out_taint),
-                recv_val.domain.join(cb.domain_taint),
-            )
-        } else {
-            (
-                recv_val.val,
-                recv_val.domain.join(cb_out_taint).join(cb.domain_taint),
-            )
-        };
-        TaintVal {
-            val,
-            domain,
-            secret: carried_secret.join(cb.secret_taint),
-            param_mask: recv_val.param_mask | cb_pmask,
-            outer,
+        args: &[CallArg],
+        arg_vals: &[TaintVal],
+        summaries: &[TaintSummary],
+        expr_vals: &DenseMap<u32, TaintVal>,
+        violations: Option<&mut Vec<TaintViolation>>,
+    ) {
+        let call_span = self.ast.expr_span(call_eid).unwrap_or_else(Span::synthetic);
+        if !self.is_user_run_method(mname, call_eid)
+            && let Some(sink) = self.config.find_sink(mname, true).cloned()
+        {
+            let decl_nid = self.find_method_sink_decl_nid(call_eid, targets, mname);
+            self.check_method_sink_call(
+                &sink, decl_nid, receiver, recv_val, args, arg_vals, call_span, summaries,
+                expr_vals, violations,
+            );
         }
     }
 }

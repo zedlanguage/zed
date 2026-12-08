@@ -7,14 +7,17 @@
 use zed_ds::DenseMap;
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
-use zed_resolve::{DefId, Resolution, ResolvedUnit};
+use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, CallArg, Expr, ExprId, Stmt};
+use zed_syntax::ast::{CallArg, ExprId};
 
+use super::TaintSummary;
 use super::analyze::TaintBuilder;
+pub(super) use super::closure_env_map::{ClosureBinding, ClosureEnvMap, PathClosureEnv};
 use super::hof_carry::{OuterCaptures, param_bit};
 use super::lattice::TaintSet;
 use super::param_flow::{ParamPathBind, collection_hof_synth_args, is_collection_cb_pos};
+use super::sink_nested::MAX_FIELD_PATH_DEPTH;
 use super::sink_unresolved::{MappedArgSlot, resolve_pun_def};
 use super::transfer::TaintVal;
 
@@ -37,10 +40,18 @@ pub(super) struct OuterParamFnCall {
 }
 
 pub(super) fn strip_outer_owner(outer: &mut OuterCaptures, owner_nid: u32) {
-    for slot in &mut outer.slots {
-        if matches!(*slot, Some((o, _)) if o == owner_nid) {
-            *slot = None;
+    let mut write = 0usize;
+    for read in 0..4 {
+        if let Some((o, m)) = outer.slots[read]
+            && o != owner_nid
+        {
+            outer.slots[write] = Some((o, m));
+            write += 1;
         }
+    }
+    while write < 4 {
+        outer.slots[write] = None;
+        write += 1;
     }
 }
 
@@ -70,7 +81,7 @@ pub(super) enum HofCallback {
 pub(super) fn instantiate_outer_arg(
     arg: &OuterParamFnCallArg,
     callee_slots: &[MappedArgSlot],
-    env: Option<&[(u32, Vec<MappedArgSlot>)]>,
+    env: Option<&[ClosureBinding]>,
     cur_nid: Option<u32>,
     default_span: Span,
 ) -> (Option<SymId>, TaintVal, Option<ExprId>, Span) {
@@ -91,9 +102,9 @@ pub(super) fn instantiate_outer_arg(
     if let Some(entries) = env {
         for (owner, mask) in rem.slots.into_iter().flatten() {
             let mut matched_any = false;
-            for (_, owner_slots) in entries.iter().filter(|(o, _)| *o == owner) {
+            for b in entries.iter().filter(|b| b.owner == owner) {
                 matched_any = true;
-                for (p, slot) in owner_slots.iter().enumerate() {
+                for (p, slot) in b.slots.iter().enumerate() {
                     if (mask >> p.min(63)) & 1 != 0 {
                         tv = tv.join(slot.val);
                         if expr.is_none() {
@@ -129,170 +140,6 @@ pub(super) struct ParamFnCall {
     pub(super) args: Vec<ParamFnCallArg>,
 }
 
-/// Per-evaluation capture environment map for returned closures & struct defaults.
-#[derive(Default)]
-pub(super) struct ClosureEnvMap {
-    pub(super) expr_env: FastHashMap<u32, Vec<(u32, Vec<MappedArgSlot>)>>,
-    pub(super) local_env: FastHashMap<DefId, Vec<(u32, Vec<MappedArgSlot>)>>,
-}
-
-impl ClosureEnvMap {
-    pub(super) fn push_expr_binding(&mut self, eid: ExprId, owner: u32, slots: Vec<MappedArgSlot>) {
-        merge_one_closure_entry(self.expr_env.entry(eid.0).or_default(), owner, &slots);
-    }
-
-    pub(super) fn copy_expr_to_expr(&mut self, from: ExprId, to: ExprId) {
-        if let Some(items) = self.expr_env.get(&from.0).cloned() {
-            merge_closure_entries(self.expr_env.entry(to.0).or_default(), &items);
-        }
-    }
-
-    pub(super) fn copy_expr_to_local(&mut self, from: ExprId, to: DefId) {
-        if let Some(items) = self.expr_env.get(&from.0).cloned() {
-            merge_closure_entries(self.local_env.entry(to).or_default(), &items);
-        }
-    }
-
-    pub(super) fn copy_local_to_expr(&mut self, from: DefId, to: ExprId) {
-        if let Some(items) = self.local_env.get(&from).cloned() {
-            merge_closure_entries(self.expr_env.entry(to.0).or_default(), &items);
-        }
-    }
-
-    /// Propagates closure capture environments across non-call expressions
-    /// (`Name`, `Field`, `If`, `Match`, `Else`, `Block`, `With`, `Record`, etc.)
-    /// with an `O(1)` empty fast path.
-    pub(super) fn propagate_non_call(
-        &mut self,
-        ast: &AstArena,
-        resolved: &ResolvedUnit,
-        eid: ExprId,
-    ) {
-        if self.expr_env.is_empty() && self.local_env.is_empty() {
-            return;
-        }
-        let Some(expr) = ast.expr(eid) else {
-            return;
-        };
-        match expr {
-            Expr::Name(_) => {
-                if let Some(Resolution::Single(d)) = resolved.expr_resolution(eid) {
-                    self.copy_local_to_expr(*d, eid);
-                }
-            }
-            Expr::Field { receiver, .. }
-            | Expr::SafeField { receiver, .. }
-            | Expr::Annotated { expr: receiver, .. }
-            | Expr::WithFacet { base: receiver, .. }
-            | Expr::Unary {
-                operand: receiver, ..
-            }
-            | Expr::Index { receiver, .. } => self.copy_expr_to_expr(*receiver, eid),
-            _ => self.propagate_compound(ast, resolved, eid, expr),
-        }
-    }
-
-    fn propagate_compound(
-        &mut self,
-        ast: &AstArena,
-        resolved: &ResolvedUnit,
-        eid: ExprId,
-        expr: &Expr,
-    ) {
-        match expr {
-            Expr::With { base, updates } => {
-                self.copy_expr_to_expr(*base, eid);
-                for u in updates {
-                    self.copy_expr_to_expr(u.value, eid);
-                }
-            }
-            Expr::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                self.copy_expr_to_expr(*then_branch, eid);
-                if let Some(eb) = else_branch {
-                    self.copy_expr_to_expr(*eb, eid);
-                }
-            }
-            Expr::Match { arms, .. } => {
-                for arm in arms {
-                    self.copy_expr_to_expr(arm.body, eid);
-                }
-            }
-            Expr::Else { expr: inner, arms } => {
-                self.copy_expr_to_expr(*inner, eid);
-                for arm in arms {
-                    self.copy_expr_to_expr(arm.body, eid);
-                }
-            }
-            Expr::Block { stmts, tail } => {
-                if let Some(t) = tail {
-                    self.copy_expr_to_expr(*t, eid);
-                }
-                for &sid in stmts {
-                    if let Some(Stmt::Return(es)) = ast.stmt(sid) {
-                        for &re in es {
-                            self.copy_expr_to_expr(re, eid);
-                        }
-                    }
-                }
-            }
-            Expr::Tuple(xs) | Expr::Array(xs) => {
-                for &x in xs {
-                    self.copy_expr_to_expr(x, eid);
-                }
-            }
-            Expr::Record(fs) => {
-                for (pos, f) in fs.iter().enumerate() {
-                    if let Some(v) = f.value {
-                        self.copy_expr_to_expr(v, eid);
-                    } else if let Some(Resolution::Single(d)) =
-                        resolved.record_field_pun_resolution(eid, pos)
-                    {
-                        self.copy_local_to_expr(*d, eid);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn slots_same_origin(a: &[MappedArgSlot], b: &[MappedArgSlot]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(x, y)| x.expr == y.expr && x.pun_def == y.pun_def && x.src_path == y.src_path)
-}
-
-fn merge_one_closure_entry(
-    dst: &mut Vec<(u32, Vec<MappedArgSlot>)>,
-    owner: u32,
-    slots: &[MappedArgSlot],
-) {
-    if let Some((_, cur)) = dst
-        .iter_mut()
-        .find(|(o, s)| *o == owner && slots_same_origin(s, slots))
-    {
-        for (c, n) in cur.iter_mut().zip(slots) {
-            c.val = c.val.join(n.val);
-        }
-    } else {
-        dst.push((owner, slots.to_vec()));
-    }
-}
-
-fn merge_closure_entries(
-    dst: &mut Vec<(u32, Vec<MappedArgSlot>)>,
-    src: &[(u32, Vec<MappedArgSlot>)],
-) {
-    for (owner, slots) in src {
-        merge_one_closure_entry(dst, *owner, slots);
-    }
-}
-
 pub(super) fn synth_hof_slots(
     mname: &str,
     recv_val: TaintVal,
@@ -312,6 +159,7 @@ pub(super) fn synth_hof_slots(
         src_path: Vec::new(),
         val,
         span,
+        carried_env: None,
     };
     match mname {
         "fold" | "foldl" | "scan" => vec![mk(extra_val), mk(elem), mk(elem)],
@@ -490,5 +338,141 @@ impl TaintBuilder<'_> {
             }
         }
         (local_out, outer_out)
+    }
+
+    /// Returns `true` iff any closure returned by `callee_nid` captures outer
+    /// values or outer parameter calls owned by `callee_nid`.
+    pub(super) fn returns_capturing_closure(&self, callee_nid: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut check_nid = |lnid: u32| {
+            let idx = lnid as usize;
+            let has_outer_call = self
+                .node_outer_param_fn_calls
+                .get(idx)
+                .is_some_and(|v| v.iter().any(|c| c.owner_nid == callee_nid));
+            let has_cap = self
+                .node_captured_pmask
+                .get(idx)
+                .is_some_and(|c| c.slots.iter().flatten().any(|&(o, _)| o == callee_nid));
+            if (has_outer_call || has_cap) && !out.contains(&lnid) {
+                out.push(lnid);
+            }
+        };
+        if let Some(fns) = self.flows.fn_ret_fns.get(&callee_nid) {
+            for &f in fns {
+                check_nid(f);
+            }
+        }
+        if let Some(ff) = self.flows.fn_ret_field_fns.get(&callee_nid) {
+            for (_, fns) in ff.iter() {
+                for &f in fns {
+                    check_nid(f);
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn maybe_forward_slot_call(
+        &mut self,
+        fn_slot: &MappedArgSlot,
+        callee_path: &[SymId],
+        resolved_args: &[(Option<SymId>, TaintVal, Option<ExprId>, Span)],
+        param_paths: &FastHashMap<DefId, ParamPathBind>,
+        expr_vals: &DenseMap<u32, TaintVal>,
+    ) {
+        let access = if let Some(e) = fn_slot.expr {
+            self.extract_param_field_access(e, param_paths, expr_vals)
+        } else if let Some(d) = fn_slot.pun_def {
+            param_paths
+                .get(&d)
+                .map(|b| (b.pmask, b.prefix.clone()))
+                .or_else(|| {
+                    (fn_slot.val.param_mask != 0).then_some((fn_slot.val.param_mask, Vec::new()))
+                })
+        } else {
+            (fn_slot.val.param_mask != 0).then_some((fn_slot.val.param_mask, Vec::new()))
+        };
+        if let Some((pmask, mut prefix)) = access
+            && pmask != 0
+            && prefix.len() + fn_slot.src_path.len() + callee_path.len() <= MAX_FIELD_PATH_DEPTH
+        {
+            prefix.extend_from_slice(&fn_slot.src_path);
+            prefix.extend_from_slice(callee_path);
+            self.forward_param_fn_call(pmask, prefix, resolved_args);
+        }
+    }
+
+    fn forward_param_fn_call(
+        &mut self,
+        fn_pmask: u64,
+        field_path: Vec<SymId>,
+        resolved_args: &[(Option<SymId>, TaintVal, Option<ExprId>, Span)],
+    ) {
+        let Some(cur_nid) = self.cur_eval_nid else {
+            return;
+        };
+        let fwd_args: Vec<ParamFnCallArg> = resolved_args
+            .iter()
+            .map(|&(_, tv, _, _)| ParamFnCallArg {
+                label: None,
+                param_mask: tv.param_mask,
+                taint: tv.effective(),
+            })
+            .collect();
+        for caller_fn_param in 0..64 {
+            if (fn_pmask >> caller_fn_param) & 1 != 0 {
+                self.push_param_fn_call(
+                    cur_nid as usize,
+                    ParamFnCall {
+                        fn_param: caller_fn_param,
+                        field_path: field_path.clone(),
+                        args: fwd_args.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "domain-taint combinator joins callback output into domain or value slot for rekey/reindex"
+    )]
+    pub(super) fn finish_domain_hof_val(
+        &self,
+        mname: &str,
+        arg_pos: usize,
+        arg_label: Option<SymId>,
+        recv_val: TaintVal,
+        cb: &TaintSummary,
+        cb_out_taint: TaintSet,
+        carried_secret: TaintSet,
+        cb_pmask: u64,
+        outer: OuterCaptures,
+    ) -> TaintVal {
+        let is_rekey_val_cb = matches!(mname, "rekey" | "reindex")
+            && match arg_label.and_then(|s| self.interner.resolve(s)) {
+                Some("val" | "value" | "valFn") => true,
+                Some("key" | "keyFn") => false,
+                _ => arg_pos > 0,
+            };
+        let (val, domain) = if is_rekey_val_cb {
+            (
+                recv_val.val.join(cb_out_taint),
+                recv_val.domain.join(cb.domain_taint),
+            )
+        } else {
+            (
+                recv_val.val,
+                recv_val.domain.join(cb_out_taint).join(cb.domain_taint),
+            )
+        };
+        TaintVal {
+            val,
+            domain,
+            secret: carried_secret.join(cb.secret_taint),
+            param_mask: recv_val.param_mask | cb_pmask,
+            outer,
+        }
     }
 }

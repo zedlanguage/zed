@@ -269,7 +269,7 @@ impl<'a> UnitScan<'a> {
 
     pub(super) fn pop_scope(&mut self) {
         self.scope_depth = self.scope_depth.saturating_sub(1);
-        self.struct_scope.pop_scope();
+        let _ = self.struct_scope.pop_scope();
         if let Some(mark) = self.marks.pop() {
             for (sym, prev) in self.undo.drain(mark..).rev() {
                 if let Some(v) = prev {
@@ -278,6 +278,13 @@ impl<'a> UnitScan<'a> {
                     self.local_depth.remove(&sym);
                 }
             }
+        }
+    }
+
+    pub(super) fn bind_struct(&mut self, sym: SymId, decl_id: DeclId) {
+        self.struct_scope.bind(sym, decl_id);
+        if let Some(prev) = self.local_depth.remove(&sym) {
+            self.undo.push((sym, Some(prev)));
         }
     }
 
@@ -414,7 +421,7 @@ fn scan_top_decl(
         ) => {
             sc.push_owner(FnOwner::Top(*name), can_obs);
             push_annot_arg_tasks(stack, &annots);
-            push_fn_tasks(stack, params, *body);
+            push_fn_tasks(sc, stack, params, *body);
         }
         Some(Decl::Bind { targets, value, .. }) => {
             for t in targets {

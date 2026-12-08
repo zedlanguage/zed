@@ -26,6 +26,7 @@ struct CalleeApplyCtx<'a> {
     args: &'a [CallArg],
     arg_vals: &'a [TaintVal],
     param_offset: usize,
+    positional: bool,
     recv_span: Span,
     call_span: Span,
     all_in_taint: TaintSet,
@@ -65,6 +66,7 @@ impl TaintBuilder<'_> {
         if targets.is_empty() {
             self.collect_expr_fn_targets(callee, &mut targets);
         }
+        let positional = self.is_indirect_call_site(call_eid, callee);
 
         if targets.is_empty()
             && let Some(val) = self.try_prelude_sanitizer(
@@ -84,6 +86,7 @@ impl TaintBuilder<'_> {
             &targets,
             args,
             &arg_vals,
+            positional,
             call_span,
             summaries,
             expr_vals,
@@ -106,6 +109,7 @@ impl TaintBuilder<'_> {
             &targets,
             args,
             &arg_vals,
+            positional,
             joined_args,
             in_cs,
             summaries,
@@ -130,6 +134,7 @@ impl TaintBuilder<'_> {
         targets: &[u32],
         args: &[CallArg],
         arg_vals: &[TaintVal],
+        positional: bool,
         joined_args: TaintVal,
         in_cs: bool,
         summaries: &[TaintSummary],
@@ -163,6 +168,7 @@ impl TaintBuilder<'_> {
             args,
             arg_vals,
             0,
+            positional,
             Span::synthetic(),
             in_cs,
             summaries,
@@ -228,6 +234,7 @@ impl TaintBuilder<'_> {
                 args,
                 &full_args,
                 1,
+                false,
                 recv_sp,
                 in_cs,
                 summaries,
@@ -268,6 +275,7 @@ impl TaintBuilder<'_> {
         args: &[CallArg],
         arg_vals: &[TaintVal],
         param_offset: usize,
+        positional: bool,
         recv_span: Span,
         in_cs: bool,
         summaries: &[TaintSummary],
@@ -293,6 +301,7 @@ impl TaintBuilder<'_> {
             args,
             arg_vals,
             param_offset,
+            positional,
             recv_span,
             call_span,
             all_in_taint,
@@ -347,6 +356,7 @@ impl TaintBuilder<'_> {
             ctx.args,
             ctx.arg_vals,
             ctx.param_offset,
+            ctx.positional,
             ctx.recv_span,
             ctx.call_span,
             ctx.all_in_secret,
@@ -372,6 +382,7 @@ impl TaintBuilder<'_> {
             ctx.args,
             ctx.arg_vals,
             ctx.param_offset,
+            ctx.positional,
             ctx.recv_span,
             ctx.call_span,
             ctx.summaries,
@@ -385,6 +396,7 @@ impl TaintBuilder<'_> {
             ctx.args,
             ctx.arg_vals,
             ctx.param_offset,
+            ctx.positional,
             ctx.recv_span,
             ctx.in_cs,
             ctx.summaries,
@@ -401,6 +413,7 @@ impl TaintBuilder<'_> {
             ctx.args,
             ctx.arg_vals,
             ctx.param_offset,
+            ctx.positional,
             ctx.recv_span,
             ctx.summaries,
             ctx.param_paths,
@@ -431,12 +444,15 @@ impl TaintBuilder<'_> {
             ctx.args,
             ctx.arg_vals,
             ctx.param_offset,
+            ctx.positional,
             ctx.recv_span,
             ctx.summaries,
+            closure_envs,
         );
         self.apply_callee_outer_param_calls(
             nid,
             ctx.callee_expr,
+            None,
             &slots,
             ctx.call_span,
             ctx.in_cs,
@@ -444,6 +460,7 @@ impl TaintBuilder<'_> {
             ctx.param_paths,
             ctx.expr_vals,
             closure_envs,
+            0,
             violations,
         )
     }

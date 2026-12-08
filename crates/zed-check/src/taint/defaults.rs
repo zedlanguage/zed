@@ -14,10 +14,11 @@ use zed_syntax::ast::{BindTarget, CallArg, Expr, ExprId, InitTarget, Param, PatI
 use super::TaintSummary;
 use super::analyze::{CallableMeta, ParamTaintInfo, TaintBuilder, TaintNodeKey};
 use super::closure_env::ClosureEnvMap;
+use super::closure_env_prop::bind_match_closure_envs;
 use super::hof_carry::OuterCaptures;
 use super::lattice::TaintSet;
 use super::param_flow::ParamPathBind;
-use super::sink_demand::map_call_arg_param_indices;
+use super::sink_demand::{map_call_arg_param_indices, map_call_arg_param_indices_mode};
 use super::sinks::{TaintViolation, make_param_violation};
 use super::transfer::{
     TaintVal, collect_pat_binders, extract_ast_type_taint, extract_secret_subset,
@@ -249,11 +250,12 @@ impl TaintBuilder<'_> {
         args: &[CallArg],
         arg_vals: &[TaintVal],
         param_offset: usize,
+        positional: bool,
         mut all_in_secret: TaintSet,
         summaries: &[TaintSummary],
     ) -> (TaintVal, Vec<TaintSet>) {
         let meta = &self.nodes[nid];
-        let param_indices = map_call_arg_param_indices(meta, args, param_offset);
+        let param_indices = map_call_arg_param_indices_mode(meta, args, param_offset, positional);
         let max_idx = param_indices.iter().copied().max().map_or(0, |m| m + 1);
         let slot_count = meta.params.len().max(arg_vals.len()).max(max_idx);
         let mut supplied = vec![false; slot_count];
@@ -444,9 +446,9 @@ impl<'a> TaintBuilder<'a> {
             if let Some(&d) = self.binder_defs.get(&(sym, sp)) {
                 self.insert_local_taint(d, tv, false, locals, local_by_name);
                 self.record_local_capture_flow(d, tv);
-                closure_envs.copy_expr_to_local(src, d);
             }
         }
+        bind_match_closure_envs(self.ast, &self.binder_defs, pat, src, closure_envs);
         self.bind_match_param_paths(pat, src, param_paths, expr_vals);
     }
 

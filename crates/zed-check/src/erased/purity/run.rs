@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_syntax::ast::{Decl, DeclId, Expr, ExprId, StructField};
+use zed_syntax::ast::{Decl, DeclId, ExprId, StructField};
 
 use super::scan::{push_fn_scan_tasks, step_scan_expr, step_scan_pat, step_scan_stmt};
 use super::{ActiveFrame, OwnerRef, PurityScanner, ScanTask};
@@ -45,18 +45,12 @@ pub(super) fn run_scan(
     while let Some(task) = stack.pop() {
         match task {
             ScanTask::EnterScope => scanner.enter_scope(),
-            ScanTask::EnterBlockScope(eid) => {
-                scanner.enter_scope();
-                if let Some(Expr::Block { stmts, .. }) = scanner.ast.expr(eid) {
-                    scanner.struct_scope.bind_block_structs(scanner.ast, stmts);
-                }
-            }
             ScanTask::PopScope => scanner.pop_scope(),
             ScanTask::PushStructDefaultFrame(decl_id, fname) => {
                 let d = scanner.scope_depth;
                 scanner.frames.push(ActiveFrame {
                     owners: vec![OwnerRef::StructDefault(decl_id, fname)],
-                    bind_depth: d,
+                    bind_depth: d + 1,
                     ret_ty: None,
                 });
             }
@@ -78,7 +72,8 @@ pub(super) fn step_scan_nested_struct_or_fn(
     stack: &mut Vec<ScanTask>,
 ) {
     match scanner.ast.decl(cur) {
-        Some(Decl::Struct { fields, .. }) => {
+        Some(Decl::Struct { name, fields, .. }) => {
+            scanner.bind_struct(*name, cur);
             for f in fields.iter().rev() {
                 if let StructField::Typed {
                     name: fname,
