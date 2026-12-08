@@ -16,6 +16,7 @@
     "onLanguage:zed",
     "onNotebook:zed-sketchbook-notebook"
   ],
+  "main": "./src/extension.js",
   "contributes": {
     "languages": [
       {
@@ -59,8 +60,34 @@
       {
         "command": "zed.watchProbe.promoteToTest",
         "title": "Zed: Promote Watch Probe to Inline Test Row"
+      },
+      {
+        "command": "zed.commentReflow.reflowParagraph",
+        "title": "Zed: Reflow Comment Paragraph"
       }
     ],
+    "configuration": {
+      "title": "Zed",
+      "properties": {
+        "zed.commentReflow.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable live Markdown-aware comment auto-wrap and auto-unwrap while editing // and /// comments."
+        },
+        "zed.commentReflow.maxWidth": {
+          "type": "integer",
+          "default": 110,
+          "minimum": 40,
+          "maximum": 240,
+          "description": "Target maximum rendered line width for live comment reflow."
+        },
+        "zed.lsp.path": {
+          "type": "string",
+          "default": "zedc",
+          "description": "Path to the zedc executable used to launch zedc lsp."
+        }
+      }
+    },
     "notebooks": [
       {
         "type": "zed-sketchbook-notebook",
@@ -126,6 +153,21 @@
           "value",
           "digest",
           "earlyCutoff"
+        ]
+      }
+    },
+    "zedLspRequests": {
+      "zed/reflowComment": {
+        "direction": "clientToServer",
+        "params": [
+          "textDocument",
+          "position",
+          "maxWidth",
+          "text"
+        ],
+        "result": [
+          "edits",
+          "cursor"
         ]
       }
     }

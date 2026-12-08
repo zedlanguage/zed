@@ -24,6 +24,8 @@ mod diff_commands;
 mod doc_commands;
 mod info_and_test;
 mod inspect_commands;
+mod lsp_commands;
+mod lsp_json;
 mod merge_driver;
 mod pkg_commands;
 mod protocol_commands;
@@ -60,6 +62,7 @@ use crate::inspect_commands::{
     ExplainArgs, InspectArgs, MemArgs, SizeArgs, TargetsArgs, cmd_explain, cmd_inspect, cmd_mem,
     cmd_size, cmd_targets,
 };
+use crate::lsp_commands::{LspArgs, cmd_lsp};
 use crate::merge_driver::{MergeDriverArgs, cmd_merge_driver};
 use crate::pkg_commands::{CheckOpts, cmd_build_pkg, cmd_check_pkg, cmd_pin, cmd_run_pkg};
 use crate::protocol_commands::{KernelArgs, McpArgs, cmd_kernel, cmd_mcp};
@@ -230,6 +233,8 @@ pub(crate) enum ToolingCommand {
     Diff(DiffArgs),
     /// Thin stdio Model Context Protocol (MCP) facade over live compiler queries.
     Mcp(McpArgs),
+    /// Stdio Language Server Protocol server with live comment auto-wrap/unwrap.
+    Lsp(LspArgs),
     /// Canonical declaration-level Git 3-way semantic merge driver.
     #[command(name = "merge-driver")]
     MergeDriver(MergeDriverArgs),
@@ -279,6 +284,7 @@ fn execute_tooling_command(command: ToolingCommand) -> Result<String> {
         ToolingCommand::Doc(args) => cmd_doc(args),
         ToolingCommand::Diff(args) => cmd_diff(args),
         ToolingCommand::Mcp(args) => cmd_mcp(args),
+        ToolingCommand::Lsp(args) => cmd_lsp(args),
         ToolingCommand::MergeDriver(args) => cmd_merge_driver(args),
         ToolingCommand::Proof(args) => cmd_proof(args),
         ToolingCommand::Abi(args) => cmd_abi(args),
@@ -454,4 +460,17 @@ pub fn bench_a9_build_export_spec(
 pub fn bench_a9_merge_three_way(base: &str, ours: &str, theirs: &str, mode: SyntaxMode) -> usize {
     merge_driver::merge_three_way_sources(base, ours, theirs, mode)
         .map_or(0, |res| res.merged_decls)
+}
+
+pub use lsp_commands::LspServer;
+
+/// Scaling-harness entrypoint for zero-allocation non-comment LSP reflow rejection (`O(1)`).
+#[must_use]
+pub fn bench_lsp_non_comment_reflow_check(
+    source: &str,
+    line: usize,
+    utf16_char: usize,
+    max_width: usize,
+) -> bool {
+    lsp_commands::reflow_comment_for_lsp(source, line, utf16_char, max_width).is_some()
 }
