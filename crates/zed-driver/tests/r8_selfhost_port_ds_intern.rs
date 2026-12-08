@@ -1,16 +1,16 @@
-//! End-to-end verification and bit-for-bit Rust-vs-Zed differential parity
-//! suite for the pure-Zed `SyntaxMode::DotAssign` self-hosting ports of
-//! `crates/zed-ds` (`zed/selfhost/ds/**`, 18 files) and `crates/zed-intern`
-//! (`zed/selfhost/intern/**`, 15 files).
+//! End-to-end verification and bit-for-bit Rust-vs-Zed differential parity suite for
+//! `zed/selfhost/{ds,intern}/**` (`crates/zed-ds` + `crates/zed-intern`, 33 pure-Zed files).
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
-use std::error::Error;
-use std::fmt::Write as _;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::BTreeSet,
+    error::Error,
+    fmt::Write as _,
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use zed_codegen::{COMPILER_SYMBOL_DENYLIST, find_disallowed_symbols};
 use zed_driver::{
@@ -366,16 +366,14 @@ fn check_single_zed_file(rel: &str, idx: usize) -> TestRes {
     for (i, line) in src.lines().enumerate() {
         assert!(line.chars().count() <= 110, "{rel}:{}: > 110 cols", i + 1);
     }
-    for banned in ["/home/", "TODO", "FIXME", "positional", "Russian doll"] {
+    let (hp, rp) = (concat!("/", "home/"), concat!("Rus", "sian doll"));
+    for banned in ["TODO", "FIXME", "positional", hp, rp] {
         assert!(!src.contains(banned), "{rel}: forbidden `{banned}`");
     }
     let fid = FileId(u32::try_from(idx).unwrap_or(u32::MAX));
     let fmt = format_source_canonical_with_mode(fid, &src, SyntaxMode::DotAssign)?;
-    assert!(
-        !fmt.changed,
-        "{rel}: CanonFmt drift ({})",
-        first_diff_line(&src, &fmt.formatted)
-    );
+    let d = first_diff_line(&src, &fmt.formatted);
+    assert!(!fmt.changed, "{rel}: CanonFmt drift ({d})");
     let fmt2 = format_source_canonical_with_mode(fid, &fmt.formatted, SyntaxMode::DotAssign)?;
     assert!(!fmt2.changed, "{rel}: CanonFmt not idempotent");
     Ok(())
