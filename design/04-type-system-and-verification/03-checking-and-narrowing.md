@@ -182,8 +182,10 @@ Declaration order NEVER ranks overloads (within a unit or across units):
 Three import forms are legal in any block or unit top level (no wildcard imports):
 
 ```zed
-import geometry.shapes;               // qualified: shapes.area(...)
-import geometry.shapes as g;          // aliased:   g.area(...)
+import geometry.shapes;  // qualified: shapes.area(...)
+
+import geometry.shapes as g;  // aliased:   g.area(...)
+
 import geometry.shapes.{area, Rect};  // selective: area(...), Rect(...)
 ```
 

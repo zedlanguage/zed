@@ -75,13 +75,11 @@ For compiler verification, runtime auditing, and memory-safety regression testin
 Unit tests in Zed attach directly to the definitions they verify as structured `test { ... }` trailer tables rather than imperative scripts:
 
 ```zed
-clampUnit(positional x: int) -> int =
-  if x < 0 { 0 } else if x > 10 { 10 } else { x }
-  test {
-    -5 -> 0,
-    4  -> 4,
-    99 -> 10,
-  }
+clampUnit(positional x: int) -> int = if x < 0 { 0 } else if x > 10 { 10 } else { x } test {
+  -5 -> 0,
+  4 -> 4,
+  99 -> 10,
+}
 ```
 
 **Normative:**

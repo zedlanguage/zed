@@ -37,15 +37,23 @@ main(m: MainArgs) {
 Bindings are immutable single assignments. A block evaluates its statements in data-dependency order and exports its trailing expression (without `;`) or a single `return` statement.
 
 ```zed
-x = 42;                          // inferred singleton domain int[42..=42]
-port: int[1..=65535] = 8080;     // explicit domain refinement
+x = 42;  // inferred singleton domain int[42..=42]
+
+port: int[1..=65535] = 8080;  // explicit domain refinement
+
 name = "Zed";
+
 ok = true;
-color = #green;                  // atom: a value that is its own singleton type
-pair = (1, "one");               // tuple
-a, b = pair;                     // destructuring (arity must match)
-_, second = pair;                // _ discards explicitly
-first = pair[0];                 // tuple indexing: inferred int
+
+color = #green;  // atom: a value that is its own singleton type
+
+pair = (1, "one");  // tuple
+
+a, b = pair;  // destructuring (arity must match)
+
+_, second = pair;  // _ discards explicitly
+
+first = pair[0];  // tuple indexing: inferred int
 ```
 
 Rebinding in the same scope is rejected; inner blocks may shadow cleanly:
@@ -54,7 +62,10 @@ Rebinding in the same scope is rejected; inner blocks may shadow cleanly:
 example(x) {
   y = x + 1;
   // y = y * 2;                  // ✗ Rebinding in the same scope
-  z = { y = 0; y };              // ✓ Nested block shadows y
+  z = {
+    y = 0;
+    y
+  };  // ✓ Nested block shadows y
   y + z
 }
 ```
@@ -66,24 +77,34 @@ example(x) {
 Integers (`int`) are unbounded mathematical integers; fixed-width names such as `u8` (`int[0..=255]`) and `i32` are ordinary domain aliases. Floating-point arithmetic uses strict IEEE 754 `f64`/`f32` by default, and exact rationals use the `r` suffix. There are no implicit conversions between `int`, `f64`, and `rat`.
 
 ```zed
-q   = 7 div 2;                   // 3 (Euclidean integer division)
-r   = -7 mod 2;                  // 1 (remainder is always non-negative)
-h   = f64(7) / 2;                // 3.5 (explicit conversion by type application)
-t   = 1r / 3r;                   // exact rational 1/3
-big = 2^100;                     // exact unbounded int; ^ is right-associative
-m   = 1_000_000;
+q = 7 div 2;  // 3 (Euclidean integer division)
+
+r = -7 mod 2;  // 1 (remainder is always non-negative)
+
+h = f64(7) / 2;  // 3.5 (explicit conversion by type application)
+
+t = 1r / 3r;  // exact rational 1/3
+
+big = 2^100;  // exact unbounded int; ^ is right-associative
+
+m = 1_000_000;
+
 hex = 0xFF;
-b: u8 = 255;                     // u8 = int[0..=255]; 256 is a compile error
-w: i32 = shl(1, 30);             // bit operations are named functions
+
+b: u8 = 255;  // u8 = int[0..=255]; 256 is a compile error
+
+w: i32 = shl(1, 30);  // bit operations are named functions
 // bad = 7 / 2;                  // ✗ `/` is defined on float and rat only
 ```
 
 Division by zero is tracked in the type system via domain intersection types:
 
 ```zed
-half(n) = n div 2;                                   // int (2 is proven nonzero)
-ratio(positional a, positional b) = a div b;         // int | #divByZero
-safe = ratio(a, b) else #divByZero -> 0;             // int
+half(n) = n div 2;  // int (2 is proven nonzero)
+
+ratio(positional a, positional b) = a div b;  // int | #divByZero
+
+safe = ratio(a, b) else #divByZero -> 0;  // int
 ```
 
 ---
@@ -93,15 +114,20 @@ safe = ratio(a, b) else #divByZero -> 0;             // int
 Core built-in string types are `Utf8String` (the sole string-literal type, aliased as `String`, modeled as `int[0..<len] -> char32`), `Bytes`, and `char32`; standard-library codec layers extend the same morphism and `::` view model to `U8String`, `Utf16String`, `Utf32String`, `char8`, and `char16` ([III.3](../03-core-calculus-and-semantics/03-collections-and-remapping.md)). Interpolation `"total: ${a + b}"` desugars directly to `"total: " ++ Utf8String(a + b)`, preserving every facet (including taint and units) across interpolation boundaries.
 
 ```zed
-s   = "Hello" ++ ", " ++ "world";
+s = "Hello" ++ ", " ++ "world";
+
 msg = "total: ${a + b}";
-n   = s::len;                                        // code-point count
-c   = s::codepoints[0] else #outOfBounds -> char32(" ");
-ws  = s.split(" ");
+
+n = s::len;  // code-point count
+
+c = s::codepoints[0] else #outOfBounds -> char32(" ");
+
+ws = s.split(" ");
+
 doc = """
   line one
   line two
-  """;                                               // strips closing-delimiter indent
+  """;  // strips closing-delimiter indent
 ```
 
 ---
@@ -112,22 +138,28 @@ Multi-parameter functions take parameters **by name** by default unless marked `
 
 ```zed
 double(positional x) = x * 2;
+
 clamp(positional v, positional lo, positional hi) -> int {
   if v < lo { lo } else if v > hi { hi } else { v }
 }
+
 greet(positional name: Utf8String, punct = "!") = "Hi, ${name}${punct}";
 
-g1 = greet("Al");                        // "Hi, Al!"
-g2 = greet("Al", punct: "?");            // "Hi, Al?"
-g3 = greet("Al", ...);                   // curried: (punct: Utf8String) -> Utf8String
-y  = 5.double.clamp(0, 8);               // clamp(double(5), 0, 8)
+g1 = greet("Al");  // "Hi, Al!"
+
+g2 = greet("Al", punct: "?");  // "Hi, Al?"
+
+g3 = greet("Al", ...);  // curried: (punct: Utf8String) -> Utf8String
+
+y = 5.double.clamp(0, 8);  // clamp(double(5), 0, 8)
 ```
 
 User binary functions can be written infix with `~name~` without introducing custom operator precedence:
 
 ```zed
 plus(positional p: Point, positional v: Vec) = Point(x: p.x + v.dx, y: p.y + v.dy);
-moved = origin ~plus~ step;              // identical to plus(origin, step)
+
+moved = origin ~plus~ step;  // identical to plus(origin, step)
 ```
 
 ---
@@ -156,11 +188,7 @@ area(s: Shape) -> f64 {
 Operator-built patterns (`|`, ranges, `is`) are always explicitly parenthesized so patterns never need a precedence table:
 
 ```zed
-classify(n: int) = match n {
-  (0..=9) -> #digit,
-  (-1 | 10) -> #edge,
-  _ -> #other,
-};
+classify(n: int) = match n { (0..=9) -> #digit, (-1 | 10) -> #edge, _ -> #other };
 ```
 
 ---
@@ -170,8 +198,7 @@ classify(n: int) = match n {
 Loose failure atoms propagate through `?.` and arithmetic until handled explicitly with `else #atom -> fallback`, `else (#a | #b) -> fallback`, or `match`. Bare `else` without an atom pattern is forbidden.
 
 ```zed
-priceOf(positional items, positional id) =
-  items[id]?.price * (1.0 + taxRate);    // inferred: f64 | #notFound
+priceOf(positional items, positional id) = items[id]?.price * (1.0 + taxRate);  // inferred: f64 | #notFound
 
 // Caller narrows #notFound explicitly:
 total = priceOf(catalog, sku) else #notFound -> 0.0;
@@ -210,7 +237,7 @@ sessions = clicks
 // 7 — Time travel and undo are plain field reads over ::frames (retained only if demanded).
 run = loop t {
   while t < edits::len && !closed;
-  initial doc = empty;
+  initial .doc = empty;
   doc' = doc.patch(edits[t]);
 };
 past = run::frames[run::len - 2].doc else #outOfBounds -> empty;
@@ -238,7 +265,7 @@ s = v.serializeText;                 // parseText(serializeText(v)) == v
 stats(positional data: [f64]) {
   n = f64(data::len);
   mean = data.sum / n;
-  sd   = (data.map(x -> (x - mean)^2).sum / n).sqrt;
+  sd = (data.map(x -> (x - mean)^2).sum / n).sqrt;
   return { mean:, sd: };
 }
 m = stats(xs).mean;                  // sd subgraph is pruned statically

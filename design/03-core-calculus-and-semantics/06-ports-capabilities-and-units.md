@@ -32,16 +32,18 @@ value read from an input port carries the prelude taint `#untrusted`.
 - **Path-sensitive dead-branch exclusion & call-site polyvariant specialization:** `readsExternal` and `writesExternal` **never** propagate across control-flow boundaries statically proved unreachable (via compile-time constants, occurrence/domain narrowing, or `GuardSelect` dead-arm pruning inside `CompileDag`; see [Interleaved Check–PE DAG §2.5 & §2.10](../05-compilation-and-runtime/02-interleaved-check-pe-dag.md#210-call-site-polyvariant-specialization-canonical-post-fold-deduplication-and-quiescent-fact-wave-propagation)). Effect summaries are evaluated **per specialized call site** once upstream partial evaluation and transitive call-graph specialization reach quiescence:
   ```zed
   maybeLog(debug: bool, msg: Utf8String) {
-    if (debug) { m.stdout <- msg; };
+    if debug {
+      m.stdout <- msg;
+    };
   }
 
   pureCaller() -> int {
-    maybeLog(false, "ignored");   // Specialized `maybeLog[false]` prunes the write arm: !writesExternal!
+    maybeLog(false, "ignored");  // Specialized `maybeLog[false]` prunes the write arm: !writesExternal!
     42
   }
 
   ioCaller(m: MainArgs) {
-    maybeLog(true, "started");    // Specialized `maybeLog[true]` keeps the write arm: writesExternal!
+    maybeLog(true, "started");  // Specialized `maybeLog[true]` keeps the write arm: writesExternal!
   }
   ```
   Two call sites whose specializations fold to the same control flow and residual code share a single deduplicated `CanonicalSpecId` via post-fold α-invariant hashing (`CanonicalSpecHash`), with zero duplicated codegen. Inside `@cryptosafe`, branches conditioned on secret values execute branchlessly via `ctselect` and are excluded only when the condition is a non-secret compile-time constant.

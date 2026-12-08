@@ -128,16 +128,19 @@ Records `Assumed(site)` beside the highest grade achieved by rungs 1–8. A waiv
 Proofs are erased compile-time values of the prelude union `Proof`, checked rule-by-rule by `zed-verify` following the LCF discipline (a bug in any tactic can never forge a `Proof`):
 
 ```zed
-type Proof = #eval                                               // rung 1 enumeration
-           | #domain(cert: LinearCert)                           // rung 2 domain/algebraic core + Farkas/Chvátal witness
-           | #rewrite(rule: LawId, at: Path, bindings: Bindings) // single equational rewrite
-           | #chain(steps: [Proof], claims: [Zir])               // transitivity chain
-           | #cases(on: Zir, arms: Member -> Proof)              // exhaustive member or bool split
-           | #induction(on: Binder, base: Proof, step: Proof)    // induction (`ih` in `step`)
-           | #use(rule: LawId, args: [Zir])                      // instantiate a proved law
-           | #implies(assume: Zir, then: Proof)                  // assume hypothesis, prove goal
-           | #reflect(sound: LawId)                              // verified reflection decision procedure
-           | #assume(why: Utf8String);                           // rung 9 waiver with reason
+// Proof variants (rungs 1..=9): #eval (rung 1 enum), #domain (rung 2 Farkas/Chvátal witness),
+// #rewrite (equational step), #chain (transitivity), #cases (exhaustive split), #induction (`ih` in `step`),
+// #use (proved law), #implies (assume hypothesis), #reflect (verified reflection), #assume (rung 9 waiver).
+type Proof = #eval
+  | #domain(cert: LinearCert)
+  | #rewrite(rule: LawId, at: Path, bindings: Bindings)
+  | #chain(steps: [Proof], claims: [Zir])
+  | #cases(on: Zir, arms: Member -> Proof)
+  | #induction(on: Binder, base: Proof, step: Proof)
+  | #use(rule: LawId, args: [Zir])
+  | #implies(assume: Zir, then: Proof)
+  | #reflect(sound: LawId)
+  | #assume(why: Utf8String);
 ```
 
 `#domain(cert: LinearCert)` carries the compact 3-opcode Farkas / Gomory–Chvátal linear contradiction witness (`Premise(id)`, `NegatedGoal`, `Combine(w1, ref1, w2, ref2)` with exact positive weights and GCD-divide-and-floor tightening, plus exact congruence witnesses) produced by `zed-domains` ([Chapter 02 §3.3](./02-domains-and-solvers.md#33-sparse-relational-solvers-crateszed-domains-normative)).
@@ -259,8 +262,7 @@ Programs inspect type structure, constraint cells, and canonical ZIR graphs unif
 ### 8.2 `Shape` and Hash-Consed `Zir` DAG API
 
 ```zed
-type Shape =
-    #scalar(name: Utf8String, constraints: Constraints(_))
+type Shape = #scalar(name: Utf8String, constraints: Constraints(_))
   | #string(name: Utf8String, syntax: Grammar | #none, constraints: Constraints(_))
   | #atom(name: Utf8String, payload: Type | #none)
   | #struct(name: Utf8String | #none, fields: [Field], syntax: Grammar | #none)
@@ -274,6 +276,7 @@ type Shape =
   | #intersection(parts: [Type]);
 
 struct Field { key: _, name: Utf8String, valueType: Type, default: Zir | #none, facets: [Zir] }
+
 struct Param { name: Utf8String | #none, kind: #positional | #named, valueType: Type, default: Zir | #none }
 ```
 

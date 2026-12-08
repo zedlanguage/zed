@@ -99,12 +99,13 @@ The boolean facet `inexact(b)` (`inexact()` short for `inexact(true)`) is a stri
 
 ```zed
 // General non-matmul fast approximation (verified <= 1e-4 relative error on [-10.0, 10.0]):
-sigmoidApprox(positional x: f32[-10.0..=10.0]) -> f32 =
-    @approx(relErr: 1e-4) (1.0f32 / (1.0f32 + exp(-x)));
+sigmoidApprox(positional x: f32[-10.0..=10.0]) -> f32 = @approx(relErr: 1e-4) 1.0f32 / (1.0f32 + exp(-x));
 
 // Provably overflow-free auto-integerization to Q-format fixed-point:
-biquadStep(x: f32[-1.0..=1.0], a1: f32[-2.0..=2.0], s1: f32[-4.0..=4.0]) -> f32 =
-    @approx(absErr: 1e-4, prefer: #fixed) (x - a1 * s1);
+biquadStep(x: f32[-1.0..=1.0], a1: f32[-2.0..=2.0], s1: f32[-4.0..=4.0]) -> f32 = @approx(
+  absErr: 1e-4,
+  prefer: #fixed,
+) x - a1 * s1;
 ```
 
 ### 4.1 Normative Error Contract
@@ -142,8 +143,9 @@ Rather than trusting unverified algebraic shortcuts, Zed verifies compound `@app
 `Fixed(intBits: m, fracBits: n)` (signed `Qm.n`, scale $2^{-n}$, range $[-2^{m-1}, 2^{m-1} - 2^{-n}]$; or unsigned `UFixed`) is a first-class **exact deterministic numeric carrier**:
 
 ```zed
-type AudioSample = Fixed(intBits: 1, fracBits: 15);    // Q1.15 in i16: [-1.0, 1.0 - 2^-15]
-type Accum32     = Fixed(intBits: 9, fracBits: 23);    // Q9.23 in i32
+type AudioSample = Fixed(intBits: 1, fracBits: 15);  // Q1.15 in i16: [-1.0, 1.0 - 2^-15]
+
+type Accum32 = Fixed(intBits: 9, fracBits: 23);  // Q9.23 in i32
 ```
 
 - **Exact bit-identical semantics:** Every operation is defined on scaled integers with widening intermediate products (`Qm1.n1 * Qm2.n2 -> Q(m1+m2).(n1+n2)`), exact alignment shifts, and unbiased ties-to-even shift rounding `(acc + (1 << (s - 1)) + ((acc >> s) & 1)) >> s`. `Fixed` executes identically in `zed-kernel`, native CPU SIMD, Wasm, GPU, and FPU-less `#mcu`/`#hdl` targets with zero FPU instructions.
@@ -167,7 +169,7 @@ type BlockMxFp8   = Quant(elem: #fp8_e4m3, scale: #mx(block: 32, type: #e8m0));
 type BlockNvFp4   = Quant(elem: #fp4_e2m1, scale: #nvfp4(block: 16, type: #fp8_e4m3, outer: f32));
 
 quantizeWeights(w: [f32; m, n], seed: u64) -> [BlockNvFp4; m, n] =
-    w.quantize(to: BlockNvFp4, rounding: #stochastic(seed: seed));
+  w.quantize(to: BlockNvFp4, rounding: #stochastic(seed:));
 ```
 
 ### 6.1 Sub-Byte and Integer Quantization Formats
@@ -210,12 +212,14 @@ On AI-focused GPUs where native `fp64` throughput is severely cut or absent (NVI
 
 ```zed
 // Standard opt-in Ozaki II fp64 emulation:
-fastDgemm(a: [f64; m, k], b: [f64; k, n]) -> [f64; m, n] =
-    @approx(relErr: 1e-12, strategy: #ozaki2) a.matmul(b);
+fastDgemm(a: [f64; m, k], b: [f64; k, n]) -> [f64; m, n] = @approx(relErr: 1e-12, strategy: #ozaki2) a.matmul(
+  b,
+);
 
 // Bitwise-exact fl(AB) when zed-domains proves row/column dynamic range <= 2^d:
-exactDgemm(a: [f64[1.0..=65536.0]; m, k], b: [f64[1.0..=65536.0]; k, n]) -> [f64; m, n] =
-    @exactEmulate(#ozaki2) a.matmul(b);
+exactDgemm(a: [f64[1.0..=65536.0]; m, k], b: [f64[1.0..=65536.0]; k, n]) -> [f64; m, n] = @exactEmulate(
+  #ozaki2,
+) a.matmul(b);
 ```
 
 ### 7.1 Algorithm and Optimal GEMM Counts ($Q$)
@@ -297,7 +301,8 @@ type Batch = [f32; n: _, h: 224, w: 224, c: 3] with layout(n, h, w, c);
 
 matmul(positional a: (r1 -> ... -> rp -> c -> T), positional b: (c -> k1 -> ... -> kq -> T))
   -> (r1 -> ... -> rp -> k1 -> ... -> kq -> T);
-dot(positional u: [T; d1, ..., dk], positional v: [T; d1, ..., dk]) -> T;   // conjugates first arg; Frobenius inner product for k >= 2
+// Conjugates first arg; Frobenius inner product for k >= 2.
+dot(positional u: [T; d1, ..., dk], positional v: [T; d1, ..., dk]) -> T;
 norm(positional u: [T; d1, ..., dk]) -> T;                                  // sqrt(re(dot(u, u)))
 cross(positional u: [T; 3], positional v: [T; 3]) -> [T; 3];               // (quat(0, u) * quat(0, v)).im
 cross(positional u: [T; 7], positional v: [T; 7]) -> [T; 7];               // (oct(0, u) * oct(0, v)).im
@@ -320,9 +325,12 @@ A symbolic formula is the hash-consed ZIR graph of a lambda (`((x: rat) -> (x + 
 
 ```zed
 p = ((x: rat) -> (x + 1r)^2)::zir;
-e = expand(p);         // (x: rat) -> x^2 + 2r * x + 1r
-d = derivative(p);     // (x: rat) -> 2r * x + 2r
-i = integral(p);       // (x: rat, c: rat) -> x^3 / 3r + x^2 + x + c
+
+e = expand(p);  // (x: rat) -> x^2 + 2r * x + 1r
+
+d = derivative(p);  // (x: rat) -> 2r * x + 2r
+
+i = integral(p);  // (x: rat, c: rat) -> x^3 / 3r + x^2 + x + c
 ```
 
 ### 9.1 Four Normative Soundness Rules for Symbolic Algebra
@@ -355,8 +363,10 @@ Four kernel-supported transformations differentiate arbitrary pure `::zir` funct
 
 ```zed
 loss = ((w: [f64]) -> w.map(x -> x * x) >< (+))::zir;
-g = gradient(loss);    // (w: [f64]) -> w.map(x -> x + x)
-h = hvp(loss);         // (w: [f64], v: [f64]) -> v.map(y -> y + y)
+
+g = gradient(loss);  // (w: [f64]) -> w.map(x -> x + x)
+
+h = hvp(loss);  // (w: [f64], v: [f64]) -> v.map(y -> y + y)
 ```
 
 **Non-differentiable kinks and ties (normative):** Comparisons and piecewise operations (`abs`, `min`, `max`, `floor`, integer casts) differentiate along the taken branch on every open neighborhood where that branch is invariant. Exactly at a kink or tie of differentiated values, the derivative returns `#notDifferentiable(at: site)` rather than silently picking an arbitrary one-sided subgradient.

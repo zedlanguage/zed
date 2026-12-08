@@ -17,9 +17,9 @@ generation `t` from committed earlier generations.
 
 ```zed
 sim = loop {
-  initial pos = p0;                    // sentinel value at frame -1
-  initial vel = v0;
-  pos' = pos + vel * dt;               // x' builds frame t; bare x reads frame t - 1
+  initial .pos = p0;  // sentinel value at frame -1
+  initial .vel = v0;
+  pos' = pos + vel * dt;  // x' builds frame t; bare x reads frame t - 1
   vel' = vel + accel(pos) * dt;
   until pos'.x > bound;
 };
@@ -236,13 +236,17 @@ source statement order.
   ```zed
   r = loop i {
     while i < n;
-    initial s = 0;
+    initial .s = 0;
     a = xs[i];
     b = ys[i];
-    if a < 0 { break; };    // b1: level 1
-    if b < 0 { break; };    // b2: level 1
-    na = a * 2;             // outside U_1
-    s' = s + a + b;         // outside U_1 (never commits on break)
+    if a < 0 {
+      break;
+    };  // b1: level 1
+    if b < 0 {
+      break;
+    };  // b2: level 1
+    na = a * 2;  // outside U_1
+    s' = s + a + b;  // outside U_1 (never commits on break)
   };
   ```
   Both `b1` and `b2` share checkpoint 1 with `U_1 = { a, b }`. Whether `b1`,
@@ -273,7 +277,7 @@ source statement order.
   with no proven upper step bound is a **compile-time error** unless the read
   writes an explicit history bound:
   ```zed
-  recent = sim::frames with bound(4);   // retains last min(sim::len, 4) frames
+  recent = sim::frames with bound(4);  // retains last min(sim::len, 4) frames
   ```
   `with bound(n)` (`n >= 0` compile-time integer) retains the last `n` frames
   at their absolute step numbers and accepts no `overflow:` argument.
@@ -443,6 +447,7 @@ across multiple piecewise equations:
 
 ```zed
 x[i in 0..<warm] = coldStart(i);
+
 x[i in warm..<n] = anneal(x[i - 1]);
 ```
 

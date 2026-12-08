@@ -70,8 +70,10 @@ struct Facet(positional E, positional V) {
   evalBinary:  (BinaryOp, V, V) -> V,
   transfer:    (UnaryOp, (E,)) -> E | (BinaryOp, (E, E)) -> E,
   abstract:    ((Zir, Zir, (Zir) -> E) -> E) | #none = #none,
-  project1:    (UnaryOp, (E, E), int[0..=1]) -> E = (op, (a, _), i) -> if i == 1 { transfer(op, (a,)) } else { lattice.top },
-  project2:    (BinaryOp, (E, E, E), int[0..=2]) -> E = (op, (a, b, _), i) -> if i == 2 { transfer(op, (a, b)) } else { lattice.top },
+  project1:    (UnaryOp, (E, E), int[0..=1]) -> E =
+    (op, (a, _), i) -> if i == 1 { transfer(op, (a,)) } else { lattice.top },
+  project2:    (BinaryOp, (E, E, E), int[0..=2]) -> E =
+    (op, (a, b, _), i) -> if i == 2 { transfer(op, (a, b)) } else { lattice.top },
   shares:      (E) -> #constant(V) | #none = e -> #none,
   show:        ((E, Zir) -> Zir) | #none = #none,
   reject:      ((E, E, Zir) -> Rejection(_)) | #none = #none,
@@ -79,27 +81,40 @@ struct Facet(positional E, positional V) {
   typeChange:  (Type) -> Type = t -> t,
   removable:   bool = false,
   repeatable:  bool where !(repeatable && removable) = false,
-  law transferMono1(op: UnaryOp, a: E, c: E) = lattice.le(a, c).implies(lattice.le(transfer(op, (a,)), transfer(op, (c,)))),
+  law transferMono1(op: UnaryOp, a: E, c: E) =
+    lattice.le(a, c).implies(lattice.le(transfer(op, (a,)), transfer(op, (c,)))),
   law transferMono2(op: BinaryOp, a: E, b: E, c: E, d: E) =
     (lattice.le(a, c) && lattice.le(b, d)).implies(lattice.le(transfer(op, (a, b)), transfer(op, (c, d)))),
   law projectMono1(op: UnaryOp, a: E, r: E, c: E, s: E, i: int[0..=1]) =
-    (lattice.le(a, c) && lattice.le(r, s)).implies(lattice.le(project1(op, (a, r), i), project1(op, (c, s), i))),
+    (lattice.le(a, c) && lattice.le(r, s)).implies(
+      lattice.le(project1(op, (a, r), i), project1(op, (c, s), i)),
+    ),
   law projectMono2(op: BinaryOp, a: E, b: E, r: E, c: E, d: E, s: E, i: int[0..=2]) =
-    (lattice.le(a, c) && lattice.le(b, d) && lattice.le(r, s)).implies(lattice.le(project2(op, (a, b, r), i), project2(op, (c, d, s), i))),
+    (lattice.le(a, c) && lattice.le(b, d) && lattice.le(r, s)).implies(
+      lattice.le(project2(op, (a, b, r), i), project2(op, (c, d, s), i)),
+    ),
   law topSound(x: V) = match holds { #none -> true, h -> h(lattice.top, x) },
-  law transferSound1(op: UnaryOp, a: E, x: V) = match holds { #none -> true, h -> h(a, x).implies(h(transfer(op, (a,)), evalUnary(op, x))) },
+  law transferSound1(op: UnaryOp, a: E, x: V) = match holds {
+    #none -> true,
+    h     -> h(a, x).implies(h(transfer(op, (a,)), evalUnary(op, x))),
+  },
   law transferSound2(op: BinaryOp, a: E, b: E, x: V, y: V) = match holds {
     #none -> true,
     h     -> (h(a, x) && h(b, y)).implies(h(transfer(op, (a, b)), evalBinary(op, x, y))),
   },
   law projectSound1(op: UnaryOp, a: E, r: E, x: V) = match holds {
     #none -> true,
-    h     -> (h(a, x) && h(r, evalUnary(op, x))).implies(h(project1(op, (a, r), 0), x) && h(project1(op, (a, r), 1), evalUnary(op, x))),
+    h     -> (h(a, x) && h(r, evalUnary(op, x))).implies(
+      h(project1(op, (a, r), 0), x) && h(project1(op, (a, r), 1), evalUnary(op, x)),
+    ),
   },
   law projectSound2(op: BinaryOp, a: E, b: E, r: E, x: V, y: V) = match holds {
     #none -> true,
     h     -> (h(a, x) && h(b, y) && h(r, evalBinary(op, x, y))).implies(
-               h(project2(op, (a, b, r), 0), x) && h(project2(op, (a, b, r), 1), y) && h(project2(op, (a, b, r), 2), evalBinary(op, x, y))),
+      h(project2(op, (a, b, r), 0), x)
+        && h(project2(op, (a, b, r), 1), y)
+        && h(project2(op, (a, b, r), 2), evalBinary(op, x, y)),
+    ),
   },
   law meetSound(a: E, b: E, x: V) = match (holds, lattice.meet) {
     (#none, _) -> true,
@@ -139,21 +154,26 @@ struct Rejection(positional W) {
 type Parity = #even | #odd | #either;
 
 parity: Facet(Parity, int) = Facet(
-  kind:     #evidence,
-  lattice:  flat([#even, #odd], top: #either),
-  holds:    (p, x) -> match p { #even -> x mod 2 == 0, #odd -> x mod 2 == 1, #either -> true },
+  kind: #evidence,
+  lattice: flat([#even, #odd], top: #either),
+  holds: (p, x) -> match p { #even -> x mod 2 == 0, #odd -> x mod 2 == 1, #either -> true },
   transfer: (op, es) -> match (op, es) {
-    (#neg, (a,))   -> a,
+    (#neg, (a,)) -> a,
     (#add, (a, b)) -> if a == #either || b == #either { #either } else if a == b { #even } else { #odd },
-    (#mul, (a, b)) -> if a == #even || b == #even { #even } else if a == #odd && b == #odd { #odd } else { #either },
-    _              -> #either,
+    (#mul, (a, b)) -> if a == #even || b == #even { #even } else if a == #odd && b == #odd { #odd } else {
+      #either
+    },
+    _ -> #either,
   },
 );
 
 half(positional x: int with parity(#even)) = x div 2;
-doubled(n: int with parity(#odd)) = half(n + n);          // Proved via case split + residue algebra
+
+doubled(n: int with parity(#odd)) = half(n + n);  // Proved via case split + residue algebra
+
 prod(n: int with parity(#odd), m: int with parity(#even)) = half(n * m);
-seven = 7 with parity(#odd);                              // Obligation holds(#odd, 7) discharged at rung 1
+
+seven = 7 with parity(#odd);  // Obligation holds(#odd, 7) discharged at rung 1
 ```
 
 *Normative rules for checker-stage user code:* Every user facet, `Reduction`, tactic, or `decide` procedure runs inside compiler acceptance and must satisfy three conditions before execution:
@@ -275,15 +295,29 @@ Unannotated numeric literals and unitless values carry no unit fact; they act as
 The argument to `units(...)`, `assumedUnits(...)`, and `.to(...)` must be a compile-time string matching the `UnitText` grammar:
 
 ```zed
-type Nonzero     = Utf8String matching grammar { "0"* ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") digit* };
-type UnitName    = Utf8String matching grammar { alpha (alpha | digit | "_")* | "°" alpha* | "%" | "℃" | "′" | "″" | "'" | "\"" };
-type UnitKind    = Utf8String matching grammar { "#" alpha (alpha | digit | "_")* };
-type UnitPower   = Utf8String matching grammar { "-"? digit+ | "(" "-"? digit+ "/" Nonzero ")" };
-type UnitFactor  = Utf8String matching grammar { UnitName ("^" UnitPower)? };
+type NonzeroDigit = Utf8String matching grammar { "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" };
+
+type Nonzero = Utf8String matching grammar { "0"* NonzeroDigit digit* };
+
+type UnitSym = Utf8String matching grammar { "°" alpha* | "%" | "℃" | "′" | "″" | "'" | "\"" };
+
+type UnitName = Utf8String matching grammar { alpha (alpha | digit | "_")* | UnitSym };
+
+type UnitKind = Utf8String matching grammar { "#" alpha (alpha | digit | "_")* };
+
+type UnitPower = Utf8String matching grammar { "-"? digit+ | "(" "-"? digit+ "/" Nonzero ")" };
+
+type UnitFactor = Utf8String matching grammar { UnitName ("^" UnitPower)? };
+
 type UnitProduct = Utf8String matching grammar { UnitFactor sep (" " | "*" | "·") };
-type UnitLinear  = Utf8String matching grammar { (UnitProduct | "1") ("/" (UnitFactor | "(" UnitProduct ")"))? };
-type UnitLog     = Utf8String matching grammar { ("log10" | "log2" | "log") "(" UnitLinear ")" };
-type UnitText    = Utf8String matching grammar { UnitLog | UnitLinear (" " UnitKind)? | UnitKind | "" };
+
+type UnitDenom = Utf8String matching grammar { UnitFactor | "(" UnitProduct ")" };
+
+type UnitLinear = Utf8String matching grammar { (UnitProduct | "1") ("/" UnitDenom)? };
+
+type UnitLog = Utf8String matching grammar { ("log10" | "log2" | "log") "(" UnitLinear ")" };
+
+type UnitText = Utf8String matching grammar { UnitLog | UnitLinear (" " UnitKind)? | UnitKind | "" };
 ```
 
 *Normative grammar constraints:*

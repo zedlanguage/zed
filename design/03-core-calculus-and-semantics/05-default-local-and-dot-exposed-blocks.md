@@ -71,25 +71,25 @@ intent:
 ```zed
 // Form 3 bare-return function: zero `local` clutter
 hypot_scaled(x: f64, y: f64) -> f64 {
-    ax = abs(x);
-    ay = abs(y);
-    hi = max(ax, ay);
-    lo = min(ax, ay);
-    if hi == 0.0 { 0.0 } else {
-        r = lo / hi;
-        hi * sqrt(1.0 + r * r)
-    }
+  ax = abs(x);
+  ay = abs(y);
+  hi = max(ax, ay);
+  lo = min(ax, ay);
+  if hi == 0.0 { 0.0 } else {
+    r = lo / hi;
+    hi * sqrt(1.0 + r * r)
+  }
 }
 
 // Form 2 exposed-record conditional: `.field` visibly marks exported fields
 stats = if xs.len() > 0 {
-    n = xs.len();              // block-local helper (private)
-    s = xs >< (+);             // block-local helper (private)
-    .count = n;                // exposed field -> stats.count
-    .mean = s / n;             // exposed field -> stats.mean
+  n = xs.len();  // block-local helper (private)
+  s = xs >< (+);  // block-local helper (private)
+  .count = n;  // exposed field -> stats.count
+  .mean = s / n;  // exposed field -> stats.mean
 } else {
-    .count = 0;                // exposed field -> stats.count
-    .mean = 0.0;               // exposed field -> stats.mean
+  .count = 0;  // exposed field -> stats.count
+  .mean = 0.0;  // exposed field -> stats.mean
 };
 ```
 
@@ -383,6 +383,7 @@ written without braces using the position-sensitive word `then`:
 ```zed
 // Equivalent single-expression forms (both valid; brace-less is cleaner for expression-ifs):
 sign_a = if x < 0 then -1 else if x > 0 then 1 else 0;
+
 sign_b = if x < 0 { -1 } else if x > 0 { 1 } else { 0 };
 ```
 
@@ -566,46 +567,47 @@ outer binding**, NOT a new exposed block binding. Therefore:
 // (a) Form 3 bare-return `loop`: `initial acc` is loop-local, `acc' = ...` updates it,
 //     and the bare final expression `acc` is the loop's return value (no `.acc` field!).
 sum_positive(xs: [int]) -> int = loop i {
-    initial acc = 0;
-    while i < xs.len();
-    v = xs[i] else #outOfBounds -> 0;
-    acc' = if v > 0 { acc + v } else { acc };
-    acc
+  initial acc = 0;
+  while i < xs.len();
+  v = xs[i] else #outOfBounds -> 0;
+  acc' = if v > 0 { acc + v } else { acc };
+  acc
 };
 
 // (b) Form 3 bare-return `if..else` inside a `loop` updating outer `acc'` on one branch only
 //     (automatic carry-forward: unwritten `acc'` on `else` implicitly carries `acc' = acc`!):
 step_sum(xs: [int]) -> int = loop i {
-    initial acc = 0;
-    while i < xs.len();
-    v = xs[i] else #outOfBounds -> 0;
-    bonus = if v > 10 {
-        acc' = acc + v;        // outer-scope state update permitted in Form 3!
-        v - 10                 // bare final return value for `bonus`
-    } else {
-        0                      // `acc` carries forward automatically — no `acc' = acc;` needed!
-    };
-    acc + bonus
+  initial acc = 0;
+  while i < xs.len();
+  v = xs[i] else #outOfBounds -> 0;
+  bonus = if v > 10 {
+    acc' = acc + v;  // outer-scope state update permitted in Form 3!
+    v - 10  // bare final return value for `bonus`
+  } else {
+    0  // `acc` carries forward automatically — no `acc' = acc;` needed!
+  };
+  acc + bonus
 };
 
 // (c) Form 2 exposed-record `if..else` inside a `loop` updating outer `total'` on one branch only:
 run_trace(xs: [int]) -> { total: int, last_tag: int } = loop i {
-    initial .total = 0;
-    while i < xs.len();
-    v = xs[i] else #outOfBounds -> 0;
-    step = if v >= 0 {
-        total' = total + v;    // outer-scope `total'` is NOT an exposed field of `step`
-        .tag = 1;
-    } else {
-        .tag = -1;             // `total` carries forward automatically; only `.tag` must match!
-    };
-    .last_tag = step.tag;
+  initial .total = 0;
+  while i < xs.len();
+  v = xs[i] else #outOfBounds -> 0;
+  step = if v >= 0 {
+    total' = total + v;  // outer-scope `total'` is NOT an exposed field of `step`
+    .tag = 1;
+  } else {
+    .tag = -1;  // `total` carries forward automatically; only `.tag` must match!
+  };
+  .last_tag = step.tag;
 };
 
 // (d) Form 0 `match` inside a `loop` updating different subsets of loop variables per arm:
 //     outer-scope `x'` mutations do NOT need to match across arms; unwritten vars carry forward!
 //     #badZip -> { err' = 1; i' = i + 1; },            // `p` and `recs` carry forward implicitly
-//     #encryptedArchive -> { err' = 2; i' = i + 1; },  // writing `p' = p;` triggers W_REDUNDANT_SELF_NEXT_ASSIGN
+//     #encryptedArchive -> { err' = 2; i' = i + 1; },  // writing `p' = p;` triggers
+//                                                      // W_REDUNDANT_SELF_NEXT_ASSIGN
 ```
 
 4. **Mixed multi-target bindings with `x'`:** In `tmp, x' = next_pair(x);`,
@@ -1116,22 +1118,23 @@ non-empty field set `F ⊆ SymId`):
 ```zed
 // Example A — Branch Form 2: 3-level nested `if..else` lifting exact field set {a, b}
 res = if c1 {
-    scale = 2;                     // bare local at outer `then` — private!
-    if c2 {
-        tmp = scale + 1;           // bare local at inner `then` — private!
-        .a = tmp;                  // exposed
-        .b = tmp * 2;              // exposed
-    } else {
-        .a = scale * 3;            // exposed
-        .b = 4;                    // exposed
-    }
+  scale = 2;  // bare local at outer `then` — private!
+  if c2 {
+    tmp = scale + 1;  // bare local at inner `then` — private!
+    .a = tmp;  // exposed
+    .b = tmp * 2;  // exposed
+  } else {
+    .a = scale * 3;  // exposed
+    .b = 4;  // exposed
+  }
 } else if c3 {
-    .a = 5;                        // exposed
-    .b = 6;                        // exposed
+  .a = 5;  // exposed
+  .b = 6;  // exposed
 } else {
-    .a = 7;                        // exposed
-    .b = 8;                        // exposed
+  .a = 7;  // exposed
+  .b = 8;  // exposed
 };
+
 // Every reachable leaf exposes the exact set {a, b}.
 // Inner `if c2` lifts Exposed({a, b}) -> outer `then` block lifts Exposed({a, b})
 // -> outer `if c1` lifts Exposed({a, b}) directly into `res`!
@@ -1140,25 +1143,25 @@ res = if c1 {
 // Example B — Branch Form 3: deep nested `if..else` returning union `int | Utf8String | bool`
 //             with bare locals AND outer-scope `acc' = ...` mutation inside a leaf!
 classify_step(xs: [int]) -> int | Utf8String | bool = loop i {
-    initial acc = 0;
-    while i < xs.len();
-    v = xs[i] else #outOfBounds -> 0;
-    out = if v < 0 {
-        if v < -10 {
-            acc' = acc - 1;        // outer-scope state update permitted in Form 3!
-            "severe"               // leaf B_1 : Utf8String
-        } else {
-            false                  // leaf B_2 : bool (`acc` carries forward automatically!)
-        }
-    } else if v == 0 {
-        true                       // leaf B_3 : bool (`acc` carries forward automatically!)
+  initial acc = 0;
+  while i < xs.len();
+  v = xs[i] else #outOfBounds -> 0;
+  out = if v < 0 {
+    if v < -10 {
+      acc' = acc - 1;  // outer-scope state update permitted in Form 3!
+      "severe"  // leaf B_1 : Utf8String
     } else {
-        delta = v * 2;             // bare local permitted in Form 3!
-        acc' = acc + delta;
-        delta                      // leaf B_4 : int
-    };
-    // Type of `out` is the exact set-theoretic union `Utf8String | bool | int`!
-    out
+      false  // leaf B_2 : bool (`acc` carries forward automatically!)
+    }
+  } else if v == 0 {
+    true  // leaf B_3 : bool (`acc` carries forward automatically!)
+  } else {
+    delta = v * 2;  // bare local permitted in Form 3!
+    acc' = acc + delta;
+    delta  // leaf B_4 : int
+  };
+  // Type of `out` is the exact set-theoretic union `Utf8String | bool | int`!
+  out
 };
 ```
 

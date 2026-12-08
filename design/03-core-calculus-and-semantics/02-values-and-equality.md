@@ -40,39 +40,45 @@ demand-driven recomputation purely by cost without altering program meaning.
 
 ### Blocks, Exposed Bindings, `local` Masking, and `return`
 
-**Normative.** A block `{ ... }` introduces a lexical scope whose statements execute in data-dependency order (never by written order alone, except where `@after`, loop steps, or sequential port rules apply). **Every** block type in Zed — bare blocks `{ ... }`, `if`/`else` and nested `if..else` branches, `match` arm blocks, `loop` bodies, `for` bodies, and braced function, method, and lambda bodies — obeys one uniform four-form value and effect rule:
+**Normative.** A block `{ ... }` introduces a lexical scope whose statements execute in data-dependency order (never by written order alone, except where `@after`, loop steps, or sequential port rules apply). Inside any block, bare `x = e;` bindings are **private (block-local) by default**, while leading-dot `.x = e;` bindings explicitly **expose** fields on a Form 2 structural record block (`local` is retired inside blocks with `E_RETIRED_LOCAL_BINDING` and reserved for unit top-level items and private `struct` fields; see [Default-Local & Dot-Exposed Blocks](./05-default-local-and-dot-exposed-blocks.md)). **Every** block type in Zed — bare blocks `{ ... }`, `if`/`else` and nested `if..else` branches, `match` arm blocks, `loop` bodies, `for` bodies, and braced function, method, and lambda bodies — obeys one uniform four-form value and effect rule:
 
-0. **Form 0 — Functionally empty (effect-only) block:** Contains **no** bare (non-assignment) expression, **no** `return`, and **zero** non-`local` value bindings — i.e., either `{}` or containing **only `local` helper bindings** plus effect/control statements. From an external value perspective, such a block is empty and produces no value:
-   - **Cannot be assigned (`E_EMPTY_BLOCK_VALUE`):** A functionally empty block (or a conditional whose branches are functionally empty) **MUST NOT** be assigned to a variable (`x = {};`, `x = { local a = 1; };`, `x = if (c) { m.stdout <- "hi"; };`) or used in any expression/value position.
-   - **Must have an observable side effect (`E_DEAD_EFFECTLESS_BLOCK`):** Every explicit functionally empty block **MUST** write to an external port directly or call code carrying the compiler-inferred **`writesExternal`** effect fact (directly or transitively; see [Ports, Purity, and Implicit External-Effect Facts](./06-ports-capabilities-and-units.md#implicit-external-effect-facts-readsexternal-and-writesexternal)), OR perform an enclosing-loop/stream control or state effect (`break;`, `emit e;`, primed update `x' = e;` / `x' <- e;`, or mutating `x*.m(...);`). Pure or read-only (`readsExternal` without `writesExternal`) functionally empty blocks — such as `{}`, `{ local a = 1; }`, `{ local _ = now(); }`, or `if (c) { local t = f(x); };` — can have no observable effect and are **statically rejected**. When compile-time `GuardSelect` pruning or call-site specialization eliminates the `writesExternal` arm of an otherwise well-formed conditional (`if (DEBUG) { m.stdout <- msg; };` or `maybeLog(false)`), the specialized site propagates `!writesExternal` upward (pure no-op) without retroactively triggering `E_DEAD_EFFECTLESS_BLOCK` on the conditional or callee.
+0. **Form 0 — Functionally empty (effect-only) block:** Contains **no** bare (non-assignment) expression, **no** `return`, and **zero** dot-exposed `.x = e;` bindings — i.e., either `{}` or containing only bare block-local bindings plus effect/control statements. From an external value perspective, such a block is empty and produces no value:
+   - **Cannot be assigned (`E_EMPTY_BLOCK_VALUE`):** A functionally empty block (or a conditional whose branches are functionally empty) **MUST NOT** be assigned to a variable (`x = {};`, `x = { a = 1; };`, `x = if c { m.stdout <- "hi"; };`) or used in any expression/value position.
+   - **Must have an observable side effect (`E_DEAD_EFFECTLESS_BLOCK`):** Every explicit functionally empty block **MUST** write to an external port directly or call code carrying the compiler-inferred **`writesExternal`** effect fact (directly or transitively; see [Ports, Purity, and Implicit External-Effect Facts](./06-ports-capabilities-and-units.md#implicit-external-effect-facts-readsexternal-and-writesexternal)), OR perform an enclosing-loop/stream control or state effect (`break;`, `emit e;`, primed update `x' = e;` / `x' <- e;`, or mutating `x*.m(...);`). Pure or read-only (`readsExternal` without `writesExternal`) functionally empty blocks — such as `{}`, `{ a = 1; }`, `{ _ = now(); }`, or `if c { t = f(x); };` — can have no observable effect and are **statically rejected**. When compile-time `GuardSelect` pruning or call-site specialization eliminates the `writesExternal` arm of an otherwise well-formed conditional (`if DEBUG { m.stdout <- msg; };` or `maybeLog(false)`), the specialized site propagates `!writesExternal` upward (pure no-op) without retroactively triggering `E_DEAD_EFFECTLESS_BLOCK` on the conditional or callee.
 1. **Form 1 — Bare-expression block:** Contains zero assignments and exactly one bare (non-assignment) expression `e` (or one explicit `return e;` export; no `;` is needed after a single expression in a block). The block evaluates to `e`:
    ```zed
-   x = if (c) { 5 } else { 10 };
+   x = if c { 5 } else { 10 };
    ```
-2. **Form 2 — Exposed-bindings (record) block (no bare expression):** Contains **no** bare (non-assignment) expression or `return`, and one or more non-`local` value bindings (if there is only one binding, no trailing `;` is needed: `{ a = 1 }`). **Both `local` and non-`local` assignments freely coexist in Form 2** (preserving Zed's existing `local` visibility rule): non-`local` bindings become the exposed fields of the block's returned closed structural record (`x.a`, `x.b`), while `local` bindings remain private helpers hidden from the returned record and excluded from branch field-set agreement:
+2. **Form 2 — Exposed-bindings (record) block (no bare expression):** Contains **no** bare (non-assignment) expression or `return`, and one or more dot-exposed `.x = e;` bindings (if there is only one binding, no trailing `;` is needed: `{ .a = 1 }`). **Bare local (`step = 1;`) and dot-exposed (`.a = step;`) assignments freely coexist in Form 2:** dot-exposed bindings become the fields of the block's returned closed structural record (`x.a`, `x.b`), while bare local bindings remain private helpers hidden from the returned record and excluded from branch field-set agreement:
    ```zed
-   x = if (c) {
-     local step = 1;
-     a = step;
-     b = step + 1;
+   x = if c {
+     step = 1;
+     .a = step;
+     .b = step + 1;
    } else {
-     a = 2;
-     b = 10;
+     .a = 2;
+     .b = 10;
    };
-   // x.a and x.b are directly readable; `step` is private (`local`) and unreachable on `x`.
+   // x.a and x.b are directly readable; `step` is block-local and unreachable on `x`.
    ```
    - **Exact branch shape agreement, nested `if..else` collapsing, and one-armed `if`:** Across any conditional (`if`/`else`, `else if` chain, nested `if..else` tree, or `match`), **all reachable branches MUST agree on their external block shape**:
-     - **Functionally empty vs. value/record (`E_BRANCH_SHAPE_MISMATCH`):** If any branch is functionally empty (Form 0), **every** branch MUST be functionally empty (no non-`local` assignments and no bare expression), and the conditional itself is functionally empty (cannot be assigned). Similarly, mixing a bare-expression branch (Form 1/3) with an exposed-bindings record branch (Form 2) is rejected (`E_BRANCH_SHAPE_MISMATCH`).
-     - **One-armed `if` (no `else`):** An `if (c) { ... };` without an `else` branch behaves as if its `else` were an implicit empty block `{}`. That forces the `then` block to be **functionally empty** (cannot contain non-`local` assignments or a bare expression), forbids assigning the `if`, and requires the `then` block to have an observable effect (`writesExternal`, `break;`, `emit`, or loop generation update) or be statically rejected (`E_DEAD_EFFECTLESS_BLOCK`).
-     - **Exposed-bindings branch agreement (`E_BRANCH_BINDING_MISMATCH`):** When branches are Form 2 exposed-bindings blocks, **every reachable leaf branch MUST bind the exact same set of non-`local` variable names**. Nested `if..else` trees collapse directly to the leaf block that satisfied all conditions so the outer conditional evaluates to one flat record exposing those bindings (`x.a`, `x.b`), typed as the set-theoretic union of the leaf branches' closed record types (`{ a: T1, b: U1 } | { a: T2, b: U2 }`) so cross-field branch correlation is preserved for occurrence narrowing.
-   - **Loops (`loop` and `for`):** Applying Form 2 to a `loop` body exposes `initial` generation variables and non-`local` step bindings on both the final value (`r.a`, `r.b`) and every retained frame (`r::frames[i].a`, `r::frames[i].b`), while `local` masks private step helpers from both (`local` and non-`local` bindings freely coexist). Applying Form 2 to a `for` body yields a collection whose element at each key is the exposed-bindings record.
-3. **Form 3 — Masked helpers plus one final bare (non-assignment) expression:** Contains one or more assignments **and** exactly one bare (non-assignment) expression `e` (or `return e;`). Because the block includes a bare (non-assignment) expression, **every** value assignment in the block **MUST** carry the explicit `local` modifier (`local tmp = ...; e`) to mask it, making explicit that those values are unreachable within the returned value:
+     - **Functionally empty vs. value/record (`E_BRANCH_SHAPE_MISMATCH`):** If any branch is functionally empty (Form 0), **every** branch MUST be functionally empty (no `.x` exposed assignments and no bare expression), and the conditional itself is functionally empty (cannot be assigned). Similarly, mixing a bare-expression branch (Form 1/3) with an exposed-bindings record branch (Form 2) is rejected (`E_BRANCH_SHAPE_MISMATCH`).
+     - **One-armed `if` (no `else`):** An `if c { ... };` without an `else` branch behaves as if its `else` were an implicit empty block `{}`. That forces the `then` block to be **functionally empty** (cannot contain `.x` exposed assignments or a bare expression), forbids assigning the `if`, and requires the `then` block to have an observable effect (`writesExternal`, `break;`, `emit`, or loop generation update) or be statically rejected (`E_DEAD_EFFECTLESS_BLOCK`).
+     - **Exposed-bindings branch agreement (`E_BRANCH_EXPOSED_MISMATCH`):** When branches are Form 2 exposed-bindings blocks, **every reachable leaf branch MUST expose the exact same set of `.x` field names**. Nested `if..else` trees collapse directly to the leaf block that satisfied all conditions so the outer conditional evaluates to one flat record exposing those bindings (`x.a`, `x.b`), typed as the set-theoretic union of the leaf branches' closed record types (`{ a: T1, b: U1 } | { a: T2, b: U2 }`) so cross-field branch correlation is preserved for occurrence narrowing.
+   - **Loops (`loop` and `for`):** Applying Form 2 to a `loop` body exposes `initial .x = e;` generation variables and dot-exposed `.f = e;` step bindings on both the final value (`r.a`, `r.b`) and every retained frame (`r::frames[i].a`, `r::frames[i].b`), while bare `initial` and bare step bindings remain private helpers (`initial tmp = ...;`, `h = ...;`). Applying Form 2 to a `for` body yields a collection whose element at each key is the exposed-bindings record.
+3. **Form 3 — Local helpers plus one final bare (non-assignment) expression:** Contains one or more bare local bindings (or outer-loop `x' = e;` updates) **and** exactly one bare (non-assignment) expression `e` (or `return e;`). Bare assignments are private by default with zero `local` clutter:
    ```zed
-   y = if (c) { local tmp = 2; tmp + 3 } else { local tmp = 4; tmp + 6 };
+   y = if c {
+     tmp = 2;
+     tmp + 3
+   } else {
+     tmp = 4;
+     tmp + 6
+   };
    ```
-   - **Rich compile-time rejection (`E_UNMASKED_BLOCK_BINDING`):** Including both one or more non-`local` value assignments and a bare (non-assignment) expression (or `return e;`) in **any** block — including `loop` and `for` bodies — is a compile-time error. The diagnostic **MUST** explain what "bare (non-assignment) expression" means right in the message (e.g., ``binding `a` must be declared `local` because this block includes a bare (non-assignment) expression``), **MUST** attach a secondary span label directly on the bare (non-assignment) expression so its source line is rendered in the error output alongside the unmasked assignment(s), and **MUST** offer verified closed repairs (prepend `local` to each unmasked assignment, or remove the bare expression to return the exposed-bindings record).
+   - **Rich compile-time rejection (`E_BLOCK_BARE_WITH_EXPOSED`):** Mixing one or more dot-exposed `.x = e;` bindings with a bare (non-assignment) expression (or `return e;`) in **any** block — including `loop` and `for` bodies — is a compile-time error showing both the `.x` binding and the bare expression with verified closed repairs (remove the leading `.` to keep it block-local, or remove the bare expression to return the Form 2 exposed-field record).
    - **At most one bare (non-assignment) expression per block (`E_MULTIPLE_BARE_EXPRESSIONS`):** A block may contain **at most one** bare (non-assignment) expression (counting the trailing expression, explicit `return e;`, and any value-producing expression statement `e;` — excluding statement-only forms such as bindings, `_ = e;`, `initial`, `while`/`until`/`break;`, `emit`, port pushes `p <- e;`, mutating `x*.m();` calls, and functionally empty statement-form `if c { ... };` conditionals). Having two or more bare (non-assignment) expressions in the same block is a compile-time error showing both bare expressions' source lines with verified closed repairs.
-   - **Bare-expression `loop`/`for` bodies:** A `loop` or `for` body in Form 1 or Form 3 (containing zero non-`local` assignments plus one bare (non-assignment) expression) evaluates each step/iteration to that single expression value rather than an exposed-bindings record.
+   - **Bare-expression `loop`/`for` bodies:** A `loop` or `for` body in Form 1 or Form 3 (containing zero `.x` exposed bindings plus one bare (non-assignment) expression) evaluates each step/iteration to that single expression value rather than an exposed-bindings record.
 - `return` is an **export declaration**, not an early control-flow jump: every other statement in the block still runs on the same control path (so updates or pushed acknowledgments inside the block are not bypassed by `return`). Wildcard discards (`_ = e;`) bind no name and never expose a field.
 - The sole exception to a functionally empty block being unassignable as a program result is `main`, whose top-level Form 0 body (when it writes to a port / carries `writesExternal`) defaults to exit status `0` (a pure effectless `main() {}` is still rejected; write `main() = 0;` or `main() { 0 }`).
 
@@ -411,6 +417,7 @@ fail:
 
 ```zed
 ok = checkFast(x) &&& checkHeavyA(x) &&& checkHeavyB(x);
+
 found = searchIndexA(q) ||| searchIndexB(q) ||| searchIndexC(q);
 ```
 
@@ -422,8 +429,11 @@ found = searchIndexA(q) ||| searchIndexB(q) ||| searchIndexC(q);
    - **General concurrent-operand rule vs. cancellable `&&&`/`|||` (Normative):** Because Zed evaluates expressions and statements in **data-dependency / demand-driven (lazy / pull) order** rather than textual line order and is free to parallelize across **any** operator (`x + y`, `f(x, y)`, `(x, y)`, `[x, y]`), **two unordered sibling demand cones** anywhere in Zed **MUST NOT** both carry `writesExternal`, both carry `readsOrderDependentExternal`, or mix a write with an order-dependent read (`E_CONCURRENT_EXTERNAL_EFFECT`; see [Section 6.1](./06-ports-capabilities-and-units.md#implicit-external-effect-facts-readsexternal-and-writesexternal)):
      ```zed
      x = readPort();
+
      y = readPort();
-     z1 = x + y;          // REJECTED (E_CONCURRENT_EXTERNAL_EFFECT): x and y are unordered lazy reads!
+
+     z1 = x + y;  // REJECTED (E_CONCURRENT_EXTERNAL_EFFECT): x and y are unordered lazy reads!
+
      z2 = f(x) &&& f(y);  // REJECTED (E_PAR_BOOL_ORDER_DEPENDENT_READ): same race + cancellation hazard!
      ```
      For non-cancelling operators like `+`, sequencing `y = @after(x) readPort();` establishes a strict order `x ≺ y` so `z1 = x + y;` becomes valid (both operands execute unconditionally without cancellation). For **cancellable** `&&&` and `|||`, a sibling short-circuiting can kill an unforced read or write before or mid-flight, so **even a single** unforced `writesExternal` or `readsOrderDependentExternal` anywhere in $\text{DemandCone}(e_i)$ is forbidden — backward demand tracing (`O(V + E)` memoized) stops **only** at strict pre-evaluation boundaries: strict function/wave/generation inputs, or bindings explicitly sequenced and forced **prior to the `&&&`/`|||` expression itself** via `@after(...)` (`local x = readPort(); local y = @after(x) readPort(); @after(y) (f(x) &&& f(y))`). Every expression and unforced binding in $\text{DemandCone}(e_i)$ **MUST** satisfy both rules below:

@@ -37,29 +37,31 @@ local scale_factor() -> int = 2;
 pair(n: int) -> (int, int) = (n + 1, n + 2);
 
 // Form 2 record block: `h` is private; `.a` and `.b` expose fields on the returned record.
-mk_pair(n: int) = {
-    h = n * scale_factor();
-    .a = h;
-    .b: int = h + 1;
-};
+mk_pair(n: int) {
+  h = n * scale_factor();
+  .a = h;
+  .b: int = h + 1;
+}
 
 // Mixed local/exposed comma, tuple, and record destructuring inside a Form 2 block.
-combine(n: int) = {
-    .p, q = pair(n);
-    (.r, s) = pair(q);
-    .(u, v) = pair(s);
-    { a: .rx, b: ry } = mk_pair(n);
-    .{ a, b } = mk_pair(u);
-    .total = p + r + u + v + rx + ry + a + b;
-};
+combine(n: int) {
+  .p, q = pair(n);
+  (.r, s) = pair(q);
+  .(u, v) = pair(s);
+  { a: .rx, b: ry } = mk_pair(n);
+  .{ a, b } = mk_pair(u);
+  .total = p + r + u + v + rx + ry + a + b;
+}
 
 // Form 3 bare-return function consuming Form 2 records with zero `local` boilerplate.
 main() -> int {
-    w = combine(3);
-    s = { .v = w.total + 7 };         // single-binding Form 2 block shorthand
-    { v } = s;
-    _ = v;                            // explicit discard suppresses W_UNUSED_VALUE
-    v
+  w = combine(3);
+  s = {
+    .v = w.total + 7;
+  };  // single-binding Form 2 block shorthand
+  { v } = s;
+  _ = v;  // explicit discard suppresses W_UNUSED_VALUE
+  v
 }
 ```
 
@@ -91,40 +93,42 @@ Reads inside the same block always use un-dotted `x` (never `.x`). Suppress inte
 
 ```zed
 // Brace-less `if..then..else` expression chain mapping any int into four sign/magnitude buckets.
-sign_bucket(x: int) -> int =
-    if x < 0 then -1
-    else if x == 0 then 0
-    else if x > 10 then 2 else 1;
+sign_bucket(x: int) -> int = if x < 0 then -1 else if x == 0 then 0 else if x > 10 then 2 else 1;
 
 // Nested Form 2 `if`: `base` stays private while all reachable arms lift identical fields `{ a, b }`.
 pick_fields(c1: bool, c2: bool) = if c1 {
-    base = 2;
-    if c2 {
-        .a = base + 1;
-        .b = base * 3;
-    } else {
-        .a = base * 4;
-        .b = 5;
-    }
+  base = 2;
+  if c2 {
+    .a = base + 1;
+    .b = base * 3;
+  } else {
+    .a = base * 4;
+    .b = 5;
+  }
 } else {
-    .a = 7;
-    .b = 8;
+  .a = 7;
+  .b = 8;
 };
 
 // Form 1 bare-expr `if` returning union `int | #neg`, plus Form 2 discriminated record union.
-describe(x: int) -> int | #neg =
-    if x < 0 { #neg } else if x == 0 { 0 } else { x * 2 };
+describe(x: int) -> int | #neg = if x < 0 { #neg } else if x == 0 { 0 } else { x * 2 };
 
-tagged(c: bool) = if c { .tag = 1; .val = 33; } else { .tag = 2; .val = "txt"; };
+tagged(c: bool) = if c {
+  .tag = 1;
+  .val = 33;
+} else {
+  .tag = 2;
+  .val = "txt";
+};
 
 // Consume Form 2 lifted records and narrow both `#neg` and tagged record unions exhaustively.
 main() -> int {
-    r = pick_fields(true, false);
-    d = describe(4);
-    n = match d { #neg -> 0, v -> v };
-    t = tagged(true);
-    k = match t { { tag: 1, val: x } -> x, { tag: 2, val: _ } -> 0 };
-    sign_bucket(-3) + r.a + r.b + n + k
+  r = pick_fields(true, false);
+  d = describe(4);
+  n = match d { #neg -> 0, v -> v };
+  t = tagged(true);
+  k = match t { { tag: 1, val: x } -> x, { tag: 2, val: _ } -> 0 };
+  sign_bucket(-3) + r.a + r.b + n + k
 }
 ```
 
@@ -148,7 +152,7 @@ f(c: bool) = if c { .a = 1; } else { 0 };                                    // 
 step_add(positional base: int, step: int = 1) -> int = base + step;
 
 // Curried function returning a closure `(int) -> int`.
-make_adder(k: int) -> (int -> int) = x -> k + x;
+make_adder(k: int) -> int -> int = x -> k + x;
 
 apply_twice(x: int, f: int -> int) -> int = f(f(x));
 
@@ -156,13 +160,13 @@ apply_twice(x: int, f: int -> int) -> int = f(f(x));
 fact(n: int[0..=20]) -> int = if n <= 1 then 1 else n * fact(n - 1);
 
 main() -> int {
-    step = 4;
-    a = step_add(10, step:);          // canonical punning (`step: step` -> `step:`)
-    b = 5.step_add(step: 3);          // UFCS (`step_add(5, step: 3)`)
-    add10 = make_adder(10);           // curried closure `(int) -> int`
-    c = apply_twice(1, add10);
-    d = apply_twice(2, x -> x * 3);   // inline lambda
-    a + b + c + d + fact(5)
+  step = 4;
+  a = step_add(10, step:);  // canonical punning (`step: step` -> `step:`)
+  b = 5.step_add(step: 3);  // UFCS (`step_add(5, step: 3)`)
+  add10 = make_adder(10);  // curried closure `(int) -> int`
+  c = apply_twice(1, add10);
+  d = apply_twice(2, x -> x * 3);  // inline lambda
+  a + b + c + d + fact(5)
 }
 ```
 
@@ -187,16 +191,13 @@ type Byte = int[0..=255];
 type Scalar = int[0..=0xD7FF, 0xE000..=0x10FFFF];
 
 // Structural record with one unit-private field (`local`) and two statically bounded fields.
-struct Config {
-    local secret_tag: int,
-    port: int[1..=65535],
-    retries: int[0..=10],
-}
+struct Config { local secret_tag: int, port: int[1..=65535], retries: int[0..=10] }
 
 // Multi-range membership set folded at compile time into bitmasks / binary search.
 ESCAPE_SET = IntervalSet([0..<32, 92, 127, 128..=159]);
 
 needs_escape(cp: Scalar) -> bool = cp is int[0..<32, 92, 127, 128..=159];
+
 in_escape_set(cp: int) -> bool = cp in ESCAPE_SET;
 
 // Bounded domain `Nibble` lets arithmetic map 0..=15 to lowercase ASCII hex byte without catch-alls.
@@ -204,14 +205,14 @@ nibble_to_ascii(n: Nibble) -> Byte = if n < 10 then 48 + n else 87 + n;
 
 // Bind bounded field into a local so occurrence narrowing proves `r + 1` stays within `0..=10`.
 bump_retries(c: Config) -> Config {
-    r = c.retries;
-    if r < 10 then c with { retries = r + 1 } else c
+  r = c.retries;
+  if r < 10 then c with { retries = r + 1 } else c
 }
 
 main() -> int {
-    cfg = bump_retries(Config(secret_tag: 7, port: 8080, retries: 2));
-    c1 = if needs_escape(92) && in_escape_set(10) && (65 not in ESCAPE_SET) then 1 else 0;
-    c1 + nibble_to_ascii(10) + cfg.retries
+  cfg = bump_retries(Config(secret_tag: 7, port: 8080, retries: 2));
+  c1 = if needs_escape(92) && in_escape_set(10) && 65 not in ESCAPE_SET then 1 else 0;
+  c1 + nibble_to_ascii(10) + cfg.retries
 }
 ```
 
@@ -235,6 +236,7 @@ my_hex_lut(n: int[0..=15]) -> Utf8String = "0123456789abcdef".char_at(n);
 
 // ✓ IDIOMATIC: prefer shared bounded prelude helpers directly
 format_byte(b: int[0..=255]) -> Utf8String = byte_to_hex(b);
+
 format_count(n: int) -> Utf8String = int_to_dec(n);
 ```
 
@@ -249,23 +251,17 @@ format_count(n: int) -> Utf8String = int_to_dec(n);
 // Closed 3-value domain: exhaustive `match` needs zero `_ ->` catch-all.
 type Tri = int[-1..=1];
 
-tri_score(t: Tri) -> int = match t {
-    -1 -> 10,
-    0 -> 20,
-    1 -> 30,
-};
+tri_score(t: Tri) -> int = match t { -1 -> 10, 0 -> 20, 1 -> 30 };
 
 // Failure bubbles into return union (`#outOfBounds`) vs. handled locally (`else #divByZero -> 0`).
 lookup_or_bubble(xs: [int], i: int) -> int | #outOfBounds = xs[i];
-safe_ratio(a: int, b: int) -> int = (a div b) else #divByZero -> 0;
+
+safe_ratio(a: int, b: int) -> int = a div b else #divByZero -> 0;
 
 // Handle `#outOfBounds` before the value binder so `n` narrows strictly to `int`.
 main() -> int {
-    v = match lookup_or_bubble([4, 8, 12], 1) {
-        #outOfBounds -> 0,
-        n -> n,
-    };
-    tri_score(1) + v + safe_ratio(20, 0)
+  v = match lookup_or_bubble([4, 8, 12], 1) { #outOfBounds -> 0, n -> n };
+  tri_score(1) + v + safe_ratio(20, 0)
 }
 ```
 
@@ -287,27 +283,29 @@ step(x: int) -> (int, int) = (x * 2, x + 3);
 
 // Form 3 loop summing even indices `0..<n`; odd iterations carry `acc` forward automatically.
 sum_evens(n: int) -> int = loop i {
-    initial acc = 0;
-    while i < n;
-    if i mod 2 == 0 {
-        acc' = acc + i;
-    };
-    acc
+  initial acc = 0;
+  while i < n;
+  if i mod 2 == 0 {
+    acc' = acc + i;
+  };
+  acc
 };
 
 // Form 2 loop exposing `.total` while keeping `cur` private; early exit via `break` at `i == 3`.
 sum_record(n: int) = loop i {
-    initial .total = 0;
-    initial cur = 1;
-    while i < n;
-    if i == 3 { break; };
-    total' = total + cur;
-    _, cur' = step(cur);              // discard doubled value, advance only `cur'`
+  initial .total = 0;
+  initial cur = 1;
+  while i < n;
+  if i == 3 {
+    break;
+  };
+  total' = total + cur;
+  _, cur' = step(cur);  // discard doubled value, advance only `cur'`
 };
 
 main() -> int {
-    r = sum_record(6);
-    sum_evens(6) + r.total
+  r = sum_record(6);
+  sum_evens(6) + r.total
 }
 ```
 
@@ -329,18 +327,17 @@ f() -> int = loop i { initial x = 0; while i < 3; .x' = x + 1; x };
 
 ```zed
 // Declarative pipeline: square elements, extract ordered values, compute running prefix sums.
-prefix_squares() -> [int] =
-    [1, 2, 3, 4].map(v -> v * v).orderedValues.scan(0, (a, b) -> a + b);
+prefix_squares() -> [int] = [1, 2, 3, 4].map(v -> v * v).orderedValues.scan(0, (a, b) -> a + b);
 
 main() -> int {
-    // Comprehension (`for`) builds a dense table; `Map()` handles sparse key-value lookups.
-    sq = for i in 0..<4 { i * i };
-    ps = prefix_squares();
-    m: int ->? int = Map();
-    m1 = m.set(1, 10).set(2, 20);
-    // Explicitly handle `#notFound` and `#outOfBounds` atoms at collection read sites.
-    got = m1.get(2) else #notFound -> 0;
-    (sq[3] else #outOfBounds -> 0) + (ps[3] else #outOfBounds -> 0) + got
+  // Comprehension (`for`) builds a dense table; `Map()` handles sparse key-value lookups.
+  sq = for i in 0..<4 { i * i };
+  ps = prefix_squares();
+  m: int ->? int = Map();
+  m1 = m.set(1, 10).set(2, 20);
+  // Explicitly handle `#notFound` and `#outOfBounds` atoms at collection read sites.
+  got = m1.get(2) else #notFound -> 0;
+  (sq[3] else #outOfBounds -> 0) + (ps[3] else #outOfBounds -> 0) + got
 }
 ```
 
@@ -357,29 +354,26 @@ main() -> int {
 ```zed
 // Branchless SWAR 8-bit popcount (exact for all `x: int[0..=255]`, result in `0..=8`).
 popcount_swar8(x: int[0..=255]) -> int {
-    // Sum adjacent 1-bit pairs (mask 0x55 = 85), then 2-bit pairs (mask 0x33 = 51), then nibbles.
-    a = x - bitAnd(shr(x, 1), 85);
-    b = bitAnd(a, 51) + bitAnd(shr(a, 2), 51);
-    bitAnd(b + shr(b, 4), 15)
+  // Sum adjacent 1-bit pairs (mask 0x55 = 85), then 2-bit pairs (mask 0x33 = 51), then nibbles.
+  a = x - bitAnd(shr(x, 1), 85);
+  b = bitAnd(a, 51) + bitAnd(shr(a, 2), 51);
+  bitAnd(b + shr(b, 4), 15)
 }
 
 // Portable 8-bit shift-and-count loop (mathematically identical to `popcount_swar8` on `0..=255`).
 popcount_loop8(x: int[0..=255]) -> int = loop i {
-    initial acc = 0;
-    while i < 8;
-    acc' = acc + bitAnd(shr(x, i), 1);
-    acc
+  initial acc = 0;
+  while i < 8;
+  acc' = acc + bitAnd(shr(x, i), 1);
+  acc
 };
 
 // Target-adaptive dispatch verified equivalent across both distinct implementations.
-bit_weight(x: int[0..=255]) -> int =
-    @equivalent if target::has_intrinsic("bit.popcount") {
-        popcount_swar8(x)
-    } else {
-        popcount_loop8(x)
-    };
+bit_weight(x: int[0..=255]) -> int = @equivalent if target::has_intrinsic("bit.popcount") {
+  popcount_swar8(x)
+} else { popcount_loop8(x) };
 
-main() -> int = bit_weight(181);      // 181 = 0b10110101 -> 5 set bits
+main() -> int = bit_weight(181);  // 181 = 0b10110101 -> 5 set bits
 ```
 
 ## 10. Capabilities, Ports, Units, Formatting (`110`-Col), & Checklist ([`03-06 §6.1–§6.11`](./03-core-calculus-and-semantics/06-ports-capabilities-and-units.md#61-ports-purity-commit-strength-and-the-determinism-contract), [`02-03 §6`](./02-lexical-and-syntax/03-canonical-formatting.md#6-opinionated-non-configurable-layout-zedc---format--zedc-fmt), [`06-01 §1.1`](./06-tooling-and-architecture/01-tooling-and-ide.md#11-the-zedc-command-line-interface-and-build-modes))
@@ -391,12 +385,14 @@ main() -> int = bit_weight(181);      // 181 = 0b10110101 -> 5 set bits
 ```zed
 // Form 0 effect-only helper taking explicit capability handle `m`; zero ambient I/O.
 log_msg(m, flag: bool, msg: Utf8String) {
-    if flag { m.stdout <- msg; };
+  if flag {
+    m.stdout <- msg;
+  };
 }
 
 // Capability port enters at `main(m)` and flows explicitly into effectful helpers.
 main(m) {
-    log_msg(m, true, "ok\n");
+  log_msg(m, true, "ok\n");
 }
 ```
 
@@ -404,8 +400,8 @@ main(m) {
 // (pending: R9-05/aot-cli-stdio)
 // Canonical standalone CLI entry point receiving argv + raw UTF-8 stdout capability port.
 main(m: MainArgs) {
-    raw_n = m.args[1] else #outOfBounds -> "10";
-    m.stdout <- raw_n;
+  raw_n = m.args[1] else #outOfBounds -> "10";
+  m.stdout <- raw_n;
 }
 ```
 

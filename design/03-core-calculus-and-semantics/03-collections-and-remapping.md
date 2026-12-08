@@ -241,7 +241,9 @@ over loose failure atoms. If `m : K ->? (V | #err)` contains failure atoms and
 
 ```zed
 good = xs.where(v -> !(v is #atom));
-bad  = xs.where(v -> v is #atom);
+
+bad = xs.where(v -> v is #atom);
+
 total = good >< ((+), 0);
 ```
 
