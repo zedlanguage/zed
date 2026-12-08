@@ -4,6 +4,7 @@ This directory contains the authoritative specification and implementation archi
 
 Every document in this specification is synchronized with the executable artifacts in this repository:
 
+- **LLM & Quick-Reference Authoring Prompt (Post-`R9-04` Idiomatic Zed):** [`ZED_AUTHORING_PROMPT.md`](ZED_AUTHORING_PROMPT.md)
 - **Normative PEG Grammars:** [`../zed/grammar/lexical.peg`](../zed/grammar/lexical.peg), [`../zed/grammar/syntax.peg`](../zed/grammar/syntax.peg), and [`../zed/grammar/notation.peg`](../zed/grammar/notation.peg)
 - **Standard Prelude (in Zed):** [`../zed/prelude/core.zed`](../zed/prelude/core.zed) and [`../zed/prelude/math.zed`](../zed/prelude/math.zed)
 - **Reference Corpus (31 End-to-End Programs):** [`../zed/corpus/`](../zed/corpus/)
@@ -109,6 +110,7 @@ Developer and agent tooling, 3-stage bootstrap, compiler workspace architecture,
 
 ## Suggested Reading Orders
 
+- **Authoring idiomatic Zed (human or LLM system prompt):** [`ZED_AUTHORING_PROMPT.md`](ZED_AUTHORING_PROMPT.md) → drill down into linked chapters as needed.
 - **Learning Zed as a programmer:** [I.1](01-philosophy-and-overview/01-design-philosophy.md) → [I.2](01-philosophy-and-overview/02-language-overview.md) → [II.1](02-lexical-and-syntax/01-lexical-structure.md) → [II.2](02-lexical-and-syntax/02-grammar-and-surface.md) → [III.3](03-core-calculus-and-semantics/03-collections-and-remapping.md) → [IV.3](04-type-system-and-verification/03-checking-and-narrowing.md).
 - **Implementing a compiler layer (`R0`–`R9`):** [VI.3](06-tooling-and-architecture/03-compiler-architecture.md) → [`../docs/plan_dag.md`](../docs/plan_dag.md) → [`../RUST_STANDARDS.md`](../RUST_STANDARDS.md) → the target Part (II, III, IV, or V) → [VI.4](06-tooling-and-architecture/04-consistency-and-invariants.md).
 - **Auditing semantics, safety, and verification:** [I.1](01-philosophy-and-overview/01-design-philosophy.md) → [III.1](03-core-calculus-and-semantics/01-kernel-calculus.md) → [IV.1](04-type-system-and-verification/01-set-theoretic-types.md)–[IV.6](04-type-system-and-verification/06-contracts-and-proofs.md) → [V.3](05-compilation-and-runtime/03-optimization-and-certs.md).

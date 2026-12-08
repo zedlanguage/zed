@@ -28,7 +28,9 @@ JIT == standalone stripped AOT ELF) and `O(n log n)` scaling verification.
 Live milestone progress is tracked in [`docs/plan_dag.md`](docs/plan_dag.md)
 (viewable interactively via [`make-no-mistakes`](https://github.com/zedlanguage/make-no-mistakes)).
 The complete, self-contained language specification lives in
-[`design/README.md`](design/README.md), and the workspace architecture,
+[`design/README.md`](design/README.md) (with a dense, copy-paste-ready LLM
+authoring prompt in [`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md)),
+and the workspace architecture,
 build order (`R0`–`R9`), verification discipline, and engineering standards
 are documented in the **[Engineering Zed](https://github.com/zedlanguage/zed/wiki/Engineering-Zed)**
 wiki page (with full coding rules in [`RUST_STANDARDS.md`](RUST_STANDARDS.md)).
@@ -38,7 +40,7 @@ wiki page (with full coding rules in [`RUST_STANDARDS.md`](RUST_STANDARDS.md)).
 ## Repository Layout
 
 - [`crates/`](crates/) — 22 modular Rust crates in a strictly acyclic 5-layer DAG (see [Engineering Zed](https://github.com/zedlanguage/zed/wiki/Engineering-Zed) for the full layer map)
-- [`design/`](design/README.md) — complete 7-part language specification and compiler architecture
+- [`design/`](design/README.md) — complete 7-part language specification, compiler architecture, and the concise LLM authoring prompt ([`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md))
 - [`docs/`](docs/) — live milestone DAG ([`docs/plan_dag.md`](docs/plan_dag.md)) and project artwork
 - [`verify/lean/`](verify/lean/) — machine-checked Lean 4 (`--trust=0`) soundness proofs for certificate verification
 - [`zed/grammar/`](zed/grammar/) — PEG lexical, surface syntax, and notation grammars
