@@ -4,16 +4,13 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::Hasher;
 use zed_intern::Interner;
 use zed_syntax::ast::{
-    AstArena, BindTarget, BoundaryItem, Decl, DeclId, Expr, ExprId, IndexKey, PatId, Stmt, StmtId,
+    AstArena, BindTarget, BoundaryItem, Decl, DeclId, Expr, ExprId, IndexKey, PatId,
 };
 
 use super::super::call_loc_hash::{HashCtx, HashTask, PlannedStmt, plan_bind_stmt};
-use super::super::call_loc_hash_ast::{
-    has_annot, hash_top_indexed_header, hash_top_push_header, hash_top_struct_header, peel_annots,
-};
+use super::super::call_loc_hash_ast::{has_annot, peel_annots};
 use super::effect::{EffFrame, classify_local_rhs_callable, eval_lambda_body_effect};
 use super::effect_scope::{bind_pat_unknown, for_each_pat_binder, push_stmt_expr_list};
 use super::env::{
@@ -94,7 +91,9 @@ fn push_match_else_cb_frames(expr: &Expr, stack: &mut Vec<CbFrame>) -> bool {
             stack.push(CbFrame::Expr(*expr));
             true
         }
-        Expr::Annotated { expr, .. } | Expr::WithFacet { base: expr, .. } => {
+        Expr::Annotated { expr, .. }
+        | Expr::WithFacet { base: expr, .. }
+        | Expr::Without { base: expr, .. } => {
             stack.push(CbFrame::Expr(*expr));
             true
         }
@@ -294,8 +293,7 @@ pub(super) fn step_scoped_decl_stmt(
         Some(Decl::Function { name, .. } | Decl::Method { name, .. }) => {
             let is_diag =
                 has_annot(&annots, interner, "diagnostic") || has_annot(&annots, interner, "log");
-            let (_, is_impure) = env.eval_nested_fn_flags(interner, inner, is_diag);
-            env.set_local_diag(*name, is_diag, false, is_impure);
+            let _ = env.bind_nested_fn(interner, *name, inner, is_diag, is_diag);
             push_stmt_expr_list(&annot_exprs, check_control, in_loop, frames, vals);
         }
         Some(Decl::Bind { targets, value, .. }) => {
@@ -320,7 +318,7 @@ pub(super) fn step_scoped_decl_stmt(
             push_stmt_expr_list(&annot_exprs, check_control, in_loop, frames, vals);
         }
         Some(Decl::Struct { name, .. }) => {
-            env.bind_struct(*name, inner);
+            env.bind_struct(interner, *name, inner);
             push_stmt_expr_list(&annot_exprs, check_control, in_loop, frames, vals);
         }
         Some(Decl::Expr(e)) => {
@@ -364,23 +362,23 @@ pub(in super::super) fn plan_nested_decl_stmt(hctx: &mut HashCtx<'_>, did: DeclI
             }
         }
         Some(Decl::Function { name, .. } | Decl::Method { name, .. }) => {
-            let (_, is_impure) = hctx
-                .env
-                .eval_nested_fn_flags(hctx.interner, inner, is_annot_diag);
-            let erasable_diag = is_annot_diag && !is_impure && annot_tasks.is_empty();
-            hctx.env
-                .set_local_diag(*name, is_annot_diag, false, is_impure);
+            let (_, is_impure) =
+                hctx.env
+                    .bind_nested_fn(hctx.interner, *name, inner, is_annot_diag, false);
+            let has_impure_def = hctx.env.decl_has_any_impure_param_default(inner);
+            let erasable_diag =
+                is_annot_diag && !is_impure && !has_impure_def && annot_tasks.is_empty();
             if !erasable_diag {
                 annot_tasks.push(HashTask::NestedFn(inner));
             }
             PlannedStmt {
                 tasks: annot_tasks,
-                binds: vec![HashTask::BindNestedFn(*name, is_annot_diag, is_impure)],
+                binds: vec![HashTask::BindNestedFn(*name, inner, is_annot_diag)],
                 bind_first: true,
             }
         }
         Some(Decl::Struct { name, .. }) => {
-            hctx.env.bind_struct(*name, inner);
+            hctx.env.bind_struct(hctx.interner, *name, inner);
             annot_tasks.push(HashTask::NestedDecl(inner));
             PlannedStmt {
                 tasks: annot_tasks,
@@ -411,40 +409,6 @@ pub(in super::super) fn plan_nested_decl_stmt(hctx: &mut HashCtx<'_>, did: DeclI
     }
 }
 
-/// Hashes a nested `Decl::{Struct, IndexedDef, Push}` or `Stmt::IndexedDef`
-/// into `h` and pushes its child expressions onto `stack`.
-pub(in super::super) fn step_hash_nested_decl(
-    h: &mut Hasher,
-    ast: &AstArena,
-    interner: &Interner,
-    inner_id: DeclId,
-    stack: &mut Vec<HashTask>,
-) {
-    let mut exprs = Vec::new();
-    match ast.decl(inner_id) {
-        Some(Decl::Struct { name, fields, .. }) => {
-            h.write_tag(47);
-            hash_top_struct_header(h, *name, fields, interner, &mut exprs);
-        }
-        Some(Decl::IndexedDef {
-            name,
-            keys,
-            value,
-            boundaries,
-            ..
-        }) => {
-            h.write_tag(48);
-            hash_top_indexed_header(h, *name, keys, *value, boundaries, interner, &mut exprs);
-        }
-        Some(Decl::Push { target, value }) => {
-            h.write_tag(49);
-            hash_top_push_header(h, target, *value, interner, &mut exprs);
-        }
-        _ => return,
-    }
-    stack.extend(exprs.into_iter().rev().map(HashTask::Expr));
-}
-
 /// Returns `true` when argument `idx` of HOF `hof_name` occupies callback
 /// position (covering both 2-callback `rekey`/`reindex` and tail callbacks).
 pub(super) fn is_hof_cb_arg_pos(
@@ -464,33 +428,4 @@ pub(super) fn is_hof_cb_arg_pos(
         "init" | "initial" | "acc" | "seed" | "default" | "start" | "count" | "n" => false,
         _ => matches!(hof_name, "rekey" | "reindex") || idx == last_idx,
     }
-}
-
-/// Hashes a local `Stmt::IndexedDef` or `Stmt::Push` into `h`.
-pub(in super::super) fn step_hash_stmt_decl(
-    h: &mut Hasher,
-    ast: &AstArena,
-    interner: &Interner,
-    sid: StmtId,
-    stack: &mut Vec<HashTask>,
-) {
-    let mut exprs = Vec::new();
-    match ast.stmt(sid) {
-        Some(Stmt::IndexedDef {
-            name,
-            keys,
-            value,
-            boundaries,
-            ..
-        }) => {
-            h.write_tag(50);
-            hash_top_indexed_header(h, *name, keys, *value, boundaries, interner, &mut exprs);
-        }
-        Some(Stmt::Push { target, value }) => {
-            h.write_tag(51);
-            hash_top_push_header(h, target, *value, interner, &mut exprs);
-        }
-        _ => return,
-    }
-    stack.extend(exprs.into_iter().rev().map(HashTask::Expr));
 }

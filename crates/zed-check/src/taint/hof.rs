@@ -1,6 +1,6 @@
 //! Higher-order collection combinators, infix callable evaluation, named-argument
-//! parameter mapping, local closure/sink alias tracking, and punned identifier
-//! taint lookup (`design/04-04 §6.1`).
+//! parameter mapping, local/top-level closure/sink alias tracking, and punned
+//! identifier taint lookup (`design/04-04 §6.1`, `R6-R9-U4`).
 
 #![forbid(unsafe_code)]
 
@@ -13,9 +13,10 @@ use zed_syntax::ast::{CallArg, ExprId};
 
 use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
-use super::closure_env::{ClosureEnvMap, HofCallback, PathClosureEnv};
-use super::hof_carry::{combine_hof_value, hof_callback_arg_taints, hof_callback_pmask};
+use super::closure_env::{ClosureEnvMap, EnvId, HofCallback};
+use super::hof_carry::{HofCbCtx, combine_hof_value, hof_callback_arg_taints, hof_callback_pmask};
 use super::lattice::TaintSet;
+use super::outer_calls::CallChainMap;
 use super::param_flow::ParamPathBind;
 use super::sink_unresolved::resolve_pun_def;
 use super::sinks::TaintViolation;
@@ -30,12 +31,13 @@ impl TaintBuilder<'_> {
         &mut self,
         call_eid: ExprId,
         mname: &str,
-        recv_val: TaintVal,
+        recv_val: &TaintVal,
         args: &[CallArg],
         arg_vals: &[TaintVal],
         in_cs: bool,
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
+        call_chains: &CallChainMap,
         expr_vals: &DenseMap<u32, TaintVal>,
         closure_envs: &ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
@@ -51,19 +53,24 @@ impl TaintBuilder<'_> {
             param_paths,
             expr_vals,
         );
-        let extra_val = arg_vals
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| !cb_indices.contains(&i) && !param_cb_indices.contains(&i))
-            .fold(TaintVal::CLEAN, |acc, (_, &v)| acc.join(v));
+        let mut extra_val = TaintVal::CLEAN;
+        for (i, v) in arg_vals.iter().enumerate() {
+            if !cb_indices.contains(&i) && !param_cb_indices.contains(&i) {
+                extra_val.join_in_place(v);
+            }
+        }
         let cb_arg_taints = hof_callback_arg_taints(mname, recv_val.val, extra_val.effective());
         let carried_secret = recv_val.secret.join(extra_val.secret);
 
         if cb_targets.is_empty() {
-            return arg_vals.iter().copied().fold(recv_val, TaintVal::join);
+            let mut out = recv_val.clone();
+            for av in arg_vals {
+                out.join_in_place(av);
+            }
+            return out;
         }
-        let mut joined: Option<TaintVal> = None;
-        for (arg_pos, target) in cb_targets {
+        let mut out = TaintVal::CLEAN;
+        for (idx, (arg_pos, target)) in cb_targets.into_iter().enumerate() {
             let res = self.eval_single_hof_target(
                 call_eid,
                 mname,
@@ -72,20 +79,24 @@ impl TaintBuilder<'_> {
                 args,
                 arg_vals,
                 recv_val,
-                extra_val,
+                &extra_val,
                 &cb_arg_taints,
                 carried_secret,
                 in_cs,
                 summaries,
                 param_paths,
+                call_chains,
                 expr_vals,
                 closure_envs,
                 violations.as_deref_mut(),
             );
-            joined = Some(joined.map_or(res, |acc| acc.join(res)));
+            if idx == 0 {
+                out = res;
+            } else {
+                out.join_in_place(&res);
+            }
         }
-        let mut out = joined.unwrap_or(recv_val);
-        out.param_mask |= param_cb_pmask;
+        out.param_mask.union_assign(&param_cb_pmask);
         out
     }
 
@@ -101,26 +112,27 @@ impl TaintBuilder<'_> {
         target: HofCallback,
         args: &[CallArg],
         arg_vals: &[TaintVal],
-        recv_val: TaintVal,
-        extra_val: TaintVal,
+        recv_val: &TaintVal,
+        extra_val: &TaintVal,
         cb_arg_taints: &[TaintSet],
         carried_secret: TaintSet,
         in_cs: bool,
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
+        call_chains: &CallChainMap,
         expr_vals: &DenseMap<u32, TaintVal>,
         closure_envs: &ClosureEnvMap,
         violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let arg_label = args.get(arg_pos).and_then(|a| a.label);
         let arg_expr = args.get(arg_pos).and_then(|a| a.value);
-        let arg_val = arg_vals.get(arg_pos).copied().unwrap_or(TaintVal::CLEAN);
+        let arg_val = arg_vals.get(arg_pos).unwrap_or(&TaintVal::CLEAN);
         let pun_env = arg_expr
             .is_none()
             .then(|| {
                 args.get(arg_pos)
                     .and_then(|a| resolve_pun_def(self.resolved, call_eid, arg_pos, a))
-                    .and_then(|d| closure_envs.local_env.get(&d))
+                    .and_then(|d| self.lookup_closure_env(closure_envs, None, Some(d)))
             })
             .flatten();
         match target {
@@ -137,27 +149,25 @@ impl TaintBuilder<'_> {
                 nid,
                 lam_eid,
                 arg_span,
-            } => self.eval_hof_node_cb(
-                mname,
-                arg_pos,
-                arg_label,
-                arg_expr,
-                pun_env,
-                arg_val,
-                nid,
-                lam_eid,
-                arg_span,
-                recv_val,
-                extra_val,
-                cb_arg_taints,
-                carried_secret,
-                in_cs,
-                summaries,
-                param_paths,
-                expr_vals,
-                closure_envs,
-                violations,
-            ),
+            } => {
+                let ctx = HofCbCtx {
+                    mname,
+                    recv_val,
+                    extra_val,
+                    cb_arg_taints,
+                    carried_secret,
+                    in_cs,
+                    summaries,
+                    param_paths,
+                    call_chains,
+                    expr_vals,
+                    closure_envs,
+                };
+                self.eval_hof_node_cb(
+                    &ctx, arg_pos, arg_label, arg_expr, pun_env, arg_val, nid, lam_eid, arg_span,
+                    violations,
+                )
+            }
         }
     }
 
@@ -167,67 +177,59 @@ impl TaintBuilder<'_> {
     )]
     fn eval_hof_node_cb(
         &mut self,
-        mname: &str,
+        ctx: &HofCbCtx<'_>,
         arg_pos: usize,
         arg_label: Option<SymId>,
         arg_expr: Option<ExprId>,
-        explicit_env: Option<&PathClosureEnv>,
-        arg_val: TaintVal,
+        explicit_env: Option<EnvId>,
+        arg_val: &TaintVal,
         nid: usize,
         lam_eid: Option<ExprId>,
         arg_span: Span,
-        recv_val: TaintVal,
-        extra_val: TaintVal,
-        cb_arg_taints: &[TaintSet],
-        carried_secret: TaintSet,
-        in_cs: bool,
-        summaries: &[TaintSummary],
-        param_paths: &FastHashMap<DefId, ParamPathBind>,
-        expr_vals: &DenseMap<u32, TaintVal>,
-        closure_envs: &ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let cb = self.prepare_hof_node_cb(
             nid,
             lam_eid,
             arg_span,
-            [recv_val, extra_val],
-            cb_arg_taints,
-            summaries,
+            [ctx.recv_val, ctx.extra_val],
+            ctx.cb_arg_taints,
+            ctx.summaries,
             violations.as_deref_mut(),
         );
         let outer_ret = self.eval_hof_outer_calls_if_any(
             nid,
-            mname,
+            ctx.mname,
             arg_expr,
             explicit_env,
             arg_span,
-            recv_val,
-            extra_val,
-            in_cs,
-            summaries,
-            param_paths,
-            expr_vals,
-            closure_envs,
+            ctx.recv_val,
+            ctx.extra_val,
+            ctx.in_cs,
+            ctx.summaries,
+            ctx.param_paths,
+            ctx.call_chains,
+            ctx.expr_vals,
+            ctx.closure_envs,
             violations.as_deref_mut(),
         );
         if cb.is_sanitizer {
             return self.eval_hof_sanitizer_cb(
-                mname,
+                ctx.mname,
                 arg_pos,
                 arg_label,
                 nid,
                 cb,
-                recv_val,
-                extra_val,
-                cb_arg_taints,
-                carried_secret.join(outer_ret.secret),
-                in_cs,
+                ctx.recv_val,
+                ctx.extra_val,
+                ctx.cb_arg_taints,
+                ctx.carried_secret.join(outer_ret.secret),
+                ctx.in_cs,
                 violations.is_some(),
             );
         }
         self.finish_hof_non_sanitizer_cb(
-            mname,
+            ctx.mname,
             arg_pos,
             arg_label,
             arg_expr,
@@ -236,13 +238,13 @@ impl TaintBuilder<'_> {
             nid,
             &cb,
             arg_span,
-            recv_val,
-            extra_val,
-            cb_arg_taints,
-            carried_secret,
-            closure_envs,
+            ctx.recv_val,
+            ctx.extra_val,
+            ctx.cb_arg_taints,
+            ctx.carried_secret,
+            ctx.closure_envs,
             violations,
-            outer_ret,
+            &outer_ret,
         )
     }
 
@@ -255,7 +257,7 @@ impl TaintBuilder<'_> {
         nid: usize,
         lam_eid: Option<ExprId>,
         arg_span: Span,
-        flows: [TaintVal; 2],
+        flows: [&TaintVal; 2],
         cb_arg_taints: &[TaintSet],
         summaries: &[TaintSummary],
         violations: Option<&mut Vec<TaintViolation>>,
@@ -268,7 +270,7 @@ impl TaintBuilder<'_> {
             }
         }
         let cb = summaries[nid];
-        self.apply_hof_callback_sink_demands(nid, &cb, flows, cb_arg_taints, arg_span, violations);
+        self.apply_hof_callback_sink_demands(nid, flows, cb_arg_taints, arg_span, violations);
         cb
     }
 
@@ -282,18 +284,18 @@ impl TaintBuilder<'_> {
         arg_pos: usize,
         arg_label: Option<SymId>,
         arg_expr: Option<ExprId>,
-        explicit_env: Option<&PathClosureEnv>,
-        arg_val: TaintVal,
+        explicit_env: Option<EnvId>,
+        arg_val: &TaintVal,
         nid: usize,
         cb: &TaintSummary,
         arg_span: Span,
-        recv_val: TaintVal,
-        extra_val: TaintVal,
+        recv_val: &TaintVal,
+        extra_val: &TaintVal,
         cb_arg_taints: &[TaintSet],
         carried_secret: TaintSet,
         closure_envs: &ClosureEnvMap,
         violations: Option<&mut Vec<TaintViolation>>,
-        outer_ret: TaintVal,
+        outer_ret: &TaintVal,
     ) -> TaintVal {
         if let Some(vs) = violations {
             cb_arg_taints
@@ -301,9 +303,15 @@ impl TaintBuilder<'_> {
                 .enumerate()
                 .for_each(|(p, &a)| self.check_single_param_bound(nid, p, a, arg_span, vs));
         }
-        let cb_out_taint = cb.apply_to_args(cb_arg_taints);
-        let cb_pmask = hof_callback_pmask(mname, cb, recv_val, extra_val);
-        let outer = recv_val.outer.join(extra_val.outer);
+        let ret_mask = &self.node_ret_pmask[nid];
+        let mut cb_out_taint = cb.effective_taint();
+        ret_mask.for_each_bit(|idx| {
+            if let Some(&arg_t) = cb_arg_taints.get(idx) {
+                cb_out_taint = cb_out_taint.join(arg_t);
+            }
+        });
+        let cb_pmask = hof_callback_pmask(mname, ret_mask, recv_val, extra_val);
+        let outer = recv_val.outer.join(&extra_val.outer);
         let mut out = if is_domain_taint_method(mname) {
             self.finish_domain_hof_val(
                 mname,
@@ -353,6 +361,7 @@ impl TaintBuilder<'_> {
         in_cs: bool,
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
+        call_chains: &CallChainMap,
         expr_vals: &DenseMap<u32, TaintVal>,
         closure_envs: &mut ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
@@ -391,12 +400,12 @@ impl TaintBuilder<'_> {
         let mut targets = Vec::new();
         self.resolve_call_nodes(eid, None, &mut targets);
         if targets.is_empty() {
-            return lhs_val.join(rhs_val);
+            return arg_vals[0].join(&arg_vals[1]);
         }
         self.apply_resolved_callees(
             eid,
             None,
-            TaintVal::CLEAN,
+            &TaintVal::CLEAN,
             &targets,
             None,
             &synth_args,
@@ -407,6 +416,7 @@ impl TaintBuilder<'_> {
             in_cs,
             summaries,
             param_paths,
+            call_chains,
             expr_vals,
             closure_envs,
             violations,

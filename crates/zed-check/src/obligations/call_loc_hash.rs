@@ -3,11 +3,13 @@
 
 #![forbid(unsafe_code)]
 
+pub(super) mod defaults;
 pub(super) mod effect;
 pub(super) mod effect_scope;
 pub(super) mod env;
 mod nested;
 pub(super) mod scan;
+mod scan_refs;
 mod scan_step;
 
 use zed_hash::{Digest, Domain, FastHashMap, Hasher};
@@ -20,12 +22,15 @@ use self::effect::{classify_local_rhs_callable, expr_has_non_diag_effect};
 pub(super) use self::env::{
     ScopedDiagEnv, expr_is_tainted, is_diag_push_target, is_primed_loop_push, sym_str,
 };
-use self::nested::{plan_nested_decl_stmt, step_hash_nested_decl, step_hash_stmt_decl};
+use self::nested::plan_nested_decl_stmt;
 pub(super) use self::scan::collect_diag_fn_index;
 pub(super) use super::call_loc_hash_ast::{has_annot, peel_annots};
 use super::call_loc_hash_ast::{
     hash_expr_compound, hash_top_indexed_header, hash_top_push_header, hash_top_struct_header,
     push_scoped_param_hash, step_hash_nested_fn,
+};
+use super::call_loc_nested::{
+    hash_call_args_erasing_call_loc, step_hash_nested_decl, step_hash_stmt_decl,
 };
 
 pub(super) fn write_sym_lit(h: &mut Hasher, tag: u8, s: SymId, interner: &Interner) {
@@ -39,7 +44,7 @@ pub(super) enum HashTask {
     NestedDecl(DeclId),
     StmtDecl(StmtId),
     BindLocal(SymId, bool, bool, bool),
-    BindNestedFn(SymId, bool, bool),
+    BindNestedFn(SymId, DeclId, bool),
     BindStruct(SymId, DeclId),
     EnterScope,
     PopScope,
@@ -148,10 +153,16 @@ fn hash_top_decl(
     if !eff_annots.is_empty() {
         h.write_tag(6);
         h.write_u64(eff_annots.len() as u64);
-        for ae in &eff_annots {
-            hash_expr_erasing_call_loc(h, &mut hctx, *ae);
-        }
+        hash_expr_slice(h, &mut hctx, &eff_annots);
     }
+    let keep_top_fn = |name: SymId| {
+        !(is_diag
+            && eff_annots.is_empty()
+            && !diag_index.impure_diag_fns.contains(&name)
+            && !diag_index
+                .defaults
+                .decl_has_static_impure_param_default(inner))
+    };
     match ast.decl(inner) {
         Some(
             Decl::Function {
@@ -160,7 +171,7 @@ fn hash_top_decl(
             | Decl::Method {
                 name, params, body, ..
             },
-        ) if !(is_diag && eff_annots.is_empty() && !diag_index.impure_diag_fns.contains(name)) => {
+        ) if keep_top_fn(*name) => {
             h.write_tag(1);
             h.write_str(sym_str(interner, *name));
             hash_fn_params_and_body(h, &mut hctx, params, *body);
@@ -172,9 +183,7 @@ fn hash_top_decl(
         Some(Decl::Struct { name, fields, .. }) => {
             let mut exprs = Vec::new();
             hash_top_struct_header(h, *name, fields, interner, &mut exprs);
-            for e in exprs {
-                hash_expr_erasing_call_loc(h, &mut hctx, e);
-            }
+            hash_expr_slice(h, &mut hctx, &exprs);
         }
         Some(Decl::IndexedDef {
             name,
@@ -185,9 +194,7 @@ fn hash_top_decl(
         }) if !is_diag => {
             let mut exprs = Vec::new();
             hash_top_indexed_header(h, *name, keys, *value, boundaries, interner, &mut exprs);
-            for e in exprs {
-                hash_expr_erasing_call_loc(h, &mut hctx, e);
-            }
+            hash_expr_slice(h, &mut hctx, &exprs);
         }
         Some(Decl::Expr(e))
             if !eff_annots.is_empty()
@@ -204,9 +211,7 @@ fn hash_top_decl(
         {
             let mut exprs = Vec::new();
             hash_top_push_header(h, target, *value, interner, &mut exprs);
-            for e in exprs {
-                hash_expr_erasing_call_loc(h, &mut hctx, e);
-            }
+            hash_expr_slice(h, &mut hctx, &exprs);
         }
         _ => {}
     }
@@ -226,6 +231,12 @@ fn hash_fn_params_and_body(h: &mut Hasher, hctx: &mut HashCtx<'_>, params: &[Par
     run_hash_stack(h, hctx, &mut stack);
 }
 
+fn hash_expr_slice(h: &mut Hasher, hctx: &mut HashCtx<'_>, exprs: &[ExprId]) {
+    for &e in exprs {
+        hash_expr_erasing_call_loc(h, hctx, e);
+    }
+}
+
 fn hash_expr_erasing_call_loc(h: &mut Hasher, hctx: &mut HashCtx<'_>, root: ExprId) {
     let mut stack = vec![HashTask::Expr(root)];
     run_hash_stack(h, hctx, &mut stack);
@@ -239,11 +250,13 @@ fn run_hash_stack(h: &mut Hasher, hctx: &mut HashCtx<'_>, stack: &mut Vec<HashTa
             HashTask::BindLocal(sym, is_tainted, is_impure, is_unk) => {
                 hctx.env.set_local_var(sym, is_tainted, is_impure, is_unk);
             }
-            HashTask::BindNestedFn(sym, is_diag, is_impure) => {
-                hctx.env.set_local_diag(sym, is_diag, false, is_impure);
+            HashTask::BindNestedFn(sym, decl_id, is_diag) => {
+                let _ = hctx
+                    .env
+                    .bind_nested_fn(hctx.interner, sym, decl_id, is_diag, false);
             }
             HashTask::BindStruct(sym, decl_id) => {
-                hctx.env.bind_struct(sym, decl_id);
+                hctx.env.bind_struct(hctx.interner, sym, decl_id);
             }
             HashTask::NestedFn(inner_id) => step_hash_nested_fn(
                 h,
@@ -299,15 +312,14 @@ fn step_hash_expr(h: &mut Hasher, hctx: &mut HashCtx<'_>, id: ExprId, stack: &mu
             // Value-position calls are NEVER erased here; diagnostic erasure
             // occurs exclusively in discarded statement position (`plan_block_stmt`).
             h.write_tag(20);
-            let kept: Vec<ExprId> = args
-                .iter()
-                .filter_map(|a| a.value)
-                .filter(|&v| !expr_is_tainted(hctx.ast, v, hctx.interner, &hctx.env.tainted))
-                .collect();
-            h.write_u64(kept.len() as u64);
-            for v in kept.into_iter().rev() {
-                stack.push(HashTask::Expr(v));
-            }
+            hash_call_args_erasing_call_loc(
+                h,
+                hctx.ast,
+                hctx.interner,
+                &hctx.env.tainted,
+                args,
+                stack,
+            );
             stack.push(HashTask::Expr(*callee));
         }
         Expr::Block { stmts, tail } => hash_block_erased(h, hctx, stmts, *tail, stack),
@@ -433,6 +445,7 @@ fn plan_block_stmt(hctx: &mut HashCtx<'_>, sid: StmtId) -> PlannedStmt {
                 bind_first: false,
             }
         }
+        Some(Stmt::Emit { .. }) => PlannedStmt::tasks(vec![HashTask::StmtDecl(sid)]),
         Some(Stmt::Return(es)) => {
             PlannedStmt::tasks(es.iter().copied().map(HashTask::Expr).collect())
         }

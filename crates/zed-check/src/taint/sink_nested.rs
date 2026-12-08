@@ -22,10 +22,6 @@ use super::sink_unresolved::{expr_may_name_direct_sink, resolve_pun_def};
 use super::sink_val::is_non_flow_leaf;
 use super::{merge_u32s, merge_unique, push_unique_str, push_unique_u32};
 
-/// Maximum tracked nested field-path depth (`o.a.b.c...`) to guarantee bounded
-/// `O(1)` path length per expression.
-pub(super) const MAX_FIELD_PATH_DEPTH: usize = 16;
-
 pub(super) type PathSinkMap = IndexedPathMap<String>;
 pub(super) type PathFnMap = IndexedPathMap<u32>;
 
@@ -88,7 +84,7 @@ impl TaintBuilder<'_> {
                         deps.as_deref_mut(),
                     );
                 }
-                FlowWork::PushVal(v) => vals.push(v),
+                FlowWork::PushVal(v) => vals.push(*v),
                 FlowWork::FinishCall { call_eid, callee } => {
                     let cv = vals.pop().unwrap_or_default();
                     self.finish_flow_call(
@@ -234,6 +230,12 @@ impl TaintBuilder<'_> {
             }
             Expr::Record(fields) => self.schedule_record_flow(eid, fields, work, deps),
             Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
+                if let Some(direct) =
+                    self.try_direct_def_field_flow(*receiver, *field, cur_fn_nid, deps)
+                {
+                    vals.push(direct);
+                    return;
+                }
                 let allow_fallback = !self.is_structured_value_expr(*receiver);
                 work.push(FlowWork::FinishField {
                     field: *field,
@@ -300,14 +302,9 @@ impl TaintBuilder<'_> {
                     vals.push(self.flow_from_fn_returns(&cnids));
                 }
             }
-            Expr::InfixCall { op, lhs, rhs } => {
+            Expr::InfixCall { lhs, rhs, .. } => {
                 let mut cnids = Vec::new();
                 self.resolve_call_nodes(eid, None, &mut cnids);
-                if cnids.is_empty()
-                    && let Some(cands) = self.fn_defs.get(op)
-                {
-                    cnids.extend(cands.iter().copied());
-                }
                 if let Some(d) = deps {
                     d.fns.extend(cnids.iter().copied());
                 }
@@ -362,11 +359,11 @@ impl TaintBuilder<'_> {
             if let Some(v) = arg.value {
                 work.push(FlowWork::Visit(v));
             } else if let Some(d) = resolve_pun_def(self.resolved, call_eid, pos, arg) {
-                work.push(FlowWork::PushVal(
+                work.push(FlowWork::PushVal(Box::new(
                     self.flow_for_def_deps(d, deps.as_deref_mut()),
-                ));
+                )));
             } else {
-                work.push(FlowWork::PushVal(ExprFlowVal::default()));
+                work.push(FlowWork::PushVal(Box::default()));
             }
         }
         if let Some(recv) = receiver {
@@ -392,10 +389,6 @@ impl TaintBuilder<'_> {
             push_unique_str(&mut out.sinks, name);
         }
         out
-    }
-
-    pub(super) fn flow_for_def(&self, def_id: DefId) -> ExprFlowVal {
-        self.flow_for_def_deps_in(def_id, self.cur_eval_nid, None)
     }
 
     pub(super) fn flow_for_def_deps(

@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::Resolution;
 use zed_span::Span;
@@ -16,10 +17,7 @@ use super::analyze::{CallableMeta, TaintBuilder, TaintNodeKey};
 use super::hof_carry::push_indexed_extra_exprs;
 use super::lattice::TaintSet;
 use super::sinks::SanitizerAuditEntry;
-use super::transfer::{
-    DeclTaintAnnots, extract_ast_type_taint, extract_decl_taint_annots, is_domain_read_method,
-    is_domain_taint_method, is_elem_transform_method,
-};
+use super::transfer::{DeclTaintAnnots, extract_ast_type_taint, extract_decl_taint_annots};
 
 impl TaintBuilder<'_> {
     pub(super) fn collect_unit(&mut self, top_decls: &[DeclId]) {
@@ -247,6 +245,12 @@ impl TaintBuilder<'_> {
             .and_then(|rt| extract_ast_type_taint(self.ast, rt, self.interner, &mut self.lattice));
         let ret_span = ret_ty.and_then(|rt| self.ast.type_span(rt)).unwrap_or(span);
         let param_infos = self.build_param_infos(params, is_method, &fn_name, in_cs);
+        let param_name_to_idx = build_param_name_index(&param_infos, usize::from(is_method));
+        let default_links: Vec<(u32, usize)> = param_infos
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.default_nid.map(|d| (d, i)))
+            .collect();
         let nid = self.intern_node_with_parent(
             CallableMeta {
                 key: TaintNodeKey::Def(def_id),
@@ -255,6 +259,7 @@ impl TaintBuilder<'_> {
                 body,
                 extra_exprs: Vec::new(),
                 params: param_infos,
+                param_name_to_idx,
                 is_value_bind: false,
                 is_sanitizer: ann.is_sanitizer,
                 in_cryptosafe: in_cs,
@@ -265,6 +270,9 @@ impl TaintBuilder<'_> {
             },
             parent,
         );
+        for (dnid, pidx) in default_links {
+            self.param_default_owner.insert(dnid, (nid, pidx));
+        }
         if is_method {
             self.method_defs.entry(name).or_default().push(nid);
         } else {
@@ -303,6 +311,11 @@ impl TaintBuilder<'_> {
             Expr::Lambda { params, body } => {
                 let span = self.ast.expr_span(eid).unwrap_or_else(Span::synthetic);
                 let pinfos = self.build_param_infos(params, false, "<lambda>", in_cs);
+                let default_links: Vec<(u32, usize)> = pinfos
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| p.default_nid.map(|d| (d, i)))
+                    .collect();
                 let lnid = self.intern_node_with_parent(
                     CallableMeta {
                         key: TaintNodeKey::Lambda(eid),
@@ -311,6 +324,7 @@ impl TaintBuilder<'_> {
                         body: Some(*body),
                         extra_exprs: Vec::new(),
                         params: pinfos,
+                        param_name_to_idx: FastHashMap::default(),
                         is_value_bind: false,
                         is_sanitizer: false,
                         in_cryptosafe: in_cs,
@@ -321,6 +335,9 @@ impl TaintBuilder<'_> {
                     },
                     parent,
                 );
+                for (dnid, pidx) in default_links {
+                    self.param_default_owner.insert(dnid, (lnid, pidx));
+                }
                 for p in params {
                     if let Some(d) = p.default {
                         expr_work.push((d, in_cs, Some(lnid)));
@@ -467,11 +484,17 @@ impl TaintBuilder<'_> {
         }
         if let Some(cands) = self.method_defs.get(&method) {
             out.extend(cands.iter().copied());
-        } else if self.interner.resolve(method).is_none_or(|m| {
-            !is_domain_read_method(m) && !is_domain_taint_method(m) && !is_elem_transform_method(m)
-        }) && let Some(cands) = self.fn_defs.get(&method)
-        {
-            out.extend(cands.iter().copied());
         }
     }
+}
+
+fn build_param_name_index(
+    params: &[super::analyze::ParamTaintInfo],
+    skip: usize,
+) -> FastHashMap<SymId, usize> {
+    let mut map = FastHashMap::with_capacity_and_hasher(params.len(), Default::default());
+    for (idx, p) in params.iter().enumerate().skip(skip) {
+        map.entry(p.name).or_insert(idx);
+    }
+    map
 }

@@ -1,5 +1,5 @@
 //! Strictly `O(|AST| + V + E)` reverse-dependency worklist fixed-point solver
-//! for Phase-1 sink/callable/parameter value flows (`R6-R7-U7`).
+//! for Phase-1 sink/callable/parameter value flows (`R6-R7-U7`, `R6-R9-U4`).
 
 #![forbid(unsafe_code)]
 
@@ -18,6 +18,7 @@ use super::TaintSummary;
 use super::analyze::{CallableMeta, TaintBuilder, TaintNodeKey};
 use super::closure_env::ClosureEnvMap;
 use super::lattice::TaintSet;
+use super::outer_calls::CallChainMap;
 use super::param_flow::ParamPathBind;
 use super::sink_nested::PatFlowBind;
 use super::sinks::{SanitizerAuditEntry, TaintViolation};
@@ -182,12 +183,8 @@ impl TaintBuilder<'_> {
                     .entry(meta.name.clone())
                     .or_insert(nid);
             }
-            if matches!(
-                meta.key,
-                TaintNodeKey::Def(_)
-                    | TaintNodeKey::Lambda(_)
-                    | TaintNodeKey::StructFieldDefault(_, _)
-            ) && !meta.is_value_bind
+            if matches!(meta.key, TaintNodeKey::Def(_) | TaintNodeKey::Lambda(_))
+                && !meta.is_value_bind
             {
                 for (pidx, p) in meta.params.iter().enumerate() {
                     if let Some(d) = p.def_id {
@@ -198,21 +195,20 @@ impl TaintBuilder<'_> {
         }
     }
 
-    /// Resolves `(owner_nid, param_idx)` for parameter `def_id` in lexical context
-    /// `cur`, walking `node_parent` first so sibling `StructFieldDefault` nodes sharing
-    /// a preceding field's `DefId` resolve to their own node rather than being overwritten.
+    /// Resolves `(owner_nid, param_idx)` for parameter `def_id` in lexical
+    /// context `cur` in `O(nesting_depth)` with `O(1)` per-scope lookup
+    /// (zero linear parameter-list scan, `params` `R6-R9-U4`).
     pub(super) fn resolve_param_def_owner_in(
         &self,
         def_id: DefId,
         mut cur: Option<u32>,
     ) -> Option<(u32, usize)> {
         while let Some(nid) = cur {
-            if let Some(pidx) = self.nodes[nid as usize]
-                .params
-                .iter()
-                .position(|p| p.def_id == Some(def_id))
+            if let Some(&(struct_decl, limit)) = self.struct_default_owner.get(&nid)
+                && let Some(&fidx) = self.struct_field_def_idx.get(&(struct_decl, def_id))
+                && fidx < limit
             {
-                return Some((nid, pidx));
+                return Some((nid, fidx));
             }
             cur = self.node_parent.get(nid as usize).copied().flatten();
         }
@@ -270,27 +266,28 @@ impl TaintBuilder<'_> {
         call_eid: ExprId,
         mname: &str,
         receiver: ExprId,
-        recv_val: TaintVal,
+        recv_val: &TaintVal,
         args: &[CallArg],
         arg_vals: &[TaintVal],
         in_cs: bool,
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
+        call_chains: &CallChainMap,
         expr_vals: &DenseMap<u32, TaintVal>,
         closure_envs: &mut ClosureEnvMap,
         violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         if is_domain_read_method(mname) {
-            let arg_join = arg_vals
-                .iter()
-                .copied()
-                .fold(TaintVal::CLEAN, TaintVal::join);
+            let mut arg_join = TaintVal::CLEAN;
+            for av in arg_vals {
+                arg_join.join_in_place(av);
+            }
             return TaintVal {
                 val: recv_val.domain.join(arg_join.effective()),
                 domain: recv_val.domain,
                 secret: recv_val.secret.join(arg_join.secret),
-                param_mask: recv_val.param_mask | arg_join.param_mask,
-                outer: recv_val.outer.join(arg_join.outer),
+                param_mask: recv_val.param_mask.union(&arg_join.param_mask),
+                outer: recv_val.outer.join(&arg_join.outer),
             };
         }
         if is_domain_taint_method(mname) || is_elem_transform_method(mname) {
@@ -303,6 +300,7 @@ impl TaintBuilder<'_> {
                 in_cs,
                 summaries,
                 param_paths,
+                call_chains,
                 expr_vals,
                 closure_envs,
                 violations,
@@ -317,7 +315,11 @@ impl TaintBuilder<'_> {
             expr_vals,
             violations,
         );
-        arg_vals.iter().copied().fold(recv_val, TaintVal::join)
+        let mut out = recv_val.clone();
+        for av in arg_vals {
+            out.join_in_place(av);
+        }
+        out
     }
 
     pub(super) fn is_user_run_method(&self, mname: &str, call_eid: ExprId) -> bool {
@@ -337,7 +339,7 @@ impl TaintBuilder<'_> {
         &mut self,
         call_eid: ExprId,
         callee: ExprId,
-        joined_args: TaintVal,
+        joined_args: &TaintVal,
         in_cs: bool,
         record_use: bool,
     ) -> Option<TaintVal> {
@@ -458,42 +460,4 @@ pub(super) fn summary_changed(prev: &TaintSummary, next: &TaintSummary) -> bool 
         || prev.secret_taint != next.secret_taint
         || prev.param_to_return_mask != next.param_to_return_mask
         || prev.param_sink_mask != next.param_sink_mask
-}
-
-impl TaintBuilder<'_> {
-    pub(super) fn forward_returned_closure_captures(
-        &mut self,
-        cur_nid: u32,
-        callee_nid: u32,
-        ret_lams: &[u32],
-        slots: &[super::sink_unresolved::MappedArgSlot],
-    ) {
-        for &lnid in ret_lams {
-            let cap = self.node_captured_pmask[lnid as usize];
-            let Some(cap_mask) = cap
-                .slots
-                .iter()
-                .flatten()
-                .find_map(|&(o, m)| (o == callee_nid).then_some(m))
-            else {
-                continue;
-            };
-            let mut next = cap;
-            let mut add_pm = 0u64;
-            for (p, slot) in slots.iter().enumerate() {
-                if (cap_mask >> p.min(63)) & 1 != 0 {
-                    add_pm |= slot.val.param_mask;
-                    next = next.join(slot.val.outer);
-                }
-            }
-            if add_pm != 0 {
-                next = next.add_owner(cur_nid, add_pm);
-            }
-            if next != cap {
-                self.node_captured_pmask[lnid as usize] = next;
-                self.dirty_nodes.push(cur_nid as usize);
-                self.dirty_nodes.push(lnid as usize);
-            }
-        }
-    }
 }

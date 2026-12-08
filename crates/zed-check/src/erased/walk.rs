@@ -12,19 +12,22 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, AstArena, BoundaryItem, DeclId, ExprId, IndexKey, PatId, PushTarget, StmtId,
+    Annot, AstArena, BoundaryItem, DeclId, ExprId, IndexKey, PatId, PushTarget, StmtId, TypeId,
 };
 
-use crate::struct_import::{FlattenedStructField, ScopedStructMap};
+use crate::struct_import::ScopedStructMap;
 
 pub(super) use super::arrow::{resolve_fn_type_aliases, type_contains_arrow};
-use super::is_builtin_impure_name;
+pub(super) use super::index::ErasedIndex;
 use super::model::{ErasedRefusal, SpecContext};
 pub(super) use super::recv::{
-    RecvKind, infer_receiver_kind, infer_receiver_struct, resolve_index_kinds, resolve_type_kind,
-    step_pat,
+    RecvKind, infer_receiver_kind, infer_receiver_struct, resolve_index_kinds, step_pat,
 };
 pub(super) use super::recv_block::audit_struct_defaults;
+use super::struct_coerce::{
+    CapturedBinding, check_struct_to_record_coercion, snapshot_struct_captures,
+};
+use super::type_scope::ScopedTypeAliasMap;
 use super::walk_step::{step_expr, step_nested_decl, step_stmt};
 
 pub(super) use self::call_purity::{
@@ -36,91 +39,13 @@ pub(super) use self::origin::{
     CallableOrigin, expr_callable_origin, nested_decl_origin, param_origin,
 };
 
-/// Read-only index of `@erased` declarations, struct fields, return shapes,
-/// function type aliases, and transitively impure callables.
-#[derive(Default)]
-pub(super) struct ErasedIndex {
-    pub(super) erased_fields: FastHashSet<(DeclId, SymId)>,
-    pub(super) report_erased_fields: FastHashSet<(SymId, SymId)>,
-    pub(super) erased_field_any_owner: FastHashMap<SymId, SymId>,
-    pub(super) erased_items: FastHashSet<SymId>,
-    pub(super) top_structs: FastHashMap<SymId, DeclId>,
-    pub(super) struct_decl_names: FastHashMap<DeclId, SymId>,
-    pub(super) field_kinds: FastHashMap<(DeclId, SymId), RecvKind>,
-    pub(super) fn_return_kinds: FastHashMap<SymId, Option<RecvKind>>,
-    pub(super) method_return_kinds: FastHashMap<(DeclId, SymId), Option<RecvKind>>,
-    pub(super) fn_type_aliases: FastHashSet<SymId>,
-    pub(super) arrow_struct_decls: FastHashSet<DeclId>,
-    pub(super) user_top_free_names: FastHashSet<SymId>,
-    pub(super) impure_callables: FastHashSet<SymId>,
-    pub(super) impure_exprs: FastHashSet<ExprId>,
-    pub(super) impure_nested_decls: FastHashSet<DeclId>,
-    pub(super) expr_captured_vars: FastHashMap<ExprId, Vec<SymId>>,
-    pub(super) decl_captured_vars: FastHashMap<DeclId, Vec<SymId>>,
-    pub(super) struct_field_order: FastHashMap<DeclId, Vec<SymId>>,
-    pub(super) struct_flat_fields: FastHashMap<DeclId, Vec<FlattenedStructField>>,
-    pub(super) impure_struct_defaults: FastHashMap<DeclId, FastHashSet<SymId>>,
-    pub(super) struct_default_captured_vars: FastHashMap<(DeclId, SymId), Vec<SymId>>,
-    pub(super) struct_default_has_call: FastHashSet<(DeclId, SymId)>,
-    pub(super) struct_declared_fields: FastHashSet<(DeclId, SymId)>,
-    pub(super) arrow_fields: FastHashSet<(DeclId, SymId)>,
-}
-
-impl ErasedIndex {
-    pub(super) fn struct_name(&self, decl_id: DeclId) -> SymId {
-        self.struct_decl_names
-            .get(&decl_id)
-            .copied()
-            .unwrap_or(SymId(0))
-    }
-
-    pub(super) fn is_top_struct(&self, decl_id: DeclId) -> bool {
-        self.struct_decl_names
-            .get(&decl_id)
-            .is_some_and(|name| self.top_structs.get(name) == Some(&decl_id))
-    }
-
-    pub(super) fn owner_for_erased_field(
-        &self,
-        receiver_kind: Option<RecvKind>,
-        field: SymId,
-    ) -> Option<SymId> {
-        match receiver_kind {
-            Some(RecvKind::Struct(struct_decl)) => self
-                .erased_fields
-                .contains(&(struct_decl, field))
-                .then(|| self.struct_name(struct_decl)),
-            Some(RecvKind::AnonRecord) => None,
-            Some(RecvKind::ArrayOf(_)) | None => self.erased_field_any_owner.get(&field).copied(),
-        }
-    }
-
-    /// Returns `true` iff `target_struct` is known and explicitly marks `field`
-    /// as `@erased`. Anonymous/untyped records NEVER receive `@erased` privilege.
-    pub(super) fn is_erased_record_field(
-        &self,
-        target_struct: Option<DeclId>,
-        field: SymId,
-    ) -> bool {
-        target_struct.is_some_and(|d| self.erased_fields.contains(&(d, field)))
-    }
-
-    /// Returns `true` iff unshadowed top-level / built-in symbol `sym` directly
-    /// or transitively performs an external effect (`readsExternal || writesExternal`).
-    pub(super) fn is_top_impure_sym(&self, interner: &Interner, sym: SymId) -> bool {
-        if self.impure_callables.contains(&sym) {
-            return true;
-        }
-        !self.user_top_free_names.contains(&sym) && is_builtin_impure_name(interner, sym)
-    }
-}
-
 /// Mutable state threaded through the explicit-stack AST walk.
 pub(super) struct WalkState<'a> {
     pub(super) ast: &'a AstArena,
     pub(super) interner: &'a Interner,
     pub(super) index: &'a ErasedIndex,
-    pub(super) struct_scope: ScopedStructMap,
+    pub(super) struct_scope: ScopedStructMap<'a>,
+    pub(super) type_scope: ScopedTypeAliasMap<'a>,
     pub(super) var_structs: FastHashMap<SymId, Option<RecvKind>>,
     pub(super) scope_undo: Vec<(SymId, Option<Option<RecvKind>>)>,
     pub(super) scope_marks: Vec<usize>,
@@ -130,11 +55,17 @@ pub(super) struct WalkState<'a> {
     pub(super) local_origins: FastHashMap<SymId, CallableOrigin>,
     pub(super) origin_undo: Vec<(SymId, Option<CallableOrigin>)>,
     pub(super) origin_marks: Vec<usize>,
+    pub(super) local_fn_decls: FastHashMap<SymId, Option<DeclId>>,
+    pub(super) fn_decl_undo: Vec<(SymId, Option<Option<DeclId>>)>,
+    pub(super) fn_decl_marks: Vec<usize>,
+    pub(super) struct_default_origins: FastHashMap<(DeclId, SymId), CallableOrigin>,
+    pub(super) struct_default_captures: FastHashMap<(DeclId, SymId), Vec<CapturedBinding>>,
     pub(super) origin_epoch: u64,
     pub(super) origin_cache: FastHashMap<ExprId, (u64, CallableOrigin)>,
     pub(super) ret_origin_cache: FastHashMap<ExprId, (u64, CallableOrigin)>,
     pub(super) fn_ctx: SpecContext,
     pub(super) fn_ret_struct: Option<DeclId>,
+    pub(super) fn_ret_ty: Option<TypeId>,
     pub(super) this_struct: Option<DeclId>,
     pub(super) spec_reads_verified: usize,
     pub(super) refusals: &'a mut Vec<ErasedRefusal>,
@@ -153,6 +84,7 @@ impl<'a> WalkState<'a> {
             interner,
             index,
             struct_scope: ScopedStructMap::from_top(&index.top_structs),
+            type_scope: ScopedTypeAliasMap::from_top(&index.top_type_targets),
             var_structs: FastHashMap::default(),
             scope_undo: Vec::new(),
             scope_marks: Vec::new(),
@@ -162,11 +94,17 @@ impl<'a> WalkState<'a> {
             local_origins: FastHashMap::default(),
             origin_undo: Vec::new(),
             origin_marks: Vec::new(),
+            local_fn_decls: FastHashMap::default(),
+            fn_decl_undo: Vec::new(),
+            fn_decl_marks: Vec::new(),
+            struct_default_origins: FastHashMap::default(),
+            struct_default_captures: FastHashMap::default(),
             origin_epoch: 0,
             origin_cache: FastHashMap::default(),
             ret_origin_cache: FastHashMap::default(),
             fn_ctx: SpecContext::Runtime,
             fn_ret_struct: None,
+            fn_ret_ty: None,
             this_struct: None,
             spec_reads_verified,
             refusals,
@@ -179,6 +117,27 @@ impl<'a> WalkState<'a> {
         struct_ty: Option<RecvKind>,
         is_erased: bool,
         origin: CallableOrigin,
+    ) {
+        self.bind_local_inner(sym, struct_ty, is_erased, origin, None);
+    }
+
+    pub(super) fn bind_local_fn(
+        &mut self,
+        sym: SymId,
+        decl_id: DeclId,
+        is_erased: bool,
+        origin: CallableOrigin,
+    ) {
+        self.bind_local_inner(sym, None, is_erased, origin, Some(decl_id));
+    }
+
+    fn bind_local_inner(
+        &mut self,
+        sym: SymId,
+        struct_ty: Option<RecvKind>,
+        is_erased: bool,
+        origin: CallableOrigin,
+        fn_decl: Option<DeclId>,
     ) {
         let prev_struct = self.var_structs.insert(sym, struct_ty);
         self.scope_undo.push((sym, prev_struct));
@@ -193,40 +152,60 @@ impl<'a> WalkState<'a> {
 
         let prev_origin = self.local_origins.insert(sym, origin);
         self.origin_undo.push((sym, prev_origin));
+
+        let prev_fn = self.local_fn_decls.insert(sym, fn_decl);
+        self.fn_decl_undo.push((sym, prev_fn));
         self.origin_epoch = self.origin_epoch.wrapping_add(1);
     }
 
     pub(super) fn bind_struct(&mut self, sym: SymId, decl_id: DeclId) {
         self.struct_scope.bind(sym, decl_id);
+        self.type_scope.bind_struct(sym, decl_id);
         if let Some(prev) = self.var_structs.remove(&sym) {
             self.scope_undo.push((sym, Some(prev)));
         }
+        let prev_fn = self.local_fn_decls.insert(sym, None);
+        self.fn_decl_undo.push((sym, prev_fn));
         self.origin_epoch = self.origin_epoch.wrapping_add(1);
+    }
+
+    pub(super) fn bind_type_alias(&mut self, sym: SymId, decl_id: DeclId) {
+        self.type_scope.bind_alias(sym, decl_id);
+        self.origin_epoch = self.origin_epoch.wrapping_add(1);
+    }
+
+    pub(super) fn snapshot_struct_captures(&mut self, struct_decl: DeclId) {
+        snapshot_struct_captures(self, struct_decl);
+    }
+
+    pub(super) fn resolve_callee_fn_decl(&self, sym: SymId) -> Option<(DeclId, bool)> {
+        if let Some(&local_slot) = self.local_fn_decls.get(&sym) {
+            return local_slot.map(|d| (d, true));
+        }
+        self.index
+            .top_fn_decls
+            .get(&sym)
+            .copied()
+            .flatten()
+            .map(|d| (d, false))
     }
 
     pub(super) fn enter_scope(&mut self) {
         self.scope_marks.push(self.scope_undo.len());
         self.erased_marks.push(self.erased_undo.len());
         self.origin_marks.push(self.origin_undo.len());
+        self.fn_decl_marks.push(self.fn_decl_undo.len());
         self.struct_scope.push_scope();
+        self.type_scope.push_scope();
     }
 
     pub(super) fn pop_scope(&mut self) {
-        let mut changed = self.struct_scope.pop_scope();
-        if let Some(mark) = self.scope_marks.pop() {
-            while self.scope_undo.len() > mark {
-                if let Some((sym, prev)) = self.scope_undo.pop() {
-                    match prev {
-                        Some(s) => {
-                            self.var_structs.insert(sym, s);
-                        }
-                        None => {
-                            self.var_structs.remove(&sym);
-                        }
-                    }
-                }
-            }
-        }
+        let mut changed = self.struct_scope.pop_scope() | self.type_scope.pop_scope();
+        restore_opt_map(
+            &mut self.var_structs,
+            &mut self.scope_undo,
+            &mut self.scope_marks,
+        );
         if let Some(mark) = self.erased_marks.pop() {
             while self.erased_undo.len() > mark {
                 if let Some((sym, prev)) = self.erased_undo.pop() {
@@ -238,21 +217,18 @@ impl<'a> WalkState<'a> {
                 }
             }
         }
-        if let Some(mark) = self.origin_marks.pop() {
-            while self.origin_undo.len() > mark {
-                if let Some((sym, prev)) = self.origin_undo.pop() {
-                    changed = true;
-                    match prev {
-                        Some(o) => {
-                            self.local_origins.insert(sym, o);
-                        }
-                        None => {
-                            self.local_origins.remove(&sym);
-                        }
-                    }
-                }
-            }
+        if restore_opt_map(
+            &mut self.local_origins,
+            &mut self.origin_undo,
+            &mut self.origin_marks,
+        ) {
+            changed = true;
         }
+        restore_opt_map(
+            &mut self.local_fn_decls,
+            &mut self.fn_decl_undo,
+            &mut self.fn_decl_marks,
+        );
         if changed {
             self.origin_epoch = self.origin_epoch.wrapping_add(1);
         }
@@ -279,6 +255,30 @@ impl<'a> WalkState<'a> {
     }
 }
 
+fn restore_opt_map<V>(
+    map: &mut FastHashMap<SymId, V>,
+    undo: &mut Vec<(SymId, Option<V>)>,
+    marks: &mut Vec<usize>,
+) -> bool {
+    let Some(mark) = marks.pop() else {
+        return false;
+    };
+    let changed = undo.len() > mark;
+    while undo.len() > mark {
+        if let Some((sym, prev)) = undo.pop() {
+            match prev {
+                Some(v) => {
+                    map.insert(sym, v);
+                }
+                None => {
+                    map.remove(&sym);
+                }
+            }
+        }
+    }
+    changed
+}
+
 pub(super) enum WalkTask {
     Expr(ExprId, SpecContext),
     TargetExpr(ExprId, SpecContext, DeclId),
@@ -286,11 +286,13 @@ pub(super) enum WalkTask {
     Pat(PatId, SpecContext, Option<RecvKind>, CallableOrigin),
     Decl(DeclId, SpecContext),
     BindLocal(SymId, Option<RecvKind>, bool, CallableOrigin),
+    BindLocalFn(SymId, DeclId, bool, CallableOrigin),
     BindLocalFromExpr(SymId, Option<RecvKind>, ExprId),
     BindForElem(SymId, ExprId),
+    CheckCoercion(ExprId, TypeId, SpecContext),
     EnterScope,
     PopScope,
-    SetFnCtx(SpecContext, Option<DeclId>),
+    SetFnCtx(SpecContext, Option<DeclId>, Option<TypeId>),
 }
 
 pub(super) fn walk_expr(state: &mut WalkState<'_>, root: ExprId, ctx: SpecContext) {
@@ -401,6 +403,9 @@ fn run_worklist(state: &mut WalkState<'_>, stack: &mut Vec<WalkTask>) {
             WalkTask::BindLocal(sym, struct_ty, is_erased, origin) => {
                 state.bind_local(sym, struct_ty, is_erased, origin);
             }
+            WalkTask::BindLocalFn(sym, decl_id, is_erased, origin) => {
+                state.bind_local_fn(sym, decl_id, is_erased, origin);
+            }
             WalkTask::BindLocalFromExpr(sym, struct_ty, expr_id) => {
                 let origin = expr_callable_origin(state, expr_id);
                 state.bind_local(sym, struct_ty, false, origin);
@@ -413,11 +418,17 @@ fn run_worklist(state: &mut WalkState<'_>, stack: &mut Vec<WalkTask>) {
                 let elem_origin = expr_callable_origin(state, iter_expr);
                 state.bind_local(sym, elem_kind, false, elem_origin);
             }
+            WalkTask::CheckCoercion(expr_id, target_ty, ctx) => {
+                let span = state.ast.expr_span(expr_id).unwrap_or_else(Span::synthetic);
+                let kind = infer_receiver_kind(state, expr_id);
+                check_struct_to_record_coercion(state, target_ty, true, None, kind, span, ctx);
+            }
             WalkTask::EnterScope => state.enter_scope(),
             WalkTask::PopScope => state.pop_scope(),
-            WalkTask::SetFnCtx(fc, ret_s) => {
+            WalkTask::SetFnCtx(fc, ret_s, ret_ty) => {
                 state.fn_ctx = fc;
                 state.fn_ret_struct = ret_s;
+                state.fn_ret_ty = ret_ty;
             }
         }
     }

@@ -14,6 +14,7 @@ use super::TaintSummary;
 use super::analyze::TaintBuilder;
 use super::closure_env::ClosureEnvMap;
 use super::lattice::TaintSet;
+use super::outer_calls::CallChainMap;
 use super::param_flow::ParamPathBind;
 use super::sinks::TaintViolation;
 use super::transfer::TaintVal;
@@ -21,7 +22,7 @@ use super::transfer::TaintVal;
 struct CalleeApplyCtx<'a> {
     call_eid: ExprId,
     callee_expr: Option<ExprId>,
-    callee_val: TaintVal,
+    callee_val: &'a TaintVal,
     receiver_expr: Option<ExprId>,
     args: &'a [CallArg],
     arg_vals: &'a [TaintVal],
@@ -34,6 +35,7 @@ struct CalleeApplyCtx<'a> {
     in_cs: bool,
     summaries: &'a [TaintSummary],
     param_paths: &'a FastHashMap<DefId, ParamPathBind>,
+    call_chains: &'a CallChainMap,
     expr_vals: &'a DenseMap<u32, TaintVal>,
 }
 
@@ -53,33 +55,31 @@ impl TaintBuilder<'_> {
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         expr_vals: &DenseMap<u32, TaintVal>,
         closure_envs: &mut ClosureEnvMap,
+        call_chains: &mut CallChainMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let callee_val = self.live_val(callee, expr_vals);
         let arg_vals = self.collect_arg_vals(call_eid, args, locals, expr_vals);
         let joined_args = arg_vals
             .iter()
-            .copied()
-            .fold(TaintVal::CLEAN, TaintVal::join);
+            .fold(TaintVal::CLEAN, |acc, av| acc.join(av));
         let mut targets = Vec::new();
         self.resolve_call_nodes(call_eid, Some(callee), &mut targets);
         if targets.is_empty() {
             self.collect_expr_fn_targets(callee, &mut targets);
         }
         let positional = self.is_indirect_call_site(call_eid, callee);
-
         if targets.is_empty()
             && let Some(val) = self.try_prelude_sanitizer(
                 call_eid,
                 callee,
-                joined_args,
+                &joined_args,
                 in_cs,
                 violations.is_some(),
             )
         {
             return val;
         }
-
         let call_span = self.ast.expr_span(call_eid).unwrap_or_else(Span::synthetic);
         self.check_call_sinks(
             callee,
@@ -93,32 +93,34 @@ impl TaintBuilder<'_> {
             violations.as_deref_mut(),
         );
         let extra_pmask = self.record_callee_param_calls(
+            call_eid,
             callee,
-            callee_val,
+            &callee_val,
             targets.is_empty(),
             args,
             &arg_vals,
             param_paths,
+            call_chains,
             expr_vals,
         );
-
         let mut tv = self.dispatch_call_targets(
             call_eid,
             callee,
-            callee_val,
+            &callee_val,
             &targets,
             args,
             &arg_vals,
             positional,
-            joined_args,
+            &joined_args,
             in_cs,
             summaries,
             param_paths,
+            call_chains,
             expr_vals,
             closure_envs,
             violations,
         );
-        tv.param_mask |= extra_pmask;
+        tv.param_mask.union_assign(&extra_pmask);
         tv
     }
 
@@ -130,15 +132,16 @@ impl TaintBuilder<'_> {
         &mut self,
         call_eid: ExprId,
         callee: ExprId,
-        callee_val: TaintVal,
+        callee_val: &TaintVal,
         targets: &[u32],
         args: &[CallArg],
         arg_vals: &[TaintVal],
         positional: bool,
-        joined_args: TaintVal,
+        joined_args: &TaintVal,
         in_cs: bool,
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
+        call_chains: &CallChainMap,
         expr_vals: &DenseMap<u32, TaintVal>,
         closure_envs: &mut ClosureEnvMap,
         violations: Option<&mut Vec<TaintViolation>>,
@@ -154,6 +157,7 @@ impl TaintBuilder<'_> {
                 in_cs,
                 summaries,
                 param_paths,
+                call_chains,
                 expr_vals,
                 closure_envs,
                 violations,
@@ -173,6 +177,7 @@ impl TaintBuilder<'_> {
             in_cs,
             summaries,
             param_paths,
+            call_chains,
             expr_vals,
             closure_envs,
             violations,
@@ -195,6 +200,7 @@ impl TaintBuilder<'_> {
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         expr_vals: &DenseMap<u32, TaintVal>,
         closure_envs: &mut ClosureEnvMap,
+        call_chains: &CallChainMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let recv_val = self.live_val(receiver, expr_vals);
@@ -202,7 +208,7 @@ impl TaintBuilder<'_> {
         let mname = self.interner.resolve(method).unwrap_or("");
         let mut targets = Vec::new();
         if self.is_param_ufcs_call(call_eid, method) {
-            self.record_param_ufcs_call(method, recv_val, args, &arg_vals);
+            self.record_param_ufcs_call(method, &recv_val, args, &arg_vals);
         } else {
             self.resolve_method_nodes(call_eid, method, &mut targets);
         }
@@ -212,7 +218,7 @@ impl TaintBuilder<'_> {
             mname,
             &targets,
             receiver,
-            recv_val,
+            &recv_val,
             args,
             &arg_vals,
             summaries,
@@ -228,7 +234,7 @@ impl TaintBuilder<'_> {
             return self.apply_resolved_callees(
                 call_eid,
                 None,
-                TaintVal::CLEAN,
+                &TaintVal::CLEAN,
                 &targets,
                 Some(receiver),
                 args,
@@ -239,6 +245,7 @@ impl TaintBuilder<'_> {
                 in_cs,
                 summaries,
                 param_paths,
+                call_chains,
                 expr_vals,
                 closure_envs,
                 violations,
@@ -249,12 +256,13 @@ impl TaintBuilder<'_> {
             call_eid,
             mname,
             receiver,
-            recv_val,
+            &recv_val,
             args,
             &arg_vals,
             in_cs,
             summaries,
             param_paths,
+            call_chains,
             expr_vals,
             closure_envs,
             violations,
@@ -269,7 +277,7 @@ impl TaintBuilder<'_> {
         &mut self,
         call_eid: ExprId,
         callee_expr: Option<ExprId>,
-        callee_val: TaintVal,
+        callee_val: &TaintVal,
         targets: &[u32],
         receiver_expr: Option<ExprId>,
         args: &[CallArg],
@@ -280,6 +288,7 @@ impl TaintBuilder<'_> {
         in_cs: bool,
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
+        call_chains: &CallChainMap,
         expr_vals: &DenseMap<u32, TaintVal>,
         closure_envs: &mut ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
@@ -309,6 +318,7 @@ impl TaintBuilder<'_> {
             in_cs,
             summaries,
             param_paths,
+            call_chains,
             expr_vals,
         };
         for &cn in targets {
@@ -318,7 +328,7 @@ impl TaintBuilder<'_> {
                 closure_envs,
                 violations.as_deref_mut(),
             );
-            out = out.join(single);
+            out.join_in_place(&single);
         }
         out
     }
@@ -331,13 +341,8 @@ impl TaintBuilder<'_> {
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let sum = ctx.summaries[nid];
-        let (cb_ret, outer_ret) = self.eval_callee_callbacks_and_envs(
-            ctx,
-            nid,
-            &sum,
-            closure_envs,
-            violations.as_deref_mut(),
-        );
+        let (cb_ret, outer_ret) =
+            self.eval_callee_callbacks_and_envs(ctx, nid, closure_envs, violations.as_deref_mut());
         if sum.is_sanitizer {
             return self.apply_sanitizer_callee(
                 nid,
@@ -363,8 +368,8 @@ impl TaintBuilder<'_> {
             ctx.summaries,
             closure_envs,
             violations,
-            cb_ret,
-            outer_ret,
+            &cb_ret,
+            &outer_ret,
         )
     }
 
@@ -372,13 +377,11 @@ impl TaintBuilder<'_> {
         &mut self,
         ctx: &CalleeApplyCtx<'_>,
         nid: usize,
-        sum: &TaintSummary,
         closure_envs: &mut ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> (TaintVal, TaintVal) {
         self.apply_callee_sink_demands(
             nid,
-            sum,
             ctx.args,
             ctx.arg_vals,
             ctx.param_offset,
@@ -391,7 +394,6 @@ impl TaintBuilder<'_> {
         let cb_ret = self.apply_callee_param_fn_calls(
             ctx.call_eid,
             nid,
-            sum,
             ctx.receiver_expr,
             ctx.args,
             ctx.arg_vals,
@@ -401,6 +403,7 @@ impl TaintBuilder<'_> {
             ctx.in_cs,
             ctx.summaries,
             ctx.param_paths,
+            ctx.call_chains,
             ctx.expr_vals,
             closure_envs,
             violations.as_deref_mut(),
@@ -409,6 +412,7 @@ impl TaintBuilder<'_> {
         self.record_returned_closure_env(
             ctx.call_eid,
             nid,
+            ctx.callee_expr,
             ctx.receiver_expr,
             ctx.args,
             ctx.arg_vals,
@@ -416,8 +420,6 @@ impl TaintBuilder<'_> {
             ctx.positional,
             ctx.recv_span,
             ctx.summaries,
-            ctx.param_paths,
-            ctx.expr_vals,
             closure_envs,
         );
         (cb_ret, outer_ret)
@@ -453,14 +455,14 @@ impl TaintBuilder<'_> {
             nid,
             ctx.callee_expr,
             None,
-            &slots,
+            slots,
             ctx.call_span,
             ctx.in_cs,
             ctx.summaries,
             ctx.param_paths,
+            ctx.call_chains,
             ctx.expr_vals,
             closure_envs,
-            0,
             violations,
         )
     }

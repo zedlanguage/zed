@@ -10,6 +10,7 @@ use zed_syntax::ast::{AstArena, CallArg, Expr, ExprId, PatId, StmtId};
 
 use crate::effects::push_non_block_children;
 
+use super::super::call_loc_nested::is_scalar_type_id;
 use super::effect_scope::{bind_pat_unknown, push_scoped_expr_frames, step_scoped_stmt};
 use super::env::{ScopedDiagEnv, is_hof_combinator_name, is_pure_non_callable_expr, sym_str};
 use super::nested::{expr_is_effectful_callback, is_hof_cb_arg_pos};
@@ -63,7 +64,11 @@ pub(in super::super) fn classify_local_rhs_callable(
 ) -> (bool, bool) {
     loop {
         match ast.expr(value) {
-            Some(Expr::Annotated { expr, .. } | Expr::WithFacet { base: expr, .. }) => {
+            Some(
+                Expr::Annotated { expr, .. }
+                | Expr::WithFacet { base: expr, .. }
+                | Expr::Without { base: expr, .. },
+            ) => {
                 value = *expr;
             }
             Some(Expr::Block {
@@ -357,7 +362,10 @@ pub(super) fn eval_lambda_body_effect(
             env.pop_scopes_to(saved);
             return true;
         }
-        env.set_local_var(p.name, false, false, true);
+        let is_unk = !p
+            .ty
+            .is_some_and(|tid| is_scalar_type_id(ast, interner, tid));
+        env.set_local_var(p.name, false, false, is_unk);
     }
     let res = eval_non_diag_effect(ast, interner, env, None, body, false);
     env.pop_scopes_to(saved);
@@ -392,7 +400,7 @@ fn step_eff_expr(
         }
         Expr::Call { callee, args } => match ast.expr(*callee) {
             Some(Expr::Name(s)) => {
-                if env.is_effectful_call(interner, *s, args, true) {
+                if env.is_effectful_call(interner, *s, args, true, false, true) {
                     return true;
                 }
                 let cname = sym_str(interner, *s);
@@ -405,7 +413,7 @@ fn step_eff_expr(
             _ => return true,
         },
         Expr::MethodCall { method, args, .. } => {
-            if env.is_effectful_callee(interner, *method, true) {
+            if env.is_effectful_call(interner, *method, args, false, true, true) {
                 return true;
             }
             let mname = sym_str(interner, *method);
@@ -434,13 +442,9 @@ pub(crate) fn call_has_diag_effect(
     env: &mut ScopedDiagEnv<'_>,
     sym: SymId,
     args: &[CallArg],
-    use_call_arity: bool,
+    is_method_call: bool,
 ) -> bool {
-    let direct = if use_call_arity {
-        env.is_effectful_call(interner, sym, args, false)
-    } else {
-        env.is_effectful_callee(interner, sym, false)
-    };
+    let direct = env.is_effectful_call(interner, sym, args, !is_method_call, is_method_call, false);
     if direct {
         return true;
     }

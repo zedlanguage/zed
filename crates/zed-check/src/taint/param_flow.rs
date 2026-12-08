@@ -15,10 +15,11 @@ use zed_syntax::ast::{
 
 use super::closure_env::ParamFnCallArg;
 use super::lattice::{TaintLattice, TaintSet};
+use super::param_mask::ParamMask;
 use super::path_map::{
     IndexedPathMap, filter_flow_excluded, project_excluded_paths, project_flow_by_path,
 };
-use super::sink_nested::{ExprFlowVal, MAX_FIELD_PATH_DEPTH};
+use super::sink_nested::ExprFlowVal;
 use super::sinks::{TaintSinkRule, TaintViolation, TaintViolationKind};
 use super::transfer::TaintVal;
 use super::{E_TAINT_PARAM_VIOLATION, merge_unique};
@@ -51,7 +52,7 @@ pub(super) struct FnParamRetFlow {
 /// falsely inherit the base parameter's path.
 #[derive(Clone, Debug)]
 pub(super) struct ParamPathBind {
-    pub(super) pmask: u64,
+    pub(super) pmask: ParamMask,
     pub(super) prefix: Vec<SymId>,
     pub(super) overwritten: Vec<Vec<SymId>>,
 }
@@ -65,19 +66,17 @@ pub(super) fn attach_param_refs_under_path(
     child_direct: &[ParamFlowRef],
     child_fields: &PathParamMap,
 ) {
-    if prefix.is_empty() || prefix.len() > MAX_FIELD_PATH_DEPTH {
+    if prefix.is_empty() {
         return;
     }
     if !child_direct.is_empty() {
         dst.merge_one(prefix, child_direct);
     }
     for (sub, refs) in child_fields.iter() {
-        if prefix.len() + sub.len() <= MAX_FIELD_PATH_DEPTH {
-            let mut full = Vec::with_capacity(prefix.len() + sub.len());
-            full.extend_from_slice(prefix);
-            full.extend_from_slice(sub);
-            dst.merge_one(&full, refs);
-        }
+        let mut full = Vec::with_capacity(prefix.len() + sub.len());
+        full.extend_from_slice(prefix);
+        full.extend_from_slice(sub);
+        dst.merge_one(&full, refs);
     }
 }
 
@@ -102,17 +101,17 @@ pub(super) fn project_param_refs_path(
     direct_out: &mut Vec<ParamFlowRef>,
     fields_out: &mut PathParamMap,
 ) {
-    for (p, refs) in src_fields.iter() {
-        if p.as_slice() == path {
-            merge_unique(direct_out, refs);
-        } else if p.starts_with(path) {
-            fields_out.merge_one(&p[path.len()..], refs);
-        }
+    if let Some(&first) = path.first() {
+        src_fields.for_each_with_first(first, |p, refs| {
+            if p == path {
+                merge_unique(direct_out, refs);
+            } else if p.starts_with(path) {
+                fields_out.merge_one(&p[path.len()..], refs);
+            }
+        });
     }
     for r in src_direct {
-        if r.src_path.len() + path.len() <= MAX_FIELD_PATH_DEPTH
-            && let Some(rem_excluded) = project_excluded_paths(&r.excluded_paths, path)
-        {
+        if let Some(rem_excluded) = project_excluded_paths(&r.excluded_paths, path) {
             let mut next = r.clone();
             next.src_path.extend_from_slice(path);
             next.excluded_paths = rem_excluded;
@@ -272,7 +271,11 @@ pub(super) fn collect_loop_flow_fields(
                     work.push(a.body);
                 }
             }
-            Some(Expr::Annotated { expr: inner, .. } | Expr::WithFacet { base: inner, .. }) => {
+            Some(
+                Expr::Annotated { expr: inner, .. }
+                | Expr::WithFacet { base: inner, .. }
+                | Expr::Without { base: inner, .. },
+            ) => {
                 work.push(*inner);
             }
             _ => {}
@@ -455,24 +458,27 @@ pub(super) fn is_collection_cb_pos(
 
 pub(super) fn collection_hof_synth_args(
     mname: &str,
-    recv_val: TaintVal,
-    extra_val: TaintVal,
+    recv_val: &TaintVal,
+    extra_val: &TaintVal,
 ) -> Vec<ParamFnCallArg> {
-    let mk = |v: TaintVal| ParamFnCallArg {
+    let mk = |v: &TaintVal| ParamFnCallArg {
         label: None,
-        param_mask: v.param_mask,
+        param_mask: v.param_mask.clone(),
         taint: v.effective(),
     };
     let elem = TaintVal {
         val: recv_val.val,
         domain: TaintSet::CLEAN,
         secret: recv_val.secret,
-        param_mask: recv_val.param_mask,
-        outer: recv_val.outer,
+        param_mask: recv_val.param_mask.clone(),
+        outer: recv_val.outer.clone(),
     };
     match mname {
-        "fold" | "foldl" | "scan" => vec![mk(extra_val), mk(elem), mk(elem)],
-        "foldr" => vec![mk(elem), mk(extra_val), mk(elem.join(extra_val))],
-        _ => vec![mk(elem), mk(elem)],
+        "fold" | "foldl" | "scan" => vec![mk(extra_val), mk(&elem), mk(&elem)],
+        "foldr" => {
+            let joined = elem.join(extra_val);
+            vec![mk(&elem), mk(extra_val), mk(&joined)]
+        }
+        _ => vec![mk(&elem), mk(&elem)],
     }
 }

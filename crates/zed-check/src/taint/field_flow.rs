@@ -15,13 +15,16 @@ use crate::erased::supplied_struct_fields;
 
 use super::analyze::TaintBuilder;
 use super::flow_worklist::FlowReadDeps;
-use super::param_flow::{ParamPathBind, apply_param_ret_flows};
-use super::path_map::project_flow_by_path;
+use super::param_flow::{
+    ParamFlowRef, ParamPathBind, PathParamMap, apply_param_ret_flows, project_param_refs_path,
+};
+use super::param_mask::ParamMask;
+use super::path_map::{project_entries_by_path, project_flow_by_path};
 use super::sink_demand::map_call_arg_param_indices;
-use super::sink_nested::{ExprFlowVal, FlowWork, MAX_FIELD_PATH_DEPTH};
+use super::sink_nested::{ExprFlowVal, FlowWork};
 use super::sink_unresolved::resolve_pun_def;
 use super::transfer::TaintVal;
-use super::{merge_strings, merge_u32s};
+use super::{merge_strings, merge_u32s, merge_unique};
 
 impl TaintBuilder<'_> {
     /// Peels nested `.field` / `?.field` suffixes and unmodified `Expr::With`
@@ -78,9 +81,7 @@ impl TaintBuilder<'_> {
         if let Some(Resolution::Single(d)) = self.resolved.expr_resolution(base)
             && let Some(prev) = param_paths.get(d)
         {
-            if prev.overwritten.iter().any(|ov| suffix.starts_with(ov))
-                || prev.prefix.len() + suffix.len() > MAX_FIELD_PATH_DEPTH
-            {
+            if prev.overwritten.iter().any(|ov| suffix.starts_with(ov)) {
                 return None;
             }
             for ov in &prev.overwritten {
@@ -91,20 +92,19 @@ impl TaintBuilder<'_> {
             let mut prefix = prev.prefix.clone();
             prefix.extend(suffix);
             return Some(ParamPathBind {
-                pmask: prev.pmask,
+                pmask: prev.pmask.clone(),
                 prefix,
                 overwritten,
             });
         }
         let bv = self.live_val(base, expr_vals);
-        (bv.param_mask != 0
-            && (!suffix.is_empty() || !overwritten.is_empty())
-            && suffix.len() <= MAX_FIELD_PATH_DEPTH)
-            .then_some(ParamPathBind {
+        (!bv.param_mask.is_empty() && (!suffix.is_empty() || !overwritten.is_empty())).then_some(
+            ParamPathBind {
                 pmask: bv.param_mask,
                 prefix: suffix,
                 overwritten,
-            })
+            },
+        )
     }
 
     /// Extracts `(param_mask, field_path)` when `expr_id` reads a callable or
@@ -114,7 +114,7 @@ impl TaintBuilder<'_> {
         expr_id: ExprId,
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         expr_vals: &DenseMap<u32, TaintVal>,
-    ) -> Option<(u64, Vec<SymId>)> {
+    ) -> Option<(ParamMask, Vec<SymId>)> {
         let (base, suffix, _) = self.peel_field_chain_full(expr_id);
         if let Some(Resolution::Single(d)) = self.resolved.expr_resolution(base)
             && let Some(prev) = param_paths.get(d)
@@ -122,16 +122,12 @@ impl TaintBuilder<'_> {
             if prev.overwritten.iter().any(|ov| suffix.starts_with(ov)) {
                 return None;
             }
-            if prev.prefix.len() + suffix.len() <= MAX_FIELD_PATH_DEPTH {
-                let mut combined = prev.prefix.clone();
-                combined.extend(suffix);
-                return Some((prev.pmask, combined));
-            }
-            return None;
+            let mut combined = prev.prefix.clone();
+            combined.extend(suffix);
+            return Some((prev.pmask.clone(), combined));
         }
         let bv = self.live_val(base, expr_vals);
-        (bv.param_mask != 0 && suffix.len() <= MAX_FIELD_PATH_DEPTH)
-            .then_some((bv.param_mask, suffix))
+        (!bv.param_mask.is_empty()).then_some((bv.param_mask, suffix))
     }
 
     /// Records parameter field-path bindings introduced by destructuring `pat`
@@ -162,7 +158,7 @@ impl TaintBuilder<'_> {
                         param_paths.insert(
                             d,
                             ParamPathBind {
-                                pmask,
+                                pmask: pmask.clone(),
                                 prefix: path,
                                 overwritten: Vec::new(),
                             },
@@ -171,9 +167,6 @@ impl TaintBuilder<'_> {
                 }
                 Pat::Ctor { fields, .. } | Pat::Record(fields) => {
                     for f in fields {
-                        if path.len() >= MAX_FIELD_PATH_DEPTH {
-                            continue;
-                        }
                         let mut sub = path.clone();
                         sub.push(f.name);
                         if let Some(sp) = f.pat {
@@ -182,7 +175,7 @@ impl TaintBuilder<'_> {
                             param_paths.insert(
                                 d,
                                 ParamPathBind {
-                                    pmask,
+                                    pmask: pmask.clone(),
                                     prefix: sub,
                                     overwritten: Vec::new(),
                                 },
@@ -315,11 +308,11 @@ impl TaintBuilder<'_> {
             if let Some(v) = expr_opt {
                 work.push(FlowWork::Visit(v));
             } else if let Some(d) = pun_def {
-                work.push(FlowWork::PushVal(
+                work.push(FlowWork::PushVal(Box::new(
                     self.flow_for_def_deps(d, deps.as_deref_mut()),
-                ));
+                )));
             } else {
-                work.push(FlowWork::PushVal(ExprFlowVal::default()));
+                work.push(FlowWork::PushVal(Box::default()));
             }
         }
     }
@@ -366,10 +359,13 @@ impl TaintBuilder<'_> {
                 if let Some(d) = deps.as_deref_mut() {
                     d.fns.push(dnid);
                 }
-                if let Some(pflows) = self.flows.fn_ret_param_flows.get(&dnid) {
-                    let prev_slots: Vec<ExprFlowVal> = self.nodes[dnid as usize]
-                        .params
+                if let Some(pflows) = self.flows.fn_ret_param_flows.get(&dnid)
+                    && let Some(&(orig_decl, limit)) = self.struct_default_owner.get(&dnid)
+                    && let Some(metas) = self.struct_fields_meta.get(&orig_decl)
+                {
+                    let prev_slots: Vec<ExprFlowVal> = metas
                         .iter()
+                        .take(limit)
                         .map(|p| {
                             field_flows
                                 .get(&p.name)
@@ -412,12 +408,92 @@ impl TaintBuilder<'_> {
             if let Some(v) = expr_opt {
                 work.push(FlowWork::Visit(v));
             } else if let Some(d) = pun_def {
-                work.push(FlowWork::PushVal(
+                work.push(FlowWork::PushVal(Box::new(
                     self.flow_for_def_deps(d, deps.as_deref_mut()),
-                ));
+                )));
             } else {
-                work.push(FlowWork::PushVal(ExprFlowVal::default()));
+                work.push(FlowWork::PushVal(Box::default()));
             }
         }
+    }
+
+    /// Fast `O(|matching|)` lookup for `base.f1.f2...fk` where `base` is a
+    /// resolved `Expr::Name(def_id)`, avoiding cloning all `N` sibling fields
+    /// of large records on every field read (`recfields`, `R6-R9-U4`).
+    pub(super) fn try_direct_def_field_flow(
+        &self,
+        mut cur: ExprId,
+        first_field: SymId,
+        cur_owner: Option<u32>,
+        deps: Option<&mut FlowReadDeps>,
+    ) -> Option<ExprFlowVal> {
+        let mut rev_path = vec![first_field];
+        loop {
+            if self.effects.is_branch_dead(cur) {
+                return Some(ExprFlowVal::default());
+            }
+            match self.ast.expr(cur)? {
+                Expr::Field { receiver, field } | Expr::SafeField { receiver, field } => {
+                    rev_path.push(*field);
+                    cur = *receiver;
+                }
+                Expr::Name(_) => break,
+                _ => return None,
+            }
+        }
+        let Resolution::Single(def_id) = *self.resolved.expr_resolution(cur)? else {
+            return None;
+        };
+        if let Some(d) = deps {
+            d.defs.push(def_id);
+        }
+        rev_path.reverse();
+        let mut out = ExprFlowVal::default();
+        let mut had_fields = false;
+        if let Some(fs) = self.flows.local_field_sinks.get(&def_id)
+            && !fs.is_empty()
+        {
+            had_fields = true;
+            project_entries_by_path(fs, &rev_path, &mut out.sinks, &mut out.field_sinks);
+        }
+        if let Some(ff) = self.flows.local_field_fns.get(&def_id)
+            && !ff.is_empty()
+        {
+            had_fields = true;
+            project_entries_by_path(ff, &rev_path, &mut out.fns, &mut out.field_fns);
+        }
+        let mut direct_params = Vec::new();
+        if let Some((owner_nid, param_idx)) =
+            self.resolve_param_def_owner_in(def_id, cur_owner.or(self.cur_eval_nid))
+        {
+            direct_params.push(ParamFlowRef {
+                owner_nid,
+                param_idx,
+                src_path: Vec::new(),
+                excluded_paths: Vec::new(),
+            });
+        }
+        if let Some(pr) = self.flows.local_param_refs.get(&def_id) {
+            merge_unique(&mut direct_params, pr);
+        }
+        let empty_pmap = PathParamMap::default();
+        let fpr = self
+            .flows
+            .local_field_param_refs
+            .get(&def_id)
+            .unwrap_or(&empty_pmap);
+        had_fields |= !fpr.is_empty();
+        project_param_refs_path(
+            &direct_params,
+            fpr,
+            &rev_path,
+            &mut out.param_refs,
+            &mut out.field_param_refs,
+        );
+        if !had_fields && rev_path.len() == 1 {
+            self.collect_def_sinks(def_id, &mut out.sinks);
+            self.collect_def_fn_targets(def_id, &mut out.fns);
+        }
+        Some(out)
     }
 }

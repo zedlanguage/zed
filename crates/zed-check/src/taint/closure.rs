@@ -9,7 +9,7 @@ use zed_ds::{DenseMap, DiGraph, DiGraphBuilder, NodeId as DsNodeId};
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
-use zed_syntax::ast::{BindTarget, CallArg, Decl, Expr, ExprId, Stmt, StmtId};
+use zed_syntax::ast::{CallArg, Decl, Expr, ExprId, Stmt, StmtId};
 
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 
@@ -17,8 +17,9 @@ use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
 use super::flow_worklist::{join_summary, summary_changed};
 use super::lattice::TaintSet;
-use super::sinks::TaintViolation;
 use super::transfer::TaintVal;
+
+type ClosureWorklist = (Vec<Vec<usize>>, Vec<bool>, VecDeque<usize>);
 
 impl<'a> TaintBuilder<'a> {
     /// Resolves all Phase-1 local/top-level callable and sink value flows to fixed point
@@ -52,15 +53,19 @@ impl<'a> TaintBuilder<'a> {
         while let Some(pos) = queue.pop_front() {
             in_q[pos] = false;
             let nid = comp[pos].index();
+            let prev_ret_pm = self.node_ret_pmask[nid].clone();
+            let prev_sink_pm = self.node_sink_pmask[nid].clone();
             let prev_pfc_len = self.node_param_fn_calls[nid].len();
             let prev_opfc_len = self.node_outer_param_fn_calls[nid].len();
-            let prev_env_len = self.node_ret_closure_env[nid].binding_count();
+            self.ret_env_changed = false;
             let raw = self.compute_node_summary(nid, summaries, scratch_exprs);
             let joined = join_summary(&summaries[nid], &raw);
             if summary_changed(&summaries[nid], &joined)
+                || self.node_ret_pmask[nid] != prev_ret_pm
+                || self.node_sink_pmask[nid] != prev_sink_pm
                 || self.node_param_fn_calls[nid].len() != prev_pfc_len
                 || self.node_outer_param_fn_calls[nid].len() != prev_opfc_len
-                || self.node_ret_closure_env[nid].binding_count() != prev_env_len
+                || self.ret_env_changed
             {
                 summaries[nid] = joined;
                 for &pred_pos in &rev_in_comp[pos] {
@@ -74,12 +79,60 @@ impl<'a> TaintBuilder<'a> {
     }
 
     /// Monotone closure-capture and lambda-to-lambda parameter flow worklist (`P0-A`, `P0-B1`).
-    /// Skips in `O(1)` when the unit contains no lambdas.
+    /// Skips in `O(1)` when the unit contains no lambdas or nested callables.
     pub(super) fn converge_closure_and_var_flows(
         &mut self,
         graph: &DiGraph,
         mut summaries: Vec<TaintSummary>,
     ) -> Vec<TaintSummary> {
+        let Some((rev, mut in_q, mut queue)) = self.seed_closure_worklist(graph) else {
+            return summaries;
+        };
+        let n = self.nodes.len();
+        let mut scratch_exprs = DenseMap::new();
+        while let Some(nid) = queue.pop_front() {
+            in_q[nid] = false;
+            let prev_cap = self.node_captured_pmask[nid].clone();
+            let prev_ret_pm = self.node_ret_pmask[nid].clone();
+            let prev_sink_pm = self.node_sink_pmask[nid].clone();
+            let prev_pfc_len = self.node_param_fn_calls[nid].len();
+            let prev_opfc_len = self.node_outer_param_fn_calls[nid].len();
+            self.ret_env_changed = false;
+            let raw = self.compute_node_summary(nid, &summaries, &mut scratch_exprs);
+            let joined = join_summary(&summaries[nid], &raw);
+            let cap_changed = self.node_captured_pmask[nid] != prev_cap
+                || self.node_ret_pmask[nid] != prev_ret_pm
+                || self.node_sink_pmask[nid] != prev_sink_pm
+                || self.node_param_fn_calls[nid].len() != prev_pfc_len
+                || self.node_outer_param_fn_calls[nid].len() != prev_opfc_len
+                || self.ret_env_changed;
+            if summary_changed(&summaries[nid], &joined) || cap_changed {
+                summaries[nid] = joined;
+                for &pred in &rev[nid] {
+                    if !in_q[pred] {
+                        in_q[pred] = true;
+                        queue.push_back(pred);
+                    }
+                }
+                if let Some(parent) = self.node_parent.get(nid).copied().flatten() {
+                    let pidx = parent as usize;
+                    if pidx < n && !in_q[pidx] {
+                        in_q[pidx] = true;
+                        queue.push_back(pidx);
+                    }
+                }
+            }
+            for dirty in self.dirty_nodes.drain(..) {
+                if dirty < n && !in_q[dirty] {
+                    in_q[dirty] = true;
+                    queue.push_back(dirty);
+                }
+            }
+        }
+        summaries
+    }
+
+    fn seed_closure_worklist(&mut self, graph: &DiGraph) -> Option<ClosureWorklist> {
         let nested_nids: Vec<usize> = self
             .nodes
             .iter()
@@ -91,7 +144,7 @@ impl<'a> TaintBuilder<'a> {
             })
             .collect();
         if nested_nids.is_empty() && self.dirty_nodes.is_empty() {
-            return summaries;
+            return None;
         }
         let n = self.nodes.len();
         let mut rev = vec![Vec::new(); n];
@@ -122,36 +175,7 @@ impl<'a> TaintBuilder<'a> {
                 queue.push_back(dirty);
             }
         }
-        let mut scratch_exprs = DenseMap::new();
-        while let Some(nid) = queue.pop_front() {
-            in_q[nid] = false;
-            let prev_cap = self.node_captured_pmask[nid];
-            let prev_pfc_len = self.node_param_fn_calls[nid].len();
-            let prev_opfc_len = self.node_outer_param_fn_calls[nid].len();
-            let prev_env_len = self.node_ret_closure_env[nid].binding_count();
-            let raw = self.compute_node_summary(nid, &summaries, &mut scratch_exprs);
-            let joined = join_summary(&summaries[nid], &raw);
-            let cap_changed = self.node_captured_pmask[nid] != prev_cap
-                || self.node_param_fn_calls[nid].len() != prev_pfc_len
-                || self.node_outer_param_fn_calls[nid].len() != prev_opfc_len
-                || self.node_ret_closure_env[nid].binding_count() != prev_env_len;
-            if summary_changed(&summaries[nid], &joined) || cap_changed {
-                summaries[nid] = joined;
-                for &pred in &rev[nid] {
-                    if !in_q[pred] {
-                        in_q[pred] = true;
-                        queue.push_back(pred);
-                    }
-                }
-            }
-            for dirty in self.dirty_nodes.drain(..) {
-                if dirty < n && !in_q[dirty] {
-                    in_q[dirty] = true;
-                    queue.push_back(dirty);
-                }
-            }
-        }
-        summaries
+        Some((rev, in_q, queue))
     }
 
     pub(super) fn add_live_call_edges(
@@ -201,53 +225,56 @@ impl<'a> TaintBuilder<'a> {
         callees: &mut Vec<u32>,
     ) {
         callees.clear();
-        let (args, param_offset, recv_expr): (&[zed_syntax::ast::CallArg], usize, Option<ExprId>) =
-            match expr {
-                Expr::Call { callee, args } => {
-                    self.resolve_call_nodes(eid, Some(*callee), callees);
-                    if callees.is_empty() {
-                        self.collect_expr_fn_targets(*callee, callees);
+        let (args, param_offset, recv_expr): (&[CallArg], usize, Option<ExprId>) = match expr {
+            Expr::Call { callee, args } => {
+                self.resolve_call_nodes(eid, Some(*callee), callees);
+                if callees.is_empty() {
+                    self.collect_expr_fn_targets(*callee, callees);
+                }
+                if callees.is_empty() {
+                    self.wire_omitted_struct_default_edges(*callee, args, caller, gb);
+                }
+                (args, 0, None)
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+            }
+            | Expr::MutMethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                self.resolve_method_nodes(eid, *method, callees);
+                (args, 1, Some(*receiver))
+            }
+            Expr::InfixCall { lhs, rhs, .. } => {
+                self.resolve_call_nodes(eid, None, callees);
+                for &side in &[*lhs, *rhs] {
+                    let mut side_fns = Vec::new();
+                    self.resolve_call_nodes(side, Some(side), &mut side_fns);
+                    self.collect_expr_all_fn_nids(side, &mut side_fns);
+                    for c in side_fns {
+                        gb.add_edge(caller, DsNodeId(c));
                     }
-                    if callees.is_empty() {
-                        self.wire_omitted_struct_default_edges(*callee, args, caller, gb);
-                    }
-                    (args, 0, None)
                 }
-                Expr::MethodCall {
-                    receiver,
-                    method,
-                    args,
-                }
-                | Expr::MutMethodCall {
-                    receiver,
-                    method,
-                    args,
-                } => {
-                    self.resolve_method_nodes(eid, *method, callees);
-                    (args, 1, Some(*receiver))
-                }
-                Expr::InfixCall { lhs, rhs, .. } => {
-                    self.resolve_call_nodes(eid, None, callees);
-                    for &side in &[*lhs, *rhs] {
-                        let mut side_fns = Vec::new();
-                        self.resolve_call_nodes(side, Some(side), &mut side_fns);
-                        self.collect_expr_all_fn_nids(side, &mut side_fns);
-                        for c in side_fns {
-                            gb.add_edge(caller, DsNodeId(c));
-                        }
-                    }
-                    (&[], 0, None)
-                }
-                Expr::Name(_) => {
-                    if let Some(Resolution::Single(d)) = self.resolved.expr_resolution(eid)
-                        && let Some(&vnid) = self.value_bind_nodes.get(d)
-                    {
+                (&[], 0, None)
+            }
+            Expr::Name(_) => {
+                if let Some(Resolution::Single(d)) = self.resolved.expr_resolution(eid) {
+                    if let Some(&vnid) = self.value_bind_nodes.get(d) {
                         gb.add_edge(caller, DsNodeId(vnid));
+                    } else if let Some(&fnid) = self.node_idx.get(&TaintNodeKey::Def(*d))
+                        && fnid != caller.0
+                    {
+                        gb.add_edge(caller, DsNodeId(fnid));
                     }
-                    return;
                 }
-                _ => return,
-            };
+                return;
+            }
+            _ => return,
+        };
         for &c in callees.iter() {
             gb.add_edge(caller, DsNodeId(c));
             self.wire_omitted_param_default_edges(c as usize, args, param_offset, caller, gb);
@@ -265,7 +292,7 @@ impl<'a> TaintBuilder<'a> {
     fn wire_call_arg_edges(
         &self,
         eid: ExprId,
-        args: &[zed_syntax::ast::CallArg],
+        args: &[CallArg],
         caller: DsNodeId,
         gb: &mut DiGraphBuilder,
         callees: &mut Vec<u32>,
@@ -290,11 +317,11 @@ impl<'a> TaintBuilder<'a> {
         }
     }
 
-    pub(super) fn record_def_var_taint(&mut self, def_id: DefId, tv: TaintVal) {
+    pub(super) fn record_def_var_taint(&mut self, def_id: DefId, tv: &TaintVal) {
         let prev = self
             .def_var_taint
             .get(&def_id)
-            .copied()
+            .cloned()
             .unwrap_or(TaintVal::CLEAN);
         let joined = prev.join(tv);
         if joined != prev {
@@ -305,18 +332,18 @@ impl<'a> TaintBuilder<'a> {
         }
     }
 
-    pub(super) fn record_local_capture_flow(&mut self, def_id: DefId, tv: TaintVal) {
+    pub(super) fn record_local_capture_flow(&mut self, def_id: DefId, tv: &TaintVal) {
         if !self.record_flows {
             return;
         }
-        self.record_def_var_taint(def_id, tv.strip_param_masks());
-        let mut cap = tv.outer;
+        self.record_def_var_taint(def_id, &tv.strip_param_masks());
+        let mut cap = tv.outer.clone();
         if let Some(cur) = self.cur_eval_nid
-            && tv.param_mask != 0
+            && !tv.param_mask.is_empty()
         {
-            cap = cap.add_owner(cur, tv.param_mask);
+            cap = cap.add_owner(cur, &tv.param_mask);
         }
-        self.record_def_outer_capture(def_id, cap);
+        self.record_def_outer_capture(def_id, &cap);
     }
 
     pub(super) fn record_lambda_param_taint(&mut self, lam_eid: ExprId, slot: usize, t: TaintSet) {
@@ -345,8 +372,11 @@ impl<'a> TaintBuilder<'a> {
         let Some(Resolution::Single(def_id)) = res else {
             return TaintVal::CLEAN;
         };
-        if let Some(&lv) = locals.get(def_id) {
-            return lv;
+        if let Some(lv) = locals.get(def_id) {
+            return lv.clone();
+        }
+        if let Some(tv) = self.lookup_default_preceding_taint(*def_id) {
+            return tv;
         }
         if let Some(cur) = self.cur_eval_nid
             && self.def_reader_seen.insert((*def_id, cur as usize))
@@ -359,13 +389,15 @@ impl<'a> TaintBuilder<'a> {
         let mut tv = self
             .def_var_taint
             .get(def_id)
-            .copied()
+            .cloned()
             .unwrap_or(TaintVal::CLEAN)
             .strip_param_masks();
-        if let Some(&cap) = self.def_outer_pmask.get(def_id) {
+        if let Some(cap) = self.def_outer_pmask.get(def_id) {
             let (matched, rem) = cap.split_for_caller(self.cur_eval_nid);
-            tv.param_mask |= matched;
-            tv.outer = tv.outer.join(rem);
+            tv.param_mask.union_assign(&matched);
+            if !rem.is_empty() {
+                tv.outer = tv.outer.join(&rem);
+            }
         }
         tv
     }
@@ -373,7 +405,7 @@ impl<'a> TaintBuilder<'a> {
     pub(super) fn propagate_primed_sym(
         &self,
         sym: SymId,
-        tv: TaintVal,
+        tv: &TaintVal,
         locals: &mut FastHashMap<DefId, TaintVal>,
         local_by_name: &FastHashMap<&'a str, Vec<DefId>>,
     ) {
@@ -387,7 +419,7 @@ impl<'a> TaintBuilder<'a> {
         if let Some(defs) = local_by_name.get(base) {
             for &d in defs {
                 if let Some(cur) = locals.get_mut(&d) {
-                    *cur = cur.join(tv);
+                    cur.join_in_place(tv);
                 }
             }
         }
@@ -401,7 +433,13 @@ impl<'a> TaintBuilder<'a> {
     ) -> TaintVal {
         let get = |id: ExprId| self.live_val(id, expr_vals);
         match self.ast.stmt(sid) {
-            Some(Stmt::Return(vs)) => vs.iter().fold(TaintVal::CLEAN, |acc, &v| acc.join(get(v))),
+            Some(Stmt::Return(vs)) => {
+                let mut acc = TaintVal::CLEAN;
+                for &v in vs {
+                    acc.join_in_place(&get(v));
+                }
+                acc
+            }
             Some(Stmt::While(c) | Stmt::Until(c)) => {
                 let mut cv = get(*c);
                 cv.domain = cv.domain.join(cv.val);
@@ -437,52 +475,6 @@ impl<'a> TaintBuilder<'a> {
                 }
             }
             _ => TaintVal::CLEAN,
-        }
-    }
-
-    fn targets_have_prime(&self, targets: &[BindTarget]) -> bool {
-        targets.iter().any(|t| {
-            matches!(
-                t,
-                BindTarget::Name(s)
-                    if self.interner.resolve(*s).is_some_and(|n| n.ends_with('\''))
-            )
-        })
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "call-site sink check validates explicit args and omitted parameter defaults"
-    )]
-    pub(super) fn check_call_sinks(
-        &mut self,
-        callee: ExprId,
-        targets: &[u32],
-        args: &[CallArg],
-        arg_vals: &[TaintVal],
-        positional: bool,
-        call_span: zed_span::Span,
-        summaries: &[TaintSummary],
-        expr_vals: &DenseMap<u32, TaintVal>,
-        mut violations: Option<&mut Vec<TaintViolation>>,
-    ) {
-        let mut sink_names = Vec::new();
-        self.collect_expr_sinks(callee, false, &mut sink_names);
-        for sink_name in &sink_names {
-            if let Some(sink) = self.config.find_sink(sink_name, false).cloned() {
-                let decl_nid = self.find_sink_decl_nid(targets, sink_name);
-                self.check_sink_call(
-                    &sink,
-                    decl_nid,
-                    args,
-                    arg_vals,
-                    positional,
-                    call_span,
-                    summaries,
-                    expr_vals,
-                    violations.as_deref_mut(),
-                );
-            }
         }
     }
 }

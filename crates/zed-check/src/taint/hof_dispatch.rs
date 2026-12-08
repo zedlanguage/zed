@@ -1,6 +1,6 @@
-//! Interprocedural omitted-default taint evaluation, declared sink-default
-//! checking, HOF callback contract/return-taint dispatch (`G-B6`), and
-//! interprocedural collection HOF parameter-callback recording (`O-B4`/`G-B5`).
+//! Interprocedural omitted-default taint evaluation (`O(popcount)`), declared
+//! sink-default checking, HOF callback contract/return-taint dispatch (`G-B6`),
+//! and interprocedural collection HOF parameter-callback recording (`R6-R9-U4`).
 
 #![forbid(unsafe_code)]
 
@@ -13,20 +13,23 @@ use zed_syntax::ast::{CallArg, ExprId};
 
 use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
-use super::closure_env::{ClosureEnvMap, PathClosureEnv, synth_hof_slots};
-use super::hof_carry::{OuterCaptures, param_bit};
+use super::closure_env::{ClosureEnvMap, EnvId, synth_hof_slots};
 use super::lattice::TaintSet;
+use super::outer_calls::CallChainMap;
 use super::param_flow::{ParamPathBind, make_param_sink_violation};
+use super::param_mask::{OuterCaptures, ParamMask};
 use super::sink_demand::{
     is_method_meta, map_call_arg_param_indices_mode, map_labels_to_meta_indices,
     map_sink_or_meta_slots, sink_slot_demands_clean,
 };
+use super::sink_unresolved::ResolvedCallArg;
 use super::sinks::{TaintSinkRule, TaintViolation, make_param_violation};
 use super::transfer::{TaintVal, extract_secret_subset};
 
 impl TaintBuilder<'_> {
-    /// Evaluates an omitted parameter default node `dnid` left-to-right against
-    /// already-evaluated preceding parameter slots `prev_vals[0..pidx]` (`O-B6`/`G-B3`).
+    /// Evaluates an omitted parameter default node `dnid` against preceding
+    /// slots `prev_vals` in `O(popcount)` with zero intermediate allocation
+    /// (`params`, `R6-R9-U4`).
     pub(super) fn eval_omitted_param_default(
         &self,
         dnid: usize,
@@ -34,17 +37,26 @@ impl TaintBuilder<'_> {
         prev_vals: &[TaintVal],
     ) -> TaintVal {
         let sum = summaries[dnid];
-        let prev_taints: Vec<TaintSet> = prev_vals.iter().map(|v| v.effective()).collect();
-        let val = sum.apply_to_args(&prev_taints);
-        let mut pmask = 0u64;
+        let ret_mask = &self.node_ret_pmask[dnid];
+        let mut val = if sum.is_sanitizer {
+            sum.declared_return_taint.unwrap_or(TaintSet::CLEAN)
+        } else {
+            sum.effective_taint()
+        };
+        let mut pmask = ParamMask::EMPTY;
         let mut outer = OuterCaptures::EMPTY;
         let mut in_sec = TaintSet::CLEAN;
-        for (idx, &pv) in prev_vals.iter().enumerate() {
-            if sum.param_flows_to_return(idx) {
-                pmask |= pv.param_mask;
-                outer = outer.join(pv.outer);
-                in_sec = in_sec.join(pv.secret);
-            }
+        if !sum.is_sanitizer {
+            ret_mask.for_each_bit(|idx| {
+                if let Some(pv) = prev_vals.get(idx) {
+                    val = val.join(pv.effective());
+                    pmask.union_assign(&pv.param_mask);
+                    if !pv.outer.is_empty() {
+                        outer = outer.join(&pv.outer);
+                    }
+                    in_sec = in_sec.join(pv.secret);
+                }
+            });
         }
         let mut tv = TaintVal {
             val,
@@ -84,7 +96,7 @@ impl TaintBuilder<'_> {
         let mut prev_vals: Vec<TaintVal> = Vec::with_capacity(params.len());
         for (pidx, p) in params.iter().enumerate() {
             if let Some(Some(sv)) = supplied_vals.get(pidx) {
-                prev_vals.push(*sv);
+                prev_vals.push(sv.clone());
                 continue;
             }
             if pidx < skip {
@@ -94,7 +106,7 @@ impl TaintBuilder<'_> {
             let dtv = p.default_nid.map_or(TaintVal::CLEAN, |dnid| {
                 self.eval_omitted_param_default(dnid as usize, summaries, &prev_vals)
             });
-            prev_vals.push(dtv);
+            prev_vals.push(dtv.clone());
             if p.default_nid.is_none() {
                 continue;
             }
@@ -108,26 +120,26 @@ impl TaintBuilder<'_> {
                 Some(p.name),
                 slot_offset,
             ) {
-                self.record_and_report_sink(rule, slot, dtv, call_span, violations.as_deref_mut());
+                self.record_and_report_sink(rule, slot, &dtv, call_span, violations.as_deref_mut());
             }
         }
     }
 
     /// Evaluates the return taint of a concrete HOF callback `tid` invoked with
     /// `resolved_args` (honoring `@sanitizer`, captured outer parameters, and
-    /// closure capture environments, `G-B6` / `R6-R7-U5`).
+    /// closure capture environments).
     #[expect(
         clippy::too_many_arguments,
         reason = "HOF callback return evaluator applies summary, omitted defaults, and closure capture env"
     )]
     pub(super) fn eval_hof_callback_ret_val(
-        &self,
+        &mut self,
         tid: usize,
         cb_expr: Option<ExprId>,
-        explicit_env: Option<&PathClosureEnv>,
-        cb_val: TaintVal,
+        explicit_env: Option<EnvId>,
+        cb_val: &TaintVal,
         labels: &[Option<SymId>],
-        resolved_args: &[(Option<SymId>, TaintVal, Option<ExprId>, Span)],
+        resolved_args: &[ResolvedCallArg],
         in_cs: bool,
         summaries: &[TaintSummary],
         closure_envs: &ClosureEnvMap,
@@ -135,7 +147,7 @@ impl TaintBuilder<'_> {
         let sum = summaries[tid];
         let in_sec = resolved_args
             .iter()
-            .fold(TaintSet::CLEAN, |acc, (_, tv, _, _)| acc.join(tv.secret));
+            .fold(TaintSet::CLEAN, |acc, r| acc.join(r.slot.val.secret));
         if sum.is_sanitizer {
             let out_t = sum.declared_return_taint.unwrap_or(TaintSet::CLEAN);
             let sec = if in_cs && self.config.strict_cryptosafe_secrets {
@@ -151,11 +163,11 @@ impl TaintBuilder<'_> {
         let count = meta.params.len().max(max_idx);
         let mut slot_vals = vec![TaintVal::CLEAN; count];
         let mut supplied = vec![false; count];
-        for (k, &(_, tv, _, _)) in resolved_args.iter().enumerate() {
+        for (k, r) in resolved_args.iter().enumerate() {
             let pidx = slot_indices[k];
             if pidx < count {
                 supplied[pidx] = true;
-                slot_vals[pidx] = slot_vals[pidx].join(tv);
+                slot_vals[pidx].join_in_place(&r.slot.val);
             }
         }
         for (pidx, p) in meta.params.iter().enumerate() {
@@ -167,17 +179,20 @@ impl TaintBuilder<'_> {
                     self.eval_omitted_param_default(dnid as usize, summaries, &slot_vals[..pidx]);
             }
         }
-        let arg_taints: Vec<TaintSet> = slot_vals.iter().map(|v| v.effective()).collect();
-        let val = sum.apply_to_args(&arg_taints);
-        let mut pmask = 0u64;
+        let ret_mask = &self.node_ret_pmask[tid];
+        let mut val = sum.effective_taint();
+        let mut pmask = ParamMask::EMPTY;
         let mut outer = OuterCaptures::EMPTY;
-        for (pidx, &sv) in slot_vals.iter().enumerate() {
-            if sum.param_flows_to_return(pidx) {
-                pmask |= sv.param_mask;
-                outer = outer.join(sv.outer);
+        ret_mask.for_each_bit(|pidx| {
+            if let Some(sv) = slot_vals.get(pidx) {
+                val = val.join(sv.effective());
+                pmask.union_assign(&sv.param_mask);
+                if !sv.outer.is_empty() {
+                    outer = outer.join(&sv.outer);
+                }
             }
-        }
-        let sec = sum.secret_taint.join(if sum.param_to_return_mask != 0 {
+        });
+        let sec = sum.secret_taint.join(if !ret_mask.is_empty() {
             in_sec
         } else {
             TaintSet::CLEAN
@@ -213,26 +228,26 @@ impl TaintBuilder<'_> {
         violations: &mut Vec<TaintViolation>,
     ) {
         let meta = &self.nodes[nid];
+        if meta.params.iter().all(|p| p.declared_taint.is_none()) {
+            return;
+        }
         let pcount = meta.params.len();
         let mut supplied = vec![false; pcount];
         let mut slot_vals = vec![TaintVal::CLEAN; pcount];
-        for (idx, &tv) in arg_vals.iter().enumerate().take(param_offset) {
+        for (idx, tv) in arg_vals.iter().enumerate().take(param_offset) {
             if idx < pcount {
                 supplied[idx] = true;
-                slot_vals[idx] = tv;
+                slot_vals[idx] = tv.clone();
             }
             self.check_single_param_bound(nid, idx, tv.effective(), recv_span, violations);
         }
         let param_indices = map_call_arg_param_indices_mode(meta, args, param_offset, positional);
         for (pos, arg) in args.iter().enumerate() {
             let pidx = param_indices[pos];
-            let tv = arg_vals
-                .get(pos + param_offset)
-                .copied()
-                .unwrap_or(TaintVal::CLEAN);
+            let tv = arg_vals.get(pos + param_offset).unwrap_or(&TaintVal::CLEAN);
             if pidx < pcount {
                 supplied[pidx] = true;
-                slot_vals[pidx] = slot_vals[pidx].join(tv);
+                slot_vals[pidx].join_in_place(tv);
             }
             self.check_single_param_bound(nid, pidx, tv.effective(), arg.span, violations);
         }
@@ -242,8 +257,9 @@ impl TaintBuilder<'_> {
             {
                 let dtv =
                     self.eval_omitted_param_default(dnid as usize, summaries, &slot_vals[..pidx]);
+                let eff = dtv.effective();
                 slot_vals[pidx] = dtv;
-                self.check_single_param_bound(nid, pidx, dtv.effective(), call_span, violations);
+                self.check_single_param_bound(nid, pidx, eff, call_span, violations);
             }
         }
     }
@@ -281,7 +297,7 @@ impl TaintBuilder<'_> {
         &mut self,
         sink_name: &str,
         labels: &[Option<SymId>],
-        resolved_args: &[(Option<SymId>, TaintVal, Option<ExprId>, Span)],
+        resolved_args: &[ResolvedCallArg],
         call_span: Span,
         summaries: &[TaintSummary],
         expr_vals: &DenseMap<u32, TaintVal>,
@@ -302,15 +318,16 @@ impl TaintBuilder<'_> {
             labels,
             0,
         );
-        for (k, &(lbl_opt, data_tv, data_expr, data_span)) in resolved_args.iter().enumerate() {
+        for (k, r) in resolved_args.iter().enumerate() {
             let slot = slot_indices[k];
             if slot < supplied_vals.len() {
-                supplied_vals[slot] = Some(data_tv);
+                supplied_vals[slot] = Some(r.slot.val.clone());
             }
             let decl_meta = decl_nid.and_then(|i| self.nodes.get(i));
-            if sink_slot_demands_clean(&rule, decl_meta, self.interner, slot, lbl_opt, 0) {
-                let (tv, sp) = self.sink_slot_val(&rule, data_expr, data_tv, data_span, expr_vals);
-                self.record_and_report_sink(&rule, slot, tv, sp, violations.as_deref_mut());
+            if sink_slot_demands_clean(&rule, decl_meta, self.interner, slot, r.label, 0) {
+                let (tv, sp) =
+                    self.sink_slot_val(&rule, r.slot.expr, &r.slot.val, r.slot.span, expr_vals);
+                self.record_and_report_sink(&rule, slot, &tv, sp, violations.as_deref_mut());
             }
         }
         self.check_omitted_sink_defaults(
@@ -329,48 +346,42 @@ impl TaintBuilder<'_> {
         &mut self,
         tid: usize,
         labels: &[Option<SymId>],
-        resolved_args: &[(Option<SymId>, TaintVal, Option<ExprId>, Span)],
+        resolved_args: &[ResolvedCallArg],
         summaries: &[TaintSummary],
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
+        let _ = summaries;
         let slot_indices = map_labels_to_meta_indices(&self.nodes[tid], labels, 0);
-        let sum = summaries[tid];
         let lam_eid = match self.nodes[tid].key {
             TaintNodeKey::Lambda(e) => Some(e),
             _ => None,
         };
-        for (k, &(_, data_tv, _, data_span)) in resolved_args.iter().enumerate() {
+        for (k, r) in resolved_args.iter().enumerate() {
             let pidx = slot_indices[k];
             if let Some(le) = lam_eid {
-                self.record_lambda_param_taint(le, pidx, data_tv.effective());
+                self.record_lambda_param_taint(le, pidx, r.slot.val.effective());
             }
             self.check_target_param_slot(
                 tid,
-                &sum,
                 lam_eid.is_some(),
                 pidx,
-                data_tv,
-                data_span,
+                &r.slot.val,
+                r.slot.span,
                 violations.as_deref_mut(),
             );
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "HOF parameter slot check enforces sink demands and declared taint bounds"
-    )]
     pub(super) fn check_target_param_slot(
         &mut self,
         tid: usize,
-        sum: &TaintSummary,
         is_lambda: bool,
         pidx: usize,
-        data_tv: TaintVal,
+        data_tv: &TaintVal,
         data_span: Span,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
-        if (sum.param_sink_mask & param_bit(pidx)) != 0 {
+        if self.node_sink_pmask[tid].contains(pidx) {
             self.record_sink_demand(data_tv);
             let actual = data_tv.effective();
             if !is_lambda
@@ -425,13 +436,14 @@ impl TaintBuilder<'_> {
         nid: usize,
         mname: &str,
         arg_expr: Option<ExprId>,
-        explicit_env: Option<&PathClosureEnv>,
+        explicit_env: Option<EnvId>,
         arg_span: Span,
-        recv_val: TaintVal,
-        extra_val: TaintVal,
+        recv_val: &TaintVal,
+        extra_val: &TaintVal,
         in_cs: bool,
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
+        call_chains: &CallChainMap,
         expr_vals: &DenseMap<u32, TaintVal>,
         closure_envs: &ClosureEnvMap,
         violations: Option<&mut Vec<TaintViolation>>,
@@ -443,49 +455,21 @@ impl TaintBuilder<'_> {
         {
             return TaintVal::CLEAN;
         }
-        let synth_slots = synth_hof_slots(mname, recv_val, extra_val, arg_span);
+        let synth_slots =
+            synth_hof_slots(&mut self.env_arena, mname, recv_val, extra_val, arg_span);
         self.apply_callee_outer_param_calls(
             nid,
             arg_expr,
             explicit_env,
-            &synth_slots,
+            synth_slots,
             arg_span,
             in_cs,
             summaries,
             param_paths,
+            call_chains,
             expr_vals,
             closure_envs,
-            0,
             violations,
         )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "method sink precheck resolves optional method sink rule and checks arguments"
-    )]
-    pub(super) fn check_method_sink_if_needed(
-        &mut self,
-        call_eid: ExprId,
-        mname: &str,
-        targets: &[u32],
-        receiver: ExprId,
-        recv_val: TaintVal,
-        args: &[CallArg],
-        arg_vals: &[TaintVal],
-        summaries: &[TaintSummary],
-        expr_vals: &DenseMap<u32, TaintVal>,
-        violations: Option<&mut Vec<TaintViolation>>,
-    ) {
-        let call_span = self.ast.expr_span(call_eid).unwrap_or_else(Span::synthetic);
-        if !self.is_user_run_method(mname, call_eid)
-            && let Some(sink) = self.config.find_sink(mname, true).cloned()
-        {
-            let decl_nid = self.find_method_sink_decl_nid(call_eid, targets, mname);
-            self.check_method_sink_call(
-                &sink, decl_nid, receiver, recv_val, args, arg_vals, call_span, summaries,
-                expr_vals, violations,
-            );
-        }
     }
 }

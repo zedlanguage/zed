@@ -6,18 +6,21 @@
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    AstArena, BindTarget, Decl, DeclId, DisplayExpr, Expr, ExprId, FieldUpdate, IndexKey,
-    InitTarget, Stmt, StmtId, StringPart, StructField,
+    BindTarget, DeclId, DisplayExpr, Expr, ExprId, FieldUpdate, InitTarget, Stmt, StmtId,
+    StringPart,
 };
 
 use super::model::{ErasedRefusal, SpecContext};
 pub(super) use super::nested_decls::step_nested_decl;
+use super::recv::merge_bind_recv_kind;
+use super::struct_coerce::check_struct_to_record_coercion;
+use super::type_scope::resolve_type_kind_in;
 use super::walk::{
     CallableOrigin, RecvKind, WalkState, WalkTask, body_spec_context, check_empty_struct_default,
     check_field_read, check_impure_name_use, expr_callable_origin, infer_receiver_kind,
     infer_receiver_struct, push_annot_tasks, push_call_arg, push_expr_with_target, push_index_keys,
-    push_indexed_def_tasks, push_push_stmt_tasks, push_scoped_params, resolve_type_kind,
-    step_bind_targets, step_call, step_method_call, step_record_fields,
+    push_indexed_def_tasks, push_push_stmt_tasks, push_scoped_params, step_bind_targets, step_call,
+    step_method_call, step_record_fields,
 };
 
 pub(super) fn step_expr(
@@ -173,14 +176,22 @@ fn step_expr_compound(
             stack.push(WalkTask::EnterScope);
         }
         Expr::Lambda { params, body } => {
-            push_scoped_params(state, stack, params, *body, ctx, None, true);
+            push_scoped_params(state, stack, params, *body, ctx, None, None, true);
         }
         Expr::With { base, updates } => step_with_expr(state, stack, *base, updates, ctx),
         Expr::WithFacet { base, args, .. } => {
             for arg in args {
                 push_call_arg(state, stack, arg, ctx, false);
             }
-            stack.push(WalkTask::Expr(*base, ctx));
+            push_expr_with_target(stack, *base, ctx, target);
+        }
+        Expr::Without { base, args, .. } => {
+            if let Some(call_args) = args {
+                for arg in call_args {
+                    push_call_arg(state, stack, arg, ctx, false);
+                }
+            }
+            push_expr_with_target(stack, *base, ctx, target);
         }
         _ => step_expr_control(state, stack, expr, ctx, target),
     }
@@ -330,7 +341,21 @@ pub(super) fn step_stmt(
                 stack.push(WalkTask::Expr(*value, ctx));
             }
         }
-        Stmt::While(value) | Stmt::Until(value) | Stmt::Emit { value, .. } => {
+        Stmt::While(value) | Stmt::Until(value) => {
+            stack.push(WalkTask::Expr(*value, ctx));
+        }
+        Stmt::Emit { target, value } => {
+            if ctx.requires_pure_expr() {
+                state.refusals.push(ErasedRefusal::ImpureExpr {
+                    span,
+                    construct: "port emit `emit`".to_owned(),
+                });
+            }
+            if let Some(t) = target {
+                for &k in &t.keys {
+                    stack.push(WalkTask::Expr(k, ctx));
+                }
+            }
             stack.push(WalkTask::Expr(*value, ctx));
         }
         Stmt::IndexedDef {
@@ -348,25 +373,39 @@ pub(super) fn step_stmt(
             ));
             push_indexed_def_tasks(stack, keys, *value, boundaries, ctx);
         }
-        Stmt::Return(vals) => {
-            if ctx.allows_erased_read() && !state.fn_ctx.allows_erased_read() {
-                state.refusals.push(ErasedRefusal::ImpureExpr {
-                    span,
-                    construct: "early `return` from `@erased` subexpression in runtime function"
-                        .to_owned(),
-                });
-            }
-            let ret_ctx = state.fn_ctx;
-            let ret_struct = (vals.len() == 1).then_some(state.fn_ret_struct).flatten();
-            for &v in vals {
-                push_expr_with_target(stack, v, ret_ctx, ret_struct);
-            }
-        }
+        Stmt::Return(vals) => step_return_stmt(state, stack, vals, span, ctx),
         Stmt::Push { target, value } => {
             push_push_stmt_tasks(state, stack, target, *value, span, ctx);
         }
         Stmt::Decl(decl_id) => stack.push(WalkTask::Decl(*decl_id, ctx)),
         Stmt::Break | Stmt::Error => {}
+    }
+}
+
+fn step_return_stmt(
+    state: &mut WalkState<'_>,
+    stack: &mut Vec<WalkTask>,
+    vals: &[ExprId],
+    span: Span,
+    ctx: SpecContext,
+) {
+    if ctx.allows_erased_read() && !state.fn_ctx.allows_erased_read() {
+        state.refusals.push(ErasedRefusal::ImpureExpr {
+            span,
+            construct: "early `return` from `@erased` subexpression in runtime function".to_owned(),
+        });
+    }
+    let ret_ctx = state.fn_ctx;
+    if vals.len() == 1
+        && let Some(rt) = state.fn_ret_ty
+    {
+        let vspan = state.ast.expr_span(vals[0]).unwrap_or(span);
+        let vkind = infer_receiver_kind(state, vals[0]);
+        check_struct_to_record_coercion(state, rt, true, None, vkind, vspan, ret_ctx);
+    }
+    let ret_struct = (vals.len() == 1).then_some(state.fn_ret_struct).flatten();
+    for &v in vals {
+        push_expr_with_target(stack, v, ret_ctx, ret_struct);
     }
 }
 
@@ -381,15 +420,20 @@ fn step_initial_stmt(
     let mut init_struct = None;
     match target {
         InitTarget::Typed { name, ty } => {
-            let k = resolve_type_kind(state.ast, &state.struct_scope, *ty);
-            if let Some(RecvKind::Struct(s)) = k {
+            let explicit =
+                resolve_type_kind_in(state.ast, state.index, Some(&state.type_scope), None, *ty);
+            let inferred = infer_receiver_kind(state, value);
+            let vspan = state.ast.expr_span(value).unwrap_or_else(Span::synthetic);
+            check_struct_to_record_coercion(state, *ty, true, None, inferred, vspan, ctx);
+            if let Some(RecvKind::Struct(s)) = explicit {
                 init_struct = Some(s);
             }
+            let k = merge_bind_recv_kind(explicit, inferred);
             let init_origin = if rhs_origin == CallableOrigin::UnknownParam
                 && super::walk::type_contains_arrow(
                     state.ast,
                     state.index,
-                    Some(&state.struct_scope),
+                    Some(&state.type_scope),
                     *ty,
                 ) {
                 CallableOrigin::UnknownFn
@@ -440,55 +484,4 @@ pub(super) fn check_item_read(state: &mut WalkState<'_>, sym: SymId, span: Span,
 
 pub(super) fn sym_str(interner: &Interner, sym: SymId) -> &str {
     interner.resolve(sym).unwrap_or("_")
-}
-
-pub(super) fn push_nested_decl_exprs(ast: &AstArena, mut cur: DeclId, out: &mut Vec<ExprId>) {
-    while let Some(Decl::Annotated { decl, .. }) = ast.decl(cur) {
-        cur = *decl;
-    }
-    match ast.decl(cur) {
-        Some(Decl::Function { params, body, .. } | Decl::Method { params, body, .. }) => {
-            out.push(*body);
-            out.extend(params.iter().filter_map(|p| p.default));
-        }
-        Some(Decl::Struct { fields, .. }) => {
-            for f in fields {
-                if let StructField::Typed {
-                    default: Some(d), ..
-                } = f
-                {
-                    out.push(*d);
-                }
-            }
-        }
-        Some(Decl::Bind { value, .. } | Decl::Expr(value)) => out.push(*value),
-        Some(Decl::Push { target, value }) => {
-            out.push(*value);
-            out.extend(target.keys.iter().copied());
-        }
-        Some(Decl::IndexedDef {
-            keys,
-            value,
-            boundaries,
-            ..
-        }) => {
-            out.push(*value);
-            for k in keys {
-                match *k {
-                    IndexKey::Bound { iter, .. } => out.push(iter),
-                    IndexKey::Expr { expr, .. } => out.push(expr),
-                }
-            }
-            for b in boundaries {
-                out.push(b.value);
-                for k in &b.keys {
-                    match *k {
-                        IndexKey::Bound { iter, .. } => out.push(iter),
-                        IndexKey::Expr { expr, .. } => out.push(expr),
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
 }

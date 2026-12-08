@@ -2,21 +2,20 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::{FastHashMap, FastHashSet};
-use zed_intern::SymId;
 use zed_syntax::ast::{
-    BindTarget, BoundaryItem, CallArg, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget, Param,
-    PatId, Stmt, StmtId, StructField,
+    BindTarget, CallArg, Decl, DeclId, Expr, ExprId, InitTarget, Param, PatId, Stmt, StmtId, TypeId,
 };
 
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 
 use super::super::call_loc_hash_ast::{has_annot, peel_annots};
 use super::super::call_loc_nested::is_scalar_type_id;
+use super::defaults::{is_hof_combinator_name, sym_str};
 use super::effect_scope::for_each_pat_binder;
-use super::env::{is_hof_combinator_name, is_primed_loop_push, is_pure_non_callable_expr, sym_str};
+use super::env::{is_primed_loop_push, is_pure_non_callable_expr};
 use super::nested::{arg_expr_has_unknown_callback, is_hof_cb_arg_pos};
 use super::scan::{FnOwner, LocalKind, OwnerFrame, UnitScan};
+use super::scan_refs::{push_annot_arg_tasks, push_indexed_tasks, push_keys};
 
 pub(super) enum ScanTask {
     Expr(ExprId),
@@ -29,26 +28,74 @@ pub(super) enum ScanTask {
     PopFrame,
 }
 
+fn param_local_kind(sc: &UnitScan<'_>, ty: Option<TypeId>) -> LocalKind {
+    if ty.is_some_and(|tid| is_scalar_type_id(sc.ast, sc.interner, tid)) {
+        LocalKind::KnownLocal
+    } else {
+        LocalKind::UnknownCallable
+    }
+}
+
 pub(super) fn push_fn_tasks(
-    sc: &UnitScan<'_>,
+    sc: &mut UnitScan<'_>,
     stack: &mut Vec<ScanTask>,
+    owner_info: Option<(DeclId, FnOwner, bool)>,
     params: &[Param],
     body: ExprId,
 ) {
     stack.push(ScanTask::PopScope);
-    stack.push(ScanTask::Expr(body));
+    if let Some((_, body_owner, can_obs)) = owner_info {
+        stack.push(ScanTask::PopFrame);
+        stack.push(ScanTask::Expr(body));
+        stack.push(ScanTask::PushOwner(body_owner, can_obs));
+    } else {
+        stack.push(ScanTask::Expr(body));
+    }
     for p in params.iter().rev() {
-        let kind = if p
-            .ty
-            .is_some_and(|tid| is_scalar_type_id(sc.ast, sc.interner, tid))
-        {
-            LocalKind::KnownLocal
-        } else {
-            LocalKind::UnknownCallable
-        };
+        let kind = param_local_kind(sc, p.ty);
         stack.push(ScanTask::BindLocal(p.name, kind));
         if let Some(def) = p.default {
-            stack.push(ScanTask::Expr(def));
+            if let Some((decl_id, body_owner, can_obs)) = owner_info {
+                let pd = FnOwner::ParamDefault(decl_id, p.name);
+                if can_obs {
+                    sc.loc_callers_of.entry(pd).or_default().push(body_owner);
+                }
+                stack.extend([
+                    ScanTask::PopFrame,
+                    ScanTask::Expr(def),
+                    ScanTask::PushOwner(pd, can_obs),
+                ]);
+            } else {
+                stack.push(ScanTask::Expr(def));
+            }
+        }
+    }
+    stack.push(ScanTask::EnterScope);
+}
+
+pub(super) fn push_struct_default_tasks(
+    sc: &UnitScan<'_>,
+    stack: &mut Vec<ScanTask>,
+    struct_decl: DeclId,
+) {
+    let Some(fields) = sc.struct_flat_fields(struct_decl) else {
+        return;
+    };
+    if !fields.iter().any(|f| f.is_own && f.default.is_some()) {
+        return;
+    }
+    stack.push(ScanTask::PopScope);
+    for f in fields.iter().rev() {
+        let kind = param_local_kind(sc, Some(f.ty));
+        stack.push(ScanTask::BindLocal(f.name, kind));
+        if f.is_own
+            && let Some(def) = f.default
+        {
+            stack.extend([
+                ScanTask::PopFrame,
+                ScanTask::Expr(def),
+                ScanTask::PushOwner(FnOwner::StructDefault(struct_decl, f.name), false),
+            ]);
         }
     }
     stack.push(ScanTask::EnterScope);
@@ -57,7 +104,11 @@ pub(super) fn push_fn_tasks(
 fn local_kind_for_rhs(sc: &UnitScan<'_>, mut value: ExprId) -> LocalKind {
     loop {
         match sc.ast.expr(value) {
-            Some(Expr::Annotated { expr, .. } | Expr::WithFacet { base: expr, .. }) => {
+            Some(
+                Expr::Annotated { expr, .. }
+                | Expr::WithFacet { base: expr, .. }
+                | Expr::Without { base: expr, .. },
+            ) => {
                 value = *expr;
             }
             Some(Expr::Block {
@@ -74,29 +125,6 @@ fn local_kind_for_rhs(sc: &UnitScan<'_>, mut value: ExprId) -> LocalKind {
             Some(Expr::Lambda { .. }) => return LocalKind::KnownLocal,
             Some(e) if is_pure_non_callable_expr(e) => return LocalKind::KnownLocal,
             _ => return LocalKind::UnknownCallable,
-        }
-    }
-}
-
-pub(super) fn push_indexed_tasks(
-    stack: &mut Vec<ScanTask>,
-    keys: &[IndexKey],
-    value: ExprId,
-    boundaries: &[BoundaryItem],
-) {
-    for b in boundaries {
-        push_keys(stack, &b.keys);
-        stack.push(ScanTask::Expr(b.value));
-    }
-    push_keys(stack, keys);
-    stack.push(ScanTask::Expr(value));
-}
-
-fn push_keys(stack: &mut Vec<ScanTask>, keys: &[IndexKey]) {
-    for k in keys {
-        match *k {
-            IndexKey::Bound { iter, .. } => stack.push(ScanTask::Expr(iter)),
-            IndexKey::Expr { expr, .. } => stack.push(ScanTask::Expr(expr)),
         }
     }
 }
@@ -138,6 +166,46 @@ fn record_punned_args(sc: &mut UnitScan<'_>, args: &[CallArg]) {
     }
 }
 
+fn step_call_scan(
+    sc: &mut UnitScan<'_>,
+    callee: ExprId,
+    args: &[CallArg],
+    stack: &mut Vec<ScanTask>,
+) -> bool {
+    match sc.ast.expr(callee) {
+        Some(Expr::Name(s)) => {
+            let cname = sym_str(sc.interner, *s);
+            if let Some(struct_decl) = sc.resolve_struct_ctor(*s) {
+                sc.record_struct_ctor_call(struct_decl, args);
+            } else {
+                if sc.is_local_unknown_callable(*s)
+                    || (is_hof_combinator_name(cname)
+                        && args_have_unknown_callable(sc, cname, args))
+                {
+                    sc.mark_current_effectful();
+                }
+                sc.record_call_callee(*s, args, true, false);
+            }
+            record_punned_args(sc, args);
+            for a in args {
+                if let Some(v) = a.value {
+                    stack.push(ScanTask::Expr(v));
+                }
+            }
+            true
+        }
+        Some(Expr::Lambda { .. }) => {
+            record_punned_args(sc, args);
+            false
+        }
+        _ => {
+            sc.mark_current_effectful();
+            record_punned_args(sc, args);
+            false
+        }
+    }
+}
+
 fn step_expr(
     sc: &mut UnitScan<'_>,
     eid: ExprId,
@@ -153,24 +221,14 @@ fn step_expr(
             return;
         }
         Expr::Call { callee, args } => {
-            match sc.ast.expr(*callee) {
-                Some(Expr::Name(s)) => {
-                    let cname = sym_str(sc.interner, *s);
-                    if let Some(struct_decl) = sc.resolve_struct_ctor(*s) {
-                        sc.record_struct_ctor_call(struct_decl, args);
-                    } else if sc.is_local_unknown_callable(*s)
-                        || (is_hof_combinator_name(cname)
-                            && args_have_unknown_callable(sc, cname, args))
-                    {
-                        sc.mark_current_effectful();
-                    }
-                }
-                Some(Expr::Lambda { .. }) => {}
-                _ => sc.mark_current_effectful(),
+            if step_call_scan(sc, *callee, args, stack) {
+                return;
             }
-            record_punned_args(sc, args);
         }
         Expr::WithFacet { args, .. } => record_punned_args(sc, args),
+        Expr::Without {
+            args: Some(args), ..
+        } => record_punned_args(sc, args),
         Expr::Annotated { annots, .. } => {
             for a in annots {
                 record_punned_args(sc, &a.args);
@@ -188,7 +246,7 @@ fn step_expr(
             {
                 sc.mark_current_effectful();
             }
-            sc.record_sym_ref(*method, false);
+            sc.record_call_callee(*method, args, false, true);
             record_punned_args(sc, args);
         }
         Expr::InfixCall { op, .. } => {
@@ -214,7 +272,7 @@ fn step_expr(
     stack.extend(kids.iter().copied().map(ScanTask::Expr));
 }
 
-fn step_expr_scoped(sc: &UnitScan<'_>, expr: &Expr, stack: &mut Vec<ScanTask>) -> bool {
+fn step_expr_scoped(sc: &mut UnitScan<'_>, expr: &Expr, stack: &mut Vec<ScanTask>) -> bool {
     match expr {
         Expr::Block { stmts, tail } => {
             stack.push(ScanTask::PopScope);
@@ -226,7 +284,7 @@ fn step_expr_scoped(sc: &UnitScan<'_>, expr: &Expr, stack: &mut Vec<ScanTask>) -
             }
             stack.push(ScanTask::EnterScope);
         }
-        Expr::Lambda { params, body } => push_fn_tasks(sc, stack, params, *body),
+        Expr::Lambda { params, body } => push_fn_tasks(sc, stack, None, params, *body),
         Expr::Match { scrutinee, arms } => {
             for arm in arms.iter().rev() {
                 stack.push(ScanTask::PopScope);
@@ -334,6 +392,9 @@ fn step_stmt(
         {
             sc.mark_current_effectful();
         }
+        Some(Stmt::Emit { .. }) => {
+            sc.mark_current_effectful();
+        }
         Some(Stmt::IndexedDef {
             name,
             keys,
@@ -385,21 +446,9 @@ fn step_nested_decl(sc: &mut UnitScan<'_>, did: DeclId, stack: &mut Vec<ScanTask
             stack.push(ScanTask::Expr(*value));
         }
         Some(Decl::Struct { name, fields, .. }) => {
+            sc.ensure_struct_fields_registered(inner, fields);
             sc.bind_struct(*name, inner);
-            for f in fields.iter().rev() {
-                if let StructField::Typed {
-                    name: fn_,
-                    default: Some(d),
-                    ..
-                } = f
-                {
-                    stack.extend([
-                        ScanTask::PopFrame,
-                        ScanTask::Expr(*d),
-                        ScanTask::PushOwner(FnOwner::StructDefault(inner, *fn_), false),
-                    ]);
-                }
-            }
+            push_struct_default_tasks(sc, stack, inner);
         }
         Some(Decl::IndexedDef {
             name,
@@ -419,76 +468,20 @@ fn step_nested_decl(sc: &mut UnitScan<'_>, did: DeclId, stack: &mut Vec<ScanTask
                 name, params, body, ..
             },
         ) => {
+            let is_method = matches!(sc.ast.decl(inner), Some(Decl::Method { .. }));
             let can_obs = has_annot(&annots, sc.interner, "diagnostic")
                 || has_annot(&annots, sc.interner, "log")
                 || has_annot(&annots, sc.interner, "law");
+            sc.register_nested_fn_defaults(inner, params, is_method);
             sc.bind_local(*name, LocalKind::NestedFn(inner));
-            let next_depth = sc.scope_depth + 1;
-            sc.frames.push(OwnerFrame {
-                owner: FnOwner::Nested(inner),
-                can_observe_loc: can_obs,
-                bind_depth: next_depth,
-            });
-            stack.push(ScanTask::PopFrame);
-            push_fn_tasks(sc, stack, params, *body);
+            push_fn_tasks(
+                sc,
+                stack,
+                Some((inner, FnOwner::Nested(inner), can_obs)),
+                params,
+                *body,
+            );
         }
         _ => {}
-    }
-}
-
-pub(super) fn record_nested_capture(
-    frames: &[OwnerFrame],
-    depth: usize,
-    sym: SymId,
-    dst: &mut FastHashMap<DeclId, Vec<SymId>>,
-) {
-    for frame in frames {
-        if depth < frame.bind_depth
-            && let FnOwner::Nested(cur_did) = frame.owner
-        {
-            dst.entry(cur_did).or_default().push(sym);
-        }
-    }
-}
-
-pub(super) fn push_annot_arg_tasks(stack: &mut Vec<ScanTask>, annots: &[zed_syntax::ast::Annot]) {
-    for arg in annots.iter().flat_map(|a| &a.args) {
-        if let Some(v) = arg.value {
-            stack.push(ScanTask::Expr(v));
-        }
-    }
-}
-
-pub(super) fn scan_owned_expr(
-    sc: &mut UnitScan<'_>,
-    owner: FnOwner,
-    can_obs: bool,
-    annots: &[zed_syntax::ast::Annot],
-    expr: ExprId,
-    stack: &mut Vec<ScanTask>,
-    kids: &mut Vec<ExprId>,
-) {
-    stack.clear();
-    sc.frames.clear();
-    sc.push_owner(owner, can_obs);
-    push_annot_arg_tasks(stack, annots);
-    stack.push(ScanTask::Expr(expr));
-    run_scan(sc, stack, kids);
-    sc.frames.clear();
-}
-
-pub(super) fn propagate_owner_set(
-    set: &mut FastHashSet<FnOwner>,
-    callers_of: &FastHashMap<FnOwner, Vec<FnOwner>>,
-) {
-    let mut work: Vec<FnOwner> = set.iter().copied().collect();
-    while let Some(callee) = work.pop() {
-        if let Some(callers) = callers_of.get(&callee) {
-            for &caller in callers {
-                if set.insert(caller) {
-                    work.push(caller);
-                }
-            }
-        }
     }
 }

@@ -1,6 +1,6 @@
 //! Returned-closure environment forwarding (`record_returned_closure_env`),
-//! multi-hop outer-call forwarding, and omitted struct-default closure binding
-//! attachment (`R6-R8-U4`).
+//! curried callee-env forwarding, and omitted struct-default
+//! closure binding attachment (`R6-R9-U4`).
 
 #![forbid(unsafe_code)]
 
@@ -13,29 +13,33 @@ use zed_syntax::ast::{CallArg, DeclId, ExprId};
 
 use super::TaintSummary;
 use super::analyze::{CallableMeta, TaintBuilder};
-use super::closure_env::{ClosureBinding, ClosureEnvMap, OuterParamFnCall, PathClosureEnv};
+use super::closure_env::{ClosureEnvMap, PathClosureEnv};
+pub(super) use super::closure_env_map::collect_owner_slots;
+use super::closure_env_map::{EnvId, SlotSetId};
 use super::hof_carry::carried_for_sanitizer_hof;
 use super::lattice::TaintSet;
+use super::outer_calls::CallChainMap;
 use super::param_flow::{ParamPathBind, map_sink_call_arg_slots};
 use super::sink_demand::map_labels_to_meta_indices;
-use super::sink_unresolved::MappedArgSlot;
+use super::sink_val::resolve_pun_def;
 use super::sinks::{TaintSinkRule, TaintViolation};
 use super::transfer::{TaintVal, extract_secret_subset};
 
 impl TaintBuilder<'_> {
-    /// Records captured argument slots in `closure_envs` when calling `callee_nid`
-    /// returns a closure capturing `callee_nid`'s parameters (`wrap(mysink)`, `konst(u)`),
-    /// propagates stored callee-return closure envs (`mkw()`, `mkw2()`) and
-    /// `fn_ret_param_flows` (`id_fn(wrap(mysink))`), and forwards multi-hop wrapper
-    /// captures (`wrap2(g) = wrap(g)`).
+    /// Records arena-shared captured argument slots in `closure_envs` when
+    /// calling `callee_nid` returns a closure (`wrap(mysink)`, `konst(u)`),
+    /// propagates stored callee-return closure envs (`mkw()`, `wchain`),
+    /// carries `callee_expr`'s own closure env onto returned closures (`curry`),
+    /// and forwards `fn_ret_param_flows` (`id_fn(wrap(mysink))`).
     #[expect(
         clippy::too_many_arguments,
-        reason = "records returned closure capture env, stored return env, and param-forwarded env"
+        reason = "records returned closure capture env, stored return env, curried callee env, and param-forwarded env"
     )]
     pub(super) fn record_returned_closure_env(
         &mut self,
         call_eid: ExprId,
         callee_nid: usize,
+        callee_expr: Option<ExprId>,
         receiver_expr: Option<ExprId>,
         args: &[CallArg],
         arg_vals: &[TaintVal],
@@ -43,16 +47,22 @@ impl TaintBuilder<'_> {
         positional: bool,
         recv_span: Span,
         summaries: &[TaintSummary],
-        param_paths: &FastHashMap<DefId, ParamPathBind>,
-        expr_vals: &DenseMap<u32, TaintVal>,
         closure_envs: &mut ClosureEnvMap,
     ) {
         let callee_u32 = callee_nid as u32;
+        if let Some(ce) = callee_expr
+            .and_then(|e| closure_envs.expr_env.get(&e.0).copied())
+            .filter(|id| !id.is_empty())
+        {
+            self.carry_curried_callee_env(call_eid, callee_u32, ce, closure_envs);
+        }
         let ret_lams = self.returns_capturing_closure(callee_u32);
-        let has_stored_env = self
+        let stored_env = self
             .node_ret_closure_env
             .get(callee_nid)
-            .is_some_and(|e| !e.is_empty());
+            .copied()
+            .unwrap_or(EnvId::EMPTY);
+        let has_stored_env = !stored_env.is_empty();
         let has_default_env = self.nodes[callee_nid].params.iter().any(|p| {
             p.default_nid.is_some_and(|d| {
                 self.node_ret_closure_env
@@ -82,69 +92,91 @@ impl TaintBuilder<'_> {
             closure_envs,
         );
         if has_stored_env {
-            let inst = self.node_ret_closure_env[callee_nid].instantiate_with_slots_filtered(
-                &slots,
-                0,
-                |b| {
-                    ret_lams.is_empty()
-                        || !b.slots.iter().any(|s| s.val.param_mask != 0)
-                        || !self.is_forwarded_owner(&ret_lams, b.owner)
-                },
-            );
-            closure_envs.merge_expr_env(call_eid, &inst);
+            let inst = self.env_arena.instantiate(stored_env, slots);
+            closure_envs.merge_expr_env(&mut self.env_arena, call_eid, inst);
         }
         if has_pflow_env {
-            self.attach_pflow_closure_envs(call_eid, callee_u32, &slots, closure_envs);
+            self.attach_pflow_closure_envs(call_eid, callee_u32, slots, closure_envs);
         }
         if !ret_lams.is_empty() {
-            self.attach_returned_closure_lams(
-                call_eid,
-                callee_u32,
-                &ret_lams,
-                &slots,
-                param_paths,
-                expr_vals,
-                closure_envs,
-            );
+            self.attach_returned_closure_lams(call_eid, callee_u32, &ret_lams, slots, closure_envs);
         }
     }
 
-    fn attach_pflow_closure_envs(
-        &self,
+    /// Carries the closure environment of a called closure (`c("x")` in
+    /// `curry(mysink)("x")(u)`) onto its returned closures (`R6-R9-U4`).
+    fn carry_curried_callee_env(
+        &mut self,
         call_eid: ExprId,
         callee_u32: u32,
-        slots: &[MappedArgSlot],
+        callee_env: EnvId,
         closure_envs: &mut ClosureEnvMap,
     ) {
-        let Some(pflows) = self.flows.fn_ret_param_flows.get(&callee_u32) else {
-            return;
-        };
-        for rf in pflows {
-            if let Some(slot) = slots.get(rf.param_idx)
-                && let Some(ce) = &slot.carried_env
-            {
-                let mut combined = slot.src_path.clone();
-                combined.extend_from_slice(&rf.src_path);
-                let proj = ce
-                    .project_path(&combined)
-                    .filter_excluded(&rf.excluded_paths);
-                closure_envs.attach_expr_field_env(call_eid, &rf.dst_path, &proj);
+        if self
+            .flows
+            .fn_ret_fns
+            .get(&callee_u32)
+            .is_some_and(|fns| !fns.is_empty())
+        {
+            closure_envs.merge_expr_env(&mut self.env_arena, call_eid, callee_env);
+        }
+        if let Some(ff) = self.flows.fn_ret_field_fns.get(&callee_u32) {
+            let paths: Vec<Vec<SymId>> = ff
+                .iter()
+                .filter(|(_, fns)| !fns.is_empty())
+                .map(|(p, _)| p.clone())
+                .collect();
+            for path in paths {
+                closure_envs.attach_expr_field_env(
+                    &mut self.env_arena,
+                    call_eid,
+                    &path,
+                    callee_env,
+                );
             }
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "attaches direct and field-sensitive closure bindings and forwards multi-hop captures"
-    )]
+    fn attach_pflow_closure_envs(
+        &mut self,
+        call_eid: ExprId,
+        callee_u32: u32,
+        slots_id: SlotSetId,
+        closure_envs: &mut ClosureEnvMap,
+    ) {
+        let Some(pflows) = self.flows.fn_ret_param_flows.get(&callee_u32).cloned() else {
+            return;
+        };
+        for rf in pflows {
+            let slot_info = self
+                .env_arena
+                .slots(slots_id)
+                .get(rf.param_idx)
+                .and_then(|slot| {
+                    let ce = slot.carried_env?;
+                    let mut combined = slot.src_path.clone();
+                    combined.extend_from_slice(&rf.src_path);
+                    Some((ce, combined))
+                });
+            if let Some((ce, combined)) = slot_info {
+                let proj = self.env_arena.project(ce, &combined);
+                let filtered = self.env_arena.filter_excluded(proj, &rf.excluded_paths);
+                closure_envs.attach_expr_field_env(
+                    &mut self.env_arena,
+                    call_eid,
+                    &rf.dst_path,
+                    filtered,
+                );
+            }
+        }
+    }
+
     fn attach_returned_closure_lams(
         &mut self,
         call_eid: ExprId,
         callee_u32: u32,
         ret_lams: &[u32],
-        slots: &[MappedArgSlot],
-        param_paths: &FastHashMap<DefId, ParamPathBind>,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        slots: SlotSetId,
         closure_envs: &mut ClosureEnvMap,
     ) {
         let direct_has = self
@@ -153,89 +185,23 @@ impl TaintBuilder<'_> {
             .get(&callee_u32)
             .is_some_and(|fns| fns.iter().any(|f| ret_lams.contains(f)));
         if direct_has {
-            closure_envs.push_expr_binding(call_eid, callee_u32, slots.to_vec());
+            closure_envs.push_expr_binding(&mut self.env_arena, call_eid, callee_u32, slots);
         }
-        if let Some(ff) = self.flows.fn_ret_field_fns.get(&callee_u32) {
-            for (path, fns) in ff.iter() {
-                if fns.iter().any(|f| ret_lams.contains(f)) {
-                    let mut child = PathClosureEnv::default();
-                    child.push_direct(ClosureBinding {
-                        owner: callee_u32,
-                        slots: slots.to_vec(),
-                    });
-                    closure_envs.attach_expr_field_env(call_eid, path, &child);
-                }
-            }
-        }
-        if self.record_flows
-            && let Some(cur_nid) = self.cur_eval_nid
-        {
-            self.forward_returned_closure_captures(cur_nid, callee_u32, ret_lams, slots);
-            self.forward_returned_closure_outer_calls(
-                cur_nid,
-                callee_u32,
-                ret_lams,
-                slots,
-                param_paths,
-                expr_vals,
-            );
-        }
-    }
-
-    fn is_forwarded_owner(&self, ret_lams: &[u32], owner: u32) -> bool {
-        ret_lams.iter().any(|&lnid| {
-            let idx = lnid as usize;
-            self.node_outer_param_fn_calls
-                .get(idx)
-                .is_some_and(|v| v.iter().any(|c| c.owner_nid == owner))
-                || self
-                    .node_captured_pmask
-                    .get(idx)
-                    .is_some_and(|c| c.slots.iter().flatten().any(|&(o, _)| o == owner))
-        })
-    }
-
-    fn forward_returned_closure_outer_calls(
-        &mut self,
-        cur_nid: u32,
-        callee_nid: u32,
-        ret_lams: &[u32],
-        slots: &[MappedArgSlot],
-        param_paths: &FastHashMap<DefId, ParamPathBind>,
-        expr_vals: &DenseMap<u32, TaintVal>,
-    ) {
-        for &lnid in ret_lams {
-            let ocalls = self.node_outer_param_fn_calls[lnid as usize].clone();
-            for oc in ocalls {
-                if oc.owner_nid != callee_nid {
-                    continue;
-                }
-                let range = outer_slot_range(oc.fn_param, slots.len());
-                for slot in &slots[range] {
-                    let access = if let Some(e) = slot.expr {
-                        self.extract_param_field_access(e, param_paths, expr_vals)
-                    } else {
-                        (slot.val.param_mask != 0).then_some((slot.val.param_mask, Vec::new()))
-                    };
-                    let Some((pmask, mut prefix)) = access else {
-                        continue;
-                    };
-                    prefix.extend_from_slice(&slot.src_path);
-                    prefix.extend_from_slice(&oc.field_path);
-                    for p in 0..64 {
-                        if (pmask >> p) & 1 != 0 {
-                            self.push_outer_param_fn_call(
-                                lnid as usize,
-                                OuterParamFnCall {
-                                    owner_nid: cur_nid,
-                                    fn_param: p,
-                                    field_path: prefix.clone(),
-                                    args: oc.args.clone(),
-                                },
-                            );
-                        }
-                    }
-                }
+        let field_paths: Vec<Vec<SymId>> = self
+            .flows
+            .fn_ret_field_fns
+            .get(&callee_u32)
+            .map(|ff| {
+                ff.iter()
+                    .filter(|(_, fns)| fns.iter().any(|f| ret_lams.contains(f)))
+                    .map(|(p, _)| p.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !field_paths.is_empty() {
+            let child = self.env_arena.single_direct(callee_u32, slots);
+            for path in field_paths {
+                closure_envs.attach_expr_field_env(&mut self.env_arena, call_eid, &path, child);
             }
         }
     }
@@ -247,10 +213,11 @@ impl TaintBuilder<'_> {
     pub(super) fn dispatch_struct_default_calls(
         &mut self,
         dnid_usize: usize,
-        prev_slots: &[MappedArgSlot],
+        prev_slots: SlotSetId,
         in_cs: bool,
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
+        call_chains: &CallChainMap,
         expr_vals: &DenseMap<u32, TaintVal>,
         closure_envs: &ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
@@ -258,13 +225,14 @@ impl TaintBuilder<'_> {
         let mut out = TaintVal::CLEAN;
         let dcalls = self.node_param_fn_calls[dnid_usize].clone();
         for call in dcalls {
-            out = out.join(self.dispatch_param_fn_call(
+            out.join_in_place(&self.dispatch_param_fn_call(
                 &call,
                 prev_slots,
                 true,
                 in_cs,
                 summaries,
                 param_paths,
+                call_chains,
                 expr_vals,
                 closure_envs,
                 violations.as_deref_mut(),
@@ -273,48 +241,50 @@ impl TaintBuilder<'_> {
         out
     }
 
-    pub(super) fn attach_struct_default_closure_bindings(
-        &self,
-        call_eid: ExprId,
-        fname: SymId,
+    /// Builds the closure environment produced by an omitted struct-field
+    /// default so BOTH `closure_envs[call_eid]` and `field_slots[fname].carried_env`
+    /// receive it (chained sibling struct defaults, `R6-R9-U4`).
+    pub(super) fn collect_struct_default_closure_env(
+        &mut self,
         origin: (DeclId, SymId),
         dnid: u32,
-        prev_slots: &[MappedArgSlot],
-        closure_envs: &mut ClosureEnvMap,
-    ) {
-        let captures = |lnid: u32| {
-            let idx = lnid as usize;
-            self.node_outer_param_fn_calls
-                .get(idx)
-                .is_some_and(|v| v.iter().any(|c| c.owner_nid == dnid))
-                || self
-                    .node_captured_pmask
-                    .get(idx)
-                    .is_some_and(|c| c.slots.iter().flatten().any(|&(o, _)| o == dnid))
-        };
+        prev_slots: SlotSetId,
+        base_env: Option<EnvId>,
+    ) -> Option<EnvId> {
+        let mut field_env = base_env;
+        let mut bind_id: Option<EnvId> = None;
         if self
             .flows
             .struct_default_fns
             .get(&origin)
-            .is_some_and(|v| v.iter().any(|&f| captures(f)))
+            .is_some_and(|v| v.iter().any(|&f| self.closure_captures_owner(f, dnid)))
         {
-            closure_envs.push_expr_field_binding(call_eid, fname, dnid, prev_slots.to_vec());
+            let bid =
+                *bind_id.get_or_insert_with(|| self.env_arena.single_direct(dnid, prev_slots));
+            self.env_arena.merge_opt(&mut field_env, bid);
         }
-        if let Some(ff) = self.flows.struct_default_field_fns.get(&origin) {
-            for (sub, fns) in ff.iter() {
-                if fns.iter().any(|&f| captures(f)) {
-                    let mut path = Vec::with_capacity(1 + sub.len());
-                    path.push(fname);
-                    path.extend_from_slice(sub);
-                    let mut child = PathClosureEnv::default();
-                    child.push_direct(ClosureBinding {
-                        owner: dnid,
-                        slots: prev_slots.to_vec(),
-                    });
-                    closure_envs.attach_expr_field_env(call_eid, &path, &child);
-                }
+        let sub_paths: Vec<Vec<SymId>> = self
+            .flows
+            .struct_default_field_fns
+            .get(&origin)
+            .map(|ff| {
+                ff.iter()
+                    .filter(|(_, fns)| fns.iter().any(|&f| self.closure_captures_owner(f, dnid)))
+                    .map(|(sub, _)| sub.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !sub_paths.is_empty() {
+            let bid =
+                *bind_id.get_or_insert_with(|| self.env_arena.single_direct(dnid, prev_slots));
+            let mut nested = PathClosureEnv::default();
+            for sub in sub_paths {
+                nested.attach_under_path_id(&mut self.env_arena, &sub, bid);
             }
+            let nid = self.env_arena.alloc_env(nested);
+            self.env_arena.merge_opt(&mut field_env, nid);
         }
+        field_env
     }
 
     #[expect(
@@ -328,8 +298,8 @@ impl TaintBuilder<'_> {
         arg_label: Option<SymId>,
         nid: usize,
         cb: TaintSummary,
-        recv_val: TaintVal,
-        extra_val: TaintVal,
+        recv_val: &TaintVal,
+        extra_val: &TaintVal,
         cb_arg_taints: &[TaintSet],
         carried_secret: TaintSet,
         in_cs: bool,
@@ -364,15 +334,97 @@ impl TaintBuilder<'_> {
             outer: carry.outer,
         }
     }
-}
 
-pub(super) fn outer_slot_range(fn_param: usize, len: usize) -> std::ops::Range<usize> {
-    if fn_param >= 63 {
-        63.min(len)..len
-    } else if fn_param < len {
-        fn_param..(fn_param + 1)
-    } else {
-        0..0
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "non-sanitizer callee finisher validates param bounds and joins mapped, captured, and callback outputs"
+    )]
+    pub(super) fn finish_non_sanitizer_callee(
+        &mut self,
+        nid: usize,
+        sum: &TaintSummary,
+        callee_expr: Option<ExprId>,
+        callee_val: &TaintVal,
+        args: &[CallArg],
+        arg_vals: &[TaintVal],
+        param_offset: usize,
+        positional: bool,
+        recv_span: Span,
+        call_span: Span,
+        all_in_secret: TaintSet,
+        summaries: &[TaintSummary],
+        closure_envs: &ClosureEnvMap,
+        violations: Option<&mut Vec<TaintViolation>>,
+        cb_ret: &TaintVal,
+        outer_ret: &TaintVal,
+    ) -> TaintVal {
+        if let Some(vs) = violations {
+            self.check_callee_param_bounds(
+                nid,
+                args,
+                arg_vals,
+                param_offset,
+                positional,
+                recv_span,
+                call_span,
+                summaries,
+                vs,
+            );
+        }
+        let (mut call_val, mapped_taints) = self.apply_single_callee_mapped(
+            nid,
+            sum,
+            args,
+            arg_vals,
+            param_offset,
+            positional,
+            all_in_secret,
+            summaries,
+        );
+        self.apply_captured_and_lambda_flows(nid, &mut call_val, &mapped_taints);
+        self.apply_closure_env_captures(
+            nid,
+            callee_expr,
+            None,
+            callee_val,
+            closure_envs,
+            &mut call_val,
+        );
+        call_val.join(cb_ret).join(outer_ret)
+    }
+
+    pub(super) fn propagate_atom_ctor_closure_envs(
+        &mut self,
+        call_eid: ExprId,
+        args: &[CallArg],
+        closure_envs: &mut ClosureEnvMap,
+    ) {
+        let mut next = closure_envs
+            .expr_env
+            .get(&call_eid.0)
+            .copied()
+            .map_or_else(PathClosureEnv::default, |id| self.env_arena.env(id).clone());
+        let mut changed = false;
+        for (pos, arg) in args.iter().enumerate() {
+            let pun_def = resolve_pun_def(self.resolved, call_eid, pos, arg);
+            if let Some(ce) = closure_envs.get_expr_or_def(
+                arg.value,
+                pun_def,
+                &self.value_bind_nodes,
+                &self.node_ret_closure_env,
+            ) {
+                if let Some(label) = arg.label {
+                    changed |= next.attach_under_path_id(&mut self.env_arena, &[label], ce);
+                } else {
+                    let child = self.env_arena.env(ce).clone();
+                    changed |= next.merge_from(&mut self.env_arena, &child);
+                }
+            }
+        }
+        if changed {
+            let id = self.env_arena.alloc_env(next);
+            closure_envs.expr_env.insert(call_eid.0, id);
+        }
     }
 }
 

@@ -65,7 +65,7 @@ pub(super) fn push_iife_call_tasks(
                     ctx.valid_uses += 1;
                 }
             } else {
-                stack.push(Task::BindParamDefault(p.name, def, true));
+                stack.push(Task::BindParamDefault(p.name, def, true, true));
                 stack.push(Task::Expr(def, UseRole::PureValue));
             }
         } else {
@@ -223,18 +223,27 @@ fn step_expr_ctrl(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, expr: &Expr, rol
             }
             stack.push(Task::Expr(*base, val_role));
         }
+        _ => step_expr_scoped(ctx, stack, expr, role),
+    }
+}
+
+fn step_expr_scoped(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, expr: &Expr, role: UseRole) {
+    let val_role = role.into_value_role();
+    match expr {
         Expr::WithFacet { base, args, .. } => {
             for a in args {
                 push_arg(ctx, stack, a, UseRole::PureValue);
             }
             stack.push(Task::Expr(*base, val_role));
         }
-        _ => step_expr_scoped(ctx, stack, expr, role),
-    }
-}
-
-fn step_expr_scoped(ctx: &WalkCtx<'_>, stack: &mut Vec<Task>, expr: &Expr, role: UseRole) {
-    match expr {
+        Expr::Without { base, args, .. } => {
+            if let Some(call_args) = args {
+                for a in call_args {
+                    push_arg(ctx, stack, a, UseRole::PureValue);
+                }
+            }
+            stack.push(Task::Expr(*base, val_role));
+        }
         Expr::Match { scrutinee, arms } => {
             for arm in arms.iter().rev() {
                 stack.push(Task::PopScope);
@@ -325,9 +334,10 @@ pub(super) fn step_stmt(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: StmtId
             };
             stack.push(Task::Expr(*v, stmt_role));
         }
-        Stmt::While(v) | Stmt::Until(v) | Stmt::Emit { value: v, .. } => {
+        Stmt::While(v) | Stmt::Until(v) => {
             stack.push(Task::Expr(*v, UseRole::PureValue));
         }
+        Stmt::Emit { target, value } => step_emit_stmt(ctx, stack, target.as_ref(), *value, span),
         Stmt::IndexedDef {
             keys,
             value,
@@ -350,6 +360,27 @@ pub(super) fn step_stmt(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>, id: StmtId
         }
         Stmt::Error => {}
     }
+}
+
+fn step_emit_stmt(
+    ctx: &mut WalkCtx<'_>,
+    stack: &mut Vec<Task>,
+    target: Option<&zed_syntax::ast::PushTarget>,
+    value: ExprId,
+    span: Span,
+) {
+    if ctx.in_diag_region {
+        ctx.record_diag_effect(
+            span,
+            "observable `emit` inside `@diagnostic` / `@log` region",
+        );
+    }
+    if let Some(t) = target {
+        for &k in &t.keys {
+            stack.push(Task::Expr(k, UseRole::PureValue));
+        }
+    }
+    stack.push(Task::Expr(value, UseRole::PureValue));
 }
 
 fn step_push_stmt(
@@ -415,7 +446,7 @@ pub(super) fn step_nested_decl(
             step_push_stmt(ctx, stack, target, *value, span, role)
         }
         Some(Decl::Struct { name, fields, .. }) => {
-            ctx.env.bind_struct(*name, inner_id);
+            ctx.env.bind_struct(ctx.interner, *name, inner_id);
             step_nested_struct_decl(ctx, stack, fields);
         }
         Some(Decl::IndexedDef {

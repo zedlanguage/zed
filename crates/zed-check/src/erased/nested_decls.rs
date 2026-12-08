@@ -1,6 +1,5 @@
-//! Strictly iterative `O(|AST|)` discovery of nested `Decl::Struct` and
-//! `Decl::TypeAlias` declarations inside function/method/block bodies for
-//! `@erased` layout, field-index, and purity checking.
+//! Nested declaration stepping, transitive `@erased` import propagation,
+//! pattern-binder analysis, and nested-decl expression helpers for `@erased`.
 
 #![forbid(unsafe_code)]
 
@@ -8,170 +7,20 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    AstArena, BoundaryItem, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget, Pat, PatId, Stmt,
-    StmtId, StructField,
+    AstArena, CallArg, Decl, DeclId, Expr, ExprId, IndexKey, Pat, PatId, Stmt, StructField,
 };
 
-use crate::effects::push_non_block_children;
+use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 use crate::struct_import::{FlattenedStructField, UnitStructTable};
 
 use super::arrow::type_contains_arrow;
 use super::model::SpecContext;
+use super::type_scope::resolve_type_kind_in;
 use super::walk::{
     CallableOrigin, RecvKind, WalkState, WalkTask, audit_struct_defaults, body_spec_context,
     nested_decl_origin, push_annot_tasks, push_indexed_def_tasks, push_push_stmt_tasks,
-    push_scoped_params, resolve_type_kind, step_bind_targets,
+    push_scoped_params, step_bind_targets,
 };
-
-/// Collects every nested `Stmt::Decl(did)` inside `top_decls` whose peeled
-/// declaration is `Decl::Struct` or `Decl::TypeAlias` in deterministic source order.
-pub(crate) fn collect_nested_struct_and_type_decls(
-    ast: &AstArena,
-    top_decls: &[DeclId],
-) -> Vec<DeclId> {
-    let mut decl_work: Vec<(DeclId, bool)> = top_decls.iter().rev().map(|&d| (d, true)).collect();
-    let mut expr_work: Vec<ExprId> = Vec::new();
-    let mut kids: Vec<ExprId> = Vec::new();
-    let mut extra: Vec<DeclId> = Vec::new();
-
-    while !decl_work.is_empty() || !expr_work.is_empty() {
-        while let Some((raw_did, is_top)) = decl_work.pop() {
-            let mut inner = raw_did;
-            while let Some(Decl::Annotated { decl, .. }) = ast.decl(inner) {
-                inner = *decl;
-            }
-            let Some(decl) = ast.decl(inner) else {
-                continue;
-            };
-            if !is_top && matches!(decl, Decl::Struct { .. } | Decl::TypeAlias { .. }) {
-                extra.push(raw_did);
-            }
-            push_decl_exprs(decl, &mut expr_work);
-        }
-        while let Some(eid) = expr_work.pop() {
-            let Some(expr) = ast.expr(eid) else { continue };
-            match expr {
-                Expr::Block { stmts, tail } => {
-                    expr_work.extend(tail.iter().copied());
-                    for &sid in stmts.iter().rev() {
-                        push_stmt_work(ast, sid, &mut decl_work, &mut expr_work);
-                    }
-                }
-                Expr::Lambda { params, body } => {
-                    expr_work.push(*body);
-                    expr_work.extend(params.iter().rev().filter_map(|p| p.default));
-                }
-                _ => {
-                    kids.clear();
-                    push_non_block_children(expr, &mut kids);
-                    expr_work.extend(kids.iter().rev().copied());
-                }
-            }
-        }
-    }
-    extra
-}
-
-fn push_decl_exprs(decl: &Decl, out: &mut Vec<ExprId>) {
-    match decl {
-        Decl::Function { params, body, .. } | Decl::Method { params, body, .. } => {
-            out.push(*body);
-            for p in params.iter().rev() {
-                if let Some(d) = p.default {
-                    out.push(d);
-                }
-            }
-        }
-        Decl::Bind { value, .. } | Decl::Expr(value) => out.push(*value),
-        Decl::Push { target, value } => {
-            out.push(*value);
-            out.extend(target.keys.iter().rev().copied());
-        }
-        Decl::IndexedDef {
-            keys,
-            value,
-            boundaries,
-            ..
-        } => push_indexed_exprs(keys, *value, boundaries, out),
-        Decl::Struct { fields, .. } => {
-            for f in fields.iter().rev() {
-                if let StructField::Typed {
-                    default: Some(d), ..
-                } = f
-                {
-                    out.push(*d);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn push_stmt_work(
-    ast: &AstArena,
-    sid: StmtId,
-    decl_work: &mut Vec<(DeclId, bool)>,
-    expr_work: &mut Vec<ExprId>,
-) {
-    let Some(stmt) = ast.stmt(sid) else {
-        return;
-    };
-    match stmt {
-        Stmt::Decl(did) => decl_work.push((*did, false)),
-        Stmt::Expr(e) | Stmt::Bind { value: e, .. } | Stmt::While(e) | Stmt::Until(e) => {
-            expr_work.push(*e);
-        }
-        Stmt::Initial { target, value, .. } => {
-            expr_work.push(*value);
-            if let InitTarget::Indexed { keys, .. } | InitTarget::FrameBoundary { keys, .. } =
-                target
-            {
-                push_index_keys(keys, expr_work);
-            }
-        }
-        Stmt::Return(vs) => expr_work.extend(vs.iter().rev().copied()),
-        Stmt::Push { target, value } => {
-            expr_work.push(*value);
-            expr_work.extend(target.keys.iter().rev().copied());
-        }
-        Stmt::Emit { target, value } => {
-            expr_work.push(*value);
-            if let Some(t) = target {
-                expr_work.extend(t.keys.iter().rev().copied());
-            }
-        }
-        Stmt::IndexedDef {
-            keys,
-            value,
-            boundaries,
-            ..
-        } => push_indexed_exprs(keys, *value, boundaries, expr_work),
-        Stmt::Break | Stmt::Error => {}
-    }
-}
-
-fn push_indexed_exprs(
-    keys: &[IndexKey],
-    value: ExprId,
-    boundaries: &[BoundaryItem],
-    out: &mut Vec<ExprId>,
-) {
-    for b in boundaries.iter().rev() {
-        out.push(b.value);
-        push_index_keys(&b.keys, out);
-    }
-    out.push(value);
-    push_index_keys(keys, out);
-}
-
-fn push_index_keys(keys: &[IndexKey], out: &mut Vec<ExprId>) {
-    for k in keys.iter().rev() {
-        match *k {
-            IndexKey::Bound { iter, .. } => out.push(iter),
-            IndexKey::Expr { expr, .. } => out.push(expr),
-        }
-    }
-}
 
 pub(super) fn step_nested_decl(
     state: &mut WalkState<'_>,
@@ -223,54 +72,71 @@ pub(super) fn step_nested_decl(
         }
         Decl::Struct { name, .. } => {
             state.bind_struct(*name, id);
+            state.snapshot_struct_captures(id);
             let prev = state.this_struct;
             state.this_struct = Some(id);
             audit_struct_defaults(state, id);
             state.this_struct = prev;
         }
-        Decl::Function { .. } | Decl::Method { .. } => {
-            step_nested_callable(state, stack, id, decl, ctx);
+        Decl::TypeAlias { name, .. } => {
+            state.bind_type_alias(*name, id);
         }
+        Decl::Function {
+            name,
+            params,
+            ret_ty,
+            body,
+            ..
+        } => step_nested_callable(state, stack, id, true, *name, params, *ret_ty, *body, ctx),
+        Decl::Method {
+            name,
+            params,
+            ret_ty,
+            body,
+            ..
+        } => step_nested_callable(state, stack, id, false, *name, params, *ret_ty, *body, ctx),
         _ => {}
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single nested function/method transition pushes scoped params and local binding"
+)]
 fn step_nested_callable(
     state: &WalkState<'_>,
     stack: &mut Vec<WalkTask>,
     id: DeclId,
-    decl: &Decl,
+    is_fn: bool,
+    name: SymId,
+    params: &[zed_syntax::ast::Param],
+    ret_ty: Option<zed_syntax::ast::TypeId>,
+    body: ExprId,
     ctx: SpecContext,
 ) {
-    let (Decl::Function {
-        name,
-        params,
-        ret_ty,
-        body,
-        ..
-    }
-    | Decl::Method {
-        name,
-        params,
-        ret_ty,
-        body,
-        ..
-    }) = decl
-    else {
-        return;
-    };
     let origin = nested_decl_origin(state, id);
-    let ret_s = match ret_ty.and_then(|t| resolve_type_kind(state.ast, &state.struct_scope, t)) {
+    let ret_s = match ret_ty.and_then(|t| {
+        resolve_type_kind_in(state.ast, state.index, Some(&state.type_scope), None, t)
+    }) {
         Some(RecvKind::Struct(s)) => Some(s),
         _ => None,
     };
-    push_scoped_params(state, stack, params, *body, ctx, ret_s, false);
-    stack.push(WalkTask::BindLocal(
-        *name,
-        None,
-        ctx.allows_erased_read(),
-        origin,
-    ));
+    push_scoped_params(state, stack, params, body, ctx, ret_s, ret_ty, false);
+    if is_fn {
+        stack.push(WalkTask::BindLocalFn(
+            name,
+            id,
+            ctx.allows_erased_read(),
+            origin,
+        ));
+    } else {
+        stack.push(WalkTask::BindLocal(
+            name,
+            None,
+            ctx.allows_erased_read(),
+            origin,
+        ));
+    }
 }
 
 /// Propagates `@erased` field membership transitively across `StructField::Import`
@@ -366,7 +232,7 @@ pub(super) fn collect_callable_pat_binders(
     state: &WalkState<'_>,
     root: PatId,
     root_struct: Option<DeclId>,
-    out: &mut Vec<SymId>,
+    out: &mut FastHashSet<SymId>,
 ) {
     let mut stack = vec![(root, root_struct)];
     while let Some((pid, cur_struct)) = stack.pop() {
@@ -374,12 +240,14 @@ pub(super) fn collect_callable_pat_binders(
             continue;
         };
         match pat {
-            Pat::Name(sym) => out.push(*sym),
+            Pat::Name(sym) => {
+                out.insert(*sym);
+            }
             Pat::Is {
                 binder: Some(sym),
                 ty,
-            } if type_contains_arrow(state.ast, state.index, Some(&state.struct_scope), *ty) => {
-                out.push(*sym);
+            } if type_contains_arrow(state.ast, state.index, Some(&state.type_scope), *ty) => {
+                out.insert(*sym);
             }
             Pat::Ctor { path, fields } => {
                 let owner = path
@@ -397,7 +265,7 @@ pub(super) fn collect_callable_pat_binders(
             Pat::List { items, rest } => {
                 stack.extend(items.iter().map(|&p| (p, None)));
                 if let Some(sym) = rest {
-                    out.push(*sym);
+                    out.insert(*sym);
                 }
             }
             Pat::Atom {
@@ -416,7 +284,7 @@ fn push_callable_field_pats(
     fields: &[zed_syntax::ast::PatField],
     owner: Option<DeclId>,
     stack: &mut Vec<(PatId, Option<DeclId>)>,
-    out: &mut Vec<SymId>,
+    out: &mut FastHashSet<SymId>,
 ) {
     for f in fields {
         if let Some(d) = owner
@@ -433,7 +301,131 @@ fn push_callable_field_pats(
             });
         match f.pat {
             Some(sub) => stack.push((sub, sub_struct)),
-            None => out.push(f.name),
+            None => {
+                out.insert(f.name);
+            }
         }
     }
+}
+
+pub(super) fn push_nested_decl_exprs(ast: &AstArena, mut cur: DeclId, out: &mut Vec<ExprId>) {
+    while let Some(Decl::Annotated { decl, .. }) = ast.decl(cur) {
+        cur = *decl;
+    }
+    match ast.decl(cur) {
+        Some(Decl::Function { params, body, .. } | Decl::Method { params, body, .. }) => {
+            out.push(*body);
+            out.extend(params.iter().filter_map(|p| p.default));
+        }
+        Some(Decl::Struct { fields, .. }) => {
+            for f in fields {
+                if let StructField::Typed {
+                    default: Some(d), ..
+                } = f
+                {
+                    out.push(*d);
+                }
+            }
+        }
+        Some(Decl::Bind { value, .. } | Decl::Expr(value)) => out.push(*value),
+        Some(Decl::Push { target, value }) => {
+            out.push(*value);
+            out.extend(target.keys.iter().copied());
+        }
+        Some(Decl::IndexedDef {
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => {
+            out.push(*value);
+            for k in keys {
+                match *k {
+                    IndexKey::Bound { iter, .. } => out.push(iter),
+                    IndexKey::Expr { expr, .. } => out.push(expr),
+                }
+            }
+            for b in boundaries {
+                out.push(b.value);
+                for k in &b.keys {
+                    match *k {
+                        IndexKey::Bound { iter, .. } => out.push(iter),
+                        IndexKey::Expr { expr, .. } => out.push(expr),
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn has_punned_arg_in(args: &[CallArg], syms: &FastHashSet<SymId>) -> bool {
+    args.iter()
+        .any(|a| a.value.is_none() && a.label.is_some_and(|l| syms.contains(&l)))
+}
+
+/// Complete iterative visited-guarded AST walk checking whether `root`
+/// references any symbol in `syms` (zero arbitrary node-count cutoffs).
+pub(super) fn expr_references_any_sym(
+    ast: &AstArena,
+    root: ExprId,
+    syms: &FastHashSet<SymId>,
+) -> bool {
+    let mut stack = vec![root];
+    let mut visited: FastHashSet<ExprId> = FastHashSet::default();
+    let mut kids = Vec::new();
+    while let Some(eid) = stack.pop() {
+        if !visited.insert(eid) {
+            continue;
+        }
+        let Some(expr) = ast.expr(eid) else {
+            continue;
+        };
+        match expr {
+            Expr::Name(s) if syms.contains(s) => return true,
+            Expr::Call { args, .. }
+            | Expr::MethodCall { args, .. }
+            | Expr::MutMethodCall { args, .. }
+            | Expr::WithFacet { args, .. }
+                if has_punned_arg_in(args, syms) =>
+            {
+                return true;
+            }
+            Expr::Without {
+                args: Some(args), ..
+            } if has_punned_arg_in(args, syms) => {
+                return true;
+            }
+            Expr::Record(fs)
+                if fs
+                    .iter()
+                    .any(|f| f.value.is_none() && syms.contains(&f.name)) =>
+            {
+                return true;
+            }
+            Expr::Block { stmts, tail } => {
+                if let Some(t) = tail {
+                    stack.push(*t);
+                }
+                for &sid in stmts {
+                    if let Some(Stmt::Decl(did)) = ast.stmt(sid) {
+                        push_nested_decl_exprs(ast, *did, &mut stack);
+                    } else {
+                        push_stmt_body_exprs(ast, sid, &mut stack);
+                    }
+                }
+                continue;
+            }
+            Expr::Lambda { params, body } => {
+                stack.push(*body);
+                stack.extend(params.iter().filter_map(|p| p.default));
+                continue;
+            }
+            _ => {}
+        }
+        kids.clear();
+        push_non_block_children(expr, &mut kids);
+        stack.extend(kids.iter().copied());
+    }
+    false
 }

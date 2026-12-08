@@ -25,7 +25,7 @@ use crate::{
     gen_check::GenTable, infer_step::PunSite, interp::InterpHolePlan, join::JoinTable,
     match_sound::PatGuardPlan, order::OrderTable, rec::RecUnitSummary, rec_fold::RecFoldTable,
     record::StructInfo, remap::RemapPlan, remap::RemapTable, repairs::DivZeroOrigin,
-    scan::ScanTable,
+    scan::ScanTable, struct_import::StructImportCache,
 };
 
 /// Single parameter signature metadata stored on a callable definition.
@@ -200,6 +200,7 @@ pub struct TypeEnv {
     pub struct_by_name: FastHashMap<SymId, DefId>,
     /// Lowered structural `struct` metadata (`DefId -> StructInfo`).
     pub struct_defs: FastHashMap<DefId, StructInfo>,
+    pub(crate) struct_import_cache: StructImportCache,
     pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), AtomBubblePolicy>,
     pub(crate) call_arg_bubbles: FastHashMap<ExprId, Vec<AtomBubblePolicy>>,
     pub(crate) interp_holes: FastHashMap<ExprId, Vec<InterpHolePlan>>,
@@ -306,6 +307,7 @@ impl TypeEnv {
             struct_ast_decls: FastHashMap::default(),
             struct_by_name: FastHashMap::default(),
             struct_defs: FastHashMap::default(),
+            struct_import_cache: StructImportCache::default(),
             ctor_arg_bubbles: FastHashMap::default(),
             call_arg_bubbles: FastHashMap::default(),
             interp_holes: FastHashMap::default(),

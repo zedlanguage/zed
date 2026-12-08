@@ -15,9 +15,10 @@ use super::TaintSummary;
 use super::analyze::{CallableMeta, ParamTaintInfo, TaintBuilder, TaintNodeKey};
 use super::closure_env::ClosureEnvMap;
 use super::closure_env_prop::bind_match_closure_envs;
-use super::hof_carry::OuterCaptures;
 use super::lattice::TaintSet;
+use super::outer_calls::CallChainMap;
 use super::param_flow::ParamPathBind;
+use super::param_mask::{OuterCaptures, ParamMask};
 use super::sink_demand::{map_call_arg_param_indices, map_call_arg_param_indices_mode};
 use super::sinks::{TaintViolation, make_param_violation};
 use super::transfer::{
@@ -53,23 +54,7 @@ impl TaintBuilder<'_> {
                 self.def_var_taint.insert(d, TaintVal::from_set(t, sec));
             }
             let default_nid = p.default.map(|def_e| {
-                let prev_params: Vec<ParamTaintInfo> = out
-                    .iter()
-                    .map(|pp| ParamTaintInfo {
-                        default_expr: None,
-                        default_nid: None,
-                        ..*pp
-                    })
-                    .collect();
-                self.intern_param_default_node(
-                    def_e,
-                    owner_name,
-                    p.name,
-                    declared,
-                    p.span,
-                    in_cs,
-                    prev_params,
-                )
+                self.intern_param_default_node(def_e, owner_name, p.name, declared, p.span, in_cs)
             });
             out.push(ParamTaintInfo {
                 name: p.name,
@@ -98,7 +83,7 @@ impl TaintBuilder<'_> {
                 let res = self.resolved.record_field_pun_resolution(eid, idx).copied();
                 self.lookup_resolution_taint(res.as_ref(), locals)
             };
-            acc = acc.join(fv);
+            acc.join_in_place(&fv);
         }
         acc
     }
@@ -115,16 +100,30 @@ impl TaintBuilder<'_> {
                 then_branch,
                 else_branch,
             } => {
-                let out = get(*cond).join(get(*then_branch));
-                else_branch.map_or(out, |eb| out.join(get(eb)))
+                let mut out = get(*cond);
+                out.join_in_place(&get(*then_branch));
+                if let Some(eb) = else_branch {
+                    out.join_in_place(&get(*eb));
+                }
+                out
             }
-            Expr::Match { scrutinee, arms } => arms.iter().fold(get(*scrutinee), |acc, arm| {
-                let g = arm.guard.map_or(TaintVal::CLEAN, get);
-                acc.join(g).join(get(arm.body))
-            }),
-            Expr::Else { expr: base, arms } => arms
-                .iter()
-                .fold(get(*base), |acc, arm| acc.join(get(arm.body))),
+            Expr::Match { scrutinee, arms } => {
+                let mut acc = get(*scrutinee);
+                for arm in arms {
+                    if let Some(g) = arm.guard {
+                        acc.join_in_place(&get(g));
+                    }
+                    acc.join_in_place(&get(arm.body));
+                }
+                acc
+            }
+            Expr::Else { expr: base, arms } => {
+                let mut acc = get(*base);
+                for arm in arms {
+                    acc.join_in_place(&get(arm.body));
+                }
+                acc
+            }
             Expr::For { gens, guard, body } => {
                 let mut dom = gens
                     .iter()
@@ -139,7 +138,7 @@ impl TaintBuilder<'_> {
             Expr::Block { stmts, tail } => {
                 let mut out = tail.map_or(TaintVal::CLEAN, get);
                 for &sid in stmts {
-                    out = out.join(self.stmt_block_taint(sid, tail.is_none(), expr_vals));
+                    out.join_in_place(&self.stmt_block_taint(sid, tail.is_none(), expr_vals));
                 }
                 out
             }
@@ -147,13 +146,8 @@ impl TaintBuilder<'_> {
         }
     }
 
-    /// Interns a synthetic callable node for a parameter default expression so
-    /// direct sink/param violations inside the default are checked and callers
-    /// omitting the parameter inherit its computed [`TaintSummary`].
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "param default node captures sibling preceding params, declared taint, span, and cryptosafe context"
-    )]
+    /// Interns a synthetic callable node for a parameter default expression in
+    /// `O(1)` without cloning preceding parameter lists (`R6-R9-U4`).
     pub(super) fn intern_param_default_node(
         &mut self,
         def_expr: ExprId,
@@ -162,7 +156,6 @@ impl TaintBuilder<'_> {
         declared_taint: Option<TaintSet>,
         param_span: Span,
         in_cs: bool,
-        preceding_params: Vec<ParamTaintInfo>,
     ) -> u32 {
         let pname = self.interner.resolve(param_name).unwrap_or("param");
         let name = format!("{owner_name}::{pname}");
@@ -173,7 +166,8 @@ impl TaintBuilder<'_> {
             span,
             body: Some(def_expr),
             extra_exprs: Vec::new(),
-            params: preceding_params,
+            params: Vec::new(),
+            param_name_to_idx: FastHashMap::default(),
             is_value_bind: false,
             is_sanitizer: false,
             in_cryptosafe: in_cs,
@@ -199,12 +193,15 @@ impl TaintBuilder<'_> {
             return;
         }
         let param_indices = map_call_arg_param_indices(meta, args, param_offset);
-        for (pidx, p) in meta.params.iter().enumerate() {
-            if pidx < param_offset {
-                continue;
+        let mut supplied = vec![false; meta.params.len()];
+        for &pidx in &param_indices {
+            if pidx < supplied.len() {
+                supplied[pidx] = true;
             }
+        }
+        for (pidx, p) in meta.params.iter().enumerate().skip(param_offset) {
             if let Some(dnid) = p.default_nid
-                && !param_indices.contains(&pidx)
+                && !supplied[pidx]
             {
                 gb.add_edge(caller, DsNodeId(dnid));
             }
@@ -216,7 +213,7 @@ impl TaintBuilder<'_> {
     pub(super) fn check_default_declared_bound(
         &self,
         nid: usize,
-        body_val: TaintVal,
+        body_val: &TaintVal,
         violations: &mut Vec<TaintViolation>,
     ) {
         let meta = &self.nodes[nid];
@@ -238,7 +235,7 @@ impl TaintBuilder<'_> {
     }
 
     /// Maps receiver, explicit arguments, and omitted parameter defaults onto
-    /// `nid`'s parameter slots and applies `sum` to compute output [`TaintVal`].
+    /// `nid`'s parameter slots and applies `sum` in `O(|params| + popcount)`.
     #[expect(
         clippy::too_many_arguments,
         reason = "maps receiver, explicit args, and omitted defaults onto callee summary slots"
@@ -260,19 +257,16 @@ impl TaintBuilder<'_> {
         let slot_count = meta.params.len().max(arg_vals.len()).max(max_idx);
         let mut supplied = vec![false; slot_count];
         let mut slot_vals = vec![TaintVal::CLEAN; slot_count];
-        let mut mapped_outer: Vec<(usize, TaintVal)> = Vec::new();
-        for idx in 0..param_offset.min(arg_vals.len()) {
+        for (idx, av) in arg_vals.iter().enumerate().take(param_offset) {
             supplied[idx] = true;
-            slot_vals[idx] = slot_vals[idx].join(arg_vals[idx]);
-            mapped_outer.push((idx, arg_vals[idx]));
+            slot_vals[idx].join_in_place(av);
         }
         for (pos, &pidx) in param_indices.iter().enumerate() {
-            if let Some(&av) = arg_vals.get(pos + param_offset)
+            if let Some(av) = arg_vals.get(pos + param_offset)
                 && pidx < slot_count
             {
                 supplied[pidx] = true;
-                slot_vals[pidx] = slot_vals[pidx].join(av);
-                mapped_outer.push((pidx, av));
+                slot_vals[pidx].join_in_place(av);
             }
         }
         for (pidx, p) in meta.params.iter().enumerate() {
@@ -282,25 +276,33 @@ impl TaintBuilder<'_> {
             {
                 let dtv =
                     self.eval_omitted_param_default(dnid as usize, summaries, &slot_vals[..pidx]);
-                slot_vals[pidx] = slot_vals[pidx].join(dtv);
                 all_in_secret = all_in_secret.join(dtv.secret);
-                mapped_outer.push((pidx, dtv));
+                slot_vals[pidx].join_in_place(&dtv);
             }
         }
-        let mapped_taints: Vec<TaintSet> = slot_vals.iter().map(|v| v.effective()).collect();
-        let res_t = sum.apply_to_args(&mapped_taints);
-        let mut res_pmask = 0u64;
-        for (idx, sv) in slot_vals.iter().enumerate() {
-            if sum.param_flows_to_return(idx) {
-                res_pmask |= sv.param_mask;
+        let ret_mask = &self.node_ret_pmask[nid];
+        let mut res_t = sum.effective_taint();
+        let mut res_pmask = ParamMask::EMPTY;
+        let mut res_outer = OuterCaptures::EMPTY;
+        ret_mask.for_each_bit(|idx| {
+            if let Some(sv) = slot_vals.get(idx) {
+                res_t = res_t.join(sv.effective());
+                res_pmask.union_assign(&sv.param_mask);
+                if !sv.outer.is_empty() {
+                    res_outer = res_outer.join(&sv.outer);
+                }
             }
-        }
-        let res_sec = sum.secret_taint.join(if sum.param_to_return_mask != 0 {
+        });
+        let res_sec = sum.secret_taint.join(if !ret_mask.is_empty() {
             all_in_secret
         } else {
             TaintSet::CLEAN
         });
-        let res_outer = collect_mapped_outer_pmask(sum, &mapped_outer);
+        let mapped_taints = if self.record_flows && matches!(meta.key, TaintNodeKey::Lambda(_)) {
+            slot_vals.iter().map(TaintVal::effective).collect()
+        } else {
+            Vec::new()
+        };
         (
             TaintVal {
                 val: res_t,
@@ -321,13 +323,14 @@ impl TaintBuilder<'_> {
         &mut self,
         call_eid: ExprId,
         callee: ExprId,
-        callee_val: TaintVal,
+        callee_val: &TaintVal,
         args: &[CallArg],
         arg_vals: &[TaintVal],
-        joined_args: TaintVal,
+        joined_args: &TaintVal,
         in_cs: bool,
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
+        call_chains: &CallChainMap,
         expr_vals: &DenseMap<u32, TaintVal>,
         closure_envs: &mut ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
@@ -349,11 +352,12 @@ impl TaintBuilder<'_> {
             in_cs,
             summaries,
             param_paths,
+            call_chains,
             expr_vals,
             closure_envs,
             violations,
         );
-        callee_val.join(joined_args).join(omitted_defaults)
+        callee_val.join(joined_args).join(&omitted_defaults)
     }
 
     pub(super) fn apply_sanitizer_callee(
@@ -378,16 +382,6 @@ impl TaintBuilder<'_> {
     }
 }
 
-fn collect_mapped_outer_pmask(sum: &TaintSummary, mapped: &[(usize, TaintVal)]) -> OuterCaptures {
-    let mut out = OuterCaptures::EMPTY;
-    for &(pidx, av) in mapped {
-        if sum.param_flows_to_return(pidx) {
-            out = out.join(av.outer);
-        }
-    }
-    out
-}
-
 impl<'a> TaintBuilder<'a> {
     #[expect(
         clippy::too_many_arguments,
@@ -398,26 +392,29 @@ impl<'a> TaintBuilder<'a> {
         target: &InitTarget,
         value: ExprId,
         sp: Span,
-        tv: TaintVal,
+        tv: &TaintVal,
         locals: &mut FastHashMap<DefId, TaintVal>,
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
         closure_envs: &mut ClosureEnvMap,
+        call_chains: &mut CallChainMap,
     ) {
         match target {
             InitTarget::Typed { name, .. } => {
                 if let Some(&d) = self.binder_defs.get(&(*name, sp)) {
-                    self.insert_local_taint(d, tv, false, locals, local_by_name);
+                    self.insert_local_taint(d, tv.clone(), false, locals, local_by_name);
                     self.record_local_capture_flow(d, tv);
-                    closure_envs.copy_expr_to_local(value, d);
+                    closure_envs.copy_expr_to_local(&mut self.env_arena, value, d);
+                    call_chains.copy_expr_to_local(value, d);
                 }
             }
             InitTarget::Names(vs) => {
                 let syms = vs.clone();
                 for sym in syms {
                     if let Some(&d) = self.binder_defs.get(&(sym, sp)) {
-                        self.insert_local_taint(d, tv, false, locals, local_by_name);
+                        self.insert_local_taint(d, tv.clone(), false, locals, local_by_name);
                         self.record_local_capture_flow(d, tv);
-                        closure_envs.copy_expr_to_local(value, d);
+                        closure_envs.copy_expr_to_local(&mut self.env_arena, value, d);
+                        call_chains.copy_expr_to_local(value, d);
                     }
                 }
             }
@@ -439,16 +436,23 @@ impl<'a> TaintBuilder<'a> {
         param_paths: &mut FastHashMap<DefId, ParamPathBind>,
         closure_envs: &mut ClosureEnvMap,
     ) {
-        let tv = expr_vals.get(src.0).copied().unwrap_or(TaintVal::CLEAN);
+        let tv = expr_vals.get(src.0).cloned().unwrap_or(TaintVal::CLEAN);
         let mut binders = Vec::new();
         collect_pat_binders(self.ast, pat, &mut binders);
         for (sym, sp) in binders {
             if let Some(&d) = self.binder_defs.get(&(sym, sp)) {
-                self.insert_local_taint(d, tv, false, locals, local_by_name);
-                self.record_local_capture_flow(d, tv);
+                self.insert_local_taint(d, tv.clone(), false, locals, local_by_name);
+                self.record_local_capture_flow(d, &tv);
             }
         }
-        bind_match_closure_envs(self.ast, &self.binder_defs, pat, src, closure_envs);
+        bind_match_closure_envs(
+            &mut self.env_arena,
+            self.ast,
+            &self.binder_defs,
+            pat,
+            src,
+            closure_envs,
+        );
         self.bind_match_param_paths(pat, src, param_paths, expr_vals);
     }
 
@@ -466,14 +470,14 @@ impl<'a> TaintBuilder<'a> {
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
         closure_envs: &mut ClosureEnvMap,
     ) {
-        let tv = expr_vals.get(iter.0).copied().unwrap_or(TaintVal::CLEAN);
+        let tv = expr_vals.get(iter.0).cloned().unwrap_or(TaintVal::CLEAN);
         for b in binders {
             if let BindTarget::Name(sym) = b
                 && let Some(&d) = self.binder_defs.get(&(*sym, span))
             {
-                self.insert_local_taint(d, tv, false, locals, local_by_name);
-                self.record_local_capture_flow(d, tv);
-                closure_envs.copy_expr_to_local(iter, d);
+                self.insert_local_taint(d, tv.clone(), false, locals, local_by_name);
+                self.record_local_capture_flow(d, &tv);
+                closure_envs.copy_expr_to_local(&mut self.env_arena, iter, d);
             }
         }
     }

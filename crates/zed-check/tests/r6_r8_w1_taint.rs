@@ -544,7 +544,7 @@ deep5(u: Utf8String with taint(#untrusted)) -> Utf8String = {{
 "
     );
     let t1 = run_taint("cov_nested_and_hof", &nested_and_hof, true);
-    assert!(count_code(&t1, E_TAINT_SINK_VIOLATION) >= 4);
+    assert_eq!(count_code(&t1, E_TAINT_SINK_VIOLATION), 5);
 
     // 2. Top-level value bind + block `return` + block-as-record + tuple/list/atom/punned `match` envs.
     let prop_edges = format!(

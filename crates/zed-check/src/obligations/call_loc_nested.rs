@@ -7,14 +7,18 @@ use zed_hash::{FastHashSet, Hasher};
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, AstArena, BindTarget, DeclId, Expr, ExprId, IndexKey, Param, PatId, StructField, Type,
-    TypeId,
+    Annot, AstArena, BindTarget, CallArg, Decl, DeclId, Expr, ExprId, IndexKey, Param, PatId, Stmt,
+    StmtId, StructField, Type, TypeId,
 };
 
 use super::call_loc::{Task, UseRole, WalkCtx, push_arg};
+use super::call_loc_hash::defaults::CALL_LOCATION_IDENT;
 use super::call_loc_hash::effect::classify_local_rhs_callable;
 use super::call_loc_hash::effect_scope::for_each_pat_binder;
 use super::call_loc_hash::{HashTask, expr_is_tainted, has_annot, sym_str};
+use super::call_loc_hash_ast::{
+    hash_top_indexed_header, hash_top_push_header, hash_top_struct_header,
+};
 
 pub(super) fn seed_param_defaults(
     ctx: &mut WalkCtx<'_>,
@@ -22,9 +26,12 @@ pub(super) fn seed_param_defaults(
     params: &[zed_syntax::ast::Param],
 ) {
     for p in params.iter().rev() {
+        let is_unk = !p
+            .ty
+            .is_some_and(|tid| is_scalar_type_id(ctx.ast, ctx.interner, tid));
         if let Some(def) = p.default {
             if ctx.is_direct_call_loc_expr(def) {
-                stack.push(Task::BindLocal(p.name, true, false, true));
+                stack.push(Task::BindLocal(p.name, true, false, is_unk));
                 if ctx.in_memoized {
                     let sp = ctx.ast.expr_span(def).unwrap_or_else(Span::synthetic);
                     ctx.record_observation(sp, UseRole::PureValue);
@@ -32,11 +39,11 @@ pub(super) fn seed_param_defaults(
                     ctx.valid_uses += 1;
                 }
             } else {
-                stack.push(Task::BindParamDefault(p.name, def, false));
+                stack.push(Task::BindParamDefault(p.name, def, false, is_unk));
                 stack.push(Task::Expr(def, UseRole::PureValue));
             }
         } else {
-            stack.push(Task::BindLocal(p.name, false, false, true));
+            stack.push(Task::BindLocal(p.name, false, false, is_unk));
         }
     }
 }
@@ -69,31 +76,43 @@ pub(super) fn step_nested_struct_decl(
     stack: &mut Vec<Task>,
     fields: &[StructField],
 ) {
-    let mut any = false;
-    for f in fields {
+    let has_defaults = fields.iter().any(|f| {
+        matches!(
+            f,
+            StructField::Typed {
+                default: Some(_),
+                ..
+            }
+        )
+    });
+    if !has_defaults {
+        return;
+    }
+    stack.push(Task::RestoreFlags(
+        ctx.in_diagnostic_fn,
+        ctx.in_memoized,
+        ctx.in_diag_region,
+        ctx.in_nested_callable,
+        ctx.diag_loop_depth,
+    ));
+    stack.push(Task::PopScope);
+    for f in fields.iter().rev() {
         if let StructField::Typed {
-            default: Some(def), ..
+            name, ty, default, ..
         } = f
         {
-            if !any {
-                stack.push(Task::RestoreFlags(
-                    ctx.in_diagnostic_fn,
-                    ctx.in_memoized,
-                    ctx.in_diag_region,
-                    ctx.in_nested_callable,
-                    ctx.diag_loop_depth,
-                ));
-                any = true;
+            let is_unk = !is_scalar_type_id(ctx.ast, ctx.interner, *ty);
+            stack.push(Task::BindLocal(*name, false, false, is_unk));
+            if let Some(def) = default {
+                stack.push(Task::Expr(*def, UseRole::PureValue));
             }
-            stack.push(Task::Expr(*def, UseRole::PureValue));
         }
     }
-    if any {
-        ctx.in_diagnostic_fn = false;
-        ctx.in_diag_region = false;
-        ctx.in_nested_callable = true;
-        ctx.diag_loop_depth = 0;
-    }
+    stack.push(Task::EnterScope);
+    ctx.in_diagnostic_fn = false;
+    ctx.in_diag_region = false;
+    ctx.in_nested_callable = true;
+    ctx.diag_loop_depth = 0;
 }
 
 pub(super) fn step_nested_fn_decl(
@@ -114,11 +133,9 @@ pub(super) fn step_nested_fn_decl(
         has_annot(annots, ctx.interner, "diagnostic") || has_annot(annots, ctx.interner, "log");
     let next_diag = is_diag_sink || has_annot(annots, ctx.interner, "law");
     let next_memo = prev_memo || has_annot(annots, ctx.interner, "memoized");
-    let (leaks_loc, is_impure) = ctx
+    let _ = ctx
         .env
-        .eval_nested_fn_flags(ctx.interner, inner_id, next_diag);
-    ctx.env
-        .set_local_diag(name, is_diag_sink, leaks_loc, is_impure);
+        .bind_nested_fn(ctx.interner, name, inner_id, is_diag_sink, next_diag);
     ctx.in_diagnostic_fn = next_diag;
     ctx.in_memoized = next_memo;
     ctx.in_diag_region = is_diag_sink;
@@ -233,20 +250,23 @@ pub(super) fn push_scoped_param_hash(
     stack: &mut Vec<HashTask>,
 ) {
     let mut undo: Vec<(SymId, bool)> = Vec::with_capacity(params.len());
-    let mut plan: Vec<(SymId, Option<ExprId>, bool)> = Vec::with_capacity(params.len());
+    let mut plan: Vec<(SymId, Option<ExprId>, bool, bool)> = Vec::with_capacity(params.len());
     let mut kept_count = 0u64;
     for p in params {
         let is_tainted = p
             .default
             .is_some_and(|d| expr_is_tainted(ast, d, interner, tainted));
+        let is_unk = !p
+            .ty
+            .is_some_and(|tid| is_scalar_type_id(ast, interner, tid));
         let prev = tainted.contains(&p.name);
         if is_tainted {
             tainted.insert(p.name);
-            plan.push((p.name, None, true));
+            plan.push((p.name, None, true, is_unk));
         } else {
             tainted.remove(&p.name);
             kept_count += 1;
-            plan.push((p.name, p.default, false));
+            plan.push((p.name, p.default, false, is_unk));
         }
         undo.push((p.name, prev));
     }
@@ -258,7 +278,7 @@ pub(super) fn push_scoped_param_hash(
         }
     }
     h.write_u64(kept_count);
-    for &(pname, def, is_tainted) in &plan {
+    for &(pname, def, is_tainted, _) in &plan {
         if !is_tainted {
             h.write_str(sym_str(interner, pname));
             h.write_tag(u8::from(def.is_some()));
@@ -266,11 +286,130 @@ pub(super) fn push_scoped_param_hash(
     }
     stack.push(HashTask::PopScope);
     stack.push(HashTask::Expr(body));
-    for &(pname, def, is_tainted) in plan.iter().rev() {
-        stack.push(HashTask::BindLocal(pname, is_tainted, false, true));
+    for &(pname, def, is_tainted, is_unk) in plan.iter().rev() {
+        stack.push(HashTask::BindLocal(pname, is_tainted, false, is_unk));
         if let Some(d) = def {
             stack.push(HashTask::Expr(d));
         }
     }
     stack.push(HashTask::EnterScope);
+}
+
+/// Frame-hashes every non-`callLocation`-tainted argument in `args`, preserving
+/// argument label presence/spelling and punned-vs-explicit discriminators, and
+/// pushes kept value expressions onto `stack` in left-to-right LIFO order.
+pub(super) fn hash_call_args_erasing_call_loc(
+    h: &mut Hasher,
+    ast: &AstArena,
+    interner: &zed_intern::Interner,
+    tainted: &FastHashSet<SymId>,
+    args: &[CallArg],
+    stack: &mut Vec<HashTask>,
+) {
+    let mut kept: Vec<(Option<SymId>, Option<ExprId>)> = Vec::with_capacity(args.len());
+    for a in args {
+        match a.value {
+            Some(v) => {
+                if !expr_is_tainted(ast, v, interner, tainted) {
+                    kept.push((a.label, Some(v)));
+                }
+            }
+            None => {
+                if let Some(lbl) = a.label
+                    && sym_str(interner, lbl) != CALL_LOCATION_IDENT
+                    && !tainted.contains(&lbl)
+                {
+                    kept.push((Some(lbl), None));
+                }
+            }
+        }
+    }
+    h.write_u64(kept.len() as u64);
+    for &(label, val) in &kept {
+        match label {
+            Some(lbl) => {
+                h.write_tag(1);
+                h.write_str(sym_str(interner, lbl));
+            }
+            None => h.write_tag(0),
+        }
+        h.write_tag(u8::from(val.is_some()));
+    }
+    for (_, val) in kept.into_iter().rev() {
+        if let Some(v) = val {
+            stack.push(HashTask::Expr(v));
+        }
+    }
+}
+
+/// Hashes a nested `Decl::{Struct, IndexedDef, Push}` into `h` and pushes its
+/// child expressions onto `stack`.
+pub(super) fn step_hash_nested_decl(
+    h: &mut Hasher,
+    ast: &AstArena,
+    interner: &zed_intern::Interner,
+    inner_id: DeclId,
+    stack: &mut Vec<HashTask>,
+) {
+    let mut exprs = Vec::new();
+    match ast.decl(inner_id) {
+        Some(Decl::Struct { name, fields, .. }) => {
+            h.write_tag(47);
+            hash_top_struct_header(h, *name, fields, interner, &mut exprs);
+        }
+        Some(Decl::IndexedDef {
+            name,
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => {
+            h.write_tag(48);
+            hash_top_indexed_header(h, *name, keys, *value, boundaries, interner, &mut exprs);
+        }
+        Some(Decl::Push { target, value }) => {
+            h.write_tag(49);
+            hash_top_push_header(h, target, *value, interner, &mut exprs);
+        }
+        _ => return,
+    }
+    stack.extend(exprs.into_iter().rev().map(HashTask::Expr));
+}
+
+/// Hashes a local `Stmt::{IndexedDef, Push, Emit}` into `h`.
+pub(super) fn step_hash_stmt_decl(
+    h: &mut Hasher,
+    ast: &AstArena,
+    interner: &zed_intern::Interner,
+    sid: StmtId,
+    stack: &mut Vec<HashTask>,
+) {
+    let mut exprs = Vec::new();
+    match ast.stmt(sid) {
+        Some(Stmt::IndexedDef {
+            name,
+            keys,
+            value,
+            boundaries,
+            ..
+        }) => {
+            h.write_tag(50);
+            hash_top_indexed_header(h, *name, keys, *value, boundaries, interner, &mut exprs);
+        }
+        Some(Stmt::Push { target, value }) => {
+            h.write_tag(51);
+            hash_top_push_header(h, target, *value, interner, &mut exprs);
+        }
+        Some(Stmt::Emit { target, value }) => {
+            h.write_tag(53);
+            h.write_tag(u8::from(target.is_some()));
+            if let Some(t) = target {
+                hash_top_push_header(h, t, *value, interner, &mut exprs);
+            } else {
+                exprs.push(*value);
+            }
+        }
+        _ => return,
+    }
+    stack.extend(exprs.into_iter().rev().map(HashTask::Expr));
 }

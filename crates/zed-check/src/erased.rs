@@ -16,12 +16,15 @@ use crate::effects::is_builtin_write_sink_name;
 
 mod arrow;
 pub mod check;
+mod index;
 pub mod layout;
 pub mod model;
 mod nested_decls;
 mod purity;
 mod recv;
 mod recv_block;
+mod struct_coerce;
+mod type_scope;
 mod walk;
 mod walk_step;
 

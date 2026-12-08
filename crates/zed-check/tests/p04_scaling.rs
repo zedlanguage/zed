@@ -19,9 +19,14 @@ use zed_benchkit::{
     WorkExpectation, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_check::erased::check_unit_erased;
-use zed_check::obligations::{CheckBuildPolicy, check_unit_obligations};
+use zed_check::obligations::{
+    CheckBuildPolicy, check_unit_obligations, semantic_ast_digest_erasing_call_location,
+};
 use zed_check::taint::{TaintConfig, analyze_unit_taint_with_config};
-use zed_check::{CheckConfig, check_unit_with_config, standard_prelude_with_collections};
+use zed_check::{
+    CheckConfig, check_module_source_with_config, check_unit_with_config,
+    standard_prelude_with_collections,
+};
 use zed_intern::Interner;
 use zed_resolve::resolve_unit;
 use zed_span::FileId;
@@ -239,6 +244,9 @@ fn p04_all_pmu_scaling_benchmarks_and_negative_controls() -> TestRes {
     // 6–8. Nested obligations, nested `@erased` structs, and O(1) lookup.
     run_p04_obligations_erased_and_lookup()?;
 
+    // 8b. `impthin` (`250 -> 2000`) `O(N)` memoized struct-import chains across all 5 passes.
+    run_p04_impthin_scaling()?;
+
     // 9. Negative controls: quadratic work, unexpected allocation, and sublinear cap.
     verify_negative_controls()
 }
@@ -313,6 +321,97 @@ fn run_p04_obligations_erased_and_lookup() -> TestRes {
     q_rep.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
     q_rep.assert_bytes(BytesExpectation::ExpectZero)?;
     Ok(())
+}
+
+fn gen_impthin_src(n: usize) -> String {
+    let mut src = String::with_capacity(n * 32 + 64);
+    src.push_str("struct S0 { f: int = 0 }\n");
+    for i in 1..n {
+        let _ = writeln!(src, "struct S{i} {{ import S{} }}", i - 1);
+    }
+    let _ = writeln!(src, "use_top(s: S{}) -> int = s.f;", n - 1);
+    src
+}
+
+fn run_p04_impthin_scaling() -> TestRes {
+    let fe_rep = check_scaling_fresh(
+        "p04_impthin_frontend_250_to_2000",
+        250,
+        3,
+        gen_impthin_src,
+        |src| {
+            let mut interner = Interner::new();
+            let out = check_module_source_with_config(
+                FileId(0),
+                &src,
+                &mut interner,
+                CheckConfig::UNIFORM_BLOCKS,
+            );
+            black_box((out, src, interner))
+        },
+    )?;
+    eprintln!("{fe_rep:?}");
+    assert_linear(&fe_rep)?;
+
+    run_taint_bench("p04_impthin_taint_250_to_2000", 250, gen_impthin_src)?;
+    run_p04_impthin_erased_obligations_digest()
+}
+
+fn run_p04_impthin_erased_obligations_digest() -> TestRes {
+    let parse_impthin = |n: usize| {
+        let src = gen_impthin_src(n);
+        let mut interner = Interner::new();
+        let parsed = parse_module(FileId(0), &src, &mut interner);
+        (parsed, interner)
+    };
+    let ob_rep = check_scaling_fresh(
+        "p04_impthin_obligations_250_to_2000",
+        250,
+        3,
+        parse_impthin,
+        |(parsed, interner)| {
+            let rep = check_unit_obligations(
+                &parsed.arena,
+                &parsed.top_decls,
+                &interner,
+                None,
+                CheckBuildPolicy::default(),
+            );
+            black_box((rep, parsed, interner))
+        },
+    )?;
+    eprintln!("{ob_rep:?}");
+    assert_linear(&ob_rep)?;
+
+    let dg_rep = check_scaling_fresh(
+        "p04_impthin_digest_250_to_2000",
+        250,
+        3,
+        parse_impthin,
+        |(parsed, interner)| {
+            let dig = semantic_ast_digest_erasing_call_location(
+                &parsed.arena,
+                &parsed.top_decls,
+                &interner,
+            );
+            black_box((dig, parsed, interner))
+        },
+    )?;
+    eprintln!("{dg_rep:?}");
+    assert_linear(&dg_rep)?;
+
+    let er_rep = check_scaling_fresh(
+        "p04_impthin_erased_250_to_2000",
+        250,
+        3,
+        parse_impthin,
+        |(parsed, interner)| {
+            let rep = check_unit_erased(&parsed.arena, &parsed.top_decls, &interner);
+            black_box((rep, parsed, interner))
+        },
+    )?;
+    eprintln!("{er_rep:?}");
+    assert_linear(&er_rep)
 }
 
 fn verify_negative_controls() -> TestRes {

@@ -127,7 +127,7 @@ pub(super) enum Task {
     Stmt(StmtId, UseRole),
     Decl(DeclId, UseRole),
     BindLocal(SymId, bool, bool, bool),
-    BindParamDefault(SymId, ExprId, bool),
+    BindParamDefault(SymId, ExprId, bool, bool),
     UntaintPat(PatId),
     EnterScope,
     PopScope,
@@ -265,12 +265,12 @@ fn run_walk(ctx: &mut WalkCtx<'_>, stack: &mut Vec<Task>) {
             Task::BindLocal(sym, tainted, is_impure, is_unk) => {
                 ctx.env.set_local_var(sym, tainted, is_impure, is_unk);
             }
-            Task::BindParamDefault(sym, def, classify_callable) => {
+            Task::BindParamDefault(sym, def, classify_callable, default_unk) => {
                 let tainted = expr_is_tainted(ctx.ast, def, ctx.interner, &ctx.env.tainted);
                 let (imp, unk) = if classify_callable {
                     classify_local_rhs_callable(ctx.ast, ctx.interner, &mut ctx.env, def)
                 } else {
-                    (false, true)
+                    (false, default_unk)
                 };
                 ctx.env.set_local_var(sym, tainted, imp, unk);
             }
@@ -385,7 +385,7 @@ fn step_method_call_expr(
     role: UseRole,
 ) {
     if ctx.in_diag_region
-        && call_has_diag_effect(ctx.ast, ctx.interner, &mut ctx.env, method, args, false)
+        && call_has_diag_effect(ctx.ast, ctx.interner, &mut ctx.env, method, args, true)
     {
         ctx.record_diag_effect(span, "effectful call inside `@diagnostic` region");
     }
@@ -426,7 +426,7 @@ fn step_call_expr(
 ) {
     if let Some(Expr::Name(sym)) = ctx.ast.expr(callee) {
         if ctx.in_diag_region
-            && call_has_diag_effect(ctx.ast, ctx.interner, &mut ctx.env, *sym, args, true)
+            && call_has_diag_effect(ctx.ast, ctx.interner, &mut ctx.env, *sym, args, false)
         {
             ctx.record_diag_effect(span, "effectful call inside `@diagnostic` region");
         }

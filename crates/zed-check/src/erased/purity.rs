@@ -3,8 +3,9 @@
 //!
 //! Tracks top-level callables/bindings, nested functions/methods, and lambdas
 //! while honoring lexical shadowing (`param`, `local`, `match`/`else`/`for`/`loop`
-//! binders) so shadowed names never trigger false positives and first-class
-//! references to impure user helpers or builtins fail closed transitively.
+//! binders, and earlier sibling struct fields) so shadowed names never trigger
+//! false positives and first-class references to impure user helpers or builtins
+//! fail closed transitively.
 
 #![forbid(unsafe_code)]
 
@@ -14,12 +15,12 @@ mod scan;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_syntax::ast::{
-    AstArena, BindTarget, CallArg, Decl, DeclId, DisplayExpr, Expr, ExprId, PatId, PushTarget,
-    StmtId, Type, TypeId,
+    AstArena, BindTarget, CallArg, Decl, DeclId, ExprId, PatId, PushTarget, StmtId, TypeId,
 };
 
-use crate::struct_import::{ScopedStructMap, UnitStructTable};
+use crate::struct_import::{FlattenedStructField, ScopedStructMap, UnitStructTable};
 
+use super::type_scope::{ScopedTypeAliasMap, UnitTypeAliasTable};
 use super::{is_builtin_impure_name, supplied_struct_fields};
 
 use self::run::{run_scan, scan_struct_defaults};
@@ -39,6 +40,8 @@ pub(super) struct PuritySummary {
     pub(super) struct_default_captured_vars: FastHashMap<(DeclId, SymId), Vec<SymId>>,
     pub(super) struct_default_has_call: FastHashSet<(DeclId, SymId)>,
 }
+
+type ImportedDefaultEdge = ((DeclId, SymId), (DeclId, SymId));
 
 #[derive(Clone, Copy)]
 enum OwnerRef {
@@ -88,8 +91,10 @@ struct PurityScanner<'a> {
     user_top_free_names: &'a FastHashSet<SymId>,
     user_top_all_names: &'a FastHashSet<SymId>,
     struct_default_fields: &'a FastHashMap<DeclId, Vec<SymId>>,
-    type_aliases: &'a FastHashMap<SymId, TypeId>,
-    struct_scope: ScopedStructMap,
+    struct_flat_fields: &'a FastHashMap<DeclId, Vec<FlattenedStructField>>,
+    type_table: &'a UnitTypeAliasTable,
+    struct_scope: ScopedStructMap<'a>,
+    type_scope: ScopedTypeAliasMap<'a>,
     summary: PuritySummary,
     callers_of: FastHashMap<WorkKey, Vec<OwnerRef>>,
     worklist: Vec<WorkKey>,
@@ -104,12 +109,14 @@ impl PurityScanner<'_> {
     fn enter_scope(&mut self) {
         self.marks.push(self.undo.len());
         self.struct_scope.push_scope();
+        self.type_scope.push_scope();
         self.scope_depth += 1;
     }
 
     fn pop_scope(&mut self) {
         self.scope_depth = self.scope_depth.saturating_sub(1);
         let _ = self.struct_scope.pop_scope();
+        let _ = self.type_scope.pop_scope();
         let Some(mark) = self.marks.pop() else {
             return;
         };
@@ -129,9 +136,14 @@ impl PurityScanner<'_> {
 
     fn bind_struct(&mut self, sym: SymId, decl_id: DeclId) {
         self.struct_scope.bind(sym, decl_id);
+        self.type_scope.bind_struct(sym, decl_id);
         if let Some(prev) = self.local_depth.remove(&sym) {
             self.undo.push((sym, Some(prev)));
         }
+    }
+
+    fn bind_type_alias(&mut self, sym: SymId, decl_id: DeclId) {
+        self.type_scope.bind_alias(sym, decl_id);
     }
 
     fn mark_active_struct_default_call(&mut self) {
@@ -227,71 +239,6 @@ impl PurityScanner<'_> {
         self.record_omitted_struct_defaults(struct_decl, &supplied);
     }
 
-    fn resolve_struct_type(&self, mut tid: TypeId) -> Option<DeclId> {
-        for _ in 0..32 {
-            let sym = match self.ast.ty(tid)? {
-                Type::Name(path) | Type::Apply { path, .. } => *path.last()?,
-                _ => return None,
-            };
-            if let Some(did) = self.struct_scope.get(sym)
-                && self.struct_default_fields.contains_key(&did)
-            {
-                return Some(did);
-            }
-            tid = *self.type_aliases.get(&sym)?;
-        }
-        None
-    }
-
-    fn record_struct_record_lit(&mut self, ty: TypeId, value: ExprId) {
-        let Some(struct_sym) = self.resolve_struct_type(ty) else {
-            return;
-        };
-        let empty = FastHashSet::default();
-        let mut pending = vec![value];
-        while let Some(cur) = pending.pop() {
-            match self.ast.expr(cur) {
-                Some(Expr::Record(fields)) => {
-                    let supplied: FastHashSet<SymId> = fields.iter().map(|f| f.name).collect();
-                    self.record_omitted_struct_defaults(struct_sym, &supplied);
-                }
-                Some(Expr::Display(DisplayExpr::Empty)) => {
-                    self.record_omitted_struct_defaults(struct_sym, &empty);
-                }
-                Some(Expr::Block { stmts, tail }) => {
-                    if let Some(t) = tail {
-                        pending.push(*t);
-                    } else if stmts.is_empty() {
-                        self.record_omitted_struct_defaults(struct_sym, &empty);
-                    }
-                }
-                Some(Expr::If {
-                    then_branch,
-                    else_branch,
-                    ..
-                }) => {
-                    pending.push(*then_branch);
-                    if let Some(el) = else_branch {
-                        pending.push(*el);
-                    }
-                }
-                Some(Expr::Match { arms, .. }) => {
-                    for arm in arms {
-                        pending.push(arm.body);
-                    }
-                }
-                Some(Expr::Else { expr, arms }) => {
-                    pending.push(*expr);
-                    for arm in arms {
-                        pending.push(arm.body);
-                    }
-                }
-                Some(Expr::Annotated { expr, .. }) => pending.push(*expr),
-                _ => {}
-            }
-        }
-    }
-
     fn record_symbol_ref(&mut self, sym: SymId, allow_local_shadow: bool) {
         if let Some(&depth) = self.local_depth.get(&sym) {
             for frame in &self.frames {
@@ -344,18 +291,22 @@ impl PurityScanner<'_> {
 pub(super) fn analyze_unit_purity(
     ast: &AstArena,
     top_decls: &[DeclId],
+    struct_flat_fields: &FastHashMap<DeclId, Vec<FlattenedStructField>>,
+    type_table: &UnitTypeAliasTable,
     struct_table: &UnitStructTable<'_>,
     interner: &Interner,
 ) -> PuritySummary {
-    let meta = collect_top_meta(ast, top_decls, struct_table);
+    let meta = collect_top_meta(ast, top_decls, struct_flat_fields, struct_table);
     let mut scanner = PurityScanner {
         ast,
         interner,
         user_top_free_names: &meta.free_names,
         user_top_all_names: &meta.all_names,
         struct_default_fields: &meta.struct_default_fields,
-        type_aliases: &meta.type_aliases,
+        struct_flat_fields,
+        type_table,
         struct_scope: ScopedStructMap::from_top(struct_table.top_by_name()),
+        type_scope: ScopedTypeAliasMap::from_top(&type_table.top_targets),
         summary: PuritySummary {
             user_top_free_names: meta.free_names.clone(),
             struct_field_order: meta.struct_field_order,
@@ -384,31 +335,7 @@ pub(super) fn analyze_unit_purity(
         scan_top_decl(&mut scanner, raw_id, &mut stack, &mut kids);
     }
 
-    for ((owner_d, owner_f), (sub_d, sub_f)) in meta.imported_default_edges {
-        if scanner
-            .summary
-            .struct_default_has_call
-            .contains(&(owner_d, owner_f))
-        {
-            scanner
-                .summary
-                .struct_default_has_call
-                .insert((sub_d, sub_f));
-        }
-        if let Some(vars) = scanner
-            .summary
-            .struct_default_captured_vars
-            .get(&(owner_d, owner_f))
-            .cloned()
-        {
-            scanner
-                .summary
-                .struct_default_captured_vars
-                .entry((sub_d, sub_f))
-                .or_default()
-                .extend(vars);
-        }
-    }
+    propagate_imported_default_captures(&mut scanner.summary, &meta.imported_default_edges);
 
     while let Some(callee) = scanner.worklist.pop() {
         let Some(callers) = scanner.callers_of.get(&callee).cloned() else {
@@ -419,6 +346,28 @@ pub(super) fn analyze_unit_purity(
         }
     }
     scanner.summary
+}
+
+fn propagate_imported_default_captures(summary: &mut PuritySummary, edges: &[ImportedDefaultEdge]) {
+    for &((owner_d, owner_f), (sub_d, sub_f)) in edges {
+        if summary
+            .struct_default_has_call
+            .contains(&(owner_d, owner_f))
+        {
+            summary.struct_default_has_call.insert((sub_d, sub_f));
+        }
+        if let Some(vars) = summary
+            .struct_default_captured_vars
+            .get(&(owner_d, owner_f))
+            .cloned()
+        {
+            summary
+                .struct_default_captured_vars
+                .entry((sub_d, sub_f))
+                .or_default()
+                .extend(vars);
+        }
+    }
 }
 
 fn scan_top_decl(
@@ -433,8 +382,8 @@ fn scan_top_decl(
     let Some(decl) = scanner.ast.decl(cur) else {
         return;
     };
-    if let Decl::Struct { fields, .. } = decl {
-        scan_struct_defaults(scanner, cur, fields, stack, kids);
+    if matches!(decl, Decl::Struct { .. }) {
+        scan_struct_defaults(scanner, cur, stack, kids);
         return;
     }
     stack.clear();

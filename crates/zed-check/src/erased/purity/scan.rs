@@ -11,7 +11,7 @@ use zed_syntax::ast::{
 };
 
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
-use crate::struct_import::UnitStructTable;
+use crate::struct_import::{FlattenedStructField, UnitStructTable};
 
 use super::{ActiveFrame, OwnerRef, PurityScanner, ScanTask, is_primed_loop_push};
 
@@ -21,12 +21,12 @@ pub(super) struct TopMeta {
     pub(super) struct_field_order: FastHashMap<DeclId, Vec<SymId>>,
     pub(super) struct_default_fields: FastHashMap<DeclId, Vec<SymId>>,
     pub(super) imported_default_edges: Vec<((DeclId, SymId), (DeclId, SymId))>,
-    pub(super) type_aliases: FastHashMap<SymId, TypeId>,
 }
 
 pub(super) fn collect_top_meta(
     ast: &AstArena,
     top_decls: &[DeclId],
+    struct_flat_fields: &FastHashMap<DeclId, Vec<FlattenedStructField>>,
     struct_table: &UnitStructTable<'_>,
 ) -> TopMeta {
     let mut free_names = FastHashSet::default();
@@ -34,9 +34,10 @@ pub(super) fn collect_top_meta(
     let mut struct_field_order: FastHashMap<DeclId, Vec<SymId>> = FastHashMap::default();
     let mut struct_default_fields: FastHashMap<DeclId, Vec<SymId>> = FastHashMap::default();
     let mut imported_default_edges: Vec<((DeclId, SymId), (DeclId, SymId))> = Vec::new();
-    let mut type_aliases: FastHashMap<SymId, TypeId> = FastHashMap::default();
     for &decl_id in struct_table.decl_order() {
-        let flat = struct_table.expand_fields(decl_id);
+        let Some(flat) = struct_flat_fields.get(&decl_id) else {
+            continue;
+        };
         let mut order = Vec::with_capacity(flat.len());
         let mut defaults = Vec::new();
         for ff in flat {
@@ -78,9 +79,6 @@ pub(super) fn collect_top_meta(
                     }
                 }
             }
-            Some(Decl::TypeAlias { name, ty, .. }) => {
-                type_aliases.insert(*name, *ty);
-            }
             _ => {}
         }
     }
@@ -90,7 +88,6 @@ pub(super) fn collect_top_meta(
         struct_field_order,
         struct_default_fields,
         imported_default_edges,
-        type_aliases,
     }
 }
 
@@ -305,6 +302,7 @@ fn step_scan_nested_decl(
             stack.push(ScanTask::BindLocal(*name));
             push_indexed_def_tasks(stack, keys, *value, boundaries);
         }
+        Some(Decl::TypeAlias { name, .. }) => scanner.bind_type_alias(*name, cur),
         Some(Decl::Struct { .. } | Decl::Function { .. } | Decl::Method { .. }) => {
             super::run::step_scan_nested_struct_or_fn(scanner, cur, stack);
         }

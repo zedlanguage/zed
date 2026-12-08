@@ -12,6 +12,7 @@
 
 mod analyze;
 mod bind_helpers;
+mod call_chains;
 mod closure;
 mod closure_env;
 mod closure_env_map;
@@ -19,6 +20,8 @@ mod closure_env_prop;
 mod closure_env_ret;
 mod collect;
 mod defaults;
+mod dispatch_work;
+mod env_arena;
 mod eval;
 mod eval_call;
 mod field_flow;
@@ -29,6 +32,7 @@ mod hof_dispatch;
 mod lattice;
 mod outer_calls;
 mod param_flow;
+mod param_mask;
 mod path_map;
 mod sink_demand;
 mod sink_flow;
@@ -347,12 +351,12 @@ pub fn publish_taint_summaries_into_effects(
     }
 }
 
-fn tv_to_summary(tv: transfer::TaintVal, lattice: &TaintLattice) -> TaintSummary {
+fn tv_to_summary(tv: &transfer::TaintVal, lattice: &TaintLattice) -> TaintSummary {
     let mut sum = TaintSummary {
         value_taint: tv.val,
         domain_taint: tv.domain,
         secret_taint: tv.secret,
-        param_to_return_mask: tv.param_mask,
+        param_to_return_mask: tv.param_mask.to_u64_saturated(),
         param_sink_mask: 0,
         is_sanitizer: false,
         in_cryptosafe: false,

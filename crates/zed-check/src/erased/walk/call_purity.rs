@@ -6,7 +6,7 @@
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, BindTarget, CallArg, DeclId, Expr, ExprId, Param, RecordField, TypeId,
+    Annot, BindTarget, CallArg, Decl, DeclId, Expr, ExprId, Param, RecordField, TypeId,
 };
 
 use super::super::arrow::{
@@ -14,9 +14,16 @@ use super::super::arrow::{
     record_target_default_origin, type_contains_arrow,
 };
 use super::super::model::{ErasedRefusal, SpecContext};
+use super::super::recv::merge_bind_recv_kind;
+use super::super::struct_coerce::{
+    check_ctor_arg_coercions, check_param_arg_coercions, check_record_field_coercions,
+    check_struct_to_record_coercion,
+};
+use super::super::type_scope::resolve_type_kind_in;
 use super::origin::{CallableOrigin, expr_callable_origin, param_origin};
 use super::{
-    RecvKind, WalkState, WalkTask, check_item_read, infer_receiver_kind, resolve_type_kind, sym_str,
+    RecvKind, WalkState, WalkTask, check_item_read, infer_receiver_kind, infer_receiver_struct,
+    sym_str,
 };
 
 /// Checks a non-callee `Expr::Name(sym)` reference for impure callable escape.
@@ -63,18 +70,24 @@ pub(in super::super) fn step_call(
             let ctor_decl = (!state.var_structs.contains_key(sym))
                 .then(|| state.struct_scope.get(*sym))
                 .flatten();
-            if ctx.requires_pure_expr()
-                && let Some(d) = ctor_decl
-                && let Some(fname) = first_unsupplied_impure_default(state, d, args)
+            if let Some(d) = ctor_decl {
+                check_ctor_arg_coercions(state, d, args, ctx);
+                if ctx.requires_pure_expr()
+                    && let Some(fname) = first_unsupplied_impure_default(state, d, args)
+                {
+                    state.refusals.push(ErasedRefusal::ImpureExpr {
+                        span,
+                        construct: format!(
+                            "struct `{}` impure default for `{}`",
+                            sym_str(state.interner, *sym),
+                            sym_str(state.interner, fname)
+                        ),
+                    });
+                }
+            } else if let Some((fn_decl, is_local)) = state.resolve_callee_fn_decl(*sym)
+                && let Some(Decl::Function { params, .. }) = state.ast.decl(fn_decl)
             {
-                state.refusals.push(ErasedRefusal::ImpureExpr {
-                    span,
-                    construct: format!(
-                        "struct `{}` impure default for `{}`",
-                        sym_str(state.interner, *sym),
-                        sym_str(state.interner, fname)
-                    ),
-                });
+                check_param_arg_coercions(state, params, args, is_local, false, ctx);
             }
             for arg in args {
                 let arg_ctx = match (ctor_decl, arg.label) {
@@ -117,6 +130,7 @@ fn step_iife_call(
     // Runtime and typechecker bind lambda-call arguments strictly by position
     // (`R6-R7-U6`), and evaluate omitted defaults left-to-right with earlier
     // parameters already bound (`R6-R7-U3`).
+    check_param_arg_coercions(state, params, args, true, true, ctx);
     let arg_origins: Vec<CallableOrigin> = args
         .iter()
         .map(|arg| {
@@ -129,12 +143,17 @@ fn step_iife_call(
             }
         })
         .collect();
-    stack.push(WalkTask::SetFnCtx(state.fn_ctx, state.fn_ret_struct));
+    stack.push(WalkTask::SetFnCtx(
+        state.fn_ctx,
+        state.fn_ret_struct,
+        state.fn_ret_ty,
+    ));
     stack.push(WalkTask::PopScope);
     stack.push(WalkTask::Expr(body, ctx));
     for (idx, p) in params.iter().enumerate().rev() {
-        let p_kind =
-            p.ty.and_then(|t| resolve_type_kind(state.ast, &state.struct_scope, t));
+        let p_kind = p.ty.and_then(|t| {
+            resolve_type_kind_in(state.ast, state.index, Some(&state.type_scope), None, t)
+        });
         if let Some(&orig) = arg_origins.get(idx) {
             stack.push(WalkTask::BindLocal(p.name, p_kind, false, orig));
         } else if let Some(def) = p.default {
@@ -143,14 +162,17 @@ fn step_iife_call(
                 _ => None,
             };
             stack.push(WalkTask::BindLocalFromExpr(p.name, p_kind, def));
+            if let Some(t) = p.ty {
+                stack.push(WalkTask::CheckCoercion(def, t, ctx));
+            }
             push_expr_with_target(stack, def, ctx, p_struct);
         } else {
-            let orig = param_origin(state.ast, state.index, &state.struct_scope, p, true);
+            let orig = param_origin(state.ast, state.index, &state.type_scope, p, true);
             stack.push(WalkTask::BindLocal(p.name, p_kind, false, orig));
         }
     }
     stack.push(WalkTask::EnterScope);
-    stack.push(WalkTask::SetFnCtx(ctx, None));
+    stack.push(WalkTask::SetFnCtx(ctx, None, None));
     for arg in args.iter().rev() {
         push_call_arg(state, stack, arg, ctx, true);
     }
@@ -184,6 +206,14 @@ pub(in super::super) fn step_method_call(
                 span,
                 construct: format!("method `{}`", sym_str(state.interner, method)),
             });
+        }
+        if !ctx.allows_erased_read()
+            && !args.is_empty()
+            && let Some(recv_decl) = infer_receiver_struct(state, receiver)
+            && let Some(Some(mdecl)) = state.index.top_method_decls.get(&(recv_decl, method))
+            && let Some(Decl::Method { params, .. }) = state.ast.decl(*mdecl)
+        {
+            check_param_arg_coercions(state, params, args, false, false, ctx);
         }
     }
     for arg in args {
@@ -306,18 +336,20 @@ pub(in super::super) fn step_record_fields(
     ctx: SpecContext,
     target_struct: Option<DeclId>,
 ) {
-    if ctx.requires_pure_expr()
-        && let Some(d) = target_struct
-        && let Some(fname) = first_omitted_record_impure_default(state, d, fields)
-    {
-        state.refusals.push(ErasedRefusal::ImpureExpr {
-            span,
-            construct: format!(
-                "struct `{}` impure default for `{}`",
-                sym_str(state.interner, state.index.struct_name(d)),
-                sym_str(state.interner, fname)
-            ),
-        });
+    if let Some(d) = target_struct {
+        check_record_field_coercions(state, d, fields, ctx);
+        if ctx.requires_pure_expr()
+            && let Some(fname) = first_omitted_record_impure_default(state, d, fields)
+        {
+            state.refusals.push(ErasedRefusal::ImpureExpr {
+                span,
+                construct: format!(
+                    "struct `{}` impure default for `{}`",
+                    sym_str(state.interner, state.index.struct_name(d)),
+                    sym_str(state.interner, fname)
+                ),
+            });
+        }
     }
     for f in fields {
         let fctx = if state.index.is_erased_record_field(target_struct, f.name) {
@@ -376,17 +408,24 @@ pub(in super::super) fn step_bind_targets(
     ctx: SpecContext,
     is_erased: bool,
 ) {
-    let explicit_kind = ty.and_then(|t| resolve_type_kind(state.ast, &state.struct_scope, t));
+    let explicit_kind = ty.and_then(|t| {
+        resolve_type_kind_in(state.ast, state.index, Some(&state.type_scope), None, t)
+    });
     let explicit_struct = match explicit_kind {
         Some(RecvKind::Struct(d)) => Some(d),
         _ => None,
     };
-    let single_kind = explicit_kind.or_else(|| infer_receiver_kind(state, value));
+    let inferred_kind = infer_receiver_kind(state, value);
+    if let Some(t) = ty {
+        let vspan = state.ast.expr_span(value).unwrap_or_else(Span::synthetic);
+        check_struct_to_record_coercion(state, t, true, None, inferred_kind, vspan, ctx);
+    }
+    let single_kind = merge_bind_recv_kind(explicit_kind, inferred_kind);
     let raw_origin = record_target_default_origin(state, explicit_struct, value)
         .join(expr_callable_origin(state, value));
     let rhs_origin = if raw_origin == CallableOrigin::UnknownParam
         && ty.is_some_and(|t| {
-            type_contains_arrow(state.ast, state.index, Some(&state.struct_scope), t)
+            type_contains_arrow(state.ast, state.index, Some(&state.type_scope), t)
         }) {
         CallableOrigin::UnknownFn
     } else {
@@ -402,6 +441,10 @@ pub(in super::super) fn step_bind_targets(
     push_expr_with_target(stack, value, ctx, explicit_struct);
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "LIFO param binder threads scope, return struct/type coercion target, and lambda flag"
+)]
 pub(in super::super) fn push_scoped_params(
     state: &WalkState<'_>,
     stack: &mut Vec<WalkTask>,
@@ -409,26 +452,38 @@ pub(in super::super) fn push_scoped_params(
     body: ExprId,
     ctx: SpecContext,
     ret_struct: Option<DeclId>,
+    ret_ty: Option<TypeId>,
     is_lambda: bool,
 ) {
     // Push in LIFO order so execution runs: SetFnCtx -> EnterScope ->
     // (p_0.default, BindLocal p_0) -> (p_1.default, BindLocal p_1) -> body -> PopScope (`R6-R7-U3`).
-    stack.push(WalkTask::SetFnCtx(state.fn_ctx, state.fn_ret_struct));
+    stack.push(WalkTask::SetFnCtx(
+        state.fn_ctx,
+        state.fn_ret_struct,
+        state.fn_ret_ty,
+    ));
     stack.push(WalkTask::PopScope);
+    if let Some(rt) = ret_ty {
+        stack.push(WalkTask::CheckCoercion(body, rt, ctx));
+    }
     push_expr_with_target(stack, body, ctx, ret_struct);
     for p in params.iter().rev() {
-        let p_kind =
-            p.ty.and_then(|t| resolve_type_kind(state.ast, &state.struct_scope, t));
-        let p_orig = param_origin(state.ast, state.index, &state.struct_scope, p, is_lambda);
+        let p_kind = p.ty.and_then(|t| {
+            resolve_type_kind_in(state.ast, state.index, Some(&state.type_scope), None, t)
+        });
+        let p_orig = param_origin(state.ast, state.index, &state.type_scope, p, is_lambda);
         stack.push(WalkTask::BindLocal(p.name, p_kind, false, p_orig));
         if let Some(def) = p.default {
             let p_struct = match p_kind {
                 Some(RecvKind::Struct(d)) => Some(d),
                 _ => None,
             };
+            if let Some(t) = p.ty {
+                stack.push(WalkTask::CheckCoercion(def, t, ctx));
+            }
             push_expr_with_target(stack, def, ctx, p_struct);
         }
     }
     stack.push(WalkTask::EnterScope);
-    stack.push(WalkTask::SetFnCtx(ctx, ret_struct));
+    stack.push(WalkTask::SetFnCtx(ctx, ret_struct, ret_ty));
 }

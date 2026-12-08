@@ -10,11 +10,11 @@ use zed_syntax::ast::{DeclId, ExprId};
 
 use super::merge_unique;
 use super::param_flow::{project_param_refs_field, project_param_refs_path};
-use super::sink_nested::{ExprFlowVal, MAX_FIELD_PATH_DEPTH};
+use super::sink_nested::ExprFlowVal;
 
 pub(super) enum FlowWork {
     Visit(ExprId),
-    PushVal(ExprFlowVal),
+    PushVal(Box<ExprFlowVal>),
     FinishCall {
         call_eid: ExprId,
         callee: ExprId,
@@ -50,29 +50,37 @@ pub(super) enum FlowWork {
 // Equal-output performance crossover (`RUST_STANDARDS.md §4`):
 // Let `entries: Vec<(Vec<SymId>, Vec<T>)>` have distinct keys `k_0, ..., k_{n-1}`.
 // Invariant: whenever `index == Some(m)`, `m` is an exact bijection
-// `{ (entries[i].0, i) | 0 <= i < entries.len() }`, maintained on construction
-// (`from_entries`), on upgrade (`entries.len() == PATH_INDEX_THRESHOLD`), and on
-// every insertion (`merge_one` inserts `(key, entries.len())` right before `push`).
-// Consequently, `get(path)` and `merge_one(path, vals)` yield identical lookup
-// results, mutated slot indices, and deterministic `entries` insertion order for
-// both `n < PATH_INDEX_THRESHOLD` (linear scan) and `n >= PATH_INDEX_THRESHOLD`
+// `{ (entries[i].0, i) | 0 <= i < entries.len() }`, and `by_first == Some(bf)`
+// partitions `{ 0..entries.len() }` by `entries[i].0[0]` in ascending index order,
+// maintained on construction (`from_entries`), on upgrade
+// (`entries.len() == PATH_INDEX_THRESHOLD`), and on every insertion (`merge_one`).
+// Consequently, `get(path)`, `merge_one(path, vals)`, and `for_each_with_first(sym)`
+// yield identical lookup results, mutated slot indices, and deterministic `entries`
+// order for both `n < PATH_INDEX_THRESHOLD` (linear scan) and `n >= PATH_INDEX_THRESHOLD`
 // (hash-indexed lookup); `iter()` and `into_entries()` read `entries` directly and
-// never depend on `index`.
+// never depend on the auxiliary indexes.
 const PATH_INDEX_THRESHOLD: usize = 8;
 
 /// Deterministic insertion-ordered map from field paths (`Vec<SymId>`) to
 /// deduplicated value lists (`Vec<T>`), lazily indexing into a [`FastHashMap`]
-/// once entry count reaches [`PATH_INDEX_THRESHOLD`] so large structs/loops
-/// scale strictly in `O(N)` instead of `O(N^2)`.
+/// (and first-symbol bucket index) once entry count reaches [`PATH_INDEX_THRESHOLD`]
+/// so large records/structs/loops scale strictly in `O(N)` instead of `O(N^2)`.
 #[derive(Clone, Debug)]
 pub(super) struct IndexedPathMap<T> {
     entries: Vec<(Vec<SymId>, Vec<T>)>,
     index: Option<FastHashMap<Vec<SymId>, usize>>,
+    by_first: Option<FastHashMap<SymId, Vec<usize>>>,
 }
 
 impl<T: PartialEq> PartialEq for IndexedPathMap<T> {
     fn eq(&self, other: &Self) -> bool {
         self.entries == other.entries
+    }
+}
+
+impl<T: std::hash::Hash> std::hash::Hash for IndexedPathMap<T> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.entries.hash(state);
     }
 }
 
@@ -83,6 +91,7 @@ impl<T> Default for IndexedPathMap<T> {
         Self {
             entries: Vec::new(),
             index: None,
+            by_first: None,
         }
     }
 }
@@ -98,22 +107,61 @@ impl<T> IndexedPathMap<T> {
         self.entries.iter()
     }
 
+    /// Visits every `(path, vals)` whose path begins with `first` in deterministic
+    /// insertion order, in `O(|matching|)` when indexed (`R6-R9-U4`).
+    #[inline]
+    pub(super) fn for_each_with_first(&self, first: SymId, mut f: impl FnMut(&[SymId], &[T])) {
+        if let Some(bf) = &self.by_first {
+            if let Some(slots) = bf.get(&first) {
+                for &slot in slots {
+                    if let Some((p, vals)) = self.entries.get(slot) {
+                        f(p.as_slice(), vals.as_slice());
+                    }
+                }
+            }
+            return;
+        }
+        for (p, vals) in &self.entries {
+            if p.first() == Some(&first) {
+                f(p.as_slice(), vals.as_slice());
+            }
+        }
+    }
+
     #[inline]
     pub(super) fn into_entries(self) -> Vec<(Vec<SymId>, Vec<T>)> {
         self.entries
     }
 
     pub(super) fn from_entries(entries: Vec<(Vec<SymId>, Vec<T>)>) -> Self {
-        let index = if entries.len() >= PATH_INDEX_THRESHOLD {
+        debug_assert!(
+            {
+                let mut seen = zed_hash::FastHashSet::with_capacity_and_hasher(
+                    entries.len(),
+                    Default::default(),
+                );
+                entries.iter().all(|(p, _)| seen.insert(p.as_slice()))
+            },
+            "IndexedPathMap::from_entries requires distinct path keys"
+        );
+        let (index, by_first) = if entries.len() >= PATH_INDEX_THRESHOLD {
             let mut m = FastHashMap::with_capacity_and_hasher(entries.len(), Default::default());
+            let mut bf: FastHashMap<SymId, Vec<usize>> = FastHashMap::default();
             for (i, (p, _)) in entries.iter().enumerate() {
                 m.insert(p.clone(), i);
+                if let Some(&first) = p.first() {
+                    bf.entry(first).or_default().push(i);
+                }
             }
-            Some(m)
+            (Some(m), Some(bf))
         } else {
-            None
+            (None, None)
         };
-        Self { entries, index }
+        Self {
+            entries,
+            index,
+            by_first,
+        }
     }
 
     pub(super) fn get(&self, path: &[SymId]) -> Option<&[T]> {
@@ -142,6 +190,11 @@ impl<T: PartialEq + Clone> IndexedPathMap<T> {
             let slot = self.entries.len();
             let key = path.to_vec();
             idx_map.insert(key.clone(), slot);
+            if let Some(&first) = key.first()
+                && let Some(bf) = &mut self.by_first
+            {
+                bf.entry(first).or_default().push(slot);
+            }
             self.entries.push((key, v));
             return true;
         }
@@ -154,10 +207,15 @@ impl<T: PartialEq + Clone> IndexedPathMap<T> {
         if self.entries.len() >= PATH_INDEX_THRESHOLD {
             let mut m =
                 FastHashMap::with_capacity_and_hasher(self.entries.len(), Default::default());
+            let mut bf: FastHashMap<SymId, Vec<usize>> = FastHashMap::default();
             for (i, (p, _)) in self.entries.iter().enumerate() {
                 m.insert(p.clone(), i);
+                if let Some(&first) = p.first() {
+                    bf.entry(first).or_default().push(i);
+                }
             }
             self.index = Some(m);
+            self.by_first = Some(bf);
         }
         true
     }
@@ -172,7 +230,7 @@ impl<T: PartialEq + Clone> IndexedPathMap<T> {
 }
 
 pub(super) fn add_excluded_path(dst: &mut Vec<Vec<SymId>>, path: &[SymId]) {
-    if path.is_empty() || path.len() > MAX_FIELD_PATH_DEPTH {
+    if path.is_empty() {
         return;
     }
     if dst.iter().any(|existing| path.starts_with(existing)) {
@@ -316,19 +374,22 @@ pub(super) fn project_flow_by_path(flow: &ExprFlowVal, path: &[SymId]) -> ExprFl
     out
 }
 
-fn project_entries_by_path<T: PartialEq + Clone>(
+pub(super) fn project_entries_by_path<T: PartialEq + Clone>(
     src: &IndexedPathMap<T>,
     path: &[SymId],
     direct_out: &mut Vec<T>,
     sub_out: &mut IndexedPathMap<T>,
 ) {
-    for (p, vals) in src.iter() {
-        if p.as_slice() == path {
+    let Some(&first) = path.first() else {
+        return;
+    };
+    src.for_each_with_first(first, |p, vals| {
+        if p == path {
             merge_unique(direct_out, vals);
         } else if p.starts_with(path) {
             sub_out.merge_one(&p[path.len()..], vals);
         }
-    }
+    });
 }
 
 pub(super) fn schedule_fields_and_roots(
@@ -392,10 +453,19 @@ mod tests {
             let built = IndexedPathMap::from_entries(raw.clone());
             assert_eq!(inc.index.is_some(), n >= PATH_INDEX_THRESHOLD);
             assert_eq!(built.index.is_some(), n >= PATH_INDEX_THRESHOLD);
+            assert_eq!(inc.by_first.is_some(), n >= PATH_INDEX_THRESHOLD);
+            assert_eq!(built.by_first.is_some(), n >= PATH_INDEX_THRESHOLD);
             assert_eq!(inc, built);
             for (path, expected) in &raw {
                 assert_eq!(inc.get(path), Some(expected.as_slice()));
                 assert_eq!(built.get(path), Some(expected.as_slice()));
+                let mut seen_inc = Vec::new();
+                let mut seen_built = Vec::new();
+                inc.for_each_with_first(path[0], |p, v| seen_inc.push((p.to_vec(), v.to_vec())));
+                built
+                    .for_each_with_first(path[0], |p, v| seen_built.push((p.to_vec(), v.to_vec())));
+                assert_eq!(seen_inc, seen_built);
+                assert_eq!(seen_inc, vec![(path.clone(), expected.clone())]);
             }
             assert_eq!(inc.get(&[SymId(999)]), None);
             assert_eq!(built.get(&[SymId(999)]), None);

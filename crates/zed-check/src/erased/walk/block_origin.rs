@@ -1,14 +1,15 @@
 //! Block-return and control-flow `Stmt::Return` callable-origin resolution
-//! for [`super::origin::expr_callable_origin`].
+//! for [`super::origin::expr_callable_origin`] with strictly `O(S + K)`
+//! bucketed lexical type-scope interleaving (`R6-R9-U2`).
 
 #![forbid(unsafe_code)]
 
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_syntax::ast::{BindTarget, Decl, DeclId, Expr, ExprId, InitTarget, Stmt, StmtId};
 
-use super::super::arrow::expr_references_any_sym;
-use super::super::nested_decls::collect_callable_pat_binders;
+use super::super::nested_decls::{collect_callable_pat_binders, expr_references_any_sym};
+use super::super::type_scope::TypeTarget;
 use super::origin::{CallableOrigin, OriginFrame, nested_decl_origin};
 use super::{WalkState, infer_receiver_struct};
 
@@ -19,8 +20,8 @@ enum BlockLocal {
 }
 
 /// Plans origin-evaluation frames for an `Expr::Block`, sequentially bringing
-/// block-local `Decl::Struct` declarations into scope for every statement and
-/// tail expression that follows them (`R6-R8-U2`).
+/// block-local `Decl::Struct` and `Decl::TypeAlias` declarations into scope in
+/// strictly `O(S + K)` linear time (`R6-R9-U2`).
 #[expect(
     clippy::too_many_arguments,
     reason = "single block-origin planner threads state, cache key, and frame/value stacks"
@@ -49,7 +50,7 @@ pub(super) fn push_block_origin_frames(
         return;
     }
     let mut locals: FastHashMap<SymId, BlockLocal> = FastHashMap::default();
-    let mut block_structs: Vec<(SymId, DeclId)> = Vec::new();
+    let mut block_types: Vec<(SymId, TypeTarget)> = Vec::new();
     let mut kids: Vec<(ExprId, bool, usize)> = Vec::new();
     let mut res = CallableOrigin::KnownPure;
     for &sid in stmts {
@@ -58,13 +59,13 @@ pub(super) fn push_block_origin_frames(
             sid,
             stmts.len(),
             &mut locals,
-            &mut block_structs,
+            &mut block_types,
             &mut kids,
             &mut res,
         );
     }
     if let Some(t) = tail {
-        let prefix = block_structs.len();
+        let prefix = block_types.len();
         res = res.join(resolve_block_val(
             state,
             t,
@@ -78,7 +79,7 @@ pub(super) fn push_block_origin_frames(
         state,
         eid,
         res,
-        &block_structs,
+        &block_types,
         &kids,
         frames,
         vals,
@@ -92,11 +93,11 @@ fn scan_block_stmt_origin(
     sid: StmtId,
     stmt_count: usize,
     locals: &mut FastHashMap<SymId, BlockLocal>,
-    block_structs: &mut Vec<(SymId, DeclId)>,
+    block_types: &mut Vec<(SymId, TypeTarget)>,
     kids: &mut Vec<(ExprId, bool, usize)>,
     res: &mut CallableOrigin,
 ) {
-    let prefix = block_structs.len();
+    let prefix = block_types.len();
     match state.ast.stmt(sid) {
         Some(Stmt::Bind { targets, value, .. }) => {
             record_bind_targets(targets, *value, prefix, locals);
@@ -117,7 +118,7 @@ fn scan_block_stmt_origin(
             kids.push((*value, true, prefix));
         }
         Some(Stmt::Decl(did)) => {
-            record_block_decl_local(state, *did, prefix, locals, block_structs, kids);
+            record_block_decl_local(state, *did, prefix, locals, block_types, kids);
         }
         Some(Stmt::Return(vals_e)) => {
             for &v in vals_e {
@@ -126,7 +127,13 @@ fn scan_block_stmt_origin(
                 ));
             }
         }
-        Some(Stmt::Expr(e) | Stmt::While(e) | Stmt::Until(e) | Stmt::Push { value: e, .. }) => {
+        Some(
+            Stmt::Expr(e)
+            | Stmt::While(e)
+            | Stmt::Until(e)
+            | Stmt::Push { value: e, .. }
+            | Stmt::Emit { value: e, .. },
+        ) => {
             kids.push((*e, true, prefix));
         }
         _ => {}
@@ -135,13 +142,13 @@ fn scan_block_stmt_origin(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "emits block finish, struct-scope, and child origin frames together"
+    reason = "emits block finish, O(S + K) bucketed type-scope frames, and child origin frames"
 )]
 fn emit_block_origin_frames(
     state: &mut WalkState<'_>,
     eid: ExprId,
     res: CallableOrigin,
-    block_structs: &[(SymId, DeclId)],
+    block_types: &[(SymId, TypeTarget)],
     kids: &[(ExprId, bool, usize)],
     frames: &mut Vec<OriginFrame>,
     vals: &mut Vec<CallableOrigin>,
@@ -156,7 +163,7 @@ fn emit_block_origin_frames(
         return;
     }
     frames.push(OriginFrame::Finish(eid, res, kids.len()));
-    if block_structs.is_empty() {
+    if block_types.is_empty() {
         for &(k, is_ret, _) in kids.iter().rev() {
             frames.push(if is_ret {
                 OriginFrame::RetEval(k)
@@ -166,114 +173,41 @@ fn emit_block_origin_frames(
         }
         return;
     }
+    // Single O(S + K) linear counting-bucket pass grouping `kids` by prefix level
+    // (preserving exact per-level order even when `resolve_block_val` appends
+    // earlier-prefix entries out of monotonic order).
+    let max_lvl = block_types.len();
+    let levels = max_lvl + 1;
+    let mut offsets = vec![0usize; levels + 1];
+    for &(_, _, pfx) in kids {
+        offsets[pfx.min(max_lvl) + 1] += 1;
+    }
+    for lvl in 1..=levels {
+        offsets[lvl] += offsets[lvl - 1];
+    }
+    let mut cursor = offsets[..levels].to_vec();
+    let mut grouped = vec![(ExprId(0), false); kids.len()];
+    for &(k, is_ret, pfx) in kids {
+        let lvl = pfx.min(max_lvl);
+        let slot = cursor[lvl];
+        grouped[slot] = (k, is_ret);
+        cursor[lvl] = slot + 1;
+    }
     frames.push(OriginFrame::PopStructScope);
-    for level in (0..=block_structs.len()).rev() {
-        for &(k, is_ret, pfx) in kids.iter().rev() {
-            if pfx == level {
-                frames.push(if is_ret {
-                    OriginFrame::RetEval(k)
-                } else {
-                    OriginFrame::Eval(k)
-                });
-            }
+    for level in (0..levels).rev() {
+        for &(k, is_ret) in grouped[offsets[level]..offsets[level + 1]].iter().rev() {
+            frames.push(if is_ret {
+                OriginFrame::RetEval(k)
+            } else {
+                OriginFrame::Eval(k)
+            });
         }
         if level > 0 {
-            let (sname, sdid) = block_structs[level - 1];
-            frames.push(OriginFrame::BindStruct(sname, sdid));
+            let (sname, target) = block_types[level - 1];
+            frames.push(OriginFrame::BindType(sname, target));
         }
     }
     frames.push(OriginFrame::PushStructScope);
-}
-
-/// Collects direct `Stmt::Return` value origins and child control-flow
-/// expressions for [`OriginFrame::RetEval`], strictly stopping at inner
-/// `Expr::Lambda` and `Decl::Function`/`Decl::Method` boundaries.
-pub(super) fn step_ret_origin(
-    state: &WalkState<'_>,
-    expr: &Expr,
-    val_kids: &mut Vec<ExprId>,
-    ret_kids: &mut Vec<ExprId>,
-) {
-    match expr {
-        Expr::Lambda { .. } => {}
-        Expr::Block { stmts, tail } => {
-            for &sid in stmts {
-                step_ret_stmt(state, sid, val_kids, ret_kids);
-            }
-            if let Some(t) = tail {
-                ret_kids.push(*t);
-            }
-        }
-        Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            ret_kids.push(*cond);
-            ret_kids.push(*then_branch);
-            if let Some(el) = else_branch {
-                ret_kids.push(*el);
-            }
-        }
-        Expr::Match { scrutinee, arms } => {
-            ret_kids.push(*scrutinee);
-            for arm in arms {
-                if let Some(g) = arm.guard {
-                    ret_kids.push(g);
-                }
-                ret_kids.push(arm.body);
-            }
-        }
-        Expr::Else { expr: inner, arms } => {
-            ret_kids.push(*inner);
-            for arm in arms {
-                ret_kids.push(arm.body);
-            }
-        }
-        Expr::Loop { body, .. } => ret_kids.push(*body),
-        Expr::For { gens, guard, body } => {
-            for g in gens {
-                ret_kids.push(g.iter);
-            }
-            if let Some(g) = guard {
-                ret_kids.push(*g);
-            }
-            ret_kids.push(*body);
-        }
-        Expr::Annotated { expr: inner, .. } => ret_kids.push(*inner),
-        _ => {}
-    }
-}
-
-fn step_ret_stmt(
-    state: &WalkState<'_>,
-    sid: StmtId,
-    val_kids: &mut Vec<ExprId>,
-    ret_kids: &mut Vec<ExprId>,
-) {
-    match state.ast.stmt(sid) {
-        Some(Stmt::Return(vals)) => val_kids.extend(vals.iter().copied()),
-        Some(
-            Stmt::Expr(e)
-            | Stmt::Bind { value: e, .. }
-            | Stmt::Initial { value: e, .. }
-            | Stmt::While(e)
-            | Stmt::Until(e)
-            | Stmt::Push { value: e, .. },
-        ) => ret_kids.push(*e),
-        Some(Stmt::Decl(did)) => {
-            let mut cur = *did;
-            while let Some(Decl::Annotated { decl, .. }) = state.ast.decl(cur) {
-                cur = *decl;
-            }
-            if let Some(Decl::Expr(e) | Decl::Bind { value: e, .. } | Decl::Push { value: e, .. }) =
-                state.ast.decl(cur)
-            {
-                ret_kids.push(*e);
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Pushes child evaluation and return-origin frames onto `frames` for `eid`.
@@ -317,7 +251,7 @@ fn record_block_decl_local(
     mut cur: DeclId,
     prefix: usize,
     locals: &mut FastHashMap<SymId, BlockLocal>,
-    block_structs: &mut Vec<(SymId, DeclId)>,
+    block_types: &mut Vec<(SymId, TypeTarget)>,
     kids: &mut Vec<(ExprId, bool, usize)>,
 ) {
     while let Some(Decl::Annotated { decl, .. }) = state.ast.decl(cur) {
@@ -333,8 +267,11 @@ fn record_block_decl_local(
             locals.insert(*name, BlockLocal::NestedDecl(cur));
         }
         Some(Decl::Struct { name, .. }) => {
-            block_structs.push((*name, cur));
+            block_types.push((*name, TypeTarget::Struct(cur)));
             locals.remove(name);
+        }
+        Some(Decl::TypeAlias { name, .. }) => {
+            block_types.push((*name, TypeTarget::Alias(cur)));
         }
         _ => {}
     }
@@ -457,7 +394,7 @@ pub(super) fn step_branch_origin(
         Expr::Match { scrutinee, arms } => {
             let scrut_struct = infer_receiver_struct(state, *scrutinee);
             let mut need_scrut = false;
-            let mut binders = Vec::new();
+            let mut binders: FastHashSet<SymId> = FastHashSet::default();
             for arm in arms {
                 kids.push(arm.body);
                 if need_scrut || is_scalar_origin_expr(state.ast.expr(arm.body)) {

@@ -6,26 +6,28 @@
 
 use zed_ds::DenseMap;
 use zed_intern::SymId;
-use zed_resolve::{DefId, Resolution};
+use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{CallArg, DisplayExpr, Expr, ExprId, Stmt};
 
 use super::analyze::{TaintBuilder, TaintNodeKey};
-use super::closure_env::{ClosureEnvMap, PathClosureEnv};
+use super::closure_env::ClosureEnvMap;
+use super::closure_env_map::{ClosureEnvArena, EnvId, SlotSetId};
 use super::sink_demand::map_call_arg_param_indices_mode;
 use super::sink_nested::ExprFlowVal;
+pub(super) use super::sink_val::{expr_may_name_direct_sink, resolve_pun_def};
 use super::sinks::TaintViolation;
 use super::transfer::TaintVal;
 use super::{TaintSummary, merge_strings, merge_u32s, push_unique_str, push_unique_u32};
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct MappedArgSlot {
     pub(super) expr: Option<ExprId>,
     pub(super) pun_def: Option<DefId>,
     pub(super) src_path: Vec<SymId>,
     pub(super) val: TaintVal,
     pub(super) span: Span,
-    pub(super) carried_env: Option<Box<PathClosureEnv>>,
+    pub(super) carried_env: Option<EnvId>,
 }
 
 impl MappedArgSlot {
@@ -44,6 +46,20 @@ impl MappedArgSlot {
             carried_env: None,
         }
     }
+
+    #[inline]
+    pub(super) fn has_params(&self, arena: &ClosureEnvArena) -> bool {
+        !self.val.param_mask.is_empty()
+            || self.carried_env.is_some_and(|ce| arena.env(ce).has_params)
+    }
+}
+
+/// Resolved argument for higher-order `ParamFnCall` / `OuterParamFnCall`
+/// dispatch, preserving `pun_def`, `src_path`, and arena `carried_env`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct ResolvedCallArg {
+    pub(super) label: Option<SymId>,
+    pub(super) slot: MappedArgSlot,
 }
 
 impl TaintBuilder<'_> {
@@ -56,7 +72,7 @@ impl TaintBuilder<'_> {
     pub(super) fn check_unresolved_hof_sink_args(
         &mut self,
         call_eid: ExprId,
-        receiver: Option<(ExprId, TaintVal)>,
+        receiver: Option<(ExprId, &TaintVal)>,
         args: &[CallArg],
         arg_vals: &[TaintVal],
         summaries: &[TaintSummary],
@@ -99,7 +115,7 @@ impl TaintBuilder<'_> {
     fn collect_unresolved_operands(
         &self,
         call_eid: ExprId,
-        receiver: Option<(ExprId, TaintVal)>,
+        receiver: Option<(ExprId, &TaintVal)>,
         args: &[CallArg],
         arg_vals: &[TaintVal],
     ) -> Vec<MappedArgSlot> {
@@ -109,10 +125,15 @@ impl TaintBuilder<'_> {
                 .ast
                 .expr_span(recv_expr)
                 .unwrap_or_else(Span::synthetic);
-            operands.push(MappedArgSlot::plain(Some(recv_expr), None, recv_val, sp));
+            operands.push(MappedArgSlot::plain(
+                Some(recv_expr),
+                None,
+                recv_val.clone(),
+                sp,
+            ));
         }
         for (i, arg) in args.iter().enumerate() {
-            let av = arg_vals.get(i).copied().unwrap_or(TaintVal::CLEAN);
+            let av = arg_vals.get(i).cloned().unwrap_or(TaintVal::CLEAN);
             let pun_def = resolve_pun_def(self.resolved, call_eid, i, arg);
             operands.push(MappedArgSlot::plain(arg.value, pun_def, av, arg.span));
         }
@@ -137,8 +158,8 @@ impl TaintBuilder<'_> {
             if j == sink_idx {
                 continue;
             }
-            let (tv, sp) = self.sink_slot_val(&rule, other.expr, other.val, other.span, expr_vals);
-            self.record_and_report_sink(&rule, 0, tv, sp, violations.as_deref_mut());
+            let (tv, sp) = self.sink_slot_val(&rule, other.expr, &other.val, other.span, expr_vals);
+            self.record_and_report_sink(&rule, 0, &tv, sp, violations.as_deref_mut());
         }
     }
 
@@ -150,7 +171,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
-        let sum = summaries[tid];
+        let _ = summaries;
         let lam_eid = match self.nodes[tid].key {
             TaintNodeKey::Lambda(e) => Some(e),
             _ => None,
@@ -166,10 +187,9 @@ impl TaintBuilder<'_> {
                 }
                 self.check_target_param_slot(
                     tid,
-                    &sum,
                     lam_eid.is_some(),
                     pidx,
-                    other.val,
+                    &other.val,
                     other.span,
                     violations.as_deref_mut(),
                 );
@@ -265,6 +285,7 @@ impl TaintBuilder<'_> {
             }
             Expr::Annotated { expr: inner, .. }
             | Expr::WithFacet { base: inner, .. }
+            | Expr::Without { base: inner, .. }
             | Expr::Index {
                 receiver: inner, ..
             } => stack.push(*inner),
@@ -283,14 +304,14 @@ impl TaintBuilder<'_> {
     }
 
     /// Maps receiver, explicit/punned arguments, and omitted parameter defaults
-    /// onto canonical callee parameter indices (`0..slot_count`), returning both
-    /// mapped slots and `supplied` flags so omitted defaults can be dispatched.
+    /// onto canonical callee parameter indices (`0..slot_count`), returning an
+    /// arena [`SlotSetId`] handle and `supplied` flags.
     #[expect(
         clippy::too_many_arguments,
         reason = "slot builder maps receiver, explicit/punned call args, and omitted defaults onto callee slots"
     )]
     pub(super) fn build_mapped_slots(
-        &self,
+        &mut self,
         callee_nid: usize,
         call_eid: ExprId,
         receiver_expr: Option<ExprId>,
@@ -301,7 +322,7 @@ impl TaintBuilder<'_> {
         recv_span: Span,
         summaries: &[TaintSummary],
         closure_envs: &ClosureEnvMap,
-    ) -> (Vec<MappedArgSlot>, Vec<bool>) {
+    ) -> (SlotSetId, Vec<bool>) {
         let meta = &self.nodes[callee_nid];
         let call_span = self.ast.expr_span(call_eid).unwrap_or(recv_span);
         let param_indices = map_call_arg_param_indices_mode(meta, args, param_offset, positional);
@@ -313,19 +334,14 @@ impl TaintBuilder<'_> {
         for idx in 0..param_offset.min(arg_vals.len()) {
             supplied[idx] = true;
             let ex = if idx == 0 { receiver_expr } else { None };
-            let ce = if let Some(e) = ex
-                && let Some(c) = closure_envs.expr_env.get(&e.0)
-                && !c.is_empty()
-            {
-                Some(Box::new(c.clone()))
-            } else {
-                None
-            };
+            let ce = ex
+                .and_then(|e| closure_envs.expr_env.get(&e.0).copied())
+                .filter(|c| !c.is_empty());
             slots[idx] = MappedArgSlot {
                 expr: ex,
                 pun_def: None,
                 src_path: Vec::new(),
-                val: arg_vals[idx],
+                val: arg_vals[idx].clone(),
                 span: recv_span,
                 carried_env: ce,
             };
@@ -333,53 +349,67 @@ impl TaintBuilder<'_> {
         for (pos, arg) in args.iter().enumerate() {
             let pidx = param_indices[pos];
             if pidx < slot_count
-                && let Some(&av) = arg_vals.get(pos + param_offset)
+                && let Some(av) = arg_vals.get(pos + param_offset)
             {
                 supplied[pidx] = true;
                 let pun_def = resolve_pun_def(self.resolved, call_eid, pos, arg);
-                let ce = self
-                    .lookup_closure_env(closure_envs, arg.value, pun_def)
-                    .filter(|c| !c.is_empty())
-                    .map(|c| Box::new(c.clone()));
+                let ce = self.lookup_closure_env(closure_envs, arg.value, pun_def);
                 slots[pidx] = MappedArgSlot {
                     expr: arg.value,
                     pun_def,
                     src_path: Vec::new(),
-                    val: av,
+                    val: av.clone(),
                     span: arg.span,
                     carried_env: ce,
                 };
             }
         }
         self.fill_omitted_default_slots(callee_nid, &supplied, call_span, summaries, &mut slots);
-        (slots, supplied)
+        (self.env_arena.alloc_slots(slots), supplied)
     }
 
     fn fill_omitted_default_slots(
-        &self,
+        &mut self,
         callee_nid: usize,
         supplied: &[bool],
         call_span: Span,
         summaries: &[TaintSummary],
         slots: &mut [MappedArgSlot],
     ) {
-        let meta = &self.nodes[callee_nid];
-        let mut prev_vals: Vec<TaintVal> = slots.iter().map(|s| s.val).collect();
-        for (pidx, p) in meta.params.iter().enumerate() {
+        if self.nodes[callee_nid]
+            .params
+            .iter()
+            .all(|p| p.default_nid.is_none())
+        {
+            return;
+        }
+        let mut prev_vals: Vec<TaintVal> = slots.iter().map(|s| s.val.clone()).collect();
+        let params: Vec<(Option<ExprId>, Option<u32>)> = self.nodes[callee_nid]
+            .params
+            .iter()
+            .map(|p| (p.default_expr, p.default_nid))
+            .collect();
+        for (pidx, (default_expr, default_nid)) in params.into_iter().enumerate() {
             if pidx < slots.len()
                 && !supplied[pidx]
-                && let Some(dnid) = p.default_nid
+                && let Some(dnid) = default_nid
             {
                 let dtv =
                     self.eval_omitted_param_default(dnid as usize, summaries, &prev_vals[..pidx]);
-                prev_vals[pidx] = dtv;
-                let mut carried = self
+                prev_vals[pidx] = dtv.clone();
+                let stored = self
                     .node_ret_closure_env
                     .get(dnid as usize)
-                    .filter(|e| !e.is_empty())
-                    .map(|e| e.instantiate_with_slots(&slots[..pidx], 0))
-                    .filter(|e| !e.is_empty());
-                let mut slot = MappedArgSlot::plain(p.default_expr, None, dtv, call_span);
+                    .copied()
+                    .unwrap_or(EnvId::EMPTY);
+                let mut carried = if stored.is_empty() {
+                    None
+                } else {
+                    let prev_id = self.env_arena.alloc_slots(slots[..pidx].to_vec());
+                    let inst = self.env_arena.instantiate(stored, prev_id);
+                    (!inst.is_empty()).then_some(inst)
+                };
+                let mut slot = MappedArgSlot::plain(default_expr, None, dtv, call_span);
                 if let Some(flows) = self.flows.fn_ret_param_flows.get(&dnid)
                     && let Some(rf) = flows
                         .iter()
@@ -388,20 +418,16 @@ impl TaintBuilder<'_> {
                     let src = &slots[rf.param_idx];
                     let mut combined_path = src.src_path.clone();
                     combined_path.extend_from_slice(&rf.src_path);
-                    if let Some(sce) = &src.carried_env {
-                        let proj = sce.project_path(&combined_path);
-                        if !proj.is_empty() {
-                            carried
-                                .get_or_insert_with(PathClosureEnv::default)
-                                .merge_from(&proj);
-                        }
+                    if let Some(sce) = src.carried_env {
+                        let proj = self.env_arena.project(sce, &combined_path);
+                        self.env_arena.merge_opt(&mut carried, proj);
                     }
                     slot.expr = src.expr;
                     slot.pun_def = src.pun_def;
                     slot.src_path = combined_path;
                     slot.span = src.span;
                 }
-                slot.carried_env = carried.map(Box::new);
+                slot.carried_env = carried;
                 slots[pidx] = slot;
             }
         }
@@ -444,56 +470,27 @@ impl TaintBuilder<'_> {
         sinks_out: &mut Vec<String>,
         fns_out: &mut Vec<u32>,
     ) {
-        let flow = if let Some(e) = slot.expr {
-            self.eval_expr_flow(e)
-        } else if let Some(d) = slot.pun_def {
-            self.flow_for_def(d)
-        } else {
-            return;
-        };
         let mut combined = slot.src_path.clone();
         combined.extend_from_slice(field_path);
-        if let Some(sv) = flow.field_sinks.get(&combined) {
-            merge_strings(sinks_out, sv);
+        if let Some(e) = slot.expr {
+            let flow = self.eval_expr_flow(e);
+            if let Some(sv) = flow.field_sinks.get(&combined) {
+                merge_strings(sinks_out, sv);
+            }
+            if let Some(fv) = flow.field_fns.get(&combined) {
+                merge_u32s(fns_out, fv);
+            }
+        } else if let Some(d) = slot.pun_def {
+            if let Some(fs) = self.flows.local_field_sinks.get(&d)
+                && let Some(sv) = fs.get(&combined)
+            {
+                merge_strings(sinks_out, sv);
+            }
+            if let Some(ff) = self.flows.local_field_fns.get(&d)
+                && let Some(fv) = ff.get(&combined)
+            {
+                merge_u32s(fns_out, fv);
+            }
         }
-        if let Some(fv) = flow.field_fns.get(&combined) {
-            merge_u32s(fns_out, fv);
-        }
-    }
-}
-
-pub(super) fn resolve_pun_def(
-    resolved: &zed_resolve::ResolvedUnit,
-    call_eid: ExprId,
-    pos: usize,
-    arg: &CallArg,
-) -> Option<DefId> {
-    if arg.value.is_some() {
-        return None;
-    }
-    match resolved.call_arg_pun_resolution(call_eid, pos) {
-        Some(Resolution::Single(d)) => Some(*d),
-        _ => None,
-    }
-}
-
-/// Returns `true` iff `expr` can refer to a sink function (either a built-in /
-/// unresolved name or a resolved function/method/prelude definition, never a
-/// shadowed non-alias local variable).
-pub(super) fn expr_may_name_direct_sink(
-    resolved: &zed_resolve::ResolvedUnit,
-    expr: ExprId,
-) -> bool {
-    match resolved.expr_resolution(expr) {
-        None | Some(Resolution::Error) => true,
-        Some(Resolution::Single(def_id)) => resolved.def(*def_id).is_some_and(|d| {
-            matches!(
-                d.kind,
-                zed_resolve::DefKind::Func
-                    | zed_resolve::DefKind::Method { .. }
-                    | zed_resolve::DefKind::Prelude { .. }
-            )
-        }),
-        _ => false,
     }
 }

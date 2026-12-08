@@ -13,11 +13,12 @@ use zed_syntax::ast::{
 
 use crate::effects::{EffectTable, is_builtin_or_unresolved_callee};
 
-use super::hof_carry::{OuterCaptures, param_bit};
 use super::lattice::{TaintLabelId, TaintLattice, TaintSet};
+use super::param_mask::{OuterCaptures, ParamMask};
 
-/// Compact `Copy` abstract taint state propagated bottom-up over live expressions.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Abstract taint state propagated bottom-up over live expressions with exact
+/// growable parameter masks and unbounded multi-owner outer captures (`R6-R9-U4`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct TaintVal {
     /// Element / value taint.
     pub(super) val: TaintSet,
@@ -25,9 +26,9 @@ pub(super) struct TaintVal {
     pub(super) domain: TaintSet,
     /// Secret labels preserved across `@sanitizer` inside `@cryptosafe` (`§7.1`).
     pub(super) secret: TaintSet,
-    /// Bitmask of enclosing callable parameters (`0..63`, bit 63 saturates `>= 63`).
-    pub(super) param_mask: u64,
-    /// Captured parameter masks of enclosing outer callables (up to 4 exact owners + saturation).
+    /// Exact bitset of enclosing callable parameters flowing into this value.
+    pub(super) param_mask: ParamMask,
+    /// Exact captured parameter masks of enclosing outer callables.
     pub(super) outer: OuterCaptures,
 }
 
@@ -36,7 +37,7 @@ impl TaintVal {
         val: TaintSet::CLEAN,
         domain: TaintSet::CLEAN,
         secret: TaintSet::CLEAN,
-        param_mask: 0,
+        param_mask: ParamMask::EMPTY,
         outer: OuterCaptures::EMPTY,
     };
 
@@ -46,41 +47,51 @@ impl TaintVal {
             val: set,
             domain: TaintSet::CLEAN,
             secret,
-            param_mask: 0,
+            param_mask: ParamMask::EMPTY,
             outer: OuterCaptures::EMPTY,
         }
     }
 
     #[must_use]
-    pub(super) const fn join(self, other: Self) -> Self {
+    pub(super) fn join(&self, other: &Self) -> Self {
         Self {
             val: self.val.join(other.val),
             domain: self.domain.join(other.domain),
             secret: self.secret.join(other.secret),
-            param_mask: self.param_mask | other.param_mask,
-            outer: self.outer.join(other.outer),
+            param_mask: self.param_mask.union(&other.param_mask),
+            outer: self.outer.join(&other.outer),
+        }
+    }
+
+    pub(super) fn join_in_place(&mut self, other: &Self) {
+        self.val = self.val.join(other.val);
+        self.domain = self.domain.join(other.domain);
+        self.secret = self.secret.join(other.secret);
+        self.param_mask.union_assign(&other.param_mask);
+        if !other.outer.is_empty() {
+            self.outer = self.outer.join(&other.outer);
         }
     }
 
     #[must_use]
-    pub(super) const fn strip_param_masks(self) -> Self {
+    pub(super) const fn strip_param_masks(&self) -> Self {
         Self {
             val: self.val,
             domain: self.domain,
             secret: self.secret,
-            param_mask: 0,
+            param_mask: ParamMask::EMPTY,
             outer: OuterCaptures::EMPTY,
         }
     }
 
     #[must_use]
-    pub(super) const fn effective(self) -> TaintSet {
+    pub(super) const fn effective(&self) -> TaintSet {
         self.val.join(self.domain)
     }
 
     #[must_use]
-    pub(super) const fn with_param_bit(mut self, idx: usize) -> Self {
-        self.param_mask |= param_bit(idx);
+    pub(super) fn with_param_bit(mut self, idx: usize) -> Self {
+        self.param_mask.union_assign(&ParamMask::single(idx));
         self
     }
 }
@@ -406,16 +417,21 @@ pub(super) fn is_taint_label_builtin_port(
     interner: &Interner,
 ) -> bool {
     let mut cur = root;
-    while let Some(Expr::WithFacet { base, facet, .. }) = ast.expr(cur) {
-        if matches!(
-            interner.resolve(*facet),
-            Some("inStream" | "pull" | "store")
-        ) {
-            return true;
+    loop {
+        match ast.expr(cur) {
+            Some(Expr::WithFacet { base, facet, .. }) => {
+                if matches!(
+                    interner.resolve(*facet),
+                    Some("inStream" | "pull" | "store")
+                ) {
+                    return true;
+                }
+                cur = *base;
+            }
+            Some(Expr::Without { base, .. }) => cur = *base,
+            _ => return false,
         }
-        cur = *base;
     }
-    false
 }
 
 /// Applies `with taint(...)` / `with secret()` to a live expression taint value.

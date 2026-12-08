@@ -302,6 +302,7 @@ pub(super) fn step_scoped_stmt(
     vals: &mut Vec<bool>,
 ) {
     match ast.stmt(sid) {
+        Some(Stmt::Emit { .. }) => vals.push(true),
         Some(Stmt::Return(_)) if check_control => vals.push(true),
         Some(Stmt::Break) if check_control && !in_loop => vals.push(true),
         Some(Stmt::Return(es)) => push_stmt_expr_list(es, check_control, in_loop, frames, vals),

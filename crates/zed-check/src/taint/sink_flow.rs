@@ -22,7 +22,7 @@ use super::param_flow::{
     extract_fn_param_ret_flows,
 };
 use super::path_map::{IndexedPathMap, project_flow_by_path};
-use super::sink_nested::{ExprFlowVal, MAX_FIELD_PATH_DEPTH, PatFlowBind, PathFnMap, PathSinkMap};
+use super::sink_nested::{ExprFlowVal, PatFlowBind, PathFnMap, PathSinkMap};
 use super::sinks::TaintViolation;
 use super::transfer::TaintVal;
 use super::{merge_strings, merge_u32s, merge_unique};
@@ -47,7 +47,7 @@ impl ExprFlowVal {
     }
 
     pub(super) fn attach_under_path(&mut self, prefix: &[SymId], child: &Self) {
-        if prefix.is_empty() || prefix.len() > MAX_FIELD_PATH_DEPTH {
+        if prefix.is_empty() {
             return;
         }
         if !child.sinks.is_empty() {
@@ -73,12 +73,10 @@ fn attach_subpaths<T: PartialEq + Clone>(
     src: &IndexedPathMap<T>,
 ) {
     for (sub, vals) in src.iter() {
-        if prefix.len() + sub.len() <= MAX_FIELD_PATH_DEPTH {
-            let mut full = Vec::with_capacity(prefix.len() + sub.len());
-            full.extend_from_slice(prefix);
-            full.extend_from_slice(sub);
-            dst.merge_one(&full, vals);
-        }
+        let mut full = Vec::with_capacity(prefix.len() + sub.len());
+        full.extend_from_slice(prefix);
+        full.extend_from_slice(sub);
+        dst.merge_one(&full, vals);
     }
 }
 
@@ -244,14 +242,7 @@ impl TaintBuilder<'_> {
         read_deps: &mut FlowReadDeps,
     ) -> bool {
         let owner_for_eval = match self.nodes[fn_nid as usize].key {
-            TaintNodeKey::ParamDefault(_) => self.nodes[fn_nid as usize]
-                .params
-                .iter()
-                .find_map(|p| {
-                    p.def_id
-                        .and_then(|d| self.flows.param_def_owner.get(&d).copied())
-                })
-                .map(|(o, _)| o),
+            TaintNodeKey::ParamDefault(_) => self.param_default_owner.get(&fn_nid).map(|&(o, _)| o),
             _ => Some(fn_nid),
         };
         let flow = self.eval_expr_flow_in_deps(body, owner_for_eval, Some(read_deps));
@@ -295,7 +286,11 @@ impl TaintBuilder<'_> {
         loop {
             match self.ast.expr(eid) {
                 Some(Expr::Block { tail: Some(t), .. }) => eid = *t,
-                Some(Expr::Annotated { expr, .. } | Expr::WithFacet { base: expr, .. }) => {
+                Some(
+                    Expr::Annotated { expr, .. }
+                    | Expr::WithFacet { base: expr, .. }
+                    | Expr::Without { base: expr, .. },
+                ) => {
                     eid = *expr;
                 }
                 _ => return eid,
@@ -413,9 +408,6 @@ impl TaintBuilder<'_> {
         owner_nid: Option<u32>,
         stack: &mut Vec<(PatId, Vec<SymId>)>,
     ) {
-        if path.len() >= MAX_FIELD_PATH_DEPTH {
-            return;
-        }
         for f in fields {
             let mut sub = path.to_vec();
             sub.push(f.name);
@@ -460,7 +452,7 @@ impl TaintBuilder<'_> {
         if is_builtin_or_unresolved_callee(self.resolved, eid)
             && self.config.is_prelude_sanitizer(name)
         {
-            let joined = arg_vals[0].join(arg_vals[1]);
+            let joined = arg_vals[0].join(&arg_vals[1]);
             if violations.is_some() {
                 self.record_prelude_sanitizer_use(name, call_sp, joined.effective());
             }

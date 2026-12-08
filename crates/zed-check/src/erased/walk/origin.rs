@@ -6,12 +6,12 @@
 use zed_intern::SymId;
 use zed_syntax::ast::{CallArg, DeclId, DisplayExpr, Expr, ExprId, Param};
 
-use crate::struct_import::ScopedStructMap;
+use super::super::type_scope::{ScopedTypeAliasMap, TypeTarget};
 
 use super::super::arrow::{type_contains_arrow, unsupplied_ctor_default_origin};
+use super::super::recv_block::step_ret_origin;
 use super::block_origin::{
     push_block_origin_frames, push_origin_children, step_branch_origin, step_loop_origin,
-    step_ret_origin,
 };
 use super::{ErasedIndex, RecvKind, WalkState, infer_receiver_struct};
 
@@ -47,14 +47,14 @@ impl CallableOrigin {
 pub(in super::super) fn param_origin(
     ast: &zed_syntax::ast::AstArena,
     index: &ErasedIndex,
-    struct_scope: &ScopedStructMap,
+    type_scope: &ScopedTypeAliasMap<'_>,
     param: &Param,
     is_lambda: bool,
 ) -> CallableOrigin {
     match param.ty {
         None if is_lambda => CallableOrigin::UnknownFn,
         None => CallableOrigin::UnknownParam,
-        Some(tid) if type_contains_arrow(ast, index, Some(struct_scope), tid) => {
+        Some(tid) if type_contains_arrow(ast, index, Some(type_scope), tid) => {
             CallableOrigin::UnknownFn
         }
         Some(_) => CallableOrigin::UnknownParam,
@@ -96,7 +96,7 @@ pub(super) enum OriginFrame {
     RetEval(ExprId),
     RetFinish(ExprId, CallableOrigin, usize),
     PushStructScope,
-    BindStruct(SymId, DeclId),
+    BindType(SymId, TypeTarget),
     PopStructScope,
 }
 
@@ -147,17 +147,23 @@ fn step_origin_frame(
     match frame {
         OriginFrame::PushStructScope => {
             state.struct_scope.push_scope();
+            state.type_scope.push_scope();
             m.temp_var_marks.push(m.temp_var_undo.len());
             m.temp_struct_depth += 1;
         }
-        OriginFrame::BindStruct(sym, did) => {
-            state.struct_scope.bind(sym, did);
-            if let Some(prev) = state.var_structs.remove(&sym) {
-                m.temp_var_undo.push((sym, prev));
+        OriginFrame::BindType(sym, target) => match target {
+            TypeTarget::Struct(did) => {
+                state.struct_scope.bind(sym, did);
+                state.type_scope.bind_struct(sym, did);
+                if let Some(prev) = state.var_structs.remove(&sym) {
+                    m.temp_var_undo.push((sym, prev));
+                }
             }
-        }
+            TypeTarget::Alias(did) => state.type_scope.bind_alias(sym, did),
+        },
         OriginFrame::PopStructScope => {
             let _ = state.struct_scope.pop_scope();
+            let _ = state.type_scope.pop_scope();
             m.temp_struct_depth = m.temp_struct_depth.saturating_sub(1);
             if let Some(mark) = m.temp_var_marks.pop() {
                 while m.temp_var_undo.len() > mark {

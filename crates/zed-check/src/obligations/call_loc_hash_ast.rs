@@ -11,6 +11,7 @@ use zed_syntax::ast::{
 };
 
 use super::call_loc_hash::{HashTask, sym_str, write_sym_lit};
+use super::call_loc_nested::hash_call_args_erasing_call_loc;
 pub(super) use super::call_loc_nested::push_scoped_param_hash;
 
 pub(super) fn is_diagnostic_name(interner: &Interner, sym: SymId) -> bool {
@@ -140,19 +141,18 @@ pub(super) fn hash_expr_compound(
             receiver,
             method,
             args,
+        } => {
+            write_sym_lit(h, 25, *method, interner);
+            hash_call_args_erasing_call_loc(h, ast, interner, tainted, args, stack);
+            stack.push(HashTask::Expr(*receiver));
         }
-        | Expr::MutMethodCall {
+        Expr::MutMethodCall {
             receiver,
             method,
             args,
         } => {
-            write_sym_lit(h, 25, *method, interner);
-            h.write_u64(args.len() as u64);
-            for a in args.iter().rev() {
-                if let Some(v) = a.value {
-                    stack.push(HashTask::Expr(v));
-                }
-            }
+            write_sym_lit(h, 54, *method, interner);
+            hash_call_args_erasing_call_loc(h, ast, interner, tainted, args, stack);
             stack.push(HashTask::Expr(*receiver));
         }
         Expr::InfixCall { op, lhs, rhs } => {
@@ -211,10 +211,14 @@ fn hash_expr_data(
         }
         Expr::WithFacet { base, facet, args } => {
             write_sym_lit(h, 36, *facet, interner);
-            for a in args.iter().rev() {
-                if let Some(v) = a.value {
-                    stack.push(HashTask::Expr(v));
-                }
+            hash_call_args_erasing_call_loc(h, ast, interner, tainted, args, stack);
+            stack.push(HashTask::Expr(*base));
+        }
+        Expr::Without { base, facet, args } => {
+            write_sym_lit(h, 52, *facet, interner);
+            h.write_tag(u8::from(args.is_some()));
+            if let Some(call_args) = args {
+                hash_call_args_erasing_call_loc(h, ast, interner, tainted, call_args, stack);
             }
             stack.push(HashTask::Expr(*base));
         }

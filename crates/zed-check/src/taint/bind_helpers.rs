@@ -5,17 +5,14 @@
 
 use zed_ds::DenseMap;
 use zed_hash::FastHashMap;
-use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{
-    BindTarget, BoundaryItem, Decl, DeclId, Expr, ExprId, IndexKey, Stmt, StmtId, TypeId,
-};
+use zed_syntax::ast::{BindTarget, Decl, DeclId, Expr, ExprId, Stmt, StmtId, TypeId};
 
 use super::analyze::{CallableMeta, TaintBuilder, TaintNodeKey};
 use super::closure_env::ClosureEnvMap;
-use super::hof_carry::push_indexed_extra_exprs;
 use super::lattice::TaintSet;
+use super::outer_calls::CallChainMap;
 use super::param_flow::ParamPathBind;
 use super::transfer::{
     DeclTaintAnnots, TaintVal, extract_ast_type_taint, extract_secret_subset,
@@ -76,49 +73,6 @@ impl<'a> TaintBuilder<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "collects top-level and local IndexedDef declarations including key and boundary expressions"
-    )]
-    pub(super) fn collect_indexed_decl(
-        &mut self,
-        did: DeclId,
-        name: SymId,
-        keys: &[IndexKey],
-        value: ExprId,
-        boundaries: &[BoundaryItem],
-        span: Span,
-        in_cs: bool,
-        is_top: bool,
-        parent: Option<u32>,
-        meta: DeclTaintAnnots,
-        expr_work: &mut Vec<(ExprId, bool, Option<u32>)>,
-    ) {
-        let mut extras = Vec::new();
-        push_indexed_extra_exprs(keys, boundaries, &mut extras);
-        let owner = if is_top {
-            let dd = self.resolved.decl_def(did);
-            let nid = self.register_top_bind(
-                did,
-                &[BindTarget::Name(name)],
-                value,
-                extras.clone(),
-                dd,
-                span,
-                in_cs,
-                parent,
-                meta,
-            );
-            Some(nid)
-        } else {
-            parent
-        };
-        expr_work.push((value, in_cs, owner));
-        for ex in extras {
-            expr_work.push((ex, in_cs, owner));
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
         reason = "top-level bind registration captures AST target, def, span, cryptosafe flag, and annotations"
     )]
     pub(super) fn register_top_bind(
@@ -146,6 +100,7 @@ impl<'a> TaintBuilder<'a> {
                 body: Some(value),
                 extra_exprs,
                 params: Vec::new(),
+                param_name_to_idx: FastHashMap::default(),
                 is_value_bind: true,
                 is_sanitizer: false,
                 in_cryptosafe: in_cs,
@@ -184,6 +139,7 @@ impl<'a> TaintBuilder<'a> {
                 body: Some(value),
                 extra_exprs,
                 params: Vec::new(),
+                param_name_to_idx: FastHashMap::default(),
                 is_value_bind: false,
                 is_sanitizer: false,
                 in_cryptosafe: in_cs,
@@ -250,7 +206,7 @@ impl<'a> TaintBuilder<'a> {
             if let Some(sec) = sec {
                 self.def_var_taint
                     .entry(d)
-                    .and_modify(|v| *v = v.join(TaintVal::from_set(t, sec)))
+                    .and_modify(|v| *v = v.join(&TaintVal::from_set(t, sec)))
                     .or_insert_with(|| TaintVal::from_set(t, sec));
             }
         }
@@ -291,7 +247,11 @@ impl<'a> TaintBuilder<'a> {
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
     ) {
         if let Some(cur) = locals.get_mut(&d) {
-            *cur = if join_existing { cur.join(tv) } else { tv };
+            if join_existing {
+                cur.join_in_place(&tv);
+            } else {
+                *cur = tv;
+            }
             return;
         }
         locals.insert(d, tv);
@@ -304,6 +264,10 @@ impl<'a> TaintBuilder<'a> {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "statement binder updates local taint, param paths, closure environments, and call chains"
+    )]
     pub(super) fn bind_stmt_locals(
         &mut self,
         sid: StmtId,
@@ -312,6 +276,7 @@ impl<'a> TaintBuilder<'a> {
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
         param_paths: &mut FastHashMap<DefId, ParamPathBind>,
         closure_envs: &mut ClosureEnvMap,
+        call_chains: &mut CallChainMap,
     ) {
         let sp = self.ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
         match self.ast.stmt(sid) {
@@ -328,18 +293,20 @@ impl<'a> TaintBuilder<'a> {
                     local_by_name,
                     param_paths,
                     closure_envs,
+                    call_chains,
                 );
             }
             Some(Stmt::Initial { target, value, .. }) => {
-                let tv = expr_vals.get(value.0).copied().unwrap_or(TaintVal::CLEAN);
+                let tv = expr_vals.get(value.0).cloned().unwrap_or(TaintVal::CLEAN);
                 self.bind_initial_target(
                     target,
                     *value,
                     sp,
-                    tv,
+                    &tv,
                     locals,
                     local_by_name,
                     closure_envs,
+                    call_chains,
                 );
             }
             Some(Stmt::IndexedDef {
@@ -351,15 +318,16 @@ impl<'a> TaintBuilder<'a> {
             }) => {
                 let tv = self.eval_indexed_local_val(keys, *value, boundaries, expr_vals);
                 if let Some(&d) = self.binder_defs.get(&(*name, sp)) {
+                    self.record_local_capture_flow(d, &tv);
                     self.insert_local_taint(d, tv, true, locals, local_by_name);
-                    self.record_local_capture_flow(d, tv);
-                    closure_envs.copy_expr_to_local(*value, d);
+                    closure_envs.copy_expr_to_local(&mut self.env_arena, *value, d);
+                    call_chains.copy_expr_to_local(*value, d);
                 }
             }
             Some(Stmt::Push { target, value }) => {
-                let tv = expr_vals.get(value.0).copied().unwrap_or(TaintVal::CLEAN);
+                let tv = expr_vals.get(value.0).cloned().unwrap_or(TaintVal::CLEAN);
                 if let Some(&sym) = target.path.first() {
-                    self.propagate_primed_sym(sym, tv, locals, local_by_name);
+                    self.propagate_primed_sym(sym, &tv, locals, local_by_name);
                 }
             }
             Some(&Stmt::Decl(did)) => {
@@ -371,6 +339,7 @@ impl<'a> TaintBuilder<'a> {
                     local_by_name,
                     param_paths,
                     closure_envs,
+                    call_chains,
                 );
             }
             _ => {}
@@ -379,7 +348,7 @@ impl<'a> TaintBuilder<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "decl statement binder updates local taint, param paths, and closure environments"
+        reason = "decl statement binder updates local taint, param paths, closure environments, and call chains"
     )]
     fn bind_stmt_decl_local(
         &mut self,
@@ -390,6 +359,7 @@ impl<'a> TaintBuilder<'a> {
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
         param_paths: &mut FastHashMap<DefId, ParamPathBind>,
         closure_envs: &mut ClosureEnvMap,
+        call_chains: &mut CallChainMap,
     ) {
         while let Some(Decl::Annotated { decl, .. }) = self.ast.decl(did) {
             did = *decl;
@@ -410,6 +380,7 @@ impl<'a> TaintBuilder<'a> {
                     local_by_name,
                     param_paths,
                     closure_envs,
+                    call_chains,
                 );
             }
             Some(Decl::IndexedDef {
@@ -425,9 +396,10 @@ impl<'a> TaintBuilder<'a> {
                     .decl_def(did)
                     .or_else(|| self.binder_defs.get(&(*name, dsp)).copied());
                 if let Some(d) = d {
+                    self.record_local_capture_flow(d, &tv);
                     self.insert_local_taint(d, tv, true, locals, local_by_name);
-                    self.record_local_capture_flow(d, tv);
-                    closure_envs.copy_expr_to_local(*value, d);
+                    closure_envs.copy_expr_to_local(&mut self.env_arena, *value, d);
+                    call_chains.copy_expr_to_local(*value, d);
                 }
             }
             _ => {}
@@ -436,7 +408,7 @@ impl<'a> TaintBuilder<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "bind target handler updates local taint, capture flows, parameter field-path aliases, and closure envs"
+        reason = "bind target handler updates local taint, capture flows, param paths, closure envs, and call chains"
     )]
     fn bind_target_list(
         &mut self,
@@ -449,8 +421,9 @@ impl<'a> TaintBuilder<'a> {
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
         param_paths: &mut FastHashMap<DefId, ParamPathBind>,
         closure_envs: &mut ClosureEnvMap,
+        call_chains: &mut CallChainMap,
     ) {
-        let tv = expr_vals.get(value.0).copied().unwrap_or(TaintVal::CLEAN);
+        let tv = expr_vals.get(value.0).cloned().unwrap_or(TaintVal::CLEAN);
         let tuple_elems: Option<Vec<ExprId>> = match self.ast.expr(self.peel_tail_expr(value)) {
             Some(Expr::Tuple(es)) if es.len() == targets.len() => Some(es.clone()),
             _ => None,
@@ -471,13 +444,16 @@ impl<'a> TaintBuilder<'a> {
                     {
                         param_paths.insert(d, bind);
                     }
-                    closure_envs.copy_expr_to_local(rhs_expr, d);
-                    let declared = self.def_var_taint.get(&d).copied();
-                    let tv = declared.map_or(tv, |v| tv.join(v.strip_param_masks()));
-                    self.insert_local_taint(d, tv, true, locals, local_by_name);
-                    self.record_local_capture_flow(d, tv);
+                    closure_envs.copy_expr_to_local(&mut self.env_arena, rhs_expr, d);
+                    call_chains.copy_expr_to_local(rhs_expr, d);
+                    let declared = self.def_var_taint.get(&d).cloned();
+                    let next_tv = declared
+                        .as_ref()
+                        .map_or_else(|| tv.clone(), |v| tv.join(&v.strip_param_masks()));
+                    self.record_local_capture_flow(d, &next_tv);
+                    self.insert_local_taint(d, next_tv, true, locals, local_by_name);
                 }
-                self.propagate_primed_sym(*sym, tv, locals, local_by_name);
+                self.propagate_primed_sym(*sym, &tv, locals, local_by_name);
             }
         }
     }

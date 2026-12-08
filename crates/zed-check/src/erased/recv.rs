@@ -4,13 +4,14 @@
 #![forbid(unsafe_code)]
 
 use zed_intern::SymId;
-use zed_syntax::ast::{AstArena, DeclId, Expr, ExprId, Pat, PatId, Type, TypeId};
-
-use crate::struct_import::{ScopedStructMap, UnitStructTable};
+use zed_span::Span;
+use zed_syntax::ast::{AstArena, DeclId, Expr, ExprId, Pat, PatId, TypeId};
 
 use super::model::SpecContext;
 use super::nested_decls::pat_binds_any;
 use super::recv_block::resolve_block_recv_kind;
+use super::struct_coerce::check_struct_to_record_coercion;
+use super::type_scope::resolve_type_kind_in;
 use super::walk::{
     CallableOrigin, ErasedIndex, WalkState, WalkTask, check_field_read, type_contains_arrow,
 };
@@ -20,7 +21,24 @@ use super::walk::{
 pub(super) enum RecvKind {
     Struct(DeclId),
     ArrayOf(DeclId),
+    /// Proven non-struct anonymous record literal (`Expr::Record`, or `with` updates on one).
+    LiteralRecord,
+    /// Open structural record type (`Type::Record`) that may hold a struct via width subtyping.
     AnonRecord,
+}
+
+/// Combines an explicit type annotation's [`RecvKind`] with an inferred RHS
+/// [`RecvKind`], preventing an open structural `Type::Record` annotation from
+/// downgrading a `Struct` or a proven `LiteralRecord` (`R6-R9-U2`).
+pub(super) fn merge_bind_recv_kind(
+    explicit: Option<RecvKind>,
+    inferred: Option<RecvKind>,
+) -> Option<RecvKind> {
+    match explicit {
+        Some(RecvKind::AnonRecord) => inferred.or(Some(RecvKind::AnonRecord)),
+        Some(other) => Some(other),
+        None => inferred,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -40,7 +58,7 @@ pub(super) fn resolve_recv_leaf(state: &WalkState<'_>, expr: &Expr) -> Option<Re
     match expr {
         Expr::This => state.this_struct.map(RecvKind::Struct),
         Expr::Name(sym) => state.var_structs.get(sym).copied().flatten(),
-        Expr::Record(_) => Some(RecvKind::AnonRecord),
+        Expr::Record(_) => Some(RecvKind::LiteralRecord),
         Expr::Call { callee, .. } => match state.ast.expr(*callee) {
             Some(Expr::Name(sym)) if state.var_structs.contains_key(sym) => None,
             Some(Expr::Name(sym)) => state
@@ -146,6 +164,7 @@ fn expand_recv_expr(
         }
         Expr::With { base: t, .. }
         | Expr::WithFacet { base: t, .. }
+        | Expr::Without { base: t, .. }
         | Expr::Annotated { expr: t, .. } => {
             pending.push((*t, steps));
             return StepResult::Continue;
@@ -215,64 +234,20 @@ pub(super) fn infer_receiver_struct(state: &WalkState<'_>, root: ExprId) -> Opti
     }
 }
 
-pub(super) fn named_type_sym(ast: &AstArena, ty_id: TypeId) -> Option<SymId> {
-    match ast.ty(ty_id)? {
-        Type::Name(path) | Type::Apply { path, .. } => path.last().copied(),
-        _ => None,
-    }
-}
-
-pub(super) fn resolve_type_kind(
-    ast: &AstArena,
-    struct_scope: &ScopedStructMap,
-    ty_id: TypeId,
-) -> Option<RecvKind> {
-    match ast.ty(ty_id)? {
-        Type::Array(elem) => named_type_sym(ast, *elem)
-            .and_then(|s| struct_scope.get(s))
-            .map(RecvKind::ArrayOf),
-        Type::Record(_) => Some(RecvKind::AnonRecord),
-        Type::Name(_) | Type::Apply { .. } => named_type_sym(ast, ty_id)
-            .and_then(|s| struct_scope.get(s))
-            .map(RecvKind::Struct),
-        _ => None,
-    }
-}
-
-fn resolve_struct_field_kind(
-    ast: &AstArena,
-    struct_table: &UnitStructTable<'_>,
-    owner_decl: DeclId,
-    ty_id: TypeId,
-) -> Option<RecvKind> {
-    match ast.ty(ty_id)? {
-        Type::Array(elem) => named_type_sym(ast, *elem)
-            .and_then(|s| struct_table.resolve_field_type_struct(owner_decl, s))
-            .map(RecvKind::ArrayOf),
-        Type::Record(_) => Some(RecvKind::AnonRecord),
-        Type::Name(_) | Type::Apply { .. } => named_type_sym(ast, ty_id)
-            .and_then(|s| struct_table.resolve_field_type_struct(owner_decl, s))
-            .map(RecvKind::Struct),
-        _ => None,
-    }
-}
-
 pub(super) fn resolve_index_kinds(
     ast: &AstArena,
-    struct_table: &UnitStructTable<'_>,
     index: &mut ErasedIndex,
     pending_struct_fields: &[(DeclId, DeclId, SymId, TypeId)],
     pending_fn_rets: &[(SymId, Option<TypeId>)],
-    pending_method_rets: &[(SymId, SymId, Option<TypeId>)],
+    pending_method_rets: &[(SymId, SymId, Option<TypeId>, DeclId)],
 ) {
-    let top_scope = ScopedStructMap::from_top(&index.top_structs);
     for &(struct_decl, owner_decl, field_sym, ty_id) in pending_struct_fields {
-        if let Some(kind) = resolve_struct_field_kind(ast, struct_table, owner_decl, ty_id) {
+        if let Some(kind) = resolve_type_kind_in(ast, index, None, Some(owner_decl), ty_id) {
             index.field_kinds.insert((struct_decl, field_sym), kind);
         }
     }
     for &(fn_name, rt) in pending_fn_rets {
-        let kind = rt.and_then(|t| resolve_type_kind(ast, &top_scope, t));
+        let kind = rt.and_then(|t| resolve_type_kind_in(ast, index, None, None, t));
         index
             .fn_return_kinds
             .entry(fn_name)
@@ -283,9 +258,9 @@ pub(super) fn resolve_index_kinds(
             })
             .or_insert(kind);
     }
-    for &(recv, method_name, rt) in pending_method_rets {
-        if let Some(recv_decl) = top_scope.get(recv) {
-            let kind = rt.and_then(|t| resolve_type_kind(ast, &top_scope, t));
+    for &(recv, method_name, rt, mdecl) in pending_method_rets {
+        if let Some(&recv_decl) = index.top_structs.get(&recv) {
+            let kind = rt.and_then(|t| resolve_type_kind_in(ast, index, None, None, t));
             index
                 .method_return_kinds
                 .entry((recv_decl, method_name))
@@ -295,6 +270,11 @@ pub(super) fn resolve_index_kinds(
                     }
                 })
                 .or_insert(kind);
+            index
+                .top_method_decls
+                .entry((recv_decl, method_name))
+                .and_modify(|prev| *prev = None)
+                .or_insert(Some(mdecl));
         }
     }
     for (&(_recv, method_name), slot) in &mut index.method_return_kinds {
@@ -317,6 +297,7 @@ pub(super) fn step_pat(
     let Some(pat) = state.ast.pat(id) else {
         return;
     };
+    let span = state.ast.pat_span(id).unwrap_or_else(Span::synthetic);
     let scrut_struct = match scrut_kind {
         Some(RecvKind::Struct(s)) => Some(s),
         _ => None,
@@ -326,29 +307,34 @@ pub(super) fn step_pat(
         Pat::Is {
             binder: Some(sym),
             ty,
-        } => {
-            let k = resolve_type_kind(state.ast, &state.struct_scope, *ty);
-            let orig =
-                if type_contains_arrow(state.ast, state.index, Some(&state.struct_scope), *ty) {
-                    if scrut_origin == CallableOrigin::UnknownParam {
-                        CallableOrigin::UnknownFn
-                    } else {
-                        scrut_origin
-                    }
-                } else {
-                    CallableOrigin::UnknownParam
-                };
-            stack.push(WalkTask::BindLocal(*sym, k, false, orig));
-        }
+        } => step_pat_is(state, stack, *sym, *ty, span, ctx, scrut_kind, scrut_origin),
         Pat::Ctor { path, fields } => {
             let ctor_decl = path
                 .last()
                 .and_then(|s| state.struct_scope.get(*s))
                 .or(scrut_struct);
-            step_pat_fields(state, stack, fields, ctx, ctor_decl, true, scrut_origin);
+            step_pat_fields(
+                state,
+                stack,
+                fields,
+                ctx,
+                ctor_decl.map(RecvKind::Struct),
+                ctor_decl,
+                true,
+                scrut_origin,
+            );
         }
         Pat::Record(fields) => {
-            step_pat_fields(state, stack, fields, ctx, scrut_struct, false, scrut_origin);
+            step_pat_fields(
+                state,
+                stack,
+                fields,
+                ctx,
+                scrut_kind,
+                scrut_struct,
+                false,
+                scrut_origin,
+            );
         }
         Pat::Tuple(items) | Pat::Or(items) => {
             for &p in items {
@@ -381,6 +367,35 @@ pub(super) fn step_pat(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single Pat::Is transition checks record coercion and refines bound receiver/origin"
+)]
+fn step_pat_is(
+    state: &mut WalkState<'_>,
+    stack: &mut Vec<WalkTask>,
+    sym: SymId,
+    ty: TypeId,
+    span: Span,
+    ctx: SpecContext,
+    scrut_kind: Option<RecvKind>,
+    scrut_origin: CallableOrigin,
+) {
+    check_struct_to_record_coercion(state, ty, true, None, scrut_kind, span, ctx);
+    let k = resolve_type_kind_in(state.ast, state.index, Some(&state.type_scope), None, ty);
+    let bound_k = merge_bind_recv_kind(k, scrut_kind);
+    let orig = if type_contains_arrow(state.ast, state.index, Some(&state.type_scope), ty) {
+        if scrut_origin == CallableOrigin::UnknownParam {
+            CallableOrigin::UnknownFn
+        } else {
+            scrut_origin
+        }
+    } else {
+        CallableOrigin::UnknownParam
+    };
+    stack.push(WalkTask::BindLocal(sym, bound_k, false, orig));
+}
+
 fn pat_field_origin(
     state: &WalkState<'_>,
     owner: Option<DeclId>,
@@ -397,16 +412,20 @@ fn pat_field_origin(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pattern field walker tracks receiver kind separately from nominal struct owner"
+)]
 fn step_pat_fields(
     state: &mut WalkState<'_>,
     stack: &mut Vec<WalkTask>,
     fields: &[zed_syntax::ast::PatField],
     ctx: SpecContext,
+    recv: Option<RecvKind>,
     owner: Option<DeclId>,
     lookup_field_kind: bool,
     scrut_origin: CallableOrigin,
 ) {
-    let recv = owner.map(RecvKind::Struct);
     for f in fields {
         check_field_read(state, recv, f.name, f.span, ctx);
         let fk = if lookup_field_kind {

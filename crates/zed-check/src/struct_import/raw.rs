@@ -34,6 +34,51 @@ pub(crate) struct StructLowerPlan {
     pub(crate) raw_fields: Vec<RawStructField>,
 }
 
+/// Unit-wide memoization cache for iterative `StructField::Import` flattening
+/// and single-emission missing/cyclic import diagnostics (`R6-R9-U5`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StructImportCache {
+    resolved: FastHashMap<DefId, Vec<RawStructField>>,
+    reported_unknown: FastHashSet<(DeclId, usize)>,
+    reported_cycle: FastHashSet<(DeclId, usize)>,
+}
+
+struct RawExpandState {
+    active: FastHashSet<DefId>,
+    local_resolved: FastHashMap<DefId, Vec<RawStructField>>,
+    frame_cyclic: Vec<bool>,
+    stack: Vec<(DefId, bool)>,
+}
+
+impl RawExpandState {
+    fn new(root_def: DefId) -> Self {
+        Self {
+            active: FastHashSet::default(),
+            local_resolved: FastHashMap::default(),
+            frame_cyclic: Vec::new(),
+            stack: vec![(root_def, false)],
+        }
+    }
+
+    fn mark_cyclic(&mut self) {
+        if let Some(top) = self.frame_cyclic.last_mut() {
+            *top = true;
+        }
+    }
+
+    fn lookup_fields<'a>(
+        &'a self,
+        cache: &'a StructImportCache,
+        def_id: DefId,
+    ) -> Option<&'a [RawStructField]> {
+        cache
+            .resolved
+            .get(&def_id)
+            .or_else(|| self.local_resolved.get(&def_id))
+            .map(Vec::as_slice)
+    }
+}
+
 /// Top-level convenience wrapper for [`collect_raw_fields`]
 /// when `env.struct_by_name` already holds strictly `root_scope` structs.
 pub(crate) fn collect_raw_struct_fields(
@@ -47,7 +92,8 @@ pub(crate) fn collect_raw_struct_fields(
 
 /// Iteratively expands `StructField::Import` chains for `root_def` bottom-up
 /// per imported struct so intermediate default overrides propagate transitively
-/// (`Base -> Mid(override) -> Sub`), resolving imports by lexical `DefId`.
+/// (`Base -> Mid(override) -> Sub`), resolving imports by lexical `DefId` and
+/// memoizing cycle-free flattened fields unit-wide (`R6-R9-U5`).
 pub(crate) fn collect_raw_fields(
     env: &mut TypeEnv,
     ast: &AstArena,
@@ -61,44 +107,48 @@ pub(crate) fn collect_raw_fields(
         Some(Decl::Struct { name, .. }) => *name,
         _ => return None,
     };
-    let mut active: FastHashSet<DefId> = FastHashSet::default();
-    let mut resolved: FastHashMap<DefId, Vec<RawStructField>> = FastHashMap::default();
-    let mut stack: Vec<(DefId, bool)> = vec![(root_def, false)];
+    let mut state = RawExpandState::new(root_def);
     let mut raw_fields = Vec::new();
-    while let Some((def_id, ready)) = stack.pop() {
-        if def_id != root_def && resolved.contains_key(&def_id) {
-            continue;
-        }
-        if !ready {
-            if !active.insert(def_id) {
+    while let Some((def_id, ready)) = state.stack.pop() {
+        if def_id != root_def {
+            if env.struct_import_cache.resolved.contains_key(&def_id) {
                 continue;
             }
-            stack.push((def_id, true));
-            push_import_deps(
-                env,
-                ast,
-                resolved_unit,
-                interner,
-                def_id,
-                &active,
-                &resolved,
-                &mut stack,
-            );
+            if state.local_resolved.contains_key(&def_id) {
+                state.mark_cyclic();
+                continue;
+            }
+        }
+        if !ready {
+            state.active.insert(def_id);
+            state.stack.push((def_id, true));
+            state.frame_cyclic.push(false);
+            push_import_deps(env, ast, resolved_unit, interner, def_id, &mut state);
             continue;
         }
-        active.remove(&def_id);
+        state.active.remove(&def_id);
+        let hit_cycle = state.frame_cyclic.pop().unwrap_or(false);
+        if hit_cycle {
+            state.mark_cyclic();
+        }
         let merged = collect_single_struct_raw_fields(
             env,
             ast,
             resolved_unit,
             def_id,
-            &resolved,
+            &state,
             def_id != root_def,
         );
         if def_id == root_def {
+            if !hit_cycle && !env.struct_import_cache.resolved.contains_key(&root_def) {
+                let cached = dedup_raw_fields(&merged);
+                env.struct_import_cache.resolved.insert(root_def, cached);
+            }
             raw_fields = merged;
+        } else if hit_cycle {
+            state.local_resolved.insert(def_id, merged);
         } else {
-            resolved.insert(def_id, merged);
+            env.struct_import_cache.resolved.insert(def_id, merged);
         }
     }
     Some(StructLowerPlan {
@@ -107,6 +157,18 @@ pub(crate) fn collect_raw_fields(
         span: root_span,
         raw_fields,
     })
+}
+
+fn dedup_raw_fields(raw_fields: &[RawStructField]) -> Vec<RawStructField> {
+    if raw_fields.len() <= 1 {
+        return raw_fields.to_vec();
+    }
+    let mut seen: FastHashMap<SymId, usize> = FastHashMap::default();
+    let mut out: Vec<RawStructField> = Vec::with_capacity(raw_fields.len());
+    for ff in raw_fields {
+        push_or_merge_raw(&mut seen, &mut out, ff.clone(), true);
+    }
+    out
 }
 
 fn resolve_import_target(
@@ -131,19 +193,13 @@ fn resolve_import_target(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "import dependency push inspects env, ast, lexical resolution, cycle sets, and worklist"
-)]
 fn push_import_deps(
     env: &mut TypeEnv,
     ast: &AstArena,
     resolved_unit: Option<&ResolvedUnit>,
     interner: &Interner,
     def_id: DefId,
-    active: &FastHashSet<DefId>,
-    resolved: &FastHashMap<DefId, Vec<RawStructField>>,
-    stack: &mut Vec<(DefId, bool)>,
+    state: &mut RawExpandState,
 ) {
     let Some(&decl_id) = env.struct_ast_decls.get(&def_id) else {
         return;
@@ -159,16 +215,29 @@ fn push_import_deps(
             continue;
         };
         if let Some(base_def) = resolve_import_target(env, resolved_unit, decl_id, f_idx, path) {
-            if active.contains(&base_def) {
-                env.push_diag(DiagDoc::error(
-                    E_UNKNOWN_TYPE,
-                    *ispan,
-                    "cyclic `struct` import chain",
-                ));
-            } else if !resolved.contains_key(&base_def) {
-                stack.push((base_def, false));
+            if state.active.contains(&base_def) {
+                state.mark_cyclic();
+                if env
+                    .struct_import_cache
+                    .reported_cycle
+                    .insert((decl_id, f_idx))
+                {
+                    env.push_diag(DiagDoc::error(
+                        E_UNKNOWN_TYPE,
+                        *ispan,
+                        "cyclic `struct` import chain",
+                    ));
+                }
+            } else if state.local_resolved.contains_key(&base_def) {
+                state.mark_cyclic();
+            } else if !env.struct_import_cache.resolved.contains_key(&base_def) {
+                state.stack.push((base_def, false));
             }
-        } else {
+        } else if env
+            .struct_import_cache
+            .reported_unknown
+            .insert((decl_id, f_idx))
+        {
             let display = path
                 .iter()
                 .map(|&s| interner.resolve(s).unwrap_or("?"))
@@ -188,7 +257,7 @@ fn collect_single_struct_raw_fields(
     ast: &AstArena,
     resolved_unit: Option<&ResolvedUnit>,
     def_id: DefId,
-    resolved: &FastHashMap<DefId, Vec<RawStructField>>,
+    state: &RawExpandState,
     dedup: bool,
 ) -> Vec<RawStructField> {
     let mut seen: FastHashMap<SymId, usize> = FastHashMap::default();
@@ -224,7 +293,8 @@ fn collect_single_struct_raw_fields(
             StructField::Import { path, .. } => {
                 if let Some(base_def) =
                     resolve_import_target(env, resolved_unit, decl_id, f_idx, path)
-                    && let Some(imp_fields) = resolved.get(&base_def)
+                    && let Some(imp_fields) =
+                        state.lookup_fields(&env.struct_import_cache, base_def)
                 {
                     for ff in imp_fields {
                         let mut imported = ff.clone();

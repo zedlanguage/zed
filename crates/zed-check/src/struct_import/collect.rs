@@ -5,6 +5,7 @@
 
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
+use zed_span::Span;
 use zed_syntax::ast::{
     Annot, AstArena, BoundaryItem, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget, Stmt, StmtId,
     StructField, Type, TypeArg, TypeId,
@@ -12,7 +13,143 @@ use zed_syntax::ast::{
 
 use crate::effects::push_non_block_children;
 
-use super::{CollectTask, ScopedStructMap};
+use super::CollectTask;
+
+/// Single flattened `struct` field after iterative `StructField::Import` expansion.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FlattenedStructField {
+    /// Canonical inner `Decl::Struct` ID that directly owns this field and default.
+    pub(crate) owner_decl: DeclId,
+    /// Struct name of `owner_decl`.
+    pub(crate) owner_struct: SymId,
+    /// Whether declared `local`.
+    pub(crate) local: bool,
+    /// Field identifier.
+    pub(crate) name: SymId,
+    /// Field AST type.
+    pub(crate) ty: TypeId,
+    /// Optional default initializer expression owned by `owner_decl`.
+    pub(crate) default: Option<ExprId>,
+    /// Source span of the field declaration.
+    pub(crate) span: Span,
+    /// `true` iff inherited transitively through `StructField::Import`.
+    pub(crate) from_import: bool,
+}
+
+/// Peels any `Decl::Annotated` wrappers and returns `(struct_name, inner_decl_id)`
+/// when the inner declaration is `Decl::Struct`.
+#[must_use]
+pub(crate) fn peel_struct_decl_name(ast: &AstArena, mut cur: DeclId) -> Option<(SymId, DeclId)> {
+    while let Some(Decl::Annotated { decl, .. }) = ast.decl(cur) {
+        cur = *decl;
+    }
+    match ast.decl(cur) {
+        Some(Decl::Struct { name, .. }) => Some((*name, cur)),
+        _ => None,
+    }
+}
+
+pub(super) fn merge_flat_field(
+    seen: &mut FastHashMap<SymId, usize>,
+    out: &mut Vec<FlattenedStructField>,
+    ff: FlattenedStructField,
+) {
+    if let Some(&idx) = seen.get(&ff.name) {
+        let existing = &mut out[idx];
+        if !ff.from_import {
+            existing.from_import = false;
+            existing.local = ff.local;
+            existing.ty = ff.ty;
+            existing.span = ff.span;
+        }
+        if ff.default.is_some() && (!ff.from_import || existing.default.is_none()) {
+            existing.default = ff.default;
+            existing.owner_decl = ff.owner_decl;
+            existing.owner_struct = ff.owner_struct;
+        }
+    } else {
+        seen.insert(ff.name, out.len());
+        out.push(ff);
+    }
+}
+
+/// Undo-logged lexical `SymId -> DeclId` map tracking in-scope `Decl::Struct`
+/// declarations across unit and block scopes in `O(1)` per binding with zero
+/// cloning of unit-level structs (`R6-R9-U5`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScopedStructMap<'a> {
+    base: Option<&'a FastHashMap<SymId, DeclId>>,
+    overlay: FastHashMap<SymId, DeclId>,
+    undo: Vec<(SymId, Option<DeclId>)>,
+    marks: Vec<usize>,
+}
+
+impl<'a> ScopedStructMap<'a> {
+    /// Seeds a lexical struct scope from unit top-level `Decl::Struct`
+    /// declarations in `O(1)` time and `0 B` allocation.
+    #[must_use]
+    pub(crate) fn from_top(top_by_name: &'a FastHashMap<SymId, DeclId>) -> Self {
+        Self {
+            base: Some(top_by_name),
+            overlay: FastHashMap::default(),
+            undo: Vec::new(),
+            marks: Vec::new(),
+        }
+    }
+
+    /// Seeds a lexical struct scope from an owned top-level map (once per unit).
+    #[must_use]
+    pub(crate) fn from_owned(overlay: FastHashMap<SymId, DeclId>) -> Self {
+        Self {
+            base: None,
+            overlay,
+            undo: Vec::new(),
+            marks: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push_scope(&mut self) {
+        self.marks.push(self.undo.len());
+    }
+
+    pub(crate) fn pop_scope(&mut self) -> bool {
+        let Some(mark) = self.marks.pop() else {
+            return false;
+        };
+        let changed = self.undo.len() > mark;
+        while self.undo.len() > mark {
+            if let Some((sym, prev)) = self.undo.pop() {
+                match prev {
+                    Some(d) => {
+                        self.overlay.insert(sym, d);
+                    }
+                    None => {
+                        self.overlay.remove(&sym);
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn bind(&mut self, name: SymId, decl_id: DeclId) {
+        let prev = self.overlay.insert(name, decl_id);
+        self.undo.push((name, prev));
+    }
+
+    #[must_use]
+    pub(crate) fn in_nested_scope(&self) -> bool {
+        !self.marks.is_empty()
+    }
+
+    #[must_use]
+    pub(crate) fn get(&self, name: SymId) -> Option<DeclId> {
+        self.overlay
+            .get(&name)
+            .copied()
+            .or_else(|| self.base.and_then(|b| b.get(&name).copied()))
+    }
+}
 
 pub(super) fn peel_annots(ast: &AstArena, mut cur: DeclId) -> (Vec<Annot>, DeclId) {
     let mut annots = Vec::new();
@@ -26,7 +163,7 @@ pub(super) fn peel_annots(ast: &AstArena, mut cur: DeclId) -> (Vec<Annot>, DeclI
 pub(super) fn step_collect_expr(
     ast: &AstArena,
     eid: ExprId,
-    scope: &mut ScopedStructMap,
+    scope: &mut ScopedStructMap<'_>,
     stack: &mut Vec<CollectTask>,
     kids: &mut Vec<ExprId>,
 ) {
@@ -62,7 +199,7 @@ pub(super) fn step_collect_expr(
 
 pub(super) fn resolve_direct_imports(
     fields: &[StructField],
-    scope: &ScopedStructMap,
+    scope: &ScopedStructMap<'_>,
 ) -> (Vec<Option<DeclId>>, Vec<DeclId>) {
     let mut slots = Vec::new();
     let mut direct = Vec::new();
@@ -86,7 +223,7 @@ pub(super) fn collect_field_type_structs(
     ast: &AstArena,
     owner_decl: DeclId,
     fields: &[StructField],
-    scope: &ScopedStructMap,
+    scope: &ScopedStructMap<'_>,
     out: &mut FastHashMap<(DeclId, SymId), DeclId>,
 ) {
     let mut stack: Vec<TypeId> = Vec::new();

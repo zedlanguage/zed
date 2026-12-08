@@ -1,161 +1,66 @@
-//! Saturating parameter-bit helpers, multi-owner closure-capture sets, and
-//! higher-order collection operand carry rules (`design/04-04 §6.1`).
+//! Higher-order collection operand carry rules, exact parameter-call argument
+//! gathering, and multi-owner closure-capture helpers (`design/04-04 §6.1`).
 
 #![forbid(unsafe_code)]
 
 use zed_diag::DiagDoc;
+use zed_ds::DenseMap;
+use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{BoundaryItem, DeclId, DisplayExpr, Expr, ExprId, IndexKey};
 
 use super::analyze::TaintBuilder;
-use super::closure_env::ParamFnCallArg;
+use super::closure_env::{ClosureEnvArena, ClosureEnvMap, ParamFnCallArg, SlotSetId};
 use super::lattice::TaintSet;
-use super::sink_unresolved::MappedArgSlot;
+use super::outer_calls::CallChainMap;
+use super::param_flow::ParamPathBind;
+use super::param_mask::{OuterCaptures, ParamMask};
+use super::sink_unresolved::{MappedArgSlot, ResolvedCallArg};
 use super::sinks::{TaintViolation, TaintViolationKind, make_sink_violation};
 use super::transfer::{TaintVal, is_domain_taint_method};
 use super::{E_TAINT_INVALID_FACET, TaintSummary};
 
-/// Maps callable parameter index `idx` to its `u64` summary mask bit, saturating
-/// all slots `>= 63` onto bit 63 so wide callables fail closed without dropping taint.
+pub(super) struct HofCbCtx<'a> {
+    pub(super) mname: &'a str,
+    pub(super) recv_val: &'a TaintVal,
+    pub(super) extra_val: &'a TaintVal,
+    pub(super) cb_arg_taints: &'a [TaintSet],
+    pub(super) carried_secret: TaintSet,
+    pub(super) in_cs: bool,
+    pub(super) summaries: &'a [TaintSummary],
+    pub(super) param_paths: &'a FastHashMap<DefId, ParamPathBind>,
+    pub(super) call_chains: &'a CallChainMap,
+    pub(super) expr_vals: &'a DenseMap<u32, TaintVal>,
+    pub(super) closure_envs: &'a ClosureEnvMap,
+}
+
+/// Maps callable parameter index `idx` to its legacy `u64` public summary bit.
 #[inline]
 #[must_use]
 pub(super) const fn param_bit(idx: usize) -> u64 {
     if idx < 63 { 1u64 << idx } else { 1u64 << 63 }
 }
 
-/// Returns a bitmask with bits set for all `count` parameter slots (saturating
-/// into bit 63 when `count >= 64`).
-#[inline]
-#[must_use]
-pub(super) const fn all_params_mask(count: usize) -> u64 {
-    if count == 0 {
-        0
-    } else if count >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << count) - 1
-    }
-}
-
-/// Compact `Copy` multi-owner captured-parameter summary supporting up to 4
-/// distinct enclosing callables with fail-closed ancestor saturation beyond 4.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(super) struct OuterCaptures {
-    pub(super) slots: [Option<(u32, u64)>; 4],
-    pub(super) saturated: bool,
-}
-
-impl OuterCaptures {
-    pub(super) const EMPTY: Self = Self {
-        slots: [None; 4],
-        saturated: false,
-    };
-
-    #[inline]
-    #[must_use]
-    pub(super) const fn is_empty(self) -> bool {
-        !self.saturated && self.slots[0].is_none()
-    }
-
-    #[inline]
-    #[must_use]
-    pub(super) const fn single(owner: u32, mask: u64) -> Self {
-        if mask == 0 {
-            Self::EMPTY
-        } else {
-            Self {
-                slots: [Some((owner, mask)), None, None, None],
-                saturated: false,
-            }
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(super) const fn add_owner(mut self, owner: u32, mask: u64) -> Self {
-        if mask == 0 {
-            return self;
-        }
-        let mut i = 0;
-        while i < 4 {
-            match self.slots[i] {
-                Some((o, m)) if o == owner => {
-                    self.slots[i] = Some((o, m | mask));
-                    return self;
-                }
-                None => {
-                    self.slots[i] = Some((owner, mask));
-                    return self;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        self.saturated = true;
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub(super) const fn join(mut self, other: Self) -> Self {
-        self.saturated |= other.saturated;
-        let mut i = 0;
-        while i < 4 {
-            if let Some((o, m)) = other.slots[i] {
-                self = self.add_owner(o, m);
-            }
-            i += 1;
-        }
-        self
-    }
-
-    /// Splits captured entries belonging to `caller` into a local `param_mask`
-    /// while preserving all remaining outer owners and `saturated`.
-    #[inline]
-    #[must_use]
-    pub(super) const fn split_for_caller(self, caller: Option<u32>) -> (u64, Self) {
-        let mut matched = 0u64;
-        let mut rem = Self {
-            slots: [None; 4],
-            saturated: self.saturated,
-        };
-        let mut i = 0;
-        while i < 4 {
-            if let Some((o, m)) = self.slots[i] {
-                match caller {
-                    Some(c) if c == o => matched |= m,
-                    _ => rem = rem.add_owner(o, m),
-                }
-            }
-            i += 1;
-        }
-        (matched, rem)
-    }
-}
-
 /// Returns the operand taint that a collection HOF may pass through directly
 /// to its result independent of the callback's return value:
-/// - `find`, `sortBy`, `sort`, `reduce` return receiver elements directly
-///   (e.g., `find` returns a matching element; `sortBy`/`sort` return reordered
-///   elements; `reduce` returns the sole element on a 1-element list without
-///   invoking the callback).
+/// - `find`, `sortBy`, `sort`, `reduce` return receiver elements directly.
 /// - `fold`, `foldl`, `foldr`, `scan` return the initial accumulator `extra`
 ///   directly on an empty list (and `scan` always includes `extra` first).
 /// - Element-transforming combinators (`map`, `flatMap`, `any`, `all`) emit
 ///   only callback outputs while preserving `recv.domain` separately.
 #[must_use]
-pub(super) const fn carried_operand(m: &str, recv: TaintVal, extra: TaintVal) -> TaintVal {
+pub(super) fn carried_operand(m: &str, recv: &TaintVal, extra: &TaintVal) -> TaintVal {
     if matches!(m.as_bytes(), b"find" | b"sortBy" | b"sort" | b"reduce") {
-        recv
+        recv.clone()
     } else if matches!(m.as_bytes(), b"fold" | b"foldl" | b"foldr" | b"scan") {
         TaintVal {
             val: extra.effective(),
             domain: extra.domain,
             secret: extra.secret,
-            param_mask: extra.param_mask,
-            outer: extra.outer,
+            param_mask: extra.param_mask.clone(),
+            outer: extra.outer.clone(),
         }
     } else {
         TaintVal::CLEAN
@@ -170,8 +75,8 @@ pub(super) fn carried_for_sanitizer_hof(
     arg_pos: usize,
     arg_label: Option<SymId>,
     interner: &Interner,
-    recv: TaintVal,
-    extra: TaintVal,
+    recv: &TaintVal,
+    extra: &TaintVal,
 ) -> TaintVal {
     if is_domain_taint_method(mname) {
         let is_rekey_val_cb = matches!(mname, "rekey" | "reindex")
@@ -183,7 +88,7 @@ pub(super) fn carried_for_sanitizer_hof(
         if is_rekey_val_cb {
             TaintVal::CLEAN
         } else {
-            recv
+            recv.clone()
         }
     } else {
         carried_operand(mname, recv, extra)
@@ -243,63 +148,81 @@ pub(super) fn hof_callback_arg_taints(
 
 pub(super) fn hof_callback_pmask(
     mname: &str,
-    cb: &TaintSummary,
-    recv_val: TaintVal,
-    extra_val: TaintVal,
-) -> u64 {
-    let pick = |flag: bool, mask: u64| if flag { mask } else { 0 };
+    ret_mask: &ParamMask,
+    recv_val: &TaintVal,
+    extra_val: &TaintVal,
+) -> ParamMask {
+    let mut out = ParamMask::EMPTY;
     match mname {
         "fold" | "foldl" | "scan" => {
-            pick(cb.param_flows_to_return(0), extra_val.param_mask)
-                | pick(
-                    cb.param_flows_to_return(1) || cb.param_flows_to_return(2),
-                    recv_val.param_mask,
-                )
+            if ret_mask.contains(0) {
+                out.union_assign(&extra_val.param_mask);
+            }
+            if ret_mask.contains(1) || ret_mask.contains(2) {
+                out.union_assign(&recv_val.param_mask);
+            }
         }
         "foldr" => {
-            pick(cb.param_flows_to_return(0), recv_val.param_mask)
-                | pick(cb.param_flows_to_return(1), extra_val.param_mask)
-                | pick(
-                    cb.param_flows_to_return(2),
-                    recv_val.param_mask | extra_val.param_mask,
-                )
+            if ret_mask.contains(0) || ret_mask.contains(2) {
+                out.union_assign(&recv_val.param_mask);
+            }
+            if ret_mask.contains(1) || ret_mask.contains(2) {
+                out.union_assign(&extra_val.param_mask);
+            }
         }
-        _ => pick(
-            cb.param_flows_to_return(0) || cb.param_flows_to_return(1),
-            recv_val.param_mask,
-        ),
+        _ => {
+            if ret_mask.contains(0) || ret_mask.contains(1) {
+                out.union_assign(&recv_val.param_mask);
+            }
+        }
     }
+    out
 }
 
+/// Resolves a recorded [`ParamFnCallArg`] against mapped caller `slots`,
+/// preserving `pun_def`, `src_path`, and `carried_env` for nested HOF dispatch
+/// (`R6-R9-U4`).
 pub(super) fn gather_call_arg(
     arg: &ParamFnCallArg,
     slots: &[MappedArgSlot],
     default_span: Span,
-) -> (Option<SymId>, TaintVal, Option<ExprId>, Span) {
+) -> ResolvedCallArg {
     let mut tv = TaintVal::from_set(arg.taint, TaintSet::CLEAN);
-    let mut expr = None;
-    let mut span = default_span;
-    for p in 0..63 {
-        if (arg.param_mask >> p) & 1 != 0
-            && let Some(slot) = slots.get(p)
-        {
-            tv = tv.join(slot.val);
-            if expr.is_none() {
-                expr = slot.expr;
-                span = slot.span;
+    let mut matched_one: Option<&MappedArgSlot> = None;
+    let mut match_count = 0usize;
+    arg.param_mask.for_each_bit(|p| {
+        if let Some(slot) = slots.get(p) {
+            tv.join_in_place(&slot.val);
+            if matched_one.is_none() {
+                matched_one = Some(slot);
             }
+            match_count += 1;
         }
-    }
-    if (arg.param_mask >> 63) & 1 != 0 && slots.len() > 63 {
-        for slot in &slots[63..] {
-            tv = tv.join(slot.val);
-            if expr.is_none() {
-                expr = slot.expr;
-                span = slot.span;
-            }
+    });
+    let slot = if let Some(src) = matched_one {
+        MappedArgSlot {
+            expr: src.expr,
+            pun_def: src.pun_def,
+            src_path: if match_count == 1 {
+                src.src_path.clone()
+            } else {
+                Vec::new()
+            },
+            val: tv,
+            span: src.span,
+            carried_env: if match_count == 1 {
+                src.carried_env
+            } else {
+                None
+            },
         }
+    } else {
+        MappedArgSlot::plain(None, None, tv, default_span)
+    };
+    ResolvedCallArg {
+        label: arg.label,
+        slot,
     }
-    (arg.label, tv, expr, span)
 }
 
 pub(super) fn is_non_flow_leaf(expr: Option<&Expr>) -> bool {
@@ -337,7 +260,7 @@ impl TaintBuilder<'_> {
         }
     }
 
-    pub(super) fn record_value_bind_taint(&mut self, primary: DefId, tv: TaintVal) {
+    pub(super) fn record_value_bind_taint(&mut self, primary: DefId, tv: &TaintVal) {
         self.record_def_var_taint(primary, tv);
         if let Some(aliases) = self.bind_alias_defs.get(&primary).cloned() {
             for alias in aliases {
@@ -346,14 +269,14 @@ impl TaintBuilder<'_> {
         }
     }
 
-    pub(super) fn record_def_outer_capture(&mut self, def_id: DefId, cap: OuterCaptures) {
+    pub(super) fn record_def_outer_capture(&mut self, def_id: DefId, cap: &OuterCaptures) {
         if cap.is_empty() {
             return;
         }
         let prev = self
             .def_outer_pmask
             .get(&def_id)
-            .copied()
+            .cloned()
             .unwrap_or(OuterCaptures::EMPTY);
         let joined = prev.join(cap);
         if joined != prev {
@@ -380,44 +303,16 @@ impl TaintBuilder<'_> {
     }
 
     pub(super) fn apply_captured_outer(&self, callee_nid: usize, dst: &mut TaintVal) {
-        let cap = self
-            .node_captured_pmask
-            .get(callee_nid)
-            .copied()
-            .unwrap_or(OuterCaptures::EMPTY);
+        let Some(cap) = self.node_captured_pmask.get(callee_nid) else {
+            return;
+        };
         if cap.is_empty() {
             return;
         }
         let (matched, rem) = cap.split_for_caller(self.cur_eval_nid);
-        dst.param_mask |= matched;
-        if cap.saturated
-            && let Some(cur) = self.cur_eval_nid
-            && self.is_ancestor_of(cur, callee_nid as u32)
-        {
-            dst.param_mask |= all_params_mask(self.nodes[cur as usize].params.len());
-        }
-        dst.outer = dst.outer.join(rem);
-    }
-
-    pub(super) fn saturate_ancestor_sink_masks(&mut self) {
-        let mut cur = self.cur_eval_nid;
-        let mut steps = 0usize;
-        while let Some(nid) = cur
-            && steps < self.node_parent.len()
-        {
-            let idx = nid as usize;
-            let all = all_params_mask(self.nodes[idx].params.len());
-            if Some(nid) == self.cur_eval_nid {
-                self.cur_sink_pmask |= all;
-            }
-            if let Some(mask) = self.node_sink_pmask.get_mut(idx)
-                && (*mask | all) != *mask
-            {
-                *mask |= all;
-                self.dirty_nodes.push(idx);
-            }
-            cur = self.node_parent.get(idx).copied().flatten();
-            steps += 1;
+        dst.param_mask.union_assign(&matched);
+        if !rem.is_empty() {
+            dst.outer = dst.outer.join(&rem);
         }
     }
 
@@ -429,8 +324,8 @@ impl TaintBuilder<'_> {
         &mut self,
         name: &str,
         span: Span,
-        recv_val: TaintVal,
-        extra_val: TaintVal,
+        recv_val: &TaintVal,
+        extra_val: &TaintVal,
         cb_arg_taints: &[TaintSet],
         carried_secret: TaintSet,
         violations: Option<&mut Vec<TaintViolation>>,
@@ -460,10 +355,85 @@ impl TaintBuilder<'_> {
             val: recv_val.val.join(extra_val.effective()),
             domain: recv_val.domain.join(extra_val.domain),
             secret: carried_secret,
-            param_mask: recv_val.param_mask | extra_val.param_mask,
-            outer: recv_val.outer.join(extra_val.outer),
+            param_mask: recv_val.param_mask.union(&extra_val.param_mask),
+            outer: recv_val.outer.join(&extra_val.outer),
         }
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "domain-taint combinator joins callback output into domain or value slot for rekey/reindex"
+    )]
+    pub(super) fn finish_domain_hof_val(
+        &self,
+        mname: &str,
+        arg_pos: usize,
+        arg_label: Option<SymId>,
+        recv_val: &TaintVal,
+        cb: &TaintSummary,
+        cb_out_taint: TaintSet,
+        carried_secret: TaintSet,
+        cb_pmask: ParamMask,
+        outer: OuterCaptures,
+    ) -> TaintVal {
+        let is_rekey_val_cb = matches!(mname, "rekey" | "reindex")
+            && match arg_label.and_then(|s| self.interner.resolve(s)) {
+                Some("val" | "value" | "valFn") => true,
+                Some("key" | "keyFn") => false,
+                _ => arg_pos > 0,
+            };
+        let (val, domain) = if is_rekey_val_cb {
+            (
+                recv_val.val.join(cb_out_taint),
+                recv_val.domain.join(cb.domain_taint),
+            )
+        } else {
+            (
+                recv_val.val,
+                recv_val.domain.join(cb_out_taint).join(cb.domain_taint),
+            )
+        };
+        TaintVal {
+            val,
+            domain,
+            secret: carried_secret.join(cb.secret_taint),
+            param_mask: recv_val.param_mask.union(&cb_pmask),
+            outer,
+        }
+    }
+}
+
+pub(super) fn synth_hof_slots(
+    arena: &mut ClosureEnvArena,
+    mname: &str,
+    recv_val: &TaintVal,
+    extra_val: &TaintVal,
+    span: Span,
+) -> SlotSetId {
+    let elem = TaintVal {
+        val: recv_val.val,
+        domain: TaintSet::CLEAN,
+        secret: recv_val.secret,
+        param_mask: recv_val.param_mask.clone(),
+        outer: recv_val.outer.clone(),
+    };
+    let mk = |val: TaintVal| MappedArgSlot {
+        expr: None,
+        pun_def: None,
+        src_path: Vec::new(),
+        val,
+        span,
+        carried_env: None,
+    };
+    let v = match mname {
+        "fold" | "foldl" | "scan" => vec![mk(extra_val.clone()), mk(elem.clone()), mk(elem)],
+        "foldr" => {
+            let joined = elem.join(extra_val);
+            vec![mk(elem), mk(extra_val.clone()), mk(joined)]
+        }
+        _ => vec![mk(elem.clone()), mk(elem)],
+    };
+    arena.alloc_slots(v)
 }
 
 #[expect(
@@ -472,12 +442,12 @@ impl TaintBuilder<'_> {
 )]
 pub(super) fn combine_hof_value(
     mname: &str,
-    recv_val: TaintVal,
-    extra_val: TaintVal,
+    recv_val: &TaintVal,
+    extra_val: &TaintVal,
     cb: &TaintSummary,
     cb_out_taint: TaintSet,
     carried_secret: TaintSet,
-    cb_pmask: u64,
+    cb_pmask: ParamMask,
     outer: OuterCaptures,
 ) -> TaintVal {
     let carry = carried_operand(mname, recv_val, extra_val);
@@ -489,7 +459,7 @@ pub(super) fn combine_hof_value(
             .join(extra_val.domain)
             .join(carry.domain),
         secret: carried_secret.join(cb.secret_taint).join(carry.secret),
-        param_mask: cb_pmask | carry.param_mask,
-        outer: outer.join(carry.outer),
+        param_mask: cb_pmask.union(&carry.param_mask),
+        outer: outer.join(&carry.outer),
     }
 }
