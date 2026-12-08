@@ -14,6 +14,7 @@ const EMPTY_POS_KEY: u32 = u32::MAX;
 
 pub(crate) const MATCH_UNSET: i32 = -2;
 pub(crate) const MATCH_MISMATCH: i32 = -1;
+pub(crate) const VALUE_UNCAPTURED: ParsedValueId = ParsedValueId(u32::MAX);
 
 /// Per-`(rule, pos)` Squirrel-LR memo slot.
 #[derive(Clone, Copy, Debug)]
@@ -34,7 +35,7 @@ impl Default for UserMemoEntry {
     fn default() -> Self {
         Self {
             match_len: MATCH_UNSET,
-            value: ParsedValueId(0),
+            value: VALUE_UNCAPTURED,
             in_rec_path: false,
             found_left_rec: false,
             memo_version: 0,

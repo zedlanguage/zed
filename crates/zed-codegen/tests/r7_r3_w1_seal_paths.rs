@@ -1,8 +1,9 @@
-//! Regressions for `R7-R3-U2` (`zed-codegen::ffi_call::seal_paths`):
-//! - Flat unfolding of driver-to-linker wrapper tokens (`-Xlinker`, `--for-linker`, `-Wl,`).
-//! - Joined short-flag prefix checks before `split_once('=')`, non-option `=` protection,
-//!   and defense-in-depth piece-by-piece path/drive/`..`/`@rsp` auditing.
-//! - Covers all 8 `O-R3-01`, 15 `S1`, 5 `B-02`, and 5 `M1` `SP_*` vectors plus allowlisted controls.
+//! Regressions for `R7-R3-U2` and `R7-R4-U2` (`zed-codegen::ffi_call::seal_paths`):
+//! - Flat unfolding of driver-to-linker wrapper tokens (`-Xlinker`, `--for-linker`,
+//!   `--linker-option`, `-Wl,`) with empty/dangling rejection.
+//! - Joined short-flag prefixes before `split_once('=')`, bare non-option `=` rejection,
+//!   unconditional piece-by-piece audit (`=`, `,`, `;`, `:`), UNC/backslash/embedded drive
+//!   detection, 2-token `-Y P,<dirlist>`, `-just-symbols`, and flag-arity desync protection.
 
 #![forbid(unsafe_code)]
 
@@ -31,21 +32,21 @@ fn assert_accepted(args: &[&str], label: &str) {
 #[test]
 fn u2_o_r3_01_equals_in_short_flags_and_bare_paths_rejected() {
     let vectors: &[(&[&str], &str)] = &[
-        (&["-L/home/alice/build=release"], "O-R3-01 #1 -L with ="),
-        (&["-B/home/alice/env=prod"], "O-R3-01 #2 -B with ="),
-        (&["-T/home/alice/script=v1.ld"], "O-R3-01 #3 -T with ="),
-        (&["-l:/home/alice/libfoo=1.so"], "O-R3-01 #4 -l: with ="),
-        (&["-Wl,-L/home/alice/dir=1"], "O-R3-01 #5 -Wl,-L with ="),
+        (&["-L/opt/evil/build=release"], "O-R3-01 #1 -L with ="),
+        (&["-B/opt/evil/env=prod"], "O-R3-01 #2 -B with ="),
+        (&["-T/opt/evil/script=v1.ld"], "O-R3-01 #3 -T with ="),
+        (&["-l:/opt/evil/libfoo=1.so"], "O-R3-01 #4 -l: with ="),
+        (&["-Wl,-L/opt/evil/dir=1"], "O-R3-01 #5 -Wl,-L with ="),
         (
-            &["/home/alice/arch=x86_64/libfoo.a"],
+            &["/opt/evil/arch=x86_64/libfoo.a"],
             "O-R3-01 #6 bare path with =",
         ),
         (
-            &["/usr/lib/../../home/alice/x=1.o"],
+            &["/usr/lib/../../opt/evil/x=1.o"],
             "O-R3-01 #7 dotdot path with =",
         ),
         (
-            &["C:\\Users\\alice\\dir=1\\foo.a"],
+            &["C:\\work\\alice\\dir=1\\foo.a"],
             "O-R3-01 #8 Windows drive path with =",
         ),
     ];
@@ -57,34 +58,37 @@ fn u2_o_r3_01_equals_in_short_flags_and_bare_paths_rejected() {
 #[test]
 fn u2_s1_joined_flags_and_compound_payload_vectors_rejected() {
     let vectors: &[(&[&str], &str)] = &[
-        (&["-I/home/u/ld.so"], "S1 #1 -I joined"),
-        (&["-Wl,-I/home/u/ld.so"], "S1 #2 -Wl,-I joined"),
-        (&["-Xlinker", "-I/home/u/ld.so"], "S1 #3 -Xlinker -I joined"),
-        (&["-o/home/u/out"], "S1 #4 -o joined"),
-        (&["-isysroot/home/u/sdk"], "S1 #5 -isysroot joined"),
+        (&["-I/opt/evil/ld.so"], "S1 #1 -I joined"),
+        (&["-Wl,-I/opt/evil/ld.so"], "S1 #2 -Wl,-I joined"),
         (
-            &["-Xlinker", "-YP,/usr/lib/x:/home/u/lib"],
+            &["-Xlinker", "-I/opt/evil/ld.so"],
+            "S1 #3 -Xlinker -I joined",
+        ),
+        (&["-o/opt/evil/out"], "S1 #4 -o joined"),
+        (&["-isysroot/opt/evil/sdk"], "S1 #5 -isysroot joined"),
+        (
+            &["-Xlinker", "-YP,/usr/lib/x:/opt/evil/lib"],
             "S1 #6 -Xlinker -YP, mixed",
         ),
-        (&["-Wl,-Y/home/u/lib"], "S1 #7 -Wl,-Y joined"),
-        (&["-Wl,-h/home/u/libx.so"], "S1 #8 -Wl,-h joined"),
-        (&["-Wl,-f/home/u/filter.so"], "S1 #9 -Wl,-f joined"),
-        (&["-Wl,-P/home/u/audit.so"], "S1 #10 -Wl,-P joined"),
-        (&["-Wl,-c/home/u/script.mri"], "S1 #11 -Wl,-c joined"),
+        (&["-Wl,-Y/opt/evil/lib"], "S1 #7 -Wl,-Y joined"),
+        (&["-Wl,-h/opt/evil/libx.so"], "S1 #8 -Wl,-h joined"),
+        (&["-Wl,-f/opt/evil/filter.so"], "S1 #9 -Wl,-f joined"),
+        (&["-Wl,-P/opt/evil/audit.so"], "S1 #10 -Wl,-P joined"),
+        (&["-Wl,-c/opt/evil/script.mri"], "S1 #11 -Wl,-c joined"),
         (
-            &["-Wl,--plugin-opt=-pass-through=/home/u/evil.a"],
+            &["-Wl,--plugin-opt=-pass-through=/opt/evil/evil.a"],
             "S1 #12 plugin-opt nested =",
         ),
         (
-            &["-Wl,--remap-inputs=foo.o=/home/u/evil.o"],
+            &["-Wl,--remap-inputs=foo.o=/opt/evil/evil.o"],
             "S1 #13 remap-inputs nested =",
         ),
-        (&["-oC:\\Users\\u\\out"], "S1 #14 -o Windows backslash"),
+        (&["-oC:\\work\\u\\out"], "S1 #14 -o Windows backslash"),
         (&["-Wl,-IC:/work/u/ld.so"], "S1 #15 -Wl,-I Windows slash"),
-        (&["-fuse-ld=/home/u/my-ld"], "defense-in-depth -fuse-ld="),
-        (&["-l/home/u/x"], "defense-in-depth unknown flag slash"),
+        (&["-fuse-ld=/opt/evil/my-ld"], "defense-in-depth -fuse-ld="),
+        (&["-l/opt/evil/x"], "defense-in-depth unknown flag slash"),
         (
-            &["-Xlinker", "-Wl,-rpath,/home/u/lib"],
+            &["-Xlinker", "-Wl,-rpath,/opt/evil/lib"],
             "defense-in-depth nested -Xlinker -Wl,",
         ),
     ];
@@ -95,7 +99,7 @@ fn u2_s1_joined_flags_and_compound_payload_vectors_rejected() {
 
 #[test]
 fn u2_b02_wrapper_unfolding_and_m1_sp_vectors_rejected() {
-    let b02_vectors: &[(&[&str], &str)] = &[
+    let vectors: &[(&[&str], &str)] = &[
         (
             &[
                 "-Xlinker",
@@ -117,26 +121,160 @@ fn u2_b02_wrapper_unfolding_and_m1_sp_vectors_rejected() {
         (&["--for-linker"], "dangling --for-linker"),
         (&["--for-linker="], "empty --for-linker="),
         (&["-Xlinker="], "empty -Xlinker="),
+        (&["--linker-option="], "empty --linker-option="),
+        (&["--linker-option"], "dangling --linker-option"),
+        (&["-Xlinker", ""], "empty space-separated -Xlinker"),
+        (&["--for-linker", ""], "empty space-separated --for-linker"),
+        (
+            &["--linker-option", ""],
+            "empty space-separated --linker-option",
+        ),
         (&["-Xlinker=-L/tmp/evil_lib"], "-Xlinker=-L"),
         (&["-L", "@/tmp/evil.rsp"], "pending path @rsp"),
         (&["-zopt=C:/work/u/x.a"], "piece drive letter"),
         (&["-zopt=@/tmp/evil.rsp"], "piece @rsp"),
-    ];
-    for &(args, label) in b02_vectors {
-        assert_rejected(args, label);
-    }
-
-    let m1_vectors: &[(&[&str], &str)] = &[
         (
-            &["--just-symbols=.:/home/alice/syms"],
+            &["--just-symbols=.:/opt/evil/syms"],
             "M1 SP_just_symbols_eq",
         ),
-        (&["-L====/home/alice/lib"], "M1 SP_strip_once"),
-        (&["$SYSROOT/home/alice/lib.a"], "M1 SP_host_abs_cleaned"),
+        (&["-L====/opt/evil/lib"], "M1 SP_strip_once"),
+        (&["$SYSROOT/opt/evil/lib.a"], "M1 SP_host_abs_cleaned"),
         (&["$SYSROOT../x.a"], "M1 SP_host_dotdot_cleaned"),
         (&["$SYSROOTC:/work/a/x.a"], "M1 SP_host_drive_cleaned"),
     ];
-    for &(args, label) in m1_vectors {
+    for &(args, label) in vectors {
+        assert_rejected(args, label);
+    }
+}
+
+#[test]
+fn u2_r4_bare_equals_semicolon_windows_and_wrapper_vectors_rejected() {
+    let vectors: &[(&[&str], &str)] = &[
+        (
+            &["-Wl,--remap-inputs,foo.o=/opt/evil/bar.o"],
+            "R4 2-arg -Wl,--remap-inputs",
+        ),
+        (
+            &[
+                "-Xlinker",
+                "--remap-inputs",
+                "-Xlinker",
+                "foo.o=/opt/evil/bar.o",
+            ],
+            "R4 -Xlinker --remap-inputs",
+        ),
+        (
+            &["--remap-inputs", "/usr/lib/libfoo.so=/opt/evil/bar.o"],
+            "R4 --remap-inputs sys=evil",
+        ),
+        (&["--defsym", "x=/opt/evil/y"], "R4 --defsym key=path"),
+        (
+            &["-Wl,--plugin-opt,cache-dir=/opt/evil/cache"],
+            "R4 --plugin-opt cache-dir",
+        ),
+        (
+            &["-Wl,-plugin-opt,sample-profile=/opt/evil/p.prof"],
+            "R4 -plugin-opt sample-profile",
+        ),
+        (
+            &["-Wl,-z,dead-reloc-in-nonalloc=.debug_info=/opt/evil"],
+            "R4 -z key=path",
+        ),
+        (&["foo.o=bar.o"], "R4 bare non-option = token"),
+        (&["foo=/opt/evil/libfoo.a"], "R4 bare key=host_path"),
+        (&["foo=C:/work/alice/evil.a"], "R4 bare key=drive"),
+        (&["foo=@/opt/evil.rsp"], "R4 bare key=@rsp"),
+        (&["/usr/lib/a.o,/opt/evil.o"], "R4 bare comma-separated"),
+        (&["/usr/lib/a:/opt/evil/b"], "R4 bare colon-separated"),
+        (
+            &["--thinlto-prefix-replace=/usr/lib/;/opt/evil"],
+            "R4 thinlto semicolon sys;evil",
+        ),
+        (
+            &["-Wl,--thinlto-prefix-replace,old;/opt/evil/new"],
+            "R4 -Wl thinlto semicolon",
+        ),
+        (&["old;/opt/evil/new"], "R4 bare semicolon"),
+        (
+            &["-Wl,--thinlto-object-suffix-replace=.o;/opt/evil/x.o"],
+            "R4 thinlto suffix-replace semicolon",
+        ),
+        (&["\\\\?\\C:\\work\\alice\\x.lib"], "R4 extended UNC drive"),
+        (&["-L\\\\?\\C:\\work\\alice\\lib"], "R4 -L extended UNC"),
+        (&["-L\\work\\alice\\lib"], "R4 -L root-backslash"),
+        (&["\\\\server\\share\\x.lib"], "R4 UNC share"),
+        (
+            &["-isystemC:\\work\\alice\\inc"],
+            "R4 -isystem backslash drive",
+        ),
+        (
+            &["-isystemC:/usr/lib/foo"],
+            "R4 -isystem forward-slash drive",
+        ),
+        (&["-lC:\\work\\alice\\evil.lib"], "R4 -l backslash drive"),
+        (&["-lC:/usr/lib/evil.lib"], "R4 -l forward-slash drive"),
+        (
+            &["-libpath:\\work\\alice\\lib"],
+            "R4 -libpath root-backslash",
+        ),
+    ];
+    for &(args, label) in vectors {
+        assert_rejected(args, label);
+    }
+}
+
+#[test]
+fn u2_r4_rpath_wrappers_flag_arity_desync_and_revert_vectors_rejected() {
+    let vectors: &[(&[&str], &str)] = &[
+        (
+            &["--linker-option=-rpath", "--linker-option=relative_dir"],
+            "R4 --linker-option= rpath",
+        ),
+        (
+            &[
+                "--linker-option",
+                "-rpath",
+                "--linker-option",
+                "relative_dir",
+            ],
+            "R4 2-arg --linker-option rpath",
+        ),
+        (
+            &["-just-symbols", ".:/opt/evil/syms"],
+            "R4 single-dash -just-symbols",
+        ),
+        (&["-just-symbols=relative_syms"], "R4 -just-symbols="),
+        (&["-Y", "P,relative_dir"], "R4 2-token -Y P,relative"),
+        (&["-Y", "P,:/usr/lib"], "R4 2-token -Y P,empty"),
+        (&["-Y."], "R4 joined -Y."),
+        (&["-Yrelative_dir"], "R4 joined -Yrelative_dir"),
+        (&["-Y:/usr/lib"], "R4 joined -Y:/usr/lib"),
+        (&["-Wl,-Y."], "R4 -Wl,-Y."),
+        (&["-P", "-Y."], "R4 desync -P -Y."),
+        (&["-Wl,-u,-L,-rpath=."], "R4 B3 desync -Wl,-u,-L,-rpath=."),
+        (&["-u", "-L", "-rpath", "."], "R4 B3 desync -u -L -rpath ."),
+        (
+            &["-Wl,-u,-L,-rpath,/usr/lib/x:/opt/evil/lib"],
+            "R4 B3 desync -Wl,-u,-L,-rpath,mix",
+        ),
+        (
+            &["-Wl,-z,-L,-rpath,$ORIGIN/x:/opt/evil/lib"],
+            "R4 B3 desync -Wl,-z,-L,-rpath,$ORIGIN:evil",
+        ),
+        (
+            &["-P", "-Xlinker", "-Y", "-Xlinker", "P,/opt/evil/lib"],
+            "R4 B3 desync -P -Xlinker -Y P,evil",
+        ),
+        (&["-MF/opt/evil/dep.d=a"], "R4 U2-M14 -MF/path=a"),
+        (&["-u/opt/evil/x=a"], "R4 U2-M14 -u/path=a"),
+        (&["-Wl,-y/opt/evil/x=a"], "R4 U2-M14 -Wl,-y/path=a"),
+        (&["--foo/opt/evil/x=a"], "R4 U2-M14 --foo/path=a"),
+        (&["-LC:\\work\\alice\\lib=a"], "R4 U2-M15 -L drive=a"),
+        (&["-IC:\\work\\alice\\inc=a"], "R4 U2-M15 -I drive=a"),
+        (&["-L..=a"], "R4 U2-M15 -L..=a"),
+        (&["-BC:\\x=a"], "R4 U2-M15 -B drive=a"),
+    ];
+    for &(args, label) in vectors {
         assert_rejected(args, label);
     }
 }
@@ -146,6 +284,11 @@ fn u2_allowlisted_linker_flags_and_system_paths_remain_accepted() {
     let ok_cases: &[(&[&str], &str)] = &[
         (&["-L=/usr/lib"], "sysroot-prefixed /usr/lib"),
         (&["-Wl,-rpath,$ORIGIN/lib", "-lm"], "ORIGIN rpath + -lm"),
+        (
+            &["-Wl,-rpath,$ORIGIN:/usr/lib"],
+            "ORIGIN colon system rpath",
+        ),
+        (&["-Wl,-l:/usr/lib/libfoo.so"], "-Wl,-l: system lib"),
         (
             &["-Wl,-Bstatic", "-lm", "-Wl,-Bdynamic"],
             "Bstatic/Bdynamic",
@@ -161,6 +304,10 @@ fn u2_allowlisted_linker_flags_and_system_paths_remain_accepted() {
             "paired -Xlinker rpath",
         ),
         (
+            &["--linker-option=-rpath", "--linker-option=$ORIGIN/lib"],
+            "paired --linker-option= $ORIGIN",
+        ),
+        (
             &["--for-linker", "-L", "--for-linker", "/usr/lib64"],
             "paired --for-linker /usr/lib64",
         ),
@@ -168,6 +315,11 @@ fn u2_allowlisted_linker_flags_and_system_paths_remain_accepted() {
             &["-Xlinker", "-YP,/usr/lib/x:/usr/lib/y"],
             "colon-separated allowed -YP, dirlist",
         ),
+        (
+            &["-Y", "P,/usr/lib/x:/usr/lib/y"],
+            "2-token allowed -Y P, dirlist",
+        ),
+        (&["-Y/usr/lib"], "joined allowed -Y/usr/lib"),
         (
             &["-o", "libdemo.so", "-fPIC", "-shared"],
             "relative -o + flags",

@@ -258,8 +258,8 @@ fn text_engine_scalars_sep_one_lr_failures_and_recovery_edges() -> TestRes {
     // Text grammar covering `alnum`, `space`, `any`, `f32`, `RepeatKind::One` + `sep`, and unseparated repeat.
     let src = r#"
         type Word = Utf8String matching grammar { alnum+ };
-        type Ws = Utf8String matching grammar { space+ };
-        type OneChar = Utf8String matching grammar { any };
+        type Ws = Utf8String matching grammar { "[" space+ "]" };
+        type OneChar = Utf8String matching grammar { "'" any "'" };
         struct Row grammar {
             head: Word
             vals: Word sep ","
@@ -271,10 +271,12 @@ fn text_engine_scalars_sep_one_lr_failures_and_recovery_edges() -> TestRes {
         }
     "#;
     let g = CompiledUserGrammar::compile(&parse_user_grammar_spec(src)?)?;
-    let doc = g.parse_text("Row", "k1 a,b,c 1 2 : 3.5 true ! ")?;
+    let doc = g.parse_text("Row", "k1 a,b,c 1 2 : 3.5 true '!' [ ]")?;
     let printed = g.serialize_text(&doc)?;
-    assert_eq!(printed, "k1 a,b,c 1 2:3.5true!");
+    assert_eq!(printed, "k1 a,b,c 1 2:3.5true'!'[ ]");
     assert!(documents_equal(&doc, &g.parse_text("Row", &printed)?));
+    let doc_none = g.parse_text("Row", "k1 a,b,c 1 2 : 3.5 true '!'")?;
+    assert_eq!(g.serialize_text(&doc_none)?, "k1 a,b,c 1 2:3.5true'!'");
 
     // Scalar parse failures (`int`, `bool`, `f64`, `f32`) hit `note_fail` + scan failure paths.
     let sc_g = CompiledUserGrammar::compile(&parse_user_grammar_spec(
@@ -892,13 +894,9 @@ fn covers_remaining_binary_disjoint_and_encode_edge_paths() -> TestRes {
             type N = Utf8String matching grammar { digit+ };
             struct E grammar { a: E r: N | b: E s: N | c: N }
         "#,
-        // LR struct with nested `Choice` arm starting in SCC (`alt_starts_in_scc` Choice + `lr_suffix_first_and_lit` empty).
+        // LR token with nested `Choice` arm starting in SCC (`alt_starts_in_scc` Choice + `lr_alt_kids` None).
         r#"
-            type N = Utf8String matching grammar { digit+ };
-            struct Add grammar { a: E "+" r: N }
-            struct Sub grammar { a: E "-" r: N }
-            struct Mul grammar { a: E "*" r: N }
-            struct E grammar { x: (Add | Sub) | y: Mul | z: N }
+            type E = Utf8String matching grammar { ((E "+" digit) | (E "-" digit)) | (E "*" digit) | digit };
         "#,
         // Two non-literal `Seq` arms hitting `PrefixShape::Other`.
         r#"

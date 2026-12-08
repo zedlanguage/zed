@@ -56,28 +56,24 @@ fn assert_linear_report(report: &ScalingReport) -> TestRes {
         report.metric,
     );
     report.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
-    if !cfg!(debug_assertions) {
-        assert!(
-            report.work_ratio <= PREFERRED_RATIO,
-            "{} work_ratio {:.2}x exceeded preferred {:.1}x",
-            report.name,
-            report.work_ratio,
-            PREFERRED_RATIO,
-        );
-    }
+    assert!(
+        report.work_ratio <= PREFERRED_RATIO,
+        "{} work_ratio {:.2}x exceeded preferred {:.1}x",
+        report.name,
+        report.work_ratio,
+        PREFERRED_RATIO,
+    );
     report.assert_bytes(BytesExpectation::MustAllocate)?;
     let br = report
         .bytes_ratio
         .ok_or("expected measurable bytes ratio")?;
-    if !cfg!(debug_assertions) {
-        assert!(
-            br <= PREFERRED_RATIO,
-            "{} bytes_ratio {:.2}x exceeded preferred {:.1}x",
-            report.name,
-            br,
-            PREFERRED_RATIO,
-        );
-    }
+    assert!(
+        br <= PREFERRED_RATIO,
+        "{} bytes_ratio {:.2}x exceeded preferred {:.1}x",
+        report.name,
+        br,
+        PREFERRED_RATIO,
+    );
     Ok(())
 }
 

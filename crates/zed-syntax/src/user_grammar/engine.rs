@@ -17,7 +17,7 @@ use super::engine_leaf::{
 };
 use super::error::GrammarExecError;
 use super::ir::{GrammarMode, RuleKind};
-use super::memo::{MATCH_MISMATCH, MATCH_UNSET, UserSparseMemo};
+use super::memo::{MATCH_MISMATCH, MATCH_UNSET, UserSparseMemo, VALUE_UNCAPTURED};
 use super::value::ParsedDocument;
 
 #[derive(Clone, Copy, Debug)]
@@ -219,32 +219,56 @@ impl<'a> TextVm<'a> {
         }
     }
 
-    fn step_enter_rule(&mut self, rule_id: UserRuleId, pos: usize) -> VmStep {
-        if let Some(memo) = self.memo.as_mut() {
-            let cur_ver = memo.version(pos);
-            if let Some(entry) = memo.get(pos, rule_id) {
-                if entry.has_result() && (entry.in_rec_path || entry.memo_version == cur_ver) {
-                    self.stats.cache_hits += 1;
-                    if entry.match_len >= 0 {
-                        if self.capturing {
-                            self.events.push(CaptureEvent::Value(entry.value));
-                        }
-                        return VmStep::Return(Some(pos + entry.match_len as usize));
+    fn try_memo_hit(&mut self, rule_id: UserRuleId, pos: usize) -> Option<VmStep> {
+        let memo = self.memo.as_mut()?;
+        let cur_ver = memo.version(pos);
+        if let Some(entry) = memo.get(pos, rule_id) {
+            let is_tok = self.grammar.rules[rule_id.0 as usize].kind == RuleKind::Token;
+            let usable = entry.has_result()
+                && (entry.in_rec_path || entry.memo_version == cur_ver)
+                && (entry.match_len < 0
+                    || !self.capturing
+                    || entry.value != VALUE_UNCAPTURED
+                    || is_tok);
+            if usable {
+                self.stats.cache_hits += 1;
+                if entry.match_len >= 0 {
+                    let end = pos + entry.match_len as usize;
+                    if self.capturing {
+                        let val = if entry.value == VALUE_UNCAPTURED {
+                            let name = self.grammar.rules[rule_id.0 as usize].name;
+                            let slice = self.input.get(pos..end).unwrap_or("");
+                            let v = self.doc.alloc_token(name, slice);
+                            memo.entry_mut(pos, rule_id).value = v;
+                            v
+                        } else {
+                            entry.value
+                        };
+                        self.events.push(CaptureEvent::Value(val));
                     }
-                    return VmStep::Return(None);
+                    return Some(VmStep::Return(Some(end)));
                 }
-                if entry.in_rec_path {
-                    let slot = memo.entry_mut(pos, rule_id);
-                    slot.found_left_rec = true;
-                    slot.match_len = MATCH_MISMATCH;
-                    self.stats.cycles_closed += 1;
-                    return VmStep::Return(None);
-                }
+                return Some(VmStep::Return(None));
             }
-            let slot = memo.entry_mut(pos, rule_id);
-            slot.match_len = MATCH_UNSET;
-            slot.found_left_rec = false;
-            slot.in_rec_path = true;
+            if entry.in_rec_path {
+                let slot = memo.entry_mut(pos, rule_id);
+                slot.found_left_rec = true;
+                slot.match_len = MATCH_MISMATCH;
+                self.stats.cycles_closed += 1;
+                return Some(VmStep::Return(None));
+            }
+        }
+        let slot = memo.entry_mut(pos, rule_id);
+        slot.match_len = MATCH_UNSET;
+        slot.value = VALUE_UNCAPTURED;
+        slot.found_left_rec = false;
+        slot.in_rec_path = true;
+        None
+    }
+
+    fn step_enter_rule(&mut self, rule_id: UserRuleId, pos: usize) -> VmStep {
+        if let Some(step) = self.try_memo_hit(rule_id, pos) {
+            return step;
         }
         let rule = &self.grammar.rules[rule_id.0 as usize];
         let prev_capturing = self.capturing;

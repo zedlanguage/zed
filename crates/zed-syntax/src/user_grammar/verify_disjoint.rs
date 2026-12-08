@@ -8,66 +8,84 @@ use super::error::GrammarVerifyError;
 use super::ir::{
     CharClass, GExpr, GExprId, GrammarFacet, GrammarMode, RepeatKind, RuleKind, UserGrammarSpec,
 };
-use super::verify::RuleIndex;
+use super::verify::{RuleIndex, tail_first_set};
 use super::verify_lr::{alt_starts_in_scc, has_hint_alt, lr_alt_kids};
 use super::verify_sets::{
-    compute_prefix_shape, flatten_alt_seq, is_ws_delimited_token, leading_literal,
-    prefix_shapes_disjoint, push_item_children, tail_first_set, unwrap_one,
+    compute_prefix_shape, flatten_alt_seq, leading_literal, prefix_shapes_disjoint,
+    push_item_children, unwrap_one,
 };
 
-struct DisjointCtx<'a> {
-    spec: &'a UserGrammarSpec,
-    index: &'a RuleIndex,
-    expr_null: &'a [bool],
-    expr_first: &'a [CharSet256],
-    lr_scc: &'a [Option<usize>],
+pub(super) struct DisjointCtx<'a> {
+    pub(super) spec: &'a UserGrammarSpec,
+    pub(super) index: &'a RuleIndex,
+    pub(super) expr_null: &'a [bool],
+    pub(super) expr_first: &'a [CharSet256],
+    pub(super) lr_scc: &'a [Option<usize>],
+    pub(super) lr_ext: &'a [CharSet256],
+    pub(super) ws_tok: &'a [bool],
+}
+
+fn overlap(rname: &str, earlier_alt: usize, later_alt: usize) -> GrammarVerifyError {
+    GrammarVerifyError::OverlappingChoice {
+        rule: rname.to_owned(),
+        earlier_alt,
+        later_alt,
+    }
 }
 
 /// Checks emission-disjointness for ordered choices, optional/repeated items,
-/// and empty-capable choices against continuation/FOLLOW sets (`design/06-01 §1.7.4`).
+/// LR extensions, whitespace-starting phrase items, and empty-capable choices (`design/06-01 §1.7.4`).
 pub(super) fn check_emission_disjointness(
-    spec: &UserGrammarSpec,
-    index: &RuleIndex,
     mode: GrammarMode,
-    expr_null: &[bool],
-    expr_first: &[CharSet256],
+    ctx: &DisjointCtx<'_>,
     rule_follow: &[CharSet256],
-    lr_scc: &[Option<usize>],
 ) -> Result<(), GrammarVerifyError> {
     if mode == GrammarMode::Binary {
         return Ok(());
     }
-    let ctx = DisjointCtx {
-        spec,
-        index,
-        expr_null,
-        expr_first,
-        lr_scc,
-    };
-    for (ri, rule) in spec.rules.iter().enumerate() {
-        let rname = spec.sym_str(rule.name);
+    for (ri, &follow) in rule_follow.iter().enumerate() {
+        ctx.check_rule_disjoint(ri, follow)?;
+    }
+    Ok(())
+}
+
+impl DisjointCtx<'_> {
+    fn check_rule_disjoint(
+        &self,
+        ri: usize,
+        rule_follow: CharSet256,
+    ) -> Result<(), GrammarVerifyError> {
+        let rule = &self.spec.rules[ri];
+        let rname = self.spec.sym_str(rule.name);
         let skip_ws = rule.kind == RuleKind::StructPhrase;
-        let mut stack: Vec<(GExprId, &[GExprId], CharSet256)> =
-            vec![(rule.body, &[], rule_follow[ri])];
-        while let Some((id, local_tail, follow)) = stack.pop() {
-            match ctx.expr(id) {
+        let caller_is_token = rule.kind == RuleKind::Token;
+        let sp = CharSet256::from_char_class(CharClass::Space);
+        let mut stack: Vec<(GExprId, &[GExprId], CharSet256, bool)> =
+            vec![(rule.body, &[], rule_follow, self.lr_scc[ri].is_some())];
+        while let Some((id, local_tail, follow, is_lr_head)) = stack.pop() {
+            match self.expr(id) {
                 GExpr::Choice { start, len } => {
-                    let alts = ctx.kids(*start, *len);
-                    ctx.check_choice_alts(rname, lr_scc[ri], skip_ws, alts, follow)?;
+                    let alts = self.kids(*start, *len);
+                    self.check_choice_alts(rname, self.lr_scc[ri], skip_ws, alts, follow)?;
                     for &alt in alts {
-                        stack.push((alt, local_tail, follow));
+                        stack.push((alt, local_tail, follow, is_lr_head));
                     }
                 }
                 GExpr::Seq { start, len } => {
-                    let kids = ctx.kids(*start, *len);
+                    let kids = self.kids(*start, *len);
+                    let mut prefix_null = true;
                     for k in 0..kids.len() {
+                        if skip_ws && k >= 1 && self.expr_first[kids[k].0 as usize].intersects(sp) {
+                            return Err(overlap(rname, k - 1, k));
+                        }
                         let rem = &kids[k + 1..];
-                        let (mut nf, tn) = ctx.tail_first(rem);
+                        let (mut nf, tn) = self.tail_first(rem);
                         if tn {
                             let _ = nf.union_with(follow);
                         }
                         let nt = if rem.is_empty() { local_tail } else { rem };
-                        stack.push((kids[k], nt, nf));
+                        stack.push((kids[k], nt, nf, is_lr_head && prefix_null));
+                        prefix_null = prefix_null && self.expr_null[kids[k].0 as usize];
                     }
                 }
                 GExpr::Item {
@@ -79,23 +97,38 @@ pub(super) fn check_emission_disjointness(
                     ..
                 } => {
                     if *repeat != RepeatKind::One || sep.is_some() {
-                        let facets = spec.item_facets(*facets_start, *facets_len);
-                        ctx.check_repeat_item(
+                        let facets = self.spec.item_facets(*facets_start, *facets_len);
+                        self.check_repeat_item(
                             rname, *primary, *repeat, *sep, facets, local_tail, follow, skip_ws,
                         )?;
                     }
+                    let primary_lr_head = is_lr_head && *repeat == RepeatKind::One && sep.is_none();
                     push_item_children(
-                        &mut stack, expr_null, expr_first, *primary, *repeat, *sep, follow,
+                        &mut stack,
+                        self.expr_null,
+                        self.expr_first,
+                        *primary,
+                        *repeat,
+                        *sep,
+                        follow,
+                        primary_lr_head,
                     );
+                }
+                GExpr::RuleRef(sym) => {
+                    if let Some(target) = self.index.lookup(*sym)
+                        && let Some(target_scc) = self.lr_scc[target]
+                        && !(is_lr_head && self.lr_scc[ri] == Some(target_scc))
+                        && (caller_is_token || !self.ws_tok[target])
+                        && self.lr_ext[target_scc].intersects(follow)
+                    {
+                        return Err(overlap(rname, 0, 1));
+                    }
                 }
                 _ => {}
             }
         }
+        Ok(())
     }
-    Ok(())
-}
-
-impl DisjointCtx<'_> {
     fn expr(&self, id: GExprId) -> &GExpr {
         &self.spec.exprs[id.0 as usize]
     }
@@ -122,11 +155,7 @@ impl DisjointCtx<'_> {
                 let empty_follow_clash = self.expr_null[alts[j].0 as usize]
                     && self.expr_first[alts[i].0 as usize].intersects(follow);
                 if empty_follow_clash || !self.alts_disjoint(scc, ws, alts[i], alts[j]) {
-                    return Err(GrammarVerifyError::OverlappingChoice {
-                        rule: rname.to_owned(),
-                        earlier_alt: i,
-                        later_alt: j,
-                    });
+                    return Err(overlap(rname, i, j));
                 }
             }
         }
@@ -148,27 +177,28 @@ impl DisjointCtx<'_> {
         follow: CharSet256,
         ws: bool,
     ) -> Result<(), GrammarVerifyError> {
+        let sp = CharSet256::from_char_class(CharClass::Space);
+        let multi =
+            matches!(repeat, RepeatKind::ZeroOrMore | RepeatKind::OneOrMore) || sep.is_some();
+        if ws
+            && multi
+            && (self.expr_first[primary.0 as usize].intersects(sp)
+                || sep.is_some_and(|s| self.expr_first[s.0 as usize].intersects(sp)))
+        {
+            return Err(overlap(rname, 0, 1));
+        }
         if facets
             .iter()
             .any(|f| matches!(f, GrammarFacet::Length(_) | GrammarFacet::Terminated(_)))
         {
             return Ok(());
         }
-        let mut trigger = CharSet256::empty();
-        match (repeat, sep) {
-            (RepeatKind::One | RepeatKind::OneOrMore, Some(s)) => {
-                let _ = trigger.union_with(self.expr_first[s.0 as usize]);
-                if self.expr_null[s.0 as usize] {
-                    let _ = trigger.union_with(self.expr_first[primary.0 as usize]);
-                }
-            }
-            (RepeatKind::ZeroOrMore, Some(s)) => {
-                let _ = trigger.union_with(self.expr_first[primary.0 as usize]);
-                let _ = trigger.union_with(self.expr_first[s.0 as usize]);
-            }
-            _ => {
-                let _ = trigger.union_with(self.expr_first[primary.0 as usize]);
-            }
+        let mut trigger = match sep {
+            Some(s) => self.expr_first[s.0 as usize],
+            None => self.expr_first[primary.0 as usize],
+        };
+        if sep.is_some_and(|s| repeat == RepeatKind::ZeroOrMore || self.expr_null[s.0 as usize]) {
+            let _ = trigger.union_with(self.expr_first[primary.0 as usize]);
         }
         if !trigger.intersects(follow) {
             return Ok(());
@@ -184,11 +214,7 @@ impl DisjointCtx<'_> {
         {
             return Ok(());
         }
-        Err(GrammarVerifyError::OverlappingChoice {
-            rule: rname.to_owned(),
-            earlier_alt: 0,
-            later_alt: 1,
-        })
+        Err(overlap(rname, 0, 1))
     }
 
     fn alts_disjoint(&self, scc: Option<usize>, ws: bool, a: GExprId, b: GExprId) -> bool {
@@ -200,10 +226,7 @@ impl DisjointCtx<'_> {
         if a_lr != b_lr {
             return true;
         }
-        if a_lr && b_lr {
-            let Some(s) = scc else {
-                return false;
-            };
+        if let (true, true, Some(s)) = (a_lr, b_lr, scc) {
             let lr_suf = |id| {
                 lr_alt_kids(self.spec, self.index, self.expr_null, self.lr_scc, id, s).map_or(
                     (CharSet256::empty(), None),
@@ -289,16 +312,12 @@ impl DisjointCtx<'_> {
             return false;
         };
         if self.spec.rules[ri].kind == RuleKind::Token {
-            return ws && self.token_no_space(ri);
+            return ws && self.ws_tok[ri];
         }
         match self.lr_scc[ri] {
             Some(scc) => self.is_lr_delimited(scc, ts, ws),
             None => self.is_prefix_free(self.spec.rules[ri].body, ws, None, Some(ri), balanced),
         }
-    }
-
-    fn token_no_space(&self, ri: usize) -> bool {
-        is_ws_delimited_token(self.spec, self.index, self.expr_null, ri)
     }
 
     fn is_lr_delimited(&self, scc: usize, (ta, tb): (&[GExprId], &[GExprId]), ws: bool) -> bool {
@@ -419,7 +438,7 @@ impl DisjointCtx<'_> {
                     };
                     let rule = &self.spec.rules[ri];
                     if rule.kind == RuleKind::Token {
-                        if !ws || !self.token_no_space(ri) {
+                        if !ws || !self.ws_tok[ri] {
                             return false;
                         }
                     } else if let Some(s) = self.lr_scc[ri] {

@@ -3,41 +3,35 @@
 #![forbid(unsafe_code)]
 
 use super::charset::CharSet256;
-use super::ir::{CharClass, GExpr, GExprId, RepeatKind, RuleKind, UserGrammarSpec};
+use super::ir::{GExpr, GExprId, RepeatKind, RuleKind, UserGrammarSpec};
 use super::verify::RuleIndex;
+use super::verify_lr::{RuleGraph, run_scc_bottom_up};
 
-/// Computes exact `first_set` bitmaps for all expressions and rules by iterative LFP.
+/// Computes exact `first_set` bitmaps for all expressions and rules in `O(V + E)`
+/// via bottom-up SCC-topological propagation.
 pub(super) fn compute_first_sets(
     spec: &UserGrammarSpec,
     index: &RuleIndex,
+    graph: &RuleGraph,
     expr_null: &[bool],
 ) -> (Vec<CharSet256>, Vec<CharSet256>) {
     let mut rule_first = vec![CharSet256::empty(); spec.rules.len()];
     let mut expr_first = vec![CharSet256::empty(); spec.exprs.len()];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (ei, expr) in spec.exprs.iter().enumerate() {
-            let next = step_expr_first(
+    run_scc_bottom_up(graph, |ri| {
+        for &id in &graph.rule_exprs[ri] {
+            let ei = id.0 as usize;
+            expr_first[ei] = step_expr_first(
                 spec,
                 index,
-                expr,
+                &spec.exprs[ei],
                 expr_null,
                 &rule_first,
                 &expr_first,
                 expr_first[ei],
             );
-            if next != expr_first[ei] {
-                expr_first[ei] = next;
-                changed = true;
-            }
         }
-        for (ri, rule) in spec.rules.iter().enumerate() {
-            if rule_first[ri].union_with(expr_first[rule.body.0 as usize]) {
-                changed = true;
-            }
-        }
-    }
+        rule_first[ri].union_with(expr_first[spec.rules[ri].body.0 as usize])
+    });
     (rule_first, expr_first)
 }
 
@@ -61,12 +55,8 @@ fn step_expr_first(
                 cur.insert_byte(first_b);
             }
         }
-        GExpr::CharClass(cc) => {
-            cur.union_with(CharSet256::from_char_class(*cc));
-        }
-        GExpr::Scalar(sc) => {
-            cur.union_with(CharSet256::from_text_scalar_first(*sc));
-        }
+        GExpr::CharClass(cc) => _ = cur.union_with(CharSet256::from_char_class(*cc)),
+        GExpr::Scalar(sc) => _ = cur.union_with(CharSet256::from_text_scalar_first(*sc)),
         GExpr::RuleRef(sym) => {
             if let Some(ri) = index.lookup(*sym) {
                 cur.union_with(rule_first[ri]);
@@ -85,78 +75,82 @@ fn step_expr_first(
                 }
             }
         }
-        GExpr::Item { primary, .. } => {
-            cur.union_with(expr_first[primary.0 as usize]);
-        }
+        GExpr::Item { primary, .. } => _ = cur.union_with(expr_first[primary.0 as usize]),
     }
     cur
 }
 
 /// Computes the greedy continuation character set that could merge with a following
-/// item in a phrase grammar when concatenated without whitespace.
+/// item in a phrase grammar when concatenated without whitespace (`O(V + E)`).
 pub(super) fn compute_continuation_sets(
     spec: &UserGrammarSpec,
     index: &RuleIndex,
+    graph: &RuleGraph,
     expr_null: &[bool],
     expr_first: &[CharSet256],
+    lr_scc: &[Option<usize>],
+    lr_ext: &[CharSet256],
 ) -> (Vec<CharSet256>, Vec<CharSet256>) {
-    let mut rule_cont = vec![CharSet256::empty(); spec.rules.len()];
+    let mut rule_cont: Vec<CharSet256> = spec
+        .rules
+        .iter()
+        .enumerate()
+        .map(|(ri, r)| {
+            (r.kind == RuleKind::Token)
+                .then(|| lr_scc[ri])
+                .flatten()
+                .map_or(CharSet256::empty(), |s| lr_ext[s])
+        })
+        .collect();
     let mut expr_cont = vec![CharSet256::empty(); spec.exprs.len()];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (ei, expr) in spec.exprs.iter().enumerate() {
-            let next = step_expr_continue(
+    run_scc_bottom_up(graph, |ri| {
+        for &id in &graph.rule_exprs[ri] {
+            let ei = id.0 as usize;
+            expr_cont[ei] = step_expr_continue(
                 spec,
                 index,
-                expr,
+                ei,
                 expr_null,
                 expr_first,
                 &rule_cont,
                 &expr_cont,
                 expr_cont[ei],
             );
-            if next != expr_cont[ei] {
-                expr_cont[ei] = next;
-                changed = true;
-            }
         }
-        for (ri, rule) in spec.rules.iter().enumerate() {
-            if rule_cont[ri].union_with(expr_cont[rule.body.0 as usize]) {
-                changed = true;
-            }
-        }
-    }
+        rule_cont[ri].union_with(expr_cont[spec.rules[ri].body.0 as usize])
+    });
     (rule_cont, expr_cont)
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "LFP continuation transfer reads spec, index, nullability, first sets, and current rule/expr maps"
+    reason = "continuation transfer reads spec, index, nullability, first sets, and current rule/expr maps"
 )]
 fn step_expr_continue(
     spec: &UserGrammarSpec,
     index: &RuleIndex,
-    expr: &GExpr,
+    ei: usize,
     expr_null: &[bool],
     expr_first: &[CharSet256],
     rule_cont: &[CharSet256],
     expr_cont: &[CharSet256],
     mut cur: CharSet256,
 ) -> CharSet256 {
-    match expr {
+    match &spec.exprs[ei] {
         GExpr::Literal(_) | GExpr::BytesLit(_) | GExpr::CharClass(_) => {}
-        GExpr::Scalar(sc) => {
-            cur.union_with(CharSet256::from_text_scalar_continue(*sc));
-        }
+        GExpr::Scalar(sc) => _ = cur.union_with(CharSet256::from_text_scalar_continue(*sc)),
         GExpr::RuleRef(sym) => {
             if let Some(ri) = index.lookup(*sym) {
                 cur.union_with(rule_cont[ri]);
             }
         }
         GExpr::Choice { start, len } => {
+            let is_null = expr_null[ei];
             for &c in spec.child_slice(*start, *len) {
                 cur.union_with(expr_cont[c.0 as usize]);
+                if is_null {
+                    cur.union_with(expr_first[c.0 as usize]);
+                }
             }
         }
         GExpr::Seq { start, len } => {
@@ -178,8 +172,15 @@ fn step_expr_continue(
                 (RepeatKind::ZeroOrMore | RepeatKind::OneOrMore | RepeatKind::Optional, None) => {
                     cur.union_with(expr_first[primary.0 as usize]);
                 }
+                (RepeatKind::ZeroOrMore, Some(sep_id)) => {
+                    cur.union_with(expr_first[sep_id.0 as usize]);
+                    cur.union_with(expr_first[primary.0 as usize]);
+                }
                 (_, Some(sep_id)) => {
                     cur.union_with(expr_first[sep_id.0 as usize]);
+                    if expr_null[sep_id.0 as usize] {
+                        cur.union_with(expr_first[primary.0 as usize]);
+                    }
                 }
                 (RepeatKind::One, None) => {}
             }
@@ -188,120 +189,119 @@ fn step_expr_continue(
     cur
 }
 
-/// Returns `true` when rule `ri` is a non-nullable, space-free `Token` rule
-/// safely delimited by canonical whitespace across `StructPhrase` boundaries.
-pub(super) fn is_ws_delimited_token(
-    spec: &UserGrammarSpec,
-    index: &RuleIndex,
-    expr_null: &[bool],
-    ri: usize,
-) -> bool {
-    let rule = &spec.rules[ri];
-    let sp = CharSet256::from_char_class(CharClass::Space);
-    rule.kind == RuleKind::Token
-        && !expr_null[rule.body.0 as usize]
-        && collect_token_all_chars(spec, index, rule.body).is_some_and(|c| !c.intersects(sp))
-}
-
-/// Computes per-rule cross-rule `FOLLOW` character sets by iterative LFP.
-///
-/// `StructPhrase`/`Union` callers skip `FOLLOW` propagation only into
-/// non-nullable, space-free `Token` targets (which are delimited by canonical
-/// whitespace inside phrase rules). Nullable or whitespace-matching `Token`
-/// targets still receive caller `FOLLOW`, and `Token` callers always propagate
-/// into referenced `Token` sub-rules.
+/// Computes per-rule cross-rule `FOLLOW` character sets in `O(V + E)` via top-down
+/// SCC-topological propagation (callers before callees; local fixpoint on cyclic SCCs).
 pub(super) fn compute_follow_sets(
     spec: &UserGrammarSpec,
     index: &RuleIndex,
+    graph: &RuleGraph,
     expr_null: &[bool],
     expr_first: &[CharSet256],
+    ws_tok: &[bool],
 ) -> Vec<CharSet256> {
-    let ws_tok: Vec<bool> = (0..spec.rules.len())
-        .map(|ri| is_ws_delimited_token(spec, index, expr_null, ri))
-        .collect();
     let mut rule_follow = vec![CharSet256::empty(); spec.rules.len()];
     let mut stack: Vec<(GExprId, CharSet256)> = Vec::new();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (ri, rule) in spec.rules.iter().enumerate() {
-            let caller_is_token = rule.kind == RuleKind::Token;
-            stack.clear();
-            stack.push((rule.body, rule_follow[ri]));
-            while let Some((id, follow)) = stack.pop() {
-                match &spec.exprs[id.0 as usize] {
-                    GExpr::RuleRef(sym) => {
-                        if let Some(target) = index.lookup(*sym)
-                            && (caller_is_token || !ws_tok[target])
-                            && rule_follow[target].union_with(follow)
-                        {
-                            changed = true;
-                        }
-                    }
-                    GExpr::Choice { start, len } => {
-                        for &alt in spec.child_slice(*start, *len) {
-                            stack.push((alt, follow));
-                        }
-                    }
-                    GExpr::Seq { start, len } => {
-                        let mut cur_follow = follow;
-                        for &c in spec.child_slice(*start, *len).iter().rev() {
-                            stack.push((c, cur_follow));
-                            if expr_null[c.0 as usize] {
-                                let _ = cur_follow.union_with(expr_first[c.0 as usize]);
-                            } else {
-                                cur_follow = expr_first[c.0 as usize];
-                            }
-                        }
-                    }
-                    GExpr::Item {
-                        primary,
-                        repeat,
-                        sep,
-                        ..
-                    } => {
-                        let mut p_follow = follow;
-                        if let Some(sep_id) = *sep {
-                            let _ = p_follow.union_with(expr_first[sep_id.0 as usize]);
-                            if expr_null[sep_id.0 as usize] {
-                                let _ = p_follow.union_with(expr_first[primary.0 as usize]);
-                            }
-                            let mut s_follow = expr_first[primary.0 as usize];
-                            if expr_null[primary.0 as usize] {
-                                let _ = s_follow.union_with(p_follow);
-                            }
-                            stack.push((sep_id, s_follow));
-                        } else if matches!(repeat, RepeatKind::ZeroOrMore | RepeatKind::OneOrMore) {
-                            let _ = p_follow.union_with(expr_first[primary.0 as usize]);
-                        }
-                        stack.push((*primary, p_follow));
-                    }
-                    GExpr::Literal(_)
-                    | GExpr::BytesLit(_)
-                    | GExpr::CharClass(_)
-                    | GExpr::Scalar(_) => {}
+    for (ci, scc) in graph.sccs.iter().enumerate().rev() {
+        loop {
+            let mut changed = false;
+            for &ri in scc {
+                if propagate_rule_follow(
+                    spec,
+                    index,
+                    expr_null,
+                    expr_first,
+                    ws_tok,
+                    &graph.scc_of_rule,
+                    ci,
+                    ri,
+                    &mut rule_follow,
+                    &mut stack,
+                ) {
+                    changed = true;
                 }
+            }
+            if !graph.scc_cyclic[ci] || !changed {
+                break;
             }
         }
     }
     rule_follow
 }
 
-/// Computes the leading `FIRST` character set and nullability of a sequence tail.
-pub(super) fn tail_first_set(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-rule FOLLOW propagation updates target FOLLOW sets in place using shared scratch stack"
+)]
+fn propagate_rule_follow(
+    spec: &UserGrammarSpec,
+    index: &RuleIndex,
     expr_null: &[bool],
     expr_first: &[CharSet256],
-    tail: &[GExprId],
-) -> (CharSet256, bool) {
-    let (mut set, mut nullable) = (CharSet256::empty(), true);
-    for &c in tail {
-        let _ = set.union_with(expr_first[c.0 as usize]);
-        if !expr_null[c.0 as usize] {
-            nullable = false;
-            break;
+    ws_tok: &[bool],
+    scc_of_rule: &[usize],
+    cur_ci: usize,
+    ri: usize,
+    rule_follow: &mut [CharSet256],
+    stack: &mut Vec<(GExprId, CharSet256)>,
+) -> bool {
+    let mut changed_in_scc = false;
+    let rule = &spec.rules[ri];
+    let caller_is_token = rule.kind == RuleKind::Token;
+    stack.clear();
+    stack.push((rule.body, rule_follow[ri]));
+    while let Some((id, follow)) = stack.pop() {
+        match &spec.exprs[id.0 as usize] {
+            GExpr::RuleRef(sym) => {
+                if let Some(target) = index.lookup(*sym)
+                    && (caller_is_token || !ws_tok[target])
+                    && rule_follow[target].union_with(follow)
+                    && scc_of_rule[target] == cur_ci
+                {
+                    changed_in_scc = true;
+                }
+            }
+            GExpr::Choice { start, len } => {
+                for &alt in spec.child_slice(*start, *len) {
+                    stack.push((alt, follow));
+                }
+            }
+            GExpr::Seq { start, len } => {
+                let mut cur_follow = follow;
+                for &c in spec.child_slice(*start, *len).iter().rev() {
+                    stack.push((c, cur_follow));
+                    if expr_null[c.0 as usize] {
+                        let _ = cur_follow.union_with(expr_first[c.0 as usize]);
+                    } else {
+                        cur_follow = expr_first[c.0 as usize];
+                    }
+                }
+            }
+            GExpr::Item {
+                primary,
+                repeat,
+                sep,
+                ..
+            } => {
+                let mut p_follow = follow;
+                if let Some(sep_id) = *sep {
+                    let _ = p_follow.union_with(expr_first[sep_id.0 as usize]);
+                    if expr_null[sep_id.0 as usize] {
+                        let _ = p_follow.union_with(expr_first[primary.0 as usize]);
+                    }
+                    let mut s_follow = expr_first[primary.0 as usize];
+                    if expr_null[primary.0 as usize] {
+                        let _ = s_follow.union_with(p_follow);
+                    }
+                    stack.push((sep_id, s_follow));
+                } else if matches!(repeat, RepeatKind::ZeroOrMore | RepeatKind::OneOrMore) {
+                    let _ = p_follow.union_with(expr_first[primary.0 as usize]);
+                }
+                stack.push((*primary, p_follow));
+            }
+            GExpr::Literal(_) | GExpr::BytesLit(_) | GExpr::CharClass(_) | GExpr::Scalar(_) => {}
         }
     }
-    (set, nullable)
+    changed_in_scc
 }
 
 /// Collects the full alphabet of characters producible by a `RuleKind::Token` sub-expression.
@@ -461,14 +461,19 @@ pub(super) fn flatten_alt_seq(
     vec![cur]
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pushes repeat/optional item primary and separator work items with LR-head tracking"
+)]
 pub(super) fn push_item_children(
-    stack: &mut Vec<(GExprId, &[GExprId], CharSet256)>,
+    stack: &mut Vec<(GExprId, &[GExprId], CharSet256, bool)>,
     expr_null: &[bool],
     expr_first: &[CharSet256],
     primary: GExprId,
     repeat: RepeatKind,
     sep: Option<GExprId>,
     follow: CharSet256,
+    primary_lr_head: bool,
 ) {
     let mut p_follow = follow;
     if let Some(sep_id) = sep {
@@ -480,9 +485,9 @@ pub(super) fn push_item_children(
         if expr_null[primary.0 as usize] {
             let _ = s_follow.union_with(p_follow);
         }
-        stack.push((sep_id, &[], s_follow));
+        stack.push((sep_id, &[], s_follow, false));
     } else if matches!(repeat, RepeatKind::ZeroOrMore | RepeatKind::OneOrMore) {
         let _ = p_follow.union_with(expr_first[primary.0 as usize]);
     }
-    stack.push((primary, &[], p_follow));
+    stack.push((primary, &[], p_follow, primary_lr_head));
 }

@@ -9,20 +9,27 @@ use super::error::FfiCallError;
 enum ValueKind {
     Path,
     RpathList,
+    YDirList,
 }
 
 /// Audits cross-target linker invocation arguments for leaked host filesystem
 /// paths (`-L`, `-B`, `-F`, `-T`, `-l:`, `-I`, `-o`, `-R`, `-Y`, `-YP,`, `-h`,
-/// `-f`, `-P`, `-c`, `-isysroot`, `-rpath`, `-rpath-link`, `--library-path`,
-/// `--sysroot`, `--dynamic-linker`, `-Wl,...`, `-Xlinker`, `--for-linker`,
-/// `..` escapes, `@rsp` files, and Windows drive prefixes, `design/05-06 §9.1(4)`).
+/// `-f`, `-P`, `-c`, `-isysroot`, `-rpath`, `-rpath-link`, `-just-symbols`,
+/// `--library-path`, `--sysroot`, `--dynamic-linker`, `-Wl,...`, `-Xlinker`,
+/// `--for-linker`, `--linker-option`, `..` escapes, `@rsp` files, backslashes,
+/// and Windows drive prefixes, `design/05-06 §9.1(4)`).
 pub fn audit_link_plan_paths(args: &[String]) -> Result<(), FfiCallError> {
     let flat = unfold_linker_tokens(args)?;
     let mut pending: Option<(ValueKind, &str)> = None;
     for (tok, full_arg) in flat {
         if let Some((kind, _)) = pending.take() {
             audit_pending_value(kind, tok, full_arg)?;
-            continue;
+            // Dual-reading defense against flag-arity desynchronization: if a
+            // value token itself begins with `-`, also audit it as a flag so an
+            // unknown preceding option cannot mask a following `-rpath`/`-Y`.
+            if !tok.starts_with('-') {
+                continue;
+            }
         }
         audit_single_token(tok, full_arg, &mut pending)?;
     }
@@ -36,24 +43,32 @@ pub fn audit_link_plan_paths(args: &[String]) -> Result<(), FfiCallError> {
 }
 
 /// Unfolds all driver-to-linker forwarding wrappers (`-Xlinker <tok>`,
-/// `-Xlinker=<tok>`, `--for-linker <tok>`, `--for-linker=<tok>`, and
-/// `-Wl,<t1>,<t2>,...`) into one flat linker token stream before stateful auditing.
+/// `-Xlinker=<tok>`, `--for-linker <tok>`, `--for-linker=<tok>`,
+/// `--linker-option <tok>`, `--linker-option=<tok>`, and `-Wl,<t1>,<t2>,...`)
+/// into one flat linker token stream before stateful auditing.
 fn unfold_linker_tokens<'a>(args: &'a [String]) -> Result<Vec<(&'a str, &'a str)>, FfiCallError> {
     let mut out = Vec::with_capacity(args.len());
     let mut expect_forwarded: Option<&'a str> = None;
     for arg in args {
         let s = arg.as_str();
-        if expect_forwarded.take().is_some() {
+        if let Some(flag) = expect_forwarded.take() {
+            if s.is_empty() {
+                return Err(FfiCallError::HostPathLeak {
+                    arg: flag.to_owned(),
+                    reason: "empty forwarded linker wrapper argument forbidden",
+                });
+            }
             out.push((s, s));
             continue;
         }
-        if matches!(s, "-Xlinker" | "--for-linker") {
+        if matches!(s, "-Xlinker" | "--for-linker" | "--linker-option") {
             expect_forwarded = Some(s);
             continue;
         }
         if let Some(rest) = s
             .strip_prefix("-Xlinker=")
             .or_else(|| s.strip_prefix("--for-linker="))
+            .or_else(|| s.strip_prefix("--linker-option="))
         {
             if rest.is_empty() {
                 return Err(FfiCallError::HostPathLeak {
@@ -122,6 +137,7 @@ fn audit_pending_value(kind: ValueKind, val: &str, full_arg: &str) -> Result<(),
             audit_token_pieces(cleaned, full_arg)
         }
         ValueKind::RpathList => audit_rpath_list(val, full_arg),
+        ValueKind::YDirList => audit_rpath_list(val.strip_prefix("P,").unwrap_or(val), full_arg),
     }
 }
 
@@ -144,7 +160,6 @@ const PATH_VALUE_FLAGS: &[&str] = &[
     "-I",
     "-o",
     "--output",
-    "-Y",
     "-h",
     "-soname",
     "--soname",
@@ -160,6 +175,7 @@ const RPATH_VALUE_FLAGS: &[&str] = &[
     "-rpath",
     "--rpath",
     "-R",
+    "-just-symbols",
     "--just-symbols",
     "-rpath-link",
     "--rpath-link",
@@ -174,7 +190,6 @@ const JOINED_PATH_PREFIXES: &[&str] = &[
     "-l:",
     "-I",
     "-o",
-    "-Y",
     "-h",
     "-f",
     "-P",
@@ -192,6 +207,10 @@ fn audit_single_token<'a>(
             reason: "linker response file `@...` forbidden in sealed link plan",
         });
     }
+    if tok == "-Y" {
+        *pending = Some((ValueKind::YDirList, full_arg));
+        return Ok(());
+    }
     if PATH_VALUE_FLAGS.contains(&tok) {
         *pending = Some((ValueKind::Path, full_arg));
         return Ok(());
@@ -200,40 +219,48 @@ fn audit_single_token<'a>(
         *pending = Some((ValueKind::RpathList, full_arg));
         return Ok(());
     }
-    if let Some(rest) = tok.strip_prefix("-R").or_else(|| tok.strip_prefix("-YP,")) {
+    if let Some(rest) = tok.strip_prefix("-R") {
         return audit_rpath_list(rest, full_arg);
+    }
+    if let Some(rest) = tok.strip_prefix("-Y") {
+        return audit_pending_value(ValueKind::YDirList, rest, full_arg);
     }
     for joined in JOINED_PATH_PREFIXES {
         if let Some(rest) = tok.strip_prefix(joined) {
             return audit_pending_value(ValueKind::Path, rest, full_arg);
         }
     }
-    if let Some((flag, val)) = tok.split_once('=')
-        && flag.starts_with('-')
-        && !flag.contains(['/', '\\', ':'])
-    {
-        if matches!(
-            flag,
-            "-rpath" | "--rpath" | "--just-symbols" | "-rpath-link" | "--rpath-link"
-        ) {
-            return audit_rpath_list(val, full_arg);
+    if let Some((flag, val)) = tok.split_once('=') {
+        if !flag.starts_with('-') {
+            return Err(FfiCallError::HostPathLeak {
+                arg: full_arg.to_owned(),
+                reason: "bare non-option linker token containing `=` forbidden in sealed link plan",
+            });
         }
-        return audit_pending_value(ValueKind::Path, val, full_arg);
+        if !flag.contains(['/', '\\', ':']) {
+            if RPATH_VALUE_FLAGS.contains(&flag) {
+                return audit_rpath_list(val, full_arg);
+            }
+            return audit_pending_value(ValueKind::Path, val, full_arg);
+        }
     }
     check_host_path_token(tok, full_arg)?;
-    if tok.starts_with('-') {
-        audit_token_pieces(tok, full_arg)?;
-    }
-    Ok(())
+    audit_token_pieces(tok, full_arg)
 }
 
-/// Defense-in-depth audit splitting compound option payloads on `=`, `,`, and `:`
-/// while checking Windows drive prefixes per `=`/`,` piece before `:` splitting
+/// Defense-in-depth audit splitting compound payloads on `=`, `,`, `;`, and `:`
+/// while checking Windows drive prefixes per `=`/`,`/`;` piece before `:` splitting
 /// (preventing false positives on colon-separated system paths like `/usr/lib/a:/usr/lib/b`).
 fn audit_token_pieces(raw: &str, full_arg: &str) -> Result<(), FfiCallError> {
-    for piece in raw.split(['=', ',']) {
+    for piece in raw.split(['=', ',', ';']) {
         if piece.is_empty() {
             continue;
+        }
+        if piece.contains('\\') {
+            return Err(FfiCallError::HostPathLeak {
+                arg: full_arg.to_owned(),
+                reason: "backslash path separator forbidden in link plan",
+            });
         }
         if contains_windows_drive_path(piece) {
             return Err(FfiCallError::HostPathLeak {
@@ -325,6 +352,12 @@ pub(super) fn check_host_path_token(path: &str, full_arg: &str) -> Result<(), Ff
             reason: "empty or root-only sysroot-prefixed linker path forbidden",
         });
     }
+    if cleaned.contains('\\') {
+        return Err(FfiCallError::HostPathLeak {
+            arg: full_arg.to_owned(),
+            reason: "backslash path separator forbidden in link plan",
+        });
+    }
     if contains_windows_drive_path(cleaned) {
         return Err(FfiCallError::HostPathLeak {
             arg: full_arg.to_owned(),
@@ -347,6 +380,9 @@ pub(super) fn check_host_path_token(path: &str, full_arg: &str) -> Result<(), Ff
 }
 
 fn is_allowed_system_lib_path(path: &str) -> bool {
+    if path.contains([';', ',', '=', ':', '\\']) {
+        return false;
+    }
     const ALLOWED: &[&str] = &["/lib", "/lib64", "/usr/lib", "/usr/lib64"];
     ALLOWED.iter().any(|&prefix| {
         path == prefix
@@ -366,13 +402,19 @@ fn contains_windows_drive_path(raw: &str) -> bool {
         return false;
     }
     for i in 0..=(bytes.len() - 3) {
-        let at_boundary = i == 0 || bytes[i - 1] == b':';
-        if at_boundary
-            && bytes[i].is_ascii_alphabetic()
-            && bytes[i + 1] == b':'
-            && matches!(bytes[i + 2], b'\\' | b'/')
-        {
-            return true;
+        if bytes[i].is_ascii_alphabetic() && bytes[i + 1] == b':' {
+            if bytes[i + 2] == b'\\' {
+                return true;
+            }
+            if bytes[i + 2] == b'/' {
+                let at_boundary = i == 0 || bytes[i - 1] == b':';
+                let joined_flag_drive = !raw[..i].contains(['/', ':'])
+                    && !raw.starts_with("$ORIGIN:")
+                    && !raw.starts_with("${ORIGIN}:");
+                if at_boundary || joined_flag_drive {
+                    return true;
+                }
+            }
         }
     }
     false

@@ -4,25 +4,128 @@
 
 use std::collections::BTreeSet;
 
+use super::charset::CharSet256;
 use super::error::GrammarVerifyError;
 use super::ir::{GExpr, GExprId, RepeatKind, UserGrammarSpec};
-use super::verify::RuleIndex;
+use super::verify::{RuleIndex, tail_first_set};
 
 /// Left-recursion analysis summary: `(scc_index_per_rule, sorted_scc_rule_names)`.
 pub(super) type LrSccResult = (Vec<Option<usize>>, Vec<Vec<String>>);
+
+/// Precomputed rule-dependency SCC condensation and per-rule post-order expression lists
+/// enabling strictly `O(V + E)` bottom-up and top-down dataflow analyses.
+pub(super) struct RuleGraph {
+    /// SCCs in reverse topological order (callees before callers).
+    pub(super) sccs: Vec<Vec<usize>>,
+    /// SCC index for each rule.
+    pub(super) scc_of_rule: Vec<usize>,
+    /// `true` iff `sccs[ci]` contains a cycle (size > 1 or self-loop).
+    pub(super) scc_cyclic: Vec<bool>,
+    /// Bottom-up post-order expression IDs for each rule's body.
+    pub(super) rule_exprs: Vec<Vec<GExprId>>,
+}
+
+/// Builds the rule-dependency SCC condensation and per-rule post-order tables in `O(V + E)`.
+pub(super) fn build_rule_graph(spec: &UserGrammarSpec, index: &RuleIndex) -> RuleGraph {
+    let n = spec.rules.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut rule_exprs: Vec<Vec<GExprId>> = vec![Vec::new(); n];
+    for (ri, rule) in spec.rules.iter().enumerate() {
+        collect_rule_postorder(spec, index, rule.body, &mut adj[ri], &mut rule_exprs[ri]);
+    }
+    let sccs = tarjan_sccs_iterative(&adj);
+    let mut scc_of_rule = vec![0usize; n];
+    let mut scc_cyclic = Vec::with_capacity(sccs.len());
+    for (ci, comp) in sccs.iter().enumerate() {
+        for &r in comp {
+            scc_of_rule[r] = ci;
+        }
+        scc_cyclic.push(comp.len() > 1 || (comp.len() == 1 && adj[comp[0]].contains(&comp[0])));
+    }
+    RuleGraph {
+        sccs,
+        scc_of_rule,
+        scc_cyclic,
+        rule_exprs,
+    }
+}
+
+fn collect_rule_postorder(
+    spec: &UserGrammarSpec,
+    index: &RuleIndex,
+    body: GExprId,
+    deps_out: &mut Vec<usize>,
+    exprs_out: &mut Vec<GExprId>,
+) {
+    let mut seen_deps = BTreeSet::new();
+    let mut stack = vec![(body, false)];
+    while let Some((id, ready)) = stack.pop() {
+        if ready {
+            exprs_out.push(id);
+            continue;
+        }
+        stack.push((id, true));
+        match &spec.exprs[id.0 as usize] {
+            GExpr::Choice { start, len } | GExpr::Seq { start, len } => {
+                for &c in spec.child_slice(*start, *len).iter().rev() {
+                    stack.push((c, false));
+                }
+            }
+            GExpr::Item { primary, sep, .. } => {
+                if let Some(s) = sep {
+                    stack.push((*s, false));
+                }
+                stack.push((*primary, false));
+            }
+            GExpr::RuleRef(sym) => {
+                if let Some(target) = index.lookup(*sym)
+                    && seen_deps.insert(target)
+                {
+                    deps_out.push(target);
+                }
+            }
+            GExpr::Literal(_) | GExpr::BytesLit(_) | GExpr::CharClass(_) | GExpr::Scalar(_) => {}
+        }
+    }
+}
+
+/// Runs a bottom-up monotone rule transfer over SCCs in topological order
+/// (1 pass per acyclic rule; local fixpoint only within cyclic SCCs).
+pub(super) fn run_scc_bottom_up(graph: &RuleGraph, mut step_rule: impl FnMut(usize) -> bool) {
+    for (ci, scc) in graph.sccs.iter().enumerate() {
+        if !graph.scc_cyclic[ci] {
+            for &ri in scc {
+                let _ = step_rule(ri);
+            }
+            continue;
+        }
+        loop {
+            let mut changed = false;
+            for &ri in scc {
+                if step_rule(ri) {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+}
 
 /// Verifies all left-recursive cycles are guarded (productive and consuming).
 pub(super) fn verify_left_recursion(
     spec: &UserGrammarSpec,
     index: &RuleIndex,
+    graph: &RuleGraph,
     expr_null: &[bool],
 ) -> Result<LrSccResult, GrammarVerifyError> {
     let n = spec.rules.len();
     let mut left_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut zero_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (ri, rule) in spec.rules.iter().enumerate() {
-        collect_left_edges(spec, index, expr_null, rule.body, &mut left_adj[ri]);
-        collect_zero_suffix_left_edges(spec, index, expr_null, rule.body, &mut zero_adj[ri]);
+        collect_left_edges(spec, index, expr_null, rule.body, false, &mut left_adj[ri]);
+        collect_left_edges(spec, index, expr_null, rule.body, true, &mut zero_adj[ri]);
     }
     let sccs = tarjan_sccs_iterative(&left_adj);
     let zero_sccs = tarjan_sccs_iterative(&zero_adj);
@@ -38,7 +141,7 @@ pub(super) fn verify_left_recursion(
         }
     }
 
-    let productive = compute_productive_rules(spec, index);
+    let productive = compute_productive_rules(spec, index, graph);
     let mut lr_scc_of_rule = vec![None; n];
     let mut lr_sccs = Vec::new();
     for comp in sccs {
@@ -68,18 +171,27 @@ fn collect_left_edges(
     index: &RuleIndex,
     expr_null: &[bool],
     root: GExprId,
+    zero_suffix_only: bool,
     out: &mut Vec<usize>,
 ) {
     let mut seen = BTreeSet::new();
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
         match &spec.exprs[id.0 as usize] {
-            GExpr::Choice { start, len } => {
-                stack.extend_from_slice(spec.child_slice(*start, *len));
-            }
+            GExpr::Choice { start, len } => stack.extend_from_slice(spec.child_slice(*start, *len)),
             GExpr::Seq { start, len } => {
-                for &c in spec.child_slice(*start, *len) {
-                    stack.push(c);
+                let kids = spec.child_slice(*start, *len);
+                let min_i = if zero_suffix_only {
+                    kids.iter()
+                        .rposition(|k| !expr_null[k.0 as usize])
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                for (i, &c) in kids.iter().enumerate() {
+                    if i >= min_i {
+                        stack.push(c);
+                    }
                     if !expr_null[c.0 as usize] {
                         break;
                     }
@@ -98,61 +210,24 @@ fn collect_left_edges(
     }
 }
 
-fn collect_zero_suffix_left_edges(
+fn compute_productive_rules(
     spec: &UserGrammarSpec,
     index: &RuleIndex,
-    expr_null: &[bool],
-    root: GExprId,
-    out: &mut Vec<usize>,
-) {
-    let mut seen = BTreeSet::new();
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        match &spec.exprs[id.0 as usize] {
-            GExpr::Choice { start, len } => {
-                stack.extend_from_slice(spec.child_slice(*start, *len));
-            }
-            GExpr::Seq { start, len } => {
-                let kids = spec.child_slice(*start, *len);
-                let mut prefix_null = true;
-                for (i, &c) in kids.iter().enumerate() {
-                    if !prefix_null {
-                        break;
-                    }
-                    if kids[i + 1..].iter().all(|k| expr_null[k.0 as usize]) {
-                        stack.push(c);
-                    }
-                    prefix_null = expr_null[c.0 as usize];
-                }
-            }
-            GExpr::Item { primary, .. } => stack.push(*primary),
-            GExpr::RuleRef(sym) => {
-                if let Some(target) = index.lookup(*sym)
-                    && seen.insert(target)
-                {
-                    out.push(target);
-                }
-            }
-            GExpr::Literal(_) | GExpr::BytesLit(_) | GExpr::CharClass(_) | GExpr::Scalar(_) => {}
-        }
-    }
-}
-
-fn compute_productive_rules(spec: &UserGrammarSpec, index: &RuleIndex) -> Vec<bool> {
+    graph: &RuleGraph,
+) -> Vec<bool> {
     let mut rule_prod = vec![false; spec.rules.len()];
     let mut expr_prod = vec![false; spec.exprs.len()];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (ei, expr) in spec.exprs.iter().enumerate() {
+    run_scc_bottom_up(graph, |ri| {
+        for &id in &graph.rule_exprs[ri] {
+            let ei = id.0 as usize;
             if expr_prod[ei] {
                 continue;
             }
-            let p = match expr {
+            let p = match &spec.exprs[ei] {
                 GExpr::Literal(_) | GExpr::BytesLit(_) | GExpr::CharClass(_) | GExpr::Scalar(_) => {
                     true
                 }
-                GExpr::RuleRef(sym) => index.lookup(*sym).is_some_and(|ri| rule_prod[ri]),
+                GExpr::RuleRef(sym) => index.lookup(*sym).is_some_and(|r| rule_prod[r]),
                 GExpr::Choice { start, len } => spec
                     .child_slice(*start, *len)
                     .iter()
@@ -170,16 +245,13 @@ fn compute_productive_rules(spec: &UserGrammarSpec, index: &RuleIndex) -> Vec<bo
             };
             if p {
                 expr_prod[ei] = true;
-                changed = true;
             }
         }
-        for (ri, rule) in spec.rules.iter().enumerate() {
-            if !rule_prod[ri] && expr_prod[rule.body.0 as usize] {
-                rule_prod[ri] = true;
-                changed = true;
-            }
-        }
-    }
+        let next = expr_prod[spec.rules[ri].body.0 as usize];
+        let changed = !rule_prod[ri] && next;
+        rule_prod[ri] = next;
+        changed
+    });
     rule_prod
 }
 
@@ -291,11 +363,22 @@ pub(super) fn lr_alt_kids<'a>(
     alt: GExprId,
     scc: usize,
 ) -> Option<&'a [GExprId]> {
-    let t = match &spec.exprs[alt.0 as usize] {
-        GExpr::RuleRef(s) => index.lookup(*s).map_or(alt, |r| spec.rules[r].body),
-        GExpr::Item { primary, .. } => *primary,
-        _ => alt,
-    };
+    let mut t = alt;
+    for _ in 0..16 {
+        match spec.exprs[t.0 as usize] {
+            GExpr::RuleRef(s) => match index.lookup(s) {
+                Some(r) => t = spec.rules[r].body,
+                None => break,
+            },
+            GExpr::Item {
+                primary,
+                repeat: RepeatKind::One,
+                sep: None,
+                ..
+            } => t = primary,
+            _ => break,
+        }
+    }
     match spec.exprs[t.0 as usize] {
         GExpr::Seq { start, len } if len >= 2 => {
             let kids = spec.child_slice(start, len);
@@ -305,6 +388,84 @@ pub(super) fn lr_alt_kids<'a>(
         }
         _ => None,
     }
+}
+
+/// Computes the union of leading extension characters (`FIRST(suffix)`) for every
+/// left-recursive reference inside each LR SCC by walking left-prefix spines in `O(V + E)`.
+pub(super) fn compute_lr_ext_sets(
+    spec: &UserGrammarSpec,
+    index: &RuleIndex,
+    expr_null: &[bool],
+    expr_first: &[CharSet256],
+    lr_scc: &[Option<usize>],
+    scc_count: usize,
+) -> Vec<CharSet256> {
+    let mut lr_ext = vec![CharSet256::empty(); scc_count];
+    let mut stack: Vec<(GExprId, CharSet256)> = Vec::new();
+    for (ri, rule) in spec.rules.iter().enumerate() {
+        let Some(scc) = lr_scc[ri] else {
+            continue;
+        };
+        stack.clear();
+        stack.push((rule.body, CharSet256::empty()));
+        while let Some((id, suf)) = stack.pop() {
+            match spec.exprs[id.0 as usize] {
+                GExpr::RuleRef(sym) => {
+                    if let Some(t) = index.lookup(sym)
+                        && lr_scc[t] == Some(scc)
+                    {
+                        let _ = lr_ext[scc].union_with(suf);
+                    }
+                }
+                GExpr::Choice { start, len } => {
+                    for &c in spec.child_slice(start, len) {
+                        stack.push((c, suf));
+                    }
+                }
+                GExpr::Item {
+                    primary,
+                    repeat,
+                    sep,
+                    ..
+                } => {
+                    let mut psuf = suf;
+                    if let Some(s) = sep {
+                        let _ = psuf.union_with(expr_first[s.0 as usize]);
+                        if expr_null[s.0 as usize] {
+                            let _ = psuf.union_with(expr_first[primary.0 as usize]);
+                        }
+                    } else if matches!(repeat, RepeatKind::ZeroOrMore | RepeatKind::OneOrMore) {
+                        let _ = psuf.union_with(expr_first[primary.0 as usize]);
+                    }
+                    stack.push((primary, psuf));
+                }
+                GExpr::Seq { start, len } => {
+                    let kids = spec.child_slice(start, len);
+                    if let Some(stop) = kids
+                        .iter()
+                        .position(|k| !expr_null[k.0 as usize])
+                        .or_else(|| kids.len().checked_sub(1))
+                    {
+                        let (mut ksuf, tn) =
+                            tail_first_set(expr_null, expr_first, &kids[stop + 1..]);
+                        if tn {
+                            let _ = ksuf.union_with(suf);
+                        }
+                        for &kid in kids[..=stop].iter().rev() {
+                            stack.push((kid, ksuf));
+                            if expr_null[kid.0 as usize] {
+                                let _ = ksuf.union_with(expr_first[kid.0 as usize]);
+                            } else {
+                                ksuf = expr_first[kid.0 as usize];
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    lr_ext
 }
 
 /// Returns `true` if `id` or any descendant item carries a `with alt(...)` hint.

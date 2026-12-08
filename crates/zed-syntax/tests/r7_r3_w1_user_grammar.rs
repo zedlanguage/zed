@@ -211,19 +211,295 @@ fn u3_valid_disjoint_repeats_tokens_and_balanced_wrap_roundtrip() -> TestRes {
         let out = g_pref.serialize_text(&doc)?;
         assert!(documents_equal(&doc, &g_pref.parse_text("S", &out)?));
     }
-    // 4. Space-matching optional Token followed by disjoint delimiter stays accepted.
+    // 4. Delimited space-containing and `any`-containing Tokens remain accepted & round-trip even on `" "`.
     let sp_src = r#"
         type W = Utf8String matching grammar { alnum+ };
-        type Sp = Utf8String matching grammar { space+ };
-        type Ch = Utf8String matching grammar { any };
+        type Sp = Utf8String matching grammar { "[" space+ "]" };
+        type Ch = Utf8String matching grammar { "'" any "'" };
         struct AllText grammar { ("a" x: int b: bool) | ("ab" y: W s: Sp? ":" c: Ch with alt(w)) }
     "#;
     let g_sp = CompiledUserGrammar::compile(&parse_user_grammar_spec(sp_src)?)?;
-    let doc_sp = g_sp.parse_text("AllText", "ab foo9 : X")?;
-    let out_sp = g_sp.serialize_text(&doc_sp)?;
+    for sample in ["ab foo9 [ ] : 'X'", "ab foo9 [  ] : ' '", "ab foo9 : ' '"] {
+        let doc_sp = g_sp.parse_text("AllText", sample)?;
+        let out_sp = g_sp.serialize_text(&doc_sp)?;
+        assert!(documents_equal(
+            &doc_sp,
+            &g_sp.parse_text("AllText", &out_sp)?
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn r7_r4_u3_continuation_lr_ext_and_nullable_sep_regressions() -> TestRes {
+    // 1. Nullable `Choice` and separated `Item` continuation sets (`R7-R4-U3`).
+    let cont_src = r#"
+        type Opt = Utf8String matching grammar { "a" | "" };
+        type Num = Utf8String matching grammar { digit+ };
+        struct S1 grammar { o: Opt b: "b" }
+        struct S2 grammar { xs: Num* sep "," ";" }
+        struct S3 grammar { ys: Num+ sep "" ";" }
+    "#;
+    let rep = verify_user_grammar(&parse_user_grammar_spec(cont_src)?)?;
+    assert!(rep.rules[0].can_continue.contains_byte(b'a'));
+    let s2_body = rep.rules[2].can_continue;
+    let _ = s2_body;
+    let g_cont = CompiledUserGrammar::compile(&parse_user_grammar_spec(cont_src)?)?;
+    for (rule, sample) in [("S1", "b"), ("S1", "a b"), ("S2", ";"), ("S2", "1,2;")] {
+        let doc = g_cont.parse_text(rule, sample)?;
+        let out = g_cont.serialize_text(&doc)?;
+        assert!(documents_equal(&doc, &g_cont.parse_text(rule, &out)?));
+    }
+
+    // 2. Token LR rule `E = (E "+" digit) | digit` followed by `"+"` in StructPhrase
+    //    inserts canonical space via `lr_ext` in `can_continue` and round-trips bijectively!
+    let tok_lr_src = r#"
+        type E = Utf8String matching grammar { (E "+" digit) | digit };
+        struct S grammar { e: E "+" k: digit }
+    "#;
+    let tok_lr_rep = verify_user_grammar(&parse_user_grammar_spec(tok_lr_src)?)?;
+    assert!(tok_lr_rep.rules[0].can_continue.contains_byte(b'+'));
+    let g_tok_lr = CompiledUserGrammar::compile(&parse_user_grammar_spec(tok_lr_src)?)?;
+    let doc_tlr = g_tok_lr.parse_text("S", "1 + 2")?;
+    let out_tlr = g_tok_lr.serialize_text(&doc_tlr)?;
+    assert_eq!(out_tlr, "1 +2");
     assert!(documents_equal(
-        &doc_sp,
-        &g_sp.parse_text("AllText", &out_sp)?
+        &doc_tlr,
+        &g_tok_lr.parse_text("S", &out_tlr)?
     ));
+
+    // 3. StructPhrase LR rule followed by its own extension `"+"` (direct, indirect,
+    //    right-recursive `E "+" E`, or Token LR inside Token caller) MUST fail closed!
+    for (label, src) in [
+        (
+            "struct_lr_direct_follow",
+            r#"
+            type Num = Utf8String matching grammar { digit+ };
+            struct Add grammar { l: E "+" r: Num }
+            struct Lit grammar { n: Num }
+            type E = Add | Lit;
+            struct Wrap grammar { e: E "+" k: Num }
+            "#,
+        ),
+        (
+            "struct_lr_indirect_follow",
+            r#"
+            type Num = Utf8String matching grammar { digit+ };
+            struct Add grammar { l: E "+" r: Num }
+            struct Lit grammar { n: Num }
+            type E = Add | Lit;
+            struct Inner grammar { e: E }
+            struct Outer grammar { x: Inner "+" k: Num }
+            "#,
+        ),
+        (
+            "struct_lr_right_rec_ambiguous",
+            r#"
+            type Num = Utf8String matching grammar { digit+ };
+            struct Add grammar { l: E "+" r: E }
+            struct Lit grammar { n: Num }
+            type E = Add | Lit;
+            "#,
+        ),
+        (
+            "token_lr_inside_token_caller",
+            r#"
+            type E = Utf8String matching grammar { (E "+" digit) | digit };
+            type Bad = Utf8String matching grammar { E "+" digit };
+            "#,
+        ),
+        (
+            "struct_lr_int_minus_follow_clash",
+            r#"
+            struct Add grammar { l: E r: int }
+            struct Base grammar { "b" }
+            type E = Add | Base;
+            struct R grammar { e: E "-" n: int }
+            "#,
+        ),
+    ] {
+        assert_overlapping(src, label)?;
+    }
+
+    // 4. Nullable primary under `ZeroOrMore` with `sep` fails closed.
+    let null_sep_star = parse_user_grammar_spec(
+        r#"
+        type Opt = Utf8String matching grammar { "a"? };
+        struct S grammar { xs: Opt* sep "," }
+        "#,
+    )?;
+    assert!(matches!(
+        verify_user_grammar(&null_sep_star),
+        Err(GrammarVerifyError::NullableSeparatedList { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn r7_r4_u3_invertibility_whitespace_and_memo_capture_regressions() -> TestRes {
+    // 1. Variable separators & unroundtrippable captured groups fail closed.
+    for (label, src) in [
+        (
+            "var_sep_choice",
+            r#"struct S grammar { xs: int+ sep ("," | ";") }"#,
+        ),
+        (
+            "var_sep_ruleref",
+            r#"
+            type Sep = Utf8String matching grammar { "," | ";" };
+            struct S grammar { xs: int+ sep Sep }
+            "#,
+        ),
+        (
+            "nested_var_sep",
+            r#"struct S grammar { xs: (int+ sep ("," | ";"))? }"#,
+        ),
+        (
+            "captured_seq_with_inner_capture",
+            r#"struct S grammar { xs: ("(" a: int ")")* }"#,
+        ),
+        (
+            "captured_seq_literals",
+            r#"struct S grammar { k: ("a" "b") x: int }"#,
+        ),
+        ("nested_capture_item", r#"struct S grammar { x: (y: int) }"#),
+        (
+            "captured_non_token_choice",
+            r#"struct S grammar { k: (int | bool) }"#,
+        ),
+    ] {
+        let spec = parse_user_grammar_spec(src)?;
+        let res = verify_user_grammar(&spec);
+        assert!(
+            matches!(res, Err(GrammarVerifyError::UncapturedVariableItem { .. })),
+            "{label}: expected UncapturedVariableItem, got {res:?}"
+        );
+    }
+
+    // 2. Whitespace-starting item at Seq k>=1 or repeated/separated item in StructPhrase fails closed.
+    for (label, src) in [
+        (
+            "seq_k1_optional_space",
+            r#"
+            type Sp = Utf8String matching grammar { space+ };
+            struct S grammar { a: int s: Sp? ":" }
+            "#,
+        ),
+        (
+            "seq_k1_any",
+            r#"
+            type Ch = Utf8String matching grammar { any };
+            struct S grammar { ":" c: Ch }
+            "#,
+        ),
+        (
+            "repeat_primary_space",
+            r#"
+            type Ch = Utf8String matching grammar { any };
+            struct S grammar { xs: Ch* }
+            "#,
+        ),
+        (
+            "repeat_sep_space",
+            r#"struct S grammar { xs: int+ sep " " }"#,
+        ),
+    ] {
+        assert_overlapping(src, label)?;
+    }
+
+    // 3. Uncaptured memo entry later hit while capturing lazily materializes Token value.
+    let memo_tok_src = r#"
+        type T0 = Utf8String matching grammar { "a" "a" };
+        type T1 = Utf8String matching grammar { digit (T0 "-")? };
+        struct S3 grammar { f0: T1 f1: T0 }
+    "#;
+    let g_mt = CompiledUserGrammar::compile(&parse_user_grammar_spec(memo_tok_src)?)?;
+    let doc_mt = g_mt.parse_text("S3", "2aa")?;
+    let f1_id = doc_mt
+        .field_by_name(doc_mt.root, "f1")
+        .ok_or("missing f1 field")?;
+    assert_eq!(doc_mt.token_text(f1_id), Some("aa"));
+    let out_mt = g_mt.serialize_text(&doc_mt)?;
+    assert_eq!(out_mt, "2 aa");
+    assert!(documents_equal(&doc_mt, &g_mt.parse_text("S3", &out_mt)?));
+
+    // Token referencing a StructPhrase is NOT ws-delimited (`ws_tok == false`), so FOLLOW propagates.
+    assert_overlapping(
+        r#"
+        struct Inner grammar { a: "a" b: "a" }
+        type T1 = Utf8String matching grammar { digit (Inner "-")? };
+        struct S4 grammar { f0: T1 f1: Inner }
+        "#,
+        "token_referencing_struct_propagates_follow",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn r7_r4_u3_nested_lr_ext_spine_descent_regressions() -> TestRes {
+    // 1. Grouped left-recursive sequence `((E "+") digit) | digit` propagates `'+'` into
+    //    `can_continue[E]` so `struct S { e: E "+" d: digit }` round-trips bijectively!
+    let grouped_lr_src = r#"
+        type E = Utf8String matching grammar { ((E "+") digit) | digit };
+        struct S grammar { e: E "+" d: digit }
+    "#;
+    let rep = verify_user_grammar(&parse_user_grammar_spec(grouped_lr_src)?)?;
+    assert!(rep.rules[0].can_continue.contains_byte(b'+'));
+    let g = CompiledUserGrammar::compile(&parse_user_grammar_spec(grouped_lr_src)?)?;
+    let doc = g.parse_text("S", "1 + 2")?;
+    let out = g.serialize_text(&doc)?;
+    assert_eq!(out, "1 +2");
+    assert!(documents_equal(&doc, &g.parse_text("S", &out)?));
+
+    // 2. Unparseable token-in-token clash on grouped LR fails closed.
+    assert_overlapping(
+        r#"
+        type E = Utf8String matching grammar { ((E "+") digit) | digit };
+        type Bad = Utf8String matching grammar { E "+" digit };
+        "#,
+        "grouped_lr_token_follow_clash",
+    )?;
+
+    // 3. Nullable inner suffix `((E "+"?) digit) | digit` propagates BOTH `'+'` and `digit`.
+    let opt_suf_src = r#"
+        type E = Utf8String matching grammar { ((E "+"?) digit) | digit };
+        struct S grammar { e: E "+" d: digit }
+    "#;
+    let opt_rep = verify_user_grammar(&parse_user_grammar_spec(opt_suf_src)?)?;
+    assert!(opt_rep.rules[0].can_continue.contains_byte(b'+'));
+    assert!(opt_rep.rules[0].can_continue.contains_byte(b'0'));
+    assert!(opt_rep.rules[0].can_continue.contains_byte(b'9'));
+
+    // 4. Leading nullable child before LR ref and repeated/separated LR primaries propagate `LR_EXT`.
+    for (label, src) in [
+        (
+            "lr_leading_nullable_seq",
+            r#"
+            type E = Utf8String matching grammar { ("-"? E "+" digit) | digit };
+            type Bad = Utf8String matching grammar { E "+" digit };
+            "#,
+        ),
+        (
+            "lr_repeat_no_sep",
+            r#"
+            type E = Utf8String matching grammar { (E+ "!") | digit };
+            "#,
+        ),
+        (
+            "lr_repeat_with_sep",
+            r#"
+            type E = Utf8String matching grammar { ((E+ sep ",") "!") | digit };
+            "#,
+        ),
+        (
+            "lr_repeat_with_nullable_sep",
+            r#"
+            type OptC = Utf8String matching grammar { ","? };
+            type E = Utf8String matching grammar { ((E+ sep OptC) "!") | digit };
+            "#,
+        ),
+    ] {
+        assert_overlapping(src, label)?;
+    }
     Ok(())
 }

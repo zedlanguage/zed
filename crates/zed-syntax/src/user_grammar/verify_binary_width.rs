@@ -14,7 +14,7 @@ use super::verify::RuleIndex;
 pub(super) fn check_invertibility(
     spec: &UserGrammarSpec,
     _index: &RuleIndex,
-    _mode: GrammarMode,
+    mode: GrammarMode,
 ) -> Result<(), GrammarVerifyError> {
     for rule in &spec.rules {
         if !matches!(rule.kind, RuleKind::StructPhrase | RuleKind::BinaryStruct) {
@@ -24,10 +24,107 @@ pub(super) fn check_invertibility(
         match &spec.exprs[rule.body.0 as usize] {
             GExpr::Choice { start, len } => {
                 for &alt in spec.child_slice(*start, *len) {
-                    check_struct_seq_invertible(spec, rname, alt)?;
+                    check_struct_seq_invertible(spec, mode, rname, alt)?;
                 }
             }
-            _ => check_struct_seq_invertible(spec, rname, rule.body)?,
+            _ => check_struct_seq_invertible(spec, mode, rname, rule.body)?,
+        }
+    }
+    Ok(())
+}
+
+fn is_const_literal(spec: &UserGrammarSpec, mut id: GExprId) -> bool {
+    while let GExpr::Item {
+        capture: None,
+        primary,
+        repeat: RepeatKind::One,
+        sep: None,
+        ..
+    } = spec.exprs[id.0 as usize]
+    {
+        id = primary;
+    }
+    matches!(
+        spec.exprs[id.0 as usize],
+        GExpr::Literal(_) | GExpr::BytesLit(_)
+    )
+}
+
+fn is_pure_token_choice(spec: &UserGrammarSpec, root: GExprId) -> bool {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        match spec.exprs[id.0 as usize] {
+            GExpr::Literal(_) | GExpr::CharClass(_) => {}
+            GExpr::Item {
+                capture: None,
+                primary,
+                repeat: RepeatKind::One,
+                sep: None,
+                ..
+            } => stack.push(primary),
+            GExpr::Choice { start, len } => {
+                stack.extend_from_slice(spec.child_slice(start, len));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn check_captured_expr_invertible(
+    spec: &UserGrammarSpec,
+    mode: GrammarMode,
+    rname: &str,
+    root: GExprId,
+) -> Result<(), GrammarVerifyError> {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        match spec.exprs[id.0 as usize] {
+            GExpr::Item {
+                capture,
+                primary,
+                sep,
+                ..
+            } => {
+                if capture.is_some() {
+                    return Err(GrammarVerifyError::UncapturedVariableItem {
+                        rule: rname.to_owned(),
+                        item: describe_expr_short(spec, id),
+                    });
+                }
+                if let Some(s) = sep
+                    && !is_const_literal(spec, s)
+                {
+                    return Err(GrammarVerifyError::UncapturedVariableItem {
+                        rule: rname.to_owned(),
+                        item: describe_expr_short(spec, s),
+                    });
+                }
+                stack.push(primary);
+            }
+            GExpr::Seq { .. } if mode == GrammarMode::Text => {
+                return Err(GrammarVerifyError::UncapturedVariableItem {
+                    rule: rname.to_owned(),
+                    item: describe_expr_short(spec, id),
+                });
+            }
+            GExpr::Seq { start, len } => {
+                stack.extend_from_slice(spec.child_slice(start, len));
+            }
+            GExpr::Choice { start, len } => {
+                if mode == GrammarMode::Text && !is_pure_token_choice(spec, id) {
+                    return Err(GrammarVerifyError::UncapturedVariableItem {
+                        rule: rname.to_owned(),
+                        item: describe_expr_short(spec, id),
+                    });
+                }
+                stack.extend_from_slice(spec.child_slice(start, len));
+            }
+            GExpr::Literal(_)
+            | GExpr::BytesLit(_)
+            | GExpr::CharClass(_)
+            | GExpr::Scalar(_)
+            | GExpr::RuleRef(_) => {}
         }
     }
     Ok(())
@@ -35,6 +132,7 @@ pub(super) fn check_invertibility(
 
 fn check_struct_seq_invertible(
     spec: &UserGrammarSpec,
+    mode: GrammarMode,
     rname: &str,
     mut seq_id: GExprId,
 ) -> Result<(), GrammarVerifyError> {
@@ -75,6 +173,15 @@ fn check_struct_seq_invertible(
                     field: spec.sym_str(*field_sym).to_owned(),
                 });
             }
+            if let Some(sep_id) = *sep
+                && !is_const_literal(spec, sep_id)
+            {
+                return Err(GrammarVerifyError::UncapturedVariableItem {
+                    rule: rname.to_owned(),
+                    item: describe_expr_short(spec, sep_id),
+                });
+            }
+            check_captured_expr_invertible(spec, mode, rname, *primary)?;
             continue;
         }
         let is_const = *repeat == RepeatKind::One

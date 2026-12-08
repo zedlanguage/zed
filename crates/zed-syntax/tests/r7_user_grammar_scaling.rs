@@ -14,7 +14,8 @@ use zed_benchkit::{
     WorkExpectation, black_box, check_scaling,
 };
 use zed_syntax::user_grammar::{
-    CompiledUserGrammar, compile_corpus_json_grammar, parse_user_grammar_spec,
+    CompiledUserGrammar, UserGrammarSpec, compile_corpus_json_grammar, parse_user_grammar_spec,
+    verify_user_grammar,
 };
 
 #[global_allocator]
@@ -412,5 +413,58 @@ fn negative_controls_prove_every_scaling_and_bytes_check_can_fail() -> TestRes {
             .assert_bytes(BytesExpectation::ExpectZero)
             .is_err()
     );
+    Ok(())
+}
+
+fn build_rule_chain_spec(n: usize, reverse: bool) -> Option<UserGrammarSpec> {
+    let half = (n / 2).max(2);
+    let mut decls = Vec::with_capacity(half * 2 + 1);
+    decls.push(String::from("struct Root grammar { a: R0 \";\" }\n"));
+    for i in 0..half {
+        if i + 1 < half {
+            decls.push(format!("struct R{i} grammar {{ x: R{} }}\n", i + 1));
+        } else {
+            decls.push(format!("struct R{i} grammar {{ x: T0 }}\n"));
+        }
+    }
+    for i in 0..half {
+        if i + 1 < half {
+            decls.push(format!(
+                "type T{i} = Utf8String matching grammar {{ T{} }};\n",
+                i + 1
+            ));
+        } else {
+            decls.push(format!(
+                "type T{i} = Utf8String matching grammar {{ digit+ }};\n"
+            ));
+        }
+    }
+    if reverse {
+        decls.reverse();
+    }
+    let src: String = decls.concat();
+    parse_user_grammar_spec(&src).ok()
+}
+
+#[test]
+fn verify_rule_chain_forward_and_reverse_linear_scaling() -> TestRes {
+    for (name, reverse) in [
+        ("user_grammar_verify_rule_chain_forward_128_to_1024", false),
+        ("user_grammar_verify_rule_chain_reverse_128_to_1024", true),
+    ] {
+        let probe = build_rule_chain_spec(32, reverse).ok_or("chain spec parse failed")?;
+        assert!(verify_user_grammar(&probe).is_ok());
+        let report = check_scaling(
+            name,
+            128,
+            RUNS,
+            |n| build_rule_chain_spec(n, reverse),
+            |spec| {
+                spec.as_ref()
+                    .and_then(|s| verify_user_grammar(black_box(s)).ok())
+            },
+        )?;
+        assert_linear_report(&report)?;
+    }
     Ok(())
 }

@@ -10,11 +10,14 @@ use zed_intern::SymId;
 use super::charset::CharSet256;
 use super::error::GrammarVerifyError;
 use super::ir::{
-    GExpr, GrammarFacet, GrammarMode, RelationalConstraint, RepeatKind, RuleKind, UserGrammarSpec,
+    CharClass, GExpr, GExprId, GrammarFacet, GrammarMode, RelationalConstraint, RepeatKind,
+    RuleKind, UserGrammarSpec,
 };
 use super::verify_binary::{analyze_binary_layouts, check_invertibility};
-use super::verify_disjoint::check_emission_disjointness;
-use super::verify_lr::verify_left_recursion;
+use super::verify_disjoint::{DisjointCtx, check_emission_disjointness};
+use super::verify_lr::{
+    RuleGraph, build_rule_graph, compute_lr_ext_sets, run_scc_bottom_up, verify_left_recursion,
+};
 use super::verify_sets::{compute_continuation_sets, compute_first_sets, compute_follow_sets};
 
 /// Verified per-rule static summary produced by [`verify_user_grammar`].
@@ -78,23 +81,45 @@ pub fn verify_user_grammar(
     let index = build_rule_index(spec)?;
     check_undefined_refs(spec, &index)?;
     let mode = verify_strict_mode(spec)?;
-    let (rule_nullable, expr_nullable) = compute_nullability(spec, &index)?;
+    let graph = build_rule_graph(spec, &index);
+    let (rule_nullable, expr_nullable) = compute_nullability(spec, &index, &graph)?;
     let (lr_scc_of_rule, left_recursive_sccs) =
-        verify_left_recursion(spec, &index, &expr_nullable)?;
+        verify_left_recursion(spec, &index, &graph, &expr_nullable)?;
     check_invertibility(spec, &index, mode)?;
     let (fixed_widths, constraints) = analyze_binary_layouts(spec, &index, mode)?;
-    let (rule_first, expr_first) = compute_first_sets(spec, &index, &expr_nullable);
-    let (rule_cont, expr_cont) =
-        compute_continuation_sets(spec, &index, &expr_nullable, &expr_first);
-    let rule_follow = compute_follow_sets(spec, &index, &expr_nullable, &expr_first);
-    check_emission_disjointness(
+    let (rule_first, expr_first) = compute_first_sets(spec, &index, &graph, &expr_nullable);
+    let lr_ext = compute_lr_ext_sets(
         spec,
         &index,
-        mode,
         &expr_nullable,
         &expr_first,
-        &rule_follow,
         &lr_scc_of_rule,
+        left_recursive_sccs.len(),
+    );
+    let (rule_cont, expr_cont) = compute_continuation_sets(
+        spec,
+        &index,
+        &graph,
+        &expr_nullable,
+        &expr_first,
+        &lr_scc_of_rule,
+        &lr_ext,
+    );
+    let ws_tok = compute_ws_delimited_tokens(spec, &index, &graph, &expr_nullable);
+    let rule_follow =
+        compute_follow_sets(spec, &index, &graph, &expr_nullable, &expr_first, &ws_tok);
+    check_emission_disjointness(
+        mode,
+        &DisjointCtx {
+            spec,
+            index: &index,
+            expr_null: &expr_nullable,
+            expr_first: &expr_first,
+            lr_scc: &lr_scc_of_rule,
+            lr_ext: &lr_ext,
+            ws_tok: &ws_tok,
+        },
+        &rule_follow,
     )?;
 
     let rules = spec
@@ -259,25 +284,24 @@ fn verify_strict_mode(spec: &UserGrammarSpec) -> Result<GrammarMode, GrammarVeri
 fn compute_nullability(
     spec: &UserGrammarSpec,
     index: &RuleIndex,
+    graph: &RuleGraph,
 ) -> Result<(Vec<bool>, Vec<bool>), GrammarVerifyError> {
     let mut rule_null = vec![false; spec.rules.len()];
     let mut expr_null = vec![false; spec.exprs.len()];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (ei, expr) in spec.exprs.iter().enumerate() {
-            if !expr_null[ei] && eval_expr_nullable(spec, index, expr, &rule_null, &expr_null) {
+    run_scc_bottom_up(graph, |ri| {
+        for &id in &graph.rule_exprs[ri] {
+            let ei = id.0 as usize;
+            if !expr_null[ei]
+                && eval_expr_nullable(spec, index, &spec.exprs[ei], &rule_null, &expr_null)
+            {
                 expr_null[ei] = true;
-                changed = true;
             }
         }
-        for (ri, rule) in spec.rules.iter().enumerate() {
-            if !rule_null[ri] && expr_null[rule.body.0 as usize] {
-                rule_null[ri] = true;
-                changed = true;
-            }
-        }
-    }
+        let next = expr_null[spec.rules[ri].body.0 as usize];
+        let changed = !rule_null[ri] && next;
+        rule_null[ri] = next;
+        changed
+    });
     check_nullable_repetitions(spec, &expr_null)?;
     Ok((rule_null, expr_null))
 }
@@ -349,7 +373,10 @@ fn check_nullable_repetitions(
                     });
                     if !bounded {
                         if let Some(sep_id) = sep {
-                            if expr_null[primary.0 as usize] && expr_null[sep_id.0 as usize] {
+                            if expr_null[primary.0 as usize]
+                                && (expr_null[sep_id.0 as usize]
+                                    || *repeat == RepeatKind::ZeroOrMore)
+                            {
                                 return Err(GrammarVerifyError::NullableSeparatedList {
                                     rule: rname.to_owned(),
                                 });
@@ -376,4 +403,87 @@ fn check_nullable_repetitions(
         }
     }
     Ok(())
+}
+
+/// Computes `ws_tok[ri]` (`true` iff rule `ri` is a non-nullable, space-free `Token` rule)
+/// in strictly `O(V + E)` via bottom-up SCC-topological propagation.
+pub(super) fn compute_ws_delimited_tokens(
+    spec: &UserGrammarSpec,
+    index: &RuleIndex,
+    graph: &RuleGraph,
+    expr_null: &[bool],
+) -> Vec<bool> {
+    let mut rule_chars: Vec<Option<CharSet256>> = spec
+        .rules
+        .iter()
+        .map(|r| (r.kind == RuleKind::Token).then_some(CharSet256::empty()))
+        .collect();
+    let mut expr_chars: Vec<Option<CharSet256>> = vec![Some(CharSet256::empty()); spec.exprs.len()];
+    run_scc_bottom_up(graph, |ri| {
+        if spec.rules[ri].kind != RuleKind::Token {
+            return false;
+        }
+        for &id in &graph.rule_exprs[ri] {
+            expr_chars[id.0 as usize] = step_tok_chars(spec, index, id, &rule_chars, &expr_chars);
+        }
+        let next = expr_chars[spec.rules[ri].body.0 as usize];
+        let changed = rule_chars[ri] != next;
+        rule_chars[ri] = next;
+        changed
+    });
+    let sp = CharSet256::from_char_class(CharClass::Space);
+    spec.rules
+        .iter()
+        .enumerate()
+        .map(|(ri, r)| {
+            r.kind == RuleKind::Token
+                && !expr_null[r.body.0 as usize]
+                && rule_chars[ri].is_some_and(|c| !c.intersects(sp))
+        })
+        .collect()
+}
+
+fn step_tok_chars(
+    spec: &UserGrammarSpec,
+    index: &RuleIndex,
+    id: GExprId,
+    rule_chars: &[Option<CharSet256>],
+    expr_chars: &[Option<CharSet256>],
+) -> Option<CharSet256> {
+    let mut set = CharSet256::empty();
+    match &spec.exprs[id.0 as usize] {
+        GExpr::CharClass(cc) => _ = set.union_with(CharSet256::from_char_class(*cc)),
+        GExpr::Literal(s) => s.chars().for_each(|ch| set.insert_char(ch)),
+        GExpr::Choice { start, len } | GExpr::Seq { start, len } => {
+            for &c in spec.child_slice(*start, *len) {
+                let _ = set.union_with(expr_chars[c.0 as usize]?);
+            }
+        }
+        GExpr::Item { primary, sep, .. } => {
+            let _ = set.union_with(expr_chars[primary.0 as usize]?);
+            if let Some(s) = *sep {
+                let _ = set.union_with(expr_chars[s.0 as usize]?);
+            }
+        }
+        GExpr::RuleRef(sym) => return rule_chars[index.lookup(*sym)?],
+        GExpr::Scalar(_) | GExpr::BytesLit(_) => return None,
+    }
+    Some(set)
+}
+
+/// Computes the leading `FIRST` character set and nullability of a sequence tail.
+pub(super) fn tail_first_set(
+    expr_null: &[bool],
+    expr_first: &[CharSet256],
+    tail: &[GExprId],
+) -> (CharSet256, bool) {
+    let (mut set, mut nullable) = (CharSet256::empty(), true);
+    for &c in tail {
+        let _ = set.union_with(expr_first[c.0 as usize]);
+        if !expr_null[c.0 as usize] {
+            nullable = false;
+            break;
+        }
+    }
+    (set, nullable)
 }

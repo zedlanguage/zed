@@ -10,7 +10,6 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 
 use zed_ds::{DiGraphBuilder, Id, NodeId, tarjan_scc};
 use zed_hash::{Digest, Domain, Hasher};
@@ -164,13 +163,12 @@ pub(crate) fn extract_disjoint_once_batch(
     dag: &CompileDag,
     status: &[NodeStatus],
     pe_dirty_preds: &[u32],
-    ready_pe_q: &mut BinaryHeap<ReadyQueueEntry>,
-    ready_check_q: &mut BinaryHeap<ReadyQueueEntry>,
+    ready_pe_q: &mut Vec<ReadyQueueEntry>,
+    ready_check_q: &mut Vec<ReadyQueueEntry>,
 ) -> Option<DisjointOnceBatch> {
     let mut pe_items = Vec::new();
-    while let Some(Reverse((rank, key))) = ready_pe_q.pop() {
-        let idx = key.node_id.index();
-        if status.get(idx) == Some(&NodeStatus::InReadyPe) {
+    for Reverse((rank, key)) in ready_pe_q.drain(..) {
+        if status.get(key.node_id.index()) == Some(&NodeStatus::InReadyPe) {
             pe_items.push(ReadyConeItem {
                 key,
                 rank,
@@ -179,53 +177,113 @@ pub(crate) fn extract_disjoint_once_batch(
         }
     }
     if !pe_items.is_empty() {
-        pe_items.sort_unstable_by_key(|item| item.key);
+        sort_by_canonical_key(&mut pe_items, |item| item.key);
         pe_items.dedup_by_key(|item| item.key.node_id);
         return Some(DisjointOnceBatch {
             is_pe_batch: true,
             items: pe_items,
         });
     }
+    extract_ready_check_batch(dag, status, pe_dirty_preds, ready_check_q)
+}
 
-    let mut check_items = Vec::new();
+fn extract_ready_check_batch(
+    dag: &CompileDag,
+    status: &[NodeStatus],
+    pe_dirty_preds: &[u32],
+    ready_check_q: &mut Vec<ReadyQueueEntry>,
+) -> Option<DisjointOnceBatch> {
+    let mut ready = Vec::new();
     let mut deferred = Vec::new();
-    while let Some(Reverse((rank, key))) = ready_check_q.pop() {
+    for entry @ Reverse((rank, key)) in ready_check_q.drain(..) {
         let idx = key.node_id.index();
         if status.get(idx) != Some(&NodeStatus::InReadyCheck) {
             continue;
         }
         if pe_dirty_preds.get(idx).copied().unwrap_or(0) > 0 {
-            deferred.push(Reverse((rank, key)));
+            deferred.push(entry);
             continue;
         }
-        let is_once = dag
-            .node(key.node_id)
-            .is_none_or(|nd| nd.kind.class() == NodeClass::Once);
-        if is_once || check_items.is_empty() {
-            check_items.push(ReadyConeItem {
-                key,
-                rank,
-                is_pe: false,
-            });
-            if !is_once {
-                break;
+        ready.push(ReadyConeItem {
+            key,
+            rank,
+            is_pe: false,
+        });
+    }
+    ready_check_q.extend(deferred);
+    let best = ready.iter().min_by_key(|it| (it.rank, it.key)).copied()?;
+    let is_once = |item: &ReadyConeItem| {
+        dag.node(item.key.node_id)
+            .is_none_or(|nd| nd.kind.class() == NodeClass::Once)
+    };
+    if !is_once(&best) {
+        for item in ready {
+            if item.key.node_id != best.key.node_id {
+                ready_check_q.push(Reverse((item.rank, item.key)));
             }
-        } else {
-            deferred.push(Reverse((rank, key)));
         }
+        return Some(DisjointOnceBatch {
+            is_pe_batch: false,
+            items: vec![best],
+        });
     }
-    for entry in deferred {
-        ready_check_q.push(entry);
-    }
-    if check_items.is_empty() {
-        return None;
-    }
-    check_items.sort_unstable_by_key(|item| item.key);
-    check_items.dedup_by_key(|item| item.key.node_id);
+    ready.retain(|item| {
+        if is_once(item) {
+            true
+        } else {
+            ready_check_q.push(Reverse((item.rank, item.key)));
+            false
+        }
+    });
+    sort_by_canonical_key(&mut ready, |item| item.key);
+    ready.dedup_by_key(|item| item.key.node_id);
     Some(DisjointOnceBatch {
         is_pe_batch: false,
-        items: check_items,
+        items: ready,
     })
+}
+
+fn sort_by_canonical_key<T: Copy>(items: &mut Vec<T>, key_of: impl Fn(T) -> CanonicalNodeKey) {
+    if items.len() <= 1 {
+        return;
+    }
+    let max_u = items.iter().map(|&x| key_of(x).unit_id).max().unwrap_or(0) as usize;
+    let nbuckets = max_u.saturating_add(1).saturating_mul(4);
+    if nbuckets > items.len().saturating_mul(2) {
+        items.sort_unstable_by_key(|&x| key_of(x));
+        return;
+    }
+    let bucket_of = |x: T| {
+        let k = key_of(x);
+        ((k.unit_id as usize) << 2) | ((k.def_id >> 30) as usize)
+    };
+    let mut counts = vec![0usize; nbuckets];
+    for &x in items.iter() {
+        counts[bucket_of(x)] += 1;
+    }
+    let mut starts = vec![0usize; nbuckets];
+    let mut acc = 0usize;
+    for (b, &c) in counts.iter().enumerate() {
+        starts[b] = acc;
+        acc += c;
+    }
+    let mut curs = starts.clone();
+    let mut out = vec![items[0]; items.len()];
+    for &x in items.iter() {
+        let b = bucket_of(x);
+        out[curs[b]] = x;
+        curs[b] += 1;
+    }
+    for b in 0..nbuckets {
+        let (lo, hi) = (starts[b], curs[b]);
+        if hi - lo > 1 {
+            out[lo..hi].sort_unstable_by_key(|&x| {
+                let k = key_of(x);
+                (k.def_id, k.node_id)
+            });
+        }
+    }
+    *items = out;
 }
 
 /// Computes canonical [`CanonicalNodeKey`]s for every node in `dag`.
@@ -311,7 +369,7 @@ pub(crate) fn compute_schedule_digest(
     cycles: &[CycleWitness],
 ) -> Digest {
     let mut order: Vec<usize> = (0..keys.len()).collect();
-    order.sort_unstable_by_key(|&i| keys[i]);
+    sort_by_canonical_key(&mut order, |i| keys[i]);
     let mut h = Hasher::new(Domain::Zir);
     h.write_bytes(DOM_INTERLEAVE_DAG_V1);
     h.write_u64(order.len() as u64);

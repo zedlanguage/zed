@@ -14,13 +14,15 @@ use zed_span::Span;
 use zed_verify::egraph_verify::{
     CertAcOp, CertBinOp, CertJustification, CertLawFlags, CertNode, CertPat, CertPatNode,
     CertRewriteSafety, CertRuleGuard, CertSort, CertStep, CertTermId, EGraphCert,
-    EGraphVerifyError, TraceOrderPreservationWitness, VerifiedCustomRule, VerifyPolicy,
-    VersionPreservationEntry, verify_egraph_cert, verify_egraph_cert_with_trace_order,
+    EGraphVerifyError, SELF_EQUAL_STEP, TraceOrderPreservationWitness, VerifiedCustomRule,
+    VerifyPolicy, VersionPreservationEntry, verify_egraph_cert,
+    verify_egraph_cert_with_trace_order,
 };
 use zed_verify::{Grade, TraceOrderCert};
 use zed_zir::{
-    ApplyTarget, ConstVal, DdgEdgeRank, EdgeFact, ModuleBuilder, ParamSpec, ValueDdgRank, ValueId,
-    VersionRank, ZirModule, ZirType, alpha_hash_module,
+    ApplyTarget, ConstVal, CpuTierSpec, DdgEdgeRank, EdgeFact, FuncId, IntrinsicId, IntrinsicTag,
+    ModuleBuilder, ParamSpec, TargetArch, TierVariantEntry, ValueDdgRank, ValueId, VersionRank,
+    ZirModule, ZirType, alpha_hash_module,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -562,5 +564,275 @@ fn trace_bind_rejects_f64_call_punned_through_int_bitand() -> TestRes {
         Err(EGraphVerifyError::ModuleBindingMismatch { .. }
             | EGraphVerifyError::SortMismatch { .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn u1_m3_non_root_bound_op_result_sort_kills_revert() -> TestRes {
+    let mut interner = Interner::new();
+    let pol_swap = swap_rule_policy();
+    let (bm, bt, bp) = build_int_to_f64_mod(&mut interner, false)?;
+    let (am, at, ap) = build_int_to_f64_mod(&mut interner, true)?;
+    let cert = EGraphCert::new(
+        vec![
+            CertNode::Var(0),
+            CertNode::Var(1),
+            CertNode::Op {
+                tag: TAG_H0,
+                args: vec![t(0), t(1)],
+            },
+            CertNode::Op {
+                tag: TAG_H0,
+                args: vec![t(1), t(0)],
+            },
+            CertNode::Op {
+                tag: TAG_H0,
+                args: vec![t(0), t(1)],
+            },
+            CertNode::Op {
+                tag: TAG_H0,
+                args: vec![t(1), t(0)],
+            },
+        ],
+        t(2),
+        t(3),
+        vec![
+            CertStep {
+                lhs: t(4),
+                rhs: t(5),
+                justification: CertJustification::Rule {
+                    rule_id: 502,
+                    forward: true,
+                    safety: CertRewriteSafety::SecretSafe,
+                },
+            },
+            CertStep {
+                lhs: t(2),
+                rhs: t(4),
+                justification: CertJustification::Congruence {
+                    child_proofs: vec![SELF_EQUAL_STEP, SELF_EQUAL_STEP],
+                },
+            },
+            CertStep {
+                lhs: t(5),
+                rhs: t(3),
+                justification: CertJustification::Congruence {
+                    child_proofs: vec![SELF_EQUAL_STEP, SELF_EQUAL_STEP],
+                },
+            },
+            CertStep {
+                lhs: t(2),
+                rhs: t(3),
+                justification: CertJustification::Chain {
+                    step_ids: vec![1, 0, 2],
+                },
+            },
+        ],
+    )
+    .with_trace_preservation(Some(make_witness(&bt, bp, &at, ap)));
+    assert!(matches!(
+        verify_egraph_cert_with_trace_order(&cert, &pol_swap, &bm, &bt, &am, &at, &interner),
+        Err(EGraphVerifyError::FloatTaintViolation {
+            step: 0,
+            lhs,
+            rhs,
+            ..
+        }) if lhs == t(4) && rhs == t(5)
+    ));
+    Ok(())
+}
+
+fn build_arg_mismatch_mod(
+    interner: &mut Interner,
+    swap_args: bool,
+) -> Result<(ZirModule, TraceOrderCert, ValueId), Box<dyn Error>> {
+    let sp = Span::synthetic();
+    let mut b = ModuleBuilder::new();
+    let (h_fid, h_body, _) = b.begin_function(
+        interner.intern("f64_to_int"),
+        &[
+            ParamSpec::typed(None, ZirType::F64),
+            ParamSpec::typed(None, ZirType::F64),
+        ],
+        false,
+        sp,
+    )?;
+    let (_, c0) = b.emit_const(
+        h_body,
+        ConstVal::Int(Int::from(0)),
+        EdgeFact::typed(ZirType::Int),
+        sp,
+    )?;
+    b.set_region_results(h_body, &[c0])?;
+    let (m_fid, m_body, mp) = b.begin_function(
+        interner.intern("main_arg_mismatch"),
+        &[
+            ParamSpec::typed(None, ZirType::Int),
+            ParamSpec::typed(None, ZirType::Int),
+        ],
+        true,
+        sp,
+    )?;
+    b.set_entry(m_fid);
+    let args = if swap_args {
+        [mp[1], mp[0]]
+    } else {
+        [mp[0], mp[1]]
+    };
+    let (_, out) = b.emit_apply(
+        m_body,
+        ApplyTarget::Direct(h_fid),
+        &args,
+        &[EdgeFact::typed(ZirType::Int)],
+        sp,
+    )?;
+    b.set_region_results(m_body, &[out[0]])?;
+    finish_with_rank(b, interner, mp[0])
+}
+
+#[test]
+fn u1_m4_bound_op_arg_sorts_mismatch_kills_revert() -> TestRes {
+    let mut interner = Interner::new();
+    let pol_swap = swap_rule_policy();
+    let (bm, bt, bp) = build_arg_mismatch_mod(&mut interner, false)?;
+    let (am, at, ap) = build_arg_mismatch_mod(&mut interner, true)?;
+    let cert = EGraphCert::new(
+        vec![
+            CertNode::Var(0),
+            CertNode::Var(1),
+            CertNode::Op {
+                tag: TAG_H0,
+                args: vec![t(0), t(1)],
+            },
+            CertNode::Op {
+                tag: TAG_H0,
+                args: vec![t(1), t(0)],
+            },
+        ],
+        t(2),
+        t(3),
+        vec![CertStep {
+            lhs: t(2),
+            rhs: t(3),
+            justification: CertJustification::Rule {
+                rule_id: 502,
+                forward: true,
+                safety: CertRewriteSafety::SecretSafe,
+            },
+        }],
+    )
+    .with_trace_preservation(Some(make_witness(&bt, bp, &at, ap)));
+    assert!(matches!(
+        verify_egraph_cert_with_trace_order(&cert, &pol_swap, &bm, &bt, &am, &at, &interner),
+        Err(EGraphVerifyError::SortMismatch { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn u1_m5_bound_root_sort_mismatch_kills_revert() -> TestRes {
+    let mut interner = Interner::new();
+    let sp = Span::synthetic();
+    let mut b = ModuleBuilder::new();
+    let int_two = [
+        ParamSpec::typed(None, ZirType::Int),
+        ParamSpec::typed(None, ZirType::Int),
+    ];
+    let (h_fid, h_body, hp) = b.begin_function(interner.intern("int_id"), &int_two, false, sp)?;
+    b.set_region_results(h_body, &[hp[0]])?;
+    let (m_fid, m_body, mp) =
+        b.begin_function(interner.intern("main_f64_decl"), &int_two, true, sp)?;
+    b.set_entry(m_fid);
+    let (_, out) = b.emit_apply(
+        m_body,
+        ApplyTarget::Direct(h_fid),
+        &[mp[0], mp[1]],
+        &[EdgeFact::typed(ZirType::F64)],
+        sp,
+    )?;
+    b.set_region_results(m_body, &[out[0]])?;
+    let (bm, bt, bp) = finish_with_rank(b, &interner, mp[0])?;
+    let refl = EGraphCert::new(
+        vec![
+            CertNode::Var(0),
+            CertNode::Var(1),
+            CertNode::Op {
+                tag: TAG_H0,
+                args: vec![t(0), t(1)],
+            },
+        ],
+        t(2),
+        t(2),
+        vec![CertStep {
+            lhs: t(2),
+            rhs: t(2),
+            justification: CertJustification::Reflexivity,
+        }],
+    )
+    .with_trace_preservation(Some(make_witness(&bt, bp, &bt, bp)));
+    assert!(matches!(
+        verify_egraph_cert_with_trace_order(
+            &refl,
+            &VerifyPolicy::strict_default(),
+            &bm,
+            &bt,
+            &bm,
+            &bt,
+            &interner
+        ),
+        Err(EGraphVerifyError::ModuleBindingMismatch { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn trace_bind_rejects_module_metadata_mutation() -> TestRes {
+    let mut interner = Interner::new();
+    let strict = VerifyPolicy::strict_default();
+    let (bm, bt, bp) = build_int_to_f64_mod(&mut interner, false)?;
+    let base_cert = EGraphCert::new(
+        vec![
+            CertNode::Var(0),
+            CertNode::Var(1),
+            CertNode::Op {
+                tag: TAG_H0,
+                args: vec![t(0), t(1)],
+            },
+        ],
+        t(2),
+        t(2),
+        vec![CertStep {
+            lhs: t(2),
+            rhs: t(2),
+            justification: CertJustification::Reflexivity,
+        }],
+    );
+    let mut am_cs = bm.clone();
+    am_cs.cryptosafe_funcs.push(FuncId(1));
+    let mut am_intr = bm.clone();
+    am_intr.intrinsics.push(IntrinsicTag {
+        func: FuncId(1),
+        id: IntrinsicId::BitPopcount,
+    });
+    let mut am_tier = bm.clone();
+    am_tier
+        .cpu_tiers
+        .push(CpuTierSpec::baseline(TargetArch::X86_64));
+    let mut am_var = bm.clone();
+    am_var.tier_variants.push(TierVariantEntry {
+        base_func: FuncId(1),
+        tier_idx: 0,
+        variant_func: FuncId(0),
+    });
+    for am in [am_cs, am_intr, am_tier, am_var] {
+        let at = TraceOrderCert::new(alpha_hash_module(&am, &interner)?, vec![], vec![], vec![]);
+        let cert = base_cert
+            .clone()
+            .with_trace_preservation(Some(make_witness(&bt, bp, &at, bp)));
+        assert!(matches!(
+            verify_egraph_cert_with_trace_order(&cert, &strict, &bm, &bt, &am, &at, &interner),
+            Err(EGraphVerifyError::ModuleBindingMismatch { .. })
+        ));
+    }
     Ok(())
 }

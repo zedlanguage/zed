@@ -9,7 +9,7 @@ use super::compile::UserRuleId;
 use super::engine::{EvalFrame, TextVm, VmStep};
 use super::engine_leaf::CaptureEvent;
 use super::ir::RuleKind;
-use super::memo::MATCH_MISMATCH;
+use super::memo::{MATCH_MISMATCH, VALUE_UNCAPTURED};
 use super::value::{ParsedField, ParsedNode, ParsedValueId};
 
 impl TextVm<'_> {
@@ -92,14 +92,14 @@ impl TextVm<'_> {
                 let val = if prev_capturing {
                     self.build_rule_value(rule, start_pos, end_pos, event_base)
                 } else {
-                    ParsedValueId(0)
+                    VALUE_UNCAPTURED
                 };
                 self.events.truncate(event_base);
                 (len, val)
             }
             None => {
                 self.events.truncate(event_base);
-                (MATCH_MISMATCH, ParsedValueId(0))
+                (MATCH_MISMATCH, VALUE_UNCAPTURED)
             }
         }
     }

@@ -14,7 +14,8 @@ use std::error::Error;
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
-    ThroughputReport, ThroughputUnit, black_box, check_scaling, check_scaling_fresh, keep,
+    ThroughputReport, ThroughputUnit, WorkExpectation, black_box, check_scaling,
+    check_scaling_fresh, keep,
 };
 use zed_codegen::OptLevel;
 use zed_codegen::approx_math::{
@@ -47,29 +48,32 @@ type TestRes = Result<(), Box<dyn Error>>;
 const RUNS: usize = 5;
 const O1_CAP: f64 = 1.5;
 
+const LINEAR_WORK: WorkExpectation = WorkExpectation::Linear { min_ratio: 4.0 };
+const O1_WORK: WorkExpectation = WorkExpectation::Sublinear { max_ratio: O1_CAP };
+
 fn assert_scaling_and_throughput(
     report: &ScalingReport,
+    work: WorkExpectation,
     bytes: BytesExpectation,
     max_work: f64,
     max_bytes: f64,
     tp: Option<(ThroughputUnit, u64, u64)>,
 ) -> TestRes {
+    report.assert_work(work)?;
     report.assert_bytes(bytes)?;
-    if !cfg!(debug_assertions) {
+    assert!(
+        report.work_ratio <= max_work,
+        "{}: work_ratio {:.2}x > {max_work:.2}x",
+        report.name,
+        report.work_ratio
+    );
+    if let Some(br) = report.bytes_ratio {
         assert!(
-            report.work_ratio <= max_work,
-            "{}: work_ratio {:.2}x > {max_work:.2}x",
+            br <= max_bytes,
+            "{}: bytes_ratio {:.2}x > {max_bytes:.2}x",
             report.name,
-            report.work_ratio
+            br
         );
-        if let Some(br) = report.bytes_ratio {
-            assert!(
-                br <= max_bytes,
-                "{}: bytes_ratio {:.2}x > {max_bytes:.2}x",
-                report.name,
-                br
-            );
-        }
     }
     if let Some((unit, c_small, c_large)) = tp {
         let tr = report.throughput(unit, c_small, c_large)?;
@@ -133,6 +137,7 @@ fn bench_simd_axpy() -> Result<ScalingReport, Box<dyn Error>> {
     )?;
     assert_scaling_and_throughput(
         &rep_simd,
+        LINEAR_WORK,
         BytesExpectation::ExpectZero,
         PREFERRED_RATIO,
         PREFERRED_RATIO,
@@ -177,6 +182,7 @@ fn bench_quant_i8_dot() -> TestRes {
     )?;
     assert_scaling_and_throughput(
         &rep_quant,
+        LINEAR_WORK,
         BytesExpectation::ExpectZero,
         PREFERRED_RATIO,
         PREFERRED_RATIO,
@@ -224,6 +230,7 @@ fn bench_approx_remez() -> TestRes {
     )?;
     assert_scaling_and_throughput(
         &rep_approx,
+        LINEAR_WORK,
         BytesExpectation::ExpectZero,
         PREFERRED_RATIO,
         PREFERRED_RATIO,
@@ -254,6 +261,7 @@ fn bench_place_and_rpc() -> TestRes {
     )?;
     assert_scaling_and_throughput(
         &rep_place,
+        LINEAR_WORK,
         BytesExpectation::MustAllocate,
         PREFERRED_RATIO,
         PREFERRED_RATIO,
@@ -271,6 +279,7 @@ fn bench_par_fork_and_dag(pf_cfg: &ForkPlanConfig) -> TestRes {
     )?;
     assert_scaling_and_throughput(
         &rep_pf_plan,
+        LINEAR_WORK,
         BytesExpectation::MustAllocate,
         PREFERRED_RATIO,
         PREFERRED_RATIO,
@@ -304,6 +313,7 @@ fn bench_par_fork_and_dag(pf_cfg: &ForkPlanConfig) -> TestRes {
     )?;
     assert_scaling_and_throughput(
         &rep_dag,
+        LINEAR_WORK,
         BytesExpectation::ExpectZero,
         PREFERRED_RATIO,
         PREFERRED_RATIO,
@@ -318,18 +328,31 @@ fn bench_o1_and_neg_controls(pf_cfg: &ForkPlanConfig, rep_simd: &ScalingReport) 
         "r7_classify_and_fastdiv_o1",
         64,
         RUNS,
-        |n| n as i64,
-        |&_n| {
+        |n| (0..n).map(|i| (i as i64) * 1000 - 33).collect::<Vec<i64>>(),
+        |table| {
             let mut acc = 0i64;
-            for i in 0..64i64 {
-                let (q, r) = fd7.eval_ref(black_box(i * 1000 - 33));
+            let stride = (table.len() / 64).max(1);
+            for k in 0..64usize {
+                let x = table[k * stride];
+                let (q, r) = fd7.eval_ref(black_box(x));
                 let m = classify_fork_mode(&[q_const, q_const], pf_cfg.target.tau_fork_us, false);
                 acc = acc.wrapping_add(q ^ r ^ (m as i64));
             }
             acc
         },
     )?;
-    assert_scaling_and_throughput(&rep_o1, BytesExpectation::ExpectZero, O1_CAP, O1_CAP, None)?;
+    assert_scaling_and_throughput(
+        &rep_o1,
+        O1_WORK,
+        BytesExpectation::ExpectZero,
+        O1_CAP,
+        O1_CAP,
+        None,
+    )?;
+
+    assert!(rep_simd.assert_work(O1_WORK).is_err());
+    assert!(rep_o1.assert_work(LINEAR_WORK).is_err());
+    assert!(rep_o1.assert_bytes(BytesExpectation::MustAllocate).is_err());
 
     let neg_quad = check_scaling(
         "r7_neg_ctrl_quadratic",

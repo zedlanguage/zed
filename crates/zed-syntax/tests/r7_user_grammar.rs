@@ -687,15 +687,16 @@ fn covers_all_binary_scalars_validation_errors_and_document_inequality() -> Test
     let choice_src = r#"
         type Id = Utf8String matching grammar { alpha alnum* };
         type Sp = Utf8String matching grammar { space+ };
+        type Ch = Utf8String matching grammar { "'" any "'" };
         struct Cmd grammar {
-            ("get" k: Id) | ("gossip" k: Id ":" m: any)
+            ("get" k: Id) | ("gossip" k: Id ":" m: Ch)
         }
     "#;
     let cg = CompiledUserGrammar::compile(&parse_user_grammar_spec(choice_src)?)?;
     let c0 = cg.parse_text("Cmd", "get abc1")?;
-    let c1 = cg.parse_text("Cmd", "gossip xyz9 : !")?;
+    let c1 = cg.parse_text("Cmd", "gossip xyz9 : '!'")?;
     assert_eq!(cg.serialize_text(&c0)?, "getabc1");
-    assert_eq!(cg.serialize_text(&c1)?, "gossipxyz9:!");
+    assert_eq!(cg.serialize_text(&c1)?, "gossipxyz9:'!'");
     assert!(!documents_equal(&c0, &c1));
     assert_eq!(c0.struct_fields(c0.root).len(), 1);
     assert!(c0.list_items(c0.root).is_empty());
@@ -913,7 +914,7 @@ fn disjointness_signed_bits_and_packrat_repeat_memo_regressions() -> TestRes {
     for non_pf in [
         "type Tok = Utf8String matching grammar { alpha+ }; struct Inner grammar { xs: Tok+ } struct ArmA grammar { p: Inner \":\" } struct ArmB grammar { p: Inner \"k\" \":\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
         "struct Inner grammar { head: \"a\" tail: \"b\"? } struct ArmA grammar { p: Inner \":\" } struct ArmB grammar { p: Inner \"b\" \":\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
-        "struct Inner grammar { mid: (\"a\" x: int) | (\"ab\" y: int with alt(ab_arm)) } struct ArmA grammar { p: Inner \":\" } struct ArmB grammar { p: Inner \";\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
+        "struct Inner grammar { (\"a\" x: int) | (\"ab\" y: int with alt(ab_arm)) } struct ArmA grammar { p: Inner \":\" } struct ArmB grammar { p: Inner \";\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
         "type WsTok = Utf8String matching grammar { (alpha | space)+ }; struct Inner grammar { t: WsTok } struct ArmA grammar { p: Inner \":\" } struct ArmB grammar { p: Inner \"k\" \":\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
         "type WsTok = Utf8String matching grammar { (alpha | space)+ }; struct ArmA grammar { t: WsTok \":\" } struct ArmB grammar { t: WsTok \"k\" \":\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
         "struct Rec grammar { (\"(\" r: Rec \")\") | \"0\" } struct ArmA grammar { x: Rec \":\" } struct ArmB grammar { x: Rec \";\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",

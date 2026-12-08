@@ -38,11 +38,9 @@ impl LoweredFuncDag {
     fn raw_digest(&self) -> Option<Digest> {
         compute_term_dag_digest(&self.raw_terms, self.raw_root)
     }
-
     fn flat_digest(&self) -> Option<Digest> {
         compute_term_dag_digest(&self.flat_terms, self.flat_root)
     }
-
     fn matches_digest(&self, target: Digest) -> bool {
         self.raw_digest() == Some(target) || self.flat_digest() == Some(target)
     }
@@ -61,10 +59,9 @@ fn zir_type_to_cert_sort(ty: &ZirType) -> Option<CertSort> {
 
 fn checked_val_sort(module: &ZirModule, vid: ValueId) -> Option<CertSort> {
     let fact = module.edge_facts.get(vid.0 as usize)?;
-    if fact.purity != Purity::Pure {
-        return None;
-    }
-    zir_type_to_cert_sort(&fact.ty)
+    (fact.purity == Purity::Pure)
+        .then(|| zir_type_to_cert_sort(&fact.ty))
+        .flatten()
 }
 
 fn push_node(terms: &mut Vec<CertNode>, node: CertNode) -> CertTermId {
@@ -241,8 +238,8 @@ fn lower_region_node(
             target: ApplyTarget::Direct(callee),
         } => {
             let ins = module.node_inputs(nid)?;
-            let mut r_args = Vec::with_capacity(ins.len());
-            let mut f_args = Vec::with_capacity(ins.len());
+            let (mut r_args, mut f_args) =
+                (Vec::with_capacity(ins.len()), Vec::with_capacity(ins.len()));
             for &iv in ins {
                 let &(ra, fa, _) = val_map.get(&iv)?;
                 r_args.push(ra);
@@ -416,9 +413,7 @@ fn lower_module_pair(
         .zip(after_module.funcs.iter_enumerated())
     {
         if bf.name != af.name || bf.exported != af.exported {
-            return Err(bind_err(
-                "function name or export visibility changed across rewrite",
-            ));
+            return Err(bind_err("function name or export visibility changed"));
         }
         let (Some(breg), Some(areg)) = (
             before_module.regions.get(bf.body),
@@ -430,14 +425,10 @@ fn lower_module_pair(
             lower_region_to_cert_dag(before_module, breg),
             lower_region_to_cert_dag(after_module, areg),
         ) else {
-            return Err(bind_err(
-                "function body could not be lowered to pure CertNode DAG",
-            ));
+            return Err(bind_err("function body cannot lower to pure CertNode DAG"));
         };
         if b_dag.param_sorts != a_dag.param_sorts || b_dag.result_sort != a_dag.result_sort {
-            return Err(bind_err(
-                "function parameter or result sorts changed across rewrite",
-            ));
+            return Err(bind_err("function parameter or result sorts changed"));
         }
         if let Some(tag) = TAG_APPLY_BASE.checked_add(fid.0) {
             op_sigs.insert(tag, (b_dag.param_sorts.clone(), b_dag.result_sort));
@@ -459,10 +450,12 @@ pub(crate) fn verify_module_cert_binding(
 ) -> Result<EGraphVerifyReport, EGraphVerifyError> {
     if before_module.funcs.len() != after_module.funcs.len()
         || before_module.entry != after_module.entry
+        || before_module.cryptosafe_funcs != after_module.cryptosafe_funcs
+        || before_module.intrinsics != after_module.intrinsics
+        || before_module.cpu_tiers != after_module.cpu_tiers
+        || before_module.tier_variants != after_module.tier_variants
     {
-        return Err(bind_err(
-            "before and after modules differ in function count or entry point",
-        ));
+        return Err(bind_err("modules differ in functions, entry, or metadata"));
     }
     let (init_d, fin_d) = (egraph.initial_term_digest, egraph.final_term_digest);
     let (lowered, op_sigs) = lower_module_pair(before_module, after_module)?;
@@ -474,27 +467,20 @@ pub(crate) fn verify_module_cert_binding(
             if same {
                 continue;
             }
-            return Err(bind_err(
-                "rewritten function does not match cert initial_root/final_root",
-            ));
+            return Err(bind_err("rewritten function mismatches cert endpoints"));
         };
         if !check_var_sorts_against_params(cert, &b_dag.param_sorts) {
             if same {
                 continue;
             }
-            return Err(bind_err(
-                "cert var_sorts disagrees with rewritten function parameter types",
-            ));
+            return Err(bind_err("cert var_sorts disagrees with function params"));
         }
-        let rev = reverify_cert_bound(cert, policy, &b_dag.param_sorts, &op_sigs, root_sort);
-        match rev {
+        match reverify_cert_bound(cert, policy, &b_dag.param_sorts, &op_sigs, root_sort) {
             Ok(rep) => matched_report = Some(rep),
             Err(_) if same => {}
             Err(err) => return Err(err),
         }
     }
 
-    matched_report.ok_or_else(|| {
-        bind_err("no function in (before_module, after_module) binds cert endpoints")
-    })
+    matched_report.ok_or_else(|| bind_err("no function binds cert endpoints"))
 }

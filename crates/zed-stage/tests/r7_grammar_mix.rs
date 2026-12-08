@@ -268,8 +268,8 @@ fn stages_all_char_classes_scalars_facets_and_progressive_budget_limits() -> Tes
     // Rich text grammar covering `alnum`, `space`, `any`, `bool`, `f64`, `f32`, and `with alt(w)`.
     let rich_text = r#"
         type W = Utf8String matching grammar { alnum+ };
-        type Sp = Utf8String matching grammar { space+ };
-        type Ch = Utf8String matching grammar { any };
+        type Sp = Utf8String matching grammar { "[" space+ "]" };
+        type Ch = Utf8String matching grammar { "'" any "'" };
         struct AllText grammar {
             ("a" x: int b: bool d: f64 f: f32) | ("ab" y: W s: Sp? ":" c: Ch with alt(w))
         }
