@@ -4,7 +4,7 @@
 
 # Zed Compiler & Runtime
 
-**Zed** is a dataflow programming language built on top of category theroy, with a single core premise:
+**Zed** is a dataflow programming language built on top of category theory, with a single core premise:
 removing the ability to read the "current" value of a mutable place turns every
 program's source text into an explicit, acyclic value-dependency DAG. From that
 single premise follow automatic multicore/GPU parallelization, zero data races,
