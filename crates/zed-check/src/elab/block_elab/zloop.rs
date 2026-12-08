@@ -3,30 +3,33 @@
 
 #![forbid(unsafe_code)]
 
-use zed_intern::Interner;
-use zed_resolve::ResolvedUnit;
+use zed_hash::FastHashMap;
+use zed_intern::{Interner, SymId};
+use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{
     AstArena, BindTarget, Decl, Expr, ExprId, PushTarget, Stmt, StmtId, primed_base_name,
 };
-use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, ValueId, ZirType};
+use zed_zir::{ConstVal, EdgeFact, PrimOp, ValueId, ZirType};
 
 use crate::block_check::BlockForm;
 use crate::elab::block_elab::{emit_zir_form2_record, is_stmt_only_expr};
 use crate::elab::block_plan::{expr_has_loose_atoms, wild_tuple_atom_slots};
 use crate::elab::lower_expr_call::bind_targets;
 use crate::elab::lower_expr_step::{ZirLowerer, pop_val};
+use crate::elab::lower_gen::finish_ops::{
+    BareEvalSite, bind_loop_gen_vars_only, classify_bare_eval_site,
+};
 use crate::elab::lower_gen_body::{LoopAdvance, LoopLowerState, LoopStage};
 use crate::elab::lower_gen_break::subtree_has_break;
 use crate::elab::lower_gen_finish::finish_all_primed_updates;
 use crate::elab::lower_gen_for::ForLowerState;
 use crate::elab::lower_gen_for_ops::{ForBodyItem, open_for_gamma};
-use crate::elab::lower_gen_loop_ops::{
-    emit_array_get, emit_array_set, schedule_next_while_or_finish,
-};
+use crate::elab::lower_gen_loop_ops::{emit_array_set, schedule_next_while_or_finish};
 use crate::elab::lower_gen_parse::ParsedLoopBody;
 use crate::elab::unwrap_annotated;
 use crate::env::TypedUnit;
+use crate::gen_check::GenLoopPlan;
 
 /// Elaboration mode for an `Expr::Loop` body under the uniform four-form rule.
 #[derive(Clone, Copy)]
@@ -36,8 +39,10 @@ pub(crate) enum LoopBodyMode {
     Record,
     /// Form 0: functionally empty effect-only loop returning `()`.
     Empty,
-    /// Form 1 / Form 3: single bare expression value evaluated each step.
-    BareExpr(ExprId),
+    /// Form 1 / Form 3: single bare expression value evaluated either once
+    /// post-`Theta` on the final committed generation state (`PostTheta`) or
+    /// per completed step after primed updates commit (`PerStepPostCommit`).
+    BareExpr { expr: ExprId, site: BareEvalSite },
 }
 
 /// Split representation of an `Expr::For` body shared by ZIR and `zed-kernel`.
@@ -66,21 +71,42 @@ pub(crate) enum ForDiscardPlan {
 }
 
 /// Classifies an `Expr::Loop` body under Forms 0–3 for both ZIR and `zed-kernel`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "loop body mode classifier inspects ast, resolution, types, interner, binder defs, loop plan, parsed body, and loop spans"
+)]
 #[must_use]
 pub(crate) fn classify_loop_body_mode(
     ast: &AstArena,
     resolved: &ResolvedUnit,
     typed: &TypedUnit,
     interner: &Interner,
+    binder_defs: &FastHashMap<(SymId, Span), DefId>,
+    plan: &GenLoopPlan,
+    parsed: &ParsedLoopBody,
     loop_eid: ExprId,
     body_eid: ExprId,
+    loop_span: Span,
 ) -> LoopBodyMode {
     match typed.block_form(loop_eid) {
         Some(BlockForm::Empty) => LoopBodyMode::Empty,
-        Some(BlockForm::BareExpr | BlockForm::MaskedBareExpr) => {
-            find_bare_value_expr(ast, resolved, typed, interner, body_eid)
-                .map_or(LoopBodyMode::Record, LoopBodyMode::BareExpr)
-        }
+        Some(BlockForm::BareExpr | BlockForm::MaskedBareExpr) => find_bare_value_expr(
+            ast, resolved, typed, interner, body_eid,
+        )
+        .map_or(LoopBodyMode::Record, |expr| {
+            let site = classify_bare_eval_site(
+                ast,
+                resolved,
+                typed,
+                interner,
+                binder_defs,
+                plan,
+                parsed,
+                loop_span,
+                expr,
+            );
+            LoopBodyMode::BareExpr { expr, site }
+        }),
         _ => LoopBodyMode::Record,
     }
 }
@@ -131,54 +157,22 @@ pub(crate) fn bind_loop_scope_vars(
     {
         ctx.bind_local(def_id, Some(t_sym), t_val);
     }
-    for (idx, gv) in st.plan.gen_vars.iter().enumerate() {
-        if let Some(span) = st.parsed.init_span_by_gv.get(idx).copied().flatten()
-            && let Some(&def_id) = ctx.binder_defs.get(&(gv.name, span))
-        {
-            ctx.bind_local(def_id, Some(gv.name), gen_vals[idx]);
-        }
-    }
-}
-
-/// Emits a non-record loop frame/result value in ZIR for Form 0 (`Unit`) and
-/// Form 1/3 (`bare_slot`), returning `None` for Form 2 (`Record`).
-#[must_use]
-pub(crate) fn build_zir_loop_non_record_value(
-    ctx: &mut ZirLowerer<'_>,
-    reg: RegionId,
-    st: &LoopLowerState,
-    locals_buf: ValueId,
-    is_outer_result: bool,
-) -> Option<ValueId> {
-    match st.body_mode {
-        LoopBodyMode::Record => None,
-        LoopBodyMode::Empty => {
-            Some(ctx.emit_const(reg, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), st.span))
-        }
-        LoopBodyMode::BareExpr(_) => {
-            let slot = st.local_facts.len();
-            let fact = if is_outer_result && !st.any_guard_fallible {
-                st.out_fact.clone()
-            } else {
-                st.bare_fact.clone()
-            };
-            Some(emit_array_get(ctx, reg, locals_buf, slot, &fact, st.span))
-        }
-    }
+    bind_loop_gen_vars_only(ctx, st, gen_vals);
 }
 
 /// Attaches `body_mode`'s bare expression onto `parsed` and removes that
 /// expression from `parsed.effect_exprs` so a Form 1/3 bare expression is
-/// evaluated once as the step value rather than twice.
+/// evaluated once as the loop/step value rather than twice.
 pub(crate) fn attach_loop_body_mode(parsed: &mut ParsedLoopBody, body_mode: LoopBodyMode) {
-    if let LoopBodyMode::BareExpr(bare_eid) = body_mode {
+    if let LoopBodyMode::BareExpr { expr: bare_eid, .. } = body_mode {
         parsed.bare_expr = Some(bare_eid);
         parsed.effect_exprs.retain(|&e| e != bare_eid);
     }
 }
 
-/// Steps loop-body effect expressions, optional Form 1/3 bare expression, and
-/// `until`/`while` guard scheduling after all primed updates have committed.
+/// Steps loop-body effect expressions, optional Form 1/3 bare expression
+/// (bound to committed post-step `next_gen_vals`), and `until`/`while` guard
+/// scheduling after all primed updates have computed.
 pub(crate) fn step_zir_loop_post_primed(
     ctx: &mut ZirLowerer<'_>,
     st: &mut LoopLowerState,
@@ -189,30 +183,57 @@ pub(crate) fn step_zir_loop_post_primed(
         return LoopAdvance::PushExprs(vec![expr]);
     }
     st.effect_idx = st.parsed.effect_exprs.len();
-    if let LoopBodyMode::BareExpr(bare_eid) = st.body_mode {
+    let eval_bare = match st.body_mode {
+        LoopBodyMode::BareExpr {
+            expr,
+            site: BareEvalSite::PerStepPostCommit,
+        } => Some(expr),
+        LoopBodyMode::BareExpr {
+            expr,
+            site: BareEvalSite::PostTheta,
+        } if st.track_frames => Some(expr),
+        _ => None,
+    };
+    if let Some(bare_eid) = eval_bare {
+        st.bare_scope_mark = Some(ctx.mark_scope());
+        bind_loop_gen_vars_only(ctx, st, &st.next_gen_vals);
         st.stage = LoopStage::AfterBareExpr;
         return LoopAdvance::PushExprs(vec![bare_eid]);
     }
     finish_zir_loop_step_body(ctx, st)
 }
 
-/// Stores the evaluated Form 1/3 bare-expression value into `st.cur_locals_buf`
-/// and proceeds to frame recording and end-of-step guards.
+/// Stores the evaluated Form 1/3 bare-expression value (rolling back the
+/// post-commit `gen_vars` rebind before `until` guards) and proceeds to frame
+/// recording and end-of-step guards.
 pub(crate) fn finish_zir_loop_bare_expr(
     ctx: &mut ZirLowerer<'_>,
     st: &mut LoopLowerState,
     val: ValueId,
 ) -> LoopAdvance {
-    let slot = st.local_facts.len();
-    st.cur_locals_buf = emit_array_set(
-        ctx,
-        st.cur_reg,
-        st.cur_locals_buf,
-        slot,
-        val,
-        &st.locals_state_fact,
-        st.span,
-    );
+    if let Some(mark) = st.bare_scope_mark.take() {
+        ctx.rollback_scope(mark);
+    }
+    if matches!(
+        st.body_mode,
+        LoopBodyMode::BareExpr {
+            site: BareEvalSite::PostTheta,
+            ..
+        }
+    ) {
+        st.step_bare_val = Some(val);
+    } else {
+        let slot = st.local_facts.len();
+        st.cur_locals_buf = emit_array_set(
+            ctx,
+            st.cur_reg,
+            st.cur_locals_buf,
+            slot,
+            val,
+            &st.locals_state_fact,
+            st.span,
+        );
+    }
     finish_zir_loop_step_body(ctx, st)
 }
 

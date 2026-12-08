@@ -10,6 +10,7 @@ use zed_syntax::ast::ExprId;
 use zed_zir::{ConstVal, EdgeFact, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, pop_val};
+use crate::elab::lower_gen::finish_ops::PostThetaBareFrame;
 use crate::elab::lower_gen::{GenFrameKind, GenLowerFrame, GenLowerState};
 use crate::elab::lower_gen_body::{LoopAdvance, LoopLowerState, LoopStage, advance_loop_theta};
 use crate::elab::lower_gen_loop_ops::push_pre_while_step;
@@ -383,5 +384,112 @@ pub(crate) fn emit_array_set(
         &[arr, idx_v, val],
         arr_fact.clone(),
         span,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "frame-map insertion helper threads ctx, region, bound, map fact, span, map, key, and frame value"
+)]
+pub(crate) fn insert_and_trim_frame_map_raw(
+    ctx: &mut ZirLowerer<'_>,
+    reg: RegionId,
+    frame_bound: Option<u64>,
+    frames_state_fact: &EdgeFact,
+    span: Span,
+    frames_map: ValueId,
+    step_key: ValueId,
+    frame_rec: ValueId,
+) -> ValueId {
+    let inserted = ctx.emit_prim(
+        reg,
+        PrimOp::MapSet,
+        &[frames_map, step_key, frame_rec],
+        frames_state_fact.clone(),
+        span,
+    );
+    let Some(bound) = frame_bound else {
+        return inserted;
+    };
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let b_val = ctx.emit_const(
+        reg,
+        ConstVal::Int(Int::from(i64::try_from(bound).unwrap_or(i64::MAX))),
+        int_f.clone(),
+        span,
+    );
+    let need_evict = ctx.emit_prim(reg, PrimOp::Ge, &[step_key, b_val], bool_f, span);
+    let specs = [
+        ParamSpec::new(frames_state_fact.clone()),
+        ParamSpec::new(int_f.clone()),
+        ParamSpec::new(int_f.clone()),
+    ];
+    let (br_keep, pk) = ctx.create_region(RegionKind::GammaBranch, &specs);
+    ctx.set_region_results(br_keep, &[pk[0]]);
+    let (br_evict, pe) = ctx.create_region(RegionKind::GammaBranch, &specs);
+    let drop_k = ctx.emit_prim(br_evict, PrimOp::Sub, &[pe[1], pe[2]], int_f, span);
+    let trimmed = ctx.emit_prim(
+        br_evict,
+        PrimOp::MapRemove,
+        &[pe[0], drop_k],
+        frames_state_fact.clone(),
+        span,
+    );
+    ctx.set_region_results(br_evict, &[trimmed]);
+    ctx.emit_gamma(
+        reg,
+        need_evict,
+        &[inserted, step_key, b_val],
+        &[br_keep, br_evict],
+        frames_state_fact,
+        span,
+    )
+}
+
+/// Appends the pre-break bare value to `frame.frames_map` when a post-`Theta`
+/// Form-3 loop tracks frames and exited via a `break;` barrier.
+pub(crate) fn maybe_append_broken_post_theta_frame(
+    ctx: &mut ZirLowerer<'_>,
+    frame: &PostThetaBareFrame,
+    bare_val: ValueId,
+) -> ValueId {
+    if !frame.track_frames || !frame.has_barriers {
+        return frame.frames_map;
+    }
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let specs = [
+        ParamSpec::new(int_f.clone()),
+        ParamSpec::new(frame.frames_state_fact.clone()),
+        ParamSpec::new(frame.bare_fact.clone()),
+    ];
+    let (br_false, pf) = ctx.create_region(RegionKind::GammaBranch, &specs);
+    ctx.set_region_results(br_false, &[pf[1]]);
+    let (br_true, pt) = ctx.create_region(RegionKind::GammaBranch, &specs);
+    let one = ctx.emit_const(
+        br_true,
+        ConstVal::Int(Int::from(1)),
+        int_f.clone(),
+        frame.span,
+    );
+    let brk_key = ctx.emit_prim(br_true, PrimOp::Sub, &[pt[0], one], int_f, frame.span);
+    let updated = insert_and_trim_frame_map_raw(
+        ctx,
+        br_true,
+        frame.frame_bound,
+        &frame.frames_state_fact,
+        frame.span,
+        pt[1],
+        brk_key,
+        pt[2],
+    );
+    ctx.set_region_results(br_true, &[updated]);
+    ctx.emit_gamma(
+        frame.eval_reg,
+        frame.broke,
+        &[frame.steps, frame.frames_map, bare_val],
+        &[br_false, br_true],
+        &frame.frames_state_fact,
+        frame.span,
     )
 }

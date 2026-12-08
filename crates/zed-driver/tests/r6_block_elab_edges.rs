@@ -274,10 +274,12 @@ main() -> int {
   r_semi + f_semi.len() + z_val + r_until + r_loc_gv.s + brk_v
 }
 ";
-    // r_semi=20, f_semi.len()=3, z_val=77, r_until=6 (t=0:0, t=1:1, t=2:3, t=3:6), r_loc_gv.s=6 (1+2+3), brk_v=42 -> 154
+    // r_semi=20, f_semi.len()=3, z_val=77,
+    // r_until=9 (post-commit s' at t=3 is 6, so s + t = 6 + 3 = 9),
+    // r_loc_gv.s=6 (1+2+3), brk_v=42 -> 157
     assert_eq!(
         verify_uniform_three_way("loop_semi_zero_push", src)?,
-        "int:154"
+        "int:157"
     );
 
     // Form 3 `loop` with fallible `while` guard + Form 2 `loop` with `print` effect.

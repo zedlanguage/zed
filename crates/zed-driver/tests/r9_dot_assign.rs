@@ -154,8 +154,9 @@ main() -> int {
     a * 100 + r.total
 }
 "#;
-    // a = 30; r.total: i=0 (total'=1,h'=3), i=1 (4,5), i=2 (9,7), i=3 break -> r.total=9 -> 3009.
-    assert_four_way_parity("dot_loop_multi_form2", src_multi, "int:3009")?;
+    // a: i=3 has pre acc=10, tmp=20, committed acc'=13 -> post-commit tmp + acc = 33.
+    // r.total: i=0 (total'=1,h'=3), i=1 (4,5), i=2 (9,7), i=3 break -> r.total=9 -> 3309.
+    assert_four_way_parity("dot_loop_multi_form2", src_multi, "int:3309")?;
 
     // Nested `if` with record destructuring inside loop + Form 2 `for` bound to local.
     let src_rec_loop = r#"
@@ -636,7 +637,10 @@ main() -> int = loop i {
     acc + bonus
 };
 ";
-    assert_four_way_parity("dot_rec_loop_only", rec_only, "int:78")?;
+    // i=0: tmp=1, acc'=10, extra=13, bonus'=14
+    // i=1: tmp=11, acc'=20, extra=33, bonus'=58
+    // i=2: tmp=21, acc'=30, extra=53, bonus'=132 -> post-Theta acc + bonus = 30 + 132 = 162.
+    assert_four_way_parity("dot_rec_loop_only", rec_only, "int:162")?;
     let pair_and_rhs = "\
 step_pair(v: int) -> (int, int) = (v + 2, v + 5);
 run_pair() = loop i {

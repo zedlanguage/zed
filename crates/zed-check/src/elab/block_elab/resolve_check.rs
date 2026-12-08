@@ -284,8 +284,46 @@ mod tests {
             None
         );
         t.blocks.block_forms.insert(empty_blk, BlockForm::BareExpr);
+        let dummy_plan = crate::gen_check::GenLoopPlan {
+            expr: empty_blk,
+            is_loop: true,
+            loop_name: None,
+            step_var: None,
+            gen_vars: Vec::new(),
+            step_locals: Vec::new(),
+            guards: Vec::new(),
+            guard_atoms: t.arena.never,
+            checkpoints: crate::gen_check::checkpoint::BreakCheckpointPlan::default(),
+            step_count: crate::gen_check::presburger::StepCountPlan {
+                kind: crate::gen_check::presburger::StepCountKind::RuntimeTested,
+                has_upper_bound: false,
+                may_be_zero: true,
+                exact_const: None,
+            },
+            demanded_bound: None,
+            frame_ty: t.arena.unit,
+            result_ty: t.arena.unit,
+        };
+        let dummy_parsed = crate::elab::lower_gen_parse::parse_loop_body_ast(
+            &p.arena,
+            &interner,
+            &dummy_plan,
+            empty_blk,
+        );
+        let empty_defs = zed_hash::FastHashMap::default();
         assert!(matches!(
-            zloop::classify_loop_body_mode(&p.arena, &r, &t, &interner, empty_blk, empty_blk),
+            zloop::classify_loop_body_mode(
+                &p.arena,
+                &r,
+                &t,
+                &interner,
+                &empty_defs,
+                &dummy_plan,
+                &dummy_parsed,
+                empty_blk,
+                empty_blk,
+                sp,
+            ),
             zloop::LoopBodyMode::Record
         ));
         let norm = normalize_uniform_block(

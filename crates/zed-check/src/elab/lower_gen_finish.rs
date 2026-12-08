@@ -4,14 +4,17 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::FastHashMap;
 use zed_num::Int;
 use zed_zir::{ConstVal, EdgeFact, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
-use crate::elab::lower_expr_step::ZirLowerer;
+use crate::elab::block_elab::LoopBodyMode;
+use crate::elab::lower_expr_step::{LowerStep, ZirLowerer};
+use crate::elab::lower_gen::GenLowerState;
 pub(crate) use crate::elab::lower_gen::finish_ops::{
-    materialize_level_refs, materialize_post_checkpoint,
+    BareEvalSite, materialize_level_refs, materialize_post_checkpoint,
+    schedule_post_theta_bare_expr,
 };
+use crate::elab::lower_gen::loop_guards::insert_and_trim_frame_map_raw;
 use crate::elab::lower_gen_body::{BarrierGammaFrame, LoopLowerState};
 use crate::elab::lower_gen_loop_ops::{emit_array_get, emit_array_set};
 
@@ -121,7 +124,16 @@ pub(crate) fn finish_all_primed_updates(ctx: &mut ZirLowerer<'_>, st: &mut LoopL
             st.cur_locals_buf,
             false,
         );
-        insert_and_trim_frame_map(ctx, st.cur_reg, st, st.cur_frames_map, st.cur_t, frame_rec)
+        insert_and_trim_frame_map_raw(
+            ctx,
+            st.cur_reg,
+            st.frame_bound,
+            &st.frames_state_fact,
+            st.span,
+            st.cur_frames_map,
+            st.cur_t,
+            frame_rec,
+        )
     } else {
         st.cur_frames_map
     };
@@ -168,66 +180,13 @@ fn update_hist_rings(ctx: &mut ZirLowerer<'_>, st: &LoopLowerState) -> ValueId {
     cur_hist
 }
 
-fn insert_and_trim_frame_map(
-    ctx: &mut ZirLowerer<'_>,
-    reg: RegionId,
-    st: &LoopLowerState,
-    frames_map: ValueId,
-    step_key: ValueId,
-    frame_rec: ValueId,
-) -> ValueId {
-    let inserted = ctx.emit_prim(
-        reg,
-        PrimOp::MapSet,
-        &[frames_map, step_key, frame_rec],
-        st.frames_state_fact.clone(),
-        st.span,
-    );
-    let Some(bound) = st.frame_bound else {
-        return inserted;
-    };
-    let int_f = EdgeFact::typed(ZirType::Int);
-    let bool_f = EdgeFact::typed(ZirType::Bool);
-    let b_val = ctx.emit_const(
-        reg,
-        ConstVal::Int(Int::from(i64::try_from(bound).unwrap_or(i64::MAX))),
-        int_f.clone(),
-        st.span,
-    );
-    let need_evict = ctx.emit_prim(reg, PrimOp::Ge, &[step_key, b_val], bool_f, st.span);
-    let specs = [
-        ParamSpec::new(st.frames_state_fact.clone()),
-        ParamSpec::new(int_f.clone()),
-        ParamSpec::new(int_f.clone()),
-    ];
-    let (br_keep, pk) = ctx.create_region(RegionKind::GammaBranch, &specs);
-    ctx.set_region_results(br_keep, &[pk[0]]);
-    let (br_evict, pe) = ctx.create_region(RegionKind::GammaBranch, &specs);
-    let drop_k = ctx.emit_prim(br_evict, PrimOp::Sub, &[pe[1], pe[2]], int_f, st.span);
-    let trimmed = ctx.emit_prim(
-        br_evict,
-        PrimOp::MapRemove,
-        &[pe[0], drop_k],
-        st.frames_state_fact.clone(),
-        st.span,
-    );
-    ctx.set_region_results(br_evict, &[trimmed]);
-    ctx.emit_gamma(
-        reg,
-        need_evict,
-        &[inserted, step_key, b_val],
-        &[br_keep, br_evict],
-        &st.frames_state_fact,
-        st.span,
-    )
-}
-
 pub(crate) fn finish_loop_theta(
     ctx: &mut ZirLowerer<'_>,
     mut st: LoopLowerState,
     cont: ValueId,
+    work: &mut Vec<LowerStep>,
     vals: &mut Vec<ValueId>,
-    facet_slots: &mut FastHashMap<ValueId, (ValueId, Option<ValueId>)>,
+    gen_state: &mut GenLowerState,
 ) {
     let broke_false = ctx.emit_const(
         st.cur_reg,
@@ -266,11 +225,21 @@ pub(crate) fn finish_loop_theta(
     }
     let final_6 = emit_loop_theta_and_outer_gamma(ctx, &mut st);
     ctx.cur_region = st.parent;
+    if let LoopBodyMode::BareExpr {
+        expr: bare_eid,
+        site: BareEvalSite::PostTheta,
+    } = st.body_mode
+    {
+        schedule_post_theta_bare_expr(ctx, st, final_6, bare_eid, work, gen_state);
+        return;
+    }
     let frames_map = maybe_append_broken_frame(
         ctx, &st, final_6[4], final_6[0], final_6[1], final_6[2], final_6[3],
     );
     let out_val = emit_final_loop_value(ctx, &st, final_6[1], final_6[2], final_6[5]);
-    facet_slots.insert(out_val, (final_6[0], st.track_frames.then_some(frames_map)));
+    gen_state
+        .facet_slots
+        .insert(out_val, (final_6[0], st.track_frames.then_some(frames_map)));
     vals.push(out_val);
 }
 
@@ -403,7 +372,16 @@ fn maybe_append_broken_frame(
     let one = ctx.emit_const(br_true, ConstVal::Int(Int::from(1)), int_f.clone(), st.span);
     let brk_key = ctx.emit_prim(br_true, PrimOp::Sub, &[pt[0], one], int_f, st.span);
     let f_rec = build_frame_record(ctx, br_true, st, pt[1], pt[2], false);
-    let updated = insert_and_trim_frame_map(ctx, br_true, st, pt[3], brk_key, f_rec);
+    let updated = insert_and_trim_frame_map_raw(
+        ctx,
+        br_true,
+        st.frame_bound,
+        &st.frames_state_fact,
+        st.span,
+        pt[3],
+        brk_key,
+        f_rec,
+    );
     ctx.set_region_results(br_true, &[updated]);
     ctx.emit_gamma(
         st.parent,
@@ -423,13 +401,7 @@ fn build_frame_record(
     locals_buf: ValueId,
     is_outer_result: bool,
 ) -> ValueId {
-    if let Some(v) = crate::elab::block_elab::build_zir_loop_non_record_value(
-        ctx,
-        reg,
-        st,
-        locals_buf,
-        is_outer_result,
-    ) {
+    if let Some(v) = build_zir_loop_non_record_value(ctx, reg, st, locals_buf, is_outer_result) {
         return v;
     }
     let mut ops = Vec::with_capacity((st.plan.gen_vars.len() + st.plan.step_locals.len()) * 2);
@@ -467,4 +439,35 @@ fn build_frame_record(
         EdgeFact::unknown()
     };
     ctx.emit_prim(reg, PrimOp::RecordMake, &ops, out_fact, st.span)
+}
+
+fn build_zir_loop_non_record_value(
+    ctx: &mut ZirLowerer<'_>,
+    reg: RegionId,
+    st: &LoopLowerState,
+    locals_buf: ValueId,
+    is_outer_result: bool,
+) -> Option<ValueId> {
+    match st.body_mode {
+        LoopBodyMode::Record => None,
+        LoopBodyMode::Empty => {
+            Some(ctx.emit_const(reg, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), st.span))
+        }
+        LoopBodyMode::BareExpr {
+            site: BareEvalSite::PostTheta,
+            ..
+        } => st.step_bare_val,
+        LoopBodyMode::BareExpr {
+            site: BareEvalSite::PerStepPostCommit,
+            ..
+        } => {
+            let slot = st.local_facts.len();
+            let fact = if is_outer_result && !st.any_guard_fallible {
+                st.out_fact.clone()
+            } else {
+                st.bare_fact.clone()
+            };
+            Some(emit_array_get(ctx, reg, locals_buf, slot, &fact, st.span))
+        }
+    }
 }

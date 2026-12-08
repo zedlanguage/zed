@@ -12,6 +12,7 @@ use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, ValueId, ZirType};
 
 use crate::elab::block_elab::LoopBodyMode;
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, pop_val};
+use crate::elab::lower_gen::finish_ops::BareEvalSite;
 pub(crate) use crate::elab::lower_gen::loop_guards::{
     after_loop_pre_while, emit_array_get, emit_array_pack_or_unit, emit_array_set,
     emit_filled_locals_buf, push_loop_exprs, schedule_next_while_or_finish, start_loop_theta_body,
@@ -39,7 +40,10 @@ pub(crate) fn new_loop_lower_state(
     let oob_atom = ctx.interner.get("outOfBounds").unwrap_or(SymId(0));
     let (gen_var_idx, step_local_idx) = index_loop_names(&plan);
     let (bare_fact, bare_slot) = match body_mode {
-        LoopBodyMode::BareExpr(e) => (ctx.expr_fact(e), Some(plan.step_locals.len())),
+        LoopBodyMode::BareExpr { expr, site } => (
+            ctx.expr_fact(expr),
+            matches!(site, BareEvalSite::PerStepPostCommit).then_some(plan.step_locals.len()),
+        ),
         LoopBodyMode::Record | LoopBodyMode::Empty => (EdgeFact::typed(ZirType::Unit), None),
     };
     let (gen_facts, local_facts, gen_state_fact, locals_state_fact) = build_loop_state_facts(
@@ -143,6 +147,8 @@ fn init_empty_loop_state(s: LoopStateSeed) -> LoopLowerState {
         body_mode: s.body_mode,
         bare_fact: s.bare_fact,
         bare_slot: s.bare_slot,
+        bare_scope_mark: None,
+        step_bare_val: None,
         effect_idx: 0,
         gen_var_idx: s.gen_var_idx,
         step_local_idx: s.step_local_idx,

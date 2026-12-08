@@ -7,7 +7,7 @@ mod gen_loop_facets;
 mod gen_loop_init;
 mod gen_loop_inline;
 pub(crate) mod gen_loop_step;
-mod gen_loop_step_ops;
+pub(crate) mod gen_loop_step_ops;
 pub(crate) mod gen_loop_tree;
 mod rec_kernel;
 mod rec_kernel_enter;

@@ -181,6 +181,7 @@ pub(crate) enum GenFrameKind {
     StepLoopInit(Box<LoopLowerState>),
     AfterLoopPreWhile(Box<LoopLowerState>),
     AdvanceLoopTheta(Box<LoopLowerState>),
+    FinishPostThetaBareExpr(Box<finish_ops::PostThetaBareFrame>),
     AdvanceFor(Box<ForLowerState>),
     FinishReadFacet {
         facet: SymId,
@@ -387,8 +388,12 @@ fn enter_loop_zir(
         ctx.resolved,
         ctx.typed,
         ctx.interner,
+        &ctx.binder_defs,
+        &plan,
+        &parsed,
         eid,
         body,
+        span,
     );
     crate::elab::block_elab::attach_loop_body_mode(&mut parsed, body_mode);
     let ext_demand = gen_state
@@ -407,4 +412,88 @@ fn is_known_loop_receiver(ctx: &ZirLowerer<'_>, receiver: ExprId) -> bool {
             ctx.resolved.expr_resolution(receiver),
             Some(zed_resolve::Resolution::Single(d)) if ctx.typed.gen_table().loop_def_plans.contains_key(d)
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use zed_hash::FastHashMap;
+    use zed_intern::Interner;
+    use zed_span::{FileId, Span};
+    use zed_syntax::ast::Expr;
+
+    use crate::elab::lower_gen::finish_ops::{BareEvalSite, classify_bare_eval_site};
+    use crate::elab::lower_gen_parse::parse_loop_body_ast;
+    use crate::{CheckConfig, check_module_source_with_config};
+
+    fn outer_bare_site(src: &str) -> Option<BareEvalSite> {
+        let mut interner = Interner::new();
+        let (p, r, t) =
+            check_module_source_with_config(FileId(0), src, &mut interner, CheckConfig::DOT_ASSIGN);
+        let binder_defs: FastHashMap<_, _> = r
+            .defs
+            .iter_enumerated()
+            .map(|(id, d)| ((d.name, d.span), id))
+            .collect();
+        let (&loop_eid, plan) = t
+            .gen_table()
+            .loops
+            .iter()
+            .min_by_key(|(e, _)| p.arena.expr_span(**e).map_or(u32::MAX, |s| s.start.0))?;
+        if let Some(Expr::Loop { body, .. }) = p.arena.expr(loop_eid)
+            && let Some(Expr::Block {
+                tail: Some(bare), ..
+            }) = p.arena.expr(*body)
+        {
+            let parsed = parse_loop_body_ast(&p.arena, &interner, plan, *body);
+            let span = p.arena.expr_span(loop_eid).unwrap_or(Span::synthetic());
+            return Some(classify_bare_eval_site(
+                &p.arena,
+                &r,
+                &t,
+                &interner,
+                &binder_defs,
+                plan,
+                &parsed,
+                span,
+                *bare,
+            ));
+        }
+        None
+    }
+
+    #[test]
+    fn classify_bare_eval_site_parsed_break_and_self_lookback_cases() {
+        assert_eq!(outer_bare_site("f() -> int = 0;\n"), None);
+        assert_eq!(outer_bare_site("f() = loop i { while i < 1; };\n"), None);
+        assert_eq!(
+            outer_bare_site(
+                "f() -> int { w = loop i { initial acc = 0; while i < 2; acc' = acc + 1; loop j { initial s = acc; while j < 2; s' = s + 1; w::frames[0] else #outOfBounds -> s } }; w }\n",
+            ),
+            Some(BareEvalSite::PerStepPostCommit),
+        );
+        assert_eq!(
+            outer_bare_site(
+                "f() -> int = loop i { initial acc = 0; while i < 3; acc' = acc + 1; { k = if acc == 2 { break; 0 } else { 1 }; acc + k } };\n",
+            ),
+            Some(BareEvalSite::PerStepPostCommit),
+        );
+        assert_eq!(
+            outer_bare_site(
+                "f() -> int = loop i { initial acc = 0; while i < 3; acc' = acc + 1; acc + if acc == 2 { break; 0 } else { 1 } };\n",
+            ),
+            Some(BareEvalSite::PerStepPostCommit),
+        );
+        assert_eq!(
+            outer_bare_site(
+                "f() -> int = loop i { initial acc = 10; while i < 0; acc' = acc + 1; loop j { initial s = acc; while j < 2; s' = s + 1; until s' >= 12; s } };\n",
+            ),
+            Some(BareEvalSite::PostTheta),
+        );
+        assert_eq!(
+            outer_bare_site(
+                "f() -> int = loop i { initial acc = 4; while i < 2; acc' = acc + 1; { h(x: int) -> int { return x + acc; } lam = (y: int) -> { return y + acc; }; h(1) + lam(2) } };\n",
+            ),
+            Some(BareEvalSite::PostTheta),
+        );
+    }
 }

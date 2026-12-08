@@ -57,6 +57,8 @@ pub(crate) struct LoopLowerState {
     pub(crate) body_mode: LoopBodyMode,
     pub(crate) bare_fact: EdgeFact,
     pub(crate) bare_slot: Option<usize>,
+    pub(crate) bare_scope_mark: Option<ScopeMark>,
+    pub(crate) step_bare_val: Option<ValueId>,
     pub(crate) effect_idx: usize,
     pub(crate) gen_var_idx: FastHashMap<SymId, usize>,
     pub(crate) step_local_idx: FastHashMap<SymId, usize>,
@@ -165,7 +167,7 @@ pub(crate) fn advance_loop_theta(
             }
             LoopAdvance::Finished(cont) => {
                 gen_state.pop_active_loop(&st);
-                finish_loop_theta(ctx, st, cont, vals, &mut gen_state.facet_slots);
+                finish_loop_theta(ctx, st, cont, work, vals, gen_state);
                 return;
             }
         }

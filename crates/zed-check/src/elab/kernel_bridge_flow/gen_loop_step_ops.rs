@@ -11,8 +11,9 @@ use zed_span::Span;
 use zed_syntax::ast::{Expr, ExprId, InitTarget, Stmt};
 
 use crate::elab::ElabError;
-use crate::elab::block_elab::LoopBodyMode;
-use crate::elab::block_elab::kloop::{KStepLocalsSource, build_kloop_value};
+use crate::elab::block_elab::kloop::{
+    KLoopMode, KStepLocalsSource, build_kloop_value, call_kexit_bare,
+};
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::lower_gen_branch::TreeMode;
 use crate::elab::lower_gen_branch::deps::TreeDepCache;
@@ -22,10 +23,10 @@ use crate::gen_check::GenLoopPlan;
 use super::gen_loop::{KActiveLoop, kint, klet, kprim, kvar};
 use super::gen_loop_tree::lower_ktree_expr;
 
-pub(super) struct LoopDefs {
-    pub(super) step_var: Option<DefId>,
-    pub(super) gen_vars: Vec<Vec<DefId>>,
-    pub(super) step_locals: Vec<Option<DefId>>,
+pub(crate) struct LoopDefs {
+    pub(crate) step_var: Option<DefId>,
+    pub(crate) gen_vars: Vec<Vec<DefId>>,
+    pub(crate) step_locals: Vec<Option<DefId>>,
 }
 
 pub(super) fn collect_loop_defs(
@@ -219,7 +220,7 @@ pub(super) fn emit_klazy_guards(
 pub(super) fn build_kbroken_exit_tuple(
     ctx: &mut KernelLowerer<'_>,
     plan: &GenLoopPlan,
-    body_mode: LoopBodyMode,
+    kmode: KLoopMode,
     state_syms: (SymId, &[SymId], SymId, &[SymId]),
     computed: &[bool],
     atoms: (SymId, SymId),
@@ -234,13 +235,17 @@ pub(super) fn build_kbroken_exit_tuple(
         ctx,
     );
     let src = KStepLocalsSource::Partial { sl_syms, computed };
+    let brk_bare = kmode
+        .exit_bare_fn
+        .map(|fn_sym| (ctx.fresh_sym(), call_kexit_bare(ctx, fn_sym, gv_syms, span)));
+    let brk_bare_sym = brk_bare.map(|(s, _)| s);
     let broken_frame = build_kloop_value(
         ctx,
         plan,
-        body_mode,
+        kmode,
         gv_syms,
         src,
-        None,
+        brk_bare_sym,
         oob_atom,
         skipped_atom,
         span,
@@ -258,16 +263,36 @@ pub(super) fn build_kbroken_exit_tuple(
     let rec = build_kloop_value(
         ctx,
         plan,
-        body_mode,
+        kmode,
         gv_syms,
         src,
-        None,
+        brk_bare_sym,
         oob_atom,
         skipped_atom,
         span,
     );
-    ctx.arena
-        .alloc_spanned(Term::Tuple(vec![rec, steps, frames1]), span)
+    let tup = ctx
+        .arena
+        .alloc_spanned(Term::Tuple(vec![rec, steps, frames1]), span);
+    if let Some((bs, bval)) = brk_bare {
+        klet(bs, bval, tup, span, ctx)
+    } else {
+        tup
+    }
+}
+
+pub(crate) fn bind_kloop_gen_vars(
+    ctx: &mut KernelLowerer<'_>,
+    plan: &GenLoopPlan,
+    loop_defs: &LoopDefs,
+    gv_syms: &[SymId],
+) {
+    for (i, gv) in plan.gen_vars.iter().enumerate() {
+        ctx.bind_scope(gv.name, gv_syms[i]);
+        for &d in &loop_defs.gen_vars[i] {
+            ctx.gen_state.rebind_def(d, gv_syms[i]);
+        }
+    }
 }
 
 pub(super) fn bind_kloop_vars(
@@ -283,12 +308,7 @@ pub(super) fn bind_kloop_vars(
     if let Some(sv_def) = loop_defs.step_var {
         ctx.gen_state.rebind_def(sv_def, t_sym);
     }
-    for (i, gv) in plan.gen_vars.iter().enumerate() {
-        ctx.bind_scope(gv.name, gv_syms[i]);
-        for &d in &loop_defs.gen_vars[i] {
-            ctx.gen_state.rebind_def(d, gv_syms[i]);
-        }
-    }
+    bind_kloop_gen_vars(ctx, plan, loop_defs, gv_syms);
 }
 
 pub(super) fn push_kactive_loop(

@@ -24,9 +24,8 @@ pub use self::resolve_check::prune_uniform_excused_resolve_errors;
 pub(crate) use self::ty_cache::TypeFactCache;
 pub(crate) use self::zloop::{
     ForDiscardPlan, LoopBodyMode, apply_zir_for_discard_guard, attach_loop_body_mode,
-    build_zir_loop_non_record_value, classify_for_stmt_discard, classify_loop_body_mode,
-    emit_zir_for_body_val, for_body_has_fallible_discard, is_loop_push_target,
-    split_for_body_uniform,
+    classify_for_stmt_discard, classify_loop_body_mode, emit_zir_for_body_val,
+    for_body_has_fallible_discard, is_loop_push_target, split_for_body_uniform,
 };
 
 use zed_intern::{Interner, SymId};

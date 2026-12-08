@@ -186,7 +186,13 @@ pub(crate) fn eval_kpun_arg(
 ) -> Result<(), ElabError> {
     match site.and_then(|st| ctx.typed.selected_pun_entry(st)) {
         Some(Some(sel_def)) if !ctx.overload_alias_defs.contains(&sel_def) => {
-            vals.push(ctx.arena.alloc_spanned(Term::Var(def_sym(sel_def)), span));
+            let sym_out = ctx
+                .gen_state
+                .def_rebinds
+                .get(&sel_def)
+                .copied()
+                .unwrap_or_else(|| def_sym(sel_def));
+            vals.push(ctx.arena.alloc_spanned(Term::Var(sym_out), span));
             Ok(())
         }
         Some(_) => Err(ElabError::UnsupportedExpr {
