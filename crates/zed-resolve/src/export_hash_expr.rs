@@ -7,7 +7,7 @@ use zed_hash::Hasher;
 use zed_intern::{StringInterner, SymId};
 use zed_syntax::ast::{AstArena, BindTarget, CallArg, Expr, ExprId, Stmt, StmtId, TypeId};
 
-use self::data::hash_step_expr_data;
+use self::data::{hash_dot_bind_meta, hash_step_expr_data};
 use crate::export_hash::{HashWork, LocalHashEnv};
 use crate::export_hash_gen::{hash_indexed_def, hash_push, hash_stmt_initial};
 use crate::export_hash_ty::{AlphaScope, hash_call_args, hash_lit, hash_sym_slice};
@@ -83,6 +83,11 @@ pub(crate) fn hash_step_stmt(
     let Some(stmt) = arena.stmt(id) else {
         return;
     };
+    if arena.syntax_mode() == zed_syntax::SyntaxMode::DotAssign
+        && let Some(meta) = arena.stmt_dot_meta(id)
+    {
+        hash_dot_bind_meta(meta, stmt, interner, h);
+    }
     match stmt {
         Stmt::Bind {
             local,

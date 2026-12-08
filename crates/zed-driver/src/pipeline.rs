@@ -20,8 +20,9 @@ use zed_kernel::BuiltinAtoms;
 use zed_rt::{DEFAULT_STACK_LIMIT, PortCaps, ReplayLog, RtContext, RtPortHost};
 use zed_span::{FileId, SourceMap};
 use zed_stage::{
-    ResidualZir, ScheduleMetrics, StageLimits, StagedUnit, compile_unit_interleaved_with_intrinsics,
+    ResidualZir, ScheduleMetrics, StageLimits, StagedUnit, compile_unit_interleaved_with_mode,
 };
+use zed_syntax::SyntaxMode;
 use zed_verify::TraceOrderCert;
 use zed_zir::{ModuleRcPlan, ZirModule};
 
@@ -119,33 +120,34 @@ impl CompiledUnit {
     }
 }
 
-/// Compiles `source` under `file_name` through the interleaved `Check <-> PE`
-/// compilation DAG with zero hidden global state.
-pub fn compile_source(
+pub use crate::compile_source;
+
+/// Compiles `source` under an explicit [`SyntaxMode`] (`Legacy` or `DotAssign`).
+pub fn compile_source_with_mode(
     file_name: &str,
     source: &str,
     config: CompileConfig,
+    mode: SyntaxMode,
 ) -> Result<CompiledUnit, DriverError> {
-    let prepared = prepare_source_with_prelude(source, config.use_prelude);
+    let use_prelude = config.use_prelude && mode != SyntaxMode::DotAssign;
+    let prepared = prepare_source_with_prelude(source, use_prelude);
     let effective = prepared.source.as_ref();
-
     let mut sources = SourceMap::new();
     let file_id = sources.add_file_raw(file_name, effective).map_err(io_err)?;
-
     let mut interner = Interner::new();
     let atoms = AtomTable::from_interner(&mut interner);
     let _kernel_atoms = BuiltinAtoms::from_interner(&mut interner);
-
     let icfg = IntrinsicCheckConfig {
         allow_intrinsic_decls: false,
         trusted_prelude_start: prepared.trusted_prelude_start,
     };
-    let mut staged = compile_unit_interleaved_with_intrinsics(
+    let mut staged = compile_unit_interleaved_with_mode(
         file_id,
         effective,
         icfg,
         &mut interner,
         config.stage_limits,
+        mode,
     )?;
     let diagnostics = collect_unit_diagnostics(&staged, &interner);
     if !diagnostics.has_errors() {

@@ -43,6 +43,21 @@ const BUILTIN_COLL_METHODS: &[&str] = &[
 
 const BUILTIN_COLL_FIELDS: &[&str] = &["len", "count", "keys", "values", "inverse", "image"];
 
+/// Returns `true` when block statement `sid` requires residualization in `eval_r1`
+/// (multi-target/record destructuring, or an exposed binding in a Form 2 tail-less block).
+pub(crate) fn block_stmt_is_nonstatic(ast: &AstArena, sid: StmtId, no_tail: bool) -> bool {
+    if no_tail && ast.syntax_mode() == zed_syntax::SyntaxMode::DotAssign {
+        return true;
+    }
+    let Some(Stmt::Bind { targets, .. }) = ast.stmt(sid) else {
+        return false;
+    };
+    let is_rec = ast
+        .stmt_dot_meta(sid)
+        .is_some_and(|m| matches!(m.destruct, zed_syntax::BindDestructShape::Record { .. }));
+    targets.len() != 1 || is_rec
+}
+
 /// Prunes `ResolveError::UnresolvedName` entries that either were accepted by
 /// `zed-check` as built-in collection/remap operations or lie strictly inside a
 /// dead branch arm pruned by `GuardSelect`.
@@ -148,6 +163,7 @@ pub(crate) fn build_pruned_ast_for_elab(
         return None;
     }
     let mut out = AstArena::new();
+    out.set_syntax_mode(ast.syntax_mode());
     let mut extra_exprs: Vec<(Expr, Span)> = Vec::new();
     let mut extra_stmts: Vec<(Stmt, Span)> = Vec::new();
     let base_expr_count = ast.expr_count();
@@ -200,7 +216,8 @@ pub(crate) fn build_pruned_ast_for_elab(
                 let _ = out.alloc_expr(Expr::Block { stmts, tail }, span);
             }
         } else {
-            let _ = out.alloc_expr(expr.clone(), span);
+            let new_id = out.alloc_expr(expr.clone(), span);
+            out.set_if_style(new_id, ast.if_style(eid));
         }
     }
     for (expr, span) in extra_exprs {
@@ -232,10 +249,13 @@ fn copy_non_expr_arenas(ast: &AstArena, out: &mut AstArena, extra_stmts: Vec<(St
     for i in 0..ast.stmt_count() {
         let sid = StmtId(i as u32);
         if let Some(stmt) = ast.stmt(sid) {
-            let _ = out.alloc_stmt(
+            let new_sid = out.alloc_stmt(
                 stmt.clone(),
                 ast.stmt_span(sid).unwrap_or_else(Span::synthetic),
             );
+            if let Some(meta) = ast.stmt_dot_meta(sid) {
+                out.set_stmt_dot_meta(new_sid, meta.clone());
+            }
         }
     }
     for (stmt, span) in extra_stmts {
@@ -250,6 +270,9 @@ fn copy_non_expr_arenas(ast: &AstArena, out: &mut AstArena, extra_stmts: Vec<(St
             );
             if let Some(annot) = ast.import_pin_annot(did) {
                 out.set_import_pin_annot(new_id, annot);
+            }
+            if let Some(meta) = ast.decl_dot_meta(did) {
+                out.set_decl_dot_meta(new_id, meta.clone());
             }
         }
     }
@@ -380,6 +403,16 @@ f(xs: [int], m: Map(int, int)) -> int = {
             first: Span::synthetic(),
             second: Span::synthetic(),
         });
+        let err_spans: FastHashSet<Span> = resolved
+            .errors
+            .iter()
+            .filter_map(|e| match e {
+                ResolveError::UnresolvedName { span, .. } => Some(*span),
+                _ => None,
+            })
+            .collect();
+        let ok = collect_resolved_builtin_spans(&parsed.arena, &typed, &interner, &err_spans);
+        assert!(!ok.is_empty());
         prune_resolved_builtin_method_errors(&parsed.arena, &typed, &interner, &[], &mut resolved);
         assert!(
             resolved

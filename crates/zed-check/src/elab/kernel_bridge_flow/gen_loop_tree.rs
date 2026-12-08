@@ -8,23 +8,29 @@ use zed_kernel::{MatchArm as KMatchArm, Pattern as KPattern, Term, TermId, Value
 use zed_span::Span;
 use zed_syntax::ast::{BindTarget, Decl, Expr, ExprId, MatchArm, Pat, PatId, Stmt, StmtId};
 
+use crate::elab::block_elab::destruct::{
+    loop_bind_proj, project_kernel_loop_val, stmt_bind_parts, stmt_expr_part, wrap_ktree_bound,
+};
 use crate::elab::kernel_bridge::{KFuncInfo, KernelLowerer, def_sym};
 use crate::elab::lower_gen_branch::TreeMode;
 use crate::elab::lower_gen_branch::deps::TreeDepCache;
 use crate::elab::{ElabError, unwrap_annotated};
 use crate::lit::parse_int_lexeme;
 
-use super::gen_loop::{klet, ktuple_get, kvar};
+use super::gen_loop::{klet, kvar};
 
 pub(crate) fn lower_ktree_expr(
     ctx: &mut KernelLowerer<'_>,
-    eid: ExprId,
+    mut eid: ExprId,
     mode: &TreeMode,
     entry_val: TermId,
     break_levels: &FastHashMap<StmtId, u32>,
     dep_cache: &mut TreeDepCache,
     span: Span,
 ) -> Result<TermId, ElabError> {
+    while let Some(Expr::Annotated { expr, .. }) = ctx.ast.expr(eid) {
+        eid = *expr;
+    }
     if !dep_cache.is_active(ctx.ast, ctx.interner, mode, break_levels, eid) {
         return Ok(entry_val);
     }
@@ -110,10 +116,12 @@ fn lower_ktree_block(
             continue;
         }
         let has_suffix = bplan.suffix_active.get(idx).copied().unwrap_or(false);
+        let bneed = bplan.bind_needed.get(idx).copied().unwrap_or(false);
+        let ract = bplan.rhs_active.get(idx).copied().unwrap_or(false);
         if step_ktree_block_stmt(
             ctx,
             sid,
-            has_suffix,
+            (has_suffix, bneed, ract),
             mode,
             cur_sym,
             break_levels,
@@ -146,7 +154,7 @@ fn lower_ktree_block(
 fn step_ktree_block_stmt(
     ctx: &mut KernelLowerer<'_>,
     sid: StmtId,
-    has_active_suffix: bool,
+    flags: (bool, bool, bool),
     mode: &TreeMode,
     cur_sym: zed_intern::SymId,
     break_levels: &FastHashMap<StmtId, u32>,
@@ -155,61 +163,109 @@ fn step_ktree_block_stmt(
     ops: &mut Vec<BlockOp>,
 ) -> Result<bool, ElabError> {
     let sspan = ctx.ast.stmt_span(sid).unwrap_or(span);
-    match ctx.ast.stmt(sid).cloned() {
-        Some(Stmt::Break) => {
-            let t_lit = ctx.arena.alloc_spanned(Term::Lit(Value::Bool(true)), sspan);
-            ops.push(BlockOp::UpdateCur(t_lit, sspan));
-            return Ok(true);
+    if matches!(ctx.ast.stmt(sid), Some(Stmt::Break)) {
+        let t_lit = ctx.arena.alloc_spanned(Term::Lit(Value::Bool(true)), sspan);
+        ops.push(BlockOp::UpdateCur(t_lit, sspan));
+        return Ok(true);
+    }
+    if let Some(parts) = stmt_bind_parts(ctx.ast, sid) {
+        step_ktree_bind_stmt(
+            ctx,
+            parts,
+            flags,
+            mode,
+            cur_sym,
+            break_levels,
+            dep_cache,
+            ops,
+        )?;
+        return Ok(false);
+    }
+    if let Some(sub_eid) = stmt_expr_part(ctx.ast, sid) {
+        let cur_v = kvar(cur_sym, sspan, ctx);
+        let sub_t = lower_ktree_expr(ctx, sub_eid, mode, cur_v, break_levels, dep_cache, sspan)?;
+        if matches!(mode, TreeMode::Break { .. }) && flags.0 {
+            ops.push(BlockOp::ShortCircuitBreak(sub_t, sspan));
+        } else {
+            ops.push(BlockOp::UpdateCur(sub_t, sspan));
         }
-        Some(Stmt::Bind { targets, value, .. }) => {
-            let vt = ctx.lower_expr_iter(value)?;
-            if let TreeMode::Primed { primed_sym, .. } = mode
-                && matches!(targets.as_slice(), [BindTarget::Name(s)] if *s == *primed_sym)
-            {
-                ops.push(BlockOp::UpdateCur(vt, sspan));
-            } else {
-                let bound_targets = bind_local_targets(ctx, &targets, sspan);
-                ops.push(BlockOp::BindTargets(bound_targets, vt, sspan));
-            }
+        return Ok(false);
+    }
+    if let Some(Stmt::Decl(raw_did)) = ctx.ast.stmt(sid) {
+        let did = unwrap_annotated(ctx.ast, *raw_did);
+        if let (
+            Some(Decl::Function {
+                name, params, body, ..
+            }),
+            Some(def_id),
+        ) = (ctx.ast.decl(did).cloned(), ctx.resolved.decl_def(did))
+        {
+            let (pmark, kparams) = enter_klocal_fn_scope(ctx, def_id, name, params, body, sspan);
+            let bterm = ctx.lower_expr_iter(body)?;
+            ops.push(finish_klocal_fn(
+                ctx, def_id, name, pmark, kparams, bterm, sspan,
+            ));
         }
-        Some(Stmt::Decl(raw_did)) => {
-            let did = unwrap_annotated(ctx.ast, raw_did);
-            let dspan = ctx.ast.decl_span(did).unwrap_or(sspan);
-            match (ctx.ast.decl(did).cloned(), ctx.resolved.decl_def(did)) {
-                (Some(Decl::Bind { targets, value, .. }), _) => {
-                    let vt = ctx.lower_expr_iter(value)?;
-                    let bound_targets = bind_local_targets(ctx, &targets, dspan);
-                    ops.push(BlockOp::BindTargets(bound_targets, vt, dspan));
-                }
-                (
-                    Some(Decl::Function {
-                        name, params, body, ..
-                    }),
-                    Some(def_id),
-                ) => {
-                    let (pmark, kparams) =
-                        enter_klocal_fn_scope(ctx, def_id, name, params, body, sspan);
-                    let bterm = ctx.lower_expr_iter(body)?;
-                    ops.push(finish_klocal_fn(
-                        ctx, def_id, name, pmark, kparams, bterm, sspan,
-                    ));
-                }
-                _ => {}
-            }
-        }
-        Some(Stmt::Expr(sub_eid)) => {
-            let cur_v = kvar(cur_sym, sspan, ctx);
-            let sub_t =
-                lower_ktree_expr(ctx, sub_eid, mode, cur_v, break_levels, dep_cache, sspan)?;
-            if matches!(mode, TreeMode::Break { .. }) && has_active_suffix {
-                ops.push(BlockOp::ShortCircuitBreak(sub_t, sspan));
-            } else {
-                ops.push(BlockOp::UpdateCur(sub_t, sspan));
-            }
-        }
-        _ => {}
     }
     Ok(false)
+}
+
+type KBindParts<'a> = (
+    &'a [BindTarget],
+    ExprId,
+    Option<&'a zed_syntax::ast::DotBindMeta>,
+    Span,
+);
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "handles primed loop update, local target binding, and nested RHS lowering"
+)]
+fn step_ktree_bind_stmt(
+    ctx: &mut KernelLowerer<'_>,
+    parts: KBindParts<'_>,
+    (has_active_suffix, bind_needed, rhs_active): (bool, bool, bool),
+    mode: &TreeMode,
+    cur_sym: zed_intern::SymId,
+    break_levels: &FastHashMap<StmtId, u32>,
+    dep_cache: &mut TreeDepCache,
+    ops: &mut Vec<BlockOp>,
+) -> Result<(), ElabError> {
+    let (targets, value, meta, bspan) = parts;
+    let targets_vec = targets.to_vec();
+    let primed_proj = if let TreeMode::Primed { primed_sym, .. } = mode {
+        targets_vec
+            .iter()
+            .position(|t| matches!(t, BindTarget::Name(s) if *s == *primed_sym))
+            .map(|pidx| loop_bind_proj(&targets_vec, meta, pidx))
+    } else {
+        None
+    };
+    if let Some(proj) = primed_proj {
+        let vt = ctx.lower_expr_iter(value)?;
+        if bind_needed {
+            let bound = bind_local_targets(ctx, &targets_vec, bspan);
+            ops.push(BlockOp::BindTargets(bound, vt, bspan));
+        }
+        let pv = project_kernel_loop_val(ctx, vt, proj, bspan);
+        ops.push(BlockOp::UpdateCur(pv, bspan));
+        return Ok(());
+    }
+    if bind_needed {
+        let vt = ctx.lower_expr_iter(value)?;
+        let bound = bind_local_targets(ctx, &targets_vec, bspan);
+        ops.push(BlockOp::BindTargets(bound, vt, bspan));
+    }
+    if rhs_active {
+        let cur_v = kvar(cur_sym, bspan, ctx);
+        let sub_t = lower_ktree_expr(ctx, value, mode, cur_v, break_levels, dep_cache, bspan)?;
+        if matches!(mode, TreeMode::Break { .. }) && has_active_suffix {
+            ops.push(BlockOp::ShortCircuitBreak(sub_t, bspan));
+        } else {
+            ops.push(BlockOp::UpdateCur(sub_t, bspan));
+        }
+    }
+    Ok(())
 }
 
 fn enter_klocal_fn_scope(
@@ -286,7 +342,7 @@ fn fold_ktree_block_ops(
                 klet(bs, bt, br, ospan, ctx)
             }
             BlockOp::BindTargets(bound, vt, ospan) => {
-                wrap_bound_targets(ctx, &bound, vt, body, ospan)
+                wrap_ktree_bound(ctx, &bound, vt, body, ospan)
             }
         };
     }
@@ -316,26 +372,6 @@ fn bind_local_targets(
             }
         })
         .collect()
-}
-
-fn wrap_bound_targets(
-    ctx: &mut KernelLowerer<'_>,
-    bound: &[Option<zed_intern::SymId>],
-    vt: TermId,
-    mut body: TermId,
-    span: Span,
-) -> TermId {
-    if let [Some(name)] = bound {
-        return klet(*name, vt, body, span, ctx);
-    }
-    let tmp = ctx.fresh_sym();
-    for (idx, opt) in bound.iter().enumerate().rev() {
-        if let Some(synth) = *opt {
-            let proj = ktuple_get(kvar(tmp, span, ctx), idx, span, ctx);
-            body = klet(synth, proj, body, span, ctx);
-        }
-    }
-    klet(tmp, vt, body, span, ctx)
 }
 
 #[expect(

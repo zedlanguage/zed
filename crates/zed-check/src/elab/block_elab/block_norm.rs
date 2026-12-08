@@ -87,17 +87,10 @@ pub(crate) fn normalize_uniform_block(
         return NormalizedBlock::raw(stmts, Some(t));
     }
     let post_tail = tail;
-    if let Some((idx, bare_e)) =
-        slice
-            .iter()
-            .enumerate()
-            .find_map(|(i, &sid)| match ast.stmt(sid) {
-                Some(Stmt::Expr(e)) if !is_stmt_only_expr(ast, resolved, typed, interner, *e) => {
-                    Some((i, *e))
-                }
-                _ => None,
-            })
-    {
+    if let Some((idx, bare_e)) = slice.iter().enumerate().find_map(|(i, &sid)| {
+        let e = crate::block_check::stmt_non_log_expr(ast, interner, sid)?;
+        (!is_stmt_only_expr(ast, resolved, typed, interner, e)).then_some((i, e))
+    }) {
         if expr_always_returns(ast, bare_e) {
             return NormalizedBlock::raw(stmts, tail);
         }

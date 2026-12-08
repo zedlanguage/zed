@@ -9,10 +9,7 @@ use zed_ds::{DiGraphBuilder, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
-use zed_syntax::ast::{
-    AstArena, BindTarget, BoundaryItem, Decl, DeclId, Expr, ExprId, IndexKey, Stmt,
-    analyze_loop_syntax, primed_base_name,
-};
+use zed_syntax::ast::{AstArena, BoundaryItem, Decl, DeclId, Expr, ExprId, IndexKey, Stmt};
 
 use crate::effects::{
     is_builtin_or_unresolved_callee, is_builtin_write_sink_name, push_non_block_children,
@@ -211,6 +208,7 @@ fn scan_empty_candidate_body(
             Some(Expr::Match { arms, .. }) if !arms.is_empty() => {
                 stack.extend(arms.iter().map(|a| a.body));
             }
+            Some(Expr::Annotated { expr, .. }) => stack.push(*expr),
             Some(Expr::For { body, .. }) => stack.push(*body),
             Some(Expr::Loop { body, .. }) => {
                 if loop_has_exposed_outputs(ast, interner, eid) {
@@ -239,28 +237,19 @@ fn scan_empty_block_stmts(
     g: &mut DiGraphBuilder,
 ) -> bool {
     for &sid in stmts {
-        match ast.stmt(sid) {
-            Some(Stmt::Bind {
-                local: false,
-                targets,
-                ..
-            }) if has_exposed_bind_target(interner, targets) => return false,
-            Some(Stmt::Return(_) | Stmt::IndexedDef { .. }) => return false,
-            Some(Stmt::Expr(e))
-                if !check_stmt_only_dep(ast, resolved, interner, idx, owner, *e, stack, g) =>
-            {
-                return false;
-            }
-            _ => {}
+        if super::dot_assign::stmt_exposes_for_prepass(ast, interner, sid) {
+            return false;
+        }
+        if matches!(ast.stmt(sid), Some(Stmt::Return(_))) {
+            return false;
+        }
+        if let Some(e) = super::dot_assign::stmt_non_log_expr(ast, interner, sid)
+            && !check_stmt_only_dep(ast, resolved, interner, idx, owner, e, stack, g)
+        {
+            return false;
         }
     }
     true
-}
-
-fn has_exposed_bind_target(interner: &Interner, targets: &[BindTarget]) -> bool {
-    targets
-        .iter()
-        .any(|t| matches!(t, BindTarget::Name(s) if primed_base_name(interner, *s).is_none()))
 }
 
 #[expect(
@@ -277,6 +266,7 @@ fn check_stmt_only_dep(
     stack: &mut Vec<ExprId>,
     g: &mut DiGraphBuilder,
 ) -> bool {
+    let eid = super::dot_assign::unwrap_annotated(ast, eid);
     match ast.expr(eid) {
         Some(
             Expr::Block { .. }
@@ -377,6 +367,7 @@ pub(super) fn is_unclassified_empty_expr(
             Some(Expr::Match { arms, .. }) if !arms.is_empty() => {
                 stack.extend(arms.iter().map(|a| a.body));
             }
+            Some(Expr::Annotated { expr, .. }) => stack.push(*expr),
             Some(Expr::For { body, .. }) => stack.push(*body),
             Some(Expr::Loop { body, .. }) => {
                 if loop_has_exposed_outputs(ast, interner, eid) {
@@ -401,7 +392,7 @@ pub(super) fn is_unclassified_empty_expr(
 }
 
 fn loop_has_exposed_outputs(ast: &AstArena, interner: &Interner, eid: ExprId) -> bool {
-    let summary = analyze_loop_syntax(ast, interner, eid);
+    let summary = crate::gen_check::dot_loop::loop_summary(ast, interner, eid);
     let local_hidden: FastHashSet<SymId> = summary.local_hidden.iter().copied().collect();
     summary.gen_vars.iter().any(|gv| !local_hidden.contains(gv))
         || summary.step_locals.iter().any(|sl| !sl.local)
@@ -447,30 +438,14 @@ fn push_unclassified_empty_stmts(
     stack: &mut Vec<ExprId>,
 ) -> bool {
     for &sid in stmts {
-        match ast.stmt(sid) {
-            Some(Stmt::Bind {
-                local: false,
-                targets,
-                ..
-            }) if has_exposed_bind_target(interner, targets) => return false,
-            Some(Stmt::Return(_) | Stmt::IndexedDef { .. }) => return false,
-            Some(Stmt::Expr(e)) => stack.push(*e),
-            Some(&Stmt::Decl(mut did)) => {
-                while let Some(Decl::Annotated { decl, .. }) = ast.decl(did) {
-                    did = *decl;
-                }
-                match ast.decl(did) {
-                    Some(Decl::Bind {
-                        local: false,
-                        targets,
-                        ..
-                    }) if has_exposed_bind_target(interner, targets) => return false,
-                    Some(Decl::IndexedDef { local: false, .. }) => return false,
-                    Some(Decl::Expr(e)) => stack.push(*e),
-                    _ => {}
-                }
-            }
-            _ => {}
+        if super::dot_assign::stmt_exposes_for_prepass(ast, interner, sid) {
+            return false;
+        }
+        if matches!(ast.stmt(sid), Some(Stmt::Return(_))) {
+            return false;
+        }
+        if let Some(e) = super::dot_assign::stmt_non_log_expr(ast, interner, sid) {
+            stack.push(e);
         }
     }
     true

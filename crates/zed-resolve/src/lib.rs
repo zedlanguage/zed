@@ -48,6 +48,7 @@ mod suggest;
 pub mod units;
 mod walk;
 mod walk_aux;
+mod walk_dot;
 mod walk_expr;
 mod walk_gen;
 mod walk_unused;

@@ -337,6 +337,10 @@ pub(crate) fn run_k_ctrl_step(
             ctx.bind_scope(name, synth);
             Ok(())
         }
+        KStep::PushUnit(span) => {
+            vals.push(ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span));
+            Ok(())
+        }
         KStep::EnterKLambda {
             params,
             body,

@@ -31,12 +31,7 @@ pub(crate) fn exec_local_decl(
     stmt_span: Span,
     work: &mut Vec<Step>,
 ) {
-    let mut annots: Vec<Annot> = Vec::new();
-    let mut decl_id = raw_decl_id;
-    while let Some(Decl::Annotated { annots: a, decl }) = inputs.ast.decl(decl_id) {
-        annots.extend(a.iter().cloned());
-        decl_id = *decl;
-    }
+    let (decl_id, annots) = unwrap_decl_annots(inputs.ast, raw_decl_id);
     let Some(decl) = inputs.ast.decl(decl_id) else {
         return;
     };
@@ -44,43 +39,117 @@ pub(crate) fn exec_local_decl(
     match decl {
         Decl::Bind {
             targets, ty, value, ..
-        } => exec_local_bind(env, inputs, targets, *ty, *value, dspan, work),
-        Decl::Function { .. } | Decl::Method { .. } => {
-            let this_ty = callables.last().and_then(|f| f.ctx.this_ty);
-            exec_local_callable_decl(env, inputs, (decl_id, decl, dspan), (annots, this_ty), work);
+        } => {
+            crate::block_check::note_decl_bind(env, inputs, decl_id, dspan);
+            exec_local_bind(env, inputs, targets, *ty, *value, dspan, work);
         }
-        Decl::TypeAlias { ty, .. } => {
-            if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
-                env.type_aliases.insert(def_id, *ty);
-                let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
-                env.lowered_aliases.insert(def_id, lowered);
-            }
+        Decl::Function {
+            name,
+            params,
+            ret_ty,
+            body,
+            tests,
+            ..
+        } => {
+            let inp = LocalCallableInput {
+                decl_id,
+                name: *name,
+                params,
+                ret_ty_ast: *ret_ty,
+                body: *body,
+                tests,
+                annots,
+                this_ty: callables.last().and_then(|f| f.ctx.this_ty),
+                is_method: false,
+                decl_span: dspan,
+            };
+            schedule_local_callable(env, inputs, inp, work);
         }
-        Decl::Struct { .. } => {
-            register_struct_decl(env, inputs, decl_id);
-            if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
-                let _ =
-                    lower_struct_by_def(env, inputs.ast, inputs.resolved, inputs.interner, def_id);
-            }
-            check_struct_defaults(env, inputs, decl_id);
+        Decl::Method {
+            receiver,
+            name,
+            params,
+            ret_ty,
+            body,
+            tests,
+            ..
+        } => {
+            let inp = LocalCallableInput {
+                decl_id,
+                name: *name,
+                params,
+                ret_ty_ast: *ret_ty,
+                body: *body,
+                tests,
+                annots,
+                this_ty: Some(resolve_named_receiver_ty(env, inputs, *receiver)),
+                is_method: true,
+                decl_span: dspan,
+            };
+            schedule_local_callable(env, inputs, inp, work);
         }
-        Decl::Signature { ty, .. } => {
-            let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
-            if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
-                env.set_def_type(def_id, lowered);
-            }
-        }
-        Decl::Expr(e) | Decl::Push { value: e, .. } => {
-            work.push(Step::PopDiscard);
-            work.push(Step::EnterExpr {
-                id: *e,
-                mode: CheckMode::Synth,
-            });
-        }
+        Decl::TypeAlias { ty, .. } => exec_local_type_alias(env, inputs, decl_id, *ty),
+        Decl::Struct { .. } => exec_local_struct(env, inputs, decl_id),
+        Decl::Signature { ty, .. } => exec_local_sig(env, inputs, decl_id, *ty),
+        Decl::Expr(e) => exec_local_discard_expr(*e, work),
+        Decl::Push { value: e, .. } => exec_local_push(env, inputs, decl_id, *e, dspan, work),
         Decl::UnitAnnot(annot) => {
             push_contract_annot_steps(env, inputs, std::slice::from_ref(annot), work);
         }
         Decl::Import { .. } | Decl::IndexedDef { .. } | Decl::Error | Decl::Annotated { .. } => {}
+    }
+}
+
+fn unwrap_decl_annots(
+    ast: &zed_syntax::ast::AstArena,
+    mut decl_id: DeclId,
+) -> (DeclId, Vec<Annot>) {
+    let mut annots = Vec::new();
+    while let Some(Decl::Annotated { annots: a, decl }) = ast.decl(decl_id) {
+        annots.extend(a.iter().cloned());
+        decl_id = *decl;
+    }
+    (decl_id, annots)
+}
+
+fn exec_local_discard_expr(id: ExprId, work: &mut Vec<Step>) {
+    work.push(Step::PopDiscard);
+    work.push(Step::EnterExpr {
+        id,
+        mode: CheckMode::Synth,
+    });
+}
+
+fn exec_local_type_alias(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    decl_id: DeclId,
+    ty: zed_syntax::ast::TypeId,
+) {
+    if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
+        env.type_aliases.insert(def_id, ty);
+        let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, ty);
+        env.lowered_aliases.insert(def_id, lowered);
+    }
+}
+
+fn exec_local_struct(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl_id: DeclId) {
+    register_struct_decl(env, inputs, decl_id);
+    if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
+        let _ = lower_struct_by_def(env, inputs.ast, inputs.resolved, inputs.interner, def_id);
+    }
+    check_struct_defaults(env, inputs, decl_id);
+}
+
+fn exec_local_sig(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    decl_id: DeclId,
+    ty: zed_syntax::ast::TypeId,
+) {
+    let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, ty);
+    if let Some(def_id) = inputs.resolved.decl_def(decl_id) {
+        env.set_def_type(def_id, lowered);
     }
 }
 
@@ -108,60 +177,25 @@ fn exec_local_bind(
     work.push(Step::EnterExpr { id: value, mode });
 }
 
-fn exec_local_callable_decl(
+fn exec_local_push(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    target: (DeclId, &Decl, Span),
-    meta: (Vec<Annot>, Option<TypeId>),
+    decl_id: DeclId,
+    e: ExprId,
+    dspan: Span,
     work: &mut Vec<Step>,
 ) {
-    let (decl_id, decl, decl_span) = target;
-    let (annots, outer_this) = meta;
-    let (name, params, ret_ty_ast, body, tests, this_ty, is_method) = match decl {
-        Decl::Function {
-            name,
-            params,
-            ret_ty,
-            body,
-            tests,
-            ..
-        } => (*name, params, *ret_ty, *body, tests, outer_this, false),
-        Decl::Method {
-            receiver,
-            name,
-            params,
-            ret_ty,
-            body,
-            tests,
-            ..
-        } => (
-            *name,
-            params,
-            *ret_ty,
-            *body,
-            tests,
-            Some(resolve_named_receiver_ty(env, inputs, *receiver)),
-            true,
-        ),
-        _ => return,
-    };
-    schedule_local_callable(
-        env,
-        inputs,
-        LocalCallableInput {
-            decl_id,
-            name,
-            params,
-            ret_ty_ast,
-            body,
-            tests,
-            annots,
-            this_ty,
-            is_method,
-            decl_span,
-        },
-        work,
-    );
+    if let Some((ack_sym, _)) = inputs.ast.decl_ack_target(decl_id)
+        && let Some(def_id) = env.binder_def(ack_sym, dspan)
+    {
+        env.set_def_type(def_id, env.arena.unit);
+        env.bind_scope_sym(ack_sym, def_id);
+    }
+    work.push(Step::PopDiscard);
+    work.push(Step::EnterExpr {
+        id: e,
+        mode: CheckMode::Synth,
+    });
 }
 
 /// Executes iterative completion steps produced by [`exec_local_decl`].

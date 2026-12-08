@@ -6,7 +6,7 @@ use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, BindTarget, Expr, ExprId, ForGen, StmtId, analyze_loop_syntax};
+use zed_syntax::ast::{AstArena, BindTarget, Expr, ExprId, ForGen, StmtId};
 use zed_types::{TypeId, TypeNode, unfold_head, without_atoms};
 
 use crate::env::TypeEnv;
@@ -39,7 +39,7 @@ pub(crate) fn enter_for_expr(
     span: Span,
     work: &mut Vec<Step>,
 ) {
-    let summary = analyze_loop_syntax(inputs.ast, inputs.interner, id);
+    let summary = super::dot_loop::loop_summary(inputs.ast, inputs.interner, id);
     let resume_at = work.len();
     env.gen_plans.frames.push(GenFrame::AfterForIters {
         resume_at,

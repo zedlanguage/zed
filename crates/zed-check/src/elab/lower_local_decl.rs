@@ -19,10 +19,12 @@ use zed_types::TypeNode;
 use zed_zir::{FuncId, ParamSpec, RegionId, RegionKind, ValueId};
 
 use self::order::visit_expr_def_refs;
+pub(crate) use crate::elab::block_elab::destruct::finish_zir_local_func;
+use crate::elab::block_elab::destruct::{push_kpush_stmt, push_zir_push_stmt};
 use crate::elab::kernel_bridge::{KFuncInfo, KernelLowerer, def_sym};
 use crate::elab::kernel_bridge_step::{KBlockItem, KStep};
 use crate::elab::lower_discard::{classify_kbind_item, classify_kdiscard_item};
-use crate::elab::lower_expr_step::{FuncMeta, LowerStep, SavedLambdaEnv, ZirLowerer, pop_val};
+use crate::elab::lower_expr_step::{FuncMeta, LowerStep, SavedLambdaEnv, ZirLowerer};
 use crate::elab::lower_ty::lower_type_to_edge_fact;
 use crate::elab::{ElabError, unwrap_annotated};
 use crate::env::TypedUnit;
@@ -61,6 +63,7 @@ pub(crate) fn exec_zir_local_decl(
     raw_decl_id: DeclId,
     stmt_span: Span,
     work: &mut Vec<LowerStep>,
+    vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
     let decl_id = unwrap_annotated(ctx.ast, raw_decl_id);
     let Some(decl) = ctx.ast.decl(decl_id).cloned() else {
@@ -69,23 +72,22 @@ pub(crate) fn exec_zir_local_decl(
     let dspan = ctx.ast.decl_span(decl_id).unwrap_or(stmt_span);
     match decl {
         Decl::Bind { targets, value, .. } => {
-            work.push(LowerStep::FinishBindStmt {
-                targets,
-                span: dspan,
-            });
-            work.push(LowerStep::PopNonTail);
+            work.extend([
+                LowerStep::FinishBindStmt {
+                    targets,
+                    span: dspan,
+                },
+                LowerStep::PopNonTail,
+                LowerStep::EnterExpr(value),
+            ]);
             ctx.non_tail_depth += 1;
-            work.push(LowerStep::EnterExpr(value));
             Ok(())
         }
         Decl::Function {
             name, params, body, ..
         } => enter_zir_local_fn(ctx, decl_id, name, params, body, dspan, work),
         Decl::Expr(e) | Decl::Push { value: e, .. } => {
-            work.push(LowerStep::PopDiscard);
-            work.push(LowerStep::PopNonTail);
-            ctx.non_tail_depth += 1;
-            work.push(LowerStep::EnterExpr(e));
+            push_zir_push_stmt(ctx, ctx.ast.decl_ack_target(decl_id), e, dspan, work, vals);
             Ok(())
         }
         Decl::Method { .. } => Err(ElabError::UnsupportedExpr {
@@ -204,29 +206,6 @@ fn enter_lifted_zir_local_fn(
     Ok(())
 }
 
-/// Finalizes a lifted zero-capture local function, restores the enclosing
-/// lexical environment, and records its surface symbol for punned arguments
-/// without binding it as a runtime closure value.
-pub(crate) fn finish_zir_local_func(
-    ctx: &mut ZirLowerer<'_>,
-    st: LocalFuncStep,
-    vals: &mut Vec<ValueId>,
-) -> Result<(), ElabError> {
-    let body_val = pop_val(vals);
-    ctx.set_region_results(st.body_rid, &[body_val]);
-    ctx.cur_region = st.saved.region;
-    ctx.def_values = st.saved.def_values;
-    ctx.scope_syms = st.saved.scope_syms;
-    ctx.def_undo = st.saved.def_undo;
-    ctx.sym_undo = st.saved.sym_undo;
-    ctx.this_val = st.saved.this_val;
-    ctx.non_tail_depth = st.saved.non_tail_depth;
-    let prev_s = ctx.scope_syms.insert(st.name, st.def_id);
-    ctx.sym_undo.push((st.name, prev_s));
-    let _ = (st.fid, st.span);
-    Ok(())
-}
-
 /// Schedules kernel-oracle lowering for a block-local `Stmt::Decl`.
 pub(crate) fn enter_kernel_local_decl(
     ctx: &mut KernelLowerer<'_>,
@@ -268,17 +247,24 @@ pub(crate) fn enter_kernel_local_decl(
             items,
             stmt_chunks,
         ),
-        Decl::Expr(e) | Decl::Push { value: e, .. } => {
+        Decl::Expr(e) => {
             stmt_chunks.push(vec![
                 KStep::PopNonTail,
                 KStep::EnterExpr(e),
                 KStep::PushNonTail,
             ]);
-            items.push(if matches!(decl, Decl::Push { .. }) {
-                KBlockItem::Discard
-            } else {
-                classify_kdiscard_item(ctx, e, dspan)
-            });
+            items.push(classify_kdiscard_item(ctx, e, dspan));
+            Ok(())
+        }
+        Decl::Push { value: e, .. } => {
+            push_kpush_stmt(
+                ctx,
+                ctx.ast.decl_ack_target(decl_id),
+                e,
+                dspan,
+                items,
+                stmt_chunks,
+            );
             Ok(())
         }
         Decl::Method { .. } => Err(ElabError::UnsupportedExpr {
@@ -482,17 +468,15 @@ pub(super) fn allocate_lifted_zir_fn(
     let (body_rid, param_vids) = ctx.create_region(RegionKind::Function, &specs);
     let fid = ctx.add_function(name, body_rid, false, span);
     let _ = ctx.func_ids.insert(def_id, fid);
-    ctx.func_meta.insert(
-        def_id,
-        FuncMeta {
-            func_id: fid,
-            body_rid,
-            param_vids,
-            param_facts,
-            ret_fact,
-            ast_params: params.to_vec(),
-            is_method: false,
-            body_expr: body,
-        },
-    );
+    let meta = FuncMeta {
+        func_id: fid,
+        body_rid,
+        param_vids,
+        param_facts,
+        ret_fact,
+        ast_params: params.to_vec(),
+        is_method: false,
+        body_expr: body,
+    };
+    ctx.func_meta.insert(def_id, meta);
 }

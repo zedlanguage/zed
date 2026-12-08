@@ -25,6 +25,7 @@ use zed_span::Span;
 use zed_syntax::ast::{CallArg, Expr, ExprId, Param, Stmt, StmtId};
 
 use crate::atom_bubble::prelude_arg_flags;
+use crate::elab::block_elab::destruct;
 use crate::elab::block_elab::{
     KBlockFinish, collect_kblock_prefix_chunks, finish_kblock_default_body, plan_kblock_with_norm,
     push_kblock_finish_uniform, push_kbranch_spec, schedule_kblock_bare_and_post,
@@ -36,7 +37,7 @@ use crate::elab::kernel_bridge_step::{
     KBlockItem, KCallKind, KStep, drain_terms, emit_kprelude, pop_term,
 };
 use crate::elab::kernel_bridge_with::wrap_atom_passthrough;
-use crate::elab::lower_discard::{classify_kbind_item, classify_kdiscard_item, wrap_kbind_targets};
+use crate::elab::lower_discard::{classify_kbind_item, classify_kdiscard_item};
 use crate::elab::lower_local_decl::order::{order_kblock_chunks, raw_karg_sources};
 use crate::elab::lower_local_decl::{enter_kernel_local_decl, enter_klambda_impl, wrap_kdef_let};
 use crate::elab::{ArgSource, ElabError, match_call_args_at};
@@ -154,12 +155,14 @@ pub(crate) fn push_kprefix_stmt(
             items.push(classify_kdiscard_item(ctx, e, sspan));
         }
         Stmt::Push { value: e, .. } => {
-            stmt_chunks.push(vec![
-                KStep::PopNonTail,
-                KStep::EnterExpr(e),
-                KStep::PushNonTail,
-            ]);
-            items.push(KBlockItem::Discard);
+            destruct::push_kpush_stmt(
+                ctx,
+                ctx.ast.stmt_ack_target(sid),
+                e,
+                sspan,
+                items,
+                stmt_chunks,
+            );
         }
         Stmt::Decl(did) => {
             enter_kernel_local_decl(ctx, did, sspan, items, stmt_chunks)?;
@@ -289,7 +292,7 @@ pub(crate) fn finish_kblock(
                 span: bspan,
             } => {
                 let expr_val = pop_term(vals);
-                body = wrap_kbind_targets(ctx, targets, &[], expr_val, body, *bspan);
+                body = destruct::wrap_kbind(ctx, targets, &[], expr_val, body, *bspan);
             }
             KBlockItem::BindGuard {
                 targets,
@@ -297,7 +300,7 @@ pub(crate) fn finish_kblock(
                 span: bspan,
             } => {
                 let expr_val = pop_term(vals);
-                body = wrap_kbind_targets(ctx, targets, wild_slots, expr_val, body, *bspan);
+                body = destruct::wrap_kbind(ctx, targets, wild_slots, expr_val, body, *bspan);
             }
             KBlockItem::BindDef { sym, span: bspan } => {
                 let expr_val = pop_term(vals);

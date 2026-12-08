@@ -14,8 +14,7 @@ use crate::imports::{bind_single_import, import_decl_to_spec};
 use crate::model::{DefId, DefKind, Namespace, Resolution, ResolveError, ScopeKind, UnitId};
 use crate::scopes::LexicalEnv;
 use crate::units::UnitGraph;
-use crate::walk_expr::{push_annot_args, push_bind_decl};
-use crate::walk_gen::push_indexed_def;
+use crate::walk_expr::push_annot_args;
 
 pub(crate) const MAX_TYPO_SUGGESTIONS: usize = 3;
 
@@ -205,21 +204,38 @@ impl WalkCtx<'_> {
                 ty,
             } => self.step_type_alias_decl(id, *local, *name, type_params, *ty, is_top, span, work),
             Decl::Bind {
-                targets, ty, value, ..
-            } => push_bind_decl(targets, *ty, *value, is_top, span, work),
+                local,
+                targets,
+                ty,
+                value,
+            } => self.step_decl_bind(
+                id,
+                *local,
+                &targets.clone(),
+                *ty,
+                *value,
+                is_top,
+                span,
+                work,
+            ),
             Decl::IndexedDef {
                 name,
                 keys,
                 value,
                 boundaries,
                 ..
-            } => push_indexed_def(*name, keys, *value, boundaries, is_top, span, work),
+            } => self.step_indexed_def_with_meta(
+                *name,
+                keys,
+                *value,
+                boundaries,
+                is_top,
+                self.arena.decl_dot_meta(id),
+                span,
+                work,
+            ),
             Decl::Push { target, value } => {
-                work.push(Work::Expr(*value));
-                for &k in target.keys.iter().rev() {
-                    work.push(Work::Expr(k));
-                }
-                self.check_push_target_root(&target.path, span);
+                self.step_decl_push(id, target, *value, is_top, span, work)
             }
             Decl::Signature { ty, .. } => work.push(Work::Type(*ty)),
             Decl::UnitAnnot(annot) => push_annot_args(annot, work),
@@ -444,43 +460,6 @@ impl WalkCtx<'_> {
         }
         work.push(Work::EnterScope {
             kind: ScopeKind::Struct,
-            span,
-        });
-        if let Some(def_id) = owner_def {
-            work.push(Work::EnterDeclBody(def_id));
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "type-alias helper receives extracted fields without re-querying arena"
-    )]
-    fn step_type_alias_decl(
-        &mut self,
-        id: DeclId,
-        local: bool,
-        name: SymId,
-        type_params: &[TypeParamDecl],
-        ty: TypeId,
-        is_top: bool,
-        span: Span,
-        work: &mut Vec<Work>,
-    ) {
-        let owner_def = if is_top {
-            local.then(|| self.decl_defs.get(id.0).copied()).flatten()
-        } else {
-            self.bind_nested_type(name, DefKind::Type, local, span, id)
-        };
-        if let Some(def_id) = owner_def {
-            work.push(Work::LeaveDeclBody(def_id));
-        }
-        work.push(Work::ExitScope);
-        work.push(Work::Type(ty));
-        for tp in type_params.iter().rev() {
-            work.push(Work::BindTypeParam(*tp));
-        }
-        work.push(Work::EnterScope {
-            kind: ScopeKind::TypeAlias,
             span,
         });
         if let Some(def_id) = owner_def {

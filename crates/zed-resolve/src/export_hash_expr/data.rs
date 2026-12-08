@@ -183,3 +183,50 @@ fn hash_step_expr_ctrl(expr: &Expr, h: &mut Hasher, work: &mut Vec<HashWork>) {
         other => hash_step_expr_match_for(other, h, work),
     }
 }
+
+pub(super) fn hash_dot_bind_meta(
+    meta: &zed_syntax::DotBindMeta,
+    stmt: &zed_syntax::ast::Stmt,
+    interner: &StringInterner,
+    h: &mut Hasher,
+) {
+    h.write_tag(0x7A);
+    h.write_u64(u64::try_from(meta.exposed_targets.len()).unwrap_or(u64::MAX));
+    for &exp in &meta.exposed_targets {
+        h.write_bool(exp);
+    }
+    if let zed_syntax::ast::Stmt::Bind { targets, .. } = stmt {
+        for (i, t) in targets.iter().enumerate() {
+            if meta.target_exposed(i)
+                && let zed_syntax::ast::BindTarget::Name(sym) = t
+            {
+                h.write_str(interner.resolve_or_empty(*sym));
+            }
+        }
+    }
+    match &meta.destruct {
+        zed_syntax::BindDestructShape::Plain => h.write_tag(0),
+        zed_syntax::BindDestructShape::Tuple { whole_exposed } => {
+            h.write_tag(1);
+            h.write_bool(*whole_exposed);
+        }
+        zed_syntax::BindDestructShape::Record {
+            whole_exposed,
+            fields,
+        } => {
+            h.write_tag(2);
+            h.write_bool(*whole_exposed);
+            for f in fields {
+                h.write_str(interner.resolve_or_empty(f.field));
+                h.write_bool(f.exposed);
+            }
+        }
+    }
+    if let Some((sym, exp)) = meta.ack_target {
+        h.write_bool(true);
+        h.write_bool(exp);
+        if exp {
+            h.write_str(interner.resolve_or_empty(sym));
+        }
+    }
+}

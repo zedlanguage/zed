@@ -4,19 +4,18 @@
 
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
-use zed_resolve::{DefId, DefKind, Resolution, ResolvedUnit};
 use zed_span::Span;
-use zed_syntax::ast::{BindTarget, Decl, DeclId, Expr, ExprId, Stmt, StmtId, primed_base_name};
+use zed_syntax::ast::{
+    BindTarget, Decl, DeclId, DotBindMeta, Expr, ExprId, Stmt, StmtId, primed_base_name,
+};
 use zed_types::TypeId;
 
-use crate::effects::{is_builtin_or_unresolved_callee, is_builtin_write_sink_name};
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
 
 use super::branches::{block_always_diverges, expr_has_loop_or_stream_effect};
-use super::diags::{
-    BareExprInfo, UnmaskedBindingInfo, emit_multiple_bare_expressions, emit_unmasked_block_binding,
-};
+use super::diags::{BareExprInfo, UnmaskedBindingInfo, emit_multiple_bare_expressions};
+use super::sinks::is_statement_only_expr;
 use super::{BlockForm, EmptyBlockCheck};
 
 pub(super) struct BlockScan {
@@ -51,6 +50,10 @@ pub(crate) fn finish_uniform_block(
         env.blocks.diverging_exprs.insert(id);
     }
     let scan = scan_block_items(env, inputs, id, raw_tail_ty);
+    if block_diverges && !scan.exposed.is_empty() && super::dot_assign_active(inputs.ast) {
+        let spans: Vec<Span> = scan.exposed.iter().map(|e| e.1).collect();
+        return super::dot_assign::report_diverging_exposed(env, inputs, id, &spans);
+    }
     if scan.bare_exprs.len() >= 2 {
         emit_multiple_bare_expressions(
             env,
@@ -95,7 +98,7 @@ fn report_unmasked_block(
         )
         .collect();
     let last_bare = scan.bare_exprs[scan.bare_exprs.len() - 1];
-    emit_unmasked_block_binding(env, inputs.interner, inputs.source, &unmasked, last_bare.1);
+    super::dot_diags::emit_bare_with_exposed(env, inputs, &unmasked, last_bare.1);
     env.blocks.block_forms.insert(id, BlockForm::BareExpr);
     last_bare.2
 }
@@ -135,7 +138,7 @@ fn classify_bare_or_collapsed_block(
 ) -> TypeId {
     let (bare_eid, _, bare_ty) = scan.bare_exprs[0];
     let ret_ty = if diverges { env.arena.never } else { bare_ty };
-    if let Some(sub_id) = bare_eid
+    if let Some(sub_id) = bare_eid.map(|e| super::dot_assign::unwrap_annotated(inputs.ast, e))
         && matches!(
             inputs.ast.expr(sub_id),
             Some(Expr::If { .. } | Expr::Match { .. } | Expr::Block { .. })
@@ -238,12 +241,25 @@ fn scan_stmt(env: &mut TypeEnv, inputs: &CheckInputs<'_>, sid: StmtId, scan: &mu
             value,
             ..
         } => {
-            scan_bind_targets(env, inputs.interner, *local, targets, sspan, true, scan);
+            let meta = inputs.ast.stmt_dot_meta(sid);
+            scan_bind_targets(
+                env,
+                inputs.interner,
+                (*local, meta),
+                targets,
+                sspan,
+                true,
+                scan,
+            );
             if expr_has_loop_or_stream_effect(env, inputs, *value) {
                 scan.has_loop_or_stream_effect = true;
             }
         }
         Stmt::IndexedDef { name, .. } => {
+            if super::dot_assign_active(inputs.ast) && !inputs.ast.stmt_target_exposed(sid, 0) {
+                scan.has_local_bind = true;
+                return;
+            }
             let ty = lookup_local_binding_type(env, *name, sspan);
             scan.exposed.push((*name, sspan, ty, true));
         }
@@ -261,13 +277,16 @@ fn scan_stmt(env: &mut TypeEnv, inputs: &CheckInputs<'_>, sid: StmtId, scan: &mu
         }
         Stmt::Expr(e) => scan_expr_stmt(env, inputs, *e, sspan, scan),
         Stmt::Push { target, .. } => {
-            if target
+            if super::dot_assign_active(inputs.ast)
+                && let Some((sym, true)) = inputs.ast.stmt_ack_target(sid)
+            {
+                scan.exposed
+                    .push((sym, sspan, lookup_local_binding_type(env, sym, sspan), true));
+            }
+            scan.has_loop_or_stream_effect |= target
                 .path
                 .first()
-                .is_some_and(|&s| primed_base_name(inputs.interner, s).is_some())
-            {
-                scan.has_loop_or_stream_effect = true;
-            }
+                .is_some_and(|&s| primed_base_name(inputs.interner, s).is_some());
         }
         Stmt::Break | Stmt::While(_) | Stmt::Until(_) | Stmt::Error => {
             scan.has_loop_or_stream_effect = true;
@@ -278,7 +297,7 @@ fn scan_stmt(env: &mut TypeEnv, inputs: &CheckInputs<'_>, sid: StmtId, scan: &mu
 }
 
 fn scan_decl_stmt(
-    env: &TypeEnv,
+    env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     mut did: DeclId,
     sspan: Span,
@@ -302,7 +321,16 @@ fn scan_decl_stmt(
             value,
             ..
         }) => {
-            scan_bind_targets(env, inputs.interner, *local, targets, dspan, true, scan);
+            let meta = inputs.ast.decl_dot_meta(did);
+            scan_bind_targets(
+                env,
+                inputs.interner,
+                (*local, meta),
+                targets,
+                dspan,
+                true,
+                scan,
+            );
             if expr_has_loop_or_stream_effect(env, inputs, *value) {
                 scan.has_loop_or_stream_effect = true;
             }
@@ -315,32 +343,47 @@ fn scan_decl_stmt(
             }
         }
         Some(Decl::IndexedDef { local, name, .. }) => {
-            if *local {
+            let is_local = if super::dot_assign_active(inputs.ast) {
+                !inputs
+                    .ast
+                    .decl_dot_meta(did)
+                    .is_some_and(|m| m.target_exposed(0))
+            } else {
+                *local
+            };
+            if is_local {
                 scan.has_local_bind = true;
             } else {
                 let ty = lookup_local_binding_type(env, *name, dspan);
                 scan.exposed.push((*name, dspan, ty, true));
             }
         }
-        Some(Decl::Push { target, .. })
-            if target
+        Some(Decl::Push { target, .. }) => {
+            if super::dot_assign_active(inputs.ast)
+                && let Some((sym, true)) = inputs.ast.decl_ack_target(did)
+            {
+                scan.exposed
+                    .push((sym, dspan, lookup_local_binding_type(env, sym, dspan), true));
+            }
+            scan.has_loop_or_stream_effect |= target
                 .path
                 .first()
-                .is_some_and(|&s| primed_base_name(inputs.interner, s).is_some()) =>
-        {
-            scan.has_loop_or_stream_effect = true;
+                .is_some_and(|&s| primed_base_name(inputs.interner, s).is_some());
         }
         _ => {}
     }
 }
 
 fn scan_expr_stmt(
-    env: &TypeEnv,
+    env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     e: ExprId,
     sspan: Span,
     scan: &mut BlockScan,
 ) {
+    if super::dot_assign::report_unbound_stmt_expr(env, inputs, e, sspan) {
+        return;
+    }
     if is_statement_only_expr(env, inputs, e) {
         scan.has_loop_or_stream_effect |= expr_has_loop_or_stream_effect(env, inputs, e);
     } else {
@@ -361,13 +404,13 @@ fn scan_expr_stmt(
 fn scan_bind_targets(
     env: &TypeEnv,
     interner: &Interner,
-    local: bool,
+    (local, meta): (bool, Option<&DotBindMeta>),
     targets: &[BindTarget],
     sspan: Span,
     can_prepend_local: bool,
     scan: &mut BlockScan,
 ) {
-    for &t in targets {
+    for (i, &t) in targets.iter().enumerate() {
         let BindTarget::Name(sym) = t else {
             continue;
         };
@@ -375,7 +418,7 @@ fn scan_bind_targets(
             scan.has_loop_or_stream_effect = true;
             continue;
         }
-        if local {
+        if meta.map_or(local, |m| !m.target_exposed(i)) {
             scan.has_local_bind = true;
         } else {
             let ty = lookup_local_binding_type(env, sym, sspan);
@@ -419,71 +462,6 @@ fn return_stmt_value(
             (None, sspan, env.arena.tuple(items))
         }
     }
-}
-
-fn is_statement_only_expr(env: &TypeEnv, inputs: &CheckInputs<'_>, eid: ExprId) -> bool {
-    if env.blocks.is_empty_form(eid) {
-        return true;
-    }
-    let Some(expr) = inputs.ast.expr(eid) else {
-        return false;
-    };
-    match expr {
-        Expr::MutMethodCall { .. } => true,
-        Expr::Call { callee, .. } => {
-            if let Some(&def_id) = env.selected_calls.get(eid.0) {
-                return env.blocks.empty_defs.contains(&def_id)
-                    || (is_prelude_def(inputs.resolved, def_id)
-                        && is_builtin_void_sink_call(inputs, *callee));
-            }
-            match inputs.resolved.expr_resolution(*callee) {
-                Some(Resolution::Single(def_id)) => {
-                    env.blocks.empty_defs.contains(def_id)
-                        || (is_prelude_def(inputs.resolved, *def_id)
-                            && is_builtin_void_sink_call(inputs, *callee))
-                }
-                Some(Resolution::Overload(set_id)) => {
-                    let cands = inputs.resolved.overload_candidates(*set_id);
-                    !cands.is_empty() && cands.iter().all(|d| env.blocks.empty_defs.contains(d))
-                }
-                None | Some(Resolution::Error) => is_builtin_void_sink_call(inputs, *callee),
-                _ => false,
-            }
-        }
-        Expr::MethodCall { method, .. } => {
-            if let Some(&def_id) = env.selected_calls.get(eid.0) {
-                return env.blocks.empty_defs.contains(&def_id)
-                    || (is_prelude_def(inputs.resolved, def_id)
-                        && is_builtin_void_sink_method(inputs.interner, *method));
-            }
-            is_builtin_void_sink_method(inputs.interner, *method)
-        }
-        _ => false,
-    }
-}
-
-fn is_builtin_void_sink_method(interner: &Interner, method: SymId) -> bool {
-    interner
-        .resolve(method)
-        .is_some_and(|m| is_builtin_write_sink_name(m) || matches!(m, "send" | "emit"))
-}
-
-fn is_prelude_def(resolved: &ResolvedUnit, def_id: DefId) -> bool {
-    matches!(
-        resolved.defs.get(def_id).map(|info| info.kind),
-        Some(DefKind::Prelude { .. })
-    )
-}
-
-fn is_builtin_void_sink_call(inputs: &CheckInputs<'_>, callee: ExprId) -> bool {
-    let Some(Expr::Name(sym)) = inputs.ast.expr(callee) else {
-        return false;
-    };
-    is_builtin_or_unresolved_callee(inputs.resolved, callee)
-        && inputs
-            .interner
-            .resolve(*sym)
-            .is_some_and(|n| is_builtin_write_sink_name(n) || n == "emit")
 }
 
 fn single_bare_value_type(

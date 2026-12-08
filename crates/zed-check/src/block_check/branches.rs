@@ -19,8 +19,9 @@ use crate::infer::CheckInputs;
 use super::analyze::scan_block_items;
 use super::diags::{
     UnmaskedBindingInfo, emit_branch_binding_mismatch, emit_branch_shape_mismatch,
-    emit_multiple_bare_expressions, emit_one_armed_if_shape_mismatch, emit_unmasked_block_binding,
+    emit_multiple_bare_expressions, emit_one_armed_if_shape_mismatch,
 };
+use super::dot_diags::{emit_branch_exposed_mismatch, emit_one_armed_exposed_mismatch};
 use super::{BlockForm, BranchShape, EmptyBlockCheck};
 
 /// Returns `true` in `O(|direct stmts|)` iff block `id` unconditionally
@@ -37,13 +38,15 @@ pub(super) fn block_always_diverges(
     let Some(Expr::Block { stmts, tail }) = ast.expr(id) else {
         return false;
     };
-    tail.is_some_and(|t| env.blocks.diverging_exprs.contains(&t))
-        || stmts.iter().any(|&sid| match ast.stmt(sid) {
-            Some(Stmt::Expr(sub) | Stmt::Bind { value: sub, .. }) => {
-                env.blocks.diverging_exprs.contains(sub)
-            }
-            _ => false,
-        })
+    let is_div = |e: ExprId| {
+        env.blocks
+            .diverging_exprs
+            .contains(&super::dot_assign::unwrap_annotated(ast, e))
+    };
+    tail.is_some_and(is_div)
+        || stmts
+            .iter()
+            .any(|&sid| super::dot_assign::stmt_direct_expr(ast, sid).is_some_and(is_div))
 }
 
 /// Validates uniform branch shape and Form 2 exposed-binding agreement on `Expr::If`.
@@ -59,12 +62,22 @@ pub(crate) fn check_if_uniform_branches(
     let if_span = inputs.ast.expr_span(id).unwrap_or_else(Span::synthetic);
     let then_span = inputs.ast.expr_span(then_br).unwrap_or(if_span);
     let Some(eb) = else_br else {
-        let then_form = env.blocks.expr_branch_form(then_br);
+        let then_inner = super::dot_assign::unwrap_annotated(inputs.ast, then_br);
+        let then_form = env.blocks.expr_branch_form_in(inputs.ast, then_br);
         if !then_unreachable
-            && !env.blocks.diverging_exprs.contains(&then_br)
+            && !env.blocks.diverging_exprs.contains(&then_inner)
             && then_form.branch_shape() != BranchShape::Empty
         {
-            emit_one_armed_if_shape_mismatch(env, if_span, then_span, then_form.branch_shape());
+            if let BlockForm::ExposedRecord(fields) = &then_form
+                && super::dot_assign_active(inputs.ast)
+            {
+                let sp = super::dot_assign::collect_exposed_binding_spans(
+                    env, inputs.ast, then_br, None,
+                );
+                emit_one_armed_exposed_mismatch(env, inputs, if_span, then_span, fields, &sp);
+            } else {
+                emit_one_armed_if_shape_mismatch(env, if_span, then_span, then_form.branch_shape());
+            }
         }
         env.blocks.block_forms.insert(id, BlockForm::Empty);
         return;
@@ -72,11 +85,13 @@ pub(crate) fn check_if_uniform_branches(
     if let Some(chk) = env.blocks.deferred_empty_blocks.get_mut(&eb) {
         chk.is_else_branch_with_if_end = Some(then_span);
     }
+    let then_inner = super::dot_assign::unwrap_annotated(inputs.ast, then_br);
+    let else_inner = super::dot_assign::unwrap_annotated(inputs.ast, eb);
     let mut reachable = Vec::with_capacity(2);
-    if !then_unreachable && !env.blocks.diverging_exprs.contains(&then_br) {
+    if !then_unreachable && !env.blocks.diverging_exprs.contains(&then_inner) {
         reachable.push(then_br);
     }
-    if !else_unreachable && !env.blocks.diverging_exprs.contains(&eb) {
+    if !else_unreachable && !env.blocks.diverging_exprs.contains(&else_inner) {
         reachable.push(eb);
     }
     if reachable.is_empty() {
@@ -96,7 +111,11 @@ pub(crate) fn check_match_uniform_branches(
     let falling_arms: Vec<ExprId> = reachable_arms
         .iter()
         .copied()
-        .filter(|arm| !env.blocks.diverging_exprs.contains(arm))
+        .filter(|&arm| {
+            !env.blocks
+                .diverging_exprs
+                .contains(&super::dot_assign::unwrap_annotated(inputs.ast, arm))
+        })
         .collect();
     if falling_arms.is_empty() && !reachable_arms.is_empty() {
         env.blocks.diverging_exprs.insert(id);
@@ -114,9 +133,9 @@ fn check_branch_forms(
 ) {
     let Some(&first) = reachable.first() else {
         let all_empty = !all_arms.is_empty()
-            && all_arms
-                .iter()
-                .all(|&a| env.blocks.expr_branch_form(a).branch_shape() == BranchShape::Empty);
+            && all_arms.iter().all(|&a| {
+                env.blocks.expr_branch_form_in(inputs.ast, a).branch_shape() == BranchShape::Empty
+            });
         let form = if all_empty {
             BlockForm::Empty
         } else {
@@ -125,10 +144,10 @@ fn check_branch_forms(
         env.blocks.block_forms.insert(cond_id, form);
         return;
     };
-    let ref_form = env.blocks.expr_branch_form(first);
+    let ref_form = env.blocks.expr_branch_form_in(inputs.ast, first);
     let ref_span = inputs.ast.expr_span(first).unwrap_or_else(Span::synthetic);
     for &other in &reachable[1..] {
-        let other_form = env.blocks.expr_branch_form(other);
+        let other_form = env.blocks.expr_branch_form_in(inputs.ast, other);
         let other_span = inputs.ast.expr_span(other).unwrap_or(ref_span);
         if other_form.branch_shape() != ref_form.branch_shape() {
             emit_branch_shape_mismatch(
@@ -186,6 +205,14 @@ fn report_binding_set_mismatch(
         .copied()
         .filter(|s| !ref_set.contains(s))
         .collect();
+    if super::dot_assign_active(inputs.ast) {
+        let only: FastHashSet<SymId> = extra.iter().copied().collect();
+        let spans =
+            super::dot_assign::collect_exposed_binding_spans(env, inputs.ast, other, Some(&only));
+        let (ms, ex) = (&missing, &extra);
+        emit_branch_exposed_mismatch(env, inputs, ref_span, other_span, ms, ex, &spans, kind);
+        return;
+    }
     let extra_spans = collect_direct_binding_spans(inputs.ast, other, &extra);
     emit_branch_binding_mismatch(
         env,
@@ -272,7 +299,7 @@ pub(crate) fn finish_loop_uniform(
     }
     if !exposed.is_empty() && !scan.bare_exprs.is_empty() {
         let last_bare = scan.bare_exprs[scan.bare_exprs.len() - 1];
-        emit_unmasked_block_binding(env, inputs.interner, inputs.source, &exposed, last_bare.1);
+        super::dot_diags::emit_bare_with_exposed(env, inputs, &exposed, last_bare.1);
         env.blocks
             .block_forms
             .insert(loop_in.id, BlockForm::BareExpr);

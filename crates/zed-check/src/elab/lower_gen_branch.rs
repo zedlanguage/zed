@@ -8,12 +8,14 @@ pub(crate) mod deps;
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
-use zed_syntax::ast::{
-    AstArena, BindTarget, Expr, ExprId, MatchArm, Stmt, StmtId, primed_base_name,
-};
+use zed_syntax::ast::{AstArena, BindTarget, Expr, ExprId, MatchArm, Stmt, StmtId};
 use zed_zir::{ConstVal, EdgeFact, RegionId, RegionKind, ValueId, ZirType};
 
 use self::deps::{BlockDepPlan, TreeDepCache, matches_break_stmt};
+use crate::elab::block_elab::destruct::{
+    LoopBindProj, bind_block_targets, loop_bind_proj, project_zir_loop_val, stmt_bind_parts,
+    stmt_expr_part,
+};
 use crate::elab::lower_expr_step::{ScopeMark, ZirLowerer};
 use crate::elab::lower_gen_tree::{
     IfFrame, IfPhase, MatchFrame, MatchPhase, MatchStepOut, classify_if_fast, handle_if_cond_val,
@@ -39,7 +41,15 @@ pub(crate) enum TreeStep {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BlockPhase {
     NextStmt,
-    AfterPrimedVal,
+    AfterPrimedVal {
+        sid: StmtId,
+        proj: LoopBindProj,
+        bind_targets: bool,
+    },
+    AfterBindThenSubExpr {
+        rhs: ExprId,
+        sub_idx: usize,
+    },
     AfterSubExpr(usize),
 }
 
@@ -159,9 +169,20 @@ pub(crate) fn resume_gen_tree_val(
     break_levels: &FastHashMap<StmtId, u32>,
 ) -> TreeStep {
     match st.frames.last_mut() {
-        Some(TreeFrame::Block(bf)) if bf.phase == BlockPhase::AfterPrimedVal => {
-            st.cur_val = val;
+        Some(TreeFrame::Block(bf))
+            if let BlockPhase::AfterPrimedVal {
+                sid,
+                proj,
+                bind_targets,
+            } = bf.phase =>
+        {
             bf.phase = BlockPhase::NextStmt;
+            if bind_targets && let Some((targets, _, _, bspan)) = stmt_bind_parts(ctx.ast, sid) {
+                let tv = targets.to_vec();
+                bind_block_targets(ctx, &tv, val, bspan);
+            }
+            let fact = st.res_fact();
+            st.cur_val = project_zir_loop_val(ctx, ctx.cur_region, val, proj, fact, st.span);
         }
         Some(TreeFrame::If(_)) => {
             if let Some(step) = handle_if_cond_val(ctx, st, val, break_levels) {
@@ -215,9 +236,12 @@ fn advance_gen_tree(
 pub(crate) fn enter_tree_node(
     ctx: &mut ZirLowerer<'_>,
     st: &mut GenTreeState,
-    eid: ExprId,
+    mut eid: ExprId,
     break_levels: &FastHashMap<StmtId, u32>,
 ) -> Option<TreeStep> {
+    while let Some(Expr::Annotated { expr, .. }) = ctx.ast.expr(eid) {
+        eid = *expr;
+    }
     let expr = ctx.ast.expr(eid)?.clone();
     match expr {
         Expr::Block { stmts, tail } => {
@@ -304,6 +328,11 @@ fn step_block_frame(
     mut bf: BlockFrame,
     break_levels: &FastHashMap<StmtId, u32>,
 ) -> Option<TreeStep> {
+    if let BlockPhase::AfterBindThenSubExpr { rhs, sub_idx } = bf.phase {
+        bf.phase = BlockPhase::AfterSubExpr(sub_idx);
+        st.frames.push(TreeFrame::Block(bf));
+        return enter_tree_node(ctx, st, rhs, break_levels);
+    }
     if let BlockPhase::AfterSubExpr(sub_idx) = bf.phase {
         bf.phase = BlockPhase::NextStmt;
         if matches!(st.mode, TreeMode::Break { .. }) {
@@ -322,41 +351,28 @@ fn step_block_frame(
         if !bf.plan.needed_stmt.get(cur_idx).copied().unwrap_or(false) {
             continue;
         }
-        match ctx.ast.stmt(sid) {
-            Some(Stmt::Break) if matches_break_stmt(&st.mode, break_levels, sid) => {
-                let tv = ctx.emit_const(
-                    ctx.cur_region,
-                    ConstVal::Bool(true),
-                    EdgeFact::typed(ZirType::Bool),
-                    st.span,
-                );
-                st.cur_val = finish_block_frame(ctx, bf, tv, st.span);
-                return None;
-            }
-            Some(Stmt::Bind { targets, value, .. }) => {
-                let val_expr = *value;
-                if let [BindTarget::Name(sym)] = targets.as_slice()
-                    && primed_base_name(ctx.interner, *sym).is_some()
-                {
-                    bf.phase = BlockPhase::AfterPrimedVal;
-                    st.frames.push(TreeFrame::Block(bf));
-                    return Some(TreeStep::EvalExpr(val_expr));
-                }
-                st.frames.push(TreeFrame::Block(bf));
-                return Some(TreeStep::ExecStmt(sid));
-            }
-            Some(Stmt::Decl(_)) => {
-                st.frames.push(TreeFrame::Block(bf));
-                return Some(TreeStep::ExecStmt(sid));
-            }
-            Some(Stmt::Expr(e)) => {
-                let expr_id = *e;
-                bf.phase = BlockPhase::AfterSubExpr(cur_idx);
-                st.frames.push(TreeFrame::Block(bf));
-                return enter_tree_node(ctx, st, expr_id, break_levels);
-            }
-            _ => {}
+        if matches!(ctx.ast.stmt(sid), Some(Stmt::Break))
+            && matches_break_stmt(&st.mode, break_levels, sid)
+        {
+            let tv = ctx.emit_const(
+                ctx.cur_region,
+                ConstVal::Bool(true),
+                EdgeFact::typed(ZirType::Bool),
+                st.span,
+            );
+            st.cur_val = finish_block_frame(ctx, bf, tv, st.span);
+            return None;
         }
+        if let Some(parts) = stmt_bind_parts(ctx.ast, sid) {
+            return step_block_bind_stmt(ctx, st, bf, sid, parts, cur_idx, break_levels);
+        }
+        if let Some(expr_id) = stmt_expr_part(ctx.ast, sid) {
+            bf.phase = BlockPhase::AfterSubExpr(cur_idx);
+            st.frames.push(TreeFrame::Block(bf));
+            return enter_tree_node(ctx, st, expr_id, break_levels);
+        }
+        st.frames.push(TreeFrame::Block(bf));
+        return Some(TreeStep::ExecStmt(sid));
     }
     if let Some(t) = bf.tail.take()
         && bf.plan.tail_active
@@ -369,6 +385,55 @@ fn step_block_frame(
     let final_v = st.default_val(ctx, ctx.cur_region, st.cur_val);
     st.cur_val = finish_block_frame(ctx, bf, final_v, st.span);
     None
+}
+
+type ZBindParts<'a> = (
+    &'a [BindTarget],
+    ExprId,
+    Option<&'a zed_syntax::ast::DotBindMeta>,
+    Span,
+);
+
+fn step_block_bind_stmt(
+    ctx: &mut ZirLowerer<'_>,
+    st: &mut GenTreeState,
+    mut bf: BlockFrame,
+    sid: StmtId,
+    (targets, val_expr, meta, _): ZBindParts<'_>,
+    cur_idx: usize,
+    break_levels: &FastHashMap<StmtId, u32>,
+) -> Option<TreeStep> {
+    let bneed = bf.plan.bind_needed.get(cur_idx).copied().unwrap_or(false);
+    let ract = bf.plan.rhs_active.get(cur_idx).copied().unwrap_or(false);
+    if let TreeMode::Primed { primed_sym, .. } = st.mode
+        && let Some(pidx) = targets
+            .iter()
+            .position(|t| matches!(t, BindTarget::Name(s) if *s == primed_sym))
+    {
+        let proj = loop_bind_proj(targets, meta, pidx);
+        bf.phase = BlockPhase::AfterPrimedVal {
+            sid,
+            proj,
+            bind_targets: bneed,
+        };
+        st.frames.push(TreeFrame::Block(bf));
+        return Some(TreeStep::EvalExpr(val_expr));
+    }
+    if bneed && ract {
+        bf.phase = BlockPhase::AfterBindThenSubExpr {
+            rhs: val_expr,
+            sub_idx: cur_idx,
+        };
+        st.frames.push(TreeFrame::Block(bf));
+        return Some(TreeStep::ExecStmt(sid));
+    }
+    if ract {
+        bf.phase = BlockPhase::AfterSubExpr(cur_idx);
+        st.frames.push(TreeFrame::Block(bf));
+        return enter_tree_node(ctx, st, val_expr, break_levels);
+    }
+    st.frames.push(TreeFrame::Block(bf));
+    Some(TreeStep::ExecStmt(sid))
 }
 
 fn open_block_short_circuit(

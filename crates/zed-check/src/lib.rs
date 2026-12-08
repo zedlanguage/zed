@@ -111,7 +111,7 @@ pub mod witness;
 use zed_intern::{Interner, SymId};
 use zed_resolve::{ResolveError, ResolvedUnit, resolve_unit};
 use zed_span::FileId;
-use zed_syntax::{ParseOutput, parse_module};
+use zed_syntax::{ParseOutput, parse_module_with_mode};
 
 pub use ad::{
     AdCheckError, AdShape, CheckedJvpSite, DiffClass, E_AD_ARITY_MISMATCH, E_AD_IMPURE_CALLEE,
@@ -135,7 +135,7 @@ pub use atom_bubble::AtomBubblePolicy;
 pub use block_check::{
     BlockForm, BlockTable, BranchShape, CheckConfig, E_BRANCH_BINDING_MISMATCH,
     E_BRANCH_SHAPE_MISMATCH, E_DEAD_EFFECTLESS_BLOCK, E_EMPTY_BLOCK_VALUE,
-    E_MULTIPLE_BARE_EXPRESSIONS, E_UNMASKED_BLOCK_BINDING,
+    E_MULTIPLE_BARE_EXPRESSIONS, E_UNMASKED_BLOCK_BINDING, dot_assign_active,
 };
 pub use call_bound::{CallBound, MemoryVerdict};
 pub use codec::{
@@ -413,7 +413,7 @@ pub fn check_module_source_with_config(
     interner: &mut Interner,
     config: CheckConfig,
 ) -> (ParseOutput, ResolvedUnit, TypedUnit) {
-    let parsed = parse_module(file, source, interner);
+    let parsed = parse_module_with_mode(file, source, interner, config.syntax_mode());
     let prelude = standard_prelude_with_collections(interner);
     let mut resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
     let typed = check_unit_with_config(

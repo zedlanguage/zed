@@ -80,14 +80,21 @@ impl WalkCtx<'_> {
         ty: Option<TypeId>,
         value: ExprId,
         default_must_read: bool,
+        meta: Option<&zed_syntax::DotBindMeta>,
         span: Span,
         work: &mut Vec<Work>,
     ) {
+        let dot_assign = self.is_dot_assign();
         if let [BindTarget::Name(loop_sym)] = targets
             && matches!(self.arena.expr(value), Some(Expr::Loop { .. }))
         {
-            let must_read = default_must_read
-                && (local || primed_base_name(self.interner, *loop_sym).is_none());
+            let exposed = dot_assign && meta.is_some_and(|m| m.target_exposed(0));
+            let is_primed = primed_base_name(self.interner, *loop_sym).is_some();
+            let must_read = if dot_assign {
+                !exposed && !is_primed
+            } else {
+                default_must_read && (local || !is_primed)
+            };
             if let Some(def_id) = self.define_loop_self_local(*loop_sym, span, must_read) {
                 work.push(Work::LeaveDeclBody(def_id));
                 work.push(Work::Expr(value));
@@ -100,17 +107,23 @@ impl WalkCtx<'_> {
         }
 
         let mut in_loop: Option<bool> = None;
-        for target in targets.iter().rev() {
-            let is_primed_update = !local
+        for (idx, target) in targets.iter().enumerate().rev() {
+            let exposed = dot_assign && meta.is_some_and(|m| m.target_exposed(idx));
+            let is_primed_update = (dot_assign || !local)
                 && matches!(
                     target,
                     BindTarget::Name(sym) if primed_base_name(self.interner, *sym).is_some()
                 )
                 && *in_loop.get_or_insert_with(|| self.in_for_or_loop_scope());
+            let must_read = if dot_assign {
+                !exposed && !is_primed_update
+            } else {
+                default_must_read && !is_primed_update
+            };
             work.push(Work::BindLocal {
                 target: *target,
                 span,
-                must_read: default_must_read && !is_primed_update,
+                must_read,
             });
         }
         work.push(Work::Expr(value));
@@ -253,23 +266,26 @@ impl WalkCtx<'_> {
                 let targets_vec = targets.clone();
                 let ty_opt = *ty;
                 let val_expr = *value;
+                let meta = self.arena.stmt_dot_meta(sid);
                 self.push_scoped_bind(
                     local_flag,
                     &targets_vec,
                     ty_opt,
                     val_expr,
                     local_flag,
+                    meta,
                     span,
                     work,
                 );
             }
             Stmt::Decl(did) => {
-                if let Some(Decl::Bind {
-                    local: false,
-                    targets,
-                    ty,
-                    value,
-                }) = self.arena.decl(*did)
+                if !self.is_dot_assign()
+                    && let Some(Decl::Bind {
+                        local: false,
+                        targets,
+                        ty,
+                        value,
+                    }) = self.arena.decl(*did)
                 {
                     let dspan = self.arena.decl_span(*did).unwrap_or(span);
                     let targets_vec = targets.clone();
@@ -281,6 +297,7 @@ impl WalkCtx<'_> {
                         ty_opt,
                         val_expr,
                         false,
+                        None,
                         dspan,
                         work,
                     );
@@ -335,12 +352,17 @@ pub(crate) fn push_initial(target: &InitTarget, value: ExprId, span: Span, work:
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "indexed-def scheduler forwards AST fields plus top-level/must-read flags"
+)]
 pub(crate) fn push_indexed_def(
     name: SymId,
     keys: &[IndexKey],
     value: ExprId,
     boundaries: &[BoundaryItem],
     is_top: bool,
+    must_read: bool,
     span: Span,
     work: &mut Vec<Work>,
 ) {
@@ -352,7 +374,7 @@ pub(crate) fn push_indexed_def(
         work.push(Work::BindLocal {
             target: BindTarget::Name(name),
             span,
-            must_read: false,
+            must_read,
         });
     }
 }

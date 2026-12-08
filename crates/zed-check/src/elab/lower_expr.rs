@@ -13,7 +13,7 @@ use zed_zir::{
 use crate::elab::ElabError;
 use crate::elab::block_elab::finish_zir_block;
 use crate::elab::lower_discard::{enter_zir_block, run_discard_guard_step};
-use crate::elab::lower_expr_call::{bind_targets, eval_arg_source, finish_call};
+use crate::elab::lower_expr_call::{eval_arg_source, finish_call};
 use crate::elab::lower_expr_ctrl::step_control_flow;
 use crate::elab::lower_expr_enter::{enter_expr, exec_stmt, finish_is};
 use crate::elab::lower_expr_record::run_record_step;
@@ -97,10 +97,10 @@ fn run_step(
             ret_fact,
             span,
         } => finish_call(ctx, call_id, kind, arg_count, ret_fact, span, vals),
-        LowerStep::ExecStmt(sid) => exec_stmt(ctx, sid, work),
+        LowerStep::ExecStmt(sid) => exec_stmt(ctx, sid, work, vals),
         LowerStep::FinishBindStmt { targets, span } => {
             let val = pop_val(vals);
-            bind_targets(ctx, &targets, val, span);
+            crate::elab::block_elab::destruct::bind_block_targets(ctx, &targets, val, span);
             Ok(())
         }
         LowerStep::BindLocalDef { def_id, name } => {
@@ -355,12 +355,18 @@ impl ZirLowerer<'_> {
         out_fact: &EdgeFact,
         span: Span,
     ) -> ValueId {
+        let widened = crate::elab::block_elab::destruct::resolve_gamma_out_fact(
+            self.builder.module(),
+            branches,
+            out_fact,
+        );
+        let eff = widened.as_ref().unwrap_or(out_fact);
         let res = self.builder.emit_gamma(
             region,
             pred,
             inputs,
             branches,
-            std::slice::from_ref(out_fact),
+            std::slice::from_ref(eff),
             span,
         );
         self.try_zir(res, (NodeId(0), Vec::new()))

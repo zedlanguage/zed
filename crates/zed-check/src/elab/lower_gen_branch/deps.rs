@@ -9,11 +9,10 @@
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
-use zed_syntax::ast::{
-    AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Stmt, StmtId, primed_base_name,
-};
+use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Stmt, StmtId};
 
 use super::TreeMode;
+use crate::elab::block_elab::destruct::{stmt_bind_parts, stmt_expr_part};
 use crate::elab::lower_gen_break::collect_expr_ident_syms;
 
 /// Memoized activity and free-variable dependency tables for one [`super::GenTreeState`].
@@ -27,6 +26,8 @@ pub(crate) struct TreeDepCache {
 #[derive(Clone)]
 pub(crate) struct BlockDepPlan {
     pub(crate) needed_stmt: Vec<bool>,
+    pub(crate) bind_needed: Vec<bool>,
+    pub(crate) rhs_active: Vec<bool>,
     pub(crate) suffix_active: Vec<bool>,
     pub(crate) tail_active: bool,
 }
@@ -94,6 +95,8 @@ impl TreeDepCache {
             .cloned()
             .unwrap_or(BlockDepPlan {
                 needed_stmt: Vec::new(),
+                bind_needed: Vec::new(),
+                rhs_active: Vec::new(),
                 suffix_active: Vec::new(),
                 tail_active: false,
             })
@@ -155,11 +158,21 @@ impl TreeDepCache {
                     work.push(SymWork::VisitActive(t));
                 }
                 for sid in stmts_vec {
-                    if let Some(Stmt::Expr(sub)) = ast.stmt(sid)
-                        && self.is_active(ast, interner, mode, break_levels, *sub)
+                    if let Some(sub) = stmt_sub_expr(ast, sid)
+                        && self.is_active(ast, interner, mode, break_levels, sub)
                     {
-                        work.push(SymWork::VisitActive(*sub));
+                        work.push(SymWork::VisitActive(sub));
                     }
+                }
+            }
+            Expr::Annotated { expr: inner, .. } => {
+                let inner_id = *inner;
+                work.push(SymWork::FinishExpr {
+                    eid,
+                    base_syms: Vec::new(),
+                });
+                if self.is_active(ast, interner, mode, break_levels, inner_id) {
+                    work.push(SymWork::VisitActive(inner_id));
                 }
             }
             Expr::If {
@@ -235,21 +248,18 @@ impl TreeDepCache {
             needed.extend(ts.iter().copied());
         }
         let mut needed_stmt = vec![false; stmts_vec.len()];
+        let mut bind_needed = vec![false; stmts_vec.len()];
+        let mut rhs_active = vec![false; stmts_vec.len()];
         let mut suffix_active = vec![false; stmts_vec.len()];
         let mut any_active_after = tail_active;
 
         for (idx, &sid) in stmts_vec.iter().enumerate().rev() {
             suffix_active[idx] = any_active_after;
-            let (used, is_act) = step_backward_stmt(
-                ast,
-                interner,
-                mode,
-                break_levels,
-                sid,
-                &self.needed_syms,
-                &mut needed,
-            );
+            let (used, bneed, ract, is_act) =
+                step_backward_stmt(ast, mode, break_levels, sid, &self.needed_syms, &mut needed);
             needed_stmt[idx] = used;
+            bind_needed[idx] = bneed;
+            rhs_active[idx] = ract;
             if is_act {
                 any_active_after = true;
             }
@@ -258,6 +268,8 @@ impl TreeDepCache {
             block_eid,
             BlockDepPlan {
                 needed_stmt,
+                bind_needed,
+                rhs_active,
                 suffix_active,
                 tail_active,
             },
@@ -267,88 +279,100 @@ impl TreeDepCache {
     }
 }
 
+fn stmt_sub_expr(ast: &AstArena, sid: StmtId) -> Option<ExprId> {
+    if let Some((_, val, _, _)) = stmt_bind_parts(ast, sid) {
+        return Some(val);
+    }
+    stmt_expr_part(ast, sid)
+}
+
+fn targets_write_primed(mode: &TreeMode, targets: &[BindTarget]) -> bool {
+    let TreeMode::Primed { primed_sym, .. } = mode else {
+        return false;
+    };
+    targets
+        .iter()
+        .any(|t| matches!(t, BindTarget::Name(s) if s == primed_sym))
+}
+
 fn step_backward_stmt(
     ast: &AstArena,
-    interner: &Interner,
     mode: &TreeMode,
     break_levels: &FastHashMap<StmtId, u32>,
     sid: StmtId,
     child_syms: &FastHashMap<ExprId, Vec<SymId>>,
     needed: &mut FastHashSet<SymId>,
-) -> (bool, bool) {
-    match ast.stmt(sid) {
-        Some(Stmt::Break) if matches_break_stmt(mode, break_levels, sid) => (true, true),
-        Some(Stmt::Bind { targets, value, .. }) => {
-            if let [BindTarget::Name(sym)] = targets.as_slice()
-                && primed_base_name(interner, *sym).is_some()
-            {
-                if matches!(mode, TreeMode::Primed { primed_sym, .. } if *primed_sym == *sym) {
-                    add_full_expr_syms(ast, *value, needed);
-                    return (true, true);
-                }
-                return (false, false);
-            }
-            let hit = targets
-                .iter()
-                .any(|t| matches!(t, BindTarget::Name(s) if needed.contains(s)));
-            if hit {
-                for t in targets {
-                    if let BindTarget::Name(s) = *t {
-                        needed.remove(&s);
-                    }
-                }
-                add_full_expr_syms(ast, *value, needed);
-            }
-            (hit, false)
-        }
-        Some(Stmt::Decl(did)) => (step_backward_decl(ast, *did, needed), false),
-        Some(Stmt::Expr(e)) => {
-            if let Some(syms) = child_syms.get(e) {
-                needed.extend(syms.iter().copied());
-                (true, true)
-            } else {
-                (false, false)
-            }
-        }
-        _ => (false, false),
+) -> (bool, bool, bool, bool) {
+    if matches!(ast.stmt(sid), Some(Stmt::Break)) && matches_break_stmt(mode, break_levels, sid) {
+        return (true, false, false, true);
     }
+    if let Some((targets, value, _, _)) = stmt_bind_parts(ast, sid) {
+        let hit = targets
+            .iter()
+            .any(|t| matches!(t, BindTarget::Name(s) if needed.contains(s)));
+        if targets_write_primed(mode, targets) {
+            for t in targets {
+                if let BindTarget::Name(s) = *t {
+                    needed.remove(&s);
+                }
+            }
+            add_full_expr_syms(ast, value, needed);
+            return (true, hit, false, true);
+        }
+        if hit {
+            for t in targets {
+                if let BindTarget::Name(s) = *t {
+                    needed.remove(&s);
+                }
+            }
+            add_full_expr_syms(ast, value, needed);
+        }
+        let rhs_syms = child_syms.get(&value);
+        if let Some(syms) = rhs_syms {
+            needed.extend(syms.iter().copied());
+        }
+        let ract = rhs_syms.is_some();
+        return (hit || ract, hit, ract, ract);
+    }
+    if let Some(e) = stmt_expr_part(ast, sid) {
+        return if let Some(syms) = child_syms.get(&e) {
+            needed.extend(syms.iter().copied());
+            (true, false, true, true)
+        } else {
+            (false, false, false, false)
+        };
+    }
+    if let Some(Stmt::Decl(did)) = ast.stmt(sid) {
+        let hit = step_backward_local_fn(ast, *did, needed);
+        return (hit, hit, false, false);
+    }
+    (false, false, false, false)
 }
 
-fn step_backward_decl(ast: &AstArena, mut did: DeclId, needed: &mut FastHashSet<SymId>) -> bool {
+fn step_backward_local_fn(
+    ast: &AstArena,
+    mut did: DeclId,
+    needed: &mut FastHashSet<SymId>,
+) -> bool {
     while let Some(Decl::Annotated { decl, .. }) = ast.decl(did) {
         did = *decl;
     }
-    match ast.decl(did) {
-        Some(Decl::Bind { targets, value, .. }) => {
-            let hit = targets
-                .iter()
-                .any(|t| matches!(t, BindTarget::Name(s) if needed.contains(s)));
-            if hit {
-                for t in targets {
-                    if let BindTarget::Name(s) = *t {
-                        needed.remove(&s);
-                    }
-                }
-                add_full_expr_syms(ast, *value, needed);
-            }
-            hit
+    if let Some(Decl::Function {
+        name, params, body, ..
+    }) = ast.decl(did)
+    {
+        if !needed.contains(name) {
+            return false;
         }
-        Some(Decl::Function {
-            name, params, body, ..
-        }) => {
-            if !needed.contains(name) {
-                return false;
+        for p in params {
+            if let Some(def_e) = p.default {
+                add_full_expr_syms(ast, def_e, needed);
             }
-            for p in params {
-                if let Some(def_e) = p.default {
-                    add_full_expr_syms(ast, def_e, needed);
-                }
-            }
-            add_full_expr_syms(ast, *body, needed);
-            true
         }
-        _ => false,
+        add_full_expr_syms(ast, *body, needed);
+        return true;
     }
+    false
 }
 
 fn add_full_expr_syms(ast: &AstArena, expr: ExprId, needed: &mut FastHashSet<SymId>) {
@@ -390,6 +414,7 @@ fn append_child_syms(
                 push_from(arm.body);
             }
         }
+        Some(Expr::Annotated { expr, .. }) => push_from(*expr),
         _ => {}
     }
 }
@@ -411,8 +436,8 @@ fn push_active_children(
                 push_kid(t);
             }
             for &sid in stmts {
-                if let Some(Stmt::Expr(e)) = ast.stmt(sid) {
-                    push_kid(*e);
+                if let Some(e) = stmt_sub_expr(ast, sid) {
+                    push_kid(e);
                 }
             }
         }
@@ -431,13 +456,14 @@ fn push_active_children(
                 push_kid(arm.body);
             }
         }
+        Some(Expr::Annotated { expr, .. }) => push_kid(*expr),
         _ => {}
     }
 }
 
 fn compute_node_active(
     ast: &AstArena,
-    interner: &Interner,
+    _interner: &Interner,
     mode: &TreeMode,
     break_levels: &FastHashMap<StmtId, u32>,
     eid: ExprId,
@@ -445,17 +471,15 @@ fn compute_node_active(
 ) -> bool {
     match ast.expr(eid) {
         Some(Expr::Block { stmts, tail }) => {
-            let any_stmt = stmts.iter().any(|&sid| match ast.stmt(sid) {
-                Some(Stmt::Break) => matches_break_stmt(mode, break_levels, sid),
-                Some(Stmt::Bind { targets, .. }) => {
-                    matches!(
-                        (mode, targets.as_slice()),
-                        (TreeMode::Primed { primed_sym, .. }, [BindTarget::Name(s)])
-                            if s == primed_sym && primed_base_name(interner, *s).is_some()
-                    )
+            let any_stmt = stmts.iter().any(|&sid| {
+                if matches!(ast.stmt(sid), Some(Stmt::Break)) {
+                    return matches_break_stmt(mode, break_levels, sid);
                 }
-                Some(Stmt::Expr(e)) => memo.get(e).copied().unwrap_or(false),
-                _ => false,
+                if let Some((targets, val, _, _)) = stmt_bind_parts(ast, sid) {
+                    return targets_write_primed(mode, targets)
+                        || memo.get(&val).copied().unwrap_or(false);
+                }
+                stmt_expr_part(ast, sid).is_some_and(|e| memo.get(&e).copied().unwrap_or(false))
             });
             any_stmt || tail.is_some_and(|t| memo.get(&t).copied().unwrap_or(false))
         }
@@ -470,6 +494,7 @@ fn compute_node_active(
         Some(Expr::Match { arms, .. }) => arms
             .iter()
             .any(|arm| memo.get(&arm.body).copied().unwrap_or(false)),
+        Some(Expr::Annotated { expr, .. }) => memo.get(expr).copied().unwrap_or(false),
         _ => false,
     }
 }

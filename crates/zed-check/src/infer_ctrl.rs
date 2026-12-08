@@ -79,7 +79,9 @@ fn step_block_stmt(
             ann_ty,
             val_expr,
             stmt_span,
-        } => finish_bind_stmt(env, inputs, &targets, ann_ty, val_expr, stmt_span, vals),
+        } => crate::block_check::finish_bind_stmt(
+            env, inputs, &targets, ann_ty, val_expr, stmt_span, vals,
+        ),
         Step::FinishReturnStmt {
             expr_id,
             count,
@@ -150,40 +152,6 @@ fn finish_return_stmt(
         };
         let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, found, ctx);
     }
-}
-
-fn finish_bind_stmt(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    targets: &[BindTarget],
-    ann_ty: Option<(TypeId, Span)>,
-    val_expr: ExprId,
-    stmt_span: Span,
-    vals: &mut Vec<TypeId>,
-) {
-    let mut val_ty = vals.pop().unwrap_or(env.arena.never);
-    if let Some((exp, ann_span)) = ann_ty {
-        let vspan = inputs.ast.expr_span(val_expr).unwrap_or(stmt_span);
-        let ctx = CheckExpectation {
-            expected: exp,
-            expr_id: Some(val_expr),
-            span: vspan,
-            annot_span: Some(ann_span),
-            context: "binding type mismatch",
-            is_return: false,
-        };
-        let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, val_ty, ctx);
-        val_ty = exp;
-    }
-    wild::bind_targets_inner(
-        env,
-        inputs,
-        targets,
-        val_ty,
-        Some(val_expr),
-        stmt_span,
-        true,
-    );
 }
 
 fn step_if(
@@ -267,13 +235,29 @@ fn finish_if_else(
     vals: &mut Vec<TypeId>,
 ) {
     let raw_else = vals.pop().unwrap_or(env.arena.unit);
+    let else_div = f.else_br.is_some_and(|eb| {
+        env.blocks
+            .diverging_exprs
+            .contains(&crate::block_check::unwrap_annotated(inputs.ast, eb))
+    });
     let else_ty = if f.else_unreachable {
         env.arena.never
+    } else if else_div {
+        extract_atoms(&mut env.arena, raw_else)
     } else {
         raw_else
     };
     env.rollback_branch_narrowings(f.else_mark);
-    let then_ty = vals.pop().unwrap_or(env.arena.never);
+    let raw_then = vals.pop().unwrap_or(env.arena.never);
+    let then_div = env
+        .blocks
+        .diverging_exprs
+        .contains(&crate::block_check::unwrap_annotated(inputs.ast, f.then_br));
+    let then_ty = if then_div {
+        extract_atoms(&mut env.arena, raw_then)
+    } else {
+        raw_then
+    };
     let cond_atoms = vals.pop().unwrap_or(env.arena.never);
     if env.config.enforce_uniform_blocks {
         crate::block_check::check_if_uniform_branches(
@@ -440,7 +424,7 @@ fn exec_stmt(
                 (lowered, sp)
             });
             let mode = ann.map_or(CheckMode::Synth, |(t, _)| CheckMode::Check(t));
-            crate::gen_check::note_bound_loop(env, inputs, targets, *value, span);
+            crate::block_check::note_bind_stmt(env, inputs, sid, targets, *value, span);
             work.push(Step::FinishBindStmt {
                 targets: targets.clone(),
                 ann_ty: ann,

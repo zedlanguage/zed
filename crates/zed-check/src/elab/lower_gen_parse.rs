@@ -9,10 +9,13 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, Decl, Expr, ExprId, IndexKey, InitTarget, Stmt, StmtId, primed_base_name,
+    BindTarget, Decl, DotBindMeta, Expr, ExprId, IndexKey, InitTarget, Stmt, StmtId,
+    primed_base_name,
 };
-use zed_zir::{EdgeFact, ZirType};
 
+use crate::elab::block_elab::destruct::{
+    LoopBindProj, loop_bind_proj, stmt_bind_parts, stmt_expr_part,
+};
 use crate::elab::block_elab::is_loop_push_target;
 use crate::elab::lower_expr_step::ZirLowerer;
 use crate::elab::lower_gen::frames_demand::analyze_self_lookbacks;
@@ -36,12 +39,13 @@ pub(crate) struct StepLocalStmt {
     pub(crate) slot: usize,
     pub(crate) name: SymId,
     pub(crate) value: ExprId,
+    pub(crate) proj: LoopBindProj,
     pub(crate) span: Span,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PrimedUpdateKind {
-    Direct(ExprId),
+    Direct { expr: ExprId, proj: LoopBindProj },
     CondTree(ExprId),
 }
 
@@ -182,49 +186,67 @@ fn step_parse_loop_stmt(
     break_idx: &mut usize,
     out: &mut ParsedLoopBody,
 ) {
-    let Some(stmt) = ast.stmt(sid) else {
-        return;
-    };
     let sspan = ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
-    match stmt {
-        Stmt::Initial { target, value, .. } => {
+    if let Some((targets, value, meta, bspan)) = stmt_bind_parts(ast, sid) {
+        classify_loop_bind(
+            interner, gv_idx_map, sl_idx_map, targets, meta, value, bspan, out,
+        );
+        scan_expr_breaks_and_updates(ast, interner, plan, gv_idx_map, value, break_idx, out);
+        return;
+    }
+    if let Some(e) = stmt_expr_part(ast, sid) {
+        scan_loop_expr_effect(ast, interner, plan, gv_idx_map, e, break_idx, out);
+        return;
+    }
+    if let Some(val) = stmt_loop_push_val(ast, interner, sid) {
+        out.effect_exprs.push(val);
+        return;
+    }
+    match ast.stmt(sid) {
+        Some(Stmt::Initial { target, value, .. }) => {
             expand_initial_stmt(ast, interner, target, *value, sspan, gv_idx_map, out);
         }
-        Stmt::While(c) => out.while_conds.push(*c),
-        Stmt::Until(c) => out.until_conds.push(*c),
-        Stmt::Break => {
+        Some(Stmt::While(c)) => out.while_conds.push(*c),
+        Some(Stmt::Until(c)) => out.until_conds.push(*c),
+        Some(Stmt::Break) => {
             let level = next_break_level(plan, break_idx);
             out.break_stmt_levels.insert(sid, level);
             push_break_entry(&mut out.breaks_by_level, level, BreakEntry::Bare);
         }
-        Stmt::Bind { targets, value, .. } => classify_loop_bind(
-            interner, gv_idx_map, sl_idx_map, targets, *value, sspan, out,
-        ),
-        Stmt::Expr(e) => {
-            scan_loop_expr_effect(ast, interner, plan, gv_idx_map, *e, break_idx, out);
-        }
-        Stmt::Push { target, value } if is_loop_push_target(interner, target) => {
-            out.effect_exprs.push(*value);
-        }
-        Stmt::Decl(raw_did) => {
-            let did = crate::elab::unwrap_annotated(ast, *raw_did);
-            match ast.decl(did) {
-                Some(Decl::Bind { targets, value, .. }) => {
-                    let dspan = ast.decl_span(did).unwrap_or(sspan);
-                    classify_loop_bind(
-                        interner, gv_idx_map, sl_idx_map, targets, *value, dspan, out,
-                    );
-                }
-                Some(Decl::Expr(e)) => {
-                    scan_loop_expr_effect(ast, interner, plan, gv_idx_map, *e, break_idx, out);
-                }
-                Some(Decl::Push { target, value }) if is_loop_push_target(interner, target) => {
-                    out.effect_exprs.push(*value);
-                }
-                _ => {}
-            }
-        }
         _ => {}
+    }
+}
+
+fn stmt_loop_push_val(
+    ast: &zed_syntax::ast::AstArena,
+    interner: &Interner,
+    sid: StmtId,
+) -> Option<ExprId> {
+    match ast.stmt(sid) {
+        Some(Stmt::Push { target, value }) if is_loop_push_target(interner, target) => Some(*value),
+        Some(Stmt::Decl(raw)) => match ast.decl(crate::elab::unwrap_annotated(ast, *raw)) {
+            Some(Decl::Push { target, value }) if is_loop_push_target(interner, target) => {
+                Some(*value)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn record_init_span(
+    out: &mut ParsedLoopBody,
+    gv_idx_map: &FastHashMap<SymId, usize>,
+    sym: SymId,
+    span: Span,
+    overwrite: bool,
+) {
+    if let Some(&idx) = gv_idx_map.get(&sym) {
+        if overwrite {
+            out.init_span_by_gv[idx] = Some(span);
+        } else {
+            out.init_span_by_gv[idx].get_or_insert(span);
+        }
     }
 }
 
@@ -239,9 +261,7 @@ fn expand_initial_stmt(
 ) {
     match target {
         InitTarget::Typed { name, .. } => {
-            if let Some(&idx) = gv_idx_map.get(name) {
-                out.init_span_by_gv[idx] = Some(span);
-            }
+            record_init_span(out, gv_idx_map, *name, span, true);
             out.init_specs.push(InitEvalSpec {
                 kind: InitTargetKind::UnkeyedNames(vec![*name]),
                 bound_var: None,
@@ -249,10 +269,8 @@ fn expand_initial_stmt(
             });
         }
         InitTarget::Names(names) => {
-            for sym in names {
-                if let Some(&idx) = gv_idx_map.get(sym) {
-                    out.init_span_by_gv[idx] = Some(span);
-                }
+            for &sym in names {
+                record_init_span(out, gv_idx_map, sym, span, true);
             }
             out.init_specs.push(InitEvalSpec {
                 kind: InitTargetKind::UnkeyedNames(names.clone()),
@@ -261,15 +279,11 @@ fn expand_initial_stmt(
             });
         }
         InitTarget::FrameBoundary { keys, field, .. } => {
-            if let Some(&idx) = gv_idx_map.get(field) {
-                out.init_span_by_gv[idx].get_or_insert(span);
-            }
+            record_init_span(out, gv_idx_map, *field, span, false);
             expand_neg_boundary(ast, interner, *field, keys, value, gv_idx_map, out);
         }
         InitTarget::Indexed { name, keys } => {
-            if let Some(&idx) = gv_idx_map.get(name) {
-                out.init_span_by_gv[idx].get_or_insert(span);
-            }
+            record_init_span(out, gv_idx_map, *name, span, false);
             expand_neg_boundary(ast, interner, *name, keys, value, gv_idx_map, out);
         }
     }
@@ -339,39 +353,48 @@ fn push_break_entry(buckets: &mut [Vec<BreakEntry>], level: u32, entry: BreakEnt
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "loop binding classifier maps plain, tuple, and record targets onto generation updates and step locals"
+)]
 fn classify_loop_bind(
     interner: &Interner,
     gv_idx_map: &FastHashMap<SymId, usize>,
     sl_idx_map: &FastHashMap<SymId, usize>,
     targets: &[BindTarget],
+    meta: Option<&DotBindMeta>,
     value: ExprId,
     span: Span,
     out: &mut ParsedLoopBody,
 ) {
-    let [BindTarget::Name(sym)] = targets else {
-        return;
-    };
-    if let Some(base_str) = primed_base_name(interner, *sym)
-        && let Some(base_sym) = interner.get(base_str)
-        && let Some(&gv_idx) = gv_idx_map.get(&base_sym)
-    {
-        out.primed_updates.push(PrimedUpdateStmt {
-            gv_idx,
-            primed_sym: *sym,
-            kind: PrimedUpdateKind::Direct(value),
-            span,
-        });
-        return;
-    }
-    if let Some(&slot) = sl_idx_map.get(sym) {
-        let pos = out.step_local_stmts.len();
-        out.step_local_by_slot[slot] = Some(pos);
-        out.step_local_stmts.push(StepLocalStmt {
-            slot,
-            name: *sym,
-            value,
-            span,
-        });
+    for (idx, target) in targets.iter().enumerate() {
+        let BindTarget::Name(sym) = *target else {
+            continue;
+        };
+        let proj = loop_bind_proj(targets, meta, idx);
+        if let Some(base_str) = primed_base_name(interner, sym)
+            && let Some(base_sym) = interner.get(base_str)
+            && let Some(&gv_idx) = gv_idx_map.get(&base_sym)
+        {
+            out.primed_updates.push(PrimedUpdateStmt {
+                gv_idx,
+                primed_sym: sym,
+                kind: PrimedUpdateKind::Direct { expr: value, proj },
+                span,
+            });
+            continue;
+        }
+        if let Some(&slot) = sl_idx_map.get(&sym) {
+            let pos = out.step_local_stmts.len();
+            out.step_local_by_slot[slot] = Some(pos);
+            out.step_local_stmts.push(StepLocalStmt {
+                slot,
+                name: sym,
+                value,
+                proj,
+                span,
+            });
+        }
     }
 }
 
@@ -399,40 +422,35 @@ fn scan_expr_breaks_and_updates(
     while let Some(item) = stack.pop() {
         match item {
             PreOrderItem::Stmt(sid) => {
-                let sspan = ast.stmt_span(sid).unwrap_or_else(Span::synthetic);
-                match ast.stmt(sid) {
-                    Some(Stmt::Break) => {
-                        let level = next_break_level(plan, break_idx);
-                        out.break_stmt_levels.insert(sid, level);
-                        if levels_seen.insert(level) {
-                            push_break_entry(
-                                &mut out.breaks_by_level,
-                                level,
-                                BreakEntry::Expr(root),
-                            );
-                        }
+                if matches!(ast.stmt(sid), Some(Stmt::Break)) {
+                    let level = next_break_level(plan, break_idx);
+                    out.break_stmt_levels.insert(sid, level);
+                    if levels_seen.insert(level) {
+                        push_break_entry(&mut out.breaks_by_level, level, BreakEntry::Expr(root));
                     }
-                    Some(Stmt::Bind { targets, .. })
-                        if let [BindTarget::Name(sym)] = targets.as_slice() =>
-                    {
-                        if let Some(base_str) = primed_base_name(interner, *sym)
+                } else if let Some((targets, val_expr, _, bspan)) = stmt_bind_parts(ast, sid) {
+                    for target in targets {
+                        if let BindTarget::Name(sym) = *target
+                            && let Some(base_str) = primed_base_name(interner, sym)
                             && let Some(base_sym) = interner.get(base_str)
                             && let Some(&gv_idx) = gv_idx_map.get(&base_sym)
                             && gvs_seen.insert(gv_idx)
                         {
                             out.primed_updates.push(PrimedUpdateStmt {
                                 gv_idx,
-                                primed_sym: *sym,
+                                primed_sym: sym,
                                 kind: PrimedUpdateKind::CondTree(root),
-                                span: sspan,
+                                span: bspan,
                             });
                         }
                     }
-                    Some(Stmt::Expr(e)) => stack.push(PreOrderItem::Expr(*e)),
-                    _ => {}
+                    stack.push(PreOrderItem::Expr(val_expr));
+                } else if let Some(e) = stmt_expr_part(ast, sid) {
+                    stack.push(PreOrderItem::Expr(e));
                 }
             }
             PreOrderItem::Expr(cur) => match ast.expr(cur) {
+                Some(Expr::Annotated { expr, .. }) => stack.push(PreOrderItem::Expr(*expr)),
                 Some(Expr::Block { stmts, tail }) => {
                     if let Some(t) = tail {
                         stack.push(PreOrderItem::Expr(*t));
@@ -462,24 +480,5 @@ fn scan_expr_breaks_and_updates(
     }
 }
 
-/// Builds an `O(1)`-type-size `ZirType::Array` edge fact over deduplicated
-/// element types so `K` nested `Gamma` barriers never clone `O(G)`/`O(L)` tuples.
-pub(crate) fn dedup_array_fact(tys: impl Iterator<Item = ZirType>) -> EdgeFact {
-    let mut distinct: Vec<ZirType> = Vec::new();
-    for ty in tys {
-        if !distinct.contains(&ty) {
-            distinct.push(ty);
-        }
-    }
-    if distinct.is_empty() {
-        return EdgeFact::typed(ZirType::Unit);
-    }
-    let elem = if distinct.len() == 1 {
-        distinct.pop().unwrap_or(ZirType::Unknown)
-    } else {
-        ZirType::Union(distinct)
-    };
-    EdgeFact::typed(ZirType::Array(Box::new(elem)))
-}
-
+pub(crate) use crate::elab::block_elab::destruct::dedup_array_fact;
 pub(crate) use crate::elab::block_elab::zloop::bind_loop_scope_vars;

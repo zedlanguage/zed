@@ -8,9 +8,7 @@ use zed_syntax::ast::{
 
 use crate::model::{Resolution, ResolveError, ScopeKind, UnitId};
 use crate::walk::{PunSite, WalkCtx, Work};
-use crate::walk_gen::{
-    push_display_expr, push_else, push_for, push_indexed_def, push_initial, push_lambda, push_match,
-};
+use crate::walk_gen::{push_display_expr, push_else, push_for, push_lambda, push_match};
 
 impl WalkCtx<'_> {
     pub(crate) fn step_stmt(&mut self, id: StmtId, work: &mut Vec<Work>) {
@@ -25,13 +23,13 @@ impl WalkCtx<'_> {
                 ty,
                 value,
             } => {
-                let local_flag = *local;
-                let targets_vec = targets.clone();
-                let ty_opt = *ty;
-                let val_expr = *value;
-                self.push_scoped_bind(local_flag, &targets_vec, ty_opt, val_expr, true, span, work);
+                let (lf, tv, to, ve) = (*local, targets.clone(), *ty, *value);
+                let meta = self.arena.stmt_dot_meta(id);
+                self.push_scoped_bind(lf, &tv, to, ve, true, meta, span, work);
             }
-            Stmt::Initial { target, value, .. } => push_initial(target, *value, span, work),
+            Stmt::Initial { target, value, .. } => {
+                self.push_stmt_initial(id, target, *value, span, work);
+            }
             Stmt::While(cond) | Stmt::Until(cond) => work.push(Work::Expr(*cond)),
             Stmt::Break | Stmt::Error => {}
             Stmt::IndexedDef {
@@ -39,9 +37,15 @@ impl WalkCtx<'_> {
                 keys,
                 value,
                 boundaries,
-            } => push_indexed_def(*name, keys, *value, boundaries, false, span, work),
+            } => {
+                let meta = self.arena.stmt_dot_meta(id);
+                self.step_indexed_def_with_meta(
+                    *name, keys, *value, boundaries, false, meta, span, work,
+                );
+            }
             Stmt::Return(exprs) => push_exprs_rev(exprs, work),
             Stmt::Push { target, value } => {
+                self.push_ack_binding(self.arena.stmt_ack_target(id), span, work);
                 work.push(Work::Expr(*value));
                 push_exprs_rev(&target.keys, work);
                 self.check_push_target_root(&target.path, span);
@@ -56,19 +60,9 @@ impl WalkCtx<'_> {
                 }) = self.arena.decl(*decl)
                 {
                     let dspan = self.arena.decl_span(*decl).unwrap_or(span);
-                    let local_flag = *local;
-                    let targets_vec = targets.clone();
-                    let ty_opt = *ty;
-                    let val_expr = *value;
-                    self.push_scoped_bind(
-                        local_flag,
-                        &targets_vec,
-                        ty_opt,
-                        val_expr,
-                        true,
-                        dspan,
-                        work,
-                    );
+                    let (lf, tv, to, ve) = (*local, targets.clone(), *ty, *value);
+                    let meta = self.arena.decl_dot_meta(*decl);
+                    self.push_scoped_bind(lf, &tv, to, ve, true, meta, dspan, work);
                 } else {
                     work.push(Work::Decl {
                         id: *decl,
@@ -361,7 +355,8 @@ impl crate::walk::WalkCtx<'_> {
         overloadable: bool,
         decl_id: zed_syntax::ast::DeclId,
     ) -> Option<crate::model::DefId> {
-        let vis = if local {
+        let is_local = local || self.is_dot_assign();
+        let vis = if is_local {
             crate::model::Visibility::Local
         } else {
             crate::model::Visibility::Public
@@ -372,7 +367,7 @@ impl crate::walk::WalkCtx<'_> {
         {
             Ok(def_id) => {
                 self.record_decl_def(decl_id, def_id);
-                if local {
+                if is_local {
                     self.record_must_read(def_id, name);
                 }
                 Some(def_id)
@@ -460,7 +455,8 @@ impl crate::walk::WalkCtx<'_> {
         span: Span,
         decl_id: zed_syntax::ast::DeclId,
     ) -> Option<crate::model::DefId> {
-        let vis = if local {
+        let is_local = local || self.is_dot_assign();
+        let vis = if is_local {
             crate::model::Visibility::Local
         } else {
             crate::model::Visibility::Public
@@ -468,7 +464,7 @@ impl crate::walk::WalkCtx<'_> {
         match self.env.define_type(name, kind, vis, span, false) {
             Ok(def_id) => {
                 self.record_decl_def(decl_id, def_id);
-                if local {
+                if is_local {
                     self.record_must_read(def_id, name);
                 }
                 Some(def_id)

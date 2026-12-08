@@ -461,7 +461,10 @@ fn eval_kpost_locals_and_primed(
     for upd in &parsed.primed_updates {
         let carry = kvar(next_gv_syms[upd.gv_idx], span, ctx);
         let uterm = match upd.kind {
-            PrimedUpdateKind::Direct(rhs) => ctx.lower_expr_iter(rhs)?,
+            PrimedUpdateKind::Direct { expr: rhs, proj } => {
+                let raw = ctx.lower_expr_iter(rhs)?;
+                crate::elab::block_elab::destruct::project_kernel_loop_val(ctx, raw, proj, upd.span)
+            }
             PrimedUpdateKind::CondTree(root) => {
                 let mode = TreeMode::Primed {
                     primed_sym: upd.primed_sym,

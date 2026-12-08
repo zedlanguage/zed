@@ -10,15 +10,20 @@
 
 mod analyze;
 mod branches;
+mod destruct;
 mod diags;
+mod dot_assign;
+mod dot_diags;
 mod post;
 mod prepass;
+mod sinks;
+mod unused_val;
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::ExprId;
+use zed_syntax::ast::{AstArena, ExprId, SyntaxMode};
 
 use crate::env::TypedUnit;
 
@@ -27,8 +32,18 @@ pub(crate) use self::branches::{
     LoopUniformInput, check_if_uniform_branches, check_match_uniform_branches, finish_for_uniform,
     finish_loop_uniform,
 };
+pub(crate) use self::destruct::{finish_bind_stmt, note_bind_stmt, note_decl_bind};
+pub(crate) use self::dot_assign::stmt_non_log_expr;
+pub(crate) use self::dot_assign::unwrap_annotated;
 pub(crate) use self::post::verify_unit_uniform_blocks;
 pub(crate) use self::prepass::precollect_empty_callables;
+
+/// Returns `true` iff `ast` was parsed under default-local / dot-exposed
+/// block polarity ([`SyntaxMode::DotAssign`]), activating `R9-04` semantics.
+#[must_use]
+pub fn dot_assign_active(ast: &AstArena) -> bool {
+    ast.syntax_mode() == SyntaxMode::DotAssign
+}
 
 /// Pre-registers Form 0 (effect-only) callables during staged header seeding.
 pub fn seed_staged_empty_callables(
@@ -88,7 +103,7 @@ pub fn finalize_staged_if_uniform(
         matches!(pruned, Some(false)),
         matches!(pruned, Some(true)),
     );
-    let form = env.blocks.expr_branch_form(if_expr);
+    let form = env.blocks.expr_branch_form_in(inputs.ast, if_expr);
     for &blk in wrapper_blocks {
         env.blocks.block_forms.insert(blk, form.clone());
     }
@@ -144,6 +159,12 @@ pub struct CheckConfig {
     ///
     /// Enabled by default via [`CheckConfig::default()`] (`CheckConfig::UNIFORM_BLOCKS`).
     pub enforce_uniform_blocks: bool,
+    /// Parses source-level entry points under [`SyntaxMode::DotAssign`]
+    /// (default-local bare bindings, dot-exposed `.x` block fields).
+    ///
+    /// The new block semantics activate whenever the checked [`AstArena`]
+    /// records [`SyntaxMode::DotAssign`] (see [`dot_assign_active`]).
+    pub dot_assign: bool,
 }
 
 impl Default for CheckConfig {
@@ -156,12 +177,31 @@ impl CheckConfig {
     /// Default strict configuration enabling uniform four-form block checking.
     pub const UNIFORM_BLOCKS: Self = Self {
         enforce_uniform_blocks: true,
+        dot_assign: false,
     };
 
     /// Explicit opt-out configuration disabling uniform four-form block checking.
     pub const LEGACY_BLOCKS: Self = Self {
         enforce_uniform_blocks: false,
+        dot_assign: false,
     };
+
+    /// Uniform four-form checking under default-local / dot-exposed block
+    /// polarity (`R9-04`), paired with [`SyntaxMode::DotAssign`].
+    pub const DOT_ASSIGN: Self = Self {
+        enforce_uniform_blocks: true,
+        dot_assign: true,
+    };
+
+    /// Returns the [`SyntaxMode`] used by source-level entry points.
+    #[must_use]
+    pub const fn syntax_mode(self) -> SyntaxMode {
+        if self.dot_assign {
+            SyntaxMode::DotAssign
+        } else {
+            SyntaxMode::Legacy
+        }
+    }
 }
 
 /// External value classification of a block or conditional expression under
@@ -234,6 +274,8 @@ pub struct BlockTable {
     pub(crate) deferred_empty_blocks: FastHashMap<ExprId, EmptyBlockCheck>,
     pub(crate) loop_body_exprs: FastHashSet<ExprId>,
     pub(crate) diverging_exprs: FastHashSet<ExprId>,
+    pub(crate) dot_unbound_reported: FastHashSet<ExprId>,
+    pub(crate) record_destructs: FastHashMap<Span, Vec<SymId>>,
 }
 
 impl BlockTable {
@@ -257,6 +299,13 @@ impl BlockTable {
             .get(&expr)
             .cloned()
             .unwrap_or(BlockForm::BareExpr)
+    }
+
+    /// Resolves the [`BlockForm`] of `expr`, transparently unwrapping
+    /// `Expr::Annotated` wrappers (`design/03-05b §4.1(1)`).
+    #[must_use]
+    pub fn expr_branch_form_in(&self, ast: &AstArena, expr: ExprId) -> BlockForm {
+        self.expr_branch_form(dot_assign::unwrap_annotated(ast, expr))
     }
 }
 

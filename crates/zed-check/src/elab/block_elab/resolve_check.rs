@@ -14,7 +14,7 @@
 
 use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
-use zed_resolve::{ResolveError, ResolvedUnit};
+use zed_resolve::{DefKind, ResolveError, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, BindTarget, Decl, Expr, Stmt, primed_base_name};
 
@@ -39,15 +39,17 @@ pub fn prune_uniform_excused_resolve_errors(
             _ => true,
         });
     }
-    if typed.blocks.block_forms.is_empty()
-        || !resolved
-            .errors
-            .iter()
-            .any(|err| matches!(err, ResolveError::UnusedBinding { .. }))
+    if !resolved
+        .errors
+        .iter()
+        .any(|err| matches!(err, ResolveError::UnusedBinding { .. }))
     {
         return;
     }
-    let excused = collect_uniform_excused_bind_spans(ast, typed, interner);
+    let excused = collect_excused_bind_spans(ast, resolved, typed, interner);
+    if excused.is_empty() {
+        return;
+    }
     resolved.errors.retain(|err| match err {
         ResolveError::UnusedBinding { name, span } => !excused.contains(&(*span, *name)),
         _ => true,
@@ -71,8 +73,8 @@ pub(crate) fn count_blocking_resolve_errors(
         .errors
         .iter()
         .any(|err| matches!(err, ResolveError::UnusedBinding { .. }));
-    let excused = if has_unused && !typed.blocks.block_forms.is_empty() {
-        collect_uniform_excused_bind_spans(ast, typed, interner)
+    let excused = if has_unused {
+        collect_excused_bind_spans(ast, resolved, typed, interner)
     } else {
         FastHashSet::default()
     };
@@ -87,6 +89,27 @@ pub(crate) fn count_blocking_resolve_errors(
             _ => true,
         })
         .count()
+}
+
+fn collect_excused_bind_spans(
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    typed: &TypedUnit,
+    interner: &Interner,
+) -> FastHashSet<(Span, SymId)> {
+    if crate::block_check::dot_assign_active(ast) {
+        return resolved
+            .defs
+            .as_slice()
+            .iter()
+            .filter(|d| !d.is_top && !matches!(d.kind, DefKind::Type | DefKind::Struct))
+            .map(|d| (d.span, d.name))
+            .collect();
+    }
+    if typed.blocks.block_forms.is_empty() {
+        return FastHashSet::default();
+    }
+    collect_uniform_excused_bind_spans(ast, typed, interner)
 }
 
 fn collect_uniform_excused_bind_spans(

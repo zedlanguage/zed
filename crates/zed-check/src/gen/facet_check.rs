@@ -377,6 +377,12 @@ pub(crate) fn exec_gen_stmt(
             "`break;` is only valid directly inside a `loop` or `for` (cannot cross a lambda or function boundary)".to_owned(),
         ),
         Stmt::Push { target, value } => {
+            if let Some((ack_sym, _)) = inputs.ast.stmt_ack_target(sid)
+                && let Some(def_id) = env.binder_def(ack_sym, span)
+            {
+                env.set_def_type(def_id, env.arena.unit);
+                env.bind_scope_sym(ack_sym, def_id);
+            }
             push_synth_discard(*value, work);
             for &k in target.keys.iter().rev() {
                 push_synth_discard(k, work);

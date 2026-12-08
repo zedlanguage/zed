@@ -12,7 +12,7 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
 use zed_resolve::{ResolvedUnit, resolve_unit};
 use zed_span::FileId;
-use zed_syntax::{ParseOutput, parse_module};
+use zed_syntax::{ParseOutput, SyntaxMode, parse_module_with_mode};
 use zed_zir::{
     ApplyTarget, CpuTierSpec, FuncDef, FuncId, IntrinsicId, ModuleRcPlan, NodeKind, PrimOp,
     RegionId, TierVariantEntry, TreeShakeRoots, TreeShakeStats, ZirModule,
@@ -111,7 +111,21 @@ pub fn compile_unit_interleaved_with_intrinsics(
     interner: &mut Interner,
     limits: StageLimits,
 ) -> Result<StagedUnit, StageError> {
-    let parsed = parse_module(file, source, interner);
+    let mode = SyntaxMode::Legacy;
+    compile_unit_interleaved_with_mode(file, source, intrinsic_cfg, interner, limits, mode)
+}
+
+/// [`compile_unit_interleaved_with_intrinsics`] parsing `source` under an
+/// explicit [`SyntaxMode`] (e.g. default-local / dot-exposed `DotAssign`).
+pub fn compile_unit_interleaved_with_mode(
+    file: FileId,
+    source: &str,
+    intrinsic_cfg: IntrinsicCheckConfig,
+    interner: &mut Interner,
+    limits: StageLimits,
+    mode: SyntaxMode,
+) -> Result<StagedUnit, StageError> {
+    let parsed = parse_module_with_mode(file, source, interner, mode);
     let prelude = standard_prelude_with_collections(interner);
     let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
     crate::pipeline::compile_parsed_unit_with_intrinsics(

@@ -30,13 +30,13 @@ pub(super) struct BareExprInfo {
     pub(super) can_prefix_discard: bool,
 }
 
-fn set_primary_label(diag: &mut DiagDoc, msg: impl Into<String>) {
+pub(super) fn set_primary_label(diag: &mut DiagDoc, msg: impl Into<String>) {
     if let Some(primary) = diag.labels.first_mut() {
         primary.message = msg.into();
     }
 }
 
-fn push_verified_repair(diag: &mut DiagDoc, source: Option<&str>, opt: RepairOption) {
+pub(super) fn push_verified_repair(diag: &mut DiagDoc, source: Option<&str>, opt: RepairOption) {
     let Some(first) = opt.edits.first() else {
         return;
     };

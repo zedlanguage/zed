@@ -14,6 +14,8 @@ pub mod disjoint;
 pub mod disjoint_ast;
 #[path = "gen/disjoint_cross.rs"]
 mod disjoint_cross;
+#[path = "gen/dot_loop.rs"]
+pub(crate) mod dot_loop;
 #[path = "gen/facet_check.rs"]
 mod facet_check;
 #[path = "gen/flow.rs"]
@@ -38,6 +40,8 @@ mod must_assign;
 pub mod presburger;
 #[path = "gen/retention.rs"]
 pub mod retention;
+#[path = "gen/single_write.rs"]
+pub(crate) mod single_write;
 #[path = "gen/state.rs"]
 mod state;
 #[path = "gen/widen.rs"]

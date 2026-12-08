@@ -17,12 +17,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_codegen::{AotOutputMode, FuncCodegenInfo, InspectConfig, OptLevel};
 use zed_rt::{DEFAULT_STACK_LIMIT, PortCaps, RtContext};
+use zed_syntax::SyntaxMode;
 use zed_types::{TypeArena, TypeId, TypeNode};
 
 pub use crate::oracle_opt::{R3OptOracleConfig, R3OptOracleReport, run_r3_opt_differential_oracle};
 pub use crate::oracle_port::{PortReplayReport, verify_port_replay_parity};
 use crate::pipeline::{
-    BuildConfig, CompileConfig, CompiledUnit, RunConfig, compile_source, emit_aot_object,
+    BuildConfig, CompileConfig, CompiledUnit, RunConfig, compile_source_with_mode, emit_aot_object,
     link_aot_object, run_jit, run_jit_opt_kernel,
 };
 use crate::value_codec::{format_owned_canonical, values_bit_identical};
@@ -139,7 +140,7 @@ pub fn verify_differential(
     source: &str,
     config: &OracleConfig,
 ) -> Result<OracleReport, DriverError> {
-    verify_unit(tag, source, config, true)
+    verify_unit(tag, source, config, true, SyntaxMode::Legacy)
 }
 
 /// Runs the 3-way native parity oracle (`JIT Pre-PE == JIT Post-PE == AOT ELF`)
@@ -149,7 +150,7 @@ pub fn verify_native_parity(
     source: &str,
     config: &OracleConfig,
 ) -> Result<OracleReport, DriverError> {
-    verify_unit(tag, source, config, false)
+    verify_unit(tag, source, config, false, SyntaxMode::Legacy)
 }
 
 /// Compiles `source` and inspects a single named top-level function's lowered
@@ -162,13 +163,19 @@ pub fn inspect_compiled_function(
     crate::remarks::inspect_single_function(source, fn_name, config)
 }
 
-fn verify_unit(
+pub(crate) fn verify_unit(
     tag: &str,
     source: &str,
     config: &OracleConfig,
     check_kernel: bool,
+    mode: SyntaxMode,
 ) -> Result<OracleReport, DriverError> {
-    let mut unit = compile_source(&format!("{tag}.zed"), source, CompileConfig::default())?;
+    let mut unit = compile_source_with_mode(
+        &format!("{tag}.zed"),
+        source,
+        CompileConfig::default(),
+        mode,
+    )?;
     if unit.has_errors() {
         return Err(DriverError::CompileFailed {
             error_count: unit.diagnostics.error_count(),

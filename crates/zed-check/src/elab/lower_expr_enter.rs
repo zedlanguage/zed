@@ -428,6 +428,7 @@ pub(crate) fn exec_stmt(
     ctx: &mut ZirLowerer<'_>,
     sid: StmtId,
     work: &mut Vec<LowerStep>,
+    vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
     let stmt = ctx
         .ast
@@ -450,7 +451,7 @@ pub(crate) fn exec_stmt(
         Stmt::Return(exprs) => {
             crate::elab::lower_expr_ctrl::exec_return_stmt(ctx, &exprs, span, work)?;
         }
-        Stmt::Expr(e) | Stmt::Push { value: e, .. } => {
+        Stmt::Expr(e) => {
             work.extend([
                 LowerStep::PopDiscard,
                 LowerStep::PopNonTail,
@@ -458,8 +459,18 @@ pub(crate) fn exec_stmt(
             ]);
             ctx.non_tail_depth += 1;
         }
+        Stmt::Push { value: e, .. } => {
+            crate::elab::block_elab::destruct::push_zir_push_stmt(
+                ctx,
+                ctx.ast.stmt_ack_target(sid),
+                e,
+                span,
+                work,
+                vals,
+            );
+        }
         Stmt::Decl(did) => {
-            crate::elab::lower_local_decl::exec_zir_local_decl(ctx, did, span, work)?;
+            crate::elab::lower_local_decl::exec_zir_local_decl(ctx, did, span, work, vals)?;
         }
         Stmt::Initial { .. }
         | Stmt::While(_)

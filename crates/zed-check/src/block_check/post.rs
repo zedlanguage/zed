@@ -41,6 +41,15 @@ pub(crate) fn verify_unit_uniform_blocks(
     mark_main_and_empty_defs(env, &ctx, top_decls);
     check_dead_effectless_blocks(env, source);
     check_empty_block_value_positions(env, &ctx, top_decls);
+    if super::dot_assign_active(ast) {
+        let inputs = crate::infer::CheckInputs {
+            ast,
+            resolved,
+            interner,
+            source,
+        };
+        super::dot_assign::run_unit_passes(env, &inputs, top_decls);
+    }
 }
 
 fn mark_main_and_empty_defs(env: &mut TypeEnv, ctx: &PostCtx<'_>, top_decls: &[DeclId]) {

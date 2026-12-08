@@ -93,8 +93,8 @@ pub use interleave::{
 pub use interval_set_pe::fold_static_interval_sets;
 pub use intrinsics_stage::{
     IntrinsicStageReport, compile_parsed_unit_interleaved,
-    compile_unit_interleaved_with_intrinsics, stage_intrinsics_multi_tier,
-    stage_intrinsics_single_target, tier_lowers_intrinsic_natively,
+    compile_unit_interleaved_with_intrinsics, compile_unit_interleaved_with_mode,
+    stage_intrinsics_multi_tier, stage_intrinsics_single_target, tier_lowers_intrinsic_natively,
 };
 pub use memo::{
     CacheInsertRequest, CachedResidual, DOM_MIX_CACHE_STATE, DOM_MIX_L1_KEY, MixCacheTelemetry,

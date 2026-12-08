@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod block_norm;
+pub(crate) mod destruct;
 pub(crate) mod kfor;
 mod kfor_ops;
 mod kfor_wrap;

@@ -189,8 +189,22 @@ fn step_loop_stage(
         LoopStage::AfterPostLocals => step_after_post_locals(ctx, st, vals),
         LoopStage::StartPrimedUpd => step_start_primed_upd(ctx, st),
         LoopStage::AfterPrimedDirect => {
-            let val = pop_val(vals);
+            let raw = pop_val(vals);
             if let Some(upd) = st.parsed.primed_updates.get(st.pending_upd_idx) {
+                let proj = match upd.kind {
+                    PrimedUpdateKind::Direct { proj, .. } => proj,
+                    PrimedUpdateKind::CondTree(_) => {
+                        crate::elab::block_elab::destruct::LoopBindProj::Whole
+                    }
+                };
+                let fact = st
+                    .gen_facts
+                    .get(upd.gv_idx)
+                    .cloned()
+                    .unwrap_or_else(EdgeFact::unknown);
+                let val = crate::elab::block_elab::destruct::project_zir_loop_val(
+                    ctx, st.cur_reg, raw, proj, fact, upd.span,
+                );
                 commit_primed_val(ctx, st, upd.gv_idx, upd.primed_sym, upd.span, val);
             }
             st.pending_upd_idx += 1;
@@ -381,7 +395,7 @@ fn step_start_primed_upd(ctx: &mut ZirLowerer<'_>, st: &mut LoopLowerState) -> L
     while st.pending_upd_idx < st.parsed.primed_updates.len() {
         let upd = &st.parsed.primed_updates[st.pending_upd_idx];
         match upd.kind {
-            PrimedUpdateKind::Direct(expr) => {
+            PrimedUpdateKind::Direct { expr, .. } => {
                 st.stage = LoopStage::AfterPrimedDirect;
                 return LoopAdvance::PushExprs(vec![expr]);
             }

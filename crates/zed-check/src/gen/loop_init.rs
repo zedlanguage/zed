@@ -65,7 +65,7 @@ pub(crate) fn validate_loop_initials(
             inputs,
             &gen_var_set,
             target,
-            *carry_forward,
+            *carry_forward || info.carry_forward,
             info.span,
             &mut boundaries_by_var,
             &mut carry_forward_vars,
@@ -221,7 +221,7 @@ pub(crate) fn collect_inner_loop_shadows(
     loop_id: ExprId,
     step_var: Option<SymId>,
 ) -> Vec<SymId> {
-    let inner = zed_syntax::ast::analyze_loop_syntax(arena, interner, loop_id);
+    let inner = super::dot_loop::loop_summary(arena, interner, loop_id);
     let mut names = Vec::new();
     if let Some(s) = step_var {
         names.push(s);

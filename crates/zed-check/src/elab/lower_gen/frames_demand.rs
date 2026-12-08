@@ -6,7 +6,7 @@
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, Resolution};
-use zed_syntax::ast::{AstArena, BindTarget, Expr, ExprId, Stmt, analyze_loop_syntax};
+use zed_syntax::ast::{AstArena, BindTarget, Expr, ExprId, Stmt};
 
 use crate::elab::lower_expr_step::ZirLowerer;
 use crate::elab::lower_gen_break::push_expr_children_for_scan;
@@ -321,7 +321,7 @@ pub(crate) fn analyze_self_lookbacks(
     let Some(loop_sym) = plan.loop_name else {
         return;
     };
-    let summary = analyze_loop_syntax(ast, interner, plan.expr);
+    let summary = crate::gen_check::dot_loop::loop_summary(ast, interner, plan.expr);
     let field_parents = collect_field_parents(ast, plan.expr);
     for lb in &summary.frame_lookbacks {
         if lb.loop_name != Some(loop_sym) {

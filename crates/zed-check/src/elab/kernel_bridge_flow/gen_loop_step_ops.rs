@@ -90,7 +90,13 @@ pub(super) fn eval_kstep_local_slot(
     if let Some(Some(stmt_idx)) = parsed.step_local_by_slot.get(slot)
         && let Some(sl_stmt) = parsed.step_local_stmts.get(*stmt_idx)
     {
-        return ctx.lower_expr_iter(sl_stmt.value);
+        let raw = ctx.lower_expr_iter(sl_stmt.value)?;
+        return Ok(crate::elab::block_elab::destruct::project_kernel_loop_val(
+            ctx,
+            raw,
+            sl_stmt.proj,
+            sl_stmt.span,
+        ));
     }
     Ok(ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span))
 }

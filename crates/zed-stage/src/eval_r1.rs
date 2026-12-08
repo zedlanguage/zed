@@ -464,13 +464,15 @@ fn enter_block_expr(
     scopes: &mut ScopeFrames,
     work: &mut Vec<EvalStep>,
 ) -> Result<(), ResidualReason> {
+    if stmts
+        .iter()
+        .any(|&sid| crate::unit_env_prune::block_stmt_is_nonstatic(ctx.ast, sid, tail.is_none()))
+    {
+        return Err(ResidualReason::NonStaticOperand);
+    }
     scopes.push_block();
     work.push(EvalStep::PopBlockScope);
-    if let Some(t) = tail {
-        work.push(EvalStep::Enter(t));
-    } else {
-        work.push(EvalStep::PushUnit);
-    }
+    work.push(tail.map_or(EvalStep::PushUnit, EvalStep::Enter));
     for &sid in stmts.iter().rev() {
         match ctx.ast.stmt(sid) {
             Some(Stmt::Bind { targets, value, .. }) if targets.len() == 1 => {

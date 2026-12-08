@@ -443,7 +443,24 @@ pub(crate) fn bind_completed_local(
     let Some(slot) = st.pending_slots.pop() else {
         return;
     };
-    let val = pop_val(vals);
+    let raw = pop_val(vals);
+    let val = if let Some(pos) = st.parsed.step_local_by_slot.get(slot).copied().flatten() {
+        let stmt = &st.parsed.step_local_stmts[pos];
+        let fact = st
+            .local_facts
+            .get(slot)
+            .cloned()
+            .unwrap_or_else(EdgeFact::unknown);
+        let projected = crate::elab::block_elab::destruct::project_zir_loop_val(
+            ctx, st.cur_reg, raw, stmt.proj, fact, stmt.span,
+        );
+        if let Some(&def_id) = ctx.binder_defs.get(&(stmt.name, stmt.span)) {
+            ctx.bind_local(def_id, Some(stmt.name), projected);
+        }
+        projected
+    } else {
+        raw
+    };
     st.cur_locals_buf = emit_array_set(
         ctx,
         st.cur_reg,
@@ -455,11 +472,5 @@ pub(crate) fn bind_completed_local(
     );
     if slot < st.computed_locals.len() {
         st.computed_locals[slot] = true;
-    }
-    if let Some(pos) = st.parsed.step_local_by_slot.get(slot).copied().flatten() {
-        let stmt = &st.parsed.step_local_stmts[pos];
-        if let Some(&def_id) = ctx.binder_defs.get(&(stmt.name, stmt.span)) {
-            ctx.bind_local(def_id, Some(stmt.name), val);
-        }
     }
 }

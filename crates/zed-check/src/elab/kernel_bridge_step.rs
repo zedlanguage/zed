@@ -8,7 +8,6 @@ use zed_syntax::ast::{BinOp, BindTarget, ElseArm, ExprId, MatchArm, Param, PatId
 
 use crate::elab::block_elab::{KBlockFinish, emit_kprint_sink};
 use crate::elab::block_plan::BlockStmtSlice;
-
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::kernel_bridge_coll::KCollStep;
 use crate::elab::kernel_bridge_r3::KR3Step;
@@ -75,6 +74,7 @@ pub(crate) enum KStep {
         name: SymId,
         synth: SymId,
     },
+    PushUnit(Span),
     EnterKLambda {
         params: Vec<Param>,
         body: ExprId,

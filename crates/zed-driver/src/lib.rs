@@ -156,9 +156,30 @@ pub use pin_ops::{
 pub use pin_workflow::pin_workspace;
 pub use pipeline::{
     BuildConfig, BuildOutput, CompileConfig, CompiledUnit, FormatOutput, ReplayOutput, RunConfig,
-    RunOutput, build_aot, compile_source, emit_aot_object, format_source, link_aot_object,
-    replay_jit, replay_zir, run_jit, run_jit_recorded, run_zir_jit, run_zir_recorded,
+    RunOutput, build_aot, compile_source_with_mode, emit_aot_object, format_source,
+    link_aot_object, replay_jit, replay_zir, run_jit, run_jit_recorded, run_zir_jit,
+    run_zir_recorded,
 };
+
+/// Compiles `source` under `file_name` through the interleaved `Check <-> PE`
+/// compilation DAG with zero hidden global state.
+pub fn compile_source(
+    file_name: &str,
+    source: &str,
+    config: CompileConfig,
+) -> Result<CompiledUnit, DriverError> {
+    compile_source_with_mode(file_name, source, config, zed_syntax::SyntaxMode::Legacy)
+}
+
+/// Runs the full 4-way differential oracle under an explicit [`zed_syntax::SyntaxMode`].
+pub fn verify_differential_with_mode(
+    tag: &str,
+    source: &str,
+    config: &OracleConfig,
+    mode: zed_syntax::SyntaxMode,
+) -> Result<OracleReport, DriverError> {
+    oracle::verify_unit(tag, source, config, true, mode)
+}
 pub use port_replay::{
     ContinueTier, MockParityReport, ReplayBoundaryMode, WaveBatch, WaveOutcome, WaveReplayReport,
     WaveScriptStep, classify_continue_tier, record_waves, replay_waves,

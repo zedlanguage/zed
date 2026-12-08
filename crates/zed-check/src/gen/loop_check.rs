@@ -11,9 +11,7 @@ use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_resolve::DefId;
 use zed_span::Span;
-use zed_syntax::ast::{
-    ExprId, InitTarget, LoopSyntaxSummary, Stmt, StmtId, analyze_loop_syntax, primed_base_name,
-};
+use zed_syntax::ast::{ExprId, InitTarget, LoopSyntaxSummary, Stmt, StmtId, primed_base_name};
 use zed_types::{TypeId, extract_atoms, is_subtype, without_atoms};
 
 use self::loop_fixpoint::{
@@ -57,7 +55,7 @@ pub(crate) fn enter_loop_expr(
 ) {
     ensure_top_loop_bindings_indexed(env, inputs);
     env.blocks.loop_body_exprs.insert(body);
-    let summary = analyze_loop_syntax(inputs.ast, inputs.interner, id);
+    let summary = super::dot_loop::loop_summary(inputs.ast, inputs.interner, id);
     let loop_name = env.gen_plans.loop_bindings.get(&id).copied();
 
     let (init_stmts, boundaries_by_var, carry_forward_vars) =

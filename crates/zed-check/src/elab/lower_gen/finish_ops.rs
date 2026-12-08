@@ -110,7 +110,9 @@ pub(crate) fn materialize_post_checkpoint(ctx: &mut ZirLowerer<'_>, st: &mut Loo
     }
     for upd in &st.parsed.primed_updates {
         match upd.kind {
-            PrimedUpdateKind::Direct(e) | PrimedUpdateKind::CondTree(e) => roots.push(e),
+            PrimedUpdateKind::Direct { expr: e, .. } | PrimedUpdateKind::CondTree(e) => {
+                roots.push(e)
+            }
         }
     }
     roots.extend(st.parsed.until_conds.iter().copied());
