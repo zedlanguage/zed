@@ -1,0 +1,303 @@
+//! Derivation-chain, active-constraints, target-blocker, and repair-menu rendering helpers for plain-text and
+//! ANSI diagnostics.
+//!
+//! Mirrors `crates/zed-diag/src/render_sections.rs` 1-to-1, enforcing the normative 5-line derivation
+//! truncation rule (`design/04-07 §3.1`) while preserving full chains on all 6 cycle diagnostics.
+
+import diag.model.{DiagDoc, Severity, diag_code_is_cycle};
+
+import diag.repair.{RepairOption};
+
+import diag.sanitize.{sanitize_inline};
+
+import span.source.{SourceMap, source_map_get};
+
+import span.types.{LineCol, Span};
+
+import diag.target_blocker.{TargetBlocker, target_blocker_stage_as_str};
+
+import diag.text_util.{diag_int_dec};
+
+/// Output styling mode for text diagnostic renderers.
+///
+/// ## Variants
+/// - [#plain]: Pure UTF-8 plain text with zero terminal escape sequences.
+/// - [#ansi]: ANSI SGR color sequences for interactive terminals.
+type RenderStyle = #plain | #ansi;
+
+/// Resolved ANSI or empty plain-text color escape sequence palette.
+///
+/// ## Fields
+/// - [reset]: Reset SGR sequence (`""` or `\x1b[0m`).
+/// - [bold]: Bold SGR sequence (`""` or `\x1b[1m`).
+/// - [error]: Error severity color (`""` or `\x1b[1;31m`).
+/// - [warning]: Warning severity color (`""` or `\x1b[1;33m`).
+/// - [note]: Note / section header color (`""` or `\x1b[1;36m`).
+/// - [remark]: Remark severity color (`""` or `\x1b[36m`).
+/// - [gutter]: Line-number gutter color (`""` or `\x1b[1;34m`).
+/// - [secondary]: Secondary label color (`""` or `\x1b[36m`).
+/// - [repair]: Repair menu header color (`""` or `\x1b[1;32m`).
+struct Palette {
+  reset: Utf8String,
+  bold: Utf8String,
+  error: Utf8String,
+  warning: Utf8String,
+  note: Utf8String,
+  remark: Utf8String,
+  gutter: Utf8String,
+  secondary: Utf8String,
+  repair: Utf8String,
+}
+
+/// Resolved `(file_name, line_col)` location for a non-synthetic span.
+///
+/// ## Fields
+/// - [name]: Logical display name of the source file.
+/// - [lc]: One-based [LineCol] coordinate.
+struct ResolvedSpanLoc { name: Utf8String, lc: LineCol }
+
+/// Maximum derivation steps printed verbatim for non-cycle diagnostics (`design/04-07 §3.1`).
+MAX_VERBATIM_DERIVATION = 5;
+
+/// Constructs the exact [Palette] for [style] matching `crates/zed-diag/src/render_sections.rs`.
+///
+/// ## Params
+/// - [style]: Requested [RenderStyle].
+///
+/// ## Returns
+/// Plain empty-escape or exact ANSI SGR [Palette].
+palette_for_style(style: RenderStyle) -> Palette = match style {
+  #plain -> Palette(
+    reset: "",
+    bold: "",
+    error: "",
+    warning: "",
+    note: "",
+    remark: "",
+    gutter: "",
+    secondary: "",
+    repair: "",
+  ),
+  #ansi -> Palette(
+    reset: "\u{1B}[0m",
+    bold: "\u{1B}[1m",
+    error: "\u{1B}[1;31m",
+    warning: "\u{1B}[1;33m",
+    note: "\u{1B}[1;36m",
+    remark: "\u{1B}[36m",
+    gutter: "\u{1B}[1;34m",
+    secondary: "\u{1B}[36m",
+    repair: "\u{1B}[1;32m",
+  ),
+};
+
+/// Selects the SGR color prefix from [p] for [severity].
+///
+/// ## Params
+/// - [p]: Active [Palette].
+/// - [severity]: Diagnostic [Severity].
+///
+/// ## Returns
+/// SGR escape sequence (or `""` in plain mode).
+palette_severity_color(p: Palette, severity: Severity) -> Utf8String = match severity {
+  #error -> p.error,
+  #warning -> p.warning,
+  #note -> p.note,
+  #remark -> p.remark,
+};
+
+/// Formats a one-based [LineCol] as `"line:col"`.
+///
+/// ## Params
+/// - [lc]: One-based [LineCol].
+///
+/// ## Returns
+/// `"line:col"` string.
+format_line_col(lc: LineCol) -> Utf8String = diag_int_dec(lc.line) ++ ":" ++ diag_int_dec(lc.col);
+
+/// Resolves a non-synthetic [Span] to its owning file name and start [LineCol].
+///
+/// ## Params
+/// - [span]: Source [Span].
+/// - [sources]: Active [SourceMap].
+///
+/// ## Returns
+/// [ResolvedSpanLoc], or `#none` when synthetic or missing from [sources].
+resolve_span_loc(span: Span, sources: SourceMap) -> ResolvedSpanLoc | #none {
+  // Synthetic spans and spans whose file is not in [sources] have no printable location.
+  if span.is_synthetic { #none } else {
+    match source_map_get(sources, span.file) {
+      #none -> #none,
+      sf -> ResolvedSpanLoc(name: sf.name, lc: sf.line_col(span.start)),
+    }
+  }
+}
+
+/// Renders the causal derivation chain (`because:`) with 5-step truncation (exempting cycle codes).
+///
+/// ## Params
+/// - [diag]: Structured [DiagDoc].
+/// - [sources]: Active [SourceMap].
+/// - [p]: Active [Palette].
+///
+/// ## Returns
+/// Rendered derivation section (or `""` if `diag.derivation` is empty).
+render_derivation_section(diag: DiagDoc, sources: SourceMap, p: Palette) -> Utf8String {
+  total = diag.derivation.len;
+  if total == 0 { "" } else {
+    header = "  " ++ p.note ++ "because:" ++ p.reset ++ "\n";
+    // Non-cycle derivations longer than [MAX_VERBATIM_DERIVATION] steps print only the last steps; cycle
+    // diagnostics always print every step.
+    omitted = if total > MAX_VERBATIM_DERIVATION && !diag_code_is_cycle(diag.code) {
+      total - MAX_VERBATIM_DERIVATION
+    } else { 0 };
+    body = loop {
+      // Steps keep their original 1-based numbers even when the leading ones are omitted.
+      initial idx = omitted;
+      initial .out = header;
+      while idx < total;
+      num = idx + 1;
+      step_line = match diag.derivation[idx] {
+        #outOfBounds -> "",
+        step -> {
+          loc_prefix = match step.span {
+            #none -> "    " ++ diag_int_dec(num) ++ ". ",
+            sp -> match resolve_span_loc(sp, sources) {
+              #none -> "    " ++ diag_int_dec(num) ++ ". ",
+              loc -> "    "
+                ++ diag_int_dec(num)
+                ++ ". ["
+                ++ sanitize_inline(loc.name)
+                ++ ":"
+                ++ format_line_col(loc.lc)
+                ++ "] ",
+            },
+          };
+          loc_prefix ++ sanitize_inline(step.message) ++ "\n"
+        },
+      };
+      out' = out ++ step_line;
+      idx' = idx + 1;
+    }.out;
+    // The omission footer goes after the printed steps.
+    if omitted > 0 {
+      body ++ "    ... (additional lines not shown: " ++ diag_int_dec(omitted) ++ ")\n"
+    } else { body }
+  }
+}
+
+/// Renders active surface-syntax constraints (`constraints: c1; c2`).
+///
+/// ## Params
+/// - [constraints]: Active constraint strings.
+/// - [p]: Active [Palette].
+///
+/// ## Returns
+/// Rendered constraints line, or `""` when empty.
+render_active_constraints_section(constraints: [Utf8String], p: Palette) -> Utf8String {
+  if constraints.len == 0 { "" } else {
+    body = loop i {
+      initial .out = "  " ++ p.note ++ "constraints:" ++ p.reset ++ " ";
+      while i < constraints.len;
+      // Constraints share one line, separated by `; `.
+      sep = if i > 0 then "; " else "";
+      out' = out ++ sep ++ sanitize_inline(constraints[i] else _ -> "");
+    }.out;
+    body ++ "\n"
+  }
+}
+
+/// Renders a structured [TargetBlocker] section (`target-blocker: ...`).
+///
+/// ## Params
+/// - [blocker]: Optional [TargetBlocker].
+/// - [p]: Active [Palette].
+///
+/// ## Returns
+/// Rendered target-blocker line, or `""` when `#none`.
+render_target_blocker_section(blocker: TargetBlocker | #none, p: Palette) -> Utf8String = match blocker {
+  #none -> "",
+  tb -> {
+    req = match tb.required_mode { #none -> "", r -> " required=" ++ sanitize_inline(r) };
+    "  "
+      ++ p.note
+      ++ "target-blocker:"
+      ++ p.reset
+      ++ " target="
+      ++ sanitize_inline(tb.target)
+      ++ " backend="
+      ++ sanitize_inline(tb.backend)
+      ++ " stage="
+      ++ target_blocker_stage_as_str(tb.stage)
+      ++ " feature="
+      ++ sanitize_inline(tb.unsupported_feature)
+      ++ req
+      ++ "\n"
+  },
+};
+
+/// Renders the closed repair menu (`try:` or `try [i]:`) with safety tiers and multi-edit locations.
+///
+/// ## Params
+/// - [repairs]: Candidate [RepairOption] list.
+/// - [sources]: Active [SourceMap].
+/// - [p]: Active [Palette].
+///
+/// ## Returns
+/// Rendered repair menu text.
+render_repairs_section(repairs: [RepairOption], sources: SourceMap, p: Palette) -> Utf8String = loop idx {
+  initial .out = "";
+  while idx < repairs.len;
+  piece = match repairs[idx] {
+    #outOfBounds -> "",
+    repair -> {
+      // Number the repairs only when there is more than one.
+      lead = if repairs.len > 1 {
+        "  " ++ p.repair ++ "try [" ++ diag_int_dec(idx + 1) ++ "]:" ++ p.reset ++ " "
+      } else { "  " ++ p.repair ++ "try:" ++ p.reset ++ " " };
+      safety = diag_repair_safety_label(repair);
+      desc_txt = sanitize_inline(repair.description);
+      // No edits: description only. One edit: its replacement inline. Several: a header line, then one line
+      // per edit.
+      if repair.edits.len == 0 { lead ++ desc_txt ++ " [" ++ safety ++ "]\n" } else if repair.edits.len == 1 {
+        only_rep = match repair.edits[0] { #outOfBounds -> "", e -> sanitize_inline(e.replacement) };
+        lead ++ desc_txt ++ " (`" ++ only_rep ++ "`) [" ++ safety ++ "]\n"
+      } else {
+        hdr = lead ++ desc_txt ++ " (" ++ diag_int_dec(repair.edits.len) ++ " edits) [" ++ safety ++ "]\n";
+        loop ei {
+          initial .acc = hdr;
+          while ei < repair.edits.len;
+          eline = match repair.edits[ei] {
+            #outOfBounds -> "",
+            edit -> {
+              prefix = match resolve_span_loc(edit.span, sources) {
+                #none -> "    replace: `",
+                loc -> "    at " ++ sanitize_inline(loc.name) ++ ":" ++ format_line_col(loc.lc) ++ ": `",
+              };
+              prefix ++ sanitize_inline(edit.replacement) ++ "`\n"
+            },
+          };
+          acc' = acc ++ eline;
+        }.acc
+      }
+    },
+  };
+  out' = out ++ piece;
+}.out;
+
+/// Helper returning the kebab-case safety string for [repair] without circular imports.
+///
+/// ## Params
+/// - [repair]: Candidate [RepairOption].
+///
+/// ## Returns
+/// Canonical kebab-case safety tier label.
+local diag_repair_safety_label(repair: RepairOption) -> Utf8String = match repair.safety {
+  #formatOnly -> "format-only",
+  #behaviorPreserving -> "behavior-preserving",
+  #localControlOrFallback -> "local-control-or-fallback",
+  #apiChanging -> "api-changing",
+  #capabilityOrTargetChanging -> "capability-or-target-changing",
+  #precisionOrOrderRelaxing -> "precision-or-order-relaxing",
+  #proofWaiver -> "proof-waiver",
+};

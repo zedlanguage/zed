@@ -1,0 +1,367 @@
+//! Exact unbounded integers (`Int`) with an inline `i64` fast path.
+//!
+//! Mirrors the core representation, constructors, predicates, ring arithmetic, ordering, hashing, and
+//! formatting of `crates/zed-num/src/int.rs`. Division, powers, shifts, and GCD/LCM live in `num.int.ops`;
+//! checked conversions and bounded exponentiation live in `num.int.convert`.
+
+import num.error.{Ord, int_dec_str, ord_cmp_int, ord_flip, ord_is_eq};
+
+import num.int.bigint.{
+  limbs_add,
+  limbs_bit_len,
+  limbs_cmp,
+  limbs_from_nonneg,
+  limbs_is_odd,
+  limbs_is_zero,
+  limbs_mul,
+  limbs_sub,
+  limbs_to_nonneg,
+  limbs_to_u64_digits,
+  nonneg_bit_len,
+};
+
+import num.int.bigint_div.{limbs_to_dec};
+
+/// Default maximum result bit width accepted by checked integer exponentiation ($2^{20}$).
+DEFAULT_POW_MAX_BITS = 1048576;
+
+/// Minimum signed 64-bit integer ($-2^{63}$).
+I64_MIN = -shl(1, 63);
+
+/// Maximum signed 64-bit integer ($2^{63} - 1$).
+I64_MAX = shl(1, 63) - 1;
+
+/// Internal canonical storage for [Int].
+///
+/// ## Invariants
+/// Any value in $[I64\_MIN, I64\_MAX]$ is always stored as [#small]; [#big] is used strictly for values
+/// outside signed 64-bit range with canonical non-empty limbs.
+///
+/// ## Variants
+/// - [#small]: Inline signed 64-bit integer ($-2^{63} \le v \le 2^{63} - 1$).
+/// - [#big]: Wide arbitrary-precision magnitude `(neg, limbs)` in base-$2^{30}$ limbs.
+type IntRepr = #small(int) | #big(bool, [int]);
+
+/// Exact arbitrary-precision integer mirroring `zed_num::Int`.
+///
+/// ## Fields
+/// - [repr]: Canonical inline-small or wide-limb representation.
+struct Int { repr: IntRepr }
+
+/// Signed magnitude tuple used during wide limb arithmetic.
+///
+/// ## Fields
+/// - [neg]: `true` when strictly negative.
+/// - [limbs]: Canonical base-$2^{30}$ unsigned magnitude limbs.
+struct SignedLimbs { neg: bool, limbs: [int] }
+
+/// Canonical hash token sequence mirroring `hash_bigint_canonical` in `crates/zed-num/src/int.rs`.
+///
+/// ## Fields
+/// - [sign_tag]: `0` for zero, `1` for negative, `2` for positive.
+/// - [u64_digits]: Little-endian 64-bit unsigned magnitude words (`[]` for zero).
+struct IntHashTokens { sign_tag: int, u64_digits: [int] }
+
+/// Returns exact zero (`0`).
+///
+/// ## Returns
+/// Canonical inline [Int] equal to `0`.
+int_zero() -> Int = Int(repr: #small(0));
+
+/// Returns exact one (`1`).
+///
+/// ## Returns
+/// Canonical inline [Int] equal to `1`.
+int_one() -> Int = Int(repr: #small(1));
+
+/// Wraps a canonical signed magnitude, normalizing values in `[I64_MIN, I64_MAX]` to [#small].
+///
+/// ## Params
+/// - [neg]: Sign flag (`true` for negative).
+/// - [limbs]: Canonical base-$2^{30}$ magnitude limbs.
+///
+/// ## Returns
+/// Normalized [Int] honoring the inline `i64` invariant.
+int_from_bigint(neg: bool, limbs: [int]) -> Int {
+  if limbs_is_zero(limbs) { int_zero() } else {
+    bits = limbs_bit_len(limbs);
+    // Any magnitude < 63 bits fits in i64; 64-bit magnitude fits iff value == -2^63 (I64_MIN).
+    if bits < 64 {
+      mag = limbs_to_nonneg(limbs);
+      Int(repr: #small(if neg then -mag else mag))
+    } else if neg && bits == 64 {
+      mag = limbs_to_nonneg(limbs);
+      if mag == shl(1, 63) then Int(repr: #small(I64_MIN)) else Int(repr: #big(neg, limbs))
+    } else { Int(repr: #big(neg, limbs)) }
+  }
+}
+
+/// Constructs an [Int] from any exact Zed `int`, normalizing into [#small] or [#big].
+///
+/// ## Params
+/// - [v]: Arbitrary Zed integer value.
+///
+/// ## Returns
+/// Canonical [Int] representing [v].
+int_from_zed(v: int) -> Int {
+  if v >= I64_MIN && v <= I64_MAX { Int(repr: #small(v)) } else if v < 0 {
+    Int(repr: #big(true, limbs_from_nonneg(-v)))
+  } else { Int(repr: #big(false, limbs_from_nonneg(v))) }
+}
+
+/// Converts an [Int] to a Zed `int`.
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// Mathematically identical Zed `int`.
+int_to_zed(x: Int) -> int = match x.repr {
+  #small(val) -> val,
+  #big(neg, limbs) -> {
+    mag = limbs_to_nonneg(limbs);
+    if neg then -mag else mag
+  },
+};
+
+/// Extracts canonical signed limbs from any [Int].
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// [SignedLimbs] representing [x].
+int_to_signed_limbs(x: Int) -> SignedLimbs = match x.repr {
+  #small(val) -> if val == 0 { SignedLimbs(neg: false, limbs: []) } else if val < 0 {
+    SignedLimbs(neg: true, limbs: limbs_from_nonneg(-val))
+  } else { SignedLimbs(neg: false, limbs: limbs_from_nonneg(val)) },
+  #big(neg, limbs) -> SignedLimbs(neg:, limbs:),
+};
+
+/// Returns the inline signed 64-bit value if [x] fits in `i64`, or `#none` otherwise.
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// Inline `int` in `[I64_MIN, I64_MAX]` or `#none`.
+int_as_small(x: Int) -> int | #none = match x.repr { #small(val) -> val, #big(_, _) -> #none };
+
+/// Returns `true` when [x] is zero.
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// `true` iff $x = 0$.
+int_is_zero(x: Int) -> bool = match x.repr { #small(val) -> val == 0, #big(_, _) -> false };
+
+/// Returns `true` when [x] is strictly negative ($x < 0$).
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// `true` iff $x < 0$.
+int_is_negative(x: Int) -> bool = match x.repr { #small(val) -> val < 0, #big(neg, _) -> neg };
+
+/// Returns `true` when [x] is strictly positive ($x > 0$).
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// `true` iff $x > 0$.
+int_is_positive(x: Int) -> bool = match x.repr { #small(val) -> val > 0, #big(neg, _) -> !neg };
+
+/// Returns `true` when [x] is odd ($x \equiv 1 \pmod 2$).
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// `true` iff [x] is odd.
+int_is_odd(x: Int) -> bool = match x.repr {
+  #small(val) -> bitAnd(val, 1) != 0,
+  #big(_, limbs) -> limbs_is_odd(limbs),
+};
+
+/// Returns `-1`, `0`, or `1` according to the sign of [x].
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// Signum of [x] in $\{-1, 0, 1\}$.
+int_signum(x: Int) -> int = match x.repr {
+  #small(val) -> if val < 0 then -1 else if val > 0 then 1 else 0,
+  #big(neg, _) -> if neg then -1 else 1,
+};
+
+/// Returns the minimum bit length of $|x|$ (`0` for `0`).
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// Exact non-negative bit width of $|x|$.
+int_bit_len(x: Int) -> int[0..] = match x.repr {
+  #small(val) -> if val == 0 then 0 else nonneg_bit_len(abs(val)),
+  #big(_, limbs) -> limbs_bit_len(limbs),
+};
+
+/// Adds two signed limb representations and normalizes to [Int].
+///
+/// ## Params
+/// - [a]: Left [SignedLimbs].
+/// - [b]: Right [SignedLimbs].
+///
+/// ## Returns
+/// Exact sum normalized as [Int].
+local signed_limbs_add(a: SignedLimbs, b: SignedLimbs) -> Int {
+  if a.neg == b.neg { int_from_bigint(a.neg, limbs_add(a.limbs, b.limbs)) } else {
+    match limbs_cmp(a.limbs, b.limbs) {
+      #eq -> int_zero(),
+      #gt -> int_from_bigint(a.neg, limbs_sub(a.limbs, b.limbs)),
+      #lt -> int_from_bigint(b.neg, limbs_sub(b.limbs, a.limbs)),
+    }
+  }
+}
+
+/// Exact sum $a + b$ with inline `i64` fast path.
+///
+/// ## Params
+/// - [a]: Left operand.
+/// - [b]: Right operand.
+///
+/// ## Returns
+/// Exact canonical [Int] equal to $a + b$.
+int_add(a: Int, b: Int) -> Int = match a.repr {
+  #small(sa) -> match b.repr {
+    #small(sb) -> int_from_zed(sa + sb),
+    #big(neg, limbs) -> signed_limbs_add(int_to_signed_limbs(a), SignedLimbs(neg:, limbs:)),
+  },
+  #big(neg, limbs) -> signed_limbs_add(SignedLimbs(neg:, limbs:), int_to_signed_limbs(b)),
+};
+
+/// Exact negation $-x$ with `I64_MIN` promotion.
+///
+/// ## Params
+/// - [x]: Operand to negate.
+///
+/// ## Returns
+/// Exact canonical [Int] equal to $-x$.
+int_neg(x: Int) -> Int = match x.repr {
+  #small(val) -> int_from_zed(-val),
+  #big(neg, limbs) -> int_from_bigint(!neg, limbs),
+};
+
+/// Exact difference $a - b$ with inline `i64` fast path.
+///
+/// ## Params
+/// - [a]: Minuend.
+/// - [b]: Subtrahend.
+///
+/// ## Returns
+/// Exact canonical [Int] equal to $a - b$.
+int_sub(a: Int, b: Int) -> Int = match a.repr {
+  #small(sa) -> match b.repr {
+    #small(sb) -> int_from_zed(sa - sb),
+    #big(neg, limbs) -> signed_limbs_add(int_to_signed_limbs(a), SignedLimbs(neg: !neg, limbs:)),
+  },
+  #big(neg, limbs) -> {
+    sb = int_to_signed_limbs(b);
+    signed_limbs_add(SignedLimbs(neg:, limbs:), SignedLimbs(neg: !sb.neg, limbs: sb.limbs))
+  },
+};
+
+/// Exact product $a \cdot b$ with inline `i64` fast path.
+///
+/// ## Params
+/// - [a]: Left factor.
+/// - [b]: Right factor.
+///
+/// ## Returns
+/// Exact canonical [Int] equal to $a \cdot b$.
+int_mul(a: Int, b: Int) -> Int = match a.repr {
+  #small(sa) -> match b.repr {
+    #small(sb) -> int_from_zed(sa * sb),
+    #big(neg, limbs) -> {
+      la = int_to_signed_limbs(a);
+      int_from_bigint(la.neg != neg, limbs_mul(la.limbs, limbs))
+    },
+  },
+  #big(neg, limbs) -> {
+    lb = int_to_signed_limbs(b);
+    int_from_bigint(neg != lb.neg, limbs_mul(limbs, lb.limbs))
+  },
+};
+
+/// Exact absolute value $|x|$ with `I64_MIN` promotion.
+///
+/// ## Params
+/// - [x]: Input integer.
+///
+/// ## Returns
+/// Non-negative canonical [Int] equal to $|x|$.
+int_abs(x: Int) -> Int = match x.repr {
+  #small(val) -> int_from_zed(abs(val)),
+  #big(_, limbs) -> int_from_bigint(false, limbs),
+};
+
+/// Total mathematical comparison between [a] and [b] mirroring `Ord for Int`.
+///
+/// ## Params
+/// - [a]: Left integer operand.
+/// - [b]: Right integer operand.
+///
+/// ## Returns
+/// Mathematical [Ord] (`#lt`, `#eq`, or `#gt`).
+int_cmp(a: Int, b: Int) -> Ord = match a.repr {
+  #small(sa) -> match b.repr { #small(sb) -> ord_cmp_int(sa, sb), #big(neg, _) -> if neg then #gt else #lt },
+  #big(na, la) -> match b.repr {
+    #small(_) -> if na then #lt else #gt,
+    #big(nb, lb) -> if na != nb { if na then #lt else #gt } else if na { ord_flip(limbs_cmp(la, lb)) } else {
+      limbs_cmp(la, lb)
+    },
+  },
+};
+
+/// Exact mathematical equality between [a] and [b].
+///
+/// ## Params
+/// - [a]: Left integer operand.
+/// - [b]: Right integer operand.
+///
+/// ## Returns
+/// `true` iff $a = b$.
+int_eq(a: Int, b: Int) -> bool = ord_is_eq(int_cmp(a, b));
+
+/// Produces canonical representation-independent hash tokens matching `Hash for Int`.
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// [IntHashTokens] (`sign_tag` + little-endian `u64` words) identical across small/big values.
+int_hash_tokens(x: Int) -> IntHashTokens = match x.repr {
+  #small(val) -> if val == 0 { IntHashTokens(sign_tag: 0, u64_digits: []) } else {
+    IntHashTokens(sign_tag: if val < 0 then 1 else 2, u64_digits: [abs(val)])
+  },
+  #big(neg, limbs) -> IntHashTokens(sign_tag: if neg then 1 else 2, u64_digits: limbs_to_u64_digits(limbs)),
+};
+
+/// Formats [x] in canonical base-10 notation matching `Display for Int`.
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// Canonical decimal `Utf8String`.
+int_to_string(x: Int) -> Utf8String = match x.repr {
+  #small(val) -> int_dec_str(val),
+  #big(neg, limbs) -> {
+    s = limbs_to_dec(limbs);
+    if neg then "-" ++ s else s
+  },
+};

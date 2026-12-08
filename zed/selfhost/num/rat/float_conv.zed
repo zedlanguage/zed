@@ -1,0 +1,332 @@
+//! Exact IEEE 754 float-to-[Rat] conversions, cross-type `Rat` vs float ordering, and single-step
+//! round-to-nearest-ties-to-even `Rat` to `f64`/`f32`/`f16`/`bf16` conversions.
+//!
+//! Mirrors the IEEE conversion half of `crates/zed-num/src/rat/float_conv.rs` 1-to-1 (rational rounding modes
+//! and `allocate` live in `num.rat.round`).
+
+import num.bfloat16.{CanonBf16, canon_bf16_from_bits, canon_bf16_to_f32_bits};
+
+import num.error.{NumError, Ord, ord_cmp_int, ord_is_lt};
+
+import num.float.{CanonF64, F64_FRAC_MASK, canon_f64_get, f32_bits_to_f64, f64_from_bits, f64_to_bits};
+
+import num.float32.{CanonF32, canon_f32_to_bits};
+
+import num.float16.{CanonF16, canon_f16_from_bits, canon_f16_to_f32_bits};
+
+import num.int.{
+  Int,
+  int_abs,
+  int_add,
+  int_bit_len,
+  int_cmp,
+  int_from_zed,
+  int_mul,
+  int_neg,
+  int_one,
+  int_signum,
+  int_sub,
+  int_to_zed,
+};
+
+import num.int.ops.{int_pow2, int_shl, int_shr_mag};
+
+import num.rat.{Rat, rat_cmp, rat_is_negative, rat_is_zero, rat_zero};
+
+/// Counts trailing zero bits in a positive integer [x] (`x > 0`).
+///
+/// ## Params
+/// - [x]: Strictly positive integer.
+///
+/// ## Returns
+/// Number of trailing zero bits ($0 \le tz$).
+local trailing_zeros_pos(x: int) -> int[0..] = loop {
+  initial cur = x;
+  initial .tz: int[0..] = 0;
+  while cur > 0 && bitAnd(cur, 1) == 0;
+  cur' = shr(cur, 1);
+  tz' = tz + 1;
+}.tz;
+
+/// Converts a finite nonzero `f64` [value] into its exact reduced [Rat].
+///
+/// Mirrors `crates/zed-num/src/rat/float_conv.rs::Rat::from_finite_nonzero_f64`.
+///
+/// ## Params
+/// - [value]: Finite nonzero IEEE 754 `f64`.
+///
+/// ## Returns
+/// Exact canonical [Rat] representing [value].
+rat_from_finite_nonzero_f64(value: f64) -> Rat {
+  bits = f64_to_bits(value);
+  neg = shr(bits, 63) != 0;
+  exp_bits = bitAnd(shr(bits, 52), 2047);
+  frac = bitAnd(bits, F64_FRAC_MASK);
+  unpacked = if exp_bits == 0 {
+    .mant = frac;
+    .raw_exp = -1074;
+  } else {
+    .mant = bitOr(frac, shl(1, 52));
+    .raw_exp = exp_bits - 1075;
+  };
+  tz = trailing_zeros_pos(unpacked.mant);
+  odd_mant = shr(unpacked.mant, tz);
+  exp = unpacked.raw_exp + tz;
+  signed_mant = if neg then int_neg(int_from_zed(odd_mant)) else int_from_zed(odd_mant);
+  if exp >= 0 { Rat(num: int_shl(signed_mant, exp), den: int_one()) } else {
+    // `signed_mant` is odd and `den = 2^(-exp)` is a power of 2, so gcd == 1 automatically.
+    Rat(num: signed_mant, den: int_pow2(max(-exp, 0)))
+  }
+}
+
+/// Converts any finite IEEE 754 `f64` [value] to its exact [Rat] value.
+///
+/// ## Params
+/// - [value]: IEEE 754 `f64`.
+///
+/// ## Returns
+/// Exact canonical [Rat], or `#invalidFloat` for `NaN` or `±Inf`.
+///
+/// ## Fails
+/// - [#invalidFloat]: Raised when [value] is `NaN`, `+Inf`, or `-Inf`.
+rat_from_f64(value: f64) -> Rat | NumError {
+  if value != value || value == 1.0 / 0.0 || value == -1.0 / 0.0 { #invalidFloat } else if value == 0.0 {
+    rat_zero()
+  } else { rat_from_finite_nonzero_f64(value) }
+}
+
+/// Converts any finite IEEE 754 `f32` (given as raw 32-bit pattern [bits32]) to its exact [Rat].
+///
+/// ## Params
+/// - [bits32]: Raw 32-bit IEEE 754 `f32` pattern.
+///
+/// ## Returns
+/// Exact canonical [Rat], or `#invalidFloat`.
+///
+/// ## Fails
+/// - [#invalidFloat]: Raised for `NaN` or `±Inf`.
+rat_from_f32_bits(bits32: int) -> Rat | NumError = rat_from_f64(f32_bits_to_f64(bits32));
+
+/// Exact mathematical comparison between [Rat] [r] and IEEE 754 `f64` [rhs].
+///
+/// Returns `#none` iff `rhs` is `NaN`; handles `±Inf`, subnormals, and extreme exponents with zero precision
+/// loss.
+///
+/// ## Params
+/// - [r]: Exact canonical [Rat].
+/// - [rhs]: IEEE 754 `f64` operand.
+///
+/// ## Returns
+/// Exact mathematical [Ord], or `#none` when [rhs] is `NaN`.
+rat_cmp_f64(r: Rat, rhs: f64) -> Ord | #none {
+  if rhs != rhs { #none } else if rhs == 1.0 / 0.0 { #lt } else if rhs == -1.0 / 0.0 { #gt } else if rhs
+    == 0.0 { ord_cmp_int(int_signum(r.num), 0) } else {
+    rhs_sign = if rhs < 0.0 then -1 else 1;
+    r_sign = int_signum(r.num);
+    if r_sign != rhs_sign { ord_cmp_int(r_sign, rhs_sign) } else {
+      rat_cmp(r, rat_from_finite_nonzero_f64(rhs))
+    }
+  }
+}
+
+/// Exact mathematical comparison between [Rat] [r] and raw 32-bit `f32` [bits32].
+///
+/// ## Params
+/// - [r]: Exact canonical [Rat].
+/// - [bits32]: Raw 32-bit IEEE 754 `f32` pattern.
+///
+/// ## Returns
+/// Exact mathematical [Ord], or `#none` on `NaN`.
+rat_cmp_f32_bits(r: Rat, bits32: int) -> Ord | #none = rat_cmp_f64(r, f32_bits_to_f64(bits32));
+
+/// Exact mathematical comparison between [Rat] [r] and [CanonF64] [rhs].
+///
+/// ## Params
+/// - [r]: Exact canonical [Rat].
+/// - [rhs]: Canonical [CanonF64].
+///
+/// ## Returns
+/// Exact mathematical [Ord], or `#none` on `NaN`.
+rat_cmp_canon_f64(r: Rat, rhs: CanonF64) -> Ord | #none = rat_cmp_f64(r, canon_f64_get(rhs));
+
+/// Exact mathematical comparison between [Rat] [r] and [CanonF32] [rhs].
+///
+/// ## Params
+/// - [r]: Exact canonical [Rat].
+/// - [rhs]: Canonical [CanonF32].
+///
+/// ## Returns
+/// Exact mathematical [Ord], or `#none` on `NaN`.
+rat_cmp_canon_f32(r: Rat, rhs: CanonF32) -> Ord | #none = rat_cmp_f32_bits(r, canon_f32_to_bits(rhs));
+
+/// Exact mathematical comparison between [Rat] [r] and [CanonF16] [rhs].
+///
+/// ## Params
+/// - [r]: Exact canonical [Rat].
+/// - [rhs]: Canonical [CanonF16].
+///
+/// ## Returns
+/// Exact mathematical [Ord], or `#none` on `NaN`.
+rat_cmp_canon_f16(r: Rat, rhs: CanonF16) -> Ord | #none = rat_cmp_f32_bits(r, canon_f16_to_f32_bits(rhs));
+
+/// Exact mathematical comparison between [Rat] [r] and [CanonBf16] [rhs].
+///
+/// ## Params
+/// - [r]: Exact canonical [Rat].
+/// - [rhs]: Canonical [CanonBf16].
+///
+/// ## Returns
+/// Exact mathematical [Ord], or `#none` on `NaN`.
+rat_cmp_canon_bf16(r: Rat, rhs: CanonBf16) -> Ord | #none = rat_cmp_f32_bits(r, canon_bf16_to_f32_bits(rhs));
+
+/// Compares `num` against `den * 2^e` exactly using bit shifts.
+///
+/// ## Params
+/// - [num]: Positive numerator magnitude.
+/// - [den]: Positive denominator.
+/// - [e]: Signed power-of-two exponent.
+///
+/// ## Returns
+/// Exact [Ord] between `num` and `den * 2^e`.
+local cmp_shifted(num: Int, den: Int, e: int) -> Ord = if e >= 0 then int_cmp(
+  num,
+  int_shl(den, e),
+) else int_cmp(int_shl(num, -e), den);
+
+/// Computes `(q, rem, denom)` for `0 <= q < 2^54` in `O(bit_len)` time via top-128-bit estimate.
+///
+/// Mirrors `crates/zed-num/src/rat/float_conv.rs::div_rem_shifted`.
+///
+/// ## Params
+/// - [num]: Positive numerator magnitude.
+/// - [den]: Positive denominator.
+/// - [shift]: Signed power-of-two alignment shift.
+///
+/// ## Returns
+/// Record containing quotient `q`, exact remainder `rem`, and aligned `denom`.
+local div_rem_shifted(num: Int, den: Int, shift: int) -> { q: int, rem: Int, denom: Int } {
+  pair = if shift >= 0 {
+    .n = num;
+    .d = int_shl(den, shift);
+  } else {
+    .n = int_shl(num, -shift);
+    .d = den;
+  };
+  // Align top 63+ bits so `n_hi / d_hi` is within 1 of the exact quotient `q`.
+  s = max(int_bit_len(pair.d) - 63, 0);
+  d_hi = max(int_to_zed(int_shr_mag(pair.d, s)), 1);
+  n_hi = int_to_zed(int_shr_mag(pair.n, s));
+  q0 = n_hi div d_hi;
+  prod0 = int_mul(pair.d, int_from_zed(q0));
+  fixed = if ord_is_lt(int_cmp(pair.n, prod0)) {
+    .q = q0 - 1;
+    .prod = int_sub(prod0, pair.d);
+  } else {
+    .q = q0;
+    .prod = prod0;
+  };
+  .q = fixed.q;
+  .rem = int_sub(pair.n, fixed.prod);
+  .denom = pair.d;
+}
+
+/// Packs positive exact ratio `num / den` into an unsigned IEEE magnitude bit pattern using RNE.
+///
+/// Mirrors `crates/zed-num/src/rat/float_conv.rs::pack_ieee_from_ratio`.
+///
+/// ## Params
+/// - [num]: Strictly positive numerator magnitude.
+/// - [den]: Strictly positive denominator.
+/// - [prec]: Significand precision bits (`53` f64, `24` f32, `11` f16, `8` bf16).
+/// - [e_min]: Minimum normal exponent (`-1022`, `-126`, `-14`, `-126`).
+/// - [e_max]: Maximum normal exponent (`1023`, `127`, `15`, `127`).
+/// - [bias]: Exponent bias (`1023`, `127`, `15`, `127`).
+///
+/// ## Returns
+/// Unsigned magnitude bits ready to be OR-ed with the sign bit.
+local pack_ieee_from_ratio(num: Int, den: Int, prec: int[1..], e_min: int, e_max: int, bias: int) -> int {
+  pm1 = max(prec - 1, 0);
+  inf_bits = shl(max(e_max + bias + 1, 0), pm1);
+  diff = int_bit_len(num) - int_bit_len(den);
+  if diff > e_max + 1 { inf_bits } else if diff < e_min - prec { 0 } else {
+    e = if ord_is_lt(cmp_shifted(num, den, diff)) then diff - 1 else diff;
+    if e > e_max { inf_bits } else if e < e_min - prec { 0 } else {
+      subnormal = e < e_min;
+      shift = if subnormal then e_min - pm1 else e - pm1;
+      dr = div_rem_shifted(num, den, shift);
+      two_rem = int_add(dr.rem, dr.rem);
+      round_up = match int_cmp(two_rem, dr.denom) { #gt -> true, #eq -> bitAnd(dr.q, 1) == 1, #lt -> false };
+      sig0 = if round_up then dr.q + 1 else dr.q;
+      limit = shl(1, prec);
+      if subnormal { if sig0 >= shr(limit, 1) then shl(1, pm1) else sig0 } else {
+        norm = if sig0 >= limit {
+          .sig = shr(sig0, 1);
+          .exp = e + 1;
+        } else {
+          .sig = sig0;
+          .exp = e;
+        };
+        if norm.exp > e_max { inf_bits } else {
+          biased = max(norm.exp + bias, 0);
+          mant_mask = shl(1, pm1) - 1;
+          bitOr(shl(biased, pm1), bitAnd(norm.sig, mant_mask))
+        }
+      }
+    }
+  }
+}
+
+/// Converts exact [Rat] [r] into IEEE bits for the given format parameters (single-step RNE).
+///
+/// ## Params
+/// - [r]: Exact canonical [Rat].
+/// - [prec]: Significand precision bits.
+/// - [e_min]: Minimum normal exponent.
+/// - [e_max]: Maximum normal exponent.
+/// - [bias]: Exponent bias.
+/// - [sign_bit]: Bit index of the sign bit (`63`, `31`, or `15`).
+///
+/// ## Returns
+/// Exact rounded IEEE bit pattern.
+local rat_bits(r: Rat, prec: int[1..], e_min: int, e_max: int, bias: int, sign_bit: int[0..]) -> int {
+  if rat_is_zero(r) { 0 } else {
+    sign = if rat_is_negative(r) then shl(1, sign_bit) else 0;
+    bitOr(sign, pack_ieee_from_ratio(int_abs(r.num), r.den, prec, e_min, e_max, bias))
+  }
+}
+
+/// Rounds [r] once to IEEE 754 `f64` (round-to-nearest, ties-to-even).
+///
+/// ## Params
+/// - [r]: Exact canonical [Rat].
+///
+/// ## Returns
+/// Correctly rounded IEEE 754 `f64`.
+rat_to_f64_rne(r: Rat) -> f64 = f64_from_bits(rat_bits(r, 53, -1022, 1023, 1023, 63));
+
+/// Rounds [r] once to raw 32-bit IEEE 754 `f32` bits (round-to-nearest, ties-to-even).
+///
+/// ## Params
+/// - [r]: Exact canonical [Rat].
+///
+/// ## Returns
+/// Correctly rounded 32-bit IEEE 754 `f32` bit pattern.
+rat_to_f32_rne_bits(r: Rat) -> int = rat_bits(r, 24, -126, 127, 127, 31);
+
+/// Rounds exact rational [r] directly once to IEEE 754 binary16 [CanonF16] (RNE).
+///
+/// ## Params
+/// - [r]: Exact canonical [Rat].
+///
+/// ## Returns
+/// Correctly rounded [CanonF16].
+canon_f16_from_rat(r: Rat) -> CanonF16 = canon_f16_from_bits(rat_bits(r, 11, -14, 15, 15, 15));
+
+/// Rounds exact rational [r] directly once to bfloat16 [CanonBf16] (RNE).
+///
+/// ## Params
+/// - [r]: Exact canonical [Rat].
+///
+/// ## Returns
+/// Correctly rounded [CanonBf16].
+canon_bf16_from_rat(r: Rat) -> CanonBf16 = canon_bf16_from_bits(rat_bits(r, 8, -126, 127, 127, 15));

@@ -1,0 +1,323 @@
+//! Shortest round-trip decimal `Display` for the canonical IEEE floats (`CanonF64`, `CanonF32`, `CanonF16`,
+//! and `CanonBf16`).
+//!
+//! Mirrors the four `impl fmt::Display` blocks in `crates/zed-num/src/float.rs` and
+//! `crates/zed-num/src/float16.rs`. Those print the wrapped value with Rust `core` float formatting and no
+//! precision: the shortest digit string that reads back to the same value, written positionally (never in
+//! exponent form), with `NaN`, `inf`, `-inf`, and `-0` for the special values. `CanonF16` and `CanonBf16`
+//! print their exact `f32` widening. Digits come from the Steele-White/Dragon4 shortest algorithm (as in
+//! `core::num::flt2dec::strategy::dragon::format_shortest`) over exact `int` arithmetic, including the `core`
+//! decoder's narrow lower interval for every power-of-two significand.
+
+import num.bfloat16.{CanonBf16, canon_bf16_to_f32_bits};
+
+import num.float.{CanonF64};
+
+import num.float16.{CanonF16, canon_f16_to_f32_bits};
+
+import num.float32.{CanonF32};
+
+import num.int.bigint.{nonneg_bit_len};
+
+/// Exact finite non-zero magnitude split into a scaled significand and its rounding interval.
+///
+/// ## Fields
+/// - [mant]: Scaled significand; the magnitude is $mant \cdot 2^{exp}$.
+/// - [minus]: Distance from [mant] down to the lower rounding boundary, in units of $2^{exp}$.
+/// - [plus]: Distance from [mant] up to the upper rounding boundary, in units of $2^{exp}$.
+/// - [exp]: Binary exponent shared by [mant], [minus], and [plus].
+/// - [inclusive]: `true` when both boundaries read back to the value (even raw significand).
+local struct Decoded { mant: int, minus: int, plus: int, exp: int, inclusive: bool }
+
+/// Shortest decimal digits of a [Decoded] magnitude.
+///
+/// ## Fields
+/// - [digits]: Decimal digits, most significant first, each in `0..=9`.
+/// - [k]: Decimal exponent: the magnitude is $0.d_1 d_2 \ldots d_n \times 10^{k}$.
+local struct ShortestDigits { digits: [int], k: int }
+
+/// Computes $10^n$ exactly.
+///
+/// ## Params
+/// - [n]: Non-negative exponent.
+///
+/// ## Returns
+/// The integer $10^n$ (`1` when [n] is `0`).
+local pow10(n: int) -> int = loop i {
+  initial .acc = 1;
+  while i < n;
+  acc' = acc * 10;
+}.acc;
+
+/// Returns `n` copies of the digit `0` as a string.
+///
+/// ## Params
+/// - [n]: Number of zeros (no output when [n] is `0` or negative).
+///
+/// ## Returns
+/// A string of [n] `0` characters.
+local zeros(n: int) -> Utf8String = loop i {
+  initial .out = "";
+  while i < n;
+  out' = out ++ "0";
+}.out;
+
+/// Decodes the finite non-zero IEEE value with biased exponent [biased] and fraction [frac].
+///
+/// Mirrors `core::num::flt2dec::decoder::decode`: subnormals keep the doubled fraction from `integer_decode`;
+/// a normal value whose significand equals the smallest normal significand (every power of two) gets the
+/// asymmetric interval `minus: 1, plus: 2`, and all other normals get `minus: 1, plus: 1`.
+///
+/// ## Params
+/// - [frac]: Fraction field ($0 \le frac < 2^{frac\_bits}$).
+/// - [biased]: Biased exponent field (`0` for subnormals; never all ones).
+/// - [frac_bits]: Fraction field width (`52` for `f64`, `23` for `f32`).
+/// - [exp_bits]: Exponent field width (`11` for `f64`, `8` for `f32`).
+///
+/// ## Returns
+/// The [Decoded] significand, interval, exponent, and inclusiveness.
+local decode_finite(frac: int, biased: int, frac_bits: int[1..], exp_bits: int[1..]) -> Decoded {
+  // `integer_decode` subtracts `bias + frac_bits` (1075 for `f64`, 150 for `f32`).
+  offset = shl(1, max(exp_bits - 1, 0)) - 1 + frac_bits;
+  if biased == 0 {
+    // Subnormal: the fraction is doubled, so the significand is always even and the interval inclusive.
+    mant = shl(frac, 1);
+    Decoded(mant:, minus: 1, plus: 1, exp: 0 - offset, inclusive: bitAnd(mant, 1) == 0)
+  } else {
+    // Normal: restore the hidden bit before testing parity.
+    mant = bitOr(frac, shl(1, frac_bits));
+    exp = biased - offset;
+    inclusive = bitAnd(mant, 1) == 0;
+    if frac == 0 {
+      // Power-of-two significand: the gap below is half the gap above.
+      Decoded(mant: shl(mant, 2), minus: 1, plus: 2, exp: exp - 2, inclusive:)
+    } else { Decoded(mant: shl(mant, 1), minus: 1, plus: 1, exp: exp - 1, inclusive:) }
+  }
+}
+
+/// Tests whether $num \le den \cdot 10^k$ (or $num < den \cdot 10^k$ when [inclusive]).
+///
+/// ## Params
+/// - [num]: Positive numerator (the upper rounding boundary).
+/// - [den]: Positive denominator (the scale).
+/// - [k]: Candidate decimal exponent, of either sign.
+/// - [inclusive]: Whether the upper boundary itself reads back to the value.
+///
+/// ## Returns
+/// `true` when $10^k$ bounds the ratio $num / den$ from above as required.
+local fits_below_pow10(num: int, den: int, k: int, inclusive: bool) -> bool {
+  // Move negative powers to the left side so both sides stay exact integers.
+  lhs = if k < 0 then num * pow10(0 - k) else num;
+  rhs = if k > 0 then den * pow10(k) else den;
+  if inclusive then lhs < rhs else lhs <= rhs
+}
+
+/// Finds the decimal exponent of the upper rounding boundary $num / den$.
+///
+/// `core` estimates this exponent and corrects it by one step; this computes the same exact value directly.
+///
+/// ## Params
+/// - [num]: Positive numerator (the upper rounding boundary).
+/// - [den]: Positive denominator (the scale).
+/// - [inclusive]: Whether the upper boundary itself reads back to the value.
+///
+/// ## Returns
+/// The smallest `k` for which [fits_below_pow10] holds.
+local decimal_exponent(num: int, den: int, inclusive: bool) -> int {
+  // $\log_{10} 2 \approx 1233 / 4096$, so the estimate is within one or two of the answer.
+  est = (nonneg_bit_len(num) - nonneg_bit_len(den)) * 1233 div 4096;
+  // Step up until the bound holds, then down while it still holds.
+  above = loop {
+    initial .k = est;
+    while !fits_below_pow10(num, den, k, inclusive);
+    k' = k + 1;
+  }.k;
+  loop {
+    initial .k = above;
+    while fits_below_pow10(num, den, k - 1, inclusive);
+    k' = k - 1;
+  }.k
+}
+
+/// Generates decimal digits until the remainder falls inside the rounding interval.
+///
+/// ## Params
+/// - [mant]: Scaled significand, with $scale < mant + plus \le 10 \cdot scale$ on entry.
+/// - [minus]: Scaled distance to the lower boundary.
+/// - [plus]: Scaled distance to the upper boundary.
+/// - [scale]: Positive scale; each digit is the quotient of the remainder by [scale].
+/// - [inclusive]: Whether the boundaries themselves read back to the value.
+///
+/// ## Returns
+/// The digits, the final remainder, and whether the lower (`down`) and upper (`up`) stop tests fired.
+local generate_digits(mant: int, minus: int, plus: int, scale: int, inclusive: bool) -> {
+  digits: [int],
+  rem: int,
+  down: bool,
+  up: bool,
+} = loop {
+  initial .digits: [int] = [];
+  initial .rem = mant;
+  initial mi = minus;
+  initial pl = plus;
+  initial .down = false;
+  initial .up = false;
+  while !down && !up;
+  q = rem div scale else #divByZero -> 0;
+  r = rem - q * scale;
+  // Stop when truncating here (down) or rounding up here (up) still reads back to the value.
+  dn = if inclusive then r <= mi else r < mi;
+  u = if inclusive then scale <= r + pl else scale < r + pl;
+  stop = dn || u;
+  digits' = digits.push(q);
+  down' = dn;
+  up' = u;
+  rem' = if stop then r else r * 10;
+  mi' = if stop then mi else mi * 10;
+  pl' = if stop then pl else pl * 10;
+};
+
+/// Adds one unit in the last place to a digit string, as `core::num::flt2dec::round_up` does.
+///
+/// ## Params
+/// - [ds]: Non-empty decimal digits, most significant first.
+///
+/// ## Returns
+/// The rounded digits, and `carry = 1` when every digit was `9` (the result is `1` followed by one more digit
+/// than [ds] had zeros, and the decimal exponent grows by one), otherwise `carry = 0`.
+local round_up_digits(ds: [int]) -> { digits: [int], carry: int } {
+  n = ds.len;
+  // Find the last digit that is not `9`.
+  last = loop {
+    initial .j = n - 1;
+    while j >= 0 && (ds[j] else #outOfBounds -> 0) == 9;
+    j' = j - 1;
+  }.j;
+  if last >= 0 {
+    // Increment that digit and zero every digit after it.
+    .digits = loop i {
+      initial .acc: [int] = [];
+      while i < n;
+      v = ds[i] else #outOfBounds -> 0;
+      acc' = acc.push(if i < last then v else if i == last then v + 1 else 0);
+    }.acc;
+    .carry = 0;
+  } else {
+    // All nines: `1` followed by `n` zeros.
+    .digits = loop i {
+      initial .acc: [int] = [1];
+      while i < n;
+      acc' = acc.push(0);
+    }.acc;
+    .carry = 1;
+  }
+}
+
+/// Computes the shortest digits that read back to the [Decoded] magnitude.
+///
+/// ## Params
+/// - [d]: Decoded finite non-zero magnitude.
+///
+/// ## Returns
+/// [ShortestDigits] with the digits and decimal exponent, rounded half up after the last digit.
+local shortest_digits(d: Decoded) -> ShortestDigits {
+  // Fold the binary exponent into the integers so the magnitude is exactly `mant / scale`.
+  lift = max(d.exp, 0);
+  scale0 = shl(1, max(0 - d.exp, 0));
+  mant0 = shl(d.mant, lift);
+  minus0 = shl(d.minus, lift);
+  plus0 = shl(d.plus, lift);
+  k = decimal_exponent(mant0 + plus0, scale0, d.inclusive);
+  // Rescale by $10^{1-k}$ so that $scale < mant + plus \le 10 \cdot scale$.
+  up_f = if k < 1 then pow10(1 - k) else 1;
+  scale = if k > 1 then scale0 * pow10(k - 1) else scale0;
+  st = generate_digits(mant0 * up_f, minus0 * up_f, plus0 * up_f, scale, d.inclusive);
+  // Round up when only the upper stop fired, or when both fired and the remainder is at least half.
+  if st.up && (!st.down || 2 * st.rem >= scale) {
+    r = round_up_digits(st.digits);
+    ShortestDigits(digits: r.digits, k: k + r.carry)
+  } else { ShortestDigits(digits: st.digits, k:) }
+}
+
+/// Writes digits $0.d_1 \ldots d_n \times 10^{k}$ in positional notation with no exponent and no trailing
+/// fraction digits (`core::num::flt2dec::digits_to_dec_str` with `frac_digits = 0`).
+///
+/// ## Params
+/// - [digits]: Non-empty decimal digits, most significant first.
+/// - [k]: Decimal exponent.
+///
+/// ## Returns
+/// `0.` plus `-k` zeros plus the digits when `k <= 0`; the digits with a point after the first `k` when
+/// `0 < k < n`; otherwise the digits plus `k - n` zeros.
+local digits_to_dec_str(digits: [int], k: int) -> Utf8String {
+  n = digits.len;
+  // Emit the digits, inserting the point before index `k` when it falls strictly inside.
+  body = loop i {
+    initial .out = "";
+    while i < n;
+    d = digits[i] else #outOfBounds -> 0;
+    dot = if i == k && k > 0 then "." else "";
+    out' = out ++ dot ++ from_codepoint(48 + bitAnd(d, 15));
+  }.out;
+  if k <= 0 then "0." ++ zeros(0 - k) ++ body else if k >= n then body ++ zeros(k - n) else body
+}
+
+/// Formats raw IEEE binary bits as Rust `Display` prints the value.
+///
+/// ## Params
+/// - [bits]: Raw IEEE bit pattern (sign, exponent, fraction), below $2^{1 + exp\_bits + frac\_bits}$.
+/// - [frac_bits]: Fraction field width (`52` for `f64`, `23` for `f32`).
+/// - [exp_bits]: Exponent field width (`11` for `f64`, `8` for `f32`).
+///
+/// ## Returns
+/// `NaN`, `inf`, `-inf`, `0`, `-0`, or the signed shortest positional decimal string.
+local ieee_bits_to_string(bits: int, frac_bits: int[1..], exp_bits: int[1..]) -> Utf8String {
+  // Split the sign, exponent, and fraction fields.
+  exp_all = shl(1, exp_bits) - 1;
+  biased = bitAnd(shr(bits, frac_bits), exp_all);
+  frac = bitAnd(bits, shl(1, frac_bits) - 1);
+  // `Sign::Minus` prints `-` for every negative value, including `-0`, but never for `NaN`.
+  sign = if shr(bits, frac_bits + exp_bits) != 0 then "-" else "";
+  if biased == exp_all { if frac != 0 then "NaN" else sign ++ "inf" } else if biased == 0 && frac == 0 {
+    sign ++ "0"
+  } else {
+    s = shortest_digits(decode_finite(frac, biased, frac_bits, exp_bits));
+    sign ++ digits_to_dec_str(s.digits, s.k)
+  }
+}
+
+/// Formats [x] as `impl fmt::Display for CanonF64` does.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF64].
+///
+/// ## Returns
+/// The shortest round-trip positional decimal string, or `NaN`, `inf`, `-inf`, `-0`.
+canon_f64_to_string(x: CanonF64) -> Utf8String = ieee_bits_to_string(x.bits, 52, 11);
+
+/// Formats [x] as `impl fmt::Display for CanonF32` does.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF32].
+///
+/// ## Returns
+/// The shortest `f32` round-trip positional decimal string, or `NaN`, `inf`, `-inf`, `-0`.
+canon_f32_to_string(x: CanonF32) -> Utf8String = ieee_bits_to_string(x.bits, 23, 8);
+
+/// Formats [x] as `impl fmt::Display for CanonF16` does: the `f32` widening printed as an `f32`.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF16].
+///
+/// ## Returns
+/// The shortest `f32` round-trip positional decimal string of the widened value.
+canon_f16_to_string(x: CanonF16) -> Utf8String = ieee_bits_to_string(canon_f16_to_f32_bits(x), 23, 8);
+
+/// Formats [x] as `impl fmt::Display for CanonBf16` does: the `f32` widening printed as an `f32`.
+///
+/// ## Params
+/// - [x]: Canonical [CanonBf16].
+///
+/// ## Returns
+/// The shortest `f32` round-trip positional decimal string of the widened value.
+canon_bf16_to_string(x: CanonBf16) -> Utf8String = ieee_bits_to_string(canon_bf16_to_f32_bits(x), 23, 8);

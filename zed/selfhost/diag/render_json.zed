@@ -1,0 +1,224 @@
+//! Deterministic, zero-dependency RFC 8259 JSON renderer for LSP and Agent APIs.
+//!
+//! Mirrors `crates/zed-diag/src/render_json.rs` 1-to-1, producing byte-for-byte identical JSON objects and
+//! arrays for `DiagDoc`, `Label`, `DerivationStep`, `RepairOption`, `TextEdit`, `Span`, and `TargetBlocker`.
+
+import diag.model.{DerivationStep, DiagDoc, Label, severity_as_str};
+
+import diag.repair.{RepairOption, TextEdit, repair_safety_as_str};
+
+import span.source.{SourceMap, source_map_get};
+
+import span.types.{Span};
+
+import diag.target_blocker.{target_blocker_render_json};
+
+import diag.text_util.{diag_int_dec, json_quote_str};
+
+/// Renders the core JSON fields of [span] resolved against [sources] (without enclosing braces).
+///
+/// ## Params
+/// - [span]: Source byte [Span].
+/// - [sources]: Active [SourceMap].
+///
+/// ## Returns
+/// Comma-separated JSON fields `"file_id":...,"start":...,"end":...,"file":...`.
+render_span_fields_json(span: Span, sources: SourceMap) -> Utf8String {
+  // Raw ids and byte offsets are always present; resolved file name and 1-based line/column follow.
+  base = "\"file_id\":"
+    ++ diag_int_dec(span.file.raw)
+    ++ ",\"start\":"
+    ++ diag_int_dec(span.start.raw)
+    ++ ",\"end\":"
+    ++ diag_int_dec(span.end.raw);
+  match source_map_get(sources, span.file) {
+    // A span whose file is missing from [sources] (or synthetic) gets `null` for every resolved field.
+    #none -> base
+      ++ ",\"file\":null,\"start_line\":null,\"start_col\":null,\"end_line\":null,\"end_col\":null",
+    sf -> {
+      // Columns count Unicode scalars, as `SourceFile::line_col` does in Rust.
+      slc = sf.line_col(span.start);
+      elc = sf.line_col(span.end);
+      base
+        ++ ",\"file\":"
+        ++ json_quote_str(sf.name)
+        ++ ",\"start_line\":"
+        ++ diag_int_dec(slc.line)
+        ++ ",\"start_col\":"
+        ++ diag_int_dec(slc.col)
+        ++ ",\"end_line\":"
+        ++ diag_int_dec(elc.line)
+        ++ ",\"end_col\":"
+        ++ diag_int_dec(elc.col)
+    },
+  }
+}
+
+/// Renders one [TextEdit] as a deterministic JSON object.
+///
+/// ## Params
+/// - [edit]: Verified [TextEdit].
+/// - [sources]: Active [SourceMap].
+///
+/// ## Returns
+/// RFC 8259 JSON object string.
+local render_edit_json(edit: TextEdit, sources: SourceMap) -> Utf8String = "{"
+  ++ render_span_fields_json(edit.span, sources)
+  ++ ",\"replacement\":"
+  ++ json_quote_str(edit.replacement)
+  ++ "}";
+
+/// Renders one [RepairOption] as a deterministic RFC 8259 JSON object.
+///
+/// Mirrors `crates/zed-diag/src/render_json.rs::write_repair_json` byte-for-byte.
+///
+/// ## Params
+/// - [repair]: Candidate [RepairOption].
+/// - [sources]: Active [SourceMap].
+///
+/// ## Returns
+/// RFC 8259 JSON object string.
+render_repair_json(repair: RepairOption, sources: SourceMap) -> Utf8String {
+  edits_json = loop i {
+    initial .out = "";
+    while i < repair.edits.len;
+    // Comma-separate the edits; the first has no leading comma.
+    sep = if i > 0 then "," else "";
+    piece = match repair.edits[i] { #outOfBounds -> "", e -> render_edit_json(e, sources) };
+    out' = out ++ sep ++ piece;
+  }.out;
+  "{\"description\":"
+    ++ json_quote_str(repair.description)
+    ++ ",\"safety\":"
+    ++ json_quote_str(repair_safety_as_str(repair.safety))
+    ++ ",\"edits\":["
+    ++ edits_json
+    ++ "]}"
+}
+
+/// Renders one [Label] as a deterministic JSON object.
+///
+/// ## Params
+/// - [label]: Source-attached [Label].
+/// - [sources]: Active [SourceMap].
+///
+/// ## Returns
+/// RFC 8259 JSON object string.
+local render_label_json(label: Label, sources: SourceMap) -> Utf8String = "{\"primary\":"
+  ++ (if label.primary then "true" else "false")
+  ++ ","
+  ++ render_span_fields_json(label.span, sources)
+  ++ ",\"message\":"
+  ++ json_quote_str(label.message)
+  ++ "}";
+
+/// Renders one [DerivationStep] as a deterministic JSON object.
+///
+/// ## Params
+/// - [step]: Causal [DerivationStep].
+/// - [sources]: Active [SourceMap].
+///
+/// ## Returns
+/// RFC 8259 JSON object string (`"span":null` when `#none` or synthetic).
+local render_derivation_json(step: DerivationStep, sources: SourceMap) -> Utf8String {
+  sp_json = match step.span {
+    #none -> "null",
+    // A missing or synthetic span serializes as `null`.
+    sp -> if sp.is_synthetic { "null" } else { "{" ++ render_span_fields_json(sp, sources) ++ "}" },
+  };
+  "{\"message\":" ++ json_quote_str(step.message) ++ ",\"span\":" ++ sp_json ++ "}"
+}
+
+/// Renders a string array as a comma-separated sequence of quoted RFC 8259 JSON strings.
+///
+/// ## Params
+/// - [items]: Array of strings.
+///
+/// ## Returns
+/// Comma-separated JSON string elements (without surrounding brackets).
+local render_str_list_json(items: [Utf8String]) -> Utf8String = loop i {
+  initial .out = "";
+  while i < items.len;
+  sep = if i > 0 then "," else "";
+  out' = out ++ sep ++ json_quote_str(items[i] else _ -> "");
+}.out;
+
+/// Renders a single [DiagDoc] as a deterministic RFC 8259 JSON object.
+///
+/// Mirrors `crates/zed-diag/src/render_json.rs::render_json` byte-for-byte.
+///
+/// ## Params
+/// - [diag]: Structured [DiagDoc].
+/// - [sources]: Active [SourceMap].
+///
+/// ## Returns
+/// Deterministic JSON object string.
+render_json(diag: DiagDoc, sources: SourceMap) -> Utf8String {
+  // Render each section as a comma-separated JSON array body, in input order.
+  labels_json = loop i {
+    initial .out = "";
+    while i < diag.labels.len;
+    sep = if i > 0 then "," else "";
+    piece = match diag.labels[i] { #outOfBounds -> "", l -> render_label_json(l, sources) };
+    out' = out ++ sep ++ piece;
+  }.out;
+  deriv_json = loop i {
+    initial .out = "";
+    while i < diag.derivation.len;
+    sep = if i > 0 then "," else "";
+    piece = match diag.derivation[i] { #outOfBounds -> "", s -> render_derivation_json(s, sources) };
+    out' = out ++ sep ++ piece;
+  }.out;
+  repairs_json = loop i {
+    initial .out = "";
+    while i < diag.repairs.len;
+    sep = if i > 0 then "," else "";
+    piece = match diag.repairs[i] { #outOfBounds -> "", r -> render_repair_json(r, sources) };
+    out' = out ++ sep ++ piece;
+  }.out;
+  // Optional keys are emitted only when present, after `repairs`, matching the Rust key order.
+  constraints_ext = if diag.active_constraints.len > 0 {
+    ",\"active_constraints\":[" ++ render_str_list_json(diag.active_constraints) ++ "]"
+  } else { "" };
+  blocker_ext = match diag.target_blocker {
+    #none -> "",
+    tb -> ",\"target_blocker\":" ++ target_blocker_render_json(tb),
+  };
+  "{\"code\":"
+    ++ json_quote_str(diag.code.raw)
+    ++ ",\"severity\":"
+    ++ json_quote_str(severity_as_str(diag.severity))
+    ++ ",\"headline\":"
+    ++ json_quote_str(diag.headline)
+    ++ ",\"labels\":["
+    ++ labels_json
+    ++ "],\"derivation\":["
+    ++ deriv_json
+    ++ "],\"notes\":["
+    ++ render_str_list_json(diag.notes)
+    ++ "],\"repairs\":["
+    ++ repairs_json
+    ++ "]"
+    ++ constraints_ext
+    ++ blocker_ext
+    ++ "}"
+}
+
+/// Renders a slice of [DiagDoc]s as a deterministic RFC 8259 JSON array.
+///
+/// ## Params
+/// - [diags]: Array of diagnostics.
+/// - [sources]: Active [SourceMap].
+///
+/// ## Returns
+/// Deterministic JSON array string `[...]`.
+render_json_batch(diags: [DiagDoc], sources: SourceMap) -> Utf8String {
+  inner = loop i {
+    initial .out = "";
+    while i < diags.len;
+    sep = if i > 0 then "," else "";
+    piece = match diags[i] { #outOfBounds -> "", d -> render_json(d, sources) };
+    out' = out ++ sep ++ piece;
+  }.out;
+  "[" ++ inner ++ "]"
+}

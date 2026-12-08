@@ -1,0 +1,139 @@
+//! Shared 8-bit LSD radix sort for key/payload pairs in `zed/selfhost/num/`.
+//!
+//! Mirrors `crates/zed-num/src/radix.rs` (`S1-20`), unifying the 8-pass (`u64`) and 4-pass (`u32`) LSD
+//! histogram/prefix-sum/scatter loops used by `CanonF64::sort_slice` and `Rat::sort_slice` while maintaining
+//! strictly linear ownership (`0` Perceus RC=2 `.set` copies).
+
+/// Keyed element pairing an unsigned sort key with its original index or payload.
+///
+/// ## Fields
+/// - [key]: Unsigned integer radix key ($0 \le key < 2^{64}$).
+/// - [payload]: Associated index or canonical bit payload carried stably through every pass.
+struct RadixEntry { key: int, payload: int }
+
+/// Allocates an array of [n] zero integers.
+///
+/// ## Params
+/// - [n]: Desired length (`n >= 0`).
+///
+/// ## Returns
+/// Array of [n] zeros.
+local zero_counts(n: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(0);
+}.out;
+
+/// Allocates a scratch buffer of [n] default [RadixEntry] slots.
+///
+/// ## Params
+/// - [n]: Desired length (`n >= 0`).
+///
+/// ## Returns
+/// Array of [n] zero-initialized [RadixEntry] records.
+local zero_entries(n: int) -> [RadixEntry] = loop i {
+  initial .out: [RadixEntry] = [];
+  while i < n;
+  out' = out.push(RadixEntry(key: 0, payload: 0));
+}.out;
+
+/// Builds the 256-bucket histogram for byte shift [shift] over [src].
+///
+/// ## Params
+/// - [src]: Input slice of [RadixEntry] values.
+/// - [shift]: Bit shift (`0, 8, 16, ..., 56`).
+///
+/// ## Returns
+/// 256-element bucket count histogram plus a flag indicating whether all elements fell in one bucket.
+local radix_histogram(src: [RadixEntry], shift: int[0..]) -> { counts: [int], uniform: bool } {
+  n = src.len;
+  st = loop i {
+    initial .counts = zero_counts(256);
+    initial .uniform = false;
+    while i < n;
+    e = src[i] else _ -> RadixEntry(key: 0, payload: 0);
+    bucket = bitAnd(shr(e.key, shift), 255);
+    c = (counts[bucket] else _ -> 0) + 1;
+    // Empty fallback guarantees `counts` remains RC=1 for in-place Perceus mutation.
+    counts' = counts.set(bucket, c) else _ -> [];
+    if c == n {
+      uniform' = true;
+    };
+  };
+  .counts = st.counts;
+  .uniform = st.uniform;
+}
+
+/// Converts a 256-bucket histogram [counts] into exclusive prefix-sum write offsets.
+///
+/// ## Params
+/// - [counts]: 256-element bucket count array.
+///
+/// ## Returns
+/// 256-element exclusive prefix-sum offset array.
+local radix_prefix_sum(counts: [int]) -> [int] = loop b {
+  initial .offsets = counts;
+  initial sum = 0;
+  while b < 256;
+  c = offsets[b] else _ -> 0;
+  offsets' = offsets.set(b, sum) else _ -> [];
+  sum' = sum + c;
+}.offsets;
+
+/// Performs one stable 8-bit scatter pass from [src] into [dst] using prefix offsets [offsets].
+///
+/// ## Params
+/// - [src]: Source [RadixEntry] array for this pass.
+/// - [dst]: Pre-allocated destination [RadixEntry] buffer of length `src.len`.
+/// - [offsets]: Exclusive prefix-sum offsets per byte bucket (`0..=255`).
+/// - [shift]: Bit shift (`0, 8, 16, ..., 56`).
+///
+/// ## Returns
+/// Destination array populated stably in ascending order of byte `(key >> shift) & 0xff`.
+local radix_scatter(
+  src: [RadixEntry],
+  dst: [RadixEntry],
+  offsets: [int],
+  shift: int[0..],
+) -> [RadixEntry] = loop i {
+  initial .out = dst;
+  initial offs = offsets;
+  while i < src.len;
+  e = src[i] else _ -> RadixEntry(key: 0, payload: 0);
+  bucket = bitAnd(shr(e.key, shift), 255);
+  pos = offs[bucket] else _ -> 0;
+  // Both `out` and `offs` stay uniquely owned (RC=1) via empty fallbacks.
+  out' = out.set(pos, e) else _ -> [];
+  offs' = offs.set(bucket, pos + 1) else _ -> [];
+}.out;
+
+/// Stably sorts [entries] in ascending order of `entry.key` across [passes] 8-bit LSD passes.
+///
+/// Skips any uniform pass where all elements share the same 8-bit digit, matching
+/// `crates/zed-num/src/radix.rs::lsd_radix_sort` in `O(passes * (n + 256))` time.
+///
+/// ## Params
+/// - [entries]: Input array of [RadixEntry] values.
+/// - [passes]: Number of 8-bit passes (`4` for 32-bit keys, `8` for 64-bit keys).
+///
+/// ## Returns
+/// Stably sorted array of [RadixEntry] values.
+lsd_radix_sort(entries: [RadixEntry], passes: int) -> [RadixEntry] {
+  if entries.len <= 1 { entries } else {
+    // Ping-pong between `cur` and `buf` so we allocate only one scratch buffer across all passes.
+    loop pass {
+      initial .cur = entries;
+      initial buf = zero_entries(entries.len);
+      while pass < passes;
+      shift = max(pass * 8, 0);
+      hist = radix_histogram(cur, shift);
+      if !hist.uniform {
+        offs = radix_prefix_sum(hist.counts);
+        next_cur = radix_scatter(cur, buf, offs, shift);
+        // Swap buffers linearly so `buf` becomes the previous `cur` for the next pass.
+        buf' = cur;
+        cur' = next_cur;
+      };
+    }.cur
+  }
+}

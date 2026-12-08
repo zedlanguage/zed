@@ -1,0 +1,151 @@
+//! Shared error and total-ordering types for `zed/selfhost/num/`.
+//!
+//! Mirrors the `NumError` enum from `crates/zed-num/src/lib.rs` together with canonical total-ordering
+//! helpers (`Ord`) used across `int`, `arith`, `rat`, `float`, and `float16`. All operations are pure (`O(1)`
+//! time and memory).
+
+/// Total three-way comparison outcome mirroring `std::cmp::Ordering`.
+///
+/// ## Variants
+/// - [#lt]: Left operand is strictly less than right operand ($a < b$).
+/// - [#eq]: Operands are mathematically equal ($a = b$).
+/// - [#gt]: Left operand is strictly greater than right operand ($a > b$).
+type Ord = #lt | #eq | #gt;
+
+/// Errors raised by partial or resource-bounded exact numeric operations.
+///
+/// Mirrors `crates/zed-num/src/lib.rs::NumError` without omissions.
+///
+/// ## Variants
+/// - [#divByZero]: Division or modulus by zero.
+/// - [#nonPositiveModulus]: Modulus is not strictly positive ($m \le 0$).
+/// - [#negativeExponent]: Negative integer exponent where $e \ge 0$ is required.
+/// - [#negativeRoot]: Even-degree integer root of a negative integer.
+/// - [#nonPositiveDegree]: Integer root degree $k < 1$.
+/// - [#exponentOverflow]: Exact power would exceed the configured bit limit.
+/// - [#modulusOverflow]: Combined modulus $\operatorname{lcm}(m_1, m_2)$ exceeds the bit limit.
+/// - [#invalidFloat]: Non-finite IEEE float (`NaN` or `±Inf`) where a finite rational is required.
+type NumError = #divByZero
+  | #nonPositiveModulus
+  | #negativeExponent
+  | #negativeRoot
+  | #nonPositiveDegree
+  | #exponentOverflow(int)
+  | #modulusOverflow(int)
+  | #invalidFloat;
+
+/// Reverses a total ordering outcome (`#lt <-> #gt`, `#eq -> #eq`).
+///
+/// ## Params
+/// - [o]: Ordering value to invert.
+///
+/// ## Returns
+/// Reversed [Ord] outcome.
+ord_flip(o: Ord) -> Ord = match o { #lt -> #gt, #eq -> #eq, #gt -> #lt };
+
+/// Encodes an [Ord] outcome as a signed integer (`-1`, `0`, or `1`).
+///
+/// ## Params
+/// - [o]: Ordering value to encode.
+///
+/// ## Returns
+/// `-1` for [#lt], `0` for [#eq], or `1` for [#gt].
+ord_to_int(o: Ord) -> int = match o { #lt -> -1, #eq -> 0, #gt -> 1 };
+
+/// Returns `true` when [o] equals [#lt].
+///
+/// ## Params
+/// - [o]: Ordering value to inspect.
+///
+/// ## Returns
+/// `true` iff [o] is [#lt].
+ord_is_lt(o: Ord) -> bool = match o { #lt -> true, #eq -> false, #gt -> false };
+
+/// Returns `true` when [o] equals [#eq].
+///
+/// ## Params
+/// - [o]: Ordering value to inspect.
+///
+/// ## Returns
+/// `true` iff [o] is [#eq].
+ord_is_eq(o: Ord) -> bool = match o { #lt -> false, #eq -> true, #gt -> false };
+
+/// Returns `true` when [o] equals [#gt].
+///
+/// ## Params
+/// - [o]: Ordering value to inspect.
+///
+/// ## Returns
+/// `true` iff [o] is [#gt].
+ord_is_gt(o: Ord) -> bool = match o { #lt -> false, #eq -> false, #gt -> true };
+
+/// Compares two primitive integers [a] and [b] in `O(1)` time.
+///
+/// ## Params
+/// - [a]: Left integer operand.
+/// - [b]: Right integer operand.
+///
+/// ## Returns
+/// [#lt] if $a < b$, [#gt] if $a > b$, or [#eq] if $a = b$.
+ord_cmp_int(a: int, b: int) -> Ord = if a < b then #lt else if a > b then #gt else #eq;
+
+/// Chains primary ordering [first] with secondary tie-breaker [second].
+///
+/// ## Params
+/// - [first]: Primary ordering outcome.
+/// - [second]: Tie-breaking ordering used when [first] is [#eq].
+///
+/// ## Returns
+/// [first] when non-equal, otherwise [second].
+ord_then(first: Ord, second: Ord) -> Ord = match first { #eq -> second, #lt -> #lt, #gt -> #gt };
+
+/// Formats a non-negative base-10 integer [n] as ASCII decimal text.
+///
+/// ## Params
+/// - [n]: Integer to format (`n >= 0` or negative with leading `-`).
+///
+/// ## Returns
+/// Canonical base-10 `Utf8String` representation of [n].
+int_dec_str(n: int) -> Utf8String {
+  // Handle zero and negative signs directly before extracting decimal digits.
+  if n == 0 { "0" } else if n < 0 { "-" ++ int_dec_str(-n) } else {
+    // Collect digits least-significant first so division runs in O(log10 n).
+    rev = loop {
+      initial rem = n;
+      initial .digits: [int] = [];
+      while rem > 0;
+      d = rem mod 10;
+      digits' = digits.push(d);
+      rem' = rem div 10;
+    }.digits;
+    // Emit collected digits from most-significant to least-significant.
+    loop i {
+      initial .out = "";
+      while i < rev.len;
+      idx = rev.len - 1 - i;
+      d = rev[idx] else _ -> 0;
+      ch = from_codepoint(48 + bitAnd(d, 15));
+      out' = out ++ ch;
+    }.out
+  }
+}
+
+/// Formats a [NumError] into the exact human-readable error message from `crates/zed-num/src/lib.rs`.
+///
+/// ## Params
+/// - [err]: Numeric error variant to format.
+///
+/// ## Returns
+/// Canonical `Utf8String` matching `thiserror` `Display` output in Rust `zed-num`.
+num_error_message(err: NumError) -> Utf8String = match err {
+  #divByZero -> "division by zero",
+  #nonPositiveModulus -> "modulus must be positive",
+  #negativeExponent -> "negative exponent",
+  #negativeRoot -> "even root of negative integer",
+  #nonPositiveDegree -> "root degree must be positive",
+  #exponentOverflow(max_bits) -> "exponentiation exceeds maximum bit width ("
+    ++ int_dec_str(max_bits)
+    ++ " bits)",
+  #modulusOverflow(max_bits) -> "modulus exceeds maximum bit width (" ++ int_dec_str(max_bits) ++ " bits)",
+  #invalidFloat -> "non-finite floating-point value",
+};

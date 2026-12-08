@@ -1,0 +1,345 @@
+//! Exact IEEE 754 numeric casts (`Int <-> f64`, `Int -> f32`, `Rat -> f64/f32/Int`) and canonical float
+//! formatting (`zed/selfhost/num/convert_cast.zed`).
+//!
+//! Mirrors `crates/zed-num/src/convert_cast.rs` 1-to-1. As in the rest of this port, an `f32` value is
+//! carried as its raw 32-bit IEEE 754 bit pattern (`int`), so the `f32` casts carry a `_bits` suffix.
+
+import num.error.{ord_is_lt};
+
+import num.float.{
+  F32_ABS_MASK,
+  F32_POS_INF_BITS,
+  F32_SIGN_MASK,
+  F64_FRAC_MASK,
+  F64_POS_INF_BITS,
+  canon_f64_new,
+  f64_from_bits,
+  f64_to_bits,
+};
+
+import num.float.display.{canon_f32_to_string, canon_f64_to_string};
+
+import num.float32.{canon_f32_from_bits};
+
+import num.int.{
+  Int,
+  int_abs,
+  int_add,
+  int_as_small,
+  int_bit_len,
+  int_cmp,
+  int_eq,
+  int_from_zed,
+  int_is_negative,
+  int_is_zero,
+  int_neg,
+  int_to_zed,
+  int_zero,
+};
+
+import num.int.ops.{int_div_floor_nonzero, int_mod_floor_nonzero, int_shl, int_shr_mag};
+
+import num.rat.{Rat, rat_trunc};
+
+/// Truncates finite IEEE 754 `f64` [value] toward zero into an exact unbounded [Int].
+///
+/// Mirrors `convert_cast.rs::f64_to_int_trunc`.
+///
+/// ## Params
+/// - [value]: Any `f64`.
+///
+/// ## Returns
+/// The truncated [Int], or `#none` for `NaN`, `+Inf`, and `-Inf`.
+f64_to_int_trunc(value: f64) -> Int | #none {
+  bits = f64_to_bits(value);
+  // An all-ones exponent field is `NaN` or an infinity.
+  if bitAnd(bits, F64_POS_INF_BITS) == F64_POS_INF_BITS { #none } else {
+    neg = shr(bits, 63) != 0;
+    exp = bitAnd(shr(bits, 52), 2047) - 1023;
+    // `|value| < 1`, including both zeros and every subnormal, truncates to zero.
+    if exp < 0 { int_zero() } else {
+      // Restore the implicit leading 1 of the 53-bit significand.
+      sig = bitOr(shl(1, 52), bitAnd(bits, F64_FRAC_MASK));
+      if exp <= 52 {
+        // The integer part fits in the significand: drop the `52 - exp` fraction bits.
+        mag = shr(sig, 52 - exp);
+        int_from_zed(if neg then -mag else mag)
+      } else {
+        // `|value| = sig * 2^(exp - 52)` is already an integer.
+        abs_val = int_shl(int_from_zed(sig), exp - 52);
+        if neg then int_neg(abs_val) else abs_val
+      }
+    }
+  }
+}
+
+/// Assembles an IEEE 754 bit pattern from its sign, biased exponent, and fraction fields.
+///
+/// Mirrors `convert_cast.rs::pack_ieee_bits`.
+///
+/// ## Params
+/// - [neg]: Sign flag.
+/// - [biased_exp]: Biased exponent field.
+/// - [frac]: Fraction field (significand without its leading bit).
+/// - [sig_bits]: Significand precision including the leading bit (`53` or `24`).
+/// - [exp_bits]: Exponent field width (`11` or `8`).
+///
+/// ## Returns
+/// The packed bit pattern.
+local pack_ieee_bits(neg: bool, biased_exp: int, frac: int, sig_bits: int[1..], exp_bits: int[1..]) -> int {
+  frac_bits = sig_bits - 1;
+  sign = if neg then shl(1, frac_bits + exp_bits) else 0;
+  bitOr(bitOr(sign, shl(biased_exp, frac_bits)), frac)
+}
+
+/// Exponent field width for the two supported formats: `11` for `f64`, `8` for `f32`.
+///
+/// ## Params
+/// - [sig_bits]: Significand precision (`53` or `24`).
+///
+/// ## Returns
+/// Exponent field width in bits.
+local exp_bits_for(sig_bits: int) -> int[1..] = if sig_bits == 53 then 11 else 8;
+
+/// Rounds a nonzero integer magnitude [abs_val] wider than [sig_bits] bits to IEEE 754 bits (RNE).
+///
+/// Mirrors `convert_cast.rs::biguint_to_ieee_bits`; the caller guarantees `bit_len(abs_val) > sig_bits`.
+///
+/// ## Params
+/// - [abs_val]: Nonnegative magnitude.
+/// - [neg]: Sign flag.
+/// - [sig_bits]: Significand precision (`53` or `24`).
+/// - [max_exp]: Largest unbiased exponent (`1023` or `127`).
+/// - [bias]: Exponent bias (`1023` or `127`).
+///
+/// ## Returns
+/// The rounded bit pattern, or a signed infinity on overflow.
+local biguint_to_ieee_bits(abs_val: Int, neg: bool, sig_bits: int[1..], max_exp: int, bias: int) -> int {
+  exp_bits = exp_bits_for(sig_bits);
+  inf_bits = pack_ieee_bits(neg, shl(1, exp_bits) - 1, 0, sig_bits, exp_bits);
+  bits = int_bit_len(abs_val);
+  exp = bits - 1;
+  if exp > max_exp { inf_bits } else {
+    // Keep the top `sig_bits` bits; `shift >= 1` because the magnitude is wider than the significand.
+    shift = bits - sig_bits;
+    mant = int_to_zed(int_shr_mag(abs_val, shift));
+    // Guard: the first discarded bit, worth exactly half an ulp.
+    above_guard = int_shr_mag(abs_val, shift - 1);
+    guard = bitAnd(int_to_zed(above_guard), 1) == 1;
+    // Sticky: any set bit below the guard (Rust: `trailing_zeros < shift - 1`).
+    sticky = !int_eq(int_shl(above_guard, shift - 1), abs_val);
+    // Round half to even: round up above half, or at exactly half when `mant` is odd.
+    m1 = if guard && (sticky || bitAnd(mant, 1) == 1) then mant + 1 else mant;
+    // A carry out of the significand renormalizes, which can overflow to infinity.
+    carry = m1 == shl(1, sig_bits);
+    e1 = if carry then exp + 1 else exp;
+    m2 = if carry then shr(m1, 1) else m1;
+    if e1 > max_exp { inf_bits } else {
+      frac_mask = shl(1, sig_bits - 1) - 1;
+      pack_ieee_bits(neg, e1 + bias, bitAnd(m2, frac_mask), sig_bits, exp_bits)
+    }
+  }
+}
+
+/// Converts [value] to IEEE 754 bits with one round-to-nearest-ties-to-even step.
+///
+/// The `#small` branch mirrors Rust's `small as f64` / `small as f32` cast. Zed has no such primitive, so the
+/// cast is computed exactly: magnitudes that fit in the significand are packed as-is, and wider ones go
+/// through [biguint_to_ieee_bits], which is the same single RNE rounding the Rust cast performs.
+///
+/// ## Params
+/// - [value]: Exact integer.
+/// - [sig_bits]: Significand precision (`53` or `24`).
+/// - [max_exp]: Largest unbiased exponent.
+/// - [bias]: Exponent bias.
+///
+/// ## Returns
+/// The rounded bit pattern.
+local int_to_ieee_bits(value: Int, sig_bits: int[1..], max_exp: int, bias: int) -> int {
+  neg = int_is_negative(value);
+  bits = int_bit_len(value);
+  // Free significand bits above the magnitude; `pad >= 0` means the cast is exact.
+  pad = sig_bits - bits;
+  match int_as_small(value) {
+    #none -> biguint_to_ieee_bits(int_abs(value), neg, sig_bits, max_exp, bias),
+    small -> if bits == 0 { 0 } else if pad >= 0 {
+      // Exact: shift the leading 1 up to the hidden-bit position, then drop it.
+      frac = bitAnd(shl(abs(small), pad), shl(1, sig_bits - 1) - 1);
+      pack_ieee_bits(neg, bits - 1 + bias, frac, sig_bits, exp_bits_for(sig_bits))
+    } else { biguint_to_ieee_bits(int_abs(value), neg, sig_bits, max_exp, bias) },
+  }
+}
+
+/// Converts exact [value] to IEEE 754 `f64` (round to nearest, ties to even; overflow gives `±Inf`).
+///
+/// Mirrors `convert_cast.rs::int_to_f64_round`.
+///
+/// ## Params
+/// - [value]: Exact integer.
+///
+/// ## Returns
+/// The correctly rounded `f64`.
+int_to_f64_round(value: Int) -> f64 = f64_from_bits(int_to_ieee_bits(value, 53, 1023, 1023));
+
+/// Converts exact [value] to IEEE 754 `f32` bits with a single RNE rounding (no `f64` double rounding).
+///
+/// Mirrors `convert_cast.rs::int_to_f32_round`.
+///
+/// ## Params
+/// - [value]: Exact integer.
+///
+/// ## Returns
+/// The correctly rounded 32-bit `f32` bit pattern.
+int_to_f32_round_bits(value: Int) -> int = int_to_ieee_bits(value, 24, 127, 127);
+
+/// Truncates exact canonical [value] toward zero into an [Int].
+///
+/// Mirrors `convert_cast.rs::rat_to_int_trunc` (`num / den` with `BigInt` truncating division); [rat_trunc]
+/// computes the same quotient.
+///
+/// ## Params
+/// - [value]: Canonical [Rat].
+///
+/// ## Returns
+/// The quotient rounded toward zero.
+rat_to_int_trunc(value: Rat) -> Int = rat_trunc(value);
+
+/// Rounds the positive ratio `abs_num / abs_den`, known to lie in $[2^{exp}, 2^{exp+1})$, to IEEE bits.
+///
+/// Second half of `convert_cast.rs::rat_to_ieee_bits`, from the subnormal test onward.
+///
+/// ## Params
+/// - [abs_num]: Positive numerator.
+/// - [abs_den]: Positive denominator.
+/// - [neg]: Sign flag.
+/// - [exp]: Exact `floor(log2(abs_num / abs_den))`, with `min_sub - 1 <= exp <= max_exp`.
+/// - [sig_bits]: Significand precision (`53` or `24`).
+/// - [max_exp]: Largest unbiased exponent.
+/// - [bias]: Exponent bias.
+///
+/// ## Returns
+/// The rounded bit pattern.
+local round_ratio_bits(
+  abs_num: Int,
+  abs_den: Int,
+  neg: bool,
+  exp: int,
+  sig_bits: int[1..],
+  max_exp: int,
+  bias: int,
+) -> int {
+  exp_bits = exp_bits_for(sig_bits);
+  min_normal = 1 - bias;
+  min_sub = min_normal - (sig_bits - 1);
+  is_subnormal = exp < min_normal;
+  // Scale so the integer quotient carries `sig_bits` bits, or the subnormal fraction width below
+  // `min_normal`.
+  shift = if is_subnormal then -min_sub else sig_bits - 1 - exp;
+  scaled_num = if shift >= 0 then int_shl(abs_num, shift) else abs_num;
+  scaled_den = if shift >= 0 then abs_den else int_shl(abs_den, -shift);
+  // Both operands are positive, so floor division equals Rust's truncating `div_rem`.
+  mant = int_to_zed(int_div_floor_nonzero(scaled_num, scaled_den));
+  r = int_mod_floor_nonzero(scaled_num, scaled_den);
+  // Round half to even: compare twice the remainder with the divisor.
+  round_up = match int_cmp(int_add(r, r), scaled_den) {
+    #gt -> true,
+    #eq -> bitAnd(mant, 1) == 1,
+    #lt -> false,
+  };
+  m1 = if round_up then mant + 1 else mant;
+  frac_mask = shl(1, sig_bits - 1) - 1;
+  if is_subnormal {
+    // A subnormal that rounds up to `2^(sig_bits - 1)` becomes the smallest normal.
+    if m1 == shl(1, sig_bits - 1) { pack_ieee_bits(neg, 1, 0, sig_bits, exp_bits) } else {
+      pack_ieee_bits(neg, 0, bitAnd(m1, frac_mask), sig_bits, exp_bits)
+    }
+  } else if m1 == shl(1, sig_bits) {
+    // A carry out of the significand renormalizes, which can overflow to infinity.
+    if exp + 1 > max_exp { pack_ieee_bits(neg, shl(1, exp_bits) - 1, 0, sig_bits, exp_bits) } else {
+      pack_ieee_bits(neg, exp + 1 + bias, bitAnd(shr(m1, 1), frac_mask), sig_bits, exp_bits)
+    }
+  } else { pack_ieee_bits(neg, exp + bias, bitAnd(m1, frac_mask), sig_bits, exp_bits) }
+}
+
+/// Converts the exact ratio `num / den` to IEEE 754 bits with one RNE rounding.
+///
+/// Mirrors `convert_cast.rs::rat_to_ieee_bits`, including subnormals, ties, and overflow to `±Inf`.
+///
+/// ## Params
+/// - [num]: Numerator (any sign).
+/// - [den]: Nonzero denominator.
+/// - [sig_bits]: Significand precision (`53` or `24`).
+/// - [max_exp]: Largest unbiased exponent.
+/// - [bias]: Exponent bias.
+///
+/// ## Returns
+/// The rounded bit pattern (`0` for a zero numerator).
+local rat_to_ieee_bits(num: Int, den: Int, sig_bits: int[1..], max_exp: int, bias: int) -> int {
+  exp_bits = exp_bits_for(sig_bits);
+  if int_is_zero(num) { 0 } else {
+    neg = int_is_negative(num);
+    abs_num = int_abs(num);
+    abs_den = int_abs(den);
+    // The bit-length difference is `floor(log2(|num / den|))` or one more; one comparison settles it.
+    exp0 = int_bit_len(abs_num) - int_bit_len(abs_den);
+    below = if exp0 >= 0 { ord_is_lt(int_cmp(abs_num, int_shl(abs_den, exp0))) } else {
+      ord_is_lt(int_cmp(int_shl(abs_num, -exp0), abs_den))
+    };
+    exp = if below then exp0 - 1 else exp0;
+    // Below half the smallest subnormal `2^min_sub`, the value rounds to a signed zero.
+    underflow = exp < 1 - bias - (sig_bits - 1) - 1;
+    if exp > max_exp { pack_ieee_bits(neg, shl(1, exp_bits) - 1, 0, sig_bits, exp_bits) } else if underflow {
+      pack_ieee_bits(neg, 0, 0, sig_bits, exp_bits)
+    } else { round_ratio_bits(abs_num, abs_den, neg, exp, sig_bits, max_exp, bias) }
+  }
+}
+
+/// Converts exact canonical [value] to IEEE 754 `f64` (round to nearest, ties to even).
+///
+/// Mirrors `convert_cast.rs::rat_to_f64_round`.
+///
+/// ## Params
+/// - [value]: Canonical [Rat].
+///
+/// ## Returns
+/// The correctly rounded `f64`, including subnormals and `±Inf`.
+rat_to_f64_round(value: Rat) -> f64 = f64_from_bits(rat_to_ieee_bits(value.num, value.den, 53, 1023, 1023));
+
+/// Converts exact canonical [value] to IEEE 754 `f32` bits with a single RNE rounding.
+///
+/// Mirrors `convert_cast.rs::rat_to_f32_round`.
+///
+/// ## Params
+/// - [value]: Canonical [Rat].
+///
+/// ## Returns
+/// The correctly rounded 32-bit `f32` bit pattern.
+rat_to_f32_round_bits(value: Rat) -> int = rat_to_ieee_bits(value.num, value.den, 24, 127, 127);
+
+/// Formats [value] canonically for `Utf8String(x: f64)`: `NaN`, `inf`, `-inf`, or shortest `Display`.
+///
+/// Mirrors `convert_cast.rs::format_f64_canonical`.
+///
+/// ## Params
+/// - [value]: Any `f64`.
+///
+/// ## Returns
+/// The canonical text.
+format_f64_canonical(value: f64) -> Utf8String = if value != value { "NaN" } else if value == 1.0 / 0.0 {
+  "inf"
+} else if value == -1.0 / 0.0 { "-inf" } else { canon_f64_to_string(canon_f64_new(value)) };
+
+/// Formats the `f32` with bit pattern [bits] canonically for `Utf8String(x: f32)`.
+///
+/// Mirrors `convert_cast.rs::format_f32_canonical`.
+///
+/// ## Params
+/// - [bits]: 32-bit IEEE 754 `f32` bit pattern.
+///
+/// ## Returns
+/// `NaN`, `inf`, `-inf`, or the shortest round-trip `Display` text.
+format_f32_canonical_bits(bits: int) -> Utf8String = if bitAnd(bits, F32_ABS_MASK) > F32_POS_INF_BITS {
+  "NaN"
+} else if bits == F32_POS_INF_BITS { "inf" } else if bits == bitOr(F32_SIGN_MASK, F32_POS_INF_BITS) {
+  "-inf"
+} else { canon_f32_to_string(canon_f32_from_bits(bits)) };

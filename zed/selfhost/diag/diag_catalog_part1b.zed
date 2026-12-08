@@ -1,0 +1,327 @@
+//! Offline diagnostic rule catalog (part 1b: rules 25–48).
+//!
+//! Mirrors `crates/zed-diag/src/diag_catalog_part1.rs (25..48)` 1-to-1 with zero skipped rules and exact
+//! byte-for-byte text parity across every field.
+
+import diag.diag_catalog_types.{RuleExplain, rule_explain_new};
+
+/// Builds catalog rules `E_LEX_INVALID_STRING_INDENT` through `E_LEX_UNEXPECTED_CHAR`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part1b_c1() -> [RuleExplain] = [
+  // Permanent rule `E_LEX_INVALID_STRING_INDENT`.
+  rule_explain_new(
+    "E_LEX_INVALID_STRING_INDENT",
+    "Invalid triple-quoted string indentation",
+    #error,
+    "Every non-blank content line outside interpolation holes in a dedented `\"\"\"...\"\"\"` lit"
+      ++ "eral must start with the closing delimiter's exact whitespace prefix.",
+    "design/02-lexical-and-syntax/01-lexical-structure.md \u{00a7}6.2",
+    "s = \"\"\"\\n  line1\\n    \"\"\";",
+    "s = \"\"\"\\n    line1\\n    \"\"\";",
+    #formatOnly,
+  ),
+  // Permanent rule `E_LEX_NON_NFC`.
+  rule_explain_new(
+    "E_LEX_NON_NFC",
+    "Non-NFC Unicode source text",
+    #error,
+    "Zed source files must be normalized to Unicode NFC so text literals and comments compare can"
+      ++ "onically.",
+    "design/02-lexical-and-syntax/01-lexical-structure.md \u{00a7}1",
+    "label = \"cafe\u{0301}\";",
+    "label = \"caf\u{00e9}\";",
+    #formatOnly,
+  ),
+  // Permanent rule `E_LEX_SOURCE_TOO_LARGE`.
+  rule_explain_new(
+    "E_LEX_SOURCE_TOO_LARGE",
+    "Source file exceeds maximum span size",
+    #error,
+    "Input file exceeds the `u32::MAX`-byte source span addressing limit.",
+    "design/02-lexical-and-syntax/01-lexical-structure.md \u{00a7}1",
+    "single >4 GiB .zed source file",
+    "Split declarations across smaller module files.",
+    #formatOnly,
+  ),
+  // Permanent rule `E_LEX_UNEXPECTED_CHAR`.
+  rule_explain_new(
+    "E_LEX_UNEXPECTED_CHAR",
+    "Unexpected source character",
+    #error,
+    "Lexer encountered a character not valid in Zed surface syntax.",
+    "design/02-lexical-and-syntax/01-lexical-structure.md \u{00a7}2",
+    "x = 1 $ 2;",
+    "x = 1 + 2;",
+    #behaviorPreserving,
+  ),
+];
+
+/// Builds catalog rules `E_LEX_UNTERMINATED_COMMENT` through `E_MANIFEST_DECL`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part1b_c2() -> [RuleExplain] = [
+  // Permanent rule `E_LEX_UNTERMINATED_COMMENT`.
+  rule_explain_new(
+    "E_LEX_UNTERMINATED_COMMENT",
+    "Unterminated block comment",
+    #error,
+    "Nested `/* ... */` block comment reached EOF without a matching `*/`.",
+    "design/02-lexical-and-syntax/01-lexical-structure.md \u{00a7}7",
+    "/* unclosed comment",
+    "/* closed comment */",
+    #formatOnly,
+  ),
+  // Permanent rule `E_LEX_UNTERMINATED_STRING`.
+  rule_explain_new(
+    "E_LEX_UNTERMINATED_STRING",
+    "Unterminated string literal",
+    #error,
+    "Single-line string literal reached newline or EOF before closing `\"`.",
+    "design/02-lexical-and-syntax/01-lexical-structure.md \u{00a7}6.1",
+    "s = \"hello;",
+    "s = \"hello\";",
+    #formatOnly,
+  ),
+  // Permanent rule `E_MANIFEST_CPREFIX`.
+  rule_explain_new(
+    "E_MANIFEST_CPREFIX",
+    "Invalid manifest `cprefix`",
+    #error,
+    "`cprefix` in `zed.manifest` must be a valid C identifier prefix.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.1",
+    "cprefix = \"1bad\";",
+    "cprefix = \"my_pkg_\";",
+    #capabilityOrTargetChanging,
+  ),
+  // Permanent rule `E_MANIFEST_DECL`.
+  rule_explain_new(
+    "E_MANIFEST_DECL",
+    "Non-binding declaration in `zed.manifest`",
+    #error,
+    "`zed.manifest` permits only `key = \"value\";` top-level bindings.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.1",
+    "f() -> int = 1;",
+    "version = \"0.1.0\";",
+    #formatOnly,
+  ),
+];
+
+/// Builds catalog rules `E_MANIFEST_DUP` through `E_MANIFEST_LIBS`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part1b_c3() -> [RuleExplain] = [
+  // Permanent rule `E_MANIFEST_DUP`.
+  rule_explain_new(
+    "E_MANIFEST_DUP",
+    "Duplicate key in `zed.manifest`",
+    #error,
+    "A manifest key was declared more than once in the same `zed.manifest`.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.1",
+    "version = \"0.1.0\"; version = \"0.2.0\";",
+    "version = \"0.2.0\";",
+    #formatOnly,
+  ),
+  // Permanent rule `E_MANIFEST_GRANTS`.
+  rule_explain_new(
+    "E_MANIFEST_GRANTS",
+    "Invalid `grants` specification in `zed.manifest`",
+    #error,
+    "Manifest `grants` entry failed capability syntax or unknown-capability validation.",
+    "design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md \u{00a7}6.10",
+    "grants = \"dep: bogusCap;\";",
+    "grants = \"dep: clock;\";",
+    #capabilityOrTargetChanging,
+  ),
+  // Permanent rule `E_MANIFEST_KEY`.
+  rule_explain_new(
+    "E_MANIFEST_KEY",
+    "Unknown key in `zed.manifest`",
+    #error,
+    "Manifest contains an unrecognized top-level configuration key.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.1",
+    "unknown_key = \"x\";",
+    "Remove the unknown key or fix its spelling.",
+    #formatOnly,
+  ),
+  // Permanent rule `E_MANIFEST_LIBS`.
+  rule_explain_new(
+    "E_MANIFEST_LIBS",
+    "Invalid `libraries` entry in `zed.manifest`",
+    #error,
+    "Manifest foreign-library entry has invalid syntax or unsupported options.",
+    "design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md \u{00a7}6.10",
+    "libraries = \"bad::spec\";",
+    "libraries = \"m: libm\";",
+    #capabilityOrTargetChanging,
+  ),
+];
+
+/// Builds catalog rules `E_MANIFEST_OPTIONS` through `E_MANIFEST_TYPE`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part1b_c4() -> [RuleExplain] = [
+  // Permanent rule `E_MANIFEST_OPTIONS`.
+  rule_explain_new(
+    "E_MANIFEST_OPTIONS",
+    "Invalid `options` entry in `zed.manifest`",
+    #error,
+    "Manifest compiler option entry is unrecognized or has an invalid value.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.1",
+    "options = \"bogus=1\";",
+    "Remove or correct the option name and value.",
+    #capabilityOrTargetChanging,
+  ),
+  // Permanent rule `E_MANIFEST_PRELUDE`.
+  rule_explain_new(
+    "E_MANIFEST_PRELUDE",
+    "Invalid `prelude` setting in `zed.manifest`",
+    #error,
+    "Manifest `prelude` must be a supported prelude mode (`standard` or `none`).",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.1",
+    "prelude = \"custom\";",
+    "prelude = \"standard\";",
+    #capabilityOrTargetChanging,
+  ),
+  // Permanent rule `E_MANIFEST_SYNTAX`.
+  rule_explain_new(
+    "E_MANIFEST_SYNTAX",
+    "Syntax error in `zed.manifest`",
+    #error,
+    "`zed.manifest` failed lexical or syntactic parsing.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.1",
+    "version = \"0.1.0\"",
+    "version = \"0.1.0\";",
+    #formatOnly,
+  ),
+  // Permanent rule `E_MANIFEST_TYPE`.
+  rule_explain_new(
+    "E_MANIFEST_TYPE",
+    "Non-string value in `zed.manifest`",
+    #error,
+    "All `zed.manifest` fields require string literal values.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.1",
+    "version = 1;",
+    "version = \"0.1.0\";",
+    #formatOnly,
+  ),
+];
+
+/// Builds catalog rules `E_MATCH_GUARD_NOT_BOOL` through `E_MULTIPLE_BARE_EXPRESSIONS`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part1b_c5() -> [RuleExplain] = [
+  // Permanent rule `E_MATCH_GUARD_NOT_BOOL`.
+  rule_explain_new(
+    "E_MATCH_GUARD_NOT_BOOL",
+    "`match` `where` guard is not `bool`",
+    #error,
+    "Every `where` guard expression in a `match` arm must evaluate to `bool`.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}3.1",
+    "match x { n where n + 1 -> n, _ -> 0 }",
+    "match x { n where n > 0 -> n, _ -> 0 }",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_MISSING_FIELD`.
+  rule_explain_new(
+    "E_MISSING_FIELD",
+    "Missing required struct field",
+    #error,
+    "Struct constructor call omitted a required field that has no default value.",
+    "design/04-type-system-and-verification/01-set-theoretic-types.md \u{00a7}4.2",
+    "struct Point { x: int, y: int } Point(x: 1)",
+    "Point(x: 1, y: 2)",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_MIXED_PAR_SEQ_BOOL`.
+  rule_explain_new(
+    "E_MIXED_PAR_SEQ_BOOL",
+    "Unparenthesized mixing of sequential and parallel boolean operators",
+    #error,
+    "Sequential `&&`/`||` and parallel `&&&`/`|||` cannot be mixed at the same precedence level w"
+      ++ "ithout explicit parentheses.",
+    "design/03-core-calculus-and-semantics/02-values-and-equality.md \u{00a7}2.6",
+    "a && b &&& c",
+    "(a && b) &&& c",
+    #formatOnly,
+  ),
+  // Permanent rule `E_MULTIPLE_BARE_EXPRESSIONS`.
+  rule_explain_new(
+    "E_MULTIPLE_BARE_EXPRESSIONS",
+    "Multiple bare (non-assignment) expressions in one block",
+    #error,
+    "A block may contain at most one bare (non-assignment) expression (tail expression, `return`,"
+      ++ " or value-producing expression statement).",
+    "design/03-core-calculus-and-semantics/02-values-and-equality.md \u{00a7}2.1",
+    "f() { 1; 2 }",
+    "f() { _ = 1; 2 }",
+    #behaviorPreserving,
+  ),
+];
+
+/// Builds catalog rules `E_NON_EXHAUSTIVE_MATCH` through `E_NO_MATCHING_OVERLOAD`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part1b_c6() -> [RuleExplain] = [
+  // Permanent rule `E_NON_EXHAUSTIVE_MATCH`.
+  rule_explain_new(
+    "E_NON_EXHAUSTIVE_MATCH",
+    "Non-exhaustive `match` expression",
+    #error,
+    "One or more values of the scrutinee's type are not covered by any unguarded arm.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}3.1",
+    "match b { true -> 1 }",
+    "match b { true -> 1, false -> 0 }",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_NON_FINITE_OP`.
+  rule_explain_new(
+    "E_NON_FINITE_OP",
+    "Operation requires a statically finite collection",
+    #error,
+    "`==`, `!=`, `len`, `keys`, `values`, and finite remaps require a finite collection domain.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}6.1",
+    "f(m: int -> int) = m.count;",
+    "f(m: Map(int, int)) = m.count;",
+    #apiChanging,
+  ),
+  // Permanent rule `E_NOT_CALLABLE`.
+  rule_explain_new(
+    "E_NOT_CALLABLE",
+    "Expression is not callable",
+    #error,
+    "Attempted to call a value whose type is not a function or callable morphism.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}4.2",
+    "x = 5; x(1)",
+    "f(n: int) -> int = n; f(1)",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_NO_MATCHING_OVERLOAD`.
+  rule_explain_new(
+    "E_NO_MATCHING_OVERLOAD",
+    "No matching function overload",
+    #error,
+    "None of the visible overloads accept the supplied argument types and labels.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}4.2",
+    "f(x: int) -> int = x; f(\"a\")",
+    "f(1)",
+    #localControlOrFallback,
+  ),
+];
+
+/// Returns all 24 offline [RuleExplain] entries in this catalog shard.
+///
+/// ## Returns
+/// 24-element array of [RuleExplain] records.
+rules_part1b() -> [RuleExplain] = rules_part1b_c1()
+  ++ rules_part1b_c2()
+  ++ rules_part1b_c3()
+  ++ rules_part1b_c4()
+  ++ rules_part1b_c5()
+  ++ rules_part1b_c6();

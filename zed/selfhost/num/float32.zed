@@ -1,0 +1,190 @@
+//! Canonical IEEE 754 `f32` wrapper (`CanonF32`) with total ordering, classification, `nextUp`/`nextDown`,
+//! and exact widening to `f64`.
+//!
+//! Mirrors the `CanonF32` half of `crates/zed-num/src/float.rs` 1-to-1, separated into `num.float32` so every
+//! file stays strictly under 500 LOC.
+
+import num.error.{Ord, ord_cmp_int};
+
+import num.float.{
+  CANON_F32_NAN_BITS,
+  F32_ABS_MASK,
+  F32_ALL_MASK,
+  F32_POS_INF_BITS,
+  F32_SIGN_MASK,
+  FloatClass,
+  f32_bits_to_f64,
+};
+
+/// Canonical IEEE 754 `f32` storing its exact canonical 32-bit IEEE bit pattern.
+///
+/// ## Fields
+/// - [bits]: Canonical 32-bit IEEE 754 bit pattern ($0 \le bits < 2^{32}$).
+struct CanonF32 { bits: int }
+
+/// Constructs a [CanonF32] from raw 32-bit IEEE bits, canonicalizing any NaN payload.
+///
+/// ## Params
+/// - [bits]: Raw 32-bit IEEE 754 bit pattern.
+///
+/// ## Returns
+/// Canonical [CanonF32].
+canon_f32_from_bits(bits: int) -> CanonF32 {
+  // Keep the low 32 bits; every NaN payload (magnitude above `+Inf`) collapses to the canonical NaN.
+  raw = bitAnd(bits, F32_ALL_MASK);
+  if bitAnd(raw, F32_ABS_MASK) > F32_POS_INF_BITS { CanonF32(bits: CANON_F32_NAN_BITS) } else {
+    CanonF32(bits: raw)
+  }
+}
+
+/// Returns the canonical 32-bit IEEE bit pattern of [x].
+///
+/// ## Params
+/// - [x]: Canonical [CanonF32].
+///
+/// ## Returns
+/// Unsigned 32-bit integer bit pattern.
+canon_f32_to_bits(x: CanonF32) -> int = x.bits;
+
+/// Exact widening conversion from [CanonF32] to `f64`.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF32].
+///
+/// ## Returns
+/// Exact `f64` representation.
+canon_f32_to_f64(x: CanonF32) -> f64 = f32_bits_to_f64(x.bits);
+
+/// Classifies [x] into its exact IEEE 754 [FloatClass].
+///
+/// ## Params
+/// - [x]: Canonical [CanonF32].
+///
+/// ## Returns
+/// Exact [FloatClass] variant.
+canon_f32_classify(x: CanonF32) -> FloatClass {
+  // Field layout: 1 sign bit, 8 exponent bits, 23 fraction bits.
+  exp = bitAnd(shr(x.bits, 23), 255);
+  frac = bitAnd(x.bits, 8388607);
+  neg = shr(x.bits, 31) != 0;
+  if exp == 255 { if frac != 0 then #nan else if neg then #negInf else #posInf } else if exp == 0 {
+    if frac == 0 then if neg then #negZero else #posZero else #subnormal
+  } else { #normal }
+}
+
+/// Returns `true` when [x] is canonical NaN.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF32].
+///
+/// ## Returns
+/// `true` iff [x] is NaN.
+canon_f32_is_nan(x: CanonF32) -> bool = bitAnd(x.bits, F32_ABS_MASK) > F32_POS_INF_BITS;
+
+/// Returns `true` when [x] is $+\infty$ or $-\infty$.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF32].
+///
+/// ## Returns
+/// `true` iff [x] is infinite.
+canon_f32_is_infinite(x: CanonF32) -> bool = bitAnd(x.bits, F32_ABS_MASK) == F32_POS_INF_BITS;
+
+/// Returns `true` when [x] is finite.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF32].
+///
+/// ## Returns
+/// `true` iff [x] is finite.
+canon_f32_is_finite(x: CanonF32) -> bool = bitAnd(x.bits, F32_POS_INF_BITS) != F32_POS_INF_BITS;
+
+/// Returns `true` when [x] is negative zero (`-0.0`).
+///
+/// ## Params
+/// - [x]: Canonical [CanonF32].
+///
+/// ## Returns
+/// `true` iff `x.bits == 0x8000_0000`.
+canon_f32_is_neg_zero(x: CanonF32) -> bool = x.bits == F32_SIGN_MASK;
+
+/// Returns `true` when [x] is a nonzero subnormal `f32`.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF32].
+///
+/// ## Returns
+/// `true` iff [x] is subnormal.
+canon_f32_is_subnormal(x: CanonF32) -> bool = bitAnd(x.bits, F32_POS_INF_BITS) == 0
+  && bitAnd(x.bits, 8388607) != 0;
+
+/// Returns the least [CanonF32] strictly greater than [x] (IEEE 754 `nextUp`).
+///
+/// ## Params
+/// - [x]: Canonical [CanonF32].
+///
+/// ## Returns
+/// Immediate IEEE 754 `f32` successor of [x].
+canon_f32_next_up(x: CanonF32) -> CanonF32 {
+  // NaN and `+Inf` are fixed points; both zeros step to the smallest positive subnormal; a positive value
+  // steps up by one in its bit pattern and a negative value steps down by one.
+  if canon_f32_is_nan(x) || x.bits == F32_POS_INF_BITS { x } else if bitAnd(x.bits, F32_ABS_MASK) == 0 {
+    CanonF32(bits: 1)
+  } else if bitAnd(x.bits, F32_SIGN_MASK) == 0 { CanonF32(bits: x.bits + 1) } else {
+    CanonF32(bits: x.bits - 1)
+  }
+}
+
+/// Returns the greatest [CanonF32] strictly less than [x] (IEEE 754 `nextDown`).
+///
+/// ## Params
+/// - [x]: Canonical [CanonF32].
+///
+/// ## Returns
+/// Immediate IEEE 754 `f32` predecessor of [x].
+canon_f32_next_down(x: CanonF32) -> CanonF32 {
+  // Mirror of [canon_f32_next_up]: NaN and `-Inf` are fixed points; both zeros step to `-2^-149`.
+  neg_inf = bitOr(F32_SIGN_MASK, F32_POS_INF_BITS);
+  if canon_f32_is_nan(x) || x.bits == neg_inf { x } else if bitAnd(x.bits, F32_ABS_MASK) == 0 {
+    CanonF32(bits: bitOr(F32_SIGN_MASK, 1))
+  } else if bitAnd(x.bits, F32_SIGN_MASK) == 0 { CanonF32(bits: x.bits - 1) } else {
+    CanonF32(bits: x.bits + 1)
+  }
+}
+
+/// Maps [x] to a monotonic 32-bit unsigned key matching IEEE 754 `totalOrder`.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF32].
+///
+/// ## Returns
+/// Monotonic unsigned 32-bit key ($0 \le key < 2^{32}$).
+canon_f32_total_order_key(x: CanonF32) -> int = if shr(x.bits, 31) != 0 then bitXor(
+  // Negative values flip every bit so larger magnitudes sort lower; positive values set the sign bit so they
+  // sort above every negative value.
+  x.bits,
+  F32_ALL_MASK,
+) else bitOr(x.bits, F32_SIGN_MASK);
+
+/// Total IEEE 754 `totalOrder` comparison between [a] and [b].
+///
+/// ## Params
+/// - [a]: Left [CanonF32].
+/// - [b]: Right [CanonF32].
+///
+/// ## Returns
+/// Exact IEEE 754 `totalOrder` [Ord].
+canon_f32_cmp(a: CanonF32, b: CanonF32) -> Ord = ord_cmp_int(
+  canon_f32_total_order_key(a),
+  canon_f32_total_order_key(b),
+);
+
+/// Bitwise equality on canonical [CanonF32] values.
+///
+/// ## Params
+/// - [a]: Left [CanonF32].
+/// - [b]: Right [CanonF32].
+///
+/// ## Returns
+/// `true` iff `a.bits == b.bits`.
+canon_f32_eq(a: CanonF32, b: CanonF32) -> bool = a.bits == b.bits;

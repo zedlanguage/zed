@@ -1,0 +1,429 @@
+//! Pure arbitrary-precision unsigned limb arithmetic in base $B = 2^{30}$.
+//!
+//! Backs the wide `#big` representation of `Int` in `zed/selfhost/num/int.zed` (mirroring
+//! `num_bigint::BigInt` in `crates/zed-num/src/int.rs`) without relying on host runtime BigInt boxing. Every
+//! limb satisfies $0 \le d_i < 2^{30}$ so every schoolbook product
+//! $d_i \cdot d_j + c < 2^{60} + 2^{30} < 2^{63} - 1$ stays strictly inside inline 64-bit signed arithmetic.
+//!
+//! ## Representation Invariant
+//! A limb slice `limbs: [int]` is canonical iff every element lies in $[0, 2^{30} - 1]$ and either
+//! `limbs.len == 0` (representing $0$) or its most significant limb `limbs[limbs.len - 1] > 0`.
+
+import num.error.{Ord, ord_cmp_int};
+
+/// Bit width of one unsigned magnitude limb ($30$ bits).
+LIMB_BITS = 30;
+
+/// Radix $B = 2^{30} = 1\,073\,741\,824$ for multi-limb arithmetic.
+LIMB_BASE = 1073741824;
+
+/// Bitmask $B - 1 = 2^{30} - 1$ extracting a single limb.
+LIMB_MASK = 1073741823;
+
+/// Helper reading limb [idx] of [xs] with zero-extension past the end.
+///
+/// ## Params
+/// - [xs]: Little-endian limb array.
+/// - [idx]: Limb index to read.
+///
+/// ## Returns
+/// Limb value at [idx], or `0` if out of bounds.
+limb_at(xs: [int], idx: int) -> int = xs[idx] else _ -> 0;
+
+/// Strips trailing zero limbs to restore canonical magnitude form.
+///
+/// ## Params
+/// - [xs]: Little-endian limb array that may have trailing zero limbs.
+///
+/// ## Returns
+/// Canonical limb array whose top limb is strictly positive, or `[]` for zero.
+limbs_norm(xs: [int]) -> [int] {
+  // Scan downward from the most significant limb to locate the highest nonzero entry.
+  end = loop {
+    initial .k = xs.len;
+    while k > 0 && limb_at(xs, k - 1) == 0;
+    k' = k - 1;
+  }.k;
+  if end == xs.len then xs else xs.slice(0, end)
+}
+
+/// Returns `true` when the canonical limb magnitude [xs] equals zero.
+///
+/// ## Params
+/// - [xs]: Canonical limb array.
+///
+/// ## Returns
+/// `true` iff [xs] represents $0$.
+limbs_is_zero(xs: [int]) -> bool = xs.len == 0;
+
+/// Returns `true` when the canonical limb magnitude [xs] is odd.
+///
+/// ## Params
+/// - [xs]: Canonical limb array.
+///
+/// ## Returns
+/// `true` iff bit 0 of [xs] is `1`.
+limbs_is_odd(xs: [int]) -> bool = xs.len > 0 && bitAnd(limb_at(xs, 0), 1) != 0;
+
+/// Returns the bit width $\lfloor \log_2 n \rfloor + 1$ of a non-negative integer [v] (`0` for `0`).
+///
+/// ## Params
+/// - [v]: Non-negative integer value.
+///
+/// ## Returns
+/// Minimum number of bits required to represent [v].
+nonneg_bit_len(v: int) -> int[0..] {
+  // Perform coarse 16-bit shifts followed by 1-bit shifts in O(log v / 16 + 16).
+  if v <= 0 { 0 } else {
+    hi = loop {
+      initial .cur = v;
+      initial .bits: int[0..] = 0;
+      while cur >= 65536;
+      cur' = shr(cur, 16);
+      bits' = bits + 16;
+    };
+    loop {
+      initial cur = hi.cur;
+      initial .bits: int[0..] = hi.bits;
+      while cur > 0;
+      cur' = shr(cur, 1);
+      bits' = bits + 1;
+    }.bits
+  }
+}
+
+/// Returns the minimum bit width of a canonical limb magnitude [xs] (`0` for `[]`).
+///
+/// ## Params
+/// - [xs]: Canonical little-endian limb array.
+///
+/// ## Returns
+/// Exact bit length $\lceil \log_2(|x| + 1) \rceil$ in `O(1)` time.
+limbs_bit_len(xs: [int]) -> int[0..] {
+  if xs.len == 0 { 0 } else {
+    // Lower limbs contribute exactly 30 bits each; add top limb's exact width.
+    top = limb_at(xs, xs.len - 1);
+    max((xs.len - 1) * LIMB_BITS + nonneg_bit_len(top), 0)
+  }
+}
+
+/// Compares two canonical unsigned limb magnitudes [a] and [b] in `O(n)` time.
+///
+/// ## Params
+/// - [a]: Left canonical limb array.
+/// - [b]: Right canonical limb array.
+///
+/// ## Returns
+/// Exact mathematical [Ord] between [a] and [b].
+limbs_cmp(a: [int], b: [int]) -> Ord {
+  // Different canonical lengths immediately decide magnitude order.
+  if a.len != b.len { ord_cmp_int(a.len, b.len) } else {
+    // Walk from most significant limb downward until the first differing limb.
+    res = loop {
+      initial idx = a.len - 1;
+      initial .ord: Ord = #eq;
+      while idx >= 0 && match ord { #eq -> true, _ -> false };
+      da = limb_at(a, idx);
+      db = limb_at(b, idx);
+      if da != db {
+        ord' = ord_cmp_int(da, db);
+      };
+      idx' = idx - 1;
+    };
+    res.ord
+  }
+}
+
+/// Converts a non-negative integer [n] into canonical base-$2^{30}$ limbs.
+///
+/// ## Params
+/// - [n]: Non-negative integer to encode.
+///
+/// ## Returns
+/// Canonical little-endian limb array representing [n].
+limbs_from_nonneg(n: int) -> [int] {
+  if n <= 0 { [] } else {
+    loop {
+      initial rem = n;
+      initial .out: [int] = [];
+      while rem > 0;
+      out' = out.push(bitAnd(rem, LIMB_MASK));
+      rem' = shr(rem, LIMB_BITS);
+    }.out
+  }
+}
+
+/// Reconstructs the exact non-negative integer value of canonical limbs [xs].
+///
+/// ## Params
+/// - [xs]: Canonical little-endian limb array.
+///
+/// ## Returns
+/// Exact non-negative `int` equal to $\sum_i xs_i \cdot 2^{30i}$.
+limbs_to_nonneg(xs: [int]) -> int {
+  // Horner evaluation from most significant limb to least significant limb.
+  loop i {
+    initial .acc = 0;
+    while i < xs.len;
+    idx = xs.len - 1 - i;
+    acc' = shl(acc, LIMB_BITS) + limb_at(xs, idx);
+  }.acc
+}
+
+/// Adds two canonical unsigned magnitudes [a] and [b] in `O(max(|a|, |b|))` time.
+///
+/// ## Params
+/// - [a]: Left canonical limb array.
+/// - [b]: Right canonical limb array.
+///
+/// ## Returns
+/// Canonical limb array equal to $a + b$.
+limbs_add(a: [int], b: [int]) -> [int] {
+  n = max(a.len, b.len);
+  // Ripple carry across all limb positions up to max(|a|, |b|).
+  st = loop i {
+    initial .out: [int] = [];
+    initial .carry = 0;
+    while i < n;
+    s = limb_at(a, i) + limb_at(b, i) + carry;
+    out' = out.push(bitAnd(s, LIMB_MASK));
+    carry' = shr(s, LIMB_BITS);
+  };
+  if st.carry > 0 then st.out.push(st.carry) else st.out
+}
+
+/// Subtracts canonical magnitude [b] from [a] assuming $a \ge b$, in `O(|a|)` time.
+///
+/// ## Params
+/// - [a]: Minuend canonical limb array ($a \ge b$).
+/// - [b]: Subtrahend canonical limb array.
+///
+/// ## Returns
+/// Canonical limb array equal to $a - b$.
+limbs_sub(a: [int], b: [int]) -> [int] {
+  // Propagate borrow across all limbs of the larger operand `a`.
+  raw = loop i {
+    initial .out: [int] = [];
+    initial borrow = 0;
+    while i < a.len;
+    diff = limb_at(a, i) - limb_at(b, i) - borrow;
+    if diff < 0 {
+      out' = out.push(diff + LIMB_BASE);
+      borrow' = 1;
+    } else {
+      out' = out.push(diff);
+      borrow' = 0;
+    };
+  }.out;
+  limbs_norm(raw)
+}
+
+/// Multiplies canonical magnitude [a] by a single limb scalar [k] ($0 \le k < 2^{30}$).
+///
+/// ## Params
+/// - [a]: Canonical limb array.
+/// - [k]: Non-negative single-limb multiplier ($0 \le k < 2^{30}$).
+///
+/// ## Returns
+/// Canonical limb array equal to $a \cdot k$.
+limbs_mul_small(a: [int], k: int) -> [int] {
+  if a.len == 0 || k == 0 { [] } else if k == 1 { a } else {
+    // Accumulate each 60-bit product plus carry and split at bit 30.
+    st = loop i {
+      initial .out: [int] = [];
+      initial .carry = 0;
+      while i < a.len;
+      p = limb_at(a, i) * k + carry;
+      out' = out.push(bitAnd(p, LIMB_MASK));
+      carry' = shr(p, LIMB_BITS);
+    };
+    if st.carry > 0 then st.out.push(st.carry) else st.out
+  }
+}
+
+/// Allocates a zero-initialized limb array of length [len].
+///
+/// ## Params
+/// - [len]: Desired array length (`len >= 0`).
+///
+/// ## Returns
+/// Array containing [len] zero limbs.
+limbs_zeros(len: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < len;
+  out' = out.push(0);
+}.out;
+
+/// Accumulates one row `a * b_j` shifted by [shift] limbs into [acc] in-place.
+///
+/// ## Params
+/// - [acc]: Linearly owned accumulator array of length `>= a.len + shift + 1`.
+/// - [a]: Multiplicand limbs.
+/// - [bj]: Single multiplier limb at offset [shift].
+/// - [shift]: Target limb offset.
+///
+/// ## Returns
+/// Updated accumulator array with `a * bj * B^shift` added linearly (`0` RC=2 copies).
+local limbs_mul_add_row(acc: [int], a: [int], bj: int, shift: int) -> [int] {
+  st = loop i {
+    initial .cur = acc;
+    initial .carry = 0;
+    while i < a.len;
+    pos = shift + i;
+    v = limb_at(cur, pos) + limb_at(a, i) * bj + carry;
+    // Empty fallback keeps `cur` uniquely owned (RC=1) for in-place Perceus update.
+    cur' = cur.set(pos, bitAnd(v, LIMB_MASK)) else _ -> [];
+    carry' = shr(v, LIMB_BITS);
+  };
+  if st.carry > 0 {
+    pos = shift + a.len;
+    v = limb_at(st.cur, pos) + st.carry;
+    st.cur.set(pos, v) else _ -> []
+  } else { st.cur }
+}
+
+/// Multiplies two canonical unsigned magnitudes [a] and [b] using schoolbook limb multiplication.
+///
+/// ## Params
+/// - [a]: Left canonical limb array.
+/// - [b]: Right canonical limb array.
+///
+/// ## Returns
+/// Canonical limb array equal to $a \cdot b$.
+limbs_mul(a: [int], b: [int]) -> [int] {
+  if a.len == 0 || b.len == 0 { [] } else if b.len == 1 { limbs_mul_small(a, limb_at(b, 0)) } else if a.len
+    == 1 { limbs_mul_small(b, limb_at(a, 0)) } else {
+    init_acc = limbs_zeros(a.len + b.len);
+    raw = loop j {
+      initial .acc = init_acc;
+      while j < b.len;
+      bj = limb_at(b, j);
+      if bj != 0 {
+        acc' = limbs_mul_add_row(acc, a, bj, j);
+      };
+    }.acc;
+    limbs_norm(raw)
+  }
+}
+
+/// Shifts canonical magnitude [xs] left by [bits] ($bits \ge 0$) in `O(|xs| + bits/30)` time.
+///
+/// ## Params
+/// - [xs]: Canonical limb array.
+/// - [bits]: Non-negative bit shift count.
+///
+/// ## Returns
+/// Canonical limb array equal to $xs \cdot 2^{bits}$.
+limbs_shl(xs: [int], bits: int) -> [int] {
+  if xs.len == 0 || bits <= 0 { xs } else {
+    word_shift = bits div LIMB_BITS;
+    bit_shift = bits mod LIMB_BITS;
+    prefix = limbs_zeros(word_shift);
+    if bit_shift == 0 { prefix ++ xs } else {
+      // Combine low shifted bits with carry from previous limb across all words.
+      rem_bits = max(LIMB_BITS - bit_shift, 0);
+      st = loop i {
+        initial .out = prefix;
+        initial .carry = 0;
+        while i < xs.len;
+        w = limb_at(xs, i);
+        lo = bitOr(bitAnd(shl(w, bit_shift), LIMB_MASK), carry);
+        out' = out.push(lo);
+        carry' = shr(w, rem_bits);
+      };
+      if st.carry > 0 then st.out.push(st.carry) else st.out
+    }
+  }
+}
+
+/// Shifts canonical magnitude [xs] right by [bits] ($bits \ge 0$), truncating toward zero.
+///
+/// ## Params
+/// - [xs]: Canonical limb array.
+/// - [bits]: Non-negative bit shift count.
+///
+/// ## Returns
+/// Canonical limb array equal to $\lfloor xs / 2^{bits} \rfloor$.
+limbs_shr(xs: [int], bits: int) -> [int] {
+  if xs.len == 0 || bits <= 0 { xs } else {
+    word_shift = bits div LIMB_BITS;
+    if word_shift >= xs.len { [] } else {
+      bit_shift = bits mod LIMB_BITS;
+      if bit_shift == 0 { xs.slice(word_shift, xs.len) } else {
+        // Splice upper bits of limb `i` with lower bits of limb `i + 1`.
+        hi_shift = max(LIMB_BITS - bit_shift, 0);
+        rem_len = xs.len - word_shift;
+        raw = loop i {
+          initial .out: [int] = [];
+          while i < rem_len;
+          cur = limb_at(xs, word_shift + i);
+          nxt = limb_at(xs, word_shift + i + 1);
+          w = bitOr(shr(cur, bit_shift), bitAnd(shl(nxt, hi_shift), LIMB_MASK));
+          out' = out.push(w);
+        }.out;
+        limbs_norm(raw)
+      }
+    }
+  }
+}
+
+/// Extracts exact little-endian 64-bit unsigned words matching `BigInt::iter_u64_digits`.
+///
+/// ## Params
+/// - [xs]: Canonical base-$2^{30}$ limb array.
+///
+/// ## Returns
+/// Little-endian array of unsigned 64-bit words ($0 \le w < 2^{64}$), `[]` for zero.
+limbs_to_u64_digits(xs: [int]) -> [int] {
+  if xs.len == 0 { [] } else {
+    mask64 = shl(1, 64) - 1;
+    // Consume 30-bit limbs into a bit reservoir and emit every complete 64-bit word.
+    st = loop i {
+      initial .out: [int] = [];
+      initial .buf = 0;
+      initial .nbits: int[0..] = 0;
+      while i < xs.len;
+      next_buf = bitOr(buf, shl(limb_at(xs, i), nbits));
+      next_bits = nbits + LIMB_BITS;
+      if next_bits >= 64 {
+        out' = out.push(bitAnd(next_buf, mask64));
+        buf' = shr(next_buf, 64);
+        nbits' = next_bits - 64;
+      } else {
+        buf' = next_buf;
+        nbits' = next_bits;
+      };
+    };
+    if st.buf > 0 then st.out.push(st.buf) else st.out
+  }
+}
+
+/// Parses a non-negative ASCII decimal string into canonical base-$2^{30}$ limbs.
+///
+/// ## Params
+/// - [s]: Non-empty string of ASCII digits `'0'..'9'`.
+///
+/// ## Returns
+/// Canonical limb array, or `#invalidDecimal` on empty or non-digit input.
+///
+/// ## Fails
+/// - [#invalidDecimal]: Input is empty or contains a non-ASCII-digit byte.
+limbs_from_dec(s: Utf8String) -> [int] | #invalidDecimal {
+  if s.byte_len == 0 { #invalidDecimal } else {
+    // Accumulate 9 decimal digits at a time (10^9 < 2^30) for linear-fast parsing.
+    st = loop i {
+      initial .acc: [int] = [];
+      initial .ok = true;
+      while i < s.byte_len && ok;
+      b = s.byte_at(i) else _ -> 0;
+      if b < 48 || b > 57 {
+        ok' = false;
+      } else {
+        d = b - 48;
+        scaled = limbs_mul_small(acc, 10);
+        acc' = if d == 0 then scaled else limbs_add(scaled, [d]);
+      };
+    };
+    if st.ok then st.acc else #invalidDecimal
+  }
+}

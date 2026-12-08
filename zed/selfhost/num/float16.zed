@@ -1,0 +1,282 @@
+//! Pure-Zed IEEE 754 binary16 (`CanonF16`) canonical type with single-step round-to-nearest-ties-to-even
+//! conversions and IEEE 754 `totalOrder`.
+//!
+//! Mirrors the `CanonF16` half of `crates/zed-num/src/float16.rs` 1-to-1 (bfloat16 `CanonBf16` lives in
+//! `num.bfloat16` to keep every file strictly under 500 LOC).
+
+import num.error.{Ord, ord_cmp_int};
+
+import num.float.{
+  CANON_F32_NAN_BITS,
+  F64_ABS_MASK,
+  F64_FRAC_MASK,
+  F64_POS_INF_BITS,
+  FloatClass,
+  f32_bits_to_f64,
+  f64_to_bits,
+};
+
+import num.int.bigint.{nonneg_bit_len};
+
+/// Canonical quiet NaN bit pattern for IEEE 754 binary16 (`0x7e00`).
+CANON_F16_NAN_BITS = 32256;
+
+/// Maps signed-magnitude IEEE 16-bit encoding to a monotonic unsigned 16-bit total-order key.
+///
+/// Mirrors `crates/zed-num/src/float16.rs::total_order_key_u16`.
+///
+/// ## Params
+/// - [bits]: Canonical 16-bit IEEE float pattern ($0 \le bits < 65536$).
+///
+/// ## Returns
+/// Monotonic 16-bit key preserving IEEE 754 `totalOrder`.
+total_order_key_u16(bits: int) -> int = if shr(bits, 15) != 0 then bitXor(bits, 65535) else bitOr(
+  bits,
+  32768,
+);
+
+/// Canonical IEEE 754 binary16 (`f16`) storing its exact canonical 16-bit pattern.
+///
+/// ## Fields
+/// - [bits]: Canonical 16-bit IEEE 754 binary16 bit pattern ($0 \le bits < 65536$).
+struct CanonF16 { bits: int }
+
+/// Constructs a [CanonF16] from raw binary16 bits, canonicalizing any NaN payload.
+///
+/// ## Params
+/// - [bits]: Raw 16-bit binary16 pattern.
+///
+/// ## Returns
+/// Canonical [CanonF16] with NaN normalized to `CANON_F16_NAN_BITS`.
+canon_f16_from_bits(bits: int) -> CanonF16 {
+  raw = bitAnd(bits, 65535);
+  if bitAnd(raw, 32767) > 31744 then CanonF16(bits: CANON_F16_NAN_BITS) else CanonF16(bits: raw)
+}
+
+/// Returns the canonical binary16 16-bit pattern of [x].
+///
+/// ## Params
+/// - [x]: Canonical [CanonF16].
+///
+/// ## Returns
+/// Unsigned 16-bit integer bit pattern.
+canon_f16_to_bits(x: CanonF16) -> int = x.bits;
+
+/// Converts raw IEEE 754 `f32` bits to [CanonF16] via single-step round-to-nearest-ties-to-even.
+///
+/// Mirrors `crates/zed-num/src/float16.rs::CanonF16::from_f32`.
+///
+/// ## Params
+/// - [bits32]: Raw 32-bit IEEE 754 `f32` bit pattern.
+///
+/// ## Returns
+/// Rounded canonical [CanonF16].
+canon_f16_from_f32_bits(bits32: int) -> CanonF16 {
+  raw = bitAnd(bits32, 4294967295);
+  sign = bitAnd(shr(raw, 16), 32768);
+  abs_bits = bitAnd(raw, 2147483647);
+  if abs_bits > 2139095040 { CanonF16(bits: CANON_F16_NAN_BITS) } else if abs_bits == 2139095040 {
+    CanonF16(bits: bitOr(sign, 31744))
+  } else {
+    exp = shr(abs_bits, 23) - 127;
+    frac = bitAnd(abs_bits, 8388607);
+    if exp > 15 { CanonF16(bits: bitOr(sign, 31744)) } else if exp >= -14 {
+      h0 = shr(frac, 13);
+      rem = bitAnd(frac, 8191);
+      h_frac = if rem > 4096 || rem == 4096 && bitAnd(h0, 1) != 0 then h0 + 1 else h0;
+      combined = shl(max(exp + 15, 0), 10) + h_frac;
+      CanonF16(bits: bitOr(sign, combined))
+    } else if exp < -25 { CanonF16(bits: sign) } else {
+      // Subnormal binary16 rounding directly from 24-bit significand.
+      sig = bitOr(frac, 8388608);
+      shift = max(-1 - exp, 1);
+      half = shl(1, max(shift - 1, 0));
+      rem = bitAnd(sig, shl(1, shift) - 1);
+      q0 = shr(sig, shift);
+      q = if rem > half || rem == half && bitAnd(q0, 1) != 0 then q0 + 1 else q0;
+      CanonF16(bits: bitOr(sign, q))
+    }
+  }
+}
+
+/// Converts an `f64` directly to [CanonF16] in a single RNE step (zero double rounding).
+///
+/// Mirrors `crates/zed-num/src/float16.rs::CanonF16::from_f64`.
+///
+/// ## Params
+/// - [value]: IEEE 754 `f64` value.
+///
+/// ## Returns
+/// Single-step rounded canonical [CanonF16].
+canon_f16_from_f64(value: f64) -> CanonF16 {
+  bits = f64_to_bits(value);
+  sign = bitAnd(shr(bits, 48), 32768);
+  abs_bits = bitAnd(bits, F64_ABS_MASK);
+  if abs_bits > F64_POS_INF_BITS { CanonF16(bits: CANON_F16_NAN_BITS) } else if abs_bits == F64_POS_INF_BITS {
+    CanonF16(bits: bitOr(sign, 31744))
+  } else {
+    exp = shr(abs_bits, 52) - 1023;
+    frac = bitAnd(abs_bits, F64_FRAC_MASK);
+    if exp > 15 { CanonF16(bits: bitOr(sign, 31744)) } else if exp >= -14 {
+      h0 = shr(frac, 42);
+      rem = bitAnd(frac, shl(1, 42) - 1);
+      half = shl(1, 41);
+      h_frac = if rem > half || rem == half && bitAnd(h0, 1) != 0 then h0 + 1 else h0;
+      combined = shl(max(exp + 15, 0), 10) + h_frac;
+      CanonF16(bits: bitOr(sign, combined))
+    } else if exp < -25 { CanonF16(bits: sign) } else {
+      sig = bitOr(frac, shl(1, 52));
+      shift = max(28 - exp, 1);
+      half = shl(1, max(shift - 1, 0));
+      rem = bitAnd(sig, shl(1, shift) - 1);
+      q0 = shr(sig, shift);
+      q = if rem > half || rem == half && bitAnd(q0, 1) != 0 then q0 + 1 else q0;
+      CanonF16(bits: bitOr(sign, q))
+    }
+  }
+}
+
+/// Exact widening conversion from [CanonF16] to raw 32-bit IEEE `f32` bits.
+///
+/// Mirrors `crates/zed-num/src/float16.rs::CanonF16::to_f32`.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF16].
+///
+/// ## Returns
+/// Exact widened 32-bit IEEE 754 `f32` bit pattern.
+canon_f16_to_f32_bits(x: CanonF16) -> int {
+  sign = shl(shr(x.bits, 15), 31);
+  exp = bitAnd(shr(x.bits, 10), 31);
+  frac = bitAnd(x.bits, 1023);
+  if exp == 0 {
+    if frac == 0 { sign } else {
+      // Normalize 10-bit subnormal significand into normal f32 representation.
+      shift = max(11 - nonneg_bit_len(frac), 1);
+      norm_frac = bitAnd(shl(frac, shift), 1023);
+      f32_exp = shl(max(127 - 14 - shift, 0), 23);
+      bitOr(sign, bitOr(f32_exp, shl(norm_frac, 13)))
+    }
+  } else if exp == 31 { if frac == 0 then bitOr(sign, 2139095040) else CANON_F32_NAN_BITS } else {
+    bitOr(sign, bitOr(shl(exp + 112, 23), shl(frac, 13)))
+  }
+}
+
+/// Exact widening conversion from [CanonF16] to `f64`.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF16].
+///
+/// ## Returns
+/// Exact `f64` value equal to [x].
+canon_f16_to_f64(x: CanonF16) -> f64 = f32_bits_to_f64(canon_f16_to_f32_bits(x));
+
+/// Returns the IEEE 754 [FloatClass] of [x].
+///
+/// ## Params
+/// - [x]: Canonical [CanonF16].
+///
+/// ## Returns
+/// Exact [FloatClass] variant.
+canon_f16_classify(x: CanonF16) -> FloatClass {
+  exp = bitAnd(shr(x.bits, 10), 31);
+  frac = bitAnd(x.bits, 1023);
+  neg = shr(x.bits, 15) != 0;
+  if exp == 31 { if frac != 0 then #nan else if neg then #negInf else #posInf } else if exp == 0 {
+    if frac == 0 then if neg then #negZero else #posZero else #subnormal
+  } else { #normal }
+}
+
+/// Returns `true` when [x] is canonical NaN.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF16].
+///
+/// ## Returns
+/// `true` iff [x] is NaN.
+canon_f16_is_nan(x: CanonF16) -> bool = bitAnd(x.bits, 32767) > 31744;
+
+/// Returns `true` when [x] is $+\infty$ or $-\infty$.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF16].
+///
+/// ## Returns
+/// `true` iff [x] is infinite.
+canon_f16_is_infinite(x: CanonF16) -> bool = bitAnd(x.bits, 32767) == 31744;
+
+/// Returns `true` when [x] is finite.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF16].
+///
+/// ## Returns
+/// `true` iff [x] is finite.
+canon_f16_is_finite(x: CanonF16) -> bool = bitAnd(x.bits, 31744) != 31744;
+
+/// Returns `true` when [x] is negative zero (`-0.0`).
+///
+/// ## Params
+/// - [x]: Canonical [CanonF16].
+///
+/// ## Returns
+/// `true` iff `x.bits == 0x8000`.
+canon_f16_is_neg_zero(x: CanonF16) -> bool = x.bits == 32768;
+
+/// Returns `true` when [x] is a nonzero subnormal `f16`.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF16].
+///
+/// ## Returns
+/// `true` iff [x] is subnormal.
+canon_f16_is_subnormal(x: CanonF16) -> bool = bitAnd(x.bits, 31744) == 0 && bitAnd(x.bits, 1023) != 0;
+
+/// Returns the least [CanonF16] strictly greater than [x] (IEEE `nextUp`).
+///
+/// ## Params
+/// - [x]: Canonical [CanonF16].
+///
+/// ## Returns
+/// Immediate IEEE 754 binary16 successor of [x].
+canon_f16_next_up(x: CanonF16) -> CanonF16 {
+  if canon_f16_is_nan(x) || x.bits == 31744 { x } else if bitAnd(x.bits, 32767) == 0 {
+    CanonF16(bits: 1)
+  } else if bitAnd(x.bits, 32768) == 0 { CanonF16(bits: x.bits + 1) } else { CanonF16(bits: x.bits - 1) }
+}
+
+/// Returns the greatest [CanonF16] strictly less than [x] (IEEE `nextDown`).
+///
+/// ## Params
+/// - [x]: Canonical [CanonF16].
+///
+/// ## Returns
+/// Immediate IEEE 754 binary16 predecessor of [x].
+canon_f16_next_down(x: CanonF16) -> CanonF16 {
+  if canon_f16_is_nan(x) || x.bits == 64512 { x } else if bitAnd(x.bits, 32767) == 0 {
+    CanonF16(bits: 32769)
+  } else if bitAnd(x.bits, 32768) == 0 { CanonF16(bits: x.bits - 1) } else { CanonF16(bits: x.bits + 1) }
+}
+
+/// Total IEEE 754 `totalOrder` comparison between [a] and [b].
+///
+/// ## Params
+/// - [a]: Left [CanonF16].
+/// - [b]: Right [CanonF16].
+///
+/// ## Returns
+/// Exact IEEE 754 `totalOrder` [Ord].
+canon_f16_cmp(a: CanonF16, b: CanonF16) -> Ord = ord_cmp_int(
+  total_order_key_u16(a.bits),
+  total_order_key_u16(b.bits),
+);
+
+/// Bitwise equality on canonical [CanonF16] values.
+///
+/// ## Params
+/// - [a]: Left [CanonF16].
+/// - [b]: Right [CanonF16].
+///
+/// ## Returns
+/// `true` iff `a.bits == b.bits`.
+canon_f16_eq(a: CanonF16, b: CanonF16) -> bool = a.bits == b.bits;

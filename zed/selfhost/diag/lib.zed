@@ -1,0 +1,237 @@
+//! Public root facade for the pure-Zed `zed-diag` port (`zed/selfhost/diag/`).
+//!
+//! Mirrors `crates/zed-diag/src/lib.rs`, binding together structured diagnostics (`diag.model`, `diag.bag`),
+//! verified repairs (`diag.repair`, `diag.fix_plan`, `diag.dot_assign_repairs`), terminal-safe escaping and
+//! Unicode 17.0.0 display width (`diag.unicode_width`, `diag.sanitize`), plain/ANSI/JSON renderers
+//! (`diag.render_events`, `diag.render_sections`, `diag.render_text`, `diag.render_json`), target blockers
+//! (`diag.target_blocker`), and the complete 117-rule offline catalog (`diag.diag_catalog`).
+
+import diag.bag.{
+  DiagBag,
+  diag_bag_error_count,
+  diag_bag_extend,
+  diag_bag_has_errors,
+  diag_bag_into_sorted,
+  diag_bag_is_empty,
+  diag_bag_len,
+  diag_bag_new,
+  diag_bag_push,
+  diag_bag_remark_count,
+  diag_bag_sort_and_dedup,
+  diag_bag_warning_count,
+};
+
+import diag.diag_catalog.{all_rules, lookup_rule, render_all_rules_json};
+
+import diag.diag_catalog_types.{RuleExplain, rule_explain_render_json, rule_explain_render_plain};
+
+import diag.dot_assign_repairs.{
+  E_BLOCK_BARE_WITH_EXPOSED,
+  E_BRANCH_EXPOSED_MISMATCH,
+  E_DOT_EXPOSED_UNBOUND_BLOCK,
+  E_DOT_ON_STATE_UPDATE,
+  E_DOT_WILDCARD,
+  E_DUPLICATE_NEXT_STATE_ASSIGN,
+  E_EMPTY_DOT_EXPOSURE,
+  E_IF_THEN_MISSING_ELSE,
+  E_LEADING_DOT_EXPR,
+  E_MIXED_IF_BRANCH_FORM,
+  E_REDUNDANT_DOT_EXPOSURE,
+  E_RETIRED_LOCAL_BINDING,
+  E_SYN_BARE_ELSE,
+  E_TOP_LEVEL_DOT_BINDING,
+  W_REDUNDANT_SELF_NEXT_ASSIGN,
+  W_UNUSED_VALUE,
+  repair_delete_retired_local,
+  repair_discard_unused_expr,
+  repair_insert_leading_dot,
+  repair_move_dot_to_initial,
+  repair_remove_redundant_self_next_assign,
+  repair_strip_leading_dot,
+  repair_wrap_arm_in_braces,
+  repairs_if_then_missing_else,
+  repairs_missing_semi_before_dot_bind,
+};
+
+import diag.fix_plan.{
+  DiagnosticFixPlan,
+  FixPlanEntry,
+  fix_plan_entry_headline,
+  fix_plan_from_diagnostics,
+  fix_plan_is_empty,
+  fix_plan_render_json,
+  fix_plan_render_plain,
+};
+
+import diag.model.{
+  DerivationStep,
+  DiagCode,
+  DiagDoc,
+  Label,
+  LabelStyle,
+  Severity,
+  cycle_codes,
+  derivation_step_new,
+  diag_code_as_str,
+  diag_code_is_cycle,
+  diag_code_new,
+  diag_error,
+  diag_new,
+  diag_note,
+  diag_primary_span,
+  diag_remark,
+  diag_warning,
+  diag_with_active_constraint,
+  diag_with_active_constraints,
+  diag_with_derivation_step,
+  diag_with_label,
+  diag_with_legacy_repair,
+  diag_with_note,
+  diag_with_primary_label,
+  diag_with_repair,
+  diag_with_secondary_label,
+  diag_with_target_blocker,
+  label_primary,
+  label_secondary,
+  label_style,
+  severity_as_str,
+  target_blocker_to_diag,
+};
+
+import diag.render_json.{render_json, render_json_batch};
+
+import diag.render_sections.{RenderStyle};
+
+import diag.render_text.{render, render_ansi, render_ansi_batch, render_plain, render_plain_batch};
+
+import diag.repair.{
+  DiagError,
+  Repair,
+  RepairOption,
+  RepairSafety,
+  TextEdit,
+  repair_apply,
+  repair_from_legacy,
+  repair_is_machine_applicable,
+  repair_multi,
+  repair_safety_all,
+  repair_safety_as_str,
+  repair_safety_description,
+  repair_safety_parse,
+  repair_single,
+  repair_with_safety,
+};
+
+import span.source.{SourceMap, source_map_new};
+
+import span.types.{BytePos, FileId, Span, file_id_synthetic, span_new, span_synthetic};
+
+import diag.target_blocker.{
+  E_TARGET_BLOCKED,
+  TargetBlocker,
+  TargetBlockerStage,
+  target_blocker_new,
+  target_blocker_render_json,
+  target_blocker_stage_all,
+  target_blocker_stage_as_str,
+  target_blocker_stage_parse,
+  target_blocker_with_required_mode,
+};
+
+import diag.unicode_width.{UNICODE_WIDTH_VERSION, display_cell_width};
+
+/// Fixture shared by the self-checks: a multi-section diagnostic over a one-line source file.
+///
+/// ## Fields
+/// - [doc]: Error diagnostic with a secondary label, derivation step, constraint, note, and repair.
+/// - [map]: Source map holding the `main.zed` file the spans point into.
+/// - [sp]: Span covering `1 / 0` in `main.zed`.
+local struct SelfCheckFixture { doc: DiagDoc, map: SourceMap, sp: Span }
+
+/// Build the [SelfCheckFixture] used by [diag_render_self_check] and [diag_model_self_check].
+///
+/// ## Returns
+/// The fixture diagnostic, its source map, and its primary span.
+local self_check_fixture() -> SelfCheckFixture {
+  // Register `main.zed` and point the primary span at `1 / 0`.
+  (map, fid) = match source_map_new().add_file_raw("main.zed", "x = 1 / 0;\n") {
+    // A one-line file never hits the size or file-count limits; the arms only make the match total.
+    #fileTooLarge(_, _) -> (source_map_new(), file_id_synthetic()),
+    #tooManyFiles -> (source_map_new(), file_id_synthetic()),
+    pair -> pair,
+  };
+  sp = span_new(fid, BytePos(raw: 4), BytePos(raw: 9));
+  rep = repair_delete_retired_local(span_new(fid, BytePos(raw: 0), BytePos(raw: 2)));
+  // Stack every optional section onto one error so all renderer branches run.
+  doc = diag_with_repair(
+    diag_with_note(
+      diag_with_active_constraint(
+        diag_with_derivation_step(
+          diag_with_secondary_label(diag_error("E0001", sp, "division by zero"), sp, "zero divisor"),
+          sp,
+          "literal `0` evaluates to zero",
+        ),
+        "d == 0",
+      ),
+      "divisor is proved equal to 0",
+    ),
+    rep,
+  );
+  SelfCheckFixture(doc:, map:, sp:)
+}
+
+/// Self-check verifying end-to-end plain and ANSI text rendering of the shared fixture.
+///
+/// ## Returns
+/// `1` when the text rendering self-checks pass, `0` otherwise.
+diag_render_self_check() -> int {
+  fx = self_check_fixture();
+  plain = render_plain(fx.doc, fx.map);
+  ansi = render_ansi(fx.doc, fx.map);
+  // ANSI output carries the same text plus escape sequences, so it is strictly longer.
+  ok = plain.byte_len > 0 && ansi.byte_len > plain.byte_len;
+  if ok then 1 else 0
+}
+
+/// Self-check verifying JSON rendering, DiagBag sorting/dedup, the fix plan, and target blockers.
+///
+/// ## Returns
+/// `1` when the model self-checks pass, `0` otherwise.
+diag_model_self_check() -> int {
+  fx = self_check_fixture();
+  js = render_json(fx.doc, fx.map);
+  // Pushing the same diagnostic twice must dedup to one entry.
+  bag = diag_bag_push(diag_bag_push(diag_bag_new(), fx.doc), fx.doc);
+  sorted = diag_bag_into_sorted(bag);
+  plan = fix_plan_from_diagnostics(sorted, #behaviorPreserving);
+  tb = target_blocker_with_required_mode(
+    target_blocker_new("#gpu", "llvm", #buildability, "stdio"),
+    "--target cpu",
+  );
+  tb_doc = target_blocker_to_diag(tb, fx.sp);
+  ok = js.byte_len > 0 && sorted.len == 1 && !fix_plan_is_empty(plan) && tb_doc.code.raw == E_TARGET_BLOCKED;
+  if ok then 1 else 0
+}
+
+/// Self-check verifying the complete 117-rule catalog, case-insensitive lookup, and Unicode 17.0.0 widths.
+///
+/// ## Returns
+/// `1` when the catalog and width self-checks pass, `0` otherwise.
+diag_catalog_self_check() -> int {
+  rules = all_rules();
+  // Lookup trims surrounding whitespace and ignores ASCII case.
+  found = match lookup_rule(" e_type_mismatch ") { #none -> false, r -> r.code == "E_TYPE_MISMATCH" };
+  // Emoji are wide (2 cells); combining marks take no cells.
+  ok = rules.len == 117
+    && found
+    && UNICODE_WIDTH_VERSION == "17.0.0"
+    && display_cell_width(0x1F600) == 2
+    && display_cell_width(0x0301) == 0;
+  if ok then 1 else 0
+}
+
+/// Self-check running [diag_render_self_check], [diag_model_self_check], and [diag_catalog_self_check].
+///
+/// ## Returns
+/// `1` when all diagnostic self-checks pass, `0` otherwise.
+diag_self_check() -> int = diag_render_self_check() * diag_model_self_check() * diag_catalog_self_check();

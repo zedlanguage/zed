@@ -1,0 +1,125 @@
+//! Offline diagnostic rule explanation record (`RuleExplain`) and plain/JSON renderers.
+//!
+//! Mirrors the `RuleExplain` struct and rendering methods of `crates/zed-diag/src/diag_catalog.rs` 1-to-1,
+//! separated so all catalog part modules (`diag_catalog_part{1a,1b,2a,2b,3}`) import `RuleExplain` cleanly
+//! without circular imports.
+
+import diag.model.{Severity, severity_as_str};
+
+import diag.repair.{RepairSafety, repair_safety_as_str};
+
+import diag.sanitize.{sanitize_inline};
+
+import diag.text_util.{json_quote_str};
+
+/// Structured offline explanation entry for a permanent Zed diagnostic rule code.
+///
+/// ## Fields
+/// - [code]: Permanent diagnostic code (e.g. `"E_UNHANDLED_FAILURE"`).
+/// - [title]: Concise human-readable rule title.
+/// - [severity]: Default severity (`#error` or `#warning`).
+/// - [summary]: Concise explanation of why the compiler emits this diagnostic.
+/// - [spec_ref]: Normative specification reference under `design/`.
+/// - [bad_example]: Minimal surface Zed snippet triggering this diagnostic.
+/// - [good_example]: Minimal surface Zed snippet satisfying the rule cleanly.
+/// - [typical_safety]: Typical [RepairSafety] tier of repairs resolving this diagnostic.
+struct RuleExplain {
+  code: Utf8String,
+  title: Utf8String,
+  severity: Severity,
+  summary: Utf8String,
+  spec_ref: Utf8String,
+  bad_example: Utf8String,
+  good_example: Utf8String,
+  typical_safety: RepairSafety,
+}
+
+/// Compact constructor building one [RuleExplain] entry.
+///
+/// ## Params
+/// - [code]: Permanent diagnostic code.
+/// - [title]: Human-readable rule title.
+/// - [severity]: Default [Severity].
+/// - [summary]: Rule summary sentence.
+/// - [spec_ref]: Specification reference path and section.
+/// - [bad_example]: Violating snippet.
+/// - [good_example]: Clean snippet.
+/// - [typical_safety]: Typical [RepairSafety] tier.
+///
+/// ## Returns
+/// Populated [RuleExplain] record.
+rule_explain_new(
+  code: Utf8String,
+  title: Utf8String,
+  severity: Severity,
+  summary: Utf8String,
+  spec_ref: Utf8String,
+  bad_example: Utf8String,
+  good_example: Utf8String,
+  typical_safety: RepairSafety,
+) -> RuleExplain = RuleExplain(
+  code:,
+  title:,
+  severity:,
+  summary:,
+  spec_ref:,
+  bad_example:,
+  good_example:,
+  typical_safety:,
+);
+
+/// Renders [rule] as concise plain text matching `zedc explain <rule-id>` byte-for-byte.
+///
+/// Mirrors `crates/zed-diag/src/diag_catalog.rs::RuleExplain::render_plain`.
+///
+/// ## Params
+/// - [rule]: Catalog [RuleExplain] entry.
+///
+/// ## Returns
+/// Plain-text explanation string.
+rule_explain_render_plain(rule: RuleExplain) -> Utf8String = rule.code
+  ++ " ["
+  ++ severity_as_str(rule.severity)
+  ++ "] — "
+  ++ rule.title
+  ++ "\nspec: "
+  ++ rule.spec_ref
+  ++ "\ntypical-repair-safety: "
+  ++ repair_safety_as_str(rule.typical_safety)
+  ++ "\nsummary: "
+  ++ rule.summary
+  // As in Rust, only the two code examples pass through [sanitize_inline]; the other fields are catalog
+  // constants.
+  ++ "\nbad:  "
+  ++ sanitize_inline(rule.bad_example)
+  ++ "\ngood: "
+  ++ sanitize_inline(rule.good_example)
+  ++ "\n";
+
+/// Renders [rule] as a deterministic RFC 8259 JSON object.
+///
+/// Mirrors `crates/zed-diag/src/diag_catalog.rs::write_rule_json` byte-for-byte.
+///
+/// ## Params
+/// - [rule]: Catalog [RuleExplain] entry.
+///
+/// ## Returns
+/// Deterministic JSON object string.
+rule_explain_render_json(rule: RuleExplain) -> Utf8String = "{\"code\":"
+  // Keys follow the Rust struct field order; [json_quote_str] escapes every string value.
+  ++ json_quote_str(rule.code)
+  ++ ",\"title\":"
+  ++ json_quote_str(rule.title)
+  ++ ",\"severity\":"
+  ++ json_quote_str(severity_as_str(rule.severity))
+  ++ ",\"summary\":"
+  ++ json_quote_str(rule.summary)
+  ++ ",\"spec_ref\":"
+  ++ json_quote_str(rule.spec_ref)
+  ++ ",\"bad_example\":"
+  ++ json_quote_str(rule.bad_example)
+  ++ ",\"good_example\":"
+  ++ json_quote_str(rule.good_example)
+  ++ ",\"typical_safety\":"
+  ++ json_quote_str(repair_safety_as_str(rule.typical_safety))
+  ++ "}";

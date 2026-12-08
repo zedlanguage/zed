@@ -1,0 +1,268 @@
+//! Label resolution and `O(L)` bounded line-event scheduling for text diagnostics.
+//!
+//! Mirrors `crates/zed-diag/src/render_events.rs` 1-to-1: emits at most `MAX_VERBATIM_MULTILINE` line events
+//! per label and orders them stably by line number using a 4-pass 8-bit LSD radix sort so overlapping
+//! multi-line labels stay strictly linear in label count (`A1-05`/`C1-09`).
+
+import diag.model.{Label};
+
+import span.source_file.{SourceFile};
+
+import span.types.{LineCol};
+
+/// Maximum consecutive lines printed verbatim for a single multi-line label before eliding middle lines.
+MAX_VERBATIM_MULTILINE = 5;
+
+/// Visual span segment resolved to 1-based line/column bounds and file-relative byte endpoints.
+///
+/// ## Fields
+/// - [label]: Underlying [Label] annotation.
+/// - [start]: One-based [LineCol] of the label's start offset.
+/// - [end_line]: Inclusive one-based ending line number.
+/// - [start_byte]: File-relative clamped start byte offset.
+/// - [end_byte]: File-relative clamped end byte offset.
+/// - [multiline]: `true` when `end_line > start.line`.
+struct ResolvedLabel {
+  label: Label,
+  start: LineCol,
+  end_line: int,
+  start_byte: int,
+  end_byte: int,
+  multiline: bool,
+}
+
+/// One bounded `(line_no, label_idx)` rendering event emitted for a resolved label.
+///
+/// ## Fields
+/// - [line_no]: One-based source line number.
+/// - [label_idx]: Index into the `resolved` [ResolvedLabel] slice.
+struct LineEvent { line_no: int, label_idx: int }
+
+/// Line-relative byte interval `[b_start, b_end)` and message-visibility flag for one line.
+///
+/// ## Fields
+/// - [b_start]: Line-relative start byte offset.
+/// - [b_end]: Line-relative end byte offset.
+/// - [show_msg]: Whether to print the label message on this line.
+struct LabelLineByteSpan { b_start: int, b_end: int, show_msg: bool }
+
+/// Resolves a label's half-open byte span against [file] into visual line/byte bounds.
+///
+/// Mirrors `crates/zed-diag/src/render_events.rs::resolve_label`: a half-open span ending right after `\n`
+/// (col 1 of next line) visually terminates at the end of the previous line in `O(1)`.
+///
+/// ## Params
+/// - [label]: Source-attached [Label].
+/// - [file]: Owning [SourceFile].
+///
+/// ## Returns
+/// Resolved [ResolvedLabel].
+resolve_label(label: Label, file: SourceFile) -> ResolvedLabel {
+  start = file.line_col(label.span.start);
+  raw_end = file.line_col(label.span.end);
+  text_len = file.text.byte_len;
+  start_byte = min(max(label.span.start.raw, 0), text_len);
+  raw_end_byte = min(max(label.span.end.raw, 0), text_len);
+  end_pair = if raw_end.line > start.line && raw_end.col == 1 {
+    prev_line = raw_end.line - 1;
+    prev_end = match file.lines.line_byte_range(file.text, prev_line) { #none -> raw_end_byte, (_, e) -> e };
+    .line = prev_line;
+    .byte = prev_end;
+  } else {
+    .line = raw_end.line;
+    .byte = raw_end_byte;
+  };
+  ResolvedLabel(
+    label:,
+    start:,
+    end_line: end_pair.line,
+    start_byte:,
+    end_byte: end_pair.byte,
+    multiline: end_pair.line > start.line,
+  )
+}
+
+/// Appends bounded [LineEvent] entries (`<= 5` for short spans, `3` when elided).
+///
+/// ## Params
+/// - [events]: Accumulator event array.
+/// - [label_idx]: Index of [r] in the resolved array.
+/// - [r]: Resolved label metadata.
+///
+/// ## Returns
+/// Updated event array.
+local push_label_events(events: [LineEvent], label_idx: int, r: ResolvedLabel) -> [LineEvent] {
+  if !r.multiline || r.end_line - r.start.line < MAX_VERBATIM_MULTILINE {
+    loop {
+      initial ln = r.start.line;
+      initial .out = events;
+      while ln <= r.end_line;
+      out' = out.push(LineEvent(line_no: ln, label_idx:));
+      ln' = ln + 1;
+    }.out
+  } else {
+    events
+      .push(LineEvent(line_no: r.start.line, label_idx:))
+      .push(LineEvent(line_no: r.start.line + 1, label_idx:))
+      .push(LineEvent(line_no: r.end_line, label_idx:))
+  }
+}
+
+/// Allocates a zeroed integer array of length [n].
+///
+/// ## Params
+/// - [n]: Array length (`n >= 0`).
+///
+/// ## Returns
+/// Array of [n] zeros.
+local zero_int_buf(n: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(0);
+}.out;
+
+/// Allocates a scratch [LineEvent] buffer of length [n].
+///
+/// ## Params
+/// - [n]: Array length (`n >= 0`).
+///
+/// ## Returns
+/// Pre-sized [LineEvent] array.
+local zero_event_buf(n: int) -> [LineEvent] = loop i {
+  initial .out: [LineEvent] = [];
+  while i < n;
+  out' = out.push(LineEvent(line_no: 0, label_idx: 0));
+}.out;
+
+/// Runs one stable 8-bit LSD pass over [src] at bit shift [shift], returning updated array.
+///
+/// ## Params
+/// - [src]: Source [LineEvent] array.
+/// - [dst]: Pre-allocated scratch buffer of length `src.len`.
+/// - [shift]: Non-negative bit shift (`0, 8, 16, 24`).
+///
+/// ## Returns
+/// Record indicating whether pass was skipped (`.skipped`) and resulting `.out` array.
+local event_radix_pass(src: [LineEvent], dst: [LineEvent], shift: int[0..]) -> {
+  skipped: bool,
+  out: [LineEvent],
+} {
+  n = src.len;
+  def = LineEvent(line_no: 0, label_idx: 0);
+  hist = loop i {
+    initial .counts = zero_int_buf(256);
+    initial .uniform = false;
+    while i < n;
+    ev = src[i] else _ -> def;
+    b = bitAnd(shr(ev.line_no, shift), 255);
+    c = (counts[b] else _ -> 0) + 1;
+    counts' = counts.set(b, c) else _ -> [];
+    if c == n {
+      uniform' = true;
+    };
+  };
+  if hist.uniform {
+    .skipped = true;
+    .out = src;
+  } else {
+    offs = loop b {
+      initial .cs = hist.counts;
+      initial sum = 0;
+      while b < 256;
+      v = cs[b] else _ -> 0;
+      cs' = cs.set(b, sum) else _ -> [];
+      sum' = sum + v;
+    }.cs;
+    scattered = loop i {
+      initial .out = dst;
+      initial cur_offs = offs;
+      while i < n;
+      ev = src[i] else _ -> def;
+      b = bitAnd(shr(ev.line_no, shift), 255);
+      pos = cur_offs[b] else _ -> 0;
+      out' = out.set(pos, ev) else _ -> [];
+      cur_offs' = cur_offs.set(b, pos + 1) else _ -> [];
+    }.out;
+    .skipped = false;
+    .out = scattered;
+  }
+}
+
+/// Stably sorts [events] by `line_no` in `O(n)` time via 4-pass 8-bit LSD radix sort.
+///
+/// ## Params
+/// - [events]: Unsorted [LineEvent] array.
+///
+/// ## Returns
+/// Stably sorted [LineEvent] array.
+local radix_sort_events_by_line(events: [LineEvent]) -> [LineEvent] {
+  if events.len <= 1 { events } else {
+    loop pass {
+      initial .cur = events;
+      initial buf = zero_event_buf(events.len);
+      while pass < 4;
+      step = event_radix_pass(cur, buf, max(pass * 8, 0));
+      if !step.skipped {
+        buf' = cur;
+        cur' = step.out;
+      };
+    }.cur
+  }
+}
+
+/// Collects bounded line events for all labels in a file group, ordered stably by
+/// `(line_no, !primary, resolved_idx)` in `O(L)` time.
+///
+/// ## Params
+/// - [resolved]: Pre-sorted [ResolvedLabel] slice for one source file.
+///
+/// ## Returns
+/// Stably ordered [LineEvent] schedule.
+collect_label_events(resolved: [ResolvedLabel]) -> [LineEvent] {
+  // Emit primary labels first, then secondary, preserving resolved order across stable radix sort.
+  p_ev = loop i {
+    initial .out: [LineEvent] = [];
+    while i < resolved.len;
+    next_out = match resolved[i] {
+      #outOfBounds -> out,
+      r -> if r.label.primary then push_label_events(out, i, r) else out,
+    };
+    out' = next_out;
+  }.out;
+  all_ev = loop i {
+    initial .out = p_ev;
+    while i < resolved.len;
+    next_out = match resolved[i] {
+      #outOfBounds -> out,
+      r -> if !r.label.primary then push_label_events(out, i, r) else out,
+    };
+    out' = next_out;
+  }.out;
+  radix_sort_events_by_line(all_ev)
+}
+
+/// Computes the line-relative `[b_start, b_end)` byte interval and message visibility on [line_no].
+///
+/// Mirrors `crates/zed-diag/src/render_events.rs::label_line_byte_span` 1-to-1.
+///
+/// ## Params
+/// - [r]: Resolved label metadata.
+/// - [line_no]: Current one-based line number being rendered.
+/// - [line_start]: File-relative starting byte offset of [line_no].
+/// - [raw_len]: Raw byte length of [line_no].
+///
+/// ## Returns
+/// [LabelLineByteSpan] with line-relative endpoints and `show_msg` flag.
+label_line_byte_span(r: ResolvedLabel, line_no: int, line_start: int, raw_len: int) -> LabelLineByteSpan {
+  if !r.multiline {
+    s = min(max(r.start_byte - line_start, 0), raw_len);
+    e = max(min(max(r.end_byte - line_start, 0), raw_len), s);
+    LabelLineByteSpan(b_start: s, b_end: e, show_msg: true)
+  } else if line_no == r.start.line {
+    s = min(max(r.start_byte - line_start, 0), raw_len);
+    LabelLineByteSpan(b_start: s, b_end: raw_len, show_msg: false)
+  } else if line_no == r.end_line {
+    e = min(max(r.end_byte - line_start, 0), raw_len);
+    LabelLineByteSpan(b_start: 0, b_end: e, show_msg: true)
+  } else { LabelLineByteSpan(b_start: 0, b_end: raw_len, show_msg: false) }
+}

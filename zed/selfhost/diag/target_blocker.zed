@@ -1,0 +1,188 @@
+//! Structured `TargetBlocker` contract for non-fallback target and backend rejections (`design/05-04 §5` &
+//! `design/04-07 §7`).
+//!
+//! Mirrors `crates/zed-diag/src/target_blocker.rs` 1-to-1 (the `to_diag` helper converting a [TargetBlocker]
+//! into a canonical `DiagDoc` is exposed via `diag.model` to keep imports strictly acyclic).
+
+import diag.text_util.{json_quote_str, str_cmp_bytes, str_trim};
+
+/// Stable diagnostic code emitted whenever target/backend buildability is refused.
+E_TARGET_BLOCKED = "E_TARGET_BLOCKED";
+
+/// Closed six-stage pipeline classification for [TargetBlocker] refusals (`design/05-04 §5`).
+///
+/// ## Variants
+/// - [#backendSelection]: Explicit `--backend` choice is unavailable or unsupported.
+/// - [#targetSelection]: Explicit `--target` choice is unsupported or invalid for the backend.
+/// - [#lower]: Language or IR construct cannot be lowered for the requested target.
+/// - [#buildability]: Port, capability, or feature matrix rejects the unit for the target.
+/// - [#toolchain]: Required external linker or target toolchain component is missing.
+/// - [#emit]: Machine-code, object, or artifact emission failed for the target.
+type TargetBlockerStage = #backendSelection | #targetSelection | #lower | #buildability | #toolchain | #emit;
+
+/// Structured non-fallback target/backend rejection payload (`design/05-04 §5`).
+///
+/// ## Fields
+/// - [target]: Requested target name (e.g. `#cpu`, `#wasm`, `#gpu`).
+/// - [backend]: Requested backend name (e.g. `cranelift`, `llvm`, `pure-zed`).
+/// - [stage]: Pipeline stage where buildability was rejected.
+/// - [unsupported_feature]: Specific feature, port kind, or toolchain prerequisite blocking build.
+/// - [required_mode]: Optional target/backend mode or prerequisite required to unblock compilation.
+struct TargetBlocker {
+  target: Utf8String,
+  backend: Utf8String,
+  stage: TargetBlockerStage,
+  unsupported_feature: Utf8String,
+  required_mode: Utf8String | #none,
+}
+
+/// Returns all six closed [TargetBlockerStage] variants in pipeline order.
+///
+/// ## Returns
+/// 6-element array of all [TargetBlockerStage] variants.
+target_blocker_stage_all() -> [TargetBlockerStage] = [
+  #backendSelection,
+  #targetSelection,
+  #lower,
+  #buildability,
+  #toolchain,
+  #emit,
+];
+
+/// Returns the canonical kebab-case stage name matching `design/05-04 §5`.
+///
+/// ## Params
+/// - [s]: Pipeline [TargetBlockerStage].
+///
+/// ## Returns
+/// Canonical kebab-case stage string.
+target_blocker_stage_as_str(s: TargetBlockerStage) -> Utf8String = match s {
+  #backendSelection -> "backend-selection",
+  #targetSelection -> "target-selection",
+  #lower -> "lower",
+  #buildability -> "buildability",
+  #toolchain -> "toolchain",
+  #emit -> "emit",
+};
+
+/// Returns the integer rank `0..=5` of [s] matching `Ord for TargetBlockerStage`.
+///
+/// ## Params
+/// - [s]: Pipeline [TargetBlockerStage].
+///
+/// ## Returns
+/// Rank in `0..=5`.
+target_blocker_stage_rank(s: TargetBlockerStage) -> int = match s {
+  // Ranks follow declaration order, which is the derived `Ord` order in Rust.
+  #backendSelection -> 0,
+  #targetSelection -> 1,
+  #lower -> 2,
+  #buildability -> 3,
+  #toolchain -> 4,
+  #emit -> 5,
+};
+
+/// Parses a [TargetBlockerStage] from kebab-case, snake_case, or PascalCase text.
+///
+/// ## Params
+/// - [raw]: Input string (surrounding whitespace trimmed).
+///
+/// ## Returns
+/// Parsed [TargetBlockerStage], or `#none` when unrecognized.
+target_blocker_stage_parse(raw: Utf8String) -> TargetBlockerStage | #none {
+  // Accept the kebab-case, snake_case, and PascalCase spelling of each stage.
+  t = str_trim(raw);
+  if t == "backend-selection" || t == "backend_selection" || t == "BackendSelection" {
+    #backendSelection
+  } else if t == "target-selection" || t == "target_selection" || t == "TargetSelection" {
+    #targetSelection
+  } else if t == "lower" || t == "Lower" { #lower } else if t == "buildability" || t == "Buildability" {
+    #buildability
+  } else if t == "toolchain" || t == "Toolchain" { #toolchain } else if t == "emit" || t == "Emit" {
+    #emit
+  } else { #none }
+}
+
+/// Constructs a [TargetBlocker] without a required-mode hint.
+///
+/// ## Params
+/// - [target]: Requested target name.
+/// - [backend]: Requested backend name.
+/// - [stage]: Pipeline [TargetBlockerStage].
+/// - [unsupported_feature]: Blocking feature or prerequisite description.
+///
+/// ## Returns
+/// New [TargetBlocker] with `required_mode: #none`.
+target_blocker_new(
+  target: Utf8String,
+  backend: Utf8String,
+  stage: TargetBlockerStage,
+  unsupported_feature: Utf8String,
+) -> TargetBlocker = TargetBlocker(target:, backend:, stage:, unsupported_feature:, required_mode: #none);
+
+/// Attaches a required target/backend mode or toolchain prerequisite to [tb].
+///
+/// ## Params
+/// - [tb]: Existing [TargetBlocker].
+/// - [mode]: Required mode or prerequisite hint.
+///
+/// ## Returns
+/// Updated [TargetBlocker].
+target_blocker_with_required_mode(tb: TargetBlocker, mode: Utf8String) -> TargetBlocker = tb with {
+  required_mode = mode,
+};
+
+/// Renders [tb] as a deterministic RFC 8259 JSON object.
+///
+/// Mirrors `crates/zed-diag/src/target_blocker.rs::write_target_blocker_json` byte-for-byte.
+///
+/// ## Params
+/// - [tb]: Structured [TargetBlocker].
+///
+/// ## Returns
+/// Deterministic JSON object string.
+target_blocker_render_json(tb: TargetBlocker) -> Utf8String {
+  // `required_mode` is always present in the JSON, as `null` when unset.
+  req_json = match tb.required_mode { #none -> "null", mode -> json_quote_str(mode) };
+  "{\"target\":"
+    ++ json_quote_str(tb.target)
+    ++ ",\"backend\":"
+    ++ json_quote_str(tb.backend)
+    ++ ",\"stage\":"
+    ++ json_quote_str(target_blocker_stage_as_str(tb.stage))
+    ++ ",\"unsupported_feature\":"
+    ++ json_quote_str(tb.unsupported_feature)
+    ++ ",\"required_mode\":"
+    ++ req_json
+    ++ "}"
+}
+
+/// Lexicographically compares two [TargetBlocker] records matching Rust's derived `Ord`.
+///
+/// ## Params
+/// - [a]: Left [TargetBlocker].
+/// - [b]: Right [TargetBlocker].
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+target_blocker_cmp(a: TargetBlocker, b: TargetBlocker) -> int {
+  // Field-by-field order as Rust's derived `Ord`: target, backend, stage rank, feature, then required mode.
+  c1 = str_cmp_bytes(a.target, b.target);
+  if c1 != 0 { c1 } else {
+    c2 = str_cmp_bytes(a.backend, b.backend);
+    if c2 != 0 { c2 } else {
+      ra = target_blocker_stage_rank(a.stage);
+      rb = target_blocker_stage_rank(b.stage);
+      if ra != rb { if ra < rb then -1 else 1 } else {
+        c3 = str_cmp_bytes(a.unsupported_feature, b.unsupported_feature);
+        if c3 != 0 { c3 } else {
+          match a.required_mode {
+            // `#none` sorts before any required mode, as `None < Some(_)` in Rust.
+            #none -> match b.required_mode { #none -> 0, _ -> -1 },
+            ma -> match b.required_mode { #none -> 1, mb -> str_cmp_bytes(ma, mb) },
+          }
+        }
+      }
+    }
+  }
+}

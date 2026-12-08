@@ -1,0 +1,350 @@
+//! Checked narrowing conversions, lossless constructors, and bit-bounded exponentiation for [Int].
+//!
+//! Mirrors `crates/zed-num/src/int/convert.rs` 1-to-1, including `A1-08` overflow-safe `pow_min_result_bits`,
+//! checked squaring (`pow_squaring_checked`), and every exact `to_{i,u}{8,16,32,64,128}` /
+//! `from_{i,u}{8,16,32,64,128}` conversion.
+
+import num.error.{NumError};
+
+import num.int.{
+  Int,
+  int_as_small,
+  int_bit_len,
+  int_from_zed,
+  int_is_negative,
+  int_is_odd,
+  int_is_zero,
+  int_mul,
+  int_one,
+  int_to_zed,
+  int_zero,
+};
+
+/// Maximum unsigned 64-bit integer ($2^{64} - 1$).
+U64_MAX = shl(1, 64) - 1;
+
+/// Minimum signed 128-bit integer ($-2^{127}$).
+I128_MIN = -shl(1, 127);
+
+/// Maximum signed 128-bit integer ($2^{127} - 1$).
+I128_MAX = shl(1, 127) - 1;
+
+/// Maximum unsigned 128-bit integer ($2^{128} - 1$).
+U128_MAX = shl(1, 128) - 1;
+
+/// Exact lower bound $1 + (b - 1) \cdot e$ on $\text{bit\_len}(|\text{base}|^{\text{exp}})$.
+///
+/// Mirrors `crates/zed-num/src/int/convert.rs::pow_min_result_bits` (`A1-08`). Returns `#none` when the lower
+/// bound overflows `u64` ($> 2^{64} - 1$).
+///
+/// ## Params
+/// - [base_bits]: Bit length of $|base|$ (`base_bits >= 2`).
+/// - [exp]: Positive `u64` exponent (`exp >= 1`).
+///
+/// ## Returns
+/// Lower bound in $[1, 2^{64} - 1]$, or `#none` on `u64` overflow.
+pow_min_result_bits(base_bits: int, exp: int) -> int | #none {
+  step = max(base_bits - 1, 1);
+  prod = step * exp;
+  if prod > U64_MAX { #none } else {
+    total = prod + 1;
+    if total > U64_MAX then #none else total
+  }
+}
+
+/// Bounded binary exponentiation by squaring for any `u64` exponent (`A1-08`).
+///
+/// Aborts with `#exponentOverflow(max_bits:)` as soon as either the running accumulator or squared base
+/// exceeds [max_bits] bits.
+///
+/// ## Params
+/// - [base]: Exact integer base.
+/// - [exp]: Non-negative `u64` exponent.
+/// - [max_bits]: Maximum allowed result bit width.
+///
+/// ## Returns
+/// Exact power $base^{exp}$, or `#exponentOverflow(max_bits:)`.
+///
+/// ## Fails
+/// - [#exponentOverflow]: Raised when intermediate or final bit length exceeds [max_bits].
+pow_squaring_checked(base: Int, exp: int, max_bits: int) -> Int | NumError {
+  st = loop {
+    initial .acc = int_one();
+    initial cur = base;
+    initial e = exp;
+    initial .overflowed = false;
+    while e > 0 && !overflowed;
+    // Multiply accumulator when the current low exponent bit is set.
+    mul_step = if bitAnd(e, 1) != 0 {
+      next_acc = int_mul(acc, cur);
+      if int_bit_len(next_acc) > max_bits {
+        .acc = next_acc;
+        .bad = true;
+      } else {
+        .acc = next_acc;
+        .bad = false;
+      }
+    } else {
+      .acc = acc;
+      .bad = false;
+    };
+    acc' = mul_step.acc;
+    if mul_step.bad {
+      overflowed' = true;
+    } else {
+      next_e = shr(e, 1);
+      e' = next_e;
+      if next_e > 0 {
+        next_cur = int_mul(cur, cur);
+        if int_bit_len(next_cur) > max_bits {
+          overflowed' = true;
+        } else {
+          cur' = next_cur;
+        };
+      };
+    };
+  };
+  if st.overflowed then #exponentOverflow(max_bits) else st.acc
+}
+
+/// Exact integer power $base^{exp}$ with explicit negative-exponent and bit-width checks.
+///
+/// Mirrors `crates/zed-num/src/int/convert.rs::int_pow_checked` across all edge cases: negative exponents,
+/// `0^0 == 1`, `max_bits == 0`, bases `0`/`1`/`-1`, exponents exceeding `u64::MAX`, and pre-allocation
+/// bit-width refusal.
+///
+/// ## Params
+/// - [base]: Exact integer base.
+/// - [exp]: Exact arbitrary-precision exponent.
+/// - [max_bits]: Maximum allowed result bit width.
+///
+/// ## Returns
+/// Exact canonical [Int] power, or [NumError].
+///
+/// ## Fails
+/// - [#negativeExponent]: Raised when $exp < 0$.
+/// - [#exponentOverflow]: Raised when result bit width exceeds [max_bits].
+int_pow_checked(base: Int, exp: Int, max_bits: int) -> Int | NumError {
+  if int_is_negative(exp) { #negativeExponent } else if int_is_zero(exp) {
+    if max_bits == 0 then #exponentOverflow(max_bits) else int_one()
+  } else {
+    // Fast-path trivial bases `0`, `1`, and `-1` before inspecting large exponents.
+    small_b = int_as_small(base);
+    trivial = match small_b {
+      #none -> #notTrivial,
+      v -> if v == 0 { #done(int_zero()) } else if v == 1 {
+        if max_bits == 0 then #overflow else #done(int_one())
+      } else if v == -1 {
+        if max_bits == 0 { #overflow } else { #done(int_from_zed(if int_is_odd(exp) then -1 else 1)) }
+      } else { #notTrivial },
+    };
+    match trivial {
+      #done(val) -> val,
+      #overflow -> #exponentOverflow(max_bits),
+      #notTrivial -> {
+        match int_to_u64(exp) {
+          #none -> #exponentOverflow(max_bits),
+          e -> {
+            min_b = pow_min_result_bits(int_bit_len(base), e);
+            too_big = match min_b { #none -> true, b -> b > max_bits };
+            if too_big { #exponentOverflow(max_bits) } else { pow_squaring_checked(base, e, max_bits) }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Checks whether [x] lies within the closed signed/unsigned bounds `[lo, hi]`.
+///
+/// ## Params
+/// - [x]: Exact [Int] value to narrow.
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound.
+///
+/// ## Returns
+/// Narrowed `int` value if in range, or `#none`.
+local narrow_range(x: Int, lo: int, hi: int) -> int | #none {
+  v = int_to_zed(x);
+  if v >= lo && v <= hi then v else #none
+}
+
+/// Exact conversion to `i8` ($[-128, 127]$) if in range.
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// Narrowed `int` in `[-128, 127]` or `#none`.
+int_to_i8(x: Int) -> int | #none = narrow_range(x, -128, 127);
+
+/// Exact conversion to `i16` ($[-32768, 32767]$) if in range.
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// Narrowed `int` in `[-32768, 32767]` or `#none`.
+int_to_i16(x: Int) -> int | #none = narrow_range(x, -32768, 32767);
+
+/// Exact conversion to `i32` ($[-2^{31}, 2^{31} - 1]$) if in range.
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// Narrowed `int` in `[-2147483648, 2147483647]` or `#none`.
+int_to_i32(x: Int) -> int | #none = narrow_range(x, -2147483648, 2147483647);
+
+/// Exact conversion to `i64` ($[-2^{63}, 2^{63} - 1]$) if in range.
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// Inline `i64` value or `#none`.
+int_to_i64(x: Int) -> int | #none = int_as_small(x);
+
+/// Exact conversion to `i128` ($[-2^{127}, 2^{127} - 1]$) if in range.
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// Narrowed `i128` value or `#none`.
+int_to_i128(x: Int) -> int | #none = narrow_range(x, I128_MIN, I128_MAX);
+
+/// Exact conversion to `u8` ($[0, 255]$) if in range.
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// Narrowed `u8` value or `#none`.
+int_to_u8(x: Int) -> int | #none = narrow_range(x, 0, 255);
+
+/// Exact conversion to `u16` ($[0, 65535]$) if in range.
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// Narrowed `u16` value or `#none`.
+int_to_u16(x: Int) -> int | #none = narrow_range(x, 0, 65535);
+
+/// Exact conversion to `u32` ($[0, 2^{32} - 1]$) if in range.
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// Narrowed `u32` value or `#none`.
+int_to_u32(x: Int) -> int | #none = narrow_range(x, 0, 4294967295);
+
+/// Exact conversion to `u64` ($[0, 2^{64} - 1]$) if in range.
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// Narrowed `u64` value or `#none`.
+int_to_u64(x: Int) -> int | #none = narrow_range(x, 0, U64_MAX);
+
+/// Exact conversion to `u128` ($[0, 2^{128} - 1]$) if in range.
+///
+/// ## Params
+/// - [x]: Exact [Int] value.
+///
+/// ## Returns
+/// Narrowed `u128` value or `#none`.
+int_to_u128(x: Int) -> int | #none = narrow_range(x, 0, U128_MAX);
+
+/// Constructs an [Int] from a signed 8-bit integer.
+///
+/// ## Params
+/// - [v]: Signed integer value.
+///
+/// ## Returns
+/// Canonical [Int].
+int_from_i8(v: int) -> Int = int_from_zed(v);
+
+/// Constructs an [Int] from a signed 16-bit integer.
+///
+/// ## Params
+/// - [v]: Signed integer value.
+///
+/// ## Returns
+/// Canonical [Int].
+int_from_i16(v: int) -> Int = int_from_zed(v);
+
+/// Constructs an [Int] from a signed 32-bit integer.
+///
+/// ## Params
+/// - [v]: Signed integer value.
+///
+/// ## Returns
+/// Canonical [Int].
+int_from_i32(v: int) -> Int = int_from_zed(v);
+
+/// Constructs an [Int] from a signed 64-bit integer.
+///
+/// ## Params
+/// - [v]: Signed 64-bit integer value.
+///
+/// ## Returns
+/// Canonical [Int].
+int_from_i64(v: int) -> Int = int_from_zed(v);
+
+/// Constructs an [Int] from a signed 128-bit integer.
+///
+/// ## Params
+/// - [v]: Signed 128-bit integer value.
+///
+/// ## Returns
+/// Canonical [Int] (normalized to inline `i64` when in range).
+int_from_i128(v: int) -> Int = int_from_zed(v);
+
+/// Constructs an [Int] from an unsigned 8-bit integer.
+///
+/// ## Params
+/// - [v]: Unsigned 8-bit integer value.
+///
+/// ## Returns
+/// Canonical [Int].
+int_from_u8(v: int) -> Int = int_from_zed(v);
+
+/// Constructs an [Int] from an unsigned 16-bit integer.
+///
+/// ## Params
+/// - [v]: Unsigned 16-bit integer value.
+///
+/// ## Returns
+/// Canonical [Int].
+int_from_u16(v: int) -> Int = int_from_zed(v);
+
+/// Constructs an [Int] from an unsigned 32-bit integer.
+///
+/// ## Params
+/// - [v]: Unsigned 32-bit integer value.
+///
+/// ## Returns
+/// Canonical [Int].
+int_from_u32(v: int) -> Int = int_from_zed(v);
+
+/// Constructs an [Int] from an unsigned 64-bit integer.
+///
+/// ## Params
+/// - [v]: Unsigned 64-bit integer value.
+///
+/// ## Returns
+/// Canonical [Int] (normalized to inline `i64` when $\le 2^{63} - 1$).
+int_from_u64(v: int) -> Int = int_from_zed(v);
+
+/// Constructs an [Int] from an unsigned 128-bit integer.
+///
+/// ## Params
+/// - [v]: Unsigned 128-bit integer value.
+///
+/// ## Returns
+/// Canonical [Int].
+int_from_u128(v: int) -> Int = int_from_zed(v);

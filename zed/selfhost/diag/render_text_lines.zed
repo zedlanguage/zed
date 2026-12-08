@@ -1,0 +1,401 @@
+//! Source-line snippet, underline caret, and long-line window rendering helpers for plain-text and ANSI
+//! diagnostic output.
+//!
+//! Companion to `diag.render_text`, mirroring the line-group and windowing machinery of
+//! `crates/zed-diag/src/render_text.rs` 1-to-1.
+
+import diag.model.{Label, Severity, label_style};
+
+import diag.render_events.{
+  LineEvent,
+  ResolvedLabel,
+  collect_label_events,
+  label_line_byte_span,
+  resolve_label,
+};
+
+import diag.render_sections.{Palette, format_line_col, palette_severity_color};
+
+import diag.sanitize.{
+  MAX_LINE_WINDOW_BYTES,
+  SanitizedWindow,
+  build_source_window,
+  decimal_digits,
+  sanitize_inline,
+  window_contains_label_focus,
+  window_span_pad_and_width,
+};
+
+import span.source_file.{SourceFile};
+
+import span.types.{LineCol};
+
+import diag.text_util.{diag_int_dec, pad_left, repeat_str, str_slice_bytes};
+
+/// Line-local underline span metadata for rendering one source line's caret rows.
+///
+/// ## Fields
+/// - [label_idx]: Index into the resolved labels array.
+/// - [b_start]: Line-relative start byte offset.
+/// - [b_end]: Line-relative end byte offset.
+/// - [focus]: Line-relative focus byte offset for long-line windowing.
+/// - [show_msg]: Whether to append the label's explanatory message on this line.
+struct LineSpan { label_idx: int, b_start: int, b_end: int, focus: int, show_msg: bool }
+
+/// Compares two [LineSpan] values for long-line window sorting (`by_focus` or in-window order).
+///
+/// ## Params
+/// - [a]: Left [LineSpan].
+/// - [b]: Right [LineSpan].
+/// - [resolved]: Resolved labels array for primary-flag lookup.
+/// - [by_focus]: When `true`, compares `focus` first; otherwise compares `!primary` first.
+///
+/// ## Returns
+/// `true` iff [a] sorts strictly after [b].
+local line_span_after(a: LineSpan, b: LineSpan, resolved: [ResolvedLabel], by_focus: bool) -> bool {
+  pa = match resolved[a.label_idx] { #outOfBounds -> false, r -> r.label.primary };
+  pb = match resolved[b.label_idx] { #outOfBounds -> false, r -> r.label.primary };
+  if by_focus && a.focus != b.focus { a.focus > b.focus } else if pa != pb { !pa } else if a.b_start
+    != b.b_start { a.b_start > b.b_start } else if a.b_end != b.b_end { a.b_end > b.b_end } else {
+    a.label_idx > b.label_idx
+  }
+}
+
+/// Iterative merge sort for [LineSpan] arrays (parameterized by [by_focus]).
+///
+/// ## Params
+/// - [spans]: Input [LineSpan] array.
+/// - [resolved]: Resolved labels array.
+/// - [by_focus]: Sort key selector.
+///
+/// ## Returns
+/// Sorted [LineSpan] array.
+local sort_line_spans(spans: [LineSpan], resolved: [ResolvedLabel], by_focus: bool) -> [LineSpan] {
+  n = spans.len;
+  if n <= 1 { spans } else {
+    def = LineSpan(label_idx: 0, b_start: 0, b_end: 0, focus: 0, show_msg: false);
+    loop {
+      initial .cur = spans;
+      initial width = 1;
+      while width < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [LineSpan] = [];
+        while start < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        merged = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> def);
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> def);
+            i' = i + 1;
+          } else {
+            ai = cur[i] else #outOfBounds -> def;
+            bj = cur[j] else #outOfBounds -> def;
+            if line_span_after(ai, bj, resolved, by_focus) {
+              acc' = acc.push(bj);
+              j' = j + 1;
+            } else {
+              acc' = acc.push(ai);
+              i' = i + 1;
+            };
+          };
+        }.acc;
+        out' = merged;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Renders one bounded source snippet [win] and its underline caret rows.
+///
+/// ## Params
+/// - [severity]: Diagnostic [Severity].
+/// - [line_no]: One-based line number.
+/// - [gutter_w]: Gutter column width (`>= 2`).
+/// - [win]: Sanitized bounded [SanitizedWindow].
+/// - [resolved]: Resolved labels for this file.
+/// - [spans]: In-window [LineSpan] rows to underline.
+/// - [p]: Active [Palette].
+///
+/// ## Returns
+/// Rendered source line plus underline rows.
+local render_window_with_underlines(
+  severity: Severity,
+  line_no: int,
+  gutter_w: int,
+  win: SanitizedWindow,
+  resolved: [ResolvedLabel],
+  spans: [LineSpan],
+  p: Palette,
+) -> Utf8String {
+  src_row = p.gutter
+    ++ pad_left(diag_int_dec(line_no), gutter_w)
+    ++ " |"
+    ++ p.reset
+    ++ " "
+    ++ win.rendered
+    ++ "\n";
+  blank_gutter = repeat_str(" ", gutter_w) ++ " " ++ p.gutter ++ "|" ++ p.reset ++ " ";
+  loop i {
+    initial .out = src_row;
+    while i < spans.len;
+    row = match spans[i] {
+      #outOfBounds -> "",
+      sp -> match resolved[sp.label_idx] {
+        #outOfBounds -> "",
+        r -> {
+          pw = window_span_pad_and_width(win, sp.b_start, sp.b_end);
+          mk = match label_style(r.label) {
+            #primary -> {
+              .ch = "^";
+              .col = palette_severity_color(p, severity);
+            },
+            #secondary -> {
+              .ch = "-";
+              .col = p.secondary;
+            },
+          };
+          msg = if sp.show_msg && r.label.message.byte_len > 0 {
+            " " ++ sanitize_inline(r.label.message)
+          } else { "" };
+          blank_gutter
+            ++ repeat_str(" ", pw.pad)
+            ++ mk.col
+            ++ repeat_str(mk.ch, pw.width)
+            ++ msg
+            ++ p.reset
+            ++ "\n"
+        },
+      },
+    };
+    out' = out ++ row;
+  }.out
+}
+
+/// Partitions long-line labels into non-clamping bounded windows (`C1-01`/`A1-17`).
+///
+/// ## Params
+/// - [severity]: Diagnostic [Severity].
+/// - [raw_line]: Full unwindowed source line (`> MAX_LINE_WINDOW_BYTES`).
+/// - [line_no]: One-based line number.
+/// - [gutter_w]: Gutter column width.
+/// - [resolved]: Resolved labels array.
+/// - [spans]: Unsorted [LineSpan] list for [line_no].
+/// - [p]: Active [Palette].
+///
+/// ## Returns
+/// Rendered window snippets and underlines for all labels on [line_no].
+local render_long_line_windows(
+  severity: Severity,
+  raw_line: Utf8String,
+  line_no: int,
+  gutter_w: int,
+  resolved: [ResolvedLabel],
+  spans: [LineSpan],
+  p: Palette,
+) -> Utf8String {
+  by_focus = sort_line_spans(spans, resolved, true);
+  def = LineSpan(label_idx: 0, b_start: 0, b_end: 0, focus: 0, show_msg: false);
+  loop {
+    initial i = 0;
+    initial .out = "";
+    while i < by_focus.len;
+    first = by_focus[i] else #outOfBounds -> def;
+    win = build_source_window(raw_line, first.focus);
+    group_end = loop {
+      initial .j = i + 1;
+      while j < by_focus.len
+        && window_contains_label_focus(
+          win,
+          (by_focus[j] else #outOfBounds -> def).b_start,
+          (by_focus[j] else #outOfBounds -> def).b_end,
+          (by_focus[j] else #outOfBounds -> def).focus,
+          raw_line.byte_len,
+        );
+      j' = j + 1;
+    }.j;
+    grp = by_focus.slice(i, group_end);
+    ordered_grp = if grp.len > 1 then sort_line_spans(grp, resolved, false) else grp;
+    out' = out ++ render_window_with_underlines(severity, line_no, gutter_w, win, resolved, ordered_grp, p);
+    i' = group_end;
+  }.out
+}
+
+/// Renders one source line and all labels attached to it via short-line or long-line windowing.
+///
+/// ## Params
+/// - [severity]: Diagnostic [Severity].
+/// - [file]: Owning [SourceFile].
+/// - [line_no]: One-based line number.
+/// - [gutter_w]: Gutter column width.
+/// - [resolved]: Resolved labels array.
+/// - [line_events]: Events scheduled for [line_no].
+/// - [p]: Active [Palette].
+///
+/// ## Returns
+/// Rendered snippet and underline text for [line_no].
+local render_source_line(
+  severity: Severity,
+  file: SourceFile,
+  line_no: int,
+  gutter_w: int,
+  resolved: [ResolvedLabel],
+  line_events: [LineEvent],
+  p: Palette,
+) -> Utf8String {
+  rng = match file.lines.line_byte_range(file.text, line_no) {
+    #none -> {
+      .s = 0;
+      .e = 0;
+    },
+    (rs, re) -> {
+      .s = rs;
+      .e = re;
+    },
+  };
+  raw_line = str_slice_bytes(file.text, rng.s, rng.e);
+  spans = loop i {
+    initial .out: [LineSpan] = [];
+    while i < line_events.len;
+    next_out = match line_events[i] {
+      #outOfBounds -> out,
+      ev -> match resolved[ev.label_idx] {
+        #outOfBounds -> out,
+        r -> {
+          ls = label_line_byte_span(r, line_no, rng.s, raw_line.byte_len);
+          focus = if r.multiline && line_no == r.end_line then ls.b_end else ls.b_start;
+          out.push(
+            LineSpan(
+              label_idx: ev.label_idx,
+              b_start: ls.b_start,
+              b_end: ls.b_end,
+              focus:,
+              show_msg: ls.show_msg,
+            ),
+          )
+        },
+      },
+    };
+    out' = next_out;
+  }.out;
+  if raw_line.byte_len <= MAX_LINE_WINDOW_BYTES {
+    win = build_source_window(raw_line, 0);
+    render_window_with_underlines(severity, line_no, gutter_w, win, resolved, spans, p)
+  } else { render_long_line_windows(severity, raw_line, line_no, gutter_w, resolved, spans, p) }
+}
+
+/// Computes the gutter width and header `--> file:line:col` line for a resolved file group.
+///
+/// ## Params
+/// - [resolved]: Resolved labels belonging to [file].
+/// - [file]: Owning [SourceFile].
+/// - [p]: Active [Palette].
+///
+/// ## Returns
+/// Record `{ gutter_w, header }` for [render_file_label_group].
+local build_file_group_header(resolved: [ResolvedLabel], file: SourceFile, p: Palette) -> {
+  gutter_w: int,
+  header: Utf8String,
+} {
+  max_line = loop i {
+    initial .m = 1;
+    while i < resolved.len;
+    cand = match resolved[i] { #outOfBounds -> m, r -> max(m, r.end_line) };
+    m' = cand;
+  }.m;
+  .gutter_w = max(decimal_digits(max_line), 2);
+  // Header arrow targets the first primary label, or the earliest label if none is primary.
+  header_loc = loop i {
+    initial .loc = match resolved[0] { #outOfBounds -> LineCol(line: 1, col: 1), r -> r.start };
+    initial found_prim = false;
+    while i < resolved.len && !found_prim;
+    step = match resolved[i] {
+      #outOfBounds -> {
+        .loc = loc;
+        .found = found_prim;
+      },
+      r -> if r.label.primary {
+        .loc = r.start;
+        .found = true;
+      } else {
+        .loc = loc;
+        .found = found_prim;
+      },
+    };
+    loc' = step.loc;
+    found_prim' = step.found;
+  }.loc;
+  .header = repeat_str(" ", gutter_w)
+    ++ p.gutter
+    ++ "-->"
+    ++ p.reset
+    ++ " "
+    ++ sanitize_inline(file.name)
+    ++ ":"
+    ++ format_line_col(header_loc)
+    ++ "\n";
+}
+
+/// Renders all labels belonging to one [SourceFile] group with gutter arrows and omission gaps.
+///
+/// ## Params
+/// - [severity]: Diagnostic [Severity].
+/// - [labels]: Sorted [Label] group sharing one `FileId`.
+/// - [file]: Owning [SourceFile].
+/// - [p]: Active [Palette].
+///
+/// ## Returns
+/// Rendered file snippet section.
+render_file_label_group(severity: Severity, labels: [Label], file: SourceFile, p: Palette) -> Utf8String {
+  resolved = loop i {
+    initial .out: [ResolvedLabel] = [];
+    while i < labels.len;
+    next_out = match labels[i] { #outOfBounds -> out, lbl -> out.push(resolve_label(lbl, file)) };
+    out' = next_out;
+  }.out;
+  hdr = build_file_group_header(resolved, file, p);
+  events = collect_label_events(resolved);
+  def_ev = LineEvent(line_no: 0, label_idx: 0);
+  loop {
+    initial i = 0;
+    initial has_prev = false;
+    initial prev_line = 0;
+    initial .out = hdr.header;
+    while i < events.len;
+    line_no = (events[i] else #outOfBounds -> def_ev).line_no;
+    grp_end = loop {
+      initial .j = i + 1;
+      while j < events.len && (events[j] else #outOfBounds -> def_ev).line_no == line_no;
+      j' = j + 1;
+    }.j;
+    gap = if has_prev && line_no > prev_line + 1 {
+      skipped = line_no - prev_line - 1;
+      suffix = if skipped == 1 then "" else "s";
+      repeat_str(" ", hdr.gutter_w)
+        ++ " "
+        ++ p.gutter
+        ++ "..."
+        ++ p.reset
+        ++ " ("
+        ++ diag_int_dec(skipped)
+        ++ " line"
+        ++ suffix
+        ++ " omitted)\n"
+    } else { "" };
+    chunk = render_source_line(severity, file, line_no, hdr.gutter_w, resolved, events.slice(i, grp_end), p);
+    out' = out ++ gap ++ chunk;
+    has_prev' = true;
+    prev_line' = line_no;
+    i' = grp_end;
+  }.out
+}

@@ -1,0 +1,396 @@
+//! Machine-applicable verified surface repair edits and typed patch errors.
+//!
+//! Mirrors `crates/zed-diag/src/repair.rs` 1-to-1: the closed 7-tier [RepairSafety] lattice
+//! (`design/04-07 §4.3`), typed [DiagError] validation variants, [TextEdit], legacy [Repair], [RepairOption],
+//! and non-mutating verified patching (`repair_apply`) in `O(n + e log e)`.
+
+import span.types.{FileId, Span, span_synthetic};
+
+import span.utf8.{is_char_boundary};
+
+import diag.text_util.{str_cmp_bytes, str_slice_bytes, str_trim};
+
+/// Closed 7-variant semantic safety classification for verified surface repairs (`design/04-07 §4.3`).
+///
+/// Ordered from least invasive (`#formatOnly`) to most invasive (`#proofWaiver`).
+///
+/// ## Variants
+/// - [#formatOnly]: Whitespace, canonical layout, encoding hygiene, or punctuation only.
+/// - [#behaviorPreserving]: Preserves runtime behavior identically for every accepted input.
+/// - [#localControlOrFallback]: Adds local error handling or runtime guard without changing exported types.
+/// - [#apiChanging]: Modifies an exported function signature, struct field, or return union.
+/// - [#capabilityOrTargetChanging]: Alters manifest capabilities, port signatures, or target requirements.
+/// - [#precisionOrOrderRelaxing]: Opts into bounded approximation, unordered reduction, or quantized types.
+/// - [#proofWaiver]: Introduces an explicit unchecked assumption site (rejected under `--strict`).
+type RepairSafety = #formatOnly
+  | #behaviorPreserving
+  | #localControlOrFallback
+  | #apiChanging
+  | #capabilityOrTargetChanging
+  | #precisionOrOrderRelaxing
+  | #proofWaiver;
+
+/// Typed errors returned when validating or applying [RepairOption] edits.
+///
+/// ## Variants
+/// - [#fileMismatch]: Edit targets a different [FileId] than the patched source.
+/// - [#invertedSpan]: Edit span has `start > end`.
+/// - [#outOfBounds]: Edit span end exceeds source byte length.
+/// - [#invalidCharBoundary]: Edit span starts or ends inside a multi-byte UTF-8 scalar.
+/// - [#overlappingEdits]: Two sorted edits in one repair option overlap.
+type DiagError = #fileMismatch(FileId, FileId)
+  | #invertedSpan(Span)
+  | #outOfBounds(Span, int)
+  | #invalidCharBoundary(Span)
+  | #overlappingEdits(Span, Span);
+
+/// Single machine-applicable text edit replacing [span] with [replacement].
+///
+/// ## Fields
+/// - [span]: Source byte span to replace.
+/// - [replacement]: Replacement UTF-8 text.
+struct TextEdit { span: Span, replacement: Utf8String }
+
+/// Single-span candidate repair edit (backwards-compatible shorthand for [RepairOption]).
+///
+/// ## Fields
+/// - [span]: Span replaced by [replacement].
+/// - [replacement]: Replacement source text.
+/// - [description]: Human-readable description of the repair.
+struct Repair { span: Span, replacement: Utf8String, description: Utf8String }
+
+/// Candidate machine-applicable surface repair consisting of one or more verified edits.
+///
+/// ## Fields
+/// - [description]: Plain-English description of the repair action.
+/// - [edits]: Non-overlapping text edits applied together.
+/// - [safety]: Normative semantic safety tier (`design/04-07 §4.3`).
+struct RepairOption { description: Utf8String, edits: [TextEdit], safety: RepairSafety }
+
+/// Returns all seven closed [RepairSafety] variants ordered from safest to riskiest.
+///
+/// ## Returns
+/// 7-element array covering every [RepairSafety] tier.
+repair_safety_all() -> [RepairSafety] = [
+  #formatOnly,
+  #behaviorPreserving,
+  #localControlOrFallback,
+  #apiChanging,
+  #capabilityOrTargetChanging,
+  #precisionOrOrderRelaxing,
+  #proofWaiver,
+];
+
+/// Returns the integer rank `0..=6` of [s] matching `Ord for RepairSafety`.
+///
+/// ## Params
+/// - [s]: [RepairSafety] tier.
+///
+/// ## Returns
+/// Integer rank in `0..=6`.
+repair_safety_rank(s: RepairSafety) -> int = match s {
+  #formatOnly -> 0,
+  #behaviorPreserving -> 1,
+  #localControlOrFallback -> 2,
+  #apiChanging -> 3,
+  #capabilityOrTargetChanging -> 4,
+  #precisionOrOrderRelaxing -> 5,
+  #proofWaiver -> 6,
+};
+
+/// Returns `true` when [a] is at most as invasive as [b] (`a <= b`).
+///
+/// ## Params
+/// - [a]: Left [RepairSafety] tier.
+/// - [b]: Maximum allowed [RepairSafety] tier.
+///
+/// ## Returns
+/// `true` iff `rank(a) <= rank(b)`.
+repair_safety_le(a: RepairSafety, b: RepairSafety) -> bool = repair_safety_rank(a) <= repair_safety_rank(b);
+
+/// Returns the canonical kebab-case identifier used in JSON and CLI output.
+///
+/// ## Params
+/// - [s]: [RepairSafety] tier.
+///
+/// ## Returns
+/// Canonical kebab-case `Utf8String`.
+repair_safety_as_str(s: RepairSafety) -> Utf8String = match s {
+  #formatOnly -> "format-only",
+  #behaviorPreserving -> "behavior-preserving",
+  #localControlOrFallback -> "local-control-or-fallback",
+  #apiChanging -> "api-changing",
+  #capabilityOrTargetChanging -> "capability-or-target-changing",
+  #precisionOrOrderRelaxing -> "precision-or-order-relaxing",
+  #proofWaiver -> "proof-waiver",
+};
+
+/// Returns a concise human-readable summary of safety tier [s].
+///
+/// ## Params
+/// - [s]: [RepairSafety] tier.
+///
+/// ## Returns
+/// Human-readable description matching `crates/zed-diag/src/repair.rs`.
+repair_safety_description(s: RepairSafety) -> Utf8String = match s {
+  #formatOnly -> "formatting or syntactic punctuation only",
+  #behaviorPreserving -> "preserves runtime behavior on all accepted inputs",
+  #localControlOrFallback -> "adds local fallback or guard without API changes",
+  #apiChanging -> "changes a declared or exported signature/type",
+  #capabilityOrTargetChanging -> "changes capability grants, ports, or target mode",
+  #precisionOrOrderRelaxing -> "relaxes numeric precision or reduction order",
+  #proofWaiver -> "introduces an unchecked assumption site",
+};
+
+/// Parses a [RepairSafety] tier from kebab-case, snake_case, or PascalCase text.
+///
+/// ## Params
+/// - [raw]: Input string (surrounding Unicode whitespace is trimmed).
+///
+/// ## Returns
+/// Parsed [RepairSafety], or `#none` when unrecognized.
+repair_safety_parse(raw: Utf8String) -> RepairSafety | #none {
+  t = str_trim(raw);
+  if t == "format-only" || t == "format_only" || t == "FormatOnly" { #formatOnly } else if t
+    == "behavior-preserving"
+    || t == "behavior_preserving"
+    || t == "BehaviorPreserving" { #behaviorPreserving } else if t == "local-control-or-fallback"
+    || t == "local_control_or_fallback"
+    || t == "LocalControlOrFallback" { #localControlOrFallback } else if t == "api-changing"
+    || t == "api_changing"
+    || t == "ApiChanging" { #apiChanging } else if t == "capability-or-target-changing"
+    || t == "capability_or_target_changing"
+    || t == "CapabilityOrTargetChanging" { #capabilityOrTargetChanging } else if t
+    == "precision-or-order-relaxing"
+    || t == "precision_or_order_relaxing"
+    || t == "PrecisionOrOrderRelaxing" { #precisionOrOrderRelaxing } else if t == "proof-waiver"
+    || t == "proof_waiver"
+    || t == "ProofWaiver" { #proofWaiver } else { #none }
+}
+
+/// Creates a [RepairOption] with one replacement edit (defaulting to `#behaviorPreserving`).
+///
+/// ## Params
+/// - [span]: Source byte span to replace.
+/// - [replacement]: Replacement UTF-8 string.
+/// - [description]: Human-readable action description.
+///
+/// ## Returns
+/// Single-edit [RepairOption].
+repair_single(span: Span, replacement: Utf8String, description: Utf8String) -> RepairOption = RepairOption(
+  description:,
+  edits: [TextEdit(span:, replacement:)],
+  safety: #behaviorPreserving,
+);
+
+/// Creates a coordinated multi-edit [RepairOption] (defaulting to `#behaviorPreserving`).
+///
+/// ## Params
+/// - [description]: Human-readable action description.
+/// - [edits]: List of coordinated [TextEdit] replacements.
+///
+/// ## Returns
+/// Multi-edit [RepairOption].
+repair_multi(description: Utf8String, edits: [TextEdit]) -> RepairOption = RepairOption(
+  description:,
+  edits:,
+  safety: #behaviorPreserving,
+);
+
+/// Converts a legacy single-span [Repair] into a [RepairOption].
+///
+/// ## Params
+/// - [r]: Legacy [Repair] record.
+///
+/// ## Returns
+/// Equivalent single-edit [RepairOption].
+repair_from_legacy(r: Repair) -> RepairOption = repair_single(r.span, r.replacement, r.description);
+
+/// Attaches an explicit [RepairSafety] tier to [opt].
+///
+/// ## Params
+/// - [opt]: Repair option to classify.
+/// - [safety]: Explicit [RepairSafety] tier.
+///
+/// ## Returns
+/// Updated [RepairOption].
+repair_with_safety(opt: RepairOption, safety: RepairSafety) -> RepairOption = opt with { safety = safety };
+
+/// Returns `true` iff [opt] carries at least one machine-applicable edit (`A1-19`).
+///
+/// ## Params
+/// - [opt]: Repair option to inspect.
+///
+/// ## Returns
+/// `true` iff `opt.edits.len > 0`.
+repair_is_machine_applicable(opt: RepairOption) -> bool = opt.edits.len > 0;
+
+/// Compares two [TextEdit] items by `(span.start, span.end)` ascending.
+///
+/// ## Params
+/// - [a]: Left [TextEdit].
+/// - [b]: Right [TextEdit].
+///
+/// ## Returns
+/// `true` iff [a] sorts strictly after [b].
+local edit_after_by_pos(a: TextEdit, b: TextEdit) -> bool = a.span.start.raw > b.span.start.raw
+  || a.span.start.raw == b.span.start.raw && a.span.end.raw > b.span.end.raw;
+
+/// Sorts [edits] stably by `(span.start, span.end)` in `O(e log e)` via iterative merge sort.
+///
+/// ## Params
+/// - [edits]: Unsorted array of [TextEdit] items.
+///
+/// ## Returns
+/// Sorted array of [TextEdit] items.
+local sort_edits_by_pos(edits: [TextEdit]) -> [TextEdit] {
+  n = edits.len;
+  if n <= 1 { edits } else {
+    def = TextEdit(span: span_synthetic(), replacement: "");
+    loop {
+      initial .cur = edits;
+      initial width = 1;
+      while width < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [TextEdit] = [];
+        while start < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        merged = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> def);
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> def);
+            i' = i + 1;
+          } else {
+            ai = cur[i] else #outOfBounds -> def;
+            bj = cur[j] else #outOfBounds -> def;
+            if edit_after_by_pos(ai, bj) {
+              acc' = acc.push(bj);
+              j' = j + 1;
+            } else {
+              acc' = acc.push(ai);
+              i' = i + 1;
+            };
+          };
+        }.acc;
+        out' = merged;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Validates all edits in [opt] against [source] (for [file]) and returns patched text.
+///
+/// Mirrors `crates/zed-diag/src/repair.rs::RepairOption::apply` across every error check (`#fileMismatch`,
+/// `#invertedSpan`, `#outOfBounds`, `#invalidCharBoundary`, `#overlappingEdits`) in `O(n + e log e)` without
+/// mutating [source].
+///
+/// ## Params
+/// - [opt]: Verified [RepairOption] to apply.
+/// - [source]: Original UTF-8 source text.
+/// - [file]: Expected target [FileId].
+///
+/// ## Returns
+/// Patched UTF-8 source text, or typed [DiagError].
+///
+/// ## Fails
+/// - [#fileMismatch]: An edit targets a different file.
+/// - [#invertedSpan]: An edit has `start > end`.
+/// - [#outOfBounds]: An edit ends past `source.byte_len`.
+/// - [#invalidCharBoundary]: An edit splits a UTF-8 character.
+/// - [#overlappingEdits]: Two edits overlap.
+repair_apply(opt: RepairOption, source: Utf8String, file: FileId) -> Utf8String | DiagError {
+  if opt.edits.len == 0 { source } else {
+    ordered = sort_edits_by_pos(opt.edits);
+    def = TextEdit(span: span_synthetic(), replacement: "");
+    // Validate every sorted edit before constructing the output string.
+    val = loop i {
+      initial has_prev = false;
+      initial prev_span = def.span;
+      initial .err: DiagError | #none = #none;
+      while i < ordered.len && match err { #none -> true, _ -> false };
+      e = ordered[i] else #outOfBounds -> def;
+      s = e.span.start.raw;
+      end = e.span.end.raw;
+      if e.span.file.raw != file.raw {
+        err' = #fileMismatch(file, e.span.file);
+      } else if s > end {
+        err' = #invertedSpan(e.span);
+      } else if end > source.byte_len {
+        err' = #outOfBounds(e.span, source.byte_len);
+      } else if !is_char_boundary(source, s) || !is_char_boundary(source, end) {
+        err' = #invalidCharBoundary(e.span);
+      } else if has_prev && s < prev_span.end.raw {
+        err' = #overlappingEdits(prev_span, e.span);
+      } else {
+        has_prev' = true;
+        prev_span' = e.span;
+      };
+    }.err;
+    match val {
+      #none -> {
+        // Splice unchanged slices and replacements left-to-right in O(n).
+        st = loop i {
+          initial .cursor = 0;
+          initial .out = "";
+          while i < ordered.len;
+          e = ordered[i] else #outOfBounds -> def;
+          s = e.span.start.raw;
+          end = e.span.end.raw;
+          out' = out ++ str_slice_bytes(source, cursor, s) ++ e.replacement;
+          cursor' = end;
+        };
+        st.out ++ str_slice_bytes(source, st.cursor, source.byte_len)
+      },
+      err -> err,
+    }
+  }
+}
+
+/// Lexicographically compares two [RepairOption] records matching Rust's derived `Ord`.
+///
+/// ## Params
+/// - [a]: Left [RepairOption].
+/// - [b]: Right [RepairOption].
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+repair_option_cmp(a: RepairOption, b: RepairOption) -> int {
+  dc = str_cmp_bytes(a.description, b.description);
+  if dc != 0 { dc } else {
+    n = min(a.edits.len, b.edits.len);
+    def = TextEdit(span: span_synthetic(), replacement: "");
+    ec = loop i {
+      initial .ord = 0;
+      while i < n && ord == 0;
+      ea = a.edits[i] else #outOfBounds -> def;
+      eb = b.edits[i] else #outOfBounds -> def;
+      if ea.span.file.raw != eb.span.file.raw {
+        ord' = if ea.span.file.raw < eb.span.file.raw then -1 else 1;
+      } else if ea.span.start.raw != eb.span.start.raw {
+        ord' = if ea.span.start.raw < eb.span.start.raw then -1 else 1;
+      } else if ea.span.end.raw != eb.span.end.raw {
+        ord' = if ea.span.end.raw < eb.span.end.raw then -1 else 1;
+      } else {
+        ord' = str_cmp_bytes(ea.replacement, eb.replacement);
+      };
+    }.ord;
+    if ec != 0 { ec } else if a.edits.len != b.edits.len {
+      if a.edits.len < b.edits.len then -1 else 1
+    } else {
+      ra = repair_safety_rank(a.safety);
+      rb = repair_safety_rank(b.safety);
+      if ra < rb then -1 else if ra > rb then 1 else 0
+    }
+  }
+}

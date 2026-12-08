@@ -1,0 +1,233 @@
+//! Permanent diagnostic codes and closed verified repair-option builders for default-local/dot-exposed block
+//! syntax, brace-less `if..then..else`, loop single-mutation checks, and unused computed-value warnings.
+//!
+//! Mirrors `crates/zed-diag/src/dot_assign_repairs.rs` 1-to-1 across all 16 permanent code constants and all
+//! 9 repair builder functions.
+
+import diag.repair.{RepairOption, RepairSafety, TextEdit, repair_multi, repair_single, repair_with_safety};
+
+import span.types.{Span};
+
+/// Retired `local` keyword inside a block body.
+E_RETIRED_LOCAL_BINDING = "E_RETIRED_LOCAL_BINDING";
+
+/// Leading `.` exposure on a unit top-level declaration.
+E_TOP_LEVEL_DOT_BINDING = "E_TOP_LEVEL_DOT_BINDING";
+
+/// Leading `.` exposure inside a non-bindable or discarded block context.
+E_DOT_EXPOSED_UNBOUND_BLOCK = "E_DOT_EXPOSED_UNBOUND_BLOCK";
+
+/// Leading `.` applied to wildcard `_`.
+E_DOT_WILDCARD = "E_DOT_WILDCARD";
+
+/// Redundant inner `.` inside whole-group dot-exposed destructuring.
+E_REDUNDANT_DOT_EXPOSURE = "E_REDUNDANT_DOT_EXPOSURE";
+
+/// Whole-group dot shorthand containing only wildcards.
+E_EMPTY_DOT_EXPOSURE = "E_EMPTY_DOT_EXPOSURE";
+
+/// Leading `.` used in expression position instead of block-binding LHS.
+E_LEADING_DOT_EXPR = "E_LEADING_DOT_EXPR";
+
+/// Leading `.` applied to a next-state update (`x'`) or frame boundary.
+E_DOT_ON_STATE_UPDATE = "E_DOT_ON_STATE_UPDATE";
+
+/// Block mixes dot-exposed field bindings with a bare return expression.
+E_BLOCK_BARE_WITH_EXPOSED = "E_BLOCK_BARE_WITH_EXPOSED";
+
+/// Conditional or `match` branches expose mismatched dot-exposed field sets.
+E_BRANCH_EXPOSED_MISMATCH = "E_BRANCH_EXPOSED_MISMATCH";
+
+/// Loop-carried variable assigned more than once on a reachable iteration path.
+E_DUPLICATE_NEXT_STATE_ASSIGN = "E_DUPLICATE_NEXT_STATE_ASSIGN";
+
+/// Conditional mixes brace-less `then <expr>` and braced `{ ... }` branches.
+E_MIXED_IF_BRANCH_FORM = "E_MIXED_IF_BRANCH_FORM";
+
+/// Brace-less `if cond then expr` omits its required `else` branch.
+E_IF_THEN_MISSING_ELSE = "E_IF_THEN_MISSING_ELSE";
+
+/// Bare `e else d` without an explicit failure-atom pattern (`#atom ->` or `_ ->`).
+E_SYN_BARE_ELSE = "E_SYN_BARE_ELSE";
+
+/// Computed local binding or non-`Empty` expression statement has no consumer.
+W_UNUSED_VALUE = "W_UNUSED_VALUE";
+
+/// Redundant no-op loop self-assignment `x' = x;` on an unshadowed loop variable.
+W_REDUNDANT_SELF_NEXT_ASSIGN = "W_REDUNDANT_SELF_NEXT_ASSIGN";
+
+/// Builds a behavior-preserving repair deleting retired block-level `local `.
+///
+/// ## Params
+/// - [delete_span]: Byte span covering `local` (and trailing space).
+///
+/// ## Returns
+/// Verified [RepairOption] deleting the retired `local` keyword.
+repair_delete_retired_local(delete_span: Span) -> RepairOption = repair_with_safety(
+  // Replace the `local` keyword span with nothing.
+  repair_single(delete_span, "", "remove retired `local` keyword (block bindings are local by default)"),
+  #behaviorPreserving,
+);
+
+/// Builds a repair removing an invalid or redundant leading `.`.
+///
+/// ## Params
+/// - [dot_span]: Byte span of the leading `.`.
+/// - [description]: Human-readable description.
+/// - [safety]: Normative [RepairSafety] tier.
+///
+/// ## Returns
+/// Verified [RepairOption] deleting [dot_span].
+repair_strip_leading_dot(
+  dot_span: Span,
+  description: Utf8String,
+  safety: RepairSafety,
+) -> RepairOption = repair_with_safety(repair_single(dot_span, "", description), safety);
+
+/// Builds a repair inserting a leading `.` at zero-width span [insert_at].
+///
+/// ## Params
+/// - [insert_at]: Zero-width insertion span immediately before the target name.
+/// - [description]: Human-readable description.
+/// - [safety]: Normative [RepairSafety] tier.
+///
+/// ## Returns
+/// Verified [RepairOption] inserting `"."`.
+repair_insert_leading_dot(
+  insert_at: Span,
+  description: Utf8String,
+  safety: RepairSafety,
+) -> RepairOption = repair_with_safety(repair_single(insert_at, ".", description), safety);
+
+/// Builds a multi-edit repair moving `.` from `.x' = ...;` onto `initial .x`.
+///
+/// ## Params
+/// - [dot_span]: Span of the invalid `.` on the state update.
+/// - [init_name_start]: Zero-width insertion span before the name in `initial x`.
+/// - [name]: Loop variable identifier.
+///
+/// ## Returns
+/// Behavior-preserving two-edit [RepairOption].
+repair_move_dot_to_initial(
+  dot_span: Span,
+  init_name_start: Span,
+  name: Utf8String,
+) -> RepairOption = repair_with_safety(
+  repair_multi(
+    "move `.` exposure onto `initial ." ++ name ++ "`",
+    // Two edits in one repair: insert `.` before the `initial` name, and delete the old `.` exposure.
+    [TextEdit(span: init_name_start, replacement: "."), TextEdit(span: dot_span, replacement: "")],
+  ),
+  #behaviorPreserving,
+);
+
+/// Builds the two targeted repairs for a missing `;` before `.x = ...;`.
+///
+/// Option 1 inserts `; ` before `.`; option 2 replaces `=` with equality `==`.
+///
+/// ## Params
+/// - [dot_start]: Zero-width span immediately before `.`.
+/// - [eq_span]: Byte span of the `=` token.
+///
+/// ## Returns
+/// 2-element array of verified [RepairOption] candidates.
+repairs_missing_semi_before_dot_bind(dot_start: Span, eq_span: Span) -> [RepairOption] = [
+  // Same order as Rust, which sets the `try [n]` numbering: the `;` insertion first, the `==` rewrite second.
+  repair_with_safety(
+    repair_single(
+      dot_start,
+      "; ",
+      "insert `;` to terminate the preceding expression before dot-exposed binding",
+    ),
+    #behaviorPreserving,
+  ),
+  repair_with_safety(
+    repair_single(eq_span, "==", "replace `=` with equality comparison `==`"),
+    #localControlOrFallback,
+  ),
+];
+
+/// Builds the closed 2-option repair menu for `E_IF_THEN_MISSING_ELSE`.
+///
+/// Option 1 appends ` else {}`; option 2 converts `then <body_expr>` into `{ <body_expr>; }`.
+///
+/// ## Params
+/// - [insert_else_at]: Zero-width span immediately after the `then` expression.
+/// - [then_to_body_open]: Span covering `then ` up to the start of the body expression.
+/// - [body_end]: Zero-width span at the end of the body expression.
+///
+/// ## Returns
+/// 2-element array of verified [RepairOption] candidates.
+repairs_if_then_missing_else(
+  insert_else_at: Span,
+  then_to_body_open: Span,
+  body_end: Span,
+) -> [RepairOption] = [
+  repair_with_safety(
+    // Option 1 keeps expression form and adds an empty `else`; option 2 switches to the braced statement
+    // form.
+    repair_single(insert_else_at, " else {}", "add a matching `else` branch to expression-form `if`"),
+    #localControlOrFallback,
+  ),
+  repair_with_safety(
+    repair_multi(
+      "switch to braced one-armed statement form `if cond { ... }`",
+      [TextEdit(span: then_to_body_open, replacement: "{ "), TextEdit(span: body_end, replacement: "; }")],
+    ),
+    #behaviorPreserving,
+  ),
+];
+
+/// Builds a format-only repair wrapping a bare `if` expression arm in `{ ... }`.
+///
+/// ## Params
+/// - [arm_start]: Zero-width span at the start of the arm expression.
+/// - [arm_end]: Zero-width span at the end of the arm expression.
+///
+/// ## Returns
+/// Format-only two-edit [RepairOption].
+repair_wrap_arm_in_braces(arm_start: Span, arm_end: Span) -> RepairOption = repair_with_safety(
+  repair_multi(
+    "wrap expression branch in `{ ... }` to match braced `if` form",
+    // Insert `{ ` before the arm and ` }` after it; the spans are insertion points.
+    [TextEdit(span: arm_start, replacement: "{ "), TextEdit(span: arm_end, replacement: " }")],
+  ),
+  #formatOnly,
+);
+
+/// Builds a behavior-preserving repair removing a redundant loop self-assignment `x' = x;`.
+///
+/// ## Params
+/// - [stmt_span]: Full byte span of the redundant assignment statement.
+/// - [name]: Unshadowed loop variable name.
+///
+/// ## Returns
+/// Behavior-preserving [RepairOption].
+repair_remove_redundant_self_next_assign(
+  stmt_span: Span,
+  name: Utf8String,
+) -> RepairOption = repair_with_safety(
+  repair_single(
+    stmt_span,
+    "",
+    "remove redundant `"
+      ++ name
+      ++ "' = "
+      ++ name
+      ++ ";` (unwritten loop variables carry forward automatically)",
+  ),
+  #behaviorPreserving,
+);
+
+/// Builds a behavior-preserving repair discarding an unused expression statement with `_ = `.
+///
+/// ## Params
+/// - [expr_start]: Zero-width insertion span at the start of the expression statement.
+///
+/// ## Returns
+/// Behavior-preserving [RepairOption].
+repair_discard_unused_expr(expr_start: Span) -> RepairOption = repair_with_safety(
+  // Insert `_ = ` at the start of the expression statement.
+  repair_single(expr_start, "_ = ", "discard computed value explicitly with `_ = ...;`"),
+  #behaviorPreserving,
+);

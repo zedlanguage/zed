@@ -1,0 +1,383 @@
+//! Deterministic collector of diagnostics ([DiagBag]) with exact lexicographic sorting and deduplication
+//! matching `crates/zed-diag/src/model.rs::DiagBag`.
+
+import diag.model.{DerivationStep, DiagDoc, Label, diag_error, diag_primary_span, severity_rank};
+
+import diag.repair.{RepairOption, repair_option_cmp};
+
+import span.types.{Span, span_synthetic};
+
+import diag.target_blocker.{TargetBlocker, target_blocker_cmp};
+
+import diag.text_util.{str_cmp_bytes};
+
+/// Deterministic collector of diagnostics with sorted, deduplicated emission.
+///
+/// ## Fields
+/// - [items]: Recorded diagnostics in insertion or canonical sorted order.
+struct DiagBag { items: [DiagDoc] }
+
+/// Compares two [Span] values lexicographically by `(file, start, end)`.
+///
+/// ## Params
+/// - [a]: Left [Span].
+/// - [b]: Right [Span].
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+span_cmp(a: Span, b: Span) -> int {
+  if a.file.raw != b.file.raw { if a.file.raw < b.file.raw then -1 else 1 } else if a.start.raw
+    != b.start.raw { if a.start.raw < b.start.raw then -1 else 1 } else if a.end.raw != b.end.raw {
+    if a.end.raw < b.end.raw then -1 else 1
+  } else { 0 }
+}
+
+/// Compares two optional spans (`#none < Span(...)`, matching `Option<Span>::cmp`).
+///
+/// ## Params
+/// - [a]: Left optional [Span].
+/// - [b]: Right optional [Span].
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local opt_span_cmp(a: Span | #none, b: Span | #none) -> int = match a {
+  #none -> match b { #none -> 0, _ -> -1 },
+  sa -> match b { #none -> 1, sb -> span_cmp(sa, sb) },
+};
+
+/// Compares two [Label] slices lexicographically matching Rust `Vec<Label>::cmp`.
+///
+/// ## Params
+/// - [a]: Left label array.
+/// - [b]: Right label array.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local labels_cmp(a: [Label], b: [Label]) -> int {
+  def = Label(span: span_synthetic(), message: "", primary: false);
+  n = min(a.len, b.len);
+  c = loop i {
+    initial .ord = 0;
+    while i < n && ord == 0;
+    la = a[i] else _ -> def;
+    lb = b[i] else _ -> def;
+    sc = span_cmp(la.span, lb.span);
+    if sc != 0 {
+      ord' = sc;
+    } else {
+      mc = str_cmp_bytes(la.message, lb.message);
+      if mc != 0 {
+        ord' = mc;
+      } else if la.primary != lb.primary {
+        ord' = if la.primary then 1 else -1;
+      };
+    };
+  }.ord;
+  if c != 0 { c } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+/// Compares two [DerivationStep] slices lexicographically matching Rust `Vec<DerivationStep>::cmp`.
+///
+/// ## Params
+/// - [a]: Left derivation array.
+/// - [b]: Right derivation array.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local deriv_cmp(a: [DerivationStep], b: [DerivationStep]) -> int {
+  def = DerivationStep(span: #none, message: "");
+  n = min(a.len, b.len);
+  c = loop i {
+    initial .ord = 0;
+    while i < n && ord == 0;
+    da = a[i] else _ -> def;
+    db = b[i] else _ -> def;
+    sc = opt_span_cmp(da.span, db.span);
+    if sc != 0 {
+      ord' = sc;
+    } else {
+      ord' = str_cmp_bytes(da.message, db.message);
+    };
+  }.ord;
+  if c != 0 { c } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+/// Compares two string slices lexicographically matching Rust `Vec<String>::cmp`.
+///
+/// ## Params
+/// - [a]: Left string array.
+/// - [b]: Right string array.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local strs_cmp(a: [Utf8String], b: [Utf8String]) -> int {
+  n = min(a.len, b.len);
+  c = loop i {
+    initial .ord = 0;
+    while i < n && ord == 0;
+    ord' = str_cmp_bytes(a[i] else _ -> "", b[i] else _ -> "");
+  }.ord;
+  if c != 0 { c } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+/// Compares two [RepairOption] slices lexicographically.
+///
+/// ## Params
+/// - [a]: Left repair array.
+/// - [b]: Right repair array.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local repairs_cmp(a: [RepairOption], b: [RepairOption]) -> int {
+  def = RepairOption(description: "", edits: [], safety: #behaviorPreserving);
+  n = min(a.len, b.len);
+  c = loop i {
+    initial .ord = 0;
+    while i < n && ord == 0;
+    ord' = repair_option_cmp(a[i] else _ -> def, b[i] else _ -> def);
+  }.ord;
+  if c != 0 { c } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+/// Compares two optional [TargetBlocker] fields matching `Option<TargetBlocker>::cmp`.
+///
+/// ## Params
+/// - [a]: Left optional blocker.
+/// - [b]: Right optional blocker.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local opt_blocker_cmp(a: TargetBlocker | #none, b: TargetBlocker | #none) -> int = match a {
+  #none -> match b { #none -> 0, _ -> -1 },
+  ba -> match b { #none -> 1, bb -> target_blocker_cmp(ba, bb) },
+};
+
+/// Canonical total comparison for [DiagDoc] matching `DiagBag::sort_and_dedup` in `model.rs`.
+///
+/// Orders by primary span, severity, code, headline, labels, derivation, notes, repairs, active constraints,
+/// and target blocker.
+///
+/// ## Params
+/// - [a]: Left [DiagDoc].
+/// - [b]: Right [DiagDoc].
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+diag_doc_cmp(a: DiagDoc, b: DiagDoc) -> int {
+  c1 = opt_span_cmp(diag_primary_span(a), diag_primary_span(b));
+  if c1 != 0 { c1 } else {
+    ra = severity_rank(a.severity);
+    rb = severity_rank(b.severity);
+    if ra != rb { if ra < rb then -1 else 1 } else {
+      c2 = str_cmp_bytes(a.code.raw, b.code.raw);
+      if c2 != 0 { c2 } else {
+        c3 = str_cmp_bytes(a.headline, b.headline);
+        if c3 != 0 { c3 } else {
+          c4 = labels_cmp(a.labels, b.labels);
+          if c4 != 0 { c4 } else {
+            c5 = deriv_cmp(a.derivation, b.derivation);
+            if c5 != 0 { c5 } else {
+              c6 = strs_cmp(a.notes, b.notes);
+              if c6 != 0 { c6 } else {
+                c7 = repairs_cmp(a.repairs, b.repairs);
+                if c7 != 0 { c7 } else {
+                  c8 = strs_cmp(a.active_constraints, b.active_constraints);
+                  if c8 != 0 then c8 else opt_blocker_cmp(a.target_blocker, b.target_blocker)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Creates an empty [DiagBag].
+///
+/// ## Returns
+/// Empty [DiagBag].
+diag_bag_new() -> DiagBag = DiagBag(items: []);
+
+/// Appends one [DiagDoc] to [bag].
+///
+/// ## Params
+/// - [bag]: Existing [DiagBag].
+/// - [doc]: Diagnostic to record.
+///
+/// ## Returns
+/// Updated [DiagBag].
+diag_bag_push(bag: DiagBag, doc: DiagDoc) -> DiagBag = DiagBag(items: bag.items.push(doc));
+
+/// Appends all diagnostics in [docs] to [bag].
+///
+/// ## Params
+/// - [bag]: Existing [DiagBag].
+/// - [docs]: Diagnostics to append.
+///
+/// ## Returns
+/// Updated [DiagBag].
+diag_bag_extend(bag: DiagBag, docs: [DiagDoc]) -> DiagBag = DiagBag(items: bag.items ++ docs);
+
+/// Returns the number of recorded diagnostics before deduplication.
+///
+/// ## Params
+/// - [bag]: Diagnostic bag.
+///
+/// ## Returns
+/// Item count.
+diag_bag_len(bag: DiagBag) -> int = bag.items.len;
+
+/// Returns `true` when [bag] contains zero diagnostics.
+///
+/// ## Params
+/// - [bag]: Diagnostic bag.
+///
+/// ## Returns
+/// `true` iff `bag.items.len == 0`.
+diag_bag_is_empty(bag: DiagBag) -> bool = bag.items.len == 0;
+
+/// Counts diagnostics in [bag] whose severity matches [target_rank].
+///
+/// ## Params
+/// - [bag]: Diagnostic bag.
+/// - [target_rank]: Target `severity_rank` (`0..=3`).
+///
+/// ## Returns
+/// Count of matching diagnostics.
+local diag_bag_count_rank(bag: DiagBag, target_rank: int) -> int = loop i {
+  initial .cnt = 0;
+  while i < bag.items.len;
+  // Empty fallback is never hit since `i < bag.items.len`.
+  r = match bag.items[i] { #outOfBounds -> -1, d -> severity_rank(d.severity) };
+  if r == target_rank {
+    cnt' = cnt + 1;
+  };
+}.cnt;
+
+/// Returns `true` if any error-severity diagnostic was recorded in [bag].
+///
+/// ## Params
+/// - [bag]: Diagnostic bag.
+///
+/// ## Returns
+/// `true` iff `diag_bag_error_count(bag) > 0`.
+diag_bag_has_errors(bag: DiagBag) -> bool = diag_bag_count_rank(bag, 0) > 0;
+
+/// Counts diagnostics in [bag] with `#error` severity.
+///
+/// ## Params
+/// - [bag]: Diagnostic bag.
+///
+/// ## Returns
+/// Number of error diagnostics.
+diag_bag_error_count(bag: DiagBag) -> int = diag_bag_count_rank(bag, 0);
+
+/// Counts diagnostics in [bag] with `#warning` severity (strictly excludes `#remark`).
+///
+/// ## Params
+/// - [bag]: Diagnostic bag.
+///
+/// ## Returns
+/// Number of warning diagnostics.
+diag_bag_warning_count(bag: DiagBag) -> int = diag_bag_count_rank(bag, 1);
+
+/// Counts diagnostics in [bag] with `#remark` severity.
+///
+/// ## Params
+/// - [bag]: Diagnostic bag.
+///
+/// ## Returns
+/// Number of remark diagnostics.
+diag_bag_remark_count(bag: DiagBag) -> int = diag_bag_count_rank(bag, 3);
+
+/// Merges two adjacent sorted runs of [DiagDoc] in canonical [diag_doc_cmp] order.
+///
+/// ## Params
+/// - [cur]: Source diagnostic array.
+/// - [out]: Output accumulator.
+/// - [start]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [end]: End of right run.
+/// - [def]: Fallback element (never observed for in-bounds indices).
+///
+/// ## Returns
+/// Merged array segment appended to [out].
+local merge_doc_runs(
+  cur: [DiagDoc],
+  out: [DiagDoc],
+  start: int,
+  mid: int,
+  end: int,
+  def: DiagDoc,
+) -> [DiagDoc] = loop {
+  initial i = start;
+  initial j = mid;
+  initial .acc = out;
+  while i < mid || j < end;
+  if i >= mid {
+    acc' = acc.push(cur[j] else #outOfBounds -> def);
+    j' = j + 1;
+  } else if j >= end {
+    acc' = acc.push(cur[i] else #outOfBounds -> def);
+    i' = i + 1;
+  } else {
+    ai = cur[i] else #outOfBounds -> def;
+    bj = cur[j] else #outOfBounds -> def;
+    if diag_doc_cmp(ai, bj) > 0 {
+      acc' = acc.push(bj);
+      j' = j + 1;
+    } else {
+      acc' = acc.push(ai);
+      i' = i + 1;
+    };
+  };
+}.acc;
+
+/// Sorts [bag] deterministically and removes exact duplicates in `O(n log n)` time.
+///
+/// ## Params
+/// - [bag]: Input [DiagBag].
+///
+/// ## Returns
+/// Deterministically sorted, deduplicated array of [DiagDoc] records.
+diag_bag_into_sorted(bag: DiagBag) -> [DiagDoc] {
+  n = bag.items.len;
+  if n <= 1 { bag.items } else {
+    def = diag_error("", span_synthetic(), "");
+    sorted = loop {
+      initial .cur = bag.items;
+      initial width = 1;
+      while width < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [DiagDoc] = [];
+        while start < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        out' = merge_doc_runs(cur, out, start, mid, end, def);
+        start' = end;
+      }.out;
+      cur' = nxt;
+      width' = width * 2;
+    }.cur;
+    // Deduplicate adjacent identical diagnostics after canonical sorting.
+    loop i {
+      initial .out: [DiagDoc] = [];
+      while i < sorted.len;
+      cur = sorted[i] else #outOfBounds -> def;
+      if out.len == 0 || diag_doc_cmp(out[out.len - 1] else #outOfBounds -> def, cur) != 0 {
+        out' = out.push(cur);
+      };
+    }.out
+  }
+}
+
+/// Returns a new [DiagBag] whose items are deterministically sorted and deduplicated.
+///
+/// ## Params
+/// - [bag]: Input [DiagBag].
+///
+/// ## Returns
+/// Canonical sorted and deduplicated [DiagBag].
+diag_bag_sort_and_dedup(bag: DiagBag) -> DiagBag = DiagBag(items: diag_bag_into_sorted(bag));

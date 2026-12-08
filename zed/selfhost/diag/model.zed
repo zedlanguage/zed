@@ -1,0 +1,458 @@
+//! Core structured diagnostic IR, labels, derivation chains, and `TargetBlocker` conversion
+//! (`zed/selfhost/diag/model.zed`).
+//!
+//! Mirrors the `Severity`, `CYCLE_CODES`, `DiagCode`, `LabelStyle`, `Label`, `DerivationStep`, and `DiagDoc`
+//! definitions of `crates/zed-diag/src/model.rs` 1-to-1 (`DiagBag` and lexicographic deduplication live in
+//! `diag.bag` so every file stays strictly under 500 LOC).
+
+import diag.repair.{Repair, RepairOption, repair_from_legacy};
+
+import span.types.{Span};
+
+import diag.target_blocker.{E_TARGET_BLOCKED, TargetBlocker, target_blocker_stage_as_str};
+
+/// Severity of a compiler diagnostic mirroring `zed_diag::Severity`.
+///
+/// ## Variants
+/// - [#error]: Prevents compilation from succeeding.
+/// - [#warning]: Reports a non-fatal hazard.
+/// - [#note]: Adds contextual explanation.
+/// - [#remark]: Opt-in optimization remark; never fails builds or counts as a warning.
+type Severity = #error | #warning | #note | #remark;
+
+/// Visual emphasis of a source-attached [Label].
+///
+/// ## Variants
+/// - [#primary]: Primary failure site (`^` carets).
+/// - [#secondary]: Supporting context site (`-` underlines).
+type LabelStyle = #primary | #secondary;
+
+/// Stable diagnostic identifier (for suppression, tooling, and tests).
+///
+/// ## Fields
+/// - [raw]: Canonical code string (e.g. `"E_UNHANDLED_FAILURE"`).
+struct DiagCode { raw: Utf8String }
+
+/// Source-attached annotation on a diagnostic.
+///
+/// ## Fields
+/// - [span]: Highlighted source byte [Span].
+/// - [message]: Plain-English explanation at this span.
+/// - [primary]: Whether this label is the primary failure site.
+struct Label { span: Span, message: Utf8String, primary: bool }
+
+/// Single ordered step in a diagnostic's causal derivation chain.
+///
+/// ## Fields
+/// - [span]: Optional source [Span] justifying this step (`#none` when global).
+/// - [message]: Concise plain-English explanation of the step.
+struct DerivationStep { span: Span | #none, message: Utf8String }
+
+/// Complete structured compiler diagnostic document mirroring `zed_diag::DiagDoc`.
+///
+/// ## Fields
+/// - [code]: Stable [DiagCode] identifier.
+/// - [severity]: Diagnostic [Severity].
+/// - [headline]: Primary code-form plain-English headline.
+/// - [labels]: Primary and secondary source-attached [Label] annotations.
+/// - [derivation]: Ordered causal derivation chain.
+/// - [notes]: Supporting plain explanatory notes.
+/// - [repairs]: Machine-applicable verified [RepairOption] entries.
+/// - [active_constraints]: Active surface-syntax domain/relational constraints (`design/04-07 §7`).
+/// - [target_blocker]: Optional structured [TargetBlocker] refusal payload (`design/05-04 §5`).
+struct DiagDoc {
+  code: DiagCode,
+  severity: Severity,
+  headline: Utf8String,
+  labels: [Label],
+  derivation: [DerivationStep],
+  notes: [Utf8String],
+  repairs: [RepairOption],
+  active_constraints: [Utf8String],
+  target_blocker: TargetBlocker | #none,
+}
+
+/// Closed set of 6 cycle diagnostic codes exempt from 5-step truncation (`design/04-07 §3.1`).
+///
+/// ## Returns
+/// 6-element array matching `crates/zed-diag/src/model.rs::CYCLE_CODES`.
+cycle_codes() -> [Utf8String] = [
+  "E_RES_CYCLE",
+  "E_STAGE_CYCLE",
+  "E_TYPE_CYCLE",
+  "E_IMPORT_CYCLE",
+  "E_DEF_CYCLE",
+  "E_CONSTRAINT_CYCLE",
+];
+
+/// Returns the lowercase canonical label for [s] (`"error"`, `"warning"`, `"note"`, `"remark"`).
+///
+/// ## Params
+/// - [s]: Diagnostic [Severity].
+///
+/// ## Returns
+/// Lowercase canonical string label.
+severity_as_str(s: Severity) -> Utf8String = match s {
+  #error -> "error",
+  #warning -> "warning",
+  #note -> "note",
+  #remark -> "remark",
+};
+
+/// Returns the integer rank `0..=3` of [s] matching `Ord for Severity`.
+///
+/// ## Params
+/// - [s]: Diagnostic [Severity].
+///
+/// ## Returns
+/// Integer rank (`0` error, `1` warning, `2` note, `3` remark).
+severity_rank(s: Severity) -> int = match s { #error -> 0, #warning -> 1, #note -> 2, #remark -> 3 };
+
+/// Constructs a [DiagCode] from raw string [raw].
+///
+/// ## Params
+/// - [raw]: Diagnostic code string.
+///
+/// ## Returns
+/// Wrapped [DiagCode].
+diag_code_new(raw: Utf8String) -> DiagCode = DiagCode(raw:);
+
+/// Returns the underlying diagnostic code string.
+///
+/// ## Params
+/// - [code]: Wrapped [DiagCode].
+///
+/// ## Returns
+/// Raw code `Utf8String`.
+diag_code_as_str(code: DiagCode) -> Utf8String = code.raw;
+
+/// Returns `true` when [code] belongs to [cycle_codes] (exempt from 5-step derivation truncation).
+///
+/// ## Params
+/// - [code]: Diagnostic code to test.
+///
+/// ## Returns
+/// `true` iff [code] is one of the 6 closed cycle codes.
+diag_code_is_cycle(code: DiagCode) -> bool {
+  cs = cycle_codes();
+  loop i {
+    initial .hit = false;
+    // Linear scan over the six cycle codes; stop at the first exact match.
+    while i < cs.len && !hit;
+    if (cs[i] else _ -> "") == code.raw {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Creates a primary [Label] at [span] with explanation [message].
+///
+/// ## Params
+/// - [span]: Highlighted source span.
+/// - [message]: Explanatory text.
+///
+/// ## Returns
+/// Primary [Label].
+label_primary(span: Span, message: Utf8String) -> Label = Label(span:, message:, primary: true);
+
+/// Creates a secondary context [Label] at [span] with explanation [message].
+///
+/// ## Params
+/// - [span]: Context source span.
+/// - [message]: Explanatory text.
+///
+/// ## Returns
+/// Secondary [Label].
+label_secondary(span: Span, message: Utf8String) -> Label = Label(span:, message:, primary: false);
+
+/// Returns the typed [LabelStyle] of [label].
+///
+/// ## Params
+/// - [label]: Source-attached [Label].
+///
+/// ## Returns
+/// `#primary` when `label.primary`, otherwise `#secondary`.
+label_style(label: Label) -> LabelStyle = if label.primary then #primary else #secondary;
+
+/// Creates a [DerivationStep] with optional [span] and explanation [message].
+///
+/// ## Params
+/// - [span]: Optional source [Span], or `#none`.
+/// - [message]: Concise causal explanation.
+///
+/// ## Returns
+/// New [DerivationStep].
+derivation_step_new(span: Span | #none, message: Utf8String) -> DerivationStep = DerivationStep(
+  span:,
+  message:,
+);
+
+/// Creates a [DiagDoc] with explicit [severity], [code], primary [span], and [headline].
+///
+/// ## Params
+/// - [severity]: Diagnostic [Severity].
+/// - [code]: Diagnostic rule code string.
+/// - [span]: Primary source [Span].
+/// - [headline]: Concise code-form headline.
+///
+/// ## Returns
+/// Initialized [DiagDoc] with one empty-message primary label at [span].
+diag_new(severity: Severity, code: Utf8String, span: Span, headline: Utf8String) -> DiagDoc = DiagDoc(
+  code: DiagCode(raw: code),
+  severity:,
+  headline:,
+  // Every new diagnostic starts with one unlabeled primary label at [span].
+  labels: [label_primary(span, "")],
+  derivation: [],
+  notes: [],
+  repairs: [],
+  active_constraints: [],
+  target_blocker: #none,
+);
+
+/// Creates an error-severity [DiagDoc] at [span].
+///
+/// ## Params
+/// - [code]: Diagnostic code string.
+/// - [span]: Primary source [Span].
+/// - [headline]: Error headline.
+///
+/// ## Returns
+/// Error-severity [DiagDoc].
+diag_error(code: Utf8String, span: Span, headline: Utf8String) -> DiagDoc = diag_new(
+  #error,
+  code,
+  span,
+  headline,
+);
+
+/// Creates a warning-severity [DiagDoc] at [span].
+///
+/// ## Params
+/// - [code]: Diagnostic code string.
+/// - [span]: Primary source [Span].
+/// - [headline]: Warning headline.
+///
+/// ## Returns
+/// Warning-severity [DiagDoc].
+diag_warning(code: Utf8String, span: Span, headline: Utf8String) -> DiagDoc = diag_new(
+  #warning,
+  code,
+  span,
+  headline,
+);
+
+/// Creates a note-severity [DiagDoc] at [span].
+///
+/// ## Params
+/// - [code]: Diagnostic code string.
+/// - [span]: Primary source [Span].
+/// - [headline]: Note headline.
+///
+/// ## Returns
+/// Note-severity [DiagDoc].
+diag_note(code: Utf8String, span: Span, headline: Utf8String) -> DiagDoc = diag_new(
+  #note,
+  code,
+  span,
+  headline,
+);
+
+/// Creates an opt-in optimization remark [DiagDoc] at [span].
+///
+/// ## Params
+/// - [code]: Remark code string.
+/// - [span]: Primary source [Span].
+/// - [headline]: Remark headline.
+///
+/// ## Returns
+/// Remark-severity [DiagDoc].
+diag_remark(code: Utf8String, span: Span, headline: Utf8String) -> DiagDoc = diag_new(
+  #remark,
+  code,
+  span,
+  headline,
+);
+
+/// Appends a primary or secondary [Label] to [doc].
+///
+/// ## Params
+/// - [doc]: Target [DiagDoc].
+/// - [span]: Highlighted source span.
+/// - [message]: Explanatory text.
+/// - [primary]: `true` for primary, `false` for secondary.
+///
+/// ## Returns
+/// Updated [DiagDoc].
+diag_with_label(doc: DiagDoc, span: Span, message: Utf8String, primary: bool) -> DiagDoc = doc with {
+  labels = doc.labels.push(Label(span:, message:, primary:)),
+};
+
+/// Appends a primary [Label] to [doc].
+///
+/// ## Params
+/// - [doc]: Target [DiagDoc].
+/// - [span]: Primary source span.
+/// - [message]: Explanatory text.
+///
+/// ## Returns
+/// Updated [DiagDoc].
+diag_with_primary_label(doc: DiagDoc, span: Span, message: Utf8String) -> DiagDoc = diag_with_label(
+  doc,
+  span,
+  message,
+  true,
+);
+
+/// Appends a secondary context [Label] to [doc].
+///
+/// ## Params
+/// - [doc]: Target [DiagDoc].
+/// - [span]: Secondary source span.
+/// - [message]: Context explanation.
+///
+/// ## Returns
+/// Updated [DiagDoc].
+diag_with_secondary_label(doc: DiagDoc, span: Span, message: Utf8String) -> DiagDoc = diag_with_label(
+  doc,
+  span,
+  message,
+  false,
+);
+
+/// Appends a causal [DerivationStep] to [doc].
+///
+/// ## Params
+/// - [doc]: Target [DiagDoc].
+/// - [span]: Optional justifying [Span].
+/// - [message]: Step description.
+///
+/// ## Returns
+/// Updated [DiagDoc].
+diag_with_derivation_step(doc: DiagDoc, span: Span | #none, message: Utf8String) -> DiagDoc = doc with {
+  derivation = doc.derivation.push(DerivationStep(span:, message:)),
+};
+
+/// Appends an explanatory note string to [doc].
+///
+/// ## Params
+/// - [doc]: Target [DiagDoc].
+/// - [note]: Explanatory note text.
+///
+/// ## Returns
+/// Updated [DiagDoc].
+diag_with_note(doc: DiagDoc, note: Utf8String) -> DiagDoc = doc with { notes = doc.notes.push(note) };
+
+/// Appends a verified [RepairOption] to [doc].
+///
+/// ## Params
+/// - [doc]: Target [DiagDoc].
+/// - [repair]: Candidate [RepairOption].
+///
+/// ## Returns
+/// Updated [DiagDoc].
+diag_with_repair(doc: DiagDoc, repair: RepairOption) -> DiagDoc = doc with {
+  repairs = doc.repairs.push(repair),
+};
+
+/// Appends a legacy single-span [Repair] to [doc].
+///
+/// ## Params
+/// - [doc]: Target [DiagDoc].
+/// - [repair]: Legacy [Repair] value.
+///
+/// ## Returns
+/// Updated [DiagDoc].
+diag_with_legacy_repair(doc: DiagDoc, repair: Repair) -> DiagDoc = diag_with_repair(
+  doc,
+  repair_from_legacy(repair),
+);
+
+/// Appends a single active surface-syntax constraint premise to [doc].
+///
+/// ## Params
+/// - [doc]: Target [DiagDoc].
+/// - [constraint]: Active constraint text.
+///
+/// ## Returns
+/// Updated [DiagDoc].
+diag_with_active_constraint(doc: DiagDoc, constraint: Utf8String) -> DiagDoc = doc with {
+  active_constraints = doc.active_constraints.push(constraint),
+};
+
+/// Appends multiple active surface-syntax constraint premises to [doc].
+///
+/// ## Params
+/// - [doc]: Target [DiagDoc].
+/// - [constraints]: Array of active constraint strings.
+///
+/// ## Returns
+/// Updated [DiagDoc].
+diag_with_active_constraints(doc: DiagDoc, constraints: [Utf8String]) -> DiagDoc = doc with {
+  // Append in order after any constraints already present.
+  active_constraints = doc.active_constraints ++ constraints,
+};
+
+/// Attaches a structured [TargetBlocker] refusal payload to [doc].
+///
+/// ## Params
+/// - [doc]: Target [DiagDoc].
+/// - [blocker]: Structured [TargetBlocker].
+///
+/// ## Returns
+/// Updated [DiagDoc].
+diag_with_target_blocker(doc: DiagDoc, blocker: TargetBlocker) -> DiagDoc = doc with {
+  target_blocker = blocker,
+};
+
+/// Converts [tb] into a canonical `E_TARGET_BLOCKED` [DiagDoc] at [span].
+///
+/// Mirrors `crates/zed-diag/src/target_blocker.rs::TargetBlocker::to_diag` byte-for-byte.
+///
+/// ## Params
+/// - [tb]: Structured [TargetBlocker] refusal.
+/// - [span]: Failure source [Span].
+///
+/// ## Returns
+/// Canonical error [DiagDoc] carrying [tb] and normative notes.
+target_blocker_to_diag(tb: TargetBlocker, span: Span) -> DiagDoc {
+  headline = "target `"
+    ++ tb.target
+    ++ "` with backend `"
+    ++ tb.backend
+    ++ "` blocked at "
+    ++ target_blocker_stage_as_str(tb.stage)
+    ++ ": `"
+    ++ tb.unsupported_feature
+    ++ "` is unsupported";
+  // The fixed note always comes first; the required-mode note, when present, comes second.
+  base = diag_with_note(
+    diag_with_target_blocker(diag_error(E_TARGET_BLOCKED, span, headline), tb),
+    "explicit targets and backends never fall back silently",
+  );
+  match tb.required_mode {
+    #none -> base,
+    req -> diag_with_note(base, "required mode or prerequisite: " ++ req),
+  }
+}
+
+/// Returns the first primary label span of [doc], falling back to the first label or `#none`.
+///
+/// ## Params
+/// - [doc]: Diagnostic document.
+///
+/// ## Returns
+/// Primary [Span], or `#none` if `doc.labels` is empty.
+diag_primary_span(doc: DiagDoc) -> Span | #none {
+  if doc.labels.len == 0 { #none } else {
+    found = loop i {
+      // Find the first label marked primary; stop as soon as one is found.
+      initial .hit: Span | #none = #none;
+      while i < doc.labels.len && match hit { #none -> true, _ -> false };
+      next_hit = match doc.labels[i] { #outOfBounds -> hit, lbl -> if lbl.primary then lbl.span else hit };
+      hit' = next_hit;
+    }.hit;
+    // With no primary label, fall back to the first label's span.
+    match found { #none -> match doc.labels[0] { #outOfBounds -> #none, first -> first.span }, sp -> sp }
+  }
+}

@@ -1,0 +1,327 @@
+//! Multi-limb division, remainder, decimal formatting, GCD, exponentiation, and integer roots over
+//! base-$2^{30}$ canonical magnitudes (`zed/selfhost/num/int/bigint.zed`).
+//!
+//! Provides exact arbitrary-precision backing for `Int::div_floor`, `Int::gcd`, `Int::pow`, `arith::isqrt`,
+//! and `arith::iroot` matching `num-bigint` bit-for-bit.
+
+import num.error.{Ord, int_dec_str, ord_is_lt};
+
+import num.int.bigint.{
+  LIMB_BASE,
+  LIMB_BITS,
+  LIMB_MASK,
+  limb_at,
+  limbs_add,
+  limbs_bit_len,
+  limbs_cmp,
+  limbs_from_nonneg,
+  limbs_is_zero,
+  limbs_mul,
+  limbs_mul_small,
+  limbs_norm,
+  limbs_shl,
+  limbs_shr,
+  limbs_sub,
+  limbs_zeros,
+  nonneg_bit_len,
+};
+
+/// Quotient and remainder pair returned by unsigned limb division.
+///
+/// ## Fields
+/// - [q]: Canonical quotient limbs $\lfloor a / b \rfloor$.
+/// - [r]: Canonical remainder limbs $a - q \cdot b$ with $0 \le r < b$.
+struct LimbDivRem { q: [int], r: [int] }
+
+/// Result of single-limb division by a scalar $1 \le d < 2^{30}$.
+///
+/// ## Fields
+/// - [q]: Canonical quotient limbs.
+/// - [rem]: Scalar remainder in $[0, d - 1]$.
+struct LimbSmallDiv { q: [int], rem: int }
+
+/// Divides canonical magnitude [a] by a single positive limb [d] ($1 \le d < 2^{30}$).
+///
+/// ## Params
+/// - [a]: Canonical dividend limbs.
+/// - [d]: Positive divisor scalar ($1 \le d < 2^{30}$).
+///
+/// ## Returns
+/// [LimbSmallDiv] containing exact quotient and remainder in `O(|a|)` time.
+limbs_div_rem_small(a: [int], d: int) -> LimbSmallDiv {
+  if a.len == 0 { LimbSmallDiv(q: [], rem: 0) } else {
+    // Walk top-down carrying the running remainder (< d < 2^30) so cur < 2^60.
+    st = loop i {
+      initial .rev_q: [int] = [];
+      initial .rem = 0;
+      while i < a.len;
+      idx = a.len - 1 - i;
+      cur = shl(rem, LIMB_BITS) + limb_at(a, idx);
+      qv = cur div d else _ -> 0;
+      rev_q' = rev_q.push(qv);
+      rem' = cur - qv * d;
+    };
+    // Reverse quotient digits back into little-endian limb order and normalize.
+    q_le = loop i {
+      initial .out: [int] = [];
+      while i < st.rev_q.len;
+      out' = out.push(limb_at(st.rev_q, st.rev_q.len - 1 - i));
+    }.out;
+    LimbSmallDiv(q: limbs_norm(q_le), rem: st.rem)
+  }
+}
+
+/// Computes trial quotient digit `q_hat` and decrements it until `q_hat * d <= rem`.
+///
+/// ## Params
+/// - [rem]: Current normalized remainder slice at step `j`.
+/// - [d]: Normalized divisor ($d_{n-1} \ge 2^{29}$, $n \ge 2$).
+/// - [j]: Current quotient limb position (`0 <= j <= m`).
+///
+/// ## Returns
+/// Exact quotient digit in $[0, B - 1]$ together with updated remainder.
+local knuth_step(rem: [int], d: [int], j: int) -> { q_digit: int, rem: [int] } {
+  n = d.len;
+  // Estimate q_hat from the top two limbs of `rem` and top limb of `d`.
+  u2 = limb_at(rem, j + n);
+  u1 = limb_at(rem, j + n - 1);
+  u0 = limb_at(rem, j + n - 2);
+  v1 = limb_at(d, n - 1);
+  v0 = limb_at(d, n - 2);
+  num2 = shl(u2, LIMB_BITS) + u1;
+  raw_q = if u2 >= v1 then LIMB_MASK else num2 div v1 else _ -> LIMB_MASK;
+  raw_r = num2 - raw_q * v1;
+  // Refine `q_hat` using Knuth's two-digit test `q_hat * v0 > r_hat * B + u0` (at most 2 steps).
+  est = loop {
+    initial .qh = raw_q;
+    initial rh = raw_r;
+    while rh < LIMB_BASE && qh * v0 > shl(rh, LIMB_BITS) + u0;
+    qh' = qh - 1;
+    rh' = rh + v1;
+  }.qh;
+  // Multiply-subtract `qh * d` from `rem[j .. j + n + 1]`.
+  sub_st = loop k {
+    initial .cur: [int] = rem;
+    initial .borrow = 0;
+    while k < n;
+    prod = est * limb_at(d, k) + borrow;
+    p_lo = bitAnd(prod, LIMB_MASK);
+    p_hi = shr(prod, LIMB_BITS);
+    diff = limb_at(cur, j + k) - p_lo;
+    if diff < 0 {
+      cur' = cur.set(j + k, diff + LIMB_BASE) else _ -> [];
+      borrow' = p_hi + 1;
+    } else {
+      cur' = cur.set(j + k, diff) else _ -> [];
+      borrow' = p_hi;
+    };
+  };
+  top_diff = limb_at(sub_st.cur, j + n) - sub_st.borrow;
+  if top_diff >= 0 {
+    fin: [int] = sub_st.cur.set(j + n, top_diff) else _ -> [];
+    .q_digit = est;
+    .rem = fin;
+  } else {
+    // Rare add-back step (probability < 2 / B): decrement `q_digit` and add `d` back.
+    rem_hi: [int] = sub_st.cur.set(j + n, top_diff + LIMB_BASE) else _ -> [];
+    add_st = loop k {
+      initial .cur: [int] = rem_hi;
+      initial .carry = 0;
+      while k < n;
+      s = limb_at(cur, j + k) + limb_at(d, k) + carry;
+      cur' = cur.set(j + k, bitAnd(s, LIMB_MASK)) else _ -> [];
+      carry' = shr(s, LIMB_BITS);
+    };
+    top_fixed = bitAnd(limb_at(add_st.cur, j + n) + add_st.carry, LIMB_MASK);
+    fin: [int] = add_st.cur.set(j + n, top_fixed) else _ -> [];
+    .q_digit = est - 1;
+    .rem = fin;
+  }
+}
+
+/// Exact multi-limb division with remainder (Knuth Algorithm D over base-$2^{30}$ limbs).
+///
+/// ## Params
+/// - [a]: Canonical dividend limbs ($a \ge 0$).
+/// - [b]: Canonical non-zero divisor limbs ($b > 0$).
+///
+/// ## Returns
+/// [LimbDivRem] satisfying $a = q \cdot b + r$ and $0 \le r < b$.
+limbs_div_rem(a: [int], b: [int]) -> LimbDivRem {
+  if b.len == 0 { LimbDivRem(q: [], r: a) } else if ord_is_lt(limbs_cmp(a, b)) {
+    LimbDivRem(q: [], r: a)
+  } else if b.len == 1 {
+    sd = limbs_div_rem_small(a, limb_at(b, 0));
+    r_limbs = if sd.rem == 0 then [] else [sd.rem];
+    LimbDivRem(q: sd.q, r: r_limbs)
+  } else {
+    // Normalize divisor so its leading limb satisfies `v_{n-1} >= B / 2`.
+    n = b.len;
+    m = a.len - n;
+    top_b = limb_at(b, n - 1);
+    shift = LIMB_BITS - nonneg_bit_len(top_b);
+    d_norm = limbs_shl(b, shift);
+    u_raw = limbs_shl(a, shift);
+    // Pad dividend to exactly `a.len + 1` limbs so index `j + n` is always in bounds.
+    u_init = if u_raw.len <= a.len then u_raw ++ limbs_zeros(a.len + 1 - u_raw.len) else u_raw;
+    q_init = limbs_zeros(m + 1);
+    st = loop step {
+      initial .rem = u_init;
+      initial .q = q_init;
+      while step <= m;
+      j = m - step;
+      ks = knuth_step(rem, d_norm, j);
+      rem' = ks.rem;
+      q' = q.set(j, ks.q_digit) else _ -> [];
+    };
+    // Un-normalize the remainder right by `shift` bits to restore exact remainder.
+    rem_slice = limbs_norm(st.rem.slice(0, n));
+    LimbDivRem(q: limbs_norm(st.q), r: limbs_shr(rem_slice, shift))
+  }
+}
+
+/// Formats a canonical non-negative limb magnitude [xs] in base 10.
+///
+/// ## Params
+/// - [xs]: Canonical limb array.
+///
+/// ## Returns
+/// Canonical decimal `Utf8String` (`"0"` for `[]`).
+limbs_to_dec(xs: [int]) -> Utf8String {
+  if xs.len == 0 { "0" } else {
+    // Extract 9-digit chunks (`10^9 = 1_000_000_000 < 2^30`) in O(n^2 / 9) time.
+    chunks = loop {
+      initial cur = xs;
+      initial .rev: [int] = [];
+      while !limbs_is_zero(cur);
+      sd = limbs_div_rem_small(cur, 1000000000);
+      rev' = rev.push(sd.rem);
+      cur' = sd.q;
+    }.rev;
+    // Emit top chunk unpadded, and every lower chunk zero-padded to exactly 9 digits.
+    loop i {
+      initial .out = "";
+      while i < chunks.len;
+      idx = chunks.len - 1 - i;
+      c = limb_at(chunks, idx);
+      part = int_dec_str(c);
+      if i == 0 {
+        out' = part;
+      } else {
+        pad_len = 9 - part.byte_len;
+        pad = loop p {
+          initial .s = "";
+          while p < pad_len;
+          s' = s ++ "0";
+        }.s;
+        out' = out ++ pad ++ part;
+      };
+    }.out
+  }
+}
+
+/// Computes the exact greatest common divisor of two canonical magnitudes [a] and [b].
+///
+/// ## Params
+/// - [a]: First canonical limb array.
+/// - [b]: Second canonical limb array.
+///
+/// ## Returns
+/// Canonical limb array representing $\gcd(a, b)$ (`[]` when both are zero).
+limbs_gcd(a: [int], b: [int]) -> [int] = loop {
+  initial .x = a;
+  initial y = b;
+  while !limbs_is_zero(y);
+  dr = limbs_div_rem(x, y);
+  x' = y;
+  y' = dr.r;
+}.x;
+
+/// Computes exact unsigned binary exponentiation $base^{exp}$ for non-negative [exp].
+///
+/// ## Params
+/// - [base]: Canonical base limb array.
+/// - [exp]: Non-negative integer exponent.
+///
+/// ## Returns
+/// Canonical limb array equal to $base^{exp}$ ($0^0 = 1$).
+limbs_pow(base: [int], exp: int) -> [int] {
+  if exp <= 0 { [1] } else if base.len == 0 { [] } else {
+    loop {
+      initial .acc = [1];
+      initial cur = base;
+      initial e = exp;
+      while e > 0;
+      if bitAnd(e, 1) != 0 {
+        acc' = limbs_mul(acc, cur);
+      };
+      next_e = shr(e, 1);
+      e' = next_e;
+      if next_e > 0 {
+        cur' = limbs_mul(cur, cur);
+      };
+    }.acc
+  }
+}
+
+/// Computes exact integer square root $\lfloor \sqrt{n} \rfloor$ via Newton's method.
+///
+/// ## Params
+/// - [n]: Canonical non-negative limb array.
+///
+/// ## Returns
+/// Largest canonical magnitude $r$ satisfying $r^2 \le n$.
+limbs_isqrt(n: [int]) -> [int] {
+  if n.len == 0 { [] } else {
+    // Start strictly above sqrt(n) at 2^ceil(bit_len(n) / 2); Newton steps decrease monotonically.
+    bits = limbs_bit_len(n);
+    x0 = limbs_shl([1], (bits + 1) div 2);
+    loop {
+      initial .x = x0;
+      initial done = false;
+      while !done;
+      q = limbs_div_rem(n, x).q;
+      nxt = limbs_shr(limbs_add(x, q), 1);
+      if ord_is_lt(limbs_cmp(nxt, x)) {
+        x' = nxt;
+      } else {
+        done' = true;
+      };
+    }.x
+  }
+}
+
+/// Computes exact truncating $k$-th root $\lfloor n^{1/k} \rfloor$ for $k \ge 2$ via Newton's method.
+///
+/// ## Params
+/// - [n]: Canonical non-negative limb array.
+/// - [k]: Root degree ($k \ge 2$).
+///
+/// ## Returns
+/// Largest canonical magnitude $r$ satisfying $r^k \le n$.
+limbs_iroot(n: [int], k: int) -> [int] {
+  if n.len == 0 { [] } else if k == 2 { limbs_isqrt(n) } else {
+    bits = limbs_bit_len(n);
+    if k >= bits { [1] } else {
+      // Seed x0 = 2^ceil(bits / k) >= n^(1/k); Newton iteration converges monotonically downward.
+      shift = (bits + k - 1) div k else _ -> 1;
+      x0 = limbs_shl([1], shift);
+      km1 = limbs_from_nonneg(k - 1);
+      k_limbs = limbs_from_nonneg(k);
+      loop {
+        initial .x = x0;
+        initial done = false;
+        while !done;
+        xk1 = limbs_pow(x, k - 1);
+        q = limbs_div_rem(n, xk1).q;
+        numer = limbs_add(limbs_mul(x, km1), q);
+        nxt = limbs_div_rem(numer, k_limbs).q;
+        if ord_is_lt(limbs_cmp(nxt, x)) {
+          x' = nxt;
+        } else {
+          done' = true;
+        };
+      }.x
+    }
+  }
+}

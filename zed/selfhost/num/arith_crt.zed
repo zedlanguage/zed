@@ -1,0 +1,287 @@
+//! Permutation-invariant balanced-tree multi-congruence CRT solver (`crt_many`).
+//!
+//! Mirrors `crates/zed-num/src/arith.rs::crt_many` (`A1-09`/`C1-08`): validates all input moduli upfront in
+//! `O(k)`, canonicalizes by `(modulus, rem_norm)` in `O(k log k)`, detects same-modulus conflicts
+//! immediately, and reduces via an iterative bottom-up balanced binary tree of pairwise [crt] merges.
+
+import num.arith.{CrtPair, crt};
+
+import num.error.{NumError, Ord, ord_is_gt, ord_then};
+
+import num.int.{int_bit_len, int_cmp, int_eq, int_is_positive, int_one, int_zero};
+
+import num.int.ops.{int_mod_floor_nonzero};
+
+/// Canonical `(modulus, rem)` ordering comparator used to make [crt_many] permutation-invariant.
+///
+/// ## Params
+/// - [a]: Left [CrtPair].
+/// - [b]: Right [CrtPair].
+///
+/// ## Returns
+/// Lexicographic [Ord] comparing `modulus` first, then `rem`.
+local crt_pair_cmp(a: CrtPair, b: CrtPair) -> Ord = ord_then(
+  int_cmp(a.modulus, b.modulus),
+  int_cmp(a.rem, b.rem),
+);
+
+/// Merges two adjacent sorted runs `cur[start..mid]` and `cur[mid..end]` into [out].
+///
+/// ## Params
+/// - [cur]: Source array containing both sorted runs.
+/// - [out]: Accumulator output array.
+/// - [start]: Start index of left run.
+/// - [mid]: End of left run / start of right run.
+/// - [end]: End index of right run.
+///
+/// ## Returns
+/// Output array with both runs stably merged in ascending `(modulus, rem)` order.
+local merge_crt_runs(cur: [CrtPair], out: [CrtPair], start: int, mid: int, end: int) -> [CrtPair] {
+  def = CrtPair(rem: int_zero(), modulus: int_one());
+  loop {
+    initial i = start;
+    initial j = mid;
+    initial .acc = out;
+    while i < mid || j < end;
+    if i >= mid {
+      acc' = acc.push(cur[j] else _ -> def);
+      j' = j + 1;
+    } else if j >= end {
+      acc' = acc.push(cur[i] else _ -> def);
+      i' = i + 1;
+    } else {
+      ai = cur[i] else _ -> def;
+      bj = cur[j] else _ -> def;
+      if ord_is_gt(crt_pair_cmp(ai, bj)) {
+        acc' = acc.push(bj);
+        j' = j + 1;
+      } else {
+        acc' = acc.push(ai);
+        i' = i + 1;
+      };
+    };
+  }.acc
+}
+
+/// Bottom-up iterative merge sort over [CrtPair] arrays in `O(k log k)` time.
+///
+/// ## Params
+/// - [xs]: Unsorted [CrtPair] array.
+///
+/// ## Returns
+/// Sorted [CrtPair] array ordered by `(modulus, rem)`.
+local sort_crt_pairs(xs: [CrtPair]) -> [CrtPair] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    // Double run widths `1, 2, 4, ...` and merge adjacent sorted runs.
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [CrtPair] = [];
+        while start < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        out' = merge_crt_runs(cur, out, start, mid, end);
+        start' = end;
+      }.out;
+      cur' = nxt;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Deduplicates sorted [CrtPair] entries and detects same-modulus residue conflicts.
+///
+/// ## Params
+/// - [sorted]: Normalized [CrtPair] slice sorted by `(modulus, rem)`.
+///
+/// ## Returns
+/// Deduplicated layer, or `#none` when two pairs share a modulus with different residues.
+local dedup_crt_layer(sorted: [CrtPair]) -> [CrtPair] | #none {
+  def = CrtPair(rem: int_zero(), modulus: int_one());
+  st = loop i {
+    initial .out: [CrtPair] = [];
+    initial .conflict = false;
+    while i < sorted.len && !conflict;
+    cur = sorted[i] else _ -> def;
+    if out.len == 0 {
+      out' = out.push(cur);
+    } else {
+      prev = out[out.len - 1] else _ -> def;
+      if int_eq(prev.modulus, cur.modulus) {
+        if !int_eq(prev.rem, cur.rem) {
+          conflict' = true;
+        };
+      } else {
+        out' = out.push(cur);
+      };
+    };
+  };
+  if st.conflict then #none else st.out
+}
+
+/// Runs one bottom-up balanced pairwise CRT merge pass over [layer].
+///
+/// ## Params
+/// - [layer]: Current congruence tree layer (`layer.len >= 2`).
+/// - [max_bits]: Maximum allowed combined modulus bit width.
+///
+/// ## Returns
+/// Next merged tree layer, `#none` on inconsistency, or `#modulusOverflow`.
+local crt_merge_pass(layer: [CrtPair], max_bits: int) -> [CrtPair] | #none | NumError {
+  def = CrtPair(rem: int_zero(), modulus: int_one());
+  st = loop {
+    initial idx = 0;
+    initial .next: [CrtPair] = [];
+    initial .inconsistent = false;
+    initial .saw_overflow = false;
+    while idx < layer.len && !inconsistent;
+    p1 = layer[idx] else _ -> def;
+    if idx + 1 < layer.len {
+      p2 = layer[idx + 1] else _ -> def;
+      res = crt(p1.rem, p1.modulus, p2.rem, p2.modulus, max_bits);
+      match res {
+        #none -> {
+          inconsistent' = true;
+        },
+        #modulusOverflow(_) -> {
+          saw_overflow' = true;
+        },
+        #nonPositiveModulus -> {
+          saw_overflow' = true;
+        },
+        #divByZero -> {
+          saw_overflow' = true;
+        },
+        #negativeExponent -> {
+          saw_overflow' = true;
+        },
+        #negativeRoot -> {
+          saw_overflow' = true;
+        },
+        #nonPositiveDegree -> {
+          saw_overflow' = true;
+        },
+        #exponentOverflow(_) -> {
+          saw_overflow' = true;
+        },
+        #invalidFloat -> {
+          saw_overflow' = true;
+        },
+        merged -> {
+          next' = next.push(merged);
+        },
+      };
+      idx' = idx + 2;
+    } else {
+      next' = next.push(p1);
+      idx' = idx + 1;
+    };
+  };
+  if st.inconsistent { #none } else if st.saw_overflow { #modulusOverflow(max_bits) } else { st.next }
+}
+
+/// Reduces a deduplicated congruence layer bottom-up until one combined congruence remains.
+///
+/// ## Params
+/// - [init_layer]: Non-empty canonicalized congruence array.
+/// - [max_bits]: Maximum allowed combined modulus bit width.
+///
+/// ## Returns
+/// Combined [CrtPair], `#none` if inconsistent, or `#modulusOverflow`.
+local reduce_crt_tree(init_layer: [CrtPair], max_bits: int) -> CrtPair | #none | NumError {
+  def = CrtPair(rem: int_zero(), modulus: int_one());
+  st = loop {
+    initial .layer = init_layer;
+    initial .status = 0;
+    while layer.len > 1 && status == 0;
+    pass = crt_merge_pass(layer, max_bits);
+    match pass {
+      #none -> {
+        status' = 1;
+      },
+      #modulusOverflow(_) -> {
+        status' = 2;
+      },
+      #nonPositiveModulus -> {
+        status' = 2;
+      },
+      #divByZero -> {
+        status' = 2;
+      },
+      #negativeExponent -> {
+        status' = 2;
+      },
+      #negativeRoot -> {
+        status' = 2;
+      },
+      #nonPositiveDegree -> {
+        status' = 2;
+      },
+      #exponentOverflow(_) -> {
+        status' = 2;
+      },
+      #invalidFloat -> {
+        status' = 2;
+      },
+      nxt -> {
+        layer' = nxt;
+      },
+    };
+  };
+  if st.status == 1 { #none } else if st.status == 2 { #modulusOverflow(max_bits) } else {
+    st.layer[0] else _ -> def
+  }
+}
+
+/// Solves a slice of congruences $[(r_i, m_i)]$ via a balanced binary tree of [crt] merges.
+///
+/// Mirrors `crates/zed-num/src/arith.rs::crt_many` (`A1-09`/`C1-08`): validates all moduli upfront in `O(k)`,
+/// canonicalizes by `(m, r_norm)` in `O(k log k)` for 100% permutation invariance, and refuses cleanly on
+/// non-positive or over-wide moduli.
+///
+/// ## Params
+/// - [congruences]: Array of [CrtPair] congruences.
+/// - [max_bits]: Maximum allowed combined modulus bit width.
+///
+/// ## Returns
+/// Combined [CrtPair], `#none` if inconsistent, or [NumError].
+///
+/// ## Fails
+/// - [#nonPositiveModulus]: Any input modulus is $\le 0$.
+/// - [#modulusOverflow]: Any input or combined modulus exceeds [max_bits] bits.
+crt_many(congruences: [CrtPair], max_bits: int) -> CrtPair | #none | NumError {
+  if congruences.len == 0 {
+    if max_bits == 0 { #modulusOverflow(max_bits) } else { CrtPair(rem: int_zero(), modulus: int_one()) }
+  } else {
+    def = CrtPair(rem: int_zero(), modulus: int_one());
+    // Upfront O(k) validation: NonPositiveModulus takes priority over ModulusOverflow.
+    chk = loop i {
+      initial .bad_mod = false;
+      initial .overflow = false;
+      while i < congruences.len && !bad_mod;
+      m = (congruences[i] else _ -> def).modulus;
+      if !int_is_positive(m) {
+        bad_mod' = true;
+      } else if int_bit_len(m) > max_bits {
+        overflow' = true;
+      };
+    };
+    if chk.bad_mod { #nonPositiveModulus } else if chk.overflow { #modulusOverflow(max_bits) } else {
+      normed = loop i {
+        initial .out: [CrtPair] = [];
+        while i < congruences.len;
+        p = congruences[i] else _ -> def;
+        r_n = int_mod_floor_nonzero(p.rem, p.modulus);
+        out' = out.push(CrtPair(rem: r_n, modulus: p.modulus));
+      }.out;
+      match dedup_crt_layer(sort_crt_pairs(normed)) {
+        #none -> #none,
+        init_layer -> reduce_crt_tree(init_layer, max_bits),
+      }
+    }
+  }
+}

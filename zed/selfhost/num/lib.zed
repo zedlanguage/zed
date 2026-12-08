@@ -1,0 +1,315 @@
+//! Public root facade for the pure-Zed `zed-num` port (`zed/selfhost/num/`).
+//!
+//! Mirrors `crates/zed-num/src/lib.rs`, binding together exact unbounded integers (`num.int`, `num.int.ops`,
+//! `num.int.convert`, `num.int.bigint`, `num.int.bigint_div`), exact number theory (`num.arith`,
+//! `num.arith_crt`), canonical IEEE 754 floats (`num.float`, `num.float.pow`, `num.float.display`,
+//! `num.float32`, `num.float16`, `num.bfloat16`), exact canonical rationals (`num.rat`, `num.rat.float_conv`,
+//! `num.rat.round`, `num.rat.sort`), exact IEEE 754 casts and canonical float text (`num.convert_cast`), and
+//! shared 8-bit LSD radix sort (`num.radix`).
+
+import num.arith.{
+  CrtPair,
+  DEFAULT_CRT_MAX_BITS,
+  EgcdResult,
+  ceil_div,
+  crt,
+  egcd,
+  floor_div,
+  gcd,
+  iroot,
+  isqrt,
+  lcm,
+  lcm_checked,
+};
+
+import num.arith_crt.{crt_many};
+
+import num.bfloat16.{
+  CANON_BF16_NAN_BITS,
+  CanonBf16,
+  canon_bf16_classify,
+  canon_bf16_cmp,
+  canon_bf16_eq,
+  canon_bf16_from_bits,
+  canon_bf16_from_f32_bits,
+  canon_bf16_from_f64,
+  canon_bf16_is_finite,
+  canon_bf16_is_infinite,
+  canon_bf16_is_nan,
+  canon_bf16_is_neg_zero,
+  canon_bf16_is_subnormal,
+  canon_bf16_next_down,
+  canon_bf16_next_up,
+  canon_bf16_to_bits,
+  canon_bf16_to_f32_bits,
+  canon_bf16_to_f64,
+};
+
+import num.convert_cast.{
+  f64_to_int_trunc,
+  format_f32_canonical_bits,
+  format_f64_canonical,
+  int_to_f32_round_bits,
+  int_to_f64_round,
+  rat_to_f32_round_bits,
+  rat_to_f64_round,
+  rat_to_int_trunc,
+};
+
+import num.error.{NumError, Ord, num_error_message, ord_to_int};
+
+import num.float.{
+  CANON_F32_NAN_BITS,
+  CANON_F64_NAN_BITS,
+  CanonF64,
+  FloatClass,
+  canon_f64_classify,
+  canon_f64_cmp,
+  canon_f64_eq,
+  canon_f64_from_bits,
+  canon_f64_get,
+  canon_f64_is_finite,
+  canon_f64_is_infinite,
+  canon_f64_is_nan,
+  canon_f64_is_neg_zero,
+  canon_f64_is_subnormal,
+  canon_f64_new,
+  canon_f64_next_down,
+  canon_f64_next_up,
+  canon_f64_sort_slice,
+  canon_f64_to_bits,
+  canon_f64_total_order_key,
+  f64_from_bits,
+  f64_to_bits,
+};
+
+import num.float32.{
+  CanonF32,
+  canon_f32_classify,
+  canon_f32_cmp,
+  canon_f32_eq,
+  canon_f32_from_bits,
+  canon_f32_is_finite,
+  canon_f32_is_infinite,
+  canon_f32_is_nan,
+  canon_f32_is_neg_zero,
+  canon_f32_is_subnormal,
+  canon_f32_next_down,
+  canon_f32_next_up,
+  canon_f32_to_bits,
+  canon_f32_to_f64,
+  canon_f32_total_order_key,
+};
+
+import num.float.display.{
+  canon_bf16_to_string,
+  canon_f16_to_string,
+  canon_f32_to_string,
+  canon_f64_to_string,
+};
+
+import num.float.pow.{canon_f64_pow_int, float_pow_int};
+
+import num.float16.{
+  CANON_F16_NAN_BITS,
+  CanonF16,
+  canon_f16_classify,
+  canon_f16_cmp,
+  canon_f16_eq,
+  canon_f16_from_bits,
+  canon_f16_from_f32_bits,
+  canon_f16_from_f64,
+  canon_f16_is_finite,
+  canon_f16_is_infinite,
+  canon_f16_is_nan,
+  canon_f16_is_neg_zero,
+  canon_f16_is_subnormal,
+  canon_f16_next_down,
+  canon_f16_next_up,
+  canon_f16_to_bits,
+  canon_f16_to_f32_bits,
+  canon_f16_to_f64,
+};
+
+import num.int.{
+  DEFAULT_POW_MAX_BITS,
+  Int,
+  IntHashTokens,
+  int_abs,
+  int_add,
+  int_as_small,
+  int_bit_len,
+  int_cmp,
+  int_eq,
+  int_from_zed,
+  int_hash_tokens,
+  int_is_negative,
+  int_is_odd,
+  int_is_positive,
+  int_is_zero,
+  int_mul,
+  int_neg,
+  int_one,
+  int_signum,
+  int_sub,
+  int_to_string,
+  int_to_zed,
+  int_zero,
+};
+
+import num.int.convert.{
+  int_pow_checked,
+  int_to_i128,
+  int_to_i16,
+  int_to_i32,
+  int_to_i64,
+  int_to_i8,
+  int_to_u128,
+  int_to_u16,
+  int_to_u32,
+  int_to_u64,
+  int_to_u8,
+};
+
+import num.int.ops.{
+  int_div_euclid,
+  int_div_floor,
+  int_gcd,
+  int_lcm,
+  int_mod_floor,
+  int_pow2,
+  int_pow_u32,
+  int_rem_euclid,
+  int_rem_positive,
+};
+
+import num.rat.{
+  Rat,
+  rat_abs,
+  rat_add,
+  rat_ceil,
+  rat_cmp,
+  rat_cmp_int,
+  rat_den,
+  rat_div,
+  rat_eq,
+  rat_floor,
+  rat_from_int,
+  rat_is_integer,
+  rat_is_negative,
+  rat_is_positive,
+  rat_is_zero,
+  rat_mul,
+  rat_neg,
+  rat_new,
+  rat_num,
+  rat_one,
+  rat_pow_checked,
+  rat_recip,
+  rat_sub,
+  rat_to_string,
+  rat_trunc,
+  rat_zero,
+};
+
+import num.rat.float_conv.{
+  canon_bf16_from_rat,
+  canon_f16_from_rat,
+  rat_cmp_canon_bf16,
+  rat_cmp_canon_f16,
+  rat_cmp_canon_f32,
+  rat_cmp_canon_f64,
+  rat_cmp_f32_bits,
+  rat_cmp_f64,
+  rat_from_f32_bits,
+  rat_from_f64,
+  rat_to_f32_rne_bits,
+  rat_to_f64_rne,
+};
+
+import num.rat.round.{
+  RoundMode,
+  rat_allocate,
+  rat_away_from_zero,
+  rat_round_int,
+  rat_round_places,
+  rat_round_ties_away,
+  rat_round_ties_even,
+};
+
+import num.rat.sort.{rat_sort_slice};
+
+/// Self-check of wide `Int` arithmetic, extended GCD, single-congruence CRT, and error messages.
+///
+/// ## Returns
+/// `1` when every integer check passes, `0` otherwise.
+num_int_self_check() -> int {
+  // Wide Int promotion and the Bezout identity from `egcd`.
+  big_a = int_pow2(80);
+  big_b = int_add(big_a, int_from_zed(7));
+  eg = egcd(big_b, int_from_zed(97));
+  ok_eg = int_eq(int_add(int_mul(big_b, eg.x), int_mul(int_from_zed(97), eg.y)), eg.g);
+  // Multi-congruence CRT with one pair returns that pair unchanged.
+  c_res = crt_many([CrtPair(rem: int_from_zed(2), modulus: int_from_zed(3))], DEFAULT_CRT_MAX_BITS);
+  ok_crt = match c_res {
+    #none -> false,
+    #divByZero -> false,
+    #nonPositiveModulus -> false,
+    #negativeExponent -> false,
+    #negativeRoot -> false,
+    #nonPositiveDegree -> false,
+    #exponentOverflow(_) -> false,
+    #modulusOverflow(_) -> false,
+    #invalidFloat -> false,
+    pair -> int_to_zed(pair.rem) == 2 && int_to_zed(pair.modulus) == 3,
+  };
+  ok_msg = num_error_message(#divByZero) == "division by zero";
+  if ok_eg && ok_crt && ok_msg then 1 else 0
+}
+
+/// Self-check of canonical `Rat` reduction, tie rounding, sorting, and narrow-float conversion.
+///
+/// ## Returns
+/// `1` when every rational check passes, `0` otherwise.
+num_rat_self_check() -> int {
+  // Canonical reduction: -6/9 + 1/3 == -1/3.
+  r1 = rat_new(int_from_zed(6), int_from_zed(-9)) else _ -> rat_zero();
+  r2 = rat_new(int_from_zed(1), int_from_zed(3)) else _ -> rat_zero();
+  ok_rat = rat_eq(rat_add(r1, r2), rat_new(int_from_zed(-1), int_from_zed(3)) else _ -> rat_zero());
+  // 1/3 rounds to a positive nonzero f16 and bf16.
+  ok_narrow = canon_f16_to_bits(canon_f16_from_rat(r2)) > 0
+    && canon_bf16_to_bits(canon_bf16_from_rat(r2)) > 0;
+  // Sorting keeps every element, and 5/2 rounds half to even as 2.
+  ok_sort = rat_sort_slice([r2, r1]).len == 2
+    && int_to_zed(rat_round_ties_even(rat_new(int_from_zed(5), int_from_zed(2)) else _ -> rat_zero())) == 2;
+  if ok_rat && ok_narrow && ok_sort then 1 else 0
+}
+
+/// Self-check of canonical NaN, `float_pow_int`, shortest `Display`, and total-order sorting.
+///
+/// ## Returns
+/// `1` when every float check passes, `0` otherwise.
+num_float_self_check() -> int {
+  // A NaN payload canonicalizes to the single quiet NaN.
+  n64 = canon_f64_from_bits(CANON_F64_NAN_BITS + 42);
+  // 1.5^10 = 57.665...
+  p = float_pow_int(1.5, int_from_zed(10));
+  ok_flt = canon_f64_to_bits(n64) == CANON_F64_NAN_BITS
+    && p > 57.0
+    && p < 58.0
+    && canon_f64_to_string(canon_f64_new(0.1 + 0.2)) == "0.30000000000000004";
+  ok_sort = canon_f64_sort_slice([canon_f64_new(2.0), canon_f64_new(-0.0)]).len == 2;
+  // Exact casts: -42.9 truncates to -42, -7/2 is exact in f64 and truncates to -3, -Inf prints as `-inf`.
+  r = rat_new(int_from_zed(-7), int_from_zed(2)) else _ -> rat_zero();
+  ok_cast = int_eq(f64_to_int_trunc(-42.9) else #none -> int_zero(), int_from_zed(-42))
+    && rat_to_f64_round(r) == -3.5
+    && int_to_zed(rat_to_int_trunc(r)) == -3
+    && format_f64_canonical(-1.0 / 0.0) == "-inf";
+  if ok_flt && ok_sort && ok_cast then 1 else 0
+}
+
+/// Self-check running [num_int_self_check], [num_rat_self_check], and [num_float_self_check].
+///
+/// ## Returns
+/// `1` when all numeric self-checks pass, `0` otherwise.
+num_self_check() -> int = num_int_self_check() * num_rat_self_check() * num_float_self_check();

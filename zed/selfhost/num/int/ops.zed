@@ -1,0 +1,288 @@
+//! Division, remainder, exponentiation, shifts, and GCD/LCM methods for [Int].
+//!
+//! Mirrors the second half of `crates/zed-num/src/int.rs` (`div_floor`, `mod_floor`, `div_euclid`,
+//! `rem_euclid`, `rem_positive`, `pow`, `pow2`, `gcd`, `lcm`, and `gcd_u64`), separated into `num.int.ops` to
+//! keep every source file strictly under 500 LOC.
+
+import num.error.{NumError};
+
+import num.int.{
+  Int,
+  int_abs,
+  int_add,
+  int_from_bigint,
+  int_from_zed,
+  int_is_negative,
+  int_is_positive,
+  int_is_zero,
+  int_mul,
+  int_one,
+  int_sub,
+  int_to_signed_limbs,
+  int_zero,
+};
+
+import num.int.bigint.{limbs_from_nonneg, limbs_is_zero, limbs_shl, limbs_shr};
+
+import num.int.bigint_div.{limbs_div_rem, limbs_gcd, limbs_pow};
+
+/// Computes truncating quotient and remainder `(q, r)` satisfying `a = q * b + r` (`sign(r) == sign(a)`).
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Non-zero divisor.
+///
+/// ## Returns
+/// Record with truncating quotient `q` and remainder `r`.
+local int_trunc_div_rem(a: Int, b: Int) -> { q: Int, r: Int } {
+  // Divide the magnitudes, then apply Rust's truncating-division signs: the quotient is negative when the
+  // operand signs differ, and the remainder takes the sign of [a]. A zero result is never negative.
+  sa = int_to_signed_limbs(a);
+  sb = int_to_signed_limbs(b);
+  dr = limbs_div_rem(sa.limbs, sb.limbs);
+  q_neg = sa.neg != sb.neg && !limbs_is_zero(dr.q);
+  r_neg = sa.neg && !limbs_is_zero(dr.r);
+  .q = int_from_bigint(q_neg, dr.q);
+  .r = int_from_bigint(r_neg, dr.r);
+}
+
+/// Floor integer division $\lfloor a / b \rfloor$ assuming $b \ne 0$.
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Non-zero divisor.
+///
+/// ## Returns
+/// Exact floor quotient $\lfloor a / b \rfloor$.
+int_div_floor_nonzero(a: Int, b: Int) -> Int {
+  // Floor division: when the truncated remainder is nonzero and its sign differs from [b], the quotient was
+  // rounded toward zero instead of down, so step it down by one.
+  tr = int_trunc_div_rem(a, b);
+  if !int_is_zero(tr.r) && int_is_negative(tr.r) != int_is_negative(b) { int_sub(tr.q, int_one()) } else {
+    tr.q
+  }
+}
+
+/// Floor integer division $\lfloor a / b \rfloor$ (rounds toward $-\infty$).
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Divisor.
+///
+/// ## Returns
+/// Exact floor quotient, or `#divByZero` when $b = 0$.
+///
+/// ## Fails
+/// - [#divByZero]: Raised when [b] is zero.
+int_div_floor(a: Int, b: Int) -> Int | NumError = if int_is_zero(
+  b,
+) then #divByZero else int_div_floor_nonzero(a, b);
+
+/// Floor remainder $a - \lfloor a / b \rfloor b$ assuming $b \ne 0$ (shares sign of [b]).
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Non-zero divisor.
+///
+/// ## Returns
+/// Exact floor remainder.
+int_mod_floor_nonzero(a: Int, b: Int) -> Int {
+  // Floor modulo: a nonzero remainder whose sign differs from [b] moves into [b]'s sign range by adding [b].
+  tr = int_trunc_div_rem(a, b);
+  if !int_is_zero(tr.r) && int_is_negative(tr.r) != int_is_negative(b) { int_add(tr.r, b) } else { tr.r }
+}
+
+/// Floor remainder $a - \lfloor a / b \rfloor b$ (shares sign of [b]).
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Divisor.
+///
+/// ## Returns
+/// Exact floor remainder, or `#divByZero` when $b = 0$.
+///
+/// ## Fails
+/// - [#divByZero]: Raised when [b] is zero.
+int_mod_floor(a: Int, b: Int) -> Int | NumError = if int_is_zero(
+  b,
+) then #divByZero else int_mod_floor_nonzero(a, b);
+
+/// Euclidean division quotient $q$ satisfying $a = q b + r$ with $0 \le r < |b|$.
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Divisor.
+///
+/// ## Returns
+/// Euclidean quotient, or `#divByZero` when $b = 0$.
+///
+/// ## Fails
+/// - [#divByZero]: Raised when [b] is zero.
+int_div_euclid(a: Int, b: Int) -> Int | NumError {
+  if int_is_zero(b) { #divByZero } else {
+    // Euclidean quotient: a negative truncated remainder means the quotient must move one step (down for
+    // positive [b], up for negative [b]) so the remainder becomes nonnegative.
+    tr = int_trunc_div_rem(a, b);
+    if int_is_negative(tr.r) {
+      if int_is_positive(b) then int_sub(tr.q, int_one()) else int_add(tr.q, int_one())
+    } else { tr.q }
+  }
+}
+
+/// Euclidean remainder $r$ satisfying $a = q b + r$ with $0 \le r < |b|$.
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Divisor.
+///
+/// ## Returns
+/// Euclidean remainder in $[0, |b| - 1]$, or `#divByZero` when $b = 0$.
+///
+/// ## Fails
+/// - [#divByZero]: Raised when [b] is zero.
+int_rem_euclid(a: Int, b: Int) -> Int | NumError {
+  if int_is_zero(b) { #divByZero } else {
+    // Euclidean remainder: shift a negative truncated remainder by `|b|` so it lands in `[0, |b|)`.
+    tr = int_trunc_div_rem(a, b);
+    if int_is_negative(tr.r) { if int_is_positive(b) then int_add(tr.r, b) else int_sub(tr.r, b) } else {
+      tr.r
+    }
+  }
+}
+
+/// Positive-modulus Euclidean remainder $a \bmod m$ requiring $m \ge 1$.
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [modulus]: Strictly positive modulus ($m \ge 1$).
+///
+/// ## Returns
+/// Canonical residue in $[0, m - 1]$, or `#nonPositiveModulus` when $m \le 0$.
+///
+/// ## Fails
+/// - [#nonPositiveModulus]: Raised when [modulus] is zero or negative.
+int_rem_positive(a: Int, modulus: Int) -> Int | NumError = if !int_is_positive(
+  modulus,
+) then #nonPositiveModulus else int_mod_floor_nonzero(a, modulus);
+
+/// Exact non-negative integer power $base^{exp}$ ($0^0 = 1$).
+///
+/// ## Params
+/// - [base]: Exact integer base.
+/// - [exp]: Non-negative integer exponent (`exp >= 0`).
+///
+/// ## Returns
+/// Exact canonical [Int] equal to $base^{exp}$.
+int_pow_u32(base: Int, exp: int) -> Int {
+  if exp <= 0 { int_one() } else {
+    match base.repr {
+      // `0`, `1`, and `-1` have closed-form powers; any other base goes through limb exponentiation, and the
+      // result is negative only for a negative base with an odd exponent.
+      #small(val) -> if val == 0 { int_zero() } else if val == 1 { int_one() } else if val == -1 {
+        Int(repr: #small(if bitAnd(exp, 1) == 0 then 1 else -1))
+      } else {
+        sl = int_to_signed_limbs(base);
+        int_from_bigint(sl.neg && bitAnd(exp, 1) != 0, limbs_pow(sl.limbs, exp))
+      },
+      #big(neg, limbs) -> int_from_bigint(neg && bitAnd(exp, 1) != 0, limbs_pow(limbs, exp)),
+    }
+  }
+}
+
+/// Exact bounded power of two $2^{shift}$ ($shift \ge 0$).
+///
+/// ## Params
+/// - [shift]: Non-negative bit shift ($0 \le shift \le 65535$).
+///
+/// ## Returns
+/// Canonical [Int] equal to $2^{shift}$.
+int_pow2(shift: int[0..]) -> Int = if shift < 63 { Int(repr: #small(shl(1, shift))) } else {
+  // As in Rust `Int::pow2`, shifts below 63 fit the `#small` range; larger shifts build limbs.
+  int_from_bigint(false, limbs_shl([1], shift))
+};
+
+/// Exact left bit-shift $x \cdot 2^{shift}$ for $shift \ge 0$.
+///
+/// ## Params
+/// - [x]: Integer operand.
+/// - [shift]: Non-negative bit shift.
+///
+/// ## Returns
+/// Canonical [Int] equal to $x \cdot 2^{shift}$.
+int_shl(x: Int, shift: int) -> Int {
+  if shift <= 0 || int_is_zero(x) { x } else {
+    // Shift the magnitude left by [shift] bits and keep the sign.
+    sl = int_to_signed_limbs(x);
+    int_from_bigint(sl.neg, limbs_shl(sl.limbs, shift))
+  }
+}
+
+/// Exact unsigned magnitude right shift $\lfloor |x| / 2^{shift} \rfloor$.
+///
+/// ## Params
+/// - [x]: [Int] operand whose magnitude is shifted right.
+/// - [shift]: Non-negative bit shift.
+///
+/// ## Returns
+/// Non-negative canonical [Int] equal to $\lfloor |x| / 2^{shift} \rfloor$.
+int_shr_mag(x: Int, shift: int) -> Int {
+  if shift <= 0 { int_abs(x) } else {
+    // Shift the magnitude right by [shift] bits; the result is always nonnegative.
+    sl = int_to_signed_limbs(x);
+    int_from_bigint(false, limbs_shr(sl.limbs, shift))
+  }
+}
+
+/// Unsigned 64-bit Euclidean GCD helper mirroring `crates/zed-num/src/int.rs::gcd_u64`.
+///
+/// ## Params
+/// - [a]: Non-negative integer ($0 \le a < 2^{64}$).
+/// - [b]: Non-negative integer ($0 \le b < 2^{64}$).
+///
+/// ## Returns
+/// Non-negative greatest common divisor of [a] and [b].
+gcd_u64(a: int, b: int) -> int = loop {
+  initial .x = a;
+  initial y = b;
+  while y != 0;
+  // Euclid's algorithm on machine integers: `(x, y) <- (y, x mod y)` until `y == 0`.
+  r = x mod y else _ -> 0;
+  x' = y;
+  y' = r;
+}.x;
+
+/// Non-negative greatest common divisor ($\gcd(0, 0) = 0$) with inline `u64` fast path.
+///
+/// ## Params
+/// - [a]: First integer operand.
+/// - [b]: Second integer operand.
+///
+/// ## Returns
+/// Canonical non-negative [Int] equal to $\gcd(a, b)$.
+int_gcd(a: Int, b: Int) -> Int = match a.repr {
+  #small(sa) -> match b.repr {
+    // Two small operands use the machine loop; any big operand switches to limb GCD on the magnitudes.
+    #small(sb) -> int_from_zed(gcd_u64(abs(sa), abs(sb))),
+    #big(_, limbs) -> int_from_bigint(false, limbs_gcd(limbs_from_nonneg(abs(sa)), limbs)),
+  },
+  #big(_, limbs) -> {
+    sb = int_to_signed_limbs(b);
+    int_from_bigint(false, limbs_gcd(limbs, sb.limbs))
+  },
+};
+
+/// Non-negative least common multiple (`0` if either operand is `0`).
+///
+/// ## Params
+/// - [a]: First integer operand.
+/// - [b]: Second integer operand.
+///
+/// ## Returns
+/// Canonical non-negative [Int] equal to $\operatorname{lcm}(a, b)$.
+int_lcm(a: Int, b: Int) -> Int {
+  if int_is_zero(a) || int_is_zero(b) { int_zero() } else {
+    g = int_gcd(a, b);
+    // `lcm = |a / gcd * b|`; dividing first keeps the intermediate product small, and the division is exact.
+    int_abs(int_mul(int_div_floor_nonzero(a, g), b))
+  }
+}

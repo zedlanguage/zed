@@ -1,0 +1,347 @@
+//! Plain-text and ANSI colored diagnostic renderers with terminal-safe escaping, 4-space tab expansion,
+//! bounded long-line windowing, multi-line underlines, bounded per-label line-event scheduling, bounded
+//! derivations, and repair menus.
+//!
+//! Mirrors `crates/zed-diag/src/render_text.rs` 1-to-1.
+
+import diag.model.{DerivationStep, DiagDoc, Label, label_primary, severity_as_str};
+
+import diag.render_sections.{
+  Palette,
+  RenderStyle,
+  palette_for_style,
+  palette_severity_color,
+  render_active_constraints_section,
+  render_derivation_section,
+  render_repairs_section,
+  render_target_blocker_section,
+};
+
+import diag.render_text_lines.{render_file_label_group};
+
+import diag.repair.{RepairOption, TextEdit};
+
+import diag.sanitize.{sanitize_inline};
+
+import span.source.{SourceMap, source_map_get, source_map_new};
+
+import span.types.{FileId, Span, file_id_new, span_synthetic};
+
+/// Label paired with its original index in `diag.labels` for deterministic sorting.
+///
+/// ## Fields
+/// - [orig_idx]: Zero-based index in `diag.labels`.
+/// - [label]: Source-attached [Label].
+struct IndexedLabel { orig_idx: int, label: Label }
+
+/// Compares two [IndexedLabel] items by `(file, start, end, !primary, orig_idx)`.
+///
+/// ## Params
+/// - [a]: Left [IndexedLabel].
+/// - [b]: Right [IndexedLabel].
+///
+/// ## Returns
+/// `true` iff [a] sorts strictly after [b].
+local indexed_label_after(a: IndexedLabel, b: IndexedLabel) -> bool {
+  sa = a.label.span;
+  sb = b.label.span;
+  if sa.file.raw != sb.file.raw { sa.file.raw > sb.file.raw } else if sa.start.raw != sb.start.raw {
+    sa.start.raw > sb.start.raw
+  } else if sa.end.raw != sb.end.raw { sa.end.raw > sb.end.raw } else if a.label.primary != b.label.primary {
+    !a.label.primary
+  } else { a.orig_idx > b.orig_idx }
+}
+
+/// Sorts [items] stably by `(file, start, end, !primary, orig_idx)` in `O(L log L)`.
+///
+/// ## Params
+/// - [items]: Non-synthetic [IndexedLabel] array.
+///
+/// ## Returns
+/// Deterministically sorted [IndexedLabel] array.
+local sort_indexed_labels(items: [IndexedLabel]) -> [IndexedLabel] {
+  n = items.len;
+  if n <= 1 { items } else {
+    // Sentinel fallback is never reached because `0 <= i < mid <= n` and `mid <= j < end <= n`.
+    def = IndexedLabel(orig_idx: 0, label: label_primary(span_synthetic(), ""));
+    loop {
+      initial .cur = items;
+      initial width = 1;
+      while width < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [IndexedLabel] = [];
+        while start < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        merged = loop {
+          initial i = start;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          if i >= mid {
+            acc' = acc.push(cur[j] else #outOfBounds -> def);
+            j' = j + 1;
+          } else if j >= end {
+            acc' = acc.push(cur[i] else #outOfBounds -> def);
+            i' = i + 1;
+          } else {
+            ai = cur[i] else #outOfBounds -> def;
+            bj = cur[j] else #outOfBounds -> def;
+            if indexed_label_after(ai, bj) {
+              acc' = acc.push(bj);
+              j' = j + 1;
+            } else {
+              acc' = acc.push(ai);
+              i' = i + 1;
+            };
+          };
+        }.acc;
+        out' = merged;
+        start' = end;
+      }.out;
+      cur' = nxt;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Renders all non-synthetic label groups of [diag] grouped by [FileId].
+///
+/// ## Params
+/// - [diag]: Structured [DiagDoc].
+/// - [sources]: Active [SourceMap].
+/// - [p]: Active [Palette].
+///
+/// ## Returns
+/// Rendered snippet sections across all referenced source files.
+local render_labels_section(diag: DiagDoc, sources: SourceMap, p: Palette) -> Utf8String {
+  raw = loop i {
+    initial .out: [IndexedLabel] = [];
+    while i < diag.labels.len;
+    next_out = match diag.labels[i] {
+      #outOfBounds -> out,
+      lbl -> if !lbl.span.is_synthetic { out.push(IndexedLabel(orig_idx: i, label: lbl)) } else { out },
+    };
+    out' = next_out;
+  }.out;
+  sorted = sort_indexed_labels(raw);
+  loop {
+    initial i = 0;
+    initial .out = "";
+    while i < sorted.len;
+    fid = match sorted[i] { #outOfBounds -> file_id_new(0), il -> il.label.span.file };
+    grp_end = loop {
+      initial .j = i + 1;
+      while j < sorted.len
+        && match sorted[j] { #outOfBounds -> false, il -> il.label.span.file.raw == fid.raw };
+      j' = j + 1;
+    }.j;
+    grp_labels = loop k {
+      initial .gs: [Label] = [];
+      while k < grp_end - i;
+      next_gs = match sorted[i + k] { #outOfBounds -> gs, il -> gs.push(il.label) };
+      gs' = next_gs;
+    }.gs;
+    chunk = match source_map_get(sources, fid) {
+      #none -> "",
+      sf -> render_file_label_group(diag.severity, grp_labels, sf, p),
+    };
+    out' = out ++ chunk;
+    i' = grp_end;
+  }.out
+}
+
+/// Renders one complete [DiagDoc] using palette [p].
+///
+/// ## Params
+/// - [diag]: Structured [DiagDoc].
+/// - [sources]: Active [SourceMap].
+/// - [p]: Active [Palette].
+///
+/// ## Returns
+/// Complete formatted diagnostic text.
+local render_doc_with_palette(diag: DiagDoc, sources: SourceMap, p: Palette) -> Utf8String {
+  sev_color = palette_severity_color(p, diag.severity);
+  head = sev_color
+    ++ severity_as_str(diag.severity)
+    ++ "["
+    ++ diag.code.raw
+    ++ "]"
+    ++ p.reset
+    ++ ": "
+    ++ p.bold
+    ++ sanitize_inline(diag.headline)
+    ++ p.reset
+    ++ "\n";
+  notes_txt = loop i {
+    initial .out = "";
+    while i < diag.notes.len;
+    out' = out
+      ++ "  "
+      ++ p.note
+      ++ "note:"
+      ++ p.reset
+      ++ " "
+      ++ sanitize_inline(diag.notes[i] else #outOfBounds -> "")
+      ++ "\n";
+  }.out;
+  head
+    ++ render_labels_section(diag, sources, p)
+    ++ render_derivation_section(diag, sources, p)
+    ++ render_active_constraints_section(diag.active_constraints, p)
+    ++ notes_txt
+    ++ render_target_blocker_section(diag.target_blocker, p)
+    ++ render_repairs_section(diag.repairs, sources, p)
+}
+
+/// Renders a batch of diagnostics under [style] separated by a single blank line.
+///
+/// ## Params
+/// - [diags]: Diagnostics slice.
+/// - [sources]: Active [SourceMap].
+/// - [style]: [RenderStyle] (`#plain` or `#ansi`).
+///
+/// ## Returns
+/// Rendered diagnostic batch text.
+local render_batch_with_style(diags: [DiagDoc], sources: SourceMap, style: RenderStyle) -> Utf8String {
+  p = palette_for_style(style);
+  loop i {
+    initial .out = "";
+    while i < diags.len;
+    sep = if i > 0 then "\n" else "";
+    chunk = match diags[i] { #outOfBounds -> "", d -> render_doc_with_palette(d, sources, p) };
+    out' = out ++ sep ++ chunk;
+  }.out
+}
+
+/// Renders a single [DiagDoc] in plain UTF-8 text against [sources].
+///
+/// ## Params
+/// - [diag]: Structured [DiagDoc].
+/// - [sources]: Active [SourceMap].
+///
+/// ## Returns
+/// Plain-text diagnostic string.
+render_plain(diag: DiagDoc, sources: SourceMap) -> Utf8String = render_doc_with_palette(
+  diag,
+  sources,
+  palette_for_style(#plain),
+);
+
+/// Renders a batch of [DiagDoc]s in plain UTF-8 text against [sources].
+///
+/// ## Params
+/// - [diags]: Array of diagnostics.
+/// - [sources]: Active [SourceMap].
+///
+/// ## Returns
+/// Plain-text diagnostic batch.
+render_plain_batch(diags: [DiagDoc], sources: SourceMap) -> Utf8String = render_batch_with_style(
+  diags,
+  sources,
+  #plain,
+);
+
+/// Renders a single [DiagDoc] with ANSI SGR terminal colors against [sources].
+///
+/// ## Params
+/// - [diag]: Structured [DiagDoc].
+/// - [sources]: Active [SourceMap].
+///
+/// ## Returns
+/// ANSI-colored diagnostic string (stripping SGR sequences equals [render_plain] byte-for-byte).
+render_ansi(diag: DiagDoc, sources: SourceMap) -> Utf8String = render_doc_with_palette(
+  diag,
+  sources,
+  palette_for_style(#ansi),
+);
+
+/// Renders a batch of [DiagDoc]s with ANSI SGR terminal colors against [sources].
+///
+/// ## Params
+/// - [diags]: Array of diagnostics.
+/// - [sources]: Active [SourceMap].
+///
+/// ## Returns
+/// ANSI-colored diagnostic batch.
+render_ansi_batch(diags: [DiagDoc], sources: SourceMap) -> Utf8String = render_batch_with_style(
+  diags,
+  sources,
+  #ansi,
+);
+
+/// Remaps every non-synthetic span inside [diag] onto [target_id] for single-file [render].
+///
+/// ## Params
+/// - [diag]: Input [DiagDoc].
+/// - [target_id]: Target single-file [FileId].
+///
+/// ## Returns
+/// Remapped [DiagDoc] with labels, derivation steps, and repair edits pointing at [target_id].
+local remap_doc_file(diag: DiagDoc, target_id: FileId) -> DiagDoc {
+  remap_sp = (sp: Span) -> if sp.is_synthetic then sp else sp with { file = target_id };
+  labels = loop i {
+    initial .out: [Label] = [];
+    while i < diag.labels.len;
+    next_out = match diag.labels[i] {
+      #outOfBounds -> out,
+      l -> out.push(l with { span = remap_sp(l.span) }),
+    };
+    out' = next_out;
+  }.out;
+  derivation = loop i {
+    initial .out: [DerivationStep] = [];
+    while i < diag.derivation.len;
+    next_out = match diag.derivation[i] {
+      #outOfBounds -> out,
+      s -> {
+        sp2 = match s.span { #none -> #none, sp -> remap_sp(sp) };
+        out.push(DerivationStep(span: sp2, message: s.message))
+      },
+    };
+    out' = next_out;
+  }.out;
+  repairs = loop i {
+    initial .out: [RepairOption] = [];
+    while i < diag.repairs.len;
+    next_out = match diag.repairs[i] {
+      #outOfBounds -> out,
+      r -> {
+        edits2 = loop j {
+          initial .es: [TextEdit] = [];
+          while j < r.edits.len;
+          next_es = match r.edits[j] {
+            #outOfBounds -> es,
+            e -> es.push(TextEdit(span: remap_sp(e.span), replacement: e.replacement)),
+          };
+          es' = next_es;
+        }.es;
+        out.push(r with { edits = edits2 })
+      },
+    };
+    out' = next_out;
+  }.out;
+  diag with { labels = labels, derivation = derivation, repairs = repairs }
+}
+
+/// Backwards-compatible single-file plain renderer mirroring `crates/zed-diag/src/render_text.rs::render`.
+///
+/// Builds a one-file [SourceMap] preserving raw byte offsets and remaps any non-synthetic file IDs across
+/// labels, derivations, and repair edits.
+///
+/// ## Params
+/// - [diag]: Structured [DiagDoc].
+/// - [file_name]: Display file name.
+/// - [source]: Raw UTF-8 source text.
+///
+/// ## Returns
+/// Plain-text rendered diagnostic.
+render(diag: DiagDoc, file_name: Utf8String, source: Utf8String) -> Utf8String {
+  // As in Rust, a source that `add_file_raw` rejects renders against the empty map without remapping.
+  match source_map_new().add_file_raw(file_name, source) {
+    #fileTooLarge(_, _) -> render_plain(diag, source_map_new()),
+    #tooManyFiles -> render_plain(diag, source_map_new()),
+    (map, single_id) -> render_plain(remap_doc_file(diag, single_id), map),
+  }
+}

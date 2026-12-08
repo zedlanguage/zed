@@ -1,0 +1,338 @@
+//! Offline diagnostic rule catalog (part 1a: rules 1–24).
+//!
+//! Mirrors `crates/zed-diag/src/diag_catalog_part1.rs (1..24)` 1-to-1 with zero skipped rules and exact
+//! byte-for-byte text parity across every field.
+
+import diag.diag_catalog_types.{RuleExplain, rule_explain_new};
+
+/// Builds catalog rules `E_AMBIGUOUS_CALL` through `E_BRANCH_SHAPE_MISMATCH`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part1a_c1() -> [RuleExplain] = [
+  // Permanent rule `E_AMBIGUOUS_CALL`.
+  rule_explain_new(
+    "E_AMBIGUOUS_CALL",
+    "Ambiguous overload call",
+    #error,
+    "Multiple incomparable overloads match the call arguments with equal specificity.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}4.2",
+    "f(x: int, y: any) -> int = x; f(x: any, y: int) -> int = y; f(1, 2)",
+    "Add a more specific overload `f(x: int, y: int) -> int` or narrow arguments.",
+    #apiChanging,
+  ),
+  // Permanent rule `E_ARITY_MISMATCH`.
+  rule_explain_new(
+    "E_ARITY_MISMATCH",
+    "Wrong argument count",
+    #error,
+    "Call supplies a different number of arguments than the callee's parameter list.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}4.2",
+    "add(a: int, b: int) -> int = a + b; add(1)",
+    "add(1, 2)",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_BRANCH_BINDING_MISMATCH`.
+  rule_explain_new(
+    "E_BRANCH_BINDING_MISMATCH",
+    "Mismatched Form 2 exposed bindings across conditional branches",
+    #error,
+    "Every reachable Form 2 exposed-bindings branch of an `if`/`else` or `match` must bind the ex"
+      ++ "act same set of non-`local` names.",
+    "design/03-core-calculus-and-semantics/02-values-and-equality.md \u{00a7}2.1",
+    "if c { a = 1; b = 2; } else { a = 3; }",
+    "if c { a = 1; local b = 2; } else { a = 3; }",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_BRANCH_SHAPE_MISMATCH`.
+  rule_explain_new(
+    "E_BRANCH_SHAPE_MISMATCH",
+    "Mismatched block shapes across conditional branches",
+    #error,
+    "Every reachable branch of an `if`/`else`, one-armed `if`, or `match` must share the exact sa"
+      ++ "me block form (all empty Form 0, all bare expression Form 1/3, or all exposed-bindings recor"
+      ++ "d Form 2).",
+    "design/03-core-calculus-and-semantics/02-values-and-equality.md \u{00a7}2.1",
+    "if c { a = 1; } else { 2 }",
+    "if c { local a = 1; a } else { 2 }",
+    #localControlOrFallback,
+  ),
+];
+
+/// Builds catalog rules `E_CAP_UNGRANTED` through `E_CRYPTOSAFE_UNBOUNDED_INT`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part1a_c2() -> [RuleExplain] = [
+  // Permanent rule `E_CAP_UNGRANTED`.
+  rule_explain_new(
+    "E_CAP_UNGRANTED",
+    "Ungranted dependency capability",
+    #error,
+    "A dependency unit invokes a capability that its importer manifest did not grant.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.4",
+    "dep calls `now()` while root `zed.manifest` omits `grants = \"dep: clock;\"`",
+    "Add `grants = \"dep: clock;\";` to `zed.manifest`.",
+    #capabilityOrTargetChanging,
+  ),
+  // Permanent rule `E_CONCURRENT_EXTERNAL_EFFECT`.
+  rule_explain_new(
+    "E_CONCURRENT_EXTERNAL_EFFECT",
+    "Unordered concurrent conflicting external effects",
+    #error,
+    "Unordered operands or sibling bindings reach conflicting external writes or order-dependent "
+      ++ "reads without an `@after(...)` edge, data dependency, or commuting port facet.",
+    "design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md \u{00a7}6.1",
+    "local x = now(); local y = now(); x + y",
+    "local x = now(); local y = @after(x) now(); x + y",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_CONTRACT_NOT_BOOL`.
+  rule_explain_new(
+    "E_CONTRACT_NOT_BOOL",
+    "Contract predicate is not boolean",
+    #error,
+    "`@ensure`, `@invariant`, or `@checked` predicates must have type `bool`.",
+    "design/04-type-system-and-verification/06-contracts-and-proofs.md \u{00a7}1",
+    "@ensure(x + 1) f(x: int) -> int = x;",
+    "@ensure(result >= 0) f(x: int[0..]) -> int = x;",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_CRYPTOSAFE_UNBOUNDED_INT`.
+  rule_explain_new(
+    "E_CRYPTOSAFE_UNBOUNDED_INT",
+    "Secret-dependent `int` operation not proved within 128 bits inside `@cryptosafe`",
+    #error,
+    "Inside `@cryptosafe`, every secret-dependent integer operation must be statically proved to "
+      ++ "fit within 128 bits so execution never falls back to variable-time arbitrary-precision heap "
+      ++ "allocation.",
+    "design/04-type-system-and-verification/04-facets-units-and-security.md \u{00a7}7.3",
+    "@cryptosafe f(a: int with taint(#secret), b: int with taint(#secret)) -> int = a * b;",
+    "@cryptosafe f(a: int with taint(#secret), b: int with taint(#secret)) -> int = bitAnd(a, 0xF"
+      ++ "FFF_FFFF) * bitAnd(b, 0xFFFF_FFFF);",
+    #localControlOrFallback,
+  ),
+];
+
+/// Builds catalog rules `E_DEAD_EFFECTLESS_BLOCK` through `E_FUEL_SCC_MISMATCH`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part1a_c3() -> [RuleExplain] = [
+  // Permanent rule `E_DEAD_EFFECTLESS_BLOCK`.
+  rule_explain_new(
+    "E_DEAD_EFFECTLESS_BLOCK",
+    "Dead effectless Form 0 block",
+    #error,
+    "An explicit functionally empty Form 0 block has neither `writesExternal` nor an enclosing lo"
+      ++ "op/stream effect (`break;`, `emit`, `x' =`, `x*.m()`).",
+    "design/03-core-calculus-and-semantics/02-values-and-equality.md \u{00a7}2.1",
+    "f() { local a = 1; }",
+    "f() { local a = 1; a }",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_DUPLICATE_FIELD`.
+  rule_explain_new(
+    "E_DUPLICATE_FIELD",
+    "Duplicate record or struct field",
+    #error,
+    "A struct definition, record literal, constructor call, or `with` update lists a field more t"
+      ++ "han once.",
+    "design/04-type-system-and-verification/01-set-theoretic-types.md \u{00a7}4.2",
+    "{ x: 1, x: 2 }",
+    "{ x: 2 }",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_EMPTY_BLOCK_VALUE`.
+  rule_explain_new(
+    "E_EMPTY_BLOCK_VALUE",
+    "Functionally empty Form 0 block used in value position",
+    #error,
+    "A Form 0 effect-only block, conditional, loop, or Form 0 function call produces no value and"
+      ++ " cannot be assigned or passed as an expression.",
+    "design/03-core-calculus-and-semantics/02-values-and-equality.md \u{00a7}2.1",
+    "x = if c { m.stdout <- \"hi\"; };",
+    "if c { m.stdout <- \"hi\"; };",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_FUEL_SCC_MISMATCH`.
+  rule_explain_new(
+    "E_FUEL_SCC_MISMATCH",
+    "Inconsistent `@fuel(n)` annotations across mutually recursive functions",
+    #error,
+    "All functions in the same mutually recursive SCC must either omit `@fuel(n)` or declare iden"
+      ++ "tical `@fuel(n)` limits and exhaustion atoms.",
+    "design/03-core-calculus-and-semantics/04-generations-and-recursion.md \u{00a7}4.5",
+    "@fuel(2) ping(n: int) -> int | #fuelExhausted = pong(n); @fuel(5) pong(n: int) -> int | #fue"
+      ++ "lExhausted = ping(n);",
+    "@fuel(5) ping(n: int) -> int | #fuelExhausted = pong(n); @fuel(5) pong(n: int) -> int | #fue"
+      ++ "lExhausted = ping(n);",
+    #apiChanging,
+  ),
+];
+
+/// Builds catalog rules `E_GUARDED_OR_PAT_OVERLAP` through `E_INVALID_KEY_TYPE`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part1a_c4() -> [RuleExplain] = [
+  // Permanent rule `E_GUARDED_OR_PAT_OVERLAP`.
+  rule_explain_new(
+    "E_GUARDED_OR_PAT_OVERLAP",
+    "Overlapping guarded or-pattern alternatives",
+    #error,
+    "Alternatives of a guarded `|` pattern with binders overlap, making binder provenance ambiguous.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}3.1",
+    "match x { (a | a) where a > 0 -> a, _ -> 0 }",
+    "Split into separate guarded arms or disjoint patterns.",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_INFIX_PRECEDENCE`.
+  rule_explain_new(
+    "E_INFIX_PRECEDENCE",
+    "Unparenthesized operand next to infix call",
+    #error,
+    "Arithmetic or prefix operators adjacent to `~op~` require explicit parentheses.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}4.1",
+    "a + b ~combine~ c",
+    "(a + b) ~combine~ c",
+    #formatOnly,
+  ),
+  // Permanent rule `E_INVALID_ELSE_PAT`.
+  rule_explain_new(
+    "E_INVALID_ELSE_PAT",
+    "Invalid or refutable `else` handler pattern",
+    #error,
+    "`else` handlers accept only `#tag`, irrefutable positional binders, `|`, `_`, or a variable "
+      ++ "binder.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}2.2",
+    "g() else #err(0) -> 1",
+    "g() else #err(v) -> match v { 0 -> 1, _ -> 0 }",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_INVALID_KEY_TYPE`.
+  rule_explain_new(
+    "E_INVALID_KEY_TYPE",
+    "Invalid collection key type",
+    #error,
+    "Map/Set/morphism keys forbid NaN-capable floats and function types lacking decidable equalit"
+      ++ "y/order.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}6.1",
+    "f(x: f64) = Map((x, 1));",
+    "f(x: f64) = if x == x { Map((x, 1)) } else { Map() };",
+    #localControlOrFallback,
+  ),
+];
+
+/// Builds catalog rules `E_INVALID_OPERATOR` through `E_LEX_FORBIDDEN_BOM`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part1a_c5() -> [RuleExplain] = [
+  // Permanent rule `E_INVALID_OPERATOR`.
+  rule_explain_new(
+    "E_INVALID_OPERATOR",
+    "Incompatible operator operand types",
+    #error,
+    "Operator was applied to operands whose carriers do not support it.",
+    "design/04-type-system-and-verification/07-diagnostics-and-repairs.md \u{00a7}6.1",
+    "1 + \"two\"",
+    "1 + 2",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_INVALID_RANGE`.
+  rule_explain_new(
+    "E_INVALID_RANGE",
+    "Invalid or empty refinement range bound",
+    #error,
+    "A range type annotation has an inverted, non-constant, or malformed bound.",
+    "design/04-type-system-and-verification/01-set-theoretic-types.md \u{00a7}1.2",
+    "x: int[10..=2]",
+    "x: int[2..=10]",
+    #apiChanging,
+  ),
+  // Permanent rule `E_LEX_BIDI_CHAR`.
+  rule_explain_new(
+    "E_LEX_BIDI_CHAR",
+    "Forbidden bidirectional control character",
+    #error,
+    "Raw Unicode `Bidi_Control` characters are rejected in source to prevent visual spoofing.",
+    "design/02-lexical-and-syntax/01-lexical-structure.md \u{00a7}1",
+    "s = \"\\u202Eabc\"; (raw U+202E byte)",
+    "s = \"\\u{202E}abc\";",
+    #formatOnly,
+  ),
+  // Permanent rule `E_LEX_FORBIDDEN_BOM`.
+  rule_explain_new(
+    "E_LEX_FORBIDDEN_BOM",
+    "Forbidden UTF-8 byte order mark",
+    #error,
+    "Zed source files must be UTF-8 without a leading U+FEFF BOM.",
+    "design/02-lexical-and-syntax/01-lexical-structure.md \u{00a7}1",
+    "\\uFEFFmain() -> int = 1;",
+    "main() -> int = 1;",
+    #formatOnly,
+  ),
+];
+
+/// Builds catalog rules `E_LEX_INVALID_ATOM` through `E_LEX_INVALID_NUMBER`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part1a_c6() -> [RuleExplain] = [
+  // Permanent rule `E_LEX_INVALID_ATOM`.
+  rule_explain_new(
+    "E_LEX_INVALID_ATOM",
+    "Malformed atom literal",
+    #error,
+    "Atoms require an identifier or `_` immediately following `#`.",
+    "design/02-lexical-and-syntax/01-lexical-structure.md \u{00a7}5",
+    "#123",
+    "#tag123",
+    #formatOnly,
+  ),
+  // Permanent rule `E_LEX_INVALID_ESCAPE`.
+  rule_explain_new(
+    "E_LEX_INVALID_ESCAPE",
+    "Invalid string escape sequence",
+    #error,
+    "String literal contains an unrecognized escape or invalid `\\u{HEX}` scalar.",
+    "design/02-lexical-and-syntax/01-lexical-structure.md \u{00a7}6.3",
+    "\"\\q\"",
+    "\"\\\\q\"",
+    #formatOnly,
+  ),
+  // Permanent rule `E_LEX_INVALID_INFIX`.
+  rule_explain_new(
+    "E_LEX_INVALID_INFIX",
+    "Malformed infix operator token",
+    #error,
+    "Infix calls must wrap a single non-keyword identifier as `~name~`.",
+    "design/02-lexical-and-syntax/01-lexical-structure.md \u{00a7}5",
+    "a ~if~ b",
+    "a ~combine~ b",
+    #formatOnly,
+  ),
+  // Permanent rule `E_LEX_INVALID_NUMBER`.
+  rule_explain_new(
+    "E_LEX_INVALID_NUMBER",
+    "Malformed numeric literal",
+    #error,
+    "Decimal literals forbid leading zeros, and float suffixes require a point or exponent.",
+    "design/02-lexical-and-syntax/01-lexical-structure.md \u{00a7}4",
+    "x = 007;",
+    "x = 7;",
+    #behaviorPreserving,
+  ),
+];
+
+/// Returns all 24 offline [RuleExplain] entries in this catalog shard.
+///
+/// ## Returns
+/// 24-element array of [RuleExplain] records.
+rules_part1a() -> [RuleExplain] = rules_part1a_c1()
+  ++ rules_part1a_c2()
+  ++ rules_part1a_c3()
+  ++ rules_part1a_c4()
+  ++ rules_part1a_c5()
+  ++ rules_part1a_c6();

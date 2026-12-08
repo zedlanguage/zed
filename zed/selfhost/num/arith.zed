@@ -1,0 +1,398 @@
+//! Exact number-theoretic operations: `gcd`, `lcm`, `lcm_checked`, extended Euclidean `egcd`, two-congruence
+//! `crt`, integer roots (`isqrt`, `iroot`), and exact `floor_div` / `ceil_div`.
+//!
+//! Mirrors `crates/zed-num/src/arith.rs` (with multi-congruence `crt_many` factored into `num.arith_crt` to
+//! keep every file strictly under 500 LOC).
+
+import num.error.{NumError};
+
+import num.int.{
+  Int,
+  int_abs,
+  int_add,
+  int_as_small,
+  int_bit_len,
+  int_from_bigint,
+  int_from_zed,
+  int_is_negative,
+  int_is_positive,
+  int_is_zero,
+  int_mul,
+  int_neg,
+  int_one,
+  int_sub,
+  int_to_signed_limbs,
+  int_zero,
+};
+
+import num.int.bigint.{nonneg_bit_len};
+
+import num.int.bigint_div.{limbs_iroot, limbs_isqrt};
+
+import num.int.ops.{int_div_floor, int_div_floor_nonzero, int_gcd, int_lcm, int_mod_floor_nonzero};
+
+/// Default maximum combined modulus bit width accepted by [crt] and `crt_many` ($4096$ bits).
+DEFAULT_CRT_MAX_BITS = 4096;
+
+/// Result of the extended Euclidean algorithm: $g = \gcd(a, b) \ge 0$ and $a x + b y = g$.
+///
+/// ## Fields
+/// - [g]: Non-negative greatest common divisor.
+/// - [x]: Bézout coefficient multiplying `a`.
+/// - [y]: Bézout coefficient multiplying `b`.
+struct EgcdResult { g: Int, x: Int, y: Int }
+
+/// Canonical congruence pair representing $x \equiv \text{rem} \pmod{\text{modulus}}$.
+///
+/// ## Fields
+/// - [rem]: Residue ($0 \le \text{rem} < \text{modulus}$ once normalized).
+/// - [modulus]: Strictly positive modulus ($\text{modulus} \ge 1$).
+struct CrtPair { rem: Int, modulus: Int }
+
+/// Non-negative greatest common divisor ($\gcd(0, 0) = 0$).
+///
+/// ## Params
+/// - [a]: First integer operand.
+/// - [b]: Second integer operand.
+///
+/// ## Returns
+/// Non-negative [Int] equal to $\gcd(a, b)$.
+gcd(a: Int, b: Int) -> Int = int_gcd(a, b);
+
+/// Non-negative least common multiple (`0` if either operand is `0`).
+///
+/// ## Params
+/// - [a]: First integer operand.
+/// - [b]: Second integer operand.
+///
+/// ## Returns
+/// Non-negative [Int] equal to $\operatorname{lcm}(a, b)$.
+lcm(a: Int, b: Int) -> Int = int_lcm(a, b);
+
+/// Non-negative least common multiple with an explicit maximum bit-width check.
+///
+/// Refuses with `#modulusOverflow(max_bits:)` before multiplying if the bit-length lower bound exceeds
+/// [max_bits].
+///
+/// ## Params
+/// - [a]: First integer operand.
+/// - [b]: Second integer operand.
+/// - [max_bits]: Maximum permitted bit length of $\operatorname{lcm}(a, b)$.
+///
+/// ## Returns
+/// Non-negative [Int] equal to $\operatorname{lcm}(a, b)$, or `#modulusOverflow`.
+///
+/// ## Fails
+/// - [#modulusOverflow]: Raised if inputs or result exceed [max_bits] bits.
+lcm_checked(a: Int, b: Int, max_bits: int) -> Int | NumError {
+  if int_is_zero(a) || int_is_zero(b) { int_zero() } else if int_bit_len(a) > max_bits
+    || int_bit_len(b) > max_bits { #modulusOverflow(max_bits) } else {
+    g = int_gcd(a, b);
+    a_div_g = int_div_floor_nonzero(a, g);
+    // Lower bound: bit_len(|a/g| * |b|) >= bit_len(a/g) + bit_len(b) - 1.
+    min_bits = int_bit_len(a_div_g) + int_bit_len(b) - 1;
+    if min_bits > max_bits { #modulusOverflow(max_bits) } else {
+      result = int_abs(int_mul(a_div_g, b));
+      if int_bit_len(result) > max_bits then #modulusOverflow(max_bits) else result
+    }
+  }
+}
+
+/// Fast inline extended GCD for small 64-bit operands (all intermediates fit in `i128`).
+///
+/// ## Params
+/// - [a]: Signed 64-bit operand.
+/// - [b]: Signed 64-bit operand.
+///
+/// ## Returns
+/// [EgcdResult] with $g \ge 0$ and $a x + b y = g$.
+local egcd_small(a: int, b: int) -> EgcdResult {
+  st = loop {
+    initial .old_r = abs(a);
+    initial r = abs(b);
+    initial .old_s = 1;
+    initial s = 0;
+    initial .old_t = 0;
+    initial t = 1;
+    while r != 0;
+    q = old_r div r else _ -> 0;
+    next_r = old_r - q * r;
+    next_s = old_s - q * s;
+    next_t = old_t - q * t;
+    old_r' = r;
+    r' = next_r;
+    old_s' = s;
+    s' = next_s;
+    old_t' = t;
+    t' = next_t;
+  };
+  x = if a < 0 then -st.old_s else st.old_s;
+  y = if b < 0 then -st.old_t else st.old_t;
+  EgcdResult(g: int_from_zed(st.old_r), x: int_from_zed(x), y: int_from_zed(y))
+}
+
+/// Arbitrary-precision extended Euclidean algorithm fallback for wide [Int] operands.
+///
+/// ## Params
+/// - [a]: First integer operand.
+/// - [b]: Second integer operand.
+///
+/// ## Returns
+/// [EgcdResult] satisfying $a \cdot x + b \cdot y = g$.
+local egcd_wide(a: Int, b: Int) -> EgcdResult {
+  st = loop {
+    initial .old_r = int_abs(a);
+    initial r = int_abs(b);
+    initial .old_s = int_one();
+    initial s = int_zero();
+    initial .old_t = int_zero();
+    initial t = int_one();
+    while !int_is_zero(r);
+    q = int_div_floor_nonzero(old_r, r);
+    next_r = int_sub(old_r, int_mul(q, r));
+    next_s = int_sub(old_s, int_mul(q, s));
+    next_t = int_sub(old_t, int_mul(q, t));
+    old_r' = r;
+    r' = next_r;
+    old_s' = s;
+    s' = next_s;
+    old_t' = t;
+    t' = next_t;
+  };
+  x = if int_is_negative(a) then int_neg(st.old_s) else st.old_s;
+  y = if int_is_negative(b) then int_neg(st.old_t) else st.old_t;
+  EgcdResult(g: st.old_r, x:, y:)
+}
+
+/// Extended Euclidean algorithm returning `(g, x, y)` with $g = \gcd(a, b) \ge 0$ and $a x + b y = g$.
+///
+/// ## Params
+/// - [a]: First integer operand.
+/// - [b]: Second integer operand.
+///
+/// ## Returns
+/// [EgcdResult] satisfying Bézout's identity $a \cdot x + b \cdot y = g$.
+egcd(a: Int, b: Int) -> EgcdResult = match int_as_small(a) {
+  #none -> egcd_wide(a, b),
+  sa -> match int_as_small(b) { #none -> egcd_wide(a, b), sb -> egcd_small(sa, sb) },
+};
+
+/// Chinese Remainder Theorem for two congruences $x \equiv r_1 \pmod{m_1}$ and $x \equiv r_2 \pmod{m_2}$.
+///
+/// Supports both coprime and non-coprime positive moduli.
+///
+/// ## Params
+/// - [r1]: First residue.
+/// - [m1]: First positive modulus ($m_1 \ge 1$).
+/// - [r2]: Second residue.
+/// - [m2]: Second positive modulus ($m_2 \ge 1$).
+/// - [max_bits]: Maximum allowed bit width of $\operatorname{lcm}(m_1, m_2)$.
+///
+/// ## Returns
+/// [CrtPair] with $m = \operatorname{lcm}(m_1, m_2)$ and $0 \le r < m$, `#none` if inconsistent, or
+/// [NumError].
+///
+/// ## Fails
+/// - [#nonPositiveModulus]: Raised if $m_1 \le 0$ or $m_2 \le 0$.
+/// - [#modulusOverflow]: Raised if $m_1$, $m_2$, or $\operatorname{lcm}(m_1, m_2)$ exceeds [max_bits].
+crt(r1: Int, m1: Int, r2: Int, m2: Int, max_bits: int) -> CrtPair | #none | NumError {
+  if !int_is_positive(m1) || !int_is_positive(m2) { #nonPositiveModulus } else if int_bit_len(m1) > max_bits
+    || int_bit_len(m2) > max_bits { #modulusOverflow(max_bits) } else {
+    r1_norm = int_mod_floor_nonzero(r1, m1);
+    r2_norm = int_mod_floor_nonzero(r2, m2);
+    eg = egcd(m1, m2);
+    diff = int_sub(r2_norm, r1_norm);
+    // Inconsistent iff `(r2 - r1)` is not divisible by `g = gcd(m1, m2)`.
+    if !int_is_zero(int_mod_floor_nonzero(diff, eg.g)) { #none } else {
+      m1_div_g = int_div_floor_nonzero(m1, eg.g);
+      m2_div_g = int_div_floor_nonzero(m2, eg.g);
+      min_bits = int_bit_len(m1_div_g) + int_bit_len(m2) - 1;
+      if min_bits > max_bits { #modulusOverflow(max_bits) } else {
+        combined_mod = int_mul(m1_div_g, m2);
+        if int_bit_len(combined_mod) > max_bits { #modulusOverflow(max_bits) } else {
+          step = int_div_floor_nonzero(diff, eg.g);
+          k = int_mod_floor_nonzero(int_mul(step, eg.x), m2_div_g);
+          residue = int_mod_floor_nonzero(int_add(r1_norm, int_mul(m1, k)), combined_mod);
+          CrtPair(rem: residue, modulus: combined_mod)
+        }
+      }
+    }
+  }
+}
+
+/// Fast Newton integer square root for non-negative `u64` inputs.
+///
+/// ## Params
+/// - [n]: Non-negative integer ($0 \le n < 2^{64}$).
+///
+/// ## Returns
+/// Exact $\lfloor \sqrt{n} \rfloor$.
+local isqrt_u64(n: int) -> int {
+  if n <= 1 { n } else {
+    x0 = shl(1, max((nonneg_bit_len(n) + 1) div 2, 0));
+    loop {
+      initial .x = x0;
+      initial done = false;
+      while !done;
+      q = n div x else _ -> 0;
+      nxt = shr(x + q, 1);
+      if nxt < x {
+        x' = nxt;
+      } else {
+        done' = true;
+      };
+    }.x
+  }
+}
+
+/// Exact integer square root $\lfloor \sqrt{n} \rfloor$ for $n \ge 0$.
+///
+/// ## Params
+/// - [n]: Non-negative integer operand.
+///
+/// ## Returns
+/// Exact floor square root, or `#negativeRoot` when $n < 0$.
+///
+/// ## Fails
+/// - [#negativeRoot]: Raised when $n < 0$.
+isqrt(n: Int) -> Int | NumError {
+  if int_is_negative(n) { #negativeRoot } else {
+    match int_as_small(n) {
+      #none -> int_from_bigint(false, limbs_isqrt(int_to_signed_limbs(n).limbs)),
+      v -> int_from_zed(isqrt_u64(v)),
+    }
+  }
+}
+
+/// Tests whether $mid^k \le n$ for positive integers using early-exit binary exponentiation.
+///
+/// ## Params
+/// - [mid]: Candidate root ($mid \ge 1$).
+/// - [k]: Root degree ($k \ge 3$).
+/// - [n]: Target upper bound.
+///
+/// ## Returns
+/// `true` iff $mid^k \le n$.
+local pow_le_u64(mid: int, k: int, n: int) -> bool {
+  st = loop {
+    initial .acc = 1;
+    initial cur = mid;
+    initial e = k;
+    initial .over = false;
+    while e > 0 && !over;
+    step1 = if bitAnd(e, 1) != 0 {
+      na = acc * cur;
+      if na > n {
+        .acc = acc;
+        .over = true;
+      } else {
+        .acc = na;
+        .over = false;
+      }
+    } else {
+      .acc = acc;
+      .over = false;
+    };
+    acc' = step1.acc;
+    ne = shr(e, 1);
+    e' = ne;
+    if step1.over {
+      over' = true;
+    } else if ne > 0 {
+      nc = cur * cur;
+      if nc > n {
+        over' = true;
+      } else {
+        cur' = nc;
+      };
+    };
+  };
+  !st.over && st.acc <= n
+}
+
+/// Exact binary-search $k$-th integer root for non-negative `u64` magnitude [n].
+///
+/// Mirrors `crates/zed-num/src/arith.rs::iroot_u64`.
+///
+/// ## Params
+/// - [n]: Positive integer magnitude ($1 \le n \le 2^{63}$).
+/// - [k]: Root degree ($k \ge 3$).
+///
+/// ## Returns
+/// Largest integer $r \ge 1$ satisfying $r^k \le n$.
+local iroot_u64(n: int, k: int) -> int {
+  bits = nonneg_bit_len(n);
+  if k >= bits { 1 } else {
+    shift = max((bits + k - 1) div k else _ -> 1, 0);
+    loop {
+      initial .lo = 1;
+      initial hi = shl(1, shift);
+      while lo < hi;
+      mid = lo + (hi - lo + 1) div 2;
+      if pow_le_u64(mid, k, n) {
+        lo' = mid;
+      } else {
+        hi' = mid - 1;
+      };
+    }.lo
+  }
+}
+
+/// Exact truncating $k$-th integer root of [n].
+///
+/// For $n \ge 0$, returns the largest $r \ge 0$ with $r^k \le n$. For $n < 0$ and odd $k$, returns
+/// $-\text{iroot}(|n|, k)$.
+///
+/// ## Params
+/// - [n]: Exact integer radicand.
+/// - [k]: Root degree (`k >= 1`).
+///
+/// ## Returns
+/// Exact truncating $k$-th integer root, or [NumError].
+///
+/// ## Fails
+/// - [#nonPositiveDegree]: Raised when $k \le 0$.
+/// - [#negativeRoot]: Raised when $n < 0$ and $k$ is even.
+iroot(n: Int, k: int) -> Int | NumError {
+  if k <= 0 { #nonPositiveDegree } else if k == 1 { n } else if k == 2 { isqrt(n) } else if int_is_negative(n)
+    && bitAnd(k, 1) == 0 { #negativeRoot } else if int_is_zero(n) { int_zero() } else {
+    match int_as_small(n) {
+      #none -> {
+        sl = int_to_signed_limbs(n);
+        int_from_bigint(sl.neg, limbs_iroot(sl.limbs, k))
+      },
+      v -> {
+        mag = int_from_zed(iroot_u64(abs(v), k));
+        if v < 0 then int_neg(mag) else mag
+      },
+    }
+  }
+}
+
+/// Exact floor division $\lfloor a / b \rfloor$ (rounds toward $-\infty$).
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Divisor.
+///
+/// ## Returns
+/// Exact floor quotient, or `#divByZero`.
+///
+/// ## Fails
+/// - [#divByZero]: Raised when $b = 0$.
+floor_div(a: Int, b: Int) -> Int | NumError = int_div_floor(a, b);
+
+/// Exact ceiling division $\lceil a / b \rceil$ (rounds toward $+\infty$).
+///
+/// ## Params
+/// - [a]: Dividend.
+/// - [b]: Divisor.
+///
+/// ## Returns
+/// Exact ceiling quotient, or `#divByZero`.
+///
+/// ## Fails
+/// - [#divByZero]: Raised when $b = 0$.
+ceil_div(a: Int, b: Int) -> Int | NumError = if int_is_zero(b) then #divByZero else int_neg(
+  int_div_floor_nonzero(int_neg(a), b),
+);

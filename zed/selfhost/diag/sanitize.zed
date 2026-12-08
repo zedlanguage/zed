@@ -1,0 +1,255 @@
+//! Terminal-safe escaping (`design/04-07 §3.2`, `design/02-01 §1.5`), 4-space tab expansion, terminal
+//! display-cell width tracking, and `O(1)` bounded source-line windowing with exact underline alignment.
+//!
+//! Mirrors `crates/zed-diag/src/sanitize.rs` 1-to-1.
+
+import span.utf8.{ceil_char_boundary, floor_char_boundary};
+
+import diag.text_util.{
+  int_to_hex_upper,
+  is_unicode_control,
+  is_unicode_whitespace,
+  scalar_to_str,
+  str_slice_bytes,
+  utf8_decode_at,
+};
+
+import diag.unicode_width.{display_cell_width};
+
+/// Number of spaces emitted for each horizontal tab (`'\t'`) per `design/04-07 §3.2`.
+TAB_SPACES = 4;
+
+/// Maximum raw byte window of a single source line rendered verbatim before eliding context.
+MAX_LINE_WINDOW_BYTES = 160;
+
+/// Leading byte context kept before the focused label offset when windowing long lines.
+LEAD_CONTEXT_BYTES = 40;
+
+/// Ellipsis marker inserted at elided line boundaries.
+ELISION_MARKER = "...";
+
+/// Result of escaping one scalar: rendered string + display-cell width contributed.
+///
+/// ## Fields
+/// - [text]: Escaped or raw UTF-8 text emitted for the scalar.
+/// - [width]: Monospace display-cell width contributed to the rendered line.
+struct EscapedChar { text: Utf8String, width: int }
+
+/// Padding and underline marker width computed for a half-open line-relative byte span.
+///
+/// ## Fields
+/// - [pad]: Leading display-cell spaces before the underline.
+/// - [width]: Marker count (`>= 1`).
+struct SpanPadWidth { pad: int, width: int }
+
+/// Sanitized bounded slice of a single source line with an `O(1)` byte-to-column lookup table.
+///
+/// ## Fields
+/// - [rendered]: Terminal-safe rendered line text (including any leading/trailing `...`).
+/// - [win_start]: Inclusive starting byte offset within the raw line.
+/// - [win_end]: Exclusive ending byte offset within the raw line.
+/// - [byte_to_col]: Lookup array mapping `byte - win_start` to 0-based rendered cell column.
+struct SanitizedWindow { rendered: Utf8String, win_start: int, win_end: int, byte_to_col: [int] }
+
+/// Returns `true` when Unicode scalar [cp] must be escaped as `\u{X}` in terminal output.
+///
+/// Mirrors `crates/zed-diag/src/sanitize.rs::is_terminal_unsafe` across every control (`Cc`), non-ASCII
+/// `White_Space`, all 66 Unicode noncharacters, Tags, zero-width `Cf` controls, all 12 `Bidi_Control`
+/// scalars, and variation selectors.
+///
+/// ## Params
+/// - [cp]: Unicode scalar code point.
+///
+/// ## Returns
+/// `true` iff [cp] must be escaped in terminal diagnostic output.
+is_terminal_unsafe(cp: int) -> bool {
+  if cp == 32 || cp == 9 { false } else if is_unicode_control(cp) || is_unicode_whitespace(cp) {
+    true
+  } else if bitAnd(cp, 0xFFFE) == 0xFFFE { true } else {
+    cp == 0x00AD
+      || cp == 0x034F
+      || cp == 0x061C
+      || cp == 0x180E
+      || cp >= 0x200B && cp <= 0x200F
+      || cp >= 0x202A && cp <= 0x202E
+      || cp >= 0x2060 && cp <= 0x206F
+      || cp >= 0xFDD0 && cp <= 0xFDEF
+      || cp >= 0xFE00 && cp <= 0xFE0F
+      || cp == 0xFEFF
+      || cp >= 0xFFF9 && cp <= 0xFFFB
+      || cp == 0x110BD
+      || cp == 0x110CD
+      || cp >= 0x13430 && cp <= 0x1343F
+      || cp >= 0x1BCA0 && cp <= 0x1BCA3
+      || cp >= 0x1D173 && cp <= 0x1D17A
+      || cp >= 0xE0000 && cp <= 0xE007F
+      || cp >= 0xE0100 && cp <= 0xE01EF
+  }
+}
+
+/// Renders one terminal-safe representation of Unicode scalar [cp] and its cell width.
+///
+/// ## Params
+/// - [cp]: Unicode scalar code point.
+///
+/// ## Returns
+/// [EscapedChar] with escaped string and contributed display-cell width.
+escape_char(cp: int) -> EscapedChar {
+  if cp == 9 { EscapedChar(text: "    ", width: TAB_SPACES) } else if is_terminal_unsafe(cp) {
+    esc = "\\u{" ++ int_to_hex_upper(cp) ++ "}";
+    EscapedChar(text: esc, width: esc.byte_len)
+  } else { EscapedChar(text: scalar_to_str(cp), width: display_cell_width(cp)) }
+}
+
+/// Returns [text] with all terminal-unsafe scalars escaped as `\u{X}` and tabs expanded to 4 spaces.
+///
+/// Uses a zero-allocation fast path when every byte of [text] is printable ASCII (`0x20..=0x7E`).
+///
+/// ## Params
+/// - [text]: Raw UTF-8 string.
+///
+/// ## Returns
+/// Terminal-safe sanitized `Utf8String`.
+sanitize_inline(text: Utf8String) -> Utf8String {
+  n = text.byte_len;
+  // Fast path: printable ASCII requires zero escaping or tab expansion.
+  clean_ascii = loop i {
+    initial .ok = true;
+    while i < n && ok;
+    b = text.byte_at(i) else _ -> 0;
+    if b < 32 || b > 126 {
+      ok' = false;
+    };
+  }.ok;
+  if clean_ascii { text } else {
+    loop {
+      initial pos = 0;
+      initial .out = "";
+      while pos < n;
+      dc = utf8_decode_at(text, pos);
+      ec = escape_char(dc.cp);
+      out' = out ++ ec.text;
+      pos' = pos + dc.width;
+    }.out
+  }
+}
+
+/// Returns `true` when a label's focused locus is visible inside [win] (`C1-01`/`A1-17`).
+///
+/// ## Params
+/// - [win]: Bounded [SanitizedWindow].
+/// - [b_start]: Line-relative start byte offset of label.
+/// - [b_end]: Line-relative end byte offset of label.
+/// - [focus]: Focused byte offset (`b_end` on closing line of multi-line label, else `b_start`).
+/// - [raw_len]: Total byte length of the full unwindowed line.
+///
+/// ## Returns
+/// `true` iff the label focus lies inside [win] without clamping onto `...`.
+window_contains_label_focus(
+  win: SanitizedWindow,
+  b_start: int,
+  b_end: int,
+  focus: int,
+  raw_len: int,
+) -> bool = if b_start < b_end {
+  if focus == b_end { b_end > win.win_start && b_end <= win.win_end } else {
+    b_start >= win.win_start && b_start < win.win_end
+  }
+} else if win.win_end < raw_len { focus >= win.win_start && focus < win.win_end } else {
+  focus >= win.win_start && focus <= win.win_end
+};
+
+/// Returns the 0-based rendered display column for line-relative byte offset [line_byte].
+///
+/// ## Params
+/// - [win]: Bounded [SanitizedWindow].
+/// - [line_byte]: Line-relative byte offset.
+///
+/// ## Returns
+/// Zero-based display-cell column in [win].
+window_col_for_byte(win: SanitizedWindow, line_byte: int) -> int {
+  clamped = min(max(line_byte, win.win_start), win.win_end);
+  win.byte_to_col[clamped - win.win_start] else _ -> 0
+}
+
+/// Computes `(pad, width)` for a half-open line-relative byte span inside [win].
+///
+/// ## Params
+/// - [win]: Bounded [SanitizedWindow].
+/// - [start_byte]: Inclusive line-relative start byte offset.
+/// - [end_byte]: Exclusive line-relative end byte offset.
+///
+/// ## Returns
+/// [SpanPadWidth] with leading spaces and marker width (`>= 1`).
+window_span_pad_and_width(win: SanitizedWindow, start_byte: int, end_byte: int) -> SpanPadWidth {
+  pad = window_col_for_byte(win, start_byte);
+  end_col = window_col_for_byte(win, max(end_byte, start_byte));
+  width = max(end_col - pad, 1);
+  SpanPadWidth(pad:, width:)
+}
+
+/// Builds a terminal-safe bounded [SanitizedWindow] around [focus_byte] in `O(1)` capped time.
+///
+/// Mirrors `crates/zed-diag/src/sanitize.rs::build_source_window` 1-to-1.
+///
+/// ## Params
+/// - [raw_line]: Raw single source line (without trailing `\r`/`\n`).
+/// - [focus_byte]: Line-relative focus byte offset.
+///
+/// ## Returns
+/// Bounded [SanitizedWindow] with exact byte-to-column alignment map.
+build_source_window(raw_line: Utf8String, focus_byte: int) -> SanitizedWindow {
+  raw_len = raw_line.byte_len;
+  bounds = if raw_len <= MAX_LINE_WINDOW_BYTES {
+    .ws = 0;
+    .we = raw_len;
+  } else {
+    focus = floor_char_boundary(raw_line, min(max(focus_byte, 0), raw_len));
+    raw_start = max(focus - LEAD_CONTEXT_BYTES, 0);
+    .ws = min(ceil_char_boundary(raw_line, raw_start), focus);
+    raw_end = min(ws + MAX_LINE_WINDOW_BYTES, raw_len);
+    .we = max(floor_char_boundary(raw_line, raw_end), ws);
+  };
+  slice = str_slice_bytes(raw_line, bounds.ws, bounds.we);
+  elide_left = bounds.ws > 0;
+  elide_right = bounds.we < raw_len;
+  init_rendered = if elide_left then ELISION_MARKER else "";
+  init_col = if elide_left then ELISION_MARKER.byte_len else 0;
+  // Walk each scalar in the bounded window, recording display column for every byte of the scalar.
+  st = loop {
+    initial pos = 0;
+    initial .rendered = init_rendered;
+    initial .col = init_col;
+    initial .b2c: [int] = [];
+    while pos < slice.byte_len;
+    dc = utf8_decode_at(slice, pos);
+    ec = escape_char(dc.cp);
+    next_b2c = loop k {
+      initial .arr = b2c;
+      while k < dc.width;
+      arr' = arr.push(col);
+    }.arr;
+    b2c' = next_b2c;
+    rendered' = rendered ++ ec.text;
+    col' = col + ec.width;
+    pos' = pos + dc.width;
+  };
+  final_b2c = st.b2c.push(st.col);
+  final_rendered = if elide_right then st.rendered ++ ELISION_MARKER else st.rendered;
+  SanitizedWindow(rendered: final_rendered, win_start: bounds.ws, win_end: bounds.we, byte_to_col: final_b2c)
+}
+
+/// Returns the base-10 digit count of non-negative integer [n] (`>= 1`).
+///
+/// ## Params
+/// - [n]: Non-negative line number.
+///
+/// ## Returns
+/// Number of decimal digits (`1` for `0..=9`, `2` for `10..=99`, etc.).
+decimal_digits(n: int) -> int = loop {
+  initial cur = n;
+  initial .d = 1;
+  while cur >= 10;
+  cur' = cur div 10;
+  d' = d + 1;
+}.d;

@@ -1,0 +1,231 @@
+//! Fast `O(n)`-typical / `O(n log n)`-worst-case exact sorting for [Rat].
+//!
+//! Mirrors `crates/zed-num/src/rat/sort.rs` 1-to-1: computes a provably monotone 32-bit key for every
+//! rational (`exact_f64_top32_key` when all components fit within $\pm 2^{53}$, or `trunc_f32_total_key` for
+//! arbitrary wide rationals), runs a 4-pass 8-bit LSD radix sort on `(key, index)`, permutes in `O(n)`, and
+//! refines only equal-key tie runs with exact [rat_cmp].
+
+import num.error.{ord_is_gt};
+
+import num.float.{canon_f64_new, canon_f64_total_order_key, int_to_f64_exact};
+
+import num.int.{Int, int_as_small, int_bit_len, int_to_signed_limbs, int_to_zed};
+
+import num.int.bigint.{limbs_shl, limbs_to_nonneg};
+
+import num.int.bigint_div.{limbs_div_rem};
+
+import num.radix.{RadixEntry, lsd_radix_sort};
+
+import num.rat.{Rat, rat_cmp, rat_is_negative, rat_is_zero, rat_zero};
+
+/// Threshold $2^{53}$ within which signed integers convert losslessly to `f64`.
+EXACT_F64_INT_LIMIT = shl(1, 53);
+
+/// Merges two adjacent sorted runs of [Rat] using exact [rat_cmp].
+///
+/// ## Params
+/// - [cur]: Source array.
+/// - [out]: Output accumulator.
+/// - [start]: Start of left run.
+/// - [mid]: Boundary between runs.
+/// - [end]: Exclusive end of right run.
+///
+/// ## Returns
+/// Output array with both runs merged in ascending mathematical order.
+local merge_rat_runs(cur: [Rat], out: [Rat], start: int, mid: int, end: int) -> [Rat] {
+  def = rat_zero();
+  loop {
+    initial i = start;
+    initial j = mid;
+    initial .acc = out;
+    while i < mid || j < end;
+    if i >= mid {
+      acc' = acc.push(cur[j] else _ -> def);
+      j' = j + 1;
+    } else if j >= end {
+      acc' = acc.push(cur[i] else _ -> def);
+      i' = i + 1;
+    } else {
+      ai = cur[i] else _ -> def;
+      bj = cur[j] else _ -> def;
+      if ord_is_gt(rat_cmp(ai, bj)) {
+        acc' = acc.push(bj);
+        j' = j + 1;
+      } else {
+        acc' = acc.push(ai);
+        i' = i + 1;
+      };
+    };
+  }.acc
+}
+
+/// Exact comparison merge sort for small slices or equal-key tie runs.
+///
+/// ## Params
+/// - [xs]: Slice of [Rat] values.
+///
+/// ## Returns
+/// Exact mathematically sorted array of [Rat].
+local sort_rats_exact(xs: [Rat]) -> [Rat] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      nxt = loop {
+        initial start = 0;
+        initial .out: [Rat] = [];
+        while start < n;
+        mid = min(start + width, n);
+        end = min(start + width * 2, n);
+        out' = merge_rat_runs(cur, out, start, mid, end);
+        start' = end;
+      }.out;
+      cur' = nxt;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Returns `true` when both `|r.num|` and `r.den` fit losslessly inside `f64` ($\le 2^{53}$).
+///
+/// ## Params
+/// - [r]: Canonical [Rat].
+///
+/// ## Returns
+/// `true` iff both components convert exactly to `f64`.
+local fits_exact_f64_pair(r: Rat) -> bool = match int_as_small(r.num) {
+  #none -> false,
+  n -> match int_as_small(r.den) {
+    #none -> false,
+    d -> n >= -EXACT_F64_INT_LIMIT && n <= EXACT_F64_INT_LIMIT && d <= EXACT_F64_INT_LIMIT,
+  },
+};
+
+/// Provably monotone top-32 bits of IEEE `totalOrder` for exact-`f64`-pair rationals.
+///
+/// ## Params
+/// - [r]: Canonical [Rat] satisfying [fits_exact_f64_pair].
+///
+/// ## Returns
+/// Unsigned 32-bit monotone sort key.
+local exact_f64_top32_key(r: Rat) -> int {
+  n_raw = int_to_zed(r.num);
+  d_raw = int_to_zed(r.den);
+  nf = if n_raw < 0 then -int_to_f64_exact(-n_raw) else int_to_f64_exact(n_raw);
+  df = int_to_f64_exact(d_raw);
+  shr(canon_f64_total_order_key(canon_f64_new(nf / df)), 32)
+}
+
+/// Computes $\lfloor (|num| / den) \cdot 2^{shift} \rfloor$ in $[2^{23}, 2^{25} - 1]$.
+///
+/// Mirrors `crates/zed-num/src/rat/sort.rs::scaled_ratio_top25`.
+///
+/// ## Params
+/// - [num]: Non-zero numerator.
+/// - [den]: Strictly positive denominator.
+/// - [shift]: Alignment shift `24 - (bit_len(|num|) - bit_len(den))`.
+///
+/// ## Returns
+/// Exact integer quotient in $[2^{23}, 2^{25} - 1]$.
+local scaled_ratio_top25(num: Int, den: Int, shift: int) -> int {
+  sl_n = int_to_signed_limbs(num);
+  sl_d = int_to_signed_limbs(den);
+  q_limbs = if shift >= 0 { limbs_div_rem(limbs_shl(sl_n.limbs, shift), sl_d.limbs).q } else {
+    limbs_div_rem(sl_n.limbs, limbs_shl(sl_d.limbs, -shift)).q
+  };
+  limbs_to_nonneg(q_limbs)
+}
+
+/// Provably monotone 32-bit round-toward-zero key valid for arbitrary-size rationals.
+///
+/// Mirrors `crates/zed-num/src/rat/sort.rs::Rat::trunc_f32_total_key`.
+///
+/// ## Params
+/// - [r]: Arbitrary canonical [Rat].
+///
+/// ## Returns
+/// Unsigned 32-bit monotone key matching mathematical [rat_cmp] weakly.
+rat_trunc_f32_total_key(r: Rat) -> int {
+  if rat_is_zero(r) { 2147483648 } else {
+    neg = rat_is_negative(r);
+    approx_e = int_bit_len(r.num) - int_bit_len(r.den);
+    raw = if approx_e > 128 { 2139095040 } else if approx_e < -127 { 1 } else {
+      shift = 24 - approx_e;
+      q = scaled_ratio_top25(r.num, r.den, shift);
+      unp = if q >= 16777216 {
+        .exp = approx_e;
+        .mant = bitAnd(shr(q, 1), 8388607);
+      } else {
+        .exp = approx_e - 1;
+        .mant = bitAnd(q, 8388607);
+      };
+      if unp.exp >= 128 { 2139095040 } else if unp.exp < -126 { 1 } else {
+        bitOr(shl(max(unp.exp + 127, 0), 23), unp.mant)
+      }
+    };
+    if neg then bitAnd(bitXor(raw, 4294967295), 2147483647) else bitOr(raw, 2147483648)
+  }
+}
+
+/// Sorts [slice] of [Rat] in exact mathematical ascending order.
+///
+/// Uses exact merge sort for `len < 128` and 4-pass 8-bit LSD radix sort with exact [rat_cmp] tie-run
+/// refinement for `len >= 128`, matching `crates/zed-num/src/rat/sort.rs::Rat::sort_slice` 1-to-1.
+///
+/// ## Params
+/// - [slice]: Input array of canonical [Rat] values.
+///
+/// ## Returns
+/// Exact mathematically sorted array of [Rat] values.
+rat_sort_slice(slice: [Rat]) -> [Rat] {
+  n = slice.len;
+  if n < 128 { sort_rats_exact(slice) } else {
+    def_r = rat_zero();
+    all_exact = loop i {
+      initial .ok = true;
+      while i < n && ok;
+      if !fits_exact_f64_pair(slice[i] else _ -> def_r) {
+        ok' = false;
+      };
+    }.ok;
+    // Build monotone 32-bit key + original index pairs for 4-pass LSD radix sort.
+    pairs = loop i {
+      initial .out: [RadixEntry] = [];
+      while i < n;
+      r = slice[i] else _ -> def_r;
+      k = if all_exact then exact_f64_top32_key(r) else rat_trunc_f32_total_key(r);
+      out' = out.push(RadixEntry(key: k, payload: i));
+    }.out;
+    sorted_pairs = lsd_radix_sort(pairs, 4);
+    def_e = RadixEntry(key: 0, payload: 0);
+    // Permute into key-sorted order in O(n).
+    ordered = loop i {
+      initial .out: [Rat] = [];
+      while i < n;
+      idx = (sorted_pairs[i] else _ -> def_e).payload;
+      out' = out.push(slice[idx] else _ -> def_r);
+    }.out;
+    // Refine every equal-key tie run with exact mathematical `rat_cmp`.
+    loop {
+      initial run_start = 0;
+      initial .out: [Rat] = [];
+      while run_start < n;
+      key = (sorted_pairs[run_start] else _ -> def_e).key;
+      run_end = loop {
+        initial .e = run_start + 1;
+        while e < n && (sorted_pairs[e] else _ -> def_e).key == key;
+        e' = e + 1;
+      }.e;
+      if run_end - run_start > 1 {
+        refined = sort_rats_exact(ordered.slice(run_start, run_end));
+        out' = out ++ refined;
+      } else {
+        out' = out.push(ordered[run_start] else _ -> def_r);
+      };
+      run_start' = run_end;
+    }.out
+  }
+}

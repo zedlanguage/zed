@@ -1,0 +1,330 @@
+//! Offline diagnostic rule catalog (part 2b: rules 73–96).
+//!
+//! Mirrors `crates/zed-diag/src/diag_catalog_part2.rs (73..96)` 1-to-1 with zero skipped rules and exact
+//! byte-for-byte text parity across every field.
+
+import diag.diag_catalog_types.{RuleExplain, rule_explain_new};
+
+/// Builds catalog rules `E_RES_UNUSED_BINDING` through `E_STAGE_CYCLE`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part2b_c1() -> [RuleExplain] = [
+  // Permanent rule `E_RES_UNUSED_BINDING`.
+  rule_explain_new(
+    "E_RES_UNUSED_BINDING",
+    "Unused block or `local` binding",
+    #error,
+    "Every named binding in a block, function body, or nested `local` declaration must be read at"
+      ++ " least once in its scope (Invariant 18).",
+    "design/06-tooling-and-architecture/04-consistency-and-invariants.md \u{00a7}4.3",
+    "f(x: int) -> int { t = x * 2; return x; }",
+    "f(x: int) -> int { _ = x * 2; return x; }",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_RETURN_TYPE_MISMATCH`.
+  rule_explain_new(
+    "E_RETURN_TYPE_MISMATCH",
+    "Function return type mismatch",
+    #error,
+    "The function body's inferred type is not a subtype of the declared return type.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}1",
+    "f() -> int = \"hello\";",
+    "f() -> Utf8String = \"hello\";",
+    #apiChanging,
+  ),
+  // Permanent rule `E_STAGE_BLOCKED_CHECK`.
+  rule_explain_new(
+    "E_STAGE_BLOCKED_CHECK",
+    "Blocked staging check node",
+    #error,
+    "Interleaved staging/typechecking could not resolve a dependency required to type-check this " ++ "node.",
+    "design/05-compilation-and-runtime/02-interleaved-check-pe-dag.md \u{00a7}2.3",
+    "Mutually dependent staged constant and unannotated signature",
+    "Annotate the function signature or break the staging dependency.",
+    #apiChanging,
+  ),
+  // Permanent rule `E_STAGE_CYCLE`.
+  rule_explain_new(
+    "E_STAGE_CYCLE",
+    "Cyclic compile-time staging dependency",
+    #error,
+    "Compile-time partial-evaluation nodes form a dependency cycle.",
+    "design/05-compilation-and-runtime/02-interleaved-check-pe-dag.md \u{00a7}2.6",
+    "a = b + 1; b = a + 1;",
+    "Break the cycle so compile-time bindings form a DAG.",
+    #localControlOrFallback,
+  ),
+];
+
+/// Builds catalog rules `E_SYN_BLOCK_IN_HEAD` through `E_SYN_NESTING_TOO_DEEP`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part2b_c2() -> [RuleExplain] = [
+  // Permanent rule `E_SYN_BLOCK_IN_HEAD`.
+  rule_explain_new(
+    "E_SYN_BLOCK_IN_HEAD",
+    "Unparenthesized block in head position",
+    #error,
+    "Block expressions inside `if`, `match`, or `for` heads must be wrapped in parentheses.",
+    "design/02-lexical-and-syntax/02-grammar-and-surface.md \u{00a7}3.1",
+    "if { x = 1; x > 0 } { 1 } else { 0 }",
+    "if ({ x = 1; x > 0 }) { 1 } else { 0 }",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_SYN_DISPLAY_IN_BODY`.
+  rule_explain_new(
+    "E_SYN_DISPLAY_IN_BODY",
+    "Unparenthesized display literal in body position",
+    #error,
+    "Braces in body position parse as blocks; wrap record, set, or map displays in parentheses.",
+    "design/02-lexical-and-syntax/02-grammar-and-surface.md \u{00a7}3.1",
+    "x -> { a: x }",
+    "x -> ({ a: x })",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_SYN_MIXED_DISPLAY`.
+  rule_explain_new(
+    "E_SYN_MIXED_DISPLAY",
+    "Mixed map and set entries in display literal",
+    #error,
+    "A `{ ... }` display literal cannot mix `k -> v` map entries with bare set elements.",
+    "design/02-lexical-and-syntax/02-grammar-and-surface.md \u{00a7}3.1",
+    "{ \"a\" -> 1, \"b\" }",
+    "{ \"a\" -> 1, \"b\" -> 2 }",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_SYN_NESTING_TOO_DEEP`.
+  rule_explain_new(
+    "E_SYN_NESTING_TOO_DEEP",
+    "Syntax nesting exceeds maximum depth",
+    #error,
+    "Expression, type, or pattern nesting exceeded the parser's stack-safety bound.",
+    "design/02-lexical-and-syntax/02-grammar-and-surface.md \u{00a7}1",
+    "((((...500 nested parens...))))",
+    "Bind intermediate subexpressions to local names.",
+    #formatOnly,
+  ),
+];
+
+/// Builds catalog rules `E_SYN_NON_ASSOCIATIVE` through `E_TARGET_BLOCKED`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part2b_c3() -> [RuleExplain] = [
+  // Permanent rule `E_SYN_NON_ASSOCIATIVE`.
+  rule_explain_new(
+    "E_SYN_NON_ASSOCIATIVE",
+    "Non-associative operator chained without parentheses",
+    #error,
+    "Comparison or equality operators cannot be chained without explicit grouping.",
+    "design/02-lexical-and-syntax/02-grammar-and-surface.md \u{00a7}3",
+    "a == b == c",
+    "(a == b) == c",
+    #formatOnly,
+  ),
+  // Permanent rule `E_SYN_UNCLOSED_DELIMITER`.
+  rule_explain_new(
+    "E_SYN_UNCLOSED_DELIMITER",
+    "Unclosed delimiter",
+    #error,
+    "An opening `(`, `[`, or `{` has no matching closing delimiter.",
+    "design/02-lexical-and-syntax/02-grammar-and-surface.md \u{00a7}9",
+    "f(x: int = x + 1;",
+    "f(x: int) -> int = x + 1;",
+    #formatOnly,
+  ),
+  // Permanent rule `E_SYN_UNEXPECTED_TOKEN`.
+  rule_explain_new(
+    "E_SYN_UNEXPECTED_TOKEN",
+    "Unexpected token",
+    #error,
+    "Parser encountered a token that cannot continue the current grammar construct.",
+    "design/02-lexical-and-syntax/02-grammar-and-surface.md \u{00a7}9",
+    "x = 1",
+    "x = 1;",
+    #formatOnly,
+  ),
+  // Permanent rule `E_TARGET_BLOCKED`.
+  rule_explain_new(
+    "E_TARGET_BLOCKED",
+    "Requested target or backend blocked",
+    #error,
+    "Requested `--target` or `--backend` does not support a required feature, port, or toolchain "
+      ++ "step; Zed never falls back silently.",
+    "design/05-compilation-and-runtime/04-codegen-and-targets.md \u{00a7}5",
+    "`zedc build --target gpu` on a unit using `stdio`",
+    "Use a supported target (`--target cpu`) or remove the unsupported port/feature.",
+    #capabilityOrTargetChanging,
+  ),
+];
+
+/// Builds catalog rules `E_TYPE_MISMATCH` through `E_UNCONSUMED_RESOURCE`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part2b_c4() -> [RuleExplain] = [
+  // Permanent rule `E_TYPE_MISMATCH`.
+  rule_explain_new(
+    "E_TYPE_MISMATCH",
+    "Expression type mismatch",
+    #error,
+    "Expression's inferred type is not a subtype of the expected type.",
+    "design/04-type-system-and-verification/01-set-theoretic-types.md \u{00a7}2",
+    "x: int = true;",
+    "x: bool = true;",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_TYPE_REFUSAL`.
+  rule_explain_new(
+    "E_TYPE_REFUSAL",
+    "Structural type-system refusal",
+    #error,
+    "Subtype or domain query exceeded a tractable polynomial fragment; refusal is not a claim of "
+      ++ "falsehood.",
+    "design/04-type-system-and-verification/07-diagnostics-and-repairs.md \u{00a7}3.1",
+    "Query exceeding coprime congruence or CRT bit-width bounds",
+    "Narrow the domain, add a runtime guard, or split the query into tractable steps.",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_UNBOUND`.
+  rule_explain_new(
+    "E_UNBOUND",
+    "Unbound identifier in checker",
+    #error,
+    "Identifier has no resolved type binding in the current scope.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}1",
+    "f() -> int = nope;",
+    "Declare `nope` or fix the identifier spelling.",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_UNCONSUMED_RESOURCE`.
+  rule_explain_new(
+    "E_UNCONSUMED_RESOURCE",
+    "Unconsumed or aliased linear `mustConsume` resource",
+    #error,
+    "A value carrying `with mustConsume(by:, else:)` was dropped without calling one of its decla"
+      ++ "red consumers, or was consumed more than once; `with onAbort(fn)` runs only during abnormal "
+      ++ "stop-release and never satisfies normal exit.",
+    "design/05-compilation-and-runtime/06-ffi-and-interoperability.md \u{00a7}4.1",
+    "tx = beginTxn(db); 42",
+    "tx = beginTxn(db); commit(tx)",
+    #localControlOrFallback,
+  ),
+];
+
+/// Builds catalog rules `E_UNDISCRIMINATED_PAT` through `E_UNKNOWN_FIELD`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part2b_c5() -> [RuleExplain] = [
+  // Permanent rule `E_UNDISCRIMINATED_PAT`.
+  rule_explain_new(
+    "E_UNDISCRIMINATED_PAT",
+    "Undiscriminated `match` pattern",
+    #error,
+    "Pattern requires a runtime shape/carrier distinction not available for the remaining union type.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}3.2",
+    "match x { (a, b) -> a, _ -> 0 } where `x: (int, int) | [int]`",
+    "Tag union variants with atoms (`#pair((int, int)) | #list([int])`) before matching.",
+    #apiChanging,
+  ),
+  // Permanent rule `E_UNHANDLED_FAILURE`.
+  rule_explain_new(
+    "E_UNHANDLED_FAILURE",
+    "Unhandled failure atom",
+    #error,
+    "An expression may produce a failure atom (e.g. `#divByZero`, `#notFound`) not handled by `el"
+      ++ "se` or declared in the return type.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}2.3",
+    "f(x: int) -> int = 10 / x;",
+    "f(x: int) -> int = (10 / x) else #divByZero -> 0;",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_UNIT_NO_MANIFEST`.
+  rule_explain_new(
+    "E_UNIT_NO_MANIFEST",
+    "Imported package missing `zed.manifest`",
+    #error,
+    "A dotted package import requires a `zed.manifest` at the workspace or package root.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.1",
+    "import vendor.math; without `zed.manifest`",
+    "Create `zed.manifest` declaring package `version` and `grants`.",
+    #capabilityOrTargetChanging,
+  ),
+  // Permanent rule `E_UNKNOWN_FIELD`.
+  rule_explain_new(
+    "E_UNKNOWN_FIELD",
+    "Unknown record or struct field",
+    #error,
+    "Field projection or `with` update references a field not guaranteed on the receiver's type.",
+    "design/04-type-system-and-verification/01-set-theoretic-types.md \u{00a7}4.1",
+    "p = { x: 1 }; p.y",
+    "p = { x: 1, y: 2 }; p.y",
+    #localControlOrFallback,
+  ),
+];
+
+/// Builds catalog rules `E_UNKNOWN_TYPE` through `W_UNREACHABLE_HANDLER`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part2b_c6() -> [RuleExplain] = [
+  // Permanent rule `E_UNKNOWN_TYPE`.
+  rule_explain_new(
+    "E_UNKNOWN_TYPE",
+    "Unknown or cyclic type name",
+    #error,
+    "Type annotation references an undeclared type name or an unguarded cyclic type alias.",
+    "design/04-type-system-and-verification/01-set-theoretic-types.md \u{00a7}1",
+    "f(x: NoSuchType) -> int = 0;",
+    "Import or declare `NoSuchType`, or use a built-in type such as `int`.",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_UNMASKED_BLOCK_BINDING`.
+  rule_explain_new(
+    "E_UNMASKED_BLOCK_BINDING",
+    "Unmasked binding in block with bare (non-assignment) expression",
+    #error,
+    "Every value binding in a block that also includes a bare (non-assignment) expression or `ret"
+      ++ "urn` must be declared `local` so masked helpers are explicit.",
+    "design/03-core-calculus-and-semantics/02-values-and-equality.md \u{00a7}2.1",
+    "f() { a = 1; a + 2 }",
+    "f() { local a = 1; a + 2 }",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_UNREACHABLE_MATCH_ARM`.
+  rule_explain_new(
+    "E_UNREACHABLE_MATCH_ARM",
+    "Unreachable `match` arm",
+    #error,
+    "Earlier unguarded arms already cover every value this arm or or-alternative could match.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}3.1",
+    "match b { true -> 1, false -> 0, _ -> 2 }",
+    "match b { true -> 1, false -> 0 }",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `W_UNREACHABLE_HANDLER`.
+  rule_explain_new(
+    "W_UNREACHABLE_HANDLER",
+    "Unreachable `else` failure handler",
+    #warning,
+    "This `else` arm cannot match any remaining failure atom of the preceding expression.",
+    "design/04-type-system-and-verification/07-diagnostics-and-repairs.md \u{00a7}1.1",
+    "5 else #divByZero -> 0",
+    "5",
+    #behaviorPreserving,
+  ),
+];
+
+/// Returns all 24 offline [RuleExplain] entries in this catalog shard.
+///
+/// ## Returns
+/// 24-element array of [RuleExplain] records.
+rules_part2b() -> [RuleExplain] = rules_part2b_c1()
+  ++ rules_part2b_c2()
+  ++ rules_part2b_c3()
+  ++ rules_part2b_c4()
+  ++ rules_part2b_c5()
+  ++ rules_part2b_c6();

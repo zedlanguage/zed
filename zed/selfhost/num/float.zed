@@ -1,0 +1,414 @@
+//! Canonical IEEE 754 `f64` and `f32` wrappers with total ordering and bit-exact IEEE 754
+//! serialization/deserialization.
+//!
+//! Mirrors `crates/zed-num/src/float.rs` 1-to-1: every NaN payload is canonicalized to `CANON_F64_NAN_BITS`
+//! or `CANON_F32_NAN_BITS`, and total ordering (`totalOrder`) plus `O(n)` 8-pass LSD radix sort
+//! (`canon_f64_sort_slice`) match IEEE 754-2019 bit-for-bit.
+
+import num.error.{Ord, ord_cmp_int};
+
+import num.radix.{RadixEntry, lsd_radix_sort};
+
+/// Canonical quiet NaN bit pattern for IEEE 754 `f64` (`0x7ff8_0000_0000_0000`).
+CANON_F64_NAN_BITS = 9221120237041090560;
+
+/// Canonical quiet NaN bit pattern for IEEE 754 `f32` (`0x7fc0_0000`).
+CANON_F32_NAN_BITS = 2143289344;
+
+/// Positive infinity bit pattern for IEEE 754 `f64` (`0x7ff0_0000_0000_0000`).
+F64_POS_INF_BITS = 9218868437227405312;
+
+/// Sign bit mask for IEEE 754 `f64` (`2^63`).
+F64_SIGN_MASK = shl(1, 63);
+
+/// Lower 63-bit magnitude mask for IEEE 754 `f64` (`2^63 - 1`).
+F64_ABS_MASK = shl(1, 63) - 1;
+
+/// Full 64-bit unsigned mask (`2^64 - 1`).
+F64_ALL_MASK = shl(1, 64) - 1;
+
+/// Lower 52-bit fraction mask for IEEE 754 `f64` (`2^52 - 1`).
+F64_FRAC_MASK = shl(1, 52) - 1;
+
+/// Positive infinity bit pattern for IEEE 754 `f32` (`0x7f80_0000`).
+F32_POS_INF_BITS = 2139095040;
+
+/// Sign bit mask for IEEE 754 `f32` (`2^31`).
+F32_SIGN_MASK = 2147483648;
+
+/// Lower 31-bit magnitude mask for IEEE 754 `f32` (`2^31 - 1`).
+F32_ABS_MASK = 2147483647;
+
+/// Full 32-bit unsigned mask (`2^32 - 1`).
+F32_ALL_MASK = 4294967295;
+
+/// Fine-grained IEEE 754 floating-point classification mirroring `FloatClass`.
+///
+/// ## Variants
+/// - [#nan]: Canonical quiet NaN.
+/// - [#negInf]: Negative infinity ($-\infty$).
+/// - [#posInf]: Positive infinity ($+\infty$).
+/// - [#negZero]: Negative zero ($-0.0$).
+/// - [#posZero]: Positive zero ($+0.0$).
+/// - [#subnormal]: Finite nonzero subnormal number.
+/// - [#normal]: Finite nonzero normal number.
+type FloatClass = #nan | #negInf | #posInf | #negZero | #posZero | #subnormal | #normal;
+
+/// Canonical IEEE 754 `f64` storing its exact canonical 64-bit IEEE bit pattern.
+///
+/// ## Fields
+/// - [bits]: Canonical 64-bit IEEE 754 bit pattern ($0 \le bits < 2^{64}$).
+struct CanonF64 { bits: int }
+
+/// Converts a signed integer $|n| \le 2^{53}$ losslessly into an `f64`.
+///
+/// ## Params
+/// - [n]: Exact signed integer whose magnitude fits in 53 significand bits.
+///
+/// ## Returns
+/// Exact `f64` value equal to [n].
+int_to_f64_exact(n: int) -> f64 {
+  mag = loop {
+    initial cur = abs(n);
+    initial p = 1.0;
+    initial .acc = 0.0;
+    while cur > 0;
+    if bitAnd(cur, 1) != 0 {
+      acc' = acc + p;
+    };
+    p' = p * 2.0;
+    cur' = shr(cur, 1);
+  }.acc;
+  if n < 0 then -mag else mag
+}
+
+/// Scales finite `f64` [x] by $2^{exp}$ using exact power-of-two multiplications.
+///
+/// ## Params
+/// - [x]: Finite `f64` significand value.
+/// - [exp]: Signed binary exponent shift.
+///
+/// ## Returns
+/// Exactly scaled `f64` value $x \cdot 2^{exp}$.
+f64_scale_pow2(x: f64, exp: int) -> f64 = loop {
+  initial .v = x;
+  initial k = exp;
+  while k != 0;
+  if k >= 256 {
+    v' = v * 115792089237316195423570985008687907853269984665640564039457584007913129639936.0;
+    k' = k - 256;
+  } else if k <= -256 {
+    v' = v * (1.0 / 115792089237316195423570985008687907853269984665640564039457584007913129639936.0);
+    k' = k + 256;
+  } else if k >= 16 {
+    v' = v * 65536.0;
+    k' = k - 16;
+  } else if k <= -16 {
+    v' = v * 0.0000152587890625;
+    k' = k + 16;
+  } else if k > 0 {
+    v' = v * 2.0;
+    k' = k - 1;
+  } else {
+    v' = v * 0.5;
+    k' = k + 1;
+  };
+}.v;
+
+/// Extracts the exact canonical 64-bit IEEE 754 bit pattern of [x] (`f64::to_bits`).
+///
+/// Handles `NaN` (canonicalized to `CANON_F64_NAN_BITS`), `±Inf`, `±0.0`, subnormals, and all normal values
+/// bit-for-bit identically to IEEE 754-2019.
+///
+/// ## Params
+/// - [x]: IEEE 754 `f64` value.
+///
+/// ## Returns
+/// Unsigned 64-bit integer bit pattern ($0 \le bits < 2^{64}$).
+f64_to_bits(x: f64) -> int {
+  if x != x { CANON_F64_NAN_BITS } else if x == 1.0 / 0.0 { F64_POS_INF_BITS } else if x == -1.0 / 0.0 {
+    bitOr(F64_SIGN_MASK, F64_POS_INF_BITS)
+  } else if x == 0.0 { if 1.0 / x < 0.0 then F64_SIGN_MASK else 0 } else {
+    sign_bit = if x < 0.0 then F64_SIGN_MASK else 0;
+    ax = if x < 0.0 then -x else x;
+    // Scale down until ax < 2.0, then scale up while ax < 1.0 and exp > -1022.
+    hi = loop {
+      initial .v = ax;
+      initial .e = 0;
+      while v >= 2.0;
+      big = v >= 65536.0;
+      v' = if big then v * 0.0000152587890625 else v * 0.5;
+      e' = if big then e + 16 else e + 1;
+    };
+    lo = loop {
+      initial .v = hi.v;
+      initial .e = hi.e;
+      while v < 1.0 && e > -1022;
+      tiny = v < 0.0000152587890625 && e - 16 >= -1022;
+      v' = if tiny then v * 65536.0 else v * 2.0;
+      e' = if tiny then e - 16 else e - 1;
+    };
+    is_sub = lo.v < 1.0;
+    biased = if is_sub then 0 else lo.e + 1023;
+    f0 = if is_sub then lo.v else lo.v - 1.0;
+    // Extract all 52 significand fraction bits exactly without rounding error.
+    mant = loop k {
+      initial frac = f0;
+      initial .acc = 0;
+      while k < 52;
+      d = frac * 2.0;
+      b = if d >= 1.0 then 1 else 0;
+      acc' = acc * 2 + b;
+      frac' = if b == 1 then d - 1.0 else d;
+    }.acc;
+    bitOr(sign_bit, bitOr(shl(biased, 52), mant))
+  }
+}
+
+/// Reconstructs the exact IEEE 754 `f64` from raw 64-bit pattern [bits] (`f64::from_bits`).
+///
+/// ## Params
+/// - [bits]: Unsigned 64-bit IEEE 754 bit pattern ($0 \le bits < 2^{64}$).
+///
+/// ## Returns
+/// Exact `f64` value matching `f64::from_bits`.
+f64_from_bits(bits: int) -> f64 {
+  raw = bitAnd(bits, F64_ALL_MASK);
+  neg = shr(raw, 63) != 0;
+  exp_bits = bitAnd(shr(raw, 52), 2047);
+  frac = bitAnd(raw, F64_FRAC_MASK);
+  if exp_bits == 2047 {
+    if frac != 0 then 0.0 / 0.0 else if neg then -1.0 / 0.0 else 1.0 / 0.0
+  } else if exp_bits == 0 {
+    if frac == 0 { if neg then -0.0 else 0.0 } else {
+      mag = f64_scale_pow2(int_to_f64_exact(frac), -1074);
+      if neg then -mag else mag
+    }
+  } else {
+    sig = bitOr(shl(1, 52), frac);
+    mag = f64_scale_pow2(int_to_f64_exact(sig), exp_bits - 1075);
+    if neg then -mag else mag
+  }
+}
+
+/// Exact widening conversion from raw IEEE 754 `f32` bits to `f64`.
+///
+/// ## Params
+/// - [bits32]: Unsigned 32-bit IEEE 754 `f32` pattern.
+///
+/// ## Returns
+/// Exact widened `f64` value (`NaN` canonicalized).
+f32_bits_to_f64(bits32: int) -> f64 {
+  raw = bitAnd(bits32, F32_ALL_MASK);
+  neg = shr(raw, 31) != 0;
+  exp_bits = bitAnd(shr(raw, 23), 255);
+  frac = bitAnd(raw, 8388607);
+  if exp_bits == 255 {
+    if frac != 0 then 0.0 / 0.0 else if neg then -1.0 / 0.0 else 1.0 / 0.0
+  } else if exp_bits == 0 {
+    if frac == 0 { if neg then -0.0 else 0.0 } else {
+      mag = f64_scale_pow2(int_to_f64_exact(frac), -149);
+      if neg then -mag else mag
+    }
+  } else {
+    sig = bitOr(8388608, frac);
+    mag = f64_scale_pow2(int_to_f64_exact(sig), exp_bits - 150);
+    if neg then -mag else mag
+  }
+}
+
+/// Wraps [value] as a [CanonF64], canonicalizing any NaN to `CANON_F64_NAN_BITS`.
+///
+/// ## Params
+/// - [value]: IEEE 754 `f64` value.
+///
+/// ## Returns
+/// Canonical [CanonF64].
+canon_f64_new(value: f64) -> CanonF64 = CanonF64(bits: f64_to_bits(value));
+
+/// Constructs a [CanonF64] from raw 64-bit IEEE bits, canonicalizing any NaN payload.
+///
+/// ## Params
+/// - [bits]: Raw 64-bit IEEE 754 bit pattern.
+///
+/// ## Returns
+/// Canonical [CanonF64].
+canon_f64_from_bits(bits: int) -> CanonF64 {
+  raw = bitAnd(bits, F64_ALL_MASK);
+  if bitAnd(raw, F64_ABS_MASK) > F64_POS_INF_BITS { CanonF64(bits: CANON_F64_NAN_BITS) } else {
+    CanonF64(bits: raw)
+  }
+}
+
+/// Returns the underlying `f64` of [x].
+///
+/// ## Params
+/// - [x]: Canonical [CanonF64].
+///
+/// ## Returns
+/// IEEE 754 `f64` value.
+canon_f64_get(x: CanonF64) -> f64 = f64_from_bits(x.bits);
+
+/// Returns the canonical 64-bit IEEE bit pattern of [x].
+///
+/// ## Params
+/// - [x]: Canonical [CanonF64].
+///
+/// ## Returns
+/// Unsigned 64-bit integer bit pattern.
+canon_f64_to_bits(x: CanonF64) -> int = x.bits;
+
+/// Classifies [x] into its exact IEEE 754 [FloatClass].
+///
+/// ## Params
+/// - [x]: Canonical [CanonF64].
+///
+/// ## Returns
+/// Exact [FloatClass] variant.
+canon_f64_classify(x: CanonF64) -> FloatClass {
+  exp = bitAnd(shr(x.bits, 52), 2047);
+  frac = bitAnd(x.bits, F64_FRAC_MASK);
+  neg = shr(x.bits, 63) != 0;
+  if exp == 2047 { if frac != 0 then #nan else if neg then #negInf else #posInf } else if exp == 0 {
+    if frac == 0 then if neg then #negZero else #posZero else #subnormal
+  } else { #normal }
+}
+
+/// Returns `true` when [x] is canonical NaN.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF64].
+///
+/// ## Returns
+/// `true` iff [x] is NaN.
+canon_f64_is_nan(x: CanonF64) -> bool = bitAnd(x.bits, F64_ABS_MASK) > F64_POS_INF_BITS;
+
+/// Returns `true` when [x] is $+\infty$ or $-\infty$.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF64].
+///
+/// ## Returns
+/// `true` iff [x] is infinite.
+canon_f64_is_infinite(x: CanonF64) -> bool = bitAnd(x.bits, F64_ABS_MASK) == F64_POS_INF_BITS;
+
+/// Returns `true` when [x] is finite (neither NaN nor infinite).
+///
+/// ## Params
+/// - [x]: Canonical [CanonF64].
+///
+/// ## Returns
+/// `true` iff [x] is finite.
+canon_f64_is_finite(x: CanonF64) -> bool = bitAnd(x.bits, F64_POS_INF_BITS) != F64_POS_INF_BITS;
+
+/// Returns `true` when [x] is negative zero (`-0.0`).
+///
+/// ## Params
+/// - [x]: Canonical [CanonF64].
+///
+/// ## Returns
+/// `true` iff `x.bits == 0x8000_0000_0000_0000`.
+canon_f64_is_neg_zero(x: CanonF64) -> bool = x.bits == F64_SIGN_MASK;
+
+/// Returns `true` when [x] is a nonzero subnormal `f64`.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF64].
+///
+/// ## Returns
+/// `true` iff [x] is subnormal.
+canon_f64_is_subnormal(x: CanonF64) -> bool = bitAnd(x.bits, F64_POS_INF_BITS) == 0
+  && bitAnd(x.bits, F64_FRAC_MASK) != 0;
+
+/// Returns the least [CanonF64] strictly greater than [x] (IEEE 754 `nextUp`).
+///
+/// ## Params
+/// - [x]: Canonical [CanonF64].
+///
+/// ## Returns
+/// Immediate IEEE 754 successor of [x].
+canon_f64_next_up(x: CanonF64) -> CanonF64 {
+  if canon_f64_is_nan(x) || x.bits == F64_POS_INF_BITS { x } else if bitAnd(x.bits, F64_ABS_MASK) == 0 {
+    CanonF64(bits: 1)
+  } else if bitAnd(x.bits, F64_SIGN_MASK) == 0 { CanonF64(bits: x.bits + 1) } else {
+    CanonF64(bits: x.bits - 1)
+  }
+}
+
+/// Returns the greatest [CanonF64] strictly less than [x] (IEEE 754 `nextDown`).
+///
+/// ## Params
+/// - [x]: Canonical [CanonF64].
+///
+/// ## Returns
+/// Immediate IEEE 754 predecessor of [x].
+canon_f64_next_down(x: CanonF64) -> CanonF64 {
+  neg_inf = bitOr(F64_SIGN_MASK, F64_POS_INF_BITS);
+  if canon_f64_is_nan(x) || x.bits == neg_inf { x } else if bitAnd(x.bits, F64_ABS_MASK) == 0 {
+    CanonF64(bits: bitOr(F64_SIGN_MASK, 1))
+  } else if bitAnd(x.bits, F64_SIGN_MASK) == 0 { CanonF64(bits: x.bits - 1) } else {
+    CanonF64(bits: x.bits + 1)
+  }
+}
+
+/// Maps [x] to a monotonic 64-bit unsigned key matching IEEE 754 `totalOrder`.
+///
+/// ## Params
+/// - [x]: Canonical [CanonF64].
+///
+/// ## Returns
+/// Monotonic unsigned 64-bit key ($0 \le key < 2^{64}$).
+canon_f64_total_order_key(x: CanonF64) -> int = if shr(x.bits, 63) != 0 then bitXor(
+  x.bits,
+  F64_ALL_MASK,
+) else bitOr(x.bits, F64_SIGN_MASK);
+
+/// Total IEEE 754 `totalOrder` comparison between [a] and [b].
+///
+/// ## Params
+/// - [a]: Left [CanonF64].
+/// - [b]: Right [CanonF64].
+///
+/// ## Returns
+/// Exact IEEE 754 `totalOrder` [Ord].
+canon_f64_cmp(a: CanonF64, b: CanonF64) -> Ord = ord_cmp_int(
+  canon_f64_total_order_key(a),
+  canon_f64_total_order_key(b),
+);
+
+/// Bitwise equality on canonical [CanonF64] values (treats canonical NaNs as equal, `-0.0 != +0.0`).
+///
+/// ## Params
+/// - [a]: Left [CanonF64].
+/// - [b]: Right [CanonF64].
+///
+/// ## Returns
+/// `true` iff `a.bits == b.bits`.
+canon_f64_eq(a: CanonF64, b: CanonF64) -> bool = a.bits == b.bits;
+
+/// Sorts [xs] in ascending IEEE 754 `totalOrder` in `O(n)` time via 8-pass LSD radix sort.
+///
+/// Mirrors `crates/zed-num/src/float.rs::CanonF64::sort_slice`.
+///
+/// ## Params
+/// - [xs]: Array of [CanonF64] values.
+///
+/// ## Returns
+/// Sorted array of [CanonF64] values in ascending `totalOrder`.
+canon_f64_sort_slice(xs: [CanonF64]) -> [CanonF64] {
+  if xs.len <= 1 { xs } else {
+    entries = loop i {
+      initial .out: [RadixEntry] = [];
+      while i < xs.len;
+      v = xs[i] else _ -> CanonF64(bits: 0);
+      out' = out.push(RadixEntry(key: canon_f64_total_order_key(v), payload: v.bits));
+    }.out;
+    sorted = lsd_radix_sort(entries, 8);
+    loop i {
+      initial .out: [CanonF64] = [];
+      while i < sorted.len;
+      e = sorted[i] else _ -> RadixEntry(key: 0, payload: 0);
+      out' = out.push(CanonF64(bits: e.payload));
+    }.out
+  }
+}

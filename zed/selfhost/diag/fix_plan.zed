@@ -1,0 +1,327 @@
+//! Non-mutating repair-plan projection filtered by [RepairSafety] tier for
+//! `zedc check --fix-plan [--max-safety <tier>] [--json]`.
+//!
+//! Mirrors `crates/zed-diag/src/fix_plan.rs` 1-to-1, including `A1-19` machine-applicability filtering
+//! (`!repair.edits.is_empty()`) and `A1-20` per-diagnostic deduplicated headline storage.
+
+import diag.model.{DiagCode, DiagDoc};
+
+import diag.render_json.{render_repair_json};
+
+import diag.render_sections.{format_line_col};
+
+import diag.repair.{
+  RepairOption,
+  RepairSafety,
+  repair_is_machine_applicable,
+  repair_safety_as_str,
+  repair_safety_le,
+};
+
+import diag.sanitize.{sanitize_inline};
+
+import span.source.{SourceMap, source_map_get};
+
+import diag.text_util.{diag_int_dec, json_quote_str};
+
+/// Single eligible verified repair entry within a [DiagnosticFixPlan].
+///
+/// ## Fields
+/// - [diag_index]: Zero-based index into the input diagnostic slice.
+/// - [code]: Diagnostic rule code owning this repair.
+/// - [headline_index]: Index into [DiagnosticFixPlan]'s deduplicated headline table (`A1-20`).
+/// - [repair_index]: Zero-based index into the diagnostic's `repairs` list.
+/// - [repair]: Eligible verified [RepairOption] (`repair.safety <= max_safety`, non-empty edits).
+struct FixPlanEntry {
+  diag_index: int,
+  code: DiagCode,
+  headline_index: int,
+  repair_index: int,
+  repair: RepairOption,
+}
+
+/// Non-applying repair plan projected from a diagnostic batch under a [RepairSafety] ceiling.
+///
+/// ## Fields
+/// - [max_safety]: Maximum safety tier admitted into [entries].
+/// - [entries]: Deterministic ordered list of eligible verified repairs.
+/// - [headlines]: Deduplicated per-diagnostic headlines indexed by `headline_index` (`A1-20`).
+/// - [skipped_repairs]: Count of machine-applicable repairs excluded due to `safety > max_safety`.
+/// - [diagnostics_without_repairs]: Count of input diagnostics with zero machine-applicable repairs.
+struct DiagnosticFixPlan {
+  max_safety: RepairSafety,
+  entries: [FixPlanEntry],
+  headlines: [Utf8String],
+  skipped_repairs: int,
+  diagnostics_without_repairs: int,
+}
+
+/// Projects all eligible repairs for a single diagnostic [diag] at index [diag_index].
+///
+/// ## Params
+/// - [diag]: Input [DiagDoc].
+/// - [diag_index]: Zero-based index of [diag].
+/// - [max_safety]: Maximum allowed [RepairSafety].
+/// - [entries]: Running entries accumulator.
+/// - [headlines]: Running deduplicated headline table.
+/// - [skipped]: Running skipped repair count.
+/// - [no_repairs]: Running count of diagnostics without applicable repairs.
+///
+/// ## Returns
+/// Updated projection state record.
+local project_one_diag(
+  diag: DiagDoc,
+  diag_index: int,
+  max_safety: RepairSafety,
+  entries: [FixPlanEntry],
+  headlines: [Utf8String],
+  skipped: int,
+  no_repairs: int,
+) -> { entries: [FixPlanEntry], headlines: [Utf8String], skipped: int, no_repairs: int } {
+  // Walk this diagnostic's repairs in order. Accumulators: `es` plan entries, `hs` shared headlines, `sk`
+  // repairs skipped for exceeding [max_safety], `has_app` whether any machine-applicable repair exists, and
+  // `hl_idx` this diagnostic's headline slot (`-1` until the first eligible repair).
+  st = loop ri {
+    initial .es = entries;
+    initial .hs = headlines;
+    initial .sk = skipped;
+    initial .has_app = false;
+    initial hl_idx = -1;
+    while ri < diag.repairs.len;
+    step = match diag.repairs[ri] {
+      #outOfBounds -> {
+        .es = es;
+        .hs = hs;
+        .sk = sk;
+        .has_app = has_app;
+        .hl_idx = hl_idx;
+      },
+      // Only machine-applicable repairs count; the rest leave every accumulator unchanged.
+      rep -> if repair_is_machine_applicable(rep) {
+        if repair_safety_le(rep.safety, max_safety) {
+          // Push the headline lazily, once per diagnostic, so diagnostics with no eligible repair add no
+          // headline.
+          hl = if hl_idx >= 0 {
+            .idx = hl_idx;
+            .hs = hs;
+          } else {
+            .idx = hs.len;
+            .hs = hs.push(diag.headline);
+          };
+          entry = FixPlanEntry(
+            diag_index:,
+            code: diag.code,
+            headline_index: hl.idx,
+            repair_index: ri,
+            repair: rep,
+          );
+          .es = es.push(entry);
+          .hs = hl.hs;
+          .sk = sk;
+          .has_app = true;
+          .hl_idx = hl.idx;
+        } else {
+          .es = es;
+          .hs = hs;
+          // Applicable but above [max_safety]: count it as skipped. It still marks the diagnostic as having a
+          // repair.
+          .sk = sk + 1;
+          .has_app = true;
+          .hl_idx = hl_idx;
+        }
+      } else {
+        .es = es;
+        .hs = hs;
+        .sk = sk;
+        .has_app = has_app;
+        .hl_idx = hl_idx;
+      },
+    };
+    es' = step.es;
+    hs' = step.hs;
+    sk' = step.sk;
+    has_app' = step.has_app;
+    hl_idx' = step.hl_idx;
+  };
+  .entries = st.es;
+  .headlines = st.hs;
+  .skipped = st.sk;
+  // A diagnostic without any machine-applicable repair counts toward `diagnostics_without_repairs`.
+  .no_repairs = if st.has_app then no_repairs else no_repairs + 1;
+}
+
+/// Projects a deterministic non-applying [DiagnosticFixPlan] from [diags] under [max_safety].
+///
+/// Mirrors `crates/zed-diag/src/fix_plan.rs::DiagnosticFixPlan::from_diagnostics` 1-to-1.
+///
+/// ## Params
+/// - [diags]: Slice of [DiagDoc] records.
+/// - [max_safety]: Maximum admitted [RepairSafety] tier.
+///
+/// ## Returns
+/// Projected [DiagnosticFixPlan].
+fix_plan_from_diagnostics(diags: [DiagDoc], max_safety: RepairSafety) -> DiagnosticFixPlan {
+  // Fold [project_one_diag] over the diagnostics in input order, which fixes entry and headline order.
+  st = loop di {
+    initial .entries: [FixPlanEntry] = [];
+    initial .headlines: [Utf8String] = [];
+    initial .skipped = 0;
+    initial .no_repairs = 0;
+    while di < diags.len;
+    nxt = match diags[di] {
+      #outOfBounds -> {
+        .entries = entries;
+        .headlines = headlines;
+        .skipped = skipped;
+        .no_repairs = no_repairs;
+      },
+      d -> {
+        p = project_one_diag(d, di, max_safety, entries, headlines, skipped, no_repairs);
+        .entries = p.entries;
+        .headlines = p.headlines;
+        .skipped = p.skipped;
+        .no_repairs = p.no_repairs;
+      },
+    };
+    entries' = nxt.entries;
+    headlines' = nxt.headlines;
+    skipped' = nxt.skipped;
+    no_repairs' = nxt.no_repairs;
+  };
+  DiagnosticFixPlan(
+    max_safety:,
+    entries: st.entries,
+    headlines: st.headlines,
+    skipped_repairs: st.skipped,
+    diagnostics_without_repairs: st.no_repairs,
+  )
+}
+
+/// Returns `true` when [plan] has zero eligible repair entries.
+///
+/// ## Params
+/// - [plan]: Projected [DiagnosticFixPlan].
+///
+/// ## Returns
+/// `true` iff `plan.entries.len == 0`.
+fix_plan_is_empty(plan: DiagnosticFixPlan) -> bool = plan.entries.len == 0;
+
+/// Returns the deduplicated owning diagnostic headline for [entry] (`A1-20`).
+///
+/// ## Params
+/// - [plan]: Projected [DiagnosticFixPlan].
+/// - [entry]: Entry from `plan.entries`.
+///
+/// ## Returns
+/// Owning diagnostic headline, or `""` if out of range.
+fix_plan_entry_headline(
+  plan: DiagnosticFixPlan,
+  entry: FixPlanEntry,
+) -> Utf8String = plan.headlines[entry.headline_index] else _ -> "";
+
+/// Renders [plan] as concise plain text against [sources].
+///
+/// Mirrors `crates/zed-diag/src/fix_plan.rs::DiagnosticFixPlan::render_plain` byte-for-byte.
+///
+/// ## Params
+/// - [plan]: Projected [DiagnosticFixPlan].
+/// - [sources]: Active [SourceMap].
+///
+/// ## Returns
+/// Plain-text fix-plan report.
+fix_plan_render_plain(plan: DiagnosticFixPlan, sources: SourceMap) -> Utf8String {
+  // Summary line first, then one numbered line per entry followed by one line per edit.
+  header = "fix-plan (max-safety: "
+    ++ repair_safety_as_str(plan.max_safety)
+    ++ "): "
+    ++ diag_int_dec(plan.entries.len)
+    ++ " eligible, "
+    ++ diag_int_dec(plan.skipped_repairs)
+    ++ " skipped, "
+    ++ diag_int_dec(plan.diagnostics_without_repairs)
+    ++ " diagnostics without repairs\n";
+  loop idx {
+    initial .out = header;
+    while idx < plan.entries.len;
+    chunk = match plan.entries[idx] {
+      #outOfBounds -> "",
+      item -> {
+        line1 = "  "
+          ++ diag_int_dec(idx + 1)
+          ++ ". ["
+          ++ item.code.raw
+          ++ "] ["
+          ++ repair_safety_as_str(item.repair.safety)
+          ++ "] "
+          ++ sanitize_inline(item.repair.description)
+          ++ " ("
+          ++ diag_int_dec(item.repair.edits.len)
+          ++ " edit(s))\n";
+        loop ei {
+          initial .acc = line1;
+          while ei < item.repair.edits.len;
+          eline = match item.repair.edits[ei] {
+            #outOfBounds -> "",
+            edit -> {
+              // Edits whose file is not in [sources] (including synthetic spans) print without a location.
+              loc_prefix = match source_map_get(sources, edit.span.file) {
+                #none -> "     replace: `",
+                sf -> "     at "
+                  ++ sanitize_inline(sf.name)
+                  ++ ":"
+                  ++ format_line_col(sf.line_col(edit.span.start))
+                  ++ ": `",
+              };
+              loc_prefix ++ sanitize_inline(edit.replacement) ++ "`\n"
+            },
+          };
+          acc' = acc ++ eline;
+        }.acc
+      },
+    };
+    out' = out ++ chunk;
+  }.out
+}
+
+/// Renders [plan] as a deterministic RFC 8259 JSON object.
+///
+/// Mirrors `crates/zed-diag/src/fix_plan.rs::DiagnosticFixPlan::render_json` byte-for-byte.
+///
+/// ## Params
+/// - [plan]: Projected [DiagnosticFixPlan].
+/// - [sources]: Active [SourceMap].
+///
+/// ## Returns
+/// Deterministic JSON object string.
+fix_plan_render_json(plan: DiagnosticFixPlan, sources: SourceMap) -> Utf8String {
+  entries_json = loop idx {
+    initial .out = "";
+    while idx < plan.entries.len;
+    // Comma-separate entries; the first entry has no leading comma.
+    sep = if idx > 0 then "," else "";
+    piece = match plan.entries[idx] {
+      #outOfBounds -> "",
+      item -> "{\"diag_index\":"
+        ++ diag_int_dec(item.diag_index)
+        ++ ",\"code\":"
+        ++ json_quote_str(item.code.raw)
+        ++ ",\"headline\":"
+        ++ json_quote_str(fix_plan_entry_headline(plan, item))
+        ++ ",\"repair_index\":"
+        ++ diag_int_dec(item.repair_index)
+        ++ ",\"repair\":"
+        ++ render_repair_json(item.repair, sources)
+        ++ "}",
+    };
+    out' = out ++ sep ++ piece;
+  }.out;
+  "{\"max_safety\":"
+    ++ json_quote_str(repair_safety_as_str(plan.max_safety))
+    ++ ",\"skipped_repairs\":"
+    ++ diag_int_dec(plan.skipped_repairs)
+    ++ ",\"diagnostics_without_repairs\":"
+    ++ diag_int_dec(plan.diagnostics_without_repairs)
+    ++ ",\"entries\":["
+    ++ entries_json
+    ++ "]}"
+}

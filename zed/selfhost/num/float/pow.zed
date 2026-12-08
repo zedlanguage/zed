@@ -1,0 +1,293 @@
+//! Faithfully rounded ($< 1\text{ ulp}$) `f64 ^ Int` exponentiation using normalized double-double arithmetic
+//! with an unbounded integer binary exponent.
+//!
+//! Mirrors `crates/zed-num/src/float/pow.rs` 1-to-1, including exact `NaN ^ 0 == NaN` propagation, signed
+//! zero and infinity sign rules, $|exp| \ge 2^{63}$ saturation, Dekker/Veltkamp error-free product on
+//! normalized $[1, 2)$ significands, and single-step round-to-nearest-ties-to-even subnormal conversion.
+
+import num.float.{
+  CANON_F64_NAN_BITS,
+  CanonF64,
+  F64_FRAC_MASK,
+  canon_f64_from_bits,
+  canon_f64_get,
+  f64_from_bits,
+  f64_to_bits,
+};
+
+import num.int.{Int, int_abs, int_is_negative, int_is_odd, int_is_positive, int_is_zero};
+
+import num.int.bigint.{nonneg_bit_len};
+
+import num.int.convert.{int_to_u64};
+
+/// Normalized positive double-double $(hi + lo) \cdot 2^{e2}$ with $1.0 \le hi < 2.0$.
+///
+/// ## Fields
+/// - [hi]: Leading IEEE 754 `f64` significand ($1.0 \le hi < 2.0$).
+/// - [lo]: Error term satisfying $|lo| \le \frac{1}{2}\text{ulp}(hi)$.
+/// - [e2]: Unbounded integer binary exponent.
+struct DoubleExp { hi: f64, lo: f64, e2: int }
+
+/// Error-free sum/product pair $(s, err)$ satisfying $s + err = a \oplus b$ exactly.
+///
+/// ## Fields
+/// - [s]: Rounded IEEE 754 result.
+/// - [err]: Exact rounding residual.
+struct TwoFloat { s: f64, err: f64 }
+
+/// Knuth's error-free transformation computing `a + b == s + err` exactly.
+///
+/// ## Params
+/// - [a]: First IEEE `f64` addend.
+/// - [b]: Second IEEE `f64` addend.
+///
+/// ## Returns
+/// Exact [TwoFloat] pair with $s + err = a + b$.
+local two_sum(a: f64, b: f64) -> TwoFloat {
+  s = a + b;
+  v = s - a;
+  err = a - (s - v) + (b - v);
+  TwoFloat(s:, err:)
+}
+
+/// Dekker/Veltkamp error-free product computing `a * b == p + err` exactly for normalized inputs.
+///
+/// Because every [DoubleExp] operand has `1.0 <= hi < 2.0`, Veltkamp splitting with
+/// $2^{27} + 1 = 134\,217\,729.0$ never overflows or underflows and matches FMA `a.mul_add(b, -p)`
+/// bit-for-bit on every IEEE 754 significand.
+///
+/// ## Params
+/// - [a]: Normalized `f64` factor.
+/// - [b]: Normalized `f64` factor.
+///
+/// ## Returns
+/// Exact [TwoFloat] pair with $s + err = a \cdot b$.
+local two_prod(a: f64, b: f64) -> TwoFloat {
+  p = a * b;
+  split = 134217729.0;
+  ca = split * a;
+  ah = ca - (ca - a);
+  al = a - ah;
+  cb = split * b;
+  bh = cb - (cb - b);
+  bl = b - bh;
+  err = ah * bh - p + ah * bl + al * bh + al * bl;
+  TwoFloat(s: p, err:)
+}
+
+/// Constructs a normalized [DoubleExp] from a finite strictly positive `f64` [x].
+///
+/// ## Params
+/// - [x]: Finite strictly positive `f64` ($x > 0$).
+///
+/// ## Returns
+/// Normalized [DoubleExp] with $1.0 \le hi < 2.0$ and $lo = 0.0$.
+local de_from_pos_f64(x: f64) -> DoubleExp {
+  bits = f64_to_bits(x);
+  exp_bits = bitAnd(shr(bits, 52), 2047);
+  frac = bitAnd(bits, F64_FRAC_MASK);
+  one_exp = 4607182418800017408;
+  if exp_bits == 0 {
+    // Subnormal: shift fraction left until implicit bit reaches bit 52.
+    bl = nonneg_bit_len(frac);
+    lz = max(53 - bl, 0);
+    norm_frac = bitAnd(shl(frac, lz), F64_FRAC_MASK);
+    hi = f64_from_bits(bitOr(one_exp, norm_frac));
+    DoubleExp(hi:, lo: 0.0, e2: -1022 - lz)
+  } else {
+    hi = f64_from_bits(bitOr(one_exp, frac));
+    DoubleExp(hi:, lo: 0.0, e2: exp_bits - 1023)
+  }
+}
+
+/// Re-normalizes `(hi, lo, e2)` so `1.0 <= hi < 2.0` with exact two-sum conditioning.
+///
+/// ## Params
+/// - [hi]: Leading double-double component.
+/// - [lo]: Trailing error component.
+/// - [e2]: Integer binary exponent.
+///
+/// ## Returns
+/// Normalized [DoubleExp].
+local de_normalize(hi: f64, lo: f64, e2: int) -> DoubleExp {
+  ts = two_sum(hi, lo);
+  // Shift down while hi >= 2.0, then shift up while hi < 1.0.
+  up = loop {
+    initial .h = ts.s;
+    initial .l = ts.err;
+    initial .e = e2;
+    while h >= 2.0;
+    h' = h * 0.5;
+    l' = l * 0.5;
+    e' = e + 1;
+  };
+  dn = loop {
+    initial .h = up.h;
+    initial .l = up.l;
+    initial .e = up.e;
+    while h < 1.0;
+    h' = h * 2.0;
+    l' = l * 2.0;
+    e' = e - 1;
+  };
+  DoubleExp(hi: dn.h, lo: dn.l, e2: dn.e)
+}
+
+/// Multiplies two normalized [DoubleExp] values with ~106-bit precision.
+///
+/// ## Params
+/// - [a]: Left [DoubleExp].
+/// - [b]: Right [DoubleExp].
+///
+/// ## Returns
+/// Normalized product [DoubleExp].
+local de_mul(a: DoubleExp, b: DoubleExp) -> DoubleExp {
+  pr = two_prod(a.hi, b.hi);
+  cross = a.hi * b.lo + a.lo * b.hi;
+  de_normalize(pr.s, pr.err + cross, a.e2 + b.e2)
+}
+
+/// Computes the ~106-bit reciprocal $1 / a$ of a normalized [DoubleExp].
+///
+/// ## Params
+/// - [a]: Positive normalized [DoubleExp].
+///
+/// ## Returns
+/// Normalized reciprocal [DoubleExp].
+local de_recip(a: DoubleExp) -> DoubleExp {
+  q1 = 1.0 / a.hi;
+  pr = two_prod(a.hi, q1);
+  rem = 1.0 - pr.s - pr.err - a.lo * q1;
+  q2 = rem / a.hi;
+  de_normalize(q1, q2, -a.e2)
+}
+
+/// Rounds a normalized positive [DoubleExp] once to `f64` (including subnormal ties-to-even).
+///
+/// Mirrors `crates/zed-num/src/float/pow.rs::DoubleExp::to_pos_f64`.
+///
+/// ## Params
+/// - [x]: Positive [DoubleExp] value.
+///
+/// ## Returns
+/// Faithfully rounded positive IEEE 754 `f64`.
+double_exp_to_pos_f64(x: DoubleExp) -> f64 {
+  n = de_normalize(x.hi, x.lo, x.e2);
+  if n.e2 >= 1024 { 1.0 / 0.0 } else if n.e2 >= -1022 {
+    scale = f64_from_bits(shl(n.e2 + 1023, 52));
+    n.hi * scale
+  } else if n.e2 < -1075 { 0.0 } else {
+    // Single-step round-to-nearest-ties-to-even into subnormal f64 using n.lo for exact ties.
+    shift = max(-1022 - n.e2, 1);
+    sig = bitOr(bitAnd(f64_to_bits(n.hi), F64_FRAC_MASK), shl(1, 52));
+    q0 = shr(sig, shift);
+    rem = bitAnd(sig, shl(1, shift) - 1);
+    half = shl(1, max(shift - 1, 0));
+    round_up = if rem > half { true } else if rem < half { false } else if n.lo > 0.0 { true } else if n.lo
+      < 0.0 { false } else { bitAnd(q0, 1) != 0 };
+    q = if round_up then q0 + 1 else q0;
+    f64_from_bits(q)
+  }
+}
+
+/// Computes `base_abs ^ exp` (inverted when [invert] is true) via double-double binary squaring.
+///
+/// ## Params
+/// - [base_abs]: Positive finite `f64` base ($base\_abs \ne 1.0$).
+/// - [exp]: Positive 64-bit exponent ($1 \le exp < 2^{63}$).
+/// - [invert]: When `true`, computes $base\_abs^{-exp}$.
+///
+/// ## Returns
+/// Faithfully rounded positive magnitude (`0.0`, finite, or `+Inf`).
+local dd_pow_pos(base_abs: f64, exp: int, invert: bool) -> f64 {
+  growing = base_abs > 1.0;
+  // Status: 0 = running, 1 = overflowed to +Inf (or 0 if invert), 2 = underflowed to 0 (or +Inf).
+  st = loop {
+    initial .cur = de_from_pos_f64(base_abs);
+    initial .acc = DoubleExp(hi: 1.0, lo: 0.0, e2: 0);
+    initial e = exp;
+    initial .status = 0;
+    while e > 0 && status == 0;
+    step_acc = if bitAnd(e, 1) != 0 {
+      na = de_mul(acc, cur);
+      s1 = if growing && na.e2 >= 1076 { 1 } else if !growing && na.e2 <= -1076 { 2 } else { 0 };
+      .acc = na;
+      .st = s1;
+    } else {
+      .acc = acc;
+      .st = 0;
+    };
+    acc' = step_acc.acc;
+    ne = shr(e, 1);
+    e' = ne;
+    if step_acc.st != 0 {
+      status' = step_acc.st;
+    } else if ne > 0 {
+      nc = de_mul(cur, cur);
+      cur' = nc;
+      if growing && nc.e2 >= 1076 {
+        status' = 1;
+      } else if !growing && nc.e2 <= -1076 {
+        status' = 2;
+      };
+    };
+  };
+  if st.status == 1 { if invert then 0.0 else 1.0 / 0.0 } else if st.status == 2 {
+    if invert then 1.0 / 0.0 else 0.0
+  } else {
+    res = if invert then de_recip(st.acc) else st.acc;
+    double_exp_to_pos_f64(res)
+  }
+}
+
+/// Computes faithfully rounded ($< 1\text{ ulp}$) $base^{exp}$ for IEEE `f64` [base] and exact [Int] [exp].
+///
+/// Propagates `NaN` before checking `exp == 0` (`NaN ^ 0 == NaN` per Zed semantics). Mirrors
+/// `crates/zed-num/src/float/pow.rs::float_pow_int`.
+///
+/// ## Params
+/// - [base]: IEEE 754 `f64` base.
+/// - [exp]: Exact arbitrary-precision integer exponent.
+///
+/// ## Returns
+/// Faithfully rounded `f64` result (with canonical quiet NaN on NaN inputs).
+float_pow_int(base: f64, exp: Int) -> f64 {
+  if base != base { f64_from_bits(CANON_F64_NAN_BITS) } else if int_is_zero(exp) { 1.0 } else {
+    odd = int_is_odd(exp);
+    neg_sign = shr(f64_to_bits(base), 63) != 0;
+    neg_result = neg_sign && odd;
+    if base == 1.0 { 1.0 } else if base == -1.0 { if odd then -1.0 else 1.0 } else if base == 0.0 {
+      mag = if int_is_positive(exp) then 0.0 else 1.0 / 0.0;
+      if neg_result then -mag else mag
+    } else if base == 1.0 / 0.0 || base == -1.0 / 0.0 {
+      mag = if int_is_positive(exp) then 1.0 / 0.0 else 0.0;
+      if neg_result then -mag else mag
+    } else {
+      base_abs = if base < 0.0 then -base else base;
+      growing = base_abs > 1.0;
+      invert = int_is_negative(exp);
+      abs_exp = int_abs(exp);
+      limit63 = shl(1, 63);
+      mag = match int_to_u64(abs_exp) {
+        #none -> if growing != invert then 1.0 / 0.0 else 0.0,
+        e -> if e < limit63 { dd_pow_pos(base_abs, e, invert) } else if growing != invert { 1.0 / 0.0 } else {
+          0.0
+        },
+      };
+      if neg_result then -mag else mag
+    }
+  }
+}
+
+/// Raises [CanonF64] [base] to exact [Int] exponent [exp], canonicalizing NaN.
+///
+/// ## Params
+/// - [base]: Canonical [CanonF64] base.
+/// - [exp]: Exact arbitrary-precision exponent.
+///
+/// ## Returns
+/// Canonical [CanonF64] equal to $base^{exp}$.
+canon_f64_pow_int(base: CanonF64, exp: Int) -> CanonF64 = canon_f64_from_bits(
+  f64_to_bits(float_pow_int(canon_f64_get(base), exp)),
+);

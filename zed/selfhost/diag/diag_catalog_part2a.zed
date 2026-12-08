@@ -1,0 +1,327 @@
+//! Offline diagnostic rule catalog (part 2a: rules 49–72).
+//!
+//! Mirrors `crates/zed-diag/src/diag_catalog_part2.rs (49..72)` 1-to-1 with zero skipped rules and exact
+//! byte-for-byte text parity across every field.
+
+import diag.diag_catalog_types.{RuleExplain, rule_explain_new};
+
+/// Builds catalog rules `E_OR_PAT_BINDING_MISMATCH` through `E_PAR_BOOL_WRITES_EXTERNAL`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part2a_c1() -> [RuleExplain] = [
+  // Permanent rule `E_OR_PAT_BINDING_MISMATCH`.
+  rule_explain_new(
+    "E_OR_PAT_BINDING_MISMATCH",
+    "Mismatched bindings across `|` pattern alternatives",
+    #error,
+    "Every alternative in an or-pattern must bind the exact same set of variable names.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}3.1",
+    "match e { (#a(x) | #b(y)) -> x }",
+    "match e { (#a(x) | #b(x)) -> x }",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_OVERLOAD_OVERLAP`.
+  rule_explain_new(
+    "E_OVERLOAD_OVERLAP",
+    "Incomparable overlapping overloads",
+    #error,
+    "Two overloads overlap on a common domain without one specializing the other.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}4.3",
+    "f(x: int[0..=10]) -> int = 1; f(x: int[5..=15]) -> int = 2;",
+    "Add a disambiguating overload `f(x: int[5..=10]) -> int` or make domains disjoint.",
+    #apiChanging,
+  ),
+  // Permanent rule `E_PAR_BOOL_ORDER_DEPENDENT_READ`.
+  rule_explain_new(
+    "E_PAR_BOOL_ORDER_DEPENDENT_READ",
+    "Order-dependent external read inside cancellable `&&&`/`|||` operand",
+    #error,
+    "An operand of `&&&`/`|||` (or an unforced binding in its backward demand cone) reads an orde"
+      ++ "r-dependent external port; parallel cancellation or concurrent pull order would make the rea"
+      ++ "d nondeterministic.",
+    "design/03-core-calculus-and-semantics/02-values-and-equality.md \u{00a7}2.6",
+    "local x = now(); f(x) &&& pure()",
+    "local x = now(); @after(x) (f(x) &&& pure())",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_PAR_BOOL_WRITES_EXTERNAL`.
+  rule_explain_new(
+    "E_PAR_BOOL_WRITES_EXTERNAL",
+    "External write inside cancellable `&&&`/`|||` operand",
+    #error,
+    "An operand of `&&&`/`|||` (or an unforced binding in its backward demand cone) performs an e"
+      ++ "xternal write, which short-circuit cancellation could suppress or leave partial.",
+    "design/03-core-calculus-and-semantics/02-values-and-equality.md \u{00a7}2.6",
+    "writeLog(x) &&& pure()",
+    "writeLog(x) && pure()",
+    #localControlOrFallback,
+  ),
+];
+
+/// Builds catalog rules `E_PIN_BYTES_MISMATCH` through `E_PIN_MALFORMED`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part2a_c2() -> [RuleExplain] = [
+  // Permanent rule `E_PIN_BYTES_MISMATCH`.
+  rule_explain_new(
+    "E_PIN_BYTES_MISMATCH",
+    "Pinned file byte digest mismatch",
+    #error,
+    "A pinned binary asset's BLAKE3 digest does not match the entry in `zed.pins`.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.3",
+    "Asset modified without updating `zed.pins`",
+    "Run `zedc pin` to refresh `zed.pins` after auditing changes.",
+    #capabilityOrTargetChanging,
+  ),
+  // Permanent rule `E_PIN_DIGEST`.
+  rule_explain_new(
+    "E_PIN_DIGEST",
+    "Invalid BLAKE3 digest in `zed.pins`",
+    #error,
+    "A pin entry's hash is not a valid 64-hex-digit BLAKE3-256 digest.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.3",
+    "unit foo = \"not-hex\";",
+    "Regenerate `zed.pins` with `zedc pin`.",
+    #formatOnly,
+  ),
+  // Permanent rule `E_PIN_DUPLICATE`.
+  rule_explain_new(
+    "E_PIN_DUPLICATE",
+    "Duplicate entry in `zed.pins`",
+    #error,
+    "The same unit or asset path appears more than once in `zed.pins`.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.3",
+    "Two `unit pkg.a = ...;` lines in `zed.pins`",
+    "Keep a single canonical pin entry per unit/asset.",
+    #formatOnly,
+  ),
+  // Permanent rule `E_PIN_MALFORMED`.
+  rule_explain_new(
+    "E_PIN_MALFORMED",
+    "Malformed `zed.pins` entry",
+    #error,
+    "A line in `zed.pins` does not conform to the lockfile grammar.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.3",
+    "corrupted line in `zed.pins`",
+    "Regenerate `zed.pins` with `zedc pin`.",
+    #formatOnly,
+  ),
+];
+
+/// Builds catalog rules `E_PIN_MISMATCH` through `E_REMAP_COLLISION`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part2a_c3() -> [RuleExplain] = [
+  // Permanent rule `E_PIN_MISMATCH`.
+  rule_explain_new(
+    "E_PIN_MISMATCH",
+    "Pinned unit `@hash` mismatch",
+    #error,
+    "An imported unit's computed content address disagrees with `zed.pins`.",
+    "design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md \u{00a7}6.11",
+    "Dependency edited after pinning",
+    "Audit the dependency diff and re-run `zedc pin`.",
+    #capabilityOrTargetChanging,
+  ),
+  // Permanent rule `E_PIN_MISSING`.
+  rule_explain_new(
+    "E_PIN_MISSING",
+    "Missing required entry in `zed.pins`",
+    #error,
+    "Pinned workspace build imported a unit or asset absent from `zed.pins`.",
+    "design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md \u{00a7}6.11",
+    "New import added without updating `zed.pins`",
+    "Run `zedc pin` to record the new content address.",
+    #capabilityOrTargetChanging,
+  ),
+  // Permanent rule `E_POSITIONAL_CTOR`.
+  rule_explain_new(
+    "E_POSITIONAL_CTOR",
+    "Positional argument in struct constructor",
+    #error,
+    "Struct constructors require named `field: expr` arguments to prevent field-order bugs.",
+    "design/04-type-system-and-verification/01-set-theoretic-types.md \u{00a7}4.2",
+    "Point(1, 2)",
+    "Point(x: 1, y: 2)",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_REMAP_COLLISION`.
+  rule_explain_new(
+    "E_REMAP_COLLISION",
+    "Proven key collision in collection remap",
+    #error,
+    "Two distinct source keys map to the same output key without widening or reduction.",
+    "design/03-core-calculus-and-semantics/03-collections-and-remapping.md \u{00a7}3.1",
+    "[10, 20].rekey(k -> 0)",
+    "[10, 20].group(v -> 0) or supply an injective key map `k -> k + 1`",
+    #localControlOrFallback,
+  ),
+];
+
+/// Builds catalog rules `E_REMAP_UNPROVED_INJECTIVE` through `E_RES_CYCLE`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part2a_c4() -> [RuleExplain] = [
+  // Permanent rule `E_REMAP_UNPROVED_INJECTIVE`.
+  rule_explain_new(
+    "E_REMAP_UNPROVED_INJECTIVE",
+    "Unproved injectivity in collection remap",
+    #error,
+    "Key-mapping expression falls outside the verified injectivity catalog without reduction or c"
+      ++ "ollision handling.",
+    "design/03-core-calculus-and-semantics/03-collections-and-remapping.md \u{00a7}3.2",
+    "m.rekey(k -> f(k))",
+    "Annotate `@injective` on `f`, rewrite in the affine/bijective catalog, or use `.group`.",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_RES_AMBIGUOUS`.
+  rule_explain_new(
+    "E_RES_AMBIGUOUS",
+    "Ambiguous identifier resolution",
+    #error,
+    "Identifier matches multiple imported declarations with equal visibility.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.2",
+    "import a; import b; f()",
+    "a.f()",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_RES_CAPABILITY`.
+  rule_explain_new(
+    "E_RES_CAPABILITY",
+    "Undeclared capability usage",
+    #error,
+    "Function invokes a capability operation without declaring or propagating the required capabi" ++ "lity.",
+    "design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md \u{00a7}6.10",
+    "pure_fn() = now();",
+    "Declare `@capability(\"clock\")` or pass the value as a parameter.",
+    #capabilityOrTargetChanging,
+  ),
+  // Permanent rule `E_RES_CYCLE`.
+  rule_explain_new(
+    "E_RES_CYCLE",
+    "Cyclic unit imports",
+    #error,
+    "Package units form a circular `import` dependency graph.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.2",
+    "a.zed imports b.zed and b.zed imports a.zed",
+    "Extract shared definitions into a third acyclic unit `common.zed`.",
+    #apiChanging,
+  ),
+];
+
+/// Builds catalog rules `E_RES_DUPLICATE` through `E_RES_PRIVATE`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part2a_c5() -> [RuleExplain] = [
+  // Permanent rule `E_RES_DUPLICATE`.
+  rule_explain_new(
+    "E_RES_DUPLICATE",
+    "Duplicate declaration name in scope",
+    #error,
+    "Two non-overloadable declarations or local bindings share the same name in one scope.",
+    "design/02-lexical-and-syntax/02-grammar-and-surface.md \u{00a7}2.4",
+    "x = 1; x = 2;",
+    "x = 1; x2 = 2;",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_RES_INVALID_THIS`.
+  rule_explain_new(
+    "E_RES_INVALID_THIS",
+    "`this` used outside a method",
+    #error,
+    "`this` is only in scope inside `Type.method(...)` declarations.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}4.1",
+    "f() -> int = this.x;",
+    "Point.get_x() -> int = this.x;",
+    #apiChanging,
+  ),
+  // Permanent rule `E_RES_OTHER`.
+  rule_explain_new(
+    "E_RES_OTHER",
+    "Name resolution failure",
+    #error,
+    "Resolver encountered a structural scope or import error.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.2",
+    "Invalid unit binding or resolution structure",
+    "Check imports, visibility, and lexical scope ordering.",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_RES_PRIVATE`.
+  rule_explain_new(
+    "E_RES_PRIVATE",
+    "Access to `local` private declaration",
+    #error,
+    "Attempted to reference a `local` declaration from outside its defining unit.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.1",
+    "import helper.{priv_fn};",
+    "Remove `local` on the exported item or use a public API.",
+    #apiChanging,
+  ),
+];
+
+/// Builds catalog rules `E_RES_SCOPE` through `E_RES_UNRESOLVED`.
+///
+/// ## Returns
+/// 4-element array of [RuleExplain] entries.
+local rules_part2a_c6() -> [RuleExplain] = [
+  // Permanent rule `E_RES_SCOPE`.
+  rule_explain_new(
+    "E_RES_SCOPE",
+    "Invalid lexical scope or forward reference",
+    #error,
+    "Binding was used before its declaration in a block or outside its valid lexical scope.",
+    "design/02-lexical-and-syntax/02-grammar-and-surface.md \u{00a7}2.4",
+    "{ y = x; x = 1; y }",
+    "{ x = 1; y = x; y }",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_RES_UNKNOWN_ITEM`.
+  rule_explain_new(
+    "E_RES_UNKNOWN_ITEM",
+    "Unknown imported item",
+    #error,
+    "Named import selector `{item}` does not exist in the target unit.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.2",
+    "import helper.{missing};",
+    "import helper.{existing};",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_RES_UNKNOWN_UNIT`.
+  rule_explain_new(
+    "E_RES_UNKNOWN_UNIT",
+    "Unknown imported unit",
+    #error,
+    "Target module path could not be resolved to any `.zed` unit in the workspace.",
+    "design/04-type-system-and-verification/03-checking-and-narrowing.md \u{00a7}5.2",
+    "import does.not.exist;",
+    "Fix the module path or create the target `.zed` file.",
+    #behaviorPreserving,
+  ),
+  // Permanent rule `E_RES_UNRESOLVED`.
+  rule_explain_new(
+    "E_RES_UNRESOLVED",
+    "Unresolved identifier",
+    #error,
+    "Identifier is not bound in any enclosing scope, import, or prelude.",
+    "design/04-type-system-and-verification/07-diagnostics-and-repairs.md \u{00a7}3.3",
+    "f(count: int) -> int = cont + 1;",
+    "f(count: int) -> int = count + 1;",
+    #behaviorPreserving,
+  ),
+];
+
+/// Returns all 24 offline [RuleExplain] entries in this catalog shard.
+///
+/// ## Returns
+/// 24-element array of [RuleExplain] records.
+rules_part2a() -> [RuleExplain] = rules_part2a_c1()
+  ++ rules_part2a_c2()
+  ++ rules_part2a_c3()
+  ++ rules_part2a_c4()
+  ++ rules_part2a_c5()
+  ++ rules_part2a_c6();

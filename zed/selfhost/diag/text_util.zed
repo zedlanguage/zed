@@ -1,0 +1,326 @@
+//! UTF-8 scalar decoding, byte-indexed string slicing, ASCII case/trim/ordering, decimal/hex integer
+//! formatting, and RFC 8259 JSON string escaping for `zed/selfhost/diag/`.
+//!
+//! All functions are pure, total, strictly iterative, and `O(n)` in slice length.
+
+/// Decoded Unicode scalar value together with its UTF-8 byte width (`1..=4`).
+///
+/// ## Fields
+/// - [cp]: Unicode scalar code point (`0..=0x10FFFF`, excluding surrogates).
+/// - [width]: Byte length of the encoded scalar in UTF-8 (`1`, `2`, `3`, or `4`).
+struct DecodedChar { cp: int, width: int }
+
+/// Decodes one UTF-8 scalar at byte offset [pos] inside valid UTF-8 string [text].
+///
+/// ## Params
+/// - [text]: Valid UTF-8 string.
+/// - [pos]: Valid UTF-8 character boundary offset (`0 <= pos < text.byte_len`).
+///
+/// ## Returns
+/// [DecodedChar] with exact Unicode scalar code point and UTF-8 byte width.
+utf8_decode_at(text: Utf8String, pos: int) -> DecodedChar {
+  b0 = text.byte_at(pos) else _ -> 0;
+  if b0 < 128 { DecodedChar(cp: b0, width: 1) } else if b0 < 224 {
+    b1 = text.byte_at(pos + 1) else _ -> 128;
+    cp = bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63));
+    DecodedChar(cp:, width: 2)
+  } else if b0 < 240 {
+    b1 = text.byte_at(pos + 1) else _ -> 128;
+    b2 = text.byte_at(pos + 2) else _ -> 128;
+    cp = bitOr(shl(bitAnd(b0, 15), 12), bitOr(shl(bitAnd(b1, 63), 6), bitAnd(b2, 63)));
+    DecodedChar(cp:, width: 3)
+  } else {
+    b1 = text.byte_at(pos + 1) else _ -> 128;
+    b2 = text.byte_at(pos + 2) else _ -> 128;
+    b3 = text.byte_at(pos + 3) else _ -> 128;
+    cp = bitOr(
+      shl(bitAnd(b0, 7), 18),
+      bitOr(shl(bitAnd(b1, 63), 12), bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63))),
+    );
+    DecodedChar(cp:, width: 4)
+  }
+}
+
+/// Extracts exact UTF-8 byte range `[start_byte, end_byte)` from [text] in `O(end - start)`.
+///
+/// ## Params
+/// - [text]: Valid UTF-8 source string.
+/// - [start_byte]: Inclusive UTF-8 boundary byte offset.
+/// - [end_byte]: Exclusive UTF-8 boundary byte offset.
+///
+/// ## Returns
+/// Substring covering `[start_byte, end_byte)`, or `""` when empty/out-of-range.
+str_slice_bytes(text: Utf8String, start_byte: int, end_byte: int) -> Utf8String {
+  if start_byte >= end_byte || start_byte < 0 || end_byte > text.byte_len { "" } else {
+    str_from_bytes(text.bytes().slice(start_byte, end_byte)) else _ -> ""
+  }
+}
+
+/// Converts a Unicode scalar [cp] into a single-scalar `Utf8String` safely.
+///
+/// ## Params
+/// - [cp]: Unicode scalar code point.
+///
+/// ## Returns
+/// One-scalar `Utf8String` (or U+FFFD if [cp] is outside valid scalar ranges).
+scalar_to_str(cp: int) -> Utf8String = if cp >= 0 && cp <= 55295 || cp >= 57344 && cp <= 1114111 {
+  from_codepoint(cp)
+} else { from_codepoint(65533) };
+
+/// Formats an integer [n] in base 10.
+///
+/// ## Params
+/// - [n]: Signed or non-negative integer.
+///
+/// ## Returns
+/// Canonical base-10 `Utf8String`.
+diag_int_dec(n: int) -> Utf8String {
+  if n == 0 { "0" } else if n < 0 { "-" ++ diag_int_dec(-n) } else {
+    rev = loop {
+      initial rem = n;
+      initial .ds: [int] = [];
+      while rem > 0;
+      ds' = ds.push(rem mod 10);
+      rem' = rem div 10;
+    }.ds;
+    loop i {
+      initial .out = "";
+      while i < rev.len;
+      d = rev[rev.len - 1 - i] else _ -> 0;
+      out' = out ++ from_codepoint(48 + bitAnd(d, 15));
+    }.out
+  }
+}
+
+/// Converts a 4-bit nibble `0..=15` to an uppercase ASCII hex digit string.
+///
+/// ## Params
+/// - [n]: Nibble in `0..=15`.
+///
+/// ## Returns
+/// Single uppercase hex digit `"0"`..`"F"`.
+hex_nibble_upper(n: int) -> Utf8String {
+  v = bitAnd(n, 15);
+  from_codepoint(if v < 10 then 48 + v else 55 + v)
+}
+
+/// Converts a 4-bit nibble `0..=15` to a lowercase ASCII hex digit string.
+///
+/// ## Params
+/// - [n]: Nibble in `0..=15`.
+///
+/// ## Returns
+/// Single lowercase hex digit `"0"`..`"f"`.
+hex_nibble_lower(n: int) -> Utf8String {
+  v = bitAnd(n, 15);
+  from_codepoint(if v < 10 then 48 + v else 87 + v)
+}
+
+/// Formats a non-negative integer [n] as uppercase hexadecimal with no leading zeros (`"0"` for `0`).
+///
+/// ## Params
+/// - [n]: Non-negative integer (e.g. a Unicode scalar for `\u{X}`).
+///
+/// ## Returns
+/// Uppercase hexadecimal `Utf8String`.
+int_to_hex_upper(n: int) -> Utf8String {
+  if n <= 0 { "0" } else {
+    rev = loop {
+      initial rem = n;
+      initial .ds: [int] = [];
+      while rem > 0;
+      ds' = ds.push(bitAnd(rem, 15));
+      rem' = shr(rem, 4);
+    }.ds;
+    loop i {
+      initial .out = "";
+      while i < rev.len;
+      d = rev[rev.len - 1 - i] else _ -> 0;
+      out' = out ++ hex_nibble_upper(d);
+    }.out
+  }
+}
+
+/// Formats a 16-bit value [n] as exactly 4 lowercase hexadecimal digits (`\uXXXX`).
+///
+/// ## Params
+/// - [n]: Code point value (`0 <= n <= 0xFFFF`).
+///
+/// ## Returns
+/// Four-character lowercase hex string.
+int_to_hex_lower_4(n: int) -> Utf8String = hex_nibble_lower(shr(n, 12))
+  ++ hex_nibble_lower(shr(n, 8))
+  ++ hex_nibble_lower(shr(n, 4))
+  ++ hex_nibble_lower(n);
+
+/// Repeats string [unit] exactly [count] times (`""` when `count <= 0`).
+///
+/// ## Params
+/// - [unit]: Substring to repeat.
+/// - [count]: Number of repetitions.
+///
+/// ## Returns
+/// Concatenated string of length `unit.byte_len * max(count, 0)`.
+repeat_str(unit: Utf8String, count: int) -> Utf8String = loop i {
+  initial .out = "";
+  while i < count;
+  out' = out ++ unit;
+}.out;
+
+/// Right-aligns string [s] to at least [width] characters with leading ASCII spaces.
+///
+/// ## Params
+/// - [s]: ASCII string to align (e.g. a formatted line number).
+/// - [width]: Minimum field width in spaces.
+///
+/// ## Returns
+/// Right-aligned `Utf8String`.
+pad_left(s: Utf8String, width: int) -> Utf8String = if s.byte_len >= width then s else repeat_str(
+  " ",
+  width - s.byte_len,
+)
+  ++ s;
+
+/// Compares two UTF-8 strings lexicographically by raw UTF-8 byte order (`-1`, `0`, `1`).
+///
+/// Matches Rust `str::cmp` identically across all UTF-8 strings.
+///
+/// ## Params
+/// - [a]: Left UTF-8 string.
+/// - [b]: Right UTF-8 string.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+str_cmp_bytes(a: Utf8String, b: Utf8String) -> int {
+  n = min(a.byte_len, b.byte_len);
+  res = loop i {
+    initial .ord = 0;
+    while i < n && ord == 0;
+    ba = a.byte_at(i) else _ -> 0;
+    bb = b.byte_at(i) else _ -> 0;
+    if ba < bb {
+      ord' = -1;
+    } else if ba > bb {
+      ord' = 1;
+    };
+  }.ord;
+  if res != 0 { res } else if a.byte_len < b.byte_len { -1 } else if a.byte_len > b.byte_len { 1 } else { 0 }
+}
+
+/// Returns `true` when [cp] is a Unicode `White_Space` code point.
+///
+/// Covers ASCII whitespace plus all 19 non-ASCII Unicode `White_Space` scalars so `str_trim` and
+/// `is_terminal_unsafe` match Rust's `char::is_whitespace` identically.
+///
+/// ## Params
+/// - [cp]: Unicode scalar code point.
+///
+/// ## Returns
+/// `true` iff [cp] has Unicode `White_Space` property.
+is_unicode_whitespace(cp: int) -> bool = cp == 32
+  || cp >= 9 && cp <= 13
+  || cp == 133
+  || cp == 160
+  || cp == 5760
+  || cp >= 8192 && cp <= 8202
+  || cp == 8232
+  || cp == 8233
+  || cp == 8239
+  || cp == 8287
+  || cp == 12288;
+
+/// Returns `true` when [cp] is a Unicode control character (`Cc`: `U+0000..=U+001F`, `U+007F..=U+009F`).
+///
+/// ## Params
+/// - [cp]: Unicode scalar code point.
+///
+/// ## Returns
+/// `true` iff [cp] has General Category `Cc`.
+is_unicode_control(cp: int) -> bool = cp >= 0 && cp <= 31 || cp >= 127 && cp <= 159;
+
+/// Trims leading and trailing Unicode whitespace from [s] (mirroring Rust `str::trim`).
+///
+/// ## Params
+/// - [s]: Input UTF-8 string.
+///
+/// ## Returns
+/// Trimmed `Utf8String`.
+str_trim(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  // Advance from the start past leading whitespace scalars.
+  start = loop {
+    initial .pos = 0;
+    initial done = false;
+    while pos < n && !done;
+    dc = utf8_decode_at(s, pos);
+    if is_unicode_whitespace(dc.cp) {
+      pos' = pos + dc.width;
+    } else {
+      done' = true;
+    };
+  }.pos;
+  // Walk backward from the end across UTF-8 character boundaries while whitespace.
+  end = loop {
+    initial .pos = n;
+    initial done = false;
+    while pos > start && !done;
+    prev = loop {
+      initial .p = pos - 1;
+      while p > start && bitAnd(s.byte_at(p) else _ -> 0, 192) == 128;
+      p' = p - 1;
+    }.p;
+    dc = utf8_decode_at(s, prev);
+    if is_unicode_whitespace(dc.cp) {
+      pos' = prev;
+    } else {
+      done' = true;
+    };
+  }.pos;
+  str_slice_bytes(s, start, end)
+}
+
+/// Converts ASCII lowercase letters `'a'..'z'` in [s] to `'A'..'Z'` (mirroring `to_ascii_uppercase`).
+///
+/// ## Params
+/// - [s]: Input UTF-8 string.
+///
+/// ## Returns
+/// String with ASCII lowercase letters uppercased and all other bytes preserved.
+str_to_ascii_upper(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  loop {
+    initial pos = 0;
+    initial .out = "";
+    while pos < n;
+    dc = utf8_decode_at(s, pos);
+    cp = if dc.cp >= 97 && dc.cp <= 122 then dc.cp - 32 else dc.cp;
+    out' = out ++ scalar_to_str(cp);
+    pos' = pos + dc.width;
+  }.out
+}
+
+/// Escapes and quotes [text] as a valid RFC 8259 JSON string literal.
+///
+/// Mirrors `crates/zed-diag/src/render_json.rs::write_json_str` byte-for-byte.
+///
+/// ## Params
+/// - [text]: Raw UTF-8 string content.
+///
+/// ## Returns
+/// Quoted and escaped RFC 8259 JSON string literal.
+json_quote_str(text: Utf8String) -> Utf8String {
+  n = text.byte_len;
+  body = loop {
+    initial pos = 0;
+    initial .out = "";
+    while pos < n;
+    dc = utf8_decode_at(text, pos);
+    piece = if dc.cp == 34 { "\\\"" } else if dc.cp == 92 { "\\\\" } else if dc.cp == 8 {
+      "\\b"
+    } else if dc.cp == 12 { "\\f" } else if dc.cp == 10 { "\\n" } else if dc.cp == 13 { "\\r" } else if dc.cp
+      == 9 { "\\t" } else if dc.cp < 32 { "\\u" ++ int_to_hex_lower_4(dc.cp) } else { scalar_to_str(dc.cp) };
+    out' = out ++ piece;
+    pos' = pos + dc.width;
+  }.out;
+  "\"" ++ body ++ "\""
+}
