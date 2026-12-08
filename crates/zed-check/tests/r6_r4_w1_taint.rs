@@ -101,8 +101,8 @@ fn r6_r4_u3a_canonical_assign_arg_slots_and_k13_u3b_kills() -> TestRes {
 slot1sink(tag: Utf8String, cmd: Utf8String) -> Utf8String = cmd;
 slot1_clean(tag: Utf8String, cmd: Utf8String with taint(#clean)) -> Utf8String = cmd;
 run_sql(sql: Utf8String with taint(#clean), params: Utf8String) -> Utf8String = sql;
-app_lp(f: (Utf8String, Utf8String) -> Utf8String, x: Utf8String) -> Utf8String = f(tag: "t", x);
-app_lp_clean(f: (Utf8String, Utf8String) -> Utf8String, x: Utf8String) -> Utf8String = f(cmd: "c", x);
+app_lp(f: (tag: Utf8String, cmd: Utf8String) -> Utf8String, x: Utf8String) -> Utf8String = f("t", cmd: x);
+app_lp_clean(f: (tag: Utf8String, cmd: Utf8String) -> Utf8String, x: Utf8String) -> Utf8String = f(cmd: "c", tag: x);
 app_lp_pos_clean(f: (Utf8String, Utf8String) -> Utf8String, x: Utf8String) -> Utf8String = f(x, "c");
 "#;
 
@@ -110,13 +110,13 @@ app_lp_pos_clean(f: (Utf8String, Utf8String) -> Utf8String, x: Utf8String) -> Ut
     let bad_typed = [
         (
             "t19_slot1sink_tag_then_pos_u",
-            "bad(u: Utf8String with taint(#untrusted)) -> Utf8String = slot1sink(tag: \"t\", u);",
+            "bad(u: Utf8String with taint(#untrusted)) -> Utf8String = slot1sink(\"t\", cmd: u);",
             E_TAINT_SINK_VIOLATION,
             true,
         ),
         (
             "t19b_slot1sink_local_tag_then_pos_u",
-            "bad(u: Utf8String with taint(#untrusted)) -> Utf8String = { local r = slot1sink(tag: \"t\", u); r };",
+            "bad(u: Utf8String with taint(#untrusted)) -> Utf8String = { local r = slot1sink(\"t\", cmd: u); r };",
             E_TAINT_SINK_VIOLATION,
             true,
         ),
@@ -128,7 +128,7 @@ app_lp_pos_clean(f: (Utf8String, Utf8String) -> Utf8String, x: Utf8String) -> Ut
         ),
         (
             "k13_user_slot1_clean_tag_then_pos_u",
-            "bad(u: Utf8String with taint(#untrusted)) -> Utf8String = slot1_clean(tag: \"ok\", u);",
+            "bad(u: Utf8String with taint(#untrusted)) -> Utf8String = slot1_clean(\"ok\", cmd: u);",
             E_TAINT_PARAM_VIOLATION,
             true,
         ),
@@ -166,9 +166,9 @@ app_lp_pos_clean(f: (Utf8String, Utf8String) -> Utf8String, x: Utf8String) -> Ut
     let ok_src = format!(
         r#"{hdr}
 ok_controls(u: Utf8String with taint(#untrusted)) -> Utf8String = {{
-    local _a = slot1sink(cmd: "c", u);
-    local _b = run_sql(sql: "SELECT $1", u);
-    local _c = slot1_clean(cmd: "ok", u);
+    local _a = slot1sink(cmd: "c", tag: u);
+    local _b = run_sql(sql: "SELECT $1", params: u);
+    local _c = slot1_clean(cmd: "ok", tag: u);
     "ok"
 }};
 "#

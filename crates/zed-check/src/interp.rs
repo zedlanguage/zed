@@ -269,7 +269,6 @@ fn register_local_utf8_sigs(env: &mut TypeEnv, candidates: &[DefId], name: SymId
             .iter()
             .map(|&ty| ParamSig {
                 name: SymId(0),
-                positional: true,
                 ty,
                 has_default: false,
                 span: Span::synthetic(),

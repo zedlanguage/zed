@@ -34,7 +34,7 @@
       "description": "Doubles each element into a new sequence and sums the result in a loop.",
       "mode": "executable",
       "parityCheck": true,
-      "code": "sumVec(positional xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local nums = [2, 4, 6, 9];\n  local doubled = for i in 0..<len(nums) {\n    local v = nums[i] else #outOfBounds -> 0;\n    v * 2\n  };\n  sumVec(doubled)\n};",
+      "code": "sumVec(xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local nums = [2, 4, 6, 9];\n  local doubled = for i in 0..<len(nums) {\n    local v = nums[i] else #outOfBounds -> 0;\n    v * 2\n  };\n  sumVec(doubled)\n};",
       "expectedOutput": "int:42",
       "expectedTypes": [
         "nums: Vec(int)",
@@ -49,7 +49,7 @@
       "prompt": "Try keeping only elements `> 3` (`if v > 3 { v * 2 } else { 0 }`) and verify the total drops from `42` to `38`.",
       "hint": "Skipping `2 * 2 = 4` reduces the sum by exactly `4`.",
       "mode": "executable",
-      "tryCode": "sumVec(positional xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local nums = [2, 4, 6, 9];\n  local filtered = for i in 0..<len(nums) {\n    local v = nums[i] else #outOfBounds -> 0;\n    if v > 3 { v * 2 } else { 0 }\n  };\n  sumVec(filtered)\n};",
+      "tryCode": "sumVec(xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local nums = [2, 4, 6, 9];\n  local filtered = for i in 0..<len(nums) {\n    local v = nums[i] else #outOfBounds -> 0;\n    if v > 3 { v * 2 } else { 0 }\n  };\n  sumVec(filtered)\n};",
       "expectedOutput": "int:38"
     }
   ]

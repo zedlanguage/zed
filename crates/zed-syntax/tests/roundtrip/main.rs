@@ -52,7 +52,7 @@ import geo.point as pt @hash("sha256:abc");
 import geo.pin as p2 @blake3("def");
 import collections.map.{get, insert};
 
-local struct Pair(positional A, B) {
+local struct Pair(A, B) {
   import Base,
   import Box(A),
   local first: A,
@@ -65,12 +65,12 @@ type Byte = int[0..=255];
 type WildHi = int[0..=_];
 type No = false;
 type MapTy = Map(int, String);
-local type Option(positional T) = T | #none;
-type FnTy = (positional x: int, y: f64) ->? (int & !0) \ #err(String);
+local type Option(T) = T | #none;
+type FnTy = (x: int, y: f64) ->? (int & !0) \ #err(String);
 type Shapes = ([int], (int,), (), { x: -1, y: 0.5r, z: -1.5f32, b: true, s: "hi", a: #_, u: _ });
 
 local top_val: int = 42;
-add(positional x: int, y: int = 1) -> int = x + y test { (1, 2) -> 3, (0, 0) -> 0 }
+add(x: int, y: int = 1) -> int = x + y test { (1, 2) -> 3, (0, 0) -> 0 }
 double(x: int) -> int {
   x + x
 } test { 2 -> 4 }
@@ -493,7 +493,7 @@ type CleanSpeed = f64 with units("m/s") with taint(#clean);
 type MergedFacet = (int with units("m")) with taint(#clean);
 type BoundedFacet = A with units("m") for A in f64;
 type NestedFacet = (int with taint(#clean)) | bool;
-f(positional xs: [int] with bound(16)) -> int with taint(#clean) {
+f(xs: [int] with bound(16)) -> int with taint(#clean) {
   moves: int ->? Utf8String ->? int with reducer((+));
   loop {
     initial acc: int = 0 with carryForward;

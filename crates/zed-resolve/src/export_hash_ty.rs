@@ -90,13 +90,8 @@ pub(crate) fn hash_type_params(
 ) {
     h.write_u64(u64::try_from(params.len()).unwrap_or(u64::MAX));
     for p in params {
-        let slot = ty_alpha.bind(p.name);
-        h.write_bool(p.positional);
-        if p.positional {
-            h.write_u32(slot);
-        } else {
-            h.write_str(interner.resolve_or_empty(p.name));
-        }
+        let _ = ty_alpha.bind(p.name);
+        h.write_str(interner.resolve_or_empty(p.name));
     }
 }
 

@@ -12,7 +12,7 @@
 // Input lines: "open id", "dep id amount", "wd id amount".
 type Tx = #open(id: Utf8String) | #deposit(id: Utf8String, amt: int) | #withdraw(id: Utf8String, amt: int) | #bad;
 
-parse(positional l) = {
+parse(l) = {
   local w = l.split(" ");
   local kind = w[0] else (#ioError | #outOfBounds) -> "";
   local id = w[1] else (#ioError | #outOfBounds) -> "";
@@ -25,14 +25,14 @@ parse(positional l) = {
 
 // Maps transaction `tx` at step `t` to a ledger patch; `#withdraw` guards on `b is int`
 // so an existing `#insufficient` balance passes through `+`/`-` unchanged.
-edits(positional tx, positional t) = match tx {
+edits(tx, t) = match tx {
   #open(id:) -> ({ id -> #insert(0) }),
   #deposit(id:, amt:) -> ({ id -> #update(b -> b + amt) }),
   #withdraw(id:, amt:) -> ({ id -> #update(b -> if b is int && amt > b { #insufficient(tx: t, short: amt - b) } else { b - amt }) }),
   #bad -> ({}),
 };
 
-show(positional id, positional v) = match v {
+show(id, v) = match v {
   #insufficient(tx:, short:) -> "${id}: insufficient at tx ${tx}, short ${short}",
   b -> "${id}: ${b}",
 };

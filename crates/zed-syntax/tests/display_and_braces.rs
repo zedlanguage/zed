@@ -357,7 +357,7 @@ fn nested_block_bodied_decls_vs_map_displays_with_brace_values() {
 
     for block_expr in [
         "{ helper(x: int) -> int { x + 1 } helper(2) }",
-        "{ helper(positional x: int = (1 + 2), y: Map(int, int) = {}) -> int { x } helper(1, {}) }",
+        "{ helper(x: int = (1 + 2), y: Map(int, int) = {}) -> int { x } helper(1, {}) }",
         "{ helper(x: int) { x + 1 } helper(2) }",
         "{ helper(x) -> { a: int } { ({ a: x }) } helper(1) }",
         "{ helper(x) -> { a: int } | #none { #none } helper(1) }",

@@ -664,7 +664,6 @@ fn deep_nesting_5000_if_chain_no_stack_overflow() {
                 local: false,
                 name: f_sym,
                 params: vec![Param {
-                    positional: false,
                     name: c_sym,
                     ty: Some(bool_ty),
                     default: None,

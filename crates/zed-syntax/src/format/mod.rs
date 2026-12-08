@@ -304,9 +304,6 @@ impl<'a> Fmt<'a> {
             if let Some(pat) = pat_at(self.arena, idx) {
                 self.push_pat(pat);
             } else {
-                if p.positional {
-                    self.push_str("positional ");
-                }
                 self.push_sym(p.name);
             }
             if let Some(ty) = p.ty {

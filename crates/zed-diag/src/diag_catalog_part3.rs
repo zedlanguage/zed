@@ -29,6 +29,8 @@ const SPEC_4_2: &str =
 const SPEC_4_4: &str =
     "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §4.4";
 const SPEC_GRAMMAR_3: &str = "design/02-lexical-and-syntax/02-grammar-and-surface.md §3";
+const SPEC_CALLS: &str = "design/01-philosophy-and-overview/02-language-overview.md §5";
+const SPEC_ARROW: &str = "design/02-lexical-and-syntax/02-grammar-and-surface.md §2";
 const SPEC_LEX_3_1: &str = "design/02-lexical-and-syntax/01-lexical-structure.md §3.1";
 const SPEC_GEN_4_1: &str =
     "design/03-core-calculus-and-semantics/04-generations-and-recursion.md §4.1";
@@ -245,5 +247,65 @@ pub(crate) const RULES_PART3: &[RuleExplain] = &[
         bad_example: "f(x: int) -> int { tmp = x + 1; x }",
         good_example: "f(x: int) -> int { _ = x + 1; x }",
         typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "E_AMBIGUOUS_OVERLOAD",
+        title: "Ambiguous call across overloads with distinct parameter names",
+        severity: ERR,
+        summary: "A positional or partially positional call matches multiple overloads with incomparable or equal parameter types whose parameter name sets differ; add explicit parameter labels to disambiguate.",
+        spec_ref: SPEC_CALLS,
+        bad_example: "f(a: int) -> int = a; f(b: int) -> int = b; main() -> int = f(1);",
+        good_example: "f(a: int) -> int = a; f(b: int) -> int = b; main() -> int = f(a: 1);",
+        typical_safety: LOCAL,
+    },
+    RuleExplain {
+        code: "E_DUPLICATE_ARG",
+        title: "Call parameter supplied more than once",
+        severity: ERR,
+        summary: "A call supplies the same parameter twice via duplicate labels, a positional argument colliding with a named argument, or a UFCS receiver colliding with a named argument.",
+        spec_ref: SPEC_CALLS,
+        bad_example: "sub(a: int, b: int) -> int = a - b; main() -> int = sub(1, a: 2);",
+        good_example: "sub(a: int, b: int) -> int = a - b; main() -> int = sub(1, b: 2);",
+        typical_safety: LOCAL,
+    },
+    RuleExplain {
+        code: "E_HALF_NAMED_ARROW",
+        title: "Arrow type mixes named and unnamed parameters",
+        severity: ERR,
+        summary: "Arrow type parameters must be either all named `(a: T, b: U) -> R` or all unnamed `(T, U) -> R`; mixing named and unnamed parameters in one arrow type is forbidden.",
+        spec_ref: SPEC_ARROW,
+        bad_example: "type Bad = (a: int, int) -> int;",
+        good_example: "type Good = (a: int, b: int) -> int;",
+        typical_safety: FMT,
+    },
+    RuleExplain {
+        code: "E_PARAM_NAME_OVERLAP_MISMATCH",
+        title: "Overlapping function parameter names do not align by position",
+        severity: ERR,
+        summary: "Binding, passing, or returning a callable whose parameter names overlap the expected arrow type's parameter names requires every parameter name to match in exact positional order (or use completely disjoint names for positional alignment).",
+        spec_ref: SPEC_CALLS,
+        bad_example: "sub(a: int, b: int) -> int = a - b; f: (b: int, a: int) -> int = sub;",
+        good_example: "sub(a: int, b: int) -> int = a - b; f: (left: int, right: int) -> int = sub;",
+        typical_safety: LOCAL,
+    },
+    RuleExplain {
+        code: "E_POSITIONAL_AFTER_NAMED",
+        title: "Positional argument after named argument",
+        severity: ERR,
+        summary: "All positional call arguments must precede all named or punned arguments in a call argument list.",
+        spec_ref: SPEC_CALLS,
+        bad_example: "sub(a: int, b: int) -> int = a - b; main() -> int = sub(a: 1, 2);",
+        good_example: "sub(a: int, b: int) -> int = a - b; main() -> int = sub(1, b: 2);",
+        typical_safety: FMT,
+    },
+    RuleExplain {
+        code: "E_UNKNOWN_ARG",
+        title: "Unknown named argument label in call",
+        severity: ERR,
+        summary: "A named or punned call argument specifies a label that does not match any parameter name of the callee (or targets an unnamed arrow type that only accepts positional arguments).",
+        spec_ref: SPEC_CALLS,
+        bad_example: "sub(a: int, b: int) -> int = a - b; main() -> int = sub(a: 1, c: 2);",
+        good_example: "sub(a: int, b: int) -> int = a - b; main() -> int = sub(a: 1, b: 2);",
+        typical_safety: LOCAL,
     },
 ];

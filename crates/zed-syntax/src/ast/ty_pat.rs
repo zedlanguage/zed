@@ -257,11 +257,9 @@ pub struct TypeField {
     pub span: Span,
 }
 
-/// Parameter inside an arrow type `(positional x: int, f64) -> bool`.
+/// Parameter inside an arrow type (`(x: int, y: f64) -> bool` or `(int, f64) -> bool`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArrowParam {
-    /// Whether marked `positional`.
-    pub positional: bool,
     /// Optional parameter label.
     pub name: Option<SymId>,
     /// Parameter type handle.

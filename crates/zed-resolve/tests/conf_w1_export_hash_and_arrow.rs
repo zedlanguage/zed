@@ -118,16 +118,21 @@ fn export_hash_distinguishes_any_tuple_and_any_payload_and_preserves_plain_stabi
         ],
     );
 
-    // Plain units without side tables remain stable and alpha-equivalent on positional/local binders.
+    // Plain units remain alpha-equivalent on local binders, while public param renames change the export hash (A7).
     let a = hash_unit(
         "type Pair = (int, [int]);\n\
-         add(positional x: int, positional z: int) -> int = { local a = x + z; a };",
+         add(x: int, z: int) -> int = { local a = x + z; a };",
     );
-    let b = hash_unit(
+    let b_local_rename = hash_unit(
         "type Pair = (int, [int]);\n\
-         add(positional y: int, positional w: int) -> int = { local b = y + w; b };",
+         add(x: int, z: int) -> int = { local b = x + z; b };",
     );
-    assert_eq!(a, b);
+    let c_pub_rename = hash_unit(
+        "type Pair = (int, [int]);\n\
+         add(y: int, w: int) -> int = { local b = y + w; b };",
+    );
+    assert_eq!(a, b_local_rename);
+    assert_ne!(a, c_pub_rename);
 }
 
 #[test]

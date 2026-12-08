@@ -654,10 +654,10 @@ make_applier(cb: (Utf8String) -> Utf8String) -> ((Utf8String) -> Utf8String) =
     (x: Utf8String) -> apply(cb, x);
 make_hof_forcer(t: () -> ((Utf8String) -> Utf8String)) -> ((Utf8String) -> Utf8String) =
     (x: Utf8String) -> force(t, x);
-pun_wrap(f: (Utf8String) -> Utf8String, x: Utf8String) -> Utf8String = apply(f:, x);
+pun_wrap(f: (Utf8String) -> Utf8String, x: Utf8String) -> Utf8String = apply(f:, x:);
 pun_rec_wrap(r: {{ f: (Utf8String) -> Utf8String }}, x: Utf8String) -> Utf8String = {{
     local f = r.f;
-    apply(f:, x)
+    apply(f:, x:)
 }};
 run_map_pun(cb: (Utf8String) -> Utf8String, u: Utf8String) -> Utf8String = ([u].map(cb:))[0];
 call_id(f: (Utf8String) -> Utf8String, x: Utf8String) -> Utf8String = {{

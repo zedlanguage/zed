@@ -363,12 +363,12 @@ checked(x: int) -> int { return x; } test {
 
 #[test]
 fn string_interp_export_hash_imports_grants_and_unused_local_tracking() {
-    // 1. Alpha-invariance under local-binder & positional-param renaming inside `${...}` holes,
-    //    and sensitivity to literal text, hole expressions, and local `Utf8String` helpers.
+    // 1. Alpha-invariance under local-binder & local single-param renaming inside `${...}` holes,
+    //    and sensitivity to literal text, hole expressions, public param names, and local helpers.
     let base_a = "\
 local Utf8String(n: int) -> Utf8String = if n == 0 { \"z\" } else { \"n\" };
 local wrap(n: int) -> Utf8String = \"w=${n}\";
-pub_fmt(positional x: int, positional label: Utf8String) -> Utf8String = {
+pub_fmt(x: int, label: Utf8String) -> Utf8String = {
     tmp = label;
     \"item ${tmp}=${wrap(x)}\"
 };
@@ -376,15 +376,19 @@ pub_fmt(positional x: int, positional label: Utf8String) -> Utf8String = {
     let base_b = "\
 local Utf8String(k: int) -> Utf8String = if k == 0 { \"z\" } else { \"n\" };
 local fmt_inner(m: int) -> Utf8String = \"w=${m}\";
-pub_fmt(positional v: int, positional tag: Utf8String) -> Utf8String = {
-    cur = tag;
-    \"item ${cur}=${fmt_inner(v)}\"
+pub_fmt(x: int, label: Utf8String) -> Utf8String = {
+    cur = label;
+    \"item ${cur}=${fmt_inner(x)}\"
 };
 ";
+    let diff_pub_param = base_a
+        .replace("x: int", "v: int")
+        .replace("wrap(x)", "wrap(v)");
     let diff_lit = base_a.replace("item ", "row ");
     let diff_hole = base_a.replace("${wrap(x)}", "${wrap(x + 1)}");
     let diff_helper = base_a.replace("\"z\"", "\"zero\"");
     assert_eq!(hash_src(base_a), hash_src(base_b));
+    assert_ne!(hash_src(base_a), hash_src(&diff_pub_param));
     assert_ne!(hash_src(base_a), hash_src(&diff_lit));
     assert_ne!(hash_src(base_a), hash_src(&diff_hole));
     assert_ne!(hash_src(base_a), hash_src(&diff_helper));

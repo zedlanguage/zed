@@ -189,14 +189,12 @@ fn r3_plan_flags_detect_all_direct_fast_ops_and_arg_sources() {
             params: vec![
                 zed_syntax::ast::Param {
                     name: pa,
-                    positional: true,
                     ty: None,
                     default: None,
                     span: sp,
                 },
                 zed_syntax::ast::Param {
                     name: pb,
-                    positional: true,
                     ty: None,
                     default: None,
                     span: sp,
@@ -257,14 +255,12 @@ fn r3_plan_flags_detect_all_direct_fast_ops_and_arg_sources() {
     // Cover is_pure_direct_step_expr negative lambda body cases (non-Name callee, punned args, non-call body).
     let p0 = zed_syntax::ast::Param {
         name: interner.intern("a"),
-        positional: true,
         ty: None,
         default: None,
         span: sp,
     };
     let p1 = zed_syntax::ast::Param {
         name: interner.intern("b"),
-        positional: true,
         ty: None,
         default: None,
         span: sp,

@@ -6,6 +6,11 @@ use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_types::{TypeArena, TypeId, TypeRefusal, format_type, format_type_diff};
 
+pub use crate::arrow_names::{
+    E_AMBIGUOUS_OVERLOAD, E_DUPLICATE_ARG, E_HALF_NAMED_ARROW, E_PARAM_NAME_OVERLAP_MISMATCH,
+    E_POSITIONAL_AFTER_NAMED, E_UNKNOWN_ARG,
+};
+
 /// Stable diagnostic code: type mismatch between expected and found types.
 pub const E_TYPE_MISMATCH: &str = "E_TYPE_MISMATCH";
 /// Stable diagnostic code: function return body fails declared return type.

@@ -429,7 +429,6 @@ mod tests {
         );
         let ret_blk = blk(a, vec![s_ret], None, sp);
         let param = Param {
-            positional: false,
             name: sym_f,
             ty: None,
             default: Some(lit0),

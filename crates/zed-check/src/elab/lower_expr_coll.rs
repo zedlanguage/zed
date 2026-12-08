@@ -16,6 +16,7 @@ use crate::elab::{ArgSource, ElabError};
 /// Collection lowering worklist frames owned by this module.
 pub(crate) enum CollStep {
     Op {
+        eid: ExprId,
         op: CollectionOp,
         count: usize,
         ct: bool,
@@ -81,6 +82,7 @@ pub(crate) fn enter_coll_op(
     let sources = collect_coll_sources(op, expr, span)?;
     let ct = ctx.typed.effects.dead_branches.requires_constant_time(eid);
     work.push(LowerStep::Coll(CollStep::Op {
+        eid,
         op,
         count: sources.len(),
         ct,
@@ -103,13 +105,16 @@ pub(crate) fn run_coll_step(
 ) -> Result<(), ElabError> {
     match step {
         CollStep::Op {
+            eid,
             op,
             count,
             ct,
             fact,
             span,
         } => {
-            let args = drain_vals(vals, count);
+            let perm = ctx.typed.indirect_call_arg_order(eid);
+            let args =
+                crate::elab::call_reorder::reorder_zir_coll_args(perm, drain_vals(vals, count));
             let out = emit_coll_prim(ctx, op, &args, fact, ct, span);
             vals.push(out);
             Ok(())

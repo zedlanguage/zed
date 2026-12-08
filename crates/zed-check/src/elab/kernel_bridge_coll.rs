@@ -21,6 +21,7 @@ use crate::elab::{ArgSource, ElabError};
 /// Collection lowering worklist frames for [`KernelLowerer`].
 pub(crate) enum KCollStep {
     Op {
+        eid: ExprId,
         op: CollectionOp,
         count: usize,
         span: Span,
@@ -87,6 +88,7 @@ pub(crate) fn enter_kcoll_op(
         }));
     } else {
         work.push(KStep::Coll(KCollStep::Op {
+            eid,
             op,
             count: sources.len(),
             span,
@@ -107,9 +109,17 @@ pub(crate) fn run_kcoll_step(
     vals: &mut Vec<TermId>,
 ) -> Result<(), ElabError> {
     match step {
-        KCollStep::Op { op, count, span } => {
+        KCollStep::Op {
+            eid,
+            op,
+            count,
+            span,
+        } => {
             let args = drain_terms(vals, count);
-            let out = emit_kcoll_prim(ctx, op, args, span);
+            let out =
+                crate::elab::call_reorder::emit_reordered_kcoll(ctx, eid, args, span, |c, a| {
+                    emit_kcoll_prim(c, op, a, span)
+                });
             vals.push(out);
             Ok(())
         }
@@ -118,17 +128,8 @@ pub(crate) fn run_kcoll_step(
             carrier_hint,
             span,
         } => {
-            let mut args = drain_terms(vals, count);
-            if args.len() == 2 {
-                args.push(ctx.arena.alloc_spanned(Term::Lit(Value::Unit), span));
-            }
-            if carrier_hint != 0 {
-                args.push(
-                    ctx.arena
-                        .alloc_spanned(Term::Lit(Value::Int(Int::from(carrier_hint))), span),
-                );
-            }
-            let out = kprim(ctx, Prim::SeqRangeSummary, args, span);
+            let args = drain_terms(vals, count);
+            let out = crate::elab::call_reorder::emit_krange_summary(ctx, args, carrier_hint, span);
             vals.push(out);
             Ok(())
         }

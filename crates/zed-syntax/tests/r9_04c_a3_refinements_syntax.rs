@@ -355,7 +355,7 @@ fn fmt_and_canon_cover_auxiliary_type_and_pattern_forms() -> TestRes {
         "type NestedDiff = (int \\ 0) \\ 1;\n",
         "type OpenRangeLo = int[_..=5];\n",
         "type BoundedArr = int .. int -> int;\n",
-        "type PosFn = (positional x: int) -> int;\n",
+        "type NamedFn = (x: int) -> int;\n",
         "f(xs: [int], t: (int, int), a: #ok(int, int) | #none, b: bool) -> int {\n  local r1 = match xs { [] -> 0, [x, y] -> x + y, [x, ..rest] -> x, _ -> 1 };\n  local r2 = match t { (p, q) -> p + q };\n  local r3 = match a { #ok(u, v) -> u + v, #none -> 0 };\n  local r4 = match b { true -> 1, false -> 0 };\n  r1 + r2 + r3 + r4\n}\n",
     ];
     for src in cases {

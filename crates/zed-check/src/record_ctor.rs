@@ -245,6 +245,7 @@ pub(crate) fn check_struct_ctor_call(
     }
 
     env.set_selected_call(call_id, struct_def);
+    crate::arrow_names::sites::record_struct_ctor_result_shape(env, call_id, struct_def);
     let rec_ty = env.arena.closed_record(result_fields);
     if bubbled_atoms.is_empty() {
         rec_ty
@@ -265,7 +266,7 @@ fn collect_supplied_ctor_fields(
     let mut field_names_cache: Option<Vec<SymId>> = None;
     let mut supplied: FastHashMap<SymId, (TypeId, Span)> = FastHashMap::default();
     let mut bubbled_atoms: Vec<TypeId> = Vec::new();
-    for arg in args {
+    for (arg_idx, arg) in args.iter().enumerate() {
         let Some(label) = arg.label else {
             continue;
         };
@@ -299,6 +300,15 @@ fn collect_supplied_ctor_fields(
         }
         let field = &info.fields[fidx];
         let checked_ty = check_ctor_field_arg(env, inputs, call_id, field, arg, &mut bubbled_atoms);
+        crate::arrow_names::sites::check_ctor_field_arrow_shape(
+            env,
+            inputs,
+            call_id,
+            info.def_id,
+            field.name,
+            arg_idx,
+            arg.span,
+        );
         supplied.insert(label, (checked_ty, arg.span));
     }
     (supplied, bubbled_atoms)

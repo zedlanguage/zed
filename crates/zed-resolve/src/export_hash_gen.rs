@@ -432,7 +432,6 @@ pub(crate) fn hash_arrow_type(
     h.write_bool(partial);
     h.write_u64(u64::try_from(params.len()).unwrap_or(u64::MAX));
     for p in params {
-        h.write_bool(p.positional);
         h.write_bool(p.name.is_some());
         if let Some(name) = p.name {
             h.write_str(interner.resolve_or_empty(name));

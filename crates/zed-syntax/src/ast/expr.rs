@@ -238,8 +238,6 @@ pub struct ForGen {
 /// Function or lambda parameter declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Param {
-    /// Whether declared with `positional`.
-    pub positional: bool,
     /// Parameter name.
     pub name: SymId,
     /// Optional type annotation.

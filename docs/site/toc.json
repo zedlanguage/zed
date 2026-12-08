@@ -36,7 +36,7 @@
           "example": {
             "title": "Word frequency pipeline in 4 lines",
             "parseCheck": true,
-            "code": "weight(positional x: int) -> int = if x > 3 { x * 2 } else { 0 };\n\nmain() -> int = {\n  local xs = [2, 4, 6, 9];\n  local r = loop i {\n    initial total = 0;\n    while i < len(xs);\n    local item = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(item);\n  };\n  r.total\n};",
+            "code": "weight(x: int) -> int = if x > 3 { x * 2 } else { 0 };\n\nmain() -> int = {\n  local xs = [2, 4, 6, 9];\n  local r = loop i {\n    initial total = 0;\n    while i < len(xs);\n    local item = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(item);\n  };\n  r.total\n};",
             "expectedOutput": "int:38",
             "expectedTypes": [
               "xs: Vec(int)",
@@ -91,7 +91,7 @@
           "example": {
             "title": "Domain-checked division with `else` recovery",
             "parseCheck": true,
-            "code": "safeRatio(positional a: int, positional b: int) -> int =\n  (a div b) else #divByZero -> 0;\n\nmain() -> int = safeRatio(84, 2) + safeRatio(10, 0);",
+            "code": "safeRatio(a: int, b: int) -> int =\n  (a div b) else #divByZero -> 0;\n\nmain() -> int = safeRatio(84, 2) + safeRatio(10, 0);",
             "expectedOutput": "int:42",
             "expectedTypes": [
               "a div b: int | #divByZero",
@@ -101,7 +101,7 @@
           "experiment": {
             "prompt": "Restrict `b` to `int[1..]` and notice that `#divByZero` disappears statically from `a div b` so `else` is no longer needed.",
             "hint": "Change `b: int` to `b: int[1..]` and return `a div b` directly.",
-            "tryCode": "exactRatio(positional a: int, positional b: int[1..]) -> int = a div b;\n\nmain() -> int = exactRatio(84, 2);"
+            "tryCode": "exactRatio(a: int, b: int[1..]) -> int = a div b;\n\nmain() -> int = exactRatio(84, 2);"
           },
           "visualizer": {
             "kind": "type_lattice",
@@ -152,7 +152,7 @@
           "example": {
             "title": "Parallel boolean conjunction `&&&` and independent DDG branches",
             "parseCheck": true,
-            "code": "inRange(positional x: int) -> bool = x >= 0 &&& x <= 100;\n\ncompute(positional x: int) -> int = {\n  local left = x * 3;\n  local right = x + 12;\n  if inRange(x) { left + right } else { 0 }\n};\n\nmain() -> int = compute(10);",
+            "code": "inRange(x: int) -> bool = x >= 0 &&& x <= 100;\n\ncompute(x: int) -> int = {\n  local left = x * 3;\n  local right = x + 12;\n  if inRange(x) { left + right } else { 0 }\n};\n\nmain() -> int = compute(10);",
             "expectedOutput": "int:52",
             "expectedTypes": [
               "inRange: (int) -> bool",
@@ -237,7 +237,7 @@
           "example": {
             "title": "Clean shadowing inside nested blocks",
             "parseCheck": true,
-            "code": "wrap(positional v: int) { val = v }\n\nexample(positional x: int) -> int = {\n  local y = x + 1;\n  local z = { local y = 10; y * 2 };\n  local box = wrap(y + z);\n  box.val\n};\n\nmain() -> int = example(21);",
+            "code": "wrap(v: int) { val = v }\n\nexample(x: int) -> int = {\n  local y = x + 1;\n  local z = { local y = 10; y * 2 };\n  local box = wrap(y + z);\n  box.val\n};\n\nmain() -> int = example(21);",
             "expectedOutput": "int:42",
             "expectedTypes": [
               "y: int",
@@ -279,11 +279,11 @@
           "anchor": "#functions-ufcs",
           "title": "Functions, Named Args, UFCS & `~infix~`",
           "bfsLevel": 1,
-          "summary": "Multi-parameter functions default to named arguments unless marked `positional`. Uniform Call Syntax (`x.f(a)`) chains left-to-right, `...` curries remaining arguments, and `~name~` calls any binary function infix.",
+          "summary": "Every function parameter may be passed positionally, by name (in any order), or mixed (positional prefix followed by named suffix). Uniform Call Syntax (`x.f(a)`) chains left-to-right, `...` curries remaining arguments, and `~name~` calls any binary function infix.",
           "example": {
             "title": "Uniform call chaining with defaults",
             "parseCheck": true,
-            "code": "double(positional x: int) -> int = x * 2;\nclamp(positional v: int, positional lo: int, positional hi: int) -> int =\n  if v < lo { lo } else if v > hi { hi } else { v };\n\nmain() -> int = 25.double.clamp(0, 42);",
+            "code": "double(x: int) -> int = x * 2;\nclamp(v: int, lo: int, hi: int) -> int =\n  if v < lo { lo } else if v > hi { hi } else { v };\n\nmain() -> int = 25.double.clamp(0, 42);",
             "expectedOutput": "int:42",
             "expectedTypes": [
               "25.double: int",
@@ -293,7 +293,7 @@
           "experiment": {
             "prompt": "Change `25` to `15` so `double` stays inside `0..=42` instead of clamping at the upper bound.",
             "hint": "`15.double.clamp(0, 42)` evaluates `clamp(double(15), 0, 42)`.",
-            "tryCode": "double(positional x: int) -> int = x * 2;\nclamp(positional v: int, positional lo: int, positional hi: int) -> int =\n  if v < lo { lo } else if v > hi { hi } else { v };\n\nmain() -> int = 15.double.clamp(0, 42);"
+            "tryCode": "double(x: int) -> int = x * 2;\nclamp(v: int, lo: int, hi: int) -> int =\n  if v < lo { lo } else if v > hi { hi } else { v };\n\nmain() -> int = 15.double.clamp(0, 42);"
           }
         },
         {
@@ -338,7 +338,7 @@
           "experiment": {
             "prompt": "Pass a non-zero divisor `divOrDefault(126, 3, 0)` and observe the normal branch.",
             "hint": "The `else` handler only runs when the left expression evaluates to `#divByZero`.",
-            "tryCode": "divOrDefault(positional a: int, positional b: int, positional fallback: int) -> int =\n  (a div b) else #divByZero -> fallback;\n\nmain() -> int = divOrDefault(126, 3, 0);"
+            "tryCode": "divOrDefault(a: int, b: int, fallback: int) -> int =\n  (a div b) else #divByZero -> fallback;\n\nmain() -> int = divOrDefault(126, 3, 0);"
           }
         }
       ]
@@ -361,7 +361,7 @@
           "example": {
             "title": "Mapping and summing a sequence",
             "parseCheck": true,
-            "code": "sumVec(positional xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local nums = [2, 4, 6, 9];\n  local doubled = for i in 0..<len(nums) {\n    local v = nums[i] else #outOfBounds -> 0;\n    v * 2\n  };\n  sumVec(doubled)\n};",
+            "code": "sumVec(xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local nums = [2, 4, 6, 9];\n  local doubled = for i in 0..<len(nums) {\n    local v = nums[i] else #outOfBounds -> 0;\n    v * 2\n  };\n  sumVec(doubled)\n};",
             "expectedOutput": "int:42",
             "expectedTypes": [
               "nums: Vec(int)",
@@ -383,7 +383,7 @@
           "example": {
             "title": "Descending histogram with deterministic tie-breaking",
             "parseCheck": true,
-            "code": "tally(positional tags: Vec(int)) {\n  local r = loop i {\n    initial c0 = 0;\n    initial c1 = 0;\n    initial c2 = 0;\n    while i < len(tags);\n    local t = tags[i] else #outOfBounds -> -1;\n    c0' = if t == 0 { c0 + 1 } else { c0 };\n    c1' = if t == 1 { c1 + 1 } else { c1 };\n    c2' = if t == 2 { c2 + 1 } else { c2 };\n  };\n  pear = r.c0;\n  apple = r.c1;\n  fig = r.c2;\n}\n\nmain() -> int = {\n  local counts = tally([0, 1, 0, 2, 1, 0]);\n  counts.pear * 10 + counts.apple * 5 + counts.fig * 2\n};",
+            "code": "tally(tags: Vec(int)) {\n  local r = loop i {\n    initial c0 = 0;\n    initial c1 = 0;\n    initial c2 = 0;\n    while i < len(tags);\n    local t = tags[i] else #outOfBounds -> -1;\n    c0' = if t == 0 { c0 + 1 } else { c0 };\n    c1' = if t == 1 { c1 + 1 } else { c1 };\n    c2' = if t == 2 { c2 + 1 } else { c2 };\n  };\n  pear = r.c0;\n  apple = r.c1;\n  fig = r.c2;\n}\n\nmain() -> int = {\n  local counts = tally([0, 1, 0, 2, 1, 0]);\n  counts.pear * 10 + counts.apple * 5 + counts.fig * 2\n};",
             "expectedOutput": "int:42",
             "expectedTypes": [
               "counts: { pear: int, apple: int, fig: int }"
@@ -444,7 +444,7 @@
           "experiment": {
             "prompt": "Step the anti-diagonal wavefront slider below and watch all independent `(i, j)` cells on diagonal `i + j == t` execute concurrently.",
             "hint": "Changing `gridSum(3)` to `gridSum(4)` computes the central binomial coefficient `C(8, 4) = 70`.",
-            "tryCode": "gridSum(positional n: int[0..=8]) -> int = {\n  d[i in 0..=n][j in 0..=n] =\n    if i == 0 || j == 0 { 1 }\n    else { d[i - 1][j] + d[i][j - 1] };\n  d[n][n]\n};\n\nmain() -> int = gridSum(4);"
+            "tryCode": "gridSum(n: int[0..=8]) -> int = {\n  d[i in 0..=n][j in 0..=n] =\n    if i == 0 || j == 0 { 1 }\n    else { d[i - 1][j] + d[i][j - 1] };\n  d[n][n]\n};\n\nmain() -> int = gridSum(4);"
           },
           "visualizer": {
             "kind": "wavefront",
@@ -498,7 +498,7 @@
           "example": {
             "title": "Finite-window recurrence ready for ring-buffer lowering",
             "parseCheck": true,
-            "code": "fibWindow(positional n: int) -> int = {\n  local r = loop t {\n    initial prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\n\nmain() -> int = fibWindow(9);",
+            "code": "fibWindow(n: int) -> int = {\n  local r = loop t {\n    initial prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\n\nmain() -> int = fibWindow(9);",
             "expectedOutput": "int:34",
             "expectedTypes": [
               "r: { prev2: int, prev1: int }"
@@ -507,7 +507,7 @@
           "experiment": {
             "prompt": "Advance the tick slider in both the Frame Ring and DBSP Wave visualizers below to watch old frames overwrite in `O(1)` space and incremental deltas propagate.",
             "hint": "Change `fibWindow(9)` to `fibWindow(10)` to observe `55`.",
-            "tryCode": "fibWindow(positional n: int[0..=30]) -> int = {\n  f[t in 0..=n] =\n    if t <= 1 { t }\n    else { f[t - 1] + f[t - 2] };\n  f[n]\n};\n\nmain() -> int = fibWindow(10);"
+            "tryCode": "fibWindow(n: int[0..=30]) -> int = {\n  f[t in 0..=n] =\n    if t <= 1 { t }\n    else { f[t - 1] + f[t - 2] };\n  f[n]\n};\n\nmain() -> int = fibWindow(10);"
           },
           "visualizer": {
             "kind": "frame_ring",
@@ -587,7 +587,7 @@
           "example": {
             "title": "Persistent immutable update preserving prior snapshot",
             "parseCheck": true,
-            "code": "sumAll(positional xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local base = [10, 20, 30];\n  local next = for i in 0..<len(base) {\n    local v = base[i] else #outOfBounds -> 0;\n    v + 1\n  };\n  sumAll(base) + sumAll(next)\n};",
+            "code": "sumAll(xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local base = [10, 20, 30];\n  local next = for i in 0..<len(base) {\n    local v = base[i] else #outOfBounds -> 0;\n    v + 1\n  };\n  sumAll(base) + sumAll(next)\n};",
             "expectedOutput": "int:123",
             "expectedTypes": [
               "base: Vec(int)",

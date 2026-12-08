@@ -310,9 +310,8 @@ fn exprs(code: &str) -> Vec<Expr> {
     code.split_whitespace().map(decode).collect()
 }
 
-fn prm(name: u32, positional: bool, ty: Option<u32>) -> Param {
+fn prm(name: u32, _pos: bool, ty: Option<u32>) -> Param {
     Param {
-        positional,
         name: SymId(name),
         ty: ty.map(TypeId),
         default: None,
@@ -389,7 +388,7 @@ fn export_fixture() -> (AstArena, Vec<DeclId>) {
         local: false, name: SymId(n), ty: TypeId(0), default: default.map(ExprId), span: sp0(),
     };
     let inline = Annot { name: SymId(0), args: Vec::new(), has_parens: false, span: sp0() };
-    let t_param = TypeParamDecl { positional: true, name: SymId(11), span: sp0() };
+    let t_param = TypeParamDecl { name: SymId(11), span: sp0() };
     let key = IndexKey::Bound { name: SymId(16), iter: ExprId(11), span: sp0() };
     let target = PushTarget { path: vec![SymId(15)], port: None, keys: vec![ExprId(12)] };
     let (int_ty, ab) = (Some(0), vec![prm(2, true, Some(0)), prm(3, false, Some(0))]);

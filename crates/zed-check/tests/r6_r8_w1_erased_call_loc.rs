@@ -598,7 +598,7 @@ fn r6_r8_cov_erased_and_struct_import_edges() -> TestRes {
     let types_src = format!(
         "{HDR}
 struct Inner {{ cb: () -> int }}
-struct WrapG(positional T) {{ v: T }}
+struct WrapG(T) {{ v: T }}
 struct Complex {{
     g: WrapG(Inner),
     a: #tag(Inner),

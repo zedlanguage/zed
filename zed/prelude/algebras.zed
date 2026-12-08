@@ -3,9 +3,9 @@
 // scalar primitives, and C99 principal-branch complex elementary functions
 // (`design/04-type-system-and-verification/05-numerics-and-approx.md §8.1`).
 
-type Complex(positional T) = { c_re: T, c_im: T };
-type Quat(positional T) = { q_lo: Complex(T), q_hi: Complex(T) };
-type Oct(positional T) = { o_lo: Quat(T), o_hi: Quat(T) };
+type Complex(T) = { c_re: T, c_im: T };
+type Quat(T) = { q_lo: Complex(T), q_hi: Complex(T) };
+type Oct(T) = { o_lo: Quat(T), o_hi: Quat(T) };
 
 struct ComplexInt {
     alg_tag: #complexInt = #complexInt,

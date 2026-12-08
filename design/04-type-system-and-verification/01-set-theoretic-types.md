@@ -103,7 +103,7 @@ Runtime testing `x is T` evaluates to `true` iff value `x` inhabits `T`'s set; c
 
 1. **Recursive type admissibility:** Recursive `type` definitions MUST be:
    - **contractive** (every recursive reference is guarded by a constructor: atom payload, tuple, struct, or morphism);
-   - **regular** (every recursive reference in a mutually recursive group passes the group's type parameters unchanged, ensuring finitely many reachable type components; non-regular definitions such as `type Nest(positional A) = #leaf(A) | #node(Nest((A, A)))` are rejected);
+   - **regular** (every recursive reference in a mutually recursive group passes the group's type parameters unchanged, ensuring finitely many reachable type components; non-regular definitions such as `type Nest(A) = #leaf(A) | #node(Nest((A, A)))` are rejected);
    - **monotone in emptiness** (checked conservatively: no recursive occurrence appears under `!`, to the right of `\`, or in the guaranteed domain of a morphism whose value type is empty or reaches the same recursive group, rejecting paradoxes such as `type Odd = (Odd) -> (#a & #b)` while admitting `type Loop = (Loop) -> int`).
 2. **Sound polynomial emptiness (`EmptyEngine`):** Emptiness decomposes each carrier independently in DNF (scalar intervals/congruences/sets, atom tag/payload BDD-like subtraction, tuple projection splitting, open/closed record field splitting, and two-bound morphism emptiness) with coinductive memoization.
    - Emptiness is **sound and polynomial** and therefore **incomplete** on coNP-hard Boolean combinations: any type not proved empty counts as inhabited, so the checker never accepts an unsound subtyping and emits a case-split repair when a true subtyping falls outside the polynomial core.
@@ -248,7 +248,7 @@ Given `m : (L .. U) -> V`, every operation preserves `L' <: U'` with `L'` under-
 
 ### 5.1 Type Definitions and Atom Family Marking (Normative)
 
-1. `type Name = t` and `type Name(X1, ..., Xn) = t` are structural abbreviations (type functions). Type parameters are named by default unless marked `positional`; constructor calls always pass type arguments by name.
+1. `type Name = t` and `type Name(X1, ..., Xn) = t` are structural abbreviations (type functions). Type parameters may be supplied positionally or by name; struct constructors always pass field arguments by name.
 2. **Schema-computed types:** `type Order = q.Order` may bind to a type computed by compile-time evaluation from pinned build files (see [Chapter 03 §5.3](03-checking-and-narrowing.md#53-content-addressed-hashing-and-zedpins-normative)).
 3. **Family vs. loose atom marking:** Naming a union (`type Color = #red | #green | #blue`) marks its atoms as **family atoms** (data). Inline unions (`int | #notFound`) carry **loose atoms** (failures). Marking propagates through set operations:
    - `a | b` and `a & b` mark an atom if either operand marks it;
@@ -271,7 +271,7 @@ Zed has no `enum` keyword. A named atom union (`type Size = #small | #medium | #
    - Mutually recursive groups accept one named algebra per member (`e.fold(Expr: fe, Stmt: fs)`).
    - `.fold` guarantees structural termination without extra evidence, permits parallel evaluation of independent children, and satisfies uniqueness and fusion (elaborating to kernel `fix`, not collection-level `fold`).
    - Direct structural recursions (including paramorphisms reading children directly and mutual/tupled structural recursions) and terminating failure-free builds (`b(s).fold(alg)`) are automatically recognized for deforestation/fusion without building intermediate trees.
-2. **`.map(Param: f, ...)`:** Every regular parameterized `type Name(X1, ..., Xn) = t` exposes `.map`, taking one named function per mapped parameter (always by parameter name, even if the type parameter is `positional`). Mapped parameters must occur only in value positions. Functor identity, composition, and map-fold fusion laws hold automatically.
+2. **`.map(Param: f, ...)`:** Every regular parameterized `type Name(X1, ..., Xn) = t` exposes `.map`, taking one named function per mapped parameter (always by parameter name). Mapped parameters must occur only in value positions. Functor identity, composition, and map-fold fusion laws hold automatically.
 
 ---
 

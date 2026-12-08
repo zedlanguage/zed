@@ -28,6 +28,22 @@ pub(crate) fn try_check_builtin_method(
     ) {
         return Some(ty);
     }
+    if !crate::arrow_names::slots::validate_call_arg_order(env, inputs.interner, args) {
+        return Some(env.arena.never);
+    }
+    let reordered = match crate::arrow_names::builtin::validate_and_reorder_builtin_method_args(
+        env,
+        inputs.ast,
+        inputs.interner,
+        site.call_id,
+        site.callee_name,
+        args,
+        site.span,
+    ) {
+        Ok(r) => r,
+        Err(()) => return Some(env.arena.never),
+    };
+    let args = reordered.as_deref().unwrap_or(args);
     if let Some(ty) = crate::order::try_check_order_method(
         env,
         inputs,

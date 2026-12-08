@@ -31,8 +31,10 @@ pub(super) fn check_local_callable_defaults(
     };
     for (i, (p, &pty)) in params.iter().zip(param_tys).enumerate() {
         if let Some(def_expr) = p.default {
+            crate::arrow_names::sites::set_expected_param_default_shape(env, def_id, i, def_expr);
             let dty = check_expr_iter(env, inputs, def_expr, CheckMode::Check(pty), def_ctx);
             let dspan = inputs.ast.expr_span(def_expr).unwrap_or(p.span);
+            let ann_sp = p.ty.and_then(|t| inputs.ast.type_span(t));
             let _ = check_subtype_with_repairs(
                 env,
                 inputs.interner,
@@ -42,16 +44,20 @@ pub(super) fn check_local_callable_defaults(
                     expected: pty,
                     expr_id: Some(def_expr),
                     span: dspan,
-                    annot_span: p.ty.and_then(|t| inputs.ast.type_span(t)),
+                    annot_span: ann_sp,
                     context: "default parameter value mismatch",
                     is_return: false,
                 },
+            );
+            crate::arrow_names::sites::check_param_default_shape(
+                env, inputs, def_id, i, def_expr, dspan, ann_sp,
             );
         }
         if let Some(pdef) = env.binder_def(p.name, p.span) {
             env.set_def_type(pdef, pty);
             env.bind_scope_sym(p.name, pdef);
             crate::where_refine::bind_param_refinement(env, def_id, i, pdef);
+            crate::arrow_names::sites::bind_param_shape(env, def_id, i, pdef);
         }
     }
     env.rollback_branch_narrowings(mark);
@@ -75,7 +81,6 @@ pub(super) fn lower_local_callable_sig(
         tys.push(ty);
         sigs.push(ParamSig {
             name: p.name,
-            positional: p.positional,
             ty,
             has_default: p.default.is_some(),
             span: p.span,

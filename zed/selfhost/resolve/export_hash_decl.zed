@@ -90,15 +90,14 @@ local schedule_callable_hash(
     initial .ch = h1;
     while i < params.len;
     p: AstParam = params[i] else #outOfBounds -> dummy_param();
-    c0 = ch.write_bool(p.is_pos);
-    ch' = c0.write_bool(p.ty >= 0).write_bool(p.default_expr >= 0);
+    ch' = ch.write_bool(p.ty >= 0).write_bool(p.default_expr >= 0);
   }.ch;
   // Schedule each param's type and default BEFORE introducing its own alpha slot.
   w2 = loop i {
     initial .cw = w1;
     while i < params.len;
     p: AstParam = params[params.len - 1 - i] else #outOfBounds -> dummy_param();
-    public_name = !p.is_pos && (public_interface || params.len >= 2) || public_interface && params.len == 1;
+    public_name = public_interface || params.len >= 2;
     c1 = push_hw(cw, #hwBindParam(HashBindParam(name: p.name, public_name:)));
     c2: [HashWork] = if p.default_expr >= 0 then push_hw(c1, #hwExpr(p.default_expr)) else c1;
     cw' = if p.ty >= 0 then push_hw(c2, #hwType(p.ty)) else c2;

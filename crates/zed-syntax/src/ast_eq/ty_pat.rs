@@ -298,7 +298,7 @@ impl EqCtx<'_> {
                     && p1.len() == p2.len()
                     && p1.iter().zip(p2).all(|(x, y)| {
                         self.work.push(EqTask::Type(x.ty, y.ty));
-                        x.positional == y.positional && self.opt_sym_eq(x.name, y.name)
+                        self.opt_sym_eq(x.name, y.name)
                     })
             }
             _ => false,

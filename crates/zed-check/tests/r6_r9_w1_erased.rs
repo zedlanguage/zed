@@ -557,7 +557,7 @@ type CycA = CycB;
 type CycB = CycA;
 type DiffRec = {{ v: int }} \\ int;
 type UnionRec = {{ v: int }} | int;
-type GenericWrap(positional T) = (T, [T], !T, int[0..=10], #ok(T), {{ f: T }}, T -> T);
+type GenericWrap(T) = (T, [T], !T, int[0..=10], #ok(T), {{ f: T }}, T -> T);
 struct ImpDef {{ v: int = impure_helper() }}
 type ImpDefAlias = ImpDef;
 struct EdgeStruct {{ a: CycA, b: [CycA], c: GenericWrap(int) }}

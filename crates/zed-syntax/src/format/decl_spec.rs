@@ -103,9 +103,6 @@ impl Fmt<'_> {
             if i > 0 {
                 self.push_str(", ");
             }
-            if p.positional {
-                self.push_str("positional ");
-            }
             self.push_sym(p.name);
             if let Some(ty) = p.ty {
                 self.push_str(": ");
@@ -305,9 +302,6 @@ impl CanonFmt<'_> {
         for (i, p) in params.iter().enumerate() {
             if i > 0 {
                 self.push_static(", ");
-            }
-            if p.positional {
-                self.push_static("positional ");
             }
             self.push_sym(p.name);
             if let Some(ty) = p.ty {

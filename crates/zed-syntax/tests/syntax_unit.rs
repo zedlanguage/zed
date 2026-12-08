@@ -46,7 +46,6 @@ fn all_37_keywords_token_descriptions_and_error_spans() {
         Keyword::Matching,
         Keyword::Mod,
         Keyword::Not,
-        Keyword::Positional,
         Keyword::Proof,
         Keyword::Return,
         Keyword::Struct,
@@ -60,11 +59,12 @@ fn all_37_keywords_token_descriptions_and_error_spans() {
         Keyword::With,
         Keyword::Without,
     ];
-    assert_eq!(all.len(), 37);
+    assert_eq!(all.len(), 36);
     for kw in all {
         assert_eq!(Keyword::lookup(kw.as_str()), Some(kw));
         assert_eq!(TokenKind::Kw(kw).describe(), kw.as_str());
     }
+    assert_eq!(Keyword::lookup("positional"), None);
     assert_eq!(Keyword::lookup("let"), None);
     assert_eq!(Keyword::lookup("foo"), None);
 
@@ -569,4 +569,30 @@ fn parser_error_recovery_preserves_subsequent_declarations_and_statements() {
     );
     assert_eq!(parse_type(FileId(0), "int extra", &mut interner).2.len(), 1);
     assert_eq!(parse_pat(FileId(0), "_ extra", &mut interner).2.len(), 1);
+}
+
+#[test]
+fn display_lookahead_and_ty_ext_edge_coverage() {
+    let mut interner = Interner::new();
+    // Nested tuple param & defaulted param in block-bodied decl lookahead (`display_lookahead.rs:131,143-144,178-186`).
+    let (_, _, errs1) = parse_expr(FileId(0), "{ f(((a, b), c)) { a } }", &mut interner);
+    assert!(errs1.is_empty(), "nested tuple local fn errors: {errs1:?}");
+    let (_, _, errs2) = parse_expr(FileId(0), "{ f(a = 1, b = 2) { a + b } }", &mut interner);
+    assert!(errs2.is_empty(), "defaulted local fn errors: {errs2:?}");
+    // Unclosed block-bodied decl return type lookahead recovery (`display_lookahead.rs:72,106,114`).
+    for bad_expr in ["{ f() -> (int", "{ f() -> int[", "{ f() -> int"] {
+        let (_, _, errs) = parse_expr(FileId(0), bad_expr, &mut interner);
+        assert!(!errs.is_empty(), "expected error for `{bad_expr}`");
+    }
+    // `ty_ext.rs` bounds recovery, invalid facet head, and chained facets merge (`106,109,139,167-169`).
+    for bad_ty in ["int for 123", "int for T int", "int with 123(a)"] {
+        let (_, _, errs) = parse_type(FileId(0), bad_ty, &mut interner);
+        assert!(!errs.is_empty(), "expected error for `{bad_ty}`");
+    }
+    let (_, _, errs3) = parse_type(
+        FileId(0),
+        "(int with units(\"m\")) with order(#asc)",
+        &mut interner,
+    );
+    assert!(errs3.is_empty(), "chained facet merge errors: {errs3:?}");
 }

@@ -413,14 +413,14 @@ propagated across arbitrarily deep stacks so a failure in layer 4 reports the
 exact byte offset in the underlying input.
 
 ```zed
-type LossyCodec(positional W, positional V) = {
+type LossyCodec(W, V) = {
   name: Utf8String,
   decode: (Stream(W | #badEncoding(..) | #syntaxError(..) | #parseError(..)))
           -> Stream(V | #badEncoding(..) | #syntaxError(..) | #parseError(..)),
   encode: (Stream(V)) -> Stream(W),
 };
 
-interface Codec(positional W, positional V) {
+interface Codec(W, V) {
   name: Utf8String,
   decode: (Stream(W | #badEncoding(..) | #syntaxError(..) | #parseError(..)))
           -> Stream(V | #badEncoding(..) | #syntaxError(..) | #parseError(..)),
@@ -428,7 +428,7 @@ interface Codec(positional W, positional V) {
   law roundTrip(vs: Stream(V)) = decode(encode(vs)) == vs,
 }
 
-interface CanonicalCodec(positional W, positional V) {
+interface CanonicalCodec(W, V) {
   import Codec(W, V),
   law canonical(ws: Stream(W), vs: Stream(V)) =
     (decode(ws) == vs).implies(encode(vs) == ws),

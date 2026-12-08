@@ -9,19 +9,19 @@
 // Input: one expression per line, tokens separated by single spaces.
 struct Stacks { vals: [int], ops: [Utf8String] }
 
-wrap(positional x) = x mod 65536;
+wrap(x) = x mod 65536;
 
-prec(positional o) = if o == "+" || o == "-" { 1 } else if o == "*" { 2 } else { 3 };
+prec(o) = if o == "+" || o == "-" { 1 } else if o == "*" { 2 } else { 3 };
 
-isOp(positional tok) = tok == "+" || tok == "-" || tok == "*" || tok == "^";
+isOp(tok) = tok == "+" || tok == "-" || tok == "*" || tok == "^";
 
-pow(positional a, positional b) = if b <= 0 { 1 } else { wrap(a * pow(a, b - 1)) };
+pow(a, b) = if b <= 0 { 1 } else { wrap(a * pow(a, b - 1)) };
 
-apply(positional o, positional a, positional b) = wrap(
+apply(o, a, b) = wrap(
   if o == "+" { a + b } else if o == "-" { a - b } else if o == "*" { a * b } else { pow(a, b) });
 
 // Pops the top operator and its two operands, pushing the mod-65536 wrapped result.
-reduce1(positional s) = {
+reduce1(s) = {
   b = s.vals.last else #none -> 0;
   a = s.vals[s.vals::len - 2] else #outOfBounds -> 0;
   o = s.ops.last else #none -> "+";
@@ -29,21 +29,21 @@ reduce1(positional s) = {
 };
 
 // Left-associative ops pop on `>=` precedence; right-associative `^` pops only on `>`.
-pops(positional s, positional o) =
+pops(s, o) =
   if s.ops::len == 0 { false }
   else if prec(s.ops.last else #none -> "+") > prec(o) { true }
   else { prec(s.ops.last else #none -> "+") == prec(o) && o != "^" };
 
-reduceFor(positional s, positional o) = if pops(s, o) { reduceFor(reduce1(s), o) } else { s };
+reduceFor(s, o) = if pops(s, o) { reduceFor(reduce1(s), o) } else { s };
 
-flush(positional s) = if s.ops::len == 0 { s } else { flush(reduce1(s)) };
+flush(s) = if s.ops::len == 0 { s } else { flush(reduce1(s)) };
 
-step(positional s, positional tok) =
+step(s, tok) =
   if isOp(tok) { r = reduceFor(s, tok); Stacks(vals: r.vals, ops: r.ops ++ [tok]) }
   else { Stacks(vals: s.vals ++ [wrap(int(tok) else #invalid -> 0)], ops: s.ops) };
 
 // Runs `t in 0..=toks::len` so the final step `t == toks::len` flushes pending operators.
-evalLine(positional l) = {
+evalLine(l) = {
   toks = l.split(" ");
   run = loop t {
     initial s = Stacks(vals: [], ops: []);

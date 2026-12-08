@@ -145,6 +145,7 @@ pub(crate) fn step_next_match_arm(
     }
 
     st.current_arm_reachable = outcome.reachable;
+    crate::arrow_names::expr_shapes::forward_expected_shape(env, st.id, arm.body);
     schedule_arm_eval(st, arm, mark, work);
 }
 
@@ -354,6 +355,7 @@ fn finish_match(
         crate::block_check::check_match_uniform_branches(env, inputs, st.id, &st.reachable_arms);
     }
     let res = env.arena.union(st.arm_tys);
+    crate::arrow_names::expr_shapes::propagate_match_shape(env, inputs, st.id, &st.reachable_arms);
     env.set_expr_type(st.id, res);
     vals.push(res);
 }

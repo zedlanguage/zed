@@ -4,7 +4,7 @@
 // forms are never needed as strings, so the plan must compare them as streams
 // (fused, early exit at the first difference) without building either one.
 // Input lines: two names separated by " | ".
-canon(positional s) = s.lower.split("-").concat("").split(" ").concat("");
+canon(s) = s.lower.split("-").concat("").split(" ").concat("");
 
 main(m: MainArgs) {
   m.stdout <- m.stdin.map(l -> {

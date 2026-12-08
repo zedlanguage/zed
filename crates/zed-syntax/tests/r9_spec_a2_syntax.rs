@@ -29,12 +29,12 @@ interface Base(T) {
 local interface Metric(T) {
     import Base(T),
     x: float,
-    law nonneg(positional k: float = 0.0) = x + k >= 0.0,
+    law nonneg(k: float = 0.0) = x + k >= 0.0,
 }
 
 struct Point {
     x: int,
-    law pos(positional k: int = 1) = x + k > 0,
+    law pos(k: int = 1) = x + k > 0,
     y: int = 1,
 }
 

@@ -194,14 +194,12 @@ fn cov_final3_ws_fs_edit_ws_and_shim_branches() {
             name: empty_s,
             ty: None,
             default: None,
-            positional: true,
             span: Span::synthetic(),
         },
         zed_syntax::ast::Param {
             name: named_s,
             ty: None,
             default: None,
-            positional: true,
             span: Span::synthetic(),
         },
     ];
@@ -446,7 +444,6 @@ main() -> int = Base(x: 3).extra(4) + LocalS(y: 1).m();
         name: p_sym,
         ty: None,
         default: None,
-        positional: true,
         span: Span::synthetic(),
     };
     assert_eq!(

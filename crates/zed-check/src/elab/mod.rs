@@ -9,6 +9,7 @@
 
 pub(crate) mod block_elab;
 pub(crate) mod block_plan;
+pub(crate) mod call_reorder;
 pub(crate) mod kernel_bridge;
 mod kernel_bridge_coll;
 mod kernel_bridge_flow;

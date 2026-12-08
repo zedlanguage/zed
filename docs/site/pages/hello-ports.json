@@ -44,7 +44,7 @@
       "description": "Pure helpers return values cleanly while `main()` computes or pushes results.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "bannerLen(positional repeats: int) -> int = repeats * 14;\nmain() -> int = bannerLen(3);",
+      "code": "bannerLen(repeats: int) -> int = repeats * 14;\nmain() -> int = bannerLen(3);",
       "expectedOutput": "int:42",
       "expectedTypes": [
         "bannerLen: (int) -> int"

@@ -327,9 +327,9 @@ fn full_surface_syntax_coverage_types_pats_stmts_and_exprs() -> TestRes {
 @unit_flag;\n\
 import std.math as m @hash(\"abc123\");\n\
 import std.io @custom_pin(\"deadbeef\");\n\
-local struct Base(positional A, B) { local x: A, y: B = 1, import Other(A) }\n\
+local struct Base(A, B) { local x: A, y: B = 1, import Other(A) }\n\
 struct Empty {}\n\
-local type Alias(positional T) = (int, T) ->? [T; n: 4, _] with sorted(asc x) for T in (int[0..=255] & !0) \\ int[_..<0];\n\
+local type Alias(T) = (int, T) ->? [T; n: 4, _] with sorted(asc x) for T in (int[0..=255] & !0) \\ int[_..<0];\n\
 type MoreTypes = {..} | (..) | #_ | #tag(..) | #tag(int) | (int,) | (int .. 10 -> bool) | -5 | -1r | -2.5 | true | false | \"s\" | _ | { a: int, b: bool };\n\
 local sig_only: int -> int;\n\
 local Vec.len -> int = 0;\n\
@@ -510,15 +510,12 @@ fn ast_eq_rejects_every_semantic_difference_and_syntax_errors() {
         ("import a.b @hash(\"aa\");\n", "import a.b @hash(\"bb\");\n"),
         ("import a.b @hash(\"aa\");\n", "import a.b @pin(\"aa\");\n"),
         ("struct S { x: int }\n", "local struct S { x: int }\n"),
-        (
-            "struct S(A) { x: A }\n",
-            "struct S(positional A) { x: A }\n",
-        ),
+        ("struct S(A) { x: A }\n", "struct S(B) { x: B }\n"),
         ("struct S { x: int }\n", "struct S { x: int = 1 }\n"),
         ("struct S { x: int }\n", "struct S { import Base }\n"),
         ("type T = int;\n", "type T = bool;\n"),
         ("type T = int;\n", "local type T = int;\n"),
-        ("f(x) = x;\n", "f(positional x) = x;\n"),
+        ("f(x) = x;\n", "f(y) = y;\n"),
         ("f((a, b)) = a;\n", "f(a) = a;\n"),
         ("f(x) = x;\n", "f(x) -> int = x;\n"),
         ("f(x) = x test { 1 -> 1 }\n", "f(x) = x test { 1 -> 2 }\n"),
@@ -754,7 +751,7 @@ f(x) {\n\
 }\n\
 type TDiff = (int \\ 0) \\ 1;\n\
 type TRange = int[0..<_] | int[_..=9] | int[0..];\n\
-type TArrow = (positional a: int, b: bool) -> int for a in int, b in bool;\n\
+type TArrow = (a: int, b: bool) -> int for a in int, b in bool;\n\
 // eof 1\n\
 \n\
 // eof 2\n\

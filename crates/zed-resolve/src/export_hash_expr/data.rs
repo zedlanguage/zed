@@ -163,17 +163,12 @@ fn hash_step_expr_ctrl(expr: &Expr, h: &mut Hasher, work: &mut Vec<HashWork>) {
             work.push(HashWork::PopScope);
             work.push(HashWork::Expr(*body));
             for p in params.iter().rev() {
-                h.write_bool(p.positional);
                 h.write_bool(p.ty.is_some());
                 h.write_bool(p.default.is_some());
-                if !p.positional && params.len() >= 2 {
-                    work.push(HashWork::BindParam {
-                        name: p.name,
-                        public_name: true,
-                    });
-                } else {
-                    work.push(HashWork::BindLocal(p.name));
-                }
+                work.push(HashWork::BindParam {
+                    name: p.name,
+                    public_name: true,
+                });
                 if let Some(d) = p.default {
                     work.push(HashWork::Expr(d));
                 }

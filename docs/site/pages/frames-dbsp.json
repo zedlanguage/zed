@@ -32,7 +32,7 @@
       "description": "Tracks only the last two Fibonacci states across `n` loop ticks without allocating history.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "fibWindow(positional n: int) -> int = {\n  local r = loop t {\n    initial prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\n\nmain() -> int = fibWindow(9);",
+      "code": "fibWindow(n: int) -> int = {\n  local r = loop t {\n    initial prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\n\nmain() -> int = fibWindow(9);",
       "expectedOutput": "int:34",
       "expectedTypes": [
         "r: { prev2: int, prev1: int }"
@@ -46,7 +46,7 @@
       "prompt": "Try changing `fibWindow(9)` to `fibWindow(10)` (`55`) and scrub the Frame Tick slider below to watch slot `tick % 4` overwrite cleanly in `O(1)` space.",
       "hint": "`fibWindow(10)` produces `int:55` while retaining only 2 state variables.",
       "mode": "executable",
-      "tryCode": "fibWindow(positional n: int) -> int = {\n  local r = loop t {\n    initial prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\n\nmain() -> int = fibWindow(10);",
+      "tryCode": "fibWindow(n: int) -> int = {\n  local r = loop t {\n    initial prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\n\nmain() -> int = fibWindow(10);",
       "expectedOutput": "int:55"
     }
   ],

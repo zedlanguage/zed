@@ -318,7 +318,7 @@ id_int(x: int) -> int = x;
     for (label, body) in [
         (
             "iife_named_before_pos_1",
-            "f() -> int = { @erased local _x = ((a: int, g: () -> int) -> g())(a: 0, impure_helper); 0 };",
+            "f() -> int = { @erased local _x = ((a: int, g: () -> int) -> g())(0, g: impure_helper); 0 };",
         ),
         (
             "match_result_origin",
@@ -381,7 +381,7 @@ id_int(x: int) -> int = x;
     for (label, body) in [
         (
             "iife_named_pure",
-            "f() -> int = { @erased local _x = ((a: int, g: () -> int) -> g())(a: 0, pure_helper); 0 };",
+            "f() -> int = { @erased local _x = ((a: int, g: () -> int) -> g())(0, g: pure_helper); 0 };",
         ),
         (
             "match_pure_binder",
@@ -430,7 +430,7 @@ fallible_cb(flag: bool) -> ((int) -> int) | #err((int) -> int) = if flag {{ pure
     for (label, body) in [
         (
             "iife_named_before_pos",
-            "@diagnostic\nf() -> int = ((a: int, g: () -> int) -> g())(a: 0, impure_helper);",
+            "@diagnostic\nf() -> int = ((a: int, g: () -> int) -> g())(0, g: impure_helper);",
         ),
         (
             "match_shadows_pure_in_map",

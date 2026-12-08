@@ -249,7 +249,7 @@ main() -> int = {
     local a(x: int) -> int = {
         local rec = { b: };
         local bx = BoxFn(b:);
-        apply1(b:, x) + (rec.b)(x) + (bx.b)(x)
+        apply1(b:, x: x) + (rec.b)(x) + (bx.b)(x)
     };
     a(7)
 };
@@ -261,7 +261,7 @@ main() -> int = {
 apply1(b: (int) -> int, x: int) -> int = b(x);
 main() -> int = {
     local bias = 1;
-    local a(x: int) -> int = apply1(b:, x) + bias;
+    local a(x: int) -> int = apply1(b:, x: x) + bias;
     local b(x: int) -> int = x * 4;
     a(5)
 };
@@ -276,7 +276,7 @@ main() -> int = {
 apply1(f: (int) -> int, x: int) -> int = f(x);
 main() -> int = {
     local k = 1;
-    local f(n: int) -> int = if n <= 0 { k } else { apply1(f:, n - 1) };
+    local f(n: int) -> int = if n <= 0 { k } else { apply1(f:, x: n - 1) };
     f(2)
 };
 ";
@@ -293,9 +293,9 @@ main() -> (int, int, int) = {
     local g = ov_fn;
     local tag = 30;
     (
-        take_mixed(tag: 10, g),
-        take_mixed(tag: 20, x -> x + 2),
-        take_mixed(tag:, ov_fn)
+        take_mixed(g, tag: 10),
+        take_mixed(x -> x + 2, tag: 20),
+        take_mixed(ov_fn, tag:)
     )
 };
 ";

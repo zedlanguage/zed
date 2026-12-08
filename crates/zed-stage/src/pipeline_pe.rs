@@ -1,20 +1,26 @@
 //! PE binding evaluation, `GuardSelect` static pruning, and inherited
 //! narrowing propagation methods for [`InterleavedExecutor`].
 
+use zed_check::arrow_names::{
+    bind_param_shape, check_param_default_shape, set_expected_param_default_shape,
+};
 use zed_check::cone::{
     GuardDecision, KnownFacts, PendingPeBarrier, check_expr_frontier, check_guard_frontier,
     const_val_to_type,
 };
 use zed_check::failure::{CheckExpectation, check_subtype_with_repairs};
 use zed_check::where_refine::bind_param_refinement;
-use zed_check::{CheckInputs, CheckMode, FnContext, TypeEnv, TypedUnit, resolve_named_receiver_ty};
+use zed_check::{
+    CheckInputs, CheckMode, FnContext, TypeEnv, TypedUnit, has_explicit_loose_atoms,
+    resolve_named_receiver_ty,
+};
 use zed_ds::Id;
 use zed_hash::FastHashMap;
 use zed_intern::Interner;
 use zed_resolve::{DefId, ResolvedUnit};
 use zed_syntax::ParseOutput;
 use zed_syntax::ast::{Decl, DeclId, Expr, ExprId};
-use zed_types::extract_atoms;
+use zed_types::{TypeId, extract_atoms, without_atoms};
 use zed_zir::ConstVal;
 
 use crate::dag::{CompileDag, CompileNodeId, CycleWitness};
@@ -120,11 +126,20 @@ pub(crate) fn bind_and_check_fn_params(
             .as_ref()
             .and_then(|s| s.params.get(i + offset).map(|ps| ps.ty))
             .unwrap_or(env.arena.any);
-        let _ = check_single_param_default(env, inputs, known, barrier, p, pty, def_ctx);
+        if let Some(def_expr) = p.default {
+            set_expected_param_default_shape(env, fn_def, i + offset, def_expr);
+        }
+        let blocked = check_single_param_default(env, inputs, known, barrier, p, pty, def_ctx);
+        if !blocked && let Some(def_expr) = p.default {
+            let dspan = inputs.ast.expr_span(def_expr).unwrap_or(p.span);
+            let aspan = p.ty.and_then(|t| inputs.ast.type_span(t));
+            check_param_default_shape(env, inputs, fn_def, i + offset, def_expr, dspan, aspan);
+        }
         if let Some(pdef) = env.binder_def(p.name, p.span) {
             env.set_def_type(pdef, pty);
             env.bind_scope_sym(p.name, pdef);
             bind_param_refinement(env, fn_def, i + offset, pdef);
+            bind_param_shape(env, fn_def, i + offset, pdef);
         }
     }
     let declared_ret = ret_ty.and_then(|tid| {
@@ -429,4 +444,27 @@ impl InterleavedExecutor<'_> {
             expr,
         )
     }
+}
+
+pub(crate) fn reject_top_wildcard_atom(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    ty: TypeId,
+    value: ExprId,
+    span: zed_span::Span,
+) {
+    if !has_explicit_loose_atoms(&env.arena, ty) {
+        return;
+    }
+    let non_atom = without_atoms(&mut env.arena, ty);
+    let vspan = inputs.ast.expr_span(value).unwrap_or(span);
+    let exp = CheckExpectation {
+        expected: non_atom,
+        expr_id: Some(value),
+        span: vspan,
+        annot_span: None,
+        context: "unhandled failure discarded by top-level wildcard binding",
+        is_return: false,
+    };
+    let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, ty, exp);
 }

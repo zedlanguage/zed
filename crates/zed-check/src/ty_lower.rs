@@ -91,6 +91,7 @@ fn lower_type_opt(
     root: AstTypeId,
     subst: Option<&FastHashMap<DefId, TypeId>>,
 ) -> TypeId {
+    let _ = crate::arrow_names::extract_ast_type_shape(env, ast, resolved, interner, root);
     let mut ctx = LowerCtx {
         env,
         ast,

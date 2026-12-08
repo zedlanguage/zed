@@ -535,9 +535,9 @@ store, or self-declared port (ports passed as call arguments need no grant).
   overlapping incomparable arrows are rejected (repaired by qualified call).
 - **Content-address pinning (`@hash` and `zed.pins`):**
   1. **Unit `@hash`:** The build writes `import geometry.shapes @hash("...");`
-     hashing exported declarations (immune to comments, formatting, local
-     binders, and `positional` parameter renames; sensitive to exported names,
-     fields, and callable named/single parameter names). Re-pinning reports
+     hashing exported declarations (immune to comments, formatting, and local
+     binders; sensitive to exported names, fields, and public callable
+     parameter names). Re-pinning reports
      interface/port diffs and executes the old unit's `test` tables against the
      new exports.
   2. **Compile-time `buildFile(path)` pins:** Files read at compile time

@@ -117,6 +117,7 @@ fn enter_record_lit(
         CheckMode::Check(exp) => Some(without_atoms(&mut env.arena, exp)),
         CheckMode::Synth => None,
     };
+    crate::arrow_names::expr_shapes::enter_record_lit_shapes(env, id, fields);
     let field_meta: Vec<(SymId, Span)> = fields.iter().map(|f| (f.name, f.span)).collect();
     work.push(Step::FinishRecord {
         id,
@@ -170,6 +171,7 @@ fn finish_record_lit(
         pairs.push((name, fty));
     }
     let res = env.arena.closed_record(pairs);
+    crate::arrow_names::expr_shapes::finish_record_lit_shape(env, inputs, id);
     record(env, id, res, vals);
 }
 
@@ -197,6 +199,7 @@ fn finish_field_access(
         } else {
             env.arena.union([fty, atoms])
         };
+        crate::arrow_names::expr_shapes::finish_field_shape(env, inputs, id, field);
         record(env, id, res, vals);
         return;
     }
@@ -344,6 +347,7 @@ fn finish_with_expr(
         env.arena.union([updated_pure, atoms])
     };
     crate::where_refine::propagate_with_expr_refinement(env, inputs, id, updates);
+    crate::arrow_names::expr_shapes::finish_with_shape(env, inputs, id, updates);
     record(env, id, res, vals);
 }
 

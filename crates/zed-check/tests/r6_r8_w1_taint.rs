@@ -359,8 +359,8 @@ ok(u: Utf8String with taint(#untrusted)) -> Utf8String = {{ local w = wrap65({ze
 const U5_HDR: &str = r#"
 sink_first(a: Utf8String, b: Utf8String) -> Utf8String = a;
 need_first(a: Utf8String with taint(#clean), b: Utf8String) -> Utf8String = a;
-call_hof_str(f: (Utf8String, Utf8String) -> Utf8String, x: Utf8String) -> Utf8String = f(b: x, a: "clean");
-call_hof_ok(f: (Utf8String, Utf8String) -> Utf8String, x: Utf8String) -> Utf8String = f(b: "clean", a: x);
+call_hof_str(f: (a: Utf8String, b: Utf8String) -> Utf8String, x: Utf8String) -> Utf8String = f(b: x, a: "clean");
+call_hof_ok(f: (a: Utf8String, b: Utf8String) -> Utf8String, x: Utf8String) -> Utf8String = f(b: "clean", a: x);
 "#;
 
 #[test]
@@ -636,7 +636,7 @@ struct HolderOk {{ global_ok: (Utf8String) -> Utf8String }}
 apply_ok(global_ok: (Utf8String) -> Utf8String, x: Utf8String) -> Utf8String = global_ok(x);
 ok_rec(u: Utf8String with taint(#untrusted)) -> Utf8String = {{ local r = {{ global_ok: }}; (r.global_ok)(u) }};
 ok_ctor(u: Utf8String with taint(#untrusted)) -> Utf8String = {{ local h = HolderOk(global_ok:); (h.global_ok)(u) }};
-ok_hof(u: Utf8String with taint(#untrusted)) -> Utf8String = apply_ok(global_ok:, u);
+ok_hof(u: Utf8String with taint(#untrusted)) -> Utf8String = apply_ok(global_ok:, x: u);
 "
     );
     let to = run_taint("u4_pun_top_ok", &ok, true);

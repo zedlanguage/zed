@@ -380,7 +380,6 @@ impl Parser<'_> {
         while !self.at(TokenKind::RParen) && !self.at_eof() {
             let err_before = self.errors.len();
             let p_start = self.current().span;
-            let positional = self.eat_kw(Keyword::Positional).is_some();
             let Some((name, _)) = self.expect_ident("type parameter name") else {
                 if !self.sync_to_delim_item(TokenKind::RParen) {
                     break;
@@ -388,11 +387,7 @@ impl Parser<'_> {
                 continue;
             };
             let span = p_start.merge(self.prev_span());
-            params.push(TypeParamDecl {
-                positional,
-                name,
-                span,
-            });
+            params.push(TypeParamDecl { name, span });
             if !self.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
                 break;
             }

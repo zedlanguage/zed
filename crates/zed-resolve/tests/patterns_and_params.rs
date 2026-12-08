@@ -161,7 +161,6 @@ fn stacked_annotated_callable_resolves_all_annotations_in_param_scope() {
             local: false,
             name: f_sym,
             params: vec![Param {
-                positional: false,
                 name: x_sym,
                 ty: None,
                 default: None,

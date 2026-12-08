@@ -279,12 +279,8 @@ hash_type_params(
     p: AstTypeParamDecl = params[i] else #outOfBounds -> dummy_type_param();
     bound = alpha_bind(ta, p.name);
     ta' = bound[0];
-    slot = bound[1];
-    // Write `is_pos`, then the alpha slot of an `is_pos` type param or the name of any other.
-    ch1 = ch.write_bool(p.is_pos);
-    ch' = if p.is_pos { ch1.write_u32(slot) } else {
-      ch1.write_str(interner_resolve_or_empty(interner, p.name))
-    };
+    // Hash type parameter name directly (matches post-A7 `export_hash_ty.rs`).
+    ch' = ch.write_str(interner_resolve_or_empty(interner, p.name));
   };
   (st.ta, st.ch)
 }

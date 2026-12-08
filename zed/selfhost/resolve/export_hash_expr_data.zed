@@ -101,12 +101,9 @@ local hash_step_expr_ctrl(expr: AstExpr, h: FramedHasher, work: [HashWork]) -> (
       initial .cw = w0;
       while i < x.params.len;
       p: AstParam = x.params[x.params.len - 1 - i] else #outOfBounds -> dummy_param();
-      c0 = ch.write_bool(p.is_pos);
-      ch' = c0.write_bool(p.ty >= 0).write_bool(p.default_expr >= 0);
-      // Multi-param non-`is_pos` lambda params expose their names.
-      w1: [HashWork] = if !p.is_pos && x.params.len >= 2 {
-        push_hw(cw, #hwBindParam(HashBindParam(name: p.name, public_name: true)))
-      } else { push_hw(cw, #hwBindLocal(p.name)) };
+      ch' = ch.write_bool(p.ty >= 0).write_bool(p.default_expr >= 0);
+      // All lambda parameters expose their names (matches post-A7 `export_hash_expr/data.rs`).
+      w1 = push_hw(cw, #hwBindParam(HashBindParam(name: p.name, public_name: true)));
       w2: [HashWork] = if p.default_expr >= 0 then push_hw(w1, #hwExpr(p.default_expr)) else w1;
       cw' = if p.ty >= 0 then push_hw(w2, #hwType(p.ty)) else w2;
     };

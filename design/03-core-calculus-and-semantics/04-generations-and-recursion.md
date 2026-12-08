@@ -335,7 +335,7 @@ type Edit(V) = #set(V) | #insert(V) | #delete | #update(V -> V);
 
 ### Keyed Edits: `m.patch(delta)`
 
-- **Signature:** `patch(positional m, positional delta)` where
+- **Signature:** `patch(m, delta)` where
   `delta : K ->? EditRank ->? Edit(V)` (or `K ->? Edit(V)` for singleton rank).
 - **Definition:** Full outer join of `m` and `delta` on `K`, followed by a
   per-key ranked left fold over `EditRank` starting from `m[k]` (or absence):
@@ -358,7 +358,7 @@ type Edit(V) = #set(V) | #insert(V) | #delete | #update(V -> V);
 
 ### Positional Edits: `xs.splice(delta)`
 
-- **Signature:** `splice(positional xs, positional delta)` on rank levels
+- **Signature:** `splice(xs, delta)` on rank levels
   (`int[0..<n] -> V`, arrays, strings) with `delta : int ->? EditRank ->? Edit(V)`,
   and on `Seq` with `delta : (K | #end) ->? EditRank ->? Edit(V)`.
 - **One atomic wave:** Every key `i` in `delta` names a position in the **old**

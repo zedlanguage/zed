@@ -168,6 +168,7 @@ fn exec_local_bind(
     let ann = ty.map(|tid| {
         let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid);
         crate::where_refine::record_bind_refinement(env, tid, dspan);
+        crate::arrow_names::sites::record_bind_shape(env, tid, dspan, value);
         (lowered, inputs.ast.type_span(tid).unwrap_or(dspan))
     });
     let mode = ann.map_or(CheckMode::Synth, |(t, _)| CheckMode::Check(t));
@@ -264,6 +265,7 @@ fn schedule_local_callable(
     if let Some(d) = def_id {
         let off = usize::from(inp.is_method);
         crate::where_refine::record_callable_refinements(env, d, inp.params, off, inp.ret_ty_ast);
+        crate::arrow_names::sites::record_callable_shapes(env, d, inp.params, off, inp.ret_ty_ast);
         if !env.def_types.contains_key(d) {
             let fn_ty = env.arena.func(
                 param_tys.clone(),
@@ -318,6 +320,7 @@ fn enter_local_fn_body(
             env.set_def_type(pdef, pty);
             env.bind_scope_sym(p.name, pdef);
             crate::where_refine::bind_param_refinement(env, spec.def_id, i, pdef);
+            crate::arrow_names::sites::bind_param_shape(env, spec.def_id, i, pdef);
         }
     }
     let fn_ctx = FnContext {
@@ -344,6 +347,7 @@ fn enter_local_fn_body(
     })));
     crate::infer_decl::spec_decls::push_local_proof_steps(&spec.proofs, work);
     push_contract_annot_steps(env, inputs, &spec.annots, work);
+    crate::arrow_names::sites::set_expected_fn_ret_shape(env, spec.def_id, spec.body);
     work.push(Step::EnterExpr {
         id: spec.body,
         mode: body_mode,
@@ -358,7 +362,7 @@ fn finish_local_fn(
     vals: &mut Vec<TypeId>,
 ) {
     let body_ty = vals.pop().unwrap_or(env.arena.never);
-    let mut return_tys = callables.pop().map(|f| f.return_tys).unwrap_or_default();
+    let return_tys = callables.pop().map(|f| f.return_tys).unwrap_or_default();
     let body_span = inputs.ast.expr_span(spec.body).unwrap_or(spec.decl_span);
     if let Some((exp_ret, ret_span)) = spec.declared_ret {
         let _ = check_subtype_with_repairs(
@@ -385,45 +389,64 @@ fn finish_local_fn(
             ret_span,
         );
     } else {
-        let actual_ret = if return_tys.is_empty() {
-            body_ty
-        } else {
-            return_tys.push(body_ty);
-            env.arena.union(return_tys)
-        };
-        if spec.has_checked_annot {
-            let escaped = extract_atoms(&mut env.arena, actual_ret);
-            if escaped != env.arena.never {
-                let expected = without_atoms(&mut env.arena, actual_ret);
-                let _ = check_subtype_with_repairs(
-                    env,
-                    inputs.interner,
-                    inputs.source,
-                    actual_ret,
-                    CheckExpectation {
-                        expected,
-                        expr_id: Some(spec.body),
-                        span: body_span,
-                        annot_span: None,
-                        context: "`@checked` function has unhandled failure",
-                        is_return: true,
-                    },
-                );
-            }
+        finish_inferred_local_fn_ret(env, inputs, &spec, body_ty, body_span, return_tys);
+    }
+    crate::arrow_names::verify_staged_fn_ret_shape(
+        env,
+        inputs,
+        spec.def_id,
+        spec.body,
+        spec.declared_ret.is_some(),
+        spec.declared_ret.map(|(_, s)| s),
+    );
+    env.rollback_branch_narrowings(spec.mark);
+}
+
+fn finish_inferred_local_fn_ret(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    spec: &LocalFnFinishSpec,
+    body_ty: TypeId,
+    body_span: Span,
+    mut return_tys: Vec<TypeId>,
+) {
+    let actual_ret = if return_tys.is_empty() {
+        body_ty
+    } else {
+        return_tys.push(body_ty);
+        env.arena.union(return_tys)
+    };
+    if spec.has_checked_annot {
+        let escaped = extract_atoms(&mut env.arena, actual_ret);
+        if escaped != env.arena.never {
+            let expected = without_atoms(&mut env.arena, actual_ret);
+            let _ = check_subtype_with_repairs(
+                env,
+                inputs.interner,
+                inputs.source,
+                actual_ret,
+                CheckExpectation {
+                    expected,
+                    expr_id: Some(spec.body),
+                    span: body_span,
+                    annot_span: None,
+                    context: "`@checked` function has unhandled failure",
+                    is_return: true,
+                },
+            );
         }
-        if let Some(d) = spec.def_id {
-            let updated = env.arena.func(spec.param_tys, actual_ret);
-            env.set_def_type(d, updated);
-            if let Some(sig) = env.fn_sigs.get_mut(&d) {
-                let prev_ret = sig.ret_ty;
-                sig.ret_ty = actual_ret;
-                if actual_ret != prev_ret {
-                    invalidate_overload_cache(env, inputs.resolved, d);
-                }
+    }
+    if let Some(d) = spec.def_id {
+        let updated = env.arena.func(spec.param_tys.clone(), actual_ret);
+        env.set_def_type(d, updated);
+        if let Some(sig) = env.fn_sigs.get_mut(&d) {
+            let prev_ret = sig.ret_ty;
+            sig.ret_ty = actual_ret;
+            if actual_ret != prev_ret {
+                invalidate_overload_cache(env, inputs.resolved, d);
             }
         }
     }
-    env.rollback_branch_narrowings(spec.mark);
 }
 
 fn push_contract_annot_steps(

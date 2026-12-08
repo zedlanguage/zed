@@ -251,12 +251,12 @@ fn annot_error_recovery_and_plain_format_entrypoints() -> TestRes {
 
     let p_fn = parse_module(
         FileId(405),
-        "f(positional a: int = 1, (b, c): (int, int)) -> int = a + b + c;\n",
+        "f(a: int = 1, (b, c): (int, int)) -> int = a + b + c;\n",
         &mut i_err,
     );
     assert!(p_fn.errors.is_empty(), "{:?}", p_fn.errors);
     let f_plain = format_module(&p_fn.arena, &i_err, &p_fn.top_decls);
-    assert!(f_plain.contains("positional a: int = 1"));
+    assert!(f_plain.contains("a: int = 1"));
     assert!(f_plain.contains("(b, c): (int, int)"));
     Ok(())
 }

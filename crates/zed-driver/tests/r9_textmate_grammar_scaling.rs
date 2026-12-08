@@ -58,7 +58,7 @@ struct CompiledTables {
     repo_scopes: FxHashMap<String, u16>,
 }
 
-const RESERVED_KWS: &str = "as asc break desc div else emit false for grammar if import in initial interface into is law local loop match matching mod not positional proof return struct test this true type unordered until while with without";
+const RESERVED_KWS: &str = "as asc break desc div else emit false for grammar if import in initial interface into is law local loop match matching mod not proof return struct test this true type unordered until while with without";
 
 const BUILTIN_TYPES: &str = "int rat bool char32 f16 bf16 f32 f64 i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 Never Utf8String Bytes Set Seq Stream Fixed Quant Ptr Proof MainArgs";
 

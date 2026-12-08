@@ -95,7 +95,7 @@ StructField   = 'law' Name '(' nest(Params?) ')' '=' Expr                       
 Field         = 'import' Path                                                      L2
               | Name ':' Type                                                      L2
 TypeDecl      = 'type' Name TypeParams? '=' '|'? Type ';'                          L2
-TypeParams    = '(' ('positional'? Name) % ',' ','? ')'                            L2
+TypeParams    = '(' Name % ',' ','? ')'                                            L2
 Interface     = 'interface' Name TypeParams? '{' nest((Member % ',' ','?)?) '}'    L10
 Member        = 'law' Name '(' nest(Params?) ')' '=' Expr                          L22
               | 'import' Path '(' nest(Type % ',' ','?) ')'                        L22
@@ -104,11 +104,8 @@ Law           = 'law' Name '(' nest(Params?) ')' '=' Expr (';' | Proof)         
 
 Function      = Name '(' nest(Params?) ')' Result? Body                            L1
 Method        = Name '.' Name ('(' nest(Params?) ')')? Result? Body                L2
-Params        = (PosParam | Param) % ',' ','?                                      L1
-PosParam      = ~TupleParam                                                        L2
-              | ~PositionalParam                                                   L1
+Params        = (TupleParam | Param) % ',' ','?                                    L1
 TupleParam    = '(' Target (',' Target)+ ','? ')' (':' Type)?                      L2
-PositionalParam = 'positional' Name (':' Type)? ('=' Expr)?                        L1
 Param         = Name (':' Type)? ('=' Expr)?                                       L1
 Result        = '->' Type                                                          L1
 Body          = '=' Expr (';' | Trailer+)                                          L1
@@ -347,10 +344,11 @@ Arrow         = ArrowParams ('->' | '->?') Arrow                                
               | TypeNot '..' TypeNot '->' Arrow                                    L1
               | TypeNot ('->' | '->?') Arrow                                       L1
               | ~TypeUnion !('->' | '->?' | '..')                                  L1
-ArrowParams  = '(' ')'                                                            L1
-              | '(' nest(TypeParam ',' TypeParam % ',' ','?) ')'                   L1
-              | '(' nest('positional'? Name ':' Type ','?) ')'                     L1
-TypeParam     = 'positional'? Name ':' Type | Type                                 L1
+ArrowParams   = '(' ')'                                                            L1
+              | '(' nest(NamedTypeParam % ',' ','?) ')'                            L1
+              | '(' nest(Type ',' Type % ',' ','?) ')'                             L1
+NamedTypeParam = (Name | WILD) ':' Type                                            L1
+TypeArg       = Name ':' Type | Type                                               L1
 TypeUnion     = ~TypeDiff !('|' | '&')                                             L1
               | ~TypeOr !'\\'                                                      L1
 TypeDiff      = TypeDiff '\\' TypeNot                                              L1
@@ -391,9 +389,9 @@ LitType       = '-'? LitFactor ('*' LitFactor)+                                 
               | '-'? (INT | FLOAT | RAT)                                           L1
               | SignedLit                                                          L10
 LitFactor     = INT ('^' INT)?                                                     L1
-TypeApply     = Path '(' nest(TypeParam % ',' ','?) ')'                            L2
+TypeApply     = Path '(' nest(TypeArg % ',' ','?) ')'                              L2
 TypeName      = Path                                                               L1
-AtomApply     = ATOM '(' nest(TypeParam % ',' ','?) ')'                            L2
+AtomApply     = ATOM '(' nest(TypeArg % ',' ','?) ')'                              L2
               | ATOM '(' nest('..'?) ')'                                           L2
 AtomType      = ATOM                                                               L1
               | '#_'                                                               L1

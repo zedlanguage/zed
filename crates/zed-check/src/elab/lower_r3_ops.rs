@@ -160,6 +160,7 @@ pub(crate) fn enter_r3_join(
 /// Enqueues ZIR lowering for a checked [`CheckedScanPlan`].
 pub(crate) fn enter_r3_scan(
     ctx: &mut ZirLowerer<'_>,
+    eid: zed_syntax::ast::ExprId,
     checked: CheckedScanPlan,
     expr: Expr,
     fact: EdgeFact,
@@ -173,7 +174,13 @@ pub(crate) fn enter_r3_scan(
         });
     };
     let is_one_arg = args.len() == 1;
-    let step_idx = if is_one_arg { 0 } else { 1 };
+    let perm = ctx.typed.indirect_call_arg_order(eid);
+    let init_idx = crate::elab::call_reorder::written_index_for_slot(perm, 0);
+    let step_idx = if is_one_arg {
+        0
+    } else {
+        crate::elab::call_reorder::written_index_for_slot(perm, 1)
+    };
     let step_expr = args.get(step_idx).and_then(|a| a.value);
     let info = compute_scan_lower_info(ctx.ast, ctx.interner, &checked, step_expr, !is_one_arg);
     let use_unit_step = info.fast_op != 0;
@@ -182,7 +189,7 @@ pub(crate) fn enter_r3_scan(
         sources.push(call_arg_source(&args[step_idx], span)?);
     }
     if info.has_explicit_init {
-        sources.push(call_arg_source(&args[0], span)?);
+        sources.push(call_arg_source(&args[init_idx], span)?);
     }
     let synth_identity = if info.synth_init {
         Some(checked.plan.identity)

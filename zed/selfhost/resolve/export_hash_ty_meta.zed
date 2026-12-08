@@ -231,10 +231,9 @@ hash_arrow_type(
     initial .ch = h0;
     while i < params.len;
     p: AstArrowParam = params[i] else #outOfBounds -> AstArrowParam(name: #none, is_pos: false, ty: -1);
-    c0 = ch.write_bool(p.is_pos);
     ch' = match p.name {
-      #none -> c0.write_bool(false),
-      nm -> c0.write_bool(true).write_str(interner_resolve_or_empty(interner, nm)),
+      #none -> ch.write_bool(false),
+      nm -> ch.write_bool(true).write_str(interner_resolve_or_empty(interner, nm)),
     };
   }.ch;
   // Schedule return type, optional upper domain bound, then parameter types in reverse.

@@ -12,7 +12,7 @@
 struct Reading { t: int, sensor: Utf8String, v: int }
 
 // Parses `"t sensor value"`; uses `t = -1` / `v = -1` sentinels to drop malformed lines.
-parse(positional l) = {
+parse(l) = {
   local w = l.split(" ");
   Reading(t: int(w[0] else (#badEncoding | #ioError | #outOfBounds) -> "") else #invalid -> -1, sensor: w[1] else (#badEncoding | #ioError | #outOfBounds) -> "", v: int(w[2] else (#badEncoding | #ioError | #outOfBounds) -> "") else #invalid -> -1)
 };

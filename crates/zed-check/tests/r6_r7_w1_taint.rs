@@ -471,7 +471,7 @@ fn r6_r7_u6_taint_positional_lambda_binding_tl1_to_tl7() -> TestRes {
         ),
         (
             "TL5",
-            "((a: Utf8String, b: Utf8String) -> mysink(a))(b: u, \"c\")",
+            "((a: Utf8String, b: Utf8String) -> mysink(a))(u, b: \"c\")",
             1,
             0,
         ),

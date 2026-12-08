@@ -81,7 +81,6 @@ impl Parser<'_> {
         let ret = self.parse_arrow_type();
         let span = start.merge(self.prev_span());
         let param = ArrowParam {
-            positional: false,
             name: None,
             ty: low,
         };

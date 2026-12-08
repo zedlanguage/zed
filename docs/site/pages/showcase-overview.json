@@ -43,7 +43,7 @@
       "description": "Computes a bounded weighted score over a sequence using Form-3 local bindings and a loop.",
       "mode": "executable",
       "parityCheck": true,
-      "code": "weight(positional x: int) -> int = if x > 3 { x * 2 } else { 0 };\n\nmain() -> int = {\n  local xs = [2, 4, 6, 9];\n  local r = loop i {\n    initial total = 0;\n    while i < len(xs);\n    local item = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(item);\n  };\n  r.total\n};",
+      "code": "weight(x: int) -> int = if x > 3 { x * 2 } else { 0 };\n\nmain() -> int = {\n  local xs = [2, 4, 6, 9];\n  local r = loop i {\n    initial total = 0;\n    while i < len(xs);\n    local item = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(item);\n  };\n  r.total\n};",
       "expectedOutput": "int:38",
       "expectedTypes": [
         "xs: Vec(int)",
@@ -72,7 +72,7 @@
       "prompt": "Try changing `x > 3` to `x > 5` in `weight` and observe how only `6` and `9` contribute (`12 + 18 = 30`).",
       "hint": "Every value `<= 5` maps to `0`, shrinking the final loop total from `38` to `30`.",
       "mode": "executable",
-      "tryCode": "weight(positional x: int) -> int = if x > 5 { x * 2 } else { 0 };\n\nmain() -> int = {\n  local xs = [2, 4, 6, 9];\n  local r = loop i {\n    initial total = 0;\n    while i < len(xs);\n    local item = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(item);\n  };\n  r.total\n};",
+      "tryCode": "weight(x: int) -> int = if x > 5 { x * 2 } else { 0 };\n\nmain() -> int = {\n  local xs = [2, 4, 6, 9];\n  local r = loop i {\n    initial total = 0;\n    while i < len(xs);\n    local item = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(item);\n  };\n  r.total\n};",
       "expectedOutput": "int:30"
     }
   ]

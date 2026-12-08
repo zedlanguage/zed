@@ -197,6 +197,12 @@ fn finish_struct_with_ty(
         let idx = fields.len();
         seen.insert(raw.name, (idx, raw.from_import));
         crate::where_refine::record_struct_field_refinement(env, plan.def_id, raw.name, raw.ast_ty);
+        crate::arrow_names::sites::record_struct_field_shape(
+            env,
+            plan.def_id,
+            raw.name,
+            raw.ast_ty,
+        );
         fields.push(StructFieldInfo {
             name: raw.name,
             ty: fty,
@@ -283,6 +289,15 @@ pub fn check_struct_defaults(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl_i
     let mark = env.begin_tx();
     for field in &info.fields {
         if let Some(def_expr) = field.default {
+            let fsh = env
+                .arrow_shapes
+                .struct_field_shapes
+                .get(&(def_id, field.name))
+                .cloned();
+            if let Some(ref sh) = fsh {
+                env.arrow_shapes
+                    .set_expected_expr_shape(def_expr, sh.clone());
+            }
             let dty = check_expr_iter(
                 env,
                 inputs,
@@ -300,6 +315,16 @@ pub fn check_struct_defaults(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl_i
                 is_return: false,
             };
             let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, dty, exp);
+            if let Some(ref sh) = fsh {
+                crate::arrow_names::sites::check_expr_arrow_compat(
+                    env,
+                    inputs,
+                    def_expr,
+                    sh,
+                    dspan,
+                    field.ty_span,
+                );
+            }
             crate::where_refine::check_struct_field_default_refinement(
                 env,
                 inputs,
@@ -307,6 +332,11 @@ pub fn check_struct_defaults(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl_i
                 (def_expr, dty, dspan),
             );
         }
+        let field_sh = env
+            .arrow_shapes
+            .struct_field_shapes
+            .get(&(def_id, field.name))
+            .cloned();
         for sp in field
             .alias_spans
             .iter()
@@ -316,6 +346,9 @@ pub fn check_struct_defaults(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl_i
             if let Some(fdef) = env.binder_def(field.name, sp) {
                 env.set_def_type(fdef, field.ty);
                 env.bind_scope_sym(field.name, fdef);
+                if let Some(ref sh) = field_sh {
+                    env.arrow_shapes.def_shapes.insert(fdef, sh.clone());
+                }
             }
         }
     }

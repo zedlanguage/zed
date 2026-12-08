@@ -1,7 +1,7 @@
 // unit stats (21-stats-module/stats.zed): population mean, standard deviation
 // and covariance. Each field of the result is pruned on its own; dx is shared
 // by sd and cov.
-stats(positional xs, positional ys) {
+stats(xs, ys) {
   local n   = f64(xs::len);
   local mx  = xs.sum / n;
   local my  = ys.sum / n;

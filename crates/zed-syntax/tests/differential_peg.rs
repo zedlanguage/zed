@@ -478,7 +478,7 @@ fn differential_syntax_peg_vs_parser_on_expressions_patterns_and_modules() {
     let custom_modules = [r#"
 import a.b @blake3("abc");
 import std.math.{sin, cos} @hash("sha256:1");
-struct Pt(positional T) { x: T, y: T = 0 }
+struct Pt(T) { x: T, y: T = 0 }
 type Byte = int[0..=255];
 f(x: int) -> int = x^2 + 1 test { (a else _ -> #b) -> 1 }
 g(p: Pt(int)) -> int {
@@ -658,7 +658,10 @@ fn differential_syntax_peg_vs_parser_on_types() {
         ("() -> int", true),
         ("(()) -> int", true),
         ("(x: int) -> bool", true),
-        ("(positional x: int, y: f64) ->? bool", true),
+        ("(x: int, y: f64) ->? bool", true),
+        ("(_: int, y: f64) ->? bool", true),
+        ("(x: int, f64) ->? bool", false),
+        ("(int, y: f64) ->? bool", false),
         ("!#none -> int", true),
         ("int[0..=255]", true),
         ("int[0..=255] -> int", true),

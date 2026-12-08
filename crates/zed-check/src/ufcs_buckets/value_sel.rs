@@ -298,34 +298,11 @@ pub(crate) fn expected_call_arg_types_labeled(
         };
         if let Some(sig) = sig {
             let params = sig.params.get(usize::from(is_method)..)?;
-            let mut assigned = vec![false; params.len()];
-            let mut next_pos = 0usize;
-            let out = args
-                .iter()
-                .map(|arg| match arg.label {
-                    Some(lbl) => match params.iter().position(|p| p.name == lbl) {
-                        Some(slot) => {
-                            assigned[slot] = true;
-                            params[slot].ty
-                        }
-                        None => env.arena.any,
-                    },
-                    None => {
-                        while next_pos < assigned.len() && assigned[next_pos] {
-                            next_pos += 1;
-                        }
-                        if next_pos < params.len() {
-                            assigned[next_pos] = true;
-                            let ty = params[next_pos].ty;
-                            next_pos += 1;
-                            ty
-                        } else {
-                            env.arena.any
-                        }
-                    }
-                })
-                .collect();
-            return Some(out);
+            return Some(crate::arrow_names::dispatch::match_labeled_sig_arg_types(
+                params,
+                args,
+                env.arena.any,
+            ));
         }
     }
     expected_call_param_types(env, resolved, call_id, callee_ty, args.len())
@@ -358,11 +335,10 @@ pub(crate) fn resolve_overload_value_expr(
         }
         CheckMode::Check(exp_ty) => exp_ty,
     };
-    let Some(&TypeNode::Fn {
-        params: ref exp_params,
-        ret: exp_ret,
-    }) = env.arena.get(peel_mu_head(&env.arena, exp_ty))
-    else {
+    let Some((exp_params, exp_ret)) = (match env.arena.get(peel_mu_head(&env.arena, exp_ty)) {
+        Some(TypeNode::Fn { params, ret }) => Some((params.to_vec(), *ret)),
+        _ => None,
+    }) else {
         if is_subtype(&env.arena, inter, exp_ty).unwrap_or(false) {
             emit_ambiguous_overload_value(env, inputs.interner, sym, span);
             return env.arena.never;
@@ -372,7 +348,25 @@ pub(crate) fn resolve_overload_value_expr(
     if !is_subtype(&env.arena, inter, exp_ty).unwrap_or(false) {
         return inter;
     }
-    if let Some(chosen) = select_unique_overload_arm(env, inputs, set_id, exp_params, exp_ret) {
+    if let Some(res) = crate::arrow_names::sites::try_select_overload_arm_by_shape(
+        env,
+        inputs,
+        id,
+        sym,
+        set_id,
+        &exp_params,
+        exp_ret,
+        span,
+    ) {
+        return match res {
+            Ok(chosen) => {
+                env.set_selected_call(id, chosen);
+                inter
+            }
+            Err(_) => env.arena.never,
+        };
+    }
+    if let Some(chosen) = select_unique_overload_arm(env, inputs, set_id, &exp_params, exp_ret) {
         env.set_selected_call(id, chosen);
         return inter;
     }

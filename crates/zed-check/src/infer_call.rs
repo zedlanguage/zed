@@ -64,7 +64,7 @@ pub(crate) fn step_lambda_and_calls(
             id,
             param_tys,
             mark,
-        } => finish_lambda(env, callables, id, param_tys, mark, vals),
+        } => finish_lambda(env, inputs, callables, id, param_tys, mark, vals),
         Step::EnterCall {
             id,
             callee,
@@ -123,6 +123,7 @@ pub(crate) fn step_lambda_and_calls(
 
 fn finish_lambda(
     env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
     callables: &mut Vec<CallableFrame>,
     id: ExprId,
     param_tys: Vec<TypeId>,
@@ -137,6 +138,7 @@ fn finish_lambda(
         }
         _ => body_ty,
     };
+    crate::arrow_names::expr_shapes::finish_lambda_shape(env, inputs, id);
     env.rollback_branch_narrowings(mark);
     let fn_ty = env.arena.func(param_tys, actual_ret);
     record(env, id, fn_ty, vals);
@@ -186,6 +188,7 @@ fn enter_lambda(
         this_ty,
     }));
     let body_mode = exp_ret.map_or(CheckMode::Synth, CheckMode::Check);
+    crate::arrow_names::expr_shapes::enter_lambda_shapes(env, id, params, body);
     work.push(Step::FinishLambda {
         id,
         param_tys,
@@ -217,7 +220,9 @@ fn enter_call(
             .struct_defs
             .get(&struct_def)
             .map_or(SymId(0), |s| s.name);
-        let expected = expected_ctor_arg_types(env, struct_def, &args);
+        let expected = crate::arrow_names::expr_shapes::expected_ctor_arg_types_and_shapes(
+            env, struct_def, &args,
+        );
         push_direct_call_steps(
             id,
             callee,
@@ -319,25 +324,8 @@ fn unshadowed_builtin_callee<'a>(
     (!is_user_def).then_some((*sym, name))
 }
 
-fn expected_ctor_arg_types(
-    env: &TypeEnv,
-    struct_def: zed_resolve::DefId,
-    args: &[CallArg],
-) -> Option<Vec<TypeId>> {
-    let info = env.struct_defs.get(&struct_def)?;
-    let mut out = Vec::with_capacity(args.len());
-    for arg in args {
-        let ty = arg
-            .label
-            .and_then(|lbl| info.field_index.get(&lbl).copied())
-            .map_or(env.arena.any, |idx| info.fields[idx].ty);
-        out.push(ty);
-    }
-    Some(out)
-}
-
 fn after_call_callee(
-    env: &TypeEnv,
+    env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     call: (ExprId, ExprId, Span),
     args: &[CallArg],
@@ -349,8 +337,9 @@ fn after_call_callee(
         Some(Expr::Name(sym)) => *sym,
         _ => SymId(0),
     };
-    let expected_params =
-        expected_call_arg_types_labeled(env, inputs.resolved, id, callee_ty, args, false);
+    let expected_params = crate::arrow_names::expr_shapes::prepare_call_arg_expectations(
+        env, inputs, id, callee, callee_ty, args,
+    );
     let arg_meta = collect_arg_meta(args);
     work.push(Step::FinishCall {
         id,
@@ -405,6 +394,12 @@ fn finish_call(
     );
     let arg_tys_ref: Vec<TypeId> = resolved_args.iter().map(|a| a.ty).collect();
     crate::where_refine::check_call_and_ctor_refinements(env, inputs, st.id, &arg_tys_ref);
+    crate::arrow_names::expr_shapes::check_selected_call_arrow_shapes(
+        env,
+        inputs,
+        st.id,
+        &resolved_args,
+    );
     record(env, st.id, res, vals);
 }
 
@@ -448,6 +443,7 @@ fn after_method_recv(
         expected_call_arg_types_labeled(env, inputs.resolved, id, None, args, true).or_else(|| {
             crate::order::expected_builtin_method_param_types(env, inputs, method, recv_ty, args)
         });
+    crate::arrow_names::expr_shapes::set_expected_method_arg_shapes(env, inputs, id, args);
     let mut arg_meta = Vec::with_capacity(args.len() + 1);
     arg_meta.push((None, recv_span));
     arg_meta.extend(collect_arg_meta(args));

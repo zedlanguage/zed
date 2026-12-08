@@ -381,7 +381,6 @@ pub(crate) fn lower_params(
         .iter()
         .map(|p| crate::env::ParamSig {
             name: p.name,
-            positional: p.positional,
             ty: p.ty.map_or(env.arena.any, |tid| {
                 lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid)
             }),
@@ -389,4 +388,46 @@ pub(crate) fn lower_params(
             span: p.span,
         })
         .collect()
+}
+
+pub(super) fn check_contract_annot(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    annot: &zed_syntax::ast::Annot,
+    fn_ctx: FnContext,
+) {
+    let name = inputs.interner.resolve(annot.name).unwrap_or("");
+    if !matches!(name, "checked" | "ensure" | "invariant") {
+        return;
+    }
+    for expr_id in annot.args.iter().filter_map(|a| a.value) {
+        let pred_ty = check_expr_iter(env, inputs, expr_id, CheckMode::Synth, fn_ctx);
+        let pure = zed_types::without_atoms(&mut env.arena, pred_ty);
+        if !zed_types::is_subtype(&env.arena, pure, env.arena.bool_ty).unwrap_or(false) {
+            let ctx_msg = format!("`@{name}` contract predicate must be `bool`");
+            let sp = inputs.ast.expr_span(expr_id).unwrap_or(annot.span);
+            let d = crate::diag::type_mismatch_diag(
+                &env.arena,
+                inputs.interner,
+                crate::diag::MismatchDiag {
+                    code: crate::diag::E_CONTRACT_NOT_BOOL,
+                    span: sp,
+                    expected: env.arena.bool_ty,
+                    found: pure,
+                    context: &ctx_msg,
+                    expected_span: None,
+                    repairs: Vec::new(),
+                },
+            );
+            crate::diag_constraints::push_constrained_diag(env, inputs.interner, d);
+        }
+    }
+    if matches!(name, "ensure" | "invariant") && annot.args.is_empty() {
+        let d = zed_diag::DiagDoc::error(
+            crate::diag::E_TYPE_MISMATCH,
+            annot.span,
+            format!("`@{name}` requires a boolean predicate argument"),
+        );
+        crate::diag_constraints::push_constrained_diag(env, inputs.interner, d);
+    }
 }

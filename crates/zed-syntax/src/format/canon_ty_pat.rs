@@ -402,7 +402,6 @@ impl CanonFmt<'_> {
             return;
         }
         if let [p] = params
-            && !p.positional
             && p.name.is_none()
             && self.arena.type_where_refines(p.ty).is_none()
             && !matches!(self.arena.ty(p.ty), Some(Type::Tuple(_)))
@@ -418,9 +417,6 @@ impl CanonFmt<'_> {
                     if i > 0 {
                         self.push_char(',');
                         self.push_line();
-                    }
-                    if p.positional {
-                        self.push_static("positional ");
                     }
                     if let Some(name) = p.name {
                         self.push_sym(name);

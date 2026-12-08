@@ -315,6 +315,12 @@ pub enum SyntaxError {
         /// Primary error span covering the bare `else` tail.
         span: Span,
     },
+    /// Arrow type mixes named (`a: T`) and unnamed (`U`) parameters.
+    #[error("arrow type parameters must be either all named or all unnamed")]
+    HalfNamedArrow {
+        /// Span covering the parenthesized arrow parameter list.
+        span: Span,
+    },
 }
 
 /// Repair strategy metadata for [`SyntaxError::MixedIfBranchForm`].
@@ -378,7 +384,8 @@ impl SyntaxError {
             | Self::MixedIfBranchForm { span, .. }
             | Self::IfThenMissingElse { span, .. }
             | Self::MissingSemiBeforeDotBind { span, .. }
-            | Self::BareElse { span, .. } => *span,
+            | Self::BareElse { span, .. }
+            | Self::HalfNamedArrow { span } => *span,
         }
     }
 }

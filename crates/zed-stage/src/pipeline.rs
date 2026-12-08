@@ -382,6 +382,7 @@ impl InterleavedExecutor<'_> {
         let (diag_before, mark) = (self.env.diags.len(), self.env.begin_tx());
         let fn_ctx =
             bind_and_check_fn_params(self.env, &self.inputs, &self.known, &self.barrier, decl);
+        zed_check::arrow_names::set_expected_fn_ret_shape(self.env, def, expr);
         let out = check_expr_frontier(
             self.env,
             &self.inputs,

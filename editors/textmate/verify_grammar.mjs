@@ -381,14 +381,14 @@ function verifyMemberAndRangeAccess() {
 }
 
 function verifyKeywordsAndCorpus() {
-  const reserved37 = [
+  const reserved36 = [
     "as", "asc", "break", "desc", "div", "else", "emit", "false", "for",
     "grammar", "if", "import", "in", "initial", "interface", "into", "is",
-    "law", "local", "loop", "match", "matching", "mod", "not", "positional",
+    "law", "local", "loop", "match", "matching", "mod", "not",
     "proof", "return", "struct", "test", "this", "true", "type", "unordered",
     "until", "while", "with", "without",
   ];
-  for (const kw of reserved37) {
+  for (const kw of reserved36) {
     const tok = tokenize(` ${kw} `).tokens.find((t) => t.text === kw);
     const ok =
       tok &&

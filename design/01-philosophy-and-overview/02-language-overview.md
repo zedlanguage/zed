@@ -102,7 +102,7 @@ Division by zero is tracked in the type system via domain intersection types:
 ```zed
 half(n) = n div 2;  // int (2 is proven nonzero)
 
-ratio(positional a, positional b) = a div b;  // int | #divByZero
+ratio(a, b) = a div b;  // int | #divByZero
 
 safe = ratio(a, b) else #divByZero -> 0;  // int
 ```
@@ -134,16 +134,16 @@ doc = """
 
 ## 5. Functions, Uniform Call, and Named Arguments
 
-Multi-parameter functions take parameters **by name** by default unless marked `positional`; single-parameter functions accept their argument either positionally or by name. Uniform call syntax (`x.f(a)`) passes `x` as `f`'s first argument. Parenthesized calls saturate (filling defaults), `...` curries remaining named parameters, and brackets `f[x]` index one level without filling defaults.
+Every function parameter may be passed positionally, by parameter name in any order, or as a positional prefix followed by a named suffix. Uniform call syntax (`x.f(a)`) passes `x` as `f`'s first argument. Parenthesized calls saturate (filling defaults), `...` curries remaining parameters, and brackets `f[x]` index one level without filling defaults.
 
 ```zed
-double(positional x) = x * 2;
+double(x) = x * 2;
 
-clamp(positional v, positional lo, positional hi) -> int {
+clamp(v, lo, hi) -> int {
   if v < lo { lo } else if v > hi { hi } else { v }
 }
 
-greet(positional name: Utf8String, punct = "!") = "Hi, ${name}${punct}";
+greet(name: Utf8String, punct = "!") = "Hi, ${name}${punct}";
 
 g1 = greet("Al");  // "Hi, Al!"
 
@@ -157,7 +157,7 @@ y = 5.double.clamp(0, 8);  // clamp(double(5), 0, 8)
 User binary functions can be written infix with `~name~` without introducing custom operator precedence:
 
 ```zed
-plus(positional p: Point, positional v: Vec) = Point(x: p.x + v.dx, y: p.y + v.dy);
+plus(p: Point, v: Vec) = Point(x: p.x + v.dx, y: p.y + v.dy);
 
 moved = origin ~plus~ step;  // identical to plus(origin, step)
 ```
@@ -198,7 +198,7 @@ classify(n: int) = match n { (0..=9) -> #digit, (-1 | 10) -> #edge, _ -> #other 
 Loose failure atoms propagate through `?.` and arithmetic until handled explicitly with `else #atom -> fallback`, `else (#a | #b) -> fallback`, `else _ -> fallback`, or `match`. Bare `else` without a pattern + `->` is forbidden (`E_SYN_BARE_ELSE`).
 
 ```zed
-priceOf(positional items, positional id) = items[id]?.price * (1.0 + taxRate);  // inferred: f64 | #notFound
+priceOf(items, id) = items[id]?.price * (1.0 + taxRate);  // inferred: f64 | #notFound
 
 // Caller narrows #notFound explicitly:
 total = priceOf(catalog, sku) else #notFound -> 0.0;
@@ -262,7 +262,7 @@ v = Vec3.parseText("(1.0, 2.0, 3.0)") else #syntaxError -> Vec3(x: 0.0, y: 0.0, 
 s = v.serializeText;                 // parseText(serializeText(v)) == v
 
 // 12 — Demand-pruned multi-output computation: unreferenced fields never execute.
-stats(positional data: [f64]) {
+stats(data: [f64]) {
   n = f64(data::len);
   mean = data.sum / n;
   sd = (data.map(x -> (x - mean)^2).sum / n).sqrt;

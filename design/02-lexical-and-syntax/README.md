@@ -14,7 +14,7 @@ Every rule in this part is strictly synchronized with the executable grammar fil
 
 ## Chapters
 
-1. **[Lexical Structure](01-lexical-structure.md)** — Source encoding (UTF-8 NFC, BOM ban), `Bidi_Control` rejection, ASCII identifiers, 37 reserved keywords, numeric and string literals, interpolation, atoms, annotations, infix tokens, comments, and lexical errors.
+1. **[Lexical Structure](01-lexical-structure.md)** — Source encoding (UTF-8 NFC, BOM ban), `Bidi_Control` rejection, ASCII identifiers, 36 reserved keywords, numeric and string literals, interpolation, atoms, annotations, infix tokens, comments, and lexical errors.
 2. **[Surface Grammar & Desugaring](02-grammar-and-surface.md)** — PEG notation, the `HEAD` flag, 15-tier expression precedence ladder, type and pattern ladders, remap and join-pattern calculus, embedded `grammar` blocks, `DocFence` notation, static-rejection recovery rules, kernel desugaring, and layer enablement (`R0`–`R9`).
 3. **[Canonical Minimal-Parentheses Formatting](03-canonical-formatting.md)** — Round-trip AST preservation, fixed-point idempotency, exact expression and type precedence tables, block-start and head-safety guards, canonical spacing rules, and comment/trivia preservation.
 

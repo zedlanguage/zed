@@ -41,8 +41,10 @@ fn json_writer_escaping_and_handles_all_decl_kinds() -> TestRes {
 import foo.bar;
 import foo.baz as fb;
 import foo.qux.{a, b};
-local type Alias(positional T) = T | #none;
-struct Vec2(positional T, U) {
+local type Alias(T) = T | #none;
+struct Vec2(T, U) {
+    local secret: int = 1,
+    import foo.Base(T: int, U),
     x: T,
     y: U,
     z: int = 0,
@@ -52,7 +54,7 @@ local bound_typed: int = 1;
 a, _ = (1, 2);
 sig_item: int;
 @checked
-fn_pos(positional x: int, y: int = 1) -> int = x + y test { (1, 2) -> 3 }
+fn_pos(x: int, y: int = 1) -> int = x + y test { (1, 2) -> 3 }
 m.stdout <- \"hi\";
 1 + 2;
 main() -> int = fn_pos(1, 2);
@@ -72,8 +74,8 @@ main() -> int = fn_pos(1, 2);
     assert!(plain.contains("import foo.baz as fb"));
     assert!(plain.contains("import foo.qux.{a, b}"));
     assert!(plain.contains("Vec2.sum_xy"));
-    assert!(plain.contains("positional T, U"));
-    assert!(plain.contains("positional x: int"));
+    assert!(plain.contains("Vec2(T, U)"));
+    assert!(plain.contains("x: int"));
 
     let outline_no_handles = view_source(
         "rich.zed",

@@ -322,7 +322,6 @@ impl Fmt<'_> {
             return;
         }
         if let [p] = params
-            && !p.positional
             && p.name.is_none()
             && self.arena.type_where_refines(p.ty).is_none()
             && !matches!(self.arena.ty(p.ty), Some(Type::Tuple(_)))
@@ -333,9 +332,6 @@ impl Fmt<'_> {
             for (i, p) in params.iter().enumerate() {
                 if i > 0 {
                     self.push_str(", ");
-                }
-                if p.positional {
-                    self.push_str("positional ");
                 }
                 if let Some(name) = p.name {
                     self.push_sym(name);

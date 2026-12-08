@@ -37,7 +37,7 @@ Inside an acyclic value graph, each expression node's type is synthesized bottom
 
 ### 1.4 Rule 4 — Implicit Genericity, Type Variables, and Module Boundaries (Normative)
 
-1. **One inferred signature per definition:** Unannotated functions generalize over the domains and operations actually required by their body (`head(positional xs) = xs[0]` infers `(int[0..<n] -> T) -> T | #outOfBounds`).
+1. **One inferred signature per definition:** Unannotated functions generalize over the domains and operations actually required by their body (`head(xs) = xs[0]` infers `(int[0..<n] -> T) -> T | #outOfBounds`).
 2. **Lexical type-variable rule (`[A-Z][0-9]*`):** Every identifier matching one uppercase ASCII letter followed solely by digits (`T`, `K`, `V`, `X0`, `T12`) is a type variable; no `type`, `struct`, `interface`, field, function, parameter, value, or module may take that spelling (or that spelling followed by `'`). Any other capitalized identifier MUST resolve to an in-scope type declaration (preventing silent generic creation from typos such as `Confg` for `Config`).
 3. **Single-occurrence and `_` rules:** A type variable appearing only once in a written signature (and unused in the body) is rejected, offering `_`. Writing `_` in a parameter or law binder infers requirements from body uses; in a bodyless signature (`@foreign`, interface member), every type variable must occur at least twice.
 4. **Struct/type parameter completeness:** Type variables inside a `struct` field must be declared on the `struct`, every declared type parameter must be used, and no field may share a name with a type parameter.

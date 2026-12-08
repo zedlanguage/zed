@@ -10,6 +10,7 @@
 pub mod ad;
 pub mod algebras;
 pub mod approx;
+pub mod arrow_names;
 mod atom_bubble;
 mod atom_split_policy;
 pub mod block_check;
@@ -132,6 +133,11 @@ pub use algebras::{
     check_component_units, check_elementary_call, check_exact_int_domain_call,
     check_reassociation_allowed, check_reduction_op, embed_same_carrier, exact_ilog, exact_ilog2,
     exact_iroot, exact_isqrt, verify_hurwitz_int, verify_hurwitz_rat,
+};
+pub use arrow_names::{
+    ArrowNameMismatch, ArrowNameShape, E_AMBIGUOUS_OVERLOAD, E_DUPLICATE_ARG, E_HALF_NAMED_ARROW,
+    E_PARAM_NAME_OVERLAP_MISMATCH, E_POSITIONAL_AFTER_NAMED, E_UNKNOWN_ARG,
+    arrow_name_mismatch_diag, check_arrow_name_compat, join_arrow_shapes,
 };
 pub use atom_bubble::AtomBubblePolicy;
 pub use block_check::{

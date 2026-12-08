@@ -195,7 +195,6 @@ fn extra_unit_coverage_for_shims_verify_param_elf_fs_and_pipeline() {
     // 9. Final surgical branches across param, ops, pipeline, elf, oracle, oracle_port,
     // size, query_ws, sib, verify, ws, workspace_fs, and shims.
     let bad_param = zed_syntax::ast::Param {
-        positional: false,
         name: interner.intern("p"),
         ty: None,
         default: None,
@@ -215,14 +214,12 @@ fn extra_unit_coverage_for_shims_verify_param_elf_fs_and_pipeline() {
     // (prelude, non-fn struct, unknown def, method with empty runs).
     let empty_sym = zed_intern::SymId(999_999);
     let syn_p1 = zed_syntax::ast::Param {
-        positional: false,
         name: interner.intern("a"),
         ty: None,
         default: None,
         span: Span::synthetic(),
     };
     let syn_p2 = zed_syntax::ast::Param {
-        positional: false,
         name: empty_sym,
         ty: None,
         default: None,

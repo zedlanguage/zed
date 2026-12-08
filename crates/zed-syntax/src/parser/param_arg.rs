@@ -21,8 +21,7 @@ impl Parser<'_> {
         while !self.at(TokenKind::RParen) && !self.at_eof() {
             let err_before = self.errors.len();
             let p_start = self.current().span;
-            let positional = self.eat_kw(Keyword::Positional).is_some();
-            if !positional && self.at(TokenKind::LParen) {
+            if self.at(TokenKind::LParen) {
                 let Some(pat) = self.parse_tuple_param() else {
                     if !self.sync_to_delim_item(TokenKind::RParen) {
                         break;
@@ -38,7 +37,6 @@ impl Parser<'_> {
                 let idx = u32::try_from(params.len()).unwrap_or(u32::MAX);
                 let placeholder = self.interner.intern("_");
                 params.push(Param {
-                    positional: false,
                     name: placeholder,
                     ty,
                     default: None,
@@ -64,7 +62,6 @@ impl Parser<'_> {
                 };
                 let span = p_start.merge(self.prev_span());
                 params.push(Param {
-                    positional,
                     name,
                     ty,
                     default,

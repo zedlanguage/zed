@@ -11,13 +11,14 @@ use zed_types::{
 };
 
 use crate::atom_bubble::{AtomBubblePolicy, split_arg_atoms};
-use crate::calls::ResolvedCallArg;
+use crate::calls::{CallSite, ResolvedCallArg};
 use crate::diag::{
-    E_ARITY_MISMATCH, E_NOT_CALLABLE, E_TYPE_MISMATCH, MismatchDiag, ambiguous_call_diag,
-    no_matching_overload_diag, type_mismatch_diag,
+    E_NOT_CALLABLE, E_TYPE_MISMATCH, MismatchDiag, ambiguous_call_diag, no_matching_overload_diag,
+    type_mismatch_diag,
 };
 use crate::diag_constraints::push_constrained_diag;
 use crate::env::{FnSig, TypeEnv};
+use crate::infer::CheckInputs;
 pub(crate) use crate::prelude_refine::refine_prelude_return;
 
 fn pick_most_specific_param_lists(arena: &TypeArena, lists: &[Vec<TypeId>]) -> Option<usize> {
@@ -59,13 +60,12 @@ fn is_strictly_more_specific_tys(arena: &TypeArena, a: &[TypeId], b: &[TypeId]) 
 /// of overloaded arrows `(A1 -> B1) & (A2 -> B2)`.
 pub(crate) fn resolve_indirect_call(
     env: &mut TypeEnv,
-    interner: &Interner,
-    call_id: ExprId,
+    inputs: &CheckInputs<'_>,
+    site: CallSite,
     callee_ty: TypeId,
-    callee_name: SymId,
     args: &[ResolvedCallArg],
-    span: Span,
 ) -> TypeId {
+    let interner = inputs.interner;
     let callee_atoms = extract_atoms(&mut env.arena, callee_ty);
     let pure_callee = without_atoms(&mut env.arena, callee_ty);
     let arms = collect_arrow_arms(&env.arena, pure_callee);
@@ -73,28 +73,21 @@ pub(crate) fn resolve_indirect_call(
         let ty_s = format_type(&env.arena, interner, pure_callee);
         let d = DiagDoc::error(
             E_NOT_CALLABLE,
-            span,
+            site.span,
             format!("value of type `{ty_s}` is not callable"),
         );
         push_constrained_diag(env, interner, d);
-        env.set_call_arg_bubbles(call_id, Vec::new());
+        env.set_call_arg_bubbles(site.call_id, Vec::new());
         return env.arena.never;
     }
     if arms.len() == 1 {
         let (params, ret) = &arms[0];
-        return check_single_arrow_call(
-            env,
-            interner,
-            (call_id, span),
-            callee_atoms,
-            (params, *ret),
-            args,
-        );
+        return check_single_arrow_call(env, inputs, site, callee_atoms, (params, *ret), args);
     }
     resolve_inter_arrow_call(
         env,
         interner,
-        (call_id, callee_name, span),
+        (site.call_id, site.callee_name, site.span),
         callee_atoms,
         &arms,
         args,
@@ -117,31 +110,31 @@ pub(crate) fn collect_arrow_arms(arena: &TypeArena, ty: TypeId) -> Vec<(Vec<Type
 
 fn check_single_arrow_call(
     env: &mut TypeEnv,
-    interner: &Interner,
-    site: (ExprId, Span),
+    inputs: &CheckInputs<'_>,
+    site: CallSite,
     callee_atoms: TypeId,
     arrow: (&[TypeId], TypeId),
     args: &[ResolvedCallArg],
 ) -> TypeId {
-    let (call_id, span) = site;
+    let interner = inputs.interner;
     let (params, ret) = arrow;
-    if args.len() != params.len() {
-        let d = DiagDoc::error(
-            E_ARITY_MISMATCH,
-            span,
-            format!(
-                "function expects {} argument(s), found {}",
-                params.len(),
-                args.len()
-            ),
-        );
-        push_constrained_diag(env, interner, d);
-        env.set_call_arg_bubbles(call_id, Vec::new());
+    let Some(slot_to_arg) = crate::arrow_names::sites::resolve_indirect_arrow_slots(
+        env,
+        inputs,
+        site.call_id,
+        site.callee_expr,
+        site.callee_name,
+        params,
+        args,
+        site.span,
+    ) else {
+        env.set_call_arg_bubbles(site.call_id, Vec::new());
         return ret;
-    }
+    };
     let mut bubbled = vec![callee_atoms];
-    let mut bubbles = Vec::with_capacity(args.len());
-    for (arg, &exp_param) in args.iter().zip(params.iter()) {
+    let mut bubbles = Vec::with_capacity(params.len());
+    for (&arg_idx, &exp_param) in slot_to_arg.iter().zip(params.iter()) {
+        let arg = &args[arg_idx];
         let (passed_ty, arg_bubbled, policy) =
             split_indirect_arg_atoms(&mut env.arena, arg.ty, exp_param);
         bubbles.push(policy);
@@ -165,7 +158,7 @@ fn check_single_arrow_call(
             push_constrained_diag(env, interner, d);
         }
     }
-    env.set_call_arg_bubbles(call_id, bubbles);
+    env.set_call_arg_bubbles(site.call_id, bubbles);
     let bubbled_ty = env.arena.union(bubbled);
     union_with_atoms(&mut env.arena, ret, bubbled_ty)
 }

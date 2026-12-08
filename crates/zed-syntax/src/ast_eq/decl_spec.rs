@@ -42,8 +42,7 @@ impl EqCtx<'_> {
     pub(super) fn push_plain_params(&mut self, p1: &[Param], p2: &[Param]) -> bool {
         p1.len() == p2.len()
             && p1.iter().zip(p2).all(|(x, y)| {
-                x.positional == y.positional
-                    && self.sym_eq(x.name, y.name)
+                self.sym_eq(x.name, y.name)
                     && self.push_opt_ty(x.ty, y.ty)
                     && self.push_opt_expr(x.default, y.default)
             })

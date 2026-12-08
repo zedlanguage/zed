@@ -64,7 +64,7 @@ Whenever `needs_parens` is `true`, `child_head` resets to `false` inside the par
 
 | Constant | Value | AST Nodes | Child Minimum Precedence Rules |
 |---|---:|---|---|
-| `TPREC_ARROW` | `1` | `Type::Arrow` (`->`, `->?`) | Single unnamed non-positional non-tuple param: `TPREC_NOT`; parenthesized params: `TPREC_ARROW`; return type: `TPREC_ARROW` |
+| `TPREC_ARROW` | `1` | `Type::Arrow` (`->`, `->?`) | Single unnamed non-tuple param: `TPREC_NOT`; parenthesized params: `TPREC_ARROW`; return type: `TPREC_ARROW` |
 | `TPREC_UNION` | `2` | `Type::Or` (`\|`), `Type::Diff` (`\`) | `Or` items: `TPREC_AND`; `Diff`: left at `TPREC_UNION` if itself `Type::Diff` else `TPREC_NOT`, right at `TPREC_NOT` |
 | `TPREC_AND` | `3` | `Type::And` (`&`) | Each item: `TPREC_NOT` |
 | `TPREC_NOT` | `4` | `Type::Not` (`!`) | Inner: `TPREC_NOT` |
@@ -113,7 +113,7 @@ Every canonical printer (formatter, type printer, diagnostic renderer) obeys the
 | **Tuples** | `()`, `(a,)`, `(a, b)` | One-tuples always retain the trailing comma across expressions, types, and patterns. |
 | **Arrays & Displays** | `[a, b, c]`, `{ x: 1, y: 2 }`, `{}` | Non-empty inline braces carry one space inside `{ ... }`; empty block/display is `{}`; empty open record type is `{..}`. |
 | **Conditionals (`if`)** | Block form: `if cond { ... } else { ... }`; expression form: `if cond then e1 else e2` | Preserves the author's chosen valid form (`Block` vs `ThenElse`); wraps long expression-`if` cleanly across lines. |
-| **Lambdas** | Single simple param: `x -> x + 1`; otherwise: `(x: int) -> x + 1`, `(a, b) -> a + b`, `() -> 0` | Single parameter omits parens iff `!positional && ty.is_none() && default.is_none()`. |
+| **Lambdas** | Single simple param: `x -> x + 1`; otherwise: `(x: int) -> x + 1`, `(a, b) -> a + b`, `() -> 0` | Single parameter omits parens iff `ty.is_none() && default.is_none()`. |
 | **Function / Method bodies** | Block body: `f(x) {\n  ...\n}` (no `=`, no `;`); expr body: `f(x) = x + 1;` | If a `test { a -> b, ... }` trailer follows an expr body, the `;` before `test` is omitted. |
 | **Method with 0 extra params** | `T.m = e;` or `T.m { ... }` | Empty `()` parameter list omitted on zero-extra-argument methods. |
 | **Patterns** | Operator patterns always parenthesized: `(a \| b)`, `(0..=9)`, `(n is T)`, `(is T)` | Matches `syntax.peg` directly; `pat_list` prints `[a, ..rest]`; `pat_record` prints `{ x:, y: 1 }`. |

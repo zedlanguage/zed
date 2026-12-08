@@ -43,7 +43,7 @@
       "description": "Recovers cleanly when dividing by zero while returning exact `int`.",
       "mode": "executable",
       "parityCheck": true,
-      "code": "safeRatio(positional a: int, positional b: int) -> int =\n  (a div b) else #divByZero -> 0;\n\nmain() -> int = safeRatio(84, 2) + safeRatio(10, 0);",
+      "code": "safeRatio(a: int, b: int) -> int =\n  (a div b) else #divByZero -> 0;\n\nmain() -> int = safeRatio(84, 2) + safeRatio(10, 0);",
       "expectedOutput": "int:42",
       "expectedTypes": [
         "a div b: int | #divByZero",
@@ -58,7 +58,7 @@
       "prompt": "Try returning `a div b` directly from a function declared `-> int` and watch `zed-check` report `E_UNHANDLED_FAILURE`.",
       "hint": "Add `else #divByZero -> 0` or widen the return type to `int | #divByZero`.",
       "mode": "expected_error",
-      "tryCode": "unsafeRatio(positional a: int, positional b: int) -> int = a div b;\nmain() -> int = unsafeRatio(84, 2);",
+      "tryCode": "unsafeRatio(a: int, b: int) -> int = a div b;\nmain() -> int = unsafeRatio(84, 2);",
       "expectedErrorCode": "E_UNHANDLED_FAILURE"
     },
     {

@@ -6,7 +6,7 @@
 // the events one by one instead clamps in between and prints other positions.
 struct Ev { tick: int, player: Utf8String, dx: int }
 
-parse(positional l) = {
+parse(l) = {
   local w = l.split(" ");
   Ev(tick: int(w[0] else (#badEncoding | #ioError | #outOfBounds) -> "") else #invalid -> 0, player: w[1] else (#badEncoding | #ioError | #outOfBounds) -> "", dx: int(w[2] else (#badEncoding | #ioError | #outOfBounds) -> "") else #invalid -> 0)
 };

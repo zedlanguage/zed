@@ -35,7 +35,7 @@
       "description": "Evaluates `left` and `right` as independent DDG siblings guarded by parallel `&&&`.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "inRange(positional x: int) -> bool = x >= 0 &&& x <= 100;\n\ncompute(positional x: int) -> int = {\n  local left = x * 3;\n  local right = x + 12;\n  if inRange(x) { left + right } else { 0 }\n};\n\nmain() -> int = compute(10);",
+      "code": "inRange(x: int) -> bool = x >= 0 &&& x <= 100;\n\ncompute(x: int) -> int = {\n  local left = x * 3;\n  local right = x + 12;\n  if inRange(x) { left + right } else { 0 }\n};\n\nmain() -> int = compute(10);",
       "expectedOutput": "int:52",
       "expectedTypes": [
         "inRange: (int) -> bool",
@@ -50,7 +50,7 @@
       "prompt": "Try changing `compute(10)` to `compute(150)` and observe the `else` branch returning `-1` when `x <= 100` resolves `false`.",
       "hint": "With `150`, the right operand of `&&&` is false, cancelling parallel evaluation cleanly.",
       "mode": "executable",
-      "tryCode": "inRange(positional x: int) -> bool = x >= 0 &&& x <= 100;\ncompute(positional x: int) -> int = if inRange(x) { x * 4 + 12 } else { -1 };\n\nmain() -> int = compute(150);",
+      "tryCode": "inRange(x: int) -> bool = x >= 0 &&& x <= 100;\ncompute(x: int) -> int = if inRange(x) { x * 4 + 12 } else { -1 };\n\nmain() -> int = compute(150);",
       "expectedOutput": "int:-1"
     }
   ],

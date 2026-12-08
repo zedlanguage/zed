@@ -105,8 +105,20 @@ pub(crate) fn dot_assign_error_to_diag(err: &SyntaxError) -> Option<SyntaxDiag> 
             insert_pat_at,
             span,
         } => Some(bare_else_diag(err, *else_span, *insert_pat_at, *span)),
+        SyntaxError::HalfNamedArrow { span } => Some(half_named_arrow_diag(err, *span)),
         _ => dot_assign_error_to_diag_rest(err),
     }
+}
+
+fn half_named_arrow_diag(err: &SyntaxError, span: Span) -> SyntaxDiag {
+    dot_err(
+        "E_HALF_NAMED_ARROW",
+        err,
+        span,
+        "arrow type mixes named and unnamed parameters",
+        "name every parameter `(a: T, b: U) -> R` or leave every parameter unnamed `(T, U) -> R`",
+        Vec::new(),
+    )
 }
 
 fn dot_assign_error_to_diag_rest(err: &SyntaxError) -> Option<SyntaxDiag> {

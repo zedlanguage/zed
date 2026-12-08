@@ -6,7 +6,7 @@ use zed_ds::DenseMap;
 use zed_intern::{StringInterner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    AstArena, BindTarget, Decl, DeclId, ExprId, Param, PatId, StmtId, StructField, TestCase,
+    AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Param, PatId, StmtId, StructField, TestCase,
     TypeId, TypeParamDecl,
 };
 
@@ -165,7 +165,10 @@ impl WalkCtx<'_> {
                     }
                 }
                 Work::PropagateCall { call_id, callee } => {
-                    if let Some(&res) = self.expr_res.get(callee.0)
+                    if !matches!(
+                        self.arena.expr(callee),
+                        Some(Expr::Call { .. } | Expr::MethodCall { .. } | Expr::InfixCall { .. })
+                    ) && let Some(&res) = self.expr_res.get(callee.0)
                         && matches!(res, Resolution::Single(_) | Resolution::Overload(_))
                     {
                         let _ = self.expr_res.insert(call_id.0, res);

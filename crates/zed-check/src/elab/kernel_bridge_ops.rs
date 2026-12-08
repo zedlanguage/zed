@@ -46,7 +46,7 @@ pub(crate) fn lower_compound_kexpr(
         return enter_kr3_join(plan, expr, span, work);
     }
     if let Some(plan) = ctx.typed.scan_plan(eid).cloned() {
-        return enter_kr3_scan(ctx, plan, expr, span, work);
+        return enter_kr3_scan(ctx, eid, plan, expr, span, work);
     }
     if let Some(cop) = ctx.typed.coll_op(eid) {
         return enter_kcoll_op(ctx, eid, cop, expr, span, work);
@@ -128,6 +128,7 @@ fn lower_kcoll_expr(
             let count = items.len();
             work.push(if is_array {
                 KStep::Coll(KCollStep::Op {
+                    eid: ExprId(u32::MAX),
                     op: CollectionOp::SeqMake,
                     count,
                     span,

@@ -93,8 +93,6 @@ pub struct RecMapParamTransform {
     pub param_name: SymId,
     /// Resolver `DefId` of the formal type parameter.
     pub param_def: Option<DefId>,
-    /// True when the type parameter was declared `positional` (still requires label in `.map`).
-    pub was_positional: bool,
     /// Source element type entering the mapping function.
     pub src_ty: TypeId,
     /// Target element type produced by the mapping function (atoms stripped).

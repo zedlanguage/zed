@@ -32,7 +32,7 @@
       "description": "Counts occurrences across three category IDs using a pure Form-2 summary record.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "tally(positional tags: Vec(int)) {\n  local r = loop i {\n    initial c0 = 0;\n    initial c1 = 0;\n    initial c2 = 0;\n    while i < len(tags);\n    local t = tags[i] else #outOfBounds -> -1;\n    c0' = if t == 0 { c0 + 1 } else { c0 };\n    c1' = if t == 1 { c1 + 1 } else { c1 };\n    c2' = if t == 2 { c2 + 1 } else { c2 };\n  };\n  pear = r.c0;\n  apple = r.c1;\n  fig = r.c2;\n}\n\nmain() -> int = {\n  local counts = tally([0, 1, 0, 2, 1, 0]);\n  counts.pear * 10 + counts.apple * 5 + counts.fig * 2\n};",
+      "code": "tally(tags: Vec(int)) {\n  local r = loop i {\n    initial c0 = 0;\n    initial c1 = 0;\n    initial c2 = 0;\n    while i < len(tags);\n    local t = tags[i] else #outOfBounds -> -1;\n    c0' = if t == 0 { c0 + 1 } else { c0 };\n    c1' = if t == 1 { c1 + 1 } else { c1 };\n    c2' = if t == 2 { c2 + 1 } else { c2 };\n  };\n  pear = r.c0;\n  apple = r.c1;\n  fig = r.c2;\n}\n\nmain() -> int = {\n  local counts = tally([0, 1, 0, 2, 1, 0]);\n  counts.pear * 10 + counts.apple * 5 + counts.fig * 2\n};",
       "expectedOutput": "int:42",
       "expectedTypes": [
         "counts: { pear: int, apple: int, fig: int }"
@@ -46,7 +46,7 @@
       "prompt": "Try appending `1` to `[0, 1, 0, 2, 1, 0, 1]` and verify the weighted score increases by `5` (`47`).",
       "hint": "`counts.apple` moves from `2` to `3`, increasing `counts.apple * 5` by `5`.",
       "mode": "executable",
-      "tryCode": "tally(positional tags: Vec(int)) {\n  local r = loop i {\n    initial c0 = 0;\n    initial c1 = 0;\n    initial c2 = 0;\n    while i < len(tags);\n    local t = tags[i] else #outOfBounds -> -1;\n    c0' = if t == 0 { c0 + 1 } else { c0 };\n    c1' = if t == 1 { c1 + 1 } else { c1 };\n    c2' = if t == 2 { c2 + 1 } else { c2 };\n  };\n  pear = r.c0;\n  apple = r.c1;\n  fig = r.c2;\n}\n\nmain() -> int = {\n  local counts = tally([0, 1, 0, 2, 1, 0, 1]);\n  counts.pear * 10 + counts.apple * 5 + counts.fig * 2\n};",
+      "tryCode": "tally(tags: Vec(int)) {\n  local r = loop i {\n    initial c0 = 0;\n    initial c1 = 0;\n    initial c2 = 0;\n    while i < len(tags);\n    local t = tags[i] else #outOfBounds -> -1;\n    c0' = if t == 0 { c0 + 1 } else { c0 };\n    c1' = if t == 1 { c1 + 1 } else { c1 };\n    c2' = if t == 2 { c2 + 1 } else { c2 };\n  };\n  pear = r.c0;\n  apple = r.c1;\n  fig = r.c2;\n}\n\nmain() -> int = {\n  local counts = tally([0, 1, 0, 2, 1, 0, 1]);\n  counts.pear * 10 + counts.apple * 5 + counts.fig * 2\n};",
       "expectedOutput": "int:47"
     }
   ]

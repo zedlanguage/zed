@@ -42,9 +42,6 @@ pub(super) fn format_fn_sig(
         if idx > 0 {
             out.push_str(", ");
         }
-        if p.positional {
-            out.push_str("positional ");
-        }
         out.push_str(ctx.interner.resolve_or_empty(p.name));
         if let Some(tid) = p.ty {
             out.push_str(": ");
@@ -80,9 +77,6 @@ pub(super) fn format_nominal_sig(
         for (i, tp) in type_params.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
-            }
-            if tp.positional {
-                out.push_str("positional ");
             }
             out.push_str(interner.resolve_or_empty(tp.name));
         }

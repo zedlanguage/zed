@@ -342,7 +342,7 @@ fn defect_6_punned_args_positional_params_and_indirect_arrow_inter() {
         r#"
 pair(x: int, y: bool) -> int = x;
 need_nz(y: int \ 0) -> int = 10 / y;
-pos_fn(positional x: int, y: int) -> int = x + y;
+pos_fn(x: int, y: int) -> int = x + y;
 
 ov(x: int[0..=10]) -> bool = true;
 ov(x: int) -> int = x;
@@ -390,12 +390,13 @@ g() -> int = pair(missing:, y: true);
     assert!(pun_codes.contains(&E_TYPE_MISMATCH), "got {pun_codes:?}");
     assert!(pun_codes.contains(&E_UNBOUND), "got {pun_codes:?}");
 
-    // 6b: positional-only parameter passed by label MUST be rejected, and out-of-order
-    //     labeled mismatch must report expected `bool` (not `int`).
+    // 6b: positional argument after named argument MUST be rejected (`E_POSITIONAL_AFTER_NAMED`),
+    //     while labeling any param works cleanly and out-of-order labeled mismatch reports `bool`.
     let bad_pos = check(
         r#"
-pos_fn(positional x: int, y: int) -> int = x + y;
-f() -> int = pos_fn(x: 1, y: 2);
+pos_fn(x: int, y: int) -> int = x + y;
+ok() -> int = pos_fn(x: 1, y: 2);
+bad() -> int = pos_fn(x: 1, 2);
 "#,
     );
     assert!(
@@ -403,8 +404,8 @@ f() -> int = pos_fn(x: 1, y: 2);
             .diags
             .as_slice()
             .iter()
-            .any(|d| d.code == E_NO_MATCHING_OVERLOAD),
-        "labeling a positional param must be rejected"
+            .any(|d| d.code == zed_check::E_POSITIONAL_AFTER_NAMED),
+        "positional arg after named arg must be rejected"
     );
 
     let bad_label_order = check(

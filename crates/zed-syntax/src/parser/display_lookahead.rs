@@ -115,16 +115,12 @@ impl Parser<'_> {
     }
 
     /// Returns `true` when `tokens[open..=close]` matches a `Param` list
-    /// (`()` or comma-separated `[positional] ident [: Type] [= Expr]` or
+    /// (`()` or comma-separated `ident [: Type] [= Expr]` or
     /// tuple-destructuring `(Target, Target, ...) [: Type]` items).
     pub(super) fn looks_like_param_list_at(&self, open: usize, close: usize) -> bool {
         let mut i = open + 1;
         while i < close {
-            let is_positional = self.kind_at(i) == Some(TokenKind::Kw(Keyword::Positional));
-            if is_positional {
-                i += 1;
-            }
-            let is_tuple_param = !is_positional && self.kind_at(i) == Some(TokenKind::LParen);
+            let is_tuple_param = self.kind_at(i) == Some(TokenKind::LParen);
             if is_tuple_param {
                 let Some(inner_close) = self
                     .find_matching_paren(i)

@@ -185,7 +185,7 @@ pub(crate) fn push_ty_eq(
             work.push(EqTask::Type(*t1, *t2));
             p1.iter().zip(p2).all(|(x, y)| {
                 work.push(EqTask::Type(x.ty, y.ty));
-                x.positional == y.positional && x.name == y.name
+                x.name == y.name
             })
         }
         _ => false,

@@ -314,7 +314,6 @@ impl CanonFmt<'_> {
 
     fn expand_lambda(&mut self, id: ExprId, params: &[Param], body: ExprId) {
         if let [p] = params
-            && !p.positional
             && p.ty.is_none()
             && p.default.is_none()
             && self.arena.expr_param_pat(id, 0).is_none()

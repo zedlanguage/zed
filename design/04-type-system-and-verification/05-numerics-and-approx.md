@@ -99,7 +99,7 @@ The boolean facet `inexact(b)` (`inexact()` short for `inexact(true)`) is a stri
 
 ```zed
 // General non-matmul fast approximation (verified <= 1e-4 relative error on [-10.0, 10.0]):
-sigmoidApprox(positional x: f32[-10.0..=10.0]) -> f32 = @approx(relErr: 1e-4) 1.0f32 / (1.0f32 + exp(-x));
+sigmoidApprox(x: f32[-10.0..=10.0]) -> f32 = @approx(relErr: 1e-4) 1.0f32 / (1.0f32 + exp(-x));
 
 // Provably overflow-free auto-integerization to Q-format fixed-point:
 biquadStep(x: f32[-1.0..=1.0], a1: f32[-2.0..=2.0], s1: f32[-4.0..=4.0]) -> f32 = @approx(
@@ -308,13 +308,13 @@ Every `f16` and `bf16` operation must produce exact IEEE bit-identity **includin
 type Rgb   = [f32; 3];
 type Batch = [f32; n: _, h: 224, w: 224, c: 3] with layout(n, h, w, c);
 
-matmul(positional a: (r1 -> ... -> rp -> c -> T), positional b: (c -> k1 -> ... -> kq -> T))
+matmul(a: (r1 -> ... -> rp -> c -> T), b: (c -> k1 -> ... -> kq -> T))
   -> (r1 -> ... -> rp -> k1 -> ... -> kq -> T);
 // Conjugates first arg; Frobenius inner product for k >= 2.
-dot(positional u: [T; d1, ..., dk], positional v: [T; d1, ..., dk]) -> T;
-norm(positional u: [T; d1, ..., dk]) -> T;                                  // sqrt(re(dot(u, u)))
-cross(positional u: [T; 3], positional v: [T; 3]) -> [T; 3];               // (quat(0, u) * quat(0, v)).im
-cross(positional u: [T; 7], positional v: [T; 7]) -> [T; 7];               // (oct(0, u) * oct(0, v)).im
+dot(u: [T; d1, ..., dk], v: [T; d1, ..., dk]) -> T;
+norm(u: [T; d1, ..., dk]) -> T;                                  // sqrt(re(dot(u, u)))
+cross(u: [T; 3], v: [T; 3]) -> [T; 3];               // (quat(0, u) * quat(0, v)).im
+cross(u: [T; 7], v: [T; 7]) -> [T; 7];               // (oct(0, u) * oct(0, v)).im
 ```
 
 - **Exact dimension matching:** Exact morphism domains are invariant under subtyping, so `matmul` dimension mismatches are static type errors (never silent inner joins). Affine sizes (`n + m`) are decided by `zed-domains`; nonlinear sizes (`n * m`) generate proof obligations.

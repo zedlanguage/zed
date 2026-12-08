@@ -239,7 +239,6 @@ fn seed_top_fn_sigs(env: &mut TypeEnv, inputs: &CheckInputs<'_>, top_decls: &[De
                 let p_ast = p_idx.and_then(|idx| ast_params.get(idx));
                 ParamSig {
                     name: p_ast.map_or(name, |p| p.name),
-                    positional: p_ast.is_none_or(|p| p.positional),
                     ty,
                     has_default: p_ast.is_some_and(|p| p.default.is_some()),
                     span: p_ast.map_or(span, |p| p.span),

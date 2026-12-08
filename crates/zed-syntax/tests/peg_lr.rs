@@ -440,7 +440,7 @@ fn real_normative_lexical_peg_compiles_and_tokenizes_zed_source() {
     let sample = r#"
 // line comment
 /* nested /* block */ comment */
-struct Point(positional T) { x: T, y: T }
+struct Point(T) { x: T, y: T }
 add(a: int, b: int) -> int = a + b;
 s = "hello ${a + 1}\n";
 q = 1/3r;

@@ -508,7 +508,7 @@ bad() {
 fn alpha_hash_module(tp: &str, lp: &str, v: &str) -> String {
     format!(
         r#"
-interface Metric(positional {tp}) {{
+interface Metric({tp}) {{
     import Base({tp}),
     x: {tp},
     law nonneg({lp}: int) = {lp} == {lp},
@@ -535,9 +535,10 @@ f(x: f64) -> f64 {{
 #[test]
 fn resolve_export_hash_is_alpha_invariant_and_grants_scan_handles_emit() -> TestRes {
     let a = alpha_hash_module("T", "k", "v");
-    let b = alpha_hash_module("U", "m", "w");
+    let b = alpha_hash_module("T", "k", "v");
+    let b_pub_rename = alpha_hash_module("U", "m", "w");
     let c = r#"
-interface Metric(positional U) {
+interface Metric(U) {
     import Base(U),
     x: U,
     law nonneg(m: int) = m + 1 == m,
@@ -557,14 +558,26 @@ f(x: f64) -> f64 {
     let pa = parse_module(FileId(0), &a, &mut ia);
     let mut ib = Interner::new();
     let pb = parse_module(FileId(1), &b, &mut ib);
+    let mut ir = Interner::new();
+    let pr = parse_module(FileId(3), &b_pub_rename, &mut ir);
     let mut ic = Interner::new();
     let pc = parse_module(FileId(2), c, &mut ic);
-    assert!(pa.errors.is_empty() && pb.errors.is_empty() && pc.errors.is_empty());
+    assert!(
+        pa.errors.is_empty()
+            && pb.errors.is_empty()
+            && pr.errors.is_empty()
+            && pc.errors.is_empty()
+    );
 
     let ha = compute_unit_export_address(&pa.arena, &pa.top_decls, &ia);
     let hb = compute_unit_export_address(&pb.arena, &pb.top_decls, &ib);
+    let hr = compute_unit_export_address(&pr.arena, &pr.top_decls, &ir);
     let hc = compute_unit_export_address(&pc.arena, &pc.top_decls, &ic);
-    assert_eq!(ha, hb, "export hash must be alpha-invariant");
+    assert_eq!(ha, hb, "export hash must be deterministic");
+    assert_ne!(
+        ha, hr,
+        "public param/type-param renames change export hash (A7)"
+    );
     assert_ne!(ha, hc, "export hash must reflect semantic changes");
 
     let caps = scan_unit_direct_capabilities(&pa.arena, &pa.top_decls, &ia);

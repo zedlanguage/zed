@@ -166,7 +166,6 @@ impl Parser<'_> {
             let body = self.parse_lambda_body();
             let span = start.merge(self.prev_span());
             let param = Param {
-                positional: false,
                 name: sym,
                 ty: None,
                 default: None,

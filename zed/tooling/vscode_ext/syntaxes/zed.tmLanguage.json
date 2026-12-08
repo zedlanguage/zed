@@ -150,7 +150,7 @@
         },
         {
           "name": "keyword.other.zed",
-          "match": "\\b(matching|asc|desc|as|into|not|is|positional|with|without|this|unordered|div|mod)\\b"
+          "match": "\\b(matching|asc|desc|as|into|not|is|with|without|this|unordered|div|mod)\\b"
         },
         {
           "name": "constant.language.boolean.zed",

@@ -354,7 +354,7 @@ fn t07_structured_sections_validation_bogus_params_tparams_fields() -> TestRes {
         ///\n\
         /// ## Fields\n\
         /// - [missing_f]: wrong field.\n\
-        struct Boxed(positional T) { inner: T }\n";
+        struct Boxed(T) { inner: T }\n";
     let m = extract_doc_module_source("p", "bad", "bad.zed", bad_src, DocSiteConfig::default())?;
     let ws = DocWorkspace::from_modules(vec![m]);
     let (_checked, issues) = validate_workspace_links_and_sections(&ws);
@@ -467,7 +467,7 @@ fn t08_whole_codebase_multi_package_site_build_and_byte_determinism() -> TestRes
 #[test]
 fn t09_visibility_doc_hidden_private_interfaces_laws_and_inline_fields() -> TestRes {
     let src = "/// Public algebraic interface.\n\
-        interface Monoid(positional T) {\n\
+        interface Monoid(T) {\n\
             /// Identity element.\n\
             empty: T,\n\
             /// Associativity law.\n\
@@ -605,13 +605,13 @@ const KITCHEN_SINK_SRC: &str = "//! Kitchen-sink module.\n\
     /// // trailing comment\n\
     /// 1 + 2\n\
     /// ```\n\
-    local struct Box(positional T, U) {\n\
+    local struct Box(T, U) {\n\
         /// Primary field.\n\
         val: int = 7,\n\
         local hidden: int = 1,\n\
     }\n\
     /// Local fn with [a].\n\
-    local fn_opt(positional a: int = 1, b: int = 2) -> int | #bad = a + b;\n\
+    local fn_opt(a: int = 1, b: int = 2) -> int | #bad = a + b;\n\
     /// Interface with import.\n\
     interface Ord {\n\
         import Eq,\n\

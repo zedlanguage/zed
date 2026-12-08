@@ -83,8 +83,8 @@ fn recursive_type_and_struct_mu_lowering_and_field_wise_splitting() -> TestRes {
 type Tree = #leaf(int) | #node(Tree, Tree);
 type EvenList = #nil | #even(int, OddList);
 type OddList = #odd(int, EvenList);
-type BoxList(positional A) = #nil | #cons(A, BoxList(A));
-type Opt(positional T) = T | #none;
+type BoxList(A) = #nil | #cons(A, BoxList(A));
+type Opt(T) = T | #none;
 
 struct Meta { label: Utf8String, weight: int }
 struct Node {
@@ -104,7 +104,7 @@ struct StmtRec {
     expr: ExprRec,
 }
 
-struct BoxNode(positional T) {
+struct BoxNode(T) {
     val: T,
     kids: [BoxNode(T)],
 }
@@ -272,15 +272,15 @@ fn invalid_recursive_types_rejected_with_structured_diagnostics() -> TestRes {
         ("type BadU = BadU | int;", E_REC_NON_CONTRACTIVE),
         ("type A = B;\ntype B = A;", E_REC_NON_CONTRACTIVE),
         (
-            "type Nest(positional A) = #leaf(A) | #node(Nest((A, A)));",
+            "type Nest(A) = #leaf(A) | #node(Nest((A, A)));",
             E_REC_NON_REGULAR,
         ),
         (
-            "type Deep(positional A) = #z(A) | #s(Deep(Deep(A)));",
+            "type Deep(A) = #z(A) | #s(Deep(Deep(A)));",
             E_REC_NON_REGULAR,
         ),
         (
-            "struct BadBox(positional A) { next: [BadBox((A, A))] }",
+            "struct BadBox(A) { next: [BadBox((A, A))] }",
             E_REC_NON_REGULAR,
         ),
         ("type BadNot = !BadNot;", E_REC_NON_CONTRACTIVE),
@@ -309,9 +309,9 @@ fn invalid_recursive_types_rejected_with_structured_diagnostics() -> TestRes {
     // Round-2 Finding 2: nested recursive apps inside Array/Tuple MUST emit
     // `E_REC_NON_REGULAR` with ZERO spurious `E_UNKNOWN_TYPE`.
     let nested_non_reg_cases = [
-        "type NestArr(positional A) = #nil | #cons(A, NestArr([NestArr(A)]));",
-        "struct NestStruct(positional A) { next: #nil | NestStruct([NestStruct(A)]) }",
-        "type NestTup(positional A) = #nil | #cons(A, NestTup((int, NestTup(A))));",
+        "type NestArr(A) = #nil | #cons(A, NestArr([NestArr(A)]));",
+        "struct NestStruct(A) { next: #nil | NestStruct([NestStruct(A)]) }",
+        "type NestTup(A) = #nil | #cons(A, NestTup((int, NestTup(A))));",
     ];
     for src in nested_non_reg_cases {
         let (_, _, _, typed) = check(src);

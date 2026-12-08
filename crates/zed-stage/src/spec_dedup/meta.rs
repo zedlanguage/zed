@@ -366,7 +366,6 @@ mod tests {
         let t_fn = ast.alloc_type(
             AstType::Arrow {
                 params: vec![ArrowParam {
-                    positional: false,
                     name: None,
                     ty: t_app,
                 }],

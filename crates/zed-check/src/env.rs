@@ -33,8 +33,6 @@ use crate::{
 pub struct ParamSig {
     /// Interned parameter name.
     pub name: SymId,
-    /// True when declared `positional`.
-    pub positional: bool,
     /// Lowered semantic parameter type.
     pub ty: TypeId,
     /// True when a default value expression was supplied on the parameter.
@@ -80,6 +78,7 @@ pub struct TypedUnit {
     pub structs: FastHashMap<DefId, StructInfo>,
     pub(crate) ctor_arg_bubbles: FastHashMap<(ExprId, SymId), AtomBubblePolicy>,
     pub(crate) call_arg_bubbles: FastHashMap<ExprId, Vec<AtomBubblePolicy>>,
+    pub(crate) indirect_call_arg_order: FastHashMap<ExprId, Vec<usize>>,
     pub(crate) interp_holes: FastHashMap<ExprId, Vec<InterpHolePlan>>,
     pub(crate) pat_guard_plans: FastHashMap<PatId, PatGuardPlan>,
     pub(crate) coll_ops: FastHashMap<ExprId, CollectionOp>,
@@ -142,6 +141,14 @@ impl TypedUnit {
     #[must_use]
     pub fn call_arg_bubbles(&self, call_id: ExprId) -> Option<&[AtomBubblePolicy]> {
         self.call_arg_bubbles.get(&call_id).map(Vec::as_slice)
+    }
+
+    /// Returns written-arg-index -> formal-slot permutation for reordered indirect/builtin calls.
+    #[must_use]
+    pub fn indirect_call_arg_order(&self, call_id: ExprId) -> Option<&[usize]> {
+        self.indirect_call_arg_order
+            .get(&call_id)
+            .map(Vec::as_slice)
     }
 
     /// Returns the semantic [`TypeId`] assigned to `expr`, if any.
@@ -239,6 +246,7 @@ pub struct TypeEnv {
     pub(crate) struct_field_refined:
         FastHashMap<(DefId, SymId), crate::where_refine::ExtraRefinement>,
     pub(crate) bind_refined: FastHashMap<Span, crate::where_refine::ExtraRefinement>,
+    pub(crate) arrow_shapes: crate::arrow_names::ArrowShapeTable,
     pub(crate) active_fn_def: Option<DefId>,
     /// `O(1)` lookup from `(name, span)` to resolver-allocated `Param`/`Local` `DefId`.
     pub binder_defs: FastHashMap<(SymId, Span), DefId>,
@@ -340,6 +348,7 @@ impl TypeEnv {
             fn_ret_refined: FastHashMap::default(),
             struct_field_refined: FastHashMap::default(),
             bind_refined: FastHashMap::default(),
+            arrow_shapes: crate::arrow_names::ArrowShapeTable::new(interner.intern("_")),
             active_fn_def: None,
             binder_defs: FastHashMap::default(),
             scope_syms: FastHashMap::default(),
@@ -439,6 +448,7 @@ impl TypeEnv {
             structs: self.struct_defs,
             ctor_arg_bubbles: self.ctor_arg_bubbles,
             call_arg_bubbles: self.call_arg_bubbles,
+            indirect_call_arg_order: self.arrow_shapes.indirect_call_arg_order,
             interp_holes: self.interp_holes,
             pat_guard_plans: self.pat_guard_plans,
             coll_ops: self.coll_ops,

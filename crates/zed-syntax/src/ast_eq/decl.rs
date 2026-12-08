@@ -11,11 +11,7 @@ use super::{AstMismatch, EqCtx, EqTask, mismatch};
 
 impl EqCtx<'_> {
     pub(super) fn push_type_param_decls(&self, p1: &[TypeParamDecl], p2: &[TypeParamDecl]) -> bool {
-        p1.len() == p2.len()
-            && p1
-                .iter()
-                .zip(p2)
-                .all(|(x, y)| x.positional == y.positional && self.sym_eq(x.name, y.name))
+        p1.len() == p2.len() && p1.iter().zip(p2).all(|(x, y)| self.sym_eq(x.name, y.name))
     }
 
     fn push_decl_annot(
@@ -73,8 +69,7 @@ impl EqCtx<'_> {
         }
         for (i, (x, y)) in p1.iter().zip(p2).enumerate() {
             let idx = u32::try_from(i).unwrap_or(u32::MAX);
-            if x.positional != y.positional
-                || !self.sym_eq(x.name, y.name)
+            if !self.sym_eq(x.name, y.name)
                 || !self.push_opt_pat(
                     self.a.decl_param_pat(d1, idx),
                     self.b.decl_param_pat(d2, idx),
@@ -100,8 +95,7 @@ impl EqCtx<'_> {
         }
         for (i, (x, y)) in p1.iter().zip(p2).enumerate() {
             let idx = u32::try_from(i).unwrap_or(u32::MAX);
-            if x.positional != y.positional
-                || !self.sym_eq(x.name, y.name)
+            if !self.sym_eq(x.name, y.name)
                 || !self.push_opt_pat(
                     self.a.expr_param_pat(e1, idx),
                     self.b.expr_param_pat(e2, idx),

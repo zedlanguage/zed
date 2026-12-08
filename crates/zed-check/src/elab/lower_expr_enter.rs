@@ -125,7 +125,7 @@ fn enter_op_or_coll_expr(
         return enter_r3_join(ctx, plan, expr, fact, span, work);
     }
     if let Some(plan) = ctx.typed.scan_plan(eid).cloned() {
-        return enter_r3_scan(ctx, plan, expr, fact, span, work);
+        return enter_r3_scan(ctx, eid, plan, expr, fact, span, work);
     }
     if let Some(cop) = ctx.typed.coll_op(eid) {
         return enter_coll_op(ctx, eid, cop, expr, fact, span, work);

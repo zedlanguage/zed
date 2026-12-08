@@ -103,11 +103,9 @@ pub enum Stmt {
     Error,
 }
 
-/// Type parameter on a `struct` or `type` declaration (`positional A` or `A`).
+/// Type parameter on a `struct` or `type` declaration (`A`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TypeParamDecl {
-    /// Preserves `positional` modifier.
-    pub positional: bool,
     /// Type parameter name.
     pub name: SymId,
     /// Span covering the type parameter.

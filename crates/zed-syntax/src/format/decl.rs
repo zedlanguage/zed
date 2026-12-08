@@ -209,9 +209,6 @@ impl Fmt<'_> {
             if i > 0 {
                 self.push_str(", ");
             }
-            if p.positional {
-                self.push_str("positional ");
-            }
             self.push_sym(p.name);
         }
         self.push_char(')');

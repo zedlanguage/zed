@@ -86,18 +86,25 @@ demand-driven recomputation purely by cost without altering program meaning.
 
 **Normative.**
 
-1. **Positional vs named parameters:** A parameter declared `positional x: T`
-   must be passed by position; any other parameter must be passed by name
-   (`name: expr`).
-2. **Single-parameter rule:** A function with exactly **one** parameter may be
-   called either positionally (`f(v)`) or by its parameter name (`f(x: v)`).
-   Because callers may name that single parameter, renaming it changes the
-   unit's public interface content address (see
+1. **Universal positional and named calls:** Every function, method, and lambda
+   parameter may be passed positionally, by parameter name (`name: expr`) in
+   any order, or as a positional prefix followed by a named suffix (no
+   positional argument may follow a named argument; `E_POSITIONAL_AFTER_NAMED`).
+   Because callers may name any public parameter, renaming any public parameter
+   changes the unit's public interface content address (see
    [Section 6.11](./06-ports-capabilities-and-units.md#611-compilation-units-imports-and-content-address-pins)).
+2. **Arrow type parameter names:** Arrow types are either all-named
+   (`(a: T, b: U) -> R`, allowing `_` wildcard slots) or all-unnamed
+   (`(T, U) -> R`); half-named arrows are rejected (`E_HALF_NAMED_ARROW`).
+   Subtyping stays purely structural on underlying arrow types, while an
+   orthogonal check rejects overlapping misaligned parameter names
+   (`E_PARAM_NAME_OVERLAP_MISMATCH`).
 3. **Callee-places-arguments:** Named arguments may be written in any order at
-   the call site; the callee binds each name to its declared slot. Trailing
-   ellipsis (`f(a: 1, ...)`) performs partial application / currying on the
-   omitted parameters.
+   the call site; the callee evaluates caller arguments in strict written order
+   and binds each name to its declared slot. Trailing ellipsis (`f(a: 1, ...)`)
+   performs partial application / currying on the omitted parameters.
+   Struct constructors (`Point(x: 1, y: 2)`) remain strictly named-only
+   (`E_POSITIONAL_CTOR`).
 4. **Uniform Function Call Syntax (UFCS):** `x.f(args...)` resolves to
    `f(x, args...)` when `x` has no field `f` (or invokes a method `T.f`), giving
    a single left-to-right pipeline notation for fields, methods, and functions.

@@ -262,13 +262,13 @@ fn step_finish_op(env: &mut TypeEnv, inputs: &CheckInputs<'_>, step: Step, vals:
             )
         }
         Step::FinishTuple { id, count } | Step::FinishArray { id, count } => {
-            let is_array = matches!(step, Step::FinishArray { .. });
             let start = vals.len().saturating_sub(count);
             let items: Vec<TypeId> = vals.drain(start..).collect();
-            let res = if is_array {
+            let res = if matches!(step, Step::FinishArray { .. }) {
                 let elem = env.arena.union(items);
                 env.arena.array_exact_len(elem, count)
             } else {
+                crate::arrow_names::extract::finish_tuple_shape(env, inputs, id);
                 env.arena.tuple(items)
             };
             (id, res)
@@ -330,7 +330,7 @@ fn enter_expr(
         Expr::Display(d) => return enter_display_expr(env, inputs, id, d, mode, work, vals),
         e if enter_facet_expr(env, inputs, id, e, work, vals) => return,
         e if is_any_synth_expr(e) => env.arena.any,
-        _ if !enter_op_or_coll(inputs, id, expr, span, work) => {
+        _ if !enter_op_or_coll(env, inputs, id, expr, span, work) => {
             return enter_ctrl_or_call(env, inputs, id, expr, mode, span, work);
         }
         _ => return,
@@ -339,6 +339,7 @@ fn enter_expr(
 }
 
 fn enter_op_or_coll(
+    env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     id: ExprId,
     expr: &Expr,
@@ -399,8 +400,11 @@ fn enter_op_or_coll(
             }
         }
         Expr::Tuple(items) | Expr::Array(items) => {
-            let count = items.len();
-            work.push(if matches!(expr, Expr::Array(_)) {
+            let (count, is_arr) = (items.len(), matches!(expr, Expr::Array(_)));
+            if !is_arr {
+                crate::arrow_names::extract::enter_tuple_shapes(env, id, items);
+            }
+            work.push(if is_arr {
                 Step::FinishArray { id, count }
             } else {
                 Step::FinishTuple { id, count }

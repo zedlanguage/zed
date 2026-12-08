@@ -230,7 +230,13 @@ fn parse_scan_call_args(
     let (init_arg, step_arg, step_expr_idx) = if is_one_arg {
         (None, rest[0], 0usize)
     } else {
-        (Some(rest[0]), rest[1], 1usize)
+        let perm = env
+            .arrow_shapes
+            .indirect_call_arg_order
+            .get(&site.call_id)
+            .map(Vec::as_slice);
+        let idx = crate::elab::call_reorder::written_index_for_slot(perm, 1);
+        (Some(rest[0]), rest[1], idx)
     };
     let step_expr = arg_exprs.get(step_expr_idx).copied();
     let (strategy_override, strategy_span) = if rest.len() == 3 {

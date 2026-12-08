@@ -799,7 +799,6 @@ use_write(x: int) -> int { write(x) }
         sp,
     );
     let mk_param = |name, ty| zed_syntax::ast::Param {
-        positional: false,
         name,
         ty: Some(ty),
         default: None,

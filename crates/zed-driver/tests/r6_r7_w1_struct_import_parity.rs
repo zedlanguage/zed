@@ -100,7 +100,7 @@ main() -> (int, int, int) = {
     assert_four_way_exact(
         "r6_r7_u6_lambda_positional_parity",
         src,
-        "tuple:(int:12,int:34,int:21)",
+        "tuple:(int:21,int:43,int:21)",
     )
 }
 

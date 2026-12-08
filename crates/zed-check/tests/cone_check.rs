@@ -104,7 +104,6 @@ fn frontier_discovers_singleton_static_guard_and_pure_call_redex() {
             name: inc_name,
             params: vec![ParamSig {
                 name: n_name,
-                positional: true,
                 ty: int_ty,
                 has_default: false,
                 span: Span::synthetic(),
@@ -463,14 +462,12 @@ fn cone_walks_set_and_map_displays_and_punned_resolutions() {
             params: vec![
                 zed_check::ParamSig {
                     name: k_sym,
-                    positional: false,
                     ty: int_ty,
                     has_default: false,
                     span: zed_span::Span::synthetic(),
                 },
                 zed_check::ParamSig {
                     name: m_sym,
-                    positional: false,
                     ty: int_ty,
                     has_default: false,
                     span: zed_span::Span::synthetic(),

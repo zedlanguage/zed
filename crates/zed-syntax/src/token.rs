@@ -5,7 +5,7 @@ use zed_span::Span;
 
 pub use crate::error::SyntaxError;
 
-/// All 37 reserved keywords defined by `zed/grammar/lexical.peg`.
+/// All 36 reserved keywords defined by `zed/grammar/lexical.peg`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Keyword {
     /// `as`
@@ -56,8 +56,6 @@ pub enum Keyword {
     Mod,
     /// `not`
     Not,
-    /// `positional`
-    Positional,
     /// `proof`
     Proof,
     /// `return`
@@ -113,7 +111,6 @@ impl Keyword {
             "matching" => Some(Self::Matching),
             "mod" => Some(Self::Mod),
             "not" => Some(Self::Not),
-            "positional" => Some(Self::Positional),
             "proof" => Some(Self::Proof),
             "return" => Some(Self::Return),
             "struct" => Some(Self::Struct),
@@ -158,7 +155,6 @@ impl Keyword {
             Self::Matching => "matching",
             Self::Mod => "mod",
             Self::Not => "not",
-            Self::Positional => "positional",
             Self::Proof => "proof",
             Self::Return => "return",
             Self::Struct => "struct",

@@ -28,7 +28,7 @@ fn generate_valid_program(n: usize) -> String {
     for i in 0..n {
         let _ = writeln!(
             out,
-            "struct S{i}(positional A) {{ x: int[0..=255] = {i}, y: A }}\n\
+            "struct S{i}(A) {{ x: int[0..=255] = {i}, y: A }}\n\
              f{i}(a: int, b: int = 1) -> int {{\n  \
                v = (a + b) * 2 - {i};\n  \
                r = if v > 0 {{ v ~combine~ (a + 1) }} else {{ 0 }};\n  \

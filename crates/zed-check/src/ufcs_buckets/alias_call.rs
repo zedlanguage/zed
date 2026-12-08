@@ -75,6 +75,12 @@ pub(crate) fn try_finish_alias_call(
         span: *span,
     };
     let final_ty = dispatch_alias_call(env, inputs, site, set_id, &resolved_args);
+    crate::arrow_names::expr_shapes::check_selected_call_arrow_shapes(
+        env,
+        inputs,
+        *id,
+        &resolved_args,
+    );
     record(env, *id, final_ty, vals);
     true
 }
@@ -86,6 +92,9 @@ fn dispatch_alias_call(
     set_id: OverloadSetId,
     args: &[ResolvedCallArg],
 ) -> TypeId {
+    if !crate::arrow_names::slots::validate_call_arg_order(env, inputs.interner, args) {
+        return env.arena.never;
+    }
     let exp_params = alias_expected_params(env, site.callee_ty);
     let Some(ep) = exp_params.as_deref() else {
         return resolve_overload_set_by_id(env, inputs, site, set_id, args);

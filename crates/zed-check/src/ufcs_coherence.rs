@@ -157,6 +157,16 @@ fn check_positional_pair(
         if identical && sa.params.len() != sb.params.len() {
             continue;
         }
+        // Under A7, overloads with distinct unordered parameter name sets at
+        // shared arity `k` are distinguishable via named calls (ambiguous
+        // positional calls are rejected at the call site with `E_AMBIGUOUS_OVERLOAD`).
+        let mut na: Vec<SymId> = sa.params[..k].iter().map(|p| p.name).collect();
+        let mut nb: Vec<SymId> = sb.params[..k].iter().map(|p| p.name).collect();
+        na.sort_unstable();
+        nb.sort_unstable();
+        if na != nb {
+            continue;
+        }
         let da = spec_cache.arity_dom(&mut env.arena, sigs, i, k);
         let db = spec_cache.arity_dom(&mut env.arena, sigs, j, k);
         let overlap = env.arena.inter([da, db]);
@@ -199,7 +209,7 @@ fn check_reordered_named_overloads(
 ) {
     let mut by_name_set: FastHashMap<Vec<SymId>, Vec<(usize, Vec<SymId>)>> = FastHashMap::default();
     for (idx, sig) in sigs.iter().enumerate() {
-        if sig.params.len() < 2 || sig.params.iter().any(|p| p.positional) {
+        if sig.params.len() < 2 {
             continue;
         }
         let ordered: Vec<SymId> = sig.params.iter().map(|p| p.name).collect();

@@ -665,7 +665,7 @@
         },
         {
           "name": "storage.modifier.zed",
-          "match": "\\b(?:local|positional)\\b(?!')"
+          "match": "\\blocal\\b(?!')"
         },
         {
           "name": "keyword.declaration.zed",

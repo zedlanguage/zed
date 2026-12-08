@@ -136,7 +136,7 @@ type Alias = int[0..=9] | [int] | (int, bool) | { k: int } | #ok | (int -> int) 
 pub_val: int = 7;
 pub_fn(k: int = 1) -> int = k;
 sig_only: int;
-calc(positional a: int, positional b: int) -> int {
+calc(a: int, b: int) -> int {
     local sub(k: int) -> int = k;
     a.stdout <- 1;
     top_port::out <- 2;
@@ -164,18 +164,18 @@ calc(positional a: int, positional b: int) -> int {
 "#;
     let equiv = r#"
 // Moved comments and reordered declarations!
-calc(positional first: int, positional second: int) -> int {
+calc(a: int, b: int) -> int {
     local sub2(j: int) -> int = j;
-    first.stdout <- 1;
+    a.stdout <- 1;
     top_port::out <- 2;
     sub2(1);
     typed_w: int = pub_val + pub_fn(k: 2);
-    renamed_local = renamed_helper(first) + second + typed_w + first.read() + first?.tag + first::size;
+    renamed_local = renamed_helper(a) + b + typed_w + a.read() + a?.tag + a::size;
     arr2 = [renamed_local, 2];
     tup2 = (arr2[0], 1.5, 3r, "s", true, #ok, -renamed_local, renamed_local is int, 0..=renamed_local, (+));
-    rec2 = { k: tup2, m: first ~renamed_helper~ second, p: first ~pub_fn~ second };
+    rec2 = { k: tup2, m: a ~renamed_helper~ b, p: a ~pub_fn~ b };
     upd2 = rec2 with { k = tup2 };
-    lam2 = w -> w + 1;
+    lam2 = z -> z + 1;
     res2 = match [renamed_local] {
         [h2, ..r2] where h2 > 0 -> lam2(h2),
         Point(x:, tag: t2) -> t2,
@@ -221,8 +221,8 @@ local renamed_helper(z: int) -> int = z + 1;
     let (h_named1, _) = hash_src("f(a: int, b: int) -> int = a + b;\n");
     let (h_named2, _) = hash_src("f(x: int, b: int) -> int = x + b;\n");
     assert_ne!(h_named1, h_named2);
-    let (h_one1, _) = hash_src("g(positional x: int) -> int = x;\n");
-    let (h_one2, _) = hash_src("g(positional y: int) -> int = y;\n");
+    let (h_one1, _) = hash_src("g(x: int) -> int = x;\n");
+    let (h_one2, _) = hash_src("g(y: int) -> int = y;\n");
     assert_ne!(h_one1, h_one2);
 
     // Nested block-scoped imports across if/match/else/lambda/for/bind/return.
@@ -364,8 +364,8 @@ fn covers_export_hash_extended_ast_types_patterns_and_errors() {
 
     let mut interner = StringInterner::new();
     let src = r#"
-local op_mix(positional a: int, positional b: int) -> int = a + b;
-struct Base(positional T) { x: T }
+local op_mix(a: int, b: int) -> int = a + b;
+struct Base(T) { x: T }
 struct Derived { import Base(int), y: int = 1 }
 type Wrapped = Base(int);
 type NumRange = int[0..=10];
@@ -404,8 +404,8 @@ _ = print("wild-bind");
 
     // Rename local infix helper & match binders — export digest must stay identical.
     let src_renamed = r#"
-local helper_renamed(positional p: int, positional q: int) -> int = p + q;
-struct Base(positional T) { x: T }
+local helper_renamed(a: int, b: int) -> int = a + b;
+struct Base(T) { x: T }
 struct Derived { import Base(int), y: int = 1 }
 type Wrapped = Base(int);
 type NumRange = int[0..=10];

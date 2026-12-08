@@ -1,7 +1,7 @@
 //! Regular parameterized `.map(Param: f, ...)` checking (`design/04-01 §5.3`).
 //!
-//! Enforces strictly named parameter callbacks (even when a type parameter is
-//! declared `positional`), verifies strictly positive value-position
+//! Enforces named parameter callbacks for each mapped type parameter,
+//! verifies strictly positive value-position
 //! occurrences of every mapped type parameter via [`super::value_pos`],
 //! synthesizes the canonical transformed `Mu` or structural result type
 //! `Name(Y1, ..., Yn)`, and records automatic functor identity, composition,
@@ -387,7 +387,6 @@ fn check_single_map_callback(
     let transform = RecMapParamTransform {
         param_name: m.param_decl.name,
         param_def: m.param_def,
-        was_positional: m.param_decl.positional,
         src_ty,
         dst_ty,
         is_identity,

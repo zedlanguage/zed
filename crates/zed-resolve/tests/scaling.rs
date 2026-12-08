@@ -147,7 +147,6 @@ fn bench_deep_lexical_nesting_and_shadowing() -> Result<(), BenchError> {
                 );
             }
             let mk_param = |name| Param {
-                positional: false,
                 name,
                 ty: None,
                 default: None,
@@ -573,7 +572,6 @@ fn bench_nested_local_decl_reads() -> Result<(), BenchError> {
                     local: false,
                     name: root_sym,
                     params: vec![Param {
-                        positional: false,
                         name: x_sym,
                         ty: None,
                         default: None,

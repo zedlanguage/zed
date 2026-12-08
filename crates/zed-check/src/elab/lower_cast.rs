@@ -289,14 +289,12 @@ mod tests {
                 name: a_sym,
                 ty: None,
                 default: None,
-                positional: false,
                 span: sp,
             },
             zed_syntax::ast::Param {
                 name: b_sym,
                 ty: None,
                 default: None,
-                positional: false,
                 span: sp,
             },
         ];

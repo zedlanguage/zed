@@ -29,9 +29,6 @@ impl CanonFmt<'_> {
                 self.push_char(',');
                 self.push_line();
             }
-            if p.positional {
-                self.push_static("positional ");
-            }
             self.push_sym(p.name);
         }
         self.push_trailing_comma();
@@ -93,9 +90,6 @@ impl CanonFmt<'_> {
                 if let Some(pat) = pat_at(self.arena, idx) {
                     self.push_pat(pat);
                 } else {
-                    if p.positional {
-                        self.push_static("positional ");
-                    }
                     self.push_sym(p.name);
                 }
                 if let Some(ty) = p.ty {

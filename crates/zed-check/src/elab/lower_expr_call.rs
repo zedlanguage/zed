@@ -104,14 +104,15 @@ pub(crate) fn enter_selected_call(
         return Ok(());
     }
     if let Some(&callee_val) = ctx.def_values.get(&def_id) {
-        let kind = CallFinishKind::LocalClosure(callee_val);
         if let Some(params) = ctx.local_fn_params.get(&def_id).cloned() {
+            let k = CallFinishKind::LocalClosure(callee_val, false);
             enter_zir_two_phase_call(
-                ctx, call_id, kind, params, false, arg_offset, receiver, args, ret_fact, span, work,
+                ctx, call_id, k, params, false, arg_offset, receiver, args, ret_fact, span, work,
             );
         } else {
+            let k = CallFinishKind::LocalClosure(callee_val, true);
             let ordered = raw_arg_sources(call_id, arg_offset, args);
-            push_selected_call(ctx, call_id, kind, ordered, ret_fact, span, work);
+            push_selected_call(ctx, call_id, k, ordered, ret_fact, span, work);
         }
         return Ok(());
     }
@@ -262,21 +263,20 @@ pub(crate) fn finish_call_with_args(
     let out_res: Result<ValueId, ElabError> = match kind {
         CallFinishKind::Direct(fid) => {
             emit_guarded_call(ctx, &args, bubbles, &ret_fact, span, &mut |c| {
-                Ok(c.emit_apply(
-                    c.cur_region,
-                    ApplyTarget::Direct(fid),
-                    &args,
-                    &ret_fact,
-                    span,
-                ))
+                let target = ApplyTarget::Direct(fid);
+                Ok(c.emit_apply(c.cur_region, target, &args, &ret_fact, span))
             })
         }
-        CallFinishKind::LocalClosure(callee) => {
-            emit_indirect_call(ctx, callee, &args, bubbles, &ret_fact, span)
+        CallFinishKind::LocalClosure(callee, use_perm) => {
+            let perm = use_perm
+                .then_some(ctx.typed.indirect_call_arg_order(call_id))
+                .flatten();
+            emit_indirect_call(ctx, callee, &args, perm, bubbles, &ret_fact, span)
         }
         CallFinishKind::Indirect => {
             let callee = pop_val(vals);
-            emit_indirect_call(ctx, callee, &args, bubbles, &ret_fact, span)
+            let perm = ctx.typed.indirect_call_arg_order(call_id);
+            emit_indirect_call(ctx, callee, &args, perm, bubbles, &ret_fact, span)
         }
         CallFinishKind::TargetHasIntrinsic(id) => Ok(ctx.emit_prim(
             ctx.cur_region,
@@ -314,14 +314,18 @@ fn emit_indirect_call(
     ctx: &mut ZirLowerer<'_>,
     callee: ValueId,
     args: &[ValueId],
+    perm: Option<&[usize]>,
     bubbles: Option<&[AtomBubblePolicy]>,
     ret_fact: &EdgeFact,
     span: Span,
 ) -> Result<ValueId, ElabError> {
-    emit_guarded_call(ctx, args, bubbles, ret_fact, span, &mut |c| {
-        let mut inputs = Vec::with_capacity(args.len() + 1);
+    let written_b = crate::elab::call_reorder::reorder_bubbles_to_written(perm, bubbles);
+    let b_slice = written_b.as_deref().or(bubbles);
+    let slot_args = crate::elab::call_reorder::reorder_zir_vals(perm, args.to_vec());
+    emit_guarded_call(ctx, args, b_slice, ret_fact, span, &mut |c| {
+        let mut inputs = Vec::with_capacity(slot_args.len() + 1);
         inputs.push(callee);
-        inputs.extend_from_slice(args);
+        inputs.extend_from_slice(&slot_args);
         Ok(c.emit_apply(c.cur_region, ApplyTarget::Indirect, &inputs, ret_fact, span))
     })
 }

@@ -9,17 +9,17 @@ struct Link { child: Utf8String, parent: Utf8String }
 main(m: MainArgs) {
   links = m.stdin.map(l -> { local w = l.split(" "); Link(child: w[0] else (#ioError | #outOfBounds) -> "", parent: w[1] else (#ioError | #outOfBounds) -> "-") });
   par   = links.group(e -> e.child).map(g -> g.first.parent);
-  up(positional v) = if (par[v] else #notFound -> "-") == "-" { v } else { par[v] else #notFound -> v };
+  up(v) = if (par[v] else #notFound -> "-") == "-" { v } else { par[v] else #notFound -> v };
   n = par::card;
 
-  rootRec(positional v) = if up(v) == v { v } else { rootRec(up(v)) };
-  depthRec(positional v) = if up(v) == v { 0 } else { 1 + depthRec(up(v)) };
+  rootRec(v) = if up(v) == v { v } else { rootRec(up(v)) };
+  depthRec(v) = if up(v) == v { 0 } else { 1 + depthRec(up(v)) };
 
-  rootLoop(positional v0) = loop { initial v = v0; v' = up(v); until v' == v; }.v;
+  rootLoop(v0) = loop { initial v = v0; v' = up(v); until v' == v; }.v;
 
   anc[k in 0..=n][v in par::domain] = if k == 0 { v } else { up(anc[k - 1][v]) };
-  rootIdx(positional v) = anc[n][v];
-  depthIdx(positional v) = (0..<n).where(k -> anc[k][v] != anc[k + 1][v]).count;
+  rootIdx(v) = anc[n][v];
+  depthIdx(v) = (0..<n).where(k -> anc[k][v] != anc[k + 1][v]).count;
 
   m.stdout <- for v -> _ in par {
     local r = rootRec(v);

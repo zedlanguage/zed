@@ -139,7 +139,7 @@ main() -> (int, int, int, int) = (
 fn r6_r8_u5_indirect_fn_value_positional_binding_four_way_parity() -> TestRes {
     let src = r#"
 named_fn(a: int, b: int) -> int = a * 10 + b;
-call_hof(f: (int, int) -> int) -> int = f(b: 3, a: 4);
+call_hof(f: (a: int, b: int) -> int) -> int = f(b: 3, a: 4);
 
 main() -> (int, int, int) = {
     local w = named_fn;
@@ -153,6 +153,6 @@ main() -> (int, int, int) = {
     assert_four_way_exact(
         "r6_r8_u5_indirect_fn_positional",
         src,
-        "tuple:(int:12,int:34,int:21)",
+        "tuple:(int:21,int:43,int:21)",
     )
 }

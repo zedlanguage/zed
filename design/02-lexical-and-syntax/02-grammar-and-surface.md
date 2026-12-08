@@ -218,7 +218,7 @@ Certain intentionally invalid forms are accepted by `syntax.peg` solely so the t
 | Parsed Recovery Form | Post-Parse Rejection & Verified Repair |
 |---|---|
 | `e else d` (bare `else`, `syntax.peg:119`) | Rejected; repair menu lists every loose failure atom of `e`'s type (`e else #notFound -> d`, `e else (#a \| #b) -> d`). |
-| `f(a, positional b)` / `f(x: 1, 2)` | Positional parameter or argument after named; rejected with reordered signature/call repair. |
+| `f(x: 1, 2)` | Positional argument after named; rejected (`E_POSITIONAL_AFTER_NAMED`) with reordered call repair. |
 | `-1.abs` | Prefix `-` on numeric-literal postfix chain; rejected with repairs `(-1).abs` and `-(1.abs)`. |
 | `p ~scale~ k * 2` / `-p ~plus~ v` | Unparenthesized arithmetic next to `~f~`; rejected with both parenthesized groupings. |
 | `x -> { 1, 2 }` / `e else #a -> { k -> v }` | Display or bare lambda in body position (`Block` arm 2); rejected with repairs `({ 1, 2 })` / `{ (k -> v) }`. |

@@ -342,18 +342,18 @@ len2_safe(v: Vec2) -> int = v?.mag2;
     let ext_drop = "local drop(x: int) -> int = 0;\nf(xs: [int]) -> [int] = xs.drop(1);\n";
     assert_ne!(hash_src(ext_push), hash_src(ext_drop));
 
-    // C3-03(3): positional type params use de Bruijn indexing in TypeAlias and Struct.
-    let tp_ab = "type Pair(positional A, positional B) = (A, B);\n";
-    let tp_ba = "type Pair(positional B, positional A) = (A, B);\n";
-    let tp_xy = "type Pair(positional X, positional Y) = (X, Y);\n";
+    // R9-04c A7: every public type param name is part of the public interface (named & positional).
+    let tp_ab = "type Pair(A, B) = (A, B);\n";
+    let tp_ba = "type Pair(B, A) = (A, B);\n";
+    let tp_xy = "type Pair(X, Y) = (X, Y);\n";
     assert_ne!(hash_src(tp_ab), hash_src(tp_ba));
-    assert_eq!(hash_src(tp_ab), hash_src(tp_xy));
+    assert_ne!(hash_src(tp_ab), hash_src(tp_xy));
 
-    let st_ab = "struct Box2(positional A, positional B) { a: A, b: B }\n";
-    let st_ba = "struct Box2(positional B, positional A) { a: A, b: B }\n";
-    let st_xy = "struct Box2(positional X, positional Y) { a: X, b: Y }\n";
+    let st_ab = "struct Box2(A, B) { a: A, b: B }\n";
+    let st_ba = "struct Box2(B, A) { a: A, b: B }\n";
+    let st_xy = "struct Box2(X, Y) { a: X, b: Y }\n";
     assert_ne!(hash_src(st_ab), hash_src(st_ba));
-    assert_eq!(hash_src(st_ab), hash_src(st_xy));
+    assert_ne!(hash_src(st_ab), hash_src(st_xy));
 
     // C3-03 Round-2 regression: unit-alias receiver shadowed by param, block local,
     // `local` top-level binding, or public top-level binding must still emit the

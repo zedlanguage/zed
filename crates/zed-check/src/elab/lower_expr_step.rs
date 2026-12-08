@@ -67,7 +67,7 @@ pub(crate) struct ScopeMark {
 
 pub(crate) enum CallFinishKind {
     Direct(FuncId),
-    LocalClosure(ValueId),
+    LocalClosure(ValueId, bool),
     Indirect,
     AtomWrap(SymId),
     TargetHasIntrinsic(zed_zir::IntrinsicId),

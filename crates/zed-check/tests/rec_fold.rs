@@ -241,7 +241,7 @@ pipeline(t: Tree(int)) -> int {
 #[test]
 fn map_positional_param_requires_name_and_struct_partial_map_preserves_unmapped() {
     let src = r#"
-type Box(positional A) = #box(A);
+type Box(A) = #box(A);
 struct Pair(A, B) { first: A, second: B }
 
 ok_positional(b: Box(int)) {
@@ -260,19 +260,15 @@ ok_pair(p: Pair(int, bool), pf: Pair(int, bool) | #bad) {
         diag_codes(&typed)
     );
     assert_eq!(typed.rec_map_plans().len(), 3);
-    let mut saw_positional = false;
     let mut saw_pair_preserved = false;
     for plan in typed.rec_map_plans().values() {
-        if plan.transforms.iter().any(|t| t.was_positional) {
-            saw_positional = true;
-        }
         if plan.output_type_args.len() == 2 {
             let s = format_type(&typed.arena, &interner, plan.result_ty);
             assert!(s.contains("bool"), "unmapped B should remain bool: {s}");
             saw_pair_preserved = true;
         }
     }
-    assert!(saw_positional && saw_pair_preserved);
+    assert!(saw_pair_preserved);
 }
 
 #[test]
@@ -395,7 +391,7 @@ fn negative_controls_map_ineligible_and_type_mismatch() {
         // Unparameterized recursive type
         "type L = #nil | #cons(int, L);\nf(x: L) { x.map(A: (a: int) -> a) }\n",
         // Positional type param passed unlabeled
-        "type Box(positional A) = #box(A);\nf(b: Box(int)) { b.map((x: int) -> x) }\n",
+        "type Box(A) = #box(A);\nf(b: Box(int)) { b.map((x: int) -> x) }\n",
         // Empty .map()
         "type Box(A) = #box(A);\nf(b: Box(int)) { b.map() }\n",
         // Unknown param name

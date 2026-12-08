@@ -66,7 +66,6 @@ impl Parser<'_> {
             let ret = self.parse_arrow_type();
             let span = start.merge(self.prev_span());
             let param = ArrowParam {
-                positional: false,
                 name: None,
                 ty: lhs,
             };
@@ -110,26 +109,17 @@ impl Parser<'_> {
         let mut first_had_comma = false;
         while !self.at(TokenKind::RParen) && !self.at_eof() {
             let err_before = self.errors.len();
-            let positional = self.eat_kw(Keyword::Positional).is_some();
-            let name = if positional {
-                let Some((sym, _)) = self.expect_ident("parameter name after `positional`") else {
-                    if !self.sync_to_delim_item(TokenKind::RParen) {
-                        break;
-                    }
-                    continue;
-                };
-                if self.expect(TokenKind::Colon).is_none() {
-                    if !self.sync_to_delim_item(TokenKind::RParen) {
-                        break;
-                    }
-                    continue;
-                }
-                Some(sym)
-            } else if matches!(self.peek(), TokenKind::Ident(_))
+            let name = if matches!(self.peek(), TokenKind::Ident(_) | TokenKind::Underscore)
                 && self.peek_at(1) == TokenKind::Colon
             {
-                let Some((sym, _)) = self.expect_ident("parameter name") else {
-                    break;
+                let sym = if self.peek() == TokenKind::Underscore {
+                    self.bump();
+                    self.interner.intern("_")
+                } else {
+                    let Some((s, _)) = self.expect_ident("parameter name") else {
+                        break;
+                    };
+                    s
                 };
                 self.bump(); // `:`
                 Some(sym)
@@ -137,11 +127,7 @@ impl Parser<'_> {
                 None
             };
             let ty = self.parse_type();
-            params.push(ArrowParam {
-                positional,
-                name,
-                ty,
-            });
+            params.push(ArrowParam { name, ty });
             if !self.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
                 break;
             }
@@ -150,8 +136,16 @@ impl Parser<'_> {
             }
         }
         self.expect_close("(", open_span, TokenKind::RParen);
-        if params.len() == 1 && first_had_comma && !params[0].positional && params[0].name.is_none()
-        {
+        let has_named = params.iter().any(|p| p.name.is_some());
+        let has_unnamed = params.iter().any(|p| p.name.is_none());
+        if has_named && has_unnamed {
+            let arrow_span = open_span.merge(self.prev_span());
+            self.push_error(crate::token::SyntaxError::HalfNamedArrow { span: arrow_span });
+            for p in &mut params {
+                p.name = None;
+            }
+        }
+        if params.len() == 1 && first_had_comma && params[0].name.is_none() {
             let tuple_span = open_span.merge(self.prev_span());
             let inner = params[0].ty;
             params[0].ty = self.arena.alloc_type(Type::Tuple(vec![inner]), tuple_span);

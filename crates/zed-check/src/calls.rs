@@ -15,8 +15,7 @@ use crate::calls_builtin::{
 };
 use crate::calls_match::{format_arg_list, resolve_indirect_call};
 use crate::diag::{
-    E_ARITY_MISMATCH, E_NOT_CALLABLE, E_TYPE_MISMATCH, MismatchDiag, no_matching_overload_diag,
-    type_mismatch_diag,
+    E_NOT_CALLABLE, E_TYPE_MISMATCH, MismatchDiag, no_matching_overload_diag, type_mismatch_diag,
 };
 use crate::diag_constraints::push_constrained_diag;
 use crate::env::{FnSig, TypeEnv};
@@ -109,15 +108,10 @@ pub(crate) fn resolve_call_with_source(
     }
 
     if let Some(cty) = site.callee_ty {
-        return resolve_indirect_call(
-            env,
-            inputs.interner,
-            site.call_id,
-            cty,
-            site.callee_name,
-            args,
-            site.span,
-        );
+        if !crate::arrow_names::slots::validate_call_arg_order(env, inputs.interner, args) {
+            return env.arena.never;
+        }
+        return resolve_indirect_call(env, inputs, site, cty, args);
     }
 
     let name = inputs.interner.resolve(site.callee_name).unwrap_or("?");
@@ -347,51 +341,59 @@ pub(crate) fn emit_no_match_diag(
     if candidates.len() == 1
         && let Some(sig) = env.fn_sigs.get(&candidates[0]).cloned()
     {
-        if pure_args.len() > sig.params.len()
-            || pure_args.len() < sig.params.iter().filter(|p| !p.has_default).count()
-        {
-            let name = interner.resolve(site.callee_name).unwrap_or("?");
-            push_constrained_diag(
-                env,
-                interner,
-                DiagDoc::error(
-                    E_ARITY_MISMATCH,
+        match crate::arrow_names::slots::assign_sig_slots(&sig, pure_args) {
+            Err(err) => {
+                let pnames: Vec<SymId> = sig.params.iter().map(|p| p.name).collect();
+                crate::arrow_names::slots::emit_slot_error_diag(
+                    env,
+                    interner,
+                    site.callee_name,
+                    Some(&pnames),
+                    sig.is_method,
+                    &err,
                     site.span,
-                    format!(
-                        "`{name}` expects {} argument(s), found {}",
-                        sig.params.len(),
-                        pure_args.len()
-                    ),
-                ),
-            );
-            return;
-        }
-        if let Ok(slots) = assign_arg_slots(interner, &sig, pure_args) {
-            for (slot_idx, arg_opt) in slots.into_iter().enumerate() {
-                let Some(arg_idx) = arg_opt else {
-                    continue;
-                };
-                let arg = pure_args[arg_idx];
-                let param = &sig.params[slot_idx];
-                if !is_subtype(&env.arena, arg.ty, param.ty).unwrap_or(false) {
-                    let d = type_mismatch_diag(
-                        &env.arena,
-                        interner,
-                        MismatchDiag {
-                            code: E_TYPE_MISMATCH,
-                            span: arg.span,
-                            expected: param.ty,
-                            found: arg.ty,
-                            context: "call argument type mismatch",
-                            expected_span: Some(param.span),
-                            repairs: Vec::new(),
-                        },
-                    );
-                    push_constrained_diag(env, interner, d);
-                    return;
+                );
+                return;
+            }
+            Ok(slots) => {
+                for (slot_idx, arg_opt) in slots.into_iter().enumerate() {
+                    let Some(arg_idx) = arg_opt else {
+                        continue;
+                    };
+                    let arg = pure_args[arg_idx];
+                    let param = &sig.params[slot_idx];
+                    if !is_subtype(&env.arena, arg.ty, param.ty).unwrap_or(false) {
+                        let d = type_mismatch_diag(
+                            &env.arena,
+                            interner,
+                            MismatchDiag {
+                                code: E_TYPE_MISMATCH,
+                                span: arg.span,
+                                expected: param.ty,
+                                found: arg.ty,
+                                context: "call argument type mismatch",
+                                expected_span: Some(param.span),
+                                repairs: Vec::new(),
+                            },
+                        );
+                        push_constrained_diag(env, interner, d);
+                        return;
+                    }
                 }
             }
         }
+    }
+    if candidates.len() > 1
+        && crate::arrow_names::slots::emit_uniform_multi_slot_diag(
+            env,
+            interner,
+            site.callee_name,
+            site.span,
+            candidates,
+            pure_args,
+        )
+    {
+        return;
     }
     let name = interner.resolve(site.callee_name).unwrap_or("?");
     let arg_s = format_arg_list(&env.arena, interner, pure_args);
@@ -407,43 +409,8 @@ pub(crate) fn assign_arg_slots(
     sig: &FnSig,
     args: &[ResolvedCallArg],
 ) -> Result<Vec<Option<usize>>, String> {
-    let mut assigned: Vec<Option<usize>> = vec![None; sig.params.len()];
-    let mut next_pos = 0usize;
-
-    for (arg_idx, arg) in args.iter().enumerate() {
-        let slot = if let Some(label) = arg.label {
-            let Some(idx) = sig.params.iter().position(|p| p.name == label) else {
-                let lname = interner.resolve(label).unwrap_or("?");
-                return Err(format!("candidate has no parameter named `{lname}`"));
-            };
-            if sig.params[idx].positional {
-                let lname = interner.resolve(label).unwrap_or("?");
-                return Err(format!(
-                    "parameter `{lname}` is positional-only and cannot be passed by label"
-                ));
-            }
-            idx
-        } else {
-            while next_pos < assigned.len() && assigned[next_pos].is_some() {
-                next_pos += 1;
-            }
-            if next_pos >= sig.params.len() {
-                return Err(format!(
-                    "expected at most {} argument(s), found {}",
-                    sig.params.len(),
-                    args.len()
-                ));
-            }
-            let idx = next_pos;
-            next_pos += 1;
-            idx
-        };
-        if assigned[slot].is_some() {
-            return Err(format!("parameter #{} supplied more than once", slot + 1));
-        }
-        assigned[slot] = Some(arg_idx);
-    }
-    Ok(assigned)
+    crate::arrow_names::slots::assign_sig_slots(sig, args)
+        .map_err(|e| crate::arrow_names::slots::format_slot_error_reason(interner, &e))
 }
 
 /// Returns expected parameter types for bidirectional lambda argument checking

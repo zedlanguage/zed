@@ -369,7 +369,7 @@ fn r6_r7_u6_and_u7_positional_lambda_and_survivor_kills() -> TestRes {
     // `J7` / `J2` / `M04` / `U2a`: positional lambda binding (`@erased` INSIDE lambda body!).
     let j7 = format!(
         "{HDR}
-k(imp: () -> int) -> int = ((f: () -> int, g: () -> int) -> {{ @erased local _x = f(); 0 }})(g: imp, pure_helper);
+k(imp: () -> int) -> int = ((f: () -> int, g: () -> int) -> {{ @erased local _x = f(); 0 }})(imp, g: pure_helper);
 "
     );
     assert_type_valid("j7_pos", &j7);

@@ -32,7 +32,7 @@
       "description": "Keeps `base` alive while producing `next`, summing both without aliasing bugs.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "sumAll(positional xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local base = [10, 20, 30];\n  local next = for i in 0..<len(base) {\n    local v = base[i] else #outOfBounds -> 0;\n    v + 1\n  };\n  sumAll(base) + sumAll(next)\n};",
+      "code": "sumAll(xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local base = [10, 20, 30];\n  local next = for i in 0..<len(base) {\n    local v = base[i] else #outOfBounds -> 0;\n    v + 1\n  };\n  sumAll(base) + sumAll(next)\n};",
       "expectedOutput": "int:123",
       "expectedTypes": [
         "base: Vec(int)",
@@ -47,7 +47,7 @@
       "prompt": "Try adding `4` to each element and returning only `sumAll(next)` (`72`), then inspect right- vs left-path copying in the Persistent Tree Visualizer below.",
       "hint": "When `base` is no longer referenced after transforming, Perceus frees or reuses its backing buffer immediately.",
       "mode": "executable",
-      "tryCode": "sumAll(positional xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\nmain() -> int = {\n  local next = for i in 0..<3 { (i + 1) * 10 + 4 };\n  sumAll(next)\n};",
+      "tryCode": "sumAll(xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\nmain() -> int = {\n  local next = for i in 0..<3 { (i + 1) * 10 + 4 };\n  sumAll(next)\n};",
       "expectedOutput": "int:72"
     }
   ],

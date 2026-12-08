@@ -12,8 +12,7 @@ use crate::diag::{E_TYPE_MISMATCH, MismatchDiag, type_mismatch_diag};
 use crate::diag_constraints::push_constrained_diag;
 use crate::elab::block_plan::expr_always_returns;
 use crate::env::TypeEnv;
-use crate::failure::{CheckExpectation, check_subtype_with_repairs};
-use crate::infer::{CallableFrame, CheckInputs, CheckMode, FnContext, Step, record};
+use crate::infer::{CallableFrame, CheckInputs, CheckMode, Step, record};
 use crate::infer_local_decl::{exec_local_decl, prepass_block_local_fns_at_entry};
 use crate::infer_step::{IfElseFrame, unrouted_step};
 use crate::narrow::narrow_condition;
@@ -66,6 +65,7 @@ fn step_block_stmt(
                 mark,
             });
             if let Some(t) = tail {
+                crate::arrow_names::expr_shapes::forward_expected_shape(env, id, t);
                 work.push(Step::EnterExpr { id: t, mode });
             }
             prepass_block_local_fns_at_entry(env, inputs, &stmts);
@@ -86,81 +86,46 @@ fn step_block_stmt(
             expr_id,
             count,
             span,
-        } => finish_return_stmt(env, inputs, callables, expr_id, count, span, vals),
+        } => crate::block_check::destruct::finish_return_stmt(
+            env, inputs, callables, expr_id, count, span, vals,
+        ),
         Step::FinishBlock {
             id,
             has_tail,
             diverges,
             mark,
-        } => {
-            let mut res = if env.config.enforce_uniform_blocks {
-                let raw_tail = has_tail.then(|| vals.pop().unwrap_or(env.arena.unit));
-                crate::block_check::finish_uniform_block(env, inputs, id, diverges, raw_tail)
-            } else if has_tail {
-                let tail_ty = vals.pop().unwrap_or(env.arena.unit);
-                if diverges { env.arena.never } else { tail_ty }
-            } else if diverges {
-                env.arena.never
-            } else {
-                env.arena.unit
-            };
-            let discarded = wild::collect_discarded_block_atoms(env, inputs, id);
-            if discarded != env.arena.never {
-                res = env.arena.union([res, discarded]);
-            }
-            env.rollback_branch_narrowings(mark);
-            record(env, id, res, vals);
-        }
+        } => finish_block_step(env, inputs, id, has_tail, diverges, mark, vals),
         other => unrouted_step("step_block_and_if", &other),
     }
 }
 
-fn finish_return_stmt(
+fn finish_block_step(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    callables: &mut [CallableFrame],
-    expr_id: Option<ExprId>,
-    count: usize,
-    span: Span,
+    id: ExprId,
+    has_tail: bool,
+    diverges: bool,
+    mark: crate::TxMark,
     vals: &mut Vec<TypeId>,
 ) {
-    let found = match count {
-        0 => env.arena.unit,
-        1 => vals.pop().unwrap_or(env.arena.never),
-        n => {
-            let start = vals.len().saturating_sub(n);
-            let items: Vec<TypeId> = vals.drain(start..).collect();
-            env.arena.tuple(items)
-        }
+    let mut res = if env.config.enforce_uniform_blocks {
+        let raw_tail = has_tail.then(|| vals.pop().unwrap_or(env.arena.unit));
+        crate::block_check::finish_uniform_block(env, inputs, id, diverges, raw_tail)
+    } else if has_tail {
+        let tail_ty = vals.pop().unwrap_or(env.arena.unit);
+        if diverges { env.arena.never } else { tail_ty }
+    } else if diverges {
+        env.arena.never
+    } else {
+        env.arena.unit
     };
-    let fn_ctx = callables
-        .last()
-        .map_or_else(FnContext::default, |frame| frame.ctx);
-    if !env.unreachable
-        && let Some(frame) = callables.last_mut()
-    {
-        frame.return_tys.push(found);
+    let discarded = wild::collect_discarded_block_atoms(env, inputs, id);
+    if discarded != env.arena.never {
+        res = env.arena.union([res, discarded]);
     }
-    if let Some(exp) = fn_ctx.ret_ty {
-        let ctx = CheckExpectation {
-            expected: exp,
-            expr_id,
-            span,
-            annot_span: fn_ctx.ret_span,
-            context: "return type mismatch",
-            is_return: true,
-        };
-        let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, found, ctx);
-        if count == 1
-            && let (Some(eid), Some(ret_span)) = (expr_id, fn_ctx.ret_span)
-        {
-            let fn_def = callables.last().and_then(|frame| frame.fn_def);
-            let vspan = inputs.ast.expr_span(eid).unwrap_or(span);
-            crate::where_refine::check_fn_ret_refinement(
-                env, inputs, fn_def, eid, found, vspan, ret_span,
-            );
-        }
-    }
+    env.rollback_branch_narrowings(mark);
+    crate::arrow_names::expr_shapes::propagate_block_shape(env, inputs, id, has_tail, diverges);
+    record(env, id, res, vals);
 }
 
 fn step_if(
@@ -280,6 +245,15 @@ fn finish_if_else(
         );
     }
     let res = env.arena.union([then_ty, else_ty, cond_atoms]);
+    crate::arrow_names::expr_shapes::propagate_if_shape(
+        env,
+        inputs,
+        f.id,
+        f.then_br,
+        f.else_br,
+        f.then_unreachable,
+        f.else_unreachable,
+    );
     record(env, f.id, res, vals);
 }
 
@@ -349,6 +323,7 @@ fn finish_if_cond(
         then_mark,
         then_unreachable,
     });
+    crate::arrow_names::expr_shapes::forward_expected_shape(env, st.id, st.then_br);
     work.push(Step::EnterExpr {
         id: st.then_br,
         mode: st.mode,
@@ -402,6 +377,7 @@ fn finish_if_then(
         else_unreachable,
     })));
     if let Some(eb) = st.else_br {
+        crate::arrow_names::expr_shapes::forward_expected_shape(env, st.id, eb);
         work.push(Step::EnterExpr {
             id: eb,
             mode: st.mode,
@@ -429,11 +405,7 @@ fn exec_stmt(
         } => {
             let ann = ty.map(|tid| {
                 let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid);
-                let sp = inputs.ast.type_span(tid).unwrap_or(span);
-                if let Some(ex) = env.refined_metas.get(&tid).cloned() {
-                    env.bind_refined.insert(span, ex);
-                }
-                (lowered, sp)
+                (lowered, inputs.ast.type_span(tid).unwrap_or(span))
             });
             let mode = ann.map_or(CheckMode::Synth, |(t, _)| CheckMode::Check(t));
             crate::block_check::note_bind_stmt(env, inputs, sid, targets, *value, span);
@@ -454,6 +426,8 @@ fn exec_stmt(
             [only] => {
                 let esp = inputs.ast.expr_span(*only).unwrap_or(span);
                 let mode = cur_ret.map_or(CheckMode::Synth, CheckMode::Check);
+                let cur_fn = callables.last().and_then(|frame| frame.fn_def);
+                crate::arrow_names::sites::set_expected_fn_ret_shape(env, cur_fn, *only);
                 work.push(Step::FinishReturnStmt {
                     expr_id: Some(*only),
                     count: 1,

@@ -302,15 +302,21 @@ pub(crate) fn finish_kcall_with_args(
         }
         KCallKind::Indirect => {
             let callee = pop_term(vals);
-            wrap_kcall_atom_bubbles(ctx, args, bubbles, span, |c, call_args| {
-                Ok(c.arena.alloc_spanned(
-                    Term::App {
-                        callee,
-                        args: call_args,
-                    },
-                    span,
-                ))
-            })?
+            if let Some(perm) = ctx.typed.indirect_call_arg_order(call_id)
+                && perm.len() == args.len()
+            {
+                emit_reordered_kindirect_call(ctx, callee, args, perm, bubbles, span)?
+            } else {
+                wrap_kcall_atom_bubbles(ctx, args, bubbles, span, |c, call_args| {
+                    Ok(c.arena.alloc_spanned(
+                        Term::App {
+                            callee,
+                            args: call_args,
+                        },
+                        span,
+                    ))
+                })?
+            }
         }
         KCallKind::TargetHasIntrinsic => {
             ctx.arena.alloc_spanned(Term::Lit(Value::Bool(false)), span)
@@ -333,6 +339,42 @@ pub(crate) fn finish_kcall_with_args(
     };
     vals.push(term);
     Ok(())
+}
+
+fn emit_reordered_kindirect_call(
+    ctx: &mut KernelLowerer<'_>,
+    callee: TermId,
+    args: Vec<TermId>,
+    arg_to_slot: &[usize],
+    bubbles: Option<&[AtomBubblePolicy]>,
+    span: Span,
+) -> Result<TermId, ElabError> {
+    let mut lets = Vec::with_capacity(args.len());
+    let mut written_vars = Vec::with_capacity(args.len());
+    for term in args {
+        let fresh = ctx.fresh_sym();
+        lets.push((fresh, term));
+        written_vars.push(ctx.arena.alloc_spanned(Term::Var(fresh), span));
+    }
+    let written_b =
+        crate::elab::call_reorder::reorder_bubbles_to_written(Some(arg_to_slot), bubbles);
+    let b_slice = written_b.as_deref().or(bubbles);
+    let mut body = wrap_kcall_atom_bubbles(ctx, written_vars, b_slice, span, |c, call_args| {
+        let ordered = crate::elab::call_reorder::reorder_kernel_terms(arg_to_slot, call_args);
+        Ok(c.arena.alloc_spanned(
+            Term::App {
+                callee,
+                args: ordered,
+            },
+            span,
+        ))
+    })?;
+    for (name, value) in lets.into_iter().rev() {
+        body = ctx
+            .arena
+            .alloc_spanned(Term::Let { name, value, body }, span);
+    }
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -387,7 +429,6 @@ main() -> (int, int, int, int, int) = {
         // Exercise `plan_two_phase_call_args` empty/overflow CallArg slots directly.
         let p0 = Param {
             name: interner.intern("x"),
-            positional: false,
             ty: None,
             default: None,
             span: Span::synthetic(),

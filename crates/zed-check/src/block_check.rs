@@ -10,7 +10,7 @@
 
 mod analyze;
 mod branches;
-mod destruct;
+pub(crate) mod destruct;
 mod diags;
 mod dot_assign;
 mod dot_diags;

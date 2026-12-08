@@ -2,7 +2,7 @@
 //! Automated validation suite for the Zed TextMate grammar and editor package
 //! (`editors/textmate/`): strict RFC-8259 JSON duplicate-key checks, manifest
 //! and language-configuration schema validation, repository reachability,
-//! Oniguruma fixed-length lookbehind & ReDoS static analysis, exact 37-keyword
+//! Oniguruma fixed-length lookbehind & ReDoS static analysis, exact 36-keyword
 //! and 6-positional-word parity with `zed-syntax`, and live Node.js TextMate
 //! state-stack tokenization across every construct and `zed/corpus/`.
 
@@ -679,8 +679,8 @@ fn textmate_keyword_and_corpus_parity_with_zed_syntax() -> TestRes {
     }
     assert_eq!(
         grammar_kws.len(),
-        37,
-        "expected exact 37 reserved keywords in #keywords, got {}: {grammar_kws:?}",
+        36,
+        "expected exact 36 reserved keywords in #keywords, got {}: {grammar_kws:?}",
         grammar_kws.len()
     );
 

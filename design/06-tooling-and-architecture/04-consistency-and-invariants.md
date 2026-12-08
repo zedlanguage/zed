@@ -138,7 +138,7 @@ The following settled corner cases are normative across all implementations:
 18. **Unused block bindings emit `W_UNUSED_VALUE` (fatal under `--deny-warnings`):** Every bare block-local `x = e` binding in a block, function body, or loop step MUST be read on at least one reachable branch in its scope; otherwise the compiler emits `W_UNUSED_VALUE` (with a closed repair to discard via `_ = e;` or remove the dead binding; promoted to a fatal error under `--deny-warnings`, see [Default-Local & Dot-Exposed Blocks](../03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md)). Explicitly discarding a value requires `_ = e;` (or a `_`-prefixed name), which still MUST handle any loose failure atom (`else #atom -> ...` or `match`) or propagate it into the enclosing block's result type, because `_` never drops failures. Exempt: function/lambda parameters, top-level declarations, generation variables, and dot-exposed `.x = e;` Form 2 record/loop fields.
 
 ```zed
-total(positional xs: [int]) -> int {
+total(xs: [int]) -> int {
   s = xs.sum;
   t = xs.map(x -> x * 2).sum;
   return s + t;

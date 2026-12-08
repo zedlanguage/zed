@@ -43,7 +43,7 @@ Exact tokenization, PEG surface grammar, disambiguation, kernel desugaring, and 
 
 | Chapter | Title | Scope |
 |---|---|---|
-| [II.1](02-lexical-and-syntax/01-lexical-structure.md) | Lexical Structure | UTF-8 NFC & BOM checks, 12-codepoint `Bidi_Control` ban, ASCII identifiers, 37 keywords, numbers, strings & interpolation, atoms, annotations, infix tokens, comments |
+| [II.1](02-lexical-and-syntax/01-lexical-structure.md) | Lexical Structure | UTF-8 NFC & BOM checks, 12-codepoint `Bidi_Control` ban, ASCII identifiers, 36 keywords, numbers, strings & interpolation, atoms, annotations, infix tokens, comments |
 | [II.2](02-lexical-and-syntax/02-grammar-and-surface.md) | Surface Grammar & Desugaring | PEG notation, `HEAD` flag, 15-tier expression ladder, type & pattern ladders, remap/join calculus, embedded grammars, `DocFence`, kernel desugaring |
 | [II.3](02-lexical-and-syntax/03-canonical-formatting.md) | Canonical Minimal-Parentheses Formatting | Round-trip fixed-point laws, AST-only formatter purity, precedence constants, head-safety & block-start guards, layout & trivia rules |
 

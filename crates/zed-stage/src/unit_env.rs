@@ -2,6 +2,7 @@
 //! target binding, and `PreSpecZir` -> `ResidualZir` elaboration helpers for
 //! `zed-stage`.
 
+use zed_check::arrow_names as an;
 use zed_check::cone::{KnownFacts, PendingPeBarrier, check_expr_frontier};
 use zed_check::failure::{CheckExpectation, check_subtype_with_repairs};
 use zed_check::lit::seed_const_bind_defs;
@@ -11,8 +12,8 @@ use zed_check::where_refine::{
 };
 use zed_check::{
     CheckInputs, CheckMode, ElaboratedUnit, FnContext, FnSig, ParamSig, TypeEnv, TypedUnit,
-    elaborate_unit_checked, has_explicit_loose_atoms, index_ufcs_candidates, lower_all_structs,
-    lower_type, register_struct_decl, resolve_named_receiver_ty,
+    elaborate_unit_checked, index_ufcs_candidates, lower_all_structs, lower_type,
+    register_struct_decl, resolve_named_receiver_ty,
 };
 use zed_diag::Severity;
 use zed_hash::{Digest, FastHashMap};
@@ -25,6 +26,7 @@ use zed_types::{TypeId, project_tuple_elem, without_atoms};
 use zed_zir::{ConstVal, FuncId};
 
 use crate::ast_walk::unwrap_decl_id;
+use crate::pipeline_pe::reject_top_wildcard_atom;
 use crate::residual::{ResidualZir, build_residual_zir_with_limits_and_impure};
 use crate::stage_guard::emit_blocked_check_diag;
 use crate::unit_env_prune::build_pruned_ast_for_elab;
@@ -59,22 +61,33 @@ pub(crate) fn finalize_staged_if_join_blocks(
     for &blk in &info.wrapper_blocks {
         env.set_expr_type(blk, joined);
     }
-    if let Some(zed_syntax::ast::Expr::If {
+    let Some(zed_syntax::ast::Expr::If {
         then_branch,
         else_branch,
         ..
     }) = inputs.ast.expr(info.if_expr)
-    {
-        zed_check::block_check::finalize_staged_if_uniform(
-            env,
-            inputs,
-            info.if_expr,
-            *then_branch,
-            *else_branch,
-            &info.wrapper_blocks,
-            pruned_if_arms.get(&info.if_expr).copied(),
-        );
-    }
+    else {
+        return;
+    };
+    let pruned = pruned_if_arms.get(&info.if_expr).copied();
+    zed_check::block_check::finalize_staged_if_uniform(
+        env,
+        inputs,
+        info.if_expr,
+        *then_branch,
+        *else_branch,
+        &info.wrapper_blocks,
+        pruned,
+    );
+    an::propagate_staged_if_shape(
+        env,
+        inputs,
+        info.if_expr,
+        *then_branch,
+        *else_branch,
+        &info.wrapper_blocks,
+        pruned,
+    );
 }
 
 fn seed_single_decl_header(env: &mut TypeEnv, inputs: &CheckInputs<'_>, id: DeclId) {
@@ -107,7 +120,6 @@ fn seed_single_decl_header(env: &mut TypeEnv, inputs: &CheckInputs<'_>, id: Decl
             let mut psigs = Vec::with_capacity(params.len() + 1);
             psigs.push(ParamSig {
                 name: *receiver,
-                positional: true,
                 ty: recv_ty,
                 has_default: false,
                 span,
@@ -126,6 +138,7 @@ fn seed_single_decl_header(env: &mut TypeEnv, inputs: &CheckInputs<'_>, id: Decl
         }
         _ => {}
     }
+    an::seed_staged_decl_shapes(env, decl, def_id);
 }
 
 fn lower_param_sigs(
@@ -141,7 +154,6 @@ fn lower_param_sigs(
             });
             ParamSig {
                 name: p.name,
-                positional: p.positional,
                 ty,
                 has_default: p.default.is_some(),
                 span: p.span,
@@ -217,6 +229,7 @@ pub(crate) fn bind_fn_params(
             env.set_def_type(pdef, pty);
             env.bind_scope_sym(p.name, pdef);
             bind_param_refinement(env, fn_def, i + offset, pdef);
+            an::bind_param_shape(env, fn_def, i + offset, pdef);
         }
     }
     ctx
@@ -273,6 +286,7 @@ pub(crate) fn check_top_bind_decl(
     let diag_before = env.diags.len();
     let span = inputs.ast.decl_span(decl).unwrap_or_else(Span::synthetic);
     let expected = ty_ast.map(|t| lower_type(env, inputs.ast, inputs.resolved, inputs.interner, t));
+    an::set_expected_bind_ast_shape(env, ty_ast, value);
     let mode = expected.map_or(CheckMode::Synth, CheckMode::Check);
     let out = check_expr_frontier(
         env,
@@ -311,6 +325,7 @@ pub(crate) fn check_top_bind_decl(
         bind_def,
         (ty_ast, value, val_ty, span, ann_span),
     );
+    an::finish_staged_bind_arrow_shape(env, inputs, targets, def, ty_ast, value, span, ann_span);
     let target_defs = bind_top_targets(env, inputs, targets, def, value, val_ty, span);
     let has_err = env.diags[diag_before..]
         .iter()
@@ -382,29 +397,6 @@ pub(crate) fn bind_top_targets(
     defs
 }
 
-fn reject_top_wildcard_atom(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    ty: TypeId,
-    value: ExprId,
-    span: Span,
-) {
-    if !has_explicit_loose_atoms(&env.arena, ty) {
-        return;
-    }
-    let non_atom = without_atoms(&mut env.arena, ty);
-    let vspan = inputs.ast.expr_span(value).unwrap_or(span);
-    let exp = CheckExpectation {
-        expected: non_atom,
-        expr_id: Some(value),
-        span: vspan,
-        annot_span: None,
-        context: "unhandled failure discarded by top-level wildcard binding",
-        is_return: false,
-    };
-    let _ = check_subtype_with_repairs(env, inputs.interner, inputs.source, ty, exp);
-}
-
 /// Checks a callable body's return type against its annotation (or updates
 /// inferred return signature when unannotated).
 pub(crate) fn verify_fn_return(
@@ -439,6 +431,14 @@ pub(crate) fn verify_fn_return(
         let updated = env.arena.func(ptys, body_ty);
         env.set_def_type(def_id, updated);
     }
+    an::verify_staged_fn_ret_shape(
+        env,
+        inputs,
+        def_id,
+        expr,
+        fn_ctx.ret_ty.is_some(),
+        fn_ctx.ret_span,
+    );
 }
 
 #[derive(Default)]

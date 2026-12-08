@@ -153,7 +153,6 @@ pub(crate) fn seed_prelude_func(
         .into_iter()
         .map(|ty| ParamSig {
             name: sym,
-            positional: true,
             ty,
             has_default: false,
             span,

@@ -4,12 +4,12 @@ import api.{Get, Buy, Price, Missing, Count};
 
 prices = { "apple" -> 3, "pear" -> 5, "plum" -> 2 };
 
-quote(positional item, positional qty) = match prices[item] {
+quote(item, qty) = match prices[item] {
   #notFound -> Missing(item:),
   p -> Price(item:, amount: Count("${p * qty}")),
 };
 
-answer(positional req) = match req {
+answer(req) = match req {
   Get(item:) -> quote(item, 1),
   Buy(item:, qty:) -> quote(item, int(qty) else #invalid -> 0),
 };

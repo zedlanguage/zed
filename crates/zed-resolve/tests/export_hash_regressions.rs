@@ -85,27 +85,27 @@ fn export_hash_covers_par_bool_annotated_expr_and_lambda_defaults() {
         "f(a: bool, b: bool) -> bool = a &&& b ||| false;\n\
          g(x: int) -> int = @pure (x + 1);\n\
          h = (a: int = 1, b: int = 2) -> a - b;\n\
-         k = (positional x: int = 3) -> x + 1;\n",
+         k = (x: int = 3) -> x + 1;\n",
     );
     let diff_par = hash_src(
         "f(a: bool, b: bool) -> bool = a ||| b &&& false;\n\
          g(x: int) -> int = @pure (x + 1);\n\
          h = (a: int = 1, b: int = 2) -> a - b;\n\
-         k = (positional x: int = 3) -> x + 1;\n",
+         k = (x: int = 3) -> x + 1;\n",
     );
     let diff_annot = hash_src(
         "f(a: bool, b: bool) -> bool = a &&& b ||| false;\n\
          g(x: int) -> int = @fast (x + 1);\n\
          h = (a: int = 1, b: int = 2) -> a - b;\n\
-         k = (positional x: int = 3) -> x + 1;\n",
+         k = (x: int = 3) -> x + 1;\n",
     );
-    let same_pos_rename = hash_src(
+    let diff_lam_param_rename = hash_src(
         "f(a: bool, b: bool) -> bool = a &&& b ||| false;\n\
          g(x: int) -> int = @pure (x + 1);\n\
          h = (a: int = 1, b: int = 2) -> a - b;\n\
-         k = (positional y: int = 3) -> y + 1;\n",
+         k = (y: int = 3) -> y + 1;\n",
     );
     assert_ne!(base, diff_par);
     assert_ne!(base, diff_annot);
-    assert_eq!(base, same_pos_rename);
+    assert_ne!(base, diff_lam_param_rename);
 }

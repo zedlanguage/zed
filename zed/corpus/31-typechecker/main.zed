@@ -19,13 +19,13 @@ import ast.{Decl, parseDecl};
 import check.{fv, infer, tyName};
 
 // Collapses grouped same-name declarations into `#one` or `#collision(first:, again:)`.
-symbol(positional g) = g.foldl(#none, (acc, d) -> match acc {
+symbol(g) = g.foldl(#none, (acc, d) -> match acc {
   #none -> #one(decl: d),
   #one(decl:) -> #collision(first: decl.line, again: [d.line]),
   #collision(first:, again:) -> #collision(first:, again: again ++ [d.line]),
 });
 
-note(positional cond, positional msg) = if cond { [msg] } else { [] };
+note(cond, msg) = if cond { [msg] } else { [] };
 
 main(m: MainArgs) {
   decls = for i -> l in m.stdin { parseDecl(i + 1, l) };
@@ -39,11 +39,11 @@ main(m: MainArgs) {
     until ty' == ty;
   }.ty;
 
-  bound(positional x) = match syms[x] { #one(decl:) -> true, _ -> false };
-  clean(positional x) = bound(x) && ty[x] != #error;
+  bound(x) = match syms[x] { #one(decl:) -> true, _ -> false };
+  clean(x) = bound(x) && ty[x] != #error;
 
   // Suppresses cascading `typ` errors when any referenced name is unbound or errored.
-  diagsOf(positional d) = {
+  diagsOf(d) = {
     s    = syms[d.name];
     mine = match s { #one(decl:) -> decl.line == d.line, _ -> false };
     dup  = match s {

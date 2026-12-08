@@ -126,6 +126,9 @@ pub(crate) fn resolve_overload_set(
     candidates: &[DefId],
     args: &[ResolvedCallArg],
 ) -> TypeId {
+    if !crate::arrow_names::slots::validate_call_arg_order(env, interner, args) {
+        return env.arena.never;
+    }
     let any_atoms = args.iter().any(|a| has_atoms(&env.arena, a.ty));
     if !any_atoms {
         let Some(matched) =
@@ -420,6 +423,12 @@ fn emit_ambiguous_overload_diag(
         .collect();
     if minimal.is_empty() {
         minimal.extend(matched.iter());
+    }
+
+    if crate::arrow_names::sites::try_emit_ambiguous_overload_by_names(
+        env, interner, source, site, args, &minimal,
+    ) {
+        return;
     }
 
     let mut match_info: Vec<(Span, String)> = minimal

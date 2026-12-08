@@ -143,13 +143,13 @@ f(c: bool) = if c { .a = 1; } else { 0 };                                    // 
 
 ## 3. Functions, Named Args, Punning, Currying, Overloads, & UFCS ([`02-02 §2`](./02-lexical-and-syntax/02-grammar-and-surface.md#2-top-level-units-declarations-and-scoping), [`04-03 §4`](./04-type-system-and-verification/03-checking-and-narrowing.md#4-ufcs-infix-precedence-and-overload-coherence))
 
-- **Named args, defaults, & punning:** Parameters are named by default (`positional` forces positional; `k: int = 1` sets a default). Always pun matching names: write `step:` instead of `step: step`.
+- **Named/positional args, defaults, & punning:** Every function parameter may be passed positionally, by name in any order, or as a positional prefix followed by a named suffix (`k: int = 1` sets a default; struct constructors remain strictly named-only). Always pun matching names: write `step:` instead of `step: step`.
 - **Currying & closures:** Surface partial application puts `...` last (`f("a", ...)`); write explicit closures (`x -> f(10, x)`) or curried functions (`make_adder(k: int) -> (int -> int) = x -> k + x;`).
 - **UFCS, overloads, & recursion:** `x.f(y)` lowers to `f(x, y)`; operators lift as `(+)`, `(*)`. Functions overload by parameter types/names; recursion uses structural descent or `@fuel(n)`.
 
 ```zed
-// Named parameter with default value (`step = 1`) and required positional parameter (`base`).
-step_add(positional base: int, step: int = 1) -> int = base + step;
+// Parameter with default value (`step = 1`); callers may pass positionally or by name.
+step_add(base: int, step: int = 1) -> int = base + step;
 
 // Curried function returning a closure `(int) -> int`.
 make_adder(k: int) -> int -> int = x -> k + x;

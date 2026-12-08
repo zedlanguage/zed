@@ -35,7 +35,7 @@ Every facet declares one of three kinds, and the type checker enforces the power
 A user-defined facet is an ordinary compile-time value of the prelude struct `Facet(E, V)` backed by a `Lattice(E)` value. No dedicated `facet` keyword exists.
 
 ```zed
-struct Lattice(positional E) {
+struct Lattice(E) {
   le:     (E, E) -> bool,
   join:   (E, E) -> E,
   top:    E,
@@ -62,7 +62,7 @@ struct Lattice(positional E) {
 type UnaryOp  = #neg | #abs | #not;
 type BinaryOp = #add | #sub | #mul | #div | #mod | #and | #or;
 
-struct Facet(positional E, positional V) {
+struct Facet(E, V) {
   kind:        #semantic | #evidence | #hint,
   lattice:     Lattice(E),
   holds:       ((E, V) -> bool) | #none where (holds is #none) == (kind != #evidence) = #none,
@@ -128,7 +128,7 @@ struct Facet(positional E, positional V) {
   },
 }
 
-struct Reduction(positional E, positional R, positional V) {
+struct Reduction(E, R, V) {
   of:     Facet(E, V),
   from:   Facet(R, V),
   reduce: (E, R) -> E,
@@ -141,7 +141,7 @@ struct Reduction(positional E, positional R, positional V) {
   },
 }
 
-struct Rejection(positional W) {
+struct Rejection(W) {
   site:    Zir,
   witness: W,
   menu:    [Zir],
@@ -167,7 +167,7 @@ parity: Facet(Parity, int) = Facet(
   },
 );
 
-half(positional x: int with parity(#even)) = x div 2;
+half(x: int with parity(#even)) = x div 2;
 
 doubled(n: int with parity(#odd)) = half(n + n);  // Proved via case split + residue algebra
 

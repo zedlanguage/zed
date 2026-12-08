@@ -378,9 +378,6 @@ fn format_type_params(params: &[TypeParamDecl], interner: &Interner) -> String {
         if idx > 0 {
             out.push_str(", ");
         }
-        if p.positional {
-            out.push_str("positional ");
-        }
         out.push_str(interner.resolve_or_empty(p.name));
     }
     out.push(')');
@@ -408,9 +405,6 @@ fn format_fn_sig(
     for (idx, p) in params.iter().enumerate() {
         if idx > 0 {
             out.push_str(", ");
-        }
-        if p.positional {
-            out.push_str("positional ");
         }
         out.push_str(interner.resolve_or_empty(p.name));
         if let Some(tid) = p.ty {

@@ -5,7 +5,7 @@
   "bfsLevel": 1,
   "anchor": "#functions-ufcs",
   "title": "Functions, Named Args, UFCS & `~infix~`",
-  "summary": "Multi-parameter functions default to named arguments unless marked `positional`. Uniform Call Syntax (`x.f(a)`) chains left-to-right, `...` curries remaining arguments, and `~name~` calls any binary function infix.",
+  "summary": "Every function parameter may be passed positionally, by name (in any order), or mixed (positional prefix followed by named suffix). Uniform Call Syntax (`x.f(a)`) chains left-to-right, `...` curries remaining arguments, and `~name~` calls any binary function infix.",
   "highlights": [],
   "prerequisites": [
     "bindings-blocks"
@@ -17,9 +17,9 @@
   "sections": [
     {
       "heading": "Named Arguments by Default & Uniform Call Syntax (UFCS)",
-      "body": "Multi-parameter functions default to named arguments at call sites so argument order bugs cannot slip through. Mark parameters `positional` when positional calls read naturally, and chain any function left-to-right with UFCS (`x.double.clamp(0, 42)`).",
+      "body": "Callers choose at each call site whether to pass arguments positionally, by parameter name in any order, or as a positional prefix followed by a named suffix. Chain any function left-to-right with UFCS (`x.double.clamp(0, 42)` or `x.double.clamp(hi: 42, lo: 0)`).",
       "keyPoints": [
-        "Single-parameter functions and `positional` parameters support concise dot chaining.",
+        "Every function parameter works seamlessly with positional calls, named calls, and concise dot chaining.",
         "Named arguments make multi-parameter calls self-documenting at every call site.",
         "Traits pair interface methods with verifiable algebraic `@law` specifications checked statically."
       ]
@@ -32,7 +32,7 @@
       "description": "Chains `double` and `clamp` cleanly on an integer value.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "double(positional x: int) -> int = x * 2;\nclamp(positional v: int, positional lo: int, positional hi: int) -> int =\n  if v < lo { lo } else if v > hi { hi } else { v };\n\nmain() -> int = 25.double.clamp(0, 42);",
+      "code": "double(x: int) -> int = x * 2;\nclamp(v: int, lo: int, hi: int) -> int =\n  if v < lo { lo } else if v > hi { hi } else { v };\n\nmain() -> int = 25.double.clamp(0, 42);",
       "expectedOutput": "int:42",
       "expectedTypes": [
         "25.double: int",
@@ -47,7 +47,7 @@
       "prompt": "Try changing `25` to `15` in `25.double.clamp(0, 42)` and watch the pipeline return `30` instead of clamping at `42`.",
       "hint": "`15.double.clamp(0, 42)` desugars directly to `clamp(double(15), 0, 42)`.",
       "mode": "executable",
-      "tryCode": "double(positional x: int) -> int = x * 2;\nclamp(positional v: int, positional lo: int, positional hi: int) -> int =\n  if v < lo { lo } else if v > hi { hi } else { v };\n\nmain() -> int = 15.double.clamp(0, 42);",
+      "tryCode": "double(x: int) -> int = x * 2;\nclamp(v: int, lo: int, hi: int) -> int =\n  if v < lo { lo } else if v > hi { hi } else { v };\n\nmain() -> int = 15.double.clamp(0, 42);",
       "expectedOutput": "int:30"
     }
   ]

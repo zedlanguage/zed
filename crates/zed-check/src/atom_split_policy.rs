@@ -157,7 +157,6 @@ mod tests {
             name: fn_name,
             params: vec![crate::env::ParamSig {
                 name: p_name,
-                positional: false,
                 ty: exp_with_err,
                 has_default: false,
                 span: Span::synthetic(),

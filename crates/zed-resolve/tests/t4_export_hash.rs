@@ -77,7 +77,7 @@ pub_fn(xs: [int], p: { x: int }, flag: bool) {
     f3 = p?.x;
     chk = p is { x: int };
     rng = 0..<10;
-    lam = (positional z: int = 1) -> if flag { z } else { m1 + m2 + f1 + f2 };
+    lam = (z: int = 1) -> if flag { z } else { m1 + m2 + f1 + f2 };
     if flag { return (w, arr, out, m3, f3, chk, rng, lam(2)) with bound(2); };
     (w, arr, out, m3, f3, chk, rng, lam(2))
 }

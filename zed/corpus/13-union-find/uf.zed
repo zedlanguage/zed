@@ -5,7 +5,7 @@
 // component.
 struct Edge { a: int, b: int }
 
-components(positional n, positional edges) = loop {
+components(n, edges) = loop {
   initial label = for v in 0..<n { v };
   label' = for v in 0..<n {
     min(label[v], (for e in edges where e.a == v || e.b == v {

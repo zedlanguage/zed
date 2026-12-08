@@ -66,15 +66,15 @@ NameChar      = [A-Za-z0-9_]
 - **Type variables:** Inside type expressions, a single-segment name matching `[A-Z][0-9]*` (with no trailing `'`) — such as `T`, `K`, `V`, `T1` — is a type variable and names nothing else. Any other capitalized name in a type (such as `Point`, `Utf8String`, `Result`) **MUST** resolve to a declared type.
 - **No Unicode confusables:** Non-ASCII letters or symbols in identifier position are rejected immediately as `UnexpectedChar` (or `ForbiddenBidiChar`) without requiring Unicode confusable or transliteration tables in the compiler. Non-ASCII text belongs in comments, string literals, and unit text.
 
-### 3.2 Reserved Keywords (37 Exact Words)
+### 3.2 Reserved Keywords (36 Exact Words)
 
-The following 37 ASCII words are reserved outright and **MUST NOT** be used as identifiers:
+The following 36 ASCII words are reserved outright and **MUST NOT** be used as identifiers:
 
 | Group | Keywords |
 |---|---|
 | Declarations | `struct`, `type`, `interface`, `grammar`, `import`, `local`, `law`, `proof`, `test` |
 | Control & Time | `if`, `else`, `match`, `for`, `loop`, `while`, `until`, `break`, `initial`, `return`, `emit` |
-| Remap, Modifiers & Views | `as`, `into`, `with`, `without`, `matching`, `positional`, `this` |
+| Remap, Modifiers & Views | `as`, `into`, `with`, `without`, `matching`, `this` |
 | Operators & Order | `in`, `not`, `is`, `div`, `mod`, `asc`, `desc`, `unordered` |
 | Booleans | `true`, `false` |
 

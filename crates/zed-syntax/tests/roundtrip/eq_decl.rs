@@ -68,10 +68,7 @@ pub(crate) fn push_decl_eq(
             l1 == l2
                 && n1 == n2
                 && tp1.len() == tp2.len()
-                && tp1
-                    .iter()
-                    .zip(tp2)
-                    .all(|(x, y)| x.positional == y.positional && x.name == y.name)
+                && tp1.iter().zip(tp2).all(|(x, y)| x.name == y.name)
                 && f1.len() == f2.len()
                 && f1
                     .iter()
@@ -95,10 +92,7 @@ pub(crate) fn push_decl_eq(
             if l1 != l2
                 || n1 != n2
                 || tp1.len() != tp2.len()
-                || !tp1
-                    .iter()
-                    .zip(tp2)
-                    .all(|(x, y)| x.positional == y.positional && x.name == y.name)
+                || !tp1.iter().zip(tp2).all(|(x, y)| x.name == y.name)
             {
                 return false;
             }
@@ -389,7 +383,6 @@ fn push_params_eq_with(
                 _ => false,
             };
             pat_ok
-                && x.positional == y.positional
                 && x.name == y.name
                 && push_opt_ty(x.ty, y.ty, work)
                 && push_opt_expr(x.default, y.default, work)

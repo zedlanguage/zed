@@ -22,19 +22,19 @@ type CodecClass = #canonicalCodec | #codec | #lossyCodec;
 
 // Lossy, lossless (`roundTrip: decode(encode(v)) == v`), and canonical
 // (`roundTrip` + `canonical: encode(decode(w)) == w`) codec protocol shapes.
-type LossyCodec(positional W, positional V) = {
+type LossyCodec(W, V) = {
     name: Utf8String,
     decode: ([W | CodecError]) -> [V | CodecError],
     encode: ([V]) -> [W]
 };
 
-type Codec(positional W, positional V) = {
+type Codec(W, V) = {
     name: Utf8String,
     decode: ([W | CodecError]) -> [V | CodecError],
     encode: ([V]) -> [W]
 };
 
-type CanonicalCodec(positional W, positional V) = {
+type CanonicalCodec(W, V) = {
     name: Utf8String,
     decode: ([W | CodecError]) -> [V | CodecError],
     encode: ([V]) -> [W]

@@ -577,19 +577,19 @@ fn r6_r5_u5_declared_custom_sink_non_clean_labels_and_m8_m12_kills() -> TestRes 
     let hdr = r#"
 slot2sink(tag: Utf8String, extra: Utf8String, cmd: Utf8String) -> Utf8String = cmd;
 slot3sink(tag: Utf8String, extra: Utf8String, mid: Utf8String, cmd: Utf8String) -> Utf8String = cmd;
-app_extra(f: (Utf8String, Utf8String, Utf8String) -> Utf8String, u: Utf8String) -> Utf8String =
-    f("t", extra: u, "clean");
+app_extra(f: (tag: Utf8String, extra: Utf8String, cmd: Utf8String) -> Utf8String, u: Utf8String) -> Utf8String =
+    f("t", extra: u, cmd: "clean");
 "#;
 
     // 1. Declared non-clean labels MUST NOT false-positive (kills M8 & M12!).
     let ok_src = format!(
         r#"{hdr}
 ok(u: Utf8String with taint(#untrusted)) -> Utf8String = {{
-    local _a = slot2sink("t", extra: u, "clean");
-    local _b = "t".slot2sink(extra: u, "clean");
-    local _c = "t".slot2sink(cmd: "clean", u);
-    local _d = "t".slot3sink(extra: "x", u, "clean");
-    slot3sink("t", extra: "x", u, "clean")
+    local _a = slot2sink("t", extra: u, cmd: "clean");
+    local _b = "t".slot2sink(extra: u, cmd: "clean");
+    local _c = "t".slot2sink(cmd: "clean", extra: u);
+    local _d = "t".slot3sink(extra: "x", mid: u, cmd: "clean");
+    slot3sink("t", extra: "x", mid: u, cmd: "clean")
 }};
 "#
     );
@@ -615,17 +615,17 @@ ok(u: Utf8String with taint(#untrusted)) -> Utf8String = {{
         (
             "u5_ufcs_slot2_clean_hit",
             "bad(u: Utf8String with taint(#untrusted)) -> Utf8String = \"t\".slot2sink(extra: \"x\", u);",
-            true,
+            false,
         ),
         (
             "u5_ufcs_slot3_clean_hit",
             "bad(u: Utf8String with taint(#untrusted)) -> Utf8String = \"t\".slot3sink(extra: \"x\", \"ok\", u);",
-            true,
+            false,
         ),
         (
             "u5_free_slot2_clean_hit",
             "bad(u: Utf8String with taint(#untrusted)) -> Utf8String = slot2sink(\"t\", extra: \"x\", u);",
-            true,
+            false,
         ),
         (
             "u5_undeclared_bogus_label_fail_closed",

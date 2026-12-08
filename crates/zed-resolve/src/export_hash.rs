@@ -470,18 +470,15 @@ fn schedule_callable_hash(
     }
     h.write_u64(u64::try_from(params.len()).unwrap_or(u64::MAX));
     for p in params {
-        h.write_bool(p.positional);
         h.write_bool(p.ty.is_some());
         h.write_bool(p.default.is_some());
     }
     // Match `walk_aux::step_bind_param`: each param's type and default resolve
     // BEFORE introducing that param's own alpha slot.
     for p in params.iter().rev() {
-        let public_name = (!p.positional && (public_interface || params.len() >= 2))
-            || (public_interface && params.len() == 1);
         work.push(HashWork::BindParam {
             name: p.name,
-            public_name,
+            public_name: public_interface || params.len() >= 2,
         });
         if let Some(d) = p.default {
             work.push(HashWork::Expr(d));
