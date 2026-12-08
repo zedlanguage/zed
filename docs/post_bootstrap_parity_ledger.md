@@ -8,11 +8,11 @@ Every Rust production file in the workspace is accounted for in **Section 5** be
 
 | Classification | Rust Files | Rust LOC | Meaning & Ownership |
 | --- | ---: | ---: | --- |
-| `PARITY_COMPLETE_R8_01` | 2161 | 769641 | Ported and verified in `R8-00`, `R8-01`, `R7-R1-W1`/`W3`, or `R9-00`–`R9-02c` across `zed/` and `libzed/src/`. |
-| `POST_R8_SEALED_PORT_NOW` | 179 | 63454 | Sealed after `R8-01` (incl. `R6-R3..R5`, `R7-03b` & `R7-R1-W1`/`W4`) -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
+| `PARITY_COMPLETE_R8_01` | 2162 | 769986 | Ported and verified in `R8-00`, `R8-01`, `R7-R1-W1`/`W3`, or `R9-00`–`R9-02c` across `zed/` and `libzed/src/`. |
+| `POST_R8_SEALED_PORT_NOW` | 179 | 63618 | Sealed after `R8-01` (incl. `R6-R3..R5`, `R7-03b` & `R7-R1-W1`/`W4`) -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
 | `POST_R8_INFLIGHT_PORT_NEXT` | 71 | 27080 | Tracked parallel `R9-00b`/`R9-02c` subsystems -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
 | `HOST_ONLY_INFRA` | 26 | 9713 | Strictly minimized Rust-only host tooling (`xtask`, `zed-benchkit`, `zedc` bootstrap CLI shim). |
-| **Total Rust Production** | **2437** | **869888** | **22 / 22 workspace crates accounted for (0 omitted, 0 unported gap).** |
+| **Total Rust Production** | **2438** | **870397** | **22 / 22 workspace crates accounted for (0 omitted, 0 unported gap).** |
 
 Pure-Zed codebase footprint at `9cd3ca082`:
 - Repository `zed/**/*.zed`: **261 files** (**78931 LOC**) across `zed/{compiler,rt,bootstrap,bootstrap_full,tooling,backend,lib,verify,prelude,apps,corpus}/`.
@@ -25,7 +25,7 @@ Pure-Zed codebase footprint at `9cd3ca082`:
 | `xtask` | 11 | 4540 | 0 | 0 | 0 | 11 | Host-only Cargo DAG, hygiene, and coverage task runner |
 | `zed-benchkit` | 6 | 2152 | 0 | 0 | 0 | 6 | Host-only Linux perf_event_open PMU scaling harness |
 | `zed-check` | 612 | 226604 | 544 | 63 | 5 | 0 | `zed/compiler/check.zed`, `zed/bootstrap_full/compiler/{check_r6_backpatch,idempotent,theories_store}.zed` |
-| `zed-codegen` | 192 | 69093 | 192 | 0 | 0 | 0 | `zed/compiler/clif_shim.zed`, `zed/backend/{native_x64,native_arm64}.zed` |
+| `zed-codegen` | 193 | 69438 | 193 | 0 | 0 | 0 | `zed/compiler/clif_shim.zed`, `zed/backend/{native_x64,native_arm64}.zed` |
 | `zed-diag` | 17 | 4471 | 17 | 0 | 0 | 0 | `zed/compiler/diag.zed`, `libzed/src/text/diag.zed` |
 | `zed-domains` | 67 | 20560 | 67 | 0 | 0 | 0 | `zed/compiler/domains.zed` |
 | `zed-driver` | 119 | 47847 | 81 | 10 | 28 | 0 | `zed/compiler/driver.zed`, `zed/bootstrap_full/compiler/{live_eval,live_patch,rpc_split}.zed`, `zed/bootstrap_full/fixpoint_full.zed` |
@@ -39,7 +39,7 @@ Pure-Zed codebase footprint at `9cd3ca082`:
 | `zed-rt` | 308 | 105063 | 242 | 28 | 38 | 0 | `zed/rt/libzed.zed`, `zed/bootstrap_full/rt/{reactive_dag,retained_port,resource,codec_text_tsv,codec_archive,vfs,persist_store}.zed` |
 | `zed-span` | 4 | 1028 | 4 | 0 | 0 | 0 | `zed/compiler/span.zed` |
 | `zed-stage` | 139 | 54019 | 115 | 24 | 0 | 0 | `zed/compiler/stage.zed`, `zed/bootstrap_full/compiler/{reactive,stage_r7_ext}.zed` |
-| `zed-syntax` | 102 | 34554 | 52 | 50 | 0 | 0 | `zed/compiler/syntax.zed`, `zed/bootstrap_full/compiler/{format,user_grammar}.zed` |
+| `zed-syntax` | 102 | 34718 | 52 | 50 | 0 | 0 | `zed/compiler/syntax.zed`, `zed/bootstrap_full/compiler/{format,user_grammar}.zed` |
 | `zed-types` | 67 | 24158 | 67 | 0 | 0 | 0 | `zed/compiler/types.zed` |
 | `zed-verify` | 210 | 72757 | 210 | 0 | 0 | 0 | `zed/compiler/verify.zed`, `zed/verify/self_proofs.zed` |
 | `zed-zir` | 258 | 93276 | 258 | 0 | 0 | 0 | `zed/compiler/zir.zed` |
@@ -172,7 +172,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `crates/zed-rt/src/codec_archive` | `R9-02c/archive-codecs` | `POST_R8_INFLIGHT_PORT_NEXT` | `R9-03/port-codecs-vfs-parity` |
 | `crates/zed-rt/src/vfs` | `R9-02c/vfs-core` | `POST_R8_INFLIGHT_PORT_NEXT` | `R9-03/port-codecs-vfs-parity` |
 
-## 5. Exhaustive Mechanical Rust Production File Manifest (`2,437` Files / `22` Crates)
+## 5. Exhaustive Mechanical Rust Production File Manifest (`2,438` Files / `22` Crates)
 
 | Crate | Path | LOC | Classification | Pure-Zed Counterpart / Target | Owner |
 | --- | --- | ---: | --- | --- | --- |
@@ -907,7 +907,8 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-codegen` | `crates/zed-codegen/src/par_fork/lower.rs` | 386 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/proof_fold.rs` | 396 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/proof_opts.rs` | 494 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
-| `zed-codegen` | `crates/zed-codegen/src/proof_taint.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
+| `zed-codegen` | `crates/zed-codegen/src/proof_taint.rs` | 454 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
+| `zed-codegen` | `crates/zed-codegen/src/proof_taint_refine.rs` | 370 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed | `R7-R1-W2/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/quant_simd.rs` | 49 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/quant_simd/emit.rs` | 293 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/quant_simd/exec.rs` | 303 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
@@ -977,8 +978,8 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-codegen` | `crates/zed-codegen/src/ssa_lower_fuel/ledger.rs` | 296 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/ssa_lower_fuel/scc.rs` | 165 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/ssa_lower_fuel/trampoline.rs` | 413 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
-| `zed-codegen` | `crates/zed-codegen/src/ssa_lower_par_bool.rs` | 404 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
-| `zed-codegen` | `crates/zed-codegen/src/ssa_lower_par_bool_inline.rs` | 148 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
+| `zed-codegen` | `crates/zed-codegen/src/ssa_lower_par_bool.rs` | 421 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
+| `zed-codegen` | `crates/zed-codegen/src/ssa_lower_par_bool_inline.rs` | 152 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/ssa_ports.rs` | 159 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/ssa_prim.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/ssa_restitute.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
@@ -1988,8 +1989,8 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-syntax` | `crates/zed-syntax/src/diag_convert.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/diag_dot_assign.rs` | 271 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed | `R7-R1-W2/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/error.rs` | 405 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/format/canon.rs` | 469 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/format/canon_decl.rs` | 429 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/format/canon.rs` | 472 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/format/canon_decl.rs` | 435 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/format/canon_dot_assign.rs` | 408 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed | `R7-R1-W2/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/format/canon_error.rs` | 70 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed | `R7-R1-W2/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/format/canon_expr.rs` | 474 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
@@ -1997,16 +1998,16 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-syntax` | `crates/zed-syntax/src/format/canon_items.rs` | 357 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/format/canon_pat.rs` | 204 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/format/canon_trivia.rs` | 237 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/format/canon_ty_pat.rs` | 318 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/format/decl.rs` | 354 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/format/canon_ty_pat.rs` | 388 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/format/decl.rs` | 360 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/format/doc.rs` | 454 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/format/dot_assign.rs` | 423 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed | `R7-R1-W2/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/format/expr.rs` | 477 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/format/gen.rs` | 95 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/format/mod.rs` | 368 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/format/mod.rs` | 416 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/format/prec.rs` | 427 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/format/trivia.rs` | 304 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-syntax` | `crates/zed-syntax/src/format/ty_pat.rs` | 411 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-syntax` | `crates/zed-syntax/src/format/ty_pat.rs` | 442 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/lexer/literal.rs` | 477 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/lexer/mod.rs` | 478 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/lexer/nfc.rs` | 284 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |

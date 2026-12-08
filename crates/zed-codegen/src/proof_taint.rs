@@ -1,16 +1,22 @@
 //! Bottom-up call detection and `O(V + E)` forward `BoxedWord` taint analysis
 //! for runtime failure-atom propagation across ZIR regions and functions.
 
+#[path = "proof_taint_refine.rs"]
+mod refine;
+
+use refine::{
+    AtomBits, UNTRACKED_BIT, compute_func_needs_stack_guard, compute_par_bool_inline,
+    else_body_uncaught_fact_mask, else_slot0_escape_mask, is_atom_union, is_static_bool,
+    is_static_gamma_selector, is_untyped_any, mark, mark_region_param, mark_slice,
+    seed_lambda_taint,
+};
 use zed_ds::Id;
 use zed_zir::{
-    ApplyTarget, FuncId, ModuleRcPlan, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule,
-    ZirType,
+    ApplyTarget, FuncId, IdSpan, ModuleRcPlan, NodeId, NodeKind, PrimOp, RegionId, ValueId,
+    ZirModule, ZirType,
 };
 
 pub(crate) use crate::proof_fold::compute_region_has_calls;
-use crate::proof_fold::domain_fits_signed_i64;
-use crate::ssa_restitute::collect_needed_restitute_funcs;
-use crate::tail_call::{analyze_func_tail_calls_unopt, region_has_non_tail_calls_unopt};
 
 /// Result of module-wide call detection and failure-atom boxing analysis.
 pub(crate) struct TaintAnalysis {
@@ -25,7 +31,12 @@ enum RegionParent {
     Func(FuncId),
     GammaBranch(NodeId),
     ThetaBody(NodeId),
-    ElseBody { node: NodeId, has_default: bool },
+    ElseBody {
+        node: NodeId,
+        body: RegionId,
+        arms: IdSpan,
+        default_arm: Option<RegionId>,
+    },
     ElseHandler(NodeId),
 }
 
@@ -37,26 +48,10 @@ struct ConsumerGraph {
     param_loads: Vec<Vec<ValueId>>,
 }
 
-fn compute_func_needs_stack_guard(
-    module: &ZirModule,
-    rc_plan: &ModuleRcPlan,
-    region_calls: &[bool],
-) -> Vec<bool> {
-    let rest_funcs = collect_needed_restitute_funcs(module, rc_plan);
-    let mut guarded = vec![false; module.funcs.len()];
-    for (fid, fdef) in module.funcs.iter_enumerated() {
-        let has_any = region_calls.get(fdef.body.index()).copied().unwrap_or(true);
-        if !has_any {
-            continue;
-        }
-        if rest_funcs.contains(&fid) {
-            guarded[fid.index()] = true;
-            continue;
-        }
-        let tail_plan = analyze_func_tail_calls_unopt(module, rc_plan, fid, fdef.body);
-        guarded[fid.index()] = region_has_non_tail_calls_unopt(module, fdef.body, &tail_plan);
-    }
-    guarded
+struct SeedCtx<'a> {
+    region_calls: &'a [bool],
+    func_guarded: &'a [bool],
+    par_bool_inline: &'a [bool],
 }
 
 fn set_parent(parents: &mut [Option<RegionParent>], rid: RegionId, parent: RegionParent) {
@@ -113,10 +108,8 @@ fn record_node_edges(
     region_parent: &mut [Option<RegionParent>],
     param_loads: &mut [Vec<ValueId>],
 ) {
-    for (slot, &inp) in module.node_inputs(nid).unwrap_or(&[]).iter().enumerate() {
-        if let Ok(slot_u32) = u32::try_from(slot) {
-            push_adj(input_uses, inp.index(), (nid, slot_u32));
-        }
+    for (slot_u32, &inp) in (0u32..).zip(module.node_inputs(nid).unwrap_or(&[])) {
+        push_adj(input_uses, inp.index(), (nid, slot_u32));
     }
     match kind {
         NodeKind::Apply {
@@ -147,7 +140,9 @@ fn record_node_edges(
                 body,
                 RegionParent::ElseBody {
                     node: nid,
-                    has_default: default_arm.is_some(),
+                    body,
+                    arms,
+                    default_arm,
                 },
             );
             for arm in module.else_arms(arms).unwrap_or(&[]) {
@@ -173,100 +168,93 @@ fn record_node_edges(
     }
 }
 
-#[inline]
-fn mark(vid: ValueId, boxed: &mut [bool], work: &mut Vec<ValueId>) {
-    if let Some(slot) = boxed.get_mut(vid.index())
-        && !*slot
-    {
-        *slot = true;
-        work.push(vid);
-    }
-}
-
-fn mark_slice(vids: &[ValueId], boxed: &mut [bool], work: &mut Vec<ValueId>) {
-    for &v in vids {
-        mark(v, boxed, work);
-    }
-}
-
 fn seed_tainted_values(
     module: &ZirModule,
-    region_calls: &[bool],
-    func_guarded: &[bool],
-    boxed: &mut [bool],
+    seeds: &SeedCtx<'_>,
+    atom_bits: &mut AtomBits,
+    masks: &mut [u64],
     work: &mut Vec<ValueId>,
 ) {
     for (fid, fdef) in module.funcs.iter_enumerated() {
         if let Some(reg) = module.regions.get(fdef.body) {
-            if func_guarded[fid.index()] {
-                mark_slice(&reg.results, boxed, work);
+            if seeds.func_guarded[fid.index()] {
+                mark_slice(&reg.results, UNTRACKED_BIT, masks, work);
             } else {
                 for &rvid in &reg.results {
                     if is_atom_union(module, rvid) {
-                        mark(rvid, boxed, work);
+                        let bits = module
+                            .edge_fact(rvid)
+                            .map_or(UNTRACKED_BIT, |f| atom_bits.mask_for_type(&f.ty));
+                        mark(rvid, bits, masks, work);
                     }
                 }
             }
             for &pvid in &reg.params {
                 if is_untyped_any(module, pvid) {
-                    mark(pvid, boxed, work);
+                    mark(pvid, UNTRACKED_BIT, masks, work);
                 }
             }
         }
     }
-    seed_tainted_nodes(module, region_calls, func_guarded, boxed, work);
+    seed_tainted_nodes(module, seeds, atom_bits, masks, work);
 }
 
 fn seed_tainted_nodes(
     module: &ZirModule,
-    region_calls: &[bool],
-    func_guarded: &[bool],
-    boxed: &mut [bool],
+    seeds: &SeedCtx<'_>,
+    atom_bits: &mut AtomBits,
+    masks: &mut [u64],
     work: &mut Vec<ValueId>,
 ) {
+    let (region_calls, func_guarded) = (seeds.region_calls, seeds.func_guarded);
+    let is_inline = |n: NodeId| {
+        seeds
+            .par_bool_inline
+            .get(n.index())
+            .copied()
+            .unwrap_or(false)
+    };
     for (nid, node) in module.nodes.iter_enumerated() {
+        let outs = module.node_outputs(nid).unwrap_or(&[]);
         match node.kind {
             NodeKind::Lambda {
                 body, param_count, ..
-            } => {
-                if let Some(reg) = module.regions.get(body) {
-                    if region_calls.get(body.index()).copied().unwrap_or(true) {
-                        mark_slice(&reg.results, boxed, work);
-                    }
-                    for &pvid in reg.params.iter().take(param_count as usize) {
-                        if is_untyped_any(module, pvid) {
-                            mark(pvid, boxed, work);
-                        }
-                    }
-                }
-            }
+            } => seed_lambda_taint(module, region_calls, (body, param_count), masks, work),
+            NodeKind::ParBool {
+                full_scan: false, ..
+            } if !is_inline(nid) => mark_slice(outs, UNTRACKED_BIT, masks, work),
             NodeKind::Apply {
                 target: ApplyTarget::Indirect,
             }
-            | NodeKind::ParBool {
-                full_scan: false, ..
-            }
-            | NodeKind::ParFork { .. } => {
-                mark_slice(module.node_outputs(nid).unwrap_or(&[]), boxed, work)
-            }
+            | NodeKind::ParFork { .. } => mark_slice(outs, UNTRACKED_BIT, masks, work),
             NodeKind::DagSchedule { chunks, .. } => {
-                mark_slice(module.node_outputs(nid).unwrap_or(&[]), boxed, work);
+                mark_slice(outs, UNTRACKED_BIT, masks, work);
                 crate::par_fork::for_each_tainted_dag_result(module, chunks, |v| {
-                    mark(v, boxed, work);
+                    mark(v, UNTRACKED_BIT, masks, work);
                 });
             }
             NodeKind::Apply {
                 target: ApplyTarget::Direct(fid),
             } if func_guarded.get(fid.index()).copied().unwrap_or(true) => {
-                mark_slice(module.node_outputs(nid).unwrap_or(&[]), boxed, work);
+                mark_slice(outs, UNTRACKED_BIT, masks, work);
+            }
+            NodeKind::ElseHandle {
+                body,
+                arms,
+                default_arm: None,
+            } => {
+                let uncaught = else_body_uncaught_fact_mask(module, body, arms, atom_bits);
+                if let Some(&o0) = outs.first() {
+                    mark(o0, uncaught, masks, work);
+                }
             }
             NodeKind::PortCall { .. } => {
-                for &ovid in module.node_outputs(nid).unwrap_or(&[]) {
+                for &ovid in outs {
                     if !module
                         .edge_fact(ovid)
                         .is_some_and(|f| matches!(f.ty, ZirType::State(_)))
                     {
-                        mark(ovid, boxed, work);
+                        mark(ovid, UNTRACKED_BIT, masks, work);
                     }
                 }
             }
@@ -274,7 +262,7 @@ fn seed_tainted_nodes(
                 if let Some(&sel) = module.node_inputs(nid).and_then(|i| i.first())
                     && !is_static_gamma_selector(module, sel)
                 {
-                    mark_slice(module.node_outputs(nid).unwrap_or(&[]), boxed, work);
+                    mark_slice(outs, UNTRACKED_BIT, masks, work);
                 }
             }
             NodeKind::Theta { body } => {
@@ -284,7 +272,7 @@ fn seed_tainted_nodes(
                     .and_then(|r| r.results.first())
                     .is_some_and(|&c| is_static_bool(module, c));
                 if !cond_is_bool {
-                    mark_slice(module.node_outputs(nid).unwrap_or(&[]), boxed, work);
+                    mark_slice(outs, UNTRACKED_BIT, masks, work);
                 }
             }
             _ => {}
@@ -292,96 +280,53 @@ fn seed_tainted_nodes(
     }
 }
 
-fn is_untyped_any(module: &ZirModule, vid: ValueId) -> bool {
-    module
-        .edge_fact(vid)
-        .is_none_or(|f| matches!(f.ty, ZirType::Unknown))
-}
-
-fn is_atom_union(module: &ZirModule, vid: ValueId) -> bool {
-    module.edge_fact(vid).is_some_and(|f| {
-        matches!(
-            &f.ty,
-            ZirType::Union(arms) if arms.iter().any(|t| matches!(t, ZirType::Atom(_)))
-        )
-    })
-}
-
-fn is_static_bool(module: &ZirModule, vid: ValueId) -> bool {
-    module
-        .edge_fact(vid)
-        .is_some_and(|f| !f.needs_rc() && f.ty == ZirType::Bool)
-}
-
-fn is_static_gamma_selector(module: &ZirModule, vid: ValueId) -> bool {
-    module.edge_fact(vid).is_some_and(|f| {
-        !f.needs_rc()
-            && (f.ty == ZirType::Bool
-                || (f.ty == ZirType::Int && f.domain.as_ref().is_some_and(domain_fits_signed_i64)))
-    })
-}
-
-#[inline]
-fn mark_region_param(
-    module: &ZirModule,
-    rid: RegionId,
-    idx: usize,
-    boxed: &mut [bool],
-    work: &mut Vec<ValueId>,
-) {
-    if let Some(&pvid) = module.regions.get(rid).and_then(|r| r.params.get(idx)) {
-        mark(pvid, boxed, work);
-    }
-}
-
 fn propagate_region_result(
     module: &ZirModule,
     graph: &ConsumerGraph,
-    rid: RegionId,
-    slot: usize,
-    boxed: &mut [bool],
+    atom_bits: &AtomBits,
+    (rid, slot, bits): (RegionId, usize, u64),
+    masks: &mut [u64],
     work: &mut Vec<ValueId>,
 ) {
     match graph.region_parent.get(rid.index()).copied().flatten() {
         Some(RegionParent::Func(fid)) => {
             for &cnid in &graph.direct_calls[fid.index()] {
                 if let Some(&out) = module.node_outputs(cnid).and_then(|o| o.get(slot)) {
-                    mark(out, boxed, work);
+                    mark(out, bits, masks, work);
                 }
             }
         }
         Some(RegionParent::GammaBranch(gnid) | RegionParent::ElseHandler(gnid)) => {
             if let Some(&out) = module.node_outputs(gnid).and_then(|o| o.get(slot)) {
-                mark(out, boxed, work);
+                mark(out, bits, masks, work);
             }
         }
         Some(RegionParent::ElseBody {
             node: enid,
-            has_default,
+            body,
+            arms,
+            default_arm,
         }) => {
-            if (slot > 0 || !has_default)
-                && let Some(&out) = module.node_outputs(enid).and_then(|o| o.get(slot))
-            {
-                mark(out, boxed, work);
-            }
-            if slot == 0
-                && let Some(NodeKind::ElseHandle {
-                    default_arm: Some(def),
-                    ..
-                }) = module.nodes.get(enid).map(|n| n.kind)
-            {
-                mark_region_param(module, def, 0, boxed, work);
+            if slot > 0 {
+                if let Some(&out) = module.node_outputs(enid).and_then(|o| o.get(slot)) {
+                    mark(out, bits, masks, work);
+                }
+            } else if let Some(def) = default_arm {
+                mark_region_param(module, def, 0, bits, masks, work);
+            } else if let Some(&out) = module.node_outputs(enid).and_then(|o| o.first()) {
+                let esc = else_slot0_escape_mask(module, enid, (body, arms), bits, atom_bits);
+                mark(out, esc, masks, work);
             }
         }
         Some(RegionParent::ThetaBody(tnid)) => {
             let outs = module.node_outputs(tnid).unwrap_or(&[]);
             if slot == 0 {
-                mark_slice(outs, boxed, work);
+                mark_slice(outs, bits, masks, work);
             } else {
                 let pslot = slot - 1;
-                mark_region_param(module, rid, pslot, boxed, work);
+                mark_region_param(module, rid, pslot, bits, masks, work);
                 if let Some(&out) = outs.get(pslot) {
-                    mark(out, boxed, work);
+                    mark(out, bits, masks, work);
                 }
             }
         }
@@ -391,9 +336,8 @@ fn propagate_region_result(
 
 fn propagate_node_consumer(
     module: &ZirModule,
-    nid: NodeId,
-    input_slot: u32,
-    boxed: &mut [bool],
+    (nid, input_slot, bits): (NodeId, u32, u64),
+    masks: &mut [u64],
     work: &mut Vec<ValueId>,
 ) {
     let Some(node) = module.nodes.get(nid) else {
@@ -407,16 +351,16 @@ fn propagate_node_consumer(
                 op,
                 PrimOp::Eq | PrimOp::Ne | PrimOp::AtomIs(_) | PrimOp::IsAnyAtom
             ) {
-                mark_slice(outputs, boxed, work);
+                mark_slice(outputs, bits, masks, work);
             }
         }
         NodeKind::Gamma { branches } => {
             if slot == 0 {
-                mark_slice(outputs, boxed, work);
+                mark_slice(outputs, bits, masks, work);
             } else {
                 let param_idx = slot - 1;
                 for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                    mark_region_param(module, br, param_idx, boxed, work);
+                    mark_region_param(module, br, param_idx, bits, masks, work);
                 }
             }
         }
@@ -431,40 +375,41 @@ fn propagate_node_consumer(
             if !guarded || slot > 0 {
                 let param_idx = slot - usize::from(guarded);
                 for &br in module.gamma_branches(branches).unwrap_or(&[]) {
-                    mark_region_param(module, br, param_idx, boxed, work);
+                    mark_region_param(module, br, param_idx, bits, masks, work);
                 }
             }
         }
-        NodeKind::Theta { body } => mark_region_param(module, body, slot, boxed, work),
+        NodeKind::Theta { body } => mark_region_param(module, body, slot, bits, masks, work),
         NodeKind::ElseHandle {
             body,
             arms,
             default_arm,
         } => {
-            mark_region_param(module, body, slot, boxed, work);
+            mark_region_param(module, body, slot, bits, masks, work);
             for arm in module.else_arms(arms).unwrap_or(&[]) {
-                mark_region_param(module, arm.handler, slot + 1, boxed, work);
+                mark_region_param(module, arm.handler, slot + 1, bits, masks, work);
             }
             if let Some(def) = default_arm {
-                mark_region_param(module, def, slot + 1, boxed, work);
+                mark_region_param(module, def, slot + 1, bits, masks, work);
             }
         }
         NodeKind::Lambda {
             body, param_count, ..
-        } => mark_region_param(module, body, param_count as usize + slot, boxed, work),
+        } => mark_region_param(module, body, param_count as usize + slot, bits, masks, work),
         NodeKind::Apply {
             target: ApplyTarget::Direct(callee_fid),
         } => {
             if let Some(fdef) = module.funcs.get(callee_fid) {
-                mark_region_param(module, fdef.body, slot, boxed, work);
+                mark_region_param(module, fdef.body, slot, bits, masks, work);
             }
         }
         _ => {}
     }
 }
 
-/// Runs bottom-up call detection and forward monotone worklist propagation in
-/// `O(V + E)` time to determine every value that must remain `BoxedWord`.
+/// Runs bottom-up call detection and a single forward monotone `u64` bitmask
+/// worklist pass in `O(V + E)` time to determine every value that must remain
+/// `BoxedWord`.
 pub(crate) fn analyze_taint_and_calls(
     module: &ZirModule,
     rc_plan: &ModuleRcPlan,
@@ -472,27 +417,36 @@ pub(crate) fn analyze_taint_and_calls(
 ) -> TaintAnalysis {
     let region_has_calls = compute_region_has_calls(module, order);
     let func_guarded = compute_func_needs_stack_guard(module, rc_plan, &region_has_calls);
+    let par_bool_inline = compute_par_bool_inline(module, order);
     let graph = build_consumer_graph(module);
-    let mut forced_boxed = vec![false; module.values.len()];
+    let seeds = SeedCtx {
+        region_calls: &region_has_calls,
+        func_guarded: &func_guarded,
+        par_bool_inline: &par_bool_inline,
+    };
+    let mut atom_bits = AtomBits::default();
+    let mut masks = vec![0u64; module.values.len()];
     let mut work = Vec::new();
-
-    seed_tainted_values(
-        module,
-        &region_has_calls,
-        &func_guarded,
-        &mut forced_boxed,
-        &mut work,
-    );
+    seed_tainted_values(module, &seeds, &mut atom_bits, &mut masks, &mut work);
     while let Some(v) = work.pop() {
         let vi = v.index();
-        mark_slice(&graph.param_loads[vi], &mut forced_boxed, &mut work);
+        let bits = masks[vi];
+        mark_slice(&graph.param_loads[vi], bits, &mut masks, &mut work);
         for &(rid, slot) in &graph.value_res_sites[vi] {
-            propagate_region_result(module, &graph, rid, slot, &mut forced_boxed, &mut work);
+            propagate_region_result(
+                module,
+                &graph,
+                &atom_bits,
+                (rid, slot, bits),
+                &mut masks,
+                &mut work,
+            );
         }
         for &(nid, slot) in &graph.input_uses[vi] {
-            propagate_node_consumer(module, nid, slot, &mut forced_boxed, &mut work);
+            propagate_node_consumer(module, (nid, slot, bits), &mut masks, &mut work);
         }
     }
+    let forced_boxed = masks.into_iter().map(|m| m != 0).collect();
     TaintAnalysis {
         forced_boxed,
         region_has_calls,

@@ -35,6 +35,7 @@ use zed_zir::{
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, make_sig, unbox_from_word};
 use crate::closure_gen::pack_words_to_slot;
+use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx, lower_region};
 use crate::ssa_lower_frame::drop_frame_scope_slots;
 
@@ -64,9 +65,13 @@ pub(crate) struct ParBoolLowerState {
 }
 
 /// Discovers every parallel (`full_scan == false`) `NodeKind::ParBool` in `zir`
-/// and declares local Cranelift branch thunks `zed_par_bool_{nid}_{i}`.
+/// that still needs concurrent lanes and declares local Cranelift branch thunks
+/// `zed_par_bool_{nid}_{i}`. Pure short-circuit nodes whose output was proven
+/// an unboxed `Bool` by the taint analysis are lowered inline instead and get
+/// no thunks.
 pub(crate) fn declare_par_bool_thunks<M: Module>(
     zir: &ZirModule,
+    opt: &ModuleOptPlan,
     clif: &mut M,
 ) -> Result<ParBoolLowerState, CodegenError> {
     let sig = make_sig(
@@ -84,6 +89,9 @@ pub(crate) fn declare_par_bool_thunks<M: Module>(
         else {
             continue;
         };
+        if is_inline_par_bool(zir, opt, nid) {
+            continue;
+        }
         state.has_par_bool = true;
         let br_ids = zir.par_bool_branches(branches).unwrap_or(&[]);
         let fwd_ins = zir.node_inputs(nid).unwrap_or(&[]);
@@ -126,6 +134,15 @@ pub(crate) fn declare_par_bool_thunks<M: Module>(
         state.has_par_bool = true;
     }
     Ok(state)
+}
+
+/// Returns `true` when the `ParBool` at `nid` has an unboxed `Bool` output: the
+/// taint analysis only leaves temporal `ParBool` outputs unboxed for pure,
+/// call-free, loop-free, atom-free branches, which short-circuit inline.
+fn is_inline_par_bool(zir: &ZirModule, opt: &ModuleOptPlan, nid: NodeId) -> bool {
+    zir.node_outputs(nid)
+        .and_then(|o| o.first())
+        .is_some_and(|&v| opt.repr(v) == ValRepr::UnboxedBool)
 }
 
 /// Defines every declared Cranelift `ParBool` branch thunk in `mctx`.
@@ -300,8 +317,8 @@ fn finish_thunk_body<M: Module>(
 }
 
 /// Lowers `NodeKind::ParBool` inline branch-free (`full_scan == true`), inline
-/// short-circuiting (`active_fuel.is_some()`), or via `zed_rt_par_bool_run` over
-/// outlined `CancelGroup` thunks (`full_scan == false`, non-fueled).
+/// short-circuiting (`active_fuel.is_some()` or a pure unboxed-`Bool` output),
+/// or via `zed_rt_par_bool_run` over outlined `CancelGroup` thunks.
 pub(crate) fn emit_par_bool<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     nid: NodeId,
@@ -317,7 +334,7 @@ pub(crate) fn emit_par_bool<M: Module>(
     if full_scan {
         return inline::emit_par_bool_full_scan(fl, op, branches, inputs, out_repr);
     }
-    if fl.mctx.ext.active_fuel.is_some() {
+    if fl.mctx.ext.active_fuel.is_some() || out_repr == ValRepr::UnboxedBool {
         return inline::emit_par_bool_fueled_short_circuit(fl, op, branches, inputs, out_repr);
     }
     let meta_idx = *crate::need(fl.mctx.par_bool.by_node.get(&nid), "missing par_bool meta")?;

@@ -4,6 +4,9 @@
 //!   lowering inside the enclosing fueled worker so `Theta` back-edges,
 //!   intra-SCC calls, `FrameCallable` stack slots, and Perceus `FuelRcLedger`
 //!   early-exit unwinds remain active inside every operand (`R4-R10-U1`).
+//! - **Pure unboxed-`Bool` output:** the same sequential short-circuit lowering
+//!   for temporal `ParBool` nodes whose branches the taint analysis proved
+//!   call-free, loop-free, and atom-free, keeping every operand in registers.
 
 #![forbid(unsafe_code)]
 
@@ -79,9 +82,10 @@ pub(super) fn emit_par_bool_full_scan<M: Module>(
 }
 
 /// Lowers `NodeKind::ParBool` (`full_scan == false`) inline inside an active
-/// `@fuel` worker, short-circuiting left-to-right on the absorbing boolean or
-/// any failure atom so zero heap values cross lane boundaries while preserving
-/// exact `Theta` / intra-SCC fuel accounting and Perceus unwind cleanup.
+/// `@fuel` worker (or for a pure unboxed-`Bool` output), short-circuiting
+/// left-to-right on the absorbing boolean or any failure atom so zero heap
+/// values cross lane boundaries while preserving exact `Theta` / intra-SCC fuel
+/// accounting and Perceus unwind cleanup.
 pub(super) fn emit_par_bool_fueled_short_circuit<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: ParBoolOp,

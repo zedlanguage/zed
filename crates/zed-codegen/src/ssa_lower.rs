@@ -256,7 +256,7 @@ pub(crate) fn lower_module_inner<M: Module>(
     let funcs = declare_top_funcs(zir, opt, &rest_funcs, clif)?;
     let ext = LowerExtState::build(zir, rc, opt, &rest_funcs, opts.fuel_limits, atoms, clif)?;
     let (lambda_list, lambdas) = declare_lambdas(zir, clif)?;
-    let par_bool = declare_par_bool_thunks(zir, clif)?;
+    let par_bool = declare_par_bool_thunks(zir, opt, clif)?;
     let has_lambdas = !lambda_list.is_empty();
     let target = ApplyTarget::Indirect;
     let has_indirect_apply = zir
