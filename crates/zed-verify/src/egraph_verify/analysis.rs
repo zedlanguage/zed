@@ -8,12 +8,13 @@ use zed_num::Int;
 
 use super::MAX_CERT_ARITY;
 use super::error::EGraphVerifyError;
-use super::policy::VerifyPolicy;
+use super::policy::{BoundSorts, VerifyPolicy};
 use super::term::{
     CertAcOp, CertBinOp, CertNode, CertSort, CertTermId, CertUnaryOp, SecretTaint, TotalityFact,
 };
 use super::types::EGraphCert;
 pub(crate) use super::uf::{EClassUnionFind, unify_sorts};
+use super::uf::{SortUnionFind, sort_err};
 
 const TAG_IEEE_FADD: u32 = 0x1001;
 const TAG_IEEE_FDIV: u32 = 0x1004;
@@ -82,162 +83,10 @@ fn validate_tables(
     Ok((secret_vars, var_sorts))
 }
 
-#[inline]
-fn sort_err(lhs: CertTermId, rhs: CertTermId) -> EGraphVerifyError {
-    EGraphVerifyError::SortMismatch { step: 0, lhs, rhs }
-}
-
-/// Strictly `O(|terms| α(|terms|))` iterative union-find propagating carrier
-/// sort equality, numeric, and IEEE float constraints across compound `Opaque`
-/// nodes and variable slots before fact derivation.
-struct SortUnionFind {
-    parent: Vec<usize>,
-    rank: Vec<u8>,
-    sort: Vec<CertSort>,
-    must_be_numeric: Vec<bool>,
-    must_be_float: Vec<bool>,
-}
-
-impl SortUnionFind {
-    fn new(n: usize) -> Self {
-        Self {
-            parent: (0..n).collect(),
-            rank: vec![0; n],
-            sort: vec![CertSort::Opaque; n],
-            must_be_numeric: vec![false; n],
-            must_be_float: vec![false; n],
-        }
-    }
-
-    fn push_slot(&mut self, sort: CertSort) -> usize {
-        let idx = self.parent.len();
-        self.parent.push(idx);
-        self.rank.push(0);
-        self.sort.push(sort);
-        self.must_be_numeric.push(false);
-        self.must_be_float.push(false);
-        idx
-    }
-
-    fn find(&mut self, mut x: usize) -> usize {
-        let mut root = x;
-        while self.parent[root] != root {
-            root = self.parent[root];
-        }
-        while self.parent[x] != root {
-            let next = self.parent[x];
-            self.parent[x] = root;
-            x = next;
-        }
-        root
-    }
-
-    fn apply_root(
-        &mut self,
-        root: usize,
-        merged: Option<CertSort>,
-        (num, flt): (bool, bool),
-        pair: (CertTermId, CertTermId),
-    ) -> Result<(), EGraphVerifyError> {
-        let s = merged.ok_or_else(|| sort_err(pair.0, pair.1))?;
-        let ok =
-            matches!(s, CertSort::Opaque) || ((!flt || s.is_float()) && (!num || s.is_numeric()));
-        if !ok {
-            return Err(sort_err(pair.0, pair.1));
-        }
-        self.sort[root] = s;
-        self.must_be_numeric[root] = num;
-        self.must_be_float[root] = flt;
-        Ok(())
-    }
-
-    fn set_class(
-        &mut self,
-        x: usize,
-        req: CertSort,
-        flags: (bool, bool),
-        pair: (CertTermId, CertTermId),
-    ) -> Result<(), EGraphVerifyError> {
-        let r = self.find(x);
-        let nf = (
-            self.must_be_numeric[r] || flags.0,
-            self.must_be_float[r] || flags.1,
-        );
-        self.apply_root(r, unify_sorts(self.sort[r], req), nf, pair)
-    }
-
-    fn set_exact(
-        &mut self,
-        x: usize,
-        req: CertSort,
-        me: CertTermId,
-        peer: CertTermId,
-    ) -> Result<(), EGraphVerifyError> {
-        self.set_class(x, req, (false, false), (me, peer))
-    }
-
-    fn set_exact_all(
-        &mut self,
-        idx: usize,
-        args: &[CertTermId],
-        req: CertSort,
-        me: CertTermId,
-    ) -> Result<(), EGraphVerifyError> {
-        self.set_exact(idx, req, me, me)?;
-        for &c in args {
-            self.set_exact(c.0 as usize, req, me, c)?;
-        }
-        Ok(())
-    }
-
-    fn union(
-        &mut self,
-        a: usize,
-        b: usize,
-        me: CertTermId,
-        peer: CertTermId,
-    ) -> Result<(), EGraphVerifyError> {
-        let (ra, rb) = (self.find(a), self.find(b));
-        if ra == rb {
-            return Ok(());
-        }
-        let nf = (
-            self.must_be_numeric[ra] || self.must_be_numeric[rb],
-            self.must_be_float[ra] || self.must_be_float[rb],
-        );
-        let (keep, drop) = if self.rank[ra] < self.rank[rb] {
-            (rb, ra)
-        } else {
-            if self.rank[ra] == self.rank[rb] {
-                self.rank[ra] = self.rank[ra].saturating_add(1);
-            }
-            (ra, rb)
-        };
-        self.apply_root(
-            keep,
-            unify_sorts(self.sort[ra], self.sort[rb]),
-            nf,
-            (me, peer),
-        )?;
-        self.parent[drop] = keep;
-        Ok(())
-    }
-
-    fn resolve_sort(&mut self, x: usize) -> CertSort {
-        let r = self.find(x);
-        if self.sort[r] != CertSort::Opaque {
-            self.sort[r]
-        } else if self.must_be_float[r] {
-            CertSort::F64
-        } else {
-            CertSort::Opaque
-        }
-    }
-}
-
 fn constrain_node_sorts(
     idx: usize,
     node: &CertNode,
+    bound: &BoundSorts,
     suf: &mut SortUnionFind,
     var_slots: &mut FastHashMap<u32, usize>,
 ) -> Result<(), EGraphVerifyError> {
@@ -288,8 +137,29 @@ fn constrain_node_sorts(
             }
             Ok(())
         }
-        CertNode::Op { .. } => Ok(()),
+        CertNode::Op { tag, args } => constrain_bound_op(idx, me, *tag, args, bound, suf),
     }
+}
+
+fn constrain_bound_op(
+    idx: usize,
+    me: CertTermId,
+    tag: u32,
+    args: &[CertTermId],
+    bound: &BoundSorts,
+    suf: &mut SortUnionFind,
+) -> Result<(), EGraphVerifyError> {
+    let Some((arg_sorts, ret_sort)) = bound.op_sigs.get(&tag) else {
+        return Ok(());
+    };
+    if args.len() != arg_sorts.len() {
+        return Err(EGraphVerifyError::MalformedTermArena { term: me });
+    }
+    suf.set_exact(idx, *ret_sort, me, me)?;
+    for (&c, &asort) in args.iter().zip(arg_sorts.iter()) {
+        suf.set_exact(c.0 as usize, asort, me, c)?;
+    }
+    Ok(())
 }
 
 fn constrain_binary_sort(
@@ -443,7 +313,7 @@ fn derive_term_facts(
             c_nonfin = true;
         }
         secret[idx] = c_sec;
-        totality[idx] = node_totality(&cert.terms, node, c_tot, c_flt);
+        totality[idx] = node_totality(&cert.terms, node, c_tot, sort[idx].is_float());
         float_tainted[idx] = c_flt;
         may_be_nan_or_inf[idx] = c_nonfin;
         has_wipe[idx] = c_wipe;
@@ -465,6 +335,7 @@ fn derive_term_facts(
 pub(crate) fn analyze_and_validate_terms(
     cert: &EGraphCert,
     policy: &VerifyPolicy,
+    bound: &BoundSorts,
 ) -> Result<TermAnalysis, EGraphVerifyError> {
     let (secret_var_set, var_sorts) = validate_tables(cert, policy)?;
     let n = cert.terms.len();
@@ -487,7 +358,14 @@ pub(crate) fn analyze_and_validate_terms(
                 term: CertTermId(idx as u32),
             });
         }
-        constrain_node_sorts(idx, node, &mut suf, &mut var_slots)?;
+        constrain_node_sorts(idx, node, bound, &mut suf, &mut var_slots)?;
+    }
+    if let Some(req_root) = bound.root_sort {
+        for root in [cert.initial_root, cert.final_root] {
+            if (root.0 as usize) < n {
+                suf.set_exact(root.0 as usize, req_root, root, root)?;
+            }
+        }
     }
 
     // Pass 2: resolve finalized component sorts and derive totality/taint/finiteness.

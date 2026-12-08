@@ -330,7 +330,6 @@ fn build_int_mod(
     name: &str,
     exported: bool,
     simplified: bool,
-    ret_bool: bool,
 ) -> Result<(ZirModule, TraceOrderCert, ValueId), Box<dyn Error>> {
     let sp = Span::synthetic();
     let mut b = ModuleBuilder::new();
@@ -341,22 +340,7 @@ fn build_int_mod(
         sp,
     )?;
     b.set_entry(fid);
-    let out = if ret_bool {
-        let (_, z) = b.emit_const(
-            body,
-            ConstVal::Int(Int::zero()),
-            EdgeFact::typed(ZirType::Int),
-            sp,
-        )?;
-        b.emit_prim(
-            body,
-            PrimOp::Eq,
-            &[p[0], z],
-            EdgeFact::typed(ZirType::Bool),
-            sp,
-        )?
-        .1
-    } else if simplified {
+    let out = if simplified {
         p[0]
     } else {
         let (_, z) = b.emit_const(
@@ -462,9 +446,9 @@ fn u3_trace_bind_enforces_name_export_result_sort_and_param_sorts_3b1_3b2() -> T
     let mut interner = Interner::new();
     let strict = VerifyPolicy::strict_default();
 
-    // 3b-1: renaming `ct_auth -> forged_fn`, flipping `exported: true -> false`, or changing
-    // `result_sort` (`Int -> Bool`) MUST be rejected with ModuleBindingMismatch.
-    let (bm, bt, bp) = build_int_mod(&mut interner, "ct_auth", true, false, false)?;
+    // 3b-1: renaming `ct_auth -> forged_fn` or flipping `exported: true -> false`
+    // MUST be rejected with ModuleBindingMismatch.
+    let (bm, bt, bp) = build_int_mod(&mut interner, "ct_auth", true, false)?;
     let base_cert = EGraphCert::new(
         vec![
             CertNode::Var(0),
@@ -483,12 +467,8 @@ fn u3_trace_bind_enforces_name_export_result_sort_and_param_sorts_3b1_3b2() -> T
             },
         }],
     );
-    for (name, exported, ret_bool) in [
-        ("forged_fn", true, false),
-        ("ct_auth", false, false),
-        ("ct_auth", true, true),
-    ] {
-        let (am, at, ap) = build_int_mod(&mut interner, name, exported, true, ret_bool)?;
+    for (name, exported) in [("forged_fn", true), ("ct_auth", false)] {
+        let (am, at, ap) = build_int_mod(&mut interner, name, exported, true)?;
         let cert = base_cert
             .clone()
             .with_trace_preservation(Some(make_witness(&bt, bp, &at, ap)));
@@ -499,7 +479,7 @@ fn u3_trace_bind_enforces_name_export_result_sort_and_param_sorts_3b1_3b2() -> T
     }
 
     // Positive control for 3b-1: matching name, exported=true, Int->Int succeeds!
-    let (am_ok, at_ok, ap_ok) = build_int_mod(&mut interner, "ct_auth", true, true, false)?;
+    let (am_ok, at_ok, ap_ok) = build_int_mod(&mut interner, "ct_auth", true, true)?;
     let cert_ok = base_cert.with_trace_preservation(Some(make_witness(&bt, bp, &at_ok, ap_ok)));
     assert_eq!(
         verify_egraph_cert_with_trace_order(
@@ -648,6 +628,88 @@ fn u3_trace_bind_enforces_name_export_result_sort_and_param_sorts_3b1_3b2() -> T
             &cert_int, &pol_swap, &bm_int, &bt_int, &am_int, &at_int, &interner
         )?
         .grade,
+        Grade::Proved
+    );
+    Ok(())
+}
+
+fn build_same_dag_result_sort_mod(
+    interner: &mut Interner,
+    ret_ty: ZirType,
+) -> Result<(ZirModule, TraceOrderCert, ValueId), Box<dyn Error>> {
+    let sp = Span::synthetic();
+    let mut b = ModuleBuilder::new();
+    let (h_fid, h_body, _) = b.begin_function(
+        interner.intern("helper"),
+        &[ParamSpec::typed(None, ZirType::Int)],
+        false,
+        sp,
+    )?;
+    let cv = if ret_ty == ZirType::Bool {
+        ConstVal::Bool(false)
+    } else {
+        ConstVal::Int(Int::zero())
+    };
+    let (_, c) = b.emit_const(h_body, cv, EdgeFact::typed(ret_ty.clone()), sp)?;
+    b.set_region_results(h_body, &[c])?;
+    let (m_fid, m_body, mp) = b.begin_function(
+        interner.intern("ct_auth"),
+        &[ParamSpec::typed(None, ZirType::Int)],
+        true,
+        sp,
+    )?;
+    b.set_entry(m_fid);
+    let (_, out) = b.emit_apply(
+        m_body,
+        ApplyTarget::Direct(h_fid),
+        &[mp[0]],
+        &[EdgeFact::typed(ret_ty)],
+        sp,
+    )?;
+    b.set_region_results(m_body, &[out[0]])?;
+    let mut m = b.finish();
+    m.ddg_ranks = vec![ValueDdgRank::new(
+        mp[0],
+        None,
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 0),
+    )];
+    let tr = TraceOrderCert::new(alpha_hash_module(&m, interner)?, vec![], vec![], vec![]);
+    Ok((m, tr, mp[0]))
+}
+
+#[test]
+fn u3_result_sort_mismatch_on_identical_dag_rejected() -> TestRes {
+    let mut interner = Interner::new();
+    let strict = VerifyPolicy::strict_default();
+    let (bm, bt, bp) = build_same_dag_result_sort_mod(&mut interner, ZirType::Int)?;
+    let (am, at, ap) = build_same_dag_result_sort_mod(&mut interner, ZirType::Bool)?;
+    let refl = EGraphCert::new(
+        vec![
+            CertNode::Var(0),
+            CertNode::Op {
+                tag: 0x7000_0000,
+                args: vec![t(0)],
+            },
+        ],
+        t(1),
+        t(1),
+        vec![CertStep {
+            lhs: t(1),
+            rhs: t(1),
+            justification: CertJustification::Reflexivity,
+        }],
+    );
+    let bad = refl
+        .clone()
+        .with_trace_preservation(Some(make_witness(&bt, bp, &at, ap)));
+    assert!(matches!(
+        verify_egraph_cert_with_trace_order(&bad, &strict, &bm, &bt, &am, &at, &interner),
+        Err(EGraphVerifyError::ModuleBindingMismatch { reason }) if reason.contains("result sorts")
+    ));
+    let ok = refl.with_trace_preservation(Some(make_witness(&bt, bp, &bt, bp)));
+    assert_eq!(
+        verify_egraph_cert_with_trace_order(&ok, &strict, &bm, &bt, &bm, &bt, &interner)?.grade,
         Grade::Proved
     );
     Ok(())

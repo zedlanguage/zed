@@ -3,10 +3,21 @@
 //! Caller-supplied verification policy and `Grade::Proved` custom law pattern
 //! types for [`super`] (`R7-02a/egraph-cert`).
 
+use zed_hash::FastHashMap;
 use zed_num::{CanonF32, CanonF64, Int, Rat};
 
 use super::term::{CertAcOp, CertBinOp, CertSort, CertUnaryOp};
 use super::types::{CertLawFlags, CertRewriteSafety, CertRuleGuard};
+
+/// Internal caller-bound carrier-sort constraints derived from ZIR module
+/// signatures during `verify_egraph_cert_with_trace_order`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BoundSorts {
+    /// Required `(arg_sorts, ret_sort)` for bound `CertNode::Op { tag, args }` nodes.
+    pub(crate) op_sigs: FastHashMap<u32, (Vec<CertSort>, CertSort)>,
+    /// Required carrier sort for `cert.initial_root` and `cert.final_root`.
+    pub(crate) root_sort: Option<CertSort>,
+}
 
 /// Pattern node inside a caller-authorized [`VerifiedCustomRule`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

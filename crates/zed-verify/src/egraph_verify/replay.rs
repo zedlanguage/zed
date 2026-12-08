@@ -9,7 +9,7 @@ use super::analysis::{EClassUnionFind, analyze_and_validate_terms, unify_sorts};
 use super::codec::compute_term_dag_digest;
 use super::error::{EGraphVerifyError, EGraphVerifyReport};
 use super::eval::{StepVerifyCtx, verify_ac_canonicalize_step, verify_constant_fold_step};
-use super::policy::VerifyPolicy;
+use super::policy::{BoundSorts, VerifyPolicy};
 use super::rules::{RuleStepArgs, verify_rule_step};
 use super::term::{CertNode, CertTermId};
 use super::types::{CertJustification, CertStep, EGraphCert};
@@ -20,11 +20,19 @@ pub fn verify_egraph_cert(
     cert: &EGraphCert,
     policy: &VerifyPolicy,
 ) -> Result<EGraphVerifyReport, EGraphVerifyError> {
+    verify_egraph_cert_bound(cert, policy, &BoundSorts::default())
+}
+
+pub(crate) fn verify_egraph_cert_bound(
+    cert: &EGraphCert,
+    policy: &VerifyPolicy,
+    bound: &BoundSorts,
+) -> Result<EGraphVerifyReport, EGraphVerifyError> {
     check_limits_and_policy(cert, policy)?;
     if !cert.verify_digest() {
         return Err(EGraphVerifyError::DigestMismatch);
     }
-    let ta = analyze_and_validate_terms(cert, policy)?;
+    let ta = analyze_and_validate_terms(cert, policy, bound)?;
     check_term_id(cert.initial_root, cert.terms.len())?;
     check_term_id(cert.final_root, cert.terms.len())?;
 

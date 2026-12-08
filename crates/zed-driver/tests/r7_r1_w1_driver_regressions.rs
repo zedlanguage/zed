@@ -924,11 +924,11 @@ fn staged_grammar_parser_zir_accepts_valid_and_rejects_invalid_inputs_in_jit_and
     let rich_src = "type W = Utf8String matching grammar { alnum+ };\n\
         type Sp = Utf8String matching grammar { space+ };\n\
         type Ch = Utf8String matching grammar { any };\n\
-        struct AllText grammar { (\"a\" x: int b: bool d: f64 f: f32) | (\"ab\" y: W s: Sp? c: Ch with alt(w)) }";
+        struct AllText grammar { (\"a\" x: int b: bool d: f64 f: f32) | (\"ab\" y: W s: Sp? \":\" c: Ch with alt(w)) }";
     run_grammar_accept_reject_both_pre_and_post_pe(
         rich_src,
         "AllText__parse_text",
-        &[b"a -42 true 3.14 1.5", b"a 0 false 7 8.25", b"ab foo9 X"],
+        &[b"a -42 true 3.14 1.5", b"a 0 false 7 8.25", b"ab foo9 : X"],
         &[b"a 42 maybe 3.14 1.5", b"zz"],
     )?;
     verify_staged_json_parser_aot_parity()

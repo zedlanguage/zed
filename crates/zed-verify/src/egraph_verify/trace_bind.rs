@@ -11,8 +11,8 @@ use zed_zir::{
 
 use super::codec::compute_term_dag_digest;
 use super::error::{EGraphVerifyError, EGraphVerifyReport};
-use super::policy::VerifyPolicy;
-use super::replay::verify_egraph_cert;
+use super::policy::{BoundSorts, VerifyPolicy};
+use super::replay::verify_egraph_cert_bound;
 use super::term::{CertAcOp, CertBinOp, CertNode, CertSort, CertTermId, CertUnaryOp};
 use super::types::EGraphCert;
 
@@ -26,6 +26,7 @@ const TAG_APPLY_BASE: u32 = 0x7000_0000;
 
 struct LoweredFuncDag {
     raw_terms: Vec<CertNode>,
+    raw_sorts: Vec<CertSort>,
     raw_root: CertTermId,
     flat_terms: Vec<CertNode>,
     flat_root: CertTermId,
@@ -156,6 +157,11 @@ fn lower_int_prim_to_cert(
     out_sort: CertSort,
     rhs_const: Option<&Int>,
 ) -> Option<CertNode> {
+    let shift_ok = || {
+        rhs_const
+            .and_then(Int::to_i64)
+            .is_some_and(|n| (0..=64).contains(&n))
+    };
     match (op, args, out_sort) {
         (PrimOp::Neg, &[a], CertSort::Int) => Some(CertNode::Unary(CertUnaryOp::Neg, a)),
         (PrimOp::Abs, &[a], CertSort::Int) => Some(CertNode::Unary(CertUnaryOp::Abs, a)),
@@ -181,18 +187,10 @@ fn lower_int_prim_to_cert(
         (PrimOp::Shr, &[a, b], CertSort::Int) if rhs_const.is_some_and(|k| *k >= Int::zero()) => {
             Some(CertNode::Binary(CertBinOp::Shr, a, b))
         }
-        (PrimOp::Shl, &[a, b], CertSort::Int)
-            if rhs_const
-                .and_then(Int::to_i64)
-                .is_some_and(|n| (0..=64).contains(&n)) =>
-        {
+        (PrimOp::Shl, &[a, b], CertSort::Int) if shift_ok() => {
             Some(CertNode::Binary(CertBinOp::Shl, a, b))
         }
-        (PrimOp::Pow, &[a, b], CertSort::Int)
-            if rhs_const
-                .and_then(Int::to_i64)
-                .is_some_and(|n| (0..=64).contains(&n)) =>
-        {
+        (PrimOp::Pow, &[a, b], CertSort::Int) if shift_ok() => {
             Some(CertNode::Binary(CertBinOp::Pow, a, b))
         }
         (PrimOp::Eq, &[a, b], CertSort::Bool) => Some(CertNode::Binary(CertBinOp::Eq, a, b)),
@@ -265,6 +263,7 @@ fn lower_region_to_cert_dag(module: &ZirModule, region: &Region) -> Option<Lower
         return None;
     }
     let mut raw_terms = Vec::new();
+    let mut raw_sorts = Vec::new();
     let mut flat_terms = Vec::new();
     let mut val_map: FastHashMap<ValueId, (CertTermId, CertTermId, CertSort)> =
         FastHashMap::default();
@@ -275,6 +274,7 @@ fn lower_region_to_cert_dag(module: &ZirModule, region: &Region) -> Option<Lower
         let sort = checked_val_sort(module, pvid)?;
         let slot = u32::try_from(idx).ok()?;
         let r_id = push_node(&mut raw_terms, CertNode::Var(slot));
+        raw_sorts.push(sort);
         let f_id = push_node(&mut flat_terms, CertNode::Var(slot));
         val_map.insert(pvid, (r_id, f_id, sort));
         param_sorts.push(sort);
@@ -290,6 +290,7 @@ fn lower_region_to_cert_dag(module: &ZirModule, region: &Region) -> Option<Lower
         let (r_node, f_node) =
             lower_region_node(module, nid, out_vid, out_sort, &val_map, &mut const_ints)?;
         let r_id = push_node(&mut raw_terms, r_node);
+        raw_sorts.push(out_sort);
         let f_id = push_node_flattened(&mut flat_terms, f_node);
         val_map.insert(out_vid, (r_id, f_id, out_sort));
     }
@@ -297,6 +298,7 @@ fn lower_region_to_cert_dag(module: &ZirModule, region: &Region) -> Option<Lower
     let &(raw_root, flat_root, result_sort) = val_map.get(&region.results[0])?;
     Some(LoweredFuncDag {
         raw_terms,
+        raw_sorts,
         raw_root,
         flat_terms,
         flat_root,
@@ -310,11 +312,11 @@ fn check_apply_frame_match(
     af: &LoweredFuncDag,
     init_d: Digest,
     fin_d: Digest,
-) -> bool {
+) -> Option<CertSort> {
     if (bf.matches_digest(init_d) && af.matches_digest(fin_d))
         || (bf.matches_digest(fin_d) && af.matches_digest(init_d))
     {
-        return true;
+        return Some(bf.result_sort);
     }
     let (
         CertNode::Op {
@@ -330,12 +332,12 @@ fn check_apply_frame_match(
         &af.raw_terms[af.raw_root.0 as usize],
     )
     else {
-        return false;
+        return None;
     };
     if *tb < TAG_APPLY_BASE || tb != ta || b_args.len() != a_args.len() {
-        return false;
+        return None;
     }
-    let mut matched_any = false;
+    let mut matched_sort: Option<CertSort> = None;
     for (&ba, &aa) in b_args.iter().zip(a_args.iter()) {
         let b_raw = compute_term_dag_digest(&bf.raw_terms, ba);
         let a_raw = compute_term_dag_digest(&af.raw_terms, aa);
@@ -348,13 +350,18 @@ fn check_apply_frame_match(
         let a_is_fin = a_raw == Some(fin_d) || a_flat == Some(fin_d);
         let b_is_fin = b_raw == Some(fin_d) || b_flat == Some(fin_d);
         let a_is_init = a_raw == Some(init_d) || a_flat == Some(init_d);
-        if (b_is_init && a_is_fin) || (b_is_fin && a_is_init) {
-            matched_any = true;
+        let b_sort = bf.raw_sorts[ba.0 as usize];
+        let a_sort = af.raw_sorts[aa.0 as usize];
+        if ((b_is_init && a_is_fin) || (b_is_fin && a_is_init))
+            && b_sort == a_sort
+            && matched_sort.is_none_or(|prev| prev == b_sort)
+        {
+            matched_sort = Some(b_sort);
         } else {
-            return false;
+            return None;
         }
     }
-    matched_any
+    matched_sort
 }
 
 fn check_var_sorts_against_params(cert: &EGraphCert, param_sorts: &[CertSort]) -> bool {
@@ -371,46 +378,39 @@ fn check_var_sorts_against_params(cert: &EGraphCert, param_sorts: &[CertSort]) -
     true
 }
 
-fn reverify_cert_with_param_sorts(
+fn reverify_cert_bound(
     cert: &EGraphCert,
     policy: &VerifyPolicy,
     param_sorts: &[CertSort],
-) -> Result<(), EGraphVerifyError> {
+    op_sigs: &FastHashMap<u32, (Vec<CertSort>, CertSort)>,
+    root_sort: CertSort,
+) -> Result<EGraphVerifyReport, EGraphVerifyError> {
     let mut bound_policy = policy.clone();
     for (idx, &ps) in param_sorts.iter().enumerate() {
         if let Ok(slot) = u32::try_from(idx) {
             bound_policy.required_var_sorts.push((slot, ps));
         }
     }
-    let _ = verify_egraph_cert(cert, &bound_policy)?;
-    Ok(())
+    let bound = BoundSorts {
+        op_sigs: op_sigs.clone(),
+        root_sort: Some(root_sort),
+    };
+    verify_egraph_cert_bound(cert, &bound_policy, &bound)
 }
 
 fn bind_err(reason: &'static str) -> EGraphVerifyError {
     EGraphVerifyError::ModuleBindingMismatch { reason }
 }
 
-/// Structurally binds `before_module` and `after_module` to
-/// `(cert.initial_root, cert.final_root)`, failing closed if any changed function
-/// is not justified by the verified [`EGraphCert`] endpoints.
-pub(crate) fn verify_module_cert_binding(
-    cert: &EGraphCert,
-    policy: &VerifyPolicy,
-    egraph: &EGraphVerifyReport,
+type OpSigMap = FastHashMap<u32, (Vec<CertSort>, CertSort)>;
+
+fn lower_module_pair(
     before_module: &ZirModule,
     after_module: &ZirModule,
-) -> Result<(), EGraphVerifyError> {
-    if before_module.funcs.len() != after_module.funcs.len()
-        || before_module.entry != after_module.entry
-    {
-        return Err(bind_err(
-            "before and after modules differ in function count or entry point",
-        ));
-    }
-    let (init_d, fin_d) = (egraph.initial_term_digest, egraph.final_term_digest);
-    let mut matched_cert_fn = false;
-
-    for ((_, bf), (_, af)) in before_module
+) -> Result<(Vec<(LoweredFuncDag, LoweredFuncDag)>, OpSigMap), EGraphVerifyError> {
+    let mut lowered = Vec::with_capacity(before_module.funcs.len());
+    let mut op_sigs: OpSigMap = FastHashMap::default();
+    for ((fid, bf), (_, af)) in before_module
         .funcs
         .iter_enumerated()
         .zip(after_module.funcs.iter_enumerated())
@@ -439,33 +439,62 @@ pub(crate) fn verify_module_cert_binding(
                 "function parameter or result sorts changed across rewrite",
             ));
         }
-        if b_dag.raw_digest().is_some() && b_dag.raw_digest() == a_dag.raw_digest() {
-            if check_apply_frame_match(&b_dag, &a_dag, init_d, fin_d)
-                && check_var_sorts_against_params(cert, &b_dag.param_sorts)
-                && reverify_cert_with_param_sorts(cert, policy, &b_dag.param_sorts).is_ok()
-            {
-                matched_cert_fn = true;
-            }
-            continue;
+        if let Some(tag) = TAG_APPLY_BASE.checked_add(fid.0) {
+            op_sigs.insert(tag, (b_dag.param_sorts.clone(), b_dag.result_sort));
         }
-        if !check_apply_frame_match(&b_dag, &a_dag, init_d, fin_d) {
+        lowered.push((b_dag, a_dag));
+    }
+    Ok((lowered, op_sigs))
+}
+
+/// Structurally binds `before_module` and `after_module` to
+/// `(cert.initial_root, cert.final_root)`, failing closed if any changed function
+/// is not justified by the verified [`EGraphCert`] endpoints.
+pub(crate) fn verify_module_cert_binding(
+    cert: &EGraphCert,
+    policy: &VerifyPolicy,
+    egraph: &EGraphVerifyReport,
+    before_module: &ZirModule,
+    after_module: &ZirModule,
+) -> Result<EGraphVerifyReport, EGraphVerifyError> {
+    if before_module.funcs.len() != after_module.funcs.len()
+        || before_module.entry != after_module.entry
+    {
+        return Err(bind_err(
+            "before and after modules differ in function count or entry point",
+        ));
+    }
+    let (init_d, fin_d) = (egraph.initial_term_digest, egraph.final_term_digest);
+    let (lowered, op_sigs) = lower_module_pair(before_module, after_module)?;
+    let mut matched_report: Option<EGraphVerifyReport> = None;
+
+    for (b_dag, a_dag) in &lowered {
+        let same = b_dag.raw_digest().is_some() && b_dag.raw_digest() == a_dag.raw_digest();
+        let Some(root_sort) = check_apply_frame_match(b_dag, a_dag, init_d, fin_d) else {
+            if same {
+                continue;
+            }
             return Err(bind_err(
                 "rewritten function does not match cert initial_root/final_root",
             ));
-        }
+        };
         if !check_var_sorts_against_params(cert, &b_dag.param_sorts) {
+            if same {
+                continue;
+            }
             return Err(bind_err(
                 "cert var_sorts disagrees with rewritten function parameter types",
             ));
         }
-        reverify_cert_with_param_sorts(cert, policy, &b_dag.param_sorts)?;
-        matched_cert_fn = true;
+        let rev = reverify_cert_bound(cert, policy, &b_dag.param_sorts, &op_sigs, root_sort);
+        match rev {
+            Ok(rep) => matched_report = Some(rep),
+            Err(_) if same => {}
+            Err(err) => return Err(err),
+        }
     }
 
-    if !matched_cert_fn {
-        return Err(bind_err(
-            "no function in (before_module, after_module) binds cert endpoints",
-        ));
-    }
-    Ok(())
+    matched_report.ok_or_else(|| {
+        bind_err("no function in (before_module, after_module) binds cert endpoints")
+    })
 }

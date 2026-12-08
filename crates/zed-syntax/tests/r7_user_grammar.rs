@@ -925,6 +925,10 @@ fn disjointness_signed_bits_and_packrat_repeat_memo_regressions() -> TestRes {
         "type OptB = Utf8String matching grammar { \"b\"? }; struct ArmA grammar { t: OptB \":\" } struct ArmB grammar { t: OptB \"b\" \":\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
         "type OptB = Utf8String matching grammar { \"b\"? }; struct Inner grammar { head: \"a\" tail: OptB } struct ArmA grammar { p: Inner \":\" } struct ArmB grammar { p: Inner \"b\" \":\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
         "type OptTok = Utf8String matching grammar { alpha* }; struct ArmA grammar { t: OptTok \":\" } struct ArmB grammar { t: OptTok \"k\" \":\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
+        // Grammar L4 (VD_lr_nonlr_alt): non-LR base alternative inside LR SCC has non-prefix-free optional tail.
+        "type N = Utf8String matching grammar { digit+ }; type B = Utf8String matching grammar { \"b\" }; struct Add grammar { l: E \"+\" r: N } struct Base grammar { n: N t: B? } type E = Add | Base; struct ArmA grammar { e: E \":\" } struct ArmB grammar { e: E \"b\" \":\" } struct Root grammar { a: ArmA | b: ArmB with alt(bb) }",
+        // Empty literal (VD_pf_empty_literal): `""` inside shared phrase rule is not prefix-free.
+        "struct P grammar { \"\" x: int } struct ArmA grammar { p: P \":\" } struct ArmB grammar { p: P \";\" } struct Root grammar { a: ArmA | b: ArmB with alt(b_arm) }",
     ] {
         let spec = parse_user_grammar_spec(non_pf)?;
         assert!(

@@ -15,7 +15,7 @@ use super::ir::{
 use super::verify_binary::{analyze_binary_layouts, check_invertibility};
 use super::verify_disjoint::check_emission_disjointness;
 use super::verify_lr::verify_left_recursion;
-use super::verify_sets::{compute_continuation_sets, compute_first_sets};
+use super::verify_sets::{compute_continuation_sets, compute_first_sets, compute_follow_sets};
 
 /// Verified per-rule static summary produced by [`verify_user_grammar`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,12 +86,14 @@ pub fn verify_user_grammar(
     let (rule_first, expr_first) = compute_first_sets(spec, &index, &expr_nullable);
     let (rule_cont, expr_cont) =
         compute_continuation_sets(spec, &index, &expr_nullable, &expr_first);
+    let rule_follow = compute_follow_sets(spec, &index, &expr_nullable, &expr_first);
     check_emission_disjointness(
         spec,
         &index,
         mode,
         &expr_nullable,
         &expr_first,
+        &rule_follow,
         &lr_scc_of_rule,
     )?;
 

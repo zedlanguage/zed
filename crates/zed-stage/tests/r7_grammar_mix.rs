@@ -271,7 +271,7 @@ fn stages_all_char_classes_scalars_facets_and_progressive_budget_limits() -> Tes
         type Sp = Utf8String matching grammar { space+ };
         type Ch = Utf8String matching grammar { any };
         struct AllText grammar {
-            ("a" x: int b: bool d: f64 f: f32) | ("ab" y: W s: Sp? c: Ch with alt(w))
+            ("a" x: int b: bool d: f64 f: f32) | ("ab" y: W s: Sp? ":" c: Ch with alt(w))
         }
     "#;
     let plan_t = stage_user_grammar_source(rich_text, StageLimits::default())?;

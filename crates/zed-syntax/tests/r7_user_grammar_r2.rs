@@ -24,9 +24,10 @@ fn printer_preserves_boundary_continuation_across_empty_optional_and_repeat() ->
     let src = r#"
         type Word = Utf8String matching grammar { alpha+ };
         type Comma = Utf8String matching grammar { "," };
+        type Semi = Utf8String matching grammar { ";" };
         struct OptGap grammar { a: int opt: Comma? b: int }
         struct RepGap grammar { a: Word tags: Comma* b: Word }
-        struct DoubleGap grammar { a: int gap1: Comma? gap2: Comma* b: int }
+        struct DoubleGap grammar { a: int gap1: Comma? gap2: Semi* b: int }
     "#;
     let g = CompiledUserGrammar::compile(&parse_user_grammar_spec(src)?)?;
 

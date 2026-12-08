@@ -240,3 +240,96 @@ fn tarjan_sccs_iterative(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
     }
     out
 }
+
+/// Returns `true` if `alt` can begin with a reference to any rule inside `scc`
+/// (advancing past leading nullable items in a sequence).
+pub(super) fn alt_starts_in_scc(
+    spec: &UserGrammarSpec,
+    index: &RuleIndex,
+    expr_null: &[bool],
+    lr_scc: &[Option<usize>],
+    alt: GExprId,
+    scc: usize,
+) -> bool {
+    let (mut visited, mut stack) = (BTreeSet::new(), vec![alt]);
+    while let Some(id) = stack.pop() {
+        match &spec.exprs[id.0 as usize] {
+            GExpr::RuleRef(sym) => {
+                if let Some(ri) = index.lookup(*sym) {
+                    if lr_scc[ri] == Some(scc) {
+                        return true;
+                    } else if visited.insert(ri) {
+                        stack.push(spec.rules[ri].body);
+                    }
+                }
+            }
+            GExpr::Item { primary, .. } => stack.push(*primary),
+            GExpr::Seq { start, len } => {
+                for &c in spec.child_slice(*start, *len) {
+                    stack.push(c);
+                    if !expr_null[c.0 as usize] {
+                        break;
+                    }
+                }
+            }
+            GExpr::Choice { start, len } => {
+                stack.extend_from_slice(spec.child_slice(*start, *len));
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Extracts the sequence children of a direct left-recursive alternative whose
+/// first child is non-nullable and starts directly inside `scc`.
+pub(super) fn lr_alt_kids<'a>(
+    spec: &'a UserGrammarSpec,
+    index: &RuleIndex,
+    expr_null: &[bool],
+    lr_scc: &[Option<usize>],
+    alt: GExprId,
+    scc: usize,
+) -> Option<&'a [GExprId]> {
+    let t = match &spec.exprs[alt.0 as usize] {
+        GExpr::RuleRef(s) => index.lookup(*s).map_or(alt, |r| spec.rules[r].body),
+        GExpr::Item { primary, .. } => *primary,
+        _ => alt,
+    };
+    match spec.exprs[t.0 as usize] {
+        GExpr::Seq { start, len } if len >= 2 => {
+            let kids = spec.child_slice(start, len);
+            (!expr_null[kids[0].0 as usize]
+                && alt_starts_in_scc(spec, index, expr_null, lr_scc, kids[0], scc))
+            .then_some(kids)
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` if `id` or any descendant item carries a `with alt(...)` hint.
+pub(super) fn has_hint_alt(spec: &UserGrammarSpec, id: GExprId) -> bool {
+    let mut stack = vec![id];
+    while let Some(cur) = stack.pop() {
+        match spec.exprs[cur.0 as usize] {
+            GExpr::Item {
+                primary,
+                facets_start: s,
+                facets_len: l,
+                ..
+            } => {
+                if spec
+                    .item_facets(s, l)
+                    .iter()
+                    .any(|f| matches!(f, super::ir::GrammarFacet::HintAlt(_)))
+                {
+                    return true;
+                }
+                stack.push(primary);
+            }
+            GExpr::Seq { start, len } => stack.extend_from_slice(spec.child_slice(start, len)),
+            _ => {}
+        }
+    }
+    false
+}

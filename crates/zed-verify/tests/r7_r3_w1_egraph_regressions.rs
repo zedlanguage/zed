@@ -1,0 +1,566 @@
+//! Regressions for `R7-R3-U1` (`zed-verify::egraph_verify`):
+//! - Resolved sort `sort[idx].is_float()` (not float-taint) governs `Div` totality.
+//! - RHS-only pattern variables introducing faulting terms fail `TotalityViolation`.
+//! - `verify_module_cert_binding` binds direct-call `(arg_sorts, ret_sort)` and root
+//!   `result_sort` into `SortUnionFind` and returns the bound `EGraphVerifyReport`.
+
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+
+use zed_intern::Interner;
+use zed_num::{CanonF64, Int};
+use zed_span::Span;
+use zed_verify::egraph_verify::{
+    CertAcOp, CertBinOp, CertJustification, CertLawFlags, CertNode, CertPat, CertPatNode,
+    CertRewriteSafety, CertRuleGuard, CertSort, CertStep, CertTermId, EGraphCert,
+    EGraphVerifyError, TraceOrderPreservationWitness, VerifiedCustomRule, VerifyPolicy,
+    VersionPreservationEntry, verify_egraph_cert, verify_egraph_cert_with_trace_order,
+};
+use zed_verify::{Grade, TraceOrderCert};
+use zed_zir::{
+    ApplyTarget, ConstVal, DdgEdgeRank, EdgeFact, ModuleBuilder, ParamSpec, ValueDdgRank, ValueId,
+    VersionRank, ZirModule, ZirType, alpha_hash_module,
+};
+
+type TestRes = Result<(), Box<dyn Error>>;
+const TAG_H0: u32 = 0x7000_0000;
+const TAG_H1: u32 = 0x7000_0001;
+const TAG_H2: u32 = 0x7000_0002;
+
+fn t(id: u32) -> CertTermId {
+    CertTermId(id)
+}
+
+fn make_witness(
+    bt: &TraceOrderCert,
+    bp: ValueId,
+    at: &TraceOrderCert,
+    ap: ValueId,
+) -> TraceOrderPreservationWitness {
+    TraceOrderPreservationWitness {
+        before_module_alpha_hash: bt.module_alpha_hash,
+        before_trace_cert_digest: bt.cert_digest,
+        after_module_alpha_hash: at.module_alpha_hash,
+        after_trace_cert_digest: at.cert_digest,
+        preserved_versions: vec![VersionPreservationEntry {
+            after_value: ap,
+            before_value: bp,
+            expected_rank: VersionRank::new(0, 0),
+        }],
+    }
+}
+
+fn swap_rule_policy() -> VerifyPolicy {
+    let swap_rule = VerifiedCustomRule {
+        rule_id: 502,
+        lhs: CertPat {
+            nodes: vec![
+                CertPatNode::Var(0),
+                CertPatNode::Var(1),
+                CertPatNode::Op {
+                    tag: TAG_H0,
+                    args: vec![0, 1],
+                },
+            ],
+            root: 2,
+        },
+        rhs: CertPat {
+            nodes: vec![
+                CertPatNode::Var(0),
+                CertPatNode::Var(1),
+                CertPatNode::Op {
+                    tag: TAG_H0,
+                    args: vec![1, 0],
+                },
+            ],
+            root: 2,
+        },
+        safety: CertRewriteSafety::SecretSafe,
+        guard: CertRuleGuard::NonFloatClass,
+        required_flag_bit: Some(CertLawFlags::EXACT_INTEGER_BIT),
+    };
+    VerifyPolicy::strict_default().with_custom_rules(vec![swap_rule])
+}
+
+#[test]
+fn float_tainted_int_div_remains_may_fault_under_rules_14_and_15() -> TestRes {
+    let strict = VerifyPolicy::strict_default();
+    let (f1, f2) = (CanonF64::new(1.0), CanonF64::new(2.0));
+    for (rule_id, cond_val, swap_branches) in [(14u32, true, false), (15u32, false, true)] {
+        let (tv, ev) = if swap_branches {
+            (t(6), t(8))
+        } else {
+            (t(8), t(6))
+        };
+        let cert = EGraphCert::new(
+            vec![
+                CertNode::ConstF64(f1),
+                CertNode::ConstF64(f2),
+                CertNode::Binary(CertBinOp::Lt, t(0), t(1)),
+                CertNode::Var(0),
+                CertNode::Var(1),
+                CertNode::CtSelect {
+                    cond: t(2),
+                    then_val: t(3),
+                    else_val: t(3),
+                },
+                CertNode::Binary(CertBinOp::Div, t(5), t(4)),
+                CertNode::ConstBool(cond_val),
+                CertNode::Var(2),
+                CertNode::CtSelect {
+                    cond: t(7),
+                    then_val: tv,
+                    else_val: ev,
+                },
+            ],
+            t(9),
+            t(8),
+            vec![CertStep {
+                lhs: t(9),
+                rhs: t(8),
+                justification: CertJustification::Rule {
+                    rule_id,
+                    forward: true,
+                    safety: CertRewriteSafety::PublicOnly,
+                },
+            }],
+        )
+        .with_var_sorts(vec![
+            (0, CertSort::Int),
+            (1, CertSort::Int),
+            (2, CertSort::Int),
+        ]);
+        assert!(matches!(
+            verify_egraph_cert(&cert, &strict),
+            Err(EGraphVerifyError::TotalityViolation { step: 0, .. })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn true_f64_div_remains_total_positive_control() -> TestRes {
+    let strict = VerifyPolicy::strict_default();
+    let ok_fdiv = EGraphCert::new(
+        vec![
+            CertNode::Var(0),
+            CertNode::Var(1),
+            CertNode::Binary(CertBinOp::Div, t(0), t(1)),
+            CertNode::ConstBool(true),
+            CertNode::Var(2),
+            CertNode::CtSelect {
+                cond: t(3),
+                then_val: t(4),
+                else_val: t(2),
+            },
+        ],
+        t(5),
+        t(4),
+        vec![CertStep {
+            lhs: t(5),
+            rhs: t(4),
+            justification: CertJustification::Rule {
+                rule_id: 14,
+                forward: true,
+                safety: CertRewriteSafety::PublicOnly,
+            },
+        }],
+    )
+    .with_var_sorts(vec![
+        (0, CertSort::F64),
+        (1, CertSort::F64),
+        (2, CertSort::F64),
+    ]);
+    assert_eq!(verify_egraph_cert(&ok_fdiv, &strict)?.grade, Grade::Proved);
+    Ok(())
+}
+
+#[test]
+fn custom_rule_rhs_only_faulting_var_is_rejected() -> TestRes {
+    let intro_zero = VerifiedCustomRule {
+        rule_id: 502,
+        lhs: CertPat {
+            nodes: vec![CertPatNode::ConstInt(Int::zero())],
+            root: 0,
+        },
+        rhs: CertPat {
+            nodes: vec![
+                CertPatNode::Var(0),
+                CertPatNode::ConstInt(Int::zero()),
+                CertPatNode::AcMulti(CertAcOp::Mul, vec![0, 1]),
+            ],
+            root: 2,
+        },
+        safety: CertRewriteSafety::SecretSafe,
+        guard: CertRuleGuard::NonFloatClass,
+        required_flag_bit: Some(CertLawFlags::EXACT_INTEGER_BIT),
+    };
+    let pol = VerifyPolicy::strict_default().with_custom_rules(vec![intro_zero]);
+    let step = |lhs, rhs| CertStep {
+        lhs,
+        rhs,
+        justification: CertJustification::Rule {
+            rule_id: 502,
+            forward: true,
+            safety: CertRewriteSafety::SecretSafe,
+        },
+    };
+    let bad = EGraphCert::new(
+        vec![
+            CertNode::ConstInt(Int::from(1i64)),
+            CertNode::ConstInt(Int::zero()),
+            CertNode::Binary(CertBinOp::Div, t(0), t(1)),
+            CertNode::ConstInt(Int::zero()),
+            CertNode::AcMulti(CertAcOp::Mul, vec![t(2), t(3)]),
+        ],
+        t(3),
+        t(4),
+        vec![step(t(3), t(4))],
+    );
+    assert!(matches!(
+        verify_egraph_cert(&bad, &pol),
+        Err(EGraphVerifyError::TotalityViolation { step: 0, .. })
+    ));
+    let ok = EGraphCert::new(
+        vec![
+            CertNode::ConstInt(Int::from(7i64)),
+            CertNode::ConstInt(Int::zero()),
+            CertNode::AcMulti(CertAcOp::Mul, vec![t(0), t(1)]),
+        ],
+        t(1),
+        t(2),
+        vec![step(t(1), t(2))],
+    );
+    assert_eq!(verify_egraph_cert(&ok, &pol)?.grade, Grade::Proved);
+    Ok(())
+}
+
+fn finish_with_rank(
+    b: ModuleBuilder,
+    interner: &Interner,
+    p0: ValueId,
+) -> Result<(ZirModule, TraceOrderCert, ValueId), Box<dyn Error>> {
+    let mut m = b.finish();
+    m.ddg_ranks = vec![ValueDdgRank::new(
+        p0,
+        None,
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 0),
+    )];
+    let tr = TraceOrderCert::new(alpha_hash_module(&m, interner)?, vec![], vec![], vec![]);
+    Ok((m, tr, p0))
+}
+
+fn build_int_to_f64_mod(
+    interner: &mut Interner,
+    swap_args: bool,
+) -> Result<(ZirModule, TraceOrderCert, ValueId), Box<dyn Error>> {
+    let sp = Span::synthetic();
+    let mut b = ModuleBuilder::new();
+    let int_pair = [
+        ParamSpec::typed(None, ZirType::Int),
+        ParamSpec::typed(None, ZirType::Int),
+    ];
+    let (h_fid, h_body, _) = b.begin_function(interner.intern("to_f64"), &int_pair, false, sp)?;
+    let (_, c) = b.emit_const(
+        h_body,
+        ConstVal::F64(CanonF64::new(1.0)),
+        EdgeFact::typed(ZirType::F64),
+        sp,
+    )?;
+    b.set_region_results(h_body, &[c])?;
+    let (m_fid, m_body, mp) =
+        b.begin_function(interner.intern("main_f64_ret"), &int_pair, true, sp)?;
+    b.set_entry(m_fid);
+    let args = if swap_args {
+        [mp[1], mp[0]]
+    } else {
+        [mp[0], mp[1]]
+    };
+    let (_, out) = b.emit_apply(
+        m_body,
+        ApplyTarget::Direct(h_fid),
+        &args,
+        &[EdgeFact::typed(ZirType::F64)],
+        sp,
+    )?;
+    b.set_region_results(m_body, &[out[0]])?;
+    finish_with_rank(b, interner, mp[0])
+}
+
+#[test]
+fn trace_bind_enforces_f64_result_sort_on_swap() -> TestRes {
+    let mut interner = Interner::new();
+    let pol_swap = swap_rule_policy();
+    let (bm, bt, bp) = build_int_to_f64_mod(&mut interner, false)?;
+    let (am, at, ap) = build_int_to_f64_mod(&mut interner, true)?;
+
+    let swap_cert = EGraphCert::new(
+        vec![
+            CertNode::Var(0),
+            CertNode::Var(1),
+            CertNode::Op {
+                tag: TAG_H0,
+                args: vec![t(0), t(1)],
+            },
+            CertNode::Op {
+                tag: TAG_H0,
+                args: vec![t(1), t(0)],
+            },
+        ],
+        t(2),
+        t(3),
+        vec![CertStep {
+            lhs: t(2),
+            rhs: t(3),
+            justification: CertJustification::Rule {
+                rule_id: 502,
+                forward: true,
+                safety: CertRewriteSafety::SecretSafe,
+            },
+        }],
+    )
+    .with_trace_preservation(Some(make_witness(&bt, bp, &at, ap)));
+    assert!(matches!(
+        verify_egraph_cert_with_trace_order(&swap_cert, &pol_swap, &bm, &bt, &am, &at, &interner),
+        Err(EGraphVerifyError::FloatTaintViolation { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn trace_bind_reports_root_is_float_and_rejects_arity_mismatch() -> TestRes {
+    let mut interner = Interner::new();
+    let strict = VerifyPolicy::strict_default();
+    let (bm, bt, bp) = build_int_to_f64_mod(&mut interner, false)?;
+
+    let refl = EGraphCert::new(
+        vec![
+            CertNode::Var(0),
+            CertNode::Var(1),
+            CertNode::Op {
+                tag: TAG_H0,
+                args: vec![t(0), t(1)],
+            },
+        ],
+        t(2),
+        t(2),
+        vec![CertStep {
+            lhs: t(2),
+            rhs: t(2),
+            justification: CertJustification::Reflexivity,
+        }],
+    )
+    .with_trace_preservation(Some(make_witness(&bt, bp, &bt, bp)));
+    let rep = verify_egraph_cert_with_trace_order(&refl, &strict, &bm, &bt, &bm, &bt, &interner)?;
+    assert!(rep.egraph.root_is_float);
+
+    let bad_arity = EGraphCert::new(
+        vec![
+            CertNode::Var(0),
+            CertNode::Var(1),
+            CertNode::Op {
+                tag: TAG_H0,
+                args: vec![t(0), t(1)],
+            },
+            CertNode::Op {
+                tag: TAG_H0,
+                args: vec![t(0)],
+            },
+        ],
+        t(2),
+        t(2),
+        vec![CertStep {
+            lhs: t(2),
+            rhs: t(2),
+            justification: CertJustification::Reflexivity,
+        }],
+    )
+    .with_trace_preservation(Some(make_witness(&bt, bp, &bt, bp)));
+    assert!(matches!(
+        verify_egraph_cert_with_trace_order(&bad_arity, &strict, &bm, &bt, &bm, &bt, &interner),
+        Err(EGraphVerifyError::ModuleBindingMismatch { .. }
+            | EGraphVerifyError::MalformedTermArena { .. })
+    ));
+    Ok(())
+}
+
+fn build_nan_two_call_mod(
+    interner: &mut Interner,
+    swap_args: bool,
+) -> Result<(ZirModule, TraceOrderCert, ValueId), Box<dyn Error>> {
+    let sp = Span::synthetic();
+    let mut b = ModuleBuilder::new();
+    let (h_fid, h_body, hp) = b.begin_function(
+        interner.intern("helper"),
+        &[
+            ParamSpec::typed(None, ZirType::F64),
+            ParamSpec::typed(None, ZirType::F64),
+        ],
+        false,
+        sp,
+    )?;
+    b.set_region_results(h_body, &[hp[0]])?;
+    let int_one = [ParamSpec::typed(None, ZirType::Int)];
+    let (nan_fid, nb, _) = b.begin_function(interner.intern("f_nan"), &int_one, false, sp)?;
+    let (_, nc) = b.emit_const(
+        nb,
+        ConstVal::F64(CanonF64::new(f64::NAN)),
+        EdgeFact::typed(ZirType::F64),
+        sp,
+    )?;
+    b.set_region_results(nb, &[nc])?;
+    let (two_fid, tb, _) = b.begin_function(interner.intern("f_two"), &int_one, false, sp)?;
+    let (_, tc) = b.emit_const(
+        tb,
+        ConstVal::F64(CanonF64::new(2.0)),
+        EdgeFact::typed(ZirType::F64),
+        sp,
+    )?;
+    b.set_region_results(tb, &[tc])?;
+    let (m_fid, mb, mp) =
+        b.begin_function(interner.intern("main_f64_calls"), &int_one, true, sp)?;
+    b.set_entry(m_fid);
+    let f64_fact = [EdgeFact::typed(ZirType::F64)];
+    let (_, v_nan) = b.emit_apply(mb, ApplyTarget::Direct(nan_fid), &[mp[0]], &f64_fact, sp)?;
+    let (_, v_two) = b.emit_apply(mb, ApplyTarget::Direct(two_fid), &[mp[0]], &f64_fact, sp)?;
+    let args = if swap_args {
+        [v_two[0], v_nan[0]]
+    } else {
+        [v_nan[0], v_two[0]]
+    };
+    let (_, out) = b.emit_apply(mb, ApplyTarget::Direct(h_fid), &args, &f64_fact, sp)?;
+    b.set_region_results(mb, &[out[0]])?;
+    finish_with_rank(b, interner, mp[0])
+}
+
+#[test]
+fn trace_bind_rejects_f64_nan_two_call_swap() -> TestRes {
+    let mut interner = Interner::new();
+    let pol_swap = swap_rule_policy();
+    let (bm_n, bt_n, bp_n) = build_nan_two_call_mod(&mut interner, false)?;
+    let (am_n, at_n, ap_n) = build_nan_two_call_mod(&mut interner, true)?;
+    let nan_cert = EGraphCert::new(
+        vec![
+            CertNode::Var(0),
+            CertNode::Op {
+                tag: TAG_H1,
+                args: vec![t(0)],
+            },
+            CertNode::Op {
+                tag: TAG_H2,
+                args: vec![t(0)],
+            },
+            CertNode::Op {
+                tag: TAG_H0,
+                args: vec![t(1), t(2)],
+            },
+            CertNode::Op {
+                tag: TAG_H0,
+                args: vec![t(2), t(1)],
+            },
+        ],
+        t(3),
+        t(4),
+        vec![CertStep {
+            lhs: t(3),
+            rhs: t(4),
+            justification: CertJustification::Rule {
+                rule_id: 502,
+                forward: true,
+                safety: CertRewriteSafety::SecretSafe,
+            },
+        }],
+    )
+    .with_trace_preservation(Some(make_witness(&bt_n, bp_n, &at_n, ap_n)));
+    assert!(matches!(
+        verify_egraph_cert_with_trace_order(
+            &nan_cert, &pol_swap, &bm_n, &bt_n, &am_n, &at_n, &interner
+        ),
+        Err(EGraphVerifyError::FloatTaintViolation { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn trace_bind_rejects_f64_call_punned_through_int_bitand() -> TestRes {
+    let mut interner = Interner::new();
+    let sp = Span::synthetic();
+    let mut b = ModuleBuilder::new();
+    let int_one = [ParamSpec::typed(None, ZirType::Int)];
+    let (f_fid, f_body, _) = b.begin_function(interner.intern("f_f64"), &int_one, false, sp)?;
+    let (_, fc) = b.emit_const(
+        f_body,
+        ConstVal::F64(CanonF64::new(1.5)),
+        EdgeFact::typed(ZirType::F64),
+        sp,
+    )?;
+    b.set_region_results(f_body, &[fc])?;
+    let (m_fid, m_body, mp) =
+        b.begin_function(interner.intern("main_f64_bitand"), &int_one, true, sp)?;
+    b.set_entry(m_fid);
+    let (_, out) = b.emit_apply(
+        m_body,
+        ApplyTarget::Direct(f_fid),
+        &[mp[0]],
+        &[EdgeFact::typed(ZirType::F64)],
+        sp,
+    )?;
+    b.set_region_results(m_body, &[out[0]])?;
+    let (m2, tr2, p0) = finish_with_rank(b, &interner, mp[0])?;
+    let bitand_cert = EGraphCert::new(
+        vec![
+            CertNode::Var(0),
+            CertNode::Op {
+                tag: TAG_H0,
+                args: vec![t(0)],
+            },
+            CertNode::AcMulti(CertAcOp::BitAnd, vec![t(1), t(1)]),
+        ],
+        t(1),
+        t(1),
+        vec![
+            CertStep {
+                lhs: t(1),
+                rhs: t(2),
+                justification: CertJustification::Rule {
+                    rule_id: 8,
+                    forward: false,
+                    safety: CertRewriteSafety::SecretSafe,
+                },
+            },
+            CertStep {
+                lhs: t(2),
+                rhs: t(1),
+                justification: CertJustification::Rule {
+                    rule_id: 8,
+                    forward: true,
+                    safety: CertRewriteSafety::SecretSafe,
+                },
+            },
+            CertStep {
+                lhs: t(1),
+                rhs: t(1),
+                justification: CertJustification::Chain {
+                    step_ids: vec![0, 1],
+                },
+            },
+        ],
+    )
+    .with_trace_preservation(Some(make_witness(&tr2, p0, &tr2, p0)));
+    assert!(matches!(
+        verify_egraph_cert_with_trace_order(
+            &bitand_cert,
+            &VerifyPolicy::strict_default(),
+            &m2,
+            &tr2,
+            &m2,
+            &tr2,
+            &interner
+        ),
+        Err(EGraphVerifyError::ModuleBindingMismatch { .. }
+            | EGraphVerifyError::SortMismatch { .. })
+    ));
+    Ok(())
+}

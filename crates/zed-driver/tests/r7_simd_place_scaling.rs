@@ -5,14 +5,17 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "r7_simd_place_scaling/fixtures.rs"]
+mod fixtures;
+#[path = "r7_simd_place_scaling/manifest.rs"]
+mod manifest;
+
 use std::error::Error;
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
     ThroughputReport, ThroughputUnit, black_box, check_scaling, check_scaling_fresh, keep,
 };
-use zed_check::check_module_source;
-use zed_check::cost_check::{CostCheckConfig, check_unit_cost_plan};
 use zed_codegen::OptLevel;
 use zed_codegen::approx_math::{
     ApproxBudget, ApproxDomain, ApproxFloatKind, PolyEvalScheme, RemezFuncKind, RemezSpec,
@@ -25,26 +28,17 @@ use zed_codegen::simd::{
     FastDivParams, SimdElem, SimdKernelOp, SimdKernelPlan, SimdTailMode, compile_simd_kernel_jit,
 };
 use zed_codegen::strategy::TargetKind;
-use zed_driver::{MAX_STANDALONE_AOT_BYTES, OracleConfig, verify_differential};
-use zed_hash::Digest;
-use zed_intern::Interner;
-use zed_num::Int;
-use zed_opt::bilinear_lower::{
-    AlgebraicCarrier, BilinearLoweringDecision, BilinearLoweringPolicy, BilinearSchemeKind,
-    verify_and_lower_bilinear,
-};
 use zed_opt::placement::{PlacementConfig, PlacementProfile, plan_placement};
-use zed_opt::rpc_cut::{AuthorityPin, RpcEdge, RpcGraph, RpcNodeId, solve_rpc_cut};
+use zed_opt::rpc_cut::solve_rpc_cut;
 use zed_opt::{ForkPlanConfig, classify_fork_mode, plan_module_par_forks};
-use zed_resolve::pins::{PinFile, PinKind};
-use zed_rt::dag_exec::{
-    DagChunkOutcome, DagExecPlan, DagExecScratch, execute_dag_serial_with_scratch,
+use zed_rt::dag_exec::{DagChunkOutcome, DagExecScratch, execute_dag_serial_with_scratch};
+use zed_zir::WorkQuantum;
+
+use self::fixtures::{
+    build_dag_exec_plan, build_ddg_placement_module, build_par_fork_sites_module,
+    build_rpc_chain_graph,
 };
-use zed_span::{FileId, Span};
-use zed_zir::{
-    ConstVal, CostHint, DdgEdgeRank, EdgeFact, ModuleBuilder, ParBoolOp, ParamSpec, PrimOp,
-    RegionKind, ValueDdgRank, VersionRank, WorkQuantum, ZirError, ZirModule, ZirType,
-};
+use self::manifest::verify_zed_pins_and_equivalent_manifest;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -107,169 +101,7 @@ fn assert_scaling_and_throughput(
     Ok(())
 }
 
-fn build_ddg_placement_module(n: usize) -> Result<ZirModule, ZirError> {
-    let sp = Span::synthetic();
-    let mut interner = Interner::new();
-    let mut b = ModuleBuilder::new();
-    let (fid, body, ps) = b.begin_function(
-        interner.intern("place_scale"),
-        &[ParamSpec {
-            name: None,
-            fact: EdgeFact::typed(ZirType::Int).with_cost(CostHint::Constant(5)),
-        }],
-        true,
-        sp,
-    )?;
-    b.set_entry(fid);
-    let mut vals = Vec::with_capacity(n + 1);
-    vals.push(ps[0]);
-    for i in 0..n {
-        let (_, v) = b.emit_const(
-            body,
-            ConstVal::Int(Int::from(i as i64)),
-            EdgeFact::typed(ZirType::Int).with_cost(CostHint::Bounded {
-                work: 60,
-                alloc_bytes: 256,
-            }),
-            sp,
-        )?;
-        vals.push(v);
-    }
-    b.set_region_results(body, &[vals[n]])?;
-    let mut m = b.finish();
-    m.ddg_ranks.push(ValueDdgRank::new(
-        vals[0],
-        None,
-        DdgEdgeRank::Tier1Static,
-        VersionRank::new(0, 0),
-    ));
-    for i in 1..=n {
-        let layer = ((i - 1) / 4 + 1) as u64;
-        let lane = ((i - 1) % 4) as u64;
-        let pred = i.saturating_sub(4);
-        m.ddg_ranks.push(ValueDdgRank::new(
-            vals[i],
-            Some(vals[pred]),
-            DdgEdgeRank::Tier1Static,
-            VersionRank::new(layer, lane),
-        ));
-    }
-    Ok(m)
-}
-
-fn build_rpc_chain_graph(n: usize) -> RpcGraph {
-    let mut g = RpcGraph::new();
-    for i in 0..n {
-        let pin = if i == 0 {
-            AuthorityPin::ClientOnly
-        } else if i + 1 == n {
-            AuthorityPin::ServerOnly
-        } else {
-            AuthorityPin::Flexible
-        };
-        let _ = g.add_node(format!("n{i}"), pin, false, false);
-    }
-    for i in 0..n.saturating_sub(1) {
-        g.add_edge(RpcEdge {
-            src: RpcNodeId(i as u32),
-            dst: RpcNodeId((i + 1) as u32),
-            keypath: format!("k{i}"),
-            schema_tag: format!("s{i}"),
-            wire_cost: if i == n / 2 { 8 } else { 64 },
-            grammar_serializable: true,
-            secret_payload: false,
-        });
-    }
-    g
-}
-
-fn build_par_fork_sites_module(sites: usize) -> Result<ZirModule, ZirError> {
-    let sp = Span::synthetic();
-    let mut interner = Interner::new();
-    let mut b = ModuleBuilder::new();
-    let (fid, body, ps) = b.begin_function(
-        interner.intern("pf_scale"),
-        &[ParamSpec::typed(None, ZirType::Int)],
-        true,
-        sp,
-    )?;
-    b.set_entry(fid);
-    let mut last = ps[0];
-    for i in 0..sites {
-        let (b0, p0) = b.create_region(
-            RegionKind::ParBoolBranch,
-            &[ParamSpec::typed(None, ZirType::Int)],
-        )?;
-        let k0 = b
-            .emit_const(
-                b0,
-                ConstVal::Int(Int::from(i as i64)),
-                EdgeFact::typed(ZirType::Int),
-                sp,
-            )?
-            .1;
-        let g0 = b
-            .emit_prim(
-                b0,
-                PrimOp::Gt,
-                &[p0[0], k0],
-                EdgeFact::typed(ZirType::Bool).with_cost(CostHint::LinearLog),
-                sp,
-            )?
-            .1;
-        b.set_region_results(b0, &[g0])?;
-        let (b1, p1) = b.create_region(
-            RegionKind::ParBoolBranch,
-            &[ParamSpec::typed(None, ZirType::Int)],
-        )?;
-        let k1 = b
-            .emit_const(
-                b1,
-                ConstVal::Int(Int::from((i as i64) + 10)),
-                EdgeFact::typed(ZirType::Int),
-                sp,
-            )?
-            .1;
-        let g1 = b
-            .emit_prim(
-                b1,
-                PrimOp::Lt,
-                &[p1[0], k1],
-                EdgeFact::typed(ZirType::Bool).with_cost(CostHint::LinearLog),
-                sp,
-            )?
-            .1;
-        b.set_region_results(b1, &[g1])?;
-        let (_, out) = b.emit_par_bool(
-            body,
-            ParBoolOp::And,
-            false,
-            &[ps[0]],
-            &[b0, b1],
-            EdgeFact::typed(ZirType::Bool),
-            sp,
-        )?;
-        last = out;
-    }
-    b.set_region_results(body, &[last])?;
-    Ok(b.finish())
-}
-
-fn build_dag_exec_plan(n: usize) -> Result<DagExecPlan, Box<dyn Error>> {
-    let ranks: Vec<u64> = (0..n).map(|i| ((n - i) as u64) * 10).collect();
-    let mut edges = Vec::with_capacity(n * 2);
-    for i in 4..n {
-        edges.push(((i - 4) as u32, i as u32));
-        if (i % 4) > 0 {
-            edges.push(((i - 5) as u32, i as u32));
-        }
-    }
-    Ok(DagExecPlan::from_slices(n, &ranks, &edges, &[n - 1])?)
-}
-
-#[test]
-fn r7_simd_place_pmu_scaling_throughput_and_negative_controls() -> TestRes {
-    // 1. SIMD Axpy f64 JIT execution (`1x -> 8x`, zero-alloc, Flops throughput).
+fn bench_simd_axpy() -> Result<ScalingReport, Box<dyn Error>> {
     let axpy_plan = SimdKernelPlan::new(
         "r7_scale_axpy_f64",
         TargetKind::X86_64Avx2,
@@ -310,8 +142,10 @@ fn r7_simd_place_pmu_scaling_throughput_and_negative_controls() -> TestRes {
             (n_simd * 8 * 2 * 8) as u64,
         )),
     )?;
+    Ok(rep_simd)
+}
 
-    // 2. Quantized `i8` VNNI/SDOT dot JIT execution (`1x -> 8x`, zero-alloc, Elements throughput).
+fn bench_quant_i8_dot() -> TestRes {
     let q_plan = QuantKernelPlan::new(
         "r7_scale_i8_dot",
         TargetKind::X86_64Avx2,
@@ -351,9 +185,10 @@ fn r7_simd_place_pmu_scaling_throughput_and_negative_controls() -> TestRes {
             (n_q * 8) as u64,
             (n_q * 8 * 8) as u64,
         )),
-    )?;
+    )
+}
 
-    // 3. Vectorized `@approx` Remez `exp` f64 JIT execution (`1x -> 8x`, zero-alloc, Elements throughput).
+fn bench_approx_remez() -> TestRes {
     let dom = ApproxDomain::new(-0.34, 0.34)?;
     let approx_plan = select_remez_plan(
         "r7_scale_remez_exp",
@@ -397,9 +232,10 @@ fn r7_simd_place_pmu_scaling_throughput_and_negative_controls() -> TestRes {
             (n_ap * 4) as u64,
             (n_ap * 8 * 4) as u64,
         )),
-    )?;
+    )
+}
 
-    // 4. Placement (`plan_placement`) + Dinic RPC cut (`solve_rpc_cut`) `1x -> 8x`.
+fn bench_place_and_rpc() -> TestRes {
     let p_cfg = PlacementConfig::new(PlacementProfile::multicore_cpu(4));
     let rep_place = check_scaling(
         "r7_place_and_rpc_cut_32_to_256",
@@ -422,16 +258,16 @@ fn r7_simd_place_pmu_scaling_throughput_and_negative_controls() -> TestRes {
         PREFERRED_RATIO,
         PREFERRED_RATIO,
         Some((ThroughputUnit::Elements, 32, 256)),
-    )?;
+    )
+}
 
-    // 5. `ParFork` planner (`plan_module_par_forks`) + `DagSchedule` zero-alloc execution `1x -> 8x`.
-    let pf_cfg = ForkPlanConfig::default();
+fn bench_par_fork_and_dag(pf_cfg: &ForkPlanConfig) -> TestRes {
     let rep_pf_plan = check_scaling(
         "r7_par_fork_plan_16_to_128",
         16,
         RUNS,
         |n| build_par_fork_sites_module(n).ok(),
-        |pm| pm.as_ref().map(|m| plan_module_par_forks(m, &pf_cfg)),
+        |pm| pm.as_ref().map(|m| plan_module_par_forks(m, pf_cfg)),
     )?;
     assert_scaling_and_throughput(
         &rep_pf_plan,
@@ -472,9 +308,10 @@ fn r7_simd_place_pmu_scaling_throughput_and_negative_controls() -> TestRes {
         PREFERRED_RATIO,
         PREFERRED_RATIO,
         Some((ThroughputUnit::Elements, 64, 512)),
-    )?;
+    )
+}
 
-    // 6. `O(1)` classification + `FastDivParams::eval_ref` (`<= 1.5x`, `0 -> 0 B`).
+fn bench_o1_and_neg_controls(pf_cfg: &ForkPlanConfig, rep_simd: &ScalingReport) -> TestRes {
     let fd7 = FastDivParams::compute(7)?;
     let q_const = WorkQuantum::constant(40, 60, 0);
     let rep_o1 = check_scaling(
@@ -494,7 +331,6 @@ fn r7_simd_place_pmu_scaling_throughput_and_negative_controls() -> TestRes {
     )?;
     assert_scaling_and_throughput(&rep_o1, BytesExpectation::ExpectZero, O1_CAP, O1_CAP, None)?;
 
-    // 7. Explicit negative controls proving every scaling, allocation, and throughput check can fail!
     let neg_quad = check_scaling(
         "r7_neg_ctrl_quadratic",
         128,
@@ -527,184 +363,20 @@ fn r7_simd_place_pmu_scaling_throughput_and_negative_controls() -> TestRes {
         Err(BenchError::UnexpectedAllocation { .. })
     ));
     assert!(matches!(
-        ThroughputReport::from_scaling(&rep_simd, ThroughputUnit::Flops, 0, 100),
+        ThroughputReport::from_scaling(rep_simd, ThroughputUnit::Flops, 0, 100),
         Err(BenchError::InvalidSize { .. })
     ));
-
-    // 8. Checked-in `zed.pins` / `@equivalent` autotuning manifest round-trip & tamper rejection
-    //    (run sequentially after PMU checks so CountingAllocator sees zero cross-thread noise).
-    verify_zed_pins_and_equivalent_manifest()?;
     Ok(())
 }
 
-fn verify_zed_pins_and_equivalent_manifest() -> TestRes {
-    let src_equiv = r#"
-@cost(#required);
-
-@cost(O(1))
-@noalloc
-O(x: int) -> int = x;
-
-@cost(O(1))
-@noalloc
-gen_n(k: int) -> int = k;
-
-@cost(O(1))
-@noalloc
-fast_sum(n: int) -> int = (n * (n + 1)) / 2;
-
-@cost(O(n), depth: O(n))
-@noalloc
-slow_sum(n: int) -> int = if n <= 0 { 0 } else { n + slow_sum(n - 1) };
-
-@cost(O(n))
-@equivalent(inputs: gen_n, cases: [4, 16])
-tuned_sum(n: int) -> int = if n < 12 { slow_sum(n) } else { fast_sum(n) };
-
-@cost(O(1))
-@noalloc
-main() -> (int, int, int) = (tuned_sum(6), tuned_sum(20), fast_sum(20) - slow_sum(20));
-"#;
-    let mut interner = Interner::new();
-    let (parsed, resolved, typed) = check_module_source(FileId(0), src_equiv, &mut interner);
-    assert!(!typed.has_errors(), "type errors: {:?}", typed.diags);
-    let cost_rep = check_unit_cost_plan(
-        &parsed.arena,
-        &parsed.top_decls,
-        &resolved,
-        &interner,
-        CostCheckConfig { strict_mode: true },
-    );
-    assert!(cost_rep.ran_analysis && cost_rep.refusals.is_empty());
-    assert_eq!(cost_rep.equivalents.len(), 1);
-
-    let diff_src = r#"
-fast_sum(n: int) -> int = (n * (n + 1)) / 2;
-slow_sum(n: int) -> int = if n <= 0 { 0 } else { n + slow_sum(n - 1) };
-tuned_sum(n: int) -> int = if n < 12 { slow_sum(n) } else { fast_sum(n) };
-main() -> (int, int, int) = (tuned_sum(6), tuned_sum(20), fast_sum(20) - slow_sum(20));
-"#;
-    let rep = verify_differential("r7_equiv_tuned", diff_src, &OracleConfig::default())?;
-    assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
-    assert_eq!(rep.kernel_canonical, rep.jit_post_pe_canonical);
-    assert_eq!(rep.kernel_canonical, rep.aot_canonical);
-    assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
-
-    let simd_plan = SimdKernelPlan::new(
-        "tuned_axpy_f64",
-        TargetKind::X86_64Avx2,
-        SimdKernelOp::Axpy {
-            elem: SimdElem::F64,
-            tail: SimdTailMode::ScalarEpilogue,
-        },
-        false,
-        true,
-    )?;
-    let quant_plan = QuantKernelPlan::new(
-        "tuned_i8_dot",
-        TargetKind::X86_64Avx2,
-        QuantKernelOp::Int8WideDot {
-            mode: Int8DotMode::SignedSigned,
-            require_hw_vnni_sdot: false,
-        },
-        true,
-        true,
-    )?;
-    let bil_dec = verify_and_lower_bilinear(
-        BilinearSchemeKind::StrassenWinograd2x2,
-        &AlgebraicCarrier::ExactInt,
-        128,
-        &BilinearLoweringPolicy::standard(64, false),
-    )?;
-    let bil_digest = match bil_dec {
-        BilinearLoweringDecision::LowerToScheme {
-            decision_digest, ..
-        }
-        | BilinearLoweringDecision::KeepSchoolbook {
-            decision_digest, ..
-        } => Digest::from_bytes(decision_digest),
-    };
-    let (simd_d, quant_d) = (
-        Digest::from_bytes(simd_plan.plan_digest),
-        Digest::from_bytes(quant_plan.plan_digest),
-    );
-
-    let mut pins_a = PinFile::new();
-    pins_a.upsert(
-        PinKind::Unknown("autotune".to_owned()),
-        "x86_64_avx2/tuned_axpy_f64".to_owned(),
-        simd_d,
-    );
-    pins_a.upsert(
-        PinKind::Unknown("autotune".to_owned()),
-        "x86_64_avx2/tuned_i8_dot".to_owned(),
-        quant_d,
-    );
-    pins_a.upsert(
-        PinKind::Unknown("equivalent".to_owned()),
-        "strassen_2x2/crossover=64".to_owned(),
-        bil_digest,
-    );
-
-    let mut pins_b = PinFile::new();
-    pins_b.upsert(
-        PinKind::Unknown("equivalent".to_owned()),
-        "strassen_2x2/crossover=64".to_owned(),
-        bil_digest,
-    );
-    pins_b.upsert(
-        PinKind::Unknown("autotune".to_owned()),
-        "x86_64_avx2/tuned_i8_dot".to_owned(),
-        quant_d,
-    );
-    pins_b.upsert(
-        PinKind::Unknown("autotune".to_owned()),
-        "x86_64_avx2/tuned_axpy_f64".to_owned(),
-        simd_d,
-    );
-    let canon_a = pins_a.format_canonical();
-    assert_eq!(canon_a, pins_b.format_canonical());
-
-    let parsed_pins = PinFile::parse(FileId(1), &canon_a).map_err(|e| format!("{e:?}"))?;
-    assert_eq!(parsed_pins.format_canonical(), canon_a);
-    let idx = parsed_pins.index();
-    assert_eq!(
-        idx.get(
-            &PinKind::Unknown("autotune".to_owned()),
-            "x86_64_avx2/tuned_axpy_f64"
-        )
-        .map(|e| e.digest),
-        Some(simd_d)
-    );
-    assert_eq!(
-        idx.get(
-            &PinKind::Unknown("equivalent".to_owned()),
-            "strassen_2x2/crossover=64"
-        )
-        .map(|e| e.digest),
-        Some(bil_digest)
-    );
-
-    let mut tampered_hex = simd_d.to_string();
-    let flip = if tampered_hex.starts_with('0') {
-        "1"
-    } else {
-        "0"
-    };
-    tampered_hex.replace_range(0..1, flip);
-    let tampered_text = canon_a.replacen(&simd_d.to_string(), &tampered_hex, 1);
-    let tampered_pins = PinFile::parse(FileId(2), &tampered_text).map_err(|e| format!("{e:?}"))?;
-    assert_ne!(
-        tampered_pins
-            .get(
-                &PinKind::Unknown("autotune".to_owned()),
-                "x86_64_avx2/tuned_axpy_f64"
-            )
-            .map(|e| e.digest),
-        Some(simd_d)
-    );
-    assert!(PinFile::parse(FileId(3), &canon_a.to_uppercase()).is_err());
-    assert!(PinFile::parse(FileId(4), &format!("{canon_a}{canon_a}")).is_err());
-    assert!(PinFile::parse(FileId(5), &format!("{canon_a}\n\n")).is_err());
-    Ok(())
+#[test]
+fn r7_simd_place_pmu_scaling_throughput_and_negative_controls() -> TestRes {
+    let pf_cfg = ForkPlanConfig::default();
+    let rep_simd = bench_simd_axpy()?;
+    bench_quant_i8_dot()?;
+    bench_approx_remez()?;
+    bench_place_and_rpc()?;
+    bench_par_fork_and_dag(&pf_cfg)?;
+    bench_o1_and_neg_controls(&pf_cfg, &rep_simd)?;
+    verify_zed_pins_and_equivalent_manifest()
 }

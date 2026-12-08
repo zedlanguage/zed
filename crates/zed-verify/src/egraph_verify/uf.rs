@@ -129,3 +129,156 @@ pub(crate) const fn unify_sorts(a: CertSort, b: CertSort) -> Option<CertSort> {
         _ => None,
     }
 }
+
+#[inline]
+pub(crate) fn sort_err(lhs: CertTermId, rhs: CertTermId) -> EGraphVerifyError {
+    EGraphVerifyError::SortMismatch { step: 0, lhs, rhs }
+}
+
+/// Strictly `O(|terms| alpha(|terms|))` iterative union-find propagating carrier
+/// sort equality, numeric, and IEEE float constraints across compound `Opaque`
+/// nodes and variable slots before fact derivation.
+pub(crate) struct SortUnionFind {
+    parent: Vec<usize>,
+    rank: Vec<u8>,
+    sort: Vec<CertSort>,
+    must_be_numeric: Vec<bool>,
+    must_be_float: Vec<bool>,
+}
+
+impl SortUnionFind {
+    pub(crate) fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+            rank: vec![0; n],
+            sort: vec![CertSort::Opaque; n],
+            must_be_numeric: vec![false; n],
+            must_be_float: vec![false; n],
+        }
+    }
+
+    pub(crate) fn push_slot(&mut self, sort: CertSort) -> usize {
+        let idx = self.parent.len();
+        self.parent.push(idx);
+        self.rank.push(0);
+        self.sort.push(sort);
+        self.must_be_numeric.push(false);
+        self.must_be_float.push(false);
+        idx
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        let mut root = x;
+        while self.parent[root] != root {
+            root = self.parent[root];
+        }
+        while self.parent[x] != root {
+            let next = self.parent[x];
+            self.parent[x] = root;
+            x = next;
+        }
+        root
+    }
+
+    fn apply_root(
+        &mut self,
+        root: usize,
+        merged: Option<CertSort>,
+        (num, flt): (bool, bool),
+        pair: (CertTermId, CertTermId),
+    ) -> Result<(), EGraphVerifyError> {
+        let s = merged.ok_or_else(|| sort_err(pair.0, pair.1))?;
+        let ok =
+            matches!(s, CertSort::Opaque) || ((!flt || s.is_float()) && (!num || s.is_numeric()));
+        if !ok {
+            return Err(sort_err(pair.0, pair.1));
+        }
+        self.sort[root] = s;
+        self.must_be_numeric[root] = num;
+        self.must_be_float[root] = flt;
+        Ok(())
+    }
+
+    pub(crate) fn set_class(
+        &mut self,
+        x: usize,
+        req: CertSort,
+        flags: (bool, bool),
+        pair: (CertTermId, CertTermId),
+    ) -> Result<(), EGraphVerifyError> {
+        let r = self.find(x);
+        let nf = (
+            self.must_be_numeric[r] || flags.0,
+            self.must_be_float[r] || flags.1,
+        );
+        self.apply_root(r, unify_sorts(self.sort[r], req), nf, pair)
+    }
+
+    pub(crate) fn set_exact(
+        &mut self,
+        x: usize,
+        req: CertSort,
+        me: CertTermId,
+        peer: CertTermId,
+    ) -> Result<(), EGraphVerifyError> {
+        self.set_class(x, req, (false, false), (me, peer))
+    }
+
+    pub(crate) fn set_exact_all(
+        &mut self,
+        idx: usize,
+        args: &[CertTermId],
+        req: CertSort,
+        me: CertTermId,
+    ) -> Result<(), EGraphVerifyError> {
+        self.set_exact(idx, req, me, me)?;
+        for &c in args {
+            self.set_exact(c.0 as usize, req, me, c)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn union(
+        &mut self,
+        a: usize,
+        b: usize,
+        me: CertTermId,
+        peer: CertTermId,
+    ) -> Result<(), EGraphVerifyError> {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra == rb {
+            return Ok(());
+        }
+        let nf = (
+            self.must_be_numeric[ra] || self.must_be_numeric[rb],
+            self.must_be_float[ra] || self.must_be_float[rb],
+        );
+        let (keep, drop) = if self.rank[ra] < self.rank[rb] {
+            (rb, ra)
+        } else {
+            if self.rank[ra] == self.rank[rb] {
+                self.rank[ra] = self.rank[ra].saturating_add(1);
+            }
+            (ra, rb)
+        };
+        self.apply_root(
+            keep,
+            unify_sorts(self.sort[ra], self.sort[rb]),
+            nf,
+            (me, peer),
+        )?;
+        self.parent[drop] = keep;
+        Ok(())
+    }
+
+    pub(crate) fn resolve_sort(&mut self, x: usize) -> CertSort {
+        let r = self.find(x);
+        if self.sort[r] != CertSort::Opaque {
+            self.sort[r]
+        } else if self.must_be_float[r] {
+            CertSort::F64
+        } else {
+            CertSort::Opaque
+        }
+    }
+}

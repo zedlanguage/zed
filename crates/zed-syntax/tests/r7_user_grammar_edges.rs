@@ -389,7 +389,8 @@ fn text_engine_scalars_sep_one_lr_failures_and_recovery_edges() -> TestRes {
 fn document_equality_and_text_printer_error_and_float_paths() -> TestRes {
     let src = r#"
         type W = Utf8String matching grammar { alpha+ };
-        struct Pair grammar { a: W ":" b: int opt: W? xs: W+ }
+        type Flag = Utf8String matching grammar { "+" };
+        struct Pair grammar { a: W ":" b: int opt: Flag? xs: W+ }
         struct AltA grammar { "a" x: int }
         struct AltB grammar { "b" y: f64 z: f32 }
         type Choice = AltA | AltB;
@@ -398,7 +399,7 @@ fn document_equality_and_text_printer_error_and_float_paths() -> TestRes {
     "#;
     let g = CompiledUserGrammar::compile(&parse_user_grammar_spec(src)?)?;
 
-    let d1 = g.parse_text("Pair", "hi: 1 ok p q")?;
+    let d1 = g.parse_text("Pair", "hi: 1 + p q")?;
     let d2 = g.parse_text("Pair", "hi: 1 p q")?;
     assert!(!documents_equal(&d1, &d2)); // Optional Some vs None
     assert!(d1.struct_fields(ParsedValueId(999)).is_empty());
