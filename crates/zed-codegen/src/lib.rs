@@ -92,6 +92,7 @@ pub mod rt_restitute;
 #[cfg(test)]
 mod rt_restitute_tests;
 pub mod rt_shims;
+pub mod rt_str;
 pub mod rt_symbols;
 #[cfg(test)]
 mod rt_unit_tests;
@@ -110,6 +111,7 @@ pub mod ssa_prim;
 mod ssa_restitute;
 mod ssa_restitute_ops;
 pub mod ssa_share;
+mod str_ops;
 pub mod strategy;
 pub mod tail_call;
 mod tail_lower;

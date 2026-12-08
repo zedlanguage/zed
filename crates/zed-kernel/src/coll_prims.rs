@@ -48,6 +48,15 @@ impl EvalSession<'_, '_> {
             }
             Prim::IntervalSetCount => crate::interval_set::eval_interval_set_count(args)?,
             Prim::TestIntervalSet => crate::interval_set::eval_test_interval_set(args)?,
+            Prim::StrFromCodepoint
+            | Prim::StrCharAt
+            | Prim::StrSlice
+            | Prim::StrByteAt
+            | Prim::StrByteLen
+            | Prim::StrBytes
+            | Prim::StrFromBytes => {
+                crate::prim_str::eval_str_prim(&self.families, prim, args, self.atoms)?
+            }
             Prim::MapMake => self.eval_coll_make(true, prim, args)?,
             Prim::SetMake => self.eval_coll_make(false, prim, args)?,
             Prim::MapInverse | Prim::MapImage | Prim::Classes(_) | Prim::ArrayToFamily => {

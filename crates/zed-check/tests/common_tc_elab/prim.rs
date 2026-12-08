@@ -134,6 +134,18 @@ pub fn eval_prim(op: PrimOp, ins: &[ZVal]) -> Result<ZVal, String> {
             ZVal::Atom(_, p) if p.len() == 1 => Ok(p[0].clone()),
             _ => Err(format!("bad AtomPayload {ins:?}")),
         },
+        PrimOp::StrLen => match &ins[0] {
+            ZVal::Str(s) => Ok(ZVal::Int(Int::from(s.chars().count() as i64))),
+            _ => Err("StrLen on non-string".to_string()),
+        },
+        PrimOp::StrByteLen => match &ins[0] {
+            ZVal::Str(s) => Ok(ZVal::Int(Int::from(s.len() as i64))),
+            _ => Err("StrByteLen on non-string".to_string()),
+        },
+        PrimOp::StrBytes => match &ins[0] {
+            ZVal::Str(s) => Ok(ZVal::Bytes(s.as_bytes().to_vec())),
+            _ => Err("StrBytes on non-string".to_string()),
+        },
         other => Err(format!("unsupported prim {other:?}")),
     }
 }

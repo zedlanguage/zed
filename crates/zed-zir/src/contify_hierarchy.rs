@@ -357,6 +357,10 @@ const fn prim_is_pure_total(op: PrimOp) -> bool {
             | PrimOp::BytesMake
             | PrimOp::BytesLen
             | PrimOp::BytesConcat
+            | PrimOp::StrLen
+            | PrimOp::StrByteLen
+            | PrimOp::StrBytes
+            | PrimOp::StrSlice
             | PrimOp::RangeMake { .. }
             | PrimOp::RangeMakeOpen
             | PrimOp::RangeContains

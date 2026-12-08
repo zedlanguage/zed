@@ -38,6 +38,8 @@ pub const EMBEDDED_PRELUDE_LINALG_SOURCE: &str = include_str!("../../../zed/prel
 /// Embedded source of `zed/prelude/interval_set.zed`.
 pub const EMBEDDED_PRELUDE_INTERVAL_SET_SOURCE: &str =
     include_str!("../../../zed/prelude/interval_set.zed");
+/// Embedded source of `zed/prelude/text.zed`.
+pub const EMBEDDED_PRELUDE_TEXT_SOURCE: &str = include_str!("../../../zed/prelude/text.zed");
 
 /// One compile-time embedded prelude unit descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,48 +52,27 @@ pub struct EmbeddedPreludeUnit {
     pub source: &'static str,
 }
 
+macro_rules! embedded_unit {
+    ($name:literal, $src:ident) => {
+        EmbeddedPreludeUnit {
+            path: &["prelude", $name],
+            dotted: concat!("prelude.", $name),
+            source: $src,
+        }
+    };
+}
+
 /// Ordered list of all compile-time embedded standard prelude units.
 pub const EMBEDDED_PRELUDE_UNITS: &[EmbeddedPreludeUnit] = &[
-    EmbeddedPreludeUnit {
-        path: &["prelude", "core"],
-        dotted: "prelude.core",
-        source: EMBEDDED_PRELUDE_CORE_SOURCE,
-    },
-    EmbeddedPreludeUnit {
-        path: &["prelude", "math"],
-        dotted: "prelude.math",
-        source: EMBEDDED_PRELUDE_MATH_SOURCE,
-    },
-    EmbeddedPreludeUnit {
-        path: &["prelude", "codec"],
-        dotted: "prelude.codec",
-        source: EMBEDDED_PRELUDE_CODEC_SOURCE,
-    },
-    EmbeddedPreludeUnit {
-        path: &["prelude", "codec_bin"],
-        dotted: "prelude.codec_bin",
-        source: EMBEDDED_PRELUDE_CODEC_BIN_SOURCE,
-    },
-    EmbeddedPreludeUnit {
-        path: &["prelude", "codec_text"],
-        dotted: "prelude.codec_text",
-        source: EMBEDDED_PRELUDE_CODEC_TEXT_SOURCE,
-    },
-    EmbeddedPreludeUnit {
-        path: &["prelude", "algebras"],
-        dotted: "prelude.algebras",
-        source: EMBEDDED_PRELUDE_ALGEBRAS_SOURCE,
-    },
-    EmbeddedPreludeUnit {
-        path: &["prelude", "linalg"],
-        dotted: "prelude.linalg",
-        source: EMBEDDED_PRELUDE_LINALG_SOURCE,
-    },
-    EmbeddedPreludeUnit {
-        path: &["prelude", "interval_set"],
-        dotted: "prelude.interval_set",
-        source: EMBEDDED_PRELUDE_INTERVAL_SET_SOURCE,
-    },
+    embedded_unit!("core", EMBEDDED_PRELUDE_CORE_SOURCE),
+    embedded_unit!("math", EMBEDDED_PRELUDE_MATH_SOURCE),
+    embedded_unit!("codec", EMBEDDED_PRELUDE_CODEC_SOURCE),
+    embedded_unit!("codec_bin", EMBEDDED_PRELUDE_CODEC_BIN_SOURCE),
+    embedded_unit!("codec_text", EMBEDDED_PRELUDE_CODEC_TEXT_SOURCE),
+    embedded_unit!("algebras", EMBEDDED_PRELUDE_ALGEBRAS_SOURCE),
+    embedded_unit!("linalg", EMBEDDED_PRELUDE_LINALG_SOURCE),
+    embedded_unit!("interval_set", EMBEDDED_PRELUDE_INTERVAL_SET_SOURCE),
+    embedded_unit!("text", EMBEDDED_PRELUDE_TEXT_SOURCE),
 ];
 
 /// Parsed and content-addressed representation of a single prelude unit.

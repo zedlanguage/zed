@@ -582,3 +582,66 @@ fn kernel_bridge_prim_fold_and_trick_emit_edge_cases() -> TestRes {
     }
     Ok(())
 }
+
+#[test]
+fn mix_constant_folds_all_eight_str_prims() -> Result<(), Box<dyn Error>> {
+    let mut interner = Interner::new();
+    let sp = Span::synthetic();
+    let str_f = EdgeFact::typed(ZirType::Str);
+    let bytes_f = EdgeFact::typed(ZirType::Bytes);
+    let mut b = ModuleBuilder::new();
+    let (_, rid, _) = b.begin_function(interner.intern("str_pe"), &[], true, sp)?;
+    let (_, cp) = b.emit_const(rid, ConstVal::Int(Int::from(0x00E9)), int_f(), sp)?;
+    let (_, s0) = b.emit_prim(rid, PrimOp::StrFromCodepoint, &[cp], str_f.clone(), sp)?;
+    let (_, i0) = b.emit_const(rid, ConstVal::Int(Int::from(0)), int_f(), sp)?;
+    let (_, i1) = b.emit_const(rid, ConstVal::Int(Int::from(1)), int_f(), sp)?;
+    let (_, ch) = b.emit_prim(rid, PrimOp::StrCharAt, &[s0, i0], str_f.clone(), sp)?;
+    let (_, sl) = b.emit_prim(rid, PrimOp::StrSlice, &[ch, i0, i1], str_f.clone(), sp)?;
+    let (_, ba) = b.emit_prim(rid, PrimOp::StrByteAt, &[sl, i0], int_f(), sp)?;
+    let (_, cl) = b.emit_prim(rid, PrimOp::StrLen, &[sl], int_f(), sp)?;
+    let (_, bl) = b.emit_prim(rid, PrimOp::StrByteLen, &[sl], int_f(), sp)?;
+    let (_, bs) = b.emit_prim(rid, PrimOp::StrBytes, &[sl], bytes_f, sp)?;
+    let (_, rt) = b.emit_prim(rid, PrimOp::StrFromBytes, &[bs], str_f, sp)?;
+    let (_, rlen) = b.emit_prim(rid, PrimOp::StrLen, &[rt], int_f(), sp)?;
+    let (_, sum1) = b.emit_prim(rid, PrimOp::Add, &[ba, cl], int_f(), sp)?;
+    let (_, sum2) = b.emit_prim(rid, PrimOp::Add, &[sum1, bl], int_f(), sp)?;
+    let (_, sum3) = b.emit_prim(rid, PrimOp::Add, &[sum2, rlen], int_f(), sp)?;
+    b.set_region_results(rid, &[sum3])?;
+    let m = b.finish();
+    let mut cache = MixResidualCache::default();
+    let out = mix_module(
+        &m,
+        &BtaSeeds::default(),
+        &mut interner,
+        MixConfig::default(),
+        &mut cache,
+    )?;
+    validate_module(&out.residual.residual_module)?;
+    let res_mod = &out.residual.residual_module;
+    let remaining_str_ops = res_mod
+        .nodes
+        .values()
+        .filter(|n| {
+            matches!(
+                n.kind,
+                zed_zir::NodeKind::Prim(
+                    PrimOp::StrFromCodepoint
+                        | PrimOp::StrCharAt
+                        | PrimOp::StrSlice
+                        | PrimOp::StrByteAt
+                        | PrimOp::StrLen
+                        | PrimOp::StrByteLen
+                        | PrimOp::StrBytes
+                        | PrimOp::StrFromBytes
+                )
+            )
+        })
+        .count();
+    assert_eq!(remaining_str_ops, 0, "all 8 Str* ops must fold away");
+    let has_199 = res_mod.nodes.values().any(|n| {
+        matches!(n.kind, zed_zir::NodeKind::Const(cid)
+            if matches!(res_mod.consts.get(cid), Some(ConstVal::Int(v)) if *v == Int::from(199)))
+    });
+    assert!(has_199, "expected folded constant 199 (0xC3+1+2+1)");
+    Ok(())
+}

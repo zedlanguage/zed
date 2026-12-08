@@ -290,6 +290,8 @@ const fn prim_default_cost(op: PrimOp) -> u64 {
         | PrimOp::MapLen
         | PrimOp::SetLen
         | PrimOp::BytesLen
+        | PrimOp::StrLen
+        | PrimOp::StrByteLen
         | PrimOp::RangeLen
         | PrimOp::AtomTag
         | PrimOp::AtomPayload
@@ -441,6 +443,10 @@ pub(super) const fn is_fallible_node(kind: NodeKind) -> bool {
                 | PrimOp::ArraySet
                 | PrimOp::MapGet
                 | PrimOp::BytesGet
+                | PrimOp::StrFromCodepoint
+                | PrimOp::StrCharAt
+                | PrimOp::StrByteAt
+                | PrimOp::StrFromBytes
                 | PrimOp::RangeGet
                 | PrimOp::MapInverse
                 | PrimOp::WriteHoleSlot

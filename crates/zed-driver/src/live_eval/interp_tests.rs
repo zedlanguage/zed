@@ -290,6 +290,30 @@ fn interp_prim_exhaustive_ops_atoms_and_errors() -> TestRes {
     );
     assert!(eval_zir_prim(PrimOp::BytesConcat, &[i(0), bs], atoms).is_err());
     assert!(eval_zir_prim(PrimOp::BytesLen, &[], atoms).is_err());
+    // String primitives (`StrFromCodepoint`..`StrFromBytes`).
+    let s = eval_zir_prim(PrimOp::StrFromCodepoint, &[i(0x00E9)], atoms)?;
+    let sref = std::slice::from_ref(&s);
+    assert_eq!(s, Value::Str("é".into()));
+    assert_eq!(eval_zir_prim(PrimOp::StrLen, sref, atoms)?, i(1));
+    assert_eq!(eval_zir_prim(PrimOp::StrByteLen, sref, atoms)?, i(2));
+    assert_eq!(
+        eval_zir_prim(PrimOp::StrCharAt, &[s.clone(), i(0)], atoms)?,
+        s
+    );
+    assert_eq!(
+        eval_zir_prim(PrimOp::StrByteAt, &[s.clone(), i(0)], atoms)?,
+        i(0xC3)
+    );
+    assert_eq!(
+        eval_zir_prim(PrimOp::StrSlice, &[s.clone(), i(0), i(1)], atoms)?,
+        s
+    );
+    let sb = eval_zir_prim(PrimOp::StrBytes, sref, atoms)?;
+    assert_eq!(eval_zir_prim(PrimOp::StrFromBytes, &[sb], atoms)?, s);
+    assert!(eval_zir_prim(PrimOp::StrFromCodepoint, &[Value::Bool(true)], atoms).is_err());
+    assert!(
+        crate::live_eval::interp_prim::eval_zir_prim(PrimOp::StrBytes, sref, atoms, 1).is_err()
+    );
 
     // Atom primitives: AtomWrap (0, 1, 2 payload), AtomTag, AtomPayload, AtomIs, IsAnyAtom.
     let w0 = eval_zir_prim(PrimOp::AtomWrap(k_a), &[], atoms)?;
@@ -850,12 +874,8 @@ fn interp_ctrl_gamma_theta_else_parbool_and_topo_edges() -> TestRes {
         EdgeFact::typed(ZirType::Int),
         sp,
     )?;
-    let (_, th_zero) = mc2.emit_const(
-        th_r,
-        ConstVal::Int(Int::from(0)),
-        EdgeFact::typed(ZirType::Int),
-        sp,
-    )?;
+    let ef_i = EdgeFact::typed(ZirType::Int);
+    let (_, th_zero) = mc2.emit_const(th_r, ConstVal::Int(Int::from(0)), ef_i.clone(), sp)?;
     let (_, th_cond) = mc2.emit_prim(
         th_r,
         PrimOp::Gt,
@@ -864,13 +884,8 @@ fn interp_ctrl_gamma_theta_else_parbool_and_topo_edges() -> TestRes {
         sp,
     )?;
     mc2.set_region_results(th_r, &[th_cond, th_dec])?;
-    let (_, two) = mc2.emit_const(
-        mr,
-        ConstVal::Int(Int::from(2)),
-        EdgeFact::typed(ZirType::Int),
-        sp,
-    )?;
-    let (_, th_out) = mc2.emit_theta(mr, th_r, &[two], &[EdgeFact::typed(ZirType::Int)], sp)?;
+    let (_, two) = mc2.emit_const(mr, ConstVal::Int(Int::from(2)), ef_i.clone(), sp)?;
+    let (_, th_out) = mc2.emit_theta(mr, th_r, &[two], std::slice::from_ref(&ef_i), sp)?;
     // ElseHandle non-atom passthrough + topo_sort_region_nodes covering default_arm.
     let (eb2, _) = mc2.create_region(RegionKind::ElseBody, &[])?;
     mc2.set_region_results(eb2, &[gout[0]])?;
@@ -878,12 +893,7 @@ fn interp_ctrl_gamma_theta_else_parbool_and_topo_edges() -> TestRes {
         RegionKind::ElseHandler,
         &[ParamSpec::new(EdgeFact::typed(ZirType::Unknown))],
     )?;
-    let (_, ez) = mc2.emit_const(
-        ed2,
-        ConstVal::Int(Int::from(0)),
-        EdgeFact::typed(ZirType::Int),
-        sp,
-    )?;
+    let (_, ez) = mc2.emit_const(ed2, ConstVal::Int(Int::from(0)), ef_i.clone(), sp)?;
     mc2.set_region_results(ed2, &[ez])?;
     let (_, eh_out) = mc2.emit_else_handle(
         mr,
@@ -891,16 +901,10 @@ fn interp_ctrl_gamma_theta_else_parbool_and_topo_edges() -> TestRes {
         &[],
         Some(ed2),
         &[],
-        &[EdgeFact::typed(ZirType::Int)],
+        std::slice::from_ref(&ef_i),
         sp,
     )?;
-    let (_, fin) = mc2.emit_prim(
-        mr,
-        PrimOp::Add,
-        &[eh_out[0], th_out[0]],
-        EdgeFact::typed(ZirType::Int),
-        sp,
-    )?;
+    let (_, fin) = mc2.emit_prim(mr, PrimOp::Add, &[eh_out[0], th_out[0]], ef_i, sp)?;
     mc2.set_region_results(mr, &[fin])?;
     let full_mod = mc2.finish();
     assert_eq!(

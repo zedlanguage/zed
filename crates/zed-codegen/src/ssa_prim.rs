@@ -25,6 +25,7 @@ use crate::ssa_coll::{
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_frame::{emit_box_alloc_zeroed, emit_write_hole_slot};
 use crate::ssa_restitute::has_dismantle_take;
+use crate::str_ops::try_emit_str_prim;
 
 /// Encodes a scalar/boxed [`PrimOp`] into its compact C-ABI `u32` opcode for
 /// runtime dispatch, returning [`CodegenError::Backend`] for any non-scalar
@@ -68,15 +69,10 @@ pub fn prim_opcode(op: PrimOp) -> Result<u32, CodegenError> {
         P::RangeGet | P::RangeContains | P::RangeSlice | P::Reindex | P::Group => None,
         P::Discard | P::MapInverse | P::MapImage | P::Classes | P::SeqMake => None,
         P::SeqConcat | P::SeqSlice | P::SeqSliceByKey | P::SeqSort | P::SeqChunkBy => None,
-        P::SeqRangeSummary
-        | P::SeqOrderedValues
-        | P::PrefixScan
-        | P::Join3
-        | P::JoinDiff
-        | P::JoinNWay
-        | P::BoxAllocZeroed
-        | P::WriteHoleSlot
-        | P::TargetHasIntrinsic(_) => None,
+        P::SeqRangeSummary | P::SeqOrderedValues | P::PrefixScan | P::Join3 | P::JoinDiff => None,
+        P::JoinNWay | P::BoxAllocZeroed | P::WriteHoleSlot | P::TargetHasIntrinsic(_) => None,
+        P::StrFromCodepoint | P::StrCharAt | P::StrSlice | P::StrByteAt => None,
+        P::StrLen | P::StrByteLen | P::StrBytes | P::StrFromBytes => None,
     };
     code.ok_or_else(|| {
         CodegenError::Backend(format!(
@@ -218,6 +214,7 @@ pub fn emit_prim<M: Module>(
         PrimOp::TargetHasIntrinsic(id) => emit_target_has_intrinsic(fl, id, out_repr),
         _ => match try_emit_r3_coll_prim(fl, nid, op, inputs, out_repr, opt.reuse_from)?
             .or_else(|| try_emit_r3_join_prim(fl, nid, op, inputs, out_repr))
+            .or_else(|| try_emit_str_prim(fl, op, inputs, out_repr))
         {
             Some(res) => res,
             None => emit_scalar_or_boxed_prim(fl, nid, op, inputs, out_repr, opt)?,

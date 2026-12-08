@@ -46,6 +46,7 @@ pub(crate) fn try_check_builtin_method(
     }
     crate::coll_methods::try_check_coll_method(
         env,
+        inputs.ast,
         inputs.interner,
         site.call_id,
         site.callee_name,

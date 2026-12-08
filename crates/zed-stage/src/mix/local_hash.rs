@@ -366,6 +366,10 @@ fn is_pure_non_trapping_const_body_node(module: &ZirModule, nid: zed_zir::NodeId
                 | PrimOp::RecordMake
                 | PrimOp::BytesLen
                 | PrimOp::BytesConcat
+                | PrimOp::StrLen
+                | PrimOp::StrByteLen
+                | PrimOp::StrBytes
+                | PrimOp::StrSlice
         ),
         _ => false,
     }
@@ -455,20 +459,17 @@ mod par_fork_hash_tests {
             input_sources: vec![src],
             result_count: 1,
         };
+        let c1_src = DagInputSource::ChunkOutput {
+            chunk: 0,
+            result_idx: 0,
+        };
         let ds_spec = DagScheduleEmitSpec {
             fork_mode: ForkMode::Always,
             guard: None,
             outer_inputs: &[pf[0]],
             chunks: vec![
                 mk(c0, 90, DagInputSource::OuterInput(0)),
-                mk(
-                    c1,
-                    40,
-                    DagInputSource::ChunkOutput {
-                        chunk: 0,
-                        result_idx: 0,
-                    },
-                ),
+                mk(c1, 40, c1_src),
             ],
             edges: vec![DagChunkEdge {
                 from_chunk: 0,

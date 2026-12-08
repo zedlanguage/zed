@@ -374,6 +374,14 @@ fn emit_prelude_call(
     let text = ctx.interner.resolve(name).unwrap_or("");
     match (text, args) {
         ("abs", [x]) => Ok(ctx.emit_prim(ctx.cur_region, PrimOp::Abs, &[*x], ret_fact, span)),
+        ("from_codepoint" | "str_from_bytes", [x]) => {
+            let op = if text == "from_codepoint" {
+                PrimOp::StrFromCodepoint
+            } else {
+                PrimOp::StrFromBytes
+            };
+            Ok(ctx.emit_prim(ctx.cur_region, op, &[*x], ret_fact, span))
+        }
         ("bitXor" | "bitAnd" | "bitOr" | "shl" | "shr", [a, b]) => {
             let op = match text {
                 "bitXor" => PrimOp::BitXor,
@@ -385,7 +393,7 @@ fn emit_prelude_call(
             Ok(ctx.emit_prim(ctx.cur_region, op, &[*a, *b], ret_fact, span))
         }
         ("len", [x]) if arg_is_str => {
-            Ok(ctx.emit_prim(ctx.cur_region, PrimOp::ArrayLen, &[*x], ret_fact, span))
+            Ok(ctx.emit_prim(ctx.cur_region, PrimOp::StrLen, &[*x], ret_fact, span))
         }
         ("int" | "f64" | "f32" | "Utf8String", [x]) if identity_ok => Ok(*x),
         ("print" | "println" | "eprint" | "eprintln", [_])

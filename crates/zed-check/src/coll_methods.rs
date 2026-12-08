@@ -5,7 +5,7 @@ use zed_domains::{IntDomain, Interval};
 use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_span::Span;
-use zed_syntax::ast::ExprId;
+use zed_syntax::ast::{AstArena, ExprId};
 use zed_types::{
     LookupOutcome, TypeId, TypeNode, classify_lookup, extract_atoms, is_subtype, without_atoms,
 };
@@ -21,6 +21,7 @@ use crate::coll_seq::{
     expect_arity, require_finite, require_int, split_arg,
 };
 pub(crate) use crate::coll_seq::{try_check_coll_field, try_check_prelude_len};
+use crate::coll_str::check_str_method;
 use crate::diag::{E_TYPE_MISMATCH, MismatchDiag, invalid_op_diag, type_mismatch_diag};
 use crate::diag_constraints::push_constrained_diag;
 use crate::env::TypeEnv;
@@ -30,6 +31,7 @@ use crate::env::TypeEnv;
 /// `args[0]` is the receiver; remaining entries are explicit call arguments.
 pub(crate) fn try_check_coll_method(
     env: &mut TypeEnv,
+    ast: &AstArena,
     interner: &Interner,
     call_id: ExprId,
     method: SymId,
@@ -72,6 +74,9 @@ pub(crate) fn try_check_coll_method(
                 check_set_method(env, interner, call_id, mname, elem, rest, span)?
             }
             TypeNode::Bytes => check_bytes_method(env, interner, call_id, mname, rest, span)?,
+            TypeNode::Utf8String => {
+                check_str_method(env, ast, interner, call_id, mname, rest, span)?
+            }
             TypeNode::Range { elem, .. } => {
                 check_range_method(env, interner, call_id, mname, pure_r, elem, rest, span)?
             }

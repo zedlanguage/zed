@@ -796,3 +796,108 @@ fn scan_and_join_prims_atom_bubbling_errors_and_fast_ops() -> TestRes {
     }
     Ok(())
 }
+
+#[test]
+fn eval_prim_str_integration_covers_all_ops_and_errors() -> Result<(), Box<dyn Error>> {
+    let mut interner = Interner::new();
+    let atoms = BuiltinAtoms::from_interner(&mut interner);
+    let err = Value::atom(atoms.div_by_zero);
+    let s = Value::Str("aé中🚀".to_owned());
+    let b = Value::Bool(true);
+
+    assert_eq!(
+        zed_kernel::eval_prim_str(Prim::StrFromCodepoint, &[iv(0x1F680)], atoms)?,
+        Value::Str("🚀".to_owned())
+    );
+    assert_eq!(
+        zed_kernel::eval_prim_str(Prim::StrFromCodepoint, &[iv(0xD800)], atoms)?,
+        Value::atom(atoms.invalid)
+    );
+    assert_eq!(
+        zed_kernel::eval_prim_str(Prim::StrFromCodepoint, std::slice::from_ref(&err), atoms)?,
+        err
+    );
+    assert!(
+        zed_kernel::eval_prim_str(Prim::StrFromCodepoint, std::slice::from_ref(&b), atoms).is_err()
+    );
+    assert!(zed_kernel::eval_prim_str(Prim::Add, &[], atoms).is_err());
+
+    assert_eq!(
+        zed_kernel::eval_prim_str(Prim::StrCharAt, &[s.clone(), iv(1)], atoms)?,
+        Value::Str("é".to_owned())
+    );
+    assert_eq!(
+        zed_kernel::eval_prim_str(Prim::StrCharAt, &[s.clone(), iv(-1)], atoms)?,
+        Value::atom(atoms.out_of_bounds)
+    );
+    assert_eq!(
+        zed_kernel::eval_prim_str(Prim::StrCharAt, &[s.clone(), err.clone()], atoms)?,
+        err
+    );
+    assert!(zed_kernel::eval_prim_str(Prim::StrCharAt, &[iv(0), iv(0)], atoms).is_err());
+
+    assert_eq!(
+        zed_kernel::eval_prim_str(Prim::StrSlice, &[s.clone(), iv(-5), iv(2)], atoms)?,
+        Value::Str("aé".to_owned())
+    );
+    assert_eq!(
+        zed_kernel::eval_prim_str(Prim::StrSlice, &[s, err.clone(), iv(1)], atoms)?,
+        err
+    );
+    assert!(zed_kernel::eval_prim_str(Prim::StrSlice, &[iv(0), iv(0), iv(1)], atoms).is_err());
+    Ok(())
+}
+
+#[test]
+fn eval_prim_str_integration_covers_bytes_and_len_paths() -> Result<(), Box<dyn Error>> {
+    let mut interner = Interner::new();
+    let atoms = BuiltinAtoms::from_interner(&mut interner);
+    let err = Value::atom(atoms.div_by_zero);
+    let s = Value::Str("aé中🚀".to_owned());
+    let b = Value::Bool(true);
+
+    assert_eq!(
+        zed_kernel::eval_prim_str(Prim::StrByteAt, &[s.clone(), iv(0)], atoms)?,
+        iv(97)
+    );
+    assert_eq!(
+        zed_kernel::eval_prim_str(Prim::StrByteAt, &[s.clone(), iv(-1)], atoms)?,
+        Value::atom(atoms.out_of_bounds)
+    );
+    assert_eq!(
+        zed_kernel::eval_prim_str(Prim::StrByteAt, &[err.clone(), iv(0)], atoms)?,
+        err
+    );
+    assert!(zed_kernel::eval_prim_str(Prim::StrByteAt, &[s.clone(), b.clone()], atoms).is_err());
+
+    assert_eq!(
+        zed_kernel::eval_prim_str(Prim::StrByteLen, std::slice::from_ref(&s), atoms)?,
+        iv(10)
+    );
+    assert_eq!(
+        zed_kernel::eval_prim_str(Prim::StrByteLen, std::slice::from_ref(&err), atoms)?,
+        err
+    );
+    assert!(zed_kernel::eval_prim_str(Prim::StrByteLen, &[iv(0)], atoms).is_err());
+
+    let bs = zed_kernel::eval_prim_str(Prim::StrBytes, std::slice::from_ref(&s), atoms)?;
+    assert_eq!(
+        zed_kernel::eval_prim_str(Prim::StrBytes, std::slice::from_ref(&err), atoms)?,
+        err
+    );
+    assert!(zed_kernel::eval_prim_str(Prim::StrBytes, &[iv(0)], atoms).is_err());
+    assert_eq!(
+        zed_kernel::eval_prim_str(Prim::StrFromBytes, &[bs], atoms)?,
+        s
+    );
+    assert_eq!(
+        zed_kernel::eval_prim_str(Prim::StrFromBytes, &[Value::Bytes(vec![0xFF])], atoms)?,
+        Value::atom(atoms.bad_encoding)
+    );
+    assert_eq!(
+        zed_kernel::eval_prim_str(Prim::StrFromBytes, std::slice::from_ref(&err), atoms)?,
+        err
+    );
+    assert!(zed_kernel::eval_prim_str(Prim::StrFromBytes, &[iv(0)], atoms).is_err());
+    Ok(())
+}

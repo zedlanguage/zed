@@ -1,0 +1,254 @@
+// Self-hosted compiler mirror for `R9-04/string-char-primitives`
+// (`zed/compiler/str_prims.zed`).
+//
+// Pure (`PortCaps = []`) specification and self-check mirroring:
+// 1. Canonical ZIR binary codec tags (`91..=98`; tag `90` is reserved for
+//    parameterized `TargetHasIntrinsic`), operand arities, RC-retention
+//    flags, heap-allocation classification, and fallibility flags for the 8
+//    `Utf8String` primitive operations.
+// 2. Static domain transfer predicates used by the type checker: exact Unicode
+//    scalar range (`0..=0xD7FF` union `0xE000..=0x10FFFF`), either-operand
+//    non-negative `bitAnd` upper bound, monotone `shr`/`shl` upper bounds, and
+//    constant string literal total-index proof.
+// 3. Real primitive-backed bounded text helpers (constant-literal total
+//    lookup, wildcard-free exhaustive `match`, codepoint arithmetic, and
+//    bitwise byte-to-hex encoding).
+
+// --- Section 1: Canonical ZIR Simple Binary Tags (`91..=98`) ---
+//
+// Each tag constant matches `crates/zed-zir/src/prim_meta_ext.rs` 1-to-1 so
+// self-hosted ZIR encoders and verifiers share the exact binary wire encoding
+// (tag `90` is reserved for parameterized `TargetHasIntrinsic`).
+
+// Tag `91`: `from_codepoint(cp) -> Utf8String` (1-arg scalar constructor).
+sp_tag_from_codepoint() -> int = 91;
+// Tag `92`: `s.char_at(i) -> Utf8String | #outOfBounds` (2-arg char lookup).
+sp_tag_char_at() -> int = 92;
+// Tag `93`: `s.slice(start, end) -> Utf8String` (3-arg clamped char slice).
+sp_tag_slice() -> int = 93;
+// Tag `94`: `s.byte_at(i) -> int[0..=255] | #outOfBounds` (2-arg byte lookup).
+sp_tag_byte_at() -> int = 94;
+// Tag `95`: `s.len` / `s.count` / `len(s) -> int[0..]` (1-arg scalar count).
+sp_tag_len() -> int = 95;
+// Tag `96`: `s.byte_len -> int[0..]` (1-arg UTF-8 byte count).
+sp_tag_byte_len() -> int = 96;
+// Tag `97`: `s.bytes() -> Bytes` (1-arg UTF-8 byte extraction).
+sp_tag_bytes() -> int = 97;
+// Tag `98`: `str_from_bytes(bs) -> Utf8String | #badEncoding` (1-arg decode).
+sp_tag_from_bytes() -> int = 98;
+
+// Returns the exact ZIR operand arity (`1`, `2`, or `3`) for string tags
+// `91..=98`, or `-1` if `tag` is outside the string primitive block.
+sp_tag_arity(tag: int) -> int =
+    // Unary primitives: `from_codepoint`, `len`, `byte_len`, `bytes`, `from_bytes`.
+    if tag == 91 || tag == 95 || tag == 96 || tag == 97 || tag == 98 { 1 }
+    // Binary indexed lookups: `char_at(s, i)` and `byte_at(s, i)`.
+    else if tag == 92 || tag == 94 { 2 }
+    // Ternary range operation: `slice(s, start, end)`.
+    else if tag == 93 { 3 }
+    // Unknown tag sentinel for fail-closed decoders (includes reserved tag `90`).
+    else { -1 };
+
+// Returns `true` iff the primitive does NOT retain a pointer reference to any
+// input operand inside its returned heap object (allowing Perceus borrowed-read
+// optimization). Only `StrSlice` (`93`) retains rope subtrees from input `0`.
+sp_is_non_retaining(tag: int) -> bool =
+    tag == 91 || tag == 92 || tag == 94 || tag == 95 || tag == 96 || tag == 97 || tag == 98;
+
+// Returns `true` iff the primitive allocates a heap object (`Utf8String` rope
+// or `Bytes` buffer). `StrByteAt` (`94`), `StrLen` (`95`), and `StrByteLen`
+// (`96`) return immediate inline integers with zero heap allocation.
+sp_allocates_heap(tag: int) -> bool =
+    tag == 91 || tag == 92 || tag == 93 || tag == 97 || tag == 98;
+
+// Returns `true` iff the primitive can produce a runtime error atom when called
+// on unrefined arguments (`#invalid` for `91`, `#outOfBounds` for `92`/`94`,
+// `#badEncoding` for `98`). Clamped `slice`, lengths, and `bytes()` are total.
+sp_is_fallible(tag: int) -> bool =
+    tag == 91 || tag == 92 || tag == 94 || tag == 98;
+
+// --- Section 2: Unicode Scalar & Bitwise/Shift Domain Transfer Mirror ---
+//
+// Mirrors `crates/zed-check/src/prelude_refine.rs` and `coll_str.rs` so the
+// self-hosted type checker enforces identical compile-time range soundness.
+
+// Returns `true` iff `cp` is a valid Unicode scalar value:
+// - BMP below surrogates: `0x0000..=0xD7FF` (`0..=55295`), or
+// - Above surrogates through plane 16: `0xE000..=0x10FFFF` (`57344..=1114111`).
+// Excludes UTF-16 surrogates (`55296..=57343`), negatives, and `> 0x10FFFF`.
+sp_is_unicode_scalar(cp: int) -> bool =
+    (cp >= 0 && cp <= 55295) || (cp >= 57344 && cp <= 1114111);
+
+// Computes a sound finite upper bound for `bitAnd(a, b)` where `a in [la..=ha]`
+// and `b in [lb..=hb]`, returning `-1` when neither operand is proved
+// non-negative (`>= 0`).
+// Key property: for two's-complement integers, masking any integer (even
+// negative or unbounded!) with a non-negative `m in [0..=hi]` clears the sign
+// bit and every bit above `hi`, guaranteeing `0 <= bitAnd(x, m) <= hi`.
+sp_bitand_upper(la: int, ha: int, lb: int, hb: int) -> int = {
+    // Check whether operand `a` or `b` has a valid non-negative closed interval.
+    local a_ok = la >= 0 && ha >= la;
+    local b_ok = lb >= 0 && hb >= lb;
+    if a_ok && b_ok {
+        // Both non-negative: result cannot exceed the tighter of the two uppers.
+        if ha < hb { ha } else { hb }
+    } else if a_ok {
+        // Only `a` is non-negative: `a` caps the output in `[0..=ha]`.
+        ha
+    } else if b_ok {
+        // Only `b` is non-negative (e.g., `bitAnd(any_int, 15)`): caps at `hb`.
+        hb
+    } else {
+        // Neither operand proved non-negative: fall back to unbounded (`-1`).
+        -1
+    }
+};
+
+// Computes a sound finite upper bound for `shr(a, s)` on arbitrary-precision
+// non-negative `a` (`0 <= la <= ha`) and non-negative shift `s >= s_lo >= 0`,
+// returning `-1` when preconditions are not met.
+// Because logical right shift is monotone non-increasing in `s` for `a >= 0`,
+// `shr(ha, s_lo)` is the exact tightest upper bound without 64-bit truncation.
+sp_shr_upper(la: int, ha: int, s_lo: int) -> int =
+    if la < 0 || ha < la || s_lo < 0 {
+        -1
+    } else {
+        shr(ha, s_lo)
+    };
+
+// Computes a sound finite upper bound for `shl(a, s)` on non-negative `a`
+// (`0 <= la <= ha`, bit-width <= 1024) and bounded shift `0 <= s_lo <= s_hi <= 62`,
+// returning `-1` when preconditions are not met.
+// Guarding `shr(ha, 1024) != 0` mirrors Rust `MAX_SHL_BASE_BITS = 1024`.
+sp_shl_upper(la: int, ha: int, s_lo: int, s_hi: int) -> int =
+    if la < 0 || ha < la || s_lo < 0 || s_hi < s_lo || s_hi > 62 || shr(ha, 1024) != 0 {
+        -1
+    } else {
+        shl(ha, s_hi)
+    };
+
+// Returns `true` iff indexing a statically known string literal of length
+// `str_len` (in chars for `char_at`, or UTF-8 bytes for `byte_at`) with an
+// index in `[idx_lo..=idx_hi]` is statically proved in bounds (`#outOfBounds`
+// impossible -> return type narrows from `T | #outOfBounds` to pure `T`).
+sp_idx_proved_total(idx_lo: int, idx_hi: int, str_len: int) -> bool =
+    str_len > 0 && idx_lo >= 0 && idx_hi >= idx_lo && idx_hi < str_len;
+
+// --- Section 3: Bounded String Helpers Built on Real Primitives ---
+//
+// Demonstrates all three idiomatic ways to format a `0..=15` hex nibble with
+// zero runtime error unions (`Utf8String`, no `else #outOfBounds`).
+
+// Strategy A: constant-literal total lookup (`"0123456789abcdef"` has char
+// length `16`, and `n: int[0..=15]` proves `0 <= n < 16` at compile time).
+sp_hex_nibble_lit(n: int[0..=15]) -> Utf8String = "0123456789abcdef".char_at(n);
+
+// Strategy B: wildcard-free exhaustive `match` on bounded `int[0..=15]`.
+// Exhaustiveness analysis proves all 16 integers `0..=15` are covered without
+// needing a dead `_ ->` catch-all arm.
+sp_hex_nibble_match(n: int[0..=15]) -> Utf8String = match n {
+    0 -> "0",
+    1 -> "1",
+    2 -> "2",
+    3 -> "3",
+    4 -> "4",
+    5 -> "5",
+    6 -> "6",
+    7 -> "7",
+    8 -> "8",
+    9 -> "9",
+    10 -> "a",
+    11 -> "b",
+    12 -> "c",
+    13 -> "d",
+    14 -> "e",
+    15 -> "f",
+};
+
+// Strategy C: branch-narrowed codepoint arithmetic (`from_codepoint` accepts
+// `48 + n` in `48..=57` on the `then` branch and `87 + n` in `97..=102` on the
+// `else` branch, both strictly inside the Unicode scalar domain).
+sp_hex_nibble_cp(n: int[0..=15]) -> Utf8String =
+    from_codepoint(if n < 10 { 48 + n } else { 87 + n });
+
+// Formats an unsigned byte `b: int[0..=255]` into two lowercase hex characters
+// using `shr(b, 4)` (`int[0..=15]`) for the high nibble and `bitAnd(b, 15)`
+// (`int[0..=15]`) for the low nibble.
+sp_byte_to_hex(b: int[0..=255]) -> Utf8String =
+    sp_hex_nibble_cp(shr(b, 4)) ++ sp_hex_nibble_cp(bitAnd(b, 15));
+
+// --- Section 4: End-to-End Pure Self-Check (`0` = fail, `1` = pass) ---
+//
+// Exercises tag metadata, domain-transfer bounds, all 7 runtime string
+// primitives across 1/2/3/4-byte UTF-8 scalars, clamping, error atoms, and all
+// three nibble-formatting strategies. Runs identically across all 4 tiers.
+sp_self_check() -> int = {
+    // Phase 1: verify ZIR tag arity, RC-retention, allocation, and fallibility.
+    local tags_ok = sp_tag_arity(91) == 1
+        && sp_tag_arity(92) == 2
+        && sp_tag_arity(93) == 3
+        && sp_tag_arity(94) == 2
+        && sp_tag_arity(95) == 1
+        && sp_tag_arity(96) == 1
+        && sp_tag_arity(97) == 1
+        && sp_tag_arity(98) == 1
+        && sp_tag_arity(90) == -1
+        && sp_is_non_retaining(91)
+        && !sp_is_non_retaining(93)
+        && sp_allocates_heap(93)
+        && !sp_allocates_heap(95)
+        && sp_is_fallible(98)
+        && !sp_is_fallible(93);
+
+    // Phase 2: verify Unicode scalar boundaries (including both surrogate
+    // endpoints `0xD800`/`0xDFFF`), bitwise/shift transfers, and totality.
+    local domain_ok = sp_is_unicode_scalar(0)
+        && sp_is_unicode_scalar(55295)
+        && !sp_is_unicode_scalar(55296)
+        && !sp_is_unicode_scalar(57343)
+        && sp_is_unicode_scalar(57344)
+        && sp_is_unicode_scalar(1114111)
+        && !sp_is_unicode_scalar(1114112)
+        && !sp_is_unicode_scalar(-1)
+        && sp_bitand_upper(-100, 100, 15, 15) == 15
+        && sp_shr_upper(0, 255, 4) == 15
+        && sp_shr_upper(0, 255, 64) == 0
+        && sp_shr_upper(0, shl(1, 70), 64) == 64
+        && sp_shl_upper(0, 15, 4, 4) == 240
+        && sp_shl_upper(0, shl(1, 1024), 1, 1) == -1
+        && sp_idx_proved_total(0, 15, 16)
+        && !sp_idx_proved_total(0, 16, 16);
+
+    // Phase 3: build 4-char / 10-byte multi-width UTF-8 string `"aé中🚀"`
+    // (`1 + 2 + 3 + 4 = 10` bytes) and test every primitive + error branch.
+    local s = from_codepoint(97)
+        ++ from_codepoint(233)
+        ++ from_codepoint(20013)
+        ++ from_codepoint(128640);
+    local c1 = s.char_at(1) else #outOfBounds -> "";
+    local c_oob = s.char_at(9) else #outOfBounds -> "oob";
+    local b0 = s.byte_at(0) else #outOfBounds -> -1;
+    local b_oob = s.byte_at(99) else #outOfBounds -> -1;
+    local sl = s.slice(1, 3);
+    local bs = s.bytes();
+    local rt = str_from_bytes(bs) else #badEncoding -> "";
+    local bad = str_from_bytes(Bytes(255, 254)) else #badEncoding -> "bad";
+
+    // Combine runtime checks with all three bounded hex-formatting helpers.
+    local prims_ok = s.len == 4
+        && s.byte_len == 10
+        && c1 == "é"
+        && c_oob == "oob"
+        && b0 == 97
+        && b_oob == -1
+        && sl == "é中"
+        && bs.len == 10
+        && rt == s
+        && bad == "bad"
+        && sp_hex_nibble_lit(10) == "a"
+        && sp_hex_nibble_match(15) == "f"
+        && sp_byte_to_hex(250) == "fa";
+
+    // Return `1` iff every metadata, domain-transfer, and runtime check holds.
+    if tags_ok && domain_ok && prims_ok { 1 } else { 0 }
+};

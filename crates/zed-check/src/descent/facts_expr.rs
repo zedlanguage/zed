@@ -1,7 +1,7 @@
 //! Compound expression traversal and call/method-call dispatch factored from
 //! [`super::facts`] to keep every module cleanly under 500 LOC.
 
-mod alloc_ops;
+pub(super) mod alloc_ops;
 
 use zed_intern::SymId;
 use zed_resolve::{DefKind, Resolution};
@@ -267,7 +267,6 @@ impl BodyWalker<'_> {
             Expr::String(_) => self.out.has_heap_alloc = true,
             Expr::Unary { operand: op, .. }
             | Expr::Is { expr: op, .. }
-            | Expr::Field { receiver: op, .. }
             | Expr::SafeField { receiver: op, .. }
             | Expr::ReadFacet { receiver: op, .. } => push_non_tail(*op, stack),
             Expr::Tuple(xs) => {
@@ -314,7 +313,7 @@ impl BodyWalker<'_> {
             Expr::Name(_) | Expr::Binary { .. } | Expr::If { .. } | Expr::Match { .. } => {}
             Expr::Bool(_) | Expr::Block { .. } | Expr::Call { .. } | Expr::MethodCall { .. } => {}
             Expr::Atom(_) | Expr::InfixCall { .. } | Expr::Loop { .. } | Expr::For { .. } => {}
-            Expr::This | Expr::Else { .. } | Expr::StringInterp { .. } => {}
+            Expr::This | Expr::Else { .. } | Expr::StringInterp { .. } | Expr::Field { .. } => {}
             Expr::Rat(_) | Expr::Float(_) | Expr::OpFunc(_) | Expr::Error | Expr::Display(_) => {}
         }
     }

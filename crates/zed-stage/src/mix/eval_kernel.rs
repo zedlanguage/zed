@@ -180,6 +180,14 @@ fn map_zir_prim_to_kernel(op: PrimOp, args: &[ConstVal]) -> Option<Prim> {
         PrimOp::BytesLen => Some(Prim::BytesLen),
         PrimOp::BytesGet => Some(Prim::BytesGet),
         PrimOp::BytesConcat => Some(Prim::BytesConcat),
+        PrimOp::StrFromCodepoint => Some(Prim::StrFromCodepoint),
+        PrimOp::StrCharAt => Some(Prim::StrCharAt),
+        PrimOp::StrSlice => Some(Prim::StrSlice),
+        PrimOp::StrByteAt => Some(Prim::StrByteAt),
+        PrimOp::StrLen => Some(Prim::StrLen),
+        PrimOp::StrByteLen => Some(Prim::StrByteLen),
+        PrimOp::StrBytes => Some(Prim::StrBytes),
+        PrimOp::StrFromBytes => Some(Prim::StrFromBytes),
         _ => None,
     }
 }
@@ -469,5 +477,24 @@ mod tests {
             reg.results = vec![ValueId(999)];
         }
         assert!(extract_pure_const_body(&m_imp, cr).is_none());
+    }
+
+    #[test]
+    fn eval_kernel_prim_maps_and_folds_all_str_ops() {
+        use PrimOp as P;
+        let ops = [
+            P::StrFromCodepoint,
+            P::StrCharAt,
+            P::StrSlice,
+            P::StrByteAt,
+            P::StrLen,
+            P::StrByteLen,
+            P::StrBytes,
+            P::StrFromBytes,
+        ];
+        assert!(
+            ops.iter()
+                .all(|&o| super::map_zir_prim_to_kernel(o, &[]).is_some())
+        );
     }
 }

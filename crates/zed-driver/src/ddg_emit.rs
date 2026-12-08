@@ -398,8 +398,14 @@ fn classify_node_edge(
             max_dep.map(|(_, v)| v),
         );
     }
-    if let NodeKind::Prim(PrimOp::ArrayGet | PrimOp::MapGet | PrimOp::BytesGet | PrimOp::RangeGet) =
-        kind
+    if let NodeKind::Prim(
+        PrimOp::ArrayGet
+        | PrimOp::MapGet
+        | PrimOp::BytesGet
+        | PrimOp::RangeGet
+        | PrimOp::StrCharAt
+        | PrimOp::StrByteAt,
+    ) = kind
         && let Some(&coll_v) = inputs.first()
         && let Some(coll_rank) = rank_by_val.get(coll_v.0 as usize).copied().flatten()
     {

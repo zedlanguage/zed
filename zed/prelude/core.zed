@@ -67,7 +67,7 @@ flip_ordering(o: Ordering) -> Ordering = match o {
 };
 
 // Maps `#lt -> -1`, `#eq -> 0`, `#gt -> 1`.
-ordering_to_int(o: Ordering) -> int = match o {
+ordering_to_int(o: Ordering) -> int[-1..=1] = match o {
     #lt -> -1,
     #eq -> 0,
     #gt -> 1,
@@ -140,16 +140,16 @@ local bit_join64(hi: int, lo: int) -> int = if hi >= 2147483648 {
     shl(hi, 32) + lo
 };
 
-local bit_pop32(v: int, acc: int) -> int = if v <= 0 {
+local bit_pop32(v: int, acc: int[0..=32]) -> int[0..=32] = if v <= 0 || acc >= 32 {
     acc
 } else {
     bit_pop32(bitAnd(v, v - 1), acc + 1)
 };
 
 @intrinsic("bit.popcount")
-popcount(x: int) -> int = bit_pop32(bit_lo32(x), 0) + bit_pop32(bit_hi32(x), 0);
+popcount(x: int) -> int[0..=64] = bit_pop32(bit_lo32(x), 0) + bit_pop32(bit_hi32(x), 0);
 
-local bit_clz32(v: int, n: int[0..=32]) -> int = if n <= 0 {
+local bit_clz32(v: int, n: int[0..=32]) -> int[0..=32] = if n <= 0 {
     32
 } else if v == 0 {
     32
@@ -160,12 +160,12 @@ local bit_clz32(v: int, n: int[0..=32]) -> int = if n <= 0 {
 };
 
 @intrinsic("bit.clz")
-clz(x: int) -> int = {
+clz(x: int) -> int[0..=64] = {
     local hi = bit_hi32(x);
     if hi != 0 { bit_clz32(hi, 32) } else { 32 + bit_clz32(bit_lo32(x), 32) }
 };
 
-local bit_ctz32(v: int, n: int[0..=32]) -> int = if n >= 32 {
+local bit_ctz32(v: int, n: int[0..=32]) -> int[0..=32] = if n >= 32 {
     32
 } else if v == 0 {
     32
@@ -176,7 +176,7 @@ local bit_ctz32(v: int, n: int[0..=32]) -> int = if n >= 32 {
 };
 
 @intrinsic("bit.ctz")
-ctz(x: int) -> int = {
+ctz(x: int) -> int[0..=64] = {
     local lo = bit_lo32(x);
     if lo != 0 { bit_ctz32(lo, 0) } else { 32 + bit_ctz32(bit_hi32(x), 0) }
 };

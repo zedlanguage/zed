@@ -282,7 +282,8 @@ fn prim_pure_total_with_table(
         P::SeqSlice | P::SeqSliceByKey | P::SeqChunkBy | P::SeqRangeSummary => false,
         P::PrefixScan | P::JoinDiff | P::JoinNWay => false,
         P::BoxAllocZeroed | P::WriteHoleSlot => false,
-        P::TargetHasIntrinsic(_) => true,
+        P::StrFromCodepoint | P::StrCharAt | P::StrByteAt | P::StrFromBytes => false,
+        P::StrLen | P::StrByteLen | P::StrBytes | P::StrSlice | P::TargetHasIntrinsic(_) => true,
     }
 }
 

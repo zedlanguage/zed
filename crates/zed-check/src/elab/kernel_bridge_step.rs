@@ -354,34 +354,12 @@ pub(crate) fn emit_kprelude(
         return Ok(tid);
     }
     match (text, args) {
-        ("abs", [x]) => Ok(ctx.arena.alloc_spanned(
-            Term::Prim {
-                prim: Prim::Abs,
-                args: vec![*x],
-            },
-            span,
-        )),
-        ("min", [a, b]) => Ok(ctx.arena.alloc_spanned(
-            Term::Prim {
-                prim: Prim::Min,
-                args: vec![*a, *b],
-            },
-            span,
-        )),
-        ("max", [a, b]) => Ok(ctx.arena.alloc_spanned(
-            Term::Prim {
-                prim: Prim::Max,
-                args: vec![*a, *b],
-            },
-            span,
-        )),
-        ("len", [x]) if arg_is_str => Ok(ctx.arena.alloc_spanned(
-            Term::Prim {
-                prim: Prim::StrLen,
-                args: vec![*x],
-            },
-            span,
-        )),
+        ("abs", [x]) => Ok(kprim(ctx, Prim::Abs, vec![*x], span)),
+        ("min", [a, b]) => Ok(kprim(ctx, Prim::Min, vec![*a, *b], span)),
+        ("max", [a, b]) => Ok(kprim(ctx, Prim::Max, vec![*a, *b], span)),
+        ("len", [x]) if arg_is_str => Ok(kprim(ctx, Prim::StrLen, vec![*x], span)),
+        ("from_codepoint", [cp]) => Ok(kprim(ctx, Prim::StrFromCodepoint, vec![*cp], span)),
+        ("str_from_bytes", [bs]) => Ok(kprim(ctx, Prim::StrFromBytes, vec![*bs], span)),
         ("int" | "f64" | "f32" | "Utf8String", [x]) if identity_ok => Ok(*x),
         ("print" | "println" | "eprint" | "eprintln", [x])
             if !ctx.typed.blocks.block_forms.is_empty() =>

@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use zed_kernel::{BuiltinAtoms, Prim, Value, eval_prim_scalar, merge_failure_atoms};
+use zed_kernel::{BuiltinAtoms, Prim, Value, eval_prim_scalar, eval_prim_str, merge_failure_atoms};
 use zed_num::Int;
 use zed_zir::PrimOp;
 
@@ -52,6 +52,13 @@ pub(crate) fn eval_zir_prim(
         PrimOp::BytesMake | PrimOp::BytesLen | PrimOp::BytesGet | PrimOp::BytesConcat => {
             eval_bytes_prim(op, args, atoms, remaining_mem)
         }
+        PrimOp::StrFromCodepoint
+        | PrimOp::StrCharAt
+        | PrimOp::StrSlice
+        | PrimOp::StrByteAt
+        | PrimOp::StrByteLen
+        | PrimOp::StrBytes
+        | PrimOp::StrFromBytes => eval_str_prim_m3(op, args, atoms, remaining_mem),
         PrimOp::AtomWrap(_)
         | PrimOp::AtomTag
         | PrimOp::AtomPayload
@@ -158,6 +165,7 @@ fn map_scalar_prim(op: PrimOp, args: &[Value]) -> Option<Prim> {
         PrimOp::BitOr => Some(Prim::BitOr),
         PrimOp::BitXor => Some(Prim::BitXor),
         PrimOp::BitNot => Some(Prim::BitNot),
+        PrimOp::StrLen => Some(Prim::StrLen),
         _ => None,
     }
 }
@@ -414,6 +422,32 @@ fn eval_bytes_prim(
         }
         _ => Err(bad_operand("BytesPrim")),
     }
+}
+
+fn eval_str_prim_m3(
+    op: PrimOp,
+    args: &[Value],
+    atoms: BuiltinAtoms,
+    remaining_mem: usize,
+) -> Result<Value, LiveEvalError> {
+    let prim = match op {
+        PrimOp::StrFromCodepoint => Prim::StrFromCodepoint,
+        PrimOp::StrCharAt => Prim::StrCharAt,
+        PrimOp::StrSlice => Prim::StrSlice,
+        PrimOp::StrByteAt => Prim::StrByteAt,
+        PrimOp::StrByteLen => Prim::StrByteLen,
+        PrimOp::StrBytes => Prim::StrBytes,
+        _ => Prim::StrFromBytes,
+    };
+    let est = match args.first() {
+        Some(Value::Str(s)) if matches!(op, PrimOp::StrSlice | PrimOp::StrBytes) => s.len(),
+        Some(Value::Bytes(raw)) if matches!(op, PrimOp::StrFromBytes) => raw.len(),
+        _ => 0,
+    };
+    check_mem_budget(est, remaining_mem)?;
+    eval_prim_str(prim, args, atoms).map_err(|e| LiveEvalError::RuntimeError {
+        reason: format!("kernel string prim `{op:?}` failed: {e}"),
+    })
 }
 
 fn eval_atom_prim(op: PrimOp, args: &[Value]) -> Result<Value, LiveEvalError> {

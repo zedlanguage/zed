@@ -231,6 +231,10 @@ pub(super) const fn is_fallible_kind(kind: NodeKind) -> bool {
                 | PrimOp::ArraySet
                 | PrimOp::MapGet
                 | PrimOp::BytesGet
+                | PrimOp::StrFromCodepoint
+                | PrimOp::StrCharAt
+                | PrimOp::StrByteAt
+                | PrimOp::StrFromBytes
                 | PrimOp::RangeGet
                 | PrimOp::MapInverse
                 | PrimOp::WriteHoleSlot

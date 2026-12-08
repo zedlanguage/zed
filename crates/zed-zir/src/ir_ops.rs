@@ -250,15 +250,28 @@ pub enum PrimOp {
     /// Stage-time / startup-feature-mask query `target::has_intrinsic("<id>") -> bool`
     /// (`design/05-04 §5b.5`, `R9-04b/target-intrinsics-rust`).
     TargetHasIntrinsic(IntrinsicId),
+    /// Single-codepoint UTF-8 string construction `from_codepoint(cp) -> Utf8String`.
+    StrFromCodepoint,
+    /// Codepoint indexing `s.char_at(i) -> Utf8String | #outOfBounds`.
+    StrCharAt,
+    /// Clamped codepoint-indexed string slice `s.slice(start, end) -> Utf8String`.
+    StrSlice,
+    /// Raw UTF-8 byte indexing `s.byte_at(i) -> int[0..=255] | #outOfBounds`.
+    StrByteAt,
+    /// Unicode scalar count `s.len` / `len(s) -> int[0..]`.
+    StrLen,
+    /// UTF-8 byte count `s.byte_len -> int[0..]`.
+    StrByteLen,
+    /// UTF-8 byte extraction `s.bytes() -> Bytes`.
+    StrBytes,
+    /// Strict UTF-8 validation `str_from_bytes(bs) -> Utf8String | #badEncoding`.
+    StrFromBytes,
 }
 
 impl PrimOp {
     /// Returns the input arity rule for this primitive operation.
     #[must_use]
     pub const fn arity(self) -> PrimArity {
-        if self.is_binary_exact() {
-            return PrimArity::Exact(2);
-        }
         match self {
             Self::TargetHasIntrinsic(_) => PrimArity::Exact(0),
             Self::Neg
@@ -277,6 +290,11 @@ impl PrimOp {
             | Self::SeqOrderedValues
             | Self::SetLen
             | Self::BytesLen
+            | Self::StrFromCodepoint
+            | Self::StrLen
+            | Self::StrByteLen
+            | Self::StrBytes
+            | Self::StrFromBytes
             | Self::RangeMakeOpen
             | Self::RangeLen
             | Self::AtomTag
@@ -288,6 +306,7 @@ impl PrimOp {
             | Self::ArraySet
             | Self::MapSet
             | Self::BytesSlice
+            | Self::StrSlice
             | Self::RangeSlice
             | Self::SeqSlice
             | Self::SeqRangeSummary
@@ -307,54 +326,6 @@ impl PrimOp {
             }
             _ => PrimArity::Exact(2),
         }
-    }
-
-    const fn is_binary_exact(self) -> bool {
-        matches!(
-            self,
-            Self::Add
-                | Self::Sub
-                | Self::Mul
-                | Self::Div
-                | Self::Mod
-                | Self::Pow
-                | Self::Eq
-                | Self::Ne
-                | Self::Lt
-                | Self::Le
-                | Self::Gt
-                | Self::Ge
-                | Self::And
-                | Self::Or
-                | Self::Xor
-                | Self::BitAnd
-                | Self::BitOr
-                | Self::BitXor
-                | Self::Shl
-                | Self::Shr
-                | Self::ArrayGet
-                | Self::ArrayPush
-                | Self::ArrayConcat
-                | Self::MapGet
-                | Self::MapRemove
-                | Self::MapContains
-                | Self::SetInsert
-                | Self::SetRemove
-                | Self::SetContains
-                | Self::SetUnion
-                | Self::SetInter
-                | Self::SetDiff
-                | Self::BytesGet
-                | Self::BytesConcat
-                | Self::RangeMake { .. }
-                | Self::RangeGet
-                | Self::RangeContains
-                | Self::Group
-                | Self::Discard
-                | Self::SeqConcat
-                | Self::SeqChunkBy
-                | Self::RecordWith(_)
-        )
     }
 }
 

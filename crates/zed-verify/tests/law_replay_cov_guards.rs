@@ -814,3 +814,72 @@ fn cov_guards_purity_and_monoid_edges() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn cov_str_prims_par_bool_and_else_default_purity() -> TestResult {
+    let mut interner = Interner::new();
+    let ctx = LawReplayContext::strict();
+    let f = interner.intern("str_purity");
+    let f_str = || EdgeFact::typed(ZirType::Str);
+    let f_bytes = || EdgeFact::typed(ZirType::Bytes);
+    let mut b = ModuleBuilder::new();
+    let (_, r, ps) = b.begin_function(
+        f,
+        &[
+            ParamSpec::new(f_str()),
+            ParamSpec::new(f_bytes()),
+            ParamSpec::new(f_int()),
+        ],
+        true,
+        sp(),
+    )?;
+    let (_, c0) = b.emit_const(r, ConstVal::Int(Int::from(0)), f_int(), sp())?;
+    let (_, c1) = b.emit_const(r, ConstVal::Int(Int::from(1)), f_int(), sp())?;
+    let (d_len, _) = b.emit_prim(r, PrimOp::StrLen, &[ps[0]], f_int(), sp())?;
+    let (d_blen, _) = b.emit_prim(r, PrimOp::StrByteLen, &[ps[0]], f_int(), sp())?;
+    let (d_bytes, _) = b.emit_prim(r, PrimOp::StrBytes, &[ps[0]], f_bytes(), sp())?;
+    let (d_slice, _) = b.emit_prim(r, PrimOp::StrSlice, &[ps[0], c0, c1], f_str(), sp())?;
+    let (d_cp, _) = b.emit_prim(r, PrimOp::StrFromCodepoint, &[ps[2]], f_str(), sp())?;
+    let (d_cat, _) = b.emit_prim(r, PrimOp::StrCharAt, &[ps[0], ps[2]], f_str(), sp())?;
+    let (d_bat, _) = b.emit_prim(r, PrimOp::StrByteAt, &[ps[0], ps[2]], f_int(), sp())?;
+    let (d_fbs, _) = b.emit_prim(r, PrimOp::StrFromBytes, &[ps[1]], f_str(), sp())?;
+    let (pb1, _) = b.create_region(RegionKind::ParBoolBranch, &[])?;
+    let (_, ct1) = b.emit_const(pb1, ConstVal::Bool(true), f_bool(), sp())?;
+    b.set_region_results(pb1, &[ct1])?;
+    let (pb2, _) = b.create_region(RegionKind::ParBoolBranch, &[])?;
+    let (_, ct2) = b.emit_const(pb2, ConstVal::Bool(false), f_bool(), sp())?;
+    b.set_region_results(pb2, &[ct2])?;
+    let (d_pbool, _) = b.emit_par_bool(
+        r,
+        zed_zir::ParBoolOp::And,
+        false,
+        &[],
+        &[pb1, pb2],
+        f_bool(),
+        sp(),
+    )?;
+    let (eh_body, _) = b.create_region(RegionKind::ElseBody, &[])?;
+    let (_, eb_c) = b.emit_const(eh_body, ConstVal::Int(Int::from(1)), f_int(), sp())?;
+    b.set_region_results(eh_body, &[eb_c])?;
+    let (eh_def, _) = b.create_region(
+        RegionKind::ElseHandler,
+        &[ParamSpec::new(EdgeFact::default())],
+    )?;
+    let (_, ed_c) = b.emit_const(eh_def, ConstVal::Int(Int::from(2)), f_int(), sp())?;
+    b.set_region_results(eh_def, &[ed_c])?;
+    let (d_eh, _) = b.emit_else_handle(r, eh_body, &[], Some(eh_def), &[], &[f_int()], sp())?;
+    b.emit_return(r, &[ps[2]], sp())?;
+    b.set_region_results(r, &[ps[2]])?;
+    let m = b.finish();
+    assert_fires(
+        &m,
+        AlgebraLawId::DeadPruning,
+        vec![d_len.0, d_blen.0, d_bytes.0, d_slice.0, d_pbool.0, d_eh.0],
+        &interner,
+        &ctx,
+    )?;
+    for impure in [d_cp.0, d_cat.0, d_bat.0, d_fbs.0] {
+        assert_refused(&m, AlgebraLawId::DeadPruning, vec![impure], &interner, &ctx)?;
+    }
+    Ok(())
+}

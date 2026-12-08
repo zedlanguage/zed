@@ -79,6 +79,7 @@ static DEFAULT_ATOMS: AtomTable = AtomTable {
     collision: 30,
     boundary: 31,
     fuel_exhausted: 32,
+    bad_encoding: 33,
 };
 
 #[expect(

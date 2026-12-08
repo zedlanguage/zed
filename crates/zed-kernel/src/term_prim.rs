@@ -55,6 +55,20 @@ pub enum Prim {
     Concat,
     /// String code-point length.
     StrLen,
+    /// Single-codepoint UTF-8 string construction `from_codepoint(cp)`.
+    StrFromCodepoint,
+    /// Codepoint indexing `s.char_at(i) -> Utf8String | #outOfBounds`.
+    StrCharAt,
+    /// Codepoint-indexed clamped string slice `s.slice(start, end) -> Utf8String`.
+    StrSlice,
+    /// Raw UTF-8 byte indexing `s.byte_at(i) -> int[0..=255] | #outOfBounds`.
+    StrByteAt,
+    /// UTF-8 byte count `s.byte_len -> int[0..]`.
+    StrByteLen,
+    /// UTF-8 byte extraction `s.bytes() -> Bytes`.
+    StrBytes,
+    /// Strict UTF-8 validation `str_from_bytes(bs) -> Utf8String | #badEncoding`.
+    StrFromBytes,
     /// Family lookup `f[k]` (`#outOfBounds` on interval domains, `#notFound` otherwise).
     At,
     /// Family membership test `k in f`.
@@ -243,6 +257,13 @@ impl Prim {
                 | Self::IntervalSetMake
                 | Self::IntervalSetCount
                 | Self::TestIntervalSet
+                | Self::StrFromCodepoint
+                | Self::StrCharAt
+                | Self::StrSlice
+                | Self::StrByteAt
+                | Self::StrByteLen
+                | Self::StrBytes
+                | Self::StrFromBytes
         )
     }
 

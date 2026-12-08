@@ -1,9 +1,11 @@
 //! Built-in combinator, collection-primitive, and method heap-allocation
 //! classifiers backing [`super`] (`R4-02a/descent-table`).
 
+use zed_syntax::ast::ExprId;
 use zed_types::{TypeArena, TypeId, TypeNode, is_finite_type, is_fold_eligible};
 
 use crate::coll_ops::CollectionOp;
+use crate::descent::facts::{BodyWalker, WalkOp, push_non_tail};
 
 pub(super) fn is_builtin_combinator_fn(name: &str) -> bool {
     matches!(
@@ -62,10 +64,16 @@ pub(super) fn is_heap_allocating_method_name(name: &str) -> bool {
             | "keys"
             | "values"
             | "entries"
+            | "char_at"
+            | "bytes"
     )
 }
 
-pub(super) const fn is_heap_allocating_coll_op(op: CollectionOp) -> bool {
+pub(in crate::descent) fn is_heap_allocating_prelude_fn(name: &str) -> bool {
+    matches!(name, "from_codepoint" | "str_from_bytes")
+}
+
+pub(in crate::descent) const fn is_heap_allocating_coll_op(op: CollectionOp) -> bool {
     matches!(
         op,
         CollectionOp::ArrayPush
@@ -87,6 +95,9 @@ pub(super) const fn is_heap_allocating_coll_op(op: CollectionOp) -> bool {
             | CollectionOp::BytesMake
             | CollectionOp::BytesSlice
             | CollectionOp::BytesConcat
+            | CollectionOp::StrCharAt
+            | CollectionOp::StrSlice
+            | CollectionOp::StrBytes
             | CollectionOp::RangeSlice
             | CollectionOp::SeqMake
             | CollectionOp::SeqConcat
@@ -117,4 +128,22 @@ pub(super) fn collect_bind_names(
             zed_syntax::ast::BindTarget::Wild => None,
         })
         .collect()
+}
+
+impl BodyWalker<'_> {
+    pub(in crate::descent) fn visit_field(
+        &mut self,
+        eid: ExprId,
+        receiver: ExprId,
+        in_tail: bool,
+        stack: &mut Vec<WalkOp>,
+    ) {
+        if let Some(&target_def) = self.env.selected_calls.get(eid.0) {
+            self.record_resolved_call(eid, target_def, Some(receiver), &[], in_tail);
+        }
+        if let Some(&op) = self.env.coll_ops.get(&eid) {
+            self.out.has_heap_alloc |= is_heap_allocating_coll_op(op);
+        }
+        push_non_tail(receiver, stack);
+    }
 }

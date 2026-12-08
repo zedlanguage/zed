@@ -16,7 +16,7 @@ pub(crate) struct RopeMeta {
     pub(crate) chars: u64,
 }
 
-enum RopeNode<'a> {
+pub(crate) enum RopeNode<'a> {
     Leaf { bytes: &'a [u8], chars: usize },
     Concat(&'a RopeConcatBody),
 }
@@ -100,7 +100,7 @@ impl RtHeap {
     }
 
     /// Inspects a rope node whose root has already been validated by [`Self::rope_meta`].
-    fn rope_node(&self, word: Word) -> RopeNode<'_> {
+    pub(crate) fn rope_node(&self, word: Word) -> RopeNode<'_> {
         let (Ok(ptr), Ok(hdr)) = (Self::ptr_of(word), self.header_inner(word)) else {
             return RopeNode::Leaf {
                 bytes: &[],
@@ -467,7 +467,7 @@ fn count_utf8_chars(bytes: &[u8]) -> usize {
 }
 
 #[inline]
-const fn utf8_char_width(lead: u8) -> usize {
+pub(crate) const fn utf8_char_width(lead: u8) -> usize {
     if lead < 0x80 {
         1
     } else if lead < 0xE0 {

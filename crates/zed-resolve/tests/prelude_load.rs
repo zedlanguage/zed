@@ -16,13 +16,14 @@ use zed_syntax::parse_module;
 fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
     let mut interner = StringInterner::new();
     let loaded = load_embedded_prelude(&mut interner, 100);
-    assert_eq!(loaded.units.len(), 8);
+    assert_eq!(loaded.units.len(), 9);
     assert_eq!(loaded.units[2].dotted, "prelude.codec");
     assert_eq!(loaded.units[3].dotted, "prelude.codec_bin");
     assert_eq!(loaded.units[4].dotted, "prelude.codec_text");
     assert_eq!(loaded.units[5].dotted, "prelude.algebras");
     assert_eq!(loaded.units[6].dotted, "prelude.linalg");
     assert_eq!(loaded.units[7].dotted, "prelude.interval_set");
+    assert_eq!(loaded.units[8].dotted, "prelude.text");
     for u in &loaded.units {
         assert!(
             u.parsed.errors.is_empty(),
@@ -84,7 +85,13 @@ fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
     let text_lines = interner.intern("textLines");
     let escaped_fn = interner.intern("escaped");
     let iv_union_fn = interner.intern("interval_set_union");
+    let hex_nib_fn = interner.intern("hex_nibble");
+    let int_dec_fn = interner.intern("int_to_dec");
+    let int_dec_pos = interner.intern("int_to_dec_pos");
+    let bytes_hex_step = interner.intern("bytes_to_hex_step");
     assert!(!loaded.contains_public_value(abs_nonneg));
+    assert!(!loaded.contains_public_value(int_dec_pos));
+    assert!(!loaded.contains_public_value(bytes_hex_step));
     assert!(!loaded.contains_public_value(gcd_pos));
     assert!(!loaded.contains_public_value(codec_rank_min));
     assert!(!loaded.contains_public_value(bin_width_bytes));
@@ -116,6 +123,8 @@ fn embedded_prelude_parses_hashes_deterministically_and_matches_export_table() {
     assert!(loaded.contains_public_value(text_lines));
     assert!(loaded.contains_public_value(escaped_fn));
     assert!(loaded.contains_public_value(iv_union_fn));
+    assert!(loaded.contains_public_value(hex_nib_fn));
+    assert!(loaded.contains_public_value(int_dec_fn));
     assert!(loaded.contains_public_type(ordering));
     assert!(loaded.contains_public_type(pair));
     assert!(loaded.contains_public_type(codec));

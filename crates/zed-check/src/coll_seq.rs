@@ -43,6 +43,8 @@ pub(crate) fn try_check_coll_field(
                 (CollectionOp::ArrayLen, ty)
             }
             (TypeNode::Bytes, "len" | "count") => (CollectionOp::BytesLen, non_neg),
+            (TypeNode::Utf8String, "len" | "count") => (CollectionOp::StrLen, non_neg),
+            (TypeNode::Utf8String, "byte_len") => (CollectionOp::StrByteLen, non_neg),
             (TypeNode::Set(_), "len" | "count") => (CollectionOp::SetLen, non_neg),
             (TypeNode::Range { .. }, "len" | "count") => {
                 require_finite(env, interner, fname, pure, span);

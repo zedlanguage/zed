@@ -109,6 +109,10 @@ pub(crate) fn seed_prelude_func(
     let (int_ty, f64_ty, f32_ty, str_ty, any_ty, unit_ty) =
         (a.int_ty, a.f64_ty, a.f32_ty, a.str_ty, a.any, a.unit);
     let non_neg_int = a.int_interval(Interval::at_least(Int::zero()));
+    let low_scalar = a.int_interval(Interval::from_i64(0, 0xD7FF));
+    let high_scalar = a.int_interval(Interval::from_i64(0xE000, 0x10_FFFF));
+    let unicode_scalar_ty = a.union([low_scalar, high_scalar]);
+    let str_or_bad_enc = a.union([str_ty, env.bad_encoding_ty]);
     let num_ty = a.union([int_ty, a.rat_ty, f64_ty, f32_ty]);
     let (arr_any, set_any, map_any, rng_any) = (
         a.array(any_ty),
@@ -138,6 +142,8 @@ pub(crate) fn seed_prelude_func(
         "f64" => (vec![num_ty], f64_ty),
         "f32" => (vec![num_ty], f32_ty),
         "Utf8String" => (vec![str_ty], str_ty),
+        "from_codepoint" => (vec![unicode_scalar_ty], str_ty),
+        "str_from_bytes" => (vec![a.bytes_ty], str_or_bad_enc),
         _ => return,
     };
     let fn_ty = env.arena.func(param_tys.iter().copied(), ret_ty);

@@ -105,6 +105,7 @@ mod patch_validate;
 /// Human-readable pretty-printer, summary formatter, and round-trip parser facade.
 pub mod pretty;
 mod prim_meta;
+mod prim_meta_ext;
 mod rc_alias;
 /// Interprocedural and intra-region Perceus borrow inference (`O(V + E)`).
 pub mod rc_borrow;

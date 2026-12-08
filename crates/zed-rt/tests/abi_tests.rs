@@ -12,8 +12,10 @@ use zed_rt::abi::{
     zed_rt_port_clock_wall_ns, zed_rt_port_file_read, zed_rt_port_file_write,
     zed_rt_port_stderr_write, zed_rt_port_stdin_read_line, zed_rt_port_stdout_write,
     zed_rt_stack_enter, zed_rt_stack_leave, zed_rt_str_byte_at, zed_rt_str_byte_len,
-    zed_rt_str_char_len, zed_rt_str_concat, zed_rt_str_new, zed_rt_str_split, zed_rt_total_reuses,
-    zed_rt_tuple_get, zed_rt_tuple_len, zed_rt_tuple_new, zed_rt_tuple_set_reuse,
+    zed_rt_str_char_at, zed_rt_str_char_len, zed_rt_str_concat, zed_rt_str_from_bytes,
+    zed_rt_str_from_codepoint, zed_rt_str_new, zed_rt_str_slice, zed_rt_str_split,
+    zed_rt_str_to_bytes, zed_rt_total_reuses, zed_rt_tuple_get, zed_rt_tuple_len, zed_rt_tuple_new,
+    zed_rt_tuple_set_reuse,
 };
 use zed_rt::{MemoryPortHost, PortCaps, RtContext, Word, builtin_atom};
 
@@ -404,5 +406,110 @@ fn c_abi_ports_and_limits_round_trip() {
         );
         zed_rt_dec_rc(fptr, p_f);
         assert_eq!(zed_rt_live_objects(fptr), 0);
+    }
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "exercising exported extern \"C\" zed_rt_str_* string primitives"
+)]
+fn c_abi_str_extended_primitives_cover_ok_and_error_paths() {
+    let tm = Word::atom(builtin_atom::TYPE_MISMATCH);
+    let oob = Word::atom(builtin_atom::OUT_OF_BOUNDS);
+    let bad_u8 = Word::atom(builtin_atom::INVALID_UTF8);
+    // SAFETY: Exercising null-context and valid-context C-ABI entrypoints cleanly.
+    unsafe {
+        assert_eq!(zed_rt_str_from_codepoint(ptr::null_mut(), 65), tm);
+        assert_eq!(zed_rt_str_char_at(ptr::null_mut(), Word::unit(), 0), tm);
+        assert_eq!(zed_rt_str_slice(ptr::null_mut(), Word::unit(), 0, 1), tm);
+        assert_eq!(zed_rt_str_to_bytes(ptr::null_mut(), Word::unit()), tm);
+        assert_eq!(zed_rt_str_from_bytes(ptr::null_mut(), Word::unit()), tm);
+
+        let ctx = zed_rt_ctx_new(64);
+        assert_eq!(zed_rt_str_from_codepoint(ctx, -1), bad_u8);
+        assert_eq!(zed_rt_str_from_codepoint(ctx, 0xD800), bad_u8);
+        let rocket = zed_rt_str_from_codepoint(ctx, 0x1F680);
+        assert_eq!(zed_rt_str_byte_len(ctx, rocket), 4);
+
+        let raw = "aé中🚀".as_bytes();
+        let s = zed_rt_str_new(ctx, raw.as_ptr(), raw.len());
+        assert_eq!(zed_rt_str_char_at(ctx, Word::int(1), 0), tm);
+        assert_eq!(zed_rt_str_char_at(ctx, s, -1), oob);
+        assert_eq!(zed_rt_str_char_at(ctx, s, 9), oob);
+        let ch = zed_rt_str_char_at(ctx, s, 2);
+        assert_eq!(zed_rt_str_byte_len(ctx, ch), 3);
+
+        assert_eq!(zed_rt_str_slice(ctx, Word::int(0), 0, 1), tm);
+        let sl = zed_rt_str_slice(ctx, s, -5, 2);
+        assert_eq!(zed_rt_str_char_len(ctx, sl), 2);
+        let sl_e = zed_rt_str_slice(ctx, s, 3, 1);
+        assert_eq!(zed_rt_str_char_len(ctx, sl_e), 0);
+
+        assert_eq!(zed_rt_str_to_bytes(ctx, Word::int(0)), tm);
+        let bs = zed_rt_str_to_bytes(ctx, s);
+        let rt = zed_rt_str_from_bytes(ctx, bs);
+        assert_eq!(zed_rt_str_byte_len(ctx, rt), 10);
+        assert_eq!(zed_rt_str_from_bytes(ctx, Word::int(0)), tm);
+
+        for w in [rocket, s, ch, sl, sl_e, bs, rt] {
+            zed_rt_dec_rc(ctx, w);
+        }
+        // Balanced multi-leaf AVL rope (`RopeNode::Concat` left + right descents).
+        let big = "aé中🚀".repeat(1024);
+        let big_s = zed_rt_str_new(ctx, big.as_ptr(), big.len());
+        let big_sl = zed_rt_str_slice(ctx, big_s, 50, 3009);
+        assert_eq!(zed_rt_str_char_len(ctx, big_sl), 2959);
+        let big_full = zed_rt_str_slice(ctx, big_s, 0, 9999);
+        assert_eq!(zed_rt_str_char_len(ctx, big_full), 4096);
+        for w in [big_s, big_sl, big_full] {
+            zed_rt_dec_rc(ctx, w);
+        }
+        assert_eq!(zed_rt_live_objects(ctx), 0);
+        zed_rt_ctx_free(ctx);
+    }
+}
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "exercising exported extern \"C\" zed_rt_str_* OOM and UTF-8 error paths"
+)]
+fn c_abi_str_extended_oom_and_invalid_utf8_paths() {
+    let bad_u8 = Word::atom(builtin_atom::INVALID_UTF8);
+    let alloc_err = Word::atom(builtin_atom::ALLOC_FAILED);
+    // SAFETY: Exercising valid stack-owned RtContext C-ABI entrypoints cleanly.
+    unsafe {
+        let mut ctx = RtContext::new(64);
+        let cptr: *mut RtContext = &mut ctx;
+        for (cp, want_bytes) in [
+            (0x0000, 1),
+            (0x0041, 1),
+            (0x00E9, 2),
+            (0x4E2D, 3),
+            (0x1F680, 4),
+        ] {
+            let ch = zed_rt_str_from_codepoint(cptr, cp);
+            assert_eq!(zed_rt_str_byte_len(cptr, ch), want_bytes);
+            assert_eq!(zed_rt_str_char_len(cptr, ch), 1);
+            zed_rt_dec_rc(cptr, ch);
+        }
+        assert_eq!(zed_rt_str_from_codepoint(cptr, 0x11_0000), bad_u8);
+        if let Ok(bad_bs) = ctx.heap.alloc_bytes(&[0x61, 0xFF, 0xFE]) {
+            assert_eq!(zed_rt_str_from_bytes(cptr, bad_bs), bad_u8);
+            zed_rt_dec_rc(cptr, bad_bs);
+        }
+        assert_eq!(zed_rt_live_objects(cptr), 0);
+
+        // Tiny heap budget exercises OOM `error_atom` arms in `abi_str.rs`.
+        let mut oom_ctx = RtContext::with_limits(8, 34);
+        let optr: *mut RtContext = &mut oom_ctx;
+        let small = zed_rt_str_new(optr, b"ab".as_ptr(), 2);
+        assert_eq!(zed_rt_str_from_codepoint(optr, 65), alloc_err);
+        assert_eq!(zed_rt_str_char_at(optr, small, 0), alloc_err);
+        assert_eq!(zed_rt_str_slice(optr, small, 0, 1), alloc_err);
+        assert_eq!(zed_rt_str_to_bytes(optr, small), alloc_err);
+        zed_rt_dec_rc(optr, small);
+        assert_eq!(zed_rt_live_objects(optr), 0);
     }
 }

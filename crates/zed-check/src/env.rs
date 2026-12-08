@@ -254,6 +254,10 @@ pub struct TypeEnv {
     pub empty_sym: SymId,
     /// Pre-interned `#empty` atom type.
     pub empty_ty: TypeId,
+    /// Pre-interned `#badEncoding` symbol.
+    pub bad_encoding_sym: SymId,
+    /// Pre-interned `#badEncoding` atom type.
+    pub bad_encoding_ty: TypeId,
     /// Pre-interned `#errs` multi-failure atom symbol.
     pub errs_sym: SymId,
     /// Pre-interned canonical branded `IntervalSet` structural type.
@@ -275,19 +279,18 @@ impl TypeEnv {
         let mut arena = TypeArena::new();
         let (div_by_zero_sym, out_of_bounds_sym) =
             (interner.intern("divByZero"), interner.intern("outOfBounds"));
-        let (not_found_sym, empty_sym, errs_sym) = (
-            interner.intern("notFound"),
-            interner.intern("empty"),
-            interner.intern("errs"),
-        );
+        let (not_found_sym, empty_sym) = (interner.intern("notFound"), interner.intern("empty"));
+        let (bad_encoding_sym, errs_sym) =
+            (interner.intern("badEncoding"), interner.intern("errs"));
         let (div_by_zero_ty, out_of_bounds_ty) =
             (arena.atom(div_by_zero_sym), arena.atom(out_of_bounds_sym));
         let (not_found_ty, empty_ty) = (arena.atom(not_found_sym), arena.atom(empty_sym));
+        let bad_encoding_ty = arena.atom(bad_encoding_sym);
         let interval_set_ty = crate::interval_set::make_interval_set_type(&mut arena, interner);
         let main_args_ty = crate::prelude_seed::make_main_args_type(&mut arena, interner);
-        let remaps = RemapTable::new(&mut arena, interner);
-        let gen_plans = GenTable::new(&mut arena, interner);
         let mut env = Self {
+            remaps: RemapTable::new(&mut arena, interner),
+            gen_plans: GenTable::new(&mut arena, interner),
             arena,
             def_types: DenseMap::new(),
             narrowed: DenseMap::new(),
@@ -309,11 +312,9 @@ impl TypeEnv {
             coll_ops: FastHashMap::default(),
             is_test_types: FastHashMap::default(),
             pat_is_types: FastHashMap::default(),
-            remaps,
             orders: OrderTable::new(),
             scans: ScanTable::new(),
             joins: JoinTable::new(interner),
-            gen_plans,
             rec: RecUnitSummary::default(),
             rec_fold: RecFoldTable::default(),
             termination: TerminationTable::default(),
@@ -340,6 +341,8 @@ impl TypeEnv {
             not_found_ty,
             empty_sym,
             empty_ty,
+            bad_encoding_sym,
+            bad_encoding_ty,
             errs_sym,
             interval_set_ty,
             main_args_ty,

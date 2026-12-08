@@ -348,5 +348,5 @@ pub(crate) fn make_sig<M: Module>(module: &M, params: &[Type], rets: &[Type]) ->
 const _: () = {
     assert!(std::mem::size_of::<Word>() == 16);
     assert!(std::mem::align_of::<Word>() == 8);
-    assert!(std::mem::size_of::<AtomTable>() == 128);
+    assert!(std::mem::size_of::<AtomTable>() == 132);
 };

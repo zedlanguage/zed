@@ -342,6 +342,7 @@ impl BodyWalker<'_> {
             Expr::Loop { step_var, body } => self.visit_loop(eid, *step_var, *body, stack),
             Expr::For { gens, guard, body } => self.visit_for(eid, gens, *guard, *body, stack),
             Expr::Else { expr, arms } => self.visit_else(*expr, arms, in_tail, stack),
+            Expr::Field { receiver, .. } => self.visit_field(eid, *receiver, in_tail, stack),
             other => self.visit_leaf_or_compound(other, stack),
         }
     }

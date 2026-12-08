@@ -154,6 +154,8 @@ pub struct BuiltinAtoms {
     pub changed: SymId,
     /// `#added`
     pub added: SymId,
+    /// `#badEncoding`
+    pub bad_encoding: SymId,
 }
 
 impl BuiltinAtoms {
@@ -179,6 +181,7 @@ impl BuiltinAtoms {
             removed: interner.intern("removed"),
             changed: interner.intern("changed"),
             added: interner.intern("added"),
+            bad_encoding: interner.intern("badEncoding"),
         }
     }
 }

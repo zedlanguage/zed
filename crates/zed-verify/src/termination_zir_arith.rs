@@ -281,6 +281,11 @@ pub(crate) fn prim_allocates_heap(op: PrimOp, arity: usize) -> bool {
         | PrimOp::BytesMake
         | PrimOp::BytesSlice
         | PrimOp::BytesConcat
+        | PrimOp::StrFromCodepoint
+        | PrimOp::StrCharAt
+        | PrimOp::StrSlice
+        | PrimOp::StrBytes
+        | PrimOp::StrFromBytes
         | PrimOp::RangeMake { .. }
         | PrimOp::RangeMakeOpen
         | PrimOp::RangeSlice

@@ -28,6 +28,7 @@ pub const ARCHIVE_RT_MODULES: &[&str] = &[
     "rt_join_ops",
     "rt_join_nway",
     "rt_remap",
+    "rt_str",
 ];
 
 pub(crate) fn render_archive_cargo_toml(ws_root: &Path) -> String {
@@ -124,6 +125,7 @@ pub mod abi_map {
         pub collision: u32,
         pub boundary: u32,
         pub fuel_exhausted: u32,
+        pub bad_encoding: u32,
     }
 }
 "#;
@@ -163,6 +165,11 @@ pub extern "C" fn zed_aot_rt_anchor(idx: usize) -> usize {
         24 => abi::zed_rt_par_fork_spec_select as *const () as usize,
         25 => abi::zed_rt_dag_schedule_run as *const () as usize,
         26 => abi::zed_rt_cpu_features_mask as *const () as usize,
+        27 => abi::zed_rt_str_from_codepoint as *const () as usize,
+        28 => abi::zed_rt_str_char_at as *const () as usize,
+        29 => abi::zed_rt_str_slice as *const () as usize,
+        30 => abi::zed_rt_str_to_bytes as *const () as usize,
+        31 => abi::zed_rt_str_from_bytes as *const () as usize,
         _ => 0,
     }
 }
@@ -255,6 +262,14 @@ export_shim!(zed_jit_group_owned => rt_remap::zed_jit_group_owned : (c: *mut RtC
 export_shim!(zed_jit_map_inverse_owned => rt_remap::zed_jit_map_inverse_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64) -> Word);
 export_shim!(zed_jit_map_image_owned => rt_remap::zed_jit_map_image_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64) -> Word);
 export_shim!(zed_jit_classes_owned => rt_remap::zed_jit_classes_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64, m: u8) -> Word);
+export_shim!(zed_jit_str_from_codepoint_owned => rt_str::zed_jit_str_from_codepoint_owned : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64) -> Word);
+export_shim!(zed_jit_str_char_at_owned => rt_str::zed_jit_str_char_at_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, it: u64, ip: u64) -> Word);
+export_shim!(zed_jit_str_slice_owned => rt_str::zed_jit_str_slice_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, lot: u64, lop: u64, hit: u64, hip: u64) -> Word);
+export_shim!(zed_jit_str_byte_at => rt_str::zed_jit_str_byte_at : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, it: u64, ip: u64) -> Word);
+export_shim!(zed_jit_str_len => rt_str::zed_jit_str_len : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
+export_shim!(zed_jit_str_byte_len => rt_str::zed_jit_str_byte_len : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
+export_shim!(zed_jit_str_bytes_owned => rt_str::zed_jit_str_bytes_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
+export_shim!(zed_jit_str_from_bytes_owned => rt_str::zed_jit_str_from_bytes_owned : (c: *mut RtContext, a: *const AtomTable, bt: u64, bp: u64) -> Word);
 
 #[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT arithmetic helper")]
 #[unsafe(no_mangle)]

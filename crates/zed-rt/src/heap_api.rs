@@ -337,6 +337,47 @@ impl RtHeap {
         self.rope_slice_bytes_inner(word, start, end)
     }
 
+    /// Maps a Unicode scalar offset `char_idx` (clamped to `char_len`) to its byte offset.
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
+    pub unsafe fn rope_char_to_byte_offset(
+        &self,
+        word: Word,
+        char_idx: u64,
+    ) -> Result<u64, RtError> {
+        self.rope_char_to_byte_offset_inner(word, char_idx)
+    }
+
+    /// Slices a borrowed rope string to clamped Unicode scalar interval `[start..end)`.
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
+    pub unsafe fn rope_slice_chars(
+        &mut self,
+        word: Word,
+        start: u64,
+        end: u64,
+    ) -> Result<Word, RtError> {
+        self.rope_slice_chars_inner(word, start, end)
+    }
+
+    /// Materializes a borrowed rope string into an immutable `BytesSlice`.
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
+    pub unsafe fn rope_to_bytes(&mut self, word: Word) -> Result<Word, RtError> {
+        self.rope_to_bytes_inner(word)
+    }
+
+    /// Validates a borrowed `BytesSlice` as strict UTF-8 and allocates a balanced rope.
+    ///
+    /// # Safety
+    /// If `word.is_heap_ptr()`, `word` must point to a live object allocated by `self`.
+    pub unsafe fn bytes_to_rope(&mut self, word: Word) -> Result<Word, RtError> {
+        self.bytes_to_rope_inner(word)
+    }
+
     /// Returns the length in bytes of a `BytesSlice` word.
     ///
     /// # Safety
