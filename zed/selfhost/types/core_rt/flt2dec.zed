@@ -1,0 +1,332 @@
+//! Shortest round-trip decimal formatting of finite IEEE 754 binary floating-point values.
+//!
+//! Mirrors the `{}` (`Display`) path that Rust `core::fmt` uses for `f32` and `f64`: the `decode` step of
+//! `core::num::flt2dec::decoder`, the exact Dragon4 `format_shortest` of
+//! `core::num::flt2dec::strategy::dragon`, and the fixed-notation digit layout of `digits_to_dec_str` with
+//! zero requested fraction digits. `crates/zed-num` prints `CanonF64` and `CanonF32` through this path and
+//! widens `CanonF16` and `CanonBf16` to `f32` first (`CanonF16::to_f32`), so
+//! `crates/zed-types/src/float_domain.rs::format_float_endpoint` embeds exactly these strings.
+//!
+//! Every quantity is an exact arbitrary-precision `int`, so no step depends on host floating-point.
+
+import types.core_rt.fmt_num.{int_to_str};
+
+/// Finite nonzero float decoded into the exact scaled interval that rounds back to it.
+///
+/// The value is `mant * 2^exp`; the lower rounding boundary is `(mant - minus) * 2^exp` and the upper
+/// boundary is `(mant + plus) * 2^exp` (mirrors `core::num::flt2dec::decoder::Decoded`).
+///
+/// ## Fields
+/// - [mant]: scaled significand.
+/// - [minus]: distance from `mant` to the lower rounding boundary.
+/// - [plus]: distance from `mant` to the upper rounding boundary.
+/// - [exp]: binary exponent shared by the three quantities.
+/// - [inclusive]: `true` iff the boundaries themselves round back to the value (original significand even).
+struct FltDecoded { mant: int, minus: int, plus: int, exp: int, inclusive: bool }
+
+/// Shortest decimal digit string `0.d1 d2 ... dn * 10^k` for a decoded float.
+///
+/// ## Fields
+/// - [digits]: decimal digits `d1 .. dn`, each in `[0, 9]`, with `d1 != 0`.
+/// - [k]: decimal exponent placing the point before `d1`.
+struct ShortestDigits { digits: [int], k: int }
+
+/// Exact fractional form `v = mant / scale` of the Dragon4 digit-generation state.
+///
+/// ## Fields
+/// - [mant]: remaining numerator of the value.
+/// - [minus]: numerator of the distance to the lower boundary.
+/// - [plus]: numerator of the distance to the upper boundary.
+/// - [scale]: common denominator.
+local struct DragonState { mant: int, minus: int, plus: int, scale: int }
+
+/// Digit-generation loop result: digits emitted plus the final stop flags and state.
+///
+/// ## Fields
+/// - [digits]: emitted digits.
+/// - [state]: state after the last emitted digit.
+/// - [down]: `true` iff truncating after the last digit stays inside the interval.
+/// - [up]: `true` iff rounding the last digit up stays inside the interval.
+local struct DragonRun { digits: [int], state: DragonState, down: bool, up: bool }
+
+/// Raises [base] to the non-negative power [n] by repeated multiplication.
+///
+/// ## Params
+/// - [base]: integer base.
+/// - [n]: exponent `>= 0`.
+///
+/// ## Returns
+/// `base^n` (`1` when `n <= 0`).
+local pow_int(base: int, n: int) -> int {
+  loop {
+    initial i = 0;
+    initial .p = 1;
+    // Invariant: `p == base^i`.
+    while i < n;
+    i' = i + 1;
+    p' = p * base;
+  }.p
+}
+
+/// Number of significant bits of a non-negative integer (`0` for `0`).
+///
+/// ## Params
+/// - [x]: integer `>= 0`.
+///
+/// ## Returns
+/// Smallest `n` with `x < 2^n`.
+local bit_length(x: int) -> int {
+  loop {
+    initial v = x;
+    initial .n = 0;
+    // Each halving strips one bit; `n` counts the stripped bits.
+    while v > 0;
+    v' = v div 2;
+    n' = n + 1;
+  }.n
+}
+
+/// Mirrors the Rust `Ordering` test `a.cmp(&b) < rounding` used by `format_shortest`.
+///
+/// ## Params
+/// - [a]: left operand.
+/// - [b]: right operand.
+/// - [inclusive]: rounding mode (`Greater` when `true`, `Equal` when `false`).
+///
+/// ## Returns
+/// `a <= b` for inclusive boundaries, `a < b` otherwise.
+local cmp_below(a: int, b: int, inclusive: bool) -> bool {
+  if inclusive { a <= b } else { a < b }
+}
+
+/// Decodes the IEEE fields of a finite nonzero binary float into its rounding interval.
+///
+/// Mirrors `core::num::flt2dec::decoder::decode` composed with the standard `integer_decode`: subnormals keep
+/// the doubled fraction and a symmetric half-ulp interval, the smallest significand of a binade gets the
+/// asymmetric interval `(1, 2)` scaled by 4, and every other normal value gets `(1, 1)` scaled by 2.
+///
+/// ## Params
+/// - [frac]: stored fraction field.
+/// - [biased_exp]: stored exponent field (`0` for subnormals).
+/// - [frac_bits]: fraction width (`52` for `f64`, `23` for `f32`).
+/// - [bias]: exponent bias (`1023` for `f64`, `127` for `f32`).
+///
+/// ## Returns
+/// Decoded interval of the value.
+flt_decode(frac: int, biased_exp: int, frac_bits: int, bias: int) -> FltDecoded {
+  if biased_exp == 0 {
+    // Subnormal: `integer_decode` doubles the fraction, so the significand is always even.
+    FltDecoded(mant: frac * 2, minus: 1, plus: 1, exp: -(bias + frac_bits), inclusive: true)
+  } else {
+    // Normal: restore the hidden bit and unbias the exponent.
+    sig = pow_int(2, frac_bits) + frac;
+    e = biased_exp - bias - frac_bits;
+    even = sig mod 2 == 0;
+    if frac == 0 {
+      // Lowest significand of the binade: the lower neighbor sits half as far away as the upper one.
+      FltDecoded(mant: sig * 4, minus: 1, plus: 2, exp: e - 2, inclusive: even)
+    } else { FltDecoded(mant: sig * 2, minus: 1, plus: 1, exp: e - 1, inclusive: even) }
+  }
+}
+
+/// Mirrors `core::num::flt2dec::estimate_scaling_factor`: a decimal exponent that never overestimates.
+///
+/// ## Params
+/// - [high]: upper boundary numerator `mant + plus` (`> 0`).
+/// - [exp]: binary exponent.
+///
+/// ## Returns
+/// `floor((bit_length(high - 1) + exp) * 1292913986 / 2^32)`.
+local estimate_scaling_factor(high: int, exp: int) -> int {
+  // `1292913986 == floor(2^32 * log10(2))`; floor division matches Rust's arithmetic right shift.
+  (bit_length(high - 1) + exp) * 1292913986 div 4294967296
+}
+
+/// Multiplies the value and both boundary numerators of a Dragon4 state by ten.
+///
+/// ## Params
+/// - [s]: current state.
+///
+/// ## Returns
+/// `s` with `mant`, `minus`, and `plus` scaled by `10`.
+local dragon_times10(s: DragonState) -> DragonState {
+  s with { mant = s.mant * 10, minus = s.minus * 10, plus = s.plus * 10 }
+}
+
+/// Builds the initial fractional state `v = mant / scale` with `scale` absorbing `10^k * 2^-exp`.
+///
+/// ## Params
+/// - [d]: decoded float.
+/// - [k]: decimal exponent estimate.
+///
+/// ## Returns
+/// State with `v = mant / scale`, `v - low = minus / scale`, `high - v = plus / scale` (all times `10^-k`).
+local dragon_initial(d: FltDecoded, k: int) -> DragonState {
+  // Move the binary exponent onto the numerators (`exp >= 0`) or the denominator (`exp < 0`).
+  two = pow_int(2, abs(d.exp));
+  base = if d.exp >= 0 {
+    DragonState(mant: d.mant * two, minus: d.minus * two, plus: d.plus * two, scale: 1)
+  } else { DragonState(mant: d.mant, minus: d.minus, plus: d.plus, scale: two) };
+  // Apply `10^-k` the same way: positive `k` grows the denominator, negative `k` the numerators.
+  ten = pow_int(10, abs(k));
+  if k >= 0 { base with { scale = base.scale * ten } } else {
+    base with { mant = base.mant * ten, minus = base.minus * ten, plus = base.plus * ten }
+  }
+}
+
+/// Emits shortest digits until the remaining value can be truncated or rounded up inside the interval.
+///
+/// ## Params
+/// - [start]: normalized state with `scale < mant + plus <= 10 * scale` (boundary per [inclusive]).
+/// - [inclusive]: rounding mode of the decoded float.
+///
+/// ## Returns
+/// Emitted digits with the stop flags and final state.
+local dragon_digits(start: DragonState, inclusive: bool) -> DragonRun {
+  loop {
+    initial .digits: [int] = [];
+    initial .state = start;
+    initial .down = false;
+    initial .up = false;
+    initial done = false;
+    // Invariant: `mant / scale < 10`, so every quotient below is one decimal digit.
+    while !done;
+    q = state.mant div state.scale else #divByZero -> 0;
+    r = state.mant mod state.scale else #divByZero -> 0;
+    // `dn`: the truncated digits already lie above the lower boundary.
+    dn = cmp_below(r, state.minus, inclusive);
+    // `u`: the digits rounded up still lie below the upper boundary.
+    u = cmp_below(state.scale, r + state.plus, inclusive);
+    digits' = digits.push(q);
+    down' = dn;
+    up' = u;
+    done' = dn || u;
+    // Stop with the remainder kept for the round-up test, or shift one decimal place and continue.
+    state' = if dn || u { state with { mant = r } } else { dragon_times10(state with { mant = r }) };
+  }
+}
+
+/// Adds one unit in the last place to a decimal digit string.
+///
+/// Mirrors `core::num::flt2dec::round_up` followed by the caller's append: a run of nines becomes `1`
+/// followed by zeros and grows by one digit (the caller then increments the exponent).
+///
+/// ## Params
+/// - [digits]: digits to increment.
+///
+/// ## Returns
+/// Incremented digits.
+local round_up_digits(digits: [int]) -> [int] {
+  // Position of the last digit that is not `9` (`-1` when every digit is `9`).
+  pos = loop {
+    initial .i = digits.len - 1;
+    while i >= 0 && (digits[i] else #outOfBounds -> 0) == 9;
+    i' = i - 1;
+  }.i;
+  loop {
+    initial j = 0;
+    initial .out: [int] = if pos < 0 { [1] } else { [] };
+    // All nines: emit `1` then `len` zeros; otherwise copy, bump `pos`, and zero the tail.
+    while j < digits.len;
+    dj = digits[j] else #outOfBounds -> 0;
+    j' = j + 1;
+    out' = out.push(if pos < 0 || j > pos { 0 } else if j == pos { dj + 1 } else { dj });
+  }.out
+}
+
+/// Mirrors `core::num::flt2dec::strategy::dragon::format_shortest` exactly.
+///
+/// ## Params
+/// - [d]: decoded finite nonzero float.
+///
+/// ## Returns
+/// Shortest digits that round back to the value, choosing the closest such string.
+format_shortest(d: FltDecoded) -> ShortestDigits {
+  k0 = estimate_scaling_factor(d.mant + d.plus, d.exp);
+  st = dragon_initial(d, k0);
+  // Fixup: the estimate may be one too small; then the same state already has `high / scale <= 10`.
+  bumped = cmp_below(st.scale, st.mant + st.plus, d.inclusive);
+  k = if bumped { k0 + 1 } else { k0 };
+  run = dragon_digits(if bumped { st } else { dragon_times10(st) }, d.inclusive);
+  // Round the last digit up when only rounding up stays inside the interval, or when both directions do and
+  // the remainder is at least one half (`2 * mant >= scale`).
+  round = run.up && (!run.down || run.state.mant * 2 >= run.state.scale);
+  if !round { ShortestDigits(digits: run.digits, k:) } else {
+    bumped_digits = round_up_digits(run.digits);
+    // A carry out of the leading digit lengthens the string and shifts the decimal exponent by one.
+    carry = bumped_digits.len > run.digits.len;
+    ShortestDigits(digits: bumped_digits, k: if carry { k + 1 } else { k })
+  }
+}
+
+/// Mirrors `core::num::flt2dec::digits_to_dec_str` with zero requested fraction digits.
+///
+/// ## Params
+/// - [sd]: shortest digits and decimal exponent.
+///
+/// ## Returns
+/// `0.000ddd` when `k <= 0`, `dd.ddd` when `0 < k < n`, and `ddd000` (no point) when `k >= n`.
+digits_to_dec_str(sd: ShortestDigits) -> Utf8String {
+  n = sd.digits.len;
+  // Leading `0.` plus `-k` zeros when the point precedes every digit.
+  lead = if sd.k <= 0 {
+    loop {
+      initial i = 0;
+      initial .s: Utf8String = "0.";
+      while i < -sd.k;
+      i' = i + 1;
+      s' = s ++ "0";
+    }.s
+  } else { "" };
+  // Digits, with the point inserted after digit `k` when it falls strictly inside the string.
+  body = loop {
+    initial i = 0;
+    initial .s: Utf8String = lead;
+    while i < n;
+    di = sd.digits[i] else #outOfBounds -> 0;
+    i' = i + 1;
+    s' = if i + 1 == sd.k && sd.k < n { s ++ int_to_str(di) ++ "." } else { s ++ int_to_str(di) };
+  }.s;
+  // Trailing zeros up to the decimal point when `k` exceeds the digit count.
+  loop {
+    initial i = n;
+    initial .s: Utf8String = body;
+    while i < sd.k;
+    i' = i + 1;
+    s' = s ++ "0";
+  }.s
+}
+
+/// Exact widening of a raw IEEE `f16` bit pattern to raw `f32` bits.
+///
+/// Mirrors `CanonF16::to_f32` in `crates/zed-num/src/float16.rs`: subnormal `f16` values become normal `f32`
+/// values, infinities keep their sign, and every NaN maps to the canonical `f32` NaN `0x7fc00000`.
+///
+/// ## Params
+/// - [bits]: raw `f16` bits in `[0, 65535]`.
+///
+/// ## Returns
+/// Raw `f32` bits of the same value.
+widen_f16_bits_to_f32(bits: int) -> int {
+  // Split the 1-bit sign, 5-bit exponent, and 10-bit fraction.
+  sign = bits div 32768 * 2147483648;
+  e = bits div 1024 mod 32;
+  frac = bits mod 1024;
+  if e == 0 {
+    if frac == 0 {
+      // Signed zero keeps only its sign bit.
+      sign
+    } else {
+      // Subnormal: shift the leading fraction bit into the hidden position (`leading_zeros - 21` in Rust).
+      shift = 11 - bit_length(frac);
+      norm_frac = frac * pow_int(2, shift) mod 1024;
+      sign + (127 - 14 - shift) * 8388608 + norm_frac * 8192
+    }
+  } else if e == 31 {
+    // Infinity keeps its sign; NaN payloads collapse to the canonical quiet NaN.
+    if frac == 0 { sign + 2139095040 } else { 2143289344 }
+  } else {
+    // Normal: rebias the exponent from 15 to 127 and left-align the fraction.
+    sign + (e + 112) * 8388608 + frac * 8192
+  }
+}

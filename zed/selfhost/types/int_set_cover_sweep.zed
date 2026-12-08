@@ -1,0 +1,326 @@
+//! Span-bounded congruence sweep-line ([bounded_sweep_covers_all]) and shared indexed congruence types
+//! ([SpanCongEntry], [ModResidues]) for `int_set_*`.
+//!
+//! Mirrors `bounded_sweep_covers_all` from `crates/zed-types/src/int_set_cover.rs` and `SpanCongEntry` from
+//! `crates/zed-types/src/int_set_index.rs` in strict $O((P + B) \log(P + B))$ time via an iterative binary
+//! min-heap over `(Bound, entry_idx)` and active modulus-to-residue reference-count maps.
+
+import domains.bound.{Bound, bound_cmp, bound_ge, bound_gt};
+
+import domains.congruence.{Congruence};
+
+import domains.core_num.{rem_positive};
+
+import types.int_set.{IntSpan};
+
+/// A single bounded congruence span pairing an `IntSpan` with its `Congruence`.
+///
+/// Mirrors `crate::int_set_index::SpanCongEntry`.
+///
+/// ## Fields
+/// - [span]: non-empty closed integer span.
+/// - [cong]: modular congruence active across [span].
+struct SpanCongEntry { span: IntSpan, cong: Congruence }
+
+/// Unbounded negative congruence group keyed by modulus with $O(1)$ residue lookup.
+///
+/// Mirrors `(Int, FastHashSet<Int>)` entries in `NegCongIndex::unbounded_by_mod`.
+///
+/// ## Fields
+/// - [modulus]: strictly positive modulus $m \ge 1$.
+/// - [residues]: set of canonical residues in $[0, m)$ encoded as `Map(int, bool)`.
+struct ModResidues { modulus: int, residues: Map(int, bool) }
+
+/// Min-heap element tracking when an active [SpanCongEntry] expires.
+///
+/// ## Fields
+/// - [hi]: inclusive upper bound of the active span.
+/// - [idx]: index into the pre-sorted `entries` slice.
+local struct HeapItem { hi: Bound, idx: int }
+
+/// Result of popping the minimum element from the expiration min-heap.
+///
+/// ## Fields
+/// - [heap]: heap after removing the minimum element and restoring heap order.
+/// - [item]: popped minimum [HeapItem].
+local struct HeapPopOut { heap: [HeapItem], item: HeapItem }
+
+/// State threaded through the entry-activation loop of [bounded_sweep_covers_all].
+///
+/// ## Fields
+/// - [heap]: expiration min-heap.
+/// - [active]: active `modulus -> residue -> active_count` map.
+/// - [e_idx]: cursor into pre-sorted `entries`.
+local struct EnterState { heap: [HeapItem], active: Map(int, Map(int, int)), e_idx: int }
+
+/// State threaded through the entry-expiration loop of [bounded_sweep_covers_all].
+///
+/// ## Fields
+/// - [heap]: expiration min-heap after discarding expired spans.
+/// - [active]: active `modulus -> residue -> active_count` map after decrements.
+local struct ExpireState { heap: [HeapItem], active: Map(int, Map(int, int)) }
+
+/// Strict lexicographic comparison `(a.hi, a.idx) < (b.hi, b.idx)` for min-heap order.
+/// ## Params
+/// - [a]: first heap item.
+/// - [b]: second heap item.
+/// ## Returns
+/// `true` iff [a] precedes [b] in min-heap order.
+local heap_item_lt(a: HeapItem, b: HeapItem) -> bool {
+  match bound_cmp(a.hi, b.hi) { #lt -> true, #eq -> a.idx < b.idx, #gt -> false }
+}
+
+/// Perceus-unique (`RC=1`) slot update on `[HeapItem]` without self-aliasing fallback.
+/// ## Params
+/// - [h]: owned heap array.
+/// - [i]: target index.
+/// - [v]: replacement [HeapItem].
+/// ## Returns
+/// Updated heap array.
+local heap_set(h: [HeapItem], i: int, v: HeapItem) -> [HeapItem] = if i >= 0 && i < h.len {
+  h.set(i, v) else #outOfBounds -> []
+} else { h };
+
+/// Swaps indices [i] and [j] inside [h] without RC=2 self-aliasing.
+/// ## Params
+/// - [h]: owned heap array.
+/// - [i]: first index.
+/// - [j]: second index.
+/// ## Returns
+/// Heap array with positions [i] and [j] exchanged.
+local heap_swap(h: [HeapItem], i: int, j: int) -> [HeapItem] {
+  def_h = HeapItem(hi: #negInf, idx: 0);
+  a = h[i] else #outOfBounds -> def_h;
+  b = h[j] else #outOfBounds -> def_h;
+  heap_set(heap_set(h, i, b), j, a)
+}
+
+/// Inserts [item] into min-heap [h] in strict $O(\log |h|)$ sift-up steps.
+/// ## Params
+/// - [h]: existing min-heap.
+/// - [item]: item to insert.
+/// ## Returns
+/// Valid min-heap containing [item].
+local heap_push(h: [HeapItem], item: HeapItem) -> [HeapItem] {
+  def_h = HeapItem(hi: #negInf, idx: 0);
+  h0 = h.push(item);
+  // Sift the appended leaf upward until parent <= child or root is reached.
+  loop {
+    initial pos = h0.len - 1;
+    initial .cur = h0;
+    while pos > 0;
+    par = (pos - 1) div 2;
+    child_v = cur[pos] else #outOfBounds -> def_h;
+    par_v = cur[par] else #outOfBounds -> def_h;
+    if heap_item_lt(child_v, par_v) {
+      cur' = heap_swap(cur, pos, par);
+      pos' = par;
+    } else {
+      break;
+    };
+  }.cur
+}
+
+/// Pops the minimum [HeapItem] from non-empty min-heap [h] in $O(\log |h|)$ sift-down steps.
+/// ## Params
+/// - [h]: non-empty min-heap.
+/// ## Returns
+/// [HeapPopOut] with the remaining min-heap and popped minimum item.
+local heap_pop(h: [HeapItem]) -> HeapPopOut {
+  def_h = HeapItem(hi: #negInf, idx: 0);
+  top = h[0] else #outOfBounds -> def_h;
+  popped = h.pop();
+  match popped {
+    #empty -> HeapPopOut(heap: [], item: top),
+    (rest, last) -> if rest.len == 0 { HeapPopOut(heap: rest, item: top) } else {
+      // Move last leaf to root and sift down along the smaller child.
+      h0 = heap_set(rest, 0, last);
+      n = h0.len;
+      // Sift the moved element down: swap it with its smaller child until neither child is smaller.
+      h1 = loop {
+        initial pos = 0;
+        initial .cur = h0;
+        while pos * 2 + 1 < n;
+        left = pos * 2 + 1;
+        right = left + 1;
+        lv = cur[left] else #outOfBounds -> def_h;
+        best = if right < n && heap_item_lt(cur[right] else #outOfBounds -> def_h, lv) { right } else {
+          left
+        };
+        if heap_item_lt(cur[best] else #outOfBounds -> def_h, cur[pos] else #outOfBounds -> def_h) {
+          cur' = heap_swap(cur, pos, best);
+          pos' = best;
+        } else {
+          break;
+        };
+      }.cur;
+      HeapPopOut(heap: h1, item: top)
+    },
+  }
+}
+
+/// Increments the active count for `(m, r)` inside `active_by_mod`.
+/// ## Params
+/// - [active]: active `modulus -> residue -> count` map.
+/// - [m]: congruence modulus.
+/// - [r]: congruence residue.
+/// ## Returns
+/// Updated map with count incremented by `1`.
+local active_inc(active: Map(int, Map(int, int)), m: int, r: int) -> Map(int, Map(int, int)) {
+  rm = active.get(m) else #notFound -> Map();
+  cnt = rm.get(r) else #notFound -> 0;
+  active.set(m, rm.set(r, cnt + 1))
+}
+
+/// Decrements the active count for `(m, r)`, pruning empty inner and outer buckets.
+/// ## Params
+/// - [active]: active `modulus -> residue -> count` map.
+/// - [m]: congruence modulus.
+/// - [r]: congruence residue.
+/// ## Returns
+/// Updated map with count decremented (and zero buckets removed).
+local active_dec(active: Map(int, Map(int, int)), m: int, r: int) -> Map(int, Map(int, int)) {
+  match active.get(m) {
+    #notFound -> active,
+    rm -> {
+      cnt = rm.get(r) else #notFound -> 0;
+      if cnt <= 1 {
+        rm2 = rm.remove(r);
+        if rm2.len() == 0 { active.remove(m) } else { active.set(m, rm2) }
+      } else { active.set(m, rm.set(r, cnt - 1)) }
+    },
+  }
+}
+
+/// Checks whether integer [x] matches any active `(modulus, residue)` class in [active].
+/// ## Params
+/// - [active]: active `modulus -> residue -> count` map.
+/// - [x]: query integer.
+/// ## Returns
+/// `true` iff some active congruence class contains [x].
+local active_covers_x(active: Map(int, Map(int, int)), x: int) -> bool {
+  ms = active.keys();
+  loop {
+    initial i = 0;
+    initial .hit = false;
+    while i < ms.len && !hit;
+    m = ms[i] else #outOfBounds -> 0;
+    rm = active.get(m) else #notFound -> Map();
+    // Modulus `0` encodes singleton `{residue}`; positive moduli check `x mod m`.
+    matched = if m == 0 { rm.contains(x) } else {
+      r = rem_positive(x, m) else #nonPositiveModulus -> -1;
+      rm.contains(r)
+    };
+    i' = i + 1;
+    hit' = matched;
+  }.hit
+}
+
+/// Activates all bounded entries whose `span.lo <= xb` and `span.hi >= xb`.
+/// ## Params
+/// - [entries]: pre-sorted bounded entries ascending by `span.lo`.
+/// - [e_idx]: current cursor into [entries].
+/// - [xb]: finite sweep coordinate `#finite(x)`.
+/// - [heap]: expiration min-heap.
+/// - [active]: active modulus-grouped counts.
+/// ## Returns
+/// Updated [EnterState].
+local sweep_enter(
+  entries: [SpanCongEntry],
+  e_idx: int,
+  xb: Bound,
+  heap: [HeapItem],
+  active: Map(int, Map(int, int)),
+) -> EnterState {
+  def_e = SpanCongEntry(span: IntSpan(lo: #negInf, hi: #negInf), cong: Congruence(modulus: 1, residue: 0));
+  // Enter every entry whose span starts at or before `xb`, in start order.
+  st = loop {
+    initial .idx = e_idx;
+    initial .h = heap;
+    initial .act = active;
+    while idx < entries.len;
+    e = entries[idx] else #outOfBounds -> def_e;
+    // Entries are sorted by start, so the first one past `xb` ends the scan.
+    if bound_gt(e.span.lo, xb) {
+      break;
+    } else {
+      // Only enqueue entries that still cover `xb` (`span.hi >= xb`).
+      if bound_ge(e.span.hi, xb) {
+        h' = heap_push(h, HeapItem(hi: e.span.hi, idx:));
+        act' = active_inc(act, e.cong.modulus, e.cong.residue);
+      };
+      idx' = idx + 1;
+    };
+  };
+  EnterState(heap: st.h, active: st.act, e_idx: st.idx)
+}
+
+/// Expires all active entries whose `span.hi < xb` from the min-heap and active map.
+/// ## Params
+/// - [entries]: pre-sorted bounded entries.
+/// - [xb]: finite sweep coordinate `#finite(x)`.
+/// - [heap]: expiration min-heap.
+/// - [active]: active modulus-grouped counts.
+/// ## Returns
+/// Updated [ExpireState].
+local sweep_expire(
+  entries: [SpanCongEntry],
+  xb: Bound,
+  heap: [HeapItem],
+  active: Map(int, Map(int, int)),
+) -> ExpireState {
+  def_h = HeapItem(hi: #negInf, idx: 0);
+  def_e = SpanCongEntry(span: IntSpan(lo: #negInf, hi: #negInf), cong: Congruence(modulus: 1, residue: 0));
+  // Pop the entries whose span ends before `xb`; the heap is ordered by span end.
+  st = loop {
+    initial .h = heap;
+    initial .act = active;
+    while h.len > 0;
+    top = h[0] else #outOfBounds -> def_h;
+    // The earliest-ending entry still covers `xb`, so every other entry does too.
+    if bound_ge(top.hi, xb) {
+      break;
+    } else {
+      popped = heap_pop(h);
+      e = entries[popped.item.idx] else #outOfBounds -> def_e;
+      h' = popped.heap;
+      act' = active_dec(act, e.cong.modulus, e.cong.residue);
+    };
+  };
+  ExpireState(heap: st.h, active: st.act)
+}
+
+/// Exact $O((P + B) \log(P + B))$ sorted sweep-line checking whether every integer in [sorted_uncovered] is
+/// covered by bounded [entries] (pre-sorted by `span.lo`).
+///
+/// Maintains active congruences grouped by modulus (`m -> residue -> active_count`) and expires ended spans
+/// via an iterative binary min-heap.
+///
+/// ## Params
+/// - [sorted_uncovered]: strictly ascending integers not yet covered by unbounded classes.
+/// - [entries]: bounded [SpanCongEntry] array pre-sorted by `span.lo`.
+///
+/// ## Returns
+/// `true` iff every element of [sorted_uncovered] is covered by at least one active entry.
+bounded_sweep_covers_all(sorted_uncovered: [int], entries: [SpanCongEntry]) -> bool {
+  if sorted_uncovered.len == 0 { true } else if entries.len == 0 { false } else {
+    // Sweep ascending points `x`, activating newly entered spans and expiring ended ones.
+    loop {
+      initial i = 0;
+      initial e_idx = 0;
+      initial heap: [HeapItem] = [];
+      initial active: Map(int, Map(int, int)) = Map();
+      initial .ok = true;
+      while i < sorted_uncovered.len && ok;
+      x = sorted_uncovered[i] else #outOfBounds -> 0;
+      xb: Bound = #finite(x);
+      ent = sweep_enter(entries, e_idx, xb, heap, active);
+      exp = sweep_expire(entries, xb, ent.heap, ent.active);
+      i' = i + 1;
+      e_idx' = ent.e_idx;
+      heap' = exp.heap;
+      active' = exp.active;
+      ok' = active_covers_x(exp.active, x);
+    }.ok
+  }
+}

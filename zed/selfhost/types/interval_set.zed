@@ -1,0 +1,468 @@
+//! Canonical sorted, strictly disjoint, non-adjacent closed `i64` interval sets ([ClosedInterval],
+//! [CanonicalIntervalSet]) (`design/04-01 §1.2`, `design/05-04 §5c`).
+//!
+//! Mirrors `crates/zed-types/src/interval_set.rs` (pure interval-set algebra and constants; arena
+//! extraction/reification lives in `interval_set_arena`, and dense-prefix splitting in `interval_set_dense`).
+//! Algebra runs in $O(K_1 + K_2)$, normalization in $O(K \log K)$, and membership in linear scan ($K \le 4$)
+//! or $O(\log K)$ binary search ($K > 4$).
+
+/// Non-empty closed `i64` interval $[lo, hi]$ with $lo \le hi$.
+/// ## Fields
+/// - [lo]: inclusive lower bound.
+/// - [hi]: inclusive upper bound.
+struct ClosedInterval { lo: int, hi: int }
+
+/// Raw `(lo, hi)` endpoint pair passed to [cis_from_raw_pairs].
+/// ## Fields
+/// - [lo]: inclusive lower bound candidate.
+/// - [hi]: inclusive upper bound candidate.
+struct IntPair { lo: int, hi: int }
+
+/// Bounding span summary `(lo_0, total_span)` returned by [cis_span].
+/// ## Fields
+/// - [lo]: minimum element `intervals[0].lo`.
+/// - [span]: exact integer span $hi_{K-1} - lo_0 + 1 \ge 1$.
+struct IntervalSpanInfo { lo: int, span: int }
+
+/// Canonical sorted, strictly disjoint, non-adjacent set of closed `i64` intervals.
+/// ## Fields
+/// - [intervals]: strictly ascending, non-adjacent `[ClosedInterval]` entries.
+struct CanonicalIntervalSet { intervals: [ClosedInterval] }
+
+/// Maximum total span ($hi - lo + 1$) eligible for a single-word 64-bit bitmask (`64`).
+bitmask64_max_span() -> int = 64;
+
+/// Maximum disjoint interval count eligible for inline linear checks (`4`).
+linear_max_intervals() -> int = 4;
+
+/// Maximum bounded span ($hi - lo + 1$) eligible for a `.rodata` compact bitset (`4096`).
+rodata_bitset_max_span() -> int = 4096;
+
+/// Minimum dense-prefix interval count before splitting off a sparse high tail (`3`).
+dense_prefix_min_intervals() -> int = 3;
+
+/// Minimum gap (`tail_lo - prefix_hi`) required to trigger a dense-prefix split (`64`).
+dense_prefix_min_gap() -> int = 64;
+
+/// Exact signed 64-bit minimum value `i64::MIN` ($-2^{63}$).
+i64_min() -> int = -9223372036854775807 - 1;
+
+/// Exact signed 64-bit maximum value `i64::MAX` ($2^{63} - 1$).
+i64_max() -> int = 9223372036854775807;
+
+/// Constructs closed $[lo, hi]$, returning `#none` if $lo > hi$.
+closed_interval_new(lo: int, hi: int) -> ClosedInterval | #none = if lo <= hi {
+  ClosedInterval(lo:, hi:)
+} else { #none };
+
+/// Constructs singleton $[val, val]$.
+closed_interval_singleton(val: int) -> ClosedInterval = ClosedInterval(lo: val, hi: val);
+
+/// Constructs closed $[lo, hi - 1]$ from half-open $[lo, hi)$, or `#none` when empty or `hi == i64_min()`.
+closed_interval_from_half_open(lo: int, hi: int) -> ClosedInterval | #none = if hi == i64_min() || lo >= hi {
+  #none
+} else { ClosedInterval(lo:, hi: hi - 1) };
+
+/// Returns `true` iff [x] lies inside $[iv.lo, iv.hi]$.
+closed_interval_contains(iv: ClosedInterval, x: int) -> bool = x >= iv.lo && x <= iv.hi;
+
+/// Exact integer cardinality $hi - lo + 1$ in $[1, 2^{64}]$.
+closed_interval_width_u128(iv: ClosedInterval) -> int = iv.hi - iv.lo + 1;
+
+/// Returns `true` iff [iv] covers $[\text{i64::MIN}, \text{i64::MAX}]$.
+closed_interval_is_universal(iv: ClosedInterval) -> bool = iv.lo == i64_min() && iv.hi == i64_max();
+
+/// Returns `true` iff sorted [iv] (`iv.lo <= next.lo`) and [next] overlap or touch.
+closed_interval_touches_or_overlaps(iv: ClosedInterval, next: ClosedInterval) -> bool = iv.hi == i64_max()
+  || iv.hi + 1 >= next.lo;
+
+/// Lexicographic ordering (`-1`, `0`, `1`) on [ClosedInterval] by `(lo, hi)`.
+closed_interval_cmp(a: ClosedInterval, b: ClosedInterval) -> int = if a.lo != b.lo then if a.lo
+  < b.lo then -1 else 1 else if a.hi != b.hi then if a.hi < b.hi then -1 else 1 else 0;
+
+/// Structural equality on [ClosedInterval].
+closed_interval_eq(a: ClosedInterval, b: ClosedInterval) -> bool = a.lo == b.lo && a.hi == b.hi;
+
+/// Appends [next] (`next.lo >= last.lo`) onto canonical [out], coalescing in place with RC=1.
+/// ## Params
+/// - [out]: canonical accumulator array.
+/// - [next]: next interval in ascending `lo` order.
+/// ## Returns
+/// Updated canonical interval array.
+local push_coalesced(out: [ClosedInterval], next: ClosedInterval) -> [ClosedInterval] {
+  n = out.len;
+  if n == 0 { out.push(next) } else {
+    last = out[n - 1] else #outOfBounds -> ClosedInterval(lo: 0, hi: 0);
+    if !closed_interval_touches_or_overlaps(last, next) { out.push(next) } else if next.hi > last.hi {
+      // Extend tail interval in place without keeping an RC=2 reference to `out`.
+      out.set(n - 1, ClosedInterval(lo: last.lo, hi: next.hi)) else #outOfBounds -> []
+    } else { out }
+  }
+}
+
+/// Merges two adjacent sorted runs `cur[start..mid]` and `cur[mid..end]` onto [out].
+/// ## Params
+/// - [cur]: source array.
+/// - [start]: left run start index.
+/// - [mid]: split index.
+/// - [end]: right run exclusive end index.
+/// - [out]: destination accumulator.
+/// ## Returns
+/// Extended merged array.
+local merge_ci_runs(
+  cur: [ClosedInterval],
+  start: int,
+  mid: int,
+  end: int,
+  out: [ClosedInterval],
+) -> [ClosedInterval] {
+  def_iv = ClosedInterval(lo: 0, hi: 0);
+  loop {
+    initial i = start;
+    initial j = mid;
+    initial .acc = out;
+    while i < mid || j < end;
+    vi = cur[i] else #outOfBounds -> def_iv;
+    vj = cur[j] else #outOfBounds -> def_iv;
+    // Take left element when right run is exhausted or `vi <= vj`.
+    if j >= end || i < mid && closed_interval_cmp(vi, vj) <= 0 {
+      i' = i + 1;
+      acc' = acc.push(vi);
+    } else {
+      j' = j + 1;
+      acc' = acc.push(vj);
+    };
+  }.acc
+}
+
+/// Bottom-up iterative merge sort for `[ClosedInterval]` in strict $O(K \log K)$.
+/// ## Params
+/// - [xs]: unsorted closed intervals.
+/// ## Returns
+/// Intervals sorted in ascending `(lo, hi)` order.
+local sort_closed_intervals(xs: [ClosedInterval]) -> [ClosedInterval] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    // Double run width `w = 1, 2, 4, ...` until a single sorted run covers `0..n`.
+    loop {
+      initial w = 1;
+      initial .cur = xs;
+      while w < n;
+      // One pass: merge each adjacent pair of width-`w` runs, left to right.
+      cur' = loop {
+        initial s = 0;
+        initial .out: [ClosedInterval] = [];
+        while s < n;
+        s' = min(s + w * 2, n);
+        out' = merge_ci_runs(cur, s, min(s + w, n), min(s + w * 2, n), out);
+      }.out;
+      w' = w * 2;
+    }.cur
+  }
+}
+
+/// Returns the empty interval set $\emptyset$.
+cis_empty() -> CanonicalIntervalSet = CanonicalIntervalSet(intervals: []);
+
+/// Returns the universal `i64` interval set $[\text{i64::MIN}, \text{i64::MAX}]$.
+cis_universal() -> CanonicalIntervalSet = CanonicalIntervalSet(
+  intervals: [ClosedInterval(lo: i64_min(), hi: i64_max())],
+);
+
+/// Constructs a singleton interval set $\{val\}$.
+cis_from_singleton(val: int) -> CanonicalIntervalSet = CanonicalIntervalSet(
+  intervals: [closed_interval_singleton(val)],
+);
+
+/// Constructs a single closed interval set $[lo, hi]$ (empty if $lo > hi$).
+cis_from_closed(lo: int, hi: int) -> CanonicalIntervalSet = match closed_interval_new(lo, hi) {
+  #none -> cis_empty(),
+  iv -> CanonicalIntervalSet(intervals: [iv]),
+};
+
+/// Constructs a single half-open interval set $[lo, hi)$ (empty if $lo \ge hi$).
+cis_from_half_open(lo: int, hi: int) -> CanonicalIntervalSet = match closed_interval_from_half_open(lo, hi) {
+  #none -> cis_empty(),
+  iv -> CanonicalIntervalSet(intervals: [iv]),
+};
+
+/// Normalizes an arbitrary array of [ClosedInterval]s in $O(K \log K)$ time.
+/// ## Params
+/// - [raw]: arbitrary closed intervals (invalid `lo > hi` entries are discarded).
+/// ## Returns
+/// Canonical sorted, disjoint, non-adjacent [CanonicalIntervalSet].
+cis_from_intervals(raw: [ClosedInterval]) -> CanonicalIntervalSet {
+  def_iv = ClosedInterval(lo: 0, hi: 0);
+  // Keep only valid non-empty intervals (`lo <= hi`) before sorting and coalescing.
+  valid = loop {
+    initial i = 0;
+    initial .acc: [ClosedInterval] = [];
+    while i < raw.len;
+    iv = raw[i] else #outOfBounds -> def_iv;
+    i' = i + 1;
+    acc' = if iv.lo <= iv.hi { acc.push(iv) } else { acc };
+  }.acc;
+  if valid.len <= 1 { CanonicalIntervalSet(intervals: valid) } else {
+    sorted = sort_closed_intervals(valid);
+    // Coalesce the sorted intervals left to right; overlapping or touching neighbors merge.
+    merged = loop {
+      initial i = 0;
+      initial .acc: [ClosedInterval] = [];
+      while i < sorted.len;
+      i' = i + 1;
+      acc' = push_coalesced(acc, sorted[i] else #outOfBounds -> def_iv);
+    }.acc;
+    CanonicalIntervalSet(intervals: merged)
+  }
+}
+
+/// Normalizes raw `(lo, hi)` [IntPair] ranges into a [CanonicalIntervalSet].
+cis_from_raw_pairs(pairs: [IntPair]) -> CanonicalIntervalSet {
+  def_p = IntPair(lo: 1, hi: 0);
+  // Keep only well-formed pairs (`lo <= hi`) as closed intervals.
+  raw = loop {
+    initial i = 0;
+    initial .acc: [ClosedInterval] = [];
+    while i < pairs.len;
+    p = pairs[i] else #outOfBounds -> def_p;
+    i' = i + 1;
+    acc' = if p.lo <= p.hi { acc.push(ClosedInterval(lo: p.lo, hi: p.hi)) } else { acc };
+  }.acc;
+  cis_from_intervals(raw)
+}
+
+/// Returns the canonical ascending disjoint intervals stored in [s].
+cis_intervals(s: CanonicalIntervalSet) -> [ClosedInterval] = s.intervals;
+
+/// Returns the number of disjoint coalesced intervals $K$ in [s].
+cis_interval_count(s: CanonicalIntervalSet) -> int = s.intervals.len;
+
+/// Returns `true` when [s] contains no integers ($K = 0$).
+cis_is_empty(s: CanonicalIntervalSet) -> bool = s.intervals.len == 0;
+
+/// Returns `true` when [s] covers every `i64` ($[\text{i64::MIN}, \text{i64::MAX}]$).
+cis_is_universal(s: CanonicalIntervalSet) -> bool = s.intervals.len == 1
+  && closed_interval_is_universal(s.intervals[0] else #outOfBounds -> ClosedInterval(lo: 0, hi: 0));
+
+/// Returns exact total integer cardinality $\sum_i (hi_i - lo_i + 1)$ across [s].
+/// ## Params
+/// - [s]: canonical interval set.
+/// ## Returns
+/// Exact integer count.
+cis_total_len(s: CanonicalIntervalSet) -> int {
+  def_iv = ClosedInterval(lo: 0, hi: 0);
+  // Sum the widths; the total can exceed the `i64` range, as with Rust's `u128`.
+  loop {
+    initial i = 0;
+    initial .tot = 0;
+    while i < s.intervals.len;
+    i' = i + 1;
+    tot' = tot + closed_interval_width_u128(s.intervals[i] else #outOfBounds -> def_iv);
+  }.tot
+}
+
+/// Returns `(lo_0, total_span)` where `total_span = hi_{K-1} - lo_0 + 1`, or `#none` when empty.
+/// ## Params
+/// - [s]: canonical interval set.
+/// ## Returns
+/// [IntervalSpanInfo] or `#none`.
+cis_span(s: CanonicalIntervalSet) -> IntervalSpanInfo | #none {
+  n = s.intervals.len;
+  if n == 0 { #none } else {
+    def_iv = ClosedInterval(lo: 0, hi: 0);
+    first = s.intervals[0] else #outOfBounds -> def_iv;
+    last = s.intervals[n - 1] else #outOfBounds -> def_iv;
+    IntervalSpanInfo(lo: first.lo, span: last.hi - first.lo + 1)
+  }
+}
+
+/// Structural equality comparison on [CanonicalIntervalSet].
+/// ## Params
+/// - [a]: first interval set.
+/// - [b]: second interval set.
+/// ## Returns
+/// `true` iff both sets have identical canonical intervals.
+cis_eq(a: CanonicalIntervalSet, b: CanonicalIntervalSet) -> bool {
+  if a.intervals.len != b.intervals.len { false } else {
+    def_iv = ClosedInterval(lo: 0, hi: 0);
+    // Compare interval by interval; `ok` stops the loop at the first mismatch.
+    loop {
+      initial i = 0;
+      initial .ok = true;
+      while i < a.intervals.len && ok;
+      ia = a.intervals[i] else #outOfBounds -> def_iv;
+      ib = b.intervals[i] else #outOfBounds -> def_iv;
+      i' = i + 1;
+      ok' = closed_interval_eq(ia, ib);
+    }.ok
+  }
+}
+
+/// Tests membership `x in s`: inline linear scan for $K \le 4$, binary search for $K > 4$.
+/// ## Params
+/// - [s]: canonical interval set.
+/// - [x]: query integer.
+/// ## Returns
+/// `true` iff some interval in [s] contains [x].
+cis_contains(s: CanonicalIntervalSet, x: int) -> bool {
+  n = s.intervals.len;
+  def_iv = ClosedInterval(lo: 0, hi: 0);
+  if n <= linear_max_intervals() {
+    // Inline linear scan matching LINEAR_MAX_INTERVALS = 4.
+    loop {
+      initial i = 0;
+      initial .found = false;
+      while i < n && !found;
+      i' = i + 1;
+      found' = closed_interval_contains(s.intervals[i] else #outOfBounds -> def_iv, x);
+    }.found
+  } else {
+    // Binary search for first interval with `iv.hi >= x`.
+    idx = loop {
+      initial .lo = 0;
+      initial hi = n;
+      while lo < hi;
+      mid = lo + (hi - lo) div 2;
+      if (s.intervals[mid] else #outOfBounds -> def_iv).hi < x {
+        lo' = mid + 1;
+      } else {
+        hi' = mid;
+      };
+    }.lo;
+    idx < n && closed_interval_contains(s.intervals[idx] else #outOfBounds -> def_iv, x)
+  }
+}
+
+/// Computes $a \cup b$ in strict $O(K_1 + K_2)$ two-pointer merge time.
+/// ## Params
+/// - [a]: first canonical interval set.
+/// - [b]: second canonical interval set.
+/// ## Returns
+/// Canonical union [CanonicalIntervalSet].
+cis_union(a: CanonicalIntervalSet, b: CanonicalIntervalSet) -> CanonicalIntervalSet {
+  def_iv = ClosedInterval(lo: 0, hi: 0);
+  // Two-pointer merge in ascending `lo` order, coalescing as each interval is appended.
+  out = loop {
+    initial i = 0;
+    initial j = 0;
+    initial .acc: [ClosedInterval] = [];
+    while i < a.intervals.len || j < b.intervals.len;
+    xa = a.intervals[i] else #outOfBounds -> def_iv;
+    yb = b.intervals[j] else #outOfBounds -> def_iv;
+    // Take from `a` when `b` is exhausted or `a`'s next interval starts no later than `b`'s.
+    if j >= b.intervals.len || i < a.intervals.len && xa.lo <= yb.lo {
+      i' = i + 1;
+      acc' = push_coalesced(acc, xa);
+    } else {
+      j' = j + 1;
+      acc' = push_coalesced(acc, yb);
+    };
+  }.acc;
+  CanonicalIntervalSet(intervals: out)
+}
+
+/// Computes $a \cap b$ in strict $O(K_1 + K_2)$ two-pointer sweep time.
+/// ## Params
+/// - [a]: first canonical interval set.
+/// - [b]: second canonical interval set.
+/// ## Returns
+/// Canonical intersection [CanonicalIntervalSet].
+cis_intersect(a: CanonicalIntervalSet, b: CanonicalIntervalSet) -> CanonicalIntervalSet {
+  def_iv = ClosedInterval(lo: 0, hi: 0);
+  // Two-pointer sweep emitting the overlap of the current pair of intervals.
+  out = loop {
+    initial i = 0;
+    initial j = 0;
+    initial .acc: [ClosedInterval] = [];
+    while i < a.intervals.len && j < b.intervals.len;
+    x = a.intervals[i] else #outOfBounds -> def_iv;
+    y = b.intervals[j] else #outOfBounds -> def_iv;
+    lo = max(x.lo, y.lo);
+    hi = min(x.hi, y.hi);
+    acc' = if lo <= hi { acc.push(ClosedInterval(lo:, hi:)) } else { acc };
+    // Advance the interval that ends first; the other may still overlap the next one.
+    if x.hi < y.hi {
+      i' = i + 1;
+    } else {
+      j' = j + 1;
+    };
+  }.acc;
+  CanonicalIntervalSet(intervals: out)
+}
+
+/// Carves overlapping subtrahend intervals `b[start..]` out of [iv], appending residuals onto [out].
+/// ## Params
+/// - [iv]: minuend closed interval.
+/// - [b]: sorted disjoint subtrahend intervals.
+/// - [start]: first index in [b] with `b[start].hi >= iv.lo`.
+/// - [out]: residual accumulator array.
+/// ## Returns
+/// Extended residual interval array.
+local diff_carve_one(
+  iv: ClosedInterval,
+  b: [ClosedInterval],
+  start: int,
+  out: [ClosedInterval],
+) -> [ClosedInterval] {
+  def_iv = ClosedInterval(lo: 0, hi: 0);
+  // Walk the subtrahend intervals that overlap `iv`, emitting the gaps between them.
+  st = loop {
+    initial k = start;
+    initial .cur_lo = iv.lo;
+    initial .exhausted = false;
+    initial .acc = out;
+    while k < b.len && !exhausted;
+    bk = b[k] else #outOfBounds -> def_iv;
+    // This subtrahend interval starts after `iv`, as do all later ones.
+    if bk.lo > iv.hi {
+      break;
+    } else {
+      // Emit uncovered prefix `[cur_lo, bk.lo - 1]` when `bk.lo > cur_lo`.
+      acc' = if bk.lo > cur_lo { acc.push(ClosedInterval(lo: cur_lo, hi: bk.lo - 1)) } else { acc };
+      // The rest of `iv` is covered; `i64_max()` also guards the `bk.hi + 1` step below.
+      if bk.hi >= iv.hi || bk.hi == i64_max() {
+        exhausted' = true;
+      } else {
+        cur_lo' = bk.hi + 1;
+        k' = k + 1;
+      };
+    };
+  };
+  // Emit the uncovered suffix of `iv`, if any.
+  if !st.exhausted && st.cur_lo <= iv.hi then st.acc.push(
+    ClosedInterval(lo: st.cur_lo, hi: iv.hi),
+  ) else st.acc
+}
+
+/// Computes $a \setminus b$ in strict $O(K_1 + K_2)$ two-pointer subtraction time.
+/// ## Params
+/// - [a]: minuend canonical interval set.
+/// - [b]: subtrahend canonical interval set.
+/// ## Returns
+/// Canonical difference [CanonicalIntervalSet].
+cis_diff(a: CanonicalIntervalSet, b: CanonicalIntervalSet) -> CanonicalIntervalSet {
+  if a.intervals.len == 0 || b.intervals.len == 0 { a } else {
+    def_iv = ClosedInterval(lo: 0, hi: 0);
+    out = loop {
+      initial i = 0;
+      initial j = 0;
+      initial .acc: [ClosedInterval] = [];
+      while i < a.intervals.len;
+      iv = a.intervals[i] else #outOfBounds -> def_iv;
+      // Advance `j` past subtrahend intervals ending strictly below `iv.lo`.
+      j2 = loop {
+        initial .idx = j;
+        while idx < b.intervals.len;
+        if (b.intervals[idx] else #outOfBounds -> def_iv).hi < iv.lo {
+          idx' = idx + 1;
+        } else {
+          break;
+        };
+      }.idx;
+      i' = i + 1;
+      j' = j2;
+      acc' = diff_carve_one(iv, b.intervals, j2, acc);
+    }.acc;
+    CanonicalIntervalSet(intervals: out)
+  }
+}

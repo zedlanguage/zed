@@ -1,0 +1,166 @@
+//! Canonical Boolean type-algebra operations (`union`, `inter`, `diff`, `neg`), float-interval arena
+//! constructors, and runtime representation queries.
+//!
+//! Mirrors `crates/zed-types/src/arena_ops.rs` and the repr/float convenience wrappers from
+//! `crates/zed-types/src/arena_repr.rs`.
+
+import types.arena_ctors.{arena_bf16_interval, arena_f16_interval, arena_f32_interval, arena_f64_interval};
+
+import types.arena_intern.{arena_neg, arena_try_neg};
+
+import types.arena_node.{ArenaId, ArenaIdRes, TypeArena, TypeId};
+
+import types.arena_ops_inter.{arena_inter};
+
+import types.arena_ops_union.{arena_diff, arena_union};
+
+import types.arena_repr.{arena_is_heap_rc, arena_is_unboxed_scalar, classify_type_repr};
+
+import types.carrier.{ValueRepr};
+
+import domains.float_interval.carrier.{FloatInterval};
+
+/// Fallibly constructs the semantic complement `!inner`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [inner]: operand handle.
+///
+/// ## Returns
+/// `#ok(ArenaId)` or `#err(TypeRefusal)`.
+ty_try_neg(arena: TypeArena, inner: TypeId) -> ArenaIdRes {
+  arena_try_neg(arena, inner)
+}
+
+/// Constructs the semantic complement `!inner`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [inner]: operand handle.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_neg(arena: TypeArena, inner: TypeId) -> ArenaId {
+  arena_neg(arena, inner)
+}
+
+/// Constructs the canonical union $T_0 \cup T_1 \cup \dots \cup T_{k-1}$.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [members]: operand handles.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_union(arena: TypeArena, members: [TypeId]) -> ArenaId {
+  arena_union(arena, members)
+}
+
+/// Constructs the canonical intersection $T_0 \cap T_1 \cap \dots \cap T_{k-1}$.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [members]: operand handles.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_inter(arena: TypeArena, members: [TypeId]) -> ArenaId {
+  arena_inter(arena, members)
+}
+
+/// Constructs the canonical set difference $A \setminus B$.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [lhs]: left operand handle $A$.
+/// - [rhs]: right operand handle $B$.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_diff(arena: TypeArena, lhs: TypeId, rhs: TypeId) -> ArenaId {
+  arena_diff(arena, lhs, rhs)
+}
+
+/// Interns an IEEE 754 `f16` interval type.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [iv]: `FloatInterval`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_f16_interval(arena: TypeArena, iv: FloatInterval) -> ArenaId {
+  arena_f16_interval(arena, iv)
+}
+
+/// Interns a `bf16` interval type.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [iv]: `FloatInterval`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_bf16_interval(arena: TypeArena, iv: FloatInterval) -> ArenaId {
+  arena_bf16_interval(arena, iv)
+}
+
+/// Interns an IEEE 754 `f32` interval type.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [iv]: `FloatInterval`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_f32_interval(arena: TypeArena, iv: FloatInterval) -> ArenaId {
+  arena_f32_interval(arena, iv)
+}
+
+/// Interns an IEEE 754 `f64` interval type.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [iv]: `FloatInterval`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_f64_interval(arena: TypeArena, iv: FloatInterval) -> ArenaId {
+  arena_f64_interval(arena, iv)
+}
+
+/// Classifies the runtime `ValueRepr` of [id].
+///
+/// ## Params
+/// - [arena]: owning `TypeArena`.
+/// - [id]: target handle.
+///
+/// ## Returns
+/// Runtime `ValueRepr`.
+ty_classify_repr(arena: TypeArena, id: TypeId) -> ValueRepr {
+  classify_type_repr(arena, id)
+}
+
+/// Returns `true` when [id] lowers to an unboxed machine scalar.
+///
+/// ## Params
+/// - [arena]: owning `TypeArena`.
+/// - [id]: target handle.
+///
+/// ## Returns
+/// `true` iff unboxed scalar.
+ty_is_unboxed_scalar(arena: TypeArena, id: TypeId) -> bool {
+  arena_is_unboxed_scalar(arena, id)
+}
+
+/// Returns `true` when [id] is a Perceus heap-RC reference.
+///
+/// ## Params
+/// - [arena]: owning `TypeArena`.
+/// - [id]: target handle.
+///
+/// ## Returns
+/// `true` iff heap RC.
+ty_is_heap_rc(arena: TypeArena, id: TypeId) -> bool {
+  arena_is_heap_rc(arena, id)
+}

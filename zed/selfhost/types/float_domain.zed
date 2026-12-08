@@ -1,0 +1,390 @@
+//! Unified IEEE 754 `totalOrder` floating-point interval domain across `f16`, `bf16`, `f32`, and `f64` (core
+//! descriptors, bijections, meet, subset, and canonical ordering).
+//!
+//! Mirrors the core definitions of `crates/zed-types/src/float_domain.rs`; multi-domain merge, difference,
+//! intersection, and endpoint formatting live in `types.float_domain_ops` to keep every file strictly
+//! `<= 500` LOC.
+
+import types.carrier.{Carrier};
+
+import domains.core_float_bits.{bits_total_order_key, kind_sign_bit};
+
+import domains.float_interval.{
+  fiv_closed,
+  fiv_empty,
+  fiv_eq,
+  fiv_is_empty,
+  fiv_is_subset_of,
+  fiv_meet,
+  fiv_nan_only,
+  fiv_top,
+};
+
+import domains.float_interval.carrier.{FloatInterval, cf_from_bits, cf_neg_inf, cf_pos_inf};
+
+/// Inclusive range of non-NaN IEEE 754 `totalOrder` keys.
+///
+/// ## Fields
+/// - [lo]: lowest key in the range.
+/// - [hi]: highest key in the range.
+struct KeyRange { lo: int, hi: int }
+
+/// IEEE floating-point precision format.
+///
+/// ## Variants
+/// - [#f16]: IEEE 754 binary16 (`f16`).
+/// - [#bf16]: IEEE bfloat16 (`bf16`).
+/// - [#f32]: IEEE 754 binary32 (`f32`).
+/// - [#f64]: IEEE 754 binary64 (`f64`).
+type FloatKind = #f16 | #bf16 | #f32 | #f64;
+
+/// Precision-tagged IEEE 754 `totalOrder` float interval (`f16`, `bf16`, `f32`, `f64`).
+///
+/// ## Fields
+/// - [kind]: float precision tag.
+/// - [iv]: canonical `domains` `FloatInterval` (bit-pattern endpoints, `may_nan`).
+struct FloatDomain { kind: FloatKind, iv: FloatInterval }
+
+/// Returns the disjoint `Carrier` for float precision [k].
+///
+/// ## Params
+/// - [k]: float precision kind.
+///
+/// ## Returns
+/// Matching float `Carrier`.
+float_kind_carrier(k: FloatKind) -> Carrier {
+  match k { #f16 -> #f16, #bf16 -> #bf16, #f32 -> #f32, #f64 -> #f64 }
+}
+
+/// Returns the Zed surface type name for float precision [k].
+///
+/// ## Params
+/// - [k]: float precision kind.
+///
+/// ## Returns
+/// `"f16"`, `"bf16"`, `"f32"`, or `"f64"`.
+float_kind_name(k: FloatKind) -> Utf8String {
+  match k { #f16 -> "f16", #bf16 -> "bf16", #f32 -> "f32", #f64 -> "f64" }
+}
+
+/// Returns the canonical total-order rank (`0..=3`) of [k].
+///
+/// ## Params
+/// - [k]: float precision kind.
+///
+/// ## Returns
+/// `0` for `#f16`, `1` for `#bf16`, `2` for `#f32`, `3` for `#f64`.
+float_kind_rank(k: FloatKind) -> int[0..=3] {
+  match k { #f16 -> 0, #bf16 -> 1, #f32 -> 2, #f64 -> 3 }
+}
+
+/// Returns `true` iff two [FloatKind] values represent the same format.
+///
+/// ## Params
+/// - [a]: first kind.
+/// - [b]: second kind.
+///
+/// ## Returns
+/// `true` when `float_kind_rank(a) == float_kind_rank(b)`.
+float_kind_eq(a: FloatKind, b: FloatKind) -> bool {
+  float_kind_rank(a) == float_kind_rank(b)
+}
+
+/// Returns the `-Inf` `totalOrder` key for float precision [k].
+///
+/// ## Params
+/// - [k]: float precision kind.
+///
+/// ## Returns
+/// Format-specific `-Inf` unsigned key.
+float_kind_neg_inf_key(k: FloatKind) -> int {
+  bits_total_order_key(k, cf_neg_inf(k).bits)
+}
+
+/// Returns the `+Inf` `totalOrder` key for float precision [k].
+///
+/// ## Params
+/// - [k]: float precision kind.
+///
+/// ## Returns
+/// Format-specific `+Inf` unsigned key.
+float_kind_pos_inf_key(k: FloatKind) -> int {
+  bits_total_order_key(k, cf_pos_inf(k).bits)
+}
+
+/// Returns the universal (top) [FloatDomain] `[-Inf, +Inf] | NaN` for [kind].
+///
+/// ## Params
+/// - [kind]: float precision kind.
+///
+/// ## Returns
+/// Top [FloatDomain].
+float_domain_top(kind: FloatKind) -> FloatDomain {
+  FloatDomain(kind:, iv: fiv_top(kind))
+}
+
+/// Returns the empty (bottom) [FloatDomain] for [kind].
+///
+/// ## Params
+/// - [kind]: float precision kind.
+///
+/// ## Returns
+/// Empty [FloatDomain].
+float_domain_empty(kind: FloatKind) -> FloatDomain {
+  FloatDomain(kind:, iv: fiv_empty(kind))
+}
+
+/// Returns the float precision tag of [d].
+///
+/// ## Params
+/// - [d]: float domain.
+///
+/// ## Returns
+/// `d.kind`.
+float_domain_kind(d: FloatDomain) -> FloatKind {
+  d.kind
+}
+
+/// Returns the disjoint `Carrier` corresponding to [d].
+///
+/// ## Params
+/// - [d]: float domain.
+///
+/// ## Returns
+/// Format's `Carrier`.
+float_domain_carrier(d: FloatDomain) -> Carrier {
+  float_kind_carrier(d.kind)
+}
+
+/// Returns `true` when [d] contains no values (not even `NaN`).
+///
+/// ## Params
+/// - [d]: float domain.
+///
+/// ## Returns
+/// `true` iff empty.
+float_domain_is_empty(d: FloatDomain) -> bool {
+  fiv_is_empty(d.iv)
+}
+
+/// Returns `true` when [d] equals `[-Inf, +Inf] | NaN`.
+///
+/// ## Params
+/// - [d]: float domain.
+///
+/// ## Returns
+/// `true` iff top for `d.kind`.
+float_domain_is_top(d: FloatDomain) -> bool {
+  float_domain_eq(d, float_domain_top(d.kind))
+}
+
+/// Returns `true` when `NaN` belongs to [d].
+///
+/// ## Params
+/// - [d]: float domain.
+///
+/// ## Returns
+/// `d.iv.may_nan`.
+float_domain_may_nan(d: FloatDomain) -> bool {
+  d.iv.may_nan
+}
+
+/// Returns the inclusive monotonic `totalOrder` `KeyRange` of [d]'s non-NaN bounds, or `#none`.
+///
+/// ## Params
+/// - [d]: float domain.
+///
+/// ## Returns
+/// `KeyRange` or `#none`.
+float_domain_key_range(d: FloatDomain) -> KeyRange | #none {
+  if d.iv.has_bounds {
+    KeyRange(lo: bits_total_order_key(d.kind, d.iv.lo_bits), hi: bits_total_order_key(d.kind, d.iv.hi_bits))
+  } else { #none }
+}
+
+/// Reconstructs a [FloatDomain] of [kind] from a monotonic `totalOrder` key range and `may_nan`.
+///
+/// ## Params
+/// - [kind]: float precision kind.
+/// - [range]: optional inclusive `KeyRange`.
+/// - [may_nan]: whether `NaN` is included.
+///
+/// ## Returns
+/// Canonical [FloatDomain].
+float_domain_from_key_range(kind: FloatKind, range: KeyRange | #none, may_nan: bool) -> FloatDomain {
+  iv = match range {
+    #none -> if may_nan { fiv_nan_only(kind) } else { fiv_empty(kind) },
+    r -> fiv_closed(
+      cf_from_bits(kind, key_to_bits(kind, r.lo)),
+      cf_from_bits(kind, key_to_bits(kind, r.hi)),
+      may_nan,
+    ),
+  };
+  FloatDomain(kind:, iv:)
+}
+
+/// Exact structural equality on [FloatDomain] values.
+///
+/// ## Params
+/// - [a]: first float domain.
+/// - [b]: second float domain.
+///
+/// ## Returns
+/// `true` iff precisions and intervals match identically.
+float_domain_eq(a: FloatDomain, b: FloatDomain) -> bool {
+  float_kind_eq(a.kind, b.kind) && fiv_eq(a.iv, b.iv)
+}
+
+/// Exact intersection $a \sqcap b$, returning `#none` if empty or precisions differ.
+///
+/// ## Params
+/// - [a]: first float domain.
+/// - [b]: second float domain.
+///
+/// ## Returns
+/// Non-empty intersected [FloatDomain] or `#none`.
+float_domain_meet(a: FloatDomain, b: FloatDomain) -> FloatDomain | #none {
+  if !float_kind_eq(a.kind, b.kind) { #none } else {
+    m = fiv_meet(a.iv, b.iv);
+    if fiv_is_empty(m) { #none } else { FloatDomain(kind: a.kind, iv: m) }
+  }
+}
+
+/// Returns `true` when $a \subseteq b$ (requiring identical precision).
+///
+/// ## Params
+/// - [a]: candidate subdomain.
+/// - [b]: candidate superdomain.
+///
+/// ## Returns
+/// `true` iff precisions match and every value of [a] belongs to [b].
+float_domain_is_subset_of(a: FloatDomain, b: FloatDomain) -> bool {
+  float_kind_eq(a.kind, b.kind) && fiv_is_subset_of(a.iv, b.iv)
+}
+
+/// Deterministic total ordering (`-1`, `0`, `1`) used by canonical type printing.
+///
+/// ## Params
+/// - [a]: first float domain.
+/// - [b]: second float domain.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+float_domain_cmp_canonical(a: FloatDomain, b: FloatDomain) -> int {
+  ra = float_kind_rank(a.kind);
+  rb = float_kind_rank(b.kind);
+  if ra != rb { if ra < rb { -1 } else { 1 } } else {
+    rc = match float_domain_key_range(a) {
+      #none -> match float_domain_key_range(b) { #none -> 0, _ -> -1 },
+      ka -> match float_domain_key_range(b) {
+        #none -> 1,
+        kb -> if ka.lo != kb.lo { if ka.lo < kb.lo { -1 } else { 1 } } else if ka.hi != kb.hi {
+          if ka.hi < kb.hi { -1 } else { 1 }
+        } else { 0 },
+      },
+    };
+    if rc != 0 { rc } else if a.iv.may_nan == b.iv.may_nan { 0 } else if !a.iv.may_nan { -1 } else { 1 }
+  }
+}
+
+/// Maps raw 64-bit IEEE `f64` bits to monotonic `totalOrder` key (`key(-0.0) + 1 == key(+0.0)`).
+///
+/// ## Params
+/// - [bits]: raw unsigned 64-bit IEEE `f64` representation.
+///
+/// ## Returns
+/// Monotonic unsigned 64-bit `totalOrder` key.
+f64_to_key(bits: int) -> int {
+  bits_total_order_key(#f64, bits)
+}
+
+/// Inverse of [f64_to_key].
+///
+/// ## Params
+/// - [key]: unsigned 64-bit `totalOrder` key.
+///
+/// ## Returns
+/// Raw unsigned 64-bit IEEE `f64` bits.
+key_to_f64(key: int) -> int {
+  key_to_bits(#f64, key)
+}
+
+/// Maps raw 32-bit IEEE `f32` bits to monotonic `totalOrder` key.
+///
+/// ## Params
+/// - [bits]: raw unsigned 32-bit IEEE `f32` representation.
+///
+/// ## Returns
+/// Monotonic unsigned 32-bit `totalOrder` key.
+f32_to_key(bits: int) -> int {
+  bits_total_order_key(#f32, bits)
+}
+
+/// Inverse of [f32_to_key].
+///
+/// ## Params
+/// - [key]: unsigned 32-bit `totalOrder` key.
+///
+/// ## Returns
+/// Raw unsigned 32-bit IEEE `f32` bits.
+key_to_f32(key: int) -> int {
+  key_to_bits(#f32, key)
+}
+
+/// Maps raw 16-bit IEEE `f16` bits to monotonic `totalOrder` key.
+///
+/// ## Params
+/// - [bits]: raw unsigned 16-bit IEEE `f16` representation.
+///
+/// ## Returns
+/// Monotonic unsigned 16-bit `totalOrder` key.
+f16_to_key(bits: int) -> int {
+  bits_total_order_key(#f16, bits)
+}
+
+/// Inverse of [f16_to_key].
+///
+/// ## Params
+/// - [key]: unsigned 16-bit `totalOrder` key.
+///
+/// ## Returns
+/// Raw unsigned 16-bit IEEE `f16` bits.
+key_to_f16(key: int) -> int {
+  key_to_bits(#f16, key)
+}
+
+/// Maps raw 16-bit `bf16` bits to monotonic `totalOrder` key.
+///
+/// ## Params
+/// - [bits]: raw unsigned 16-bit `bf16` representation.
+///
+/// ## Returns
+/// Monotonic unsigned 16-bit `totalOrder` key.
+bf16_to_key(bits: int) -> int {
+  bits_total_order_key(#bf16, bits)
+}
+
+/// Inverse of [bf16_to_key].
+///
+/// ## Params
+/// - [key]: unsigned 16-bit `totalOrder` key.
+///
+/// ## Returns
+/// Raw unsigned 16-bit `bf16` bits.
+key_to_bf16(key: int) -> int {
+  key_to_bits(#bf16, key)
+}
+
+/// Inverse of `bits_total_order_key`: maps a `totalOrder` key of [kind] back to its raw IEEE bit pattern.
+///
+/// ## Params
+/// - [kind]: float precision kind.
+/// - [key]: unsigned `totalOrder` key in $[0, 2^w)$.
+///
+/// ## Returns
+/// Raw IEEE bit pattern in $[0, 2^w)$.
+local key_to_bits(kind: FloatKind, key: int) -> int {
+  sign = kind_sign_bit(kind);
+  // Keys at or above the sign bit encode non-negative values; the rest are bit-inverted negatives.
+  if key >= sign { key - sign } else { 2 * sign - 1 - key }
+}

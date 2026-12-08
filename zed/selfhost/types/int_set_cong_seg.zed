@@ -1,0 +1,253 @@
+//! Uniform-segment congruence coverage solvers (`finite_only_progression_covered`,
+//! `bounded_union_bound_lt_total`, `divisor_chain_residual_covered`, `uniform_segment_covered`) for
+//! `types.int_set_cong`.
+//!
+//! Mirrors the segment-level decision procedures of `crates/zed-types/src/int_set_cong.rs` (lines 325–436)
+//! 1-to-1 so every `.zed` file stays well below the 500-LOC cap.
+
+import domains.congruence.{Congruence, cong_contains};
+
+import domains.core_num.{default_crt_max_bits, floor_div, rem_positive};
+
+import domains.core_rat.{rat_cmp, rat_one};
+
+import domains.finite_set.{FiniteSet};
+
+import domains.interval.{Interval};
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.error.{DomainRefusal, TypeRefusal, refusal_coprime_congruence_cover, refusal_from_domain};
+
+import types.int_set_index_math.{
+  ModResPair,
+  combined_density_lt_one_impl,
+  count_class_in_interval_impl,
+  divisor_chain_fresh_classes_impl,
+  is_divisor_chain_impl,
+  is_unbounded_impl,
+};
+
+/// Result of an exact integer-domain difference emptiness query.
+/// ## Variants
+/// - [#ok]: exact boolean emptiness result (`true` iff difference is empty).
+/// - [#err]: deterministic structural `TypeRefusal` on modulus overflow or coprime cover.
+type IntDiffRes = #ok(bool) | #err(TypeRefusal);
+
+/// Constructs the canonical `TypeRefusal` corresponding to `DomainRefusal::modulus_overflow`.
+/// ## Returns
+/// Wrapped `#domain(#modulusOverflow)` `TypeRefusal`.
+modulus_overflow_refusal() -> TypeRefusal {
+  refusal_from_domain(
+    DomainRefusal(
+      kind: #modulusOverflow,
+      reason: "combined congruence modulus exceeds "
+        ++ int_to_str(default_crt_max_bits())
+        ++ "-bit structural limit",
+      repair_hint: "use smaller or compatible congruence moduli",
+    ),
+  )
+}
+
+/// Binary-searches sorted [sorted] for the contiguous subslice of values in $[lo, hi]$.
+/// ## Params
+/// - [sorted]: strictly ascending integer slice (from `FiniteSet.elems`).
+/// - [lo]: inclusive lower bound.
+/// - [hi]: inclusive upper bound.
+/// ## Returns
+/// Subslice containing every element `x` in [sorted] with `lo <= x <= hi`.
+slice_in_range(sorted: [int], lo: int, hi: int) -> [int] {
+  n = sorted.len;
+  // First index with `sorted[i] >= lo`.
+  start = loop {
+    initial .l = 0;
+    initial r = n;
+    while l < r;
+    mid = l + (r - l) div 2;
+    if (sorted[mid] else #outOfBounds -> 0) < lo {
+      l' = mid + 1;
+    } else {
+      r' = mid;
+    };
+  }.l;
+  // First index with `sorted[i] > hi`.
+  end = loop {
+    initial .l = start;
+    initial r = n;
+    while l < r;
+    mid = l + (r - l) div 2;
+    if (sorted[mid] else #outOfBounds -> 0) <= hi {
+      l' = mid + 1;
+    } else {
+      r' = mid;
+    };
+  }.l;
+  sorted.slice(start, end)
+}
+
+/// Checks whether finite negative literals [neg_finite] alone cover the entire reduced progression
+/// `(iv, cong)`.
+/// ## Params
+/// - [iv]: reduced interval (finite endpoints snapped onto [cong]).
+/// - [cong]: progression congruence ($m \ge 1$).
+/// - [neg_finite]: sorted negative literal set.
+/// ## Returns
+/// `true` iff [iv] is finite and every progression point in `(iv, cong)` is in [neg_finite].
+finite_only_progression_covered(iv: Interval, cong: Congruence, neg_finite: FiniteSet) -> bool {
+  match iv {
+    #range(#finite(lo), #finite(hi)) -> {
+      in_range = slice_in_range(neg_finite.elems, lo, hi);
+      total = (floor_div(hi - lo, cong.modulus) else #divByZero -> 0) + 1;
+      if in_range.len < total { false } else {
+        // Count the literals that lie on the progression; every one of the `total` points must be present.
+        hits = loop {
+          initial i = 0;
+          initial .cnt = 0;
+          while i < in_range.len;
+          x = in_range[i] else #outOfBounds -> 0;
+          i' = i + 1;
+          cnt' = if cong_contains(cong, x) { cnt + 1 } else { cnt };
+        }.cnt;
+        hits >= total
+      }
+    },
+    _ -> false,
+  }
+}
+
+/// Exact bounded union-bound non-coverage witness: returns `true` iff the sum of per-class counts plus
+/// matching finite literals is strictly less than `total`.
+/// ## Params
+/// - [iv]: reduced interval.
+/// - [base]: base positive congruence.
+/// - [effective]: effective negative congruences (each a subset of [base]).
+/// - [neg_finite]: sorted negative literal set.
+/// ## Returns
+/// `true` when [iv] is finite and the union bound proves at least one point is uncovered.
+bounded_union_bound_lt_total(
+  iv: Interval,
+  base: Congruence,
+  effective: [Congruence],
+  neg_finite: FiniteSet,
+) -> bool {
+  match iv {
+    #range(#finite(lo), #finite(hi)) -> {
+      dc = Congruence(modulus: 1, residue: 0);
+      total = (floor_div(hi - lo, base.modulus) else #divByZero -> 0) + 1;
+      // Upper bound on the points the negative congruences can cover: the sum of their counts.
+      cong_sum = loop {
+        initial i = 0;
+        initial .acc = 0;
+        while i < effective.len;
+        c = effective[i] else #outOfBounds -> dc;
+        i' = i + 1;
+        acc' = acc + count_class_in_interval_impl(lo, hi, c.modulus, c.residue);
+      }.acc;
+      in_range = slice_in_range(neg_finite.elems, lo, hi);
+      // Add the negative literals on the progression, which may overlap the congruences.
+      fin_hits = loop {
+        initial i = 0;
+        initial .cnt = 0;
+        while i < in_range.len;
+        x = in_range[i] else #outOfBounds -> 0;
+        i' = i + 1;
+        cnt' = if cong_contains(base, x) { cnt + 1 } else { cnt };
+      }.cnt;
+      cong_sum + fin_hits < total
+    },
+    _ -> false,
+  }
+}
+
+/// Exact coverage decision for a divisor-chain effective congruence family plus finite negative literals
+/// [neg_finite] over reduced `(iv, base)`.
+/// ## Params
+/// - [iv]: reduced interval.
+/// - [base]: base positive congruence.
+/// - [effective]: divisor-chain effective negative congruences.
+/// - [neg_finite]: sorted negative literal set.
+/// ## Returns
+/// `true` iff every progression element of `(iv, base)` is covered.
+divisor_chain_residual_covered(
+  iv: Interval,
+  base: Congruence,
+  effective: [Congruence],
+  neg_finite: FiniteSet,
+) -> bool {
+  dc_res = divisor_chain_fresh_classes_impl(base, effective);
+  fully_covered = match rat_cmp(dc_res.covered_frac, rat_one()) { #lt -> false, #eq -> true, #gt -> true };
+  if fully_covered { true } else {
+    match iv {
+      #range(#finite(lo), #finite(hi)) -> {
+        total = (floor_div(hi - lo, base.modulus) else #divByZero -> 0) + 1;
+        dp = ModResPair(modulus: 1, residue: 0);
+        // Fresh divisor-chain classes are pairwise disjoint, so summing counts is exact.
+        cong_cov = loop {
+          initial i = 0;
+          initial .acc = 0;
+          while i < dc_res.fresh.len;
+          pr = dc_res.fresh[i] else #outOfBounds -> dp;
+          i' = i + 1;
+          acc' = acc + count_class_in_interval_impl(lo, hi, pr.modulus, pr.residue);
+        }.acc;
+        uncovered = total - cong_cov;
+        if uncovered <= 0 { true } else {
+          in_range = slice_in_range(neg_finite.elems, lo, hi);
+          if in_range.len < uncovered { false } else {
+            // Count finite literals in [base] that escape all divisor-chain classes.
+            fin_hits = loop {
+              initial i = 0;
+              initial .cnt = 0;
+              while i < in_range.len;
+              x = in_range[i] else #outOfBounds -> 0;
+              // A literal on the base progression escapes when no fresh divisor-chain class contains it.
+              escaped = cong_contains(base, x)
+                && !loop {
+                  initial j = 0;
+                  initial .hit = false;
+                  while j < dc_res.mods.len && !hit;
+                  m = dc_res.mods[j] else #outOfBounds -> 1;
+                  r = rem_positive(x, m) else #nonPositiveModulus -> -1;
+                  j' = j + 1;
+                  hit' = (dc_res.by_mod.get(m) else #notFound -> Map()).contains(r);
+                }.hit;
+              i' = i + 1;
+              cnt' = if escaped { cnt + 1 } else { cnt };
+            }.cnt;
+            fin_hits >= uncovered
+          }
+        }
+      },
+      _ -> false,
+    }
+  }
+}
+
+/// Decides coverage of a uniform reduced segment `(iv, cong)` under [full_effective] negative congruences and
+/// [neg_finite] literals, refusing deterministically only on coNP-complete non-dividing coprime covering
+/// systems with density $\ge 1$.
+/// ## Params
+/// - [iv]: reduced segment interval.
+/// - [cong]: base positive congruence.
+/// - [full_effective]: negative congruences active across the entire segment.
+/// - [neg_finite]: sorted negative literal set.
+/// ## Returns
+/// `#ok(bool)` when exact coverage is decided, or `#err(#coprimeCongruenceCover)`.
+uniform_segment_covered(
+  iv: Interval,
+  cong: Congruence,
+  full_effective: [Congruence],
+  neg_finite: FiniteSet,
+) -> IntDiffRes {
+  if full_effective.len == 0 {
+    #ok(finite_only_progression_covered(iv, cong, neg_finite))
+  } else if is_divisor_chain_impl(full_effective) {
+    #ok(divisor_chain_residual_covered(iv, cong, full_effective, neg_finite))
+  } else if finite_only_progression_covered(iv, cong, neg_finite) { #ok(true) } else if is_unbounded_impl(iv)
+    && combined_density_lt_one_impl(cong, full_effective) { #ok(false) } else if bounded_union_bound_lt_total(
+    iv,
+    cong,
+    full_effective,
+    neg_finite,
+  ) { #ok(false) } else { #err(refusal_coprime_congruence_cover(full_effective.len)) }
+}

@@ -1,0 +1,241 @@
+//! Complete table of the 24 normative prelude facets (`design/04-04 §2.3`–`§2.5`).
+//!
+//! Mirrors `crates/zed-types/src/facet/prelude.rs` 1-to-1 across all 24 prelude facet descriptors, their
+//! backing finite lattices, attachment target masks, removability flags (`units`, `order`, `names` only), and
+//! BLAKE3 content IDs.
+
+import types.facet.defs.{FacetDef, FacetDefInput, facet_def_from_validated};
+
+import types.facet.lattice.{
+  FiniteLattice,
+  lattice_chain_infallible,
+  lattice_flat_infallible,
+  lattice_trivial,
+};
+
+import types.facet.target.{
+  FacetTarget,
+  facet_target_decl,
+  facet_target_eval,
+  facet_target_function,
+  facet_target_port,
+  facet_target_type,
+  facet_target_union,
+  facet_target_value,
+};
+
+import types.facet.types.{FacetKind, PrintedForm, TransferClass, facet_kind_eq};
+
+/// Internal discriminant selecting the backing `FiniteLattice` of a prelude facet.
+///
+/// ## Variants
+/// - [#trivial]: 1-element trivial lattice `{ "top" }`.
+/// - [#taint]: 2-element chain `"clean" < "untrusted"`.
+/// - [#inexact]: 2-element chain `"exact" < "inexact"`.
+/// - [#precision]: 5-element chain `"exact" < "f64" < "f32" < "f16" < "unknown"`.
+/// - [#endian]: flat lattice `{ "little", "big" }` below `"any"`.
+/// - [#layout]: flat lattice `{ "rowMajor", "colMajor", "packed" }` below `"any"`.
+/// - [#evidenceFlag]: 2-element chain `"holds" < "unknown"`.
+local type PreludeLatticeKind = #trivial | #taint | #inexact | #precision | #endian | #layout | #evidenceFlag;
+
+/// Exact normative count of prelude facets in `design/04-04 §2.4` (`24`).
+///
+/// ## Returns
+/// Constant `24`.
+prelude_facet_count() -> int {
+  24
+}
+
+/// Constructs the backing `FiniteLattice` for a prelude facet row.
+///
+/// ## Params
+/// - [kind]: prelude lattice category.
+///
+/// ## Returns
+/// Validated `FiniteLattice` matching Rust `build_prelude_lattice`.
+local build_prelude_lattice(kind: PreludeLatticeKind) -> FiniteLattice {
+  match kind {
+    #trivial -> lattice_trivial("top"),
+    #taint -> lattice_chain_infallible(["clean", "untrusted"]),
+    #inexact -> lattice_chain_infallible(["exact", "inexact"]),
+    #precision -> lattice_chain_infallible(["exact", "f64", "f32", "f16", "unknown"]),
+    #endian -> lattice_flat_infallible(["little", "big"], "any"),
+    #layout -> lattice_flat_infallible(["rowMajor", "colMajor", "packed"], "any"),
+    #evidenceFlag -> lattice_chain_infallible(["holds", "unknown"]),
+  }
+}
+
+/// Helper forming the union of three `FacetTarget` masks.
+///
+/// ## Params
+/// - [a]: first target mask.
+/// - [b]: second target mask.
+/// - [c]: third target mask.
+///
+/// ## Returns
+/// Bitwise union `a | b | c`.
+local u3(a: FacetTarget, b: FacetTarget, c: FacetTarget) -> FacetTarget {
+  facet_target_union(facet_target_union(a, b), c)
+}
+
+/// Helper forming the union of four `FacetTarget` masks.
+///
+/// ## Params
+/// - [a]: first target mask.
+/// - [b]: second target mask.
+/// - [c]: third target mask.
+/// - [d]: fourth target mask.
+///
+/// ## Returns
+/// Bitwise union `a | b | c | d`.
+local u4(a: FacetTarget, b: FacetTarget, c: FacetTarget, d: FacetTarget) -> FacetTarget {
+  facet_target_union(u3(a, b, c), d)
+}
+
+/// Constructs one validated prelude `FacetDef` entry from row metadata.
+///
+/// ## Params
+/// - [name]: canonical prelude facet name.
+/// - [kind]: normative `FacetKind`.
+/// - [transfer_class]: propagation `TransferClass`.
+/// - [removable]: whether `without` removal is permitted.
+/// - [printed_form]: canonical `PrintedForm`.
+/// - [targets]: allowed `FacetTarget` bitmask.
+/// - [lat_kind]: backing lattice category.
+///
+/// ## Returns
+/// Content-addressed `FacetDef`.
+local mk_prelude(
+  name: Utf8String,
+  kind: FacetKind,
+  transfer_class: TransferClass,
+  removable: bool,
+  printed_form: PrintedForm,
+  targets: FacetTarget,
+  lat_kind: PreludeLatticeKind,
+) -> FacetDef {
+  facet_def_from_validated(
+    FacetDefInput(
+      name:,
+      kind:,
+      transfer_class:,
+      lattice: build_prelude_lattice(lat_kind),
+      has_holds: facet_kind_eq(kind, #evidence),
+      printed_form:,
+      targets:,
+      type_change: #identity,
+      removable:,
+      repeatable: false,
+    ),
+  )
+}
+
+/// Appends every element of [extra] onto [dst] in order.
+///
+/// ## Params
+/// - [dst]: destination facet array.
+/// - [extra]: facets to append.
+///
+/// ## Returns
+/// Concatenated `[FacetDef]` array.
+local append_defs(dst: [FacetDef], extra: [FacetDef]) -> [FacetDef] {
+  def_fallback = mk_prelude("", #hint, #evidenceHint, false, #with, facet_target_value(), #trivial);
+  // Append the definitions of `extra` in order.
+  loop {
+    initial i = 0;
+    initial .out = dst;
+    while i < extra.len;
+    item = extra[i] else #outOfBounds -> def_fallback;
+    i' = i + 1;
+    out' = out.push(item);
+  }.out
+}
+
+/// Builds the 8 Quantity (2), Flow (4), and Level (2) prelude facets.
+///
+/// ## Returns
+/// Ordered `[FacetDef]` slice for `units`..`names`.
+local prelude_group_qfl() -> [FacetDef] {
+  tv = facet_target_value();
+  tt = facet_target_type();
+  tf = facet_target_function();
+  tp = facet_target_port();
+  vt = facet_target_union(tv, tt);
+  [
+    // Quantity (2) — ONLY `units`, `names`, `order` set `removable: true` (§2.3.5).
+    mk_prelude("units", #semantic, #quantity, true, #with, vt, #trivial),
+    mk_prelude("assumedUnits", #semantic, #quantity, false, #with, tt, #trivial),
+    // Flow (4).
+    mk_prelude("taint", #semantic, #flow, false, #with, u4(tv, tt, tf, tp), #taint),
+    mk_prelude("inexact", #semantic, #flow, false, #with, vt, #inexact),
+    mk_prelude("precision", #semantic, #flow, false, #with, vt, #precision),
+    mk_prelude("mustConsume", #semantic, #flow, false, #with, u3(tv, tt, tp), #trivial),
+    // Level (2) — both `order` and `names` set `removable: true`.
+    mk_prelude("order", #semantic, #level, true, #with, vt, #trivial),
+    mk_prelude("names", #hint, #level, true, #with, vt, #trivial),
+  ]
+}
+
+/// Builds the 9 Representation (5) and Evidence (4) prelude facets.
+///
+/// ## Returns
+/// Ordered `[FacetDef]` slice for `reducer`..`injective`.
+local prelude_group_re() -> [FacetDef] {
+  tv = facet_target_value();
+  tt = facet_target_type();
+  tf = facet_target_function();
+  td = facet_target_decl();
+  vt = facet_target_union(tv, tt);
+  td_u = facet_target_union(tt, td);
+  vtd = u3(tv, tt, td);
+  fv = facet_target_union(tf, tv);
+  [
+    // Representation (5).
+    mk_prelude("reducer", #semantic, #representation, false, #with, vt, #trivial),
+    mk_prelude("bits", #semantic, #representation, false, #with, td_u, #trivial),
+    mk_prelude("endian", #semantic, #representation, false, #with, td_u, #endian),
+    mk_prelude("layout", #hint, #representation, false, #with, vtd, #layout),
+    mk_prelude("store", #hint, #representation, false, #with, vtd, #trivial),
+    // Evidence (4).
+    mk_prelude("associative", #evidence, #evidenceHint, false, #annotation, fv, #evidenceFlag),
+    mk_prelude("commutative", #evidence, #evidenceHint, false, #annotation, fv, #evidenceFlag),
+    mk_prelude("idempotent", #evidence, #evidenceHint, false, #annotation, fv, #evidenceFlag),
+    mk_prelude("injective", #evidence, #evidenceHint, false, #annotation, fv, #evidenceFlag),
+  ]
+}
+
+/// Builds the 7 Hint prelude facets (`cost`..`stack`).
+///
+/// ## Returns
+/// Ordered `[FacetDef]` slice for the 7 hint facets.
+local prelude_group_hints() -> [FacetDef] {
+  tv = facet_target_value();
+  tf = facet_target_function();
+  te = facet_target_eval();
+  td = facet_target_decl();
+  fe = facet_target_union(tf, te);
+  fd = facet_target_union(tf, td);
+  fed = u3(tf, te, td);
+  [
+    // Hints (7).
+    mk_prelude("cost", #hint, #evidenceHint, false, #annotation, fe, #trivial),
+    mk_prelude("fused", #hint, #evidenceHint, false, #annotation, u3(tf, te, tv), #trivial),
+    mk_prelude("memoized", #hint, #evidenceHint, false, #annotation, fd, #trivial),
+    mk_prelude("memoizationArena", #hint, #evidenceHint, false, #annotation, fed, #trivial),
+    mk_prelude("noalloc", #hint, #evidenceHint, false, #annotation, fe, #trivial),
+    mk_prelude("preallocated", #hint, #evidenceHint, false, #annotation, fe, #trivial),
+    mk_prelude("stack", #hint, #evidenceHint, false, #annotation, fed, #trivial),
+  ]
+}
+
+/// Constructs all 24 canonical prelude `FacetDef` entries (`design/04-04 §2.4`).
+///
+/// Preserves the exact order, lattice tables, targets, and BLAKE3 `FacetId`s of Rust `prelude_facet_defs()`.
+///
+/// ## Returns
+/// 24-element `[FacetDef]` array.
+prelude_facet_defs() -> [FacetDef] {
+  g1 = prelude_group_qfl();
+  g2 = append_defs(g1, prelude_group_re());
+  append_defs(g2, prelude_group_hints())
+}

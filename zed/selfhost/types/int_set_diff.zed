@@ -1,0 +1,57 @@
+//! Top-level integer-domain difference emptiness dispatcher ([int_diff_is_empty]) routing pure
+//! interval/finite-set queries to `pure_int_diff_is_empty` and congruence-bearing queries to
+//! `congruence_int_diff_is_empty`.
+//!
+//! Mirrors `crates/zed-types/src/int_set.rs::int_diff_is_empty` 1-to-1 while keeping the `types.int_set*`
+//! module dependency graph strictly acyclic.
+
+import domains.congruence.{Congruence, cong_is_top};
+
+import domains.product.{IntDomain};
+
+import types.error.{TypeRefusal};
+
+import types.int_set_cong.{congruence_int_diff_is_empty};
+
+import types.int_set_pure.{pure_int_diff_is_empty};
+
+/// Returns `true` iff every domain in [doms] has either top congruence ($\mathbb{Z}$) or an explicit finite
+/// set (requiring no modular congruence solver).
+/// ## Params
+/// - [doms]: slice of reduced integer domains.
+/// ## Returns
+/// `true` when all domains are pure interval or finite-set domains.
+local all_domains_no_cong(doms: [IntDomain]) -> bool {
+  def_d = IntDomain(interval: #empty, congruence: Congruence(modulus: 1, residue: 0), finite: #none);
+  // A domain carries no congruence constraint when its congruence is trivial or it lists literals.
+  loop {
+    initial i = 0;
+    initial .ok = true;
+    while i < doms.len && ok;
+    d = doms[i] else #outOfBounds -> def_d;
+    no_cong = cong_is_top(d.congruence) || match d.finite { #none -> false, _ -> true };
+    i' = i + 1;
+    ok' = no_cong;
+  }.ok
+}
+
+/// Exact $O((P + N) \log(P + N))$ emptiness decision for
+/// $(\bigcup \text{pos}) \setminus (\bigcup \text{neg})$ over `IntDomain`.
+///
+/// Dispatches pure interval/finite-set queries directly to `pure_int_diff_is_empty` and congruence-bearing
+/// queries to `congruence_int_diff_is_empty`. Returns `#err(TypeRefusal)` only when a CRT modulus exceeds
+/// 4096 bits or a negative disjunction forms a mutually non-dividing coprime covering system with density
+/// $\ge 1$.
+///
+/// ## Params
+/// - [pos]: positive `IntDomain` disjuncts.
+/// - [neg]: negative `IntDomain` disjuncts.
+///
+/// ## Returns
+/// `#ok(true)` if the difference is empty, `#ok(false)` if inhabited, or `#err(TypeRefusal)`.
+int_diff_is_empty(pos: [IntDomain], neg: [IntDomain]) -> #ok(bool) | #err(TypeRefusal) {
+  if pos.len == 0 { #ok(true) } else if neg.len == 0 { #ok(false) } else if all_domains_no_cong(pos)
+    && all_domains_no_cong(neg) { #ok(pure_int_diff_is_empty(pos, neg)) } else {
+    congruence_int_diff_is_empty(pos, neg)
+  }
+}

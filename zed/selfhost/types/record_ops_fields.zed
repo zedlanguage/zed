@@ -1,0 +1,326 @@
+//! Iterative guaranteed field-set queries (`record_fields`) over structural record types, unions,
+//! intersections, diffs, and unfolded `#mu` types.
+//!
+//! Mirrors `record_fields`, `union_inter_fields`, and `intersect_common_fields` from
+//! `crates/zed-types/src/record_ops.rs`.
+
+import types.arena_node.{RecordField, TypeArena, TypeId, arena_get, arena_unfolded_mu, type_id_eq};
+
+import types.arena_ops_inter.{arena_inter};
+
+import types.arena_ops_union.{arena_union};
+
+/// Output of [record_fields] threading the updated arena and optional field list.
+///
+/// ## Fields
+/// - [arena]: updated `TypeArena` after any field-type union/intersection interning.
+/// - [fields]: sorted guaranteed `[RecordField]` list, or `#none` if not a record type.
+struct RecordFieldsOut { arena: TypeArena, fields: [RecordField] | #none }
+
+/// Internal pair carrying `(arena, fields)` during sorted field-list merging.
+///
+/// ## Fields
+/// - [arena]: updated `TypeArena`.
+/// - [fields]: merged sorted `[RecordField]` array.
+local struct MergedFields { arena: TypeArena, fields: [RecordField] }
+
+/// Iterative work item for [record_fields].
+///
+/// ## Variants
+/// - [#enter]: inspect `TypeId` and schedule its sub-branches.
+/// - [#finishUnion]: intersect guaranteed field sets across `n` union arms.
+/// - [#finishInter]: union guaranteed field sets across `n` intersection arms.
+local type FieldsStep = #enter(TypeId) | #finishUnion(int) | #finishInter(int);
+
+/// Value stack entry holding either a guaranteed field list or `#none`.
+///
+/// ## Variants
+/// - [#some]: guaranteed sorted `[RecordField]` list.
+/// - [#none]: branch does not guarantee record fields.
+local type OptFields = #some([RecordField]) | #none;
+
+/// Merges two sorted field lists from an intersection, intersecting types on shared names.
+///
+/// Mirrors `crate::record_ops::union_inter_fields`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [a]: first sorted `[RecordField]` list.
+/// - [b]: second sorted `[RecordField]` list.
+///
+/// ## Returns
+/// [MergedFields] containing every field from [a] or [b], with $T_a \cap T_b$ on collisions.
+local union_inter_fields(arena: TypeArena, a: [RecordField], b: [RecordField]) -> MergedFields {
+  def_f = RecordField(name: 0, ty: TypeId(raw: 0));
+  empty_fs: [RecordField] = [];
+  // Standard two-pointer merge over strictly increasing field symbol IDs.
+  st = loop {
+    initial .ar = arena;
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [RecordField] = [];
+    while i < a.len && j < b.len;
+    af = a[i] else #outOfBounds -> def_f;
+    bf = b[j] else #outOfBounds -> def_f;
+    if af.name == bf.name {
+      r = arena_inter(ar, [af.ty, bf.ty]);
+      ar' = r.arena;
+      out' = out.push(RecordField(name: af.name, ty: r.id));
+      i' = i + 1;
+      j' = j + 1;
+    } else if af.name < bf.name {
+      out' = out.push(af);
+      i' = i + 1;
+    } else {
+      out' = out.push(bf);
+      j' = j + 1;
+    };
+  };
+  // Append whichever sorted tail remains after exhausting one operand.
+  tail_a = if st.i < a.len { a.slice(st.i, a.len) } else { empty_fs };
+  tail_b = if st.j < b.len { b.slice(st.j, b.len) } else { empty_fs };
+  MergedFields(arena: st.ar, fields: st.out ++ tail_a ++ tail_b)
+}
+
+/// Intersects two sorted field lists from a union, unioning types on common names.
+///
+/// Mirrors `crate::record_ops::intersect_common_fields`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [a]: first sorted `[RecordField]` list.
+/// - [b]: second sorted `[RecordField]` list.
+///
+/// ## Returns
+/// [MergedFields] containing only fields present in both [a] and [b], with $T_a \cup T_b$.
+local intersect_common_fields(arena: TypeArena, a: [RecordField], b: [RecordField]) -> MergedFields {
+  def_f = RecordField(name: 0, ty: TypeId(raw: 0));
+  // Two-pointer intersection emitting only fields guaranteed on both branches.
+  st = loop {
+    initial .ar = arena;
+    initial i = 0;
+    initial j = 0;
+    initial .out: [RecordField] = [];
+    while i < a.len && j < b.len;
+    af = a[i] else #outOfBounds -> def_f;
+    bf = b[j] else #outOfBounds -> def_f;
+    if af.name == bf.name {
+      r = arena_union(ar, [af.ty, bf.ty]);
+      ar' = r.arena;
+      out' = out.push(RecordField(name: af.name, ty: r.id));
+      i' = i + 1;
+      j' = j + 1;
+    } else if af.name < bf.name {
+      i' = i + 1;
+    } else {
+      j' = j + 1;
+    };
+  };
+  MergedFields(arena: st.ar, fields: st.out)
+}
+
+/// Pushes child `#enter` steps in reverse order so pops execute left-to-right.
+///
+/// ## Params
+/// - [work]: existing [FieldsStep] stack.
+/// - [arms]: child `TypeId` handles.
+///
+/// ## Returns
+/// Updated [FieldsStep] stack.
+local push_fields_enter_rev(work: [FieldsStep], arms: [TypeId]) -> [FieldsStep] {
+  def_id = TypeId(raw: 0);
+  // Push the arms last to first, so the first arm is popped and visited first.
+  loop {
+    initial idx = arms.len;
+    initial .out = work;
+    while idx > 0;
+    next_idx = idx - 1;
+    arm = arms[next_idx] else #outOfBounds -> def_id;
+    idx' = next_idx;
+    out' = out.push(#enter(arm));
+  }.out
+}
+
+/// Filters out `arena.never` branches from a union arm list.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [arms]: raw union arm handles.
+///
+/// ## Returns
+/// Live non-`never` `TypeId` array.
+local live_union_arms(arena: TypeArena, arms: [TypeId]) -> [TypeId] {
+  def_id = TypeId(raw: 0);
+  // Drop the arms equal to `never`; they hold no records.
+  loop {
+    initial i = 0;
+    initial .out: [TypeId] = [];
+    while i < arms.len;
+    a = arms[i] else #outOfBounds -> def_id;
+    i' = i + 1;
+    out' = if type_id_eq(a, arena.never) { out } else { out.push(a) };
+  }.out
+}
+
+/// Reduces `n` stacked union branch results into one [OptFields] result.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [slice]: branch [OptFields] results for each live union arm.
+///
+/// ## Returns
+/// Updated `(arena, result)` tuple.
+local finish_fields_union(arena: TypeArena, slice: [OptFields]) -> (TypeArena, OptFields) {
+  def_opt: OptFields = #none;
+  // Fold the branch field lists into the fields common to every branch.
+  st = loop {
+    initial .ar = arena;
+    initial i = 0;
+    initial .acc: OptFields = #none;
+    initial .ok = true;
+    while i < slice.len;
+    item = slice[i] else #outOfBounds -> def_opt;
+    i' = i + 1;
+    match item {
+      // A branch with no known field list makes the union's field list unknown.
+      #none -> {
+        ok' = false;
+      },
+      #some(fs) -> match acc {
+        #none -> {
+          acc' = #some(fs);
+        },
+        #some(prev) -> {
+          merged = intersect_common_fields(ar, prev, fs);
+          ar' = merged.arena;
+          acc' = #some(merged.fields);
+        },
+      },
+    };
+  };
+  (st.ar, if st.ok { st.acc } else { #none })
+}
+
+/// Reduces `n` stacked intersection branch results into one [OptFields] result.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [slice]: branch [OptFields] results for each intersection arm.
+///
+/// ## Returns
+/// Updated `(arena, result)` tuple.
+local finish_fields_inter(arena: TypeArena, slice: [OptFields]) -> (TypeArena, OptFields) {
+  def_opt: OptFields = #none;
+  // Fold the branch field lists into their union; unknown branches are skipped.
+  st = loop {
+    initial .ar = arena;
+    initial i = 0;
+    initial .acc: OptFields = #none;
+    while i < slice.len;
+    item = slice[i] else #outOfBounds -> def_opt;
+    match item {
+      #none -> {
+        i' = i + 1;
+      },
+      #some(fs) -> {
+        i' = i + 1;
+        match acc {
+          #none -> {
+            acc' = #some(fs);
+          },
+          #some(prev) -> {
+            merged = union_inter_fields(ar, prev, fs);
+            ar' = merged.arena;
+            acc' = #some(merged.fields);
+          },
+        };
+      },
+    };
+  };
+  (st.ar, st.acc)
+}
+
+/// Iteratively collects the sorted list of fields guaranteed on [root].
+///
+/// Returns `#none` if [root] is not a record (or union/intersection/diff of records). Mirrors
+/// `crate::record_ops::record_fields`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [root]: target `TypeId`.
+///
+/// ## Returns
+/// [RecordFieldsOut] with updated arena and guaranteed sorted fields or `#none`.
+record_fields(arena: TypeArena, root: TypeId) -> RecordFieldsOut {
+  def_step: FieldsStep = #enter(TypeId(raw: 0));
+  no_steps: [FieldsStep] = [];
+  def_opt: OptFields = #none;
+  // Iterative post-order traversal matching Rust's explicit work/value stacks.
+  st = loop {
+    initial .ar = arena;
+    initial work: [FieldsStep] = [#enter(root)];
+    initial .vals: [OptFields] = [];
+    while work.len > 0;
+    // Pop the top of the stack in O(1); `rem_w` is the stack without it.
+    (rem_w, step) = match work.pop() { #empty -> (no_steps, def_step), p -> p };
+    match step {
+      #enter(id) -> match arena_get(ar, id) {
+        #none -> {
+          work' = rem_w;
+          vals' = vals.push(#none);
+        },
+        #record(rec) -> {
+          work' = rem_w;
+          vals' = vals.push(#some(rec.fields));
+        },
+        #union(arms) -> {
+          live = live_union_arms(ar, arms);
+          if live.len == 0 {
+            work' = rem_w;
+            vals' = vals.push(#none);
+          } else {
+            work' = push_fields_enter_rev(rem_w.push(#finishUnion(live.len)), live);
+          };
+        },
+        #inter(arms) -> {
+          work' = push_fields_enter_rev(rem_w.push(#finishInter(arms.len)), arms);
+        },
+        #diff(lhs, _) -> {
+          work' = rem_w.push(#enter(lhs));
+        },
+        #mu(_, _) -> match arena_unfolded_mu(ar, id) {
+          #none -> {
+            work' = rem_w;
+            vals' = vals.push(#none);
+          },
+          unfolded -> {
+            work' = rem_w.push(#enter(unfolded));
+          },
+        },
+        _ -> {
+          work' = rem_w;
+          vals' = vals.push(#none);
+        },
+      },
+      #finishUnion(n) -> {
+        start = if vals.len >= n { vals.len - n } else { 0 };
+        (next_ar, res) = finish_fields_union(ar, vals.slice(start, vals.len));
+        ar' = next_ar;
+        work' = rem_w;
+        vals' = vals.slice(0, start).push(res);
+      },
+      #finishInter(n) -> {
+        start = if vals.len >= n { vals.len - n } else { 0 };
+        (next_ar, res) = finish_fields_inter(ar, vals.slice(start, vals.len));
+        ar' = next_ar;
+        work' = rem_w;
+        vals' = vals.slice(0, start).push(res);
+      },
+    };
+  };
+  top = if st.vals.len > 0 { st.vals[st.vals.len - 1] else #outOfBounds -> def_opt } else { #none };
+  match top {
+    #none -> RecordFieldsOut(arena: st.ar, fields: #none),
+    #some(fs) -> RecordFieldsOut(arena: st.ar, fields: fs),
+  }
+}

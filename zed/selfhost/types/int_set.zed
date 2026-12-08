@@ -1,0 +1,411 @@
+//! Exact integer-domain span algebra ($O(n \log n)$ span merging, two-pointer subtraction, coverage,
+//! binary-search membership, and canonical ordering).
+//!
+//! Mirrors `crates/zed-types/src/int_set.rs` (core span algebra, `cmp_int_domain`, and
+//! `pure_int_diff_is_empty`; full congruence-aware `int_diff_is_empty` delegates cleanly from
+//! `types.int_set_diff` to avoid circular imports).
+
+import domains.bound.{Bound, bound_cmp, bound_eq, bound_gt, bound_le, bound_lt};
+
+import domains.interval.{Interval, iv_closed};
+
+/// Non-empty closed integer span `[lo, hi]` with invariant `bound_le(lo, hi)`.
+///
+/// ## Fields
+/// - [lo]: inclusive lower `Bound`.
+/// - [hi]: inclusive upper `Bound`.
+struct IntSpan { lo: Bound, hi: Bound }
+
+/// Result of subtracting sorted negative spans from one base [IntSpan].
+///
+/// ## Fields
+/// - [out]: extended output residual spans.
+/// - [consumed]: count of leading negative spans completely exhausted (`hi <= base.hi`).
+local struct SubOneOut { out: [IntSpan], consumed: int }
+
+/// Converts a non-empty `Interval` into an [IntSpan], or `#none` when `#empty`.
+///
+/// ## Params
+/// - [iv]: input integer interval.
+///
+/// ## Returns
+/// [IntSpan] or `#none`.
+int_span_from_interval(iv: Interval) -> IntSpan | #none {
+  match iv { #empty -> #none, #range(lo, hi) -> IntSpan(lo:, hi:) }
+}
+
+/// Converts [sp] back into a canonical `Interval`.
+///
+/// ## Params
+/// - [sp]: non-empty integer span.
+///
+/// ## Returns
+/// Canonical `Interval`.
+int_span_to_interval(sp: IntSpan) -> Interval {
+  iv_closed(sp.lo, sp.hi)
+}
+
+/// Returns `true` when integer [x] lies inside `[sp.lo, sp.hi]`.
+///
+/// ## Params
+/// - [sp]: integer span.
+/// - [x]: integer value.
+///
+/// ## Returns
+/// `true` iff $sp.\text{lo} \le x \le sp.\text{hi}$.
+int_span_contains(sp: IntSpan, x: int) -> bool {
+  ge = match sp.lo { #negInf -> true, #posInf -> false, #finite(a) -> x >= a };
+  le = match sp.hi { #posInf -> true, #negInf -> false, #finite(b) -> x <= b };
+  ge && le
+}
+
+/// Lexicographic total order comparison on [IntSpan] (`-1`, `0`, or `1`).
+///
+/// ## Params
+/// - [a]: first span.
+/// - [b]: second span.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+int_span_cmp(a: IntSpan, b: IntSpan) -> int {
+  match bound_cmp(a.lo, b.lo) {
+    #lt -> -1,
+    #gt -> 1,
+    #eq -> match bound_cmp(a.hi, b.hi) { #lt -> -1, #eq -> 0, #gt -> 1 },
+  }
+}
+
+/// Structural equality on [IntSpan].
+///
+/// ## Params
+/// - [a]: first span.
+/// - [b]: second span.
+///
+/// ## Returns
+/// `true` iff both endpoints match.
+int_span_eq(a: IntSpan, b: IntSpan) -> bool {
+  bound_eq(a.lo, b.lo) && bound_eq(a.hi, b.hi)
+}
+
+/// Returns `true` when sorted spans `[_, hi1]` and `[lo2, _]` overlap or touch ($hi_1 + 1 \ge lo_2$).
+///
+/// ## Params
+/// - [hi1]: upper bound of the earlier span.
+/// - [lo2]: lower bound of the later span.
+///
+/// ## Returns
+/// `true` iff the two spans can be coalesced without a gap.
+bounds_adjacent_or_overlap(hi1: Bound, lo2: Bound) -> bool {
+  match hi1 {
+    #posInf -> true,
+    #negInf -> match lo2 { #negInf -> true, _ -> false },
+    #finite(a) -> match lo2 { #negInf -> true, #posInf -> false, #finite(b) -> a + 1 >= b },
+  }
+}
+
+/// Merges two adjacent sorted [IntSpan] runs onto [out].
+///
+/// ## Params
+/// - [cur]: source array.
+/// - [start]: left run start index.
+/// - [mid]: split index.
+/// - [end]: right run exclusive end index.
+/// - [out]: accumulator array.
+///
+/// ## Returns
+/// Extended array containing the merged sorted run.
+local merge_span_runs(cur: [IntSpan], start: int, mid: int, end: int, out: [IntSpan]) -> [IntSpan] {
+  def_s = IntSpan(lo: #negInf, hi: #negInf);
+  // Standard two-run merge of `cur[start..mid]` and `cur[mid..end]`, appended onto `acc`.
+  loop {
+    initial i = start;
+    initial j = mid;
+    initial .acc = out;
+    while i < mid || j < end;
+    // One run is exhausted: copy from the other.
+    if j >= end {
+      v = cur[i] else #outOfBounds -> def_s;
+      i' = i + 1;
+      acc' = acc.push(v);
+    } else if i >= mid {
+      v = cur[j] else #outOfBounds -> def_s;
+      j' = j + 1;
+      acc' = acc.push(v);
+    } else {
+      vi = cur[i] else #outOfBounds -> def_s;
+      vj = cur[j] else #outOfBounds -> def_s;
+      if int_span_cmp(vi, vj) <= 0 {
+        i' = i + 1;
+        acc' = acc.push(vi);
+      } else {
+        j' = j + 1;
+        acc' = acc.push(vj);
+      };
+    };
+  }.acc
+}
+
+/// Bottom-up iterative merge sort for `[IntSpan]` in $O(k \log k)$ time.
+///
+/// ## Params
+/// - [xs]: unsorted spans.
+///
+/// ## Returns
+/// Sorted spans in ascending `(lo, hi)` order.
+sort_int_spans(xs: [IntSpan]) -> [IntSpan] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    // Bottom-up merge sort: each pass merges adjacent runs of width `w`, then doubles `w`.
+    loop {
+      initial w = 1;
+      initial .cur = xs;
+      while w < n;
+      // One pass over the list, merging `[start, start + w)` with `[start + w, start + 2w)`.
+      next = loop {
+        initial start = 0;
+        initial .out: [IntSpan] = [];
+        while start < n;
+        mid = min(start + w, n);
+        end = min(start + w * 2, n);
+        start' = end;
+        out' = merge_span_runs(cur, start, mid, end, out);
+      }.out;
+      w' = w * 2;
+      cur' = next;
+    }.cur
+  }
+}
+
+/// Merges [spans] into canonical sorted disjoint non-adjacent spans in $O(k \log k)$.
+///
+/// ## Params
+/// - [spans]: arbitrary collection of non-empty [IntSpan]s.
+///
+/// ## Returns
+/// Canonical sorted, strictly separated `[IntSpan]`.
+merge_int_spans(spans: [IntSpan]) -> [IntSpan] {
+  if spans.len <= 1 { spans } else {
+    sorted = sort_int_spans(spans);
+    def_s = IntSpan(lo: #negInf, hi: #negInf);
+    first = sorted[0] else #outOfBounds -> def_s;
+    // Sweep the sorted spans, extending `cur` while the next span overlaps or touches it.
+    st = loop {
+      initial i = 1;
+      initial .cur = first;
+      initial .out: [IntSpan] = [];
+      while i < sorted.len;
+      nxt = sorted[i] else #outOfBounds -> def_s;
+      i' = i + 1;
+      if bounds_adjacent_or_overlap(cur.hi, nxt.lo) {
+        new_hi = if bound_gt(nxt.hi, cur.hi) { nxt.hi } else { cur.hi };
+        cur' = IntSpan(lo: cur.lo, hi: new_hi);
+      } else {
+        out' = out.push(cur);
+        cur' = nxt;
+      };
+    };
+    st.out.push(st.cur)
+  }
+}
+
+/// Exact $O(P + N)$ check that every merged positive span lies inside a merged negative span.
+///
+/// Because merged negative spans are strictly non-adjacent, a connected positive span is covered iff a single
+/// merged negative span contains it.
+///
+/// ## Params
+/// - [pos]: canonical merged positive spans.
+/// - [neg]: canonical merged negative spans.
+///
+/// ## Returns
+/// `true` iff $\bigcup \text{pos} \subseteq \bigcup \text{neg}$.
+spans_covered_by(pos: [IntSpan], neg: [IntSpan]) -> bool {
+  def_s = IntSpan(lo: #negInf, hi: #negInf);
+  // Spans are sorted and merged, so each `pos` span must lie inside a single `neg` span.
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .ok = true;
+    while i < pos.len && ok;
+    p = pos[i] else #outOfBounds -> def_s;
+    // Skip `neg` spans that end before `p` starts; `j` only moves forward across `pos`.
+    j2 = loop {
+      initial .k = j;
+      while k < neg.len;
+      nk = neg[k] else #outOfBounds -> def_s;
+      if bound_lt(nk.hi, p.lo) {
+        k' = k + 1;
+      } else {
+        break;
+      };
+    }.k;
+    if j2 >= neg.len {
+      ok' = false;
+    } else {
+      n = neg[j2] else #outOfBounds -> def_s;
+      if bound_gt(n.lo, p.lo) || bound_lt(n.hi, p.hi) {
+        ok' = false;
+      } else {
+        i' = i + 1;
+        j' = j2;
+      };
+    };
+  }.ok
+}
+
+/// Binary-searches sorted disjoint [spans] for the first index with `spans[i].hi >= target`.
+///
+/// ## Params
+/// - [spans]: canonical sorted disjoint spans.
+/// - [target]: lower-bound threshold.
+///
+/// ## Returns
+/// Partition index in `0..=spans.len`.
+spans_partition_hi_lt(spans: [IntSpan], target: Bound) -> int {
+  def_s = IntSpan(lo: #negInf, hi: #negInf);
+  // Binary search invariant: every index below `lo` has `hi < target`; every index at or above `hi` does not.
+  loop {
+    initial .lo = 0;
+    initial hi = spans.len;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    sp = spans[mid] else #outOfBounds -> def_s;
+    if bound_lt(sp.hi, target) {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo
+}
+
+/// Subtracts sorted disjoint `neg[start..]` from [base], appending residuals onto [out].
+///
+/// ## Params
+/// - [base]: positive span being carved.
+/// - [neg]: sorted disjoint negative spans.
+/// - [start]: starting index in [neg].
+/// - [out]: destination residual span buffer.
+///
+/// ## Returns
+/// [SubOneOut] holding updated [out] and count of exhausted negative spans.
+local subtract_one_span(base: IntSpan, neg: [IntSpan], start: int, out: [IntSpan]) -> SubOneOut {
+  def_s = IntSpan(lo: #negInf, hi: #negInf);
+  // Cut each overlapping `neg` span out of `base`, emitting the uncovered pieces left to right.
+  st = loop {
+    // `cur_lo`: start of the part of `base` not yet emitted or covered.
+    initial idx = start;
+    initial .cur_lo = base.lo;
+    initial .consumed = 0;
+    initial .done = false;
+    initial .acc = out;
+    while idx < neg.len && !done;
+    n = neg[idx] else #outOfBounds -> def_s;
+    if bound_gt(n.lo, base.hi) {
+      done' = true;
+    } else {
+      // Emit uncovered prefix `[cur_lo, n.lo - 1]` when `n.lo > cur_lo`.
+      acc1 = match n.lo {
+        #finite(n_lo) -> if bound_lt(cur_lo, n.lo) {
+          acc.push(IntSpan(lo: cur_lo, hi: #finite(n_lo - 1)))
+        } else { acc },
+        _ -> acc,
+      };
+      next_consumed = if bound_le(n.hi, base.hi) { idx - start + 1 } else { consumed };
+      match n.hi {
+        #posInf -> {
+          acc' = acc1;
+          consumed' = next_consumed;
+          cur_lo' = #posInf;
+          done' = true;
+        },
+        #finite(n_hi) -> {
+          nxt = #finite(n_hi + 1);
+          acc' = acc1;
+          consumed' = next_consumed;
+          cur_lo' = nxt;
+          if bound_gt(nxt, base.hi) {
+            done' = true;
+          } else {
+            idx' = idx + 1;
+          };
+        },
+        #negInf -> {
+          acc' = acc1;
+          consumed' = next_consumed;
+          idx' = idx + 1;
+        },
+      };
+    };
+  };
+  // Emit any surviving suffix `[cur_lo, base.hi]` when not completely covered by `+Inf`.
+  final_out = if !bound_eq(st.cur_lo, #posInf) && bound_le(st.cur_lo, base.hi) {
+    st.acc.push(IntSpan(lo: st.cur_lo, hi: base.hi))
+  } else { st.acc };
+  SubOneOut(out: final_out, consumed: st.consumed)
+}
+
+/// Subtracts sorted disjoint [neg] spans from [base] in $O(\log |\text{neg}| + \text{overlaps})$ time.
+///
+/// ## Params
+/// - [base]: base positive span.
+/// - [neg]: sorted disjoint negative spans.
+///
+/// ## Returns
+/// Residual disjoint spans representing $\text{base} \setminus \bigcup \text{neg}$.
+subtract_spans(base: IntSpan, neg: [IntSpan]) -> [IntSpan] {
+  start = spans_partition_hi_lt(neg, base.lo);
+  subtract_one_span(base, neg, start, []).out
+}
+
+/// Subtracts sorted disjoint [neg] spans from sorted disjoint [pos] spans in $O(|pos| + |neg|)$.
+///
+/// ## Params
+/// - [pos]: sorted disjoint positive spans.
+/// - [neg]: sorted disjoint negative spans.
+///
+/// ## Returns
+/// Residual disjoint spans representing $(\bigcup \text{pos}) \setminus (\bigcup \text{neg})$.
+subtract_spans_many(pos: [IntSpan], neg: [IntSpan]) -> [IntSpan] {
+  if pos.len == 0 || neg.len == 0 { pos } else {
+    def_s = IntSpan(lo: #negInf, hi: #negInf);
+    // Subtract the merged `neg` spans from each `pos` span, reusing the `neg` cursor `j` across `pos`.
+    loop {
+      initial i = 0;
+      initial j = 0;
+      initial .out: [IntSpan] = [];
+      while i < pos.len;
+      p = pos[i] else #outOfBounds -> def_s;
+      // Skip `neg` spans that end before `p` starts.
+      j2 = loop {
+        initial .k = j;
+        while k < neg.len;
+        nk = neg[k] else #outOfBounds -> def_s;
+        if bound_lt(nk.hi, p.lo) {
+          k' = k + 1;
+        } else {
+          break;
+        };
+      }.k;
+      res = subtract_one_span(p, neg, j2, out);
+      i' = i + 1;
+      j' = j2 + res.consumed;
+      out' = res.out;
+    }.out
+  }
+}
+
+/// Checks whether integer [x] belongs to any sorted disjoint span in $O(\log |\text{spans}|)$.
+///
+/// ## Params
+/// - [spans]: canonical sorted disjoint spans.
+/// - [x]: query integer.
+///
+/// ## Returns
+/// `true` iff `x` lies inside some span in [spans].
+spans_contain(spans: [IntSpan], x: int) -> bool {
+  idx = spans_partition_hi_lt(spans, #finite(x));
+  if idx < spans.len {
+    sp = spans[idx] else #outOfBounds -> IntSpan(lo: #negInf, hi: #negInf);
+    int_span_contains(sp, x)
+  } else { false }
+}

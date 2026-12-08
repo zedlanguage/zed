@@ -1,0 +1,247 @@
+//! Intersection accumulator ([InterAcc]) and record-field sorting helpers backing `types.arena_ops_inter`.
+//!
+//! Mirrors `InterAcc::{new, absorb, absorb_neg}` from `crates/zed-types/src/arena_ops.rs` and `O(F log F)`
+//! record-field sorting so `types.arena_ops_inter` stays well under the 500-LOC cap.
+
+import domains.core_num.{default_crt_max_bits};
+
+import domains.product.{IntDomain, idom_meet};
+
+import types.arena_node.{RecordField, RecordType, TypeArena, TypeId, arena_carriers, arena_get, type_id_eq};
+
+import types.carrier.{CarrierMask, carrier_mask, carrier_mask_eq, carrier_mask_intersects};
+
+import types.float_domain.{FloatDomain, float_domain_meet};
+
+/// Internal accumulator mirroring `crate::arena_ops::InterAcc`.
+///
+/// ## Fields
+/// - [bool_bits]: 2-bit remaining boolean mask (`3` initially).
+/// - [has_bool]: whether any boolean constraint was absorbed.
+/// - [int_acc]: accumulated integer domain intersection.
+/// - [float_acc]: accumulated float domain intersection.
+/// - [bare_atom]: accumulated bare atom tag symbol ID.
+/// - [payload_tag]: accumulated payload-carrying atom tag symbol ID.
+/// - [payload_parts]: accumulated payload type handles for [payload_tag].
+/// - [records]: accumulated structural `RecordType` constraints.
+/// - [rest]: remaining non-merged intersection operands.
+/// - [empty]: `true` when contradiction collapsed the intersection to `never`.
+struct InterAcc {
+  bool_bits: int,
+  has_bool: bool,
+  int_acc: IntDomain | #none,
+  float_acc: FloatDomain | #none,
+  bare_atom: int | #none,
+  payload_tag: int | #none,
+  payload_parts: [TypeId],
+  records: [RecordType],
+  rest: [TypeId],
+  empty: bool,
+}
+
+/// Initializes an empty [InterAcc].
+///
+/// ## Returns
+/// Fresh [InterAcc] (`bool_bits = 3`, `empty = false`).
+inter_acc_new() -> InterAcc {
+  InterAcc(
+    bool_bits: 3,
+    has_bool: false,
+    int_acc: #none,
+    float_acc: #none,
+    bare_atom: #none,
+    payload_tag: #none,
+    payload_parts: [],
+    records: [],
+    rest: [],
+    empty: false,
+  )
+}
+
+/// Absorbs one negated operand `#neg(inner)` into [acc], pruning carrier-disjoint negations.
+///
+/// Mirrors `InterAcc::absorb_neg`.
+///
+/// ## Params
+/// - [acc]: current accumulator.
+/// - [arena]: type arena.
+/// - [id]: handle of `#neg(inner)`.
+/// - [inner]: inner negated handle.
+/// - [pos_mask]: intersection of carriers across all positive operands.
+///
+/// ## Returns
+/// Updated [InterAcc].
+local inter_absorb_neg(
+  acc: InterAcc,
+  arena: TypeArena,
+  id: TypeId,
+  inner: TypeId,
+  pos_mask: CarrierMask,
+) -> InterAcc {
+  if !carrier_mask_intersects(arena_carriers(arena, inner), pos_mask) { acc } else if carrier_mask_eq(
+    pos_mask,
+    carrier_mask(#bool),
+  ) {
+    match arena_get(arena, inner) {
+      #boolLit(b) -> acc with { has_bool = true, bool_bits = bitAnd(acc.bool_bits, if b { 1 } else { 2 }) },
+      _ -> acc with { rest = acc.rest.push(id) },
+    }
+  } else { acc with { rest = acc.rest.push(id) } }
+}
+
+/// Absorbs one flattened intersection operand [id] into [acc].
+///
+/// Mirrors `InterAcc::absorb`.
+///
+/// ## Params
+/// - [acc]: current accumulator.
+/// - [arena]: type arena.
+/// - [id]: operand handle.
+/// - [pos_mask]: positive-operand carrier intersection mask.
+///
+/// ## Returns
+/// Updated [InterAcc] (with `empty = true` on contradiction).
+inter_absorb(acc: InterAcc, arena: TypeArena, id: TypeId, pos_mask: CarrierMask) -> InterAcc {
+  match arena_get(arena, id) {
+    #none -> acc,
+    #bool -> acc with { has_bool = true },
+    #boolLit(b) -> acc with { has_bool = true, bool_bits = bitAnd(acc.bool_bits, if b { 2 } else { 1 }) },
+    #int(dom) -> match acc.int_acc {
+      #none -> acc with { int_acc = dom },
+      prev -> match idom_meet(prev, dom, default_crt_max_bits()) {
+        #some(m) -> acc with { int_acc = m },
+        #none -> acc with { empty = true },
+        #refusal(_) -> acc with { rest = acc.rest.push(id) },
+      },
+    },
+    #float(fd) -> match acc.float_acc {
+      #none -> acc with { float_acc = fd },
+      prev -> match float_domain_meet(prev, fd) {
+        #none -> acc with { empty = true },
+        m -> acc with { float_acc = m },
+      },
+    },
+    #atom(sym) -> {
+      conflict = match acc.payload_tag {
+        #none -> match acc.bare_atom { #none -> false, prev -> prev != sym },
+        _ -> true,
+      };
+      if conflict { acc with { empty = true } } else { acc with { bare_atom = sym } }
+    },
+    #atomPayload(tag, payload) -> {
+      conflict = match acc.bare_atom {
+        #none -> match acc.payload_tag { #none -> false, prev -> prev != tag },
+        _ -> true,
+      };
+      if conflict { acc with { empty = true } } else {
+        acc with { payload_tag = tag, payload_parts = acc.payload_parts.push(payload) }
+      }
+    },
+    #anyAtom -> {
+      has_spec = match acc.bare_atom {
+        #none -> match acc.payload_tag { #none -> false, _ -> true },
+        _ -> true,
+      };
+      if has_spec { acc } else { acc with { rest = acc.rest.push(id) } }
+    },
+    #record(rec) -> acc with { records = acc.records.push(rec) },
+    #neg(inner) -> inter_absorb_neg(acc, arena, id, inner, pos_mask),
+    _ -> acc with { rest = acc.rest.push(id) },
+  }
+}
+
+/// Drops every occurrence of [target] from [xs].
+///
+/// ## Params
+/// - [xs]: source handle array.
+/// - [target]: handle to exclude.
+///
+/// ## Returns
+/// Filtered `[TypeId]`.
+retain_without_id(xs: [TypeId], target: TypeId) -> [TypeId] {
+  def_id = TypeId(raw: 0);
+  // Copy every id except those equal to `target`.
+  loop {
+    initial i = 0;
+    initial .out: [TypeId] = [];
+    while i < xs.len;
+    el = xs[i] else #outOfBounds -> def_id;
+    i' = i + 1;
+    out' = if type_id_eq(el, target) { out } else { out.push(el) };
+  }.out
+}
+
+/// Merges two adjacent sorted `[RecordField]` runs by ascending `name` onto [out].
+///
+/// ## Params
+/// - [cur]: source array.
+/// - [start]: left run start index.
+/// - [mid]: split index.
+/// - [end]: right run exclusive end index.
+/// - [out]: accumulator array.
+///
+/// ## Returns
+/// Extended array with the merged run.
+local merge_rf_runs(cur: [RecordField], start: int, mid: int, end: int, out: [RecordField]) -> [RecordField] {
+  def_f = RecordField(name: 0, ty: TypeId(raw: 0));
+  // Two-pointer merge of the sorted runs `cur[start..mid]` and `cur[mid..end]` by field name.
+  loop {
+    initial i = start;
+    initial j = mid;
+    initial .acc = out;
+    while i < mid || j < end;
+    // Right run exhausted: copy from the left run.
+    if j >= end {
+      f = cur[i] else #outOfBounds -> def_f;
+      i' = i + 1;
+      acc' = acc.push(f);
+      // Left run exhausted: copy from the right run.
+    } else if i >= mid {
+      f = cur[j] else #outOfBounds -> def_f;
+      j' = j + 1;
+      acc' = acc.push(f);
+    } else {
+      fi = cur[i] else #outOfBounds -> def_f;
+      fj = cur[j] else #outOfBounds -> def_f;
+      // Ties take the left field first, which keeps the sort stable.
+      if fi.name <= fj.name {
+        i' = i + 1;
+        acc' = acc.push(fi);
+      } else {
+        j' = j + 1;
+        acc' = acc.push(fj);
+      };
+    };
+  }.acc
+}
+
+/// Bottom-up iterative merge sort for `[RecordField]` by ascending `name` in $O(F \log F)$.
+///
+/// ## Params
+/// - [xs]: unsorted field entries.
+///
+/// ## Returns
+/// Sorted `[RecordField]`.
+sort_record_fields(xs: [RecordField]) -> [RecordField] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    // Bottom-up merge sort: each pass doubles the sorted run width `w`.
+    loop {
+      initial w = 1;
+      initial .cur = xs;
+      while w < n;
+      // One pass: merge each adjacent pair of width-`w` runs, left to right.
+      next = loop {
+        initial start = 0;
+        initial .out: [RecordField] = [];
+        while start < n;
+        mid = min(start + w, n);
+        end = min(start + w * 2, n);
+        start' = end;
+        out' = merge_rf_runs(cur, start, mid, end, out);
+      }.out;
+      w' = w * 2;
+      cur' = next;
+    }.cur
+  }
+}

@@ -1,0 +1,143 @@
+//! Positive and negative domain partitioning for the congruence-aware integer difference solver.
+//!
+//! Mirrors the `pos`/`neg` collection loops of `congruence_int_diff_is_empty` in
+//! `crates/zed-types/src/int_set_cong.rs`: negative domains split into pure spans, one finite set, and a
+//! `NegCongIndex`; positive domains split into finite literals and spans grouped by exact congruence.
+
+import domains.congruence.{Congruence, cong_is_top};
+
+import domains.finite_set.{FiniteSet, fs_from_vec};
+
+import domains.product.{IntDomain};
+
+import types.int_set.{IntSpan, int_span_from_interval, merge_int_spans};
+
+import types.int_set_index.{NegCongIndex, neg_cong_index_build};
+
+/// Grouped positive spans sharing one exact `Congruence`.
+/// ## Fields
+/// - `cong`: positive congruence.
+/// - [spans]: collected unmerged positive spans for `cong`.
+struct PosCongGroup { cong: Congruence, spans: [IntSpan] }
+
+/// Collected positive finite literals and grouped non-finite positive domains.
+/// ## Fields
+/// - [finite_elems]: all positive finite set elements (unsorted).
+/// - [groups]: positive spans grouped by exact congruence.
+struct PosCollected { finite_elems: [int], groups: [PosCongGroup] }
+
+/// Partitioned negative domain buckets for `congruence_int_diff_is_empty`.
+/// ## Fields
+/// - [pure_spans]: canonical merged pure-interval negative spans.
+/// - [finite]: canonical sorted negative `FiniteSet`.
+/// - [index]: indexed negative congruence lookup structure.
+struct NegPartition { pure_spans: [IntSpan], finite: FiniteSet, index: NegCongIndex }
+
+/// Appends every element of [extra] onto [base] (`O(|extra|)`).
+local push_all_ints(base: [int], extra: [int]) -> [int] {
+  // Append the elements of `extra` in order.
+  loop {
+    initial j = 0;
+    initial .acc = base;
+    while j < extra.len;
+    j' = j + 1;
+    acc' = acc.push(extra[j] else #outOfBounds -> 0);
+  }.acc
+}
+
+/// Partitions negative domains into merged pure spans, finite set, and `NegCongIndex`.
+/// ## Params
+/// - [neg]: negative integer domains.
+/// ## Returns
+/// Populated [NegPartition].
+partition_neg_domains(neg: [IntDomain]) -> NegPartition {
+  def_d = IntDomain(interval: #empty, congruence: Congruence(modulus: 1, residue: 0), finite: #none);
+  // Sort each negative domain into pure spans, literals, or congruence domains.
+  st = loop {
+    initial i = 0;
+    initial .pure_sps: [IntSpan] = [];
+    initial .fin: [int] = [];
+    initial .congs: [IntDomain] = [];
+    while i < neg.len;
+    d = neg[i] else #outOfBounds -> def_d;
+    match d.finite {
+      // No literals and a trivial congruence: a pure span (empty intervals are dropped).
+      #none -> if cong_is_top(d.congruence) {
+        match int_span_from_interval(d.interval) {
+          #none -> {
+            i' = i + 1;
+          },
+          sp -> {
+            pure_sps' = pure_sps.push(sp);
+            i' = i + 1;
+          },
+        };
+      } else {
+        congs' = congs.push(d);
+        i' = i + 1;
+      },
+      #some(s) -> {
+        fin' = push_all_ints(fin, s.elems);
+        i' = i + 1;
+      },
+    };
+  };
+  NegPartition(
+    pure_spans: merge_int_spans(st.pure_sps),
+    finite: fs_from_vec(st.fin),
+    index: neg_cong_index_build(st.congs),
+  )
+}
+
+/// Collects positive finite elements and groups positive interval/congruence domains.
+/// ## Params
+/// - [pos]: positive integer domains.
+/// ## Returns
+/// [PosCollected] containing positive finite literals and grouped spans.
+collect_pos_domains(pos: [IntDomain]) -> PosCollected {
+  def_d = IntDomain(interval: #empty, congruence: Congruence(modulus: 1, residue: 0), finite: #none);
+  empty_sps: [IntSpan] = [];
+  // Gather positive literals and group positive spans by exact congruence.
+  st = loop {
+    initial i = 0;
+    initial .fin: [int] = [];
+    initial .by_c: Map(int, Map(int, [IntSpan])) = Map();
+    initial .ord: [Congruence] = [];
+    while i < pos.len;
+    p = pos[i] else #outOfBounds -> def_d;
+    match p.finite {
+      #none -> match int_span_from_interval(p.interval) {
+        #none -> {
+          i' = i + 1;
+        },
+        sp -> {
+          c = p.congruence;
+          // `by_c` maps modulus, then residue, to spans; `ord` keeps congruences in first-seen order.
+          rm = by_c.get(c.modulus) else #notFound -> Map();
+          has_r = rm.contains(c.residue);
+          prev: [IntSpan] = rm.get(c.residue) else #notFound -> empty_sps;
+          by_c' = by_c.set(c.modulus, rm.set(c.residue, prev.push(sp)));
+          ord' = if has_r { ord } else { ord.push(c) };
+          i' = i + 1;
+        },
+      },
+      #some(s) -> {
+        fin' = push_all_ints(fin, s.elems);
+        i' = i + 1;
+      },
+    };
+  };
+  dc = Congruence(modulus: 1, residue: 0);
+  // Emit one group per congruence, in first-seen order.
+  groups = loop {
+    initial i = 0;
+    initial .acc: [PosCongGroup] = [];
+    while i < st.ord.len;
+    c = st.ord[i] else #outOfBounds -> dc;
+    rm = st.by_c.get(c.modulus) else #notFound -> Map();
+    sps: [IntSpan] = rm.get(c.residue) else #notFound -> empty_sps;
+    i' = i + 1;
+    acc' = acc.push(PosCongGroup(cong: c, spans: sps));
+  }.acc;
+  PosCollected(finite_elems: st.fin, groups:)
+}

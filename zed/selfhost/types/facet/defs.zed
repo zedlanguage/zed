@@ -1,0 +1,429 @@
+//! Canonical content-addressed `Facet(E, V)` and `Reduction(E, R, V)` descriptors (`design/04-04 §2.2`).
+//!
+//! Mirrors `crates/zed-types/src/facet/defs.rs` 1-to-1, enforcing all structural invariants at construction
+//! time and producing bit-for-bit identical domain-separated BLAKE3 `FacetId` (`"zed.facet.def.v1"`) and
+//! `ReductionId` (`"zed.facet.reduction.v1"`).
+
+import hash.hasher.{FramedHasher, hasher_with_domain};
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.facet.error.{FacetError, InvalidHoldsErr, ReductionDomainMismatchErr};
+
+import types.facet.lattice.{FiniteLattice};
+
+import types.facet.lattice_hash.{lattice_eq, lattice_write_canonical_hash};
+
+import types.facet.lattice_verify.{lattice_verify_laws};
+
+import types.facet.target.{FacetTarget, facet_target_bits, facet_target_eq, facet_target_is_empty};
+
+import types.facet.types.{
+  FacetId,
+  FacetKind,
+  PrintedForm,
+  ReductionId,
+  TransferClass,
+  facet_id_eq,
+  facet_kind_enters_value_equality,
+  facet_kind_eq,
+  facet_kind_tag,
+  printed_form_eq,
+  printed_form_tag,
+  reduction_id_eq,
+  transfer_class_eq,
+  transfer_class_tag,
+};
+
+/// Result-type transformation applied by an evaluation-attached facet (`design/04-04 §2.3.1`).
+///
+/// ## Variants
+/// - [#identity]: identity transformation `t -> t` (default).
+/// - [#unionAtom]: unions a failure/effect atom onto the result type (e.g. `@timeout(d)`).
+type TypeChangeKind = #identity | #unionAtom(Utf8String);
+
+/// Construction input for [facet_def_new].
+///
+/// ## Fields
+/// - [name]: canonical facet name (e.g. `"units"`, `"taint"`, `"parity"`).
+/// - [kind]: normative `FacetKind` (`#semantic`, `#evidence`, or `#hint`).
+/// - [transfer_class]: propagation `TransferClass` (`design/04-04 §2.5`).
+/// - [lattice]: backing `FiniteLattice` `Lattice(E)`.
+/// - [has_holds]: whether a concretization predicate `holds: (E, V) -> bool` is provided.
+/// - [printed_form]: canonical diagnostic/formatter `PrintedForm`.
+/// - [targets]: allowed attachment `FacetTarget` categories.
+/// - [type_change]: evaluation-attached result type transform.
+/// - [removable]: whether `without name(args)` is permitted on values carrying this facet.
+/// - [repeatable]: whether multiple facts of this facet combine as an unordered set.
+struct FacetDefInput {
+  name: Utf8String,
+  kind: FacetKind,
+  transfer_class: TransferClass,
+  lattice: FiniteLattice,
+  has_holds: bool,
+  printed_form: PrintedForm,
+  targets: FacetTarget,
+  type_change: TypeChangeKind,
+  removable: bool,
+  repeatable: bool,
+}
+
+/// Canonical validated descriptor for a `Facet(E, V)` definition (`design/04-04 §2.2`).
+///
+/// ## Fields
+/// - [id]: canonical content-addressed `FacetId` derived from all structural fields.
+/// - [name]: canonical facet name.
+/// - [kind]: normative `FacetKind`.
+/// - [transfer_class]: propagation `TransferClass`.
+/// - [lattice]: validated `FiniteLattice`.
+/// - [has_holds]: whether `holds` is present (always equals `kind == #evidence`).
+/// - [printed_form]: canonical `PrintedForm` (`#annotation` or `#with`).
+/// - [targets]: allowed `FacetTarget` bitmask.
+/// - [type_change]: evaluation-attached [TypeChangeKind].
+/// - [removable]: whether `without` removal is permitted.
+/// - [repeatable]: whether repeated facts form an unordered set.
+///
+/// ## Invariants
+/// - `has_holds == (kind == #evidence)`.
+/// - `!(repeatable && removable)`.
+/// - `!facet_target_is_empty(targets)`.
+/// - All nine `lattice_verify_laws` hold on [lattice].
+struct FacetDef {
+  id: FacetId,
+  name: Utf8String,
+  kind: FacetKind,
+  transfer_class: TransferClass,
+  lattice: FiniteLattice,
+  has_holds: bool,
+  printed_form: PrintedForm,
+  targets: FacetTarget,
+  type_change: TypeChangeKind,
+  removable: bool,
+  repeatable: bool,
+}
+
+/// Construction input for [reduction_def_new].
+///
+/// ## Fields
+/// - [name]: human-readable reduction name (e.g. `"parity_from_sign"`).
+/// - [of]: target facet `of: Facet(E, V)` refined by this reduction.
+/// - [from]: source facet `from: Facet(R, V)` supplying extra knowledge.
+/// - [of_len]: cardinality of `E` (`of.lattice.len()`).
+/// - [from_len]: cardinality of `R` (`from.lattice.len()`).
+/// - [table]: row-major `of_len * from_len` reduction table mapping `(e, r) -> E`.
+struct ReductionDefInput {
+  name: Utf8String,
+  of: FacetId,
+  from: FacetId,
+  of_len: int,
+  from_len: int,
+  table: [int],
+}
+
+/// Canonical content-addressed `Reduction(E, R, V)` descriptor (`design/04-04 §2.2`).
+///
+/// Its [id] is derived deterministically from `(name, of, from, of_len, from_len, table)` and defines the
+/// global canonical reduction execution order across the program.
+///
+/// ## Fields
+/// - [id]: canonical content-addressed `ReductionId`.
+/// - [name]: human-readable reduction name.
+/// - [of]: target `FacetId`.
+/// - [from]: source `FacetId`.
+/// - [of_len]: number of elements in `of`'s lattice.
+/// - [from_len]: number of elements in `from`'s lattice.
+/// - [table]: flat row-major `of_len * from_len` map `(e, r) -> E`.
+struct ReductionDef {
+  id: ReductionId,
+  name: Utf8String,
+  of: FacetId,
+  from: FacetId,
+  of_len: int,
+  from_len: int,
+  table: [int],
+}
+
+/// Domain separation string for [FacetDef] content hashing (`"zed.facet.def.v1"`).
+///
+/// ## Returns
+/// `"zed.facet.def.v1"`.
+domain_facet_def() -> Utf8String {
+  "zed.facet.def.v1"
+}
+
+/// Domain separation string for [ReductionDef] content hashing (`"zed.facet.reduction.v1"`).
+///
+/// ## Returns
+/// `"zed.facet.reduction.v1"`.
+domain_reduction_def() -> Utf8String {
+  "zed.facet.reduction.v1"
+}
+
+/// Structural equality on [TypeChangeKind].
+///
+/// ## Params
+/// - [a]: first type-change descriptor.
+/// - [b]: second type-change descriptor.
+///
+/// ## Returns
+/// `true` iff both variants and any atom payloads match.
+type_change_kind_eq(a: TypeChangeKind, b: TypeChangeKind) -> bool {
+  match a {
+    #identity -> match b { #identity -> true, #unionAtom(_) -> false },
+    #unionAtom(sa) -> match b { #identity -> false, #unionAtom(sb) -> sa == sb },
+  }
+}
+
+/// Writes [tc] into a length-framed `FramedHasher` matching `TypeChangeKind::write_hash`.
+///
+/// ## Params
+/// - [tc]: type-change kind.
+/// - [h]: active `FramedHasher`.
+///
+/// ## Returns
+/// Updated `FramedHasher` (`tag(0)` for `#identity`, `tag(1) + str(atom)` for `#unionAtom`).
+type_change_kind_write_hash(tc: TypeChangeKind, h: FramedHasher) -> FramedHasher {
+  match tc { #identity -> h.write_tag(0), #unionAtom(atom) -> h.write_tag(1).write_str(atom) }
+}
+
+/// Computes the canonical BLAKE3 `FacetId` of [input] under `"zed.facet.def.v1"`.
+///
+/// Matches Rust `compute_facet_id` (`crates/zed-types/src/facet/defs.rs:141-154`) byte-for-byte.
+///
+/// ## Params
+/// - [input]: validated facet definition input.
+///
+/// ## Returns
+/// Canonical content-addressed `FacetId`.
+local compute_facet_id(input: FacetDefInput) -> FacetId {
+  h0 = hasher_with_domain(domain_facet_def());
+  h1 = h0.write_str(input.name);
+  h2 = h1.write_u8(facet_kind_tag(input.kind));
+  h3 = h2.write_u8(transfer_class_tag(input.transfer_class));
+  h4 = lattice_write_canonical_hash(input.lattice, h3);
+  h5 = h4.write_bool(input.has_holds);
+  h6 = h5.write_u8(printed_form_tag(input.printed_form));
+  h7 = h6.write_u8(facet_target_bits(input.targets));
+  h8 = type_change_kind_write_hash(input.type_change, h7);
+  h9 = h8.write_bool(input.removable);
+  h10 = h9.write_bool(input.repeatable);
+  FacetId(digest: h10.finish)
+}
+
+/// Constructs a content-addressed [FacetDef] from an already-validated [FacetDefInput].
+///
+/// Used by prelude construction after static invariant verification.
+///
+/// ## Params
+/// - [input]: pre-validated [FacetDefInput].
+///
+/// ## Returns
+/// Populated [FacetDef] with its canonical `FacetId`.
+facet_def_from_validated(input: FacetDefInput) -> FacetDef {
+  id = compute_facet_id(input);
+  FacetDef(
+    id:,
+    name: input.name,
+    kind: input.kind,
+    transfer_class: input.transfer_class,
+    lattice: input.lattice,
+    has_holds: input.has_holds,
+    printed_form: input.printed_form,
+    targets: input.targets,
+    type_change: input.type_change,
+    removable: input.removable,
+    repeatable: input.repeatable,
+  )
+}
+
+/// Validates all structural invariants and all 9 lattice laws, returning a [FacetDef].
+///
+/// Mirrors Rust `FacetDef::new` 1-to-1.
+///
+/// ## Params
+/// - [input]: unvalidated [FacetDefInput].
+///
+/// ## Returns
+/// `#ok(FacetDef)` or the first invariant/lattice violation `#err(FacetError)`.
+facet_def_new(input: FacetDefInput) -> #ok(FacetDef) | #err(FacetError) {
+  expected_holds = facet_kind_eq(input.kind, #evidence);
+  if input.has_holds != expected_holds {
+    #err(
+      #invalidHoldsContract(InvalidHoldsErr(name: input.name, kind: input.kind, has_holds: input.has_holds)),
+    )
+  } else if input.repeatable && input.removable {
+    #err(#repeatableAndRemovable(input.name))
+  } else if facet_target_is_empty(input.targets) { #err(#emptyTargets(input.name)) } else {
+    match lattice_verify_laws(input.lattice) {
+      #err(e) -> #err(e),
+      #ok -> #ok(facet_def_from_validated(input)),
+    }
+  }
+}
+
+/// Returns `true` iff [def] enters runtime/semantic value equality (`design/04-04 §2.1`).
+///
+/// ## Params
+/// - [def]: validated facet descriptor.
+///
+/// ## Returns
+/// `true` for `#semantic` facets except `"order"`.
+facet_def_enters_value_equality(def: FacetDef) -> bool {
+  facet_kind_enters_value_equality(def.kind, def.name == "order")
+}
+
+/// Structural equality on [FacetDef] matching Rust `PartialEq`/`Eq`.
+///
+/// ## Params
+/// - [a]: first facet descriptor.
+/// - [b]: second facet descriptor.
+///
+/// ## Returns
+/// `true` iff every field matches.
+facet_def_eq(a: FacetDef, b: FacetDef) -> bool {
+  facet_id_eq(a.id, b.id)
+    && a.name == b.name
+    && facet_kind_eq(a.kind, b.kind)
+    && transfer_class_eq(a.transfer_class, b.transfer_class)
+    && lattice_eq(a.lattice, b.lattice)
+    && a.has_holds == b.has_holds
+    && printed_form_eq(a.printed_form, b.printed_form)
+    && facet_target_eq(a.targets, b.targets)
+    && type_change_kind_eq(a.type_change, b.type_change)
+    && a.removable == b.removable
+    && a.repeatable == b.repeatable
+}
+
+/// Computes the canonical BLAKE3 `ReductionId` of [input] under `"zed.facet.reduction.v1"`.
+///
+/// Matches Rust `compute_reduction_id` (`crates/zed-types/src/facet/defs.rs:247-256`) byte-for-byte.
+///
+/// ## Params
+/// - [input]: validated reduction input.
+///
+/// ## Returns
+/// Canonical content-addressed `ReductionId`.
+local compute_reduction_id(input: ReductionDefInput) -> ReductionId {
+  h0 = hasher_with_domain(domain_reduction_def());
+  h1 = h0.write_str(input.name);
+  h2 = h1.write_digest(input.of.digest);
+  h3 = h2.write_digest(input.from.digest);
+  h4 = h3.write_u32(input.of_len);
+  h5 = h4.write_u32(input.from_len);
+  // `write_slice` frames each `u16` table entry as `write_u32` followed by `KIND_END`.
+  h7 = h5.write_slice(input.table.len, (hh, i) -> hh.write_u32(input.table[i] else #outOfBounds -> 0));
+  ReductionId(digest: h7.finish)
+}
+
+/// Validates table dimensions and output bounds, returning a content-addressed [ReductionDef].
+///
+/// Mirrors Rust `ReductionDef::new` 1-to-1.
+///
+/// ## Params
+/// - [input]: reduction definition input.
+///
+/// ## Returns
+/// `#ok(ReductionDef)` or `#err(#reductionDomainMismatch(...))`.
+reduction_def_new(input: ReductionDefInput) -> #ok(ReductionDef) | #err(FacetError) {
+  if input.of_len <= 0 || input.from_len <= 0 {
+    #err(
+      #reductionDomainMismatch(
+        ReductionDomainMismatchErr(name: input.name, detail: "reduction lattice dimensions must be non-zero"),
+      ),
+    )
+  } else {
+    expected = input.of_len * input.from_len;
+    if input.table.len != expected {
+      msg = "expected "
+        ++ int_to_str(expected)
+        ++ " table entries ("
+        ++ int_to_str(input.of_len)
+        ++ "x"
+        ++ int_to_str(input.from_len)
+        ++ "), got "
+        ++ int_to_str(input.table.len);
+      #err(#reductionDomainMismatch(ReductionDomainMismatchErr(name: input.name, detail: msg)))
+    } else {
+      // Verify every table output index lies within `0..of_len`.
+      bad = loop {
+        initial i = 0;
+        initial done = false;
+        initial .err: FacetError | #none = #none;
+        while i < input.table.len && !done;
+        out_v = input.table[i] else #outOfBounds -> -1;
+        if out_v < 0 || out_v >= input.of_len {
+          msg = "output element " ++ int_to_str(out_v) ++ " out of range 0.." ++ int_to_str(input.of_len);
+          err' = #reductionDomainMismatch(ReductionDomainMismatchErr(name: input.name, detail: msg));
+          done' = true;
+        } else {
+          i' = i + 1;
+        };
+      }.err;
+      match bad {
+        #none -> {
+          id = compute_reduction_id(input);
+          #ok(
+            ReductionDef(
+              id:,
+              name: input.name,
+              of: input.of,
+              from: input.from,
+              of_len: input.of_len,
+              from_len: input.from_len,
+              table: input.table,
+            ),
+          )
+        },
+        e -> #err(e),
+      }
+    }
+  }
+}
+
+/// Evaluates `reduce(e, r)` in $O(1)$ without allocating (`#none` when out of bounds).
+///
+/// Mirrors Rust `ReductionDef::apply`.
+///
+/// ## Params
+/// - [red]: validated reduction descriptor.
+/// - [e]: target lattice element index (`0..of_len`).
+/// - [r]: source lattice element index (`0..from_len`).
+///
+/// ## Returns
+/// Refined target element index or `#none`.
+reduction_def_apply(red: ReductionDef, e: int, r: int) -> int | #none {
+  if e < 0 || e >= red.of_len || r < 0 || r >= red.from_len { #none } else {
+    idx = e * red.from_len + r;
+    red.table[idx] else #outOfBounds -> #none
+  }
+}
+
+/// Structural equality on [ReductionDef] matching Rust `PartialEq`/`Eq`.
+///
+/// ## Params
+/// - [a]: first reduction descriptor.
+/// - [b]: second reduction descriptor.
+///
+/// ## Returns
+/// `true` iff all fields and table entries match.
+reduction_def_eq(a: ReductionDef, b: ReductionDef) -> bool {
+  same_meta = reduction_id_eq(a.id, b.id)
+    && a.name == b.name
+    && facet_id_eq(a.of, b.of)
+    && facet_id_eq(a.from, b.from)
+    && a.of_len == b.of_len
+    && a.from_len == b.from_len
+    && a.table.len == b.table.len;
+  if !same_meta { false } else {
+    // Compare the tables entry by entry; `ok` stops the loop at the first mismatch.
+    loop {
+      initial i = 0;
+      initial .ok = true;
+      while i < a.table.len && ok;
+      va = a.table[i] else #outOfBounds -> 0;
+      vb = b.table[i] else #outOfBounds -> 0;
+      i' = i + 1;
+      ok' = va == vb;
+    }.ok
+  }
+}

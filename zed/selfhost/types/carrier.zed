@@ -1,0 +1,462 @@
+//! Wide disjoint value [Carrier], [CarrierMask] bitset, and scalar-vs-heap [ValueRepr] classification for
+//! Perceus RC lowering. The mask iterator lives in `types.carrier_iter`.
+//!
+//! Mirrors `crates/zed-types/src/carrier.rs` 1-to-1 across all 18 disjoint runtime value carriers
+//! (`CARRIER_COUNT = 18`, $O(1)$ bit operations).
+
+/// Disjoint runtime value carrier in Zed's set-theoretic type universe.
+///
+/// Every concrete runtime value belongs to exactly one [Carrier]; distinct carriers share no values.
+///
+/// ## Variants
+/// - [#unit]..[#range]: bits `0..=17` covering unit, bool, int, rat, f16/bf16/f32/f64, Utf8String, Bytes,
+///   tuple, struct, array, map, Set, fn, atom, and Range.
+type Carrier = #unit
+  | #bool
+  | #int
+  | #rat
+  | #f16
+  | #bf16
+  | #f32
+  | #f64
+  | #utf8String
+  | #bytes
+  | #tuple
+  | #struct
+  | #array
+  | #map
+  | #set
+  | #fn
+  | #atom
+  | #range;
+
+/// Low-level memory representation category for Perceus RC and native codegen.
+///
+/// ## Variants
+/// - [#unboxedScalar]: unconditionally unboxed machine word (`0` RC ops).
+/// - [#heapRc]: always a reference-counted heap object.
+/// - [#mixed]: tag-checked unboxed or heap-allocated value.
+type ValueRepr = #unboxedScalar | #heapRc | #mixed;
+
+/// Wide 18-bit bitset over all [carrier_count] disjoint value carriers.
+///
+/// ## Fields
+/// - [bits]: non-negative bitmask in $[0, 2^{18})$.
+struct CarrierMask { bits: int }
+
+/// Number of defined [Carrier] variants (`18`).
+///
+/// ## Returns
+/// Constant `18`.
+carrier_count() -> int {
+  18
+}
+
+/// All 18 [Carrier] variants in canonical ascending bit order.
+///
+/// ## Returns
+/// 18-element array `[#unit, #bool, ..., #range]`.
+all_carriers() -> [Carrier] {
+  [
+    #unit,
+    #bool,
+    #int,
+    #rat,
+    #f16,
+    #bf16,
+    #f32,
+    #f64,
+    #utf8String,
+    #bytes,
+    #tuple,
+    #struct,
+    #array,
+    #map,
+    #set,
+    #fn,
+    #atom,
+    #range,
+  ]
+}
+
+/// Combines the [ValueRepr] categories of two union branches.
+///
+/// ## Params
+/// - [a]: first branch representation.
+/// - [b]: second branch representation.
+///
+/// ## Returns
+/// `#unboxedScalar` if both unboxed, `#heapRc` if both heap RC, else `#mixed`.
+value_repr_union(a: ValueRepr, b: ValueRepr) -> ValueRepr {
+  match a {
+    #unboxedScalar -> match b { #unboxedScalar -> #unboxedScalar, _ -> #mixed },
+    #heapRc -> match b { #heapRc -> #heapRc, _ -> #mixed },
+    #mixed -> #mixed,
+  }
+}
+
+/// Converts bit index `0..18` into its [Carrier], or `#none` when out of range.
+///
+/// ## Params
+/// - [bit]: zero-based carrier bit index.
+///
+/// ## Returns
+/// Matching [Carrier] or `#none`.
+carrier_from_bit(bit: int) -> Carrier | #none {
+  if bit < 0 || bit >= 18 { #none } else {
+    tbl = all_carriers();
+    tbl[bit] else #outOfBounds -> #none
+  }
+}
+
+/// Returns the zero-based bit index `0..=17` for [c].
+///
+/// ## Params
+/// - [c]: disjoint value carrier.
+///
+/// ## Returns
+/// Canonical bit index in `[0, 17]`.
+carrier_bit_index(c: Carrier) -> int[0..=17] {
+  match c {
+    #unit -> 0,
+    #bool -> 1,
+    #int -> 2,
+    #rat -> 3,
+    #f16 -> 4,
+    #bf16 -> 5,
+    #f32 -> 6,
+    #f64 -> 7,
+    #utf8String -> 8,
+    #bytes -> 9,
+    #tuple -> 10,
+    #struct -> 11,
+    #array -> 12,
+    #map -> 13,
+    #set -> 14,
+    #fn -> 15,
+    #atom -> 16,
+    #range -> 17,
+  }
+}
+
+/// Returns the disjoint single-bit mask (`2^bit_index(c)`), rank, or carrier name.
+///
+/// ## Params
+/// - [c]: disjoint value carrier.
+///
+/// ## Returns
+/// Singleton [CarrierMask] containing only [c].
+carrier_mask(c: Carrier) -> CarrierMask {
+  CarrierMask(bits: shl(1, carrier_bit_index(c)))
+}
+
+/// Canonical surface rank (`0..=17`) for deterministic type printing (`== carrier_bit_index`).
+///
+/// ## Params
+/// - [c]: disjoint value carrier.
+/// ## Returns
+/// Canonical rank in `[0, 17]`.
+carrier_rank(c: Carrier) -> int[0..=17] {
+  carrier_bit_index(c)
+}
+
+/// Canonical human-readable name for [c] via statically total table indexing.
+///
+/// ## Params
+/// - [c]: disjoint value carrier.
+/// ## Returns
+/// Canonical Zed carrier name (`"()"`, `"bool"`, ..., `"Range"`).
+carrier_name(c: Carrier) -> Utf8String {
+  names = [
+    "()",
+    "bool",
+    "int",
+    "rat",
+    "f16",
+    "bf16",
+    "f32",
+    "f64",
+    "Utf8String",
+    "Bytes",
+    "tuple",
+    "struct",
+    "array",
+    "map",
+    "Set",
+    "fn",
+    "atom",
+    "Range",
+  ];
+  // Static index `int[0..=17]` proves bounds totality on the 18-element literal.
+  names[carrier_bit_index(c)]
+}
+
+/// Returns `true` when values of [c] are unconditionally unboxed scalars.
+///
+/// ## Params
+/// - [c]: disjoint value carrier.
+/// ## Returns
+/// `true` for `#unit`, `#bool`, `#f16`, `#bf16`, `#f32`, `#f64`.
+carrier_is_unboxed_scalar(c: Carrier) -> bool {
+  bitAnd(carrier_mask(c).bits, carrier_mask_always_unboxed().bits) != 0
+}
+
+/// Returns `true` when values of [c] always live on the Perceus RC heap.
+///
+/// ## Params
+/// - [c]: disjoint value carrier.
+/// ## Returns
+/// `true` for `#rat`, `#utf8String`, `#bytes`, `#tuple`, `#struct`, `#array`, `#map`, `#set`, `#fn`, and
+/// `#range`.
+carrier_is_heap_rc(c: Carrier) -> bool {
+  bitAnd(carrier_mask(c).bits, carrier_mask_always_heap_rc().bits) != 0
+}
+
+/// Coarse [ValueRepr] of an unconstrained value of carrier [c].
+///
+/// ## Params
+/// - [c]: disjoint value carrier.
+/// ## Returns
+/// `#unboxedScalar`, `#heapRc`, or `#mixed` (`#int` and `#atom`).
+carrier_repr(c: Carrier) -> ValueRepr {
+  if carrier_is_unboxed_scalar(c) { #unboxedScalar } else if carrier_is_heap_rc(c) { #heapRc } else { #mixed }
+}
+
+/// Returns `true` for the four IEEE floating-point carriers (`f16`, `bf16`, `f32`, `f64`).
+///
+/// ## Params
+/// - [c]: disjoint value carrier.
+/// ## Returns
+/// `true` iff [c] is a float carrier.
+carrier_is_float(c: Carrier) -> bool {
+  bitAnd(carrier_mask(c).bits, carrier_mask_floats().bits) != 0
+}
+
+/// Returns `true` for compound carriers requiring structural decomposition.
+///
+/// ## Params
+/// - [c]: disjoint value carrier.
+/// ## Returns
+/// `true` for `#tuple`, `#struct`, `#array`, `#map`, `#set`, `#fn`, `#range`.
+carrier_is_compound(c: Carrier) -> bool {
+  idx = carrier_bit_index(c);
+  idx >= 10 && idx <= 15 || idx == 17
+}
+
+/// Empty carrier mask (`never`, bits `0`).
+/// ## Returns
+/// `CarrierMask(bits: 0)`.
+carrier_mask_empty() -> CarrierMask {
+  CarrierMask(bits: 0)
+}
+
+/// Universal carrier mask containing all 18 carriers (`any`, $2^{18} - 1 = 262143$).
+/// ## Returns
+/// `CarrierMask(bits: 262143)`.
+carrier_mask_all() -> CarrierMask {
+  CarrierMask(bits: 262143)
+}
+
+/// Mask of all four IEEE float carriers (`f16 | bf16 | f32 | f64`, `240`).
+/// ## Returns
+/// `CarrierMask(bits: 240)`.
+carrier_mask_floats() -> CarrierMask {
+  CarrierMask(bits: 240)
+}
+
+/// Mask of all numeric carriers (`int | rat | f16 | bf16 | f32 | f64`, `252`).
+/// ## Returns
+/// `CarrierMask(bits: 252)`.
+carrier_mask_numeric() -> CarrierMask {
+  CarrierMask(bits: 252)
+}
+
+/// Mask of all unconditionally unboxed scalar carriers (`243`).
+/// ## Returns
+/// `CarrierMask(bits: 243)`.
+carrier_mask_always_unboxed() -> CarrierMask {
+  CarrierMask(bits: 243)
+}
+
+/// Mask of all unconditionally heap RC carriers (`196360`).
+/// ## Returns
+/// `CarrierMask(bits: 196360)`.
+carrier_mask_always_heap_rc() -> CarrierMask {
+  CarrierMask(bits: 196360)
+}
+
+/// Constructs a singleton [CarrierMask] containing only [c].
+/// ## Params
+/// - [c]: target carrier.
+/// ## Returns
+/// Singleton [CarrierMask].
+carrier_mask_from_carrier(c: Carrier) -> CarrierMask {
+  carrier_mask(c)
+}
+
+/// Returns the raw integer bitset of [m].
+/// ## Params
+/// - [m]: carrier mask.
+/// ## Returns
+/// Bitmask in $[0, 2^{18})$.
+carrier_mask_bits(m: CarrierMask) -> int {
+  m.bits
+}
+
+/// Returns `true` iff no carrier bits are set in [m].
+/// ## Params
+/// - [m]: carrier mask.
+/// ## Returns
+/// `true` iff `m.bits == 0`.
+carrier_mask_is_empty(m: CarrierMask) -> bool {
+  m.bits == 0
+}
+
+/// Returns `true` iff all 18 carrier bits are set in [m].
+/// ## Params
+/// - [m]: carrier mask.
+/// ## Returns
+/// `true` iff `m.bits == 262143`.
+carrier_mask_is_all(m: CarrierMask) -> bool {
+  m.bits == 262143
+}
+
+/// Returns `true` iff [c] is set in [m].
+/// ## Params
+/// - [m]: carrier mask.
+/// - [c]: query carrier.
+/// ## Returns
+/// `true` when bit `c` is set.
+carrier_mask_contains(m: CarrierMask, c: Carrier) -> bool {
+  bitAnd(m.bits, carrier_mask(c).bits) != 0
+}
+
+/// Returns `true` iff [a] and [b] share at least one carrier.
+/// ## Params
+/// - [a]: first mask.
+/// - [b]: second mask.
+/// ## Returns
+/// `true` iff `(a.bits & b.bits) != 0`.
+carrier_mask_intersects(a: CarrierMask, b: CarrierMask) -> bool {
+  bitAnd(a.bits, b.bits) != 0
+}
+
+/// Exact equality of two [CarrierMask] values.
+/// ## Params
+/// - [a]: first mask.
+/// - [b]: second mask.
+/// ## Returns
+/// `true` iff `a.bits == b.bits`.
+carrier_mask_eq(a: CarrierMask, b: CarrierMask) -> bool {
+  a.bits == b.bits
+}
+
+/// Returns the popcount of set carrier bits in [m] (`0..=18`).
+///
+/// ## Params
+/// - [m]: carrier mask.
+///
+/// ## Returns
+/// Number of set bits in `[0, 18]`.
+carrier_mask_count(m: CarrierMask) -> int {
+  // Kernighan bit-clearing loop runs at most 18 iterations.
+  loop {
+    initial cur = bitAnd(m.bits, 262143);
+    initial .cnt = 0;
+    while cur != 0;
+    cur' = bitAnd(cur, cur - 1);
+    cnt' = cnt + 1;
+  }.cnt
+}
+
+/// Index of lowest set bit in positive mask `v > 0`.
+///
+/// ## Params
+/// - [v]: strictly positive bitmask.
+///
+/// ## Returns
+/// Zero-based index of the least-significant `1` bit.
+carrier_bits_ctz(v: int) -> int {
+  // Shift right until the lowest bit is 1, counting the shifts; `v == 0` yields 0.
+  loop {
+    initial cur = v;
+    initial .idx = 0;
+    while cur > 0 && bitAnd(cur, 1) == 0;
+    cur' = cur div 2;
+    idx' = idx + 1;
+  }.idx
+}
+
+/// Returns the sole [Carrier] in [m] when exactly one bit is set, otherwise `#none`.
+///
+/// ## Params
+/// - [m]: carrier mask.
+///
+/// ## Returns
+/// Sole [Carrier] or `#none`.
+carrier_mask_single(m: CarrierMask) -> Carrier | #none {
+  b = bitAnd(m.bits, 262143);
+  if b != 0 && bitAnd(b, b - 1) == 0 { carrier_from_bit(carrier_bits_ctz(b)) } else { #none }
+}
+
+/// Set union $a \cup b$.
+///
+/// ## Params
+/// - [a]: first mask.
+/// - [b]: second mask.
+///
+/// ## Returns
+/// Union [CarrierMask].
+carrier_mask_union(a: CarrierMask, b: CarrierMask) -> CarrierMask {
+  CarrierMask(bits: bitOr(a.bits, b.bits))
+}
+
+/// Set intersection $a \cap b$.
+///
+/// ## Params
+/// - [a]: first mask.
+/// - [b]: second mask.
+///
+/// ## Returns
+/// Intersected [CarrierMask].
+carrier_mask_inter(a: CarrierMask, b: CarrierMask) -> CarrierMask {
+  CarrierMask(bits: bitAnd(a.bits, b.bits))
+}
+
+/// Set difference $a \setminus b$.
+///
+/// ## Params
+/// - [a]: minuend mask.
+/// - [b]: subtrahend mask.
+///
+/// ## Returns
+/// Carriers in [a] not in [b].
+carrier_mask_diff(a: CarrierMask, b: CarrierMask) -> CarrierMask {
+  CarrierMask(bits: bitAnd(a.bits, bitXor(262143, bitAnd(b.bits, 262143))))
+}
+
+/// Complement $\text{ALL} \setminus m$ within all 18 carriers.
+///
+/// ## Params
+/// - [m]: carrier mask.
+///
+/// ## Returns
+/// Complemented [CarrierMask].
+carrier_mask_complement(m: CarrierMask) -> CarrierMask {
+  CarrierMask(bits: bitXor(262143, bitAnd(m.bits, 262143)))
+}
+
+/// Returns the coarse [ValueRepr] across all carriers present in [m].
+///
+/// ## Params
+/// - [m]: carrier mask.
+///
+/// ## Returns
+/// `#unboxedScalar`, `#heapRc`, or `#mixed`.
+carrier_mask_repr(m: CarrierMask) -> ValueRepr {
+  if carrier_mask_is_empty(m) || carrier_mask_is_empty(carrier_mask_diff(m, carrier_mask_always_unboxed())) {
+    #unboxedScalar
+  } else if carrier_mask_is_empty(carrier_mask_diff(m, carrier_mask_always_heap_rc())) { #heapRc } else {
+    #mixed
+  }
+}

@@ -1,0 +1,423 @@
+//! Overflow-checked Q-format fixed-point specifications ([FixedSpec]), minimal power-of-two storage
+//! containers ([FixedStorage]), exact widening rules, and bit-exact unbiased ties-to-even shift rounding
+//! (`design/04-05 §5`).
+//!
+//! Mirrors `crates/zed-types/src/quant/fixed.rs` 1-to-1 using exact arbitrary-precision integers and reduced
+//! rationals from `domains.core_rat`.
+
+import domains.core_num.{floor_div};
+
+import domains.core_rat.{Rat, rat_cmp, rat_from_int, rat_mul, rat_new, rat_zero};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{FramedHasher, hasher_new};
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.quant.error.{QuantTypeError, dom_tag_fixed_spec, max_fixed_total_bits};
+
+/// Minimal power-of-two hardware integer storage container backing a [FixedSpec].
+///
+/// ## Variants
+/// - [#i8]/[#u8]..[#i128]/[#u128]: signed and unsigned 8-, 16-, 32-, 64-, and 128-bit containers.
+type FixedStorage = #i8 | #u8 | #i16 | #u16 | #i32 | #u32 | #i64 | #u64 | #i128 | #u128;
+
+/// Canonical Q-format fixed-point type descriptor (`Fixed(intBits: m, fracBits: n)` or
+/// `UFixed(intBits: m, fracBits: n)`, scale $2^{-n}$).
+///
+/// ## Fields
+/// - [int_bits]: integer bits $m$ (includes sign bit when `signed == true`, so $m \ge 1$).
+/// - [frac_bits]: fractional bits $n$ (quantum $1\,\text{ULP} = 2^{-n}$).
+/// - [signed]: `true` for signed `Fixed`, `false` for unsigned `UFixed`.
+struct FixedSpec { int_bits: int, frac_bits: int, signed: bool }
+
+/// Exact power of two $2^n$ (`1` when `n <= 0`), as `zed_num` computes it.
+///
+/// ## Params
+/// - [n]: exponent.
+///
+/// ## Returns
+/// $2^n$ for `n > 0`, else `1`.
+pow2(n: int) -> int = if n <= 0 { 1 } else { shl(1, n) };
+
+/// Round-to-nearest, ties-to-even integer rounding of [r], matching `zed_num::Rat::round_ties_even`.
+///
+/// ## Params
+/// - [r]: exact rational value with a positive denominator.
+///
+/// ## Returns
+/// Nearest integer; an exact half breaks toward the even neighbor.
+local rat_round_ties_even(r: Rat) -> int {
+  q = floor_div(r.num, r.den) else #divByZero -> 0;
+  // `rem` is the non-negative remainder in `[0, den)`.
+  rem = r.num - q * r.den;
+  twice = rem * 2;
+  if twice > r.den { q + 1 } else if twice < r.den { q } else if q mod 2 != 0 { q + 1 } else { q }
+}
+
+/// Returns the bit width (`8`, `16`, `32`, `64`, or `128`) of [s].
+/// ## Params
+/// - [s]: fixed-point storage container.
+/// ## Returns
+/// Hardware container width in bits.
+fixed_storage_bits(s: FixedStorage) -> int = match s {
+  #i8 -> 8,
+  #u8 -> 8,
+  #i16 -> 16,
+  #u16 -> 16,
+  #i32 -> 32,
+  #u32 -> 32,
+  #i64 -> 64,
+  #u64 -> 64,
+  #i128 -> 128,
+  #u128 -> 128,
+};
+
+/// Returns `true` iff storage container [s] is signed.
+/// ## Params
+/// - [s]: fixed-point storage container.
+/// ## Returns
+/// `true` for `#i8`..`#i128`, `false` for `#u8`..`#u128`.
+fixed_storage_is_signed(s: FixedStorage) -> bool = match s {
+  #i8 -> true,
+  #i16 -> true,
+  #i32 -> true,
+  #i64 -> true,
+  #i128 -> true,
+  _ -> false,
+};
+
+/// Returns the surface type name (`"i8"`..`"u128"`) for [s].
+/// ## Params
+/// - [s]: fixed-point storage container.
+/// ## Returns
+/// Canonical hardware integer container name.
+fixed_storage_as_str(s: FixedStorage) -> Utf8String = match s {
+  #i8 -> "i8",
+  #u8 -> "u8",
+  #i16 -> "i16",
+  #u16 -> "u16",
+  #i32 -> "i32",
+  #u32 -> "u32",
+  #i64 -> "i64",
+  #u64 -> "u64",
+  #i128 -> "i128",
+  #u128 -> "u128",
+};
+
+/// Structural equality on [FixedStorage].
+/// ## Params
+/// - [a]: first storage container.
+/// - [b]: second storage container.
+/// ## Returns
+/// `true` iff both width and signedness match.
+fixed_storage_eq(a: FixedStorage, b: FixedStorage) -> bool = fixed_storage_bits(a) == fixed_storage_bits(b)
+  && fixed_storage_is_signed(a) == fixed_storage_is_signed(b);
+
+/// Validates and constructs a [FixedSpec].
+///
+/// Rejects signed specs with `int_bits == 0` (`#signedMissingSignBit`) and total widths outside `1..=128`
+/// (`#invalidFixedWidth`).
+/// ## Params
+/// - [int_bits]: non-negative integer bit width $m$.
+/// - [frac_bits]: non-negative fractional bit width $n$.
+/// - [signed]: `true` for `Fixed`, `false` for `UFixed`.
+/// ## Returns
+/// `#ok(FixedSpec)` on success, or `#err(QuantTypeError)` if invalid.
+fixed_spec_new(int_bits: int, frac_bits: int, signed: bool) -> #ok(FixedSpec) | #err(QuantTypeError) {
+  if signed && int_bits == 0 { #err(#signedMissingSignBit(int_bits)) } else {
+    total = int_bits + frac_bits;
+    if int_bits < 0 || frac_bits < 0 || total <= 0 || total > max_fixed_total_bits() {
+      #err(#invalidFixedWidth(total))
+    } else { #ok(FixedSpec(int_bits:, frac_bits:, signed:)) }
+  }
+}
+
+/// Shorthand for signed `Fixed(intBits: int_bits, fracBits: frac_bits)`.
+/// ## Params
+/// - [int_bits]: integer bit width $m \ge 1$.
+/// - [frac_bits]: fractional bit width $n \ge 0$.
+/// ## Returns
+/// Validated signed [FixedSpec] or `QuantTypeError`.
+fixed_spec_signed(int_bits: int, frac_bits: int) -> #ok(FixedSpec) | #err(QuantTypeError) = fixed_spec_new(
+  int_bits,
+  frac_bits,
+  true,
+);
+
+/// Shorthand for unsigned `UFixed(intBits: int_bits, fracBits: frac_bits)`.
+/// ## Params
+/// - [int_bits]: integer bit width $m \ge 0$.
+/// - [frac_bits]: fractional bit width $n \ge 0$.
+/// ## Returns
+/// Validated unsigned [FixedSpec] or `QuantTypeError`.
+fixed_spec_unsigned(int_bits: int, frac_bits: int) -> #ok(FixedSpec) | #err(QuantTypeError) = fixed_spec_new(
+  int_bits,
+  frac_bits,
+  false,
+);
+
+/// Structural equality on [FixedSpec].
+/// ## Params
+/// - [a]: first specification.
+/// - [b]: second specification.
+/// ## Returns
+/// `true` iff `int_bits`, `frac_bits`, and `signed` are all identical.
+fixed_spec_eq(a: FixedSpec, b: FixedSpec) -> bool = a.int_bits == b.int_bits
+  && a.frac_bits == b.frac_bits
+  && a.signed == b.signed;
+
+/// Total bit width $m + n$ of [s].
+/// ## Params
+/// - [s]: fixed-point specification.
+/// ## Returns
+/// Exact sum `s.int_bits + s.frac_bits`.
+fixed_spec_total_bits(s: FixedSpec) -> int = s.int_bits + s.frac_bits;
+
+/// Minimal power-of-two hardware integer storage container holding $m + n$ bits.
+/// ## Params
+/// - [s]: fixed-point specification.
+/// ## Returns
+/// Minimal [FixedStorage] wide enough for `s.total_bits()`.
+fixed_spec_storage(s: FixedSpec) -> FixedStorage {
+  bits = fixed_spec_total_bits(s);
+  if bits <= 8 { if s.signed { #i8 } else { #u8 } } else if bits <= 16 {
+    if s.signed { #i16 } else { #u16 }
+  } else if bits <= 32 { if s.signed { #i32 } else { #u32 } } else if bits <= 64 {
+    if s.signed { #i64 } else { #u64 }
+  } else if s.signed { #i128 } else { #u128 }
+}
+
+/// Minimum representable scaled raw integer ($-2^{m+n-1}$ signed, $0$ unsigned).
+/// ## Params
+/// - [s]: fixed-point specification.
+/// ## Returns
+/// Exact minimum scaled raw integer.
+fixed_spec_min_raw(s: FixedSpec) -> int = if s.signed { -pow2(fixed_spec_total_bits(s) - 1) } else { 0 };
+
+/// Maximum representable scaled raw integer ($2^{m+n-1} - 1$ signed, $2^{m+n} - 1$ unsigned).
+/// ## Params
+/// - [s]: fixed-point specification.
+/// ## Returns
+/// Exact maximum scaled raw integer.
+fixed_spec_max_raw(s: FixedSpec) -> int {
+  tb = fixed_spec_total_bits(s);
+  if s.signed { pow2(tb - 1) - 1 } else { pow2(tb) - 1 }
+}
+
+/// Exact quantum ($1\,\text{ULP} = 2^{-\text{frac\_bits}}$) for [s].
+/// ## Params
+/// - [s]: fixed-point specification.
+/// ## Returns
+/// Exact reduced rational $1 / 2^n$.
+fixed_spec_ulp(s: FixedSpec) -> Rat = rat_new(1, pow2(s.frac_bits)) else #divByZero -> rat_zero();
+
+/// Minimum representable exact rational value ($-2^{m-1}$ signed, $0$ unsigned).
+/// ## Params
+/// - [s]: fixed-point specification.
+/// ## Returns
+/// Reduced `Rat` equal to `min_raw / 2^frac_bits`.
+fixed_spec_min_rat(s: FixedSpec) -> Rat = rat_new(fixed_spec_min_raw(s), pow2(s.frac_bits))
+  else #divByZero -> rat_zero();
+
+/// Maximum representable exact rational value ($2^{m-1} - 2^{-n}$ signed, $2^m - 2^{-n}$ unsigned).
+/// ## Params
+/// - [s]: fixed-point specification.
+/// ## Returns
+/// Reduced `Rat` equal to `max_raw / 2^frac_bits`.
+fixed_spec_max_rat(s: FixedSpec) -> Rat = rat_new(fixed_spec_max_raw(s), pow2(s.frac_bits))
+  else #divByZero -> rat_zero();
+
+/// Returns `true` iff exact scaled integer [raw] lies within `[min_raw, max_raw]`.
+/// ## Params
+/// - [s]: target specification.
+/// - [raw]: scaled integer value.
+/// ## Returns
+/// `true` iff `raw` fits without overflow.
+fixed_spec_contains_raw(s: FixedSpec, raw: int) -> bool = raw >= fixed_spec_min_raw(s)
+  && raw <= fixed_spec_max_raw(s);
+
+/// Returns `true` iff exact rational [val] lies within `[min_rat, max_rat]`.
+/// ## Params
+/// - [s]: target specification.
+/// - [val]: exact rational value.
+/// ## Returns
+/// `true` iff `min_rat <= val <= max_rat`.
+fixed_spec_contains_rat(s: FixedSpec, val: Rat) -> bool {
+  at_least_min = match rat_cmp(val, fixed_spec_min_rat(s)) { #lt -> false, #eq -> true, #gt -> true };
+  at_most_max = match rat_cmp(val, fixed_spec_max_rat(s)) { #lt -> true, #eq -> true, #gt -> false };
+  at_least_min && at_most_max
+}
+
+/// Exact widening intermediate product format (`Qm1.n1 * Qm2.n2 -> Q(m1+m2).(n1+n2)` for same-signedness
+/// operands; adds 1 sign bit for mixed signed/unsigned).
+/// ## Params
+/// - [a]: left operand specification.
+/// - [b]: right operand specification.
+/// ## Returns
+/// Validated widened product [FixedSpec] or `#invalidFixedWidth` if total > 128.
+fixed_spec_mul_widened(a: FixedSpec, b: FixedSpec) -> #ok(FixedSpec) | #err(QuantTypeError) {
+  signed = a.signed || b.signed;
+  // Mixed signed/unsigned operands add 1 explicit sign headroom bit per Rust FixedSpec::mul_widened.
+  extra = if a.signed != b.signed { 1 } else { 0 };
+  fixed_spec_new(a.int_bits + b.int_bits + extra, a.frac_bits + b.frac_bits, signed)
+}
+
+/// Exact aligned non-overflowing sum/difference format (`max(n1, n2)` fractional bits).
+/// ## Params
+/// - [a]: left operand specification.
+/// - [b]: right operand specification.
+/// - [is_sub]: `true` for subtraction (forcing signed result), `false` for addition.
+/// ## Returns
+/// Validated widened sum/difference [FixedSpec] or `#invalidFixedWidth` if total > 128.
+fixed_spec_add_sub_widened(a: FixedSpec, b: FixedSpec, is_sub: bool) -> #ok(FixedSpec)
+  | #err(QuantTypeError) {
+  signed = a.signed || b.signed || is_sub;
+  frac_bits = max(a.frac_bits, b.frac_bits);
+  // Promote unsigned operand integer width by 1 bit when widening into a signed result.
+  lhs_int = if signed && !a.signed { a.int_bits + 1 } else { a.int_bits };
+  rhs_int = if signed && !b.signed { b.int_bits + 1 } else { b.int_bits };
+  fixed_spec_new(max(lhs_int, rhs_int) + 1, frac_bits, signed)
+}
+
+/// Writes [s] injectively into [h] (`DOM_TAG_FIXED_SPEC = 0x71`, `u32`, `u32`, `bool`).
+/// ## Params
+/// - [s]: fixed-point specification.
+/// - [h]: active `FramedHasher`.
+/// ## Returns
+/// Updated `FramedHasher`.
+fixed_spec_write_hash(s: FixedSpec, h: FramedHasher) -> FramedHasher {
+  h1 = h.write_tag(dom_tag_fixed_spec());
+  h2 = h1.write_u32(s.int_bits);
+  h3 = h2.write_u32(s.frac_bits);
+  h3.write_bool(s.signed)
+}
+
+/// Computes the domain-separated BLAKE3 content hash of [s] under `Domain::Type`.
+/// ## Params
+/// - [s]: fixed-point specification.
+/// ## Returns
+/// Canonical 256-bit `Digest`.
+fixed_spec_content_hash(s: FixedSpec) -> Digest = fixed_spec_write_hash(s, hasher_new(#type)).finish;
+
+/// Formats [s] identically to `Display for FixedSpec`.
+/// ## Params
+/// - [s]: fixed-point specification.
+/// ## Returns
+/// `"Fixed(intBits: m, fracBits: n)"` or `"UFixed(intBits: m, fracBits: n)"`.
+fixed_spec_display(s: FixedSpec) -> Utf8String {
+  name = if s.signed { "Fixed" } else { "UFixed" };
+  name ++ "(intBits: " ++ int_to_str(s.int_bits) ++ ", fracBits: " ++ int_to_str(s.frac_bits) ++ ")"
+}
+
+/// Bit-exact unbiased round-to-nearest ties-to-even arithmetic right shift by [shift] bits.
+///
+/// Evaluates $\lfloor (\text{acc} + (2^{\text{shift}-1} - 1) + (q \bmod 2)) / 2^{\text{shift}} \rfloor$ where
+/// $q = \lfloor \text{acc} / 2^{\text{shift}} \rfloor$ for `shift > 0`.
+/// ## Params
+/// - [acc]: exact signed scaled integer accumulator.
+/// - [shift]: right-shift bit count (`>= 0`).
+/// ## Returns
+/// Rounded exact integer closest to $\text{acc} / 2^{\text{shift}}$ (ties to even).
+shift_round_ties_to_even(acc: int, shift: int) -> int {
+  if shift <= 0 { acc } else {
+    denom = pow2(shift);
+    // Euclidean floor quotient `q`; `q mod 2` is 1 iff `q` is odd (exact for signed `q`).
+    q = floor_div(acc, denom) else #divByZero -> 0;
+    half_minus_one = pow2(shift - 1) - 1;
+    tie_bias = if q mod 2 != 0 { 1 } else { 0 };
+    floor_div(acc + half_minus_one + tie_bias, denom) else #divByZero -> 0
+  }
+}
+
+/// Quantizes an exact rational [val] into [spec]'s scaled raw integer using unbiased ties-to-even rounding,
+/// returning `#fixedValueOverflow` on out-of-range results.
+/// ## Params
+/// - [val]: exact rational input.
+/// - [spec]: destination fixed-point specification.
+/// ## Returns
+/// `#ok(raw)` within `[min_raw, max_raw]`, or `#err(#fixedValueOverflow(...))`.
+quantize_rat_ties_to_even(val: Rat, spec: FixedSpec) -> #ok(int) | #err(QuantTypeError) {
+  raw = rat_round_ties_even(rat_mul(val, rat_from_int(pow2(spec.frac_bits))));
+  if !fixed_spec_contains_raw(spec, raw) {
+    #err(#fixedValueOverflow(int_to_str(raw), fixed_spec_display(spec)))
+  } else { #ok(raw) }
+}
+
+/// Shared exact aligned addition/subtraction kernel rounding into [dst] with overflow checking.
+/// ## Params
+/// - [a]: left raw scaled integer.
+/// - [a_spec]: left operand specification.
+/// - [b]: right raw scaled integer.
+/// - [b_spec]: right operand specification.
+/// - [dst]: destination specification.
+/// - [is_sub]: `true` for `a - b`, `false` for `a + b`.
+/// ## Returns
+/// `#ok(rounded)` or `#err(#fixedValueOverflow(...))`.
+local fixed_add_sub_inner(
+  a: int,
+  a_spec: FixedSpec,
+  b: int,
+  b_spec: FixedSpec,
+  dst: FixedSpec,
+  is_sub: bool,
+) -> #ok(int) | #err(QuantTypeError) {
+  // Align both operands to the finest fractional grid among a, b, and dst.
+  hi_frac = max(max(a_spec.frac_bits, b_spec.frac_bits), dst.frac_bits);
+  a_aligned = a * pow2(hi_frac - a_spec.frac_bits);
+  b_aligned = b * pow2(hi_frac - b_spec.frac_bits);
+  sum = if is_sub { a_aligned - b_aligned } else { a_aligned + b_aligned };
+  rounded = shift_round_ties_to_even(sum, hi_frac - dst.frac_bits);
+  if !fixed_spec_contains_raw(dst, rounded) {
+    #err(#fixedValueOverflow(int_to_str(rounded), fixed_spec_display(dst)))
+  } else { #ok(rounded) }
+}
+
+/// Exact aligned addition `a + b` of two fixed-point raw values into [dst].
+/// ## Params
+/// - [a]: left raw scaled integer.
+/// - [a_spec]: left operand specification.
+/// - [b]: right raw scaled integer.
+/// - [b_spec]: right operand specification.
+/// - [dst]: destination specification.
+/// ## Returns
+/// `#ok(rounded)` or `#err(#fixedValueOverflow(...))`.
+fixed_add_exact(a: int, a_spec: FixedSpec, b: int, b_spec: FixedSpec, dst: FixedSpec) -> #ok(int)
+  | #err(QuantTypeError) = fixed_add_sub_inner(a, a_spec, b, b_spec, dst, false);
+
+/// Exact aligned subtraction `a - b` of two fixed-point raw values into [dst].
+/// ## Params
+/// - [a]: left raw scaled integer.
+/// - [a_spec]: left operand specification.
+/// - [b]: right raw scaled integer.
+/// - [b_spec]: right operand specification.
+/// - [dst]: destination specification.
+/// ## Returns
+/// `#ok(rounded)` or `#err(#fixedValueOverflow(...))`.
+fixed_sub_exact(a: int, a_spec: FixedSpec, b: int, b_spec: FixedSpec, dst: FixedSpec) -> #ok(int)
+  | #err(QuantTypeError) = fixed_add_sub_inner(a, a_spec, b, b_spec, dst, true);
+
+/// Exact widening fixed-point multiplication (`a * b`) followed by unbiased ties-to-even shift rounding (or
+/// exact upscaling) into [dst].
+/// ## Params
+/// - [a]: left raw scaled integer.
+/// - [a_spec]: left operand specification.
+/// - [b]: right raw scaled integer.
+/// - [b_spec]: right operand specification.
+/// - [dst]: destination specification.
+/// ## Returns
+/// `#ok(rounded)` or `#err(#fixedValueOverflow(...))`.
+fixed_mul_round_ties_to_even(a: int, a_spec: FixedSpec, b: int, b_spec: FixedSpec, dst: FixedSpec) -> #ok(int)
+  | #err(QuantTypeError) {
+  prod = a * b;
+  prod_frac = a_spec.frac_bits + b_spec.frac_bits;
+  dst_frac = dst.frac_bits;
+  // Right-shift with ties-to-even when downscaling, or exact left-shift when upscaling.
+  rounded = if prod_frac >= dst_frac { shift_round_ties_to_even(prod, prod_frac - dst_frac) } else {
+    prod * pow2(dst_frac - prod_frac)
+  };
+  if !fixed_spec_contains_raw(dst, rounded) {
+    #err(#fixedValueOverflow(int_to_str(rounded), fixed_spec_display(dst)))
+  } else { #ok(rounded) }
+}

@@ -1,0 +1,106 @@
+//! Low-level hash-consed node insertion (`arena_try_intern_raw_node`) backing `types.arena_mu_unfold` and
+//! `types.arena_intern`.
+//!
+//! Mirrors `TypeArena::try_intern_raw_node` from `crates/zed-types/src/arena.rs`.
+
+import types.arena_hash.{type_node_eq, type_node_hash};
+
+import types.arena_mu_hooks.{compute_mu_meta, is_contractive_mu};
+
+import types.arena_node.{MuMeta, TypeArena, TypeId, TypeNode, arena_get};
+
+import types.arena_repr.{compute_node_carriers};
+
+import types.error.{TypeRefusal, refusal_capacity_overflow};
+
+/// Internal result carrying `(arena, id, pending_unfold)` during raw interning.
+///
+/// ## Fields
+/// - [arena]: updated `TypeArena`.
+/// - [id]: canonical interned `TypeId`.
+/// - [pending]: closed contractive `#mu` handles awaiting cached 1-step unfolding.
+struct RawInternOut { arena: TypeArena, id: TypeId, pending: [TypeId] }
+
+/// Fallible internal result for [arena_try_intern_raw_node].
+///
+/// ## Variants
+/// - [#ok]: succeeded with [RawInternOut].
+/// - [#err]: capacity overflow `TypeRefusal`.
+type RawInternRes = #ok(RawInternOut) | #err(TypeRefusal);
+
+/// Searches hash bucket [bucket] for a node structurally equal to [node].
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [bucket]: candidate `TypeId` entries sharing `type_node_hash(node)`.
+/// - [node]: target `TypeNode`.
+///
+/// ## Returns
+/// Matching existing `TypeId` or `#none`.
+local find_in_bucket(arena: TypeArena, bucket: [TypeId], node: TypeNode) -> TypeId | #none {
+  def_id = TypeId(raw: 0);
+  // Scan the hash bucket for a node structurally equal to `node`; stop at the first match.
+  loop {
+    initial i = 0;
+    initial done = false;
+    initial .found: TypeId | #none = #none;
+    while i < bucket.len && !done;
+    cid = bucket[i] else #outOfBounds -> def_id;
+    hit = match arena_get(arena, cid) { #none -> false, existing -> type_node_eq(existing, node) };
+    if hit {
+      found' = cid;
+      done' = true;
+    } else {
+      i' = i + 1;
+    };
+  }.found
+}
+
+/// Core hash-consed raw interner queuing closed contractive `#mu` nodes onto [pending].
+///
+/// Mirrors `TypeArena::try_intern_raw_node` (`arena.rs:354-392`) without draining `pending` yet so recursive
+/// unfoldings batch cleanly.
+///
+/// ## Params
+/// - [arena]: owning `TypeArena`.
+/// - [node]: canonical `TypeNode` to deduplicate or append.
+/// - [pending]: queue of newly interned closed contractive `#mu` handles.
+///
+/// ## Returns
+/// `#ok(RawInternOut)` or `#err(TypeRefusal)` when `arena.nodes.len >= arena.max_nodes`.
+arena_try_intern_raw_node(arena: TypeArena, node: TypeNode, pending: [TypeId]) -> RawInternRes {
+  h = type_node_hash(node);
+  bucket: [TypeId] = arena.buckets.get(h) else #notFound -> [];
+  match find_in_bucket(arena, bucket, node) {
+    #none -> if arena.nodes.len >= arena.max_nodes { #err(refusal_capacity_overflow("type arena")) } else {
+      cp = compute_node_carriers(arena, node);
+      meta0 = compute_mu_meta(arena, node);
+      // Mark non-contractive `Mu` nodes and queue closed contractive `Mu` for 1-step unfolding.
+      mu_info = match node {
+        #mu(_, body) -> {
+          contr = is_contractive_mu(arena, body);
+          m1 = MuMeta(
+            free_depth: meta0.free_depth,
+            contains_mu: meta0.contains_mu,
+            has_raw_mu: meta0.has_raw_mu || !contr,
+          );
+          q = m1.free_depth == 0 && contr;
+          (m1, q)
+        },
+        _ -> (meta0, false),
+      };
+      (meta, queue_unfold) = mu_info;
+      id = TypeId(raw: arena.nodes.len);
+      next_arena = arena with {
+        nodes = arena.nodes.push(node),
+        carriers = arena.carriers.push(cp.carriers),
+        full_carriers = arena.full_carriers.push(cp.full),
+        mu_meta = arena.mu_meta.push(meta),
+        buckets = arena.buckets.set(h, bucket.push(id)),
+      };
+      next_pending = if queue_unfold { pending.push(id) } else { pending };
+      #ok(RawInternOut(arena: next_arena, id:, pending: next_pending))
+    },
+    existing -> #ok(RawInternOut(arena:, id: existing, pending:)),
+  }
+}

@@ -1,0 +1,255 @@
+//! Core [FiniteLattice] data types and table construction/validation helpers (`design/04-04 §2.2`).
+//!
+//! Supporting table-validation and builder helpers for `types.facet.lattice`. Mirrors the internal helpers in
+//! `crates/zed-types/src/facet/lattice.rs`.
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.facet.error.{FacetError};
+
+/// Single entry in an explicit `meet` table: either `#empty` (no lower bound) or `#elem(d)`.
+///
+/// Mirrors Rust `Option<u16>` inside `Option<Vec<Option<u16>>>` and Zed's `((E, E) -> E | #empty) | #none`
+/// lattice specification.
+///
+/// ## Variants
+/// - [#empty]: operands share no common lower bound in the lattice.
+/// - [#elem]: greatest lower bound element index `d`.
+type MeetCell = #empty | #elem(int);
+
+/// Optional row-major `meet` table (`#none` when absent, `#some(table)` when present).
+///
+/// ## Variants
+/// - [#none]: lattice defines no `meet` operation.
+/// - [#some]: flat row-major $n \times n$ `[MeetCell]` table.
+type OptMeetTable = #none | #some([MeetCell]);
+
+/// Optional row-major element index table for `widen` or `narrow` construction.
+///
+/// ## Variants
+/// - [#none]: use the normative default (`join` for `widen`, `(a, b) -> b` for `narrow`).
+/// - [#some]: explicit flat row-major $n \times n$ `[int]` table.
+type OptElemTable = #none | #some([int]);
+
+/// Dense-indexed finite lattice `Lattice(E)` with $O(1)$ table lookups (`design/04-04 §2.2`).
+///
+/// ## Fields
+/// - [elem_names]: human-readable element labels indexed `0..n`.
+/// - [top]: index of the top element in `0..n`.
+/// - [le]: row-major $n \times n$ partial-order table `le(a, b)`.
+/// - [join]: row-major $n \times n$ least-upper-bound table `join(a, b)`.
+/// - `meet`: optional row-major $n \times n$ greatest-lower-bound table ([OptMeetTable]).
+/// - [widen]: row-major $n \times n$ widening operator table (defaults to [join]).
+/// - [narrow]: row-major $n \times n$ narrowing operator table (defaults to `(a, b) -> b`).
+struct FiniteLattice {
+  elem_names: [Utf8String],
+  top: int,
+  le: [bool],
+  join: [int],
+  meet: OptMeetTable,
+  widen: [int],
+  narrow: [int],
+}
+
+/// Builds the default narrowing table `(a, b) -> b` of size $n^2$ (`design/04-04 §2.2`).
+///
+/// ## Params
+/// - [n]: lattice element count.
+///
+/// ## Returns
+/// Row-major `n * n` array where entry `(a, b)` equals `b`.
+lattice_default_narrow(n: int) -> [int] {
+  // One row per `a`; each row lists `0..n`, so entry `(a, b)` is `b`.
+  loop {
+    initial a = 0;
+    initial .out: [int] = [];
+    while a < n;
+    // Append the row `0, 1, .., n - 1` directly onto `out`.
+    row = loop {
+      initial b = 0;
+      initial .acc = out;
+      while b < n;
+      b' = b + 1;
+      acc' = acc.push(b);
+    }.acc;
+    a' = a + 1;
+    out' = row;
+  }.out
+}
+
+/// Validates that every index in [table] lies in `0..n`.
+///
+/// ## Params
+/// - [label]: table name for diagnostics (`"join"`, `"widen"`, `"narrow"`).
+/// - [table]: flat element index table.
+/// - [n]: lattice cardinality.
+///
+/// ## Returns
+/// `#ok` if all entries are in range, else `#err(#malformedLatticeTable(...))`.
+lattice_check_elem_table(label: Utf8String, table: [int], n: int) -> #ok | #err(FacetError) {
+  // Scan the entries in order and stop at the first one outside `0..n`.
+  loop {
+    initial i = 0;
+    initial done = false;
+    initial .res: #ok | #err(FacetError) = #ok;
+    while i < table.len && !done;
+    v = table[i] else #outOfBounds -> -1;
+    if v < 0 || v >= n {
+      msg = label ++ " entry " ++ int_to_str(v) ++ " out of range 0.." ++ int_to_str(n);
+      res' = #err(#malformedLatticeTable(msg));
+      done' = true;
+    } else {
+      i' = i + 1;
+    };
+  }.res
+}
+
+/// Validates dimensions and element bounds of an optional explicit `meet` table.
+///
+/// ## Params
+/// - [m]: flat row-major meet cell array.
+/// - [n]: lattice cardinality.
+/// - [n_sq]: expected table size $n^2$.
+///
+/// ## Returns
+/// `#ok` if valid, else `#err(#malformedLatticeTable(...))`.
+lattice_validate_meet_table(m: [MeetCell], n: int, n_sq: int) -> #ok | #err(FacetError) {
+  if m.len != n_sq {
+    msg = "expected " ++ int_to_str(n_sq) ++ " entries for meet, got " ++ int_to_str(m.len);
+    #err(#malformedLatticeTable(msg))
+  } else {
+    // Scan the cells in order and stop at the first element outside `0..n`.
+    loop {
+      initial i = 0;
+      initial done = false;
+      initial .res: #ok | #err(FacetError) = #ok;
+      while i < m.len && !done;
+      cell = m[i] else #outOfBounds -> #empty;
+      match cell {
+        // An empty cell means the meet does not exist, which is always valid.
+        #empty -> {
+          i' = i + 1;
+        },
+        #elem(v) -> if v < 0 || v >= n {
+          msg = "meet entry " ++ int_to_str(v) ++ " out of range 0.." ++ int_to_str(n);
+          res' = #err(#malformedLatticeTable(msg));
+          done' = true;
+        } else {
+          i' = i + 1;
+        },
+      };
+    }.res
+  }
+}
+
+/// Validates an explicitly supplied `n * n` element table (`widen` or `narrow`).
+///
+/// ## Params
+/// - [label]: table name for error messages.
+/// - [t]: supplied explicit table.
+/// - [n]: lattice cardinality.
+/// - [n_sq]: expected table size $n^2$.
+///
+/// ## Returns
+/// `#ok(t)` when valid, else `#err(#malformedLatticeTable(...))`.
+lattice_validate_supplied(label: Utf8String, t: [int], n: int, n_sq: int) -> #ok([int]) | #err(FacetError) {
+  if t.len != n_sq {
+    msg = "expected " ++ int_to_str(n_sq) ++ " entries for " ++ label ++ ", got " ++ int_to_str(t.len);
+    #err(#malformedLatticeTable(msg))
+  } else { match lattice_check_elem_table(label, t, n) { #ok -> #ok(t), #err(e) -> #err(e) } }
+}
+
+/// Populates flat-lattice tables where distinct atoms are incomparable below [top].
+///
+/// ## Params
+/// - [names]: atoms followed by `top_name` at index [top].
+/// - [top]: index of `top` (`names.len - 1`).
+///
+/// ## Returns
+/// Complete flat [FiniteLattice].
+lattice_build_flat_tables(names: [Utf8String], top: int) -> FiniteLattice {
+  n = names.len;
+  // Populate row-major le, join, and meet tables for the flat poset.
+  built = loop {
+    initial a = 0;
+    initial .le_acc: [bool] = [];
+    initial .join_acc: [int] = [];
+    initial .meet_acc: [MeetCell] = [];
+    while a < n;
+    // Append row `a` of all three tables, one column `b` at a time.
+    row = loop {
+      initial b = 0;
+      initial .rl = le_acc;
+      initial .rj = join_acc;
+      initial .rm = meet_acc;
+      while b < n;
+      // Flat order: each element is below itself and below `top`, and nothing else.
+      le_v = a == b || b == top;
+      join_v = if a == b { a } else { top };
+      // Meet: equal elements and `top` give the other element; two distinct non-top elements have none.
+      meet_v: MeetCell = if a == b || b == top { #elem(a) } else if a == top { #elem(b) } else { #empty };
+      b' = b + 1;
+      rl' = rl.push(le_v);
+      rj' = rj.push(join_v);
+      rm' = rm.push(meet_v);
+    };
+    a' = a + 1;
+    le_acc' = row.rl;
+    join_acc' = row.rj;
+    meet_acc' = row.rm;
+  };
+  FiniteLattice(
+    elem_names: names,
+    top:,
+    le: built.le_acc,
+    join: built.join_acc,
+    meet: #some(built.meet_acc),
+    widen: built.join_acc,
+    narrow: lattice_default_narrow(n),
+  )
+}
+
+/// Populates totally-ordered ascending chain tables `e_0 < e_1 < ... < e_{n-1} = top`.
+///
+/// ## Params
+/// - [ascending_names]: non-empty element names in strictly ascending order.
+///
+/// ## Returns
+/// Complete chain [FiniteLattice].
+lattice_build_chain_tables(ascending_names: [Utf8String]) -> FiniteLattice {
+  n = ascending_names.len;
+  top = n - 1;
+  // Populate row-major le (`a <= b`), join (`max`), and meet (`min`) tables.
+  built = loop {
+    initial a = 0;
+    initial .le_acc: [bool] = [];
+    initial .join_acc: [int] = [];
+    initial .meet_acc: [MeetCell] = [];
+    while a < n;
+    // Append row `a` of all three tables, one column `b` at a time.
+    row = loop {
+      initial b = 0;
+      initial .rl = le_acc;
+      initial .rj = join_acc;
+      initial .rm = meet_acc;
+      while b < n;
+      b' = b + 1;
+      rl' = rl.push(a <= b);
+      rj' = rj.push(max(a, b));
+      rm' = rm.push(#elem(min(a, b)));
+    };
+    a' = a + 1;
+    le_acc' = row.rl;
+    join_acc' = row.rj;
+    meet_acc' = row.rm;
+  };
+  FiniteLattice(
+    elem_names: ascending_names,
+    top:,
+    le: built.le_acc,
+    join: built.join_acc,
+    meet: #some(built.meet_acc),
+    widen: built.join_acc,
+    narrow: lattice_default_narrow(n),
+  )
+}

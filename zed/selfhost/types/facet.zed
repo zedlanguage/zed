@@ -1,0 +1,403 @@
+//! Unified compile-time facet algebra, finite lattice verification, prelude facet catalog, language-defined
+//! fact classification, and content-addressed reduction registry (`design/04-04 §2` & `§3`).
+//!
+//! Public facade. Mirrors `crates/zed-types/src/facet.rs` across its submodules (`types`, `arg`, `error`,
+//! `lattice`, `lattice_verify`, `defs`, `prelude`, `prelude_facts`, `registry`, and `facet_set`). Every facet
+//! and reduction is identified by a domain-separated BLAKE3 content address invariant to declaration and
+//! registration order.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{FramedHasher};
+
+import types.facet.arg as farg;
+
+import types.facet.defs as fdefs;
+
+import types.facet.error as ferr;
+
+import types.facet.facet_set as fset;
+
+import types.facet.lattice as flat;
+
+import types.facet.lattice_verify as flv;
+
+import types.facet.prelude as fpre;
+
+import types.facet.prelude_facts as fpf;
+
+import types.facet.registry as freg;
+
+import types.facet.target as ftgt;
+
+import types.facet.types as fty;
+
+/// Re-exported content-addressed facet identifier (`fty.FacetId`).
+type FacetId = fty.FacetId;
+
+/// Re-exported content-addressed reduction identifier (`fty.ReductionId`).
+type ReductionId = fty.ReductionId;
+
+/// Re-exported normative facet kind (`fty.FacetKind`).
+type FacetKind = fty.FacetKind;
+
+/// Re-exported propagation transfer class (`fty.TransferClass`).
+type TransferClass = fty.TransferClass;
+
+/// Re-exported canonical printed form (`fty.PrintedForm`).
+type PrintedForm = fty.PrintedForm;
+
+/// Re-exported target category bitmask (`ftgt.FacetTarget`).
+type FacetTarget = ftgt.FacetTarget;
+
+/// Re-exported core unary operator enum (`ftgt.FacetOpUnary`).
+type FacetOpUnary = ftgt.FacetOpUnary;
+
+/// Re-exported core binary operator enum (`ftgt.FacetOpBinary`).
+type FacetOpBinary = ftgt.FacetOpBinary;
+
+/// Re-exported named field pair for `#named` facet arguments (`farg.FacetNamedField`).
+type FacetNamedField = farg.FacetNamedField;
+
+/// Re-exported canonical compile-time facet argument value (`farg.FacetArg`).
+type FacetArg = farg.FacetArg;
+
+/// Re-exported lattice law kind (`ferr.LatticeLawKind`).
+type LatticeLawKind = ferr.LatticeLawKind;
+
+/// Re-exported structured facet error (`ferr.FacetError`).
+type FacetError = ferr.FacetError;
+
+/// Re-exported meet table cell (`flat.MeetCell`).
+type MeetCell = flat.MeetCell;
+
+/// Re-exported optional meet table (`flat.OptMeetTable`).
+type OptMeetTable = flat.OptMeetTable;
+
+/// Re-exported optional element index table (`flat.OptElemTable`).
+type OptElemTable = flat.OptElemTable;
+
+/// Re-exported dense-indexed finite lattice (`flat.FiniteLattice`).
+type FiniteLattice = flat.FiniteLattice;
+
+/// Re-exported evaluation result type transformation (`fdefs.TypeChangeKind`).
+type TypeChangeKind = fdefs.TypeChangeKind;
+
+/// Re-exported facet definition construction input (`fdefs.FacetDefInput`).
+type FacetDefInput = fdefs.FacetDefInput;
+
+/// Re-exported validated facet definition (`fdefs.FacetDef`).
+type FacetDef = fdefs.FacetDef;
+
+/// Re-exported reduction definition construction input (`fdefs.ReductionDefInput`).
+type ReductionDefInput = fdefs.ReductionDefInput;
+
+/// Re-exported validated reduction definition (`fdefs.ReductionDef`).
+type ReductionDef = fdefs.ReductionDef;
+
+/// Re-exported language-defined fact category (`fpf.LangFactCategory`).
+type LangFactCategory = fpf.LangFactCategory;
+
+/// Re-exported language-defined fact descriptor (`fpf.LangFactDef`).
+type LangFactDef = fpf.LangFactDef;
+
+/// Re-exported facet attachment provenance (`fset.FacetOrigin`).
+type FacetOrigin = fset.FacetOrigin;
+
+/// Re-exported single facet attachment entry (`fset.FacetAttachment`).
+type FacetAttachment = fset.FacetAttachment;
+
+/// Re-exported fact attachment outcome (`fset.AttachOutcome`).
+type AttachOutcome = fset.AttachOutcome;
+
+/// Re-exported pairwise contradiction validator type (`fset.RepeatablePairValidator`).
+type RepeatablePairValidator = fset.RepeatablePairValidator;
+
+/// Re-exported content-addressed facet registry (`freg.FacetRegistry`).
+type FacetRegistry = freg.FacetRegistry;
+
+/// Re-exported facet registration result pair (`freg.RegFacetOut`).
+type RegFacetOut = freg.RegFacetOut;
+
+/// Re-exported reduction registration result pair (`freg.RegReductionOut`).
+type RegReductionOut = freg.RegReductionOut;
+
+/// Re-exported canonical attached facet set (`fset.FacetSet`).
+type FacetSet = fset.FacetSet;
+
+/// Re-exported attachment result pair (`fset.AttachOut`).
+type AttachOut = fset.AttachOut;
+
+/// Exact normative count of prelude facets (`24`, delegates to `fpre.prelude_facet_count`).
+///
+/// ## Returns
+/// Constant `24`.
+prelude_facet_count() -> int {
+  fpre.prelude_facet_count()
+}
+
+/// Constructs all 24 canonical prelude [FacetDef] entries (`design/04-04 §2.4`).
+///
+/// ## Returns
+/// 24-element `[FacetDef]` array.
+prelude_facet_defs() -> [FacetDef] {
+  fpre.prelude_facet_defs()
+}
+
+/// Returns all 34 normative language-defined facts (`design/04-04 §2.4`).
+///
+/// ## Returns
+/// 34-element `[LangFactDef]` array.
+language_defined_facts() -> [LangFactDef] {
+  fpf.language_defined_facts()
+}
+
+/// Creates an empty [FacetRegistry] preloaded only with the 34 language-defined facts.
+///
+/// ## Returns
+/// Empty [FacetRegistry].
+facet_registry_empty() -> FacetRegistry {
+  freg.facet_registry_empty()
+}
+
+/// Creates a [FacetRegistry] pre-populated with all 24 prelude facets and 34 language facts.
+///
+/// ## Returns
+/// Prelude [FacetRegistry].
+facet_registry_with_prelude() -> FacetRegistry {
+  freg.facet_registry_with_prelude()
+}
+
+/// Registers a validated [FacetDef] idempotently in [reg].
+///
+/// ## Params
+/// - [reg]: current registry.
+/// - [def]: validated facet descriptor.
+///
+/// ## Returns
+/// `#ok(RegFacetOut)` or `#err(FacetError)`.
+facet_registry_register_facet(reg: FacetRegistry, def: FacetDef) -> #ok(RegFacetOut) | #err(FacetError) {
+  freg.facet_registry_register_facet(reg, def)
+}
+
+/// Registers a validated [ReductionDef] in canonical ascending [ReductionId] order.
+///
+/// ## Params
+/// - [reg]: current registry.
+/// - [red]: validated reduction descriptor.
+///
+/// ## Returns
+/// `#ok(RegReductionOut)` or `#err(FacetError)`.
+facet_registry_register_reduction(reg: FacetRegistry, red: ReductionDef) -> #ok(RegReductionOut)
+  | #err(FacetError) {
+  freg.facet_registry_register_reduction(reg, red)
+}
+
+/// Looks up a registered [FacetDef] by [id].
+///
+/// ## Params
+/// - [reg]: registry.
+/// - [id]: facet id.
+///
+/// ## Returns
+/// Matching [FacetDef] or `#none`.
+facet_registry_get_by_id(reg: FacetRegistry, id: FacetId) -> FacetDef | #none {
+  freg.facet_registry_get_by_id(reg, id)
+}
+
+/// Looks up a registered [FacetDef] by canonical [name].
+///
+/// ## Params
+/// - [reg]: registry.
+/// - [name]: facet name.
+///
+/// ## Returns
+/// Matching [FacetDef] or `#none`.
+facet_registry_get_by_name(reg: FacetRegistry, name: Utf8String) -> FacetDef | #none {
+  freg.facet_registry_get_by_name(reg, name)
+}
+
+/// Looks up a registered [FacetId] by canonical [name].
+///
+/// ## Params
+/// - [reg]: registry.
+/// - [name]: facet name.
+///
+/// ## Returns
+/// Matching [FacetId] or `#none`.
+facet_registry_id_by_name(reg: FacetRegistry, name: Utf8String) -> FacetId | #none {
+  freg.facet_registry_id_by_name(reg, name)
+}
+
+/// Looks up a registered [ReductionDef] by [id].
+///
+/// ## Params
+/// - [reg]: registry.
+/// - [id]: reduction id.
+///
+/// ## Returns
+/// Matching [ReductionDef] or `#none`.
+facet_registry_reduction_by_id(reg: FacetRegistry, id: ReductionId) -> ReductionDef | #none {
+  freg.facet_registry_reduction_by_id(reg, id)
+}
+
+/// Looks up a language-defined fact by [name].
+///
+/// ## Params
+/// - [reg]: registry.
+/// - [name]: fact name without `@`.
+///
+/// ## Returns
+/// Matching [LangFactDef] or `#none`.
+facet_registry_lookup_lang_fact(reg: FacetRegistry, name: Utf8String) -> LangFactDef | #none {
+  freg.facet_registry_lookup_lang_fact(reg, name)
+}
+
+/// Returns all registered reductions in canonical ascending [ReductionId] order.
+///
+/// ## Params
+/// - [reg]: registry.
+///
+/// ## Returns
+/// Canonically sorted `[ReductionDef]` array.
+facet_registry_ordered_reductions(reg: FacetRegistry) -> [ReductionDef] {
+  freg.facet_registry_ordered_reductions(reg)
+}
+
+/// Returns canonical ascending [ReductionId]s targeting facet [of].
+///
+/// ## Params
+/// - [reg]: registry.
+/// - [of]: target facet id.
+///
+/// ## Returns
+/// Sorted `[ReductionId]` array.
+facet_registry_ordered_reduction_ids_for(reg: FacetRegistry, of: FacetId) -> [ReductionId] {
+  freg.facet_registry_ordered_reduction_ids_for(reg, of)
+}
+
+/// Creates an empty [FacetSet].
+///
+/// ## Returns
+/// Empty [FacetSet].
+facet_set_new() -> FacetSet {
+  fset.facet_set_new()
+}
+
+/// Attaches [att] to [set], enforcing repeatability and contradiction rules.
+///
+/// ## Params
+/// - [set]: current facet set.
+/// - [reg]: facet registry.
+/// - [att]: attachment entry.
+/// - [pair_validator]: optional pairwise contradiction validator.
+///
+/// ## Returns
+/// `#ok(AttachOut)` or `#err(FacetError)`.
+facet_set_attach(
+  set: FacetSet,
+  reg: FacetRegistry,
+  att: FacetAttachment,
+  pair_validator: RepeatablePairValidator,
+) -> #ok(AttachOut) | #err(FacetError) {
+  fset.facet_set_attach(set, reg, att, pair_validator)
+}
+
+/// Removes `facet_id(exact_arg)` via `without` under all three normative rules (`§2.3.5`).
+///
+/// ## Params
+/// - [set]: current facet set.
+/// - [reg]: facet registry.
+/// - [facet_id]: facet to remove.
+/// - [exact_arg]: exact expected argument.
+/// - [on_type]: `true` iff applied to a type rather than a value expression.
+///
+/// ## Returns
+/// `#ok(FacetSet)` or `#err(FacetError)`.
+facet_set_remove_without(
+  set: FacetSet,
+  reg: FacetRegistry,
+  facet_id: FacetId,
+  exact_arg: FacetArg,
+  on_type: bool,
+) -> #ok(FacetSet) | #err(FacetError) {
+  fset.facet_set_remove_without(set, reg, facet_id, exact_arg, on_type)
+}
+
+/// Computes the canonical insertion-order-independent BLAKE3 digest of [set].
+///
+/// ## Params
+/// - [set]: facet set.
+///
+/// ## Returns
+/// Canonical 32-byte `Digest`.
+facet_set_canonical_digest(set: FacetSet) -> Digest {
+  fset.facet_set_canonical_digest(set)
+}
+
+/// Validates and constructs a content-addressed [FacetDef].
+///
+/// ## Params
+/// - [input]: unvalidated [FacetDefInput].
+///
+/// ## Returns
+/// `#ok(FacetDef)` or `#err(FacetError)`.
+facet_def_new(input: FacetDefInput) -> #ok(FacetDef) | #err(FacetError) {
+  fdefs.facet_def_new(input)
+}
+
+/// Validates and constructs a content-addressed [ReductionDef].
+///
+/// ## Params
+/// - [input]: unvalidated [ReductionDefInput].
+///
+/// ## Returns
+/// `#ok(ReductionDef)` or `#err(FacetError)`.
+reduction_def_new(input: ReductionDefInput) -> #ok(ReductionDef) | #err(FacetError) {
+  fdefs.reduction_def_new(input)
+}
+
+/// Exhaustively verifies all nine normative `Lattice(E)` laws on [lat].
+///
+/// ## Params
+/// - [lat]: finite lattice.
+///
+/// ## Returns
+/// `#ok` or `#err(#latticeLawViolation(...))`.
+lattice_verify_laws(lat: FiniteLattice) -> #ok | #err(FacetError) {
+  flv.lattice_verify_laws(lat)
+}
+
+/// Formats [err] identically to Rust's `Display for FacetError`.
+///
+/// ## Params
+/// - [err]: structured facet error.
+///
+/// ## Returns
+/// Diagnostic message string.
+facet_error_display(err: FacetError) -> Utf8String {
+  ferr.facet_error_display(err)
+}
+
+/// Formats [arg] identically to Rust's `Display for FacetArg`.
+///
+/// ## Params
+/// - [arg]: compile-time facet argument.
+///
+/// ## Returns
+/// Surface display string.
+facet_arg_display(arg: FacetArg) -> Utf8String {
+  farg.facet_arg_display(arg)
+}
+
+/// Injectively hashes [arg] into [h] matching Rust `FacetArg::write_hash` byte-for-byte.
+///
+/// ## Params
+/// - [arg]: compile-time facet argument.
+/// - [h]: active `FramedHasher`.
+///
+/// ## Returns
+/// Updated `FramedHasher`.
+facet_arg_write_hash(arg: FacetArg, h: FramedHasher) -> FramedHasher {
+  farg.facet_arg_write_hash(arg, h)
+}

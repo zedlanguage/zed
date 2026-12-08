@@ -1,0 +1,295 @@
+//! Quantization scale carrier types ([ScaleCarrier]), zero-point modes ([ZeroPointMode]), and
+//! block/channel/tensor scaling layouts ([QuantScale]).
+//!
+//! Mirrors `crates/zed-types/src/quant/scale.rs` 1-to-1, preserving every variant discriminant tag (`0..=6`,
+//! `0..=1`, `0..=5`), bit width, surface display string, and framed BLAKE3 serialization sequence.
+
+import hash.hasher.{FramedHasher};
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.quant.error.{strip_leading_hash};
+
+/// Numeric carrier storing quantization block/channel/tensor scales.
+///
+/// Mirrors `zed_types::quant::ScaleCarrier` (`#[repr(u8)]` tags `0..=6`).
+///
+/// ## Variants
+/// - [#f64]: IEEE 754 binary64 (`f64`, 64 bits, tag `0`).
+/// - [#f32]: IEEE 754 binary32 (`f32`, 32 bits, tag `1`).
+/// - [#f16]: IEEE 754 binary16 (`f16`, 16 bits, tag `2`).
+/// - [#bf16]: bfloat16 (`bf16`, 16 bits, tag `3`).
+/// - [#e8m0]: OCP MX shared exponent (`#e8m0`, 8 bits, tag `4`).
+/// - [#fp8E4M3]: IEEE P3109 FP8 E4M3 (`#fp8_e4m3`, 8 bits, tag `5`).
+/// - [#fp8E5M2]: IEEE P3109 FP8 E5M2 (`#fp8_e5m2`, 8 bits, tag `6`).
+type ScaleCarrier = #f64 | #f32 | #f16 | #bf16 | #e8m0 | #fp8E4M3 | #fp8E5M2;
+
+/// Zero-point mode for affine/symmetric integer quantization.
+///
+/// Mirrors `zed_types::quant::ZeroPointMode` (`#[repr(u8)]` tags `0..=1`).
+///
+/// ## Variants
+/// - [#symmetric]: implicit zero point `0` (`#symmetric`, tag `0`, default).
+/// - [#asymmetric]: explicit per-group/channel zero point (`#asymmetric`, tag `1`).
+type ZeroPointMode = #symmetric | #asymmetric;
+
+/// Quantization scaling granularity and scale-carrier layout (`design/04-05 §6`).
+///
+/// Mirrors all 6 variants of `zed_types::quant::QuantScale`.
+///
+/// ## Variants
+/// - [#none]: no external scale (`#none`, tag `0`).
+/// - [#perTensor]: tensor-wide scale `(scale_type, zero_point)` (tag `1`).
+/// - [#perChannel]: per-channel scale `(axis, scale_type, zero_point)` (tag `2`).
+/// - [#group]: contiguous group scale `(size, scale_type, zero_point)` (tag `3`).
+/// - [#mx]: OCP MX v1.0 microscaling `(block_size, scale_type)` (tag `4`).
+/// - [#nvFp4]: NVFP4 two-level microscaling `(block_size, scale_type, outer_type)` (tag `5`).
+type QuantScale = #none
+  | #perTensor(ScaleCarrier, ZeroPointMode)
+  | #perChannel(int, ScaleCarrier, ZeroPointMode)
+  | #group(int, ScaleCarrier, ZeroPointMode)
+  | #mx(int, ScaleCarrier)
+  | #nvFp4(int, ScaleCarrier, ScaleCarrier);
+
+/// Returns the canonical `u8` discriminant (`0..=6`) for [c].
+///
+/// ## Params
+/// - [c]: scale carrier variant.
+///
+/// ## Returns
+/// Discriminant byte matching Rust `ScaleCarrier as u8`.
+scale_carrier_disc(c: ScaleCarrier) -> int {
+  match c { #f64 -> 0, #f32 -> 1, #f16 -> 2, #bf16 -> 3, #e8m0 -> 4, #fp8E4M3 -> 5, #fp8E5M2 -> 6 }
+}
+
+/// Structural equality on [ScaleCarrier].
+///
+/// ## Params
+/// - [a]: first scale carrier.
+/// - [b]: second scale carrier.
+///
+/// ## Returns
+/// `true` iff [a] and [b] represent the same carrier.
+scale_carrier_eq(a: ScaleCarrier, b: ScaleCarrier) -> bool {
+  scale_carrier_disc(a) == scale_carrier_disc(b)
+}
+
+/// Parses a scale carrier name with or without a leading `"#"`.
+///
+/// Recognizes `f64`, `f32`, `f16`, `bf16`, `#e8m0`, `#fp8_e4m3`, and `#fp8_e5m2`.
+///
+/// ## Params
+/// - [raw]: surface scale carrier spelling.
+///
+/// ## Returns
+/// Matching [ScaleCarrier], or `#none` for unrecognized names.
+scale_carrier_parse(raw: Utf8String) -> ScaleCarrier | #none {
+  name = strip_leading_hash(raw);
+  // Match canonical spellings without leading `#`.
+  if name == "f64" { #f64 } else if name == "f32" { #f32 } else if name == "f16" { #f16 } else if name
+    == "bf16" { #bf16 } else if name == "e8m0" { #e8m0 } else if name == "fp8_e4m3" { #fp8E4M3 } else if name
+    == "fp8_e5m2" { #fp8E5M2 } else { #none }
+}
+
+/// Returns the storage width in bits for one [ScaleCarrier] entry.
+///
+/// ## Params
+/// - [c]: scale carrier variant.
+///
+/// ## Returns
+/// Storage bit width (`64`, `32`, `16`, or `8`).
+scale_carrier_bits(c: ScaleCarrier) -> int {
+  match c { #f64 -> 64, #f32 -> 32, #f16 -> 16, #bf16 -> 16, #e8m0 -> 8, #fp8E4M3 -> 8, #fp8E5M2 -> 8 }
+}
+
+/// Returns the canonical surface spelling for [c].
+///
+/// ## Params
+/// - [c]: scale carrier variant.
+///
+/// ## Returns
+/// Surface name (`"f64"`, `"f32"`, `"f16"`, `"bf16"`, `"#e8m0"`, `"#fp8_e4m3"`, or `"#fp8_e5m2"`).
+scale_carrier_as_str(c: ScaleCarrier) -> Utf8String {
+  match c {
+    #f64 -> "f64",
+    #f32 -> "f32",
+    #f16 -> "f16",
+    #bf16 -> "bf16",
+    #e8m0 -> "#e8m0",
+    #fp8E4M3 -> "#fp8_e4m3",
+    #fp8E5M2 -> "#fp8_e5m2",
+  }
+}
+
+/// Formats [c] identically to `Display for ScaleCarrier`.
+///
+/// ## Params
+/// - [c]: scale carrier variant.
+///
+/// ## Returns
+/// Canonical surface spelling of [c].
+scale_carrier_display(c: ScaleCarrier) -> Utf8String {
+  scale_carrier_as_str(c)
+}
+
+/// Returns the default [ZeroPointMode] (`#symmetric`).
+///
+/// ## Returns
+/// `#symmetric`.
+zero_point_mode_default() -> ZeroPointMode {
+  #symmetric
+}
+
+/// Returns the canonical `u8` discriminant (`0` or `1`) for [z].
+///
+/// ## Params
+/// - [z]: zero-point mode.
+///
+/// ## Returns
+/// `0` for `#symmetric`, `1` for `#asymmetric`.
+zero_point_mode_disc(z: ZeroPointMode) -> int {
+  match z { #symmetric -> 0, #asymmetric -> 1 }
+}
+
+/// Structural equality on [ZeroPointMode].
+///
+/// ## Params
+/// - [a]: first zero-point mode.
+/// - [b]: second zero-point mode.
+///
+/// ## Returns
+/// `true` iff both modes match.
+zero_point_mode_eq(a: ZeroPointMode, b: ZeroPointMode) -> bool {
+  zero_point_mode_disc(a) == zero_point_mode_disc(b)
+}
+
+/// Returns the canonical atom spelling (`"#symmetric"` or `"#asymmetric"`).
+///
+/// ## Params
+/// - [z]: zero-point mode.
+///
+/// ## Returns
+/// Atom spelling string.
+zero_point_mode_as_str(z: ZeroPointMode) -> Utf8String {
+  match z { #symmetric -> "#symmetric", #asymmetric -> "#asymmetric" }
+}
+
+/// Writes [s] injectively into [h] using exact variant tags `0..=5`.
+///
+/// Mirrors `QuantScale::write_hash` bit-for-bit across every variant payload.
+///
+/// ## Params
+/// - [s]: quantization scale descriptor.
+/// - [h]: active `FramedHasher`.
+///
+/// ## Returns
+/// Updated `FramedHasher` with the framed variant appended.
+quant_scale_write_hash(s: QuantScale, h: FramedHasher) -> FramedHasher {
+  match s {
+    #none -> h.write_variant(0, hh -> hh),
+    #perTensor(st, zp) -> {
+      // Tag 1: scale_type (u8), zero_point (u8).
+      h.write_variant(1, hh -> hh.write_u8(scale_carrier_disc(st)).write_u8(zero_point_mode_disc(zp)))
+    },
+    #perChannel(axis, st, zp) -> {
+      // Tag 2: axis (u32), scale_type (u8), zero_point (u8).
+      h.write_variant(
+        2,
+        hh -> { hh.write_u32(axis).write_u8(scale_carrier_disc(st)).write_u8(zero_point_mode_disc(zp)) },
+      )
+    },
+    #group(size, st, zp) -> {
+      // Tag 3: size (u32), scale_type (u8), zero_point (u8).
+      h.write_variant(
+        3,
+        hh -> { hh.write_u32(size).write_u8(scale_carrier_disc(st)).write_u8(zero_point_mode_disc(zp)) },
+      )
+    },
+    #mx(block_size, st) -> {
+      // Tag 4: block_size (u32), scale_type (u8).
+      h.write_variant(4, hh -> hh.write_u32(block_size).write_u8(scale_carrier_disc(st)))
+    },
+    #nvFp4(block_size, st, ot) -> {
+      // Tag 5: block_size (u32), scale_type (u8), outer_type (u8).
+      h.write_variant(
+        5,
+        hh -> { hh.write_u32(block_size).write_u8(scale_carrier_disc(st)).write_u8(scale_carrier_disc(ot)) },
+      )
+    },
+  }
+}
+
+/// Formats [s] identically to `Display for QuantScale`.
+///
+/// ## Params
+/// - [s]: quantization scale descriptor.
+///
+/// ## Returns
+/// Canonical surface display string.
+quant_scale_display(s: QuantScale) -> Utf8String {
+  match s {
+    #none -> "#none",
+    #perTensor(st, zp) -> "#perTensor(type: "
+      ++ scale_carrier_as_str(st)
+      ++ ", zeroPoint: "
+      ++ zero_point_mode_as_str(zp)
+      ++ ")",
+    #perChannel(axis, st, zp) -> "#perChannel(axis: "
+      ++ int_to_str(axis)
+      ++ ", type: "
+      ++ scale_carrier_as_str(st)
+      ++ ", zeroPoint: "
+      ++ zero_point_mode_as_str(zp)
+      ++ ")",
+    #group(size, st, zp) -> "#group(size: "
+      ++ int_to_str(size)
+      ++ ", type: "
+      ++ scale_carrier_as_str(st)
+      ++ ", zeroPoint: "
+      ++ zero_point_mode_as_str(zp)
+      ++ ")",
+    #mx(block_size, st) -> "#mx(block: "
+      ++ int_to_str(block_size)
+      ++ ", type: "
+      ++ scale_carrier_as_str(st)
+      ++ ")",
+    #nvFp4(block_size, st, ot) -> "#nvfp4(block: "
+      ++ int_to_str(block_size)
+      ++ ", type: "
+      ++ scale_carrier_as_str(st)
+      ++ ", outer: "
+      ++ scale_carrier_as_str(ot)
+      ++ ")",
+  }
+}
+
+/// Structural equality comparison on [QuantScale].
+///
+/// ## Params
+/// - [a]: first scale descriptor.
+/// - [b]: second scale descriptor.
+///
+/// ## Returns
+/// `true` iff both scales share the same variant and equal fields.
+quant_scale_eq(a: QuantScale, b: QuantScale) -> bool {
+  match a {
+    #none -> match b { #none -> true, _ -> false },
+    #perTensor(st1, zp1) -> match b {
+      #perTensor(st2, zp2) -> scale_carrier_eq(st1, st2) && zero_point_mode_eq(zp1, zp2),
+      _ -> false,
+    },
+    #perChannel(ax1, st1, zp1) -> match b {
+      #perChannel(ax2, st2, zp2) -> ax1 == ax2 && scale_carrier_eq(st1, st2) && zero_point_mode_eq(zp1, zp2),
+      _ -> false,
+    },
+    #group(sz1, st1, zp1) -> match b {
+      #group(sz2, st2, zp2) -> sz1 == sz2 && scale_carrier_eq(st1, st2) && zero_point_mode_eq(zp1, zp2),
+      _ -> false,
+    },
+    #mx(bs1, st1) -> match b { #mx(bs2, st2) -> bs1 == bs2 && scale_carrier_eq(st1, st2), _ -> false },
+    #nvFp4(bs1, st1, ot1) -> match b {
+      #nvFp4(bs2, st2, ot2) -> bs1 == bs2 && scale_carrier_eq(st1, st2) && scale_carrier_eq(ot1, ot2),
+      _ -> false,
+    },
+  }
+}

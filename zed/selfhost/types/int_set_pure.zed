@@ -1,0 +1,127 @@
+//! Canonical `IntDomain` ordering and pure interval/finite-set difference emptiness.
+//!
+//! Mirrors `cmp_int_domain`, `push_domain_as_spans`, and `pure_int_diff_is_empty` from
+//! `crates/zed-types/src/int_set.rs` so `types.int_set` stays well under the 500-LOC cap.
+
+import domains.bound.{bound_cmp};
+
+import domains.congruence.{Congruence};
+
+import domains.product.{IntDomain};
+
+import types.int_set.{IntSpan, int_span_from_interval, merge_int_spans, spans_covered_by};
+
+/// Lexicographically compares two `[int]` slices (`-1`, `0`, or `1`).
+///
+/// ## Params
+/// - [a]: first array.
+/// - [b]: second array.
+///
+/// ## Returns
+/// Lexicographic ordering result.
+local cmp_int_slices(a: [int], b: [int]) -> int {
+  n = min(a.len, b.len);
+  // Compare the common prefix element by element; `ord` stops the loop at the first difference.
+  c = loop {
+    initial i = 0;
+    initial .ord = 0;
+    while i < n && ord == 0;
+    va = a[i] else #outOfBounds -> 0;
+    vb = b[i] else #outOfBounds -> 0;
+    i' = i + 1;
+    ord' = if va < vb { -1 } else if va > vb { 1 } else { 0 };
+  }.ord;
+  // Equal prefixes: the shorter slice sorts first.
+  if c != 0 { c } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+/// Deterministic canonical ordering (`-1`, `0`, `1`) over `IntDomain` for order-independent printing.
+///
+/// Mirrors `crate::int_set::cmp_int_domain` (interval lo, interval hi, congruence modulus, congruence
+/// residue, optional finite set slice).
+///
+/// ## Params
+/// - [a]: first integer domain.
+/// - [b]: second integer domain.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+cmp_int_domain(a: IntDomain, b: IntDomain) -> int {
+  iv_c = match a.interval {
+    #empty -> match b.interval { #empty -> 0, _ -> -1 },
+    #range(alo, ahi) -> match b.interval {
+      #empty -> 1,
+      #range(blo, bhi) -> {
+        match bound_cmp(alo, blo) {
+          #lt -> -1,
+          #gt -> 1,
+          #eq -> match bound_cmp(ahi, bhi) { #lt -> -1, #eq -> 0, #gt -> 1 },
+        }
+      },
+    },
+  };
+  if iv_c != 0 { iv_c } else if a.congruence.modulus != b.congruence.modulus {
+    if a.congruence.modulus < b.congruence.modulus { -1 } else { 1 }
+  } else if a.congruence.residue != b.congruence.residue {
+    if a.congruence.residue < b.congruence.residue { -1 } else { 1 }
+  } else {
+    match a.finite {
+      #none -> match b.finite { #none -> 0, #some(_) -> -1 },
+      #some(fa) -> match b.finite { #none -> 1, #some(fb) -> cmp_int_slices(fa.elems, fb.elems) },
+    }
+  }
+}
+
+/// Expands a non-congruence `IntDomain` into `IntSpan` entries appended to [out].
+///
+/// ## Params
+/// - [d]: integer domain without active non-trivial congruence.
+/// - [out]: span accumulator.
+///
+/// ## Returns
+/// Extended span array.
+push_domain_as_spans(d: IntDomain, out: [IntSpan]) -> [IntSpan] {
+  match d.finite {
+    #none -> match int_span_from_interval(d.interval) { #none -> out, sp -> out.push(sp) },
+    // Each literal becomes a one-point span.
+    #some(s) -> loop {
+      initial i = 0;
+      initial .acc = out;
+      while i < s.elems.len;
+      x = s.elems[i] else #outOfBounds -> 0;
+      i' = i + 1;
+      acc' = acc.push(IntSpan(lo: #finite(x), hi: #finite(x)));
+    }.acc,
+  }
+}
+
+/// Exact $O((P + N) \log(P + N))$ difference emptiness for pure interval/finite-set domains.
+///
+/// ## Params
+/// - [pos]: positive pure domains.
+/// - [neg]: negative pure domains.
+///
+/// ## Returns
+/// `true` iff $(\bigcup \text{pos}) \setminus (\bigcup \text{neg}) = \emptyset$.
+pure_int_diff_is_empty(pos: [IntDomain], neg: [IntDomain]) -> bool {
+  def_d = IntDomain(interval: #empty, congruence: Congruence(modulus: 1, residue: 0), finite: #none);
+  // Turn every positive domain into spans.
+  pos_spans = loop {
+    initial i = 0;
+    initial .acc: [IntSpan] = [];
+    while i < pos.len;
+    d = pos[i] else #outOfBounds -> def_d;
+    i' = i + 1;
+    acc' = push_domain_as_spans(d, acc);
+  }.acc;
+  // Turn every negative domain into spans.
+  neg_spans = loop {
+    initial i = 0;
+    initial .acc: [IntSpan] = [];
+    while i < neg.len;
+    d = neg[i] else #outOfBounds -> def_d;
+    i' = i + 1;
+    acc' = push_domain_as_spans(d, acc);
+  }.acc;
+  spans_covered_by(merge_int_spans(pos_spans), merge_int_spans(neg_spans))
+}

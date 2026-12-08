@@ -1,0 +1,153 @@
+//! Shared fixed-point and quantization constants, [QuantTypeError] diagnostics, and atom-prefix stripping
+//! helpers for `types.quant.*`.
+//!
+//! Mirrors the top-level constants and [QuantTypeError] enum of `crates/zed-types/src/quant.rs` 1-to-1,
+//! keeping `types.quant.{scale,elem,fixed,spec}` strictly acyclic.
+
+import types.core_rt.fmt_num.{int_to_str};
+
+/// Typed validation errors for fixed-point and quantized type descriptors.
+///
+/// Mirrors every single one of the 10 variants of `zed_types::quant::QuantTypeError`.
+///
+/// ## Variants
+/// - [#signedMissingSignBit]: signed `Fixed(m, n)` declared with `intBits == 0`.
+/// - [#invalidFixedWidth]: total width `m + n` is zero or exceeds `128`.
+/// - [#fixedValueOverflow]: scaled raw integer (`value`, `spec`) overflows target range.
+/// - [#unknownQuantElem]: unrecognized quantization element atom spelling (without `#`).
+/// - [#ambiguousFormatAlias]: informal alias `(alias, canonical)` (e.g. `"bf8"` -> `"fp8_e5m2"`).
+/// - [#invalidBlockSize]: group quantization block size is zero.
+/// - [#invalidMxSpec]: violated OCP MX v1.0 invariant (`detail`).
+/// - [#invalidNvFp4Spec]: violated NVFP4 invariant (`detail`).
+/// - [#scaleOnlyElemNestedScale]: scale-only `#e8m0` attached to a non-`#none` scale.
+/// - [#missingStochasticSeed]: `#stochastic(seed:)` missing an explicit deterministic seed.
+type QuantTypeError = #signedMissingSignBit(int)
+  | #invalidFixedWidth(int)
+  | #fixedValueOverflow(Utf8String, Utf8String)
+  | #unknownQuantElem(Utf8String)
+  | #ambiguousFormatAlias(Utf8String, Utf8String)
+  | #invalidBlockSize(int)
+  | #invalidMxSpec(Utf8String)
+  | #invalidNvFp4Spec(Utf8String)
+  | #scaleOnlyElemNestedScale
+  | #missingStochasticSeed;
+
+/// Maximum total bit width (`int_bits + frac_bits`) supported for `Fixed`/`UFixed`.
+///
+/// Mirrors `MAX_FIXED_TOTAL_BITS = 128`.
+///
+/// ## Returns
+/// Constant `128`.
+max_fixed_total_bits() -> int {
+  128
+}
+
+/// Domain-separation tag byte (`0x71`) for `FixedSpec` BLAKE3 hashes under `Domain::Type`.
+///
+/// Mirrors `DOM_TAG_FIXED_SPEC = 0x71`.
+///
+/// ## Returns
+/// Constant `113` (`0x71`).
+dom_tag_fixed_spec() -> int {
+  113
+}
+
+/// Domain-separation tag byte (`0x72`) for `QuantElem` BLAKE3 hashes under `Domain::Type`.
+///
+/// Mirrors `DOM_TAG_QUANT_ELEM = 0x72`.
+///
+/// ## Returns
+/// Constant `114` (`0x72`).
+dom_tag_quant_elem() -> int {
+  114
+}
+
+/// Domain-separation tag byte (`0x73`) for `QuantSpec` BLAKE3 hashes under `Domain::Type`.
+///
+/// Mirrors `DOM_TAG_QUANT_SPEC = 0x73`.
+///
+/// ## Returns
+/// Constant `115` (`0x73`).
+dom_tag_quant_spec() -> int {
+  115
+}
+
+/// Strips an optional single leading `"#"` prefix from an atom spelling [raw].
+///
+/// Used by both `scale_carrier_parse` and `quant_elem_parse` to mirror Rust's
+/// `raw.strip_prefix('#').unwrap_or(raw)`.
+///
+/// ## Params
+/// - [raw]: surface atom spelling with or without leading `"#"`.
+///
+/// ## Returns
+/// Substring without the leading `"#"` when present, otherwise [raw] unchanged.
+strip_leading_hash(raw: Utf8String) -> Utf8String {
+  n = raw.len();
+  if n == 0 { raw } else {
+    // Check first Unicode scalar; ASCII `'#'` occupies both 1 char and 1 byte.
+    first = raw.char_at(0) else #outOfBounds -> "";
+    if first == "#" { raw.slice(1, n) } else { raw }
+  }
+}
+
+/// Formats [err] identically to Rust's `Display` implementation for `QuantTypeError`.
+///
+/// Preserves every backtick, parameter name, section reference, and punctuation character verbatim.
+///
+/// ## Params
+/// - [err]: quantization validation error.
+///
+/// ## Returns
+/// Canonical human-readable error message string.
+quant_type_error_display(err: QuantTypeError) -> Utf8String {
+  match err {
+    #signedMissingSignBit(int_bits) -> "signed `Fixed` requires `intBits >= 1`, got " ++ int_to_str(int_bits),
+    #invalidFixedWidth(total_bits) -> "fixed-point total width "
+      ++ int_to_str(total_bits)
+      ++ " bits must be in 1..="
+      ++ int_to_str(max_fixed_total_bits()),
+    #fixedValueOverflow(value, spec) -> "fixed-point value " ++ value ++ " overflows " ++ spec,
+    #unknownQuantElem(name) -> "unknown quantization element `#" ++ name ++ "`",
+    #ambiguousFormatAlias(alias, canonical) -> "ambiguous format alias `#"
+      ++ alias
+      ++ "`; use explicit `#"
+      ++ canonical
+      ++ "` (`design/04-05 §6.2`)",
+    #invalidBlockSize(size) -> "quantization group/block size must be >= 1, got " ++ int_to_str(size),
+    #invalidMxSpec(detail) -> "invalid OCP MX specification: " ++ detail,
+    #invalidNvFp4Spec(detail) -> "invalid NVFP4 specification: " ++ detail,
+    #scaleOnlyElemNestedScale -> "scale-only carrier `#e8m0` cannot carry a nested quantization scale",
+    #missingStochasticSeed -> "stochastic rounding requires an explicit deterministic `seed:`"
+      ++ " (`design/04-05 §6.2`)",
+  }
+}
+
+/// Structural equality comparison on [QuantTypeError].
+///
+/// ## Params
+/// - [a]: first error value.
+/// - [b]: second error value.
+///
+/// ## Returns
+/// `true` iff both errors share the same variant and identical payload fields.
+quant_type_error_eq(a: QuantTypeError, b: QuantTypeError) -> bool {
+  match a {
+    #signedMissingSignBit(x) -> match b { #signedMissingSignBit(y) -> x == y, _ -> false },
+    #invalidFixedWidth(x) -> match b { #invalidFixedWidth(y) -> x == y, _ -> false },
+    #fixedValueOverflow(v1, s1) -> match b {
+      #fixedValueOverflow(v2, s2) -> v1 == v2 && s1 == s2,
+      _ -> false,
+    },
+    #unknownQuantElem(n1) -> match b { #unknownQuantElem(n2) -> n1 == n2, _ -> false },
+    #ambiguousFormatAlias(a1, c1) -> match b {
+      #ambiguousFormatAlias(a2, c2) -> a1 == a2 && c1 == c2,
+      _ -> false,
+    },
+    #invalidBlockSize(s1) -> match b { #invalidBlockSize(s2) -> s1 == s2, _ -> false },
+    #invalidMxSpec(d1) -> match b { #invalidMxSpec(d2) -> d1 == d2, _ -> false },
+    #invalidNvFp4Spec(d1) -> match b { #invalidNvFp4Spec(d2) -> d1 == d2, _ -> false },
+    #scaleOnlyElemNestedScale -> match b { #scaleOnlyElemNestedScale -> true, _ -> false },
+    #missingStochasticSeed -> match b { #missingStochasticSeed -> true, _ -> false },
+  }
+}

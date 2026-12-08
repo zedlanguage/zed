@@ -1,0 +1,225 @@
+//! Iterative field projection (`record_field_type`) and shared work-stack reducers backing structural record
+//! updates (`types.record_ops_with`).
+//!
+//! Mirrors the projection half of `crates/zed-types/src/record_ops.rs`.
+
+import types.arena_node.{TypeArena, TypeId, arena_get, arena_unfolded_mu, record_type_field, type_id_eq};
+
+import types.arena_ops_inter.{arena_inter};
+
+import types.arena_ops_union.{arena_union};
+
+/// Output of field projection or `with`-update threading the updated `TypeArena`.
+///
+/// ## Fields
+/// - [arena]: updated `TypeArena`.
+/// - [ty]: resulting `TypeId`, or `#none` when a required field is not guaranteed.
+struct RecordTypeOut { arena: TypeArena, ty: TypeId | #none }
+
+/// Iterative work item shared by [record_field_type] and `record_with_fields`.
+///
+/// ## Variants
+/// - [#enter]: inspect `TypeId` and schedule sub-branches.
+/// - [#finishUnion]: combine `n` union arm results (failing if any arm is `#none`).
+/// - [#finishInter]: combine `n` intersection arm results (keeping present arms).
+type RecStep = #enter(TypeId) | #finishUnion(int) | #finishInter(int);
+
+/// Value stack item representing an optional `TypeId`.
+///
+/// ## Variants
+/// - [#some]: computed `TypeId`.
+/// - [#none]: field missing or non-record branch.
+type OptTy = #some(TypeId) | #none;
+
+/// Pushes child `#enter` steps in reverse order so pops execute left-to-right.
+///
+/// ## Params
+/// - [work]: existing [RecStep] stack.
+/// - [arms]: child `TypeId` handles.
+///
+/// ## Returns
+/// Updated [RecStep] stack.
+push_rec_enter_rev(work: [RecStep], arms: [TypeId]) -> [RecStep] {
+  def_id = TypeId(raw: 0);
+  // Push the arms last to first, so the first arm is popped and visited first.
+  loop {
+    initial idx = arms.len;
+    initial .out = work;
+    while idx > 0;
+    next_idx = idx - 1;
+    arm = arms[next_idx] else #outOfBounds -> def_id;
+    idx' = next_idx;
+    out' = out.push(#enter(arm));
+  }.out
+}
+
+/// Filters out `arena.never` members from a union arm list.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [arms]: raw union arms.
+///
+/// ## Returns
+/// Live non-`never` `[TypeId]` array.
+live_arms(arena: TypeArena, arms: [TypeId]) -> [TypeId] {
+  def_id = TypeId(raw: 0);
+  // Drop the arms equal to `never`; they hold no records.
+  loop {
+    initial i = 0;
+    initial .out: [TypeId] = [];
+    while i < arms.len;
+    a = arms[i] else #outOfBounds -> def_id;
+    i' = i + 1;
+    out' = if type_id_eq(a, arena.never) { out } else { out.push(a) };
+  }.out
+}
+
+/// Reduces `n` union branch [OptTy] values into a union [OptTy], failing if any is `#none`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [slice]: branch [OptTy] results.
+///
+/// ## Returns
+/// Updated `(arena, result)` pair.
+finish_opt_union(arena: TypeArena, slice: [OptTy]) -> (TypeArena, OptTy) {
+  def_opt: OptTy = #none;
+  // Collect the branch results; a single missing field (`#none`) makes the whole union fail.
+  st = loop {
+    initial i = 0;
+    initial .parts: [TypeId] = [];
+    initial .ok = true;
+    while i < slice.len;
+    v = slice[i] else #outOfBounds -> def_opt;
+    i' = i + 1;
+    match v {
+      #some(t) -> {
+        parts' = parts.push(t);
+      },
+      #none -> {
+        ok' = false;
+      },
+    };
+  };
+  if st.ok && st.parts.len > 0 {
+    r = arena_union(arena, st.parts);
+    (r.arena, #some(r.id))
+  } else { (arena, #none) }
+}
+
+/// Reduces `n` intersection branch [OptTy] values into an intersection of all `#some` entries.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [slice]: branch [OptTy] results.
+///
+/// ## Returns
+/// Updated `(arena, result)` pair.
+finish_opt_inter(arena: TypeArena, slice: [OptTy]) -> (TypeArena, OptTy) {
+  def_opt: OptTy = #none;
+  // Collect the branch results; an intersection only needs the field in some branch.
+  parts = loop {
+    initial i = 0;
+    initial .out: [TypeId] = [];
+    while i < slice.len;
+    v = slice[i] else #outOfBounds -> def_opt;
+    i' = i + 1;
+    out' = match v { #some(t) -> out.push(t), #none -> out };
+  }.out;
+  if parts.len > 0 {
+    r = arena_inter(arena, parts);
+    (r.arena, #some(r.id))
+  } else { (arena, #none) }
+}
+
+/// Iteratively projects the semantic type of [field] from [root].
+///
+/// Returns `#none` when [field] is not guaranteed present on every non-empty branch. Mirrors
+/// `crate::record_ops::record_field_type`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [root]: target `TypeId`.
+/// - [field]: interned field symbol ID.
+///
+/// ## Returns
+/// [RecordTypeOut] holding the updated arena and projected field type or `#none`.
+record_field_type(arena: TypeArena, root: TypeId, field: int) -> RecordTypeOut {
+  def_step: RecStep = #enter(TypeId(raw: 0));
+  no_steps: [RecStep] = [];
+  def_opt: OptTy = #none;
+  // Post-order walk with an explicit stack: `work` holds pending steps, `vals` finished results.
+  st = loop {
+    initial .ar = arena;
+    initial work: [RecStep] = [#enter(root)];
+    initial .vals: [OptTy] = [];
+    while work.len > 0;
+    // Pop the top of the stack in O(1); `rem_w` is the stack without it.
+    (rem_w, step) = match work.pop() { #empty -> (no_steps, def_step), p -> p };
+    match step {
+      // Leaf and structural nodes either answer directly or push their operands.
+      #enter(id) -> match arena_get(ar, id) {
+        #none -> {
+          work' = rem_w;
+          vals' = vals.push(#none);
+        },
+        #record(rec) -> {
+          v: OptTy = match record_type_field(rec, field) { #none -> #none, t -> #some(t) };
+          work' = rem_w;
+          vals' = vals.push(v);
+        },
+        #union(arms) -> {
+          // Every union arm must have the field; with no live arms there is none.
+          live = live_arms(ar, arms);
+          if live.len == 0 {
+            work' = rem_w;
+            vals' = vals.push(#none);
+          } else {
+            work' = push_rec_enter_rev(rem_w.push(#finishUnion(live.len)), live);
+          };
+        },
+        #inter(arms) -> {
+          work' = push_rec_enter_rev(rem_w.push(#finishInter(arms.len)), arms);
+        },
+        // Only the left operand of a difference can supply the field.
+        #diff(lhs, _) -> {
+          work' = rem_w.push(#enter(lhs));
+        },
+        // Look through a `mu` via its cached unfolding; without one the field is unknown.
+        #mu(_, _) -> match arena_unfolded_mu(ar, id) {
+          #none -> {
+            work' = rem_w;
+            vals' = vals.push(#none);
+          },
+          unfolded -> {
+            work' = rem_w.push(#enter(unfolded));
+          },
+        },
+        _ -> {
+          work' = rem_w;
+          vals' = vals.push(#none);
+        },
+      },
+      #finishUnion(n) -> {
+        // Combine the last `n` results into one, replacing them on the value stack.
+        start = if vals.len >= n { vals.len - n } else { 0 };
+        (next_ar, res) = finish_opt_union(ar, vals.slice(start, vals.len));
+        ar' = next_ar;
+        work' = rem_w;
+        vals' = vals.slice(0, start).push(res);
+      },
+      #finishInter(n) -> {
+        start = if vals.len >= n { vals.len - n } else { 0 };
+        (next_ar, res) = finish_opt_inter(ar, vals.slice(start, vals.len));
+        ar' = next_ar;
+        work' = rem_w;
+        vals' = vals.slice(0, start).push(res);
+      },
+    };
+  };
+  top = if st.vals.len > 0 { st.vals[st.vals.len - 1] else #outOfBounds -> def_opt } else { #none };
+  match top {
+    #none -> RecordTypeOut(arena: st.ar, ty: #none),
+    #some(t) -> RecordTypeOut(arena: st.ar, ty: t),
+  }
+}

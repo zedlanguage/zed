@@ -1,0 +1,443 @@
+//! Iterative failure-atom stripping (`without_atoms`, `without_atom_tag`) and extraction (`extract_atoms`,
+//! `atom_tags`) over `TypeArena`.
+//!
+//! Mirrors `crates/zed-types/src/atoms.rs` line-by-line, pruning both bare atoms (`#tag`) and
+//! payload-carrying atoms (`#tag(payload)`) so no stale payload branch ever survives `without_atoms`.
+
+import domains.injective.types_ops.{sort_dedup_ints};
+
+import types.arena_ctors.{arena_atom, arena_atom_any_payload};
+
+import types.arena_intern.{arena_neg};
+
+import types.arena_node.{ArenaId, TypeArena, TypeId, TypeNode, arena_carriers, arena_get, arena_unfolded_mu};
+
+import types.arena_ops_inter.{arena_inter};
+
+import types.arena_ops_union.{arena_diff, arena_union};
+
+import types.carrier.{carrier_mask, carrier_mask_contains, carrier_mask_eq};
+
+/// Filtering mode controlling how top-level atoms are transformed.
+///
+/// ## Variants
+/// - [#stripAll]: remove every bare and payload-carrying atom (`T \ #_`).
+/// - [#keepAll]: keep only top-level atoms (`T & #_`).
+/// - [#stripTag]: remove bare `#tag` and payload `#tag(..)` for one symbol.
+local type AtomFilter = #stripAll | #keepAll | #stripTag(int);
+
+/// Iterative post-order work item for [rewrite_atom_filter].
+///
+/// ## Variants
+/// - [#enter]: visit and filter `TypeId`.
+/// - [#finishUnion]: reassemble `count` filtered children into `#union` for `orig`.
+/// - [#finishInter]: reassemble `count` filtered children into `#inter` for `orig`.
+/// - [#finishDiff]: reassemble filtered LHS with `rhs` into `#diff` for `orig`.
+local type RewriteStep = #enter(TypeId)
+  | #finishUnion(TypeId, int)
+  | #finishInter(TypeId, int)
+  | #finishDiff(TypeId, TypeId);
+
+/// Internal result of [try_filter_leaf] carrying the updated arena and optional direct result.
+///
+/// ## Fields
+/// - [arena]: updated `TypeArena`.
+/// - [result]: direct filtered `TypeId` when the node is a leaf, or `#none` for compounds.
+local struct LeafFilterOut { arena: TypeArena, result: TypeId | #none }
+
+/// Internal result of [schedule_compound] updating work and value stacks.
+///
+/// ## Fields
+/// - [work]: updated [RewriteStep] stack.
+/// - [vals]: updated `TypeId` value stack.
+local struct ScheduleOut { work: [RewriteStep], vals: [TypeId] }
+
+/// Removes every top-level atom value (`#tag`, `#tag(payload)`, `#_`) from [ty].
+///
+/// Computes $T \setminus \#\_$ with exact pruning of both bare and payload-carrying atom branches. Mirrors
+/// `crate::atoms::without_atoms`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [ty]: input `TypeId`.
+///
+/// ## Returns
+/// Updated `ArenaId` holding $T \setminus \#\_$.
+without_atoms(arena: TypeArena, ty: TypeId) -> ArenaId {
+  cm = arena_carriers(arena, ty);
+  // Fast paths when the carrier mask proves zero atoms or exclusively atoms.
+  if !carrier_mask_contains(cm, #atom) { ArenaId(arena:, id: ty) } else if carrier_mask_eq(
+    cm,
+    carrier_mask(#atom),
+  ) { ArenaId(arena:, id: arena.never) } else { rewrite_atom_filter(arena, ty, #stripAll) }
+}
+
+/// Extracts only the top-level atom members ($T \cap \#\_$) from [ty].
+///
+/// Preserves both bare atoms and payload-carrying atoms. Mirrors `crate::atoms::extract_atoms`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [ty]: input `TypeId`.
+///
+/// ## Returns
+/// Updated `ArenaId` holding $T \cap \#\_$.
+extract_atoms(arena: TypeArena, ty: TypeId) -> ArenaId {
+  cm = arena_carriers(arena, ty);
+  // Fast paths when the carrier mask proves zero atoms or exclusively atoms.
+  if !carrier_mask_contains(cm, #atom) { ArenaId(arena:, id: arena.never) } else if carrier_mask_eq(
+    cm,
+    carrier_mask(#atom),
+  ) { ArenaId(arena:, id: ty) } else { rewrite_atom_filter(arena, ty, #keepAll) }
+}
+
+/// Removes both bare `#tag` and payload-carrying `#tag(..)` from [ty].
+///
+/// Matches Zed's `e else #tag -> d` narrowing rule $T \setminus (\#\text{tag} \cup \#\text{tag}(..))$.
+/// Mirrors `crate::atoms::without_atom_tag`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [ty]: input `TypeId`.
+/// - [tag]: interned atom tag symbol ID.
+///
+/// ## Returns
+/// Updated `ArenaId` with all branches tagged by [tag] removed.
+without_atom_tag(arena: TypeArena, ty: TypeId, tag: int) -> ArenaId {
+  if !carrier_mask_contains(arena_carriers(arena, ty), #atom) { ArenaId(arena:, id: ty) } else {
+    rewrite_atom_filter(arena, ty, #stripTag(tag))
+  }
+}
+
+/// Returns `true` when [ty] may contain any bare or payload-carrying atom.
+///
+/// Mirrors `crate::atoms::has_atoms`.
+///
+/// ## Params
+/// - [arena]: owning `TypeArena`.
+/// - [ty]: target `TypeId`.
+///
+/// ## Returns
+/// `true` iff `Carrier::Atom` is present in `arena_carriers(arena, ty)`.
+has_atoms(arena: TypeArena, ty: TypeId) -> bool {
+  carrier_mask_contains(arena_carriers(arena, ty), #atom)
+}
+
+/// Collects all concrete atom tag symbols occurring at top-level value position of [ty].
+///
+/// Traverses unions, intersections, diff left-hand sides, and unfolded recursive `#mu` types iteratively with
+/// a visited set, returning deterministic ascending unique tag IDs. Mirrors `crate::atoms::atom_tags`.
+///
+/// ## Params
+/// - [arena]: owning `TypeArena`.
+/// - [ty]: root `TypeId` to inspect.
+///
+/// ## Returns
+/// Sorted deduplicated `[int]` array of atom tag symbol IDs.
+atom_tags(arena: TypeArena, ty: TypeId) -> [int] {
+  def_id = TypeId(raw: 0);
+  no_ids: [TypeId] = [];
+  // Iteratively DFS reachable atom-bearing nodes without revisiting cycles.
+  raw_tags = loop {
+    initial stack: [TypeId] = [ty];
+    initial visited: Map(int, bool) = Map();
+    initial .tags: [int] = [];
+    while stack.len > 0;
+    // Pop the top of the stack in O(1); `rest` is the stack without it.
+    (rest, cur) = match stack.pop() { #empty -> (no_ids, def_id), p -> p };
+    seen = visited.get(cur.raw) else #notFound -> false;
+    if !carrier_mask_contains(arena_carriers(arena, cur), #atom) || seen {
+      stack' = rest;
+    } else {
+      visited' = visited.set(cur.raw, true);
+      match arena_get(arena, cur) {
+        #none -> {
+          stack' = rest;
+        },
+        #atom(sym) -> {
+          tags' = tags.push(sym);
+          stack' = rest;
+        },
+        #atomPayload(sym, _) -> {
+          tags' = tags.push(sym);
+          stack' = rest;
+        },
+        #union(items) -> {
+          stack' = rest ++ items;
+        },
+        #inter(items) -> {
+          stack' = rest ++ items;
+        },
+        #diff(lhs, _) -> {
+          stack' = rest.push(lhs);
+        },
+        #mu(_, _) -> {
+          stack' = match arena_unfolded_mu(arena, cur) { #none -> rest, unfolded -> rest.push(unfolded) };
+        },
+        _ -> {
+          stack' = rest;
+        },
+      };
+    };
+  }.tags;
+  // Sort and deduplicate for canonical deterministic output order.
+  sort_dedup_ints(raw_tags)
+}
+
+/// Filters an opaque or negated type node using explicit set-theoretic operations.
+///
+/// Mirrors `crate::atoms::filter_opaque`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [id]: opaque `TypeId`.
+/// - [mode]: [AtomFilter] mode.
+///
+/// ## Returns
+/// Updated `ArenaId` holding the filtered opaque type.
+local filter_opaque(arena: TypeArena, id: TypeId, mode: AtomFilter) -> ArenaId {
+  match mode {
+    #stripAll -> {
+      // Represent `id \ #_` as `id & !#_` when `id` cannot be decomposed directly.
+      r_not = arena_neg(arena, arena.any_atom);
+      arena_inter(r_not.arena, [id, r_not.id])
+    },
+    #keepAll -> arena_inter(arena, [id, arena.any_atom]),
+    #stripTag(target) -> {
+      // Strip both bare `#target` and payload `#target(any)` simultaneously.
+      r_bare = arena_atom(arena, target);
+      r_pay = arena_atom_any_payload(r_bare.arena, target);
+      r_both = arena_union(r_pay.arena, [r_bare.id, r_pay.id]);
+      arena_diff(r_both.arena, id, r_both.id)
+    },
+  }
+}
+
+/// Attempts direct leaf filtering for [id], returning `#none` when compound traversal is needed.
+///
+/// Mirrors `crate::atoms::try_filter_leaf` across all 26 `TypeNode` variants.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [id]: current `TypeId`.
+/// - [mode]: active [AtomFilter].
+///
+/// ## Returns
+/// [LeafFilterOut] with direct result `TypeId` or `#none` to schedule children.
+local try_filter_leaf(arena: TypeArena, id: TypeId, mode: AtomFilter) -> LeafFilterOut {
+  cm = arena_carriers(arena, id);
+  // Short-circuit any node whose carrier mask has no atom bit.
+  if !carrier_mask_contains(cm, #atom) {
+    res = match mode { #keepAll -> arena.never, _ -> id };
+    LeafFilterOut(arena:, result: res)
+  } else {
+    match arena_get(arena, id) {
+      #none -> LeafFilterOut(arena:, result: #none),
+      node -> {
+        // Non-contractive/unexpanded `#mu` falls back to opaque set filtering.
+        is_opaque_mu = match node {
+          #mu(_, _) -> match arena_unfolded_mu(arena, id) { #none -> true, _ -> false },
+          _ -> false,
+        };
+        if is_opaque_mu {
+          r = filter_opaque(arena, id, mode);
+          LeafFilterOut(arena: r.arena, result: r.id)
+        } else { filter_leaf_node(arena, id, node, mode) }
+      },
+    }
+  }
+}
+
+/// Dispatches direct leaf filtering once [node] is fetched and non-opaque-`#mu`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [id]: original `TypeId`.
+/// - [node]: fetched `TypeNode`.
+/// - [mode]: active [AtomFilter].
+///
+/// ## Returns
+/// [LeafFilterOut] holding a direct filtered handle or `#none` for compound nodes.
+local filter_leaf_node(arena: TypeArena, id: TypeId, node: TypeNode, mode: AtomFilter) -> LeafFilterOut {
+  match node {
+    #anyAtom -> match mode {
+      #stripAll -> LeafFilterOut(arena:, result: arena.never),
+      #keepAll -> LeafFilterOut(arena:, result: id),
+      #stripTag(_) -> {
+        r = filter_opaque(arena, id, mode);
+        LeafFilterOut(arena: r.arena, result: r.id)
+      },
+    },
+    #atom(sym) -> match mode {
+      #stripAll -> LeafFilterOut(arena:, result: arena.never),
+      #keepAll -> LeafFilterOut(arena:, result: id),
+      #stripTag(target) -> LeafFilterOut(arena:, result: if sym == target { arena.never } else { id }),
+    },
+    #atomPayload(tag, _) -> match mode {
+      #stripAll -> LeafFilterOut(arena:, result: arena.never),
+      #keepAll -> LeafFilterOut(arena:, result: id),
+      #stripTag(target) -> LeafFilterOut(arena:, result: if tag == target { arena.never } else { id }),
+    },
+    #any -> match mode {
+      #stripAll -> {
+        r = arena_neg(arena, arena.any_atom);
+        LeafFilterOut(arena: r.arena, result: r.id)
+      },
+      #keepAll -> LeafFilterOut(arena:, result: arena.any_atom),
+      #stripTag(_) -> {
+        r = filter_opaque(arena, id, mode);
+        LeafFilterOut(arena: r.arena, result: r.id)
+      },
+    },
+    #neg(_) -> {
+      r = filter_opaque(arena, id, mode);
+      LeafFilterOut(arena: r.arena, result: r.id)
+    },
+    #muVar(_) -> {
+      r = filter_opaque(arena, id, mode);
+      LeafFilterOut(arena: r.arena, result: r.id)
+    },
+    _ -> LeafFilterOut(arena:, result: #none),
+  }
+}
+
+/// Pushes child `#enter` steps in reverse order after a post-order finish marker.
+///
+/// ## Params
+/// - [work]: existing work stack.
+/// - [items]: child `TypeId` list.
+///
+/// ## Returns
+/// Updated work stack with children scheduled left-to-right on pop.
+local push_enter_rev(work: [RewriteStep], items: [TypeId]) -> [RewriteStep] {
+  def_id = TypeId(raw: 0);
+  // Push the children last to first, so the first child is popped and visited first.
+  loop {
+    initial idx = items.len;
+    initial .out = work;
+    while idx > 0;
+    next_idx = idx - 1;
+    child = items[next_idx] else #outOfBounds -> def_id;
+    idx' = next_idx;
+    out' = out.push(#enter(child));
+  }.out
+}
+
+/// Schedules compound node children onto [work], or pushes [id] directly to [vals].
+///
+/// Mirrors `crate::atoms::schedule_compound`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [id]: compound `TypeId`.
+/// - [work]: active [RewriteStep] stack.
+/// - [vals]: active `TypeId` value stack.
+///
+/// ## Returns
+/// Updated [ScheduleOut].
+local schedule_compound(arena: TypeArena, id: TypeId, work: [RewriteStep], vals: [TypeId]) -> ScheduleOut {
+  match arena_get(arena, id) {
+    #none -> ScheduleOut(work:, vals: vals.push(id)),
+    #union(items) -> {
+      w1 = work.push(#finishUnion(id, items.len));
+      ScheduleOut(work: push_enter_rev(w1, items), vals:)
+    },
+    #inter(items) -> {
+      w1 = work.push(#finishInter(id, items.len));
+      ScheduleOut(work: push_enter_rev(w1, items), vals:)
+    },
+    #diff(lhs, rhs) -> {
+      w1 = work.push(#finishDiff(id, rhs));
+      ScheduleOut(work: w1.push(#enter(lhs)), vals:)
+    },
+    #mu(_, _) -> match arena_unfolded_mu(arena, id) {
+      #none -> ScheduleOut(work:, vals: vals.push(id)),
+      unfolded -> ScheduleOut(work: work.push(#enter(unfolded)), vals:),
+    },
+    _ -> ScheduleOut(work:, vals: vals.push(id)),
+  }
+}
+
+/// Iteratively rewrites [root] under [mode] using an explicit work stack and memo map.
+///
+/// Mirrors `crate::atoms::rewrite_atom_filter` without recursion so deep type DAGs never risk call-stack
+/// overflow.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [root]: root `TypeId` to rewrite.
+/// - [mode]: [AtomFilter] mode.
+///
+/// ## Returns
+/// Updated `ArenaId` with the rewritten root type.
+local rewrite_atom_filter(arena: TypeArena, root: TypeId, mode: AtomFilter) -> ArenaId {
+  def_id = TypeId(raw: 0);
+  def_step: RewriteStep = #enter(def_id);
+  no_steps: [RewriteStep] = [];
+  // Post-order rewrite with an explicit stack; `memo` maps each visited id to its rewritten id.
+  st = loop {
+    initial .a = arena;
+    initial memo: Map(int, TypeId) = Map();
+    initial work: [RewriteStep] = [#enter(root)];
+    initial .vals: [TypeId] = [];
+    while work.len > 0;
+    // Pop the top of the stack in O(1); `rem_w` is the stack without it.
+    (rem_w, step) = match work.pop() { #empty -> (no_steps, def_step), p -> p };
+    match step {
+      #enter(id) -> match memo.get(id.raw) {
+        #notFound -> {
+          // A leaf is rewritten directly; a compound node schedules its children and a combine step.
+          lf = try_filter_leaf(a, id, mode);
+          a' = lf.arena;
+          match lf.result {
+            #none -> {
+              sc = schedule_compound(lf.arena, id, rem_w, vals);
+              work' = sc.work;
+              vals' = sc.vals;
+            },
+            direct -> {
+              memo' = memo.set(id.raw, direct);
+              work' = rem_w;
+              vals' = vals.push(direct);
+            },
+          };
+        },
+        // An id rewritten earlier reuses the memoized result.
+        cached -> {
+          work' = rem_w;
+          vals' = vals.push(cached);
+        },
+      },
+      // Combine the last `count` rewritten children and memoize the result for `orig`.
+      #finishUnion(orig, count) -> {
+        start = if vals.len >= count { vals.len - count } else { 0 };
+        r = arena_union(a, vals.slice(start, vals.len));
+        a' = r.arena;
+        memo' = memo.set(orig.raw, r.id);
+        work' = rem_w;
+        vals' = vals.slice(0, start).push(r.id);
+      },
+      #finishInter(orig, count) -> {
+        start = if vals.len >= count { vals.len - count } else { 0 };
+        r = arena_inter(a, vals.slice(start, vals.len));
+        a' = r.arena;
+        memo' = memo.set(orig.raw, r.id);
+        work' = rem_w;
+        vals' = vals.slice(0, start).push(r.id);
+      },
+      #finishDiff(orig, rhs) -> {
+        top_idx = if vals.len > 0 { vals.len - 1 } else { 0 };
+        lhs_f = if vals.len > 0 { vals[top_idx] else #outOfBounds -> a.never } else { a.never };
+        r = arena_diff(a, lhs_f, rhs);
+        a' = r.arena;
+        memo' = memo.set(orig.raw, r.id);
+        work' = rem_w;
+        vals' = vals.slice(0, top_idx).push(r.id);
+      },
+    };
+  };
+  final_id = if st.vals.len > 0 { st.vals[st.vals.len - 1] else #outOfBounds -> st.a.never } else {
+    st.a.never
+  };
+  ArenaId(arena: st.a, id: final_id)
+}

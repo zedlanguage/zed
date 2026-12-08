@@ -1,0 +1,261 @@
+//! Public interning, initialization (`arena_new` / `arena_with_max_nodes`), and canonical negation
+//! (`arena_try_neg` / `arena_neg`) for `TypeArena`.
+//!
+//! Mirrors `TypeArena::{new, with_max_nodes, try_intern, intern, try_intern_raw, intern_raw, try_neg, neg}`
+//! from `crates/zed-types/src/arena.rs`.
+
+import domains.product.{idom_top};
+
+import types.arena_mu_unfold.{drain_pending_mu_unfoldings};
+
+import types.arena_node.{
+  ArenaId,
+  ArenaIdRes,
+  RecordField,
+  RecordType,
+  TypeArena,
+  TypeId,
+  TypeNode,
+  arena_get,
+  type_id_eq,
+};
+
+import types.arena_raw.{arena_try_intern_raw_node};
+
+import types.float_domain.{float_domain_is_empty, float_domain_top};
+
+/// Interns raw [node] and drains any queued closed contractive `Mu` unfoldings.
+///
+/// Mirrors `TypeArena::try_intern_raw`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [node]: canonical `TypeNode`.
+///
+/// ## Returns
+/// `#ok(ArenaId)` or `#err(TypeRefusal)`.
+arena_try_intern_raw(arena: TypeArena, node: TypeNode) -> ArenaIdRes {
+  match arena_try_intern_raw_node(arena, node, []) {
+    #err(e) -> #err(e),
+    #ok(r) -> if r.pending.len == 0 { #ok(ArenaId(arena: r.arena, id: r.id)) } else {
+      match drain_pending_mu_unfoldings(r.arena, r.pending) {
+        #err(e) -> #err(e),
+        #ok(a2) -> #ok(ArenaId(arena: a2, id: r.id)),
+      }
+    },
+  }
+}
+
+/// Interns raw [node], setting `overflowed = true` and returning `arena.never` on overflow.
+///
+/// Mirrors `TypeArena::intern_raw`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [node]: canonical `TypeNode`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_intern_raw(arena: TypeArena, node: TypeNode) -> ArenaId {
+  match arena_try_intern_raw(arena, node) {
+    #ok(res) -> res,
+    #err(_) -> ArenaId(arena: arena with { overflowed = true }, id: arena.never),
+  }
+}
+
+/// Creates a new `TypeArena` capped at [max_nodes] (clamped to `[16, 4294967295]`).
+///
+/// Pre-interns all 16 primitive handles (`never`..`any_struct`) in canonical order `0..=15`.
+///
+/// ## Params
+/// - [max_nodes]: desired node capacity limit.
+///
+/// ## Returns
+/// Pre-populated `TypeArena`.
+arena_with_max_nodes(max_nodes: int) -> TypeArena {
+  u32_max = 4294967295;
+  cap = if max_nodes < 16 { 16 } else if max_nodes > u32_max { u32_max } else { max_nodes };
+  z = TypeId(raw: 0);
+  a0 = TypeArena(
+    nodes: [],
+    carriers: [],
+    full_carriers: [],
+    mu_meta: [],
+    mu_unfolded: Map(),
+    mu_groups: [],
+    mu_member_of: Map(),
+    buckets: Map(),
+    max_nodes: cap,
+    overflowed: false,
+    never: z,
+    any: z,
+    unit: z,
+    bool_ty: z,
+    bool_true: z,
+    bool_false: z,
+    int_ty: z,
+    rat_ty: z,
+    f16_ty: z,
+    bf16_ty: z,
+    f32_ty: z,
+    f64_ty: z,
+    str_ty: z,
+    bytes_ty: z,
+    any_atom: z,
+    any_struct: z,
+  );
+  // Pre-intern all 16 primitives in exact Rust `TypeArena::with_max_nodes` order.
+  r0 = arena_intern_raw(a0, #never);
+  r1 = arena_intern_raw(r0.arena, #any);
+  r2 = arena_intern_raw(r1.arena, #unit);
+  r3 = arena_intern_raw(r2.arena, #bool);
+  r4 = arena_intern_raw(r3.arena, #boolLit(true));
+  r5 = arena_intern_raw(r4.arena, #boolLit(false));
+  r6 = arena_intern_raw(r5.arena, #int(idom_top()));
+  r7 = arena_intern_raw(r6.arena, #rat);
+  r8 = arena_intern_raw(r7.arena, #float(float_domain_top(#f16)));
+  r9 = arena_intern_raw(r8.arena, #float(float_domain_top(#bf16)));
+  r10 = arena_intern_raw(r9.arena, #float(float_domain_top(#f32)));
+  r11 = arena_intern_raw(r10.arena, #float(float_domain_top(#f64)));
+  r12 = arena_intern_raw(r11.arena, #utf8String);
+  r13 = arena_intern_raw(r12.arena, #bytes);
+  r14 = arena_intern_raw(r13.arena, #anyAtom);
+  r15 = arena_intern_raw(r14.arena, #record(RecordType(fields: [], open: true)));
+  r15.arena with {
+    never = r0.id,
+    any = r1.id,
+    unit = r2.id,
+    bool_ty = r3.id,
+    bool_true = r4.id,
+    bool_false = r5.id,
+    int_ty = r6.id,
+    rat_ty = r7.id,
+    f16_ty = r8.id,
+    bf16_ty = r9.id,
+    f32_ty = r10.id,
+    f64_ty = r11.id,
+    str_ty = r12.id,
+    bytes_ty = r13.id,
+    any_atom = r14.id,
+    any_struct = r15.id,
+  }
+}
+
+/// Creates a new `TypeArena` with default `u32::MAX` handle capacity.
+///
+/// ## Returns
+/// Pre-populated `TypeArena`.
+arena_new() -> TypeArena {
+  arena_with_max_nodes(4294967295)
+}
+
+/// Interns canonical complement `!inner` (`!never = any`, `!any = never`, `!!T = T`).
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [inner]: inner type handle.
+///
+/// ## Returns
+/// `#ok(ArenaId)` or `#err(TypeRefusal)` on overflow.
+arena_try_neg(arena: TypeArena, inner: TypeId) -> ArenaIdRes {
+  if type_id_eq(inner, arena.never) { #ok(ArenaId(arena:, id: arena.any)) } else if type_id_eq(
+    inner,
+    arena.any,
+  ) { #ok(ArenaId(arena:, id: arena.never)) } else {
+    match arena_get(arena, inner) {
+      #neg(dbl) -> #ok(ArenaId(arena:, id: dbl)),
+      _ -> arena_try_intern_raw(arena, #neg(inner)),
+    }
+  }
+}
+
+/// Interns canonical complement `!inner`, recording overflow on exhaustion.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [inner]: inner type handle.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_neg(arena: TypeArena, inner: TypeId) -> ArenaId {
+  match arena_try_neg(arena, inner) {
+    #ok(res) -> res,
+    #err(_) -> ArenaId(arena: arena with { overflowed = true }, id: arena.never),
+  }
+}
+
+/// Returns `true` iff `[TypeId]` contains `target`.
+///
+/// ## Params
+/// - [xs]: type handle slice.
+/// - [target]: needle handle.
+///
+/// ## Returns
+/// `true` when [target] occurs in [xs].
+local ids_contain(xs: [TypeId], target: TypeId) -> bool {
+  def_id = TypeId(raw: 0);
+  // Linear scan; `hit` stops the loop at the first equal id.
+  loop {
+    initial i = 0;
+    initial .hit = false;
+    while i < xs.len && !hit;
+    el = xs[i] else #outOfBounds -> def_id;
+    i' = i + 1;
+    hit' = type_id_eq(el, target);
+  }.hit
+}
+
+/// Interns [node] with empty/unit/double-negation canonicalization.
+///
+/// Mirrors `TypeArena::try_intern` (`arena.rs:322-334`).
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [node]: candidate `TypeNode`.
+///
+/// ## Returns
+/// `#ok(ArenaId)` or `#err(TypeRefusal)`.
+arena_try_intern(arena: TypeArena, node: TypeNode) -> ArenaIdRes {
+  match node {
+    #float(fd) -> if float_domain_is_empty(fd) { #ok(ArenaId(arena:, id: arena.never)) } else {
+      arena_try_intern_raw(arena, node)
+    },
+    #atomPayload(_, p) -> if type_id_eq(p, arena.never) { #ok(ArenaId(arena:, id: arena.never)) } else {
+      arena_try_intern_raw(arena, node)
+    },
+    #tuple(elems) -> if elems.len == 0 { #ok(ArenaId(arena:, id: arena.unit)) } else if ids_contain(
+      elems,
+      arena.never,
+    ) { #ok(ArenaId(arena:, id: arena.never)) } else { arena_try_intern_raw(arena, node) },
+    #record(rec) -> {
+      def_f = RecordField(name: 0, ty: TypeId(raw: 0));
+      // A record with a `never` field has no values, so it interns as `never`.
+      has_never = loop {
+        initial i = 0;
+        initial .hit = false;
+        while i < rec.fields.len && !hit;
+        f = rec.fields[i] else #outOfBounds -> def_f;
+        i' = i + 1;
+        hit' = type_id_eq(f.ty, arena.never);
+      }.hit;
+      if has_never { #ok(ArenaId(arena:, id: arena.never)) } else { arena_try_intern_raw(arena, node) }
+    },
+    #neg(inner) -> arena_try_neg(arena, inner),
+    _ -> arena_try_intern_raw(arena, node),
+  }
+}
+
+/// Interns [node], recording `overflowed = true` and returning `arena.never` on exhaustion.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [node]: candidate `TypeNode`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_intern(arena: TypeArena, node: TypeNode) -> ArenaId {
+  match arena_try_intern(arena, node) {
+    #ok(res) -> res,
+    #err(_) -> ArenaId(arena: arena with { overflowed = true }, id: arena.never),
+  }
+}

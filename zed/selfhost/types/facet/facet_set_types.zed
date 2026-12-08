@@ -1,0 +1,325 @@
+//! Core data structures, equality helpers, and canonical sorted-key/attachment maintenance helpers for
+//! [FacetSet] (`design/04-04 §2.3`).
+//!
+//! Supporting types and sorted-collection primitives for `types.facet.facet_set`. Mirrors `FacetOrigin`,
+//! `FacetAttachment`, `AttachOutcome`, `RepeatablePairValidator`, and `FacetSet` storage in
+//! `crates/zed-types/src/facet/registry.rs`.
+
+import hash.digest.{Digest};
+
+import types.facet.arg.{FacetArg, facet_arg_cmp, facet_arg_eq};
+
+import types.facet.types.{FacetId, facet_id_cmp, facet_id_eq};
+
+/// Provenance of a carried fact on a value or type (`design/04-04 §2.3.3`).
+///
+/// ## Variants
+/// - [#written]: explicitly written via `@name(...)` or `with name(...)`.
+/// - [#derived]: derived by operator transfer rules from operands.
+type FacetOrigin = #written | #derived;
+
+/// One attached fact entry inside a [FacetSet].
+///
+/// ## Fields
+/// - [facet_id]: content-addressed `FacetId`.
+/// - [arg]: canonical compile-time `FacetArg`.
+/// - [origin]: written vs derived [FacetOrigin].
+/// - [site]: optional opaque source-site index for duplicate diagnostics.
+struct FacetAttachment { facet_id: FacetId, arg: FacetArg, origin: FacetOrigin, site: int | #none }
+
+/// Outcome of attaching a fact into a [FacetSet].
+///
+/// ## Variants
+/// - [#added]: fact was newly added to the set.
+/// - [#idempotentDuplicate]: identical fact was already present and collapsed idempotently.
+type AttachOutcome = #added | #idempotentDuplicate;
+
+/// Optional pairwise contradiction checker for `repeatable: true` facets (`design/04-04 §2.3.3`).
+///
+/// Pass `#none` when no pairwise constraint applies, or a function checking an `(existing_arg, incoming_arg)`
+/// pair and returning `#ok` or `#err(reason)`.
+type RepeatablePairValidator = ((FacetArg, FacetArg) -> #ok | #err(Utf8String)) | #none;
+
+/// Per-facet storage slot inside a [FacetSet].
+///
+/// ## Variants
+/// - [#single]: single attachment for `repeatable: false` facets.
+/// - [#multi]: attachments sorted strictly ascending by `facet_arg_cmp` for `repeatable: true`.
+type FacetSlot = #single(FacetAttachment) | #multi([FacetAttachment]);
+
+/// Canonical set of facts attached to a value, type, function, port, or declaration.
+///
+/// ## Fields
+/// - [keys]: distinct `[FacetId]` keys mirroring `slots` (sorted in $O(K \log K)$ on canonical hash).
+/// - [slots]: $O(1)$ map from 64-char hex `FacetId` key to [FacetSlot].
+struct FacetSet { keys: [FacetId], slots: Map(Utf8String, FacetSlot) }
+
+/// Pair `(set, outcome)` returned by `facet_set_attach`.
+///
+/// ## Fields
+/// - [set]: updated [FacetSet].
+/// - [outcome]: `#added` or `#idempotentDuplicate`.
+struct AttachOut { set: FacetSet, outcome: AttachOutcome }
+
+/// Domain separation string for [FacetSet] canonical hashing (`"zed.facet.set.v1"`).
+///
+/// ## Returns
+/// `"zed.facet.set.v1"`.
+domain_facet_set() -> Utf8String {
+  "zed.facet.set.v1"
+}
+
+/// Structural equality on [FacetOrigin].
+///
+/// ## Params
+/// - [a]: first origin.
+/// - [b]: second origin.
+///
+/// ## Returns
+/// `true` when both origins match.
+facet_origin_eq(a: FacetOrigin, b: FacetOrigin) -> bool {
+  match a {
+    #written -> match b { #written -> true, #derived -> false },
+    #derived -> match b { #written -> false, #derived -> true },
+  }
+}
+
+/// Structural equality on [AttachOutcome].
+///
+/// ## Params
+/// - [a]: first outcome.
+/// - [b]: second outcome.
+///
+/// ## Returns
+/// `true` when both outcomes match.
+attach_outcome_eq(a: AttachOutcome, b: AttachOutcome) -> bool {
+  match a {
+    #added -> match b { #added -> true, #idempotentDuplicate -> false },
+    #idempotentDuplicate -> match b { #added -> false, #idempotentDuplicate -> true },
+  }
+}
+
+/// Structural equality on optional site tags (`int | #none`).
+///
+/// ## Params
+/// - [a]: first site tag.
+/// - [b]: second site tag.
+///
+/// ## Returns
+/// `true` iff both are `#none` or carry the same integer.
+local opt_int_eq(a: int | #none, b: int | #none) -> bool {
+  match a { #none -> match b { #none -> true, _ -> false }, va -> match b { #none -> false, vb -> va == vb } }
+}
+
+/// Structural equality on [FacetAttachment] matching Rust `PartialEq`/`Eq`.
+///
+/// ## Params
+/// - [a]: first attachment.
+/// - [b]: second attachment.
+///
+/// ## Returns
+/// `true` iff all four fields match.
+facet_attachment_eq(a: FacetAttachment, b: FacetAttachment) -> bool {
+  facet_id_eq(a.facet_id, b.facet_id)
+    && facet_arg_eq(a.arg, b.arg)
+    && facet_origin_eq(a.origin, b.origin)
+    && opt_int_eq(a.site, b.site)
+}
+
+/// Builds a fallback zero `FacetId` for unreachable `#outOfBounds` handlers.
+///
+/// ## Returns
+/// Zero-digest `FacetId`.
+fset_zero_facet_id() -> FacetId {
+  FacetId(
+    digest: Digest(
+      bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ),
+  )
+}
+
+/// Sentinel [FacetAttachment] for unreachable `#outOfBounds` handlers.
+///
+/// ## Returns
+/// Fallback [FacetAttachment].
+fset_sentinel_att() -> FacetAttachment {
+  FacetAttachment(facet_id: fset_zero_facet_id(), arg: #unit, origin: #written, site: #none)
+}
+
+/// Merges two adjacent sorted `[FacetId]` runs `[start..mid)` and `[mid..end)`.
+///
+/// ## Params
+/// - [cur]: source array.
+/// - [start]: left run start index.
+/// - [mid]: split index.
+/// - [end]: right run exclusive end index.
+/// - [out]: destination accumulator array.
+///
+/// ## Returns
+/// Extended array with the merged run appended.
+local merge_facet_id_runs(cur: [FacetId], start: int, mid: int, end: int, out: [FacetId]) -> [FacetId] {
+  def_id = fset_zero_facet_id();
+  // Two-pointer merge of the sorted runs `cur[start..mid]` and `cur[mid..end]` onto `out`.
+  loop {
+    initial i = start;
+    initial j = mid;
+    initial .acc = out;
+    while i < mid || j < end;
+    // Right run exhausted: copy from the left run.
+    if j >= end {
+      v = cur[i] else #outOfBounds -> def_id;
+      i' = i + 1;
+      acc' = acc.push(v);
+      // Left run exhausted: copy from the right run.
+    } else if i >= mid {
+      v = cur[j] else #outOfBounds -> def_id;
+      j' = j + 1;
+      acc' = acc.push(v);
+    } else {
+      vi = cur[i] else #outOfBounds -> def_id;
+      vj = cur[j] else #outOfBounds -> def_id;
+      // Ties take the left element first, which keeps the sort stable.
+      if facet_id_cmp(vi, vj) <= 0 {
+        i' = i + 1;
+        acc' = acc.push(vi);
+      } else {
+        j' = j + 1;
+        acc' = acc.push(vj);
+      };
+    };
+  }.acc
+}
+
+/// Bottom-up iterative $O(n \log n)$ merge sort of `[FacetId]` by ascending BLAKE3 digest.
+///
+/// ## Params
+/// - [keys]: unsorted distinct `[FacetId]` array.
+///
+/// ## Returns
+/// Canonically sorted `[FacetId]` array.
+fset_sort_facet_ids(keys: [FacetId]) -> [FacetId] {
+  n = keys.len;
+  if n <= 1 { keys } else {
+    // Bottom-up merge sort: each pass doubles the sorted run width `w`.
+    loop {
+      initial w = 1;
+      initial .cur = keys;
+      while w < n;
+      // One pass: merge each adjacent pair of width-`w` runs, left to right.
+      next = loop {
+        initial start = 0;
+        initial .out: [FacetId] = [];
+        while start < n;
+        mid = min(start + w, n);
+        end = min(start + w * 2, n);
+        start' = end;
+        out' = merge_facet_id_runs(cur, start, mid, end, out);
+      }.out;
+      w' = w * 2;
+      cur' = next;
+    }.cur
+  }
+}
+
+/// Removes [id] from [keys].
+///
+/// ## Params
+/// - [keys]: distinct `[FacetId]` array.
+/// - [id]: identifier to remove.
+///
+/// ## Returns
+/// Filtered `[FacetId]` array without [id].
+fset_remove_id(keys: [FacetId], id: FacetId) -> [FacetId] {
+  def_id = fset_zero_facet_id();
+  // Copy every id except those equal to `id`.
+  loop {
+    initial i = 0;
+    initial .out: [FacetId] = [];
+    while i < keys.len;
+    cur = keys[i] else #outOfBounds -> def_id;
+    i' = i + 1;
+    out' = if facet_id_eq(cur, id) { out } else { out.push(cur) };
+  }.out
+}
+
+/// Binary-searches ascending [atts] for the first index with `atts[i].arg >= arg`.
+///
+/// ## Params
+/// - [atts]: attachments sorted ascending by `facet_arg_cmp`.
+/// - [arg]: lookup argument.
+///
+/// ## Returns
+/// Partition index in `0..=atts.len`.
+fset_find_att_pos(atts: [FacetAttachment], arg: FacetArg) -> int {
+  def_a = fset_sentinel_att();
+  // Lower-bound binary search: `lo` ends at the first attachment whose argument is not below `arg`.
+  loop {
+    initial .lo = 0;
+    initial hi = atts.len;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    cur = atts[mid] else #outOfBounds -> def_a;
+    // Every attachment at or before `mid` sorts below `arg`, so the answer lies to the right.
+    if facet_arg_cmp(cur.arg, arg) < 0 {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo
+}
+
+/// Inserts [att] at index [pos] inside sorted [atts].
+///
+/// ## Params
+/// - [atts]: sorted attachments.
+/// - [pos]: insertion index in `0..=atts.len`.
+/// - [att]: attachment to insert.
+///
+/// ## Returns
+/// New sorted `[FacetAttachment]` array.
+fset_insert_att_at(atts: [FacetAttachment], pos: int, att: FacetAttachment) -> [FacetAttachment] {
+  def_a = fset_sentinel_att();
+  // Copy the attachments before the insertion point.
+  p1 = loop {
+    initial i = 0;
+    initial .out: [FacetAttachment] = [];
+    while i < pos;
+    el = atts[i] else #outOfBounds -> def_a;
+    i' = i + 1;
+    out' = out.push(el);
+  }.out;
+  p2 = p1.push(att);
+  // Append the attachments from the insertion point onward, after `att`.
+  loop {
+    initial i = pos;
+    initial .out = p2;
+    while i < atts.len;
+    el = atts[i] else #outOfBounds -> def_a;
+    i' = i + 1;
+    out' = out.push(el);
+  }.out
+}
+
+/// Structural equality on two repeatable attachment slices.
+///
+/// ## Params
+/// - [a]: first sorted attachment slice.
+/// - [b]: second sorted attachment slice.
+///
+/// ## Returns
+/// `true` iff lengths and every attachment match.
+fset_att_list_eq(a: [FacetAttachment], b: [FacetAttachment]) -> bool {
+  if a.len != b.len { false } else {
+    def_a = fset_sentinel_att();
+    // Compare element by element; `ok` stops the loop at the first mismatch.
+    loop {
+      initial i = 0;
+      initial .ok = true;
+      while i < a.len && ok;
+      ea = a[i] else #outOfBounds -> def_a;
+      eb = b[i] else #outOfBounds -> def_a;
+      i' = i + 1;
+      ok' = facet_attachment_eq(ea, eb);
+    }.ok
+  }
+}

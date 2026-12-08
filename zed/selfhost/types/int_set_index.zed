@@ -1,0 +1,405 @@
+//! Congruence-grouped and interval-indexed negative lookup structure ([NegCongIndex]) for
+//! $O((P + N) \log(P + N))$ integer difference queries (`S3-25`).
+//!
+//! Mirrors `crates/zed-types/src/int_set_index.rs` 1-to-1 (with `SpanCongTree` in `types.int_set_index_tree`,
+//! divisor-chain/density math in `types.int_set_index_math`, and `SpanCongEntry` in
+//! `types.int_set_cover_sweep`).
+
+import domains.bound.{bound_eq};
+
+import domains.congruence.{Congruence};
+
+import domains.core_num.{rem_positive};
+
+import domains.interval.{Interval};
+
+import domains.product.{IntDomain};
+
+import types.int_set.{IntSpan, int_span_from_interval, merge_int_spans, spans_contain};
+
+import types.int_set_cover.{covers_all_sorted_indexed};
+
+import types.int_set_cover_sweep.{ModResidues, SpanCongEntry};
+
+import types.int_set_index_math.{
+  DivisorChainClasses,
+  combined_density_lt_one_impl,
+  count_class_in_interval_impl,
+  divisor_chain_fresh_classes_impl,
+  is_divisor_chain_impl,
+  is_unbounded_impl,
+};
+
+import types.int_set_index_tree.{SpanCongTree, span_cong_tree_any_contains, span_cong_tree_new};
+
+/// Minimum distinct residues for a bounded modulus to use direct hash-bucket dispatch (`4`).
+/// ## Returns
+/// Constant `4` (`HEAVY_BOUNDED_MOD_MIN_RESIDUES`).
+heavy_bounded_mod_min_residues() -> int = 4;
+
+/// Bounded heavy-modulus bucket mapping `residue -> merged [IntSpan]`.
+/// ## Fields
+/// - [modulus]: strictly positive modulus with $\ge 4$ distinct bounded residues.
+/// - [res_map]: residue-to-merged-spans lookup map.
+struct BoundedHeavyMod { modulus: int, res_map: Map(int, [IntSpan]) }
+
+/// Indexed negative congruence lookup structure for fast single-point and batch coverage.
+/// ## Fields
+/// - [by_cong]: exact `modulus -> residue -> merged [IntSpan]` table.
+/// - [unbounded_by_mod]: unbounded modulus groups sorted by descending density.
+/// - [unbounded_congs]: list of unbounded negative congruences.
+/// - [bounded_heavy_by_mod]: heavy bounded moduli ($\ge 4$ residues) sorted by residue count.
+/// - [bounded_light_tree]: segment tree over light bounded entries ($< 4$ residues or singleton).
+/// - [bounded_tree]: segment tree over all bounded entries.
+struct NegCongIndex {
+  by_cong: Map(int, Map(int, [IntSpan])),
+  unbounded_by_mod: [ModResidues],
+  unbounded_congs: [Congruence],
+  bounded_heavy_by_mod: [BoundedHeavyMod],
+  bounded_light_tree: SpanCongTree,
+  bounded_tree: SpanCongTree,
+}
+
+/// Result of splitting bounded moduli into heavy direct-lookup buckets and light tree entries.
+/// ## Fields
+/// - [heavy]: sorted heavy bounded modulus buckets.
+/// - [light]: remaining light `SpanCongEntry` items.
+local struct BoundedSplit { heavy: [BoundedHeavyMod], light: [SpanCongEntry] }
+
+/// Result of grouping negative domains by congruence while preserving first-seen order.
+/// ## Fields
+/// - [by_cong]: `modulus -> residue -> unmerged [IntSpan]` map.
+/// - [order]: first-seen distinct `Congruence` keys.
+local struct GroupedNegs { by_cong: Map(int, Map(int, [IntSpan])), order: [Congruence] }
+
+/// Compares two `ModResidues` entries by descending coverage density $|R| / m$, tie-breaking by $m$.
+/// ## Params
+/// - [a]: first unbounded modulus group.
+/// - [b]: second unbounded modulus group.
+/// ## Returns
+/// `true` iff [a] should precede [b].
+local mod_res_le(a: ModResidues, b: ModResidues) -> bool {
+  la = a.residues.len();
+  lb = b.residues.len();
+  if la == lb { a.modulus <= b.modulus } else {
+    lhs = lb * a.modulus;
+    rhs = la * b.modulus;
+    lhs < rhs || lhs == rhs && a.modulus <= b.modulus
+  }
+}
+
+/// Bottom-up iterative merge sort for `[ModResidues]` using [mod_res_le] in $O(k \log k)$.
+/// ## Params
+/// - [xs]: unsorted unbounded modulus groups.
+/// ## Returns
+/// Sorted `[ModResidues]`.
+local sort_unbounded_mods(xs: [ModResidues]) -> [ModResidues] {
+  n = xs.len;
+  dm = ModResidues(modulus: 1, residues: Map());
+  if n <= 1 { xs } else {
+    // Bottom-up merge sort by `mod_res_le`: each pass merges adjacent runs of width `w`, then doubles `w`.
+    loop {
+      initial w = 1;
+      initial .cur = xs;
+      while w < n;
+      // One pass: merge `[s, s + w)` with `[s + w, s + 2w)` for every run start `s`.
+      cur' = loop {
+        initial s = 0;
+        initial .out: [ModResidues] = [];
+        while s < n;
+        mid = min(s + w, n);
+        end = min(s + w * 2, n);
+        // Two-run merge; out-of-range reads fall back to `dm` but are never chosen.
+        out' = loop {
+          initial i = s;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          vi = cur[i] else #outOfBounds -> dm;
+          vj = cur[j] else #outOfBounds -> dm;
+          if j >= end || i < mid && mod_res_le(vi, vj) {
+            i' = i + 1;
+            acc' = acc.push(vi);
+          } else {
+            j' = j + 1;
+            acc' = acc.push(vj);
+          };
+        }.acc;
+        s' = end;
+      }.out;
+      w' = w * 2;
+    }.cur
+  }
+}
+
+/// Bottom-up iterative merge sort for `[BoundedHeavyMod]` by descending `res_map.len()`, tie-break `m`.
+/// ## Params
+/// - [xs]: unsorted heavy bounded modulus buckets.
+/// ## Returns
+/// Sorted `[BoundedHeavyMod]`.
+local sort_heavy_mods(xs: [BoundedHeavyMod]) -> [BoundedHeavyMod] {
+  n = xs.len;
+  dh = BoundedHeavyMod(modulus: 1, res_map: Map());
+  if n <= 1 { xs } else {
+    // Bottom-up merge sort: more residues first, ties by smaller modulus.
+    loop {
+      initial w = 1;
+      initial .cur = xs;
+      while w < n;
+      // One pass: merge `[s, s + w)` with `[s + w, s + 2w)` for every run start `s`.
+      cur' = loop {
+        initial s = 0;
+        initial .out: [BoundedHeavyMod] = [];
+        while s < n;
+        mid = min(s + w, n);
+        end = min(s + w * 2, n);
+        // Two-run merge; out-of-range reads fall back to `dh` but are never chosen.
+        out' = loop {
+          initial i = s;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          vi = cur[i] else #outOfBounds -> dh;
+          vj = cur[j] else #outOfBounds -> dh;
+          le = vi.res_map.len() > vj.res_map.len()
+            || vi.res_map.len() == vj.res_map.len() && vi.modulus <= vj.modulus;
+          if j >= end || i < mid && le {
+            i' = i + 1;
+            acc' = acc.push(vi);
+          } else {
+            j' = j + 1;
+            acc' = acc.push(vj);
+          };
+        }.acc;
+        s' = end;
+      }.out;
+      w' = w * 2;
+    }.cur
+  }
+}
+
+/// Groups raw negative `IntDomain` entries by exact `Congruence` in first-seen order.
+/// ## Params
+/// - [neg_congs]: negative congruence domains.
+/// ## Returns
+/// [GroupedNegs] holding unmerged spans per congruence and key order.
+local group_neg_domains(neg_congs: [IntDomain]) -> GroupedNegs {
+  def_d = IntDomain(interval: #empty, congruence: Congruence(modulus: 1, residue: 0), finite: #none);
+  empty_sps: [IntSpan] = [];
+  // Bucket each bounded `neg` domain by modulus then residue; `ord` keeps first-seen congruence order.
+  st = loop {
+    initial i = 0;
+    initial .bc: Map(int, Map(int, [IntSpan])) = Map();
+    initial .ord: [Congruence] = [];
+    while i < neg_congs.len;
+    d = neg_congs[i] else #outOfBounds -> def_d;
+    // A domain whose interval is empty (`#none`) contributes nothing.
+    match int_span_from_interval(d.interval) {
+      #none -> {
+        i' = i + 1;
+      },
+      sp -> {
+        c = d.congruence;
+        rm = bc.get(c.modulus) else #notFound -> Map();
+        has_r = rm.contains(c.residue);
+        prev: [IntSpan] = rm.get(c.residue) else #notFound -> empty_sps;
+        bc' = bc.set(c.modulus, rm.set(c.residue, prev.push(sp)));
+        ord' = if has_r { ord } else { ord.push(c) };
+        i' = i + 1;
+      },
+    };
+  };
+  GroupedNegs(by_cong: st.bc, order: st.ord)
+}
+
+/// Splits bounded modulus buckets into heavy direct-lookup buckets ($\ge 4$ residues) and light entries.
+/// ## Params
+/// - [bmap]: `modulus -> residue -> merged [IntSpan]` map.
+/// ## Returns
+/// [BoundedSplit] separating heavy buckets and light `SpanCongEntry` items.
+local split_bounded_mod_map(bmap: Map(int, Map(int, [IntSpan]))) -> BoundedSplit {
+  ms = bmap.keys();
+  def_sp = IntSpan(lo: #negInf, hi: #negInf);
+  empty_sps: [IntSpan] = [];
+  // Moduli with many residues go to `heavy`; the rest expand to one leaf per span in `light`.
+  st = loop {
+    initial i = 0;
+    initial .heavy: [BoundedHeavyMod] = [];
+    initial .light: [SpanCongEntry] = [];
+    while i < ms.len;
+    m = ms[i] else #outOfBounds -> 0;
+    rm = bmap.get(m) else #notFound -> Map();
+    if m != 0 && rm.len() >= heavy_bounded_mod_min_residues() {
+      heavy' = heavy.push(BoundedHeavyMod(modulus: m, res_map: rm));
+    } else {
+      // Expand light modulus residues into individual `SpanCongEntry` leaves.
+      rs = rm.keys();
+      light' = loop {
+        initial j = 0;
+        initial .acc = light;
+        while j < rs.len;
+        r = rs[j] else #outOfBounds -> 0;
+        sps: [IntSpan] = rm.get(r) else #notFound -> empty_sps;
+        cg = Congruence(modulus: m, residue: r);
+        // One `SpanCongEntry` per span of this residue class.
+        acc' = loop {
+          initial k = 0;
+          initial .a2 = acc;
+          while k < sps.len;
+          k' = k + 1;
+          a2' = a2.push(SpanCongEntry(span: sps[k] else #outOfBounds -> def_sp, cong: cg));
+        }.a2;
+        j' = j + 1;
+      }.acc;
+    };
+    i' = i + 1;
+  };
+  BoundedSplit(heavy: sort_heavy_mods(st.heavy), light: st.light)
+}
+
+/// Builds a [NegCongIndex] from negative congruence `IntDomain` entries.
+/// ## Params
+/// - [neg_congs]: negative domains carrying non-trivial congruences.
+/// ## Returns
+/// Populated [NegCongIndex] ready for point and batch queries.
+neg_cong_index_build(neg_congs: [IntDomain]) -> NegCongIndex {
+  grp = group_neg_domains(neg_congs);
+  def_c = Congruence(modulus: 1, residue: 0);
+  def_sp = IntSpan(lo: #negInf, hi: #negInf);
+  empty_sps: [IntSpan] = [];
+  // Merge spans per congruence and partition into unbounded vs bounded buckets.
+  part = loop {
+    initial i = 0;
+    initial .bc = grp.by_cong;
+    initial .unb_map: Map(int, Map(int, bool)) = Map();
+    initial .unb_congs: [Congruence] = [];
+    initial .b_entries: [SpanCongEntry] = [];
+    initial .b_mod_map: Map(int, Map(int, [IntSpan])) = Map();
+    while i < grp.order.len;
+    c = grp.order[i] else #outOfBounds -> def_c;
+    rm = bc.get(c.modulus) else #notFound -> Map();
+    raw_sps: [IntSpan] = rm.get(c.residue) else #notFound -> empty_sps;
+    merged = merge_int_spans(raw_sps);
+    bc' = bc.set(c.modulus, rm.set(c.residue, merged));
+    sp0 = merged[0] else #outOfBounds -> def_sp;
+    is_full = c.modulus != 0 && merged.len == 1 && bound_eq(sp0.lo, #negInf) && bound_eq(sp0.hi, #posInf);
+    if is_full {
+      ur = unb_map.get(c.modulus) else #notFound -> Map();
+      unb_map' = unb_map.set(c.modulus, ur.set(c.residue, true));
+      unb_congs' = unb_congs.push(c);
+    } else {
+      // One `SpanCongEntry` per merged span of this congruence.
+      b_entries' = loop {
+        initial k = 0;
+        initial .acc = b_entries;
+        while k < merged.len;
+        k' = k + 1;
+        acc' = acc.push(SpanCongEntry(span: merged[k] else #outOfBounds -> def_sp, cong: c));
+      }.acc;
+      bm = b_mod_map.get(c.modulus) else #notFound -> Map();
+      b_mod_map' = b_mod_map.set(c.modulus, bm.set(c.residue, merged));
+    };
+    i' = i + 1;
+  };
+  // Materialize and density-sort unbounded modulus groups.
+  um_keys = part.unb_map.keys();
+  unb_vec = loop {
+    initial i = 0;
+    initial .acc: [ModResidues] = [];
+    while i < um_keys.len;
+    m = um_keys[i] else #outOfBounds -> 1;
+    i' = i + 1;
+    acc' = acc.push(ModResidues(modulus: m, residues: part.unb_map.get(m) else #notFound -> Map()));
+  }.acc;
+  spl = split_bounded_mod_map(part.b_mod_map);
+  NegCongIndex(
+    by_cong: part.bc,
+    unbounded_by_mod: sort_unbounded_mods(unb_vec),
+    unbounded_congs: part.unb_congs,
+    bounded_heavy_by_mod: spl.heavy,
+    bounded_light_tree: span_cong_tree_new(spl.light),
+    bounded_tree: span_cong_tree_new(part.b_entries),
+  )
+}
+
+/// Looks up merged negative spans registered under exact congruence [c], or `#none`.
+/// ## Params
+/// - [idx]: negative congruence index.
+/// - [c]: exact congruence key.
+/// ## Returns
+/// Merged `[IntSpan]` for [c], or `#none` if absent.
+neg_cong_index_get_by_cong(idx: NegCongIndex, c: Congruence) -> [IntSpan] | #none = match idx.by_cong.get(
+  c.modulus,
+) {
+  #notFound -> #none,
+  rm -> match rm.get(c.residue) { #notFound -> #none, sps -> sps },
+};
+
+/// Tests whether integer [x] is covered by any negative congruence in [idx].
+/// ## Params
+/// - [idx]: negative congruence index.
+/// - [x]: query integer.
+/// ## Returns
+/// `true` iff [x] belongs to some indexed negative domain.
+neg_cong_index_contains_elem(idx: NegCongIndex, x: int) -> bool {
+  dm = ModResidues(modulus: 1, residues: Map());
+  dh = BoundedHeavyMod(modulus: 1, res_map: Map());
+  // 1. Check unbounded modulus groups in O(1) per distinct modulus.
+  hit_unb = loop {
+    initial i = 0;
+    initial .hit = false;
+    while i < idx.unbounded_by_mod.len && !hit;
+    mr = idx.unbounded_by_mod[i] else #outOfBounds -> dm;
+    r = rem_positive(x, mr.modulus) else #nonPositiveModulus -> -1;
+    i' = i + 1;
+    hit' = mr.residues.contains(r);
+  }.hit;
+  if hit_unb { true } else {
+    // 2. Check heavy bounded modulus buckets via residue lookup + span binary search.
+    hit_heavy = loop {
+      initial i = 0;
+      initial .hit = false;
+      while i < idx.bounded_heavy_by_mod.len && !hit;
+      hm = idx.bounded_heavy_by_mod[i] else #outOfBounds -> dh;
+      r = rem_positive(x, hm.modulus) else #nonPositiveModulus -> -1;
+      found = match hm.res_map.get(r) { #notFound -> false, sps -> spans_contain(sps, x) };
+      i' = i + 1;
+      hit' = found;
+    }.hit;
+    // 3. Fall back to light segment tree.
+    hit_heavy || span_cong_tree_any_contains(idx.bounded_light_tree, x)
+  }
+}
+
+/// Checks whether every sorted, deduplicated integer in [uncovered] is covered by [idx].
+/// ## Params
+/// - [idx]: negative congruence index.
+/// - [uncovered]: strictly ascending integers to check.
+/// ## Returns
+/// `true` iff every element in [uncovered] is covered.
+neg_cong_index_covers_all_sorted(idx: NegCongIndex, uncovered: [int]) -> bool = covers_all_sorted_indexed(
+  uncovered,
+  idx.unbounded_by_mod,
+  idx.bounded_tree.entries,
+);
+
+/// Counts integers in $[lo, hi]$ satisfying $x \equiv r \pmod m$ ($m \ge 1$).
+count_class_in_interval(lo: int, hi: int, m: int, r: int) -> int = count_class_in_interval_impl(lo, hi, m, r);
+
+/// Returns `true` iff [iv] has an infinite lower or upper endpoint.
+is_unbounded(iv: Interval) -> bool = is_unbounded_impl(iv);
+
+/// Returns `true` iff the distinct moduli in [congs] form a divisibility chain.
+is_divisor_chain(congs: [Congruence]) -> bool = is_divisor_chain_impl(congs);
+
+/// Partitions a divisor-chain family [effective] relative to [base] into disjoint fresh classes.
+divisor_chain_fresh_classes(
+  base: Congruence,
+  effective: [Congruence],
+) -> DivisorChainClasses = divisor_chain_fresh_classes_impl(base, effective);
+
+/// Checks whether the union-bound density $\sum_i \frac{\text{base.modulus}}{m_i} < 1$.
+combined_density_lt_one(base: Congruence, effective: [Congruence]) -> bool = combined_density_lt_one_impl(
+  base,
+  effective,
+);

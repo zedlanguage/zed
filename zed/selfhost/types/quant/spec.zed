@@ -1,0 +1,411 @@
+//! Deterministic stochastic rounding ([StochasticSeed], [QuantRounding]), packed layout calculations, BLAKE3
+//! content-addressed [QuantSpec], and coordinate-keyed `SplitMix64` PRNG (`design/04-05 §6`).
+//!
+//! Mirrors `crates/zed-types/src/quant/spec.rs` 1-to-1, including exact `u64` overflow checks in
+//! `quant_spec_packed_storage_bytes` and bit-identical `stochastic_prng_u64` mixing.
+
+import domains.core_rat.{Rat, rat_add, rat_from_int, rat_new, rat_zero};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{FramedHasher, hasher_new};
+
+import hash.util.{splitmix64_new};
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.quant.elem.{
+  QuantElem,
+  quant_elem_bits_per_elem,
+  quant_elem_display,
+  quant_elem_eq,
+  quant_elem_is_ocp_mx_elem,
+  quant_elem_is_storage_only,
+  quant_elem_write_hash,
+};
+
+import types.quant.error.{QuantTypeError, dom_tag_quant_spec};
+
+import types.quant.scale.{
+  QuantScale,
+  ScaleCarrier,
+  ZeroPointMode,
+  quant_scale_display,
+  quant_scale_eq,
+  quant_scale_write_hash,
+  scale_carrier_as_str,
+  scale_carrier_bits,
+  scale_carrier_eq,
+  zero_point_mode_eq,
+};
+
+/// Deterministic seed source required by `#stochastic(seed:)` (`design/04-05 §6.2`).
+/// ## Variants
+/// - [#constSeed]: compile-time constant unsigned 64-bit seed literal (`u64`).
+/// - [#dynamicSeed]: explicit runtime `u64` seed parameter symbol ID (`SymId.raw`, `u32`).
+type StochasticSeed = #constSeed(int) | #dynamicSeed(int);
+
+/// Rounding rule attached to a [QuantSpec] or `.quantize(...)` call.
+/// ## Variants
+/// - [#nearestEven]: IEEE 754 round-to-nearest ties-to-even (normative default, tag `0`).
+/// - [#nearestAway]: round-to-nearest ties away from zero (tag `1`).
+/// - [#toZero]: truncation toward zero (tag `2`).
+/// - [#stochastic]: deterministic seeded stochastic rounding (tag `3`).
+type QuantRounding = #nearestEven | #nearestAway | #toZero | #stochastic(StochasticSeed);
+
+/// Canonical validated `Quant(elem:, scale:, rounding:)` descriptor (`design/04-05 §6`).
+/// ## Fields
+/// - [elem]: quantized element carrier.
+/// - [scale]: block/channel/tensor scaling layout.
+/// - [rounding]: quantization rounding contract.
+struct QuantSpec { elem: QuantElem, scale: QuantScale, rounding: QuantRounding }
+
+/// Structural equality on [StochasticSeed].
+/// ## Params
+/// - [a]: first seed source.
+/// - [b]: second seed source.
+/// ## Returns
+/// `true` iff both seeds match in variant and payload.
+stochastic_seed_eq(a: StochasticSeed, b: StochasticSeed) -> bool = match a {
+  #constSeed(v1) -> match b { #constSeed(v2) -> v1 == v2, _ -> false },
+  #dynamicSeed(s1) -> match b { #dynamicSeed(s2) -> s1 == s2, _ -> false },
+};
+
+/// Returns the normative default rounding rule (`#nearestEven`).
+/// ## Returns
+/// `#nearestEven`.
+quant_rounding_default() -> QuantRounding = #nearestEven;
+
+/// Structural equality on [QuantRounding].
+/// ## Params
+/// - [a]: first rounding mode.
+/// - [b]: second rounding mode.
+/// ## Returns
+/// `true` iff both rounding modes match.
+quant_rounding_eq(a: QuantRounding, b: QuantRounding) -> bool = match a {
+  #nearestEven -> match b { #nearestEven -> true, _ -> false },
+  #nearestAway -> match b { #nearestAway -> true, _ -> false },
+  #toZero -> match b { #toZero -> true, _ -> false },
+  #stochastic(s1) -> match b { #stochastic(s2) -> stochastic_seed_eq(s1, s2), _ -> false },
+};
+
+/// Writes [r] injectively into [h] matching `QuantRounding::write_hash` bit-for-bit.
+/// ## Params
+/// - [r]: rounding mode.
+/// - [h]: active `FramedHasher`.
+/// ## Returns
+/// Updated `FramedHasher`.
+quant_rounding_write_hash(r: QuantRounding, h: FramedHasher) -> FramedHasher = match r {
+  #nearestEven -> h.write_variant(0, hh -> hh),
+  #nearestAway -> h.write_variant(1, hh -> hh),
+  #toZero -> h.write_variant(2, hh -> hh),
+  #stochastic(seed) -> {
+    // Outer variant tag 3 wraps inner StochasticSeed variant tag 0 (const) or 1 (dynamic).
+    h.write_variant(
+      3,
+      hh -> match seed {
+        #constSeed(v) -> hh.write_variant(0, hv -> hv.write_u64(v)),
+        #dynamicSeed(sym) -> hh.write_variant(1, hv -> hv.write_u32(sym)),
+      },
+    )
+  },
+};
+
+/// Formats [r] identically to `Display for QuantRounding`.
+/// ## Params
+/// - [r]: rounding mode.
+/// ## Returns
+/// Canonical surface spelling (`"#nearestEven"`, `"#stochastic(seed: ...)"`, etc.).
+quant_rounding_display(r: QuantRounding) -> Utf8String = match r {
+  #nearestEven -> "#nearestEven",
+  #nearestAway -> "#nearestAway",
+  #toZero -> "#toZero",
+  #stochastic(seed) -> match seed {
+    #constSeed(v) -> "#stochastic(seed: " ++ int_to_str(v) ++ ")",
+    #dynamicSeed(_) -> "#stochastic(seed: <param>)",
+  },
+};
+
+/// Validates OCP MX v1.0 constraints (`block: 32`, `type: #e8m0`, MX-compatible element).
+/// ## Params
+/// - [elem]: element carrier.
+/// - [block_size]: declared block size.
+/// - [scale_type]: declared block scale carrier.
+/// ## Returns
+/// `#ok` when valid, or `#err(#invalidMxSpec(...))`.
+local validate_mx(elem: QuantElem, block_size: int, scale_type: ScaleCarrier) -> #ok | #err(QuantTypeError) {
+  if block_size != 32 {
+    #err(#invalidMxSpec("OCP MX v1.0 requires `block: 32`, got " ++ int_to_str(block_size)))
+  } else if !scale_carrier_eq(scale_type, #e8m0) {
+    #err(#invalidMxSpec("OCP MX v1.0 requires `type: #e8m0`, got " ++ scale_carrier_as_str(scale_type)))
+  } else if !quant_elem_is_ocp_mx_elem(elem) {
+    #err(#invalidMxSpec("element `" ++ quant_elem_display(elem) ++ "` is not an OCP MX v1.0 format"))
+  } else { #ok }
+}
+
+/// Validates NVFP4 two-level microscaling constraints (`#fp4_e2m1`, `block: 16`, `#fp8_e4m3`, `f32`).
+/// ## Params
+/// - [elem]: element carrier.
+/// - [block_size]: declared inner block size.
+/// - [scale_type]: declared inner block scale carrier.
+/// - [outer_type]: declared outer tensor scale carrier.
+/// ## Returns
+/// `#ok` when valid, or `#err(#invalidNvFp4Spec(...))`.
+local validate_nvfp4(
+  elem: QuantElem,
+  block_size: int,
+  scale_type: ScaleCarrier,
+  outer_type: ScaleCarrier,
+) -> #ok | #err(QuantTypeError) {
+  if !quant_elem_eq(elem, #fp4E2M1) {
+    #err(#invalidNvFp4Spec("NVFP4 requires `elem: #fp4_e2m1`, got " ++ quant_elem_display(elem)))
+  } else if block_size != 16 {
+    #err(#invalidNvFp4Spec("NVFP4 requires `block: 16`, got " ++ int_to_str(block_size)))
+  } else if !scale_carrier_eq(scale_type, #fp8E4M3) {
+    #err(#invalidNvFp4Spec("NVFP4 requires `type: #fp8_e4m3`, got " ++ scale_carrier_as_str(scale_type)))
+  } else if !scale_carrier_eq(outer_type, #f32) {
+    #err(#invalidNvFp4Spec("NVFP4 requires `outer: f32`, got " ++ scale_carrier_as_str(outer_type)))
+  } else { #ok }
+}
+
+/// Validates and constructs a [QuantSpec], enforcing OCP MX v1.0, NVFP4, group-size (`>= 1`), and `#e8m0`
+/// scale-only invariants.
+/// ## Params
+/// - [elem]: quantized element carrier.
+/// - [scale]: scaling layout.
+/// - [rounding]: rounding mode.
+/// ## Returns
+/// `#ok(QuantSpec)` when valid, or `#err(QuantTypeError)`.
+quant_spec_new(elem: QuantElem, scale: QuantScale, rounding: QuantRounding) -> #ok(QuantSpec)
+  | #err(QuantTypeError) {
+  if quant_elem_eq(elem, #e8m0) && !quant_scale_eq(scale, #none) { #err(#scaleOnlyElemNestedScale) } else {
+    valid: #ok | #err(QuantTypeError) = match scale {
+      #none -> #ok,
+      #perTensor(_, _) -> #ok,
+      #perChannel(_, _, _) -> #ok,
+      #group(size, _, _) -> if size <= 0 { #err(#invalidBlockSize(size)) } else { #ok },
+      #mx(block_size, scale_type) -> validate_mx(elem, block_size, scale_type),
+      #nvFp4(block_size, scale_type, outer_type) -> validate_nvfp4(elem, block_size, scale_type, outer_type),
+    };
+    match valid { #ok -> #ok(QuantSpec(elem:, scale:, rounding:)), #err(e) -> #err(e) }
+  }
+}
+
+/// Structural equality on [QuantSpec].
+/// ## Params
+/// - [a]: first specification.
+/// - [b]: second specification.
+/// ## Returns
+/// `true` iff element, scale, and rounding are all equal.
+quant_spec_eq(a: QuantSpec, b: QuantSpec) -> bool = quant_elem_eq(a.elem, b.elem)
+  && quant_scale_eq(a.scale, b.scale)
+  && quant_rounding_eq(a.rounding, b.rounding);
+
+/// Returns `true` iff [s] is `storageOnly` (rejecting direct scalar ops).
+/// ## Params
+/// - [s]: quantization specification.
+/// ## Returns
+/// `quant_elem_is_storage_only(s.elem)`.
+quant_spec_is_storage_only(s: QuantSpec) -> bool = quant_elem_is_storage_only(s.elem);
+
+/// Exact rational effective bits per element including per-block scale overhead.
+/// ## Params
+/// - [s]: quantization specification.
+/// ## Returns
+/// Exact reduced `Rat` effective bit width per element.
+quant_spec_effective_bits_per_elem(s: QuantSpec) -> Rat {
+  ebits = quant_elem_bits_per_elem(s.elem);
+  base = rat_from_int(ebits);
+  match s.scale {
+    #none -> base,
+    #perTensor(_, _) -> base,
+    #perChannel(_, _, _) -> base,
+    #group(size, scale_type, zero_point) -> {
+      zp_bits = if zero_point_mode_eq(zero_point, #asymmetric) { ebits } else { 0 };
+      overhead = rat_new(scale_carrier_bits(scale_type) + zp_bits, size) else #divByZero -> rat_zero();
+      rat_add(base, overhead)
+    },
+    #mx(block_size, scale_type) -> {
+      overhead = rat_new(scale_carrier_bits(scale_type), block_size) else #divByZero -> rat_zero();
+      rat_add(base, overhead)
+    },
+    #nvFp4(block_size, scale_type, _) -> {
+      overhead = rat_new(scale_carrier_bits(scale_type), block_size) else #divByZero -> rat_zero();
+      rat_add(base, overhead)
+    },
+  }
+}
+
+/// Modulus $2^{64}$ of the unsigned 64-bit integers.
+/// ## Returns
+/// $2^{64}$.
+local u64_mod() -> int[1..] = 4294967296 * 4294967296;
+
+/// Exact `u64::checked_add` over $[0, 2^{64} - 1]$.
+/// ## Params
+/// - [a]: left unsigned 64-bit integer.
+/// - [b]: right unsigned 64-bit integer.
+/// ## Returns
+/// `a + b` when in $[0, 2^{64} - 1]$, else `#none`.
+local checked_add_u64(a: int, b: int) -> int | #none {
+  s = a + b;
+  if s < 0 || s >= u64_mod() { #none } else { s }
+}
+
+/// Exact `u64::checked_mul` over $[0, 2^{64} - 1]$.
+/// ## Params
+/// - [a]: left unsigned 64-bit integer.
+/// - [b]: right unsigned 64-bit integer.
+/// ## Returns
+/// `a * b` when in $[0, 2^{64} - 1]$, else `#none`.
+local checked_mul_u64(a: int, b: int) -> int | #none {
+  p = a * b;
+  if p < 0 || p >= u64_mod() { #none } else { p }
+}
+
+/// Safe ceiling division $\lceil n / d \rceil$ for `u64` counts (`#none` when `d <= 0`).
+/// ## Params
+/// - [n]: non-negative numerator.
+/// - [d]: strictly positive divisor.
+/// ## Returns
+/// Exact $\lceil n / d \rceil$, or `#none` if `d <= 0`.
+local ceil_div_u64(n: int, d: int) -> int | #none = if d <= 0 { #none } else if n == 0 { 0 } else {
+  (n - 1) div d + 1
+};
+
+/// Computes exact packed scale + optional asymmetric zero-point byte count for [units].
+/// ## Params
+/// - [units]: number of scale groups/tensors/channels.
+/// - [scale_type]: scale carrier format.
+/// - [zero_point]: symmetric vs asymmetric zero-point mode.
+/// - [elem_bits]: packed bit width of each zero-point element.
+/// ## Returns
+/// Exact `u64` byte count or `#none` on overflow.
+local per_unit_scale_bytes(
+  units: int,
+  scale_type: ScaleCarrier,
+  zero_point: ZeroPointMode,
+  elem_bits: int,
+) -> int | #none {
+  sb = checked_mul_u64(units, scale_carrier_bits(scale_type) div 8) else #none -> -1;
+  if sb < 0 { #none } else if zero_point_mode_eq(zero_point, #asymmetric) {
+    zp_bits = checked_mul_u64(units, elem_bits) else #none -> -1;
+    if zp_bits < 0 { #none } else {
+      zp_plus = checked_add_u64(zp_bits, 7) else #none -> -1;
+      if zp_plus < 0 { #none } else { checked_add_u64(sb, zp_plus div 8) }
+    }
+  } else { sb }
+}
+
+/// Computes exact scale-metadata bytes for [s] and [num_elems] with `u64` overflow checks.
+/// ## Params
+/// - [s]: quantization specification.
+/// - [num_elems]: element count in `[0, 2^64 - 1]`.
+/// ## Returns
+/// Scale-metadata byte count, or `#none` on `u64` overflow or invalid divisor.
+local scale_storage_bytes(s: QuantSpec, num_elems: int) -> int | #none {
+  ebits = quant_elem_bits_per_elem(s.elem);
+  match s.scale {
+    #none -> 0,
+    #perTensor(st, zp) -> per_unit_scale_bytes(1, st, zp, ebits),
+    #perChannel(_, st, zp) -> per_unit_scale_bytes(if num_elems > 0 { 1 } else { 0 }, st, zp, ebits),
+    #group(size, st, zp) -> match ceil_div_u64(num_elems, size) {
+      #none -> #none,
+      blocks -> per_unit_scale_bytes(blocks, st, zp, ebits),
+    },
+    #mx(block_size, st) -> match ceil_div_u64(num_elems, block_size) {
+      #none -> #none,
+      blocks -> checked_mul_u64(blocks, scale_carrier_bits(st) div 8),
+    },
+    #nvFp4(block_size, st, ot) -> match ceil_div_u64(num_elems, block_size) {
+      #none -> #none,
+      blocks -> match checked_mul_u64(blocks, scale_carrier_bits(st) div 8) {
+        #none -> #none,
+        inner -> checked_add_u64(inner, if num_elems > 0 { scale_carrier_bits(ot) div 8 } else { 0 }),
+      },
+    },
+  }
+}
+
+/// Exact packed byte count required to store [num_elems] elements plus scale metadata.
+/// ## Params
+/// - [s]: quantization specification.
+/// - [num_elems]: unsigned 64-bit element count.
+/// ## Returns
+/// Exact packed byte count in `[0, 2^64 - 1]`, or `#none` on `u64` overflow.
+quant_spec_packed_storage_bytes(s: QuantSpec, num_elems: int) -> int | #none {
+  if num_elems < 0 || num_elems >= u64_mod() { #none } else {
+    match checked_mul_u64(num_elems, quant_elem_bits_per_elem(s.elem)) {
+      #none -> #none,
+      elem_bits -> match checked_add_u64(elem_bits, 7) {
+        #none -> #none,
+        elem_bits_ceil -> match scale_storage_bytes(s, num_elems) {
+          #none -> #none,
+          sb -> checked_add_u64(elem_bits_ceil div 8, sb),
+        },
+      },
+    }
+  }
+}
+
+/// Writes [s] injectively into [h] (`DOM_TAG_QUANT_SPEC = 0x73`, elem, scale, rounding).
+/// ## Params
+/// - [s]: quantization specification.
+/// - [h]: active `FramedHasher`.
+/// ## Returns
+/// Updated `FramedHasher`.
+quant_spec_write_hash(s: QuantSpec, h: FramedHasher) -> FramedHasher {
+  h1 = h.write_tag(dom_tag_quant_spec());
+  h2 = quant_elem_write_hash(s.elem, h1);
+  h3 = quant_scale_write_hash(s.scale, h2);
+  quant_rounding_write_hash(s.rounding, h3)
+}
+
+/// Computes the domain-separated BLAKE3 content hash of [s] under `Domain::Type`.
+/// ## Params
+/// - [s]: quantization specification.
+/// ## Returns
+/// Canonical 256-bit `Digest`.
+quant_spec_content_hash(s: QuantSpec) -> Digest = quant_spec_write_hash(s, hasher_new(#type)).finish;
+
+/// Formats [s] identically to `Display for QuantSpec`.
+/// ## Params
+/// - [s]: quantization specification.
+/// ## Returns
+/// `"Quant(elem: ..., scale: ..., rounding: ...)"`.
+quant_spec_display(s: QuantSpec) -> Utf8String = "Quant(elem: "
+  ++ quant_elem_display(s.elem)
+  ++ ", scale: "
+  ++ quant_scale_display(s.scale)
+  ++ ", rounding: "
+  ++ quant_rounding_display(s.rounding)
+  ++ ")";
+
+/// Deterministic coordinate-keyed PRNG stream for `#stochastic(seed:)` (`design/04-05 §6.2`).
+///
+/// Combines unsigned 64-bit [seed] with element keypath [coords] via length-framed `SplitMix64` mixing
+/// bit-for-bit identically to Rust `stochastic_prng_u64`.
+/// ## Params
+/// - [seed]: unsigned 64-bit deterministic seed.
+/// - [coords]: tensor element keypath coordinates (each reduced modulo $2^{64}$).
+/// ## Returns
+/// Deterministic unsigned 64-bit PRNG output in $[0, 2^{64})$.
+stochastic_prng_u64(seed: int, coords: [int]) -> int {
+  m = u64_mod();
+  gamma = 0x9e37_79b9_7f4a_7c15;
+  k2 = 0xbf58_476d_1ce4_e5b9;
+  // Both operands lie in [0, 2^64), so `bitXor` equals the Rust `u64` XOR.
+  init_seed = bitXor(seed mod m, coords.len * gamma mod m);
+  (_rng0, acc0) = splitmix64_new(init_seed).next_u64;
+  // Fold each coordinate lane injectively through a fresh SplitMix64 step.
+  loop {
+    initial i = 0;
+    initial .acc = acc0;
+    while i < coords.len;
+    c = coords[i] else #outOfBounds -> 0;
+    lane_seed = bitXor(acc, (c + k2) mod m);
+    (_rng, next_acc) = splitmix64_new(lane_seed).next_u64;
+    i' = i + 1;
+    acc' = next_acc;
+  }.acc
+}

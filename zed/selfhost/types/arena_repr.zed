@@ -1,0 +1,436 @@
+//! Carrier-mask computation, Perceus RC `ValueRepr` classification, and integer-domain normalization helpers
+//! for `TypeArena`.
+//!
+//! Mirrors `crates/zed-types/src/arena_repr.rs` 1-to-1 (carrier computation, full-carrier
+//! under-approximation, iterative `classify_type_repr`, `int_fits_machine_word`, `is_int_top`,
+//! `clip_int_domain_ge`, `nonneg_int_domain`, and `is_unconstrained_nonneg`).
+
+import domains.congruence.{cong_is_top, cong_top};
+
+import domains.finite_set.{fs_from_vec};
+
+import domains.interval.{iv_at_least, iv_is_empty, iv_is_top, iv_meet};
+
+import domains.product.{IntDomain, idom_reduce, idom_top};
+
+import types.arena_mu_hooks.{CarrierPair, compute_mu_carriers_and_full};
+
+import types.arena_node.{
+  TypeArena,
+  TypeId,
+  TypeNode,
+  arena_carriers,
+  arena_full_carriers,
+  arena_get,
+  arena_unfolded_mu,
+  record_type_is_any_struct,
+};
+
+import types.carrier.{
+  CarrierMask,
+  ValueRepr,
+  carrier_mask,
+  carrier_mask_all,
+  carrier_mask_complement,
+  carrier_mask_diff,
+  carrier_mask_empty,
+  carrier_mask_inter,
+  carrier_mask_repr,
+  carrier_mask_union,
+  value_repr_union,
+};
+
+import types.float_domain.{float_domain_carrier, float_domain_is_top};
+
+/// Computes both `(carriers, full_carriers)` for a newly interned `TypeNode`.
+///
+/// Mirrors `crate::arena_repr::compute_node_carriers`.
+///
+/// ## Params
+/// - [arena]: type arena containing all child nodes.
+/// - [node]: candidate `TypeNode`.
+///
+/// ## Returns
+/// `CarrierPair` containing over- and under-approximated carrier masks.
+compute_node_carriers(arena: TypeArena, node: TypeNode) -> CarrierPair {
+  match node {
+    #mu(_, body) -> compute_mu_carriers_and_full(arena, body),
+    _ -> CarrierPair(carriers: compute_carriers(arena, node), full: compute_full_carriers(arena, node)),
+  }
+}
+
+/// Folds `arena_carriers` across [items] by union or intersection.
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [items]: child type handles.
+/// - [is_union]: `true` for union, `false` for intersection.
+///
+/// ## Returns
+/// Folded `CarrierMask`.
+local fold_carriers(arena: TypeArena, items: [TypeId], is_union: bool) -> CarrierMask {
+  def_id = TypeId(raw: 0);
+  init_m = if is_union { carrier_mask_empty() } else { carrier_mask_all() };
+  // Fold the carrier masks; union starts from the empty mask, intersection from the full mask.
+  loop {
+    initial i = 0;
+    initial .acc = init_m;
+    while i < items.len;
+    cid = items[i] else #outOfBounds -> def_id;
+    cm = arena_carriers(arena, cid);
+    i' = i + 1;
+    acc' = if is_union { carrier_mask_union(acc, cm) } else { carrier_mask_inter(acc, cm) };
+  }.acc
+}
+
+/// Folds `arena_full_carriers` across [items] by union or intersection.
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [items]: child type handles.
+/// - [is_union]: `true` for union, `false` for intersection.
+///
+/// ## Returns
+/// Folded full-coverage `CarrierMask`.
+local fold_full_carriers(arena: TypeArena, items: [TypeId], is_union: bool) -> CarrierMask {
+  def_id = TypeId(raw: 0);
+  init_m = if is_union { carrier_mask_empty() } else { carrier_mask_all() };
+  // Fold the full-carrier masks; union starts from the empty mask, intersection from the full mask.
+  loop {
+    initial i = 0;
+    initial .acc = init_m;
+    while i < items.len;
+    cid = items[i] else #outOfBounds -> def_id;
+    fm = arena_full_carriers(arena, cid);
+    i' = i + 1;
+    acc' = if is_union { carrier_mask_union(acc, fm) } else { carrier_mask_inter(acc, fm) };
+  }.acc
+}
+
+/// Computes the over-approximated `CarrierMask` of values that may inhabit [node].
+///
+/// Mirrors `crate::arena_repr::compute_carriers` (including unary function subtyping over
+/// `Fn | Map | Array | Set` and morphism subtyping over `Map | Set`).
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [node]: candidate `TypeNode`.
+///
+/// ## Returns
+/// Over-approximated `CarrierMask`.
+compute_carriers(arena: TypeArena, node: TypeNode) -> CarrierMask {
+  match node {
+    #never -> carrier_mask_empty(),
+    #any -> carrier_mask_all(),
+    #unit -> carrier_mask(#unit),
+    #bool -> carrier_mask(#bool),
+    #boolLit(_) -> carrier_mask(#bool),
+    #int(_) -> carrier_mask(#int),
+    #rat -> carrier_mask(#rat),
+    #float(fd) -> carrier_mask(float_domain_carrier(fd)),
+    #utf8String -> carrier_mask(#utf8String),
+    #bytes -> carrier_mask(#bytes),
+    #anyAtom -> carrier_mask(#atom),
+    #atom(_) -> carrier_mask(#atom),
+    #atomPayload(_, _) -> carrier_mask(#atom),
+    #tuple(_) -> carrier_mask(#tuple),
+    #record(_) -> carrier_mask(#struct),
+    #fnTy(params, _) -> if params.len == 1 {
+      // Unary functions accept maps, arrays, and sets as 1-arg morphisms.
+      m1 = carrier_mask_union(carrier_mask(#fn), carrier_mask(#map));
+      m2 = carrier_mask_union(m1, carrier_mask(#array));
+      carrier_mask_union(m2, carrier_mask(#set))
+    } else { carrier_mask(#fn) },
+    #array(_, _) -> carrier_mask(#array),
+    #set(_) -> carrier_mask(#set),
+    #morphism(_, _, _, _) -> carrier_mask_union(carrier_mask(#map), carrier_mask(#set)),
+    #range(_, _) -> carrier_mask(#range),
+    #union(items) -> fold_carriers(arena, items, true),
+    #inter(items) -> fold_carriers(arena, items, false),
+    #neg(inner) -> carrier_mask_diff(carrier_mask_all(), arena_full_carriers(arena, inner)),
+    #diff(lhs, rhs) -> carrier_mask_diff(arena_carriers(arena, lhs), arena_full_carriers(arena, rhs)),
+    #muVar(_) -> carrier_mask_all(),
+    #mu(_, body) -> compute_mu_carriers_and_full(arena, body).carriers,
+  }
+}
+
+/// Computes the under-approximated `CarrierMask` of carriers completely covered by [node].
+///
+/// Mirrors `crate::arena_repr::compute_full_carriers`.
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [node]: candidate `TypeNode`.
+///
+/// ## Returns
+/// Under-approximated full-coverage `CarrierMask`.
+compute_full_carriers(arena: TypeArena, node: TypeNode) -> CarrierMask {
+  match node {
+    #any -> carrier_mask_all(),
+    #unit -> carrier_mask(#unit),
+    #bool -> carrier_mask(#bool),
+    #int(dom) -> if is_int_top(dom) { carrier_mask(#int) } else { carrier_mask_empty() },
+    #rat -> carrier_mask(#rat),
+    #float(fd) -> if float_domain_is_top(fd) { carrier_mask(float_domain_carrier(fd)) } else {
+      carrier_mask_empty()
+    },
+    #utf8String -> carrier_mask(#utf8String),
+    #bytes -> carrier_mask(#bytes),
+    #anyAtom -> carrier_mask(#atom),
+    #record(rec) -> if record_type_is_any_struct(rec) { carrier_mask(#struct) } else { carrier_mask_empty() },
+    #union(items) -> fold_full_carriers(arena, items, true),
+    #inter(items) -> fold_full_carriers(arena, items, false),
+    #neg(inner) -> carrier_mask_complement(arena_carriers(arena, inner)),
+    #diff(lhs, rhs) -> carrier_mask_diff(arena_full_carriers(arena, lhs), arena_carriers(arena, rhs)),
+    _ -> carrier_mask_empty(),
+  }
+}
+
+/// Returns `true` when every integer in [dom] fits in either `i64` or `u64`.
+///
+/// Mirrors `crate::arena_repr::int_fits_machine_word`.
+///
+/// ## Params
+/// - [dom]: reduced integer domain.
+///
+/// ## Returns
+/// `true` iff `[lo, hi] <= [i64::MIN, i64::MAX]` or `[0, u64::MAX]`.
+int_fits_machine_word(dom: IntDomain) -> bool {
+  i64_min = -9223372036854775807 - 1;
+  i64_max = 9223372036854775807;
+  u64_max = 4294967296 * 4294967296 - 1;
+  match dom.interval {
+    #range(#finite(lo), #finite(hi)) -> {
+      fits_i64 = lo >= i64_min && hi <= i64_max;
+      fits_u64 = lo >= 0 && hi <= u64_max;
+      fits_i64 || fits_u64
+    },
+    _ -> false,
+  }
+}
+
+/// Appends every handle in [items] onto [stack].
+///
+/// ## Params
+/// - [stack]: target stack.
+/// - [items]: handles to push.
+///
+/// ## Returns
+/// Extended stack.
+local push_all_ids(stack: [TypeId], items: [TypeId]) -> [TypeId] {
+  def_id = TypeId(raw: 0);
+  // Append the items in order.
+  loop {
+    initial i = 0;
+    initial .out = stack;
+    while i < items.len;
+    v = items[i] else #outOfBounds -> def_id;
+    i' = i + 1;
+    out' = out.push(v);
+  }.out
+}
+
+/// Combines optional running `ValueRepr` accumulator with [part].
+///
+/// ## Params
+/// - [acc]: current accumulator (`#none` before first non-never branch).
+/// - [part]: branch representation to merge.
+///
+/// ## Returns
+/// Updated `ValueRepr`.
+local merge_repr_opt(acc: ValueRepr | #none, part: ValueRepr) -> ValueRepr {
+  match acc { #none -> part, prev -> value_repr_union(prev, part) }
+}
+
+/// Classifies the low-level memory representation (`#unboxedScalar`, `#heapRc`, or `#mixed`) of [id]
+/// iteratively for Perceus RC and native codegen.
+///
+/// Mirrors `crate::arena_repr::classify_type_repr` exactly.
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [id]: root type handle.
+///
+/// ## Returns
+/// Refinement-aware `ValueRepr` (`#unboxedScalar` for empty/`never`).
+classify_type_repr(arena: TypeArena, id: TypeId) -> ValueRepr {
+  def_id = TypeId(raw: 0);
+  no_ids: [TypeId] = [];
+  // Depth-first walk over the union members, joining their representations in `acc`.
+  st = loop {
+    initial stack: [TypeId] = [id];
+    initial visited: Map(int, bool) = Map();
+    initial .acc: ValueRepr | #none = #none;
+    initial .early_mixed = false;
+    while stack.len > 0 && !early_mixed;
+    // Pop the top of the stack in O(1); `st0` is the stack without its last element.
+    (st0, cur) = match stack.pop() { #empty -> (no_ids, def_id), p -> p };
+    // A node already visited adds nothing new (this also stops cycles through `mu`).
+    if visited.get(cur.raw) else #notFound -> false {
+      stack' = st0;
+    } else {
+      visited' = visited.set(cur.raw, true);
+      match arena_get(arena, cur) {
+        // An unknown id cannot be classified, so the result is `#mixed`.
+        #none -> {
+          early_mixed' = true;
+          stack' = st0;
+        },
+        #never -> {
+          stack' = st0;
+        },
+        #union(items) -> {
+          stack' = push_all_ids(st0, items);
+        },
+        // Only the left operand of a difference contributes values.
+        #diff(lhs, _) -> {
+          stack' = st0.push(lhs);
+        },
+        // Use the unfolded body when the arena has one cached, else the raw body.
+        #mu(_, body) -> {
+          next_mu = match arena_unfolded_mu(arena, cur) { #none -> body, u -> u };
+          stack' = st0.push(next_mu);
+        },
+        node -> {
+          part = classify_leaf_node_repr(arena, cur, node);
+          merged = merge_repr_opt(acc, part);
+          stack' = st0;
+          acc' = merged;
+          // `#mixed` is absorbing, so the walk stops as soon as it appears.
+          match merged {
+            #mixed -> {
+              early_mixed' = true;
+            },
+            _ -> {
+              early_mixed' = false;
+            },
+          };
+        },
+      };
+    };
+  };
+  if st.early_mixed { #mixed } else { match st.acc { #none -> #unboxedScalar, v -> v } }
+}
+
+/// Classifies a non-union/non-diff/non-mu `TypeNode` into its `ValueRepr`.
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [cur]: handle of [node].
+/// - [node]: leaf/compound `TypeNode`.
+///
+/// ## Returns
+/// Leaf `ValueRepr`.
+local classify_leaf_node_repr(arena: TypeArena, cur: TypeId, node: TypeNode) -> ValueRepr {
+  match node {
+    #unit -> #unboxedScalar,
+    #bool -> #unboxedScalar,
+    #boolLit(_) -> #unboxedScalar,
+    #float(_) -> #unboxedScalar,
+    #atom(_) -> #unboxedScalar,
+    #int(dom) -> if int_fits_machine_word(dom) { #unboxedScalar } else { #mixed },
+    #rat -> #heapRc,
+    #utf8String -> #heapRc,
+    #bytes -> #heapRc,
+    #atomPayload(_, _) -> #heapRc,
+    #tuple(_) -> #heapRc,
+    #record(_) -> #heapRc,
+    #fnTy(_, _) -> #heapRc,
+    #array(_, _) -> #heapRc,
+    #set(_) -> #heapRc,
+    #morphism(_, _, _, _) -> #heapRc,
+    #range(_, _) -> #heapRc,
+    #muVar(_) -> #mixed,
+    _ -> carrier_mask_repr(arena_carriers(arena, cur)),
+  }
+}
+
+/// Returns `true` when every inhabitant of [id] is an unboxed scalar (`0` RC ops).
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [id]: type handle.
+///
+/// ## Returns
+/// `true` iff `classify_type_repr(arena, id) == #unboxedScalar`.
+arena_is_unboxed_scalar(arena: TypeArena, id: TypeId) -> bool {
+  match classify_type_repr(arena, id) { #unboxedScalar -> true, _ -> false }
+}
+
+/// Returns `true` when every inhabitant of [id] is a heap RC object.
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [id]: type handle.
+///
+/// ## Returns
+/// `true` iff `classify_type_repr(arena, id) == #heapRc`.
+arena_is_heap_rc(arena: TypeArena, id: TypeId) -> bool {
+  match classify_type_repr(arena, id) { #heapRc -> true, _ -> false }
+}
+
+/// Returns `true` iff [dom] is the unconstrained top integer domain $\mathbb{Z}$.
+///
+/// ## Params
+/// - [dom]: reduced integer domain.
+///
+/// ## Returns
+/// `true` when interval is top, congruence is top, and `finite` is `#none`.
+is_int_top(dom: IntDomain) -> bool {
+  no_fin = match dom.finite { #none -> true, _ -> false };
+  iv_is_top(dom.interval) && cong_is_top(dom.congruence) && no_fin
+}
+
+/// Clips [dom] to `[min_val, +Inf)` directly without invoking CRT modular combination.
+///
+/// Mirrors `crate::arena_repr::clip_int_domain_ge`.
+///
+/// ## Params
+/// - [dom]: input integer domain.
+/// - [min_val]: inclusive lower clipping threshold.
+///
+/// ## Returns
+/// Tightened non-empty `IntDomain`, or `#none` when empty.
+clip_int_domain_ge(dom: IntDomain, min_val: int) -> IntDomain | #none {
+  clipped_iv = iv_meet(dom.interval, iv_at_least(min_val));
+  if iv_is_empty(clipped_iv) { #none } else {
+    match dom.finite {
+      #none -> idom_reduce(clipped_iv, dom.congruence, #none),
+      #some(s) -> {
+        // Keep the literals at or above `min_val`.
+        kept = loop {
+          initial i = 0;
+          initial .acc: [int] = [];
+          while i < s.elems.len;
+          x = s.elems[i] else #outOfBounds -> 0;
+          i' = i + 1;
+          acc' = if x >= min_val { acc.push(x) } else { acc };
+        }.acc;
+        if kept.len == 0 { #none } else {
+          idom_reduce(clipped_iv, dom.congruence, #some(set: fs_from_vec(kept)))
+        }
+      },
+    }
+  }
+}
+
+/// Returns the canonical non-negative integer domain `int[0..]`.
+///
+/// ## Returns
+/// Canonical `int[0..]` `IntDomain`.
+nonneg_int_domain() -> IntDomain {
+  match idom_reduce(iv_at_least(0), cong_top(), #none) { #none -> idom_top(), d -> d }
+}
+
+/// Returns `true` iff [dom] represents the unconstrained non-negative domain `int[0..]`.
+///
+/// ## Params
+/// - [dom]: reduced integer domain.
+///
+/// ## Returns
+/// `true` when `finite` is `#none`, congruence is top, and interval is `[0, +Inf)`.
+is_unconstrained_nonneg(dom: IntDomain) -> bool {
+  no_fin = match dom.finite { #none -> true, _ -> false };
+  iv_ok = match dom.interval { #range(#finite(lo), #posInf) -> lo == 0, _ -> false };
+  no_fin && cong_is_top(dom.congruence) && iv_ok
+}

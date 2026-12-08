@@ -1,0 +1,305 @@
+//! Core facet identity, kind, transfer class, and printed form enumerations for `zed/selfhost/types/`.
+//!
+//! Mirrors `FacetId`, `ReductionId`, `FacetKind`, `TransferClass`, and `PrintedForm` from
+//! `crates/zed-types/src/facet.rs` 1-to-1; attachment target bitmasks and unary/binary operator enums live in
+//! `types.facet.target`, and `FacetArg` lives in `types.facet.arg` (`design/04-04 §2` & `§3`).
+
+import hash.digest.{Digest, digest_cmp, digest_eq};
+
+/// Domain-separated BLAKE3 content address of a canonical facet definition.
+///
+/// Invariant to declaration and registration order (`design/04-04 §2.2`).
+///
+/// ## Fields
+/// - [digest]: underlying 32-byte BLAKE3-256 `Digest`.
+struct FacetId { digest: Digest }
+
+/// Domain-separated BLAKE3 content address of a canonical reduction definition.
+///
+/// Defines the global canonical reduction execution order across the program.
+///
+/// ## Fields
+/// - [digest]: underlying 32-byte BLAKE3-256 `Digest`.
+struct ReductionId { digest: Digest }
+
+/// Three normative facet kinds governing typing, equality, and proof power (`design/04-04 §2.1`).
+///
+/// ## Variants
+/// - [#semantic]: participates in typing and (except `order`) value equality; never licenses rewrites.
+/// - [#evidence]: backed by a concretization predicate `holds: (E, V) -> bool`; never enters equality.
+/// - [#hint]: compile-time hint steering optimization/placement; never changes program meaning.
+type FacetKind = #semantic | #evidence | #hint;
+
+/// Five orthogonal propagation transfer classes (`design/04-04 §2.5`).
+///
+/// ## Variants
+/// - [#quantity]: physical quantities (`units`, `assumedUnits`).
+/// - [#flow]: monotone data-flow labels (`taint`, `inexact`, `precision`, `mustConsume`).
+/// - [#representation]: declared-type representation facts (`bits`, `endian`, `layout`, `store`, `reducer`).
+/// - [#evidenceHint]: algebraic evidence and compiler hints (default `top` unless named by `transfer`).
+/// - [#level]: collection level metadata (`names`, `order`).
+type TransferClass = #quantity | #flow | #representation | #evidenceHint | #level;
+
+/// Canonical diagnostic and formatter printing spelling (`design/04-04 §2.3.1`).
+///
+/// ## Variants
+/// - [#annotation]: prefix `@name(args)` spelling (type positions still print with `with`).
+/// - [#with]: postfix `with name(args)` spelling (default).
+type PrintedForm = #annotation | #with;
+
+/// Wraps a raw 32-byte `Digest` into a content-addressed [FacetId].
+///
+/// ## Params
+/// - [digest]: canonical BLAKE3-256 digest.
+///
+/// ## Returns
+/// `FacetId(digest:)`.
+facet_id_new(digest: Digest) -> FacetId {
+  FacetId(digest:)
+}
+
+/// Returns the underlying BLAKE3 `Digest` of [id].
+///
+/// ## Params
+/// - [id]: content-addressed facet identifier.
+///
+/// ## Returns
+/// Underlying 32-byte `Digest`.
+facet_id_digest(id: FacetId) -> Digest {
+  id.digest
+}
+
+/// Returns `true` iff two [FacetId] handles share the exact same 32-byte digest.
+///
+/// ## Params
+/// - [a]: first facet identifier.
+/// - [b]: second facet identifier.
+///
+/// ## Returns
+/// `true` iff `a.digest == b.digest`.
+facet_id_eq(a: FacetId, b: FacetId) -> bool {
+  digest_eq(a.digest, b.digest)
+}
+
+/// Lexicographically compares two [FacetId] handles by raw digest bytes (`-1`, `0`, `1`).
+///
+/// ## Params
+/// - [a]: first facet identifier.
+/// - [b]: second facet identifier.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+facet_id_cmp(a: FacetId, b: FacetId) -> int {
+  digest_cmp(a.digest, b.digest)
+}
+
+/// Formats [id] identically to Rust `Display`: `"facet:<16-hex>"`.
+///
+/// ## Params
+/// - [id]: content-addressed facet identifier.
+///
+/// ## Returns
+/// Human-readable short hex identifier string.
+facet_id_display(id: FacetId) -> Utf8String {
+  "facet:" ++ id.digest.to_short_hex
+}
+
+/// Formats [id] as a canonical 64-character lowercase hex lookup key for maps.
+///
+/// ## Params
+/// - [id]: content-addressed facet identifier.
+///
+/// ## Returns
+/// Bijective 64-character lowercase hex string.
+facet_id_hex_key(id: FacetId) -> Utf8String {
+  id.digest.to_hex
+}
+
+/// Wraps a raw 32-byte `Digest` into a content-addressed [ReductionId].
+///
+/// ## Params
+/// - [digest]: canonical BLAKE3-256 digest.
+///
+/// ## Returns
+/// `ReductionId(digest:)`.
+reduction_id_new(digest: Digest) -> ReductionId {
+  ReductionId(digest:)
+}
+
+/// Returns the underlying BLAKE3 `Digest` of [id].
+///
+/// ## Params
+/// - [id]: content-addressed reduction identifier.
+///
+/// ## Returns
+/// Underlying 32-byte `Digest`.
+reduction_id_digest(id: ReductionId) -> Digest {
+  id.digest
+}
+
+/// Returns `true` iff two [ReductionId] handles share the exact same 32-byte digest.
+///
+/// ## Params
+/// - [a]: first reduction identifier.
+/// - [b]: second reduction identifier.
+///
+/// ## Returns
+/// `true` iff `a.digest == b.digest`.
+reduction_id_eq(a: ReductionId, b: ReductionId) -> bool {
+  digest_eq(a.digest, b.digest)
+}
+
+/// Lexicographically compares two [ReductionId] handles by raw digest bytes (`-1`, `0`, `1`).
+///
+/// Defines the registration-order-invariant canonical reduction execution order.
+///
+/// ## Params
+/// - [a]: first reduction identifier.
+/// - [b]: second reduction identifier.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+reduction_id_cmp(a: ReductionId, b: ReductionId) -> int {
+  digest_cmp(a.digest, b.digest)
+}
+
+/// Formats [id] identically to Rust `Display`: `"reduction:<16-hex>"`.
+///
+/// ## Params
+/// - [id]: content-addressed reduction identifier.
+///
+/// ## Returns
+/// Human-readable short hex identifier string.
+reduction_id_display(id: ReductionId) -> Utf8String {
+  "reduction:" ++ id.digest.to_short_hex
+}
+
+/// Formats [id] as a canonical 64-character lowercase hex lookup key for maps.
+///
+/// ## Params
+/// - [id]: content-addressed reduction identifier.
+///
+/// ## Returns
+/// Bijective 64-character lowercase hex string.
+reduction_id_hex_key(id: ReductionId) -> Utf8String {
+  id.digest.to_hex
+}
+
+/// Returns the canonical `u8` wire discriminant (`0..=2`) of [k] for BLAKE3 hashing.
+///
+/// ## Params
+/// - [k]: facet kind.
+///
+/// ## Returns
+/// `0` for `#semantic`, `1` for `#evidence`, `2` for `#hint`.
+facet_kind_tag(k: FacetKind) -> int[0..=2] {
+  match k { #semantic -> 0, #evidence -> 1, #hint -> 2 }
+}
+
+/// Returns `true` iff two [FacetKind] values are equal.
+///
+/// ## Params
+/// - [a]: first facet kind.
+/// - [b]: second facet kind.
+///
+/// ## Returns
+/// `true` when both variants match.
+facet_kind_eq(a: FacetKind, b: FacetKind) -> bool {
+  facet_kind_tag(a) == facet_kind_tag(b)
+}
+
+/// Returns the canonical surface atom spelling (`"#semantic"`, `"#evidence"`, `"#hint"`).
+///
+/// ## Params
+/// - [k]: facet kind.
+///
+/// ## Returns
+/// Canonical atom text matching Rust `FacetKind::as_str`.
+facet_kind_as_str(k: FacetKind) -> Utf8String {
+  match k { #semantic -> "#semantic", #evidence -> "#evidence", #hint -> "#hint" }
+}
+
+/// Returns `true` iff facts of kind [k] participate in value equality (`design/04-04 §2.1` & `§5`).
+///
+/// `order` is the sole `#semantic` exception that participates in typing only.
+///
+/// ## Params
+/// - [k]: facet kind.
+/// - [is_order_facet]: `true` iff the facet is the prelude `order` facet.
+///
+/// ## Returns
+/// `true` iff `k` is `#semantic` and `is_order_facet` is `false`.
+facet_kind_enters_value_equality(k: FacetKind, is_order_facet: bool) -> bool {
+  match k { #semantic -> !is_order_facet, _ -> false }
+}
+
+/// Returns `true` iff `::` reads of kind [k] are restricted to compile-time stage only.
+///
+/// ## Params
+/// - [k]: facet kind.
+///
+/// ## Returns
+/// `true` iff [k] is `#evidence`.
+facet_kind_is_compile_time_only_read(k: FacetKind) -> bool {
+  match k { #evidence -> true, _ -> false }
+}
+
+/// Returns the canonical `u8` wire discriminant (`0..=4`) of [tc] for BLAKE3 hashing.
+///
+/// ## Params
+/// - [tc]: propagation transfer class.
+///
+/// ## Returns
+/// Tag byte matching Rust `TransferClass as u8`.
+transfer_class_tag(tc: TransferClass) -> int[0..=4] {
+  match tc { #quantity -> 0, #flow -> 1, #representation -> 2, #evidenceHint -> 3, #level -> 4 }
+}
+
+/// Returns `true` iff two [TransferClass] values are equal.
+///
+/// ## Params
+/// - [a]: first transfer class.
+/// - [b]: second transfer class.
+///
+/// ## Returns
+/// `true` when both variants match.
+transfer_class_eq(a: TransferClass, b: TransferClass) -> bool {
+  transfer_class_tag(a) == transfer_class_tag(b)
+}
+
+/// Returns the canonical `u8` wire discriminant (`0..=1`) of [pf] for BLAKE3 hashing.
+///
+/// ## Params
+/// - [pf]: printed form.
+///
+/// ## Returns
+/// `0` for `#annotation`, `1` for `#with`.
+printed_form_tag(pf: PrintedForm) -> int[0..=1] {
+  match pf { #annotation -> 0, #with -> 1 }
+}
+
+/// Returns `true` iff two [PrintedForm] values are equal.
+///
+/// ## Params
+/// - [a]: first printed form.
+/// - [b]: second printed form.
+///
+/// ## Returns
+/// `true` when both variants match.
+printed_form_eq(a: PrintedForm, b: PrintedForm) -> bool {
+  printed_form_tag(a) == printed_form_tag(b)
+}
+
+/// Returns the effective [PrintedForm] for a fact appearing in a type position.
+///
+/// Normatively always `#with` regardless of [pf] (`design/04-04 §2.3.1`).
+///
+/// ## Params
+/// - [pf]: declared printed form.
+///
+/// ## Returns
+/// Always `#with`.
+printed_form_for_type_position(pf: PrintedForm) -> PrintedForm {
+  // Type-position facts always print with postfix `with`.
+  match pf { #annotation -> #with, #with -> #with }
+}

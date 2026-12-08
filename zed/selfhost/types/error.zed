@@ -1,0 +1,257 @@
+//! Typed errors and deterministic structural [TypeRefusal] diagnostics for set-theoretic types.
+//!
+//! Mirrors `crates/zed-types/src/error.rs` 1-to-1, preserving every [TypeRefusalKind], [MuError],
+//! plain-English reason string, and actionable repair hint verbatim.
+
+import types.core_rt.fmt_num.{int_to_str};
+
+/// Underlying scalar or relational refinement domain refusal category.
+///
+/// Mirrors `zed_domains::RefusalKind`.
+///
+/// ## Variants
+/// - [#modulusOverflow]: CRT modulus bit-width limit exceeded.
+/// - [#workBudget]: abstract-domain solver work budget exceeded.
+/// - [#capacityOverflow]: underlying domain index capacity exceeded.
+/// - [#nonlinear]: unsupported nonlinear relational constraint.
+type DomainRefusalKind = #modulusOverflow | #workBudget | #capacityOverflow | #nonlinear;
+
+/// Structural refusal payload coming from `zed-domains`.
+///
+/// ## Fields
+/// - [kind]: domain refusal category.
+/// - [reason]: plain-English explanation.
+/// - [repair_hint]: actionable remediation guidance.
+struct DomainRefusal { kind: DomainRefusalKind, reason: Utf8String, repair_hint: Utf8String }
+
+/// Structural category describing why a type operation refused an input.
+///
+/// ## Variants
+/// - [#domain]: underlying scalar or relational refinement domain refused the operation.
+/// - [#capacityOverflow]: type arena reached the maximum `u32::MAX` handle capacity.
+/// - [#compoundDnfCrossProduct]: intersecting multiple unfactorable compound disjunctions would blow up DNF.
+/// - [#coupledTupleCover]: subtracting 3+ mutually oblique unfactorable tuple boxes.
+/// - [#overlappingArrowIntersection]: negative arrow against multiple partially overlapping positive arrows.
+/// - [#coprimeCongruenceCover]: mutually non-dividing coprime congruence classes with density $\ge 1$.
+/// - [#recursiveBudgetExceeded]: coinductive recursive unfolding or mutual lowering exceeded work budget.
+type TypeRefusalKind = #domain(DomainRefusalKind)
+  | #capacityOverflow
+  | #compoundDnfCrossProduct
+  | #coupledTupleCover
+  | #overlappingArrowIntersection
+  | #coprimeCongruenceCover
+  | #recursiveBudgetExceeded;
+
+/// Deterministic structural refusal returned when an exact $O(n \log n)$ type procedure cannot decide an
+/// input without superlinear blowup.
+///
+/// ## Fields
+/// - [kind]: structural refusal category.
+/// - [reason]: plain-English explanation of why the input was refused.
+/// - [repair_hint]: actionable repair suggestion for the caller or user.
+struct TypeRefusal { kind: TypeRefusalKind, reason: Utf8String, repair_hint: Utf8String }
+
+/// Compile-time admissibility error returned when constructing a recursive `mu`-type (`design/04-01 §2.3`,
+/// `design/03-04 §4.6`).
+///
+/// ## Variants
+/// - [#nonContractive]: recursive variable appears unguarded (not beneath a value constructor).
+/// - [#nonRegular]: parameterized recursive type generates infinitely many distinct subtrees.
+/// - [#nonMonotoneEmptiness]: recursive variable appears in a non-monotone emptiness position.
+/// - [#unboundMuVar]: recursive definition group is empty or references an out-of-range variable.
+/// - [#refusal]: underlying arena capacity or polynomial work budget was exceeded.
+type MuError = #nonContractive(Utf8String)
+  | #nonRegular(Utf8String)
+  | #nonMonotoneEmptiness(Utf8String)
+  | #unboundMuVar(Utf8String)
+  | #refusal(TypeRefusal);
+
+/// Constructs a refusal for a multi-way compound DNF cross-product.
+///
+/// ## Params
+/// - [detail]: plain-English description of the cross-product blowup.
+///
+/// ## Returns
+/// Canonical [TypeRefusal] with kind `#compoundDnfCrossProduct`.
+refusal_compound_dnf_cross_product(detail: Utf8String) -> TypeRefusal {
+  TypeRefusal(
+    kind: #compoundDnfCrossProduct,
+    reason: detail,
+    repair_hint: "factor common components out of the compound union "
+      ++ "or case-split explicitly with `is` or `match`",
+  )
+}
+
+/// Constructs a refusal for an unfactorable coupled multi-box tuple cover.
+///
+/// ## Params
+/// - [arity]: tuple arity.
+/// - [oblique_boxes]: number of mutually oblique tuple boxes.
+///
+/// ## Returns
+/// Canonical [TypeRefusal] with kind `#coupledTupleCover`.
+refusal_coupled_tuple_cover(arity: int, oblique_boxes: int) -> TypeRefusal {
+  TypeRefusal(
+    kind: #coupledTupleCover,
+    reason: int_to_str(oblique_boxes)
+      ++ " mutually oblique "
+      ++ int_to_str(arity)
+      ++ "-tuples cannot be factored into single-axis slices",
+    repair_hint: "split the match or type annotation along one tuple coordinate at a time",
+  )
+}
+
+/// Constructs a refusal for partially overlapping positive arrow intersections.
+///
+/// ## Params
+/// - [active_arrows]: number of active overlapping positive arrows.
+///
+/// ## Returns
+/// Canonical [TypeRefusal] with kind `#overlappingArrowIntersection`.
+refusal_overlapping_arrow_intersection(active_arrows: int) -> TypeRefusal {
+  TypeRefusal(
+    kind: #overlappingArrowIntersection,
+    reason: int_to_str(active_arrows)
+      ++ " positive arrows have partially overlapping domains covering the target arrow",
+    repair_hint: "partition overloaded function domains into disjoint or nested refinements",
+  )
+}
+
+/// Constructs a refusal for a non-dividing coprime congruence covering system.
+///
+/// ## Params
+/// - [count]: number of non-dividing negative congruence classes.
+///
+/// ## Returns
+/// Canonical [TypeRefusal] with kind `#coprimeCongruenceCover`.
+refusal_coprime_congruence_cover(count: int) -> TypeRefusal {
+  TypeRefusal(
+    kind: #coprimeCongruenceCover,
+    reason: int_to_str(count)
+      ++ " negative congruence classes have mutually non-dividing moduli with combined density >= 1",
+    repair_hint: "express modular partitions with a common modulus or a nested divisor chain",
+  )
+}
+
+/// Constructs a refusal for arena handle capacity exhaustion.
+///
+/// ## Params
+/// - [what]: name of the overflowing structure (e.g. `"type arena"`).
+///
+/// ## Returns
+/// Canonical [TypeRefusal] with kind `#capacityOverflow`.
+refusal_capacity_overflow(what: Utf8String) -> TypeRefusal {
+  TypeRefusal(
+    kind: #capacityOverflow,
+    reason: what ++ " exceeded maximum u32 handle capacity",
+    repair_hint: "split the compilation unit into smaller modules",
+  )
+}
+
+/// Constructs a refusal when coinductive recursive-type checking exceeds its work budget.
+///
+/// ## Params
+/// - [detail]: plain-English explanation of the exceeded budget.
+///
+/// ## Returns
+/// Canonical [TypeRefusal] with kind `#recursiveBudgetExceeded`.
+refusal_recursive_budget_exceeded(detail: Utf8String) -> TypeRefusal {
+  TypeRefusal(
+    kind: #recursiveBudgetExceeded,
+    reason: detail,
+    repair_hint: "simplify nested recursive unions or factor mutual recursion into smaller named types",
+  )
+}
+
+/// Converts a [DomainRefusal] into a [TypeRefusal].
+///
+/// Mirrors `impl From<DomainRefusal> for TypeRefusal`.
+///
+/// ## Params
+/// - [dr]: underlying domain refusal.
+///
+/// ## Returns
+/// Wrapped [TypeRefusal].
+refusal_from_domain(dr: DomainRefusal) -> TypeRefusal {
+  TypeRefusal(kind: #domain(dr.kind), reason: dr.reason, repair_hint: dr.repair_hint)
+}
+
+/// Converts a data-structure error message into a capacity-overflow [TypeRefusal].
+///
+/// Mirrors `impl From<DsError> for TypeRefusal`.
+///
+/// ## Params
+/// - [ds_msg]: formatted `DsError` message.
+///
+/// ## Returns
+/// Wrapped [TypeRefusal] with kind `#capacityOverflow`.
+refusal_from_ds(ds_msg: Utf8String) -> TypeRefusal {
+  TypeRefusal(
+    kind: #capacityOverflow,
+    reason: ds_msg,
+    repair_hint: "split the compilation unit into smaller modules",
+  )
+}
+
+/// Formats a [DomainRefusalKind] into its canonical Debug name.
+///
+/// ## Params
+/// - [dk]: domain refusal kind.
+///
+/// ## Returns
+/// Canonical variant spelling.
+local format_domain_refusal_kind(dk: DomainRefusalKind) -> Utf8String {
+  match dk {
+    #modulusOverflow -> "ModulusOverflow",
+    #workBudget -> "WorkBudget",
+    #capacityOverflow -> "CapacityOverflow",
+    #nonlinear -> "Nonlinear",
+  }
+}
+
+/// Formats a [TypeRefusalKind] into its canonical Debug name matching Rust `Debug`.
+///
+/// ## Params
+/// - [k]: refusal kind.
+///
+/// ## Returns
+/// Canonical variant spelling.
+refusal_kind_name(k: TypeRefusalKind) -> Utf8String {
+  match k {
+    #domain(dk) -> "Domain(" ++ format_domain_refusal_kind(dk) ++ ")",
+    #capacityOverflow -> "CapacityOverflow",
+    #compoundDnfCrossProduct -> "CompoundDnfCrossProduct",
+    #coupledTupleCover -> "CoupledTupleCover",
+    #overlappingArrowIntersection -> "OverlappingArrowIntersection",
+    #coprimeCongruenceCover -> "CoprimeCongruenceCover",
+    #recursiveBudgetExceeded -> "RecursiveBudgetExceeded",
+  }
+}
+
+/// Formats a [TypeRefusal] identically to Rust's `#[error("{kind:?}: {reason} (hint: {repair_hint})")]`.
+///
+/// ## Params
+/// - [r]: refusal value.
+///
+/// ## Returns
+/// Canonical formatted diagnostic string.
+refusal_display(r: TypeRefusal) -> Utf8String {
+  refusal_kind_name(r.kind) ++ ": " ++ r.reason ++ " (hint: " ++ r.repair_hint ++ ")"
+}
+
+/// Formats a [MuError] identically to Rust's `Display` implementation.
+///
+/// ## Params
+/// - [err]: recursive type validation error.
+///
+/// ## Returns
+/// Canonical human-readable diagnostic string.
+mu_error_display(err: MuError) -> Utf8String {
+  match err {
+    #nonContractive(d) -> "non-contractive recursive type: " ++ d,
+    #nonRegular(d) -> "non-regular recursive type: " ++ d,
+    #nonMonotoneEmptiness(d) -> "non-monotone recursive type emptiness: " ++ d,
+    #unboundMuVar(d) -> "invalid recursive type variable reference: " ++ d,
+    #refusal(r) -> refusal_display(r),
+  }
+}

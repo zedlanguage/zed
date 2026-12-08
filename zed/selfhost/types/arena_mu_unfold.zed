@@ -1,0 +1,274 @@
+//! Eager 1-step contractive `Mu` unfolding (`drain_pending_mu_unfoldings`) and de Bruijn variable
+//! substitution (`VarRewrite::Unfold`) for `TypeArena`.
+//!
+//! Mirrors `drain_pending_mu_unfoldings` (`crates/zed-types/src/mu.rs`) and `VarRewrite::Unfold`
+//! (`crates/zed-types/src/mu_subst.rs`) so closed contractive `#mu` nodes cache their exact 1-step unfolding
+//! at interning time.
+
+import types.arena_mu_hooks.{is_contractive_mu};
+
+import types.arena_node.{RecordField, RecordType, TypeArena, TypeId, arena_get, arena_mu_free_depth};
+
+import types.arena_raw.{RawInternOut, RawInternRes, arena_try_intern_raw_node};
+
+import types.error.{TypeRefusal};
+
+/// Rewrites `[TypeId]` children by substituting `#muVar(depth)` with closed [repl].
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [items]: child type handles.
+/// - [depth]: current de Bruijn target depth.
+/// - [repl]: closed replacement handle (`mu_id`).
+/// - [pending]: pending unfold queue.
+///
+/// ## Returns
+/// `#ok((arena, rewritten_ids, pending))` or `#err(TypeRefusal)`.
+local subst_mu_ids(arena: TypeArena, items: [TypeId], depth: int, repl: TypeId, pending: [TypeId]) -> #ok(
+  (TypeArena, [TypeId], [TypeId]),
+)
+  | #err(TypeRefusal) {
+  def_id = TypeId(raw: 0);
+  // Substitute into each child in order; the arena and pending queue are threaded through.
+  st = loop {
+    initial i = 0;
+    initial failed = false;
+    initial .a = arena;
+    initial .out: [TypeId] = [];
+    initial .p = pending;
+    initial .err: TypeRefusal | #none = #none;
+    while i < items.len && !failed;
+    cid = items[i] else #outOfBounds -> def_id;
+    match subst_mu_var_in_node(a, cid, depth, repl, p) {
+      #err(e) -> {
+        err' = e;
+        failed' = true;
+      },
+      #ok(res) -> {
+        i' = i + 1;
+        a' = res.arena;
+        out' = out.push(res.id);
+        p' = res.pending;
+      },
+    };
+  };
+  match st.err { #none -> #ok((st.a, st.out, st.p)), e -> #err(e) }
+}
+
+/// Rewrites every field type in [rec] under [subst_mu_var_in_node].
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [rec]: canonical record type.
+/// - [depth]: current de Bruijn target depth.
+/// - [repl]: closed replacement handle.
+/// - [pending]: pending unfold queue.
+///
+/// ## Returns
+/// `#ok(RawInternOut)` or `#err(TypeRefusal)`.
+local subst_mu_record(
+  arena: TypeArena,
+  rec: RecordType,
+  depth: int,
+  repl: TypeId,
+  pending: [TypeId],
+) -> RawInternRes {
+  def_f = RecordField(name: 0, ty: TypeId(raw: 0));
+  // Substitute into each field type in order; the arena and pending queue are threaded through.
+  st = loop {
+    initial i = 0;
+    initial failed = false;
+    initial .a = arena;
+    initial .fs: [RecordField] = [];
+    initial .p = pending;
+    initial .err: TypeRefusal | #none = #none;
+    while i < rec.fields.len && !failed;
+    f = rec.fields[i] else #outOfBounds -> def_f;
+    match subst_mu_var_in_node(a, f.ty, depth, repl, p) {
+      #err(e) -> {
+        err' = e;
+        failed' = true;
+      },
+      #ok(r) -> {
+        i' = i + 1;
+        a' = r.arena;
+        fs' = fs.push(RecordField(name: f.name, ty: r.id));
+        p' = r.pending;
+      },
+    };
+  };
+  match st.err {
+    #none -> arena_try_intern_raw_node(st.a, #record(RecordType(fields: st.fs, open: rec.open)), st.p),
+    e -> #err(e),
+  }
+}
+
+/// Rewrites the three type components of `#morphism(g, pm, v, fin)` under [subst_mu_var_in_node].
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [g]: guarantee key domain.
+/// - [pm]: permission key domain.
+/// - [v]: value codomain.
+/// - [fin]: finiteness flag.
+/// - [depth]: current de Bruijn target depth.
+/// - [repl]: closed replacement handle.
+/// - [pending]: pending unfold queue.
+///
+/// ## Returns
+/// `#ok(RawInternOut)` or `#err(TypeRefusal)`.
+local subst_mu_morphism(
+  arena: TypeArena,
+  g: TypeId,
+  pm: TypeId,
+  v: TypeId,
+  fin: bool,
+  depth: int,
+  repl: TypeId,
+  pending: [TypeId],
+) -> RawInternRes {
+  match subst_mu_var_in_node(arena, g, depth, repl, pending) {
+    #err(e) -> #err(e),
+    #ok(r1) -> match subst_mu_var_in_node(r1.arena, pm, depth, repl, r1.pending) {
+      #err(e) -> #err(e),
+      #ok(r2) -> match subst_mu_var_in_node(r2.arena, v, depth, repl, r2.pending) {
+        #err(e) -> #err(e),
+        #ok(r3) -> arena_try_intern_raw_node(r3.arena, #morphism(r1.id, r2.id, r3.id, fin), r3.pending),
+      },
+    },
+  }
+}
+
+/// Substitutes `#muVar(depth)` with closed [repl] inside [cur], shifting deeper vars down by 1.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [cur]: subtree root being rewritten.
+/// - [depth]: de Bruijn index being unfolded.
+/// - [repl]: closed replacement handle (`mu_id`).
+/// - [pending]: pending unfold queue.
+///
+/// ## Returns
+/// `#ok(RawInternOut)` or `#err(TypeRefusal)`.
+local subst_mu_var_in_node(
+  arena: TypeArena,
+  cur: TypeId,
+  depth: int,
+  repl: TypeId,
+  pending: [TypeId],
+) -> RawInternRes {
+  if arena_mu_free_depth(arena, cur) <= depth { #ok(RawInternOut(arena:, id: cur, pending:)) } else {
+    match arena_get(arena, cur) {
+      #none -> #ok(RawInternOut(arena:, id: cur, pending:)),
+      #muVar(idx) -> if idx == depth { #ok(RawInternOut(arena:, id: repl, pending:)) } else if idx > depth {
+        arena_try_intern_raw_node(arena, #muVar(idx - 1), pending)
+      } else { #ok(RawInternOut(arena:, id: cur, pending:)) },
+      #atomPayload(tag, p) -> match subst_mu_var_in_node(arena, p, depth, repl, pending) {
+        #err(e) -> #err(e),
+        #ok(r) -> arena_try_intern_raw_node(r.arena, #atomPayload(tag, r.id), r.pending),
+      },
+      #tuple(items) -> match subst_mu_ids(arena, items, depth, repl, pending) {
+        #err(e) -> #err(e),
+        #ok((a1, xs, p1)) -> arena_try_intern_raw_node(a1, #tuple(xs), p1),
+      },
+      #record(rec) -> subst_mu_record(arena, rec, depth, repl, pending),
+      #fnTy(params, ret) -> match subst_mu_ids(arena, params, depth, repl, pending) {
+        #err(e) -> #err(e),
+        #ok((a1, ps, p1)) -> match subst_mu_var_in_node(a1, ret, depth, repl, p1) {
+          #err(e) -> #err(e),
+          #ok(r2) -> arena_try_intern_raw_node(r2.arena, #fnTy(ps, r2.id), r2.pending),
+        },
+      },
+      #array(elem, len_opt) -> match subst_mu_var_in_node(arena, elem, depth, repl, pending) {
+        #err(e) -> #err(e),
+        #ok(r) -> arena_try_intern_raw_node(r.arena, #array(r.id, len_opt), r.pending),
+      },
+      #set(elem) -> match subst_mu_var_in_node(arena, elem, depth, repl, pending) {
+        #err(e) -> #err(e),
+        #ok(r) -> arena_try_intern_raw_node(r.arena, #set(r.id), r.pending),
+      },
+      #morphism(g, pm, v, fin) -> subst_mu_morphism(arena, g, pm, v, fin, depth, repl, pending),
+      #range(elem, fin) -> match subst_mu_var_in_node(arena, elem, depth, repl, pending) {
+        #err(e) -> #err(e),
+        #ok(r) -> arena_try_intern_raw_node(r.arena, #range(r.id, fin), r.pending),
+      },
+      #union(items) -> match subst_mu_ids(arena, items, depth, repl, pending) {
+        #err(e) -> #err(e),
+        #ok((a1, xs, p1)) -> arena_try_intern_raw_node(a1, #union(xs), p1),
+      },
+      #inter(items) -> match subst_mu_ids(arena, items, depth, repl, pending) {
+        #err(e) -> #err(e),
+        #ok((a1, xs, p1)) -> arena_try_intern_raw_node(a1, #inter(xs), p1),
+      },
+      #neg(inner) -> match subst_mu_var_in_node(arena, inner, depth, repl, pending) {
+        #err(e) -> #err(e),
+        #ok(r) -> arena_try_intern_raw_node(r.arena, #neg(r.id), r.pending),
+      },
+      #diff(lhs, rhs) -> match subst_mu_var_in_node(arena, lhs, depth, repl, pending) {
+        #err(e) -> #err(e),
+        #ok(r1) -> match subst_mu_var_in_node(r1.arena, rhs, depth, repl, r1.pending) {
+          #err(e) -> #err(e),
+          #ok(r2) -> arena_try_intern_raw_node(r2.arena, #diff(r1.id, r2.id), r2.pending),
+        },
+      },
+      #mu(name_opt, body) -> match subst_mu_var_in_node(arena, body, depth + 1, repl, pending) {
+        #err(e) -> #err(e),
+        #ok(r) -> arena_try_intern_raw_node(r.arena, #mu(name_opt, r.id), r.pending),
+      },
+      _ -> #ok(RawInternOut(arena:, id: cur, pending:)),
+    }
+  }
+}
+
+/// Drains all queued closed contractive `#mu` nodes and populates `arena.mu_unfolded`.
+///
+/// Mirrors `crate::mu::drain_pending_mu_unfoldings`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [pending]: queued `#mu` handles.
+///
+/// ## Returns
+/// `#ok(TypeArena)` or `#err(TypeRefusal)`.
+drain_pending_mu_unfoldings(arena: TypeArena, pending: [TypeId]) -> #ok(TypeArena) | #err(TypeRefusal) {
+  def_id = TypeId(raw: 0);
+  no_ids: [TypeId] = [];
+  // Work queue of `mu` nodes still to unfold; substitution can add newly created ones.
+  st = loop {
+    initial .a = arena;
+    initial queue = pending;
+    initial failed = false;
+    initial .err: TypeRefusal | #none = #none;
+    while queue.len > 0 && !failed;
+    // Pop the top of the stack in O(1); `q_rest` is the stack without it.
+    (q_rest, mu_id) = match queue.pop() { #empty -> (no_ids, def_id), p -> p };
+    // A `mu` already unfolded needs no further work.
+    already = match a.mu_unfolded.get(mu_id.raw) { #notFound -> false, _ -> true };
+    if already {
+      queue' = q_rest;
+    } else {
+      match arena_get(a, mu_id) {
+        // Only closed, contractive `mu` nodes are unfolded; others are skipped.
+        #mu(_, body) -> if arena_mu_free_depth(a, mu_id) == 0 && is_contractive_mu(a, body) {
+          match subst_mu_var_in_node(a, body, 0, mu_id, q_rest) {
+            #err(e) -> {
+              err' = e;
+              failed' = true;
+            },
+            #ok(r) -> {
+              // Cache the unfolding and continue with the queue returned by the substitution.
+              a' = r.arena with { mu_unfolded = r.arena.mu_unfolded.set(mu_id.raw, r.id) };
+              queue' = r.pending;
+            },
+          };
+        } else {
+          queue' = q_rest;
+        },
+        _ -> {
+          queue' = q_rest;
+        },
+      };
+    };
+  };
+  match st.err { #none -> #ok(st.a), e -> #err(e) }
+}

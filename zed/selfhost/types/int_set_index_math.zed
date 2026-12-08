@@ -1,0 +1,192 @@
+//! Exact congruence counting, divisor-chain partitioning, and rational density helpers backing
+//! `types.int_set_index` and `types.int_set_cong`.
+//!
+//! Mirrors `count_class_in_interval`, `is_unbounded`, `is_divisor_chain`, `divisor_chain_fresh_classes`, and
+//! `combined_density_lt_one` from `crates/zed-types/src/int_set_index.rs`.
+
+import domains.bound.{bound_eq};
+
+import domains.congruence.{Congruence};
+
+import domains.core_num.{floor_div, rem_positive};
+
+import domains.core_rat.{Rat, rat_add, rat_cmp, rat_new, rat_one, rat_zero};
+
+import domains.injective.types_ops.{sort_dedup_ints, sort_ints};
+
+import domains.interval.{Interval};
+
+/// A single `(modulus, residue)` pair representing a fresh divisor-chain class.
+/// ## Fields
+/// - [modulus]: class modulus.
+/// - [residue]: canonical residue in $[0, \text{modulus})$.
+struct ModResPair { modulus: int, residue: int }
+
+/// Output of [divisor_chain_fresh_classes_impl] partitioning a divisor chain into disjoint classes.
+/// ## Fields
+/// - [fresh]: pairwise-disjoint `(modulus, residue)` classes not subsumed by coarser classes.
+/// - [covered_frac]: exact covered density fraction $\sum \text{base.modulus} / m$ as `Rat`.
+/// - [by_mod]: `modulus -> residue set` lookup table for finite-point membership checks.
+/// - [mods]: strictly ascending deduplicated moduli in the divisor chain.
+struct DivisorChainClasses {
+  fresh: [ModResPair],
+  covered_frac: Rat,
+  by_mod: Map(int, Map(int, bool)),
+  mods: [int],
+}
+
+/// Counts integers in $[lo, hi]$ satisfying $x \equiv r \pmod m$ ($m \ge 1$).
+/// ## Params
+/// - [lo]: inclusive lower bound.
+/// - [hi]: inclusive upper bound.
+/// - [m]: positive modulus.
+/// - [r]: canonical residue.
+/// ## Returns
+/// Exact count of progression members inside $[lo, hi]$.
+count_class_in_interval_impl(lo: int, hi: int, m: int, r: int) -> int {
+  off = rem_positive(r - lo, m) else #nonPositiveModulus -> 0;
+  first = lo + off;
+  if first > hi { 0 } else { (floor_div(hi - first, m) else #divByZero -> 0) + 1 }
+}
+
+/// Returns `true` iff [iv] has an infinite lower or upper endpoint.
+/// ## Params
+/// - [iv]: integer interval.
+/// ## Returns
+/// `true` when `lo == #negInf` or `hi == #posInf`.
+is_unbounded_impl(iv: Interval) -> bool = match iv {
+  #empty -> false,
+  #range(lo, hi) -> bound_eq(lo, #negInf) || bound_eq(hi, #posInf),
+};
+
+/// Returns `true` iff the distinct moduli in [congs] form a divisibility chain $m_0 \mid m_1 \mid \dots$.
+/// ## Params
+/// - [congs]: effective congruence classes.
+/// ## Returns
+/// `true` iff every consecutive sorted unique modulus divides the next.
+is_divisor_chain_impl(congs: [Congruence]) -> bool {
+  dc = Congruence(modulus: 1, residue: 0);
+  // Collect the moduli of all congruences.
+  raw_mods = loop {
+    initial i = 0;
+    initial .acc: [int] = [];
+    while i < congs.len;
+    i' = i + 1;
+    acc' = acc.push((congs[i] else #outOfBounds -> dc).modulus);
+  }.acc;
+  mods = sort_dedup_ints(raw_mods);
+  // In the sorted, distinct moduli, each one must be a multiple of the one before it.
+  loop {
+    initial i = 1;
+    initial .ok = true;
+    while i < mods.len && ok;
+    prev = mods[i - 1] else #outOfBounds -> 0;
+    cur = mods[i] else #outOfBounds -> 0;
+    i' = i + 1;
+    ok' = (rem_positive(cur, prev) else #nonPositiveModulus -> 1) == 0;
+  }.ok
+}
+
+/// Partitions a divisor-chain family [effective] relative to [base] into pairwise-disjoint fresh classes and
+/// computes their exact combined covered fraction.
+/// ## Params
+/// - [base]: base positive congruence.
+/// - [effective]: divisor-chain effective negative congruences (each a subset of [base]).
+/// ## Returns
+/// [DivisorChainClasses] containing `(fresh, covered_frac, by_mod, mods)`.
+divisor_chain_fresh_classes_impl(base: Congruence, effective: [Congruence]) -> DivisorChainClasses {
+  dc = Congruence(modulus: 1, residue: 0);
+  // Group the residues by modulus; `ms` keeps the moduli in first-seen order.
+  grouped = loop {
+    initial i = 0;
+    initial .bm: Map(int, Map(int, bool)) = Map();
+    initial .ms: [int] = [];
+    while i < effective.len;
+    c = effective[i] else #outOfBounds -> dc;
+    has_m = bm.contains(c.modulus);
+    rm = bm.get(c.modulus) else #notFound -> Map();
+    bm' = bm.set(c.modulus, rm.set(c.residue, true));
+    ms' = if has_m { ms } else { ms.push(c.modulus) };
+    i' = i + 1;
+  };
+  mods = sort_ints(grouped.ms);
+  // Walk ascending moduli; a residue is fresh iff no smaller prior modulus already covers it.
+  res = loop {
+    initial i = 0;
+    initial .fresh: [ModResPair] = [];
+    initial .frac = rat_zero();
+    while i < mods.len;
+    m = mods[i] else #outOfBounds -> 1;
+    rkeys = (grouped.bm.get(m) else #notFound -> Map()).keys();
+    // Count the residues of modulus `m` that no smaller modulus already covers.
+    inner = loop {
+      initial j = 0;
+      initial .fr = fresh;
+      initial .fc = 0;
+      while j < rkeys.len;
+      r = rkeys[j] else #outOfBounds -> 0;
+      // A residue `r` mod `m` is covered by a smaller modulus `pm` if `r mod pm` is listed for `pm`.
+      already = loop {
+        initial p = 0;
+        initial .hit = false;
+        while p < i && !hit;
+        pm = mods[p] else #outOfBounds -> 1;
+        pr = rem_positive(r, pm) else #nonPositiveModulus -> -1;
+        p' = p + 1;
+        hit' = (grouped.bm.get(pm) else #notFound -> Map()).contains(pr);
+      }.hit;
+      j' = j + 1;
+      if !already {
+        fr' = fr.push(ModResPair(modulus: m, residue: r));
+        fc' = fc + 1;
+      };
+    };
+    // Each fresh class covers `1 / (m / base.modulus)` of the base progression.
+    next_frac = if inner.fc > 0 {
+      denom = floor_div(m, base.modulus) else #divByZero -> 1;
+      match rat_new(inner.fc, denom) { #divByZero -> frac, share -> rat_add(frac, share) }
+    } else { frac };
+    i' = i + 1;
+    fresh' = inner.fr;
+    frac' = next_frac;
+  };
+  DivisorChainClasses(fresh: res.fresh, covered_frac: res.frac, by_mod: grouped.bm, mods:)
+}
+
+/// Checks whether the union-bound density $\sum_i \frac{\text{base.modulus}}{m_i} < 1$.
+/// ## Params
+/// - [base]: base positive congruence.
+/// - [effective]: effective negative congruences.
+/// ## Returns
+/// `true` iff the exact sum of densities is strictly less than `1`.
+combined_density_lt_one_impl(base: Congruence, effective: [Congruence]) -> bool {
+  dc = Congruence(modulus: 1, residue: 0);
+  one = rat_one();
+  // Sum the densities `base.modulus / c.modulus`; stop once the sum reaches 1.
+  st = loop {
+    initial i = 0;
+    initial .sum = rat_zero();
+    initial .ok = true;
+    while i < effective.len && ok;
+    c = effective[i] else #outOfBounds -> dc;
+    // `floor_div` fails only for a zero modulus, which ends the check.
+    match floor_div(c.modulus, base.modulus) {
+      #divByZero -> {
+        ok' = false;
+      },
+      step -> match rat_new(1, step) {
+        #divByZero -> {
+          ok' = false;
+        },
+        share -> {
+          ns = rat_add(sum, share);
+          sum' = ns;
+          i' = i + 1;
+          ok' = match rat_cmp(ns, one) { #lt -> true, #eq -> false, #gt -> false };
+        },
+      },
+    };
+  };
+  below_one = match rat_cmp(st.sum, one) { #lt -> true, #eq -> false, #gt -> false };
+  st.ok && below_one
+}

@@ -1,0 +1,266 @@
+//! Facet attachment target bitmask ([FacetTarget]) and core unary/binary operator enums ([FacetOpUnary],
+//! [FacetOpBinary]) (`design/04-04 §2.2` & `§2.3.2`).
+//!
+//! Mirrors `FacetTarget`, `FacetOpUnary`, and `FacetOpBinary` in `crates/zed-types/src/facet.rs` 1-to-1.
+
+import types.core_rt.fmt_num.{join_strs};
+
+/// Bitmask of target categories a facet may attach to (`design/04-04 §2.3.2`).
+///
+/// ## Fields
+/// - [bits]: 6-bit unsigned target mask in $[0, 63]$.
+struct FacetTarget { bits: int }
+
+/// Core unary operator enum for `Facet(E, V)` transfer and projection laws (`design/04-04 §2.2`).
+///
+/// ## Variants
+/// - [#neg]: arithmetic negation `#neg`.
+/// - [#abs]: absolute value `#abs`.
+/// - [#not]: logical/bitwise negation `#not`.
+type FacetOpUnary = #neg | #abs | #not;
+
+/// Core binary operator enum for `Facet(E, V)` transfer and projection laws (`design/04-04 §2.2`).
+///
+/// ## Variants
+/// - [#add]: addition `#add`.
+/// - [#sub]: subtraction `#sub`.
+/// - [#mul]: multiplication `#mul`.
+/// - [#div]: division `#div`.
+/// - [#mod]: remainder/modulo `#mod`.
+/// - [#and]: conjunction `#and`.
+/// - [#or]: disjunction `#or`.
+type FacetOpBinary = #add | #sub | #mul | #div | #mod | #and | #or;
+
+/// Empty target bitmask (`0`).
+///
+/// ## Returns
+/// `FacetTarget(bits: 0)`.
+facet_target_none() -> FacetTarget {
+  FacetTarget(bits: 0)
+}
+
+/// Target bitmask for value expressions / runtime values (`1 << 0`).
+///
+/// ## Returns
+/// `FacetTarget(bits: 1)`.
+facet_target_value() -> FacetTarget {
+  FacetTarget(bits: 1)
+}
+
+/// Target bitmask for types (`1 << 1`).
+///
+/// ## Returns
+/// `FacetTarget(bits: 2)`.
+facet_target_type() -> FacetTarget {
+  FacetTarget(bits: 2)
+}
+
+/// Target bitmask for functions / callables (`1 << 2`).
+///
+/// ## Returns
+/// `FacetTarget(bits: 4)`.
+facet_target_function() -> FacetTarget {
+  FacetTarget(bits: 4)
+}
+
+/// Target bitmask for evaluations / calls (`1 << 3`).
+///
+/// ## Returns
+/// `FacetTarget(bits: 8)`.
+facet_target_eval() -> FacetTarget {
+  FacetTarget(bits: 8)
+}
+
+/// Target bitmask for ports / capabilities (`1 << 4`).
+///
+/// ## Returns
+/// `FacetTarget(bits: 16)`.
+facet_target_port() -> FacetTarget {
+  FacetTarget(bits: 16)
+}
+
+/// Target bitmask for declarations (`1 << 5`).
+///
+/// ## Returns
+/// `FacetTarget(bits: 32)`.
+facet_target_decl() -> FacetTarget {
+  FacetTarget(bits: 32)
+}
+
+/// Target bitmask combining all six target categories (`0b0011_1111 = 63`).
+///
+/// ## Returns
+/// `FacetTarget(bits: 63)`.
+facet_target_all() -> FacetTarget {
+  FacetTarget(bits: 63)
+}
+
+/// Returns the raw integer bit representation of [t].
+///
+/// ## Params
+/// - [t]: target bitmask.
+///
+/// ## Returns
+/// Integer mask in $[0, 63]$.
+facet_target_bits(t: FacetTarget) -> int {
+  t.bits
+}
+
+/// Returns `true` iff no target category bit is set in [t].
+///
+/// ## Params
+/// - [t]: target bitmask.
+///
+/// ## Returns
+/// `true` iff `t.bits == 0`.
+facet_target_is_empty(t: FacetTarget) -> bool {
+  t.bits == 0
+}
+
+/// Returns the bitwise union of two [FacetTarget] masks.
+///
+/// ## Params
+/// - [a]: first target mask.
+/// - [b]: second target mask.
+///
+/// ## Returns
+/// Combined [FacetTarget].
+facet_target_union(a: FacetTarget, b: FacetTarget) -> FacetTarget {
+  FacetTarget(bits: bitOr(a.bits, b.bits))
+}
+
+/// Returns `true` iff every bit in [other] is set in [target].
+///
+/// ## Params
+/// - [target]: superset target mask.
+/// - [other]: required subset target mask.
+///
+/// ## Returns
+/// `true` iff `(target.bits & other.bits) == other.bits`.
+facet_target_contains(target: FacetTarget, other: FacetTarget) -> bool {
+  bitAnd(target.bits, other.bits) == other.bits
+}
+
+/// Returns `true` iff [a] and [b] share at least one target category bit.
+///
+/// ## Params
+/// - [a]: first target mask.
+/// - [b]: second target mask.
+///
+/// ## Returns
+/// `true` iff `(a.bits & b.bits) != 0`.
+facet_target_intersects(a: FacetTarget, b: FacetTarget) -> bool {
+  bitAnd(a.bits, b.bits) != 0
+}
+
+/// Returns `true` iff two [FacetTarget] masks have identical bits.
+///
+/// ## Params
+/// - [a]: first target mask.
+/// - [b]: second target mask.
+///
+/// ## Returns
+/// `true` iff `a.bits == b.bits`.
+facet_target_eq(a: FacetTarget, b: FacetTarget) -> bool {
+  a.bits == b.bits
+}
+
+/// Formats all set target categories in canonical diagnostic order (`"value | type | ..."`).
+///
+/// Mirrors `FacetTarget::display_list`, returning `"none"` when empty.
+///
+/// ## Params
+/// - [t]: target bitmask.
+///
+/// ## Returns
+/// Canonical pipe-delimited label list or `"none"`.
+facet_target_display_list(t: FacetTarget) -> Utf8String {
+  bits_tbl = [
+    facet_target_value(),
+    facet_target_type(),
+    facet_target_function(),
+    facet_target_eval(),
+    facet_target_port(),
+    facet_target_decl(),
+  ];
+  labels = ["value", "type", "function", "eval", "port", "decl"];
+  // Collect labels for each set target bit in canonical ascending bit order.
+  names = loop {
+    initial i = 0;
+    initial .acc: [Utf8String] = [];
+    while i < 6;
+    bit_t = bits_tbl[i] else #outOfBounds -> facet_target_none();
+    lbl = labels[i] else #outOfBounds -> "";
+    i' = i + 1;
+    acc' = if facet_target_contains(t, bit_t) { acc.push(lbl) } else { acc };
+  }.acc;
+  if names.len == 0 { "none" } else { join_strs(names, " | ") }
+}
+
+/// Returns all three core unary operators in canonical order (`[#neg, #abs, #not]`).
+///
+/// ## Returns
+/// 3-element array mirroring `FacetOpUnary::ALL`.
+facet_op_unary_all() -> [FacetOpUnary] {
+  [#neg, #abs, #not]
+}
+
+/// Returns the canonical `u8` tag (`0..=2`) for unary operator [op].
+///
+/// ## Params
+/// - [op]: unary operator.
+///
+/// ## Returns
+/// Discriminant in `[0, 2]`.
+facet_op_unary_tag(op: FacetOpUnary) -> int[0..=2] {
+  match op { #neg -> 0, #abs -> 1, #not -> 2 }
+}
+
+/// Returns the surface atom spelling (`"#neg"`, `"#abs"`, `"#not"`) of [op].
+///
+/// ## Params
+/// - [op]: unary operator.
+///
+/// ## Returns
+/// Canonical atom spelling matching `FacetOpUnary::as_str`.
+facet_op_unary_as_str(op: FacetOpUnary) -> Utf8String {
+  match op { #neg -> "#neg", #abs -> "#abs", #not -> "#not" }
+}
+
+/// Returns all seven core binary operators in canonical order.
+///
+/// ## Returns
+/// 7-element array mirroring `FacetOpBinary::ALL`.
+facet_op_binary_all() -> [FacetOpBinary] {
+  [#add, #sub, #mul, #div, #mod, #and, #or]
+}
+
+/// Returns the canonical `u8` tag (`0..=6`) for binary operator [op].
+///
+/// ## Params
+/// - [op]: binary operator.
+///
+/// ## Returns
+/// Discriminant in `[0, 6]`.
+facet_op_binary_tag(op: FacetOpBinary) -> int[0..=6] {
+  match op { #add -> 0, #sub -> 1, #mul -> 2, #div -> 3, #mod -> 4, #and -> 5, #or -> 6 }
+}
+
+/// Returns the surface atom spelling (`"#add"`..`"#or"`) of [op].
+///
+/// ## Params
+/// - [op]: binary operator.
+///
+/// ## Returns
+/// Canonical atom spelling matching `FacetOpBinary::as_str`.
+facet_op_binary_as_str(op: FacetOpBinary) -> Utf8String {
+  match op {
+    #add -> "#add",
+    #sub -> "#sub",
+    #mul -> "#mul",
+    #div -> "#div",
+    #mod -> "#mod",
+    #and -> "#and",
+    #or -> "#or",
+  }
+}

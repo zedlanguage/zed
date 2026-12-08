@@ -1,0 +1,477 @@
+//! Quantization element carrier descriptors ([QuantElem]), NaN conventions ([NanEncoding]), static
+//! `storageOnly` classification, exact rational ranges, and strict CDNA3 non-aliasing
+//! (`design/04-05 §6.1–§6.2`).
+//!
+//! Mirrors `crates/zed-types/src/quant/elem.rs` 1-to-1 across all 17 canonical element carriers (including
+//! `#fp8_e4m3fnuz`, `#fp8_e5m2fnuz`, `#fp8_e3m4`, and `#e8m0` spanning $[2^{-127}, 2^{127}]$).
+
+import domains.core_rat.{Rat, rat_from_int, rat_neg, rat_new, rat_zero};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{FramedHasher, hasher_new};
+
+import types.quant.error.{QuantTypeError, dom_tag_quant_elem, strip_leading_hash};
+
+import types.quant.fixed.{pow2};
+
+/// NaN bit-pattern convention for a floating-point or scale quantization carrier.
+///
+/// ## Variants
+/// - [#none]: no NaN encoding (`#i*`, `#t1_58`, `#fp4_e2m1`, `#fp6_*`).
+/// - [#allOnesPayload]: all-ones exponent and mantissa (`#fp8_e4m3`, `#fp8_e3m4`).
+/// - [#ieeeExpAllOnes]: IEEE all-ones exponent with non-zero mantissa (`#fp8_e5m2`).
+/// - [#negativeZero0x80]: AMD CDNA3 unsigned-zero NaN at `0x80` (no infinities).
+/// - [#scaleAllOnes0xFF]: scale-only `#e8m0` NaN at `0xFF`.
+type NanEncoding = #none | #allOnesPayload | #ieeeExpAllOnes | #negativeZero0x80 | #scaleAllOnes0xFF;
+
+/// Canonical quantization element carrier (`design/04-05 §6.1–§6.2`, tags `0..=16`).
+///
+/// ## Variants
+/// - [#i1]..[#u8]: integer/binary/ternary carriers (`0..=7`).
+/// - [#fp4E2M1]..[#fp8E3M4]: sub-byte, OCP MX, IEEE FP8, and CDNA3 FNUZ floats (`8..=15`).
+/// - [#e8m0]: OCP MX scale-only exponent carrier (`16`).
+type QuantElem = #i1
+  | #t1_58
+  | #i2
+  | #u2
+  | #i4
+  | #u4
+  | #i8
+  | #u8
+  | #fp4E2M1
+  | #fp6E2M3
+  | #fp6E3M2
+  | #fp8E4M3
+  | #fp8E5M2
+  | #fp8E4M3Fnuz
+  | #fp8E5M2Fnuz
+  | #fp8E3M4
+  | #e8m0;
+
+/// Complete static numerical and layout metadata for a [QuantElem].
+///
+/// ## Fields
+/// - [elem]: element carrier variant.
+/// - [atom_name]: canonical atom spelling without leading `"#"`.
+/// - [bits_per_elem]: packed storage bits per element (`1`, `2`, `4`, `6`, or `8`).
+/// - [sign_bits]: sign bit count (`0` or `1`).
+/// - [exp_bits]: exponent bit count.
+/// - [mant_bits]: explicit mantissa bit count.
+/// - [exp_bias]: exponent bias.
+/// - [storage_only]: `true` iff direct scalar arithmetic is statically forbidden.
+/// - [is_fnuz]: `true` iff AMD CDNA3 unsigned-zero (`fnuz`) carrier.
+/// - [has_inf]: `true` iff format encodes signed infinities.
+/// - [has_signed_zero]: `true` iff `-0.0` is distinct from `+0.0`.
+/// - [nan_encoding]: NaN bit-pattern convention.
+/// - [min_val]: exact minimum finite rational value.
+/// - [max_val]: exact maximum finite rational value.
+/// - [mantissa_step]: mantissa step $2^{-M}$ for float formats (`#none` otherwise).
+struct QuantElemInfo {
+  elem: QuantElem,
+  atom_name: Utf8String,
+  bits_per_elem: int,
+  sign_bits: int,
+  exp_bits: int,
+  mant_bits: int,
+  exp_bias: int,
+  storage_only: bool,
+  is_fnuz: bool,
+  has_inf: bool,
+  has_signed_zero: bool,
+  nan_encoding: NanEncoding,
+  min_val: Rat,
+  max_val: Rat,
+  mantissa_step: Rat | #none,
+}
+
+/// Internal bit-field breakdown for one [QuantElem].
+///
+/// ## Fields
+/// - [sign_bits]: sign bits (`0` or `1`).
+/// - [exp_bits]: exponent bits.
+/// - [mant_bits]: mantissa bits.
+/// - [exp_bias]: exponent bias.
+/// - [has_inf]: whether infinities exist.
+/// - [has_signed_zero]: whether `-0.0` is distinct from `+0.0`.
+/// - [nan_encoding]: NaN convention.
+local struct ElemBitFields {
+  sign_bits: int,
+  exp_bits: int,
+  mant_bits: int,
+  exp_bias: int,
+  has_inf: bool,
+  has_signed_zero: bool,
+  nan_encoding: NanEncoding,
+}
+
+/// Exact `[min_val, max_val]` finite rational range pair for one [QuantElem].
+///
+/// ## Fields
+/// - [min_val]: minimum finite value.
+/// - [max_val]: maximum finite value.
+local struct ElemRange { min_val: Rat, max_val: Rat }
+
+/// Compact constructor for [ElemBitFields].
+///
+/// ## Params
+/// - [s]: sign bits.
+/// - [e]: exponent bits.
+/// - [m]: mantissa bits.
+/// - [b]: exponent bias.
+/// - [inf]: has infinity flag.
+/// - [sz]: has signed zero flag.
+/// - [nan]: NaN encoding.
+/// ## Returns
+/// Populated [ElemBitFields].
+local mk_bf(
+  s: int,
+  e: int,
+  m: int,
+  b: int,
+  inf: bool,
+  sz: bool,
+  nan: NanEncoding,
+) -> ElemBitFields = ElemBitFields(
+  sign_bits: s,
+  exp_bits: e,
+  mant_bits: m,
+  exp_bias: b,
+  has_inf: inf,
+  has_signed_zero: sz,
+  nan_encoding: nan,
+);
+
+/// Returns the canonical `u8` discriminant (`0..=4`) for [n].
+/// ## Params
+/// - [n]: NaN encoding variant.
+/// ## Returns
+/// Discriminant index in `0..=4`.
+local nan_encoding_disc(n: NanEncoding) -> int = match n {
+  #none -> 0,
+  #allOnesPayload -> 1,
+  #ieeeExpAllOnes -> 2,
+  #negativeZero0x80 -> 3,
+  #scaleAllOnes0xFF -> 4,
+};
+
+/// Structural equality on [NanEncoding].
+/// ## Params
+/// - [a]: first NaN encoding.
+/// - [b]: second NaN encoding.
+/// ## Returns
+/// `true` iff both encodings match.
+nan_encoding_eq(a: NanEncoding, b: NanEncoding) -> bool = nan_encoding_disc(a) == nan_encoding_disc(b);
+
+/// All 17 canonical [QuantElem] variants in declaration order (`QuantElem::ALL`).
+/// ## Returns
+/// 17-element array `[#i1, #t1_58, ..., #e8m0]`.
+quant_elem_all() -> [QuantElem] = [
+  #i1,
+  #t1_58,
+  #i2,
+  #u2,
+  #i4,
+  #u4,
+  #i8,
+  #u8,
+  #fp4E2M1,
+  #fp6E2M3,
+  #fp6E3M2,
+  #fp8E4M3,
+  #fp8E5M2,
+  #fp8E4M3Fnuz,
+  #fp8E5M2Fnuz,
+  #fp8E3M4,
+  #e8m0,
+];
+
+/// Returns the canonical `u8` discriminant (`0..=16`) for [e].
+/// ## Params
+/// - [e]: quantization element carrier.
+/// ## Returns
+/// Exact `QuantElem as u8` discriminant byte.
+quant_elem_disc(e: QuantElem) -> int = match e {
+  #i1 -> 0,
+  #t1_58 -> 1,
+  #i2 -> 2,
+  #u2 -> 3,
+  #i4 -> 4,
+  #u4 -> 5,
+  #i8 -> 6,
+  #u8 -> 7,
+  #fp4E2M1 -> 8,
+  #fp6E2M3 -> 9,
+  #fp6E3M2 -> 10,
+  #fp8E4M3 -> 11,
+  #fp8E5M2 -> 12,
+  #fp8E4M3Fnuz -> 13,
+  #fp8E5M2Fnuz -> 14,
+  #fp8E3M4 -> 15,
+  #e8m0 -> 16,
+};
+
+/// Structural equality on [QuantElem].
+/// ## Params
+/// - [a]: first carrier.
+/// - [b]: second carrier.
+/// ## Returns
+/// `true` iff [a] and [b] are identical variants.
+quant_elem_eq(a: QuantElem, b: QuantElem) -> bool = quant_elem_disc(a) == quant_elem_disc(b);
+
+/// Parses a canonical atom spelling (with or without leading `"#"`).
+///
+/// Rejects informal `"bf8"` / `"#bf8"` with `#ambiguousFormatAlias("bf8", "fp8_e5m2")` and unknown names with
+/// `#unknownQuantElem(name)`.
+/// ## Params
+/// - [raw]: surface quantization element atom spelling.
+/// ## Returns
+/// `#ok(elem)` on success or `#err(QuantTypeError)` on alias/unknown rejection.
+quant_elem_parse(raw: Utf8String) -> #ok(QuantElem) | #err(QuantTypeError) {
+  name = strip_leading_hash(raw);
+  // Reject informal "bf8" alias before searching the 17-entry canonical catalog.
+  if name == "bf8" { #err(#ambiguousFormatAlias(name, "fp8_e5m2")) } else {
+    elems = quant_elem_all();
+    // Linear search over the element formats by atom name; `idx` stays -1 when none matches.
+    found = loop {
+      initial i = 0;
+      initial .idx = -1;
+      while i < elems.len && idx < 0;
+      cand = elems[i] else #outOfBounds -> #i1;
+      if quant_elem_atom_name(cand) == name {
+        idx' = i;
+      } else {
+        i' = i + 1;
+      };
+    }.idx;
+    if found >= 0 {
+      el = elems[found] else #outOfBounds -> #i1;
+      #ok(el)
+    } else { #err(#unknownQuantElem(name)) }
+  }
+}
+
+/// Returns the canonical atom spelling without leading `"#"` for [e].
+/// ## Params
+/// - [e]: quantization element carrier.
+/// ## Returns
+/// Atom name (e.g. `"fp8_e4m3fnuz"`, `"t1_58"`, `"e8m0"`).
+quant_elem_atom_name(e: QuantElem) -> Utf8String = match e {
+  #i1 -> "i1",
+  #t1_58 -> "t1_58",
+  #i2 -> "i2",
+  #u2 -> "u2",
+  #i4 -> "i4",
+  #u4 -> "u4",
+  #i8 -> "i8",
+  #u8 -> "u8",
+  #fp4E2M1 -> "fp4_e2m1",
+  #fp6E2M3 -> "fp6_e2m3",
+  #fp6E3M2 -> "fp6_e3m2",
+  #fp8E4M3 -> "fp8_e4m3",
+  #fp8E5M2 -> "fp8_e5m2",
+  #fp8E4M3Fnuz -> "fp8_e4m3fnuz",
+  #fp8E5M2Fnuz -> "fp8_e5m2fnuz",
+  #fp8E3M4 -> "fp8_e3m4",
+  #e8m0 -> "e8m0",
+};
+
+/// Static `storageOnly` classification (`design/04-05 §6.2`).
+/// ## Params
+/// - [e]: quantization element carrier.
+/// ## Returns
+/// `true` for sub-byte carriers and scale-only `#e8m0`.
+quant_elem_is_storage_only(e: QuantElem) -> bool = match e {
+  #i1 -> true,
+  #t1_58 -> true,
+  #i2 -> true,
+  #u2 -> true,
+  #i4 -> true,
+  #u4 -> true,
+  #fp4E2M1 -> true,
+  #fp6E2M3 -> true,
+  #fp6E3M2 -> true,
+  #e8m0 -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [e] is an AMD CDNA3 unsigned-zero (`fnuz`) FP8 format.
+/// ## Params
+/// - [e]: quantization element carrier.
+/// ## Returns
+/// `true` for `#fp8E4M3Fnuz` and `#fp8E5M2Fnuz`, `false` otherwise.
+quant_elem_is_cdna3_fnuz(e: QuantElem) -> bool = match e {
+  #fp8E4M3Fnuz -> true,
+  #fp8E5M2Fnuz -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [e] is a valid OCP MX v1.0 element format.
+/// ## Params
+/// - [e]: quantization element carrier.
+/// ## Returns
+/// `true` for `#fp4E2M1`, `#fp6E2M3`, `#fp6E3M2`, `#fp8E4M3`, `#fp8E5M2`, `#i8`.
+quant_elem_is_ocp_mx_elem(e: QuantElem) -> bool = match e {
+  #fp4E2M1 -> true,
+  #fp6E2M3 -> true,
+  #fp6E3M2 -> true,
+  #fp8E4M3 -> true,
+  #fp8E5M2 -> true,
+  #i8 -> true,
+  _ -> false,
+};
+
+/// Strict non-aliasing compatibility predicate (`#fp8_e4m3fnuz` never aliases `#fp8_e4m3`).
+/// ## Params
+/// - [a]: first carrier.
+/// - [b]: second carrier.
+/// ## Returns
+/// `true` iff [a] and [b] are identical carriers.
+quant_elem_is_aliasing_compatible(a: QuantElem, b: QuantElem) -> bool = quant_elem_eq(a, b);
+
+/// Packed bit width per element (`1`, `2`, `4`, `6`, or `8`).
+/// ## Params
+/// - [e]: quantization element carrier.
+/// ## Returns
+/// Packed bit width for one element of [e].
+quant_elem_bits_per_elem(e: QuantElem) -> int = match e {
+  #i1 -> 1,
+  #t1_58 -> 2,
+  #i2 -> 2,
+  #u2 -> 2,
+  #i4 -> 4,
+  #u4 -> 4,
+  #fp4E2M1 -> 4,
+  #fp6E2M3 -> 6,
+  #fp6E3M2 -> 6,
+  _ -> 8,
+};
+
+/// Returns the `(sign, exp, mant, bias, has_inf, has_signed_zero, nan)` breakdown for [e].
+/// ## Params
+/// - [e]: quantization element carrier.
+/// ## Returns
+/// [ElemBitFields] matching `elem_bit_fields` in Rust.
+local elem_bit_fields(e: QuantElem) -> ElemBitFields = match e {
+  #i1 -> mk_bf(1, 0, 0, 0, false, false, #none),
+  #t1_58 -> mk_bf(1, 0, 0, 0, false, false, #none),
+  #i2 -> mk_bf(1, 0, 0, 0, false, false, #none),
+  #i4 -> mk_bf(1, 0, 0, 0, false, false, #none),
+  #i8 -> mk_bf(1, 0, 0, 0, false, false, #none),
+  #u2 -> mk_bf(0, 0, 0, 0, false, false, #none),
+  #u4 -> mk_bf(0, 0, 0, 0, false, false, #none),
+  #u8 -> mk_bf(0, 0, 0, 0, false, false, #none),
+  #fp4E2M1 -> mk_bf(1, 2, 1, 1, false, true, #none),
+  #fp6E2M3 -> mk_bf(1, 2, 3, 1, false, true, #none),
+  #fp6E3M2 -> mk_bf(1, 3, 2, 3, false, true, #none),
+  #fp8E4M3 -> mk_bf(1, 4, 3, 7, false, true, #allOnesPayload),
+  #fp8E5M2 -> mk_bf(1, 5, 2, 15, true, true, #ieeeExpAllOnes),
+  #fp8E4M3Fnuz -> mk_bf(1, 4, 3, 8, false, false, #negativeZero0x80),
+  #fp8E5M2Fnuz -> mk_bf(1, 5, 2, 16, false, false, #negativeZero0x80),
+  #fp8E3M4 -> mk_bf(1, 3, 4, 3, false, true, #allOnesPayload),
+  #e8m0 -> mk_bf(0, 8, 0, 127, false, false, #scaleAllOnes0xFF),
+};
+
+/// Helper constructing symmetric exact integer range `[-v, +v]`.
+/// ## Params
+/// - [v]: positive magnitude bound.
+/// ## Returns
+/// [ElemRange] `[-v, v]`.
+local sym_int_range(v: int) -> ElemRange {
+  r = rat_from_int(v);
+  ElemRange(min_val: rat_neg(r), max_val: r)
+}
+
+/// Returns the exact finite rational `[min_val, max_val]` range for [e].
+/// ## Params
+/// - [e]: quantization element carrier.
+/// ## Returns
+/// Exact [ElemRange] (including $[2^{-127}, 2^{127}]$ for `#e8m0`).
+local elem_exact_range(e: QuantElem) -> ElemRange = match e {
+  #i1 -> sym_int_range(1),
+  #t1_58 -> sym_int_range(1),
+  #i2 -> ElemRange(min_val: rat_from_int(-2), max_val: rat_from_int(1)),
+  #u2 -> ElemRange(min_val: rat_zero(), max_val: rat_from_int(3)),
+  #i4 -> ElemRange(min_val: rat_from_int(-8), max_val: rat_from_int(7)),
+  #u4 -> ElemRange(min_val: rat_zero(), max_val: rat_from_int(15)),
+  #i8 -> ElemRange(min_val: rat_from_int(-128), max_val: rat_from_int(127)),
+  #u8 -> ElemRange(min_val: rat_zero(), max_val: rat_from_int(255)),
+  #fp4E2M1 -> sym_int_range(6),
+  #fp6E2M3 -> {
+    // Exact +/-7.5 = +/-15/2.
+    lim = rat_new(15, 2) else #divByZero -> rat_zero();
+    ElemRange(min_val: rat_neg(lim), max_val: lim)
+  },
+  #fp6E3M2 -> sym_int_range(28),
+  #fp8E4M3 -> sym_int_range(448),
+  #fp8E5M2 -> sym_int_range(57344),
+  #fp8E5M2Fnuz -> sym_int_range(57344),
+  #fp8E4M3Fnuz -> sym_int_range(240),
+  #fp8E3M4 -> {
+    // Exact +/-15.5 = +/-31/2.
+    lim = rat_new(31, 2) else #divByZero -> rat_zero();
+    ElemRange(min_val: rat_neg(lim), max_val: lim)
+  },
+  #e8m0 -> {
+    // Exact scale range [2^-127, 2^127].
+    p = pow2(127);
+    lo = rat_new(1, p) else #divByZero -> rat_zero();
+    ElemRange(min_val: lo, max_val: rat_from_int(p))
+  },
+};
+
+/// Returns complete static numerical and encoding metadata for [e].
+/// ## Params
+/// - [e]: quantization element carrier.
+/// ## Returns
+/// Populated [QuantElemInfo].
+quant_elem_info(e: QuantElem) -> QuantElemInfo {
+  bf = elem_bit_fields(e);
+  rg = elem_exact_range(e);
+  // Mantissa step 2^-M exists only for float formats with both exp and mant bits.
+  mstep: Rat | #none = if bf.exp_bits > 0 && bf.mant_bits > 0 {
+    rat_new(1, pow2(bf.mant_bits)) else #divByZero -> rat_zero()
+  } else { #none };
+  QuantElemInfo(
+    elem: e,
+    atom_name: quant_elem_atom_name(e),
+    bits_per_elem: quant_elem_bits_per_elem(e),
+    sign_bits: bf.sign_bits,
+    exp_bits: bf.exp_bits,
+    mant_bits: bf.mant_bits,
+    exp_bias: bf.exp_bias,
+    storage_only: quant_elem_is_storage_only(e),
+    is_fnuz: quant_elem_is_cdna3_fnuz(e),
+    has_inf: bf.has_inf,
+    has_signed_zero: bf.has_signed_zero,
+    nan_encoding: bf.nan_encoding,
+    min_val: rg.min_val,
+    max_val: rg.max_val,
+    mantissa_step: mstep,
+  )
+}
+
+/// Writes [e] injectively into [h] (`DOM_TAG_QUANT_ELEM = 0x72`, then `u8` discriminant).
+/// ## Params
+/// - [e]: quantization element carrier.
+/// - [h]: active `FramedHasher`.
+/// ## Returns
+/// Updated `FramedHasher`.
+quant_elem_write_hash(e: QuantElem, h: FramedHasher) -> FramedHasher {
+  h1 = h.write_tag(dom_tag_quant_elem());
+  h1.write_u8(quant_elem_disc(e))
+}
+
+/// Computes the domain-separated BLAKE3 content hash of [e] under `Domain::Type`.
+/// ## Params
+/// - [e]: quantization element carrier.
+/// ## Returns
+/// Canonical 256-bit `Digest`.
+quant_elem_content_hash(e: QuantElem) -> Digest = quant_elem_write_hash(e, hasher_new(#type)).finish;
+
+/// Formats [e] as its surface atom spelling (`"#<atom_name>"`).
+/// ## Params
+/// - [e]: quantization element carrier.
+/// ## Returns
+/// Canonical display string with leading `"#"`.
+quant_elem_display(e: QuantElem) -> Utf8String = "#" ++ quant_elem_atom_name(e);

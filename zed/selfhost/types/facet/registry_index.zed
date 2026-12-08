@@ -1,0 +1,190 @@
+//! Canonical $O(n \log n)$ merge-sort helpers for `types.facet.registry` (`design/04-04 §2.2`).
+//!
+//! Sorts [OrderedRedEntry] and `ReductionId` sequences into strictly ascending BLAKE3 digest order, ensuring
+//! strict registration-order invariance without quadratic insertion overhead.
+//!
+//! Mirrors the `BTreeMap` key ordering that `crates/zed-types/src/facet/registry.rs` uses for its reduction
+//! tables.
+
+import hash.digest.{Digest};
+
+import types.facet.types.{ReductionId, reduction_id_cmp};
+
+/// Canonical entry mapping a `ReductionId` to its arena slot in a registry.
+///
+/// ## Fields
+/// - [id]: content-addressed `ReductionId` key.
+/// - [idx]: zero-based index into `FacetRegistry.reductions`.
+struct OrderedRedEntry { id: ReductionId, idx: int }
+
+/// Builds a fallback zero `Digest` strictly for unreachable out-of-bounds handlers.
+///
+/// ## Returns
+/// 32-zero-byte `Digest`.
+reg_zero_digest() -> Digest {
+  Digest(
+    bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  )
+}
+
+/// Merges two adjacent sorted `[OrderedRedEntry]` runs `[start..mid)` and `[mid..end)`.
+///
+/// ## Params
+/// - [cur]: source array.
+/// - [start]: left run start index.
+/// - [mid]: split index.
+/// - [end]: right run exclusive end index.
+/// - [out]: destination accumulator array.
+///
+/// ## Returns
+/// Extended array with the merged run appended.
+local merge_ordered_runs(
+  cur: [OrderedRedEntry],
+  start: int,
+  mid: int,
+  end: int,
+  out: [OrderedRedEntry],
+) -> [OrderedRedEntry] {
+  def_e = OrderedRedEntry(id: ReductionId(digest: reg_zero_digest()), idx: 0);
+  // Two-pointer merge of the sorted runs `cur[start..mid]` and `cur[mid..end]` onto `out`.
+  loop {
+    initial i = start;
+    initial j = mid;
+    initial .acc = out;
+    while i < mid || j < end;
+    // Right run exhausted: copy from the left run.
+    if j >= end {
+      v = cur[i] else #outOfBounds -> def_e;
+      i' = i + 1;
+      acc' = acc.push(v);
+      // Left run exhausted: copy from the right run.
+    } else if i >= mid {
+      v = cur[j] else #outOfBounds -> def_e;
+      j' = j + 1;
+      acc' = acc.push(v);
+    } else {
+      vi = cur[i] else #outOfBounds -> def_e;
+      vj = cur[j] else #outOfBounds -> def_e;
+      // Ties take the left entry first, which keeps the sort stable.
+      if reduction_id_cmp(vi.id, vj.id) <= 0 {
+        i' = i + 1;
+        acc' = acc.push(vi);
+      } else {
+        j' = j + 1;
+        acc' = acc.push(vj);
+      };
+    };
+  }.acc
+}
+
+/// Bottom-up iterative $O(n \log n)$ merge sort of `[OrderedRedEntry]` by ascending `ReductionId`.
+///
+/// ## Params
+/// - [xs]: unsorted reduction entries.
+///
+/// ## Returns
+/// Canonically sorted `[OrderedRedEntry]` array.
+reg_sort_ordered_reds(xs: [OrderedRedEntry]) -> [OrderedRedEntry] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    // Bottom-up merge sort: each pass doubles the sorted run width `w`.
+    loop {
+      initial w = 1;
+      initial .cur = xs;
+      while w < n;
+      // One pass: merge each adjacent pair of width-`w` runs, left to right.
+      next = loop {
+        initial start = 0;
+        initial .out: [OrderedRedEntry] = [];
+        while start < n;
+        mid = min(start + w, n);
+        end = min(start + w * 2, n);
+        start' = end;
+        out' = merge_ordered_runs(cur, start, mid, end, out);
+      }.out;
+      w' = w * 2;
+      cur' = next;
+    }.cur
+  }
+}
+
+/// Merges two adjacent sorted `[ReductionId]` runs `[start..mid)` and `[mid..end)`.
+///
+/// ## Params
+/// - [cur]: source array.
+/// - [start]: left run start index.
+/// - [mid]: split index.
+/// - [end]: right run exclusive end index.
+/// - [out]: destination accumulator array.
+///
+/// ## Returns
+/// Extended array with the merged run appended.
+local merge_red_id_runs(
+  cur: [ReductionId],
+  start: int,
+  mid: int,
+  end: int,
+  out: [ReductionId],
+) -> [ReductionId] {
+  def_id = ReductionId(digest: reg_zero_digest());
+  // Two-pointer merge of the sorted runs `cur[start..mid]` and `cur[mid..end]` onto `out`.
+  loop {
+    initial i = start;
+    initial j = mid;
+    initial .acc = out;
+    while i < mid || j < end;
+    // Right run exhausted: copy from the left run.
+    if j >= end {
+      v = cur[i] else #outOfBounds -> def_id;
+      i' = i + 1;
+      acc' = acc.push(v);
+      // Left run exhausted: copy from the right run.
+    } else if i >= mid {
+      v = cur[j] else #outOfBounds -> def_id;
+      j' = j + 1;
+      acc' = acc.push(v);
+    } else {
+      vi = cur[i] else #outOfBounds -> def_id;
+      vj = cur[j] else #outOfBounds -> def_id;
+      // Ties take the left id first, which keeps the sort stable.
+      if reduction_id_cmp(vi, vj) <= 0 {
+        i' = i + 1;
+        acc' = acc.push(vi);
+      } else {
+        j' = j + 1;
+        acc' = acc.push(vj);
+      };
+    };
+  }.acc
+}
+
+/// Bottom-up iterative $O(n \log n)$ merge sort of `[ReductionId]` by ascending BLAKE3 digest.
+///
+/// ## Params
+/// - [xs]: unsorted reduction identifiers.
+///
+/// ## Returns
+/// Canonically sorted `[ReductionId]` array.
+reg_sort_red_ids(xs: [ReductionId]) -> [ReductionId] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    // Bottom-up merge sort: each pass doubles the sorted run width `w`.
+    loop {
+      initial w = 1;
+      initial .cur = xs;
+      while w < n;
+      // One pass: merge each adjacent pair of width-`w` runs, left to right.
+      next = loop {
+        initial start = 0;
+        initial .out: [ReductionId] = [];
+        while start < n;
+        mid = min(start + w, n);
+        end = min(start + w * 2, n);
+        start' = end;
+        out' = merge_red_id_runs(cur, start, mid, end, out);
+      }.out;
+      w' = w * 2;
+      cur' = next;
+    }.cur
+  }
+}

@@ -1,0 +1,261 @@
+//! Static max-endpoint augmented binary segment tree ([SpanCongTree]) over bounded `(IntSpan, Congruence)`
+//! entries sorted by `span.lo`.
+//!
+//! Mirrors `SpanCongTree` in `crates/zed-types/src/int_set_index.rs` with $O(N \log N)$ iterative build and
+//! $O(\log N + k \log N)$ iterative overlap and point-containment queries (zero recursion).
+
+import domains.bound.{Bound, bound_le, bound_lt, bound_max};
+
+import domains.congruence.{Congruence, cong_contains};
+
+import types.int_set.{IntSpan};
+
+import types.int_set_cover_sweep.{SpanCongEntry};
+
+/// Static max-endpoint augmented binary tree over `SpanCongEntry` sorted by `span.lo`.
+/// ## Fields
+/// - [entries]: bounded entries sorted ascending by `span.lo`.
+/// - [size]: power-of-two leaf capacity (`0` when empty).
+/// - [max_hi]: 1-indexed segment tree array of length `2 * size` storing subtree max `hi`.
+struct SpanCongTree { entries: [SpanCongEntry], size: int, max_hi: [Bound] }
+
+/// Explicit iterative DFS frame over segment-tree node [node] covering `[l, r)`.
+/// ## Fields
+/// - [node]: 1-indexed segment tree node.
+/// - [l]: inclusive leaf range start.
+/// - [r]: exclusive leaf range end.
+local struct TreeFrame { node: int, l: int, r: int }
+
+/// Default fallback `SpanCongEntry` for unreachable out-of-bounds handlers.
+/// ## Returns
+/// Fallback entry.
+local def_entry() -> SpanCongEntry = SpanCongEntry(
+  span: IntSpan(lo: #negInf, hi: #negInf),
+  cong: Congruence(modulus: 1, residue: 0),
+);
+
+/// Perceus-unique (`RC=1`) update on `[Bound]` without self-aliasing fallback.
+/// ## Params
+/// - [xs]: owned bound array.
+/// - [i]: target index.
+/// - [v]: replacement `Bound`.
+/// ## Returns
+/// Updated bound array.
+local set_bound(xs: [Bound], i: int, v: Bound) -> [Bound] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
+
+/// Merges two adjacent `span.lo`-sorted runs `cur[start..mid]` and `cur[mid..end]` onto [out].
+/// ## Params
+/// - [cur]: source array.
+/// - [start]: left run start index.
+/// - [mid]: split index.
+/// - [end]: right run exclusive end index.
+/// - [out]: destination array.
+/// ## Returns
+/// Extended merged array.
+local merge_entry_runs(
+  cur: [SpanCongEntry],
+  start: int,
+  mid: int,
+  end: int,
+  out: [SpanCongEntry],
+) -> [SpanCongEntry] {
+  de = def_entry();
+  // Two-pointer merge of `cur[start..mid]` and `cur[mid..end]` by span start.
+  loop {
+    initial i = start;
+    initial j = mid;
+    initial .acc = out;
+    while i < mid || j < end;
+    vi = cur[i] else #outOfBounds -> de;
+    vj = cur[j] else #outOfBounds -> de;
+    // Take the left entry when the right run is exhausted or on ties, which keeps the sort stable.
+    if j >= end || i < mid && bound_le(vi.span.lo, vj.span.lo) {
+      i' = i + 1;
+      acc' = acc.push(vi);
+    } else {
+      j' = j + 1;
+      acc' = acc.push(vj);
+    };
+  }.acc
+}
+
+/// Bottom-up iterative merge sort of `[SpanCongEntry]` by ascending `span.lo` in $O(N \log N)$.
+/// ## Params
+/// - [xs]: unsorted entries.
+/// ## Returns
+/// Entries sorted ascending by `span.lo`.
+local sort_entries_by_lo(xs: [SpanCongEntry]) -> [SpanCongEntry] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    // Bottom-up merge sort: each pass doubles the sorted run width `w`.
+    loop {
+      initial w = 1;
+      initial .cur = xs;
+      while w < n;
+      // One pass: merge each adjacent pair of width-`w` runs, left to right.
+      cur' = loop {
+        initial s = 0;
+        initial .out: [SpanCongEntry] = [];
+        while s < n;
+        s' = min(s + w * 2, n);
+        out' = merge_entry_runs(cur, s, min(s + w, n), min(s + w * 2, n), out);
+      }.out;
+      w' = w * 2;
+    }.cur
+  }
+}
+
+/// Smallest power of two $\ge n$ (`1` for $n \le 1$).
+/// ## Params
+/// - [n]: positive entry count.
+/// ## Returns
+/// Power of two `size >= n`.
+local next_pow2(n: int) -> int {
+  // Double `p` until it reaches `n`.
+  loop {
+    initial .p = 1;
+    while p < n;
+    p' = p * 2;
+  }.p
+}
+
+/// Binary-searches `entries` for the first index with `entries[i].span.lo > limit`.
+/// ## Params
+/// - [entries]: entries sorted ascending by `span.lo`.
+/// - [limit]: inclusive upper bound threshold.
+/// ## Returns
+/// Count of prefix entries having `span.lo <= limit`.
+local partition_lo_le(entries: [SpanCongEntry], limit: Bound) -> int {
+  de = def_entry();
+  // Upper-bound binary search: `lo` ends at the first entry whose span starts after `limit`.
+  loop {
+    initial .lo = 0;
+    initial hi = entries.len;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    if bound_le((entries[mid] else #outOfBounds -> de).span.lo, limit) {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo
+}
+
+/// Builds a static max-endpoint augmented [SpanCongTree] in $O(N \log N)$ time.
+/// ## Params
+/// - [raw_entries]: arbitrary bounded `SpanCongEntry` array.
+/// ## Returns
+/// Constructed [SpanCongTree] with entries sorted by `span.lo`.
+span_cong_tree_new(raw_entries: [SpanCongEntry]) -> SpanCongTree {
+  if raw_entries.len == 0 { SpanCongTree(entries: [], size: 0, max_hi: []) } else {
+    entries = sort_entries_by_lo(raw_entries);
+    size = next_pow2(entries.len);
+    de = def_entry();
+    // Initialize `2 * size` slots with `#negInf`, placing entry `hi` bounds at leaves `[size..]`.
+    m0 = loop {
+      initial i = 0;
+      initial .arr: [Bound] = [];
+      while i < 2 * size;
+      v: Bound = if i >= size && i - size < entries.len {
+        (entries[i - size] else #outOfBounds -> de).span.hi
+      } else { #negInf };
+      i' = i + 1;
+      arr' = arr.push(v);
+    }.arr;
+    // Propagate subtree max `hi` bottom-up for internal nodes `size - 1` down to `1`.
+    m1 = loop {
+      initial i = size - 1;
+      initial .arr = m0;
+      while i >= 1;
+      left = arr[2 * i] else #outOfBounds -> #negInf;
+      right = arr[2 * i + 1] else #outOfBounds -> #negInf;
+      i' = i - 1;
+      arr' = set_bound(arr, i, bound_max(left, right));
+    }.arr;
+    SpanCongTree(entries:, size:, max_hi: m1)
+  }
+}
+
+/// Tests whether any bounded entry in [tree] covers integer [x].
+/// ## Params
+/// - [tree]: static interval-congruence segment tree.
+/// - [x]: query integer.
+/// ## Returns
+/// `true` iff some entry has `x in span` and `x in cong`.
+span_cong_tree_any_contains(tree: SpanCongTree, x: int) -> bool {
+  if tree.size == 0 { false } else {
+    target: Bound = #finite(x);
+    upper = partition_lo_le(tree.entries, target);
+    if upper == 0 { false } else {
+      de = def_entry();
+      // Iterative DFS pruning subtrees whose `l >= upper` or `max_hi[node] < target`.
+      loop {
+        initial stk: [TreeFrame] = [TreeFrame(node: 1, l: 0, r: tree.size)];
+        initial .found = false;
+        while stk.len > 0 && !found;
+        match stk.pop() {
+          #empty -> {
+            break;
+          },
+          (rest, fr) -> {
+            mh = tree.max_hi[fr.node] else #outOfBounds -> #negInf;
+            if fr.l >= upper || bound_lt(mh, target) {
+              stk' = rest;
+            } else if fr.r - fr.l == 1 {
+              stk' = rest;
+              found' = cong_contains((tree.entries[fr.l] else #outOfBounds -> de).cong, x);
+            } else {
+              mid = (fr.l + fr.r) div 2;
+              s1: [TreeFrame] = if mid < upper {
+                rest.push(TreeFrame(node: 2 * fr.node + 1, l: mid, r: fr.r))
+              } else { rest };
+              stk' = s1.push(TreeFrame(node: 2 * fr.node, l: fr.l, r: mid));
+            };
+          },
+        };
+      }.found
+    }
+  }
+}
+
+/// Returns indices of every entry in [tree] whose span overlaps [span].
+/// ## Params
+/// - [tree]: static interval-congruence segment tree.
+/// - [span]: query interval span.
+/// ## Returns
+/// Indices into `tree.entries` overlapping [span].
+span_cong_tree_query_overlapping(tree: SpanCongTree, span: IntSpan) -> [int] {
+  if tree.size == 0 { [] } else {
+    upper = partition_lo_le(tree.entries, span.hi);
+    if upper == 0 { [] } else {
+      // Iterative DFS collecting all leaves with `l < upper` and `max_hi[node] >= span.lo`.
+      loop {
+        initial stk: [TreeFrame] = [TreeFrame(node: 1, l: 0, r: tree.size)];
+        initial .out: [int] = [];
+        while stk.len > 0;
+        match stk.pop() {
+          #empty -> {
+            break;
+          },
+          (rest, fr) -> {
+            mh = tree.max_hi[fr.node] else #outOfBounds -> #negInf;
+            if fr.l >= upper || bound_lt(mh, span.lo) {
+              stk' = rest;
+            } else if fr.r - fr.l == 1 {
+              stk' = rest;
+              out' = out.push(fr.l);
+            } else {
+              mid = (fr.l + fr.r) div 2;
+              s1: [TreeFrame] = if mid < upper {
+                rest.push(TreeFrame(node: 2 * fr.node + 1, l: mid, r: fr.r))
+              } else { rest };
+              stk' = s1.push(TreeFrame(node: 2 * fr.node, l: fr.l, r: mid));
+            };
+          },
+        };
+      }.out
+    }
+  }
+}

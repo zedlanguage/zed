@@ -1,0 +1,437 @@
+//! Exhaustive 9-law verifier for `FiniteLattice` (`design/04-04 §2.2`).
+//!
+//! Mirrors `FiniteLattice::verify_laws` in `crates/zed-types/src/facet/lattice.rs` 1-to-1, preserving exact
+//! law checking order, counterexample witness tuples, and human-readable diagnostic messages in $O(n^3)$
+//! time.
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.facet.error.{FacetError, LatticeLawKind, LatticeLawViolationErr};
+
+import types.facet.lattice.{
+  FiniteLattice,
+  lattice_join,
+  lattice_le,
+  lattice_len,
+  lattice_meet,
+  lattice_narrow,
+  lattice_widen,
+};
+
+/// Wraps a violating law, concrete witness tuple, and explanation into a `FacetError`.
+///
+/// ## Params
+/// - [law_kind]: violated `LatticeLawKind`.
+/// - [witness]: element index witness tuple.
+/// - [detail]: human-readable counterexample string.
+///
+/// ## Returns
+/// `#latticeLawViolation(...)` error.
+local law_err(law_kind: LatticeLawKind, witness: [int], detail: Utf8String) -> FacetError {
+  #latticeLawViolation(LatticeLawViolationErr(law_kind:, witness:, detail:))
+}
+
+/// Checks transitivity for fixed `(a, b)` with `le(a, b)` across all `c in 0..n`.
+///
+/// ## Params
+/// - [lat]: finite lattice.
+/// - [a]: first element.
+/// - [b]: second element (`le(a, b)` holds).
+/// - [n]: lattice cardinality.
+///
+/// ## Returns
+/// `#ok` or `#err(#latticeLawViolation(#transitive, ...))`.
+local check_transitive_for(lat: FiniteLattice, a: int, b: int, n: int) -> #ok | #err(FacetError) {
+  // Search for a witness `c` with `le(b, c)` but not `le(a, c)`; `done` stops at the first one.
+  loop {
+    initial c = 0;
+    initial done = false;
+    initial .res: #ok | #err(FacetError) = #ok;
+    while c < n && !done;
+    if lattice_le(lat, b, c) && !lattice_le(lat, a, c) {
+      msg = "le("
+        ++ int_to_str(a)
+        ++ ", "
+        ++ int_to_str(b)
+        ++ ") && le("
+        ++ int_to_str(b)
+        ++ ", "
+        ++ int_to_str(c)
+        ++ ") but !le("
+        ++ int_to_str(a)
+        ++ ", "
+        ++ int_to_str(c)
+        ++ ")";
+      res' = #err(law_err(#transitive, [a, b, c], msg));
+      done' = true;
+    } else {
+      c' = c + 1;
+    };
+  }.res
+}
+
+/// Checks `Antisymmetric` and `Transitive` for fixed `a` across all `b in 0..n`.
+///
+/// ## Params
+/// - [lat]: finite lattice.
+/// - [a]: fixed left element.
+/// - [n]: lattice cardinality.
+///
+/// ## Returns
+/// `#ok` or first violation `FacetError`.
+local check_order_for_a(lat: FiniteLattice, a: int, n: int) -> #ok | #err(FacetError) {
+  // Antisymmetry: any `b != a` with `le(a, b)` and `le(b, a)` is a violation; then check transitivity.
+  loop {
+    initial b = 0;
+    initial done = false;
+    initial .res: #ok | #err(FacetError) = #ok;
+    while b < n && !done;
+    if lattice_le(lat, a, b) && lattice_le(lat, b, a) && a != b {
+      msg = "le("
+        ++ int_to_str(a)
+        ++ ", "
+        ++ int_to_str(b)
+        ++ ") && le("
+        ++ int_to_str(b)
+        ++ ", "
+        ++ int_to_str(a)
+        ++ ") with "
+        ++ int_to_str(a)
+        ++ " != "
+        ++ int_to_str(b);
+      res' = #err(law_err(#antisymmetric, [a, b], msg));
+      done' = true;
+    } else if lattice_le(lat, a, b) {
+      match check_transitive_for(lat, a, b, n) {
+        #ok -> {
+          b' = b + 1;
+        },
+        #err(e) -> {
+          res' = #err(e);
+          done' = true;
+        },
+      };
+    } else {
+      b' = b + 1;
+    };
+  }.res
+}
+
+/// Verifies `Reflexive`, `TopAbove`, `Antisymmetric`, and `Transitive` in exact Rust order.
+///
+/// ## Params
+/// - [lat]: finite lattice.
+/// - [n]: lattice cardinality.
+///
+/// ## Returns
+/// `#ok` or first order-law violation.
+local verify_order_laws(lat: FiniteLattice, n: int) -> #ok | #err(FacetError) {
+  // For each element: reflexivity, `top` above it, then antisymmetry and transitivity against all others.
+  loop {
+    initial a = 0;
+    initial done = false;
+    initial .res: #ok | #err(FacetError) = #ok;
+    while a < n && !done;
+    if !lattice_le(lat, a, a) {
+      msg = "le(" ++ int_to_str(a) ++ ", " ++ int_to_str(a) ++ ") is false";
+      res' = #err(law_err(#reflexive, [a], msg));
+      done' = true;
+    } else if !lattice_le(lat, a, lat.top) {
+      msg = "le(" ++ int_to_str(a) ++ ", top=" ++ int_to_str(lat.top) ++ ") is false";
+      res' = #err(law_err(#topAbove, [a], msg));
+      done' = true;
+    } else {
+      match check_order_for_a(lat, a, n) {
+        #ok -> {
+          a' = a + 1;
+        },
+        #err(e) -> {
+          res' = #err(e);
+          done' = true;
+        },
+      };
+    };
+  }.res
+}
+
+/// Verifies `JoinLeast` for fixed `(a, b, j = join(a, b))` across all `c in 0..n`.
+///
+/// ## Params
+/// - [lat]: finite lattice.
+/// - [a]: first operand.
+/// - [b]: second operand.
+/// - [j]: computed `join(a, b)`.
+/// - [n]: lattice cardinality.
+///
+/// ## Returns
+/// `#ok` or `#err(#latticeLawViolation(#joinLeast, ...))`.
+local check_join_least_for(lat: FiniteLattice, a: int, b: int, j: int, n: int) -> #ok | #err(FacetError) {
+  // Every common upper bound `c` of `a` and `b` must lie above the join `j`.
+  loop {
+    initial c = 0;
+    initial done = false;
+    initial .res: #ok | #err(FacetError) = #ok;
+    while c < n && !done;
+    if lattice_le(lat, a, c) && lattice_le(lat, b, c) && !lattice_le(lat, j, c) {
+      msg = "join("
+        ++ int_to_str(a)
+        ++ ", "
+        ++ int_to_str(b)
+        ++ ")="
+        ++ int_to_str(j)
+        ++ " is not <= upper bound "
+        ++ int_to_str(c);
+      res' = #err(law_err(#joinLeast, [a, b, c], msg));
+      done' = true;
+    } else {
+      c' = c + 1;
+    };
+  }.res
+}
+
+/// Verifies `JoinAbove`, `JoinLeast`, and `WidenAbove` for fixed `a` across all `b in 0..n`.
+///
+/// ## Params
+/// - [lat]: finite lattice.
+/// - [a]: fixed left operand.
+/// - [n]: lattice cardinality.
+///
+/// ## Returns
+/// `#ok` or first join/widen law violation.
+local check_join_widen_for_a(lat: FiniteLattice, a: int, n: int) -> #ok | #err(FacetError) {
+  // For each `b`: the join must be an upper bound, the least one, and widening must satisfy its laws.
+  loop {
+    initial b = 0;
+    initial done = false;
+    initial .res: #ok | #err(FacetError) = #ok;
+    while b < n && !done;
+    j = lattice_join(lat, a, b);
+    if !lattice_le(lat, a, j) || !lattice_le(lat, b, j) {
+      msg = "join("
+        ++ int_to_str(a)
+        ++ ", "
+        ++ int_to_str(b)
+        ++ ")="
+        ++ int_to_str(j)
+        ++ " is not above both operands";
+      res' = #err(law_err(#joinAbove, [a, b], msg));
+      done' = true;
+    } else {
+      match check_join_least_for(lat, a, b, j, n) {
+        #err(e) -> {
+          res' = #err(e);
+          done' = true;
+        },
+        #ok -> {
+          w = lattice_widen(lat, a, b);
+          if !lattice_le(lat, a, w) || !lattice_le(lat, b, w) {
+            msg = "widen("
+              ++ int_to_str(a)
+              ++ ", "
+              ++ int_to_str(b)
+              ++ ")="
+              ++ int_to_str(w)
+              ++ " is not above both operands";
+            res' = #err(law_err(#widenAbove, [a, b], msg));
+            done' = true;
+          } else {
+            b' = b + 1;
+          };
+        },
+      };
+    };
+  }.res
+}
+
+/// Verifies `JoinAbove`, `JoinLeast`, and `WidenAbove` across all `(a, b)`.
+///
+/// ## Params
+/// - [lat]: finite lattice.
+/// - [n]: lattice cardinality.
+///
+/// ## Returns
+/// `#ok` or first violation.
+local verify_join_and_widen_laws(lat: FiniteLattice, n: int) -> #ok | #err(FacetError) {
+  // Run the join and widen checks for every left operand `a`, stopping at the first violation.
+  loop {
+    initial a = 0;
+    initial done = false;
+    initial .res: #ok | #err(FacetError) = #ok;
+    while a < n && !done;
+    match check_join_widen_for_a(lat, a, n) {
+      #ok -> {
+        a' = a + 1;
+      },
+      #err(e) -> {
+        res' = #err(e);
+        done' = true;
+      },
+    };
+  }.res
+}
+
+/// Verifies `MeetGreatest` for a single pair `(a, b)` when `meet` is defined.
+///
+/// ## Params
+/// - [lat]: finite lattice.
+/// - [a]: left operand.
+/// - [b]: right operand.
+/// - [n]: lattice cardinality.
+///
+/// ## Returns
+/// `#ok` or `#err(#latticeLawViolation(#meetGreatest, ...))`.
+local check_meet_for_pair(lat: FiniteLattice, a: int, b: int, n: int) -> #ok | #err(FacetError) {
+  match lattice_meet(lat, a, b) {
+    #none -> #ok,
+    // No meet exists, so no element may lie below both operands.
+    #empty -> loop {
+      initial c = 0;
+      initial done = false;
+      initial .res: #ok | #err(FacetError) = #ok;
+      while c < n && !done;
+      if lattice_le(lat, c, a) && lattice_le(lat, c, b) {
+        msg = "meet("
+          ++ int_to_str(a)
+          ++ ", "
+          ++ int_to_str(b)
+          ++ ")=#empty but "
+          ++ int_to_str(c)
+          ++ " <= both";
+        res' = #err(law_err(#meetGreatest, [a, b, c], msg));
+        done' = true;
+      } else {
+        c' = c + 1;
+      };
+    }.res,
+    #elem(d) -> if !lattice_le(lat, d, a) || !lattice_le(lat, d, b) {
+      msg = "meet("
+        ++ int_to_str(a)
+        ++ ", "
+        ++ int_to_str(b)
+        ++ ")="
+        ++ int_to_str(d)
+        ++ " is not <= both operands";
+      #err(law_err(#meetGreatest, [a, b, d], msg))
+    } else {
+      // Every common lower bound `c` must lie below the meet `d`.
+      loop {
+        initial c = 0;
+        initial done = false;
+        initial .res: #ok | #err(FacetError) = #ok;
+        while c < n && !done;
+        if lattice_le(lat, c, a) && lattice_le(lat, c, b) && !lattice_le(lat, c, d) {
+          msg = "lower bound "
+            ++ int_to_str(c)
+            ++ " is not <= meet("
+            ++ int_to_str(a)
+            ++ ", "
+            ++ int_to_str(b)
+            ++ ")="
+            ++ int_to_str(d);
+          res' = #err(law_err(#meetGreatest, [a, b, c], msg));
+          done' = true;
+        } else {
+          c' = c + 1;
+        };
+      }.res
+    },
+  }
+}
+
+/// Verifies `NarrowBetween` and `MeetGreatest` for fixed `a` across all `b in 0..n`.
+///
+/// ## Params
+/// - [lat]: finite lattice.
+/// - [a]: fixed left operand.
+/// - [n]: lattice cardinality.
+///
+/// ## Returns
+/// `#ok` or first violation.
+local check_meet_narrow_for_a(lat: FiniteLattice, a: int, n: int) -> #ok | #err(FacetError) {
+  // For each `b`: narrowing below `a` stays between `b` and `a`, then the meet laws for the pair.
+  loop {
+    initial b = 0;
+    initial done = false;
+    initial .res: #ok | #err(FacetError) = #ok;
+    while b < n && !done;
+    narrow_ok = if lattice_le(lat, b, a) {
+      nr = lattice_narrow(lat, a, b);
+      if !lattice_le(lat, b, nr) || !lattice_le(lat, nr, a) {
+        msg = "narrow("
+          ++ int_to_str(a)
+          ++ ", "
+          ++ int_to_str(b)
+          ++ ")="
+          ++ int_to_str(nr)
+          ++ " is not between "
+          ++ int_to_str(b)
+          ++ " and "
+          ++ int_to_str(a);
+        #err(law_err(#narrowBetween, [a, b], msg))
+      } else { #ok }
+    } else { #ok };
+    match narrow_ok {
+      #err(e) -> {
+        res' = #err(e);
+        done' = true;
+      },
+      #ok -> match check_meet_for_pair(lat, a, b, n) {
+        #ok -> {
+          b' = b + 1;
+        },
+        #err(e) -> {
+          res' = #err(e);
+          done' = true;
+        },
+      },
+    };
+  }.res
+}
+
+/// Verifies `NarrowBetween` and `MeetGreatest` across all `(a, b)`.
+///
+/// ## Params
+/// - [lat]: finite lattice.
+/// - [n]: lattice cardinality.
+///
+/// ## Returns
+/// `#ok` or first violation.
+local verify_meet_and_narrow_laws(lat: FiniteLattice, n: int) -> #ok | #err(FacetError) {
+  // Run the meet and narrow checks for every left operand `a`, stopping at the first violation.
+  loop {
+    initial a = 0;
+    initial done = false;
+    initial .res: #ok | #err(FacetError) = #ok;
+    while a < n && !done;
+    match check_meet_narrow_for_a(lat, a, n) {
+      #ok -> {
+        a' = a + 1;
+      },
+      #err(e) -> {
+        res' = #err(e);
+        done' = true;
+      },
+    };
+  }.res
+}
+
+/// Exhaustively verifies all nine normative `Lattice(E)` laws (`design/04-04 §2.2`).
+///
+/// Runs order laws, join/widen laws, and meet/narrow laws in $O(n^3)$ time, returning the exact first
+/// counterexample matching Rust `FiniteLattice::verify_laws`.
+///
+/// ## Params
+/// - [lat]: finite lattice to verify.
+///
+/// ## Returns
+/// `#ok` if all 9 laws hold, else `#err(#latticeLawViolation(...))`.
+lattice_verify_laws(lat: FiniteLattice) -> #ok | #err(FacetError) {
+  n = lattice_len(lat);
+  match verify_order_laws(lat, n) {
+    #err(e) -> #err(e),
+    #ok -> match verify_join_and_widen_laws(lat, n) {
+      #err(e) -> #err(e),
+      #ok -> verify_meet_and_narrow_laws(lat, n),
+    },
+  }
+}

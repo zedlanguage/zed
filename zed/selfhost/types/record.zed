@@ -1,0 +1,153 @@
+//! Canonical structural record types (`{ f1: T1, ... }`), open/closed width subtyping, set-theoretic
+//! intersection, iterative field projection, and functional `with`-update type algebra.
+//!
+//! Mirrors `crates/zed-types/src/record.rs` by exposing canonical record constructors, queries,
+//! normalization, intersection, and field operations.
+
+import types.arena_node.{
+  ArenaId,
+  RecordField,
+  RecordType,
+  TypeArena,
+  TypeId,
+  record_type_field,
+  record_type_is_any_struct,
+};
+
+import types.arena_ops_inter.{
+  InterRecOut,
+  NormFieldsOut,
+  arena_closed_record,
+  arena_record,
+  intersect_records,
+  normalize_record_fields,
+};
+
+import types.record_ops.{RecordTypeOut, record_field_type};
+
+import types.record_ops_fields.{RecordFieldsOut, record_fields};
+
+import types.record_ops_with.{record_with_field, record_with_fields};
+
+/// Looks up [name] inside sorted [rec] in $O(\log k)$ binary search time.
+///
+/// ## Params
+/// - [rec]: canonical `RecordType`.
+/// - [name]: interned field symbol ID.
+///
+/// ## Returns
+/// Field `TypeId` or `#none` when absent.
+rec_field(rec: RecordType, name: int) -> TypeId | #none {
+  record_type_field(rec, name)
+}
+
+/// Returns `true` when [rec] is the universal open record `{..}`.
+///
+/// ## Params
+/// - [rec]: canonical `RecordType`.
+///
+/// ## Returns
+/// `true` iff `rec.open && rec.fields.len == 0`.
+rec_is_any_struct(rec: RecordType) -> bool {
+  record_type_is_any_struct(rec)
+}
+
+/// Interns an open width-subtyped structural record `{ f1: T1, ... }`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [fields]: raw field entries (duplicates intersected, `never` collapses to `never`).
+///
+/// ## Returns
+/// Updated `ArenaId`.
+rec_open(arena: TypeArena, fields: [RecordField]) -> ArenaId {
+  arena_record(arena, fields)
+}
+
+/// Interns an exact closed structural record `{| f1: T1, ... |}`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [fields]: raw field entries (duplicates intersected, `never` collapses to `never`).
+///
+/// ## Returns
+/// Updated `ArenaId`.
+rec_closed(arena: TypeArena, fields: [RecordField]) -> ArenaId {
+  arena_closed_record(arena, fields)
+}
+
+/// Sorts [raw] by symbol ID, intersects duplicate fields, and rejects `never`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [raw]: unsorted field list.
+///
+/// ## Returns
+/// `NormFieldsOut` holding normalized fields or `#none` on collapse.
+rec_normalize_fields(arena: TypeArena, raw: [RecordField]) -> NormFieldsOut {
+  normalize_record_fields(arena, raw)
+}
+
+/// Computes the exact set-theoretic intersection of positive [records] in $O(F \log F)$.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [records]: positive structural `RecordType` constraints.
+///
+/// ## Returns
+/// `InterRecOut` holding the merged record or `#none` when empty.
+rec_intersect(arena: TypeArena, records: [RecordType]) -> InterRecOut {
+  intersect_records(arena, records)
+}
+
+/// Projects the semantic type of [field] from [root] across records, unions, and diffs.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [root]: target `TypeId`.
+/// - [field]: field symbol ID.
+///
+/// ## Returns
+/// `RecordTypeOut` holding the projected type or `#none`.
+rec_project_field(arena: TypeArena, root: TypeId, field: int) -> RecordTypeOut {
+  record_field_type(arena, root, field)
+}
+
+/// Applies a single functional update `root with { field = new_ty }`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [root]: target `TypeId`.
+/// - [field]: updated field symbol ID.
+/// - [new_ty]: replacement field `TypeId`.
+///
+/// ## Returns
+/// `RecordTypeOut` holding the updated type or `#none`.
+rec_with_field(arena: TypeArena, root: TypeId, field: int, new_ty: TypeId) -> RecordTypeOut {
+  record_with_field(arena, root, field, new_ty)
+}
+
+/// Applies a batch of functional updates `root with { f1 = t1, ... }`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [root]: target `TypeId`.
+/// - [updates]: updated `[RecordField]` batch.
+///
+/// ## Returns
+/// `RecordTypeOut` holding the updated type or `#none`.
+rec_with_fields(arena: TypeArena, root: TypeId, updates: [RecordField]) -> RecordTypeOut {
+  record_with_fields(arena, root, updates)
+}
+
+/// Collects the sorted list of fields guaranteed on [root].
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [root]: target `TypeId`.
+///
+/// ## Returns
+/// `RecordFieldsOut` holding the guaranteed fields or `#none`.
+rec_guaranteed_fields(arena: TypeArena, root: TypeId) -> RecordFieldsOut {
+  record_fields(arena, root)
+}

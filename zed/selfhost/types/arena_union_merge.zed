@@ -1,0 +1,313 @@
+//! Union member merging for `TypeArena::union`: routes flattened members into per-carrier buckets, drops
+//! members absorbed by `#_` or `{..}`, and re-emits merged bool, int, and float members.
+//!
+//! Mirrors `merge_union_members`, `emit_bool_union`, `emit_int_union`, and `emit_float_unions` from
+//! `crates/zed-types/src/arena_ops.rs`.
+
+import domains.congruence.{Congruence, cong_is_top};
+
+import domains.finite_set.{fs_from_vec};
+
+import types.arena_ctors.{arena_float, arena_int_interval, arena_int_set};
+
+import types.arena_node.{TypeArena, TypeId, TypeNode, arena_get, record_type_is_any_struct, type_id_eq};
+
+import types.float_domain.{FloatDomain, FloatKind, float_domain_empty};
+
+import types.float_domain_ops.{merge_float_domains};
+
+import types.int_set.{
+  IntSpan,
+  int_span_contains,
+  int_span_from_interval,
+  int_span_to_interval,
+  merge_int_spans,
+  spans_partition_hi_lt,
+};
+
+/// Result pair `(arena, members)` returned by union member merging steps.
+///
+/// ## Fields
+/// - [arena]: updated `TypeArena`.
+/// - [members]: normalized member `TypeId`s.
+struct ArenaIds { arena: TypeArena, members: [TypeId] }
+
+/// Emits canonical merged boolean member (`false`, `true`, or `bool`) onto [out].
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [bits]: 2-bit accumulator (`1` = `false`, `2` = `true`, `3` = `bool`).
+/// - [out]: destination member array.
+///
+/// ## Returns
+/// Updated member array.
+local emit_bool_union(arena: TypeArena, bits: int, out: [TypeId]) -> [TypeId] {
+  if bits == 1 { out.push(arena.bool_false) } else if bits == 2 { out.push(arena.bool_true) } else if bits
+    == 3 { out.push(arena.bool_ty) } else { out }
+}
+
+/// Merges pure integer spans and folds touching finite literals in $O(F \log S)$ time.
+///
+/// Mirrors `crate::arena_ops::emit_int_union` so adjacent unions like `int[0..=5] | 6` collapse into
+/// `int[0..=6]`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [spans]: collected pure integer spans.
+/// - [finite_elems]: collected finite-set integer elements.
+/// - [out]: destination member array.
+///
+/// ## Returns
+/// Updated [ArenaIds].
+local emit_int_union(arena: TypeArena, spans: [IntSpan], finite_elems: [int], out: [TypeId]) -> ArenaIds {
+  if spans.len == 0 && finite_elems.len == 0 { ArenaIds(arena:, members: out) } else if spans.len == 0 {
+    r = arena_int_set(arena, fs_from_vec(finite_elems));
+    ArenaIds(arena: r.arena, members: out.push(r.id))
+  } else {
+    base = merge_int_spans(spans);
+    base_len = base.len;
+    def_s = IntSpan(lo: #negInf, hi: #negInf);
+    // Classify each finite literal: absorbed, touching an adjacent span, or isolated.
+    part = loop {
+      initial i = 0;
+      initial .all_spans = base;
+      initial .rem: [int] = [];
+      while i < finite_elems.len;
+      x = finite_elems[i] else #outOfBounds -> 0;
+      idx = spans_partition_hi_lt(base, #finite(x));
+      inside = if idx < base_len { int_span_contains(base[idx] else #outOfBounds -> def_s, x) } else {
+        false
+      };
+      i' = i + 1;
+      if !inside {
+        touches_right = if idx < base_len {
+          sp = base[idx] else #outOfBounds -> def_s;
+          match sp.lo { #finite(lo) -> x + 1 == lo, _ -> false }
+        } else { false };
+        touches_left = if idx > 0 {
+          sp = base[idx - 1] else #outOfBounds -> def_s;
+          match sp.hi { #finite(hi) -> hi + 1 == x, _ -> false }
+        } else { false };
+        if touches_left || touches_right {
+          all_spans' = all_spans.push(IntSpan(lo: #finite(x), hi: #finite(x)));
+        } else {
+          rem' = rem.push(x);
+        };
+      };
+    };
+    merged = merge_int_spans(part.all_spans);
+    // Intern one interval node per merged span, threading the arena through.
+    st = loop {
+      initial i = 0;
+      initial .a = arena;
+      initial .m = out;
+      while i < merged.len;
+      sp = merged[i] else #outOfBounds -> def_s;
+      r = arena_int_interval(a, int_span_to_interval(sp));
+      i' = i + 1;
+      a' = r.arena;
+      m' = m.push(r.id);
+    };
+    if part.rem.len > 0 {
+      rf = arena_int_set(st.a, fs_from_vec(part.rem));
+      ArenaIds(arena: rf.arena, members: st.m.push(rf.id))
+    } else { ArenaIds(arena: st.a, members: st.m) }
+  }
+}
+
+/// Merges and interns one precision bucket of float domains onto [out].
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [kind]: float precision kind.
+/// - [items]: collected domains of [kind].
+/// - [out]: destination member array.
+///
+/// ## Returns
+/// Updated [ArenaIds].
+local emit_float_bucket(arena: TypeArena, kind: FloatKind, items: [FloatDomain], out: [TypeId]) -> ArenaIds {
+  if items.len == 0 { ArenaIds(arena:, members: out) } else {
+    merged = merge_float_domains(kind, items);
+    def_d = float_domain_empty(kind);
+    // Intern one float node per merged domain, threading the arena through.
+    st = loop {
+      initial i = 0;
+      initial .a = arena;
+      initial .m = out;
+      while i < merged.len;
+      fd = merged[i] else #outOfBounds -> def_d;
+      r = arena_float(a, fd);
+      i' = i + 1;
+      a' = r.arena;
+      m' = m.push(r.id);
+    };
+    ArenaIds(arena: st.a, members: st.m)
+  }
+}
+
+/// Carrier bucket that one union member is routed to.
+///
+/// ## Variants
+/// - `#boolBits(bits)`: bool bits to OR in (`1` for `false`, `2` for `true`, `3` for `bool`).
+/// - `#span(sp)`: a pure integer interval, merged as a span.
+/// - `#fin(elems)`: elements of a finite integer set (`[]` for a member that adds nothing).
+/// - `#float(fd)`: a float domain, bucketed by IEEE 754 format.
+/// - `#anyAtom`: `#_`, kept in `rest`; it later absorbs every atom member.
+/// - `#record(open)`: a record kept in `rest`; `open` is `true` for `{..}`.
+/// - `#rest`: any other member, kept as it is.
+local type UnionRoute = #boolBits(int)
+  | #span(IntSpan)
+  | #fin([int])
+  | #float(FloatDomain)
+  | #anyAtom
+  | #record(bool)
+  | #rest;
+
+/// Picks the carrier bucket for one union member [node].
+///
+/// Mirrors the `for &id in flat` match arm of `crate::arena_ops::merge_union_members`.
+///
+/// ## Params
+/// - [node]: arena node of the member.
+///
+/// ## Returns
+/// The [UnionRoute] the member belongs to.
+local route_union_member(node: TypeNode) -> UnionRoute {
+  match node {
+    // `bool` covers both literals, so both bits are set.
+    #bool -> #boolBits(3),
+    // `false` sets bit 0 and `true` sets bit 1.
+    #boolLit(lit) -> #boolBits(if lit { 2 } else { 1 }),
+    // A finite set takes priority over its interval and congruence, as in Rust.
+    #int(dom) -> match dom.finite {
+      // Pure intervals merge as spans; an empty interval adds nothing.
+      #none -> if cong_is_top(dom.congruence) {
+        match int_span_from_interval(dom.interval) { #none -> #fin([]), sp -> #span(sp) }
+      } else {
+        // Congruence-restricted integers stay as separate members.
+        #rest
+      },
+      #some(s) -> #fin(s.elems),
+    },
+    #float(fd) -> #float(fd),
+    #anyAtom -> #anyAtom,
+    #record(rec) -> #record(record_type_is_any_struct(rec)),
+    _ -> #rest,
+  }
+}
+
+/// Drops atom members absorbed by `#_` and record members absorbed by `{..}`.
+///
+/// Mirrors the two `rest.retain` passes of `crate::arena_ops::merge_union_members`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [rest]: members kept by the bucket pass, in input order.
+/// - [has_any_atom]: `true` once `#_` was seen.
+/// - [has_any_struct]: `true` once `{..}` was seen.
+///
+/// ## Returns
+/// [rest] without absorbed members, order preserved.
+local prune_absorbed_members(
+  arena: TypeArena,
+  rest: [TypeId],
+  has_any_atom: bool,
+  has_any_struct: bool,
+) -> [TypeId] {
+  def_id = TypeId(raw: 0);
+  loop {
+    initial i = 0;
+    initial .out: [TypeId] = [];
+    while i < rest.len;
+    id = rest[i] else #outOfBounds -> def_id;
+    // An atom (with or without payload) is redundant next to `#_`.
+    drop_atom = has_any_atom
+      && match arena_get(arena, id) { #atom(_) -> true, #atomPayload(_, _) -> true, _ -> false };
+    // Any record except `{..}` itself is redundant next to `{..}`.
+    drop_rec = has_any_struct
+      && !type_id_eq(id, arena.any_struct)
+      && match arena_get(arena, id) { #record(_) -> true, _ -> false };
+    i' = i + 1;
+    out' = if drop_atom || drop_rec { out } else { out.push(id) };
+  }.out
+}
+
+/// Absorbs bool literals, pure integer intervals/sets, floats, `AnyAtom`, and `any_struct`.
+///
+/// Mirrors `crate::arena_ops::merge_union_members`. Each bucket is its own loop variable, so every `push`
+/// appends in place to a uniquely owned array and the pass is linear in `flat.len`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [flat]: sorted deduplicated flattened union members.
+///
+/// ## Returns
+/// Updated [ArenaIds].
+merge_union_members(arena: TypeArena, flat: [TypeId]) -> ArenaIds {
+  def_id = TypeId(raw: 0);
+  // Pass 1: route every member to its carrier bucket; Rust skips ids with no node.
+  b = loop {
+    initial i = 0;
+    initial .bool_bits = 0;
+    initial .int_spans: [IntSpan] = [];
+    initial .fin_ints: [int] = [];
+    initial .f16s: [FloatDomain] = [];
+    initial .bf16s: [FloatDomain] = [];
+    initial .f32s: [FloatDomain] = [];
+    initial .f64s: [FloatDomain] = [];
+    initial .any_atom = false;
+    initial .any_struct = false;
+    initial .rest: [TypeId] = [];
+    while i < flat.len;
+    id = flat[i] else #outOfBounds -> def_id;
+    i' = i + 1;
+    // An id with no node routes to `#fin([])`, which leaves every bucket unchanged.
+    match match arena_get(arena, id) { #none -> #fin([]), node -> route_union_member(node) } {
+      #boolBits(bits) -> {
+        bool_bits' = bitOr(bool_bits, bits);
+      },
+      #span(sp) -> {
+        int_spans' = int_spans.push(sp);
+      },
+      #fin(elems) -> {
+        fin_ints' = fin_ints ++ elems;
+      },
+      // Floats go to one bucket per IEEE 754 format.
+      #float(fd) -> match fd.kind {
+        #f16 -> {
+          f16s' = f16s.push(fd);
+        },
+        #bf16 -> {
+          bf16s' = bf16s.push(fd);
+        },
+        #f32 -> {
+          f32s' = f32s.push(fd);
+        },
+        #f64 -> {
+          f64s' = f64s.push(fd);
+        },
+      },
+      // `#_` and every record stay in `rest`; the flags drive the pruning pass.
+      #anyAtom -> {
+        any_atom' = true;
+        rest' = rest.push(id);
+      },
+      #record(open) -> {
+        any_struct' = any_struct || open;
+        rest' = rest.push(id);
+      },
+      #rest -> {
+        rest' = rest.push(id);
+      },
+    };
+  };
+  // Pass 2: drop members made redundant by `#_` or `{..}`.
+  pruned = prune_absorbed_members(arena, b.rest, b.any_atom, b.any_struct);
+  // Pass 3: re-emit merged bool, int, and float members after the kept ones.
+  r_bool = emit_bool_union(arena, b.bool_bits, pruned);
+  r_int = emit_int_union(arena, b.int_spans, b.fin_ints, r_bool);
+  r_f16 = emit_float_bucket(r_int.arena, #f16, b.f16s, r_int.members);
+  r_bf16 = emit_float_bucket(r_f16.arena, #bf16, b.bf16s, r_f16.members);
+  r_f32 = emit_float_bucket(r_bf16.arena, #f32, b.f32s, r_bf16.members);
+  emit_float_bucket(r_f32.arena, #f64, b.f64s, r_f32.members)
+}

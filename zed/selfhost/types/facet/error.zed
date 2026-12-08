@@ -1,0 +1,274 @@
+//! Structured errors for facet algebra, finite lattice laws, registry, and attachment operations
+//! (`design/04-04 §2`).
+//!
+//! Mirrors `crates/zed-types/src/facet/error.rs` and `LatticeLawKind` in
+//! `crates/zed-types/src/facet/lattice.rs` 1-to-1 across all 9 lattice laws, all 14 [FacetError] variants,
+//! and exact diagnostic `Display` strings.
+
+import types.core_rt.fmt_num.{bool_to_str, int_to_str, join_strs};
+
+import types.facet.arg.{FacetArg, facet_arg_display};
+
+import types.facet.types.{FacetId, FacetKind, facet_id_display, facet_kind_as_str};
+
+/// The nine normative algebraic laws of `Lattice(E)` (`design/04-04 §2.2`).
+///
+/// ## Variants
+/// - [#reflexive]: `le(a, a)`.
+/// - [#antisymmetric]: `(le(a, b) && le(b, a)) => a == b`.
+/// - [#transitive]: `(le(a, b) && le(b, c)) => le(a, c)`.
+/// - [#topAbove]: `le(a, top)`.
+/// - [#joinAbove]: `le(a, join(a, b)) && le(b, join(a, b))`.
+/// - [#joinLeast]: `(le(a, c) && le(b, c)) => le(join(a, b), c)`.
+/// - [#meetGreatest]: greatest lower bound / `#empty` exclusivity when `meet` is supplied.
+/// - [#widenAbove]: `le(a, widen(a, b)) && le(b, widen(a, b))`.
+/// - [#narrowBetween]: `le(b, a) => (le(b, narrow(a, b)) && le(narrow(a, b), a))`.
+type LatticeLawKind = #reflexive
+  | #antisymmetric
+  | #transitive
+  | #topAbove
+  | #joinAbove
+  | #joinLeast
+  | #meetGreatest
+  | #widenAbove
+  | #narrowBetween;
+
+/// Payload for `#invalidHoldsContract` (`(has_holds) == (kind == #evidence)` violation).
+///
+/// ## Fields
+/// - [name]: facet name.
+/// - [kind]: declared `FacetKind`.
+/// - [has_holds]: whether `holds` was supplied.
+struct InvalidHoldsErr { name: Utf8String, kind: FacetKind, has_holds: bool }
+
+/// Payload for `#latticeLawViolation` (one of the 9 normative `Lattice(E)` laws failed).
+///
+/// ## Fields
+/// - [law_kind]: violated [LatticeLawKind].
+/// - [witness]: concrete violating element index tuple (`u16` indices).
+/// - [detail]: human-readable counterexample explanation.
+struct LatticeLawViolationErr { law_kind: LatticeLawKind, witness: [int], detail: Utf8String }
+
+/// Payload for `#duplicateFacetName` (distinct facet registered under an existing name).
+///
+/// ## Fields
+/// - [name]: colliding facet name.
+/// - [existing]: already-registered `FacetId`.
+/// - [incoming]: conflicting incoming `FacetId`.
+struct DuplicateFacetNameErr { name: Utf8String, existing: FacetId, incoming: FacetId }
+
+/// Payload for `#reductionDomainMismatch` (table dimension or output range mismatch).
+///
+/// ## Fields
+/// - [name]: reduction name.
+/// - [detail]: plain-English mismatch explanation.
+struct ReductionDomainMismatchErr { name: Utf8String, detail: Utf8String }
+
+/// Payload for `#contradictoryAttachment` (non-repeatable facet conflict on one entity).
+///
+/// ## Fields
+/// - [facet_name]: facet name.
+/// - [existing]: existing carried argument.
+/// - [incoming]: conflicting incoming argument.
+/// - [existing_derived]: whether the existing fact was derived from operands.
+/// - [first_site]: optional opaque source-site index of the first occurrence.
+/// - [second_site]: optional opaque source-site index of the second occurrence.
+struct ContradictoryAttachmentErr {
+  facet_name: Utf8String,
+  existing: FacetArg,
+  incoming: FacetArg,
+  existing_derived: bool,
+  first_site: int | #none,
+  second_site: int | #none,
+}
+
+/// Payload for `#contradictoryRepeatablePair` (pairwise contradiction in a repeatable set).
+///
+/// ## Fields
+/// - [facet_name]: facet name.
+/// - [first]: first argument in the conflicting pair.
+/// - [second]: second argument in the conflicting pair.
+/// - [reason]: validator explanation.
+struct ContradictoryRepeatablePairErr {
+  facet_name: Utf8String,
+  first: FacetArg,
+  second: FacetArg,
+  reason: Utf8String,
+}
+
+/// Payload for `#missingForRemoval` (`without` requested an argument not statically carried).
+///
+/// ## Fields
+/// - [facet_name]: facet name.
+/// - [expected]: exact argument requested for removal.
+struct MissingForRemovalErr { facet_name: Utf8String, expected: FacetArg }
+
+/// Structured errors returned by facet algebra, lattice law, registry, and attachment operations.
+///
+/// Mirrors every single one of the 14 variants of Rust `zed_types::FacetError`.
+///
+/// ## Variants
+/// - [#invalidHoldsContract]: violated `(has_holds) == (kind == #evidence)` (`design/04-04 §2.2`).
+/// - [#repeatableAndRemovable]: violated `!(repeatable && removable)` (`design/04-04 §2.2`).
+/// - [#emptyTargets]: declared an empty target mask.
+/// - [#emptyLattice]: finite lattice contained zero (or `> u16::MAX`) elements.
+/// - [#malformedLatticeTable]: lattice table had mismatched dimensions or out-of-range index.
+/// - [#latticeLawViolation]: finite lattice violated one of the 9 normative `Lattice(E)` laws.
+/// - [#duplicateFacetName]: attempted to register a distinct facet under an existing name.
+/// - [#unknownFacet]: referenced a `FacetId` not present in the registry.
+/// - [#reductionDomainMismatch]: reduction table dimensions did not match `of` and `from` lattices.
+/// - [#contradictoryAttachment]: non-repeatable facet received two distinct arguments on one entity.
+/// - [#contradictoryRepeatablePair]: repeatable facet set rejected a contradictory pair.
+/// - [#invalidRemovalOnType]: attempted `without` on a type (`design/04-04 §2.3.5`).
+/// - [#notRemovable]: attempted `without` on a facet with `removable: false`.
+/// - [#missingForRemoval]: attempted `without` when the exact argument was not statically carried.
+type FacetError = #invalidHoldsContract(InvalidHoldsErr)
+  | #repeatableAndRemovable(Utf8String)
+  | #emptyTargets(Utf8String)
+  | #emptyLattice
+  | #malformedLatticeTable(Utf8String)
+  | #latticeLawViolation(LatticeLawViolationErr)
+  | #duplicateFacetName(DuplicateFacetNameErr)
+  | #unknownFacet(FacetId)
+  | #reductionDomainMismatch(ReductionDomainMismatchErr)
+  | #contradictoryAttachment(ContradictoryAttachmentErr)
+  | #contradictoryRepeatablePair(ContradictoryRepeatablePairErr)
+  | #invalidRemovalOnType(Utf8String)
+  | #notRemovable(Utf8String)
+  | #missingForRemoval(MissingForRemovalErr);
+
+/// Returns the canonical numeric discriminant (`0..=8`) of [law_kind].
+///
+/// ## Params
+/// - [law_kind]: lattice law category.
+///
+/// ## Returns
+/// Tag in `[0, 8]`.
+lattice_law_kind_tag(law_kind: LatticeLawKind) -> int[0..=8] {
+  match law_kind {
+    #reflexive -> 0,
+    #antisymmetric -> 1,
+    #transitive -> 2,
+    #topAbove -> 3,
+    #joinAbove -> 4,
+    #joinLeast -> 5,
+    #meetGreatest -> 6,
+    #widenAbove -> 7,
+    #narrowBetween -> 8,
+  }
+}
+
+/// Returns `true` iff two [LatticeLawKind] values denote the same law.
+///
+/// ## Params
+/// - [a]: first law kind.
+/// - [b]: second law kind.
+///
+/// ## Returns
+/// `true` when both variants match.
+lattice_law_kind_eq(a: LatticeLawKind, b: LatticeLawKind) -> bool {
+  lattice_law_kind_tag(a) == lattice_law_kind_tag(b)
+}
+
+/// Formats [law_kind] using Rust's exact `Debug` variant spelling (`"Reflexive"`, etc.).
+///
+/// ## Params
+/// - [law_kind]: lattice law category.
+///
+/// ## Returns
+/// PascalCase Rust variant name.
+lattice_law_kind_debug(law_kind: LatticeLawKind) -> Utf8String {
+  match law_kind {
+    #reflexive -> "Reflexive",
+    #antisymmetric -> "Antisymmetric",
+    #transitive -> "Transitive",
+    #topAbove -> "TopAbove",
+    #joinAbove -> "JoinAbove",
+    #joinLeast -> "JoinLeast",
+    #meetGreatest -> "MeetGreatest",
+    #widenAbove -> "WidenAbove",
+    #narrowBetween -> "NarrowBetween",
+  }
+}
+
+/// Formats an integer witness list identically to Rust's `Debug` for `Vec<u16>` (`"[0, 1]"`).
+///
+/// ## Params
+/// - [xs]: witness element index array.
+///
+/// ## Returns
+/// Bracketed comma-space-separated decimal list.
+local format_witness_vec(xs: [int]) -> Utf8String {
+  // Format each value as a decimal string.
+  parts = loop {
+    initial i = 0;
+    initial .out: [Utf8String] = [];
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    i' = i + 1;
+    out' = out.push(int_to_str(v));
+  }.out;
+  "[" ++ join_strs(parts, ", ") ++ "]"
+}
+
+/// Formats [err] identically to Rust's `#[error(...)]` `Display` on `FacetError`.
+///
+/// ## Params
+/// - [err]: structured facet error.
+///
+/// ## Returns
+/// Exact diagnostic message matching `crates/zed-types/src/facet/error.rs`.
+facet_error_display(err: FacetError) -> Utf8String {
+  match err {
+    #invalidHoldsContract(e) -> "facet `"
+      ++ e.name
+      ++ "` has kind "
+      ++ facet_kind_as_str(e.kind)
+      ++ " with has_holds="
+      ++ bool_to_str(e.has_holds)
+      ++ ": `holds` must be present iff kind is `#evidence`",
+    #repeatableAndRemovable(name) -> "facet `" ++ name ++ "` cannot be both `repeatable` and `removable`",
+    #emptyTargets(name) -> "facet `" ++ name ++ "` must allow at least one target category",
+    #emptyLattice -> "finite lattice must contain at least one element",
+    #malformedLatticeTable(detail) -> "malformed finite lattice table: " ++ detail,
+    #latticeLawViolation(e) -> "lattice law `"
+      ++ lattice_law_kind_debug(e.law_kind)
+      ++ "` violated at witness "
+      ++ format_witness_vec(e.witness)
+      ++ ": "
+      ++ e.detail,
+    #duplicateFacetName(e) -> "duplicate facet name `"
+      ++ e.name
+      ++ "` (existing "
+      ++ facet_id_display(e.existing)
+      ++ ", incoming "
+      ++ facet_id_display(e.incoming)
+      ++ ")",
+    #unknownFacet(id) -> "unknown facet id " ++ facet_id_display(id),
+    #reductionDomainMismatch(e) -> "reduction `" ++ e.name ++ "` table mismatch: " ++ e.detail,
+    #contradictoryAttachment(e) -> "conflicting `"
+      ++ e.facet_name
+      ++ "` fact: existing `"
+      ++ facet_arg_display(e.existing)
+      ++ "` vs incoming `"
+      ++ facet_arg_display(e.incoming)
+      ++ "`",
+    #contradictoryRepeatablePair(e) -> "contradictory repeatable `"
+      ++ e.facet_name
+      ++ "` pair (`"
+      ++ facet_arg_display(e.first)
+      ++ "` vs `"
+      ++ facet_arg_display(e.second)
+      ++ "`): "
+      ++ e.reason,
+    #invalidRemovalOnType(facet_name) -> "`without "
+      ++ facet_name
+      ++ "(...)` is only valid after a value expression, never on a type",
+    #notRemovable(facet_name) -> "facet `" ++ facet_name ++ "` is not removable (`removable: false`)",
+    #missingForRemoval(e) -> "value does not statically carry `"
+      ++ e.facet_name
+      ++ "("
+      ++ facet_arg_display(e.expected)
+      ++ ")` for `without` removal",
+  }
+}

@@ -1,0 +1,393 @@
+//! Recursive `mu`-type metadata, carrier-spine analysis, contractiveness check, and static finiteness
+//! classification hooks used by `types.arena_repr` and `types.arena_intern`.
+//!
+//! Mirrors `compute_mu_meta`, `compute_mu_carriers_and_full` (`crates/zed-types/src/mu.rs`),
+//! `is_contractive_mu` (`crates/zed-types/src/mu_check.rs`), and `is_finite_type`
+//! (`crates/zed-types/src/coll_rules.rs`) so `TypeArena` operates with full recursive-type semantics
+//! standalone in `zed/selfhost/types/`.
+
+import types.arena_node.{
+  MuMeta,
+  TypeArena,
+  TypeId,
+  TypeNode,
+  arena_carriers,
+  arena_full_carriers,
+  arena_get,
+  arena_mu_free_depth,
+  arena_mu_meta_of,
+  mu_meta_closed,
+  mu_meta_join,
+};
+
+import types.carrier.{
+  CarrierMask,
+  carrier_mask_all,
+  carrier_mask_complement,
+  carrier_mask_diff,
+  carrier_mask_empty,
+  carrier_mask_inter,
+  carrier_mask_union,
+};
+
+/// Carrier-pair `(carriers, full_carriers)` pushed on the iterative evaluation stack.
+///
+/// ## Fields
+/// - [carriers]: over-approximated possible carriers.
+/// - [full]: under-approximated fully-covered carriers.
+struct CarrierPair { carriers: CarrierMask, full: CarrierMask }
+
+/// Iterative work item for [compute_mu_carriers_and_full].
+///
+/// ## Variants
+/// - [#enter]: visit `(id, depth)` along the unguarded Boolean/`Mu` spine.
+/// - [#union]: fold top `n` carrier pairs via union.
+/// - [#inter]: fold top `n` carrier pairs via intersection.
+/// - [#neg]: complement top carrier pair.
+/// - [#diff]: subtract RHS carrier pair from LHS carrier pair.
+local type SpineStep = #enter(TypeId, int) | #union(int) | #inter(int) | #neg | #diff;
+
+/// Pair `(id, depth)` queued during iterative contractiveness traversal.
+///
+/// ## Fields
+/// - [id]: node being checked.
+/// - [depth]: enclosing `Mu` binder depth.
+local struct VisitDepth { id: TypeId, depth: int }
+
+/// Computes $O(\text{arity})$ recursive metadata `MuMeta` for newly interned [node].
+///
+/// Mirrors `crate::mu::compute_mu_meta`.
+///
+/// ## Params
+/// - [arena]: type arena containing all child nodes.
+/// - [node]: candidate `TypeNode` being interned.
+///
+/// ## Returns
+/// Computed `MuMeta`.
+compute_mu_meta(arena: TypeArena, node: TypeNode) -> MuMeta {
+  match node {
+    #muVar(idx) -> MuMeta(free_depth: idx + 1, contains_mu: false, has_raw_mu: false),
+    #mu(_, body) -> {
+      inner = arena_mu_meta_of(arena, body);
+      fd = if inner.free_depth > 0 { inner.free_depth - 1 } else { 0 };
+      MuMeta(free_depth: fd, contains_mu: true, has_raw_mu: inner.has_raw_mu)
+    },
+    #atomPayload(_, p) -> arena_mu_meta_of(arena, p),
+    #array(e, _) -> arena_mu_meta_of(arena, e),
+    #set(e) -> arena_mu_meta_of(arena, e),
+    #range(e, _) -> arena_mu_meta_of(arena, e),
+    #neg(inner) -> arena_mu_meta_of(arena, inner),
+    #diff(lhs, rhs) -> mu_meta_join(arena_mu_meta_of(arena, lhs), arena_mu_meta_of(arena, rhs)),
+    #tuple(items) -> fold_mu_meta_ids(arena, items, mu_meta_closed()),
+    #union(items) -> fold_mu_meta_ids(arena, items, mu_meta_closed()),
+    #inter(items) -> fold_mu_meta_ids(arena, items, mu_meta_closed()),
+    #record(rec) -> loop {
+      // Join the mu metadata of every field type; a closed meta is the identity of the join.
+      initial i = 0;
+      initial .acc = mu_meta_closed();
+      while i < rec.fields.len;
+      f_ty = match rec.fields[i] { #outOfBounds -> TypeId(raw: 0), f -> f.ty };
+      i' = i + 1;
+      acc' = mu_meta_join(acc, arena_mu_meta_of(arena, f_ty));
+    }.acc,
+    #fnTy(params, ret) -> fold_mu_meta_ids(arena, params, arena_mu_meta_of(arena, ret)),
+    #morphism(g, p, v, _) -> mu_meta_join(
+      mu_meta_join(arena_mu_meta_of(arena, g), arena_mu_meta_of(arena, p)),
+      arena_mu_meta_of(arena, v),
+    ),
+    _ -> mu_meta_closed(),
+  }
+}
+
+/// Folds `arena_mu_meta_of` across an array of child `TypeId`s onto [init].
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [items]: child type handles.
+/// - [init]: initial `MuMeta` accumulator.
+///
+/// ## Returns
+/// Joined `MuMeta`.
+local fold_mu_meta_ids(arena: TypeArena, items: [TypeId], init: MuMeta) -> MuMeta {
+  def_id = TypeId(raw: 0);
+  // Fold `mu_meta_join` over the child ids, starting from `init`.
+  loop {
+    initial i = 0;
+    initial .acc = init;
+    while i < items.len;
+    cid = items[i] else #outOfBounds -> def_id;
+    i' = i + 1;
+    acc' = mu_meta_join(acc, arena_mu_meta_of(arena, cid));
+  }.acc
+}
+
+/// Folds the top `n` [CarrierPair] items on [vals] via union or intersection.
+///
+/// ## Params
+/// - [vals]: evaluation value stack.
+/// - [n]: number of items to consume from the top of [vals].
+/// - [is_union]: `true` for union fold, `false` for intersection fold.
+///
+/// ## Returns
+/// Updated stack with the top `n` items replaced by their combined [CarrierPair].
+local fold_carrier_pairs(vals: [CarrierPair], n: int, is_union: bool) -> [CarrierPair] {
+  def_p = CarrierPair(carriers: carrier_mask_empty(), full: carrier_mask_empty());
+  init_c = if is_union { carrier_mask_empty() } else { carrier_mask_all() };
+  // Pop the top `n` items in O(n) and combine them; mask union and intersection are commutative.
+  folded = loop {
+    initial k = 0;
+    initial .rest = vals;
+    initial .c = init_c;
+    initial .f = init_c;
+    while k < n && rest.len > 0;
+    (r0, p) = match rest.pop() { #empty -> ([], def_p), q -> q };
+    k' = k + 1;
+    rest' = r0;
+    if is_union {
+      c' = carrier_mask_union(c, p.carriers);
+      f' = carrier_mask_union(f, p.full);
+    } else {
+      c' = carrier_mask_inter(c, p.carriers);
+      f' = carrier_mask_inter(f, p.full);
+    };
+  };
+  // Push the combined pair in place of the consumed items.
+  folded.rest.push(CarrierPair(carriers: folded.c, full: folded.f))
+}
+
+/// Pushes child `#enter(child, depth)` steps in reverse order onto [work].
+///
+/// ## Params
+/// - [work]: active step stack.
+/// - [items]: child type handles.
+/// - [depth]: current `Mu` binder depth.
+///
+/// ## Returns
+/// Extended step stack.
+local push_rev_enters(work: [SpineStep], items: [TypeId], depth: int) -> [SpineStep] {
+  def_id = TypeId(raw: 0);
+  // Walk the items backward so the first item ends on top of the stack and is visited first.
+  loop {
+    initial i = items.len;
+    initial .w = work;
+    while i > 0;
+    idx = i - 1;
+    cid = items[idx] else #outOfBounds -> def_id;
+    i' = idx;
+    w' = w.push(#enter(cid, depth));
+  }.w
+}
+
+/// Returns the cached `(carriers, full_carriers)` pair for [id].
+///
+/// ## Params
+/// - [arena]: owning `TypeArena`.
+/// - [id]: target `TypeId`.
+///
+/// ## Returns
+/// [CarrierPair] for [id].
+local cached_carrier_pair(arena: TypeArena, id: TypeId) -> CarrierPair {
+  CarrierPair(carriers: arena_carriers(arena, id), full: arena_full_carriers(arena, id))
+}
+
+/// Carrier pair of a negation from the carrier pair of its operand.
+///
+/// ## Params
+/// - [top]: `(carriers, full_carriers)` of the negated operand.
+///
+/// ## Returns
+/// [CarrierPair] of the negation.
+local neg_carrier_pair(top: CarrierPair) -> CarrierPair {
+  // The negation may hold any carrier the operand does not fully cover, and fully covers every carrier the
+  // operand cannot hold at all.
+  CarrierPair(
+    carriers: carrier_mask_diff(carrier_mask_all(), top.full),
+    full: carrier_mask_complement(top.carriers),
+  )
+}
+
+/// Carrier pair of the difference `l` minus `r` from the carrier pairs of its operands.
+///
+/// ## Params
+/// - [l]: `(carriers, full_carriers)` of the left operand.
+/// - [r]: `(carriers, full_carriers)` of the right operand.
+///
+/// ## Returns
+/// [CarrierPair] of the difference.
+local diff_carrier_pair(l: CarrierPair, r: CarrierPair) -> CarrierPair {
+  // Only carriers fully removed by `r` drop out of the possible set, and only carriers `r` cannot touch stay
+  // fully covered.
+  CarrierPair(carriers: carrier_mask_diff(l.carriers, r.full), full: carrier_mask_diff(l.full, r.carriers))
+}
+
+/// Computes exact `(carriers, full_carriers)` for `#mu(_, body)` iteratively.
+///
+/// Mirrors `crate::mu::compute_mu_carriers_and_full` along `body`'s top-level unguarded Boolean/`Mu` spine.
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [body]: recursive body `TypeId`.
+///
+/// ## Returns
+/// [CarrierPair] holding `(carriers, full_carriers)`.
+compute_mu_carriers_and_full(arena: TypeArena, body: TypeId) -> CarrierPair {
+  empty_p = CarrierPair(carriers: carrier_mask_empty(), full: carrier_mask_empty());
+  no_cp: [CarrierPair] = [];
+  no_step: [SpineStep] = [];
+  // Explicit post-order walk: `work` is the pending step stack, `vals` the results of finished nodes.
+  st = loop {
+    initial work: [SpineStep] = [#enter(body, 0)];
+    initial .vals: [CarrierPair] = [];
+    while work.len > 0;
+    // Pop the next step in O(1); `w0` is the work stack without it.
+    (w0, step) = match work.pop() { #empty -> (no_step, #neg), p -> p };
+    match step {
+      // A closed subterm has no free mu variables, so its cached carrier pair is exact.
+      #enter(id, depth) -> if arena_mu_free_depth(arena, id) == 0 {
+        work' = w0;
+        vals' = vals.push(cached_carrier_pair(arena, id));
+      } else {
+        match arena_get(arena, id) {
+          #none -> {
+            work' = w0;
+            vals' = vals.push(empty_p);
+          },
+          #muVar(idx) -> {
+            // A variable bound inside the walked body is empty; one bound outside it may be anything.
+            c = if idx <= depth { carrier_mask_empty() } else { carrier_mask_all() };
+            work' = w0;
+            vals' = vals.push(CarrierPair(carriers: c, full: carrier_mask_empty()));
+          },
+          // Entering a binder shifts every variable index by one.
+          #mu(_, inner) -> {
+            work' = w0.push(#enter(inner, depth + 1));
+          },
+          // Push the combine step first so it runs after all of its children.
+          #union(items) -> {
+            work' = push_rev_enters(w0.push(#union(items.len)), items, depth);
+          },
+          #inter(items) -> {
+            work' = push_rev_enters(w0.push(#inter(items.len)), items, depth);
+          },
+          #neg(inner) -> {
+            work' = w0.push(#neg).push(#enter(inner, depth));
+          },
+          #diff(lhs, rhs) -> {
+            work' = w0.push(#diff).push(#enter(rhs, depth)).push(#enter(lhs, depth));
+          },
+          _ -> {
+            work' = w0;
+            vals' = vals.push(cached_carrier_pair(arena, id));
+          },
+        };
+      },
+      // Post-order combine steps: pop the children's results and push the parent's.
+      #union(n) -> {
+        work' = w0;
+        vals' = fold_carrier_pairs(vals, n, true);
+      },
+      #inter(n) -> {
+        work' = w0;
+        vals' = fold_carrier_pairs(vals, n, false);
+      },
+      #neg -> {
+        (v1, top) = match vals.pop() { #empty -> (no_cp, empty_p), p -> p };
+        work' = w0;
+        vals' = v1.push(neg_carrier_pair(top));
+      },
+      #diff -> {
+        // The right operand's result is on top of the stack, the left one just below it.
+        (v1, r) = match vals.pop() { #empty -> (no_cp, empty_p), p -> p };
+        (v2, l) = match v1.pop() { #empty -> (no_cp, empty_p), p -> p };
+        work' = w0;
+        vals' = v2.push(diff_carrier_pair(l, r));
+      },
+    };
+  };
+  st.vals[st.vals.len - 1] else #outOfBounds -> empty_p
+}
+
+/// Checks whether `#mu(_, body)` is contractive (`#muVar(0)` never appears unguarded).
+///
+/// Mirrors `crate::mu_check::is_contractive_mu` using an iterative worklist and visited-pair map
+/// (`key = id.raw * 65536 + depth`).
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [body]: recursive body `TypeId`.
+///
+/// ## Returns
+/// `true` iff every occurrence of `#muVar(0)` lies beneath a value constructor.
+is_contractive_mu(arena: TypeArena, body: TypeId) -> bool {
+  def_v = VisitDepth(id: TypeId(raw: 0), depth: 0);
+  no_vd: [VisitDepth] = [];
+  // Depth-first search over (node, binder depth) pairs; `ok` turns false on an unguarded variable.
+  loop {
+    initial stack: [VisitDepth] = [VisitDepth(id: body, depth: 0)];
+    initial visited: Map(int, bool) = Map();
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    // Pop the top of the worklist in O(1); `st0` is the worklist without it.
+    (st0, cur) = match stack.pop() { #empty -> (no_vd, def_v), p -> p };
+    // Pack (id, depth) into one map key; keys stay distinct while depth < 65536.
+    vkey = cur.id.raw * 65536 + cur.depth;
+    already = visited.get(vkey) else #notFound -> false;
+    // Skip nodes that cannot reach the variable at this depth, and pairs seen before.
+    if arena_mu_free_depth(arena, cur.id) <= cur.depth || already {
+      stack' = st0;
+    } else {
+      visited' = visited.set(vkey, true);
+      match arena_get(arena, cur.id) {
+        // Reaching the bound variable with no constructor in between means the mu is not contractive.
+        #muVar(idx) -> if idx == cur.depth {
+          ok' = false;
+          stack' = st0;
+        } else {
+          stack' = st0;
+        },
+        #union(items) -> {
+          stack' = push_vd_ids(st0, items, cur.depth);
+        },
+        #inter(items) -> {
+          stack' = push_vd_ids(st0, items, cur.depth);
+        },
+        #neg(inner) -> {
+          stack' = st0.push(VisitDepth(id: inner, depth: cur.depth));
+        },
+        #diff(lhs, rhs) -> {
+          stack' = st0
+            .push(VisitDepth(id: lhs, depth: cur.depth))
+            .push(VisitDepth(id: rhs, depth: cur.depth));
+        },
+        #mu(_, inner) -> {
+          stack' = st0.push(VisitDepth(id: inner, depth: cur.depth + 1));
+        },
+        _ -> {
+          stack' = st0;
+        },
+      };
+    };
+  }.ok
+}
+
+/// Pushes every child handle in [items] at [depth] onto [stack].
+///
+/// ## Params
+/// - [stack]: active worklist.
+/// - [items]: child type handles.
+/// - [depth]: current binder depth.
+///
+/// ## Returns
+/// Extended worklist.
+local push_vd_ids(stack: [VisitDepth], items: [TypeId], depth: int) -> [VisitDepth] {
+  def_id = TypeId(raw: 0);
+  // Push each child id at the same binder depth.
+  loop {
+    initial i = 0;
+    initial .out = stack;
+    while i < items.len;
+    cid = items[i] else #outOfBounds -> def_id;
+    i' = i + 1;
+    out' = out.push(VisitDepth(id: cid, depth:));
+  }.out
+}

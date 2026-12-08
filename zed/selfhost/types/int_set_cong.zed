@@ -1,0 +1,402 @@
+//! Indexed congruence-aware integer difference solver (`S3-09`, `S3-10`, `S3-25`).
+//!
+//! Mirrors `crates/zed-types/src/int_set_cong.rs` 1-to-1 (with uniform-segment solvers in
+//! `types.int_set_cong_seg`, domain partitioning in `types.int_set_cong_parts`, and coordinate sweep-line
+//! `SweepCtx` in `types.int_set_cong_sweep`): partitions negative domains into pure spans, finite sets, and
+//! `NegCongIndex`; checks positive finite literals via indexed batch cover; reduces residual spans; and
+//! sweeps partially overlapping bounded negative congruences.
+
+import domains.bound.{Bound, bound_ge, bound_gt, bound_le, bound_lt, bound_max, bound_min};
+
+import domains.congruence.{Congruence, cong_is_subset_of, cong_meet};
+
+import domains.core_num.{default_crt_max_bits};
+
+import domains.finite_set.{FiniteSet, fs_contains};
+
+import domains.injective.types_ops.{sort_dedup_ints};
+
+import domains.interval.{Interval, iv_as_singleton, iv_is_empty};
+
+import domains.product.{IntDomain, dp_reduce};
+
+import types.int_set.{
+  IntSpan,
+  int_span_contains,
+  int_span_from_interval,
+  int_span_to_interval,
+  merge_int_spans,
+  subtract_spans,
+  subtract_spans_many,
+};
+
+import types.int_set_cong_parts.{PosCongGroup, collect_pos_domains, partition_neg_domains};
+
+import types.int_set_cong_seg.{IntDiffRes, modulus_overflow_refusal, uniform_segment_covered};
+
+import types.int_set_cong_sweep.{SweepCtx, sweep_ctx_run};
+
+import types.int_set_cover_sweep.{SpanCongEntry};
+
+import types.int_set_index.{
+  NegCongIndex,
+  neg_cong_index_contains_elem,
+  neg_cong_index_covers_all_sorted,
+  neg_cong_index_get_by_cong,
+};
+
+import types.int_set_index_tree.{span_cong_tree_query_overlapping};
+
+/// Result of meeting `cong` with unbounded negative congruences under `DEFAULT_CRT_MAX_BITS`.
+/// ## Fields
+/// - [effs]: non-empty met effective congruences.
+/// - [overflowed]: `true` iff any CRT meet exceeded the bit-width cap.
+local struct UnbMeetOut { effs: [Congruence], overflowed: bool }
+
+/// Result of clipping and meeting bounded hit entries onto `base`.
+/// ## Fields
+/// - [full]: full-span effective congruences (including unbounded meets).
+/// - [part]: partially overlapping effective `(span, cong)` entries.
+/// - [overflowed]: `true` iff any CRT meet exceeded the bit-width cap.
+local struct BoundMeetOut { full: [Congruence], part: [SpanCongEntry], overflowed: bool }
+
+/// Meets `cong` with every unbounded negative congruence under [cap] bits.
+/// ## Params
+/// - `cong`: base positive congruence.
+/// - [unb_congs]: unbounded negative congruences.
+/// - [cap]: CRT modulus bit-width ceiling.
+/// ## Returns
+/// [UnbMeetOut] with effective meets or overflow flag.
+local meet_unbounded_congs(cong: Congruence, unb_congs: [Congruence], cap: int) -> UnbMeetOut {
+  dc = Congruence(modulus: 1, residue: 0);
+  // Meet `cong` with every unbounded negative congruence; stop early on a modulus overflow.
+  st = loop {
+    initial i = 0;
+    initial .effs: [Congruence] = [];
+    initial .ovf = false;
+    while i < unb_congs.len && !ovf;
+    nc = unb_congs[i] else #outOfBounds -> dc;
+    match cong_meet(cong, nc, cap) {
+      // Disjoint residue classes: this negative congruence removes nothing from `cong`.
+      #none -> {
+        i' = i + 1;
+      },
+      #some(eff) -> {
+        effs' = effs.push(eff);
+        i' = i + 1;
+      },
+      // The combined modulus exceeds `cap`; the caller turns this into a refusal.
+      #refusal(_) -> {
+        ovf' = true;
+        i' = i + 1;
+      },
+    };
+  };
+  UnbMeetOut(effs: st.effs, overflowed: st.ovf)
+}
+
+/// Clips overlapping bounded entries (`hits`) onto [base], meets with `cong`, and splits full vs partial.
+/// ## Params
+/// - [base]: reduced residual positive span.
+/// - `cong`: base positive congruence.
+/// - [init_full]: full-span effective congruences from unbounded meets.
+/// - [neg_index]: negative congruence index.
+/// - [hits]: overlapping entry indices from `neg_index.bounded_tree`.
+/// - [cap]: CRT modulus bit-width ceiling.
+/// ## Returns
+/// [BoundMeetOut] separating full-span and partial-span effective congruences.
+local meet_bounded_hits(
+  base: IntSpan,
+  cong: Congruence,
+  init_full: [Congruence],
+  neg_index: NegCongIndex,
+  hits: [int],
+  cap: int,
+) -> BoundMeetOut {
+  dc = Congruence(modulus: 1, residue: 0);
+  def_e = SpanCongEntry(span: IntSpan(lo: #negInf, hi: #negInf), cong: dc);
+  // Clip each overlapping bounded entry onto `base` and meet its congruence with `cong`.
+  st = loop {
+    initial i = 0;
+    initial .full = init_full;
+    initial .part: [SpanCongEntry] = [];
+    initial .ovf = false;
+    while i < hits.len && !ovf;
+    idx = hits[i] else #outOfBounds -> 0;
+    entry = neg_index.bounded_tree.entries[idx] else #outOfBounds -> def_e;
+    clo = bound_max(base.lo, entry.span.lo);
+    chi = bound_min(base.hi, entry.span.hi);
+    // The clipped span is empty, so this entry does not touch `base`.
+    if bound_gt(clo, chi) {
+      i' = i + 1;
+    } else {
+      match cong_meet(cong, entry.cong, cap) {
+        #none -> {
+          i' = i + 1;
+        },
+        #refusal(_) -> {
+          ovf' = true;
+          i' = i + 1;
+        },
+        #some(eff) -> {
+          // An entry spanning all of `base` applies everywhere; otherwise only on the clipped span.
+          if bound_le(clo, base.lo) && bound_ge(chi, base.hi) {
+            full' = full.push(eff);
+          } else {
+            part' = part.push(SpanCongEntry(span: IntSpan(lo: clo, hi: chi), cong: eff));
+          };
+          i' = i + 1;
+        },
+      };
+    };
+  };
+  BoundMeetOut(full: st.full, part: st.part, overflowed: st.ovf)
+}
+
+/// Checks a strict residual progression `(iv, cong)` against unbounded and overlapping bounded negative
+/// congruences (`hits`).
+/// ## Params
+/// - [iv]: reduced residual interval.
+/// - `cong`: base positive congruence.
+/// - [neg_finite]: sorted negative literal set.
+/// - [neg_index]: negative congruence index.
+/// - [hits]: overlapping entry indices from `neg_index.bounded_tree`.
+/// ## Returns
+/// Exact `IntDiffRes`.
+check_strict_residual(
+  iv: Interval,
+  cong: Congruence,
+  neg_finite: FiniteSet,
+  neg_index: NegCongIndex,
+  hits: [int],
+) -> IntDiffRes {
+  match int_span_from_interval(iv) {
+    #none -> #ok(true),
+    base -> {
+      cap = default_crt_max_bits();
+      unb = meet_unbounded_congs(cong, neg_index.unbounded_congs, cap);
+      if unb.overflowed { #err(modulus_overflow_refusal()) } else {
+        bm = meet_bounded_hits(base, cong, unb.effs, neg_index, hits, cap);
+        if bm.overflowed { #err(modulus_overflow_refusal()) } else if bm.part.len == 0 {
+          uniform_segment_covered(iv, cong, bm.full, neg_finite)
+        } else { sweep_ctx_run(SweepCtx(cong:, full_effs: bm.full, partial: bm.part, neg_finite:), base) }
+      }
+    },
+  }
+}
+
+/// Checks whether residual progression `(iv, cong)` is covered after subtracting any coarser negative
+/// congruences whose spans overlap `iv`.
+/// ## Params
+/// - [iv]: reduced interval.
+/// - `cong`: base positive congruence.
+/// - [neg_finite]: sorted negative literal set.
+/// - [neg_index]: negative congruence index.
+/// ## Returns
+/// Exact `IntDiffRes`.
+residual_progression_covered(
+  iv: Interval,
+  cong: Congruence,
+  neg_finite: FiniteSet,
+  neg_index: NegCongIndex,
+) -> IntDiffRes {
+  match int_span_from_interval(iv) {
+    #none -> #ok(true),
+    base_span -> {
+      dc = Congruence(modulus: 1, residue: 0);
+      // Fast exit if any unbounded negative congruence completely subsumes `cong`.
+      subsumed = loop {
+        initial i = 0;
+        initial .hit = false;
+        while i < neg_index.unbounded_congs.len && !hit;
+        nc = neg_index.unbounded_congs[i] else #outOfBounds -> dc;
+        i' = i + 1;
+        hit' = cong_is_subset_of(cong, nc);
+      }.hit;
+      if subsumed { #ok(true) } else {
+        hits = span_cong_tree_query_overlapping(neg_index.bounded_tree, base_span);
+        def_e = SpanCongEntry(span: IntSpan(lo: #negInf, hi: #negInf), cong: dc);
+        // Collect the spans of overlapping entries whose congruence contains `cong`; they cover outright.
+        coarser = loop {
+          initial i = 0;
+          initial .acc: [IntSpan] = [];
+          while i < hits.len;
+          idx = hits[i] else #outOfBounds -> 0;
+          e = neg_index.bounded_tree.entries[idx] else #outOfBounds -> def_e;
+          i' = i + 1;
+          acc' = if cong_is_subset_of(cong, e.cong) { acc.push(e.span) } else { acc };
+        }.acc;
+        sub_spans: [IntSpan] = if coarser.len == 0 { [base_span] } else {
+          subtract_spans(base_span, merge_int_spans(coarser))
+        };
+        def_sp = IntSpan(lo: #negInf, hi: #negInf);
+        // Check each uncovered sub-span; stop at the first one that is inhabited or refused.
+        loop {
+          initial i = 0;
+          initial .res: IntDiffRes = #ok(true);
+          initial .done = false;
+          while i < sub_spans.len && !done;
+          sub_sp = sub_spans[i] else #outOfBounds -> def_sp;
+          red = dp_reduce(int_span_to_interval(sub_sp), cong);
+          // Reducing the sub-span against `cong` left no members, so nothing to cover.
+          if iv_is_empty(red.interval) {
+            i' = i + 1;
+          } else {
+            match iv_as_singleton(red.interval) {
+              #none -> {
+                // Several members remain: run the strict residual check against the overlapping entries.
+                sr = check_strict_residual(red.interval, red.congruence, neg_finite, neg_index, hits);
+                match sr {
+                  #ok(true) -> {
+                    i' = i + 1;
+                  },
+                  other -> {
+                    res' = other;
+                    done' = true;
+                    i' = i + 1;
+                  },
+                };
+              },
+              // One member `v` remains: it must be a negative literal or lie in a negative congruence.
+              v -> if fs_contains(neg_finite, v) || neg_cong_index_contains_elem(neg_index, v) {
+                i' = i + 1;
+              } else {
+                res' = #ok(false);
+                done' = true;
+                i' = i + 1;
+              },
+            };
+          };
+        }.res
+      }
+    },
+  }
+}
+
+/// Reduces `(span, cong)` via Granger reduced product and dispatches empty/singleton/progression.
+/// ## Params
+/// - [span]: residual positive span.
+/// - `cong`: positive congruence.
+/// - [neg_finite]: sorted negative literal set.
+/// - [neg_index]: negative congruence index.
+/// ## Returns
+/// Exact `IntDiffRes`.
+check_reduced_span(
+  span: IntSpan,
+  cong: Congruence,
+  neg_finite: FiniteSet,
+  neg_index: NegCongIndex,
+) -> IntDiffRes {
+  red = dp_reduce(int_span_to_interval(span), cong);
+  if iv_is_empty(red.interval) { #ok(true) } else {
+    match iv_as_singleton(red.interval) {
+      #none -> residual_progression_covered(red.interval, red.congruence, neg_finite, neg_index),
+      v -> #ok(fs_contains(neg_finite, v) || neg_cong_index_contains_elem(neg_index, v)),
+    }
+  }
+}
+
+/// Checks whether all positive finite literals [elems] are covered by pure spans, negative finite sets, or
+/// indexed negative congruences.
+/// ## Params
+/// - [elems]: collected positive finite elements (unsorted, may contain duplicates).
+/// - [neg_spans]: canonical merged pure negative spans.
+/// - [neg_finite]: canonical negative `FiniteSet`.
+/// - [neg_index]: indexed negative congruences.
+/// ## Returns
+/// `true` iff every element in [elems] is covered.
+finite_elems_covered(
+  elems: [int],
+  neg_spans: [IntSpan],
+  neg_finite: FiniteSet,
+  neg_index: NegCongIndex,
+) -> bool {
+  if elems.len == 0 { true } else {
+    sorted = sort_dedup_ints(elems);
+    nf = neg_finite.elems;
+    def_sp = IntSpan(lo: #negInf, hi: #negInf);
+    // Two-pointer sweep stripping literals covered by `neg_spans` or `neg_finite`.
+    uncovered = loop {
+      initial i = 0;
+      initial s_idx = 0;
+      initial f_idx = 0;
+      initial .acc: [int] = [];
+      while i < sorted.len;
+      x = sorted[i] else #outOfBounds -> 0;
+      target: Bound = #finite(x);
+      // Advance past negative spans that end before `x`; the elements are sorted, so `s_idx` only grows.
+      s2 = loop {
+        initial .k = s_idx;
+        while k < neg_spans.len && bound_lt((neg_spans[k] else #outOfBounds -> def_sp).hi, target);
+        k' = k + 1;
+      }.k;
+      in_span = s2 < neg_spans.len && int_span_contains(neg_spans[s2] else #outOfBounds -> def_sp, x);
+      f2 = if in_span { f_idx } else {
+        // Advance past negative literals below `x`; `f_idx` also only grows.
+        loop {
+          initial .k = f_idx;
+          while k < nf.len && (nf[k] else #outOfBounds -> 0) < x;
+          k' = k + 1;
+        }.k
+      };
+      in_fin = !in_span && f2 < nf.len && (nf[f2] else #outOfBounds -> 0) == x;
+      i' = i + 1;
+      s_idx' = s2;
+      f_idx' = f2;
+      acc' = if in_span || in_fin { acc } else { acc.push(x) };
+    }.acc;
+    neg_cong_index_covers_all_sorted(neg_index, uncovered)
+  }
+}
+
+/// Exact congruence-aware emptiness solver for $(\bigcup \text{pos}) \setminus (\bigcup \text{neg})$.
+/// ## Params
+/// - [pos]: positive integer domains.
+/// - [neg]: negative integer domains (at least one carries a non-trivial congruence).
+/// ## Returns
+/// `#ok(true)` if empty, `#ok(false)` if inhabited, or `#err(TypeRefusal)`.
+congruence_int_diff_is_empty(pos: [IntDomain], neg: [IntDomain]) -> IntDiffRes {
+  np = partition_neg_domains(neg);
+  pos_col = collect_pos_domains(pos);
+  if !finite_elems_covered(pos_col.finite_elems, np.pure_spans, np.finite, np.index) { #ok(false) } else {
+    def_g = PosCongGroup(cong: Congruence(modulus: 1, residue: 0), spans: []);
+    def_sp = IntSpan(lo: #negInf, hi: #negInf);
+    // One pass per positive congruence group; stop at the first inhabited or refused group.
+    loop {
+      initial gi = 0;
+      initial .res: IntDiffRes = #ok(true);
+      initial .done = false;
+      while gi < pos_col.groups.len && !done;
+      grp = pos_col.groups[gi] else #outOfBounds -> def_g;
+      // Remove the pure negative spans, then the spans of a negative domain with exactly this congruence.
+      rem0 = subtract_spans_many(merge_int_spans(grp.spans), np.pure_spans);
+      rem = match neg_cong_index_get_by_cong(np.index, grp.cong) {
+        #none -> rem0,
+        exact_neg -> subtract_spans_many(rem0, exact_neg),
+      };
+      // Check what remains of the group span by span.
+      inner = loop {
+        initial ri = 0;
+        initial .r: IntDiffRes = #ok(true);
+        initial .stop = false;
+        while ri < rem.len && !stop;
+        sp = rem[ri] else #outOfBounds -> def_sp;
+        match check_reduced_span(sp, grp.cong, np.finite, np.index) {
+          #ok(true) -> {
+            ri' = ri + 1;
+          },
+          other -> {
+            r' = other;
+            stop' = true;
+            ri' = ri + 1;
+          },
+        };
+      };
+      gi' = gi + 1;
+      if inner.stop {
+        res' = inner.r;
+        done' = true;
+      };
+    }.res
+  }
+}

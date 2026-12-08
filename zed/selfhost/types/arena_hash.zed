@@ -1,0 +1,319 @@
+//! Deterministic structural hashing and exact equality for `TypeNode` values backing hash-consed
+//! deduplication inside `TypeArena`.
+//!
+//! Mirrors Rust's `#[derive(PartialEq, Eq, Hash)]` on `TypeNode` with deterministic Fx-style 64-bit mixing so
+//! hash-consing runs in $O(1)$ amortized time with zero false sharing and zero platform dependence.
+
+import domains.bound.{Bound};
+
+import domains.interval.{Interval};
+
+import domains.product.{IntDomain, idom_eq};
+
+import types.arena_node.{RecordField, RecordType, TypeId, TypeNode, type_id_eq};
+
+import types.float_domain.{FloatDomain, float_domain_eq, float_domain_key_range, float_kind_rank};
+
+/// Mixing prime (`0x9e3779b97f4a7c15` low 60 bits) keeping hashes within positive `int` range.
+///
+/// ## Returns
+/// Deterministic positive 60-bit mixing modulus $2^{60}$.
+local hash_mod() -> int[1..] {
+  1152921504606846976
+}
+
+/// Mixes integer [v] into running deterministic hash [h].
+///
+/// ## Params
+/// - [h]: running hash state.
+/// - [v]: integer value to fold in.
+///
+/// ## Returns
+/// Updated hash state in $[0, 2^{60})$.
+local h_mix(h: int, v: int) -> int {
+  m = hash_mod();
+  // Fold arbitrary-precision integer via positive residue before Fx multiplication.
+  u = v mod m;
+  (h * 2654435761 + u + 1469598103) mod m
+}
+
+/// Mixes a boolean value into running hash [h].
+///
+/// ## Params
+/// - [h]: running hash state.
+/// - [b]: boolean value.
+///
+/// ## Returns
+/// Updated hash state.
+local h_bool(h: int, b: bool) -> int {
+  h_mix(h, if b { 1 } else { 0 })
+}
+
+/// Mixes a `Bound` into running hash [h].
+///
+/// ## Params
+/// - [h]: running hash state.
+/// - [b]: extended integer bound.
+///
+/// ## Returns
+/// Updated hash state.
+local h_bound(h: int, b: Bound) -> int {
+  match b { #negInf -> h_mix(h, 1), #finite(v) -> h_mix(h_mix(h, 2), v), #posInf -> h_mix(h, 3) }
+}
+
+/// Mixes an `Interval` into running hash [h].
+///
+/// ## Params
+/// - [h]: running hash state.
+/// - [iv]: integer interval.
+///
+/// ## Returns
+/// Updated hash state.
+local h_interval(h: int, iv: Interval) -> int {
+  match iv { #empty -> h_mix(h, 0), #range(lo, hi) -> h_bound(h_bound(h_mix(h, 1), lo), hi) }
+}
+
+/// Mixes an `IntDomain` into running hash [h].
+///
+/// ## Params
+/// - [h]: running hash state.
+/// - [dom]: reduced integer domain.
+///
+/// ## Returns
+/// Updated hash state.
+local h_int_domain(h: int, dom: IntDomain) -> int {
+  h1 = h_interval(h, dom.interval);
+  h2 = h_mix(h_mix(h1, dom.congruence.modulus), dom.congruence.residue);
+  match dom.finite {
+    #none -> h_mix(h2, 0),
+    // Hash a presence tag and the length, then each literal in sorted order.
+    #some(s) -> loop {
+      initial i = 0;
+      initial .acc = h_mix(h_mix(h2, 1), s.elems.len);
+      while i < s.elems.len;
+      el = s.elems[i] else #outOfBounds -> 0;
+      i' = i + 1;
+      acc' = h_mix(acc, el);
+    }.acc,
+  }
+}
+
+/// Mixes a `FloatDomain` into running hash [h].
+///
+/// ## Params
+/// - [h]: running hash state.
+/// - [fd]: float interval domain.
+///
+/// ## Returns
+/// Updated hash state.
+local h_float_domain(h: int, fd: FloatDomain) -> int {
+  h1 = h_bool(h_mix(h, float_kind_rank(fd.kind)), fd.iv.may_nan);
+  match float_domain_key_range(fd) { #none -> h_mix(h1, 0), r -> h_mix(h_mix(h_mix(h1, 1), r.lo), r.hi) }
+}
+
+/// Mixes a slice of `TypeId` handles into running hash [h].
+///
+/// ## Params
+/// - [h]: running hash state.
+/// - [ids]: type handle slice.
+///
+/// ## Returns
+/// Updated hash state.
+local h_ids(h: int, ids: [TypeId]) -> int {
+  def_id = TypeId(raw: 0);
+  // Hash the length, then each child id in order.
+  loop {
+    initial i = 0;
+    initial .acc = h_mix(h, ids.len);
+    while i < ids.len;
+    cid = ids[i] else #outOfBounds -> def_id;
+    i' = i + 1;
+    acc' = h_mix(acc, cid.raw);
+  }.acc
+}
+
+/// Mixes a `RecordType` into running hash [h].
+///
+/// ## Params
+/// - [h]: running hash state.
+/// - [rec]: canonical record type.
+///
+/// ## Returns
+/// Updated hash state.
+local h_record(h: int, rec: RecordType) -> int {
+  def_f = RecordField(name: 0, ty: TypeId(raw: 0));
+  h1 = h_mix(h_bool(h, rec.open), rec.fields.len);
+  // Hash each field's name and type id, in field order.
+  loop {
+    initial i = 0;
+    initial .acc = h1;
+    while i < rec.fields.len;
+    f = rec.fields[i] else #outOfBounds -> def_f;
+    i' = i + 1;
+    acc' = h_mix(h_mix(acc, f.name), f.ty.raw);
+  }.acc
+}
+
+/// Computes a deterministic 60-bit structural hash of [node] for hash-consing.
+///
+/// ## Params
+/// - [node]: canonical `TypeNode`.
+///
+/// ## Returns
+/// Deterministic bucket hash in $[0, 2^{60})$.
+type_node_hash(node: TypeNode) -> int {
+  match node {
+    #never -> h_mix(1, 0),
+    #any -> h_mix(2, 0),
+    #unit -> h_mix(3, 0),
+    #bool -> h_mix(4, 0),
+    #boolLit(b) -> h_bool(h_mix(5, 0), b),
+    #int(dom) -> h_int_domain(h_mix(6, 0), dom),
+    #rat -> h_mix(7, 0),
+    #float(fd) -> h_float_domain(h_mix(8, 0), fd),
+    #utf8String -> h_mix(9, 0),
+    #bytes -> h_mix(10, 0),
+    #anyAtom -> h_mix(11, 0),
+    #atom(sym) -> h_mix(h_mix(12, 0), sym),
+    #atomPayload(tag, p) -> h_mix(h_mix(h_mix(13, 0), tag), p.raw),
+    #tuple(items) -> h_ids(h_mix(14, 0), items),
+    #record(rec) -> h_record(h_mix(15, 0), rec),
+    #fnTy(params, ret) -> h_mix(h_ids(h_mix(16, 0), params), ret.raw),
+    #array(elem, len_opt) -> {
+      h1 = h_mix(h_mix(17, 0), elem.raw);
+      match len_opt { #none -> h_mix(h1, 0), d -> h_int_domain(h_mix(h1, 1), d) }
+    },
+    #set(elem) -> h_mix(h_mix(18, 0), elem.raw),
+    #morphism(g, p, v, fin) -> h_bool(h_mix(h_mix(h_mix(h_mix(19, 0), g.raw), p.raw), v.raw), fin),
+    #range(elem, fin) -> h_bool(h_mix(h_mix(20, 0), elem.raw), fin),
+    #union(items) -> h_ids(h_mix(21, 0), items),
+    #inter(items) -> h_ids(h_mix(22, 0), items),
+    #neg(inner) -> h_mix(h_mix(23, 0), inner.raw),
+    #diff(lhs, rhs) -> h_mix(h_mix(h_mix(24, 0), lhs.raw), rhs.raw),
+    #muVar(idx) -> h_mix(h_mix(25, 0), idx),
+    #mu(name_opt, body) -> {
+      hn = match name_opt { #none -> h_mix(26, 0), s -> h_mix(h_mix(26, 1), s) };
+      h_mix(hn, body.raw)
+    },
+  }
+}
+
+/// Exact element-wise equality on `[TypeId]` slices.
+///
+/// ## Params
+/// - [a]: first handle array.
+/// - [b]: second handle array.
+///
+/// ## Returns
+/// `true` iff lengths and every handle match.
+type_ids_eq(a: [TypeId], b: [TypeId]) -> bool {
+  if a.len != b.len { false } else {
+    def_id = TypeId(raw: 0);
+    // Compare element by element; `ok` stops the loop at the first mismatch.
+    loop {
+      initial i = 0;
+      initial .ok = true;
+      while i < a.len && ok;
+      xa = a[i] else #outOfBounds -> def_id;
+      xb = b[i] else #outOfBounds -> def_id;
+      i' = i + 1;
+      ok' = type_id_eq(xa, xb);
+    }.ok
+  }
+}
+
+/// Exact structural equality on canonical `RecordType` values.
+///
+/// ## Params
+/// - [a]: first record type.
+/// - [b]: second record type.
+///
+/// ## Returns
+/// `true` iff openness and all sorted fields match identically.
+record_type_eq(a: RecordType, b: RecordType) -> bool {
+  if a.open != b.open || a.fields.len != b.fields.len { false } else {
+    def_f = RecordField(name: 0, ty: TypeId(raw: 0));
+    // Compare field by field; `ok` stops the loop at the first mismatch.
+    loop {
+      initial i = 0;
+      initial .ok = true;
+      while i < a.fields.len && ok;
+      fa = a.fields[i] else #outOfBounds -> def_f;
+      fb = b.fields[i] else #outOfBounds -> def_f;
+      i' = i + 1;
+      ok' = fa.name == fb.name && type_id_eq(fa.ty, fb.ty);
+    }.ok
+  }
+}
+
+/// Exact equality of optional `IntDomain | #none` array lengths.
+///
+/// ## Params
+/// - [a]: first optional length.
+/// - [b]: second optional length.
+///
+/// ## Returns
+/// `true` iff both are `#none` or equal domains.
+local opt_int_domain_eq(a: IntDomain | #none, b: IntDomain | #none) -> bool {
+  match a {
+    #none -> match b { #none -> true, _ -> false },
+    da -> match b { #none -> false, db -> idom_eq(da, db) },
+  }
+}
+
+/// Exact equality of optional `int | #none` display name hints.
+///
+/// ## Params
+/// - [a]: first optional symbol ID.
+/// - [b]: second optional symbol ID.
+///
+/// ## Returns
+/// `true` iff both are `#none` or equal integers.
+local opt_int_eq(a: int | #none, b: int | #none) -> bool {
+  match a { #none -> match b { #none -> true, _ -> false }, va -> match b { #none -> false, vb -> va == vb } }
+}
+
+/// Exact structural equality on all 26 `TypeNode` variants.
+///
+/// ## Params
+/// - [a]: first type node.
+/// - [b]: second type node.
+///
+/// ## Returns
+/// `true` iff variants and all payloads are structurally identical.
+type_node_eq(a: TypeNode, b: TypeNode) -> bool {
+  match a {
+    #never -> match b { #never -> true, _ -> false },
+    #any -> match b { #any -> true, _ -> false },
+    #unit -> match b { #unit -> true, _ -> false },
+    #bool -> match b { #bool -> true, _ -> false },
+    #boolLit(x) -> match b { #boolLit(y) -> x == y, _ -> false },
+    #int(x) -> match b { #int(y) -> idom_eq(x, y), _ -> false },
+    #rat -> match b { #rat -> true, _ -> false },
+    #float(x) -> match b { #float(y) -> float_domain_eq(x, y), _ -> false },
+    #utf8String -> match b { #utf8String -> true, _ -> false },
+    #bytes -> match b { #bytes -> true, _ -> false },
+    #anyAtom -> match b { #anyAtom -> true, _ -> false },
+    #atom(x) -> match b { #atom(y) -> x == y, _ -> false },
+    #atomPayload(t1, p1) -> match b { #atomPayload(t2, p2) -> t1 == t2 && type_id_eq(p1, p2), _ -> false },
+    #tuple(x) -> match b { #tuple(y) -> type_ids_eq(x, y), _ -> false },
+    #record(x) -> match b { #record(y) -> record_type_eq(x, y), _ -> false },
+    #fnTy(p1, r1) -> match b { #fnTy(p2, r2) -> type_ids_eq(p1, p2) && type_id_eq(r1, r2), _ -> false },
+    #array(e1, l1) -> match b {
+      #array(e2, l2) -> type_id_eq(e1, e2) && opt_int_domain_eq(l1, l2),
+      _ -> false,
+    },
+    #set(x) -> match b { #set(y) -> type_id_eq(x, y), _ -> false },
+    #morphism(g1, p1, v1, f1) -> match b {
+      #morphism(g2, p2, v2, f2) -> type_id_eq(g1, g2) && type_id_eq(p1, p2) && type_id_eq(v1, v2) && f1 == f2,
+      _ -> false,
+    },
+    #range(e1, f1) -> match b { #range(e2, f2) -> type_id_eq(e1, e2) && f1 == f2, _ -> false },
+    #union(x) -> match b { #union(y) -> type_ids_eq(x, y), _ -> false },
+    #inter(x) -> match b { #inter(y) -> type_ids_eq(x, y), _ -> false },
+    #neg(x) -> match b { #neg(y) -> type_id_eq(x, y), _ -> false },
+    #diff(l1, r1) -> match b { #diff(l2, r2) -> type_id_eq(l1, l2) && type_id_eq(r1, r2), _ -> false },
+    #muVar(x) -> match b { #muVar(y) -> x == y, _ -> false },
+    #mu(n1, b1) -> match b { #mu(n2, b2) -> opt_int_eq(n1, n2) && type_id_eq(b1, b2), _ -> false },
+  }
+}

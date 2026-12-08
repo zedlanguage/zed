@@ -1,0 +1,56 @@
+//! Dense-prefix splitting of canonical interval sets ([DensePrefixSplit], [cis_split_dense_prefix]).
+//!
+//! Mirrors `CanonicalIntervalSet::split_dense_prefix` from `crates/zed-types/src/interval_set.rs`: a set
+//! whose low intervals fit in one read-only bitset, followed by a wide gap, is split so that the prefix can
+//! use a bitset test and the tail a range test. Runs in $O(K)$ over the $K$ intervals.
+
+import types.interval_set.{
+  CanonicalIntervalSet,
+  ClosedInterval,
+  dense_prefix_min_gap,
+  dense_prefix_min_intervals,
+  linear_max_intervals,
+  rodata_bitset_max_span,
+};
+
+/// Split result separating a compact dense low prefix from a sparse high tail.
+/// ## Fields
+/// - [prefix]: dense low prefix fitting within `rodata_bitset_max_span()`.
+/// - [tail]: remaining sparse high intervals separated by $> \text{dense\_prefix\_min\_gap}$.
+struct DensePrefixSplit { prefix: CanonicalIntervalSet, tail: CanonicalIntervalSet }
+
+/// Splits a sparse-tail set into `(dense_prefix, sparse_tail)` when a qualifying low prefix (`>= 3`
+/// intervals, span `<= 4096`) is followed by a gap `> 64`.
+/// ## Params
+/// - [s]: canonical interval set.
+/// ## Returns
+/// [DensePrefixSplit] when a split qualifies, otherwise `#none`.
+cis_split_dense_prefix(s: CanonicalIntervalSet) -> DensePrefixSplit | #none {
+  ivs = s.intervals;
+  n = ivs.len;
+  def_iv = ClosedInterval(lo: 0, hi: 0);
+  base = (ivs[0] else #outOfBounds -> def_iv).lo;
+  last_hi = (ivs[n - 1] else #outOfBounds -> def_iv).hi;
+  if n <= linear_max_intervals() || last_hi - base + 1 <= rodata_bitset_max_span() { #none } else {
+    // Scan split points `p >= 3` keeping the widest qualifying dense prefix.
+    best = loop {
+      initial p = dense_prefix_min_intervals();
+      initial .best_p = -1;
+      while p < n;
+      pref_hi = (ivs[p - 1] else #outOfBounds -> def_iv).hi;
+      if pref_hi - base + 1 > rodata_bitset_max_span() {
+        break;
+      } else {
+        gap = (ivs[p] else #outOfBounds -> def_iv).lo - pref_hi;
+        p' = p + 1;
+        best_p' = if gap > dense_prefix_min_gap() { p } else { best_p };
+      };
+    }.best_p;
+    if best < 0 { #none } else {
+      DensePrefixSplit(
+        prefix: CanonicalIntervalSet(intervals: ivs.slice(0, best)),
+        tail: CanonicalIntervalSet(intervals: ivs.slice(best, n)),
+      )
+    }
+  }
+}

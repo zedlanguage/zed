@@ -1017,6 +1017,8 @@ dependencies = [
  "zed-check",
  "zed-codegen",
  "zed-diag",
+ "zed-domains",
+ "zed-ds",
  "zed-hash",
  "zed-intern",
  "zed-kernel",

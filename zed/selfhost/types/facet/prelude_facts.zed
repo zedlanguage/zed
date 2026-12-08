@@ -1,0 +1,249 @@
+//! Complete table of the 34 normative language-defined facts (`design/04-04 §2.4`).
+//!
+//! Mirrors `crates/zed-types/src/facet/prelude_facts.rs` 1-to-1 across all five categories (`Trust`, `Build`,
+//! `Proof`, `Numerics`, `Effects`), preserving exact target masks, `@export` sole repeatability, and
+//! `@timeout` result-atom union.
+
+import types.facet.target.{
+  FacetTarget,
+  facet_target_all,
+  facet_target_decl,
+  facet_target_eq,
+  facet_target_eval,
+  facet_target_function,
+  facet_target_port,
+  facet_target_type,
+  facet_target_union,
+  facet_target_value,
+};
+
+/// Normative category of a language-defined fact (`design/04-04 §2.4`).
+///
+/// ## Variants
+/// - [#trust]: `@assume`, `@fair`, `@sanitizer`, `@cryptosafe`, `@foreign`, `@stateless`, `@borrowed`.
+/// - [#build]: `@hash`, `@export`, `@name`, `@deprecated`, `@docHidden`.
+/// - [#proof]: `@measure`, `@fuel`, `@decides`, `@exhaustive`, `@exact`, `@ensure`, `@invariant`,
+///   `@equivalent`.
+/// - [#numerics]: `@approx`, `@checked`, `@exactEmulate`.
+/// - [#effects]: `@log`, `@nonblocking`, `@timeout`, `@durable`, `@target`, `@require`, `@thread`, `@after`,
+///   `@retry`, `@recovery`, `@concurrency`.
+type LangFactCategory = #trust | #build | #proof | #numerics | #effects;
+
+/// Static descriptor of one language-defined fact (`design/04-04 §2.4`).
+///
+/// ## Fields
+/// - [name]: fact identifier without leading `@`.
+/// - [category]: language-defined [LangFactCategory].
+/// - [targets]: allowed attachment `FacetTarget` categories.
+/// - [repeatable]: whether repeated facts form an unordered set (`true` ONLY for `@export`).
+/// - [union_result_atom]: optional atom name unioned onto evaluation result type (e.g. `"timeout"`).
+struct LangFactDef {
+  name: Utf8String,
+  category: LangFactCategory,
+  targets: FacetTarget,
+  repeatable: bool,
+  union_result_atom: Utf8String | #none,
+}
+
+/// Returns the canonical numeric tag (`0..=4`) of [cat].
+///
+/// ## Params
+/// - [cat]: language fact category.
+///
+/// ## Returns
+/// Tag in `[0, 4]`.
+lang_fact_category_tag(cat: LangFactCategory) -> int[0..=4] {
+  match cat { #trust -> 0, #build -> 1, #proof -> 2, #numerics -> 3, #effects -> 4 }
+}
+
+/// Structural equality on [LangFactCategory].
+///
+/// ## Params
+/// - [a]: first category.
+/// - [b]: second category.
+///
+/// ## Returns
+/// `true` when both variants match.
+lang_fact_category_eq(a: LangFactCategory, b: LangFactCategory) -> bool {
+  lang_fact_category_tag(a) == lang_fact_category_tag(b)
+}
+
+/// Structural equality on [LangFactDef].
+///
+/// ## Params
+/// - [a]: first language fact descriptor.
+/// - [b]: second language fact descriptor.
+///
+/// ## Returns
+/// `true` iff all five fields match.
+lang_fact_def_eq(a: LangFactDef, b: LangFactDef) -> bool {
+  atom_eq = match a.union_result_atom {
+    #none -> match b.union_result_atom { #none -> true, _ -> false },
+    sa -> match b.union_result_atom { #none -> false, sb -> sa == sb },
+  };
+  a.name == b.name
+    && lang_fact_category_eq(a.category, b.category)
+    && facet_target_eq(a.targets, b.targets)
+    && a.repeatable == b.repeatable
+    && atom_eq
+}
+
+/// Shorthand constructor for a [LangFactDef] row mirroring Rust `lf!(...)`.
+///
+/// ## Params
+/// - [name]: fact identifier without leading `@`.
+/// - [category]: category enum.
+/// - [targets]: allowed target mask.
+/// - [repeatable]: repeatability flag.
+/// - [union_result_atom]: optional unioned result atom.
+///
+/// ## Returns
+/// Populated [LangFactDef].
+local lf(
+  name: Utf8String,
+  category: LangFactCategory,
+  targets: FacetTarget,
+  repeatable: bool,
+  union_result_atom: Utf8String | #none,
+) -> LangFactDef {
+  LangFactDef(name:, category:, targets:, repeatable:, union_result_atom:)
+}
+
+/// Helper forming the bitwise union of three `FacetTarget` masks.
+///
+/// ## Params
+/// - [a]: first mask.
+/// - [b]: second mask.
+/// - [c]: third mask.
+///
+/// ## Returns
+/// `a | b | c`.
+local u3(a: FacetTarget, b: FacetTarget, c: FacetTarget) -> FacetTarget {
+  facet_target_union(facet_target_union(a, b), c)
+}
+
+/// Appends all entries of [extra] onto [dst].
+///
+/// ## Params
+/// - [dst]: destination array.
+/// - [extra]: elements to append.
+///
+/// ## Returns
+/// Concatenated `[LangFactDef]` array.
+local append_lfs(dst: [LangFactDef], extra: [LangFactDef]) -> [LangFactDef] {
+  def_lf = lf("", #trust, facet_target_all(), false, #none);
+  // Append the facts of `extra` in order.
+  loop {
+    initial i = 0;
+    initial .out = dst;
+    while i < extra.len;
+    item = extra[i] else #outOfBounds -> def_lf;
+    i' = i + 1;
+    out' = out.push(item);
+  }.out
+}
+
+/// Builds the 12 Trust (7) and Build (5) language-defined fact descriptors.
+///
+/// ## Returns
+/// 12-element `[LangFactDef]` array (`assume`..`docHidden`).
+local facts_trust_build() -> [LangFactDef] {
+  tv = facet_target_value();
+  tt = facet_target_type();
+  tf = facet_target_function();
+  te = facet_target_eval();
+  td = facet_target_decl();
+  fe = facet_target_union(tf, te);
+  fd = facet_target_union(tf, td);
+  df = facet_target_union(td, tf);
+  vt = facet_target_union(tv, tt);
+  [
+    // Trust (7).
+    lf("assume", #trust, facet_target_all(), false, #none),
+    lf("fair", #trust, fe, false, #none),
+    lf("sanitizer", #trust, tf, false, #none),
+    lf("cryptosafe", #trust, fd, false, #none),
+    lf("foreign", #trust, fd, false, #none),
+    lf("stateless", #trust, fd, false, #none),
+    lf("borrowed", #trust, vt, false, #none),
+    // Build (5) — `@export` is the SOLE repeatable language-defined fact (§2.3.3).
+    lf("hash", #build, td, false, #none),
+    lf("export", #build, fd, true, #none),
+    lf("name", #build, df, false, #none),
+    lf("deprecated", #build, df, false, #none),
+    lf("docHidden", #build, df, false, #none),
+  ]
+}
+
+/// Builds the 11 Proof & Verification (8) and Numerics (3) language-defined fact descriptors.
+///
+/// ## Returns
+/// 11-element `[LangFactDef]` array (`measure`..`exactEmulate`).
+local facts_proof_numerics() -> [LangFactDef] {
+  tt = facet_target_type();
+  tf = facet_target_function();
+  te = facet_target_eval();
+  td = facet_target_decl();
+  fe = facet_target_union(tf, te);
+  ef = facet_target_union(te, tf);
+  fd = facet_target_union(tf, td);
+  te_u = facet_target_union(tt, te);
+  [
+    // Proof & Verification (8).
+    lf("measure", #proof, fe, false, #none),
+    lf("fuel", #proof, fe, false, #none),
+    lf("decides", #proof, tf, false, #none),
+    lf("exhaustive", #proof, ef, false, #none),
+    lf("exact", #proof, fe, false, #none),
+    lf("ensure", #proof, fd, false, #none),
+    lf("invariant", #proof, te_u, false, #none),
+    lf("equivalent", #proof, fd, false, #none),
+    // Numerics & Approximation (3).
+    lf("approx", #numerics, fe, false, #none),
+    lf("checked", #numerics, fe, false, #none),
+    lf("exactEmulate", #numerics, fe, false, #none),
+  ]
+}
+
+/// Builds the 11 Effects & Runtime language-defined fact descriptors.
+///
+/// ## Returns
+/// 11-element `[LangFactDef]` array (`log`..`concurrency`).
+local facts_effects() -> [LangFactDef] {
+  tv = facet_target_value();
+  tf = facet_target_function();
+  te = facet_target_eval();
+  tp = facet_target_port();
+  td = facet_target_decl();
+  fe = facet_target_union(tf, te);
+  pe = facet_target_union(tp, te);
+  ep = facet_target_union(te, tp);
+  fp = facet_target_union(tf, tp);
+  pv = facet_target_union(tp, tv);
+  [
+    // Effects & Runtime (11).
+    lf("log", #effects, pe, false, #none),
+    lf("nonblocking", #effects, fp, false, #none),
+    lf("timeout", #effects, u3(te, tf, tp), false, "timeout"),
+    lf("durable", #effects, pv, false, #none),
+    lf("target", #effects, u3(tf, te, td), false, #none),
+    lf("require", #effects, facet_target_all(), false, #none),
+    lf("thread", #effects, fe, false, #none),
+    lf("after", #effects, ep, false, #none),
+    lf("retry", #effects, ep, false, #none),
+    lf("recovery", #effects, u3(tf, te, tp), false, #none),
+    lf("concurrency", #effects, fe, false, #none),
+  ]
+}
+
+/// Returns the canonical table of all 34 language-defined facts (`design/04-04 §2.4`).
+///
+/// Mirrors Rust `language_defined_facts()` verbatim.
+///
+/// ## Returns
+/// 34-element `[LangFactDef]` array.
+language_defined_facts() -> [LangFactDef] {
+  g1 = facts_trust_build();
+  g2 = append_lfs(g1, facts_proof_numerics());
+  append_lfs(g2, facts_effects())
+}

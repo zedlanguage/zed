@@ -1,0 +1,357 @@
+//! Canonical compile-time [FacetArg] values with exact total ordering, structural equality, display
+//! formatting, and injective framed BLAKE3 hashing.
+//!
+//! Mirrors `FacetArg` in `crates/zed-types/src/facet.rs` 1-to-1, preserving exact tag bytes `0..=7` and
+//! iterative LIFO stack order in [facet_arg_write_hash].
+
+import hash.hasher.{FramedHasher};
+
+import types.core_rt.fmt_num.{bool_to_str, int_to_str, join_strs};
+
+/// One `(key, val)` field entry inside a `#named` [FacetArg].
+///
+/// ## Fields
+/// - [key]: canonical field name.
+/// - [val]: field argument value.
+struct FacetNamedField { key: Utf8String, val: FacetArg }
+
+/// Canonical compile-time facet argument value for equality, ordering, hashing, and `without`.
+///
+/// ## Variants
+/// - [#unit]: no argument / unit `()`.
+/// - [#bool]: boolean literal argument.
+/// - [#int]: signed 64-bit integer literal argument.
+/// - [#atom]: interned/named atom literal (without leading `#`).
+/// - [#str]: string literal argument (e.g., `"m/s"` or C export symbol `"zed_add"`).
+/// - [#latticeElem]: dense lattice element index (`u16`) in the owning facet's lattice.
+/// - [#list]: ordered argument list.
+/// - [#named]: named argument tuple sorted canonically by field name.
+type FacetArg = #unit
+  | #bool(bool)
+  | #int(int)
+  | #atom(Utf8String)
+  | #str(Utf8String)
+  | #latticeElem(int)
+  | #list([FacetArg])
+  | #named([FacetNamedField]);
+
+/// Result of popping the top element off an iterative [FacetArg] traversal stack.
+///
+/// ## Fields
+/// - [rest]: remaining stack prefix with top removed.
+/// - [top]: popped [FacetArg].
+local struct ArgPop { rest: [FacetArg], top: FacetArg }
+
+/// Result of pushing reversed `#named` entries while hashing keys into `FramedHasher`.
+///
+/// ## Fields
+/// - [h]: updated `FramedHasher` after writing keys in reverse order.
+/// - [stack]: stack with field values pushed in reverse order.
+local struct NamedPushOut { h: FramedHasher, stack: [FacetArg] }
+
+/// Returns the canonical variant discriminant (`0..=7`) of [a] matching Rust `Ord` and hashing.
+///
+/// ## Params
+/// - [a]: facet argument value.
+///
+/// ## Returns
+/// Tag in `[0, 7]`.
+facet_arg_tag(a: FacetArg) -> int[0..=7] {
+  match a {
+    #unit -> 0,
+    #bool(_) -> 1,
+    #int(_) -> 2,
+    #atom(_) -> 3,
+    #str(_) -> 4,
+    #latticeElem(_) -> 5,
+    #list(_) -> 6,
+    #named(_) -> 7,
+  }
+}
+
+/// Lexicographically compares two `Utf8String` values (`-1`, `0`, or `1`).
+///
+/// ## Params
+/// - [a]: first string.
+/// - [b]: second string.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+local str_cmp(a: Utf8String, b: Utf8String) -> int {
+  if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+/// Compares two integers (`-1`, `0`, or `1`).
+///
+/// ## Params
+/// - [a]: first integer.
+/// - [b]: second integer.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+local int_cmp(a: int, b: int) -> int {
+  if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+/// Compares two booleans (`false < true`), returning `-1`, `0`, or `1`.
+///
+/// ## Params
+/// - [a]: first boolean.
+/// - [b]: second boolean.
+///
+/// ## Returns
+/// `-1`, `0`, or `1`.
+local bool_cmp(a: bool, b: bool) -> int {
+  if a == b { 0 } else if b { -1 } else { 1 }
+}
+
+/// Lexicographically compares two `[FacetArg]` lists element-by-element.
+///
+/// ## Params
+/// - [xs]: first argument list.
+/// - [ys]: second argument list.
+///
+/// ## Returns
+/// `-1` if `xs < ys`, `0` if equal, or `1` if `xs > ys`.
+local facet_arg_list_cmp(xs: [FacetArg], ys: [FacetArg]) -> int {
+  lim = min(xs.len, ys.len);
+  // Compare elements pairwise until the first differing index or shorter end.
+  ord = loop {
+    initial i = 0;
+    initial .res = 0;
+    while i < lim && res == 0;
+    ex = xs[i] else #outOfBounds -> #unit;
+    ey = ys[i] else #outOfBounds -> #unit;
+    i' = i + 1;
+    res' = facet_arg_cmp(ex, ey);
+  }.res;
+  if ord != 0 { ord } else { int_cmp(xs.len, ys.len) }
+}
+
+/// Lexicographically compares two `[FacetNamedField]` lists by `(key, val)`.
+///
+/// ## Params
+/// - [xs]: first named field list.
+/// - [ys]: second named field list.
+///
+/// ## Returns
+/// `-1` if `xs < ys`, `0` if equal, or `1` if `xs > ys`.
+local facet_arg_named_cmp(xs: [FacetNamedField], ys: [FacetNamedField]) -> int {
+  lim = min(xs.len, ys.len);
+  def_f = FacetNamedField(key: "", val: #unit);
+  // Compare each `(key, val)` pair lexicographically: key first, then value.
+  ord = loop {
+    initial i = 0;
+    initial .res = 0;
+    while i < lim && res == 0;
+    fx = xs[i] else #outOfBounds -> def_f;
+    fy = ys[i] else #outOfBounds -> def_f;
+    kc = str_cmp(fx.key, fy.key);
+    i' = i + 1;
+    res' = if kc != 0 { kc } else { facet_arg_cmp(fx.val, fy.val) };
+  }.res;
+  if ord != 0 { ord } else { int_cmp(xs.len, ys.len) }
+}
+
+/// Canonical total order on [FacetArg] matching Rust's derived `Ord` (`-1`, `0`, or `1`).
+///
+/// Orders first by variant discriminant `0..=7`, then lexicographically by payload.
+///
+/// ## Params
+/// - [a]: first facet argument.
+/// - [b]: second facet argument.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+facet_arg_cmp(a: FacetArg, b: FacetArg) -> int {
+  ta = facet_arg_tag(a);
+  tb = facet_arg_tag(b);
+  if ta != tb { int_cmp(ta, tb) } else {
+    match a {
+      #unit -> 0,
+      #bool(ba) -> match b { #bool(bb) -> bool_cmp(ba, bb), _ -> 0 },
+      #int(na) -> match b { #int(nb) -> int_cmp(na, nb), _ -> 0 },
+      #atom(sa) -> match b { #atom(sb) -> str_cmp(sa, sb), _ -> 0 },
+      #str(sa) -> match b { #str(sb) -> str_cmp(sa, sb), _ -> 0 },
+      #latticeElem(ea) -> match b { #latticeElem(eb) -> int_cmp(ea, eb), _ -> 0 },
+      #list(xs) -> match b { #list(ys) -> facet_arg_list_cmp(xs, ys), _ -> 0 },
+      #named(xs) -> match b { #named(ys) -> facet_arg_named_cmp(xs, ys), _ -> 0 },
+    }
+  }
+}
+
+/// Structural equality on [FacetArg] matching Rust's derived `PartialEq`/`Eq`.
+///
+/// ## Params
+/// - [a]: first facet argument.
+/// - [b]: second facet argument.
+///
+/// ## Returns
+/// `true` iff `facet_arg_cmp(a, b) == 0`.
+facet_arg_eq(a: FacetArg, b: FacetArg) -> bool {
+  facet_arg_cmp(a, b) == 0
+}
+
+/// Formats a [FacetArg] identically to Rust `Display for FacetArg`.
+///
+/// ## Params
+/// - [a]: facet argument value.
+///
+/// ## Returns
+/// Canonical surface display string (e.g., `"()"`, `"#clean"`, `"\"m/s\""`, `"[1, 2]"`).
+facet_arg_display(a: FacetArg) -> Utf8String {
+  match a {
+    #unit -> "()",
+    #bool(b) -> bool_to_str(b),
+    #int(n) -> int_to_str(n),
+    #atom(s) -> "#" ++ s,
+    #str(s) -> "\"" ++ s ++ "\"",
+    #latticeElem(e) -> "e" ++ int_to_str(e),
+    #list(xs) -> {
+      // Display each list element recursively, in order.
+      parts = loop {
+        initial i = 0;
+        initial .out: [Utf8String] = [];
+        while i < xs.len;
+        el = xs[i] else #outOfBounds -> #unit;
+        i' = i + 1;
+        out' = out.push(facet_arg_display(el));
+      }.out;
+      "[" ++ join_strs(parts, ", ") ++ "]"
+    },
+    #named(fs) -> {
+      def_f = FacetNamedField(key: "", val: #unit);
+      // Display each field as `key: value`, in order.
+      parts = loop {
+        initial i = 0;
+        initial .out: [Utf8String] = [];
+        while i < fs.len;
+        f = fs[i] else #outOfBounds -> def_f;
+        i' = i + 1;
+        out' = out.push(f.key ++ ": " ++ facet_arg_display(f.val));
+      }.out;
+      "(" ++ join_strs(parts, ", ") ++ ")"
+    },
+  }
+}
+
+/// Pops the top element off a non-empty `[FacetArg]` traversal stack.
+///
+/// ## Params
+/// - [stack]: non-empty argument stack.
+///
+/// ## Returns
+/// [ArgPop] containing the prefix slice and popped element.
+local arg_pop(stack: [FacetArg]) -> ArgPop {
+  // Built-in `pop` is O(1): it returns the stack without its top element, and that element.
+  match stack.pop() { #empty -> ArgPop(rest: [], top: #unit), (rest, top) -> ArgPop(rest:, top:) }
+}
+
+/// Pushes elements of [items] onto [stack] in reverse order so LIFO popping visits forward.
+///
+/// ## Params
+/// - [stack]: active traversal stack.
+/// - [items]: list elements to push in reverse.
+///
+/// ## Returns
+/// Extended traversal stack.
+local push_list_rev(stack: [FacetArg], items: [FacetArg]) -> [FacetArg] {
+  // Push the items last to first, so the first item is popped and hashed first.
+  loop {
+    initial i = items.len;
+    initial .st = stack;
+    while i > 0;
+    idx = i - 1;
+    el = items[idx] else #outOfBounds -> #unit;
+    i' = idx;
+    st' = st.push(el);
+  }.st
+}
+
+/// Writes `#named` keys in reverse order into [h] and pushes values in reverse onto [stack].
+///
+/// Matches Rust `FacetArg::write_hash` (`crates/zed-types/src/facet.rs:344-351`) byte-for-byte.
+///
+/// ## Params
+/// - [h]: active `FramedHasher` after writing tag `7` and `u64` length.
+/// - [stack]: active traversal stack.
+/// - [fields]: named field entries.
+///
+/// ## Returns
+/// [NamedPushOut] with updated hasher and stack.
+local push_named_rev(h: FramedHasher, stack: [FacetArg], fields: [FacetNamedField]) -> NamedPushOut {
+  def_f = FacetNamedField(key: "", val: #unit);
+  // Walk the fields last to first, hashing each key now and pushing its value; this is the Rust order.
+  st = loop {
+    initial i = fields.len;
+    initial .cur_h = h;
+    initial .cur_st = stack;
+    while i > 0;
+    idx = i - 1;
+    f = fields[idx] else #outOfBounds -> def_f;
+    i' = idx;
+    cur_h' = cur_h.write_str(f.key);
+    cur_st' = cur_st.push(f.val);
+  };
+  NamedPushOut(h: st.cur_h, stack: st.cur_st)
+}
+
+/// Writes [a] into a length-framed `FramedHasher` injectively without recursion.
+///
+/// Preserves the exact tag bytes `0..=7` and iterative stack order of Rust `FacetArg::write_hash`
+/// (`crates/zed-types/src/facet.rs:312-354`).
+///
+/// ## Params
+/// - [a]: facet argument to hash.
+/// - [h]: active `FramedHasher`.
+///
+/// ## Returns
+/// Updated `FramedHasher`.
+facet_arg_write_hash(a: FacetArg, h: FramedHasher) -> FramedHasher {
+  // Pre-order walk with an explicit stack: hash each node's tag and payload, then push its children.
+  loop {
+    initial .cur_h = h;
+    initial stack: [FacetArg] = [a];
+    while stack.len > 0;
+    popped = arg_pop(stack);
+    match popped.top {
+      #unit -> {
+        cur_h' = cur_h.write_tag(0);
+        stack' = popped.rest;
+      },
+      #bool(b) -> {
+        cur_h' = cur_h.write_tag(1).write_bool(b);
+        stack' = popped.rest;
+      },
+      #int(n) -> {
+        cur_h' = cur_h.write_tag(2).write_i64(n);
+        stack' = popped.rest;
+      },
+      #atom(s) -> {
+        cur_h' = cur_h.write_tag(3).write_str(s);
+        stack' = popped.rest;
+      },
+      #str(s) -> {
+        cur_h' = cur_h.write_tag(4).write_str(s);
+        stack' = popped.rest;
+      },
+      #latticeElem(e) -> {
+        cur_h' = cur_h.write_tag(5).write_u32(e);
+        stack' = popped.rest;
+      },
+      // A list hashes its length here; its items follow as they are popped.
+      #list(items) -> {
+        h1 = cur_h.write_tag(6).write_u64(items.len);
+        cur_h' = h1;
+        stack' = push_list_rev(popped.rest, items);
+      },
+      // Named fields hash their count and all keys here; their values follow as they are popped.
+      #named(fields) -> {
+        h1 = cur_h.write_tag(7).write_u64(fields.len);
+        out = push_named_rev(h1, popped.rest, fields);
+        cur_h' = out.h;
+        stack' = out.stack;
+      },
+    };
+  }.cur_h
+}

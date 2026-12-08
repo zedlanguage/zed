@@ -1,0 +1,473 @@
+//! $O((P + N) \log(P + N))$ batch finite-element coverage for `types.int_set_index`:
+//! - Small-LCM prefix bitset table for dense/small-modulus families over arbitrary spans.
+//! - Arithmetic-progression `int_egcd` index stepping for wide uniform grids.
+//! - Span-adaptive general residue/element filtering with endpoint early-exit.
+//!
+//! Mirrors `crates/zed-types/src/int_set_cover.rs` 1-to-1 (with the bounded sweep-line living in
+//! `types.int_set_cover_sweep` so every file stays `<= 450` LOC).
+
+import domains.core_num.{floor_div, int_egcd, lcm_checked, rem_positive};
+
+import types.int_set_cover_sweep.{ModResidues, SpanCongEntry, bounded_sweep_covers_all};
+
+/// Outcome of collapsing a small-LCM prefix of `unbounded_by_mod` into a bitset table.
+/// ## Fields
+/// - [rem]: surviving uncovered integers after small-LCM filtering.
+/// - [next_mod_idx]: index of the first modulus not folded into the prefix table.
+local struct LcmPrefixOut { rem: [int], next_mod_idx: int }
+
+/// Prefix-search summary selecting the widest budget-compliant small-LCM prefix.
+/// ## Fields
+/// - [prefix_len]: number of leading moduli collapsed (`0` or `>= 1`).
+/// - [final_lcm]: exact combined LCM of the chosen prefix.
+local struct LcmChoice { prefix_len: int, final_lcm: int }
+
+/// Mutable alive-mask state threaded across AP congruence elimination passes.
+/// ## Fields
+/// - [alive]: boolean mask parallel to `sorted` (`true` = still uncovered).
+/// - [alive_count]: number of `true` slots remaining in [alive].
+local struct ApAliveState { alive: [bool], alive_count: int }
+
+/// Perceus-unique (`RC=1`) boolean slot update without self-aliasing fallback.
+/// ## Params
+/// - [xs]: owned boolean array.
+/// - [i]: target index.
+/// - [v]: replacement boolean.
+/// ## Returns
+/// Updated boolean array.
+local set_bool(xs: [bool], i: int, v: bool) -> [bool] = if i >= 0 && i < xs.len {
+  xs.set(i, v) else #outOfBounds -> []
+} else { xs };
+
+/// Builds a boolean array of length [n] filled with [val].
+/// ## Params
+/// - [n]: array length.
+/// - [val]: initial element value.
+/// ## Returns
+/// `[bool]` of length `max(0, n)`.
+local repeat_bool(n: int, val: bool) -> [bool] {
+  // Append `val` once per iteration until the list holds `n` entries.
+  loop {
+    initial i = 0;
+    initial .out: [bool] = [];
+    while i < n;
+    i' = i + 1;
+    out' = out.push(val);
+  }.out
+}
+
+/// Checks whether total bitset marking work across `mods[0..=end_idx]` fits within [budget].
+/// ## Params
+/// - [mods]: unbounded modulus groups.
+/// - [end_idx]: inclusive prefix end index.
+/// - [next_lcm]: candidate combined LCM.
+/// - [budget]: maximum allowed marking operations.
+/// ## Returns
+/// `true` iff $\sum_{i \le \text{end\_idx}} |R_i| \cdot (\text{next\_lcm} / m_i) \le \text{budget}$.
+local lcm_mark_work_fits(mods: [ModResidues], end_idx: int, next_lcm: int, budget: int) -> bool {
+  def_m = ModResidues(modulus: 1, residues: Map());
+  // Accumulate the marking work `|residues| * (next_lcm / modulus)` over moduli `0..=end_idx`; stop once it
+  // exceeds `budget`.
+  loop {
+    initial i = 0;
+    initial work = 0;
+    initial .fits = true;
+    while i <= end_idx && fits;
+    mr = mods[i] else #outOfBounds -> def_m;
+    mi = max(mr.modulus, 1);
+    nw = work + mr.residues.len() * (next_lcm div mi);
+    i' = i + 1;
+    work' = nw;
+    fits' = nw <= budget;
+  }.fits
+}
+
+/// Chooses the longest prefix of `unbounded_by_mod` whose LCM and mark work stay within [budget].
+/// ## Params
+/// - [mods]: unbounded modulus groups.
+/// - [budget]: work and table-size cap.
+/// ## Returns
+/// [LcmChoice] with `(prefix_len, final_lcm)`.
+local choose_small_lcm_prefix(mods: [ModResidues], budget: int) -> LcmChoice {
+  def_m = ModResidues(modulus: 1, residues: Map());
+  st = loop {
+    initial idx = 0;
+    initial lcm = 1;
+    initial .prefix_len = 0;
+    initial .final_lcm = 1;
+    while idx < mods.len;
+    mr = mods[idx] else #outOfBounds -> def_m;
+    // Cap LCM bit-length at 32 bits and size/work at `budget`.
+    match lcm_checked(lcm, mr.modulus, 32) {
+      #modulusOverflow -> {
+        break;
+      },
+      next -> if next <= 0 || next > budget || !lcm_mark_work_fits(mods, idx, next, budget) {
+        break;
+      } else {
+        lcm' = next;
+        final_lcm' = next;
+        prefix_len' = idx + 1;
+        idx' = idx + 1;
+      },
+    };
+  };
+  LcmChoice(prefix_len: st.prefix_len, final_lcm: st.final_lcm)
+}
+
+/// Marks every covered residue class of `mods[0..prefix_len]` in a `final_lcm` bitset table.
+/// ## Params
+/// - [mods]: unbounded modulus groups.
+/// - [prefix_len]: number of leading groups to fold.
+/// - [final_lcm]: exact table period.
+/// ## Returns
+/// Boolean lookup table of length [final_lcm].
+local build_lcm_table(mods: [ModResidues], prefix_len: int, final_lcm: int) -> [bool] {
+  def_m = ModResidues(modulus: 1, residues: Map());
+  // Mark every residue class of each prefix modulus in one table of size `final_lcm` (`true` = covered).
+  loop {
+    initial i = 0;
+    initial .tbl = repeat_bool(final_lcm, false);
+    while i < prefix_len;
+    mr = mods[i] else #outOfBounds -> def_m;
+    m_step = max(mr.modulus, 1);
+    rkeys = mr.residues.keys();
+    tbl' = loop {
+      initial j = 0;
+      initial .t = tbl;
+      while j < rkeys.len;
+      r = rkeys[j] else #outOfBounds -> final_lcm;
+      // Stride `pos = r, r + m_step, ... < final_lcm` marking each slot covered.
+      t' = loop {
+        initial pos = r;
+        initial .t2 = t;
+        while pos < final_lcm;
+        pos' = pos + m_step;
+        t2' = set_bool(t2, pos, true);
+      }.t2;
+      j' = j + 1;
+    }.t;
+    i' = i + 1;
+  }.tbl
+}
+
+/// Collapses a small-LCM prefix of [unbounded_by_mod] into an $O(1)$-lookup bitset table.
+/// ## Params
+/// - [uncovered]: sorted uncovered elements.
+/// - [unbounded_by_mod]: unbounded modulus groups.
+/// - [budget]: work and table-size cap.
+/// ## Returns
+/// `LcmPrefixOut` holding remaining elements and the next unprocessed modulus index.
+apply_small_lcm_prefix(uncovered: [int], unbounded_by_mod: [ModResidues], budget: int) -> LcmPrefixOut {
+  choice = choose_small_lcm_prefix(unbounded_by_mod, budget);
+  if choice.prefix_len < 2 { LcmPrefixOut(rem: uncovered, next_mod_idx: 0) } else {
+    tbl = build_lcm_table(unbounded_by_mod, choice.prefix_len, choice.final_lcm);
+    // Filter uncovered elements against the precomputed period table in O(P).
+    rem = loop {
+      initial i = 0;
+      initial .acc: [int] = [];
+      while i < uncovered.len;
+      x = uncovered[i] else #outOfBounds -> 0;
+      r = rem_positive(x, choice.final_lcm) else #nonPositiveModulus -> -1;
+      covered = r >= 0 && (tbl[r] else #outOfBounds -> false);
+      i' = i + 1;
+      acc' = if covered { acc } else { acc.push(x) };
+    }.acc;
+    LcmPrefixOut(rem:, next_mod_idx: choice.prefix_len)
+  }
+}
+
+/// Detects whether [sorted] (`len >= 3`) forms a uniform arithmetic progression $x_0 + k \cdot d$.
+/// ## Params
+/// - [sorted]: strictly ascending integer array.
+/// ## Returns
+/// Common step $d$ if uniform AP with `len >= 3`, otherwise `#none`.
+detect_arithmetic_progression(sorted: [int]) -> int | #none {
+  if sorted.len < 3 { #none } else {
+    a0 = sorted[0] else #outOfBounds -> 0;
+    a1 = sorted[1] else #outOfBounds -> 0;
+    step = a1 - a0;
+    // The list is an arithmetic progression iff every consecutive difference equals `step`.
+    is_ap = loop {
+      initial i = 2;
+      initial .ok = true;
+      while i < sorted.len && ok;
+      prev = sorted[i - 1] else #outOfBounds -> 0;
+      cur = sorted[i] else #outOfBounds -> 0;
+      i' = i + 1;
+      ok' = cur - prev == step;
+    }.ok;
+    if is_ap { step } else { #none }
+  }
+}
+
+/// Eliminates AP indices covered by `(m, residues)` using exact `int_egcd(step, m)` stepping.
+/// ## Params
+/// - [x0]: first progression element.
+/// - [n]: progression length.
+/// - [g]: $\gcd(\text{step}, m)$.
+/// - [s]: Bézout coefficient satisfying $\text{step} \cdot s \equiv g \pmod m$.
+/// - [idx_step]: index stride $m / g$.
+/// - [rkeys]: residue list for `m`.
+/// - [st]: current [ApAliveState].
+/// ## Returns
+/// Updated [ApAliveState].
+local step_ap_residues(
+  x0: int,
+  n: int,
+  g: int,
+  s: int,
+  idx_step: int,
+  rkeys: [int],
+  st: ApAliveState,
+) -> ApAliveState {
+  // For each covered residue `r`, clear every alive index `k` with `x0 + k * step == r (mod m)`.
+  out = loop {
+    initial j = 0;
+    initial .al = st.alive;
+    initial .cnt = st.alive_count;
+    // Stop early once no progression element is left alive.
+    while j < rkeys.len && cnt > 0;
+    r = rkeys[j] else #outOfBounds -> 0;
+    diff = r - x0;
+    rem_g = rem_positive(diff, g) else #nonPositiveModulus -> 1;
+    if rem_g == 0 {
+      // Solve `k * step == r - x0 (mod m)` -> `k0 = ((diff / g) * s) mod (m / g)`.
+      q = floor_div(diff, g) else #divByZero -> 0;
+      k0 = rem_positive(q * s, idx_step) else #nonPositiveModulus -> n;
+      // Solutions form the index progression `k0, k0 + idx_step, ...`; clear and count each alive one.
+      inner = loop {
+        initial k = k0;
+        initial .a2 = al;
+        initial .c2 = cnt;
+        while k < n;
+        was_alive = a2[k] else #outOfBounds -> false;
+        k' = k + idx_step;
+        if was_alive {
+          a2' = set_bool(a2, k, false);
+          c2' = c2 - 1;
+        };
+      };
+      al' = inner.a2;
+      cnt' = inner.c2;
+    };
+    j' = j + 1;
+  };
+  ApAliveState(alive: out.al, alive_count: out.cnt)
+}
+
+/// Scans surviving AP elements directly when residue stepping exceeds `alive_count`.
+/// ## Params
+/// - [sorted]: AP elements.
+/// - `m`: strictly positive modulus.
+/// - [residues]: residue lookup map for `m`.
+/// - [st]: current [ApAliveState].
+/// ## Returns
+/// Updated [ApAliveState].
+local scan_ap_alive(sorted: [int], m: int, residues: Map(int, bool), st: ApAliveState) -> ApAliveState {
+  // Direct scan: clear each alive element whose residue modulo `m` is covered.
+  out = loop {
+    initial idx = 0;
+    initial .al = st.alive;
+    initial .cnt = st.alive_count;
+    while idx < sorted.len && cnt > 0;
+    if al[idx] else #outOfBounds -> false {
+      x = sorted[idx] else #outOfBounds -> 0;
+      r = rem_positive(x, m) else #nonPositiveModulus -> -1;
+      if residues.contains(r) {
+        al' = set_bool(al, idx, false);
+        cnt' = cnt - 1;
+      };
+    };
+    idx' = idx + 1;
+  };
+  ApAliveState(alive: out.al, alive_count: out.cnt)
+}
+
+/// Filters an arithmetic progression [sorted] (common difference [step]) by [moduli] using adaptive
+/// `int_egcd` index stepping vs element scanning.
+/// ## Params
+/// - [sorted]: strictly ascending arithmetic progression.
+/// - [step]: constant difference $x_{k+1} - x_k > 0$.
+/// - [moduli]: remaining unbounded modulus groups.
+/// ## Returns
+/// Surviving uncovered elements in ascending order.
+filter_ap_by_moduli(sorted: [int], step: int, moduli: [ModResidues]) -> [int] {
+  n = sorted.len;
+  x0 = sorted[0] else #outOfBounds -> 0;
+  def_m = ModResidues(modulus: 1, residues: Map());
+  // Apply the moduli in order, keeping the mask of progression elements not yet covered.
+  st = loop {
+    initial i = 0;
+    initial .cur = ApAliveState(alive: repeat_bool(n, true), alive_count: n);
+    // Stop as soon as every element is covered.
+    while i < moduli.len && cur.alive_count > 0;
+    mr = moduli[i] else #outOfBounds -> def_m;
+    eg = int_egcd(step, mr.modulus);
+    idx_step = floor_div(mr.modulus, eg.g) else #divByZero -> 1;
+    steps_per_res = (floor_div(n, idx_step) else #divByZero -> 0) + 1;
+    rkeys = mr.residues.keys();
+    // Choose int_egcd residue stepping when its worst-case work <= surviving alive count.
+    next_st = if steps_per_res * rkeys.len <= cur.alive_count {
+      step_ap_residues(x0, n, eg.g, eg.x, idx_step, rkeys, cur)
+    } else { scan_ap_alive(sorted, mr.modulus, mr.residues, cur) };
+    i' = i + 1;
+    cur' = next_st;
+  }.cur;
+  if st.alive_count == 0 { [] } else {
+    // Collect the surviving (still alive) elements in their original sorted order.
+    loop {
+      initial i = 0;
+      initial .out: [int] = [];
+      while i < n;
+      i' = i + 1;
+      out' = if st.alive[i] else #outOfBounds -> false { out.push(sorted[i] else #outOfBounds -> 0) } else {
+        out
+      };
+    }.out
+  }
+}
+
+/// Filters general non-AP sorted elements [sorted] against [moduli] by choosing per-modulus between residue
+/// stepping across `[x_min, x_max]` and direct filtering.
+/// ## Params
+/// - [sorted]: non-empty strictly ascending elements.
+/// - [moduli]: remaining unbounded modulus groups.
+/// ## Returns
+/// Surviving uncovered elements in ascending order.
+filter_general_by_moduli(sorted: [int], moduli: [ModResidues]) -> [int] {
+  n = sorted.len;
+  x_min = sorted[0] else #outOfBounds -> 0;
+  x_max = sorted[n - 1] else #outOfBounds -> 0;
+  span_width = x_max - x_min;
+  def_m = ModResidues(modulus: 1, residues: Map());
+  // Start with every input point uncovered.
+  init_rem = loop {
+    initial i = 0;
+    initial .mp: Map(int, bool) = Map();
+    while i < n;
+    i' = i + 1;
+    mp' = mp.set(sorted[i] else #outOfBounds -> 0, true);
+  }.mp;
+  // Remove covered points one modulus at a time, using the cheaper of the two strategies below.
+  final_rem = loop {
+    initial i = 0;
+    initial .rem = init_rem;
+    while i < moduli.len && rem.len() > 0;
+    mr = moduli[i] else #outOfBounds -> def_m;
+    steps_per_res = (floor_div(span_width, mr.modulus) else #divByZero -> 0) + 1;
+    rkeys = mr.residues.keys();
+    next_rem = if steps_per_res * rkeys.len <= rem.len() {
+      // Enumerate covered progression candidates in `[x_min, x_max]` and remove from `rem`.
+      loop {
+        initial j = 0;
+        initial .rm = rem;
+        while j < rkeys.len;
+        r = rkeys[j] else #outOfBounds -> 0;
+        off = rem_positive(r - x_min, mr.modulus) else #nonPositiveModulus -> 0;
+        // Remove `x_min + off, x_min + off + modulus, ...` up to `x_max`.
+        rm' = loop {
+          initial cand = x_min + off;
+          initial .rm2 = rm;
+          while cand <= x_max;
+          cand' = cand + mr.modulus;
+          rm2' = rm2.remove(cand);
+        }.rm2;
+        j' = j + 1;
+      }.rm
+    } else {
+      // Retain elements of `rem` whose residue modulo `mr.modulus` is not covered.
+      ks = rem.keys();
+      loop {
+        initial j = 0;
+        initial .kept: Map(int, bool) = Map();
+        while j < ks.len;
+        x = ks[j] else #outOfBounds -> 0;
+        r = rem_positive(x, mr.modulus) else #nonPositiveModulus -> -1;
+        j' = j + 1;
+        kept' = if mr.residues.contains(r) { kept } else { kept.set(x, true) };
+      }.kept
+    };
+    i' = i + 1;
+    rem' = next_rem;
+  }.rem;
+  if final_rem.len() == 0 { [] } else {
+    // Keep the input points that no modulus covered, in sorted order.
+    loop {
+      initial i = 0;
+      initial .out: [int] = [];
+      while i < n;
+      x = sorted[i] else #outOfBounds -> 0;
+      i' = i + 1;
+      out' = if final_rem.contains(x) { out.push(x) } else { out };
+    }.out
+  }
+}
+
+/// Checks whether a single point [x] is covered by any modulus group in [moduli].
+/// ## Params
+/// - [x]: query integer.
+/// - [moduli]: unbounded modulus groups.
+/// ## Returns
+/// `true` iff some `(m, residues)` contains `x mod m`.
+point_covered_by_mods(x: int, moduli: [ModResidues]) -> bool {
+  def_m = ModResidues(modulus: 1, residues: Map());
+  // `x` is covered iff its residue modulo some modulus is a covered residue.
+  loop {
+    initial i = 0;
+    initial .hit = false;
+    while i < moduli.len && !hit;
+    mr = moduli[i] else #outOfBounds -> def_m;
+    r = rem_positive(x, mr.modulus) else #nonPositiveModulus -> -1;
+    i' = i + 1;
+    hit' = mr.residues.contains(r);
+  }.hit
+}
+
+/// Evaluates whether every sorted, deduplicated integer in [uncovered] is covered by either
+/// [unbounded_by_mod] or pre-sorted [bounded_entries] without quadratic cliffs.
+/// ## Params
+/// - [uncovered]: strictly ascending integers to check.
+/// - [unbounded_by_mod]: unbounded negative modulus groups sorted by density.
+/// - [bounded_entries]: bounded negative spans sorted ascending by `span.lo`.
+/// ## Returns
+/// `true` iff every element in [uncovered] is covered.
+covers_all_sorted_indexed(
+  uncovered: [int],
+  unbounded_by_mod: [ModResidues],
+  bounded_entries: [SpanCongEntry],
+) -> bool {
+  if uncovered.len == 0 { true } else if unbounded_by_mod.len == 0 {
+    bounded_sweep_covers_all(uncovered, bounded_entries)
+  } else {
+    // Step 1: Collapse small-LCM prefix into an O(1)-lookup bitset table.
+    budget = max(4096, 4 * (uncovered.len + unbounded_by_mod.len));
+    pref = apply_small_lcm_prefix(uncovered, unbounded_by_mod, budget);
+    if pref.rem.len == 0 { true } else {
+      tail_mods = unbounded_by_mod.slice(pref.next_mod_idx, unbounded_by_mod.len);
+      if tail_mods.len == 0 { bounded_sweep_covers_all(pref.rem, bounded_entries) } else {
+        // Step 2: Uniform arithmetic progression fast path via int_egcd index stepping.
+        match detect_arithmetic_progression(pref.rem) {
+          #none -> {
+            // Step 3: Endpoint fast-fail when no bounded spans can rescue uncovered endpoints.
+            first_x = pref.rem[0] else #outOfBounds -> 0;
+            last_x = pref.rem[pref.rem.len - 1] else #outOfBounds -> 0;
+            if bounded_entries.len == 0
+              && pref.rem.len > 4
+              && tail_mods.len > 4
+              && (!point_covered_by_mods(first_x, tail_mods) || !point_covered_by_mods(last_x, tail_mods)) {
+              false
+            } else {
+              after_unb = filter_general_by_moduli(pref.rem, tail_mods);
+              after_unb.len == 0 || bounded_sweep_covers_all(after_unb, bounded_entries)
+            }
+          },
+          step -> {
+            after_ap = filter_ap_by_moduli(pref.rem, step, tail_mods);
+            after_ap.len == 0 || bounded_sweep_covers_all(after_ap, bounded_entries)
+          },
+        }
+      }
+    }
+  }
+}

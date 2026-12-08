@@ -1,0 +1,491 @@
+//! Hash-consed semantic type arena facade (`TypeArena`, `TypeId`, `TypeNode`).
+//!
+//! Mirrors `crates/zed-types/src/arena.rs` by exposing lifecycle, lookup, interning,
+//! scalar/atom/tuple/function/record/collection constructors, and runtime representation classification.
+//! Boolean algebra (`union`, `inter`, `diff`, `neg`) lives in `types.arena_ops`.
+
+import domains.congruence.{Congruence};
+
+import domains.finite_set.{FiniteSet};
+
+import domains.interval.{Interval};
+
+import domains.product.{IntDomain};
+
+import types.arena_ctors.{
+  arena_array,
+  arena_array_exact_len,
+  arena_array_len,
+  arena_atom,
+  arena_atom_any_payload,
+  arena_atom_payload,
+  arena_bounded_morphism,
+  arena_finite_range,
+  arena_float,
+  arena_func,
+  arena_int_congruence,
+  arena_int_domain,
+  arena_int_interval,
+  arena_int_set,
+  arena_int_singleton,
+  arena_map,
+  arena_morphism,
+  arena_range,
+  arena_set,
+  arena_tuple,
+};
+
+import types.arena_intern.{arena_intern, arena_new, arena_try_intern, arena_with_max_nodes};
+
+import types.arena_node.{
+  ArenaId,
+  ArenaIdRes,
+  RecordField,
+  TypeArena,
+  TypeId,
+  TypeNode,
+  arena_bool_lit,
+  arena_carriers,
+  arena_check_capacity,
+  arena_full_carriers,
+  arena_get,
+  arena_has_overflowed,
+  arena_is_empty,
+  arena_len,
+  arena_unfolded_mu,
+};
+
+import types.arena_ops_inter.{arena_closed_record, arena_record};
+
+import types.carrier.{CarrierMask};
+
+import types.error.{TypeRefusal};
+
+import types.float_domain.{FloatDomain};
+
+/// Creates a fresh `TypeArena` pre-populated with all 16 canonical builtin handles.
+///
+/// ## Returns
+/// Initialized `TypeArena` with default capacity `u32::MAX`.
+ty_arena_new() -> TypeArena {
+  arena_new()
+}
+
+/// Creates a fresh `TypeArena` capped at [max_nodes] nodes.
+///
+/// ## Params
+/// - [max_nodes]: maximum node count before returning capacity overflow.
+///
+/// ## Returns
+/// Initialized bounded `TypeArena`.
+ty_arena_with_max_nodes(max_nodes: int) -> TypeArena {
+  arena_with_max_nodes(max_nodes)
+}
+
+/// Returns the number of interned nodes stored in [arena].
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+///
+/// ## Returns
+/// Total interned node count.
+ty_arena_len(arena: TypeArena) -> int {
+  arena_len(arena)
+}
+
+/// Returns `true` when [arena] contains zero nodes.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+///
+/// ## Returns
+/// `true` iff `arena.nodes.len == 0`.
+ty_arena_is_empty(arena: TypeArena) -> bool {
+  arena_is_empty(arena)
+}
+
+/// Fetches the canonical `TypeNode` for [id], or `#none` when out of range.
+///
+/// ## Params
+/// - [arena]: owning `TypeArena`.
+/// - [id]: handle to look up.
+///
+/// ## Returns
+/// Stored `TypeNode` or `#none`.
+ty_arena_get(arena: TypeArena, id: TypeId) -> TypeNode | #none {
+  arena_get(arena, id)
+}
+
+/// Returns the over-approximate `CarrierMask` cached for [id].
+///
+/// ## Params
+/// - [arena]: owning `TypeArena`.
+/// - [id]: target handle.
+///
+/// ## Returns
+/// Cached `CarrierMask`.
+ty_arena_carriers(arena: TypeArena, id: TypeId) -> CarrierMask {
+  arena_carriers(arena, id)
+}
+
+/// Returns the exact full-coverage `CarrierMask` cached for [id].
+///
+/// ## Params
+/// - [arena]: owning `TypeArena`.
+/// - [id]: target handle.
+///
+/// ## Returns
+/// Cached full-coverage `CarrierMask`.
+ty_arena_full_carriers(arena: TypeArena, id: TypeId) -> CarrierMask {
+  arena_full_carriers(arena, id)
+}
+
+/// Returns the cached 1-step unfolding of closed contractive `#mu` handle [id].
+///
+/// ## Params
+/// - [arena]: owning `TypeArena`.
+/// - [id]: target handle.
+///
+/// ## Returns
+/// Unfolded `TypeId` or `#none`.
+ty_arena_unfolded_mu(arena: TypeArena, id: TypeId) -> TypeId | #none {
+  arena_unfolded_mu(arena, id)
+}
+
+/// Returns `true` if any interning operation has overflowed [arena]'s node budget.
+///
+/// ## Params
+/// - [arena]: owning `TypeArena`.
+///
+/// ## Returns
+/// Overflow flag.
+ty_arena_has_overflowed(arena: TypeArena) -> bool {
+  arena_has_overflowed(arena)
+}
+
+/// Checks whether [arena] has remained within its node budget.
+///
+/// ## Params
+/// - [arena]: owning `TypeArena`.
+///
+/// ## Returns
+/// `#ok` or `#err(TypeRefusal)`.
+ty_arena_check_capacity(arena: TypeArena) -> #ok | #err(TypeRefusal) {
+  arena_check_capacity(arena)
+}
+
+/// Fallibly interns [node] with empty/unit/double-negation canonicalization.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [node]: candidate `TypeNode`.
+///
+/// ## Returns
+/// `#ok(ArenaId)` or `#err(TypeRefusal)`.
+ty_try_intern(arena: TypeArena, node: TypeNode) -> ArenaIdRes {
+  arena_try_intern(arena, node)
+}
+
+/// Interns [node], marking `overflowed = true` and returning `never` on exhaustion.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [node]: candidate `TypeNode`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_intern(arena: TypeArena, node: TypeNode) -> ArenaId {
+  arena_intern(arena, node)
+}
+
+/// Returns the canonical boolean literal handle for [value].
+///
+/// ## Params
+/// - [arena]: owning `TypeArena`.
+/// - [value]: boolean literal.
+///
+/// ## Returns
+/// `arena.bool_true` or `arena.bool_false`.
+ty_bool_lit(arena: TypeArena, value: bool) -> TypeId {
+  arena_bool_lit(arena, value)
+}
+
+/// Interns a float domain or returns its builtin carrier when unconstrained.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [domain]: `FloatDomain`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_float(arena: TypeArena, domain: FloatDomain) -> ArenaId {
+  arena_float(arena, domain)
+}
+
+/// Interns a bare atom `#tag`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [tag]: symbol ID.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_atom(arena: TypeArena, tag: int) -> ArenaId {
+  arena_atom(arena, tag)
+}
+
+/// Interns a payload-carrying atom `#tag(payload)`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [tag]: symbol ID.
+/// - [payload]: payload `TypeId`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_atom_payload(arena: TypeArena, tag: int, payload: TypeId) -> ArenaId {
+  arena_atom_payload(arena, tag, payload)
+}
+
+/// Interns the universal payload atom `#tag(any)`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [tag]: symbol ID.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_atom_any_payload(arena: TypeArena, tag: int) -> ArenaId {
+  arena_atom_any_payload(arena, tag)
+}
+
+/// Interns a tuple type `(T0, T1, ...)`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [elems]: element handles.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_tuple(arena: TypeArena, elems: [TypeId]) -> ArenaId {
+  arena_tuple(arena, elems)
+}
+
+/// Interns a function type `(params...) -> ret`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [params]: parameter handles.
+/// - [ret]: return handle.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_func(arena: TypeArena, params: [TypeId], ret: TypeId) -> ArenaId {
+  arena_func(arena, params, ret)
+}
+
+/// Interns an open structural record type.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [fields]: field entries.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_record(arena: TypeArena, fields: [RecordField]) -> ArenaId {
+  arena_record(arena, fields)
+}
+
+/// Interns a closed structural record type.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [fields]: field entries.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_closed_record(arena: TypeArena, fields: [RecordField]) -> ArenaId {
+  arena_closed_record(arena, fields)
+}
+
+/// Interns a canonical integer domain.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [domain]: `IntDomain`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_int_domain(arena: TypeArena, domain: IntDomain) -> ArenaId {
+  arena_int_domain(arena, domain)
+}
+
+/// Interns an integer interval type.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [iv]: `Interval`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_int_interval(arena: TypeArena, iv: Interval) -> ArenaId {
+  arena_int_interval(arena, iv)
+}
+
+/// Interns a singleton integer type `{n}`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [n]: exact integer.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_int_singleton(arena: TypeArena, n: int) -> ArenaId {
+  arena_int_singleton(arena, n)
+}
+
+/// Interns a finite integer set type.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [set]: `FiniteSet`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_int_set(arena: TypeArena, set: FiniteSet) -> ArenaId {
+  arena_int_set(arena, set)
+}
+
+/// Interns a modular congruence integer type.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [cong]: `Congruence`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_int_congruence(arena: TypeArena, cong: Congruence) -> ArenaId {
+  arena_int_congruence(arena, cong)
+}
+
+/// Interns an unconstrained-length array type `[elem]`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [elem]: element handle.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_array(arena: TypeArena, elem: TypeId) -> ArenaId {
+  arena_array(arena, elem)
+}
+
+/// Interns a length-refined array type `[elem; len]`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [elem]: element handle.
+/// - [len]: length `IntDomain`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_array_len(arena: TypeArena, elem: TypeId, len: IntDomain) -> ArenaId {
+  arena_array_len(arena, elem, len)
+}
+
+/// Interns a fixed-length array type `[elem; n]`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [elem]: element handle.
+/// - [n]: exact length.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_array_exact_len(arena: TypeArena, elem: TypeId, n: int) -> ArenaId {
+  arena_array_exact_len(arena, elem, n)
+}
+
+/// Interns a set type `Set(elem)`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [elem]: element handle.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_set(arena: TypeArena, elem: TypeId) -> ArenaId {
+  arena_set(arena, elem)
+}
+
+/// Interns a partial map type `Map(key, val)`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [key]: key handle.
+/// - [val]: value handle.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_map(arena: TypeArena, key: TypeId, val: TypeId) -> ArenaId {
+  arena_map(arena, key, val)
+}
+
+/// Interns a morphism type `key -> val` or `key -?> val`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [key]: key handle.
+/// - [val]: value handle.
+/// - [partial]: `true` for partial morphism.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_morphism(arena: TypeArena, key: TypeId, val: TypeId, partial: bool) -> ArenaId {
+  arena_morphism(arena, key, val, partial)
+}
+
+/// Interns a bounded morphism type `(guarantee, permission, val, finite)`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [guarantee]: guaranteed key domain.
+/// - [permission]: permitted key domain.
+/// - [val]: codomain value type.
+/// - [finite]: `true` when key domain is guaranteed finite.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_bounded_morphism(
+  arena: TypeArena,
+  guarantee: TypeId,
+  permission: TypeId,
+  val: TypeId,
+  finite: bool,
+) -> ArenaId {
+  arena_bounded_morphism(arena, guarantee, permission, val, finite)
+}
+
+/// Interns a range type `Range(elem)`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [elem]: element handle.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_range(arena: TypeArena, elem: TypeId) -> ArenaId {
+  arena_range(arena, elem)
+}
+
+/// Interns a guaranteed-finite range type `FiniteRange(elem)`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [elem]: element handle.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+ty_finite_range(arena: TypeArena, elem: TypeId) -> ArenaId {
+  arena_finite_range(arena, elem)
+}

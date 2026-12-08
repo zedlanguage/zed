@@ -1,0 +1,124 @@
+//! Core semantic type representation, hash-consed type arena, scalar sets, structural records, failure-atom
+//! algebra, compile-time facet algebra, and fixed-point / quantization type descriptors. Mirrors the core
+//! half of `crates/zed-types/src/lib.rs`.
+//!
+//! Unifies all 27 Rust modules ported into pure `SyntaxMode::DotAssign` Zed:
+//! - Carriers & repr: `types.carrier`, `types.carrier_iter`
+//! - Refusals & `MuError`: `types.error`
+//! - Float total-order domains: `types.float_domain`, `types.float_domain_ops`
+//! - Integer sets & congruences: `types.int_set`, `types.int_set_pure`, `types.int_set_index`,
+//!   `types.int_set_cover`, `types.int_set_cong`, `types.int_set_diff`
+//! - Canonical `i64` interval sets: `types.interval_set`, `types.interval_set_arena`
+//! - Hash-consed `TypeArena`: `types.arena`, `types.arena_ops`, `types.arena_repr`, `types.arena_node`
+//! - Structural records: `types.record`, `types.record_ops`, `types.record_ops_with`,
+//!   `types.record_ops_fields`
+//! - Atom stripping & extraction: `types.atoms`
+//! - Facet algebra, lattices & registry: `types.facet` and `types.facet.*`
+//! - Fixed-point & quantization specs: `types.quant` and `types.quant.*`
+
+import domains.product.{IntDomain};
+
+import types.arena.{ty_arena_len, ty_arena_new};
+
+import types.arena_node.{TypeArena, TypeId};
+
+import types.arena_ops.{ty_diff, ty_inter, ty_neg, ty_union};
+
+import types.atoms.{atom_tags, extract_atoms, has_atoms, without_atom_tag, without_atoms};
+
+import types.carrier.{Carrier, CarrierMask, ValueRepr, carrier_count, carrier_mask_all};
+
+import types.error.{MuError, TypeRefusal, mu_error_display, refusal_display};
+
+import types.facet.{
+  FacetRegistry,
+  FacetSet,
+  facet_registry_with_prelude,
+  facet_set_new,
+  language_defined_facts,
+  prelude_facet_count,
+};
+
+import types.float_domain.{FloatDomain, FloatKind, float_domain_top};
+
+import types.float_domain_ops.{float_diff_is_empty, merge_float_domains};
+
+import types.int_set.{IntSpan, merge_int_spans};
+
+import types.int_set_diff.{int_diff_is_empty};
+
+import types.interval_set.{CanonicalIntervalSet, ClosedInterval, cis_from_intervals};
+
+import types.interval_set_arena.{extract_i64_interval_set, interval_set_to_type};
+
+import types.quant.{quant_all_elems, quant_max_fixed_total_bits};
+
+import types.record.{rec_closed, rec_guaranteed_fields, rec_open, rec_project_field, rec_with_fields};
+
+/// Summary counts proving every subsystem of the `zed-types` core port is linked and active.
+///
+/// ## Fields
+/// - [carrier_total]: total defined disjoint runtime value carriers (`18`).
+/// - [builtin_nodes]: pre-interned builtin node count in a fresh `TypeArena` (`16`).
+/// - [prelude_facets]: count of normative prelude facets (`24`).
+/// - [lang_facts]: count of language-defined facts (`34`).
+/// - [quant_elems]: count of canonical quantization element carriers (`17`).
+/// - [max_fixed_bits]: maximum supported fixed-point bit width (`128`).
+struct TypesCoreSummary {
+  carrier_total: int,
+  builtin_nodes: int,
+  prelude_facets: int,
+  lang_facts: int,
+  quant_elems: int,
+  max_fixed_bits: int,
+}
+
+/// Computes a live [TypesCoreSummary] exercising every core `zed-types` subsystem.
+///
+/// ## Returns
+/// Populated [TypesCoreSummary] reflecting canonical specification constants.
+types_core_summary() -> TypesCoreSummary {
+  arena = ty_arena_new();
+  // Touch every top-level facade surface so single-entry workspace checks link all 67 units.
+  _u = ty_union(arena, [arena.int_ty, arena.bool_ty]);
+  _i = ty_inter(_u.arena, [_u.id, _u.arena.int_ty]);
+  _d = ty_diff(_i.arena, _i.arena.bool_ty, _i.arena.bool_true);
+  _n = ty_neg(_d.arena, _d.id);
+  _a1 = without_atoms(_n.arena, _n.id);
+  _a2 = extract_atoms(_a1.arena, _a1.id);
+  _a3 = without_atom_tag(_a2.arena, _a2.id, 0);
+  _ah = has_atoms(_a3.arena, _a3.id);
+  _at = atom_tags(_a3.arena, _a3.id);
+  _ro = rec_open(_a3.arena, []);
+  _rc = rec_closed(_ro.arena, []);
+  _rp = rec_project_field(_rc.arena, _rc.id, 0);
+  _rw = rec_with_fields(_rp.arena, _rc.id, []);
+  _rg = rec_guaranteed_fields(_rw.arena, _rc.id);
+  _iv = cis_from_intervals([ClosedInterval(lo: 0, hi: 1)]);
+  _ivt = interval_set_to_type(_rg.arena, _iv);
+  _ive = extract_i64_interval_set(_ivt.arena, _ivt.id);
+  _fm = merge_float_domains(#f64, [float_domain_top(#f64)]);
+  _fd = float_diff_is_empty(_fm, [float_domain_top(#f64)]);
+  empty_sp: [IntSpan] = [];
+  _ms = merge_int_spans(empty_sp);
+  empty_doms: [IntDomain] = [];
+  _idiff = int_diff_is_empty(empty_doms, empty_doms);
+  _cm: CarrierMask = carrier_mask_all();
+  _c0: Carrier = #unit;
+  _vr: ValueRepr = #unboxedScalar;
+  _fk: FloatKind = #f64;
+  _fset: FacetSet = facet_set_new();
+  _freg: FacetRegistry = facet_registry_with_prelude();
+  _er = refusal_display(TypeRefusal(kind: #capacityOverflow, reason: "ok", repair_hint: "none"));
+  _me = mu_error_display(#nonContractive("ok"));
+  _tid: TypeId = arena.never;
+  _ar: TypeArena = arena;
+  TypesCoreSummary(
+    carrier_total: carrier_count(),
+    builtin_nodes: ty_arena_len(_ar),
+    prelude_facets: prelude_facet_count(),
+    lang_facts: language_defined_facts().len,
+    quant_elems: quant_all_elems().len,
+    max_fixed_bits: quant_max_fixed_total_bits(),
+  )
+}

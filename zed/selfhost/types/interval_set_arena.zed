@@ -1,0 +1,171 @@
+//! Arena extraction (`extract_i64_interval_set`) and lowering (`interval_set_to_type`) bridging `TypeArena`
+//! with `CanonicalIntervalSet`.
+//!
+//! Mirrors `extract_i64_interval_set` and `interval_set_to_type` from `crates/zed-types/src/interval_set.rs`.
+
+import domains.congruence.{cong_is_top};
+
+import domains.finite_set.{FiniteSet};
+
+import domains.interval.{iv_from_i64};
+
+import types.arena_ctors.{arena_int_interval};
+
+import types.arena_node.{ArenaId, TypeArena, TypeId, arena_get};
+
+import types.arena_ops_union.{arena_union};
+
+import types.interval_set.{
+  CanonicalIntervalSet,
+  ClosedInterval,
+  cis_from_intervals,
+  cis_intervals,
+  cis_is_empty,
+  closed_interval_new,
+  closed_interval_singleton,
+  i64_max,
+  i64_min,
+};
+
+/// Returns `true` when exact integer [x] lies within signed 64-bit bounds `[i64::MIN, i64::MAX]`.
+///
+/// ## Params
+/// - [x]: arbitrary-precision integer.
+///
+/// ## Returns
+/// `true` iff `i64_min() <= x && x <= i64_max()`.
+local fits_i64(x: int) -> bool {
+  x >= i64_min() && x <= i64_max()
+}
+
+/// Appends singleton `ClosedInterval`s for every element in finite integer array [elems].
+///
+/// ## Params
+/// - [acc]: accumulated closed intervals.
+/// - [elems]: finite integer elements from `FiniteSet.elems`.
+///
+/// ## Returns
+/// Updated `[ClosedInterval]`, or `#none` if any element overflows `i64`.
+local append_finite_i64(acc: [ClosedInterval], elems: [int]) -> [ClosedInterval] | #none {
+  // Turn each literal into a one-point interval; stop at the first value outside `i64`.
+  st = loop {
+    initial i = 0;
+    initial .out = acc;
+    initial .ok = true;
+    while i < elems.len && ok;
+    v = elems[i] else #outOfBounds -> 0;
+    if fits_i64(v) {
+      out' = out.push(closed_interval_singleton(v));
+      i' = i + 1;
+    } else {
+      ok' = false;
+    };
+  };
+  if st.ok { st.out } else { #none }
+}
+
+/// Extracts a finite-`i64` `CanonicalIntervalSet` from a pure-integer `TypeId`.
+///
+/// Handles single `#int(dom)` nodes, `#never`, and nested `#union`s of integer nodes without modular
+/// congruence constraints (unless already reduced to a `FiniteSet`). Mirrors
+/// `crate::interval_set::extract_i64_interval_set`.
+///
+/// ## Params
+/// - [arena]: owning `TypeArena`.
+/// - [ty]: root `TypeId`.
+///
+/// ## Returns
+/// Canonical `CanonicalIntervalSet`, or `#none` when [ty] includes non-integer carriers, unbounded endpoints,
+/// out-of-`i64` bounds, or non-top congruences.
+extract_i64_interval_set(arena: TypeArena, ty: TypeId) -> CanonicalIntervalSet | #none {
+  def_id = TypeId(raw: 0);
+  no_ids: [TypeId] = [];
+  // Iteratively expand unions and validate each integer leaf against `i64` bounds.
+  st = loop {
+    initial stack: [TypeId] = [ty];
+    initial .intervals: [ClosedInterval] = [];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    // Pop the top of the stack in O(1); `rem` is the stack without it.
+    (rem, cur) = match stack.pop() { #empty -> (no_ids, def_id), p -> p };
+    match arena_get(arena, cur) {
+      #none -> {
+        ok' = false;
+      },
+      #never -> {
+        stack' = rem;
+      },
+      #union(members) -> {
+        stack' = rem ++ members;
+      },
+      #int(dom) -> match dom.finite {
+        #none -> if !cong_is_top(dom.congruence) {
+          ok' = false;
+        } else {
+          match dom.interval {
+            #empty -> {
+              stack' = rem;
+            },
+            #range(lo_b, hi_b) -> match (lo_b, hi_b) {
+              (#finite(lo), #finite(hi)) -> if fits_i64(lo) && fits_i64(hi) {
+                intervals' = match closed_interval_new(lo, hi) {
+                  #none -> intervals,
+                  iv -> intervals.push(iv),
+                };
+                stack' = rem;
+              } else {
+                ok' = false;
+              },
+              _ -> {
+                ok' = false;
+              },
+            },
+          };
+        },
+        #some(fset) -> match append_finite_i64(intervals, fset.elems) {
+          #none -> {
+            ok' = false;
+          },
+          next_ivs -> {
+            intervals' = next_ivs;
+            stack' = rem;
+          },
+        },
+      },
+      _ -> {
+        ok' = false;
+      },
+    };
+  };
+  if st.ok { cis_from_intervals(st.intervals) } else { #none }
+}
+
+/// Lowers a `CanonicalIntervalSet` back into a canonical union of integer interval types.
+///
+/// Mirrors `crate::interval_set::interval_set_to_type`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [set]: canonical `CanonicalIntervalSet`.
+///
+/// ## Returns
+/// Updated `ArenaId` holding `arena.never` when empty or the canonical union otherwise.
+interval_set_to_type(arena: TypeArena, set: CanonicalIntervalSet) -> ArenaId {
+  if cis_is_empty(set) { ArenaId(arena:, id: arena.never) } else {
+    ivs = cis_intervals(set);
+    def_iv = ClosedInterval(lo: 0, hi: 0);
+    // Intern each closed interval `[iv.lo, iv.hi]` and normalize their union.
+    built = loop {
+      initial .ar = arena;
+      initial i = 0;
+      initial .members: [TypeId] = [];
+      while i < ivs.len;
+      iv = ivs[i] else #outOfBounds -> def_iv;
+      r = arena_int_interval(ar, iv_from_i64(iv.lo, iv.hi));
+      ar' = r.arena;
+      members' = members.push(r.id);
+      i' = i + 1;
+    };
+    arena_union(built.ar, built.members)
+  }
+}

@@ -1,0 +1,349 @@
+//! Exact $O(n \log n)$ multi-domain union, difference emptiness, intersection, and endpoint formatting over
+//! `FloatDomain`.
+//!
+//! Mirrors the set-algebraic operations (`merge_key_ranges`, `merge_float_domains`, `float_diff_is_empty`,
+//! `float_unions_intersect`, `key_ranges_covered_by`, `format_float_endpoint`) of
+//! `crates/zed-types/src/float_domain.rs`.
+
+import types.core_rt.flt2dec.{digits_to_dec_str, flt_decode, format_shortest, widen_f16_bits_to_f32};
+
+import types.float_domain.{
+  FloatDomain,
+  FloatKind,
+  KeyRange,
+  float_domain_empty,
+  float_domain_from_key_range,
+  float_domain_is_empty,
+  float_domain_key_range,
+  float_kind_eq,
+};
+
+/// Collected non-NaN key ranges and combined `may_nan` flag from a `FloatDomain` slice.
+///
+/// ## Fields
+/// - [ranges]: extracted non-NaN `KeyRange` intervals.
+/// - [may_nan]: `true` iff any matching non-empty domain includes `NaN`.
+local struct CollectedFloatParts { ranges: [KeyRange], may_nan: bool }
+
+/// Lexicographic ordering predicate `(a.lo, a.hi) <= (b.lo, b.hi)` on `KeyRange`.
+///
+/// ## Params
+/// - [a]: first range.
+/// - [b]: second range.
+///
+/// ## Returns
+/// `true` iff `a <= b`.
+local key_range_le(a: KeyRange, b: KeyRange) -> bool {
+  a.lo < b.lo || a.lo == b.lo && a.hi <= b.hi
+}
+
+/// Merges two adjacent sorted `KeyRange` runs onto [out].
+///
+/// ## Params
+/// - [cur]: source array.
+/// - [start]: left run start index.
+/// - [mid]: split index.
+/// - [end]: right run exclusive end index.
+/// - [out]: destination accumulator array.
+///
+/// ## Returns
+/// Extended array containing the merged run.
+local merge_kr_runs(cur: [KeyRange], start: int, mid: int, end: int, out: [KeyRange]) -> [KeyRange] {
+  def_r = KeyRange(lo: 0, hi: 0);
+  // Two-pointer merge of the sorted runs `cur[start..mid]` and `cur[mid..end]` onto `out`.
+  loop {
+    initial i = start;
+    initial j = mid;
+    initial .acc = out;
+    while i < mid || j < end;
+    // Right run exhausted: copy from the left run.
+    if j >= end {
+      v = cur[i] else #outOfBounds -> def_r;
+      i' = i + 1;
+      acc' = acc.push(v);
+      // Left run exhausted: copy from the right run.
+    } else if i >= mid {
+      v = cur[j] else #outOfBounds -> def_r;
+      j' = j + 1;
+      acc' = acc.push(v);
+    } else {
+      vi = cur[i] else #outOfBounds -> def_r;
+      vj = cur[j] else #outOfBounds -> def_r;
+      // Ties take the left element first, which keeps the sort stable.
+      if key_range_le(vi, vj) {
+        i' = i + 1;
+        acc' = acc.push(vi);
+      } else {
+        j' = j + 1;
+        acc' = acc.push(vj);
+      };
+    };
+  }.acc
+}
+
+/// Bottom-up iterative merge sort for `[KeyRange]` in $O(k \log k)$ time.
+///
+/// ## Params
+/// - [xs]: unsorted key ranges.
+///
+/// ## Returns
+/// Sorted key ranges.
+local sort_key_ranges(xs: [KeyRange]) -> [KeyRange] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    // Bottom-up merge sort: each pass doubles the sorted run width `w`.
+    loop {
+      initial w = 1;
+      initial .cur = xs;
+      while w < n;
+      // One pass: merge each adjacent pair of width-`w` runs, left to right.
+      next = loop {
+        initial start = 0;
+        initial .out: [KeyRange] = [];
+        while start < n;
+        mid = min(start + w, n);
+        end = min(start + w * 2, n);
+        start' = end;
+        out' = merge_kr_runs(cur, start, mid, end, out);
+      }.out;
+      w' = w * 2;
+      cur' = next;
+    }.cur
+  }
+}
+
+/// Merges arbitrary inclusive key ranges into canonical sorted disjoint non-adjacent ranges in $O(k \log k)$.
+///
+/// ## Params
+/// - [ranges]: unsorted key ranges.
+///
+/// ## Returns
+/// Canonical coalesced `[KeyRange]`.
+merge_key_ranges(ranges: [KeyRange]) -> [KeyRange] {
+  if ranges.len <= 1 { ranges } else {
+    sorted = sort_key_ranges(ranges);
+    first = sorted[0] else #outOfBounds -> KeyRange(lo: 0, hi: 0);
+    // Sweep the sorted ranges, growing `cur` while the next range overlaps or touches it.
+    st = loop {
+      initial i = 1;
+      initial .cur = first;
+      initial .out: [KeyRange] = [];
+      while i < sorted.len;
+      nxt = sorted[i] else #outOfBounds -> KeyRange(lo: 0, hi: 0);
+      i' = i + 1;
+      // Adjacent keys (`hi + 1`) also merge, since no float lies between them.
+      if nxt.lo <= cur.hi + 1 {
+        cur' = KeyRange(lo: cur.lo, hi: max(cur.hi, nxt.hi));
+      } else {
+        out' = out.push(cur);
+        cur' = nxt;
+      };
+    };
+    st.out.push(st.cur)
+  }
+}
+
+/// Collects non-empty ranges and `may_nan` from [items] (optionally filtering by [filter_kind]).
+///
+/// ## Params
+/// - [items]: input float domains.
+/// - [filter_kind]: optional precision filter (`#none` accepts all).
+///
+/// ## Returns
+/// [CollectedFloatParts] with extracted ranges and combined `may_nan`.
+local collect_float_parts(items: [FloatDomain], filter_kind: FloatKind | #none) -> CollectedFloatParts {
+  def_d = float_domain_empty(#f64);
+  // Gather the key ranges and the NaN flag of every non-empty domain of the requested kind.
+  st = loop {
+    initial i = 0;
+    initial .ranges: [KeyRange] = [];
+    initial .may_nan = false;
+    while i < items.len;
+    dom = items[i] else #outOfBounds -> def_d;
+    matches_k = match filter_kind { #none -> true, k -> float_kind_eq(dom.kind, k) };
+    i' = i + 1;
+    if matches_k && !float_domain_is_empty(dom) {
+      may_nan' = may_nan || dom.iv.may_nan;
+      // A domain with no finite range (`#none`) can still carry NaN.
+      ranges' = match float_domain_key_range(dom) { #none -> ranges, r -> ranges.push(r) };
+    };
+  };
+  CollectedFloatParts(ranges: st.ranges, may_nan: st.may_nan)
+}
+
+/// Exact $O(k \log k)$ canonical union of float domains sharing [kind].
+///
+/// Adjacent intervals in IEEE 754 `totalOrder` (including `-0.0` and `+0.0`) merge without loss; disjoint
+/// gaps are preserved exactly.
+///
+/// ## Params
+/// - [kind]: target float precision.
+/// - [items]: input float domains.
+///
+/// ## Returns
+/// Canonical disjoint `FloatDomain` array (attaching `may_nan` to element `0`).
+merge_float_domains(kind: FloatKind, items: [FloatDomain]) -> [FloatDomain] {
+  parts = collect_float_parts(items, kind);
+  merged = merge_key_ranges(parts.ranges);
+  if merged.len == 0 {
+    if parts.may_nan { [float_domain_from_key_range(kind, #none, true)] } else { [] }
+  } else {
+    // Rebuild one domain per merged range; only the first carries the NaN flag.
+    loop {
+      initial i = 0;
+      initial .out: [FloatDomain] = [];
+      while i < merged.len;
+      r = merged[i] else #outOfBounds -> KeyRange(lo: 0, hi: 0);
+      i' = i + 1;
+      out' = out.push(float_domain_from_key_range(kind, r, i == 0 && parts.may_nan));
+    }.out
+  }
+}
+
+/// Exact $O(|pos| + |neg|)$ check that every merged positive range lies inside a merged negative range.
+///
+/// ## Params
+/// - [pos]: canonical merged positive key ranges.
+/// - [neg]: canonical merged negative key ranges.
+///
+/// ## Returns
+/// `true` iff $\bigcup \text{pos} \subseteq \bigcup \text{neg}$.
+local key_ranges_covered_by(pos: [KeyRange], neg: [KeyRange]) -> bool {
+  def_r = KeyRange(lo: 0, hi: 0);
+  // Both lists are sorted and disjoint, so one forward pass over each suffices.
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .ok = true;
+    while i < pos.len && ok;
+    p = pos[i] else #outOfBounds -> def_r;
+    // Advance `k` past every negative range that ends before `p` starts.
+    j2 = loop {
+      initial .k = j;
+      while k < neg.len;
+      nk = neg[k] else #outOfBounds -> def_r;
+      if nk.hi < p.lo {
+        k' = k + 1;
+      } else {
+        break;
+      };
+    }.k;
+    // No negative range is left to cover `p`.
+    if j2 >= neg.len {
+      ok' = false;
+    } else {
+      n = neg[j2] else #outOfBounds -> def_r;
+      if n.lo > p.lo || n.hi < p.hi {
+        ok' = false;
+      } else {
+        i' = i + 1;
+        j' = j2;
+      };
+    };
+  }.ok
+}
+
+/// Exact $O((P + N) \log(P + N))$ emptiness check for $(\bigcup \text{pos}) \setminus (\bigcup \text{neg})$.
+///
+/// ## Params
+/// - [pos]: positive float domains of identical precision.
+/// - [neg]: negative float domains of identical precision.
+///
+/// ## Returns
+/// `true` iff every value in [pos] (including `NaN`) is covered by [neg].
+float_diff_is_empty(pos: [FloatDomain], neg: [FloatDomain]) -> bool {
+  p_parts = collect_float_parts(pos, #none);
+  n_parts = collect_float_parts(neg, #none);
+  if p_parts.may_nan && !n_parts.may_nan { false } else if p_parts.ranges.len == 0 { true } else {
+    key_ranges_covered_by(merge_key_ranges(p_parts.ranges), merge_key_ranges(n_parts.ranges))
+  }
+}
+
+/// Exact $O((A + B) \log(A + B))$ intersection of two same-precision float unions.
+///
+/// ## Params
+/// - [kind]: float precision kind.
+/// - [a]: first float union.
+/// - [b]: second float union.
+///
+/// ## Returns
+/// Canonical disjoint `FloatDomain` array representing $(\bigcup a) \cap (\bigcup b)$.
+float_unions_intersect(kind: FloatKind, a: [FloatDomain], b: [FloatDomain]) -> [FloatDomain] {
+  ap = collect_float_parts(a, kind);
+  bp = collect_float_parts(b, kind);
+  ar = merge_key_ranges(ap.ranges);
+  br = merge_key_ranges(bp.ranges);
+  def_r = KeyRange(lo: 0, hi: 0);
+  // Two-pointer sweep over sorted disjoint ranges.
+  inter_ranges = loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [KeyRange] = [];
+    while i < ar.len && j < br.len;
+    ra = ar[i] else #outOfBounds -> def_r;
+    rb = br[j] else #outOfBounds -> def_r;
+    lo = max(ra.lo, rb.lo);
+    hi = min(ra.hi, rb.hi);
+    out' = if lo <= hi { out.push(KeyRange(lo:, hi:)) } else { out };
+    if ra.hi < rb.hi {
+      i' = i + 1;
+    } else {
+      j' = j + 1;
+    };
+  }.out;
+  inter_nan = ap.may_nan && bp.may_nan;
+  if inter_ranges.len == 0 {
+    if inter_nan { [float_domain_from_key_range(kind, #none, true)] } else { [] }
+  } else {
+    // Rebuild one domain per intersected range; only the first carries the NaN flag.
+    loop {
+      initial i = 0;
+      initial .out: [FloatDomain] = [];
+      while i < inter_ranges.len;
+      r = inter_ranges[i] else #outOfBounds -> def_r;
+      i' = i + 1;
+      out' = out.push(float_domain_from_key_range(kind, r, i == 0 && inter_nan));
+    }.out
+  }
+}
+
+/// Formats one float endpoint the way `crate::float_domain::format_float_endpoint` does.
+///
+/// Mirrors `format_float_endpoint<F: CanonFloat>`: `"-inf"`, `"+inf"`, `"NaN"`, `"-0.0"`, and `"0.0"` are
+/// fixed, and every other value prints with Rust `Display` (shortest round-trip digits in fixed notation,
+/// `f16` and `bf16` widened to `f32` first) plus a trailing `".0"` when that text has no decimal point.
+///
+/// ## Params
+/// - [kind]: float format of [raw_bits].
+/// - [raw_bits]: raw unsigned IEEE bit pattern in the native width of [kind].
+///
+/// ## Returns
+/// Canonical Zed float endpoint string.
+format_float_endpoint(kind: FloatKind, raw_bits: int) -> Utf8String {
+  // Normalize to an `f64` or `f32` layout; the 16-bit formats print through their exact `f32` widening.
+  bits = match kind {
+    #f64 -> raw_bits,
+    #f32 -> raw_bits,
+    #f16 -> widen_f16_bits_to_f32(raw_bits),
+    #bf16 -> raw_bits * 65536,
+  };
+  wide = match kind { #f64 -> true, #f32 -> false, #f16 -> false, #bf16 -> false };
+  frac_bits = if wide { 52 } else { 23 };
+  bias = if wide { 1023 } else { 127 };
+  // `2^frac_bits` and the exponent-field size `2^exp_bits` (`11` bits for `f64`, `8` for `f32`).
+  frac_scale = if wide { 4503599627370496 } else { 8388608 };
+  exp_size = if wide { 2048 } else { 256 };
+  // Split the sign, biased exponent, and fraction fields.
+  neg = bits div frac_scale div exp_size mod 2 == 1;
+  biased_exp = bits div frac_scale mod exp_size;
+  frac = bits mod frac_scale;
+  if biased_exp == exp_size - 1 {
+    // Infinities and NaN have fixed spellings.
+    if frac != 0 { "NaN" } else if neg { "-inf" } else { "+inf" }
+  } else if biased_exp == 0 && frac == 0 { if neg { "-0.0" } else { "0.0" } } else {
+    sd = format_shortest(flt_decode(frac, biased_exp, frac_bits, bias));
+    text = if neg { "-" } else { "" } ++ digits_to_dec_str(sd);
+    // `Display` emits a point exactly when `k < n`; otherwise append `.0` as the Rust function does.
+    if sd.k < sd.digits.len { text } else { text ++ ".0" }
+  }
+}

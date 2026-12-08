@@ -1,0 +1,432 @@
+//! Core data types and read-only accessors for the hash-consed [TypeArena], `Copy` [TypeId] handles,
+//! canonical [TypeNode] variants, [RecordType], and recursive `mu`-type metadata.
+//!
+//! Mirrors the core type definitions and read-only methods of `crates/zed-types/src/{arena,record,mu}.rs` so
+//! `arena_repr`, `arena_intern`, `arena_ops`, `record_ops`, and `atoms` form a strict acyclic import DAG.
+
+import domains.product.{IntDomain};
+
+import types.carrier.{CarrierMask, carrier_mask_empty};
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.error.{TypeRefusal, refusal_capacity_overflow};
+
+import types.float_domain.{FloatDomain};
+
+/// Compact handle for an interned type inside [TypeArena].
+///
+/// ## Fields
+/// - [raw]: zero-based `u32`-range arena slot index.
+struct TypeId { raw: int }
+
+/// A single canonical field entry inside a [RecordType].
+///
+/// ## Fields
+/// - [name]: interned field name symbol ID (`SymId`).
+/// - [ty]: non-empty field value [TypeId].
+struct RecordField { name: int, ty: TypeId }
+
+/// Canonical structural record type (`open` = `{ f: T, ... }`, closed = `{| f: T, ... |}`).
+///
+/// ## Fields
+/// - [fields]: strictly ascending sorted `[RecordField]` by `name` with no duplicates and no `never`.
+/// - [open]: `true` for open width-subtyped records, `false` for exact closed records.
+struct RecordType { fields: [RecordField], open: bool }
+
+/// Structural representation of a canonical set-theoretic type node.
+///
+/// Mirrors every single one of the 25 variants of Rust `zed_types::TypeNode`.
+///
+/// ## Variants
+/// - [#never]: bottom type $\emptyset$.
+/// - [#any]: top type (universal set).
+/// - [#unit]: unit type `()`.
+/// - [#bool]: full boolean type `false | true`.
+/// - [#boolLit]: singleton boolean literal `true` or `false`.
+/// - [#int]: non-empty refined `IntDomain`.
+/// - [#rat]: exact rational type `rat`.
+/// - [#float]: non-empty IEEE 754 `totalOrder` `FloatDomain`.
+/// - [#utf8String]: immutable UTF-8 string.
+/// - [#bytes]: immutable byte slice.
+/// - [#anyAtom]: universal atom carrier `#_`.
+/// - [#atom]: bare singleton atom `#tag`.
+/// - [#atomPayload]: payload-carrying atom `#tag(payload)` (`(tag, payload)`).
+/// - [#tuple]: fixed-length tuple `(T0, T1, ...)`.
+/// - [#record]: structural open/closed [RecordType].
+/// - [#fnTy]: first-class function type `(params, ret)`.
+/// - [#array]: indexed array `(elem, len_opt)` (`#none` means unconstrained `int[0..]`).
+/// - [#set]: self-map set `Set(elem)`.
+/// - [#morphism]: two-bound morphism `(guarantee, permission, val, finite)`.
+/// - [#range]: ordered interval range `(elem, finite)`.
+/// - [#union]: canonical sorted deduplicated union `A | B | ...`.
+/// - [#inter]: canonical sorted deduplicated intersection `A & B & ...`.
+/// - [#neg]: set-theoretic complement `!T`.
+/// - [#diff]: set-theoretic difference `lhs \ rhs`.
+/// - [#muVar]: bound de Bruijn recursive type variable (`0` = innermost `Mu`).
+/// - [#mu]: contractive regular recursive type `(name_opt, body)`.
+type TypeNode = #never
+  | #any
+  | #unit
+  | #bool
+  | #boolLit(bool)
+  | #int(IntDomain)
+  | #rat
+  | #float(FloatDomain)
+  | #utf8String
+  | #bytes
+  | #anyAtom
+  | #atom(int)
+  | #atomPayload(int, TypeId)
+  | #tuple([TypeId])
+  | #record(RecordType)
+  | #fnTy([TypeId], TypeId)
+  | #array(TypeId, IntDomain | #none)
+  | #set(TypeId)
+  | #morphism(TypeId, TypeId, TypeId, bool)
+  | #range(TypeId, bool)
+  | #union([TypeId])
+  | #inter([TypeId])
+  | #neg(TypeId)
+  | #diff(TypeId, TypeId)
+  | #muVar(int)
+  | #mu(int | #none, TypeId);
+
+/// Cached recursive-variable metadata stored per [TypeId] inside [TypeArena].
+///
+/// Mirrors `crate::mu::MuMeta`.
+///
+/// ## Fields
+/// - [free_depth]: strict upper bound on free de Bruijn variable indices (`0` iff closed).
+/// - [contains_mu]: `true` iff this node is or transitively contains `#mu`.
+/// - [has_raw_mu]: `true` iff this node is or transitively contains a non-contractive `#mu`.
+struct MuMeta { free_depth: int, contains_mu: bool, has_raw_mu: bool }
+
+/// Local equation entry `(name_hint, local_body)` for a mutually recursive SCC.
+///
+/// ## Fields
+/// - [name]: optional surface display name `SymId`.
+/// - [body]: local body [TypeId] where `#muVar(j)` references SCC member `j`.
+struct MuGroupEq { name: int | #none, body: TypeId }
+
+/// Shared compact representation of a mutually recursive SCC (`m >= 2` types).
+///
+/// Mirrors `crate::mu::MuGroupData`.
+///
+/// ## Fields
+/// - [eqs]: local SCC equations.
+/// - [members]: closed [TypeId] handles for members `0..m`.
+/// - [has_neg_occ]: precomputed `has_negative_recursive_occurrence`.
+/// - [fold_eligible]: precomputed `is_fold_eligible`.
+struct MuGroupData { eqs: [MuGroupEq], members: [TypeId], has_neg_occ: bool, fold_eligible: bool }
+
+/// Group membership locator `(group_idx, member_idx)` for an SCC member node.
+///
+/// ## Fields
+/// - [group_idx]: index into `TypeArena.mu_groups`.
+/// - [member_idx]: zero-based member slot inside that group.
+struct MuMemberLoc { group_idx: int, member_idx: int }
+
+/// Owning hash-consed arena for all types in a compilation unit or session.
+///
+/// Mirrors `crates/zed-types/src/arena.rs::TypeArena` with flat node storage, deterministic hash-bucket table
+/// (`buckets: Map(int, [TypeId])`), cached `carriers`/`full_carriers`/`mu_meta`, cached 1-step `mu_unfolded`,
+/// `max_nodes` overflow guard, and all 16 pre-interned primitive handles.
+///
+/// ## Fields
+/// - [nodes]: flat arena of canonical [TypeNode]s indexed by `TypeId.raw`.
+/// - [carriers]: over-approximated `CarrierMask` per node.
+/// - [full_carriers]: under-approximated fully-covered `CarrierMask` per node.
+/// - [mu_meta]: cached [MuMeta] per node.
+/// - [mu_unfolded]: 1-step unfolded cache mapping closed contractive `#mu` raw IDs to [TypeId].
+/// - [mu_groups]: mutually recursive SCC group descriptors.
+/// - [mu_member_of]: map from member raw ID to [MuMemberLoc].
+/// - [buckets]: hash-consing table mapping 64-bit node hash to colliding [TypeId] bucket.
+/// - [max_nodes]: clamped maximum capacity in `[16, 4294967295]`.
+/// - [overflowed]: `true` iff any interning operation exhausted `max_nodes`.
+/// - [never]..[any_struct]: the 16 pre-interned primitive handles (`TypeId(0)`..`TypeId(15)`).
+struct TypeArena {
+  nodes: [TypeNode],
+  carriers: [CarrierMask],
+  full_carriers: [CarrierMask],
+  mu_meta: [MuMeta],
+  mu_unfolded: Map(int, TypeId),
+  mu_groups: [MuGroupData],
+  mu_member_of: Map(int, MuMemberLoc),
+  buckets: Map(int, [TypeId]),
+  max_nodes: int,
+  overflowed: bool,
+  never: TypeId,
+  any: TypeId,
+  unit: TypeId,
+  bool_ty: TypeId,
+  bool_true: TypeId,
+  bool_false: TypeId,
+  int_ty: TypeId,
+  rat_ty: TypeId,
+  f16_ty: TypeId,
+  bf16_ty: TypeId,
+  f32_ty: TypeId,
+  f64_ty: TypeId,
+  str_ty: TypeId,
+  bytes_ty: TypeId,
+  any_atom: TypeId,
+  any_struct: TypeId,
+}
+
+/// Pair `(arena, id)` returned by pure-functional arena-mutating constructors.
+///
+/// ## Fields
+/// - [arena]: updated [TypeArena].
+/// - [id]: interned canonical [TypeId].
+struct ArenaId { arena: TypeArena, id: TypeId }
+
+/// Fallible result of an arena-mutating operation that may refuse on capacity overflow.
+///
+/// ## Variants
+/// - [#ok]: updated [ArenaId].
+/// - [#err]: `TypeRefusal` on overflow.
+type ArenaIdRes = #ok(ArenaId) | #err(TypeRefusal);
+
+/// Constructs a [TypeId] from raw slot index [raw].
+///
+/// ## Params
+/// - [raw]: zero-based arena slot index.
+///
+/// ## Returns
+/// `TypeId(raw:)`.
+type_id(raw: int) -> TypeId {
+  TypeId(raw:)
+}
+
+/// Returns the zero-based slot index of [id].
+///
+/// ## Params
+/// - [id]: type handle.
+///
+/// ## Returns
+/// `id.raw`.
+type_id_index(id: TypeId) -> int {
+  id.raw
+}
+
+/// Exact equality of two [TypeId] handles.
+///
+/// ## Params
+/// - [a]: first handle.
+/// - [b]: second handle.
+///
+/// ## Returns
+/// `true` iff `a.raw == b.raw`.
+type_id_eq(a: TypeId, b: TypeId) -> bool {
+  a.raw == b.raw
+}
+
+/// Formats [id] as `t<raw>`, matching the Rust `Display` impl for `TypeId`.
+///
+/// ## Params
+/// - [id]: arena handle to format.
+///
+/// ## Returns
+/// The letter `t` followed by the decimal slot index, for example `t17`.
+type_id_display(id: TypeId) -> Utf8String {
+  // Rust writes `t{}` with the raw `u32` index; `int_to_str` gives the same decimal digits.
+  "t" ++ int_to_str(id.raw)
+}
+
+/// Closed [MuMeta] constant (`free_depth = 0, contains_mu = false, has_raw_mu = false`).
+///
+/// ## Returns
+/// Closed [MuMeta].
+mu_meta_closed() -> MuMeta {
+  MuMeta(free_depth: 0, contains_mu: false, has_raw_mu: false)
+}
+
+/// Component-wise join of two [MuMeta] values.
+///
+/// ## Params
+/// - [a]: first metadata.
+/// - [b]: second metadata.
+///
+/// ## Returns
+/// Joined [MuMeta].
+mu_meta_join(a: MuMeta, b: MuMeta) -> MuMeta {
+  MuMeta(
+    free_depth: max(a.free_depth, b.free_depth),
+    contains_mu: a.contains_mu || b.contains_mu,
+    has_raw_mu: a.has_raw_mu || b.has_raw_mu,
+  )
+}
+
+/// Looks up field [name] in canonical sorted [rec] in $O(\log k)$ via binary search.
+///
+/// Mirrors `RecordType::field`.
+///
+/// ## Params
+/// - [rec]: canonical sorted [RecordType].
+/// - [name]: interned field symbol ID.
+///
+/// ## Returns
+/// Field's [TypeId] if present, or `#none`.
+record_type_field(rec: RecordType, name: int) -> TypeId | #none {
+  n = rec.fields.len;
+  def_f = RecordField(name: -1, ty: TypeId(raw: 0));
+  // Lower-bound binary search over the name-sorted fields.
+  idx = loop {
+    initial .lo = 0;
+    initial hi = n;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    f = rec.fields[mid] else #outOfBounds -> def_f;
+    if f.name < name {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo;
+  if idx < n {
+    f = rec.fields[idx] else #outOfBounds -> def_f;
+    if f.name == name { f.ty } else { #none }
+  } else { #none }
+}
+
+/// Returns `true` iff [rec] is the universal open record `{..}` (`open && fields.len == 0`).
+///
+/// Mirrors `RecordType::is_any_struct`.
+///
+/// ## Params
+/// - [rec]: record descriptor.
+///
+/// ## Returns
+/// `true` iff `rec.open && rec.fields.len == 0`.
+record_type_is_any_struct(rec: RecordType) -> bool {
+  rec.open && rec.fields.len == 0
+}
+
+/// Returns the number of interned type nodes stored in [arena].
+///
+/// ## Params
+/// - [arena]: type arena.
+///
+/// ## Returns
+/// `arena.nodes.len`.
+arena_len(arena: TypeArena) -> int {
+  arena.nodes.len
+}
+
+/// Returns `true` when [arena] has zero nodes (always `false` after initialization).
+///
+/// ## Params
+/// - [arena]: type arena.
+///
+/// ## Returns
+/// `arena.nodes.len == 0`.
+arena_is_empty(arena: TypeArena) -> bool {
+  arena.nodes.len == 0
+}
+
+/// Borrows the canonical [TypeNode] for [id], or `#none` when out of bounds.
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [id]: type handle.
+///
+/// ## Returns
+/// Matching [TypeNode] or `#none`.
+arena_get(arena: TypeArena, id: TypeId) -> TypeNode | #none {
+  if id.raw < 0 || id.raw >= arena.nodes.len { #none } else { arena.nodes[id.raw] else #outOfBounds -> #none }
+}
+
+/// Returns the over-approximated `CarrierMask` of values that may inhabit [id] in $O(1)$.
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [id]: type handle.
+///
+/// ## Returns
+/// Cached `CarrierMask` (or empty mask if out of bounds).
+arena_carriers(arena: TypeArena, id: TypeId) -> CarrierMask {
+  arena.carriers[id.raw] else #outOfBounds -> carrier_mask_empty()
+}
+
+/// Returns the under-approximated `CarrierMask` of carriers completely covered by [id] in $O(1)$.
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [id]: type handle.
+///
+/// ## Returns
+/// Cached full-coverage `CarrierMask` (or empty mask if out of bounds).
+arena_full_carriers(arena: TypeArena, id: TypeId) -> CarrierMask {
+  arena.full_carriers[id.raw] else #outOfBounds -> carrier_mask_empty()
+}
+
+/// Returns the cached [MuMeta] for [id] in $O(1)$.
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [id]: type handle.
+///
+/// ## Returns
+/// Cached [MuMeta] (or [mu_meta_closed] if out of bounds).
+arena_mu_meta_of(arena: TypeArena, id: TypeId) -> MuMeta {
+  arena.mu_meta[id.raw] else #outOfBounds -> mu_meta_closed()
+}
+
+/// Returns the free de Bruijn depth of [id] in $O(1)$ (`0` iff closed).
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [id]: type handle.
+///
+/// ## Returns
+/// `arena_mu_meta_of(arena, id).free_depth`.
+arena_mu_free_depth(arena: TypeArena, id: TypeId) -> int {
+  arena_mu_meta_of(arena, id).free_depth
+}
+
+/// Returns the cached 1-step unfolding of a closed contractive `#mu` node, or `#none`.
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [id]: recursive type handle.
+///
+/// ## Returns
+/// Cached unfolded [TypeId] or `#none`.
+arena_unfolded_mu(arena: TypeArena, id: TypeId) -> TypeId | #none {
+  arena.mu_unfolded.get(id.raw) else #notFound -> #none
+}
+
+/// Returns `true` if any interning operation exhausted [arena]'s handle capacity.
+///
+/// ## Params
+/// - [arena]: type arena.
+///
+/// ## Returns
+/// `arena.overflowed`.
+arena_has_overflowed(arena: TypeArena) -> bool {
+  arena.overflowed
+}
+
+/// Returns `#err(TypeRefusal)` if [arena] has overflowed handle capacity, else `#ok`.
+///
+/// ## Params
+/// - [arena]: type arena.
+///
+/// ## Returns
+/// `#ok` or `#err(TypeRefusal)`.
+arena_check_capacity(arena: TypeArena) -> #ok | #err(TypeRefusal) {
+  if arena.overflowed { #err(refusal_capacity_overflow("type arena")) } else { #ok }
+}
+
+/// Returns the singleton boolean literal handle `true` or `false` in $O(1)$.
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [value]: boolean literal value.
+///
+/// ## Returns
+/// `arena.bool_true` when `value`, else `arena.bool_false`.
+arena_bool_lit(arena: TypeArena, value: bool) -> TypeId {
+  if value { arena.bool_true } else { arena.bool_false }
+}

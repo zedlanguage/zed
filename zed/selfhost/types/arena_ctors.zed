@@ -1,0 +1,369 @@
+//! Scalar, atom, tuple, function, array, set, map, morphism, range, and float constructors for `TypeArena`.
+//!
+//! Mirrors all non-Boolean primitive and collection constructor methods across
+//! `crates/zed-types/src/arena.rs` and `crates/zed-types/src/arena_repr.rs`.
+
+import domains.congruence.{Congruence, cong_top};
+
+import domains.finite_set.{FiniteSet};
+
+import domains.interval.{Interval, iv_top};
+
+import domains.product.{IntDomain, idom_reduce, idom_singleton};
+
+import types.arena_finite.{is_finite_type};
+
+import types.arena_intern.{arena_intern_raw};
+
+import types.arena_node.{ArenaId, TypeArena, TypeId, type_id_eq};
+
+import types.arena_repr.{clip_int_domain_ge, is_int_top, is_unconstrained_nonneg};
+
+import domains.float_interval.carrier.{FloatInterval};
+
+import types.float_domain.{FloatDomain, float_domain_is_empty, float_domain_is_top, float_domain_kind};
+
+/// Interns a refined `FloatDomain` (collapsing empty to `never`, top to pre-interned float).
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [domain]: float interval domain.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_float(arena: TypeArena, domain: FloatDomain) -> ArenaId {
+  if float_domain_is_empty(domain) { ArenaId(arena:, id: arena.never) } else if float_domain_is_top(domain) {
+    id = match float_domain_kind(domain) {
+      #f16 -> arena.f16_ty,
+      #bf16 -> arena.bf16_ty,
+      #f32 -> arena.f32_ty,
+      #f64 -> arena.f64_ty,
+    };
+    ArenaId(arena:, id:)
+  } else { arena_intern_raw(arena, #float(domain)) }
+}
+
+/// Interns a refined `f16` interval.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [iv]: `f16` `FloatInterval`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_f16_interval(arena: TypeArena, iv: FloatInterval) -> ArenaId {
+  arena_float(arena, FloatDomain(kind: #f16, iv:))
+}
+
+/// Interns a refined `bf16` interval.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [iv]: `bf16` `FloatInterval`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_bf16_interval(arena: TypeArena, iv: FloatInterval) -> ArenaId {
+  arena_float(arena, FloatDomain(kind: #bf16, iv:))
+}
+
+/// Interns a refined `f32` interval.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [iv]: `f32` `FloatInterval`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_f32_interval(arena: TypeArena, iv: FloatInterval) -> ArenaId {
+  arena_float(arena, FloatDomain(kind: #f32, iv:))
+}
+
+/// Interns a refined `f64` interval.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [iv]: `f64` `FloatInterval`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_f64_interval(arena: TypeArena, iv: FloatInterval) -> ArenaId {
+  arena_float(arena, FloatDomain(kind: #f64, iv:))
+}
+
+/// Interns a bare atom singleton `#tag`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [tag]: interned atom symbol ID (`SymId`).
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_atom(arena: TypeArena, tag: int) -> ArenaId {
+  arena_intern_raw(arena, #atom(tag))
+}
+
+/// Interns a payload-carrying atom `#tag(payload)` (`never` payload collapses to `never`).
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [tag]: interned atom symbol ID.
+/// - [payload]: payload `TypeId`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_atom_payload(arena: TypeArena, tag: int, payload: TypeId) -> ArenaId {
+  if type_id_eq(payload, arena.never) { ArenaId(arena:, id: arena.never) } else {
+    arena_intern_raw(arena, #atomPayload(tag, payload))
+  }
+}
+
+/// Interns `#tag(..)` (an atom `#tag` carrying any payload).
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [tag]: interned atom symbol ID.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_atom_any_payload(arena: TypeArena, tag: int) -> ArenaId {
+  arena_intern_raw(arena, #atomPayload(tag, arena.any))
+}
+
+/// Interns a tuple `(T0, ...)` (0-tuple collapses to `()`, any `never` element collapses to `never`).
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [elems]: tuple element types.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_tuple(arena: TypeArena, elems: [TypeId]) -> ArenaId {
+  if elems.len == 0 { ArenaId(arena:, id: arena.unit) } else {
+    def_id = TypeId(raw: 0);
+    // A tuple with a `never` element has no values, so it interns as `never`.
+    has_never = loop {
+      initial i = 0;
+      initial .hit = false;
+      while i < elems.len && !hit;
+      el = elems[i] else #outOfBounds -> def_id;
+      i' = i + 1;
+      hit' = type_id_eq(el, arena.never);
+    }.hit;
+    if has_never { ArenaId(arena:, id: arena.never) } else { arena_intern_raw(arena, #tuple(elems)) }
+  }
+}
+
+/// Interns a first-class function type `(P0, ...) -> ret`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [params]: contravariant parameter types.
+/// - [ret]: covariant return type.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_func(arena: TypeArena, params: [TypeId], ret: TypeId) -> ArenaId {
+  arena_intern_raw(arena, #fnTy(params, ret))
+}
+
+/// Interns a non-empty `IntDomain` (reusing `arena.int_ty` when unconstrained).
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [domain]: reduced non-empty `IntDomain`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_int_domain(arena: TypeArena, domain: IntDomain) -> ArenaId {
+  if is_int_top(domain) { ArenaId(arena:, id: arena.int_ty) } else { arena_intern_raw(arena, #int(domain)) }
+}
+
+/// Interns a refined integer `Interval` (collapsing empty to `never`).
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [iv]: integer interval.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_int_interval(arena: TypeArena, iv: Interval) -> ArenaId {
+  match idom_reduce(iv, cong_top(), #none) {
+    #none -> ArenaId(arena:, id: arena.never),
+    dom -> arena_int_domain(arena, dom),
+  }
+}
+
+/// Interns an exact singleton integer `{n}`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [n]: exact integer value.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_int_singleton(arena: TypeArena, n: int) -> ArenaId {
+  arena_int_domain(arena, idom_singleton(n))
+}
+
+/// Interns an exact finite integer set `{v1, v2, ...}` (empty -> `never`).
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [set]: canonical `FiniteSet`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_int_set(arena: TypeArena, set: FiniteSet) -> ArenaId {
+  match idom_reduce(iv_top(), cong_top(), #some(set:)) {
+    #none -> ArenaId(arena:, id: arena.never),
+    dom -> arena_int_domain(arena, dom),
+  }
+}
+
+/// Interns a modular congruence $x \equiv r \pmod{m}$ over all integers.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [cong]: modular `Congruence`.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_int_congruence(arena: TypeArena, cong: Congruence) -> ArenaId {
+  match idom_reduce(iv_top(), cong, #none) {
+    #none -> ArenaId(arena:, id: arena.never),
+    dom -> arena_int_domain(arena, dom),
+  }
+}
+
+/// Interns an unconstrained-length array / persistent vector type `[elem]`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [elem]: covariant element type.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_array(arena: TypeArena, elem: TypeId) -> ArenaId {
+  arena_intern_raw(arena, #array(elem, #none))
+}
+
+/// Interns a length-refined array `[elem; len]`, clipping [len] to `int[0..]`.
+///
+/// Collapses empty length domains to `never` and unconstrained `int[0..]` to `#none`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [elem]: covariant element type.
+/// - [len]: length integer domain.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_array_len(arena: TypeArena, elem: TypeId, len: IntDomain) -> ArenaId {
+  match clip_int_domain_ge(len, 0) {
+    #none -> ArenaId(arena:, id: arena.never),
+    reduced -> {
+      stored: IntDomain | #none = if is_unconstrained_nonneg(reduced) { #none } else { reduced };
+      arena_intern_raw(arena, #array(elem, stored))
+    },
+  }
+}
+
+/// Interns an exact-length array type `[elem; n]`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [elem]: covariant element type.
+/// - [n]: non-negative exact length.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_array_exact_len(arena: TypeArena, elem: TypeId, n: int) -> ArenaId {
+  arena_array_len(arena, elem, idom_singleton(n))
+}
+
+/// Interns a set type `Set(elem)`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [elem]: element type.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_set(arena: TypeArena, elem: TypeId) -> ArenaId {
+  arena_intern_raw(arena, #set(elem))
+}
+
+/// Interns a finite canonical map type `Map(key, val)` (`guarantee = never`, `finite = true`).
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [key]: permitted key type.
+/// - [val]: value codomain type.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_map(arena: TypeArena, key: TypeId, val: TypeId) -> ArenaId {
+  arena_intern_raw(arena, #morphism(arena.never, key, val, true))
+}
+
+/// Interns a morphism type `key -> val` (total) or `key ->? val` (partial).
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [key]: key domain type.
+/// - [val]: value codomain type.
+/// - [partial]: `true` for partial (`guarantee = never`), `false` for total (`guarantee = key`).
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_morphism(arena: TypeArena, key: TypeId, val: TypeId, partial: bool) -> ArenaId {
+  guarantee = if partial { arena.never } else { key };
+  arena_intern_raw(arena, #morphism(guarantee, key, val, false))
+}
+
+/// Interns a general two-bound morphism `(guarantee .. permission) -> val`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [guarantee]: statically guaranteed key domain.
+/// - [permission]: statically permitted key domain.
+/// - [val]: value codomain.
+/// - [finite]: whether domain cardinality is guaranteed finite.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_bounded_morphism(
+  arena: TypeArena,
+  guarantee: TypeId,
+  permission: TypeId,
+  val: TypeId,
+  finite: bool,
+) -> ArenaId {
+  arena_intern_raw(arena, #morphism(guarantee, permission, val, finite))
+}
+
+/// Interns a range type `Range(elem)`, setting `finite = true` when [elem] is statically finite.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [elem]: element domain type.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_range(arena: TypeArena, elem: TypeId) -> ArenaId {
+  fin = is_finite_type(arena, elem);
+  arena_intern_raw(arena, #range(elem, fin))
+}
+
+/// Interns a statically finite range type `Range(elem)[finite]`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [elem]: element domain type.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_finite_range(arena: TypeArena, elem: TypeId) -> ArenaId {
+  arena_intern_raw(arena, #range(elem, true))
+}

@@ -1,0 +1,245 @@
+//! Coordinate sweep-line over partially overlapping bounded negative congruences ([SweepCtx],
+//! [sweep_ctx_eval_segment], [sweep_ctx_run]) for `types.int_set_cong`.
+//!
+//! Mirrors `SweepCtx` in `crates/zed-types/src/int_set_cong.rs` (lines 240–323) 1-to-1: partitions a residual
+//! progression at partial negative endpoints in $O(k \log k)$ so each sub-segment has uniform active
+//! congruences, preserving the first `TypeRefusal` while continuing to scan for concrete non-coverage
+//! witnesses (`#ok(false)`).
+
+import domains.bound.{Bound, bound_gt, bound_le, bound_lt};
+
+import domains.congruence.{Congruence, cong_contains};
+
+import domains.finite_set.{FiniteSet, fs_contains};
+
+import domains.injective.types_ops.{sort_ints};
+
+import domains.interval.{iv_as_singleton, iv_closed, iv_is_empty};
+
+import domains.product.{dp_reduce};
+
+import types.error.{TypeRefusal};
+
+import types.int_set.{IntSpan};
+
+import types.int_set_cong_seg.{IntDiffRes, uniform_segment_covered};
+
+import types.int_set_cover_sweep.{SpanCongEntry};
+
+/// Coordinate sweep event entering (`is_enter == true`) or leaving a partial negative span.
+/// ## Fields
+/// - `coord`: finite integer coordinate at which the event fires.
+/// - [is_enter]: `true` to activate [partial_idx], `false` to deactivate it.
+/// - [partial_idx]: index into `SweepCtx.partial`.
+local struct SweepEvent { coord: int, is_enter: bool, partial_idx: int }
+
+/// Immutable sweep-line context over one reduced positive progression segment.
+/// ## Fields
+/// - [cong]: base positive congruence.
+/// - [full_effs]: effective negative congruences active across the entire base span.
+/// - [partial]: partially overlapping effective negative `(span, cong)` entries.
+/// - [neg_finite]: sorted negative literal set.
+struct SweepCtx { cong: Congruence, full_effs: [Congruence], partial: [SpanCongEntry], neg_finite: FiniteSet }
+
+/// Outcome of evaluating one uniform sub-segment during [sweep_ctx_run].
+/// ## Fields
+/// - [keep_going]: `false` iff a concrete uncovered witness (`#ok(false)`) was proved.
+/// - [first_err]: preserved first `TypeRefusal` encountered so far (`#none` if none).
+struct EvalSegOut { keep_going: bool, first_err: TypeRefusal | #none }
+
+/// Initial sweep-line state containing pre-active partial indices and interior events.
+/// ## Fields
+/// - [act]: partial indices active at `base.lo`.
+/// - [evs]: unsorted interior enter/exit events strictly inside `base`.
+local struct SweepInit { act: Map(int, bool), evs: [SweepEvent] }
+
+/// Bottom-up iterative merge sort for `[SweepEvent]` ascending by `coord` in $O(k \log k)$.
+/// ## Params
+/// - [xs]: unsorted sweep events.
+/// ## Returns
+/// Events sorted ascending by `coord`.
+local sort_sweep_events(xs: [SweepEvent]) -> [SweepEvent] {
+  n = xs.len;
+  de = SweepEvent(coord: 0, is_enter: false, partial_idx: 0);
+  if n <= 1 { xs } else {
+    // Bottom-up merge sort by coordinate: each pass doubles the sorted run width `w`.
+    loop {
+      initial w = 1;
+      initial .cur = xs;
+      while w < n;
+      // One pass: merge each adjacent pair of width-`w` runs, left to right.
+      cur' = loop {
+        initial s = 0;
+        initial .out: [SweepEvent] = [];
+        while s < n;
+        mid = min(s + w, n);
+        end = min(s + w * 2, n);
+        // Two-pointer merge of `cur[s..mid]` and `cur[mid..end]`.
+        out' = loop {
+          initial i = s;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < end;
+          vi = cur[i] else #outOfBounds -> de;
+          vj = cur[j] else #outOfBounds -> de;
+          // Ties take the left event first, which keeps the sort stable.
+          if j >= end || i < mid && vi.coord <= vj.coord {
+            i' = i + 1;
+            acc' = acc.push(vi);
+          } else {
+            j' = j + 1;
+            acc' = acc.push(vj);
+          };
+        }.acc;
+        s' = end;
+      }.out;
+      w' = w * 2;
+    }.cur
+  }
+}
+
+/// Seeds the active set at `base.lo` and collects interior enter/exit events for [ctx].
+/// ## Params
+/// - [ctx]: sweep-line context.
+/// - [base]: base positive span.
+/// ## Returns
+/// [SweepInit] containing initially active partial indices and unsorted interior events.
+local build_sweep_events(ctx: SweepCtx, base: IntSpan) -> SweepInit {
+  def_e = SpanCongEntry(span: IntSpan(lo: #negInf, hi: #negInf), cong: ctx.cong);
+  // For each partial entry, mark it active at `base.lo` or emit enter/exit events inside `base`.
+  st = loop {
+    initial idx = 0;
+    initial .act: Map(int, bool) = Map();
+    initial .evs: [SweepEvent] = [];
+    while idx < ctx.partial.len;
+    sp = (ctx.partial[idx] else #outOfBounds -> def_e).span;
+    // An entry that starts at or before `base.lo` is active from the first segment on.
+    act1 = if bound_le(sp.lo, base.lo) { act.set(idx, true) } else { act };
+    // An entry that starts inside `base` enters at its own `lo`.
+    evs1: [SweepEvent] = if bound_gt(sp.lo, base.lo) {
+      match sp.lo { #finite(a) -> evs.push(SweepEvent(coord: a, is_enter: true, partial_idx: idx)), _ -> evs }
+    } else { evs };
+    // An entry that ends inside `base` leaves at `hi + 1`, the first value it no longer covers.
+    evs2: [SweepEvent] = if bound_lt(sp.hi, base.hi) {
+      match sp.hi {
+        #finite(b) -> evs1.push(SweepEvent(coord: b + 1, is_enter: false, partial_idx: idx)),
+        _ -> evs1,
+      }
+    } else { evs1 };
+    idx' = idx + 1;
+    act' = act1;
+    evs' = evs2;
+  };
+  SweepInit(act: st.act, evs: st.evs)
+}
+
+/// Evaluates one uniform sub-segment `[lo, hi]` with the currently [active] partial entries.
+///
+/// Mirrors `SweepCtx::eval_segment`: records [first_err] on refusal without aborting, so a subsequent
+/// uncovered segment can still return `#ok(false)`.
+/// ## Params
+/// - [ctx]: sweep-line context.
+/// - [lo]: inclusive segment lower bound.
+/// - [hi]: inclusive segment upper bound.
+/// - [active]: active partial entry index set (`Map(int, bool)`).
+/// - [first_err]: first refusal observed in earlier segments (`#none` if none yet).
+/// ## Returns
+/// [EvalSegOut] with `keep_going = false` on concrete non-coverage, else updated `first_err`.
+sweep_ctx_eval_segment(
+  ctx: SweepCtx,
+  lo: Bound,
+  hi: Bound,
+  active: Map(int, bool),
+  first_err: TypeRefusal | #none,
+) -> EvalSegOut {
+  red = dp_reduce(iv_closed(lo, hi), ctx.cong);
+  if iv_is_empty(red.interval) { EvalSegOut(keep_going: true, first_err:) } else {
+    // Combine full-span effective congruences with active partial congruences. Sort the active indices so the
+    // congruences are gathered in a fixed order.
+    akeys = sort_ints(active.keys());
+    def_e = SpanCongEntry(span: IntSpan(lo: #negInf, hi: #negInf), cong: ctx.cong);
+    // Effective congruences on this segment: the full-span ones plus every active partial one.
+    effs = loop {
+      initial i = 0;
+      initial .acc = ctx.full_effs;
+      while i < akeys.len;
+      pidx = akeys[i] else #outOfBounds -> 0;
+      i' = i + 1;
+      acc' = acc.push((ctx.partial[pidx] else #outOfBounds -> def_e).cong);
+    }.acc;
+    match iv_as_singleton(red.interval) {
+      #none -> match uniform_segment_covered(red.interval, red.congruence, effs, ctx.neg_finite) {
+        #ok(cov) -> EvalSegOut(keep_going: cov, first_err:),
+        // A refusal is remembered, not returned, so a later uncovered segment can still answer `false`.
+        #err(err) -> {
+          next_err: TypeRefusal | #none = match first_err { #none -> err, prev -> prev };
+          EvalSegOut(keep_going: true, first_err: next_err)
+        },
+      },
+      v -> {
+        cov = fs_contains(ctx.neg_finite, v)
+          // A single value is covered by a negative literal or by any effective congruence.
+          || loop {
+            initial i = 0;
+            initial .hit = false;
+            while i < effs.len && !hit;
+            i' = i + 1;
+            hit' = cong_contains(effs[i] else #outOfBounds -> ctx.cong, v);
+          }.hit;
+        EvalSegOut(keep_going: cov, first_err:)
+      },
+    }
+  }
+}
+
+/// Runs the coordinate sweep-line over [base] partitioning partial negative spans into uniform sub-segments.
+/// ## Params
+/// - [ctx]: sweep-line context.
+/// - [base]: base positive span.
+/// ## Returns
+/// `#ok(true)` if all segments are covered, `#ok(false)` if any segment has an uncovered witness, or
+/// `#err(first_err)` if every non-covered segment refused.
+sweep_ctx_run(ctx: SweepCtx, base: IntSpan) -> IntDiffRes {
+  init_st = build_sweep_events(ctx, base);
+  events = sort_sweep_events(init_st.evs);
+  de = SweepEvent(coord: 0, is_enter: false, partial_idx: 0);
+  // Sweep consecutive event coordinates evaluating each uniform sub-segment.
+  sw = loop {
+    initial i = 0;
+    initial .cur_lo = base.lo;
+    initial .act = init_st.act;
+    initial .first_err: TypeRefusal | #none = #none;
+    initial .ok = true;
+    while i < events.len && ok;
+    ev_x = (events[i] else #outOfBounds -> de).coord;
+    seg_hi: Bound = #finite(ev_x - 1);
+    eval1 = if bound_le(cur_lo, seg_hi) { sweep_ctx_eval_segment(ctx, cur_lo, seg_hi, act, first_err) } else {
+      EvalSegOut(keep_going: true, first_err:)
+    };
+    if !eval1.keep_going {
+      ok' = false;
+    } else {
+      // Apply all enter/exit updates sharing coordinate `ev_x`.
+      upd = loop {
+        initial .k = i;
+        initial .a2 = act;
+        while k < events.len && (events[k] else #outOfBounds -> de).coord == ev_x;
+        ev = events[k] else #outOfBounds -> de;
+        k' = k + 1;
+        a2' = if ev.is_enter { a2.set(ev.partial_idx, true) } else { a2.remove(ev.partial_idx) };
+      };
+      i' = upd.k;
+      act' = upd.a2;
+      cur_lo' = #finite(ev_x);
+      first_err' = eval1.first_err;
+    };
+  };
+  if !sw.ok { #ok(false) } else {
+    tail_eval = if bound_le(sw.cur_lo, base.hi) {
+      sweep_ctx_eval_segment(ctx, sw.cur_lo, base.hi, sw.act, sw.first_err)
+    } else { EvalSegOut(keep_going: true, first_err: sw.first_err) };
+    if !tail_eval.keep_going { #ok(false) } else {
+      match tail_eval.first_err { #none -> #ok(true), err -> #err(err) }
+    }
+  }
+}

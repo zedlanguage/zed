@@ -1,0 +1,499 @@
+//! Canonical $O(k \log k)$ algebraic normalization for `TypeArena::inter`, `TypeArena::record`,
+//! `TypeArena::closed_record`, `normalize_record_fields`, and `intersect_records`.
+//!
+//! Mirrors the intersection driver of `crates/zed-types/src/arena_ops.rs` and record
+//! normalization/intersection in `crates/zed-types/src/record.rs`.
+
+import types.arena_ctors.{arena_atom, arena_atom_payload, arena_float, arena_int_domain};
+
+import types.arena_inter_acc.{InterAcc, inter_absorb, inter_acc_new, retain_without_id, sort_record_fields};
+
+import types.arena_intern.{arena_intern_raw};
+
+import types.arena_node.{
+  ArenaId,
+  RecordField,
+  RecordType,
+  TypeArena,
+  TypeId,
+  arena_carriers,
+  arena_get,
+  record_type_field,
+  record_type_is_any_struct,
+  type_id_eq,
+};
+
+import types.arena_ops_union.{has_complementary_pair, sort_dedup_type_ids};
+
+import types.carrier.{carrier_mask_all, carrier_mask_inter, carrier_mask_is_empty};
+
+/// Pair `(arena, fields_opt)` returned by [normalize_record_fields].
+///
+/// ## Fields
+/// - [arena]: updated `TypeArena`.
+/// - [fields]: canonical sorted `[RecordField]`, or `#none` when a field collapsed to `never`.
+struct NormFieldsOut { arena: TypeArena, fields: [RecordField] | #none }
+
+/// Pair `(arena, rec_opt)` returned by [intersect_records].
+///
+/// ## Fields
+/// - [arena]: updated `TypeArena`.
+/// - [rec]: canonical intersected `RecordType`, or `#none` when provably empty.
+struct InterRecOut { arena: TypeArena, rec: RecordType | #none }
+
+/// Sorts [raw] by `SymId`, intersects duplicate field names via [arena_inter], and rejects `never`.
+///
+/// Mirrors `crate::record::normalize_record_fields`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [raw]: unsorted field list possibly containing duplicates.
+///
+/// ## Returns
+/// [NormFieldsOut] with canonical sorted fields or `#none` when empty.
+normalize_record_fields(arena: TypeArena, raw: [RecordField]) -> NormFieldsOut {
+  sorted = sort_record_fields(raw);
+  def_f = RecordField(name: 0, ty: TypeId(raw: 0));
+  // Walk the name-sorted fields; a `never` field type makes the whole record uninhabited (`bad`).
+  st = loop {
+    initial i = 0;
+    initial .a = arena;
+    initial .out: [RecordField] = [];
+    initial .bad = false;
+    while i < sorted.len && !bad;
+    fi = sorted[i] else #outOfBounds -> def_f;
+    if type_id_eq(fi.ty, a.never) {
+      bad' = true;
+    } else {
+      // Gather the types of every later field with the same name so they can be intersected together.
+      dup = loop {
+        initial .j = i + 1;
+        initial .parts: [TypeId] = [fi.ty];
+        initial .hit_never = false;
+        while j < sorted.len && !hit_never;
+        fj = sorted[j] else #outOfBounds -> def_f;
+        // Names are sorted, so the first different name ends the duplicate run.
+        if fj.name != fi.name {
+          break;
+        } else if type_id_eq(fj.ty, a.never) {
+          hit_never' = true;
+        } else {
+          j' = j + 1;
+          parts' = parts.push(fj.ty);
+        };
+      };
+      if dup.hit_never {
+        bad' = true;
+      } else if dup.parts.len > 1 {
+        ri = arena_inter(a, dup.parts);
+        if type_id_eq(ri.id, ri.arena.never) {
+          a' = ri.arena;
+          bad' = true;
+        } else {
+          a' = ri.arena;
+          out' = out.push(RecordField(name: fi.name, ty: ri.id));
+          i' = dup.j;
+        };
+      } else {
+        out' = out.push(fi);
+        i' = dup.j;
+      };
+    };
+  };
+  if st.bad { NormFieldsOut(arena: st.a, fields: #none) } else { NormFieldsOut(arena: st.a, fields: st.out) }
+}
+
+/// Fast two-pointer intersection of two canonical `RecordType`s in $O(|lhs| + |rhs|)$.
+///
+/// Mirrors `crate::record::intersect_two_records`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [lhs]: first record type.
+/// - [rhs]: second record type.
+///
+/// ## Returns
+/// [InterRecOut] with intersected `RecordType` or `#none` when incompatible.
+local intersect_two_records(arena: TypeArena, lhs: RecordType, rhs: RecordType) -> InterRecOut {
+  out_open = lhs.open && rhs.open;
+  def_f = RecordField(name: 0, ty: TypeId(raw: 0));
+  // Two-pointer merge over both name-sorted field lists.
+  st = loop {
+    initial i = 0;
+    initial j = 0;
+    initial .a = arena;
+    initial .out: [RecordField] = [];
+    initial .bad = false;
+    // `bad` records an empty intersection: a `never` field, or a field missing from a closed record.
+    while (i < lhs.fields.len || j < rhs.fields.len) && !bad;
+    if i < lhs.fields.len && j < rhs.fields.len {
+      lf = lhs.fields[i] else #outOfBounds -> def_f;
+      rf = rhs.fields[j] else #outOfBounds -> def_f;
+      if lf.name == rf.name {
+        // Field in both records: its type is the meet of the two field types.
+        ri = arena_inter(a, [lf.ty, rf.ty]);
+        if type_id_eq(ri.id, ri.arena.never) {
+          a' = ri.arena;
+          bad' = true;
+        } else {
+          a' = ri.arena;
+          out' = out.push(RecordField(name: lf.name, ty: ri.id));
+          i' = i + 1;
+          j' = j + 1;
+        };
+      } else if lf.name < rf.name {
+        // Field only in `lhs`: allowed only when `rhs` is open. The `rhs`-only case below is symmetric.
+        if !rhs.open {
+          bad' = true;
+        } else {
+          out' = out.push(lf);
+          i' = i + 1;
+        };
+      } else if !lhs.open {
+        bad' = true;
+      } else {
+        out' = out.push(rf);
+        j' = j + 1;
+      };
+    } else if i < lhs.fields.len {
+      // One list is exhausted: the other's remaining fields need the exhausted side to be open.
+      if !rhs.open {
+        bad' = true;
+      } else {
+        lf = lhs.fields[i] else #outOfBounds -> def_f;
+        out' = out.push(lf);
+        i' = i + 1;
+      };
+    } else if !lhs.open {
+      bad' = true;
+    } else {
+      rf = rhs.fields[j] else #outOfBounds -> def_f;
+      out' = out.push(rf);
+      j' = j + 1;
+    };
+  };
+  if st.bad { InterRecOut(arena: st.a, rec: #none) } else {
+    InterRecOut(arena: st.a, rec: RecordType(fields: st.out, open: out_open))
+  }
+}
+
+/// Validates and collects all fields from [records] against closed reference [cref].
+///
+/// ## Params
+/// - [records]: positive structural record list.
+/// - [cref]: closed record defining the exact allowed field set.
+///
+/// ## Returns
+/// Flattened `[RecordField]` array, or `#none` on field mismatch.
+local collect_closed_record_fields(records: [RecordType], cref: RecordType) -> [RecordField] | #none {
+  empty_fs: [RecordField] = [];
+  def_r = RecordType(fields: empty_fs, open: true);
+  def_f = RecordField(name: 0, ty: TypeId(raw: 0));
+  // Gather every field of every record; each must name a field of the closed record `cref`.
+  chk = loop {
+    initial i = 0;
+    initial .raw: [RecordField] = [];
+    initial .ok = true;
+    while i < records.len && ok;
+    r = records[i] else #outOfBounds -> def_r;
+    // A closed record with a different field count cannot equal `cref`.
+    if !r.open && r.fields.len != cref.fields.len {
+      ok' = false;
+    } else {
+      // Check each field name against `cref`; an unknown name makes the intersection empty.
+      f_ok = loop {
+        initial j = 0;
+        initial .acc = raw;
+        initial .good = true;
+        while j < r.fields.len && good;
+        f = r.fields[j] else #outOfBounds -> def_f;
+        match record_type_field(cref, f.name) {
+          #none -> {
+            good' = false;
+          },
+          _ -> {
+            j' = j + 1;
+            acc' = acc.push(f);
+          },
+        };
+      };
+      if !f_ok.good {
+        ok' = false;
+      } else {
+        i' = i + 1;
+        raw' = f_ok.acc;
+      };
+    };
+  };
+  if chk.ok { chk.raw } else { #none }
+}
+
+/// Exact set-theoretic intersection of a non-empty list of positive `RecordType`s in $O(F \log F)$.
+///
+/// Mirrors `crate::record::intersect_records`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [records]: positive structural record constraints.
+///
+/// ## Returns
+/// [InterRecOut] holding the merged `RecordType` or `#none` when empty.
+intersect_records(arena: TypeArena, records: [RecordType]) -> InterRecOut {
+  empty_fs: [RecordField] = [];
+  def_r = RecordType(fields: empty_fs, open: true);
+  if records.len == 0 { InterRecOut(arena:, rec: #none) } else if records.len == 1 {
+    InterRecOut(arena:, rec: records[0] else #outOfBounds -> def_r)
+  } else if records.len == 2 {
+    r0 = records[0] else #outOfBounds -> def_r;
+    r1 = records[1] else #outOfBounds -> def_r;
+    intersect_two_records(arena, r0, r1)
+  } else {
+    // Index of the first closed record (`-1` when every record is open).
+    closed_idx = loop {
+      initial i = 0;
+      initial .found = -1;
+      while i < records.len && found < 0;
+      r = records[i] else #outOfBounds -> def_r;
+      if !r.open {
+        found' = i;
+      } else {
+        i' = i + 1;
+      };
+    }.found;
+    if closed_idx >= 0 {
+      cref = records[closed_idx] else #outOfBounds -> def_r;
+      match collect_closed_record_fields(records, cref) {
+        #none -> InterRecOut(arena:, rec: #none),
+        raw -> if raw.len == 0 { InterRecOut(arena:, rec: RecordType(fields: [], open: false)) } else {
+          nf = normalize_record_fields(arena, raw);
+          match nf.fields {
+            #none -> InterRecOut(arena: nf.arena, rec: #none),
+            fs -> InterRecOut(arena: nf.arena, rec: RecordType(fields: fs, open: false)),
+          }
+        },
+      }
+    } else {
+      // Every record is open: concatenate all fields and normalize the duplicates.
+      raw_all = loop {
+        initial i = 0;
+        initial .acc: [RecordField] = [];
+        while i < records.len;
+        r = records[i] else #outOfBounds -> def_r;
+        i' = i + 1;
+        acc' = acc ++ r.fields;
+      }.acc;
+      if raw_all.len == 0 { InterRecOut(arena:, rec: RecordType(fields: [], open: true)) } else {
+        nf = normalize_record_fields(arena, raw_all);
+        match nf.fields {
+          #none -> InterRecOut(arena: nf.arena, rec: #none),
+          fs -> InterRecOut(arena: nf.arena, rec: RecordType(fields: fs, open: true)),
+        }
+      }
+    }
+  }
+}
+
+/// Finalizes sorted deduplicated intersection operands into `any`, singleton, or `#inter`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [members]: unnormalized operand handles.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+local finalize_inter(arena: TypeArena, members: [TypeId]) -> ArenaId {
+  sorted = sort_dedup_type_ids(members);
+  if sorted.len == 0 { ArenaId(arena:, id: arena.any) } else if sorted.len == 1 {
+    ArenaId(arena:, id: sorted[0] else #outOfBounds -> arena.any)
+  } else { arena_intern_raw(arena, #inter(sorted)) }
+}
+
+/// Materializes accumulated intersection components in [acc] into a canonical `TypeId`.
+///
+/// Mirrors `InterAcc::finish`.
+///
+/// ## Params
+/// - [acc]: populated accumulator.
+/// - [arena]: active arena.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+local inter_finish(acc: InterAcc, arena: TypeArena) -> ArenaId {
+  if acc.empty || acc.has_bool && acc.bool_bits == 0 { ArenaId(arena:, id: arena.never) } else {
+    // Re-add the bool member: bit 1 keeps `false`, bit 2 keeps `true`, both bits keep plain `bool`.
+    m0 = if !acc.has_bool { acc.rest } else if acc.bool_bits == 1 {
+      acc.rest.push(arena.bool_false)
+    } else if acc.bool_bits == 2 { acc.rest.push(arena.bool_true) } else { acc.rest.push(arena.bool_ty) };
+    // The met int and float domains each become one interned member.
+    (a1, m1) = match acc.int_acc {
+      #none -> (arena, m0),
+      dom -> {
+        ri = arena_int_domain(arena, dom);
+        (ri.arena, m0.push(ri.id))
+      },
+    };
+    (a2, m2) = match acc.float_acc {
+      #none -> (a1, m1),
+      fd -> {
+        rf = arena_float(a1, fd);
+        (rf.arena, m1.push(rf.id))
+      },
+    };
+    // A specific atom replaces the `any_atom` member, which it refines.
+    (a3, m3) = match acc.bare_atom {
+      #none -> (a2, m2),
+      sym -> {
+        ra = arena_atom(a2, sym);
+        (ra.arena, retain_without_id(m2, a2.any_atom).push(ra.id))
+      },
+    };
+    // Payload atom: meet all collected payloads; a `never` payload empties the whole intersection.
+    r4 = match acc.payload_tag {
+      #none -> #ok((a3, m3)),
+      tag -> {
+        mp = arena_inter(a3, acc.payload_parts);
+        ap = arena_atom_payload(mp.arena, tag, mp.id);
+        if type_id_eq(ap.id, ap.arena.never) { #empty(ap.arena) } else {
+          #ok((ap.arena, retain_without_id(m3, a3.any_atom).push(ap.id)))
+        }
+      },
+    };
+    match r4 {
+      #empty(ae) -> ArenaId(arena: ae, id: ae.never),
+      // Records meet field by field; a contradictory field makes the result `never`.
+      #ok((a4, m4)) -> if acc.records.len == 0 { finalize_inter(a4, m4) } else {
+        ir = intersect_records(a4, acc.records);
+        match ir.rec {
+          #none -> ArenaId(arena: ir.arena, id: ir.arena.never),
+          merged -> if record_type_is_any_struct(merged) {
+            finalize_inter(ir.arena, m4.push(ir.arena.any_struct))
+          } else {
+            rr = arena_intern_raw(ir.arena, #record(merged));
+            finalize_inter(rr.arena, m4.push(rr.id))
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Iteratively flattens nested `#inter` nodes and canonicalizes `A & B & ...` in $O(k \log k)$.
+///
+/// Mirrors `crate::arena_ops::build_inter` and `TypeArena::inter`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [members]: intersection operand handles.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_inter(arena: TypeArena, members: [TypeId]) -> ArenaId {
+  def_id = TypeId(raw: 0);
+  // Flatten nested intersections with an explicit stack; `any` members drop out and `never` stops the walk.
+  st = loop {
+    initial stack = members;
+    initial .flat: [TypeId] = [];
+    initial .hit_never = false;
+    while stack.len > 0 && !hit_never;
+    // Pop the top of the stack in O(1); `s0` is the stack without its last element.
+    (s0, id) = match stack.pop() { #empty -> ([], def_id), p -> p };
+    if type_id_eq(id, arena.any) {
+      stack' = s0;
+    } else if type_id_eq(id, arena.never) {
+      hit_never' = true;
+      stack' = s0;
+    } else {
+      match arena_get(arena, id) {
+        #inter(children) -> {
+          stack' = s0 ++ children;
+        },
+        _ -> {
+          stack' = s0;
+          flat' = flat.push(id);
+        },
+      };
+    };
+  };
+  if st.hit_never { ArenaId(arena:, id: arena.never) } else if st.flat.len == 0 {
+    ArenaId(arena:, id: arena.any)
+  } else {
+    sorted = sort_dedup_type_ids(st.flat);
+    if has_complementary_pair(arena, sorted) { ArenaId(arena:, id: arena.never) } else {
+      // `all_m`: carriers shared by every member; `pos_m`: carriers shared by the non-negated members.
+      masks = loop {
+        initial i = 0;
+        initial .all_m = carrier_mask_all();
+        initial .pos_m = carrier_mask_all();
+        while i < sorted.len;
+        id = sorted[i] else #outOfBounds -> def_id;
+        cm = arena_carriers(arena, id);
+        is_neg = match arena_get(arena, id) { #neg(_) -> true, _ -> false };
+        i' = i + 1;
+        all_m' = carrier_mask_inter(all_m, cm);
+        pos_m' = if is_neg { pos_m } else { carrier_mask_inter(pos_m, cm) };
+      };
+      // No runtime carrier common to all members means no value can inhabit the intersection.
+      if carrier_mask_is_empty(masks.all_m) { ArenaId(arena:, id: arena.never) } else {
+        // Absorb members into the accumulator until it proves the intersection empty.
+        acc = loop {
+          initial i = 0;
+          initial .cur = inter_acc_new();
+          while i < sorted.len && !cur.empty;
+          id = sorted[i] else #outOfBounds -> def_id;
+          i' = i + 1;
+          cur' = inter_absorb(cur, arena, id, masks.pos_m);
+        }.cur;
+        inter_finish(acc, arena)
+      }
+    }
+  }
+}
+
+/// Shared internal helper for [arena_record] and [arena_closed_record].
+///
+/// Mirrors `TypeArena::intern_record_vec`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [raw]: unsorted field entries.
+/// - [open]: `true` for open width-subtyped record, `false` for exact closed record.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+local intern_record_vec(arena: TypeArena, raw: [RecordField], open: bool) -> ArenaId {
+  if raw.len == 0 {
+    if open { ArenaId(arena:, id: arena.any_struct) } else {
+      arena_intern_raw(arena, #record(RecordType(fields: [], open: false)))
+    }
+  } else {
+    nf = normalize_record_fields(arena, raw);
+    match nf.fields {
+      #none -> ArenaId(arena: nf.arena, id: nf.arena.never),
+      fs -> arena_intern_raw(nf.arena, #record(RecordType(fields: fs, open:))),
+    }
+  }
+}
+
+/// Interns an open structural record type `{ f1: T1, ... }` (width-subtyped).
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [fields]: field entries (duplicates intersected, any `never` collapses to `never`).
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_record(arena: TypeArena, fields: [RecordField]) -> ArenaId {
+  intern_record_vec(arena, fields, true)
+}
+
+/// Interns an exact closed structural record type `{| f1: T1, ... |}`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [fields]: field entries (duplicates intersected, any `never` collapses to `never`).
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_closed_record(arena: TypeArena, fields: [RecordField]) -> ArenaId {
+  intern_record_vec(arena, fields, false)
+}

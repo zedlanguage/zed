@@ -1,0 +1,128 @@
+//! Static type finiteness check (`is_finite_type`) used by `TypeArena::range` canonicalization.
+//!
+//! Mirrors `crates/zed-types/src/coll_rules.rs::is_finite_type` so `types.arena_ctors` stays acyclic and
+//! `types.arena_mu_hooks` stays well under the 500-LOC ceiling.
+
+import domains.product.{IntDomain};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+/// Returns `true` iff [dom] is guaranteed to have a finite number of integer elements.
+///
+/// ## Params
+/// - [dom]: reduced integer domain.
+///
+/// ## Returns
+/// `true` when `dom.finite` is present or `dom.interval` has finite bounds on both sides.
+local is_bounded_int(dom: IntDomain) -> bool {
+  match dom.finite {
+    #none -> match dom.interval { #empty -> true, #range(#finite(_), #finite(_)) -> true, _ -> false },
+    _ -> true,
+  }
+}
+
+/// Pushes all handles from [items] onto [stack].
+///
+/// ## Params
+/// - [stack]: target stack.
+/// - [items]: type handles to append.
+///
+/// ## Returns
+/// Extended stack.
+local push_tids(stack: [TypeId], items: [TypeId]) -> [TypeId] {
+  def_id = TypeId(raw: 0);
+  // Append the items in order.
+  loop {
+    initial i = 0;
+    initial .out = stack;
+    while i < items.len;
+    cid = items[i] else #outOfBounds -> def_id;
+    i' = i + 1;
+    out' = out.push(cid);
+  }.out
+}
+
+/// Conservative greatest-fixpoint check returning `true` when [ty] is statically finite.
+///
+/// Mirrors `crate::coll_rules::is_finite_type` for `TypeArena::range` canonicalization.
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [ty]: root type handle.
+///
+/// ## Returns
+/// `true` iff every inhabitant domain of [ty] is provably finite.
+is_finite_type(arena: TypeArena, ty: TypeId) -> bool {
+  def_id = TypeId(raw: 0);
+  no_ids: [TypeId] = [];
+  // Depth-first walk; `ok` turns false at the first node with infinitely many values.
+  loop {
+    initial stack: [TypeId] = [ty];
+    initial seen: Map(int, bool) = Map();
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    // Pop the top of the stack in O(1); `st0` is the stack without its last element.
+    (st0, cur) = match stack.pop() { #empty -> (no_ids, def_id), p -> p };
+    // A node already visited adds nothing new (this also stops cycles through `mu`).
+    if seen.get(cur.raw) else #notFound -> false {
+      stack' = st0;
+    } else {
+      seen' = seen.set(cur.raw, true);
+      match arena_get(arena, cur) {
+        #never -> {
+          stack' = st0;
+        },
+        #unit -> {
+          stack' = st0;
+        },
+        #bool -> {
+          stack' = st0;
+        },
+        #boolLit(_) -> {
+          stack' = st0;
+        },
+        #atom(_) -> {
+          stack' = st0;
+        },
+        // An integer domain is finite when it lists literals or both interval bounds are finite.
+        #int(dom) -> if is_bounded_int(dom) {
+          stack' = st0;
+        } else {
+          ok' = false;
+          stack' = st0;
+        },
+        #atomPayload(_, p) -> {
+          stack' = st0.push(p);
+        },
+        #tuple(items) -> {
+          stack' = push_tids(st0, items);
+        },
+        #union(items) -> {
+          stack' = push_tids(st0, items);
+        },
+        // An open record admits arbitrary extra fields, so it has infinitely many values.
+        #record(rec) -> if rec.open {
+          ok' = false;
+          stack' = st0;
+        } else {
+          // Closed record is finite iff every field type is finite.
+          stack' = loop {
+            initial i = 0;
+            initial .w = st0;
+            while i < rec.fields.len;
+            f_ty = match rec.fields[i] { #outOfBounds -> def_id, f -> f.ty };
+            i' = i + 1;
+            w' = w.push(f_ty);
+          }.w;
+        },
+        #diff(lhs, _) -> {
+          stack' = st0.push(lhs);
+        },
+        _ -> {
+          ok' = false;
+          stack' = st0;
+        },
+      };
+    };
+  }.ok
+}

@@ -1,0 +1,81 @@
+//! Deterministic ascending iteration over the carriers set in a `CarrierMask`.
+//!
+//! Mirrors `CarrierIter`, `CarrierMask::iter`, and the `Iterator`/`ExactSizeIterator` impls of
+//! `crates/zed-types/src/carrier.rs`.
+
+import types.carrier.{Carrier, CarrierMask, carrier_bits_ctz, carrier_from_bit, carrier_mask_count};
+
+/// Deterministic ascending iterator over carriers set in a `CarrierMask`.
+///
+/// ## Fields
+/// - [remaining]: bitmask of unyielded carrier bits.
+struct CarrierIter { remaining: int }
+
+/// Result of advancing a [CarrierIter] by one step.
+///
+/// ## Variants
+/// - [#done]: iterator exhausted.
+/// - [#next]: yielded `Carrier` and remaining [CarrierIter].
+type CarrierStep = #done | #next(Carrier, CarrierIter);
+
+/// Creates a deterministic ascending [CarrierIter] over all set carriers in [m].
+///
+/// ## Params
+/// - [m]: carrier mask.
+///
+/// ## Returns
+/// Initialized [CarrierIter].
+carrier_mask_iter(m: CarrierMask) -> CarrierIter {
+  CarrierIter(remaining: bitAnd(m.bits, 262143))
+}
+
+/// Advances [it] by one carrier in ascending bit order.
+///
+/// ## Params
+/// - [it]: current iterator state.
+///
+/// ## Returns
+/// `#done` if exhausted, or `#next(carrier, next_iter)`.
+carrier_iter_next(it: CarrierIter) -> CarrierStep {
+  if it.remaining == 0 { #done } else {
+    bit = carrier_bits_ctz(it.remaining);
+    next_rem = bitAnd(it.remaining, it.remaining - 1);
+    match carrier_from_bit(bit) { #none -> #done, c -> #next(c, CarrierIter(remaining: next_rem)) }
+  }
+}
+
+/// Returns the exact count of remaining unyielded carriers in [it].
+///
+/// ## Params
+/// - [it]: current iterator state.
+///
+/// ## Returns
+/// Exact remaining element count.
+carrier_iter_len(it: CarrierIter) -> int {
+  carrier_mask_count(CarrierMask(bits: it.remaining))
+}
+
+/// Collects all carriers set in [m] into a deterministic ascending array.
+///
+/// ## Params
+/// - [m]: carrier mask.
+///
+/// ## Returns
+/// Ascending ``Carrier`` array.
+carrier_mask_to_list(m: CarrierMask) -> [Carrier] {
+  // Drain the iterator, collecting the carriers in ascending bit order.
+  loop {
+    initial it = carrier_mask_iter(m);
+    initial .out: [Carrier] = [];
+    while it.remaining != 0;
+    match carrier_iter_next(it) {
+      #done -> {
+        break;
+      },
+      #next(c, next_it) -> {
+        it' = next_it;
+        out' = out.push(c);
+      },
+    };
+  }.out
+}

@@ -1,0 +1,333 @@
+//! Dense-indexed [FiniteLattice] constructors (`new`, `trivial`, `flat`, `chain`) and $O(1)$ table lookups
+//! (`design/04-04 §2.2`).
+//!
+//! Mirrors the constructor and accessor API of `crates/zed-types/src/facet/lattice.rs` 1-to-1; exhaustive
+//! 9-law verification lives in `types.facet.lattice_verify` and canonical BLAKE3 hashing / structural
+//! equality live in `types.facet.lattice_hash`.
+
+import types.core_rt.fmt_num.{int_to_str};
+
+import types.facet.error.{FacetError};
+
+import types.facet.lattice_tables as lt;
+
+/// Re-exported meet table cell (`#empty | #elem(int)`).
+type MeetCell = lt.MeetCell;
+
+/// Re-exported optional meet table (`lt.OptMeetTable`).
+type OptMeetTable = lt.OptMeetTable;
+
+/// Re-exported optional element index table (`lt.OptElemTable`).
+type OptElemTable = lt.OptElemTable;
+
+/// Re-exported dense-indexed finite lattice (`lt.FiniteLattice`).
+type FiniteLattice = lt.FiniteLattice;
+
+/// Constructs a [FiniteLattice] from explicit tables, validating dimensions and bounds.
+///
+/// Defaults [widen] to [join] and [narrow] to `(a, b) -> b` per `design/04-04 §2.2` when `#none` is passed.
+/// Mirrors `FiniteLattice::new` 1-to-1.
+///
+/// ## Params
+/// - [elem_names]: non-empty element name list (`1..=65535`).
+/// - [top]: index of `top` in `0..elem_names.len`.
+/// - [le]: row-major `n * n` partial-order table.
+/// - [join]: row-major `n * n` join table.
+/// - [meet]: optional row-major `n * n` meet table.
+/// - [widen]: optional row-major `n * n` widen table.
+/// - [narrow]: optional row-major `n * n` narrow table.
+///
+/// ## Returns
+/// `#ok(FiniteLattice)` or `#err(FacetError)`.
+lattice_new(
+  elem_names: [Utf8String],
+  top: int,
+  le: [bool],
+  join: [int],
+  meet: OptMeetTable,
+  widen: OptElemTable,
+  narrow: OptElemTable,
+) -> #ok(FiniteLattice) | #err(FacetError) {
+  n = elem_names.len;
+  // Mirror Rust `n == 0 || n > usize::from(u16::MAX)` -> EmptyLattice.
+  if n == 0 || n > 65535 { #err(#emptyLattice) } else {
+    n_sq = n * n;
+    if top < 0 || top >= n {
+      msg = "top index " ++ int_to_str(top) ++ " out of range 0.." ++ int_to_str(n);
+      #err(#malformedLatticeTable(msg))
+    } else if le.len != n_sq || join.len != n_sq {
+      msg = "expected "
+        ++ int_to_str(n_sq)
+        ++ " entries for le/join, got "
+        ++ int_to_str(le.len)
+        ++ "/"
+        ++ int_to_str(join.len);
+      #err(#malformedLatticeTable(msg))
+    } else {
+      match lt.lattice_check_elem_table("join", join, n) {
+        #err(e) -> #err(e),
+        #ok -> {
+          meet_ok = match meet { #none -> #ok, #some(m) -> lt.lattice_validate_meet_table(m, n, n_sq) };
+          match meet_ok {
+            #err(e) -> #err(e),
+            #ok -> {
+              widen_res = match widen {
+                #none -> #ok(join),
+                #some(wt) -> lt.lattice_validate_supplied("widen", wt, n, n_sq),
+              };
+              match widen_res {
+                #err(e) -> #err(e),
+                #ok(w_tbl) -> {
+                  narrow_res = match narrow {
+                    #none -> #ok(lt.lattice_default_narrow(n)),
+                    #some(nt) -> lt.lattice_validate_supplied("narrow", nt, n, n_sq),
+                  };
+                  match narrow_res {
+                    #err(e) -> #err(e),
+                    #ok(n_tbl) -> #ok(
+                      lt.FiniteLattice(elem_names:, top:, le:, join:, meet:, widen: w_tbl, narrow: n_tbl),
+                    ),
+                  }
+                },
+              }
+            },
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Builds a 1-element trivial lattice `{ top_name }`.
+///
+/// ## Params
+/// - [top_name]: sole element name.
+///
+/// ## Returns
+/// Validated 1-element [FiniteLattice].
+lattice_trivial(top_name: Utf8String) -> FiniteLattice {
+  lt.FiniteLattice(
+    elem_names: [top_name],
+    top: 0,
+    le: [true],
+    join: [0],
+    meet: #some([#elem(0)]),
+    widen: [0],
+    narrow: [0],
+  )
+}
+
+/// Builds a flat lattice `flat(atoms, top)` where distinct atoms are incomparable below `top`.
+///
+/// Rejects inputs where `atoms.len >= 65535` (since adding `top` exceeds `u16::MAX`).
+///
+/// ## Params
+/// - [atoms]: mutually incomparable atom names.
+/// - [top_name]: top element name.
+///
+/// ## Returns
+/// `#ok(FiniteLattice)` or `#err(#malformedLatticeTable(...))`.
+lattice_flat(atoms: [Utf8String], top_name: Utf8String) -> #ok(FiniteLattice) | #err(FacetError) {
+  if atoms.len >= 65535 {
+    msg = "flat lattice with " ++ int_to_str(atoms.len) ++ " atoms plus top exceeds u16::MAX elements";
+    #err(#malformedLatticeTable(msg))
+  } else {
+    top = atoms.len;
+    #ok(lt.lattice_build_flat_tables(atoms.push(top_name), top))
+  }
+}
+
+/// Infallible flat lattice builder for known-small static prelude tables.
+///
+/// ## Params
+/// - [atoms]: mutually incomparable atom names (`atoms.len < 65535`).
+/// - [top_name]: top element name.
+///
+/// ## Returns
+/// Validated flat [FiniteLattice].
+lattice_flat_infallible(atoms: [Utf8String], top_name: Utf8String) -> FiniteLattice {
+  top = atoms.len;
+  lt.lattice_build_flat_tables(atoms.push(top_name), top)
+}
+
+/// Builds a totally ordered ascending chain `e_0 < e_1 < ... < e_{n-1} = top`.
+///
+/// ## Params
+/// - [ascending_names]: element names from least to greatest (`1..=65535`).
+///
+/// ## Returns
+/// `#ok(FiniteLattice)` or `#err(#emptyLattice)`.
+lattice_chain(ascending_names: [Utf8String]) -> #ok(FiniteLattice) | #err(FacetError) {
+  if ascending_names.len == 0 || ascending_names.len > 65535 { #err(#emptyLattice) } else {
+    #ok(lt.lattice_build_chain_tables(ascending_names))
+  }
+}
+
+/// Infallible chain lattice builder for known-non-empty static prelude tables.
+///
+/// ## Params
+/// - [ascending_names]: non-empty ascending element names.
+///
+/// ## Returns
+/// Validated chain [FiniteLattice].
+lattice_chain_infallible(ascending_names: [Utf8String]) -> FiniteLattice {
+  lt.lattice_build_chain_tables(ascending_names)
+}
+
+/// Returns the number of elements in [lat].
+///
+/// ## Params
+/// - [lat]: finite lattice.
+///
+/// ## Returns
+/// Element count `lat.elem_names.len`.
+lattice_len(lat: FiniteLattice) -> int {
+  lat.elem_names.len
+}
+
+/// Returns `true` iff [lat] has zero elements (always `false` for validated lattices).
+///
+/// ## Params
+/// - [lat]: finite lattice.
+///
+/// ## Returns
+/// `lat.elem_names.len == 0`.
+lattice_is_empty(lat: FiniteLattice) -> bool {
+  lat.elem_names.len == 0
+}
+
+/// Returns the dense index of `top` in [lat].
+///
+/// ## Params
+/// - [lat]: finite lattice.
+///
+/// ## Returns
+/// Index `lat.top`.
+lattice_top(lat: FiniteLattice) -> int {
+  lat.top
+}
+
+/// Returns the human-readable name of element [e], or `#none` if out of range.
+///
+/// ## Params
+/// - [lat]: finite lattice.
+/// - [e]: zero-based element index.
+///
+/// ## Returns
+/// Element name or `#none`.
+lattice_elem_name(lat: FiniteLattice, e: int) -> Utf8String | #none {
+  if e < 0 || e >= lat.elem_names.len { #none } else { lat.elem_names[e] else #outOfBounds -> #none }
+}
+
+/// Finds an element index by exact [name], or `#none` when absent.
+///
+/// ## Params
+/// - [lat]: finite lattice.
+/// - [name]: exact element name to search for.
+///
+/// ## Returns
+/// First matching element index or `#none`.
+lattice_elem_index(lat: FiniteLattice, name: Utf8String) -> int | #none {
+  // Linear search by name; `done` stops the loop at the first match.
+  loop {
+    initial i = 0;
+    initial done = false;
+    initial .found: int | #none = #none;
+    while i < lat.elem_names.len && !done;
+    cur = lat.elem_names[i] else #outOfBounds -> "";
+    if cur == name {
+      found' = i;
+      done' = true;
+    } else {
+      i' = i + 1;
+    };
+  }.found
+}
+
+/// Returns `true` iff [lat] defines an explicit `meet` operation.
+///
+/// ## Params
+/// - [lat]: finite lattice.
+///
+/// ## Returns
+/// `true` when `lat.meet` is not `#none`.
+lattice_has_meet(lat: FiniteLattice) -> bool {
+  match lat.meet { #none -> false, #some(_) -> true }
+}
+
+/// Evaluates `le(a, b)` in $O(1)$ without cross-row aliasing (`false` on out-of-bounds).
+///
+/// ## Params
+/// - [lat]: finite lattice.
+/// - [a]: left element index.
+/// - [b]: right element index.
+///
+/// ## Returns
+/// `true` iff both indices are in bounds and $a \sqsubseteq b$.
+lattice_le(lat: FiniteLattice, a: int, b: int) -> bool {
+  n = lat.elem_names.len;
+  if a >= 0 && a < n && b >= 0 && b < n { lat.le[a * n + b] else #outOfBounds -> false } else { false }
+}
+
+/// Evaluates `join(a, b)` in $O(1)$ (returns `lat.top` on out-of-bounds).
+///
+/// ## Params
+/// - [lat]: finite lattice.
+/// - [a]: left element index.
+/// - [b]: right element index.
+///
+/// ## Returns
+/// Least upper bound $a \sqcup b$, or `lat.top` if out of bounds.
+lattice_join(lat: FiniteLattice, a: int, b: int) -> int {
+  n = lat.elem_names.len;
+  if a >= 0 && a < n && b >= 0 && b < n { lat.join[a * n + b] else #outOfBounds -> lat.top } else { lat.top }
+}
+
+/// Evaluates `meet(a, b)` in $O(1)$: `#none` if absent, `#empty` if empty/OOB, or `#elem(d)`.
+///
+/// Mirrors Rust `FiniteLattice::meet` (`None` / `Some(None)` / `Some(Some(d))`).
+///
+/// ## Params
+/// - [lat]: finite lattice.
+/// - [a]: left element index.
+/// - [b]: right element index.
+///
+/// ## Returns
+/// `#none`, `#empty`, or `#elem(d)`.
+lattice_meet(lat: FiniteLattice, a: int, b: int) -> MeetCell | #none {
+  match lat.meet {
+    #none -> #none,
+    #some(m) -> {
+      n = lat.elem_names.len;
+      if a >= 0 && a < n && b >= 0 && b < n { m[a * n + b] else #outOfBounds -> #empty } else { #empty }
+    },
+  }
+}
+
+/// Evaluates `widen(a, b)` in $O(1)$ (returns `lat.top` on out-of-bounds).
+///
+/// ## Params
+/// - [lat]: finite lattice.
+/// - [a]: previous element index.
+/// - [b]: next element index.
+///
+/// ## Returns
+/// Widened upper bound, or `lat.top` if out of bounds.
+lattice_widen(lat: FiniteLattice, a: int, b: int) -> int {
+  n = lat.elem_names.len;
+  if a >= 0 && a < n && b >= 0 && b < n { lat.widen[a * n + b] else #outOfBounds -> lat.top } else { lat.top }
+}
+
+/// Evaluates `narrow(a, b)` in $O(1)$ (returns [b] on out-of-bounds).
+///
+/// ## Params
+/// - [lat]: finite lattice.
+/// - [a]: upper element index.
+/// - [b]: lower element index.
+///
+/// ## Returns
+/// Narrowed element, or [b] if out of bounds.
+lattice_narrow(lat: FiniteLattice, a: int, b: int) -> int {
+  n = lat.elem_names.len;
+  if a >= 0 && a < n && b >= 0 && b < n { lat.narrow[a * n + b] else #outOfBounds -> b } else { b }
+}

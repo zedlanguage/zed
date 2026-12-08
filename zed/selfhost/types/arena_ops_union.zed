@@ -1,0 +1,249 @@
+//! Canonical $O(k \log k)$ algebraic normalization for `TypeArena::union` and `TypeArena::diff`.
+//!
+//! Mirrors `build_union`, `finalize_union`, `build_diff`, `try_exact_int_diff`, and `has_complementary_pair`
+//! from `crates/zed-types/src/arena_ops.rs`.
+
+import domains.congruence.{cong_top};
+
+import domains.finite_set.{fs_from_vec};
+
+import domains.injective.types_ops.{sort_dedup_ints};
+
+import domains.interval.{iv_top};
+
+import domains.product.{IntDomain, idom_contains, idom_is_subset_of, idom_reduce};
+
+import types.arena_ctors.{arena_int_domain};
+
+import types.arena_intern.{arena_intern_raw, arena_neg};
+
+import types.arena_node.{
+  ArenaId,
+  TypeArena,
+  TypeId,
+  arena_bool_lit,
+  arena_carriers,
+  arena_full_carriers,
+  arena_get,
+  type_id_eq,
+};
+
+import types.arena_union_merge.{merge_union_members};
+
+import types.carrier.{carrier_mask_diff, carrier_mask_intersects, carrier_mask_is_empty};
+
+/// Exact integer-difference shortcut outcome (`#unresolved | #empty | #some(IntDomain)`).
+///
+/// ## Variants
+/// - [#unresolved]: difference could not collapse to a single `IntDomain`.
+/// - [#empty]: `lhs <= rhs`, so difference is `never`.
+/// - [#some]: exact reduced residual `IntDomain`.
+local type ExactIntDiff = #unresolved | #empty | #some(IntDomain);
+
+/// Sorts and deduplicates `[TypeId]` by ascending `raw` handle in $O(k \log k)$.
+///
+/// ## Params
+/// - [ids]: unsorted type handle array.
+///
+/// ## Returns
+/// Strictly ascending deduplicated `[TypeId]`.
+sort_dedup_type_ids(ids: [TypeId]) -> [TypeId] {
+  def_id = TypeId(raw: 0);
+  // Project the ids to their raw integers so the integer sort and dedup can run on them.
+  raws = loop {
+    initial i = 0;
+    initial .out: [int] = [];
+    while i < ids.len;
+    el = ids[i] else #outOfBounds -> def_id;
+    i' = i + 1;
+    out' = out.push(el.raw);
+  }.out;
+  uniq = sort_dedup_ints(raws);
+  // Wrap the sorted, distinct raw values back into ids.
+  loop {
+    initial i = 0;
+    initial .out: [TypeId] = [];
+    while i < uniq.len;
+    r = uniq[i] else #outOfBounds -> 0;
+    i' = i + 1;
+    out' = out.push(TypeId(raw: r));
+  }.out
+}
+
+/// Binary-searches strictly ascending [sorted] for [target] in $O(\log k)$.
+///
+/// ## Params
+/// - [sorted]: strictly ascending `[TypeId]`.
+/// - [target]: needle `TypeId`.
+///
+/// ## Returns
+/// `true` iff [target] appears in [sorted].
+local bsearch_type_id(sorted: [TypeId], target: TypeId) -> bool {
+  def_id = TypeId(raw: 0);
+  n = sorted.len;
+  // Lower-bound binary search: `lo` ends at the first id not below `target`.
+  idx = loop {
+    initial .lo = 0;
+    initial hi = n;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    v = sorted[mid] else #outOfBounds -> def_id;
+    if v.raw < target.raw {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo;
+  if idx < n { type_id_eq(sorted[idx] else #outOfBounds -> def_id, target) } else { false }
+}
+
+/// Returns `true` when sorted [sorted] contains both `T` and `!T` for some `T`.
+///
+/// Mirrors `crate::arena_ops::has_complementary_pair`.
+///
+/// ## Params
+/// - [arena]: type arena.
+/// - [sorted]: strictly ascending deduplicated `[TypeId]`.
+///
+/// ## Returns
+/// `true` iff a complementary pair exists.
+has_complementary_pair(arena: TypeArena, sorted: [TypeId]) -> bool {
+  def_id = TypeId(raw: 0);
+  // Look for a member `#neg(x)` whose operand `x` is also a member; `x | !x` is `any`.
+  loop {
+    initial i = 0;
+    initial .hit = false;
+    while i < sorted.len && !hit;
+    id = sorted[i] else #outOfBounds -> def_id;
+    i' = i + 1;
+    hit' = match arena_get(arena, id) { #neg(inner) -> bsearch_type_id(sorted, inner), _ -> false };
+  }.hit
+}
+
+/// Iteratively flattens nested `#union` nodes and canonicalizes `A | B | ...` in $O(k \log k)$.
+///
+/// Mirrors `crate::arena_ops::build_union` and `TypeArena::union`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [members]: union operand handles.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_union(arena: TypeArena, members: [TypeId]) -> ArenaId {
+  def_id = TypeId(raw: 0);
+  // Iteratively flatten nested unions while short-circuiting on `any` and skipping `never`.
+  st = loop {
+    initial stack = members;
+    initial .flat: [TypeId] = [];
+    initial .hit_any = false;
+    while stack.len > 0 && !hit_any;
+    // Pop the top of the stack in O(1); `s0` is the stack without its last element.
+    (s0, id) = match stack.pop() { #empty -> ([], def_id), p -> p };
+    // `never` is the identity of union, so it is dropped.
+    if type_id_eq(id, arena.never) {
+      stack' = s0;
+      // `any` absorbs every other member, so the walk can stop.
+    } else if type_id_eq(id, arena.any) {
+      hit_any' = true;
+      stack' = s0;
+    } else {
+      match arena_get(arena, id) {
+        // Nested unions are flattened into the work stack.
+        #union(children) -> {
+          stack' = s0 ++ children;
+        },
+        _ -> {
+          stack' = s0;
+          flat' = flat.push(id);
+        },
+      };
+    };
+  };
+  if st.hit_any { ArenaId(arena:, id: arena.any) } else if st.flat.len == 0 {
+    ArenaId(arena:, id: arena.never)
+  } else {
+    sorted = sort_dedup_type_ids(st.flat);
+    // A complementary pair makes the whole union `any`.
+    if has_complementary_pair(arena, sorted) { ArenaId(arena:, id: arena.any) } else {
+      // Combine mergeable members, then sort and dedup again, since merging can create duplicates.
+      merged = merge_union_members(arena, sorted);
+      final_m = sort_dedup_type_ids(merged.members);
+      if final_m.len == 0 { ArenaId(arena: merged.arena, id: merged.arena.never) } else if final_m.len == 1 {
+        ArenaId(arena: merged.arena, id: final_m[0] else #outOfBounds -> def_id)
+      } else { arena_intern_raw(merged.arena, #union(final_m)) }
+    }
+  }
+}
+
+/// Attempts exact single-domain integer difference `lhs \ rhs`.
+///
+/// Mirrors `crate::arena_ops::try_exact_int_diff`.
+///
+/// ## Params
+/// - [lhs]: positive integer domain.
+/// - [rhs]: subtracted integer domain.
+///
+/// ## Returns
+/// `#empty` if `lhs <= rhs`, `#some(dom)` if `lhs` is finite, else `#unresolved`.
+local try_exact_int_diff(lhs: IntDomain, rhs: IntDomain) -> ExactIntDiff {
+  if idom_is_subset_of(lhs, rhs) { #empty } else {
+    match lhs.finite {
+      #none -> #unresolved,
+      #some(s) -> {
+        // Keep the literals of `lhs` that `rhs` does not contain.
+        kept = loop {
+          initial i = 0;
+          initial .acc: [int] = [];
+          while i < s.elems.len;
+          x = s.elems[i] else #outOfBounds -> 0;
+          i' = i + 1;
+          acc' = if !idom_contains(rhs, x) { acc.push(x) } else { acc };
+        }.acc;
+        match idom_reduce(iv_top(), cong_top(), #some(set: fs_from_vec(kept))) {
+          #none -> #empty,
+          dom -> #some(dom),
+        }
+      },
+    }
+  }
+}
+
+/// Canonical constructor for set-theoretic difference `lhs \ rhs`.
+///
+/// Mirrors `crate::arena_ops::build_diff` and `TypeArena::diff`.
+///
+/// ## Params
+/// - [arena]: active arena.
+/// - [lhs]: minuend type handle.
+/// - [rhs]: subtrahend type handle.
+///
+/// ## Returns
+/// Updated `ArenaId`.
+arena_diff(arena: TypeArena, lhs: TypeId, rhs: TypeId) -> ArenaId {
+  if type_id_eq(lhs, arena.never) || type_id_eq(rhs, arena.any) || type_id_eq(lhs, rhs) {
+    ArenaId(arena:, id: arena.never)
+  } else if type_id_eq(rhs, arena.never) { ArenaId(arena:, id: lhs) } else if type_id_eq(lhs, arena.any) {
+    arena_neg(arena, rhs)
+  } else if !carrier_mask_intersects(arena_carriers(arena, lhs), arena_carriers(arena, rhs)) {
+    ArenaId(arena:, id: lhs)
+  } else if carrier_mask_is_empty(
+    carrier_mask_diff(arena_carriers(arena, lhs), arena_full_carriers(arena, rhs)),
+  ) { ArenaId(arena:, id: arena.never) } else {
+    match arena_get(arena, lhs) {
+      #bool -> match arena_get(arena, rhs) {
+        #boolLit(b) -> ArenaId(arena:, id: arena_bool_lit(arena, !b)),
+        _ -> arena_intern_raw(arena, #diff(lhs, rhs)),
+      },
+      #int(a) -> match arena_get(arena, rhs) {
+        #int(b) -> match try_exact_int_diff(a, b) {
+          #empty -> ArenaId(arena:, id: arena.never),
+          #some(dom) -> arena_int_domain(arena, dom),
+          #unresolved -> arena_intern_raw(arena, #diff(lhs, rhs)),
+        },
+        _ -> arena_intern_raw(arena, #diff(lhs, rhs)),
+      },
+      _ -> arena_intern_raw(arena, #diff(lhs, rhs)),
+    }
+  }
+}

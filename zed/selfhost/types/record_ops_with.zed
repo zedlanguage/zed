@@ -1,0 +1,338 @@
+//! Batch functional record `with`-update algebra (`record_with_field`, `record_with_fields`) over open/closed
+//! structural records, unions, diffs, and narrowed intersections.
+//!
+//! Mirrors the `with`-update half of `crates/zed-types/src/record_ops.rs`.
+
+import types.arena_node.{RecordField, RecordType, TypeArena, TypeId, arena_get, arena_unfolded_mu};
+
+import types.arena_ops_inter.{arena_closed_record, arena_record, intersect_records};
+
+import types.record_ops.{
+  OptTy,
+  RecStep,
+  RecordTypeOut,
+  finish_opt_inter,
+  finish_opt_union,
+  live_arms,
+  push_rec_enter_rev,
+};
+
+/// State bundle returned by [enter_with_node] for one `with`-update step.
+///
+/// ## Fields
+/// - [arena]: updated `TypeArena`.
+/// - [work]: updated `RecStep` work stack.
+/// - [vals]: updated `OptTy` value stack.
+local struct WithEnterOut { arena: TypeArena, work: [RecStep], vals: [OptTy] }
+
+/// Stable bottom-up merge sort and key deduplication for `[RecordField]` updates.
+///
+/// ## Params
+/// - [updates]: unsorted batch of `(name, ty)` updates.
+///
+/// ## Returns
+/// Sorted `[RecordField]` array with unique field names.
+local sort_dedup_updates(updates: [RecordField]) -> [RecordField] {
+  def_f = RecordField(name: 0, ty: TypeId(raw: 0));
+  if updates.len <= 1 { updates } else {
+    sorted = loop {
+      initial .cur = updates;
+      initial width = 1;
+      while width < cur.len;
+      // Merge adjacent sorted runs of size `width` into `next_arr`.
+      next_arr = loop {
+        initial lo = 0;
+        initial .out: [RecordField] = [];
+        while lo < cur.len;
+        mid = if lo + width < cur.len { lo + width } else { cur.len };
+        hi = if lo + width * 2 < cur.len { lo + width * 2 } else { cur.len };
+        // Two-pointer merge of `cur[lo..mid]` and `cur[mid..hi]` by field name.
+        merged = loop {
+          initial i = lo;
+          initial j = mid;
+          initial .acc = out;
+          while i < mid || j < hi;
+          // Take the left field when the right run is exhausted or on ties, which keeps the sort stable.
+          take_l = if j >= hi { true } else if i >= mid { false } else {
+            lf = cur[i] else #outOfBounds -> def_f;
+            rf = cur[j] else #outOfBounds -> def_f;
+            lf.name <= rf.name
+          };
+          if take_l {
+            lf = cur[i] else #outOfBounds -> def_f;
+            i' = i + 1;
+            acc' = acc.push(lf);
+          } else {
+            rf = cur[j] else #outOfBounds -> def_f;
+            j' = j + 1;
+            acc' = acc.push(rf);
+          };
+        }.acc;
+        lo' = hi;
+        out' = merged;
+      }.out;
+      cur' = next_arr;
+      width' = width * 2;
+    }.cur;
+    // Deduplicate consecutive entries sharing the same field symbol ID.
+    loop {
+      initial i = 0;
+      initial .out: [RecordField] = [];
+      while i < sorted.len;
+      f = sorted[i] else #outOfBounds -> def_f;
+      keep = if out.len == 0 { true } else {
+        prev = out[out.len - 1] else #outOfBounds -> def_f;
+        prev.name != f.name
+      };
+      i' = i + 1;
+      out' = if keep { out.push(f) } else { out };
+    }.out
+  }
+}
+
+/// Applies sorted batch [sorted_updates] to a single canonical `RecordType`.
+///
+/// Mirrors `crate::record_ops::update_single_record_batch`, rejecting any update whose field name is absent
+/// from [rec].
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [rec]: target `RecordType`.
+/// - [sorted_updates]: strictly sorted unique `[RecordField]` updates.
+///
+/// ## Returns
+/// Updated `(arena, result)` pair.
+local update_single_record_batch(arena: TypeArena, rec: RecordType, sorted_updates: [RecordField]) -> (
+  TypeArena,
+  OptTy,
+) {
+  def_f = RecordField(name: 0, ty: TypeId(raw: 0));
+  empty_fs: [RecordField] = [];
+  // Merge the record's fields with the sorted updates; both are sorted by name.
+  st = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .updated: [RecordField] = [];
+    initial .ok = true;
+    while i < rec.fields.len && j < sorted_updates.len && ok;
+    rf = rec.fields[i] else #outOfBounds -> def_f;
+    uf = sorted_updates[j] else #outOfBounds -> def_f;
+    // A field with no update is kept as is.
+    if rf.name < uf.name {
+      updated' = updated.push(rf);
+      i' = i + 1;
+      // An updated field keeps its name and takes the new type.
+    } else if rf.name == uf.name {
+      updated' = updated.push(RecordField(name: rf.name, ty: uf.ty));
+      i' = i + 1;
+      j' = j + 1;
+    } else {
+      // Update mentions a field missing from this record.
+      ok' = false;
+    };
+  };
+  if !st.ok || st.j < sorted_updates.len { (arena, #none) } else {
+    tail = if st.i < rec.fields.len { rec.fields.slice(st.i, rec.fields.len) } else { empty_fs };
+    full = st.updated ++ tail;
+    r = if rec.open { arena_record(arena, full) } else { arena_closed_record(arena, full) };
+    (r.arena, #some(r.id))
+  }
+}
+
+/// Intersects all direct `#record` members in [arms] into one merged `RecordType`.
+///
+/// Mirrors `crate::record_ops::merge_inter_records`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [arms]: positive intersection arm handles.
+///
+/// ## Returns
+/// Updated `(arena, merged_record)` pair.
+local merge_inter_records(arena: TypeArena, arms: [TypeId]) -> (TypeArena, RecordType | #none) {
+  def_id = TypeId(raw: 0);
+  // Keep the arms that are records; the other arms add no fields.
+  recs = loop {
+    initial i = 0;
+    initial .out: [RecordType] = [];
+    while i < arms.len;
+    a = arms[i] else #outOfBounds -> def_id;
+    i' = i + 1;
+    out' = match arena_get(arena, a) { #record(r) -> out.push(r), _ -> out };
+  }.out;
+  if recs.len == 0 { (arena, #none) } else {
+    res = intersect_records(arena, recs);
+    (res.arena, res.rec)
+  }
+}
+
+/// Inspects an `#inter` node during `record_with_fields`, merging direct records when possible.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [arms]: intersection arm handles.
+/// - [sorted]: sorted unique updates.
+/// - [work]: remaining `RecStep` stack.
+/// - [vals]: current `OptTy` stack.
+///
+/// ## Returns
+/// [WithEnterOut] holding updated arena and stacks.
+local enter_with_inter(
+  arena: TypeArena,
+  arms: [TypeId],
+  sorted: [RecordField],
+  work: [RecStep],
+  vals: [OptTy],
+) -> WithEnterOut {
+  def_id = TypeId(raw: 0);
+  // Partition out negated branches and detect direct record intersections.
+  scan = loop {
+    initial i = 0;
+    initial .pos: [TypeId] = [];
+    initial .all_rec = true;
+    while i < arms.len;
+    a = arms[i] else #outOfBounds -> def_id;
+    match arena_get(arena, a) {
+      #neg(_) -> {
+        i' = i + 1;
+      },
+      #record(_) -> {
+        i' = i + 1;
+        pos' = pos.push(a);
+      },
+      _ -> {
+        i' = i + 1;
+        pos' = pos.push(a);
+        all_rec' = false;
+      },
+    };
+  };
+  if scan.pos.len > 0 && scan.all_rec {
+    (ar1, mrec) = merge_inter_records(arena, scan.pos);
+    match mrec {
+      #none -> WithEnterOut(arena: ar1, work:, vals: vals.push(#none)),
+      rec -> {
+        (ar2, res) = update_single_record_batch(ar1, rec, sorted);
+        WithEnterOut(arena: ar2, work:, vals: vals.push(res))
+      },
+    }
+  } else if scan.pos.len == 0 { WithEnterOut(arena:, work:, vals: vals.push(#none)) } else {
+    WithEnterOut(arena:, work: push_rec_enter_rev(work.push(#finishInter(scan.pos.len)), scan.pos), vals:)
+  }
+}
+
+/// Inspects one `#enter` node for [record_with_fields] and updates stacks.
+///
+/// Mirrors `crate::record_ops::enter_with_node`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [id]: current `TypeId`.
+/// - [sorted]: sorted unique `[RecordField]` updates.
+/// - [work]: remaining `RecStep` stack.
+/// - [vals]: current `OptTy` stack.
+///
+/// ## Returns
+/// [WithEnterOut] holding updated arena and stacks.
+local enter_with_node(
+  arena: TypeArena,
+  id: TypeId,
+  sorted: [RecordField],
+  work: [RecStep],
+  vals: [OptTy],
+) -> WithEnterOut {
+  match arena_get(arena, id) {
+    #none -> WithEnterOut(arena:, work:, vals: vals.push(#none)),
+    #record(rec) -> {
+      (next_ar, res) = update_single_record_batch(arena, rec, sorted);
+      WithEnterOut(arena: next_ar, work:, vals: vals.push(res))
+    },
+    #union(arms) -> {
+      live = live_arms(arena, arms);
+      if live.len == 0 { WithEnterOut(arena:, work:, vals: vals.push(#none)) } else {
+        WithEnterOut(arena:, work: push_rec_enter_rev(work.push(#finishUnion(live.len)), live), vals:)
+      }
+    },
+    #inter(arms) -> enter_with_inter(arena, arms, sorted, work, vals),
+    #diff(lhs, _) -> WithEnterOut(arena:, work: work.push(#enter(lhs)), vals:),
+    #mu(_, _) -> match arena_unfolded_mu(arena, id) {
+      #none -> WithEnterOut(arena:, work:, vals: vals.push(#none)),
+      unfolded -> WithEnterOut(arena:, work: work.push(#enter(unfolded)), vals:),
+    },
+    _ -> WithEnterOut(arena:, work:, vals: vals.push(#none)),
+  }
+}
+
+/// Applies a single functional record update `root with { field = new_ty }`.
+///
+/// Mirrors `crate::record_ops::record_with_field`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [root]: target `TypeId`.
+/// - [field]: updated field symbol ID.
+/// - [new_ty]: replacement field `TypeId`.
+///
+/// ## Returns
+/// `RecordTypeOut` holding the updated type or `#none` when [field] is not guaranteed.
+record_with_field(arena: TypeArena, root: TypeId, field: int, new_ty: TypeId) -> RecordTypeOut {
+  record_with_fields(arena, root, [RecordField(name: field, ty: new_ty)])
+}
+
+/// Iteratively applies a batch of functional record updates `root with { f1 = t1, ... }`.
+///
+/// Runs in $O((|F| + k) \log k)$ time over open/closed records, unions, diffs, and narrowed intersections.
+/// Mirrors `crate::record_ops::record_with_fields`.
+///
+/// ## Params
+/// - [arena]: active `TypeArena`.
+/// - [root]: target `TypeId`.
+/// - [updates]: batch of `[RecordField]` updates.
+///
+/// ## Returns
+/// `RecordTypeOut` holding the updated type or `#none` when any field is missing.
+record_with_fields(arena: TypeArena, root: TypeId, updates: [RecordField]) -> RecordTypeOut {
+  if updates.len == 0 { RecordTypeOut(arena:, ty: root) } else {
+    sorted = sort_dedup_updates(updates);
+    def_step: RecStep = #enter(TypeId(raw: 0));
+    no_steps: [RecStep] = [];
+    def_opt: OptTy = #none;
+    // Post-order walk with an explicit stack: `work` holds pending steps, `vals` finished results.
+    st = loop {
+      initial .ar = arena;
+      initial work: [RecStep] = [#enter(root)];
+      initial .vals: [OptTy] = [];
+      while work.len > 0;
+      // Pop the top of the stack in O(1); `rem_w` is the stack without it.
+      (rem_w, step) = match work.pop() { #empty -> (no_steps, def_step), p -> p };
+      match step {
+        #enter(id) -> {
+          ent = enter_with_node(ar, id, sorted, rem_w, vals);
+          ar' = ent.arena;
+          work' = ent.work;
+          vals' = ent.vals;
+        },
+        #finishUnion(n) -> {
+          // Combine the last `n` results into one, replacing them on the value stack.
+          start = if vals.len >= n { vals.len - n } else { 0 };
+          (next_ar, res) = finish_opt_union(ar, vals.slice(start, vals.len));
+          ar' = next_ar;
+          work' = rem_w;
+          vals' = vals.slice(0, start).push(res);
+        },
+        #finishInter(n) -> {
+          start = if vals.len >= n { vals.len - n } else { 0 };
+          (next_ar, res) = finish_opt_inter(ar, vals.slice(start, vals.len));
+          ar' = next_ar;
+          work' = rem_w;
+          vals' = vals.slice(0, start).push(res);
+        },
+      };
+    };
+    top = if st.vals.len > 0 { st.vals[st.vals.len - 1] else #outOfBounds -> def_opt } else { #none };
+    match top {
+      #none -> RecordTypeOut(arena: st.ar, ty: #none),
+      #some(t) -> RecordTypeOut(arena: st.ar, ty: t),
+    }
+  }
+}
