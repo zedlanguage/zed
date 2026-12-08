@@ -89,13 +89,14 @@ impl TextVm<'_> {
         match res {
             Some(end_pos) => {
                 let len = i32::try_from(end_pos - start_pos).unwrap_or(i32::MAX);
-                let val = if prev_capturing {
+                let out = if prev_capturing {
                     self.build_rule_value(rule, start_pos, end_pos, event_base)
+                        .map_or((MATCH_MISMATCH, VALUE_UNCAPTURED), |v| (len, v))
                 } else {
-                    VALUE_UNCAPTURED
+                    (len, VALUE_UNCAPTURED)
                 };
                 self.events.truncate(event_base);
-                (len, val)
+                out
             }
             None => {
                 self.events.truncate(event_base);
@@ -148,27 +149,29 @@ impl TextVm<'_> {
         start_pos: usize,
         end_pos: usize,
         event_base: usize,
-    ) -> ParsedValueId {
+    ) -> Option<ParsedValueId> {
         let rule = &self.grammar.rules[rule_id.0 as usize];
         match rule.kind {
             RuleKind::Token => {
                 let slice = self.input.get(start_pos..end_pos).unwrap_or("");
-                self.doc.alloc_token(rule.name, slice)
+                Some(self.doc.alloc_token(rule.name, slice))
             }
             RuleKind::Union => {
                 let mut alt_index = 0u32;
-                let mut inner = ParsedValueId(0);
+                let mut inner: Option<ParsedValueId> = None;
                 for &ev in &self.events[event_base..] {
                     if let CaptureEvent::Branch(b) = ev {
                         alt_index = b;
                     } else if let CaptureEvent::Value(v) = ev {
-                        inner = v;
+                        inner = Some(v);
                     }
                 }
-                self.doc.alloc_node(ParsedNode::Union {
-                    rule: rule.name,
-                    alt_index,
-                    inner,
+                inner.map(|inner| {
+                    self.doc.alloc_node(ParsedNode::Union {
+                        rule: rule.name,
+                        alt_index,
+                        inner,
+                    })
                 })
             }
             RuleKind::StructPhrase | RuleKind::BinaryStruct => {
@@ -181,7 +184,7 @@ impl TextVm<'_> {
                         fields.push(ParsedField { name, value });
                     }
                 }
-                self.doc.alloc_struct(rule.name, alt_index, &fields)
+                Some(self.doc.alloc_struct(rule.name, alt_index, &fields))
             }
         }
     }

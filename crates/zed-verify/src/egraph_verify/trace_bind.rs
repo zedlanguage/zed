@@ -9,10 +9,13 @@ use zed_zir::{
     ApplyTarget, ConstVal, NodeKind, PrimOp, Purity, Region, ValueId, ZirModule, ZirType,
 };
 
-use super::codec::compute_term_dag_digest;
+use super::codec::{
+    check_after_refined_facts, check_var_sorts_against_params, compute_all_term_dag_digests,
+    compute_typed_term_digests, edge_fact_sound_after, reverify_cert_bound,
+    validate_direct_apply_sorts,
+};
 use super::error::{EGraphVerifyError, EGraphVerifyReport};
-use super::policy::{BoundSorts, VerifyPolicy};
-use super::replay::verify_egraph_cert_bound;
+use super::policy::VerifyPolicy;
 use super::term::{CertAcOp, CertBinOp, CertNode, CertSort, CertTermId, CertUnaryOp};
 use super::types::EGraphCert;
 
@@ -27,22 +30,24 @@ const TAG_APPLY_BASE: u32 = 0x7000_0000;
 struct LoweredFuncDag {
     raw_terms: Vec<CertNode>,
     raw_sorts: Vec<CertSort>,
+    raw_digests: Vec<Digest>,
+    flat_digests: Vec<Digest>,
+    typed_digests: Vec<Digest>,
+    refined_nodes: Vec<u32>,
     raw_root: CertTermId,
-    flat_terms: Vec<CertNode>,
-    flat_root: CertTermId,
     param_sorts: Vec<CertSort>,
     result_sort: CertSort,
 }
 
 impl LoweredFuncDag {
-    fn raw_digest(&self) -> Option<Digest> {
-        compute_term_dag_digest(&self.raw_terms, self.raw_root)
+    fn typed_digest(&self) -> Digest {
+        self.typed_digests[self.raw_root.0 as usize]
     }
-    fn flat_digest(&self) -> Option<Digest> {
-        compute_term_dag_digest(&self.flat_terms, self.flat_root)
+    fn node_matches(&self, idx: usize, target: Digest) -> bool {
+        self.raw_digests[idx] == target || self.flat_digests[idx] == target
     }
     fn matches_digest(&self, target: Digest) -> bool {
-        self.raw_digest() == Some(target) || self.flat_digest() == Some(target)
+        self.node_matches(self.raw_root.0 as usize, target)
     }
 }
 
@@ -261,6 +266,7 @@ fn lower_region_to_cert_dag(module: &ZirModule, region: &Region) -> Option<Lower
     }
     let mut raw_terms = Vec::new();
     let mut raw_sorts = Vec::new();
+    let mut raw_vids = Vec::new();
     let mut flat_terms = Vec::new();
     let mut val_map: FastHashMap<ValueId, (CertTermId, CertTermId, CertSort)> =
         FastHashMap::default();
@@ -272,6 +278,7 @@ fn lower_region_to_cert_dag(module: &ZirModule, region: &Region) -> Option<Lower
         let slot = u32::try_from(idx).ok()?;
         let r_id = push_node(&mut raw_terms, CertNode::Var(slot));
         raw_sorts.push(sort);
+        raw_vids.push(pvid);
         let f_id = push_node(&mut flat_terms, CertNode::Var(slot));
         val_map.insert(pvid, (r_id, f_id, sort));
         param_sorts.push(sort);
@@ -288,17 +295,24 @@ fn lower_region_to_cert_dag(module: &ZirModule, region: &Region) -> Option<Lower
             lower_region_node(module, nid, out_vid, out_sort, &val_map, &mut const_ints)?;
         let r_id = push_node(&mut raw_terms, r_node);
         raw_sorts.push(out_sort);
+        raw_vids.push(out_vid);
         let f_id = push_node_flattened(&mut flat_terms, f_node);
         val_map.insert(out_vid, (r_id, f_id, out_sort));
     }
 
-    let &(raw_root, flat_root, result_sort) = val_map.get(&region.results[0])?;
+    let &(raw_root, _, result_sort) = val_map.get(&region.results[0])?;
+    let raw_digests = compute_all_term_dag_digests(&raw_terms)?;
+    let flat_digests = compute_all_term_dag_digests(&flat_terms)?;
+    let (typed_digests, refined_nodes) =
+        compute_typed_term_digests(&raw_terms, &raw_digests, &raw_sorts, &raw_vids, module);
     Some(LoweredFuncDag {
         raw_terms,
         raw_sorts,
+        raw_digests,
+        flat_digests,
+        typed_digests,
+        refined_nodes,
         raw_root,
-        flat_terms,
-        flat_root,
         param_sorts,
         result_sort,
     })
@@ -336,63 +350,20 @@ fn check_apply_frame_match(
     }
     let mut matched_sort: Option<CertSort> = None;
     for (&ba, &aa) in b_args.iter().zip(a_args.iter()) {
-        let b_raw = compute_term_dag_digest(&bf.raw_terms, ba);
-        let a_raw = compute_term_dag_digest(&af.raw_terms, aa);
-        if b_raw == a_raw {
+        let (bi, ai) = (ba.0 as usize, aa.0 as usize);
+        if bf.typed_digests[bi] == af.typed_digests[ai] {
             continue;
         }
-        let b_flat = compute_term_dag_digest(&bf.flat_terms, ba);
-        let a_flat = compute_term_dag_digest(&af.flat_terms, aa);
-        let b_is_init = b_raw == Some(init_d) || b_flat == Some(init_d);
-        let a_is_fin = a_raw == Some(fin_d) || a_flat == Some(fin_d);
-        let b_is_fin = b_raw == Some(fin_d) || b_flat == Some(fin_d);
-        let a_is_init = a_raw == Some(init_d) || a_flat == Some(init_d);
-        let b_sort = bf.raw_sorts[ba.0 as usize];
-        let a_sort = af.raw_sorts[aa.0 as usize];
-        if ((b_is_init && a_is_fin) || (b_is_fin && a_is_init))
-            && b_sort == a_sort
-            && matched_sort.is_none_or(|prev| prev == b_sort)
-        {
+        let ok = (bf.node_matches(bi, init_d) && af.node_matches(ai, fin_d))
+            || (bf.node_matches(bi, fin_d) && af.node_matches(ai, init_d));
+        let (b_sort, a_sort) = (bf.raw_sorts[bi], af.raw_sorts[ai]);
+        if ok && b_sort == a_sort && matched_sort.unwrap_or(b_sort) == b_sort {
             matched_sort = Some(b_sort);
         } else {
             return None;
         }
     }
     matched_sort
-}
-
-fn check_var_sorts_against_params(cert: &EGraphCert, param_sorts: &[CertSort]) -> bool {
-    for &(v, s) in &cert.var_sorts {
-        if s == CertSort::Opaque {
-            continue;
-        }
-        if let Some(&ps) = param_sorts.get(v as usize)
-            && ps != s
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn reverify_cert_bound(
-    cert: &EGraphCert,
-    policy: &VerifyPolicy,
-    param_sorts: &[CertSort],
-    op_sigs: &FastHashMap<u32, (Vec<CertSort>, CertSort)>,
-    root_sort: CertSort,
-) -> Result<EGraphVerifyReport, EGraphVerifyError> {
-    let mut bound_policy = policy.clone();
-    for (idx, &ps) in param_sorts.iter().enumerate() {
-        if let Ok(slot) = u32::try_from(idx) {
-            bound_policy.required_var_sorts.push((slot, ps));
-        }
-    }
-    let bound = BoundSorts {
-        op_sigs: op_sigs.clone(),
-        root_sort: Some(root_sort),
-    };
-    verify_egraph_cert_bound(cert, &bound_policy, &bound)
 }
 
 fn bind_err(reason: &'static str) -> EGraphVerifyError {
@@ -421,18 +392,33 @@ fn lower_module_pair(
         ) else {
             return Err(bind_err("missing function body region"));
         };
+        let facts_eq = breg.params.len() == areg.params.len()
+            && breg.results.len() == areg.results.len()
+            && breg
+                .params
+                .iter()
+                .zip(&areg.params)
+                .chain(breg.results.iter().zip(&areg.results))
+                .all(|(bv, av)| {
+                    edge_fact_sound_after(
+                        before_module.edge_facts.get(bv.0 as usize),
+                        after_module.edge_facts.get(av.0 as usize),
+                    )
+                });
+        if !facts_eq {
+            return Err(bind_err(
+                "function parameter or result sorts or edge facts changed",
+            ));
+        }
         let (Some(b_dag), Some(a_dag)) = (
             lower_region_to_cert_dag(before_module, breg),
             lower_region_to_cert_dag(after_module, areg),
         ) else {
             return Err(bind_err("function body cannot lower to pure CertNode DAG"));
         };
-        if b_dag.param_sorts != a_dag.param_sorts || b_dag.result_sort != a_dag.result_sort {
-            return Err(bind_err("function parameter or result sorts changed"));
-        }
-        if let Some(tag) = TAG_APPLY_BASE.checked_add(fid.0) {
-            op_sigs.insert(tag, (b_dag.param_sorts.clone(), b_dag.result_sort));
-        }
+        let _ = TAG_APPLY_BASE
+            .checked_add(fid.0)
+            .map(|tag| op_sigs.insert(tag, (b_dag.param_sorts.clone(), b_dag.result_sort)));
         lowered.push((b_dag, a_dag));
     }
     Ok((lowered, op_sigs))
@@ -462,24 +448,33 @@ pub(crate) fn verify_module_cert_binding(
     let mut matched_report: Option<EGraphVerifyReport> = None;
 
     for (b_dag, a_dag) in &lowered {
-        let same = b_dag.raw_digest().is_some() && b_dag.raw_digest() == a_dag.raw_digest();
+        let same = b_dag.typed_digest() == a_dag.typed_digest();
         let Some(root_sort) = check_apply_frame_match(b_dag, a_dag, init_d, fin_d) else {
             if same {
                 continue;
             }
             return Err(bind_err("rewritten function mismatches cert endpoints"));
         };
-        if !check_var_sorts_against_params(cert, &b_dag.param_sorts) {
-            if same {
-                continue;
-            }
-            return Err(bind_err("cert var_sorts disagrees with function params"));
-        }
-        match reverify_cert_bound(cert, policy, &b_dag.param_sorts, &op_sigs, root_sort) {
+        let bound_res = if check_var_sorts_against_params(cert, &b_dag.param_sorts) {
+            reverify_cert_bound(cert, policy, &b_dag.param_sorts, &op_sigs, root_sort)
+        } else {
+            Err(bind_err("cert var_sorts disagrees with function params"))
+        };
+        match bound_res {
             Ok(rep) => matched_report = Some(rep),
             Err(_) if same => {}
             Err(err) => return Err(err),
         }
+    }
+    for (b_dag, a_dag) in &lowered {
+        validate_direct_apply_sorts(&b_dag.raw_terms, &b_dag.raw_sorts, TAG_APPLY_BASE, &op_sigs)?;
+        validate_direct_apply_sorts(&a_dag.raw_terms, &a_dag.raw_sorts, TAG_APPLY_BASE, &op_sigs)?;
+        check_after_refined_facts(
+            &b_dag.typed_digests,
+            &b_dag.refined_nodes,
+            &a_dag.typed_digests,
+            &a_dag.refined_nodes,
+        )?;
     }
 
     matched_report.ok_or_else(|| bind_err("no function binds cert endpoints"))

@@ -3,13 +3,17 @@
 //! Canonical deterministic binary encoder and framed BLAKE3 digests for
 //! [`super::EGraphCert`] (`R7-02a/egraph-cert`).
 
-use zed_hash::{Digest, Domain, Hasher};
+use zed_hash::{Digest, Domain, FastHashMap, FastHashSet, Hasher};
+use zed_zir::{AliasClass, CostHint, EdgeFact, ValueId, ZirModule};
 
 use crate::cert::CERT_FORMAT_VERSION;
 use crate::cert_codec::CERT_MAGIC;
 use crate::codec::Writer;
 
-use super::term::{CertNode, CertTermId};
+use super::error::{EGraphVerifyError, EGraphVerifyReport};
+use super::policy::{BoundSorts, VerifyPolicy};
+use super::replay::verify_egraph_cert_bound;
+use super::term::{CertNode, CertSort, CertTermId};
 use super::types::{CertJustification, CertStep, EGraphCert, TraceOrderPreservationWitness};
 use super::{EGRAPH_CERT_HASH_TAG, EGRAPH_TERM_HASH_TAG, KIND_EGRAPH_CERT};
 
@@ -25,15 +29,11 @@ pub fn compute_egraph_cert_digest(cert: &EGraphCert) -> Digest {
     h.finish()
 }
 
-/// Computes an α- and sharing-canonical framed BLAKE3-256 digest of the term
-/// DAG rooted at `root` inside `terms` in strictly iterative `O(|terms|)` time.
+/// Computes α- and sharing-canonical framed BLAKE3-256 digests for every node
+/// in `terms` in a single strictly iterative `O(|terms|)` bottom-up pass.
 #[must_use]
-pub fn compute_term_dag_digest(terms: &[CertNode], root: CertTermId) -> Option<Digest> {
-    let n = terms.len();
-    if (root.0 as usize) >= n {
-        return None;
-    }
-    let mut digests: Vec<Digest> = Vec::with_capacity(n);
+pub(crate) fn compute_all_term_dag_digests(terms: &[CertNode]) -> Option<Vec<Digest>> {
+    let mut digests: Vec<Digest> = Vec::with_capacity(terms.len());
     for (idx, node) in terms.iter().enumerate() {
         let mut h = Hasher::new(Domain::Cert);
         h.write_str(EGRAPH_TERM_HASH_TAG);
@@ -42,7 +42,170 @@ pub fn compute_term_dag_digest(terms: &[CertNode], root: CertTermId) -> Option<D
         }
         digests.push(h.finish());
     }
-    Some(digests[root.0 as usize])
+    Some(digests)
+}
+
+/// Returns `true` when `fact` carries any refinement beyond `(ty, purity)`.
+#[must_use]
+pub(crate) fn is_refined_edge_fact(fact: &EdgeFact) -> bool {
+    fact.domain.is_some()
+        || fact.alias != AliasClass::Unknown
+        || fact.cost != CostHint::Unknown
+        || fact.fact_addr.is_some()
+}
+
+/// Returns `true` iff `after` preserves exact `(ty, purity)` and introduces no
+/// unverified refinement (`domain`/`alias`/`cost`/`fact_addr`) beyond `before`.
+#[must_use]
+pub(crate) fn edge_fact_sound_after(before: Option<&EdgeFact>, after: Option<&EdgeFact>) -> bool {
+    match (before, after) {
+        (Some(b), Some(a)) => {
+            b.ty == a.ty
+                && b.purity == a.purity
+                && (a.domain.is_none() || a.domain == b.domain)
+                && (a.alias == AliasClass::Unknown || a.alias == b.alias)
+                && (a.cost == CostHint::Unknown || a.cost == b.cost)
+                && (a.fact_addr.is_none() || a.fact_addr == b.fact_addr)
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Computes sort- and edge-fact-bound bottom-up BLAKE3-256 digests for every
+/// node in `terms` in a single `O(|terms|)` pass.
+#[must_use]
+pub(crate) fn compute_typed_term_digests(
+    terms: &[CertNode],
+    raw_digests: &[Digest],
+    sorts: &[CertSort],
+    vids: &[ValueId],
+    module: &ZirModule,
+) -> (Vec<Digest>, Vec<u32>) {
+    let mut typed = Vec::with_capacity(terms.len());
+    let mut refined = Vec::new();
+    for (idx, node) in terms.iter().enumerate() {
+        let mut h = Hasher::new(Domain::Cert);
+        h.write_str("zed.egraph_typed_term.v1");
+        h.write_digest(raw_digests[idx]);
+        h.write_u8(sorts[idx] as u8);
+        if let Some(fact) = module.edge_facts.get(vids[idx].0 as usize) {
+            if is_refined_edge_fact(fact) {
+                h.write_u8(1);
+                h.write_str(&format!(
+                    "{:?}|{:?}|{:?}|{:?}",
+                    fact.domain, fact.alias, fact.cost, fact.fact_addr
+                ));
+                refined.push(idx as u32);
+            } else {
+                h.write_u8(0);
+            }
+        }
+        node.for_each_child(|c| h.write_digest(typed[c.0 as usize]));
+        typed.push(h.finish());
+    }
+    (typed, refined)
+}
+
+/// Validates every direct-call `CertNode::Op { tag >= tag_base }` against the
+/// callee's declared `(param_sorts, result_sort)` signature.
+pub(crate) fn validate_direct_apply_sorts(
+    raw_terms: &[CertNode],
+    raw_sorts: &[CertSort],
+    tag_base: u32,
+    op_sigs: &FastHashMap<u32, (Vec<CertSort>, CertSort)>,
+) -> Result<(), EGraphVerifyError> {
+    for (idx, node) in raw_terms.iter().enumerate() {
+        if let CertNode::Op { tag, args } = node
+            && *tag >= tag_base
+        {
+            let Some((psorts, rsort)) = op_sigs.get(tag) else {
+                return Err(EGraphVerifyError::ModuleBindingMismatch {
+                    reason: "direct Apply targets unknown function",
+                });
+            };
+            if args.len() != psorts.len()
+                || raw_sorts[idx] != *rsort
+                || args
+                    .iter()
+                    .zip(psorts.iter())
+                    .any(|(&a, &ps)| raw_sorts[a.0 as usize] != ps)
+            {
+                return Err(EGraphVerifyError::ModuleBindingMismatch {
+                    reason: "direct Apply sort or arity mismatch",
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fails closed if any after-module node carries a refined edge fact
+/// (`domain`/`alias`/`cost`/`fact_addr`) not identically present in `before`.
+pub(crate) fn check_after_refined_facts(
+    b_typed: &[Digest],
+    b_refined: &[u32],
+    a_typed: &[Digest],
+    a_refined: &[u32],
+) -> Result<(), EGraphVerifyError> {
+    if a_refined.is_empty() {
+        return Ok(());
+    }
+    let before_set: FastHashSet<Digest> = b_refined.iter().map(|&i| b_typed[i as usize]).collect();
+    if a_refined
+        .iter()
+        .all(|&i| before_set.contains(&a_typed[i as usize]))
+    {
+        Ok(())
+    } else {
+        Err(EGraphVerifyError::ModuleBindingMismatch {
+            reason: "unverified after-module edge fact refinement",
+        })
+    }
+}
+
+pub(crate) fn check_var_sorts_against_params(cert: &EGraphCert, param_sorts: &[CertSort]) -> bool {
+    for &(v, s) in &cert.var_sorts {
+        if s == CertSort::Opaque {
+            continue;
+        }
+        if let Some(&ps) = param_sorts.get(v as usize)
+            && ps != s
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn reverify_cert_bound(
+    cert: &EGraphCert,
+    policy: &VerifyPolicy,
+    param_sorts: &[CertSort],
+    op_sigs: &FastHashMap<u32, (Vec<CertSort>, CertSort)>,
+    root_sort: CertSort,
+) -> Result<EGraphVerifyReport, EGraphVerifyError> {
+    let mut bound_policy = policy.clone();
+    for (idx, &ps) in param_sorts.iter().enumerate() {
+        if let Ok(slot) = u32::try_from(idx) {
+            bound_policy.required_var_sorts.push((slot, ps));
+        }
+    }
+    let bound = BoundSorts {
+        op_sigs: op_sigs.clone(),
+        root_sort: Some(root_sort),
+    };
+    verify_egraph_cert_bound(cert, &bound_policy, &bound)
+}
+
+/// Computes an α- and sharing-canonical framed BLAKE3-256 digest of the term
+/// DAG rooted at `root` inside `terms` in strictly iterative `O(|terms|)` time.
+#[must_use]
+pub fn compute_term_dag_digest(terms: &[CertNode], root: CertTermId) -> Option<Digest> {
+    if (root.0 as usize) >= terms.len() {
+        return None;
+    }
+    compute_all_term_dag_digests(terms).map(|d| d[root.0 as usize])
 }
 
 fn hash_term_node(h: &mut Hasher, node: &CertNode, idx: usize, digests: &[Digest]) -> bool {

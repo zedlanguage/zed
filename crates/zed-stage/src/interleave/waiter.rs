@@ -10,8 +10,11 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use zed_ds::Id;
+use zed_hash::FastHashSet;
 
-use crate::dag::{CompileDag, CompileNodeId, CycleWitness, DagAnalysis, EdgeKind, NodeStatus};
+use crate::dag::{
+    CompileDag, CompileNodeId, CycleWitness, DagAnalysis, EdgeKind, NodeClass, NodeStatus,
+};
 use crate::dag_cycle::{compute_initial_degrees, propagate_initial_pe_dirty};
 use crate::interleave::cone_batch::{
     CanonicalNodeKey, DisjointOnceBatch, ParallelConeRunner, ReadyConeItem, ReadyQueueEntry,
@@ -41,9 +44,14 @@ pub struct InterleaveDagScheduler {
     pub(super) poison_pending: Vec<bool>,
     pub(super) contam_propagated: Vec<bool>,
     pub(super) scc_solved: Vec<bool>,
+    pub(super) is_once_node: Vec<bool>,
     pub(super) waiters: Vec<Vec<CompileNodeId>>,
+    pub(super) waiter_pairs: FastHashSet<(CompileNodeId, CompileNodeId)>,
+    pub(super) edge_set: FastHashSet<(CompileNodeId, CompileNodeId, u8)>,
+    pub(super) edge_set_seeded: bool,
     pub(super) ready_pe_q: Vec<ReadyQueueEntry>,
-    pub(super) ready_check_q: Vec<ReadyQueueEntry>,
+    pub(super) ready_once_q: BinaryHeap<ReadyQueueEntry>,
+    pub(super) ready_iter_q: BinaryHeap<ReadyQueueEntry>,
     pub(super) ready_scc_q: BinaryHeap<Reverse<(u32, usize)>>,
     pub(super) check_executions: Vec<u32>,
     pub(super) pe_executions: Vec<u32>,
@@ -84,9 +92,19 @@ impl InterleaveDagScheduler {
             poison_pending: vec![false; n],
             contam_propagated,
             scc_solved: vec![false; scc_count],
+            is_once_node: (0..n)
+                .map(|i| {
+                    dag.node(CompileNodeId(i as u32))
+                        .is_none_or(|nd| nd.kind.class() == NodeClass::Once)
+                })
+                .collect(),
             waiters: vec![Vec::new(); n],
+            waiter_pairs: FastHashSet::default(),
+            edge_set: FastHashSet::default(),
+            edge_set_seeded: false,
             ready_pe_q: Vec::new(),
-            ready_check_q: Vec::new(),
+            ready_once_q: BinaryHeap::new(),
+            ready_iter_q: BinaryHeap::new(),
             ready_scc_q: BinaryHeap::new(),
             check_executions: vec![0; n],
             pe_executions: vec![0; n],
@@ -130,14 +148,14 @@ impl InterleaveDagScheduler {
     /// prioritizing `ready_pe_q` ahead of `ready_check_q`).
     pub fn next_once_batch(
         &mut self,
-        dag: &CompileDag,
+        _dag: &CompileDag,
     ) -> Result<Option<DisjointOnceBatch>, StageError> {
         let Some(batch) = extract_disjoint_once_batch(
-            dag,
             &self.status,
             &self.pe_dirty_preds,
             &mut self.ready_pe_q,
-            &mut self.ready_check_q,
+            &mut self.ready_once_q,
+            &mut self.ready_iter_q,
         ) else {
             return Ok(None);
         };
@@ -296,6 +314,19 @@ impl InterleaveDagScheduler {
         }
     }
 
+    fn ensure_edge_set_seeded(&mut self, dag: &CompileDag) {
+        if self.edge_set_seeded {
+            return;
+        }
+        self.edge_set_seeded = true;
+        for i in 0..dag.len() {
+            let src = CompileNodeId(i as u32);
+            for &(dst, kind) in dag.outgoing(src) {
+                self.edge_set.insert((src, dst, edge_kind_tag(kind)));
+            }
+        }
+    }
+
     fn apply_dynamic_demand(
         &mut self,
         dag: &mut CompileDag,
@@ -303,6 +334,7 @@ impl InterleaveDagScheduler {
         mut demands: Vec<DynamicDemandReq>,
         hooks: &mut impl DagSettleHooks,
     ) -> Result<(), StageError> {
+        self.ensure_edge_set_seeded(dag);
         demands.sort_unstable_by_key(|d| {
             (d.target, edge_kind_tag(d.edge_kind), d.promote_target_to_pe)
         });
@@ -323,11 +355,10 @@ impl InterleaveDagScheduler {
                     self.poison_from(dag, requester, hooks);
                     return Ok(());
                 }
-                let exists = dag
-                    .outgoing(req.target)
-                    .iter()
-                    .any(|&(dst, k)| dst == requester && k == req.edge_kind);
-                if !exists {
+                if self
+                    .edge_set
+                    .insert((req.target, requester, edge_kind_tag(req.edge_kind)))
+                {
                     dag.add_edge(req.target, requester, req.edge_kind);
                     self.dynamic_demands_added = self.dynamic_demands_added.saturating_add(1);
                     added_settled_edges = added_settled_edges.saturating_add(1);
@@ -355,11 +386,10 @@ impl InterleaveDagScheduler {
     ) {
         let req_idx = requester.index();
         let ti = req.target.index();
-        let exists = dag
-            .outgoing(req.target)
-            .iter()
-            .any(|&(dst, k)| dst == requester && k == req.edge_kind);
-        if !exists {
+        if self
+            .edge_set
+            .insert((req.target, requester, edge_kind_tag(req.edge_kind)))
+        {
             dag.add_edge(req.target, requester, req.edge_kind);
             self.dynamic_demands_added = self.dynamic_demands_added.saturating_add(1);
             self.unresolved_deps[req_idx] = self.unresolved_deps[req_idx].saturating_add(1);
@@ -368,10 +398,8 @@ impl InterleaveDagScheduler {
                 self.propagate_contam_from(dag, requester);
             }
         }
-        let wlist = &mut self.waiters[ti];
-        if !wlist.contains(&requester) {
-            wlist.push(requester);
-            wlist.sort_unstable_by_key(|&w| self.keys[w.index()]);
+        if self.waiter_pairs.insert((req.target, requester)) {
+            self.waiters[ti].push(requester);
             self.waiter_registrations = self.waiter_registrations.saturating_add(1);
         }
         if req.promote_target_to_pe {

@@ -73,6 +73,11 @@ impl InterleaveDagScheduler {
                     continue;
                 }
                 self.pe_dirty_preds[wi] = self.pe_dirty_preds[wi].saturating_add(1);
+                if self.analysis.node_iterable_scc[wi].is_none()
+                    && self.status[wi] == NodeStatus::InReadyCheck
+                {
+                    self.status[wi] = NodeStatus::Pending;
+                }
                 if !self.status[wi].is_settled() && !self.contam_propagated[wi] {
                     q.push_back(w);
                 }
@@ -98,7 +103,12 @@ impl InterleaveDagScheduler {
             self.ready_pe_q.push(Reverse((rank, self.keys[i])));
         } else if self.pe_dirty_preds[i] == 0 {
             self.status[i] = NodeStatus::InReadyCheck;
-            self.ready_check_q.push(Reverse((rank, self.keys[i])));
+            let entry = Reverse((rank, self.keys[i]));
+            if self.is_once_node[i] {
+                self.ready_once_q.push(entry);
+            } else {
+                self.ready_iter_q.push(entry);
+            }
         }
     }
 

@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 use zed_ds::{DiGraphBuilder, Id, NodeId, tarjan_scc};
 use zed_hash::{Digest, Domain, Hasher};
@@ -160,11 +161,11 @@ pub(crate) type ReadyQueueEntry = Reverse<(u32, CanonicalNodeKey)>;
 /// - Returns `None` when both `Once` queues are empty (letting the caller pop
 ///   `ready_scc_q` or run Wait-SCC detection).
 pub(crate) fn extract_disjoint_once_batch(
-    dag: &CompileDag,
     status: &[NodeStatus],
     pe_dirty_preds: &[u32],
     ready_pe_q: &mut Vec<ReadyQueueEntry>,
-    ready_check_q: &mut Vec<ReadyQueueEntry>,
+    ready_once_q: &mut BinaryHeap<ReadyQueueEntry>,
+    ready_iter_q: &mut BinaryHeap<ReadyQueueEntry>,
 ) -> Option<DisjointOnceBatch> {
     let mut pe_items = Vec::new();
     for Reverse((rank, key)) in ready_pe_q.drain(..) {
@@ -184,57 +185,64 @@ pub(crate) fn extract_disjoint_once_batch(
             items: pe_items,
         });
     }
-    extract_ready_check_batch(dag, status, pe_dirty_preds, ready_check_q)
+    extract_ready_check_batch(status, pe_dirty_preds, ready_once_q, ready_iter_q)
+}
+
+fn peek_live_check(
+    heap: &mut BinaryHeap<ReadyQueueEntry>,
+    status: &[NodeStatus],
+    pe_dirty_preds: &[u32],
+) -> Option<(u32, CanonicalNodeKey)> {
+    while let Some(&Reverse((rank, key))) = heap.peek() {
+        let idx = key.node_id.index();
+        if status.get(idx) == Some(&NodeStatus::InReadyCheck)
+            && pe_dirty_preds.get(idx).copied().unwrap_or(0) == 0
+        {
+            return Some((rank, key));
+        }
+        let _ = heap.pop();
+    }
+    None
 }
 
 fn extract_ready_check_batch(
-    dag: &CompileDag,
     status: &[NodeStatus],
     pe_dirty_preds: &[u32],
-    ready_check_q: &mut Vec<ReadyQueueEntry>,
+    ready_once_q: &mut BinaryHeap<ReadyQueueEntry>,
+    ready_iter_q: &mut BinaryHeap<ReadyQueueEntry>,
 ) -> Option<DisjointOnceBatch> {
-    let mut ready = Vec::new();
-    let mut deferred = Vec::new();
-    for entry @ Reverse((rank, key)) in ready_check_q.drain(..) {
-        let idx = key.node_id.index();
-        if status.get(idx) != Some(&NodeStatus::InReadyCheck) {
-            continue;
-        }
-        if pe_dirty_preds.get(idx).copied().unwrap_or(0) > 0 {
-            deferred.push(entry);
-            continue;
-        }
-        ready.push(ReadyConeItem {
-            key,
-            rank,
-            is_pe: false,
-        });
-    }
-    ready_check_q.extend(deferred);
-    let best = ready.iter().min_by_key(|it| (it.rank, it.key)).copied()?;
-    let is_once = |item: &ReadyConeItem| {
-        dag.node(item.key.node_id)
-            .is_none_or(|nd| nd.kind.class() == NodeClass::Once)
+    let once_min = peek_live_check(ready_once_q, status, pe_dirty_preds);
+    let iter_min = peek_live_check(ready_iter_q, status, pe_dirty_preds);
+    let pick_iter = match (once_min, iter_min) {
+        (None, None) => return None,
+        (None, Some(_)) => true,
+        (Some(o), Some(it)) => it < o,
+        (Some(_), None) => false,
     };
-    if !is_once(&best) {
-        for item in ready {
-            if item.key.node_id != best.key.node_id {
-                ready_check_q.push(Reverse((item.rank, item.key)));
-            }
-        }
+    if pick_iter {
+        let Reverse((rank, key)) = ready_iter_q.pop()?;
         return Some(DisjointOnceBatch {
             is_pe_batch: false,
-            items: vec![best],
+            items: vec![ReadyConeItem {
+                key,
+                rank,
+                is_pe: false,
+            }],
         });
     }
-    ready.retain(|item| {
-        if is_once(item) {
-            true
-        } else {
-            ready_check_q.push(Reverse((item.rank, item.key)));
-            false
+    let mut ready = Vec::with_capacity(ready_once_q.len());
+    for Reverse((rank, key)) in ready_once_q.drain() {
+        let idx = key.node_id.index();
+        if status.get(idx) == Some(&NodeStatus::InReadyCheck)
+            && pe_dirty_preds.get(idx).copied().unwrap_or(0) == 0
+        {
+            ready.push(ReadyConeItem {
+                key,
+                rank,
+                is_pe: false,
+            });
         }
-    });
+    }
     sort_by_canonical_key(&mut ready, |item| item.key);
     ready.dedup_by_key(|item| item.key.node_id);
     Some(DisjointOnceBatch {

@@ -4,12 +4,12 @@
 #![forbid(unsafe_code)]
 
 use zed_span::Span;
-use zed_syntax::user_grammar::{GExpr, GExprId};
+use zed_syntax::user_grammar::GExprId;
 use zed_zir::{ApplyTarget, ParamSpec, PrimOp, RegionId, RegionKind, ValueId};
 
-use crate::grammar_mix::lower::{BYTES_PER_ZIR_NODE, extract_lr_tail};
+use crate::grammar_mix::lower::{BYTES_PER_ZIR_NODE, LrTailSegs, decompose_lr_rule};
 use crate::grammar_mix::lower_emit::ZirEmitter;
-use crate::grammar_mix::lower_scan::{ScanCtx, emit_choice_slice, emit_expr, emit_seq_slice};
+use crate::grammar_mix::lower_scan::{ScanCtx, emit_expr, emit_seq_slice};
 use crate::grammar_mix::lower_scan_bin::{GuardClose, close_guard, maybe_skip_ws, open_guard};
 use crate::grammar_mix::lower_scan_leaf::{
     ScanEnv, bool_fact, bytes_fact, emit_advance_fixed_bytes, emit_choice_step, emit_guarded_pos,
@@ -42,26 +42,57 @@ pub(super) fn emit_lr_body(
     pos: ValueId,
     root: GExprId,
 ) -> ValueId {
-    let GExpr::Choice { start, len } = ctx.spec.exprs[root.0 as usize] else {
-        return emit_expr(em, ctx, rid, env, pos, root);
-    };
-    let alts = ctx.spec.child_slice(start, len);
-    let mut base_alts = Vec::new();
-    let mut lr_tails: Vec<(bool, Vec<GExprId>)> = Vec::new();
-    for &alt in alts {
-        if let Some(tail) = extract_lr_tail(ctx.spec, ctx.rule_name, alt) {
-            lr_tails.push(tail);
-        } else {
-            base_alts.push(alt);
-        }
-    }
+    let (base_alts, lr_tails) =
+        decompose_lr_rule(ctx.spec, ctx.lr_rules, ctx.rule_name, ctx.is_phrase, root);
     if base_alts.is_empty() || lr_tails.is_empty() {
         return emit_expr(em, ctx, rid, env, pos, root);
     }
-    let base_pos = emit_choice_slice(em, ctx, rid, env, pos, &base_alts);
+    let mut base_pos = emit_i(em, rid, -1);
+    for (is_ph, base_expr, segs) in &base_alts {
+        let arm_ctx = ScanCtx {
+            is_phrase: *is_ph,
+            ..*ctx
+        };
+        let try_fn = |em: &mut ZirEmitter<'_>, br: RegionId, b_env: ScanEnv, saved: ValueId| {
+            let p0 = emit_expr(em, &arm_ctx, br, b_env, saved, *base_expr);
+            if segs.is_empty() {
+                p0
+            } else {
+                emit_guarded_pos(em, br, b_env, p0, |em, gbr, g_env, g_pos| {
+                    emit_lr_tail_segs(em, ctx, gbr, g_env, g_pos, segs)
+                })
+            }
+        };
+        base_pos = emit_choice_step(em, rid, env, base_pos, pos, try_fn);
+    }
     emit_guarded_pos(em, rid, env, base_pos, |em, br, b_env, b_pos| {
         emit_lr_tail_loop(em, ctx, br, b_env, b_pos, &lr_tails)
     })
+}
+
+fn emit_lr_tail_segs(
+    em: &mut ZirEmitter<'_>,
+    ctx: &ScanCtx<'_>,
+    rid: RegionId,
+    env: ScanEnv,
+    start_pos: ValueId,
+    segs: &LrTailSegs,
+) -> ValueId {
+    let mut cur = start_pos;
+    for (idx, (is_phrase, kids)) in segs.iter().enumerate() {
+        let is_phrase = *is_phrase;
+        let seg_ctx = ScanCtx { is_phrase, ..*ctx };
+        if idx == 0 {
+            let p_ws = maybe_skip_ws(em, is_phrase, rid, env, cur);
+            cur = emit_seq_slice(em, &seg_ctx, rid, env, p_ws, kids);
+        } else {
+            cur = emit_guarded_pos(em, rid, env, cur, |em, br, b_env, b_pos| {
+                let p_ws = maybe_skip_ws(em, is_phrase, br, b_env, b_pos);
+                emit_seq_slice(em, &seg_ctx, br, b_env, p_ws, kids)
+            });
+        }
+    }
+    cur
 }
 
 fn emit_lr_tail_loop(
@@ -70,7 +101,7 @@ fn emit_lr_tail_loop(
     rid: RegionId,
     env: ScanEnv,
     init_pos: ValueId,
-    lr_tails: &[(bool, Vec<GExprId>)],
+    lr_tails: &[LrTailSegs],
 ) -> ValueId {
     let sp = Span::synthetic();
     let t_ps = [
@@ -87,12 +118,9 @@ fn emit_lr_tail_loop(
     };
     let tpos = nth_or(&tp, 3, init_pos);
     let mut best = emit_i(em, tbody, -1);
-    for (is_phrase, tail) in lr_tails {
-        let is_phrase = *is_phrase;
-        let tail_ctx = ScanCtx { is_phrase, ..*ctx };
+    for segs in lr_tails {
         let try_fn = |em: &mut ZirEmitter<'_>, br: RegionId, b_env: ScanEnv, saved: ValueId| {
-            let p_ws = maybe_skip_ws(em, is_phrase, br, b_env, saved);
-            emit_seq_slice(em, &tail_ctx, br, b_env, p_ws, tail)
+            emit_lr_tail_segs(em, ctx, br, b_env, saved, segs)
         };
         best = emit_choice_step(em, tbody, t_env, best, tpos, try_fn);
     }

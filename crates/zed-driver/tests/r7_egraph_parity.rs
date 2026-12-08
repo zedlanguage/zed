@@ -7,10 +7,15 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use zed_codegen::{AotOutputMode, OptLevel};
 use zed_driver::{
-    CompileConfig, CompiledUnit, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig, compile_source,
-    run_zir_jit, verify_differential,
+    BuildConfig, CompileConfig, CompiledUnit, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig,
+    compile_source, emit_aot_object, inspect_elf64, link_aot_object, run_zir_jit,
+    verify_differential,
 };
 use zed_num::{CanonF64, Int};
 use zed_opt::egraph::cert::{CertEmitConfig, TraceOrderContext, emit_egraph_cert_with_trace_order};
@@ -46,6 +51,17 @@ fn find_func(
     Err(format!("function `{name}` not found in ZirModule").into())
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const COMPILER_SYMBOL_DENYLIST: &[&str] = &[
+    "zed_check",
+    "zed_stage",
+    "zed_syntax",
+    "zed_opt",
+    "zed_resolve",
+    "cranelift",
+];
+
 fn assert_4way_parity(tag: &str, src: &str, expected: &str) -> TestRes {
     let rep = verify_differential(tag, src, &OracleConfig::default())?;
     assert_eq!(rep.kernel_canonical, expected, "{tag}: kernel mismatch");
@@ -63,6 +79,42 @@ fn assert_4way_parity(tag: &str, src: &str, expected: &str) -> TestRes {
         "{tag}: stripped AOT ELF {} >= {MAX_STANDALONE_AOT_BYTES}",
         rep.aot_size_bytes
     );
+    let unit = compile_source(&format!("{tag}.zed"), src, CompileConfig::default())?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir: PathBuf = std::env::temp_dir().join(format!(
+        "zed_r7_egraph_sym_{}_{}_{}",
+        std::process::id(),
+        seq,
+        tag
+    ));
+    fs::create_dir_all(&tmp_dir)?;
+    let exe_path = tmp_dir.join(tag);
+    let build_cfg = BuildConfig {
+        strip: true,
+        opt_level: OptLevel::Speed,
+        enable_proof_opts: true,
+        output_mode: AotOutputMode::PrintResult,
+        ..BuildConfig::new(&exe_path)
+    };
+    let obj = emit_aot_object(&unit, &build_cfg)?;
+    let linked = link_aot_object(&obj, &build_cfg)?;
+    let elf_bytes = fs::read(&linked.binary.path)?;
+    let _ = fs::remove_dir_all(&tmp_dir);
+    assert!(linked.binary.size_bytes < MAX_STANDALONE_AOT_BYTES);
+    let elf_info = inspect_elf64(&elf_bytes)?;
+    for sym in elf_info
+        .defined
+        .iter()
+        .map(|s| s.name.as_str())
+        .chain(elf_info.undefined.iter().map(String::as_str))
+    {
+        for forbidden in COMPILER_SYMBOL_DENYLIST {
+            assert!(
+                !sym.contains(forbidden),
+                "{tag}: compiler symbol `{sym}` leaked into stripped AOT ELF"
+            );
+        }
+    }
     Ok(())
 }
 

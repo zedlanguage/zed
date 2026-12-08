@@ -106,7 +106,10 @@ impl TextVm<'_> {
         }
         if let Some(end_pos) = res {
             if self.capturing {
-                let vid = self.build_rule_value(rule, start_pos, end_pos, event_base);
+                let Some(vid) = self.build_rule_value(rule, start_pos, end_pos, event_base) else {
+                    self.events.truncate(event_base);
+                    return VmStep::Return(None);
+                };
                 self.events.truncate(event_base);
                 self.events.push(CaptureEvent::Value(vid));
             } else {

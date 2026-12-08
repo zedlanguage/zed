@@ -108,41 +108,34 @@ pub fn verify_user_grammar(
     let ws_tok = compute_ws_delimited_tokens(spec, &index, &graph, &expr_nullable);
     let rule_follow =
         compute_follow_sets(spec, &index, &graph, &expr_nullable, &expr_first, &ws_tok);
-    check_emission_disjointness(
+    let mut lr_scc_members: Vec<Vec<usize>> = vec![Vec::new(); left_recursive_sccs.len()];
+    for (ri, &opt_s) in lr_scc_of_rule.iter().enumerate() {
+        if let Some(s) = opt_s {
+            lr_scc_members[s].push(ri);
+        }
+    }
+    let mut disjoint_ctx = DisjointCtx {
+        spec,
+        index: &index,
+        expr_null: &expr_nullable,
+        expr_first: &expr_first,
+        lr_scc: &lr_scc_of_rule,
+        lr_scc_members: &lr_scc_members,
+        lr_ext: &lr_ext,
+        ws_tok: &ws_tok,
+        pf_state: vec![0u64; spec.rules.len()],
+        pf_epoch: 0,
+    };
+    check_emission_disjointness(mode, &mut disjoint_ctx, &rule_follow)?;
+    let rules = build_verified_rule_infos(
+        spec,
         mode,
-        &DisjointCtx {
-            spec,
-            index: &index,
-            expr_null: &expr_nullable,
-            expr_first: &expr_first,
-            lr_scc: &lr_scc_of_rule,
-            lr_ext: &lr_ext,
-            ws_tok: &ws_tok,
-        },
-        &rule_follow,
-    )?;
-
-    let rules = spec
-        .rules
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let kind = match (mode, r.kind) {
-                (GrammarMode::Binary, RuleKind::StructPhrase) => RuleKind::BinaryStruct,
-                (_, other) => other,
-            };
-            VerifiedRuleInfo {
-                name: spec.sym_str(r.name).to_owned(),
-                kind,
-                nullable: rule_nullable[i],
-                left_recursive: lr_scc_of_rule[i].is_some(),
-                fixed_bit_width: fixed_widths[i],
-                first_set: rule_first[i],
-                can_continue: rule_cont[i],
-            }
-        })
-        .collect();
-
+        &rule_nullable,
+        &lr_scc_of_rule,
+        &fixed_widths,
+        &rule_first,
+        &rule_cont,
+    );
     Ok(GrammarVerifyReport {
         mode,
         rules,
@@ -153,6 +146,33 @@ pub fn verify_user_grammar(
         left_recursive_sccs,
         constraints,
     })
+}
+
+fn build_verified_rule_infos(
+    spec: &UserGrammarSpec,
+    mode: GrammarMode,
+    rule_nullable: &[bool],
+    lr_scc_of_rule: &[Option<usize>],
+    fixed_widths: &[Option<u64>],
+    rule_first: &[CharSet256],
+    rule_cont: &[CharSet256],
+) -> Vec<VerifiedRuleInfo> {
+    spec.rules
+        .iter()
+        .enumerate()
+        .map(|(i, r)| VerifiedRuleInfo {
+            name: spec.sym_str(r.name).to_owned(),
+            kind: match (mode, r.kind) {
+                (GrammarMode::Binary, RuleKind::StructPhrase) => RuleKind::BinaryStruct,
+                (_, other) => other,
+            },
+            nullable: rule_nullable[i],
+            left_recursive: lr_scc_of_rule[i].is_some(),
+            fixed_bit_width: fixed_widths[i],
+            first_set: rule_first[i],
+            can_continue: rule_cont[i],
+        })
+        .collect()
 }
 
 fn build_rule_index(spec: &UserGrammarSpec) -> Result<RuleIndex, GrammarVerifyError> {
@@ -469,21 +489,4 @@ fn step_tok_chars(
         GExpr::Scalar(_) | GExpr::BytesLit(_) => return None,
     }
     Some(set)
-}
-
-/// Computes the leading `FIRST` character set and nullability of a sequence tail.
-pub(super) fn tail_first_set(
-    expr_null: &[bool],
-    expr_first: &[CharSet256],
-    tail: &[GExprId],
-) -> (CharSet256, bool) {
-    let (mut set, mut nullable) = (CharSet256::empty(), true);
-    for &c in tail {
-        let _ = set.union_with(expr_first[c.0 as usize]);
-        if !expr_null[c.0 as usize] {
-            nullable = false;
-            break;
-        }
-    }
-    (set, nullable)
 }

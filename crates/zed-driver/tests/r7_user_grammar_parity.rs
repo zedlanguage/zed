@@ -19,21 +19,33 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zed_codegen::{AotOutputMode, OptLevel};
-use zed_driver::{
-    BuildConfig, CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, compile_source,
-    emit_aot_object, inspect_elf64, link_aot_object, verify_differential,
+use zed_codegen::{
+    AotConfig, AotOutputMode, AtomTable, JitConfig, JitModule, LinkConfig, OptLevel,
+    emit_module_object, link_executable,
 };
-use zed_stage::grammar_mix::{GrammarMixCache, stage_user_grammar, stage_user_grammar_cached};
+use zed_driver::{
+    BuildConfig, CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig, compile_source,
+    emit_aot_object, format_word_canonical, format_word_surface, inspect_elf64, link_aot_object,
+    run_zir_jit, verify_differential,
+};
+use zed_intern::Interner;
+use zed_rt::{DEFAULT_STACK_LIMIT, RtContext};
+use zed_stage::grammar_mix::{
+    GrammarMixCache, stage_user_grammar, stage_user_grammar_cached, stage_user_grammar_source,
+};
+use zed_stage::rt_compile::{
+    CompileCapabilityGrant, InputTaint, RtCompileCache, RtCompileConfig, RtCompileOutcome,
+    RtCompileRequest, StaticInput, project_rt_compile,
+};
 use zed_stage::{
-    BtaConfig, BtaSeeds, MixConfig, MixResidualCache, StageLimits, analyze_bta, mix_module,
+    BtaConfig, BtaSeeds, MixConfig, MixResidualCache, SpecArg, StageLimits, analyze_bta, mix_module,
 };
 use zed_syntax::user_grammar::{
     CompiledUserGrammar, ParsedNode, ScalarValue, compile_corpus_json_grammar,
     compile_corpus_rpc_grammar, corpus_json_grammar_spec, corpus_rpc_grammar_spec, documents_equal,
     parse_user_grammar_spec, run_corpus_json_lines,
 };
-use zed_zir::{plan_module_rc, validate_module};
+use zed_zir::{ConstVal, FuncId, ZirModule, plan_module_rc, validate_module};
 
 type TestRes = Result<(), Box<dyn Error>>;
 
@@ -385,4 +397,289 @@ main() -> (Utf8String, Utf8String, int, int) = {
         zed_rpc_wire,
         "tuple:(str:\"AAPL=182\",str:\"missing:FOO\",int:42,int:258)",
     )
+}
+
+fn eval_staged_parser_jit(
+    module: &ZirModule,
+    interner: &mut Interner,
+    fn_name: &str,
+    sample: &[u8],
+) -> Result<(String, String), Box<dyn Error>> {
+    let rc = plan_module_rc(module)?;
+    let jit = JitModule::compile(
+        module,
+        &rc,
+        JitConfig {
+            atoms: AtomTable::from_interner(interner),
+            opt_level: OptLevel::Speed,
+            ..JitConfig::default()
+        },
+    )?;
+    let fid: FuncId = module
+        .funcs
+        .iter_enumerated()
+        .find_map(|(f, fd)| (interner.resolve(fd.name) == Some(fn_name)).then_some(f))
+        .ok_or_else(|| format!("missing `{fn_name}`"))?;
+    let mut rt = RtContext::new(DEFAULT_STACK_LIMIT);
+    let bw = rt.heap.alloc_bytes_owned(sample)?;
+    let word = jit.call_func_owned(fid, &mut rt, &[&bw])?;
+    rt.heap.release(bw)?;
+    let wref = word.as_ref(&rt.heap)?;
+    let res = (
+        format_word_canonical(&rt, wref),
+        format_word_surface(&rt, wref, interner),
+    );
+    rt.heap.release(word)?;
+    assert_eq!(rt.heap.live_objects(), 0, "leaked on {sample:?}");
+    Ok(res)
+}
+
+fn link_and_run_staged_aot(
+    tag: &str,
+    aot_mod: &ZirModule,
+    rc: &zed_zir::ModuleRcPlan,
+    aot_int: &mut Interner,
+    pre_canon: &str,
+) -> TestRes {
+    let tmp = TempDirGuard::new(tag)?;
+    let exe_path = tmp.path.join(tag);
+    let atoms = AtomTable::from_interner(aot_int);
+    let obj = emit_module_object(
+        aot_mod,
+        rc,
+        None,
+        Some(aot_int),
+        &AotConfig {
+            atoms,
+            opt_level: OptLevel::Speed,
+            output_mode: AotOutputMode::PrintResult,
+            emit_dwarf: false,
+            ..AotConfig::default()
+        },
+    )?;
+    let mut lcfg = LinkConfig::new(&exe_path);
+    lcfg.strip = true;
+    let linked = link_executable(&obj, &lcfg)?;
+    assert!(linked.size_bytes < MAX_STANDALONE_AOT_BYTES);
+    let info = inspect_elf64(&fs::read(&linked.path)?)?;
+    for sym in info
+        .defined
+        .iter()
+        .map(|s| s.name.as_str())
+        .chain(info.undefined.iter().map(String::as_str))
+    {
+        for f in [
+            "zed_check",
+            "zed_stage",
+            "zed_syntax",
+            "zed_opt",
+            "zed_resolve",
+            "cranelift",
+        ] {
+            assert!(!sym.contains(f), "[{tag}] leaked symbol `{sym}`");
+        }
+    }
+    let out = Command::new(&linked.path).output()?;
+    assert!(out.status.success(), "[{tag}] AOT ELF failed: {out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout)?.trim_end_matches('\n'),
+        pre_canon
+    );
+    Ok(())
+}
+
+fn verify_staged_lr_aot_case(
+    tag: &str,
+    parser_zir: &ZirModule,
+    zir_interner: &mut Interner,
+    fn_name: &str,
+    sample: &[u8],
+    cap: &CompileCapabilityGrant,
+) -> TestRes {
+    let fid = parser_zir
+        .funcs
+        .iter_enumerated()
+        .find_map(|(f, fd)| (zir_interner.resolve(fd.name) == Some(fn_name)).then_some(f))
+        .ok_or("missing parse_text")?;
+    let (pre_canon, _) = eval_staged_parser_jit(parser_zir, zir_interner, fn_name, sample)?;
+    let mut aot_int = zir_interner.clone();
+    let si = [StaticInput::clean(SpecArg::Const(ConstVal::Bytes(
+        sample.to_vec(),
+    )))];
+    let req = RtCompileRequest {
+        pre_spec: parser_zir,
+        target: Some(fid),
+        static_inputs: &si,
+        source_taint: InputTaint::Clean,
+        seeds: &BtaSeeds::default(),
+        capability: Some(cap),
+        config: RtCompileConfig::default(),
+    };
+    let RtCompileOutcome::Compiled {
+        residual,
+        target_func,
+        ..
+    } = project_rt_compile(
+        &req,
+        &mut RtCompileCache::default(),
+        &mut MixResidualCache::default(),
+        &mut aot_int,
+    )?
+    else {
+        return Err(format!("{tag}: expected compiled AOT residual").into());
+    };
+    let mut aot_mod = residual.residual_module;
+    aot_mod.entry = target_func;
+    validate_module(&aot_mod)?;
+    let rc = plan_module_rc(&aot_mod)?;
+    let jit_r = run_zir_jit(
+        &aot_mod,
+        &rc,
+        AtomTable::from_interner(&mut aot_int),
+        &aot_int,
+        &RunConfig::default(),
+        None,
+    )?;
+    assert_eq!(
+        (jit_r.canonical, jit_r.live_objects),
+        (pre_canon.clone(), 0)
+    );
+    link_and_run_staged_aot(tag, &aot_mod, &rc, &mut aot_int, &pre_canon)
+}
+
+fn check_staged_lr_case(
+    tag: &str,
+    src: &str,
+    root: &str,
+    accepts: &[&str],
+    rejects: &[&str],
+    cap: &CompileCapabilityGrant,
+) -> TestRes {
+    let mut plan = stage_user_grammar_source(src, StageLimits::default())?;
+    validate_module(&plan.parser_zir)?;
+    let fn_name = format!("{root}__parse_text");
+    let mut post_int = plan.zir_interner.clone();
+    let post = mix_module(
+        &plan.parser_zir,
+        &BtaSeeds::default(),
+        &mut post_int,
+        MixConfig::default(),
+        &mut MixResidualCache::default(),
+    )?
+    .residual
+    .residual_module;
+    validate_module(&post)?;
+    for &inp in accepts {
+        let doc = plan.compiled.parse_text(root, inp)?;
+        let out = plan.compiled.serialize_text(&doc)?;
+        assert!(documents_equal(
+            &doc,
+            &plan.compiled.parse_text(root, &out)?
+        ));
+        let (c_pre, s_pre) = eval_staged_parser_jit(
+            &plan.parser_zir,
+            &mut plan.zir_interner,
+            &fn_name,
+            inp.as_bytes(),
+        )?;
+        let (c_post, s_post) =
+            eval_staged_parser_jit(&post, &mut post_int, &fn_name, inp.as_bytes())?;
+        assert_eq!((&c_pre, &s_pre), (&c_post, &s_post), "{tag} on {inp:?}");
+        assert!(
+            !s_pre.starts_with("#syntaxError("),
+            "{tag} false err on {inp:?}: {s_pre}"
+        );
+    }
+    for &inp in rejects {
+        assert!(
+            plan.compiled.parse_text(root, inp).is_err(),
+            "{tag} must reject {inp:?}"
+        );
+        let (c_pre, s_pre) = eval_staged_parser_jit(
+            &plan.parser_zir,
+            &mut plan.zir_interner,
+            &fn_name,
+            inp.as_bytes(),
+        )?;
+        let (c_post, s_post) =
+            eval_staged_parser_jit(&post, &mut post_int, &fn_name, inp.as_bytes())?;
+        assert_eq!((&c_pre, &s_pre), (&c_post, &s_post), "{tag} reject {inp:?}");
+        assert!(
+            s_pre.starts_with("#syntaxError("),
+            "{tag} must reject {inp:?}: {s_pre}"
+        );
+    }
+    verify_staged_lr_aot_case(
+        tag,
+        &plan.parser_zir,
+        &mut plan.zir_interner,
+        &fn_name,
+        accepts[accepts.len() - 1].as_bytes(),
+        cap,
+    )
+}
+
+type LrCase<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], &'a [&'a str]);
+
+#[test]
+fn staged_inline_grouped_and_mutual_lr_four_way_parity() -> TestRes {
+    let cases: &[LrCase<'_>] = &[
+        (
+            "inline_struct_lr",
+            "type Num = Utf8String matching grammar { digit+ };\n\
+             struct Expr grammar { (lhs: Expr \"+\" rhs: Num) | n: Num }",
+            "Expr",
+            &["1", "1+2", "1+2+3", "1 + 2 + 3 + 4"],
+            &["+1", "1+", "1++2"],
+        ),
+        (
+            "inline_token_lr",
+            "type Expr = Utf8String matching grammar { (Expr \"+\" digit) | digit };",
+            "Expr",
+            &["1", "1+2", "1+2+3", "1+2+3+4"],
+            &["+1", "1+", "1 + 2"],
+        ),
+        (
+            "grouped_token_lr",
+            "type Expr = Utf8String matching grammar { ((Expr \"+\") digit) | digit };",
+            "Expr",
+            &["1", "1+2", "1+2+3", "1+2+3+4"],
+            &["+1", "1+"],
+        ),
+        (
+            "mutual_struct_lr",
+            "type Num = Utf8String matching grammar { digit+ };\n\
+             struct BAdd grammar { b: B \"+\" r: Num }\n\
+             struct Lit grammar { n: Num }\n\
+             type Expr = BAdd | Lit;\n\
+             type B = Expr;",
+            "Expr",
+            &["1", "1+2", "1+2+3", "1+2+3+4"],
+            &["+1", "1+"],
+        ),
+        (
+            "two_op_inline_lr",
+            "type Num = Utf8String matching grammar { digit+ };\n\
+             struct Expr grammar { (l: Expr \"+\" r: Num) | (l: Expr \"-\" r: Num) | n: Num }",
+            "Expr",
+            &["1", "1+2-3+4"],
+            &["+1", "1-"],
+        ),
+        (
+            "nested_two_level_lr",
+            "type Num = Utf8String matching grammar { digit+ };\n\
+             struct Add grammar { l: Expr \"+\" r: Num }\n\
+             type Expr = Add | Num;\n\
+             struct Semi grammar { l: Stmt \";\" r: Expr }\n\
+             type Stmt = Semi | Expr;",
+            "Stmt",
+            &["1", "1+2", "1+2;3", "1+2+3;4+5"],
+            &["+1", "1+;", ";1"],
+        ),
+    ];
+    let cap = CompileCapabilityGrant::new(1, "lr-aot-host", StageLimits::default());
+    for &(tag, src, root, accepts, rejects) in cases {
+        check_staged_lr_case(tag, src, root, accepts, rejects, &cap)?;
+    }
+    Ok(())
 }

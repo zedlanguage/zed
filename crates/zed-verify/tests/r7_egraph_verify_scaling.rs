@@ -36,8 +36,8 @@ use zed_verify::egraph_verify::{
     verify_egraph_cert_with_trace_order,
 };
 use zed_zir::{
-    ConstVal, DdgEdgeRank, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, ValueDdgRank, ValueId,
-    VersionRank, ZirModule, ZirType, alpha_hash_module,
+    ApplyTarget, ConstVal, DdgEdgeRank, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, ValueDdgRank,
+    ValueId, VersionRank, ZirModule, ZirType, alpha_hash_module,
 };
 
 #[global_allocator]
@@ -245,6 +245,96 @@ fn build_ranked_chain(
     Ok((module, trace, vals))
 }
 
+fn build_wide_apply_mod(
+    n: usize,
+    with_add_zero: bool,
+    interner: &mut Interner,
+) -> Result<(ZirModule, TraceOrderCert, ValueId), Box<dyn Error>> {
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let mut b = ModuleBuilder::new();
+    let ps: Vec<ParamSpec> = (0..n).map(|_| ParamSpec::new(int_f.clone())).collect();
+    let (h, rh, ph) = b.begin_function(interner.intern("h"), &ps, false, sp)?;
+    b.set_region_results(rh, &[ph[0]])?;
+    let (_, rg, pg) = b.begin_function(interner.intern("g_rev"), &ps, false, sp)?;
+    let rev: Vec<ValueId> = pg.iter().copied().rev().collect();
+    let (_, go) = b.emit_apply(
+        rg,
+        ApplyTarget::Direct(h),
+        &rev,
+        std::slice::from_ref(&int_f),
+        sp,
+    )?;
+    b.set_region_results(rg, &[go[0]])?;
+    let (_, rm, pm) = b.begin_function(
+        interner.intern("main"),
+        &[ParamSpec::new(int_f.clone())],
+        true,
+        sp,
+    )?;
+    let res = if with_add_zero {
+        let (_, z) = b.emit_const(rm, ConstVal::Int(Int::zero()), int_f.clone(), sp)?;
+        let (_, a) = b.emit_prim(rm, PrimOp::Add, &[pm[0], z], int_f, sp)?;
+        a
+    } else {
+        pm[0]
+    };
+    b.set_region_results(rm, &[res])?;
+    let mut m = b.finish();
+    m.ddg_ranks = vec![ValueDdgRank::new(
+        pm[0],
+        None,
+        DdgEdgeRank::Tier1Static,
+        VersionRank::new(0, 0),
+    )];
+    let tc = TraceOrderCert::new(alpha_hash_module(&m, interner)?, vec![], vec![], vec![]);
+    Ok((m, tc, pm[0]))
+}
+
+fn build_wide_apply_fixture(n: usize) -> Result<TraceFixture, Box<dyn Error>> {
+    let mut interner = Interner::new();
+    let (before_mod, before_trace, bp) = build_wide_apply_mod(n, true, &mut interner)?;
+    let (after_mod, after_trace, ap) = build_wide_apply_mod(n, false, &mut interner)?;
+    let witness = TraceOrderPreservationWitness {
+        before_module_alpha_hash: before_trace.module_alpha_hash,
+        before_trace_cert_digest: before_trace.cert_digest,
+        after_module_alpha_hash: after_trace.module_alpha_hash,
+        after_trace_cert_digest: after_trace.cert_digest,
+        preserved_versions: vec![VersionPreservationEntry {
+            after_value: ap,
+            before_value: bp,
+            expected_rank: VersionRank::new(0, 0),
+        }],
+    };
+    let cert = EGraphCert::new(
+        vec![
+            CertNode::Var(0),
+            CertNode::ConstInt(Int::zero()),
+            CertNode::AcMulti(CertAcOp::Add, vec![CertTermId(0), CertTermId(1)]),
+        ],
+        CertTermId(2),
+        CertTermId(0),
+        vec![CertStep {
+            lhs: CertTermId(2),
+            rhs: CertTermId(0),
+            justification: CertJustification::Rule {
+                rule_id: 1,
+                forward: true,
+                safety: CertRewriteSafety::SecretSafe,
+            },
+        }],
+    )
+    .with_trace_preservation(Some(witness));
+    Ok(TraceFixture {
+        cert,
+        before_mod,
+        before_trace,
+        after_mod,
+        after_trace,
+        interner,
+    })
+}
+
 #[test]
 fn egraph_verify_scaling_suite() -> BenchRes {
     let policy = VerifyPolicy::strict_default();
@@ -310,16 +400,50 @@ fn egraph_verify_scaling_suite() -> BenchRes {
     )?;
     assert_linear(&rep_trace, BytesExpectation::MustAllocate)?;
 
-    // 4. O(1) zero-allocation metadata & flag queries over 128 -> 1,024-node certs.
+    // 3b. O(N) wide-arity direct `Apply` module binding (128 -> 1,024 args, Fable B5).
+    let sanity_wa = build_wide_apply_fixture(64)?;
+    let _ = verify_egraph_cert_with_trace_order(
+        &sanity_wa.cert,
+        &policy,
+        &sanity_wa.before_mod,
+        &sanity_wa.before_trace,
+        &sanity_wa.after_mod,
+        &sanity_wa.after_trace,
+        &sanity_wa.interner,
+    )?;
+    let rep_wide = check_scaling(
+        "verify_egraph_wide_apply_128_to_1024",
+        128,
+        3,
+        |n| build_wide_apply_fixture(n).ok(),
+        |opt| {
+            opt.as_ref().map(|tf| {
+                verify_egraph_cert_with_trace_order(
+                    &tf.cert,
+                    &policy,
+                    &tf.before_mod,
+                    &tf.before_trace,
+                    &tf.after_mod,
+                    &tf.after_trace,
+                    &tf.interner,
+                )
+            })
+        },
+    )?;
+    assert_linear(&rep_wide, BytesExpectation::MustAllocate)?;
+
+    // 4. O(1) zero-allocation n-dependent metadata & flag queries over 128 -> 1,024-node certs.
     let rep_o1 = check_scaling(
         "egraph_cert_o1_metadata_query",
         128,
         5,
         build_congruence_cert,
         |cert| {
+            let len = cert.terms.len();
             let mut acc = 0usize;
-            for _ in 0..256 {
-                let node = &cert.terms[cert.initial_root.0 as usize];
+            for i in 0..256usize {
+                let idx = (i * 17 + len / 3) % len;
+                let node = &cert.terms[idx];
                 let flag = cert
                     .active_flags
                     .contains_bits(CertLawFlags::EXACT_INTEGER_BIT);
@@ -330,7 +454,7 @@ fn egraph_verify_scaling_suite() -> BenchRes {
     )?;
     assert_o1_zero_alloc(&rep_o1)?;
 
-    // 5. Negative control: quadratic work must fail with WorkLimitExceeded.
+    // 5. Complete 5-control negative block proving every scaling & bytes check can fail.
     let neg_quad = check_scaling(
         "neg_ctrl_quadratic_egraph_verify",
         64,
@@ -350,18 +474,19 @@ fn egraph_verify_scaling_suite() -> BenchRes {
         neg_quad,
         Err(BenchError::WorkLimitExceeded { .. })
     ));
-
-    // 6. Negative control: ExpectZero must reject unexpected heap allocation.
-    let rep_alloc = check_scaling(
-        "neg_ctrl_expect_zero_egraph_verify",
-        128,
-        3,
-        |n| n,
-        |&n| black_box(vec![0u8; n]),
-    )?;
-    log_report(&rep_alloc);
+    assert!(
+        rep_o1
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_err()
+    );
+    assert!(
+        rep_verify
+            .assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })
+            .is_err()
+    );
+    assert!(rep_o1.assert_bytes(BytesExpectation::MustAllocate).is_err());
     assert!(matches!(
-        rep_alloc.assert_bytes(BytesExpectation::ExpectZero),
+        rep_verify.assert_bytes(BytesExpectation::ExpectZero),
         Err(BenchError::UnexpectedAllocation { .. })
     ));
     Ok(())

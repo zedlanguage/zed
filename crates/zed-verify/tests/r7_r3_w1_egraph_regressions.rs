@@ -20,9 +20,9 @@ use zed_verify::egraph_verify::{
 };
 use zed_verify::{Grade, TraceOrderCert};
 use zed_zir::{
-    ApplyTarget, ConstVal, CpuTierSpec, DdgEdgeRank, EdgeFact, FuncId, IntrinsicId, IntrinsicTag,
-    ModuleBuilder, ParamSpec, TargetArch, TierVariantEntry, ValueDdgRank, ValueId, VersionRank,
-    ZirModule, ZirType, alpha_hash_module,
+    AliasClass, ApplyTarget, ConstVal, CpuTierSpec, DdgEdgeRank, DomainSummary, EdgeFact, FuncId,
+    IntInterval, IntrinsicId, IntrinsicTag, ModuleBuilder, ParamSpec, PrimOp, TargetArch,
+    TierVariantEntry, ValueDdgRank, ValueId, VersionRank, ZirModule, ZirType, alpha_hash_module,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -834,5 +834,157 @@ fn trace_bind_rejects_module_metadata_mutation() -> TestRes {
             Err(EGraphVerifyError::ModuleBindingMismatch { .. })
         ));
     }
+    Ok(())
+}
+
+fn build_apply_pair_mod(
+    corrupt_v1: bool,
+    interner: &mut Interner,
+) -> Result<(ZirModule, TraceOrderCert, ValueId), Box<dyn Error>> {
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let mut b = ModuleBuilder::new();
+    let (f0, r0, p0) = b.begin_function(
+        interner.intern("f0"),
+        &[ParamSpec::new(int_f.clone())],
+        false,
+        sp,
+    )?;
+    b.set_region_results(r0, &[p0[0]])?;
+    let (f1, r1, p1) = b.begin_function(
+        interner.intern("f1"),
+        &[ParamSpec::new(int_f.clone()), ParamSpec::new(int_f.clone())],
+        false,
+        sp,
+    )?;
+    let (_, sum) = b.emit_prim(r1, PrimOp::Add, &[p1[0], p1[1]], int_f.clone(), sp)?;
+    b.set_region_results(r1, &[sum])?;
+    let (m, rm, pm) = b.begin_function(
+        interner.intern("main"),
+        &[ParamSpec::new(int_f.clone())],
+        true,
+        sp,
+    )?;
+    b.set_entry(m);
+    let v1_f = if corrupt_v1 {
+        EdgeFact::typed(ZirType::F64)
+    } else {
+        int_f.clone()
+    };
+    let (_, v1) = b.emit_apply(rm, ApplyTarget::Direct(f0), &[pm[0]], &[v1_f], sp)?;
+    let arg2 = if corrupt_v1 {
+        pm[0]
+    } else {
+        let (_, z) = b.emit_const(rm, ConstVal::Int(Int::zero()), int_f.clone(), sp)?;
+        b.emit_prim(rm, PrimOp::Add, &[pm[0], z], int_f.clone(), sp)?
+            .1
+    };
+    let (_, out) = b.emit_apply(rm, ApplyTarget::Direct(f1), &[v1[0], arg2], &[int_f], sp)?;
+    b.set_region_results(rm, &[out[0]])?;
+    finish_with_rank(b, interner, pm[0])
+}
+
+fn add_zero_cert(bt: &TraceOrderCert, bp: ValueId, at: &TraceOrderCert, ap: ValueId) -> EGraphCert {
+    EGraphCert::new(
+        vec![
+            CertNode::Var(0),
+            CertNode::ConstInt(Int::zero()),
+            CertNode::AcMulti(CertAcOp::Add, vec![t(0), t(1)]),
+        ],
+        t(2),
+        t(0),
+        vec![CertStep {
+            lhs: t(2),
+            rhs: t(0),
+            justification: CertJustification::Rule {
+                rule_id: 1,
+                forward: true,
+                safety: CertRewriteSafety::SecretSafe,
+            },
+        }],
+    )
+    .with_trace_preservation(Some(make_witness(bt, bp, at, ap)))
+}
+
+#[test]
+fn u4_r5_direct_apply_sort_corruption_and_forged_edge_facts_rejected() -> TestRes {
+    let mut interner = Interner::new();
+    let strict = VerifyPolicy::strict_default();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let (bm, bt, bp) = build_apply_pair_mod(false, &mut interner)?;
+    let (am_bad, at_bad, ap_bad) = build_apply_pair_mod(true, &mut interner)?;
+    let c_b6 = add_zero_cert(&bt, bp, &at_bad, ap_bad);
+    assert!(matches!(
+        verify_egraph_cert_with_trace_order(&c_b6, &strict, &bm, &bt, &am_bad, &at_bad, &interner),
+        Err(EGraphVerifyError::ModuleBindingMismatch { .. })
+    ));
+    let mut am_ok = am_bad;
+    let (v1_idx, res_idx) = ((ap_bad.0 + 1) as usize, am_ok.edge_facts.len() - 1);
+    am_ok.edge_facts[v1_idx] = int_f.clone();
+    let at_ok = TraceOrderCert::new(
+        alpha_hash_module(&am_ok, &interner)?,
+        vec![],
+        vec![],
+        vec![],
+    );
+    let c_ok = add_zero_cert(&bt, bp, &at_ok, ap_bad);
+    assert_eq!(
+        verify_egraph_cert_with_trace_order(&c_ok, &strict, &bm, &bt, &am_ok, &at_ok, &interner)?
+            .grade,
+        Grade::Proved
+    );
+    let dom0 = DomainSummary::from_interval(IntInterval::closed(Int::zero(), Int::zero()));
+    let mut muts = vec![am_ok.clone(); 5];
+    muts[0].edge_facts[ap_bad.0 as usize].domain = Some(dom0.clone());
+    muts[1].edge_facts[ap_bad.0 as usize].domain = Some(DomainSummary::bottom());
+    muts[2].edge_facts[ap_bad.0 as usize].alias = AliasClass::Unique;
+    muts[3].edge_facts[res_idx].domain = Some(dom0.clone());
+    muts[4].edge_facts[v1_idx].domain = Some(dom0.clone());
+    for bad in muts {
+        let at = TraceOrderCert::new(alpha_hash_module(&bad, &interner)?, vec![], vec![], vec![]);
+        let c = add_zero_cert(&bt, bp, &at, ap_bad);
+        assert!(matches!(
+            verify_egraph_cert_with_trace_order(&c, &strict, &bm, &bt, &bad, &at, &interner),
+            Err(EGraphVerifyError::ModuleBindingMismatch { .. })
+        ));
+    }
+    let (mut bm_ref, mut am_ref) = (bm, am_ok);
+    let ref_f = int_f
+        .with_domain(dom0.clone())
+        .with_alias(AliasClass::Unique);
+    bm_ref.edge_facts[bp.0 as usize] = ref_f.clone();
+    am_ref.edge_facts[ap_bad.0 as usize] = ref_f;
+    bm_ref.edge_facts[(bp.0 + 1) as usize].domain = Some(dom0.clone());
+    am_ref.edge_facts[v1_idx].domain = Some(dom0);
+    let bt_r = TraceOrderCert::new(
+        alpha_hash_module(&bm_ref, &interner)?,
+        vec![],
+        vec![],
+        vec![],
+    );
+    let at_r = TraceOrderCert::new(
+        alpha_hash_module(&am_ref, &interner)?,
+        vec![],
+        vec![],
+        vec![],
+    );
+    let c_r = add_zero_cert(&bt_r, bp, &at_r, ap_bad);
+    assert_eq!(
+        verify_egraph_cert_with_trace_order(
+            &c_r, &strict, &bm_ref, &bt_r, &am_ref, &at_r, &interner
+        )?
+        .grade,
+        Grade::Proved
+    );
+    let mut c_vs = EGraphCert::new(vec![CertNode::Var(0)], t(0), t(0), vec![])
+        .with_trace_preservation(Some(make_witness(&at_r, ap_bad, &at_r, ap_bad)));
+    c_vs.var_sorts = vec![(0, zed_verify::egraph_verify::CertSort::F64)];
+    c_vs.cert_digest = zed_verify::egraph_verify::compute_egraph_cert_digest(&c_vs);
+    assert!(matches!(
+        verify_egraph_cert_with_trace_order(
+            &c_vs, &strict, &am_ref, &at_r, &am_ref, &at_r, &interner
+        ),
+        Err(EGraphVerifyError::ModuleBindingMismatch { .. })
+    ));
     Ok(())
 }

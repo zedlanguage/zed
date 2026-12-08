@@ -414,7 +414,12 @@ fn r7_r4_u3_invertibility_whitespace_and_memo_capture_regressions() -> TestRes {
         struct S3 grammar { f0: T1 f1: T0 }
     "#;
     let g_mt = CompiledUserGrammar::compile(&parse_user_grammar_spec(memo_tok_src)?)?;
-    let doc_mt = g_mt.parse_text("S3", "2aa")?;
+    let (doc_mt, stats_mt) = g_mt.parse_text_with_stats("S3", "2aa")?;
+    assert!(
+        stats_mt.cache_hits >= 1,
+        "expected lazy uncaptured->captured Token memo hit, got {:?}",
+        stats_mt
+    );
     let f1_id = doc_mt
         .field_by_name(doc_mt.root, "f1")
         .ok_or("missing f1 field")?;
@@ -500,6 +505,175 @@ fn r7_r4_u3_nested_lr_ext_spine_descent_regressions() -> TestRes {
         ),
     ] {
         assert_overlapping(src, label)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn u3_r5_bijection_lr_order_mixed_base_multihop_and_boundary_follow_regressions() -> TestRes {
+    // 1. Base-before-LR ordering MUST fail closed (`Orch B4a`, `Carbon B2`).
+    for (label, src) in [
+        (
+            "base_before_lr_union",
+            r#"
+            type Num = Utf8String matching grammar { digit+ };
+            struct Lit grammar { n: Num }
+            struct Add grammar { l: E "+" r: Num }
+            type E = Lit | Add;
+            "#,
+        ),
+        (
+            "base_before_lr_inline_struct",
+            r#"
+            type Num = Utf8String matching grammar { digit+ };
+            struct E grammar { n: Num | (l: E "+" r: Num) }
+            "#,
+        ),
+        (
+            "base_before_lr_inline_token",
+            r#"type E = Utf8String matching grammar { digit | (E "+" digit) };"#,
+        ),
+        (
+            "mutual_lr_overlapping_base",
+            r#"struct A grammar { "a" } struct Add grammar { lhs: E "+" rhs: A } type H = Add | A; type E = H | A;"#,
+        ),
+        (
+            "multihop_lr_overlap",
+            r#"type Num = Utf8String matching grammar { digit+ };
+            struct Inner grammar { l: E "+" } struct ArmA grammar { i: Inner "x" }
+            struct ArmB grammar { l: E "+" "x" } struct Lit grammar { n: Num }
+            type E = ArmA | ArmB | Lit;"#,
+        ),
+        (
+            "grouped_lr_overlap",
+            r#"type E = Utf8String matching grammar { ((E "+") "x") | (E "+" "x") | digit };"#,
+        ),
+        (
+            "union_wrap_tok_lr_follow",
+            r#"type E = Utf8String matching grammar { (E "+" digit) | digit };
+            type U = E; type Bad = Utf8String matching grammar { U "+" digit };"#,
+        ),
+        (
+            "union_wrap_tok_repeat_follow",
+            r#"type Sub = Utf8String matching grammar { "a"+ };
+            type U = Sub; type Bad = Utf8String matching grammar { U "a" };"#,
+        ),
+        (
+            "struct_wrap_tok_repeat_follow",
+            r#"type Sub = Utf8String matching grammar { "a"+ };
+            struct Wrap grammar { s: Sub } type Bad = Utf8String matching grammar { Wrap "a" };"#,
+        ),
+        (
+            "lit_prefix_reverse_order",
+            r#"struct S grammar { ("ab" x: int) | ("a" y: int) }"#,
+        ),
+        (
+            "lit_vs_other_clash",
+            r#"type A = Utf8String matching grammar { "a"+ };
+            struct S grammar { ("a" x: int) | (a: A y: int) }"#,
+        ),
+    ] {
+        assert_overlapping(src, label)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn u3_r5_bijection_positive_controls_roundtrip() -> TestRes {
+    let mixed_ok = CompiledUserGrammar::compile(&parse_user_grammar_spec(
+        r#"
+        struct A grammar { "a" }
+        struct B grammar { "b" }
+        struct Add grammar { lhs: E "+" rhs: A }
+        type H = Add | A;
+        type E = H | B;
+        "#,
+    )?)?;
+    for sample in ["a", "b", "a+a", "b+a"] {
+        let doc = mixed_ok.parse_text("E", sample)?;
+        let out = mixed_ok.serialize_text(&doc)?;
+        assert!(documents_equal(&doc, &mixed_ok.parse_text("E", &out)?));
+    }
+    let multihop_ok = CompiledUserGrammar::compile(&parse_user_grammar_spec(
+        r#"
+        type Num = Utf8String matching grammar { digit+ };
+        struct Inner grammar { l: E "+" }
+        struct ArmA grammar { i: Inner "x" }
+        struct ArmB grammar { l: E "-" "x" }
+        struct Lit grammar { n: Num }
+        type E = ArmA | ArmB | Lit;
+        "#,
+    )?)?;
+    let mh_doc = multihop_ok.parse_text("E", "1+x-x")?;
+    let mh_out = multihop_ok.serialize_text(&mh_doc)?;
+    assert!(documents_equal(
+        &mh_doc,
+        &multihop_ok.parse_text("E", &mh_out)?
+    ));
+    let ws_wrap_ok = CompiledUserGrammar::compile(&parse_user_grammar_spec(
+        r#"
+        type Sub = Utf8String matching grammar { "a"+ };
+        struct Wrap grammar { s: Sub }
+        struct OkOuter grammar { w: Wrap "a" }
+        "#,
+    )?)?;
+    let w_doc = ws_wrap_ok.parse_text("OkOuter", "aa a")?;
+    let w_out = ws_wrap_ok.serialize_text(&w_doc)?;
+    assert!(documents_equal(
+        &w_doc,
+        &ws_wrap_ok.parse_text("OkOuter", &w_out)?
+    ));
+    Ok(())
+}
+
+#[test]
+fn u3_r5_r2_diamond_lr_ext_and_mixed_lr_pair_regressions() -> TestRes {
+    for (label, src) in [
+        (
+            "diamond_lr_ext_diff_char",
+            r#"type Dig = Utf8String matching grammar { digit+ };
+            type N = E; struct MA grammar { n: N "a" } struct MB grammar { n: N "b" }
+            type M = MA | MB; struct Arm2 grammar { e: E "a" }
+            struct Base grammar { d: Dig } type E = M | Arm2 | Base;"#,
+        ),
+        (
+            "diamond_lr_ext_same_first_char",
+            r#"type Dig = Utf8String matching grammar { digit+ };
+            type N = E; struct MA grammar { n: N "aa" } struct MB grammar { n: N "ab" }
+            type M = MA | MB; struct Arm2 grammar { e: E "ab" }
+            struct Base grammar { d: Dig } type E = M | Arm2 | Base;"#,
+        ),
+        (
+            "mixed_lr_pair_with_third_base",
+            r#"struct A grammar { "a" } struct B grammar { "b" }
+            struct Add grammar { l: E "+" r: A } struct Sub grammar { l: E "-" r: A }
+            type H1 = Add | A; type H2 = Sub | A; type E = H1 | H2 | B;"#,
+        ),
+        (
+            "mixed_lr_pair_only",
+            r#"struct A grammar { "a" }
+            struct Add grammar { l: E "+" r: A } struct Sub grammar { l: E "-" r: A }
+            type H1 = Add | A; type H2 = Sub | A; type E = H1 | H2;"#,
+        ),
+        (
+            "mixed_lr_before_later_lr_shadows",
+            r#"struct A grammar { "a" } struct B grammar { "b" }
+            struct Add grammar { l: E "+" r: A } struct Sub grammar { l: E "-" r: A }
+            type H1 = Add | A; type H2 = Sub | B; type E = H1 | H2;"#,
+        ),
+    ] {
+        assert_overlapping(src, label)?;
+    }
+    // Positive control: purely-LR `Sub` before mixed-LR `H1` + disjoint non-LR `B` roundtrips!
+    let ok_g = CompiledUserGrammar::compile(&parse_user_grammar_spec(
+        r#"struct A grammar { "a" } struct B grammar { "b" }
+        struct Add grammar { l: E "+" r: A } struct Sub grammar { l: E "-" r: A }
+        type H1 = Add | A; type E = Sub | H1 | B;"#,
+    )?)?;
+    for sample in ["a", "b", "a+a", "b-a", "a-a+a", "b+a-a"] {
+        let doc = ok_g.parse_text("E", sample)?;
+        let out = ok_g.serialize_text(&doc)?;
+        assert!(documents_equal(&doc, &ok_g.parse_text("E", &out)?));
     }
     Ok(())
 }

@@ -27,7 +27,7 @@ const RUNS: usize = 5;
 
 fn assert_linear_report(report: &ScalingReport) -> TestRes {
     eprintln!(
-        "{}: work={:.2}x ({} -> {}) bytes={:?} ({} -> {}) metric={:?}",
+        "{}: work={:.2}x ({}->{}) bytes={:?} ({}->{}) metric={:?}",
         report.name,
         report.work_ratio,
         report.work_small,
@@ -40,22 +40,15 @@ fn assert_linear_report(report: &ScalingReport) -> TestRes {
     report.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
     assert!(
         report.work_ratio <= PREFERRED_RATIO,
-        "{} work_ratio {:.2}x exceeded preferred {:.1}x",
+        "{} work {:.2}x",
         report.name,
-        report.work_ratio,
-        PREFERRED_RATIO,
+        report.work_ratio
     );
     report.assert_bytes(BytesExpectation::MustAllocate)?;
     let br = report
         .bytes_ratio
         .ok_or("expected measurable bytes ratio")?;
-    assert!(
-        br <= PREFERRED_RATIO,
-        "{} bytes_ratio {:.2}x exceeded preferred {:.1}x",
-        report.name,
-        br,
-        PREFERRED_RATIO,
-    );
+    assert!(br <= PREFERRED_RATIO, "{} bytes {:.2}x", report.name, br);
     Ok(())
 }
 
@@ -111,89 +104,62 @@ fn build_mixed_recovery_stream(n: usize) -> String {
     out
 }
 
+fn run_roundtrip_scaling(
+    name: &str,
+    g: &CompiledUserGrammar,
+    root: &str,
+    small_n: usize,
+    build: impl Fn(usize) -> String,
+) -> TestRes {
+    let probe = build(small_n);
+    assert_eq!(g.serialize_text(&g.parse_text(root, &probe)?)?, probe);
+    let report = check_scaling(name, small_n, RUNS, build, |src| {
+        let doc = g.parse_text(root, black_box(src.as_str())).ok()?;
+        let printed = g.serialize_text(&doc).ok()?;
+        Some((doc, printed))
+    })?;
+    assert_linear_report(&report)
+}
+
 #[test]
 fn json_parse_and_print_wide_linear_scaling() -> TestRes {
     let json = compile_corpus_json_grammar()?;
-    let probe = build_wide_json(64);
-    assert_eq!(
-        json.serialize_text(&json.parse_text("Json", &probe)?)?,
-        probe
-    );
-    let report = check_scaling(
+    run_roundtrip_scaling(
         "user_grammar_json_wide_roundtrip",
+        &json,
+        "Json",
         64,
-        RUNS,
         build_wide_json,
-        |src| {
-            let Ok(doc) = json.parse_text("Json", black_box(src.as_str())) else {
-                return None;
-            };
-            let Ok(printed) = json.serialize_text(&doc) else {
-                return None;
-            };
-            Some((doc, printed))
-        },
-    )?;
-    assert_linear_report(&report)
+    )
 }
 
 #[test]
 fn json_deep_nesting_linear_scaling() -> TestRes {
     let json = compile_corpus_json_grammar()?;
-    let probe = build_deep_json(500);
-    assert_eq!(
-        json.serialize_text(&json.parse_text("Json", &probe)?)?,
-        probe
-    );
-    let report = check_scaling(
+    run_roundtrip_scaling(
         "user_grammar_json_deep_nesting",
+        &json,
+        "Json",
         500,
-        RUNS,
         build_deep_json,
-        |src| {
-            let Ok(doc) = json.parse_text("Json", black_box(src.as_str())) else {
-                return None;
-            };
-            let Ok(printed) = json.serialize_text(&doc) else {
-                return None;
-            };
-            Some((doc, printed))
-        },
-    )?;
-    assert_linear_report(&report)
+    )
 }
 
 #[test]
 fn squirrel_lr_expr_linear_scaling() -> TestRes {
-    let src = r#"
-        type Num = Utf8String matching grammar { digit+ };
-        struct AddExpr grammar { lhs: Expr "+" rhs: Atom }
-        struct SubExpr grammar { lhs: Expr "-" rhs: Atom }
-        struct Atom    grammar { n: Num }
-        type Expr = AddExpr | SubExpr | Atom;
-    "#;
+    let src = "type Num = Utf8String matching grammar { digit+ };\n\
+        struct AddExpr grammar { lhs: Expr \"+\" rhs: Atom }\n\
+        struct SubExpr grammar { lhs: Expr \"-\" rhs: Atom }\n\
+        struct Atom grammar { n: Num }\n\
+        type Expr = AddExpr | SubExpr | Atom;";
     let compiled = CompiledUserGrammar::compile(&parse_user_grammar_spec(src)?)?;
-    let probe = build_lr_sum(128);
-    assert_eq!(
-        compiled.serialize_text(&compiled.parse_text("Expr", &probe)?)?,
-        probe
-    );
-    let report = check_scaling(
+    run_roundtrip_scaling(
         "user_grammar_squirrel_lr_roundtrip",
+        &compiled,
+        "Expr",
         128,
-        RUNS,
         build_lr_sum,
-        |inp| {
-            let Ok(doc) = compiled.parse_text("Expr", black_box(inp.as_str())) else {
-                return None;
-            };
-            let Ok(printed) = compiled.serialize_text(&doc) else {
-                return None;
-            };
-            Some((doc, printed))
-        },
-    )?;
-    assert_linear_report(&report)
+    )
 }
 
 #[test]
@@ -221,32 +187,23 @@ fn error_recovery_stream_linear_scaling() -> TestRes {
 
 #[test]
 fn binary_length_valid_o1_zero_alloc_scaling() -> TestRes {
-    let src = r#"
-        struct Elem grammar { v: u32 with endian(#little) }
-        struct Frame grammar {
-            count: u32 with endian(#big)
-            items: Elem* with length(count)
-        }
-    "#;
+    let src = "struct Elem grammar { v: u32 with endian(#little) }\n\
+        struct Frame grammar { count: u32 with endian(#big) items: Elem* with length(count) }";
     let g = CompiledUserGrammar::compile(&parse_user_grammar_spec(src)?)?;
     let report = check_scaling(
         "user_grammar_binary_length_o1_zero_alloc",
         1_024,
         RUNS,
         |n| {
-            let count = u32::try_from(n).unwrap_or(u32::MAX);
             let mut buf = Vec::with_capacity(4 + n * 4);
-            buf.extend_from_slice(&count.to_be_bytes());
+            buf.extend_from_slice(&(u32::try_from(n).unwrap_or(u32::MAX)).to_be_bytes());
             buf.resize(4 + n * 4, 0x11);
             buf
         },
         |buf| {
             let mut total = 0usize;
             for _ in 0..256 {
-                let consumed = g
-                    .validate_bytes("Frame", black_box(buf.as_slice()))
-                    .unwrap_or(0);
-                total = total.wrapping_add(consumed);
+                total = total.wrapping_add(g.validate_bytes("Frame", black_box(buf)).unwrap_or(0));
             }
             black_box(total)
         },
@@ -259,24 +216,17 @@ fn binary_length_valid_o1_zero_alloc_scaling() -> TestRes {
 #[test]
 fn binary_tagged_union_ologk_zero_alloc_scaling() -> TestRes {
     let build_tagged = |k: usize| -> Result<CompiledUserGrammar, Box<dyn Error>> {
-        let mut src = String::from("struct Pkt grammar { tag: u16 with endian(#big) body: (");
-        for i in 0..k {
-            if i > 0 {
-                src.push_str(" | ");
-            }
-            src.push_str("u8");
-        }
-        src.push_str(") with tagged(tag");
-        for i in 0..k {
-            let _ = write!(src, ", {}", (i as i64) * 3 + 1);
-        }
-        src.push_str(") }");
+        let arms = vec!["u8"; k].join(" | ");
+        let tags: Vec<String> = (0..k).map(|i| ((i as i64) * 3 + 1).to_string()).collect();
+        let src = format!(
+            "struct Pkt grammar {{ tag: u16 with endian(#big) body: ({arms}) with tagged(tag, {}) }}",
+            tags.join(", ")
+        );
         Ok(CompiledUserGrammar::compile(&parse_user_grammar_spec(
             &src,
         )?)?)
     };
-    let g_small = build_tagged(16)?;
-    let g_large = build_tagged(128)?;
+    let (g_small, g_large) = (build_tagged(16)?, build_tagged(128)?);
     let report = check_scaling(
         "user_grammar_binary_tagged_ologk",
         16,
@@ -302,30 +252,19 @@ fn binary_tagged_union_ologk_zero_alloc_scaling() -> TestRes {
 
 #[test]
 fn packrat_zero_or_more_backtracking_linear_scaling() -> TestRes {
-    let src = r#"
-        struct A grammar { "(" e: Exp "+" }
-        struct B grammar { "(" e: Exp "-" }
-        struct Wrap grammar { xs: A* b: B }
-        struct Zero grammar { "0" }
-        type Exp = Wrap | Zero;
-    "#;
+    let src = "struct A grammar { \"(\" e: Exp \"+\" }\n\
+        struct B grammar { \"(\" e: Exp \"-\" }\n\
+        struct Wrap grammar { xs: A* b: B }\n\
+        struct Zero grammar { \"0\" }\n\
+        type Exp = Wrap | Zero;";
     let compiled = CompiledUserGrammar::compile(&parse_user_grammar_spec(src)?)?;
-    let build_input = |n: usize| -> String {
-        let mut s = String::with_capacity(2 * n + 1);
-        for _ in 0..n {
-            s.push('(');
-        }
-        s.push('0');
-        for _ in 0..n {
-            s.push('-');
-        }
-        s
-    };
-    let probe = build_input(32);
-    let (doc, stats) = compiled.parse_text_with_stats("Exp", &probe)?;
+    let build_input = |n: usize| format!("{}0{}", "(".repeat(n), "-".repeat(n));
+    let (doc, stats) = compiled.parse_text_with_stats("Exp", &build_input(32))?;
     let printed = compiled.serialize_text(&doc)?;
-    let reparsed = compiled.parse_text("Exp", &printed)?;
-    assert!(zed_syntax::user_grammar::documents_equal(&doc, &reparsed));
+    assert!(zed_syntax::user_grammar::documents_equal(
+        &doc,
+        &compiled.parse_text("Exp", &printed)?
+    ));
     assert!(stats.cache_hits > 0);
     let report = check_scaling(
         "user_grammar_packrat_repeat_memo_linear",
@@ -339,7 +278,6 @@ fn packrat_zero_or_more_backtracking_linear_scaling() -> TestRes {
 
 #[test]
 fn negative_controls_prove_every_scaling_and_bytes_check_can_fail() -> TestRes {
-    // 1. Quadratic workload MUST fail check_scaling (> 10.5x).
     let quad = check_scaling(
         "neg_quadratic",
         64,
@@ -356,8 +294,6 @@ fn negative_controls_prove_every_scaling_and_bytes_check_can_fail() -> TestRes {
         },
     );
     assert!(matches!(quad, Err(BenchError::WorkLimitExceeded { .. })));
-
-    // 2. Constant workload MUST fail WorkExpectation::Linear.
     let constant = check_scaling(
         "neg_const_as_linear",
         64,
@@ -376,8 +312,6 @@ fn negative_controls_prove_every_scaling_and_bytes_check_can_fail() -> TestRes {
             .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
             .is_err()
     );
-
-    // 3. Linear workload MUST fail WorkExpectation::Sublinear { max_ratio: 1.5 }.
     let linear = check_scaling(
         "neg_linear_as_sublinear",
         1_000,
@@ -396,11 +330,7 @@ fn negative_controls_prove_every_scaling_and_bytes_check_can_fail() -> TestRes {
             .assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })
             .is_err()
     );
-
-    // 4. Zero-alloc workload MUST fail BytesExpectation::MustAllocate.
     assert!(linear.assert_bytes(BytesExpectation::MustAllocate).is_err());
-
-    // 5. Allocating workload MUST fail BytesExpectation::ExpectZero.
     let alloc_rep = check_scaling(
         "neg_alloc_as_zero",
         64,
@@ -421,33 +351,102 @@ fn build_rule_chain_spec(n: usize, reverse: bool) -> Option<UserGrammarSpec> {
     let mut decls = Vec::with_capacity(half * 2 + 1);
     decls.push(String::from("struct Root grammar { a: R0 \";\" }\n"));
     for i in 0..half {
-        if i + 1 < half {
-            decls.push(format!("struct R{i} grammar {{ x: R{} }}\n", i + 1));
+        let body = if i + 1 < half {
+            format!("R{}", i + 1)
         } else {
-            decls.push(format!("struct R{i} grammar {{ x: T0 }}\n"));
-        }
+            String::from("T0")
+        };
+        decls.push(format!("struct R{i} grammar {{ x: {body} }}\n"));
     }
     for i in 0..half {
-        if i + 1 < half {
-            decls.push(format!(
-                "type T{i} = Utf8String matching grammar {{ T{} }};\n",
-                i + 1
-            ));
+        let body = if i + 1 < half {
+            format!("T{}", i + 1)
         } else {
-            decls.push(format!(
-                "type T{i} = Utf8String matching grammar {{ digit+ }};\n"
-            ));
-        }
+            String::from("digit+")
+        };
+        decls.push(format!(
+            "type T{i} = Utf8String matching grammar {{ {body} }};\n"
+        ));
     }
     if reverse {
         decls.reverse();
     }
-    let src: String = decls.concat();
-    parse_user_grammar_spec(&src).ok()
+    parse_user_grammar_spec(&decls.concat()).ok()
+}
+
+fn build_r5_verify_spec(kind: u8, n: usize) -> Option<UserGrammarSpec> {
+    let mut s = String::new();
+    match kind {
+        0 | 1 => {
+            s.push_str("struct Root grammar { r: S1 }\nstruct A1 grammar { \"b\" q: S1? \"!\" }\n");
+            let q = if kind == 1 { "?" } else { "" };
+            for i in 1..=n {
+                let tail = if i < n {
+                    format!(" y: S{}? \".\"", i + 1)
+                } else {
+                    String::new()
+                };
+                let sep = if kind == 1 && i == n { "#" } else { ";" };
+                let _ = writeln!(
+                    s,
+                    "struct S{i} grammar {{ \"s\" x: A{i}? \"{sep}\"{tail} }}"
+                );
+                if i >= 2 {
+                    let _ = writeln!(s, "struct A{i} grammar {{ \"a\" p: A{}{q} }}", i - 1);
+                }
+            }
+        }
+        2 => {
+            let alts: Vec<String> = (0..n).map(|i| format!("\"k{i:05}\"")).collect();
+            let _ = writeln!(
+                s,
+                "type T = Utf8String matching grammar {{ {} }};\nstruct Root grammar {{ t: T }}",
+                alts.join(" | ")
+            );
+        }
+        3 => {
+            for i in 0..n {
+                let _ = writeln!(s, "struct V{i} grammar {{ \"k{i:05}\" x: int }}");
+            }
+            let alts: Vec<String> = (0..n).map(|i| format!("V{i}")).collect();
+            let _ = writeln!(
+                s,
+                "type U = {};\nstruct Root grammar {{ u: U \";\" }}",
+                alts.join(" | ")
+            );
+        }
+        4 => {
+            let _ = writeln!(s, "struct S grammar {{ \"x\" {}\"y\" }}", "\"\" ".repeat(n));
+        }
+        5 => {
+            for i in 0..n {
+                let _ = writeln!(
+                    s,
+                    "struct In{i} grammar {{ \"(\" x: int \")\" }}\n\
+                     struct ArmA{i} grammar {{ p: In{i} \"+\" }}\n\
+                     struct ArmB{i} grammar {{ p: In{i} \"-\" }}\n\
+                     struct C{i} grammar {{ a: ArmA{i} | b: ArmB{i} with alt(w) }}"
+                );
+            }
+        }
+        _ => {
+            s.push_str("type Num = Utf8String matching grammar { digit+ };\n\
+                struct Add grammar { l: E \"+\" r: Num }\nstruct Base grammar { n: Num }\ntype E = Add | Base;\n");
+            for i in 0..n {
+                let _ = writeln!(
+                    s,
+                    "struct ArmA{i} grammar {{ e: E \";\" }}\n\
+                     struct ArmB{i} grammar {{ e: E \":\" }}\n\
+                     struct C{i} grammar {{ a: ArmA{i} | b: ArmB{i} with alt(w) }}"
+                );
+            }
+        }
+    }
+    parse_user_grammar_spec(&s).ok()
 }
 
 #[test]
-fn verify_rule_chain_forward_and_reverse_linear_scaling() -> TestRes {
+fn verify_rule_chain_and_r5_shapes_linear_scaling() -> TestRes {
     for (name, reverse) in [
         ("user_grammar_verify_rule_chain_forward_128_to_1024", false),
         ("user_grammar_verify_rule_chain_reverse_128_to_1024", true),
@@ -459,12 +458,38 @@ fn verify_rule_chain_forward_and_reverse_linear_scaling() -> TestRes {
             128,
             RUNS,
             |n| build_rule_chain_spec(n, reverse),
-            |spec| {
-                spec.as_ref()
-                    .and_then(|s| verify_user_grammar(black_box(s)).ok())
+            |s| {
+                s.as_ref()
+                    .and_then(|sp| verify_user_grammar(black_box(sp)).ok())
             },
         )?;
         assert_linear_report(&report)?;
+    }
+    for (kind, small_n, name) in [
+        (0u8, 128usize, "user_grammar_verify_cyc_prod_128_to_1024"),
+        (1, 128, "user_grammar_verify_cyc_follow_128_to_1024"),
+        (2, 128, "user_grammar_verify_wide_tok_choice_128_to_1024"),
+        (3, 128, "user_grammar_verify_wide_union_128_to_1024"),
+        (4, 256, "user_grammar_verify_empty_lits_256_to_2048"),
+        (5, 128, "user_grammar_verify_pf_alloc_128_to_1024"),
+        (6, 128, "user_grammar_verify_lr_delim_128_to_1024"),
+    ] {
+        let probe = build_r5_verify_spec(kind, 16).ok_or("r5 probe parse failed")?;
+        assert!(
+            verify_user_grammar(&probe).is_ok(),
+            "{name} probe must verify"
+        );
+        let rep = check_scaling(
+            name,
+            small_n,
+            3,
+            |n| build_r5_verify_spec(kind, n),
+            |s| {
+                s.as_ref()
+                    .and_then(|sp| verify_user_grammar(black_box(sp)).ok())
+            },
+        )?;
+        assert_linear_report(&rep)?;
     }
     Ok(())
 }

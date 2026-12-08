@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::fmt::Write as _;
 use std::hint::black_box;
@@ -43,37 +43,28 @@ static ALLOC: CountingAllocator = CountingAllocator;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
-fn assert_linear_report(report: &ScalingReport) -> TestRes {
+fn assert_linear_report(r: &ScalingReport) -> TestRes {
     eprintln!(
-        "{}: work={:.2}x ({} -> {}) bytes={:?} ({} -> {}) metric={:?}",
-        report.name,
-        report.work_ratio,
-        report.work_small,
-        report.work_large,
-        report.bytes_ratio,
-        report.bytes_small,
-        report.bytes_large,
-        report.metric,
+        "{}: work={:.2}x ({}->{}) bytes={:?} ({}->{}) metric={:?}",
+        r.name,
+        r.work_ratio,
+        r.work_small,
+        r.work_large,
+        r.bytes_ratio,
+        r.bytes_small,
+        r.bytes_large,
+        r.metric,
     );
-    report.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
+    r.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
     assert!(
-        report.work_ratio <= PREFERRED_RATIO,
-        "{} work_ratio {:.2}x exceeded preferred {:.1}x",
-        report.name,
-        report.work_ratio,
-        PREFERRED_RATIO,
+        r.work_ratio <= PREFERRED_RATIO,
+        "{} work {:.2}x",
+        r.name,
+        r.work_ratio
     );
-    report.assert_bytes(BytesExpectation::MustAllocate)?;
-    let br = report
-        .bytes_ratio
-        .ok_or("expected measurable bytes ratio")?;
-    assert!(
-        br <= PREFERRED_RATIO,
-        "{} bytes_ratio {:.2}x exceeded preferred {:.1}x",
-        report.name,
-        br,
-        PREFERRED_RATIO,
-    );
+    r.assert_bytes(BytesExpectation::MustAllocate)?;
+    let br = r.bytes_ratio.ok_or("expected measurable bytes ratio")?;
+    assert!(br <= PREFERRED_RATIO, "{} bytes {:.2}x", r.name, br);
     Ok(())
 }
 
@@ -84,13 +75,18 @@ struct ScalingDagCase {
     guard_prunes: Vec<(CompileNodeId, CompileNodeId)>,
 }
 
+fn chk_kind(i: u32, d: u32) -> CompileNodeKind {
+    CompileNodeKind::CheckDecl {
+        decl: DeclId(i),
+        def: Some(DefId(d)),
+    }
+}
+
 fn build_scaling_dag(n_cones: usize) -> ScalingDagCase {
     let sp = Span::synthetic();
     let mut dag = CompileDag::new();
-    let mut unit_ids = Vec::with_capacity(n_cones * 4);
-    let mut demand_pairs = Vec::new();
-    let mut guard_prunes = Vec::new();
-
+    let (mut unit_ids, mut demand_pairs, mut guard_prunes) =
+        (Vec::with_capacity(n_cones * 4), Vec::new(), Vec::new());
     for i in 0..n_cones {
         let k = i as u32;
         let pe = dag.add_node(
@@ -102,14 +98,7 @@ fn build_scaling_dag(n_cones: usize) -> ScalingDagCase {
             "pe",
             sp,
         );
-        let chk = dag.add_node(
-            CompileNodeKind::CheckDecl {
-                decl: DeclId(k * 4 + 1),
-                def: Some(DefId(k * 4 + 1)),
-            },
-            "chk",
-            sp,
-        );
+        let chk = dag.add_node(chk_kind(k * 4 + 1, k * 4 + 1), "chk", sp);
         let guard = dag.add_node(
             CompileNodeKind::GuardSelect {
                 decl: DeclId(k * 4 + 2),
@@ -128,22 +117,15 @@ fn build_scaling_dag(n_cones: usize) -> ScalingDagCase {
             "dead",
             sp,
         );
-        unit_ids.extend_from_slice(&[k & 7, k & 7, k & 7, k & 7]);
+        unit_ids.extend_from_slice(&[k & 7; 4]);
         dag.add_edge(pe, chk, EdgeKind::PeOutcome);
         dag.add_edge(pe, guard, EdgeKind::PeOutcome);
         dag.add_edge(guard, dead, EdgeKind::PeOutcome);
         guard_prunes.push((guard, dead));
         if i % 4 == 0 {
-            let waiter = dag.add_node(
-                CompileNodeKind::CheckDecl {
-                    decl: DeclId(k * 4 + 3),
-                    def: Some(DefId(k * 4 + 3)),
-                },
-                "w",
-                sp,
-            );
+            let w = dag.add_node(chk_kind(k * 4 + 3, k * 4 + 3), "w", sp);
             unit_ids.push(k & 7);
-            demand_pairs.push((waiter, chk));
+            demand_pairs.push((w, chk));
         }
     }
     ScalingDagCase {
@@ -207,22 +189,15 @@ impl ParallelDagExecutor for ScalingDagExec {
 }
 
 fn build_multi_layer_unit(n_funcs: usize) -> UnitSource {
-    let mut src = String::with_capacity(n_funcs * 96);
-    src.push_str("FLAG = false;\n");
+    let mut src = String::from("FLAG = false;\n");
     for i in 0..n_funcs {
         let _ = writeln!(
             src,
             "f_{i}(k: int, x: int) -> int = if k > 0 {{ x + {i} }} else {{ x }};"
         );
     }
-    src.push_str("main() -> int = ");
-    for i in 0..n_funcs {
-        if i > 0 {
-            src.push_str(" + ");
-        }
-        let _ = write!(src, "f_{i}(1, {i})");
-    }
-    src.push_str(";\n");
+    let calls: Vec<String> = (0..n_funcs).map(|i| format!("f_{i}(1, {i})")).collect();
+    let _ = writeln!(src, "main() -> int = {};", calls.join(" + "));
     UnitSource {
         unit_id: n_funcs as u32,
         file_id: FileId(n_funcs as u32),
@@ -234,29 +209,26 @@ fn build_multi_layer_unit(n_funcs: usize) -> UnitSource {
 struct O1QueryFixture {
     fact_cache: FactWaveCache,
     mix_cache: MixResidualCache,
-    probe_id: CanonicalSpecId,
-    probe_hash: CanonicalSpecHash,
-    probe_local_digest: Digest,
-    probe_l1: MixL1Key,
+    probe: (CanonicalSpecId, CanonicalSpecHash, Digest, MixL1Key),
 }
 
 fn build_o1_query_fixture(n: usize) -> Result<O1QueryFixture, Box<dyn Error>> {
-    let interner = Interner::new();
-    let sp = Span::synthetic();
+    let (interner, sp, limits) = (Interner::new(), Span::synthetic(), StageLimits::default());
     let mut seeds = Vec::with_capacity(n);
     let mut mix_cache = MixResidualCache::new(64 * 1024 * 1024);
-    let limits = StageLimits::default();
-    let mut probe_id = CanonicalSpecId::Base(DefId(0));
-    let mut probe_hash = CanonicalSpecHash(Digest::ZERO);
-    let mut probe_local_digest = Digest::ZERO;
-    let mut probe_l1 = MixL1Key {
-        func: FuncId(0),
-        def: Some(DefId(0)),
-        args_hash: Digest::ZERO,
+    let mk_l1 = |i: u32, h: Digest| MixL1Key {
+        func: FuncId(i),
+        def: Some(DefId(i)),
+        args_hash: h,
         bta_digest: Digest::ZERO,
         limits,
     };
-
+    let mut probe = (
+        CanonicalSpecId::Base(DefId(0)),
+        CanonicalSpecHash(Digest::ZERO),
+        Digest::ZERO,
+        mk_l1(0, Digest::ZERO),
+    );
     for i in 0..n {
         let id = CanonicalSpecId::Base(DefId(i as u32));
         let mut bytes = [0u8; 32];
@@ -276,13 +248,7 @@ fn build_o1_query_fixture(n: usize) -> Result<O1QueryFixture, Box<dyn Error>> {
             has_pe_barrier: false,
             span: sp,
         });
-        let l1 = MixL1Key {
-            func: FuncId(i as u32),
-            def: Some(DefId(i as u32)),
-            args_hash: ch.as_digest(),
-            bta_digest: Digest::ZERO,
-            limits,
-        };
+        let l1 = mk_l1(i as u32, ch.as_digest());
         let _ = mix_cache.insert(CacheInsertRequest {
             key: l1,
             canonical_hash: ch,
@@ -292,10 +258,7 @@ fn build_o1_query_fixture(n: usize) -> Result<O1QueryFixture, Box<dyn Error>> {
             estimated_bytes: 128,
         })?;
         if i == n / 2 {
-            probe_id = id;
-            probe_hash = ch;
-            probe_local_digest = ld;
-            probe_l1 = l1;
+            probe = (id, ch, ld, l1);
         }
     }
     let input = FactWaveInput {
@@ -305,20 +268,105 @@ fn build_o1_query_fixture(n: usize) -> Result<O1QueryFixture, Box<dyn Error>> {
         guards: Vec::new(),
     };
     let rep = run_fact_waves(&input, &interner, limits)?;
-    let fact_cache = FactWaveCache::from_wave(&input, &rep);
     Ok(O1QueryFixture {
-        fact_cache,
+        fact_cache: FactWaveCache::from_wave(&input, &rep),
         mix_cache,
-        probe_id,
-        probe_hash,
-        probe_local_digest,
-        probe_l1,
+        probe,
     })
+}
+
+fn build_iter_dag(n: usize, mixed: bool) -> (CompileDag, ScalingDagExec) {
+    let sp = Span::synthetic();
+    let mut dag = CompileDag::new();
+    for i in 0..n as u32 {
+        let s = dag.add_node(CompileNodeKind::Sig(DefId(i)), "s", sp);
+        if mixed {
+            let c = dag.add_node(chk_kind(i, i), "c", sp);
+            dag.add_edge(s, c, EdgeKind::HardDep);
+        }
+    }
+    let case = ScalingDagCase {
+        dag,
+        unit_ids: Vec::new(),
+        demand_pairs: Vec::new(),
+        guard_prunes: Vec::new(),
+    };
+    let ex = ScalingDagExec::from_case(&case);
+    (case.dag, ex)
+}
+
+fn build_fanin_pool(n: usize) -> RefCell<Vec<(ScalingDagCase, ScalingDagExec)>> {
+    let sp = Span::synthetic();
+    RefCell::new(
+        (0..32)
+            .map(|_| {
+                let mut dag = CompileDag::new();
+                let reqs: Vec<_> = (0..n as u32)
+                    .map(|i| dag.add_node(chk_kind(i, i), "r", sp))
+                    .collect();
+                let pre = dag.add_node(CompileNodeKind::Sig(DefId(100_000)), "p", sp);
+                let tgt = dag.add_node(CompileNodeKind::Sig(DefId(100_001)), "t", sp);
+                dag.add_edge(pre, tgt, EdgeKind::HardDep);
+                let demand_pairs = reqs.into_iter().map(|r| (r, tgt)).collect();
+                let case = ScalingDagCase {
+                    dag,
+                    unit_ids: Vec::new(),
+                    demand_pairs,
+                    guard_prunes: Vec::new(),
+                };
+                let ex = ScalingDagExec::from_case(&case);
+                (case, ex)
+            })
+            .collect(),
+    )
+}
+
+fn run_iter_and_fanin_scaling() -> TestRes {
+    for (name, mixed) in [
+        ("interleave_acyclic_iterable_128_to_1024", false),
+        ("interleave_sig_then_check_128_to_1024", true),
+    ] {
+        let rep = check_scaling(
+            name,
+            128,
+            3,
+            |n| build_iter_dag(n, mixed),
+            |(dag, ex)| {
+                let mut d = dag.clone();
+                let mut e = ScalingDagExec {
+                    demand_target: ex.demand_target.clone(),
+                    guard_dead: ex.guard_dead.clone(),
+                    yielded: (0..dag.len()).map(|_| AtomicBool::new(false)).collect(),
+                };
+                let mut s = InterleaveDagScheduler::new(&d, None, StageLimits::default());
+                black_box(s.run(&mut d, &mut e, &SerialConeRunner))
+            },
+        )?;
+        assert_linear_report(&rep)?;
+    }
+    let pool_empty = Cell::new(false);
+    let r_fan = check_scaling(
+        "interleave_fanin_dynamic_demand_128_to_1024",
+        128,
+        3,
+        build_fanin_pool,
+        |pool| {
+            let Some((mut case, mut ex)) = pool.borrow_mut().pop() else {
+                pool_empty.set(true);
+                return None;
+            };
+            let mut s = InterleaveDagScheduler::new(&case.dag, None, StageLimits::default());
+            let m = s.run(&mut case.dag, &mut ex, &SerialConeRunner);
+            Some(black_box((case, s, m)))
+        },
+    )?;
+    assert!(!pool_empty.get(), "fanin DAG pool exhausted");
+    assert_linear_report(&r_fan)
 }
 
 #[test]
 fn interleave_sched_pmu_scaling_and_negative_controls() -> TestRes {
-    // 1. Linear O((V + E) log V) InterleaveDagScheduler over disjoint PE/Check + DynamicDemand + GuardSelect.
+    let pool_empty = Cell::new(false);
     let dag_report = check_scaling(
         "interleave_dag_sched_64_to_512",
         64,
@@ -331,24 +379,25 @@ fn interleave_sched_pmu_scaling_and_negative_controls() -> TestRes {
                     (c, e)
                 })
                 .collect();
-            (n, RefCell::new(pool))
+            RefCell::new(pool)
         },
-        |(n, pool)| {
-            let (mut case, mut exec) = pool.borrow_mut().pop().unwrap_or_else(|| {
-                let c = build_scaling_dag(*n);
-                let e = ScalingDagExec::from_case(&c);
-                (c, e)
-            });
+        |pool| {
+            let Some((mut case, mut exec)) = pool.borrow_mut().pop() else {
+                pool_empty.set(true);
+                return None;
+            };
             let mut sched = InterleaveDagScheduler::new(
                 &case.dag,
                 Some(&case.unit_ids),
                 StageLimits::default(),
             );
             let metrics = sched.run(&mut case.dag, &mut exec, &SerialConeRunner);
-            black_box((case, exec, sched, metrics))
+            Some(black_box((case, exec, sched, metrics)))
         },
     )?;
+    assert!(!pool_empty.get(), "scaling DAG pool exhausted");
     assert_linear_report(&dag_report)?;
+    run_iter_and_fanin_scaling()?;
 
     // 2. Linear multi-layer Check <-> mix <-> Spec <-> FactWave + f::residual scan (`n = 16 -> 128`).
     let unit_report = check_scaling(
@@ -377,15 +426,17 @@ fn interleave_sched_pmu_scaling_and_negative_controls() -> TestRes {
             let mut hits = 0u64;
             if let Some(fix) = opt_fix.as_ref() {
                 for _ in 0..2_048 {
-                    let c = fix.fact_cache.check_early_cutoff(
-                        black_box(fix.probe_id),
-                        black_box(fix.probe_hash),
-                        black_box(fix.probe_local_digest),
-                    );
-                    if matches!(c, EarlyCutoffOutcome::ReuseUnchanged(_)) {
+                    if matches!(
+                        fix.fact_cache.check_early_cutoff(
+                            black_box(fix.probe.0),
+                            black_box(fix.probe.1),
+                            black_box(fix.probe.2),
+                        ),
+                        EarlyCutoffOutcome::ReuseUnchanged(_)
+                    ) {
                         hits += 1;
                     }
-                    if fix.mix_cache.peek_l1(black_box(&fix.probe_l1)).is_some() {
+                    if fix.mix_cache.peek_l1(black_box(&fix.probe.3)).is_some() {
                         hits += 1;
                     }
                 }
@@ -393,20 +444,10 @@ fn interleave_sched_pmu_scaling_and_negative_controls() -> TestRes {
             black_box(hits)
         },
     )?;
-    eprintln!(
-        "{}: work={:.2}x ({} -> {}) bytes=({} -> {}) metric={:?}",
-        o1_report.name,
-        o1_report.work_ratio,
-        o1_report.work_small,
-        o1_report.work_large,
-        o1_report.bytes_small,
-        o1_report.bytes_large,
-        o1_report.metric,
-    );
     o1_report.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
     o1_report.assert_bytes(BytesExpectation::ExpectZero)?;
 
-    // 4. Negative controls proving work-cap, ExpectZero, MustAllocate, and Sublinear all catch regressions!
+    // 4. 5-control negative block proving work-cap, ExpectZero, MustAllocate, Sublinear, and Linear fail.
     let quad_err = check_scaling(
         "neg_ctrl_quadratic_interleave",
         64,
@@ -422,10 +463,10 @@ fn interleave_sched_pmu_scaling_and_negative_controls() -> TestRes {
             black_box(acc)
         },
     );
-    assert!(
-        matches!(quad_err, Err(BenchError::WorkLimitExceeded { .. })),
-        "quadratic negative control must fail with WorkLimitExceeded, got {quad_err:?}"
-    );
+    assert!(matches!(
+        quad_err,
+        Err(BenchError::WorkLimitExceeded { .. })
+    ));
     assert!(matches!(
         dag_report.assert_bytes(BytesExpectation::ExpectZero),
         Err(BenchError::UnexpectedAllocation { .. })
@@ -438,6 +479,11 @@ fn interleave_sched_pmu_scaling_and_negative_controls() -> TestRes {
     assert!(
         dag_report
             .assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })
+            .is_err()
+    );
+    assert!(
+        o1_report
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
             .is_err()
     );
     Ok(())

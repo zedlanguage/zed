@@ -42,6 +42,7 @@ mod verify;
 mod verify_binary;
 mod verify_binary_width;
 mod verify_disjoint;
+mod verify_disjoint_lr;
 mod verify_lr;
 mod verify_sets;
 

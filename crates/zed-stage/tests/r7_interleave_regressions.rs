@@ -472,3 +472,77 @@ absent_rt(x: int) -> int = x;
     );
     Ok(())
 }
+
+#[test]
+fn u2_r5_canonical_reversed_def_id_kills_m5_and_iter_fanin() -> TestRes {
+    let sp = Span::synthetic();
+    // 1. Reversed `def_id` vs `node_id` in a single unit hits the bucket-sort path (`nbuckets=4 <= 2*8`)
+    //    and MUST sort by `(unit_id, def_id, node_id)` identically to the fallback comparison sort (kills M5).
+    let mut dag_rev = CompileDag::new();
+    let rev_defs: [u32; 8] = [70, 60, 50, 40, 30, 20, 10, 0];
+    let mut rev_nodes = Vec::new();
+    for (i, &d) in rev_defs.iter().enumerate() {
+        rev_nodes.push(dag_rev.add_node(
+            CompileNodeKind::CheckDecl {
+                decl: DeclId(i as u32),
+                def: Some(DefId(d)),
+            },
+            format!("rev_{i}"),
+            sp,
+        ));
+    }
+    let mut s_bucket = InterleaveDagScheduler::new(&dag_rev, Some(&[0; 8]), StageLimits::default());
+    let b_bucket = s_bucket.next_once_batch(&dag_rev)?.ok_or("bucket batch")?;
+    let mut s_fallback =
+        InterleaveDagScheduler::new(&dag_rev, Some(&[99; 8]), StageLimits::default());
+    let b_fallback = s_fallback
+        .next_once_batch(&dag_rev)?
+        .ok_or("fallback batch")?;
+    let expected_order: Vec<CompileNodeId> = rev_nodes.into_iter().rev().collect();
+    let got_bucket: Vec<CompileNodeId> = b_bucket.items.iter().map(|it| it.node_id()).collect();
+    let got_fallback: Vec<CompileNodeId> = b_fallback.items.iter().map(|it| it.node_id()).collect();
+    assert_eq!(got_bucket, expected_order);
+    assert_eq!(got_fallback, expected_order);
+
+    // 2. Mixed `Sig(Iterable) -> CheckDecl(Once)` and shared-target fan-in `DynamicDemand`.
+    let mut dag_mix = CompileDag::new();
+    let mut reqs = Vec::new();
+    for i in 0..16u32 {
+        let chk = dag_mix.add_node(
+            CompileNodeKind::CheckDecl {
+                decl: DeclId(i),
+                def: Some(DefId(i)),
+            },
+            format!("chk_{i}"),
+            sp,
+        );
+        reqs.push(chk);
+    }
+    let pre = dag_mix.add_node(CompileNodeKind::Sig(DefId(1000)), "pre", sp);
+    let target = dag_mix.add_node(CompileNodeKind::Sig(DefId(1001)), "target", sp);
+    dag_mix.add_edge(pre, target, EdgeKind::HardDep);
+    let mut s_mix = InterleaveDagScheduler::new(&dag_mix, None, StageLimits::default());
+    let seen = std::sync::Mutex::new(FastHashSet::default());
+    let mut exec = SimpleExec {
+        on_pe: Box::new(|_| InterleaveOutcome::Residualized),
+        on_chk: Box::new(move |id| {
+            if id != pre && id != target {
+                let first = seen.lock().ok().is_some_and(|mut g| g.insert(id));
+                if first {
+                    return InterleaveOutcome::YieldDynamicDemand {
+                        demands: vec![DynamicDemandReq::demand(target)],
+                    };
+                }
+            }
+            InterleaveOutcome::SettledDynamic
+        }),
+    };
+    let m_mix = s_mix.run(&mut dag_mix, &mut exec, &SerialConeRunner)?;
+    assert_eq!(m_mix.waiter_registrations, 16);
+    assert_eq!(m_mix.waiter_wakeups, 16);
+    assert_eq!(m_mix.dynamic_demands_added, 16);
+    for id in reqs {
+        assert_eq!(s_mix.status(id), Some(&NodeStatus::FinalDynamic));
+    }
+    Ok(())
+}

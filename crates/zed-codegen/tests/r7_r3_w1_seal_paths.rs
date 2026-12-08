@@ -333,3 +333,45 @@ fn u2_allowlisted_linker_flags_and_system_paths_remain_accepted() {
         assert_accepted(args, label);
     }
 }
+
+#[test]
+fn u5_r5_control_bytes_empty_tokens_relative_interp_and_drive_relative_rejected() {
+    let vectors: &[(&[&str], &str)] = &[
+        (&["-rpath", "$ORIGIN/x\n/opt/evil"], "B6 #1 rpath newline"),
+        (
+            &["-rpath", "/usr/lib/x\n/opt/evil"],
+            "B6 #2 sys rpath newline",
+        ),
+        (
+            &["-Wl,-rpath,$ORIGIN/x\n/opt/evil"],
+            "B6 #3 -Wl,-rpath newline",
+        ),
+        (&["-rpath=$ORIGIN/x\n/opt/evil"], "B6 #4 -rpath= newline"),
+        (&["-R$ORIGIN/x\n/opt/evil"], "B6 #5 -R newline"),
+        (&["-L/usr/lib/x\n/opt/evil"], "N7 -L newline"),
+        (
+            &["-rpath", "$ORIGIN/x\x7f/opt/evil"],
+            "B6 DEL byte in rpath",
+        ),
+        (&["-rpath", "$ORIGIN/x;/opt/evil"], "N7 semicolon in rpath"),
+        (&[""], "N7 empty top-level token"),
+        (&["--dynamic-linker=ld.so"], "N7 relative --dynamic-linker="),
+        (
+            &["--dynamic-linker", "./ld.so"],
+            "N7 relative --dynamic-linker 2-arg",
+        ),
+        (&["-Ild.so"], "N7 relative joined -I"),
+        (&["-LC:foo/bar"], "N7 -L drive-relative Windows path"),
+        (&["C:foo/bar.o"], "N7 bare drive-relative Windows path"),
+        (&["c:foo/bar.o"], "N7 lowercase drive-relative Windows path"),
+        (&["-L", "c:foo"], "P1 lowercase bare drive-relative -L"),
+    ];
+    for &(args, label) in vectors {
+        assert_rejected(args, label);
+    }
+    assert_accepted(&["-I/lib64/ld-linux-x86-64.so.2"], "absolute joined -I");
+    assert_accepted(
+        &["--dynamic-linker=/lib64/ld-linux-x86-64.so.2"],
+        "absolute --dynamic-linker=",
+    );
+}

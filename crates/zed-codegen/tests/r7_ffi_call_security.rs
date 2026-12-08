@@ -423,7 +423,7 @@ fn sealed_object_boundary_on_real_elf_and_link_paths() -> Result<(), Box<dyn Err
     for bad_rp in [
         "/tmp/staging/lib",
         "$ORIGIN_FAKE",
-        "$ORIGIN:/home/alice/secret",
+        "$ORIGIN:/opt/evil/secret",
         "$ORIGIN/../../etc",
         "$ORIGIN/sub\\dir",
         "C:\\Users\\alice",
@@ -579,43 +579,43 @@ fn sealed_object_boundary_on_real_elf_and_link_paths() -> Result<(), Box<dyn Err
         &["$SYSROOT"],
         &["-L/Users/alice/libs"],
         &["-L/lib_evil/x"],
-        &["-L/lib/../home/alice"],
+        &["-L/lib/../opt/evil"],
         &["-L/usr/lib/../../tmp/build"],
-        &["-B/home/alice"],
-        &["--library-path=/home/alice"],
+        &["-B/opt/evil"],
+        &["--library-path=/opt/evil"],
         &["--sysroot=/opt/custom-sysroot"],
-        &["-rpath", "$ORIGIN:/home/alice"],
-        &["-rpath=/home/alice"],
-        &["-Wl,-rpath,$ORIGIN:/home/alice/secret"],
+        &["-rpath", "$ORIGIN:/opt/evil"],
+        &["-rpath=/opt/evil"],
+        &["-Wl,-rpath,$ORIGIN:/opt/evil/secret"],
         &["-Wl,-rpath=$ORIGIN:/tmp/x"],
-        &["-Wl,--rpath=/home/alice"],
-        &["-Wl,-R,/home/alice"],
-        &["-Wl,-R/home/alice"],
+        &["-Wl,--rpath=/opt/evil"],
+        &["-Wl,-R,/opt/evil"],
+        &["-Wl,-R/opt/evil"],
         &["-Wl,-R=."],
         &["-Wl,-R=:/usr/lib"],
-        &["-Wl,-R=.:/home/alice/lib"],
+        &["-Wl,-R=.:/opt/evil/lib"],
         &["-R=./attacker"],
         &["-Wl,-R=$ORIGIN_evil"],
-        &["--just-symbols=/home/alice/syms"],
-        &["--just-symbols", ".:/home/alice/syms"],
-        &["-L", "=/home/alice/lib"],
-        &["-Wl,-L,=/home/alice/lib"],
-        &["--library-path", "=/home/alice/lib"],
-        &["--library-path==/home/alice/lib"],
-        &["-L==/home/alice/lib"],
-        &["-L$SYSROOT/home/alice/lib"],
-        &["-L${SYSROOT}/home/alice/lib"],
-        &["-B", "=/home/alice/bin"],
-        &["-T", "=/home/alice/link.ld"],
+        &["--just-symbols=/opt/evil/syms"],
+        &["--just-symbols", ".:/opt/evil/syms"],
+        &["-L", "=/opt/evil/lib"],
+        &["-Wl,-L,=/opt/evil/lib"],
+        &["--library-path", "=/opt/evil/lib"],
+        &["--library-path==/opt/evil/lib"],
+        &["-L==/opt/evil/lib"],
+        &["-L$SYSROOT/opt/evil/lib"],
+        &["-L${SYSROOT}/opt/evil/lib"],
+        &["-B", "=/opt/evil/bin"],
+        &["-T", "=/opt/evil/link.ld"],
         &["-Wl,-rpath-link=/tmp/x"],
-        &["-Wl,-L/home/alice"],
-        &["-Wl,--sysroot=/home/alice"],
+        &["-Wl,-L/opt/evil"],
+        &["-Wl,--sysroot=/opt/evil"],
         &["-Wl,--dynamic-linker=/opt/ld.so"],
         &["-Wl,-rpath,$ORIGIN/../lib"],
         &["-Wl,-rpath,$ORIGIN_FAKE"],
         &["-Wl,-rpath"],
         &["-Wl,,--gc-sections"],
-        &["-Xlinker", "-rpath", "-Xlinker", "/home/alice"],
+        &["-Xlinker", "-rpath", "-Xlinker", "/opt/evil"],
         &["C:\\dev\\libs\\foo.a"],
     ];
     for case in bad_arg_cases {
@@ -922,18 +922,15 @@ fn native_bundle_lock_dt_needed_closure_and_elf_note_roundtrip() -> Result<(), B
     );
     assert!(extract_elf_rpaths(&stripped_no_strsz)?.is_empty());
 
-    // Stripped ELF64 with host `DT_RUNPATH` caught by `audit_sealed_elf_bytes`.
-    let stripped_bad_rp = build_stripped_elf64_pt_dynamic(
-        &["libc.so.6"],
-        Some("/home/alice/leak"),
-        0x40_0000,
-        true,
-        None,
-    );
-    assert!(matches!(
-        audit_sealed_elf_bytes(&stripped_bad_rp, &SealedBoundaryPolicy::default()),
-        Err(FfiCallError::HostPathLeak { .. })
-    ));
+    // Stripped ELF64 with host or newline-split `DT_RUNPATH` caught by `audit_sealed_elf_bytes`.
+    for bad_rp in ["/opt/evil/leak", "$ORIGIN/x\n/opt/evil"] {
+        let stripped_bad_rp =
+            build_stripped_elf64_pt_dynamic(&["libc.so.6"], Some(bad_rp), 0x40_0000, true, None);
+        assert!(matches!(
+            audit_sealed_elf_bytes(&stripped_bad_rp, &SealedBoundaryPolicy::default()),
+            Err(FfiCallError::HostPathLeak { .. })
+        ));
+    }
     // Stripped ELF64 unpinned transitive `DT_NEEDED` caught by `audit_dt_needed_closure` `--strict`.
     let mut s_arts = BTreeMap::new();
     let d_stripped = hash_native_bytes(&stripped_ok);

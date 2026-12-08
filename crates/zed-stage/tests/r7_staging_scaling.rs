@@ -386,5 +386,10 @@ fn stage_suite_pmu_scaling_and_negative_controls() -> TestRes {
             .assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })
             .is_err()
     );
+    assert!(
+        r_lookup
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_err()
+    );
     Ok(())
 }

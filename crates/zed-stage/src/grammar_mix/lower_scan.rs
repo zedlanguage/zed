@@ -38,6 +38,7 @@ pub(super) const SCAN_MAX_DEPTH: i64 = 128;
 pub(super) struct ScanCtx<'a> {
     pub(super) spec: &'a UserGrammarSpec,
     pub(super) scan_fids: &'a BTreeMap<&'a str, FuncId>,
+    pub(super) lr_rules: &'a BTreeSet<&'a str>,
     pub(super) mode: GrammarMode,
     pub(super) is_phrase: bool,
     pub(super) rule_name: &'a str,
@@ -127,37 +128,6 @@ pub(super) fn emit_seq_slice(
         captured: BTreeMap::new(),
     };
     run_trampoline(em, ctx, vec![ScanFrame::SeqNext(st)], None, Some(pos))
-}
-
-pub(super) fn emit_choice_slice(
-    em: &mut ZirEmitter<'_>,
-    ctx: &ScanCtx<'_>,
-    rid: RegionId,
-    env: ScanEnv,
-    pos: ValueId,
-    alts: &[GExprId],
-) -> ValueId {
-    let Some((&first, rest)) = alts.split_first() else {
-        return emit_i(em, rid, -1);
-    };
-    let stack = if rest.is_empty() {
-        Vec::new()
-    } else {
-        vec![ScanFrame::ChoiceNext(ChoiceState {
-            rid,
-            env,
-            orig_pos: pos,
-            alts,
-            next_idx: 1,
-        })]
-    };
-    run_trampoline(
-        em,
-        ctx,
-        stack,
-        Some(PendingExpr::plain(rid, env, pos, first)),
-        None,
-    )
 }
 
 fn run_trampoline<'a>(

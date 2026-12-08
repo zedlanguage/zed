@@ -2,18 +2,19 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use super::charset::CharSet256;
 use super::error::GrammarVerifyError;
 use super::ir::{GExpr, GExprId, RepeatKind, UserGrammarSpec};
-use super::verify::{RuleIndex, tail_first_set};
+use super::verify::RuleIndex;
+use super::verify_disjoint_lr::tail_first_set;
 
 /// Left-recursion analysis summary: `(scc_index_per_rule, sorted_scc_rule_names)`.
 pub(super) type LrSccResult = (Vec<Option<usize>>, Vec<Vec<String>>);
 
-/// Precomputed rule-dependency SCC condensation and per-rule post-order expression lists
-/// enabling strictly `O(V + E)` bottom-up and top-down dataflow analyses.
+/// Precomputed rule-dependency SCC condensation, intra-SCC reverse dependencies,
+/// and per-rule post-order expression lists enabling strictly `O(V + E)` dataflow.
 pub(super) struct RuleGraph {
     /// SCCs in reverse topological order (callees before callers).
     pub(super) sccs: Vec<Vec<usize>>,
@@ -21,6 +22,8 @@ pub(super) struct RuleGraph {
     pub(super) scc_of_rule: Vec<usize>,
     /// `true` iff `sccs[ci]` contains a cycle (size > 1 or self-loop).
     pub(super) scc_cyclic: Vec<bool>,
+    /// Intra-SCC reverse-dependency lists (`callee -> callers in same cyclic SCC`).
+    pub(super) rev_in_scc: Vec<Vec<usize>>,
     /// Bottom-up post-order expression IDs for each rule's body.
     pub(super) rule_exprs: Vec<Vec<GExprId>>,
 }
@@ -42,10 +45,22 @@ pub(super) fn build_rule_graph(spec: &UserGrammarSpec, index: &RuleIndex) -> Rul
         }
         scc_cyclic.push(comp.len() > 1 || (comp.len() == 1 && adj[comp[0]].contains(&comp[0])));
     }
+    let mut rev_in_scc: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (ri, deps) in adj.iter().enumerate() {
+        let ci = scc_of_rule[ri];
+        if scc_cyclic[ci] {
+            for &dep in deps {
+                if scc_of_rule[dep] == ci {
+                    rev_in_scc[dep].push(ri);
+                }
+            }
+        }
+    }
     RuleGraph {
         sccs,
         scc_of_rule,
         scc_cyclic,
+        rev_in_scc,
         rule_exprs,
     }
 }
@@ -90,8 +105,10 @@ fn collect_rule_postorder(
 }
 
 /// Runs a bottom-up monotone rule transfer over SCCs in topological order
-/// (1 pass per acyclic rule; local fixpoint only within cyclic SCCs).
+/// (1 pass per acyclic rule; reverse-dependency worklist inside cyclic SCCs).
 pub(super) fn run_scc_bottom_up(graph: &RuleGraph, mut step_rule: impl FnMut(usize) -> bool) {
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut in_q = vec![false; graph.scc_of_rule.len()];
     for (ci, scc) in graph.sccs.iter().enumerate() {
         if !graph.scc_cyclic[ci] {
             for &ri in scc {
@@ -99,15 +116,19 @@ pub(super) fn run_scc_bottom_up(graph: &RuleGraph, mut step_rule: impl FnMut(usi
             }
             continue;
         }
-        loop {
-            let mut changed = false;
-            for &ri in scc {
-                if step_rule(ri) {
-                    changed = true;
+        for &ri in scc {
+            queue.push_back(ri);
+            in_q[ri] = true;
+        }
+        while let Some(ri) = queue.pop_front() {
+            in_q[ri] = false;
+            if step_rule(ri) {
+                for &caller in &graph.rev_in_scc[ri] {
+                    if !in_q[caller] {
+                        in_q[caller] = true;
+                        queue.push_back(caller);
+                    }
                 }
-            }
-            if !changed {
-                break;
             }
         }
     }
@@ -466,31 +487,4 @@ pub(super) fn compute_lr_ext_sets(
         }
     }
     lr_ext
-}
-
-/// Returns `true` if `id` or any descendant item carries a `with alt(...)` hint.
-pub(super) fn has_hint_alt(spec: &UserGrammarSpec, id: GExprId) -> bool {
-    let mut stack = vec![id];
-    while let Some(cur) = stack.pop() {
-        match spec.exprs[cur.0 as usize] {
-            GExpr::Item {
-                primary,
-                facets_start: s,
-                facets_len: l,
-                ..
-            } => {
-                if spec
-                    .item_facets(s, l)
-                    .iter()
-                    .any(|f| matches!(f, super::ir::GrammarFacet::HintAlt(_)))
-                {
-                    return true;
-                }
-                stack.push(primary);
-            }
-            GExpr::Seq { start, len } => stack.extend_from_slice(spec.child_slice(start, len)),
-            _ => {}
-        }
-    }
-    false
 }

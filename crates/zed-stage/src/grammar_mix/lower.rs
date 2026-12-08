@@ -147,12 +147,20 @@ fn emit_all_rule_scanners(
         scan_fids.insert(rname, sfid);
         scan_decls.push((ri, sfid, srid, sparams));
     }
+    let lr_rules: BTreeSet<&str> = spec
+        .rules
+        .iter()
+        .zip(&report.rules)
+        .filter(|&(_, info)| info.left_recursive)
+        .map(|(r, _)| spec.sym_str(r.name))
+        .collect();
     for &(ri, _sfid, srid, ref sparams) in &scan_decls {
         let rule = &spec.rules[ri];
         let info = &report.rules[ri];
         let ctx = ScanCtx {
             spec,
             scan_fids: &scan_fids,
+            lr_rules: &lr_rules,
             mode: report.mode,
             is_phrase: info.kind == zed_syntax::user_grammar::RuleKind::StructPhrase,
             rule_name: spec.sym_str(rule.name),
@@ -337,35 +345,123 @@ fn index_rule_tags(report: &GrammarVerifyReport) -> BTreeMap<&str, Vec<i64>> {
     map
 }
 
-pub(super) fn extract_lr_tail(
-    spec: &UserGrammarSpec,
-    rule_name: &str,
-    alt: GExprId,
-) -> Option<(bool, Vec<GExprId>)> {
-    let GExpr::RuleRef(sym) = spec.exprs[alt.0 as usize] else {
-        return None;
-    };
-    let target_name = spec.sym_str(sym);
-    let target_rule = spec
-        .rules
-        .iter()
-        .find(|r| spec.sym_str(r.name) == target_name)?;
-    let GExpr::Seq { start, len } = spec.exprs[target_rule.body.0 as usize] else {
-        return None;
-    };
-    let items = spec.child_slice(start, len);
-    let first = *items.first()?;
-    let first_prim = match spec.exprs[first.0 as usize] {
-        GExpr::Item { primary, .. } => primary,
-        _ => first,
-    };
-    if matches!(spec.exprs[first_prim.0 as usize], GExpr::RuleRef(s) if spec.sym_str(s) == rule_name)
-    {
-        let is_phrase = target_rule.kind == zed_syntax::user_grammar::RuleKind::StructPhrase;
-        Some((is_phrase, items[1..].to_vec()))
-    } else {
-        None
+pub(super) type LrTailSegs = Vec<(bool, Vec<GExprId>)>;
+pub(super) type LrBaseArm = (bool, GExprId, LrTailSegs);
+
+fn unwrap_plain_item(spec: &UserGrammarSpec, mut id: GExprId) -> GExprId {
+    for _ in 0..8 {
+        if let GExpr::Item {
+            primary,
+            repeat: RepeatKind::One,
+            sep: None,
+            facets_len: 0,
+            ..
+        } = spec.exprs[id.0 as usize]
+        {
+            id = primary;
+        } else {
+            break;
+        }
     }
+    id
+}
+
+fn can_reach_lr_target(
+    spec: &UserGrammarSpec,
+    lr_rules: &BTreeSet<&str>,
+    root: GExprId,
+    target: &str,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let cur = unwrap_plain_item(spec, id);
+        match spec.exprs[cur.0 as usize] {
+            GExpr::RuleRef(sym) => {
+                let name = spec.sym_str(sym);
+                if name == target {
+                    return true;
+                }
+                if lr_rules.contains(name)
+                    && visited.insert(name)
+                    && let Some(r) = spec.rules.iter().find(|r| spec.sym_str(r.name) == name)
+                {
+                    stack.push(r.body);
+                }
+            }
+            GExpr::Choice { start, len } => stack.extend_from_slice(spec.child_slice(start, len)),
+            GExpr::Seq { start, len } => {
+                if let Some(&first) = spec.child_slice(start, len).first() {
+                    stack.push(first);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Decomposes any direct, inline, grouped, or mutually left-recursive rule
+/// into base arms and flattened innermost-to-outermost LR extension tail arms.
+pub(super) fn decompose_lr_rule(
+    spec: &UserGrammarSpec,
+    lr_rules: &BTreeSet<&str>,
+    rule_name: &str,
+    root_is_phrase: bool,
+    root: GExprId,
+) -> (Vec<LrBaseArm>, Vec<LrTailSegs>) {
+    let mut bases: Vec<LrBaseArm> = Vec::new();
+    let mut tails: Vec<LrTailSegs> = Vec::new();
+    let mut stack: Vec<(GExprId, bool, LrTailSegs, Vec<&str>)> =
+        vec![(root, root_is_phrase, Vec::new(), vec![rule_name])];
+    while let Some((raw, is_ph, segs, path)) = stack.pop() {
+        if bases.len() + tails.len() > 256 {
+            return (Vec::new(), Vec::new());
+        }
+        let cur = unwrap_plain_item(spec, raw);
+        match spec.exprs[cur.0 as usize] {
+            GExpr::Choice { start, len } => {
+                for &alt in spec.child_slice(start, len).iter().rev() {
+                    stack.push((alt, is_ph, segs.clone(), path.clone()));
+                }
+            }
+            GExpr::RuleRef(sym) => {
+                let tname = spec.sym_str(sym);
+                if tname == rule_name {
+                    if !segs.is_empty() {
+                        tails.push(segs.into_iter().rev().collect());
+                    }
+                } else if lr_rules.contains(tname)
+                    && !path.contains(&tname)
+                    && let Some(r) = spec.rules.iter().find(|r| spec.sym_str(r.name) == tname)
+                    && can_reach_lr_target(spec, lr_rules, r.body, rule_name)
+                {
+                    let mut next_path = path;
+                    next_path.push(tname);
+                    let r_ph = r.kind == zed_syntax::user_grammar::RuleKind::StructPhrase;
+                    stack.push((r.body, r_ph, segs, next_path));
+                } else {
+                    bases.push((is_ph, cur, segs.into_iter().rev().collect()));
+                }
+            }
+            GExpr::Seq { start, len } => {
+                let kids = spec.child_slice(start, len);
+                if let Some(&first) = kids.first()
+                    && can_reach_lr_target(spec, lr_rules, first, rule_name)
+                {
+                    let mut next_segs = segs;
+                    if kids.len() > 1 {
+                        next_segs.push((is_ph, kids[1..].to_vec()));
+                    }
+                    stack.push((first, is_ph, next_segs, path));
+                } else {
+                    bases.push((is_ph, cur, segs.into_iter().rev().collect()));
+                }
+            }
+            _ => bases.push((is_ph, cur, segs.into_iter().rev().collect())),
+        }
+    }
+    (bases, tails)
 }
 
 pub(super) fn item_bit_width(spec: &UserGrammarSpec, eid: GExprId) -> Option<u64> {

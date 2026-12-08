@@ -331,7 +331,7 @@ fn r7_ffi_call_hardware_pmu_scaling_suite() -> BenchRes {
         lookup_rep.work_ratio
     );
 
-    // 5. Negative controls: quadratic work & ExpectZero allocation.
+    // 5. Complete 5-control negative block proving every scaling & bytes check can fail.
     let neg_quad = check_scaling(
         "r7_ffi_call_neg_ctrl_quadratic",
         256,
@@ -350,6 +350,47 @@ fn r7_ffi_call_hardware_pmu_scaling_suite() -> BenchRes {
     assert!(
         matches!(neg_quad, Err(BenchError::WorkLimitExceeded { .. })),
         "quadratic negative control must fail with WorkLimitExceeded, got {neg_quad:?}"
+    );
+    let neg_const = check_scaling(
+        "r7_ffi_call_neg_ctrl_const_as_linear",
+        64,
+        3,
+        |n| n,
+        |_| {
+            let mut acc = 0u64;
+            for i in 0..1_000u64 {
+                acc = acc.wrapping_add(black_box(i));
+            }
+            black_box(acc)
+        },
+    )?;
+    assert!(
+        neg_const
+            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
+            .is_err()
+    );
+    let neg_lin = check_scaling(
+        "r7_ffi_call_neg_ctrl_linear_as_sublinear",
+        1_000,
+        3,
+        |n| n,
+        |&n| {
+            let mut acc = 0u64;
+            for i in 0..n as u64 {
+                acc = acc.wrapping_add(black_box(i));
+            }
+            black_box(acc)
+        },
+    )?;
+    assert!(
+        neg_lin
+            .assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })
+            .is_err()
+    );
+    assert!(
+        neg_lin
+            .assert_bytes(BytesExpectation::MustAllocate)
+            .is_err()
     );
     let neg_alloc = check_scaling(
         "r7_ffi_call_neg_ctrl_alloc_in_zero",

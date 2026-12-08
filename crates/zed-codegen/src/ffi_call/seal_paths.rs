@@ -8,6 +8,7 @@ use super::error::FfiCallError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ValueKind {
     Path,
+    InterpPath,
     RpathList,
     YDirList,
 }
@@ -51,6 +52,7 @@ fn unfold_linker_tokens<'a>(args: &'a [String]) -> Result<Vec<(&'a str, &'a str)
     let mut expect_forwarded: Option<&'a str> = None;
     for arg in args {
         let s = arg.as_str();
+        check_no_control_bytes(s, s)?;
         if let Some(flag) = expect_forwarded.take() {
             if s.is_empty() {
                 return Err(FfiCallError::HostPathLeak {
@@ -60,6 +62,12 @@ fn unfold_linker_tokens<'a>(args: &'a [String]) -> Result<Vec<(&'a str, &'a str)
             }
             out.push((s, s));
             continue;
+        }
+        if s.is_empty() {
+            return Err(FfiCallError::HostPathLeak {
+                arg: s.to_owned(),
+                reason: "empty linker argument token forbidden",
+            });
         }
         if matches!(s, "-Xlinker" | "--for-linker" | "--linker-option") {
             expect_forwarded = Some(s);
@@ -118,8 +126,9 @@ fn strip_linker_path_prefixes(mut raw: &str) -> &str {
 }
 
 fn audit_pending_value(kind: ValueKind, val: &str, full_arg: &str) -> Result<(), FfiCallError> {
+    check_no_control_bytes(val, full_arg)?;
     match kind {
-        ValueKind::Path => {
+        ValueKind::Path | ValueKind::InterpPath => {
             if val.starts_with('@') {
                 return Err(FfiCallError::HostPathLeak {
                     arg: full_arg.to_owned(),
@@ -133,6 +142,12 @@ fn audit_pending_value(kind: ValueKind, val: &str, full_arg: &str) -> Result<(),
                     reason: "empty linker path flag value forbidden",
                 });
             }
+            if kind == ValueKind::InterpPath && !cleaned.starts_with('/') {
+                return Err(FfiCallError::HostPathLeak {
+                    arg: full_arg.to_owned(),
+                    reason: "relative dynamic linker interpreter path forbidden in sealed link plan",
+                });
+            }
             check_host_path_token(cleaned, full_arg)?;
             audit_token_pieces(cleaned, full_arg)
         }
@@ -140,6 +155,8 @@ fn audit_pending_value(kind: ValueKind, val: &str, full_arg: &str) -> Result<(),
         ValueKind::YDirList => audit_rpath_list(val.strip_prefix("P,").unwrap_or(val), full_arg),
     }
 }
+
+const INTERP_VALUE_FLAGS: &[&str] = &["-dynamic-linker", "--dynamic-linker", "-I"];
 
 const PATH_VALUE_FLAGS: &[&str] = &[
     "-L",
@@ -155,9 +172,6 @@ const PATH_VALUE_FLAGS: &[&str] = &[
     "--script",
     "--version-script",
     "--dynamic-list",
-    "-dynamic-linker",
-    "--dynamic-linker",
-    "-I",
     "-o",
     "--output",
     "-h",
@@ -188,7 +202,6 @@ const JOINED_PATH_PREFIXES: &[&str] = &[
     "-F",
     "-T",
     "-l:",
-    "-I",
     "-o",
     "-h",
     "-f",
@@ -211,6 +224,10 @@ fn audit_single_token<'a>(
         *pending = Some((ValueKind::YDirList, full_arg));
         return Ok(());
     }
+    if INTERP_VALUE_FLAGS.contains(&tok) {
+        *pending = Some((ValueKind::InterpPath, full_arg));
+        return Ok(());
+    }
     if PATH_VALUE_FLAGS.contains(&tok) {
         *pending = Some((ValueKind::Path, full_arg));
         return Ok(());
@@ -225,6 +242,9 @@ fn audit_single_token<'a>(
     if let Some(rest) = tok.strip_prefix("-Y") {
         return audit_pending_value(ValueKind::YDirList, rest, full_arg);
     }
+    if let Some(rest) = tok.strip_prefix("-I") {
+        return audit_pending_value(ValueKind::InterpPath, rest, full_arg);
+    }
     for joined in JOINED_PATH_PREFIXES {
         if let Some(rest) = tok.strip_prefix(joined) {
             return audit_pending_value(ValueKind::Path, rest, full_arg);
@@ -238,6 +258,9 @@ fn audit_single_token<'a>(
             });
         }
         if !flag.contains(['/', '\\', ':']) {
+            if INTERP_VALUE_FLAGS.contains(&flag) {
+                return audit_pending_value(ValueKind::InterpPath, val, full_arg);
+            }
             if RPATH_VALUE_FLAGS.contains(&flag) {
                 return audit_rpath_list(val, full_arg);
             }
@@ -296,6 +319,13 @@ fn audit_token_pieces(raw: &str, full_arg: &str) -> Result<(), FfiCallError> {
 /// rejects `..` traversal and backslashes, and enforces the system library
 /// prefix allowlist on every non-`$ORIGIN` entry.
 pub(super) fn audit_rpath_list(raw: &str, full_arg: &str) -> Result<(), FfiCallError> {
+    check_no_control_bytes(raw, full_arg)?;
+    if raw.contains(';') {
+        return Err(FfiCallError::HostPathLeak {
+            arg: full_arg.to_owned(),
+            reason: "semicolon separator forbidden in rpath",
+        });
+    }
     if contains_windows_drive_path(raw) {
         return Err(FfiCallError::HostPathLeak {
             arg: full_arg.to_owned(),
@@ -396,6 +426,16 @@ fn has_dotdot_segment(path: &str) -> bool {
     path.split(['/', '\\']).any(|seg| seg == "..")
 }
 
+fn check_no_control_bytes(raw: &str, full_arg: &str) -> Result<(), FfiCallError> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(FfiCallError::HostPathLeak {
+            arg: full_arg.to_owned(),
+            reason: "control character forbidden in linker argument or rpath",
+        });
+    }
+    Ok(())
+}
+
 fn contains_windows_drive_path(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     if bytes.len() < 3 {
@@ -406,14 +446,16 @@ fn contains_windows_drive_path(raw: &str) -> bool {
             if bytes[i + 2] == b'\\' {
                 return true;
             }
+            let at_boundary = i == 0 || bytes[i - 1] == b':';
             if bytes[i + 2] == b'/' {
-                let at_boundary = i == 0 || bytes[i - 1] == b':';
                 let joined_flag_drive = !raw[..i].contains(['/', ':'])
                     && !raw.starts_with("$ORIGIN:")
                     && !raw.starts_with("${ORIGIN}:");
                 if at_boundary || joined_flag_drive {
                     return true;
                 }
+            } else if at_boundary {
+                return true;
             }
         }
     }

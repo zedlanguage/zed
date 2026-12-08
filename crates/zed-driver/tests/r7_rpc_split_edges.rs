@@ -549,9 +549,9 @@ fn bus_enforces_schema_mismatch_capability_denied_wire_decode_and_untrusted_sani
 fn sanitizer_blocks_control_chars_negative_ints_and_oversized_binary_bytes() -> TestRes {
     let mut req = minimal_valid_request();
     req.grammar_source = r#"
-        type RawTok = Utf8String matching grammar { any+ };
-        struct CtrlReq grammar { "c:" s: RawTok }
-        struct CtrlResp grammar { "ok:" s: RawTok }
+        type RawTok = Utf8String matching grammar { ":" any+ };
+        struct CtrlReq grammar { "c" s: RawTok }
+        struct CtrlResp grammar { "ok" s: RawTok }
     "#
     .to_owned();
     req.routes[0].request_rule = "CtrlReq".to_owned();
