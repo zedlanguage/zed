@@ -12,10 +12,14 @@ use zed_syntax::user_grammar::{
 };
 use zed_zir::{ParamSpec, PrimOp, RegionId, RegionKind, ValueId};
 
+use crate::grammar_mix::digest::{
+    emit_max_int, env_facts, env_from_params, env_params_and_ins, finish_leaf_far, push_env_ins,
+};
 use crate::grammar_mix::lower::BYTES_PER_ZIR_NODE;
 use crate::grammar_mix::lower_emit::ZirEmitter;
 use crate::grammar_mix::lower_scan_leaf::{
-    ScanEnv, bool_fact, bytes_fact, emit_i, emit_select_int, emit_skip_ws, int_fact, nth_or,
+    ScanEnv, bool_fact, bytes_fact, emit_advance_fixed_bytes, emit_i, emit_select_int,
+    emit_skip_ws, int_fact, nth_or,
 };
 
 /// Deferred `Gamma` completion frame shared by guarded-position, ordered-choice,
@@ -26,7 +30,7 @@ pub(super) struct GuardClose {
     pub(super) ins: Vec<ValueId>,
     pub(super) br_fail: RegionId,
     pub(super) br_ok: RegionId,
-    pub(super) fallback: ValueId,
+    pub(super) fallback: (ValueId, ValueId),
 }
 
 /// Deferred counted-repeat (`with length(f)`) completion frame.
@@ -35,7 +39,8 @@ pub(super) struct CountedClose {
     pub(super) t_env: ScanEnv,
     pub(super) cur_rem: ValueId,
     pub(super) br_pos: RegionId,
-    pub(super) theta_ins: [ValueId; 5],
+    pub(super) theta_ins: Vec<ValueId>,
+    pub(super) env_arity: usize,
     pub(super) g_pos: GuardClose,
     pub(super) g_nonneg: GuardClose,
 }
@@ -44,7 +49,7 @@ pub(super) fn maybe_skip_ws(
     em: &mut ZirEmitter<'_>,
     is_phrase: bool,
     rid: RegionId,
-    env: ScanEnv,
+    env: &ScanEnv,
     pos: ValueId,
 ) -> ValueId {
     if is_phrase {
@@ -57,35 +62,34 @@ pub(super) fn maybe_skip_ws(
 pub(super) fn open_guard(
     em: &mut ZirEmitter<'_>,
     rid: RegionId,
-    env: ScanEnv,
+    env: &ScanEnv,
     pos: ValueId,
+    far: ValueId,
     extra: Option<ValueId>,
-) -> (RegionId, ScanEnv, ValueId, Option<ValueId>, GuardClose) {
+) -> (
+    RegionId,
+    ScanEnv,
+    ValueId,
+    ValueId,
+    Option<ValueId>,
+    GuardClose,
+) {
     let sp = Span::synthetic();
     let zero = emit_i(em, rid, 0);
     let ok = em.emit_prim(rid, PrimOp::Ge, &[pos, zero], bool_fact(), sp);
-    let mut ps = vec![
-        ParamSpec::new(bytes_fact()),
-        ParamSpec::new(int_fact()),
-        ParamSpec::new(int_fact()),
-        ParamSpec::new(int_fact()),
-    ];
-    let mut ins = vec![env.input, env.len, env.depth, pos];
+    let (mut ps, mut ins) = env_params_and_ins(env, &[pos, far]);
     if let Some(ev) = extra {
         ps.push(ParamSpec::new(int_fact()));
         ins.push(ev);
     }
-    let (br_fail, _) = em.create_region(RegionKind::GammaBranch, &ps);
+    let (br_fail, bp_f) = em.create_region(RegionKind::GammaBranch, &ps);
+    let (_, off_f) = env_from_params(env, &bp_f);
     let neg1 = emit_i(em, br_fail, -1);
-    em.set_results(br_fail, &[neg1]);
+    em.set_results(br_fail, &[neg1, nth_or(&bp_f, off_f + 1, far)]);
     let (br_ok, bp) = em.create_region(RegionKind::GammaBranch, &ps);
-    let b_env = ScanEnv {
-        input: nth_or(&bp, 0, env.input),
-        len: nth_or(&bp, 1, env.len),
-        depth: nth_or(&bp, 2, env.depth),
-    };
-    let b_pos = nth_or(&bp, 3, pos);
-    let b_extra = extra.map(|ev| nth_or(&bp, 4, ev));
+    let (b_env, off) = env_from_params(env, &bp);
+    let (b_pos, b_far) = (nth_or(&bp, off, pos), nth_or(&bp, off + 1, far));
+    let b_extra = extra.map(|ev| nth_or(&bp, off + 2, ev));
     em.charge(2, BYTES_PER_ZIR_NODE * 2);
     let g = GuardClose {
         parent_rid: rid,
@@ -93,205 +97,214 @@ pub(super) fn open_guard(
         ins,
         br_fail,
         br_ok,
-        fallback: pos,
+        fallback: (pos, far),
     };
-    (br_ok, b_env, b_pos, b_extra, g)
+    (br_ok, b_env, b_pos, b_far, b_extra, g)
 }
 
-pub(super) fn close_guard(em: &mut ZirEmitter<'_>, g: GuardClose, br_res: ValueId) -> ValueId {
-    em.set_results(g.br_ok, &[br_res]);
+pub(super) fn close_guard(
+    em: &mut ZirEmitter<'_>,
+    g: GuardClose,
+    (br_pos, br_far): (ValueId, ValueId),
+) -> (ValueId, ValueId) {
+    em.set_results(g.br_ok, &[br_pos, br_far]);
     let outs = em.emit_gamma(
         g.parent_rid,
         g.pred,
         &g.ins,
         &[g.br_fail, g.br_ok],
-        &[int_fact()],
+        &[int_fact(), int_fact()],
         Span::synthetic(),
     );
-    nth_or(&outs, 0, g.fallback)
+    (
+        nth_or(&outs, 0, g.fallback.0),
+        nth_or(&outs, 1, g.fallback.1),
+    )
 }
 
 pub(super) fn open_choice_step(
     em: &mut ZirEmitter<'_>,
     rid: RegionId,
-    env: ScanEnv,
-    cur_best: ValueId,
+    env: &ScanEnv,
+    (cur_best, cur_far): (ValueId, ValueId),
     saved_pos: ValueId,
-) -> (RegionId, ScanEnv, ValueId, GuardClose) {
+) -> (RegionId, ScanEnv, ValueId, ValueId, GuardClose) {
     let sp = Span::synthetic();
     let zero = emit_i(em, rid, 0);
     let failed = em.emit_prim(rid, PrimOp::Lt, &[cur_best, zero], bool_fact(), sp);
-    let ps = [
-        ParamSpec::new(bytes_fact()),
-        ParamSpec::new(int_fact()),
-        ParamSpec::new(int_fact()),
-        ParamSpec::new(int_fact()),
-        ParamSpec::new(int_fact()),
-    ];
+    let (ps, ins) = env_params_and_ins(env, &[cur_best, cur_far, saved_pos]);
     let (br_keep, bp_k) = em.create_region(RegionKind::GammaBranch, &ps);
-    em.set_results(br_keep, &[nth_or(&bp_k, 3, cur_best)]);
+    let (_, off_k) = env_from_params(env, &bp_k);
+    em.set_results(
+        br_keep,
+        &[
+            nth_or(&bp_k, off_k, cur_best),
+            nth_or(&bp_k, off_k + 1, cur_far),
+        ],
+    );
     let (br_try, bp_t) = em.create_region(RegionKind::GammaBranch, &ps);
-    let b_env = ScanEnv {
-        input: nth_or(&bp_t, 0, env.input),
-        len: nth_or(&bp_t, 1, env.len),
-        depth: nth_or(&bp_t, 2, env.depth),
-    };
+    let (b_env, off) = env_from_params(env, &bp_t);
     em.charge(2, BYTES_PER_ZIR_NODE * 2);
     let g = GuardClose {
         parent_rid: rid,
         pred: failed,
-        ins: vec![env.input, env.len, env.depth, cur_best, saved_pos],
+        ins,
         br_fail: br_keep,
         br_ok: br_try,
-        fallback: cur_best,
+        fallback: (cur_best, cur_far),
     };
-    (br_try, b_env, nth_or(&bp_t, 4, saved_pos), g)
+    (
+        br_try,
+        b_env,
+        nth_or(&bp_t, off + 2, saved_pos),
+        nth_or(&bp_t, off + 1, cur_far),
+        g,
+    )
 }
 
 pub(super) fn open_tag_step(
     em: &mut ZirEmitter<'_>,
     rid: RegionId,
-    env: ScanEnv,
+    env: &ScanEnv,
     orig_pos: ValueId,
     tag_val: ValueId,
     tag_const: i64,
-    cur_res: ValueId,
-) -> (RegionId, ScanEnv, ValueId, GuardClose) {
+    (cur_res, cur_far): (ValueId, ValueId),
+) -> (RegionId, ScanEnv, ValueId, ValueId, GuardClose) {
     let sp = Span::synthetic();
     let tv = emit_i(em, rid, tag_const);
     let is_match = em.emit_prim(rid, PrimOp::Eq, &[tag_val, tv], bool_fact(), sp);
-    let ps = [
-        ParamSpec::new(bytes_fact()),
-        ParamSpec::new(int_fact()),
-        ParamSpec::new(int_fact()),
-        ParamSpec::new(int_fact()),
-        ParamSpec::new(int_fact()),
-    ];
+    let (ps, ins) = env_params_and_ins(env, &[orig_pos, cur_res, cur_far]);
     let (br_skip, bp_s) = em.create_region(RegionKind::GammaBranch, &ps);
-    em.set_results(br_skip, &[nth_or(&bp_s, 4, cur_res)]);
+    let (_, off_s) = env_from_params(env, &bp_s);
+    em.set_results(
+        br_skip,
+        &[
+            nth_or(&bp_s, off_s + 1, cur_res),
+            nth_or(&bp_s, off_s + 2, cur_far),
+        ],
+    );
     let (br_hit, bp_h) = em.create_region(RegionKind::GammaBranch, &ps);
-    let b_env = ScanEnv {
-        input: nth_or(&bp_h, 0, env.input),
-        len: nth_or(&bp_h, 1, env.len),
-        depth: nth_or(&bp_h, 2, env.depth),
-    };
+    let (b_env, off) = env_from_params(env, &bp_h);
     em.charge(2, BYTES_PER_ZIR_NODE * 2);
     let g = GuardClose {
         parent_rid: rid,
         pred: is_match,
-        ins: vec![env.input, env.len, env.depth, orig_pos, cur_res],
+        ins,
         br_fail: br_skip,
         br_ok: br_hit,
-        fallback: cur_res,
+        fallback: (cur_res, cur_far),
     };
-    (br_hit, b_env, nth_or(&bp_h, 3, orig_pos), g)
+    (
+        br_hit,
+        b_env,
+        nth_or(&bp_h, off, orig_pos),
+        nth_or(&bp_h, off + 2, cur_far),
+        g,
+    )
 }
 
 pub(super) fn open_counted_repeat(
     em: &mut ZirEmitter<'_>,
     rid: RegionId,
-    env: ScanEnv,
+    env: &ScanEnv,
     init_pos: ValueId,
+    init_far: ValueId,
     count_val: ValueId,
-) -> (RegionId, ScanEnv, ValueId, CountedClose) {
+) -> (RegionId, ScanEnv, ValueId, ValueId, CountedClose) {
     let sp = Span::synthetic();
     let zero0 = emit_i(em, rid, 0);
     let nonneg = em.emit_prim(rid, PrimOp::Ge, &[count_val, zero0], bool_fact(), sp);
-    let ps = [
-        ParamSpec::new(bytes_fact()),
-        ParamSpec::new(int_fact()),
-        ParamSpec::new(int_fact()),
-        ParamSpec::new(int_fact()),
-        ParamSpec::new(int_fact()),
-    ];
-    let (br_neg, _) = em.create_region(RegionKind::GammaBranch, &ps);
+    let (ps, ins) = env_params_and_ins(env, &[init_pos, init_far, count_val]);
+    let (br_neg, bp_n) = em.create_region(RegionKind::GammaBranch, &ps);
+    let (_, off_n) = env_from_params(env, &bp_n);
     let neg1 = emit_i(em, br_neg, -1);
-    em.set_results(br_neg, &[neg1]);
+    let neg_far = emit_max_int(
+        em,
+        br_neg,
+        nth_or(&bp_n, off_n + 1, init_far),
+        nth_or(&bp_n, off_n, init_pos),
+    );
+    em.set_results(br_neg, &[neg1, neg_far]);
     let (br_nonneg, bp_nn) = em.create_region(RegionKind::GammaBranch, &ps);
-    let nn_env = ScanEnv {
-        input: nth_or(&bp_nn, 0, env.input),
-        len: nth_or(&bp_nn, 1, env.len),
-        depth: nth_or(&bp_nn, 2, env.depth),
-    };
-    let (nn_pos, nn_cnt) = (nth_or(&bp_nn, 3, init_pos), nth_or(&bp_nn, 4, count_val));
+    let (nn_env, off) = env_from_params(env, &bp_nn);
+    let (nn_pos, nn_far, nn_cnt) = (
+        nth_or(&bp_nn, off, init_pos),
+        nth_or(&bp_nn, off + 1, init_far),
+        nth_or(&bp_nn, off + 2, count_val),
+    );
     let zero1 = emit_i(em, br_nonneg, 0);
     let is_pos = em.emit_prim(br_nonneg, PrimOp::Gt, &[nn_cnt, zero1], bool_fact(), sp);
     let (br_zero, bp_z) = em.create_region(RegionKind::GammaBranch, &ps);
-    em.set_results(br_zero, &[nth_or(&bp_z, 3, nn_pos)]);
+    em.set_results(
+        br_zero,
+        &[nth_or(&bp_z, off, nn_pos), nth_or(&bp_z, off + 1, nn_far)],
+    );
     let (br_pos, bp_p) = em.create_region(RegionKind::GammaBranch, &ps);
-    let p_in = nth_or(&bp_p, 0, nn_env.input);
-    let p_len = nth_or(&bp_p, 1, nn_env.len);
-    let p_dep = nth_or(&bp_p, 2, nn_env.depth);
-    let p_pos = nth_or(&bp_p, 3, nn_pos);
-    let p_cnt = nth_or(&bp_p, 4, nn_cnt);
+    let (p_env, _) = env_from_params(env, &bp_p);
+    let (p_pos, p_far, p_cnt) = (
+        nth_or(&bp_p, off, nn_pos),
+        nth_or(&bp_p, off + 1, nn_far),
+        nth_or(&bp_p, off + 2, nn_cnt),
+    );
     let (tbody, tp) = em.create_region(RegionKind::ThetaBody, &ps);
-    let t_env = ScanEnv {
-        input: nth_or(&tp, 0, p_in),
-        len: nth_or(&tp, 1, p_len),
-        depth: nth_or(&tp, 2, p_dep),
-    };
-    let cur_pos = nth_or(&tp, 3, p_pos);
-    let cur_rem = nth_or(&tp, 4, p_cnt);
+    let (t_env, _) = env_from_params(env, &tp);
+    let (cur_pos, cur_far, cur_rem) = (
+        nth_or(&tp, off, p_pos),
+        nth_or(&tp, off + 1, p_far),
+        nth_or(&tp, off + 2, p_cnt),
+    );
+    let (_, theta_ins) = env_params_and_ins(&p_env, &[p_pos, p_far, p_cnt]);
+    let (_, nn_ins) = env_params_and_ins(&nn_env, &[nn_pos, nn_far, nn_cnt]);
     em.charge(4, BYTES_PER_ZIR_NODE * 4);
     let cc = CountedClose {
         tbody,
-        t_env,
+        t_env: t_env.clone(),
         cur_rem,
         br_pos,
-        theta_ins: [p_in, p_len, p_dep, p_pos, p_cnt],
+        theta_ins,
+        env_arity: off,
         g_pos: GuardClose {
             parent_rid: br_nonneg,
             pred: is_pos,
-            ins: vec![nn_env.input, nn_env.len, nn_env.depth, nn_pos, nn_cnt],
+            ins: nn_ins,
             br_fail: br_zero,
             br_ok: br_pos,
-            fallback: nn_pos,
+            fallback: (nn_pos, nn_far),
         },
         g_nonneg: GuardClose {
             parent_rid: rid,
             pred: nonneg,
-            ins: vec![env.input, env.len, env.depth, init_pos, count_val],
+            ins,
             br_fail: br_neg,
             br_ok: br_nonneg,
-            fallback: init_pos,
+            fallback: (init_pos, init_far),
         },
     };
-    (tbody, t_env, cur_pos, cc)
+    (tbody, t_env, cur_pos, cur_far, cc)
 }
 
 pub(super) fn close_counted_repeat(
     em: &mut ZirEmitter<'_>,
     cc: CountedClose,
-    tried_pos: ValueId,
-) -> ValueId {
+    (tried_pos, tried_far): (ValueId, ValueId),
+) -> (ValueId, ValueId) {
     let sp = Span::synthetic();
-    let zero = emit_i(em, cc.tbody, 0);
-    let one = emit_i(em, cc.tbody, 1);
+    let (zero, one) = (emit_i(em, cc.tbody, 0), emit_i(em, cc.tbody, 1));
     let step_ok = em.emit_prim(cc.tbody, PrimOp::Ge, &[tried_pos, zero], bool_fact(), sp);
     let rem_next = em.emit_prim(cc.tbody, PrimOp::Sub, &[cc.cur_rem, one], int_fact(), sp);
     let more = em.emit_prim(cc.tbody, PrimOp::Gt, &[rem_next, zero], bool_fact(), sp);
     let keep = em.emit_prim(cc.tbody, PrimOp::And, &[step_ok, more], bool_fact(), sp);
-    em.set_results(
-        cc.tbody,
-        &[
-            keep,
-            cc.t_env.input,
-            cc.t_env.len,
-            cc.t_env.depth,
-            tried_pos,
-            rem_next,
-        ],
-    );
+    let mut res = vec![keep];
+    push_env_ins(&cc.t_env, &mut res);
+    res.extend([tried_pos, tried_far, rem_next]);
+    em.set_results(cc.tbody, &res);
     em.charge(4, BYTES_PER_ZIR_NODE * 4);
-    let outs = em.emit_theta(
-        cc.br_pos,
-        cc.tbody,
-        &cc.theta_ins,
-        &[bytes_fact(), int_fact(), int_fact(), int_fact(), int_fact()],
-        sp,
-    );
-    let pos_res = nth_or(&outs, 3, cc.theta_ins[3]);
-    let nn_res = close_guard(em, cc.g_pos, pos_res);
+    let facts = env_facts(&cc.t_env, 3);
+    let outs = em.emit_theta(cc.br_pos, cc.tbody, &cc.theta_ins, &facts, sp);
+    let pos_res = nth_or(&outs, cc.env_arity, cc.theta_ins[cc.env_arity]);
+    let far_res = nth_or(&outs, cc.env_arity + 1, cc.theta_ins[cc.env_arity + 1]);
+    let nn_res = close_guard(em, cc.g_pos, (pos_res, far_res));
     close_guard(em, cc.g_nonneg, nn_res)
 }
 
@@ -389,7 +402,7 @@ pub(super) fn captured_bin_int_spec<'a>(
 pub(super) fn emit_read_bin_int(
     em: &mut ZirEmitter<'_>,
     rid: RegionId,
-    env: ScanEnv,
+    env: &ScanEnv,
     cur: ValueId,
     cap: &BinIntCapture<'_>,
 ) -> ValueId {
@@ -439,4 +452,38 @@ pub(super) fn emit_read_bin_int(
         sp,
     );
     nth_or(&outs, 0, cur)
+}
+
+pub(super) fn flush_pending_bits(
+    em: &mut ZirEmitter<'_>,
+    rid: RegionId,
+    env: &ScanEnv,
+    (cur, far): (ValueId, ValueId),
+    pending_bits: &mut u64,
+) -> (ValueId, ValueId) {
+    if *pending_bits < 8 {
+        return (cur, far);
+    }
+    let bytes = (*pending_bits / 8) as i64;
+    *pending_bits %= 8;
+    let (br, b_env, b_pos, b_far, _, g) = open_guard(em, rid, env, cur, far, None);
+    let next = emit_advance_fixed_bytes(em, br, &b_env, b_pos, bytes);
+    let res = finish_leaf_far(em, br, b_pos, b_far, next);
+    close_guard(em, g, res)
+}
+
+pub(super) fn item_bit_width(spec: &UserGrammarSpec, eid: GExprId) -> Option<u64> {
+    if let GExpr::Item {
+        facets_start,
+        facets_len,
+        ..
+    } = spec.exprs[eid.0 as usize]
+    {
+        for f in spec.item_facets(facets_start, facets_len) {
+            if let GrammarFacet::Bits(b) = f {
+                return Some(u64::from(*b));
+            }
+        }
+    }
+    None
 }

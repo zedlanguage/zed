@@ -257,7 +257,9 @@ impl InterleaveDagScheduler {
     ) -> Result<(), StageError> {
         let id = item.node_id();
         let i = id.index();
-        if self.status[i].is_settled() {
+        if self.status[i].is_settled()
+            || (!item.is_pe && (self.is_pe_node[i] || self.status[i] != NodeStatus::InReadyCheck))
+        {
             return Ok(());
         }
         match outcome {

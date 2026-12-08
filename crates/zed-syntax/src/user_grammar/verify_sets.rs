@@ -408,7 +408,7 @@ pub(super) fn collect_token_all_chars(
 
 pub(super) enum PrefixShape {
     FixedLit(String),
-    TokenThenLit(CharSet256, u8, bool),
+    TokenThenLit(CharSet256, char, bool),
     Other,
 }
 
@@ -417,7 +417,8 @@ pub(super) fn leading_literal(
     index: &RuleIndex,
     mut cur: GExprId,
 ) -> Option<String> {
-    for _ in 0..8 {
+    let mut seen = BTreeSet::new();
+    while seen.insert(cur.0) {
         match &spec.exprs[cur.0 as usize] {
             GExpr::Literal(s) if !s.is_empty() => return Some(s.clone()),
             GExpr::Item {
@@ -437,7 +438,8 @@ pub(super) fn compute_prefix_shape(
     mut cur: GExprId,
     mut ws: bool,
 ) -> PrefixShape {
-    for _ in 0..8 {
+    let mut seen = BTreeSet::new();
+    while seen.insert(cur.0) {
         match &spec.exprs[cur.0 as usize] {
             GExpr::Literal(s) if !s.is_empty() => return PrefixShape::FixedLit(s.clone()),
             GExpr::RuleRef(sym) => match index.lookup(*sym) {
@@ -458,9 +460,9 @@ pub(super) fn compute_prefix_shape(
                 }
                 if let Some(&sec) = kids.get(1)
                     && let Some(d) =
-                        leading_literal(spec, index, sec).and_then(|l| l.bytes().next())
+                        leading_literal(spec, index, sec).and_then(|l| l.chars().next())
                     && let Some(tok) = collect_token_all_chars(spec, index, first)
-                    && !tok.contains_byte(d)
+                    && !tok.contains_char(d)
                 {
                     return PrefixShape::TokenThenLit(tok, d, ws);
                 }
@@ -479,16 +481,16 @@ pub(super) fn prefix_shapes_disjoint(a: &PrefixShape, b: &PrefixShape) -> bool {
         }
         (PrefixShape::TokenThenLit(tc, d, ws), PrefixShape::FixedLit(lit))
         | (PrefixShape::FixedLit(lit), PrefixShape::TokenThenLit(tc, d, ws)) => {
-            let mut rem = lit.as_bytes();
-            while let Some((&c, rest)) = rem.split_first()
-                && tc.contains_byte(c)
+            let mut rem = lit.as_str();
+            while let Some(ch) = rem.chars().next()
+                && tc.contains_char(ch)
             {
-                rem = rest;
+                rem = &rem[ch.len_utf8()..];
             }
             if *ws {
-                rem = rem.trim_ascii_start();
+                rem = rem.trim_start_matches(|c: char| c.is_ascii_whitespace());
             }
-            rem.first().is_some_and(|&byte| byte != *d)
+            rem.chars().next().is_some_and(|ch| ch != *d)
         }
         _ => false,
     }

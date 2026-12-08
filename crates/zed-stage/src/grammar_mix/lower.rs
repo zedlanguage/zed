@@ -11,16 +11,18 @@ use zed_syntax::user_grammar::{
     ScalarType, UserGrammarSpec,
 };
 use zed_zir::{
-    FuncId, ModuleBuilder, ParamSpec, PrimOp, RegionId, RegionKind, ValueId, ZirModule, ZirType,
+    ApplyTarget, FuncId, ModuleBuilder, ParamSpec, PrimOp, RegionId, RegionKind, ValueId,
+    ZirModule, ZirType,
 };
 
 use crate::StageLimits;
+use crate::grammar_mix::digest::{emit_pack_pos_far, finish_leaf_far};
 use crate::grammar_mix::lower_emit::{ZirEmitter, emit_parser_func, emit_printer_func};
 use crate::grammar_mix::lower_scan::{ScanCtx, emit_expr};
 use crate::grammar_mix::lower_scan_leaf::{
     ScanEnv, bool_fact, bytes_fact, emit_i, int_fact, nth_or,
 };
-use crate::grammar_mix::lower_scan_loop::emit_lr_body;
+use crate::grammar_mix::lower_scan_loop::{emit_lr_member_body, emit_scc_rule_ref};
 use crate::grammar_mix::{GrammarMixError, GrammarStageBudget, RuleStagePlan};
 
 pub(super) const BYTES_PER_ZIR_FUNC: usize = 256;
@@ -56,10 +58,8 @@ pub(super) fn lower_grammar_zir_plans(
 
     let mut interner = Interner::new();
     let syntax_err_sym = interner.intern("syntaxError");
-    let mut parser_b = ModuleBuilder::new();
-    let mut printer_b = ModuleBuilder::new();
+    let (mut parser_b, mut printer_b) = (ModuleBuilder::new(), ModuleBuilder::new());
     let mut plans = Vec::with_capacity(order.len());
-
     let rule_tag_map = index_rule_tags(report);
     let scan_decls = emit_all_rule_scanners(
         &mut parser_b,
@@ -74,9 +74,7 @@ pub(super) fn lower_grammar_zir_plans(
     for &(ri, sfid) in &scan_decls {
         budget.charge_work(4, limits)?;
         budget.charge_mem(BYTES_PER_ZIR_FUNC * 2, limits)?;
-
-        let rule = &spec.rules[ri];
-        let info = &report.rules[ri];
+        let (rule, info) = (&spec.rules[ri], &report.rules[ri]);
         let rname = spec.sym_str(rule.name);
         let fields = collect_rule_fields(spec, rule.body);
         let literals = collect_rule_literals(spec, rule.body);
@@ -88,6 +86,7 @@ pub(super) fn lower_grammar_zir_plans(
             syntax_err_sym,
             rname,
             sfid,
+            spec.rules.len(),
             info.kind,
             report.mode,
             &fields,
@@ -123,6 +122,119 @@ pub(super) fn lower_grammar_zir_plans(
     Ok((interner, parser_b.finish(), printer_b.finish(), plans))
 }
 
+fn bytes_plus_ints(n: usize) -> Vec<ParamSpec> {
+    let mut ps = Vec::with_capacity(1 + n);
+    ps.push(ParamSpec::new(bytes_fact()));
+    for _ in 0..n {
+        ps.push(ParamSpec::new(int_fact()));
+    }
+    ps
+}
+
+type LrDecl = (usize, Option<usize>, FuncId, RegionId, Vec<ValueId>);
+type LrSccGroup = (usize, Vec<LrDecl>);
+type LrSlotMap<'a> = BTreeMap<&'a str, (Option<usize>, FuncId)>;
+
+fn compute_scc_heads(
+    spec: &UserGrammarSpec,
+    report: &GrammarVerifyReport,
+    members: &[usize],
+) -> (Vec<Option<usize>>, usize) {
+    let m = members.len();
+    let idx: BTreeMap<&str, usize> = members
+        .iter()
+        .enumerate()
+        .map(|(j, &ri)| (spec.sym_str(spec.rules[ri].name), j))
+        .collect();
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); m];
+    for (u, &ri) in members.iter().enumerate() {
+        let mut stack = vec![spec.rules[ri].body];
+        while let Some(id) = stack.pop() {
+            match spec.exprs[id.0 as usize] {
+                GExpr::Choice { start, len } => {
+                    stack.extend_from_slice(spec.child_slice(start, len))
+                }
+                GExpr::Seq { start, len } => {
+                    for &c in spec.child_slice(start, len) {
+                        stack.push(c);
+                        if !report.expr_nullable[c.0 as usize] {
+                            break;
+                        }
+                    }
+                }
+                GExpr::Item { primary, .. } => stack.push(primary),
+                GExpr::RuleRef(sym) => {
+                    if let Some(&v) = idx.get(spec.sym_str(sym)) {
+                        adj[u].insert(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let (mut rem, mut slots, mut hc) = ((0..m).collect::<BTreeSet<_>>(), vec![None; m], 0usize);
+    loop {
+        while let Some(&u) = rem.iter().find(|&&u| {
+            !adj[u].contains(&u)
+                && (!adj[u].iter().any(|v| rem.contains(v))
+                    || !rem.iter().any(|&p| adj[p].contains(&u)))
+        }) {
+            rem.remove(&u);
+        }
+        let Some(&pick) = rem.iter().max_by_key(|&&u| {
+            let s = usize::from(adj[u].contains(&u));
+            let is_ch = usize::from(matches!(
+                spec.exprs[spec.rules[members[u]].body.0 as usize],
+                GExpr::Choice { len, .. } if len >= 2
+            ));
+            let deg = adj[u].iter().filter(|v| rem.contains(v)).count()
+                + rem.iter().filter(|&&p| adj[p].contains(&u)).count();
+            let union_b = usize::from(
+                report.rules[members[u]].kind == zed_syntax::user_grammar::RuleKind::Union,
+            );
+            (s, is_ch, deg, union_b, m - u)
+        }) else {
+            break;
+        };
+        slots[pick] = Some(hc);
+        hc += 1;
+        rem.remove(&pick);
+    }
+    (slots, hc)
+}
+
+fn declare_lr_sccs<'a>(
+    parser_b: &mut ModuleBuilder,
+    interner: &mut Interner,
+    spec: &'a UserGrammarSpec,
+    report: &GrammarVerifyReport,
+    order: &[usize],
+) -> Result<(Vec<LrSccGroup>, Vec<LrSlotMap<'a>>), GrammarMixError> {
+    let sp = zed_span::Span::synthetic();
+    let mut scc_members: Vec<Vec<usize>> = vec![Vec::new(); report.left_recursive_sccs.len()];
+    for &ri in order {
+        if let Some(si) = report.lr_scc_of_rule[ri] {
+            scc_members[si].push(ri);
+        }
+    }
+    let (mut lr_decls, mut lr_slot_maps) = (Vec::new(), Vec::new());
+    for members in &scc_members {
+        let (head_slots, head_count) = compute_scc_heads(spec, report, members);
+        let lr_ps = bytes_plus_ints(4 + head_count);
+        let (mut decls, mut slots) = (Vec::with_capacity(members.len()), BTreeMap::new());
+        for (j, &ri) in members.iter().enumerate() {
+            let rname = spec.sym_str(spec.rules[ri].name);
+            let sym = interner.intern(&format!("{rname}__lr"));
+            let (fid, rid, params) = parser_b.begin_function(sym, &lr_ps, false, sp)?;
+            slots.insert(rname, (head_slots[j], fid));
+            decls.push((ri, head_slots[j], fid, rid, params));
+        }
+        lr_decls.push((head_count, decls));
+        lr_slot_maps.push(slots);
+    }
+    Ok((lr_decls, lr_slot_maps))
+}
+
 fn emit_all_rule_scanners(
     parser_b: &mut ModuleBuilder,
     interner: &mut Interner,
@@ -133,40 +245,54 @@ fn emit_all_rule_scanners(
     budget: &mut GrammarStageBudget,
 ) -> Result<Vec<(usize, FuncId)>, GrammarMixError> {
     let sp = zed_span::Span::synthetic();
-    let scan_params = [
-        ParamSpec::new(zed_zir::EdgeFact::typed(ZirType::Bytes)),
-        ParamSpec::new(zed_zir::EdgeFact::typed(ZirType::Int)),
-        ParamSpec::new(zed_zir::EdgeFact::typed(ZirType::Int)),
-    ];
+    let scan_ps = bytes_plus_ints(3);
     let mut scan_fids: BTreeMap<&str, FuncId> = BTreeMap::new();
     let mut scan_decls = Vec::with_capacity(order.len());
     for &ri in order {
         let rname = spec.sym_str(spec.rules[ri].name);
         let scan_sym = interner.intern(&format!("{rname}__scan"));
-        let (sfid, srid, sparams) = parser_b.begin_function(scan_sym, &scan_params, false, sp)?;
+        let (sfid, srid, sparams) = parser_b.begin_function(scan_sym, &scan_ps, false, sp)?;
         scan_fids.insert(rname, sfid);
         scan_decls.push((ri, sfid, srid, sparams));
     }
-    let lr_rules: BTreeSet<&str> = spec
-        .rules
-        .iter()
-        .zip(&report.rules)
-        .filter(|&(_, info)| info.left_recursive)
-        .map(|(r, _)| spec.sym_str(r.name))
-        .collect();
+    let (lr_decls, lr_slot_maps) = declare_lr_sccs(parser_b, interner, spec, report, order)?;
+    for (si, (_, decls)) in lr_decls.iter().enumerate() {
+        for &(ri, slot_opt, _fid, rid, ref params) in decls {
+            let mut em = ZirEmitter::new(parser_b, limits, budget);
+            let ctx = ScanCtx {
+                spec,
+                scan_fids: &scan_fids,
+                scc_slots: Some(&lr_slot_maps[si]),
+                mode: report.mode,
+                is_phrase: report.rules[ri].kind
+                    == zed_syntax::user_grammar::RuleKind::StructPhrase,
+            };
+            emit_lr_member_body(&mut em, &ctx, rid, params, slot_opt, spec.rules[ri].body);
+            em.finish()?;
+        }
+    }
     for &(ri, _sfid, srid, ref sparams) in &scan_decls {
-        let rule = &spec.rules[ri];
-        let info = &report.rules[ri];
-        let ctx = ScanCtx {
-            spec,
-            scan_fids: &scan_fids,
-            lr_rules: &lr_rules,
-            mode: report.mode,
-            is_phrase: info.kind == zed_syntax::user_grammar::RuleKind::StructPhrase,
-            rule_name: spec.sym_str(rule.name),
-        };
         let mut em = ZirEmitter::new(parser_b, limits, budget);
-        emit_scanner_body(&mut em, &ctx, srid, sparams, rule.body, info.left_recursive);
+        if let Some(si) = report.lr_scc_of_rule[ri] {
+            let rname = spec.sym_str(spec.rules[ri].name);
+            let lr_fid = lr_slot_maps[si][rname].1;
+            let len = em.emit_prim(srid, PrimOp::BytesLen, &[sparams[0]], int_fact(), sp);
+            let neg2 = emit_i(&mut em, srid, -2);
+            let mut ins = vec![sparams[0], len, sparams[2], sparams[1], sparams[3]];
+            ins.resize(5 + lr_decls[si].0, neg2);
+            let outs = em.emit_apply(srid, ApplyTarget::Direct(lr_fid), &ins, &[int_fact()], sp);
+            em.set_results(srid, &outs);
+        } else {
+            let ctx = ScanCtx {
+                spec,
+                scan_fids: &scan_fids,
+                scc_slots: None,
+                mode: report.mode,
+                is_phrase: report.rules[ri].kind
+                    == zed_syntax::user_grammar::RuleKind::StructPhrase,
+            };
+            emit_scanner_body(&mut em, &ctx, srid, sparams, spec.rules[ri].body);
+        }
         em.finish()?;
     }
     Ok(scan_decls
@@ -181,10 +307,9 @@ fn emit_scanner_body(
     rid: RegionId,
     params: &[ValueId],
     root: GExprId,
-    is_left_recursive: bool,
 ) {
     let sp = zed_span::Span::synthetic();
-    let (input, pos, depth) = (params[0], params[1], params[2]);
+    let (input, pos, depth, far) = (params[0], params[1], params[2], params[3]);
     let zero = emit_i(em, rid, 0);
     let d_ok = em.emit_prim(rid, PrimOp::Gt, &[depth, zero], bool_fact(), sp);
     let p_ok = em.emit_prim(rid, PrimOp::Ge, &[pos, zero], bool_fact(), sp);
@@ -194,32 +319,26 @@ fn emit_scanner_body(
         ParamSpec::new(bytes_fact()),
         ParamSpec::new(int_fact()),
         ParamSpec::new(int_fact()),
+        ParamSpec::new(int_fact()),
     ];
-    let (br_fail, _) = em.create_region(RegionKind::GammaBranch, &f_ps);
-    let neg1 = emit_i(em, br_fail, -1);
-    em.set_results(br_fail, &[neg1]);
+    let (br_fail, bp_f) = em.create_region(RegionKind::GammaBranch, &f_ps);
+    em.set_results(br_fail, &[nth_or(&bp_f, 3, far)]);
     let (br_ok, bp_ok) = em.create_region(RegionKind::GammaBranch, &f_ps);
-    let (b_in, b_pos, b_dep) = (
+    let (b_in, b_pos, b_dep, b_far) = (
         nth_or(&bp_ok, 0, input),
         nth_or(&bp_ok, 1, pos),
         nth_or(&bp_ok, 2, depth),
+        nth_or(&bp_ok, 3, far),
     );
     let len = em.emit_prim(br_ok, PrimOp::BytesLen, &[b_in], int_fact(), sp);
-    let env = ScanEnv {
-        input: b_in,
-        len,
-        depth: b_dep,
-    };
-    let next_pos = if is_left_recursive {
-        emit_lr_body(em, ctx, br_ok, env, b_pos, root)
-    } else {
-        emit_expr(em, ctx, br_ok, env, b_pos, root)
-    };
-    em.set_results(br_ok, &[next_pos]);
+    let env = ScanEnv::plain(b_in, len, b_dep);
+    let (next_pos, next_far) = emit_expr(em, ctx, br_ok, &env, b_pos, b_far, root);
+    let packed = emit_pack_pos_far(em, br_ok, next_pos, next_far);
+    em.set_results(br_ok, &[packed]);
     let outs = em.emit_gamma(
         rid,
         ok,
-        &[input, pos, depth],
+        &[input, pos, depth, far],
         &[br_fail, br_ok],
         &[int_fact()],
         sp,
@@ -345,137 +464,26 @@ fn index_rule_tags(report: &GrammarVerifyReport) -> BTreeMap<&str, Vec<i64>> {
     map
 }
 
-pub(super) type LrTailSegs = Vec<(bool, Vec<GExprId>)>;
-pub(super) type LrBaseArm = (bool, GExprId, LrTailSegs);
-
-fn unwrap_plain_item(spec: &UserGrammarSpec, mut id: GExprId) -> GExprId {
-    for _ in 0..8 {
-        if let GExpr::Item {
-            primary,
-            repeat: RepeatKind::One,
-            sep: None,
-            facets_len: 0,
-            ..
-        } = spec.exprs[id.0 as usize]
-        {
-            id = primary;
-        } else {
-            break;
-        }
-    }
-    id
-}
-
-fn can_reach_lr_target(
-    spec: &UserGrammarSpec,
-    lr_rules: &BTreeSet<&str>,
-    root: GExprId,
-    target: &str,
-) -> bool {
-    let mut visited = BTreeSet::new();
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        let cur = unwrap_plain_item(spec, id);
-        match spec.exprs[cur.0 as usize] {
-            GExpr::RuleRef(sym) => {
-                let name = spec.sym_str(sym);
-                if name == target {
-                    return true;
-                }
-                if lr_rules.contains(name)
-                    && visited.insert(name)
-                    && let Some(r) = spec.rules.iter().find(|r| spec.sym_str(r.name) == name)
-                {
-                    stack.push(r.body);
-                }
-            }
-            GExpr::Choice { start, len } => stack.extend_from_slice(spec.child_slice(start, len)),
-            GExpr::Seq { start, len } => {
-                if let Some(&first) = spec.child_slice(start, len).first() {
-                    stack.push(first);
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Decomposes any direct, inline, grouped, or mutually left-recursive rule
-/// into base arms and flattened innermost-to-outermost LR extension tail arms.
-pub(super) fn decompose_lr_rule(
-    spec: &UserGrammarSpec,
-    lr_rules: &BTreeSet<&str>,
-    rule_name: &str,
-    root_is_phrase: bool,
-    root: GExprId,
-) -> (Vec<LrBaseArm>, Vec<LrTailSegs>) {
-    let mut bases: Vec<LrBaseArm> = Vec::new();
-    let mut tails: Vec<LrTailSegs> = Vec::new();
-    let mut stack: Vec<(GExprId, bool, LrTailSegs, Vec<&str>)> =
-        vec![(root, root_is_phrase, Vec::new(), vec![rule_name])];
-    while let Some((raw, is_ph, segs, path)) = stack.pop() {
-        if bases.len() + tails.len() > 256 {
-            return (Vec::new(), Vec::new());
-        }
-        let cur = unwrap_plain_item(spec, raw);
-        match spec.exprs[cur.0 as usize] {
-            GExpr::Choice { start, len } => {
-                for &alt in spec.child_slice(start, len).iter().rev() {
-                    stack.push((alt, is_ph, segs.clone(), path.clone()));
-                }
-            }
-            GExpr::RuleRef(sym) => {
-                let tname = spec.sym_str(sym);
-                if tname == rule_name {
-                    if !segs.is_empty() {
-                        tails.push(segs.into_iter().rev().collect());
-                    }
-                } else if lr_rules.contains(tname)
-                    && !path.contains(&tname)
-                    && let Some(r) = spec.rules.iter().find(|r| spec.sym_str(r.name) == tname)
-                    && can_reach_lr_target(spec, lr_rules, r.body, rule_name)
-                {
-                    let mut next_path = path;
-                    next_path.push(tname);
-                    let r_ph = r.kind == zed_syntax::user_grammar::RuleKind::StructPhrase;
-                    stack.push((r.body, r_ph, segs, next_path));
-                } else {
-                    bases.push((is_ph, cur, segs.into_iter().rev().collect()));
-                }
-            }
-            GExpr::Seq { start, len } => {
-                let kids = spec.child_slice(start, len);
-                if let Some(&first) = kids.first()
-                    && can_reach_lr_target(spec, lr_rules, first, rule_name)
-                {
-                    let mut next_segs = segs;
-                    if kids.len() > 1 {
-                        next_segs.push((is_ph, kids[1..].to_vec()));
-                    }
-                    stack.push((first, is_ph, next_segs, path));
-                } else {
-                    bases.push((is_ph, cur, segs.into_iter().rev().collect()));
-                }
-            }
-            _ => bases.push((is_ph, cur, segs.into_iter().rev().collect())),
-        }
-    }
-    (bases, tails)
-}
-
-pub(super) fn item_bit_width(spec: &UserGrammarSpec, eid: GExprId) -> Option<u64> {
-    if let GExpr::Item {
-        facets_start,
-        facets_len,
-        ..
-    } = spec.exprs[eid.0 as usize]
+pub(super) fn emit_rule_ref(
+    em: &mut ZirEmitter<'_>,
+    ctx: &ScanCtx<'_>,
+    rid: RegionId,
+    env: &ScanEnv,
+    pos: ValueId,
+    far: ValueId,
+    sym: zed_intern::SymId,
+) -> (ValueId, ValueId) {
+    let target_name = ctx.spec.sym_str(sym);
+    let Some(&target_fid) = ctx.scan_fids.get(target_name) else {
+        let neg1 = emit_i(em, rid, -1);
+        return finish_leaf_far(em, rid, pos, far, neg1);
+    };
+    if let Some(spos) = env.scc_start
+        && let Some(&(slot_opt, lr_fid)) = ctx.scc_slots.and_then(|m| m.get(target_name))
     {
-        for f in spec.item_facets(facets_start, facets_len) {
-            if let zed_syntax::user_grammar::GrammarFacet::Bits(b) = f {
-                return Some(u64::from(*b));
-            }
-        }
+        return emit_scc_rule_ref(em, rid, env, (pos, far, spos), slot_opt, target_fid, lr_fid);
     }
-    None
+    crate::grammar_mix::digest::emit_direct_rule_call(
+        em, rid, env.input, env.depth, pos, far, target_fid,
+    )
 }

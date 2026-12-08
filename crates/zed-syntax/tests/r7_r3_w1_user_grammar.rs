@@ -511,7 +511,7 @@ fn r7_r4_u3_nested_lr_ext_spine_descent_regressions() -> TestRes {
 
 #[test]
 fn u3_r5_bijection_lr_order_mixed_base_multihop_and_boundary_follow_regressions() -> TestRes {
-    // 1. Base-before-LR ordering MUST fail closed (`Orch B4a`, `Carbon B2`).
+    // 1. Base-before-LR ordering MUST fail closed.
     for (label, src) in [
         (
             "base_before_lr_union",
@@ -675,5 +675,106 @@ fn u3_r5_r2_diamond_lr_ext_and_mixed_lr_pair_regressions() -> TestRes {
         let out = ok_g.serialize_text(&doc)?;
         assert!(documents_equal(&doc, &ok_g.parse_text("E", &out)?));
     }
+    Ok(())
+}
+
+#[test]
+fn u3_r6_non_ascii_disjointness_deep_alias_chains_and_nullable_optional_rejected() -> TestRes {
+    // 1. Non-ASCII UTF-8 overlap across all 3 previously byte-only paths MUST fail closed.
+    for (label, src) in [
+        (
+            "non_ascii_lit_vs_any_other",
+            r#"type AnyOne = Utf8String matching grammar { any };
+            struct S grammar { "é" | a: AnyOne }"#,
+        ),
+        (
+            "non_ascii_lit_vs_non_ascii_tok",
+            r#"type Acc = Utf8String matching grammar { "é"+ };
+            struct S grammar { "é" | a: Acc }"#,
+        ),
+        (
+            "non_ascii_seqs_disjoint_hint_prefix",
+            r#"type Acc = Utf8String matching grammar { "é" };
+            struct ArmA grammar { "a" x: Acc }
+            struct ArmB grammar { "aé" }
+            struct S grammar { a: ArmA | b: ArmB with alt(w) }"#,
+        ),
+        (
+            "non_ascii_token_then_lit_clash",
+            r#"type Tok = Utf8String matching grammar { "é"+ };
+            struct ArmA grammar { t: Tok ":" }
+            struct ArmB grammar { "é:" }
+            struct S grammar { a: ArmA | b: ArmB with alt(w) }"#,
+        ),
+        (
+            "non_ascii_token_then_non_ascii_delim_clash",
+            r#"type Tok = Utf8String matching grammar { "é"+ };
+            struct ArmA grammar { t: Tok "é" }
+            struct ArmB grammar { "éé" }
+            struct S grammar { a: ArmA | b: ArmB with alt(w) }"#,
+        ),
+        (
+            "deep_12_hop_alias_chain_lit_overlap",
+            r#"struct L0 grammar { "ab" }
+            type A1 = L0; type A2 = A1; type A3 = A2; type A4 = A3;
+            type A5 = A4; type A6 = A5; type A7 = A6; type A8 = A7;
+            type A9 = A8; type A10 = A9; type A11 = A10; type A12 = A11;
+            struct L1 grammar { "ab" }
+            struct Root grammar { a: A12 | b: L1 with alt(w) }"#,
+        ),
+        (
+            "deep_9_hop_alias_chain_hint_seq_overlap",
+            r#"struct P0 grammar { "a" "b" }
+            type H1 = P0; type H2 = H1; type H3 = H2; type H4 = H3;
+            type H5 = H4; type H6 = H5; type H7 = H6; type H8 = H7; type H9 = H8;
+            struct P1 grammar { "a" "b" }
+            struct Root grammar { a: H9 | b: P1 with alt(w) }"#,
+        ),
+    ] {
+        assert_overlapping(src, label)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn u3_r6_nullable_optional_rejected_and_deep_non_ascii_positive_controls() -> TestRes {
+    let deep_ok = CompiledUserGrammar::compile(&parse_user_grammar_spec(
+        r#"struct L0 grammar { "ab" }
+        type A1 = L0; type A2 = A1; type A3 = A2; type A4 = A3;
+        type A5 = A4; type A6 = A5; type A7 = A6; type A8 = A7;
+        type A9 = A8; type A10 = A9; type A11 = A10; type A12 = A11;
+        struct L1 grammar { "cd" }
+        type Root = A12 | L1;"#,
+    )?)?;
+    for s in ["ab", "cd"] {
+        let d = deep_ok.parse_text("Root", s)?;
+        assert!(documents_equal(
+            &d,
+            &deep_ok.parse_text("Root", &deep_ok.serialize_text(&d)?)?
+        ));
+    }
+    let na_ok = CompiledUserGrammar::compile(&parse_user_grammar_spec(
+        r#"type Tok = Utf8String matching grammar { "é"+ };
+        struct A grammar { t: Tok ":" }
+        struct B grammar { "é;" }
+        type Root = A | B;"#,
+    )?)?;
+    for s in ["é:", "éé:", "é;"] {
+        let d = na_ok.parse_text("Root", s)?;
+        assert!(documents_equal(
+            &d,
+            &na_ok.parse_text("Root", &na_ok.serialize_text(&d)?)?
+        ));
+    }
+    // Optional `p?` over nullable `p` MUST fail closed (`NullableRepetition`).
+    let null_opt_spec = parse_user_grammar_spec(
+        r#"struct R3 grammar { f0: R1? "a" }
+        struct R1 grammar { f0: R4* }
+        struct R4 grammar { "-" f0: R4 "b" }"#,
+    )?;
+    assert!(matches!(
+        verify_user_grammar(&null_opt_spec),
+        Err(GrammarVerifyError::NullableRepetition { .. })
+    ));
     Ok(())
 }

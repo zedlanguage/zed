@@ -375,3 +375,75 @@ fn u5_r5_control_bytes_empty_tokens_relative_interp_and_drive_relative_rejected(
         "absolute --dynamic-linker=",
     );
 }
+
+#[test]
+fn u2_r6_prefixed_interp_sysroot_abbreviated_ld_2char_drives_and_c1_rejected() {
+    let vectors: &[(&[&str], &str)] = &[
+        (
+            &["--dynamic-linker=:/lib64/ld-linux-x86-64.so.2"],
+            "colon-prefixed --dynamic-linker=",
+        ),
+        (
+            &["--dynamic-linker==/lib64/ld-linux-x86-64.so.2"],
+            "eq-prefixed --dynamic-linker=",
+        ),
+        (
+            &["--dynamic-linker=$SYSROOT/lib64/ld.so"],
+            "SYSROOT-prefixed --dynamic-linker=",
+        ),
+        (
+            &["--dynamic-linker=${SYSROOT}/lib64/ld.so"],
+            "${SYSROOT}-prefixed --dynamic-linker=",
+        ),
+        (&["-I:/lib64/ld-linux-x86-64.so.2"], "colon-prefixed -I"),
+        (&["-I=/lib64/ld-linux-x86-64.so.2"], "eq-prefixed -I"),
+        (&["-I$SYSROOT/lib64/ld.so"], "SYSROOT-prefixed -I"),
+        (&["-I${SYSROOT}/lib64/ld.so"], "${SYSROOT}-prefixed -I"),
+        (&["-L=exec/evil"], "relative sysroot -L="),
+        (&["-Wl,-L=_evil/x"], "relative sysroot -Wl,-L="),
+        (&["--library-path=$SYSROOTfoo"], "relative $SYSROOTfoo"),
+        (&["--library-path=${SYSROOT}foo"], "relative ${SYSROOT}foo"),
+        (&["$SYSROOTfoo"], "bare relative $SYSROOTfoo"),
+        (&["-Wl,--dynamic-lin=ld.so"], "abbreviated --dynamic-lin="),
+        (&["-Wl,--dynamic-lin,ld.so"], "abbreviated --dynamic-lin,"),
+        (
+            &["-Wl,-dynamic-lin=ld.so"],
+            "abbreviated single-dash -dynamic-lin=",
+        ),
+        (&["-Wl,--rpat,relative"], "abbreviated --rpat,"),
+        (&["-Wl,--rpa=relative"], "abbreviated --rpa="),
+        (&["-Wl,-rpat,relative"], "abbreviated single-dash -rpat,"),
+        (&["-Wl,--just-sym,relative"], "abbreviated --just-sym,"),
+        (&["-Wl,--library-p,/opt/evil"], "abbreviated --library-p,"),
+        (
+            &["-Wl,-sona,/opt/evil/x.so"],
+            "abbreviated single-dash -sona,",
+        ),
+        (&["-L", "c:"], "2-char drive -L c:"),
+        (&["-Lc:"], "2-char drive -Lc:"),
+        (&["-LC:"], "2-char drive -LC:"),
+        (&["--library-path=C:"], "2-char drive --library-path=C:"),
+        (&["c:"], "2-char bare drive c:"),
+        (&["C:"], "2-char bare drive C:"),
+        (&["foo:c:"], "2-char drive after colon"),
+        (&["-lC:foo/evil.lib"], "joined flag drive-relative -lC:"),
+        (
+            &["-isystemC:foo/bar"],
+            "joined flag drive-relative -isystemC:",
+        ),
+        (&["-lC:"], "joined flag 2-char drive -lC:"),
+        (
+            &["-rpath", "$ORIGIN/x\u{0085}/opt/evil"],
+            "C1 NEL control in rpath",
+        ),
+        (&["-L/usr/lib/x\u{009f}y"], "C1 APC control in -L"),
+    ];
+    for &(args, label) in vectors {
+        assert_rejected(args, label);
+    }
+    assert_accepted(
+        &["-Wl,--dynamic-lin,/lib64/ld-linux-x86-64.so.2"],
+        "abbreviated --dynamic-lin with valid system path",
+    );
+    assert_accepted(&["-Wl,-l:libm.so.6"], "non-path -l: filename");
+}

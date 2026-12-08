@@ -54,6 +54,17 @@ impl CharSet256 {
         }
     }
 
+    /// Tests whether a UTF-8 leading byte `b` could begin a character in this set
+    /// (`non_ascii` for `b >= 0x80`, exact ASCII bitmap for `b < 0x80`).
+    #[must_use]
+    pub const fn may_match_utf8_lead_byte(self, b: u8) -> bool {
+        if b >= 0x80 {
+            self.non_ascii
+        } else {
+            self.contains_byte(b)
+        }
+    }
+
     /// Unions `other` into `self`; returns `true` if `self` changed.
     pub fn union_with(&mut self, other: Self) -> bool {
         let mut changed = false;

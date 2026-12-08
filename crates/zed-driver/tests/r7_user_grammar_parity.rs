@@ -460,7 +460,12 @@ fn link_and_run_staged_aot(
     let mut lcfg = LinkConfig::new(&exe_path);
     lcfg.strip = true;
     let linked = link_executable(&obj, &lcfg)?;
-    assert!(linked.size_bytes < MAX_STANDALONE_AOT_BYTES);
+    assert!(
+        linked.size_bytes < MAX_STANDALONE_AOT_BYTES,
+        "[{tag}] AOT ELF {} B >= {MAX_STANDALONE_AOT_BYTES} ({} funcs)",
+        linked.size_bytes,
+        aot_mod.funcs.len()
+    );
     let info = inspect_elf64(&fs::read(&linked.path)?)?;
     for sym in info
         .defined
@@ -591,10 +596,14 @@ fn check_staged_lr_case(
         );
     }
     for &inp in rejects {
-        assert!(
-            plan.compiled.parse_text(root, inp).is_err(),
-            "{tag} must reject {inp:?}"
-        );
+        let Err(err) = plan.compiled.parse_text(root, inp) else {
+            return Err(format!("{tag} must reject {inp:?}").into());
+        };
+        let expected_err_pos = match err {
+            zed_syntax::user_grammar::GrammarExecError::Syntax(se) => se.pos,
+            other => return Err(format!("{tag} unexpected non-syntax err: {other}").into()),
+        };
+        let expected_surface = format!("#syntaxError({expected_err_pos})");
         let (c_pre, s_pre) = eval_staged_parser_jit(
             &plan.parser_zir,
             &mut plan.zir_interner,
@@ -604,9 +613,9 @@ fn check_staged_lr_case(
         let (c_post, s_post) =
             eval_staged_parser_jit(&post, &mut post_int, &fn_name, inp.as_bytes())?;
         assert_eq!((&c_pre, &s_pre), (&c_post, &s_post), "{tag} reject {inp:?}");
-        assert!(
-            s_pre.starts_with("#syntaxError("),
-            "{tag} must reject {inp:?}: {s_pre}"
+        assert_eq!(
+            s_pre, expected_surface,
+            "{tag} exact #syntaxError(pos) parity mismatch on {inp:?}"
         );
     }
     verify_staged_lr_aot_case(
@@ -681,5 +690,109 @@ fn staged_inline_grouped_and_mutual_lr_four_way_parity() -> TestRes {
     for &(tag, src, root, accepts, rejects) in cases {
         check_staged_lr_case(tag, src, root, accepts, rejects, &cap)?;
     }
+    Ok(())
+}
+
+#[test]
+fn u4_r6_nested_cycle_and_three_way_mutual_lr_parity() -> TestRes {
+    let cap = CompileCapabilityGrant::new(1, "lr-r6-aot-host", StageLimits::default());
+    // 1. Mixed mutual + direct nested-cycle LR (`A`/`B` with inner `BDot` cycle & `ASub`).
+    check_staged_lr_case(
+        "nested_cycle_ab",
+        "struct AAdd grammar { b: B \"+\" \"a\" }\n\
+         struct AX grammar { \"x\" }\n\
+         type A = AAdd | AX;\n\
+         struct BDot grammar { b: B \".\" \"d\" }\n\
+         struct BMul grammar { a: A \"*\" \"b\" }\n\
+         struct BY grammar { \"y\" }\n\
+         type B = BDot | BMul | BY;",
+        "A",
+        &["x", "y+a", "y.d+a", "x*b+a", "x*b.d+a", "x*b.d.d+a"],
+        &["y", "y.d", "x*b", "y.d+"],
+        &cap,
+    )?;
+    check_staged_lr_case(
+        "nested_cycle_ab_with_asub",
+        "struct ASub grammar { a: A \"-\" \"c\" }\n\
+         struct AAdd grammar { b: B \"+\" \"a\" }\n\
+         struct AX grammar { \"x\" }\n\
+         type A = ASub | AAdd | AX;\n\
+         struct BDot grammar { b: B \".\" \"d\" }\n\
+         struct BMul grammar { a: A \"*\" \"b\" }\n\
+         struct BY grammar { \"y\" }\n\
+         type B = BDot | BMul | BY;",
+        "A",
+        &["y.d+a-c", "x-c*b.d+a-c"],
+        &["y.d+a-", "x-"],
+        &cap,
+    )?;
+    // 2. Three-way nested mutual LR (`A -> B`, `B -> C "-" Num | A "+" Num`, `C -> B "*" Num`).
+    check_staged_lr_case(
+        "three_way_mutual_abc",
+        "type Num = Utf8String matching grammar { digit+ };\n\
+         struct BSub grammar { c: C \"-\" r: Num }\n\
+         struct BAdd grammar { a: A \"+\" r: Num }\n\
+         struct CMul grammar { b: B \"*\" r: Num }\n\
+         type A = B | Num;\n\
+         type B = BSub | BAdd;\n\
+         type C = CMul;",
+        "A",
+        &["1", "1+2", "1+2*3-4", "1+2*3-4+5"],
+        &["+1", "1+2*", "1+2*3-"],
+        &cap,
+    )
+}
+
+#[test]
+fn u4_r6_hint_lr_depth200_and_exact_syntax_error_pos_parity() -> TestRes {
+    let cap = CompileCapabilityGrant::new(1, "lr-r6-aot-host", StageLimits::default());
+    // 3. `@hint` facet on LR arm + exact `#syntaxError(pos)` parity.
+    check_staged_lr_case(
+        "hint_on_lr_arm",
+        "type Num = Utf8String matching grammar { digit+ };\n\
+         struct Expr grammar { (lhs: Expr \"+\" rhs: Num with alt(w)) | n: Num }",
+        "Expr",
+        &["1", "1+2+3"],
+        &["+1", "1+", "1++2"],
+        &cap,
+    )?;
+    // 4. Depth-200 nested parentheses (exceeds old hardcoded `SCAN_MAX_DEPTH = 128`).
+    let deep_ok = format!("{}1{}", "(".repeat(200), ")".repeat(200));
+    let deep_bad = format!("{}1{}", "(".repeat(200), ")".repeat(199));
+    check_staged_lr_case(
+        "depth_200_nested_parens",
+        "type Num = Utf8String matching grammar { digit+ };\n\
+         struct Paren grammar { \"(\" inner: Expr \")\" }\n\
+         type Expr = Paren | Num;",
+        "Expr",
+        &["(1)", &deep_ok],
+        &["(1", &deep_bad],
+        &cap,
+    )?;
+    // 5. Exact `#syntaxError(pos)` parity on Corpus #7 JSON malformed lines + UTF-8 error offset!
+    let json_src = fs::read_to_string(corpus_path("07-json-parser/json.zed"))?;
+    let mut jplan = stage_user_grammar_source(&json_src, StageLimits::default())?;
+    for (bad, want_pos) in [
+        ("{\"a\": 1,}", 8usize),
+        ("[1, 2", 5usize),
+        ("{\"k\" 1}", 5usize),
+    ] {
+        let (_, surf) = eval_staged_parser_jit(
+            &jplan.parser_zir,
+            &mut jplan.zir_interner,
+            "Json__parse_text",
+            bad.as_bytes(),
+        )?;
+        assert_eq!(surf, format!("#syntaxError({want_pos})"), "JSON on {bad:?}");
+    }
+    let mut uplan =
+        stage_user_grammar_source("struct U grammar { \"aé\" \"x\" }", StageLimits::default())?;
+    let (_, usurf) = eval_staged_parser_jit(
+        &uplan.parser_zir,
+        &mut uplan.zir_interner,
+        "U__parse_text",
+        "aé!".as_bytes(),
+    )?;
+    assert_eq!(usurf, "#syntaxError(2)", "UTF-8 codepoint error position");
     Ok(())
 }

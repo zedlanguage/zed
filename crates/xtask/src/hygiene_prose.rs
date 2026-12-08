@@ -317,6 +317,9 @@ const BANNED_SINGLE_WORDS: &[(&str, &str)] = &[
     ("guardrails", "guardrail"),
 ];
 
+const BANNED_MODEL_NAMES: &str =
+    "carbon fable astra claude codex gemini opus sonnet anthropic openai";
+
 const GATE_PREFIX_WORDS: &str = concat!(
     "test tests check checks coverage scaling pmu perf performance verification verify ci ",
     "release merge quality hard soft pass passing fail failing audit review stage phase ",
@@ -351,6 +354,9 @@ fn check_prose_tokens(tokens: &[(String, usize)]) -> Option<(usize, &'static str
             if word == pat {
                 return Some((line, label));
             }
+        }
+        if BANNED_MODEL_NAMES.split(' ').any(|m| m == word) {
+            return Some((line, "AI model name"));
         }
         if word == "russian"
             && tokens

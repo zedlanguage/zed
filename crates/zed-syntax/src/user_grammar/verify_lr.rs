@@ -385,7 +385,8 @@ pub(super) fn lr_alt_kids<'a>(
     scc: usize,
 ) -> Option<&'a [GExprId]> {
     let mut t = alt;
-    for _ in 0..16 {
+    let mut seen = BTreeSet::new();
+    while seen.insert(t.0) {
         match spec.exprs[t.0 as usize] {
             GExpr::RuleRef(s) => match index.lookup(s) {
                 Some(r) => t = spec.rules[r].body,

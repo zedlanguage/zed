@@ -110,17 +110,20 @@ fn unfold_linker_tokens<'a>(args: &'a [String]) -> Result<Vec<(&'a str, &'a str)
     Ok(out)
 }
 
-fn strip_linker_path_prefixes(mut raw: &str) -> &str {
+fn strip_linker_path_prefixes(mut raw: &str) -> (&str, bool) {
+    let mut stripped_sysroot = false;
     loop {
-        if let Some(rest) = raw
-            .strip_prefix(':')
-            .or_else(|| raw.strip_prefix('='))
+        if let Some(rest) = raw.strip_prefix(':') {
+            raw = rest;
+        } else if let Some(rest) = raw
+            .strip_prefix('=')
             .or_else(|| raw.strip_prefix("$SYSROOT"))
             .or_else(|| raw.strip_prefix("${SYSROOT}"))
         {
+            stripped_sysroot = true;
             raw = rest;
         } else {
-            return raw;
+            return (raw, stripped_sysroot);
         }
     }
 }
@@ -135,17 +138,17 @@ fn audit_pending_value(kind: ValueKind, val: &str, full_arg: &str) -> Result<(),
                     reason: "linker response file `@...` forbidden in sealed link plan",
                 });
             }
-            let cleaned = strip_linker_path_prefixes(val);
-            if cleaned.is_empty() {
+            if kind == ValueKind::InterpPath && !val.starts_with('/') {
                 return Err(FfiCallError::HostPathLeak {
                     arg: full_arg.to_owned(),
-                    reason: "empty linker path flag value forbidden",
+                    reason: "relative or prefixed dynamic linker interpreter path forbidden in sealed link plan",
                 });
             }
-            if kind == ValueKind::InterpPath && !cleaned.starts_with('/') {
+            let (cleaned, stripped_sysroot) = strip_linker_path_prefixes(val);
+            if cleaned.is_empty() || (stripped_sysroot && !cleaned.starts_with('/')) {
                 return Err(FfiCallError::HostPathLeak {
                     arg: full_arg.to_owned(),
-                    reason: "relative dynamic linker interpreter path forbidden in sealed link plan",
+                    reason: "empty or relative sysroot-prefixed linker path value forbidden",
                 });
             }
             check_host_path_token(cleaned, full_arg)?;
@@ -156,44 +159,16 @@ fn audit_pending_value(kind: ValueKind, val: &str, full_arg: &str) -> Result<(),
     }
 }
 
-const INTERP_VALUE_FLAGS: &[&str] = &["-dynamic-linker", "--dynamic-linker", "-I"];
+const INTERP_VALUE_FLAGS: &str = "-dynamic-linker --dynamic-linker -I";
 
-const PATH_VALUE_FLAGS: &[&str] = &[
-    "-L",
-    "--library-path",
-    "-l",
-    "--library",
-    "--sysroot",
-    "-isysroot",
-    "-syslibroot",
-    "-B",
-    "-F",
-    "-T",
-    "--script",
-    "--version-script",
-    "--dynamic-list",
-    "-o",
-    "--output",
-    "-h",
-    "-soname",
-    "--soname",
-    "-f",
-    "--auxiliary",
-    "-P",
-    "--audit",
-    "-c",
-    "--mri-script",
-];
+const PATH_VALUE_FLAGS: &str = concat!(
+    "-L --library-path -l --library --sysroot -isysroot -syslibroot -B -F -T ",
+    "--script --version-script --dynamic-list -o --output -h -soname --soname ",
+    "-f --auxiliary -P --audit --depaudit --filter -c --mri-script",
+);
 
-const RPATH_VALUE_FLAGS: &[&str] = &[
-    "-rpath",
-    "--rpath",
-    "-R",
-    "-just-symbols",
-    "--just-symbols",
-    "-rpath-link",
-    "--rpath-link",
-];
+const RPATH_VALUE_FLAGS: &str =
+    "-rpath --rpath -R -just-symbols --just-symbols -rpath-link --rpath-link";
 
 const JOINED_PATH_PREFIXES: &[&str] = &[
     "-isysroot",
@@ -208,6 +183,59 @@ const JOINED_PATH_PREFIXES: &[&str] = &[
     "-P",
     "-c",
 ];
+
+fn in_words(words: &str, tok: &str) -> bool {
+    words.split(' ').any(|w| w == tok)
+}
+
+fn classify_flag(flag: &str) -> Option<ValueKind> {
+    if in_words(INTERP_VALUE_FLAGS, flag) {
+        return Some(ValueKind::InterpPath);
+    }
+    if in_words(RPATH_VALUE_FLAGS, flag) {
+        return Some(ValueKind::RpathList);
+    }
+    if in_words(PATH_VALUE_FLAGS, flag) {
+        return Some(ValueKind::Path);
+    }
+    if let Some(stem) = flag.strip_prefix("--")
+        && stem.len() >= 2
+    {
+        return classify_long_stem(stem, true);
+    }
+    if let Some(stem) = flag.strip_prefix('-')
+        && !flag.starts_with("--")
+        && stem.len() >= 3
+    {
+        return classify_long_stem(stem, false);
+    }
+    None
+}
+
+fn classify_long_stem(stem: &str, double_dash: bool) -> Option<ValueKind> {
+    if "dynamic-linker".starts_with(stem) {
+        return Some(ValueKind::InterpPath);
+    }
+    if "rpath rpath-link just-symbols"
+        .split(' ')
+        .any(|f| f.starts_with(stem))
+    {
+        return Some(ValueKind::RpathList);
+    }
+    const SINGLE_PATH: &str = "soname isysroot syslibroot";
+    const DOUBLE_PATH: &str = concat!(
+        "library-path library sysroot script version-script dynamic-list ",
+        "output soname auxiliary audit depaudit filter mri-script",
+    );
+    let list = if double_dash {
+        DOUBLE_PATH
+    } else {
+        SINGLE_PATH
+    };
+    list.split(' ')
+        .any(|f| f.starts_with(stem))
+        .then_some(ValueKind::Path)
+}
 
 fn audit_single_token<'a>(
     tok: &'a str,
@@ -224,16 +252,8 @@ fn audit_single_token<'a>(
         *pending = Some((ValueKind::YDirList, full_arg));
         return Ok(());
     }
-    if INTERP_VALUE_FLAGS.contains(&tok) {
-        *pending = Some((ValueKind::InterpPath, full_arg));
-        return Ok(());
-    }
-    if PATH_VALUE_FLAGS.contains(&tok) {
-        *pending = Some((ValueKind::Path, full_arg));
-        return Ok(());
-    }
-    if RPATH_VALUE_FLAGS.contains(&tok) {
-        *pending = Some((ValueKind::RpathList, full_arg));
+    if let Some(kind) = classify_flag(tok) {
+        *pending = Some((kind, full_arg));
         return Ok(());
     }
     if let Some(rest) = tok.strip_prefix("-R") {
@@ -258,13 +278,13 @@ fn audit_single_token<'a>(
             });
         }
         if !flag.contains(['/', '\\', ':']) {
-            if INTERP_VALUE_FLAGS.contains(&flag) {
-                return audit_pending_value(ValueKind::InterpPath, val, full_arg);
-            }
-            if RPATH_VALUE_FLAGS.contains(&flag) {
-                return audit_rpath_list(val, full_arg);
-            }
-            return audit_pending_value(ValueKind::Path, val, full_arg);
+            return match classify_flag(flag) {
+                Some(ValueKind::InterpPath) => {
+                    audit_pending_value(ValueKind::InterpPath, val, full_arg)
+                }
+                Some(ValueKind::RpathList) => audit_rpath_list(val, full_arg),
+                _ => audit_pending_value(ValueKind::Path, val, full_arg),
+            };
         }
     }
     check_host_path_token(tok, full_arg)?;
@@ -375,11 +395,13 @@ pub(super) fn audit_rpath_list(raw: &str, full_arg: &str) -> Result<(), FfiCallE
 }
 
 pub(super) fn check_host_path_token(path: &str, full_arg: &str) -> Result<(), FfiCallError> {
-    let cleaned = strip_linker_path_prefixes(path);
-    if !path.is_empty() && (cleaned.is_empty() || cleaned == "/") {
+    let (cleaned, stripped_sysroot) = strip_linker_path_prefixes(path);
+    if !path.is_empty()
+        && (cleaned.is_empty() || cleaned == "/" || (stripped_sysroot && !cleaned.starts_with('/')))
+    {
         return Err(FfiCallError::HostPathLeak {
             arg: full_arg.to_owned(),
-            reason: "empty or root-only sysroot-prefixed linker path forbidden",
+            reason: "empty, root-only, or relative sysroot-prefixed linker path forbidden",
         });
     }
     if cleaned.contains('\\') {
@@ -427,7 +449,7 @@ fn has_dotdot_segment(path: &str) -> bool {
 }
 
 fn check_no_control_bytes(raw: &str, full_arg: &str) -> Result<(), FfiCallError> {
-    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if raw.chars().any(char::is_control) {
         return Err(FfiCallError::HostPathLeak {
             arg: full_arg.to_owned(),
             reason: "control character forbidden in linker argument or rpath",
@@ -438,23 +460,23 @@ fn check_no_control_bytes(raw: &str, full_arg: &str) -> Result<(), FfiCallError>
 
 fn contains_windows_drive_path(raw: &str) -> bool {
     let bytes = raw.as_bytes();
-    if bytes.len() < 3 {
+    if bytes.len() < 2 {
         return false;
     }
-    for i in 0..=(bytes.len() - 3) {
+    for i in 0..=(bytes.len() - 2) {
         if bytes[i].is_ascii_alphabetic() && bytes[i + 1] == b':' {
-            if bytes[i + 2] == b'\\' {
+            let next = bytes.get(i + 2).copied();
+            if next == Some(b'\\') {
                 return true;
             }
             let at_boundary = i == 0 || bytes[i - 1] == b':';
-            if bytes[i + 2] == b'/' {
-                let joined_flag_drive = !raw[..i].contains(['/', ':'])
-                    && !raw.starts_with("$ORIGIN:")
-                    && !raw.starts_with("${ORIGIN}:");
-                if at_boundary || joined_flag_drive {
-                    return true;
-                }
-            } else if at_boundary {
+            let joined_flag_drive =
+                i >= 2 && raw.starts_with('-') && !raw[..i].contains(['/', ':']);
+            let non_origin_slash = next == Some(b'/')
+                && !raw[..i].contains(['/', ':'])
+                && !raw.starts_with("$ORIGIN:")
+                && !raw.starts_with("${ORIGIN}:");
+            if at_boundary || joined_flag_drive || non_origin_slash {
                 return true;
             }
         }

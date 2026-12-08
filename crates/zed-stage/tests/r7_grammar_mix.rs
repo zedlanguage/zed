@@ -394,3 +394,28 @@ fn assert_const_types_match(module: &ZirModule, expect_float_consts: bool) -> Te
     }
     Ok(())
 }
+
+#[test]
+fn u4_r6_binary_signed_endian_at_offset_and_bitfield_lowering() -> TestRes {
+    let src = r#"
+        struct BinCov grammar {
+            t8: i8 with at(0)
+            p1: (u8 | u16 with endian(#big)) with tagged(t8, 1, 2)
+            n16: i16 with endian(#little)
+            arr1: u8* with length(n16)
+            n32: u32 with endian(#big)
+            arr2: u8* with length(n32)
+            ti32: i32 with endian(#little)
+            p2: (u8 | u16 with endian(#big)) with tagged(ti32, 1, 2)
+            n64: u64 with endian(#big)
+            arr3: u8* with length(n64)
+            hi: u8 with bits(4) with bitorder(#msb)
+            lo: u8 with bits(4) with bitorder(#msb)
+        }
+    "#;
+    let plan = stage_user_grammar_source(src, StageLimits::default())?;
+    assert_eq!(plan.mode, GrammarMode::Binary);
+    validate_module(&plan.parser_zir)?;
+    validate_module(&plan.printer_zir)?;
+    Ok(())
+}

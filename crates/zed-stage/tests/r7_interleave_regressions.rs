@@ -546,3 +546,64 @@ fn u2_r5_canonical_reversed_def_id_kills_m5_and_iter_fanin() -> TestRes {
     }
     Ok(())
 }
+
+#[test]
+fn u5_r6_stale_check_batch_item_promoted_to_pe_is_not_committed_as_check() -> TestRes {
+    let sp = Span::synthetic();
+    let mut dag = CompileDag::new();
+    let req = dag.add_node(
+        CompileNodeKind::CheckDecl {
+            decl: DeclId(0),
+            def: Some(DefId(1)),
+        },
+        "req",
+        sp,
+    );
+    let ext = dag.add_node(
+        CompileNodeKind::CheckDecl {
+            decl: DeclId(1),
+            def: Some(DefId(10)),
+        },
+        "ext",
+        sp,
+    );
+    let c = dag.add_node(
+        CompileNodeKind::CheckDecl {
+            decl: DeclId(2),
+            def: Some(DefId(11)),
+        },
+        "c",
+        sp,
+    );
+    dag.add_edge(ext, c, EdgeKind::HardDep);
+    let mut sched = InterleaveDagScheduler::new(&dag, None, StageLimits::default());
+    let req_yielded = AtomicUsize::new(0);
+    let mut exec = SimpleExec {
+        on_pe: Box::new(move |id| {
+            let v = if id == ext { 7 } else { 42 };
+            InterleaveOutcome::SettledStatic(ConstVal::Int(Int::from(v)))
+        }),
+        on_chk: Box::new(move |id| {
+            if id == req && req_yielded.fetch_add(1, Ordering::Relaxed) == 0 {
+                return InterleaveOutcome::YieldDynamicDemand {
+                    demands: vec![DynamicDemandReq::demand_pe(c)],
+                };
+            }
+            InterleaveOutcome::SettledDynamic
+        }),
+    };
+    let metrics = sched.run(&mut dag, &mut exec, &SerialConeRunner)?;
+    assert_eq!(metrics.base.pe_executions[ext.index()], 1);
+    assert_eq!(metrics.base.check_executions[ext.index()], 0);
+    assert_eq!(metrics.base.pe_executions[c.index()], 1);
+    assert_eq!(
+        sched.status(ext),
+        Some(&NodeStatus::FinalStatic(ConstVal::Int(Int::from(7))))
+    );
+    assert_eq!(
+        sched.status(c),
+        Some(&NodeStatus::FinalStatic(ConstVal::Int(Int::from(42))))
+    );
+    assert_eq!(sched.status(req), Some(&NodeStatus::FinalDynamic));
+    Ok(())
+}

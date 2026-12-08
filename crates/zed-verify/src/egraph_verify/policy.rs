@@ -11,12 +11,16 @@ use super::types::{CertLawFlags, CertRewriteSafety, CertRuleGuard};
 
 /// Internal caller-bound carrier-sort constraints derived from ZIR module
 /// signatures during `verify_egraph_cert_with_trace_order`.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct BoundSorts {
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BoundSorts<'a> {
     /// Required `(arg_sorts, ret_sort)` for bound `CertNode::Op { tag, args }` nodes.
-    pub(crate) op_sigs: FastHashMap<u32, (Vec<CertSort>, CertSort)>,
+    pub(crate) op_sigs: Option<&'a FastHashMap<u32, (Vec<CertSort>, CertSort)>>,
     /// Required carrier sort for `cert.initial_root` and `cert.final_root`.
     pub(crate) root_sort: Option<CertSort>,
+    /// Caller-mandated parameter carrier sorts `(0..param_sorts.len())`.
+    pub(crate) param_sorts: &'a [CertSort],
+    /// Number of leading `@cryptosafe` secret parameter indices (`0..cryptosafe_param_count`).
+    pub(crate) cryptosafe_param_count: u32,
 }
 
 /// Pattern node inside a caller-authorized [`VerifiedCustomRule`].

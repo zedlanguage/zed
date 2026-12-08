@@ -276,7 +276,7 @@ impl<'a> DisjointCtx<'a> {
                     return false;
                 }
                 let (first, nullable) = self.tail_first(tail);
-                return !nullable && !first.contains_byte(rem);
+                return !nullable && !first.may_match_utf8_lead_byte(rem);
             }
             let bal = allow_balanced && k > 0 && k + 1 < sa.len() && k + 1 < sb.len();
             if self.same_det_atom(ea, eb, (&sa[k + 1..], &sb[k + 1..]), ws, bal) {

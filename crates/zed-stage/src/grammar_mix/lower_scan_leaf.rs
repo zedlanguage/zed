@@ -11,11 +11,25 @@ use zed_zir::{ConstVal, EdgeFact, ParamSpec, PrimOp, RegionId, RegionKind, Value
 use crate::grammar_mix::lower::BYTES_PER_ZIR_NODE;
 use crate::grammar_mix::lower_emit::ZirEmitter;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct ScanEnv {
     pub(super) input: ValueId,
     pub(super) len: ValueId,
     pub(super) depth: ValueId,
+    pub(super) scc_start: Option<ValueId>,
+    pub(super) scc_bests: Vec<ValueId>,
+}
+
+impl ScanEnv {
+    pub(super) fn plain(input: ValueId, len: ValueId, depth: ValueId) -> Self {
+        Self {
+            input,
+            len,
+            depth,
+            scc_start: None,
+            scc_bests: Vec::new(),
+        }
+    }
 }
 
 pub(super) fn int_fact() -> EdgeFact {
@@ -46,7 +60,7 @@ pub(super) fn nth_or(vs: &[ValueId], idx: usize, def: ValueId) -> ValueId {
 pub(super) fn emit_match_bytes(
     em: &mut ZirEmitter<'_>,
     rid: RegionId,
-    env: ScanEnv,
+    env: &ScanEnv,
     pos: ValueId,
     bytes: &[u8],
 ) -> ValueId {
@@ -102,7 +116,7 @@ pub(super) fn emit_match_bytes(
 pub(super) fn emit_match_char_class(
     em: &mut ZirEmitter<'_>,
     rid: RegionId,
-    env: ScanEnv,
+    env: &ScanEnv,
     pos: ValueId,
     cc: CharClass,
 ) -> ValueId {
@@ -151,7 +165,7 @@ pub(super) fn emit_match_scalar(
     em: &mut ZirEmitter<'_>,
     mode: GrammarMode,
     rid: RegionId,
-    env: ScanEnv,
+    env: &ScanEnv,
     pos: ValueId,
     sc: ScalarType,
 ) -> ValueId {
@@ -163,14 +177,16 @@ pub(super) fn emit_match_scalar(
         ScalarType::Bool => {
             let t = emit_match_bytes(em, rid, env, pos, b"true");
             emit_choice_step(em, rid, env, t, pos, |em, br, b_env, saved| {
-                emit_match_bytes(em, br, b_env, saved, b"false")
+                emit_match_bytes(em, br, &b_env, saved, b"false")
             })
         }
         ScalarType::F64 | ScalarType::F32 => {
             let after_int = emit_scan_text_int(em, rid, env, pos);
             emit_guarded_pos(em, rid, env, after_int, |em, br, b_env, bp| {
-                let dot = emit_match_bytes(em, br, b_env, bp, b".");
-                let frac = emit_guarded_pos(em, br, b_env, dot, emit_scan_digits_one_plus);
+                let dot = emit_match_bytes(em, br, &b_env, bp, b".");
+                let frac = emit_guarded_pos(em, br, &b_env, dot, |em, r, e, p| {
+                    emit_scan_digits_one_plus(em, r, &e, p)
+                });
                 let z = emit_i(em, br, 0);
                 let ok = em.emit_prim(br, PrimOp::Ge, &[frac, z], bool_fact(), Span::synthetic());
                 emit_select_int(em, br, ok, bp, frac)
@@ -183,7 +199,7 @@ pub(super) fn emit_match_scalar(
 fn emit_scan_text_int(
     em: &mut ZirEmitter<'_>,
     rid: RegionId,
-    env: ScanEnv,
+    env: &ScanEnv,
     pos: ValueId,
 ) -> ValueId {
     let minus = emit_match_bytes(em, rid, env, pos, b"-");
@@ -196,19 +212,19 @@ fn emit_scan_text_int(
 fn emit_scan_digits_one_plus(
     em: &mut ZirEmitter<'_>,
     rid: RegionId,
-    env: ScanEnv,
+    env: &ScanEnv,
     pos: ValueId,
 ) -> ValueId {
     let first = emit_match_char_class(em, rid, env, pos, CharClass::Digit);
     emit_guarded_pos(em, rid, env, first, |em, br, b_env, bp| {
-        emit_char_class_loop(em, br, b_env, bp, CharClass::Digit)
+        emit_char_class_loop(em, br, &b_env, bp, CharClass::Digit)
     })
 }
 
 pub(super) fn emit_skip_ws(
     em: &mut ZirEmitter<'_>,
     rid: RegionId,
-    env: ScanEnv,
+    env: &ScanEnv,
     pos: ValueId,
 ) -> ValueId {
     emit_char_class_loop(em, rid, env, pos, CharClass::Space)
@@ -217,7 +233,7 @@ pub(super) fn emit_skip_ws(
 fn emit_char_class_loop(
     em: &mut ZirEmitter<'_>,
     rid: RegionId,
-    env: ScanEnv,
+    env: &ScanEnv,
     pos: ValueId,
     cc: CharClass,
 ) -> ValueId {
@@ -233,12 +249,8 @@ fn emit_char_class_loop(
         nth_or(&tp, 1, env.len),
         nth_or(&tp, 2, pos),
     );
-    let t_env = ScanEnv {
-        input: ti,
-        len: tl,
-        depth: env.depth,
-    };
-    let next = emit_match_char_class(em, tbody, t_env, tpos, cc);
+    let t_env = ScanEnv::plain(ti, tl, env.depth);
+    let next = emit_match_char_class(em, tbody, &t_env, tpos, cc);
     let cont = em.emit_prim(tbody, PrimOp::Gt, &[next, tpos], bool_fact(), sp);
     let upd = emit_select_int(em, tbody, cont, tpos, next);
     em.set_results(tbody, &[cont, ti, tl, upd]);
@@ -255,7 +267,7 @@ fn emit_char_class_loop(
 pub(super) fn emit_scan_terminated(
     em: &mut ZirEmitter<'_>,
     rid: RegionId,
-    env: ScanEnv,
+    env: &ScanEnv,
     pos: ValueId,
     sentinel: u8,
 ) -> ValueId {
@@ -324,7 +336,7 @@ pub(super) fn emit_scan_terminated(
 pub(super) fn emit_advance_fixed_bytes(
     em: &mut ZirEmitter<'_>,
     rid: RegionId,
-    env: ScanEnv,
+    env: &ScanEnv,
     pos: ValueId,
     width: i64,
 ) -> ValueId {
@@ -353,7 +365,7 @@ pub(super) fn emit_check_at_offset(
 pub(super) fn emit_guarded_pos<F>(
     em: &mut ZirEmitter<'_>,
     rid: RegionId,
-    env: ScanEnv,
+    env: &ScanEnv,
     pos: ValueId,
     body_fn: F,
 ) -> ValueId
@@ -374,11 +386,11 @@ where
     em.set_results(br_fail, &[neg1]);
 
     let (br_ok, bp) = em.create_region(RegionKind::GammaBranch, &ps);
-    let b_env = ScanEnv {
-        input: nth_or(&bp, 0, env.input),
-        len: nth_or(&bp, 1, env.len),
-        depth: nth_or(&bp, 2, env.depth),
-    };
+    let b_env = ScanEnv::plain(
+        nth_or(&bp, 0, env.input),
+        nth_or(&bp, 1, env.len),
+        nth_or(&bp, 2, env.depth),
+    );
     let next = body_fn(em, br_ok, b_env, nth_or(&bp, 3, pos));
     em.set_results(br_ok, &[next]);
     let g = em.emit_gamma(
@@ -432,14 +444,11 @@ fn emit_is_alpha(em: &mut ZirEmitter<'_>, rid: RegionId, b: ValueId) -> ValueId 
 
 fn emit_is_space(em: &mut ZirEmitter<'_>, rid: RegionId, b: ValueId) -> ValueId {
     let sp = Span::synthetic();
-    let s32 = emit_i(em, rid, 32);
-    let s9 = emit_i(em, rid, 9);
-    let s13 = emit_i(em, rid, 13);
-    let s10 = emit_i(em, rid, 10);
-    let e0 = em.emit_prim(rid, PrimOp::Eq, &[b, s32], bool_fact(), sp);
-    let e1 = em.emit_prim(rid, PrimOp::Eq, &[b, s9], bool_fact(), sp);
-    let e2 = em.emit_prim(rid, PrimOp::Eq, &[b, s13], bool_fact(), sp);
-    let e3 = em.emit_prim(rid, PrimOp::Eq, &[b, s10], bool_fact(), sp);
+    let eq = |em: &mut ZirEmitter<'_>, c: i64| {
+        let cv = emit_i(em, rid, c);
+        em.emit_prim(rid, PrimOp::Eq, &[b, cv], bool_fact(), sp)
+    };
+    let (e0, e1, e2, e3) = (eq(em, 32), eq(em, 9), eq(em, 13), eq(em, 10));
     let o0 = em.emit_prim(rid, PrimOp::Or, &[e0, e1], bool_fact(), sp);
     let o1 = em.emit_prim(rid, PrimOp::Or, &[e2, e3], bool_fact(), sp);
     em.emit_prim(rid, PrimOp::Or, &[o0, o1], bool_fact(), sp)
@@ -449,7 +458,7 @@ fn emit_is_space(em: &mut ZirEmitter<'_>, rid: RegionId, b: ValueId) -> ValueId 
 pub(super) fn emit_choice_step<F>(
     em: &mut ZirEmitter<'_>,
     rid: RegionId,
-    env: ScanEnv,
+    env: &ScanEnv,
     cur_best: ValueId,
     saved_pos: ValueId,
     try_next: F,
@@ -470,11 +479,11 @@ where
     let (br_keep, bp_keep) = em.create_region(RegionKind::GammaBranch, &ps);
     em.set_results(br_keep, &[nth_or(&bp_keep, 3, cur_best)]);
     let (br_try, bp_try) = em.create_region(RegionKind::GammaBranch, &ps);
-    let b_env = ScanEnv {
-        input: nth_or(&bp_try, 0, env.input),
-        len: nth_or(&bp_try, 1, env.len),
-        depth: nth_or(&bp_try, 2, env.depth),
-    };
+    let b_env = ScanEnv::plain(
+        nth_or(&bp_try, 0, env.input),
+        nth_or(&bp_try, 1, env.len),
+        nth_or(&bp_try, 2, env.depth),
+    );
     let next_best = try_next(em, br_try, b_env, nth_or(&bp_try, 4, saved_pos));
     em.set_results(br_try, &[next_best]);
     em.charge(2, BYTES_PER_ZIR_NODE * 2);

@@ -60,6 +60,15 @@ fn rejects_all_banned_prose_terms_in_comments_docs_strings_and_test_titles() {
             4,
             "milestone gate",
         ),
+        ("// Carbon finding\nfn f() {}\n", 1, "AI model name"),
+        ("// Fable audit note\nfn f() {}\n", 1, "AI model name"),
+        ("// Astra review\nfn f() {}\n", 1, "AI model name"),
+        ("// Claude / Opus / Sonnet\nfn f() {}\n", 1, "AI model name"),
+        (
+            "// Codex / OpenAI / Anthropic / Gemini\nfn f() {}\n",
+            1,
+            "AI model name",
+        ),
     ] {
         assert_eq!(
             find_banned_prose(src),

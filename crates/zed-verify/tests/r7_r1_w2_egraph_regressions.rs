@@ -819,8 +819,17 @@ fn u07_sort_analysis_totality_and_trace_bind_coverage() -> TestRes {
                 )?
                 .1;
             for op in [PrimOp::Ne, PrimOp::Lt, PrimOp::Le, PrimOp::Gt, PrimOp::Ge] {
-                cmp = b
+                let next = b
                     .emit_prim(r_int, op, &[iv, c2], EdgeFact::typed(ZirType::Bool), sp)?
+                    .1;
+                cmp = b
+                    .emit_prim(
+                        r_int,
+                        PrimOp::And,
+                        &[cmp, next],
+                        EdgeFact::typed(ZirType::Bool),
+                        sp,
+                    )?
                     .1;
             }
             b.set_region_results(r_int, &[cmp])?;

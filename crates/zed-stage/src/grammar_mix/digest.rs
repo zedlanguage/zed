@@ -8,8 +8,16 @@ use zed_syntax::user_grammar::{
     BitOrder, CharClass, Endianness, GExpr, GExprId, GrammarFacet, GrammarMode, RepeatKind,
     RuleKind, ScalarType, UserGrammarSpec,
 };
+use zed_zir::{ApplyTarget, EdgeFact, FuncId, ParamSpec, PrimOp, RegionId, RegionKind, ValueId};
 
 use crate::grammar_mix::DOM_USER_GRAMMAR_PLAN;
+use crate::grammar_mix::lower::BYTES_PER_ZIR_NODE;
+use crate::grammar_mix::lower_emit::ZirEmitter;
+use crate::grammar_mix::lower_scan_leaf::{
+    ScanEnv, bool_fact, bytes_fact, emit_i, emit_select_int, int_fact, nth_or,
+};
+
+pub(super) const SCAN_PACK_BASE: i64 = 1i64 << 28;
 
 const TAG_RULE: u8 = 0x11;
 const TAG_CHOICE: u8 = 0x21;
@@ -254,4 +262,228 @@ fn hash_facet(spec: &UserGrammarSpec, facet: &GrammarFacet, h: &mut Hasher) {
             h.write_str(spec.sym_str(*w));
         }
     }
+}
+
+pub(super) fn push_env_ins(env: &ScanEnv, ins: &mut Vec<ValueId>) {
+    ins.extend([env.input, env.len, env.depth]);
+    if let Some(spos) = env.scc_start {
+        ins.push(spos);
+        ins.extend_from_slice(&env.scc_bests);
+    }
+}
+
+pub(super) fn env_params_and_ins(
+    env: &ScanEnv,
+    extra: &[ValueId],
+) -> (Vec<ParamSpec>, Vec<ValueId>) {
+    let mut ins = Vec::new();
+    push_env_ins(env, &mut ins);
+    ins.extend_from_slice(extra);
+    let mut ps = Vec::with_capacity(ins.len());
+    ps.push(ParamSpec::new(bytes_fact()));
+    for _ in 1..ins.len() {
+        ps.push(ParamSpec::new(int_fact()));
+    }
+    (ps, ins)
+}
+
+pub(super) fn env_from_params(template: &ScanEnv, bp: &[ValueId]) -> (ScanEnv, usize) {
+    let mut env = ScanEnv::plain(
+        nth_or(bp, 0, template.input),
+        nth_or(bp, 1, template.len),
+        nth_or(bp, 2, template.depth),
+    );
+    let mut off = 3;
+    if let Some(spos) = template.scc_start {
+        env.scc_start = Some(nth_or(bp, off, spos));
+        off += 1;
+        env.scc_bests = template
+            .scc_bests
+            .iter()
+            .enumerate()
+            .map(|(j, &def)| nth_or(bp, off + j, def))
+            .collect();
+        off += template.scc_bests.len();
+    }
+    (env, off)
+}
+
+pub(super) fn env_facts(env: &ScanEnv, extra_ints: usize) -> Vec<EdgeFact> {
+    let total = 2 + usize::from(env.scc_start.is_some()) + env.scc_bests.len() + extra_ints;
+    let mut out = Vec::with_capacity(1 + total);
+    out.push(bytes_fact());
+    out.resize(1 + total, int_fact());
+    out
+}
+
+pub(super) fn emit_max_int(
+    em: &mut ZirEmitter<'_>,
+    rid: RegionId,
+    a: ValueId,
+    b: ValueId,
+) -> ValueId {
+    let gt = em.emit_prim(
+        rid,
+        PrimOp::Gt,
+        &[b, a],
+        bool_fact(),
+        zed_span::Span::synthetic(),
+    );
+    emit_select_int(em, rid, gt, a, b)
+}
+
+pub(super) fn finish_leaf_far(
+    em: &mut ZirEmitter<'_>,
+    rid: RegionId,
+    pos: ValueId,
+    far: ValueId,
+    next: ValueId,
+) -> (ValueId, ValueId) {
+    let zero = emit_i(em, rid, 0);
+    let ok = em.emit_prim(
+        rid,
+        PrimOp::Ge,
+        &[next, zero],
+        bool_fact(),
+        zed_span::Span::synthetic(),
+    );
+    let bumped = emit_max_int(em, rid, far, pos);
+    let out_far = emit_select_int(em, rid, ok, bumped, far);
+    (next, out_far)
+}
+
+pub(super) fn emit_pack_pos_far(
+    em: &mut ZirEmitter<'_>,
+    rid: RegionId,
+    pos: ValueId,
+    far: ValueId,
+) -> ValueId {
+    let sp = zed_span::Span::synthetic();
+    let one = emit_i(em, rid, 1);
+    let base = emit_i(em, rid, SCAN_PACK_BASE);
+    let enc = em.emit_prim(rid, PrimOp::Add, &[pos, one], int_fact(), sp);
+    let hi = em.emit_prim(rid, PrimOp::Mul, &[enc, base], int_fact(), sp);
+    em.emit_prim(rid, PrimOp::Add, &[hi, far], int_fact(), sp)
+}
+
+pub(super) fn emit_unpack_pos_far(
+    em: &mut ZirEmitter<'_>,
+    rid: RegionId,
+    packed: ValueId,
+) -> (ValueId, ValueId) {
+    let sp = zed_span::Span::synthetic();
+    let one = emit_i(em, rid, 1);
+    let base = emit_i(em, rid, SCAN_PACK_BASE);
+    let enc = em.emit_prim(rid, PrimOp::Div, &[packed, base], int_fact(), sp);
+    let pos = em.emit_prim(rid, PrimOp::Sub, &[enc, one], int_fact(), sp);
+    let far = em.emit_prim(rid, PrimOp::Mod, &[packed, base], int_fact(), sp);
+    (pos, far)
+}
+
+/// Counts UTF-8 Unicode scalar values in `input[0..byte_pos]` (exact parity
+/// with `byte_to_codepoint_offset` for `#syntaxError(pos)`).
+pub(super) fn emit_utf8_cp_offset(
+    em: &mut ZirEmitter<'_>,
+    rid: RegionId,
+    input: ValueId,
+    byte_pos: ValueId,
+) -> ValueId {
+    let sp = zed_span::Span::synthetic();
+    let zero = emit_i(em, rid, 0);
+    let pos_gt0 = em.emit_prim(rid, PrimOp::Gt, &[byte_pos, zero], bool_fact(), sp);
+    let ps = [ParamSpec::new(bytes_fact()), ParamSpec::new(int_fact())];
+    let (br_z, _) = em.create_region(RegionKind::GammaBranch, &ps);
+    let z_out = emit_i(em, br_z, 0);
+    em.set_results(br_z, &[z_out]);
+    let (br_nz, bp) = em.create_region(RegionKind::GammaBranch, &ps);
+    let (b_in, b_lim) = (nth_or(&bp, 0, input), nth_or(&bp, 1, byte_pos));
+    let t_ps = [
+        ParamSpec::new(bytes_fact()),
+        ParamSpec::new(int_fact()),
+        ParamSpec::new(int_fact()),
+        ParamSpec::new(int_fact()),
+    ];
+    let (tbody, tp) = em.create_region(RegionKind::ThetaBody, &t_ps);
+    let (ti, tlim, tidx, tcp) = (
+        nth_or(&tp, 0, b_in),
+        nth_or(&tp, 1, b_lim),
+        nth_or(&tp, 2, zero),
+        nth_or(&tp, 3, zero),
+    );
+    let b = em.emit_prim(tbody, PrimOp::BytesGet, &[ti, tidx], int_fact(), sp);
+    let c128 = emit_i(em, tbody, 128);
+    let c192 = emit_i(em, tbody, 192);
+    let lt128 = em.emit_prim(tbody, PrimOp::Lt, &[b, c128], bool_fact(), sp);
+    let ge192 = em.emit_prim(tbody, PrimOp::Ge, &[b, c192], bool_fact(), sp);
+    let is_lead = em.emit_prim(tbody, PrimOp::Or, &[lt128, ge192], bool_fact(), sp);
+    let one = emit_i(em, tbody, 1);
+    let cp_plus = em.emit_prim(tbody, PrimOp::Add, &[tcp, one], int_fact(), sp);
+    let next_cp = emit_select_int(em, tbody, is_lead, tcp, cp_plus);
+    let next_i = em.emit_prim(tbody, PrimOp::Add, &[tidx, one], int_fact(), sp);
+    let cont = em.emit_prim(tbody, PrimOp::Lt, &[next_i, tlim], bool_fact(), sp);
+    em.set_results(tbody, &[cont, ti, tlim, next_i, next_cp]);
+    let z_in = emit_i(em, br_nz, 0);
+    let t_outs = em.emit_theta(
+        br_nz,
+        tbody,
+        &[b_in, b_lim, z_in, z_in],
+        &[bytes_fact(), int_fact(), int_fact(), int_fact()],
+        sp,
+    );
+    em.set_results(br_nz, &[nth_or(&t_outs, 3, z_in)]);
+    let g = em.emit_gamma(
+        rid,
+        pos_gt0,
+        &[input, byte_pos],
+        &[br_z, br_nz],
+        &[int_fact()],
+        sp,
+    );
+    nth_or(&g, 0, zero)
+}
+
+pub(super) fn emit_direct_rule_call(
+    em: &mut ZirEmitter<'_>,
+    rid: RegionId,
+    input: ValueId,
+    depth: ValueId,
+    pos: ValueId,
+    far: ValueId,
+    target_fid: FuncId,
+) -> (ValueId, ValueId) {
+    let sp = zed_span::Span::synthetic();
+    let one = emit_i(em, rid, 1);
+    let next_depth = em.emit_prim(rid, PrimOp::Sub, &[depth, one], int_fact(), sp);
+    em.charge(2, BYTES_PER_ZIR_NODE * 2);
+    let outs = em.emit_apply(
+        rid,
+        ApplyTarget::Direct(target_fid),
+        &[input, pos, next_depth, far],
+        &[int_fact()],
+        sp,
+    );
+    emit_unpack_pos_far(em, rid, nth_or(&outs, 0, far))
+}
+
+pub(super) fn emit_lr_apply(
+    em: &mut ZirEmitter<'_>,
+    rid: RegionId,
+    env: &ScanEnv,
+    spos: ValueId,
+    far: ValueId,
+    lr_fid: FuncId,
+) -> (ValueId, ValueId) {
+    let sp = zed_span::Span::synthetic();
+    let one = emit_i(em, rid, 1);
+    let next_dep = em.emit_prim(rid, PrimOp::Sub, &[env.depth, one], int_fact(), sp);
+    let mut args = vec![
+        env.input,
+        env.len,
+        next_dep,
+        env.scc_start.unwrap_or(spos),
+        far,
+    ];
+    args.extend_from_slice(&env.scc_bests);
+    let outs = em.emit_apply(rid, ApplyTarget::Direct(lr_fid), &args, &[int_fact()], sp);
+    emit_unpack_pos_far(em, rid, nth_or(&outs, 0, far))
 }

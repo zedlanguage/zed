@@ -45,7 +45,7 @@ type TestRes = Result<(), Box<dyn Error>>;
 
 fn assert_linear_report(r: &ScalingReport) -> TestRes {
     eprintln!(
-        "{}: work={:.2}x ({}->{}) bytes={:?} ({}->{}) metric={:?}",
+        "{}: work={:.2}x ({}->{}) bytes={:?} ({}->{})",
         r.name,
         r.work_ratio,
         r.work_small,
@@ -53,7 +53,6 @@ fn assert_linear_report(r: &ScalingReport) -> TestRes {
         r.bytes_ratio,
         r.bytes_small,
         r.bytes_large,
-        r.metric,
     );
     r.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
     assert!(
@@ -275,24 +274,30 @@ fn build_o1_query_fixture(n: usize) -> Result<O1QueryFixture, Box<dyn Error>> {
     })
 }
 
-fn build_iter_dag(n: usize, mixed: bool) -> (CompileDag, ScalingDagExec) {
+fn build_iter_pool(n: usize, mixed: bool) -> RefCell<Vec<(CompileDag, ScalingDagExec)>> {
     let sp = Span::synthetic();
-    let mut dag = CompileDag::new();
-    for i in 0..n as u32 {
-        let s = dag.add_node(CompileNodeKind::Sig(DefId(i)), "s", sp);
-        if mixed {
-            let c = dag.add_node(chk_kind(i, i), "c", sp);
-            dag.add_edge(s, c, EdgeKind::HardDep);
-        }
-    }
-    let case = ScalingDagCase {
-        dag,
-        unit_ids: Vec::new(),
-        demand_pairs: Vec::new(),
-        guard_prunes: Vec::new(),
-    };
-    let ex = ScalingDagExec::from_case(&case);
-    (case.dag, ex)
+    RefCell::new(
+        (0..32)
+            .map(|_| {
+                let mut dag = CompileDag::new();
+                for i in 0..n as u32 {
+                    let s = dag.add_node(CompileNodeKind::Sig(DefId(i)), "s", sp);
+                    if mixed {
+                        let c = dag.add_node(chk_kind(i, i), "c", sp);
+                        dag.add_edge(s, c, EdgeKind::HardDep);
+                    }
+                }
+                let case = ScalingDagCase {
+                    dag,
+                    unit_ids: Vec::new(),
+                    demand_pairs: Vec::new(),
+                    guard_prunes: Vec::new(),
+                };
+                let ex = ScalingDagExec::from_case(&case);
+                (case.dag, ex)
+            })
+            .collect(),
+    )
 }
 
 fn build_fanin_pool(n: usize) -> RefCell<Vec<(ScalingDagCase, ScalingDagExec)>> {
@@ -326,22 +331,23 @@ fn run_iter_and_fanin_scaling() -> TestRes {
         ("interleave_acyclic_iterable_128_to_1024", false),
         ("interleave_sig_then_check_128_to_1024", true),
     ] {
+        let pool_empty = Cell::new(false);
         let rep = check_scaling(
             name,
             128,
             3,
-            |n| build_iter_dag(n, mixed),
-            |(dag, ex)| {
-                let mut d = dag.clone();
-                let mut e = ScalingDagExec {
-                    demand_target: ex.demand_target.clone(),
-                    guard_dead: ex.guard_dead.clone(),
-                    yielded: (0..dag.len()).map(|_| AtomicBool::new(false)).collect(),
+            |n| build_iter_pool(n, mixed),
+            |pool| {
+                let Some((mut d, mut e)) = pool.borrow_mut().pop() else {
+                    pool_empty.set(true);
+                    return None;
                 };
                 let mut s = InterleaveDagScheduler::new(&d, None, StageLimits::default());
-                black_box(s.run(&mut d, &mut e, &SerialConeRunner))
+                let m = s.run(&mut d, &mut e, &SerialConeRunner);
+                Some(black_box((d, e, s, m)))
             },
         )?;
+        assert!(!pool_empty.get(), "{name} pool exhausted");
         assert_linear_report(&rep)?;
     }
     let pool_empty = Cell::new(false);
@@ -357,97 +363,14 @@ fn run_iter_and_fanin_scaling() -> TestRes {
             };
             let mut s = InterleaveDagScheduler::new(&case.dag, None, StageLimits::default());
             let m = s.run(&mut case.dag, &mut ex, &SerialConeRunner);
-            Some(black_box((case, s, m)))
+            Some(black_box((case, ex, s, m)))
         },
     )?;
     assert!(!pool_empty.get(), "fanin DAG pool exhausted");
     assert_linear_report(&r_fan)
 }
 
-#[test]
-fn interleave_sched_pmu_scaling_and_negative_controls() -> TestRes {
-    let pool_empty = Cell::new(false);
-    let dag_report = check_scaling(
-        "interleave_dag_sched_64_to_512",
-        64,
-        3,
-        |n| {
-            let pool: Vec<(ScalingDagCase, ScalingDagExec)> = (0..32)
-                .map(|_| {
-                    let c = build_scaling_dag(n);
-                    let e = ScalingDagExec::from_case(&c);
-                    (c, e)
-                })
-                .collect();
-            RefCell::new(pool)
-        },
-        |pool| {
-            let Some((mut case, mut exec)) = pool.borrow_mut().pop() else {
-                pool_empty.set(true);
-                return None;
-            };
-            let mut sched = InterleaveDagScheduler::new(
-                &case.dag,
-                Some(&case.unit_ids),
-                StageLimits::default(),
-            );
-            let metrics = sched.run(&mut case.dag, &mut exec, &SerialConeRunner);
-            Some(black_box((case, exec, sched, metrics)))
-        },
-    )?;
-    assert!(!pool_empty.get(), "scaling DAG pool exhausted");
-    assert_linear_report(&dag_report)?;
-    run_iter_and_fanin_scaling()?;
-
-    // 2. Linear multi-layer Check <-> mix <-> Spec <-> FactWave + f::residual scan (`n = 16 -> 128`).
-    let unit_report = check_scaling(
-        "interleave_unit_multi_layer_16_to_128",
-        16,
-        3,
-        build_multi_layer_unit,
-        |unit| {
-            let cfg = InterleaveConfig::default();
-            let mut interner = Interner::new();
-            let mut cache = MixResidualCache::with_limits(cfg.limits);
-            let empty_ct = FastHashSet::default();
-            let out = interleave_unit_source(unit, cfg, &[], &empty_ct, &mut cache, &mut interner);
-            black_box((interner, cache, out))
-        },
-    )?;
-    assert_linear_report(&unit_report)?;
-
-    // 3. O(1) zero-allocation early-cutoff + MixResidualCache L1 peek (`n = 256 -> 2,048`).
-    let o1_report = check_scaling(
-        "interleave_o1_cutoff_and_l1_peek_256_to_2048",
-        256,
-        3,
-        |n| build_o1_query_fixture(n).ok(),
-        |opt_fix| {
-            let mut hits = 0u64;
-            if let Some(fix) = opt_fix.as_ref() {
-                for _ in 0..2_048 {
-                    if matches!(
-                        fix.fact_cache.check_early_cutoff(
-                            black_box(fix.probe.0),
-                            black_box(fix.probe.1),
-                            black_box(fix.probe.2),
-                        ),
-                        EarlyCutoffOutcome::ReuseUnchanged(_)
-                    ) {
-                        hits += 1;
-                    }
-                    if fix.mix_cache.peek_l1(black_box(&fix.probe.3)).is_some() {
-                        hits += 1;
-                    }
-                }
-            }
-            black_box(hits)
-        },
-    )?;
-    o1_report.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
-    o1_report.assert_bytes(BytesExpectation::ExpectZero)?;
-
-    // 4. 5-control negative block proving work-cap, ExpectZero, MustAllocate, Sublinear, and Linear fail.
+fn run_interleave_negative_controls(dag_report: &ScalingReport, o1_report: &ScalingReport) {
     let quad_err = check_scaling(
         "neg_ctrl_quadratic_interleave",
         64,
@@ -486,5 +409,91 @@ fn interleave_sched_pmu_scaling_and_negative_controls() -> TestRes {
             .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
             .is_err()
     );
+}
+
+fn run_o1_cutoff_report() -> Result<ScalingReport, Box<dyn Error>> {
+    let o1_report = check_scaling(
+        "interleave_o1_cutoff_and_l1_peek_256_to_2048",
+        256,
+        3,
+        |n| build_o1_query_fixture(n).ok(),
+        |opt_fix| {
+            let mut hits = 0u64;
+            if let Some(fix) = opt_fix.as_ref() {
+                for _ in 0..2_048 {
+                    let ok = fix.fact_cache.check_early_cutoff(
+                        black_box(fix.probe.0),
+                        black_box(fix.probe.1),
+                        black_box(fix.probe.2),
+                    );
+                    hits += u64::from(matches!(ok, EarlyCutoffOutcome::ReuseUnchanged(_)));
+                    hits += u64::from(fix.mix_cache.peek_l1(black_box(&fix.probe.3)).is_some());
+                }
+            }
+            black_box(hits)
+        },
+    )?;
+    o1_report.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
+    o1_report.assert_bytes(BytesExpectation::ExpectZero)?;
+    Ok(o1_report)
+}
+
+#[test]
+fn interleave_sched_pmu_scaling_and_negative_controls() -> TestRes {
+    let pool_empty = Cell::new(false);
+    let dag_report = check_scaling(
+        "interleave_dag_sched_64_to_512",
+        64,
+        3,
+        |n| {
+            let mk = |_| {
+                let c = build_scaling_dag(n);
+                let e = ScalingDagExec::from_case(&c);
+                (c, e)
+            };
+            RefCell::new((0..32).map(mk).collect::<Vec<_>>())
+        },
+        |pool| {
+            let Some((mut case, mut exec)) = pool.borrow_mut().pop() else {
+                pool_empty.set(true);
+                return None;
+            };
+            let mut sched = InterleaveDagScheduler::new(
+                &case.dag,
+                Some(&case.unit_ids),
+                StageLimits::default(),
+            );
+            let metrics = sched.run(&mut case.dag, &mut exec, &SerialConeRunner);
+            Some(black_box((case, exec, sched, metrics)))
+        },
+    )?;
+    assert!(!pool_empty.get(), "scaling DAG pool exhausted");
+    assert_linear_report(&dag_report)?;
+    run_iter_and_fanin_scaling()?;
+
+    let unit_report = check_scaling(
+        "interleave_unit_multi_layer_16_to_128",
+        16,
+        3,
+        build_multi_layer_unit,
+        |unit| {
+            let cfg = InterleaveConfig::default();
+            let (mut interner, mut cache) =
+                (Interner::new(), MixResidualCache::with_limits(cfg.limits));
+            let out = interleave_unit_source(
+                unit,
+                cfg,
+                &[],
+                &FastHashSet::default(),
+                &mut cache,
+                &mut interner,
+            );
+            black_box((interner, cache, out))
+        },
+    )?;
+    assert_linear_report(&unit_report)?;
+
+    let o1_report = run_o1_cutoff_report()?;
+    run_interleave_negative_controls(&dag_report, &o1_report);
     Ok(())
 }

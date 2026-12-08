@@ -26,7 +26,7 @@ pub fn verify_egraph_cert(
 pub(crate) fn verify_egraph_cert_bound(
     cert: &EGraphCert,
     policy: &VerifyPolicy,
-    bound: &BoundSorts,
+    bound: &BoundSorts<'_>,
 ) -> Result<EGraphVerifyReport, EGraphVerifyError> {
     check_limits_and_policy(cert, policy)?;
     if !cert.verify_digest() {

@@ -37,6 +37,7 @@ pub(crate) fn is_ieee_op_tag(tag: u32) -> bool {
 fn validate_tables(
     cert: &EGraphCert,
     policy: &VerifyPolicy,
+    bound: &BoundSorts<'_>,
 ) -> Result<(FastHashSet<u32>, FastHashMap<u32, CertSort>), EGraphVerifyError> {
     if cert.terms.is_empty() {
         return Err(EGraphVerifyError::InvalidTermId {
@@ -80,13 +81,23 @@ fn validate_tables(
             var_sorts.insert(v, req);
         }
     }
+    for (&v, s) in &mut var_sorts {
+        if let Some(&req) = bound.param_sorts.get(v as usize) {
+            if unify_sorts(*s, req).is_none() {
+                return Err(sort_err(CertTermId(0), CertTermId(0)));
+            }
+            if req != CertSort::Opaque {
+                *s = req;
+            }
+        }
+    }
     Ok((secret_vars, var_sorts))
 }
 
 fn constrain_node_sorts(
     idx: usize,
     node: &CertNode,
-    bound: &BoundSorts,
+    bound: &BoundSorts<'_>,
     suf: &mut SortUnionFind,
     var_slots: &mut FastHashMap<u32, usize>,
 ) -> Result<(), EGraphVerifyError> {
@@ -98,9 +109,14 @@ fn constrain_node_sorts(
         CertNode::ConstF32(_) => suf.set_exact(idx, CertSort::F32, me, me),
         CertNode::ConstBool(_) => suf.set_exact(idx, CertSort::Bool, me, me),
         CertNode::Var(v) => {
-            let slot = *var_slots
-                .entry(*v)
-                .or_insert_with(|| suf.push_slot(CertSort::Opaque));
+            let slot = *var_slots.entry(*v).or_insert_with(|| {
+                let s = bound
+                    .param_sorts
+                    .get(*v as usize)
+                    .copied()
+                    .unwrap_or(CertSort::Opaque);
+                suf.push_slot(s)
+            });
             suf.union(idx, slot, me, me)
         }
         CertNode::Unary(op, a) => {
@@ -146,10 +162,10 @@ fn constrain_bound_op(
     me: CertTermId,
     tag: u32,
     args: &[CertTermId],
-    bound: &BoundSorts,
+    bound: &BoundSorts<'_>,
     suf: &mut SortUnionFind,
 ) -> Result<(), EGraphVerifyError> {
-    let Some((arg_sorts, ret_sort)) = bound.op_sigs.get(&tag) else {
+    let Some((arg_sorts, ret_sort)) = bound.op_sigs.and_then(|m| m.get(&tag)) else {
         return Ok(());
     };
     if args.len() != arg_sorts.len() {
@@ -262,6 +278,7 @@ fn node_totality(
 fn derive_term_facts(
     cert: &EGraphCert,
     secret_var_set: &FastHashSet<u32>,
+    cryptosafe_param_count: u32,
     sort: Vec<CertSort>,
 ) -> TermAnalysis {
     let n = cert.terms.len();
@@ -275,7 +292,10 @@ fn derive_term_facts(
     let mut has_wipe = vec![false; n];
 
     for (idx, node) in cert.terms.iter().enumerate() {
-        let mut c_sec = if matches!(node, CertNode::Var(v) if secret_var_set.contains(v)) {
+        let mut c_sec = if matches!(
+            node,
+            CertNode::Var(v) if secret_var_set.contains(v) || *v < cryptosafe_param_count
+        ) {
             SecretTaint::Secret
         } else {
             secret[idx]
@@ -335,9 +355,9 @@ fn derive_term_facts(
 pub(crate) fn analyze_and_validate_terms(
     cert: &EGraphCert,
     policy: &VerifyPolicy,
-    bound: &BoundSorts,
+    bound: &BoundSorts<'_>,
 ) -> Result<TermAnalysis, EGraphVerifyError> {
-    let (secret_var_set, var_sorts) = validate_tables(cert, policy)?;
+    let (secret_var_set, var_sorts) = validate_tables(cert, policy, bound)?;
     let n = cert.terms.len();
     let mut suf = SortUnionFind::new(n);
     let mut var_slots: FastHashMap<u32, usize> = FastHashMap::default();
@@ -370,5 +390,10 @@ pub(crate) fn analyze_and_validate_terms(
 
     // Pass 2: resolve finalized component sorts and derive totality/taint/finiteness.
     let sort: Vec<CertSort> = (0..n).map(|idx| suf.resolve_sort(idx)).collect();
-    Ok(derive_term_facts(cert, &secret_var_set, sort))
+    Ok(derive_term_facts(
+        cert,
+        &secret_var_set,
+        bound.cryptosafe_param_count,
+        sort,
+    ))
 }

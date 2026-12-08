@@ -184,18 +184,19 @@ pub(crate) fn reverify_cert_bound(
     param_sorts: &[CertSort],
     op_sigs: &FastHashMap<u32, (Vec<CertSort>, CertSort)>,
     root_sort: CertSort,
+    is_cryptosafe: bool,
 ) -> Result<EGraphVerifyReport, EGraphVerifyError> {
-    let mut bound_policy = policy.clone();
-    for (idx, &ps) in param_sorts.iter().enumerate() {
-        if let Ok(slot) = u32::try_from(idx) {
-            bound_policy.required_var_sorts.push((slot, ps));
-        }
-    }
     let bound = BoundSorts {
-        op_sigs: op_sigs.clone(),
+        op_sigs: Some(op_sigs),
         root_sort: Some(root_sort),
+        param_sorts,
+        cryptosafe_param_count: if is_cryptosafe {
+            u32::try_from(param_sorts.len()).unwrap_or(u32::MAX)
+        } else {
+            0
+        },
     };
-    verify_egraph_cert_bound(cert, &bound_policy, &bound)
+    verify_egraph_cert_bound(cert, policy, &bound)
 }
 
 /// Computes an α- and sharing-canonical framed BLAKE3-256 digest of the term
@@ -224,7 +225,7 @@ fn hash_term_node(h: &mut Hasher, node: &CertNode, idx: usize, digests: &[Digest
     true
 }
 
-fn hash_scalar_node(h: &mut Hasher, node: &CertNode) -> bool {
+pub(super) fn hash_scalar_node(h: &mut Hasher, node: &CertNode) -> bool {
     match node {
         CertNode::ConstInt(v) => {
             h.write_u8(1);
@@ -265,7 +266,7 @@ fn hash_scalar_node(h: &mut Hasher, node: &CertNode) -> bool {
     }
 }
 
-fn hash_compound_node(h: &mut Hasher, node: &CertNode, digests: &[Digest]) {
+pub(super) fn hash_compound_node(h: &mut Hasher, node: &CertNode, digests: &[Digest]) {
     match node {
         CertNode::Unary(op, a) => {
             h.write_u8(7);

@@ -13,8 +13,9 @@ use zed_zir::{
 };
 
 use crate::StageLimits;
+use crate::grammar_mix::digest::{emit_max_int, emit_unpack_pos_far, emit_utf8_cp_offset};
 use crate::grammar_mix::lower::{BYTES_PER_ZIR_NODE, FieldDesc, LitDesc};
-use crate::grammar_mix::lower_scan::SCAN_MAX_DEPTH;
+use crate::grammar_mix::lower_scan_leaf::emit_i;
 use crate::grammar_mix::{GrammarMixError, GrammarStageBudget};
 
 /// Stateful fail-closed ZIR builder wrapper recording the first budget or ZIR error.
@@ -156,6 +157,7 @@ pub(super) fn emit_parser_func(
     syntax_err_sym: SymId,
     rname: &str,
     scan_fid: FuncId,
+    rule_count: usize,
     kind: RuleKind,
     mode: GrammarMode,
     fields: &[FieldDesc],
@@ -190,15 +192,25 @@ pub(super) fn emit_parser_func(
         literals,
         fixed_bit_width,
     );
-    let cond = emit_parser_scan_cond(
+    let (cond, err_byte) = emit_parser_scan_cond(
         &mut em,
         rid,
         input_val,
         scan_fid,
+        rule_count,
         fixed_bit_width,
         rule_tags,
     );
-    finish_parser_gamma(&mut em, rid, ok_val, cond, syntax_err_sym);
+    finish_parser_gamma(
+        &mut em,
+        rid,
+        input_val,
+        ok_val,
+        cond,
+        err_byte,
+        mode,
+        syntax_err_sym,
+    );
     em.finish()?;
     Ok(fid)
 }
@@ -208,62 +220,63 @@ fn emit_parser_scan_cond(
     rid: RegionId,
     input_val: ValueId,
     scan_fid: FuncId,
+    rule_count: usize,
     fixed_bit_width: Option<u64>,
     rule_tags: &[i64],
-) -> ValueId {
+) -> (ValueId, ValueId) {
     let sp = Span::synthetic();
     let int_fact = EdgeFact::typed(ZirType::Int);
     let nonneg_int = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
         IntInterval::at_least(Int::from(0)),
     ));
     let bool_fact = EdgeFact::typed(ZirType::Bool);
-    let zero_v = em.emit_const(rid, ConstVal::Int(Int::from(0)), nonneg_int.clone(), sp);
-    let depth_v = em.emit_const(
-        rid,
-        ConstVal::Int(Int::from(SCAN_MAX_DEPTH)),
-        nonneg_int.clone(),
-        sp,
-    );
-    let end_pos = em
+    let (zero_v, one_v) = (emit_i(em, rid, 0), emit_i(em, rid, 1));
+    let blen = em.emit_prim(rid, PrimOp::BytesLen, &[input_val], nonneg_int, sp);
+    let blen1 = em.emit_prim(rid, PrimOp::Add, &[blen, one_v], int_fact.clone(), sp);
+    let rmul = emit_i(em, rid, (rule_count.saturating_add(1)) as i64);
+    let depth_v = em.emit_prim(rid, PrimOp::Mul, &[blen1, rmul], int_fact.clone(), sp);
+    let packed = em
         .emit_apply(
             rid,
             ApplyTarget::Direct(scan_fid),
-            &[input_val, zero_v, depth_v],
+            &[input_val, zero_v, depth_v, zero_v],
             &[int_fact],
             sp,
         )
         .first()
         .copied()
         .unwrap_or(zero_v);
-    let blen = em.emit_prim(rid, PrimOp::BytesLen, &[input_val], nonneg_int.clone(), sp);
+    let (end_pos, far_pos) = emit_unpack_pos_far(em, rid, packed);
+    let err_byte = emit_max_int(em, rid, far_pos, end_pos);
     let mut cond = em.emit_prim(rid, PrimOp::Eq, &[end_pos, blen], bool_fact.clone(), sp);
-    em.charge(4, BYTES_PER_ZIR_NODE * 4);
+    em.charge(6, BYTES_PER_ZIR_NODE * 6);
     if let Some(bits) = fixed_bit_width {
-        let min_v = em.emit_const(
-            rid,
-            ConstVal::Int(Int::from((bits / 8) as i64)),
-            nonneg_int.clone(),
-            sp,
-        );
+        let min_v = emit_i(em, rid, (bits / 8) as i64);
         let ge_v = em.emit_prim(rid, PrimOp::Ge, &[blen, min_v], bool_fact.clone(), sp);
-        cond = em.emit_prim(rid, PrimOp::And, &[cond, ge_v], bool_fact.clone(), sp);
+        cond = em.emit_prim(rid, PrimOp::And, &[cond, ge_v], bool_fact, sp);
         em.charge(2, BYTES_PER_ZIR_NODE * 2);
     }
     let _ = rule_tags;
-    cond
+    (cond, err_byte)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "parser Gamma merges ok_val and exact #syntaxError(pos) branch from input and err_byte"
+)]
 fn finish_parser_gamma(
     em: &mut ZirEmitter<'_>,
     rid: RegionId,
+    input_val: ValueId,
     ok_val: ValueId,
     cond: ValueId,
+    err_byte: ValueId,
+    mode: GrammarMode,
     syntax_err_sym: SymId,
 ) {
     let sp = Span::synthetic();
-    let int_fact = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
-        IntInterval::at_least(Int::from(0)),
-    ));
+    let int_fact = EdgeFact::typed(ZirType::Int);
+    let bytes_fact = EdgeFact::typed(ZirType::Bytes);
     // `AtomWrap` produces a heap-allocated `ObjTag::AtomPayload` (`ValueRepr::Mixed`),
     // so its edge type must be `ZirType::Atom(None)` (not bare scalar `Atom(Some(_))`).
     let err_fact = EdgeFact::typed(ZirType::Atom(None));
@@ -274,12 +287,20 @@ fn finish_parser_gamma(
             .map_or(ZirType::Unknown, |f| f.ty.clone());
     let ok_fact = EdgeFact::typed(ok_ty.clone());
     let res_fact = EdgeFact::typed(ZirType::Union(vec![ok_ty, ZirType::Atom(None)]));
-    let zero_v = em.emit_const(rid, ConstVal::Int(Int::from(0)), int_fact.clone(), sp);
-    let branch_params = [ParamSpec::new(ok_fact), ParamSpec::new(int_fact)];
+    let branch_params = [
+        ParamSpec::new(ok_fact),
+        ParamSpec::new(bytes_fact),
+        ParamSpec::new(int_fact),
+    ];
 
     // Gamma index 0 = false (`#syntaxError`), index 1 = true (`ok_val`).
     let (br_err, bp_err) = em.create_region(RegionKind::GammaBranch, &branch_params);
-    let err_pos = bp_err.get(1).copied().unwrap_or(zero_v);
+    let b_in = bp_err.get(1).copied().unwrap_or(input_val);
+    let b_err_byte = bp_err.get(2).copied().unwrap_or(err_byte);
+    let err_pos = match mode {
+        GrammarMode::Text => emit_utf8_cp_offset(em, br_err, b_in, b_err_byte),
+        GrammarMode::Binary => b_err_byte,
+    };
     let wrapped_err = em.emit_prim(
         br_err,
         PrimOp::AtomWrap(syntax_err_sym),
@@ -296,7 +317,7 @@ fn finish_parser_gamma(
     let gamma_outs = em.emit_gamma(
         rid,
         cond,
-        &[ok_val, zero_v],
+        &[ok_val, input_val, err_byte],
         &[br_err, br_ok],
         std::slice::from_ref(&res_fact),
         sp,

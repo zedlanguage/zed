@@ -401,8 +401,10 @@ fn check_nullable_repetitions(
                                     rule: rname.to_owned(),
                                 });
                             }
-                        } else if matches!(repeat, RepeatKind::ZeroOrMore | RepeatKind::OneOrMore)
-                            && expr_null[primary.0 as usize]
+                        } else if matches!(
+                            repeat,
+                            RepeatKind::ZeroOrMore | RepeatKind::OneOrMore | RepeatKind::Optional
+                        ) && expr_null[primary.0 as usize]
                         {
                             return Err(GrammarVerifyError::NullableRepetition {
                                 rule: rname.to_owned(),

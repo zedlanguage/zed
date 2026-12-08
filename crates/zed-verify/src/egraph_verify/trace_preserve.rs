@@ -3,19 +3,21 @@
 //! Fail-closed `TraceOrderCert` exact-version & DDG Tiers 1–3 trace-acyclicity
 //! preservation verifier across e-graph rewrites (`R7-02a/egraph-cert`).
 
-use zed_hash::FastHashMap;
+use zed_hash::{Digest, Domain, FastHashMap, Hasher};
 use zed_intern::Interner;
 use zed_zir::{ValueId, VersionRank, ZirModule};
 
 use crate::Grade;
 use crate::trace_order::{TraceOrderCert, verify_trace_order_cert};
 
-use super::MAX_CERT_PRESERVED_VERSIONS;
+use super::codec::{hash_compound_node, hash_scalar_node};
 use super::error::{EGraphTraceVerifyReport, EGraphVerifyError};
 use super::policy::VerifyPolicy;
 use super::replay::verify_egraph_cert;
+use super::term::{CertAcOp, CertNode};
 use super::trace_bind::verify_module_cert_binding;
 use super::types::{EGraphCert, TraceOrderPreservationWitness};
+use super::{EGRAPH_TERM_HASH_TAG, MAX_CERT_PRESERVED_VERSIONS};
 
 /// Independently verifies `cert`, both `before_trace` (against `before_module`)
 /// and `after_trace` (against `after_module`), cryptographic digest bindings,
@@ -170,4 +172,82 @@ fn verify_preserved_versions(
         }
     }
     Ok(())
+}
+
+type AcAccum = ([u128; 4], u128);
+
+fn ac_leaf_accum(op: CertAcOp, d: Digest) -> AcAccum {
+    let hash_pair = |tag: &str| {
+        let mut h = Hasher::new(Domain::Cert);
+        h.write_str(tag);
+        h.write_u8(op as u8);
+        h.write_digest(d);
+        let b = h.finish().into_bytes();
+        let lo = u128::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+            b[14], b[15],
+        ]);
+        let hi = u128::from_le_bytes([
+            b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23], b[24], b[25], b[26], b[27],
+            b[28], b[29], b[30], b[31],
+        ]);
+        (lo, hi)
+    };
+    let (l0, l1) = hash_pair("zed.egraph_ac_elem_lo.v1");
+    let (l2, l3) = hash_pair("zed.egraph_ac_elem_hi.v1");
+    ([l0, l1, l2, l3], 1)
+}
+
+fn add_ac_accum(a: &mut AcAccum, b: AcAccum) {
+    for i in 0..4 {
+        a.0[i] = a.0[i].wrapping_add(b.0[i]);
+    }
+    a.1 = a.1.wrapping_add(b.1);
+}
+
+/// Computes strictly `O(|terms|)` associative-commutative flattened digests for
+/// every node in `terms` using a 512-bit modular multiset accumulator so nested
+/// same-op `AcMulti` chains and shared SSA DAGs never materialize flattened lists.
+#[must_use]
+pub(crate) fn compute_all_flat_ac_digests(terms: &[CertNode]) -> Option<Vec<Digest>> {
+    let mut digests: Vec<Digest> = Vec::with_capacity(terms.len());
+    let mut accums: Vec<Option<(CertAcOp, AcAccum)>> = Vec::with_capacity(terms.len());
+    for (idx, node) in terms.iter().enumerate() {
+        let mut valid = true;
+        node.for_each_child(|c| valid &= (c.0 as usize) < idx);
+        if !valid {
+            return None;
+        }
+        let (digest, acc) = if let CertNode::AcMulti(op, args) = node {
+            let mut sum: AcAccum = ([0; 4], 0);
+            for &c in args {
+                let ci = c.0 as usize;
+                if let Some((cop, cacc)) = accums[ci]
+                    && cop == *op
+                {
+                    add_ac_accum(&mut sum, cacc);
+                } else {
+                    add_ac_accum(&mut sum, ac_leaf_accum(*op, digests[ci]));
+                }
+            }
+            let mut h = Hasher::new(Domain::Cert);
+            h.write_str("zed.egraph_flat_ac.v1");
+            h.write_u8(*op as u8);
+            for lane in sum.0 {
+                h.write_bytes(&lane.to_le_bytes());
+            }
+            h.write_bytes(&sum.1.to_le_bytes());
+            (h.finish(), Some((*op, sum)))
+        } else {
+            let mut h = Hasher::new(Domain::Cert);
+            h.write_str(EGRAPH_TERM_HASH_TAG);
+            if !hash_scalar_node(&mut h, node) {
+                hash_compound_node(&mut h, node, &digests);
+            }
+            (h.finish(), None)
+        };
+        digests.push(digest);
+        accums.push(acc);
+    }
+    Some(digests)
 }

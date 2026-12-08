@@ -164,28 +164,35 @@ impl DisjointCtx<'_> {
         other_alts: &[(usize, PrefixShape)],
     ) -> Result<(), GrammarVerifyError> {
         if !lit_alts.is_empty() {
-            let mut lit_by_byte: Vec<Vec<usize>> = vec![Vec::new(); 256];
+            let mut lit_by_ascii: Vec<Vec<usize>> = vec![Vec::new(); 128];
+            let mut non_ascii_lits: Vec<usize> = Vec::new();
             for (pos, (_, lit)) in lit_alts.iter().enumerate() {
-                if let Some(&b) = lit.as_bytes().first() {
-                    lit_by_byte[b as usize].push(pos);
+                match lit.as_bytes().first().copied() {
+                    Some(b) if b < 128 => lit_by_ascii[b as usize].push(pos),
+                    Some(_) => non_ascii_lits.push(pos),
+                    None => {}
                 }
             }
             for (oi, oshape) in other_alts {
                 let fo = self.expr_first[alts[*oi].0 as usize];
-                for (b, bucket) in lit_by_byte.iter().enumerate() {
-                    if bucket.is_empty() || !fo.contains_byte(b as u8) {
-                        continue;
-                    }
-                    for &lp in bucket {
-                        let (li, ref lstr) = lit_alts[lp];
-                        let lshape = PrefixShape::FixedLit(lstr.clone());
-                        let (i, j) = if *oi < li { (*oi, li) } else { (li, *oi) };
-                        if !prefix_shapes_disjoint(oshape, &lshape)
-                            && !(has_hint_alt(self.spec, alts[j])
-                                && self.seqs_disjoint(alts[i], alts[j], ws, false))
-                        {
-                            return Err(overlap(rname, i, j));
-                        }
+                let ascii_it = lit_by_ascii
+                    .iter()
+                    .enumerate()
+                    .filter(|&(b, bk)| !bk.is_empty() && fo.contains_byte(b as u8))
+                    .flat_map(|(_, bk)| bk);
+                let na = if fo.non_ascii {
+                    &non_ascii_lits[..]
+                } else {
+                    &[]
+                };
+                for &lp in ascii_it.chain(na) {
+                    let (li, ref lstr) = lit_alts[lp];
+                    let (i, j) = if *oi < li { (*oi, li) } else { (li, *oi) };
+                    if !prefix_shapes_disjoint(oshape, &PrefixShape::FixedLit(lstr.clone()))
+                        && !(has_hint_alt(self.spec, alts[j])
+                            && self.seqs_disjoint(alts[i], alts[j], ws, false))
+                    {
+                        return Err(overlap(rname, i, j));
                     }
                 }
             }
@@ -436,18 +443,16 @@ pub(super) fn push_item_children(
 }
 
 pub(super) fn unwrap_one(spec: &UserGrammarSpec, mut id: GExprId) -> GExprId {
-    for _ in 0..8 {
-        if let GExpr::Item {
+    let mut seen = BTreeSet::new();
+    while seen.insert(id.0)
+        && let GExpr::Item {
             primary,
             repeat: RepeatKind::One,
             sep: None,
             ..
         } = spec.exprs[id.0 as usize]
-        {
-            id = primary;
-        } else {
-            break;
-        }
+    {
+        id = primary;
     }
     id
 }
@@ -457,7 +462,8 @@ pub(super) fn flatten_alt_seq(
     index: &RuleIndex,
     mut cur: GExprId,
 ) -> Vec<GExprId> {
-    for _ in 0..8 {
+    let mut seen = BTreeSet::new();
+    while seen.insert(cur.0) {
         cur = unwrap_one(spec, cur);
         match &spec.exprs[cur.0 as usize] {
             GExpr::RuleRef(sym) => match index.lookup(*sym) {
