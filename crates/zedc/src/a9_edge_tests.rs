@@ -550,8 +550,11 @@ main() -> bool = ops_check(1, 1);\n",
     .unwrap();
     let d_dot = exec_tool(ToolingCommand::Doc(DocArgs {
         file: doc_edge,
+        out: None,
         test: false,
         json: false,
+        document_private: false,
+        strict_links: false,
         dot_assign: true,
     }))
     .unwrap();
@@ -576,8 +579,11 @@ main() -> bool = ops_check(1, 1);\n",
         assert!(
             exec_tool(ToolingCommand::Doc(DocArgs {
                 file: p,
+                out: None,
                 test: true,
                 json: false,
+                document_private: false,
+                strict_links: false,
                 dot_assign: false,
             }))
             .is_err(),

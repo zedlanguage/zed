@@ -8,11 +8,11 @@ Every Rust production file in the workspace is accounted for in **Section 5** be
 
 | Classification | Rust Files | Rust LOC | Meaning & Ownership |
 | --- | ---: | ---: | --- |
-| `PARITY_COMPLETE_R8_01` | 2200 | 788411 | Ported and verified in `R8-00`, `R8-01`, `R7-R1-W1`/`W3`, or `R9-00`–`R9-02c` across `zed/` and `libzed/src/`. |
+| `PARITY_COMPLETE_R8_01` | 2215 | 793785 | Ported and verified in `R8-00`, `R8-01`, `R7-R1-W1`/`W3`, or `R9-00`–`R9-02c` across `zed/` and `libzed/src/`. |
 | `POST_R8_SEALED_PORT_NOW` | 179 | 65172 | Sealed after `R8-01` (incl. `R6-R3..R5`, `R7-03b` & `R7-R1-W1`/`W4`) -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
 | `POST_R8_INFLIGHT_PORT_NEXT` | 71 | 27126 | Tracked parallel `R9-00b`/`R9-02c` subsystems -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
-| `HOST_ONLY_INFRA` | 36 | 14381 | Strictly minimized Rust-only host tooling (`xtask`, `zed-benchkit`, `zedc` bootstrap CLI shim). |
-| **Total Rust Production** | **2486** | **895090** | **22 / 22 workspace crates accounted for (0 omitted, 0 unported gap).** |
+| `HOST_ONLY_INFRA` | 36 | 14272 | Strictly minimized Rust-only host tooling (`xtask`, `zed-benchkit`, `zedc` bootstrap CLI shim). |
+| **Total Rust Production** | **2501** | **900355** | **22 / 22 workspace crates accounted for (0 omitted, 0 unported gap).** |
 
 Pure-Zed codebase footprint at `9cd3ca082`:
 - Repository `zed/**/*.zed`: **261 files** (**78931 LOC**) across `zed/{compiler,rt,bootstrap,bootstrap_full,tooling,backend,lib,verify,prelude,apps,corpus}/`.
@@ -28,7 +28,7 @@ Pure-Zed codebase footprint at `9cd3ca082`:
 | `zed-codegen` | 198 | 71075 | 198 | 0 | 0 | 0 | `zed/compiler/clif_shim.zed`, `zed/backend/{native_x64,native_arm64}.zed` |
 | `zed-diag` | 17 | 4540 | 17 | 0 | 0 | 0 | `zed/compiler/diag.zed`, `libzed/src/text/diag.zed` |
 | `zed-domains` | 67 | 20560 | 67 | 0 | 0 | 0 | `zed/compiler/domains.zed` |
-| `zed-driver` | 121 | 48724 | 83 | 10 | 28 | 0 | `zed/compiler/driver.zed`, `zed/bootstrap_full/compiler/{live_eval,live_patch,rpc_split}.zed`, `zed/bootstrap_full/fixpoint_full.zed` |
+| `zed-driver` | 136 | 54098 | 98 | 10 | 28 | 0 | `zed/compiler/driver.zed`, `zed/bootstrap_full/compiler/{live_eval,live_patch,rpc_split}.zed`, `zed/bootstrap_full/fixpoint_full.zed` |
 | `zed-ds` | 10 | 2387 | 10 | 0 | 0 | 0 | `zed/compiler/ds.zed`, `libzed/src/core/ds.zed` |
 | `zed-hash` | 7 | 1114 | 7 | 0 | 0 | 0 | `zed/compiler/hash.zed`, `libzed/src/core/hash.zed` |
 | `zed-intern` | 12 | 3398 | 12 | 0 | 0 | 0 | `zed/compiler/intern.zed`, `libzed/src/core/intern.zed` |
@@ -43,7 +43,7 @@ Pure-Zed codebase footprint at `9cd3ca082`:
 | `zed-types` | 67 | 24170 | 67 | 0 | 0 | 0 | `zed/compiler/types.zed` |
 | `zed-verify` | 210 | 72990 | 210 | 0 | 0 | 0 | `zed/compiler/verify.zed`, `zed/verify/self_proofs.zed` |
 | `zed-zir` | 259 | 93325 | 259 | 0 | 0 | 0 | `zed/compiler/zir.zed` |
-| `zedc` | 19 | 7689 | 0 | 0 | 0 | 19 | Host bootstrap CLI shim (superseded by `zed/compiler/zedc.zed`) |
+| `zedc` | 19 | 7580 | 0 | 0 | 0 | 19 | Host bootstrap CLI shim (superseded by `zed/compiler/zedc.zed`) |
 
 ### `R9-03/full-parallel-fixpoint` Zero-Gap Sign-Off (`9cd3ca082`)
 
@@ -172,7 +172,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `crates/zed-rt/src/codec_archive` | `R9-02c/archive-codecs` | `POST_R8_INFLIGHT_PORT_NEXT` | `R9-03/port-codecs-vfs-parity` |
 | `crates/zed-rt/src/vfs` | `R9-02c/vfs-core` | `POST_R8_INFLIGHT_PORT_NEXT` | `R9-03/port-codecs-vfs-parity` |
 
-## 5. Exhaustive Mechanical Rust Production File Manifest (`2,486` Files / `22` Crates)
+## 5. Exhaustive Mechanical Rust Production File Manifest (`2,501` Files / `22` Crates)
 
 | Crate | Path | LOC | Classification | Pure-Zed Counterpart / Target | Owner |
 | --- | --- | ---: | --- | --- | --- |
@@ -1140,12 +1140,27 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-driver` | `crates/zed-driver/src/dirty_cone/graph.rs` | 403 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/dirty_cone/replay.rs` | 477 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/dirty_cone/stage.rs` | 146 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/doc_site.rs` | 188 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/doc_site/assets.rs` | 168 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/doc_site/code_fmt.rs` | 123 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/doc_site/discover.rs` | 205 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/doc_site/extract.rs` | 469 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/doc_site/extract_sig.rs` | 289 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/doc_site/latex.rs` | 467 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/doc_site/latex_tables.rs` | 418 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/doc_site/links.rs` | 486 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/doc_site/markdown.rs` | 477 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/doc_site/md_inline.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/doc_site/parse_doc.rs` | 354 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/doc_site/render.rs` | 475 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/doc_site/render_html.rs` | 295 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/doc_site/verify.rs` | 449 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
 | `zed-driver` | `crates/zed-driver/src/format_tree.rs` | 303 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-driver` | `crates/zed-driver/src/interleave_rt.rs` | 315 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/interleave_rt/dirty_bridge.rs` | 168 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/intrinsics_driver.rs` | 442 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
 | `zed-driver` | `crates/zed-driver/src/intrinsics_driver_tests.rs` | 169 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
-| `zed-driver` | `crates/zed-driver/src/lib.rs` | 455 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/lib.rs` | 466 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/live_eval.rs` | 197 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-driver` | `crates/zed-driver/src/live_eval/cap.rs` | 479 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-driver` | `crates/zed-driver/src/live_eval/interp.rs` | 451 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
@@ -2643,8 +2658,8 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-zir` | `crates/zed-zir/src/validate_ports/summary_check.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/validate_ports/type_check.rs` | 313 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/validate_scope.rs` | 471 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zedc` | `crates/zedc/src/a9_commands_tests.rs` | 795 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
-| `zedc` | `crates/zedc/src/a9_edge_tests.rs` | 974 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/a9_commands_tests.rs` | 804 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/a9_edge_tests.rs` | 980 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/abi_and_proof.rs` | 498 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/agent_commands.rs` | 236 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/agent_commands_tests.rs` | 495 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
@@ -2652,7 +2667,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zedc` | `crates/zedc/src/commands_tests.rs` | 875 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/cover_and_ports.rs` | 454 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/diff_commands.rs` | 292 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
-| `zedc` | `crates/zedc/src/doc_commands.rs` | 335 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/doc_commands.rs` | 211 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/info_and_test.rs` | 329 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/inspect_commands.rs` | 138 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/lib.rs` | 457 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |

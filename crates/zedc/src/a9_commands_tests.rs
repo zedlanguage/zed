@@ -555,8 +555,11 @@ type Num = int;\n",
 
     let doc_ok = execute_tool(ToolingCommand::Doc(DocArgs {
         file: doc_src.clone(),
+        out: None,
         test: true,
         json: false,
+        document_private: false,
+        strict_links: false,
         dot_assign: false,
     }))
     .unwrap();
@@ -567,8 +570,11 @@ type Num = int;\n",
     );
     let doc_json = execute_tool(ToolingCommand::Doc(DocArgs {
         file: doc_src.clone(),
+        out: None,
         test: false,
         json: true,
+        document_private: false,
+        strict_links: false,
         dot_assign: false,
     }))
     .unwrap();
@@ -583,8 +589,11 @@ type Num = int;\n",
     assert!(
         execute_tool(ToolingCommand::Doc(DocArgs {
             file: bad_doc,
+            out: None,
             test: true,
             json: false,
+            document_private: false,
+            strict_links: false,
             dot_assign: false,
         }))
         .is_err()
