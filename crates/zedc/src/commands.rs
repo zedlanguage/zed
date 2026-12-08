@@ -1,15 +1,64 @@
-//! Subcommand helpers for `zedc` (`fmt`, `test`, `replay`, and shared I/O).
+//! Subcommand helpers for `zedc` (`fmt`, `replay`, CLI enums, and shared I/O).
 
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
 use zed_driver::{
-    AotOutputMode, FormatFileStatus, JsonWriter, OptLevel, PackageConfig, PortCaps, ReplayLog,
-    RunConfig, SyntaxMode, compile_workspace_file, format_path, replay_jit, run_tests_file,
+    AotOutputMode, DiagFormat, FormatFileStatus, JsonWriter, OptLevel, PackageConfig, PortCaps,
+    ReplayLog, RunConfig, SyntaxMode, compile_workspace_file, format_path, replay_jit,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliDiagFormat {
+    Plain,
+    Ansi,
+    Json,
+}
+
+impl From<CliDiagFormat> for DiagFormat {
+    fn from(value: CliDiagFormat) -> Self {
+        match value {
+            CliDiagFormat::Plain => Self::Plain,
+            CliDiagFormat::Ansi => Self::Ansi,
+            CliDiagFormat::Json => Self::Json,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliOptLevel {
+    Fast,
+    Speed,
+}
+
+impl From<CliOptLevel> for OptLevel {
+    fn from(value: CliOptLevel) -> Self {
+        match value {
+            CliOptLevel::Fast => Self::Fast,
+            CliOptLevel::Speed => Self::Speed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliOutputMode {
+    Print,
+    Silent,
+    ExitCode,
+}
+
+impl From<CliOutputMode> for AotOutputMode {
+    fn from(value: CliOutputMode) -> Self {
+        match value {
+            CliOutputMode::Print => Self::PrintResult,
+            CliOutputMode::Silent => Self::Silent,
+            CliOutputMode::ExitCode => Self::ExitCode,
+        }
+    }
+}
 
 /// Carries a non-zero exit code from a `main(m: MainArgs)` program executed via
 /// `zedc run` so `zedc` propagates it silently without an extra `Error:` prefix.
@@ -98,6 +147,9 @@ pub(crate) struct RunArgs<'a> {
     pub(crate) remarks: Option<&'a str>,
     pub(crate) deny_warnings: bool,
     pub(crate) syntax_mode: SyntaxMode,
+    pub(crate) interp: bool,
+    pub(crate) diff_interp: bool,
+    pub(crate) debug_nan_origin: bool,
     pub(crate) cli_args: &'a [String],
 }
 
@@ -106,13 +158,19 @@ pub(crate) struct BuildArgs<'a> {
     pub(crate) output: &'a Path,
     pub(crate) strip: bool,
     pub(crate) emit_dwarf: bool,
+    pub(crate) no_dwarf_explicit: bool,
     pub(crate) opt: OptLevel,
+    pub(crate) enable_proof_opts: bool,
     pub(crate) stack_limit: u32,
     pub(crate) output_mode: AotOutputMode,
     pub(crate) remarks: Option<&'a str>,
     pub(crate) deny_warnings: bool,
     pub(crate) cpu_tiers: Option<&'a str>,
     pub(crate) syntax_mode: SyntaxMode,
+    pub(crate) c_library: bool,
+    pub(crate) debug: bool,
+    pub(crate) debug_info: bool,
+    pub(crate) strict: bool,
 }
 
 pub(crate) fn read_source(file: &Path) -> Result<(String, String)> {
@@ -163,35 +221,6 @@ pub(crate) fn cmd_fmt(path: &Path, check: bool) -> Result<String> {
     Ok(summary)
 }
 
-pub(crate) fn cmd_test(file: &Path, stack_limit: u32) -> Result<String> {
-    let cfg = RunConfig {
-        stack_limit,
-        ..RunConfig::default()
-    };
-    let report = run_tests_file(file, &cfg)?;
-    let mut out = String::new();
-    for case in &report.cases {
-        if case.passed {
-            let _ = writeln!(out, "PASS {}", case.name);
-        } else {
-            let _ = writeln!(
-                out,
-                "FAIL {}: expected {}, got {}",
-                case.name, case.expected, case.actual
-            );
-        }
-    }
-    let _ = write!(
-        out,
-        "test result: {} passed, {} failed",
-        report.passed, report.failed
-    );
-    if report.failed > 0 {
-        bail!("{out}");
-    }
-    Ok(out)
-}
-
 pub(crate) fn cmd_replay(file: &Path, log_path: &Path, stack_limit: u32) -> Result<String> {
     let raw = fs::read(log_path)
         .with_context(|| format!("failed to read replay log `{}`", log_path.display()))?;
@@ -211,6 +240,48 @@ pub(crate) fn cmd_replay(file: &Path, log_path: &Path, stack_limit: u32) -> Resu
         file.display(),
         out.events_verified,
     ))
+}
+
+pub(crate) fn command_wants_json(command: &crate::Command) -> bool {
+    use crate::abi_and_proof::{AbiAction, ProofAction};
+    use crate::{Command, ToolingCommand};
+    match command {
+        Command::Build(a) => a.json,
+        Command::Check { format, json, .. } => *json || *format == CliDiagFormat::Json,
+        Command::Test(a) => a.json,
+        Command::Skills(a) => a.json,
+        Command::View(a) => a.json,
+        Command::Query(a) => a.json,
+        Command::Edit(a) => a.json,
+        Command::Dev(a) => a.json,
+        Command::Mem(a) => a.json,
+        Command::Size(a) => a.json,
+        Command::Targets(a) => a.json,
+        Command::Explain(a) => a.json,
+        Command::Inspect(a) => a.json,
+        Command::Rewrite(a) => a.json,
+        Command::Tooling(t) => match t {
+            ToolingCommand::Doc(a) => a.json,
+            ToolingCommand::Diff(a) => a.json,
+            ToolingCommand::MergeDriver(a) => a.json,
+            ToolingCommand::Proof(a) => match &a.action {
+                ProofAction::Update { json, .. }
+                | ProofAction::Check { json, .. }
+                | ProofAction::Inspect { json, .. } => *json,
+            },
+            ToolingCommand::Abi(a) => match &a.action {
+                AbiAction::Dump { header, .. } => !*header,
+            },
+            ToolingCommand::Cover(a) => a.json,
+            ToolingCommand::Ports(a) => a.json,
+            ToolingCommand::Info(a) => a.json,
+            ToolingCommand::Mcp(_) | ToolingCommand::Kernel(_) => false,
+        },
+        Command::Run { .. }
+        | Command::Pin { .. }
+        | Command::Fmt { .. }
+        | Command::Replay { .. } => false,
+    }
 }
 
 #[cfg(test)]
@@ -268,7 +339,6 @@ mod format_cli_tests {
             Command::Fmt { ref file, check: true } if file == &PathBuf::from("src")
         ));
 
-        // Subcommand `check <file> --format json` MUST stay untouched!
         let p7 = parse_cli(&["zedc", "check", "app.zed", "--format", "json"]).unwrap();
         assert!(matches!(
             p7.command,
@@ -278,7 +348,6 @@ mod format_cli_tests {
             }
         ));
 
-        // No-args / empty `--format=` normalize cleanly and fail clap parsing.
         assert!(parse_cli(&["zedc"]).is_err());
         assert!(parse_cli(&["zedc", "--format"]).is_err());
     }
@@ -289,7 +358,6 @@ mod format_cli_tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        // Missing path exercises `format_path(path, check)?` error return.
         assert!(cmd_fmt(&dir.join("missing.zed"), false).is_err());
 
         let good = dir.join("good.zed");
@@ -297,16 +365,13 @@ mod format_cli_tests {
         fs::write(&good, "f(x:int)->int = x+1;\n").unwrap();
         fs::write(&broken, "bad(x = ;\n").unwrap();
 
-        // Single broken file fails without touching disk.
         assert!(cmd_fmt(&broken, false).is_err());
         assert_eq!(fs::read_to_string(&broken).unwrap(), "bad(x = ;\n");
 
-        // Directory `--check` fails and leaves both files untouched.
         let chk_err = cmd_fmt(&dir, true).unwrap_err().to_string();
         assert!(chk_err.contains("1 need formatting, 1 failed"));
         assert_eq!(fs::read_to_string(&good).unwrap(), "f(x:int)->int = x+1;\n");
 
-        // Directory format formats `good.zed`, leaves `broken.zed` untouched, exits non-zero.
         let fmt_err = cmd_fmt(&dir, false).unwrap_err().to_string();
         assert!(fmt_err.contains("1 formatted, 0 unchanged, 1 failed"));
         assert_eq!(
@@ -315,7 +380,6 @@ mod format_cli_tests {
         );
         assert_eq!(fs::read_to_string(&broken).unwrap(), "bad(x = ;\n");
 
-        // Removing broken file lets both format and `--check` succeed cleanly.
         fs::remove_file(&broken).unwrap();
         let ok_fmt = cmd_fmt(&dir, false).unwrap();
         assert!(ok_fmt.contains("0 formatted, 1 unchanged, 0 failed"));

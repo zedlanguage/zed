@@ -11,8 +11,8 @@ Every Rust production file in the workspace is accounted for in **Section 5** be
 | `PARITY_COMPLETE_R8_01` | 2184 | 776825 | Ported and verified in `R8-00`, `R8-01`, `R7-R1-W1`/`W3`, or `R9-00`–`R9-02c` across `zed/` and `libzed/src/`. |
 | `POST_R8_SEALED_PORT_NOW` | 179 | 64066 | Sealed after `R8-01` (incl. `R6-R3..R5`, `R7-03b` & `R7-R1-W1`/`W4`) -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
 | `POST_R8_INFLIGHT_PORT_NEXT` | 71 | 27126 | Tracked parallel `R9-00b`/`R9-02c` subsystems -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
-| `HOST_ONLY_INFRA` | 26 | 9811 | Strictly minimized Rust-only host tooling (`xtask`, `zed-benchkit`, `zedc` bootstrap CLI shim). |
-| **Total Rust Production** | **2460** | **877828** | **22 / 22 workspace crates accounted for (0 omitted, 0 unported gap).** |
+| `HOST_ONLY_INFRA` | 36 | 14381 | Strictly minimized Rust-only host tooling (`xtask`, `zed-benchkit`, `zedc` bootstrap CLI shim). |
+| **Total Rust Production** | **2470** | **882398** | **22 / 22 workspace crates accounted for (0 omitted, 0 unported gap).** |
 
 Pure-Zed codebase footprint at `9cd3ca082`:
 - Repository `zed/**/*.zed`: **261 files** (**78931 LOC**) across `zed/{compiler,rt,bootstrap,bootstrap_full,tooling,backend,lib,verify,prelude,apps,corpus}/`.
@@ -43,7 +43,7 @@ Pure-Zed codebase footprint at `9cd3ca082`:
 | `zed-types` | 67 | 24158 | 67 | 0 | 0 | 0 | `zed/compiler/types.zed` |
 | `zed-verify` | 210 | 72846 | 210 | 0 | 0 | 0 | `zed/compiler/verify.zed`, `zed/verify/self_proofs.zed` |
 | `zed-zir` | 259 | 93325 | 259 | 0 | 0 | 0 | `zed/compiler/zir.zed` |
-| `zedc` | 9 | 3119 | 0 | 0 | 0 | 9 | Host bootstrap CLI shim (superseded by `zed/compiler/zedc.zed`) |
+| `zedc` | 19 | 7689 | 0 | 0 | 0 | 19 | Host bootstrap CLI shim (superseded by `zed/compiler/zedc.zed`) |
 
 ### `R9-03/full-parallel-fixpoint` Zero-Gap Sign-Off (`9cd3ca082`)
 
@@ -172,7 +172,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `crates/zed-rt/src/codec_archive` | `R9-02c/archive-codecs` | `POST_R8_INFLIGHT_PORT_NEXT` | `R9-03/port-codecs-vfs-parity` |
 | `crates/zed-rt/src/vfs` | `R9-02c/vfs-core` | `POST_R8_INFLIGHT_PORT_NEXT` | `R9-03/port-codecs-vfs-parity` |
 
-## 5. Exhaustive Mechanical Rust Production File Manifest (`2,460` Files / `22` Crates)
+## 5. Exhaustive Mechanical Rust Production File Manifest (`2,470` Files / `22` Crates)
 
 | Crate | Path | LOC | Classification | Pure-Zed Counterpart / Target | Owner |
 | --- | --- | ---: | --- | --- | --- |
@@ -2627,12 +2627,22 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-zir` | `crates/zed-zir/src/validate_ports/summary_check.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/validate_ports/type_check.rs` | 313 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/validate_scope.rs` | 471 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zedc` | `crates/zedc/src/a9_commands_tests.rs` | 795 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/a9_edge_tests.rs` | 974 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/abi_and_proof.rs` | 498 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/agent_commands.rs` | 236 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
-| `zedc` | `crates/zedc/src/agent_commands_tests.rs` | 487 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
-| `zedc` | `crates/zedc/src/commands.rs` | 327 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
-| `zedc` | `crates/zedc/src/commands_tests.rs` | 795 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/agent_commands_tests.rs` | 495 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/commands.rs` | 391 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/commands_tests.rs` | 875 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/cover_and_ports.rs` | 454 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/diff_commands.rs` | 292 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/doc_commands.rs` | 335 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/info_and_test.rs` | 329 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/inspect_commands.rs` | 138 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
-| `zedc` | `crates/zedc/src/main.rs` | 452 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
-| `zedc` | `crates/zedc/src/pkg_commands.rs` | 261 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/lib.rs` | 457 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/main.rs` | 9 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/merge_driver.rs` | 200 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/pkg_commands.rs` | 386 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/protocol_commands.rs` | 402 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/rewrite_commands.rs` | 253 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/rewrite_commands_tests.rs` | 170 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |

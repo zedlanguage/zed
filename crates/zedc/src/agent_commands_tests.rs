@@ -10,7 +10,7 @@ use zed_driver::hash_source_hex;
 
 use crate::agent_commands::{DevArgs, EditArgs, QueryArgs, SkillsAction, SkillsArgs, ViewArgs};
 use crate::inspect_commands::{ExplainArgs, MemArgs, SizeArgs, TargetsArgs};
-use crate::{CliDiagFormat, CliOptLevel, CliOutputMode, Command, execute};
+use crate::{BuildCliArgs, CliDiagFormat, CliOptLevel, CliOutputMode, Command, execute};
 
 #[test]
 fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
@@ -225,7 +225,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
     );
 
     // 5. build --target gpu refuses cleanly with TargetBlocker; --target cpu succeeds!
-    let blocked_res = execute(Command::Build {
+    let blocked_res = execute(Command::Build(BuildCliArgs {
         file: file.clone(),
         output: dir.join("gpu_bin"),
         strip: true,
@@ -241,12 +241,16 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         deny_warnings: false,
         cpu_tiers: None,
         dot_assign: false,
-    });
+        c_library: false,
+        debug: false,
+        debug_info: false,
+        strict: false,
+    }));
     let Err(blocked_err) = blocked_res else {
         return Err(anyhow!("expected TargetBlocker error for --target gpu"));
     };
     assert!(blocked_err.to_string().contains("E_TARGET_BLOCKED"));
-    let cpu_ok = execute(Command::Build {
+    let cpu_ok = execute(Command::Build(BuildCliArgs {
         file: file.clone(),
         output: dir.join("cpu_bin"),
         strip: true,
@@ -262,7 +266,11 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         deny_warnings: false,
         cpu_tiers: None,
         dot_assign: false,
-    })?;
+        c_library: false,
+        debug: false,
+        debug_info: false,
+        strict: false,
+    }))?;
     assert!(cpu_ok.contains("built "));
 
     // 6. check --fix-plan (with and without explicit --max-safety)

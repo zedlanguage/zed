@@ -1,19 +1,24 @@
-//! Multi-unit `check`/`run`/`build` and `pin` subcommand handlers for `zedc` (`R2-03`).
+//! Multi-unit `check`/`run`/`build` and `pin` subcommand handlers for `zedc` (`R2-03`, `R9-04c`).
 
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use zed_driver::{
-    BuildConfig, DiagFormat, OptLevel, PackageConfig, RemarkFilter, RepairSafety, RunConfig,
-    StdPortHost, SyntaxMode, build_aot, build_aot_with_cpu_tiers, compile_workspace_file,
-    fix_plan_workspace, parse_cpu_tiers_flag, parse_max_safety, pin_workspace,
-    render_target_blocker, render_unit_opt_remarks, render_workspace_diagnostics_with_remarks,
-    run_jit_recorded, run_jit_with_cli_args, validate_target_request,
+    BuildConfig, DiagFormat, OptLevel, OracleConfig, PackageConfig, RemarkFilter, RepairSafety,
+    RunConfig, StdPortHost, SyntaxMode, build_aot, build_aot_with_cpu_tiers,
+    compile_workspace_file, entry_arity, fix_plan_workspace, format_word_surface, kernel_to_word,
+    parse_cpu_tiers_flag, parse_max_safety, pin_workspace, render_target_blocker,
+    render_unit_opt_remarks, render_workspace_diagnostics_with_remarks, run_jit_recorded,
+    run_jit_with_cli_args, validate_target_request, verify_cli_differential_with_mode,
+    verify_differential_with_mode,
 };
+use zed_rt::RtContext;
 
-use crate::commands::{BuildArgs, CliExitCode, RunArgs, default_cli_caps, write_bytes};
+use crate::commands::{
+    BuildArgs, CliExitCode, RunArgs, default_cli_caps, read_source, write_bytes,
+};
 
 /// Runs `zedc pin <path> [--check] [--repin]`.
 pub(crate) fn cmd_pin(path: &Path, check: bool, repin: bool) -> Result<String> {
@@ -73,8 +78,7 @@ pub(crate) struct CheckOpts<'a> {
     pub(crate) syntax_mode: SyntaxMode,
 }
 
-/// Runs `zedc check <file> [--format ...] [--json] [--fix-plan [--max-safety <tier>]] [--verify-pins] [--remarks <filter>] [--deny-warnings]`
-/// with automatic multi-unit discovery, capability grant checking, and `@hash` pin verification.
+/// Runs `zedc check <file> ...` with multi-unit discovery, grant checking, and pin verification.
 pub(crate) fn cmd_check_pkg(opts: &CheckOpts<'_>) -> Result<String> {
     let remark_filter = RemarkFilter::parse(opts.remarks.unwrap_or("none"))?;
     let cfg = PackageConfig {
@@ -132,7 +136,7 @@ pub(crate) fn cmd_check_pkg(opts: &CheckOpts<'_>) -> Result<String> {
     }
 }
 
-/// Runs `zedc run <file> ... [--verify-pins] [--remarks <filter>] [--deny-warnings]` with multi-unit linking support.
+/// Runs `zedc run <file> ...` including `--interp`, `--diff-interp`, and `--debug-nan-origin`.
 pub(crate) fn cmd_run_pkg(args: &RunArgs<'_>, verify_pins: bool) -> Result<String> {
     let remark_filter = RemarkFilter::parse(args.remarks.unwrap_or("none"))?;
     let cfg = PackageConfig {
@@ -140,11 +144,26 @@ pub(crate) fn cmd_run_pkg(args: &RunArgs<'_>, verify_pins: bool) -> Result<Strin
         syntax_mode: args.syntax_mode,
         ..PackageConfig::default()
     };
-    let ws = compile_workspace_file(args.file, cfg)?;
+    let diff_source = if args.diff_interp {
+        Some(read_source(args.file)?.1)
+    } else {
+        None
+    };
+    let mut ws = compile_workspace_file(args.file, cfg)?;
     if args.deny_warnings && ws.diagnostics.warning_count() > 0 {
         bail!("{}", ws.render_diagnostics(DiagFormat::Plain));
     }
+    if args.interp {
+        if ws.has_errors() {
+            bail!("{}", ws.render_diagnostics(DiagFormat::Plain));
+        }
+        let unit = ws.compiled.as_mut().context("missing compiled entry")?;
+        return run_interp_mode(args, unit);
+    }
     let unit = ws.require_compiled()?;
+    if let Some(source) = diff_source {
+        return run_diff_interp_mode(args, unit, &source);
+    }
     if remark_filter.is_enabled() {
         let remarks = render_unit_opt_remarks(
             unit,
@@ -182,6 +201,9 @@ pub(crate) fn cmd_run_pkg(args: &RunArgs<'_>, verify_pins: bool) -> Result<Strin
         &cli_refs,
         Some(Box::new(StdPortHost::new(caps))),
     )?;
+    if args.debug_nan_origin {
+        report_nan_origin(args.file, &out.run.surface);
+    }
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     if out.cli_entry && out.exit_code != 0 {
@@ -194,7 +216,82 @@ pub(crate) fn cmd_run_pkg(args: &RunArgs<'_>, verify_pins: bool) -> Result<Strin
     }
 }
 
-/// Runs `zedc build <file> -o <out> ... [--target ...] [--backend ...] [--verify-pins] [--remarks <filter>] [--deny-warnings]`.
+fn run_interp_mode(args: &RunArgs<'_>, unit: &mut zed_driver::CompiledUnit) -> Result<String> {
+    let val = unit
+        .staged
+        .elaborated
+        .as_ref()
+        .context("missing kernel oracle")?
+        .kernel
+        .eval_entry(&mut unit.interner)?
+        .context("missing entry function")?;
+    let mut rt = RtContext::new(args.stack_limit);
+    let word = kernel_to_word(&mut rt, &val)?;
+    let wref = word.as_ref(&rt.heap)?;
+    let surface = format_word_surface(&rt, wref, &unit.interner);
+    let _ = rt.heap.release(word);
+    if args.debug_nan_origin {
+        report_nan_origin(args.file, &surface);
+    }
+    Ok(surface)
+}
+
+fn run_diff_interp_mode(
+    args: &RunArgs<'_>,
+    unit: &zed_driver::CompiledUnit,
+    source: &str,
+) -> Result<String> {
+    let ocfg = OracleConfig {
+        stack_limit: args.stack_limit,
+        opt_level: args.opt,
+        enable_proof_opts: args.enable_proof_opts,
+        strip_aot: true,
+        port_caps: default_cli_caps(),
+    };
+    if entry_arity(unit, true) == Some(1) {
+        let arg0 = args.file.to_string_lossy().into_owned();
+        let mut refs: Vec<&str> = Vec::with_capacity(1 + args.cli_args.len());
+        refs.push(&arg0);
+        for a in args.cli_args {
+            refs.push(a.as_str());
+        }
+        let rep = verify_cli_differential_with_mode(
+            "zedc_diff_interp_cli",
+            source,
+            &refs,
+            &ocfg,
+            args.syntax_mode,
+        )?;
+        return Ok(format!(
+            "diff-interp OK (4-way parity verified: exit={}, aot_bytes={})",
+            rep.exit_code, rep.aot_size_bytes
+        ));
+    }
+    let rep = verify_differential_with_mode("zedc_diff_interp", source, &ocfg, args.syntax_mode)?;
+    if args.debug_nan_origin {
+        report_nan_origin(args.file, &rep.kernel_canonical);
+    }
+    Ok(format!(
+        "diff-interp OK: {} (4-way parity verified, aot_bytes={})",
+        rep.kernel_canonical, rep.aot_size_bytes
+    ))
+}
+
+fn report_nan_origin(file: &Path, value: &str) {
+    if value.contains("NaN") {
+        eprintln!(
+            "nan-origin[debug]: detected NaN in `{}` (value={value})",
+            file.display()
+        );
+    } else {
+        eprintln!(
+            "nan-origin[debug]: clean finite result in `{}` (0 NaN stages)",
+            file.display()
+        );
+    }
+}
+
+/// Runs `zedc build <file> -o <out> ...` including `--c-library`, `--debug`, `--debug-info`, `--strict`.
 pub(crate) fn cmd_build_pkg(
     args: &BuildArgs<'_>,
     verify_pins: bool,
@@ -203,12 +300,20 @@ pub(crate) fn cmd_build_pkg(
     json: bool,
 ) -> Result<String> {
     let remark_filter = RemarkFilter::parse(args.remarks.unwrap_or("none"))?;
-    if target.is_some() || backend.is_some() {
-        let req_target = target.unwrap_or("cpu");
+    if args.debug_info && args.no_dwarf_explicit {
+        bail!("conflicting flags: `--debug-info` cannot be combined with `--no-dwarf`");
+    }
+    let eff_target = resolve_build_target(args.c_library, target)?;
+    if eff_target.is_some() || backend.is_some() {
+        let req_target = eff_target.unwrap_or("cpu");
         if let Err(blocker) = validate_target_request(req_target, backend) {
             bail!("{}", render_target_blocker(&blocker, json));
         }
     }
+    let parsed_tiers = match args.cpu_tiers {
+        Some(tier_spec) => Some((parse_cpu_tiers_flag(tier_spec)?, read_source(args.file)?)),
+        None => None,
+    };
     let cfg = PackageConfig {
         verify_pins,
         syntax_mode: args.syntax_mode,
@@ -218,7 +323,8 @@ pub(crate) fn cmd_build_pkg(
     if ws.has_errors() && json {
         bail!("{}", ws.render_diagnostics(DiagFormat::Json));
     }
-    if args.deny_warnings && ws.diagnostics.warning_count() > 0 {
+    let deny_warns = args.deny_warnings || args.strict;
+    if deny_warns && ws.diagnostics.warning_count() > 0 {
         let fmt = if json {
             DiagFormat::Json
         } else {
@@ -233,15 +339,22 @@ pub(crate) fn cmd_build_pkg(
         String::new()
     };
     let mut bcfg = BuildConfig::new(args.output);
-    bcfg.strip = args.strip;
-    bcfg.emit_dwarf = args.emit_dwarf;
-    bcfg.opt_level = args.opt;
+    bcfg.strip = if args.debug { false } else { args.strip };
+    bcfg.emit_dwarf = if args.debug || args.debug_info {
+        true
+    } else {
+        args.emit_dwarf
+    };
+    bcfg.opt_level = if args.debug { OptLevel::Fast } else { args.opt };
+    bcfg.enable_proof_opts = if args.debug {
+        false
+    } else {
+        args.enable_proof_opts
+    };
     bcfg.stack_limit = args.stack_limit;
     bcfg.port_caps = default_cli_caps();
     bcfg.output_mode = args.output_mode;
-    let built = if let Some(tier_spec) = args.cpu_tiers {
-        let tiers = parse_cpu_tiers_flag(tier_spec)?;
-        let (fname, src) = crate::commands::read_source(args.file)?;
+    let built = if let Some((tiers, (fname, src))) = parsed_tiers {
         build_aot_with_cpu_tiers(&fname, &src, &tiers, &bcfg)?.0
     } else {
         build_aot(unit, &bcfg)?
@@ -258,4 +371,16 @@ pub(crate) fn cmd_build_pkg(
     } else {
         Ok(format!("{}\n{summary}", remarks.trim_end_matches('\n')))
     }
+}
+
+fn resolve_build_target(c_library: bool, target: Option<&str>) -> Result<Option<&str>> {
+    if !c_library {
+        return Ok(target);
+    }
+    if let Some(t) = target
+        && t != "c-library"
+    {
+        bail!("conflicting flags: `--c-library` cannot be combined with `--target {t}`");
+    }
+    Ok(Some("c-library"))
 }

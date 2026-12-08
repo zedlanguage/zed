@@ -1,0 +1,402 @@
+//! Stdio Model Context Protocol facade (`zedc mcp`) and interactive execution
+//! / inspection kernel (`zedc kernel`) backed directly by live compiler queries
+//! (`R9-04c` `A9`, `design/06-01 §§1.1, 1.5`).
+
+#![forbid(unsafe_code)]
+
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::Args;
+use zed_driver::{
+    CompileConfig, JsonWriter, RunConfig, SyntaxMode, compile_source_with_mode, dev_snapshot_file,
+    dev_snapshot_source, explain_rule, render_dev_snapshot, render_skills_list, run_jit,
+};
+
+use crate::cover_and_ports::{CoverArgs, PortsArgs, cmd_cover, cmd_ports};
+
+/// CLI arguments for `zedc mcp`.
+#[derive(Debug, Args)]
+pub(crate) struct McpArgs {
+    /// Exit cleanly after processing a single JSON-RPC request (for scripting/tests).
+    #[arg(long)]
+    pub(crate) once: bool,
+    /// Optional workspace root directory.
+    #[arg(long)]
+    pub(crate) root: Option<PathBuf>,
+}
+
+/// CLI arguments for `zedc kernel`.
+#[derive(Debug, Args)]
+pub(crate) struct KernelArgs {
+    /// Optional Jupyter connection file path.
+    #[arg(long)]
+    pub(crate) connection_file: Option<PathBuf>,
+    /// Exit cleanly after handling a single request.
+    #[arg(long)]
+    pub(crate) once: bool,
+    /// Parse snippets using `SyntaxMode::DotAssign`.
+    #[arg(long)]
+    pub(crate) dot_assign: bool,
+}
+
+/// Runs `zedc mcp [--once] [--root <dir>]` over stdin/stdout JSON-RPC 2.0 lines.
+pub(crate) fn cmd_mcp(args: McpArgs) -> Result<String> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    let handled = serve_mcp_io(&mut reader, &mut writer, args.once)?;
+    let _ = args.root;
+    let _ = handled;
+    Ok(String::new())
+}
+
+/// Runs `zedc kernel [--connection-file <p>] [--once]` over JSON-framed stdio.
+pub(crate) fn cmd_kernel(args: KernelArgs) -> Result<String> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    let mode = if args.dot_assign {
+        SyntaxMode::DotAssign
+    } else {
+        SyntaxMode::Legacy
+    };
+    let _ = args.connection_file;
+    let _ = serve_kernel_io(&mut reader, &mut writer, mode, args.once)?;
+    Ok(String::new())
+}
+
+/// Deterministic stdio JSON-RPC 2.0 MCP loop backed by live compiler queries.
+pub(crate) fn serve_mcp_io(
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+    once: bool,
+) -> Result<usize> {
+    let mut handled = 0usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resp = handle_mcp_request(trimmed);
+        writeln!(writer, "{resp}")?;
+        writer.flush()?;
+        handled += 1;
+        if once {
+            break;
+        }
+    }
+    Ok(handled)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum JsonRpcId {
+    Str(String),
+    Num(String),
+}
+
+fn write_rpc_id(w: &mut JsonWriter, id: &JsonRpcId) {
+    match id {
+        JsonRpcId::Str(s) => w.field_str("id", s),
+        JsonRpcId::Num(n) => w.field_raw("id", n),
+    }
+}
+
+fn handle_mcp_request(req: &str) -> String {
+    let id = extract_json_id(req);
+    let method = extract_json_str(req, "method").unwrap_or_default();
+    match method.as_str() {
+        "initialize" => {
+            let mut w = JsonWriter::with_capacity(256);
+            w.begin_obj();
+            w.field_str("jsonrpc", "2.0");
+            write_rpc_id(&mut w, &id);
+            w.begin_field_obj("result");
+            w.field_str("server", "zedc-mcp");
+            w.field_str("version", env!("CARGO_PKG_VERSION"));
+            w.field_str("protocolVersion", "2024-11-05");
+            w.end_obj();
+            w.end_obj();
+            w.finish()
+        }
+        "tools/list" => {
+            let mut w = JsonWriter::with_capacity(256);
+            w.begin_obj();
+            w.field_str("jsonrpc", "2.0");
+            write_rpc_id(&mut w, &id);
+            w.begin_field_obj("result");
+            w.begin_field_arr("tools");
+            for name in ["dev", "explain", "skills", "ports", "cover"] {
+                w.str_val(name);
+            }
+            w.end_arr();
+            w.end_obj();
+            w.end_obj();
+            w.finish()
+        }
+        "tools/call" => dispatch_mcp_tool(&id, req),
+        _ => json_rpc_error(&id, -32601, "method not found"),
+    }
+}
+
+fn dispatch_mcp_tool(id: &JsonRpcId, req: &str) -> String {
+    let tool = extract_json_str(req, "name").unwrap_or_default();
+    let res: Result<String> = match tool.as_str() {
+        "explain" => {
+            let rule = match extract_json_str(req, "rule_id") {
+                Some(r) => r,
+                None => "list".to_owned(),
+            };
+            match explain_rule(&rule, true) {
+                Ok(s) => Ok(s),
+                Err(e) => Err(e.into()),
+            }
+        }
+        "skills" => Ok(render_skills_list(true)),
+        "dev" => match extract_json_str(req, "file") {
+            Some(f) => match dev_snapshot_file(&PathBuf::from(f)) {
+                Ok(s) => Ok(render_dev_snapshot(&s, true)),
+                Err(e) => Err(e.into()),
+            },
+            None => Err(anyhow::anyhow!("missing `file` argument")),
+        },
+        "ports" => match extract_json_str(req, "file") {
+            Some(f) => cmd_ports(PortsArgs {
+                file: PathBuf::from(f),
+                json: true,
+                dot_assign: false,
+            }),
+            None => Err(anyhow::anyhow!("missing `file` argument")),
+        },
+        "cover" => match extract_json_str(req, "file") {
+            Some(f) => cmd_cover(CoverArgs {
+                file: PathBuf::from(f),
+                json: true,
+                dot_assign: false,
+            }),
+            None => Err(anyhow::anyhow!("missing `file` argument")),
+        },
+        _ => Err(anyhow::anyhow!("unknown MCP tool `{tool}`")),
+    };
+    match res {
+        Ok(payload) => {
+            let mut w = JsonWriter::with_capacity(128 + payload.len());
+            w.begin_obj();
+            w.field_str("jsonrpc", "2.0");
+            write_rpc_id(&mut w, id);
+            w.begin_field_obj("result");
+            w.field_str("tool", &tool);
+            w.field_str("output", &payload);
+            w.end_obj();
+            w.end_obj();
+            w.finish()
+        }
+        Err(err) => json_rpc_error(id, -32602, &err.to_string()),
+    }
+}
+
+fn json_rpc_error(id: &JsonRpcId, code: i64, message: &str) -> String {
+    let mut w = JsonWriter::with_capacity(160);
+    w.begin_obj();
+    w.field_str("jsonrpc", "2.0");
+    write_rpc_id(&mut w, id);
+    w.begin_field_obj("error");
+    w.field_raw("code", &code.to_string());
+    w.field_str("message", message);
+    w.end_obj();
+    w.end_obj();
+    w.finish()
+}
+
+/// Deterministic JSON-framed Jupyter-compatible execution & inspection kernel loop.
+pub(crate) fn serve_kernel_io(
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+    mode: SyntaxMode,
+    once: bool,
+) -> Result<usize> {
+    let mut handled = 0usize;
+    let mut exec_count = 0u64;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let msg_type = extract_json_str(trimmed, "msg_type").unwrap_or_default();
+        let (reply, should_exit) = handle_kernel_msg(&msg_type, trimmed, mode, &mut exec_count);
+        writeln!(writer, "{reply}")?;
+        writer.flush()?;
+        handled += 1;
+        if once || should_exit {
+            break;
+        }
+    }
+    Ok(handled)
+}
+
+fn handle_kernel_msg(
+    msg_type: &str,
+    req: &str,
+    mode: SyntaxMode,
+    exec_count: &mut u64,
+) -> (String, bool) {
+    match msg_type {
+        "kernel_info_request" => {
+            let mut w = JsonWriter::with_capacity(220);
+            w.begin_obj();
+            w.field_str("msg_type", "kernel_info_reply");
+            w.field_str("status", "ok");
+            w.field_str("language", "zed");
+            w.field_str("implementation", "zedc");
+            w.field_str("version", env!("CARGO_PKG_VERSION"));
+            w.end_obj();
+            (w.finish(), false)
+        }
+        "execute_request" => {
+            *exec_count += 1;
+            let code = extract_json_str(req, "code").unwrap_or_default();
+            (execute_kernel_cell(&code, mode, *exec_count), false)
+        }
+        "inspect_request" => {
+            let code = extract_json_str(req, "code").unwrap_or_default();
+            (inspect_kernel_cell(&code), false)
+        }
+        "shutdown_request" => {
+            let mut w = JsonWriter::with_capacity(96);
+            w.begin_obj();
+            w.field_str("msg_type", "shutdown_reply");
+            w.field_str("status", "ok");
+            w.end_obj();
+            (w.finish(), true)
+        }
+        _ => {
+            let mut w = JsonWriter::with_capacity(128);
+            w.begin_obj();
+            w.field_str("msg_type", "error_reply");
+            w.field_str("status", "error");
+            w.field_str("error", "unsupported msg_type");
+            w.end_obj();
+            (w.finish(), false)
+        }
+    }
+}
+
+fn execute_kernel_cell(code: &str, mode: SyntaxMode, exec_count: u64) -> String {
+    let wrapped = if code.contains("main(") {
+        code.to_owned()
+    } else {
+        format!("main() = {code};\n")
+    };
+    let res = compile_source_with_mode("cell.zed", &wrapped, CompileConfig::default(), mode)
+        .and_then(|unit| {
+            if unit.has_errors() {
+                return Err(zed_driver::DriverError::CompileFailed {
+                    error_count: unit.diagnostics.error_count(),
+                    rendered: unit.render_diagnostics(zed_driver::DiagFormat::Plain),
+                });
+            }
+            run_jit(&unit, &RunConfig::default(), None)
+        });
+    let mut w = JsonWriter::with_capacity(256);
+    w.begin_obj();
+    w.field_str("msg_type", "execute_reply");
+    w.field_u64("execution_count", exec_count);
+    match res {
+        Ok(out) => {
+            w.field_str("status", "ok");
+            w.field_str("value", &out.surface);
+        }
+        Err(err) => {
+            w.field_str("status", "error");
+            w.field_str("error", &err.to_string());
+        }
+    }
+    w.end_obj();
+    w.finish()
+}
+
+fn inspect_kernel_cell(code: &str) -> String {
+    let mut w = JsonWriter::with_capacity(256);
+    w.begin_obj();
+    w.field_str("msg_type", "inspect_reply");
+    match dev_snapshot_source("inspect.zed", code) {
+        Ok(snap) => {
+            w.field_str("status", "ok");
+            w.field_bool("found", !snap.symbols.is_empty());
+            w.field_str("snapshot", &render_dev_snapshot(&snap, true));
+        }
+        Err(err) => {
+            w.field_str("status", "error");
+            w.field_str("error", &err.to_string());
+        }
+    }
+    w.end_obj();
+    w.finish()
+}
+
+/// Extracts a JSON-RPC 2.0 `"id"` supporting both quoted strings and raw integers.
+pub(crate) fn extract_json_id(json: &str) -> JsonRpcId {
+    if let Some(s) = extract_json_str(json, "id") {
+        return JsonRpcId::Str(s);
+    }
+    if let Some(start) = json.find("\"id\"")
+        && let Some(rest) = json[start + 4..].trim_start().strip_prefix(':')
+    {
+        let trimmed = rest.trim_start();
+        let end = trimmed
+            .bytes()
+            .enumerate()
+            .take_while(|&(i, b)| b.is_ascii_digit() || (i == 0 && b == b'-'))
+            .map(|(i, _)| i + 1)
+            .last()
+            .unwrap_or(0);
+        if end > 0 {
+            let num = &trimmed[..end];
+            if num != "-" {
+                return JsonRpcId::Num(num.to_owned());
+            }
+        }
+    }
+    JsonRpcId::Str("0".to_owned())
+}
+
+/// Minimal zero-dependency RFC 8259 string-field extractor (`"key": "value"`).
+pub(crate) fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = json.find(&needle)?;
+    let rest = json[start + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}

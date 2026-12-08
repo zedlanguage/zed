@@ -14,13 +14,24 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+zed-check = { path = "../zed-check" }
+zed-codegen.workspace = true
 zed-diag.workspace = true
 zed-driver.workspace = true
+zed-hash.workspace = true
 zed-intern.workspace = true
+zed-kernel.workspace = true
+zed-resolve = { path = "../zed-resolve" }
+zed-rt = { path = "../zed-rt" }
+zed-span.workspace = true
 zed-stage = { path = "../zed-stage" }
+zed-syntax.workspace = true
+zed-types.workspace = true
+zed-verify.workspace = true
+zed-zir.workspace = true
 
 [dev-dependencies]
-zed-span.workspace = true
+zed-benchkit.workspace = true
 
 [lints]
 workspace = true

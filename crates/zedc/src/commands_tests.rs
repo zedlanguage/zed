@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::commands::write_bytes;
-use crate::{CliDiagFormat, CliOptLevel, CliOutputMode, Command, execute};
+use crate::{BuildCliArgs, CliDiagFormat, CliOptLevel, CliOutputMode, Command, execute};
 
 fn check_cmd(file: PathBuf, format: CliDiagFormat, verify_pins: bool) -> Command {
     Command::Check {
@@ -30,7 +30,7 @@ fn build_cmd(
     output_mode: CliOutputMode,
     verify_pins: bool,
 ) -> Command {
-    Command::Build {
+    Command::Build(BuildCliArgs {
         file,
         output,
         strip,
@@ -46,7 +46,11 @@ fn build_cmd(
         deny_warnings: false,
         cpu_tiers: None,
         dot_assign: false,
-    }
+        c_library: false,
+        debug: false,
+        debug_info: false,
+        strict: false,
+    })
 }
 
 fn run_cmd(
@@ -66,6 +70,9 @@ fn run_cmd(
         remarks: None,
         deny_warnings: false,
         dot_assign: false,
+        interp: false,
+        diff_interp: false,
+        debug_nan_origin: false,
         args: Vec::new(),
     }
 }
@@ -119,10 +126,16 @@ fn all_commands_execute_happy_and_error_paths() {
     let wa = execute(check_cmd(warn_f, CliDiagFormat::Ansi, false)).unwrap();
     assert!(wa.contains("\x1b[") && wa.contains("0 errors"));
     assert!(
-        execute(Command::Test {
+        execute(Command::Test(crate::info_and_test::TestArgs {
             file: src.clone(),
-            stack_limit: 64
-        })
+            stack_limit: 64,
+            only: None,
+            skip: None,
+            replay_only: false,
+            mutate: false,
+            json: false,
+            dot_assign: false,
+        }))
         .is_ok()
     );
 
@@ -166,10 +179,16 @@ fn all_commands_execute_happy_and_error_paths() {
     let bad = dir.join("bad.zed");
     fs::write(&bad, "f(x: int) -> int = x + 1\ntest { 1 -> 9 }\n").unwrap();
     assert!(
-        execute(Command::Test {
+        execute(Command::Test(crate::info_and_test::TestArgs {
             file: bad.clone(),
-            stack_limit: 64
-        })
+            stack_limit: 64,
+            only: None,
+            skip: None,
+            replay_only: false,
+            mutate: false,
+            json: false,
+            dot_assign: false,
+        }))
         .is_err()
     );
     fs::write(&bad, "main() -> bool = 1;\n").unwrap();
@@ -221,10 +240,16 @@ fn all_commands_execute_happy_and_error_paths() {
         .is_err()
     );
     assert!(
-        execute(Command::Test {
+        execute(Command::Test(crate::info_and_test::TestArgs {
             file: missing.clone(),
-            stack_limit: 64
-        })
+            stack_limit: 64,
+            only: None,
+            skip: None,
+            replay_only: false,
+            mutate: false,
+            json: false,
+            dot_assign: false,
+        }))
         .is_err()
     );
     assert!(
@@ -264,10 +289,16 @@ fn all_commands_execute_happy_and_error_paths() {
         .is_err()
     );
     assert!(
-        execute(Command::Test {
+        execute(Command::Test(crate::info_and_test::TestArgs {
             file: dir.join("bad.zed"),
-            stack_limit: 64
-        })
+            stack_limit: 64,
+            only: None,
+            skip: None,
+            replay_only: false,
+            mutate: false,
+            json: false,
+            dot_assign: false,
+        }))
         .is_err()
     );
     assert!(
@@ -403,13 +434,22 @@ fn pkg_commands_execute_multi_unit_check_run_build_and_pin() {
 
 #[test]
 fn cli_enum_conversions_and_info_parse() -> anyhow::Result<()> {
-    use crate::{AotOutputMode, Cli, DiagFormat, OptLevel};
+    use crate::{Cli, ToolingCommand};
     use clap::Parser;
+    use zed_driver::{AotOutputMode, DiagFormat, OptLevel};
 
-    let info = execute(Command::Info)?;
+    let info = execute(Command::Tooling(ToolingCommand::Info(
+        crate::info_and_test::InfoArgs {
+            path: None,
+            json: false,
+        },
+    )))?;
     assert!(info.starts_with("zedc "));
     let parsed = Cli::try_parse_from(["zedc", "info"])?;
-    assert!(matches!(parsed.command, Command::Info));
+    assert!(matches!(
+        parsed.command,
+        Command::Tooling(ToolingCommand::Info(_))
+    ));
     let pin_parsed = Cli::try_parse_from(["zedc", "pin", "--check", "--repin", "pkg"])?;
     assert!(matches!(
         pin_parsed.command,
@@ -544,6 +584,9 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         remarks: Some("tailcall".to_owned()),
         deny_warnings: true,
         dot_assign: false,
+        interp: false,
+        diff_interp: false,
+        debug_nan_origin: false,
         args: Vec::new(),
     })?;
     assert_eq!(run_ok, "55");
@@ -558,6 +601,9 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             remarks: Some("reuse".to_owned()),
             deny_warnings: true,
             dot_assign: false,
+            interp: false,
+            diff_interp: false,
+            debug_nan_origin: false,
             args: Vec::new(),
         })?,
         "55"
@@ -573,6 +619,9 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             remarks: Some("bogus".to_owned()),
             deny_warnings: false,
             dot_assign: false,
+            interp: false,
+            diff_interp: false,
+            debug_nan_origin: false,
             args: Vec::new(),
         })
         .is_err()
@@ -588,6 +637,9 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             remarks: None,
             deny_warnings: true,
             dot_assign: false,
+            interp: false,
+            diff_interp: false,
+            debug_nan_origin: false,
             args: Vec::new(),
         })
         .is_err()
@@ -595,7 +647,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
 
     // Build with --remarks=all --deny-warnings succeeds & reports remarks; zero-match --remarks=reuse returns plain summary; bogus --remarks & warnings fail.
     let bin_path = dir.join("tail_bin");
-    let built = execute(Command::Build {
+    let built = execute(Command::Build(BuildCliArgs {
         file: tail_file.clone(),
         output: bin_path.clone(),
         strip: true,
@@ -611,9 +663,13 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         deny_warnings: true,
         cpu_tiers: None,
         dot_assign: false,
-    })?;
+        c_library: false,
+        debug: false,
+        debug_info: false,
+        strict: false,
+    }))?;
     assert!(built.contains("remark[R_OPT_TAILCALL]:") && built.contains("built "));
-    let built_no_rem = execute(Command::Build {
+    let built_no_rem = execute(Command::Build(BuildCliArgs {
         file: tail_file.clone(),
         output: bin_path,
         strip: true,
@@ -629,10 +685,14 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         deny_warnings: true,
         cpu_tiers: None,
         dot_assign: false,
-    })?;
+        c_library: false,
+        debug: false,
+        debug_info: false,
+        strict: false,
+    }))?;
     assert!(!built_no_rem.contains("remark[") && built_no_rem.contains("built "));
     assert!(
-        execute(Command::Build {
+        execute(Command::Build(BuildCliArgs {
             file: tail_file.clone(),
             output: dir.join("bogus_bin"),
             strip: true,
@@ -648,13 +708,17 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             deny_warnings: false,
             cpu_tiers: None,
             dot_assign: false,
-        })
+            c_library: false,
+            debug: false,
+            debug_info: false,
+            strict: false,
+        }))
         .is_err()
     );
     let err_file = dir.join("err.zed");
     fs::write(&err_file, "main() -> bool = 1;\n")?;
     assert!(
-        execute(Command::Build {
+        execute(Command::Build(BuildCliArgs {
             file: err_file,
             output: dir.join("err_bin"),
             strip: true,
@@ -670,12 +734,16 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             deny_warnings: false,
             cpu_tiers: None,
             dot_assign: false,
-        })
+            c_library: false,
+            debug: false,
+            debug_info: false,
+            strict: false,
+        }))
         .is_err()
     );
     for as_json in [false, true] {
         assert!(
-            execute(Command::Build {
+            execute(Command::Build(BuildCliArgs {
                 file: warn_file.clone(),
                 output: dir.join("warn_bin"),
                 strip: true,
@@ -691,7 +759,11 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
                 deny_warnings: true,
                 cpu_tiers: None,
                 dot_assign: false,
-            })
+                c_library: false,
+                debug: false,
+                debug_info: false,
+                strict: false,
+            }))
             .is_err()
         );
     }
@@ -727,7 +799,7 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         cpu_tiers: Some("baseline,v3".to_owned()),
     }))?;
     assert!(tiers_inspect.contains("; fn sum_tail"));
-    let tiers_build = execute(Command::Build {
+    let tiers_build = execute(Command::Build(BuildCliArgs {
         file: tail_file.clone(),
         output: dir.join("tiers_bin"),
         strip: true,
@@ -743,10 +815,14 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
         deny_warnings: false,
         cpu_tiers: Some("baseline,v3".to_owned()),
         dot_assign: false,
-    })?;
+        c_library: false,
+        debug: false,
+        debug_info: false,
+        strict: false,
+    }))?;
     assert!(tiers_build.contains("built "));
     assert!(
-        execute(Command::Build {
+        execute(Command::Build(BuildCliArgs {
             file: tail_file.clone(),
             output: dir.join("tiers_bad_bin"),
             strip: true,
@@ -762,7 +838,11 @@ fn remarks_deny_warnings_and_inspect_subcommand_unit_paths() -> anyhow::Result<(
             deny_warnings: false,
             cpu_tiers: Some("bogus_tier_name".to_owned()),
             dot_assign: false,
-        })
+            c_library: false,
+            debug: false,
+            debug_info: false,
+            strict: false,
+        }))
         .is_err()
     );
     assert!(
