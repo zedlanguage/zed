@@ -28,26 +28,28 @@
   "examples": [
     {
       "id": "ffi-export-and-foreign-contract",
-      "title": "`@export(\"c\")` pure C-ABI function with interval safety",
-      "description": "Exports `addExport` taking fixed-width `i32` parameters and returning overflow-free `i64`.",
+      "title": "Compute the result of an exported addition",
+      "description": "The native C export accepts two i32 values. The browser calls the same addition through the standalone Wasm entry.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "@export(\"c\")\naddExport(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> i64 = addExport(a: 19, b: 23);",
+      "code": "@export(\"c\")\naddExport(a: i32, b: i32) -> i64 = a + b;\nmain() -> int = addExport(a: 39, b: input());\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
       "expectedOutput": "int:42",
       "expectedTypes": [
-        "addExport: @export(\"c\") (i32, i32) -> i64"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "ffi-export-and-foreign-contract"
     }
   ],
   "experiments": [
     {
-      "id": "ffi-try-mul-export",
-      "title": "Export a multiplicative C kernel",
-      "prompt": "Try changing `addExport` to `mulExport(a: i32, b: i32) -> i64 = a * b;` and explore the DBSP boundary wave visualizer below.",
-      "hint": "Every exported symbol is audited to keep stripped standalone binaries under 1 MB with 0 compiler symbols.",
+      "id": "c-ffi-dlpack-change-input",
+      "title": "Change the right operand",
+      "prompt": "Set the right operand to 4 and predict the result before running.",
+      "hint": "Compare the result with the original input of 3.",
       "mode": "executable",
-      "tryCode": "@export(\"c\")\nmulExport(a: i32, b: i32) -> i64 = a * b;\n\nmain() -> i64 = mulExport(a: 6, b: 7);",
-      "expectedOutput": "int:42"
+      "tryCode": "@export(\"c\")\naddExport(a: i32, b: i32) -> i64 = a + b;\nmain() -> int = addExport(a: 39, b: input());\n\ninput() -> i32 = \"dial:4\".byte_at(5) - 48;",
+      "expectedOutput": "int:43",
+      "wasm": "ffi-export-and-foreign-contract"
     },
     {
       "id": "ffi-try-narrow-overflow",

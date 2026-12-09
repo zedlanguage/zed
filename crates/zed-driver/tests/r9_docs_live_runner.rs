@@ -462,30 +462,18 @@ fn reactive_playground_cross_validates_wasm_shim_and_node_browser_runner() -> Te
     assert_eq!(&shim_bytes[0..4], b"\0asm", "expected Wasm magic");
     assert!(shim_bytes.len() > 250, "unexpectedly tiny browser shim");
 
-    // P1-5: Verify embedded `DEFAULT_BROWSER_SHIM_WASM` bytes in `reactive_runner.js` match `wasi.zed` byte-for-byte.
+    // Verify `reactive_runner.js` replaced the legacy `DEFAULT_BROWSER_SHIM_WASM` stub
+    // with real `zedc`-compiled standalone Wasm modules under `docs/site/wasm/`.
     let runner_js = read_repo_file("docs/site/runtime/reactive_runner.js")?;
-    let start_marker = "DEFAULT_BROWSER_SHIM_WASM = new Uint8Array([";
-    let start_idx = runner_js
-        .find(start_marker)
-        .ok_or("missing DEFAULT_BROWSER_SHIM_WASM in reactive_runner.js")?
-        + start_marker.len();
-    let rest = &runner_js[start_idx..];
-    let end_idx = rest
-        .find("]);")
-        .ok_or("unterminated DEFAULT_BROWSER_SHIM_WASM array")?;
-    let mut js_bytes = Vec::with_capacity(shim_bytes.len());
-    for tok in rest[..end_idx].split(',') {
-        let t = tok.trim();
-        if !t.is_empty() {
-            js_bytes.push(
-                t.parse::<u8>()
-                    .map_err(|e| format!("bad shim byte `{t}`: {e}"))?,
-            );
-        }
-    }
+    assert!(
+        !runner_js.contains("DEFAULT_BROWSER_SHIM_WASM"),
+        "reactive_runner.js must not reintroduce the legacy DEFAULT_BROWSER_SHIM_WASM stub"
+    );
+    let quantize_wasm = fs::read(repo_root().join("docs/site/wasm/quantize.wasm"))?;
     assert_eq!(
-        js_bytes, shim_bytes,
-        "DEFAULT_BROWSER_SHIM_WASM drifted from wasi.zed"
+        &quantize_wasm[0..4],
+        b"\0asm",
+        "docs/site/wasm/quantize.wasm must be a real Wasm binary"
     );
 
     let tmp = TempDirGuard::new("wasm_shim")?;

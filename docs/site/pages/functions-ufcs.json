@@ -5,7 +5,7 @@
   "bfsLevel": 1,
   "anchor": "#functions-ufcs",
   "title": "Functions, Named Args, UFCS & `~infix~`",
-  "summary": "Every function parameter may be passed positionally, by name (in any order), or mixed (positional prefix followed by named suffix). Uniform Call Syntax (`x.f(a)`) chains left-to-right, `...` curries remaining arguments, and `~name~` calls any binary function infix.",
+  "summary": "Named arguments identify parameters at the call site. UFCS passes the receiver as the first argument.",
   "highlights": [],
   "prerequisites": [
     "bindings-blocks"
@@ -17,9 +17,9 @@
   "sections": [
     {
       "heading": "Named Arguments by Default & Uniform Call Syntax (UFCS)",
-      "body": "Callers choose at each call site whether to pass arguments positionally, by parameter name in any order, or as a positional prefix followed by a named suffix. Chain any function left-to-right with UFCS (`x.double.clamp(0, 42)` or `x.double.clamp(hi: 42, lo: 0)`).",
+      "body": "Use x.double.clamp(lo: 0, hi: 42) to double an input and pass the result to clamp.",
       "keyPoints": [
-        "Every function parameter works seamlessly with positional calls, named calls, and concise dot chaining.",
+        "Arguments identified by name may appear in any order.",
         "Named arguments make multi-parameter calls self-documenting at every call site.",
         "Traits pair interface methods with verifiable algebraic `@law` specifications checked statically."
       ]
@@ -32,23 +32,24 @@
       "description": "Chains `double` and `clamp` cleanly on an integer value.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "double(x: int) -> int = x * 2;\nclamp(v: int, lo: int, hi: int) -> int =\n  if v < lo { lo } else if v > hi { hi } else { v };\n\nmain() -> int = 25.double.clamp(0, 42);",
+      "code": "double(x: int) -> int = x * 2;\nclamp(v: int, lo: int, hi: int) -> int =\n  if v < lo then lo else if v > hi then hi else v;\nmain() -> int = (input() * 5).double.clamp(lo: 0, hi: 42);\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
       "expectedOutput": "int:42",
       "expectedTypes": [
-        "25.double: int",
-        "clamp: (int, int, int) -> int"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "ufcs-chain-clamp"
     }
   ],
   "experiments": [
     {
-      "id": "ufcs-try-inside-range",
-      "title": "Change input so `double` stays inside bounds",
-      "prompt": "Try changing `25` to `15` in `25.double.clamp(0, 42)` and watch the pipeline return `30` instead of clamping at `42`.",
-      "hint": "`15.double.clamp(0, 42)` desugars directly to `clamp(double(15), 0, 42)`.",
+      "id": "functions-ufcs-change-input",
+      "title": "Change the groups of five",
+      "prompt": "Set the groups of five to 3 and predict the result before running.",
+      "hint": "Compare the result with the original input of 5.",
       "mode": "executable",
-      "tryCode": "double(x: int) -> int = x * 2;\nclamp(v: int, lo: int, hi: int) -> int =\n  if v < lo { lo } else if v > hi { hi } else { v };\n\nmain() -> int = 15.double.clamp(0, 42);",
-      "expectedOutput": "int:30"
+      "tryCode": "double(x: int) -> int = x * 2;\nclamp(v: int, lo: int, hi: int) -> int =\n  if v < lo then lo else if v > hi then hi else v;\nmain() -> int = (input() * 5).double.clamp(lo: 0, hi: 42);\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
+      "expectedOutput": "int:30",
+      "wasm": "ufcs-chain-clamp"
     }
   ]
 }

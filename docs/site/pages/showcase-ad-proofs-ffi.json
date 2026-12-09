@@ -33,26 +33,28 @@
   "examples": [
     {
       "id": "ffi-export-scale-add",
-      "title": "Exported `@export(\"c\")` pure kernel with overflow-safe interval widening",
-      "description": "Exports an unboxed C-ABI function whose `i32 * i32 + i32` result widens cleanly into `i64` under Zed's interval refinement checker.",
+      "title": "Scale and bias an integer",
+      "description": "The native C export uses fixed-width arguments. The browser evaluates its arithmetic in Wasm.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "@export(\"c\")\nscaleAdd(k: i32, x: i32, bias: i32) -> i64 = x * k + bias;\n\nmain() -> i64 = scaleAdd(k: 3, x: 12, bias: 6);",
+      "code": "@export(\"c\")\nscaleAdd(k: i32, x: i32, bias: i32) -> i64 = x * k + bias;\nmain() -> i64 = scaleAdd(k: 3, x: 12, bias: input());\n\ninput() -> i32 = \"dial:6\".byte_at(5) - 48;",
       "expectedOutput": "int:42",
       "expectedTypes": [
-        "scaleAdd: @export(\"c\") (i32, i32, i32) -> i64"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "ffi-export-scale-add"
     }
   ],
   "experiments": [
     {
-      "id": "ffi-export-tweak",
-      "title": "Modify the linear kernel parameters",
-      "prompt": "Try changing the arguments to `scaleAdd(k: 4, x: 10, bias: 2)` and inspect how `@export(\"c\")` pins fixed-width `i32`/`i64` C ABI types with zero silent overflow.",
-      "hint": "Every `@export(\"c\")` signature generates a BLAKE3 layout digest and C11 `_Static_assert` header.",
+      "id": "showcase-ad-proofs-ffi-change-input",
+      "title": "Change the bias",
+      "prompt": "Set the bias to 2 and predict the result before running.",
+      "hint": "Compare the result with the original input of 6.",
       "mode": "executable",
-      "tryCode": "@export(\"c\")\nscaleAdd(k: i32, x: i32, bias: i32) -> i64 = x * k + bias;\n\nmain() -> i64 = scaleAdd(k: 4, x: 10, bias: 2);",
-      "expectedOutput": "int:42"
+      "tryCode": "@export(\"c\")\nscaleAdd(k: i32, x: i32, bias: i32) -> i64 = x * k + bias;\nmain() -> i64 = scaleAdd(k: 3, x: 12, bias: input());\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
+      "expectedOutput": "int:38",
+      "wasm": "ffi-export-scale-add"
     }
   ]
 }

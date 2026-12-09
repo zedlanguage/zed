@@ -28,11 +28,11 @@ use zed_check::erased::check_unit_erased;
 use zed_codegen::COMPILER_SYMBOL_DENYLIST;
 use zed_driver::{
     BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, build_aot,
-    compile_source, format_source, inspect_elf64, verify_differential,
+    compile_source_with_mode, inspect_elf64, verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::{SyntaxMode, format::format_source_canonical_with_mode, parse_module_with_mode};
 
 #[derive(Debug, Clone)]
 enum JsonVal {
@@ -631,70 +631,63 @@ fn check_single_snippet(
     want_err: Option<&str>,
     file_idx: u32,
 ) -> Result<bool, String> {
+    let tag = format!("[{topic_id}/{sid}]");
+    let dot = SyntaxMode::DotAssign;
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(file_idx), code, &mut interner);
+    let parsed = parse_module_with_mode(FileId(file_idx), code, &mut interner, dot);
     if !parsed.errors.is_empty() || parsed.top_decls.is_empty() {
-        return Err(format!(
-            "[{topic_id}/{sid}] parse failed: {:?}",
-            parsed.errors
-        ));
+        return Err(format!("{tag} parse failed: {:?}", parsed.errors));
     }
-    let unit = compile_source(&format!("{sid}.zed"), code, CompileConfig::default())
-        .map_err(|e| format!("[{topic_id}/{sid}] compile_source error: {e}"))?;
+    let unit = compile_source_with_mode(&format!("{sid}.zed"), code, CompileConfig::default(), dot)
+        .map_err(|e| format!("{tag} compile_source error: {e}"))?;
     if mode == "expected_error" {
-        let want_code =
-            want_err.ok_or_else(|| format!("[{topic_id}/{sid}] missing expectedErrorCode"))?;
+        let want_code = want_err.ok_or_else(|| format!("{tag} missing expectedErrorCode"))?;
         let codes: Vec<&str> = unit
             .diagnostics
             .as_slice()
             .iter()
             .map(|d| d.code.as_str())
             .collect();
-        if !unit.has_errors() || !codes.contains(&want_code) {
-            return Err(format!(
-                "[{topic_id}/{sid}] expected `{want_code}`, got {codes:?}"
-            ));
-        }
-        return Ok(false);
+        return if unit.has_errors() && codes.contains(&want_code) {
+            Ok(false)
+        } else {
+            Err(format!("{tag} expected `{want_code}`, got {codes:?}"))
+        };
     }
     if unit.has_errors() {
         return Err(format!(
-            "[{topic_id}/{sid}] check failed:\n{}",
+            "{tag} check failed:\n{}",
             unit.render_diagnostics(DiagFormat::Plain)
         ));
     }
     if code.contains("@erased") {
         let er = check_unit_erased(&parsed.arena, &parsed.top_decls, &interner);
         if !er.is_ok() {
-            return Err(format!(
-                "[{topic_id}/{sid}] check_unit_erased failed: {:?}",
-                er.refusals
-            ));
+            return Err(format!("{tag} check_unit_erased failed: {:?}", er.refusals));
         }
     }
-    let f1 = format_source(&format!("{sid}.zed"), code)
-        .map_err(|e| format!("[{topic_id}/{sid}] format_source failed: {e}"))?;
-    let f2 = format_source(&format!("{sid}.zed"), &f1.formatted)
-        .map_err(|e| format!("[{topic_id}/{sid}] second format_source failed: {e}"))?;
+    let f1 = format_source_canonical_with_mode(FileId(file_idx), code, dot)
+        .map_err(|e| format!("{tag} format_source failed: {e}"))?;
+    let f2 = format_source_canonical_with_mode(FileId(file_idx), &f1.formatted, dot)
+        .map_err(|e| format!("{tag} second format_source failed: {e}"))?;
     if f1.formatted != f2.formatted {
-        return Err(format!("[{topic_id}/{sid}] format_source not idempotent"));
+        return Err(format!("{tag} format_source not idempotent"));
     }
-    let expected = want_out.ok_or_else(|| format!("[{topic_id}/{sid}] missing expectedOutput"))?;
-    let run = |use_residual| {
-        jit::run_example(&unit, use_residual, want_stdout)
-            .map_err(|e| format!("[{topic_id}/{sid}] JIT (residual={use_residual}): {e}"))
+    let expected = want_out.ok_or_else(|| format!("{tag} missing expectedOutput"))?;
+    let run = |res| {
+        jit::run_example(&unit, res, want_stdout)
+            .map_err(|e| format!("{tag} JIT (residual={res}): {e}"))
     };
-    let pre = run(false)?;
-    let post = run(true)?;
+    let (pre, post) = (run(false)?, run(true)?);
     if pre.live_objects != 0 || post.live_objects != 0 {
         return Err(format!(
-            "[{topic_id}/{sid}] leaked objects: pre={}, post={}",
+            "{tag} leaked objects: pre={}, post={}",
             pre.live_objects, post.live_objects
         ));
     }
     if pre.canonical != post.canonical || post.canonical != expected {
         return Err(format!(
-            "[{topic_id}/{sid}] want=`{expected}`, pre=`{}`, post=`{}`",
+            "{tag} want=`{expected}`, pre=`{}`, post=`{}`",
             pre.canonical, post.canonical
         ));
     }
@@ -702,8 +695,13 @@ fn check_single_snippet(
 }
 
 fn audit_standalone_elf(topic_id: &str, sid: &str, tag: &str, code: &str) -> Result<(), String> {
-    let unit = compile_source(&format!("{tag}.zed"), code, CompileConfig::default())
-        .map_err(|e| format!("[{topic_id}/{sid}] ELF compile failed: {e}"))?;
+    let unit = compile_source_with_mode(
+        &format!("{tag}.zed"),
+        code,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )
+    .map_err(|e| format!("[{topic_id}/{sid}] ELF compile failed: {e}"))?;
     let tmp = TempDirGuard::new(tag)?;
     let built = build_aot(&unit, &BuildConfig::new(tmp.path.join(tag)))
         .map_err(|e| format!("[{topic_id}/{sid}] build_aot failed: {e}"))?;
@@ -900,8 +898,13 @@ fn docs_content_representative_four_way_differential_parity() -> Result<(), Stri
             let code = ex.str_field("code", sid)?;
             let expected = ex.str_field("expectedOutput", sid)?;
             let tag = format!("docs_{}", sid.replace('-', "_"));
-            let report = verify_differential(&tag, code, &OracleConfig::default())
-                .map_err(|e| format!("[{}/{}] 4-way parity failed: {e}", toc.id, sid))?;
+            let report = verify_differential_with_mode(
+                &tag,
+                code,
+                &OracleConfig::default(),
+                SyntaxMode::DotAssign,
+            )
+            .map_err(|e| format!("[{}/{}] 4-way parity failed: {e}", toc.id, sid))?;
             if report.max_check_executions > 1
                 || report.aot_size_bytes >= MAX_STANDALONE_AOT_BYTES
                 || report.kernel_canonical != expected

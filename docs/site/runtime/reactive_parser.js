@@ -369,8 +369,6 @@ export function parseProgram(code) {
       if (m[1] === '@bytes' && m[2]) sVal = Number(m[2]);
       line = line.slice(m[0].length);
     }
-    const isLocal = line.startsWith('local ');
-    if (isLocal) line = line.slice(6).trim();
     const bm = /^([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*([^=]+))?\s*=\s*(.+)$/.exec(line);
     if (!bm) {
       const exprText = line.endsWith(';') ? line.slice(0, -1).trim() : line;
@@ -408,7 +406,7 @@ export function parseProgram(code) {
     const estCost = cEval !== null ? cEval : (isNarrow ? 160 : isLutCall ? 180 : baseStratum === 1 ? 80 : deps.size === 0 ? 10 : 64);
     rawByName.set(name, rawNodes.length);
     rawNodes.push({
-      rawIdx: rawNodes.length, name, annot, rhs, ast: parsed.node, deps: [...deps], isLocal,
+      rawIdx: rawNodes.length, name, annot, rhs, ast: parsed.node, deps: [...deps],
       baseStratum, isWaveRoot, isNarrow, isSecret, isImpure, isUntrusted,
       isLazyGuard: annots.has('@lazyGuard'), isTotal: annots.has('@total'),
       domK: domK > 0 ? domK : (isLutCall ? 16 : 0), cEval: estCost, sVal, minTrips,
@@ -453,27 +451,6 @@ export function isFullModuleSyntax(code) {
   return /\b(struct|enum|trait|impl|type|unit|extern|module|import|for|match|loop|while|fn|with|gives|ensures|requires)\b/.test(s)
     || /<-|->|::|\[|\]|\.\w+\s*\(|\bmain\s*\(/.test(s)
     || /^\s*[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)\s*(?:->|=|\{)/m.test(s);
-}
-
-export function evaluateTopicForUi(runner, topic, code, opts = {}) {
-  const res = runner.eval(code, opts);
-  if (res && res.ok) {
-    return {
-      ok: true, mode: 'live', output: String(res.output ?? ''),
-      inlays: Array.isArray(res.inlays) ? res.inlays : [], repairs: [], error: null, dagViz: res.dagViz ?? null,
-    };
-  }
-  if (res && res.unsupportedSubset) {
-    if (topic && code.trim() === topic.example.code.trim()) {
-      return { ok: true, mode: 'verified_offline', output: topic.example.expectedOutput, inlays: topic.example.expectedTypes ?? [], repairs: [], error: null, dagViz: null };
-    }
-    if (topic?.experiment && code.trim() === topic.experiment.tryCode.trim()) {
-      return { ok: true, mode: 'verified_offline_experiment', output: '(Full-module Zed experiment loaded — verified offline via zedc)', inlays: topic.example.expectedTypes ?? [], repairs: [], error: null, dagViz: null };
-    }
-  }
-  const errMsg = res?.error ?? 'evaluation failed';
-  const mode = res?.unsupportedSubset ? 'unsupported_subset' : 'error';
-  return { ok: false, mode, error: errMsg, output: `Error: ${errMsg}`, inlays: [], repairs: Array.isArray(res?.repairs) ? res.repairs : [], dagViz: null };
 }
 
 export function formatZedCanonical(code) {

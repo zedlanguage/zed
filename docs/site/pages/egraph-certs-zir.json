@@ -29,26 +29,28 @@
   "examples": [
     {
       "id": "egraph-certified-identity",
-      "title": "Certified algebraic equivalence lowered to RVSDG ZIR",
-      "description": "Demonstrates an algebraic identity certified by e-graph witness before Cranelift AOT emission.",
+      "title": "Evaluate an algebraic identity",
+      "description": "Compare the result of (x + x) + (x * 0) with twice the input.",
       "mode": "executable",
       "parityCheck": true,
-      "code": "linearIdentity(x: int) -> int = (x + x) + (x * 0);\n\nmain() -> int = linearIdentity(x: 21);",
+      "code": "linearIdentity(x: int) -> int = (x + x) + (x * 0);\nmain() -> int = linearIdentity(x: 20 + input());\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
       "expectedOutput": "int:42",
       "expectedTypes": [
-        "(x + x) + (x * 0) == x * 2 (certified)"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "egraph-certified-identity"
     }
   ],
   "experiments": [
     {
-      "id": "egraph-try-rewritten-form",
-      "title": "Compare the simplified form `x * 2`",
-      "prompt": "Try rewriting the body directly as `x * 2` and verify identical canonical output `int:42` across all 4 compiler tiers.",
-      "hint": "Every certified optimization preserves bit-identical output against the reference kernel.",
+      "id": "egraph-certs-zir-change-input",
+      "title": "Change the offset from twenty",
+      "prompt": "Set the offset from twenty to 2 and predict the result before running.",
+      "hint": "Compare the result with the original input of 1.",
       "mode": "executable",
-      "tryCode": "linearIdentity(x: int) -> int = x * 2;\nmain() -> int = linearIdentity(x: 21);",
-      "expectedOutput": "int:42"
+      "tryCode": "linearIdentity(x: int) -> int = (x + x) + (x * 0);\nmain() -> int = linearIdentity(x: 20 + input());\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
+      "expectedOutput": "int:44",
+      "wasm": "egraph-certified-identity"
     }
   ]
 }

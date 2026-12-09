@@ -43,32 +43,33 @@
       "description": "Recovers cleanly when dividing by zero while returning exact `int`.",
       "mode": "executable",
       "parityCheck": true,
-      "code": "safeRatio(a: int, b: int) -> int =\n  (a div b) else #divByZero -> 0;\n\nmain() -> int = safeRatio(84, 2) + safeRatio(10, 0);",
+      "code": "safeRatio(a: int, b: int) -> int = (a div b) else #divByZero -> 0;\nmain() -> int = safeRatio(a: 84, b: input());\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
       "expectedOutput": "int:42",
       "expectedTypes": [
-        "a div b: int | #divByZero",
-        "safeRatio: (int, int) -> int"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "types-safe-division"
     }
   ],
   "experiments": [
+    {
+      "id": "showcase-types-failures-change-input",
+      "title": "Change the divisor",
+      "prompt": "Set the divisor to 0 and predict the result before running.",
+      "hint": "Compare the result with the original input of 2.",
+      "mode": "executable",
+      "tryCode": "safeRatio(a: int, b: int) -> int = (a div b) else #divByZero -> 0;\nmain() -> int = safeRatio(a: 84, b: input());\n\ninput() -> i32 = \"dial:0\".byte_at(5) - 48;",
+      "expectedOutput": "int:0",
+      "wasm": "types-safe-division"
+    },
     {
       "id": "types-omit-div-handler",
       "title": "Omit the `#divByZero` recovery handler",
       "prompt": "Try returning `a div b` directly from a function declared `-> int` and watch `zed-check` report `E_UNHANDLED_FAILURE`.",
       "hint": "Add `else #divByZero -> 0` or widen the return type to `int | #divByZero`.",
       "mode": "expected_error",
-      "tryCode": "unsafeRatio(a: int, b: int) -> int = a div b;\nmain() -> int = unsafeRatio(84, 2);",
+      "tryCode": "unsafeRatio(a: int, b: int) -> int = a div b;\nmain() -> int = unsafeRatio(a: 84, b: 2);",
       "expectedErrorCode": "E_UNHANDLED_FAILURE"
-    },
-    {
-      "id": "types-refine-positive-divisor",
-      "title": "Prove non-zero divisor via branch narrowing",
-      "prompt": "Try guarding `if b != 0` or passing a positive literal `84 div 2` and see `#divByZero` disappear statically.",
-      "hint": "With a non-zero literal `2`, `84 div 2` has exact type `int`.",
-      "mode": "executable",
-      "tryCode": "main() -> int = (84 div 2) else #divByZero -> 0;",
-      "expectedOutput": "int:42"
     }
   ],
   "visualizer": {

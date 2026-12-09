@@ -1,49 +1,53 @@
-// Regression verification for `docs/site/workbench.js` (`P19` W2).
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {createReactiveRunner, PROFILES} from './runtime/reactive_runner.js';
+import {loadModule} from './runtime/lesson_wasm.js';
+import {evaluateWorkbench, formatWorkbenchOutput, resetWorkbenchSession} from './workbench.js';
 
-import { createReactiveRunner } from './runtime/reactive_runner.js';
-import { evaluateWorkbench, formatWorkbenchOutput, resetWorkbenchSession } from './workbench.js';
+const topic = JSON.parse(fs.readFileSync(new URL('./toc.json', import.meta.url)))
+  .tiers.flatMap(tier => tier.topics).find(t => t.id === 'ddg-parallelism');
+const code = topic.example.code;
+const calls = [];
+const runner = createReactiveRunner(async id => {
+  const run = await loadModule(id);
+  return arg => { calls.push([id, arg]); return run(arg); };
+});
+let slots = new Set();
+for (const profile of PROFILES.keys()) {
+  resetWorkbenchSession(runner, topic);
+  calls.length = 0;
+  // Corrupting example metadata cannot change execution.
+  topic.example.expectedOutput = 'int:-999';
+  const initial = await evaluateWorkbench(runner, topic, code, profile, 40);
+  assert.equal(formatWorkbenchOutput(initial.res), 'int:44');
+  assert.deepEqual(calls, [['quantize',40],[topic.example.wasm,4],[topic.example.wasm,4]]);
+  assert.match(initial.svg, /Lesson result = 44/);
+  assert.match(initial.table, />44</);
+  assert.match(initial.chart, /Result 44/);
+  slots.add(initial.res.dagViz.summary.memoSlots);
 
-const topic = {
-  id: 'frames-dbsp',
-  example: { code: 'main() -> int = 1;', expectedOutput: 'int:1', expectedTypes: [] },
-};
-
-// 1. Stub runner records exact `{ sessionId, profile }` forwarded by `evaluateWorkbench`.
-let recordedOpts = null;
-const stubRunner = {
-  evaluateTopic(_t, _code, opts) {
-    recordedOpts = opts;
-    return { ok: true, mode: 'live', output: 'int:1', inlays: [], dagViz: null };
-  },
-};
-const stubOut = await evaluateWorkbench(stubRunner, topic, 'x = 1;\nx', '#tiny');
-assert.equal(stubOut.res.ok, true);
-assert.equal(recordedOpts?.sessionId, 'topic:frames-dbsp');
-assert.equal(recordedOpts?.profile, '#tiny');
-
-// 2. Real runner renders reactive DAG SVG with `data-viz="reactive_dag"` and tracks wave sessions.
-const runner = createReactiveRunner();
-const w0 = await evaluateWorkbench(runner, topic, '@reactive s = 1;\ny = s + 1;\ny', '#balanced');
-assert.equal(w0.res.ok, true);
-assert.equal(w0.res.output, 'int:2');
-assert.ok(w0.svg.includes('data-viz="reactive_dag"'), 'expected reactive_dag SVG');
-
-const w1 = await evaluateWorkbench(runner, topic, '@reactive s = 2;\ny = s + 1;\ny', '#balanced');
-assert.equal(w1.res.ok, true);
-assert.equal(w1.res.output, 'int:3');
-assert.equal(w1.res.dagViz?.summary?.waveIndex, 1);
-assert.equal(w1.res.dagViz?.summary?.profile, '#balanced');
-assert.ok(w1.svg.includes('data-viz="reactive_dag"'));
-
-assert.equal(
-  formatWorkbenchOutput({ ok: true, mode: 'verified_offline', output: 'int:42' }),
-  '[verified offline · zedc] int:42',
-);
-assert.equal(
-  formatWorkbenchOutput({ ok: false, mode: 'unsupported_subset', error: 'Line 1: syntax' }),
-  'Error: Line 1: syntax',
-);
-
-resetWorkbenchSession(runner, topic);
+  calls.length = 0;
+  const steady = await evaluateWorkbench(runner, topic, code, profile, 42);
+  assert.deepEqual(calls, [['quantize',42]]);
+  assert.equal(steady.res.dagViz.summary.earlyCutoffHits, 1);
+  assert.match(steady.table, /cutoff_skipped/);
+  assert.equal(steady.res.dagViz.nodes.find(n => n.name === 'Reference result').evalStatus, 'cached_cold');
+  const change = await evaluateWorkbench(runner, topic, code, profile, 50);
+  assert.equal(change.res.output, 'int:53');
+  assert.match(change.chart, /Result 53/);
+  assert.deepEqual(calls.slice(1), [['quantize',50],[topic.example.wasm,5]]);
+  calls.length = 0;
+  const back = await evaluateWorkbench(runner, topic, code, profile, 40);
+  assert.equal(back.res.output, 'int:44');
+  assert.equal(calls.length, profile === '#tiny' ? 2 : 1);
+}
+assert.equal(slots.size, 4);
+calls.length = 0;
+const switched = await evaluateWorkbench(runner, topic, code, '#balanced', 40);
+assert.equal(switched.res.dagViz.summary.profile, '#balanced');
+assert.equal(calls.length, 0);
+const changedReference = await evaluateWorkbench(runner, topic, code, '#balanced', 40, 8);
+assert.deepEqual(calls, [[topic.example.wasm,8]]);
+assert.equal(changedReference.res.value, 44n);
+assert.equal(changedReference.res.dagViz.nodes.find(n => n.name === 'Reference result').value, 92n);
 console.log('WORKBENCH_TESTS_OK');

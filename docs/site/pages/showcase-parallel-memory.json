@@ -35,23 +35,24 @@
       "description": "Evaluates `left` and `right` as independent DDG siblings guarded by parallel `&&&`.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "inRange(x: int) -> bool = x >= 0 &&& x <= 100;\n\ncompute(x: int) -> int = {\n  local left = x * 3;\n  local right = x + 12;\n  if inRange(x) { left + right } else { 0 }\n};\n\nmain() -> int = compute(10);",
+      "code": "inRange(x: int) -> bool = x >= 0 &&& x <= 100;\ncompute(x: int) -> int = {\n  left = x * 3;\n  right = x + 12;\n  if inRange(x:) then left + right else 0\n};\nmain() -> int = compute(x: input() * 10);\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
       "expectedOutput": "int:52",
       "expectedTypes": [
-        "inRange: (int) -> bool",
-        "left, right: independent DDG lanes"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "parallel-and-branches"
     }
   ],
   "experiments": [
     {
-      "id": "parallel-out-of-range",
-      "title": "Trigger `&&&` short-circuit cancellation",
-      "prompt": "Try changing `compute(10)` to `compute(150)` and observe the `else` branch returning `-1` when `x <= 100` resolves `false`.",
-      "hint": "With `150`, the right operand of `&&&` is false, cancelling parallel evaluation cleanly.",
+      "id": "showcase-parallel-memory-change-input",
+      "title": "Change the groups of ten",
+      "prompt": "Set the groups of ten to 2 and predict the result before running.",
+      "hint": "Compare the result with the original input of 1.",
       "mode": "executable",
-      "tryCode": "inRange(x: int) -> bool = x >= 0 &&& x <= 100;\ncompute(x: int) -> int = if inRange(x) { x * 4 + 12 } else { -1 };\n\nmain() -> int = compute(150);",
-      "expectedOutput": "int:-1"
+      "tryCode": "inRange(x: int) -> bool = x >= 0 &&& x <= 100;\ncompute(x: int) -> int = {\n  left = x * 3;\n  right = x + 12;\n  if inRange(x:) then left + right else 0\n};\nmain() -> int = compute(x: input() * 10);\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
+      "expectedOutput": "int:92",
+      "wasm": "parallel-and-branches"
     }
   ],
   "visualizer": {

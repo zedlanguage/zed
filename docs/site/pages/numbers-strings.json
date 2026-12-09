@@ -29,27 +29,27 @@
     {
       "id": "numbers-euclidean-div-mod",
       "title": "Euclidean integer arithmetic",
-      "description": "Demonstrates `div`, non-negative Euclidean `mod` on a negative dividend, and integer exponentiation.",
+      "description": "Combine a Euclidean quotient, the remainder of a negative dividend, and a power of two.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "main() -> int = {\n  local q = (45 div 2) else #divByZero -> 0;\n  local r = (-7 mod 2) else #divByZero -> 0;\n  local p = 2 * 2 * 2 * 2;\n  q + r + p + 3\n};",
+      "code": "main() -> int = {\n  q = 45 div 2;\n  r = -7 mod 2;\n  p = 2 * 2 * 2 * 2;\n  q + r + p + input()\n};\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
       "expectedOutput": "int:42",
       "expectedTypes": [
-        "q: int",
-        "r: int",
-        "p: int"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "numbers-euclidean-div-mod"
     }
   ],
   "experiments": [
     {
-      "id": "numbers-try-neg-mod",
-      "title": "Verify Euclidean remainder on `-7 mod 4`",
-      "prompt": "Try evaluating `(-7 mod 4) else #divByZero -> 0` and verify Euclidean modulo returns `1` (never `-3`).",
-      "hint": "Because `-7 = (-2) * 4 + 1`, the Euclidean remainder is `+1`.",
+      "id": "numbers-strings-change-input",
+      "title": "Change the final addend",
+      "prompt": "Set the final addend to 6 and predict the result before running.",
+      "hint": "Compare the result with the original input of 3.",
       "mode": "executable",
-      "tryCode": "main() -> int = (-7 mod 4) else #divByZero -> 0;",
-      "expectedOutput": "int:1"
+      "tryCode": "main() -> int = {\n  q = 45 div 2;\n  r = -7 mod 2;\n  p = 2 * 2 * 2 * 2;\n  q + r + p + input()\n};\n\ninput() -> i32 = \"dial:6\".byte_at(5) - 48;",
+      "expectedOutput": "int:45",
+      "wasm": "numbers-euclidean-div-mod"
     }
   ]
 }

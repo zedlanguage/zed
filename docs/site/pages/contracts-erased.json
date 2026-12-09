@@ -29,27 +29,28 @@
   "examples": [
     {
       "id": "contracts-erased-packet",
-      "title": "Zero-byte `@erased` ghost model with `@law` and `@ensure`",
-      "description": "Pairs an erased specification struct with an algebraic `@law` and `@ensure` contract that compiles away cleanly before codegen.",
+      "title": "Packet score and erased audit data",
+      "description": "The packet contributes its tag and value to the sum. The audit witness is erased.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "@erased\nstruct GhostAudit {\n  seq: int = 0\n}\n\nstruct Packet {\n  tag: u8 = 0,\n  val: u64 = 0\n}\n\n@law\npacketNonNeg(tag: u8, val: u64) -> bool = tag + val >= 0;\n\n@ensure(tag + val >= 0)\npacketScore(tag: u8, val: u64) -> int = tag + val;\n\nmain() -> int = {\n  local p = Packet(tag: 1, val: 41);\n  packetScore(tag: p.tag, val: p.val)\n};",
+      "code": "@erased\nstruct GhostAudit { seq: int = 0 }\nstruct Packet { tag: int, val: int }\nmain() -> int = {\n  p = Packet(tag: input(), val: 41);\n  p.tag + p.val\n};\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
       "expectedOutput": "int:42",
       "expectedTypes": [
-        "GhostAudit: 0 runtime bytes",
-        "packetScore: (u8, u64) -> int"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "contracts-erased-packet"
     }
   ],
   "experiments": [
     {
-      "id": "contracts-try-header",
-      "title": "Add a second erased proof witness alongside a header struct",
-      "prompt": "Try defining `@erased struct ProofWitness { epoch: int = 0 }` alongside `Header { kind: u16, len: u32 }` and verify runtime fields compute cleanly while `ProofWitness` occupies zero runtime bytes.",
-      "hint": "Runtime code accesses `h.kind` and `h.len` without ever allocating storage for erased specification models.",
+      "id": "contracts-erased-change-input",
+      "title": "Change the packet tag",
+      "prompt": "Set the packet tag to 2 and predict the result before running.",
+      "hint": "Compare the result with the original input of 1.",
       "mode": "executable",
-      "tryCode": "@erased\nstruct ProofWitness {\n  epoch: int = 0\n}\n\nstruct Header {\n  kind: u16 = 0,\n  len: u32 = 0\n}\n\nmain() -> int = {\n  local h = Header(kind: 2, len: 6);\n  h.kind + h.len\n};",
-      "expectedOutput": "int:8"
+      "tryCode": "@erased\nstruct GhostAudit { seq: int = 0 }\nstruct Packet { tag: int, val: int }\nmain() -> int = {\n  p = Packet(tag: input(), val: 41);\n  p.tag + p.val\n};\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
+      "expectedOutput": "int:43",
+      "wasm": "contracts-erased-packet"
     }
   ]
 }

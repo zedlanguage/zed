@@ -1,11 +1,7 @@
-// Client-side Interactive Reactive Playground Harness (`R9-01c/docs-live-runner`):
-// Implements Zed's 5-tier ChangeStratum lattice, 4-axis ReactivityProfile
-// (`#tiny`, `#balanced`, `#throughput`, `#playground`), hot-path transitive closure
-// `Reach+(R_wave)` incremental wave execution, Adapton early cutoff, and Wasm Browser
-// Runtime Shim integration (`zed/backend/wasm/wasi.zed`). Zero external CDNs.
-
+// Reactive scheduler and compiled tutorial entry points.
+import { createLessonRunner } from './lesson_wasm.js';
 import { MinHeap } from './min_heap.js';
-import { checkAnnotation, evalAst, evaluateTopicForUi, formatValue, formatZedCanonical, isFullModuleSyntax, parseProgram } from './reactive_parser.js';
+import { checkAnnotation, evalAst, formatValue, formatZedCanonical, isFullModuleSyntax, parseProgram } from './reactive_parser.js';
 
 const STRATA = Object.freeze(['Static', 'InitOnce', 'LoopInvariant', 'WaveReactive', 'HotTransient']);
 const ACTIONS = Object.freeze([
@@ -28,32 +24,6 @@ export const PROFILES = new Map([
   ['#balanced', Object.freeze({ id: 1, name: '#balanced', wCompile: 10000000, cw: 2, mLut: 65536, codeW: 4, mMemo: 4194304, memW: 2, maxUntrusted: 4096 })],
   ['#throughput', Object.freeze({ id: 2, name: '#throughput', wCompile: 100000000, cw: 1, mLut: 1048576, codeW: 1, mMemo: 67108864, memW: 1, maxUntrusted: 16384 })],
   ['#playground', Object.freeze({ id: 3, name: '#playground', wCompile: 500000, cw: 3, mLut: 32768, codeW: 8, mMemo: 16777216, memW: 1, maxUntrusted: 1024 })],
-]);
-
-// Verified Browser Runtime Shim Wasm bytes matching `zed/backend/wasm/wasi.zed`.
-export const DEFAULT_BROWSER_SHIM_WASM = new Uint8Array([
-  0, 97, 115, 109, 1, 0, 0, 0,
-  1, 16, 3, 96, 1, 127, 1, 127, 96, 0, 1, 127, 96, 2, 127, 127, 1, 126,
-  3, 5, 4, 0, 0, 1, 2, 5, 4, 1, 1, 1, 16,
-  6, 12, 2, 127, 1, 65, 248, 7, 11, 127, 1, 65, 0, 11,
-  7, 95, 5,
-  6, 109, 101, 109, 111, 114, 121, 2, 0,
-  17, 122, 101, 100, 95, 98, 114, 111, 119, 115, 101, 114, 95, 97, 108, 108, 111, 99, 0, 0,
-  16, 122, 101, 100, 95, 98, 114, 111, 119, 115, 101, 114, 95, 102, 114, 101, 101, 0, 1,
-  24, 122, 101, 100, 95, 98, 114, 111, 119, 115, 101, 114, 95, 104, 97, 110, 100, 108, 101, 95, 99, 111, 117, 110, 116, 0, 2,
-  16, 122, 101, 100, 95, 98, 114, 111, 119, 115, 101, 114, 95, 101, 118, 97, 108, 0, 3,
-  10, 234, 1, 4,
-  120, 1, 3, 127, 32, 0, 65, 0, 72, 32, 0, 65, 128, 128, 192, 0, 74, 114, 4, 64, 65, 127, 15, 11,
-  35, 0, 65, 8, 106, 34, 1, 32, 0, 106, 65, 7, 106, 65, 120, 113, 34, 2, 65, 128, 128, 192, 0, 74, 4, 64, 65, 127, 15, 11,
-  63, 0, 65, 16, 116, 33, 3, 32, 2, 32, 3, 74, 4, 64, 32, 2, 32, 3, 107, 65, 255, 255, 3, 106, 65, 16, 118, 64, 0,
-  65, 127, 70, 4, 64, 65, 127, 15, 11, 11, 32, 1, 65, 8, 107, 65, 177, 136, 149, 210, 5, 54, 2, 0, 32, 2, 36, 0,
-  35, 1, 65, 1, 106, 36, 1, 32, 1, 11,
-  61, 0, 32, 0, 65, 128, 8, 78, 32, 0, 35, 0, 76, 113, 32, 0, 65, 7, 113, 69, 113, 4, 64,
-  32, 0, 65, 8, 107, 40, 2, 0, 65, 177, 136, 149, 210, 5, 70, 4, 64,
-  32, 0, 65, 8, 107, 65, 0, 54, 2, 0, 35, 1, 65, 1, 107, 36, 1, 11, 11, 35, 1, 11,
-  4, 0, 35, 1, 11,
-  44, 2, 1, 127, 1, 126, 2, 64, 3, 64, 32, 2, 32, 1, 78, 13, 1, 32, 3, 32, 0, 32, 2, 106, 45, 0, 0, 173, 124, 33, 3,
-  32, 2, 65, 1, 106, 33, 2, 12, 0, 11, 11, 32, 3, 11,
 ]);
 
 function normalizeProfile(name) {
@@ -204,40 +174,11 @@ function markSubtreeSkipped(adj, startId, statuses, inQueue) {
   }
 }
 
-export { evaluateTopicForUi };
 
-export function createReactiveRunner() {
+
+export function createReactiveRunner(load) {
   const sessions = new Map();
-  let wasmShim = null;
-
-  async function initWasmShim(wasmBytes = DEFAULT_BROWSER_SHIM_WASM) {
-    const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : new Uint8Array(wasmBytes);
-    if (bytes.length < 8 || bytes[0] !== 0 || bytes[1] !== 97 || bytes[2] !== 115 || bytes[3] !== 109) {
-      throw new Error('Invalid WebAssembly magic header');
-    }
-    const { instance } = await WebAssembly.instantiate(bytes, {});
-    const ex = instance.exports;
-    for (const req of ['memory', 'zed_browser_alloc', 'zed_browser_free', 'zed_browser_handle_count', 'zed_browser_eval']) {
-      if (!ex || !Object.hasOwn(ex, req)) throw new Error(`Missing Browser Runtime Shim export: ${req}`);
-    }
-    wasmShim = ex;
-    return { ok: true, exports: Object.keys(ex), liveHandles: ex.zed_browser_handle_count() };
-  }
-
-  function runWasmDigest(text) {
-    if (!wasmShim) return null;
-    const encoded = new TextEncoder().encode(String(text));
-    const ptr = wasmShim.zed_browser_alloc(encoded.length);
-    if (ptr < 0) return { ok: false, error: 'Wasm browser shim allocation failed', liveHandles: wasmShim.zed_browser_handle_count() };
-    let digest;
-    try {
-      new Uint8Array(wasmShim.memory.buffer, ptr, encoded.length).set(encoded);
-      digest = wasmShim.zed_browser_eval(ptr, encoded.length);
-    } finally {
-      wasmShim.zed_browser_free(ptr);
-    }
-    return { ok: true, digest: digest.toString(), bytes: encoded.length, liveHandles: wasmShim.zed_browser_handle_count() };
-  }
+  const lessons = createLessonRunner(PROFILES, load);
 
   function evalBatchFresh(code, profileName = '#playground') {
     const profile = normalizeProfile(profileName);
@@ -270,7 +211,7 @@ export function createReactiveRunner() {
     return {
       ok: true, unsupportedSubset: false, output: formatValue(outVal, outUnit), value: outVal, unit: outUnit, profile: profile.name,
       inlays: dagViz.nodes.map((n) => n.typeInlay), diagnostics: [], repairs: [],
-      plan: plan.actions, strata: plan.strata, dagViz, wasmDigest: runWasmDigest(code),
+      plan: plan.actions, strata: plan.strata, dagViz,
       _internal: { parsed, plan, values, unitEnv, profile, waveIndex: 0, code },
     };
   }
@@ -351,17 +292,15 @@ export function createReactiveRunner() {
     return {
       ok: true, unsupportedSubset: false, output: formatValue(outVal, outUnit), value: outVal, unit: outUnit, profile: profile.name,
       inlays: dagViz.nodes.map((n) => n.typeInlay), diagnostics: [], repairs: [],
-      plan: plan.actions, strata: plan.strata, dagViz, wasmDigest: runWasmDigest(session.code),
+      plan: plan.actions, strata: plan.strata, dagViz,
     };
   }
 
   return {
-    initWasmShim,
-    getWasmShim: () => wasmShim,
     evalBatchFresh,
     supportsReactiveSubset: (code) => parseProgram(code).ok,
     evaluateTopic(topic, code, opts = {}) {
-      return evaluateTopicForUi(this, topic, code, opts);
+      return lessons.evaluate(topic, code, opts);
     },
     eval(code, opts = {}) {
       const profileName = opts && Object.hasOwn(opts, 'profile') ? opts.profile : '#playground';
@@ -472,16 +411,16 @@ export function createReactiveRunner() {
       return { ok: true, formatted: formatZedCanonical(code), diagnostics: [] };
     },
     resetSession(sessionId) {
-      const existed = sessions.delete(String(sessionId));
+      const removedLesson = lessons.reset(sessionId);
+      const existed = sessions.delete(String(sessionId)) || removedLesson;
       return { ok: true, existed, liveSessions: sessions.size };
     },
   };
 }
 
 if (typeof window !== 'undefined') {
-  const runner = createReactiveRunner();
-  window.ZedDocsRunner = runner;
-  runner.initWasmShim().catch(() => {});
+  const lessons = createLessonRunner(PROFILES);
+  window.ZedDocsRunner = {evaluateTopic: lessons.evaluate, resetSession: lessons.reset};
   if (typeof CustomEvent === 'function' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent('zed-runner-ready', { detail: { profiles: [...PROFILES.keys()] } }));
   }

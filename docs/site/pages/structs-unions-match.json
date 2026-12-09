@@ -33,24 +33,24 @@
       "description": "Constructs `Point`, updates `x` persistently with `with`, and sums coordinates via a method.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "struct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\nshift(p: Point, dx: int) -> Point = p with { x = p.x + dx };\n\nmain() -> int = {\n  local p = Point(x: 10, y: 20);\n  local q = shift(p: p, dx: 12);\n  q.manhattan()\n};",
+      "code": "struct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\nshift(p: Point, dx: int) -> Point = p with { x = p.x + dx };\nmain() -> int = {\n  p = Point(x: 10, y: 20);\n  q = shift(p:, dx: 10 + input());\n  q.manhattan()\n};\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
       "expectedOutput": "int:42",
       "expectedTypes": [
-        "p: Point",
-        "q: Point",
-        "q.manhattan(): int"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "structs-with-and-match"
     }
   ],
   "experiments": [
     {
-      "id": "structs-try-update-both",
-      "title": "Update both coordinates and verify `p` is unchanged",
-      "prompt": "Try updating both `x` and `y` in `p with { x = p.x + 7, y = p.y + 5 }` and add `p.x` to confirm the original struct stayed immutable.",
-      "hint": "`q.x + q.y = 42` while `p.x` remains `10`, giving `52`.",
+      "id": "structs-unions-match-change-input",
+      "title": "Change the shift offset",
+      "prompt": "Set the shift offset to 5 and predict the result before running.",
+      "hint": "Compare the result with the original input of 2.",
       "mode": "executable",
-      "tryCode": "struct Point { x: int, y: int }\n\nmain() -> int = {\n  local p = Point(x: 10, y: 20);\n  local q = p with { x = p.x + 7, y = p.y + 5 };\n  q.x + q.y + p.x\n};",
-      "expectedOutput": "int:52"
+      "tryCode": "struct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\nshift(p: Point, dx: int) -> Point = p with { x = p.x + dx };\nmain() -> int = {\n  p = Point(x: 10, y: 20);\n  q = shift(p:, dx: 10 + input());\n  q.manhattan()\n};\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
+      "expectedOutput": "int:45",
+      "wasm": "structs-with-and-match"
     }
   ]
 }

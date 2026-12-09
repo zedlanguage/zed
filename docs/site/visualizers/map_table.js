@@ -454,3 +454,10 @@ export function renderPivotMapTable(data) {
     `</table>`
   );
 }
+
+export function renderWaveTable(dag) {
+  const columns = Object.fromEntries(dag.nodes.map(node => [node.name, {
+    Value: String(node.value), Stratum: node.stratumLabel, Status: node.evalStatus,
+  }]));
+  return renderNestedMapTable(columns);
+}

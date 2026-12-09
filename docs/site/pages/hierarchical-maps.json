@@ -33,27 +33,28 @@
   "examples": [
     {
       "id": "hier-region-rollup",
-      "title": "Hierarchical region rollup via nested Form-2 records",
-      "description": "Models a two-level regional revenue tree using nested Form-2 blocks and aggregates totals.",
+      "title": "Roll up two regional records",
+      "description": "Read two quarter fields from each region and sum the four revenues.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "quarterPair(q1: int, q2: int) {\n  q1 = q1;\n  q2 = q2;\n}\n\nmain() -> int = {\n  local north = quarterPair(q1: 142, q2: 168);\n  local south = quarterPair(q1: 95, q2: 112);\n  north.q1 + north.q2 + south.q1 + south.q2\n};",
+      "code": "quarterPair(q1: int, q2: int) { .q1 = q1; .q2 = q2; }\nmain() -> int = {\n  north = quarterPair(q1: 140 + input(), q2: 168);\n  south = quarterPair(q1: 95, q2: 112);\n  north.q1 + north.q2 + south.q1 + south.q2\n};\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
       "expectedOutput": "int:517",
       "expectedTypes": [
-        "north: { q1: int, q2: int }",
-        "south: { q1: int, q2: int }"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "hier-region-rollup"
     }
   ],
   "experiments": [
     {
-      "id": "hier-try-emea-total",
-      "title": "Compute the Europe branch rollup",
-      "prompt": "Try replacing North/South numbers with Europe West (`204, 221`) and East (`88, 103`), and compare with the interactive Multi-Level Map Table Visualizer below.",
-      "hint": "`204 + 221 + 88 + 103 = 616`.",
+      "id": "hierarchical-maps-change-input",
+      "title": "Change the first quarter adjustment",
+      "prompt": "Set the first quarter adjustment to 5 and predict the result before running.",
+      "hint": "Compare the result with the original input of 2.",
       "mode": "executable",
-      "tryCode": "quarterPair(q1: int, q2: int) { q1 = q1; q2 = q2; }\n\nmain() -> int = {\n  local west = quarterPair(q1: 204, q2: 221);\n  local east = quarterPair(q1: 88, q2: 103);\n  west.q1 + west.q2 + east.q1 + east.q2\n};",
-      "expectedOutput": "int:616"
+      "tryCode": "quarterPair(q1: int, q2: int) { .q1 = q1; .q2 = q2; }\nmain() -> int = {\n  north = quarterPair(q1: 140 + input(), q2: 168);\n  south = quarterPair(q1: 95, q2: 112);\n  north.q1 + north.q2 + south.q1 + south.q2\n};\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
+      "expectedOutput": "int:520",
+      "wasm": "hier-region-rollup"
     }
   ],
   "visualizer": {

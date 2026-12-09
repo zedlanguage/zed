@@ -40,41 +40,40 @@
     {
       "id": "overview-score-pipeline",
       "title": "Pure data scoring pipeline",
-      "description": "Computes a bounded weighted score over a sequence using Form-3 local bindings and a loop.",
+      "description": "Computes a bounded weighted score over a sequence using Form-3 bindings and a loop.",
       "mode": "executable",
       "parityCheck": true,
-      "code": "weight(x: int) -> int = if x > 3 { x * 2 } else { 0 };\n\nmain() -> int = {\n  local xs = [2, 4, 6, 9];\n  local r = loop i {\n    initial total = 0;\n    while i < len(xs);\n    local item = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(item);\n  };\n  r.total\n};",
+      "code": "weight(x: int, threshold: int) -> int = if x > threshold then x * 2 else 0;\nmain() -> int = {\n  xs = [2, 4, 6, 9];\n  threshold = input();\n  r = loop i {\n    initial .total = 0;\n    while i < xs.len;\n    x = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(x:, threshold:);\n  };\n  r.total\n};\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
       "expectedOutput": "int:38",
       "expectedTypes": [
-        "xs: Vec(int)",
-        "weight: (int) -> int",
-        "r.total: int"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "overview-score-pipeline"
     },
     {
       "id": "overview-port-script",
-      "title": "Capability-port CLI script",
-      "description": "Form-0 effect blocks emit output through explicit port writes without ambient hidden state.",
+      "title": "Compute the size of a log batch",
+      "description": "Multiply the byte length of one message by the number of messages.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "writeLog(m: MainArgs, msg: Utf8String) {\n  m.stdout <- msg ++ \"\\n\";\n}\n\nmain(m: MainArgs) -> int = {\n  writeLog(m, \"zed: 3\");\n  3\n};",
-      "expectedStdout": "zed: 3\n",
-      "expectedOutput": "int:3",
+      "code": "main() -> int = input() * \"zed\".byte_len;\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
+      "expectedOutput": "int:9",
       "expectedTypes": [
-        "writeLog: (MainArgs, Utf8String) -> () [writesExternal]",
-        "main: (MainArgs) -> int"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "overview-port-script"
     }
   ],
   "experiments": [
     {
-      "id": "overview-change-threshold",
-      "title": "Tighten the filter threshold",
-      "prompt": "Try changing `x > 3` to `x > 5` in `weight` and observe how only `6` and `9` contribute (`12 + 18 = 30`).",
-      "hint": "Every value `<= 5` maps to `0`, shrinking the final loop total from `38` to `30`.",
+      "id": "showcase-overview-change-input",
+      "title": "Change the scoring threshold",
+      "prompt": "Set the scoring threshold to 5 and predict the result before running.",
+      "hint": "Compare the result with the original input of 3.",
       "mode": "executable",
-      "tryCode": "weight(x: int) -> int = if x > 5 { x * 2 } else { 0 };\n\nmain() -> int = {\n  local xs = [2, 4, 6, 9];\n  local r = loop i {\n    initial total = 0;\n    while i < len(xs);\n    local item = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(item);\n  };\n  r.total\n};",
-      "expectedOutput": "int:30"
+      "tryCode": "weight(x: int, threshold: int) -> int = if x > threshold then x * 2 else 0;\nmain() -> int = {\n  xs = [2, 4, 6, 9];\n  threshold = input();\n  r = loop i {\n    initial .total = 0;\n    while i < xs.len;\n    x = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(x:, threshold:);\n  };\n  r.total\n};\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
+      "expectedOutput": "int:30",
+      "wasm": "overview-score-pipeline"
     }
   ]
 }

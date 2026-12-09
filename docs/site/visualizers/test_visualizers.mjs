@@ -369,3 +369,16 @@ testMapTableVisualizer();
 testDagVisualizers();
 testDataVisualizers();
 console.log('ALL_DOCS_VISUALIZER_TESTS_PASS');
+
+const {createReactiveRunner} = await import('../runtime/reactive_runner.js');
+const {evaluateWorkbench} = await import('../workbench.js');
+const {readFile} = await import('node:fs/promises');
+const toc = JSON.parse(await readFile(new URL('../toc.json', import.meta.url)));
+const topic = toc.tiers.flatMap(tier => tier.topics).find(t => t.id === 'units-affine');
+const runner = createReactiveRunner();
+for (const ticks of [20, 50]) {
+  const live = await evaluateWorkbench(runner, topic, topic.example.code, '#balanced', ticks);
+  const result = ticks === 20 ? 2981 : 3281;
+  assert.equal(live.res.value, BigInt(result));
+  for (const markup of [live.svg, live.chart, live.table]) assert.ok(markup.includes(String(result)));
+}

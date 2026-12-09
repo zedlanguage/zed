@@ -21,13 +21,17 @@
 
 #[path = "docs_support/jit.rs"]
 mod jit;
+#[path = "docs_support/json.rs"]
+mod json;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use self::json::{JVal, parse_json};
 
 use zed_check::CheckConfig;
 use zed_check::erased::check_unit_erased;
@@ -37,8 +41,8 @@ use zed_codegen::{
 };
 use zed_driver::{
     BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig,
-    build_aot, compile_source, emit_aot_object, format_source, inspect_elf64, run_jit,
-    verify_differential,
+    build_aot, compile_source_with_mode, emit_aot_object, inspect_elf64, run_jit,
+    verify_differential_with_mode,
 };
 use zed_intern::Interner;
 use zed_num::Int;
@@ -58,7 +62,7 @@ use zed_span::{FileId, Span};
 use zed_stage::reactive::{
     ChangeStratum, ReactiveAction, ReactivityProfile, WaveRootSpec, plan_reactivity,
 };
-use zed_syntax::parse_module;
+use zed_syntax::{SyntaxMode, format::format_source_canonical_with_mode, parse_module_with_mode};
 use zed_zir::{
     ConstVal, EdgeFact, ModuleBuilder, NodeId, ParamSpec, PrimOp, RegionKind, ZirType,
     plan_module_rc, validate_module, verify_rc_balance,
@@ -113,246 +117,27 @@ fn strip_main_decl(src: &str) -> String {
     out.join("\n")
 }
 
-// --- Zero-dependency iterative RFC-8259 JSON parser ---
-#[derive(Clone, Debug)]
-enum JVal {
-    Null,
-    Bool(bool),
-    Num(String),
-    Str(String),
-    Arr(Vec<JVal>),
-    Obj(BTreeMap<String, JVal>),
-}
-impl JVal {
-    fn obj(&self) -> Result<&BTreeMap<String, JVal>, String> {
-        if let Self::Obj(m) = self {
-            Ok(m)
-        } else {
-            Err("obj".into())
-        }
-    }
-    fn arr(&self) -> Result<&[JVal], String> {
-        if let Self::Arr(a) = self {
-            Ok(a)
-        } else {
-            Err("arr".into())
-        }
-    }
-    fn str(&self) -> Result<&str, String> {
-        if let Self::Str(s) = self {
-            Ok(s)
-        } else {
-            Err("str".into())
-        }
-    }
-    fn i64(&self) -> Result<i64, String> {
-        match self {
-            Self::Num(s) => s.parse().map_err(|_| "int".into()),
-            _ => Err("int".into()),
-        }
-    }
-    fn get(&self, k: &str) -> Result<&JVal, String> {
-        self.obj()?.get(k).ok_or_else(|| format!("missing `{k}`"))
-    }
-    fn s(&self, k: &str) -> Result<&str, String> {
-        self.get(k)?.str()
-    }
-    fn opt_s(&self, k: &str) -> Result<Option<&str>, String> {
-        match self.obj()?.get(k) {
-            None | Some(Self::Null) => Ok(None),
-            Some(v) => v.str().map(Some),
-        }
-    }
-    fn opt_b(&self, k: &str) -> Result<bool, String> {
-        match self.obj()?.get(k) {
-            None | Some(Self::Null) => Ok(false),
-            Some(Self::Bool(b)) => Ok(*b),
-            _ => Err("bool".into()),
-        }
-    }
-}
-
-enum JFrame {
-    Arr(Vec<JVal>),
-    Obj(BTreeMap<String, JVal>, String),
-}
-
-fn skip_ws(b: &[u8], p: &mut usize) {
-    while matches!(b.get(*p), Some(b' ' | b'\n' | b'\r' | b'\t')) {
-        *p += 1;
-    }
-}
-
-fn parse_jstr(src: &str, p: &mut usize) -> Result<String, String> {
-    const ESC: [(u8, char); 8] = [
-        (b'"', '"'),
-        (b'\\', '\\'),
-        (b'/', '/'),
-        (b'b', '\u{0008}'),
-        (b'f', '\u{000C}'),
-        (b'n', '\n'),
-        (b'r', '\r'),
-        (b't', '\t'),
-    ];
-    let b = src.as_bytes();
-    if b.get(*p) != Some(&b'"') {
-        return Err(format!("want '\"' at {}", *p));
-    }
-    *p += 1;
-    let mut s = String::new();
-    while let Some(&ch) = b.get(*p) {
-        *p += 1;
-        if ch == b'"' {
-            return Ok(s);
-        }
-        if ch == b'\\' {
-            let esc = *b.get(*p).ok_or("EOF")?;
-            *p += 1;
-            if let Some(&(_, mapped)) = ESC.iter().find(|&&(k, _)| k == esc) {
-                s.push(mapped);
-            } else if esc == b'u' {
-                let hex = src.get(*p..*p + 4).ok_or("bad \\u")?;
-                let code = u32::from_str_radix(hex, 16).map_err(|_| "hex")?;
-                *p += 4;
-                s.push(char::from_u32(code).ok_or("scalar")?);
-            } else {
-                return Err("bad escape".into());
-            }
-        } else if ch < 0x20 {
-            return Err("ctrl".into());
-        } else {
-            let st = *p - 1;
-            let c = src[st..].chars().next().ok_or("utf8")?;
-            s.push(c);
-            *p = st + c.len_utf8();
-        }
-    }
-    Err("unterminated".into())
-}
-
-fn parse_key_colon(src: &str, p: &mut usize) -> Result<String, String> {
-    skip_ws(src.as_bytes(), p);
-    let k = parse_jstr(src, p)?;
-    skip_ws(src.as_bytes(), p);
-    if src.as_bytes().get(*p) != Some(&b':') {
-        return Err("want ':'".into());
-    }
-    *p += 1;
-    Ok(k)
-}
-
-fn parse_json(src: &str) -> Result<JVal, String> {
-    let (b, mut p, mut stk, mut cur) = (src.as_bytes(), 0usize, Vec::<JFrame>::new(), None);
-    loop {
-        if let Some(val) = cur.take() {
-            match stk.pop() {
-                None => {
-                    skip_ws(b, &mut p);
-                    return (p == b.len())
-                        .then_some(val)
-                        .ok_or_else(|| "trailing".into());
-                }
-                Some(JFrame::Arr(mut a)) => {
-                    a.push(val);
-                    skip_ws(b, &mut p);
-                    match b.get(p) {
-                        Some(b',') => {
-                            p += 1;
-                            stk.push(JFrame::Arr(a));
-                        }
-                        Some(b']') => {
-                            p += 1;
-                            cur = Some(JVal::Arr(a));
-                        }
-                        _ => return Err("bad arr".into()),
-                    }
-                }
-                Some(JFrame::Obj(mut m, k)) => {
-                    m.insert(k, val);
-                    skip_ws(b, &mut p);
-                    match b.get(p) {
-                        Some(b',') => {
-                            p += 1;
-                            let nk = parse_key_colon(src, &mut p)?;
-                            stk.push(JFrame::Obj(m, nk));
-                        }
-                        Some(b'}') => {
-                            p += 1;
-                            cur = Some(JVal::Obj(m));
-                        }
-                        _ => return Err("bad obj".into()),
-                    }
-                }
-            }
-            continue;
-        }
-        skip_ws(b, &mut p);
-        match b.get(p) {
-            Some(b'[') => {
-                p += 1;
-                skip_ws(b, &mut p);
-                if b.get(p) == Some(&b']') {
-                    p += 1;
-                    cur = Some(JVal::Arr(Vec::new()));
-                } else {
-                    stk.push(JFrame::Arr(Vec::new()));
-                }
-            }
-            Some(b'{') => {
-                p += 1;
-                skip_ws(b, &mut p);
-                if b.get(p) == Some(&b'}') {
-                    p += 1;
-                    cur = Some(JVal::Obj(BTreeMap::new()));
-                } else {
-                    let k = parse_key_colon(src, &mut p)?;
-                    stk.push(JFrame::Obj(BTreeMap::new(), k));
-                }
-            }
-            Some(b'"') => cur = Some(JVal::Str(parse_jstr(src, &mut p)?)),
-            Some(b't') if src[p..].starts_with("true") => {
-                p += 4;
-                cur = Some(JVal::Bool(true));
-            }
-            Some(b'f') if src[p..].starts_with("false") => {
-                p += 5;
-                cur = Some(JVal::Bool(false));
-            }
-            Some(b'n') if src[p..].starts_with("null") => {
-                p += 4;
-                cur = Some(JVal::Null);
-            }
-            Some(b'-' | b'0'..=b'9') => {
-                let end = src[p..]
-                    .find(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
-                    .map_or(src.len(), |i| p + i);
-                cur = Some(JVal::Num(src[p..end].to_owned()));
-                p = end;
-            }
-            _ => return Err(format!("bad JSON token at {p}")),
-        }
-    }
-}
-
 fn verify_4way_and_elf(
     tag: &str,
     src: &str,
     exp: Option<&str>,
     strict_warnings: bool,
+    mode: SyntaxMode,
 ) -> Result<String, Box<dyn Error>> {
     assert_eq!(CheckConfig::default(), CheckConfig::UNIFORM_BLOCKS);
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(0), src, &mut interner);
+    let parsed = parse_module_with_mode(FileId(0), src, &mut interner, mode);
     assert!(
         parsed.errors.is_empty(),
         "[{tag}] parse: {:?}",
         parsed.errors
     );
-    let f1 = format_source(tag, src)?;
-    let f2 = format_source(tag, &f1.formatted)?;
+    let f1 = format_source_canonical_with_mode(FileId(0), src, mode)?;
+    let f2 = format_source_canonical_with_mode(FileId(0), &f1.formatted, mode)?;
     assert_eq!(f1.formatted, f2.formatted, "[{tag}] fmt not idempotent");
 
-    let unit = compile_source(&format!("{tag}.zed"), src, CompileConfig::default())?;
+    let unit =
+        compile_source_with_mode(&format!("{tag}.zed"), src, CompileConfig::default(), mode)?;
     let ok_diags =
         !unit.has_errors() && (!strict_warnings || unit.diagnostics.as_slice().is_empty());
     assert!(
@@ -360,7 +145,7 @@ fn verify_4way_and_elf(
         "[{tag}] diags:\n{}",
         unit.render_diagnostics(DiagFormat::Plain)
     );
-    let rep = verify_differential(tag, src, &OracleConfig::default())?;
+    let rep = verify_differential_with_mode(tag, src, &OracleConfig::default(), mode)?;
     assert_eq!(rep.max_check_executions, 1, "[{tag}] duplicate check");
     assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
     assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
@@ -429,40 +214,58 @@ fn parse_verify_site_json(stdout: &str) -> Result<JVal, Box<dyn Error>> {
 fn docs_verify_zed_module_and_doc_cover_4way_parity_and_elf_audit() -> TestRes {
     let dv_src = read_repo("docs/site/tests/doc_verify.zed")?;
     assert!(dv_src.lines().count() <= 500);
-    let standalone_out = verify_4way_and_elf("r9_dv_standalone", &dv_src, None, true)?;
-    assert!(standalone_out.starts_with("int:") && standalone_out != "int:-999");
+    let out = verify_4way_and_elf(
+        "r9_dv_standalone",
+        &dv_src,
+        None,
+        true,
+        SyntaxMode::DotAssign,
+    )?;
+    assert!(out.starts_with("int:") && out != "int:-999");
 
     let doc_gen = read_repo("zed/tooling/doc_cover/doc_gen.zed")?;
-    let dv_lib = strip_main_decl(&dv_src);
-    let composed = format!(
-        "{doc_gen}\n\n{dv_lib}\n\nmain() -> int = {{\n\
-         local decls: [DocDecl] = [\n\
-           DocDecl(name: \"showcase-overview\", signature: \"main() -> int\", source_text: \"main() -> int = 38;\", summary: \"Overview\", public: true, doc_hidden: false),\n\
-           DocDecl(name: \"secret-helper\", signature: \"h() -> int\", source_text: \"h() = 1;\", summary: \"Hidden\", public: true, doc_hidden: true),\n\
-         ];\n\
-         local dirs: [DocDirective] = [\n\
-           DocDirective(kind: #link, target: \"showcase-overview\", expected: \"\", actual_eval: \"\", is_pure: true, eval_failed: false),\n\
-           DocDirective(kind: #type, target: \"int\", expected: \"\", actual_eval: \"\", is_pure: true, eval_failed: false),\n\
-           DocDirective(kind: #sig, target: \"showcase-overview\", expected: \"main() -> int\", actual_eval: \"\", is_pure: true, eval_failed: false),\n\
-           DocDirective(kind: #source, target: \"showcase-overview\", expected: \"main() -> int = 38;\", actual_eval: \"\", is_pure: true, eval_failed: false),\n\
-           DocDirective(kind: #eval, target: \"overview\", expected: \"int:38\", actual_eval: \"int:38\", is_pure: true, eval_failed: false),\n\
-         ];\n\
+    let dg = format!(
+        "{doc_gen}\n\nmain() -> int = {{\n\
+         local decls: [DocDecl] = [\
+           DocDecl(name: \"showcase-overview\", signature: \"main() -> int\", source_text: \"main() -> int = 38;\", summary: \"Overview\", public: true, doc_hidden: false),\
+           DocDecl(name: \"secret-helper\", signature: \"h() -> int\", source_text: \"h() = 1;\", summary: \"Hidden\", public: true, doc_hidden: true)];\n\
+         local dirs: [DocDirective] = [\
+           DocDirective(kind: #link, target: \"showcase-overview\", expected: \"\", actual_eval: \"\", is_pure: true, eval_failed: false),\
+           DocDirective(kind: #type, target: \"int\", expected: \"\", actual_eval: \"\", is_pure: true, eval_failed: false),\
+           DocDirective(kind: #sig, target: \"showcase-overview\", expected: \"main() -> int\", actual_eval: \"\", is_pure: true, eval_failed: false),\
+           DocDirective(kind: #source, target: \"showcase-overview\", expected: \"main() -> int = 38;\", actual_eval: \"\", is_pure: true, eval_failed: false),\
+           DocDirective(kind: #eval, target: \"overview\", expected: \"int:38\", actual_eval: \"int:38\", is_pure: true, eval_failed: false)];\n\
          local r_ok = doc_verify_directives(decls, [\"int\", \"bool\"], dirs, false);\n\
-         local bad_dirs: [DocDirective] = [\n\
-           DocDirective(kind: #link, target: \"secret-helper\", expected: \"\", actual_eval: \"\", is_pure: true, eval_failed: false),\n\
-           DocDirective(kind: #eval, target: \"io\", expected: \"int:1\", actual_eval: \"int:1\", is_pure: false, eval_failed: false),\n\
-         ];\n\
+         local bad_dirs: [DocDirective] = [\
+           DocDirective(kind: #link, target: \"secret-helper\", expected: \"\", actual_eval: \"\", is_pure: true, eval_failed: false),\
+           DocDirective(kind: #eval, target: \"io\", expected: \"int:1\", actual_eval: \"int:1\", is_pure: false, eval_failed: false)];\n\
          local r_bad = doc_verify_directives(decls, [\"int\"], bad_dirs, false);\n\
-         local dv_d = dv_verify_directives(\n\
-           [\"showcase-overview\"], [\"main() -> int\"], [\"main() -> int = 38;\"], [1], [\"int\"],\n\
-           [0, 1, 2, 3, 4], [\"showcase-overview\", \"int\", \"showcase-overview\", \"showcase-overview\", \"overview\"],\n\
-           [\"\", \"\", \"main() -> int\", \"main() -> int = 38;\", \"int:38\"],\n\
-           [\"\", \"\", \"\", \"\", \"int:38\"], [1, 1, 1, 1, 1],\n\
-         );\n\
-         if r_ok.passed == 5 && r_ok.errors.len == 0 && r_bad.errors.len == 2 && dv_d.status == 0 && dv_d.passed == 5 {{ 1 }} else {{ 0 }}\n\
-         }};\n"
+         if r_ok.passed == 5 && r_ok.errors.len == 0 && r_bad.errors.len == 2 {{ 1 }} else {{ 0 }}\n}};\n"
     );
-    verify_4way_and_elf("r9_dv_composed_doc_gen", &composed, Some("int:1"), true)?;
+    verify_4way_and_elf(
+        "r9_dv_doc_gen",
+        &dg,
+        Some("int:1"),
+        true,
+        SyntaxMode::Legacy,
+    )?;
+    let dv = format!(
+        "{}\n\nmain() -> int = {{\n\
+         dv_d = dv_verify_directives(\
+           [\"showcase-overview\"], [\"main() -> int\"], [\"main() -> int = 38;\"], [1], [\"int\"],\
+           [0, 1, 2, 3, 4], [\"showcase-overview\", \"int\", \"showcase-overview\", \"showcase-overview\", \"overview\"],\
+           [\"\", \"\", \"main() -> int\", \"main() -> int = 38;\", \"int:38\"],\
+           [\"\", \"\", \"\", \"\", \"int:38\"], [1, 1, 1, 1, 1]);\n\
+         if dv_d.status == 0 && dv_d.passed == 5 {{ 1 }} else {{ 0 }}\n}};\n",
+        strip_main_decl(&dv_src)
+    );
+    verify_4way_and_elf(
+        "r9_dv_directives",
+        &dv,
+        Some("int:1"),
+        true,
+        SyntaxMode::DotAssign,
+    )?;
     Ok(())
 }
 
@@ -478,10 +281,11 @@ fn docs_verify_all_26_pages_59_snippets_and_live_node_v8_suite() -> TestRes {
             js_rep.get("vizPages")?.i64()?,
             js_rep.get("renderedVisualizers")?.i64()?,
             js_rep.get("directivesChecked")?.i64()?,
-            js_rep.get("liveHandles")?.i64()?,
+            js_rep.get("wasmModules")?.i64()?,
         ),
-        (26, 28, 31, 59, 12, 12, 130, 0)
+        (26, 28, 32, 60, 12, 12, 130, 29)
     );
+    assert!(js_rep.get("wasmBytes")?.i64()? > 50_000);
     assert!(
         run_node_script("docs/site/visualizers/test_visualizers.mjs")?
             .contains("ALL_DOCS_VISUALIZER_TESTS_PASS")
@@ -535,7 +339,13 @@ fn docs_verify_all_26_pages_59_snippets_and_live_node_v8_suite() -> TestRes {
             file_idx += 1;
             exec_ok += 1;
             if ex.opt_b("parityCheck")? {
-                verify_4way_and_elf(&format!("page_{sid}"), code, Some(exp), false)?;
+                verify_4way_and_elf(
+                    &format!("page_{sid}"),
+                    code,
+                    Some(exp),
+                    false,
+                    SyntaxMode::DotAssign,
+                )?;
                 parity_ok += 1;
             }
         }
@@ -555,7 +365,7 @@ fn docs_verify_all_26_pages_59_snippets_and_live_node_v8_suite() -> TestRes {
             file_idx += 1;
         }
     }
-    assert_eq!((exec_ok, err_ok, parity_ok), (53, 6, 6));
+    assert_eq!((exec_ok, err_ok, parity_ok), (54, 6, 6));
     Ok(())
 }
 
@@ -567,13 +377,19 @@ fn check_snippet(
 ) -> Result<bool, Box<dyn Error>> {
     let ((tid, sid), (mode, code), (want_out, want_err, stdout)) = (ids, src, want);
     let mut interner = Interner::new();
-    let parsed = parse_module(FileId(file_idx), code, &mut interner);
+    let parsed =
+        parse_module_with_mode(FileId(file_idx), code, &mut interner, SyntaxMode::DotAssign);
     assert!(
         parsed.errors.is_empty(),
         "[{tid}/{sid}] parse: {:?}",
         parsed.errors
     );
-    let unit = compile_source(&format!("{sid}.zed"), code, CompileConfig::default())?;
+    let unit = compile_source_with_mode(
+        &format!("{sid}.zed"),
+        code,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
     if mode == "expected_error" {
         let code_str = want_err.ok_or("missing expectedErrorCode")?;
         let diags = unit.diagnostics.as_slice();
@@ -761,17 +577,19 @@ fn docs_verify_4profile_full_stack_oracle_and_retained_port_commutation() -> Tes
 
     let kernel_src = "\
 eval_pg(slider: int) -> int = {\n\
-  local pre = 100 * 7;\n\
-  local band = slider div 10;\n\
-  local mapped = (band * band + 51) mod 997;\n\
+  pre = 100 * 7;\n\
+  band = slider div 10;\n\
+  mapped = (band * band + 51) mod 997;\n\
   mapped + pre\n\
 };\n\
 main() -> (int, int, int, int, int) = (eval_pg(42), eval_pg(45), eval_pg(73), eval_pg(79), eval_pg(12));\n";
+    let exp_pg = Some("tuple:(int:767,int:767,int:800,int:800,int:752)");
     verify_4way_and_elf(
         "r9_dv_pg_kernel",
         kernel_src,
-        Some("tuple:(int:767,int:767,int:800,int:800,int:752)"),
+        exp_pg,
         true,
+        SyntaxMode::DotAssign,
     )?;
     verify_hoist_pipeline_across_4_profiles()?;
 
@@ -795,8 +613,10 @@ main() -> (int, int, int, int, int) = (eval_pg(42), eval_pg(45), eval_pg(73), ev
         column_weights: (1..=32).collect(),
         base_offset: 700,
     };
-    let mc64 = RtAction::MemoCheckpoint { max_entries: 64 };
-    let mc128 = RtAction::MemoCheckpoint { max_entries: 128 };
+    let (mc64, mc128) = (
+        RtAction::MemoCheckpoint { max_entries: 64 },
+        RtAction::MemoCheckpoint { max_entries: 128 },
+    );
     let rt_profiles = [
         (
             ReactiveDagConfig::tiny(),
@@ -911,26 +731,31 @@ fn docs_verify_adversarial_tamper_suite_fails_closed() -> TestRes {
     let dv_lib = strip_main_decl(&read_repo("docs/site/tests/doc_verify.zed")?);
     let tamper_src = format!(
         "{dv_lib}\n\nmain() -> int = {{\n\
-         local bad_bfs = dv_verify_toc_curriculum([0, 1], [2, 1], [11, 22], [0, 1], [1, 1], [-1, -1], [], []);\n\
-         local bad_anc = dv_verify_toc_curriculum([0, 1], [0, 1], [11, 11], [0, 1], [1, 1], [-1, -1], [], []);\n\
-         local bad_orp = dv_verify_toc_curriculum([0, 1], [0, 1], [11, 22], [0, 99], [1, 1], [-1, -1], [], []);\n\
-         local bad_lnk = dv_verify_toc_curriculum([0, 1], [0, 1], [11, 22], [0, 1], [1, 1], [-1, -1], [0], [77]);\n\
-         local bad_prm = dv_verify_toc_curriculum([0, 1], [0, 1], [11, 22], [0, 1], [1, 0], [-1, -1], [], []);\n\
-         local bad_dir = dv_verify_directives([\"a\"], [\"sigA\"], [\"srcA\"], [1], [\"int\"], [0, 1, 2, 3, 4], [\"missing\", \"BadT\", \"a\", \"a\", \"e\"], [\"\", \"\", \"stale\", \"stale\", \"1\"], [\"\", \"\", \"\", \"\", \"2\"], [1, 1, 1, 1, 1]);\n\
-         local bad_col = dv_verify_colspan_grid(2, 4, [0, 2, 5], [2, 1, 1, 1, 1], [1, 1, 1, 1, 1]);\n\
-         local bad_dig = dv_verify_profile_commutation([42, 45], [767, 767, 767, 767, 767, 767, 767, 767], 12345, [0, 1, 1, 1]);\n\
-         local bad_prf = dv_verify_profile_commutation([42, 45], [767, 767, 767, 768, 767, 767, 767, 767], 0, [0, 1, 1, 1]);\n\
-         local bad_msk = dv_lookup_anchor_o1([1, 2, 3], [1, 2, 3], 2, 1);\n\
+         bad_bfs = dv_verify_toc_curriculum([0, 1], [2, 1], [11, 22], [0, 1], [1, 1], [-1, -1], [], []);\n\
+         bad_anc = dv_verify_toc_curriculum([0, 1], [0, 1], [11, 11], [0, 1], [1, 1], [-1, -1], [], []);\n\
+         bad_orp = dv_verify_toc_curriculum([0, 1], [0, 1], [11, 22], [0, 99], [1, 1], [-1, -1], [], []);\n\
+         bad_lnk = dv_verify_toc_curriculum([0, 1], [0, 1], [11, 22], [0, 1], [1, 1], [-1, -1], [0], [77]);\n\
+         bad_prm = dv_verify_toc_curriculum([0, 1], [0, 1], [11, 22], [0, 1], [1, 0], [-1, -1], [], []);\n\
+         bad_dir = dv_verify_directives([\"a\"], [\"sigA\"], [\"srcA\"], [1], [\"int\"], [0, 1, 2, 3, 4], [\"missing\", \"BadT\", \"a\", \"a\", \"e\"], [\"\", \"\", \"stale\", \"stale\", \"1\"], [\"\", \"\", \"\", \"\", \"2\"], [1, 1, 1, 1, 1]);\n\
+         bad_col = dv_verify_colspan_grid(2, 4, [0, 2, 5], [2, 1, 1, 1, 1], [1, 1, 1, 1, 1]);\n\
+         bad_dig = dv_verify_profile_commutation([42, 45], [767, 767, 767, 767, 767, 767, 767, 767], 12345, [0, 1, 1, 1]);\n\
+         bad_prf = dv_verify_profile_commutation([42, 45], [767, 767, 767, 768, 767, 767, 767, 767], 0, [0, 1, 1, 1]);\n\
+         bad_msk = dv_lookup_anchor_o1([1, 2, 3], [1, 2, 3], 2, 1);\n\
          if bad_bfs.status == -2 && bad_anc.status == -3 && bad_orp.status == -4 && bad_lnk.status == -5\n\
             && bad_prm.status == -6 && bad_dir.failed == 5 && bad_col == -7\n\
             && bad_dig.status == -8 && bad_prf.status == -8 && bad_msk == -2 {{ 1 }} else {{ 0 }}\n\
          }};\n"
     );
-    verify_4way_and_elf("r9_dv_adversarial_tamper", &tamper_src, Some("int:1"), true)?;
+    verify_4way_and_elf(
+        "r9_dv_adversarial_tamper",
+        &tamper_src,
+        Some("int:1"),
+        true,
+        SyntaxMode::DotAssign,
+    )?;
 
-    let mut heap = RtHeap::new();
-    let bal = ReactiveDagConfig::balanced();
-    for (action, op) in [
+    let (mut heap, bal) = (RtHeap::new(), ReactiveDagConfig::balanced());
+    let bad_specs = [
         (
             RtAction::MemoCheckpoint { max_entries: 4 },
             RtOp::ConstInt(1),
@@ -939,7 +764,8 @@ fn docs_verify_adversarial_tamper_suite_fails_closed() -> TestRes {
             RtAction::InlineRecompute,
             RtOp::StaticLutLookup { table: vec![1, 2] },
         ),
-    ] {
+    ];
+    for (action, op) in bad_specs {
         let sec = RtNodeSpec {
             id: RtNodeId(0),
             stratum: RtStratum::HotTransient,
@@ -955,7 +781,6 @@ fn docs_verify_adversarial_tamper_suite_fails_closed() -> TestRes {
         ));
     }
     assert_eq!(heap.live_objects(), 0);
-
     let tpl = DomTemplate {
         template_id: 1,
         static_nodes: vec![DomStaticNode {

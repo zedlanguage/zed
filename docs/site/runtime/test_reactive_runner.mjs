@@ -2,7 +2,7 @@
 // (`R9-01c/docs-live-runner`, zero external dependencies).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { DEFAULT_BROWSER_SHIM_WASM, PROFILES, createReactiveRunner } from './reactive_runner.js';
+import { PROFILES, createReactiveRunner } from './reactive_runner.js';
 import * as zed0Entry from './zed0_runner.js';
 
 const SAMPLE_PROGRAM = `
@@ -22,18 +22,7 @@ async function runTests() {
   assert.equal(typeof zed0Entry.createReactiveRunner, 'function', 'zed0_runner.js re-export');
   assert.equal(PROFILES.size, 4, 'expected 4 named ReactivityProfiles');
 
-  // 1. Live V8 WebAssembly.instantiate of Browser Runtime Shim (either external ZED_BROWSER_SHIM_WASM from wasi.zed or default).
   const runner = createReactiveRunner();
-  const wasmBytes = process.env.ZED_BROWSER_SHIM_WASM
-    ? new Uint8Array(fs.readFileSync(process.env.ZED_BROWSER_SHIM_WASM))
-    : DEFAULT_BROWSER_SHIM_WASM;
-  assert.equal(WebAssembly.validate(wasmBytes), true, 'Browser Runtime Shim must pass WebAssembly.validate');
-  const shimInfo = await runner.initWasmShim(wasmBytes);
-  assert.equal(shimInfo.ok, true);
-  assert.equal(shimInfo.liveHandles, 0);
-
-  // Also verify embedded default shim bytes directly in V8.
-  assert.equal(WebAssembly.validate(DEFAULT_BROWSER_SHIM_WASM), true, 'default shim must pass WebAssembly.validate');
 
   // 2. Bit-exact `reactive_wave == fresh_batch` equivalence across ALL 4 profiles (`#tiny`, `#balanced`, `#throughput`, `#playground`).
   const profileNames = ['#tiny', '#balanced', '#throughput', '#playground'];
@@ -44,8 +33,6 @@ async function runTests() {
     const sid = `sess_${prof}`;
     const initRes = runner.eval(SAMPLE_PROGRAM, { sessionId: sid, profile: prof });
     assert.equal(initRes.ok, true, `init failed for ${prof}: ${initRes.error}`);
-    assert.equal(initRes.wasmDigest?.ok, true, 'Wasm digest must run cleanly');
-    assert.equal(initRes.wasmDigest?.liveHandles, 0, 'zero Wasm handle leaks');
 
     const seqOutputs = [initRes.output];
     for (const val of waveSequence) {
@@ -219,29 +206,19 @@ unguarded_div + guarded_div
   for (const tier of toc.tiers) {
     for (const topic of tier.topics) {
       topicCount += 1;
-      const exUi = runner.evaluateTopic(topic, topic.example.code);
+      const exUi = await runner.evaluateTopic(topic, topic.example.code);
       assert.equal(exUi.ok, true, `P0-2 toc example failed for ${topic.id}: ${exUi.output}`);
-      assert.equal(exUi.mode, 'verified_offline', `expected verified_offline mode on ${topic.id}`);
+      assert.equal(exUi.mode, 'wasm', `expected wasm mode on ${topic.id}`);
       assert.equal(exUi.output, topic.example.expectedOutput, `P0-2 output mismatch on ${topic.id}`);
       if (topic.experiment) {
         expCount += 1;
-        const expUi = runner.evaluateTopic(topic, topic.experiment.tryCode);
+        const expUi = await runner.evaluateTopic(topic, topic.experiment.tryCode);
         assert.equal(expUi.ok, true, `P0-2 toc experiment failed for ${topic.id}: ${expUi.output}`);
         assert.ok(!expUi.output.startsWith('Error:'), `P0-2 spurious Error on ${topic.id} experiment`);
       }
     }
   }
   assert.ok(topicCount >= 26 && expCount >= 26, `expected >= 26 toc topics & experiments, got ${topicCount}/${expCount}`);
-
-  // 8e. P0-3: Prove `runWasmDigest` reports live Wasm global handle count (NOT hardcoded 0)!
-  const rawShim = runner.getWasmShim();
-  const heldPtr = rawShim.zed_browser_alloc(16);
-  assert.ok(heldPtr >= 0);
-  const heldRes = runner.eval('x = 1;\nx');
-  assert.equal(heldRes.wasmDigest?.liveHandles, 1, 'P0-3: liveHandles must reflect real Wasm handle count (1)');
-  rawShim.zed_browser_free(heldPtr);
-  const cleanRes = runner.eval('x = 1;\nx');
-  assert.equal(cleanRes.wasmDigest?.liveHandles, 0, 'P0-3: liveHandles must return to 0 after free');
 
   // 8f. P1: Symmetric affine temperature algebra (`K + degC -> degC` and `degC - K -> degC`).
   const symAdd = runner.eval('dt = 5 K;\nt0 = 20 degC;\nt1 = dt + t0;\nt1');

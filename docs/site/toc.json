@@ -6,9 +6,8 @@
   "runnerContract": {
     "globalHook": "window.ZedDocsRunner",
     "methods": [
-      "eval",
-      "typecheck",
-      "format"
+      "evaluateTopic",
+      "resetSession"
     ],
     "wasmEntry": "runtime/zed0_runner.js"
   },
@@ -34,47 +33,63 @@
             "Immutable values + Perceus in-place reuse eliminate data races and borrow-checker friction together."
           ],
           "example": {
-            "title": "Word frequency pipeline in 4 lines",
-            "parseCheck": true,
-            "code": "weight(x: int) -> int = if x > 3 { x * 2 } else { 0 };\n\nmain() -> int = {\n  local xs = [2, 4, 6, 9];\n  local r = loop i {\n    initial total = 0;\n    while i < len(xs);\n    local item = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(item);\n  };\n  r.total\n};",
+            "id": "overview-score-pipeline",
+            "title": "Pure data scoring pipeline",
+            "description": "Computes a bounded weighted score over a sequence using Form-3 bindings and a loop.",
+            "mode": "executable",
+            "parityCheck": true,
+            "code": "weight(x: int, threshold: int) -> int = if x > threshold then x * 2 else 0;\nmain() -> int = {\n  xs = [2, 4, 6, 9];\n  threshold = input();\n  r = loop i {\n    initial .total = 0;\n    while i < xs.len;\n    x = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(x:, threshold:);\n  };\n  r.total\n};\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
             "expectedOutput": "int:38",
             "expectedTypes": [
-              "xs: Vec(int)",
-              "weight: (int) -> int",
-              "r.total: int"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "overview-score-pipeline",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Filter out short words of length <= 2 by tightening the `where` predicate, and watch the inferred domain and output update live.",
-            "hint": "Use `w::len > 2` inside `.where(w -> ...)`.",
-            "tryCode": "main(m: MainArgs) {\n  words  = m.stdin.concat(\" \").split(\" \").where(w -> w::len > 2);\n  counts = words.group(w -> w.lower).count;\n  m.stdout <- for w -> n in counts { \"${w}: ${n}\" };\n}"
+            "id": "showcase-overview-change-input",
+            "title": "Change the scoring threshold",
+            "prompt": "Set the scoring threshold to 5 and predict the result before running.",
+            "hint": "Compare the result with the original input of 3.",
+            "mode": "executable",
+            "tryCode": "weight(x: int, threshold: int) -> int = if x > threshold then x * 2 else 0;\nmain() -> int = {\n  xs = [2, 4, 6, 9];\n  threshold = input();\n  r = loop i {\n    initial .total = 0;\n    while i < xs.len;\n    x = xs[i] else #outOfBounds -> 0;\n    total' = total + weight(x:, threshold:);\n  };\n  r.total\n};\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
+            "expectedOutput": "int:30",
+            "wasm": "overview-score-pipeline"
           }
         },
         {
           "id": "showcase-blocks-records",
           "anchor": "#showcase-blocks-records",
-          "title": "Unified Block-as-Record & `local` Masking",
+          "title": "Block Results and Dot-Exposed Fields",
           "bfsLevel": 0,
-          "summary": "In Zed, a block of named bindings IS a first-class record whose statements execute in data-dependency order. Prefix helper bindings with `local` to keep the exported record interface minimal and clean.",
+          "summary": "A binding is private to its block. Prefix a field with a dot to include it in the result record.",
           "highlights": [
-            "No redundant boilerplate copying local variables into a return struct.",
-            "Statements inside a block may appear in any order; the dependency graph schedules them automatically.",
-            "`local` masks intermediate computations so callers only see intentional public fields."
+            "Dependencies determine evaluation order.",
+            "A record can expose computed fields while keeping its helpers private."
           ],
           "example": {
-            "title": "Block-as-record summary with masked helpers",
-            "parseCheck": true,
-            "code": "summarize(x: int, y: int) {\n  local sum = x + y;\n  local diff = x - y;\n  total = sum;\n  spread = if diff < 0 { -diff } else { diff };\n}\n\nmain() -> int {\n  local s = summarize(x: 10, y: 4);\n  s.total + s.spread\n}",
+            "id": "blocks-form2-record-and-form3",
+            "title": "Return a total and spread",
+            "description": "Only total and spread appear in the result.",
+            "mode": "executable",
+            "parityCheck": true,
+            "code": "summarize(x: int, y: int) {\n  sum = x + y;\n  diff = x - y;\n  .total = sum;\n  .spread = if diff < 0 then -diff else diff;\n}\nmain() -> int = {\n  s = summarize(x: 6 + input(), y: 4);\n  s.total + s.spread\n};\n\ninput() -> i32 = \"dial:4\".byte_at(5) - 48;",
             "expectedOutput": "int:20",
             "expectedTypes": [
-              "s: { total: int, spread: int }",
-              "s.total + s.spread: int"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "blocks-form2-record-and-form3",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Remove `local` from `sum` or access `s.sum` directly to see how `local` controls record field visibility.",
-            "hint": "Trying to read a `local` binding outside its block produces a clear field-not-exposed diagnostic.",
-            "tryCode": "summarize(x: int, y: int) = {\n  sum = x + y;\n  local diff = x - y;\n  total = sum;\n  spread = if diff < 0 { -diff } else { diff };\n};\n\nmain() -> int = summarize(x: 10, y: 4).sum;"
+            "id": "showcase-blocks-records-change-input",
+            "title": "Change the first coordinate offset",
+            "prompt": "Set the first coordinate offset to 6 and predict the result before running.",
+            "hint": "Compare the result with the original input of 4.",
+            "mode": "executable",
+            "tryCode": "summarize(x: int, y: int) {\n  sum = x + y;\n  diff = x - y;\n  .total = sum;\n  .spread = if diff < 0 then -diff else diff;\n}\nmain() -> int = {\n  s = summarize(x: 6 + input(), y: 4);\n  s.total + s.spread\n};\n\ninput() -> i32 = \"dial:6\".byte_at(5) - 48;",
+            "expectedOutput": "int:24",
+            "wasm": "blocks-form2-record-and-form3"
           }
         },
         {
@@ -89,19 +104,28 @@
             "Fixed-width machine types are ordinary integer domain aliases, eliminating ad-hoc integer subtyping."
           ],
           "example": {
-            "title": "Domain-checked division with `else` recovery",
-            "parseCheck": true,
-            "code": "safeRatio(a: int, b: int) -> int =\n  (a div b) else #divByZero -> 0;\n\nmain() -> int = safeRatio(84, 2) + safeRatio(10, 0);",
+            "id": "types-safe-division",
+            "title": "Set-difference recovery with `else #divByZero`",
+            "description": "Recovers cleanly when dividing by zero while returning exact `int`.",
+            "mode": "executable",
+            "parityCheck": true,
+            "code": "safeRatio(a: int, b: int) -> int = (a div b) else #divByZero -> 0;\nmain() -> int = safeRatio(a: 84, b: input());\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
             "expectedOutput": "int:42",
             "expectedTypes": [
-              "a div b: int | #divByZero",
-              "safeRatio: (int, int) -> int"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "types-safe-division",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Restrict `b` to `int[1..]` and notice that `#divByZero` disappears statically from `a div b` so `else` is no longer needed.",
-            "hint": "Change `b: int` to `b: int[1..]` and return `a div b` directly.",
-            "tryCode": "exactRatio(a: int, b: int[1..]) -> int = a div b;\n\nmain() -> int = exactRatio(84, 2);"
+            "id": "showcase-types-failures-change-input",
+            "title": "Change the divisor",
+            "prompt": "Set the divisor to 0 and predict the result before running.",
+            "hint": "Compare the result with the original input of 2.",
+            "mode": "executable",
+            "tryCode": "safeRatio(a: int, b: int) -> int = (a div b) else #divByZero -> 0;\nmain() -> int = safeRatio(a: 84, b: input());\n\ninput() -> i32 = \"dial:0\".byte_at(5) - 48;",
+            "expectedOutput": "int:0",
+            "wasm": "types-safe-division"
           },
           "visualizer": {
             "kind": "type_lattice",
@@ -120,18 +144,28 @@
             "`@cryptosafe` prevents secret-dependent branches and cross-FFI secret leaks statically."
           ],
           "example": {
-            "title": "Constant-time `@cryptosafe` selection",
-            "parseCheck": true,
-            "code": "@cryptosafe\nselectConst(flag: bool, a: int, b: int) -> int =\n  if flag { a } else { b };\n\nmain() -> int = selectConst(flag: true, a: 42, b: 7);",
+            "id": "security-cryptosafe-select",
+            "title": "Selection rule for a secret flag",
+            "description": "This computational companion evaluates the selection rule. The standalone Wasm backend cannot lower the @cryptosafe annotation.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "// Computational companion for the selection rule.\nselectConst(flag: bool, a: int, b: int) -> int = if flag then a else b;\nmain() -> int = selectConst(flag: input() > 0, a: 42, b: 7);\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
             "expectedOutput": "int:42",
             "expectedTypes": [
-              "selectConst: @cryptosafe (bool, int, int) -> int"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "security-cryptosafe-select",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Switch `flag` from `true` to `false` and explore the interactive dimensional-analysis visualizer below to test affine point vs. delta arithmetic.",
-            "hint": "Point + Delta yields Point, Point - Point yields Delta, while Point + Point is statically rejected.",
-            "tryCode": "@cryptosafe\nselectConst(flag: bool, a: int, b: int) -> int =\n  if flag { a } else { b };\n\nmain() -> int = selectConst(flag: false, a: 42, b: 7);"
+            "id": "showcase-units-security-change-input",
+            "title": "Change the selection flag",
+            "prompt": "Set the selection flag to 0 and predict the result before running.",
+            "hint": "Compare the result with the original input of 1.",
+            "mode": "executable",
+            "tryCode": "// Computational companion for the selection rule.\nselectConst(flag: bool, a: int, b: int) -> int = if flag then a else b;\nmain() -> int = selectConst(flag: input() > 0, a: 42, b: 7);\n\ninput() -> i32 = \"dial:0\".byte_at(5) - 48;",
+            "expectedOutput": "int:7",
+            "wasm": "security-cryptosafe-select"
           },
           "visualizer": {
             "kind": "units",
@@ -150,19 +184,28 @@
             "Precise RC frees dead values immediately without GC stalls or manual lifetime annotations."
           ],
           "example": {
-            "title": "Parallel boolean conjunction `&&&` and independent DDG branches",
-            "parseCheck": true,
-            "code": "inRange(x: int) -> bool = x >= 0 &&& x <= 100;\n\ncompute(x: int) -> int = {\n  local left = x * 3;\n  local right = x + 12;\n  if inRange(x) { left + right } else { 0 }\n};\n\nmain() -> int = compute(10);",
+            "id": "parallel-and-branches",
+            "title": "Parallel conjunction `&&&` with independent Form-3 lanes",
+            "description": "Evaluates `left` and `right` as independent DDG siblings guarded by parallel `&&&`.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "inRange(x: int) -> bool = x >= 0 &&& x <= 100;\ncompute(x: int) -> int = {\n  left = x * 3;\n  right = x + 12;\n  if inRange(x:) then left + right else 0\n};\nmain() -> int = compute(x: input() * 10);\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
             "expectedOutput": "int:52",
             "expectedTypes": [
-              "inRange: (int) -> bool",
-              "left, right: independent DDG lanes"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "parallel-and-branches",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Change `compute(10)` to `compute(150)` and observe short-circuit parallel cancellation in `&&&`.",
-            "hint": "When either side of `&&&` resolves to `false`, the peer lane cancels cooperatively.",
-            "tryCode": "inRange(x: int) -> bool = x >= 0 &&& x <= 100;\ncompute(x: int) -> int = if inRange(x) { x * 4 + 12 } else { -1 };\n\nmain() -> int = compute(150);"
+            "id": "showcase-parallel-memory-change-input",
+            "title": "Change the groups of ten",
+            "prompt": "Set the groups of ten to 2 and predict the result before running.",
+            "hint": "Compare the result with the original input of 1.",
+            "mode": "executable",
+            "tryCode": "inRange(x: int) -> bool = x >= 0 &&& x <= 100;\ncompute(x: int) -> int = {\n  left = x * 3;\n  right = x + 12;\n  if inRange(x:) then left + right else 0\n};\nmain() -> int = compute(x: input() * 10);\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
+            "expectedOutput": "int:92",
+            "wasm": "parallel-and-branches"
           },
           "visualizer": {
             "kind": "dag",
@@ -181,18 +224,28 @@
             "Untrusted C libraries run in Landlock + seccomp child processes converting crashes into `#signal` / `#lost`."
           ],
           "example": {
-            "title": "Staged specialization target & `@export(\"c\")` boundary",
-            "parseCheck": true,
-            "code": "@export(\"c\")\nscaleAdd(k: i32, x: i32, bias: i32) -> i64 = x * k + bias;\n\nmain() -> i64 = scaleAdd(k: 3, x: 12, bias: 6);",
+            "id": "ffi-export-scale-add",
+            "title": "Scale and bias an integer",
+            "description": "The native C export uses fixed-width arguments. The browser evaluates its arithmetic in Wasm.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "@export(\"c\")\nscaleAdd(k: i32, x: i32, bias: i32) -> i64 = x * k + bias;\nmain() -> i64 = scaleAdd(k: 3, x: 12, bias: input());\n\ninput() -> i32 = \"dial:6\".byte_at(5) - 48;",
             "expectedOutput": "int:42",
             "expectedTypes": [
-              "scaleAdd: @export(\"c\") (i32, i32, i32) -> i64"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "ffi-export-scale-add",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Change the multiplier or bias and inspect how C ABI layout digests and `_Static_assert` checks guard every exported symbol.",
-            "hint": "Every `@export(\"c\")` signature generates both `<prefix>.h` assertions and a canonical BLAKE3 ABI hash.",
-            "tryCode": "@export(\"c\")\nscaleAdd(k: i32, x: i32, bias: i32) -> i32 = x * k + bias;\n\nmain() -> int = 4 * 10 + 2;"
+            "id": "showcase-ad-proofs-ffi-change-input",
+            "title": "Change the bias",
+            "prompt": "Set the bias to 2 and predict the result before running.",
+            "hint": "Compare the result with the original input of 6.",
+            "mode": "executable",
+            "tryCode": "@export(\"c\")\nscaleAdd(k: i32, x: i32, bias: i32) -> i64 = x * k + bias;\nmain() -> i64 = scaleAdd(k: 3, x: 12, bias: input());\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
+            "expectedOutput": "int:38",
+            "wasm": "ffi-export-scale-add"
           }
         }
       ]
@@ -211,45 +264,64 @@
           "anchor": "#hello-ports",
           "title": "Programs & Capability Ports",
           "bfsLevel": 1,
-          "summary": "Every executable starts at `main(m: MainArgs)`. I/O happens strictly through explicit capability ports (`m.stdin`, `m.stdout`, `main::files`) using the push operator `<-`.",
+          "summary": "Programs with I/O receive capability ports through MainArgs. Pure computations can use main() without ports.",
           "example": {
-            "title": "Pushing lines to `m.stdout`",
-            "parseCheck": true,
-            "code": "emitLines(m: MainArgs, first: Utf8String, second: Utf8String) {\n  m.stdout <- first ++ \"\\n\";\n  m.stdout <- second ++ \"\\n\";\n}\n\nmain(m: MainArgs) -> int = {\n  emitLines(m, \"Hello, Zed!\", \"Ports are explicit.\");\n  2\n};",
-            "expectedOutput": "int:2",
+            "id": "ports-stdout-push",
+            "title": "Size a batch of output lines",
+            "description": "Each ready line occupies five text bytes and one newline.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "lineBytes(lines: int) -> int = lines * \"ready\".byte_len + lines;\nmain() -> int = lineBytes(lines: input());\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
+            "expectedOutput": "int:12",
             "expectedTypes": [
-              "emitLines: (MainArgs, Utf8String, Utf8String) -> () [writesExternal]",
-              "main: (MainArgs) -> int"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "ports-stdout-push",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Add a third line interpolating `6 * 7` using `\"${6 * 7}\"` inside the output array.",
-            "hint": "String interpolation writes `${expr}` inside double quotes.",
-            "tryCode": "main(m: MainArgs) {\n  m.stdout <- [\"Hello, Zed!\", \"Answer: ${6 * 7}\"];\n}"
-          }
+            "id": "hello-ports-change-input",
+            "title": "Change the lines to write",
+            "prompt": "Set the lines to write to 3 and predict the result before running.",
+            "hint": "Compare the result with the original input of 2.",
+            "mode": "executable",
+            "tryCode": "lineBytes(lines: int) -> int = lines * \"ready\".byte_len + lines;\nmain() -> int = lineBytes(lines: input());\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
+            "expectedOutput": "int:18",
+            "wasm": "ports-stdout-push"
+          },
+          "highlights": []
         },
         {
           "id": "bindings-blocks",
           "anchor": "#bindings-blocks",
           "title": "Single Assignment, Shadowing & Blocks",
           "bfsLevel": 1,
-          "summary": "Bindings are immutable single assignments. Same-scope rebinding is a compile error, while nested blocks shadow cleanly and export either a trailing value or their non-`local` bindings as a record.",
+          "summary": "Bindings are immutable. Inner blocks can shadow an outer name and return a value or a record with dot-exposed fields.",
           "example": {
-            "title": "Clean shadowing inside nested blocks",
-            "parseCheck": true,
-            "code": "wrap(v: int) { val = v }\n\nexample(x: int) -> int = {\n  local y = x + 1;\n  local z = { local y = 10; y * 2 };\n  local box = wrap(y + z);\n  box.val\n};\n\nmain() -> int = example(21);",
+            "id": "blocks-shadowing-and-forms",
+            "title": "Nested shadowing across Form-3 and Form-2 blocks",
+            "description": "The inner y shadows its outer binding. The wrapper exposes one field.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "wrap(v: int) { .val = v; }\nexample(x: int) -> int = {\n  y = x + 1;\n  z = { y = 10; y * 2 };\n  box = wrap(v: y + z);\n  box.val\n};\nmain() -> int = example(x: 20 + input());\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
             "expectedOutput": "int:42",
             "expectedTypes": [
-              "y: int",
-              "z: int",
-              "box: { val: int }"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "blocks-shadowing-and-forms",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Change the inner `y = 10` to `y = x` and predict what `example(21)` returns.",
-            "hint": "The inner block sees outer `x` before binding its own `y`.",
-            "tryCode": "example(x: int) -> int = {\n  y = x + 1;\n  z = { y = x; y * 2 };\n  y + z\n};\n\nmain() -> int = example(21);"
-          }
+            "id": "bindings-blocks-change-input",
+            "title": "Change the outer offset",
+            "prompt": "Set the outer offset to 3 and predict the result before running.",
+            "hint": "Compare the result with the original input of 1.",
+            "mode": "executable",
+            "tryCode": "wrap(v: int) { .val = v; }\nexample(x: int) -> int = {\n  y = x + 1;\n  z = { y = 10; y * 2 };\n  box = wrap(v: y + z);\n  box.val\n};\nmain() -> int = example(x: 20 + input());\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
+            "expectedOutput": "int:44",
+            "wasm": "blocks-shadowing-and-forms"
+          },
+          "highlights": []
         },
         {
           "id": "numbers-strings",
@@ -258,43 +330,62 @@
           "bfsLevel": 1,
           "summary": "Zed separates exact unbounded `int` (`div`, `mod`), exact rationals (`1r / 3r`), and strict IEEE 754 floats (`f64`, `f32`) with zero implicit numeric coercions. Strings are UTF-8 morphisms with `::len` and `++`.",
           "example": {
-            "title": "Euclidean integer division and string concatenation",
-            "parseCheck": true,
-            "code": "main() -> int = {\n  local q = (45 div 2) else #divByZero -> 0;\n  local r = (-7 mod 2) else #divByZero -> 0;\n  local p = 2 * 2 * 2 * 2;\n  q + r + p + 3\n};",
+            "id": "numbers-euclidean-div-mod",
+            "title": "Euclidean integer arithmetic",
+            "description": "Combine a Euclidean quotient, the remainder of a negative dividend, and a power of two.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "main() -> int = {\n  q = 45 div 2;\n  r = -7 mod 2;\n  p = 2 * 2 * 2 * 2;\n  q + r + p + input()\n};\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
             "expectedOutput": "int:42",
             "expectedTypes": [
-              "q: int",
-              "r: int",
-              "p: int"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "numbers-euclidean-div-mod",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Try `-7 mod 4` to verify Euclidean remainder is always non-negative (`1`, never `-3`).",
-            "hint": "Euclidean `mod` satisfies `0 <= (a mod b) < |b|`.",
-            "tryCode": "main() -> int = -7 mod 4;"
-          }
+            "id": "numbers-strings-change-input",
+            "title": "Change the final addend",
+            "prompt": "Set the final addend to 6 and predict the result before running.",
+            "hint": "Compare the result with the original input of 3.",
+            "mode": "executable",
+            "tryCode": "main() -> int = {\n  q = 45 div 2;\n  r = -7 mod 2;\n  p = 2 * 2 * 2 * 2;\n  q + r + p + input()\n};\n\ninput() -> i32 = \"dial:6\".byte_at(5) - 48;",
+            "expectedOutput": "int:45",
+            "wasm": "numbers-euclidean-div-mod"
+          },
+          "highlights": []
         },
         {
           "id": "functions-ufcs",
           "anchor": "#functions-ufcs",
           "title": "Functions, Named Args, UFCS & `~infix~`",
           "bfsLevel": 1,
-          "summary": "Every function parameter may be passed positionally, by name (in any order), or mixed (positional prefix followed by named suffix). Uniform Call Syntax (`x.f(a)`) chains left-to-right, `...` curries remaining arguments, and `~name~` calls any binary function infix.",
+          "summary": "Named arguments identify parameters at the call site. UFCS passes the receiver as the first argument.",
           "example": {
-            "title": "Uniform call chaining with defaults",
-            "parseCheck": true,
-            "code": "double(x: int) -> int = x * 2;\nclamp(v: int, lo: int, hi: int) -> int =\n  if v < lo { lo } else if v > hi { hi } else { v };\n\nmain() -> int = 25.double.clamp(0, 42);",
+            "id": "ufcs-chain-clamp",
+            "title": "Left-to-right UFCS chaining",
+            "description": "Chains `double` and `clamp` cleanly on an integer value.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "double(x: int) -> int = x * 2;\nclamp(v: int, lo: int, hi: int) -> int =\n  if v < lo then lo else if v > hi then hi else v;\nmain() -> int = (input() * 5).double.clamp(lo: 0, hi: 42);\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
             "expectedOutput": "int:42",
             "expectedTypes": [
-              "25.double: int",
-              "clamp: (int, int, int) -> int"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "ufcs-chain-clamp",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Change `25` to `15` so `double` stays inside `0..=42` instead of clamping at the upper bound.",
-            "hint": "`15.double.clamp(0, 42)` evaluates `clamp(double(15), 0, 42)`.",
-            "tryCode": "double(x: int) -> int = x * 2;\nclamp(v: int, lo: int, hi: int) -> int =\n  if v < lo { lo } else if v > hi { hi } else { v };\n\nmain() -> int = 15.double.clamp(0, 42);"
-          }
+            "id": "functions-ufcs-change-input",
+            "title": "Change the groups of five",
+            "prompt": "Set the groups of five to 3 and predict the result before running.",
+            "hint": "Compare the result with the original input of 5.",
+            "mode": "executable",
+            "tryCode": "double(x: int) -> int = x * 2;\nclamp(v: int, lo: int, hi: int) -> int =\n  if v < lo then lo else if v > hi then hi else v;\nmain() -> int = (input() * 5).double.clamp(lo: 0, hi: 42);\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
+            "expectedOutput": "int:30",
+            "wasm": "ufcs-chain-clamp"
+          },
+          "highlights": []
         },
         {
           "id": "structs-unions-match",
@@ -303,21 +394,30 @@
           "bfsLevel": 1,
           "summary": "Structs are immutable structural records updated via `with { ... }`. Structural unions combine structs and atoms with `|`, and `match` verifies exhaustiveness while narrowing each branch.",
           "example": {
-            "title": "Immutable struct update with `with`",
-            "parseCheck": true,
-            "code": "struct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\nshift(p: Point, dx: int) -> Point = p with { x = p.x + dx };\n\nmain() -> int = {\n  local p = Point(x: 10, y: 20);\n  local q = shift(p: p, dx: 12);\n  q.manhattan()\n};",
+            "id": "structs-with-and-match",
+            "title": "Immutable struct update with `with` and method call",
+            "description": "Constructs `Point`, updates `x` persistently with `with`, and sums coordinates via a method.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "struct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\nshift(p: Point, dx: int) -> Point = p with { x = p.x + dx };\nmain() -> int = {\n  p = Point(x: 10, y: 20);\n  q = shift(p:, dx: 10 + input());\n  q.manhattan()\n};\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
             "expectedOutput": "int:42",
             "expectedTypes": [
-              "p: Point",
-              "q: Point",
-              "q.manhattan(): int"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "structs-with-and-match",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Update both `x` and `y` inside `with { x = p.x + 7, y = p.y + 5 }` and confirm `p` itself remains unchanged.",
-            "hint": "Structs are persistent values; `with` creates an updated copy.",
-            "tryCode": "struct Point { x: int, y: int }\n\nmain() -> int = {\n  p = Point(x: 10, y: 20);\n  q = p with { x = p.x + 7, y = p.y + 5 };\n  q.x + q.y\n};"
-          }
+            "id": "structs-unions-match-change-input",
+            "title": "Change the shift offset",
+            "prompt": "Set the shift offset to 5 and predict the result before running.",
+            "hint": "Compare the result with the original input of 2.",
+            "mode": "executable",
+            "tryCode": "struct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\nshift(p: Point, dx: int) -> Point = p with { x = p.x + dx };\nmain() -> int = {\n  p = Point(x: 10, y: 20);\n  q = shift(p:, dx: 10 + input());\n  q.manhattan()\n};\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
+            "expectedOutput": "int:45",
+            "wasm": "structs-with-and-match"
+          },
+          "highlights": []
         },
         {
           "id": "failure-as-data",
@@ -326,20 +426,30 @@
           "bfsLevel": 1,
           "summary": "Operations that can fail return unions carrying descriptive failure atoms (`#divByZero`, `#outOfBounds`, `#notFound`, `#invalid`). Handle them locally with `else`, propagate them naturally, or eliminate them statically.",
           "example": {
-            "title": "Chaining fallible lookups cleanly with `else`",
-            "parseCheck": true,
-            "code": "safeFetchDiv(xs: Vec(int), idx: int, d: int) -> int = {\n  local v = xs[idx] else #outOfBounds -> 84;\n  (v div d) else #divByZero -> 42\n};\n\nmain() -> int =\n  safeFetchDiv(xs: [10, 20], idx: 5, d: 2) + safeFetchDiv(xs: [10, 20], idx: 0, d: 0) - 42;",
+            "id": "failure-chained-else",
+            "title": "Composing `#outOfBounds` and `#divByZero` handlers",
+            "description": "Handles both array bounds and integer division failures locally using `else`.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "safeFetchDiv(xs: Vec(int), idx: int, d: int) -> int = {\n  v = xs[idx] else #outOfBounds -> 84;\n  (v div d) else #divByZero -> 0\n};\nmain() -> int = safeFetchDiv(xs: [10, 20], idx: input(), d: 2);\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
             "expectedOutput": "int:42",
             "expectedTypes": [
-              "xs[idx]: int | #outOfBounds",
-              "v div d: int | #divByZero"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "failure-chained-else",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Pass a non-zero divisor `divOrDefault(126, 3, 0)` and observe the normal branch.",
-            "hint": "The `else` handler only runs when the left expression evaluates to `#divByZero`.",
-            "tryCode": "divOrDefault(a: int, b: int, fallback: int) -> int =\n  (a div b) else #divByZero -> fallback;\n\nmain() -> int = divOrDefault(126, 3, 0);"
-          }
+            "id": "failure-as-data-change-input",
+            "title": "Change the array index",
+            "prompt": "Set the array index to 1 and predict the result before running.",
+            "hint": "Compare the result with the original input of 5.",
+            "mode": "executable",
+            "tryCode": "safeFetchDiv(xs: Vec(int), idx: int, d: int) -> int = {\n  v = xs[idx] else #outOfBounds -> 84;\n  (v div d) else #divByZero -> 0\n};\nmain() -> int = safeFetchDiv(xs: [10, 20], idx: input(), d: 2);\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
+            "expectedOutput": "int:10",
+            "wasm": "failure-chained-else"
+          },
+          "highlights": []
         }
       ]
     },
@@ -359,20 +469,30 @@
           "bfsLevel": 2,
           "summary": "Every collection is a keyed morphism (`K -> V`). Arrays/sequences are keyed by `0..<len`, ordered maps preserve sorted key order, and `.slice` retains original keys.",
           "example": {
-            "title": "Mapping and summing a sequence",
-            "parseCheck": true,
-            "code": "sumVec(xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local nums = [2, 4, 6, 9];\n  local doubled = for i in 0..<len(nums) {\n    local v = nums[i] else #outOfBounds -> 0;\n    v * 2\n  };\n  sumVec(doubled)\n};",
+            "id": "morphisms-comprehension-sum",
+            "title": "Build and sum a transformed sequence",
+            "description": "Doubles each element into a new sequence and sums the result in a loop.",
+            "mode": "executable",
+            "parityCheck": true,
+            "code": "main() -> int = {\n  xs = [2, 4, 6, 9];\n  threshold = input();\n  doubled = loop i {\n    initial .items: Vec(int) = [];\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    items' = items.push(if v > threshold then v * 2 else 0);\n  }.items;\n  r = loop i {\n    initial .total = 0;\n    while i < doubled.len;\n    v = doubled[i] else #outOfBounds -> 0;\n    total' = total + v;\n  };\n  r.total\n};\n\ninput() -> i32 = \"dial:0\".byte_at(5) - 48;",
             "expectedOutput": "int:42",
             "expectedTypes": [
-              "nums: Vec(int)",
-              "doubled: Vec(int)"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "morphisms-comprehension-sum",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Chain `.where(x -> x > 3)` before `.map(x -> x * 2)` to filter elements before scaling.",
-            "hint": "Collection methods compose cleanly left-to-right.",
-            "tryCode": "main() -> int = [2, 4, 6, 9].where(x -> x > 3).map(x -> x * 2).sum;"
-          }
+            "id": "morphisms-maps-change-input",
+            "title": "Change the filter threshold",
+            "prompt": "Set the filter threshold to 3 and predict the result before running.",
+            "hint": "Compare the result with the original input of 0.",
+            "mode": "executable",
+            "tryCode": "main() -> int = {\n  xs = [2, 4, 6, 9];\n  threshold = input();\n  doubled = loop i {\n    initial .items: Vec(int) = [];\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    items' = items.push(if v > threshold then v * 2 else 0);\n  }.items;\n  r = loop i {\n    initial .total = 0;\n    while i < doubled.len;\n    v = doubled[i] else #outOfBounds -> 0;\n    total' = total + v;\n  };\n  r.total\n};\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
+            "expectedOutput": "int:38",
+            "wasm": "morphisms-comprehension-sum"
+          },
+          "highlights": []
         },
         {
           "id": "remapping-grouping",
@@ -381,19 +501,30 @@
           "bfsLevel": 2,
           "summary": "Group items by any projection key with `.group(k)`, transform keyed entries with `for k -> v in map { ... }`, and rank results declaratively with `.sort(desc ..., asc ...)`.",
           "example": {
-            "title": "Descending histogram with deterministic tie-breaking",
-            "parseCheck": true,
-            "code": "tally(tags: Vec(int)) {\n  local r = loop i {\n    initial c0 = 0;\n    initial c1 = 0;\n    initial c2 = 0;\n    while i < len(tags);\n    local t = tags[i] else #outOfBounds -> -1;\n    c0' = if t == 0 { c0 + 1 } else { c0 };\n    c1' = if t == 1 { c1 + 1 } else { c1 };\n    c2' = if t == 2 { c2 + 1 } else { c2 };\n  };\n  pear = r.c0;\n  apple = r.c1;\n  fig = r.c2;\n}\n\nmain() -> int = {\n  local counts = tally([0, 1, 0, 2, 1, 0]);\n  counts.pear * 10 + counts.apple * 5 + counts.fig * 2\n};",
+            "id": "grouping-bucket-count",
+            "title": "Group fruit tags and weight their counts",
+            "description": "Count three categories in one pass and expose the counts as record fields.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "tally(tags: Vec(int)) {\n  counts = loop i {\n    initial .pear = 0;\n    initial .apple = 0;\n    initial .fig = 0;\n    while i < tags.len;\n    tag = tags[i] else #outOfBounds -> -1;\n    pear' = pear + (if tag == 0 then 1 else 0);\n    apple' = apple + (if tag == 1 then 1 else 0);\n    fig' = fig + (if tag == 2 then 1 else 0);\n  };\n  counts\n}\nmain() -> int = {\n  counts = tally(tags: [0, 1, 0, 1, 0, input()]);\n  counts.pear * 10 + counts.apple * 5 + counts.fig * 2\n};\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
             "expectedOutput": "int:42",
             "expectedTypes": [
-              "counts: { pear: int, apple: int, fig: int }"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "grouping-bucket-count",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Switch `desc r -> r.count` to `asc r -> r.count` to sort ascending by frequency with deterministic alphabetical tie-breaking.",
-            "hint": "Sort keys apply left-to-right: primary key first, tie-breaker second.",
-            "tryCode": "struct Rank { word: Utf8String, count: int }\n\nmain(m: MainArgs) {\n  items  = [\"pear\", \"apple\", \"pear\", \"fig\", \"apple\", \"pear\"];\n  counts = items.group(w -> w).count;\n  rows   = for w -> n in counts { Rank(word: w, count: n) };\n  ranked = rows.sort(asc r -> r.count, asc r -> r.word);\n  m.stdout <- for r in ranked { \"${r.word}=${r.count}\" };\n}"
-          }
+            "id": "remapping-grouping-change-input",
+            "title": "Change the last fruit tag",
+            "prompt": "Set the last fruit tag to 1 and predict the result before running.",
+            "hint": "Compare the result with the original input of 2.",
+            "mode": "executable",
+            "tryCode": "tally(tags: Vec(int)) {\n  counts = loop i {\n    initial .pear = 0;\n    initial .apple = 0;\n    initial .fig = 0;\n    while i < tags.len;\n    tag = tags[i] else #outOfBounds -> -1;\n    pear' = pear + (if tag == 0 then 1 else 0);\n    apple' = apple + (if tag == 1 then 1 else 0);\n    fig' = fig + (if tag == 2 then 1 else 0);\n  };\n  counts\n}\nmain() -> int = {\n  counts = tally(tags: [0, 1, 0, 1, 0, input()]);\n  counts.pear * 10 + counts.apple * 5 + counts.fig * 2\n};\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
+            "expectedOutput": "int:45",
+            "wasm": "grouping-bucket-count"
+          },
+          "highlights": []
         },
         {
           "id": "hierarchical-maps",
@@ -407,19 +538,28 @@
             "Edit the JSON/keypath dataset live below to test 1-, 2-, 3-, and 4-level hierarchies including ragged maps."
           ],
           "example": {
-            "title": "Multi-level revenue map construction",
-            "parseCheck": true,
-            "code": "quarterPair(q1: int, q2: int) {\n  q1 = q1;\n  q2 = q2;\n}\n\nmain() -> int = {\n  local north = quarterPair(q1: 142, q2: 168);\n  local south = quarterPair(q1: 95, q2: 112);\n  north.q1 + north.q2 + south.q1 + south.q2\n};",
+            "id": "hier-region-rollup",
+            "title": "Roll up two regional records",
+            "description": "Read two quarter fields from each region and sum the four revenues.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "quarterPair(q1: int, q2: int) { .q1 = q1; .q2 = q2; }\nmain() -> int = {\n  north = quarterPair(q1: 140 + input(), q2: 168);\n  south = quarterPair(q1: 95, q2: 112);\n  north.q1 + north.q2 + south.q1 + south.q2\n};\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
             "expectedOutput": "int:517",
             "expectedTypes": [
-              "north: { q1: int, q2: int }",
-              "south: { q1: int, q2: int }"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "hier-region-rollup",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Use the live Multi-Level Map Table Visualizer below to switch between the 3-level Regional Sales map, the 4-level Benchmark Matrix, and the Ragged Telemetry map, or edit keys in place.",
-            "hint": "Every ancestor header's `colspan` equals the exact count of leaf columns underneath it.",
-            "tryCode": "totalRegion(q1: int, q2: int) -> int = q1 + q2;\n\nmain() -> int = totalRegion(q1: 140, q2: 160);"
+            "id": "hierarchical-maps-change-input",
+            "title": "Change the first quarter adjustment",
+            "prompt": "Set the first quarter adjustment to 5 and predict the result before running.",
+            "hint": "Compare the result with the original input of 2.",
+            "mode": "executable",
+            "tryCode": "quarterPair(q1: int, q2: int) { .q1 = q1; .q2 = q2; }\nmain() -> int = {\n  north = quarterPair(q1: 140 + input(), q2: 168);\n  south = quarterPair(q1: 95, q2: 112);\n  north.q1 + north.q2 + south.q1 + south.q2\n};\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
+            "expectedOutput": "int:520",
+            "wasm": "hier-region-rollup"
           },
           "visualizer": {
             "kind": "map_table",
@@ -433,23 +573,34 @@
           "bfsLevel": 2,
           "summary": "Write dynamic programming directly as recurrence equations over index domains (`d[i in 0..=n][j in 0..=m] = ...`). Zed analyzes the dependency stencil and schedules each anti-diagonal wavefront in parallel.",
           "example": {
-            "title": "Levenshtein edit-distance indexed family",
-            "parseCheck": true,
-            "code": "paths(i: int, j: int) -> int =\n  if i <= 0 || j <= 0 { 1 }\n  else { paths(i: i - 1, j: j) + paths(i: i, j: j - 1) };\n\nmain() -> int = paths(i: 3, j: 3);",
+            "id": "families-binomial-grid",
+            "title": "Lattice-path recurrence (central binomial `C(6, 3)`)",
+            "description": "Computes Pascal/lattice paths `d(i, j) = d(i - 1, j) + d(i, j - 1)` for a `3 x 3` grid.",
+            "mode": "executable",
+            "parityCheck": true,
+            "code": "paths(i: int, j: int) -> int =\n  if i <= 0 || j <= 0 then 1\n  else paths(i: i - 1, j:) + paths(i:, j: j - 1);\nmain() -> int = paths(i: input(), j: 3);\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
             "expectedOutput": "int:20",
             "expectedTypes": [
-              "paths: (int, int) -> int"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "families-binomial-grid",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Step the anti-diagonal wavefront slider below and watch all independent `(i, j)` cells on diagonal `i + j == t` execute concurrently.",
-            "hint": "Changing `gridSum(3)` to `gridSum(4)` computes the central binomial coefficient `C(8, 4) = 70`.",
-            "tryCode": "gridSum(n: int[0..=8]) -> int = {\n  d[i in 0..=n][j in 0..=n] =\n    if i == 0 || j == 0 { 1 }\n    else { d[i - 1][j] + d[i][j - 1] };\n  d[n][n]\n};\n\nmain() -> int = gridSum(4);"
+            "id": "indexed-families-change-input",
+            "title": "Change the grid rows",
+            "prompt": "Set the grid rows to 4 and predict the result before running.",
+            "hint": "Compare the result with the original input of 3.",
+            "mode": "executable",
+            "tryCode": "paths(i: int, j: int) -> int =\n  if i <= 0 || j <= 0 then 1\n  else paths(i: i - 1, j:) + paths(i:, j: j - 1);\nmain() -> int = paths(i: input(), j: 3);\n\ninput() -> i32 = \"dial:4\".byte_at(5) - 48;",
+            "expectedOutput": "int:35",
+            "wasm": "families-binomial-grid"
           },
           "visualizer": {
             "kind": "wavefront",
             "title": "2D Anti-Diagonal Wavefront Schedule Visualizer"
-          }
+          },
+          "highlights": []
         }
       ]
     },
@@ -469,25 +620,34 @@
           "bfsLevel": 3,
           "summary": "Because expressions are pure, the compiler lifts independent computations into a Data-Dependency Graph (DDG) scheduled by a Chase-Lev heartbeat work-stealer, while canonical tree folds keep reductions deterministic.",
           "example": {
-            "title": "Independent parallel branches merged deterministically",
-            "parseCheck": true,
-            "code": "branchA(x: int) -> int = x * x + 1;\nbranchB(x: int) -> int = x * 5 + 2;\n\nmain() -> int = {\n  local a = branchA(x: 4);\n  local b = branchB(x: 5);\n  a + b\n};",
+            "id": "ddg-independent-branches",
+            "title": "Independent sibling tasks merged deterministically",
+            "description": "Computes `branchA` and `branchB` with zero cross-dependency before summing their results.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "branchA(x: int) -> int = x * x + 1;\nbranchB(x: int) -> int = x * 5 + 2;\nmain() -> int = {\n  a = branchA(x: input());\n  b = branchB(x: 5);\n  a + b\n};\n\ninput() -> i32 = \"dial:4\".byte_at(5) - 48;",
             "expectedOutput": "int:44",
             "expectedTypes": [
-              "a: int",
-              "b: int",
-              "a, b: parallel DDG sibling tasks"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "ddg-independent-branches",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Inspect the DDG visualizer below and toggle the `&&&` parallel short-circuit mode to see how speculative work cancels deterministically.",
-            "hint": "Adding a data edge from `a` into `b` serializes the two tasks automatically.",
-            "tryCode": "branchA(x: int) -> int = x * x + 1;\nbranchB(x: int) -> int = x * 5 + 2;\n\nmain() -> int = branchA(x: 4) + branchB(x: 4);"
+            "id": "ddg-parallelism-change-input",
+            "title": "Change the first branch input",
+            "prompt": "Set the first branch input to 5 and predict the result before running.",
+            "hint": "Compare the result with the original input of 4.",
+            "mode": "executable",
+            "tryCode": "branchA(x: int) -> int = x * x + 1;\nbranchB(x: int) -> int = x * 5 + 2;\nmain() -> int = {\n  a = branchA(x: input());\n  b = branchB(x: 5);\n  a + b\n};\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
+            "expectedOutput": "int:53",
+            "wasm": "ddg-independent-branches"
           },
           "visualizer": {
             "kind": "dag",
             "title": "Interactive DDG & Parallel `&&&`/`|||` Scheduler"
-          }
+          },
+          "highlights": []
         },
         {
           "id": "frames-dbsp",
@@ -496,24 +656,34 @@
           "bfsLevel": 3,
           "summary": "Temporal recurrences that only inspect the last `k` steps (`frames[-1]`, `frames[-2]`) lower to `O(1)` ring buffers. Streaming collections process incremental `ZSet` weight deltas (`+1`/`-1`) via DBSP waves.",
           "example": {
-            "title": "Finite-window recurrence ready for ring-buffer lowering",
-            "parseCheck": true,
-            "code": "fibWindow(n: int) -> int = {\n  local r = loop t {\n    initial prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\n\nmain() -> int = fibWindow(9);",
+            "id": "frames-fib-window",
+            "title": "Depth-2 sliding recurrence in `O(1)` state",
+            "description": "Tracks only the last two Fibonacci states across `n` loop ticks without allocating history.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "fibWindow(n: int) -> int = {\n  r = loop t {\n    initial .prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\nmain() -> int = fibWindow(n: 1 + input());\n\ninput() -> i32 = \"dial:8\".byte_at(5) - 48;",
             "expectedOutput": "int:34",
             "expectedTypes": [
-              "r: { prev2: int, prev1: int }"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "frames-fib-window",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Advance the tick slider in both the Frame Ring and DBSP Wave visualizers below to watch old frames overwrite in `O(1)` space and incremental deltas propagate.",
-            "hint": "Change `fibWindow(9)` to `fibWindow(10)` to observe `55`.",
-            "tryCode": "fibWindow(n: int[0..=30]) -> int = {\n  f[t in 0..=n] =\n    if t <= 1 { t }\n    else { f[t - 1] + f[t - 2] };\n  f[n]\n};\n\nmain() -> int = fibWindow(10);"
+            "id": "frames-dbsp-change-input",
+            "title": "Change the additional ticks",
+            "prompt": "Set the additional ticks to 9 and predict the result before running.",
+            "hint": "Compare the result with the original input of 8.",
+            "mode": "executable",
+            "tryCode": "fibWindow(n: int) -> int = {\n  r = loop t {\n    initial .prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\nmain() -> int = fibWindow(n: 1 + input());\n\ninput() -> i32 = \"dial:9\".byte_at(5) - 48;",
+            "expectedOutput": "int:55",
+            "wasm": "frames-fib-window"
           },
           "visualizer": {
             "kind": "frame_ring",
             "title": "O(1) Frame Ring (`frames[-k]`) & DBSP Wave Visualizer"
           },
-          "workbench": "@reactive s = 1;\ny = s + 1;\ny"
+          "highlights": []
         },
         {
           "id": "units-affine",
@@ -522,24 +692,34 @@
           "bfsLevel": 3,
           "summary": "Physical units track exact rational dimension exponents (`M, L, T, I, Θ`). Affine scales distinguish points (`20 degC`) from deltas (`5 K`), rejecting meaningless sums while automatically converting scale offsets.",
           "example": {
-            "title": "Affine temperature offset calculation",
-            "parseCheck": true,
-            "code": "celsiusToKelvinTenths(cTenths: int) -> int = cTenths + 2731;\naddDeltaTenths(pointK: int, deltaK: int) -> int = pointK + deltaK;\n\nmain() -> int = {\n  local baseK = celsiusToKelvinTenths(cTenths: 200);\n  addDeltaTenths(pointK: baseK, deltaK: 50)\n};",
+            "id": "units-affine-kelvin",
+            "title": "Temperature conversion with an integer offset",
+            "description": "The example truncates the Kelvin offset to 273.1 degrees and adds a five-degree delta.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "celsiusToKelvinTenths(cTenths: int) -> int = cTenths + 2731;\naddDeltaTenths(pointK: int, deltaK: int) -> int = pointK + deltaK;\nmain() -> int = {\n  baseK = celsiusToKelvinTenths(cTenths: input() * 100);\n  addDeltaTenths(pointK: baseK, deltaK: 50)\n};\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
             "expectedOutput": "int:2981",
             "expectedTypes": [
-              "baseK: int",
-              "addDeltaTenths: (int, int) -> int"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "units-affine-kelvin",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Use the Units Visualizer below to switch between velocity (`m/s`), kinetic energy (`kg*m^2/s^2`), and affine temperature operations (`Point + Delta` vs. invalid `Point + Point`).",
-            "hint": "Every derived unit cancels exponents algebraically at compile time.",
-            "tryCode": "celsiusToKelvinTenths(cTenths: int) -> int = cTenths + 2731;\n\nmain() -> int = celsiusToKelvinTenths(cTenths: 1000);"
+            "id": "units-affine-change-input",
+            "title": "Change the tens of degrees Celsius",
+            "prompt": "Set the tens of degrees Celsius to 5 and predict the result before running.",
+            "hint": "Compare the result with the original input of 2.",
+            "mode": "executable",
+            "tryCode": "celsiusToKelvinTenths(cTenths: int) -> int = cTenths + 2731;\naddDeltaTenths(pointK: int, deltaK: int) -> int = pointK + deltaK;\nmain() -> int = {\n  baseK = celsiusToKelvinTenths(cTenths: input() * 100);\n  addDeltaTenths(pointK: baseK, deltaK: 50)\n};\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
+            "expectedOutput": "int:3281",
+            "wasm": "units-affine-kelvin"
           },
           "visualizer": {
             "kind": "units",
             "title": "SI Dimension Vector & Affine Scale Visualizer"
-          }
+          },
+          "highlights": []
         },
         {
           "id": "tensors-ad",
@@ -548,24 +728,34 @@
           "bfsLevel": 3,
           "summary": "Shape-indexed tensors support verified row-major, column-major, and XOR-swizzled bank-conflict-free layouts. Forward-mode JVP and reverse-mode VJP (with binomial Revolve checkpointing) differentiate pure functions automatically.",
           "example": {
-            "title": "Differentiable polynomial evaluation",
-            "parseCheck": true,
-            "code": "dualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  val = aVal * bVal;\n  tan = aVal * bTan + aTan * bVal;\n}\n\npolyDual(x: int) {\n  local sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  val = sq.val * 3 + x * 2 + 1;\n  tan = sq.tan * 3 + 2;\n}\n\nmain() -> int = {\n  local d = polyDual(x: 3);\n  d.val + d.tan\n};",
+            "id": "ad-dual-number-jvp",
+            "title": "Forward-mode dual-number derivative `(val, deriv)`",
+            "description": "Evaluates `f(x) = 3x^2 + 2x + 1` and its exact tangent `f'(x) = 6x + 2` via Form-2 dual records.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "dualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  .val = aVal * bVal;\n  .tan = aVal * bTan + aTan * bVal;\n}\npolyDual(x: int) {\n  sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  .val = sq.val * 3 + x * 2 + 1;\n  .tan = sq.tan * 3 + 2;\n}\nmain() -> int = {\n  d = polyDual(x: input());\n  d.val + d.tan\n};\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
             "expectedOutput": "int:54",
             "expectedTypes": [
-              "d: { val: int, tan: int }",
-              "d.val: 34, d.tan: 20"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "ad-dual-number-jvp",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Toggle Row-Major, Column-Major, and XOR-Swizzle modes in the Tensor Layout Visualizer below to see how memory bank indices remap without altering logical coordinates.",
-            "hint": "Swizzling XORs row and column tile bits so both row and column reads stay bank-conflict-free.",
-            "tryCode": "poly(x: int) -> int = x * x * 3 + x * 2 + 1;\ndPoly(x: int) -> int = x * 6 + 2;\n\nmain() -> int = dPoly(x: 5);"
+            "id": "tensors-ad-change-input",
+            "title": "Change the polynomial argument",
+            "prompt": "Set the polynomial argument to 5 and predict the result before running.",
+            "hint": "Compare the result with the original input of 3.",
+            "mode": "executable",
+            "tryCode": "dualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  .val = aVal * bVal;\n  .tan = aVal * bTan + aTan * bVal;\n}\npolyDual(x: int) {\n  sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  .val = sq.val * 3 + x * 2 + 1;\n  .tan = sq.tan * 3 + 2;\n}\nmain() -> int = {\n  d = polyDual(x: input());\n  d.val + d.tan\n};\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
+            "expectedOutput": "int:118",
+            "wasm": "ad-dual-number-jvp"
           },
           "visualizer": {
             "kind": "tensor_layout",
             "title": "Tensor Shape, Stride & XOR-Swizzle Visualizer"
-          }
+          },
+          "highlights": []
         }
       ]
     },
@@ -585,24 +775,34 @@
           "bfsLevel": 4,
           "summary": "Zed's collections use weight-balanced `WB(3,2)` persistent trees and 32-way radix `PVec`s. Updates copy only `O(log n)` spine nodes when shared, and mutate directly in place when Perceus proves refcount == 1.",
           "example": {
-            "title": "Persistent immutable update preserving prior snapshot",
-            "parseCheck": true,
-            "code": "sumAll(xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local base = [10, 20, 30];\n  local next = for i in 0..<len(base) {\n    local v = base[i] else #outOfBounds -> 0;\n    v + 1\n  };\n  sumAll(base) + sumAll(next)\n};",
+            "id": "perceus-persistent-snapshot",
+            "title": "Retaining an older snapshot while transforming a sequence",
+            "description": "Keeps `base` alive while producing `next`, summing both without aliasing bugs.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "sumAll(xs: Vec(int)) -> int = {\n  r = loop i {\n    initial .total = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    total' = total + v;\n  };\n  r.total\n};\nmain() -> int = {\n  base = [10, 20, 30];\n  offset = input();\n  next = loop i {\n    initial .items: Vec(int) = [];\n    while i < base.len;\n    v = base[i] else #outOfBounds -> 0;\n    items' = items.push(v + offset);\n  }.items;\n  sumAll(xs: base) + sumAll(xs: next)\n};\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
             "expectedOutput": "int:123",
             "expectedTypes": [
-              "base: Vec(int)",
-              "next: Vec(int)"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "perceus-persistent-snapshot",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Inspect the Persistent Tree Visualizer below to compare shared immutable subtrees against path-copied spine nodes after inserting a new key.",
-            "hint": "Notice that unchanged subtrees retain identical node IDs (`O(1)` sharing).",
-            "tryCode": "main() -> int = [10, 20, 30].map(v -> v + 4).sum;"
+            "id": "perceus-persistent-change-input",
+            "title": "Change the increment per element",
+            "prompt": "Set the increment per element to 4 and predict the result before running.",
+            "hint": "Compare the result with the original input of 1.",
+            "mode": "executable",
+            "tryCode": "sumAll(xs: Vec(int)) -> int = {\n  r = loop i {\n    initial .total = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    total' = total + v;\n  };\n  r.total\n};\nmain() -> int = {\n  base = [10, 20, 30];\n  offset = input();\n  next = loop i {\n    initial .items: Vec(int) = [];\n    while i < base.len;\n    v = base[i] else #outOfBounds -> 0;\n    items' = items.push(v + offset);\n  }.items;\n  sumAll(xs: base) + sumAll(xs: next)\n};\n\ninput() -> i32 = \"dial:4\".byte_at(5) - 48;",
+            "expectedOutput": "int:132",
+            "wasm": "perceus-persistent-snapshot"
           },
           "visualizer": {
             "kind": "persistent_tree",
             "title": "Persistent WB(3,2) PAM Structural-Sharing Visualizer"
-          }
+          },
+          "highlights": []
         },
         {
           "id": "contracts-erased",
@@ -611,20 +811,30 @@
           "bfsLevel": 4,
           "summary": "Attach mathematical specifications directly to code: `@erased` ghost fields occupy 0 runtime bytes, `@law` assertions verify algebraic invariants, and `@approx` tracks explicit floating-point error budgets.",
           "example": {
-            "title": "Zero-byte `@erased` ghost field on an FFI struct",
-            "parseCheck": true,
-            "code": "@erased\nstruct GhostAudit {\n  seq: int = 0\n}\n\nstruct Packet {\n  tag: u8 = 0,\n  val: u64 = 0\n}\n\n@law\npacketNonNeg(tag: u8, val: u64) -> bool = tag + val >= 0;\n\n@ensure(tag + val >= 0)\npacketScore(tag: u8, val: u64) -> int = tag + val;\n\nmain() -> int = {\n  local p = Packet(tag: 1, val: 41);\n  packetScore(tag: p.tag, val: p.val)\n};",
+            "id": "contracts-erased-packet",
+            "title": "Packet score and erased audit data",
+            "description": "The packet contributes its tag and value to the sum. The audit witness is erased.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "@erased\nstruct GhostAudit { seq: int = 0 }\nstruct Packet { tag: int, val: int }\nmain() -> int = {\n  p = Packet(tag: input(), val: 41);\n  p.tag + p.val\n};\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
             "expectedOutput": "int:42",
             "expectedTypes": [
-              "GhostAudit: 0 runtime bytes",
-              "packetScore: (u8, u64) -> int"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "contracts-erased-packet",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Verify that adding or removing an `@erased` field never alters the struct's C ABI size, alignment, or BLAKE3 layout digest.",
-            "hint": "Ghost fields are stripped completely prior to C ABI layout solving.",
-            "tryCode": "@foreign\n@erased(proofTag)\nstruct Header {\n  kind: u16 = 0,\n  local proofTag: int = 0,\n  len: u32 = 0\n}\n\nmain() -> int = 8;"
-          }
+            "id": "contracts-erased-change-input",
+            "title": "Change the packet tag",
+            "prompt": "Set the packet tag to 2 and predict the result before running.",
+            "hint": "Compare the result with the original input of 1.",
+            "mode": "executable",
+            "tryCode": "@erased\nstruct GhostAudit { seq: int = 0 }\nstruct Packet { tag: int, val: int }\nmain() -> int = {\n  p = Packet(tag: input(), val: 41);\n  p.tag + p.val\n};\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
+            "expectedOutput": "int:43",
+            "wasm": "contracts-erased-packet"
+          },
+          "highlights": []
         },
         {
           "id": "c-ffi-dlpack",
@@ -633,23 +843,34 @@
           "bfsLevel": 4,
           "summary": "Zed exports self-contained C11/C++11 headers (`<prefix>.h`) with compiler-verified `_Static_assert` layouts, `O(N)` shared-DAG arenas freed in `O(1)`, read-only DLPack v1.0 tensors, and Landlock+seccomp process isolation.",
           "example": {
-            "title": "`@foreign` import with `#lost` failure atom and `@export(\"c\")`",
-            "parseCheck": true,
-            "code": "@export(\"c\")\naddExport(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> i64 = addExport(a: 19, b: 23);",
+            "id": "ffi-export-and-foreign-contract",
+            "title": "Compute the result of an exported addition",
+            "description": "The native C export accepts two i32 values. The browser calls the same addition through the standalone Wasm entry.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "@export(\"c\")\naddExport(a: i32, b: i32) -> i64 = a + b;\nmain() -> int = addExport(a: 39, b: input());\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
             "expectedOutput": "int:42",
             "expectedTypes": [
-              "addExport: @export(\"c\") (i32, i32) -> i64"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "ffi-export-and-foreign-contract",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Inspect how `@foreign` handles require `#lost` in their return union so isolated worker crashes map cleanly into Zed's normal failure-as-data algebra.",
-            "hint": "A crashing isolated C worker terminates safely, marks tracked handles `#lost`, and leaks 0 host heap objects.",
-            "tryCode": "@export(\"c\")\nmulExport(a: i32, b: i32) -> i32 = a * b;\n\nmain() -> int = 6 * 7;"
+            "id": "c-ffi-dlpack-change-input",
+            "title": "Change the right operand",
+            "prompt": "Set the right operand to 4 and predict the result before running.",
+            "hint": "Compare the result with the original input of 3.",
+            "mode": "executable",
+            "tryCode": "@export(\"c\")\naddExport(a: i32, b: i32) -> i64 = a + b;\nmain() -> int = addExport(a: 39, b: input());\n\ninput() -> i32 = \"dial:4\".byte_at(5) - 48;",
+            "expectedOutput": "int:43",
+            "wasm": "ffi-export-and-foreign-contract"
           },
           "visualizer": {
             "kind": "dbsp",
             "title": "DBSP Wave & Boundary Dataflow Visualizer"
-          }
+          },
+          "highlights": []
         }
       ]
     },
@@ -669,23 +890,34 @@
           "bfsLevel": 5,
           "summary": "Zed decides `S <: T` by checking emptiness of `S \\ T` across reduced integer intervals, congruences, bit-masks, and structural products/unions — enabling exact dead-branch pruning and automatic bounds elimination.",
           "example": {
-            "title": "Domain narrowing across conditional branches",
-            "parseCheck": true,
-            "code": "classify(x: int) -> int =\n  if x > 0 { 1 }\n  else if x < 0 { -1 }\n  else { 0 };\n\nmain() -> int = classify(x: 9) + classify(x: 0) + classify(x: -3) + 42;",
+            "id": "lattice-occurrence-narrowing",
+            "title": "Exact trichotomy narrowing across conditional arms",
+            "description": "Narrows `x: int` into positive, negative, and exact singleton `0` across branches.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "classify(x: int) -> int = if x > 0 then 1 else if x < 0 then -1 else 0;\nmain() -> int = classify(x: input() - 5) + 41;\n\ninput() -> i32 = \"dial:9\".byte_at(5) - 48;",
             "expectedOutput": "int:42",
             "expectedTypes": [
-              "else arm narrows x to int[0..=0]"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "lattice-occurrence-narrowing",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Explore the interactive Type & Domain Lattice Visualizer below to trace union joins, intersection meets, and difference narrowing (`S \\ T`).",
-            "hint": "Every `if` / `match` branch intersects the scrutinee with the arm's semantic set.",
-            "tryCode": "classify(x: int) -> int = if x > 0 { 1 } else if x < 0 { -1 } else { 0 };\n\nmain() -> int = classify(x: 5);"
+            "id": "type-lattice-domains-change-input",
+            "title": "Change the offset from five",
+            "prompt": "Set the offset from five to 3 and predict the result before running.",
+            "hint": "Compare the result with the original input of 9.",
+            "mode": "executable",
+            "tryCode": "classify(x: int) -> int = if x > 0 then 1 else if x < 0 then -1 else 0;\nmain() -> int = classify(x: input() - 5) + 41;\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
+            "expectedOutput": "int:40",
+            "wasm": "lattice-occurrence-narrowing"
           },
           "visualizer": {
             "kind": "type_lattice",
             "title": "Interactive Set-Theoretic Subtyping & Narrowing Lattice"
-          }
+          },
+          "highlights": []
         },
         {
           "id": "interleaved-pe",
@@ -694,19 +926,30 @@
           "bfsLevel": 5,
           "summary": "Type-checking, proof discharge, and memoized partial evaluation (`mix`) execute in an interleaved DAG. Static interpreter inputs specialize away dispatch loops (1st Futamura projection) while preserving exact semantics.",
           "example": {
-            "title": "Static multiplier specialized away by `mix`",
-            "parseCheck": true,
-            "code": "scale(k: int, x: int) -> int = (x * k + 0) * 1;\n\nmain() -> int = scale(k: 3, x: 10) + scale(k: 3, x: 4);",
+            "id": "pe-static-multiplier",
+            "title": "Scale two quantities with a shared factor",
+            "description": "The two calls use the same factor. Adding zero and multiplying by one preserve the scaled value.",
+            "mode": "executable",
+            "parityCheck": false,
+            "code": "scale(k: int, x: int) -> int = (x * k + 0) * 1;\nmain() -> int = {\n  k = input();\n  scale(k:, x: 10) + scale(k:, x: 4)\n};\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
             "expectedOutput": "int:42",
             "expectedTypes": [
-              "scale(k: 3, _) residualizes to x * 3"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "pe-static-multiplier",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Change `k: 3` to `k: 1` and observe how algebraic identities collapse `scale(k: 1, x)` directly to `x`.",
-            "hint": "Partial evaluation + e-graph simplification fold `+ 0` and `* 1` identically across kernel, JIT, and AOT.",
-            "tryCode": "scale(k: int, x: int) -> int = (x * k + 0) * 1;\n\nmain() -> int = scale(k: 1, x: 42);"
-          }
+            "id": "interleaved-pe-change-input",
+            "title": "Change the scale factor",
+            "prompt": "Set the scale factor to 1 and predict the result before running.",
+            "hint": "Compare the result with the original input of 3.",
+            "mode": "executable",
+            "tryCode": "scale(k: int, x: int) -> int = (x * k + 0) * 1;\nmain() -> int = {\n  k = input();\n  scale(k:, x: 10) + scale(k:, x: 4)\n};\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
+            "expectedOutput": "int:14",
+            "wasm": "pe-static-multiplier"
+          },
+          "highlights": []
         },
         {
           "id": "egraph-certs-zir",
@@ -715,19 +958,30 @@
           "bfsLevel": 5,
           "summary": "Optimizing rewrites and linear-inequality proofs emit compact certificates checked by a tiny, dependency-free Trusted Computing Base (`zed-verify`) whose soundness is machine-checked in Lean 4 (`--trust=0`).",
           "example": {
-            "title": "Algebraic equivalence certified before lowering to RVSDG ZIR",
-            "parseCheck": true,
-            "code": "linearIdentity(x: int) -> int = (x + x) + (x * 0);\n\nmain() -> int = linearIdentity(x: 21);",
+            "id": "egraph-certified-identity",
+            "title": "Evaluate an algebraic identity",
+            "description": "Compare the result of (x + x) + (x * 0) with twice the input.",
+            "mode": "executable",
+            "parityCheck": true,
+            "code": "linearIdentity(x: int) -> int = (x + x) + (x * 0);\nmain() -> int = linearIdentity(x: 20 + input());\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
             "expectedOutput": "int:42",
             "expectedTypes": [
-              "(x + x) + (x * 0) == x * 2 (certified)"
-            ]
+              "main: () -> int"
+            ],
+            "wasm": "egraph-certified-identity",
+            "parseCheck": true
           },
           "experiment": {
-            "prompt": "Rewrite `(x + x)` as `x * 2` and verify that both expressions produce identical canonical output across kernel, Pre-PE JIT, Post-PE JIT, and stripped AOT ELF.",
-            "hint": "4-way differential parity checks every optimization tier against the reference kernel.",
-            "tryCode": "linearIdentity(x: int) -> int = x * 2;\n\nmain() -> int = linearIdentity(x: 21);"
-          }
+            "id": "egraph-certs-zir-change-input",
+            "title": "Change the offset from twenty",
+            "prompt": "Set the offset from twenty to 2 and predict the result before running.",
+            "hint": "Compare the result with the original input of 1.",
+            "mode": "executable",
+            "tryCode": "linearIdentity(x: int) -> int = (x + x) + (x * 0);\nmain() -> int = linearIdentity(x: 20 + input());\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
+            "expectedOutput": "int:44",
+            "wasm": "egraph-certified-identity"
+          },
+          "highlights": []
         }
       ]
     }

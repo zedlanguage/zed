@@ -28,26 +28,28 @@
   "examples": [
     {
       "id": "grouping-bucket-count",
-      "title": "Deterministic frequency aggregation by bucket",
-      "description": "Counts occurrences across three category IDs using a pure Form-2 summary record.",
+      "title": "Group fruit tags and weight their counts",
+      "description": "Count three categories in one pass and expose the counts as record fields.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "tally(tags: Vec(int)) {\n  local r = loop i {\n    initial c0 = 0;\n    initial c1 = 0;\n    initial c2 = 0;\n    while i < len(tags);\n    local t = tags[i] else #outOfBounds -> -1;\n    c0' = if t == 0 { c0 + 1 } else { c0 };\n    c1' = if t == 1 { c1 + 1 } else { c1 };\n    c2' = if t == 2 { c2 + 1 } else { c2 };\n  };\n  pear = r.c0;\n  apple = r.c1;\n  fig = r.c2;\n}\n\nmain() -> int = {\n  local counts = tally([0, 1, 0, 2, 1, 0]);\n  counts.pear * 10 + counts.apple * 5 + counts.fig * 2\n};",
+      "code": "tally(tags: Vec(int)) {\n  counts = loop i {\n    initial .pear = 0;\n    initial .apple = 0;\n    initial .fig = 0;\n    while i < tags.len;\n    tag = tags[i] else #outOfBounds -> -1;\n    pear' = pear + (if tag == 0 then 1 else 0);\n    apple' = apple + (if tag == 1 then 1 else 0);\n    fig' = fig + (if tag == 2 then 1 else 0);\n  };\n  counts\n}\nmain() -> int = {\n  counts = tally(tags: [0, 1, 0, 1, 0, input()]);\n  counts.pear * 10 + counts.apple * 5 + counts.fig * 2\n};\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
       "expectedOutput": "int:42",
       "expectedTypes": [
-        "counts: { pear: int, apple: int, fig: int }"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "grouping-bucket-count"
     }
   ],
   "experiments": [
     {
-      "id": "grouping-try-extra-item",
-      "title": "Add another `apple` (`1`) entry to the input stream",
-      "prompt": "Try appending `1` to `[0, 1, 0, 2, 1, 0, 1]` and verify the weighted score increases by `5` (`47`).",
-      "hint": "`counts.apple` moves from `2` to `3`, increasing `counts.apple * 5` by `5`.",
+      "id": "remapping-grouping-change-input",
+      "title": "Change the last fruit tag",
+      "prompt": "Set the last fruit tag to 1 and predict the result before running.",
+      "hint": "Compare the result with the original input of 2.",
       "mode": "executable",
-      "tryCode": "tally(tags: Vec(int)) {\n  local r = loop i {\n    initial c0 = 0;\n    initial c1 = 0;\n    initial c2 = 0;\n    while i < len(tags);\n    local t = tags[i] else #outOfBounds -> -1;\n    c0' = if t == 0 { c0 + 1 } else { c0 };\n    c1' = if t == 1 { c1 + 1 } else { c1 };\n    c2' = if t == 2 { c2 + 1 } else { c2 };\n  };\n  pear = r.c0;\n  apple = r.c1;\n  fig = r.c2;\n}\n\nmain() -> int = {\n  local counts = tally([0, 1, 0, 2, 1, 0, 1]);\n  counts.pear * 10 + counts.apple * 5 + counts.fig * 2\n};",
-      "expectedOutput": "int:47"
+      "tryCode": "tally(tags: Vec(int)) {\n  counts = loop i {\n    initial .pear = 0;\n    initial .apple = 0;\n    initial .fig = 0;\n    while i < tags.len;\n    tag = tags[i] else #outOfBounds -> -1;\n    pear' = pear + (if tag == 0 then 1 else 0);\n    apple' = apple + (if tag == 1 then 1 else 0);\n    fig' = fig + (if tag == 2 then 1 else 0);\n  };\n  counts\n}\nmain() -> int = {\n  counts = tally(tags: [0, 1, 0, 1, 0, input()]);\n  counts.pear * 10 + counts.apple * 5 + counts.fig * 2\n};\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
+      "expectedOutput": "int:45",
+      "wasm": "grouping-bucket-count"
     }
   ]
 }

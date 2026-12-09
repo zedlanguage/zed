@@ -32,22 +32,24 @@
       "description": "Tracks only the last two Fibonacci states across `n` loop ticks without allocating history.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "fibWindow(n: int) -> int = {\n  local r = loop t {\n    initial prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\n\nmain() -> int = fibWindow(9);",
+      "code": "fibWindow(n: int) -> int = {\n  r = loop t {\n    initial .prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\nmain() -> int = fibWindow(n: 1 + input());\n\ninput() -> i32 = \"dial:8\".byte_at(5) - 48;",
       "expectedOutput": "int:34",
       "expectedTypes": [
-        "r: { prev2: int, prev1: int }"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "frames-fib-window"
     }
   ],
   "experiments": [
     {
-      "id": "frames-try-tick-10",
-      "title": "Advance the window to tick 10",
-      "prompt": "Try changing `fibWindow(9)` to `fibWindow(10)` (`55`) and scrub the Frame Tick slider below to watch slot `tick % 4` overwrite cleanly in `O(1)` space.",
-      "hint": "`fibWindow(10)` produces `int:55` while retaining only 2 state variables.",
+      "id": "frames-dbsp-change-input",
+      "title": "Change the additional ticks",
+      "prompt": "Set the additional ticks to 9 and predict the result before running.",
+      "hint": "Compare the result with the original input of 8.",
       "mode": "executable",
-      "tryCode": "fibWindow(n: int) -> int = {\n  local r = loop t {\n    initial prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\n\nmain() -> int = fibWindow(10);",
-      "expectedOutput": "int:55"
+      "tryCode": "fibWindow(n: int) -> int = {\n  r = loop t {\n    initial .prev2 = 0;\n    initial prev1 = 1;\n    while t < n;\n    prev2' = prev1;\n    prev1' = prev2 + prev1;\n  };\n  r.prev2\n};\nmain() -> int = fibWindow(n: 1 + input());\n\ninput() -> i32 = \"dial:9\".byte_at(5) - 48;",
+      "expectedOutput": "int:55",
+      "wasm": "frames-fib-window"
     }
   ],
   "visualizer": {

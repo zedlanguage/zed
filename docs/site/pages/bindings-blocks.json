@@ -5,7 +5,7 @@
   "bfsLevel": 1,
   "anchor": "#bindings-blocks",
   "title": "Single Assignment, Shadowing & Blocks",
-  "summary": "Bindings are immutable single assignments. Same-scope rebinding is a compile error, while nested blocks shadow cleanly and export either a trailing value or their non-`local` bindings as a record.",
+  "summary": "Bindings are immutable. Inner blocks can shadow an outer name and return a value or a record with dot-exposed fields.",
   "highlights": [],
   "prerequisites": [
     "hello-ports",
@@ -22,8 +22,8 @@
       "keyPoints": [
         "Form 0: effect-only `{ m.stdout <- v; }` returning `()` (empty `{}` in value position fails with `E_EMPTY_BLOCK_VALUE`).",
         "Form 1: single bare expression `{ x * 2 }` or `{ x * 2; }` (two bare expressions fail with `E_MULTIPLE_BARE_EXPRESSIONS`).",
-        "Form 2: exposed-bindings record `{ local t = x + 1; a = t; b = t * 2; }` or shorthand `{ a = 42 }`.",
-        "Form 3: `local`-masked helpers + single bare return expression `{ local y = x + 1; y * 2 }`."
+        "A record block exposes named fields, as in `{ t = x + 1; .a = t; .b = t * 2; }`.",
+        "A value block can bind helpers, as in `{ y = x + 1; y * 2 }`."
       ]
     }
   ],
@@ -31,35 +31,35 @@
     {
       "id": "blocks-shadowing-and-forms",
       "title": "Nested shadowing across Form-3 and Form-2 blocks",
-      "description": "Combines nested `local` shadowing in Form 3 with single-binding Form-2 record shorthand.",
+      "description": "The inner y shadows its outer binding. The wrapper exposes one field.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "wrap(v: int) { val = v }\n\nexample(x: int) -> int = {\n  local y = x + 1;\n  local z = { local y = 10; y * 2 };\n  local box = wrap(y + z);\n  box.val\n};\n\nmain() -> int = example(21);",
+      "code": "wrap(v: int) { .val = v; }\nexample(x: int) -> int = {\n  y = x + 1;\n  z = { y = 10; y * 2 };\n  box = wrap(v: y + z);\n  box.val\n};\nmain() -> int = example(x: 20 + input());\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
       "expectedOutput": "int:42",
       "expectedTypes": [
-        "y: int",
-        "z: int",
-        "box: { val: int }"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "blocks-shadowing-and-forms"
     }
   ],
   "experiments": [
     {
-      "id": "blocks-try-outer-shadow",
-      "title": "Shadow using the outer parameter `x`",
-      "prompt": "Try changing `local y = 10` inside `z` to `local y = x` so `z` computes `21 * 2 = 42`, making `y + z = 64`.",
-      "hint": "The inner block reads outer `x` before establishing its own shadowed `local y`.",
+      "id": "bindings-blocks-change-input",
+      "title": "Change the outer offset",
+      "prompt": "Set the outer offset to 3 and predict the result before running.",
+      "hint": "Compare the result with the original input of 1.",
       "mode": "executable",
-      "tryCode": "example(x: int) -> int = {\n  local y = x + 1;\n  local z = { local y = x; y * 2 };\n  y + z\n};\n\nmain() -> int = example(21);",
-      "expectedOutput": "int:64"
+      "tryCode": "wrap(v: int) { .val = v; }\nexample(x: int) -> int = {\n  y = x + 1;\n  z = { y = 10; y * 2 };\n  box = wrap(v: y + z);\n  box.val\n};\nmain() -> int = example(x: 20 + input());\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
+      "expectedOutput": "int:44",
+      "wasm": "blocks-shadowing-and-forms"
     },
     {
       "id": "blocks-try-multiple-bare",
       "title": "Trigger `E_MULTIPLE_BARE_EXPRESSIONS`",
       "prompt": "Try placing two bare expressions in one block (`x + 1; x + 2`) and observe how Zed rejects silently discarded pure values.",
-      "hint": "Bind intermediate values with `local` (Form 3) or expose them as record fields (Form 2).",
+      "hint": "Bind an intermediate expression to a name or expose it as a record field.",
       "mode": "expected_error",
-      "tryCode": "bad(x: int) -> int {\n  x + 1;\n  x + 2\n}\nmain() -> int = bad(5);",
+      "tryCode": "bad(x: int) -> int {\n  x + 1;\n  x + 2\n}\nmain() -> int = bad(x: 5);",
       "expectedErrorCode": "E_MULTIPLE_BARE_EXPRESSIONS"
     }
   ]

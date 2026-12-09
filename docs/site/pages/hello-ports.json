@@ -5,7 +5,7 @@
   "bfsLevel": 1,
   "anchor": "#hello-ports",
   "title": "Programs & Capability Ports",
-  "summary": "Every executable starts at `main(m: MainArgs)`. I/O happens strictly through explicit capability ports (`m.stdin`, `m.stdout`, `main::files`) using the push operator `<-`.",
+  "summary": "Programs with I/O receive capability ports through MainArgs. Pure computations can use main() without ports.",
   "highlights": [],
   "prerequisites": [
     "showcase-overview"
@@ -17,59 +17,60 @@
   "sections": [
     {
       "heading": "Explicit Capability Ports Replace Ambient Globals",
-      "body": "Zed programs never access global `stdout`, filesystem, clock, or network handles implicitly. Executables receive explicit capability ports through `main(m: MainArgs)` and push values with the port operator `<-`.",
+      "body": "Zed programs never access global `stdout`, filesystem, clock, or network handles implicitly. Executables receive explicit capability ports through `main(m: MainArgs)` and push values with the port operator `<-`. The companion below computes how many bytes a batch of lines will write.",
       "keyPoints": [
         "Functions without port parameters are guaranteed pure and safe to parallelize or memoize.",
         "Port pushes (`m.stdout <- line`) compose cleanly with deterministic test doubles."
-      ]
+      ],
+      "surfaceCode": "main(m: MainArgs) { m.stdout <- \"ready\\n\"; }"
     }
   ],
   "examples": [
     {
       "id": "ports-stdout-push",
-      "title": "Writing deterministic lines from a Form-0 effect block",
-      "description": "Separates external port output inside a Form-0 `writesExternal` function from pure computation.",
+      "title": "Size a batch of output lines",
+      "description": "Each ready line occupies five text bytes and one newline.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "emitLines(m: MainArgs, first: Utf8String, second: Utf8String) {\n  m.stdout <- first ++ \"\\n\";\n  m.stdout <- second ++ \"\\n\";\n}\n\nmain(m: MainArgs) -> int = {\n  emitLines(m, \"Hello, Zed!\", \"Ports are explicit.\");\n  2\n};",
-      "expectedStdout": "Hello, Zed!\nPorts are explicit.\n",
-      "expectedOutput": "int:2",
+      "code": "lineBytes(lines: int) -> int = lines * \"ready\".byte_len + lines;\nmain() -> int = lineBytes(lines: input());\n\ninput() -> i32 = \"dial:2\".byte_at(5) - 48;",
+      "expectedOutput": "int:12",
       "expectedTypes": [
-        "emitLines: (MainArgs, Utf8String, Utf8String) -> () [writesExternal]",
-        "main: (MainArgs) -> int"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "ports-stdout-push"
     },
     {
       "id": "ports-pure-helper",
-      "title": "Separating pure logic from port I/O",
-      "description": "Pure helpers return values cleanly while `main()` computes or pushes results.",
+      "title": "Size repeated banners",
+      "description": "Multiply the byte length of one message by the number of messages.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "bannerLen(repeats: int) -> int = repeats * 14;\nmain() -> int = bannerLen(3);",
+      "code": "main() -> int = input() * 14;\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
       "expectedOutput": "int:42",
       "expectedTypes": [
-        "bannerLen: (int) -> int"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "ports-pure-helper"
     }
   ],
   "experiments": [
     {
-      "id": "ports-try-interpolation",
-      "title": "Emit a locally bound label via a Form-0 helper",
-      "prompt": "Try binding `local label = \"Zed ready\"` in a Form-3 block and passing it to `emitLine(m, label)` before returning `1`.",
-      "hint": "Form-0 functions propagate `writesExternal` transitively across callers.",
+      "id": "hello-ports-change-input",
+      "title": "Change the lines to write",
+      "prompt": "Set the lines to write to 3 and predict the result before running.",
+      "hint": "Compare the result with the original input of 2.",
       "mode": "executable",
-      "tryCode": "emitLine(m: MainArgs, msg: Utf8String) {\n  m.stdout <- msg ++ \"\\n\";\n}\n\nmain(m: MainArgs) -> int = {\n  local label = \"Zed ready\";\n  emitLine(m, label);\n  1\n};",
-      "expectedStdout": "Zed ready\n",
-      "expectedOutput": "int:1"
+      "tryCode": "lineBytes(lines: int) -> int = lines * \"ready\".byte_len + lines;\nmain() -> int = lineBytes(lines: input());\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
+      "expectedOutput": "int:18",
+      "wasm": "ports-stdout-push"
     },
     {
       "id": "ports-try-dead-effectless",
       "title": "Verify that a pure Form-0 block is statically rejected",
-      "prompt": "Try writing a Form-0 block containing only `local _unused = 1;` with no port write, and observe `E_DEAD_EFFECTLESS_BLOCK`.",
+      "prompt": "Try writing a Form-0 block containing only `_unused = 1;` with no port write, and observe `E_DEAD_EFFECTLESS_BLOCK`.",
       "hint": "Every Form-0 block must perform a genuine external write (`writesExternal`); pure dead blocks never compile silently.",
       "mode": "expected_error",
-      "tryCode": "noop() {\n  local _unused = 1;\n}",
+      "tryCode": "noop() {\n  _unused = 1;\n}",
       "expectedErrorCode": "E_DEAD_EFFECTLESS_BLOCK"
     }
   ]

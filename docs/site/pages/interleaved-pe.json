@@ -28,26 +28,28 @@
   "examples": [
     {
       "id": "pe-static-multiplier",
-      "title": "Specializing a static multiplier via `mix`",
-      "description": "Eliminates identity arithmetic and specializes static `k: 3` while preserving exact semantics.",
+      "title": "Scale two quantities with a shared factor",
+      "description": "The two calls use the same factor. Adding zero and multiplying by one preserve the scaled value.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "scale(k: int, x: int) -> int = (x * k + 0) * 1;\n\nmain() -> int = scale(k: 3, x: 10) + scale(k: 3, x: 4);",
+      "code": "scale(k: int, x: int) -> int = (x * k + 0) * 1;\nmain() -> int = {\n  k = input();\n  scale(k:, x: 10) + scale(k:, x: 4)\n};\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
       "expectedOutput": "int:42",
       "expectedTypes": [
-        "scale(k: 3, _) residualizes to x * 3"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "pe-static-multiplier"
     }
   ],
   "experiments": [
     {
-      "id": "pe-try-identity-k1",
-      "title": "Collapse `scale(k: 1, x)` directly to `x`",
-      "prompt": "Try passing `k: 1, x: 42` so both multiplicative (`* 1`) and additive (`+ 0`) identities fold completely away.",
-      "hint": "Pre-PE JIT, Post-PE residual JIT, kernel, and AOT all evaluate `scale(k: 1, x: 42)` to `int:42`.",
+      "id": "interleaved-pe-change-input",
+      "title": "Change the scale factor",
+      "prompt": "Set the scale factor to 1 and predict the result before running.",
+      "hint": "Compare the result with the original input of 3.",
       "mode": "executable",
-      "tryCode": "scale(k: int, x: int) -> int = (x * k + 0) * 1;\nmain() -> int = scale(k: 1, x: 42);",
-      "expectedOutput": "int:42"
+      "tryCode": "scale(k: int, x: int) -> int = (x * k + 0) * 1;\nmain() -> int = {\n  k = input();\n  scale(k:, x: 10) + scale(k:, x: 4)\n};\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
+      "expectedOutput": "int:14",
+      "wasm": "pe-static-multiplier"
     }
   ]
 }

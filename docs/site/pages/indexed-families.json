@@ -31,22 +31,24 @@
       "description": "Computes Pascal/lattice paths `d(i, j) = d(i - 1, j) + d(i, j - 1)` for a `3 x 3` grid.",
       "mode": "executable",
       "parityCheck": true,
-      "code": "paths(i: int, j: int) -> int =\n  if i <= 0 || j <= 0 { 1 }\n  else { paths(i: i - 1, j: j) + paths(i: i, j: j - 1) };\n\nmain() -> int = paths(i: 3, j: 3);",
+      "code": "paths(i: int, j: int) -> int =\n  if i <= 0 || j <= 0 then 1\n  else paths(i: i - 1, j:) + paths(i:, j: j - 1);\nmain() -> int = paths(i: input(), j: 3);\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
       "expectedOutput": "int:20",
       "expectedTypes": [
-        "paths: (int, int) -> int"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "families-binomial-grid"
     }
   ],
   "experiments": [
     {
-      "id": "families-try-4x4",
-      "title": "Advance to the `4 x 4` grid (`C(8, 4) = 70`)",
-      "prompt": "Try changing `paths(i: 3, j: 3)` to `paths(i: 4, j: 4)` and drag the wavefront slider below to inspect every concurrent anti-diagonal `i + j == step`.",
-      "hint": "At `(4, 4)`, the lattice path count is `70`.",
+      "id": "indexed-families-change-input",
+      "title": "Change the grid rows",
+      "prompt": "Set the grid rows to 4 and predict the result before running.",
+      "hint": "Compare the result with the original input of 3.",
       "mode": "executable",
-      "tryCode": "paths(i: int, j: int) -> int =\n  if i <= 0 || j <= 0 { 1 }\n  else { paths(i: i - 1, j: j) + paths(i: i, j: j - 1) };\n\nmain() -> int = paths(i: 4, j: 4);",
-      "expectedOutput": "int:70"
+      "tryCode": "paths(i: int, j: int) -> int =\n  if i <= 0 || j <= 0 then 1\n  else paths(i: i - 1, j:) + paths(i:, j: j - 1);\nmain() -> int = paths(i: input(), j: 3);\n\ninput() -> i32 = \"dial:4\".byte_at(5) - 48;",
+      "expectedOutput": "int:35",
+      "wasm": "families-binomial-grid"
     }
   ],
   "visualizer": {

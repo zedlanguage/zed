@@ -32,23 +32,24 @@
       "description": "Evaluates `f(x) = 3x^2 + 2x + 1` and its exact tangent `f'(x) = 6x + 2` via Form-2 dual records.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "dualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  val = aVal * bVal;\n  tan = aVal * bTan + aTan * bVal;\n}\n\npolyDual(x: int) {\n  local sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  val = sq.val * 3 + x * 2 + 1;\n  tan = sq.tan * 3 + 2;\n}\n\nmain() -> int = {\n  local d = polyDual(x: 3);\n  d.val + d.tan\n};",
+      "code": "dualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  .val = aVal * bVal;\n  .tan = aVal * bTan + aTan * bVal;\n}\npolyDual(x: int) {\n  sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  .val = sq.val * 3 + x * 2 + 1;\n  .tan = sq.tan * 3 + 2;\n}\nmain() -> int = {\n  d = polyDual(x: input());\n  d.val + d.tan\n};\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
       "expectedOutput": "int:54",
       "expectedTypes": [
-        "d: { val: int, tan: int }",
-        "d.val: 34, d.tan: 20"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "ad-dual-number-jvp"
     }
   ],
   "experiments": [
     {
-      "id": "ad-try-x5",
-      "title": "Inspect tangent slope at `x = 5`",
-      "prompt": "Try evaluating `polyDual(x: 5).tan` (`6 * 5 + 2 = 32`) and switch the Tensor Layout Visualizer below to XOR-Swizzled mode.",
-      "hint": "Dual multiplication computes `(x^2)' = 2x` automatically via the product rule.",
+      "id": "tensors-ad-change-input",
+      "title": "Change the polynomial argument",
+      "prompt": "Set the polynomial argument to 5 and predict the result before running.",
+      "hint": "Compare the result with the original input of 3.",
       "mode": "executable",
-      "tryCode": "dualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  val = aVal * bVal;\n  tan = aVal * bTan + aTan * bVal;\n}\npolyDual(x: int) {\n  local sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  val = sq.val * 3 + x * 2 + 1;\n  tan = sq.tan * 3 + 2;\n}\nmain() -> int = polyDual(x: 5).tan;",
-      "expectedOutput": "int:32"
+      "tryCode": "dualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  .val = aVal * bVal;\n  .tan = aVal * bTan + aTan * bVal;\n}\npolyDual(x: int) {\n  sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  .val = sq.val * 3 + x * 2 + 1;\n  .tan = sq.tan * 3 + 2;\n}\nmain() -> int = {\n  d = polyDual(x: input());\n  d.val + d.tan\n};\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
+      "expectedOutput": "int:118",
+      "wasm": "ad-dual-number-jvp"
     }
   ],
   "visualizer": {

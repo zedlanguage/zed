@@ -32,23 +32,24 @@
       "description": "Handles both array bounds and integer division failures locally using `else`.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "safeFetchDiv(xs: Vec(int), idx: int, d: int) -> int = {\n  local v = xs[idx] else #outOfBounds -> 84;\n  (v div d) else #divByZero -> 42\n};\n\nmain() -> int =\n  safeFetchDiv(xs: [10, 20], idx: 5, d: 2) + safeFetchDiv(xs: [10, 20], idx: 0, d: 0) - 42;",
+      "code": "safeFetchDiv(xs: Vec(int), idx: int, d: int) -> int = {\n  v = xs[idx] else #outOfBounds -> 84;\n  (v div d) else #divByZero -> 0\n};\nmain() -> int = safeFetchDiv(xs: [10, 20], idx: input(), d: 2);\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
       "expectedOutput": "int:42",
       "expectedTypes": [
-        "xs[idx]: int | #outOfBounds",
-        "v div d: int | #divByZero"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "failure-chained-else"
     }
   ],
   "experiments": [
     {
-      "id": "failure-try-valid-index",
-      "title": "Exercise the non-failing fast path",
-      "prompt": "Try passing an in-bounds index `idx: 1` and non-zero divisor `d: 2` to observe normal execution (`20 div 2 = 10`).",
-      "hint": "Neither `else` handler executes when the index is valid and divisor is non-zero.",
+      "id": "failure-as-data-change-input",
+      "title": "Change the array index",
+      "prompt": "Set the array index to 1 and predict the result before running.",
+      "hint": "Compare the result with the original input of 5.",
       "mode": "executable",
-      "tryCode": "safeFetchDiv(xs: Vec(int), idx: int, d: int) -> int = {\n  local v = xs[idx] else #outOfBounds -> 84;\n  (v div d) else #divByZero -> 42\n};\n\nmain() -> int = safeFetchDiv(xs: [10, 20], idx: 1, d: 2);",
-      "expectedOutput": "int:10"
+      "tryCode": "safeFetchDiv(xs: Vec(int), idx: int, d: int) -> int = {\n  v = xs[idx] else #outOfBounds -> 84;\n  (v div d) else #divByZero -> 0\n};\nmain() -> int = safeFetchDiv(xs: [10, 20], idx: input(), d: 2);\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
+      "expectedOutput": "int:10",
+      "wasm": "failure-chained-else"
     }
   ]
 }

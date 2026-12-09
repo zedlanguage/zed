@@ -30,27 +30,28 @@
   "examples": [
     {
       "id": "morphisms-comprehension-sum",
-      "title": "Transforming and summing a sequence via comprehension",
+      "title": "Build and sum a transformed sequence",
       "description": "Doubles each element into a new sequence and sums the result in a loop.",
       "mode": "executable",
       "parityCheck": true,
-      "code": "sumVec(xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local nums = [2, 4, 6, 9];\n  local doubled = for i in 0..<len(nums) {\n    local v = nums[i] else #outOfBounds -> 0;\n    v * 2\n  };\n  sumVec(doubled)\n};",
+      "code": "main() -> int = {\n  xs = [2, 4, 6, 9];\n  threshold = input();\n  doubled = loop i {\n    initial .items: Vec(int) = [];\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    items' = items.push(if v > threshold then v * 2 else 0);\n  }.items;\n  r = loop i {\n    initial .total = 0;\n    while i < doubled.len;\n    v = doubled[i] else #outOfBounds -> 0;\n    total' = total + v;\n  };\n  r.total\n};\n\ninput() -> i32 = \"dial:0\".byte_at(5) - 48;",
       "expectedOutput": "int:42",
       "expectedTypes": [
-        "nums: Vec(int)",
-        "doubled: Vec(int)"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "morphisms-comprehension-sum"
     }
   ],
   "experiments": [
     {
-      "id": "morphisms-try-filter-branch",
-      "title": "Filter elements inside the comprehension",
-      "prompt": "Try keeping only elements `> 3` (`if v > 3 { v * 2 } else { 0 }`) and verify the total drops from `42` to `38`.",
-      "hint": "Skipping `2 * 2 = 4` reduces the sum by exactly `4`.",
+      "id": "morphisms-maps-change-input",
+      "title": "Change the filter threshold",
+      "prompt": "Set the filter threshold to 3 and predict the result before running.",
+      "hint": "Compare the result with the original input of 0.",
       "mode": "executable",
-      "tryCode": "sumVec(xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local nums = [2, 4, 6, 9];\n  local filtered = for i in 0..<len(nums) {\n    local v = nums[i] else #outOfBounds -> 0;\n    if v > 3 { v * 2 } else { 0 }\n  };\n  sumVec(filtered)\n};",
-      "expectedOutput": "int:38"
+      "tryCode": "main() -> int = {\n  xs = [2, 4, 6, 9];\n  threshold = input();\n  doubled = loop i {\n    initial .items: Vec(int) = [];\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    items' = items.push(if v > threshold then v * 2 else 0);\n  }.items;\n  r = loop i {\n    initial .total = 0;\n    while i < doubled.len;\n    v = doubled[i] else #outOfBounds -> 0;\n    total' = total + v;\n  };\n  r.total\n};\n\ninput() -> i32 = \"dial:3\".byte_at(5) - 48;",
+      "expectedOutput": "int:38",
+      "wasm": "morphisms-comprehension-sum"
     }
   ]
 }

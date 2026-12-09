@@ -18,7 +18,7 @@
       "tierId": "showcase",
       "bfsLevel": 0,
       "anchor": "#showcase-blocks-records",
-      "title": "Unified Block-as-Record & `local` Masking",
+      "title": "Block Results and Dot-Exposed Fields",
       "path": "pages/showcase-blocks-records.json",
       "visualizerKind": null
     },

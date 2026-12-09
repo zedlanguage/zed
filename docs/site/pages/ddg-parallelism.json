@@ -20,7 +20,7 @@
       "heading": "DDG Extraction, Heartbeat Work-Stealing, and Canonical Tree Folds",
       "body": "Pure data-dependency graphs expose latent fork-join concurrency without explicit thread pools or locks. The runtime schedules independent tasks onto Chase-Lev deques using amortized heartbeat promotion and combines parallel reductions in canonical balanced-tree order.",
       "keyPoints": [
-        "Independent bindings `local a = ...; local b = ...;` automatically become parallel sibling lanes.",
+        "Independent bindings `a = ...; b = ...;` automatically become parallel sibling lanes.",
         "Canonical tree reductions keep floating-point and integer folds bit-identical across 1..N cores."
       ]
     }
@@ -32,24 +32,24 @@
       "description": "Computes `branchA` and `branchB` with zero cross-dependency before summing their results.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "branchA(x: int) -> int = x * x + 1;\nbranchB(x: int) -> int = x * 5 + 2;\n\nmain() -> int = {\n  local a = branchA(x: 4);\n  local b = branchB(x: 5);\n  a + b\n};",
+      "code": "branchA(x: int) -> int = x * x + 1;\nbranchB(x: int) -> int = x * 5 + 2;\nmain() -> int = {\n  a = branchA(x: input());\n  b = branchB(x: 5);\n  a + b\n};\n\ninput() -> i32 = \"dial:4\".byte_at(5) - 48;",
       "expectedOutput": "int:44",
       "expectedTypes": [
-        "a: int",
-        "b: int",
-        "a, b: parallel DDG sibling tasks"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "ddg-independent-branches"
     }
   ],
   "experiments": [
     {
-      "id": "ddg-try-data-edge",
-      "title": "Introduce a data edge between `a` and `b`",
-      "prompt": "Try passing `a` into `branchB(x: a)` and note how a single data dependency automatically serializes the two tasks.",
-      "hint": "`branchA(4) = 17`, then `branchB(17) = 87`, giving `17 + 87 = 104`.",
+      "id": "ddg-parallelism-change-input",
+      "title": "Change the first branch input",
+      "prompt": "Set the first branch input to 5 and predict the result before running.",
+      "hint": "Compare the result with the original input of 4.",
       "mode": "executable",
-      "tryCode": "branchA(x: int) -> int = x * x + 1;\nbranchB(x: int) -> int = x * 5 + 2;\n\nmain() -> int = {\n  local a = branchA(x: 4);\n  local b = branchB(x: a);\n  a + b\n};",
-      "expectedOutput": "int:104"
+      "tryCode": "branchA(x: int) -> int = x * x + 1;\nbranchB(x: int) -> int = x * 5 + 2;\nmain() -> int = {\n  a = branchA(x: input());\n  b = branchB(x: 5);\n  a + b\n};\n\ninput() -> i32 = \"dial:5\".byte_at(5) - 48;",
+      "expectedOutput": "int:53",
+      "wasm": "ddg-independent-branches"
     }
   ],
   "visualizer": {

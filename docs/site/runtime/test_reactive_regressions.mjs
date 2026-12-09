@@ -90,34 +90,17 @@ const runner = createReactiveRunner();
   assert.match(zeroMod.error, /#divByZero/);
 }
 
-// P1-2: evaluateTopic uses verified_offline on exact example and fails closed on edited full-module code.
+// Editing the input in compiled code runs Wasm. Other edits need compilation.
 {
   const toc = JSON.parse(fs.readFileSync(new URL('../toc.json', import.meta.url), 'utf8'));
-  const numbersTopic = toc.tiers.flatMap((t) => t.topics).find((x) => x.id === 'numbers-strings');
-  assert.ok(numbersTopic, 'missing numbers-strings topic');
-
-  const exOk = runner.evaluateTopic(numbersTopic, numbersTopic.example.code);
-  assert.equal(exOk.ok, true);
-  assert.equal(exOk.mode, 'verified_offline');
-
-  const edited = runner.evaluateTopic(numbersTopic, `${numbersTopic.example.code}\nbroken = ;`);
+  const topic = toc.tiers.flatMap(t => t.topics).find(t => t.id === 'numbers-strings');
+  const initial = await runner.evaluateTopic(topic, topic.example.code);
+  assert.equal(initial.mode, 'wasm');
+  const edited = await runner.evaluateTopic(topic, topic.example.code + '\nbroken = ;');
   assert.equal(edited.ok, false);
-  assert.equal(edited.mode, 'unsupported_subset');
-  assert.match(edited.error, /Line \d+/);
-}
-
-// P1-1: evaluateTopic forwards { sessionId, profile } and returns dagViz with waveIndex & profile.
-{
-  const dummyTopic = { id: 'wb', example: { code: 'x = 1;\nx', expectedOutput: 'int:1', expectedTypes: [] } };
-  const w0 = runner.evaluateTopic(dummyTopic, '@reactive s = 1;\ny = s + 1;\ny', { sessionId: 'w', profile: '#balanced' });
-  assert.equal(w0.ok, true);
-  assert.equal(w0.dagViz?.summary?.waveIndex, 0);
-  const w1 = runner.evaluateTopic(dummyTopic, '@reactive s = 2;\ny = s + 1;\ny', { sessionId: 'w', profile: '#balanced' });
-  assert.equal(w1.ok, true);
-  assert.equal(w1.dagViz?.summary?.waveIndex, 1);
-  assert.equal(w1.dagViz?.summary?.profile, '#balanced');
-  assert.equal(w1.output, 'int:3');
-  runner.resetSession('w');
+  assert.match(edited.error, /requires zedc/);
+  const trial = await runner.evaluateTopic(topic, topic.experiment.tryCode);
+  assert.equal(trial.output, topic.experiment.expectedOutput);
 }
 
 // P1-4: no-op comment wave reports true earlyCutoffHits === 0 and evalCount === 0 (no Math.max(1, ...) override).

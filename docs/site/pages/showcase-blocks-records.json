@@ -4,12 +4,11 @@
   "tierId": "showcase",
   "bfsLevel": 0,
   "anchor": "#showcase-blocks-records",
-  "title": "Unified Block-as-Record & `local` Masking",
-  "summary": "In Zed, a block of named bindings IS a first-class record whose statements execute in data-dependency order. Prefix helper bindings with `local` to keep the exported record interface minimal and clean.",
+  "title": "Block Results and Dot-Exposed Fields",
+  "summary": "A binding is private to its block. Prefix a field with a dot to include it in the result record.",
   "highlights": [
-    "No redundant boilerplate copying local variables into a return struct.",
-    "Statements inside a block may appear in any order; the dependency graph schedules them automatically.",
-    "`local` masks intermediate computations so callers only see intentional public fields."
+    "Dependencies determine evaluation order.",
+    "A record can expose computed fields while keeping its helpers private."
   ],
   "prerequisites": [
     "showcase-overview"
@@ -20,56 +19,57 @@
   ],
   "sections": [
     {
-      "heading": "One Uniform Four-Form Block Model",
-      "body": "Zed unifies code blocks and structural records under four clean forms checked identically across functions, branches, and loops: Form 0 (effect-only `{ m.stdout <- x; }`), Form 1 (single bare expression `{ x * 2 }`), Form 2 (exposed-bindings record `{ local tmp = x + y; total = tmp; spread = x - y; }`), and Form 3 (`local`-masked helpers plus one bare return expression `{ local s = f(); s.total }`).",
+      "heading": "Choosing the block result",
+      "body": "A value block ends with one expression. A record block declares its result fields with a dot.",
       "keyPoints": [
-        "Form 2 eliminates boilerplate constructors: non-`local` bindings become the record's public fields directly.",
-        "Single-binding record shorthand `{ total = 42 }` builds a one-field record without trailing punctuation.",
-        "Form 3 enforces explicit `local` on helpers so an accidental unmasked binding never collides with a return expression."
-      ]
-    },
-    {
-      "heading": "Intentional Public Fields via `local` Masking",
-      "body": "Prefixing an intermediate binding with `local` keeps it private to the block. Callers only see exposed fields, and reading a `local` helper from outside fails statically.",
-      "keyPoints": [
-        "Statements inside a Form-2 block can expose a crisp, minimal record shape.",
-        "Branching over Form-2 blocks checks field-set agreement across `if`/`else` arms."
+        "{ sum = x + y; .total = sum; } returns a record with one field.",
+        "{ sum = x + y; sum * 2 } returns an integer."
       ]
     }
   ],
   "examples": [
     {
       "id": "blocks-form2-record-and-form3",
-      "title": "Form-2 block-as-record with `local` helpers",
-      "description": "Returns a structural record `{ total, spread }` while hiding intermediate `sum` and `diff` with `local`.",
+      "title": "Return a total and spread",
+      "description": "Only total and spread appear in the result.",
       "mode": "executable",
       "parityCheck": true,
-      "code": "summarize(x: int, y: int) {\n  local sum = x + y;\n  local diff = x - y;\n  total = sum;\n  spread = if diff < 0 { -diff } else { diff };\n}\n\nmain() -> int {\n  local s = summarize(x: 10, y: 4);\n  s.total + s.spread\n}",
+      "code": "summarize(x: int, y: int) {\n  sum = x + y;\n  diff = x - y;\n  .total = sum;\n  .spread = if diff < 0 then -diff else diff;\n}\nmain() -> int = {\n  s = summarize(x: 6 + input(), y: 4);\n  s.total + s.spread\n};\n\ninput() -> i32 = \"dial:4\".byte_at(5) - 48;",
       "expectedOutput": "int:20",
       "expectedTypes": [
-        "s: { total: int, spread: int }",
-        "s.total + s.spread: int"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "blocks-form2-record-and-form3"
     }
   ],
   "experiments": [
     {
-      "id": "blocks-try-read-local",
-      "title": "Attempt to read a `local`-masked helper field",
-      "prompt": "Try reading `s.sum` directly in `main()`. Because `sum` is marked `local`, the compiler rejects the access instead of leaking private intermediates.",
-      "hint": "Remove `local` from `sum` only when you intentionally want `sum` in the exported record type.",
+      "id": "showcase-blocks-records-change-input",
+      "title": "Change the first coordinate offset",
+      "prompt": "Set the first coordinate offset to 6 and predict the result before running.",
+      "hint": "Compare the result with the original input of 4.",
+      "mode": "executable",
+      "tryCode": "summarize(x: int, y: int) {\n  sum = x + y;\n  diff = x - y;\n  .total = sum;\n  .spread = if diff < 0 then -diff else diff;\n}\nmain() -> int = {\n  s = summarize(x: 6 + input(), y: 4);\n  s.total + s.spread\n};\n\ninput() -> i32 = \"dial:6\".byte_at(5) - 48;",
+      "expectedOutput": "int:24",
+      "wasm": "blocks-form2-record-and-form3"
+    },
+    {
+      "id": "blocks-try-read-private",
+      "title": "Read a private helper",
+      "prompt": "Inspect the access to s.sum. Only total is exposed.",
+      "hint": "Expose .sum to include it in the record.",
       "mode": "expected_error",
-      "tryCode": "summarize(x: int, y: int) {\n  local sum = x + y;\n  total = sum;\n}\n\nmain() -> int {\n  local s = summarize(x: 10, y: 4);\n  s.sum\n}",
+      "tryCode": "summarize(x: int, y: int) {\n  sum = x + y;\n  .total = sum;\n}\n\nmain() -> int {\n  s = summarize(x: 10, y: 4);\n  s.sum\n}",
       "expectedErrorCode": "E_UNKNOWN_FIELD"
     },
     {
       "id": "blocks-try-unmasked-form3",
-      "title": "Omit `local` inside a Form-3 value block",
-      "prompt": "Try removing `local` from `s = summarize(...)` while keeping the trailing bare expression `s.total + s.spread`, and observe `E_UNMASKED_BLOCK_BINDING`.",
-      "hint": "In Form 3, every binding alongside a bare return expression must be prefixed with `local`.",
+      "title": "Mix a record field and a trailing value",
+      "prompt": "Inspect a block with two result forms.",
+      "hint": "Choose either dot-exposed fields or a trailing value.",
       "mode": "expected_error",
-      "tryCode": "summarize(x: int, y: int) {\n  total = x + y;\n}\n\nmain() -> int {\n  s = summarize(x: 10, y: 4);\n  s.total\n}",
-      "expectedErrorCode": "E_UNMASKED_BLOCK_BINDING"
+      "tryCode": "bad(x: int) { .value = x; x + 1 }",
+      "expectedErrorCode": "E_BLOCK_BARE_WITH_EXPOSED"
     }
   ]
 }

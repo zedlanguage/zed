@@ -5,7 +5,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { DEFAULT_BROWSER_SHIM_WASM, PROFILES, createReactiveRunner } from '../runtime/reactive_runner.js';
+import { PROFILES, createReactiveRunner } from '../runtime/reactive_runner.js';
+import { loadModule, sourceDigit } from '../runtime/lesson_wasm.js';
+import { siteSources } from './site_sources.mjs';
 import * as zed0Entry from '../runtime/zed0_runner.js';
 import {
   MAP_PRESETS,
@@ -365,27 +367,45 @@ async function verifyReactivePlaygroundAndWasm() {
   assert.equal(typeof zed0Entry.createReactiveRunner, 'function');
   assert.equal(PROFILES.size, 4);
   const runner = createReactiveRunner();
-  const wasmBytes = process.env.ZED_BROWSER_SHIM_WASM
-    ? new Uint8Array(fs.readFileSync(process.env.ZED_BROWSER_SHIM_WASM))
-    : DEFAULT_BROWSER_SHIM_WASM;
-  assert.equal(WebAssembly.validate(wasmBytes), true, 'Wasm shim must validate in V8');
-  const shim = await runner.initWasmShim(wasmBytes);
-  assert.equal(shim.ok, true);
-  assert.equal(shim.liveHandles, 0);
-
+  const ids = new Set();
+  for (const {id, code, expected} of siteSources()) {
+    const fn = await loadModule(id);
+    const digit = id === 'quantize' ? 0 : sourceDigit(code);
+    assert.equal('int:' + fn(digit), expected, id);
+    if (!ids.has(id)) {
+      const alternatives = id === 'quantize' ? [10] : [0,1,2,3,4,5,6,7,8,9];
+      assert.ok(alternatives.some(value => 'int:' + fn(value) !== expected), id + ' ignores its input');
+    }
+    ids.add(id);
+  }
+  const files = fs.readdirSync(path.join(siteDir,'wasm')).filter(f => f.endsWith('.wasm'));
+  assert.deepEqual(files.sort(), [...ids].map(id => id + '.wasm').sort());
+  const bytes = files.reduce((sum,file) => sum + fs.statSync(path.join(siteDir,'wasm',file)).size, 0);
+  assert.ok(bytes < 150000);
+  for (const file of ['toc.json', ...fs.readdirSync(path.join(siteDir,'pages')).map(f => 'pages/' + f)]) {
+    assert.doesNotMatch(fs.readFileSync(path.join(siteDir,file),'utf8'), /\blocal\s|position(?:al)/);
+  }
+  assert.doesNotMatch(fs.readFileSync(path.join(siteDir,'runtime/reactive_runner.js'),'utf8'), /DEFAULT_BROWSER_SHIM_WASM|zed_browser_eval/);
+  const lesson = JSON.parse(fs.readFileSync(path.join(siteDir, 'toc.json'))).tiers[0].topics[0];
+  const wasmProfiles = {};
+  for (const profile of PROFILES_ORDER) {
+    const options = {sessionId:profile, profile, ticks:30};
+    const example = await runner.evaluateTopic(lesson, lesson.example.code, options);
+    assert.equal(example.output, lesson.example.expectedOutput);
+    const stable = await runner.evaluateTopic(lesson, lesson.example.code, {...options, ticks:31});
+    assert.equal(stable.output, example.output);
+    assert.equal(stable.dagViz.summary.evalCount, 1);
+    assert.equal(stable.dagViz.summary.earlyCutoffHits, 1);
+    wasmProfiles[profile] = stable.dagViz.summary;
+  }
   const profileOutputs = {};
   const profileCutoffs = {};
   const profileActions = {};
-  let wasmDigestFirst = null;
 
   for (const prof of PROFILES_ORDER) {
     const sid = `verify_${prof}`;
     const init = runner.eval(SHARED_PLAYGROUND_PROG, { sessionId: sid, profile: prof });
     assert.equal(init.ok, true, `${prof} init failed: ${init.error}`);
-    assert.equal(init.wasmDigest?.ok, true);
-    assert.equal(init.wasmDigest?.liveHandles, 0);
-    if (wasmDigestFirst === null) wasmDigestFirst = init.wasmDigest.digest;
-    else assert.equal(init.wasmDigest.digest, wasmDigestFirst, 'Wasm digest must be profile-invariant');
 
     const toSafeNum = (v) => {
       assert.equal(typeof v, 'bigint', `expected bigint wave value, got ${typeof v}`);
@@ -404,7 +424,6 @@ async function verifyReactivePlaygroundAndWasm() {
       assert.equal(batch.ok, true, `${prof} batch@${v} failed: ${batch.error}`);
       assert.equal(wave.output, batch.output, `${prof} wave != batch @ ${v}`);
       assert.equal(wave.value, batch.value);
-      assert.equal(wave.wasmDigest?.liveHandles, 0);
       totalCutoffs += wave.dagViz.summary.earlyCutoffHits;
       if (prof === '#playground' && (v === 45 || v === 79)) {
         assert.equal(wave.dagViz.summary.earlyCutoffHits, 1, `expected early cutoff at slider=${v}`);
@@ -450,8 +469,7 @@ async function verifyReactivePlaygroundAndWasm() {
     profileOutputs,
     profileCutoffs,
     profileActions,
-    wasmDigest: wasmDigestFirst,
-    liveHandles: shim.liveHandles,
+    wasmModules: ids.size, wasmBytes: bytes, wasmProfiles,
   };
 }
 
@@ -474,8 +492,7 @@ async function main() {
     outputs: pgInfo.outputs,
     profileCutoffs: pgInfo.profileCutoffs,
     profileActions: pgInfo.profileActions,
-    wasmDigest: pgInfo.wasmDigest,
-    liveHandles: pgInfo.liveHandles,
+    wasmModules: pgInfo.wasmModules, wasmBytes: pgInfo.wasmBytes, wasmProfiles: pgInfo.wasmProfiles,
   };
   console.log(`ZED_DOCS_VERIFY_JSON=${JSON.stringify(summary)}`);
 }

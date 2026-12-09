@@ -290,9 +290,10 @@ export function renderReactiveDagSvg(dagViz) {
   for (let i = 0; i < count; i += 1) {
     const nd = rawNodes[i];
     const stratum = clamp(nd.stratum ?? 0, 0, 4);
-    const row = colRows[stratum];
-    colRows[stratum] = row + 1;
-    const x = padX + stratum * (colW + colGap);
+    const column = nd.column ?? stratum;
+    const row = colRows[column];
+    colRows[column] = row + 1;
+    const x = padX + column * (colW + colGap);
     const y = padY + row * (boxH + rowGap);
     posById.set(nd.id, { x, y });
     const fill = escapeXml(nd.fill ?? '#1a2538');
@@ -300,7 +301,7 @@ export function renderReactiveDagSvg(dagViz) {
     const action = escapeXml(nd.action ?? 'InlineRecompute');
     const evalStatus = escapeXml(nd.evalStatus ?? 'evaluated');
     const attrs = ` data-node-id="${escapeXml(nd.id)}" data-stratum="${stratum}" data-action="${action}" data-eval-status="${evalStatus}"`;
-    nodeParts.push(box(x, y, boxW, boxH, String(nd.name ?? ''), `${nd.action ?? ''} · ${nd.evalStatus ?? ''}`, stroke, fill, attrs));
+    nodeParts.push(box(x, y, boxW, boxH, String(nd.name ?? '') + (dagViz.history ? ' = ' + nd.value : ''), `${nd.action ?? ''} · ${nd.evalStatus ?? ''}`, stroke, fill, attrs));
   }
 
   const edgeParts = [];
@@ -316,7 +317,7 @@ export function renderReactiveDagSvg(dagViz) {
 
   let maxRows = 1;
   for (let c = 0; c < 5; c += 1) if (colRows[c] > maxRows) maxRows = colRows[c];
-  const width = padX * 2 + 5 * colW + 4 * colGap;
+  const width = padX * 2 + (dagViz.history ? Math.max(...rawNodes.map(n => n.column)) + 1 : 5) * (colW + colGap) - colGap;
   const height = padY + maxRows * (boxH + rowGap) + 28;
   const s = dagViz?.summary ?? {};
   const banner = `Profile: ${s.profile ?? '#playground'} | Wave #${s.waveIndex ?? 0} | Evals: ${s.evalCount ?? 0} | Cutoffs: ${s.earlyCutoffHits ?? 0}`;

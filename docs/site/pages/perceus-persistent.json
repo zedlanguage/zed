@@ -32,23 +32,24 @@
       "description": "Keeps `base` alive while producing `next`, summing both without aliasing bugs.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "sumAll(xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  local base = [10, 20, 30];\n  local next = for i in 0..<len(base) {\n    local v = base[i] else #outOfBounds -> 0;\n    v + 1\n  };\n  sumAll(base) + sumAll(next)\n};",
+      "code": "sumAll(xs: Vec(int)) -> int = {\n  r = loop i {\n    initial .total = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    total' = total + v;\n  };\n  r.total\n};\nmain() -> int = {\n  base = [10, 20, 30];\n  offset = input();\n  next = loop i {\n    initial .items: Vec(int) = [];\n    while i < base.len;\n    v = base[i] else #outOfBounds -> 0;\n    items' = items.push(v + offset);\n  }.items;\n  sumAll(xs: base) + sumAll(xs: next)\n};\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
       "expectedOutput": "int:123",
       "expectedTypes": [
-        "base: Vec(int)",
-        "next: Vec(int)"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "perceus-persistent-snapshot"
     }
   ],
   "experiments": [
     {
-      "id": "perceus-try-offset-4",
-      "title": "Shift elements by `+4` and drop the old snapshot",
-      "prompt": "Try adding `4` to each element and returning only `sumAll(next)` (`72`), then inspect right- vs left-path copying in the Persistent Tree Visualizer below.",
-      "hint": "When `base` is no longer referenced after transforming, Perceus frees or reuses its backing buffer immediately.",
+      "id": "perceus-persistent-change-input",
+      "title": "Change the increment per element",
+      "prompt": "Set the increment per element to 4 and predict the result before running.",
+      "hint": "Compare the result with the original input of 1.",
       "mode": "executable",
-      "tryCode": "sumAll(xs: Vec(int)) -> int = {\n  local r = loop i {\n    initial acc = 0;\n    while i < len(xs);\n    local v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\nmain() -> int = {\n  local next = for i in 0..<3 { (i + 1) * 10 + 4 };\n  sumAll(next)\n};",
-      "expectedOutput": "int:72"
+      "tryCode": "sumAll(xs: Vec(int)) -> int = {\n  r = loop i {\n    initial .total = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    total' = total + v;\n  };\n  r.total\n};\nmain() -> int = {\n  base = [10, 20, 30];\n  offset = input();\n  next = loop i {\n    initial .items: Vec(int) = [];\n    while i < base.len;\n    v = base[i] else #outOfBounds -> 0;\n    items' = items.push(v + offset);\n  }.items;\n  sumAll(xs: base) + sumAll(xs: next)\n};\n\ninput() -> i32 = \"dial:4\".byte_at(5) - 48;",
+      "expectedOutput": "int:132",
+      "wasm": "perceus-persistent-snapshot"
     }
   ],
   "visualizer": {

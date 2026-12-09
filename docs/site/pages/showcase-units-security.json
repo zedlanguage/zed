@@ -26,32 +26,35 @@
         "Dimensional algebra rejects adding meters to seconds or adding two absolute temperatures.",
         "Taint flow blocks untrusted strings from reaching SQL or shell sinks without explicit sanitization.",
         "`@cryptosafe` enforces constant-time operations with zero secret-dependent control flow."
-      ]
+      ],
+      "surfaceCode": "@cryptosafe\nselectConst(flag: bool, a: int, b: int) -> int = if flag then a else b;"
     }
   ],
   "examples": [
     {
       "id": "security-cryptosafe-select",
-      "title": "Constant-time `@cryptosafe` selection",
-      "description": "Selects between two values in a `@cryptosafe` pure function without leaking timing side channels.",
+      "title": "Selection rule for a secret flag",
+      "description": "This computational companion evaluates the selection rule. The standalone Wasm backend cannot lower the @cryptosafe annotation.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "@cryptosafe\nselectConst(flag: bool, a: int, b: int) -> int =\n  if flag { a } else { b };\n\nmain() -> int = selectConst(flag: true, a: 42, b: 7);",
+      "code": "// Computational companion for the selection rule.\nselectConst(flag: bool, a: int, b: int) -> int = if flag then a else b;\nmain() -> int = selectConst(flag: input() > 0, a: 42, b: 7);\n\ninput() -> i32 = \"dial:1\".byte_at(5) - 48;",
       "expectedOutput": "int:42",
       "expectedTypes": [
-        "selectConst: @cryptosafe (bool, int, int) -> int"
-      ]
+        "main: () -> int"
+      ],
+      "wasm": "security-cryptosafe-select"
     }
   ],
   "experiments": [
     {
-      "id": "security-flip-flag",
-      "title": "Toggle the selection flag",
-      "prompt": "Try switching `flag: true` to `flag: false` and also test the interactive SI Units visualizer below for `Point + Delta` vs `Point + Point`.",
-      "hint": "Changing `flag` to `false` returns `int:7`.",
+      "id": "showcase-units-security-change-input",
+      "title": "Change the selection flag",
+      "prompt": "Set the selection flag to 0 and predict the result before running.",
+      "hint": "Compare the result with the original input of 1.",
       "mode": "executable",
-      "tryCode": "@cryptosafe\nselectConst(flag: bool, a: int, b: int) -> int =\n  if flag { a } else { b };\n\nmain() -> int = selectConst(flag: false, a: 42, b: 7);",
-      "expectedOutput": "int:7"
+      "tryCode": "// Computational companion for the selection rule.\nselectConst(flag: bool, a: int, b: int) -> int = if flag then a else b;\nmain() -> int = selectConst(flag: input() > 0, a: 42, b: 7);\n\ninput() -> i32 = \"dial:0\".byte_at(5) - 48;",
+      "expectedOutput": "int:7",
+      "wasm": "security-cryptosafe-select"
     }
   ],
   "visualizer": {
