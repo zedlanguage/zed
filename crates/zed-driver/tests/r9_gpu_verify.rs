@@ -878,3 +878,123 @@ main() -> int = {{
     );
     verify_four_way_and_elf_audit("r9_gpu_verify_integrated_e2e", &src, "int:1", "1")
 }
+
+#[test]
+fn live_device_mlir_and_spirv_match_elaborated_sources() -> TestRes {
+    use zed_codegen::{
+        gpu::{GpuTarget, compile_gpu},
+        mlir::compile_mlir,
+    };
+    use zed_driver::{SyntaxMode, compile_source_with_mode, verify_differential_with_mode};
+    let tmp = TempDirGuard::new("device")?;
+    let cases = [
+        ("arithmetic", "main() -> int = 99 - 7 * 13;", "8"),
+        (
+            "fib",
+            "fib(n: int) -> int = if n < 2 { n } else { fib(n-1) + fib(n-2) }; main() -> int = fib(9);",
+            "34",
+        ),
+        (
+            "theta",
+            "main() -> int = loop { initial i = 0; initial sum = 0; while i < 6; sum' = sum + i; i' = i + 1; }.sum;",
+            "15",
+        ),
+        (
+            "gamma",
+            "pick(x: int) -> int = if x > 0 { if x < 7 { x * 4 } else { 8 } } else { -3 }; main() -> int = pick(3) + pick(19) + pick(-1);",
+            "17",
+        ),
+        (
+            "float",
+            "mix(x: f64, y: f64) -> f64 = (x + y) * 0.5; main() -> f64 = mix(1.25, 2.5);",
+            "1.875",
+        ),
+        (
+            "saxpy",
+            "map3(a: int,x: [int],y: [int]) -> [int] = [a*(x[0] else _ -> 0)+(y[0] else _ -> 0),a*(x[1] else _ -> 0)+(y[1] else _ -> 0),a*(x[2] else _ -> 0)+(y[2] else _ -> 0)]; main() -> int = map3(4,[3,2,1],[5,6,7])[1] else _ -> -1;",
+            "14",
+        ),
+        (
+            "reduction",
+            "sum(xs: [int]) -> int = loop { initial i=0; initial acc=0; while i < xs.len; acc'=acc+(xs[i] else _ -> 0); i'=i+1; }.acc; main() -> int = sum([3,5,7,11]);",
+            "26",
+        ),
+        (
+            "matrix",
+            "dot2(a: int,b: int,c: int,d: int) -> int = a*c+b*d; main() -> int { rows = [dot2(2,3,5,7),dot2(2,3,11,13),dot2(1,4,5,7),dot2(1,4,11,13)]; rows[3] else _ -> 0 }",
+            "63",
+        ),
+    ];
+    for (tag, src, expected) in cases {
+        let mode = if tag == "matrix" {
+            SyntaxMode::DotAssign
+        } else {
+            SyntaxMode::Legacy
+        };
+        let path = tmp.path().join(format!("{tag}.zed"));
+        fs::write(&path, src)?;
+        let src = fs::read_to_string(path)?;
+        let rep = verify_differential_with_mode(tag, &src, &OracleConfig::default(), mode)?;
+        let canonical = if tag == "float" {
+            format!("f64:0x{:016x}", expected.parse::<f64>()?.to_bits())
+        } else {
+            format!("int:{expected}")
+        };
+        assert_eq!(rep.kernel_canonical, canonical, "{tag}");
+        assert_eq!(rep.jit_pre_pe_canonical, rep.kernel_canonical);
+        assert_eq!(rep.jit_post_pe_canonical, rep.kernel_canonical);
+        assert_eq!(rep.aot_canonical, rep.kernel_canonical);
+        assert!(rep.aot_size_bytes < MAX_STANDALONE_AOT_BYTES);
+        let unit = compile_source_with_mode(tag, &src, CompileConfig::default(), mode)?;
+        let elab = unit.elaborated().ok_or("missing elaborated unit")?;
+        let jit = JitModule::compile(
+            &elab.module,
+            &elab.rc_plan,
+            JitConfig {
+                atoms: unit.atoms,
+                ..Default::default()
+            },
+        )?;
+        let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+        let out = jit.call_entry_owned(&mut ctx)?;
+        ctx.heap.release(out)?;
+        assert_eq!(ctx.heap.live_objects(), 0);
+        let exe = tmp.path().join("native");
+        compile_mlir(&elab.module, &unit.interner, unit.atoms, false, &exe)?;
+        let admit = || {
+            let c = karatsuba_2limb_cert();
+            verify_bilinear_cert(&c)
+                .map(|_| zed_verify::encode_bilinear_cert(&c))
+                .map_err(|e| e.to_string())
+        };
+        let gpu = tmp.path().join("device");
+        let spv = tmp.path().join("valid.spv");
+        for (kind, path) in [(GpuTarget::Cuda, &gpu), (GpuTarget::Spirv, &spv)] {
+            compile_gpu(
+                &elab.module,
+                &unit.interner,
+                unit.atoms,
+                kind,
+                false,
+                path,
+                admit,
+            )?;
+        }
+        for bin in [&exe, &gpu] {
+            let bytes = fs::read(bin)?;
+            assert!((bytes.len() as u64) < MAX_STANDALONE_AOT_BYTES);
+            assert!(find_disallowed_symbols(&bytes, COMPILER_SYMBOL_DENYLIST)?.is_empty());
+            let out = Command::new(bin).output()?;
+            assert!(
+                out.status.success(),
+                "{}: {}",
+                tag,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(String::from_utf8(out.stdout)?.trim(), expected, "{tag}");
+        }
+        assert!(fs::read(spv)?.starts_with(&[3, 2, 35, 7]));
+        eprintln!("{tag}: {canonical} kernel/JIT/AOT/native/CUDA; SPIR-V validated");
+    }
+    Ok(())
+}

@@ -1,7 +1,5 @@
 //! SSA Cranelift JIT and AOT ELF code generator for [`ZirGraph`] and [`zed_zir::ZirModule`].
-//!
-//! Values remain in native Cranelift SSA registers across uses rather than
-//! spilling every intermediate value to a stack slot.
+//! Values remain in native Cranelift SSA registers across uses.
 pub mod abi_dual;
 pub mod abi_map;
 /// Vectorized Remez minimax, PWL LUT, Newton-Raphson `@approx` math, and bilinear kernels (`R7-02b/approx-math`).
@@ -15,6 +13,7 @@ pub mod dwarf5;
 mod dwarf5_read;
 pub mod ffi_call;
 pub mod ffi_export;
+pub mod gpu;
 pub mod intrinsics;
 mod intrinsics_emit;
 pub mod jit;
@@ -36,6 +35,7 @@ mod loop_gen_ir;
 mod loop_gen_ref;
 pub mod match_gen;
 mod match_plan;
+pub mod mlir;
 pub mod obj_emit;
 mod obj_emit_main;
 pub mod opt_summary;

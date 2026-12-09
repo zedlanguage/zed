@@ -96,9 +96,9 @@ fn all_json_subcommands_emit_clean_rfc8259_json_on_failure_without_error_prefix(
         .arg(&ok)
         .args(["-o"])
         .arg(tmp.0.join("o1"))
-        .args(["--target", "gpu", "--json"])
+        .args(["--target", "mcu", "--json"])
         .output()?;
-    assert_clean_json_failure(&build_target, "build --target gpu --json");
+    assert_clean_json_failure(&build_target, "build --target mcu --json");
 
     let build_compile = Command::new(bin)
         .args(["build"])

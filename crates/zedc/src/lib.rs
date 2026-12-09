@@ -22,6 +22,7 @@ mod commands_tests;
 mod cover_and_ports;
 mod diff_commands;
 mod doc_commands;
+mod gpu_commands;
 mod info_and_test;
 mod inspect_commands;
 mod lsp_commands;
@@ -79,6 +80,8 @@ struct Cli {
     /// Select the compilation target for build or run.
     #[arg(id = "compilation_target", long = "target", global = true)]
     target: Option<String>,
+    #[command(flatten)]
+    device: gpu_commands::DeviceArgs,
     /// Build a WASI Preview 1 command (default for --target wasm).
     #[arg(long, global = true, conflicts_with = "standalone")]
     wasi: bool,
@@ -114,7 +117,7 @@ pub(crate) enum Command {
         interp: bool,
         #[arg(long)]
         diff_interp: bool,
-        #[arg(long)]
+        #[arg(from_global)]
         debug_nan_origin: bool,
         #[arg(last = true)]
         args: Vec<String>,
@@ -210,7 +213,7 @@ pub(crate) struct BuildCliArgs {
     pub(crate) output_mode: CliOutputMode,
     #[arg(id = "compilation_target", from_global)]
     pub(crate) target: Option<String>,
-    #[arg(long)]
+    #[arg(from_global)]
     pub(crate) backend: Option<String>,
     #[arg(long)]
     pub(crate) json: bool,
@@ -321,7 +324,7 @@ fn execute_pkg_command(command: Command, wasm: bool) -> Result<String> {
             debug_nan_origin,
             args: cli_args,
         } => {
-            let args = RunArgs {
+            let mut args = RunArgs {
                 file: &file,
                 stack_limit,
                 replay_record: replay_record.as_deref(),
@@ -338,7 +341,7 @@ fn execute_pkg_command(command: Command, wasm: bool) -> Result<String> {
             if wasm {
                 commands::run_wasm(&args, verify_pins)
             } else {
-                cmd_run_pkg(&args, verify_pins)
+                gpu_commands::run_cpu(&mut args, verify_pins)
             }
         }
         Command::Check {
@@ -369,12 +372,12 @@ fn execute_pkg_command(command: Command, wasm: bool) -> Result<String> {
 }
 
 fn execute_build_command(b: BuildCliArgs) -> Result<String> {
-    if b.target
-        .as_deref()
-        .and_then(zed_driver::find_target_spec)
-        .is_some_and(|t| t.id == "wasm")
-    {
+    let target = gpu_commands::target_id(b.target.as_deref());
+    if target == Some("wasm") {
         return commands::build_wasm(&b, false);
+    }
+    if target == Some("gpu") || gpu_commands::is_mlir(b.backend.as_deref()) {
+        return gpu_commands::build(b);
     }
     let args = BuildArgs {
         file: &b.file,

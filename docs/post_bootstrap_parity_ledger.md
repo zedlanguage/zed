@@ -13,9 +13,9 @@ Every Rust production file in the workspace is accounted for in **Section 5** be
 | --- | ---: | ---: | --- |
 | `PARITY_COMPLETE_R8_01` | 2255 | 808799 | Ported and verified in `R8-00`, `R8-01`, `R7-R1-W1`/`W3`, or `R9-00`–`R9-02c` across `zed/` and `libzed/src/`. |
 | `POST_R8_SEALED_PORT_NOW` | 179 | 65573 | Sealed after `R8-01` (incl. `R6-R3..R5`, `R7-03b` & `R7-R1-W1`/`W4`) -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
-| `POST_R8_INFLIGHT_PORT_NEXT` | 71 | 27141 | Tracked parallel `R9-00b`/`R9-02c` subsystems -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
-| `HOST_ONLY_INFRA` | 43 | 16042 | Strictly minimized Rust-only host tooling (`xtask`, `zed-benchkit`, `zedc` bootstrap CLI shim). |
-| **Total Rust Production** | **2548** | **917555** | **22 / 22 workspace crates accounted for (0 omitted, 0 unported gap).** |
+| `POST_R8_INFLIGHT_PORT_NEXT` | 80 | 28466 | Tracked parallel `R9-00b`/`R9-02c` subsystems -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
+| `HOST_ONLY_INFRA` | 44 | 16298 | Strictly minimized Rust-only host tooling (`xtask`, `zed-benchkit`, `zedc` bootstrap CLI shim). |
+| **Total Rust Production** | **2558** | **919136** | **22 / 22 workspace crates accounted for (0 omitted, 0 unported gap).** |
 
 Pure-Zed codebase footprint at `9cd3ca082`:
 - Repository `zed/**/*.zed`: **261 files** (**78931 LOC**) across `zed/{compiler,rt,bootstrap,bootstrap_full,tooling,backend,lib,verify,prelude,apps,corpus}/`.
@@ -28,7 +28,7 @@ Pure-Zed codebase footprint at `9cd3ca082`:
 | `xtask` | 11 | 4555 | 0 | 0 | 0 | 11 | Host-only Cargo DAG, hygiene, and coverage task runner |
 | `zed-benchkit` | 6 | 2152 | 0 | 0 | 0 | 6 | Host-only Linux perf_event_open PMU scaling harness |
 | `zed-check` | 655 | 247050 | 587 | 63 | 5 | 0 | `zed/compiler/check.zed`, `zed/bootstrap_full/compiler/{check_r6_backpatch,idempotent,theories_store}.zed` |
-| `zed-codegen` | 205 | 72938 | 205 | 0 | 0 | 0 | `zed/compiler/clif_shim.zed`, `zed/backend/{native_x64,native_arm64,wasm}.zed` |
+| `zed-codegen` | 214 | 74263 | 205 | 0 | 9 | 0 | `zed/compiler/clif_shim.zed`, `zed/backend/{native_x64,native_arm64,wasm}.zed` |
 | `zed-diag` | 17 | 4602 | 17 | 0 | 0 | 0 | `zed/compiler/diag.zed`, `libzed/src/text/diag.zed` |
 | `zed-domains` | 67 | 20595 | 67 | 0 | 0 | 0 | `zed/compiler/domains.zed` |
 | `zed-driver` | 137 | 54360 | 99 | 10 | 28 | 0 | `zed/compiler/driver.zed`, `zed/bootstrap_full/compiler/{live_eval,live_patch,rpc_split}.zed`, `zed/bootstrap_full/fixpoint_full.zed` |
@@ -46,7 +46,7 @@ Pure-Zed codebase footprint at `9cd3ca082`:
 | `zed-types` | 67 | 24176 | 67 | 0 | 0 | 0 | `zed/compiler/types.zed` |
 | `zed-verify` | 210 | 73295 | 210 | 0 | 0 | 0 | `zed/compiler/verify.zed`, `zed/verify/self_proofs.zed` |
 | `zed-zir` | 261 | 93907 | 261 | 0 | 0 | 0 | `zed/compiler/zir.zed` |
-| `zedc` | 26 | 9335 | 0 | 0 | 0 | 26 | Host bootstrap CLI shim (superseded by `zed/compiler/zedc.zed`) |
+| `zedc` | 27 | 9591 | 0 | 0 | 0 | 27 | Host bootstrap CLI shim (superseded by `zed/compiler/zedc.zed`) |
 
 ### `R9-03/full-parallel-fixpoint` Zero-Gap Sign-Off (`9cd3ca082`)
 
@@ -851,6 +851,15 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-check` | `crates/zed-check/src/witness/piecewise_ast.rs` | 145 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/witness/swizzle.rs` | 224 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/witness/swizzle_ops.rs` | 399 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-codegen` | `crates/zed-codegen/src/gpu/schedule.rs` | 222 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/backend/gpu_verify.zed | `R9-02b/mlir-gpu` |
+| `zed-codegen` | `crates/zed-codegen/src/gpu.rs` | 149 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/backend/gpu_verify.zed | `R9-02b/mlir-gpu` |
+| `zed-codegen` | `crates/zed-codegen/src/mlir/control.rs` | 136 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/backend/mlir_llvm.zed | `R9-02b/mlir-gpu` |
+| `zed-codegen` | `crates/zed-codegen/src/mlir/emit.rs` | 175 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/backend/mlir_llvm.zed | `R9-02b/mlir-gpu` |
+| `zed-codegen` | `crates/zed-codegen/src/mlir/graph.rs` | 215 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/backend/mlir_llvm.zed | `R9-02b/mlir-gpu` |
+| `zed-codegen` | `crates/zed-codegen/src/mlir/primitive.rs` | 95 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/backend/mlir_llvm.zed | `R9-02b/mlir-gpu` |
+| `zed-codegen` | `crates/zed-codegen/src/mlir/runtime.rs` | 107 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/backend/mlir_llvm.zed | `R9-02b/mlir-gpu` |
+| `zed-codegen` | `crates/zed-codegen/src/mlir/tools.rs` | 85 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/backend/mlir_llvm.zed | `R9-02b/mlir-gpu` |
+| `zed-codegen` | `crates/zed-codegen/src/mlir.rs` | 141 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/backend/mlir_llvm.zed | `R9-02b/mlir-gpu` |
 | `zed-codegen` | `crates/zed-codegen/src/abi_dual.rs` | 29 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/abi_dual/clif.rs` | 292 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/abi_dual/codec.rs` | 327 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
@@ -2701,6 +2710,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-zir` | `crates/zed-zir/src/validate_ports/summary_check.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/validate_ports/type_check.rs` | 313 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/validate_scope.rs` | 471 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zedc` | `crates/zedc/src/gpu_commands.rs` | 256 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/a9_commands_tests.rs` | 804 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/a9_edge_tests.rs` | 980 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/abi_and_proof.rs` | 351 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |

@@ -292,6 +292,9 @@ pub(super) fn execute_target(cli: crate::Cli) -> Result<String> {
         !(cli.wasi || cli.standalone) || wasm,
         "Wasm host options require --target wasm"
     );
+    if let Some(result) = crate::gpu_commands::dispatch(&cli) {
+        return result;
+    }
     match &cli.command {
         Command::Run { .. } if wasm => {
             anyhow::ensure!(!cli.standalone, "run requires the WASI command host");

@@ -203,7 +203,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
     );
     assert!(
         execute(Command::Targets(TargetsArgs {
-            check: Some("gpu".to_owned()),
+            check: Some("mcu".to_owned()),
             backend: None,
             json: true
         }))
@@ -224,16 +224,16 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         .contains("\"code\":\"E_TYPE_MISMATCH\"")
     );
 
-    // 5. build --target gpu refuses cleanly with TargetBlocker; --target cpu succeeds!
+    // 5. build --target mcu refuses cleanly with TargetBlocker; --target cpu succeeds!
     let blocked_res = execute(Command::Build(BuildCliArgs {
         file: file.clone(),
-        output: dir.join("gpu_bin"),
+        output: dir.join("mcu_bin"),
         strip: true,
         no_dwarf: true,
         opt: CliOptLevel::Fast,
         stack_limit: 64,
         output_mode: CliOutputMode::Print,
-        target: Some("gpu".to_owned()),
+        target: Some("mcu".to_owned()),
         backend: None,
         json: true,
         verify_pins: false,
@@ -247,7 +247,7 @@ fn agent_cli_subcommands_cover_plain_json_and_error_paths() -> Result<()> {
         strict: false,
     }));
     let Err(blocked_err) = blocked_res else {
-        return Err(anyhow!("expected TargetBlocker error for --target gpu"));
+        return Err(anyhow!("expected TargetBlocker error for --target mcu"));
     };
     assert!(blocked_err.to_string().contains("E_TARGET_BLOCKED"));
     let cpu_ok = execute(Command::Build(BuildCliArgs {

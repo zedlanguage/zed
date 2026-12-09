@@ -448,9 +448,11 @@ main() -> int = {
         assert!(tgt_plain.contains(id) && tgt_json.contains(id));
     }
     assert!(validate_target_request("cpu", Some("cranelift")).is_ok());
+    assert!(validate_target_request("gpu", None).is_ok());
     use TargetBlockerStage as S;
     for (tgt, be, expected) in [
-        ("gpu", None, S::BackendSelection),
+        ("cpu", Some("pure-zed"), S::BackendSelection),
+        ("mcu", None, S::Buildability),
         ("c-library", Some("cranelift"), S::Buildability),
         ("quantum", None, S::TargetSelection),
         ("cpu", Some("unknown-be"), S::BackendSelection),
@@ -459,7 +461,7 @@ main() -> int = {
             return Err(format!("expected blocker for {tgt}/{be:?}").into());
         };
         assert_eq!(blk.stage, expected);
-        if tgt == "gpu" {
+        if tgt == "mcu" {
             assert!(render_target_blocker(&blk, true).contains("\"target_blocker\":"));
             assert!(render_target_blocker(&blk, false).contains("E_TARGET_BLOCKED"));
         }

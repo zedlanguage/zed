@@ -90,7 +90,7 @@ pub const SEVEN_TARGETS: &[TargetSpec] = &[
         id: "gpu",
         atom: "#gpu",
         default_backend: "mlir-llvm",
-        lifecycle: "planned",
+        lifecycle: "release",
         required_mode: Some("pure-data-parallel"),
         ports: TargetPortMatrix {
             stdio: "Reject",
@@ -198,7 +198,7 @@ pub const BACKEND_SPECS: &[BackendSpec] = &[
     },
     BackendSpec {
         id: "mlir-llvm",
-        lifecycle: "planned",
+        lifecycle: "release",
         role: "Optimizing HPC SIMD, GPU PTX/SPIR-V, HDL, and MCU lowering path",
     },
     BackendSpec {
@@ -328,7 +328,7 @@ pub fn validate_target_with_toolchain(
         }
         return Err(blocker);
     }
-    if bspec.id != spec.default_backend {
+    if bspec.id != spec.default_backend && !(spec.id == "cpu" && bspec.id == "mlir-llvm") {
         return Err(TargetBlocker::new(
             spec.atom,
             bspec.id,
@@ -339,15 +339,26 @@ pub fn validate_target_with_toolchain(
             ),
         ));
     }
-    if spec.id == "cpu" && !tc.cc {
-        return Err(TargetBlocker::new(
-            spec.atom,
-            bspec.id,
-            TargetBlockerStage::Toolchain,
-            "native C linker driver (`cc`) not found on PATH",
-        ));
-    }
+    check_host_tools(spec, bspec, tc)?;
     Ok(spec)
+}
+fn check_host_tools(
+    spec: &TargetSpec,
+    bspec: &BackendSpec,
+    tc: &ToolchainReadiness,
+) -> Result<(), TargetBlocker> {
+    let missing = if spec.id == "cpu" && !tc.cc {
+        Some("native C linker driver (`cc`) not found on PATH")
+    } else if spec.id == "cpu" && bspec.id == "mlir-llvm" && !tc.mlir_opt {
+        Some("mlir-opt not found on PATH")
+    } else {
+        None
+    };
+    if let Some(detail) = missing {
+        let stage = TargetBlockerStage::Toolchain;
+        return Err(TargetBlocker::new(spec.atom, bspec.id, stage, detail));
+    }
+    Ok(())
 }
 
 /// Renders a [`TargetBlocker`] via canonical `zed-diag` plain text or RFC 8259 JSON.

@@ -127,20 +127,20 @@ main() -> int = double(21);
     assert!(size_bin.status.success());
     assert!(String::from_utf8_lossy(&size_bin.stdout).contains("elf_binary"));
 
-    // 5. `zedc targets` + no-silent-fallback `TargetBlocker` on `--target gpu`
+    // 5. `zedc targets` + no-silent-fallback `TargetBlocker` on `--target mcu`
     let targets = Command::new(bin).args(["targets", "--json"]).output()?;
     assert!(targets.status.success());
     assert!(String::from_utf8_lossy(&targets.stdout).contains("\"schema\":\"zedc.targets.v1\""));
 
-    let gpu_refuse = Command::new(bin)
+    let mcu_refuse = Command::new(bin)
         .args(["build"])
         .arg(&file)
         .args(["-o"])
-        .arg(tmp.0.join("gpu_out"))
-        .args(["--target", "gpu", "--json"])
+        .arg(tmp.0.join("mcu_out"))
+        .args(["--target", "mcu", "--json"])
         .output()?;
-    assert!(!gpu_refuse.status.success());
-    assert!(String::from_utf8_lossy(&gpu_refuse.stderr).contains("E_TARGET_BLOCKED"));
+    assert!(!mcu_refuse.status.success());
+    assert!(String::from_utf8_lossy(&mcu_refuse.stderr).contains("E_TARGET_BLOCKED"));
 
     // 6. `zedc explain` & `zedc check --fix-plan`
     let exp = Command::new(bin)
