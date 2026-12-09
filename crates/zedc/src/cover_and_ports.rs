@@ -1,17 +1,17 @@
-//! Static branch/failure-site coverage auditing (`zedc cover`) and linear
+//! Runtime branch/failure-site coverage auditing (`zedc cover`) and linear
 //! call-graph port/capability auditing (`zedc ports`) (`R9-04c` `A9`, `design/06-01 §1.3`).
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, VecDeque};
+mod probes;
+mod runtime;
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Args;
-use zed_driver::{
-    JsonWriter, PackageConfig, RunConfig, SyntaxMode, compile_workspace_file, run_tests_file,
-};
+use zed_driver::{JsonWriter, PackageConfig, SyntaxMode, compile_workspace_file};
 use zed_intern::Interner;
 use zed_zir::{ApplyTarget, FuncId, NodeKind, RegionId, ZirModule};
 
@@ -42,14 +42,6 @@ pub(crate) struct PortsArgs {
 }
 
 #[derive(Clone, Debug)]
-struct CoverSite {
-    func: String,
-    kind: &'static str,
-    status: &'static str,
-    detail: String,
-}
-
-#[derive(Clone, Debug)]
 pub(crate) struct PortAuditEntry {
     port: String,
     op: &'static str,
@@ -58,149 +50,7 @@ pub(crate) struct PortAuditEntry {
 
 /// Executes `zedc cover <file> [--json] [--dot-assign]`.
 pub(crate) fn cmd_cover(args: CoverArgs) -> Result<String> {
-    let mode = if args.dot_assign {
-        SyntaxMode::DotAssign
-    } else {
-        SyntaxMode::Legacy
-    };
-    let ws = compile_workspace_file(
-        &args.file,
-        PackageConfig {
-            syntax_mode: mode,
-            ..PackageConfig::default()
-        },
-    )?;
-    let unit = ws.require_compiled()?;
-    let elab = unit.elaborated().context("missing elaborated ZIR")?;
-    let res = unit.residual().context("missing residual ZIR")?;
-    let tested = collect_tested_func_names(&args.file);
-    let mut sites = Vec::new();
-    let mut failure_exits = Vec::new();
-    let pre_gammas = count_region_nodes(&elab.module);
-    let post_gammas = count_region_nodes(&res.residual_module);
-    let pruned_branches = pre_gammas.saturating_sub(post_gammas);
-
-    for (fid, fdef) in res.residual_module.funcs.iter_enumerated() {
-        let fname = unit.interner.resolve_or_empty(fdef.name).to_owned();
-        if fname.starts_with("__") {
-            continue;
-        }
-        let has_test = tested.contains(&fname);
-        walk_cover_region(
-            &res.residual_module,
-            &unit.interner,
-            fdef.body,
-            &fname,
-            has_test,
-            &mut sites,
-            &mut failure_exits,
-        );
-        let _ = fid;
-    }
-    let reached = sites.iter().filter(|s| s.status == "reached").count();
-    let uncovered = sites.iter().filter(|s| s.status == "uncovered").count();
-    if args.json {
-        return Ok(render_cover_json(
-            &args.file,
-            reached,
-            pruned_branches,
-            uncovered,
-            &sites,
-            &failure_exits,
-        ));
-    }
-    let mut out = format!(
-        "cover {}: reached={} unreachable={} uncovered={} failure_sites={}",
-        args.file.display(),
-        reached,
-        pruned_branches,
-        uncovered,
-        failure_exits.len()
-    );
-    for s in &sites {
-        let _ = write!(
-            out,
-            "\n  [{}] {} {} ({})",
-            s.status, s.func, s.kind, s.detail
-        );
-    }
-    for (f, atom) in &failure_exits {
-        let _ = write!(out, "\n  [failure-exit] {f} -> #{atom}");
-    }
-    Ok(out)
-}
-
-fn collect_tested_func_names(file: &Path) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    if let Ok(rep) = run_tests_file(file, &RunConfig::default()) {
-        for c in rep.cases {
-            if c.passed {
-                let base = c.name.split('[').next().unwrap_or(&c.name);
-                out.insert(base.to_owned());
-            }
-        }
-    }
-    out
-}
-
-fn count_region_nodes(module: &ZirModule) -> usize {
-    module
-        .nodes
-        .iter_enumerated()
-        .filter(|(_, n)| matches!(n.kind, NodeKind::Gamma { .. }))
-        .count()
-}
-
-fn walk_cover_region(
-    module: &ZirModule,
-    interner: &Interner,
-    root: RegionId,
-    fname: &str,
-    has_test: bool,
-    sites: &mut Vec<CoverSite>,
-    failure_exits: &mut Vec<(String, String)>,
-) {
-    let mut stack = vec![root];
-    while let Some(rid) = stack.pop() {
-        if let Some(reg) = module.regions.get(rid) {
-            for &nid in &reg.nodes {
-                if let Some(node) = module.nodes.get(nid) {
-                    match &node.kind {
-                        NodeKind::Gamma { branches } => {
-                            let bslice = module.gamma_branches(*branches).unwrap_or(&[]);
-                            sites.push(CoverSite {
-                                func: fname.to_owned(),
-                                kind: "branch",
-                                status: if has_test { "reached" } else { "uncovered" },
-                                detail: format!("{} arms", bslice.len()),
-                            });
-                        }
-                        NodeKind::ElseHandle { arms, .. } => {
-                            let arm_slice = module.else_arms(*arms).unwrap_or(&[]);
-                            sites.push(CoverSite {
-                                func: fname.to_owned(),
-                                kind: "else-handler",
-                                status: if has_test { "reached" } else { "uncovered" },
-                                detail: format!("{} atom arms", arm_slice.len()),
-                            });
-                        }
-                        NodeKind::Const(cid) => {
-                            if let Some(zed_zir::ConstVal::Atom(atom)) = module.const_val(*cid) {
-                                let aname = interner.resolve_or_empty(*atom).to_owned();
-                                failure_exits.push((fname.to_owned(), aname));
-                            }
-                        }
-                        NodeKind::Prim(zed_zir::PrimOp::AtomWrap(atom)) => {
-                            let aname = interner.resolve_or_empty(*atom).to_owned();
-                            failure_exits.push((fname.to_owned(), aname));
-                        }
-                        _ => {}
-                    }
-                    push_child_regions(module, &node.kind, &mut stack);
-                }
-            }
-        }
-    }
+    runtime::run(args)
 }
 
 pub(crate) fn push_child_regions(module: &ZirModule, kind: &NodeKind, stack: &mut Vec<RegionId>) {
@@ -226,43 +76,6 @@ pub(crate) fn push_child_regions(module: &ZirModule, kind: &NodeKind, stack: &mu
         NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => stack.push(*body),
         _ => {}
     }
-}
-
-fn render_cover_json(
-    file: &Path,
-    reached: usize,
-    unreachable: usize,
-    uncovered: usize,
-    sites: &[CoverSite],
-    failure_exits: &[(String, String)],
-) -> String {
-    let mut w = JsonWriter::with_capacity(512);
-    w.begin_obj();
-    w.field_str("schema", "zedc.cover.v1");
-    w.field_str("file", &file.display().to_string());
-    w.field_u64("reached", reached as u64);
-    w.field_u64("unreachable", unreachable as u64);
-    w.field_u64("uncovered", uncovered as u64);
-    w.begin_field_arr("sites");
-    for s in sites {
-        w.begin_obj();
-        w.field_str("func", &s.func);
-        w.field_str("kind", s.kind);
-        w.field_str("status", s.status);
-        w.field_str("detail", &s.detail);
-        w.end_obj();
-    }
-    w.end_arr();
-    w.begin_field_arr("failure_exits");
-    for (f, atom) in failure_exits {
-        w.begin_obj();
-        w.field_str("func", f);
-        w.field_str("atom", atom);
-        w.end_obj();
-    }
-    w.end_arr();
-    w.end_obj();
-    w.finish()
 }
 
 /// Executes `zedc ports <file> [--json] [--dot-assign]`.
@@ -452,3 +265,5 @@ fn render_ports_json(file: &Path, entries: &[PortAuditEntry]) -> String {
     w.end_obj();
     w.finish()
 }
+
+pub use probes::bench_cover_probes;

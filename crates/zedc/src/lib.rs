@@ -1,11 +1,4 @@
 //! Library core for the `zedc` compiler CLI (`R1-09`, `R2-03`, `R3-02h`, `R9-04c`).
-//!
-//! Exposes the full documented `zedc` CLI surface (`run`, `build`, `check`, `fmt`,
-//! `test`, `replay`, `pin`, `info`, `skills`, `view`, `query`, `edit`, `dev`,
-//! `mem`, `size`, `targets`, `explain`, `inspect`, `rewrite`, `doc`, `diff`,
-//! `mcp`, `merge-driver`, `proof`, `abi`, `cover`, `ports`, and `kernel`) with
-//! zero hidden global state and `#![forbid(unsafe_code)]`.
-
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
@@ -30,6 +23,7 @@ mod lsp_json;
 mod merge_driver;
 mod pkg_commands;
 mod protocol_commands;
+mod repl;
 mod rewrite_commands;
 #[cfg(test)]
 mod rewrite_commands_tests;
@@ -254,7 +248,7 @@ pub(crate) enum ToolingCommand {
     Proof(ProofArgs),
     /// Emit canonical C ABI JSON metadata or C11 headers (`zedc abi dump`).
     Abi(AbiArgs),
-    /// Static branch reachability and failure-atom exit-site auditing.
+    /// Execute branch and function probes and audit failure-atom exit sites.
     Cover(CoverArgs),
     /// Linear `O(|V| + |E|)` call-graph capability and port reachability audit.
     Ports(PortsArgs),
@@ -417,9 +411,8 @@ const fn syntax_mode_flag(dot_assign: bool) -> SyntaxMode {
 
 /// Runs the `zedc` CLI entrypoint against `std::env::args_os()`.
 pub fn run_cli() -> ExitCode {
-    let cli = Cli::parse_from(normalize_top_level_format_args(std::env::args_os()));
-    let wants_json = command_wants_json(&cli.command);
-    match commands::execute_target(cli) {
+    let (result, wants_json) = repl::cli::dispatch();
+    match result {
         Ok(out) => {
             if !out.is_empty() {
                 println!("{out}");
@@ -497,3 +490,9 @@ pub fn bench_lsp_non_comment_reflow_check(
 ) -> bool {
     lsp_commands::reflow_comment_for_lsp(source, line, utf16_char, max_width).is_some()
 }
+#[doc(hidden)]
+pub use cover_and_ports::bench_cover_probes;
+#[doc(hidden)]
+pub use info_and_test::verdict::{bench_verdict_index, bench_verdict_lookup};
+#[doc(hidden)]
+pub use repl::bench_repl_session;

@@ -139,17 +139,7 @@ pub(crate) fn cmd_check_pkg(opts: &CheckOpts<'_>) -> Result<String> {
 /// Runs `zedc run <file> ...` including `--interp`, `--diff-interp`, and `--debug-nan-origin`.
 pub(crate) fn cmd_run_pkg(args: &RunArgs<'_>, verify_pins: bool) -> Result<String> {
     let remark_filter = RemarkFilter::parse(args.remarks.unwrap_or("none"))?;
-    let cfg = PackageConfig {
-        verify_pins,
-        syntax_mode: args.syntax_mode,
-        ..PackageConfig::default()
-    };
-    let diff_source = if args.diff_interp {
-        Some(read_source(args.file)?.1)
-    } else {
-        None
-    };
-    let mut ws = compile_workspace_file(args.file, cfg)?;
+    let (mut ws, source) = run_workspace(args, verify_pins)?;
     if args.deny_warnings && ws.diagnostics.warning_count() > 0 {
         bail!("{}", ws.render_diagnostics(DiagFormat::Plain));
     }
@@ -161,7 +151,7 @@ pub(crate) fn cmd_run_pkg(args: &RunArgs<'_>, verify_pins: bool) -> Result<Strin
         return run_interp_mode(args, unit);
     }
     let unit = ws.require_compiled()?;
-    if let Some(source) = diff_source {
+    if args.diff_interp {
         return run_diff_interp_mode(args, unit, &source);
     }
     if remark_filter.is_enabled() {
@@ -214,6 +204,37 @@ pub(crate) fn cmd_run_pkg(args: &RunArgs<'_>, verify_pins: bool) -> Result<Strin
     } else {
         Ok(out.run.surface)
     }
+}
+
+fn run_workspace(
+    args: &RunArgs<'_>,
+    verify_pins: bool,
+) -> Result<(zed_driver::CompiledWorkspace, String)> {
+    let cfg = PackageConfig {
+        verify_pins,
+        syntax_mode: args.syntax_mode,
+        ..PackageConfig::default()
+    };
+    let (label, mut source) = read_source(args.file)?;
+    let ws = if source.starts_with("#!") {
+        anyhow::ensure!(!verify_pins, "pin verification requires a package entry");
+        source.replace_range(..2, "//");
+        let unit = zed_driver::compile_source_with_mode(
+            &label,
+            &source,
+            Default::default(),
+            args.syntax_mode,
+        )?;
+        zed_driver::CompiledWorkspace {
+            diagnostics: unit.diagnostics.clone(),
+            compiled: Some(unit),
+            workspace: None,
+            linked_source: None,
+        }
+    } else {
+        compile_workspace_file(args.file, cfg)?
+    };
+    Ok((ws, source))
 }
 
 fn run_interp_mode(args: &RunArgs<'_>, unit: &mut zed_driver::CompiledUnit) -> Result<String> {

@@ -3,6 +3,13 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod harness;
+mod property;
+mod runner;
+pub(crate) mod verdict;
+pub(crate) use property::PropertyOptions;
+pub(crate) use verdict::CacheOptions;
+
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +18,7 @@ use anyhow::{Result, bail};
 use clap::Args;
 use zed_driver::{
     DEFAULT_STACK_LIMIT, JsonWriter, RunConfig, TestSuiteReport, discover_libzed_root,
-    discover_package_root, embedded_prelude_hash, run_tests_file, run_tests_source,
+    discover_package_root, embedded_prelude_hash, run_tests_source,
 };
 use zed_syntax::ast::{BinOp, Expr, ExprId};
 
@@ -125,6 +132,14 @@ pub(crate) fn cmd_info(args: InfoArgs) -> Result<String> {
 
 /// Executes `zedc test` with optional `--only`, `--skip`, `--replay-only`, and `--mutate`.
 pub(crate) fn cmd_test_ext(args: TestArgs) -> Result<String> {
+    test_with_options(args, Default::default(), Default::default())
+}
+
+pub(crate) fn test_with_options(
+    args: TestArgs,
+    cache: CacheOptions,
+    properties: PropertyOptions,
+) -> Result<String> {
     if args.replay_only {
         let proof_path = default_proof_path(&args.file);
         return verify_proof_artifact(&args.file, &proof_path, args.dot_assign, args.json);
@@ -133,12 +148,11 @@ pub(crate) fn cmd_test_ext(args: TestArgs) -> Result<String> {
         stack_limit: args.stack_limit,
         ..RunConfig::default()
     };
-    let full = run_tests_file(&args.file, &cfg)?;
-    let filtered = filter_report(full, args.only.as_deref(), args.skip.as_deref());
+    let (filtered, hits) = runner::run(&args, &cache, &properties)?;
     if args.mutate {
         return run_mutation_report(&args.file, &filtered, &cfg, args.json);
     }
-    render_test_report(&filtered, args.json)
+    render_test_report(&filtered, args.json, hits)
 }
 
 pub(crate) fn default_proof_path(file: &Path) -> PathBuf {
@@ -149,31 +163,12 @@ pub(crate) fn default_proof_path(file: &Path) -> PathBuf {
     dir.join("zed.proof")
 }
 
-fn filter_report(
-    report: TestSuiteReport,
-    only: Option<&str>,
-    skip: Option<&str>,
-) -> TestSuiteReport {
-    let cases: Vec<_> = report
-        .cases
-        .into_iter()
-        .filter(|c| only.is_none_or(|p| c.name.contains(p)))
-        .filter(|c| skip.is_none_or(|p| !c.name.contains(p)))
-        .collect();
-    let passed = cases.iter().filter(|c| c.passed).count();
-    let failed = cases.len().saturating_sub(passed);
-    TestSuiteReport {
-        cases,
-        passed,
-        failed,
-    }
-}
-
-fn render_test_report(report: &TestSuiteReport, json: bool) -> Result<String> {
+fn render_test_report(report: &TestSuiteReport, json: bool, hits: usize) -> Result<String> {
     if json {
         let mut w = JsonWriter::with_capacity(256);
         w.begin_obj();
         w.field_str("schema", "zedc.test.v1");
+        w.field_u64("cached", hits as u64);
         w.field_u64("passed", report.passed as u64);
         w.field_u64("failed", report.failed as u64);
         w.begin_field_arr("cases");
@@ -207,7 +202,7 @@ fn render_test_report(report: &TestSuiteReport, json: bool) -> Result<String> {
     }
     let _ = write!(
         out,
-        "test result: {} passed, {} failed",
+        "test result: {} passed, {} failed ({hits} cached)",
         report.passed, report.failed
     );
     if report.failed > 0 {
@@ -281,7 +276,7 @@ fn run_mutation_report(
     json: bool,
 ) -> Result<String> {
     if baseline.failed > 0 {
-        return render_test_report(baseline, json);
+        return render_test_report(baseline, json, 0);
     }
     let (label, source) = read_source(file)?;
     let sites = collect_mutation_sites(&source);

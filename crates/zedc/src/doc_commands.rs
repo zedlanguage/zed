@@ -45,6 +45,12 @@ pub(crate) struct DocArgs {
 
 /// Executes `zedc doc <path> [--out <dir>] [--test] [--json] [--document-private] [--strict-links] [--dot-assign]`.
 pub(crate) fn cmd_doc(args: DocArgs) -> Result<String> {
+    doc_with_options(args, Default::default())
+}
+pub(crate) fn doc_with_options(
+    args: DocArgs,
+    options: crate::info_and_test::CacheOptions,
+) -> Result<String> {
     let mode = if args.dot_assign {
         SyntaxMode::DotAssign
     } else {
@@ -57,7 +63,7 @@ pub(crate) fn cmd_doc(args: DocArgs) -> Result<String> {
     };
     let ws = extract_doc_workspace(&args.file, config)?;
     let test_report = if args.test {
-        let rep = verify_doc_workspace(&ws, mode)?;
+        let rep = verify_cached(&ws, mode, &options.open(&args.file))?;
         if !rep.errors.is_empty() {
             let rendered = rep
                 .errors
@@ -208,4 +214,59 @@ pub(crate) fn collect_public_doc_items(
     extract_doc_module_source("root", "unit", "unit.zed", source, DocSiteConfig::default())
         .map(|m| m.items)
         .unwrap_or_default()
+}
+
+fn verify_cached(
+    ws: &DocWorkspace,
+    mode: SyntaxMode,
+    cache: &crate::info_and_test::verdict::Cache,
+) -> Result<DocTestReport> {
+    let mut remaining = ws.clone();
+    let mut fence_hits = 0;
+    let mut eval_hits = 0;
+    let mut pending = Vec::new();
+    let mut replay = |code: &str, hits: &mut usize| {
+        if let Some(key) = doc_key(code, mode) {
+            if cache.read(key).is_some() {
+                *hits += 1;
+                return true;
+            }
+            pending.push(key);
+        }
+        false
+    };
+    for module in &mut remaining.modules {
+        let docs = std::iter::once(&mut module.module_doc).chain(module.items.iter_mut().flat_map(
+            |item| std::iter::once(&mut item.doc).chain(item.laws.iter_mut().map(|l| &mut l.doc)),
+        ));
+        for doc in docs {
+            doc.code_fences.retain(|f| {
+                !f.is_zed()
+                    || f.is_pseudo()
+                    || f.is_no_run()
+                    || f.code.contains('✗')
+                    || !replay(&f.code, &mut fence_hits)
+            });
+            doc.directives.retain(|dir| {
+                dir.tag != "eval" || !replay(&format!("main() = {};\n", dir.arg), &mut eval_hits)
+            });
+        }
+    }
+    let mut report = verify_doc_workspace(&remaining, mode)?;
+    if report.errors.is_empty() {
+        for key in pending {
+            cache.write(key, "pass", "pass")?;
+        }
+    }
+    report.fences_ok += fence_hits;
+    report.directives_ok += eval_hits;
+    Ok(report)
+}
+
+fn doc_key(code: &str, mode: SyntaxMode) -> Option<zed_hash::Digest> {
+    let unit = crate::repl::native::check("doc_fence.zed", code, mode).ok()?;
+    let main = unit.interner.get("main")?;
+    crate::info_and_test::verdict::UnitKeys::new(&unit, mode, zed_driver::DEFAULT_STACK_LIMIT)
+        .ok()?
+        .key("fence", &[main], &[])
 }
