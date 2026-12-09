@@ -1,6 +1,4 @@
-//! Staging-time `target::has_intrinsic` pruning, per-tier multi-target
-//! `--cpu-tiers` RVSDG specialization, and pure-Zed fallback-body tree-shaking
-//! (`R9-04b/target-intrinsics-rust`, `design/05-04 §5b.3–§5b.5`).
+//! Staging-time intrinsic pruning, per-tier specialization and fallback tree shaking.
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +10,7 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
 use zed_resolve::{ResolvedUnit, resolve_unit};
 use zed_span::FileId;
+use zed_syntax::SyntaxMode::Legacy;
 use zed_syntax::{ParseOutput, SyntaxMode, parse_module_with_mode};
 use zed_zir::{
     ApplyTarget, CpuTierSpec, FuncDef, FuncId, IntrinsicId, ModuleRcPlan, NodeKind, PrimOp,
@@ -98,6 +97,7 @@ pub fn compile_parsed_unit_interleaved(
         IntrinsicCheckConfig::default(),
         interner,
         limits,
+        true,
     )
 }
 
@@ -111,8 +111,7 @@ pub fn compile_unit_interleaved_with_intrinsics(
     interner: &mut Interner,
     limits: StageLimits,
 ) -> Result<StagedUnit, StageError> {
-    let mode = SyntaxMode::Legacy;
-    compile_unit_interleaved_with_mode(file, source, intrinsic_cfg, interner, limits, mode)
+    compile_unit_interleaved_with_mode(file, source, intrinsic_cfg, interner, limits, Legacy)
 }
 
 /// [`compile_unit_interleaved_with_intrinsics`] parsing `source` under an
@@ -125,9 +124,7 @@ pub fn compile_unit_interleaved_with_mode(
     limits: StageLimits,
     mode: SyntaxMode,
 ) -> Result<StagedUnit, StageError> {
-    let parsed = parse_module_with_mode(file, source, interner, mode);
-    let prelude = standard_prelude_with_collections(interner);
-    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
+    let (parsed, resolved) = parse_resolve(file, source, interner, mode);
     crate::pipeline::compile_parsed_unit_with_intrinsics(
         parsed,
         resolved,
@@ -135,7 +132,20 @@ pub fn compile_unit_interleaved_with_mode(
         intrinsic_cfg,
         interner,
         limits,
+        true,
     )
+}
+
+pub(crate) fn parse_resolve(
+    file: FileId,
+    source: &str,
+    interner: &mut Interner,
+    mode: SyntaxMode,
+) -> (ParseOutput, ResolvedUnit) {
+    let parsed = parse_module_with_mode(file, source, interner, mode);
+    let prelude = standard_prelude_with_collections(interner);
+    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
+    (parsed, resolved)
 }
 
 /// Returns `true` iff `id` has a native instruction lowering in `zed-codegen` on `tier`.

@@ -25,9 +25,9 @@ use crate::interleave::residual_query::{
 };
 use crate::interleave::waiter::InterleaveDagScheduler;
 use crate::interleave::{InterleaveOutcome, InterleaveScheduleMetrics, NoopSettleHooks};
+use crate::intrinsics_stage::parse_resolve;
 use crate::memo::MixResidualCache;
 use crate::mix::{DEFAULT_MIX_D_SPEC, MixConfig, MixError, MixOutput, mix_staged_unit};
-use crate::pipeline::compile_unit_interleaved;
 use crate::spec::DEFAULT_K_SPEC;
 use crate::{StageError, StageLimits, StagedUnit};
 
@@ -187,6 +187,28 @@ pub struct InterleavedWorkspaceOutput {
     pub workspace_digest: Digest,
 }
 
+fn compile_interleave_base(
+    unit: &UnitSource,
+    limits: StageLimits,
+    interner: &mut Interner,
+) -> Result<StagedUnit, InterleaveError> {
+    let (parsed, resolved) = parse_resolve(
+        unit.file_id,
+        &unit.source,
+        interner,
+        zed_syntax::SyntaxMode::Legacy,
+    );
+    Ok(crate::pipeline::compile_parsed_unit_with_intrinsics(
+        parsed,
+        resolved,
+        Some(&unit.source),
+        Default::default(),
+        interner,
+        limits,
+        false,
+    )?)
+}
+
 /// Runs the full multi-layer `Check <-> mix <-> Spec <-> FactWave` quiescent
 /// pipeline for a single [`UnitSource`] with zero-duplication barrier
 /// verification, `MixResidualCache` absorption, and `f::residual` auditing.
@@ -198,7 +220,7 @@ pub fn interleave_unit_source(
     mix_cache: &mut MixResidualCache,
     interner: &mut Interner,
 ) -> Result<InterleavedUnitOutput, InterleaveError> {
-    let mut staged = compile_unit_interleaved(unit.file_id, &unit.source, interner, config.limits)?;
+    let mut staged = compile_interleave_base(unit, config.limits, interner)?;
     if staged.metrics.max_check_executions > 1 {
         return Err(InterleaveError::DuplicateCheckExecution {
             max_executions: staged.metrics.max_check_executions,

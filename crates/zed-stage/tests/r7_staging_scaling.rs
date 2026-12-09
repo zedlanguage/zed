@@ -393,3 +393,37 @@ fn stage_suite_pmu_scaling_and_negative_controls() -> TestRes {
     );
     Ok(())
 }
+
+#[test]
+fn production_staging_scales_with_independent_functions() -> TestRes {
+    use std::fmt::Write;
+    let report = zed_benchkit::check_scaling_fresh(
+        "r7_production_staging_functions",
+        16,
+        5,
+        |n| {
+            let mut source = String::new();
+            for i in 0..n {
+                writeln!(source, "f{i}(x: int) -> int = (x + 0) * 1;").unwrap();
+            }
+            (source, Interner::new())
+        },
+        |(source, mut interner)| {
+            let unit = zed_stage::compile_unit_interleaved(
+                zed_span::FileId(0),
+                black_box(&source),
+                &mut interner,
+                StageLimits::default(),
+            )
+            .unwrap();
+            assert!(
+                unit.staging.bta_analyzed > 0
+                    && unit.staging.mix_nodes_eliminated > 0
+                    && unit.metrics.max_check_executions <= 1
+                    && unit.residual.is_some()
+            );
+            black_box((source, interner, unit))
+        },
+    )?;
+    assert_linear_report(&report)
+}

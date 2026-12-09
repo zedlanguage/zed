@@ -467,7 +467,8 @@ pub(crate) fn elaborate_and_fold(
 ) -> Result<ElabFoldOut, StageError> {
     let pruned_arena = build_pruned_ast_for_elab(&parsed.arena, pruned_if_arms, known, typed);
     let elab_ast = pruned_arena.as_ref().unwrap_or(&parsed.arena);
-    let elab = elaborate_unit_checked(elab_ast, &parsed.top_decls, resolved, typed, interner)?;
+    let decls = crate::pipeline::queries::runtime_declarations(parsed, interner);
+    let elab = elaborate_unit_checked(elab_ast, &decls, resolved, typed, interner)?;
     let settled_fn_consts: FastHashMap<FuncId, ConstVal> = known
         .const_defs
         .iter()

@@ -39,7 +39,7 @@ use crate::bta::{BtaConfig, BtaError, BtaSeeds, BtaSummary, StageLevel, analyze_
 use crate::memo::{MixCacheTelemetry, MixResidualCache};
 use crate::residual::{ResidualZir, plan_and_verify_rc};
 use crate::spec::{DEFAULT_K_SPEC, SpecArg};
-use crate::{StageError, StageLimits, StagedUnit};
+use crate::{StageError, StageLimits};
 
 pub(crate) use self::equiv::verify_rt_projection_equivalence;
 pub use self::equiv::{
@@ -281,38 +281,32 @@ pub fn mix_function(
     finalize_mix_output(pre_spec_hash, bta, &mut run, Some(target), interner, cache)
 }
 
-/// Runs direct memoized partial evaluation (`mix`) directly over an elaborated
-/// [`StagedUnit`], automatically extracting [`BtaSeeds`] (`@cryptosafe`, `#untrusted`,
-/// `@hash` pinned ports, `T::shape` triggers, and compile-time hint reads) and
-/// absorbing pre-settled [`crate::SpecDedupTable`] entries into `cache`.
-pub fn mix_staged_unit(
-    unit: &StagedUnit,
-    interner: &mut Interner,
+pub use crate::pipeline::settle::mix_staged_unit;
+
+pub(crate) fn mix_classified(
+    module: &ZirModule,
+    seeds: &BtaSeeds,
+    classification: (Digest, BtaSummary),
     config: MixConfig,
+    table: &crate::SpecDedupTable,
     cache: &mut MixResidualCache,
-) -> Result<Option<MixOutput>, MixError> {
-    let Some(elab) = unit.elaborated.as_ref() else {
-        return Ok(None);
-    };
-    let seeds = crate::bta::extract_staged_bta_seeds(unit, interner);
-    let mut synced_cfg = config;
-    synced_cfg.bta.limits = config.limits;
-    let (pre_spec_hash, bta, l1_ctx) =
-        prepare_mix_context(&elab.module, &seeds, interner, synced_cfg.bta)?;
-    let _ = cache.absorb_spec_dedup(&unit.spec_dedup.table, l1_ctx, config.limits);
+    interner: &mut Interner,
+) -> Result<MixOutput, MixError> {
+    let (hash, bta) = classification;
+    let context = compute_l1_context_digest(hash, bta.digest());
+    cache.absorb_spec_dedup(table, context, config.limits)?;
     let mut run = engine::run_mix_pass(
-        &elab.module,
+        module,
         &bta,
-        &seeds,
-        l1_ctx,
+        seeds,
+        context,
         None,
         &[],
         interner,
-        synced_cfg,
+        config,
         cache,
     )?;
-    let out = finalize_mix_output(pre_spec_hash, bta, &mut run, None, interner, cache)?;
-    Ok(Some(out))
+    finalize_mix_output(hash, bta, &mut run, None, interner, cache)
 }
 
 fn prepare_mix_context(

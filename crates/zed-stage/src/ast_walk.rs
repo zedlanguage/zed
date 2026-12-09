@@ -217,7 +217,13 @@ pub(crate) fn collect_expr_def_refs(
     }
 }
 
-fn collect_pun_defs(ast: &AstArena, resolved: &ResolvedUnit, eid: ExprId, out: &mut Vec<DefId>) {
+/// Appends resolved shorthand call arguments and record fields for this expression.
+pub(crate) fn collect_pun_defs(
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    eid: ExprId,
+    out: &mut Vec<DefId>,
+) {
     let call_args = match ast.expr(eid) {
         Some(
             Expr::Call { args, .. }

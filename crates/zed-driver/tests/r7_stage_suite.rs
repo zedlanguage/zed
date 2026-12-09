@@ -35,7 +35,7 @@ use zed_codegen::{
 use zed_driver::{
     CompileConfig, HeartbeatConeRunner, InterleavedDirtyBridge, MAX_STANDALONE_AOT_BYTES,
     RtJitCompileOutcome, RtJitEngine, RtJitError, RunConfig, compile_units_interleaved_parallel,
-    format_word_canonical, inspect_elf64, kernel_to_word, run_zir_jit,
+    format_word_canonical, inspect_elf64, kernel_to_word, run_jit,
 };
 use zed_hash::Digest;
 use zed_intern::Interner;
@@ -61,7 +61,7 @@ use zed_stage::rt_compile::{
 };
 use zed_stage::{
     CanonicalSpecHash, CanonicalSpecId, CompileDag, CompileNodeId, CompileNodeKind, EdgeKind,
-    MixResidualCache, NodeStatus, SpecArg, SpecMask, StageLimits, compile_unit_interleaved,
+    MixResidualCache, NodeStatus, SpecArg, SpecMask, StageLimits,
 };
 use zed_syntax::ast::{DeclId, ExprId};
 use zed_zir::{
@@ -215,6 +215,7 @@ fn verify_stripped_aot_elf(
     link_cfg.strip = true;
     let linked = link_executable(&obj, &link_cfg)?;
     assert!(linked.size_bytes < MAX_STANDALONE_AOT_BYTES);
+    eprintln!("ELF {tag} {} bytes", linked.size_bytes);
     let info = inspect_elf64(&fs::read(&linked.path)?)?;
     for name in info
         .defined
@@ -272,19 +273,16 @@ fn verify_four_way_staged_source(
     expected_canon: &str,
     expected_stdout: &str,
 ) -> TestRes {
-    let mut interner = Interner::new();
-    let staged = compile_unit_interleaved(FileId(0), src, &mut interner, StageLimits::default())?;
-    assert!(
-        staged.parsed.errors.is_empty()
-            && staged.resolved.errors.is_empty()
-            && !staged.typed.has_errors()
-    );
-    let elab = staged.elaborated.as_ref().ok_or("missing elaborated")?;
+    let mut compiled = zed_driver::compile_source(tag, src, CompileConfig::default())?;
+    assert!(!compiled.has_errors(), "{:?}", compiled.diagnostics);
+    assert!(compiled.staged.staging.bta_analyzed > 0);
+    assert!(compiled.metrics().max_check_executions <= 1);
+    let k_atoms = BuiltinAtoms::from_interner(&mut compiled.interner);
+    let elab = compiled.elaborated().ok_or("missing elaborated")?;
 
     // Tier 1: zed-kernel reference evaluator.
     let entry = elab.kernel.entry.ok_or("missing kernel entry")?;
     let (mut env, mut ports) = (BTreeMap::new(), MemoryPorts::default());
-    let k_atoms = BuiltinAtoms::from_interner(&mut interner);
     let k_val = eval_with_ports_and_interner(
         &elab.kernel.arena,
         entry,
@@ -292,7 +290,7 @@ fn verify_four_way_staged_source(
         &mut ports,
         k_atoms,
         EvalConfig::default(),
-        &interner,
+        &compiled.interner,
     )?;
     let mut k_rt = RtContext::new(DEFAULT_STACK_LIMIT);
     let kw = kernel_to_word(&mut k_rt, &k_val)?;
@@ -303,58 +301,27 @@ fn verify_four_way_staged_source(
         (0, expected_canon)
     );
 
-    // Tier 2: Pre-PE JIT.
-    let atoms = AtomTable::from_interner(&mut interner);
-    let run_cfg = RunConfig {
-        opt_level: OptLevel::Speed,
-        ..RunConfig::default()
-    };
-    let pre = run_zir_jit(
-        &elab.module,
-        &elab.rc_plan,
-        atoms,
-        &interner,
-        &run_cfg,
-        None,
-    )?;
-    assert_eq!(
-        (pre.live_objects, pre.canonical.as_str()),
-        (0, expected_canon)
-    );
-
-    // Tier 3: Post-PE RtJitEngine.
-    let cap = CompileCapabilityGrant::new(1, "suite", StageLimits::default());
-    let seeds = BtaSeeds::default();
-    let mut engine = RtJitEngine::new(
-        RtCompileCache::new(8, 1 << 20, EvictionPolicy::Lru)?,
-        MixResidualCache::default(),
-        atoms,
-    );
-    let ctx = ReqCtx {
-        m: &elab.module,
-        seeds: &seeds,
-        cap: &cap,
-    };
-    let req = ctx.req(None, &[], RtCompileConfig::default());
-    let (_, post) = engine.compile_and_run(&req, &[], &mut interner, &run_cfg)?;
-    assert_eq!(
-        (post.live_objects, post.canonical.as_str()),
-        (0, expected_canon)
-    );
+    for use_residual in [false, true] {
+        let config = RunConfig {
+            use_residual,
+            opt_level: OptLevel::Speed,
+            ..Default::default()
+        };
+        let result = run_jit(&compiled, &config, None)?;
+        assert_eq!(
+            (result.live_objects, result.canonical.as_str()),
+            (0, expected_canon)
+        );
+    }
+    let residual = compiled.residual().ok_or("missing production residual")?;
 
     // Tier 4: Stripped standalone AOT ELF (< 1 MB, 0 compiler syms).
-    let (mut rc, mut mc) = (RtCompileCache::default(), MixResidualCache::default());
-    let RtCompileOutcome::Compiled { residual, .. } =
-        project_rt_compile(&req, &mut rc, &mut mc, &mut interner)?
-    else {
-        return Err("expected compiled residual".into());
-    };
     verify_stripped_aot_elf(
         tag,
         &residual.residual_module,
         &residual.residual_rc_plan,
-        atoms,
-        &interner,
+        compiled.atoms,
+        &compiled.interner,
         expected_stdout,
     )
 }
@@ -992,3 +959,6 @@ fn parallel_heartbeat_cone_parity_1_2_4_8_workers_and_early_cutoff() -> TestRes 
     assert_eq!(heap.live_objects(), 0);
     Ok(())
 }
+
+#[path = "r7_stage_suite/production.rs"]
+mod production;

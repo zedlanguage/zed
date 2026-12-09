@@ -1,6 +1,5 @@
 //! Multi-file unit discovery, `zed.manifest` loading, canonical Tarjan SCC
-//! cycle checks, explicit capability grant enforcement, and pin verification
-//! (`R2-03` `unit-loader` + `cap-grants`).
+//! cycle checks, capability grant enforcement, and pin verification.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -38,6 +37,8 @@ use crate::{DriverError, io_err};
 /// Configuration controlling multi-unit loading, capability grants, and pin checks.
 #[derive(Clone, Copy, Debug)]
 pub struct PackageConfig {
+    /// Maximum heartbeat workers preparing disjoint resolved units.
+    pub link_workers: usize,
     /// Staging work and memory bounds for downstream compilation.
     pub stage_limits: StageLimits,
     /// When `true`, requires every reachable import and lockfile entry to be pinned and valid.
@@ -51,6 +52,7 @@ pub struct PackageConfig {
 impl Default for PackageConfig {
     fn default() -> Self {
         Self {
+            link_workers: std::thread::available_parallelism().map_or(1, usize::from),
             stage_limits: StageLimits::default(),
             verify_pins: false,
             grant_policy: GrantPolicy::AllNonPrelude,

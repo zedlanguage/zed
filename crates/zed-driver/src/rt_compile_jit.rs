@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod invoke;
+mod surface;
 
 use thiserror::Error;
 use zed_codegen::{AtomTable, CodegenError, JitConfig, JitModule};

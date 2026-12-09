@@ -1,5 +1,6 @@
 //! Deterministic multi-unit linker and `check` / `run` / `build` orchestration (`R2-03`).
 
+mod frontier;
 mod interp;
 
 use std::collections::BTreeMap;
@@ -171,9 +172,12 @@ pub(crate) fn compile_workspace_with_overlays_opts(
         let diags = ws.diagnostics.clone();
         return ok_ws(Some(ws), None, None, diags, None);
     }
-    let (linked, mut span_map) = link_workspace_to_source_mapped(&ws);
+    let mut parallel_units = 0;
+    let (linked, mut span_map) =
+        link_workspace_to_source_mapped(&ws, config.link_workers, &mut parallel_units);
     cfg.use_prelude = ws_uses_prelude(&ws);
     let mut unit = crate::compile_source_with_mode(&name, &linked, cfg, config.syntax_mode)?;
+    unit.staged.staging.parallel_link_units = parallel_units;
     remap_compiled_unit_spans(&mut span_map, &ws, &mut unit);
     let diags = unit.diagnostics.clone();
     ok_ws(Some(ws), Some(linked), Some(unit), diags, Some(span_map))
@@ -203,10 +207,14 @@ pub fn build_workspace_aot(
 /// Rewrites all units in a verified [`LoadedWorkspace`] into a single canonical Zed module.
 #[must_use]
 pub fn link_workspace_to_source(ws: &LoadedWorkspace) -> String {
-    link_workspace_to_source_mapped(ws).0
+    link_workspace_to_source_mapped(ws, 1, &mut 0).0
 }
 
-pub(crate) fn link_workspace_to_source_mapped(ws: &LoadedWorkspace) -> (String, LinkedSpanMap) {
+fn link_workspace_to_source_mapped(
+    ws: &LoadedWorkspace,
+    workers: usize,
+    parallel_units: &mut usize,
+) -> (String, LinkedSpanMap) {
     let Some(resolved) = &ws.resolved else {
         let fb = ws
             .units
@@ -228,18 +236,22 @@ pub(crate) fn link_workspace_to_source_mapped(ws: &LoadedWorkspace) -> (String, 
         ..LinkAccum::default()
     };
     let reachable = compute_reachable_libzed_defs(ws, resolved);
+    let (mut prepared, submitted) = frontier::prepare(ws, &ctx, reachable.as_ref(), workers);
+    *parallel_units = submitted;
     let mut drafts: Vec<UnitDraftSpec<'_>> = Vec::with_capacity(ws.compile_order.len());
     for &uid in &ws.compile_order {
         if let (Some(unit), Some(ures)) = (ws.units.get(uid.index()), resolved.units.get(uid)) {
             let entry = uid == ws.entry_unit;
-            let er = if entry {
-                Vec::new()
-            } else {
-                compute_erased_decl_spans(unit, ures, reachable.as_ref())
-            };
-            let idx = drafts.len();
-            let base_edits =
-                collect_unit_edits(ws, unit, entry, (ures, &ctx, &er), idx, &mut accum);
+            let local = std::mem::take(&mut prepared[uid.index()]);
+            let base_edits = collect_unit_edits(
+                ws,
+                unit,
+                entry,
+                (ures, &ctx),
+                drafts.len(),
+                &mut accum,
+                local,
+            );
             drafts.push(UnitDraftSpec {
                 unit_id: uid,
                 file_id: unit.file_id,
@@ -267,25 +279,20 @@ fn collect_unit_edits(
     ws: &LoadedWorkspace,
     unit: &LoadedUnit,
     is_entry: bool,
-    (ures, ctx, er): (&UnitResolution, &LinkCtx<'_>, &[(usize, usize)]),
+    (ures, ctx): (&UnitResolution, &LinkCtx<'_>),
     draft_idx: usize,
     accum: &mut LinkAccum,
+    local: frontier::LocalEdits,
 ) -> Vec<(usize, usize, String)> {
-    let (src, arena, mut edits) = (&unit.source, &unit.parsed.arena, Vec::new());
-    collect_import_erasure_edits(src, arena, &unit.parsed.top_decls, &mut edits);
-    for &did in &unit.parsed.top_decls {
-        if arena
-            .decl_span(did)
-            .is_some_and(|sp| span_in_erased(er, sp.start.as_usize(), sp.end.as_usize()))
-        {
-            continue;
-        }
-        let rc = &mut accum.recv_cache;
-        collect_decl_edits_cached(unit, did, is_entry, (ures, ctx), rc, &mut edits);
-    }
+    let (src, arena, er) = (
+        unit.source.as_str(),
+        &unit.parsed.arena,
+        local.erased.as_slice(),
+    );
+    let mut edits = local.declarations;
     collect_expr_edits_cached(src, arena, (ures, ctx, er), draft_idx, accum, &mut edits);
     collect_unit_string_interp_edits(ws, src, arena, is_entry, ures, ctx, er, accum, &mut edits);
-    collect_type_and_pat_edits(src, arena, ures, ctx, &mut edits);
+    edits.extend(local.types);
     apply_erased_decl_spans(er, &mut edits);
     edits
 }

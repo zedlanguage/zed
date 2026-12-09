@@ -142,9 +142,13 @@ pub use tree_shake::{
     executable_entry_roots, identity_tree_shake_stats, shake_residual_module, shake_residual_zir,
 };
 
+pub use pipeline::settle::ProductionStaging;
+
 /// Full output of [`compile_unit_interleaved`].
 #[derive(Debug)]
 pub struct StagedUnit {
+    /// Production binding-time, specialization, and quiescent fact results.
+    pub staging: ProductionStaging,
     /// Parsed AST output.
     pub parsed: ParseOutput,
     /// Name resolution output.
@@ -209,6 +213,9 @@ pub enum BindingTime {
 /// Errors produced during binding-time analysis, DAG scheduling, or residualization.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum StageError {
+    /// A specialization or fact-wave invariant failed.
+    #[error("staging failed: {0}")]
+    Specialization(String),
     /// Graph failed structural validation before staging.
     #[error("invalid ZIR input to staging: {0}")]
     InvalidZir(#[from] zed_zir::ZirError),

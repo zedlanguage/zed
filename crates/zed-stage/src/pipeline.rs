@@ -4,6 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod queries;
+pub(crate) mod settle;
+
 use zed_check::cone::{KnownFacts, PendingPeBarrier, check_expr_frontier};
 use zed_check::{
     CheckInputs, CheckMode, FnContext, IntrinsicCheckConfig, TypeEnv, TypedUnit,
@@ -23,9 +26,7 @@ use crate::dag_build::{BuiltUnitDag, IfJoinInfo, build_unit_compile_dag};
 use crate::eval_r1::{PeCache, PeEvalOutcome, PureFnTable};
 pub use crate::intrinsics_stage::compile_unit_interleaved;
 use crate::pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome};
-use crate::pipeline_pe::{
-    bind_and_check_fn_params, elaborate_and_verify_folded, run_unit_specialization,
-};
+use crate::pipeline_pe::bind_and_check_fn_params;
 use crate::rec_effects::{
     RecEffectsTable, enforce_verified_rec_effects, publish_rec_effects_from_typed,
 };
@@ -46,6 +47,7 @@ pub(crate) fn compile_parsed_unit_with_intrinsics(
     intrinsic_cfg: IntrinsicCheckConfig,
     interner: &mut Interner,
     limits: StageLimits,
+    settle_production: bool,
 ) -> Result<StagedUnit, StageError> {
     let mut built = build_unit_compile_dag(&parsed.arena, &parsed.top_decls, &resolved, interner);
     let mut active_pure_fns = PureFnTable {
@@ -62,6 +64,15 @@ pub(crate) fn compile_parsed_unit_with_intrinsics(
         &mut active_pure_fns,
         limits,
     )?;
+    if settle_production {
+        queries::audit(
+            &parsed,
+            &resolved,
+            &mut typed,
+            interner,
+            &dag_out.pruned_dead_exprs,
+        );
+    }
     let mut rec_effects = finalize_unit_effects(
         &parsed,
         &mut resolved,
@@ -71,37 +82,17 @@ pub(crate) fn compile_parsed_unit_with_intrinsics(
         &mut built.dag,
         &mut typed,
     );
-    let mut folded = elaborate_and_verify_folded(
-        &parsed,
-        &resolved,
-        &mut typed,
-        &dag_out.known,
-        &dag_out.pruned_if_arms,
-        &active_pure_fns.settled_zero_arg,
-        &dag_out.metrics.refused_cycles,
-        &mut rec_effects,
-        limits,
-        interner,
-    )?;
-    let spec = run_unit_specialization(
-        &parsed,
-        &resolved,
-        &typed,
-        &dag_out.known,
+    let (folded, spec, spec_dedup) = settle::specialize(
+        (&parsed, &resolved, &mut typed),
+        &dag_out,
         &active_pure_fns,
-        interner,
         &mut built,
-        &dag_out.metrics.refused_cycles,
-        limits,
-    );
-    let spec_dedup = crate::spec_dedup::apply_staged(
-        (&parsed, &resolved, &typed, &spec),
-        (&dag_out.known, &active_pure_fns.settled_zero_arg, limits),
-        (&mut folded, &mut rec_effects),
+        &mut rec_effects,
         interner,
+        limits,
     )?;
-
-    Ok(StagedUnit {
+    let unit = StagedUnit {
+        staging: Default::default(),
         parsed,
         resolved,
         known: dag_out.known,
@@ -115,7 +106,12 @@ pub(crate) fn compile_parsed_unit_with_intrinsics(
         rec_effects,
         spec,
         spec_dedup,
-    })
+    };
+    if settle_production {
+        settle::finish(unit, interner, limits)
+    } else {
+        Ok(unit)
+    }
 }
 
 fn finalize_unit_effects(

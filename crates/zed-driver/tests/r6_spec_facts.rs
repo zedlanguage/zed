@@ -107,8 +107,8 @@ scale(mode: int, x: int) -> int =
 
 main() -> int = scale(1, 10) + scale(2, 20) + scale(-1, 5);
 "#;
-    let mut interner = Interner::new();
-    let staged = compile_unit_interleaved(FileId(0), src, &mut interner, StageLimits::default())?;
+    let compiled = zed_driver::compile_source("scale.zed", src, Default::default())?;
+    let staged = compiled.staged;
     assert!(
         !staged.typed.has_errors(),
         "diags: {:?}",
@@ -118,7 +118,13 @@ main() -> int = scale(1, 10) + scale(2, 20) + scale(-1, 5);
         staged.spec_dedup.duplicates_eliminated >= 1,
         "expected mode=1 and mode=2 to merge onto one shared CanonicalSpecId"
     );
-    let wave = verify_staged_fact_waves(&staged, &interner, StageLimits::default())?;
+    let wave = staged
+        .staging
+        .facts
+        .as_ref()
+        .ok_or("missing production facts")?;
+    assert_eq!(staged.staging.fact_waves_run, wave.waves_run);
+    assert!(staged.staging.mix_specializations > 0);
     assert!(wave.barrier_quiescence_verified);
     assert!(!wave.zero_overhead_fast_path);
     assert!(wave.pe_barriers_drained >= 1);

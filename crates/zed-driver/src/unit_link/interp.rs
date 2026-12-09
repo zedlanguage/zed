@@ -13,7 +13,7 @@ use zed_resolve::{DefId, DefKind, Resolution, UnitId};
 use zed_syntax::ast::{AstArena, Decl, DeclId, StringPart, Type, TypeId};
 
 use crate::agent_handles::unwrap_annotated;
-use crate::unit_link_shims::{MethodRecvCache, OverloadShimRegistry};
+use crate::unit_link_shims::OverloadShimRegistry;
 use crate::unit_link_ufcs::{
     ChainResolveCache, FieldUfcsCandidate, LinkCtx, resolve_mangled_or_shim_cached,
 };
@@ -28,7 +28,6 @@ pub(crate) struct LinkAccum {
     pub(crate) interp_shims: InterpShimLines,
     pub(crate) interp_ty_idx: InterpTypeIndex,
     pub(crate) chain_cache: ChainResolveCache,
-    pub(crate) recv_cache: MethodRecvCache,
     pub(crate) field_cands: Vec<FieldUfcsCandidate>,
 }
 

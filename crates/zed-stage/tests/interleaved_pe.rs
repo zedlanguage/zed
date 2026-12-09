@@ -60,8 +60,10 @@ inlinePick(x: int) -> int = (if mask < 32 { x + 1 } else { x + 2 }) + 0;
     let recomputed_hash = alpha_hash_module(&elab.module, &interner).expect("alpha hash");
     assert_eq!(recomputed_hash, res.pre_spec_hash);
     assert_eq!(staged.pre_spec_hash, Some(recomputed_hash));
-    assert_eq!(res.folded_values, 6);
+    assert_eq!(res.folded_values, 10);
     assert_eq!(res.pruned_branches, 1);
+    assert!(staged.staging.bta_analyzed > 0);
+    assert!(staged.staging.mix_nodes_eliminated > 0);
 
     assert!(res.side_table.values().any(|t| *t == StageTag::Pruned));
     assert!(

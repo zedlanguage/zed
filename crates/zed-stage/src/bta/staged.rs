@@ -36,7 +36,12 @@ pub fn extract_staged_bta_seeds(unit: &StagedUnit, interner: &Interner) -> BtaSe
     for (def, &fid) in elab.func_ids.iter() {
         seeds.func_defs.insert(fid, def);
         let effects = unit.typed.effects.def_effects(def);
-        if !effects.is_pure() {
+        if !effects.is_pure()
+            || unit
+                .typed
+                .termination_verdict(def)
+                .is_some_and(|v| v.fuel_limit.is_some())
+        {
             seeds.impure_funcs.insert(fid);
         }
         let fsum = unit.typed.effects.def_fact_summary(def);
