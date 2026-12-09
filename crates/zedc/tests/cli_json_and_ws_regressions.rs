@@ -110,9 +110,9 @@ fn all_json_subcommands_emit_clean_rfc8259_json_on_failure_without_error_prefix(
     assert_clean_json_failure(&build_compile, "build compile error --json");
 
     let targets_blk = Command::new(bin)
-        .args(["targets", "--check", "wasm", "--json"])
+        .args(["targets", "--check", "mcu", "--json"])
         .output()?;
-    assert_clean_json_failure(&targets_blk, "targets --check wasm --json");
+    assert_clean_json_failure(&targets_blk, "targets --check mcu --json");
 
     let edit_drift = Command::new(bin)
         .args(["edit"])

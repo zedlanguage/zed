@@ -389,8 +389,7 @@ main() -> int = edge_tests_self_check();
     )?;
     assert!(!rv_fir_w.is_empty() && !m4_fir_w.is_empty() && !m0_fir_w.is_empty());
 
-    let mut wasm_fir_js = String::new();
-    for (idx, &(x0, x1, x2, x3, want)) in fir_true_cases.iter().enumerate() {
+    for &(x0, x1, x2, x3, want) in &fir_true_cases {
         let k_val = value_to_i64(
             &call_jit(
                 &unit,
@@ -435,107 +434,8 @@ main() -> int = edge_tests_self_check();
             want,
             "Cortex-M0 FIR mismatch"
         );
-        // Lower to real WasmGC binary for live Node 22 V8 execution!
-        let wb = value_to_bytes(
-            &call_jit(
-                &unit,
-                &jit,
-                "edge_lower_fir_wasm",
-                &[
-                    Word::int(x0.into()),
-                    Word::int(x1.into()),
-                    Word::int(x2.into()),
-                    Word::int(x3.into()),
-                    Word::int(1),
-                    Word::bool(true),
-                ],
-            )?,
-            "wasm_fir",
-        )?;
-        wasm_fir_js.push_str(&format!(
-            "{{ b: {}, want: {want}n, tag: 'fir_{idx}' }},\n",
-            u8_js(&wb)
-        ));
-    }
-    // Live sel==0 WasmGC FIR vectors matching edge_oracle_fir_mac & HDL RTL!
-    for (idx, &(x0, x1, x2, x3, want)) in
-        [(10_i64, 20_i64, 7_i64, 15_i64, 5_i64), (42, 9, 11, 77, 103)]
-            .iter()
-            .enumerate()
-    {
-        assert_eq!(
-            value_to_i64(
-                &call_jit(
-                    &unit,
-                    &jit,
-                    "edge_oracle_fir_mac",
-                    &[
-                        Word::int(x0),
-                        Word::int(x1),
-                        Word::int(x2),
-                        Word::int(x3),
-                        Word::int(0)
-                    ]
-                )?,
-                "fir_sel0_k"
-            )?,
-            want
-        );
-        let wb0 = value_to_bytes(
-            &call_jit(
-                &unit,
-                &jit,
-                "edge_lower_fir_wasm",
-                &[
-                    Word::int(x0),
-                    Word::int(x1),
-                    Word::int(x2),
-                    Word::int(x3),
-                    Word::int(0),
-                    Word::bool(true),
-                ],
-            )?,
-            "wasm_fir0",
-        )?;
-        wasm_fir_js.push_str(&format!(
-            "{{ b: {}, want: {want}n, tag: 'fir_sel0_{idx}' }},\n",
-            u8_js(&wb0)
-        ));
     }
 
-    // === 2. WORKLOAD 2 (AFFINE MAC + FixedMulHi + STACK SPILL + CORDIC_STEP) ===
-    let mac_k = value_to_i64(
-        &call_jit(
-            &unit,
-            &jit,
-            "edge_oracle_mac_chain",
-            &[
-                Word::int(12000),
-                Word::int(5000),
-                Word::int(70000),
-                Word::int(12345),
-            ],
-        )?,
-        "mac_k",
-    )?;
-    let mac_wb = value_to_bytes(
-        &call_jit(
-            &unit,
-            &jit,
-            "edge_lower_mac_wasm",
-            &[
-                Word::int(12000),
-                Word::int(5000),
-                Word::int(70000),
-                Word::int(12345),
-            ],
-        )?,
-        "mac_w",
-    )?;
-    wasm_fir_js.push_str(&format!(
-        "{{ b: {}, want: {mac_k}n, tag: 'mac_chain' }},\n",
-        u8_js(&mac_wb)
-    ));
     let rv_mac_w = value_to_u32s(
         &call_jit(
             &unit,
@@ -644,12 +544,6 @@ main() -> int = edge_tests_self_check();
     let js = format!(
         r#"
 const assert = require('node:assert/strict');
-const zirCases = [{wasm_fir_js}];
-for (const c of zirCases) {{
-  assert.equal(WebAssembly.validate(c.b), true, c.tag + ' invalid');
-  const inst = new WebAssembly.Instance(new WebAssembly.Module(c.b));
-  assert.equal(inst.exports.entry(), c.want, c.tag + ' mismatch');
-}}
 const i4m = {i4m}; assert.equal(WebAssembly.validate(i4m), true);
 const i4i = new WebAssembly.Instance(new WebAssembly.Module(i4m));
 new Uint8Array(i4i.exports.memory.buffer, 0, {i4_pl}).set({i4_p});
@@ -975,3 +869,126 @@ fn edge_oracle_adversarial_cross_target_blocker_parity() -> TestRes {
     assert!(parse_and_audit_rtl("`timescale 1ns/1ps\nmodule zed_hdl_top (input logic clk);\nalways_comb begin\n#5;\nend\nendmodule\n", true).is_err());
     Ok(())
 }
+
+fn compiled_wasm(src: &str, host: zed_codegen::wasm::WasmHost) -> Result<Vec<u8>, Box<dyn Error>> {
+    let unit = compile_source("wasm_oracle.zed", src, CompileConfig::default())?;
+    assert!(
+        !unit.has_errors(),
+        "{}",
+        unit.render_diagnostics(zed_driver::DiagFormat::Plain)
+    );
+    Ok(zed_codegen::wasm::compile_wasm(
+        &unit.elaborated().ok_or("missing ZIR")?.module,
+        &unit.interner,
+        unit.atoms,
+        host,
+    )?)
+}
+
+struct WasmFile(PathBuf);
+impl Drop for WasmFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn engines(label: &str, bytes: &[u8]) -> Result<(String, String), Box<dyn Error>> {
+    let file = WasmFile(
+        std::env::temp_dir().join(format!("zed-wasm-{}-{label}.wasm", std::process::id())),
+    );
+    fs::write(&file.0, bytes)?;
+    let opt = Command::new("wasm-opt")
+        .args(["--enable-simd", "--enable-bulk-memory", "-o"])
+        .arg(std::path::Path::new("/dev/null"))
+        .arg(&file.0)
+        .output()?;
+    assert!(
+        opt.status.success(),
+        "{label}: {}",
+        String::from_utf8_lossy(&opt.stderr)
+    );
+    let wt = Command::new("wasmtime")
+        .args(["run", "--invoke", "main"])
+        .arg(&file.0)
+        .output()?;
+    assert!(
+        wt.status.success(),
+        "{label}: {}",
+        String::from_utf8_lossy(&wt.stderr)
+    );
+    let node = run_node(&format!(
+        "WebAssembly.instantiate({}).then(x=>console.log(String(x.instance.exports.main())))",
+        u8_js(bytes)
+    ))?;
+    Ok((String::from_utf8(wt.stdout)?.trim_end().into(), node))
+}
+
+#[test]
+fn real_zir_programs_agree_across_all_engines() -> TestRes {
+    use zed_codegen::wasm::WasmHost;
+    let cases = [
+        ("arith", ARITH_SRC),
+        ("fib", FIB_SRC),
+        ("tail", TAIL_SRC),
+        ("nested", NESTED_SRC),
+        ("theta", THETA_SRC),
+        ("array", ARRAY_SRC),
+        ("record", RECORD_SRC),
+        ("failure", FAILURE_SRC),
+        ("i4", I4_SRC),
+        ("t158", T158_SRC),
+        ("float", FLOAT_SRC),
+    ];
+    for (label, src) in cases {
+        let (canonical, _) = verify_4way_and_elf(label, src)?;
+        let bytes = compiled_wasm(src, WasmHost::Standalone)?;
+        assert!(bytes.len() < 65536);
+        if matches!(label, "i4" | "t158") {
+            assert!(
+                bytes.windows(2).any(|op| op == [0xfd, 0x0e]),
+                "{label}: missing swizzle"
+            );
+        }
+        let want = canonical
+            .strip_prefix("int:")
+            .ok_or("expected integer result")?;
+        let (wasmtime, node) = engines(label, &bytes)?;
+        assert_eq!(wasmtime, want, "{label}: wasmtime");
+        assert_eq!(node, want, "{label}: node");
+        eprintln!(
+            "{label}: kernel=native=wasmtime=node={want}, wasm={} B",
+            bytes.len()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn valid_binary_mutation_is_detected_by_differential_comparison() -> TestRes {
+    let src = "main() -> int = 42;";
+    let (oracle, _) = verify_4way_and_elf("wasm_mutation", src)?;
+    let mut bytes = compiled_wasm(src, zed_codegen::wasm::WasmHost::Standalone)?;
+    let pos = bytes
+        .windows(3)
+        .rposition(|b| b == [0x42, 42, 0x10])
+        .ok_or("missing source literal")?;
+    bytes[pos + 1] = 43;
+    let (wt, node) = engines("mutation", &bytes)?;
+    assert_eq!(wt, node);
+    assert_ne!(format!("int:{wt}"), oracle);
+    Ok(())
+}
+
+const ARITH_SRC: &str =
+    "mix(x: int, y: int) -> int = (x + 15) * y - 30; main() -> int = mix(7, 12);";
+const FIB_SRC: &str =
+    "fib(n: int) -> int = if n <= 1 { n } else { fib(n-1) + fib(n-2) }; main() -> int = fib(10);";
+const TAIL_SRC: &str = "sum(n: int, acc: int) -> int = if n <= 0 { acc } else { sum(n-1, acc+n) }; main() -> int = sum(60, 0);";
+const NESTED_SRC: &str = "f(x: int) -> int = if x < 3 { if x == 0 { 9 } else { -3 } } else { 18 }; main() -> int = f(0)+f(1)+f(7);";
+const THETA_SRC: &str = "s(n: int) -> int = loop { initial i = 0; initial acc = 0; while i < n; i' = i + 1; acc' = acc + i; }.acc; main() -> int = s(12);";
+const ARRAY_SRC: &str = "pick(xs: [int], k: int) -> int = (xs[k] else #outOfBounds -> 99) + xs.len; main() -> int = pick([2,7,13], 2) + pick([], -1);";
+const RECORD_SRC: &str = "f(x: int) -> int = { local r = { left: x, right: x*3 }; r.right - r.left }; main() -> int = f(14);";
+const FAILURE_SRC: &str = "quot(x: int, y: int) -> int = x div y else #divByZero -> 77; main() -> int = quot(-7, 3) + quot(19, 0);";
+const I4_SRC: &str = "weight(p: int, shift: int[0..]) -> int = ([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15][bitAnd(shr(p, shift), 15)] else #outOfBounds -> 0) - 8; main() -> int = weight(31,0)*9 + weight(31,4)*7;";
+const T158_SRC: &str = "trit(p: int) -> int = ([0,1,2][p mod 3] else #outOfBounds -> 0) - 1; main() -> int = trit(5)*13 + trit(5 div 3)*7 + trit(5 div 9)*11;";
+const FLOAT_SRC: &str = "score(x: f64) -> int = if x*1.5 < 4.0 { 17 } else { 33 }; main() -> int = score(2.25)+score(3.0);";

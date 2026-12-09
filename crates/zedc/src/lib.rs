@@ -76,6 +76,15 @@ use crate::rewrite_commands::{RewriteArgs, cmd_rewrite};
     after_help = "Shorthand: `zedc --format [--check] <PATH>` is equivalent to `zedc fmt [--check] <PATH>`."
 )]
 struct Cli {
+    /// Select the compilation target for build or run.
+    #[arg(id = "compilation_target", long = "target", global = true)]
+    target: Option<String>,
+    /// Build a WASI Preview 1 command (default for --target wasm).
+    #[arg(long, global = true, conflicts_with = "standalone")]
+    wasi: bool,
+    /// Build a core Wasm module for a browser or other embedding host.
+    #[arg(long, global = true)]
+    standalone: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -199,7 +208,7 @@ pub(crate) struct BuildCliArgs {
     pub(crate) stack_limit: u32,
     #[arg(long, value_enum, default_value_t = CliOutputMode::Print)]
     pub(crate) output_mode: CliOutputMode,
-    #[arg(long)]
+    #[arg(id = "compilation_target", from_global)]
     pub(crate) target: Option<String>,
     #[arg(long)]
     pub(crate) backend: Option<String>,
@@ -254,7 +263,7 @@ pub(crate) enum ToolingCommand {
 
 pub(crate) fn execute(command: Command) -> Result<String> {
     match command {
-        Command::Run { .. } | Command::Check { .. } => execute_pkg_command(command),
+        Command::Run { .. } | Command::Check { .. } => execute_pkg_command(command, false),
         Command::Build(args) => execute_build_command(args),
         Command::Pin { path, check, repin } => cmd_pin(&path, check, repin),
         Command::Fmt { file, check } => cmd_fmt(&file, check),
@@ -295,7 +304,7 @@ fn execute_tooling_command(command: ToolingCommand) -> Result<String> {
     }
 }
 
-fn execute_pkg_command(command: Command) -> Result<String> {
+fn execute_pkg_command(command: Command, wasm: bool) -> Result<String> {
     match command {
         Command::Run {
             file,
@@ -326,7 +335,11 @@ fn execute_pkg_command(command: Command) -> Result<String> {
                 debug_nan_origin,
                 cli_args: &cli_args,
             };
-            cmd_run_pkg(&args, verify_pins)
+            if wasm {
+                commands::run_wasm(&args, verify_pins)
+            } else {
+                cmd_run_pkg(&args, verify_pins)
+            }
         }
         Command::Check {
             file,
@@ -356,6 +369,13 @@ fn execute_pkg_command(command: Command) -> Result<String> {
 }
 
 fn execute_build_command(b: BuildCliArgs) -> Result<String> {
+    if b.target
+        .as_deref()
+        .and_then(zed_driver::find_target_spec)
+        .is_some_and(|t| t.id == "wasm")
+    {
+        return commands::build_wasm(&b, false);
+    }
     let args = BuildArgs {
         file: &b.file,
         output: &b.output,
@@ -396,7 +416,7 @@ const fn syntax_mode_flag(dot_assign: bool) -> SyntaxMode {
 pub fn run_cli() -> ExitCode {
     let cli = Cli::parse_from(normalize_top_level_format_args(std::env::args_os()));
     let wants_json = command_wants_json(&cli.command);
-    match execute(cli.command) {
+    match commands::execute_target(cli) {
         Ok(out) => {
             if !out.is_empty() {
                 println!("{out}");

@@ -73,7 +73,7 @@ pub const SEVEN_TARGETS: &[TargetSpec] = &[
         id: "wasm",
         atom: "#wasm",
         default_backend: "wami",
-        lifecycle: "planned",
+        lifecycle: "release",
         required_mode: None,
         ports: TargetPortMatrix {
             stdio: "WASI",
@@ -203,7 +203,7 @@ pub const BACKEND_SPECS: &[BackendSpec] = &[
     },
     BackendSpec {
         id: "wami",
-        lifecycle: "planned",
+        lifecycle: "release",
         role: "Direct structured RVSDG-to-WebAssembly emitter",
     },
 ];
@@ -328,7 +328,18 @@ pub fn validate_target_with_toolchain(
         }
         return Err(blocker);
     }
-    if !tc.cc {
+    if bspec.id != spec.default_backend {
+        return Err(TargetBlocker::new(
+            spec.atom,
+            bspec.id,
+            TargetBlockerStage::BackendSelection,
+            format!(
+                "target {} requires backend {}",
+                spec.id, spec.default_backend
+            ),
+        ));
+    }
+    if spec.id == "cpu" && !tc.cc {
         return Err(TargetBlocker::new(
             spec.atom,
             bspec.id,

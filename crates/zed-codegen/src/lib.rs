@@ -2,7 +2,6 @@
 //!
 //! Values remain in native Cranelift SSA registers across uses rather than
 //! spilling every intermediate value to a stack slot.
-
 pub mod abi_dual;
 pub mod abi_map;
 /// Vectorized Remez minimax, PWL LUT, Newton-Raphson `@approx` math, and bilinear kernels (`R7-02b/approx-math`).
@@ -116,6 +115,7 @@ mod str_ops;
 pub mod strategy;
 pub mod tail_call;
 mod tail_lower;
+pub mod wasm;
 
 use std::path::Path;
 
