@@ -1,12 +1,12 @@
 //! Independent post-replay Perceus RC, alias-provenance, signature, framing,
 //! allocation, and `Theta` identity audits for Weld builder fusion steps.
 
-use zed_ds::Id;
+use zed_ds::{DenseMap, Id};
 use zed_hash::Digest;
 use zed_intern::Interner;
 use zed_zir::{
-    AliasClass, FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule, alpha_hash_module,
-    plan_module_rc, verify_rc_balance,
+    AliasClass, FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule,
+    alpha_hash_module_with_funcs, plan_module_rc, verify_rc_balance,
 };
 
 use crate::cert::{FusionCert, RewriteStep};
@@ -125,6 +125,41 @@ pub(crate) fn check_function_signatures(
     Ok(())
 }
 
+/// Verifies function signatures plus exact per-export identity-to-body binding
+/// (`FuncId`, `exported`, resolved public name, and per-function body digest)
+/// between `expected` and `after`.
+pub(crate) fn check_export_bindings(
+    expected: &ZirModule,
+    after: &ZirModule,
+    expected_funcs: &DenseMap<FuncId, Digest>,
+    after_funcs: &DenseMap<FuncId, Digest>,
+    interner: &Interner,
+) -> Result<(), FuseCheckError> {
+    check_function_signatures(expected, after)?;
+    for ((fid, ef), (_, af)) in expected
+        .funcs
+        .iter_enumerated()
+        .zip(after.funcs.iter_enumerated())
+    {
+        if !ef.exported && !af.exported {
+            continue;
+        }
+        if interner.resolve(ef.name) != interner.resolve(af.name) {
+            return Err(FuseCheckError::SignatureMismatch {
+                func: fid,
+                reason: "exported function name changed",
+            });
+        }
+        if expected_funcs.get(fid) != after_funcs.get(fid) {
+            return Err(FuseCheckError::SignatureMismatch {
+                func: fid,
+                reason: "exported function body digest mismatch",
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Rejects any module containing conflicting multi-use `AliasClass::Unique` values.
 pub(crate) fn check_no_multi_use_unique(module: &ZirModule) -> Result<(), FuseCheckError> {
     let mut multi_unique = find_multi_use_unique_values(module);
@@ -151,6 +186,10 @@ pub(crate) fn audit_rc_module(module: &ZirModule, after: bool) -> Result<(), Fus
 }
 
 /// Audits `after` against `before`, `fusion`, and independent `replayed` result.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "post-replay fusion audit takes before/after modules, fusion cert, replayed result, step index, hashes, and interner"
+)]
 pub(crate) fn audit_after_module(
     before: &ZirModule,
     after: &ZirModule,
@@ -158,6 +197,7 @@ pub(crate) fn audit_after_module(
     replayed: &ReplayedFusion,
     step_idx: usize,
     after_hash: Digest,
+    after_funcs: Option<&DenseMap<FuncId, Digest>>,
     interner: &Interner,
 ) -> Result<(), FuseCheckError> {
     let fused_nid = NodeId(fusion.fused);
@@ -183,7 +223,7 @@ pub(crate) fn audit_after_module(
     check_uninvolved_funcs_linear(before, after, &touched, interner)?;
     check_forged_unique_aliases(after, replayed, fused_nid, after_body)?;
 
-    let replayed_hash = alpha_hash_module(&replayed.module, interner)?;
+    let (replayed_hash, replayed_funcs) = alpha_hash_module_with_funcs(&replayed.module, interner)?;
     check_allocation_inflation(before, after, &replayed.module)?;
 
     if !replayed.is_affine_layout && replayed_hash != after_hash {
@@ -205,6 +245,9 @@ pub(crate) fn audit_after_module(
             step: step_idx,
             reason: "after module does not match independent fusion replay",
         });
+    }
+    if let Some(af) = after_funcs {
+        check_export_bindings(&replayed.module, after, &replayed_funcs, af, interner)?;
     }
     Ok(())
 }

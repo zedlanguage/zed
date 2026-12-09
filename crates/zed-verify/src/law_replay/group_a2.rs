@@ -211,10 +211,16 @@ fn discard_identity_preserves_repr(
                 | (false, Some(NodeKind::Prim(PrimOp::MapMake)))
         )
     };
-    match (
+    let tys = (
         module.edge_fact(src).map(|f| &f.ty),
         module.edge_fact(out).map(|f| &f.ty),
-    ) {
+    );
+    // A top-down discard rebuilds nested collections (a nested `Range` or
+    // `Set` becomes a `Map`), so dropping it needs identical types.
+    if tys.0 != tys.1 {
+        return false;
+    }
+    match tys {
         (Some(ZirType::Map(_, _)), Some(ZirType::Map(_, _))) => non_coll(true),
         (Some(ZirType::Set(_)), Some(ZirType::Set(_))) => non_coll(false),
         _ => false,
@@ -457,6 +463,23 @@ fn match_union_dist(
     };
     (batch.can_fire_pair(nid, u_nid)
         && module.nodes.get(u_nid)?.region == rid
-        && is_pure_total_node(module, idx, u_nid))
+        && is_pure_total_node(module, idx, u_nid)
+        && position_free(module, idx, op, u_op, inputs))
     .then_some((op, info, u_nid, u_op))
+}
+
+/// Concatenation shifts every right-operand position by the left length, so
+/// over `ArrayConcat` / `SeqConcat` only a value-only `Discard` predicate
+/// distributes; `SetUnion` keys are the elements themselves.
+fn position_free(
+    module: &ZirModule,
+    idx: &ReplayIndex,
+    op: PrimOp,
+    u_op: PrimOp,
+    inputs: &[ValueId],
+) -> bool {
+    u_op == PrimOp::SetUnion
+        || (op == PrimOp::Discard
+            && inputs.len() == 2
+            && lambda_arity(module, idx, inputs[1]) == Some((1, 1)))
 }

@@ -41,6 +41,7 @@ fn scripts_execute_with_nan_origin_across_native_kernel_and_oracle() {
         stack_limit: 64,
         replay_record: None,
         opt: OptLevel::Fast,
+        middle_end: zed_driver::MiddleEndLevel::Release,
         enable_proof_opts: true,
         remarks: None,
         deny_warnings: false,

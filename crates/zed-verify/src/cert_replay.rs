@@ -5,25 +5,25 @@
 //! `law_replay`, `fuse_check`, and `farkas` verifiers—never on `zed-opt`,
 //! `zed-domains`, `zed-check`, `zed-stage`, or `zed-codegen`.
 
-use thiserror::Error;
+#[path = "cert_replay_err.rs"]
+mod err;
+
+pub use self::err::CombinedReplayError;
+
+use zed_ds::DenseMap;
 use zed_hash::ContentAddress;
 use zed_intern::Interner;
-use zed_zir::{ZirError, ZirModule, alpha_hash_module, validate_module};
+use zed_zir::{FuncId, ZirError, ZirModule, alpha_hash_module_with_funcs, validate_module};
 
 use crate::Grade;
-use crate::cert::{DomainFactKind, RewriteStep, StepJustification, VerifyCert};
-use crate::cert_error::CertError;
+use crate::cert::{RewriteStep, StepJustification, VerifyCert};
 use crate::cert_validate::validate_verify_cert;
 use crate::domain_fact::verify_domain_fact_step;
-use crate::farkas::FarkasError;
 use crate::fuse_check::{
-    FuseCheckContext, FuseCheckError, FusionAuditReport, check_rc_balance_only,
-    check_signatures_only, check_unique_aliases_only, replay_single_fusion_intermediate,
-    verify_single_fusion_final,
+    FuseCheckContext, FusionAuditReport, check_export_bindings_only, check_rc_balance_only,
+    check_unique_aliases_only, replay_single_fusion_intermediate, verify_single_fusion_final,
 };
-use crate::law_replay::{
-    IncrementalReplayState, LawReplayContext, LawReplayError, replay_step_inner,
-};
+use crate::law_replay::{IncrementalReplayState, LawReplayContext, replay_step_inner};
 
 /// Combined policy context for unified `Law` + `Fusion` + `DomainFact`
 /// certificate verification.
@@ -89,98 +89,12 @@ pub struct CombinedAuditReport {
     pub domain_fact_steps: usize,
 }
 
-/// Typed rejection reasons of the unified mixed-step certificate verifier.
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
-pub enum CombinedReplayError {
-    /// Input `before` module failed structural ZIR validation.
-    #[error("invalid `before` ZIR module: {0}")]
-    InvalidBeforeZir(#[source] ZirError),
-    /// Output `after` (or trace post-step) module failed structural ZIR validation.
-    #[error("invalid `after` ZIR module: {0}")]
-    InvalidAfterZir(#[source] ZirError),
-    /// Certificate failed structural validation or hash chaining.
-    #[error("invalid rewrite certificate: {0}")]
-    InvalidCert(#[from] CertError),
-    /// `alpha_hash_module(before)` does not match `cert.initial`.
-    #[error("initial module BLAKE3 hash does not match cert.initial")]
-    InitialHashMismatch,
-    /// `alpha_hash_module(after)` does not match `cert.final_addr`.
-    #[error("final module BLAKE3 hash does not match cert.final_addr")]
-    FinalHashMismatch,
-    /// Trace snapshot post-step hash disagrees with `step.after`.
-    #[error("step {step} post-step module hash does not match step.after")]
-    AfterHashMismatch {
-        /// Zero-based step index.
-        step: usize,
-    },
-    /// Supplied trace snapshot count does not match `cert.steps.len()`.
-    #[error("trace state count {found} does not match certificate step count {expected}")]
-    TraceLengthMismatch {
-        /// Expected number of post-step modules.
-        expected: usize,
-        /// Supplied number of post-step modules.
-        found: usize,
-    },
-    /// Endpoint Perceus RC balance or function-signature preservation failed.
-    #[error("Perceus RC or signature check failed: {0}")]
-    RcOrSignature(#[source] FuseCheckError),
-    /// An algebraic law step failed independent replay.
-    #[error("law step {step} failed replay: {source}")]
-    Law {
-        /// Zero-based step index.
-        step: usize,
-        /// Underlying law replay error.
-        #[source]
-        source: LawReplayError,
-    },
-    /// A Weld builder fusion step failed independent replay or RC/alias audit.
-    #[error("fusion step {step} failed audit: {source}")]
-    Fusion {
-        /// Zero-based step index.
-        step: usize,
-        /// Underlying fusion audit error.
-        #[source]
-        source: FuseCheckError,
-    },
-    /// A `DomainFact` step has an empty or out-of-bounds matched node list.
-    #[error("domain-fact step {step} invalid matched set: {reason}")]
-    InvalidDomainFactMatched {
-        /// Zero-based step index.
-        step: usize,
-        /// Plain-language failure reason.
-        reason: &'static str,
-    },
-    /// A `DomainFact` step's embedded Farkas/Gomory–Chvátal witness failed replay.
-    #[error("domain-fact step {step} linear witness failed replay: {source}")]
-    InvalidDomainFactWitness {
-        /// Zero-based step index.
-        step: usize,
-        /// Underlying linear witness error.
-        #[source]
-        source: FarkasError,
-    },
-    /// A `DomainFact` step claimed an unverified graph hash transition (`step.before != step.after`).
-    #[error("domain-fact step {step} altered module hash without a replayed rewrite")]
-    DomainFactStateChange {
-        /// Zero-based step index.
-        step: usize,
-    },
-    /// A `DomainFact` step's kind, matched node opcode, or linear problem
-    /// failed semantic binding against the pre-step ZIR module.
-    #[error("domain-fact step {step} ({kind:?}) binding mismatch: {reason}")]
-    DomainFactBindingMismatch {
-        /// Zero-based step index.
-        step: usize,
-        /// Declared domain-fact kind.
-        kind: DomainFactKind,
-        /// Plain-language failure reason.
-        reason: &'static str,
-    },
-}
-
-fn validate_and_hash(module: &ZirModule, interner: &Interner) -> Result<ContentAddress, ZirError> {
+fn validate_and_hash_with_funcs(
+    module: &ZirModule,
+    interner: &Interner,
+) -> Result<(ContentAddress, DenseMap<FuncId, ContentAddress>), ZirError> {
     validate_module(module)?;
-    alpha_hash_module(module, interner)
+    alpha_hash_module_with_funcs(module, interner)
 }
 
 struct CombinedStepAcc {
@@ -212,12 +126,15 @@ impl CombinedStepAcc {
         interner: &Interner,
     ) -> Result<&'a ZirModule, CombinedReplayError> {
         if let Some(mut inc) = self.inc.take() {
-            let mat = inc
-                .finish_and_materialize(expected_before, step_idx, interner)
-                .map_err(|source| CombinedReplayError::Law {
-                    step: step_idx.saturating_sub(1),
-                    source,
-                })?;
+            let mat = match inc.finish_and_materialize(expected_before, step_idx, interner) {
+                Ok(m) => m,
+                Err(source) => {
+                    return Err(CombinedReplayError::Law {
+                        step: step_idx.saturating_sub(1),
+                        source,
+                    });
+                }
+            };
             self.current = Some(mat);
         }
         Ok(self.current.as_ref().unwrap_or(before))
@@ -232,6 +149,7 @@ fn replay_combined_step(
     before: &ZirModule,
     after: &ZirModule,
     after_hash: ContentAddress,
+    after_funcs: &DenseMap<FuncId, ContentAddress>,
     step: &RewriteStep,
     step_idx: usize,
     is_last: bool,
@@ -268,6 +186,7 @@ fn replay_combined_step(
                 state_before,
                 after,
                 after_hash,
+                after_funcs,
                 step,
                 fusion,
                 step_idx,
@@ -326,10 +245,10 @@ pub fn verify_combined_cert(
     ctx: &CombinedReplayContext,
 ) -> Result<CombinedAuditReport, CombinedReplayError> {
     validate_verify_cert(cert)?;
-    let before_hash =
-        validate_and_hash(before, interner).map_err(CombinedReplayError::InvalidBeforeZir)?;
-    let after_hash =
-        validate_and_hash(after, interner).map_err(CombinedReplayError::InvalidAfterZir)?;
+    let (before_hash, before_funcs) = validate_and_hash_with_funcs(before, interner)
+        .map_err(CombinedReplayError::InvalidBeforeZir)?;
+    let (after_hash, after_funcs) = validate_and_hash_with_funcs(after, interner)
+        .map_err(CombinedReplayError::InvalidAfterZir)?;
     if before_hash != cert.initial {
         return Err(CombinedReplayError::InitialHashMismatch);
     }
@@ -338,7 +257,8 @@ pub fn verify_combined_cert(
     }
     check_rc_balance_only(before, false).map_err(CombinedReplayError::RcOrSignature)?;
     if cert.steps.is_empty() {
-        check_signatures_only(before, after).map_err(CombinedReplayError::RcOrSignature)?;
+        check_export_bindings_only(before, after, &before_funcs, &after_funcs, interner)
+            .map_err(CombinedReplayError::RcOrSignature)?;
         check_rc_balance_only(after, true).map_err(CombinedReplayError::RcOrSignature)?;
         return Ok(CombinedAuditReport {
             grade: Grade::Proved,
@@ -362,6 +282,7 @@ pub fn verify_combined_cert(
             before,
             after,
             after_hash,
+            &after_funcs,
             step,
             step_idx,
             step_idx == last_idx,
@@ -370,16 +291,15 @@ pub fn verify_combined_cert(
             &mut acc,
         )?;
     }
-    if let Some(inc) = acc.inc.as_mut() {
-        inc.finish(cert.final_addr, cert.steps.len(), interner)
-            .map_err(|source| CombinedReplayError::Law {
-                step: last_idx,
-                source,
-            })?;
-    }
-    if !acc.cur_rc_audited {
-        check_rc_balance_only(after, true).map_err(CombinedReplayError::RcOrSignature)?;
-    }
+    finalize_combined_replay(
+        before,
+        after,
+        cert,
+        interner,
+        &before_funcs,
+        &after_funcs,
+        &mut acc,
+    )?;
     Ok(CombinedAuditReport {
         grade: Grade::Proved,
         law_steps: acc.law_steps,
@@ -388,35 +308,80 @@ pub fn verify_combined_cert(
     })
 }
 
+fn finalize_combined_replay(
+    before: &ZirModule,
+    after: &ZirModule,
+    cert: &VerifyCert,
+    interner: &Interner,
+    before_funcs: &DenseMap<FuncId, ContentAddress>,
+    after_funcs: &DenseMap<FuncId, ContentAddress>,
+    acc: &mut CombinedStepAcc,
+) -> Result<(), CombinedReplayError> {
+    let last_idx = cert.steps.len() - 1;
+    if let Some(inc) = acc.inc.as_mut() {
+        let rep_funcs = inc
+            .finish_with_func_digests(cert.final_addr, cert.steps.len(), interner)
+            .map_err(|source| CombinedReplayError::Law {
+                step: last_idx,
+                source,
+            })?;
+        check_export_bindings_only(inc.module(), after, &rep_funcs, after_funcs, interner)
+            .map_err(CombinedReplayError::RcOrSignature)?;
+    } else if !acc.cur_rc_audited {
+        match acc.current.as_ref() {
+            Some(cur) => {
+                let cur_funcs = zed_zir::hash::alpha_hash_funcs(cur, interner)
+                    .map_err(CombinedReplayError::InvalidAfterZir)?;
+                check_export_bindings_only(cur, after, &cur_funcs, after_funcs, interner)
+                    .map_err(CombinedReplayError::RcOrSignature)?;
+            }
+            None => {
+                check_export_bindings_only(before, after, before_funcs, after_funcs, interner)
+                    .map_err(CombinedReplayError::RcOrSignature)?;
+            }
+        }
+    }
+    if !acc.cur_rc_audited {
+        check_rc_balance_only(after, true).map_err(CombinedReplayError::RcOrSignature)?;
+    }
+    Ok(())
+}
+
 fn replay_trace_step(
-    prev: &ZirModule,
+    (prev, prev_funcs): (&ZirModule, &DenseMap<FuncId, ContentAddress>),
     next_state: &ZirModule,
     step: &RewriteStep,
     step_idx: usize,
     interner: &Interner,
     ctx: &CombinedReplayContext,
     acc: &mut CombinedStepAcc,
-) -> Result<(), CombinedReplayError> {
-    let next_hash =
-        validate_and_hash(next_state, interner).map_err(CombinedReplayError::InvalidAfterZir)?;
+) -> Result<DenseMap<FuncId, ContentAddress>, CombinedReplayError> {
+    let (next_hash, next_funcs) = validate_and_hash_with_funcs(next_state, interner)
+        .map_err(CombinedReplayError::InvalidAfterZir)?;
     if next_hash != step.after {
         return Err(CombinedReplayError::AfterHashMismatch { step: step_idx });
     }
     check_unique_aliases_only(next_state).map_err(CombinedReplayError::RcOrSignature)?;
     match &step.justification {
         StepJustification::Law { .. } | StepJustification::LawMulti { .. } => {
-            let _ =
+            let replayed =
                 replay_step_inner(prev, step, step_idx, interner, &ctx.law).map_err(|source| {
                     CombinedReplayError::Law {
                         step: step_idx,
                         source,
                     }
                 })?;
+            let rep_funcs = zed_zir::hash::alpha_hash_funcs(&replayed, interner)
+                .map_err(CombinedReplayError::InvalidAfterZir)?;
+            check_export_bindings_only(&replayed, next_state, &rep_funcs, &next_funcs, interner)
+                .map_err(CombinedReplayError::RcOrSignature)?;
             acc.law_steps += 1;
             acc.cur_rc_audited = false;
         }
         StepJustification::DomainFact { kind, witness } => {
             verify_domain_fact_step(prev, step, *kind, witness, step_idx)?;
+            check_export_bindings_only(prev, next_state, prev_funcs, &next_funcs, interner)
+                .map_err(CombinedReplayError::RcOrSignature)?;
             acc.domain_fact_steps += 1;
             acc.cur_rc_audited = false;
         }
@@ -425,6 +390,7 @@ fn replay_trace_step(
                 prev,
                 next_state,
                 next_hash,
+                &next_funcs,
                 step,
                 fusion,
                 step_idx,
@@ -440,7 +406,7 @@ fn replay_trace_step(
             acc.cur_rc_audited = true;
         }
     }
-    Ok(())
+    Ok(next_funcs)
 }
 
 /// Independently validates and replays a mixed `Law` + `Fusion` + `DomainFact`
@@ -463,8 +429,8 @@ pub fn verify_combined_trace(
             found: states_after.len(),
         });
     }
-    let init_hash =
-        validate_and_hash(initial, interner).map_err(CombinedReplayError::InvalidBeforeZir)?;
+    let (init_hash, mut prev_funcs) = validate_and_hash_with_funcs(initial, interner)
+        .map_err(CombinedReplayError::InvalidBeforeZir)?;
     if init_hash != cert.initial {
         return Err(CombinedReplayError::InitialHashMismatch);
     }
@@ -483,7 +449,15 @@ pub fn verify_combined_trace(
     };
     let mut prev = initial;
     for (step_idx, (step, &next_state)) in cert.steps.iter().zip(states_after.iter()).enumerate() {
-        replay_trace_step(prev, next_state, step, step_idx, interner, ctx, &mut acc)?;
+        prev_funcs = replay_trace_step(
+            (prev, &prev_funcs),
+            next_state,
+            step,
+            step_idx,
+            interner,
+            ctx,
+            &mut acc,
+        )?;
         prev = next_state;
     }
     if !acc.cur_rc_audited {

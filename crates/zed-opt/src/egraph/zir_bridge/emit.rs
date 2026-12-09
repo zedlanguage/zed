@@ -1,5 +1,6 @@
 //! Post-order [`ExtractedDag`] to canonical α-hashed [`ZirModule`] emitter
-//! with exact bottom-up operand-driven `EdgeFact` type derivation.
+//! and strictly `O(V + E)` multi-function module splicer with exact bottom-up
+//! operand-driven `EdgeFact` type derivation.
 
 #![forbid(unsafe_code)]
 
@@ -8,9 +9,12 @@ use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_zir::hash::{hash_const, hash_prim_op};
 use zed_zir::{
-    ConstVal, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, RegionId, ValueId, ZirModule, ZirType,
-    alpha_hash_module,
+    ConstVal, EdgeFact, FuncId, IdSpan, ModuleBuilder, Node, NodeKind, ParamSpec, PrimOp, RegionId,
+    ValueDef, ValueId, ValueOrigin, ZirModule, ZirType, alpha_hash_module,
 };
+
+use crate::laws::compact::compact_module;
+use crate::laws::index::RewriteBatch;
 
 use super::super::extract::{ExtractedDag, ExtractedId, ExtractedNode};
 use super::super::node::{EAcOp, EBinOp, EUnaryOp};
@@ -20,15 +24,57 @@ use super::{
 };
 
 struct EmitCtx<'a> {
-    b: ModuleBuilder,
+    module: &'a mut ZirModule,
     body: RegionId,
-    params: Vec<ValueId>,
+    params: &'a [ValueId],
     param_types: &'a [ZirType],
     vids: Vec<ValueId>,
     val_tys: Vec<ZirType>,
     hashes: Vec<Digest>,
     interner: &'a Interner,
     sp: Span,
+}
+
+impl EmitCtx<'_> {
+    fn emit_const(&mut self, cv: ConstVal, fact: EdgeFact) -> ValueId {
+        let cid = self.module.consts.push(cv);
+        self.push_node(NodeKind::Const(cid), &[], fact)
+    }
+
+    fn emit_prim(&mut self, op: PrimOp, ins: &[ValueId], fact: EdgeFact) -> ValueId {
+        self.push_node(NodeKind::Prim(op), ins, fact)
+    }
+
+    fn push_node(&mut self, kind: NodeKind, ins: &[ValueId], fact: EdgeFact) -> ValueId {
+        let in_start = u32::try_from(self.module.value_pool.len()).unwrap_or(u32::MAX);
+        self.module.value_pool.extend_from_slice(ins);
+        let inputs = IdSpan::new(in_start, u32::try_from(ins.len()).unwrap_or(u32::MAX));
+        let nid = self.module.nodes.push(Node {
+            kind,
+            inputs,
+            outputs: IdSpan::new(0, 0),
+            region: self.body,
+        });
+        self.module.node_spans.push(self.sp);
+        let vid = self.module.values.push(ValueDef {
+            origin: ValueOrigin::NodeOutput {
+                node: nid,
+                index: 0,
+            },
+            region: self.body,
+            name: None,
+        });
+        self.module.edge_facts.push(fact);
+        let out_start = u32::try_from(self.module.value_pool.len()).unwrap_or(u32::MAX);
+        self.module.value_pool.push(vid);
+        if let Some(node) = self.module.nodes.get_mut(nid) {
+            node.outputs = IdSpan::new(out_start, 1);
+        }
+        if let Some(reg) = self.module.regions.get_mut(self.body) {
+            reg.nodes.push(nid);
+        }
+        vid
+    }
 }
 
 /// Lowers a post-ordered [`ExtractedDag`] strictly iteratively into a canonical
@@ -49,10 +95,102 @@ pub fn emit_extracted_to_zir_module(
         .collect();
     let (fid, body, params) = b.begin_function(fn_name, &specs, false, sp)?;
     b.set_entry(fid);
+    let mut module = b.finish();
+    let root_vid = emit_extracted_into_region(
+        &mut module,
+        body,
+        &params,
+        param_types,
+        result_type,
+        extracted,
+        interner,
+        sp,
+    )?;
+    if let Some(reg) = module.regions.get_mut(body) {
+        reg.results = vec![root_vid];
+    }
+    let digest = alpha_hash_module(&module, interner)?;
+    Ok((module, digest))
+}
 
+/// Splices a batch of verified extracted function bodies into `module` and runs
+/// one `O(V + E)` compaction pass to drop all replaced dead nodes and values.
+pub fn splice_extracted_funcs_into_module(
+    module: &ZirModule,
+    replacements: &[(FuncId, &ExtractedDag)],
+    interner: &Interner,
+) -> Result<ZirModule, ZirBridgeError> {
+    if replacements.is_empty() {
+        return Ok(module.clone());
+    }
+    let mut working = module.clone();
+    let mut subst_pairs: Vec<(ValueId, ValueId)> = Vec::with_capacity(replacements.len());
+    for &(fid, extracted) in replacements {
+        let Some(fdef) = working.funcs.get(fid).copied() else {
+            return Err(ZirBridgeError::InvalidFunction { func: fid });
+        };
+        let Some(reg) = working.regions.get(fdef.body) else {
+            return Err(ZirBridgeError::InvalidFunction { func: fid });
+        };
+        if reg.results.len() != 1 {
+            return Err(ZirBridgeError::InvalidFunction { func: fid });
+        }
+        let params = reg.params.clone();
+        let old_result = reg.results[0];
+        let param_types: Vec<ZirType> = params
+            .iter()
+            .map(|&v| working.edge_facts[v.0 as usize].ty.clone())
+            .collect();
+        let result_type = working.edge_facts[old_result.0 as usize].ty.clone();
+        if let Some(reg_mut) = working.regions.get_mut(fdef.body) {
+            reg_mut.nodes.clear();
+        }
+        let new_root = emit_extracted_into_region(
+            &mut working,
+            fdef.body,
+            &params,
+            &param_types,
+            &result_type,
+            extracted,
+            interner,
+            fdef.span,
+        )?;
+        if let Some(reg_mut) = working.regions.get_mut(fdef.body) {
+            reg_mut.results = vec![new_root];
+        }
+        if old_result != new_root {
+            subst_pairs.push((old_result, new_root));
+        }
+    }
+    let mut batch = RewriteBatch::new(&working, subst_pairs.len().max(1));
+    for (old_v, new_v) in subst_pairs {
+        batch.substitute(old_v, new_v);
+    }
+    match compact_module(&mut working, &mut batch) {
+        Ok(m) => Ok(m),
+        Err(_) => Err(ZirBridgeError::Reconstruct {
+            detail: "compaction failed after e-graph splice",
+        }),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared region emitter threads target module, body, params, types, extracted DAG, interner, and span"
+)]
+fn emit_extracted_into_region(
+    module: &mut ZirModule,
+    body: RegionId,
+    params: &[ValueId],
+    param_types: &[ZirType],
+    result_type: &ZirType,
+    extracted: &ExtractedDag,
+    interner: &Interner,
+    sp: Span,
+) -> Result<ValueId, ZirBridgeError> {
     let cap = extracted.nodes.len();
     let mut ctx = EmitCtx {
-        b,
+        module,
         body,
         params,
         param_types,
@@ -70,20 +208,17 @@ pub fn emit_extracted_to_zir_module(
     }
     let root_vid = lookup_vid(&ctx.vids, extracted.root)?;
     if ctx.val_tys[extracted.root.0 as usize] != *result_type {
-        return Err(ZirBridgeError::UnsupportedNode {
+        return Err(ZirBridgeError::Reconstruct {
             detail: "extracted root type mismatch",
         });
     }
-    ctx.b.set_region_results(ctx.body, &[root_vid])?;
-    let module = ctx.b.finish();
-    let digest = alpha_hash_module(&module, interner)?;
-    Ok((module, digest))
+    Ok(root_vid)
 }
 
 fn lookup_vid(vids: &[ValueId], id: ExtractedId) -> Result<ValueId, ZirBridgeError> {
     vids.get(id.0 as usize)
         .copied()
-        .ok_or(ZirBridgeError::UnsupportedNode {
+        .ok_or(ZirBridgeError::Reconstruct {
             detail: "invalid extracted node id",
         })
 }
@@ -98,7 +233,7 @@ fn emit_extracted_node(
             .params
             .get(idx)
             .copied()
-            .ok_or(ZirBridgeError::UnsupportedNode {
+            .ok_or(ZirBridgeError::Reconstruct {
                 detail: "var index out of bounds",
             })?;
         let mut h = Hasher::new(Domain::Zir);
@@ -110,10 +245,7 @@ fn emit_extracted_node(
         let mut h = Hasher::new(Domain::Zir);
         h.write_tag(0xA2);
         hash_const(&mut h, &cv, ctx.interner);
-        let vid = ctx
-            .b
-            .emit_const(ctx.body, cv, EdgeFact::typed(ty.clone()), ctx.sp)?
-            .1;
+        let vid = ctx.emit_const(cv, EdgeFact::typed(ty.clone()));
         return Ok((vid, ty, h.finish()));
     }
     if let ExtractedNode::AcMulti(op, args) = node {
@@ -131,10 +263,7 @@ fn emit_extracted_node(
         h.write_digest(ctx.hashes[id.0 as usize]);
     }
     let out_ty = derive_prim_output_type(pop, &in_tys, is_ieee)?;
-    let vid = ctx
-        .b
-        .emit_prim(ctx.body, pop, &ins, EdgeFact::typed(out_ty.clone()), ctx.sp)?
-        .1;
+    let vid = ctx.emit_prim(pop, &ins, EdgeFact::typed(out_ty.clone()));
     Ok((vid, out_ty, h.finish()))
 }
 
@@ -160,7 +289,7 @@ fn decode_extracted_prim(
                 EUnaryOp::Not => PrimOp::Not,
                 EUnaryOp::BitNot => PrimOp::BitNot,
                 _ => {
-                    return Err(ZirBridgeError::UnsupportedNode {
+                    return Err(ZirBridgeError::Reconstruct {
                         detail: "unsupported extracted unary op",
                     });
                 }
@@ -177,14 +306,14 @@ fn decode_extracted_prim(
                 (TAG_IEEE_FNEG, 1) => PrimOp::Neg,
                 (TAG_IEEE_FABS, 1) => PrimOp::Abs,
                 _ => {
-                    return Err(ZirBridgeError::UnsupportedNode {
+                    return Err(ZirBridgeError::Reconstruct {
                         detail: "unsupported custom op tag",
                     });
                 }
             };
             Ok((pop, args.clone(), true))
         }
-        _ => Err(ZirBridgeError::UnsupportedNode {
+        _ => Err(ZirBridgeError::Reconstruct {
             detail: "unsupported extracted node",
         }),
     }
@@ -202,7 +331,7 @@ fn derive_prim_output_type(
         {
             return Ok(first.clone());
         }
-        return Err(ZirBridgeError::UnsupportedNode {
+        return Err(ZirBridgeError::Reconstruct {
             detail: "heterogeneous ieee float operands",
         });
     }
@@ -221,7 +350,7 @@ fn derive_prim_output_type(
             PrimOp::Sub | PrimOp::Div | PrimOp::Mod | PrimOp::Pow | PrimOp::Shl | PrimOp::Shr,
             &[ZirType::Int, ZirType::Int],
         ) => Ok(ZirType::Int),
-        _ => Err(ZirBridgeError::UnsupportedNode {
+        _ => Err(ZirBridgeError::Reconstruct {
             detail: "extracted prim operand type mismatch",
         }),
     }
@@ -258,13 +387,13 @@ fn emit_ac_chain(
         EAcOp::And => (PrimOp::And, ZirType::Bool),
         EAcOp::Or => (PrimOp::Or, ZirType::Bool),
         _ => {
-            return Err(ZirBridgeError::UnsupportedNode {
+            return Err(ZirBridgeError::Reconstruct {
                 detail: "unsupported extracted ac op",
             });
         }
     };
     if args.is_empty() {
-        return Err(ZirBridgeError::UnsupportedNode {
+        return Err(ZirBridgeError::Reconstruct {
             detail: "empty ac arg list",
         });
     }
@@ -272,7 +401,7 @@ fn emit_ac_chain(
     for &id in args {
         let vid = lookup_vid(&ctx.vids, id)?;
         if ctx.val_tys[id.0 as usize] != expected_ty {
-            return Err(ZirBridgeError::UnsupportedNode {
+            return Err(ZirBridgeError::Reconstruct {
                 detail: "ac operand type mismatch",
             });
         }
@@ -288,10 +417,7 @@ fn emit_ac_chain(
     let fact = EdgeFact::typed(expected_ty.clone());
     let mut acc = ordered[0].1;
     for &(_, rhs) in &ordered[1..] {
-        acc = ctx
-            .b
-            .emit_prim(ctx.body, pop, &[acc, rhs], fact.clone(), ctx.sp)?
-            .1;
+        acc = ctx.emit_prim(pop, &[acc, rhs], fact.clone());
     }
     Ok((acc, expected_ty, h.finish()))
 }

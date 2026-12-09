@@ -13,7 +13,7 @@ use crate::fold_plan::{FoldCarrier, MonoidOp, MonoidSpec, classify_monoid};
 use crate::fold_plan_zir_map::{carrier_of, monoid_op_of, prim_op_of};
 
 use super::clone::{node_span, set_region_results};
-use super::group_a1::{cert_is_identity, collect_prim_nodes, is_identity_lambda};
+use super::group_a1::{collect_prim_nodes, is_identity_lambda};
 use super::guards::{
     debug_filter_allows, is_pure_total_lambda_val, is_pure_total_node, lambda_arity,
     lambda_body_of, proved_nonzero_int, region_cannot_fail,
@@ -139,9 +139,7 @@ fn is_map_reduce_eligible(
             .get(r_nid)
             .is_some_and(|n| n.region == rid && matches!(n.kind, NodeKind::Prim(PrimOp::Reindex)))
         && idx.remap_of(module, r_nid).is_some_and(|info| {
-            !info.may_collide
-                && r_in.len() == 3
-                && (is_identity_lambda(module, idx, r_in[1]) || cert_is_identity(info))
+            !info.may_collide && r_in.len() == 3 && is_identity_lambda(module, idx, r_in[1])
         })
         && lambda_arity(module, idx, r_in[2]) == Some((1, 1))
         && lambda_body_of(module, idx, r_in[2]).is_some_and(|b| region_cannot_fail(module, idx, b))

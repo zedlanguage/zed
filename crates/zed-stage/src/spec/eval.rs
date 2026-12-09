@@ -398,6 +398,16 @@ impl BodyWalker<'_, '_> {
 
     fn step_expr_tail(&mut self, eid: ExprId, expr: &Expr, in_cs: bool, stack: &mut Vec<WalkStep>) {
         match expr {
+            Expr::Annotated { annots, expr } => {
+                let next_cs = in_cs
+                    || annots
+                        .iter()
+                        .any(|a| self.env.interner.resolve(a.name) == Some("cryptosafe"));
+                stack.push(WalkStep::Expr {
+                    eid: *expr,
+                    in_cs: next_cs,
+                });
+            }
             Expr::WithFacet { base, facet, args } => {
                 record_with_facet(self.env, *facet, args, &mut self.out);
                 let next_cs = in_cs || self.env.interner.resolve(*facet) == Some("cryptosafe");

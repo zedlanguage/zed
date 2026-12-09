@@ -506,7 +506,7 @@ fn guards_linear_and_non_affine_cert_composition_edges() -> TestResult {
 #[test]
 fn additional_refusal_and_guard_coverage() -> TestResult {
     let mut interner = Interner::new();
-    // 1. Identity cert on non-trivial lambda (λx. x + 0) hits cert_is_identity in Laws 1 & 10!
+    // 1. Identity cert on a non-structural lambda (λx. x + 0): Laws 1 & 10 must not trust the cert alone.
     let mut b = ModuleBuilder::new();
     let (fid, root, ps) = b.begin_function(
         interner.intern("cert_id_nontrivial"),
@@ -579,14 +579,14 @@ fn additional_refusal_and_guard_coverage() -> TestResult {
         AlgebraLawId::IdentityReindex,
         &LawConfig::release(),
     )?;
-    assert_eq!(res1.stats.rewrites_applied, 1);
+    assert_eq!(res1.stats.rewrites_applied, 0);
     let res10 = apply_law(
         &res1.module,
         &interner,
         AlgebraLawId::MapReduceFusion,
         &LawConfig::release(),
     )?;
-    assert_eq!(res10.stats.rewrites_applied, 1);
+    assert_eq!(res10.stats.rewrites_applied, 0);
 
     // 2. Float array/union type checks + negative controls for guards (SeqSort key_fn, LoadParam, Theta, non-const Join3, duplicate MapMake key)
     let mut bg = ModuleBuilder::new();

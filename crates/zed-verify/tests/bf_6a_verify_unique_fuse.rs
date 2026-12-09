@@ -118,6 +118,139 @@ fn emit_affine_lambda(
     )
 }
 
+/// Root of the Law 6 case: an affine `Reindex` shifts positions, so it does
+/// not distribute over `ArrayConcat`; a value-only `Discard` predicate does.
+#[derive(Clone, Copy)]
+enum Law6Root {
+    AffineReindex,
+    PositiveDiscard,
+}
+
+/// Emits the root's function value: `x -> x + 1` or `x -> x > 0`.
+fn emit_law6_fn(
+    b: &mut ModuleBuilder,
+    rid: RegionId,
+    root: Law6Root,
+    unique: bool,
+) -> Result<ValueId, Box<dyn Error>> {
+    if let Law6Root::AffineReindex = root {
+        return emit_affine_lambda(b, rid, 1, unique);
+    }
+    let (lr, lp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(f_int())])?;
+    let (_, c) = b.emit_const(lr, ConstVal::Int(Int::zero()), f_int(), sp())?;
+    let (_, res) = b.emit_prim(lr, PrimOp::Gt, &[lp[0], c], f_bool(), sp())?;
+    b.set_region_results(lr, &[res])?;
+    let fact = EdgeFact::typed(ZirType::Function {
+        params: vec![ZirType::Int],
+        results: vec![ZirType::Bool],
+    });
+    Ok(
+        b.emit_lambda(rid, lr, 1, 1, &[], f_alias(fact, unique), sp())?
+            .1,
+    )
+}
+
+/// Emits `root(src, fn_val)` and records its remap.
+fn emit_law6_root(
+    m: &mut ModuleBuilder,
+    rid: RegionId,
+    src: ValueId,
+    fn_val: ValueId,
+    root: Law6Root,
+) -> Result<(zed_zir::NodeId, ValueId), Box<dyn Error>> {
+    let op = match root {
+        Law6Root::AffineReindex => PrimOp::Reindex,
+        Law6Root::PositiveDiscard => PrimOp::Discard,
+    };
+    Ok(m.emit_prim(rid, op, &[src, fn_val], f_arr_int(), sp())?)
+}
+
+fn law6_remap(node: zed_zir::NodeId, root: Law6Root, interner: &Interner) -> NodeRemapInfo {
+    let (op, cert) = match root {
+        Law6Root::AffineReindex => (
+            ZirRemapOp::Reindex {
+                move_kind: RemapMoveKind::Repack,
+                has_val_fn: false,
+            },
+            Some(affine_cert(interner, 1, 1)),
+        ),
+        Law6Root::PositiveDiscard => (ZirRemapOp::Discard { top_down: false }, None),
+    };
+    NodeRemapInfo {
+        node,
+        op,
+        cert,
+        lineage: LineageTransform::Preserve,
+        empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
+        may_collide: false,
+    }
+}
+
+/// Replays a Law 6 certificate from `concat(a, b)` with a shared extra use to
+/// `concat(root(a), root(b))`, once with honest `Shared` after-facts and once
+/// with forged `Unique` ones.
+fn law6_replays(
+    interner: &Interner,
+    f: zed_intern::SymId,
+    ctx: &LawReplayContext,
+    root: Law6Root,
+) -> Result<[Result<(), zed_verify::LawReplayError>; 2], Box<dyn Error>> {
+    let mut bb = ModuleBuilder::new();
+    let unique_arr = ParamSpec::new(f_unique(f_arr_int()));
+    let (bf, br, bps) = bb.begin_function(f, &[unique_arr.clone(), unique_arr], true, sp())?;
+    bb.set_entry(bf);
+    let (un, u) = bb.emit_prim(
+        br,
+        PrimOp::ArrayConcat,
+        &[bps[0], bps[1]],
+        f_arr_int(),
+        sp(),
+    )?;
+    let (_, el) = bb.emit_prim(br, PrimOp::ArrayLen, &[u], f_int(), sp())?;
+    let lam = emit_law6_fn(&mut bb, br, root, true)?;
+    let (rn, r) = emit_law6_root(&mut bb, br, u, lam, root)?;
+    let (_, rl) = bb.emit_prim(br, PrimOp::ArrayLen, &[r], f_int(), sp())?;
+    let (_, sum) = bb.emit_prim(br, PrimOp::Add, &[el, rl], f_int(), sp())?;
+    bb.set_region_results(br, &[sum])?;
+    let mut before = bb.finish();
+    before.remaps.push(law6_remap(rn, root, interner));
+
+    let build_after = |keep_unique: bool| -> Result<ZirModule, Box<dyn Error>> {
+        let mut ab = ModuleBuilder::new();
+        let arr = ParamSpec::new(f_alias(f_arr_int(), keep_unique));
+        let (af, ar, aps) = ab.begin_function(f, &[arr.clone(), arr], true, sp())?;
+        ab.set_entry(af);
+        let (_, au) = ab.emit_prim(
+            ar,
+            PrimOp::ArrayConcat,
+            &[aps[0], aps[1]],
+            f_arr_int(),
+            sp(),
+        )?;
+        let (_, ael) = ab.emit_prim(ar, PrimOp::ArrayLen, &[au], f_int(), sp())?;
+        let alam = emit_law6_fn(&mut ab, ar, root, keep_unique)?;
+        let (ra_n, ra) = emit_law6_root(&mut ab, ar, aps[0], alam, root)?;
+        let (rb_n, rb) = emit_law6_root(&mut ab, ar, aps[1], alam, root)?;
+        let (_, merged) = ab.emit_prim(ar, PrimOp::ArrayConcat, &[ra, rb], f_arr_int(), sp())?;
+        let (_, arl) = ab.emit_prim(ar, PrimOp::ArrayLen, &[merged], f_int(), sp())?;
+        let (_, asum) = ab.emit_prim(ar, PrimOp::Add, &[ael, arl], f_int(), sp())?;
+        ab.set_region_results(ar, &[asum])?;
+        let mut am = ab.finish();
+        for node in [ra_n, rb_n] {
+            am.remaps.push(law6_remap(node, root, interner));
+        }
+        Ok(am)
+    };
+    let mut out = Vec::new();
+    for keep_unique in [false, true] {
+        let after = build_after(keep_unique)?;
+        let law = AlgebraLawId::DisjointUnionDistribution;
+        let cert = make_law_cert(&before, &after, interner, vec![un.0, rn.0], law)?;
+        out.push(replay_law_cert(&before, &after, &cert, interner, ctx).map(|_| ()));
+    }
+    Ok(out.try_into().map_err(|_| "two replays")?)
+}
+
 #[test]
 fn r3_21_verify_laws_6_9_12_22_unique_downgrade_honest_ok_and_forged_unique_err() -> TestRes {
     let mut interner = Interner::new();
@@ -125,113 +258,22 @@ fn r3_21_verify_laws_6_9_12_22_unique_downgrade_honest_ok_and_forged_unique_err(
     let ctx = LawReplayContext::strict();
 
     // (a) Law 6 (`DisjointUnionDistribution`): duplicated lambda & inputs downgraded to Shared.
-    {
-        let mut bb = ModuleBuilder::new();
-        let (bf, br, bps) = bb.begin_function(
-            f,
-            &[
-                ParamSpec::new(f_unique(f_arr_int())),
-                ParamSpec::new(f_unique(f_arr_int())),
-            ],
-            true,
-            sp(),
-        )?;
-        bb.set_entry(bf);
-        let (un, u) = bb.emit_prim(
-            br,
-            PrimOp::ArrayConcat,
-            &[bps[0], bps[1]],
-            f_arr_int(),
-            sp(),
-        )?;
-        let (_, el) = bb.emit_prim(br, PrimOp::ArrayLen, &[u], f_int(), sp())?;
-        let lam = emit_affine_lambda(&mut bb, br, 1, true)?;
-        let (rn, r) = bb.emit_prim(br, PrimOp::Reindex, &[u, lam], f_arr_int(), sp())?;
-        let (_, rl) = bb.emit_prim(br, PrimOp::ArrayLen, &[r], f_int(), sp())?;
-        let (_, sum) = bb.emit_prim(br, PrimOp::Add, &[el, rl], f_int(), sp())?;
-        bb.set_region_results(br, &[sum])?;
-        let mut before = bb.finish();
-        before.remaps.push(NodeRemapInfo {
-            node: rn,
-            op: ZirRemapOp::Reindex {
-                move_kind: RemapMoveKind::Repack,
-                has_val_fn: false,
-            },
-            cert: Some(affine_cert(&interner, 1, 1)),
-            lineage: LineageTransform::Preserve,
-            empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
-            may_collide: false,
-        });
-
-        let build_after = |keep_unique: bool| -> Result<ZirModule, Box<dyn Error>> {
-            let mut ab = ModuleBuilder::new();
-            let (af, ar, aps) = ab.begin_function(
-                f,
-                &[
-                    ParamSpec::new(f_alias(f_arr_int(), keep_unique)),
-                    ParamSpec::new(f_alias(f_arr_int(), keep_unique)),
-                ],
-                true,
-                sp(),
-            )?;
-            ab.set_entry(af);
-            let (_, au) = ab.emit_prim(
-                ar,
-                PrimOp::ArrayConcat,
-                &[aps[0], aps[1]],
-                f_arr_int(),
-                sp(),
-            )?;
-            let (_, ael) = ab.emit_prim(ar, PrimOp::ArrayLen, &[au], f_int(), sp())?;
-            let alam = emit_affine_lambda(&mut ab, ar, 1, keep_unique)?;
-            let (ra_n, ra) =
-                ab.emit_prim(ar, PrimOp::Reindex, &[aps[0], alam], f_arr_int(), sp())?;
-            let (rb_n, rb) =
-                ab.emit_prim(ar, PrimOp::Reindex, &[aps[1], alam], f_arr_int(), sp())?;
-            let (_, merged) =
-                ab.emit_prim(ar, PrimOp::ArrayConcat, &[ra, rb], f_arr_int(), sp())?;
-            let (_, arl) = ab.emit_prim(ar, PrimOp::ArrayLen, &[merged], f_int(), sp())?;
-            let (_, asum) = ab.emit_prim(ar, PrimOp::Add, &[ael, arl], f_int(), sp())?;
-            ab.set_region_results(ar, &[asum])?;
-            let mut am = ab.finish();
-            for node in [ra_n, rb_n] {
-                am.remaps.push(NodeRemapInfo {
-                    node,
-                    op: ZirRemapOp::Reindex {
-                        move_kind: RemapMoveKind::Repack,
-                        has_val_fn: false,
-                    },
-                    cert: Some(affine_cert(&interner, 1, 1)),
-                    lineage: LineageTransform::Preserve,
-                    empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
-                    may_collide: false,
-                });
-            }
-            Ok(am)
-        };
-        let after_ok = build_after(false)?;
-        let cert_ok = make_law_cert(
-            &before,
-            &after_ok,
-            &interner,
-            vec![un.0, rn.0],
-            AlgebraLawId::DisjointUnionDistribution,
-        )?;
-        replay_law_cert(&before, &after_ok, &cert_ok, &interner, &ctx)?;
-
-        let after_forged = build_after(true)?;
-        let cert_bad = make_law_cert(
-            &before,
-            &after_forged,
-            &interner,
-            vec![un.0, rn.0],
-            AlgebraLawId::DisjointUnionDistribution,
-        )?;
-        assert!(
-            replay_law_cert(&before, &after_forged, &cert_bad, &interner, &ctx).is_err(),
-            "Law 6 forged Unique after must be rejected"
-        );
-    }
+    let [honest, forged] = law6_replays(&interner, f, &ctx, Law6Root::PositiveDiscard)?;
+    honest?;
+    assert!(
+        forged.is_err(),
+        "Law 6 forged Unique after must be rejected"
+    );
+    // An affine reindex over a concatenation is position-dependent: replay
+    // rejects even the honest certificate.
+    let [honest, _] = law6_replays(&interner, f, &ctx, Law6Root::AffineReindex)?;
+    assert!(
+        matches!(
+            honest,
+            Err(zed_verify::LawReplayError::SideConditionFailed { .. })
+        ),
+        "{honest:?}"
+    );
 
     // (b) Law 9 (`FoldDisjointUnion`): canonical Gamma+Theta array fold downgrades Unique init/inputs to Shared.
     {

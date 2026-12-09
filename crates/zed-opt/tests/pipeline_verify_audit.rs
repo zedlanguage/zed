@@ -273,12 +273,12 @@ fn end_to_end_real_optimize_laws_fuse_all_5_builders_and_optimize_module() -> Te
     {
         let mut b = ModuleBuilder::new();
         let (fid, rid, ps) =
-            b.begin_function(main_sym, &[ParamSpec::new(f_arr_int())], true, sp())?;
+            b.begin_function(main_sym, &[ParamSpec::new(f_map_int())], true, sp())?;
         b.set_entry(fid);
         let (lb, lp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(f_int())])?;
         b.set_region_results(lb, &[lp[0]])?;
         let (_, id_lam) = b.emit_lambda(rid, lb, 1, 1, &[], EdgeFact::default(), sp())?;
-        let (rn, r_out) = b.emit_prim(rid, PrimOp::Reindex, &[ps[0], id_lam], f_arr_int(), sp())?;
+        let (rn, r_out) = b.emit_prim(rid, PrimOp::Reindex, &[ps[0], id_lam], f_map_int(), sp())?;
         let (_, c4) = b.emit_const(rid, ConstVal::Int(Int::from(4)), f_int(), sp())?;
         let (_, c2) = b.emit_const(rid, ConstVal::Int(Int::from(2)), f_int(), sp())?;
         let _ = b.emit_prim(rid, PrimOp::Div, &[c4, c2], f_int(), sp())?;
@@ -549,19 +549,23 @@ fn end_to_end_real_optimize_laws_fuse_all_5_builders_and_optimize_module() -> Te
     // 3. Real zed_opt::optimize_module (combined Law + Fusion pipeline!)
     {
         let mut b = ModuleBuilder::new();
-        let (fid, rid, ps) =
-            b.begin_function(main_sym, &[ParamSpec::new(f_arr_int())], true, sp())?;
+        let (fid, rid, ps) = b.begin_function(
+            main_sym,
+            &[ParamSpec::new(f_map_int()), ParamSpec::new(f_arr_int())],
+            true,
+            sp(),
+        )?;
         b.set_entry(fid);
         let (lb, lp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(f_int())])?;
         b.set_region_results(lb, &[lp[0]])?;
         let (_, id_lam) = b.emit_lambda(rid, lb, 1, 1, &[], EdgeFact::default(), sp())?;
-        let (rn, r_out) = b.emit_prim(rid, PrimOp::Reindex, &[ps[0], id_lam], f_arr_int(), sp())?;
-        let mapped = emit_map_loop(&mut b, rid, r_out, 2)?;
+        let (rn, r_out) = b.emit_prim(rid, PrimOp::Reindex, &[ps[0], id_lam], f_map_int(), sp())?;
+        let mapped = emit_map_loop(&mut b, rid, ps[1], 2)?;
         let sum = emit_sum_loop(&mut b, rid, mapped, PrimOp::Add)?;
         let (_, c10) = b.emit_const(rid, ConstVal::Int(Int::from(10)), f_int(), sp())?;
         let (_, c5) = b.emit_const(rid, ConstVal::Int(Int::from(5)), f_int(), sp())?;
         let _ = b.emit_prim(rid, PrimOp::Div, &[c10, c5], f_int(), sp())?;
-        b.set_region_results(rid, &[sum])?;
+        b.set_region_results(rid, &[r_out, sum])?;
         let mut before = b.finish();
         before.remaps.push(NodeRemapInfo {
             node: rn,

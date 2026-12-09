@@ -153,6 +153,9 @@ fn route_step(
         | Step::FinishIndex { .. }
         | Step::FinishFacet { .. }
         | Step::PopDiscard => step_finish_op(env, inputs, step, vals),
+        Step::AfterReduceLhs { .. } | Step::FinishReduce { .. } => {
+            crate::ops_reduce::step_reduce(env, inputs, step, work, vals);
+        }
         Step::EnterBlock { .. }
         | Step::ExecStmt(_)
         | Step::FinishBindStmt { .. }
@@ -351,29 +354,8 @@ fn enter_op_or_coll(
             work.push(Step::FinishUnary { id, op: *op, span });
             push_synth_rev(&[*operand], work);
         }
-        Expr::Binary {
-            op: op @ (zed_syntax::ast::BinOp::And | zed_syntax::ast::BinOp::Or),
-            lhs,
-            rhs,
-        } => {
-            work.push(Step::AfterShortCircuitLhs {
-                id,
-                op: *op,
-                lhs: *lhs,
-                rhs: *rhs,
-                span,
-            });
-            push_synth_rev(&[*lhs], work);
-        }
         Expr::Binary { op, lhs, rhs } => {
-            let rhs_span = inputs.ast.expr_span(*rhs).unwrap_or(span);
-            work.push(Step::FinishBinary {
-                id,
-                op: *op,
-                rhs_span,
-                span,
-            });
-            push_synth_rev(&[*lhs, *rhs], work);
+            crate::ops_reduce::enter_binary_expr(inputs, id, *op, (*lhs, *rhs), span, work);
         }
         Expr::Is {
             expr: target,

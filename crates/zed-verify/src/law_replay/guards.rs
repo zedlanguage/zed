@@ -7,7 +7,7 @@ use zed_ds::Id;
 use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_zir::{
-    ApplyTarget, ConstVal, NodeId, NodeKind, NodeRemapInfo, PrimOp, RegionId, ValueId,
+    ApplyTarget, ConstVal, NodeId, NodeKind, PrimOp, RegionId, ValueId,
     ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirEdgeInvertibility, ZirInjectivityCert,
     ZirModule, ZirType, ZirWitnessDetail, alpha_hash_cert,
 };
@@ -219,13 +219,6 @@ pub(crate) fn is_identity_lambda(module: &ZirModule, idx: &ReplayIndex, val: Val
         })
 }
 
-/// Returns `true` iff `info` carries an explicit [`ZirWitnessDetail::Identity`] certificate.
-pub(crate) fn cert_is_identity(info: &NodeRemapInfo) -> bool {
-    info.cert
-        .as_ref()
-        .is_some_and(|c| matches!(c.detail, ZirWitnessDetail::Identity))
-}
-
 /// Returns `true` iff `nid` is pure and guaranteed not to fail or touch ports (`O(deg)`).
 pub(crate) fn is_pure_total_node(module: &ZirModule, idx: &ReplayIndex, nid: NodeId) -> bool {
     node_pure_total_with_table(module, idx, nid, &idx.purity.region_pure_total)
@@ -274,7 +267,61 @@ pub(crate) fn is_bool_selector_lambda(module: &ZirModule, idx: &ReplayIndex, val
             .is_some_and(|f| matches!(f.ty, ZirType::Bool))
 }
 
-/// Enforces ALL 10 hard failure-bubbling boundaries of `design/03-02 §2.6` (Law 16).
+/// Mirrors `zed-opt` Law 1: `PrimOp::Reindex` always produces a `Map` (`PMap`)
+/// runtime value, so eliding `reindex(src, k -> k)` requires `src` and `out`
+/// to agree on identical `ZirType::Map(K, V)` representation.
+pub(crate) fn reindex_identity_preserves_repr(
+    module: &ZirModule,
+    idx: &ReplayIndex,
+    src: ValueId,
+    out: ValueId,
+) -> bool {
+    let prod_kind = idx
+        .producer(src)
+        .and_then(|p| module.nodes.get(p))
+        .map(|n| n.kind);
+    match (
+        module.edge_fact(src).map(|f| &f.ty),
+        module.edge_fact(out).map(|f| &f.ty),
+    ) {
+        (Some(ZirType::Map(k1, v1)), Some(ZirType::Map(k2, v2))) if k1 == k2 && v1 == v2 => {
+            !matches!(
+                prod_kind,
+                Some(NodeKind::Prim(
+                    PrimOp::ArrayMake
+                        | PrimOp::ArrayPush
+                        | PrimOp::ArraySet
+                        | PrimOp::ArrayConcat
+                        | PrimOp::ArraySlice
+                        | PrimOp::SeqMake
+                        | PrimOp::SeqConcat
+                        | PrimOp::SeqSlice
+                        | PrimOp::SeqSliceByKey
+                        | PrimOp::SeqSort
+                        | PrimOp::SeqChunkBy
+                        | PrimOp::SeqOrderedValues
+                        | PrimOp::SetMake
+                        | PrimOp::SetInsert
+                        | PrimOp::SetRemove
+                        | PrimOp::SetUnion
+                        | PrimOp::SetInter
+                        | PrimOp::SetDiff
+                        | PrimOp::RangeMake { .. }
+                        | PrimOp::RangeMakeOpen
+                        | PrimOp::RangeSlice
+                ))
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Enforces the hard failure-bubbling boundaries of `design/03-02 §2.6` (Law 16).
+///
+/// A failure atom bubbles only through an `Apply` whose parameter rejects
+/// atoms or through a scalar primitive the kernel evaluates strictly in every
+/// operand ([`prim_strict_in_atoms`]); every other node is a boundary, since
+/// collection primitives accept atoms as keys and elements.
 pub(crate) fn is_hard_bubbling_boundary(
     module: &ZirModule,
     idx: &ReplayIndex,
@@ -282,45 +329,37 @@ pub(crate) fn is_hard_bubbling_boundary(
     input_idx: usize,
 ) -> bool {
     module.nodes.get(nid).is_none_or(|node| match node.kind {
-        NodeKind::ElseHandle { .. }
-        | NodeKind::Gamma { .. }
-        | NodeKind::ParBool { .. }
-        | NodeKind::ParFork { .. }
-        | NodeKind::DagSchedule { .. }
-        | NodeKind::Lambda { .. }
-        | NodeKind::Theta { .. }
-        | NodeKind::PortCall { .. }
-        | NodeKind::Return
-        | NodeKind::Const(_)
-        | NodeKind::LoadParam { .. } => true,
         NodeKind::Apply { target } => apply_param_admits_atom(module, idx, nid, target, input_idx),
-        NodeKind::Prim(op) => matches!(
-            op,
-            PrimOp::AtomIs(_)
-                | PrimOp::IsAnyAtom
-                | PrimOp::AtomTag
-                | PrimOp::AtomPayload
-                | PrimOp::AtomWrap(_)
-                | PrimOp::Eq
-                | PrimOp::Ne
-                | PrimOp::TupleMake
-                | PrimOp::RecordMake
-                | PrimOp::RecordWith(_)
-                | PrimOp::ArrayMake
-                | PrimOp::ArrayPush
-                | PrimOp::ArraySet
-                | PrimOp::MapMake
-                | PrimOp::MapSet
-                | PrimOp::SetMake
-                | PrimOp::SetInsert
-                | PrimOp::SeqMake
-                | PrimOp::BytesMake
-                | PrimOp::RangeMake { .. }
-                | PrimOp::RangeMakeOpen
-                | PrimOp::And
-                | PrimOp::Or
-        ),
+        NodeKind::Prim(op) => !prim_strict_in_atoms(op),
+        _ => true,
     })
+}
+
+/// Scalar primitives that return an atom operand unchanged in every operand
+/// position (the kernel's unary and binary scalar evaluators).
+const fn prim_strict_in_atoms(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::Add
+            | PrimOp::Sub
+            | PrimOp::Mul
+            | PrimOp::Div
+            | PrimOp::Mod
+            | PrimOp::Pow
+            | PrimOp::Neg
+            | PrimOp::Abs
+            | PrimOp::Not
+            | PrimOp::Lt
+            | PrimOp::Le
+            | PrimOp::Gt
+            | PrimOp::Ge
+            | PrimOp::BitAnd
+            | PrimOp::BitOr
+            | PrimOp::BitXor
+            | PrimOp::BitNot
+            | PrimOp::TupleGet(_)
+            | PrimOp::StrLen
+    )
 }
 
 fn apply_param_admits_atom(

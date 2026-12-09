@@ -15,8 +15,8 @@ use zed_codegen::{
     eval_parallel_patch_ref, exec_parallel_patch_jit,
 };
 use zed_driver::{
-    CompileConfig, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig, compile_source, run_zir_jit,
-    verify_differential,
+    CompileConfig, MAX_STANDALONE_AOT_BYTES, MiddleEndLevel, OracleConfig, RunConfig,
+    compile_source, run_zir_jit, verify_differential,
 };
 use zed_intern::Interner;
 use zed_opt::{
@@ -586,7 +586,9 @@ fn corpus27_three_parent_chain_spellings_converge_to_byte_identical_optimized_zi
         let src = format!("{helper}\nwalk(par: Vec(int), v: int) -> int = {body};\n{entry}\n");
         assert_4way_parity(&format!("r4_c27_conv_{label}"), &src, want_canon)?;
 
-        let unit = compile_source("case.zed", &src, CompileConfig::default())?;
+        // This test runs its own R4 pipeline, so it starts from the residual
+        // the middle end has not optimized.
+        let unit = compile_source("case.zed", &src, CompileConfig::at(MiddleEndLevel::Off))?;
         assert!(
             !unit.has_errors(),
             "{label}: {}",
@@ -725,7 +727,11 @@ fn corpus27_three_parent_chain_spellings_converge_to_byte_identical_optimized_zi
         &combined_src,
         "tuple:(int:5,int:5,int:5,int:5,int:5)",
     )?;
-    let cu = compile_source("combined.zed", &combined_src, CompileConfig::default())?;
+    let cu = compile_source(
+        "combined.zed",
+        &combined_src,
+        CompileConfig::at(MiddleEndLevel::Off),
+    )?;
     let c_res = &cu.residual().ok_or("missing residual")?.residual_module;
     let c_opt = optimize_r4_converged(
         c_res,
@@ -752,7 +758,7 @@ up(par: Vec(int), v: int) -> int = if v <= 0 { 0 } else { par[v - 1] else #outOf
 walk(par: Vec(int), v: int) -> int = { local p = up(par, v); if p == v { v } else { walk(par, p) } };
 main() -> int = walk([0, 0, 1, 2, 1, 5, 5, 6, 7], 3);
 "#;
-    let du = compile_source("case.zed", diff_src, CompileConfig::default())?;
+    let du = compile_source("case.zed", diff_src, CompileConfig::at(MiddleEndLevel::Off))?;
     let d_opt = optimize_r4_converged(
         &du.residual().ok_or("missing residual")?.residual_module,
         &du.interner,
@@ -773,7 +779,11 @@ walk(par: Vec(int), v: int) -> int = loop t { while t < par.len; initial cur = v
 main() -> int = walk([0, 1, 2], 10);
 "#;
     assert_4way_parity("r4_c27_neg_nonparent", non_parent_src, "int:13")?;
-    let nu = compile_source("neg.zed", non_parent_src, CompileConfig::default())?;
+    let nu = compile_source(
+        "neg.zed",
+        non_parent_src,
+        CompileConfig::at(MiddleEndLevel::Off),
+    )?;
     let n_res = &nu.residual().ok_or("missing residual")?.residual_module;
     let n_conv = converge_module(n_res, &nu.interner, &ConvergeConfig::release())?;
     assert_eq!(

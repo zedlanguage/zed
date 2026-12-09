@@ -35,17 +35,20 @@ pub use self::error::FuseCheckError;
 pub(crate) use self::unique_alias::downgrade_shared_container_aliases;
 pub use self::unique_alias::find_multi_use_unique_values;
 
+use zed_ds::DenseMap;
 use zed_hash::Digest;
 use zed_intern::Interner;
-use zed_zir::{ZirModule, alpha_hash_module, validate_module};
+use zed_zir::{
+    FuncId, ZirModule, alpha_hash_module, alpha_hash_module_with_funcs, validate_module,
+};
 
 use crate::Grade;
 use crate::cert::{BuilderKind, FusionCert, RewriteStep, StepJustification, VerifyCert};
 use crate::cert_validate::validate_verify_cert;
 
 use self::audit::{
-    audit_after_module, audit_rc_module, check_function_signatures, check_no_multi_use_unique,
-    validate_fusion_step_sets,
+    audit_after_module, audit_rc_module, check_export_bindings, check_function_signatures,
+    check_no_multi_use_unique, validate_fusion_step_sets,
 };
 use self::replay::replay_fusion_step;
 
@@ -122,11 +125,21 @@ pub fn verify_fusion_step(
     if alpha_hash_module(before, interner)? != step.before {
         return Err(FuseCheckError::BeforeHashMismatch);
     }
-    let after_hash = alpha_hash_module(after, interner)?;
+    let (after_hash, after_funcs) = alpha_hash_module_with_funcs(after, interner)?;
     if after_hash != step.after {
         return Err(FuseCheckError::AfterHashMismatch);
     }
-    verify_step_body(before, after, after_hash, fusion, 0, interner, ctx, true)
+    verify_step_body(
+        before,
+        after,
+        after_hash,
+        &after_funcs,
+        fusion,
+        0,
+        interner,
+        ctx,
+        true,
+    )
 }
 
 /// Independently validates and verifies a single-step or multi-step fusion
@@ -146,16 +159,17 @@ pub fn verify_fusion_cert(
     validate_module(before)?;
     validate_module(after)?;
 
-    if alpha_hash_module(before, interner)? != cert.initial {
+    let (before_hash, before_funcs) = alpha_hash_module_with_funcs(before, interner)?;
+    if before_hash != cert.initial {
         return Err(FuseCheckError::InitialHashMismatch);
     }
-    let after_hash = alpha_hash_module(after, interner)?;
+    let (after_hash, after_funcs) = alpha_hash_module_with_funcs(after, interner)?;
     if after_hash != cert.final_addr {
         return Err(FuseCheckError::FinalHashMismatch);
     }
     audit_rc_module(before, false)?;
     if cert.steps.is_empty() {
-        check_function_signatures(before, after)?;
+        check_export_bindings(before, after, &before_funcs, &after_funcs, interner)?;
         audit_rc_module(after, true)?;
         return Ok(Vec::new());
     }
@@ -172,6 +186,7 @@ pub fn verify_fusion_cert(
                 step_before,
                 after,
                 after_hash,
+                &after_funcs,
                 fusion,
                 step_idx,
                 interner,
@@ -225,12 +240,20 @@ pub fn verify_fusion_trace(
         validate_module(next_state)?;
         let fusion = extract_fusion_cert(step, step_idx)?;
         validate_fusion_step_sets(prev, step, fusion)?;
-        let next_hash = alpha_hash_module(next_state, interner)?;
+        let (next_hash, next_funcs) = alpha_hash_module_with_funcs(next_state, interner)?;
         if next_hash != step.after {
             return Err(FuseCheckError::AfterHashMismatch);
         }
         let rep = verify_step_body(
-            prev, next_state, next_hash, fusion, step_idx, interner, ctx, false,
+            prev,
+            next_state,
+            next_hash,
+            &next_funcs,
+            fusion,
+            step_idx,
+            interner,
+            ctx,
+            false,
         )?;
         reports.push(rep);
         prev = next_state;
@@ -256,6 +279,7 @@ fn verify_step_body(
     before: &ZirModule,
     after: &ZirModule,
     after_hash: Digest,
+    after_funcs: &DenseMap<FuncId, Digest>,
     fusion: &FusionCert,
     step_idx: usize,
     interner: &Interner,
@@ -270,7 +294,14 @@ fn verify_step_body(
 
     let replayed = replay_fusion_step(before, fusion, interner, ctx, step_idx)?;
     audit_after_module(
-        before, after, fusion, &replayed, step_idx, after_hash, interner,
+        before,
+        after,
+        fusion,
+        &replayed,
+        step_idx,
+        after_hash,
+        Some(after_funcs),
+        interner,
     )?;
 
     Ok(FusionAuditReport {
@@ -309,6 +340,7 @@ fn replay_intermediate_step(
         &replayed,
         step_idx,
         replayed_hash,
+        None,
         interner,
     )?;
     let report = FusionAuditReport {
@@ -331,11 +363,14 @@ pub(crate) fn check_unique_aliases_only(module: &ZirModule) -> Result<(), FuseCh
     check_no_multi_use_unique(module)
 }
 
-pub(crate) fn check_signatures_only(
-    before: &ZirModule,
+pub(crate) fn check_export_bindings_only(
+    expected: &ZirModule,
     after: &ZirModule,
+    expected_funcs: &DenseMap<FuncId, Digest>,
+    after_funcs: &DenseMap<FuncId, Digest>,
+    interner: &Interner,
 ) -> Result<(), FuseCheckError> {
-    check_function_signatures(before, after)
+    check_export_bindings(expected, after, expected_funcs, after_funcs, interner)
 }
 
 #[expect(
@@ -346,6 +381,7 @@ pub(crate) fn verify_single_fusion_final(
     before: &ZirModule,
     after: &ZirModule,
     after_hash: Digest,
+    after_funcs: &DenseMap<FuncId, Digest>,
     step: &RewriteStep,
     fusion: &FusionCert,
     step_idx: usize,
@@ -358,6 +394,7 @@ pub(crate) fn verify_single_fusion_final(
         before,
         after,
         after_hash,
+        after_funcs,
         fusion,
         step_idx,
         interner,

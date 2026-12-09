@@ -35,7 +35,11 @@ impl IncrementalReplayState {
         interner: &Interner,
     ) -> Result<(), LawReplayError> {
         flatten_substitutions(&mut batch.subst);
-        if !self.has_any_unique_conflict {
+        let rewrites_keypath = batch
+            .subst_order
+            .iter()
+            .any(|(old_v, _)| self.keypath_deps.contains(old_v));
+        if !self.has_any_unique_conflict && !rewrites_keypath {
             if let Some(touched_rids) = self.eligible_tier1(&batch) {
                 return self.commit_tier1(batch, &touched_rids, step_idx, interner);
             }
@@ -60,6 +64,7 @@ impl IncrementalReplayState {
             return None;
         }
         let mut touched_rids: Vec<RegionId> = Vec::new();
+        let mut seen_rids: FxHashSet<RegionId> = FxHashSet::default();
         let fallback_fact = zed_zir::EdgeFact::unknown();
         for &nid in &batch.emitted_nodes {
             let node = self.module.nodes.get(nid)?;
@@ -72,18 +77,18 @@ impl IncrementalReplayState {
                     return None;
                 }
             }
-            self.record_tier1_rid(node.region, &mut touched_rids)?;
+            self.record_tier1_rid(node.region, &mut seen_rids, &mut touched_rids)?;
         }
         for &nid in &batch.dead_order {
             let node = self.module.nodes.get(nid)?;
             if has_child_regions(&self.module, nid) || is_order_sensitive(&self.module, nid) {
                 return None;
             }
-            self.record_tier1_rid(node.region, &mut touched_rids)?;
+            self.record_tier1_rid(node.region, &mut seen_rids, &mut touched_rids)?;
         }
         for &(old_v, _) in &batch.subst_order {
             let def_rid = self.module.values.get(old_v)?.region;
-            self.record_tier1_rid(def_rid, &mut touched_rids)?;
+            self.record_tier1_rid(def_rid, &mut seen_rids, &mut touched_rids)?;
         }
         Some(touched_rids)
     }
@@ -148,7 +153,12 @@ impl IncrementalReplayState {
             .is_some_and(|rids| rids.iter().any(|&rid| Some(rid) != rv_reg))
     }
 
-    fn record_tier1_rid(&self, rid: RegionId, out: &mut Vec<RegionId>) -> Option<()> {
+    fn record_tier1_rid(
+        &self,
+        rid: RegionId,
+        seen: &mut FxHashSet<RegionId>,
+        out: &mut Vec<RegionId>,
+    ) -> Option<()> {
         if !self
             .module
             .regions
@@ -161,7 +171,7 @@ impl IncrementalReplayState {
         if !self.func_tier1_ok[fid.index()] {
             return None;
         }
-        if !out.contains(&rid) {
+        if seen.insert(rid) {
             out.push(rid);
         }
         Some(())
@@ -196,9 +206,10 @@ impl IncrementalReplayState {
             }
         }
         let mut funcs = Vec::new();
+        let mut seen_funcs: FxHashSet<FuncId> = FxHashSet::default();
         let mut add_rid = |rid: RegionId| -> Option<()> {
             let fid = self.region_owner_func.get(rid.index()).copied().flatten()?;
-            if !funcs.contains(&fid) {
+            if seen_funcs.insert(fid) {
                 funcs.push(fid);
             }
             Some(())

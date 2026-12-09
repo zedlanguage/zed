@@ -43,10 +43,12 @@ pub struct PackageConfig {
     pub stage_limits: StageLimits,
     /// When `true`, requires every reachable import and lockfile entry to be pinned and valid.
     pub verify_pins: bool,
-    /// Capability grant enforcement policy across loaded units.
+    /// Capability grant enforcement policy across loaded units (`AllNonPrelude` by default).
     pub grant_policy: GrantPolicy,
     /// Surface syntax mode (`Legacy` by default, or `DotAssign`).
     pub syntax_mode: SyntaxMode,
+    /// Middle-end optimization level for the linked unit (`Release` by default).
+    pub middle_end: crate::MiddleEndLevel,
 }
 
 impl Default for PackageConfig {
@@ -57,6 +59,7 @@ impl Default for PackageConfig {
             verify_pins: false,
             grant_policy: GrantPolicy::AllNonPrelude,
             syntax_mode: SyntaxMode::Legacy,
+            middle_end: crate::MiddleEndLevel::default(),
         }
     }
 }

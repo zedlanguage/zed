@@ -4,13 +4,13 @@
 
 use std::collections::BTreeMap;
 
-use zed_ds::Id;
-use zed_hash::{Digest, FxHashMap};
+use zed_ds::{DenseMap, Id};
+use zed_hash::{Digest, FxHashMap, FxHashSet};
 use zed_intern::Interner;
 use zed_zir::hash::FuncDigestTrie;
 use zed_zir::{
     AliasClass, FuncId, NodeId, RegionId, ValueId, ZirModule, alpha_hash_func, alpha_hash_module,
-    validate_module,
+    alpha_hash_module_with_funcs, validate_module,
 };
 
 use crate::cert::{DomainFactKind, LinearWitness, RewriteStep};
@@ -48,6 +48,9 @@ pub(crate) struct IncrementalReplayState {
     pub(super) func_trie: FuncDigestTrie,
     pub(super) func_has_calls: Vec<bool>,
     pub(super) has_any_unique_conflict: bool,
+    /// Values a keypath reads as `source` or dynamic key. In-place edits never
+    /// rewrite keypaths, so substituting one of these needs a Tier-3 commit.
+    pub(super) keypath_deps: FxHashSet<ValueId>,
     pub(super) func_tier1_ok: Vec<bool>,
     pub(super) all_func_digests_valid: bool,
     pub(super) region_digests: Vec<Option<Digest>>,
@@ -91,6 +94,18 @@ impl IncrementalReplayState {
         let f_len = module.funcs.len();
         let has_any_unique_conflict =
             !crate::fuse_check::find_multi_use_unique_values(&module).is_empty();
+        let keypath_deps = module
+            .keypaths
+            .iter()
+            .flat_map(|kp| {
+                kp.source.into_iter().chain(
+                    kp.keypath
+                        .as_slice()
+                        .iter()
+                        .filter_map(|s| s.dynamic_value()),
+                )
+            })
+            .collect();
 
         let mut state = Self {
             module,
@@ -107,6 +122,7 @@ impl IncrementalReplayState {
             func_trie: FuncDigestTrie::new(),
             func_has_calls,
             has_any_unique_conflict,
+            keypath_deps,
             func_tier1_ok: vec![false; f_len],
             all_func_digests_valid: false,
             region_digests: vec![None; r_len],
@@ -375,6 +391,47 @@ impl IncrementalReplayState {
             });
         }
         Ok(())
+    }
+
+    /// Finalizes deferred-digest replay and returns per-function digests for
+    /// export-identity binding without redundant re-hashing when Tier-1/2
+    /// digests are already live.
+    pub(crate) fn finish_with_func_digests(
+        &mut self,
+        expected: Digest,
+        n_steps: usize,
+        interner: &Interner,
+    ) -> Result<DenseMap<FuncId, Digest>, LawReplayError> {
+        if !self.digest_deferred && self.all_func_digests_valid {
+            let mut out = DenseMap::with_capacity(self.func_digests.len());
+            for (i, &d) in self.func_digests.iter().enumerate() {
+                out.insert(FuncId(u32::try_from(i).unwrap_or(u32::MAX)), d);
+            }
+            return Ok(out);
+        }
+        let err_step = n_steps.saturating_sub(1);
+        if self.digest_deferred {
+            let m = self.materialize_compacted();
+            map_invalid_zir(validate_module(&m), err_step)?;
+            let (actual, funcs) =
+                map_invalid_zir(alpha_hash_module_with_funcs(&m, interner), err_step)?;
+            if actual != expected {
+                return Err(LawReplayError::AfterHashMismatch { step: n_steps });
+            }
+            self.current_digest = actual;
+            self.digest_deferred = false;
+            return Ok(funcs);
+        }
+        let (_, funcs) = map_invalid_zir(
+            alpha_hash_module_with_funcs(&self.module, interner),
+            err_step,
+        )?;
+        Ok(funcs)
+    }
+
+    /// Returns a read-only view of the live module inside this replay state.
+    pub(crate) const fn module(&self) -> &ZirModule {
+        &self.module
     }
 
     /// Finalizes deferred-digest replay by compacting once, running full

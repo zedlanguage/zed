@@ -92,7 +92,11 @@ pub fn run_r3_opt_differential_oracle(
     source: &str,
     config: &R3OptOracleConfig,
 ) -> Result<R3OptOracleReport, DriverError> {
-    let mut unit = compile_source(&format!("{tag}.zed"), source, CompileConfig::default())?;
+    let off = CompileConfig {
+        middle_end: crate::MiddleEndLevel::Off,
+        ..CompileConfig::default()
+    };
+    let mut unit = compile_source(&format!("{tag}.zed"), source, off)?;
     if unit.has_errors() {
         return Err(DriverError::CompileFailed {
             error_count: unit.diagnostics.error_count(),

@@ -16,26 +16,25 @@
 #![forbid(unsafe_code)]
 
 mod emit;
+mod lower;
 
-pub use emit::emit_extracted_to_zir_module;
+pub use emit::{emit_extracted_to_zir_module, splice_extracted_funcs_into_module};
+pub use lower::lower_zir_func_to_egraph;
 
 use thiserror::Error;
-use zed_hash::{Digest, FastHashMap};
+use zed_hash::Digest;
 use zed_intern::Interner;
-use zed_num::Int;
 use zed_verify::egraph_verify::{CertSort, EGraphCert};
-use zed_zir::{
-    ConstVal, FuncDef, FuncId, NodeKind, PrimOp, Purity, Region, ValueId, ZirError, ZirModule,
-    ZirType,
-};
+use zed_zir::{FuncId, ZirError, ZirModule, ZirType};
 
+use self::lower::resolve_single_result_func;
 use super::cert::{CertEmitConfig, CertEmitError, emit_egraph_cert_for_extracted};
 use super::core::EGraph;
 use super::extract::{
     DefaultCostModel, ExtractConfig, ExtractError, ExtractedDag, extract_acyclic,
 };
 use super::hash::compute_canonical_digests;
-use super::node::{EAcOp, EBinOp, EClassId, EGraphError, EGraphLimits, ENode, EUnaryOp};
+use super::node::{EGraphError, EGraphLimits};
 use super::pat::EmatchError;
 use super::rules::{EGraphRewriteRule, distributive_rule, standard_algebraic_rules};
 use super::scheduler::{BackoffScheduler, SaturationError, SaturationReport, SchedulerConfig};
@@ -83,6 +82,12 @@ pub enum ZirBridgeError {
     /// Proof certificate emission failure.
     #[error(transparent)]
     CertEmit(#[from] CertEmitError),
+    /// Post-extraction ZIR reconstruction integrity failure.
+    #[error("failed to reconstruct ZIR from extracted e-graph DAG: {detail}")]
+    Reconstruct {
+        /// Short description of the reconstruction failure.
+        detail: &'static str,
+    },
     /// ZIR reconstruction or α-hashing failure.
     #[error(transparent)]
     Zir(#[from] ZirError),
@@ -123,290 +128,6 @@ pub struct ZirConvergeResult {
     pub egraph_digest: Digest,
     /// Deterministic backoff saturation telemetry.
     pub saturation: SaturationReport,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScalarTy {
-    Int,
-    Bool,
-    F64,
-    F32,
-    Rat,
-}
-
-#[derive(Default)]
-struct LowerEnv {
-    vals: FastHashMap<ValueId, (EClassId, ScalarTy)>,
-    const_ints: FastHashMap<ValueId, Int>,
-}
-
-fn resolve_single_result_func(
-    module: &ZirModule,
-    func: FuncId,
-) -> Result<(&FuncDef, &Region), ZirBridgeError> {
-    let Some(fdef) = module.funcs.get(func) else {
-        return Err(ZirBridgeError::InvalidFunction { func });
-    };
-    let Some(region) = module.regions.get(fdef.body) else {
-        return Err(ZirBridgeError::InvalidFunction { func });
-    };
-    if region.results.len() != 1 {
-        return Err(ZirBridgeError::InvalidFunction { func });
-    }
-    Ok((fdef, region))
-}
-
-fn checked_scalar_ty(module: &ZirModule, vid: ValueId) -> Result<ScalarTy, ZirBridgeError> {
-    let Some(fact) = module.edge_facts.get(vid.0 as usize) else {
-        return Err(ZirBridgeError::UnsupportedNode {
-            detail: "missing edge fact",
-        });
-    };
-    if fact.purity != Purity::Pure {
-        return Err(ZirBridgeError::UnsupportedNode {
-            detail: "non-pure edge fact",
-        });
-    }
-    match &fact.ty {
-        ZirType::Int => Ok(ScalarTy::Int),
-        ZirType::Bool => Ok(ScalarTy::Bool),
-        ZirType::F64 => Ok(ScalarTy::F64),
-        ZirType::F32 => Ok(ScalarTy::F32),
-        ZirType::Rat => Ok(ScalarTy::Rat),
-        _ => Err(ZirBridgeError::UnsupportedNode {
-            detail: "unsupported value type",
-        }),
-    }
-}
-
-/// Lowers pure, statically typed, total scalar single-result ZIR function `func`
-/// strictly iteratively into `eg`, returning the root [`EClassId`] of `body.results[0]`.
-pub fn lower_zir_func_to_egraph(
-    module: &ZirModule,
-    func: FuncId,
-    eg: &mut EGraph,
-    secret_params: &[u32],
-) -> Result<EClassId, ZirBridgeError> {
-    let (_, region) = resolve_single_result_func(module, func)?;
-    let mut env = LowerEnv::default();
-    for (idx, &param_vid) in region.params.iter().enumerate() {
-        let ty = checked_scalar_ty(module, param_vid)?;
-        let slot = u32::try_from(idx).unwrap_or(u32::MAX);
-        let cls = eg.add(ENode::Var(slot))?;
-        if secret_params.contains(&slot) {
-            eg.mark_secret(cls)?;
-        }
-        env.vals.insert(param_vid, (cls, ty));
-    }
-
-    for &nid in &region.nodes {
-        let Some(node) = module.nodes.get(nid) else {
-            return Err(ZirBridgeError::UnsupportedNode {
-                detail: "missing node",
-            });
-        };
-        let outs = module.node_outputs(nid).unwrap_or(&[]);
-        if outs.len() != 1 {
-            return Err(ZirBridgeError::UnsupportedNode {
-                detail: "non-single-output node",
-            });
-        }
-        let out_vid = outs[0];
-        let out_ty = checked_scalar_ty(module, out_vid)?;
-        let enode = match node.kind {
-            NodeKind::Const(const_id) => {
-                lower_const_node(module, const_id, out_vid, out_ty, &mut env)?
-            }
-            NodeKind::Prim(op) => {
-                let ins = module.node_inputs(nid).unwrap_or(&[]);
-                lower_prim_node(op, ins, out_ty, &env)?
-            }
-            _ => {
-                return Err(ZirBridgeError::UnsupportedNode {
-                    detail: "non-pure node kind",
-                });
-            }
-        };
-        let cls = match enode {
-            ENode::AcMulti(op, args) => eg.add_ac_flattened(op, &args)?,
-            other => eg.add(other)?,
-        };
-        env.vals.insert(out_vid, (cls, out_ty));
-    }
-
-    let _ = checked_scalar_ty(module, region.results[0])?;
-    env.vals
-        .get(&region.results[0])
-        .map(|&(cls, _)| cls)
-        .ok_or(ZirBridgeError::InvalidFunction { func })
-}
-
-fn lower_const_node(
-    module: &ZirModule,
-    const_id: zed_zir::ConstId,
-    out_vid: ValueId,
-    out_ty: ScalarTy,
-    env: &mut LowerEnv,
-) -> Result<ENode, ZirBridgeError> {
-    let Some(cv) = module.consts.get(const_id) else {
-        return Err(ZirBridgeError::UnsupportedNode {
-            detail: "missing constant",
-        });
-    };
-    match (cv, out_ty) {
-        (ConstVal::Int(v), ScalarTy::Int) => {
-            env.const_ints.insert(out_vid, v.clone());
-            Ok(ENode::ConstInt(v.clone()))
-        }
-        (ConstVal::Rat(r), ScalarTy::Rat) => Ok(ENode::ConstRat(r.clone())),
-        (ConstVal::F64(f), ScalarTy::F64) => Ok(ENode::ConstF64(*f)),
-        (ConstVal::F32(f), ScalarTy::F32) => Ok(ENode::ConstF32(*f)),
-        (ConstVal::Bool(b), ScalarTy::Bool) => Ok(ENode::ConstBool(*b)),
-        _ => Err(ZirBridgeError::UnsupportedNode {
-            detail: "constant type mismatch or unsupported literal",
-        }),
-    }
-}
-
-fn lower_prim_node(
-    op: PrimOp,
-    ins: &[ValueId],
-    out_ty: ScalarTy,
-    env: &LowerEnv,
-) -> Result<ENode, ZirBridgeError> {
-    let mut args = Vec::with_capacity(ins.len());
-    let mut in_tys = Vec::with_capacity(ins.len());
-    for &iv in ins {
-        let Some(&(cls, ty)) = env.vals.get(&iv) else {
-            return Err(ZirBridgeError::UnsupportedNode {
-                detail: "unbound input value",
-            });
-        };
-        args.push(cls);
-        in_tys.push(ty);
-    }
-
-    if in_tys
-        .first()
-        .is_some_and(|t| matches!(t, ScalarTy::F64 | ScalarTy::F32))
-    {
-        return lower_ieee_float_prim(op, args, &in_tys, out_ty);
-    }
-    if in_tys.first() == Some(&ScalarTy::Bool) {
-        return lower_bool_prim(op, &args, &in_tys, out_ty);
-    }
-    if in_tys.first() == Some(&ScalarTy::Int) {
-        let rhs_const = ins.get(1).and_then(|iv| env.const_ints.get(iv));
-        return lower_int_prim(op, &args, &in_tys, out_ty, rhs_const);
-    }
-    Err(ZirBridgeError::UnsupportedNode {
-        detail: "unsupported prim operand type",
-    })
-}
-
-fn lower_ieee_float_prim(
-    op: PrimOp,
-    args: Vec<EClassId>,
-    in_tys: &[ScalarTy],
-    out_ty: ScalarTy,
-) -> Result<ENode, ZirBridgeError> {
-    let ty = in_tys[0];
-    if out_ty != ty || !in_tys.iter().all(|&t| t == ty) {
-        return Err(ZirBridgeError::UnsupportedNode {
-            detail: "heterogeneous float prim types",
-        });
-    }
-    let tag = match (op, args.len()) {
-        (PrimOp::Add, 2) => TAG_IEEE_FADD,
-        (PrimOp::Sub, 2) => TAG_IEEE_FSUB,
-        (PrimOp::Mul, 2) => TAG_IEEE_FMUL,
-        (PrimOp::Div, 2) => TAG_IEEE_FDIV,
-        (PrimOp::Neg, 1) => TAG_IEEE_FNEG,
-        (PrimOp::Abs, 1) => TAG_IEEE_FABS,
-        _ => {
-            return Err(ZirBridgeError::UnsupportedNode {
-                detail: "unsupported float prim op",
-            });
-        }
-    };
-    Ok(ENode::Op { tag, args })
-}
-
-fn lower_bool_prim(
-    op: PrimOp,
-    args: &[EClassId],
-    in_tys: &[ScalarTy],
-    out_ty: ScalarTy,
-) -> Result<ENode, ZirBridgeError> {
-    if out_ty != ScalarTy::Bool || !in_tys.iter().all(|&t| t == ScalarTy::Bool) {
-        return Err(ZirBridgeError::UnsupportedNode {
-            detail: "heterogeneous bool prim types",
-        });
-    }
-    match (op, args) {
-        (PrimOp::Not, &[a]) => Ok(ENode::Unary(EUnaryOp::Not, a)),
-        (PrimOp::And, &[a, b]) => Ok(ENode::AcMulti(EAcOp::And, vec![a, b])),
-        (PrimOp::Or, &[a, b]) => Ok(ENode::AcMulti(EAcOp::Or, vec![a, b])),
-        (PrimOp::Eq, &[a, b]) => Ok(ENode::Binary(EBinOp::Eq, a, b)),
-        (PrimOp::Ne, &[a, b]) => Ok(ENode::Binary(EBinOp::Ne, a, b)),
-        _ => Err(ZirBridgeError::UnsupportedNode {
-            detail: "unsupported bool prim op",
-        }),
-    }
-}
-
-fn is_small_nonneg_const(rhs: Option<&Int>) -> bool {
-    rhs.and_then(Int::to_i64)
-        .is_some_and(|n| (0..=64).contains(&n))
-}
-
-fn lower_int_prim(
-    op: PrimOp,
-    args: &[EClassId],
-    in_tys: &[ScalarTy],
-    out_ty: ScalarTy,
-    rhs_const: Option<&Int>,
-) -> Result<ENode, ZirBridgeError> {
-    if !in_tys.iter().all(|&t| t == ScalarTy::Int) {
-        return Err(ZirBridgeError::UnsupportedNode {
-            detail: "heterogeneous int prim types",
-        });
-    }
-    match (op, args, out_ty) {
-        (PrimOp::Neg, &[a], ScalarTy::Int) => Ok(ENode::Unary(EUnaryOp::Neg, a)),
-        (PrimOp::Abs, &[a], ScalarTy::Int) => Ok(ENode::Unary(EUnaryOp::Abs, a)),
-        (PrimOp::BitNot, &[a], ScalarTy::Int) => Ok(ENode::Unary(EUnaryOp::BitNot, a)),
-        (PrimOp::Add, &[a, b], ScalarTy::Int) => Ok(ENode::AcMulti(EAcOp::Add, vec![a, b])),
-        (PrimOp::Mul, &[a, b], ScalarTy::Int) => Ok(ENode::AcMulti(EAcOp::Mul, vec![a, b])),
-        (PrimOp::BitAnd, &[a, b], ScalarTy::Int) => Ok(ENode::AcMulti(EAcOp::BitAnd, vec![a, b])),
-        (PrimOp::BitOr, &[a, b], ScalarTy::Int) => Ok(ENode::AcMulti(EAcOp::BitOr, vec![a, b])),
-        (PrimOp::BitXor, &[a, b], ScalarTy::Int) => Ok(ENode::AcMulti(EAcOp::BitXor, vec![a, b])),
-        (PrimOp::Sub, &[a, b], ScalarTy::Int) => Ok(ENode::Binary(EBinOp::Sub, a, b)),
-        (PrimOp::Div, &[a, b], ScalarTy::Int) if rhs_const.is_some_and(|k| !k.is_zero()) => {
-            Ok(ENode::Binary(EBinOp::Div, a, b))
-        }
-        (PrimOp::Mod, &[a, b], ScalarTy::Int) if rhs_const.is_some_and(Int::is_positive) => {
-            Ok(ENode::Binary(EBinOp::Mod, a, b))
-        }
-        (PrimOp::Shr, &[a, b], ScalarTy::Int) if rhs_const.is_some_and(|k| *k >= Int::zero()) => {
-            Ok(ENode::Binary(EBinOp::Shr, a, b))
-        }
-        (PrimOp::Shl, &[a, b], ScalarTy::Int) if is_small_nonneg_const(rhs_const) => {
-            Ok(ENode::Binary(EBinOp::Shl, a, b))
-        }
-        (PrimOp::Pow, &[a, b], ScalarTy::Int) if is_small_nonneg_const(rhs_const) => {
-            Ok(ENode::Binary(EBinOp::Pow, a, b))
-        }
-        (PrimOp::Eq, &[a, b], ScalarTy::Bool) => Ok(ENode::Binary(EBinOp::Eq, a, b)),
-        (PrimOp::Ne, &[a, b], ScalarTy::Bool) => Ok(ENode::Binary(EBinOp::Ne, a, b)),
-        (PrimOp::Lt, &[a, b], ScalarTy::Bool) => Ok(ENode::Binary(EBinOp::Lt, a, b)),
-        (PrimOp::Le, &[a, b], ScalarTy::Bool) => Ok(ENode::Binary(EBinOp::Le, a, b)),
-        (PrimOp::Gt, &[a, b], ScalarTy::Bool) => Ok(ENode::Binary(EBinOp::Gt, a, b)),
-        (PrimOp::Ge, &[a, b], ScalarTy::Bool) => Ok(ENode::Binary(EBinOp::Ge, a, b)),
-        _ => Err(ZirBridgeError::UnsupportedNode {
-            detail: "unsupported or non-total int prim op",
-        }),
-    }
 }
 
 /// Runs the full `ZirModule -> EGraph -> saturate -> extract_acyclic ->

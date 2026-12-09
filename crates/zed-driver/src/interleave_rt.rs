@@ -255,6 +255,16 @@ fn compile_single_interleaved_unit(
     let mut diagnostics = collect_unit_diagnostics(&out.staged, &interner);
     diagnostics.extend_docs(out.residual_diags.iter().cloned());
     diagnostics.sort_and_dedup();
+    let middle_end = if diagnostics.has_errors() {
+        None
+    } else {
+        let level = compile_cfg.middle_end;
+        Some(crate::middle_end::run_middle_end(
+            &mut out.staged,
+            &interner,
+            level,
+        )?)
+    };
     let (pre_spec_trace_order_cert, trace_order_cert) =
         attach_compiled_ddg_certs(&mut out.staged, &diagnostics, &interner)?;
 
@@ -268,6 +278,7 @@ fn compile_single_interleaved_unit(
         prelude_used: prepared.prelude_used,
         pre_spec_trace_order_cert,
         trace_order_cert,
+        middle_end,
     };
 
     Ok(ParallelCompiledUnit {

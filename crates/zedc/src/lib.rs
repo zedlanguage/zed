@@ -34,7 +34,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use zed_codegen::c_abi::CTypeArena;
-use zed_driver::{DEFAULT_STACK_LIMIT, SyntaxMode};
+use zed_driver::{DEFAULT_STACK_LIMIT, MiddleEndLevel, SyntaxMode};
 use zed_intern::Interner;
 use zed_syntax::ast::{AstArena, DeclId};
 use zed_zir::ZirModule;
@@ -95,7 +95,7 @@ pub(crate) enum Command {
         stack_limit: u32,
         #[arg(long)]
         replay_record: Option<PathBuf>,
-        #[arg(long, value_enum, default_value_t = CliOptLevel::Fast)]
+        #[arg(long, value_enum, default_value_t = CliOptLevel::Release)]
         opt: CliOptLevel,
         #[arg(long)]
         no_proof_opts: bool,
@@ -199,7 +199,7 @@ pub(crate) struct BuildCliArgs {
     pub(crate) strip: bool,
     #[arg(long)]
     pub(crate) no_dwarf: bool,
-    #[arg(long, value_enum, default_value_t = CliOptLevel::Speed)]
+    #[arg(long, value_enum, default_value_t = CliOptLevel::Release)]
     pub(crate) opt: CliOptLevel,
     #[arg(long, default_value_t = DEFAULT_STACK_LIMIT)]
     pub(crate) stack_limit: u32,
@@ -323,6 +323,7 @@ fn execute_pkg_command(command: Command, wasm: bool) -> Result<String> {
                 stack_limit,
                 replay_record: replay_record.as_deref(),
                 opt: opt.into(),
+                middle_end: opt.middle_end(),
                 enable_proof_opts: !no_proof_opts,
                 remarks: remarks.as_deref(),
                 deny_warnings,
@@ -357,6 +358,7 @@ fn execute_pkg_command(command: Command, wasm: bool) -> Result<String> {
             max_safety: max_safety.as_deref(),
             json,
             opt: opt.into(),
+            middle_end: opt.middle_end(),
             remarks: remarks.as_deref(),
             deny_warnings,
             syntax_mode: syntax_mode_flag(dot_assign),
@@ -373,6 +375,13 @@ fn execute_build_command(b: BuildCliArgs) -> Result<String> {
     if target == Some("gpu") || gpu_commands::is_mlir(b.backend.as_deref()) {
         return gpu_commands::build(b);
     }
+    let middle_end = if b.opt == CliOptLevel::Off {
+        MiddleEndLevel::Off
+    } else if b.debug {
+        MiddleEndLevel::Debug
+    } else {
+        b.opt.middle_end()
+    };
     let args = BuildArgs {
         file: &b.file,
         output: &b.output,
@@ -380,6 +389,7 @@ fn execute_build_command(b: BuildCliArgs) -> Result<String> {
         emit_dwarf: !b.no_dwarf,
         no_dwarf_explicit: b.no_dwarf,
         opt: b.opt.into(),
+        middle_end,
         enable_proof_opts: true,
         stack_limit: b.stack_limit,
         output_mode: b.output_mode.into(),

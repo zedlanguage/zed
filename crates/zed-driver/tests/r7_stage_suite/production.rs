@@ -215,6 +215,7 @@ fn tight_limits_residualize_and_block_unverified_residual_views() -> TestRes {
             mem_limit_bytes: 64 * 1024,
         },
         use_prelude: false,
+        ..CompileConfig::default()
     };
     let ok_src = "k = (1 + 2) * (3 + 4) - 11;\nmain() -> int = 5 + k;\n";
     let ok_unit = compile_source_with_mode("tight.zed", ok_src, tight, SyntaxMode::Legacy)?;

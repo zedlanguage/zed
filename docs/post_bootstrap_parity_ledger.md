@@ -11,11 +11,11 @@ Every Rust production file in the workspace is accounted for in **Section 5** be
 
 | Classification | Rust Files | Rust LOC | Meaning & Ownership |
 | --- | ---: | ---: | --- |
-| `PARITY_COMPLETE_R8_01` | 2255 | 809175 | Ported and verified in `R8-00`, `R8-01`, `R7-R1-W1`/`W3`, or `R9-00`–`R9-02c` across `zed/` and `libzed/src/`. |
-| `POST_R8_SEALED_PORT_NOW` | 179 | 65573 | Sealed after `R8-01` (incl. `R6-R3..R5`, `R7-03b` & `R7-R1-W1`/`W4`) -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
-| `POST_R8_INFLIGHT_PORT_NEXT` | 110 | 35197 | New codec and `R6-01b` facet-checker wiring awaits self-host parity; earlier tracked `R9-00b`/`R9-02c` subsystems are ported in `zed/bootstrap_full/`. |
-| `HOST_ONLY_INFRA` | 57 | 18271 | Strictly minimized Rust-only host tooling (`xtask`, `zed-benchkit`, `zedc` bootstrap CLI shim). |
-| **Total Rust Production** | **2601** | **928216** | **22 / 22 workspace crates accounted for (0 omitted).** |
+| `PARITY_COMPLETE_R8_01` | 2255 | 810870 | Ported and verified in `R8-00`, `R8-01`, `R7-R1-W1`/`W3`, or `R9-00`–`R9-02c` across `zed/` and `libzed/src/`. |
+| `POST_R8_SEALED_PORT_NOW` | 179 | 65637 | Sealed after `R8-01` (incl. `R6-R3..R5`, `R7-03b` & `R7-R1-W1`/`W4`) -> **100% Ported & Verified** in `zed/bootstrap_full/` (`unported_rust_gap = 0`). |
+| `POST_R8_INFLIGHT_PORT_NEXT` | 118 | 37943 | New codec and `R6-01b` facet-checker wiring awaits self-host parity; earlier tracked `R9-00b`/`R9-02c` subsystems are ported in `zed/bootstrap_full/`. |
+| `HOST_ONLY_INFRA` | 57 | 18451 | Strictly minimized Rust-only host tooling (`xtask`, `zed-benchkit`, `zedc` bootstrap CLI shim). |
+| **Total Rust Production** | **2609** | **932901** | **22 / 22 workspace crates accounted for (0 omitted).** |
 
 Pure-Zed codebase footprint at `9cd3ca082`:
 - Repository `zed/**/*.zed`: **261 files** (**78931 LOC**) across `zed/{compiler,rt,bootstrap,bootstrap_full,tooling,backend,lib,verify,prelude,apps,corpus}/`.
@@ -27,26 +27,26 @@ Pure-Zed codebase footprint at `9cd3ca082`:
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `xtask` | 11 | 4555 | 0 | 0 | 0 | 11 | Host-only Cargo DAG, hygiene, and coverage task runner |
 | `zed-benchkit` | 6 | 2152 | 0 | 0 | 0 | 6 | Host-only Linux perf_event_open PMU scaling harness |
-| `zed-check` | 675 | 252362 | 587 | 63 | 25 | 0 | `zed/compiler/check.zed`, `zed/bootstrap_full/compiler/{check_r6_backpatch,idempotent,theories_store}.zed` |
-| `zed-codegen` | 214 | 74263 | 205 | 0 | 9 | 0 | `zed/compiler/clif_shim.zed`, `zed/backend/{native_x64,native_arm64,wasm}.zed` |
+| `zed-check` | 679 | 253991 | 587 | 63 | 29 | 0 | `zed/compiler/check.zed`, `zed/bootstrap_full/compiler/{check_r6_backpatch,idempotent,theories_store}.zed` |
+| `zed-codegen` | 214 | 74553 | 205 | 0 | 9 | 0 | `zed/compiler/clif_shim.zed`, `zed/backend/{native_x64,native_arm64,wasm}.zed` |
 | `zed-diag` | 17 | 4602 | 17 | 0 | 0 | 0 | `zed/compiler/diag.zed`, `libzed/src/text/diag.zed` |
 | `zed-domains` | 67 | 20595 | 67 | 0 | 0 | 0 | `zed/compiler/domains.zed` |
-| `zed-driver` | 140 | 54686 | 99 | 10 | 31 | 0 | `zed/compiler/driver.zed`, `zed/bootstrap_full/compiler/{live_eval,live_patch,rpc_split}.zed`, `zed/bootstrap_full/fixpoint_full.zed` |
+| `zed-driver` | 142 | 55607 | 99 | 10 | 33 | 0 | `zed/compiler/driver.zed`, `zed/bootstrap_full/compiler/{live_eval,live_patch,rpc_split}.zed`, `zed/bootstrap_full/fixpoint_full.zed` |
 | `zed-ds` | 10 | 2396 | 10 | 0 | 0 | 0 | `zed/compiler/ds.zed`, `libzed/src/core/ds.zed` |
 | `zed-hash` | 7 | 1114 | 7 | 0 | 0 | 0 | `zed/compiler/hash.zed`, `libzed/src/core/hash.zed` |
 | `zed-intern` | 12 | 3447 | 12 | 0 | 0 | 0 | `zed/compiler/intern.zed`, `libzed/src/core/intern.zed` |
-| `zed-kernel` | 60 | 21593 | 60 | 0 | 0 | 0 | `zed/compiler/kernel.zed` |
+| `zed-kernel` | 60 | 21639 | 60 | 0 | 0 | 0 | `zed/compiler/kernel.zed` |
 | `zed-num` | 12 | 3594 | 12 | 0 | 0 | 0 | `zed/compiler/num.zed`, `libzed/src/math/num.zed` |
-| `zed-opt` | 185 | 62270 | 181 | 4 | 0 | 0 | `zed/compiler/opt.zed`, `zed/bootstrap_full/compiler/hoist.zed` |
-| `zed-resolve` | 35 | 14813 | 35 | 0 | 0 | 0 | `zed/compiler/resolve.zed` |
-| `zed-rt` | 316 | 106541 | 245 | 28 | 43 | 0 | `zed/rt/libzed.zed`, `zed/bootstrap_full/rt/{reactive_dag,retained_port,resource,codec_text_tsv,codec_archive,vfs,persist_store}.zed` |
+| `zed-opt` | 186 | 62616 | 181 | 4 | 1 | 0 | `zed/compiler/opt.zed`, `zed/bootstrap_full/compiler/hoist.zed` |
+| `zed-resolve` | 35 | 14825 | 35 | 0 | 0 | 0 | `zed/compiler/resolve.zed` |
+| `zed-rt` | 316 | 106902 | 245 | 28 | 43 | 0 | `zed/rt/libzed.zed`, `zed/bootstrap_full/rt/{reactive_dag,retained_port,resource,codec_text_tsv,codec_archive,vfs,persist_store}.zed` |
 | `zed-span` | 4 | 1030 | 4 | 0 | 0 | 0 | `zed/compiler/span.zed` |
-| `zed-stage` | 142 | 55744 | 116 | 24 | 2 | 0 | `zed/compiler/stage.zed`, `zed/bootstrap_full/compiler/{reactive,stage_r7_ext}.zed` |
-| `zed-syntax` | 110 | 39517 | 60 | 50 | 0 | 0 | `zed/compiler/syntax.zed`, `zed/bootstrap_full/compiler/{format,user_grammar}.zed` |
-| `zed-types` | 67 | 24176 | 67 | 0 | 0 | 0 | `zed/compiler/types.zed` |
-| `zed-verify` | 210 | 73295 | 210 | 0 | 0 | 0 | `zed/compiler/verify.zed`, `zed/verify/self_proofs.zed` |
-| `zed-zir` | 261 | 93907 | 261 | 0 | 0 | 0 | `zed/compiler/zir.zed` |
-| `zedc` | 40 | 11564 | 0 | 0 | 0 | 40 | Host bootstrap CLI shim (superseded by `zed/compiler/zedc.zed`) |
+| `zed-stage` | 142 | 55798 | 116 | 24 | 2 | 0 | `zed/compiler/stage.zed`, `zed/bootstrap_full/compiler/{reactive,stage_r7_ext}.zed` |
+| `zed-syntax` | 110 | 39546 | 60 | 50 | 0 | 0 | `zed/compiler/syntax.zed`, `zed/bootstrap_full/compiler/{format,user_grammar}.zed` |
+| `zed-types` | 67 | 24332 | 67 | 0 | 0 | 0 | `zed/compiler/types.zed` |
+| `zed-verify` | 211 | 73845 | 210 | 0 | 1 | 0 | `zed/compiler/verify.zed`, `zed/verify/self_proofs.zed` |
+| `zed-zir` | 261 | 94018 | 261 | 0 | 0 | 0 | `zed/compiler/zir.zed` |
+| `zedc` | 40 | 11744 | 0 | 0 | 0 | 40 | Host bootstrap CLI shim (superseded by `zed/compiler/zedc.zed`) |
 
 ### `R9-03/full-parallel-fixpoint` Zero-Gap Sign-Off (`9cd3ca082`)
 
@@ -175,7 +175,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `crates/zed-rt/src/codec_archive` | `R9-02c/archive-codecs` | `POST_R8_INFLIGHT_PORT_NEXT` | `R9-03/port-codecs-vfs-parity` |
 | `crates/zed-rt/src/vfs` | `R9-02c/vfs-core` | `POST_R8_INFLIGHT_PORT_NEXT` | `R9-03/port-codecs-vfs-parity` |
 
-## 5. Exhaustive Mechanical Rust Production File Manifest (`2,540` Files / `22` Crates)
+## 5. Exhaustive Mechanical Rust Production File Manifest (`2,609` Files / `22` Crates)
 
 | Crate | Path | LOC | Classification | Pure-Zed Counterpart / Target | Owner |
 | --- | --- | ---: | --- | --- | --- |
@@ -233,7 +233,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-check` | `crates/zed-check/src/block_check.rs` | 319 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/block_check/analyze.rs` | 474 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/block_check/branches.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
-| `zed-check` | `crates/zed-check/src/block_check/destruct.rs` | 215 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
+| `zed-check` | `crates/zed-check/src/block_check/destruct.rs` | 216 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
 | `zed-check` | `crates/zed-check/src/block_check/diags.rs` | 411 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/block_check/dot_assign.rs` | 294 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
 | `zed-check` | `crates/zed-check/src/block_check/dot_diags.rs` | 312 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
@@ -251,7 +251,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-check` | `crates/zed-check/src/calls.rs` | 455 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/calls_builtin.rs` | 178 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/calls_match.rs` | 400 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
-| `zed-check` | `crates/zed-check/src/codec.rs` | 443 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/codec.rs` | 458 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/codec/compose.rs` | 274 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/codec/offset.rs` | 305 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/codec/surface.rs` | 207 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/check.zed | `R5-01b/wire-codecs-cabi` |
@@ -364,8 +364,8 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-check` | `crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_tree.rs` | 477 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/kernel_bridge_flow/rec_kernel.rs` | 454 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/kernel_bridge_flow/rec_kernel_enter.rs` | 153 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
-| `zed-check` | `crates/zed-check/src/elab/kernel_bridge_flow/rec_kernel_ops.rs` | 386 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
-| `zed-check` | `crates/zed-check/src/elab/kernel_bridge_ops.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/kernel_bridge_flow/rec_kernel_ops.rs` | 381 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/kernel_bridge_ops.rs` | 471 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/kernel_bridge_pat.rs` | 493 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/kernel_bridge_pat_cond.rs` | 484 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/kernel_bridge_pat_ext.rs` | 470 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
@@ -375,10 +375,11 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-check` | `crates/zed-check/src/elab/kernel_bridge_rec.rs` | 305 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/kernel_bridge_rec/callees.rs` | 347 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/kernel_bridge_record.rs` | 442 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/kernel_bridge_reduce.rs` | 220 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/check.zed | `R3-03a2/wire-opt` |
 | `zed-check` | `crates/zed-check/src/elab/kernel_bridge_remap.rs` | 407 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
-| `zed-check` | `crates/zed-check/src/elab/kernel_bridge_step.rs` | 471 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/kernel_bridge_step.rs` | 472 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/kernel_bridge_with.rs` | 211 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
-| `zed-check` | `crates/zed-check/src/elab/kernel_call_args.rs` | 468 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/kernel_call_args.rs` | 467 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/kernel_unit_rw.rs` | 135 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/check.zed | `R6-01b/wire-facet-checkers` |
 | `zed-check` | `crates/zed-check/src/elab/lower_as_into.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_as_into_fold.rs` | 478 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
@@ -389,21 +390,21 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-check` | `crates/zed-check/src/elab/lower_closure_walk.rs` | 495 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_discard.rs` | 424 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
-| `zed-check` | `crates/zed-check/src/elab/lower_expr_call.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/lower_expr_call.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_coll.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_coll/patch.rs` | 376 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_coll/patch_fn.rs` | 357 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_coll/patch_splice.rs` | 382 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_ctrl.rs` | 485 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
-| `zed-check` | `crates/zed-check/src/elab/lower_expr_decl.rs` | 359 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/lower_expr_decl.rs` | 392 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_else.rs` | 476 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_else/shared.rs` | 379 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
-| `zed-check` | `crates/zed-check/src/elab/lower_expr_enter.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/lower_expr_enter.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_pat.rs` | 465 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_pat_bind.rs` | 368 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_pat_pred.rs` | 298 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_record.rs` | 439 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
-| `zed-check` | `crates/zed-check/src/elab/lower_expr_step.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/lower_expr_step.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_expr_with.rs` | 292 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_gen.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_gen/finish_ops.rs` | 484 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
@@ -430,7 +431,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-check` | `crates/zed-check/src/elab/lower_gen_plan.rs` | 341 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_gen_tree.rs` | 476 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_interp.rs` | 467 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
-| `zed-check` | `crates/zed-check/src/elab/lower_intrinsic.rs` | 86 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/lower_intrinsic.rs` | 157 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_local_decl.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_local_decl/indexed.rs` | 337 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_local_decl/indexed_kernel.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
@@ -443,10 +444,11 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-check` | `crates/zed-check/src/elab/lower_par_bool.rs` | 223 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_r3_finish.rs` | 396 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_r3_ops.rs` | 458 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/lower_reduce.rs` | 495 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/check.zed | `R3-03a2/wire-opt` |
 | `zed-check` | `crates/zed-check/src/elab/lower_remap.rs` | 471 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_ty.rs` | 240 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/lower_unit_rw.rs` | 162 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/check.zed | `R6-01b/wire-facet-checkers` |
-| `zed-check` | `crates/zed-check/src/elab/mod.rs` | 458 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/elab/mod.rs` | 460 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/pat_ty.rs` | 482 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/r3_elab_tests.rs` | 371 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/elab/r3_plan_flags.rs` | 402 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
@@ -489,7 +491,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-check` | `crates/zed-check/src/facet/laws_sound.rs` | 214 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/facet/reduce.rs` | 191 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/facet/stage.rs` | 110 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
-| `zed-check` | `crates/zed-check/src/facet_wire.rs` | 205 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/check.zed | `R6-01b/wire-facet-checkers` |
+| `zed-check` | `crates/zed-check/src/facet_wire.rs` | 262 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/check.zed | `R6-01b/wire-facet-checkers` |
 | `zed-check` | `crates/zed-check/src/facet_wire/families.rs` | 122 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/check.zed | `R6-01b/wire-facet-checkers` |
 | `zed-check` | `crates/zed-check/src/facet_wire/shapes.rs` | 272 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/check.zed | `R6-01b/wire-facet-checkers` |
 | `zed-check` | `crates/zed-check/src/facet_wire/units_lower.rs` | 156 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/check.zed | `R6-01b/wire-facet-checkers` |
@@ -585,7 +587,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-check` | `crates/zed-check/src/inexact/lattice.rs` | 448 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/inexact/transfer.rs` | 492 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/inexact/transfer_call.rs` | 459 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
-| `zed-check` | `crates/zed-check/src/infer.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/infer.rs` | 481 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/infer_call.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/infer_ctrl.rs` | 473 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/infer_ctrl/wild.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
@@ -598,7 +600,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-check` | `crates/zed-check/src/infer_lit.rs` | 265 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
 | `zed-check` | `crates/zed-check/src/infer_local_decl.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/infer_local_decl/prepass.rs` | 189 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
-| `zed-check` | `crates/zed-check/src/infer_step.rs` | 393 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/infer_step.rs` | 406 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/infer_unit_to.rs` | 69 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/check.zed | `R6-01b/wire-facet-checkers` |
 | `zed-check` | `crates/zed-check/src/interp.rs` | 342 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/interval_set.rs` | 415 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
@@ -627,7 +629,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-check` | `crates/zed-check/src/layout/ast_parse.rs` | 296 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/layout/ast_walk.rs` | 367 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/layout/facet_check.rs` | 444 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
-| `zed-check` | `crates/zed-check/src/lib.rs` | 446 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/lib.rs` | 448 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/linalg.rs` | 48 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/linalg/ast_check.rs` | 356 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/linalg/ast_dispatch.rs` | 349 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
@@ -679,6 +681,8 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-check` | `crates/zed-check/src/obligations/surface_wf_walk.rs` | 199 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/ops.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/ops_num.rs` | 162 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/ops_reduce.rs` | 377 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/check.zed | `R3-03a2/wire-opt` |
+| `zed-check` | `crates/zed-check/src/ops_reduce_coll.rs` | 296 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/check.zed | `R3-03a2/wire-opt` |
 | `zed-check` | `crates/zed-check/src/order.rs` | 252 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/order/ast_walk.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/order/check.rs` | 430 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
@@ -707,8 +711,8 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-check` | `crates/zed-check/src/ports.rs` | 492 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/ports_consume.rs` | 369 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/ports_consume/facets.rs` | 166 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
-| `zed-check` | `crates/zed-check/src/ports_consume/unit_check.rs` | 439 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
-| `zed-check` | `crates/zed-check/src/ports_consume/unit_visit.rs` | 374 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/ports_consume/unit_check.rs` | 440 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
+| `zed-check` | `crates/zed-check/src/ports_consume/unit_visit.rs` | 401 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/ports_consume/walk.rs` | 444 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
 | `zed-check` | `crates/zed-check/src/prelude_refine.rs` | 299 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
 | `zed-check` | `crates/zed-check/src/prelude_seed.rs` | 243 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R8-01/sealed` |
@@ -770,7 +774,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-check` | `crates/zed-check/src/struct_import.rs` | 476 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/check_r6_backpatch.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-check` | `crates/zed-check/src/struct_import/collect.rs` | 378 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
 | `zed-check` | `crates/zed-check/src/struct_import/raw.rs` | 365 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
-| `zed-check` | `crates/zed-check/src/taint.rs` | 407 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/check_r6_backpatch.zed | `R9-03/port-live-evolve-effects [Ported]` |
+| `zed-check` | `crates/zed-check/src/taint.rs` | 470 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/check_r6_backpatch.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-check` | `crates/zed-check/src/taint/analyze.rs` | 469 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/check_r6_backpatch.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-check` | `crates/zed-check/src/taint/bind_helpers.rs` | 460 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
 | `zed-check` | `crates/zed-check/src/taint/call_chains.rs` | 465 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
@@ -794,7 +798,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-check` | `crates/zed-check/src/taint/outer_calls.rs` | 488 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
 | `zed-check` | `crates/zed-check/src/taint/param_flow.rs` | 484 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
 | `zed-check` | `crates/zed-check/src/taint/param_mask.rs` | 374 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
-| `zed-check` | `crates/zed-check/src/taint/path_map.rs` | 475 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
+| `zed-check` | `crates/zed-check/src/taint/path_map.rs` | 476 | `PARITY_COMPLETE_R8_01` | zed/compiler/check.zed | `R7-R1-W2/sealed` |
 | `zed-check` | `crates/zed-check/src/taint/sink_demand.rs` | 494 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/check_r6_backpatch.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-check` | `crates/zed-check/src/taint/sink_flow.rs` | 480 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/check_r6_backpatch.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-check` | `crates/zed-check/src/taint/sink_nested.rs` | 479 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/check_r6_backpatch.zed | `R9-03/port-live-evolve-effects [Ported]` |
@@ -973,8 +977,8 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-codegen` | `crates/zed-codegen/src/mlir/primitive.rs` | 95 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/backend/mlir_llvm.zed | `R9-02b/mlir-gpu` |
 | `zed-codegen` | `crates/zed-codegen/src/mlir/runtime.rs` | 107 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/backend/mlir_llvm.zed | `R9-02b/mlir-gpu` |
 | `zed-codegen` | `crates/zed-codegen/src/mlir/tools.rs` | 85 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/backend/mlir_llvm.zed | `R9-02b/mlir-gpu` |
-| `zed-codegen` | `crates/zed-codegen/src/obj_emit.rs` | 431 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
-| `zed-codegen` | `crates/zed-codegen/src/obj_emit_main.rs` | 152 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed | `R7-R1-W2/sealed` |
+| `zed-codegen` | `crates/zed-codegen/src/obj_emit.rs` | 428 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
+| `zed-codegen` | `crates/zed-codegen/src/obj_emit_main.rs` | 205 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed | `R7-R1-W2/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/opt_summary.rs` | 120 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/par_fork.rs` | 420 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/par_fork/dag.rs` | 424 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
@@ -999,12 +1003,12 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-codegen` | `crates/zed-codegen/src/quant_simd/reference_pack.rs` | 237 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/quant_simd/types.rs` | 403 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/rt_archive.rs` | 307 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
-| `zed-codegen` | `crates/zed-codegen/src/rt_archive_src.rs` | 316 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
+| `zed-codegen` | `crates/zed-codegen/src/rt_archive_src.rs` | 344 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/rt_arith.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/rt_atoms.rs` | 495 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/rt_atoms_hole.rs` | 405 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/rt_cast_str.rs` | 439 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed | `R7-R1-W2/sealed` |
-| `zed-codegen` | `crates/zed-codegen/src/rt_cli.rs` | 291 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed | `R7-R1-W2/sealed` |
+| `zed-codegen` | `crates/zed-codegen/src/rt_cli.rs` | 405 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed | `R7-R1-W2/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/rt_cli_tests.rs` | 407 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed | `R7-R1-W2/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/rt_cmp.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/rt_coll.rs` | 486 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
@@ -1035,7 +1039,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-codegen` | `crates/zed-codegen/src/rt_restitute_tests.rs` | 692 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/rt_shims.rs` | 493 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/rt_str.rs` | 474 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed | `R7-R1-W2/sealed` |
-| `zed-codegen` | `crates/zed-codegen/src/rt_symbols.rs` | 479 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
+| `zed-codegen` | `crates/zed-codegen/src/rt_symbols.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/rt_unit_tests.rs` | 673 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/simd.rs` | 39 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/simd/emit.rs` | 262 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
@@ -1060,12 +1064,12 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-codegen` | `crates/zed-codegen/src/ssa_lower_fuel/trampoline.rs` | 413 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/ssa_lower_par_bool.rs` | 421 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/ssa_lower_par_bool_inline.rs` | 152 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
-| `zed-codegen` | `crates/zed-codegen/src/ssa_ports.rs` | 159 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
+| `zed-codegen` | `crates/zed-codegen/src/ssa_ports.rs` | 166 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/ssa_prim.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/ssa_restitute.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/ssa_restitute_ops.rs` | 237 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
-| `zed-codegen` | `crates/zed-codegen/src/ssa_share.rs` | 255 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
-| `zed-codegen` | `crates/zed-codegen/src/str_ops.rs` | 361 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed | `R7-R1-W2/sealed` |
+| `zed-codegen` | `crates/zed-codegen/src/ssa_share.rs` | 295 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
+| `zed-codegen` | `crates/zed-codegen/src/str_ops.rs` | 391 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed | `R7-R1-W2/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/strategy.rs` | 42 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/strategy/catalog.rs` | 316 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
 | `zed-codegen` | `crates/zed-codegen/src/strategy/catalog_data.rs` | 493 | `PARITY_COMPLETE_R8_01` | zed/compiler/clif_shim.zed + zed/backend/{native_x64,native_arm64}.zed | `R8-01/sealed` |
@@ -1188,7 +1192,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-driver` | `crates/zed-driver/src/agent_query_ws.rs` | 442 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/agent_size.rs` | 409 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/agent_size_chains.rs` | 238 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
-| `zed-driver` | `crates/zed-driver/src/agent_targets.rs` | 475 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/agent_targets.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/agent_view.rs` | 324 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/codec_eval.rs` | 68 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/driver.zed | `R5-01b/wire-codecs-cabi` |
 | `zed-driver` | `crates/zed-driver/src/coverage_ext_tests.rs` | 495 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
@@ -1196,7 +1200,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-driver` | `crates/zed-driver/src/coverage_final3_tests.rs` | 792 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/coverage_final_tests.rs` | 465 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/coverage_unit_tests.rs` | 656 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
-| `zed-driver` | `crates/zed-driver/src/ddg_emit.rs` | 484 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/ddg_emit.rs` | 485 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/ddg_emit_rec.rs` | 250 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/diag_bridge.rs` | 350 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/dirty_cone.rs` | 261 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
@@ -1221,11 +1225,11 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-driver` | `crates/zed-driver/src/doc_site/render_html.rs` | 295 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
 | `zed-driver` | `crates/zed-driver/src/doc_site/verify.rs` | 449 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
 | `zed-driver` | `crates/zed-driver/src/format_tree.rs` | 303 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/interleave_rt.rs` | 315 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/interleave_rt.rs` | 326 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/interleave_rt/dirty_bridge.rs` | 168 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
-| `zed-driver` | `crates/zed-driver/src/intrinsics_driver.rs` | 442 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
-| `zed-driver` | `crates/zed-driver/src/intrinsics_driver_tests.rs` | 169 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
-| `zed-driver` | `crates/zed-driver/src/lib.rs` | 466 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/intrinsics_driver.rs` | 485 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/intrinsics_driver_tests.rs` | 182 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/lib.rs` | 470 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/live_eval.rs` | 198 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-driver` | `crates/zed-driver/src/live_eval/cap.rs` | 479 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-driver` | `crates/zed-driver/src/live_eval/interp.rs` | 451 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_eval.zed | `R9-03/port-live-evolve-effects [Ported]` |
@@ -1261,22 +1265,24 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-driver` | `crates/zed-driver/src/live_patch/types.rs` | 323 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-driver` | `crates/zed-driver/src/live_patch/zir_extract.rs` | 255 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-driver` | `crates/zed-driver/src/live_patch/zir_hash.rs` | 296 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/compiler/live_patch.zed | `R9-03/port-live-evolve-effects [Ported]` |
-| `zed-driver` | `crates/zed-driver/src/oracle.rs` | 495 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/middle_end.rs` | 402 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/driver.zed | `R3-03a2/wire-opt` |
+| `zed-driver` | `crates/zed-driver/src/middle_end_tests.rs` | 370 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/driver.zed | `R3-03a2/wire-opt` |
+| `zed-driver` | `crates/zed-driver/src/oracle.rs` | 494 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/oracle/errs_norm.rs` | 367 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/oracle/fuel_bridge.rs` | 469 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/oracle/tree_shake_bridge.rs` | 281 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
 | `zed-driver` | `crates/zed-driver/src/oracle/wire_norm.rs` | 486 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/oracle_cli.rs` | 494 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
-| `zed-driver` | `crates/zed-driver/src/oracle_cli_tests.rs` | 264 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
-| `zed-driver` | `crates/zed-driver/src/oracle_opt.rs` | 355 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/oracle_cli_tests.rs` | 268 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
+| `zed-driver` | `crates/zed-driver/src/oracle_opt.rs` | 359 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/oracle_port.rs` | 221 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/pin_ops.rs` | 478 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/pin_ops_tests.rs` | 118 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/pin_workflow.rs` | 278 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
-| `zed-driver` | `crates/zed-driver/src/pipeline.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
-| `zed-driver` | `crates/zed-driver/src/port_replay.rs` | 439 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/pipeline.rs` | 491 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/port_replay.rs` | 483 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/port_replay/exec.rs` | 333 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
-| `zed-driver` | `crates/zed-driver/src/prelude.rs` | 446 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/prelude.rs` | 454 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/prelude_scan.rs` | 192 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/remarks.rs` | 383 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/replay_host.rs` | 274 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
@@ -1294,7 +1300,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-driver` | `crates/zed-driver/src/rt_compile_jit/surface.rs` | 144 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/driver.zed | `R7-01/production staging` |
 | `zed-driver` | `crates/zed-driver/src/skills.rs` | 351 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/test_runner.rs` | 465 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
-| `zed-driver` | `crates/zed-driver/src/unit_link.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/unit_link.rs` | 501 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/unit_link/frontier.rs` | 105 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/driver.zed | `R7-01/production staging` |
 | `zed-driver` | `crates/zed-driver/src/unit_link/interp.rs` | 491 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-driver` | `crates/zed-driver/src/unit_link_map.rs` | 487 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
@@ -1308,7 +1314,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-driver` | `crates/zed-driver/src/workspace_ext.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
 | `zed-driver` | `crates/zed-driver/src/workspace_ext_tests.rs` | 410 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed | `R7-R1-W2/sealed` |
 | `zed-driver` | `crates/zed-driver/src/workspace_fs.rs` | 376 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
-| `zed-driver` | `crates/zed-driver/src/workspace_loader.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
+| `zed-driver` | `crates/zed-driver/src/workspace_loader.rs` | 503 | `PARITY_COMPLETE_R8_01` | zed/compiler/driver.zed + zed/compiler/driver/ | `R8-01/sealed` |
 | `zed-ds` | `crates/zed-ds/src/arena.rs` | 330 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/core/ds.zed | `R8-01/sealed` |
 | `zed-ds` | `crates/zed-ds/src/bitset.rs` | 190 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/core/ds.zed | `R8-01/sealed` |
 | `zed-ds` | `crates/zed-ds/src/dom.rs` | 475 | `PARITY_COMPLETE_R8_01` | zed/compiler/ds.zed + libzed/src/core/ds.zed | `R8-01/sealed` |
@@ -1340,7 +1346,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-intern` | `crates/zed-intern/src/sym_set.rs` | 375 | `PARITY_COMPLETE_R8_01` | zed/compiler/intern.zed + libzed/src/core/intern.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/analysis.rs` | 376 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/analysis_ports.rs` | 157 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
-| `zed-kernel` | `crates/zed-kernel/src/coll_prims.rs` | 354 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
+| `zed-kernel` | `crates/zed-kernel/src/coll_prims.rs` | 368 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/coll_seq_prims.rs` | 429 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/diff_eq.rs` | 452 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/error.rs` | 190 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
@@ -1348,7 +1354,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-kernel` | `crates/zed-kernel/src/eval_dispatch.rs` | 355 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/eval_fix_gen.rs` | 345 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/eval_fold_trampoline.rs` | 409 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
-| `zed-kernel` | `crates/zed-kernel/src/eval_frames.rs` | 487 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
+| `zed-kernel` | `crates/zed-kernel/src/eval_frames.rs` | 484 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/eval_fuel.rs` | 450 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/eval_gen.rs` | 409 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/eval_par_fork.rs` | 304 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
@@ -1388,10 +1394,10 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-kernel` | `crates/zed-kernel/src/remap_prims.rs` | 269 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/scan_prims.rs` | 417 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/seq_prims.rs` | 456 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
-| `zed-kernel` | `crates/zed-kernel/src/term.rs` | 465 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
+| `zed-kernel` | `crates/zed-kernel/src/term.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/term_hash.rs` | 139 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/term_hash_nodes.rs` | 495 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
-| `zed-kernel` | `crates/zed-kernel/src/term_prim.rs` | 320 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
+| `zed-kernel` | `crates/zed-kernel/src/term_prim.rs` | 324 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/value.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/value_debug.rs` | 380 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
 | `zed-kernel` | `crates/zed-kernel/src/value_into.rs` | 112 | `PARITY_COMPLETE_R8_01` | zed/compiler/kernel.zed | `R8-01/sealed` |
@@ -1416,7 +1422,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-opt` | `crates/zed-opt/src/ad_opt/rebuild_par.rs` | 181 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/ad_opt/revolve.rs` | 385 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/bilinear_lower.rs` | 38 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/bilinear_lower/lower.rs` | 344 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/bilinear_lower/lower.rs` | 351 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/bilinear_lower/strassen_rec.rs` | 208 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed | `R7-R1-W2/sealed` |
 | `zed-opt` | `crates/zed-opt/src/bilinear_lower/templates.rs` | 387 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/bilinear_lower/types.rs` | 341 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
@@ -1459,47 +1465,48 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-opt` | `crates/zed-opt/src/egraph/rules.rs` | 172 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/egraph/rules_catalog.rs` | 383 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/egraph/scheduler.rs` | 488 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/zir_bridge.rs` | 477 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/egraph/zir_bridge/emit.rs` | 297 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fold_plan.rs` | 452 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/zir_bridge.rs` | 198 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/zir_bridge/emit.rs` | 423 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/egraph/zir_bridge/lower.rs` | 430 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/opt.zed | `R3-03a2/wire-opt` |
+| `zed-opt` | `crates/zed-opt/src/fold_plan.rs` | 454 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/fold_plan_exact.rs` | 247 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/fold_plan_exec.rs` | 471 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/fold_plan_f32.rs` | 183 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/fold_plan_zir.rs` | 293 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/fold_plan_zir_map.rs` | 181 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse.rs` | 366 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse.rs` | 365 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/fuse/analyze.rs` | 442 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/fuse/analyze_high.rs` | 192 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/analyze_loop.rs` | 423 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/analyze_roles.rs` | 483 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/emit_common.rs` | 426 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/analyze_loop.rs` | 427 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/analyze_roles.rs` | 488 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/emit_common.rs` | 468 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/fuse/emit_horizontal.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/fuse/emit_stages.rs` | 420 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/fuse/emit_stages_ext.rs` | 306 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/fuse/emit_terminal.rs` | 291 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/emit_vertical.rs` | 448 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/fuse/emit_vertical_high.rs` | 349 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/emit_vertical.rs` | 443 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/fuse/emit_vertical_high.rs` | 354 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/fuse/guards.rs` | 474 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/fuse/prune.rs` | 278 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/fuse/types.rs` | 232 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/hoist.rs` | 24 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/hoist.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-opt` | `crates/zed-opt/src/hoist/model.rs` | 143 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/hoist.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-opt` | `crates/zed-opt/src/hoist/pass.rs` | 374 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/hoist.zed | `R9-03/port-fmt-reactive [Ported]` |
-| `zed-opt` | `crates/zed-opt/src/hoist/region.rs` | 274 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/hoist.zed | `R9-03/port-fmt-reactive [Ported]` |
+| `zed-opt` | `crates/zed-opt/src/hoist/region.rs` | 275 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/hoist.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-opt` | `crates/zed-opt/src/intrinsic_vec.rs` | 177 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed | `R7-R1-W2/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws.rs` | 472 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/clone.rs` | 463 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/compact.rs` | 490 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/compact_plans.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_a1.rs` | 461 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_a2.rs` | 474 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_a3.rs` | 179 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_a1.rs` | 457 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_a2.rs` | 480 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_a3.rs` | 198 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/group_b1.rs` | 456 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/group_b1_scan.rs` | 288 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_b2.rs` | 490 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_b2.rs` | 488 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/group_c1.rs` | 425 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/group_c1b.rs` | 443 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/group_c2.rs` | 453 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/group_c2.rs` | 459 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/group_d1.rs` | 478 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/group_d1b.rs` | 203 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/group_d2.rs` | 284 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
@@ -1508,23 +1515,23 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-opt` | `crates/zed-opt/src/laws/group_d3_group.rs` | 268 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/group_d4.rs` | 459 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/group_d4b.rs` | 137 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/guards.rs` | 294 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/guards.rs` | 340 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/index.rs` | 492 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/laws/linear.rs` | 402 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/laws/purity_cache.rs` | 493 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/lib.rs` | 395 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/laws/purity_cache.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/lib.rs` | 397 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/newton_fix.rs` | 37 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/newton_fix/poly.rs` | 341 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/newton_fix/semiring.rs` | 381 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/newton_fix/poly.rs` | 349 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/newton_fix/semiring.rs` | 384 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/newton_fix/solver.rs` | 475 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/newton_fix/tropical_exact.rs` | 332 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed | `R7-R1-W2/sealed` |
+| `zed-opt` | `crates/zed-opt/src/newton_fix/tropical_exact.rs` | 175 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed | `R7-R1-W2/sealed` |
 | `zed-opt` | `crates/zed-opt/src/par_fork_plan.rs` | 411 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/par_fork_plan/dag_coarsen.rs` | 477 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/par_fork_plan/dag_coarsen.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/par_fork_plan/quantum.rs` | 425 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/par_fork_plan/spec_admit.rs` | 415 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/placement.rs` | 24 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/placement/metrics.rs` | 237 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/placement/model.rs` | 491 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/placement/model.rs` | 493 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/placement/solver.rs` | 408 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/placement/taint.rs` | 279 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed | `R7-R1-W2/sealed` |
 | `zed-opt` | `crates/zed-opt/src/placement/verify.rs` | 284 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
@@ -1578,18 +1585,18 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-opt` | `crates/zed-opt/src/symbolic.rs` | 383 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/symbolic/arena.rs` | 412 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/symbolic/arena_ops.rs` | 225 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/assumptions.rs` | 195 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/assumptions.rs` | 201 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/symbolic/bool_anf.rs` | 316 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/symbolic/bool_nf.rs` | 395 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/symbolic/bool_nnf.rs` | 160 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/deriv.rs` | 404 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/poly.rs` | 406 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/poly_expand.rs` | 424 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/poly_mono.rs` | 157 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/simplify.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/simplify_rules.rs` | 377 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/zir.rs` | 230 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
-| `zed-opt` | `crates/zed-opt/src/symbolic/zir_lower.rs` | 256 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/deriv.rs` | 415 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/poly.rs` | 423 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/poly_expand.rs` | 396 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/poly_mono.rs` | 161 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/simplify.rs` | 494 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/simplify_rules.rs` | 399 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/zir.rs` | 249 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
+| `zed-opt` | `crates/zed-opt/src/symbolic/zir_lower.rs` | 263 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/vectorize.rs` | 29 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/vectorize/loop_plan.rs` | 470 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
 | `zed-opt` | `crates/zed-opt/src/vectorize/slp_plan.rs` | 441 | `PARITY_COMPLETE_R8_01` | zed/compiler/opt.zed + libzed/src/algo/egraph.zed | `R8-01/sealed` |
@@ -1618,7 +1625,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-resolve` | `crates/zed-resolve/src/overload.rs` | 382 | `PARITY_COMPLETE_R8_01` | zed/compiler/resolve.zed | `R8-01/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/overload/slice.rs` | 389 | `PARITY_COMPLETE_R8_01` | zed/compiler/resolve.zed | `R8-01/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/pins.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/resolve.zed | `R8-01/sealed` |
-| `zed-resolve` | `crates/zed-resolve/src/prelude.rs` | 482 | `PARITY_COMPLETE_R8_01` | zed/compiler/resolve.zed | `R8-01/sealed` |
+| `zed-resolve` | `crates/zed-resolve/src/prelude.rs` | 494 | `PARITY_COMPLETE_R8_01` | zed/compiler/resolve.zed | `R8-01/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/prelude_load.rs` | 481 | `PARITY_COMPLETE_R8_01` | zed/compiler/resolve.zed | `R8-01/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/scopes.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/resolve.zed | `R8-01/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/suggest.rs` | 423 | `PARITY_COMPLETE_R8_01` | zed/compiler/resolve.zed | `R8-01/sealed` |
@@ -1630,13 +1637,13 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-resolve` | `crates/zed-resolve/src/walk_gen.rs` | 472 | `PARITY_COMPLETE_R8_01` | zed/compiler/resolve.zed | `R8-01/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/walk_spec.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/resolve.zed | `R7-R1-W2/sealed` |
 | `zed-resolve` | `crates/zed-resolve/src/walk_unused.rs` | 367 | `PARITY_COMPLETE_R8_01` | zed/compiler/resolve.zed | `R8-01/sealed` |
-| `zed-rt` | `crates/zed-rt/src/abi.rs` | 454 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
+| `zed-rt` | `crates/zed-rt/src/abi.rs` | 455 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/abi_codecs.rs` | 169 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/rt/libzed.zed | `R5-01b/wire-codecs-cabi` |
 | `zed-rt` | `crates/zed-rt/src/abi_collections.rs` | 447 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/abi_fuel.rs` | 83 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
-| `zed-rt` | `crates/zed-rt/src/abi_maps.rs` | 306 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
+| `zed-rt` | `crates/zed-rt/src/abi_maps.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/abi_objects.rs` | 402 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
-| `zed-rt` | `crates/zed-rt/src/abi_ports.rs` | 306 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
+| `zed-rt` | `crates/zed-rt/src/abi_ports.rs` | 333 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/abi_str.rs` | 315 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed | `R7-R1-W2/sealed` |
 | `zed-rt` | `crates/zed-rt/src/bytes.rs` | 261 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/cancel_group.rs` | 492 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
@@ -1669,7 +1676,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-rt` | `crates/zed-rt/src/codec_bin/frame_stream.rs` | 389 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/codec_bin/scalar.rs` | 251 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/codec_bin/text_enc.rs` | 453 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
-| `zed-rt` | `crates/zed-rt/src/codec_bin/varint.rs` | 197 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
+| `zed-rt` | `crates/zed-rt/src/codec_bin/varint.rs` | 201 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/codec_text.rs` | 498 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/rt/codec_text_tsv.zed | `R9-03/port-codecs-vfs-parity [Ported]` |
 | `zed-rt` | `crates/zed-rt/src/codec_text/csv.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/codec_text/escape.rs` | 323 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
@@ -1737,7 +1744,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-rt` | `crates/zed-rt/src/frame_ring/release.rs` | 252 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/frame_ring_ops.rs` | 459 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/fuel.rs` | 471 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
-| `zed-rt` | `crates/zed-rt/src/heap.rs` | 456 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
+| `zed-rt` | `crates/zed-rt/src/heap.rs` | 458 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/heap_api.rs` | 478 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/heap_api_coll.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/heap_atomic.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
@@ -1747,12 +1754,12 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-rt` | `crates/zed-rt/src/heap_pam_seq_bal.rs` | 384 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/heap_raw.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/heartbeat.rs` | 289 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
-| `zed-rt` | `crates/zed-rt/src/heartbeat_clock.rs` | 484 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
+| `zed-rt` | `crates/zed-rt/src/heartbeat_clock.rs` | 471 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/heartbeat_ctx.rs` | 484 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
-| `zed-rt` | `crates/zed-rt/src/heartbeat_deque.rs` | 483 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
+| `zed-rt` | `crates/zed-rt/src/heartbeat_deque.rs` | 490 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/heartbeat_job.rs` | 205 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/heartbeat_pool.rs` | 392 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
-| `zed-rt` | `crates/zed-rt/src/interval_set.rs` | 444 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed | `R7-R1-W2/sealed` |
+| `zed-rt` | `crates/zed-rt/src/interval_set.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed | `R7-R1-W2/sealed` |
 | `zed-rt` | `crates/zed-rt/src/iter_drop.rs` | 460 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/iter_drop_exit.rs` | 200 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/iter_drop_raw.rs` | 375 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
@@ -1767,7 +1774,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-rt` | `crates/zed-rt/src/join/leapfrog.rs` | 486 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/join/policy.rs` | 248 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/join/trie.rs` | 406 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
-| `zed-rt` | `crates/zed-rt/src/lib.rs` | 376 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
+| `zed-rt` | `crates/zed-rt/src/lib.rs` | 381 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/limits.rs` | 318 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/memo.rs` | 484 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/memo/arena.rs` | 471 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
@@ -1777,10 +1784,10 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-rt` | `crates/zed-rt/src/memo/concurrent_table.rs` | 311 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/memo/concurrent_tests.rs` | 646 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/memo/hasher.rs` | 430 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
-| `zed-rt` | `crates/zed-rt/src/memo/word_hash.rs` | 366 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
+| `zed-rt` | `crates/zed-rt/src/memo/word_hash.rs` | 368 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/objects.rs` | 303 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/owned.rs` | 464 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
-| `zed-rt` | `crates/zed-rt/src/owned_inspect.rs` | 309 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
+| `zed-rt` | `crates/zed-rt/src/owned_inspect.rs` | 365 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/pam.rs` | 484 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/pam_balance.rs` | 185 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/pam_bulk.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
@@ -1839,9 +1846,9 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-rt` | `crates/zed-rt/src/port_fs/unix_at.rs` | 398 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/port_fs/unix_dir.rs` | 296 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/port_io_reason.rs` | 358 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
-| `zed-rt` | `crates/zed-rt/src/port_log.rs` | 435 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
+| `zed-rt` | `crates/zed-rt/src/port_log.rs` | 439 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/port_log/threefish.rs` | 334 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
-| `zed-rt` | `crates/zed-rt/src/port_mock.rs` | 478 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
+| `zed-rt` | `crates/zed-rt/src/port_mock.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/port_mock/codec_v3.rs` | 342 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/port_mock/codec_v3_io.rs` | 267 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/port_mock/fault.rs` | 335 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
@@ -1854,7 +1861,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-rt` | `crates/zed-rt/src/port_net/registry.rs` | 182 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/port_policy.rs` | 477 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/bootstrap_full/rt/resource.zed | `R9-03/port-live-evolve-effects [Ported]` |
 | `zed-rt` | `crates/zed-rt/src/port_policy_retry.rs` | 469 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
-| `zed-rt` | `crates/zed-rt/src/port_policy_ring.rs` | 327 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
+| `zed-rt` | `crates/zed-rt/src/port_policy_ring.rs` | 335 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/port_policy_route.rs` | 171 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/port_proc.rs` | 301 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
 | `zed-rt` | `crates/zed-rt/src/port_proc/registry.rs` | 97 | `PARITY_COMPLETE_R8_01` | zed/rt/libzed.zed + libzed/src/ | `R8-01/sealed` |
@@ -1958,7 +1965,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-stage` | `crates/zed-stage/src/bta/reach_par.rs` | 99 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/bta/reach_wire.rs` | 479 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/bta/shape.rs` | 295 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/bta/staged.rs` | 245 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/bta/staged.rs` | 255 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/bta/subterm.rs` | 298 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/bta/trick.rs` | 475 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/bta/trick_domain.rs` | 205 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
@@ -2000,7 +2007,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-stage` | `crates/zed-stage/src/interleave/waiter_ops.rs` | 450 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/interval_set_pe.rs` | 462 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed | `R7-R1-W2/sealed` |
 | `zed-stage` | `crates/zed-stage/src/interval_set_pe_rewrite.rs` | 172 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed | `R7-R1-W2/sealed` |
-| `zed-stage` | `crates/zed-stage/src/intrinsics_stage.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed | `R7-R1-W2/sealed` |
+| `zed-stage` | `crates/zed-stage/src/intrinsics_stage.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed | `R7-R1-W2/sealed` |
 | `zed-stage` | `crates/zed-stage/src/intrinsics_stage/clone_fn.rs` | 495 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed | `R7-R1-W2/sealed` |
 | `zed-stage` | `crates/zed-stage/src/intrinsics_stage/clone_kind.rs` | 491 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed | `R7-R1-W2/sealed` |
 | `zed-stage` | `crates/zed-stage/src/lib.rs` | 355 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
@@ -2054,8 +2061,8 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-stage` | `crates/zed-stage/src/residual.rs` | 233 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/residual_fold.rs` | 491 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/residual_nodes.rs` | 384 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/residual_regions.rs` | 448 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/residual_rewrite.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/residual_regions.rs` | 483 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/residual_rewrite.rs` | 487 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/residual_topo.rs` | 486 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/rt_compile.rs` | 35 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/rt_compile/admit.rs` | 382 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
@@ -2068,7 +2075,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-stage` | `crates/zed-stage/src/spec/const_eval.rs` | 493 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/spec/crypto.rs` | 479 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/spec/engine.rs` | 472 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec/eval.rs` | 488 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec/eval.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/spec/eval_call.rs` | 492 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/spec/eval_ctrl.rs` | 429 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/spec/eval_facts.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
@@ -2085,7 +2092,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-stage` | `crates/zed-stage/src/spec_dedup/fold_regions.rs` | 480 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/spec_dedup/hash.rs` | 458 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/spec_dedup/hash_plan.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
-| `zed-stage` | `crates/zed-stage/src/spec_dedup/meta.rs` | 443 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
+| `zed-stage` | `crates/zed-stage/src/spec_dedup/meta.rs` | 453 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/spec_dedup/rec_cert.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/spec_dedup/rec_cert_proj.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/stage_guard.rs` | 471 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
@@ -2093,7 +2100,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-stage` | `crates/zed-stage/src/unit_env.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-stage` | `crates/zed-stage/src/unit_env_prune.rs` | 489 | `PARITY_COMPLETE_R8_01` | zed/compiler/stage.zed + libzed/src/algo/incremental.zed | `R8-01/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/ast/decl.rs` | 356 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/ast/dot_assign.rs` | 323 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed | `R7-R1-W2/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/ast/dot_assign.rs` | 335 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed | `R7-R1-W2/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/ast/expr.rs` | 487 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/ast/gen.rs` | 309 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/ast/gen_dot.rs` | 492 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed | `R7-R1-W2/sealed` |
@@ -2157,7 +2164,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-syntax` | `crates/zed-syntax/src/parser/gen.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/parser/grammar_block.rs` | 226 | `POST_R8_SEALED_PORT_NOW` | zed/bootstrap_full/compiler/format.zed | `R9-03/port-fmt-reactive [Ported]` |
 | `zed-syntax` | `crates/zed-syntax/src/parser/if_expr.rs` | 222 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed | `R7-R1-W2/sealed` |
-| `zed-syntax` | `crates/zed-syntax/src/parser/mod.rs` | 443 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
+| `zed-syntax` | `crates/zed-syntax/src/parser/mod.rs` | 460 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/parser/param_arg.rs` | 270 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/parser/pat.rs` | 325 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
 | `zed-syntax` | `crates/zed-syntax/src/parser/recover.rs` | 175 | `PARITY_COMPLETE_R8_01` | zed/compiler/syntax.zed + libzed/src/algo/peg.zed | `R8-01/sealed` |
@@ -2214,10 +2221,10 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-types` | `crates/zed-types/src/dnf_compound.rs` | 280 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/dnf_eval.rs` | 333 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/dnf_scalar.rs` | 443 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
-| `zed-types` | `crates/zed-types/src/empty.rs` | 441 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
+| `zed-types` | `crates/zed-types/src/empty.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/empty_coll.rs` | 494 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/empty_fast.rs` | 464 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
-| `zed-types` | `crates/zed-types/src/empty_fn.rs` | 426 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
+| `zed-types` | `crates/zed-types/src/empty_fn.rs` | 442 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/empty_fn_fast.rs` | 220 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/empty_fn_multi.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/empty_map.rs` | 370 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
@@ -2243,7 +2250,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-types` | `crates/zed-types/src/lib.rs` | 132 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/mu.rs` | 470 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/mu_analysis.rs` | 371 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
-| `zed-types` | `crates/zed-types/src/mu_check.rs` | 364 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
+| `zed-types` | `crates/zed-types/src/mu_check.rs` | 366 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/mu_group.rs` | 330 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/mu_subst.rs` | 455 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/print.rs` | 447 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
@@ -2265,9 +2272,9 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-types` | `crates/zed-types/src/union_tracker_cover.rs` | 340 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/union_tracker_fast.rs` | 485 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/union_tracker_spans.rs` | 437 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
-| `zed-types` | `crates/zed-types/src/union_witness.rs` | 408 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
+| `zed-types` | `crates/zed-types/src/union_witness.rs` | 439 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/union_witness_compound.rs` | 381 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
-| `zed-types` | `crates/zed-types/src/union_witness_scalar.rs` | 241 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
+| `zed-types` | `crates/zed-types/src/union_witness_scalar.rs` | 291 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-types` | `crates/zed-types/src/union_witness_synth.rs` | 453 | `PARITY_COMPLETE_R8_01` | zed/compiler/types.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/bilinear.rs` | 452 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/bilinear/codec.rs` | 137 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
@@ -2275,7 +2282,8 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-verify` | `crates/zed-verify/src/cert_codec.rs` | 245 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/cert_decode.rs` | 206 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/cert_error.rs` | 127 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/cert_replay.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/cert_replay.rs` | 472 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/cert_replay_err.rs` | 99 | `POST_R8_INFLIGHT_PORT_NEXT` | zed/compiler/verify.zed | `R3-03a2/wire-opt` |
 | `zed-verify` | `crates/zed-verify/src/cert_validate.rs` | 107 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/codec.rs` | 194 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/cost_cert.rs` | 202 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
@@ -2285,7 +2293,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-verify` | `crates/zed-verify/src/cost_cert/expr.rs` | 391 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/cost_cert/verify.rs` | 179 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/discharge.rs` | 41 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/discharge/engine.rs` | 219 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/discharge/engine.rs` | 265 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/discharge/eval.rs` | 222 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/discharge/expr_util.rs` | 404 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/discharge/lattice.rs` | 318 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
@@ -2299,7 +2307,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-verify` | `crates/zed-verify/src/discharge/rung6_9.rs` | 308 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/discharge/rung7_shrink.rs` | 286 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/discharge/stirling.rs` | 265 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/discharge/types.rs` | 447 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/discharge/types.rs` | 450 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/discharge/verdict.rs` | 161 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/domain_fact.rs` | 399 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/domain_fact_problems.rs` | 326 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
@@ -2328,11 +2336,11 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-verify` | `crates/zed-verify/src/fptaylor/interval.rs` | 324 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/fptaylor/taylor.rs` | 369 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/fptaylor/taylor_ops.rs` | 230 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/fuse_check.rs` | 383 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/fuse_check.rs` | 420 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/fuse_check/analyze.rs` | 459 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/fuse_check/analyze_high.rs` | 214 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/fuse_check/analyze_loop.rs` | 340 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/fuse_check/audit.rs` | 389 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/fuse_check/audit.rs` | 432 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/fuse_check/audit_hash.rs` | 307 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/fuse_check/audit_iso.rs` | 384 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/fuse_check/compact.rs` | 440 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
@@ -2359,29 +2367,29 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-verify` | `crates/zed-verify/src/law_replay/clone.rs` | 383 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/compact.rs` | 477 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/error.rs` | 230 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/law_replay/group_a1.rs` | 403 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/law_replay/group_a2.rs` | 462 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/law_replay/group_a1.rs` | 405 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/law_replay/group_a2.rs` | 485 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/group_b1.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/group_b1_scan.rs` | 195 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/law_replay/group_b2.rs` | 213 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/law_replay/group_b2.rs` | 211 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/group_c1.rs` | 368 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/group_c2.rs` | 298 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/law_replay/group_c3.rs` | 369 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/law_replay/group_c3.rs` | 373 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/group_d1.rs` | 425 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/group_d1b.rs` | 172 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/group_d2.rs` | 481 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/group_d3.rs` | 482 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/group_d4.rs` | 418 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/law_replay/guards.rs` | 368 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/law_replay/incremental.rs` | 443 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/law_replay/incremental_commit.rs` | 470 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/law_replay/guards.rs` | 407 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/law_replay/incremental.rs` | 500 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/law_replay/incremental_commit.rs` | 481 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/incremental_edits.rs` | 499 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/incremental_extract.rs` | 400 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/incremental_hash.rs` | 313 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/incremental_validate.rs` | 319 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/index.rs` | 495 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/monoid.rs` | 487 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/law_replay/purity_cache.rs` | 387 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/law_replay/purity_cache.rs` | 392 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/r3_cov_domain_tests.rs` | 490 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/r3_cov_inc2_tests.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/law_replay/r3_cov_inc3_tests.rs` | 470 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
@@ -2396,9 +2404,9 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-verify` | `crates/zed-verify/src/law_replay/r3_cov_laws_tests.rs` | 416 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/lib.rs` | 313 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/linear.rs` | 238 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/par_fork_verify.rs` | 359 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/par_fork_verify/crypto.rs` | 295 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed | `R7-R1-W2/sealed` |
-| `zed-verify` | `crates/zed-verify/src/par_fork_verify/spec.rs` | 303 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed | `R7-R1-W2/sealed` |
+| `zed-verify` | `crates/zed-verify/src/par_fork_verify.rs` | 375 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/par_fork_verify/crypto.rs` | 380 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed | `R7-R1-W2/sealed` |
+| `zed-verify` | `crates/zed-verify/src/par_fork_verify/spec.rs` | 369 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed | `R7-R1-W2/sealed` |
 | `zed-verify` | `crates/zed-verify/src/proof_kernel.rs` | 54 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/proof_kernel/check.rs` | 390 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/proof_kernel/check_rules.rs` | 283 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
@@ -2447,7 +2455,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-verify` | `crates/zed-verify/src/stream_fuse_check_replay.rs` | 472 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/tactics.rs` | 35 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/tactics/bilinear_catalog.rs` | 449 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/tactics/kernel_bridge.rs` | 259 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/tactics/kernel_bridge.rs` | 289 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/tactics/omega.rs` | 454 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/tactics/omega_witness.rs` | 184 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/tactics/types.rs` | 220 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
@@ -2460,7 +2468,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-verify` | `crates/zed-verify/src/termination_lex.rs` | 398 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/termination_linear.rs` | 396 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/termination_zir.rs` | 22 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/termination_zir_arith.rs` | 317 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/termination_zir_arith.rs` | 318 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/termination_zir_bounds.rs` | 415 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/termination_zir_bounds_ext.rs` | 440 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/termination_zir_ctx.rs` | 487 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
@@ -2475,7 +2483,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-verify` | `crates/zed-verify/src/trace_order_disjoint.rs` | 178 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/trace_order_error.rs` | 304 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/trace_order_scc.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
-| `zed-verify` | `crates/zed-verify/src/trace_order_stream.rs` | 322 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
+| `zed-verify` | `crates/zed-verify/src/trace_order_stream.rs` | 333 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/trace_order_stream_peel.rs` | 212 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/trace_order_tier3.rs` | 369 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
 | `zed-verify` | `crates/zed-verify/src/trace_order_verify.rs` | 393 | `PARITY_COMPLETE_R8_01` | zed/compiler/verify.zed + zed/verify/self_proofs.zed | `R8-01/sealed` |
@@ -2546,7 +2554,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-zir` | `crates/zed-zir/src/contify_plan.rs` | 468 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/contify_region_ops.rs` | 470 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/contify_rewrite.rs` | 475 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/ddg_codec.rs` | 191 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/ddg_codec.rs` | 204 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/ddg_hash.rs` | 144 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/ddg_rank.rs` | 156 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/ddg_text.rs` | 246 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
@@ -2561,7 +2569,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-zir` | `crates/zed-zir/src/frames_lower.rs` | 341 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/frames_lower_access.rs` | 346 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/frames_validate.rs` | 448 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/hash.rs` | 461 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/hash.rs` | 466 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/hash/captures.rs` | 368 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/hash/merkle.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/hash/scc.rs` | 480 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
@@ -2577,21 +2585,21 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-zir` | `crates/zed-zir/src/intrinsics.rs` | 384 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R7-R1-W2/sealed` |
 | `zed-zir` | `crates/zed-zir/src/intrinsics_tiers.rs` | 486 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R7-R1-W2/sealed` |
 | `zed-zir` | `crates/zed-zir/src/ir.rs` | 443 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/ir_ops.rs` | 476 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/ir_ops.rs` | 479 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/keypath.rs` | 476 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/keypath_codec.rs` | 199 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/keypath_hash.rs` | 252 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/keypath_lineage.rs` | 338 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/keypath_text.rs` | 236 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/layout.rs` | 362 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/layout/combinators.rs` | 376 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/layout/combinators.rs` | 375 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/layout/dim.rs` | 353 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/layout/eval.rs` | 192 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/layout/mode.rs` | 170 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/layout/product.rs` | 189 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/layout/swizzle.rs` | 375 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/layout/witness.rs` | 257 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/lib.rs` | 371 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/layout/swizzle.rs` | 372 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/layout/witness.rs` | 272 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/lib.rs` | 374 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/niche.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R7-R1-W2/sealed` |
 | `zed-zir` | `crates/zed-zir/src/par_bool.rs` | 475 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/par_fork.rs` | 429 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
@@ -2601,18 +2609,18 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-zir` | `crates/zed-zir/src/par_fork_validate.rs` | 466 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/patch.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/patch_codec.rs` | 289 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/patch_dynamic.rs` | 326 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/patch_dynamic_eval.rs` | 240 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/patch_dynamic_lower.rs` | 484 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/patch_dynamic.rs` | 339 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/patch_dynamic_eval.rs` | 235 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/patch_dynamic_lower.rs` | 492 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/patch_dynamic_lower_rank.rs` | 272 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/patch_dynamic_lower_seq.rs` | 455 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/patch_eval.rs` | 458 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/patch_eval/fn_overlay.rs` | 86 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/patch_hash.rs` | 123 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/patch_interp.rs` | 496 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/patch_interp.rs` | 494 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/patch_interp/fn_vm.rs` | 223 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/patch_interp/prims.rs` | 93 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/patch_lower.rs` | 449 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/patch_lower.rs` | 493 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/patch_lower/fn_emit.rs` | 220 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/patch_lower/fn_folds.rs` | 290 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/patch_lower/fn_overlay.rs` | 398 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
@@ -2623,8 +2631,8 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-zir` | `crates/zed-zir/src/patch_validate.rs` | 355 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/patch_validate/sim.rs` | 215 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/pretty.rs` | 50 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/prim_meta.rs` | 380 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/prim_meta_ext.rs` | 225 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R7-R1-W2/sealed` |
+| `zed-zir` | `crates/zed-zir/src/prim_meta.rs` | 381 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/prim_meta_ext.rs` | 228 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R7-R1-W2/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_alias.rs` | 257 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_borrow.rs` | 498 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_dismantle.rs` | 474 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
@@ -2633,7 +2641,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-zir` | `crates/zed-zir/src/rc_insert.rs` | 481 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_insert/scratch.rs` | 64 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R7-R1-W2/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_liveness.rs` | 483 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/rc_liveness/tree.rs` | 318 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R7-R1-W2/sealed` |
+| `zed-zir` | `crates/zed-zir/src/rc_liveness/tree.rs` | 325 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R7-R1-W2/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_model.rs` | 407 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_outcomes.rs` | 380 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_outcomes_atoms.rs` | 456 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
@@ -2650,7 +2658,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-zir` | `crates/zed-zir/src/rc_verify.rs` | 497 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_verify/calls.rs` | 447 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_verify/indep_layout.rs` | 284 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/rc_verify/indep_liveness.rs` | 438 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/rc_verify/indep_liveness.rs` | 446 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_verify/state.rs` | 77 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_verify/tables.rs` | 132 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rc_verify_dismantle.rs` | 486 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
@@ -2660,14 +2668,14 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-zir` | `crates/zed-zir/src/rc_verify_restitute.rs` | 487 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rec.rs` | 478 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rec/emit.rs` | 482 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/rec/eval.rs` | 377 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/rec/eval.rs` | 405 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rec/exit.rs` | 403 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rec/hash.rs` | 152 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/rec/lower.rs` | 296 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/remap.rs` | 485 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/remap_codec.rs` | 479 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/remap_codec_tags.rs` | 196 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/remap_emit.rs` | 469 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/remap_emit.rs` | 427 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/remap_emit/sign.rs` | 234 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/remap_emit/sign_tests.rs` | 275 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/remap_hash.rs` | 272 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
@@ -2698,7 +2706,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-zir` | `crates/zed-zir/src/share_error.rs` | 138 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/share_graph.rs` | 457 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/share_lift.rs` | 20 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/share_prim.rs` | 223 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/share_prim.rs` | 224 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/share_promote.rs` | 293 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/share_verify.rs` | 332 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/share_verify_nodes.rs` | 434 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
@@ -2709,7 +2717,7 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zed-zir` | `crates/zed-zir/src/stream_ir_hash.rs` | 412 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/stream_ir_hash_scc.rs` | 418 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/stream_ir_ops.rs` | 224 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
-| `zed-zir` | `crates/zed-zir/src/stream_ir_validate.rs` | 295 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
+| `zed-zir` | `crates/zed-zir/src/stream_ir_validate.rs` | 307 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/theta.rs` | 396 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/theta_codec.rs` | 315 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
 | `zed-zir` | `crates/zed-zir/src/theta_codec_ty.rs` | 408 | `PARITY_COMPLETE_R8_01` | zed/compiler/zir.zed | `R8-01/sealed` |
@@ -2750,33 +2758,33 @@ Active parallel tracks creating new Rust production files after baseline `601a30
 | `zedc` | `crates/zedc/src/abi_and_proof/numeric.rs` | 73 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/agent_commands.rs` | 236 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/agent_commands_tests.rs` | 495 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
-| `zedc` | `crates/zedc/src/commands.rs` | 391 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/commands.rs` | 516 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/commands_tests.rs` | 875 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
-| `zedc` | `crates/zedc/src/cover_and_ports.rs` | 454 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/cover_and_ports.rs` | 269 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/cover_and_ports/probes.rs` | 185 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/cover_and_ports/probes_tests.rs` | 75 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/cover_and_ports/runtime.rs` | 222 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/diff_commands.rs` | 292 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
-| `zedc` | `crates/zedc/src/doc_commands.rs` | 211 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/doc_commands.rs` | 272 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/gpu_commands.rs` | 256 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
-| `zedc` | `crates/zedc/src/info_and_test.rs` | 329 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/info_and_test.rs` | 324 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/info_and_test/harness.rs` | 205 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/info_and_test/property.rs` | 208 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/info_and_test/runner.rs` | 167 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/info_and_test/runner_tests.rs` | 99 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/info_and_test/verdict.rs` | 144 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/inspect_commands.rs` | 138 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
-| `zedc` | `crates/zedc/src/lib.rs` | 476 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/lib.rs` | 508 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/lsp_commands.rs` | 491 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/lsp_json.rs` | 499 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/main.rs` | 9 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/merge_driver.rs` | 200 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
-| `zedc` | `crates/zedc/src/pkg_commands.rs` | 386 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/pkg_commands.rs` | 459 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/protocol_commands.rs` | 402 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
-| `zedc` | `crates/zedc/src/repl.rs` | 72 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/repl.rs` | 87 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/repl/cli.rs` | 58 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/repl/native.rs` | 132 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/repl/session.rs` | 343 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
-| `zedc` | `crates/zedc/src/repl/tests.rs` | 63 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
+| `zedc` | `crates/zedc/src/repl/tests.rs` | 127 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/rewrite_commands.rs` | 253 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |
 | `zedc` | `crates/zedc/src/rewrite_commands_tests.rs` | 170 | `HOST_ONLY_INFRA` | zed/compiler/zedc.zed (host bootstrap CLI shim) | `host-infra` |

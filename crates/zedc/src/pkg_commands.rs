@@ -6,13 +6,13 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use zed_driver::{
-    BuildConfig, DiagFormat, OptLevel, OracleConfig, PackageConfig, RemarkFilter, RepairSafety,
-    RunConfig, StdPortHost, SyntaxMode, build_aot, build_aot_with_cpu_tiers,
-    compile_workspace_file, entry_arity, fix_plan_workspace, format_word_surface, kernel_to_word,
-    parse_cpu_tiers_flag, parse_max_safety, pin_workspace, render_target_blocker,
-    render_unit_opt_remarks, render_workspace_diagnostics_with_remarks, run_jit_recorded,
-    run_jit_with_cli_args, validate_target_request, verify_cli_differential_with_mode,
-    verify_differential_with_mode,
+    BuildConfig, CompileConfig, CompiledUnit, DiagFormat, MiddleEndLevel, OptLevel, OracleConfig,
+    PackageConfig, RemarkFilter, RepairSafety, RunConfig, StdPortHost, SyntaxMode, build_aot,
+    compile_source_with_cpu_tiers, compile_workspace_file, entry_arity, fix_plan_workspace,
+    format_word_surface, kernel_to_word, parse_cpu_tiers_flag, parse_max_safety, pin_workspace,
+    render_target_blocker, render_unit_opt_remarks, render_workspace_diagnostics_with_remarks,
+    run_jit_recorded, run_jit_with_cli_args, validate_target_request,
+    verify_cli_differential_with_mode, verify_differential_with_mode,
 };
 use zed_rt::RtContext;
 
@@ -73,6 +73,7 @@ pub(crate) struct CheckOpts<'a> {
     pub(crate) max_safety: Option<&'a str>,
     pub(crate) json: bool,
     pub(crate) opt: OptLevel,
+    pub(crate) middle_end: MiddleEndLevel,
     pub(crate) remarks: Option<&'a str>,
     pub(crate) deny_warnings: bool,
     pub(crate) syntax_mode: SyntaxMode,
@@ -84,6 +85,7 @@ pub(crate) fn cmd_check_pkg(opts: &CheckOpts<'_>) -> Result<String> {
     let cfg = PackageConfig {
         verify_pins: opts.verify_pins,
         syntax_mode: opts.syntax_mode,
+        middle_end: opts.middle_end,
         ..PackageConfig::default()
     };
     let ws = compile_workspace_file(opts.file, cfg)?;
@@ -100,13 +102,18 @@ pub(crate) fn cmd_check_pkg(opts: &CheckOpts<'_>) -> Result<String> {
         let report = fix_plan_workspace(&ws, ceiling, effective_fmt == DiagFormat::Json);
         return Ok(report.rendered);
     }
-    let rendered = render_workspace_diagnostics_with_remarks(
+    let mut rendered = render_workspace_diagnostics_with_remarks(
         &ws,
         effective_fmt,
         opts.opt,
         true,
         remark_filter,
     )?;
+    if effective_fmt != DiagFormat::Json
+        && let Some(unit) = ws.compiled.as_ref()
+    {
+        rendered.push_str(&middle_end_line(unit, remark_filter));
+    }
     if ws.has_errors() || (opts.deny_warnings && ws.diagnostics.warning_count() > 0) {
         bail!("{rendered}");
     }
@@ -162,9 +169,7 @@ pub(crate) fn cmd_run_pkg(args: &RunArgs<'_>, verify_pins: bool) -> Result<Strin
             args.enable_proof_opts,
             remark_filter,
         )?;
-        if !remarks.is_empty() {
-            eprint!("{remarks}");
-        }
+        eprint!("{remarks}{}", middle_end_line(unit, remark_filter));
     }
     let caps = default_cli_caps();
     let run_cfg = RunConfig {
@@ -213,6 +218,7 @@ fn run_workspace(
     let cfg = PackageConfig {
         verify_pins,
         syntax_mode: args.syntax_mode,
+        middle_end: args.middle_end,
         ..PackageConfig::default()
     };
     let (label, mut source) = read_source(args.file)?;
@@ -222,7 +228,7 @@ fn run_workspace(
         let unit = zed_driver::compile_source_with_mode(
             &label,
             &source,
-            Default::default(),
+            CompileConfig::at(args.middle_end),
             args.syntax_mode,
         )?;
         zed_driver::CompiledWorkspace {
@@ -268,6 +274,7 @@ fn run_diff_interp_mode(
         enable_proof_opts: args.enable_proof_opts,
         strip_aot: true,
         port_caps: default_cli_caps(),
+        ..OracleConfig::default()
     };
     if entry_arity(unit, true) == Some(1) {
         let arg0 = args.file.to_string_lossy().into_owned();
@@ -331,34 +338,48 @@ pub(crate) fn cmd_build_pkg(
             bail!("{}", render_target_blocker(&blocker, json));
         }
     }
-    let parsed_tiers = match args.cpu_tiers {
-        Some(tier_spec) => Some((parse_cpu_tiers_flag(tier_spec)?, read_source(args.file)?)),
-        None => None,
-    };
-    let cfg = PackageConfig {
-        verify_pins,
-        syntax_mode: args.syntax_mode,
-        ..PackageConfig::default()
-    };
-    let ws = compile_workspace_file(args.file, cfg)?;
-    if ws.has_errors() && json {
-        bail!("{}", ws.render_diagnostics(DiagFormat::Json));
-    }
+    let bcfg = make_build_config(args);
     let deny_warns = args.deny_warnings || args.strict;
-    if deny_warns && ws.diagnostics.warning_count() > 0 {
-        let fmt = if json {
-            DiagFormat::Json
-        } else {
-            DiagFormat::Plain
-        };
-        bail!("{}", ws.render_diagnostics(fmt));
-    }
-    let unit = ws.require_compiled()?;
-    let remarks = if remark_filter.is_enabled() {
-        render_unit_opt_remarks(unit, DiagFormat::Plain, args.opt, true, remark_filter)?
+    let diag_fmt = if json {
+        DiagFormat::Json
     } else {
-        String::new()
+        DiagFormat::Plain
     };
+    let (built, remarks) = if let Some(tier_spec) = args.cpu_tiers {
+        build_cpu_tiers_pkg(args, tier_spec, &bcfg, remark_filter, deny_warns, diag_fmt)?
+    } else {
+        let cfg = PackageConfig {
+            verify_pins,
+            syntax_mode: args.syntax_mode,
+            middle_end: args.middle_end,
+            ..PackageConfig::default()
+        };
+        let ws = compile_workspace_file(args.file, cfg)?;
+        if ws.has_errors() && json {
+            bail!("{}", ws.render_diagnostics(DiagFormat::Json));
+        }
+        if deny_warns && ws.diagnostics.warning_count() > 0 {
+            bail!("{}", ws.render_diagnostics(diag_fmt));
+        }
+        let unit = ws.require_compiled()?;
+        let remarks = build_remarks(unit, bcfg.opt_level, bcfg.enable_proof_opts, remark_filter)?;
+        (build_aot(unit, &bcfg)?, remarks)
+    };
+    let summary = format!(
+        "built {} ({} bytes, stripped={}, dwarf_lines={})",
+        built.binary.path.display(),
+        built.binary.size_bytes,
+        built.binary.stripped,
+        built.debug_summary.line_rows,
+    );
+    if remarks.is_empty() {
+        Ok(summary)
+    } else {
+        Ok(format!("{}\n{summary}", remarks.trim_end_matches('\n')))
+    }
+}
+
+fn make_build_config(args: &BuildArgs<'_>) -> BuildConfig {
     let mut bcfg = BuildConfig::new(args.output);
     bcfg.strip = if args.debug { false } else { args.strip };
     bcfg.emit_dwarf = if args.debug || args.debug_info {
@@ -375,22 +396,53 @@ pub(crate) fn cmd_build_pkg(
     bcfg.stack_limit = args.stack_limit;
     bcfg.port_caps = default_cli_caps();
     bcfg.output_mode = args.output_mode;
-    let built = if let Some((tiers, (fname, src))) = parsed_tiers {
-        build_aot_with_cpu_tiers(&fname, &src, &tiers, &bcfg)?.0
-    } else {
-        build_aot(unit, &bcfg)?
-    };
-    let summary = format!(
-        "built {} ({} bytes, stripped={}, dwarf_lines={})",
-        built.binary.path.display(),
-        built.binary.size_bytes,
-        built.binary.stripped,
-        built.debug_summary.line_rows,
-    );
-    if remarks.is_empty() {
-        Ok(summary)
-    } else {
-        Ok(format!("{}\n{summary}", remarks.trim_end_matches('\n')))
+    bcfg
+}
+
+fn build_cpu_tiers_pkg(
+    args: &BuildArgs<'_>,
+    tier_spec: &str,
+    bcfg: &BuildConfig,
+    remark_filter: RemarkFilter,
+    deny_warns: bool,
+    diag_fmt: DiagFormat,
+) -> Result<(zed_driver::BuildOutput, String)> {
+    let tiers = parse_cpu_tiers_flag(tier_spec)?;
+    let (fname, src) = read_source(args.file)?;
+    let compiled =
+        compile_source_with_cpu_tiers(&fname, &src, &tiers, CompileConfig::at(args.middle_end))?;
+    if compiled.unit.has_errors() || (deny_warns && compiled.unit.diagnostics.warning_count() > 0) {
+        bail!("{}", compiled.unit.render_diagnostics(diag_fmt));
+    }
+    let remarks = build_remarks(
+        &compiled.unit,
+        bcfg.opt_level,
+        bcfg.enable_proof_opts,
+        remark_filter,
+    )?;
+    Ok((build_aot(&compiled.unit, bcfg)?, remarks))
+}
+
+/// Renders the optimization remarks and the middle-end line that `zedc build --remarks` prints.
+fn build_remarks(
+    unit: &CompiledUnit,
+    opt: OptLevel,
+    enable_proof_opts: bool,
+    filter: RemarkFilter,
+) -> Result<String> {
+    if !filter.is_enabled() {
+        return Ok(String::new());
+    }
+    let rendered =
+        render_unit_opt_remarks(unit, DiagFormat::Plain, opt, enable_proof_opts, filter)?;
+    Ok(format!("{rendered}{}", middle_end_line(unit, filter)))
+}
+
+/// Renders the middle-end counter line shown with `--remarks=all|opt`.
+fn middle_end_line(unit: &CompiledUnit, filter: RemarkFilter) -> String {
+    match (filter, unit.middle_end) {
+        (RemarkFilter::All | RemarkFilter::Opt, Some(report)) => format!("{report}\n"),
+        _ => String::new(),
     }
 }
 

@@ -97,6 +97,67 @@ fn emit_affine_lambda(
     Ok(b.emit_lambda(rid, lr, 1, 1, &[], fact, sp())?.1)
 }
 
+/// Root of the Law 6 case: an affine `Reindex` shifts positions, so it does
+/// not distribute over `ArrayConcat`; a value-only `Discard` predicate does.
+#[derive(Clone, Copy)]
+enum Law6Root {
+    AffineReindex,
+    PositiveDiscard,
+}
+
+/// `f(a: Unique, b: Unique) = len(concat(a, b)) + len(root(concat(a, b)))`
+/// with a `Unique` function value for `root`.
+fn law6_module(interner: &Interner, f: SymId, root: Law6Root) -> Result<ZirModule, Box<dyn Error>> {
+    let mut b = ModuleBuilder::new();
+    let arr = ParamSpec::new(f_unique(f_arr_int()));
+    let (fid, rid, ps) = b.begin_function(f, &[arr.clone(), arr], true, sp())?;
+    b.set_entry(fid);
+    let (_, u) = b.emit_prim(rid, PrimOp::ArrayConcat, &[ps[0], ps[1]], f_arr_int(), sp())?;
+    let (_, extra_len) = b.emit_prim(rid, PrimOp::ArrayLen, &[u], f_int(), sp())?;
+    let (op, remap, cert, lam) = match root {
+        Law6Root::AffineReindex => (
+            PrimOp::Reindex,
+            ZirRemapOp::Reindex {
+                move_kind: RemapMoveKind::Repack,
+                has_val_fn: false,
+            },
+            Some(affine_cert(interner, 1, 1)),
+            emit_affine_lambda(&mut b, rid, 1, true)?,
+        ),
+        Law6Root::PositiveDiscard => {
+            let (lr, lp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(f_int())])?;
+            let (_, c) = b.emit_const(lr, ConstVal::Int(Int::zero()), f_int(), sp())?;
+            let (_, gt) = b.emit_prim(lr, PrimOp::Gt, &[lp[0], c], f_bool(), sp())?;
+            b.set_region_results(lr, &[gt])?;
+            let fact = f_unique(EdgeFact::typed(ZirType::Function {
+                params: vec![ZirType::Int],
+                results: vec![ZirType::Bool],
+            }));
+            let lam = b.emit_lambda(rid, lr, 1, 1, &[], fact, sp())?.1;
+            (
+                PrimOp::Discard,
+                ZirRemapOp::Discard { top_down: false },
+                None,
+                lam,
+            )
+        }
+    };
+    let (rn, r) = b.emit_prim(rid, op, &[u, lam], f_arr_int(), sp())?;
+    let (_, r_len) = b.emit_prim(rid, PrimOp::ArrayLen, &[r], f_int(), sp())?;
+    let (_, sum) = b.emit_prim(rid, PrimOp::Add, &[extra_len, r_len], f_int(), sp())?;
+    b.set_region_results(rid, &[sum])?;
+    let mut m = b.finish();
+    m.remaps.push(NodeRemapInfo {
+        node: rn,
+        op: remap,
+        cert,
+        lineage: LineageTransform::Preserve,
+        empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
+        may_collide: false,
+    });
+    Ok(m)
+}
+
 #[test]
 fn r3_21_laws_6_9_12_22_unique_downgrade_and_vec_merger_escape() -> TestRes {
     let mut interner = Interner::new();
@@ -106,36 +167,11 @@ fn r3_21_laws_6_9_12_22_unique_downgrade_and_vec_merger_escape() -> TestRes {
 
     // (a) Law 6 (`DisjointUnionDistribution`): Unique lambda AND shared-concat Unique inputs downgraded to Shared.
     {
-        let mut b = ModuleBuilder::new();
-        let (fid, rid, ps) = b.begin_function(
-            f,
-            &[
-                ParamSpec::new(f_unique(f_arr_int())),
-                ParamSpec::new(f_unique(f_arr_int())),
-            ],
-            true,
-            sp(),
-        )?;
-        b.set_entry(fid);
-        let (_, u) = b.emit_prim(rid, PrimOp::ArrayConcat, &[ps[0], ps[1]], f_arr_int(), sp())?;
-        let (_, extra_len) = b.emit_prim(rid, PrimOp::ArrayLen, &[u], f_int(), sp())?;
-        let lam = emit_affine_lambda(&mut b, rid, 1, true)?;
-        let (rn, r) = b.emit_prim(rid, PrimOp::Reindex, &[u, lam], f_arr_int(), sp())?;
-        let (_, r_len) = b.emit_prim(rid, PrimOp::ArrayLen, &[r], f_int(), sp())?;
-        let (_, sum) = b.emit_prim(rid, PrimOp::Add, &[extra_len, r_len], f_int(), sp())?;
-        b.set_region_results(rid, &[sum])?;
-        let mut m = b.finish();
-        m.remaps.push(NodeRemapInfo {
-            node: rn,
-            op: ZirRemapOp::Reindex {
-                move_kind: RemapMoveKind::Repack,
-                has_val_fn: false,
-            },
-            cert: Some(affine_cert(&interner, 1, 1)),
-            lineage: LineageTransform::Preserve,
-            empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
-            may_collide: false,
-        });
+        // An affine reindex over a concatenation is position-dependent: no rewrite.
+        let m = law6_module(&interner, f, Law6Root::AffineReindex)?;
+        let res = apply_law(&m, &interner, AlgebraLawId::DisjointUnionDistribution, &cfg)?;
+        assert!(res.cert.steps.is_empty(), "{:?}", res.cert.steps);
+        let m = law6_module(&interner, f, Law6Root::PositiveDiscard)?;
         let res = apply_law(&m, &interner, AlgebraLawId::DisjointUnionDistribution, &cfg)?;
         assert_eq!(res.cert.steps.len(), 1);
         validate_module(&res.module)?;

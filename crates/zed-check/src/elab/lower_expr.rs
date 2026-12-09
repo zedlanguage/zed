@@ -17,8 +17,15 @@ use crate::elab::lower_expr_ctrl::step_control_flow;
 use crate::elab::lower_expr_enter::{enter_expr, exec_stmt, finish_is};
 use crate::elab::lower_expr_record::run_record_step;
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, drain_vals, pop_val};
+use crate::elab::lower_expr_with::finish_must_consume;
 use crate::elab::lower_gen::{GenLowerState, drain_gen_frames, try_enter_gen_expr};
 use crate::elab::lower_gen_break::expr_frames_demand_mode;
+use crate::elab::lower_interp::finish_zir_string_interp;
+use crate::elab::lower_local_decl::finish_zir_local_func;
+use crate::elab::lower_par_bool::step_zir_par_bool;
+use crate::elab::lower_r3_ops::run_r3_step;
+use crate::elab::lower_reduce::run_zir_reduce;
+use crate::elab::lower_remap::run_remap_step;
 use crate::elab::lower_unit_rw::intercept;
 
 pub use crate::elab::lower_expr_with::lower_unit_to_zir;
@@ -90,9 +97,7 @@ fn run_step(
             ctx.bind_local(def_id, Some(name), val);
             Ok(())
         }
-        LowerStep::FinishLocalFunc(st) => {
-            crate::elab::lower_local_decl::finish_zir_local_func(ctx, *st, vals)
-        }
+        LowerStep::FinishLocalFunc(st) => finish_zir_local_func(ctx, *st, vals),
         LowerStep::FinishReturnStmt { count, fact, span } => {
             finish_return_stmt(ctx, count, fact, span, vals);
             Ok(())
@@ -103,18 +108,13 @@ fn run_step(
         }
         LowerStep::Record(rs) => run_record_step(ctx, rs, work, vals),
         LowerStep::Coll(cs) => crate::elab::lower_expr_coll::run_coll_step(ctx, cs, vals),
-        LowerStep::Remap(rs) => crate::elab::lower_remap::run_remap_step(ctx, *rs, vals),
-        LowerStep::R3(r3) => crate::elab::lower_r3_ops::run_r3_step(ctx, *r3, vals),
-        LowerStep::FinishStringInterp(st) => {
-            crate::elab::lower_interp::finish_zir_string_interp(ctx, st, vals)
-        }
+        LowerStep::Remap(rs) => run_remap_step(ctx, *rs, vals),
+        LowerStep::R3(r3) => run_r3_step(ctx, *r3, vals),
+        LowerStep::Reduce(st) => run_zir_reduce(ctx, *st, vals),
+        LowerStep::FinishStringInterp(st) => finish_zir_string_interp(ctx, st, vals),
         LowerStep::DiscardGuard(dg) => run_discard_guard_step(ctx, *dg, work, vals),
-        LowerStep::FinishMustConsume(tag, span) => {
-            crate::elab::lower_expr_with::finish_must_consume(ctx, tag, span, vals)
-        }
-        LowerStep::ParBool(st) => {
-            crate::elab::lower_par_bool::step_zir_par_bool(ctx, *st, work, vals)
-        }
+        LowerStep::FinishMustConsume(tag, span) => finish_must_consume(ctx, tag, span, vals),
+        LowerStep::ParBool(st) => step_zir_par_bool(ctx, *st, work, vals),
         other => step_control_flow(ctx, other, work, vals),
     }
 }

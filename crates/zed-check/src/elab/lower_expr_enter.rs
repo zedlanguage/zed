@@ -143,17 +143,14 @@ fn enter_op_or_coll_expr(
             work.push(LowerStep::EnterExpr(operand));
             Ok(())
         }
-        Expr::Binary {
-            op: op @ (BinOp::And | BinOp::Or),
-            lhs,
-            rhs,
-        } => {
+        Expr::Binary { op, lhs, rhs } if matches!(op, BinOp::And | BinOp::Or) => {
             if is_pruned_short_circuit_rhs(ctx.ast, ctx.typed, op, lhs, rhs) {
                 work.push(LowerStep::EnterExpr(lhs));
                 return Ok(());
             }
+            let is_and = op == BinOp::And;
             work.push(LowerStep::AfterShortCircuitLhs {
-                is_and: op == BinOp::And,
+                is_and,
                 rhs,
                 fact,
                 span,
@@ -163,6 +160,11 @@ fn enter_op_or_coll_expr(
             work.push(LowerStep::EnterExpr(lhs));
             Ok(())
         }
+        Expr::Binary {
+            op: BinOp::Reduce,
+            lhs,
+            rhs,
+        } => crate::elab::lower_reduce::enter_zir_reduce(ctx, eid, lhs, rhs, fact, span, work),
         Expr::Binary { op, lhs, rhs } => {
             work.push(LowerStep::FinishBinary { op, fact, span });
             work.push(LowerStep::PopNonTail);

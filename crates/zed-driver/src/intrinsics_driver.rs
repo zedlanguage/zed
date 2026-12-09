@@ -145,6 +145,7 @@ pub(crate) fn stage_unit_default_intrinsics(staged: &mut StagedUnit) -> Result<(
 
 type TierStagePlan = (
     IntrinsicStageReport,
+    Option<crate::middle_end::MiddleEndReport>,
     Option<TraceOrderCert>,
     Option<TraceOrderCert>,
     Vec<TierVectorPlan>,
@@ -154,13 +155,26 @@ fn stage_and_plan_tiers(
     staged: &mut StagedUnit,
     diagnostics: &zed_diag::DiagBag,
     effective_tiers: &[CpuTierSpec],
+    middle_end_level: crate::middle_end::MiddleEndLevel,
     interner: &mut Interner,
 ) -> Result<TierStagePlan, DriverError> {
     if diagnostics.has_errors() {
-        return Ok((IntrinsicStageReport::default(), None, None, Vec::new()));
+        return Ok((
+            IntrinsicStageReport::default(),
+            None,
+            None,
+            None,
+            Vec::new(),
+        ));
     }
     let Some(res) = staged.residual.as_mut() else {
-        return Ok((IntrinsicStageReport::default(), None, None, Vec::new()));
+        return Ok((
+            IntrinsicStageReport::default(),
+            None,
+            None,
+            None,
+            Vec::new(),
+        ));
     };
     let orig = std::mem::take(&mut res.residual_module);
     let (shaken, rc, rep) = if effective_tiers.len() <= 1 {
@@ -171,6 +185,11 @@ fn stage_and_plan_tiers(
     res.residual_module = shaken;
     res.residual_rc_plan = rc;
     res.tree_shake_stats = compose_intrinsic_shake_stats(&res.tree_shake_stats, &rep.tree_shake);
+    let middle_end = Some(crate::middle_end::run_middle_end(
+        staged,
+        interner,
+        middle_end_level,
+    )?);
     let (pre_cert, post_cert) = attach_compiled_ddg_certs(staged, diagnostics, interner)?;
     let plans = staged.residual.as_ref().map_or(Ok(Vec::new()), |res| {
         let has_cs = !res.residual_module.cryptosafe_funcs.is_empty();
@@ -182,7 +201,7 @@ fn stage_and_plan_tiers(
         )
         .map_err(rt_err)
     })?;
-    Ok((rep, pre_cert, post_cert, plans))
+    Ok((rep, middle_end, pre_cert, post_cert, plans))
 }
 
 /// Compiles `source` for explicit `tiers`, running stage-time `TargetHasIntrinsic`
@@ -218,8 +237,14 @@ pub fn compile_source_with_cpu_tiers(
     } else {
         tiers.to_vec()
     };
-    let (stage_report, pre_spec_trace_order_cert, trace_order_cert, vector_plans) =
-        stage_and_plan_tiers(&mut staged, &diagnostics, &effective_tiers, &mut interner)?;
+    let (stage_report, middle_end, pre_spec_trace_order_cert, trace_order_cert, vector_plans) =
+        stage_and_plan_tiers(
+            &mut staged,
+            &diagnostics,
+            &effective_tiers,
+            config.middle_end,
+            &mut interner,
+        )?;
     let unit = CompiledUnit {
         sources,
         file_id,
@@ -230,6 +255,7 @@ pub fn compile_source_with_cpu_tiers(
         prelude_used: prepared.prelude_used,
         pre_spec_trace_order_cert,
         trace_order_cert,
+        middle_end,
     };
     Ok(MultiTierCompileOutput {
         unit,
@@ -274,6 +300,21 @@ fn ensure_no_compile_errors(unit: &CompiledUnit) -> Result<(), DriverError> {
     Ok(())
 }
 
+/// Compiles `source` for explicit `tiers` using `compile_cfg` and links a
+/// standalone AOT ELF executable.
+pub fn build_aot_with_cpu_tiers_and_config(
+    file_name: &str,
+    source: &str,
+    tiers: &[CpuTierSpec],
+    compile_cfg: CompileConfig,
+    build_cfg: &BuildConfig,
+) -> Result<(BuildOutput, MultiTierCompileOutput), DriverError> {
+    let compiled = compile_source_with_cpu_tiers(file_name, source, tiers, compile_cfg)?;
+    ensure_no_compile_errors(&compiled.unit)?;
+    let built = build_aot(&compiled.unit, build_cfg)?;
+    Ok((built, compiled))
+}
+
 /// Compiles `source` for explicit `tiers` and links a standalone AOT ELF executable.
 pub fn build_aot_with_cpu_tiers(
     file_name: &str,
@@ -281,11 +322,13 @@ pub fn build_aot_with_cpu_tiers(
     tiers: &[CpuTierSpec],
     build_cfg: &BuildConfig,
 ) -> Result<(BuildOutput, MultiTierCompileOutput), DriverError> {
-    let compiled =
-        compile_source_with_cpu_tiers(file_name, source, tiers, CompileConfig::default())?;
-    ensure_no_compile_errors(&compiled.unit)?;
-    let built = build_aot(&compiled.unit, build_cfg)?;
-    Ok((built, compiled))
+    build_aot_with_cpu_tiers_and_config(
+        file_name,
+        source,
+        tiers,
+        CompileConfig::default(),
+        build_cfg,
+    )
 }
 
 fn exec_aot_with_tier_mask(path: &Path, mask: Option<u64>) -> Result<String, DriverError> {

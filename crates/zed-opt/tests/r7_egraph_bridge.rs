@@ -11,9 +11,10 @@ use zed_num::{CanonF32, CanonF64, Int, Rat};
 use zed_opt::egraph::zir_bridge::{
     TAG_IEEE_FADD, TAG_IEEE_FDIV, TAG_IEEE_FMUL, TAG_IEEE_FSUB, ZirBridgeError, ZirConvergeConfig,
     converge_zir_func, emit_extracted_to_zir_module, lower_zir_func_to_egraph,
+    splice_extracted_funcs_into_module,
 };
 use zed_opt::egraph::{
-    EAcOp, EGraph, EGraphLimits, EGraphRewriteRule, EPatBuilder, EUnaryOp, ExtractedDag,
+    EAcOp, EBinOp, EGraph, EGraphLimits, EGraphRewriteRule, EPatBuilder, EUnaryOp, ExtractedDag,
     ExtractedId, ExtractedNode, RewriteSafety, RuleGuard,
 };
 use zed_span::Span;
@@ -738,7 +739,7 @@ fn bridge_p0_1_type_purity_totality_and_p0_2_emit_fail_closed_regressions() -> T
     ] {
         assert!(matches!(
             emit_extracted_to_zir_module(&dag, fn_sym, ptys, &rty, &interner),
-            Err(ZirBridgeError::UnsupportedNode { .. })
+            Err(ZirBridgeError::Reconstruct { .. })
         ));
     }
 
@@ -815,5 +816,104 @@ fn bridge_p0_1_type_purity_totality_and_p0_2_emit_fail_closed_regressions() -> T
         (TAG_IEEE_FADD, TAG_IEEE_FSUB, TAG_IEEE_FMUL, TAG_IEEE_FDIV),
         (0x1001, 0x1002, 0x1003, 0x1004)
     );
+    Ok(())
+}
+
+#[test]
+fn bridge_r2_rat_ac_arity_limit_and_splice_edges() -> TestRes {
+    let mut interner = Interner::new();
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let rat_f = EdgeFact::typed(ZirType::Rat);
+    let cfg = ZirConvergeConfig::default();
+
+    // 1. Rat convergence hits `ZirType::Rat => CertSort::Rat` in zir_bridge.rs.
+    let (rat_m, rat_f_id) = make_zir_fn(
+        &mut interner,
+        "rat_id",
+        std::slice::from_ref(&rat_f),
+        |_, _, p| Ok(p[0]),
+    )?;
+    let rat_conv = converge_zir_func(&rat_m, rat_f_id, &cfg, &interner)?;
+    assert_eq!(
+        verify_egraph_cert(&rat_conv.cert, &VerifyPolicy::strict_default())?.grade,
+        Grade::Proved
+    );
+    let mut preset_cfg = cfg.clone();
+    preset_cfg.cert.var_sorts = vec![(0, zed_verify::egraph_verify::CertSort::Rat)];
+    let rat_preset = converge_zir_func(&rat_m, rat_f_id, &preset_cfg, &interner)?;
+    assert_eq!(
+        verify_egraph_cert(&rat_preset.cert, &VerifyPolicy::strict_default())?.grade,
+        Grade::Proved
+    );
+
+    // 2. 3-leaf Add chain with `max_ac_arity = 2` hits AcArityLimitExceeded in lower.rs.
+    let (ac_m, ac_f_id) = make_zir_fn(
+        &mut interner,
+        "ac3",
+        &[int_f.clone(), int_f.clone(), int_f.clone()],
+        |b, r, p| {
+            let s01 = b
+                .emit_prim(r, PrimOp::Add, &[p[0], p[1]], int_f.clone(), sp)?
+                .1;
+            Ok(
+                b.emit_prim(r, PrimOp::Add, &[s01, p[2]], int_f.clone(), sp)?
+                    .1,
+            )
+        },
+    )?;
+    let mut tight = cfg.clone();
+    tight.limits = EGraphLimits {
+        max_ac_arity: 2,
+        ..EGraphLimits::default()
+    };
+    assert!(matches!(
+        converge_zir_func(&ac_m, ac_f_id, &tight, &interner),
+        Err(ZirBridgeError::EGraph(_))
+    ));
+
+    // 3. `splice_extracted_funcs_into_module` empty slice and invalid FuncId edges.
+    let cloned = splice_extracted_funcs_into_module(&ac_m, &[], &interner)?;
+    assert_eq!(cloned.nodes.len(), ac_m.nodes.len());
+    assert!(matches!(
+        splice_extracted_funcs_into_module(&ac_m, &[(FuncId(99), &rat_conv.extracted)], &interner),
+        Err(ZirBridgeError::InvalidFunction { func: FuncId(99) })
+    ));
+
+    // 4. `converge_zir_func` propagates reconstruction errors from `emit_extracted_to_zir_module`.
+    let (sub_m, sub_fid) = make_zir_fn(
+        &mut interner,
+        "sub_reconstruct_err",
+        &[int_f.clone(), int_f.clone()],
+        |b, body, p| {
+            Ok(
+                b.emit_prim(body, PrimOp::Sub, &[p[0], p[1]], int_f.clone(), sp)?
+                    .1,
+            )
+        },
+    )?;
+    let mut lb = EPatBuilder::new();
+    let la = lb.var(0);
+    let lbv = lb.var(1);
+    let lroot = lb.binary(EBinOp::Sub, la, lbv);
+    let lhs = lb.finish(lroot)?;
+    let mut rb = EPatBuilder::new();
+    let rroot = rb.op(99_999, vec![]);
+    let rhs = rb.finish(rroot)?;
+    let bad_op_rule = EGraphRewriteRule::new(
+        9_001,
+        "test_unsupported_custom_op",
+        lhs,
+        rhs,
+        RewriteSafety::SecretSafe,
+        RuleGuard::Always,
+        None,
+    )?;
+    let mut bad_emit_cfg = ZirConvergeConfig::default();
+    bad_emit_cfg.extra_rules.push(bad_op_rule);
+    assert!(matches!(
+        converge_zir_func(&sub_m, sub_fid, &bad_emit_cfg, &interner),
+        Err(ZirBridgeError::Reconstruct { .. })
+    ));
     Ok(())
 }

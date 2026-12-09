@@ -45,29 +45,16 @@ pub(crate) fn register_top_decls_filtered(
                 body,
                 ..
             } => {
-                if let Some(def_id) = ctx.resolved.decl_def(decl_id) {
-                    if live_defs.is_some_and(|live| !live.contains(&def_id)) {
-                        continue;
-                    }
-                    let (exported, implicit_exit0) =
-                        top_fn_flags(ctx, *local, *name, ret_ty.is_some(), *body);
-                    let fid = register_callable(
-                        ctx,
-                        def_id,
-                        *name,
-                        params,
-                        false,
-                        exported,
-                        implicit_exit0,
-                        *body,
-                        span,
-                    )?;
-                    crate::elab::lower_intrinsic::record_decl_intrinsic_and_cryptosafe(
-                        ctx, raw_id, fid,
-                    );
-                    if Some(*name) == main_sym || entry_candidate.is_none() {
-                        entry_candidate = Some(fid);
-                    }
+                if let Some(fid) = register_top_fn_or_method(
+                    ctx,
+                    live_defs,
+                    raw_id,
+                    decl_id,
+                    (*name, params, false, *body, span),
+                    top_fn_flags(ctx, *local, *name, ret_ty.is_some(), *body),
+                )? && (Some(*name) == main_sym || entry_candidate.is_none())
+                {
+                    entry_candidate = Some(fid);
                 }
             }
             Decl::Method {
@@ -77,16 +64,16 @@ pub(crate) fn register_top_decls_filtered(
                 body,
                 ..
             } => {
-                if let Some(def_id) = ctx.resolved.decl_def(decl_id) {
-                    if live_defs.is_some_and(|live| !live.contains(&def_id)) {
-                        continue;
-                    }
-                    let fid = register_callable(
-                        ctx, def_id, *name, params, true, !*local, false, *body, span,
-                    )?;
-                    if entry_candidate.is_none() {
-                        entry_candidate = Some(fid);
-                    }
+                if let Some(fid) = register_top_fn_or_method(
+                    ctx,
+                    live_defs,
+                    raw_id,
+                    decl_id,
+                    (*name, params, true, *body, span),
+                    (!*local, false),
+                )? && entry_candidate.is_none()
+                {
+                    entry_candidate = Some(fid);
                 }
             }
             Decl::Bind { targets, value, .. } => {
@@ -99,6 +86,40 @@ pub(crate) fn register_top_decls_filtered(
         ctx.builder.set_entry(fid);
     }
     Ok(())
+}
+
+fn register_top_fn_or_method(
+    ctx: &mut ZirLowerer<'_>,
+    live_defs: Option<&FastHashSet<DefId>>,
+    raw_id: DeclId,
+    decl_id: DeclId,
+    (name, params, has_self, body, span): (SymId, &[Param], bool, ExprId, Span),
+    (exported, implicit_exit0): (bool, bool),
+) -> Result<Option<FuncId>, ElabError> {
+    let Some(def_id) = ctx.resolved.decl_def(decl_id) else {
+        return Ok(None);
+    };
+    if live_defs.is_some_and(|live| !live.contains(&def_id)) {
+        return Ok(None);
+    }
+    let fid = register_callable(
+        ctx,
+        def_id,
+        name,
+        params,
+        has_self,
+        exported,
+        implicit_exit0,
+        body,
+        span,
+    )?;
+    crate::elab::lower_intrinsic::record_decl_intrinsic_and_cryptosafe(
+        ctx,
+        raw_id,
+        fid,
+        Some(body),
+    );
+    Ok(Some(fid))
 }
 
 fn top_fn_flags(
@@ -241,6 +262,7 @@ pub(crate) fn lower_registered_decls_filtered(
     live_defs: Option<&FastHashSet<DefId>>,
 ) -> Result<(), ElabError> {
     let mut top_exprs: Vec<ExprId> = Vec::new();
+    let mut top_cs = false;
     for &raw_id in top_decls {
         let decl_id = unwrap_annotated(ctx.ast, raw_id);
         match ctx.ast.decl(decl_id) {
@@ -271,7 +293,11 @@ pub(crate) fn lower_registered_decls_filtered(
                     lower_callable_body(ctx, def_id, false, span)?;
                 }
             }
-            Some(Decl::Expr(e)) => top_exprs.push(*e),
+            Some(Decl::Expr(e)) => {
+                top_cs |=
+                    crate::intrinsics::decl_has_cryptosafe_annot(ctx.ast, ctx.interner, raw_id);
+                top_exprs.push(*e);
+            }
             _ => {}
         }
     }
@@ -286,6 +312,13 @@ pub(crate) fn lower_registered_decls_filtered(
         ctx.set_region_results(rid, &[last]);
         let entry_sym = ctx.interner.get("main").unwrap_or(SymId(0));
         let fid = ctx.add_function(entry_sym, rid, true, Span::synthetic());
+        if top_cs
+            || top_exprs.iter().any(|&e| {
+                crate::elab::lower_intrinsic::expr_contains_cryptosafe(ctx.ast, ctx.interner, e)
+            })
+        {
+            ctx.builder.record_cryptosafe(fid);
+        }
         ctx.builder.set_entry(fid);
     }
     Ok(())

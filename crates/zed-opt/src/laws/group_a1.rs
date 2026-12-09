@@ -13,6 +13,7 @@ use super::clone::{node_span, set_region_results};
 use super::group_a3::emit_composed_unary_lambda;
 use super::guards::{
     debug_filter_allows, is_float_type, is_pure_total_lambda_val, is_pure_total_region,
+    reindex_identity_preserves_repr,
 };
 use super::index::{ModuleIndex, RewriteBatch};
 use super::linear::compose_certs;
@@ -35,7 +36,8 @@ pub(crate) fn apply_identity_reindex(
             is_plain_reindex(info)
                 && inputs.len() == 2
                 && outputs.len() == 1
-                && (is_identity_lambda(module, idx, inputs[1]) || cert_is_identity(info))
+                && is_identity_lambda(module, idx, inputs[1])
+                && reindex_identity_preserves_repr(module, idx, inputs[0], outputs[0])
         });
         if !ok
             || !debug_filter_allows(
@@ -59,12 +61,6 @@ pub(crate) fn apply_identity_reindex(
             None,
         );
     }
-}
-
-pub(crate) fn cert_is_identity(info: &NodeRemapInfo) -> bool {
-    info.cert
-        .as_ref()
-        .is_some_and(|c| matches!(c.detail, ZirWitnessDetail::Identity))
 }
 
 /// Law 2 (`ReindexFusion`): `reindex(reindex(f, r1), r2) ≡ reindex(f, r2 ∘ r1)`.

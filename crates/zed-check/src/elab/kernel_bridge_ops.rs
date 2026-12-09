@@ -2,8 +2,7 @@
 
 use zed_kernel::{Term, TermId, Value};
 use zed_span::Span;
-use zed_syntax::ast::{BinOp, BindTarget, CallArg, Expr, ExprId, RangeKind};
-use zed_types::is_subtype;
+use zed_syntax::ast::{BindTarget, CallArg, Expr, ExprId, RangeKind};
 
 use crate::coll_ops::CollectionOp;
 use crate::elab::block_plan::BlockStmtSlice;
@@ -66,36 +65,8 @@ pub(crate) fn lower_compound_kexpr(
             ]);
             Ok(())
         }
-        Expr::Binary {
-            op: op @ (BinOp::And | BinOp::Or),
-            lhs,
-            rhs,
-        } => {
-            work.extend([
-                KStep::FinishShortCircuit {
-                    is_and: op == BinOp::And,
-                    span,
-                },
-                KStep::PopNonTail,
-                KStep::EnterExpr(rhs),
-                KStep::EnterExpr(lhs),
-                KStep::PushNonTail,
-            ]);
-            Ok(())
-        }
         Expr::Binary { op, lhs, rhs } => {
-            let use_fdiv = op == BinOp::Div
-                && ctx.typed.expr_type(lhs).is_some_and(|t| {
-                    is_subtype(&ctx.typed.arena, t, ctx.typed.arena.f64_ty).unwrap_or(false)
-                        || is_subtype(&ctx.typed.arena, t, ctx.typed.arena.f32_ty).unwrap_or(false)
-                        || is_subtype(&ctx.typed.arena, t, ctx.typed.arena.rat_ty).unwrap_or(false)
-                });
-            work.push(KStep::FinishBinary { op, use_fdiv, span });
-            work.push(KStep::PopNonTail);
-            work.push(KStep::EnterExpr(rhs));
-            work.push(KStep::EnterExpr(lhs));
-            work.push(KStep::PushNonTail);
-            Ok(())
+            crate::elab::kernel_bridge_reduce::enter_kernel_binary(ctx, op, lhs, rhs, span, work)
         }
         Expr::Annotated { expr: inner, .. } => {
             work.push(KStep::EnterExpr(inner));
@@ -380,6 +351,7 @@ pub(crate) fn run_k_ctrl_step(
         KStep::Coll(cs) => run_kcoll_step(ctx, cs, vals),
         KStep::Remap(rs) => run_kremap_step(ctx, *rs, vals),
         KStep::R3(r3) => run_kr3_step(ctx, *r3, vals),
+        KStep::Reduce(st) => crate::elab::kernel_bridge_reduce::run_kernel_reduce(ctx, *st, vals),
         KStep::FinishStringInterp(st) => {
             crate::elab::lower_interp::finish_kernel_string_interp(ctx, st, vals)
         }

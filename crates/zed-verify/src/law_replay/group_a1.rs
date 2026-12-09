@@ -8,7 +8,8 @@ use zed_zir::{
 };
 
 use super::guards::{
-    cert_is_identity, compose_certs, is_float_type, is_identity_lambda, is_pure_total_lambda_val,
+    compose_certs, is_float_type, is_identity_lambda, is_pure_total_lambda_val,
+    reindex_identity_preserves_repr,
 };
 use super::index::{
     EmitSite, ReplayBatch, ReplayIndex, collect_prim_nodes, node_span, set_region_results,
@@ -30,7 +31,8 @@ pub(crate) fn replay_identity_reindex(
             is_plain_reindex(info)
                 && inputs.len() == 2
                 && outputs.len() == 1
-                && (is_identity_lambda(module, idx, inputs[1]) || cert_is_identity(info))
+                && is_identity_lambda(module, idx, inputs[1])
+                && reindex_identity_preserves_repr(module, idx, inputs[0], outputs[0])
         });
         if !ok {
             continue;

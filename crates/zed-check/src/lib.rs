@@ -81,6 +81,8 @@ mod narrow_union;
 pub mod obligations;
 pub mod ops;
 mod ops_num;
+mod ops_reduce;
+mod ops_reduce_coll;
 pub mod order;
 pub mod order_facet;
 pub mod ports;

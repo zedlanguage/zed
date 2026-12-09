@@ -53,6 +53,15 @@ pub fn combine_module_digest_with_trie(entry_digest: Option<Digest>, trie_root: 
 /// Independent of binder names, `SymId` integers, arena ID numbering, and the
 /// order of independent pure nodes or top-level functions.
 pub fn alpha_hash_module(module: &ZirModule, interner: &Interner) -> Result<Digest, ZirError> {
+    alpha_hash_module_with_funcs(module, interner).map(|(digest, _)| digest)
+}
+
+/// Computes both the α-invariant BLAKE3-256 module digest and every per-function
+/// digest (`DenseMap<FuncId, Digest>`) in a single `O(V + E)` pass.
+pub fn alpha_hash_module_with_funcs(
+    module: &ZirModule,
+    interner: &Interner,
+) -> Result<(Digest, DenseMap<FuncId, Digest>), ZirError> {
     let (func_digests, hasher) = compute_all_func_digests_with_hasher(module, interner)?;
     let entry_digest = match module.entry {
         Some(fid) => {
@@ -81,13 +90,9 @@ pub fn alpha_hash_module(module: &ZirModule, interner: &Interner) -> Result<Dige
     let trie = FuncDigestTrie::from_entries(entries);
     let base = combine_module_digest_with_trie(entry_digest, trie.root_digest());
     let value_digests = hasher.into_value_digests();
-    Ok(mix_ddg_and_attached_plans_digest(
-        base,
-        module,
-        interner,
-        &value_digests,
-        &func_digests,
-    ))
+    let digest =
+        mix_ddg_and_attached_plans_digest(base, module, interner, &value_digests, &func_digests);
+    Ok((digest, func_digests))
 }
 
 /// Computes the α-invariant BLAKE3-256 content address of a single [`FuncId`].

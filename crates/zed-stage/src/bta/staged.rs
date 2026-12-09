@@ -164,10 +164,20 @@ fn scan_decl_seeds(
 fn expr_has_cryptosafe(ast: &AstArena, root: zed_syntax::ast::ExprId, interner: &Interner) -> bool {
     let mut stack = vec![root];
     while let Some(eid) = stack.pop() {
-        if let Some(Expr::WithFacet { facet, .. }) = ast.expr(eid)
-            && interner.resolve(*facet) == Some("cryptosafe")
-        {
-            return true;
+        match ast.expr(eid) {
+            Some(Expr::WithFacet { facet, .. })
+                if interner.resolve(*facet) == Some("cryptosafe") =>
+            {
+                return true;
+            }
+            Some(Expr::Annotated { annots, .. })
+                if annots
+                    .iter()
+                    .any(|a| interner.resolve(a.name) == Some("cryptosafe")) =>
+            {
+                return true;
+            }
+            _ => {}
         }
         push_expr_children(ast, eid, &mut stack);
     }

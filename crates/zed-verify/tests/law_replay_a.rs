@@ -296,15 +296,25 @@ fn check_single_step(
     Ok(())
 }
 
-#[test]
-fn replay_law01_identity_reindex_and_batched_sites() -> TestResult {
-    let mut interner = Interner::new();
+/// Builds Law 1 before/after modules with two Reindex sites carrying identity-style certificates.
+/// The second site uses `λx. 1*x + 0` when `affine_second` is set, otherwise a structural identity.
+fn law01_pair(
+    interner: &mut Interner,
+    affine_second: bool,
+) -> Result<(ZirModule, ZirModule, Vec<u32>), Box<dyn std::error::Error>> {
     let id_cert = make_cert(
-        &interner,
+        interner,
         ZirCatalogEntry::Identity,
         ZirEdgeInvertibility::Bijective,
         ZirWitnessDetail::Identity,
     );
+    let second = |b: &mut ModuleBuilder, r: RegionId| {
+        if affine_second {
+            emit_affine_lambda(b, r, 1, 0)
+        } else {
+            emit_id_lambda(b, r)
+        }
+    };
     let mut b = ModuleBuilder::new();
     let (fid, root, ps) = b.begin_function(
         interner.intern("l01"),
@@ -314,7 +324,7 @@ fn replay_law01_identity_reindex_and_batched_sites() -> TestResult {
     )?;
     b.set_entry(fid);
     let id_lam = emit_id_lambda(&mut b, root)?;
-    let other_lam = emit_affine_lambda(&mut b, root, 1, 0)?;
+    let other_lam = second(&mut b, root)?;
     let (n1, r1) = b.emit_prim(root, PrimOp::Reindex, &[ps[0], id_lam], f_map_int(), sp())?;
     let (n2, r2) = b.emit_prim(
         root,
@@ -333,7 +343,7 @@ fn replay_law01_identity_reindex_and_batched_sites() -> TestResult {
     b.set_region_results(root, &[tup])?;
     let mut before = b.finish();
     let aff_id_cert = make_cert(
-        &interner,
+        interner,
         ZirCatalogEntry::StrictMonotone,
         ZirEdgeInvertibility::Bijective,
         ZirWitnessDetail::MonotoneIntAffine {
@@ -353,7 +363,7 @@ fn replay_law01_identity_reindex_and_batched_sites() -> TestResult {
     )?;
     a.set_entry(af);
     let _ = emit_id_lambda(&mut a, ar)?;
-    let _ = emit_affine_lambda(&mut a, ar, 1, 0)?;
+    let _ = second(&mut a, ar)?;
     let (_, atup) = a.emit_prim(
         ar,
         PrimOp::TupleMake,
@@ -362,16 +372,42 @@ fn replay_law01_identity_reindex_and_batched_sites() -> TestResult {
         sp(),
     )?;
     a.set_region_results(ar, &[atup])?;
+    Ok((before, a.finish(), vec![n1.0, n2.0]))
+}
 
+#[test]
+fn replay_law01_identity_reindex_and_batched_sites() -> TestResult {
+    let mut interner = Interner::new();
+    let (before, after, matched) = law01_pair(&mut interner, false)?;
     check_single_step(
         &before,
-        &a.finish(),
+        &after,
         AlgebraLawId::IdentityReindex,
-        vec![n1.0, n2.0],
+        matched,
         None,
         &interner,
         &LawReplayContext::strict(),
-    )
+    )?;
+    // An Identity certificate alone does not prove `λx. 1*x + 0` is the identity function.
+    let (before, after, matched) = law01_pair(&mut interner, true)?;
+    let step = RewriteStep {
+        before: alpha_hash_module(&before, &interner)?,
+        after: alpha_hash_module(&after, &interner)?,
+        matched,
+        justification: StepJustification::Law {
+            law: AlgebraLawId::IdentityReindex,
+            side: None,
+        },
+    };
+    let res = replay_law_step(
+        &before,
+        &after,
+        &step,
+        &interner,
+        &LawReplayContext::strict(),
+    );
+    assert!(!matches!(res, Ok(Grade::Proved)), "{res:?}");
+    Ok(())
 }
 
 #[test]
@@ -843,4 +879,103 @@ fn replay_laws_04_05_06_discard_commute_and_union_dist() -> TestResult {
         &interner,
         &ctx,
     )
+}
+
+#[test]
+fn law1_rejects_non_map_receivers_array_range_set() -> TestResult {
+    let mut interner = Interner::new();
+    let ctx = LawReplayContext::default();
+    let non_map_facts = [
+        ("arr", f_arr_int()),
+        (
+            "rng",
+            EdgeFact::typed(ZirType::Range(Box::new(ZirType::Int))),
+        ),
+        ("set", EdgeFact::typed(ZirType::Set(Box::new(ZirType::Int)))),
+    ];
+    for (tag, recv_fact) in non_map_facts {
+        let mut b = ModuleBuilder::new();
+        let (f, r, ps) = b.begin_function(
+            interner.intern(&format!("l1_reject_{tag}")),
+            &[ParamSpec::new(recv_fact.clone())],
+            true,
+            sp(),
+        )?;
+        b.set_entry(f);
+        let id_fn = emit_id_lambda(&mut b, r)?;
+        let (rn, rv) = b.emit_prim(r, PrimOp::Reindex, &[ps[0], id_fn], f_map_int(), sp())?;
+        b.set_region_results(r, &[rv])?;
+        let mut before = b.finish();
+        attach_reindex(
+            &mut before,
+            rn,
+            false,
+            Some(make_cert(
+                &interner,
+                ZirCatalogEntry::Identity,
+                ZirEdgeInvertibility::Bijective,
+                ZirWitnessDetail::Identity,
+            )),
+        );
+        let mut a = ModuleBuilder::new();
+        let (af, ar, aps) = a.begin_function(
+            interner.intern(&format!("l1_reject_{tag}")),
+            &[ParamSpec::new(recv_fact)],
+            true,
+            sp(),
+        )?;
+        a.set_entry(af);
+        a.set_region_results(ar, &[aps[0]])?;
+        let after = a.finish();
+        let step = RewriteStep {
+            before: alpha_hash_module(&before, &interner)?,
+            after: alpha_hash_module(&after, &interner)?,
+            matched: vec![rn.0],
+            justification: StepJustification::Law {
+                law: AlgebraLawId::IdentityReindex,
+                side: None,
+            },
+        };
+        assert!(
+            replay_law_step(&before, &after, &step, &interner, &ctx).is_err(),
+            "IdentityReindex must reject non-Map receiver `{tag}`"
+        );
+    }
+    // Also reject ArrayMake even if its output EdgeFact claims Map.
+    let mut bm = ModuleBuilder::new();
+    let (fm, rm, pm) = bm.begin_function(
+        interner.intern("l1_reject_array_make"),
+        &[ParamSpec::new(f_int())],
+        true,
+        sp(),
+    )?;
+    bm.set_entry(fm);
+    let (_, am) = bm.emit_prim(rm, PrimOp::ArrayMake, &[pm[0]], f_map_int(), sp())?;
+    let id_fn = emit_id_lambda(&mut bm, rm)?;
+    let (rn, rv) = bm.emit_prim(rm, PrimOp::Reindex, &[am, id_fn], f_map_int(), sp())?;
+    bm.set_region_results(rm, &[rv])?;
+    let mut before_m = bm.finish();
+    attach_reindex(&mut before_m, rn, false, None);
+    let mut am_b = ModuleBuilder::new();
+    let (afm, arm, apm) = am_b.begin_function(
+        interner.intern("l1_reject_array_make"),
+        &[ParamSpec::new(f_int())],
+        true,
+        sp(),
+    )?;
+    am_b.set_entry(afm);
+    let (_, aam) = am_b.emit_prim(arm, PrimOp::ArrayMake, &[apm[0]], f_map_int(), sp())?;
+    am_b.set_region_results(arm, &[aam])?;
+    let after_m = am_b.finish();
+    let step_m = RewriteStep {
+        before: alpha_hash_module(&before_m, &interner)?,
+        after: alpha_hash_module(&after_m, &interner)?,
+        matched: vec![rn.0],
+        justification: StepJustification::Law {
+            law: AlgebraLawId::IdentityReindex,
+            side: None,
+        },
+    };
+    assert!(replay_law_step(&before_m, &after_m, &step_m, &interner, &ctx).is_err());
+    Ok(())
 }

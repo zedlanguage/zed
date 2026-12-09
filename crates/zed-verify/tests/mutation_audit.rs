@@ -13,10 +13,11 @@ use zed_intern::Interner;
 use zed_num::{CanonF64, Int};
 use zed_span::{BytePos, FileId, Span};
 use zed_verify::{
-    AlgebraLawId, Combine, FarkasCert, FarkasConclusion, FarkasStep, Grade, LawReplayContext,
-    LinearIneq, LinearProblem, LinearTerm, LinearWitness, PortCommutePolicy, RewriteStep,
-    StepJustification, VarDomain, VerifyCert, decode_linear_witness, encode_linear_witness,
-    replay_law_cert, replay_law_step, replay_law_trace, verify_farkas, verify_linear_witness,
+    AlgebraLawId, BuilderKind, Combine, CombinedReplayContext, CombinedReplayError, DomainFactKind,
+    FarkasCert, FarkasConclusion, FarkasStep, FusionCert, Grade, LawReplayContext, LinearIneq,
+    LinearProblem, LinearTerm, LinearWitness, PortCommutePolicy, RewriteStep, StepJustification,
+    VarDomain, VerifyCert, decode_linear_witness, encode_linear_witness, replay_law_cert,
+    replay_law_step, replay_law_trace, verify_combined_cert, verify_farkas, verify_linear_witness,
 };
 use zed_zir::{
     ConstVal, EdgeFact, EmptyLevelPolicy, LineageTransform, ModuleBuilder, NodeRemapInfo,
@@ -175,10 +176,10 @@ fn build_id_reindex_pair(
 ) -> Result<(ZirModule, ZirModule, u32), Box<dyn Error>> {
     let f = interner.intern("id_reindex");
     let mut b = ModuleBuilder::new();
-    let (fid, rid, ps) = b.begin_function(f, &[ParamSpec::new(f_arr_int())], true, sp())?;
+    let (fid, rid, ps) = b.begin_function(f, &[ParamSpec::new(f_map_int())], true, sp())?;
     b.set_entry(fid);
     let id_k = emit_id_lam(&mut b, rid)?;
-    let (rn, r_out) = b.emit_prim(rid, PrimOp::Reindex, &[ps[0], id_k], f_arr_int(), sp())?;
+    let (rn, r_out) = b.emit_prim(rid, PrimOp::Reindex, &[ps[0], id_k], f_map_int(), sp())?;
     b.set_region_results(rid, &[r_out])?;
     let mut before = b.finish();
     before.remaps.push(NodeRemapInfo {
@@ -194,7 +195,7 @@ fn build_id_reindex_pair(
     });
 
     let mut a = ModuleBuilder::new();
-    let (fid, rid, ps) = a.begin_function(f, &[ParamSpec::new(f_arr_int())], true, sp())?;
+    let (fid, rid, ps) = a.begin_function(f, &[ParamSpec::new(f_map_int())], true, sp())?;
     a.set_entry(fid);
     let _ = emit_id_lam(&mut a, rid)?;
     a.set_region_results(rid, &[ps[0]])?;
@@ -769,4 +770,145 @@ fn check_law_soundness_guard_mutations(interner: &mut Interner) -> Result<usize,
     }
 
     Ok(accepted)
+}
+
+#[test]
+fn combined_export_swap_after_law_and_domain_fact_and_bad_law_materialize_rejected()
+-> Result<(), Box<dyn Error>> {
+    let mut interner = Interner::new();
+    let (main_s, red_s, blue_s) = (
+        interner.intern("main"),
+        interner.intern("red"),
+        interner.intern("blue"),
+    );
+    let build_two = |with_reindex: bool,
+                     swap_exports: bool|
+     -> Result<(ZirModule, Option<u32>, u32), Box<dyn Error>> {
+        let mut b = ModuleBuilder::new();
+        let (fid, rid, ps) =
+            b.begin_function(main_s, &[ParamSpec::new(f_map_int())], true, sp())?;
+        b.set_entry(fid);
+        let id_k = emit_id_lam(&mut b, rid)?;
+        let (rn, mv) = if with_reindex {
+            let (rn, r_out) =
+                b.emit_prim(rid, PrimOp::Reindex, &[ps[0], id_k], f_map_int(), sp())?;
+            (Some(rn.0), r_out)
+        } else {
+            (None, ps[0])
+        };
+        let (_, len) = b.emit_prim(rid, PrimOp::MapLen, &[mv], f_int(), sp())?;
+        let (_, c7) = b.emit_const(rid, ConstVal::Int(Int::from(7)), f_int(), sp())?;
+        let (dn, dv) = b.emit_prim(rid, PrimOp::Div, &[len, c7], f_int(), sp())?;
+        b.set_region_results(rid, &[dv])?;
+
+        let (v_red, v_blue) = if swap_exports { (22, 11) } else { (11, 22) };
+        let (_, rr, _) = b.begin_function(red_s, &[], true, sp())?;
+        let (_, cr) = b.emit_const(rr, ConstVal::Int(Int::from(v_red)), f_int(), sp())?;
+        b.set_region_results(rr, &[cr])?;
+        let (_, rb, _) = b.begin_function(blue_s, &[], true, sp())?;
+        let (_, cb) = b.emit_const(rb, ConstVal::Int(Int::from(v_blue)), f_int(), sp())?;
+        b.set_region_results(rb, &[cb])?;
+
+        let mut m = b.finish();
+        if let Some(r_id) = rn {
+            m.remaps.push(NodeRemapInfo {
+                node: zed_zir::NodeId(r_id),
+                op: ZirRemapOp::Reindex {
+                    move_kind: RemapMoveKind::Repack,
+                    has_val_fn: false,
+                },
+                cert: Some(id_cert(&interner)),
+                lineage: LineageTransform::Preserve,
+                empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
+                may_collide: false,
+            });
+        }
+        Ok((m, rn, dn.0))
+    };
+
+    let (before, rn, _) = build_two(true, false)?;
+    let (after_swapped, _, _) = build_two(false, true)?;
+    let (h0, h1) = (
+        alpha_hash_module(&before, &interner)?,
+        alpha_hash_module(&after_swapped, &interner)?,
+    );
+    let ctx = CombinedReplayContext::strict();
+
+    // 1. Law step + swapped exports in `after` -> rejected at finalize_combined_replay.
+    let cert_law_swap = VerifyCert {
+        initial: h0,
+        final_addr: h1,
+        steps: vec![RewriteStep {
+            before: h0,
+            after: h1,
+            matched: vec![rn.ok_or("missing reindex")?],
+            justification: StepJustification::Law {
+                law: AlgebraLawId::IdentityReindex,
+                side: None,
+            },
+        }],
+    };
+    assert!(matches!(
+        verify_combined_cert(&before, &after_swapped, &cert_law_swap, &interner, &ctx),
+        Err(CombinedReplayError::RcOrSignature(_))
+    ));
+
+    // 2. DomainFact-only step + swapped exports in `after` -> rejected at finalize_combined_replay.
+    let (df_b, _, dn) = build_two(false, false)?;
+    let (df_a, _, _) = build_two(false, true)?;
+    let hd = alpha_hash_module(&df_b, &interner)?;
+    assert_eq!(hd, alpha_hash_module(&df_a, &interner)?);
+    let nz = nonzero_witness(7);
+    let cert_df_swap = VerifyCert {
+        initial: hd,
+        final_addr: hd,
+        steps: vec![RewriteStep {
+            before: hd,
+            after: hd,
+            matched: vec![dn],
+            justification: StepJustification::DomainFact {
+                kind: DomainFactKind::DivByZeroCheck,
+                witness: nz,
+            },
+        }],
+    };
+    assert!(matches!(
+        verify_combined_cert(&df_b, &df_a, &cert_df_swap, &interner, &ctx),
+        Err(CombinedReplayError::RcOrSignature(_))
+    ));
+
+    // 3. Law step whose claimed `after` digest mismatches before a Fusion step ->
+    //    hits `materialize_for_fusion` error branch in `cert_replay.rs`.
+    let bad_mid = flip_digest_bit(h1, 0);
+    let cert_bad_mat = VerifyCert {
+        initial: h0,
+        final_addr: h1,
+        steps: vec![
+            RewriteStep {
+                before: h0,
+                after: bad_mid,
+                matched: vec![rn.ok_or("missing reindex")?],
+                justification: StepJustification::Law {
+                    law: AlgebraLawId::IdentityReindex,
+                    side: None,
+                },
+            },
+            RewriteStep {
+                before: bad_mid,
+                after: h1,
+                matched: vec![0, 1],
+                justification: StepJustification::Fusion(FusionCert {
+                    builder: BuilderKind::Merger,
+                    producers: vec![0],
+                    consumers: vec![1],
+                    fused: 0,
+                }),
+            },
+        ],
+    };
+    assert!(matches!(
+        verify_combined_cert(&before, &after_swapped, &cert_bad_mat, &interner, &ctx),
+        Err(CombinedReplayError::Law { step: 0, .. })
+    ));
+    Ok(())
 }

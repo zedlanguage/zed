@@ -223,10 +223,16 @@ fn discard_identity_preserves_repr(
         .producer(src)
         .and_then(|p| module.nodes.get(p))
         .map(|n| n.kind);
-    match (
+    let tys = (
         module.edge_fact(src).map(|f| &f.ty),
         module.edge_fact(out).map(|f| &f.ty),
-    ) {
+    );
+    // A top-down discard rebuilds nested collections (a nested `Range` or
+    // `Set` becomes a `Map`), so dropping it needs identical types.
+    if tys.0 != tys.1 {
+        return false;
+    }
+    match tys {
         (Some(ZirType::Map(_, _)), Some(ZirType::Map(_, _))) => !matches!(
             prod_kind,
             Some(NodeKind::Prim(

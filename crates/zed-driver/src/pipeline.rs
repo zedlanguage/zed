@@ -19,9 +19,7 @@ use zed_intern::Interner;
 use zed_kernel::BuiltinAtoms;
 use zed_rt::{DEFAULT_STACK_LIMIT, PortCaps, ReplayLog, RtContext, RtPortHost};
 use zed_span::{FileId, SourceMap};
-use zed_stage::{
-    ResidualZir, ScheduleMetrics, StageLimits, StagedUnit, compile_unit_interleaved_with_mode,
-};
+use zed_stage::{ResidualZir, ScheduleMetrics, StagedUnit, compile_unit_interleaved_with_mode};
 use zed_syntax::SyntaxMode;
 use zed_verify::TraceOrderCert;
 use zed_zir::{ModuleRcPlan, ZirModule};
@@ -34,23 +32,7 @@ use crate::replay_host::{DroppingRecorder, DroppingReplayer};
 use crate::value_codec::{format_word_canonical, format_word_surface, word_to_kernel};
 use crate::{DriverError, check_zero_leaks, io_err, rt_err};
 
-/// Configuration for [`compile_source`].
-#[derive(Clone, Copy, Debug)]
-pub struct CompileConfig {
-    /// Staging work and memory bounds (`W = 10^8`, `M = 64 MiB` by default).
-    pub stage_limits: StageLimits,
-    /// Automatically links referenced exports from the embedded standard prelude (`true` by default).
-    pub use_prelude: bool,
-}
-
-impl Default for CompileConfig {
-    fn default() -> Self {
-        Self {
-            stage_limits: StageLimits::default(),
-            use_prelude: true,
-        }
-    }
-}
+pub use crate::middle_end::CompileConfig;
 
 /// Complete immutable output of compiling one Zed unit through the interleaved
 /// `Check <-> PE` pipeline.
@@ -74,6 +56,8 @@ pub struct CompiledUnit {
     pub pre_spec_trace_order_cert: Option<TraceOrderCert>,
     /// Compiler-emitted `TraceOrderCert` bound to `ResidualZir` (when error-free).
     pub trace_order_cert: Option<TraceOrderCert>,
+    /// Middle-end optimizer counters (`None` when compilation reported errors).
+    pub middle_end: Option<crate::middle_end::MiddleEndReport>,
 }
 
 impl CompiledUnit {
@@ -149,9 +133,17 @@ pub fn compile_source_with_mode(
         mode,
     )?;
     let diagnostics = collect_unit_diagnostics(&staged, &interner);
-    if !diagnostics.has_errors() {
+    let middle_end = if diagnostics.has_errors() {
+        None
+    } else {
         crate::intrinsics_driver::stage_unit_default_intrinsics(&mut staged)?;
-    }
+        let level = config.middle_end;
+        Some(crate::middle_end::run_middle_end(
+            &mut staged,
+            &interner,
+            level,
+        )?)
+    };
     let (pre_spec_trace_order_cert, trace_order_cert) =
         attach_compiled_ddg_certs(&mut staged, &diagnostics, &interner)?;
     Ok(CompiledUnit {
@@ -164,6 +156,7 @@ pub fn compile_source_with_mode(
         prelude_used: prepared.prelude_used,
         pre_spec_trace_order_cert,
         trace_order_cert,
+        middle_end,
     })
 }
 

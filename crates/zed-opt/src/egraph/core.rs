@@ -270,7 +270,7 @@ impl EGraph {
         self.add(ENode::AcMulti(op, flat))
     }
 
-    fn singleton_ac_children(&self, root: EClassId, op: EAcOp) -> Option<Vec<EClassId>> {
+    fn singleton_ac_children(&self, root: EClassId, op: EAcOp) -> Option<&[EClassId]> {
         let data = &self.classes[root.0 as usize];
         if data.nodes.len() != 1 {
             return None;
@@ -284,7 +284,7 @@ impl EGraph {
                 {
                     return None;
                 }
-                Some(children.clone())
+                Some(children.as_slice())
             }
             _ => None,
         }

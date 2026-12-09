@@ -230,7 +230,10 @@ pub use frames::{
     encode_frame_window_plan, eval_frame_plan_ref, eval_lowered_frame_zir, infer_bounds_proof,
     lower_frame_window_to_zir, validate_frame_window_plan,
 };
-pub use hash::{alpha_hash_cert, alpha_hash_func, alpha_hash_module, alpha_hash_region};
+pub use hash::{
+    alpha_hash_cert, alpha_hash_func, alpha_hash_module, alpha_hash_module_with_funcs,
+    alpha_hash_region,
+};
 pub use interval_set::{
     INTERVAL_SET_MAKE_MAGIC, INTERVAL_SET_SPEC_MAGIC, IntervalLoweringPlan, TestIntervalSetSpec,
     ZIR_BITMASK64_MAX_SPAN, ZIR_DENSE_PREFIX_MIN_GAP, ZIR_DENSE_PREFIX_MIN_INTERVALS,

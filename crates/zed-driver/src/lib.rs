@@ -39,6 +39,7 @@ pub mod interleave_rt;
 pub mod intrinsics_driver;
 pub mod live_eval;
 pub mod live_patch;
+pub mod middle_end;
 pub mod oracle;
 pub mod oracle_cli;
 pub mod oracle_opt;
@@ -146,8 +147,9 @@ pub use interleave_rt::{
 };
 pub use intrinsics_driver::{
     MultiTierCompileOutput, MultiTierOracleReport, TierParityEntry, build_aot_with_cpu_tiers,
-    compile_source_with_cpu_tiers, inspect_file_with_cpu_tiers, inspect_source_with_cpu_tiers,
-    parse_cpu_tiers_flag, verify_multi_tier_differential,
+    build_aot_with_cpu_tiers_and_config, compile_source_with_cpu_tiers,
+    inspect_file_with_cpu_tiers, inspect_source_with_cpu_tiers, parse_cpu_tiers_flag,
+    verify_multi_tier_differential,
 };
 pub use live_eval::{
     EpochPin, EvalCap, ExecutionTier, FnSlotId, LiveCodeTable, LiveEvalError, LiveFnHandle,
@@ -157,6 +159,7 @@ pub use live_eval::{
     compile_zir_to_native, interpret_source, interpret_source_named, interpret_zir,
     run_native_handle, run_native_handle_i64_zero_alloc, verify_external_zir, verify_zir_binary,
 };
+pub use middle_end::{MiddleEndLevel, MiddleEndReport};
 pub use oracle::{
     MAX_STANDALONE_AOT_BYTES, OracleConfig, OracleReport, PortReplayReport, R3OptOracleConfig,
     R3OptOracleReport, inspect_compiled_function, run_r3_opt_differential_oracle,

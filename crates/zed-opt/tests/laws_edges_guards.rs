@@ -28,6 +28,9 @@ fn f_int() -> EdgeFact {
 fn f_arr_int() -> EdgeFact {
     EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)))
 }
+fn f_map_int() -> EdgeFact {
+    EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)))
+}
 
 fn emit_id_lam(
     b: &mut ModuleBuilder,
@@ -77,14 +80,14 @@ fn multi_hop_subst_and_guard_refusal_edges() -> TestResult {
     let mut b1 = ModuleBuilder::new();
     let (f1, r1, p1) = b1.begin_function(
         interner.intern("two_hop"),
-        &[ParamSpec::new(f_arr_int())],
+        &[ParamSpec::new(f_map_int())],
         true,
         sp(),
     )?;
     b1.set_entry(f1);
     let id1 = emit_id_lam(&mut b1, r1)?;
-    let (rn1, rv1) = b1.emit_prim(r1, PrimOp::Reindex, &[p1[0], id1], f_arr_int(), sp())?;
-    let (rn2, rv2) = b1.emit_prim(r1, PrimOp::Reindex, &[rv1, id1], f_arr_int(), sp())?;
+    let (rn1, rv1) = b1.emit_prim(r1, PrimOp::Reindex, &[p1[0], id1], f_map_int(), sp())?;
+    let (rn2, rv2) = b1.emit_prim(r1, PrimOp::Reindex, &[rv1, id1], f_map_int(), sp())?;
     b1.set_region_results(r1, &[rv2])?;
     let mut m1 = b1.finish();
     let id_cert = {

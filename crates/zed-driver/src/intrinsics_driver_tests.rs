@@ -90,6 +90,7 @@ fn tier_parity_and_stage_error_paths() {
                         &mut u.staged,
                         &u.diagnostics,
                         &tiers[1..],
+                        crate::MiddleEndLevel::Release,
                         &mut u.interner
                     )
                     .is_ok()
@@ -102,17 +103,29 @@ fn tier_parity_and_stage_error_paths() {
                         &mut u.staged,
                         &u.diagnostics,
                         &tiers[..1],
+                        crate::MiddleEndLevel::Release,
                         &mut u.interner
                     )
                     .is_err()
                 );
                 corrupt_res(&mut u);
-                let res =
-                    stage_and_plan_tiers(&mut u.staged, &u.diagnostics, &tiers, &mut u.interner);
+                let res = stage_and_plan_tiers(
+                    &mut u.staged,
+                    &u.diagnostics,
+                    &tiers,
+                    crate::MiddleEndLevel::Release,
+                    &mut u.interner,
+                );
                 u.staged.residual = None;
                 assert!(
-                    stage_and_plan_tiers(&mut u.staged, &u.diagnostics, &tiers, &mut u.interner)
-                        .is_ok()
+                    stage_and_plan_tiers(
+                        &mut u.staged,
+                        &u.diagnostics,
+                        &tiers,
+                        crate::MiddleEndLevel::Release,
+                        &mut u.interner
+                    )
+                    .is_ok()
                 );
                 res
             })

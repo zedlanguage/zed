@@ -158,6 +158,7 @@ pub(crate) fn compile_workspace_with_overlays_opts(
     let mut cfg = CompileConfig {
         stage_limits: config.stage_limits,
         use_prelude: true,
+        middle_end: config.middle_end,
     };
     if discover_package_root(entry_file).is_none()
         && !config.verify_pins

@@ -338,10 +338,16 @@ fn try_commute_context_one(
         return;
     }
     let out_fact = module.edge_fact(e_out[0]).cloned().unwrap_or_default();
+    // Clone every branch before reserving the pool span: cloning a branch that
+    // holds nested `Gamma`s appends their branch regions to `region_pool`.
+    let new_brs: Vec<RegionId> = brs
+        .iter()
+        .map(|&br| {
+            clone_branch_with_prim(module, idx, batch, br, op, &e_in, g_pos, &out_fact, sp_e)
+        })
+        .collect();
     let br_start = u32::try_from(module.region_pool.len()).unwrap_or(u32::MAX);
-    for &br in &brs {
-        clone_branch_with_prim(module, idx, batch, br, op, &e_in, g_pos, &out_fact, sp_e);
-    }
+    module.region_pool.extend(new_brs);
     let (_, new_g_outs) = batch.emit_node(
         module,
         rid,
@@ -382,7 +388,7 @@ fn clone_branch_with_prim(
     g_pos: usize,
     out_fact: &EdgeFact,
     sp_e: Span,
-) {
+) -> RegionId {
     let new_br = clone_region_tree(
         batch,
         module,
@@ -411,7 +417,7 @@ fn clone_branch_with_prim(
         sp_e,
     );
     set_region_results(module, new_br, vec![new_r]);
-    module.region_pool.push(new_br);
+    new_br
 }
 
 fn find_single_use_gamma_input(

@@ -9,7 +9,9 @@ use zed_zir::{
 
 use super::clone::{node_span, set_region_results};
 use super::group_a1::collect_prim_nodes;
-use super::guards::{debug_filter_allows, is_pure_total_lambda_val, is_pure_total_node};
+use super::guards::{
+    debug_filter_allows, is_pure_total_lambda_val, is_pure_total_node, lambda_arity,
+};
 use super::index::{ModuleIndex, RewriteBatch};
 use super::{LawConfig, LawWitnessDetail};
 
@@ -124,8 +126,25 @@ fn match_union_dist(
     };
     (!batch.is_dead(u_nid)
         && module.nodes.get(u_nid)?.region == rid
-        && is_pure_total_node(module, idx, u_nid))
+        && is_pure_total_node(module, idx, u_nid)
+        && position_free(module, idx, op, u_op, inputs))
     .then_some((op, info, u_nid, u_op))
+}
+
+/// Concatenation shifts every right-operand position by the left length, so
+/// over `ArrayConcat` / `SeqConcat` only a value-only `Discard` predicate
+/// distributes; `SetUnion` keys are the elements themselves.
+fn position_free(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    op: PrimOp,
+    u_op: PrimOp,
+    inputs: &[ValueId],
+) -> bool {
+    u_op == PrimOp::SetUnion
+        || (op == PrimOp::Discard
+            && inputs.len() == 2
+            && lambda_arity(module, idx, inputs[1]) == Some((1, 1)))
 }
 
 /// Emits a closed-over composition lambda `λx. second_fn(first_fn(x))` with

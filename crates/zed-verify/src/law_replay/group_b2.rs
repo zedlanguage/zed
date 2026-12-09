@@ -8,8 +8,8 @@ use zed_zir::{
 };
 
 use super::guards::{
-    cert_is_identity, is_identity_lambda, is_pure_total_lambda_val, is_pure_total_node,
-    lambda_arity, lambda_body_of, proved_nonzero_int, region_cannot_fail,
+    is_identity_lambda, is_pure_total_lambda_val, is_pure_total_node, lambda_arity, lambda_body_of,
+    proved_nonzero_int, region_cannot_fail,
 };
 use super::index::{
     EmitSite, ReplayBatch, ReplayIndex, collect_prim_nodes, node_span, set_region_results,
@@ -56,9 +56,7 @@ fn try_map_reduce_one(
             .get(r_nid)
             .is_some_and(|n| n.region == rid && matches!(n.kind, NodeKind::Prim(PrimOp::Reindex)))
         && idx.remap_of(module, r_nid).is_some_and(|info| {
-            !info.may_collide
-                && r_in.len() == 3
-                && (is_identity_lambda(module, idx, r_in[1]) || cert_is_identity(info))
+            !info.may_collide && r_in.len() == 3 && is_identity_lambda(module, idx, r_in[1])
         })
         && lambda_arity(module, idx, r_in[2]) == Some((1, 1))
         && lambda_body_of(module, idx, r_in[2]).is_some_and(|b| region_cannot_fail(module, idx, b))

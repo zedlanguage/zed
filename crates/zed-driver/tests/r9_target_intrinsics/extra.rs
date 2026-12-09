@@ -429,6 +429,7 @@ fn t10_intrinsics_driver_error_and_fallback_paths() -> Result<(), Box<dyn std::e
             mem_limit_bytes: 1,
         },
         use_prelude: false,
+        ..CompileConfig::default()
     };
     assert!(
         compile_source_with_cpu_tiers(

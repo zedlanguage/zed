@@ -146,6 +146,7 @@ pub(crate) enum KStep {
     Coll(KCollStep),
     Remap(Box<KRemapStep>),
     R3(Box<KR3Step>),
+    Reduce(Box<crate::elab::kernel_bridge_reduce::KReduceStep>),
     FinishStringInterp(crate::elab::lower_interp::KInterpStep),
 }
 

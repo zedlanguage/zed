@@ -91,6 +91,19 @@ pub(crate) enum Step {
         rhs_span: Span,
         span: Span,
     },
+    AfterReduceLhs {
+        id: ExprId,
+        lhs: ExprId,
+        rhs: ExprId,
+        span: Span,
+    },
+    FinishReduce {
+        id: ExprId,
+        lhs: ExprId,
+        lhs_ty: TypeId,
+        rhs: ExprId,
+        span: Span,
+    },
     FinishIs {
         id: ExprId,
         negated: bool,

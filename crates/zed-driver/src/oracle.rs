@@ -28,7 +28,7 @@ use crate::pipeline::{
 };
 use crate::value_codec::{format_owned_canonical, values_bit_identical};
 use crate::value_codec_typed::kernel_to_word_typed;
-use crate::{DriverError, check_zero_leaks, io_err, rt_err};
+use crate::{DriverError, MiddleEndLevel, check_zero_leaks, io_err, rt_err};
 
 /// Maximum permitted byte size for stripped standalone AOT executables (`1 MB`).
 pub const MAX_STANDALONE_AOT_BYTES: u64 = 1_000_000;
@@ -98,6 +98,8 @@ pub struct OracleConfig {
     pub strip_aot: bool,
     /// Port capabilities granted to JIT and AOT runs.
     pub port_caps: PortCaps,
+    /// Middle-end optimization level the oracle compiles at (`Release` by default).
+    pub middle_end: MiddleEndLevel,
 }
 
 impl Default for OracleConfig {
@@ -108,6 +110,7 @@ impl Default for OracleConfig {
             enable_proof_opts: true,
             strip_aot: true,
             port_caps: PortCaps::default(),
+            middle_end: MiddleEndLevel::Release,
         }
     }
 }
@@ -170,12 +173,8 @@ pub(crate) fn verify_unit(
     check_kernel: bool,
     mode: SyntaxMode,
 ) -> Result<OracleReport, DriverError> {
-    let mut unit = compile_source_with_mode(
-        &format!("{tag}.zed"),
-        source,
-        CompileConfig::default(),
-        mode,
-    )?;
+    let cfg = CompileConfig::at(config.middle_end);
+    let mut unit = compile_source_with_mode(&format!("{tag}.zed"), source, cfg, mode)?;
     if unit.has_errors() {
         return Err(DriverError::CompileFailed {
             error_count: unit.diagnostics.error_count(),

@@ -46,6 +46,9 @@ fn f_bool() -> EdgeFact {
 fn f_arr_int() -> EdgeFact {
     EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)))
 }
+fn f_map_int() -> EdgeFact {
+    EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)))
+}
 
 struct CombinedScaleInput {
     before: ZirModule,
@@ -167,7 +170,12 @@ fn try_build_combined_scale(count: usize) -> BuildRes<CombinedScaleInput> {
     let cert_id = id_cert(&interner);
 
     let mut b0 = ModuleBuilder::new();
-    let (fid, rid0, ps0) = b0.begin_function(f, &[ParamSpec::new(f_arr_int())], true, sp())?;
+    let (fid, rid0, ps0) = b0.begin_function(
+        f,
+        &[ParamSpec::new(f_map_int()), ParamSpec::new(f_arr_int())],
+        true,
+        sp(),
+    )?;
     b0.set_entry(fid);
     let mut acc0 = b0
         .emit_const(rid0, ConstVal::Int(Int::zero()), f_int(), sp())?
@@ -178,9 +186,13 @@ fn try_build_combined_scale(count: usize) -> BuildRes<CombinedScaleInput> {
     for i in 0..count {
         let id_l = emit_id_lam(&mut b0, rid0)?;
         let (rn, r_out) =
-            b0.emit_prim(rid0, PrimOp::Reindex, &[ps0[0], id_l], f_arr_int(), sp())?;
-        let (pm, m) = emit_map(&mut b0, rid0, r_out, (i as i64) + 1)?;
+            b0.emit_prim(rid0, PrimOp::Reindex, &[ps0[0], id_l], f_map_int(), sp())?;
+        let (_, mlen) = b0.emit_prim(rid0, PrimOp::MapLen, &[r_out], f_int(), sp())?;
+        let (pm, m) = emit_map(&mut b0, rid0, ps0[1], (i as i64) + 1)?;
         let (cs, s) = emit_sum(&mut b0, rid0, m)?;
+        acc0 = b0
+            .emit_prim(rid0, PrimOp::Add, &[acc0, mlen], f_int(), sp())?
+            .1;
         acc0 = b0
             .emit_prim(rid0, PrimOp::Add, &[acc0, s], f_int(), sp())?
             .1;
@@ -222,15 +234,24 @@ fn try_build_combined_scale(count: usize) -> BuildRes<CombinedScaleInput> {
     }
 
     let mut b1 = ModuleBuilder::new();
-    let (fid, rid1, ps1) = b1.begin_function(f, &[ParamSpec::new(f_arr_int())], true, sp())?;
+    let (fid, rid1, ps1) = b1.begin_function(
+        f,
+        &[ParamSpec::new(f_map_int()), ParamSpec::new(f_arr_int())],
+        true,
+        sp(),
+    )?;
     b1.set_entry(fid);
     let mut acc1 = b1
         .emit_const(rid1, ConstVal::Int(Int::zero()), f_int(), sp())?
         .1;
     for i in 0..count {
         let _ = emit_id_lam(&mut b1, rid1)?;
-        let (_, m) = emit_map(&mut b1, rid1, ps1[0], (i as i64) + 1)?;
+        let (_, mlen) = b1.emit_prim(rid1, PrimOp::MapLen, &[ps1[0]], f_int(), sp())?;
+        let (_, m) = emit_map(&mut b1, rid1, ps1[1], (i as i64) + 1)?;
         let (_, s) = emit_sum(&mut b1, rid1, m)?;
+        acc1 = b1
+            .emit_prim(rid1, PrimOp::Add, &[acc1, mlen], f_int(), sp())?
+            .1;
         acc1 = b1
             .emit_prim(rid1, PrimOp::Add, &[acc1, s], f_int(), sp())?
             .1;
@@ -239,7 +260,12 @@ fn try_build_combined_scale(count: usize) -> BuildRes<CombinedScaleInput> {
     let s1 = b1.finish();
 
     let mut b2 = ModuleBuilder::new();
-    let (fid, rid2, ps2) = b2.begin_function(f, &[ParamSpec::new(f_arr_int())], true, sp())?;
+    let (fid, rid2, ps2) = b2.begin_function(
+        f,
+        &[ParamSpec::new(f_map_int()), ParamSpec::new(f_arr_int())],
+        true,
+        sp(),
+    )?;
     b2.set_entry(fid);
     let mut acc2 = b2
         .emit_const(rid2, ConstVal::Int(Int::zero()), f_int(), sp())?
@@ -247,10 +273,14 @@ fn try_build_combined_scale(count: usize) -> BuildRes<CombinedScaleInput> {
     let mut primary_fused = 0u32;
     for i in 0..count {
         let _ = emit_id_lam(&mut b2, rid2)?;
-        let (tn, s) = emit_fused_map_sum(&mut b2, rid2, ps2[0], (i as i64) + 1)?;
+        let (_, mlen) = b2.emit_prim(rid2, PrimOp::MapLen, &[ps2[0]], f_int(), sp())?;
+        let (tn, s) = emit_fused_map_sum(&mut b2, rid2, ps2[1], (i as i64) + 1)?;
         if i == 0 {
             primary_fused = tn.0;
         }
+        acc2 = b2
+            .emit_prim(rid2, PrimOp::Add, &[acc2, mlen], f_int(), sp())?
+            .1;
         acc2 = b2
             .emit_prim(rid2, PrimOp::Add, &[acc2, s], f_int(), sp())?
             .1;

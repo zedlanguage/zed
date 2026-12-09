@@ -60,6 +60,12 @@ fn f_bool() -> EdgeFact {
 fn f_arr_int() -> EdgeFact {
     EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)))
 }
+fn f_map_int() -> EdgeFact {
+    EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)))
+}
+fn map_arr_params() -> [ParamSpec; 2] {
+    [ParamSpec::new(f_map_int()), ParamSpec::new(f_arr_int())]
+}
 
 fn flip_digest_bit(d: ContentAddress, bit: usize) -> ContentAddress {
     let mut b = *d.as_bytes();
@@ -245,12 +251,12 @@ fn build_s1_bfs(
     f: zed_intern::SymId,
 ) -> Result<(ZirModule, NodeId, NodeId, NodeId), Box<dyn Error>> {
     let mut b = ModuleBuilder::new();
-    let (fid, rid, ps) = b.begin_function(f, &[ParamSpec::new(f_arr_int())], true, sp())?;
+    let (fid, rid, ps) = b.begin_function(f, &map_arr_params(), true, sp())?;
     b.set_entry(fid);
     // Root region nodes first (BFS level 0 -> NodeId 0..13)
     let (id_lb, id_lp) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(f_int())])?;
     let _ = b.emit_lambda(rid, id_lb, 1, 1, &[], EdgeFact::default(), sp())?;
-    let (_, len1) = b.emit_prim(rid, PrimOp::ArrayLen, &[ps[0]], f_int(), sp())?;
+    let (_, len1) = b.emit_prim(rid, PrimOp::ArrayLen, &[ps[1]], f_int(), sp())?;
     let (_, z1) = b.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
     let (_, has1) = b.emit_prim(rid, PrimOp::Lt, &[z1, len1], f_bool(), sp())?;
     let (_, init1) = b.emit_prim(rid, PrimOp::ArrayMake, &[], f_arr_int(), sp())?;
@@ -266,7 +272,7 @@ fn build_s1_bfs(
     let (c1, g2) = b.emit_gamma(rid, has2, &[], &[eb2, lb2], &[f_int()], sp())?;
     let (_, c7) = b.emit_const(rid, ConstVal::Int(Int::from(7)), f_int(), sp())?;
     let (div_s1, dv1) = b.emit_prim(rid, PrimOp::Div, &[g2[0], c7], f_int(), sp())?;
-    b.set_region_results(rid, &[dv1])?;
+    b.set_region_results(rid, &[ps[0], dv1])?;
 
     // Populate child regions after root
     b.set_region_results(id_lb, &[id_lp[0]])?;
@@ -275,7 +281,7 @@ fn build_s1_bfs(
         RegionKind::ThetaBody,
         &[ParamSpec::new(f_int()), ParamSpec::new(f_arr_int())],
     )?;
-    let (_, x1) = b.emit_prim(tb1, PrimOp::ArrayGet, &[ps[0], tp1[0]], f_int(), sp())?;
+    let (_, x1) = b.emit_prim(tb1, PrimOp::ArrayGet, &[ps[1], tp1[0]], f_int(), sp())?;
     let (_, c2k) = b.emit_const(tb1, ConstVal::Int(Int::from(2)), f_int(), sp())?;
     let (_, y1) = b.emit_prim(tb1, PrimOp::Mul, &[x1, c2k], f_int(), sp())?;
     let (_, pu1) = b.emit_prim(tb1, PrimOp::ArrayPush, &[tp1[1], y1], f_arr_int(), sp())?;
@@ -307,15 +313,15 @@ fn build_mixed_baseline(interner: &mut Interner) -> Result<MixedBaseline, Box<dy
     let f = interner.intern("mixed_pipe");
 
     let mut b0 = ModuleBuilder::new();
-    let (fid, rid, ps) = b0.begin_function(f, &[ParamSpec::new(f_arr_int())], true, sp())?;
+    let (fid, rid, ps) = b0.begin_function(f, &map_arr_params(), true, sp())?;
     b0.set_entry(fid);
     let id_lam = emit_id_lam(&mut b0, rid)?;
-    let (rn, r_out) = b0.emit_prim(rid, PrimOp::Reindex, &[ps[0], id_lam], f_arr_int(), sp())?;
-    let (_, mapped) = emit_map_loop(&mut b0, rid, r_out, 2)?;
+    let (rn, r_out) = b0.emit_prim(rid, PrimOp::Reindex, &[ps[0], id_lam], f_map_int(), sp())?;
+    let (_, mapped) = emit_map_loop(&mut b0, rid, ps[1], 2)?;
     let (_, sum) = emit_sum_loop(&mut b0, rid, mapped)?;
     let (_, c7_0) = b0.emit_const(rid, ConstVal::Int(Int::from(7)), f_int(), sp())?;
     let (_, dv0) = b0.emit_prim(rid, PrimOp::Div, &[sum, c7_0], f_int(), sp())?;
-    b0.set_region_results(rid, &[dv0])?;
+    b0.set_region_results(rid, &[r_out, dv0])?;
     let mut s0 = b0.finish();
     s0.remaps.push(NodeRemapInfo {
         node: rn,
@@ -332,13 +338,13 @@ fn build_mixed_baseline(interner: &mut Interner) -> Result<MixedBaseline, Box<dy
     let (s1, p1, c1, div_s1) = build_s1_bfs(interner, f)?;
 
     let mut b2 = ModuleBuilder::new();
-    let (fid, rid, ps) = b2.begin_function(f, &[ParamSpec::new(f_arr_int())], true, sp())?;
+    let (fid, rid, ps) = b2.begin_function(f, &map_arr_params(), true, sp())?;
     b2.set_entry(fid);
     // BFS order matching fuse_check::compact_module so `tn` matches intermediate replay too!
     let (id_lb2, id_lp2) = b2.create_region(RegionKind::Lambda, &[ParamSpec::new(f_int())])?;
     let _ = b2.emit_lambda(rid, id_lb2, 1, 1, &[], EdgeFact::default(), sp())?;
     let (_, init2) = b2.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
-    let (_, len2) = b2.emit_prim(rid, PrimOp::ArrayLen, &[ps[0]], f_int(), sp())?;
+    let (_, len2) = b2.emit_prim(rid, PrimOp::ArrayLen, &[ps[1]], f_int(), sp())?;
     let (_, z2) = b2.emit_const(rid, ConstVal::Int(Int::zero()), f_int(), sp())?;
     let (_, has2) = b2.emit_prim(rid, PrimOp::Lt, &[z2, len2], f_bool(), sp())?;
     let (eb2, _) = b2.create_region(RegionKind::GammaBranch, &[])?;
@@ -346,9 +352,9 @@ fn build_mixed_baseline(interner: &mut Interner) -> Result<MixedBaseline, Box<dy
     let (_, g2) = b2.emit_gamma(rid, has2, &[], &[eb2, lb2], &[f_int()], sp())?;
     let (_, c7_2) = b2.emit_const(rid, ConstVal::Int(Int::from(7)), f_int(), sp())?;
     let (div_s2, dv2) = b2.emit_prim(rid, PrimOp::Div, &[g2[0], c7_2], f_int(), sp())?;
-    b2.set_region_results(rid, &[dv2])?;
+    b2.set_region_results(rid, &[ps[0], dv2])?;
     b2.set_region_results(id_lb2, &[id_lp2[0]])?;
-    let tn = fill_fused_branches(&mut b2, ps[0], len2, z2, init2, eb2, lb2)?;
+    let tn = fill_fused_branches(&mut b2, ps[1], len2, z2, init2, eb2, lb2)?;
     let s2 = b2.finish();
 
     let (h0, h1, h2) = (

@@ -168,7 +168,12 @@ pub(crate) fn is_bool_selector_lambda(module: &ZirModule, idx: &ModuleIndex, val
             .is_some_and(|f| matches!(f.ty, ZirType::Bool))
 }
 
-/// Enforces ALL 10 hard failure-bubbling boundaries of `design/03-02 §2.6` (Law 16).
+/// Enforces the hard failure-bubbling boundaries of `design/03-02 §2.6` (Law 16).
+///
+/// A failure atom bubbles only through an `Apply` whose parameter rejects
+/// atoms or through a scalar primitive the kernel evaluates strictly in every
+/// operand ([`prim_strict_in_atoms`]); every other node is a boundary, since
+/// collection primitives accept atoms as keys and elements.
 pub(crate) fn is_hard_bubbling_boundary(
     module: &ZirModule,
     idx: &ModuleIndex,
@@ -176,45 +181,37 @@ pub(crate) fn is_hard_bubbling_boundary(
     input_idx: usize,
 ) -> bool {
     module.nodes.get(nid).is_none_or(|node| match node.kind {
-        NodeKind::ElseHandle { .. }
-        | NodeKind::Gamma { .. }
-        | NodeKind::ParBool { .. }
-        | NodeKind::ParFork { .. }
-        | NodeKind::DagSchedule { .. }
-        | NodeKind::Lambda { .. }
-        | NodeKind::Theta { .. }
-        | NodeKind::PortCall { .. }
-        | NodeKind::Return
-        | NodeKind::Const(_)
-        | NodeKind::LoadParam { .. } => true,
         NodeKind::Apply { target } => apply_param_admits_atom(module, idx, nid, target, input_idx),
-        NodeKind::Prim(op) => matches!(
-            op,
-            PrimOp::AtomIs(_)
-                | PrimOp::IsAnyAtom
-                | PrimOp::AtomTag
-                | PrimOp::AtomPayload
-                | PrimOp::AtomWrap(_)
-                | PrimOp::Eq
-                | PrimOp::Ne
-                | PrimOp::TupleMake
-                | PrimOp::RecordMake
-                | PrimOp::RecordWith(_)
-                | PrimOp::ArrayMake
-                | PrimOp::ArrayPush
-                | PrimOp::ArraySet
-                | PrimOp::MapMake
-                | PrimOp::MapSet
-                | PrimOp::SetMake
-                | PrimOp::SetInsert
-                | PrimOp::SeqMake
-                | PrimOp::BytesMake
-                | PrimOp::RangeMake { .. }
-                | PrimOp::RangeMakeOpen
-                | PrimOp::And
-                | PrimOp::Or
-        ),
+        NodeKind::Prim(op) => !prim_strict_in_atoms(op),
+        _ => true,
     })
+}
+
+/// Scalar primitives that return an atom operand unchanged in every operand
+/// position (the kernel's unary and binary scalar evaluators).
+const fn prim_strict_in_atoms(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::Add
+            | PrimOp::Sub
+            | PrimOp::Mul
+            | PrimOp::Div
+            | PrimOp::Mod
+            | PrimOp::Pow
+            | PrimOp::Neg
+            | PrimOp::Abs
+            | PrimOp::Not
+            | PrimOp::Lt
+            | PrimOp::Le
+            | PrimOp::Gt
+            | PrimOp::Ge
+            | PrimOp::BitAnd
+            | PrimOp::BitOr
+            | PrimOp::BitXor
+            | PrimOp::BitNot
+            | PrimOp::TupleGet(_)
+            | PrimOp::StrLen
+    )
 }
 
 fn apply_param_admits_atom(
@@ -258,6 +255,55 @@ fn apply_param_admits_atom(
                         .is_none_or(type_admits_atom)
                 })
         }
+    }
+}
+
+/// `PrimOp::Reindex` always produces a `Map` (`PMap`) representation at runtime.
+/// Eliding `reindex(src, k -> k)` is sound only when `src` is already proven
+/// to have `Map` representation with identical key and value types.
+pub(crate) fn reindex_identity_preserves_repr(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    src: ValueId,
+    out: ValueId,
+) -> bool {
+    let prod_kind = idx
+        .producer(src)
+        .and_then(|p| module.nodes.get(p))
+        .map(|n| n.kind);
+    match (
+        module.edge_fact(src).map(|f| &f.ty),
+        module.edge_fact(out).map(|f| &f.ty),
+    ) {
+        (Some(ZirType::Map(k1, v1)), Some(ZirType::Map(k2, v2))) if k1 == k2 && v1 == v2 => {
+            !matches!(
+                prod_kind,
+                Some(NodeKind::Prim(
+                    PrimOp::ArrayMake
+                        | PrimOp::ArrayPush
+                        | PrimOp::ArraySet
+                        | PrimOp::ArrayConcat
+                        | PrimOp::ArraySlice
+                        | PrimOp::SeqMake
+                        | PrimOp::SeqConcat
+                        | PrimOp::SeqSlice
+                        | PrimOp::SeqSliceByKey
+                        | PrimOp::SeqSort
+                        | PrimOp::SeqChunkBy
+                        | PrimOp::SeqOrderedValues
+                        | PrimOp::SetMake
+                        | PrimOp::SetInsert
+                        | PrimOp::SetRemove
+                        | PrimOp::SetUnion
+                        | PrimOp::SetInter
+                        | PrimOp::SetDiff
+                        | PrimOp::RangeMake { .. }
+                        | PrimOp::RangeMakeOpen
+                        | PrimOp::RangeSlice
+                ))
+            )
+        }
+        _ => false,
     }
 }
 

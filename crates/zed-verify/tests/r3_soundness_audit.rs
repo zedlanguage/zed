@@ -679,12 +679,12 @@ fn r3_r2_tier1_capturing_gamma_unique_entry_and_law_negatives() -> TestRes {
     //      (iii) Non-entry-param Unique array with conflicting writes (ArrayPush + ArrayPush) -> REJECTED!
     //      (iv) Unique Function entry param with conflicting writes (ArrayPush + ArrayPush) -> REJECTED!
     for mode in 0..4u8 {
-        let mut uniq_arr = f_arr_int();
-        uniq_arr.alias = AliasClass::Unique;
+        let mut uniq_map = f_map_int();
+        uniq_map.alias = AliasClass::Unique;
         let build = |with_reindex: bool| -> Result<(ZirModule, Option<NodeId>), Box<dyn Error>> {
             let mut b = ModuleBuilder::new();
             let params = if mode == 0 || mode == 3 {
-                vec![ParamSpec::new(uniq_arr.clone())]
+                vec![ParamSpec::new(uniq_map.clone())]
             } else {
                 Vec::new()
             };
@@ -694,13 +694,13 @@ fn r3_r2_tier1_capturing_gamma_unique_entry_and_law_negatives() -> TestRes {
             let src = if mode == 0 || mode == 3 {
                 ps[0]
             } else {
-                b.emit_prim(rid, PrimOp::ArrayMake, &[z0], uniq_arr.clone(), sp())?
+                b.emit_prim(rid, PrimOp::MapMake, &[z0, z0], uniq_map.clone(), sp())?
                     .1
             };
             let id_l = emit_id_lam(&mut b, rid)?;
             let (rn_opt, v0) = if with_reindex {
                 let (rn, rv) =
-                    b.emit_prim(rid, PrimOp::Reindex, &[src, id_l], f_arr_int(), sp())?;
+                    b.emit_prim(rid, PrimOp::Reindex, &[src, id_l], f_map_int(), sp())?;
                 (Some(rn), rv)
             } else {
                 (None, src)

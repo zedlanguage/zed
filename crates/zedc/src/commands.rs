@@ -7,8 +7,9 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use zed_driver::{
-    AotOutputMode, DiagFormat, FormatFileStatus, JsonWriter, OptLevel, PackageConfig, PortCaps,
-    ReplayLog, RunConfig, SyntaxMode, compile_workspace_file, format_path, replay_jit,
+    AotOutputMode, DiagFormat, FormatFileStatus, JsonWriter, MiddleEndLevel, OptLevel,
+    PackageConfig, PortCaps, ReplayLog, RunConfig, SyntaxMode, compile_workspace_file, format_path,
+    replay_jit,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -30,6 +31,9 @@ impl From<CliDiagFormat> for DiagFormat {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum CliOptLevel {
+    Off,
+    Debug,
+    Release,
     Fast,
     Speed,
 }
@@ -37,8 +41,19 @@ pub(crate) enum CliOptLevel {
 impl From<CliOptLevel> for OptLevel {
     fn from(value: CliOptLevel) -> Self {
         match value {
-            CliOptLevel::Fast => Self::Fast,
-            CliOptLevel::Speed => Self::Speed,
+            CliOptLevel::Off | CliOptLevel::Debug | CliOptLevel::Fast => Self::Fast,
+            CliOptLevel::Release | CliOptLevel::Speed => Self::Speed,
+        }
+    }
+}
+
+impl CliOptLevel {
+    /// Maps the CLI `--opt` setting onto the corresponding driver middle-end level.
+    pub(crate) const fn middle_end(self) -> MiddleEndLevel {
+        match self {
+            Self::Off => MiddleEndLevel::Off,
+            Self::Debug | Self::Fast => MiddleEndLevel::Debug,
+            Self::Release | Self::Speed => MiddleEndLevel::Release,
         }
     }
 }
@@ -143,6 +158,7 @@ pub(crate) struct RunArgs<'a> {
     pub(crate) stack_limit: u32,
     pub(crate) replay_record: Option<&'a Path>,
     pub(crate) opt: OptLevel,
+    pub(crate) middle_end: MiddleEndLevel,
     pub(crate) enable_proof_opts: bool,
     pub(crate) remarks: Option<&'a str>,
     pub(crate) deny_warnings: bool,
@@ -160,6 +176,7 @@ pub(crate) struct BuildArgs<'a> {
     pub(crate) emit_dwarf: bool,
     pub(crate) no_dwarf_explicit: bool,
     pub(crate) opt: OptLevel,
+    pub(crate) middle_end: MiddleEndLevel,
     pub(crate) enable_proof_opts: bool,
     pub(crate) stack_limit: u32,
     pub(crate) output_mode: AotOutputMode,

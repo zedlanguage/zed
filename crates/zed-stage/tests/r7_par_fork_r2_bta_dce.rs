@@ -4,10 +4,15 @@
 
 #![forbid(unsafe_code)]
 
+use zed_check::check_module_source;
+use zed_hash::FastHashMap;
 use zed_intern::Interner;
-use zed_span::Span;
-use zed_stage::BindingTime;
+use zed_span::{FileId, Span};
 use zed_stage::bta::{BtaConfig, BtaSeeds, StageLevel, analyze_bta};
+use zed_stage::{
+    BindingTime, CompileDag, PureFnTable, StageLimits, compile_unit_interleaved,
+    extract_staged_bta_seeds, specialize_unit,
+};
 use zed_zir::{
     ConstVal, DagChunkEdge, DagChunkMeta, DagInputSource, DagScheduleEmitSpec, EdgeFact, ForkMode,
     JoinMode, ModuleBuilder, ParForkEmitSpec, ParamSpec, PrimOp, RegionKind, WorkQuantum, ZirType,
@@ -367,4 +372,40 @@ fn p0_5_bta_guarded_dag_schedule_outer_and_inter_chunk_wiring() {
     assert!(vb(dag_outs[0]).is_secret);
     assert_eq!(vb(dag_outs[1]).bt, BindingTime::Static);
     assert!(!vb(dag_outs[1]).is_secret);
+}
+
+#[test]
+fn r2_cryptosafe_block_bta_seeds_and_without_facet_spec_eval() {
+    let mut interner = Interner::new();
+    let cs_src =
+        "mix(x: int) -> int = @cryptosafe { local a = x + 1; a };\nmain() -> int = mix(7);\n";
+    let staged =
+        compile_unit_interleaved(FileId(91), cs_src, &mut interner, StageLimits::default())
+            .expect("compile_unit_interleaved");
+    let seeds = extract_staged_bta_seeds(&staged, &interner);
+    assert!(
+        !seeds.cryptosafe_funcs.is_empty(),
+        "expression-level @cryptosafe block must populate cryptosafe_funcs in BtaSeeds"
+    );
+
+    let wo_src = "strip_f(x: int) -> int = x without bound(1);\nmain() -> int = strip_f(5);\n";
+    let mut i2 = Interner::new();
+    let (parsed, resolved, typed) = check_module_source(FileId(92), wo_src, &mut i2);
+    let mut pure_fns = PureFnTable::default();
+    for &did in &parsed.top_decls {
+        pure_fns.register_decl(&parsed.arena, &resolved, did);
+    }
+    pure_fns.finalize_transitive_purity(&parsed.arena, &resolved, &i2);
+    let mut dag = CompileDag::new();
+    let spec = specialize_unit(
+        &parsed.arena,
+        &parsed.top_decls,
+        &resolved,
+        &typed,
+        &FastHashMap::default(),
+        &pure_fns,
+        &i2,
+        &mut dag,
+    );
+    assert!(spec.specs.len() <= 8);
 }
