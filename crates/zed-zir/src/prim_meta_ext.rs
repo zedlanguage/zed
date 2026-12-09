@@ -1,5 +1,5 @@
 //! Extended payload-free [`PrimOp`] binary wire tags and canonical text names
-//! (tags `50..=89` and `91..=108`; tag `90` is reserved for parameterized
+//! (tags `50..=89` and `91..=109`; tag `90` is reserved for parameterized
 //! [`PrimOp::TargetHasIntrinsic`]) split from [`crate::prim_meta`] to keep metadata compact.
 
 #![forbid(unsafe_code)]
@@ -65,6 +65,7 @@ pub(crate) const fn prim_ext_simple_meta(op: PrimOp) -> Option<(u8, &'static str
         PrimOp::StrSplit => Some((105, "str-split")),
         PrimOp::StrLower => Some((106, "str-lower")),
         PrimOp::StrUpper => Some((107, "str-upper")),
+        PrimOp::CodecApply => Some((109, "codec-apply")),
         PrimOp::StrTrim => Some((108, "str-trim")),
         _ => None,
     }
@@ -129,6 +130,7 @@ pub(crate) const fn prim_from_ext_tag(tag: u8) -> Option<PrimOp> {
         105 => Some(PrimOp::StrSplit),
         106 => Some(PrimOp::StrLower),
         107 => Some(PrimOp::StrUpper),
+        109 => Some(PrimOp::CodecApply),
         108 => Some(PrimOp::StrTrim),
         _ => None,
     }
@@ -193,6 +195,7 @@ pub(crate) fn prim_from_ext_text(name: &str) -> Option<PrimOp> {
         "str-split" => Some(PrimOp::StrSplit),
         "str-lower" => Some(PrimOp::StrLower),
         "str-upper" => Some(PrimOp::StrUpper),
+        "codec-apply" => Some(PrimOp::CodecApply),
         "str-trim" => Some(PrimOp::StrTrim),
         _ => None,
     }
@@ -204,7 +207,7 @@ mod tests {
 
     #[test]
     fn ext_simple_prims_round_trip_tags_and_names() {
-        for tag in (50u8..=89).chain(91u8..=108) {
+        for tag in (50u8..=89).chain(91u8..=109) {
             let op = prim_from_ext_tag(tag);
             assert!(op.is_some());
             if let Some(op) = op {
@@ -218,7 +221,7 @@ mod tests {
         }
         assert_eq!(prim_from_ext_tag(49), None);
         assert_eq!(prim_from_ext_tag(90), None);
-        assert_eq!(prim_from_ext_tag(109), None);
+        assert_eq!(prim_from_ext_tag(110), None);
         assert_eq!(prim_from_ext_text("no-such-prim"), None);
         assert_eq!(prim_ext_simple_meta(PrimOp::Add), None);
     }

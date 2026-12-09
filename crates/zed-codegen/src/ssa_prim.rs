@@ -74,7 +74,7 @@ pub fn prim_opcode(op: PrimOp) -> Result<u32, CodegenError> {
         P::StrFromCodepoint | P::StrCharAt | P::StrSlice | P::StrByteAt | P::StrLen => None,
         P::StrByteLen | P::StrBytes | P::StrFromBytes | P::StrCodepoints | P::StrSplit => None,
         P::StrLower | P::StrUpper | P::StrTrim | P::CastToInt | P::CastToF64 => None,
-        P::CastToF32 | P::CastToStr | P::CastF32ToStr => None,
+        P::CastToF32 | P::CastToStr | P::CastF32ToStr | P::CodecApply => None,
     };
     code.ok_or_else(|| {
         CodegenError::Backend(format!(

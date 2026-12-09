@@ -28,6 +28,7 @@ pub mod agent_size;
 mod agent_size_chains;
 pub mod agent_targets;
 pub mod agent_view;
+mod codec_eval;
 pub mod ddg_emit;
 mod ddg_emit_rec;
 pub mod diag_bridge;

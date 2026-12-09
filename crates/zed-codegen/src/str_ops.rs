@@ -197,6 +197,7 @@ pub(crate) fn try_emit_str_prim<M: Module>(
 ) -> Option<SsaVal> {
     let s = fl.mctx.rt.str_ops;
     let out = match op {
+        PrimOp::CodecApply => emit_codec_apply(fl, inputs, out_repr),
         PrimOp::StrFromCodepoint => emit_w1(fl, s.from_codepoint, inputs, out_repr),
         PrimOp::StrCharAt => emit_w2(fl, s.char_at, inputs, out_repr),
         PrimOp::StrSlice => emit_w3(fl, s.slice, inputs, out_repr),
@@ -218,6 +219,35 @@ pub(crate) fn try_emit_str_prim<M: Module>(
         _ => return None,
     };
     Some(out)
+}
+
+fn emit_codec_apply<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    out_repr: ValRepr,
+) -> SsaVal {
+    let (ot, op) = box_in(fl, inputs, 0);
+    let (pt, pp) = box_in(fl, inputs, 1);
+    let (vt, vp) = box_in(fl, inputs, 2);
+    let atoms = fl.mctx.atoms;
+    let bad = fl
+        .builder
+        .ins()
+        .iconst(types::I32, i64::from(atoms.bad_encoding));
+    let alloc = fl
+        .builder
+        .ins()
+        .iconst(types::I32, i64::from(atoms.alloc_failed));
+    let invalid = fl
+        .builder
+        .ins()
+        .iconst(types::I32, i64::from(atoms.invalid));
+    call_unbox(
+        fl,
+        fl.mctx.rt.codec_apply,
+        &[fl.ctx_val, bad, alloc, invalid, ot, op, pt, pp, vt, vp],
+        out_repr,
+    )
 }
 
 fn emit_cast_to_int<M: Module>(

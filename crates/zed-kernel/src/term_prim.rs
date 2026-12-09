@@ -69,6 +69,9 @@ pub enum Prim {
     StrBytes,
     /// Strict UTF-8 validation `str_from_bytes(bs) -> Utf8String | #badEncoding`.
     StrFromBytes,
+    /// Apply a signed codec layer instruction to a configured operand.
+    CodecApply,
+
     /// Numeric cast `int(x) -> int | #notFinite` (truncates finite floats/rats toward zero).
     CastToInt,
     /// Numeric cast `f64(x) -> f64` (exact IEEE 754 round-to-nearest-even).
@@ -283,6 +286,7 @@ impl Prim {
                 | Self::StrByteAt
                 | Self::StrByteLen
                 | Self::StrBytes
+                | Self::CodecApply
                 | Self::StrFromBytes
                 | Self::CastToInt
                 | Self::CastToF64

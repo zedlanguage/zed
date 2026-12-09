@@ -5,6 +5,7 @@ use crate::heap::RtError;
 use crate::stack::{DEFAULT_STACK_LIMIT, RtContext};
 use crate::word::{Word, builtin_atom};
 
+pub use crate::abi_codecs::zed_rt_codec_apply;
 pub use crate::abi_collections::{
     zed_rt_bytes_cmp, zed_rt_bytes_concat, zed_rt_bytes_get, zed_rt_bytes_len, zed_rt_bytes_new,
     zed_rt_bytes_slice, zed_rt_pvec_empty, zed_rt_pvec_get, zed_rt_pvec_len, zed_rt_pvec_new,

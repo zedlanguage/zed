@@ -285,6 +285,7 @@ pub(crate) fn prim_allocates_heap(op: PrimOp, arity: usize) -> bool {
         | PrimOp::StrCharAt
         | PrimOp::StrSlice
         | PrimOp::StrBytes
+        | PrimOp::CodecApply
         | PrimOp::StrFromBytes
         | PrimOp::CastToInt
         | PrimOp::CastToStr

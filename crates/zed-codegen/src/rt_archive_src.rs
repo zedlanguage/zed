@@ -182,6 +182,7 @@ pub extern "C" fn zed_aot_rt_anchor(idx: usize) -> usize {
         39 => abi::zed_rt_port_clock_now as *const () as usize,
         40 => abi::zed_rt_port_clock_wall_ns as *const () as usize,
         41 => abi::zed_rt_check_limits as *const () as usize,
+        43 => abi::zed_rt_codec_apply as *const () as usize,
         42 => abi::zed_rt_ctx_new_with_limits as *const () as usize,
         _ => 0,
     }

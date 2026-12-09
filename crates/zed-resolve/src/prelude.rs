@@ -111,6 +111,7 @@ pub const STANDARD_PRELUDE_FUNCS: &[&str] = &[
     "f32",
     "Utf8String",
     "from_codepoint",
+    "codec_apply",
     "str_from_bytes",
 ];
 
@@ -202,6 +203,7 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "bswap",
     "byte_to_hex",
     "bytes_to_hex",
+    "bzip2",
     "ceil_f64",
     "cexp",
     "checked_div",
@@ -231,9 +233,11 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "ctz",
     "cube",
     "dec_digit",
+    "decode",
     "det",
     "div_or",
     "dot",
+    "encode",
     "err_message",
     "escaped",
     "expm1",
@@ -244,6 +248,7 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "fma",
     "frobeniusNorm",
     "gcd",
+    "gzip",
     "hex_nibble",
     "hex_nibble_upper",
     "hypot",
@@ -315,6 +320,7 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "sqrt",
     "square",
     "swap_pair",
+    "tar",
     "textDelimited",
     "textLines",
     "text_csv_needs_quote",
@@ -323,6 +329,7 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "text_newline_bytes",
     "text_tsv_forbidden_strict",
     "text_tsv_needs_escape",
+    "then",
     "trace",
     "transpose",
     "trunc_f64",
@@ -333,6 +340,11 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "utf32Text",
     "utf8Text",
     "utf8TextReplace",
+    "vfsList",
+    "vfsRead",
+    "via",
+    "xz",
+    "zipArchive",
 ];
 
 /// Sorted canonical list of public non-struct type alias names exposed by the embedded prelude.

@@ -1,0 +1,11 @@
+main() -> (Any, Any, Any, Any, Any, Any, Any, Any, Any) = (
+    bin_i8().decode(Bytes(128)),
+    bin_i16(#big).encode(-2),
+    bin_u32(#big).decode(Bytes(255,255,255,255)),
+    bin_i32(#little).encode(-256),
+    bin_u64(#big).decode(Bytes(255,255,255,255,255,255,255,255)),
+    bin_i64(#little).decode(Bytes(255,255,255,255,255,255,255,255)),
+    bin_f32(#little).encode(1.5),
+    bin_uleb128().encode(128),
+    bin_u8().encode(255)
+);

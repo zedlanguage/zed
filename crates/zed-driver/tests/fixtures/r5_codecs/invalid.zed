@@ -1,0 +1,6 @@
+main() -> (Any, Any, Any, Any, Any, Any, Any) = (
+    bin_hex().decode(Bytes(48, 71)), bin_base64().decode(Bytes(90, 104, 61, 61)),
+    bin_uleb128().decode(Bytes(128)), utf8Text().decode(Bytes(97, 255)),
+    gzip().decode(Bytes(1, 2, 3)), textDelimited(1114112).decode("a"),
+    vfsRead(zipArchive().encode([("a", 0, Bytes(42))]), "../a")
+);

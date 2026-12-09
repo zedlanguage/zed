@@ -50,15 +50,10 @@ fn emit_krebuild_node(
     match snode {
         ShapeNode::Atom { tag, slots } => {
             pop_k_res_and(ctx, r_sym, slots.len(), span, |c, cur_r, items| {
-                let payload = if items.len() > 1 {
-                    vec![c.arena.alloc_spanned(Term::Tuple(items), span)]
-                } else {
-                    items
-                };
                 let built = c.arena.alloc_spanned(
                     Term::Atom {
                         name: *tag,
-                        payload,
+                        payload: items,
                     },
                     span,
                 );

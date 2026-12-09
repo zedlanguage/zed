@@ -401,11 +401,8 @@ fn match_pattern(
                 else {
                     return false;
                 };
-                if name != vn || payload.len() != vp.len() {
+                if name != vn || !Pattern::match_payload(payload, vp, bindings, &mut work) {
                     return false;
-                }
-                for (sp, sv) in payload.iter().zip(vp.iter()).rev() {
-                    work.push((sp, sv));
                 }
             }
             Pattern::Tuple(pats) => match val {

@@ -348,6 +348,7 @@ fn visit_port_expr(
     sub_buf: &mut Vec<(ExprId, Option<SymId>)>,
 ) {
     let span = ctx.ast.expr_span(eid).unwrap_or_else(Span::synthetic);
+    super::unit_visit::check_via(ctx, eid, span);
     let Some(expr) = ctx.ast.expr(eid) else {
         return;
     };

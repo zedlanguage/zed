@@ -52,6 +52,8 @@ pub struct RtSymbols {
     pub port_clock: ClifFuncId,
     /// Atomic wall and monotonic readings from a single host event.
     pub port_clock_now: ClifFuncId,
+    /// Applies a standard codec layer to a borrowed operand.
+    pub codec_apply: ClifFuncId,
     /// `zed_jit_tuple_new_owned(ctx, atoms, ptr, len) -> Word`
     pub tuple_new: ClifFuncId,
     /// `zed_jit_tuple_reuse_owned(ctx, atoms, old, ptr, len) -> Word`
@@ -156,6 +158,7 @@ const I16: Type = types::I16;
 const I8: Type = types::I8;
 const WORD: &[Type] = &[I64, I64];
 
+const CODEC_ARGS: &[Type] = &[I64, I32, I32, I32, I64, I64, I64, I64, I64, I64];
 const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_rt_inc_rc", &[I64, I64, I64], &[]),
     ("zed_rt_dec_rc", &[I64, I64, I64], &[]),
@@ -302,6 +305,7 @@ const RT_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_rt_port_file_read", &[I64, I64, I64], WORD),
     ("zed_rt_port_file_write", &[I64, I64, I64, I64, I64], WORD),
     ("zed_rt_port_clock_now", &[I64], WORD),
+    ("zed_rt_codec_apply", CODEC_ARGS, WORD),
     ("zed_rt_port_clock_wall_ns", &[I64], WORD),
     ("zed_rt_check_limits", &[I64, I64], WORD),
     ("zed_rt_ctx_new_with_limits", &[I64, I64, I64, I32], &[I64]),
@@ -345,6 +349,7 @@ fn register_core_rt_symbols(builder: &mut JITBuilder) {
         zed_rt_port_clock_monotonic_ns,
         zed_rt_port_file_read,
         zed_rt_port_file_write,
+        zed_rt_codec_apply,
         zed_rt_port_clock_now,
         zed_rt_port_clock_wall_ns,
         zed_rt_check_limits,
@@ -442,6 +447,7 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         port_stdin: ids[15],
         port_clock: ids[16],
         port_clock_now: ids[64],
+        codec_apply: ids[65],
         tuple_new: ids[17],
         tuple_reuse: ids[18],
         tuple_get: ids[19],

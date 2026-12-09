@@ -396,6 +396,9 @@ fn emit_prelude_call(
     }
     match (text, args) {
         ("abs", [x]) => Ok(ctx.emit_prim(ctx.cur_region, PrimOp::Abs, &[*x], ret_fact, span)),
+        ("codec_apply", [_, _, _]) => {
+            Ok(ctx.emit_prim(ctx.cur_region, PrimOp::CodecApply, args, ret_fact, span))
+        }
         ("from_codepoint" | "str_from_bytes", [x]) => {
             let op = if text == "from_codepoint" {
                 PrimOp::StrFromCodepoint

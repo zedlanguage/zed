@@ -1,247 +1,203 @@
-//! Pinned hardware-PMU `1x -> 8x` scaling benchmarks and negative controls for
-//! `R5-01b/codec-verify` composed multi-layer binary + text codec stacks:
-//! 1. `lengthPrefixed -> utf8Text -> lines -> escaped` (`1,024 -> 8,192`, `MustAllocate`),
-//! 2. `delimited -> base64 -> utf8Text -> csv` (`512 -> 4,096`, `MustAllocate`),
-//! 3. Zero-copy composed `fixedSize` borrowed slice view -> `LinesSliceIter`
-//!    (`1,024 -> 8,192`, **`0 -> 0 B` `ExpectZero`**),
-//! 4. Quadratic (`WorkLimitExceeded`) & `ExpectZero` (`UnexpectedAllocation`) negative controls.
+//! Hardware-PMU scaling for compiled codec programs. The benchmark returns each
+//! invocation's context to benchkit so inspection and destruction follow the counters.
 
 #![forbid(unsafe_code)]
 
 use std::error::Error;
-use std::hint::black_box;
-
 use zed_benchkit::{
-    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
-    WorkExpectation, check_scaling, check_scaling_allocating,
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, WorkExpectation, black_box,
+    check_scaling_fresh,
 };
-use zed_rt::{
-    BinCursor, CsvConfig, Endian, InvalidMode, LengthWidth, NewlineMode, decode_base64, decode_csv,
-    decode_delimited_slice, decode_escaped, decode_fixed_size_slice, decode_length_prefixed_slice,
-    decode_lines_slice, decode_utf8, encode_base64, encode_csv, encode_delimited, encode_escaped,
-    encode_fixed_size, encode_length_prefixed, encode_lines, encode_utf8,
-};
+use zed_codegen::{JitConfig, JitModule, OptLevel};
+use zed_driver::{CompileConfig, DiagFormat, compile_source};
+use zed_rt::{OwnedWord, RtContext};
+use zed_zir::FuncId;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
-fn log_and_verify(
-    rep: &ScalingReport,
-    work_exp: WorkExpectation,
-    bytes_exp: BytesExpectation,
-) -> TestRes {
-    eprintln!(
-        "[r5_codecs_scaling] {}: metric={:?} work={:.2}x ({}->{}) bytes={:?} ({}->{})",
-        rep.name,
-        rep.metric,
-        rep.work_ratio,
-        rep.work_small,
-        rep.work_large,
-        rep.bytes_ratio,
-        rep.bytes_small,
-        rep.bytes_large,
+#[derive(Clone, Copy)]
+enum Input {
+    Binary,
+    Csv,
+    Tsv,
+    Archive,
+    Invalid,
+}
+
+impl Input {
+    fn body(self) -> &'static str {
+        match self {
+            Self::Binary => "bin_base64().decode(bin_base64().encode(wire))",
+            Self::Csv => "csv(#rfc4180).encode(csv(#rfc4180).decode(wire))",
+            Self::Tsv => "tsv(#ianaEscaped).encode(tsv(#ianaEscaped).decode(wire))",
+            Self::Archive => "vfsRead(zipArchive().encode([(\"data\", 0, wire)]), \"data\")",
+            Self::Invalid => "codec_apply(-15, 256, wire)",
+        }
+    }
+
+    fn text(self) -> bool {
+        matches!(self, Self::Csv | Self::Tsv)
+    }
+}
+
+struct Sample {
+    ctx: RtContext,
+    arg: OwnedWord,
+    kind: Input,
+    invalid_atom: u32,
+}
+
+impl Sample {
+    fn new(n: usize, kind: Input, invalid_atom: u32) -> Result<Self, Box<dyn Error>> {
+        let mut ctx = RtContext::default();
+        let arg = match kind {
+            Input::Csv => ctx.heap.alloc_rope_str_owned(&"a,\"b,c\"\r\n".repeat(n)),
+            Input::Tsv => ctx.heap.alloc_rope_str_owned(&"a\tb\\tc\n".repeat(n)),
+            _ => ctx
+                .heap
+                .alloc_bytes_owned(&(0..n).map(|i| (i & 255) as u8).collect::<Vec<_>>()),
+        }?;
+        Ok(Self {
+            ctx,
+            arg,
+            kind,
+            invalid_atom,
+        })
+    }
+
+    fn call(mut self, jit: &JitModule, entry: FuncId) -> Result<(Self, OwnedWord), Box<dyn Error>> {
+        let out = jit.call_func_owned(entry, &mut self.ctx, &[&self.arg])?;
+        Ok((self, out))
+    }
+
+    fn verify(mut self, out: OwnedWord) -> TestRes {
+        let h = &mut self.ctx.heap;
+        match self.kind {
+            Input::Invalid => assert_eq!(out.as_raw_word().as_atom(), Some(self.invalid_atom)),
+            Input::Csv | Input::Tsv => assert_eq!(
+                h.inspect_rope_to_string(out.as_ref(h)?)?,
+                h.inspect_rope_to_string(self.arg.as_ref(h)?)?
+            ),
+            _ => assert_eq!(
+                h.inspect_bytes(out.as_ref(h)?)?,
+                h.inspect_bytes(self.arg.as_ref(h)?)?
+            ),
+        }
+        h.release(out)?;
+        h.release(self.arg)?;
+        assert_eq!(h.live_objects(), 0);
+        Ok(())
+    }
+}
+
+type Invocation = Result<(Sample, OwnedWord), Box<dyn Error>>;
+
+struct CheckedOutput(Option<Invocation>);
+
+impl Drop for CheckedOutput {
+    fn drop(&mut self) {
+        if let Some(result) = self.0.take() {
+            let check = result.and_then(|(sample, out)| sample.verify(out));
+            if !std::thread::panicking() {
+                assert!(check.is_ok(), "codec invocation failed: {check:?}");
+            }
+        }
+    }
+}
+
+fn measure(name: &str, kind: Input, n: usize) -> TestRes {
+    let source = format!(
+        "main(wire: {}) -> Any = {};",
+        if kind.text() { "Utf8String" } else { "Bytes" },
+        kind.body()
     );
-    rep.assert_work(work_exp)?;
-    rep.assert_bytes(bytes_exp)?;
+    let unit = compile_source(name, &source, CompileConfig::default())?;
     assert!(
-        rep.work_ratio <= PREFERRED_RATIO,
-        "{} work_ratio {:.2}x > {PREFERRED_RATIO:.2}x",
-        rep.name,
-        rep.work_ratio
+        !unit.has_errors(),
+        "{}",
+        unit.render_diagnostics(DiagFormat::Plain)
     );
-    if let Some(br) = rep.bytes_ratio {
+    let res = unit.residual().ok_or("missing residual ZIR")?;
+    let entry = res.residual_module.entry.ok_or("missing main")?;
+    let jit = JitModule::compile(
+        &res.residual_module,
+        &res.residual_rc_plan,
+        JitConfig {
+            opt_level: OptLevel::Speed,
+            enable_proof_opts: true,
+            atoms: unit.atoms,
+        },
+    )?;
+    let report = check_scaling_fresh(
+        name,
+        n,
+        3,
+        |size| Sample::new(size, kind, unit.atoms.invalid),
+        |input| CheckedOutput(Some(black_box(input).and_then(|s| s.call(&jit, entry)))),
+    )?;
+    eprintln!(
+        "{name} {:?} work={}/{} bytes={}/{}",
+        report.metric, report.work_large, report.work_small, report.bytes_large, report.bytes_small
+    );
+    if matches!(kind, Input::Invalid) {
+        report.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
+        report.assert_bytes(BytesExpectation::ExpectZero)?;
+        assert!(matches!(
+            report.assert_bytes(BytesExpectation::MustAllocate),
+            Err(BenchError::UnexpectedZeroBytes { .. })
+        ));
+    } else {
+        report.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+        report.assert_bytes(BytesExpectation::MustAllocate)?;
         assert!(
-            br <= PREFERRED_RATIO,
-            "{} bytes_ratio {br:.2}x > {PREFERRED_RATIO:.2}x",
-            rep.name
+            report.work_ratio <= PREFERRED_RATIO
+                && report.bytes_ratio.is_some_and(|r| r <= PREFERRED_RATIO)
         );
+        assert!(matches!(
+            report.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 }),
+            Err(BenchError::SublinearLimitExceeded { .. })
+        ));
+        assert!(matches!(
+            report.assert_bytes(BytesExpectation::ExpectZero),
+            Err(BenchError::UnexpectedAllocation { .. })
+        ));
     }
     Ok(())
-}
-
-fn build_lp_stack_inputs(n: usize) -> Vec<String> {
-    (0..n)
-        .map(|i| format!("evt_{}\tval={}\x1b!", i & 255, i & 31))
-        .collect()
-}
-
-fn build_csv_stack_inputs(n: usize) -> Vec<Vec<String>> {
-    (0..n)
-        .map(|i| {
-            vec![
-                format!("k{}", i & 255),
-                format!("a,b\"{}", i & 15),
-                format!("v{}", i & 63),
-            ]
-        })
-        .collect()
-}
-
-fn build_fixed_lines_wire(n: usize) -> (usize, usize, Vec<u8>) {
-    // Each fixed frame is exactly 16 bytes containing two 8-byte lines: "aaaaaaa\nbbbbbbb\n".
-    let frame = b"aaaaaaa\nbbbbbbb\n";
-    let mut wire = Vec::with_capacity(n * frame.len());
-    for _ in 0..n {
-        assert!(encode_fixed_size(frame, frame.len(), &mut wire).is_ok());
-    }
-    (n, frame.len(), wire)
 }
 
 #[test]
-fn composed_codec_stacks_hardware_pmu_scaling_and_negative_controls() -> TestRes {
-    // 1. Composed stack: `lengthPrefixed -> utf8Text -> lines -> escaped` (`1,024 -> 8,192`).
-    let r_stack_a = check_scaling_allocating(
-        "r5_codecs_composed_lp_utf8_lines_escaped_1024_to_8192",
-        1024,
-        3,
-        build_lp_stack_inputs,
-        |items| {
-            let mut escaped_lines = Vec::with_capacity(items.len());
-            for s in items {
-                let mut e = String::with_capacity(s.len() + 8);
-                encode_escaped(s, &mut e);
-                escaped_lines.push(e);
-            }
-            let refs: Vec<&str> = escaped_lines.iter().map(String::as_str).collect();
-            let mut lines_text = String::with_capacity(items.len() * 24);
-            encode_lines(&refs, NewlineMode::Lf, &mut lines_text).expect("encode_lines");
-            let mut utf8 = Vec::with_capacity(lines_text.len());
-            encode_utf8(&lines_text, &mut utf8);
-            let mut wire = Vec::with_capacity(utf8.len() + 4);
-            encode_length_prefixed(&utf8, LengthWidth::W4, Endian::Big, 1 << 24, &mut wire)
-                .expect("lp encode");
-
-            let mut cur = BinCursor::new(&wire);
-            let frame =
-                decode_length_prefixed_slice(&mut cur, LengthWidth::W4, Endian::Big, 1 << 24)
-                    .expect("lp decode");
-            let mut txt = String::with_capacity(frame.bytes.len());
-            decode_utf8(
-                frame.bytes,
-                InvalidMode::Strict,
-                frame.base_offset,
-                None,
-                &mut txt,
-            )
-            .expect("utf8 decode");
-            let mut out = Vec::with_capacity(items.len());
-            for sl in decode_lines_slice(&txt, frame.base_offset) {
-                let mut dec = String::with_capacity(sl.text.len());
-                decode_escaped(sl.text, sl.base_offset, None, &mut dec).expect("escaped decode");
-                out.push(dec);
-            }
-            assert_eq!(out.len(), items.len());
-            black_box((wire, txt, out))
-        },
-    )?;
-    log_and_verify(
-        &r_stack_a,
-        WorkExpectation::Linear { min_ratio: 5.0 },
-        BytesExpectation::MustAllocate,
-    )?;
-
-    // 2. Composed stack: `delimited -> base64 -> utf8Text -> csv` (`512 -> 4,096`).
-    let r_stack_b = check_scaling_allocating(
-        "r5_codecs_composed_delim_base64_utf8_csv_512_to_4096",
-        512,
-        3,
-        build_csv_stack_inputs,
-        |rows| {
-            let cfg = CsvConfig::rfc4180();
-            let inner: Vec<Vec<&str>> = rows
-                .iter()
-                .map(|r| r.iter().map(String::as_str).collect())
-                .collect();
-            let outer: Vec<&[&str]> = inner.iter().map(Vec::as_slice).collect();
-            let mut csv_text = String::with_capacity(rows.len() * 24);
-            encode_csv(&outer, &cfg, &mut csv_text).expect("csv encode");
-            let mut b64 = Vec::with_capacity(csv_text.len() * 4 / 3 + 4);
-            encode_base64(csv_text.as_bytes(), &mut b64);
-            let mut wire = Vec::with_capacity(b64.len() + 1);
-            encode_delimited(&b64, 0, 1 << 24, &mut wire).expect("delim encode");
-
-            let mut cur = BinCursor::new(&wire);
-            let frame = decode_delimited_slice(&mut cur, 0, 1 << 24).expect("delim decode");
-            let mut raw = Vec::with_capacity(frame.bytes.len());
-            decode_base64(frame.bytes, frame.base_offset, None, &mut raw).expect("b64 decode");
-            let mut txt = String::with_capacity(raw.len());
-            decode_utf8(&raw, InvalidMode::Strict, frame.base_offset, None, &mut txt)
-                .expect("utf8 decode");
-            let mut decoded = Vec::with_capacity(rows.len());
-            let count =
-                decode_csv(&txt, &cfg, frame.base_offset, None, &mut decoded).expect("csv decode");
-            assert_eq!(count, rows.len());
-            black_box((wire, raw, txt, decoded))
-        },
-    )?;
-    log_and_verify(
-        &r_stack_b,
-        WorkExpectation::Linear { min_ratio: 5.0 },
-        BytesExpectation::MustAllocate,
-    )?;
-
-    // 3. Zero-copy composed stack: `fixedSize` slice view -> `LinesSliceIter` (`0 -> 0 B` `ExpectZero`!).
-    let r_zero = check_scaling(
-        "r5_codecs_zero_copy_fixed_size_lines_slice_1024_to_8192",
-        1024,
-        3,
-        build_fixed_lines_wire,
-        |(n, fsize, wire)| {
-            let mut cur = BinCursor::new(wire);
-            let mut line_count = 0usize;
-            let mut acc = 0u64;
-            for _ in 0..*n {
-                let frame = decode_fixed_size_slice(&mut cur, *fsize).expect("fixed slice");
-                let text = std::str::from_utf8(frame.bytes).expect("utf8 view");
-                for sl in decode_lines_slice(text, frame.base_offset) {
-                    acc = acc.wrapping_add(sl.base_offset ^ sl.text.len() as u64);
-                    line_count += 1;
-                }
-            }
-            assert!(cur.is_empty());
-            assert_eq!(line_count, *n * 2);
-            black_box(acc)
-        },
-    )?;
-    log_and_verify(
-        &r_zero,
-        WorkExpectation::Linear { min_ratio: 5.0 },
-        BytesExpectation::ExpectZero,
-    )?;
-
-    // 4. Negative controls proving BOTH quadratic blowup and unexpected allocation fail loudly!
-    let quad_err = check_scaling(
-        "r5_codecs_neg_quadratic",
-        64,
-        3,
-        |n| (0..n as u64).collect::<Vec<_>>(),
-        |xs| {
-            let mut acc = 0u64;
-            for &a in xs {
-                for &b in xs {
-                    acc = acc.wrapping_add(a ^ b);
-                }
-            }
-            black_box(acc)
-        },
-    );
-    match quad_err {
-        Err(BenchError::WorkLimitExceeded { ratio, .. }) => assert!(ratio > 20.0),
-        other => return Err(format!("expected WorkLimitExceeded, got {other:?}").into()),
+fn compiled_codec_scaling() -> TestRes {
+    for (name, kind, n) in [
+        ("binary", Input::Binary, 8192),
+        ("csv", Input::Csv, 512),
+        ("tsv", Input::Tsv, 512),
+        ("zip_vfs", Input::Archive, 32768),
+        ("invalid", Input::Invalid, 4096),
+    ] {
+        measure(name, kind, n)?;
     }
+    Ok(())
+}
 
-    let alloc_rep = check_scaling_allocating(
-        "r5_codecs_neg_expect_zero",
+#[test]
+fn quadratic_negative_control() {
+    let result = check_scaling_fresh(
+        "quadratic",
         64,
         3,
         |n| n,
-        |&n| black_box(vec![1u8; n]),
-    )?;
-    match alloc_rep.assert_bytes(BytesExpectation::ExpectZero) {
-        Err(BenchError::UnexpectedAllocation { .. }) => {}
-        other => return Err(format!("expected UnexpectedAllocation, got {other:?}").into()),
-    }
-    Ok(())
+        |n| {
+            let mut sum = 0;
+            for a in 0..n {
+                for b in 0..n {
+                    sum += black_box(a ^ b);
+                }
+            }
+            sum
+        },
+    );
+    assert!(matches!(result, Err(BenchError::WorkLimitExceeded { .. })));
 }

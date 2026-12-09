@@ -29,7 +29,7 @@ use zed_zir::{ModuleRcPlan, ZirModule};
 use crate::ddg_emit::attach_compiled_ddg_certs;
 use crate::diag_bridge::{DiagFormat, collect_unit_diagnostics, render_diagnostics};
 use crate::oracle::fuel_bridge::{compile_jit_for_unit, emit_aot_for_unit};
-use crate::prelude::prepare_source_with_prelude;
+use crate::prelude::prepare_source_with_mode;
 use crate::replay_host::{DroppingRecorder, DroppingReplayer};
 use crate::value_codec::{format_word_canonical, format_word_surface, word_to_kernel};
 use crate::{DriverError, check_zero_leaks, io_err, rt_err};
@@ -129,8 +129,7 @@ pub fn compile_source_with_mode(
     config: CompileConfig,
     mode: SyntaxMode,
 ) -> Result<CompiledUnit, DriverError> {
-    let use_prelude = config.use_prelude && mode != SyntaxMode::DotAssign;
-    let prepared = prepare_source_with_prelude(source, use_prelude);
+    let prepared = prepare_source_with_mode(source, config.use_prelude, mode);
     let effective = prepared.source.as_ref();
     let mut sources = SourceMap::new();
     let file_id = sources.add_file_raw(file_name, effective).map_err(io_err)?;

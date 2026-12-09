@@ -21,6 +21,7 @@
 //! - [`abi`]: Unmangled `extern "C" fn zed_rt_*` entrypoints for Cranelift JIT & AOT.
 
 pub mod abi;
+pub mod abi_codecs;
 pub mod abi_collections;
 pub mod abi_fuel;
 pub mod abi_maps;
@@ -36,6 +37,10 @@ mod cancel_group_par;
 pub mod codec_archive;
 pub mod codec_bin;
 pub mod codec_text;
+pub mod codec_value;
+mod codec_value_archive;
+mod codec_value_offset;
+mod codec_value_text;
 pub mod cpu_features;
 pub mod dag_exec;
 pub mod dag_exec_abi;

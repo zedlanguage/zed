@@ -400,6 +400,8 @@ fn finish_call(
         st.id,
         &resolved_args,
     );
+    let res =
+        crate::codec::surface::check_call(env, inputs, st.id, &resolved_args, res).unwrap_or(res);
     record(env, st.id, res, vals);
 }
 

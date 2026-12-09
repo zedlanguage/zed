@@ -58,10 +58,27 @@ pub fn parse_module_with_mode(
     interner: &mut Interner,
     mode: SyntaxMode,
 ) -> ParseOutput {
+    parse_module_with_prelude(file, source, interner, mode, None)
+}
+
+/// Parses a user unit with an optional compiler-linked legacy prelude suffix.
+/// Both portions share one token stream, source coordinate system, and AST arena.
+#[must_use]
+pub fn parse_module_with_prelude(
+    file: FileId,
+    source: &str,
+    interner: &mut Interner,
+    mode: SyntaxMode,
+    prelude_start: Option<u32>,
+) -> ParseOutput {
     let lexed = lex_recovering(file, source, interner);
     let mut parser = Parser::new_with_mode(source, &lexed.tokens, interner, lexed.errors, mode);
+    parser.arena.set_linked_prelude_start(prelude_start);
     let mut top_decls = Vec::new();
     while !parser.at_eof() {
+        if prelude_start.is_some_and(|off| parser.current().span.start.0 >= off) {
+            parser.mode = SyntaxMode::Legacy;
+        }
         let before = parser.pos;
         let decl_id = parser.parse_decl();
         top_decls.push(decl_id);

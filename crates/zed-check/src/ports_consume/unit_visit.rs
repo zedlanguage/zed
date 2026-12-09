@@ -21,6 +21,33 @@ use crate::ports::{
     check_push_ack_bubbling, check_retry_or_hedge_allowed,
 };
 
+pub(super) fn check_via(ctx: &mut PortWalkCtx<'_>, eid: ExprId, span: Span) {
+    let Some((sym, wire, codec)) = ctx.env.codec_facts.via.get(&eid) else {
+        return;
+    };
+    let Some(port) = ctx.ports.get(sym) else {
+        return;
+    };
+    let mut handled = ctx.handled_atoms.clone();
+    handled.extend(&ctx.ret_atoms);
+    let view = crate::codec::ViaViewCheck {
+        port_stream: port.with_wire_type(*wire),
+        codec,
+        required_class: None,
+        enclosing_pure_regions: &ctx.regions,
+        in_nonblocking_fn: ctx.in_nonblocking,
+        handled_decode_atoms: &handled,
+        must_handle_decode_errors: true,
+        via_span: span,
+    };
+    if let Err(diags) = crate::codec::check_port_via_codec(&view, &mut ctx.env.arena, ctx.interner)
+    {
+        for diag in diags {
+            ctx.env.push_diag(diag);
+        }
+    }
+}
+
 pub(super) fn check_port_read(ctx: &mut PortWalkCtx<'_>, sym: SymId, span: Span) {
     if ctx.regions.is_empty() {
         return;

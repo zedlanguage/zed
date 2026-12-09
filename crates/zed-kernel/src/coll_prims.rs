@@ -53,6 +53,20 @@ impl EvalSession<'_, '_> {
             | Prim::BytesGet
             | Prim::BytesSlice
             | Prim::BytesConcat => eval_bytes_prim(&mut self.families, prim, args, self.atoms),
+            Prim::CodecApply => {
+                let [op, param, v] = take_n::<3>(args, prim)?;
+                let eval = self
+                    .arena
+                    .codec_eval
+                    .ok_or(KernelError::TypeMismatch { prim })?;
+                let (Value::Int(op), Value::Int(param)) = (&op, &param) else {
+                    return Ok(EvalOutcome::Value(Value::atom(self.atoms.invalid)));
+                };
+                match op.to_i64().zip(param.to_i64()) {
+                    Some((o, p)) => Ok(eval(o, p, self.materialize_value(v)?, self.atoms)),
+                    None => Ok(Value::atom(self.atoms.invalid)),
+                }
+            }
             Prim::RangeGet => eval_range_get(args, self.atoms),
             Prim::RangeContains => eval_range_contains(args, self.atoms),
             Prim::RangeSlice => eval_range_slice(args, self.atoms),

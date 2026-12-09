@@ -1,0 +1,9 @@
+main() -> (Any, Any, Any, Any, Any, Any, Any) = {
+    local table = utf16Text(#little, #strict).then(csv(#rfc4180));
+    local rows = [["a,b", "quote\""], ["é", "x\ny"]];
+    local escaped_rows = [["a\tb", "back\\slash"]];
+    (table.decode(table.encode(rows)), utf32Text(#big, #strict).encode("é"),
+     tsv(#ianaEscaped).decode(tsv(#ianaEscaped).encode(escaped_rows)),
+     tsv(#ianaStrict).decode("a\tb\n"), tsv(#quotedRfc4180).decode("\"x\ty\"\tz\n"),
+     escaped().decode(escaped().encode("a\tb")), textDelimited(124).decode("left|right"))
+};

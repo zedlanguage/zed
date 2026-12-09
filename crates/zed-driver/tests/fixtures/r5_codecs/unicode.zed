@@ -1,0 +1,10 @@
+main() -> (Any, Any, Any, Any, Any, Any, Any, Any) = (
+    utf8TextReplace().decode(Bytes(255)),
+    utf16Units().decode(utf16Units().encode("🌵")),
+    utf32Text(#little, #strict).decode(Bytes(53, 243, 1, 0)),
+    linesCrlf().encode(["a", "b"]),
+    rawLines().decode("a\r\nb\n"),
+    textLines().decode(Bytes(97,10,98,10)),
+    bzip2().decode(bzip2().encode(Bytes(0,1,2))),
+    xz().decode(xz().encode(Bytes(0,1,2)))
+);

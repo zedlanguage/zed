@@ -68,6 +68,7 @@ pub(crate) fn finish_bind_stmt(
     vals: &mut Vec<TypeId>,
 ) {
     let mut val_ty = vals.pop().unwrap_or(env.arena.never);
+    crate::codec::surface::bind(env, inputs, targets, val_expr, stmt_span);
     let bind_ex = env.bind_refined.remove(&stmt_span);
     let ann_shape = env.arrow_shapes.bind_shapes.remove(&stmt_span);
     if let Some((exp, ann_span)) = ann_ty {

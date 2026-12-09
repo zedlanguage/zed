@@ -1,0 +1,1 @@
+tuple:(array:[array:[str:"a,b",str:"quote\""],array:[str:"é",str:"x\ny"]],bytes:[0,0,0,233],array:[array:[str:"a\tb",str:"back\\slash"]],array:[array:[str:"a",str:"b"]],array:[array:[str:"x\ty",str:"z"]],str:"a\tb",array:[str:"left",str:"right"])

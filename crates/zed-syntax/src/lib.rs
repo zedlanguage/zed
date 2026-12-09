@@ -54,8 +54,8 @@ pub use format::{
     verify_formatted_ast_equality,
 };
 pub use parser::{
-    ParseOutput, parse_expr, parse_expr_with_mode, parse_module, parse_module_with_mode, parse_pat,
-    parse_type,
+    ParseOutput, parse_expr, parse_expr_with_mode, parse_module, parse_module_with_mode,
+    parse_module_with_prelude, parse_pat, parse_type,
 };
 pub use peg::{
     ClauseId, CompiledPeg, LEXICAL_EXTERNAL_RULES, MatchId, MatchNode, PegAlt, PegError,

@@ -321,14 +321,13 @@ pub(crate) fn finish_kcall_with_args(
         KCallKind::TargetHasIntrinsic => {
             ctx.arena.alloc_spanned(Term::Lit(Value::Bool(false)), span)
         }
-        KCallKind::Atom(name) => {
-            let payload = if args.len() > 1 {
-                vec![ctx.arena.alloc_spanned(Term::Tuple(args), span)]
-            } else {
-                args
-            };
-            ctx.arena.alloc_spanned(Term::Atom { name, payload }, span)
-        }
+        KCallKind::Atom(name) => ctx.arena.alloc_spanned(
+            Term::Atom {
+                name,
+                payload: args,
+            },
+            span,
+        ),
         KCallKind::Prelude {
             name,
             arg_is_str,

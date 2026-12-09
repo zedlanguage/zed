@@ -286,6 +286,8 @@ pub enum PrimOp {
     StrUpper,
     /// Unicode whitespace trim `s.trim() -> Utf8String`.
     StrTrim,
+    /// Apply a signed codec layer instruction to a configured operand.
+    CodecApply,
 }
 
 impl PrimOp {
@@ -340,6 +342,7 @@ impl PrimOp {
             | Self::SeqSlice
             | Self::SeqRangeSummary
             | Self::JoinDiff
+            | Self::CodecApply
             | Self::WriteHoleSlot => PrimArity::Exact(3),
             Self::TupleMake
             | Self::ArrayMake

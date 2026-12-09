@@ -150,6 +150,7 @@ impl DotBindMeta {
 #[derive(Clone, Debug, Default)]
 pub(super) struct DotAssignTables {
     syntax_mode: SyntaxMode,
+    legacy_prelude_start: Option<u32>,
     if_styles: Vec<(ExprId, IfStyle)>,
     stmt_dot_meta: Vec<(StmtId, DotBindMeta)>,
     decl_dot_meta: Vec<(DeclId, DotBindMeta)>,
@@ -159,6 +160,7 @@ impl DotAssignTables {
     pub(super) const fn new() -> Self {
         Self {
             syntax_mode: SyntaxMode::Legacy,
+            legacy_prelude_start: None,
             if_styles: Vec::new(),
             stmt_dot_meta: Vec::new(),
             decl_dot_meta: Vec::new(),
@@ -171,6 +173,16 @@ impl AstArena {
     #[must_use]
     pub const fn syntax_mode(&self) -> SyntaxMode {
         self.dot_assign.syntax_mode
+    }
+
+    /// Start of the legacy suffix supplied by the prelude linker, if present.
+    #[must_use]
+    pub const fn linked_prelude_start(&self) -> Option<u32> {
+        self.dot_assign.legacy_prelude_start
+    }
+
+    pub(crate) const fn set_linked_prelude_start(&mut self, start: Option<u32>) {
+        self.dot_assign.legacy_prelude_start = start;
     }
 
     /// Records the [`SyntaxMode`] under which this arena was parsed.

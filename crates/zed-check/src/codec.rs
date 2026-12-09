@@ -7,6 +7,21 @@
 
 pub mod compose;
 pub mod offset;
+pub(crate) mod surface;
+
+/// Checks port descriptors at typed codec attachments after staged inference.
+pub fn check_staged_port_views(
+    env: &mut crate::TypeEnv,
+    ast: &zed_syntax::ast::AstArena,
+    decls: &[zed_syntax::ast::DeclId],
+    resolved: &zed_resolve::ResolvedUnit,
+    interner: &mut zed_intern::Interner,
+) {
+    if !env.codec_facts.via.is_empty() {
+        crate::ports_consume::check_unit_ports(env, ast, decls, resolved, interner);
+    }
+}
+
 pub mod via;
 
 use zed_intern::{Interner, SymId};

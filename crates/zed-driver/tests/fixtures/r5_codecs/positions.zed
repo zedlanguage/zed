@@ -1,0 +1,10 @@
+local pos(v: Any) -> Any = match v {
+    #badEncoding(at, _, _) -> at,
+    _ -> -1,
+};
+main() -> (Any, Any, Any, Any) = {
+    local framed = bin_length_prefixed(#w1, #big).then(bin_uleb128());
+    local outside = bin_hex().then(framed);
+    (pos(framed.decode(Bytes(1, 128))), pos(outside.decode(Bytes(48, 49, 56, 48))),
+     pos(outside.decode(Bytes(48, 71))), framed.decode(Bytes(1,128)))
+};

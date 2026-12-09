@@ -46,6 +46,7 @@ struct CodecLayer {
     class: CodecClass,
     tier: InvertibilityTier,
     base_offset: int,
+    steps: [(int, int)] = [],
 }
 
 local codec_rank_min(a: int, b: int) -> int = if a <= b { a } else { b };
@@ -113,7 +114,8 @@ codec_then_layer(first: CodecLayer, second: CodecLayer) -> CodecLayer = CodecLay
     name: first.name ++ "." ++ second.name,
     class: codec_class_meet(first.class, second.class),
     tier: invertibility_meet(first.tier, second.tier),
-    base_offset: codec_compose_offset(first.base_offset, second.base_offset)
+    base_offset: codec_compose_offset(first.base_offset, second.base_offset),
+    steps: first.steps.concat(second.steps)
 );
 
 codec_bad_encoding(at: int, layer: Utf8String, why: Utf8String) -> BadEncoding =
@@ -130,3 +132,34 @@ codec_error_pos(err: CodecError) -> int = match err {
 codec_rebase_bad_encoding(err: BadEncoding, base_byte: int) -> BadEncoding = match err {
     #badEncoding(at, layer, why) -> #badEncoding(base_byte + at, layer, why),
 };
+
+// Each pair stores a layer instruction and its explicit parameter. Decode walks
+// from outer wire to inner value. Encode applies the inverse order.
+then(first: CodecLayer, second: CodecLayer) -> CodecLayer = codec_then_layer(first, second);
+
+local codec_walk(steps: [(int, int)], i: int, direction: int, value: Any) -> Any =
+    if i < 0 || i >= steps.len() { value } else {
+        local step = steps[i] else #outOfBounds -> (0, 0);
+        codec_walk(steps, i - direction, direction, codec_apply(direction * step[0], step[1], value))
+    };
+
+encode(layer: CodecLayer, value: Any) -> Any = codec_walk(layer.steps, layer.steps.len() - 1, 1, value);
+local codec_decode_walk(steps: [(int, int)], i: int, wire: Any) -> Any =
+    if i >= steps.len() { wire } else {
+        local step = steps[i] else #outOfBounds -> (0, 0);
+        local decoded = codec_apply(-step[0], step[1], wire);
+        if i + 1 >= steps.len() { decoded } else {
+            match decoded {
+                #badEncoding(_, _, _) -> decoded,
+                _ -> {
+                    local inner = codec_decode_walk(steps, i + 1, decoded);
+                    match inner {
+                        #badEncoding(at, layer, why) -> #badEncoding(codec_apply(38, step[0], (step[1], wire, decoded, at)), layer, why),
+                        _ -> inner,
+                    }
+                },
+            }
+        }
+    };
+decode(layer: CodecLayer, wire: Any) -> Any = codec_decode_walk(layer.steps, 0, wire);
+via(wire: Any, layer: CodecLayer) -> Any = decode(layer, wire);

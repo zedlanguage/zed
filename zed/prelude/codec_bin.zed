@@ -19,14 +19,16 @@ local bin_endian_label(e: Endian) -> Utf8String = match e {
 local bin_uleb128_steps(u: int, acc: int) -> int =
     if u < 128 { acc } else { bin_uleb128_steps(u div 128, acc + 1) };
 
-local bin_canon(n: Utf8String, off: int) -> CodecLayer =
-    CodecLayer(name: n, class: #canonicalCodec, tier: #bijective, base_offset: off);
+local bin_canon(n: Utf8String, op: int, param: int, off: int) -> CodecLayer =
+    CodecLayer(name: n, class: #canonicalCodec, tier: #bijective, base_offset: off, steps: [(op, param)]);
 
-local bin_int(p: Utf8String, e: Endian) -> CodecLayer = bin_canon(p ++ bin_endian_label(e), 0);
+local bin_order(e: Endian) -> int = match e { #big -> 1, #little -> -1 };
+local bin_int(p: Utf8String, op: int, e: Endian) -> CodecLayer =
+    bin_canon(p ++ bin_endian_label(e), op, bin_order(e), 0);
 
-// Floats are `#injective` (not `#bijective`) because NaN payloads and `-0.0` are non-canonical.
-local bin_flt(p: Utf8String, e: Endian) -> CodecLayer =
-    CodecLayer(name: p ++ bin_endian_label(e), class: #codec, tier: #injective, base_offset: 0);
+local bin_flt(p: Utf8String, op: int, e: Endian) -> CodecLayer =
+    CodecLayer(name: p ++ bin_endian_label(e), class: #codec, tier: #injective,
+        base_offset: 0, steps: [(op, bin_order(e))]);
 
 bin_is_big_endian(e: Endian) -> bool = match e { #big -> true, #little -> false };
 bin_length_prefix_width(w: BinWidth) -> int = bin_width_bytes(w);
@@ -36,22 +38,31 @@ bin_zigzag_decode(u: int) -> int = if (u mod 2) == 0 { u div 2 } else { -((u + 1
 // Unsigned LEB128 byte length (7 payload bits per byte; returns 1 for `u <= 0`).
 bin_uleb128_size(u: int) -> int = if u <= 0 { 1 } else { bin_uleb128_steps(u, 1) };
 
-bin_u8() -> CodecLayer = bin_canon("u8", 0);
-bin_i8() -> CodecLayer = bin_canon("i8", 0);
-bin_u16(endian: Endian) -> CodecLayer = bin_int("u16", endian);
-bin_i16(endian: Endian) -> CodecLayer = bin_int("i16", endian);
-bin_u32(endian: Endian) -> CodecLayer = bin_int("u32", endian);
-bin_i32(endian: Endian) -> CodecLayer = bin_int("i32", endian);
-bin_u64(endian: Endian) -> CodecLayer = bin_int("u64", endian);
-bin_i64(endian: Endian) -> CodecLayer = bin_int("i64", endian);
-bin_f32(endian: Endian) -> CodecLayer = bin_flt("f32", endian);
-bin_f64(endian: Endian) -> CodecLayer = bin_flt("f64", endian);
-bin_uleb128() -> CodecLayer = bin_canon("uleb128", 0);
-bin_sleb128() -> CodecLayer = bin_canon("sleb128", 0);
-bin_fixed_size(n: int) -> CodecLayer = bin_canon("fixedSize", if n < 0 { 0 } else { 0 });
-// Stores the length-prefix header width in `base_offset` so inner decode errors rebase cleanly.
+bin_u8() -> CodecLayer = bin_canon("u8", 1, 0, 0);
+bin_i8() -> CodecLayer = bin_canon("i8", 2, 0, 0);
+bin_u16(endian: Endian) -> CodecLayer = bin_int("u16", 3, endian);
+bin_i16(endian: Endian) -> CodecLayer = bin_int("i16", 4, endian);
+bin_u32(endian: Endian) -> CodecLayer = bin_int("u32", 5, endian);
+bin_i32(endian: Endian) -> CodecLayer = bin_int("i32", 6, endian);
+bin_u64(endian: Endian) -> CodecLayer = bin_int("u64", 7, endian);
+bin_i64(endian: Endian) -> CodecLayer = bin_int("i64", 8, endian);
+bin_f32(endian: Endian) -> CodecLayer = bin_flt("f32", 9, endian);
+bin_f64(endian: Endian) -> CodecLayer = bin_flt("f64", 10, endian);
+bin_uleb128() -> CodecLayer = bin_canon("uleb128", 11, 0, 0);
+bin_sleb128() -> CodecLayer = bin_canon("sleb128", 12, 0, 0);
+bin_fixed_size(n: int) -> CodecLayer = bin_canon("fixedSize", 13, n, 0);
 bin_length_prefixed(width: BinWidth, endian: Endian) -> CodecLayer =
-    bin_canon("lengthPrefixed_" ++ bin_endian_label(endian), bin_width_bytes(width));
-bin_delimited(byte: int) -> CodecLayer = bin_canon("delimited", if byte < 0 { 0 } else { 0 });
-bin_hex() -> CodecLayer = bin_canon("hex", 0);
-bin_base64() -> CodecLayer = bin_canon("base64", 0);
+    bin_canon("lengthPrefixed_" ++ bin_endian_label(endian), 14, bin_order(endian) * bin_width_bytes(width), bin_width_bytes(width));
+bin_delimited(byte: int) -> CodecLayer = bin_canon("delimited", 15, byte, 0);
+bin_hex() -> CodecLayer = bin_canon("hex", 16, 0, 0);
+bin_base64() -> CodecLayer = bin_canon("base64", 17, 0, 0);
+
+local archive_layer(n: Utf8String, op: int) -> CodecLayer =
+    CodecLayer(name: n, class: #codec, tier: #injective, base_offset: 0, steps: [(op, 0)]);
+gzip() -> CodecLayer = archive_layer("gzip", 31);
+bzip2() -> CodecLayer = archive_layer("bzip2", 32);
+xz() -> CodecLayer = archive_layer("xz", 33);
+tar() -> CodecLayer = archive_layer("tar", 34);
+zipArchive() -> CodecLayer = archive_layer("zip", 35);
+vfsList(wire: Bytes) -> Any = codec_apply(36, 0, wire);
+vfsRead(wire: Bytes, path: Utf8String) -> Any = codec_apply(37, 0, (wire, path));

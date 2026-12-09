@@ -193,6 +193,31 @@ pub enum Pattern {
     Tuple(Vec<Pattern>),
 }
 
+impl Pattern {
+    /// Projects a multi-argument atom as a tuple when matching a single source pattern.
+    pub(crate) fn match_payload<'a>(
+        patterns: &'a [Self],
+        values: &'a [Value],
+        bindings: &mut Vec<(SymId, Value)>,
+        work: &mut Vec<(&'a Self, &'a Value)>,
+    ) -> bool {
+        let patterns = match (patterns, values) {
+            ([Self::Tuple(parts)], [_, _, ..]) => parts.as_slice(),
+            ([Self::Bind(sym)], [_, _, ..]) => {
+                bindings.push((*sym, Value::Tuple(values.to_vec())));
+                return true;
+            }
+            ([Self::Wildcard], [_, _, ..]) => return true,
+            _ => patterns,
+        };
+        if patterns.len() != values.len() {
+            return false;
+        }
+        work.extend(patterns.iter().zip(values).rev());
+        true
+    }
+}
+
 /// Single arm of a [`Term::Match`] expression.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MatchArm {
@@ -406,12 +431,17 @@ pub enum Term {
     },
 }
 
+/// Host-supplied pure implementation of a configured codec instruction.
+pub type CodecEvaluator = fn(i64, i64, Value, crate::BuiltinAtoms) -> Value;
+
 /// Flat owning arena of kernel terms with parallel source spans.
 ///
 /// Storing spans in a parallel `Vec<Span>` indexed by [`TermId`] eliminates
 /// heap-pointer side tables and keeps every term handle a 4-byte `Copy` ID.
 #[derive(Clone, Debug, Default)]
 pub struct TermArena {
+    /// Pure codec evaluator installed by the host that owns the runtime implementations.
+    pub codec_eval: Option<CodecEvaluator>,
     terms: Vec<Term>,
     spans: Vec<Span>,
 }
@@ -421,6 +451,7 @@ impl TermArena {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            codec_eval: None,
             terms: Vec::new(),
             spans: Vec::new(),
         }

@@ -11,7 +11,7 @@ use zed_intern::Interner;
 use zed_resolve::{ResolvedUnit, resolve_unit};
 use zed_span::FileId;
 use zed_syntax::SyntaxMode::Legacy;
-use zed_syntax::{ParseOutput, SyntaxMode, parse_module_with_mode};
+use zed_syntax::{ParseOutput, SyntaxMode, parse_module_with_prelude};
 use zed_zir::{
     ApplyTarget, CpuTierSpec, FuncDef, FuncId, IntrinsicId, ModuleRcPlan, NodeKind, PrimOp,
     RegionId, TierVariantEntry, TreeShakeRoots, TreeShakeStats, ZirModule,
@@ -72,13 +72,8 @@ pub fn compile_unit_interleaved(
     interner: &mut Interner,
     limits: StageLimits,
 ) -> Result<StagedUnit, StageError> {
-    compile_unit_interleaved_with_intrinsics(
-        file,
-        source,
-        IntrinsicCheckConfig::default(),
-        interner,
-        limits,
-    )
+    let cfg = IntrinsicCheckConfig::default();
+    compile_unit_interleaved_with_intrinsics(file, source, cfg, interner, limits)
 }
 
 /// Runs the interleaved `Check <-> PE` compilation DAG and residual ZIR builder
@@ -124,7 +119,10 @@ pub fn compile_unit_interleaved_with_mode(
     limits: StageLimits,
     mode: SyntaxMode,
 ) -> Result<StagedUnit, StageError> {
-    let (parsed, resolved) = parse_resolve(file, source, interner, mode);
+    let start = intrinsic_cfg.trusted_prelude_start;
+    let parsed = parse_module_with_prelude(file, source, interner, mode, start);
+    let prelude = standard_prelude_with_collections(interner);
+    let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
     crate::pipeline::compile_parsed_unit_with_intrinsics(
         parsed,
         resolved,
@@ -142,7 +140,7 @@ pub(crate) fn parse_resolve(
     interner: &mut Interner,
     mode: SyntaxMode,
 ) -> (ParseOutput, ResolvedUnit) {
-    let parsed = parse_module_with_mode(file, source, interner, mode);
+    let parsed = parse_module_with_prelude(file, source, interner, mode, None);
     let prelude = standard_prelude_with_collections(interner);
     let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
     (parsed, resolved)

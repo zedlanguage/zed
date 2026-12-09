@@ -228,6 +228,13 @@ fn run_interleaved_dag(
         pe_cache_hits: exec.pe_cache.hits,
         pe_cache_misses: exec.pe_cache.misses,
     };
+    zed_check::codec::check_staged_port_views(
+        &mut env,
+        &parsed.arena,
+        &parsed.top_decls,
+        resolved,
+        interner,
+    );
     Ok((env.into_typed_unit(), out))
 }
 

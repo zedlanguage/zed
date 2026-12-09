@@ -145,6 +145,7 @@ pub(crate) fn seed_prelude_func(
         "f32" => (vec![num_ty], f32_ty),
         "Utf8String" => (vec![str_cast_arg], str_ty),
         "from_codepoint" => (vec![unicode_scalar_ty], str_ty),
+        "codec_apply" => (vec![int_ty, int_ty, any_ty], any_ty),
         "str_from_bytes" => (vec![a.bytes_ty], str_or_bad_enc),
         _ => return,
     };

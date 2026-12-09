@@ -365,6 +365,7 @@ pub(crate) fn emit_kprelude(
         ("max", [a, b]) => Ok(kprim(ctx, Prim::Max, vec![*a, *b], span)),
         ("len", [x]) if arg_is_str => Ok(kprim(ctx, Prim::StrLen, vec![*x], span)),
         ("from_codepoint", [cp]) => Ok(kprim(ctx, Prim::StrFromCodepoint, vec![*cp], span)),
+        ("codec_apply", [_, _, _]) => Ok(kprim(ctx, Prim::CodecApply, args.to_vec(), span)),
         ("str_from_bytes", [bs]) => Ok(kprim(ctx, Prim::StrFromBytes, vec![*bs], span)),
         _ => Err(ElabError::UnsupportedExpr {
             kind: "unsupported prelude function",

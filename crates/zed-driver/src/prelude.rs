@@ -20,7 +20,7 @@ use zed_resolve::{
 };
 use zed_span::{FileId, Span};
 use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId, Expr, ExprId, Pat, PatId, Type, TypeId};
-use zed_syntax::parse_module;
+use zed_syntax::{SyntaxMode, parse_module_with_mode};
 
 pub use crate::prelude_scan::might_reference_embedded_prelude;
 use crate::prelude_scan::{rewrite_prelude_decl, slice_span, visit_ident_tokens};
@@ -71,6 +71,14 @@ pub fn prepare_source_with_prelude<'a>(
     source: &'a str,
     use_prelude: bool,
 ) -> PreparedPreludeSource<'a> {
+    prepare_source_with_mode(source, use_prelude, SyntaxMode::Legacy)
+}
+
+pub(crate) fn prepare_source_with_mode(
+    source: &str,
+    use_prelude: bool,
+    mode: SyntaxMode,
+) -> PreparedPreludeSource<'_> {
     if !use_prelude || !might_reference_embedded_prelude(source) {
         return PreparedPreludeSource {
             source: Cow::Borrowed(source),
@@ -81,7 +89,7 @@ pub fn prepare_source_with_prelude<'a>(
     }
 
     let mut interner = Interner::new();
-    let user_parsed = parse_module(FileId(0), source, &mut interner);
+    let user_parsed = parse_module_with_mode(FileId(0), source, &mut interner, mode);
     let loaded = load_embedded_prelude(&mut interner, 1);
     let cfg = loaded.to_prelude_config(&mut interner);
     let user_res = resolve_unit(&user_parsed.arena, &user_parsed.top_decls, &interner, &cfg);

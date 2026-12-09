@@ -1,0 +1,9 @@
+// Round trips and independent wire vectors exercise the public codec constructors.
+main() -> (Any, Any, Any, Any, Any, Any, Any) = {
+    local framed = bin_length_prefixed(#w2, #big).then(bin_sleb128());
+    local armor = bin_base64().then(bin_hex());
+    (bin_u16(#little).encode(4660), bin_f64(#big).decode(Bytes(63, 240, 0, 0, 0, 0, 0, 0)),
+     framed.encode(-65), Bytes(0, 2, 129, 1).via(framed),
+     armor.decode(armor.encode(Bytes(0, 255))), bin_delimited(126).encode(Bytes(1, 2)),
+     bin_fixed_size(2).decode(Bytes(23, 42)))
+};

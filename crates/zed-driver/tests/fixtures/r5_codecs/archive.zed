@@ -1,0 +1,6 @@
+main() -> (Any, Any, Any) = {
+    local entries = [("dir/a", 0, Bytes(0, 255))];
+    local compressed = gzip().then(tar());
+    local wire = zipArchive().encode(entries);
+    (compressed.decode(compressed.encode(entries)), vfsList(wire), vfsRead(wire, "dir/a"))
+};

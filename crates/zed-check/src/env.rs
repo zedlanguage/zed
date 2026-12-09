@@ -184,6 +184,7 @@ impl TypedUnit {
 
 /// Explicit mutable checking environment backed by flat `DenseMap` tables and [`TrialTx`].
 pub struct TypeEnv {
+    pub(crate) codec_facts: crate::codec::surface::CodecFacts,
     /// Hash-consed semantic type arena.
     pub arena: TypeArena,
     /// Base definition types (`DefId -> TypeId`).
@@ -312,6 +313,7 @@ impl TypeEnv {
         let b = crate::prelude_seed::init_env_builtins(interner);
         Self {
             arena: b.arena,
+            codec_facts: Default::default(),
             def_types: DenseMap::new(),
             narrowed: DenseMap::new(),
             domains: DenseMap::new(),
