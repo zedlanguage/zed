@@ -444,12 +444,13 @@ fn verify_par_fork_rejects_every_unsound_speculative_plan_and_dag_invariant() {
         Err(ParForkVerifyError::CryptosafeViolation { .. })
     ));
 
-    // Nested Gamma + ElseHandle (arm + default) + Lambda inside a speculative arm!
-    let m_nested = build_spec_with_nested_regions().expect("nested");
-    assert!(verify_par_fork_module(&m_nested, &ShareRoots::default()).is_ok());
+    for with_default in [false, true] {
+        let nested = build_spec_with_nested_regions(with_default).expect("nested");
+        verify_par_fork_module(&nested, &ShareRoots::default()).expect("pure nested arms");
+    }
 }
 
-fn build_spec_with_nested_regions() -> Result<ZirModule, ZirError> {
+fn build_spec_with_nested_regions(with_default: bool) -> Result<ZirModule, ZirError> {
     let mut interner = Interner::new();
     let mut b = ModuleBuilder::new();
     let sp = Span::synthetic();
@@ -507,14 +508,19 @@ fn build_spec_with_nested_regions() -> Result<ZirModule, ZirError> {
         ],
     )?;
     b.set_region_results(eh, &[ehp[1]])?;
-    let (ed, edp) = b.create_region(
-        RegionKind::ElseHandler,
-        &[
-            ParamSpec::typed(None, ZirType::Unknown),
-            ParamSpec::typed(None, ZirType::Int),
-        ],
-    )?;
-    b.set_region_results(ed, &[edp[1]])?;
+    let default_arm = if with_default {
+        let (ed, edp) = b.create_region(
+            RegionKind::ElseHandler,
+            &[
+                ParamSpec::typed(None, ZirType::Unknown),
+                ParamSpec::typed(None, ZirType::Int),
+            ],
+        )?;
+        b.set_region_results(ed, &[edp[1]])?;
+        Some(ed)
+    } else {
+        None
+    };
     let (_, eh_out) = b.emit_else_handle(
         arm0,
         eb,
@@ -522,7 +528,7 @@ fn build_spec_with_nested_regions() -> Result<ZirModule, ZirError> {
             atom: err_atom,
             handler: eh,
         }],
-        Some(ed),
+        default_arm,
         &[g_out[0]],
         &[EdgeFact::typed(ZirType::Int)],
         sp,
@@ -565,4 +571,50 @@ fn build_spec_with_nested_regions() -> Result<ZirModule, ZirError> {
     )?;
     b.set_region_results(body, &outs)?;
     Ok(b.finish())
+}
+
+#[test]
+fn speculative_region_back_edge_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    let mut module = build_spec_select_with_arm_op("add", false, ForkMode::Always, false)?;
+    let fork = module.par_fork_plans[0].node;
+    let NodeKind::ParFork { branches, .. } = module.nodes.get(fork).ok_or("fork")?.kind else {
+        return Err("fork".into());
+    };
+    let arm = module.par_fork_branches(branches).ok_or("branches")?[1];
+    let inner = *module
+        .regions
+        .get(arm)
+        .ok_or("arm")?
+        .nodes
+        .last()
+        .ok_or("inner")?;
+    module.nodes.get_mut(inner).ok_or("inner")?.kind = NodeKind::Lambda {
+        body: arm,
+        param_count: 0,
+        result_count: 0,
+    };
+    assert!(
+        matches!(verify_par_fork_module(&module, &ShareRoots::default()),
+        Err(ParForkVerifyError::SpeculativeArmViolation { node, branch, reason: "region cycle in speculative arm", .. }) if node == fork && branch == arm)
+    );
+    Ok(())
+}
+
+#[test]
+fn plan_and_rank_keys_must_belong_to_their_arenas() -> Result<(), ZirError> {
+    let mut module = build_spec_select_with_arm_op("add", false, ForkMode::Always, false)?;
+    let node = zed_zir::NodeId(u32::MAX);
+    module.par_fork_plans[0].node = node;
+    assert!(
+        matches!(verify_par_fork_module(&module, &ShareRoots::default()),
+        Err(ParForkVerifyError::PlanLinkage { node: id, reason: "ParForkPlan node out of range" }) if id == node)
+    );
+    let mut module = build_dag_for_verify(100, 50, 1, 2)?;
+    let value = ValueId(u32::MAX);
+    module.ddg_ranks[0].value = value;
+    assert!(
+        matches!(verify_par_fork_module(&module, &ShareRoots::default()),
+        Err(ParForkVerifyError::InvalidZir(ZirError::ValueOutOfBounds { value: id, .. })) if id == value)
+    );
+    Ok(())
 }

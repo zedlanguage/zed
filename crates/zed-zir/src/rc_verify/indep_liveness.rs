@@ -5,6 +5,8 @@
 //! [`crate::rc_liveness`], ensuring bugs or corrupted assumptions in the RC
 //! planner's liveness pass cannot escape verification.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 
 use zed_ds::{BitSet, DenseMap, Id};
@@ -89,7 +91,9 @@ impl IndepLiveness {
         self.collect_child_uses_for_tracked(rid, &tracked)
     }
 
-    /// Maps each direct child of `rid` to tracked moved/restituted values used in that child.
+    /// Maps each direct child of `rid` to the sorted, deduplicated tracked values
+    /// used in its subtree. For each value, the first hit in a child skips to
+    /// the end of that child's Euler interval in the sorted use list.
     pub(super) fn collect_child_uses_for_tracked(
         &self,
         rid: RegionId,
@@ -119,6 +123,10 @@ impl IndepLiveness {
                 if u != rid {
                     let child = self.lift_to(u, child_depth);
                     out.entry(child).or_default().push(vid);
+                    let c_out = self.tout.get(child.index()).copied().unwrap_or(hi);
+                    let next = uses.partition_point(|&(t2, _)| t2 < c_out);
+                    pos = next.max(pos + 1);
+                    continue;
                 }
                 pos += 1;
             }

@@ -19,6 +19,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "docs_support/jit.rs"]
+mod jit;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
@@ -526,7 +529,7 @@ fn docs_verify_all_26_pages_59_snippets_and_live_node_v8_suite() -> TestRes {
             check_snippet(
                 (tid, sid),
                 (ex.s("mode")?, code),
-                (Some(exp), None),
+                (Some(exp), None, ex.opt_s("expectedStdout")?),
                 file_idx,
             )?;
             file_idx += 1;
@@ -542,6 +545,7 @@ fn docs_verify_all_26_pages_59_snippets_and_live_node_v8_suite() -> TestRes {
             let want = (
                 exp.opt_s("expectedOutput")?,
                 exp.opt_s("expectedErrorCode")?,
+                exp.opt_s("expectedStdout")?,
             );
             if check_snippet((tid, sid), (mode, code), want, file_idx)? {
                 exec_ok += 1;
@@ -558,10 +562,10 @@ fn docs_verify_all_26_pages_59_snippets_and_live_node_v8_suite() -> TestRes {
 fn check_snippet(
     ids: (&str, &str),
     src: (&str, &str),
-    want: (Option<&str>, Option<&str>),
+    want: (Option<&str>, Option<&str>, Option<&str>),
     file_idx: u32,
 ) -> Result<bool, Box<dyn Error>> {
-    let ((tid, sid), (mode, code), (want_out, want_err)) = (ids, src, want);
+    let ((tid, sid), (mode, code), (want_out, want_err, stdout)) = (ids, src, want);
     let mut interner = Interner::new();
     let parsed = parse_module(FileId(file_idx), code, &mut interner);
     assert!(
@@ -589,11 +593,7 @@ fn check_snippet(
     }
     let exp = want_out.ok_or("missing expectedOutput")?;
     for use_residual in [false, true] {
-        let cfg = RunConfig {
-            use_residual,
-            ..RunConfig::default()
-        };
-        let out = run_jit(&unit, &cfg, None)?;
+        let out = jit::run_example(&unit, use_residual, stdout)?;
         assert_eq!(out.live_objects, 0, "[{tid}/{sid}] heap leak");
         assert_eq!(
             out.canonical, exp,

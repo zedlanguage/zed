@@ -272,7 +272,7 @@ impl<'a> SolverState<'a> {
     }
 }
 
-fn negate_int_ineq(goal: &LinearIneq) -> LinearIneq {
+pub(super) fn negate_int_ineq(goal: &LinearIneq) -> LinearIneq {
     LinearIneq {
         terms: goal
             .terms

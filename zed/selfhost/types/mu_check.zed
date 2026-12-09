@@ -58,12 +58,13 @@ local check_codomain_inhabited_non_group(
   msg = "recursive variable appears in guaranteed domain of arrow/morphism with empty codomain";
   #err(#nonMonotoneEmptiness(msg))
 } else {
-  // Refusal conservatively treats the codomain as possibly empty (matching `.unwrap_or(true)`).
-  cod_empty = match is_empty(arena, cod) { #ok(b) -> b, #refusal(_) -> true };
-  if cod_empty {
-    msg = "recursive variable appears in guaranteed domain of arrow/morphism with empty codomain";
-    #err(#nonMonotoneEmptiness(msg))
-  } else { #ok }
+  match is_empty(arena, cod) {
+    #refusal(r) -> #err(#refusal(r)),
+    #ok(b) -> if b {
+      msg = "recursive variable appears in guaranteed domain of arrow/morphism with empty codomain";
+      #err(#nonMonotoneEmptiness(msg))
+    } else { #ok },
+  }
 };
 
 /// Checks monotone-in-emptiness admissibility for a function node `(params) -> ret`.

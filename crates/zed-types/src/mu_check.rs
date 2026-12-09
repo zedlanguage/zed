@@ -3,6 +3,8 @@
 //!
 //! All walks are strictly iterative (`O(V + E)`, zero native recursion).
 
+#![forbid(unsafe_code)]
+
 use zed_hash::FastHashSet;
 use zed_intern::SymId;
 
@@ -325,7 +327,7 @@ fn check_codomain_inhabited_non_group(
         });
     }
     let mut engine = EmptyEngine::new(arena);
-    if engine.is_empty(cod).unwrap_or(true) {
+    if engine.is_empty(cod)? {
         return Err(MuError::NonMonotoneEmptiness {
             detail: "recursive variable appears in guaranteed domain of arrow/morphism with empty codomain"
                 .to_owned(),

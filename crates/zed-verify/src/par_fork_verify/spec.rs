@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
     ApplyTarget, FuncId, NodeId, NodeKind, PortOp, PrimOp, RegionId, ZirModule, ZirType,
 };
@@ -11,6 +11,7 @@ use super::ParForkVerifyError;
 
 enum SpecFrame {
     Region(RegionId),
+    LeaveRegion(RegionId),
     EnterFunc(FuncId, NodeId),
     LeaveFunc(FuncId),
 }
@@ -28,6 +29,8 @@ pub(super) fn verify_speculative_arms(
         if arm_idx >= 32 || (spec_arm_mask & (1u32 << arm_idx)) == 0 {
             continue;
         }
+        let mut active = FastHashSet::default();
+        let mut visited = FastHashSet::default();
         stack.clear();
         colors.clear();
         stack.push(SpecFrame::Region(br_id));
@@ -61,7 +64,23 @@ pub(super) fn verify_speculative_arms(
                         stack.push(SpecFrame::Region(f.body));
                     }
                 },
+                SpecFrame::LeaveRegion(rid) => {
+                    active.remove(&rid);
+                    visited.insert(rid);
+                }
                 SpecFrame::Region(rid) => {
+                    if visited.contains(&rid) {
+                        continue;
+                    }
+                    if !active.insert(rid) {
+                        return Err(spec_arm_err(
+                            nid,
+                            br_id,
+                            nid,
+                            "region cycle in speculative arm",
+                        ));
+                    }
+                    stack.push(SpecFrame::LeaveRegion(rid));
                     if let Some(reg) = module.regions.get(rid) {
                         for &inner_id in &reg.nodes {
                             if let Some(inner) = module.nodes.get(inner_id) {
@@ -300,4 +319,51 @@ fn push_nested_spec_regions(module: &ZirModule, kind: NodeKind, stack: &mut Vec<
         NodeKind::Lambda { body, .. } => stack.push(SpecFrame::Region(body)),
         _ => {}
     }
+}
+
+/// A cancelled operand may trap or loop, but cannot perform external effects.
+pub(super) fn verify_cancellable_arms(
+    module: &ZirModule,
+    nid: NodeId,
+    branches: &[RegionId],
+) -> Result<(), ParForkVerifyError> {
+    let mut visited = FastHashSet::default();
+    let mut stack = Vec::new();
+    for &branch in branches {
+        stack.push(branch);
+        while let Some(rid) = stack.pop() {
+            if !visited.insert(rid) {
+                continue;
+            }
+            if let Some(region) = module.regions.get(rid) {
+                for &inner in &region.nodes {
+                    let Some(node) = module.nodes.get(inner) else {
+                        continue;
+                    };
+                    match node.kind {
+                        NodeKind::PortCall { .. }
+                        | NodeKind::Apply {
+                            target: ApplyTarget::Indirect,
+                        } => {
+                            return Err(spec_arm_err(
+                                nid,
+                                branch,
+                                inner,
+                                "external effect or indirect call in cancellable arm",
+                            ));
+                        }
+                        NodeKind::Apply {
+                            target: ApplyTarget::Direct(fid),
+                        } => {
+                            if let Some(func) = module.funcs.get(fid) {
+                                stack.push(func.body);
+                            }
+                        }
+                        kind => super::crypto::push_child_regions(module, kind, &mut stack),
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }

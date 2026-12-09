@@ -14,6 +14,9 @@
 //! - headless Node.js rendering of every visualizer preset payload across
 //!   `map_table.js`, `dag_viz.js`, and `data_viz.js`.
 
+#[path = "docs_support/jit.rs"]
+mod jit;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,8 +27,8 @@ use zed_check::CheckConfig;
 use zed_check::erased::check_unit_erased;
 use zed_codegen::COMPILER_SYMBOL_DENYLIST;
 use zed_driver::{
-    BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, RunConfig,
-    build_aot, compile_source, format_source, inspect_elf64, run_jit, verify_differential,
+    BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, OracleConfig, build_aot,
+    compile_source, format_source, inspect_elf64, verify_differential,
 };
 use zed_intern::Interner;
 use zed_span::FileId;
@@ -624,7 +627,7 @@ fn check_single_snippet(
     sid: &str,
     mode: &str,
     code: &str,
-    want_out: Option<&str>,
+    (want_out, want_stdout): (Option<&str>, Option<&str>),
     want_err: Option<&str>,
     file_idx: u32,
 ) -> Result<bool, String> {
@@ -677,24 +680,12 @@ fn check_single_snippet(
         return Err(format!("[{topic_id}/{sid}] format_source not idempotent"));
     }
     let expected = want_out.ok_or_else(|| format!("[{topic_id}/{sid}] missing expectedOutput"))?;
-    let pre = run_jit(
-        &unit,
-        &RunConfig {
-            use_residual: false,
-            ..RunConfig::default()
-        },
-        None,
-    )
-    .map_err(|e| format!("[{topic_id}/{sid}] Pre-PE JIT error: {e}"))?;
-    let post = run_jit(
-        &unit,
-        &RunConfig {
-            use_residual: true,
-            ..RunConfig::default()
-        },
-        None,
-    )
-    .map_err(|e| format!("[{topic_id}/{sid}] Post-PE JIT error: {e}"))?;
+    let run = |use_residual| {
+        jit::run_example(&unit, use_residual, want_stdout)
+            .map_err(|e| format!("[{topic_id}/{sid}] JIT (residual={use_residual}): {e}"))
+    };
+    let pre = run(false)?;
+    let post = run(true)?;
     if pre.live_objects != 0 || post.live_objects != 0 {
         return Err(format!(
             "[{topic_id}/{sid}] leaked objects: pre={}, post={}",
@@ -845,7 +836,10 @@ fn docs_content_all_zed_examples_and_experiments_parse_check_and_execute() -> Re
                 sid,
                 ex.str_field("mode", sid)?,
                 ex.str_field("code", sid)?,
-                ex.opt_str("expectedOutput", sid)?,
+                (
+                    ex.opt_str("expectedOutput", sid)?,
+                    ex.opt_str("expectedStdout", sid)?,
+                ),
                 None,
                 file_idx,
             ) {
@@ -862,7 +856,10 @@ fn docs_content_all_zed_examples_and_experiments_parse_check_and_execute() -> Re
                 sid,
                 exp.str_field("mode", sid)?,
                 exp.str_field("tryCode", sid)?,
-                exp.opt_str("expectedOutput", sid)?,
+                (
+                    exp.opt_str("expectedOutput", sid)?,
+                    exp.opt_str("expectedStdout", sid)?,
+                ),
                 exp.opt_str("expectedErrorCode", sid)?,
                 file_idx,
             ) {

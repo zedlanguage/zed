@@ -663,12 +663,17 @@ fn rungs_3_to_9_rewrites_induction_splits_bmc_shrinker_mandatory_rung8_and_waive
     ));
 
     // Rung 6: explicit BMC bound yields `Bounded` (below proof grade!) and refutes violations.
+    // Exercise bounded and sampled fallback after integer elimination exhausts its budget.
+    let fallback = DischargeConfig {
+        omega_budget: zed_verify::OmegaWorkBudget::strict(0, 0, 0),
+        ..cfg
+    };
     let bmc_req = DischargeRequest::soundness(
         "explicit_bmc",
         vec![ib(x).with_explicit_bmc_bound(Int::from(-3), Int::from(3))],
         lt(v(x), lit(100)),
     );
-    let v_bmc = discharge_obligation(&bmc_req, &cfg);
+    let v_bmc = discharge_obligation(&bmc_req, &fallback);
     assert!(!v_bmc.is_proved() && v_bmc.achieved_rung == Some(RungId::Rung6));
     assert!(matches!(
         v_bmc.grade,
@@ -687,7 +692,7 @@ fn rungs_3_to_9_rewrites_induction_splits_bmc_shrinker_mandatory_rung8_and_waive
         vec![ib(x).with_explicit_bmc_bound(Int::from(-3), Int::from(3))],
         lt(v(x), lit(2)),
     );
-    assert!(discharge_obligation(&bmc_bad, &cfg).is_refuted());
+    assert!(discharge_obligation(&bmc_bad, &fallback).is_refuted());
 
     // Rung 7: BLAKE3 deterministic property testing + O(log |v|) / O(n log n) halving shrinker!
     let prop_req = DischargeRequest::soundness(
@@ -696,8 +701,8 @@ fn rungs_3_to_9_rewrites_induction_splits_bmc_shrinker_mandatory_rung8_and_waive
         lt(v(x), lit(2)),
     );
     let (v_pt1, v_pt2) = (
-        discharge_obligation(&prop_req, &cfg),
-        discharge_obligation(&prop_req, &cfg),
+        discharge_obligation(&prop_req, &fallback),
+        discharge_obligation(&prop_req, &fallback),
     );
     assert_eq!(v_pt1, v_pt2, "Rung 7 must be 100% deterministic");
     let ce7 = v_pt1.refutation.as_ref().ok_or("missing Rung 7 witness")?;

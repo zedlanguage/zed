@@ -4,6 +4,8 @@
 //! - Growing big-integer bit widths in `const_val_mem_bytes`, `PeCache`, and
 //!   `eval_r1_expr` VM stack pushes/pops.
 
+#![forbid(unsafe_code)]
+
 use std::hint::black_box;
 
 use zed_benchkit::{
@@ -23,7 +25,7 @@ use zed_stage::{
 use zed_syntax::ast::{Decl, DeclId, ExprId};
 use zed_syntax::{ParseOutput, parse_module};
 use zed_zir::{
-    ConstVal, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, RegionKind, ZirModule, ZirType,
+    ConstVal, EdgeFact, ModuleBuilder, NodeKind, ParamSpec, PrimOp, RegionKind, ZirModule, ZirType,
 };
 
 #[global_allocator]
@@ -275,26 +277,7 @@ fn zed_stage_wave7d_hardened_scaling_suite() {
     .expect("deep pure call chain residual fold benchmark succeeds");
     assert_scaling(&chain_rep, true);
 
-    let nested_gamma_rep = check_scaling_fresh(
-        "residual_zir_nested_gamma_topo",
-        96,
-        3,
-        prepare_nested_gamma_fixture,
-        |fix| {
-            let res = build_residual_zir(&fix.module, &FastHashMap::default(), &fix.interner);
-            assert!(res.is_ok(), "nested gamma residual build succeeds");
-            let res = res.ok();
-            black_box(&res);
-            (res, fix)
-        },
-    );
-    assert!(
-        nested_gamma_rep.is_ok(),
-        "nested gamma residual topo scaling benchmark succeeds: {nested_gamma_rep:?}"
-    );
-    if let Ok(rep) = nested_gamma_rep {
-        assert_scaling(&rep, true);
-    }
+    check_nested_gamma_scaling("residual_zir_nested_gamma_topo", false).expect("same selector");
 
     // Negative control (`R2-A06`): prove an O(n^2) regression fails `check_scaling` loudly.
     let quad_neg = check_scaling(
@@ -318,33 +301,69 @@ fn zed_stage_wave7d_hardened_scaling_suite() {
     );
 }
 
-fn prepare_nested_gamma_fixture(depth: usize) -> DeepChainFixture {
-    let built = try_prepare_nested_gamma_fixture(depth);
-    assert!(
-        built.is_ok(),
-        "build nested gamma fixture: {:?}",
-        built.err()
-    );
-    built.unwrap_or_else(|_| DeepChainFixture {
-        module: ZirModule::default(),
-        interner: Interner::new(),
-    })
+#[test]
+fn residual_zir_nested_gamma_distinct_selectors() {
+    check_nested_gamma_scaling("residual_zir_nested_gamma_distinct_selectors", true)
+        .expect("distinct selectors");
 }
 
-fn try_prepare_nested_gamma_fixture(depth: usize) -> Result<DeepChainFixture, zed_zir::ZirError> {
+fn check_nested_gamma_scaling(
+    name: &str,
+    distinct: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let small = prepare_nested_gamma_fixture(96, distinct)?;
+    let large = prepare_nested_gamma_fixture(768, distinct)?;
+    let residual = |fix: &DeepChainFixture| {
+        build_residual_zir(&fix.module, &FastHashMap::default(), &fix.interner)
+    };
+    // Check both residual shapes outside the measured window.
+    for (depth, fix) in [(96, &small), (768, &large)] {
+        let result = residual(fix)?;
+        let gammas = result
+            .residual_module
+            .nodes
+            .iter_enumerated()
+            .filter(|(_, n)| matches!(n.kind, NodeKind::Gamma { .. }))
+            .count();
+        let expected = if distinct { depth } else { 1 };
+        assert_eq!(gammas, expected);
+        assert_eq!(result.pruned_branches, depth - expected);
+    }
+    let report = check_scaling(
+        name,
+        96,
+        3,
+        |depth| if depth == 96 { &small } else { &large },
+        |fix| {
+            let result = residual(fix);
+            assert!(result.is_ok(), "nested Gamma residual");
+            result
+        },
+    )?;
+    assert_scaling(&report, true);
+    Ok(())
+}
+
+fn prepare_nested_gamma_fixture(
+    depth: usize,
+    distinct: bool,
+) -> Result<DeepChainFixture, zed_zir::ZirError> {
     let mut interner = Interner::new();
     let int_f = EdgeFact::typed(ZirType::Int);
     let bool_f = EdgeFact::typed(ZirType::Bool);
     let mut b = ModuleBuilder::new();
+    let selector_count = if distinct { depth } else { 1 };
+    let mut params = vec![ParamSpec::new(bool_f); selector_count];
+    params.push(ParamSpec::new(int_f.clone()));
     let (fid, root_body, root_params) = b.begin_function(
         interner.intern("nested_gamma"),
-        &[ParamSpec::new(bool_f), ParamSpec::new(int_f.clone())],
+        &params,
         true,
         Span::synthetic(),
     )?;
     b.set_entry(fid);
-    let cond = root_params[0];
-    let x = root_params[1];
+    let selector = |level| root_params[if distinct { level } else { 0 }];
+    let x = root_params[selector_count];
     let (_, one) = b.emit_const(
         root_body,
         ConstVal::Int(Int::from(1)),
@@ -376,7 +395,7 @@ fn try_prepare_nested_gamma_fixture(depth: usize) -> Result<DeepChainFixture, ze
         b.set_region_results(f_br, &[x])?;
         let (_, g_outs) = b.emit_gamma(
             t_br,
-            cond,
+            selector(lvl + 1),
             &[],
             &[inner_out.0, inner_out.1],
             std::slice::from_ref(&int_f),
@@ -387,7 +406,7 @@ fn try_prepare_nested_gamma_fixture(depth: usize) -> Result<DeepChainFixture, ze
     }
     let (_, top_outs) = b.emit_gamma(
         root_body,
-        cond,
+        selector(0),
         &[],
         &[inner_out.0, inner_out.1],
         std::slice::from_ref(&int_f),

@@ -856,6 +856,15 @@ fn stream_scope_upward_jump_stage_invariants_and_codec_tags() -> TestRes {
             outputs: vec![StreamStageId(1)],
         },
     ];
+    let mut different_port = bad_plans[3].clone();
+    different_port.stages[1].effect = StreamEffect::Impure { port_id: 2 };
+    bad_plans.push(different_port);
+    let mut deep = bad_plans[0].stages[0].clone();
+    deep.scope = WaveScopeDepth(65);
+    bad_plans.push(StreamPlan {
+        stages: vec![deep],
+        outputs: vec![StreamStageId(0)],
+    });
     for plan in bad_plans.drain(..) {
         m.stream_plans = vec![plan];
         assert!(matches!(

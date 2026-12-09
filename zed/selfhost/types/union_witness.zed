@@ -10,9 +10,7 @@ import domains.units.ext_intern.{str_cmp};
 
 import intern.interner.{StringInterner};
 
-import num.int.{int_from_zed};
-
-import num.rat.{Rat, rat_to_string};
+import domains.core_rat.{Rat};
 
 import types.arena_node.{TypeArena, TypeId};
 
@@ -242,6 +240,48 @@ type FmtStep = #visit(int) | #str(Utf8String) | #fieldPrefix(int);
 /// - [text]: Text appended to the output buffer now.
 local struct FmtVisit { work: [FmtStep], text: Utf8String }
 
+/// Formats an exact rational as a decimal pattern when its denominator divides a power of ten.
+///
+/// ## Params
+/// - [r]: Canonical rational.
+///
+/// ## Returns
+/// A literal pattern or a typed wildcard for a recurring decimal.
+local rat_pattern(r: Rat) -> Utf8String = if r.den == 1 { int_to_str(r.num) ++ "r" } else {
+  scaled = loop {
+    initial .den = r.den;
+    initial .digits = if r.num < 0 then -r.num else r.num;
+    initial .places = 0;
+    while den > 1 && (den mod 2 == 0 || den mod 5 == 0);
+    if den mod 10 == 0 {
+      den' = den div 10;
+    } else if den mod 2 == 0 {
+      den' = den div 2;
+      digits' = digits * 5;
+    } else {
+      den' = den div 5;
+      digits' = digits * 2;
+    };
+    places' = places + 1;
+  };
+  if scaled.den != 1 { "(is rat)" } else {
+    scale = loop i {
+      while i < scaled.places;
+      initial .n = 1;
+      n' = n * 10;
+    }.n;
+    whole = int_to_str(scaled.digits div scale else #divByZero -> 0);
+    frac = int_to_str(scaled.digits mod scale else #divByZero -> 0);
+    pad = loop i {
+      while i + frac.len < scaled.places;
+      initial .s = "";
+      s' = s ++ "0";
+    }.s;
+    sign = if r.num < 0 then "-" else "";
+    sign ++ whole ++ "." ++ pad ++ frac ++ "r"
+  }
+};
+
 /// Renders a float witness, using a typed wildcard for non-literal values.
 ///
 /// ## Params
@@ -254,7 +294,8 @@ local fmt_float_witness(fp: (FloatKind, Utf8String)) -> Utf8String {
   // NaN and infinities have no literal pattern syntax.
   if order_sign(str_cmp(text, "NaN")) == 0
     || order_sign(str_cmp(text, "-inf")) == 0
-    || order_sign(str_cmp(text, "+inf")) == 0 { "(_ is " ++ float_kind_name(kind) ++ ")" } else { text }
+    || order_sign(str_cmp(text, "+inf")) == 0 { "(_ is " ++ float_kind_name(kind) ++ ")" } else if kind
+    == #f64 { text } else { text ++ float_kind_name(kind) }
 }
 
 /// Renders an atom witness `(name, has_payload, payload_idx)`.
@@ -352,7 +393,7 @@ local visit_fmt(
   #unit -> FmtVisit(work:, text: "()"),
   #bool(b) -> FmtVisit(work:, text: if b then "true" else "false"),
   #int(n) -> FmtVisit(work:, text: int_to_str(n)),
-  #rat(r) -> FmtVisit(work:, text: rat_to_string(Rat(num: int_from_zed(r.num), den: int_from_zed(r.den)))),
+  #rat(r) -> FmtVisit(work:, text: rat_pattern(r)),
   #float(fp) -> FmtVisit(work:, text: fmt_float_witness(fp)),
   #str(s) -> FmtVisit(work:, text: format_escaped_str(s)),
   #bytes -> FmtVisit(work:, text: "(_ is Bytes)"),

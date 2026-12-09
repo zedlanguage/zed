@@ -292,6 +292,7 @@ const PROBE_ENTRIES: &[&str] = &[
     "run_components",
     "run_helpers",
     "string_witness",
+    "numeric_witness",
     "run_alts",
     "run_tracker",
     "run_collections",
@@ -499,9 +500,36 @@ fn differential_tracker() -> TestRes {
 }
 
 #[test]
+fn numeric_witness_patterns_typecheck_as_match_arms() -> TestRes {
+    use zed_types::FloatKind::{Bf16, F16, F32, F64};
+    use zed_types::{TypeWitness, format_witness};
+    let arena = TypeArena::new();
+    let mut interner = Interner::new();
+    let mut check = |ty: &str, witness| {
+        let pattern = format_witness(&arena, &interner, &witness);
+        let source = format!("f(x: {ty} | bool) -> int = match x {{ {pattern} -> 1, _ -> 0 }};");
+        check_linked(&source, &mut interner, &pattern);
+    };
+    for kind in [F16, Bf16, F32, F64] {
+        check(
+            kind.name(),
+            TypeWitness::Float {
+                kind,
+                text: "1.5".into(),
+            },
+        );
+    }
+    for (n, d) in [(1, 2), (-1, 40), (3, 1), (1, 3)] {
+        let rat = zed_num::Rat::new(n.into(), d.into())?;
+        check("rat", TypeWitness::Rat(rat));
+    }
+    Ok(())
+}
+
+#[test]
 fn differential_alternatives_and_string_witnesses() -> TestRes {
     let t = rust_table()?;
-    let j = probe(&["run_alts", "string_witness"])?;
+    let j = probe(&["run_alts", "string_witness", "numeric_witness"])?;
     for text in ["λ界🙂\n\"\\", "\0\u{7}\u{1b}\u{7f}"] {
         let oracle = zed_types::format_witness(
             &t.arena,
@@ -511,6 +539,20 @@ fn differential_alternatives_and_string_witnesses() -> TestRes {
         assert_eq!(
             j.call_str("string_witness", &[Value::Str(text.into())])?,
             oracle
+        );
+    }
+    for (n, d) in [(1, 2), (-1, 40), (23, 20), (7, 3)] {
+        let r = zed_num::Rat::new(Int::from(n), Int::from(d))?;
+        let rat = zed_types::TypeWitness::Rat(r);
+        let float = zed_types::TypeWitness::Float {
+            kind: zed_types::FloatKind::Bf16,
+            text: "1.5".to_owned(),
+        };
+        let fmt = |w| zed_types::format_witness(&t.arena, &t.interner, w);
+        let args = [n, d].map(|v| Value::Int(Int::from(v)));
+        assert_eq!(
+            j.call_str("numeric_witness", &args)?,
+            format!("{}|{}", fmt(&rat), fmt(&float))
         );
     }
     for nested in [false, true] {

@@ -232,3 +232,50 @@ fn fold_static_interval_sets_skips_non_int_scrutinee_for_atom_safety() -> Result
     assert!(validate_module(&folded).is_ok());
     Ok(())
 }
+
+#[test]
+fn singleton_and_empty_range_fold_to_one_distinct_element() -> Result<(), ZirError> {
+    let mut names = Interner::new();
+    let mut builder = ModuleBuilder::new();
+    let sp = Span::synthetic();
+    let (_, body, _) = builder.begin_function(names.intern("count"), &[], true, sp)?;
+    let int = EdgeFact::typed(ZirType::Int);
+    let (_, n) = builder.emit_const(body, ConstVal::Int(Int::from(7)), int.clone(), sp)?;
+    let (_, empty) = builder.emit_prim(
+        body,
+        PrimOp::RangeMake { inclusive: false },
+        &[n, n],
+        EdgeFact::typed(ZirType::Range(Box::new(ZirType::Int))),
+        sp,
+    )?;
+    let (_, marker) = builder.emit_const(
+        body,
+        ConstVal::Bytes(INTERVAL_SET_MAKE_MAGIC.to_vec()),
+        EdgeFact::typed(ZirType::Unit),
+        sp,
+    )?;
+    let (_, set) = builder.emit_prim(
+        body,
+        PrimOp::SetMake,
+        &[marker, n, empty, n],
+        EdgeFact::typed(ZirType::Record(Vec::new())),
+        sp,
+    )?;
+    let (_, count) = builder.emit_prim(body, PrimOp::SetLen, &[set], int, sp)?;
+    builder.set_region_results(body, &[count])?;
+    let (folded, count) = fold_static_interval_sets(builder.finish())?;
+    assert_eq!(count, 1);
+    validate_module(&folded)?;
+    let result = folded.regions.get(body).expect("retained body").results[0];
+    let constant = folded.values.get(result).and_then(|value| {
+        let zed_zir::ValueOrigin::NodeOutput { node, .. } = value.origin else {
+            return None;
+        };
+        let NodeKind::Const(id) = folded.nodes.get(node)?.kind else {
+            return None;
+        };
+        folded.const_val(id)
+    });
+    assert_eq!(constant, Some(&ConstVal::Int(Int::one())));
+    Ok(())
+}

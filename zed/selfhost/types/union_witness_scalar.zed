@@ -53,31 +53,31 @@ type OptIntRes = #none | #some(int) | #refusal(TypeRefusal);
 ///
 /// ## Params
 /// - [x]: Starting integer.
-/// - [step]: Positive modulus (nonpositive steps return [x]).
+/// - [step]: Positive modulus of a nonsingleton congruence.
 /// - [residue]: Canonical residue.
 ///
 /// ## Returns
 /// Aligned integer `>= x`.
-local align_up_cong(x: int, step: int, residue: int) -> int = if step <= 0 { x } else {
+local align_up_cong(x: int, step: int, residue: int) -> int {
   rem = rem_positive(x, step) else #nonPositiveModulus -> 0;
   delta = rem_positive(residue - rem, step) else #nonPositiveModulus -> 0;
   x + delta
-};
+}
 
 /// Rounds [x] down to the greatest integer `<= x` congruent to `residue (mod step)`.
 ///
 /// ## Params
 /// - [x]: Starting integer.
-/// - [step]: Positive modulus (nonpositive steps return [x]).
+/// - [step]: Positive modulus of a nonsingleton congruence.
 /// - [residue]: Canonical residue.
 ///
 /// ## Returns
 /// Aligned integer `<= x`.
-local align_down_cong(x: int, step: int, residue: int) -> int = if step <= 0 { x } else {
+local align_down_cong(x: int, step: int, residue: int) -> int {
   rem = rem_positive(x, step) else #nonPositiveModulus -> 0;
   delta = rem_positive(rem - residue, step) else #nonPositiveModulus -> 0;
   x - delta
-};
+}
 
 /// Returns `true` iff [x] belongs to [p] and does not belong to any domain in [neg].
 ///
@@ -116,52 +116,56 @@ local search_int_clause_witness(pos: [IntDomain], neg: [IntDomain]) -> #none | #
       p = pos[i] else #outOfBounds -> dummy;
       step = p.congruence.modulus;
       res = p.congruence.residue;
-      s0 = match iv_lo(p.interval) else #none -> #posInf {
-        #finite(lo) -> align_up_cong(lo, step, res),
-        _ -> match iv_hi(p.interval) else #none -> #negInf {
-          #finite(hi) -> align_down_cong(hi, step, res),
-          _ -> res,
-        },
-      };
-      seeds = loop j {
-        while j < neg.len;
-        initial .acc = [s0];
-        n = neg[j] else #outOfBounds -> dummy;
-        a1 = match iv_hi(n.interval) else #none -> #negInf {
-          #finite(nhi) -> acc.push(align_up_cong(nhi + 1, step, res)),
-          _ -> acc,
+      if step == 0 {
+        found' = if is_valid_int_witness(p, neg, res) then #some(res) else #none;
+      } else {
+        s0 = match iv_lo(p.interval) else #none -> #posInf {
+          #finite(lo) -> align_up_cong(lo, step, res),
+          _ -> match iv_hi(p.interval) else #none -> #negInf {
+            #finite(hi) -> align_down_cong(hi, step, res),
+            _ -> res,
+          },
         };
-        acc' = match iv_lo(n.interval) else #none -> #posInf {
-          #finite(nlo) -> a1.push(align_down_cong(nlo - 1, step, res)),
-          _ -> a1,
-        };
-      }.acc;
-      hit_seed = loop j {
-        while j < seeds.len;
-        initial .f: #none | #some(int) = #none;
-        if match f { #none -> true, #some(_) -> false } {
-          s = seeds[j] else #outOfBounds -> 0;
-          f' = if is_valid_int_witness(p, neg, s) then #some(s) else #none;
-        };
-      }.f;
-      found' = match hit_seed {
-        #some(x) -> #some(x),
-        #none -> loop {
-          initial k = 1;
-          initial .f: #none | #some(int) = #none;
-          while k < 4096 && match f { #none -> true, #some(_) -> false };
-          off = step * k;
-          up = s0 + off;
-          if is_valid_int_witness(p, neg, up) {
-            f' = #some(up);
-          } else {
-            dn = s0 - off;
-            if is_valid_int_witness(p, neg, dn) {
-              f' = #some(dn);
-            };
+        seeds = loop j {
+          while j < neg.len;
+          initial .acc = [s0];
+          n = neg[j] else #outOfBounds -> dummy;
+          a1 = match iv_hi(n.interval) else #none -> #negInf {
+            #finite(nhi) -> acc.push(align_up_cong(nhi + 1, step, res)),
+            _ -> acc,
           };
-          k' = k + 1;
-        }.f,
+          acc' = match iv_lo(n.interval) else #none -> #posInf {
+            #finite(nlo) -> a1.push(align_down_cong(nlo - 1, step, res)),
+            _ -> a1,
+          };
+        }.acc;
+        hit_seed = loop j {
+          while j < seeds.len;
+          initial .f: #none | #some(int) = #none;
+          if match f { #none -> true, #some(_) -> false } {
+            s = seeds[j] else #outOfBounds -> 0;
+            f' = if is_valid_int_witness(p, neg, s) then #some(s) else #none;
+          };
+        }.f;
+        found' = match hit_seed {
+          #some(x) -> #some(x),
+          #none -> loop {
+            initial k = 1;
+            initial .f: #none | #some(int) = #none;
+            while k < 4096 && match f { #none -> true, #some(_) -> false };
+            off = step * k;
+            up = s0 + off;
+            if is_valid_int_witness(p, neg, up) {
+              f' = #some(up);
+            } else {
+              dn = s0 - off;
+              if is_valid_int_witness(p, neg, dn) {
+                f' = #some(dn);
+              };
+            };
+            k' = k + 1;
+          }.f,
+        };
       };
     };
   }.found

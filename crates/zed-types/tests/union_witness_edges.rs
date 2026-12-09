@@ -2,6 +2,8 @@
 //! covering every carrier, congruence search, record/tuple `KeepSame`, and
 //! depth-cap fallback (`R2-02` `union-narrow`).
 
+#![forbid(unsafe_code)]
+
 use zed_domains::{Bound, Congruence, FiniteSet, IntDomain, Interval};
 use zed_intern::Interner;
 use zed_num::{Int, Rat};
@@ -360,4 +362,31 @@ fn witness_synthesis_and_formatting_cover_all_carriers_and_edge_shapes() {
     let sw = tr_str.missing_witnesses(&mut arena, &interner, 1).unwrap();
     assert_eq!(sw.len(), 1);
     assert!(matches!(&sw[0], TypeWitness::Str(s) if !s.is_empty()));
+}
+
+#[test]
+fn numeric_witness_patterns_preserve_precision_and_exact_value() {
+    let arena = TypeArena::new();
+    let interner = Interner::new();
+    for (kind, pattern) in [
+        (zed_types::FloatKind::F16, "0.0f16"),
+        (zed_types::FloatKind::Bf16, "0.0bf16"),
+        (zed_types::FloatKind::F32, "0.0f32"),
+        (zed_types::FloatKind::F64, "0.0"),
+    ] {
+        let w = TypeWitness::Float {
+            kind,
+            text: "0.0".into(),
+        };
+        assert_eq!(format_witness(&arena, &interner, &w), pattern);
+    }
+    for (n, d, pattern) in [
+        (1, 2, "0.5r"),
+        (-1, 40, "-0.025r"),
+        (23, 20, "1.15r"),
+        (7, 3, "(is rat)"),
+    ] {
+        let w = TypeWitness::Rat(Rat::new(Int::from(n), Int::from(d)).unwrap());
+        assert_eq!(format_witness(&arena, &interner, &w), pattern);
+    }
 }

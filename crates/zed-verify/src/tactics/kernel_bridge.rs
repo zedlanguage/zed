@@ -8,12 +8,12 @@ use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_num::Int;
 
-use crate::linear::{LinearIneq, LinearProblem, LinearTerm, VarDomain};
+use crate::linear::{FarkasStep, LinearIneq, LinearProblem, LinearTerm, VarDomain};
 use crate::proof_kernel::{
     BinOp, LawContext, ProofError, ProofExpr, ProofKernel, ProofTerm, ProofVal, UnOp,
 };
 
-use super::omega::prove_presburger_linear;
+use super::omega::{negate_int_ineq, prove_omega_contradiction};
 use super::types::{KernelOmegaOutcome, OmegaRefusal, OmegaVerdict, OmegaWorkBudget};
 
 #[derive(Clone, Debug)]
@@ -189,45 +189,38 @@ pub fn prove_presburger_with_kernel(
     goal: &ProofExpr,
     budget: OmegaWorkBudget,
 ) -> Result<KernelOmegaOutcome, ProofError> {
-    let mut map = FastHashMap::with_capacity_and_hasher(var_map.len(), Default::default());
-    for (idx, &sym) in var_map.iter().enumerate() {
-        if map.insert(sym, idx as u32).is_some() {
-            return Err(ProofError::DomainInvalidVarMap);
-        }
+    if budget.max_steps == 0 || hyps.len() > budget.max_steps {
+        return Ok(KernelOmegaOutcome::Refused(OmegaRefusal::BudgetExceeded {
+            kind: "steps",
+        }));
     }
-    let mut premises = Vec::new();
-    let mut dropped_hyp = false;
-    for hyp in hyps {
-        let mut stack = vec![hyp];
-        while let Some(node) = stack.pop() {
-            if let ProofExpr::Binary {
-                op: BinOp::And,
-                lhs,
-                rhs,
-            } = node
-            {
-                stack.push(rhs);
-                stack.push(lhs);
-                continue;
-            }
-            if let Some(rows) = expr_to_linear_rows(node, &map) {
-                premises.extend(rows);
-            } else {
-                dropped_hyp = true;
-            }
-        }
-    }
+    let (map, mut premises, dropped_hyp) = linear_hypotheses(var_map, hyps)?;
     let goal_rows = expr_to_linear_rows(goal, &map).ok_or(ProofError::DomainGoalMismatch)?;
     if goal_rows.len() != 1 {
         return Err(ProofError::DomainGoalMismatch);
     }
-    let problem = LinearProblem {
-        domains: vec![VarDomain::Int; var_map.len()],
-        premises,
-        goal: goal_rows.into_iter().next(),
-    };
-    match prove_presburger_linear(&problem, budget) {
-        OmegaVerdict::Proved { cert, .. } => {
+    let goal_row = goal_rows
+        .into_iter()
+        .next()
+        .ok_or(ProofError::DomainGoalMismatch)?;
+    let domains = vec![VarDomain::Int; var_map.len()];
+    let negated_index = premises.len();
+    premises.push(negate_int_ineq(&goal_row));
+    let outcome = prove_omega_contradiction(&premises, &domains, budget);
+    match outcome {
+        OmegaVerdict::Proved { mut cert, .. } => {
+            // Restore the kernel's distinguished goal citation before checking the theorem.
+            premises.pop();
+            for step in &mut cert.steps {
+                if matches!(step, FarkasStep::Premise(i) if *i as usize == negated_index) {
+                    *step = FarkasStep::NegatedGoal;
+                }
+            }
+            let problem = LinearProblem {
+                domains,
+                premises,
+                goal: Some(goal_row),
+            };
             let mut prop = goal.clone();
             let mut term = ProofTerm::Domain {
                 var_map: var_map.to_vec(),
@@ -256,4 +249,41 @@ pub fn prove_presburger_with_kernel(
         }
         OmegaVerdict::Refused(refusal) => Ok(KernelOmegaOutcome::Refused(refusal)),
     }
+}
+
+type LinearHypotheses = (FastHashMap<SymId, u32>, Vec<LinearIneq>, bool);
+
+fn linear_hypotheses(
+    var_map: &[SymId],
+    hyps: &[ProofExpr],
+) -> Result<LinearHypotheses, ProofError> {
+    let mut map = FastHashMap::with_capacity_and_hasher(var_map.len(), Default::default());
+    for (idx, &sym) in var_map.iter().enumerate() {
+        if map.insert(sym, idx as u32).is_some() {
+            return Err(ProofError::DomainInvalidVarMap);
+        }
+    }
+    let mut premises = Vec::new();
+    let mut dropped_hyp = false;
+    for hyp in hyps {
+        let mut stack = vec![hyp];
+        while let Some(node) = stack.pop() {
+            if let ProofExpr::Binary {
+                op: BinOp::And,
+                lhs,
+                rhs,
+            } = node
+            {
+                stack.push(rhs);
+                stack.push(lhs);
+                continue;
+            }
+            if let Some(rows) = expr_to_linear_rows(node, &map) {
+                premises.extend(rows);
+            } else {
+                dropped_hyp = true;
+            }
+        }
+    }
+    Ok((map, premises, dropped_hyp))
 }

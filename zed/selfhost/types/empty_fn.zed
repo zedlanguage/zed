@@ -32,6 +32,8 @@ import types.empty.goal.{
   work_push_val,
 };
 
+import types.error.{refusal_compound_dnf_cross_product};
+
 import types.empty.goal_build.{goal_any_rev};
 
 import types.empty.states.{ArrowSig, FnDisjState, arrow_sig_new, fn_work_new};
@@ -131,15 +133,18 @@ local index_negs(arena: TypeArena, neg: [int]) -> NegIndex = loop i {
 /// - [ctx]: Work context.
 ///
 /// ## Returns
-/// `#ok` with the updated context; this rule never refuses.
+/// Updated context, or a refusal for a missing answer or invalid positive arrow.
 ///
 /// ## Example
 /// ```zed pseudo
 /// import types.empty_fn.{step_fn_disj};
 /// ```
-step_fn_disj(arena: TypeArena, state: FnDisjState, ctx: WorkCtx) -> WorkStepRes {
+step_fn_disj(arena: TypeArena, state: FnDisjState, ctx: WorkCtx) -> WorkStepRes = if ctx.vals.len == 0
+  && match state.phase { #startPos -> false, _ -> true } {
+  #refusal(refusal_compound_dnf_cross_product("missing solver answer"))
+} else {
   st = state with { phase = #startPos };
-  next = match state.phase {
+  match state.phase {
     #startPos -> disj_start(arena, st, ctx),
     #awaitFastRet(k) -> {
       (c2, v) = work_pop_val(ctx);
@@ -169,9 +174,8 @@ step_fn_disj(arena: TypeArena, state: FnDisjState, ctx: WorkCtx) -> WorkStepRes 
         c2,
       )
     },
-  };
-  #ok(next)
-}
+  }
+};
 
 /// Starts work on the current positive arrow, or proves the clause empty when every positive arrow has been
 /// retired.
@@ -183,8 +187,8 @@ step_fn_disj(arena: TypeArena, state: FnDisjState, ctx: WorkCtx) -> WorkStepRes 
 ///
 /// ## Returns
 /// Updated context.
-local disj_start(arena: TypeArena, st: FnDisjState, ctx: WorkCtx) -> WorkCtx = if st.pos_idx
-  < st.pos_arrows.len then disj_try_fast(arena, st, 0, ctx) else work_push_val(ctx, true);
+local disj_start(arena: TypeArena, st: FnDisjState, ctx: WorkCtx) -> WorkStepRes = if st.pos_idx
+  < st.pos_arrows.len then disj_try_fast(arena, st, 0, ctx) else #ok(work_push_val(ctx, true));
 
 /// Tries the [fast_idx]-th negative arrow with the same parameter list: then only `ret <: r2` needs proof.
 ///
@@ -196,7 +200,7 @@ local disj_start(arena: TypeArena, st: FnDisjState, ctx: WorkCtx) -> WorkCtx = i
 ///
 /// ## Returns
 /// Updated context.
-local disj_try_fast(arena: TypeArena, st: FnDisjState, fast_idx: int, ctx: WorkCtx) -> WorkCtx {
+local disj_try_fast(arena: TypeArena, st: FnDisjState, fast_idx: int, ctx: WorkCtx) -> WorkStepRes {
   p = st.pos_arrows[st.pos_idx] else #outOfBounds -> arena.never.raw;
   match arena.nodes[p] {
     #fnTy(params_ids, { raw: ret }) -> {
@@ -205,11 +209,11 @@ local disj_try_fast(arena: TypeArena, st: FnDisjState, fast_idx: int, ctx: WorkC
       if fast_idx < rets.len {
         r2 = rets[fast_idx] else #outOfBounds -> arena.never.raw;
         c1 = work_push_node(ctx, #fnDisj(st with { phase = #awaitFastRet(fast_idx) }));
-        work_push_node(c1, #subtype((ret, r2)))
-      } else { disj_self_empty(st, params, ret, ctx) }
+        #ok(work_push_node(c1, #subtype((ret, r2))))
+      } else { #ok(disj_self_empty(st, params, ret, ctx)) }
     },
     // Non-function positives are filtered out at scheduling time.
-    _ -> work_push_val(ctx, true),
+    _ -> #refusal(refusal_compound_dnf_cross_product("invalid positive arrow")),
   }
 }
 
@@ -240,7 +244,7 @@ local disj_self_empty(st: FnDisjState, params: [int], ret: int, ctx: WorkCtx) ->
 ///
 /// ## Returns
 /// Updated context; pushes `false` when no candidate negative remains.
-local disj_try_fallback(arena: TypeArena, st: FnDisjState, start: int, ctx: WorkCtx) -> WorkCtx {
+local disj_try_fallback(arena: TypeArena, st: FnDisjState, start: int, ctx: WorkCtx) -> WorkStepRes {
   p = st.pos_arrows[st.pos_idx] else #outOfBounds -> arena.never.raw;
   match arena.nodes[p] {
     #fnTy(params_ids, { raw: ret }) -> {
@@ -270,12 +274,12 @@ local disj_try_fallback(arena: TypeArena, st: FnDisjState, start: int, ctx: Work
           g = arrow_sub_goal(ctx.pool, params, ret, q, r2);
           phase = #awaitFallbackNeg(hit);
           c1 = work_push_node(ctx with { pool = g.pool }, #fnDisj(st with { phase = phase }));
-          work_push_id(c1, g.id)
+          #ok(work_push_id(c1, g.id))
         },
-        _ -> work_push_val(ctx, false),
+        _ -> #ok(work_push_val(ctx, false)),
       }
     },
-    _ -> work_push_val(ctx, true),
+    _ -> #refusal(refusal_compound_dnf_cross_product("invalid positive arrow")),
   }
 }
 

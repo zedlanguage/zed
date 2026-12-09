@@ -1,6 +1,8 @@
 //! Scalar witness pickers (unit, bool, integer, IEEE float, rational, string,
 //! bytes) for [`crate::union_witness`].
 
+#![forbid(unsafe_code)]
+
 use zed_domains::{Bound, IntDomain};
 use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
@@ -91,38 +93,40 @@ fn synth_int_witness(set: &IntSet) -> Result<Option<Int>, TypeRefusal> {
     }
 }
 
-fn align_up_cong(x: &Int, step: &Int, residue: &Int) -> Int {
-    let rem = x.rem_euclid(step).unwrap_or_default();
-    let delta = residue.sub(&rem).rem_euclid(step).unwrap_or_default();
-    x.add(&delta)
+fn align_up_cong(x: &Int, step: &Int, residue: &Int) -> Option<Int> {
+    Some(x.add(&residue.sub(x).rem_euclid(step).ok()?))
 }
 
-fn align_down_cong(x: &Int, step: &Int, residue: &Int) -> Int {
-    let rem = x.rem_euclid(step).unwrap_or_default();
-    let delta = rem.sub(residue).rem_euclid(step).unwrap_or_default();
-    x.sub(&delta)
+fn align_down_cong(x: &Int, step: &Int, residue: &Int) -> Option<Int> {
+    Some(x.sub(&x.sub(residue).rem_euclid(step).ok()?))
 }
 
 fn search_int_clause_witness(pos: &[IntDomain], neg: &[IntDomain]) -> Option<Int> {
     for p in pos {
         let cong = p.congruence();
         let step = &cong.modulus;
+        if step.is_zero() {
+            if p.contains(&cong.residue) && !neg.iter().any(|n| n.contains(&cong.residue)) {
+                return Some(cong.residue.clone());
+            }
+            continue;
+        }
         let mut seeds = Vec::new();
         match (p.interval().lo(), p.interval().hi()) {
             (Some(Bound::Finite(lo)), _) => {
-                seeds.push(align_up_cong(lo, step, &cong.residue));
+                seeds.push(align_up_cong(lo, step, &cong.residue)?);
             }
             (_, Some(Bound::Finite(hi))) => {
-                seeds.push(align_down_cong(hi, step, &cong.residue));
+                seeds.push(align_down_cong(hi, step, &cong.residue)?);
             }
             _ => seeds.push(cong.residue.clone()),
         }
         for n in neg {
             if let Some(Bound::Finite(nhi)) = n.interval().hi() {
-                seeds.push(align_up_cong(&nhi.add(&Int::one()), step, &cong.residue));
+                seeds.push(align_up_cong(&nhi.add(&Int::one()), step, &cong.residue)?);
             }
             if let Some(Bound::Finite(nlo)) = n.interval().lo() {
-                seeds.push(align_down_cong(&nlo.sub(&Int::one()), step, &cong.residue));
+                seeds.push(align_down_cong(&nlo.sub(&Int::one()), step, &cong.residue)?);
             }
         }
         for s in &seeds {
@@ -237,5 +241,51 @@ fn pick_fresh_rat(excluded: &[Rat]) -> Rat {
             return cand;
         }
         k += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excluded_singleton_falls_through_to_next_domain() {
+        let five = IntDomain::singleton(Int::from(5));
+        let seven = IntDomain::singleton(Int::from(7));
+        let excluded = std::slice::from_ref(&five);
+        assert_eq!(search_int_clause_witness(excluded, excluded), None);
+        assert_eq!(
+            search_int_clause_witness(&[five.clone(), seven], excluded),
+            Some(Int::from(7))
+        );
+    }
+
+    #[test]
+    fn alignment_handles_negative_bounds_and_refuses_zero_step() {
+        let x = Int::from(-7);
+        let step = Int::from(4);
+        let residue = Int::from(2);
+        assert_eq!(align_up_cong(&x, &step, &residue), Some(Int::from(-6)));
+        assert_eq!(align_down_cong(&x, &step, &residue), Some(Int::from(-10)));
+        assert_eq!(align_up_cong(&x, &Int::zero(), &residue), None);
+        assert_eq!(align_down_cong(&x, &Int::zero(), &residue), None);
+    }
+
+    #[test]
+    fn excluded_residue_at_an_upper_bound_searches_downward() {
+        use zed_domains::{Congruence, Interval};
+        let nonpositive =
+            IntDomain::reduce(Interval::at_most(Int::zero()), Congruence::top(), None)
+                .expect("nonempty half-line");
+        let evens = IntDomain::reduce(
+            Interval::top(),
+            Congruence::new(Int::from(2), Int::zero()),
+            None,
+        )
+        .expect("nonempty even integers");
+        assert_eq!(
+            search_int_clause_witness(&[nonpositive], &[evens]),
+            Some(Int::from(-1))
+        );
     }
 }

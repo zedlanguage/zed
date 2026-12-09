@@ -5,7 +5,7 @@
 
 use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
-use zed_zir::{FuncId, NodeId, NodeKind, RegionId, ValueId, ZirModule};
+use zed_zir::{ApplyTarget, FuncId, NodeId, NodeKind, RegionId, ValueId, ZirModule};
 
 use super::ParForkVerifyPolicy;
 
@@ -30,6 +30,12 @@ impl DerivedCryptosafe {
             &mut cryptosafe_regions,
             &mut seeded_funcs,
             &mut secret_values,
+        );
+        propagate_cryptosafe_calls(
+            module,
+            &region_owner,
+            &cryptosafe_regions,
+            &mut seeded_funcs,
         );
         for (&rid, &fid) in &region_owner {
             if seeded_funcs.contains(&fid) {
@@ -126,6 +132,39 @@ fn seed_structural_cryptosafe(
     }
 }
 
+fn propagate_cryptosafe_calls(
+    module: &ZirModule,
+    owner: &FastHashMap<RegionId, FuncId>,
+    regions: &FastHashSet<RegionId>,
+    funcs: &mut FastHashSet<FuncId>,
+) {
+    if funcs.is_empty() && regions.is_empty() {
+        return;
+    }
+    let mut callees: FastHashMap<FuncId, Vec<FuncId>> = FastHashMap::default();
+    for (_, node) in module.nodes.iter_enumerated() {
+        if let NodeKind::Apply {
+            target: ApplyTarget::Direct(callee),
+        } = node.kind
+        {
+            if regions.contains(&node.region) {
+                funcs.insert(callee);
+            }
+            if let Some(&caller) = owner.get(&node.region) {
+                callees.entry(caller).or_default().push(callee);
+            }
+        }
+    }
+    let mut work: Vec<_> = funcs.iter().copied().collect();
+    while let Some(caller) = work.pop() {
+        for &callee in callees.get(&caller).into_iter().flatten() {
+            if funcs.insert(callee) {
+                work.push(callee);
+            }
+        }
+    }
+}
+
 fn map_regions_to_funcs(module: &ZirModule) -> FastHashMap<RegionId, FuncId> {
     let mut owner = FastHashMap::default();
     let mut stack = Vec::new();
@@ -147,7 +186,7 @@ fn map_regions_to_funcs(module: &ZirModule) -> FastHashMap<RegionId, FuncId> {
     owner
 }
 
-fn push_child_regions(module: &ZirModule, kind: NodeKind, out: &mut Vec<RegionId>) {
+pub(super) fn push_child_regions(module: &ZirModule, kind: NodeKind, out: &mut Vec<RegionId>) {
     match kind {
         NodeKind::Gamma { branches }
         | NodeKind::ParBool { branches, .. }
@@ -194,6 +233,43 @@ fn propagate_secret_values_linear(module: &ZirModule, secrets: &mut FastHashSet<
         for &out in module.node_outputs(nid).unwrap_or(&[]) {
             push_checked(&mut edges, nv, out.index(), total);
         }
+        match node.kind {
+            NodeKind::LoadParam { index } => {
+                if let Some(param) = module
+                    .regions
+                    .get(node.region)
+                    .and_then(|r| r.params.get(index as usize))
+                {
+                    push_checked(&mut edges, param.index(), nv, total);
+                }
+            }
+            NodeKind::Apply {
+                target: ApplyTarget::Direct(fid),
+            } => {
+                if let Some(body) = module
+                    .funcs
+                    .get(fid)
+                    .and_then(|f| module.regions.get(f.body))
+                {
+                    for (arg, param) in module
+                        .node_inputs(nid)
+                        .unwrap_or(&[])
+                        .iter()
+                        .zip(&body.params)
+                    {
+                        push_checked(&mut edges, arg.index(), param.index(), total);
+                    }
+                    for (result, out) in body
+                        .results
+                        .iter()
+                        .zip(module.node_outputs(nid).unwrap_or(&[]))
+                    {
+                        push_checked(&mut edges, result.index(), out.index(), total);
+                    }
+                }
+            }
+            _ => {}
+        }
         child_buf.clear();
         push_child_regions(module, node.kind, &mut child_buf);
         for &crid in &child_buf {
@@ -207,8 +283,17 @@ fn propagate_secret_values_linear(module: &ZirModule, secrets: &mut FastHashSet<
             }
         }
     }
+    mark_reachable(secrets, num_vals, total, &edges);
+}
+
+fn mark_reachable(
+    secrets: &mut FastHashSet<ValueId>,
+    num_vals: usize,
+    total: usize,
+    edges: &[(usize, usize)],
+) {
     let mut out_deg = vec![0usize; total];
-    for &(u, _) in &edges {
+    for &(u, _) in edges {
         out_deg[u] += 1;
     }
     let mut offsets = Vec::with_capacity(total + 1);
@@ -220,7 +305,7 @@ fn propagate_secret_values_linear(module: &ZirModule, secrets: &mut FastHashSet<
     }
     let mut cursor = offsets[..total].to_vec();
     let mut succs = vec![0usize; acc];
-    for &(u, v) in &edges {
+    for &(u, v) in edges {
         succs[cursor[u]] = v;
         cursor[u] += 1;
     }

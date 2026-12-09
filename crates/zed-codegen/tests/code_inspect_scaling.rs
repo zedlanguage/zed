@@ -1,12 +1,14 @@
 //! Hardware-PMU `1x -> 8x` scaling benchmarks for `A3` (`inspect_module_codegen`
 //! across `1x -> 8x` functions) and `A2` (`summarize_func_opt_stats`).
 
+#![forbid(unsafe_code)]
+
 use std::error::Error;
 use std::hint::black_box;
 
 use zed_benchkit::{
-    BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO, ScalingReport,
-    WorkExpectation, check_scaling, check_scaling_allocating,
+    BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
+    ScalingReport, WorkExpectation, check_scaling, check_scaling_allocating,
 };
 use zed_codegen::{
     AtomTable, EmitKind, InspectConfig, OptLevel, inspect_module_codegen, summarize_func_opt_stats,
@@ -46,7 +48,7 @@ fn build_n_tail_funcs_module(
         let (fid, root, params) = b.begin_function(
             name,
             &[ParamSpec::new(int_f.clone()), ParamSpec::new(int_f.clone())],
-            i == 0,
+            true, // Each independent tail-recursive function is an inspection root.
             sp,
         )?;
         if i == 0 {
@@ -141,7 +143,7 @@ fn zed_codegen_code_inspect_and_opt_summary_scaling_suite() -> TestRes {
             let items = inspect_module_codegen(zir, rc, *atoms, Some(interner), vcode_cfg)
                 .expect("inspect_module_codegen");
             assert_eq!(items.len(), zir.funcs.len());
-            black_box(items.iter().map(|i| i.code_bytes).sum::<usize>())
+            black_box(items)
         },
     )?;
     assert_linear_alloc(&inspect_rep);
@@ -156,7 +158,7 @@ fn zed_codegen_code_inspect_and_opt_summary_scaling_suite() -> TestRes {
             let (mod_stats, funcs) =
                 summarize_func_opt_stats(zir, rc, true).expect("summarize_func_opt_stats");
             assert_eq!(funcs.len(), zir.funcs.len());
-            black_box(mod_stats.tail_calls_lowered)
+            black_box((mod_stats, funcs))
         },
     )?;
     assert_linear_alloc(&summary_rep);
@@ -178,10 +180,7 @@ fn zed_codegen_code_inspect_and_opt_summary_scaling_suite() -> TestRes {
         },
     );
     assert!(
-        quad.is_err()
-            || quad
-                .as_ref()
-                .is_ok_and(|r| r.work_ratio >= HARD_LIMIT_RATIO),
+        matches!(quad, Err(BenchError::WorkLimitExceeded { ratio, .. }) if ratio >= HARD_LIMIT_RATIO),
         "quadratic negative control must exceed {HARD_LIMIT_RATIO}x hard cap"
     );
     Ok(())

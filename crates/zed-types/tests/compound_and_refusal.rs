@@ -2,6 +2,8 @@
 //! `Fn`, overloaded arrows, `Array`, `Set`, `Morphism`), structural refusals,
 //! and deep stack-safety tests.
 
+#![forbid(unsafe_code)]
+
 use zed_domains::{DomainRefusal, FiniteSet, Interval};
 use zed_ds::DsError;
 use zed_intern::Interner;
@@ -173,6 +175,20 @@ fn function_subtyping_overloaded_arrows_and_refusals() {
     assert_eq!(is_subtype(&arena, cross, cross), Ok(true));
     let cross_err = is_empty(&arena, cross).unwrap_err();
     assert_eq!(cross_err.kind, TypeRefusalKind::CompoundDnfCrossProduct);
+    assert_recursive_codomain_refusal(&mut arena, cross, cross_err);
+}
+
+fn assert_recursive_codomain_refusal(
+    arena: &mut TypeArena,
+    cross: zed_types::TypeId,
+    cross_err: zed_types::TypeRefusal,
+) {
+    let var = arena.mu_var(0);
+    let body = arena.func([var], cross);
+    assert_eq!(
+        arena.mu(None, body),
+        Err(zed_types::MuError::Refusal(cross_err))
+    );
 }
 
 #[test]

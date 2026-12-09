@@ -3,7 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use crate::Grade;
 use crate::discharge::expr_util::{RungOutcome, combine_premises_goal};
 use crate::discharge::lattice::ObligationGrade;
 use crate::discharge::rung1::run_rung1;
@@ -17,6 +16,10 @@ use crate::discharge::verdict::{DischargeVerdict, compute_obligation_digest};
 use crate::proof_kernel::{encode_proof_term, expr_digest};
 use crate::proof_replay::{
     PROOF_KERNEL_VERSION, ProofCacheKey, ReplayError, WitnessBlock, WitnessKind, ZedProofArtifact,
+};
+use crate::{
+    BinderDomain, CounterexampleWitness, Grade, KernelOmegaOutcome, LawContext, ProofVal,
+    prove_presburger_with_kernel,
 };
 
 pub use crate::discharge::rung6_9::{shrink_collection_halving, shrink_int_halving};
@@ -71,14 +74,15 @@ pub fn discharge_obligation(
                     };
                     verdict.achieved_rung = Some(RungId::Rung8);
                 }
-                if let Ok(Some(art)) = build_witness_artifact(&verdict, req) {
-                    verdict.witness_artifact = Some(art);
-                }
             }
             Err(err) => {
                 verdict.rung8_verified = Some(Err(err));
             }
         }
+    }
+
+    if let Ok(artifact) = build_witness_artifact(&verdict, req) {
+        verdict.witness_artifact = artifact;
     }
 
     // Rung 9: orthogonal waiver recorded beside achieved grade; never excuses refutation.
@@ -110,7 +114,12 @@ fn rung_steps() -> [(RungId, RungStepFn); 7] {
             )
         }),
         (RungId::Rung2, |r, c, _| {
-            run_rung2(&r.binders, &r.premises, &r.goal, c)
+            let outcome = run_rung2(&r.binders, &r.premises, &r.goal, c);
+            if matches!(outcome, RungOutcome::Open) {
+                run_omega(r, c)
+            } else {
+                outcome
+            }
         }),
         (RungId::Rung3, |r, c, _| {
             run_rung3(&r.binders, &r.premises, &r.goal, &r.rewrite_laws, c)
@@ -157,6 +166,44 @@ fn rung_steps() -> [(RungId, RungStepFn); 7] {
     ]
 }
 
+fn run_omega(req: &DischargeRequest<'_>, config: &DischargeConfig) -> RungOutcome {
+    if req.binders.is_empty() || !req.binders.iter().all(|b| b.domain == BinderDomain::Int) {
+        return RungOutcome::Open;
+    }
+    let vars: Vec<_> = req.binders.iter().map(|b| b.var).collect();
+    let empty = LawContext::new();
+    match prove_presburger_with_kernel(
+        req.law_ctx.unwrap_or(&empty),
+        &vars,
+        &req.premises,
+        &req.goal,
+        config.omega_budget,
+    ) {
+        Ok(KernelOmegaOutcome::Proved {
+            theorem,
+            proof_term,
+            ..
+        }) => RungOutcome::Proved {
+            grade: ObligationGrade::Proved {
+                cert_digest: theorem.digest(),
+            },
+            witness: Some(proof_term),
+        },
+        Ok(KernelOmegaOutcome::Counterexample { assignment }) => {
+            RungOutcome::Refuted(CounterexampleWitness {
+                rung: RungId::Rung2,
+                bindings: vars
+                    .into_iter()
+                    .zip(assignment.into_iter().map(ProofVal::Int))
+                    .collect(),
+                shrink_steps: 0,
+                detail: "integer assignment refutes the linear obligation".to_owned(),
+            })
+        }
+        _ => RungOutcome::Open,
+    }
+}
+
 fn run_rungs_1_to_7(
     req: &DischargeRequest<'_>,
     config: &DischargeConfig,
@@ -189,18 +236,17 @@ fn run_rungs_1_to_7(
     }
 }
 
-/// Builds a canonical `ZedProofArtifact` (`zed.proof`) witness hook ONLY for
-/// non-trivial Rung 8 `ProofKernel` certificates (`design/04-06 §4.3` item 1:
-/// routine instantaneous R1–R5 checks return `Ok(None)` and are never written
-/// to `zed.proof`).
-///
+/// Packages a verified Omega or written kernel witness for replay.
 /// # Errors
 /// Propagates [`ReplayError`] if artifact construction fails validation.
 pub fn build_witness_artifact(
     verdict: &DischargeVerdict,
     req: &DischargeRequest<'_>,
 ) -> Result<Option<ZedProofArtifact>, ReplayError> {
-    if !matches!(verdict.rung8_verified, Some(Ok(_))) || !verdict.is_proved() {
+    if !verdict.is_proved()
+        || !(matches!(verdict.rung8_verified, Some(Ok(_)))
+            || verdict.achieved_rung == Some(RungId::Rung2))
+    {
         return Ok(None);
     }
     let Some(term) = &verdict.witness_term else {

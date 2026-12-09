@@ -1,6 +1,8 @@
 //! Concrete missing-case witness types, public queries, and surface formatting
 //! (`R2-02` `union-narrow`).
 
+#![forbid(unsafe_code)]
+
 use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
 use zed_num::{Int, Rat};
@@ -306,6 +308,32 @@ enum FmtStep<'a> {
     FieldPrefix(SymId),
 }
 
+/// Scale a reduced fraction to an integer over a power of ten. A factor other
+/// than two or five in the denominator has no finite decimal spelling.
+fn rat_pattern(r: &Rat) -> Option<String> {
+    if r.is_integer() {
+        return Some(r.to_string());
+    }
+    let mut den = r.den();
+    let mut digits = r.num_ref().abs();
+    let mut places = 0;
+    while den != Int::one() {
+        let factor = den.gcd(&Int::from(10));
+        if factor == Int::one() {
+            return None;
+        }
+        den = den.div_euclid(&factor).ok()?;
+        digits = digits.mul(&Int::from(10).div_euclid(&factor).ok()?);
+        places += 1;
+    }
+    let text = digits.to_string();
+    let split = text.len().saturating_sub(places);
+    let sign = if r.num_ref().is_negative() { "-" } else { "" };
+    let whole = if split == 0 { "0" } else { &text[..split] };
+    let pad = "0".repeat(places.saturating_sub(text.len()));
+    Some(format!("{sign}{whole}.{pad}{}r", &text[split..]))
+}
+
 fn push_fmt_node<'a>(
     arena: &TypeArena,
     interner: &Interner,
@@ -323,13 +351,16 @@ fn push_fmt_node<'a>(
             let _ = write!(buf, "{n}");
         }
         TypeWitness::Rat(r) => {
-            let _ = write!(buf, "{r}");
+            buf.push_str(&rat_pattern(r).unwrap_or_else(|| "(is rat)".to_owned()));
         }
         TypeWitness::Float { kind, text } => {
             if text == "NaN" || text == "-inf" || text == "+inf" {
                 let _ = write!(buf, "(_ is {})", kind.name());
             } else {
                 buf.push_str(text);
+                if *kind != FloatKind::F64 {
+                    buf.push_str(kind.name());
+                }
             }
         }
         TypeWitness::Str(s) => {

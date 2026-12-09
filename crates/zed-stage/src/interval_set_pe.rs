@@ -48,7 +48,7 @@ enum StaticVal {
 
 struct FoldState<'a> {
     module: &'a ZirModule,
-    fn_sets: &'a FastHashMap<FuncId, Vec<ZirInterval>>,
+    fn_sets: FastHashMap<FuncId, Vec<ZirInterval>>,
     vals: Vec<Option<StaticVal>>,
     tests: FastHashMap<ValueId, (TestIntervalSetSpec, ValueId)>,
     rewrites: FastHashMap<NodeId, IntervalSetRewrite>,
@@ -56,10 +56,10 @@ struct FoldState<'a> {
 }
 
 impl<'a> FoldState<'a> {
-    fn new(module: &'a ZirModule, fn_sets: &'a FastHashMap<FuncId, Vec<ZirInterval>>) -> Self {
+    fn new(module: &'a ZirModule) -> Self {
         Self {
             module,
-            fn_sets,
+            fn_sets: FastHashMap::default(),
             vals: vec![None; module.values.len()],
             tests: FastHashMap::default(),
             rewrites: FastHashMap::default(),
@@ -78,8 +78,8 @@ impl<'a> FoldState<'a> {
 /// `x not in s` / `s.contains(x)` into static zero-allocation `TestIntervalSet`
 /// checks, pruning dead runtime `IntervalSet` construction nodes in `O(V + E)`.
 pub fn fold_static_interval_sets(mut module: ZirModule) -> Result<(ZirModule, usize), ZirError> {
-    let fn_sets = compute_static_fn_interval_sets(&module);
-    let mut st = FoldState::new(&module, &fn_sets);
+    let mut st = FoldState::new(&module);
+    compute_static_fn_interval_sets(&mut st);
     for (_, fdef) in module.funcs.iter_enumerated() {
         analyze_region_tree(&mut st, fdef.body);
     }
@@ -101,13 +101,13 @@ pub fn fold_static_interval_sets(mut module: ZirModule) -> Result<(ZirModule, us
     Ok((rebuilt, count))
 }
 
-fn compute_static_fn_interval_sets(module: &ZirModule) -> FastHashMap<FuncId, Vec<ZirInterval>> {
-    let mut fn_sets: FastHashMap<FuncId, Vec<ZirInterval>> = FastHashMap::default();
+fn compute_static_fn_interval_sets(st: &mut FoldState<'_>) {
+    let module = st.module;
     let max_rounds = module.funcs.len().clamp(1, 8);
     for _ in 0..max_rounds {
         let mut changed = false;
         for (fid, fdef) in module.funcs.iter_enumerated() {
-            if fn_sets.contains_key(&fid) {
+            if st.fn_sets.contains_key(&fid) {
                 continue;
             }
             let Some(reg) = module.regions.get(fdef.body) else {
@@ -119,10 +119,9 @@ fn compute_static_fn_interval_sets(module: &ZirModule) -> FastHashMap<FuncId, Ve
             {
                 continue;
             }
-            let mut st = FoldState::new(module, &fn_sets);
-            analyze_region_tree(&mut st, fdef.body);
-            if let Some(StaticVal::IntervalSet(ivs)) = st.vals[reg.results[0].index()].take() {
-                fn_sets.insert(fid, ivs);
+            analyze_region_tree(st, fdef.body);
+            if let Some(StaticVal::IntervalSet(ivs)) = &st.vals[reg.results[0].index()] {
+                st.fn_sets.insert(fid, ivs.clone());
                 changed = true;
             }
         }
@@ -130,7 +129,6 @@ fn compute_static_fn_interval_sets(module: &ZirModule) -> FastHashMap<FuncId, Ve
             break;
         }
     }
-    fn_sets
 }
 
 fn region_is_pure(module: &ZirModule, root: RegionId) -> bool {
@@ -382,6 +380,7 @@ fn eval_interval_set_contains(
         constant_time,
     };
     if let Some(StaticVal::Int(x)) = st.vals[ins[1].index()] {
+        st.tests.remove(&out);
         st.rewrite_const(nid, ConstVal::Bool(spec.eval_i64(x)));
     } else if matches!(st.module.edge_fact(ins[1]), Some(f) if f.ty == ZirType::Int) {
         st.tests.insert(out, (spec.clone(), ins[1]));
@@ -399,6 +398,7 @@ fn eval_interval_set_contains(
 fn eval_range_contains(st: &mut FoldState<'_>, nid: NodeId, ins: &[ValueId], out: ValueId) {
     if let Some(spec) = decode_test_interval_set_value(st.module, ins[0]) {
         if let Some(StaticVal::Int(x)) = st.vals[ins[1].index()] {
+            st.tests.remove(&out);
             st.rewrite_const(nid, ConstVal::Bool(spec.eval_i64(x)));
         } else {
             st.tests.insert(out, (spec, ins[1]));

@@ -365,6 +365,8 @@ pub struct CounterexampleWitness {
 /// Deterministic, zero-wall-clock configuration for [`crate::discharge::discharge_obligation`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DischargeConfig {
+    /// Deterministic bounds for certificate-producing integer elimination at rung 2.
+    pub omega_budget: crate::OmegaWorkBudget,
     /// Maximum finite-domain evaluation points for Rung 1 / Rung 6.
     pub max_eval_points: u64,
     /// Deterministic anti-blowup work ceiling `W` for Rung 2 polynomial expansion.
@@ -382,6 +384,7 @@ pub struct DischargeConfig {
 impl Default for DischargeConfig {
     fn default() -> Self {
         Self {
+            omega_budget: crate::OmegaWorkBudget::DEFAULT,
             max_eval_points: 4_096,
             expansion_work_bound: 16_384,
             prop_test_cases: 32,

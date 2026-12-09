@@ -21,7 +21,7 @@
   "sections": [
     {
       "heading": "One Uniform Four-Form Block Model",
-      "body": "Zed unifies code blocks and structural records under four clean forms checked identically across functions, branches, and loops: Form 0 (effect-only `{ print(x); }`), Form 1 (single bare expression `{ x * 2 }`), Form 2 (exposed-bindings record `{ local tmp = x + y; total = tmp; spread = x - y; }`), and Form 3 (`local`-masked helpers plus one bare return expression `{ local s = f(); s.total }`).",
+      "body": "Zed unifies code blocks and structural records under four clean forms checked identically across functions, branches, and loops: Form 0 (effect-only `{ m.stdout <- x; }`), Form 1 (single bare expression `{ x * 2 }`), Form 2 (exposed-bindings record `{ local tmp = x + y; total = tmp; spread = x - y; }`), and Form 3 (`local`-masked helpers plus one bare return expression `{ local s = f(); s.total }`).",
       "keyPoints": [
         "Form 2 eliminates boilerplate constructors: non-`local` bindings become the record's public fields directly.",
         "Single-binding record shorthand `{ total = 42 }` builds a one-field record without trailing punctuation.",

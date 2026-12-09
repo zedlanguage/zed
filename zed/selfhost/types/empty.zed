@@ -241,7 +241,9 @@ local engine_run_goal(eng: EmptyEngine, root: GoalNode) -> EngineRes = match sol
     };
     match res.fail {
       #some(r) -> #refusal(r),
-      #none -> {
+      #none -> if res.st.ctx.vals.len == 0 {
+        #refusal(refusal_compound_dnf_cross_product("missing solver answer"))
+      } else {
         (_, v) = work_pop_val(res.st.ctx);
         #ok(EngineOut(engine: res.st.eng, ans: v))
       },
@@ -280,14 +282,16 @@ local step_goal(s: RunState, goal: GoalNode | #outOfBounds) -> RunRes {
     #fnDisj(st) -> from_work(s, step_fn_disj(a, st, s.ctx)),
     #arrayPartition(st) -> from_work(s, step_array_partition(st, s.ctx)),
     #all((pending, memo)) -> #ok(step_combinator(s, true, pending, memo)),
-    #allCont((pending, memo)) -> #ok(step_combinator_cont(s, true, pending, memo)),
+    #allCont((pending, memo)) -> step_combinator_cont(s, true, pending, memo),
     #any((pending, memo)) -> #ok(step_combinator(s, false, pending, memo)),
-    #anyCont((pending, memo)) -> #ok(step_combinator_cont(s, false, pending, memo)),
+    #anyCont((pending, memo)) -> step_combinator_cont(s, false, pending, memo),
     #negate(inner) -> {
       c1 = work_push_node(s.ctx, #flipTop);
       #ok(RunState(eng: s.eng with { neg_depth = nd + 1 }, ctx: work_push_id(c1, inner)))
     },
-    #flipTop -> {
+    #flipTop -> if s.ctx.vals.len == 0 {
+      #refusal(refusal_compound_dnf_cross_product("missing solver answer"))
+    } else {
       (c1, v) = work_pop_val(s.ctx);
       #ok(RunState(eng: s.eng with { neg_depth = sat_dec(nd) }, ctx: work_push_val(c1, !v)))
     },
@@ -413,13 +417,20 @@ local step_combinator(s: RunState, is_all: bool, pending: [int], memo: OptMemo) 
 ///
 /// ## Returns
 /// Run state with the deciding answer pushed, or the next child scheduled.
-local step_combinator_cont(s: RunState, is_all: bool, pending: [int], memo: OptMemo) -> RunState {
+local step_combinator_cont(
+  s: RunState,
+  is_all: bool,
+  pending: [int],
+  memo: OptMemo,
+) -> RunRes = if s.ctx.vals.len == 0 {
+  #refusal(refusal_compound_dnf_cross_product("missing solver answer"))
+} else {
   (c1, res) = work_pop_val(s.ctx);
   if res != is_all {
     // A `false` under `All` or a `true` under `Any` decides the combinator.
-    RunState(eng: record_opt(s.eng, memo, res), ctx: work_push_val(c1, res))
-  } else { step_combinator(s with { ctx = c1 }, is_all, pending, memo) }
-}
+    #ok(RunState(eng: record_opt(s.eng, memo, res), ctx: work_push_val(c1, res)))
+  } else { #ok(step_combinator(s with { ctx = c1 }, is_all, pending, memo)) }
+};
 
 /// Records [val] under [memo] when a key is present.
 ///

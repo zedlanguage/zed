@@ -1,6 +1,8 @@
 //! Structured child-region (`Gamma`, `Lambda`, `Theta`, `ElseHandle`) rewrite
 //! methods and completion payloads for [`ResidualRewriter`].
 
+#![forbid(unsafe_code)]
+
 use zed_ds::Id;
 use zed_span::Span;
 use zed_zir::{
@@ -75,7 +77,30 @@ pub(crate) struct ElseFinish {
     span: Span,
 }
 
+impl RegionWork {
+    pub(crate) fn normal(src_region: RegionId, dst_region: RegionId, nodes: Vec<NodeId>) -> Self {
+        Self {
+            src_region,
+            dst_region,
+            nodes,
+            cursor: 0,
+            spliced: false,
+            spliced_params: Vec::new(),
+            splice_outputs: None,
+            return_span: None,
+        }
+    }
+}
+
 impl ResidualRewriter<'_> {
+    pub(crate) fn scope_predicate(&mut self, value: ValueId, truth: Option<bool>) {
+        if let Some(truth) = truth {
+            self.branch_truth.insert(value, truth);
+        } else {
+            self.branch_truth.remove(&value);
+        }
+    }
+
     pub(crate) fn finish_structured_item(&mut self, item: StructuredFinish) {
         match item {
             StructuredFinish::Gamma(g) => {
@@ -162,10 +187,12 @@ impl ResidualRewriter<'_> {
         let old_fwd = &old_ins[1..];
         let new_fwd = self.map_vals(old_fwd);
 
-        if br_ids.len() == 2
-            && let Some(ConstVal::Bool(b)) = self.val_const(old_pred)
-        {
-            let b = *b;
+        let binary = br_ids.len() == 2;
+        let known = match self.val_const(old_pred) {
+            Some(ConstVal::Bool(b)) => Some(*b),
+            _ => self.branch_truth.get(&old_pred).copied(),
+        };
+        if binary && let Some(b) = known {
             let taken_rid = br_ids[usize::from(b)];
             let dead_rid = br_ids[usize::from(!b)];
             self.splice_gamma_branch(rw, taken_rid, dead_rid, old_fwd, new_fwd, old_outs);
@@ -176,11 +203,19 @@ impl ResidualRewriter<'_> {
         let new_pred = self.map_val(old_pred);
         let mut new_branches = Vec::with_capacity(br_ids.len());
         let mut branch_frames = Vec::with_capacity(br_ids.len());
-        for &br_rid in &br_ids {
+        for (index, &br_rid) in br_ids.iter().enumerate() {
             let new_br = self.create_mapped_region(RegionKind::GammaBranch, br_rid, old_fwd, true);
             new_branches.push(new_br);
             let nodes = self.fold_cache.topo_vec(self.src, br_rid);
+            // Both tests select an arm from the same immutable SSA value.
+            // The equality holds for this arm and expires before its sibling.
+            if binary {
+                branch_frames.push(WorkItem::Predicate(old_pred, Some(index == 1)));
+            }
             branch_frames.push(WorkItem::Region(RegionWork::normal(br_rid, new_br, nodes)));
+            if binary {
+                branch_frames.push(WorkItem::Predicate(old_pred, None));
+            }
         }
         let parent = std::mem::replace(rw, empty_region_work());
         self.stack.push(WorkItem::Region(parent));

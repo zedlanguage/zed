@@ -57,11 +57,12 @@
       "description": "Form-0 effect blocks emit output through explicit port writes without ambient hidden state.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "writeLog(msg: Utf8String) {\n  print(msg);\n}\n\nmain() -> int = {\n  writeLog(\"zed: 3\");\n  3\n};",
+      "code": "writeLog(m: MainArgs, msg: Utf8String) {\n  m.stdout <- msg ++ \"\\n\";\n}\n\nmain(m: MainArgs) -> int = {\n  writeLog(m, \"zed: 3\");\n  3\n};",
+      "expectedStdout": "zed: 3\n",
       "expectedOutput": "int:3",
       "expectedTypes": [
-        "writeLog: (Utf8String) -> () [writesExternal]",
-        "main: () -> int"
+        "writeLog: (MainArgs, Utf8String) -> () [writesExternal]",
+        "main: (MainArgs) -> int"
       ]
     }
   ],

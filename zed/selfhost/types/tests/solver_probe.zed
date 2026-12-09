@@ -3,7 +3,7 @@
 //! Mirrors the public solver queries in `crates/zed-types/src/union.rs` and the driver test's Rust table.
 import intern.interner.{StringInterner, interner_intern, interner_new};
 
-import domains.core_rat.{rat_from_int};
+import domains.core_rat.{rat_from_int, rat_new};
 
 import types.arena_ctors.{
   arena_array,
@@ -404,6 +404,16 @@ string_witness(s: Utf8String) -> Utf8String = format_witness(
   interner_new(),
   witness_leaf(#str(s)),
 );
+
+/// Formats a fractional witness and a finite narrow float in a single result.
+numeric_witness(num: int, den: int) -> Utf8String {
+  r = rat_new(num, den) else #divByZero -> rat_from_int(0);
+  a = arena_new();
+  i = interner_new();
+  format_witness(a, i, witness_leaf(#rat(r)))
+    ++ "|"
+    ++ format_witness(a, i, witness_leaf(#float((#bf16, "1.5"))))
+}
 
 /// Reports any recursive constructor failure.
 table_status() -> Utf8String = match build_table().failure { #none -> "ok", e -> mu_error_display(e) };

@@ -2,6 +2,8 @@
 //! negative arity/parameter indexing for flat unions + handoff to
 //! `empty_fn_multi` for overloaded positive arrow intersections).
 
+#![forbid(unsafe_code)]
+
 use zed_hash::{FastHashMap, FastHashSet};
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
@@ -82,21 +84,21 @@ pub(crate) fn step_fn_disj(
     match phase {
         FnDisjPhase::StartPos => step_disj_start(arena, state, stack, vals),
         FnDisjPhase::AwaitFastRet { fast_idx } => {
-            if vals.pop().unwrap_or(false) {
+            if crate::empty::pop_answer(vals)? {
                 state.pos_idx += 1;
                 return step_disj_start(arena, state, stack, vals);
             }
-            step_disj_try_fast(arena, state, fast_idx + 1, stack, vals)
+            step_disj_try_fast(arena, state, fast_idx + 1, stack)
         }
         FnDisjPhase::AwaitSelfEmpty => {
-            if vals.pop().unwrap_or(false) {
+            if crate::empty::pop_answer(vals)? {
                 state.pos_idx += 1;
                 return step_disj_start(arena, state, stack, vals);
             }
             step_disj_try_fallback(arena, state, 0, stack, vals)
         }
         FnDisjPhase::AwaitFallbackNeg { neg_idx } => {
-            if vals.pop().unwrap_or(false) {
+            if crate::empty::pop_answer(vals)? {
                 state.pos_idx += 1;
                 return step_disj_start(arena, state, stack, vals);
             }
@@ -112,10 +114,26 @@ fn step_disj_start(
     vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
     if state.pos_idx < state.pos_arrows.len() {
-        return step_disj_try_fast(arena, state, 0, stack, vals);
+        return step_disj_try_fast(arena, state, 0, stack);
     }
     vals.push(true);
     Ok(())
+}
+
+fn positive_arrow<'a>(
+    arena: &'a TypeArena,
+    state: &FnDisjState,
+) -> Result<(&'a [TypeId], TypeId), TypeRefusal> {
+    match state
+        .pos_arrows
+        .get(state.pos_idx)
+        .and_then(|&id| arena.get(id))
+    {
+        Some(TypeNode::Fn { params, ret }) => Ok((params, *ret)),
+        _ => Err(TypeRefusal::compound_dnf_cross_product(
+            "invalid positive arrow",
+        )),
+    }
 }
 
 fn step_disj_try_fast(
@@ -123,36 +141,17 @@ fn step_disj_try_fast(
     mut state: FnDisjState,
     fast_idx: usize,
     stack: &mut Vec<EmptyGoal>,
-    vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
-    let p = state.pos_arrows[state.pos_idx];
-    let Some(TypeNode::Fn { params, ret }) = arena.get(p) else {
-        vals.push(true);
-        return Ok(());
-    };
-    if let Some(rets) = state.neg_by_params.get(params.as_ref())
+    let (params, ret) = positive_arrow(arena, &state)?;
+    if let Some(rets) = state.neg_by_params.get(params)
         && let Some(&r2) = rets.get(fast_idx)
     {
         state.phase = FnDisjPhase::AwaitFastRet { fast_idx };
         stack.push(EmptyGoal::FnDisj(Box::new(state)));
-        stack.push(EmptyGoal::Subtype(*ret, r2));
+        stack.push(EmptyGoal::Subtype(ret, r2));
         return Ok(());
     }
-    step_disj_self_empty(arena, state, stack, vals)
-}
-
-fn step_disj_self_empty(
-    arena: &TypeArena,
-    mut state: FnDisjState,
-    stack: &mut Vec<EmptyGoal>,
-    vals: &mut Vec<bool>,
-) -> Result<(), TypeRefusal> {
-    let p = state.pos_arrows[state.pos_idx];
-    let Some(TypeNode::Fn { params, ret }) = arena.get(p) else {
-        vals.push(true);
-        return Ok(());
-    };
-    let self_empty = arrow_self_empty_goal(params, *ret);
+    let self_empty = arrow_self_empty_goal(params, ret);
     state.phase = FnDisjPhase::AwaitSelfEmpty;
     stack.push(EmptyGoal::FnDisj(Box::new(state)));
     stack.push(self_empty);
@@ -166,11 +165,7 @@ fn step_disj_try_fallback(
     stack: &mut Vec<EmptyGoal>,
     vals: &mut Vec<bool>,
 ) -> Result<(), TypeRefusal> {
-    let p = state.pos_arrows[state.pos_idx];
-    let Some(TypeNode::Fn { params, ret }) = arena.get(p) else {
-        vals.push(true);
-        return Ok(());
-    };
+    let (params, ret) = positive_arrow(arena, &state)?;
     let neg_k = state
         .neg_by_arity
         .get(&params.len())
@@ -180,9 +175,9 @@ fn step_disj_try_fallback(
             params: q_params,
             ret: r2,
         }) = arena.get(n)
-            && q_params.as_ref() != params.as_ref()
+            && q_params.as_ref() != params
         {
-            let goal = arrow_sub_goal(params, *ret, q_params, *r2);
+            let goal = arrow_sub_goal(params, ret, q_params, *r2);
             state.phase = FnDisjPhase::AwaitFallbackNeg { neg_idx };
             stack.push(EmptyGoal::FnDisj(Box::new(state)));
             stack.push(goal);
@@ -423,4 +418,25 @@ pub(crate) fn params_covered_by_union(
         coords,
         boxes,
     )))
+}
+
+#[cfg(test)]
+mod invariant_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_arrow_does_not_prove_emptiness() {
+        let arena = TypeArena::new();
+        let state = FnDisjState {
+            pos_arrows: vec![arena.bool_ty],
+            neg_by_arity: FastHashMap::default(),
+            neg_by_params: FastHashMap::default(),
+            pos_idx: 0,
+            phase: FnDisjPhase::StartPos,
+        };
+        let mut vals = Vec::new();
+        let err = step_fn_disj(&arena, state, &mut Vec::new(), &mut vals).unwrap_err();
+        assert_eq!(err.reason, "invalid positive arrow");
+        assert!(vals.is_empty());
+    }
 }

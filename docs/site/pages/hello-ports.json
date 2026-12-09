@@ -31,11 +31,12 @@
       "description": "Separates external port output inside a Form-0 `writesExternal` function from pure computation.",
       "mode": "executable",
       "parityCheck": false,
-      "code": "emitLine(msg: Utf8String) {\n  print(msg);\n}\n\nmain() -> int = {\n  emitLine(\"Hello, Zed!\");\n  emitLine(\"Ports are explicit.\");\n  2\n};",
+      "code": "emitLines(m: MainArgs, first: Utf8String, second: Utf8String) {\n  m.stdout <- first ++ \"\\n\";\n  m.stdout <- second ++ \"\\n\";\n}\n\nmain(m: MainArgs) -> int = {\n  emitLines(m, \"Hello, Zed!\", \"Ports are explicit.\");\n  2\n};",
+      "expectedStdout": "Hello, Zed!\nPorts are explicit.\n",
       "expectedOutput": "int:2",
       "expectedTypes": [
-        "emitLine: (Utf8String) -> () [writesExternal]",
-        "main: () -> int"
+        "emitLines: (MainArgs, Utf8String, Utf8String) -> () [writesExternal]",
+        "main: (MainArgs) -> int"
       ]
     },
     {
@@ -55,10 +56,11 @@
     {
       "id": "ports-try-interpolation",
       "title": "Emit a locally bound label via a Form-0 helper",
-      "prompt": "Try binding `local label = \"Zed ready\"` in a Form-3 block and passing it to `emitLine(label)` before returning `1`.",
+      "prompt": "Try binding `local label = \"Zed ready\"` in a Form-3 block and passing it to `emitLine(m, label)` before returning `1`.",
       "hint": "Form-0 functions propagate `writesExternal` transitively across callers.",
       "mode": "executable",
-      "tryCode": "emitLine(msg: Utf8String) {\n  print(msg);\n}\n\nmain() -> int = {\n  local label = \"Zed ready\";\n  emitLine(label);\n  1\n};",
+      "tryCode": "emitLine(m: MainArgs, msg: Utf8String) {\n  m.stdout <- msg ++ \"\\n\";\n}\n\nmain(m: MainArgs) -> int = {\n  local label = \"Zed ready\";\n  emitLine(m, label);\n  1\n};",
+      "expectedStdout": "Zed ready\n",
       "expectedOutput": "int:1"
     },
     {

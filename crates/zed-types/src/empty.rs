@@ -2,6 +2,8 @@
 //! explicit worklist stack (zero native recursion, zero `async` trampolines,
 //! zero global caches).
 
+#![forbid(unsafe_code)]
+
 use zed_num::Int;
 
 use crate::arena::{TypeArena, TypeId};
@@ -155,7 +157,7 @@ impl<'a> EmptyEngine<'a> {
         while let Some(goal) = stack.pop() {
             self.step_goal(goal, &mut stack, &mut vals)?;
         }
-        Ok(vals.pop().unwrap_or(false))
+        pop_answer(&mut vals)
     }
 
     fn step_goal(
@@ -220,20 +222,11 @@ impl<'a> EmptyEngine<'a> {
             }
             EmptyGoal::FlipTop => {
                 self.neg_depth = self.neg_depth.saturating_sub(1);
-                let v = vals.pop().unwrap_or(false);
+                let v = pop_answer(vals)?;
                 vals.push(!v);
                 Ok(())
             }
-            EmptyGoal::ConservativeFalse(reason) => {
-                if self.neg_depth > 0 {
-                    return Err(TypeRefusal::compound_dnf_cross_product(format!(
-                        "{reason} cannot be negated without complete disjunction splitting"
-                    )));
-                }
-                self.saw_conservative = true;
-                vals.push(false);
-                Ok(())
-            }
+            EmptyGoal::ConservativeFalse(reason) => self.conservative_false(reason, vals),
             EmptyGoal::RecordMemo(key) => {
                 if let Some(&v) = vals.last() {
                     self.record_memo(key, v);
@@ -260,8 +253,34 @@ impl<'a> EmptyEngine<'a> {
                 self.coind.fn_depth = self.coind.fn_depth.saturating_sub(1);
                 Ok(())
             }
-            _ => Ok(()),
+            EmptyGoal::EmptyType(_)
+            | EmptyGoal::Subtype(..)
+            | EmptyGoal::ConjDiff { .. }
+            | EmptyGoal::IntSubBound { .. }
+            | EmptyGoal::Dnf(_)
+            | EmptyGoal::Payload(_)
+            | EmptyGoal::TupleWork(_)
+            | EmptyGoal::FnWork(_)
+            | EmptyGoal::FnDisj(_)
+            | EmptyGoal::ArrayPartition(_) => Err(TypeRefusal::compound_dnf_cross_product(
+                "data goal routed to control dispatcher",
+            )),
         }
+    }
+
+    fn conservative_false(
+        &mut self,
+        reason: &str,
+        vals: &mut Vec<bool>,
+    ) -> Result<(), TypeRefusal> {
+        if self.neg_depth > 0 {
+            return Err(TypeRefusal::compound_dnf_cross_product(format!(
+                "{reason} cannot be negated without complete disjunction splitting"
+            )));
+        }
+        self.saw_conservative = true;
+        vals.push(false);
+        Ok(())
     }
 
     fn step_combinator(
@@ -294,7 +313,7 @@ impl<'a> EmptyEngine<'a> {
         stack: &mut Vec<EmptyGoal>,
         vals: &mut Vec<bool>,
     ) -> Result<(), TypeRefusal> {
-        let res = vals.pop().unwrap_or(false);
+        let res = pop_answer(vals)?;
         if res != is_all {
             self.record_opt(memo, res);
             vals.push(res);
@@ -389,6 +408,11 @@ impl<'a> EmptyEngine<'a> {
     }
 }
 
+pub(crate) fn pop_answer(vals: &mut Vec<bool>) -> Result<bool, TypeRefusal> {
+    vals.pop()
+        .ok_or_else(|| TypeRefusal::compound_dnf_cross_product("missing solver answer"))
+}
+
 /// One-shot emptiness check `is_empty(ty)`.
 pub fn is_empty(arena: &TypeArena, ty: TypeId) -> Result<bool, TypeRefusal> {
     EmptyEngine::new(arena).is_empty(ty)
@@ -436,6 +460,39 @@ fn collect_compound_checks(
                 }
             }
             Ok(true)
+        }
+    }
+}
+
+#[cfg(test)]
+mod invariant_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_goals_refuse_without_supplying_an_answer() {
+        let arena = TypeArena::new();
+        let mut engine = EmptyEngine::new(&arena);
+        assert!(
+            engine
+                .step_control_goal(
+                    EmptyGoal::EmptyType(arena.any),
+                    &mut Vec::new(),
+                    &mut Vec::new()
+                )
+                .is_err()
+        );
+        for goal in [
+            EmptyGoal::FlipTop,
+            EmptyGoal::LeaveGuard,
+            EmptyGoal::AnyCont {
+                pending: Vec::new(),
+                memo: None,
+            },
+        ] {
+            assert_eq!(
+                engine.run_goal(goal).unwrap_err().reason,
+                "missing solver answer"
+            );
         }
     }
 }

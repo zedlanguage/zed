@@ -2,6 +2,8 @@
 //! component projection, incremental `MatchTracker`, Maranget single-or-expansion,
 //! and concrete witness synthesis across all carriers (`R2-02` `union-narrow`).
 
+#![forbid(unsafe_code)]
+
 use zed_domains::{
     Congruence, FloatInterval16, FloatInterval32, FloatInterval64, FloatIntervalBf16, IntDomain,
     Interval,
@@ -398,9 +400,9 @@ fn witness_synthesis_covers_all_carriers_tuples_records_and_congruences() {
     let wnan = find_witness(&mut arena, &interner, nan_ty)
         .unwrap()
         .unwrap();
-    assert_eq!(format_witness(&arena, &interner, &wf16), "1.0");
-    assert_eq!(format_witness(&arena, &interner, &wbf16), "-1.0");
-    assert_eq!(format_witness(&arena, &interner, &wf32), "2.5");
+    assert_eq!(format_witness(&arena, &interner, &wf16), "1.0f16");
+    assert_eq!(format_witness(&arena, &interner, &wbf16), "-1.0bf16");
+    assert_eq!(format_witness(&arena, &interner, &wf32), "2.5f32");
     assert_eq!(format_witness(&arena, &interner, &wnan), "(_ is f64)");
 
     // 3. Integer congruence diff: even ints minus 0 -> 2 or -2.

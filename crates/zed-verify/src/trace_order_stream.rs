@@ -33,10 +33,19 @@ pub(crate) const fn stage_positive_delay(kind: &StreamStageKind) -> Option<u32> 
     }
 }
 
+const MAX_WAVE_SCOPE_DEPTH: u16 = 64;
+
 fn verify_single_stream_plan(plan_index: usize, plan: &StreamPlan) -> Result<(), TraceOrderError> {
     let n = plan.stages.len();
     let mut has_back_edge = false;
     for (idx, stage) in plan.stages.iter().enumerate() {
+        if stage.scope.0 > MAX_WAVE_SCOPE_DEPTH {
+            return Err(TraceOrderError::InvalidStreamScope {
+                plan_index,
+                stage: stage.id.0,
+                detail: "wave scope depth exceeds 64",
+            });
+        }
         if stage.id.index() != idx {
             return Err(TraceOrderError::InvalidStreamScope {
                 plan_index,
@@ -165,7 +174,7 @@ fn check_stage_invariants(
     let sid = stage.id.0;
     match &stage.kind {
         StreamStageKind::Map { op, .. } | StreamStageKind::FlatMap { op, .. } => {
-            check_map_op_invariant(plan_index, sid, *op, stage.effect.is_impure())?;
+            check_map_op_invariant(plan_index, sid, *op, stage.effect)?;
         }
         StreamStageKind::Arrangement {
             key_extractor,
@@ -240,7 +249,7 @@ fn check_map_op_invariant(
     plan_index: usize,
     stage: u32,
     op: StreamMapOp,
-    is_impure: bool,
+    effect: StreamEffect,
 ) -> Result<(), TraceOrderError> {
     if let StreamMapOp::KeyMod { modulus } = op
         && modulus <= 0
@@ -251,11 +260,13 @@ fn check_map_op_invariant(
             detail: "KeyMod modulus must be >= 1",
         });
     }
-    if matches!(op, StreamMapOp::ExternalPort { .. }) && !is_impure {
+    if let StreamMapOp::ExternalPort { port_id } = op
+        && effect != (StreamEffect::Impure { port_id })
+    {
         return Err(TraceOrderError::InvalidStreamScope {
             plan_index,
             stage,
-            detail: "ExternalPort map requires StreamEffect::Impure",
+            detail: "ExternalPort map requires matching StreamEffect::Impure port",
         });
     }
     Ok(())
@@ -285,7 +296,7 @@ fn check_fused_stage_invariant(
             });
         }
         if let FusedChainStep::Map { op, .. } = step {
-            check_map_op_invariant(plan_index, sid, *op, false)?;
+            check_map_op_invariant(plan_index, sid, *op, step.effect())?;
         }
         if step.effect().may_fail() {
             if active_may_fail.is_some() {

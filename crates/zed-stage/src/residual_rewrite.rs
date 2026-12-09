@@ -3,6 +3,8 @@
 //! `Gamma` branches, defining-region `StageTag::Pruned` attribution, and
 //! preserved remap/keypath metadata.
 
+#![forbid(unsafe_code)]
+
 use zed_ds::{DenseMap, Id};
 use zed_hash::FastHashMap;
 use zed_intern::Interner;
@@ -35,22 +37,8 @@ pub(crate) struct RegionWork {
     pub(crate) return_span: Option<Span>,
 }
 
-impl RegionWork {
-    pub(crate) fn normal(src_region: RegionId, dst_region: RegionId, nodes: Vec<NodeId>) -> Self {
-        Self {
-            src_region,
-            dst_region,
-            nodes,
-            cursor: 0,
-            spliced: false,
-            spliced_params: Vec::new(),
-            splice_outputs: None,
-            return_span: None,
-        }
-    }
-}
-
 pub(crate) enum WorkItem {
+    Predicate(ValueId, Option<bool>),
     Region(RegionWork),
     Finish(StructuredFinish),
 }
@@ -73,6 +61,7 @@ pub(crate) struct ResidualRewriter<'a> {
     pub(crate) func_new_bodies: Vec<RegionId>,
     pub(crate) val_map: Vec<Option<ValueId>>,
     pub(crate) node_map: Vec<Option<NodeId>>,
+    pub(crate) branch_truth: FastHashMap<ValueId, bool>,
     pub(crate) val_consts: FastHashMap<ValueId, ConstRef>,
     pub(crate) side_table: DenseMap<ValueId, StageTag>,
     pub(crate) folded_values: usize,
@@ -114,6 +103,7 @@ pub(crate) fn rewrite_residual_module_with_impure(
         func_new_bodies: Vec::with_capacity(pre_spec.funcs.len()),
         val_map: vec![None; pre_spec.values.len()],
         node_map: vec![None; pre_spec.nodes.len()],
+        branch_truth: FastHashMap::default(),
         val_consts: FastHashMap::default(),
         side_table,
         folded_values: 0,
@@ -238,6 +228,7 @@ impl ResidualRewriter<'_> {
     fn drain_work_stack(&mut self) {
         while let Some(item) = self.stack.pop() {
             match item {
+                WorkItem::Predicate(value, truth) => self.scope_predicate(value, truth),
                 WorkItem::Region(mut rw) => {
                     if rw.cursor < rw.nodes.len() {
                         let nid = rw.nodes[rw.cursor];

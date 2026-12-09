@@ -20,7 +20,7 @@
       "heading": "Immutable Single Assignment & Clean Nested Shadowing",
       "body": "Bindings in Zed are immutable single assignments. Within the same block scope, each identifier binds once; nested blocks may cleanly shadow outer names without mutating the outer binding.",
       "keyPoints": [
-        "Form 0: effect-only `{ print(v); }` returning `()` (empty `{}` in value position fails with `E_EMPTY_BLOCK_VALUE`).",
+        "Form 0: effect-only `{ m.stdout <- v; }` returning `()` (empty `{}` in value position fails with `E_EMPTY_BLOCK_VALUE`).",
         "Form 1: single bare expression `{ x * 2 }` or `{ x * 2; }` (two bare expressions fail with `E_MULTIPLE_BARE_EXPRESSIONS`).",
         "Form 2: exposed-bindings record `{ local t = x + 1; a = t; b = t * 2; }` or shorthand `{ a = 42 }`.",
         "Form 3: `local`-masked helpers + single bare return expression `{ local y = x + 1; y * 2 }`."

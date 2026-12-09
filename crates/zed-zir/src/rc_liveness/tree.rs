@@ -1,6 +1,8 @@
 //! Binary-lifting region hierarchy and Euler-tour capture index for `O(E log D)`
 //! outer-reference liveness (`PB10 P1-1`).
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 
 use zed_ds::{BitSet, DenseMap, Id};
@@ -102,8 +104,9 @@ impl RegionTreeIndex {
         RegionId(u32::try_from(cur).unwrap_or(u32::MAX))
     }
 
-    /// Maps each direct child region of `rid` to the sorted, deduplicated subset of
-    /// `tracked` outer values used inside that child's subtree in `O(|tracked| * log D + uses)`.
+    /// Maps each direct child of `rid` to the sorted, deduplicated tracked values
+    /// used in its subtree. For each value, the first hit in a child skips to
+    /// the end of that child's Euler interval in the sorted use list.
     pub(crate) fn collect_child_uses_for_tracked(
         &self,
         rid: RegionId,
@@ -128,6 +131,10 @@ impl RegionTreeIndex {
                 if u != rid {
                     let child = self.lift_to_depth(u, child_depth);
                     out.entry(child).or_default().push(vid);
+                    let c_out = self.tout_of(child);
+                    let next = uses.partition_point(|&(t2, _)| t2 < c_out);
+                    pos = next.max(pos + 1);
+                    continue;
                 }
                 pos += 1;
             }

@@ -27,7 +27,7 @@ use zed_zir::{
 };
 
 use self::crypto::DerivedCryptosafe;
-use self::spec::verify_speculative_arms;
+use self::spec::{verify_cancellable_arms, verify_speculative_arms};
 
 /// Independent caller-supplied `@cryptosafe` / `#secret` verification policy
 /// enforced even when untrusted attached [`ParForkPlan::cryptosafe`] is `false`.
@@ -134,7 +134,7 @@ pub fn verify_par_fork_module_with_policy(
 ) -> Result<ParForkVerifyReport, ParForkVerifyError> {
     let mut report = ParForkVerifyReport::default();
     let plan_by_node = index_par_fork_plans(module)?;
-    let rank_by_val = build_rank_map(module);
+    let rank_by_val = build_rank_map(module)?;
     let derived_cs = DerivedCryptosafe::compute(module, policy);
     for (nid, node) in module.nodes.iter_enumerated() {
         match node.kind {
@@ -200,12 +200,18 @@ pub fn verify_par_fork_module_with_policy(
     Ok(report)
 }
 
-fn build_rank_map(module: &ZirModule) -> DenseMap<ValueId, VersionRank> {
+fn build_rank_map(module: &ZirModule) -> Result<DenseMap<ValueId, VersionRank>, ZirError> {
     let mut map = DenseMap::with_capacity(module.ddg_ranks.len());
     for entry in &module.ddg_ranks {
+        if module.values.get(entry.value).is_none() {
+            return Err(ZirError::ValueOutOfBounds {
+                value: entry.value,
+                count: module.values.len(),
+            });
+        }
         map.insert(entry.value, entry.version_rank);
     }
-    map
+    Ok(map)
 }
 
 fn verify_par_fork_node(
@@ -250,6 +256,10 @@ fn verify_par_fork_node(
     if matches!(join_mode, JoinMode::SpeculativeSelect) {
         report.speculative_select_count += 1;
         verify_speculative_arms(module, nid, spec_arm_mask, branches)?;
+    } else if fork_mode != ForkMode::Inline
+        && matches!(join_mode, JoinMode::CancelOnFalse | JoinMode::CancelOnTrue)
+    {
+        verify_cancellable_arms(module, nid, br_ids)?;
     }
     Ok(())
 }
@@ -260,6 +270,12 @@ fn index_par_fork_plans(
     let mut map: DenseMap<NodeId, &ParForkPlan> =
         DenseMap::with_capacity(module.par_fork_plans.len());
     for plan in &module.par_fork_plans {
+        if module.nodes.get(plan.node).is_none() {
+            return Err(ParForkVerifyError::PlanLinkage {
+                node: plan.node,
+                reason: "ParForkPlan node out of range",
+            });
+        }
         if map.get(plan.node).is_some() {
             return Err(ParForkVerifyError::PlanLinkage {
                 node: plan.node,
