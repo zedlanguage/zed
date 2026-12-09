@@ -279,7 +279,52 @@ fn r6_facet_wire_pmu_scaling_check_unit_taint_cryptosafe() -> TestRes {
             black_box((typed, interner, parsed, resolved))
         },
     )?;
-    report(&nested, BytesExpectation::MustAllocate)
+    report(&nested, BytesExpectation::MustAllocate)?;
+
+    // 4c. Multi-branch `with { ... }` struct-update chain under real taint (8 -> 64):
+    // exact De Morgan prefix-set intersection collapses the `2^F` subset powerset to O(N).
+    let with_chain = check_scaling_fresh(
+        "r6_facet_wire_taint_with_branch_demorgan_8_to_64",
+        8,
+        3,
+        |n| parse_resolve(&with_branch_taint_src(n)),
+        |(mut interner, parsed, resolved)| {
+            let typed = check_unit(
+                &parsed.arena,
+                &parsed.top_decls,
+                &resolved,
+                &mut interner,
+                None,
+            );
+            black_box((typed, interner, parsed, resolved))
+        },
+    )?;
+    report(&with_chain, BytesExpectation::MustAllocate)
+}
+
+fn with_branch_taint_src(steps: usize) -> String {
+    let mut s = String::from(
+        "struct St { f0: int, f1: int, f2: int, f3: int, f4: int, f5: int, f6: int, f7: int, cb: (Utf8String) -> Utf8String }\n\
+         id_s(x: Utf8String) -> Utf8String = x;\n\
+         step(st: St, k: int) -> St = if k == 0 { st with { f0 = st.f0 + 1 } } else { st with { f1 = st.f1 + 1 } };\n",
+    );
+    for i in 0..steps {
+        let f_a = i % 8;
+        let f_b = (i + 1) % 8;
+        let _ = writeln!(
+            s,
+            "b_{i}(st: St, flag: bool, u: Utf8String with taint(#untrusted)) -> St = {{\n\
+             local s1 = if flag {{ st with {{ f{f_a} = {i} }} }} else {{ st with {{ f{f_b} = {i} }} }};\n\
+             local _ = (s1.cb)(u);\n\
+             s1\n\
+             }};"
+        );
+    }
+    let _ = writeln!(
+        s,
+        "driver(u: Utf8String with taint(#untrusted)) -> St = b_0(St(f0: 0, f1: 0, f2: 0, f3: 0, f4: 0, f5: 0, f6: 0, f7: 0, cb: id_s), true, u);"
+    );
+    s
 }
 
 #[test]

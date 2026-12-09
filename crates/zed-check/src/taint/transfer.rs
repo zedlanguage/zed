@@ -242,7 +242,7 @@ pub(super) fn extract_secret_subset(set: TaintSet, lattice: &TaintLattice) -> Ta
 /// Classifies direct external port reads as `#untrusted` taint sources
 /// (`design/04-04 §6.1(1)`: every value read from an external port carries `#untrusted`).
 #[must_use]
-pub(super) fn direct_external_source_taint(
+pub(crate) fn direct_external_source_taint(
     ast: &AstArena,
     resolved: &ResolvedUnit,
     effects: &EffectTable,

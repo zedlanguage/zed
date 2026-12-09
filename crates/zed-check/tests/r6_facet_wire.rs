@@ -547,3 +547,60 @@ fn r6_facet_wire_elab_refuses_unchecked_unit_to() {
         .is_err()
     );
 }
+
+#[test]
+fn r6_facet_wire_taint_demorgan_with_branch_intersection_and_prescan() {
+    // Exact De Morgan intersection (`E1 ∩ E2`) across `with { ... }` branches:
+    // `.a` overwritten only in branch 1 -> still flows from `h`;
+    // `.b` overwritten only in branch 2 -> still flows from `h`;
+    // `.c` overwritten in BOTH branches -> excluded;
+    // `.sub` overwritten wholly in branch 1 (`[sub]`) and `.sub.y` in branch 2 (`[sub, y]`)
+    // -> `[sub, y]` excluded while `[sub, z]` still flows!
+    let base = "\
+struct Inner { y: (Utf8String) -> Utf8String, z: (Utf8String) -> Utf8String }
+struct H {
+    a: (Utf8String) -> Utf8String,
+    b: (Utf8String) -> Utf8String,
+    c: (Utf8String) -> Utf8String,
+    sub: Inner,
+}
+pure_id(x: Utf8String) -> Utf8String = x;
+sqlQuery(s: Utf8String) -> Utf8String = s;
+pick(h: H, flag: bool) -> H = if flag {
+    h with { a = pure_id, c = pure_id, sub = Inner(y: pure_id, z: pure_id) }
+} else {
+    h with { b = pure_id, c = pure_id, sub.y = pure_id }
+};
+mk() -> H = H(a: sqlQuery, b: sqlQuery, c: sqlQuery, sub: Inner(y: sqlQuery, z: sqlQuery));
+";
+    let bad_a = format!(
+        "{base}f(u: Utf8String with taint(#untrusted), g: bool) -> Utf8String = (pick(mk(), g).a)(u);"
+    );
+    assert!(has(&codes(&bad_a), "E_TAINT_SINK_VIOLATION"));
+    let bad_b = format!(
+        "{base}f(u: Utf8String with taint(#untrusted), g: bool) -> Utf8String = (pick(mk(), g).b)(u);"
+    );
+    assert!(has(&codes(&bad_b), "E_TAINT_SINK_VIOLATION"));
+    let ok_c = format!(
+        "{base}f(u: Utf8String with taint(#untrusted), g: bool) -> Utf8String = (pick(mk(), g).c)(u);"
+    );
+    assert!(!has(&codes(&ok_c), "E_TAINT_SINK_VIOLATION"));
+    let ok_sub_y = format!(
+        "{base}f(u: Utf8String with taint(#untrusted), g: bool) -> Utf8String = (pick(mk(), g).sub.y)(u);"
+    );
+    assert!(!has(&codes(&ok_sub_y), "E_TAINT_SINK_VIOLATION"));
+    let bad_sub_z = format!(
+        "{base}f(u: Utf8String with taint(#untrusted), g: bool) -> Utf8String = (pick(mk(), g).sub.z)(u);"
+    );
+    assert!(has(&codes(&bad_sub_z), "E_TAINT_SINK_VIOLATION"));
+
+    // Prescan triggers on `@foreign`, `with inStream`, and `readFile`, and stays clean on pure units.
+    let foreign = "sqlQuery(s: Utf8String) -> Utf8String = s;\n@foreign\next: (int) -> Utf8String;\nmain() -> Utf8String = sqlQuery(ext(1));\n";
+    assert!(has(&codes(foreign), "E_TAINT_SINK_VIOLATION"));
+    let read_f = "sqlQuery(s: Utf8String) -> Utf8String = s;\nmain() -> Utf8String = sqlQuery(readFile(\"a.txt\"));\n";
+    assert!(has(&codes(read_f), "E_TAINT_SINK_VIOLATION"));
+    let instream = "sqlQuery(s: Utf8String) -> Utf8String = s;\nmain() -> Utf8String = { local p = \"x\" with inStream(); sqlQuery(p) };\n";
+    assert!(has(&codes(instream), "E_TAINT_SINK_VIOLATION"));
+    let pure_ok = "add(x: int, y: int) -> int = x + y;\n";
+    assert!(codes(pure_ok).is_empty());
+}

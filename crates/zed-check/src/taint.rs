@@ -61,6 +61,7 @@ pub use self::sinks::{
     SanitizerAuditEntry, TaintConfig, TaintSinkKind, TaintSinkRule, TaintViolation,
     TaintViolationKind, check_taint_without_rejected,
 };
+pub(crate) use self::transfer::direct_external_source_taint;
 
 /// Permanent diagnostic code emitted when tainted data reaches a clean-only sink.
 pub const E_TAINT_SINK_VIOLATION: &str = "E_TAINT_SINK_VIOLATION";
@@ -395,10 +396,72 @@ fn merge_u32s(dst: &mut Vec<u32>, src: &[u32]) -> bool {
     dst.len() != before
 }
 
-fn merge_unique<T: PartialEq + Clone>(dst: &mut Vec<T>, src: &[T]) -> bool {
+use self::param_flow::{FnParamRetFlow, ParamFlowRef};
+use self::path_map::add_excluded_path;
+
+/// Lattice-mergeable item stored in taint flow vectors and [`IndexedPathMap`].
+trait FlowItem: PartialEq + Clone {
+    fn try_merge_into(&mut self, incoming: &Self) -> Option<bool> {
+        if self == incoming { Some(false) } else { None }
+    }
+}
+
+impl FlowItem for String {}
+impl FlowItem for u32 {}
+impl FlowItem for self::env_arena::ClosureBinding {}
+
+impl FlowItem for ParamFlowRef {
+    fn try_merge_into(&mut self, incoming: &Self) -> Option<bool> {
+        let same = self.owner_nid == incoming.owner_nid
+            && self.param_idx == incoming.param_idx
+            && self.src_path == incoming.src_path;
+        same.then(|| merge_excluded(&mut self.excluded_paths, &incoming.excluded_paths))
+    }
+}
+
+impl FlowItem for FnParamRetFlow {
+    fn try_merge_into(&mut self, incoming: &Self) -> Option<bool> {
+        let same = self.dst_path == incoming.dst_path
+            && self.param_idx == incoming.param_idx
+            && self.src_path == incoming.src_path;
+        same.then(|| merge_excluded(&mut self.excluded_paths, &incoming.excluded_paths))
+    }
+}
+
+fn merge_excluded(dst: &mut Vec<Vec<SymId>>, other: &[Vec<SymId>]) -> bool {
+    let next = intersect_excluded_paths(dst, other);
+    if next != *dst {
+        *dst = next;
+        true
+    } else {
+        false
+    }
+}
+
+fn intersect_excluded_paths(a: &[Vec<SymId>], b: &[Vec<SymId>]) -> Vec<Vec<SymId>> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for e1 in a {
+        if b.iter().any(|e2| e1.starts_with(e2)) {
+            add_excluded_path(&mut out, e1);
+        }
+    }
+    for e2 in b {
+        if a.iter().any(|e1| e2.starts_with(e1)) {
+            add_excluded_path(&mut out, e2);
+        }
+    }
+    out
+}
+
+fn merge_unique<T: FlowItem>(dst: &mut Vec<T>, src: &[T]) -> bool {
     let mut changed = false;
     for item in src {
-        if !dst.contains(item) {
+        if let Some(c) = dst.iter_mut().find_map(|cur| cur.try_merge_into(item)) {
+            changed |= c;
+        } else {
             dst.push(item.clone());
             changed = true;
         }

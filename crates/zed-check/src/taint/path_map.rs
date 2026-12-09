@@ -8,9 +8,9 @@ use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_syntax::ast::{DeclId, ExprId};
 
-use super::merge_unique;
 use super::param_flow::{project_param_refs_field, project_param_refs_path};
 use super::sink_nested::ExprFlowVal;
+use super::{FlowItem, merge_unique};
 
 pub(super) enum FlowWork {
     Visit(ExprId),
@@ -176,7 +176,7 @@ impl<T> IndexedPathMap<T> {
     }
 }
 
-impl<T: PartialEq + Clone> IndexedPathMap<T> {
+impl<T: FlowItem> IndexedPathMap<T> {
     pub(super) fn merge_one(&mut self, path: &[SymId], vals: &[T]) -> bool {
         if vals.is_empty() {
             return false;
@@ -238,6 +238,7 @@ pub(super) fn add_excluded_path(dst: &mut Vec<Vec<SymId>>, path: &[SymId]) {
     }
     dst.retain(|existing| !existing.starts_with(path));
     dst.push(path.to_vec());
+    dst.sort();
 }
 
 pub(super) fn project_excluded_paths(
@@ -374,7 +375,7 @@ pub(super) fn project_flow_by_path(flow: &ExprFlowVal, path: &[SymId]) -> ExprFl
     out
 }
 
-pub(super) fn project_entries_by_path<T: PartialEq + Clone>(
+pub(super) fn project_entries_by_path<T: FlowItem>(
     src: &IndexedPathMap<T>,
     path: &[SymId],
     direct_out: &mut Vec<T>,

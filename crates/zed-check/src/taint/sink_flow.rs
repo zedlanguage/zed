@@ -25,7 +25,7 @@ use super::path_map::{IndexedPathMap, project_flow_by_path};
 use super::sink_nested::{ExprFlowVal, PatFlowBind, PathFnMap, PathSinkMap};
 use super::sinks::TaintViolation;
 use super::transfer::TaintVal;
-use super::{merge_strings, merge_u32s, merge_unique};
+use super::{FlowItem, merge_strings, merge_u32s, merge_unique};
 
 impl ExprFlowVal {
     pub(super) fn is_empty(&self) -> bool {
@@ -67,7 +67,7 @@ impl ExprFlowVal {
     }
 }
 
-fn attach_subpaths<T: PartialEq + Clone>(
+fn attach_subpaths<T: FlowItem>(
     dst: &mut IndexedPathMap<T>,
     prefix: &[SymId],
     src: &IndexedPathMap<T>,

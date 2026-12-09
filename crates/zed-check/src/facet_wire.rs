@@ -29,8 +29,11 @@ use zed_resolve::ResolvedUnit;
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Type, TypeId};
 
+use crate::effects::EffectTable;
 use crate::env::TypedUnit;
-use crate::taint::{check_typed_unit_taint, publish_taint_summaries_into_effects};
+use crate::taint::{
+    check_typed_unit_taint, direct_external_source_taint, publish_taint_summaries_into_effects,
+};
 use crate::tensor::check_ast_tensor_shapes;
 use crate::unit_check::{UnitCheckEnv, check_ast_unit_annotations};
 
@@ -181,12 +184,66 @@ pub fn check_typed_unit_facets(
         families::check_env_families(used, &mut env, typed, (ast, top_decls), interner);
     }
     families::check_typed_families(used, typed, (ast, top_decls), resolved, interner);
-    // Taint always runs: external reads and standard sinks are implicit
-    // (`design/04-04 §6.1`), so a unit that never spells `taint` can still
-    // carry `#untrusted` data into a clean sink.
-    let table = check_typed_unit_taint(ast, top_decls, resolved, typed, interner);
-    extend_new(typed, table.diags.as_slice().iter().cloned());
-    publish_taint_summaries_into_effects(&table, &mut typed.effects, interner);
+    // Run taint whenever any taint/secret/sanitizer/cryptosafe/foreign facet or
+    // implicit external port read exists (`design/04-04 §6.1`); pure units with
+    // zero taint sources are provably `#clean` with zero taint diagnostics.
+    if used.taint || unit_may_carry_taint(ast, resolved, &typed.effects, interner) {
+        let table = check_typed_unit_taint(ast, top_decls, resolved, typed, interner);
+        extend_new(typed, table.diags.as_slice().iter().cloned());
+        publish_taint_summaries_into_effects(&table, &mut typed.effects, interner);
+    }
+}
+
+/// Exact `O(|AST|)` check returning `true` iff the unit contains any taint,
+/// secret, sanitizer, `@cryptosafe`, `@foreign`, built-in port facet, or
+/// implicit external port read (`direct_external_source_taint`).
+fn unit_may_carry_taint(
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    effects: &EffectTable,
+    interner: &Interner,
+) -> bool {
+    let is_taint_sym = |sym: SymId| {
+        matches!(
+            interner.resolve(sym),
+            Some(
+                "taint"
+                    | "secret"
+                    | "sanitizer"
+                    | "cryptosafe"
+                    | "foreign"
+                    | "inStream"
+                    | "pull"
+                    | "store"
+            )
+        )
+    };
+    let empty_ports = FastHashSet::default();
+    for i in 0..ast.decl_count() {
+        if let Some(Decl::Annotated { annots, .. }) = ast.decl(DeclId(i as u32))
+            && annots.iter().any(|a| is_taint_sym(a.name))
+        {
+            return true;
+        }
+    }
+    for i in 0..ast.expr_count() {
+        let eid = ExprId(i as u32);
+        if let Some(
+            Expr::WithFacet { facet, .. }
+            | Expr::Without { facet, .. }
+            | Expr::ReadFacet { facet, .. },
+        ) = ast.expr(eid)
+            && is_taint_sym(*facet)
+        {
+            return true;
+        }
+        if !direct_external_source_taint(ast, resolved, effects, &empty_ports, eid, interner)
+            .is_clean()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn diag_key(d: &DiagDoc) -> (DiagCode, Option<Span>) {
