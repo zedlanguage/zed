@@ -1,0 +1,302 @@
+//! Persistent collection store (`CollStore`) bundling `ValArena`, `PMapArena`, `PSeqArena` (`PVec` +
+//! `PBytes`), and `FamilyId` lazy-handle dispatch (`zed/selfhost/kernel/coll_store.zed`).
+//!
+//! Mirrors the persistent-collection portion of `crates/zed-kernel/src/family.rs` (`FamilyArena`'s `pmaps`,
+//! `pvecs`, `pbytes`, and `Lazy(FamilyId)` handle registry) cleanly for both Half 1 collection primitives and
+//! Half 2 `EvalSession` integration.
+
+import kernel.error.{BuiltinAtoms, KernelError, ValRes};
+
+import kernel.pmap.{PMapArena, pmap_arena_new, pmap_to_entries};
+
+import kernel.pseq.{PSeqArena, pbytes_arena_new, pseq_to_vec, pvec_arena_new};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value.{merge_failure_atoms};
+
+import kernel.value_types.{
+  FamilyEntry,
+  FamilyId,
+  ValArena,
+  ValId,
+  val_arena_new,
+  val_family_raw,
+  val_get,
+  val_i64,
+  val_is_atom,
+  val_lazy,
+};
+
+/// Persistent handle backing a `Value::Lazy(FamilyId)` entry in [CollStore].
+///
+/// Every variant carries a payload so ZIR representation stays uniformly boxed.
+type LazyCollEntry = #other(tag: int) | #pmap(root: int) | #pvec(root: int) | #pbytes(root: int);
+
+/// Monomorphic optional root handle (`valid == false` denotes absent).
+struct OptRoot { valid: bool, root: int }
+
+/// Constructs an absent [OptRoot].
+opt_root_none() -> OptRoot = OptRoot(valid: false, root: 0);
+
+/// Constructs a present [OptRoot].
+opt_root_some(root: int) -> OptRoot = OptRoot(valid: true, root:);
+
+/// Unified collection store combining value, persistent map, persistent vector, and persistent byte arenas
+/// with `FamilyId` handle bindings.
+struct CollStore {
+  vals: ValArena,
+  pmaps: PMapArena,
+  pvecs: PSeqArena,
+  pbytes: PSeqArena,
+  handles: [LazyCollEntry],
+}
+
+/// Tagged fallible result threading an updated [CollStore] and output [ValId].
+type CollRes = #ok(store: CollStore, val: ValId) | #err(err: KernelError);
+
+/// Pair of a checked argument [ValId] and whether it satisfies the expected carrier predicate.
+struct ValidatedArg { val: ValId, valid_carrier: bool }
+
+/// Creates an empty [CollStore] with fresh value and persistent collection arenas.
+coll_store_new() -> CollStore = CollStore(
+  vals: val_arena_new(),
+  pmaps: pmap_arena_new(),
+  pvecs: pvec_arena_new(),
+  pbytes: pbytes_arena_new(),
+  handles: [],
+);
+
+/// Creates a [CollStore] wrapping an existing [ValArena].
+coll_store_from_vals(vals: ValArena) -> CollStore = CollStore(
+  vals:,
+  pmaps: pmap_arena_new(),
+  pvecs: pvec_arena_new(),
+  pbytes: pbytes_arena_new(),
+  handles: [],
+);
+
+/// Allocates a new `FamilyId` backed by a `PMap` [root] handle, returning `(store1, fid)`.
+coll_store_alloc_pmap(store: CollStore, root: int) -> (CollStore, FamilyId) {
+  fid = FamilyId(raw: store.handles.len);
+  s1 = CollStore(
+    vals: store.vals,
+    pmaps: store.pmaps,
+    pvecs: store.pvecs,
+    pbytes: store.pbytes,
+    handles: store.handles.push(#pmap(root)),
+  );
+  (s1, fid)
+}
+
+/// Allocates a new `FamilyId` backed by a `PVec` [root] handle, returning `(store1, fid)`.
+coll_store_alloc_pvec(store: CollStore, root: int) -> (CollStore, FamilyId) {
+  fid = FamilyId(raw: store.handles.len);
+  s1 = CollStore(
+    vals: store.vals,
+    pmaps: store.pmaps,
+    pvecs: store.pvecs,
+    pbytes: store.pbytes,
+    handles: store.handles.push(#pvec(root)),
+  );
+  (s1, fid)
+}
+
+/// Allocates a new `FamilyId` backed by a `PBytes` [root] handle, returning `(store1, fid)`.
+coll_store_alloc_pbytes(store: CollStore, root: int) -> (CollStore, FamilyId) {
+  fid = FamilyId(raw: store.handles.len);
+  s1 = CollStore(
+    vals: store.vals,
+    pmaps: store.pmaps,
+    pvecs: store.pvecs,
+    pbytes: store.pbytes,
+    handles: store.handles.push(#pbytes(root)),
+  );
+  (s1, fid)
+}
+
+/// Allocates a `Value::Lazy` wrapping a new `PMap` [root], returning `(store1, val)`.
+coll_store_val_pmap(store: CollStore, root: int) -> (CollStore, ValId) {
+  (s1, fid) = coll_store_alloc_pmap(store, root);
+  (v1, vid) = val_lazy(s1.vals, fid);
+  (CollStore(vals: v1, pmaps: s1.pmaps, pvecs: s1.pvecs, pbytes: s1.pbytes, handles: s1.handles), vid)
+}
+
+/// Allocates a `Value::Lazy` wrapping a new `PVec` [root], returning `(store1, val)`.
+coll_store_val_pvec(store: CollStore, root: int) -> (CollStore, ValId) {
+  (s1, fid) = coll_store_alloc_pvec(store, root);
+  (v1, vid) = val_lazy(s1.vals, fid);
+  (CollStore(vals: v1, pmaps: s1.pmaps, pvecs: s1.pvecs, pbytes: s1.pbytes, handles: s1.handles), vid)
+}
+
+/// Allocates a `Value::Lazy` wrapping a new `PBytes` [root], returning `(store1, val)`.
+coll_store_val_pbytes(store: CollStore, root: int) -> (CollStore, ValId) {
+  (s1, fid) = coll_store_alloc_pbytes(store, root);
+  (v1, vid) = val_lazy(s1.vals, fid);
+  (CollStore(vals: v1, pmaps: s1.pmaps, pvecs: s1.pvecs, pbytes: s1.pbytes, handles: s1.handles), vid)
+}
+
+/// Looks up the `PMap` root for [fid], returning `OptRoot(valid: false, ...)` if not a `PMap`.
+coll_store_pmap_root(store: CollStore, fid: FamilyId) -> OptRoot {
+  if fid.raw < 0 || fid.raw >= store.handles.len { opt_root_none() } else {
+    entry = store.handles[fid.raw] else #outOfBounds -> #other(0);
+    match entry { #pmap(r) -> opt_root_some(r), _ -> opt_root_none() }
+  }
+}
+
+/// Looks up the `PVec` root for [fid], returning `OptRoot(valid: false, ...)` if not a `PVec`.
+coll_store_pvec_root(store: CollStore, fid: FamilyId) -> OptRoot {
+  if fid.raw < 0 || fid.raw >= store.handles.len { opt_root_none() } else {
+    entry = store.handles[fid.raw] else #outOfBounds -> #other(0);
+    match entry { #pvec(r) -> opt_root_some(r), _ -> opt_root_none() }
+  }
+}
+
+/// Looks up the `PBytes` root for [fid], returning `OptRoot(valid: false, ...)` if not a `PBytes`.
+coll_store_pbytes_root(store: CollStore, fid: FamilyId) -> OptRoot {
+  if fid.raw < 0 || fid.raw >= store.handles.len { opt_root_none() } else {
+    entry = store.handles[fid.raw] else #outOfBounds -> #other(0);
+    match entry { #pbytes(r) -> opt_root_some(r), _ -> opt_root_none() }
+  }
+}
+
+/// Returns `true` when [vid] is a `Value::Lazy` backed by a `PMap` in [store].
+coll_store_is_pmap(store: CollStore, vid: ValId) -> bool = match val_get(store.vals, vid) {
+  #lazy(fid) -> coll_store_pmap_root(store, fid).valid,
+  _ -> false,
+};
+
+/// Returns `true` when [vid] is a `Value::Lazy` backed by a `PVec` in [store].
+coll_store_is_pvec(store: CollStore, vid: ValId) -> bool = match val_get(store.vals, vid) {
+  #lazy(fid) -> coll_store_pvec_root(store, fid).valid,
+  _ -> false,
+};
+
+/// Returns `true` when [vid] is a `Value::Lazy` backed by a `PBytes` in [store].
+coll_store_is_pbytes(store: CollStore, vid: ValId) -> bool = match val_get(store.vals, vid) {
+  #lazy(fid) -> coll_store_pbytes_root(store, fid).valid,
+  _ -> false,
+};
+
+/// Resolves `vid` if it is a `PVec` handle into its `[ValId]` elements (`valid: false` otherwise).
+struct OptValSeq { valid: bool, items: [ValId] }
+
+/// Extracts elements from a `Value::Lazy(PVec)` handle in [store].
+coll_store_resolve_pvec(store: CollStore, vid: ValId) -> OptValSeq = match val_get(store.vals, vid) {
+  #lazy(fid) -> {
+    r = coll_store_pvec_root(store, fid);
+    if !r.valid { OptValSeq(valid: false, items: []) } else {
+      raw_ids = pseq_to_vec(store.pvecs, r.root);
+      vals = loop i {
+        initial .out: [ValId] = [];
+        while i < raw_ids.len;
+        out' = out.push(ValId(raw: raw_ids[i] else #outOfBounds -> 0));
+      }.out;
+      OptValSeq(valid: true, items: vals)
+    }
+  },
+  _ -> OptValSeq(valid: false, items: []),
+};
+
+/// Resolves `vid` if it is a `Bytes` or `PBytes` handle into raw byte ints.
+struct OptBytesSeq { valid: bool, bytes: [int] }
+
+/// Extracts raw byte elements from `Value::Bytes` or `Value::Lazy(PBytes)` in [store].
+coll_store_resolve_bytes(store: CollStore, vid: ValId) -> OptBytesSeq = match val_get(store.vals, vid) {
+  #bytes(bs) -> OptBytesSeq(valid: true, bytes: bs),
+  #lazy(fid) -> {
+    r = coll_store_pbytes_root(store, fid);
+    if r.valid then OptBytesSeq(valid: true, bytes: pseq_to_vec(store.pbytes, r.root)) else OptBytesSeq(
+      valid: false,
+      bytes: [],
+    )
+  },
+  _ -> OptBytesSeq(valid: false, bytes: []),
+};
+
+/// Resolves `vid` if it is a `Family` or `PMap` handle into sorted `[FamilyEntry]`.
+struct OptFamEntries { valid: bool, entries: [FamilyEntry] }
+
+/// Extracts sorted `[FamilyEntry]` pairs from `Value::Family` or `Value::Lazy(PMap)` in [store].
+coll_store_resolve_map(store: CollStore, vid: ValId) -> OptFamEntries = match val_get(store.vals, vid) {
+  #family(es) -> OptFamEntries(valid: true, entries: es),
+  #lazy(fid) -> {
+    r = coll_store_pmap_root(store, fid);
+    if r.valid then OptFamEntries(
+      valid: true,
+      entries: pmap_to_entries(store.pmaps, r.root),
+    ) else OptFamEntries(valid: false, entries: [])
+  },
+  _ -> OptFamEntries(valid: false, entries: []),
+};
+
+/// Validates non-atom arguments in [checked] and merges all failure atoms via `merge_failure_atoms`.
+///
+/// Mirrors `coll_prims.rs::propagate_args`.
+propagate_checked_args(va: ValArena, prim: Prim, checked: [ValidatedArg], atoms: BuiltinAtoms) -> ValRes {
+  d = ValidatedArg(val: ValId(raw: 0), valid_carrier: false);
+  scan = loop i {
+    initial .found: [ValId] = [];
+    initial .bad = false;
+    while i < checked.len && !bad;
+    a = checked[i] else #outOfBounds -> d;
+    if val_is_atom(va, a.val) {
+      found' = found.push(a.val);
+    } else if !a.valid_carrier {
+      bad' = true;
+    };
+  };
+  if scan.bad { #err(#typeMismatch(prim)) } else {
+    (va1, merged) = merge_failure_atoms(va, scan.found, atoms);
+    #ok(va1, merged)
+  }
+}
+
+/// Validates and merges failure atoms for a [CollStore]-backed primitive.
+coll_propagate_args(
+  store: CollStore,
+  prim: Prim,
+  checked: [ValidatedArg],
+  atoms: BuiltinAtoms,
+) -> CollRes = match propagate_checked_args(store.vals, prim, checked, atoms) {
+  #err(e) -> #err(e),
+  #ok(va1, v) -> #ok(
+    CollStore(
+      vals: va1,
+      pmaps: store.pmaps,
+      pvecs: store.pvecs,
+      pbytes: store.pbytes,
+      handles: store.handles,
+    ),
+    v,
+  ),
+};
+
+/// Converts a `[ValId]` sequence into a `0..n`-indexed `Value::Family` inside [va].
+materialize_seq_to_family(va: ValArena, items: [ValId]) -> (ValArena, ValId) {
+  built = loop i {
+    initial .cur_va = va;
+    initial .es: [FamilyEntry] = [];
+    while i < items.len;
+    (va1, k) = val_i64(cur_va, i);
+    v = items[i] else #outOfBounds -> ValId(raw: 0);
+    cur_va' = va1;
+    es' = es.push(FamilyEntry(key: k, val: v));
+  };
+  val_family_raw(built.cur_va, built.es)
+}
+
+/// Wraps a `ValRes` result back into [store] as a [CollRes].
+coll_from_val_res(store: CollStore, res: ValRes) -> CollRes = match res {
+  #err(e) -> #err(e),
+  #ok(va1, v) -> #ok(
+    CollStore(
+      vals: va1,
+      pmaps: store.pmaps,
+      pvecs: store.pvecs,
+      pbytes: store.pbytes,
+      handles: store.handles,
+    ),
+    v,
+  ),
+};

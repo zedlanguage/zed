@@ -1,0 +1,114 @@
+//! Iterative diagnostic provenance value formatter (`zed/selfhost/kernel/keypath_diag.zed`).
+//!
+//! Mirrors the `format_value_diag` section of `crates/zed-kernel/src/keypath_hash.rs` 1-to-1 with zero native
+//! recursion.
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import kernel.error.{opt_interner_some};
+
+import kernel.keypath_hash.{HashNamedSym, sort_hash_sym_entries};
+
+import kernel.value_debug.{debug_escape_str};
+
+import kernel.value_types.{ValArena, ValId, val_get};
+
+import num.error.{int_dec_str};
+
+import num.float.display.{canon_f64_to_string};
+
+import num.int.{int_to_string};
+
+import num.rat.{rat_to_string};
+
+/// Worklist task for iterative diagnostic value formatting (`keypath_hash.rs::DiagTask`).
+type DiagTask = #val(ValId) | #text(Utf8String) | #fieldPrefix(Utf8String);
+
+/// Pushes a joined diagnostic sequence `open e0, e1, ... close` onto [stack].
+push_joined_diag(out: Utf8String, open: Utf8String, close: Utf8String, items: [ValId], stack: [DiagTask]) -> (
+  Utf8String,
+  [DiagTask],
+) {
+  s0 = stack.push(#text(close));
+  s1 = loop i {
+    initial .st = s0;
+    while i < items.len;
+    idx = items.len - 1 - i;
+    v = items[idx] else #outOfBounds -> ValId(raw: 0);
+    s_v = st.push(#val(v));
+    st' = if idx > 0 then s_v.push(#text(", ")) else s_v;
+  }.st;
+  (out ++ open, s1)
+}
+
+/// Renders one `ValNode` onto the diagnostic output and worklist.
+step_diag_val(va: ValArena, vid: ValId, interner: StringInterner, out: Utf8String, rest: [DiagTask]) -> (
+  Utf8String,
+  [DiagTask],
+) = match val_get(va, vid) {
+  #unit -> (out ++ "()", rest),
+  #bool(b) -> (out ++ (if b then "true" else "false"), rest),
+  #int(i) -> (out ++ int_to_string(i), rest),
+  #rat(r) -> (out ++ rat_to_string(r), rest),
+  #f64(f) -> (out ++ canon_f64_to_string(f), rest),
+  #str(s) -> (out ++ debug_escape_str(s), rest),
+  #bytes(bs) -> (out ++ "bytes(" ++ int_dec_str(bs.len) ++ ")", rest),
+  #atom(name, payload) -> {
+    o0 = out ++ "#" ++ interner_resolve_or_empty(interner, name);
+    if payload.len == 0 then (o0, rest) else push_joined_diag(o0, "(", ")", payload, rest)
+  },
+  #tuple(xs) -> push_joined_diag(out, "(", ")", xs, rest),
+  #record(fs) -> {
+    ordered = sort_hash_sym_entries(fs, opt_interner_some(interner));
+    d = HashNamedSym(has_name: false, name: "", sym: SymId(raw: 0), val: ValId(raw: 0));
+    s1 = loop i {
+      initial .st = rest.push(#text("}"));
+      while i < ordered.len;
+      idx = ordered.len - 1 - i;
+      e = ordered[idx] else #outOfBounds -> d;
+      st1 = st.push(#val(e.val)).push(#fieldPrefix(e.name));
+      st' = if idx > 0 then st1.push(#text(", ")) else st1;
+    }.st;
+    (out ++ "{", s1)
+  },
+  #keyPath(xs) -> push_joined_diag(out, "[", "]", xs, rest),
+  #range(r) -> {
+    s_str = int_to_string(r.start);
+    r_str = match r.end {
+      #none -> s_str ++ "..",
+      e -> if r.inclusive then s_str ++ "..=" ++ int_to_string(e) else s_str ++ "..<" ++ int_to_string(e),
+    };
+    (out ++ r_str, rest)
+  },
+  #intervalSet(ivs) -> (out ++ "IntervalSet(" ++ int_dec_str(ivs.len) ++ ")", rest),
+  #family(es) -> (out ++ "family(" ++ int_dec_str(es.len) ++ ")", rest),
+  #closure(cl) -> (out ++ "closure(t" ++ int_dec_str(cl.body.raw) ++ ")", rest),
+  #lazy(fid) -> (out ++ "lazy(f" ++ int_dec_str(fid.raw) ++ ")", rest),
+  #unboundKey -> (out ++ "<unbound>", rest),
+};
+
+/// Iteratively formats [root] for diagnostic provenance strings (`keypath_hash.rs::format_value_diag`).
+format_value_diag(va: ValArena, root: ValId, interner: StringInterner) -> Utf8String {
+  empty_d: [DiagTask] = [];
+  loop {
+    initial .out = "";
+    initial .stack: [DiagTask] = [#val(root)];
+    while stack.len > 0;
+    (rest, task) = stack.pop() else #empty -> (empty_d, #text(""));
+    match task {
+      #text(s) -> {
+        out' = out ++ s;
+        stack' = rest;
+      },
+      #fieldPrefix(nm) -> {
+        out' = out ++ nm ++ ": ";
+        stack' = rest;
+      },
+      #val(vid) -> {
+        (o1, s1) = step_diag_val(va, vid, interner, out, rest);
+        out' = o1;
+        stack' = s1;
+      },
+    };
+  }.out
+}

@@ -1,0 +1,364 @@
+//! Reference kernel evaluation for `Utf8String` Unicode scalar, codepoint indexing/slicing, raw byte access,
+//! and strict UTF-8 `Bytes` conversions (`zed/selfhost/kernel/prim_str.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/prim_str.rs` 1-to-1 across all 7 string primitives, supporting both
+//! materialized `Value::Bytes` and persistent `PBytes` handles via [CollStore].
+
+import kernel.coll_store.{
+  CollRes,
+  CollStore,
+  ValidatedArg,
+  coll_from_val_res,
+  coll_propagate_args,
+  coll_store_from_vals,
+  coll_store_resolve_bytes,
+};
+
+import kernel.error.{BuiltinAtoms, ValRes};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{ValArena, ValId, val_atom, val_bytes, val_get, val_i64, val_is_atom, val_str};
+
+import num.int.{Int, int_is_negative};
+
+import num.int.convert.{int_to_i64};
+
+/// Tagged result of strict RFC 3629 UTF-8 byte decoding (`#ok(text) | #badEncoding`).
+type Utf8DecodeRes = #ok(text: Utf8String) | #badEncoding(pos: int);
+
+/// Converts a validated Unicode scalar [cp] into a single-character `Utf8String` safely.
+scalar_to_str(cp: int) -> Utf8String = if cp >= 0 {
+  if cp <= 55295 { from_codepoint(cp) } else if cp >= 57344 {
+    if cp <= 1114111 then from_codepoint(cp) else ""
+  } else { "" }
+} else { "" };
+
+/// Strictly validates and decodes raw byte array [raw] (`0..=255`) into a `Utf8String` per RFC 3629.
+///
+/// Rejects overlong sequences, UTF-16 surrogates (`0xD800..=0xDFFF`), codepoints above `0x10FFFF`, truncated
+/// tails, and invalid continuation bytes.
+decode_utf8_strict(raw: [int]) -> Utf8DecodeRes {
+  n = raw.len;
+  st = loop {
+    initial i = 0;
+    initial .out = "";
+    initial .ok = true;
+    while i < n && ok;
+    b0 = raw[i] else #outOfBounds -> -1;
+    if b0 < 0 || b0 > 255 {
+      ok' = false;
+    } else if b0 < 0x80 {
+      out' = out ++ scalar_to_str(b0);
+      i' = i + 1;
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      if i + 1 >= n {
+        ok' = false;
+      } else {
+        b1 = raw[i + 1] else #outOfBounds -> 0;
+        if b1 < 0x80 || b1 > 0xBF {
+          ok' = false;
+        } else {
+          cp = bitOr(shl(bitAnd(b0, 0x1F), 6), bitAnd(b1, 0x3F));
+          out' = out ++ scalar_to_str(cp);
+          i' = i + 2;
+        };
+      };
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+      if i + 2 >= n {
+        ok' = false;
+      } else {
+        b1 = raw[i + 1] else #outOfBounds -> 0;
+        b2 = raw[i + 2] else #outOfBounds -> 0;
+        b1_ok = if b0 == 0xE0 { b1 >= 0xA0 && b1 <= 0xBF } else if b0 == 0xED {
+          b1 >= 0x80 && b1 <= 0x9F
+        } else { b1 >= 0x80 && b1 <= 0xBF };
+        if !b1_ok || b2 < 0x80 || b2 > 0xBF {
+          ok' = false;
+        } else {
+          cp = bitOr(shl(bitAnd(b0, 0x0F), 12), bitOr(shl(bitAnd(b1, 0x3F), 6), bitAnd(b2, 0x3F)));
+          out' = out ++ scalar_to_str(cp);
+          i' = i + 3;
+        };
+      };
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+      if i + 3 >= n {
+        ok' = false;
+      } else {
+        b1 = raw[i + 1] else #outOfBounds -> 0;
+        b2 = raw[i + 2] else #outOfBounds -> 0;
+        b3 = raw[i + 3] else #outOfBounds -> 0;
+        b1_ok = if b0 == 0xF0 { b1 >= 0x90 && b1 <= 0xBF } else if b0 == 0xF4 {
+          b1 >= 0x80 && b1 <= 0x8F
+        } else { b1 >= 0x80 && b1 <= 0xBF };
+        if !b1_ok || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+          ok' = false;
+        } else {
+          cp = bitOr(
+            shl(bitAnd(b0, 0x07), 18),
+            bitOr(shl(bitAnd(b1, 0x3F), 12), bitOr(shl(bitAnd(b2, 0x3F), 6), bitAnd(b3, 0x3F))),
+          );
+          out' = out ++ scalar_to_str(cp);
+          i' = i + 4;
+        };
+      };
+    } else {
+      ok' = false;
+    };
+  };
+  if st.ok then #ok(st.out) else #badEncoding(0)
+}
+
+/// Returns `true` when [vid] holds a `Value::Str`.
+is_str_val(va: ValArena, vid: ValId) -> bool = match val_get(va, vid) { #str(_) -> true, _ -> false };
+
+/// Returns `true` when [vid] holds a `Value::Int`.
+is_int_val(va: ValArena, vid: ValId) -> bool = match val_get(va, vid) { #int(_) -> true, _ -> false };
+
+/// Clamps an exact [Int] slice endpoint into `0..=total`.
+clamp_str_endpoint(x: Int, total: int) -> int = if int_is_negative(x) { 0 } else {
+  match int_to_i64(x) { #none -> total, n -> if n < 0 then 0 else if n > total then total else n }
+};
+
+/// Evaluates `Prim::StrFromCodepoint(cp)`.
+eval_str_from_codepoint(va: ValArena, args: [ValId], atoms: BuiltinAtoms) -> ValRes {
+  if args.len != 1 { #err(#typeMismatch(#strFromCodepoint)) } else {
+    cp_val = args[0] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(va, cp_val) { #ok(va, cp_val) } else {
+      match val_get(va, cp_val) {
+        #int(cp) -> match int_to_i64(cp) {
+          #none -> {
+            (va1, v) = val_atom(va, atoms.invalid);
+            #ok(va1, v)
+          },
+          n -> if n < 0 || n > 0x10_FFFF || n >= 0xD800 && n <= 0xDFFF {
+            (va1, v) = val_atom(va, atoms.invalid);
+            #ok(va1, v)
+          } else {
+            (va1, v) = val_str(va, scalar_to_str(n));
+            #ok(va1, v)
+          },
+        },
+        _ -> #err(#typeMismatch(#strFromCodepoint)),
+      }
+    }
+  }
+}
+
+/// Evaluates `Prim::StrCharAt(s, idx)`.
+eval_str_char_at(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
+  prim: Prim = #strCharAt;
+  if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    s_val = args[0] else #outOfBounds -> ValId(raw: 0);
+    idx_val = args[1] else #outOfBounds -> ValId(raw: 0);
+    va = store.vals;
+    if val_is_atom(va, s_val) || val_is_atom(va, idx_val) {
+      coll_propagate_args(
+        store,
+        prim,
+        [
+          ValidatedArg(val: s_val, valid_carrier: is_str_val(va, s_val)),
+          ValidatedArg(val: idx_val, valid_carrier: is_int_val(va, idx_val)),
+        ],
+        atoms,
+      )
+    } else {
+      res: ValRes = match val_get(va, s_val) {
+        #str(s) -> match val_get(va, idx_val) {
+          #int(i) -> match int_to_i64(i) {
+            #none -> {
+              (va1, v) = val_atom(va, atoms.out_of_bounds);
+              #ok(va1, v)
+            },
+            pos -> if pos < 0 || pos >= s.len {
+              (va1, v) = val_atom(va, atoms.out_of_bounds);
+              #ok(va1, v)
+            } else {
+              ch = s.char_at(pos) else #outOfBounds -> "";
+              (va1, v) = val_str(va, ch);
+              #ok(va1, v)
+            },
+          },
+          _ -> #err(#typeMismatch(prim)),
+        },
+        _ -> #err(#typeMismatch(prim)),
+      };
+      coll_from_val_res(store, res)
+    }
+  }
+}
+
+/// Evaluates `Prim::StrSlice(s, start, end)`.
+eval_str_slice(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
+  prim: Prim = #strSlice;
+  if args.len != 3 { #err(#typeMismatch(prim)) } else {
+    s_val = args[0] else #outOfBounds -> ValId(raw: 0);
+    st_val = args[1] else #outOfBounds -> ValId(raw: 0);
+    en_val = args[2] else #outOfBounds -> ValId(raw: 0);
+    va = store.vals;
+    if val_is_atom(va, s_val) || val_is_atom(va, st_val) || val_is_atom(va, en_val) {
+      coll_propagate_args(
+        store,
+        prim,
+        [
+          ValidatedArg(val: s_val, valid_carrier: is_str_val(va, s_val)),
+          ValidatedArg(val: st_val, valid_carrier: is_int_val(va, st_val)),
+          ValidatedArg(val: en_val, valid_carrier: is_int_val(va, en_val)),
+        ],
+        atoms,
+      )
+    } else {
+      res: ValRes = match val_get(va, s_val) {
+        #str(s) -> match val_get(va, st_val) {
+          #int(st) -> match val_get(va, en_val) {
+            #int(en) -> {
+              total = s.len;
+              lo = clamp_str_endpoint(st, total);
+              hi_raw = clamp_str_endpoint(en, total);
+              hi = if hi_raw > lo then hi_raw else lo;
+              (va1, v) = val_str(va, s.slice(lo, hi));
+              #ok(va1, v)
+            },
+            _ -> #err(#typeMismatch(prim)),
+          },
+          _ -> #err(#typeMismatch(prim)),
+        },
+        _ -> #err(#typeMismatch(prim)),
+      };
+      coll_from_val_res(store, res)
+    }
+  }
+}
+
+/// Evaluates `Prim::StrByteAt(s, idx)`.
+eval_str_byte_at(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
+  prim: Prim = #strByteAt;
+  if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    s_val = args[0] else #outOfBounds -> ValId(raw: 0);
+    idx_val = args[1] else #outOfBounds -> ValId(raw: 0);
+    va = store.vals;
+    if val_is_atom(va, s_val) || val_is_atom(va, idx_val) {
+      coll_propagate_args(
+        store,
+        prim,
+        [
+          ValidatedArg(val: s_val, valid_carrier: is_str_val(va, s_val)),
+          ValidatedArg(val: idx_val, valid_carrier: is_int_val(va, idx_val)),
+        ],
+        atoms,
+      )
+    } else {
+      res: ValRes = match val_get(va, s_val) {
+        #str(s) -> match val_get(va, idx_val) {
+          #int(i) -> match int_to_i64(i) {
+            #none -> {
+              (va1, v) = val_atom(va, atoms.out_of_bounds);
+              #ok(va1, v)
+            },
+            pos -> if pos < 0 || pos >= s.byte_len {
+              (va1, v) = val_atom(va, atoms.out_of_bounds);
+              #ok(va1, v)
+            } else {
+              b = s.byte_at(pos) else #outOfBounds -> 0;
+              (va1, v) = val_i64(va, b);
+              #ok(va1, v)
+            },
+          },
+          _ -> #err(#typeMismatch(prim)),
+        },
+        _ -> #err(#typeMismatch(prim)),
+      };
+      coll_from_val_res(store, res)
+    }
+  }
+}
+
+/// Evaluates `Prim::StrByteLen(s)`.
+eval_str_byte_len(va: ValArena, args: [ValId]) -> ValRes {
+  if args.len != 1 { #err(#typeMismatch(#strByteLen)) } else {
+    s_val = args[0] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(va, s_val) { #ok(va, s_val) } else {
+      match val_get(va, s_val) {
+        #str(s) -> {
+          (va1, v) = val_i64(va, s.byte_len);
+          #ok(va1, v)
+        },
+        _ -> #err(#typeMismatch(#strByteLen)),
+      }
+    }
+  }
+}
+
+/// Evaluates `Prim::StrBytes(s)`.
+eval_str_bytes(va: ValArena, args: [ValId]) -> ValRes {
+  if args.len != 1 { #err(#typeMismatch(#strBytes)) } else {
+    s_val = args[0] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(va, s_val) { #ok(va, s_val) } else {
+      match val_get(va, s_val) {
+        #str(s) -> {
+          bs = loop i {
+            initial .out: [int] = [];
+            while i < s.byte_len;
+            b = s.byte_at(i) else #outOfBounds -> 0;
+            out' = out.push(b);
+          }.out;
+          (va1, v) = val_bytes(va, bs);
+          #ok(va1, v)
+        },
+        _ -> #err(#typeMismatch(#strBytes)),
+      }
+    }
+  }
+}
+
+/// Evaluates `Prim::StrFromBytes(bs)` supporting both `Value::Bytes` and `PBytes` handles.
+eval_str_from_bytes(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
+  prim: Prim = #strFromBytes;
+  if args.len != 1 { #err(#typeMismatch(prim)) } else {
+    bs_val = args[0] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(store.vals, bs_val) { #ok(store, bs_val) } else {
+      raw_opt = coll_store_resolve_bytes(store, bs_val);
+      if !raw_opt.valid { #err(#typeMismatch(prim)) } else {
+        res: ValRes = match decode_utf8_strict(raw_opt.bytes) {
+          #ok(text) -> {
+            (va1, v) = val_str(store.vals, text);
+            #ok(va1, v)
+          },
+          #badEncoding(_) -> {
+            (va1, v) = val_atom(store.vals, atoms.bad_encoding);
+            #ok(va1, v)
+          },
+        };
+        coll_from_val_res(store, res)
+      }
+    }
+  }
+}
+
+/// Evaluates any of the 7 core string primitives against [store] (`prim_str.rs::eval_str_prim`).
+eval_str_prim_store(
+  store: CollStore,
+  prim: Prim,
+  args: [ValId],
+  atoms: BuiltinAtoms,
+) -> CollRes = match prim {
+  #strFromCodepoint -> coll_from_val_res(store, eval_str_from_codepoint(store.vals, args, atoms)),
+  #strCharAt -> eval_str_char_at(store, args, atoms),
+  #strSlice -> eval_str_slice(store, args, atoms),
+  #strByteAt -> eval_str_byte_at(store, args, atoms),
+  #strByteLen -> coll_from_val_res(store, eval_str_byte_len(store.vals, args)),
+  #strBytes -> coll_from_val_res(store, eval_str_bytes(store.vals, args)),
+  #strFromBytes -> eval_str_from_bytes(store, args, atoms),
+  _ -> #err(#typeMismatch(prim)),
+};
+
+/// Evaluates a standalone core string primitive over materialized [va] (`prim_str.rs::eval_prim_str`).
+eval_prim_str(
+  va: ValArena,
+  prim: Prim,
+  args: [ValId],
+  atoms: BuiltinAtoms,
+) -> ValRes = match eval_str_prim_store(coll_store_from_vals(va), prim, args, atoms) {
+  #err(e) -> #err(e),
+  #ok(s1, v) -> #ok(s1.vals, v),
+};

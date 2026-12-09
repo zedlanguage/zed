@@ -1,0 +1,69 @@
+//! Differential probe support for `keypath`, `keypath_hash`, and `keypath_diag`.
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{interner_intern, interner_new};
+
+import kernel.keypath.{
+  fact_addr_child,
+  fact_addr_digest,
+  fact_addr_root,
+  keypath_child,
+  keypath_derive_prng_seed,
+  keypath_digest,
+  keypath_repack,
+  keypath_root,
+  keypath_shard_for_prefix,
+  keypath_show,
+  keypath_truncate,
+  keypath_widen,
+  opt_keypath_some,
+  origin_new,
+  origin_show,
+};
+
+import kernel.tests.probe_fold.{probe_str_bytes};
+
+import kernel.value_types.{val_arena_new, val_i64};
+
+import span.types.{span_synthetic};
+
+/// Probes `KeyPath`, `FactAddr`, `Origin`, Widen/Repack/Truncate, digests, shard, and PRNG seed.
+probe_keypath_ops(seed_tag: int) -> [int] {
+  (it0, sf) = interner_intern(interner_new(), "fieldA");
+  (va0, vk) = val_i64(val_arena_new(), seed_tag);
+  kp0 = keypath_child(keypath_child(keypath_root(), #key(vk)), #field(sf));
+  kp_w = keypath_widen(kp0, #rank(7));
+  kp_r = match keypath_repack(kp_w, [2, 0, 1]) { #none -> kp_w, k -> k };
+  kp_t = keypath_truncate(kp_r, 2);
+  d0 = keypath_digest(va0, kp_r, it0);
+  sh = keypath_shard_for_prefix(va0, kp_r, 2, 16, it0);
+  root_d = hasher_new(#value).finish;
+  prng = keypath_derive_prng_seed(va0, kp_r, root_d, it0);
+  fa = fact_addr_child(fact_addr_root(root_d), #key(vk));
+  fad = fact_addr_digest(va0, fa, it0);
+  orig = origin_new(fa, span_synthetic(), opt_keypath_some(kp_t), #famEntry);
+  d0.bytes
+    .concat(fad.bytes)
+    .push(sh)
+    .concat(prng.bytes)
+    .concat(probe_str_bytes(keypath_show(va0, kp_r, it0)))
+    .concat(probe_str_bytes(origin_show(va0, orig, it0)))
+}
+
+/// Focused 4-way probe for `KeyPath` structural transforms, BLAKE3 digests, sharding, and PRNG seed.
+probe_keypath_digest_only(seed_tag: int) -> [int] {
+  (it0, sf) = interner_intern(interner_new(), "fieldA");
+  (va0, vk) = val_i64(val_arena_new(), seed_tag);
+  kp0 = keypath_child(keypath_child(keypath_root(), #key(vk)), #field(sf));
+  kp_w = keypath_widen(kp0, #rank(7));
+  kp_r = match keypath_repack(kp_w, [2, 0, 1]) { #none -> kp_w, k -> k };
+  kp_t = keypath_truncate(kp_r, 2);
+  d0 = keypath_digest(va0, kp_r, it0);
+  sh = keypath_shard_for_prefix(va0, kp_r, 2, 16, it0);
+  root_d = hasher_new(#value).finish;
+  prng = keypath_derive_prng_seed(va0, kp_r, root_d, it0);
+  fa = fact_addr_child(fact_addr_root(root_d), #key(vk));
+  fad = fact_addr_digest(va0, fa, it0);
+  d0.bytes.concat(fad.bytes).push(sh).concat(prng.bytes).push(kp_t.steps.len)
+}

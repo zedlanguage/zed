@@ -1,0 +1,417 @@
+//! Coordinate-compressed interval overlap sweep (`O((N+M) log(N+M) + K)`) and canonical half-open
+//! range-algebra span operations (`zed/selfhost/kernel/join_nway_sweep.zed`).
+//!
+//! Mirrors the algorithmic sweep and range-algebra core of `crates/zed-kernel/src/join_nway_prims.rs`.
+
+import kernel.error.{OptInterner};
+
+import kernel.remap_prims.{bsearch_node_idx, sort_dedup_nodes};
+
+import kernel.value_ord.{cmp_keys_opt};
+
+import kernel.value_types.{ValArena, ValId, val_tuple};
+
+import num.error.{ord_is_eq, ord_is_gt, ord_is_lt};
+
+/// Range-algebra union mode (`4`).
+RANGE_ALG_UNION = 4;
+
+/// Range-algebra intersection mode (`5`).
+RANGE_ALG_INTERSECT = 5;
+
+/// Parsed interval join entry `(lo, hi, orig_idx, payload)`.
+struct IvTriple { lo: ValId, hi: ValId, idx: int, val: ValId }
+
+/// Coordinate-compressed integer rank pair `(lo_rank, hi_rank)`.
+struct RankPair { lo: int, hi: int }
+
+/// Min-heap expiry entry `(hi_rank, r_idx)` for `sweep_interval_overlaps`.
+struct ExpiryItem { hi_rank: int, r_idx: int }
+
+/// Canonical half-open range span `(lo, hi)`.
+struct ValSpan { lo: ValId, hi: ValId }
+
+/// Returns `true` when [a] strictly precedes [b] in the expiry min-heap.
+expiry_lt(a: ExpiryItem, b: ExpiryItem) -> bool = if a.hi_rank != b.hi_rank { a.hi_rank < b.hi_rank } else {
+  a.r_idx < b.r_idx
+};
+
+/// Pushes [item] onto binary min-heap [heap] in `O(log n)` time.
+heap_push(heap: [ExpiryItem], item: ExpiryItem) -> [ExpiryItem] {
+  d = ExpiryItem(hi_rank: 0, r_idx: 0);
+  h0 = heap.push(item);
+  loop {
+    initial .h = h0;
+    initial idx = h0.len - 1;
+    initial .done = false;
+    while idx > 0 && !done;
+    par = (idx - 1) div 2;
+    cur_it = h[idx] else #outOfBounds -> d;
+    par_it = h[par] else #outOfBounds -> d;
+    if expiry_lt(cur_it, par_it) {
+      h1: [ExpiryItem] = h.set(idx, par_it) else #outOfBounds -> h;
+      h' = h1.set(par, cur_it) else #outOfBounds -> h1;
+      idx' = par;
+    } else {
+      done' = true;
+    };
+  }.h
+}
+
+/// Pops the minimum item from non-empty binary min-heap [heap] in `O(log n)` time.
+heap_pop(heap: [ExpiryItem]) -> [ExpiryItem] {
+  d = ExpiryItem(hi_rank: 0, r_idx: 0);
+  if heap.len <= 1 { [] } else {
+    last = heap[heap.len - 1] else #outOfBounds -> d;
+    empty_e: [ExpiryItem] = [];
+    h0: [ExpiryItem] = heap.slice(0, heap.len - 1).set(0, last) else #outOfBounds -> empty_e;
+    n = h0.len;
+    loop {
+      initial .h: [ExpiryItem] = h0;
+      initial idx = 0;
+      initial .done = false;
+      while !done;
+      l = idx * 2 + 1;
+      r = l + 1;
+      sm0 = if l < n && expiry_lt(h[l] else #outOfBounds -> d, h[idx] else #outOfBounds -> d) then l else idx;
+      sm = if r < n && expiry_lt(h[r] else #outOfBounds -> d, h[sm0] else #outOfBounds -> d) then r else sm0;
+      if sm != idx {
+        ci = h[idx] else #outOfBounds -> d;
+        cs = h[sm] else #outOfBounds -> d;
+        h1: [ExpiryItem] = h.set(idx, cs) else #outOfBounds -> h;
+        h' = h1.set(sm, ci) else #outOfBounds -> h1;
+        idx' = sm;
+      } else {
+        done' = true;
+      };
+    }.h
+  }
+}
+
+/// Compares two [IvTriple] entries by `(lo, hi, idx)` under optional [interner].
+iv_triple_le(va: ValArena, a: IvTriple, b: IvTriple, interner: OptInterner) -> bool {
+  c0 = cmp_keys_opt(va, a.lo, b.lo, interner);
+  if !ord_is_eq(c0) { ord_is_lt(c0) } else {
+    c1 = cmp_keys_opt(va, a.hi, b.hi, interner);
+    if !ord_is_eq(c1) then ord_is_lt(c1) else a.idx <= b.idx
+  }
+}
+
+/// Iteratively merge-sorts [items] by `(lo, hi, idx)` in `O(n log n)` time.
+sort_iv_triples(va: ValArena, items: [IvTriple], interner: OptInterner) -> [IvTriple] {
+  n = items.len;
+  if n <= 1 { items } else {
+    d = IvTriple(lo: ValId(raw: 0), hi: ValId(raw: 0), idx: 0, val: ValId(raw: 0));
+    loop {
+      initial .cur = items;
+      initial width = 1;
+      while width < n;
+      next_a = loop {
+        initial pos = 0;
+        initial .out: [IvTriple] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        out' = loop {
+          initial l = pos;
+          initial r = mid;
+          initial .acc = out;
+          while l < mid || r < end;
+          take_l = if l >= mid { false } else if r >= end { true } else {
+            iv_triple_le(va, cur[l] else #outOfBounds -> d, cur[r] else #outOfBounds -> d, interner)
+          };
+          if take_l {
+            acc' = acc.push(cur[l] else #outOfBounds -> d);
+            l' = l + 1;
+          } else {
+            acc' = acc.push(cur[r] else #outOfBounds -> d);
+            r' = r + 1;
+          };
+        }.acc;
+        pos' = end;
+      }.out;
+      cur' = next_a;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Compresses endpoints of [l_iv] and [r_iv] into dense integer rank pairs `(l_ranks, r_ranks)`.
+compress_interval_ranks(va: ValArena, l_iv: [IvTriple], r_iv: [IvTriple], interner: OptInterner) -> (
+  [RankPair],
+  [RankPair],
+) {
+  dt = IvTriple(lo: ValId(raw: 0), hi: ValId(raw: 0), idx: 0, val: ValId(raw: 0));
+  raw_c0 = loop i {
+    initial .cs: [ValId] = [];
+    while i < l_iv.len;
+    t = l_iv[i] else #outOfBounds -> dt;
+    cs' = cs.push(t.lo).push(t.hi);
+  }.cs;
+  raw_c1 = loop i {
+    initial .cs = raw_c0;
+    while i < r_iv.len;
+    t = r_iv[i] else #outOfBounds -> dt;
+    cs' = cs.push(t.lo).push(t.hi);
+  }.cs;
+  coords = sort_dedup_nodes(va, raw_c1, interner);
+  l_ranks = loop i {
+    initial .rs: [RankPair] = [];
+    while i < l_iv.len;
+    t = l_iv[i] else #outOfBounds -> dt;
+    rs' = rs.push(
+      RankPair(
+        lo: bsearch_node_idx(va, coords, t.lo, interner),
+        hi: bsearch_node_idx(va, coords, t.hi, interner),
+      ),
+    );
+  }.rs;
+  r_ranks = loop i {
+    initial .rs: [RankPair] = [];
+    while i < r_iv.len;
+    t = r_iv[i] else #outOfBounds -> dt;
+    rs' = rs.push(
+      RankPair(
+        lo: bsearch_node_idx(va, coords, t.lo, interner),
+        hi: bsearch_node_idx(va, coords, t.hi, interner),
+      ),
+    );
+  }.rs;
+  (l_ranks, r_ranks)
+}
+
+/// Active interval list + min-heap expiry queue state during sweep.
+struct SweepActive { prev: [int], next: [int], head: int, tail: int, cursor: int, expiry: [ExpiryItem] }
+
+/// Inserts newly-starting right intervals and expires ended right intervals at `lr_lo`.
+sweep_advance_active(act: SweepActive, r_ranks: [RankPair], lr_lo: int, half_open: bool) -> SweepActive {
+  m = r_ranks.len;
+  dr = RankPair(lo: 0, hi: 0);
+  de = ExpiryItem(hi_rank: 0, r_idx: 0);
+  overlaps = (lo: int, hi: int) -> if half_open then lo < hi else lo <= hi;
+  ins = loop {
+    initial .c = act.cursor;
+    initial .p = act.prev;
+    initial .nx = act.next;
+    initial .hd = act.head;
+    initial .tl = act.tail;
+    initial .hp = act.expiry;
+    while c < m && (r_ranks[c] else #outOfBounds -> dr).lo <= lr_lo;
+    r_hi = (r_ranks[c] else #outOfBounds -> dr).hi;
+    if overlaps(lr_lo, r_hi) {
+      p1 = p.set(c, tl) else #outOfBounds -> p;
+      nx1 = nx.set(c, -1) else #outOfBounds -> nx;
+      nx2 = if tl >= 0 then (nx1.set(tl, c) else #outOfBounds -> nx1) else nx1;
+      hd' = if tl >= 0 then hd else c;
+      tl' = c;
+      p' = p1;
+      nx' = nx2;
+      hp' = heap_push(hp, ExpiryItem(hi_rank: r_hi, r_idx: c));
+    };
+    c' = c + 1;
+  };
+  exp = loop {
+    initial .p = ins.p;
+    initial .nx = ins.nx;
+    initial .hd = ins.hd;
+    initial .tl = ins.tl;
+    initial .hp = ins.hp;
+    while hp.len > 0 && !overlaps(lr_lo, (hp[0] else #outOfBounds -> de).hi_rank);
+    top = hp[0] else #outOfBounds -> de;
+    hp' = heap_pop(hp);
+    pi = p[top.r_idx] else #outOfBounds -> -1;
+    ni = nx[top.r_idx] else #outOfBounds -> -1;
+    if pi >= 0 {
+      nx' = nx.set(pi, ni) else #outOfBounds -> nx;
+    } else {
+      hd' = ni;
+    };
+    if ni >= 0 {
+      p' = p.set(ni, pi) else #outOfBounds -> p;
+    } else {
+      tl' = pi;
+    };
+  };
+  SweepActive(prev: exp.p, next: exp.nx, head: exp.hd, tail: exp.tl, cursor: ins.c, expiry: exp.hp)
+}
+
+/// Sweeps sorted [l_iv] and [r_iv] intervals in `O((N+M) log(N+M) + K)` using rank compression, a binary
+/// min-heap expiry queue, and an intrusive doubly-linked active list.
+sweep_interval_overlaps(
+  va: ValArena,
+  l_iv: [IvTriple],
+  r_iv: [IvTriple],
+  half_open: bool,
+  interner: OptInterner,
+) -> (ValArena, [ValId]) {
+  dt = IvTriple(lo: ValId(raw: 0), hi: ValId(raw: 0), idx: 0, val: ValId(raw: 0));
+  (l_ranks, r_ranks) = compress_interval_ranks(va, l_iv, r_iv, interner);
+  m = r_ranks.len;
+  init_links = loop i {
+    initial .ls: [int] = [];
+    while i < m;
+    ls' = ls.push(-1);
+  }.ls;
+  dr = RankPair(lo: 0, hi: 0);
+  overlaps = (lo: int, hi: int) -> if half_open then lo < hi else lo <= hi;
+  st = loop l_idx {
+    initial .cur_va = va;
+    initial .act = SweepActive(prev: init_links, next: init_links, head: -1, tail: -1, cursor: 0, expiry: []);
+    initial .out: [ValId] = [];
+    while l_idx < l_ranks.len;
+    lr = l_ranks[l_idx] else #outOfBounds -> dr;
+    lv = (l_iv[l_idx] else #outOfBounds -> dt).val;
+    a1 = sweep_advance_active(act, r_ranks, lr.lo, half_open);
+    em1 = loop {
+      initial .va_e = cur_va;
+      initial .o_e = out;
+      initial .cur = a1.head;
+      while cur >= 0;
+      (va_n, tup) = val_tuple(va_e, [lv, (r_iv[cur] else #outOfBounds -> dt).val]);
+      va_e' = va_n;
+      o_e' = o_e.push(tup);
+      cur' = a1.next[cur] else #outOfBounds -> -1;
+    };
+    em2 = loop {
+      initial .va_e = em1.va_e;
+      initial .o_e = em1.o_e;
+      initial .k = a1.cursor;
+      while k < m && overlaps((r_ranks[k] else #outOfBounds -> dr).lo, lr.hi);
+      (va_n, tup) = val_tuple(va_e, [lv, (r_iv[k] else #outOfBounds -> dt).val]);
+      va_e' = va_n;
+      o_e' = o_e.push(tup);
+      k' = k + 1;
+    };
+    cur_va' = em2.va_e;
+    out' = em2.o_e;
+    act' = a1;
+  };
+  (st.cur_va, st.out)
+}
+
+/// Sorts and merges half-open [ValSpan] items into canonical disjoint ascending spans.
+canonicalize_spans(va: ValArena, spans: [ValSpan], interner: OptInterner) -> [ValSpan] {
+  n = spans.len;
+  if n <= 1 { spans } else {
+    ds = ValSpan(lo: ValId(raw: 0), hi: ValId(raw: 0));
+    sorted = loop {
+      initial .cur = spans;
+      initial width = 1;
+      while width < n;
+      next_a = loop {
+        initial pos = 0;
+        initial .out: [ValSpan] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        out' = loop {
+          initial l = pos;
+          initial r = mid;
+          initial .acc = out;
+          while l < mid || r < end;
+          take_l = if l >= mid { false } else if r >= end { true } else {
+            sa = cur[l] else #outOfBounds -> ds;
+            sb = cur[r] else #outOfBounds -> ds;
+            c0 = cmp_keys_opt(va, sa.lo, sb.lo, interner);
+            if !ord_is_eq(c0) then ord_is_lt(c0) else !ord_is_gt(cmp_keys_opt(va, sa.hi, sb.hi, interner))
+          };
+          if take_l {
+            acc' = acc.push(cur[l] else #outOfBounds -> ds);
+            l' = l + 1;
+          } else {
+            acc' = acc.push(cur[r] else #outOfBounds -> ds);
+            r' = r + 1;
+          };
+        }.acc;
+        pos' = end;
+      }.out;
+      cur' = next_a;
+      width' = width * 2;
+    }.cur;
+    loop i {
+      initial .merged: [ValSpan] = [];
+      while i < sorted.len;
+      cur_s = sorted[i] else #outOfBounds -> ds;
+      if merged.len > 0 {
+        last = merged[merged.len - 1] else #outOfBounds -> ds;
+        if !ord_is_gt(cmp_keys_opt(va, cur_s.lo, last.hi, interner)) {
+          if ord_is_gt(cmp_keys_opt(va, cur_s.hi, last.hi, interner)) {
+            merged' = merged.set(merged.len - 1, ValSpan(lo: last.lo, hi: cur_s.hi))
+              else #outOfBounds -> merged;
+          };
+        } else {
+          merged' = merged.push(cur_s);
+        };
+      } else {
+        merged' = merged.push(cur_s);
+      };
+    }.merged
+  }
+}
+
+/// Computes canonical union, intersection, or difference of two canonical half-open span arrays.
+range_algebra_spans(va: ValArena, a: [ValSpan], b: [ValSpan], mode: int, interner: OptInterner) -> [ValSpan] {
+  ds = ValSpan(lo: ValId(raw: 0), hi: ValId(raw: 0));
+  if mode == RANGE_ALG_UNION { canonicalize_spans(va, a.concat(b), interner) } else if mode
+    == RANGE_ALG_INTERSECT {
+    loop {
+      initial i = 0;
+      initial j = 0;
+      initial .out: [ValSpan] = [];
+      while i < a.len && j < b.len;
+      sa = a[i] else #outOfBounds -> ds;
+      sb = b[j] else #outOfBounds -> ds;
+      lo = if !ord_is_lt(cmp_keys_opt(va, sa.lo, sb.lo, interner)) then sa.lo else sb.lo;
+      hi = if !ord_is_gt(cmp_keys_opt(va, sa.hi, sb.hi, interner)) then sa.hi else sb.hi;
+      if ord_is_lt(cmp_keys_opt(va, lo, hi, interner)) {
+        out' = out.push(ValSpan(lo:, hi:));
+      };
+      c = cmp_keys_opt(va, sa.hi, sb.hi, interner);
+      if ord_is_lt(c) {
+        i' = i + 1;
+      } else if ord_is_gt(c) {
+        j' = j + 1;
+      } else {
+        i' = i + 1;
+        j' = j + 1;
+      };
+    }.out
+  } else {
+    loop i {
+      initial .j = 0;
+      initial .out: [ValSpan] = [];
+      while i < a.len;
+      sa = a[i] else #outOfBounds -> ds;
+      sub = loop {
+        initial .lo = sa.lo;
+        initial .rj = j;
+        initial .o = out;
+        initial .done = false;
+        while rj < b.len && !done;
+        sb = b[rj] else #outOfBounds -> ds;
+        if !ord_is_gt(cmp_keys_opt(va, sb.hi, lo, interner)) {
+          rj' = rj + 1;
+        } else if !ord_is_lt(cmp_keys_opt(va, sb.lo, sa.hi, interner)) {
+          done' = true;
+        } else {
+          o1 = if ord_is_gt(cmp_keys_opt(va, sb.lo, lo, interner)) then o.push(
+            ValSpan(lo:, hi: sb.lo),
+          ) else o;
+          if !ord_is_lt(cmp_keys_opt(va, sb.hi, sa.hi, interner)) {
+            o' = o1;
+            lo' = sa.hi;
+            done' = true;
+          } else {
+            o' = o1;
+            lo' = sb.hi;
+            rj' = rj + 1;
+          };
+        };
+      };
+      j' = sub.rj;
+      out' = if ord_is_lt(cmp_keys_opt(va, sub.lo, sa.hi, interner)) {
+        sub.o.push(ValSpan(lo: sub.lo, hi: sa.hi))
+      } else { sub.o };
+    }.out
+  }
+}

@@ -1,0 +1,83 @@
+//! Differential probe support for `scan_prims`, `seq_prims`, `seq_sort_prims`, and `seq_slice_key`.
+
+import intern.interner.{interner_new};
+
+import kernel.coll_store.{CollStore, coll_store_new};
+
+import kernel.error.{builtin_atoms_from_interner, opt_interner_none, opt_val_none, opt_val_some};
+
+import kernel.scan_prims.{
+  FAST_OP_INT_ADD,
+  SCAN_DIR_EXCLUSIVE,
+  SCAN_FLAG_HAS_INIT,
+  SCAN_STRAT_CANONICAL_TREE,
+  eval_prefix_scan_elems,
+};
+
+import kernel.seq_prims.{
+  eval_seq_concat,
+  eval_seq_make,
+  eval_seq_ordered_values,
+  eval_seq_range_summary,
+  eval_seq_slice,
+};
+
+import kernel.seq_slice_key.{SLICE_KEY_FLAG_INCLUSIVE_HI, eval_seq_slice_by_key_with};
+
+import kernel.seq_sort_prims.{SORT_FLAG_DESC, eval_seq_chunk_by_with, eval_seq_sort_with};
+
+import kernel.tests.probe_coll_remap.{alloc_int_pvec, coll_res_ints};
+
+import kernel.value_types.{ValArena, ValId, val_i64};
+
+/// Probes `eval_prefix_scan_elems`, `eval_seq_*`, `SeqSort`, `SeqChunkBy`, and `SeqSliceByKey`.
+probe_scan_seq(xs: [int], lo: int, hi: int) -> [int] {
+  (_, atoms) = builtin_atoms_from_interner(interner_new());
+  st0 = coll_store_new();
+  (st1, pv) = alloc_int_pvec(st0, xs);
+  elems = loop i {
+    initial .va = st1.vals;
+    initial .vs: [ValId] = [];
+    while i < xs.len;
+    (va1, vi) = val_i64(va, xs[i] else #outOfBounds -> 0);
+    va' = va1;
+    vs' = vs.push(vi);
+  };
+  (va1, v_init) = val_i64(elems.va, 100);
+  (va2, v_lo) = val_i64(va1, lo);
+  (va3, v_hi) = val_i64(va2, hi);
+  (va4, v_desc) = val_i64(va3, SORT_FLAG_DESC);
+  (va5, v_slk) = val_i64(va4, SLICE_KEY_FLAG_INCLUSIVE_HI);
+  (va6, v_fn) = val_i64(va5, 0);
+  st2 = CollStore(vals: va6, pmaps: st1.pmaps, pvecs: st1.pvecs, pbytes: st1.pbytes, handles: st1.handles);
+  id_cb = (cur_va: ValArena, _f: ValId, a: ValId, _b: ValId) -> #ok(cur_va, a);
+  key_cb = (cs: CollStore, _f: ValId, _k: ValId, v: ValId) -> #ok(cs, v);
+  fl_inc = FAST_OP_INT_ADD * 32;
+  fl_exc = SCAN_DIR_EXCLUSIVE + SCAN_STRAT_CANONICAL_TREE * 4 + SCAN_FLAG_HAS_INIT + FAST_OP_INT_ADD * 32;
+  o_scan = coll_res_ints(
+    eval_prefix_scan_elems(st2, elems.vs, fl_inc, v_fn, opt_val_none(), atoms, id_cb),
+  ).concat(
+    coll_res_ints(eval_prefix_scan_elems(st2, elems.vs, fl_exc, v_fn, opt_val_some(v_init), atoms, id_cb)),
+  );
+  o_seq = coll_res_ints(eval_seq_make(st2, elems.vs))
+    .concat(coll_res_ints(eval_seq_concat(st2, [pv, pv], atoms)))
+    .concat(coll_res_ints(eval_seq_ordered_values(st2, [pv], opt_interner_none())))
+    .concat(coll_res_ints(eval_seq_slice(st2, [pv, v_lo, v_hi], atoms, opt_interner_none())))
+    .concat(coll_res_ints(eval_seq_range_summary(st2, [pv, v_lo, v_hi], atoms, opt_interner_none())));
+  o_slk: [int] = match eval_seq_sort_with(st2, [pv, v_fn], opt_interner_none(), key_cb) {
+    #err(_) -> [-1],
+    #ok(s_sorted, pv_sorted) -> coll_res_ints(
+      eval_seq_slice_by_key_with(
+        s_sorted,
+        [pv_sorted, v_slk, v_lo, v_hi],
+        atoms,
+        opt_interner_none(),
+        key_cb,
+      ),
+    ),
+  };
+  o_sort = coll_res_ints(eval_seq_sort_with(st2, [pv, v_desc], opt_interner_none(), key_cb))
+    .concat(coll_res_ints(eval_seq_chunk_by_with(st2, [pv, v_fn], atoms, opt_interner_none(), key_cb)))
+    .concat(o_slk);
+  o_scan.concat(o_seq).concat(o_sort)
+}

@@ -1,0 +1,476 @@
+//! Per-variant structural term hashing dispatch for `term_hash` (`zed/selfhost/kernel/term_hash_nodes.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/term_hash_nodes.rs` and `eval_par_fork.rs::hash_par_term` 1-to-1 across all
+//! 26 `Term` variants and all `Pattern` variants for bit-exact BLAKE3 parity.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{SymId, interner_resolve_or_empty};
+
+import kernel.analysis.{collect_pattern_bindings};
+
+import kernel.error.{OptInterner};
+
+import kernel.keypath_hash.{hash_value_iter_opt};
+
+import kernel.term.{
+  KernelDagChunk,
+  MatchArm,
+  ReindexWitness,
+  Term,
+  TermArena,
+  TermField,
+  fold_policy_to_tag,
+  par_fork_join_mode_to_tag,
+  pat_get,
+  term_get,
+};
+
+import kernel.term_prim.{Prim, prim_debug_name};
+
+import kernel.value_types.{PatId, TermId, ValArena};
+
+/// Sentinel binder position denoting a closed subterm (mirrors `usize::MAX`).
+CLOSED_BIND_POS = 1000000000000;
+
+/// Worklist item for iterative alpha-invariant term hashing (`term_hash.rs::TermWork`).
+type TermWork = #enter(TermId) | #pushBind(SymId) | #popBinds(int) | #finish(TermId, Digest, int, int);
+
+/// Child hash result pairing its digest with the outermost captured binder depth (`CLOSED_BIND_POS` when
+/// closed).
+struct TermHashRes { digest: Digest, min_pos: int }
+
+/// Hashes [sym] with tag `1` + UTF-8 spelling when [interner] is present, else tag `0` + `u32`.
+hash_term_sym(h: Hasher, sym: SymId, interner: OptInterner) -> Hasher = if interner.has {
+  h.write_tag(1).write_str(interner_resolve_or_empty(interner.it, sym))
+} else { h.write_tag(0).write_u32(sym.raw) };
+
+/// Hashes a primitive operator using its exact Rust `Debug` spelling (`hash_prim`).
+hash_term_prim(h: Hasher, prim: Prim) -> Hasher = h.write_str(prim_debug_name(prim));
+
+/// Hashes a [ReindexWitness] (`hash_witness`).
+hash_term_witness(h: Hasher, w: ReindexWitness, interner: OptInterner) -> Hasher = match w {
+  #identity -> h.write_tag(0),
+  #residue -> h.write_tag(1),
+  #catalog(s) -> hash_term_sym(h.write_tag(2), s, interner),
+};
+
+/// Iteratively hashes pattern [root_pat] matching `term_hash.rs::hash_pattern_iter`.
+hash_pattern_iter(h: Hasher, va: ValArena, ta: TermArena, root_pat: PatId, interner: OptInterner) -> Hasher {
+  empty_p: [PatId] = [];
+  loop {
+    initial .cur_h = h;
+    initial .stack: [PatId] = [root_pat];
+    while stack.len > 0;
+    (rest, pid) = stack.pop() else #empty -> (empty_p, PatId(raw: 0));
+    match pat_get(ta, pid) {
+      #wildcard -> {
+        cur_h' = cur_h.write_tag(0);
+        stack' = rest;
+      },
+      #bind(_) -> {
+        cur_h' = cur_h.write_tag(1);
+        stack' = rest;
+      },
+      #lit(v) -> {
+        cur_h' = hash_value_iter_opt(cur_h.write_tag(2), va, v, interner);
+        stack' = rest;
+      },
+      #atom(name, payload) -> {
+        cur_h' = hash_term_sym(cur_h.write_tag(3), name, interner).write_u64(payload.len);
+        stack' = loop i {
+          initial .s = rest;
+          while i < payload.len;
+          p = payload[payload.len - 1 - i] else #outOfBounds -> PatId(raw: 0);
+          s' = s.push(p);
+        }.s;
+      },
+      #anyAtom(opt_bind) -> {
+        is_some = match opt_bind { #none -> false, _ -> true };
+        cur_h' = cur_h.write_tag(4).write_bool(is_some);
+        stack' = rest;
+      },
+      #tuple(elems) -> {
+        cur_h' = cur_h.write_tag(5).write_u64(elems.len);
+        stack' = loop i {
+          initial .s = rest;
+          while i < elems.len;
+          p = elems[elems.len - 1 - i] else #outOfBounds -> PatId(raw: 0);
+          s' = s.push(p);
+        }.s;
+      },
+    };
+  }.cur_h
+}
+
+/// Schedules [child] under additional local [binds] onto [work] (`push_bound_child`).
+push_bound_child(work: [TermWork], child: TermId, binds: [SymId]) -> [TermWork] {
+  if binds.len == 0 { work.push(#enter(child)) } else {
+    w0 = work.push(#popBinds(binds.len)).push(#enter(child));
+    loop i {
+      initial .w = w0;
+      while i < binds.len;
+      b = binds[binds.len - 1 - i] else #outOfBounds -> SymId(raw: 0);
+      w' = w.push(#pushBind(b));
+    }.w
+  }
+}
+
+/// Appends a `#finish` work item for [tid].
+push_finish_term(
+  tid: TermId,
+  h: Hasher,
+  child_count: int,
+  entry_depth: int,
+  work: [TermWork],
+) -> [TermWork] = work.push(#finish(tid, h.finish, child_count, entry_depth));
+
+/// Pushes reversed child `#enter` items onto [work].
+push_enter_terms_rev(ts: [TermId], work: [TermWork]) -> [TermWork] = loop i {
+  initial .w = work;
+  while i < ts.len;
+  t = ts[ts.len - 1 - i] else #outOfBounds -> TermId(raw: 0);
+  w' = w.push(#enter(t));
+}.w;
+
+/// Searches [binders] from right to left for [sym], returning its index or `-1`.
+find_binder_rpos(binders: [SymId], sym: SymId) -> int = loop i {
+  initial .pos = -1;
+  while i < binders.len && pos < 0;
+  idx = binders.len - 1 - i;
+  b = binders[idx] else #outOfBounds -> SymId(raw: -1);
+  if b.raw == sym.raw {
+    pos' = idx;
+  };
+}.pos;
+
+/// Dispatches `ParBool`, `ParFork`, and `DagSchedule` hashing (`eval_par_fork.rs::hash_par_term`).
+enter_term_hash_par(
+  tid: TermId,
+  term: Term,
+  interner: OptInterner,
+  entry_depth: int,
+  h: Hasher,
+  work: [TermWork],
+) -> [TermWork] = match term {
+  #parBool(op, full_scan, operands) -> {
+    op_tag = match op { #and -> 0, #or -> 1 };
+    h1 = h.write_tag(24).write_tag(op_tag).write_bool(full_scan).write_u32(operands.len);
+    push_enter_terms_rev(operands, push_finish_term(tid, h1, operands.len, entry_depth, work))
+  },
+  #parFork(join_mode, branches) -> {
+    h1 = h.write_tag(25).write_tag(par_fork_join_mode_to_tag(join_mode)).write_u32(branches.len);
+    push_enter_terms_rev(branches, push_finish_term(tid, h1, branches.len, entry_depth, work))
+  },
+  #dagSchedule(chunks, outputs) -> {
+    d = KernelDagChunk(bind: SymId(raw: 0), body: TermId(raw: 0));
+    h1 = loop i {
+      initial .ch_h = h.write_tag(26).write_u32(chunks.len);
+      while i < chunks.len;
+      ch = chunks[i] else #outOfBounds -> d;
+      ch_h' = hash_term_sym(ch_h, ch.bind, interner);
+    }.ch_h;
+    h2 = loop i {
+      initial .o_h = h1.write_u32(outputs.len);
+      while i < outputs.len;
+      sym = outputs[i] else #outOfBounds -> SymId(raw: 0);
+      o_h' = hash_term_sym(o_h, sym, interner);
+    }.o_h;
+    w0 = push_finish_term(tid, h2, chunks.len, entry_depth, work);
+    loop i {
+      initial .w = w0;
+      while i < chunks.len;
+      ch = chunks[chunks.len - 1 - i] else #outOfBounds -> d;
+      w' = w.push(#enter(ch.body));
+    }.w
+  },
+  _ -> work,
+};
+
+/// Dispatches `Gen`, `Port`, and parallel terms (`enter_term_hash_gen_io`).
+enter_term_hash_gen_io(
+  tid: TermId,
+  term: Term,
+  interner: OptInterner,
+  entry_depth: int,
+  h: Hasher,
+  work: [TermWork],
+) -> [TermWork] = match term {
+  #gen(state_var, opt_sv, init, step, guard, guard_pos) -> {
+    has_sv = match opt_sv { #none -> false, _ -> true };
+    gp_tag = match guard_pos { #before -> 0, #after -> 1 };
+    h1 = h.write_tag(20).write_bool(has_sv).write_tag(gp_tag);
+    binds = match opt_sv { #none -> [state_var], sv -> [state_var, sv] };
+    w0 = push_finish_term(tid, h1, 3, entry_depth, work);
+    w1 = push_bound_child(w0, guard, binds);
+    w2 = push_bound_child(w1, step, binds);
+    w2.push(#enter(init))
+  },
+  #port(op) -> {
+    h0 = h.write_tag(21);
+    match op {
+      #read(port) -> push_finish_term(
+        tid,
+        hash_term_sym(h0.write_tag(0), port, interner),
+        0,
+        entry_depth,
+        work,
+      ),
+      #lookup(port, key) -> {
+        h1 = hash_term_sym(h0.write_tag(1), port, interner);
+        push_finish_term(tid, h1, 1, entry_depth, work).push(#enter(key))
+      },
+      #push(port, opt_key, val) -> {
+        has_k = match opt_key { #none -> false, _ -> true };
+        h1 = hash_term_sym(h0.write_tag(2), port, interner).write_bool(has_k);
+        w0 = push_finish_term(tid, h1, 1 + (if has_k then 1 else 0), entry_depth, work).push(#enter(val));
+        match opt_key { #none -> w0, k -> w0.push(#enter(k)) }
+      },
+    }
+  },
+  other -> enter_term_hash_par(tid, other, interner, entry_depth, h, work),
+};
+
+/// Dispatches `Fold` and `Fix` (`enter_term_hash_gen_rec`).
+enter_term_hash_gen_rec(
+  tid: TermId,
+  term: Term,
+  interner: OptInterner,
+  entry_depth: int,
+  h: Hasher,
+  work: [TermWork],
+) -> [TermWork] = match term {
+  #fold(source, op, opt_id, depth, policy) -> {
+    h0 = h.write_tag(18).write_u32(depth).write_tag(fold_policy_to_tag(policy));
+    (h1, op_children) = match op {
+      #prim(p) -> (hash_term_prim(h0.write_tag(0), p), 0),
+      #func(_, consumes_atoms) -> (h0.write_tag(1).write_bool(consumes_atoms), 1),
+    };
+    has_id = match opt_id { #none -> false, _ -> true };
+    h2 = h1.write_bool(has_id);
+    w0 = push_finish_term(tid, h2, 1 + op_children + (if has_id then 1 else 0), entry_depth, work);
+    w1 = match opt_id { #none -> w0, id_t -> w0.push(#enter(id_t)) };
+    w2 = match op { #prim(_) -> w1, #func(func, _) -> w1.push(#enter(func)) };
+    w2.push(#enter(source))
+  },
+  #fix(self_var, init, step, kind) -> {
+    h0 = h.write_tag(19);
+    match kind {
+      #lattice(join) -> {
+        w0 = push_finish_term(tid, h0.write_tag(0), 3, entry_depth, work).push(#enter(join));
+        push_bound_child(w0, step, [self_var]).push(#enter(init))
+      },
+      #definedness(key_var, opt_d) -> {
+        has_d = match opt_d { #none -> false, _ -> true };
+        h1 = h0.write_tag(1).write_bool(has_d);
+        w0 = push_finish_term(tid, h1, 2 + (if has_d then 1 else 0), entry_depth, work);
+        w1 = match opt_d { #none -> w0, d -> w0.push(#enter(d)) };
+        push_bound_child(w1, step, [self_var, key_var]).push(#enter(init))
+      },
+    }
+  },
+  other -> enter_term_hash_gen_io(tid, other, interner, entry_depth, h, work),
+};
+
+/// Dispatches `Fam`, `Reindex`, and `Discard` (`enter_term_hash_gen_fam`).
+enter_term_hash_gen_fam(
+  tid: TermId,
+  term: Term,
+  interner: OptInterner,
+  entry_depth: int,
+  h: Hasher,
+  work: [TermWork],
+) -> [TermWork] = match term {
+  #fam(domain, key_var, body) -> {
+    w0 = push_finish_term(tid, h.write_tag(15), 2, entry_depth, work);
+    push_bound_child(w0, body, [key_var]).push(#enter(domain))
+  },
+  #reindex(source, key_var, opt_vv, new_key, opt_nv, witness) -> {
+    has_vv = match opt_vv { #none -> false, _ -> true };
+    has_nv = match opt_nv { #none -> false, _ -> true };
+    h1 = hash_term_witness(h.write_tag(16).write_bool(has_vv).write_bool(has_nv), witness, interner);
+    binds = match opt_vv { #none -> [key_var], vv -> [key_var, vv] };
+    w0 = push_finish_term(tid, h1, 2 + (if has_nv then 1 else 0), entry_depth, work);
+    w1 = match opt_nv { #none -> w0, nv -> push_bound_child(w0, nv, binds) };
+    push_bound_child(w1, new_key, binds).push(#enter(source))
+  },
+  #discard(source, key_var, val_var, pred, mode) -> {
+    m_tag = match mode { #shallow -> 0, #topDown -> 1 };
+    w0 = push_finish_term(tid, h.write_tag(17).write_tag(m_tag), 2, entry_depth, work);
+    push_bound_child(w0, pred, [key_var, val_var]).push(#enter(source))
+  },
+  other -> enter_term_hash_gen_rec(tid, other, interner, entry_depth, h, work),
+};
+
+/// Dispatches `Tuple`, `Record`, `RecordWith`, `Field`, `Range`, `Atom`, `KeyPath` (`enter_term_hash_data`).
+enter_term_hash_data(
+  tid: TermId,
+  term: Term,
+  interner: OptInterner,
+  entry_depth: int,
+  h: Hasher,
+  work: [TermWork],
+) -> [TermWork] = match term {
+  #tuple(elems) -> push_enter_terms_rev(
+    elems,
+    push_finish_term(tid, h.write_tag(10), elems.len, entry_depth, work),
+  ),
+  #record(fields) -> {
+    d = TermField(name: SymId(raw: 0), term: TermId(raw: 0));
+    h1 = loop i {
+      initial .cur = h.write_tag(11).write_u64(fields.len);
+      while i < fields.len;
+      f = fields[i] else #outOfBounds -> d;
+      cur' = hash_term_sym(cur, f.name, interner);
+    }.cur;
+    w0 = push_finish_term(tid, h1, fields.len, entry_depth, work);
+    loop i {
+      initial .w = w0;
+      while i < fields.len;
+      f = fields[fields.len - 1 - i] else #outOfBounds -> d;
+      w' = w.push(#enter(f.term));
+    }.w
+  },
+  #recordWith(target, updates) -> {
+    d = TermField(name: SymId(raw: 0), term: TermId(raw: 0));
+    h1 = loop i {
+      initial .cur = h.write_tag(12).write_u64(updates.len);
+      while i < updates.len;
+      u = updates[i] else #outOfBounds -> d;
+      cur' = hash_term_sym(cur, u.name, interner);
+    }.cur;
+    w0 = push_finish_term(tid, h1, 1 + updates.len, entry_depth, work);
+    w1 = loop i {
+      initial .w = w0;
+      while i < updates.len;
+      u = updates[updates.len - 1 - i] else #outOfBounds -> d;
+      w' = w.push(#enter(u.term));
+    }.w;
+    w1.push(#enter(target))
+  },
+  #field(target, field) -> push_finish_term(
+    tid,
+    hash_term_sym(h.write_tag(13), field, interner),
+    1,
+    entry_depth,
+    work,
+  ).push(#enter(target)),
+  #range(start, opt_end, inclusive) -> {
+    has_e = match opt_end { #none -> false, _ -> true };
+    h1 = h.write_tag(14).write_bool(has_e).write_bool(inclusive);
+    w0 = push_finish_term(tid, h1, 1 + (if has_e then 1 else 0), entry_depth, work);
+    w1 = match opt_end { #none -> w0, e -> w0.push(#enter(e)) };
+    w1.push(#enter(start))
+  },
+  #atom(name, payload) -> push_enter_terms_rev(
+    payload,
+    push_finish_term(tid, hash_term_sym(h.write_tag(22), name, interner), payload.len, entry_depth, work),
+  ),
+  #keyPath(parts) -> push_enter_terms_rev(
+    parts,
+    push_finish_term(tid, h.write_tag(23), parts.len, entry_depth, work),
+  ),
+  other -> enter_term_hash_gen_fam(tid, other, interner, entry_depth, h, work),
+};
+
+/// Dispatches `If`, `Else`, and `Match` (`enter_term_hash_ctrl`).
+enter_term_hash_ctrl(
+  va: ValArena,
+  ta: TermArena,
+  tid: TermId,
+  term: Term,
+  interner: OptInterner,
+  entry_depth: int,
+  h: Hasher,
+  work: [TermWork],
+) -> [TermWork] = match term {
+  #ifExpr(cond, then_br, else_br) -> push_finish_term(tid, h.write_tag(7), 3, entry_depth, work)
+    .push(#enter(else_br))
+    .push(#enter(then_br))
+    .push(#enter(cond)),
+  #elseExpr(expr, atoms, opt_bind, fallback) -> {
+    h1 = loop i {
+      initial .cur = h.write_tag(8).write_u64(atoms.len);
+      while i < atoms.len;
+      a = atoms[i] else #outOfBounds -> SymId(raw: 0);
+      cur' = hash_term_sym(cur, a, interner);
+    }.cur;
+    has_b = match opt_bind { #none -> false, _ -> true };
+    w0 = push_finish_term(tid, h1.write_bool(has_b), 2, entry_depth, work);
+    w1 = match opt_bind { #none -> w0.push(#enter(fallback)), b -> push_bound_child(w0, fallback, [b]) };
+    w1.push(#enter(expr))
+  },
+  #matchExpr(scrutinee, arms) -> {
+    d = MatchArm(pattern: PatId(raw: 0), body: TermId(raw: 0));
+    h1 = loop i {
+      initial .cur = h.write_tag(9).write_u64(arms.len);
+      while i < arms.len;
+      arm = arms[i] else #outOfBounds -> d;
+      cur' = hash_pattern_iter(cur, va, ta, arm.pattern, interner);
+    }.cur;
+    w0 = push_finish_term(tid, h1, 1 + arms.len, entry_depth, work);
+    w1 = loop i {
+      initial .w = w0;
+      while i < arms.len;
+      arm = arms[arms.len - 1 - i] else #outOfBounds -> d;
+      binds = collect_pattern_bindings(ta, arm.pattern);
+      w' = push_bound_child(w, arm.body, binds);
+    }.w;
+    w1.push(#enter(scrutinee))
+  },
+  other -> enter_term_hash_data(tid, other, interner, entry_depth, h, work),
+};
+
+/// Main per-node dispatch entry for iterative structural term hashing (`enter_term_hash`).
+enter_term_hash(
+  va: ValArena,
+  ta: TermArena,
+  tid: TermId,
+  interner: OptInterner,
+  binders: [SymId],
+  work: [TermWork],
+  results: [TermHashRes],
+) -> ([TermWork], [TermHashRes]) {
+  h0 = hasher_new(#value);
+  match term_get(ta, tid) {
+    #none -> (work, results.push(TermHashRes(digest: h0.write_tag(0).finish, min_pos: CLOSED_BIND_POS))),
+    term -> {
+      depth = binders.len;
+      match term {
+        #lit(val) -> {
+          d = hash_value_iter_opt(h0.write_tag(1), va, val, interner).finish;
+          (work, results.push(TermHashRes(digest: d, min_pos: CLOSED_BIND_POS)))
+        },
+        #var(sym) -> {
+          pos = find_binder_rpos(binders, sym);
+          if pos >= 0 {
+            d = h0.write_tag(2).write_tag(0).write_u64(binders.len - 1 - pos).finish;
+            (work, results.push(TermHashRes(digest: d, min_pos: pos)))
+          } else {
+            d = hash_term_sym(h0.write_tag(2).write_tag(1), sym, interner).finish;
+            (work, results.push(TermHashRes(digest: d, min_pos: CLOSED_BIND_POS)))
+          }
+        },
+        #letBind(name, value, body) -> {
+          w0 = push_finish_term(tid, h0.write_tag(3), 2, depth, work);
+          (push_bound_child(w0, body, [name]).push(#enter(value)), results)
+        },
+        #lambda(params, body) -> {
+          w0 = push_finish_term(tid, h0.write_tag(4).write_u64(params.len), 1, depth, work);
+          (push_bound_child(w0, body, params), results)
+        },
+        #app(callee, args) -> {
+          w0 = push_finish_term(tid, h0.write_tag(5), 1 + args.len, depth, work);
+          (push_enter_terms_rev(args, w0).push(#enter(callee)), results)
+        },
+        #prim(prim, args) -> {
+          w0 = push_finish_term(tid, hash_term_prim(h0.write_tag(6), prim), args.len, depth, work);
+          (push_enter_terms_rev(args, w0), results)
+        },
+        other -> (enter_term_hash_ctrl(va, ta, tid, other, interner, depth, h0, work), results),
+      }
+    },
+  }
+}

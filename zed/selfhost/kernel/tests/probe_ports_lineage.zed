@@ -1,0 +1,145 @@
+//! Differential probe support for `port`, `port_tx`, `port_policy`, and `analysis_ports`.
+
+import intern.interner.{SymId, interner_intern, interner_new};
+
+import kernel.analysis_ports.{has_eager_port_push, has_eager_port_push_with_captures};
+
+import kernel.error.{builtin_atoms_from_interner, opt_interner_some, opt_val_some};
+
+import kernel.port.{
+  MemoryPorts,
+  check_port_in_pure_regions,
+  check_port_push_in_pure_regions,
+  memory_ports_new,
+  ports_add_input,
+  ports_add_interchangeable,
+  ports_add_log,
+  ports_add_lookup,
+  ports_add_output,
+  ports_lookup_with_interner,
+  ports_output_entries,
+  ports_read_with_interner,
+};
+
+import kernel.port_policy.{derive_interchangeable_int};
+
+import kernel.port_tx.{
+  ports_apply_committed,
+  ports_begin_tx,
+  ports_push,
+  ports_remaining_capacity,
+  ports_rollback_tx,
+  ports_take_tx,
+};
+
+import kernel.term.{term_alloc, term_arena_new};
+
+import kernel.tests.probe_fold.{probe_str_bytes};
+
+import kernel.value_types.{
+  Closure,
+  FamilyEntry,
+  PureRegionCtx,
+  RecordEntry,
+  ValArena,
+  ValId,
+  val_arena_new,
+  val_closure,
+  val_get,
+  val_i64,
+};
+
+import num.int.{int_to_string};
+
+import num.int.convert.{int_to_i64};
+
+/// Probes eager-push static analysis for direct, log-exempt, lambda, and captured-closure calls.
+probe_eager_flags(
+  va: ValArena,
+  ports: MemoryPorts,
+  p_out: SymId,
+  p_log: SymId,
+  sx: SymId,
+  v1: ValId,
+) -> [int] {
+  (ta0, t_v) = term_alloc(term_arena_new(), #lit(v1));
+  (ta1, t_push_out) = term_alloc(ta0, #port(#push(p_out, #none, t_v)));
+  (ta2, t_push_log) = term_alloc(ta1, #port(#push(p_log, #none, t_v)));
+  (ta3, t_lam) = term_alloc(ta2, #lambda([sx], t_push_out));
+  (ta4, t_var) = term_alloc(ta3, #var(sx));
+  (ta5, t_app) = term_alloc(ta4, #app(t_var, [t_v]));
+  (va1, cl_v) = val_closure(va, Closure(params: [sx], body: t_push_out, captures: []));
+  [
+    if has_eager_port_push(va1, ta5, t_push_out, ports) then 1 else 0,
+    if has_eager_port_push(va1, ta5, t_push_log, ports) then 1 else 0,
+    if has_eager_port_push(va1, ta5, t_lam, ports) then 1 else 0,
+    if has_eager_port_push_with_captures(
+      va1,
+      ta5,
+      t_app,
+      ports,
+      [RecordEntry(key: sx, val: cl_v)],
+    ) then 1 else 0,
+  ]
+}
+
+/// Probes `port_policy` (pure-region checks + BLAKE3 `0x49` derivation), `MemoryPorts` tx/capacity, and
+/// `has_eager_port_push`.
+probe_ports_and_analysis(seed: int, kp_int: int) -> [int] {
+  (it0, atoms) = builtin_atoms_from_interner(interner_new());
+  (it1, p_in) = interner_intern(it0, "in_port");
+  (it2, p_out) = interner_intern(it1, "out_port");
+  (it3, p_log) = interner_intern(it2, "log_port");
+  (it4, p_rng) = interner_intern(it3, "rng_port");
+  (it5, sx) = interner_intern(it4, "f");
+  (va0, v1) = val_i64(val_arena_new(), 10);
+  (va1, v2) = val_i64(va0, 20);
+  (va2, v_kp) = val_i64(va1, kp_int);
+  ic_bytes = probe_str_bytes(
+    int_to_string(derive_interchangeable_int(va2, seed, [v_kp], opt_interner_some(it5))),
+  );
+  p0 = ports_add_input(memory_ports_new(), p_in, v1, #all);
+  p1 = ports_add_output(p0, p_out, #distinctKeys, true, 2);
+  p2 = ports_add_log(p1, p_log);
+  p3 = ports_add_interchangeable(p2, p_rng, seed);
+  p4 = ports_add_lookup(p3, va2, p_in, [FamilyEntry(key: v1, val: v2)], #all);
+  r_pol = match check_port_in_pure_regions([PureRegionCtx(kind: #fold, keypath: [])], p_in, false, p4) {
+    #ok(_) -> 1,
+    #err(_) -> 0,
+  };
+  w_pol = match check_port_push_in_pure_regions([PureRegionCtx(kind: #fam, keypath: [])], p_out, true, p4) {
+    #ok(_) -> 1,
+    #err(_) -> 0,
+  };
+  (p5, mk1) = ports_begin_tx(p4);
+  (p6, va3, ack1) = match ports_push(p5, va2, p_out, opt_val_some(v1), v2, [v1], atoms) {
+    #ok(vaa, pa, av) -> (pa, vaa, av),
+    #err(_) -> (p5, va2, v1),
+  };
+  p7 = ports_rollback_tx(p6, mk1);
+  (p8, mk2) = ports_begin_tx(p7);
+  (p9, va4, _) = match ports_push(p8, va3, p_out, opt_val_some(v1), v2, [v1], atoms) {
+    #ok(vaa, pa, av) -> (pa, vaa, av),
+    #err(_) -> (p8, va3, v1),
+  };
+  (p10, staged) = ports_take_tx(p9, mk2);
+  (p11, va5) = match ports_apply_committed(p10, va4, staged, atoms) {
+    #ok(vaa, pa) -> (pa, vaa),
+    #err(_) -> (p10, va4),
+  };
+  rem_c = ports_remaining_capacity(p11, p_out);
+  rem_cap = if rem_c.valid then rem_c.cap else -1;
+  outs = ports_output_entries(p11, p_out);
+  rd_ok = match ports_read_with_interner(p11, va5, p_in, [v_kp], opt_interner_some(it5)) {
+    #ok(va_r, _, v) -> match val_get(va_r, v) { #int(n) -> int_to_i64(n) else #none -> -1, _ -> -2 },
+    #err(_) -> -3,
+  };
+  lk_ok = match ports_lookup_with_interner(p11, va5, p_in, v1, [v_kp], atoms, opt_interner_some(it5)) {
+    #ok(va_l, _, v) -> match val_get(va_l, v) { #int(n) -> int_to_i64(n) else #none -> -1, _ -> -2 },
+    #err(_) -> -3,
+  };
+  ack_is_ok = match val_get(va5, ack1) { #atom(s, _) -> if s.raw == atoms.ok.raw then 1 else 0, _ -> 0 };
+  ic_bytes
+    .concat([r_pol, w_pol, ack_is_ok, rem_cap, outs.len, rd_ok, lk_ok])
+    .concat(probe_eager_flags(va5, p11, p_out, p_log, sx, v1))
+}

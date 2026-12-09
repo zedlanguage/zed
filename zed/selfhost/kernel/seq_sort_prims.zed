@@ -1,0 +1,295 @@
+//! Ordered sequence sorting, run chunking, and key-bounded binary-search slicing (`SeqSort`, `SeqChunkBy`,
+//! `SeqSliceByKey`) (`zed/selfhost/kernel/seq_sort_prims.zed`).
+//!
+//! Mirrors the sorting/chunking/key-slicing half of `crates/zed-kernel/src/seq_prims.rs` and
+//! `family_discard.rs::{parse_key_slice_args, slice_pvec_by_key}` 1-to-1.
+
+import kernel.coll_store.{CollRes, CollStore, ValidatedArg, coll_propagate_args};
+
+import kernel.error.{BuiltinAtoms, KernelError, OptInterner, OptVal, opt_val_none, opt_val_some};
+
+import kernel.prim_str_ext.{store_pvec_vals};
+
+import kernel.scan_prims.{expect_i64};
+
+import kernel.seq_prims.{eval_seq_reverse_only, extract_ordered_kv, is_sliceable};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_ord.{cmp_keys_opt};
+
+import kernel.value_types.{FamilyEntry, ValArena, ValId, val_get, val_is_atom};
+
+import num.error.{ord_is_eq, ord_is_gt, ord_is_lt};
+
+/// Sort flag bitmask: descending order (`1`).
+SORT_FLAG_DESC = 1;
+
+/// Sort flag bitmask: reverse only (`2`).
+SORT_FLAG_REVERSE_ONLY = 2;
+
+/// Sort flag bitmask: custom key projection function (`4`).
+SORT_FLAG_HAS_KEY_FN = 4;
+
+/// Sort flag bitmask: elide no-op sort (`8`).
+SORT_FLAG_ELIDE_NOOP = 8;
+
+/// Merges two adjacent sorted [FamilyEntry] runs stably by key (ascending or descending).
+merge_sort_keyed_run(
+  va: ValArena,
+  cur: [FamilyEntry],
+  lo: int,
+  mid: int,
+  hi: int,
+  is_desc: bool,
+  interner: OptInterner,
+  out: [FamilyEntry],
+) -> [FamilyEntry] {
+  df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  loop {
+    initial l = lo;
+    initial r = mid;
+    initial .acc = out;
+    while l < mid || r < hi;
+    take_l = if l >= mid { false } else if r >= hi { true } else {
+      o = cmp_keys_opt(
+        va,
+        (cur[l] else #outOfBounds -> df).key,
+        (cur[r] else #outOfBounds -> df).key,
+        interner,
+      );
+      if is_desc then !ord_is_lt(o) else !ord_is_gt(o)
+    };
+    if take_l {
+      acc' = acc.push(cur[l] else #outOfBounds -> df);
+      l' = l + 1;
+    } else {
+      acc' = acc.push(cur[r] else #outOfBounds -> df);
+      r' = r + 1;
+    };
+  }.acc
+}
+
+/// Stable `O(n log n)` bottom-up merge sort over keyed [FamilyEntry] pairs.
+stable_sort_keyed_entries(
+  va: ValArena,
+  keyed: [FamilyEntry],
+  is_desc: bool,
+  interner: OptInterner,
+) -> [FamilyEntry] {
+  n = keyed.len;
+  if n <= 1 { keyed } else {
+    loop {
+      initial .cur = keyed;
+      initial width = 1;
+      while width < n;
+      next_a = loop {
+        initial pos = 0;
+        initial .out: [FamilyEntry] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        out' = merge_sort_keyed_run(va, cur, pos, mid, end, is_desc, interner, out);
+        pos' = end;
+      }.out;
+      cur' = next_a;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Evaluates `SeqSort(coll, flags [, key_fn])` using stable `O(n log n)` merge sort + [key_cb].
+eval_seq_sort_with(
+  store: CollStore,
+  args: [ValId],
+  interner: OptInterner,
+  key_cb: (CollStore, ValId, ValId, ValId) -> CollRes,
+) -> CollRes {
+  prim: Prim = #seqSort;
+  if args.len < 2 || args.len > 3 { #err(#typeMismatch(prim)) } else {
+    coll = args[0] else #outOfBounds -> ValId(raw: 0);
+    fv = args[1] else #outOfBounds -> ValId(raw: 0);
+    kf_opt = if args.len == 3 then opt_val_some(
+      args[2] else #outOfBounds -> ValId(raw: 0),
+    ) else opt_val_none();
+    match expect_i64(store.vals, fv, prim) {
+      #err(e) -> #err(e),
+      #ok(flags) -> if bitAnd(flags, SORT_FLAG_ELIDE_NOOP) != 0 || val_is_atom(store.vals, coll) {
+        #ok(store, coll)
+      } else if kf_opt.valid && val_is_atom(store.vals, kf_opt.val) { #ok(store, kf_opt.val) } else if bitAnd(
+        flags,
+        SORT_FLAG_REVERSE_ONLY,
+      )
+        != 0 { eval_seq_reverse_only(store, prim, coll, interner) } else {
+        eval_seq_sort_body(
+          store,
+          coll,
+          bitAnd(flags, SORT_FLAG_DESC) != 0,
+          bitAnd(flags, SORT_FLAG_HAS_KEY_FN) != 0,
+          kf_opt,
+          interner,
+          key_cb,
+        )
+      },
+    }
+  }
+}
+
+/// Executes key extraction and stable merge sort for `eval_seq_sort_with`.
+eval_seq_sort_body(
+  store: CollStore,
+  coll: ValId,
+  is_desc: bool,
+  has_kf: bool,
+  kf_opt: OptVal,
+  interner: OptInterner,
+  key_cb: (CollStore, ValId, ValId, ValId) -> CollRes,
+) -> CollRes = if has_kf && !kf_opt.valid { #err(#typeMismatch(#seqSort)) } else {
+  match extract_ordered_kv(store, #seqSort, "sort", coll, interner) {
+    #err(e) -> #err(e),
+    #ok(va1, entries) -> {
+      s1 = CollStore(
+        vals: va1,
+        pmaps: store.pmaps,
+        pvecs: store.pvecs,
+        pbytes: store.pbytes,
+        handles: store.handles,
+      );
+      df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+      built = loop i {
+        initial .cur_s = s1;
+        initial .keyed: [FamilyEntry] = [];
+        initial .stop_kind = 0;
+        initial .early_v = ValId(raw: 0);
+        initial .err_v: KernelError = #outOfFuel;
+        while i < entries.len && stop_kind == 0;
+        e = entries[i] else #outOfBounds -> df;
+        if has_kf {
+          match key_cb(cur_s, kf_opt.val, e.key, e.val) {
+            #err(err) -> {
+              stop_kind' = 2;
+              err_v' = err;
+            },
+            #ok(s2, kv) -> {
+              cur_s' = s2;
+              if val_is_atom(s2.vals, kv) {
+                stop_kind' = 1;
+                early_v' = kv;
+              } else {
+                keyed' = keyed.push(FamilyEntry(key: kv, val: e.val));
+              };
+            },
+          };
+        } else {
+          keyed' = keyed.push(FamilyEntry(key: e.val, val: e.val));
+        };
+      };
+      if built.stop_kind == 2 { #err(built.err_v) } else if built.stop_kind == 1 {
+        #ok(built.cur_s, built.early_v)
+      } else {
+        sorted = stable_sort_keyed_entries(built.cur_s.vals, built.keyed, is_desc, interner);
+        vals = loop i {
+          initial .out: [ValId] = [];
+          while i < sorted.len;
+          out' = out.push((sorted[i] else #outOfBounds -> df).val);
+        }.out;
+        (s_out, lv) = store_pvec_vals(built.cur_s, vals);
+        #ok(s_out, lv)
+      }
+    },
+  }
+};
+
+/// Runs contiguous chunk grouping over already-extracted [entries].
+run_seq_chunk_entries(
+  s1: CollStore,
+  entries: [FamilyEntry],
+  kf: ValId,
+  interner: OptInterner,
+  key_cb: (CollStore, ValId, ValId, ValId) -> CollRes,
+) -> CollRes {
+  df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  st = loop i {
+    initial .cur_s = s1;
+    initial .chunks: [ValId] = [];
+    initial .cur_key = opt_val_none();
+    initial .cur_run: [ValId] = [];
+    initial .stop_kind = 0;
+    initial .early_v = ValId(raw: 0);
+    initial .err_v: KernelError = #outOfFuel;
+    while i < entries.len && stop_kind == 0;
+    e = entries[i] else #outOfBounds -> df;
+    match key_cb(cur_s, kf, e.key, e.val) {
+      #err(err) -> {
+        stop_kind' = 2;
+        err_v' = err;
+      },
+      #ok(s2, kv) -> if val_is_atom(s2.vals, kv) {
+        cur_s' = s2;
+        stop_kind' = 1;
+        early_v' = kv;
+      } else if cur_key.valid && ord_is_eq(cmp_keys_opt(s2.vals, cur_key.val, kv, interner)) {
+        cur_s' = s2;
+        cur_run' = cur_run.push(e.val);
+      } else {
+        (s3, chunks1) = if cur_run.len > 0 {
+          (s_c, cv) = store_pvec_vals(s2, cur_run);
+          (s_c, chunks.push(cv))
+        } else { (s2, chunks) };
+        cur_s' = s3;
+        chunks' = chunks1;
+        cur_key' = opt_val_some(kv);
+        cur_run' = [e.val];
+      },
+    };
+  };
+  if st.stop_kind == 2 { #err(st.err_v) } else if st.stop_kind == 1 { #ok(st.cur_s, st.early_v) } else {
+    (s_fin, ch_fin) = if st.cur_run.len > 0 {
+      (s_c, cv) = store_pvec_vals(st.cur_s, st.cur_run);
+      (s_c, st.chunks.push(cv))
+    } else { (st.cur_s, st.chunks) };
+    (s_out, lv) = store_pvec_vals(s_fin, ch_fin);
+    #ok(s_out, lv)
+  }
+}
+
+/// Evaluates `SeqChunkBy(coll, key_fn)` using [key_cb].
+eval_seq_chunk_by_with(
+  store: CollStore,
+  args: [ValId],
+  atoms: BuiltinAtoms,
+  interner: OptInterner,
+  key_cb: (CollStore, ValId, ValId, ValId) -> CollRes,
+) -> CollRes {
+  prim: Prim = #seqChunkBy;
+  if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    coll = args[0] else #outOfBounds -> ValId(raw: 0);
+    kf = args[1] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(store.vals, coll) || val_is_atom(store.vals, kf) {
+      is_cl = match val_get(store.vals, kf) { #closure(_) -> true, _ -> false };
+      coll_propagate_args(
+        store,
+        prim,
+        [
+          ValidatedArg(val: coll, valid_carrier: is_sliceable(store, coll)),
+          ValidatedArg(val: kf, valid_carrier: is_cl),
+        ],
+        atoms,
+      )
+    } else {
+      match extract_ordered_kv(store, prim, "chunkBy", coll, interner) {
+        #err(e) -> #err(e),
+        #ok(va1, entries) -> {
+          s1 = CollStore(
+            vals: va1,
+            pmaps: store.pmaps,
+            pvecs: store.pvecs,
+            pbytes: store.pbytes,
+            handles: store.handles,
+          );
+          run_seq_chunk_entries(s1, entries, kf, interner, key_cb)
+        },
+      }
+    }
+  }
+}

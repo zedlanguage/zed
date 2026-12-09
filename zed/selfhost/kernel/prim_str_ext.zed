@@ -1,0 +1,189 @@
+//! Reference kernel evaluation for runtime `Utf8String` views (`::codepoints`) and text methods (`.split`,
+//! `.lower`, `.upper`, `.trim`) (`zed/selfhost/kernel/prim_str_ext.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/prim_str_ext.rs` 1-to-1: produces persistent `PVec` handles in [CollStore]
+//! mode (`eval_str_ext_prim_store`) and materialized `Value::Family` results in standalone mode
+//! (`eval_prim_str_ext`).
+
+import intern.unicode_case.{utf8_decode_scalars};
+
+import kernel.coll_store.{
+  CollRes,
+  CollStore,
+  ValidatedArg,
+  coll_from_val_res,
+  coll_propagate_args,
+  coll_store_from_vals,
+  coll_store_resolve_pvec,
+  coll_store_val_pvec,
+  materialize_seq_to_family,
+};
+
+import kernel.error.{BuiltinAtoms, ValRes};
+
+import kernel.pseq.{pseq_build_from_vec};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{ValArena, ValId, val_get, val_i64, val_is_atom, val_str};
+
+/// Returns `true` when [vid] holds a `Value::Str`.
+is_str_val(va: ValArena, vid: ValId) -> bool = match val_get(va, vid) { #str(_) -> true, _ -> false };
+
+/// Stores `[ValId]` elements into [store]'s persistent `PVec` arena and returns a `Value::Lazy`.
+store_pvec_vals(store: CollStore, vals: [ValId]) -> (CollStore, ValId) {
+  raw_ids = loop i {
+    initial .out: [int] = [];
+    while i < vals.len;
+    out' = out.push((vals[i] else #outOfBounds -> ValId(raw: 0)).raw);
+  }.out;
+  (pvecs1, root) = pseq_build_from_vec(store.pvecs, raw_ids);
+  s1 = CollStore(
+    vals: store.vals,
+    pmaps: store.pmaps,
+    pvecs: pvecs1,
+    pbytes: store.pbytes,
+    handles: store.handles,
+  );
+  coll_store_val_pvec(s1, root)
+}
+
+/// Evaluates `Prim::StrCodepoints(s)` returning a persistent `PVec` of `Value::Int` codepoints.
+eval_str_codepoints(store: CollStore, args: [ValId]) -> CollRes {
+  prim: Prim = #strCodepoints;
+  if args.len != 1 { #err(#typeMismatch(prim)) } else {
+    s_val = args[0] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(store.vals, s_val) { #ok(store, s_val) } else {
+      match val_get(store.vals, s_val) {
+        #str(s) -> {
+          cps = utf8_decode_scalars(s);
+          built = loop i {
+            initial .va = store.vals;
+            initial .elems: [ValId] = [];
+            while i < cps.len;
+            cp = cps[i] else #outOfBounds -> 0;
+            (va1, iv) = val_i64(va, cp);
+            va' = va1;
+            elems' = elems.push(iv);
+          };
+          s1 = CollStore(
+            vals: built.va,
+            pmaps: store.pmaps,
+            pvecs: store.pvecs,
+            pbytes: store.pbytes,
+            handles: store.handles,
+          );
+          (s2, lv) = store_pvec_vals(s1, built.elems);
+          #ok(s2, lv)
+        },
+        _ -> #err(#typeMismatch(prim)),
+      }
+    }
+  }
+}
+
+/// Evaluates `Prim::StrSplit(s, sep)` returning a persistent `PVec` of `Value::Str` segments.
+eval_str_split(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
+  prim: Prim = #strSplit;
+  if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    s_val = args[0] else #outOfBounds -> ValId(raw: 0);
+    sep_val = args[1] else #outOfBounds -> ValId(raw: 0);
+    va = store.vals;
+    if val_is_atom(va, s_val) || val_is_atom(va, sep_val) {
+      coll_propagate_args(
+        store,
+        prim,
+        [
+          ValidatedArg(val: s_val, valid_carrier: is_str_val(va, s_val)),
+          ValidatedArg(val: sep_val, valid_carrier: is_str_val(va, sep_val)),
+        ],
+        atoms,
+      )
+    } else {
+      match val_get(va, s_val) {
+        #str(s) -> match val_get(va, sep_val) {
+          #str(sep) -> {
+            parts: [Utf8String] = if sep.byte_len == 0 {
+              loop i {
+                initial .out: [Utf8String] = [];
+                while i < s.len;
+                ch = s.char_at(i) else #outOfBounds -> "";
+                out' = out.push(ch);
+              }.out
+            } else { s.split(sep) };
+            built = loop i {
+              initial .cur_va = va;
+              initial .elems: [ValId] = [];
+              while i < parts.len;
+              seg = parts[i] else #outOfBounds -> "";
+              (va1, sv) = val_str(cur_va, seg);
+              cur_va' = va1;
+              elems' = elems.push(sv);
+            };
+            s1 = CollStore(
+              vals: built.cur_va,
+              pmaps: store.pmaps,
+              pvecs: store.pvecs,
+              pbytes: store.pbytes,
+              handles: store.handles,
+            );
+            (s2, lv) = store_pvec_vals(s1, built.elems);
+            #ok(s2, lv)
+          },
+          _ -> #err(#typeMismatch(prim)),
+        },
+        _ -> #err(#typeMismatch(prim)),
+      }
+    }
+  }
+}
+
+/// Evaluates `StrLower`, `StrUpper`, or `StrTrim` on a unary `Value::Str`.
+eval_str_unary_transform(va: ValArena, prim: Prim, args: [ValId]) -> ValRes {
+  if args.len != 1 { #err(#typeMismatch(prim)) } else {
+    s_val = args[0] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(va, s_val) { #ok(va, s_val) } else {
+      match val_get(va, s_val) {
+        #str(s) -> {
+          out_s = match prim { #strLower -> s.lower(), #strUpper -> s.upper(), _ -> s.trim() };
+          (va1, v) = val_str(va, out_s);
+          #ok(va1, v)
+        },
+        _ -> #err(#typeMismatch(prim)),
+      }
+    }
+  }
+}
+
+/// Evaluates an extended string primitive against [store] (`prim_str_ext.rs::eval_str_ext_prim`).
+eval_str_ext_prim_store(
+  store: CollStore,
+  prim: Prim,
+  args: [ValId],
+  atoms: BuiltinAtoms,
+) -> CollRes = match prim {
+  #strCodepoints -> eval_str_codepoints(store, args),
+  #strSplit -> eval_str_split(store, args, atoms),
+  #strLower -> coll_from_val_res(store, eval_str_unary_transform(store.vals, prim, args)),
+  #strUpper -> coll_from_val_res(store, eval_str_unary_transform(store.vals, prim, args)),
+  #strTrim -> coll_from_val_res(store, eval_str_unary_transform(store.vals, prim, args)),
+  _ -> #err(#typeMismatch(prim)),
+};
+
+/// Evaluates a standalone extended string primitive (`prim_str_ext.rs::eval_prim_str_ext`), materializing any
+/// returned `PVec` into a `0..n`-indexed `Value::Family`.
+eval_prim_str_ext(
+  va: ValArena,
+  prim: Prim,
+  args: [ValId],
+  atoms: BuiltinAtoms,
+) -> ValRes = match eval_str_ext_prim_store(coll_store_from_vals(va), prim, args, atoms) {
+  #err(e) -> #err(e),
+  #ok(s1, v) -> {
+    pvec = coll_store_resolve_pvec(s1, v);
+    if pvec.valid {
+      (va2, fv) = materialize_seq_to_family(s1.vals, pvec.items);
+      #ok(va2, fv)
+    } else { #ok(s1.vals, v) }
+  },
+};

@@ -1,0 +1,120 @@
+//! Canonical entry sorting, `first`/`last` fast-path queries, and port entry ordering over
+//! `canonical_value_cmp` (`zed/selfhost/kernel/value_ord_sort.zed`).
+//!
+//! Mirrors the sorting and entry-query helpers of `crates/zed-kernel/src/value_ord.rs`.
+
+import kernel.error.{OptInterner, OptVal};
+
+import kernel.value_ord.{
+  canonical_sorted_entries,
+  canonical_value_cmp,
+  cmp_keys_opt,
+  map_has_symbol_key,
+  sort_family_entries,
+};
+
+import kernel.value_types.{FamilyEntry, ValArena, ValId, val_variant_rank};
+
+import num.error.{Ord, ord_cmp_int, ord_is_eq, ord_is_gt, ord_is_lt};
+
+/// Monomorphic optional [FamilyEntry] avoiding `UnboxedScalar | HeapRc` boundary unions.
+struct OptFamilyEntry { valid: bool, entry: FamilyEntry }
+
+/// Constructs an absent [OptFamilyEntry].
+opt_family_entry_none() -> OptFamilyEntry = OptFamilyEntry(
+  valid: false,
+  entry: FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0)),
+);
+
+/// Constructs a present [OptFamilyEntry].
+opt_family_entry_some(entry: FamilyEntry) -> OptFamilyEntry = OptFamilyEntry(valid: true, entry:);
+
+/// Returns the minimum entry of sorted [entries] in canonical order (`O(1)` fast path when no symbols).
+///
+/// Mirrors `value_ord.rs::canonical_first_entry`.
+canonical_first_entry(va: ValArena, entries: [FamilyEntry], interner: OptInterner) -> OptFamilyEntry {
+  if entries.len == 0 { opt_family_entry_none() } else {
+    d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    first = entries[0] else #outOfBounds -> d;
+    if !interner.has || val_variant_rank(va, first.key) < 7 || !map_has_symbol_key(va, entries) {
+      opt_family_entry_some(first)
+    } else {
+      best = loop i {
+        initial .cur_best = first;
+        while i < entries.len;
+        cur = entries[i] else #outOfBounds -> d;
+        if ord_is_lt(canonical_value_cmp(va, cur.key, cur_best.key, interner.it)) {
+          cur_best' = cur;
+        };
+      }.cur_best;
+      opt_family_entry_some(best)
+    }
+  }
+}
+
+/// Returns the maximum entry of sorted [entries] in canonical order (`O(1)` fast path when no symbols).
+///
+/// Mirrors `value_ord.rs::canonical_last_entry`.
+canonical_last_entry(va: ValArena, entries: [FamilyEntry], interner: OptInterner) -> OptFamilyEntry {
+  if entries.len == 0 { opt_family_entry_none() } else {
+    d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    last = entries[entries.len - 1] else #outOfBounds -> d;
+    if !interner.has || val_variant_rank(va, last.key) < 7 || !map_has_symbol_key(va, entries) {
+      opt_family_entry_some(last)
+    } else {
+      best = loop i {
+        initial .cur_best = last;
+        while i < entries.len;
+        cur = entries[i] else #outOfBounds -> d;
+        if ord_is_gt(canonical_value_cmp(va, cur.key, cur_best.key, interner.it)) {
+          cur_best' = cur;
+        };
+      }.cur_best;
+      opt_family_entry_some(best)
+    }
+  }
+}
+
+/// Compares two port entry tuples `(keypath, key, value)` under optional [interner].
+///
+/// Mirrors `value_ord.rs::cmp_port_entry`.
+cmp_port_entry_vals(
+  va: ValArena,
+  kp_a: [ValId],
+  key_a: OptVal,
+  val_a: ValId,
+  kp_b: [ValId],
+  key_b: OptVal,
+  val_b: ValId,
+  interner: OptInterner,
+) -> Ord {
+  n = if kp_a.len < kp_b.len then kp_a.len else kp_b.len;
+  kp_o = loop i {
+    initial .o: Ord = #eq;
+    while i < n && ord_is_eq(o);
+    xa = kp_a[i] else #outOfBounds -> ValId(raw: 0);
+    xb = kp_b[i] else #outOfBounds -> ValId(raw: 0);
+    step = cmp_keys_opt(va, xa, xb, interner);
+    if !ord_is_eq(step) {
+      o' = step;
+    };
+  }.o;
+  if !ord_is_eq(kp_o) { kp_o } else {
+    len_o = ord_cmp_int(kp_a.len, kp_b.len);
+    if !ord_is_eq(len_o) { len_o } else {
+      key_o = if !key_a.valid { if !key_b.valid then #eq else #lt } else if !key_b.valid { #gt } else {
+        cmp_keys_opt(va, key_a.val, key_b.val, interner)
+      };
+      if !ord_is_eq(key_o) then key_o else cmp_keys_opt(va, val_a, val_b, interner)
+    }
+  }
+}
+
+/// Re-exports canonical sorting under optional [interner] for convenience.
+sort_entries_canonical(
+  va: ValArena,
+  entries: [FamilyEntry],
+  interner: OptInterner,
+) -> [FamilyEntry] = if interner.has { canonical_sorted_entries(va, entries, interner.it) } else {
+  sort_family_entries(va, entries, interner)
+};

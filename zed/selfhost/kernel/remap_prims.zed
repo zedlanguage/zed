@@ -1,0 +1,262 @@
+//! Remap, inversion, image, node sorting, and `ArrayToFamily` primitives over [CollStore]
+//! (`zed/selfhost/kernel/remap_prims.zed`).
+//!
+//! Mirrors the core half of `crates/zed-kernel/src/remap_prims.rs` 1-to-1; graph extraction and union-find
+//! connected components live in `kernel.remap_classes`.
+
+import kernel.coll_store.{
+  CollRes,
+  CollStore,
+  coll_from_val_res,
+  coll_store_is_pbytes,
+  coll_store_pmap_root,
+  coll_store_pvec_root,
+  coll_store_resolve_pvec,
+  materialize_seq_to_family,
+};
+
+import kernel.error.{BuiltinAtoms, KernelError, OptInterner};
+
+import kernel.pmap.{pmap_to_entries};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_coll_sort.{sort_dedup_family, val_family_new};
+
+import kernel.value_ord.{cmp_keys_opt};
+
+import kernel.value_types.{
+  FamilyEntry,
+  ValArena,
+  ValId,
+  int_range_is_unbounded,
+  int_range_len,
+  val_atom,
+  val_family_raw,
+  val_get,
+  val_i64,
+  val_int,
+  val_is_atom,
+};
+
+import num.error.{ord_is_eq, ord_is_gt, ord_is_lt};
+
+import num.int.{int_add, int_from_zed};
+
+import num.int.convert.{int_to_i64};
+
+/// Extracted finite `[FamilyEntry]` slice from a collection value.
+type MatEntriesRes = #ok(va: ValArena, entries: [FamilyEntry]) | #err(err: KernelError);
+
+/// Indexes `[ValId]` elements into `0..<n` [FamilyEntry] pairs inside [va].
+seq_to_entries(va: ValArena, items: [ValId]) -> (ValArena, [FamilyEntry]) {
+  built = loop i {
+    initial .cur_va = va;
+    initial .es: [FamilyEntry] = [];
+    while i < items.len;
+    (va1, k) = val_i64(cur_va, i);
+    cur_va' = va1;
+    es' = es.push(FamilyEntry(key: k, val: items[i] else #outOfBounds -> ValId(raw: 0)));
+  };
+  (built.cur_va, built.es)
+}
+
+/// Materializes a finite `Tuple`, `PVec`, `Family`, `PMap`, or bounded `Range` into `[FamilyEntry]`.
+materialize_coll_entries(
+  store: CollStore,
+  prim: Prim,
+  op_name: Utf8String,
+  val: ValId,
+) -> MatEntriesRes = match val_get(store.vals, val) {
+  #tuple(elems) -> {
+    (va1, es) = seq_to_entries(store.vals, elems);
+    #ok(va1, es)
+  },
+  #family(es) -> #ok(store.vals, es),
+  #range(r) -> if int_range_is_unbounded(r) { #err(#unboundedFamily(op_name)) } else {
+    match int_range_len(r) {
+      #none -> #err(#unboundedFamily(op_name)),
+      len_int -> match int_to_i64(len_int) {
+        #none -> #err(#unboundedFamily(op_name)),
+        n -> {
+          built = loop i {
+            initial .va = store.vals;
+            initial .es: [FamilyEntry] = [];
+            while i < n;
+            (va1, v) = val_int(va, int_add(r.start, int_from_zed(i)));
+            va' = va1;
+            es' = es.push(FamilyEntry(key: v, val: v));
+          };
+          #ok(built.va, built.es)
+        },
+      },
+    }
+  },
+  #lazy(fid) -> if coll_store_pvec_root(store, fid).valid {
+    (va1, es) = seq_to_entries(store.vals, coll_store_resolve_pvec(store, val).items);
+    #ok(va1, es)
+  } else {
+    pm = coll_store_pmap_root(store, fid);
+    if pm.valid then #ok(store.vals, pmap_to_entries(store.pmaps, pm.root)) else #err(#typeMismatch(prim))
+  },
+  _ -> #err(#typeMismatch(prim)),
+};
+
+/// Merges two adjacent sorted `[ValId]` runs under `cmp_keys_opt`.
+merge_val_run(
+  va: ValArena,
+  cur: [ValId],
+  lo: int,
+  mid: int,
+  hi: int,
+  interner: OptInterner,
+  out: [ValId],
+) -> [ValId] = loop {
+  initial l = lo;
+  initial r = mid;
+  initial .acc = out;
+  while l < mid || r < hi;
+  take_l = if l >= mid { false } else if r >= hi { true } else {
+    !ord_is_gt(
+      cmp_keys_opt(
+        va,
+        cur[l] else #outOfBounds -> ValId(raw: 0),
+        cur[r] else #outOfBounds -> ValId(raw: 0),
+        interner,
+      ),
+    )
+  };
+  if take_l {
+    acc' = acc.push(cur[l] else #outOfBounds -> ValId(raw: 0));
+    l' = l + 1;
+  } else {
+    acc' = acc.push(cur[r] else #outOfBounds -> ValId(raw: 0));
+    r' = r + 1;
+  };
+}.acc;
+
+/// Sorts and deduplicates [nodes] ascending by `cmp_keys_opt` in `O(n log n)` time.
+sort_dedup_nodes(va: ValArena, nodes: [ValId], interner: OptInterner) -> [ValId] {
+  n = nodes.len;
+  if n <= 1 { nodes } else {
+    sorted = loop {
+      initial .cur = nodes;
+      initial width = 1;
+      while width < n;
+      next_a = loop {
+        initial pos = 0;
+        initial .out: [ValId] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        out' = merge_val_run(va, cur, pos, mid, end, interner, out);
+        pos' = end;
+      }.out;
+      cur' = next_a;
+      width' = width * 2;
+    }.cur;
+    loop i {
+      initial .dedup: [ValId] = [];
+      while i < sorted.len;
+      cur_v = sorted[i] else #outOfBounds -> ValId(raw: 0);
+      same_prev = i > 0
+        && ord_is_eq(cmp_keys_opt(va, sorted[i - 1] else #outOfBounds -> ValId(raw: 0), cur_v, interner));
+      if !same_prev {
+        dedup' = dedup.push(cur_v);
+      };
+    }.dedup
+  }
+}
+
+/// Binary-searches sorted unique [nodes] for [target] under `cmp_keys_opt`, returning index or `-1`.
+bsearch_node_idx(va: ValArena, nodes: [ValId], target: ValId, interner: OptInterner) -> int = loop {
+  initial lo = 0;
+  initial hi = nodes.len;
+  initial .found = -1;
+  while lo < hi && found < 0;
+  mid = lo + (hi - lo) div 2;
+  c = cmp_keys_opt(va, nodes[mid] else #outOfBounds -> ValId(raw: 0), target, interner);
+  if ord_is_eq(c) {
+    found' = mid;
+  } else if ord_is_lt(c) {
+    lo' = mid + 1;
+  } else {
+    hi' = mid;
+  };
+}.found;
+
+/// Evaluates `Prim::MapInverse(base)`, returning `#collision` atom on duplicate values.
+eval_map_inverse(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
+  if args.len != 1 { #err(#typeMismatch(#mapInverse)) } else {
+    base = args[0] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(store.vals, base) { #ok(store, base) } else {
+      match materialize_coll_entries(store, #mapInverse, "inverse", base) {
+        #err(e) -> #err(e),
+        #ok(va1, entries) -> {
+          d_fe = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+          swapped = loop i {
+            initial .out: [FamilyEntry] = [];
+            while i < entries.len;
+            e = entries[i] else #outOfBounds -> d_fe;
+            out' = out.push(FamilyEntry(key: e.val, val: e.key));
+          }.out;
+          dedup = sort_dedup_family(va1, swapped);
+          if dedup.len < swapped.len {
+            (va2, av) = val_atom(va1, atoms.collision);
+            coll_from_val_res(store, #ok(va2, av))
+          } else {
+            (va2, fv) = val_family_raw(va1, dedup);
+            coll_from_val_res(store, #ok(va2, fv))
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Evaluates `Prim::MapImage(base)` returning the deduplicated image set `Value::Family`.
+eval_map_image(store: CollStore, args: [ValId]) -> CollRes {
+  if args.len != 1 { #err(#typeMismatch(#mapImage)) } else {
+    base = args[0] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(store.vals, base) { #ok(store, base) } else {
+      match materialize_coll_entries(store, #mapImage, "image", base) {
+        #err(e) -> #err(e),
+        #ok(va1, entries) -> {
+          d_fe = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+          img = loop i {
+            initial .out: [FamilyEntry] = [];
+            while i < entries.len;
+            e = entries[i] else #outOfBounds -> d_fe;
+            out' = out.push(FamilyEntry(key: e.val, val: e.val));
+          }.out;
+          (va2, fv) = val_family_new(va1, img);
+          coll_from_val_res(store, #ok(va2, fv))
+        },
+      }
+    }
+  }
+}
+
+/// Evaluates `Prim::ArrayToFamily(val)` (`remap_prims.rs::eval_array_to_family`).
+eval_array_to_family(store: CollStore, args: [ValId]) -> CollRes {
+  if args.len != 1 { #err(#typeMismatch(#arrayToFamily)) } else {
+    val = args[0] else #outOfBounds -> ValId(raw: 0);
+    match val_get(store.vals, val) {
+      #tuple(elems) -> {
+        (va1, fv) = materialize_seq_to_family(store.vals, elems);
+        coll_from_val_res(store, #ok(va1, fv))
+      },
+      #lazy(_) -> if coll_store_is_pbytes(store, val) { #err(#typeMismatch(#arrayToFamily)) } else {
+        pv = coll_store_resolve_pvec(store, val);
+        if pv.valid {
+          (va1, fv) = materialize_seq_to_family(store.vals, pv.items);
+          coll_from_val_res(store, #ok(va1, fv))
+        } else { #ok(store, val) }
+      },
+      #family(_) -> #ok(store, val),
+      #range(_) -> #ok(store, val),
+      #atom(_, _) -> #ok(store, val),
+      _ -> #err(#typeMismatch(#arrayToFamily)),
+    }
+  }
+}

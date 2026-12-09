@@ -1,0 +1,145 @@
+//! Differential probe support for `value`, `value_ord`, `value_traits`, `value_debug`, and `keypath_hash`.
+
+import intern.interner.{interner_intern, interner_new};
+
+import kernel.error.{builtin_atoms_from_interner, opt_interner_some};
+
+import kernel.keypath_diag.{format_value_diag};
+
+import kernel.keypath_hash.{try_value_digest};
+
+import kernel.tests.probe_fold.{probe_rat, probe_str_bytes};
+
+import kernel.value.{
+  SurfaceOrdering,
+  ieee_order,
+  merge_failure_atoms,
+  surface_eq,
+  surface_max,
+  surface_min,
+  surface_order,
+  try_surface_eq,
+};
+
+import kernel.value_coll_sort.{val_family_new, val_record_new};
+
+import kernel.value_debug.{val_debug};
+
+import kernel.value_ord.{canonical_value_cmp};
+
+import kernel.value_ord_sort.{canonical_first_entry, canonical_last_entry};
+
+import kernel.value_ord_traits.{val_cmp, val_eq};
+
+import kernel.value_traits.{val_container_count_iterative, val_deep_clone};
+
+import kernel.value_types.{
+  FamilyEntry,
+  RecordEntry,
+  val_arena_new,
+  val_atom,
+  val_bool,
+  val_bytes,
+  val_f64,
+  val_i64,
+  val_rat,
+  val_str,
+  val_tuple,
+  val_unit,
+};
+
+import num.error.{Ord};
+
+import num.float.{canon_f64_from_bits};
+
+/// Encodes [Ord] to `-1`, `0`, or `1`.
+enc_ord(o: Ord) -> int = match o { #lt -> -1, #eq -> 0, #gt -> 1 };
+
+/// Encodes `SurfaceOrdering | #none` to an integer tag.
+enc_surf(so: SurfaceOrdering | #none) -> int = match so {
+  #none -> -9,
+  #less -> -1,
+  #equal -> 0,
+  #greater -> 1,
+  #unorderedNan(a, b) -> 10 + (if a then 1 else 0) + (if b then 2 else 0),
+};
+
+/// Probes pairwise `val_cmp`, `canonical_value_cmp`, `val_debug`, and `try_value_digest`.
+probe_value_ord(f1_bits: int, f2_bits: int, f3_bits: int) -> [int] {
+  (it0, atoms) = builtin_atoms_from_interner(interner_new());
+  (it1, sz) = interner_intern(it0, "zeta");
+  (it2, sa) = interner_intern(it1, "alpha");
+  (va0, vu) = val_unit(val_arena_new());
+  (va1, vb) = val_bool(va0, true);
+  (va2, vi) = val_i64(va1, -42);
+  r_val = probe_rat(3, 4);
+  (va3, vr) = val_rat(va2, r_val);
+  (va4, vf1) = val_f64(va3, canon_f64_from_bits(f1_bits));
+  (va5, vf2) = val_f64(va4, canon_f64_from_bits(f2_bits));
+  (va6, vf3) = val_f64(va5, canon_f64_from_bits(f3_bits));
+  (va7, vs) = val_str(va6, "hi");
+  (va8, vbs) = val_bytes(va7, [1, 2, 255]);
+  (va9, vaz) = val_atom(va8, sz);
+  (va10, vaa) = val_atom(va9, sa);
+  (va11, vt) = val_tuple(va10, [vi, vs]);
+  (va12, vrec) = val_record_new(va11, [RecordEntry(key: sz, val: vi), RecordEntry(key: sa, val: vb)]);
+  (va13, vfam) = val_family_new(va12, [FamilyEntry(key: vaz, val: vi), FamilyEntry(key: vaa, val: vb)]);
+  (va14, vcl) = val_deep_clone(va13, vrec);
+  vals = [vu, vb, vi, vr, vf1, vf2, vf3, vs, vbs, vaz, vaa, vt, vrec, vfam];
+  cmps = loop i {
+    initial .out: [int] = [];
+    while i < vals.len;
+    a = vals[i] else #outOfBounds -> vu;
+    row = loop j {
+      initial .r = out;
+      while j < vals.len;
+      b = vals[j] else #outOfBounds -> vu;
+      r' = r.push(enc_ord(val_cmp(va14, a, b))).push(enc_ord(canonical_value_cmp(va14, a, b, it2)));
+    }.r;
+    out' = row;
+  }.out;
+  flts = [
+    enc_surf(surface_order(va14, vf1, vf2)),
+    enc_surf(ieee_order(va14, vf1, vf2)),
+    enc_surf(surface_order(va14, vf1, vf3)),
+    enc_surf(ieee_order(va14, vf1, vf3)),
+    match try_surface_eq(va14, vf1, vf2) { #none -> -1, b -> if b then 1 else 0 },
+    if surface_eq(va14, vrec, vcl) then 1 else 0,
+    if val_eq(va14, vrec, vcl) then 1 else 0,
+    val_container_count_iterative(va14, vrec),
+    match surface_min(va14, vf1, vf2) { #none -> 0, (_, _) -> 1 },
+    match surface_max(va14, vi, vi) { #none -> 0, (_, _) -> 1 },
+  ];
+  (va15, vm) = merge_failure_atoms(va14, [vaz, vaa], atoms);
+  fe = canonical_first_entry(
+    va15,
+    [FamilyEntry(key: vaz, val: vi), FamilyEntry(key: vaa, val: vb)],
+    opt_interner_some(it2),
+  );
+  le = canonical_last_entry(
+    va15,
+    [FamilyEntry(key: vaz, val: vi), FamilyEntry(key: vaa, val: vb)],
+    opt_interner_some(it2),
+  );
+  empty_i: [int] = [];
+  dig_rec = match try_value_digest(va15, vrec, opt_interner_some(it2)) {
+    #ok(d) -> d.bytes,
+    #err(_) -> empty_i,
+  };
+  dig_fam = match try_value_digest(va15, vfam, opt_interner_some(it2)) {
+    #ok(d) -> d.bytes,
+    #err(_) -> empty_i,
+  };
+  dig_m = match try_value_digest(va15, vm, opt_interner_some(it2)) { #ok(d) -> d.bytes, #err(_) -> empty_i };
+  dbg1 = probe_str_bytes(val_debug(va15, vrec, false));
+  diag1 = probe_str_bytes(format_value_diag(va15, vrec, it2));
+  cmps
+    .concat(flts)
+    .push(if fe.valid && val_eq(va15, fe.entry.key, vaa) then 1 else 0)
+    .push(if le.valid && val_eq(va15, le.entry.key, vaz) then 1 else 0)
+    .concat(dig_rec)
+    .concat(dig_fam)
+    .concat(dig_m)
+    .concat(dbg1)
+    .concat(diag1)
+}

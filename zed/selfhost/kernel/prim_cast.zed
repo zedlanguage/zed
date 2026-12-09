@@ -1,0 +1,175 @@
+//! Reference kernel evaluation for numeric and string type-application casts (`int(x)`, `f64(x)`, `f32(x)`,
+//! `Utf8String(x)`) (`zed/selfhost/kernel/prim_cast.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/prim_cast.rs` 1-to-1 with exact IEEE 754 binary64 -> binary32
+//! single-rounding conversion (`f64_bits_to_f32_bits`).
+
+import kernel.error.{BuiltinAtoms, ValRes};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{ValArena, ValId, val_atom, val_f64, val_get, val_int, val_is_atom, val_str};
+
+import num.convert_cast.{
+  f64_to_int_trunc,
+  format_f32_canonical_bits,
+  format_f64_canonical,
+  int_to_f32_round_bits,
+  int_to_f64_round,
+  rat_to_f32_round_bits,
+  rat_to_f64_round,
+  rat_to_int_trunc,
+};
+
+import num.float.{
+  CANON_F32_NAN_BITS,
+  F32_POS_INF_BITS,
+  canon_f64_get,
+  canon_f64_new,
+  canon_f64_to_bits,
+  f32_bits_to_f64,
+};
+
+import num.float32.{canon_f32_from_bits, canon_f32_to_bits};
+
+import num.int.{int_to_string};
+
+import num.rat.{rat_den, rat_num};
+
+/// Exact IEEE 754 binary64 -> binary32 round-to-nearest-even conversion operating on bit patterns.
+///
+/// Mirrors Rust `f64 as f32` + `CanonF32::new` across normals, subnormals, exact halfway ties, underflow to
+/// signed zero, overflow to signed infinity, and canonical quiet NaN.
+f64_bits_to_f32_bits(bits64: int) -> int {
+  sign = bitAnd(shr(bits64, 63), 1);
+  s32 = shl(sign, 31);
+  exp64 = bitAnd(shr(bits64, 52), 0x7FF);
+  frac64 = bitAnd(bits64, 0x000F_FFFF_FFFF_FFFF);
+  if exp64 == 0x7FF { if frac64 != 0 then CANON_F32_NAN_BITS else bitOr(s32, F32_POS_INF_BITS) } else if exp64
+    == 0 { s32 } else {
+    exp32 = exp64 - 896;
+    if exp32 >= 255 { bitOr(s32, F32_POS_INF_BITS) } else if exp32 >= 1 {
+      mant = shr(frac64, 29);
+      rem = bitAnd(frac64, 0x1FFF_FFFF);
+      half = 0x1000_0000;
+      round_up = rem > half || rem == half && bitAnd(mant, 1) == 1;
+      mant1 = mant + (if round_up then 1 else 0);
+      if mant1 >= 0x0080_0000 {
+        exp_out = exp32 + 1;
+        if exp_out >= 255 then bitOr(s32, F32_POS_INF_BITS) else bitOr(s32, shl(exp_out, 23))
+      } else { bitOr(s32, bitOr(shl(exp32, 23), mant1)) }
+    } else {
+      total_shift = 30 - exp32;
+      if total_shift > 53 { s32 } else {
+        sig53 = bitOr(0x0010_0000_0000_0000, frac64);
+        mant = shr(sig53, total_shift);
+        half = shl(1, total_shift - 1);
+        mask = shl(1, total_shift) - 1;
+        rem = bitAnd(sig53, mask);
+        round_up = rem > half || rem == half && bitAnd(mant, 1) == 1;
+        mant1 = mant + (if round_up then 1 else 0);
+        bitOr(s32, mant1)
+      }
+    }
+  }
+}
+
+/// Evaluates `Prim::CastToInt` on a non-atom value [val].
+eval_cast_to_int(va: ValArena, val: ValId, atoms: BuiltinAtoms) -> ValRes = match val_get(va, val) {
+  #int(_) -> #ok(va, val),
+  #f64(f) -> match f64_to_int_trunc(canon_f64_get(f)) {
+    #none -> {
+      (va1, v) = val_atom(va, atoms.not_finite);
+      #ok(va1, v)
+    },
+    n -> {
+      (va1, v) = val_int(va, n);
+      #ok(va1, v)
+    },
+  },
+  #rat(r) -> {
+    (va1, v) = val_int(va, rat_to_int_trunc(r));
+    #ok(va1, v)
+  },
+  _ -> #err(#typeMismatch(#castToInt)),
+};
+
+/// Evaluates `Prim::CastToF64` on a non-atom value [val].
+eval_cast_to_f64(va: ValArena, val: ValId) -> ValRes = match val_get(va, val) {
+  #f64(f) -> {
+    (va1, v) = val_f64(va, canon_f64_new(canon_f64_get(f)));
+    #ok(va1, v)
+  },
+  #int(n) -> {
+    (va1, v) = val_f64(va, canon_f64_new(int_to_f64_round(n)));
+    #ok(va1, v)
+  },
+  #rat(r) -> {
+    (va1, v) = val_f64(va, canon_f64_new(rat_to_f64_round(r)));
+    #ok(va1, v)
+  },
+  _ -> #err(#typeMismatch(#castToF64)),
+};
+
+/// Evaluates `Prim::CastToF32` on a non-atom value [val], storing widened `f64::from(f32)`.
+eval_cast_to_f32(va: ValArena, val: ValId) -> ValRes {
+  bits_res: int | #bad = match val_get(va, val) {
+    #f64(f) -> canon_f32_to_bits(canon_f32_from_bits(f64_bits_to_f32_bits(canon_f64_to_bits(f)))),
+    #int(n) -> canon_f32_to_bits(canon_f32_from_bits(int_to_f32_round_bits(n))),
+    #rat(r) -> canon_f32_to_bits(canon_f32_from_bits(rat_to_f32_round_bits(r))),
+    _ -> #bad,
+  };
+  match bits_res {
+    #bad -> #err(#typeMismatch(#castToF32)),
+    b32 -> {
+      (va1, v) = val_f64(va, canon_f64_new(f32_bits_to_f64(b32)));
+      #ok(va1, v)
+    },
+  }
+}
+
+/// Evaluates `Prim::CastToStr` (`is_f32 = false`) or `Prim::CastF32ToStr` (`is_f32 = true`).
+eval_cast_to_str(va: ValArena, val: ValId, is_f32: bool) -> ValRes {
+  prim: Prim = if is_f32 then #castF32ToStr else #castToStr;
+  match val_get(va, val) {
+    #str(_) -> #ok(va, val),
+    #int(n) -> {
+      (va1, v) = val_str(va, int_to_string(n));
+      #ok(va1, v)
+    },
+    #bool(b) -> {
+      (va1, v) = val_str(va, if b then "true" else "false");
+      #ok(va1, v)
+    },
+    #f64(f) -> {
+      text = if is_f32 { format_f32_canonical_bits(f64_bits_to_f32_bits(canon_f64_to_bits(f))) } else {
+        format_f64_canonical(canon_f64_get(f))
+      };
+      (va1, v) = val_str(va, text);
+      #ok(va1, v)
+    },
+    #rat(r) -> {
+      (va1, v) = val_str(va, int_to_string(rat_num(r)) ++ "/" ++ int_to_string(rat_den(r)));
+      #ok(va1, v)
+    },
+    _ -> #err(#typeMismatch(prim)),
+  }
+}
+
+/// Evaluates a standalone cast primitive (`CastToInt`, `CastToF64`, `CastToF32`, `CastToStr`, `CastF32ToStr`)
+/// over evaluated [args] (`prim_cast.rs::eval_prim_cast`).
+eval_prim_cast(va: ValArena, prim: Prim, args: [ValId], atoms: BuiltinAtoms) -> ValRes {
+  if args.len != 1 { #err(#typeMismatch(prim)) } else {
+    val = args[0] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(va, val) { #ok(va, val) } else {
+      match prim {
+        #castToInt -> eval_cast_to_int(va, val, atoms),
+        #castToF64 -> eval_cast_to_f64(va, val),
+        #castToF32 -> eval_cast_to_f32(va, val),
+        #castToStr -> eval_cast_to_str(va, val, false),
+        #castF32ToStr -> eval_cast_to_str(va, val, true),
+        _ -> #err(#typeMismatch(prim)),
+      }
+    }
+  }
+}

@@ -1,0 +1,139 @@
+//! Differential probe support for `join_prims`, `join_nway_prims`, and `join_nway_sweep`.
+
+import intern.interner.{interner_new};
+
+import kernel.coll_prims.{eval_coll_prim};
+
+import kernel.coll_store.{CollStore, coll_store_new};
+
+import kernel.error.{builtin_atoms_from_interner, opt_interner_none};
+
+import kernel.prim_str_ext.{store_pvec_vals};
+
+import kernel.join_diff.{
+  DIFF_ADDED_OR_CHANGED,
+  DIFF_LEFT_ONLY,
+  DIFF_RIGHT_ONLY,
+  DIFF_SYMMETRIC,
+  eval_join_diff,
+};
+
+import kernel.join_nway_prims.{
+  NWAY_INTERVAL_CLOSED,
+  NWAY_INTERVAL_HALF_OPEN,
+  NWAY_JOIN_INNER,
+  NWAY_RANGE_DIFF,
+  NWAY_RANGE_INTERSECT,
+  NWAY_RANGE_UNION,
+  NWAY_ZIP,
+  eval_join_nway,
+};
+
+import kernel.join_prims.{eval_join3_with};
+
+import kernel.tests.probe_coll_remap.{coll_res_ints};
+
+import kernel.value_types.{ValId, val_i64, val_tuple};
+
+/// Builds a `Map` value from parallel integer key/value arrays inside [st].
+alloc_int_map(st: CollStore, ks: [int], vs: [int]) -> (CollStore, ValId) {
+  (_, atoms) = builtin_atoms_from_interner(interner_new());
+  b = loop i {
+    initial .va = st.vals;
+    initial .ps: [ValId] = [];
+    while i < ks.len && i < vs.len;
+    (va1, vk) = val_i64(va, ks[i] else #outOfBounds -> 0);
+    (va2, vv) = val_i64(va1, vs[i] else #outOfBounds -> 0);
+    (va3, pt) = val_tuple(va2, [vk, vv]);
+    va' = va3;
+    ps' = ps.push(pt);
+  };
+  s1 = CollStore(vals: b.va, pmaps: st.pmaps, pvecs: st.pvecs, pbytes: st.pbytes, handles: st.handles);
+  match eval_coll_prim(s1, #mapMake, b.ps, atoms, opt_interner_none()) {
+    #ok(s2, mv) -> (s2, mv),
+    #err(_) -> (s1, ValId(raw: 0)),
+  }
+}
+
+/// Builds a `PVec` of `(lo, hi)` tuple pairs from flat `[lo0, hi0, ...]`.
+alloc_pair_pvec(st: CollStore, flat: [int]) -> (CollStore, ValId) {
+  b = loop {
+    initial i = 0;
+    initial .va = st.vals;
+    initial .ps: [ValId] = [];
+    while i + 1 < flat.len;
+    (va1, v0) = val_i64(va, flat[i] else #outOfBounds -> 0);
+    (va2, v1) = val_i64(va1, flat[i + 1] else #outOfBounds -> 0);
+    (va3, pt) = val_tuple(va2, [v0, v1]);
+    va' = va3;
+    ps' = ps.push(pt);
+    i' = i + 2;
+  };
+  s1 = CollStore(vals: b.va, pmaps: st.pmaps, pvecs: st.pvecs, pbytes: st.pbytes, handles: st.handles);
+  store_pvec_vals(s1, b.ps)
+}
+
+/// Probes `Join3` (inner/left/full/`#assertEmpty`) and `JoinDiff` (all 4 modes + same-root shortcut).
+probe_join3_diff(lk: [int], lv: [int], rk: [int], rv: [int]) -> [int] {
+  (_, atoms) = builtin_atoms_from_interner(interner_new());
+  (st1, lm) = alloc_int_map(coll_store_new(), lk, lv);
+  (st2, rm) = alloc_int_map(st1, rk, rv);
+  (va1, f_inner) = val_i64(st2.vals, 4);
+  (va2, f_left) = val_i64(va1, 1 + 4 + 64);
+  (va3, f_assert) = val_i64(va2, 2 + 4);
+  (va4, dm0) = val_i64(va3, DIFF_SYMMETRIC);
+  (va5, dm1) = val_i64(va4, DIFF_LEFT_ONLY);
+  (va6, dm2) = val_i64(va5, DIFF_RIGHT_ONLY);
+  (va7, dm3) = val_i64(va6, DIFF_ADDED_OR_CHANGED);
+  st3 = CollStore(vals: va7, pmaps: st2.pmaps, pvecs: st2.pvecs, pbytes: st2.pbytes, handles: st2.handles);
+  cb = (cs: CollStore, _f: ValId, _args: [ValId]) -> #ok(cs, ValId(raw: 0));
+  coll_res_ints(eval_join3_with(st3, [lm, rm, f_inner], atoms, opt_interner_none(), cb))
+    .concat(coll_res_ints(eval_join3_with(st3, [lm, rm, f_left], atoms, opt_interner_none(), cb)))
+    .concat(coll_res_ints(eval_join3_with(st3, [lm, rm, f_assert], atoms, opt_interner_none(), cb)))
+    .concat(coll_res_ints(eval_join_diff(st3, [lm, rm, dm0], atoms, opt_interner_none())))
+    .concat(coll_res_ints(eval_join_diff(st3, [lm, rm, dm1], atoms, opt_interner_none())))
+    .concat(coll_res_ints(eval_join_diff(st3, [lm, rm, dm2], atoms, opt_interner_none())))
+    .concat(coll_res_ints(eval_join_diff(st3, [lm, rm, dm3], atoms, opt_interner_none())))
+    .concat(coll_res_ints(eval_join_diff(st3, [lm, lm, dm0], atoms, opt_interner_none())))
+}
+
+/// Probes all 7 `JoinNway` modes: `joinN`, `zipN`, closed/half-open interval join, and range algebra.
+probe_join_nway(lk: [int], lv: [int], rk: [int], rv: [int], iv_a: [int], iv_b: [int]) -> [int] {
+  (_, atoms) = builtin_atoms_from_interner(interner_new());
+  (st1, lm) = alloc_int_map(coll_store_new(), lk, lv);
+  (st2, rm) = alloc_int_map(st1, rk, rv);
+  (st3, pa) = alloc_pair_pvec(st2, iv_a);
+  (st4, pb) = alloc_pair_pvec(st3, iv_b);
+  modes = [
+    NWAY_JOIN_INNER,
+    NWAY_ZIP,
+    NWAY_INTERVAL_CLOSED,
+    NWAY_INTERVAL_HALF_OPEN,
+    NWAY_RANGE_UNION,
+    NWAY_RANGE_INTERSECT,
+    NWAY_RANGE_DIFF,
+  ];
+  mvs = loop i {
+    initial .va = st4.vals;
+    initial .out: [ValId] = [];
+    while i < modes.len;
+    (va1, mv) = val_i64(va, modes[i] else #outOfBounds -> 0);
+    va' = va1;
+    out' = out.push(mv);
+  };
+  st5 = CollStore(vals: mvs.va, pmaps: st4.pmaps, pvecs: st4.pvecs, pbytes: st4.pbytes, handles: st4.handles);
+  m0 = mvs.out[0] else #outOfBounds -> ValId(raw: 0);
+  m1 = mvs.out[1] else #outOfBounds -> ValId(raw: 0);
+  m2 = mvs.out[2] else #outOfBounds -> ValId(raw: 0);
+  m3 = mvs.out[3] else #outOfBounds -> ValId(raw: 0);
+  m4 = mvs.out[4] else #outOfBounds -> ValId(raw: 0);
+  m5 = mvs.out[5] else #outOfBounds -> ValId(raw: 0);
+  m6 = mvs.out[6] else #outOfBounds -> ValId(raw: 0);
+  coll_res_ints(eval_join_nway(st5, [m0, lm, rm], atoms, opt_interner_none()))
+    .concat(coll_res_ints(eval_join_nway(st5, [m1, lm, lm], atoms, opt_interner_none())))
+    .concat(coll_res_ints(eval_join_nway(st5, [m2, pa, pb], atoms, opt_interner_none())))
+    .concat(coll_res_ints(eval_join_nway(st5, [m3, pa, pb], atoms, opt_interner_none())))
+    .concat(coll_res_ints(eval_join_nway(st5, [m4, pa, pb], atoms, opt_interner_none())))
+    .concat(coll_res_ints(eval_join_nway(st5, [m5, pa, pb], atoms, opt_interner_none())))
+    .concat(coll_res_ints(eval_join_nway(st5, [m6, pa, pb], atoms, opt_interner_none())))
+}

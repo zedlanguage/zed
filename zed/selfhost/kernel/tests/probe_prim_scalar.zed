@@ -1,0 +1,141 @@
+//! Differential probe support for `prim`, `prim_carrier`, `prim_cast`, `prim_str`, and `prim_str_ext`.
+
+import intern.interner.{interner_new};
+
+import kernel.error.{ValRes, builtin_atoms_from_interner};
+
+import kernel.prim.{eval_prim_scalar};
+
+import kernel.prim_cast.{eval_prim_cast};
+
+import kernel.prim_str.{eval_prim_str};
+
+import kernel.prim_str_ext.{eval_prim_str_ext};
+
+import kernel.tests.probe_fold.{probe_rat, probe_str_bytes};
+
+import kernel.value_types.{
+  ValArena,
+  ValId,
+  val_arena_new,
+  val_bool,
+  val_bytes,
+  val_f64,
+  val_get,
+  val_i64,
+  val_int,
+  val_rat,
+  val_str,
+};
+
+import num.float.{canon_f64_from_bits, canon_f64_to_bits};
+
+import num.int.{int_from_zed, int_mul};
+
+import num.int.convert.{int_to_i64};
+
+import num.rat.{rat_den, rat_num};
+
+/// Encodes one `ValRes` scalar result as `[tag, payload...]` for exact Rust comparison.
+enc_val_res(res: ValRes) -> [int] = match res {
+  #err(_) -> [-99],
+  #ok(va, vid) -> match val_get(va, vid) {
+    #int(n) -> [1, int_to_i64(n) else #none -> -98],
+    #bool(b) -> [2, if b then 1 else 0],
+    #f64(f) -> [3, canon_f64_to_bits(f)],
+    #rat(r) -> [4, int_to_i64(rat_num(r)) else #none -> -98, int_to_i64(rat_den(r)) else #none -> -98],
+    #str(s) -> [5].concat(probe_str_bytes(s)),
+    #bytes(bs) -> [6, bs.len].concat(bs),
+    #atom(sym, _) -> [7, sym.raw],
+    #tuple(xs) -> {
+      items = loop i {
+        initial .out: [int] = [8, xs.len];
+        while i < xs.len;
+        v = xs[i] else #outOfBounds -> ValId(raw: 0);
+        out' = match val_get(va, v) {
+          #int(n) -> out.push(int_to_i64(n) else #none -> -98),
+          #str(s) -> out.concat(probe_str_bytes(s)),
+          _ -> out.push(-97),
+        };
+      }.out;
+      items
+    },
+    _ -> [0],
+  },
+};
+
+/// Probes scalar arithmetic, bitwise (including BigInt), float, rational, and boolean primitives.
+probe_prim_scalar(a: int, b: int, f1_bits: int, f2_bits: int) -> [int] {
+  (_, atoms) = builtin_atoms_from_interner(interner_new());
+  (va0, ia) = val_i64(val_arena_new(), a);
+  (va1, ib) = val_i64(va0, b);
+  big_a = int_mul(int_from_zed(1000000000000), int_from_zed(a));
+  big_b = int_mul(int_from_zed(1000000000000), int_from_zed(b));
+  (va2, vba) = val_int(va1, big_a);
+  (va3, vbb) = val_int(va2, big_b);
+  (va4, vf1) = val_f64(va3, canon_f64_from_bits(f1_bits));
+  (va5, vf2) = val_f64(va4, canon_f64_from_bits(f2_bits));
+  r1 = probe_rat(a, if b == 0 then 1 else b);
+  r2 = probe_rat(3, 5);
+  (va6, vr1) = val_rat(va5, r1);
+  (va7, vr2) = val_rat(va6, r2);
+  (va8, vt) = val_bool(va7, true);
+  (va9, vf) = val_bool(va8, false);
+  i_ops = [#add, #sub, #mul, #div, #mod, #bitAnd, #bitOr, #bitXor, #eq, #ne, #lt, #le, #gt, #ge, #min, #max];
+  o_int = loop i {
+    initial .out: [int] = [];
+    while i < i_ops.len;
+    p = i_ops[i] else #outOfBounds -> #add;
+    out' = out.concat(enc_val_res(eval_prim_scalar(va9, p, [ia, ib], atoms)));
+  }.out;
+  o_un = enc_val_res(eval_prim_scalar(va9, #neg, [ia], atoms))
+    .concat(enc_val_res(eval_prim_scalar(va9, #bitNot, [ia], atoms)))
+    .concat(enc_val_res(eval_prim_scalar(va9, #not, [vt], atoms)))
+    .concat(enc_val_res(eval_prim_scalar(va9, #and, [vt, vf], atoms)))
+    .concat(enc_val_res(eval_prim_scalar(va9, #or, [vt, vf], atoms)))
+    .concat(enc_val_res(eval_prim_scalar(va9, #abs, [ia], atoms)))
+    .concat(enc_val_res(eval_prim_scalar(va9, #isAtom, [ia], atoms)));
+  o_big = enc_val_res(eval_prim_scalar(va9, #bitAnd, [vba, vbb], atoms))
+    .concat(enc_val_res(eval_prim_scalar(va9, #bitOr, [vba, vbb], atoms)))
+    .concat(enc_val_res(eval_prim_scalar(va9, #bitXor, [vba, vbb], atoms)));
+  o_flt = enc_val_res(eval_prim_scalar(va9, #add, [vf1, vf2], atoms))
+    .concat(enc_val_res(eval_prim_scalar(va9, #mul, [vf1, vf2], atoms)))
+    .concat(enc_val_res(eval_prim_scalar(va9, #div, [vf1, vf2], atoms)))
+    .concat(enc_val_res(eval_prim_scalar(va9, #pow, [vf1, ia], atoms)))
+    .concat(enc_val_res(eval_prim_scalar(va9, #add, [vr1, vr2], atoms)));
+  o_int.concat(o_un).concat(o_big).concat(o_flt)
+}
+
+/// Probes `eval_prim_cast` across `f64 -> f32` rounding and int/f64/str conversions.
+probe_prim_cast(f_bits: int, n: int) -> [int] {
+  (_, atoms) = builtin_atoms_from_interner(interner_new());
+  (va0, vf) = val_f64(val_arena_new(), canon_f64_from_bits(f_bits));
+  (va1, vi) = val_i64(va0, n);
+  enc_val_res(eval_prim_cast(va1, #castToF32, [vf], atoms))
+    .concat(enc_val_res(eval_prim_cast(va1, #castToF64, [vi], atoms)))
+    .concat(enc_val_res(eval_prim_cast(va1, #castToInt, [vf], atoms)))
+    .concat(enc_val_res(eval_prim_cast(va1, #castToStr, [vi], atoms)))
+    .concat(enc_val_res(eval_prim_cast(va1, #castF32ToStr, [vf], atoms)))
+}
+
+/// Probes `eval_prim_str` and `eval_prim_str_ext` including RFC 3629 UTF-8 validation.
+probe_prim_str(text: Utf8String, sep: Utf8String, raw_bytes: [int]) -> [int] {
+  (_, atoms) = builtin_atoms_from_interner(interner_new());
+  (va0, vs) = val_str(val_arena_new(), text);
+  (va1, vsep) = val_str(va0, sep);
+  (va2, vbs) = val_bytes(va1, raw_bytes);
+  (va3, v0) = val_i64(va2, 0);
+  (va4, v1) = val_i64(va3, 1);
+  enc_val_res(eval_prim_str(va4, #strByteLen, [vs], atoms))
+    .concat(enc_val_res(eval_prim_str(va4, #strLen, [vs], atoms)))
+    .concat(enc_val_res(eval_prim_str(va4, #strSlice, [vs, v0, v1], atoms)))
+    .concat(enc_val_res(eval_prim_str(va4, #strBytes, [vs], atoms)))
+    .concat(enc_val_res(eval_prim_str(va4, #strFromBytes, [vbs], atoms)))
+    .concat(enc_val_res(eval_prim_str(va4, #strByteAt, [vs, v0], atoms)))
+    .concat(enc_val_res(eval_prim_str(va4, #strCharAt, [vs, v0], atoms)))
+    .concat(enc_val_res(eval_prim_str_ext(va4, #strCodepoints, [vs], atoms)))
+    .concat(enc_val_res(eval_prim_str_ext(va4, #strSplit, [vs, vsep], atoms)))
+    .concat(enc_val_res(eval_prim_str_ext(va4, #strLower, [vs], atoms)))
+    .concat(enc_val_res(eval_prim_str_ext(va4, #strUpper, [vs], atoms)))
+    .concat(enc_val_res(eval_prim_str_ext(va4, #strTrim, [vs], atoms)))
+}

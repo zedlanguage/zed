@@ -1,0 +1,246 @@
+//! Key-bounded binary-search sequence slicing (`SeqSliceByKey`) (`zed/selfhost/kernel/seq_slice_key.zed`).
+//!
+//! Mirrors `seq_prims.rs::eval_seq_slice_by_key` and
+//! `family_discard.rs::{parse_key_slice_args, slice_pvec_by_key}` 1-to-1.
+
+import kernel.coll_store.{
+  CollRes,
+  CollStore,
+  coll_from_val_res,
+  coll_store_is_pmap,
+  coll_store_pvec_root,
+  coll_store_val_pvec,
+  opt_root_none,
+};
+
+import kernel.diff_eq.{KeySliceBounds, bsearch_seq_bounds_with, key_in_bounds, slice_scan_entries_with};
+
+import kernel.error.{BuiltinAtoms, KernelError, OptInterner, OptVal, opt_val_none, opt_val_some};
+
+import kernel.prim_str_ext.{store_pvec_vals};
+
+import kernel.pseq.{pseq_get, pseq_len, pseq_slice};
+
+import kernel.remap_prims.{materialize_coll_entries};
+
+import kernel.scan_prims.{expect_i64};
+
+import kernel.seq_prims.{extract_ordered_kv};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value.{merge_failure_atoms};
+
+import kernel.value_coll_sort.{val_family_new};
+
+import kernel.value_types.{FamilyEntry, ValArena, ValId, val_get, val_i64, val_int, val_is_atom};
+
+/// Key-slice flag bitmask: descending order (`1`).
+SLICE_KEY_FLAG_DESC = 1;
+
+/// Key-slice flag bitmask: custom key projection function (`2`).
+SLICE_KEY_FLAG_HAS_KEY_FN = 2;
+
+/// Key-slice flag bitmask: single range argument (`4`).
+SLICE_KEY_FLAG_RANGE_ARG = 4;
+
+/// Key-slice flag bitmask: inclusive upper bound (`8`).
+SLICE_KEY_FLAG_INCLUSIVE_HI = 8;
+
+/// Key-slice flag bitmask: key function may fail (`16`).
+SLICE_KEY_FLAG_KEY_FN_MAY_FAIL = 16;
+
+/// Key-slice flag bitmask: key projection is identity (`32`).
+SLICE_KEY_FLAG_KEY_PROJ_IDENTITY = 32;
+
+/// Parsed `(bounds, key_fn_opt)` arguments for `SeqSliceByKey`.
+type ParseKeySliceRes = #ok(va: ValArena, bounds: KeySliceBounds, key_fn: OptVal) | #err(err: KernelError);
+
+/// Parses `SeqSliceByKey` trailing arguments (`family_discard.rs::parse_key_slice_args`).
+parse_key_slice_args(
+  va: ValArena,
+  rest: [ValId],
+  has_kf: bool,
+  is_range: bool,
+  inclusive_hi: bool,
+  is_desc: bool,
+  prim: Prim,
+) -> ParseKeySliceRes {
+  empty_v: [ValId] = [];
+  (rem, kf_opt, ok_kf) = if has_kf {
+    if rest.len == 0 { (empty_v, opt_val_none(), false) } else {
+      (r1, kf) = rest.pop() else #empty -> (empty_v, ValId(raw: 0));
+      (r1, opt_val_some(kf), true)
+    }
+  } else { (rest, opt_val_none(), true) };
+  if !ok_kf { #err(#typeMismatch(prim)) } else if is_range {
+    if rem.len != 1 { #err(#typeMismatch(prim)) } else {
+      match val_get(va, rem[0] else #outOfBounds -> ValId(raw: 0)) {
+        #range(r) -> {
+          (va1, lo_v) = val_int(va, r.start);
+          (va2, hi_opt) = match r.end {
+            #none -> (va1, opt_val_none()),
+            ev -> {
+              (va_e, hv) = val_int(va1, ev);
+              (va_e, opt_val_some(hv))
+            },
+          };
+          #ok(va2, KeySliceBounds(lo: lo_v, hi: hi_opt, inclusive_hi: r.inclusive, is_desc:), kf_opt)
+        },
+        _ -> #err(#typeMismatch(prim)),
+      }
+    }
+  } else if rem.len != 2 { #err(#typeMismatch(prim)) } else {
+    lo_v = rem[0] else #outOfBounds -> ValId(raw: 0);
+    hi_v = rem[1] else #outOfBounds -> ValId(raw: 0);
+    #ok(va, KeySliceBounds(lo: lo_v, hi: opt_val_some(hi_v), inclusive_hi:, is_desc:), kf_opt)
+  }
+}
+
+/// Binary-searches a `PVec` root by [bounds] and slices the matching range in `O(log n)`.
+slice_pvec_by_key_with(
+  store: CollStore,
+  root: int,
+  bounds: KeySliceBounds,
+  kf_opt: OptVal,
+  interner: OptInterner,
+  key_cb: (CollStore, ValId, ValId, ValId) -> CollRes,
+) -> CollRes {
+  n = pseq_len(store.pvecs, root);
+  if n == 0 {
+    (s1, lv) = store_pvec_vals(store, []);
+    #ok(s1, lv)
+  } else {
+    eval_at = (cur_s: CollStore, idx: int) -> {
+      ev = ValId(raw: pseq_get(cur_s.pvecs, root, idx) else #none -> 0);
+      if kf_opt.valid {
+        (va_i, ki) = val_i64(cur_s.vals, idx);
+        s_i = CollStore(
+          vals: va_i,
+          pmaps: cur_s.pmaps,
+          pvecs: cur_s.pvecs,
+          pbytes: cur_s.pbytes,
+          handles: cur_s.handles,
+        );
+        key_cb(s_i, kf_opt.val, ki, ev)
+      } else { #ok(cur_s, ev) }
+    };
+    match bsearch_seq_bounds_with(store, n, bounds, interner, eval_at) {
+      #err(e) -> #err(e),
+      #early(s2, av) -> #ok(s2, av),
+      #span(s2, st_i, en_i) -> {
+        (pvecs3, sl_r) = pseq_slice(s2.pvecs, root, st_i, en_i);
+        s3 = CollStore(vals: s2.vals, pmaps: s2.pmaps, pvecs: pvecs3, pbytes: s2.pbytes, handles: s2.handles);
+        (s4, lv) = coll_store_val_pvec(s3, sl_r);
+        #ok(s4, lv)
+      },
+    }
+  }
+}
+
+/// Executes the validated `SeqSliceByKey` dispatch once bounds and key function are parsed.
+dispatch_slice_by_key(
+  s1: CollStore,
+  coll: ValId,
+  bounds: KeySliceBounds,
+  kf_opt: OptVal,
+  may_fail: bool,
+  id_proj: bool,
+  interner: OptInterner,
+  key_cb: (CollStore, ValId, ValId, ValId) -> CollRes,
+) -> CollRes {
+  prim: Prim = #seqSliceByKey;
+  force_scan = kf_opt.valid && may_fail;
+  pv_opt = match val_get(s1.vals, coll) { #lazy(fid) -> coll_store_pvec_root(s1, fid), _ -> opt_root_none() };
+  if !force_scan && pv_opt.valid {
+    slice_pvec_by_key_with(s1, pv_opt.root, bounds, kf_opt, interner, key_cb)
+  } else {
+    is_map_like = match val_get(s1.vals, coll) {
+      #family(_) -> true,
+      #lazy(_) -> coll_store_is_pmap(s1, coll),
+      _ -> false,
+    };
+    if is_map_like && (!kf_opt.valid || id_proj && !may_fail) {
+      match materialize_coll_entries(s1, prim, "sliceByKey", coll) {
+        #err(e) -> #err(e),
+        #ok(va2, es) -> {
+          df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+          kept = loop i {
+            initial .out: [FamilyEntry] = [];
+            while i < es.len;
+            e = es[i] else #outOfBounds -> df;
+            if key_in_bounds(va2, e.key, bounds, interner) {
+              out' = out.push(e);
+            };
+          }.out;
+          (va3, fv_out) = val_family_new(va2, kept);
+          coll_from_val_res(s1, #ok(va3, fv_out))
+        },
+      }
+    } else {
+      match extract_ordered_kv(s1, prim, "sliceByKey", coll, interner) {
+        #err(e) -> #err(e),
+        #ok(va2, es) -> {
+          s2 = CollStore(vals: va2, pmaps: s1.pmaps, pvecs: s1.pvecs, pbytes: s1.pbytes, handles: s1.handles);
+          eval_kv = (cur_s: CollStore, k: ValId, v: ValId) -> if kf_opt.valid {
+            key_cb(cur_s, kf_opt.val, k, v)
+          } else if is_map_like { #ok(cur_s, k) } else { #ok(cur_s, v) };
+          slice_scan_entries_with(s2, es, bounds, is_map_like, interner, eval_kv)
+        },
+      }
+    }
+  }
+}
+
+/// Evaluates `SeqSliceByKey(coll, flags, bounds... [, key_fn])` (`seq_prims.rs::eval_seq_slice_by_key`).
+eval_seq_slice_by_key_with(
+  store: CollStore,
+  args: [ValId],
+  atoms: BuiltinAtoms,
+  interner: OptInterner,
+  key_cb: (CollStore, ValId, ValId, ValId) -> CollRes,
+) -> CollRes {
+  prim: Prim = #seqSliceByKey;
+  if args.len < 3 || args.len > 5 { #err(#typeMismatch(prim)) } else {
+    coll = args[0] else #outOfBounds -> ValId(raw: 0);
+    fv = args[1] else #outOfBounds -> ValId(raw: 0);
+    rest = args.slice(2, args.len);
+    match expect_i64(store.vals, fv, prim) {
+      #err(e) -> #err(e),
+      #ok(flags) -> {
+        found_a = loop i {
+          initial .fs: [ValId] = if val_is_atom(store.vals, coll) then [coll] else [];
+          while i < rest.len;
+          v = rest[i] else #outOfBounds -> ValId(raw: 0);
+          if val_is_atom(store.vals, v) {
+            fs' = fs.push(v);
+          };
+        }.fs;
+        if found_a.len > 0 {
+          (va1, av) = merge_failure_atoms(store.vals, found_a, atoms);
+          coll_from_val_res(store, #ok(va1, av))
+        } else {
+          has_kf = bitAnd(flags, SLICE_KEY_FLAG_HAS_KEY_FN) != 0;
+          is_rng = bitAnd(flags, SLICE_KEY_FLAG_RANGE_ARG) != 0;
+          inc_hi = bitAnd(flags, SLICE_KEY_FLAG_INCLUSIVE_HI) != 0;
+          may_fail = bitAnd(flags, SLICE_KEY_FLAG_KEY_FN_MAY_FAIL) != 0;
+          id_proj = bitAnd(flags, SLICE_KEY_FLAG_KEY_PROJ_IDENTITY) != 0;
+          is_desc = bitAnd(flags, SLICE_KEY_FLAG_DESC) != 0;
+          match parse_key_slice_args(store.vals, rest, has_kf, is_rng, inc_hi, is_desc, prim) {
+            #err(e) -> #err(e),
+            #ok(va1, bounds, kf_opt) -> {
+              s1 = CollStore(
+                vals: va1,
+                pmaps: store.pmaps,
+                pvecs: store.pvecs,
+                pbytes: store.pbytes,
+                handles: store.handles,
+              );
+              dispatch_slice_by_key(s1, coll, bounds, kf_opt, may_fail, id_proj, interner, key_cb)
+            },
+          }
+        }
+      },
+    }
+  }
+}

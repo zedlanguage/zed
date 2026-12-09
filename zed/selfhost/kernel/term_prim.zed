@@ -1,0 +1,398 @@
+//! Core primitive operator enum (`Prim`) and static graph encoding mode (`ClassesMode`) for the pure-Zed
+//! reference kernel (`zed/selfhost/kernel/term_prim.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/term_prim.rs` 1-to-1, including exact Rust `Debug` names for canonical
+//! BLAKE3 term hashing (`term_hash_nodes.rs::hash_prim`).
+
+/// Static graph input encoding mode for `Prim` `#classes`.
+///
+/// Mirrors `zed_kernel::term_prim::ClassesMode`.
+///
+/// ## Variants
+/// - [#pairSeq]: Array of `(a, b)` node pairs (`[(T, T)]`).
+/// - [#pairSet]: Self-map set of `(a, b)` node pairs (`Set((T, T))`).
+/// - [#linkMap]: Direct key-to-target link map (`Map(T, T)`).
+/// - [#adjMap]: Adjacency map from node to set or array of neighbors (`Map(T, Set(T) | [T])`).
+type ClassesMode = #pairSeq | #pairSet | #linkMap | #adjMap;
+
+/// Core primitive operations in the reference kernel (all 109 variants of `zed_kernel::Prim`).
+///
+/// Mirrors `crates/zed-kernel/src/term_prim.rs::Prim`.
+type Prim = #add
+  | #sub
+  | #mul
+  | #div
+  | #mod
+  | #fDiv
+  | #neg
+  | #abs
+  | #pow
+  | #eq
+  | #ne
+  | #lt
+  | #le
+  | #gt
+  | #ge
+  | #min
+  | #max
+  | #not
+  | #and
+  | #or
+  | #bitAnd
+  | #bitOr
+  | #bitXor
+  | #bitNot
+  | #concat
+  | #strLen
+  | #strFromCodepoint
+  | #strCharAt
+  | #strSlice
+  | #strByteAt
+  | #strByteLen
+  | #strBytes
+  | #strFromBytes
+  | #codecApply
+  | #castToInt
+  | #castToF64
+  | #castToF32
+  | #castToStr
+  | #castF32ToStr
+  | #strCodepoints
+  | #strSplit
+  | #strLower
+  | #strUpper
+  | #strTrim
+  | #at
+  | #containsKey
+  | #count
+  | #union
+  | #first
+  | #last
+  | #take
+  | #drop
+  | #slice
+  | #find
+  | #any
+  | #all
+  | #orderedValues
+  | #group
+  | #sum
+  | #tupleGet
+  | #pathGet
+  | #pathLen
+  | #isAtom
+  | #refine
+  | #arrayLen
+  | #arrayPush
+  | #arrayPop
+  | #arraySet
+  | #arraySlice
+  | #arrayConcat
+  | #mapMake
+  | #mapGet
+  | #mapSet
+  | #mapRemove
+  | #mapKeys
+  | #mapValues
+  | #setMake
+  | #setInsert
+  | #setRemove
+  | #setUnion
+  | #setInter
+  | #setDiff
+  | #bytesMake
+  | #bytesLen
+  | #bytesGet
+  | #bytesSlice
+  | #bytesConcat
+  | #rangeGet
+  | #rangeContains
+  | #rangeSlice
+  | #mapInverse
+  | #mapImage
+  | #classes(ClassesMode)
+  | #arrayToFamily
+  | #seqMake
+  | #seqConcat
+  | #seqSlice
+  | #seqSliceByKey
+  | #seqSort
+  | #seqChunkBy
+  | #seqRangeSummary
+  | #seqOrderedValues
+  | #prefixScan
+  | #join3
+  | #joinDiff
+  | #joinNWay
+  | #intervalSetMake
+  | #intervalSetCount
+  | #testIntervalSet;
+
+/// Returns the exact Rust `Debug` name for [mode].
+///
+/// ## Params
+/// - [mode]: Graph encoding mode for `Classes`.
+///
+/// ## Returns
+/// Exact variant name (`PairSeq`, `PairSet`, `LinkMap`, or `AdjMap`).
+classes_mode_debug_name(mode: ClassesMode) -> Utf8String = match mode {
+  #pairSeq -> "PairSeq",
+  #pairSet -> "PairSet",
+  #linkMap -> "LinkMap",
+  #adjMap -> "AdjMap",
+};
+
+/// Returns the Rust `Debug` name for scalar, string, cast, and family primitives.
+///
+/// ## Params
+/// - [prim]: Primitive operator.
+///
+/// ## Returns
+/// Exact debug spelling, or `""` if handled by [prim_debug_name_coll].
+prim_debug_name_scalar(prim: Prim) -> Utf8String = match prim {
+  #add -> "Add",
+  #sub -> "Sub",
+  #mul -> "Mul",
+  #div -> "Div",
+  #mod -> "Mod",
+  #fDiv -> "FDiv",
+  #neg -> "Neg",
+  #abs -> "Abs",
+  #pow -> "Pow",
+  #eq -> "Eq",
+  #ne -> "Ne",
+  #lt -> "Lt",
+  #le -> "Le",
+  #gt -> "Gt",
+  #ge -> "Ge",
+  #min -> "Min",
+  #max -> "Max",
+  #not -> "Not",
+  #and -> "And",
+  #or -> "Or",
+  #bitAnd -> "BitAnd",
+  #bitOr -> "BitOr",
+  #bitXor -> "BitXor",
+  #bitNot -> "BitNot",
+  #concat -> "Concat",
+  #strLen -> "StrLen",
+  #strFromCodepoint -> "StrFromCodepoint",
+  #strCharAt -> "StrCharAt",
+  #strSlice -> "StrSlice",
+  #strByteAt -> "StrByteAt",
+  #strByteLen -> "StrByteLen",
+  #strBytes -> "StrBytes",
+  #strFromBytes -> "StrFromBytes",
+  #codecApply -> "CodecApply",
+  #castToInt -> "CastToInt",
+  #castToF64 -> "CastToF64",
+  #castToF32 -> "CastToF32",
+  #castToStr -> "CastToStr",
+  #castF32ToStr -> "CastF32ToStr",
+  #strCodepoints -> "StrCodepoints",
+  #strSplit -> "StrSplit",
+  #strLower -> "StrLower",
+  #strUpper -> "StrUpper",
+  #strTrim -> "StrTrim",
+  #at -> "At",
+  #containsKey -> "ContainsKey",
+  #count -> "Count",
+  #union -> "Union",
+  #first -> "First",
+  #last -> "Last",
+  #take -> "Take",
+  #drop -> "Drop",
+  #slice -> "Slice",
+  #find -> "Find",
+  #any -> "Any",
+  #all -> "All",
+  #orderedValues -> "OrderedValues",
+  #group -> "Group",
+  #sum -> "Sum",
+  #tupleGet -> "TupleGet",
+  #pathGet -> "PathGet",
+  #pathLen -> "PathLen",
+  #isAtom -> "IsAtom",
+  #refine -> "Refine",
+  _ -> "",
+};
+
+/// Returns the Rust `Debug` name for collection, sequence, join, and interval-set primitives.
+///
+/// ## Params
+/// - [prim]: Primitive operator.
+///
+/// ## Returns
+/// Exact debug spelling, or `""` if handled by [prim_debug_name_scalar].
+prim_debug_name_coll(prim: Prim) -> Utf8String = match prim {
+  #arrayLen -> "ArrayLen",
+  #arrayPush -> "ArrayPush",
+  #arrayPop -> "ArrayPop",
+  #arraySet -> "ArraySet",
+  #arraySlice -> "ArraySlice",
+  #arrayConcat -> "ArrayConcat",
+  #mapMake -> "MapMake",
+  #mapGet -> "MapGet",
+  #mapSet -> "MapSet",
+  #mapRemove -> "MapRemove",
+  #mapKeys -> "MapKeys",
+  #mapValues -> "MapValues",
+  #setMake -> "SetMake",
+  #setInsert -> "SetInsert",
+  #setRemove -> "SetRemove",
+  #setUnion -> "SetUnion",
+  #setInter -> "SetInter",
+  #setDiff -> "SetDiff",
+  #bytesMake -> "BytesMake",
+  #bytesLen -> "BytesLen",
+  #bytesGet -> "BytesGet",
+  #bytesSlice -> "BytesSlice",
+  #bytesConcat -> "BytesConcat",
+  #rangeGet -> "RangeGet",
+  #rangeContains -> "RangeContains",
+  #rangeSlice -> "RangeSlice",
+  #mapInverse -> "MapInverse",
+  #mapImage -> "MapImage",
+  #classes(mode) -> "Classes(" ++ classes_mode_debug_name(mode) ++ ")",
+  #arrayToFamily -> "ArrayToFamily",
+  #seqMake -> "SeqMake",
+  #seqConcat -> "SeqConcat",
+  #seqSlice -> "SeqSlice",
+  #seqSliceByKey -> "SeqSliceByKey",
+  #seqSort -> "SeqSort",
+  #seqChunkBy -> "SeqChunkBy",
+  #seqRangeSummary -> "SeqRangeSummary",
+  #seqOrderedValues -> "SeqOrderedValues",
+  #prefixScan -> "PrefixScan",
+  #join3 -> "Join3",
+  #joinDiff -> "JoinDiff",
+  #joinNWay -> "JoinNWay",
+  #intervalSetMake -> "IntervalSetMake",
+  #intervalSetCount -> "IntervalSetCount",
+  #testIntervalSet -> "TestIntervalSet",
+  _ -> "",
+};
+
+/// Returns the exact Rust `format!("{prim:?}")` string for any [Prim] variant.
+///
+/// ## Params
+/// - [prim]: Primitive operator.
+///
+/// ## Returns
+/// Exact debug string matching `zed_kernel::term_hash_nodes::hash_prim`.
+prim_debug_name(prim: Prim) -> Utf8String {
+  s = prim_debug_name_scalar(prim);
+  if s.byte_len > 0 then s else prim_debug_name_coll(prim)
+}
+
+/// Returns `true` when [prim] is dispatched through `eval_coll_prim`.
+///
+/// Mirrors `Prim::is_coll_prim`.
+///
+/// ## Params
+/// - [prim]: Primitive operator.
+///
+/// ## Returns
+/// `true` for array, map, set, bytes, range, interval-set, string-ext, cast, and codec primitives.
+prim_is_coll_prim(prim: Prim) -> bool = match prim {
+  #arrayLen -> true,
+  #arrayPush -> true,
+  #arrayPop -> true,
+  #arraySet -> true,
+  #arraySlice -> true,
+  #arrayConcat -> true,
+  #mapMake -> true,
+  #mapGet -> true,
+  #mapSet -> true,
+  #mapRemove -> true,
+  #mapKeys -> true,
+  #mapValues -> true,
+  #mapInverse -> true,
+  #mapImage -> true,
+  #classes(_) -> true,
+  #arrayToFamily -> true,
+  #setMake -> true,
+  #setInsert -> true,
+  #setRemove -> true,
+  #setUnion -> true,
+  #setInter -> true,
+  #setDiff -> true,
+  #bytesMake -> true,
+  #bytesLen -> true,
+  #bytesGet -> true,
+  #bytesSlice -> true,
+  #bytesConcat -> true,
+  #rangeGet -> true,
+  #rangeContains -> true,
+  #rangeSlice -> true,
+  #intervalSetMake -> true,
+  #intervalSetCount -> true,
+  #testIntervalSet -> true,
+  #strFromCodepoint -> true,
+  #strCharAt -> true,
+  #strSlice -> true,
+  #strByteAt -> true,
+  #strByteLen -> true,
+  #strBytes -> true,
+  #codecApply -> true,
+  #strFromBytes -> true,
+  #castToInt -> true,
+  #castToF64 -> true,
+  #castToF32 -> true,
+  #castToStr -> true,
+  #castF32ToStr -> true,
+  #strCodepoints -> true,
+  #strSplit -> true,
+  #strLower -> true,
+  #strUpper -> true,
+  #strTrim -> true,
+  _ -> false,
+};
+
+/// Returns `true` when [prim] is dispatched through `eval_r3_prim`.
+///
+/// Mirrors `Prim::is_r3_prim`.
+///
+/// ## Params
+/// - [prim]: Primitive operator.
+///
+/// ## Returns
+/// `true` for sequence, prefix-scan, and relational join primitives.
+prim_is_r3_prim(prim: Prim) -> bool = match prim {
+  #seqMake -> true,
+  #seqConcat -> true,
+  #seqSlice -> true,
+  #seqSliceByKey -> true,
+  #seqSort -> true,
+  #seqChunkBy -> true,
+  #seqRangeSummary -> true,
+  #seqOrderedValues -> true,
+  #prefixScan -> true,
+  #join3 -> true,
+  #joinDiff -> true,
+  #joinNWay -> true,
+  _ -> false,
+};
+
+/// Returns `true` when [prim] is an associative built-in reduction operator.
+///
+/// Mirrors `reduce.rs::is_associative_fold_prim`.
+///
+/// ## Params
+/// - [prim]: Primitive operator.
+///
+/// ## Returns
+/// `true` for `Add`, `Mul`, `Min`, `Max`, `And`, `Or`, `BitAnd`, `BitOr`, `BitXor`, `Concat`.
+prim_is_associative_fold(prim: Prim) -> bool = match prim {
+  #add -> true,
+  #mul -> true,
+  #min -> true,
+  #max -> true,
+  #and -> true,
+  #or -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #concat -> true,
+  _ -> false,
+};

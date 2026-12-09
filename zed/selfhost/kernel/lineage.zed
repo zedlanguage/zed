@@ -1,0 +1,393 @@
+//! On-demand lineage map recording forward/reverse derivation chains and exact [FactAddr] causal edges
+//! (`zed/selfhost/kernel/lineage.zed`).
+//!
+//! Mirrors the core map, insertion, and lookup half of `crates/zed-kernel/src/lineage.rs` 1-to-1; iterative
+//! 3-color DFS `trace_back` and failure forensics live in `kernel.lineage_trace`.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{SymId};
+
+import kernel.keypath.{
+  FactAddr,
+  KeyPath,
+  Origin,
+  fact_addr_eq,
+  fact_addr_new,
+  fact_addr_root,
+  keypath_eq,
+  keypath_root,
+  opt_keypath_none,
+  origin_fact_addr,
+  origin_new,
+};
+
+import kernel.lineage_key.{
+  FailureAddrRec,
+  fact_addr_struct_key,
+  insert_sorted_digest,
+  keypath_struct_key,
+  sort_dedup_keypaths,
+  sort_fact_addrs,
+};
+
+import kernel.value_types.{ValArena};
+
+import span.types.{span_synthetic};
+
+/// Monomorphic optional [SymId] for failure atom tagging on [LineageEntry].
+struct OptSym { valid: bool, sym: SymId }
+
+/// Constructs an absent [OptSym].
+opt_sym_none() -> OptSym = OptSym(valid: false, sym: SymId(raw: 0));
+
+/// Constructs a present [OptSym].
+opt_sym_some(sym: SymId) -> OptSym = OptSym(valid: true, sym:);
+
+/// Single recorded provenance entry inside [LineageMap] (`lineage.rs::LineageEntry`).
+struct LineageEntry { target: KeyPath, sources: [KeyPath], origin: Origin, failure_atom: OptSym }
+
+/// Monomorphic optional [LineageEntry].
+struct OptLineageEntry { valid: bool, entry: LineageEntry }
+
+/// Dummy [LineageEntry] used only for total fallback paths.
+dummy_lineage_entry() -> LineageEntry {
+  dz = hasher_new(#value).finish;
+  LineageEntry(
+    target: keypath_root(),
+    sources: [],
+    origin: origin_new(fact_addr_root(dz), span_synthetic(), opt_keypath_none(), #root),
+    failure_atom: opt_sym_none(),
+  )
+}
+
+/// Deterministic on-demand lineage map keyed by exact [FactAddr] (`lineage.rs::LineageMap`).
+struct LineageMap {
+  entries: Map(Utf8String, LineageEntry),
+  source_addrs: Map(Utf8String, [FactAddr]),
+  by_keypath: Map(Utf8String, [Digest]),
+  latest_by_keypath: Map(Utf8String, Digest),
+  reverse: Map(Utf8String, Map(Utf8String, FactAddr)),
+  reverse_addr: Map(Utf8String, Map(Utf8String, FactAddr)),
+  failures: Map(Utf8String, FailureAddrRec),
+}
+
+/// Creates an empty [LineageMap] (`LineageMap::new`).
+lineage_new() -> LineageMap = LineageMap(
+  entries: Map(),
+  source_addrs: Map(),
+  by_keypath: Map(),
+  latest_by_keypath: Map(),
+  reverse: Map(),
+  reverse_addr: Map(),
+  failures: Map(),
+);
+
+/// Returns the number of recorded [FactAddr] entries (`LineageMap::len`).
+lineage_len(lm: LineageMap) -> int = lm.entries.keys.len;
+
+/// Returns `true` when no lineage entries were recorded (`LineageMap::is_empty`).
+lineage_is_empty(lm: LineageMap) -> bool = lm.entries.keys.len == 0;
+
+/// Inherits prior upstream edges when a re-recorded entry references itself (`inherit_self_edges`). Replaces
+/// any self-referential keypath edge in [sources] with [prev_sources] without duplicates.
+merge_non_self_kps(va: ValArena, target: KeyPath, sources: [KeyPath], prev_sources: [KeyPath]) -> [KeyPath] {
+  dk = keypath_root();
+  kept = loop i {
+    initial .out: [KeyPath] = [];
+    initial .seen: Map(Utf8String, bool) = Map();
+    while i < sources.len;
+    s = sources[i] else #outOfBounds -> dk;
+    if !keypath_eq(va, s, target) {
+      out' = out.push(s);
+      seen' = seen.set(keypath_struct_key(va, s), true);
+    };
+  };
+  loop i {
+    initial .out = kept.out;
+    initial .seen = kept.seen;
+    while i < prev_sources.len;
+    ps = prev_sources[i] else #outOfBounds -> dk;
+    pk = keypath_struct_key(va, ps);
+    if !keypath_eq(va, ps, target) && !(pk in seen) {
+      out' = out.push(ps);
+      seen' = seen.set(pk, true);
+    };
+  }.out
+}
+
+/// Replaces any self-referential `FactAddr` edge in [exact_sources] with [prev_a] without duplicates.
+merge_non_self_addrs(
+  va: ValArena,
+  addr: FactAddr,
+  exact_sources: [FactAddr],
+  prev_a: [FactAddr],
+) -> [FactAddr] {
+  da = FactAddr(static_node_addr: addr.static_node_addr, dynamic_keypath: keypath_root());
+  kept = loop i {
+    initial .out: [FactAddr] = [];
+    initial .seen: Map(Utf8String, bool) = Map();
+    while i < exact_sources.len;
+    s = exact_sources[i] else #outOfBounds -> da;
+    if !fact_addr_eq(va, s, addr) {
+      out' = out.push(s);
+      seen' = seen.set(fact_addr_struct_key(va, s), true);
+    };
+  };
+  loop i {
+    initial .out = kept.out;
+    initial .seen = kept.seen;
+    while i < prev_a.len;
+    pa = prev_a[i] else #outOfBounds -> da;
+    ak = fact_addr_struct_key(va, pa);
+    if !fact_addr_eq(va, pa, addr) && !(ak in seen) {
+      out' = out.push(pa);
+      seen' = seen.set(ak, true);
+    };
+  }.out
+}
+
+/// Replaces self-referential edges in [entry] and [exact_sources] with previously recorded upstream
+/// dependencies when overwriting an existing [addr_key].
+inherit_self_edges(
+  lm: LineageMap,
+  va: ValArena,
+  addr_key: Utf8String,
+  addr: FactAddr,
+  entry: LineageEntry,
+  exact_sources: [FactAddr],
+) -> (LineageEntry, [FactAddr]) {
+  dk = keypath_root();
+  has_self_kp = loop i {
+    initial .hit = false;
+    while i < entry.sources.len && !hit;
+    if keypath_eq(va, entry.sources[i] else #outOfBounds -> dk, entry.target) {
+      hit' = true;
+    };
+  }.hit;
+  srcs1: [KeyPath] = if has_self_kp && addr_key in lm.entries {
+    prev = lm.entries.get(addr_key) else #notFound -> dummy_lineage_entry();
+    merge_non_self_kps(va, entry.target, entry.sources, prev.sources)
+  } else { entry.sources };
+  da = FactAddr(static_node_addr: addr.static_node_addr, dynamic_keypath: dk);
+  has_self_addr = loop i {
+    initial .hit = false;
+    while i < exact_sources.len && !hit;
+    if fact_addr_eq(va, exact_sources[i] else #outOfBounds -> da, addr) {
+      hit' = true;
+    };
+  }.hit;
+  exact1: [FactAddr] = if has_self_addr && addr_key in lm.source_addrs {
+    empty_fa: [FactAddr] = [];
+    prev_a = lm.source_addrs.get(addr_key) else #notFound -> empty_fa;
+    merge_non_self_addrs(va, addr, exact_sources, prev_a)
+  } else { exact_sources };
+  (
+    LineageEntry(
+      target: entry.target,
+      sources: srcs1,
+      origin: entry.origin,
+      failure_atom: entry.failure_atom,
+    ),
+    exact1,
+  )
+}
+
+/// Removes stale reverse edges before overwriting an existing [addr_key] (`remove_old_reverse_edges`).
+remove_old_reverse_edges(lm: LineageMap, va: ValArena, addr_key: Utf8String, dummy_d: Digest) -> (
+  Map(Utf8String, Map(Utf8String, FactAddr)),
+  Map(Utf8String, Map(Utf8String, FactAddr)),
+) {
+  dk = keypath_root();
+  empty_fa: [FactAddr] = [];
+  empty_sub: Map(Utf8String, FactAddr) = Map();
+  rev1 = if addr_key in lm.entries {
+    old = lm.entries.get(addr_key) else #notFound -> dummy_lineage_entry();
+    loop i {
+      initial .r = lm.reverse;
+      while i < old.sources.len;
+      sk = keypath_struct_key(va, old.sources[i] else #outOfBounds -> dk);
+      if sk in r {
+        sub = r.get(sk) else #notFound -> empty_sub;
+        r' = r.set(sk, sub.remove(addr_key));
+      };
+    }.r
+  } else { lm.reverse };
+  da = FactAddr(static_node_addr: dummy_d, dynamic_keypath: dk);
+  rev_a1 = if addr_key in lm.source_addrs {
+    old_a = lm.source_addrs.get(addr_key) else #notFound -> empty_fa;
+    loop i {
+      initial .r = lm.reverse_addr;
+      while i < old_a.len;
+      sak = fact_addr_struct_key(va, old_a[i] else #outOfBounds -> da);
+      if sak in r {
+        sub = r.get(sak) else #notFound -> empty_sub;
+        r' = r.set(sak, sub.remove(addr_key));
+      };
+    }.r
+  } else { lm.reverse_addr };
+  (rev1, rev_a1)
+}
+
+/// Inserts or updates a provenance entry with optional exact upstream [FactAddr] edges.
+lineage_record_with_addrs(
+  lm: LineageMap,
+  va: ValArena,
+  entry_in: LineageEntry,
+  source_addrs_in: [FactAddr],
+) -> LineageMap {
+  dk = keypath_root();
+  addr = origin_fact_addr(entry_in.origin);
+  da = FactAddr(static_node_addr: addr.static_node_addr, dynamic_keypath: dk);
+  filled_srcs = if entry_in.sources.len == 0 && source_addrs_in.len > 0 {
+    loop i {
+      initial .out: [KeyPath] = [];
+      while i < source_addrs_in.len;
+      out' = out.push((source_addrs_in[i] else #outOfBounds -> da).dynamic_keypath);
+    }.out
+  } else { entry_in.sources };
+  e0 = LineageEntry(
+    target: entry_in.target,
+    sources: filled_srcs,
+    origin: entry_in.origin,
+    failure_atom: entry_in.failure_atom,
+  );
+  addr_key = fact_addr_struct_key(va, addr);
+  (e1, exact1) = inherit_self_edges(lm, va, addr_key, addr, e0, source_addrs_in);
+  (rev0, rev_a0) = remove_old_reverse_edges(lm, va, addr_key, addr.static_node_addr);
+  fails1 = if e1.failure_atom.valid {
+    lm.failures.set(addr_key, FailureAddrRec(addr:, atom: e1.failure_atom.sym))
+  } else { lm.failures.remove(addr_key) };
+  empty_sub: Map(Utf8String, FactAddr) = Map();
+  rev1 = loop i {
+    initial .r = rev0;
+    while i < e1.sources.len;
+    sk = keypath_struct_key(va, e1.sources[i] else #outOfBounds -> dk);
+    sub = r.get(sk) else #notFound -> empty_sub;
+    r' = r.set(sk, sub.set(addr_key, addr));
+  }.r;
+  (rev_a1, src_a1) = if exact1.len > 0 {
+    ra = loop i {
+      initial .r = rev_a0;
+      while i < exact1.len;
+      sak = fact_addr_struct_key(va, exact1[i] else #outOfBounds -> da);
+      sub = r.get(sak) else #notFound -> empty_sub;
+      r' = r.set(sak, sub.set(addr_key, addr));
+    }.r;
+    (ra, lm.source_addrs.set(addr_key, exact1))
+  } else { (rev_a0, lm.source_addrs.remove(addr_key)) };
+  tk = keypath_struct_key(va, e1.target);
+  empty_ds: [Digest] = [];
+  ds0 = lm.by_keypath.get(tk) else #notFound -> empty_ds;
+  LineageMap(
+    entries: lm.entries.set(addr_key, e1),
+    source_addrs: src_a1,
+    by_keypath: lm.by_keypath.set(tk, insert_sorted_digest(ds0, addr.static_node_addr)),
+    latest_by_keypath: lm.latest_by_keypath.set(tk, addr.static_node_addr),
+    reverse: rev1,
+    reverse_addr: rev_a1,
+    failures: fails1,
+  )
+}
+
+/// Inserts or updates a provenance entry without explicit upstream [FactAddr]s (`LineageMap::record`).
+lineage_record(lm: LineageMap, va: ValArena, entry: LineageEntry) -> LineageMap = lineage_record_with_addrs(
+  lm,
+  va,
+  entry,
+  [],
+);
+
+/// Looks up the [LineageEntry] recorded at exact [addr] (`LineageMap::get_addr`).
+lineage_get_addr(lm: LineageMap, va: ValArena, addr: FactAddr) -> OptLineageEntry {
+  ak = fact_addr_struct_key(va, addr);
+  if ak in lm.entries {
+    OptLineageEntry(valid: true, entry: lm.entries.get(ak) else #notFound -> dummy_lineage_entry())
+  } else { OptLineageEntry(valid: false, entry: dummy_lineage_entry()) }
+}
+
+/// Returns the exact upstream [FactAddr]s recorded for [addr] (`source_addrs_of`).
+lineage_source_addrs_of(lm: LineageMap, va: ValArena, addr: FactAddr) -> [FactAddr] {
+  ak = fact_addr_struct_key(va, addr);
+  empty_fa: [FactAddr] = [];
+  lm.source_addrs.get(ak) else #notFound -> empty_fa
+}
+
+/// Returns all [LineageEntry] records at [target] in canonical digest order (`entries_at`).
+lineage_entries_at(lm: LineageMap, va: ValArena, target: KeyPath) -> [LineageEntry] {
+  tk = keypath_struct_key(va, target);
+  if !(tk in lm.by_keypath) { [] } else {
+    empty_ds: [Digest] = [];
+    ds = lm.by_keypath.get(tk) else #notFound -> empty_ds;
+    dz = hasher_new(#value).finish;
+    loop i {
+      initial .out: [LineageEntry] = [];
+      while i < ds.len;
+      d = ds[i] else #outOfBounds -> dz;
+      res = lineage_get_addr(lm, va, fact_addr_new(d, target));
+      if res.valid {
+        out' = out.push(res.entry);
+      };
+    }.out
+  }
+}
+
+/// Looks up the latest [LineageEntry] recorded at [target] (`LineageMap::get`).
+lineage_get(lm: LineageMap, va: ValArena, target: KeyPath) -> OptLineageEntry {
+  tk = keypath_struct_key(va, target);
+  if !(tk in lm.latest_by_keypath) { OptLineageEntry(valid: false, entry: dummy_lineage_entry()) } else {
+    dz = hasher_new(#value).finish;
+    d = lm.latest_by_keypath.get(tk) else #notFound -> dz;
+    lineage_get_addr(lm, va, fact_addr_new(d, target))
+  }
+}
+
+/// Returns all downstream target [FactAddr]s derived from exact [source] (`downstream_of_addr`).
+lineage_downstream_of_addr(lm: LineageMap, va: ValArena, source: FactAddr) -> [FactAddr] {
+  sak = fact_addr_struct_key(va, source);
+  if !(sak in lm.reverse_addr) { [] } else {
+    empty_sub: Map(Utf8String, FactAddr) = Map();
+    sub = lm.reverse_addr.get(sak) else #notFound -> empty_sub;
+    ks = sub.keys;
+    da = FactAddr(static_node_addr: source.static_node_addr, dynamic_keypath: keypath_root());
+    raw = loop i {
+      initial .out: [FactAddr] = [];
+      while i < ks.len;
+      out' = out.push(sub.get(ks[i] else #outOfBounds -> "") else #notFound -> da);
+    }.out;
+    sort_fact_addrs(va, raw, source.static_node_addr)
+  }
+}
+
+/// Returns all downstream target [FactAddr]s derived from [source] (`downstream_addrs_of`).
+lineage_downstream_addrs_of(lm: LineageMap, va: ValArena, source: KeyPath) -> [FactAddr] {
+  sk = keypath_struct_key(va, source);
+  if !(sk in lm.reverse) { [] } else {
+    empty_sub: Map(Utf8String, FactAddr) = Map();
+    sub = lm.reverse.get(sk) else #notFound -> empty_sub;
+    ks = sub.keys;
+    dz = hasher_new(#value).finish;
+    da = FactAddr(static_node_addr: dz, dynamic_keypath: keypath_root());
+    raw = loop i {
+      initial .out: [FactAddr] = [];
+      while i < ks.len;
+      out' = out.push(sub.get(ks[i] else #outOfBounds -> "") else #notFound -> da);
+    }.out;
+    sort_fact_addrs(va, raw, dz)
+  }
+}
+
+/// Returns all downstream target [KeyPath]s derived from [source] in canonical order (`downstream_of`).
+lineage_downstream_of(lm: LineageMap, va: ValArena, source: KeyPath) -> [KeyPath] {
+  addrs = lineage_downstream_addrs_of(lm, va, source);
+  dz = hasher_new(#value).finish;
+  da = FactAddr(static_node_addr: dz, dynamic_keypath: keypath_root());
+  raw = loop i {
+    initial .out: [KeyPath] = [];
+    while i < addrs.len;
+    out' = out.push((addrs[i] else #outOfBounds -> da).dynamic_keypath);
+  }.out;
+  sort_dedup_keypaths(va, raw)
+}

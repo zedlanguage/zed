@@ -1,0 +1,128 @@
+//! Pure-region port commutation checking and interner-independent `#interchangeable` keypath PRNG derivation
+//! (`zed/selfhost/kernel/port_policy.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/port_policy.rs` 1-to-1 with bit-exact BLAKE3 tag `0x49` framing and
+//! unsigned 64-bit `Int` derivation.
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{SymId};
+
+import kernel.error.{KernelError, OptInterner};
+
+import kernel.keypath_hash.{hash_value_iter_opt};
+
+import kernel.value_types.{Commutes, PureRegionCtx, PureRegionKind, ValArena, ValId};
+
+import num.int.{Int, int_add, int_from_zed, int_mul};
+
+/// Tagged result for pure-region port policy checks (`#ok(0) | #err(KernelError)`).
+type PolicyRes = #ok(unit: int) | #err(err: KernelError);
+
+/// Decodes the low 8 little-endian bytes of [raw] into an exact unsigned 64-bit [Int].
+u64_le_bytes_to_int(raw: [int]) -> Int {
+  lo32 = loop i {
+    initial .acc = 0;
+    while i < 4;
+    b = bitAnd(raw[i] else #outOfBounds -> 0, 0xFF);
+    acc' = bitOr(acc, shl(b, i * 8));
+  }.acc;
+  hi32 = loop i {
+    initial .acc = 0;
+    while i < 4;
+    b = bitAnd(raw[4 + i] else #outOfBounds -> 0, 0xFF);
+    acc' = bitOr(acc, shl(b, i * 8));
+  }.acc;
+  int_add(int_mul(int_from_zed(hi32), int_from_zed(4294967296)), int_from_zed(lo32))
+}
+
+/// Derives a deterministic, interner-independent integer draw for an `#interchangeable` port from
+/// `(seed, keypath)` using canonical BLAKE3 framing (`port_policy.rs::derive_interchangeable_int`).
+derive_interchangeable_int(va: ValArena, seed: int, keypath: [ValId], interner: OptInterner) -> Int {
+  h0 = hasher_new(#value).write_tag(0x49).write_u64(seed).write_u64(keypath.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < keypath.len;
+    comp = keypath[i] else #outOfBounds -> ValId(raw: 0);
+    h' = hash_value_iter_opt(h, va, comp, interner);
+  }.h;
+  u64_le_bytes_to_int(h1.finish.as_bytes)
+}
+
+/// Checks whether a port with `(commutes, is_log)` is allowed inside one pure region [kind].
+port_allowed_in_region(
+  kind: PureRegionKind,
+  commutes: Commutes,
+  is_log: bool,
+  is_push: bool,
+) -> bool = match kind {
+  #fam -> if is_push { is_log || match commutes { #none -> false, _ -> true } } else {
+    match commutes { #none -> false, _ -> true }
+  },
+  #reindex -> if is_push { is_log || match commutes { #none -> false, _ -> true } } else {
+    match commutes { #none -> false, _ -> true }
+  },
+  #discard -> if is_push { is_log || match commutes { #none -> false, _ -> true } } else {
+    match commutes { #none -> false, _ -> true }
+  },
+  #fold -> if is_push { is_log || match commutes { #all -> true, _ -> false } } else {
+    match commutes { #all -> true, #distinctKeys -> true, #keypath -> true, _ -> false }
+  },
+  #fix -> if is_push { is_log || match commutes { #all -> true, _ -> false } } else {
+    match commutes { #all -> true, #distinctKeys -> true, #keypath -> true, _ -> false }
+  },
+};
+
+/// Validates whether a port operation is permitted inside all enclosing pure regions in [pure_stack].
+///
+/// Mirrors `port_policy.rs::check_port_in_pure_regions`.
+check_port_in_pure_regions_raw(
+  pure_stack: [PureRegionCtx],
+  port: SymId,
+  is_push: bool,
+  has_commutes: bool,
+  commutes: Commutes,
+  is_log: bool,
+) -> PolicyRes {
+  if pure_stack.len == 0 { #ok(0) } else if !has_commutes { #err(#unknownPort(port)) } else {
+    d_ctx = PureRegionCtx(kind: #fam, keypath: []);
+    bad = loop i {
+      initial .found = false;
+      initial .bad_kind: PureRegionKind = #fam;
+      while i < pure_stack.len && !found;
+      ctx = pure_stack[i] else #outOfBounds -> d_ctx;
+      if !port_allowed_in_region(ctx.kind, commutes, is_log, is_push) {
+        found' = true;
+        bad_kind' = ctx.kind;
+      };
+    };
+    if bad.found then #err(#disallowedPortInPureRegion(port, commutes, bad.bad_kind)) else #ok(0)
+  }
+}
+
+/// Validates a port `push` inside pure regions, enforcing that `#distinctKeys` pushes carry an explicit key
+/// (`port_policy.rs::check_port_push_in_pure_regions`).
+check_port_push_in_pure_regions_raw(
+  pure_stack: [PureRegionCtx],
+  port: SymId,
+  has_key: bool,
+  has_commutes: bool,
+  commutes: Commutes,
+  is_log: bool,
+) -> PolicyRes = match check_port_in_pure_regions_raw(
+  pure_stack,
+  port,
+  true,
+  has_commutes,
+  commutes,
+  is_log,
+) {
+  #err(e) -> #err(e),
+  #ok(_) -> {
+    is_dk = has_commutes && match commutes { #distinctKeys -> true, _ -> false };
+    if has_key || is_log || !is_dk || pure_stack.len == 0 { #ok(0) } else {
+      first = pure_stack[0] else #outOfBounds -> PureRegionCtx(kind: #fam, keypath: []);
+      #err(#disallowedPortInPureRegion(port, #distinctKeys, first.kind))
+    }
+  },
+};

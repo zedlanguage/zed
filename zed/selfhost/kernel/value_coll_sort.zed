@@ -1,0 +1,181 @@
+//! Canonical sorted constructors and `O(log n)` binary-search lookups for `Value::Record` and `Value::Family`
+//! (`zed/selfhost/kernel/value_coll_sort.zed`).
+//!
+//! Uses bottom-up iterative `O(n log n)` stable merge sort matching `BTreeMap` last-write-wins deduplication
+//! semantics with zero native recursion.
+
+import intern.interner.{SymId};
+
+import kernel.value_ord_traits.{val_cmp, val_eq};
+
+import kernel.value_types.{FamilyEntry, RecordEntry, ValArena, ValId, val_family_raw, val_record_raw};
+
+import num.error.{ord_is_eq, ord_is_gt, ord_is_lt};
+
+/// Merges two adjacent sorted [RecordEntry] runs inside [cur] (`[lo..mid)` and `[mid..hi)`).
+merge_rec_run(cur: [RecordEntry], lo: int, mid: int, hi: int, out: [RecordEntry]) -> [RecordEntry] {
+  d = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+  loop {
+    initial l = lo;
+    initial r = mid;
+    initial .acc = out;
+    while l < mid || r < hi;
+    if l < mid
+      && (r >= hi || (cur[l] else #outOfBounds -> d).key.raw <= (cur[r] else #outOfBounds -> d).key.raw) {
+      acc' = acc.push(cur[l] else #outOfBounds -> d);
+      l' = l + 1;
+    } else {
+      acc' = acc.push(cur[r] else #outOfBounds -> d);
+      r' = r + 1;
+    };
+  }.acc
+}
+
+/// Sorts [entries] stably by `SymId.raw` and deduplicates keeping the last entry per symbol.
+sort_dedup_records(entries: [RecordEntry]) -> [RecordEntry] {
+  n = entries.len;
+  if n <= 1 { entries } else {
+    sorted = loop {
+      initial .cur = entries;
+      initial width = 1;
+      while width < n;
+      next_arr = loop {
+        initial pos = 0;
+        initial .out: [RecordEntry] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        out' = merge_rec_run(cur, pos, mid, end, out);
+        pos' = end;
+      }.out;
+      cur' = next_arr;
+      width' = width * 2;
+    }.cur;
+    d = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+    loop i {
+      initial .dedup: [RecordEntry] = [];
+      while i < sorted.len;
+      cur_e = sorted[i] else #outOfBounds -> d;
+      is_dup = i + 1 < sorted.len && (sorted[i + 1] else #outOfBounds -> d).key.raw == cur_e.key.raw;
+      if !is_dup {
+        dedup' = dedup.push(cur_e);
+      };
+    }.dedup
+  }
+}
+
+/// Allocates a canonical `Value::Record` sorted and deduplicated by `SymId.raw`.
+val_record_new(va: ValArena, entries: [RecordEntry]) -> (ValArena, ValId) = val_record_raw(
+  va,
+  sort_dedup_records(entries),
+);
+
+/// Binary-searches sorted [entries] for [key] in `O(log n)` time.
+val_record_get(entries: [RecordEntry], key: SymId) -> ValId | #none {
+  d = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+  st = loop {
+    initial lo = 0;
+    initial hi = entries.len;
+    initial .found: ValId | #none = #none;
+    while lo < hi && match found { #none -> true, _ -> false };
+    mid = lo + (hi - lo) div 2;
+    e = entries[mid] else #outOfBounds -> d;
+    if e.key.raw == key.raw {
+      found' = e.val;
+    } else if e.key.raw < key.raw {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  };
+  st.found
+}
+
+/// Merges two adjacent sorted [FamilyEntry] runs by `val_cmp`.
+merge_fam_run(
+  va: ValArena,
+  cur: [FamilyEntry],
+  lo: int,
+  mid: int,
+  hi: int,
+  out: [FamilyEntry],
+) -> [FamilyEntry] {
+  d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  loop {
+    initial l = lo;
+    initial r = mid;
+    initial .acc = out;
+    while l < mid || r < hi;
+    take_left = if l >= mid { false } else if r >= hi { true } else {
+      !ord_is_gt(val_cmp(va, (cur[l] else #outOfBounds -> d).key, (cur[r] else #outOfBounds -> d).key))
+    };
+    if take_left {
+      acc' = acc.push(cur[l] else #outOfBounds -> d);
+      l' = l + 1;
+    } else {
+      acc' = acc.push(cur[r] else #outOfBounds -> d);
+      r' = r + 1;
+    };
+  }.acc
+}
+
+/// Sorts [entries] stably by `val_cmp` and deduplicates keeping the last entry per key.
+sort_dedup_family(va: ValArena, entries: [FamilyEntry]) -> [FamilyEntry] {
+  n = entries.len;
+  if n <= 1 { entries } else {
+    sorted = loop {
+      initial .cur = entries;
+      initial width = 1;
+      while width < n;
+      next_arr = loop {
+        initial pos = 0;
+        initial .out: [FamilyEntry] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        out' = merge_fam_run(va, cur, pos, mid, end, out);
+        pos' = end;
+      }.out;
+      cur' = next_arr;
+      width' = width * 2;
+    }.cur;
+    d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    loop i {
+      initial .dedup: [FamilyEntry] = [];
+      while i < sorted.len;
+      cur_e = sorted[i] else #outOfBounds -> d;
+      is_dup = i + 1 < sorted.len && val_eq(va, cur_e.key, (sorted[i + 1] else #outOfBounds -> d).key);
+      if !is_dup {
+        dedup' = dedup.push(cur_e);
+      };
+    }.dedup
+  }
+}
+
+/// Allocates a canonical `Value::Family` sorted and deduplicated by `val_cmp`.
+val_family_new(va: ValArena, entries: [FamilyEntry]) -> (ValArena, ValId) = val_family_raw(
+  va,
+  sort_dedup_family(va, entries),
+);
+
+/// Binary-searches canonical sorted [entries] for [key] under `val_cmp` in `O(log n)` time.
+val_family_get(va: ValArena, entries: [FamilyEntry], key: ValId) -> ValId | #none {
+  d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  st = loop {
+    initial lo = 0;
+    initial hi = entries.len;
+    initial .found: ValId | #none = #none;
+    while lo < hi && match found { #none -> true, _ -> false };
+    mid = lo + (hi - lo) div 2;
+    e = entries[mid] else #outOfBounds -> d;
+    o = val_cmp(va, e.key, key);
+    if ord_is_eq(o) {
+      found' = e.val;
+    } else if ord_is_lt(o) {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  };
+  st.found
+}

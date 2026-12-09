@@ -1,0 +1,386 @@
+//! Surface equality (`try_surface_eq`, `surface_eq`), IEEE 754-2019 surface/relational ordering
+//! (`surface_order`, `ieee_order`, `surface_min`, `surface_max`), and failure-atom merging
+//! (`merge_failure_atoms`).
+//!
+//! Mirrors `crates/zed-kernel/src/value.rs` 1-to-1 with iterative worklists (zero recursion).
+
+import intern.interner.{SymId};
+
+import kernel.error.{BuiltinAtoms};
+
+import kernel.value_coll_sort.{val_family_new};
+
+import kernel.value_ord_traits.{cmp_bool, cmp_int_slice, cmp_interval_slice, cmp_str, val_eq};
+
+import kernel.value_types.{
+  FamilyEntry,
+  RecordEntry,
+  ValArena,
+  ValId,
+  int_range_eq,
+  val_atom_payload,
+  val_f64,
+  val_get,
+  val_is_atom,
+};
+
+import num.error.{Ord, ord_is_eq, ord_is_gt, ord_is_lt};
+
+import num.float.{CANON_F64_NAN_BITS, canon_f64_cmp, canon_f64_from_bits, canon_f64_get, canon_f64_is_nan};
+
+import num.int.{int_cmp, int_eq};
+
+import num.rat.{rat_cmp, rat_eq};
+
+/// Result of comparing two values under surface or IEEE relational ordering semantics.
+///
+/// Mirrors `value.rs::SurfaceOrdering`.
+///
+/// ## Variants
+/// - [#less]: Left operand is strictly less than right operand.
+/// - [#equal]: Operands compare equal.
+/// - [#greater]: Left operand is strictly greater than right operand.
+/// - [#unorderedNan]: A float component was NaN (`(left_nan, right_nan)`).
+type SurfaceOrdering = #less | #equal | #greater | #unorderedNan(bool, bool);
+
+/// Pair of value handles pushed onto iterative comparison stacks.
+struct ValPair { a: ValId, b: ValId }
+
+/// Compares two equal-length value slices by pushing pairwise items onto [stack].
+push_pair_slice(xs: [ValId], ys: [ValId], stack: [ValPair]) -> [ValPair] = loop i {
+  initial .st = stack;
+  while i < xs.len;
+  vx = xs[i] else #outOfBounds -> ValId(raw: 0);
+  vy = ys[i] else #outOfBounds -> ValId(raw: 0);
+  st' = st.push(ValPair(a: vx, b: vy));
+}.st;
+
+/// Pushes a reversed equal-length value pair slice onto [stack] so index 0 is popped first.
+push_pair_slice_rev(xs: [ValId], ys: [ValId], stack: [ValPair]) -> [ValPair] = loop i {
+  initial .st = stack;
+  while i < xs.len;
+  idx = xs.len - 1 - i;
+  vx = xs[idx] else #outOfBounds -> ValId(raw: 0);
+  vy = ys[idx] else #outOfBounds -> ValId(raw: 0);
+  st' = st.push(ValPair(a: vx, b: vy));
+}.st;
+
+/// Step result for iterative `try_surface_eq`.
+type SurfEqStep = #cont([ValPair]) | #done(bool) | #reject;
+
+/// Evaluates one surface-equality step for `(a, b)`.
+step_surface_eq(va: ValArena, a_id: ValId, b_id: ValId, rest: [ValPair]) -> SurfEqStep = match (
+  val_get(va, a_id),
+  val_get(va, b_id),
+) {
+  (#closure(_), _) -> #reject,
+  (_, #closure(_)) -> #reject,
+  (#unit, #unit) -> #cont(rest),
+  (#unboundKey, #unboundKey) -> #cont(rest),
+  (#bool(x), #bool(y)) -> if x == y then #cont(rest) else #done(false),
+  (#int(x), #int(y)) -> if int_eq(x, y) then #cont(rest) else #done(false),
+  (#rat(x), #rat(y)) -> if rat_eq(x, y) then #cont(rest) else #done(false),
+  (#f64(x), #f64(y)) -> if canon_f64_get(x) == canon_f64_get(y) then #cont(rest) else #done(false),
+  (#str(x), #str(y)) -> if x == y then #cont(rest) else #done(false),
+  (#bytes(x), #bytes(y)) -> if ord_is_eq(cmp_int_slice(x, y)) then #cont(rest) else #done(false),
+  (#range(x), #range(y)) -> if int_range_eq(x, y) then #cont(rest) else #done(false),
+  (#intervalSet(x), #intervalSet(y)) -> if ord_is_eq(cmp_interval_slice(x, y)) { #cont(rest) } else {
+    #done(false)
+  },
+  (#lazy(x), #lazy(y)) -> if x.raw == y.raw then #cont(rest) else #done(false),
+  (#atom(nx, px), #atom(ny, py)) -> if nx.raw != ny.raw || px.len != py.len { #done(false) } else {
+    #cont(push_pair_slice(px, py, rest))
+  },
+  (#tuple(xs), #tuple(ys)) -> if xs.len != ys.len { #done(false) } else {
+    #cont(push_pair_slice(xs, ys, rest))
+  },
+  (#keyPath(xs), #keyPath(ys)) -> if xs.len != ys.len { #done(false) } else {
+    #cont(push_pair_slice(xs, ys, rest))
+  },
+  (#record(xs), #record(ys)) -> if xs.len != ys.len { #done(false) } else {
+    d = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+    r = loop i {
+      initial .ok = true;
+      initial .st = rest;
+      while i < xs.len && ok;
+      ex = xs[i] else #outOfBounds -> d;
+      ey = ys[i] else #outOfBounds -> d;
+      if ex.key.raw != ey.key.raw {
+        ok' = false;
+      } else {
+        st' = st.push(ValPair(a: ex.val, b: ey.val));
+      };
+    };
+    if r.ok then #cont(r.st) else #done(false)
+  },
+  (#family(xs), #family(ys)) -> if xs.len != ys.len { #done(false) } else {
+    d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    r = loop i {
+      initial .ok = true;
+      initial .st = rest;
+      while i < xs.len && ok;
+      ex = xs[i] else #outOfBounds -> d;
+      ey = ys[i] else #outOfBounds -> d;
+      if !val_eq(va, ex.key, ey.key) {
+        ok' = false;
+      } else {
+        st' = st.push(ValPair(a: ex.val, b: ey.val));
+      };
+    };
+    if r.ok then #cont(r.st) else #done(false)
+  },
+  _ -> #done(false),
+};
+
+/// Surface equality (`==`) using IEEE 754 semantics on floats (`-0.0 == 0.0`, `NaN != NaN`), canonical key
+/// equality on family domains, and `#none` when comparing closures.
+///
+/// Mirrors `value.rs::try_surface_eq`.
+///
+/// ## Params
+/// - [va]: Active value arena.
+/// - [lhs]: Left value handle.
+/// - [rhs]: Right value handle.
+///
+/// ## Returns
+/// `bool` equality result, or `#none` when a closure is encountered.
+try_surface_eq(va: ValArena, lhs: ValId, rhs: ValId) -> bool | #none {
+  empty_p: [ValPair] = [];
+  res = loop {
+    initial .stack: [ValPair] = [ValPair(a: lhs, b: rhs)];
+    initial .state: #running | #done(bool) | #reject = #running;
+    while stack.len > 0 && match state { #running -> true, _ -> false };
+    (rest, pair) = stack.pop() else #empty -> (empty_p, ValPair(a: ValId(raw: 0), b: ValId(raw: 0)));
+    match step_surface_eq(va, pair.a, pair.b, rest) {
+      #cont(next_st) -> {
+        stack' = next_st;
+      },
+      #done(b) -> {
+        stack' = [];
+        state' = #done(b);
+      },
+      #reject -> {
+        stack' = [];
+        state' = #reject;
+      },
+    };
+  }.state;
+  match res { #running -> true, #done(b) -> b, #reject -> #none }
+}
+
+/// Convenience wrapper around [try_surface_eq], returning `false` on closure comparisons.
+///
+/// Mirrors `value.rs::surface_eq`.
+surface_eq(va: ValArena, lhs: ValId, rhs: ValId) -> bool = try_surface_eq(va, lhs, rhs) else #none -> false;
+
+/// Converts a total [Ord] into a [SurfaceOrdering] or `#cont` when equal.
+ord_to_surf(o: Ord) -> SurfaceOrdering | #cont = match o { #lt -> #less, #gt -> #greater, #eq -> #cont };
+
+/// Compares one surface-value pair step, returning updated `(stack, out)` status.
+step_surface_cmp(va: ValArena, pair: ValPair, rest: [ValPair], signed_zero_distinct: bool) -> (
+  [ValPair],
+  #running | #found(SurfaceOrdering) | #mismatch,
+) {
+  apply_ord = (o: Ord) -> match ord_to_surf(o) { #cont -> (rest, #running), s -> ([], #found(s)) };
+  match (val_get(va, pair.a), val_get(va, pair.b)) {
+    (#int(x), #int(y)) -> apply_ord(int_cmp(x, y)),
+    (#rat(x), #rat(y)) -> apply_ord(rat_cmp(x, y)),
+    (#bool(x), #bool(y)) -> apply_ord(cmp_bool(x, y)),
+    (#str(x), #str(y)) -> apply_ord(cmp_str(x, y)),
+    (#bytes(x), #bytes(y)) -> apply_ord(cmp_int_slice(x, y)),
+    (#f64(x), #f64(y)) -> {
+      xn = canon_f64_is_nan(x);
+      yn = canon_f64_is_nan(y);
+      if xn || yn { ([], #found(#unorderedNan(xn, yn))) } else {
+        o = if signed_zero_distinct { canon_f64_cmp(x, y) } else {
+          fx = canon_f64_get(x);
+          fy = canon_f64_get(y);
+          if fx < fy then #lt else if fx > fy then #gt else #eq
+        };
+        apply_ord(o)
+      }
+    },
+    (#tuple(xs), #tuple(ys)) -> if xs.len != ys.len { ([], #mismatch) } else {
+      (push_pair_slice_rev(xs, ys, rest), #running)
+    },
+    _ -> ([], #mismatch),
+  }
+}
+
+/// Shared iterative implementation of [surface_order] and [ieee_order].
+compare_surface_values(va: ValArena, lhs: ValId, rhs: ValId, signed_zero_distinct: bool) -> SurfaceOrdering
+  | #none {
+  empty_p: [ValPair] = [];
+  res = loop {
+    initial .stack: [ValPair] = [ValPair(a: lhs, b: rhs)];
+    initial .out: #running | #found(SurfaceOrdering) | #mismatch = #running;
+    while stack.len > 0 && match out { #running -> true, _ -> false };
+    (rest, pair) = stack.pop() else #empty -> (empty_p, ValPair(a: ValId(raw: 0), b: ValId(raw: 0)));
+    (s1, o1) = step_surface_cmp(va, pair, rest, signed_zero_distinct);
+    stack' = s1;
+    out' = o1;
+  }.out;
+  match res { #running -> #equal, #found(s) -> s, #mismatch -> #none }
+}
+
+/// Surface order for numeric values, strings, bytes, booleans, and equal-length tuples (`-0.0 < +0.0`, NaN
+/// yields `#unorderedNan`).
+///
+/// Mirrors `value.rs::surface_order`.
+surface_order(va: ValArena, lhs: ValId, rhs: ValId) -> SurfaceOrdering | #none = compare_surface_values(
+  va,
+  lhs,
+  rhs,
+  true,
+);
+
+/// IEEE 754 relational order for `<`, `<=`, `>`, `>=` (`-0.0 == +0.0`, NaN yields `#unorderedNan`).
+///
+/// Mirrors `value.rs::ieee_order`.
+ieee_order(va: ValArena, lhs: ValId, rhs: ValId) -> SurfaceOrdering | #none = compare_surface_values(
+  va,
+  lhs,
+  rhs,
+  false,
+);
+
+/// Returns `true` iff [val] is a numeric scalar or nested tuple of numeric scalars (`min`/`max`).
+is_min_max_carrier(va: ValArena, val: ValId) -> bool {
+  empty_v: [ValId] = [];
+  loop {
+    initial .stack: [ValId] = [val];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (rest, cur) = stack.pop() else #empty -> (empty_v, ValId(raw: 0));
+    match val_get(va, cur) {
+      #int(_) -> {
+        stack' = rest;
+      },
+      #rat(_) -> {
+        stack' = rest;
+      },
+      #f64(_) -> {
+        stack' = rest;
+      },
+      #tuple(xs) -> {
+        stack' = rest.concat(xs);
+      },
+      _ -> {
+        stack' = empty_v;
+        ok' = false;
+      },
+    };
+  }.ok
+}
+
+/// Shared implementation of [surface_min] (`pick_min = true`) and [surface_max].
+surface_extremum(va: ValArena, lhs: ValId, rhs: ValId, pick_min: bool) -> (ValArena, ValId) | #none {
+  if !is_min_max_carrier(va, lhs) || !is_min_max_carrier(va, rhs) { #none } else {
+    match surface_order(va, lhs, rhs) {
+      #none -> #none,
+      #less -> (va, if pick_min then lhs else rhs),
+      #greater -> (va, if pick_min then rhs else lhs),
+      #equal -> (va, lhs),
+      #unorderedNan(left_nan, right_nan) -> if left_nan && !right_nan { (va, lhs) } else if right_nan
+        && !left_nan { (va, rhs) } else {
+        match val_get(va, lhs) {
+          #f64(_) -> val_f64(va, canon_f64_from_bits(CANON_F64_NAN_BITS)),
+          _ -> (va, lhs),
+        }
+      },
+    }
+  }
+}
+
+/// IEEE 754-2019 `minimum` on numbers and lexicographic numeric tuples.
+///
+/// Mirrors `value.rs::surface_min`.
+surface_min(va: ValArena, lhs: ValId, rhs: ValId) -> (ValArena, ValId) | #none = surface_extremum(
+  va,
+  lhs,
+  rhs,
+  true,
+);
+
+/// IEEE 754-2019 `maximum` on numbers and lexicographic numeric tuples.
+///
+/// Mirrors `value.rs::surface_max`.
+surface_max(va: ValArena, lhs: ValId, rhs: ValId) -> (ValArena, ValId) | #none = surface_extremum(
+  va,
+  lhs,
+  rhs,
+  false,
+);
+
+/// Returns `true` when [entries] is a non-empty self-map of atoms (`#errs` payload shape).
+is_errs_atom_set(va: ValArena, entries: [FamilyEntry]) -> bool = if entries.len == 0 { false } else {
+  d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  loop i {
+    initial .ok = true;
+    while i < entries.len && ok;
+    e = entries[i] else #outOfBounds -> d;
+    if !val_is_atom(va, e.key) || !val_eq(va, e.key, e.val) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Propagates a single failing operand unchanged; when `>= 2` operands fail, flattens nested `#errs` atom
+/// sets, deduplicates canonically, and wraps `>= 2` distinct atoms into `#errs({a -> a, ...})`.
+///
+/// Mirrors `value.rs::merge_failure_atoms`.
+///
+/// ## Params
+/// - [va]: Active value arena.
+/// - [found]: Non-empty array of failing atom handles.
+/// - [atoms]: Built-in kernel atom table.
+///
+/// ## Returns
+/// Updated [ValArena] and canonical merged failure atom handle.
+merge_failure_atoms(va: ValArena, found: [ValId], atoms: BuiltinAtoms) -> (ValArena, ValId) {
+  if found.len == 1 {
+    only = found[0] else #outOfBounds -> ValId(raw: 0);
+    (va, only)
+  } else {
+    empty_w: [ValId] = [];
+    flat = loop {
+      initial .work = found;
+      initial .entries: [FamilyEntry] = [];
+      while work.len > 0;
+      (rest, atom) = work.pop() else #empty -> (empty_w, ValId(raw: 0));
+      unpacked = match val_get(va, atom) {
+        #atom(name, payload) -> if name.raw == atoms.errs.raw && payload.len == 1 {
+          p0 = payload[0] else #outOfBounds -> ValId(raw: 0);
+          match val_get(va, p0) {
+            #family(inner) -> if is_errs_atom_set(va, inner) { #expand(inner) } else { #keep },
+            _ -> #keep,
+          }
+        } else { #keep },
+        _ -> #keep,
+      };
+      match unpacked {
+        #expand(inner) -> {
+          d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+          work' = loop i {
+            initial .w = rest;
+            while i < inner.len;
+            e = inner[i] else #outOfBounds -> d;
+            w' = w.push(e.key);
+          }.w;
+        },
+        #keep -> {
+          work' = rest;
+          entries' = entries.push(FamilyEntry(key: atom, val: atom));
+        },
+      };
+    }.entries;
+    (va1, fam_id) = val_family_new(va, flat);
+    match val_get(va1, fam_id) {
+      #family(dedup) -> if dedup.len == 1 {
+        only = (dedup[0] else #outOfBounds -> FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0))).key;
+        (va1, only)
+      } else { val_atom_payload(va1, atoms.errs, [fam_id]) },
+      _ -> val_atom_payload(va1, atoms.errs, [fam_id]),
+    }
+  }
+}

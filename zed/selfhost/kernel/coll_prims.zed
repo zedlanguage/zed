@@ -1,0 +1,166 @@
+//! Top-level collection primitive dispatcher (`Array*`, `Map*`, `Set*`, `Bytes*`, `Range*`, `IntervalSet*`,
+//! `Str*`, `Cast*`, `CodecApply`, remap/classes ops) over [CollStore] (`zed/selfhost/kernel/coll_prims.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/coll_prims.rs` 1-to-1, delegating map/set helpers to
+//! `kernel.coll_map_prims` and connected components to `kernel.remap_classes`.
+
+import kernel.coll_bytes_prims.{eval_bytes_prim, eval_range_prim};
+
+import kernel.coll_map_prims.{
+  eval_coll_make,
+  eval_map_keys_or_values,
+  eval_pmap_mutation,
+  eval_prim_map_get,
+  eval_set_binary,
+};
+
+import kernel.coll_seq_prims.{eval_array_prim};
+
+import kernel.coll_store.{CollRes, CollStore, coll_from_val_res, coll_store_resolve_pvec};
+
+import kernel.error.{BuiltinAtoms, OptInterner, ValRes};
+
+import kernel.interval_set.{eval_interval_set_count, eval_interval_set_make_items, eval_test_interval_set};
+
+import kernel.prim_cast.{eval_prim_cast};
+
+import kernel.prim_str.{eval_str_prim_store};
+
+import kernel.prim_str_ext.{eval_str_ext_prim_store};
+
+import kernel.remap_classes.{eval_classes_core};
+
+import kernel.remap_prims.{eval_array_to_family, eval_map_image, eval_map_inverse};
+
+import kernel.term_prim.{ClassesMode, Prim};
+
+import kernel.value_types.{ValArena, ValId, val_atom, val_get, val_is_atom};
+
+import num.int.convert.{int_to_i64};
+
+/// Evaluates `Prim::Classes(mode)` over [CollStore].
+eval_classes(store: CollStore, mode: ClassesMode, args: [ValId], interner: OptInterner) -> CollRes {
+  prim: Prim = #classes(mode);
+  if args.len != 1 { #err(#typeMismatch(prim)) } else {
+    links = args[0] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(store.vals, links) { #ok(store, links) } else {
+      match eval_classes_core(store, mode, links, interner) {
+        (va1, fv) -> coll_from_val_res(store, #ok(va1, fv)),
+        err -> #err(err),
+      }
+    }
+  }
+}
+
+/// Evaluates `Prim::CodecApply(op, param, val)` using an explicit codec callback [codec_eval].
+eval_codec_apply(
+  store: CollStore,
+  args: [ValId],
+  atoms: BuiltinAtoms,
+  codec_eval: (ValArena, int, int, ValId, BuiltinAtoms) -> ValRes,
+) -> CollRes = if args.len != 3 { #err(#typeMismatch(#codecApply)) } else {
+  va = store.vals;
+  op_v = args[0] else #outOfBounds -> ValId(raw: 0);
+  param_v = args[1] else #outOfBounds -> ValId(raw: 0);
+  val_v = args[2] else #outOfBounds -> ValId(raw: 0);
+  match val_get(va, op_v) {
+    #int(op_i) -> match val_get(va, param_v) {
+      #int(par_i) -> match int_to_i64(op_i) {
+        #none -> {
+          (va1, av) = val_atom(va, atoms.invalid);
+          coll_from_val_res(store, #ok(va1, av))
+        },
+        o -> match int_to_i64(par_i) {
+          #none -> {
+            (va1, av) = val_atom(va, atoms.invalid);
+            coll_from_val_res(store, #ok(va1, av))
+          },
+          p -> coll_from_val_res(store, codec_eval(va, o, p, val_v, atoms)),
+        },
+      },
+      _ -> {
+        (va1, av) = val_atom(va, atoms.invalid);
+        coll_from_val_res(store, #ok(va1, av))
+      },
+    },
+    _ -> {
+      (va1, av) = val_atom(va, atoms.invalid);
+      coll_from_val_res(store, #ok(va1, av))
+    },
+  }
+};
+
+/// Expands `IntervalSetMake` arguments (unpacking a single `Tuple` or `PVec` operand).
+eval_interval_set_make_store(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
+  items: [ValId] = if args.len == 1 {
+    a0 = args[0] else #outOfBounds -> ValId(raw: 0);
+    match val_get(store.vals, a0) {
+      #tuple(xs) -> xs,
+      #lazy(_) -> {
+        pv = coll_store_resolve_pvec(store, a0);
+        if pv.valid then pv.items else args
+      },
+      _ -> args,
+    }
+  } else { args };
+  coll_from_val_res(store, eval_interval_set_make_items(store.vals, items, atoms))
+}
+
+/// Top-level collection primitive dispatcher over [CollStore] (`coll_prims.rs::eval_coll_prim`).
+eval_coll_prim(
+  store: CollStore,
+  prim: Prim,
+  args: [ValId],
+  atoms: BuiltinAtoms,
+  interner: OptInterner,
+) -> CollRes = match prim {
+  #mapMake -> eval_coll_make(store, true, prim, args),
+  #setMake -> eval_coll_make(store, false, prim, args),
+  #mapInverse -> eval_map_inverse(store, args, atoms),
+  #mapImage -> eval_map_image(store, args),
+  #classes(mode) -> eval_classes(store, mode, args, interner),
+  #arrayToFamily -> eval_array_to_family(store, args),
+  #arrayLen -> eval_array_prim(store, prim, args, atoms),
+  #arrayPush -> eval_array_prim(store, prim, args, atoms),
+  #arrayPop -> eval_array_prim(store, prim, args, atoms),
+  #arraySet -> eval_array_prim(store, prim, args, atoms),
+  #arraySlice -> eval_array_prim(store, prim, args, atoms),
+  #arrayConcat -> eval_array_prim(store, prim, args, atoms),
+  #bytesMake -> eval_bytes_prim(store, prim, args, atoms),
+  #bytesLen -> eval_bytes_prim(store, prim, args, atoms),
+  #bytesGet -> eval_bytes_prim(store, prim, args, atoms),
+  #bytesSlice -> eval_bytes_prim(store, prim, args, atoms),
+  #bytesConcat -> eval_bytes_prim(store, prim, args, atoms),
+  #rangeGet -> coll_from_val_res(store, eval_range_prim(store.vals, prim, args, atoms)),
+  #rangeContains -> coll_from_val_res(store, eval_range_prim(store.vals, prim, args, atoms)),
+  #rangeSlice -> coll_from_val_res(store, eval_range_prim(store.vals, prim, args, atoms)),
+  #intervalSetMake -> eval_interval_set_make_store(store, args, atoms),
+  #intervalSetCount -> coll_from_val_res(store, eval_interval_set_count(store.vals, args)),
+  #testIntervalSet -> coll_from_val_res(store, eval_test_interval_set(store.vals, args)),
+  #strFromCodepoint -> eval_str_prim_store(store, prim, args, atoms),
+  #strCharAt -> eval_str_prim_store(store, prim, args, atoms),
+  #strSlice -> eval_str_prim_store(store, prim, args, atoms),
+  #strByteAt -> eval_str_prim_store(store, prim, args, atoms),
+  #strByteLen -> eval_str_prim_store(store, prim, args, atoms),
+  #strBytes -> eval_str_prim_store(store, prim, args, atoms),
+  #strFromBytes -> eval_str_prim_store(store, prim, args, atoms),
+  #castToInt -> coll_from_val_res(store, eval_prim_cast(store.vals, prim, args, atoms)),
+  #castToF64 -> coll_from_val_res(store, eval_prim_cast(store.vals, prim, args, atoms)),
+  #castToF32 -> coll_from_val_res(store, eval_prim_cast(store.vals, prim, args, atoms)),
+  #castToStr -> coll_from_val_res(store, eval_prim_cast(store.vals, prim, args, atoms)),
+  #castF32ToStr -> coll_from_val_res(store, eval_prim_cast(store.vals, prim, args, atoms)),
+  #strCodepoints -> eval_str_ext_prim_store(store, prim, args, atoms),
+  #strSplit -> eval_str_ext_prim_store(store, prim, args, atoms),
+  #strLower -> eval_str_ext_prim_store(store, prim, args, atoms),
+  #strUpper -> eval_str_ext_prim_store(store, prim, args, atoms),
+  #strTrim -> eval_str_ext_prim_store(store, prim, args, atoms),
+  #codecApply -> #err(#typeMismatch(prim)),
+  #mapGet -> eval_prim_map_get(store, args, atoms),
+  #mapSet -> eval_pmap_mutation(store, prim, args),
+  #mapRemove -> eval_pmap_mutation(store, prim, args),
+  #setRemove -> eval_pmap_mutation(store, prim, args),
+  #setInsert -> eval_pmap_mutation(store, prim, args),
+  #mapKeys -> eval_map_keys_or_values(store, prim, true, args, interner),
+  #mapValues -> eval_map_keys_or_values(store, prim, false, args, interner),
+  _ -> eval_set_binary(store, prim, args, atoms),
+};

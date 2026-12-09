@@ -1,0 +1,367 @@
+//! N-way relational joins (`joinN`, `zipN`), interval overlap joins, and canonical range-algebra joins over
+//! [CollStore] (`zed/selfhost/kernel/join_nway_prims.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/join_nway_prims.rs` 1-to-1, delegating sweep-line and span algorithms to
+//! `kernel.join_nway_sweep`.
+
+import kernel.coll_store.{CollRes, CollStore, coll_from_val_res};
+
+import kernel.error.{BuiltinAtoms, KernelError, OptInterner};
+
+import kernel.join_nway_sweep.{
+  IvTriple,
+  ValSpan,
+  canonicalize_spans,
+  range_algebra_spans,
+  sort_iv_triples,
+  sweep_interval_overlaps,
+};
+
+import kernel.prim_str_ext.{store_pvec_vals};
+
+import kernel.remap_prims.{materialize_coll_entries};
+
+import kernel.scan_prims.{expect_i64};
+
+import kernel.seq_prims.{extract_ordered_elems};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value.{merge_failure_atoms};
+
+import kernel.value_coll_sort.{val_family_get, val_family_new};
+
+import kernel.value_ord.{cmp_keys_opt};
+
+import kernel.value_types.{FamilyEntry, ValArena, ValId, val_atom, val_is_atom, val_tuple};
+
+import num.error.{ord_is_eq, ord_is_lt};
+
+/// N-way inner join mode (`0`).
+NWAY_JOIN_INNER = 0;
+
+/// N-way zip mode (`1`).
+NWAY_ZIP = 1;
+
+/// Closed interval overlap join mode (`2`).
+NWAY_INTERVAL_CLOSED = 2;
+
+/// Half-open interval overlap join mode (`3`).
+NWAY_INTERVAL_HALF_OPEN = 3;
+
+/// Half-open range union mode (`4`).
+NWAY_RANGE_UNION = 4;
+
+/// Half-open range intersection mode (`5`).
+NWAY_RANGE_INTERSECT = 5;
+
+/// Half-open range difference mode (`6`).
+NWAY_RANGE_DIFF = 6;
+
+/// Result of parsing one side of an interval overlap join.
+type IvSideRes = #ok(store: CollStore, items: [IvTriple]) | #err(err: KernelError);
+
+/// Result of parsing half-open spans from one side of `rangeUnion/Intersect/Diff`.
+type SpanSideRes = #ok(store: CollStore, spans: [ValSpan]) | #err(err: KernelError);
+
+/// Returns `true` if every map in [maps] has an identical key domain to [first].
+maps_share_domain(va: ValArena, first: [FamilyEntry], maps: [[FamilyEntry]]) -> bool {
+  empty_es: [FamilyEntry] = [];
+  df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  loop m_idx {
+    initial .ok = true;
+    while m_idx + 1 < maps.len && ok;
+    other = maps[m_idx + 1] else #outOfBounds -> empty_es;
+    if other.len != first.len {
+      ok' = false;
+    } else {
+      ok' = loop k_i {
+        initial .all_in = true;
+        while k_i < first.len && all_in;
+        fk = (first[k_i] else #outOfBounds -> df).key;
+        if match val_family_get(va, other, fk) { #none -> true, _ -> false } {
+          all_in' = false;
+        };
+      }.all_in;
+    };
+  }.ok
+}
+
+/// Evaluates `joinN` (`assert_equal = false`) or `zipN` (`assert_equal = true`).
+eval_nway_inner(store: CollStore, colls: [ValId], assert_equal: bool, atoms: BuiltinAtoms) -> CollRes {
+  empty_es: [FamilyEntry] = [];
+  mat = loop i {
+    initial .cur_s = store;
+    initial .maps: [[FamilyEntry]] = [];
+    initial .has_err = false;
+    initial .err_v: KernelError = #outOfFuel;
+    while i < colls.len && !has_err;
+    match materialize_coll_entries(cur_s, #joinNWay, "joinN", colls[i] else #outOfBounds -> ValId(raw: 0)) {
+      #err(e) -> {
+        has_err' = true;
+        err_v' = e;
+      },
+      #ok(va1, es) -> {
+        cur_s' = CollStore(
+          vals: va1,
+          pmaps: cur_s.pmaps,
+          pvecs: cur_s.pvecs,
+          pbytes: cur_s.pbytes,
+          handles: cur_s.handles,
+        );
+        maps' = maps.push(es);
+      },
+    };
+  };
+  if mat.has_err { #err(mat.err_v) } else {
+    va = mat.cur_s.vals;
+    first = mat.maps[0] else #outOfBounds -> empty_es;
+    df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    if assert_equal && !maps_share_domain(va, first, mat.maps) {
+      (va1, av) = val_atom(va, atoms.assert_empty);
+      coll_from_val_res(mat.cur_s, #ok(va1, av))
+    } else {
+      built = loop i {
+        initial .cur_va = va;
+        initial .out: [FamilyEntry] = [];
+        while i < first.len;
+        e0 = first[i] else #outOfBounds -> df;
+        row_res = loop m_idx {
+          initial .row: [ValId] = [e0.val];
+          initial .ok = true;
+          while m_idx + 1 < mat.maps.len && ok;
+          other = mat.maps[m_idx + 1] else #outOfBounds -> empty_es;
+          match val_family_get(cur_va, other, e0.key) {
+            #none -> {
+              ok' = false;
+            },
+            v -> {
+              row' = row.push(v);
+            },
+          };
+        };
+        if row_res.ok {
+          (va1, tup) = val_tuple(cur_va, row_res.row);
+          cur_va' = va1;
+          out' = out.push(FamilyEntry(key: e0.key, val: tup));
+        };
+      };
+      (va_fin, fv) = val_family_new(built.cur_va, built.out);
+      coll_from_val_res(mat.cur_s, #ok(va_fin, fv))
+    }
+  }
+}
+
+/// Extracts and filters non-empty `(lo, hi, val)` triples from [coll].
+parse_interval_side(
+  store: CollStore,
+  coll: ValId,
+  half_open: bool,
+  interner: OptInterner,
+) -> IvSideRes = match extract_ordered_elems(store, #joinNWay, "intervalJoin", coll, interner) {
+  #err(e) -> #err(e),
+  #ok(va1, items) -> {
+    s1 = CollStore(
+      vals: va1,
+      pmaps: store.pmaps,
+      pvecs: store.pvecs,
+      pbytes: store.pbytes,
+      handles: store.handles,
+    );
+    st = loop i {
+      initial .cur_s = s1;
+      initial .out: [IvTriple] = [];
+      initial .has_err = false;
+      initial .err_v: KernelError = #outOfFuel;
+      while i < items.len && !has_err;
+      match extract_ordered_elems(
+        cur_s,
+        #joinNWay,
+        "intervalJoin",
+        items[i] else #outOfBounds -> ValId(raw: 0),
+        interner,
+      ) {
+        #err(e) -> {
+          has_err' = true;
+          err_v' = e;
+        },
+        #ok(va2, es) -> if es.len != 3 {
+          has_err' = true;
+          err_v' = #typeMismatch(#joinNWay);
+        } else {
+          lo = es[0] else #outOfBounds -> ValId(raw: 0);
+          hi = es[1] else #outOfBounds -> ValId(raw: 0);
+          v = es[2] else #outOfBounds -> ValId(raw: 0);
+          c = cmp_keys_opt(va2, lo, hi, interner);
+          nonempty = if ord_is_lt(c) then true else if ord_is_eq(c) then !half_open else false;
+          cur_s' = CollStore(
+            vals: va2,
+            pmaps: cur_s.pmaps,
+            pvecs: cur_s.pvecs,
+            pbytes: cur_s.pbytes,
+            handles: cur_s.handles,
+          );
+          if nonempty {
+            out' = out.push(IvTriple(lo:, hi:, idx: i, val: v));
+          };
+        },
+      };
+    };
+    if st.has_err then #err(st.err_v) else #ok(st.cur_s, st.out)
+  },
+};
+
+/// Evaluates closed or half-open interval overlap join on `(lhs, rhs)`.
+eval_interval_join(
+  store: CollStore,
+  colls: [ValId],
+  half_open: bool,
+  interner: OptInterner,
+) -> CollRes = if colls.len != 2 { #err(#typeMismatch(#joinNWay)) } else {
+  match parse_interval_side(store, colls[0] else #outOfBounds -> ValId(raw: 0), half_open, interner) {
+    #err(e) -> #err(e),
+    #ok(s1, l_iv) -> match parse_interval_side(
+      s1,
+      colls[1] else #outOfBounds -> ValId(raw: 0),
+      half_open,
+      interner,
+    ) {
+      #err(e) -> #err(e),
+      #ok(s2, r_iv) -> if l_iv.len == 0 || r_iv.len == 0 {
+        (s3, lv) = store_pvec_vals(s2, []);
+        #ok(s3, lv)
+      } else {
+        ls = sort_iv_triples(s2.vals, l_iv, interner);
+        rs = sort_iv_triples(s2.vals, r_iv, interner);
+        (va3, pairs) = sweep_interval_overlaps(s2.vals, ls, rs, half_open, interner);
+        s3 = CollStore(vals: va3, pmaps: s2.pmaps, pvecs: s2.pvecs, pbytes: s2.pbytes, handles: s2.handles);
+        (s4, lv) = store_pvec_vals(s3, pairs);
+        #ok(s4, lv)
+      },
+    },
+  }
+};
+
+/// Extracts and canonicalizes half-open `[lo, hi)` pairs from [coll].
+parse_span_side(
+  store: CollStore,
+  coll: ValId,
+  interner: OptInterner,
+) -> SpanSideRes = match extract_ordered_elems(store, #joinNWay, "rangeAlgebra", coll, interner) {
+  #err(e) -> #err(e),
+  #ok(va1, items) -> {
+    s1 = CollStore(
+      vals: va1,
+      pmaps: store.pmaps,
+      pvecs: store.pvecs,
+      pbytes: store.pbytes,
+      handles: store.handles,
+    );
+    st = loop i {
+      initial .cur_s = s1;
+      initial .raw: [ValSpan] = [];
+      initial .has_err = false;
+      initial .err_v: KernelError = #outOfFuel;
+      while i < items.len && !has_err;
+      match extract_ordered_elems(
+        cur_s,
+        #joinNWay,
+        "rangeAlgebra",
+        items[i] else #outOfBounds -> ValId(raw: 0),
+        interner,
+      ) {
+        #err(e) -> {
+          has_err' = true;
+          err_v' = e;
+        },
+        #ok(va2, es) -> if es.len != 2 {
+          has_err' = true;
+          err_v' = #typeMismatch(#joinNWay);
+        } else {
+          lo = es[0] else #outOfBounds -> ValId(raw: 0);
+          hi = es[1] else #outOfBounds -> ValId(raw: 0);
+          cur_s' = CollStore(
+            vals: va2,
+            pmaps: cur_s.pmaps,
+            pvecs: cur_s.pvecs,
+            pbytes: cur_s.pbytes,
+            handles: cur_s.handles,
+          );
+          if ord_is_lt(cmp_keys_opt(va2, lo, hi, interner)) {
+            raw' = raw.push(ValSpan(lo:, hi:));
+          };
+        },
+      };
+    };
+    if st.has_err then #err(st.err_v) else #ok(st.cur_s, canonicalize_spans(st.cur_s.vals, st.raw, interner))
+  },
+};
+
+/// Evaluates `rangeUnion`, `rangeIntersect`, or `rangeDiff` on `(lhs, rhs)`.
+eval_range_algebra(
+  store: CollStore,
+  colls: [ValId],
+  mode: int,
+  interner: OptInterner,
+) -> CollRes = if colls.len != 2 { #err(#typeMismatch(#joinNWay)) } else {
+  match parse_span_side(store, colls[0] else #outOfBounds -> ValId(raw: 0), interner) {
+    #err(e) -> #err(e),
+    #ok(s1, a) -> match parse_span_side(s1, colls[1] else #outOfBounds -> ValId(raw: 0), interner) {
+      #err(e) -> #err(e),
+      #ok(s2, b) -> {
+        spans = range_algebra_spans(s2.vals, a, b, mode, interner);
+        ds = ValSpan(lo: ValId(raw: 0), hi: ValId(raw: 0));
+        built = loop i {
+          initial .cur_va = s2.vals;
+          initial .out: [ValId] = [];
+          while i < spans.len;
+          sp = spans[i] else #outOfBounds -> ds;
+          (va1, tup) = val_tuple(cur_va, [sp.lo, sp.hi]);
+          cur_va' = va1;
+          out' = out.push(tup);
+        };
+        s3 = CollStore(
+          vals: built.cur_va,
+          pmaps: s2.pmaps,
+          pvecs: s2.pvecs,
+          pbytes: s2.pbytes,
+          handles: s2.handles,
+        );
+        (s4, lv) = store_pvec_vals(s3, built.out);
+        #ok(s4, lv)
+      },
+    },
+  }
+};
+
+/// Evaluates `Prim::JoinNWay(mode, coll0, coll1, ...)` across all 7 modes.
+eval_join_nway(store: CollStore, args: [ValId], atoms: BuiltinAtoms, interner: OptInterner) -> CollRes {
+  prim: Prim = #joinNWay;
+  if args.len < 3 { #err(#typeMismatch(prim)) } else {
+    mv = args[0] else #outOfBounds -> ValId(raw: 0);
+    colls = args.slice(1, args.len);
+    match expect_i64(store.vals, mv, prim) {
+      #err(e) -> #err(e),
+      #ok(mode) -> {
+        found_a = loop i {
+          initial .fs: [ValId] = [];
+          while i < colls.len;
+          v = colls[i] else #outOfBounds -> ValId(raw: 0);
+          if val_is_atom(store.vals, v) {
+            fs' = fs.push(v);
+          };
+        }.fs;
+        if found_a.len > 0 {
+          (va1, av) = merge_failure_atoms(store.vals, found_a, atoms);
+          coll_from_val_res(store, #ok(va1, av))
+        } else if mode == NWAY_JOIN_INNER { eval_nway_inner(store, colls, false, atoms) } else if mode
+          == NWAY_ZIP { eval_nway_inner(store, colls, true, atoms) } else if mode == NWAY_INTERVAL_CLOSED
+          || mode == NWAY_INTERVAL_HALF_OPEN {
+          eval_interval_join(store, colls, mode == NWAY_INTERVAL_HALF_OPEN, interner)
+        } else if mode == NWAY_RANGE_UNION || mode == NWAY_RANGE_INTERSECT || mode == NWAY_RANGE_DIFF {
+          eval_range_algebra(store, colls, mode, interner)
+        } else { #err(#typeMismatch(prim)) }
+      },
+    }
+  }
+}

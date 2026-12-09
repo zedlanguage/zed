@@ -1,0 +1,220 @@
+//! Differential probe support for `coll_prims`, `coll_map_prims`, `coll_seq_prims`, `coll_bytes_prims`,
+//! `remap_prims`, and `remap_classes`.
+
+import intern.interner.{interner_new};
+
+import kernel.coll_prims.{eval_classes, eval_codec_apply, eval_coll_prim};
+
+import kernel.coll_store.{CollRes, CollStore, coll_store_new};
+
+import kernel.error.{builtin_atoms_from_interner, opt_interner_none};
+
+import kernel.pmap.{pmap_to_entries};
+
+import kernel.prim_str_ext.{store_pvec_vals};
+
+import kernel.pseq.{pseq_to_vec};
+
+import kernel.remap_prims.{eval_array_to_family, eval_map_image, eval_map_inverse};
+
+import kernel.value_types.{FamilyEntry, IntRange, ValId, val_bytes, val_get, val_i64, val_range, val_tuple};
+
+import num.int.{int_from_zed};
+
+import num.int.convert.{int_to_i64};
+
+/// Encodes a slice of `ValId` elements (ints or int-tuples) with leading `[tag, len]`.
+enc_val_list(st: CollStore, tag: int, xs: [ValId]) -> [int] = loop i {
+  initial .out: [int] = [tag, xs.len];
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> ValId(raw: 0);
+  out' = match val_get(st.vals, v) {
+    #int(n) -> out.push(int_to_i64(n) else #none -> -98),
+    #tuple(ys) -> loop j {
+      initial .o = out.push(-2);
+      while j < ys.len;
+      y = ys[j] else #outOfBounds -> ValId(raw: 0);
+      o' = match val_get(st.vals, y) { #int(n) -> o.push(int_to_i64(n) else #none -> -98), _ -> o.push(-97) };
+    }.o,
+    #lazy(cfid) -> match st.handles[cfid.raw] else #outOfBounds -> #pvec(4294967295) {
+      #pvec(cr) -> {
+        cids = pseq_to_vec(st.pvecs, cr);
+        loop j {
+          initial .o = out.push(-2);
+          while j < cids.len;
+          yv = ValId(raw: cids[j] else #outOfBounds -> 0);
+          o' = match val_get(st.vals, yv) {
+            #int(n) -> o.push(int_to_i64(n) else #none -> -98),
+            _ -> o.push(-97),
+          };
+        }.o
+      },
+      _ -> out.push(-97),
+    },
+    _ -> out.push(-97),
+  };
+}.out;
+
+/// Encodes `[FamilyEntry]` pairs with leading `[tag, len]`.
+enc_fam_list(st: CollStore, tag: int, es: [FamilyEntry]) -> [int] {
+  df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  loop i {
+    initial .out: [int] = [tag, es.len];
+    while i < es.len;
+    e = es[i] else #outOfBounds -> df;
+    kv = match val_get(st.vals, e.key) { #int(n) -> int_to_i64(n) else #none -> -98, _ -> -97 };
+    vv = match val_get(st.vals, e.val) { #int(n) -> int_to_i64(n) else #none -> -98, #unit -> 0, _ -> -96 };
+    out' = out.push(kv).push(vv);
+  }.out
+}
+
+/// Extracts an integer list from a `CollRes` (materializing `PVec`, `PBytes`, `Family`, `Tuple`, or scalar
+/// `Int`).
+coll_res_ints(res: CollRes) -> [int] = match res {
+  #err(_) -> [-99],
+  #ok(st, vid) -> match val_get(st.vals, vid) {
+    #int(n) -> [1, int_to_i64(n) else #none -> -98],
+    #bool(b) -> [2, if b then 1 else 0],
+    #atom(s, _) -> [7, s.raw],
+    #bytes(bs) -> [6, bs.len].concat(bs),
+    #tuple(xs) -> enc_val_list(st, 8, xs),
+    #family(es) -> enc_fam_list(st, 9, es),
+    #lazy(fid) -> match st.handles[fid.raw] else #outOfBounds -> #pvec(4294967295) {
+      #pvec(r) -> {
+        ids = pseq_to_vec(st.pvecs, r);
+        vs = loop i {
+          initial .out: [ValId] = [];
+          while i < ids.len;
+          out' = out.push(ValId(raw: ids[i] else #outOfBounds -> 0));
+        }.out;
+        enc_val_list(st, 10, vs)
+      },
+      #pbytes(r) -> [11].concat(pseq_to_vec(st.pbytes, r)),
+      #pmap(r) -> enc_fam_list(st, 12, pmap_to_entries(st.pmaps, r)),
+      #other(_) -> [13],
+    },
+    _ -> [0],
+  },
+};
+
+/// Allocates a `PVec` of integers inside [st].
+alloc_int_pvec(st: CollStore, xs: [int]) -> (CollStore, ValId) {
+  b = loop i {
+    initial .va = st.vals;
+    initial .vs: [ValId] = [];
+    while i < xs.len;
+    (va1, vi) = val_i64(va, xs[i] else #outOfBounds -> 0);
+    va' = va1;
+    vs' = vs.push(vi);
+  };
+  s1 = CollStore(vals: b.va, pmaps: st.pmaps, pvecs: st.pvecs, pbytes: st.pbytes, handles: st.handles);
+  store_pvec_vals(s1, b.vs)
+}
+
+/// Probes `Map*`, `Set*`, `Array*`, `Bytes*`, `Range*`, and codec primitives.
+probe_coll_ops(ks: [int], vs: [int]) -> [int] {
+  (_, atoms) = builtin_atoms_from_interner(interner_new());
+  st0 = coll_store_new();
+  pairs = loop i {
+    initial .va = st0.vals;
+    initial .ps: [ValId] = [];
+    while i < ks.len && i < vs.len;
+    (va1, vk) = val_i64(va, ks[i] else #outOfBounds -> 0);
+    (va2, vv) = val_i64(va1, vs[i] else #outOfBounds -> 0);
+    (va3, pt) = val_tuple(va2, [vk, vv]);
+    va' = va3;
+    ps' = ps.push(pt);
+  };
+  (va_k, vk_probe) = val_i64(pairs.va, ks[0] else #outOfBounds -> 0);
+  (va_v, vv_new) = val_i64(va_k, 999);
+  (va_lo, vlo) = val_i64(va_v, 1);
+  (va_hi, vhi) = val_i64(va_lo, 3);
+  (va_r, vr) = val_range(va_hi, IntRange(start: int_from_zed(10), end: int_from_zed(15), inclusive: false));
+  (va_b, vbs) = val_bytes(va_r, [10, 20, 30, 40]);
+  st1 = CollStore(vals: va_b, pmaps: st0.pmaps, pvecs: st0.pvecs, pbytes: st0.pbytes, handles: st0.handles);
+  m_res = eval_coll_prim(st1, #mapMake, pairs.ps, atoms, opt_interner_none());
+  o_map: [int] = match m_res {
+    #err(_) -> [-1],
+    #ok(sm, mv) -> coll_res_ints(eval_coll_prim(sm, #mapGet, [mv, vk_probe], atoms, opt_interner_none()))
+      .concat(coll_res_ints(eval_coll_prim(sm, #mapSet, [mv, vk_probe, vv_new], atoms, opt_interner_none())))
+      .concat(coll_res_ints(eval_coll_prim(sm, #mapRemove, [mv, vk_probe], atoms, opt_interner_none())))
+      .concat(coll_res_ints(eval_coll_prim(sm, #mapKeys, [mv], atoms, opt_interner_none())))
+      .concat(coll_res_ints(eval_coll_prim(sm, #mapValues, [mv], atoms, opt_interner_none()))),
+  };
+  (st2, av) = alloc_int_pvec(st1, ks);
+  o_seq = coll_res_ints(eval_coll_prim(st2, #arrayLen, [av], atoms, opt_interner_none()))
+    .concat(coll_res_ints(eval_coll_prim(st2, #arrayPush, [av, vv_new], atoms, opt_interner_none())))
+    .concat(coll_res_ints(eval_coll_prim(st2, #arraySlice, [av, vlo, vhi], atoms, opt_interner_none())))
+    .concat(coll_res_ints(eval_coll_prim(st2, #bytesLen, [vbs], atoms, opt_interner_none())))
+    .concat(coll_res_ints(eval_coll_prim(st2, #bytesSlice, [vbs, vlo, vhi], atoms, opt_interner_none())))
+    .concat(coll_res_ints(eval_coll_prim(st2, #rangeContains, [vr, vlo], atoms, opt_interner_none())))
+    .concat(coll_res_ints(eval_coll_prim(st2, #rangeGet, [vr, vlo], atoms, opt_interner_none())));
+  c_res = eval_codec_apply(
+    st2,
+    [vlo, vhi, vbs],
+    atoms,
+    (cva, _op, _par, _v, _at) -> {
+      (va1, cb) = val_bytes(cva, [65, 66]);
+      #ok(va1, cb)
+    },
+  );
+  o_map.concat(o_seq).concat(coll_res_ints(c_res))
+}
+
+/// Probes `SetUnion/Inter/Diff`, `MapInverse`, `MapImage`, `ArrayToFamily`, and all 4 `Classes` modes.
+probe_remap_classes(a: [int], b: [int], edges_flat: [int]) -> [int] {
+  (_, atoms) = builtin_atoms_from_interner(interner_new());
+  st0 = coll_store_new();
+  (st1, va_l) = alloc_int_pvec(st0, a);
+  (st2, vb_l) = alloc_int_pvec(st1, b);
+  a_ids = loop i {
+    initial .va = st2.vals;
+    initial .out: [ValId] = [];
+    while i < a.len;
+    (va1, vi) = val_i64(va, a[i] else #outOfBounds -> 0);
+    va' = va1;
+    out' = out.push(vi);
+  };
+  b_ids = loop i {
+    initial .va = a_ids.va;
+    initial .out: [ValId] = [];
+    while i < b.len;
+    (va1, vi) = val_i64(va, b[i] else #outOfBounds -> 0);
+    va' = va1;
+    out' = out.push(vi);
+  };
+  edge_tup = loop {
+    initial i = 0;
+    initial .va = b_ids.va;
+    initial .out: [ValId] = [];
+    while i + 1 < edges_flat.len;
+    (va1, vu) = val_i64(va, edges_flat[i] else #outOfBounds -> 0);
+    (va2, vv) = val_i64(va1, edges_flat[i + 1] else #outOfBounds -> 0);
+    (va3, vt) = val_tuple(va2, [vu, vv]);
+    va' = va3;
+    out' = out.push(vt);
+    i' = i + 2;
+  };
+  st3 = CollStore(
+    vals: edge_tup.va,
+    pmaps: st2.pmaps,
+    pvecs: st2.pvecs,
+    pbytes: st2.pbytes,
+    handles: st2.handles,
+  );
+  (st4, edge_pv) = store_pvec_vals(st3, edge_tup.out);
+  o_set: [int] = match eval_coll_prim(st4, #setMake, a_ids.out, atoms, opt_interner_none()) {
+    #err(_) -> [-1],
+    #ok(s_a, sa) -> match eval_coll_prim(s_a, #setMake, b_ids.out, atoms, opt_interner_none()) {
+      #err(_) -> [-2],
+      #ok(s_b, sb) -> coll_res_ints(eval_coll_prim(s_b, #setUnion, [sa, sb], atoms, opt_interner_none()))
+        .concat(coll_res_ints(eval_coll_prim(s_b, #setInter, [sa, sb], atoms, opt_interner_none())))
+        .concat(coll_res_ints(eval_coll_prim(s_b, #setDiff, [sa, sb], atoms, opt_interner_none()))),
+    },
+  };
+  o_rem = coll_res_ints(eval_array_to_family(st4, [va_l]))
+    .concat(coll_res_ints(eval_map_image(st4, [vb_l])))
+    .concat(coll_res_ints(eval_map_inverse(st4, [va_l], atoms)))
+    .concat(coll_res_ints(eval_classes(st4, #pairSeq, [edge_pv], opt_interner_none())));
+  o_set.concat(o_rem)
+}

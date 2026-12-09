@@ -1,0 +1,103 @@
+//! Differential probe support for `pmap` and `pseq`.
+
+import kernel.pmap.{
+  PMAP_EMPTY,
+  pmap_arena_new,
+  pmap_get,
+  pmap_insert,
+  pmap_len,
+  pmap_rank_of,
+  pmap_remove,
+  pmap_to_entries,
+};
+
+import kernel.pseq.{
+  EMPTY_SEQ,
+  pbytes_arena_new,
+  pseq_build_from_vec,
+  pseq_concat,
+  pseq_get,
+  pseq_len,
+  pseq_pop,
+  pseq_push,
+  pseq_set,
+  pseq_slice,
+  pseq_to_vec,
+  pvec_arena_new,
+};
+
+import kernel.value_types.{FamilyEntry, ValId, val_arena_new, val_get, val_i64};
+
+import num.int.convert.{int_to_i64};
+
+/// Probes persistent AVL `PMapArena` insert, update, remove, rank, and snapshot persistence.
+probe_pmap_ops(keys: [int], rem: [int]) -> [int] {
+  st = loop i {
+    initial .va = val_arena_new();
+    initial .pa = pmap_arena_new();
+    initial .root = PMAP_EMPTY;
+    while i < keys.len;
+    k = keys[i] else #outOfBounds -> 0;
+    (va1, kv) = val_i64(va, k);
+    (va2, vv) = val_i64(va1, k * 10 + 1);
+    (pa1, r1) = pmap_insert(pa, va2, root, kv, vv);
+    va' = va2;
+    pa' = pa1;
+    root' = r1;
+  };
+  snap_len = pmap_len(st.pa, st.root);
+  st2 = loop i {
+    initial .va = st.va;
+    initial .pa = st.pa;
+    initial .root = st.root;
+    while i < rem.len;
+    k = rem[i] else #outOfBounds -> 0;
+    (va1, kv) = val_i64(va, k);
+    (pa1, r1) = pmap_remove(pa, va1, root, kv);
+    va' = va1;
+    pa' = pa1;
+    root' = r1;
+  };
+  df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  es = pmap_to_entries(st2.pa, st2.root);
+  flat = loop i {
+    initial .out: [int] = [snap_len, pmap_len(st2.pa, st.root), pmap_len(st2.pa, st2.root)];
+    while i < es.len;
+    e = es[i] else #outOfBounds -> df;
+    kv_i = match val_get(st2.va, e.key) { #int(n) -> int_to_i64(n) else #none -> -1, _ -> -1 };
+    vv_i = match val_get(st2.va, e.val) { #int(n) -> int_to_i64(n) else #none -> -1, _ -> -1 };
+    rk = match pmap_rank_of(st2.pa, st2.va, st2.root, e.key) { #none -> -1, r -> r };
+    gv = match pmap_get(st2.pa, st2.va, st2.root, e.key) {
+      #none -> -1,
+      v -> if v.raw == e.val.raw then 1 else 0,
+    };
+    out' = out.push(kv_i).push(vv_i).push(rk).push(gv);
+  }.out;
+  flat
+}
+
+/// Probes persistent chunk-tree `PSeqArena` across `PVec` and `PBytes` chunk boundaries.
+probe_pseq_ops(n: int, lo: int, hi: int) -> [int] {
+  xs = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i * 3 + 1);
+  }.out;
+  (pa0, r0) = pseq_build_from_vec(pvec_arena_new(), xs);
+  (pa1, r1) = pseq_push(pa0, r0, 777);
+  (pa2, r2, popped) = match pseq_pop(pa1, r1) { #none -> (pa1, EMPTY_SEQ, -1), (a, r, v) -> (a, r, v) };
+  (pa3, r3) = match pseq_set(pa2, r2, 1, 999) { #none -> (pa2, r2), (a, r) -> (a, r) };
+  (pa4, r_sl) = pseq_slice(pa3, r3, lo, hi);
+  (pa5, r_cat) = pseq_concat(pa4, r_sl, r_sl);
+  (pb0, b0) = pseq_build_from_vec(
+    pbytes_arena_new(),
+    loop i {
+      initial .o: [int] = [];
+      while i < n;
+      o' = o.push(i mod 256);
+    }.o,
+  );
+  g0 = match pseq_get(pa5, r0, 1) { #none -> -1, v -> v };
+  g3 = match pseq_get(pa5, r3, 1) { #none -> -1, v -> v };
+  [pseq_len(pa5, r0), pseq_len(pa5, r1), popped, g0, g3, pseq_len(pb0, b0)].concat(pseq_to_vec(pa5, r_cat))
+}

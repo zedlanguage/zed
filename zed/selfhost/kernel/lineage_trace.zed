@@ -1,0 +1,213 @@
+//! Iterative 3-color DFS backward lineage tracing (`lineage_trace_back`, `lineage_trace_back_addr`) and
+//! canonical failure forensic queries (`lineage_failures_by_addr`, `lineage_failures`)
+//! (`zed/selfhost/kernel/lineage_trace.zed`).
+//!
+//! Mirrors the traversal and forensic query half of `crates/zed-kernel/src/lineage.rs` 1-to-1.
+
+import hash.digest.{Digest, digest_cmp};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{SymId};
+
+import kernel.keypath.{FactAddr, KeyPath, fact_addr_new, fact_addr_root, keypath_eq, keypath_root};
+
+import kernel.lineage.{LineageMap, lineage_get_addr, lineage_source_addrs_of};
+
+import kernel.lineage_key.{
+  FailureAddrRec,
+  FailureKeyRec,
+  fact_addr_struct_key,
+  keypath_struct_key,
+  sort_dedup_failure_key_recs,
+  sort_dedup_keypaths,
+  sort_failure_addr_recs,
+};
+
+import kernel.value_types.{ValArena};
+
+/// DFS frame for iterative 3-color `trace_back`.
+struct TraceFrame { addr: FactAddr, idx: int }
+
+/// Mutable step state threaded across `trace_back_seed` helpers.
+struct TraceState { roots: [KeyPath], cycles: [KeyPath], color: Map(Utf8String, int), stack: [TraceFrame] }
+
+/// Steps one exact upstream [FactAddr] edge in 3-color DFS (`step_trace_exact`).
+step_trace_exact(lm: LineageMap, va: ValArena, cur: FactAddr, nxt: FactAddr, st: TraceState) -> TraceState {
+  nk = fact_addr_struct_key(va, nxt);
+  if !(nk in lm.entries) {
+    TraceState(roots: st.roots.push(nxt.dynamic_keypath), cycles: st.cycles, color: st.color, stack: st.stack)
+  } else {
+    col = st.color.get(nk) else #notFound -> 0;
+    if col == 0 {
+      TraceState(
+        roots: st.roots,
+        cycles: st.cycles,
+        color: st.color.set(nk, 1),
+        stack: st.stack.push(TraceFrame(addr: nxt, idx: 0)),
+      )
+    } else if col == 1 {
+      TraceState(
+        roots: st.roots,
+        cycles: st.cycles.push(cur.dynamic_keypath),
+        color: st.color,
+        stack: st.stack,
+      )
+    } else { st }
+  }
+}
+
+/// Steps one bare upstream [KeyPath] edge in 3-color DFS (`step_trace_source`).
+step_trace_source(
+  lm: LineageMap,
+  va: ValArena,
+  cur: FactAddr,
+  src_kp: KeyPath,
+  st: TraceState,
+) -> TraceState {
+  spk = keypath_struct_key(va, src_kp);
+  if !(spk in lm.by_keypath) {
+    TraceState(roots: st.roots.push(src_kp), cycles: st.cycles, color: st.color, stack: st.stack)
+  } else {
+    empty_ds: [Digest] = [];
+    ds = lm.by_keypath.get(spk) else #notFound -> empty_ds;
+    dz = cur.static_node_addr;
+    has_other = loop j {
+      initial .ho = false;
+      while j < ds.len && !ho;
+      if digest_cmp(ds[j] else #outOfBounds -> dz, dz) != 0 {
+        ho' = true;
+      };
+    }.ho;
+    res = loop j {
+      initial .matched = false;
+      initial .col_m = st.color;
+      initial .stk = st.stack;
+      initial .cyc = st.cycles;
+      while j < ds.len;
+      d = ds[j] else #outOfBounds -> dz;
+      same_d = digest_cmp(d, dz) == 0;
+      skip = has_other && same_d || same_d && keypath_eq(va, src_kp, cur.dynamic_keypath);
+      if !skip {
+        matched' = true;
+        nxt = fact_addr_new(d, src_kp);
+        nk = fact_addr_struct_key(va, nxt);
+        c = col_m.get(nk) else #notFound -> 0;
+        if c == 0 {
+          col_m' = col_m.set(nk, 1);
+          stk' = stk.push(TraceFrame(addr: nxt, idx: 0));
+        } else if c == 1 {
+          cyc' = cyc.push(cur.dynamic_keypath);
+        };
+      };
+    };
+    roots1 = if res.matched then st.roots else st.roots.push(src_kp);
+    TraceState(roots: roots1, cycles: res.cyc, color: res.col_m, stack: res.stk)
+  }
+}
+
+/// Iteratively traces [seed] backward through recorded lineage edges using 3-color DFS.
+trace_back_seed(lm: LineageMap, va: ValArena, seed: FactAddr) -> [KeyPath] {
+  dk = keypath_root();
+  da = FactAddr(static_node_addr: seed.static_node_addr, dynamic_keypath: dk);
+  df = TraceFrame(addr: da, idx: 0);
+  empty_st: [TraceFrame] = [];
+  sk0 = fact_addr_struct_key(va, seed);
+  init_st = TraceState(
+    roots: [],
+    cycles: [],
+    color: Map().set(sk0, 1),
+    stack: [TraceFrame(addr: seed, idx: 0)],
+  );
+  fin = loop {
+    initial .st = init_st;
+    while st.stack.len > 0;
+    (rest, fr) = st.stack.pop() else #empty -> (empty_st, df);
+    cur = fr.addr;
+    ck = fact_addr_struct_key(va, cur);
+    exact = lineage_source_addrs_of(lm, va, cur);
+    st' = if exact.len > 0 {
+      if fr.idx >= exact.len {
+        TraceState(roots: st.roots, cycles: st.cycles, color: st.color.set(ck, 2), stack: rest)
+      } else {
+        nxt = exact[fr.idx] else #outOfBounds -> da;
+        s1 = rest.push(TraceFrame(addr: cur, idx: fr.idx + 1));
+        step_trace_exact(
+          lm,
+          va,
+          cur,
+          nxt,
+          TraceState(roots: st.roots, cycles: st.cycles, color: st.color, stack: s1),
+        )
+      }
+    } else {
+      ent = lineage_get_addr(lm, va, cur);
+      srcs: [KeyPath] = if ent.valid then ent.entry.sources else [];
+      if srcs.len == 0 {
+        TraceState(
+          roots: st.roots.push(cur.dynamic_keypath),
+          cycles: st.cycles,
+          color: st.color.set(ck, 2),
+          stack: rest,
+        )
+      } else if fr.idx >= srcs.len {
+        TraceState(roots: st.roots, cycles: st.cycles, color: st.color.set(ck, 2), stack: rest)
+      } else {
+        src_kp = srcs[fr.idx] else #outOfBounds -> dk;
+        s1 = rest.push(TraceFrame(addr: cur, idx: fr.idx + 1));
+        step_trace_source(
+          lm,
+          va,
+          cur,
+          src_kp,
+          TraceState(roots: st.roots, cycles: st.cycles, color: st.color, stack: s1),
+        )
+      }
+    };
+  }.st;
+  if fin.roots.len > 0 then sort_dedup_keypaths(va, fin.roots) else sort_dedup_keypaths(va, fin.cycles)
+}
+
+/// Traces exact [addr] backward to its root source keypaths (`LineageMap::trace_back_addr`).
+lineage_trace_back_addr(lm: LineageMap, va: ValArena, addr: FactAddr) -> [KeyPath] = if !lineage_get_addr(
+  lm,
+  va,
+  addr,
+).valid { [] } else { trace_back_seed(lm, va, addr) };
+
+/// Traces latest entry at [target] backward to its root source keypaths (`LineageMap::trace_back`).
+lineage_trace_back(lm: LineageMap, va: ValArena, target: KeyPath) -> [KeyPath] {
+  tk = keypath_struct_key(va, target);
+  if !(tk in lm.latest_by_keypath) { [] } else {
+    dz = hasher_new(#value).finish;
+    d = lm.latest_by_keypath.get(tk) else #notFound -> dz;
+    trace_back_seed(lm, va, fact_addr_new(d, target))
+  }
+}
+
+/// Returns all recorded `(FactAddr, SymId)` failure entries in canonical `(keypath, node_addr)` order.
+lineage_failures_by_addr(lm: LineageMap, va: ValArena) -> [FailureAddrRec] {
+  ks = lm.failures.keys;
+  dz = hasher_new(#value).finish;
+  dr = FailureAddrRec(addr: fact_addr_root(dz), atom: SymId(raw: 0));
+  raw = loop i {
+    initial .out: [FailureAddrRec] = [];
+    while i < ks.len;
+    out' = out.push(lm.failures.get(ks[i] else #outOfBounds -> "") else #notFound -> dr);
+  }.out;
+  sort_failure_addr_recs(va, raw, dz)
+}
+
+/// Returns deduplicated `(KeyPath, SymId)` failure entries in canonical ascending order (`failures`).
+lineage_failures(lm: LineageMap, va: ValArena) -> [FailureKeyRec] {
+  by_a = lineage_failures_by_addr(lm, va);
+  dz = hasher_new(#value).finish;
+  dr = FailureAddrRec(addr: fact_addr_root(dz), atom: SymId(raw: 0));
+  raw = loop i {
+    initial .out: [FailureKeyRec] = [];
+    while i < by_a.len;
+    r = by_a[i] else #outOfBounds -> dr;
+    out' = out.push(FailureKeyRec(keypath: r.addr.dynamic_keypath, atom: r.atom));
+  }.out;
+  sort_dedup_failure_key_recs(va, raw)
+}

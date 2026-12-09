@@ -1,0 +1,365 @@
+//! Arena-owned persistent balanced AVL map (`PMAP_EMPTY` sentinel, zero recursion) backing `O(log n)`
+//! persistent `MapSet`/`MapRemove`/`SetInsert`/`SetRemove` chains (`zed/selfhost/kernel/pmap.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/pmap.rs` 1-to-1 with `ValId` handles in `ValArena`.
+
+import kernel.value_ord_traits.{val_cmp};
+
+import kernel.value_types.{FamilyEntry, ValArena, ValId, val_get};
+
+import num.error.{ord_is_eq, ord_is_lt};
+
+import num.int.{Int, int_eq, int_one, int_sub};
+
+/// Sentinel handle denoting an empty persistent map (`u32::MAX`).
+PMAP_EMPTY = 4294967295;
+
+/// One immutable AVL node inside [PMapArena].
+///
+/// ## Fields
+/// - [key]: Key value handle.
+/// - [val]: Mapped value handle.
+/// - [left]: Left child node index or `PMAP_EMPTY`.
+/// - [right]: Right child node index or `PMAP_EMPTY`.
+/// - [height]: AVL subtree height (`>= 1`).
+/// - [size]: Exact subtree entry count (`>= 1`).
+struct PMapNode { key: ValId, val: ValId, left: int, right: int, height: int, size: int }
+
+/// Flat arena of immutable path-copied AVL nodes indexed by zero-based `int` handles.
+///
+/// Mirrors `crates/zed-kernel/src/pmap.rs::PMapArena`.
+struct PMapArena { nodes: [PMapNode] }
+
+/// Ancestor step recorded during AVL descent for bottom-up path rebuilding.
+struct PMapStep { id: int, went_left: bool }
+
+/// Dummy fallback node for out-of-bounds guards.
+pmap_dummy_node() -> PMapNode = PMapNode(
+  key: ValId(raw: 0),
+  val: ValId(raw: 0),
+  left: PMAP_EMPTY,
+  right: PMAP_EMPTY,
+  height: 0,
+  size: 0,
+);
+
+/// Creates an empty [PMapArena].
+pmap_arena_new() -> PMapArena = PMapArena(nodes: []);
+
+/// Reads the [PMapNode] at index [id].
+pmap_node(arena: PMapArena, id: int) -> PMapNode = arena.nodes[id] else #outOfBounds -> pmap_dummy_node();
+
+/// Returns the AVL height of subtree [id] (`0` for `PMAP_EMPTY`).
+pmap_height(arena: PMapArena, id: int) -> int = if id == PMAP_EMPTY then 0 else pmap_node(arena, id).height;
+
+/// Returns the entry cardinality of subtree [id] in `O(1)` time.
+pmap_len(arena: PMapArena, id: int) -> int = if id == PMAP_EMPTY then 0 else pmap_node(arena, id).size;
+
+/// Allocates a new immutable [PMapNode] and returns `(updated_arena, node_id)`.
+pmap_alloc(arena: PMapArena, key: ValId, val: ValId, left: int, right: int) -> (PMapArena, int) {
+  hl = pmap_height(arena, left);
+  hr = pmap_height(arena, right);
+  h = (if hl > hr then hl else hr) + 1;
+  sz = pmap_len(arena, left) + pmap_len(arena, right) + 1;
+  id = arena.nodes.len;
+  node = PMapNode(key:, val:, left:, right:, height: h, size: sz);
+  (PMapArena(nodes: arena.nodes.push(node)), id)
+}
+
+/// Balances `(key, val, left, right)` with single or double AVL rotations (`|hl - hr| <= 2`).
+pmap_balance(arena: PMapArena, key: ValId, val: ValId, left: int, right: int) -> (PMapArena, int) {
+  bf = pmap_height(arena, left) - pmap_height(arena, right);
+  if bf > 1 {
+    l = pmap_node(arena, left);
+    if pmap_height(arena, l.left) >= pmap_height(arena, l.right) {
+      (a1, nr) = pmap_alloc(arena, key, val, l.right, right);
+      pmap_alloc(a1, l.key, l.val, l.left, nr)
+    } else {
+      lr = pmap_node(arena, l.right);
+      (a1, nl) = pmap_alloc(arena, l.key, l.val, l.left, lr.left);
+      (a2, nr) = pmap_alloc(a1, key, val, lr.right, right);
+      pmap_alloc(a2, lr.key, lr.val, nl, nr)
+    }
+  } else if bf < -1 {
+    r = pmap_node(arena, right);
+    if pmap_height(arena, r.right) >= pmap_height(arena, r.left) {
+      (a1, nl) = pmap_alloc(arena, key, val, left, r.left);
+      pmap_alloc(a1, r.key, r.val, nl, r.right)
+    } else {
+      rl = pmap_node(arena, r.left);
+      (a1, nl) = pmap_alloc(arena, key, val, left, rl.left);
+      (a2, nr) = pmap_alloc(a1, r.key, r.val, rl.right, r.right);
+      pmap_alloc(a2, rl.key, rl.val, nl, nr)
+    }
+  } else { pmap_alloc(arena, key, val, left, right) }
+}
+
+/// Rebuilds and rebalances an AVL spine bottom-up from [cur] along [path].
+pmap_rebuild_path(arena: PMapArena, cur: int, path: [PMapStep]) -> (PMapArena, int) {
+  empty_s: [PMapStep] = [];
+  st = loop {
+    initial .a = arena;
+    initial .node = cur;
+    initial .p = path;
+    while p.len > 0;
+    (rest, step) = p.pop() else #empty -> (empty_s, PMapStep(id: PMAP_EMPTY, went_left: false));
+    parent = pmap_node(a, step.id);
+    (a1, next_id) = if step.went_left { pmap_balance(a, parent.key, parent.val, node, parent.right) } else {
+      pmap_balance(a, parent.key, parent.val, parent.left, node)
+    };
+    a' = a1;
+    node' = next_id;
+    p' = rest;
+  };
+  (st.a, st.node)
+}
+
+/// Persistent `O(log n)` insert/update returning `(updated_arena, new_root)`.
+///
+/// Mirrors `pmap.rs::PMapArena::insert`.
+pmap_insert(arena: PMapArena, va: ValArena, root: int, key: ValId, val: ValId) -> (PMapArena, int) {
+  walk = loop {
+    initial .cur = root;
+    initial .path: [PMapStep] = [];
+    initial .found = false;
+    while cur != PMAP_EMPTY && !found;
+    n = pmap_node(arena, cur);
+    o = val_cmp(va, key, n.key);
+    if ord_is_lt(o) {
+      path' = path.push(PMapStep(id: cur, went_left: true));
+      cur' = n.left;
+    } else if ord_is_eq(o) {
+      found' = true;
+    } else {
+      path' = path.push(PMapStep(id: cur, went_left: false));
+      cur' = n.right;
+    };
+  };
+  if walk.found {
+    n = pmap_node(arena, walk.cur);
+    (a1, replaced) = pmap_alloc(arena, key, val, n.left, n.right);
+    pmap_rebuild_path(a1, replaced, walk.path)
+  } else {
+    (a1, leaf) = pmap_alloc(arena, key, val, PMAP_EMPTY, PMAP_EMPTY);
+    pmap_rebuild_path(a1, leaf, walk.path)
+  }
+}
+
+/// Removes the minimum entry from non-empty subtree [root], returning `(arena, key, val, new_root)`.
+pmap_pop_min(arena: PMapArena, root: int) -> (PMapArena, ValId, ValId, int) {
+  walk = loop {
+    initial .cur = root;
+    initial .path: [PMapStep] = [];
+    while pmap_node(arena, cur).left != PMAP_EMPTY;
+    path' = path.push(PMapStep(id: cur, went_left: true));
+    cur' = pmap_node(arena, cur).left;
+  };
+  min_node = pmap_node(arena, walk.cur);
+  (a1, new_root) = pmap_rebuild_path(arena, min_node.right, walk.path);
+  (a1, min_node.key, min_node.val, new_root)
+}
+
+/// Persistent `O(log n)` removal returning `(updated_arena, new_root)`.
+///
+/// Mirrors `pmap.rs::PMapArena::remove`.
+pmap_remove(arena: PMapArena, va: ValArena, root: int, key: ValId) -> (PMapArena, int) {
+  walk = loop {
+    initial .cur = root;
+    initial .path: [PMapStep] = [];
+    initial .found = false;
+    while cur != PMAP_EMPTY && !found;
+    n = pmap_node(arena, cur);
+    o = val_cmp(va, key, n.key);
+    if ord_is_lt(o) {
+      path' = path.push(PMapStep(id: cur, went_left: true));
+      cur' = n.left;
+    } else if ord_is_eq(o) {
+      found' = true;
+    } else {
+      path' = path.push(PMapStep(id: cur, went_left: false));
+      cur' = n.right;
+    };
+  };
+  if !walk.found { (arena, root) } else {
+    n = pmap_node(arena, walk.cur);
+    if n.left == PMAP_EMPTY { pmap_rebuild_path(arena, n.right, walk.path) } else if n.right == PMAP_EMPTY {
+      pmap_rebuild_path(arena, n.left, walk.path)
+    } else {
+      (a1, sk, sv, new_r) = pmap_pop_min(arena, n.right);
+      (a2, repl) = pmap_balance(a1, sk, sv, n.left, new_r);
+      pmap_rebuild_path(a2, repl, walk.path)
+    }
+  }
+}
+
+/// Iterative `O(log n)` lookup returning mapped [ValId] or `#none`.
+///
+/// Mirrors `pmap.rs::PMapArena::get`.
+pmap_get(arena: PMapArena, va: ValArena, root: int, key: ValId) -> ValId | #none = loop {
+  initial cur = root;
+  initial .found: ValId | #none = #none;
+  while cur != PMAP_EMPTY && match found { #none -> true, _ -> false };
+  n = pmap_node(arena, cur);
+  o = val_cmp(va, key, n.key);
+  if ord_is_lt(o) {
+    cur' = n.left;
+  } else if ord_is_eq(o) {
+    found' = n.val;
+  } else {
+    cur' = n.right;
+  };
+}.found;
+
+/// Returns `true` when [key] is present in persistent map [root].
+pmap_contains_key(arena: PMapArena, va: ValArena, root: int, key: ValId) -> bool = match pmap_get(
+  arena,
+  va,
+  root,
+  key,
+) {
+  #none -> false,
+  _ -> true,
+};
+
+/// Iterative `O(log n)` 0-based rank of [key] in sorted key order, or `#none` if absent.
+///
+/// Mirrors `pmap.rs::PMapArena::rank_of`.
+pmap_rank_of(arena: PMapArena, va: ValArena, root: int, key: ValId) -> int | #none = loop {
+  initial cur = root;
+  initial rank = 0;
+  initial .found: int | #none = #none;
+  while cur != PMAP_EMPTY && match found { #none -> true, _ -> false };
+  n = pmap_node(arena, cur);
+  o = val_cmp(va, key, n.key);
+  if ord_is_lt(o) {
+    cur' = n.left;
+  } else if ord_is_eq(o) {
+    found' = rank + pmap_len(arena, n.left);
+  } else {
+    rank' = rank + pmap_len(arena, n.left) + 1;
+    cur' = n.right;
+  };
+}.found;
+
+/// Iterative `O(log n)` minimum entry of [root], or `#none` if empty.
+pmap_first(arena: PMapArena, root: int) -> FamilyEntry | #none = if root == PMAP_EMPTY { #none } else {
+  cur = loop {
+    initial .c = root;
+    while pmap_node(arena, c).left != PMAP_EMPTY;
+    c' = pmap_node(arena, c).left;
+  }.c;
+  n = pmap_node(arena, cur);
+  FamilyEntry(key: n.key, val: n.val)
+};
+
+/// Iterative `O(log n)` maximum entry of [root], or `#none` if empty.
+pmap_last(arena: PMapArena, root: int) -> FamilyEntry | #none = if root == PMAP_EMPTY { #none } else {
+  cur = loop {
+    initial .c = root;
+    while pmap_node(arena, c).right != PMAP_EMPTY;
+    c' = pmap_node(arena, c).right;
+  }.c;
+  n = pmap_node(arena, cur);
+  FamilyEntry(key: n.key, val: n.val)
+};
+
+/// Iterative build task for `O(n)` balanced tree construction from sorted entries.
+type PMapBuildTask = #split(int, int) | #join(int);
+
+/// Builds a balanced persistent AVL tree from strictly ascending [items] in `O(n)` iterative time.
+///
+/// Mirrors `pmap.rs::PMapArena::build_from_btree` / `build_balanced`.
+pmap_build_from_sorted(arena: PMapArena, items: [FamilyEntry]) -> (PMapArena, int) {
+  if items.len == 0 { (arena, PMAP_EMPTY) } else {
+    empty_t: [PMapBuildTask] = [];
+    empty_i: [int] = [];
+    d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    st = loop {
+      initial .a = arena;
+      initial .work: [PMapBuildTask] = [#split(0, items.len)];
+      initial .built: [int] = [];
+      while work.len > 0;
+      (rest, task) = work.pop() else #empty -> (empty_t, #split(0, 0));
+      match task {
+        #split(lo, hi) -> if lo >= hi {
+          work' = rest;
+          built' = built.push(PMAP_EMPTY);
+        } else {
+          mid = lo + (hi - lo) div 2;
+          work' = rest.push(#join(mid)).push(#split(mid + 1, hi)).push(#split(lo, mid));
+        },
+        #join(mid) -> {
+          (b1, right) = built.pop() else #empty -> (empty_i, PMAP_EMPTY);
+          (b2, left) = b1.pop() else #empty -> (empty_i, PMAP_EMPTY);
+          e = items[mid] else #outOfBounds -> d;
+          (a1, id) = pmap_alloc(a, e.key, e.val, left, right);
+          a' = a1;
+          work' = rest;
+          built' = b2.push(id);
+        },
+      };
+    };
+    root = st.built[st.built.len - 1] else #outOfBounds -> PMAP_EMPTY;
+    (st.a, root)
+  }
+}
+
+/// Iterative in-order extraction of [root] into a sorted `[FamilyEntry]` array in `O(n)` time.
+///
+/// Mirrors `pmap.rs::PMapArena::to_entries`.
+pmap_to_entries(arena: PMapArena, root: int) -> [FamilyEntry] {
+  empty_i: [int] = [];
+  loop {
+    initial .stack: [int] = [];
+    initial cur = root;
+    initial .out: [FamilyEntry] = [];
+    while cur != PMAP_EMPTY || stack.len > 0;
+    if cur != PMAP_EMPTY {
+      stack' = stack.push(cur);
+      cur' = pmap_node(arena, cur).left;
+    } else {
+      (rest, id) = stack.pop() else #empty -> (empty_i, PMAP_EMPTY);
+      n = pmap_node(arena, id);
+      stack' = rest;
+      out' = out.push(FamilyEntry(key: n.key, val: n.val));
+      cur' = n.right;
+    };
+  }.out
+}
+
+/// Returns `true` when [root] is non-empty and its keys form a contiguous integer interval.
+///
+/// Mirrors `pmap.rs::PMapArena::is_contiguous_int_interval`.
+pmap_is_contiguous_int_interval(arena: PMapArena, va: ValArena, root: int) -> bool {
+  empty_i: [int] = [];
+  st = loop {
+    initial .stack: [int] = [];
+    initial cur = root;
+    initial .prev: Int | #none = #none;
+    initial .ok = true;
+    while (cur != PMAP_EMPTY || stack.len > 0) && ok;
+    if cur != PMAP_EMPTY {
+      stack' = stack.push(cur);
+      cur' = pmap_node(arena, cur).left;
+    } else {
+      (rest, id) = stack.pop() else #empty -> (empty_i, PMAP_EMPTY);
+      n = pmap_node(arena, id);
+      stack' = rest;
+      match val_get(va, n.key) {
+        #int(k) -> {
+          step_ok = match prev { #none -> true, p -> int_eq(int_sub(k, p), int_one()) };
+          if !step_ok {
+            ok' = false;
+          } else {
+            prev' = k;
+            cur' = n.right;
+          };
+        },
+        _ -> {
+          ok' = false;
+        },
+      };
+    };
+  };
+  st.ok && match st.prev { #none -> false, _ -> true }
+}

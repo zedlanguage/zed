@@ -1,0 +1,152 @@
+//! Differential probe support for `lineage`, `lineage_trace`, and `lineage_hooks`.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{interner_new};
+
+import kernel.error.{builtin_atoms_from_interner, opt_interner_none};
+
+import kernel.keypath.{
+  KeyPath,
+  fact_addr_child,
+  fact_addr_root,
+  keypath_child,
+  keypath_root,
+  opt_keypath_none,
+  opt_keypath_some,
+  origin_new,
+};
+
+import kernel.lineage.{
+  LineageEntry,
+  lineage_downstream_of,
+  lineage_len,
+  lineage_new,
+  lineage_record,
+  lineage_record_with_addrs,
+  opt_sym_none,
+  opt_sym_some,
+};
+
+import kernel.lineage_hooks.{
+  opt_term_id_some,
+  prov_events_recorded,
+  prov_into_lineage,
+  prov_new,
+  prov_pop_step,
+  prov_push_step,
+  prov_record_discard,
+  prov_record_entry,
+  prov_record_fold,
+  prov_record_reindex,
+};
+
+import kernel.lineage_trace.{
+  lineage_failures,
+  lineage_failures_by_addr,
+  lineage_trace_back,
+  lineage_trace_back_addr,
+};
+
+import kernel.term.{term_alloc, term_arena_new};
+
+import kernel.value_types.{ValArena, ValId, val_arena_new, val_i64};
+
+import span.types.{span_synthetic};
+
+/// Probes `ProvenanceTracker` recording across `entry`, `reindex`, `discard`, and `fold` hooks.
+probe_prov_hooks(
+  va: ValArena,
+  d0: Digest,
+  vk0: ValId,
+  vk1: ValId,
+  vk2: ValId,
+  vk3: ValId,
+  kp0: KeyPath,
+) -> [int] {
+  (ta0, tid0) = term_alloc(term_arena_new(), #lit(vk0));
+  tr0 = prov_push_step(prov_new(d0), #rank(1));
+  tr1 = prov_record_entry(tr0, va, ta0, tid0, kp0, [], #famEntry, vk0, opt_interner_none());
+  tr2 = prov_record_reindex(
+    tr1,
+    va,
+    ta0,
+    opt_term_id_some(tid0),
+    tid0,
+    [vk0],
+    [vk1],
+    vk1,
+    opt_interner_none(),
+  );
+  tr3 = prov_record_discard(tr2, va, ta0, opt_term_id_some(tid0), tid0, vk2, vk2, false, opt_interner_none());
+  tr4 = prov_record_fold(
+    tr3,
+    va,
+    ta0,
+    opt_term_id_some(tid0),
+    opt_term_id_some(tid0),
+    [vk0, vk1],
+    vk3,
+    opt_interner_none(),
+  );
+  tr5 = prov_pop_step(tr4);
+  [prov_events_recorded(tr5), lineage_len(prov_into_lineage(tr5))]
+}
+
+/// Probes `LineageMap` (multi-hop, diamond, swap-cycle, overwrite cleanup, failures) and `ProvenanceTracker`.
+probe_lineage_ops() -> [int] {
+  (_, atoms) = builtin_atoms_from_interner(interner_new());
+  (va0, vk0) = val_i64(val_arena_new(), 0);
+  (va1, vk1) = val_i64(va0, 1);
+  (va2, vk2) = val_i64(va1, 2);
+  (va3, vk3) = val_i64(va2, 3);
+  d0 = hasher_new(#value).write_tag(1).finish;
+  d1 = hasher_new(#value).write_tag(2).finish;
+  kp0 = keypath_child(keypath_root(), #key(vk0));
+  kp1 = keypath_child(keypath_root(), #key(vk1));
+  kp2 = keypath_child(keypath_root(), #key(vk2));
+  kp3 = keypath_child(keypath_root(), #key(vk3));
+  fa0 = fact_addr_child(fact_addr_root(d0), #key(vk0));
+  fa1 = fact_addr_child(fact_addr_root(d0), #key(vk1));
+  fa2 = fact_addr_child(fact_addr_root(d1), #key(vk2));
+  fa3 = fact_addr_child(fact_addr_root(d1), #key(vk3));
+  sp = span_synthetic();
+  e0 = LineageEntry(
+    target: kp0,
+    sources: [],
+    origin: origin_new(fa0, sp, opt_keypath_none(), #root),
+    failure_atom: opt_sym_none(),
+  );
+  e1 = LineageEntry(
+    target: kp1,
+    sources: [kp0],
+    origin: origin_new(fa1, sp, opt_keypath_some(kp0), #famEntry),
+    failure_atom: opt_sym_none(),
+  );
+  e2 = LineageEntry(
+    target: kp2,
+    sources: [kp0, kp1],
+    origin: origin_new(fa2, sp, opt_keypath_some(kp1), #reindexEntry),
+    failure_atom: opt_sym_some(atoms.div_by_zero),
+  );
+  e3 = LineageEntry(
+    target: kp3,
+    sources: [kp2],
+    origin: origin_new(fa3, sp, opt_keypath_some(kp2), #foldResult),
+    failure_atom: opt_sym_none(),
+  );
+  lm1 = lineage_record_with_addrs(lineage_new(), va3, e0, []);
+  lm2 = lineage_record_with_addrs(lm1, va3, e1, [fa0]);
+  lm3 = lineage_record_with_addrs(lm2, va3, e2, [fa0, fa1]);
+  lm4 = lineage_record(lm3, va3, e3);
+  [
+    lineage_len(lm4),
+    lineage_trace_back(lm4, va3, kp3).len,
+    lineage_trace_back_addr(lm4, va3, fa2).len,
+    lineage_downstream_of(lm4, va3, kp0).len,
+    lineage_failures(lm4, va3).len,
+    lineage_failures_by_addr(lm4, va3).len,
+  ].concat(probe_prov_hooks(va3, d0, vk0, vk1, vk2, vk3, kp0))
+}

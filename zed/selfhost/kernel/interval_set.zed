@@ -1,0 +1,467 @@
+//! Canonical closed `i64` interval sets (`Value::IntervalSet`) and static `TestIntervalSet` evaluation
+//! (`zed/selfhost/kernel/interval_set.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/interval_set.rs` 1-to-1: `O(K log K)` coalescing, `O(log K)` membership
+//! (linear for `K <= 4`, binary search for `K > 4`), `O(K_1 + K_2)` union/intersect/diff, and strict
+//! `ZEDIS\x01\x00\x00` binary spec decoding.
+
+import kernel.error.{BuiltinAtoms, KernelError, ValRes};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value.{merge_failure_atoms};
+
+import kernel.value_types.{
+  ClosedI64,
+  IntRange,
+  ValArena,
+  ValId,
+  int_range_is_unbounded,
+  int_range_last,
+  val_bool,
+  val_get,
+  val_i64,
+  val_interval_set,
+  val_is_atom,
+};
+
+import num.int.{I64_MAX, I64_MIN, Int, int_add, int_from_zed, int_zero};
+
+import num.int.convert.{int_to_i64};
+
+/// Magic 8-byte header matching `KERNEL_INTERVAL_SET_MAGIC` (`b"ZEDIS\x01\x00\x00"`).
+kernel_interval_set_magic() -> [int] = [90, 69, 68, 73, 83, 1, 0, 0];
+
+/// Returns `true` when closed intervals [a] and [b] overlap or touch without `i64::MAX` overflow.
+intervals_touch_or_overlap(a: ClosedI64, b: ClosedI64) -> bool {
+  a_hi_plus = if a.hi == I64_MAX then I64_MAX else a.hi + 1;
+  b_hi_plus = if b.hi == I64_MAX then I64_MAX else b.hi + 1;
+  (a.hi == I64_MAX || a_hi_plus >= b.lo) && (b.hi == I64_MAX || b_hi_plus >= a.lo)
+}
+
+/// Merges two adjacent sorted `[ClosedI64]` runs ascending by `(lo, hi)`.
+merge_iv_run(cur: [ClosedI64], lo: int, mid: int, hi: int, out: [ClosedI64]) -> [ClosedI64] {
+  d = ClosedI64(lo: 0, hi: 0);
+  loop {
+    initial l = lo;
+    initial r = mid;
+    initial .acc = out;
+    while l < mid || r < hi;
+    a = cur[l] else #outOfBounds -> d;
+    b = cur[r] else #outOfBounds -> d;
+    take_l = l < mid && (r >= hi || a.lo < b.lo || a.lo == b.lo && a.hi <= b.hi);
+    if take_l {
+      acc' = acc.push(a);
+      l' = l + 1;
+    } else {
+      acc' = acc.push(b);
+      r' = r + 1;
+    };
+  }.acc
+}
+
+/// Sorts [ivs] ascending by `(lo, hi)` in `O(K log K)` iterative merge-sort time.
+sort_closed_i64(ivs: [ClosedI64]) -> [ClosedI64] {
+  n = ivs.len;
+  if n <= 1 { ivs } else {
+    loop {
+      initial .cur = ivs;
+      initial width = 1;
+      while width < n;
+      next_arr = loop {
+        initial pos = 0;
+        initial .out: [ClosedI64] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        out' = merge_iv_run(cur, pos, mid, end, out);
+        pos' = end;
+      }.out;
+      cur' = next_arr;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Normalizes [raw] closed `(lo, hi)` intervals in `O(K log K)` time: drops empty pairs (`lo > hi`), sorts
+/// ascending, and merges overlapping or adjacent intervals.
+///
+/// Mirrors `interval_set.rs::coalesce_kernel_intervals`.
+coalesce_kernel_intervals(raw: [ClosedI64]) -> [ClosedI64] {
+  d = ClosedI64(lo: 0, hi: 0);
+  valid = loop i {
+    initial .out: [ClosedI64] = [];
+    while i < raw.len;
+    iv = raw[i] else #outOfBounds -> d;
+    if iv.lo <= iv.hi {
+      out' = out.push(iv);
+    };
+  }.out;
+  if valid.len <= 1 { valid } else {
+    sorted = sort_closed_i64(valid);
+    first = sorted[0] else #outOfBounds -> d;
+    st = loop i {
+      initial .cur = first;
+      initial .out: [ClosedI64] = [];
+      while i + 1 < sorted.len;
+      nxt = sorted[i + 1] else #outOfBounds -> d;
+      if intervals_touch_or_overlap(cur, nxt) {
+        nlo = if cur.lo < nxt.lo then cur.lo else nxt.lo;
+        nhi = if cur.hi > nxt.hi then cur.hi else nxt.hi;
+        cur' = ClosedI64(lo: nlo, hi: nhi);
+      } else {
+        out' = out.push(cur);
+        cur' = nxt;
+      };
+    };
+    st.out.push(st.cur)
+  }
+}
+
+/// Tests whether [x] lies in a sorted disjoint interval slice (`O(log K)` for `K > 4`).
+///
+/// Mirrors `interval_set.rs::kernel_intervals_contains`.
+kernel_intervals_contains(ivs: [ClosedI64], x: int) -> bool {
+  if ivs.len <= 4 {
+    loop i {
+      initial .hit = false;
+      while i < ivs.len && !hit;
+      found = match ivs[i] { #outOfBounds -> false, iv -> x >= iv.lo && x <= iv.hi };
+      if found {
+        hit' = true;
+      };
+    }.hit
+  } else {
+    idx = loop {
+      initial .lo = 0;
+      initial hi = ivs.len;
+      while lo < hi;
+      mid = lo + (hi - lo) div 2;
+      lt = match ivs[mid] { #outOfBounds -> false, iv -> iv.hi < x };
+      if lt {
+        lo' = mid + 1;
+      } else {
+        hi' = mid;
+      };
+    }.lo;
+    if idx < ivs.len { match ivs[idx] { #outOfBounds -> false, iv -> x >= iv.lo && x <= iv.hi } } else {
+      false
+    }
+  }
+}
+
+/// Computes the exact integer cardinality across all disjoint intervals (`interval_set.rs`).
+kernel_intervals_total_len(ivs: [ClosedI64]) -> Int {
+  d = ClosedI64(lo: 0, hi: 0);
+  loop i {
+    initial .total = int_zero();
+    while i < ivs.len;
+    iv = ivs[i] else #outOfBounds -> d;
+    span = int_from_zed(iv.hi - iv.lo + 1);
+    total' = int_add(total, span);
+  }.total
+}
+
+/// Computes `a ∪ b` over canonical slices in `O(K_1 + K_2)` merge-pass time.
+kernel_intervals_union(a: [ClosedI64], b: [ClosedI64]) -> [ClosedI64] {
+  d = ClosedI64(lo: 0, hi: 0);
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [ClosedI64] = [];
+    while i < a.len || j < b.len;
+    take_a = if i >= a.len { false } else if j >= b.len { true } else {
+      (a[i] else #outOfBounds -> d).lo <= (b[j] else #outOfBounds -> d).lo
+    };
+    nxt = if take_a then (a[i] else #outOfBounds -> d) else (b[j] else #outOfBounds -> d);
+    if take_a {
+      i' = i + 1;
+    } else {
+      j' = j + 1;
+    };
+    if out.len > 0 {
+      last = out[out.len - 1] else #outOfBounds -> d;
+      if intervals_touch_or_overlap(last, nxt) {
+        nlo = if last.lo < nxt.lo then last.lo else nxt.lo;
+        nhi = if last.hi > nxt.hi then last.hi else nxt.hi;
+        out' = out.set(out.len - 1, ClosedI64(lo: nlo, hi: nhi)) else #outOfBounds -> out;
+      } else {
+        out' = out.push(nxt);
+      };
+    } else {
+      out' = out.push(nxt);
+    };
+  }.out
+}
+
+/// Computes `a ∩ b` over canonical slices in `O(K_1 + K_2)` sweep time.
+kernel_intervals_intersect(a: [ClosedI64], b: [ClosedI64]) -> [ClosedI64] {
+  d = ClosedI64(lo: 0, hi: 0);
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [ClosedI64] = [];
+    while i < a.len && j < b.len;
+    x = a[i] else #outOfBounds -> d;
+    y = b[j] else #outOfBounds -> d;
+    lo = if x.lo > y.lo then x.lo else y.lo;
+    hi = if x.hi < y.hi then x.hi else y.hi;
+    if lo <= hi {
+      out' = out.push(ClosedI64(lo:, hi:));
+    };
+    if x.hi < y.hi {
+      i' = i + 1;
+    } else {
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Computes `a \ b` over canonical slices in `O(K_1 + K_2)` sweep time.
+kernel_intervals_diff(a: [ClosedI64], b: [ClosedI64]) -> [ClosedI64] {
+  d = ClosedI64(lo: 0, hi: 0);
+  loop i {
+    initial j = 0;
+    initial .out: [ClosedI64] = [];
+    while i < a.len;
+    orig = a[i] else #outOfBounds -> d;
+    j0 = loop {
+      initial .jj = j;
+      while jj < b.len && (b[jj] else #outOfBounds -> d).hi < orig.lo;
+      jj' = jj + 1;
+    }.jj;
+    j' = j0;
+    cut_st = loop {
+      initial k = j0;
+      initial .cur_lo = orig.lo;
+      initial .alive = true;
+      initial .acc = out;
+      while alive && k < b.len && (b[k] else #outOfBounds -> d).lo <= orig.hi;
+      cut = b[k] else #outOfBounds -> d;
+      a1 = if cut.lo > cur_lo then acc.push(ClosedI64(lo: cur_lo, hi: cut.lo - 1)) else acc;
+      acc' = a1;
+      if cut.hi >= orig.hi || cut.hi == I64_MAX {
+        alive' = false;
+      } else {
+        cur_lo' = cut.hi + 1;
+        k' = k + 1;
+      };
+    };
+    out' = if cut_st.alive && cut_st.cur_lo <= orig.hi {
+      cut_st.acc.push(ClosedI64(lo: cut_st.cur_lo, hi: orig.hi))
+    } else { cut_st.acc };
+  }.out
+}
+
+/// Decodes a 32-bit unsigned little-endian integer from [bs] starting at [off].
+read_u32_le(bs: [int], off: int) -> int = loop i {
+  initial .acc = 0;
+  while i < 4;
+  b = bitAnd(bs[off + i] else #outOfBounds -> 0, 0xFF);
+  acc' = bitOr(acc, shl(b, i * 8));
+}.acc;
+
+/// Decodes a signed two's-complement 64-bit little-endian integer from [bs] starting at [off].
+read_i64_le(bs: [int], off: int) -> int {
+  u = loop i {
+    initial .acc = 0;
+    while i < 8;
+    b = bitAnd(bs[off + i] else #outOfBounds -> 0, 0xFF);
+    acc' = bitOr(acc, shl(b, i * 8));
+  }.acc;
+  if u > I64_MAX then u - shl(1, 64) else u
+}
+
+/// Decodes a canonical `ZEDIS\x01\x00\x00` static interval-set specification (`interval_set.rs`).
+///
+/// ## Params
+/// - [bytes]: Raw unsigned byte array (`0..=255`).
+///
+/// ## Returns
+/// `(negated, intervals)` or `#none` when header, flags, length, or canonical ordering is invalid.
+decode_spec_bytes(bytes: [int]) -> (bool, [ClosedI64]) | #none {
+  if bytes.len < 16 { #none } else {
+    magic = kernel_interval_set_magic();
+    magic_ok = loop i {
+      initial .ok = true;
+      while i < 8 && ok;
+      if (bytes[i] else #outOfBounds -> -1) != (magic[i] else #outOfBounds -> -2) {
+        ok' = false;
+      };
+    }.ok;
+    flags = bytes[8] else #outOfBounds -> 255;
+    pad_ok = (bytes[9] else #outOfBounds -> 1) == 0
+      && (bytes[10] else #outOfBounds -> 1) == 0
+      && (bytes[11] else #outOfBounds -> 1) == 0;
+    count = read_u32_le(bytes, 12);
+    if !magic_ok || flags > 3 || !pad_ok || bytes.len != 16 + count * 16 { #none } else {
+      negated = bitAnd(flags, 1) != 0;
+      parsed = loop i {
+        initial .ok = true;
+        initial .ivs: [ClosedI64] = [];
+        while i < count && ok;
+        off = 16 + i * 16;
+        lo = read_i64_le(bytes, off);
+        hi = read_i64_le(bytes, off + 8);
+        prev_bad = if ivs.len > 0 {
+          prev_hi = (ivs[ivs.len - 1] else #outOfBounds -> ClosedI64(lo: 0, hi: 0)).hi;
+          lo <= prev_hi + 1
+        } else { false };
+        if lo > hi || prev_bad {
+          ok' = false;
+        } else {
+          ivs' = ivs.push(ClosedI64(lo:, hi:));
+        };
+      };
+      if parsed.ok then (negated, parsed.ivs) else #none
+    }
+  }
+}
+
+/// Tagged result for interval-set operand collection (`#ok(ivs) | #err(err)`).
+type IvCollectRes = #ok(ivs: [ClosedI64]) | #err(err: KernelError);
+
+/// Evaluates `Prim::TestIntervalSet(spec_bytes, scrut)` identically to `interval_set.rs`.
+eval_test_interval_set(va: ValArena, args: [ValId]) -> ValRes {
+  if args.len != 2 { #err(#typeMismatch(#testIntervalSet)) } else {
+    spec_val = args[0] else #outOfBounds -> ValId(raw: 0);
+    scrut = args[1] else #outOfBounds -> ValId(raw: 0);
+    match val_get(va, spec_val) {
+      #bytes(raw) -> match decode_spec_bytes(raw) {
+        #none -> #err(#typeMismatch(#testIntervalSet)),
+        (negated, ivs) -> {
+          in_set = match val_get(va, scrut) {
+            #int(k) -> match int_to_i64(k) { #none -> false, x -> kernel_intervals_contains(ivs, x) },
+            _ -> false,
+          };
+          (va1, v) = val_bool(va, in_set != negated);
+          #ok(va1, v)
+        },
+      },
+      _ -> #err(#typeMismatch(#testIntervalSet)),
+    }
+  }
+}
+
+/// Appends closed `i64` intervals represented by [val] (`Int`, `Range`, or `IntervalSet`) onto [out].
+collect_interval_value(
+  va: ValArena,
+  val: ValId,
+  prim: Prim,
+  out: [ClosedI64],
+) -> IvCollectRes = match val_get(va, val) {
+  #int(k) -> match int_to_i64(k) {
+    #none -> #err(#typeMismatch(prim)),
+    x -> #ok(out.push(ClosedI64(lo: x, hi: x))),
+  },
+  #intervalSet(ivs) -> #ok(out.concat(ivs)),
+  #range(r) -> if int_range_is_unbounded(r) { #err(#unboundedFamily("IntervalSet")) } else {
+    match int_range_last(r) {
+      #none -> #ok(out),
+      last -> match int_to_i64(r.start) {
+        #none -> #err(#typeMismatch(prim)),
+        lo -> match int_to_i64(last) {
+          #none -> #err(#typeMismatch(prim)),
+          hi -> if lo <= hi then #ok(out.push(ClosedI64(lo:, hi:))) else #ok(out),
+        },
+      },
+    }
+  },
+  _ -> #err(#typeMismatch(prim)),
+};
+
+/// Returns `true` when [val] is a valid `IntervalSet` item carrier (`Int`, `Range`, or `IntervalSet`).
+is_interval_item_carrier(va: ValArena, val: ValId) -> bool = match val_get(va, val) {
+  #int(_) -> true,
+  #range(_) -> true,
+  #intervalSet(_) -> true,
+  _ -> false,
+};
+
+/// Builds a canonical `Value::IntervalSet` from [items], propagating atoms with carrier validation.
+build_interval_set_from_items(va: ValArena, items: [ValId], prim: Prim, atoms: BuiltinAtoms) -> ValRes {
+  scan = loop i {
+    initial .found_atoms: [ValId] = [];
+    initial .bad = false;
+    while i < items.len && !bad;
+    v = items[i] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(va, v) {
+      found_atoms' = found_atoms.push(v);
+    } else if !is_interval_item_carrier(va, v) {
+      bad' = true;
+    };
+  };
+  if scan.bad { #err(#typeMismatch(prim)) } else if scan.found_atoms.len > 0 {
+    (va1, av) = merge_failure_atoms(va, scan.found_atoms, atoms);
+    #ok(va1, av)
+  } else {
+    built = loop i {
+      initial .res: IvCollectRes = #ok([]);
+      while i < items.len && match res { #ok(_) -> true, #err(_) -> false };
+      v = items[i] else #outOfBounds -> ValId(raw: 0);
+      res' = match res { #ok(acc) -> collect_interval_value(va, v, prim, acc), #err(e) -> #err(e) };
+    }.res;
+    match built {
+      #ok(acc) -> {
+        (va1, iv_val) = val_interval_set(va, coalesce_kernel_intervals(acc));
+        #ok(va1, iv_val)
+      },
+      #err(e) -> #err(e),
+    }
+  }
+}
+
+/// Evaluates `Prim::IntervalSetMake` on standalone [items] (accepts optional `resolve_pvec` items).
+eval_interval_set_make_items(
+  va: ValArena,
+  items: [ValId],
+  atoms: BuiltinAtoms,
+) -> ValRes = build_interval_set_from_items(va, items, #intervalSetMake, atoms);
+
+/// Evaluates `Prim::IntervalSetCount(s)` returning `K` in `O(1)`.
+eval_interval_set_count(va: ValArena, args: [ValId]) -> ValRes {
+  if args.len != 1 { #err(#typeMismatch(#intervalSetCount)) } else {
+    s = args[0] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(va, s) { #ok(va, s) } else {
+      match val_get(va, s) {
+        #intervalSet(ivs) -> {
+          (va1, v) = val_i64(va, ivs.len);
+          #ok(va1, v)
+        },
+        _ -> #err(#typeMismatch(#intervalSetCount)),
+      }
+    }
+  }
+}
+
+/// Evaluates `SetUnion`/`SetInter`/`SetDiff` when either operand is `IntervalSet` or `Range`.
+eval_interval_set_binary(va: ValArena, prim: Prim, lhs: ValId, rhs: ValId, atoms: BuiltinAtoms) -> ValRes {
+  if val_is_atom(va, lhs) || val_is_atom(va, rhs) {
+    if !val_is_atom(va, lhs) && !is_interval_item_carrier(va, lhs)
+      || !val_is_atom(va, rhs) && !is_interval_item_carrier(va, rhs) { #err(#typeMismatch(prim)) } else {
+      found0: [ValId] = [];
+      f1 = if val_is_atom(va, lhs) then found0.push(lhs) else found0;
+      f2 = if val_is_atom(va, rhs) then f1.push(rhs) else f1;
+      (va1, av) = merge_failure_atoms(va, f2, atoms);
+      #ok(va1, av)
+    }
+  } else {
+    match collect_interval_value(va, lhs, prim, []) {
+      #err(e) -> #err(e),
+      #ok(a_raw) -> match collect_interval_value(va, rhs, prim, []) {
+        #err(e) -> #err(e),
+        #ok(b_raw) -> {
+          a = coalesce_kernel_intervals(a_raw);
+          b = coalesce_kernel_intervals(b_raw);
+          out = match prim {
+            #setUnion -> kernel_intervals_union(a, b),
+            #setInter -> kernel_intervals_intersect(a, b),
+            _ -> kernel_intervals_diff(a, b),
+          };
+          (va1, iv_val) = val_interval_set(va, out);
+          #ok(va1, iv_val)
+        },
+      },
+    }
+  }
+}

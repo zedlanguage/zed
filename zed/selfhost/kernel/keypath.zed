@@ -1,0 +1,447 @@
+//! Immutable keypath provenance descriptors ([KeyStep], [KeyPath]), [FactAddr], and opaque [Origin]
+//! (`zed/selfhost/kernel/keypath.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/keypath.rs` 1-to-1: all 7 `KeyStep` variants, Widen/Repack/Truncate legal
+//! remap moves, canonical BLAKE3 digests, deterministic prefix sharding, PRNG seed derivation, `FactAddr`
+//! ordering/digests, and opaque `Origin` diagnostic formatting.
+
+import hash.digest.{Digest, digest_cmp};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import kernel.error.{KernelError};
+
+import kernel.keypath_diag.{format_value_diag};
+
+import kernel.keypath_hash.{DigestRes, hash_value_iter};
+
+import kernel.value_ord.{value_has_lazy};
+
+import kernel.value_ord_traits.{cmp_int_slice, val_cmp};
+
+import kernel.value_types.{ValArena, ValId, val_get, val_keypath};
+
+import num.error.{Ord, int_dec_str, ord_cmp_int, ord_is_eq};
+
+import span.types.{Span};
+
+/// Single semantic coordinate in a [KeyPath] (`keypath.rs::KeyStep`).
+///
+/// ## Variants
+/// - [#key]: Collection key value `k`.
+/// - [#rank]: Dense ordinal rank in `0..<n`.
+/// - [#gen]: Generation frame index `t`.
+/// - [#wave]: Hierarchical stream wave stamp `(epoch, coords)`.
+/// - [#field]: Record field label `SymId`.
+/// - [#siteRank]: Static call/site rank.
+/// - [#seqKey]: Explicit `Seq` origin key.
+type KeyStep = #key(ValId)
+  | #rank(int)
+  | #gen(int)
+  | #wave(int, [int])
+  | #field(SymId)
+  | #siteRank(int)
+  | #seqKey(int);
+
+/// Returns discriminant rank (`0..=6`) of [step].
+key_step_rank(step: KeyStep) -> int = match step {
+  #key(_) -> 0,
+  #rank(_) -> 1,
+  #gen(_) -> 2,
+  #wave(_, _) -> 3,
+  #field(_) -> 4,
+  #siteRank(_) -> 5,
+  #seqKey(_) -> 6,
+};
+
+/// Compares two [KeyStep]s in canonical total order (`Ord for KeyStep`).
+key_step_cmp(va: ValArena, a: KeyStep, b: KeyStep) -> Ord {
+  ra = key_step_rank(a);
+  rb = key_step_rank(b);
+  if ra != rb { ord_cmp_int(ra, rb) } else {
+    match (a, b) {
+      (#key(x), #key(y)) -> val_cmp(va, x, y),
+      (#rank(x), #rank(y)) -> ord_cmp_int(x, y),
+      (#gen(x), #gen(y)) -> ord_cmp_int(x, y),
+      (#wave(ea, ca), #wave(eb, cb)) -> {
+        eo = ord_cmp_int(ea, eb);
+        if !ord_is_eq(eo) then eo else cmp_int_slice(ca, cb)
+      },
+      (#field(x), #field(y)) -> ord_cmp_int(x.raw, y.raw),
+      (#siteRank(x), #siteRank(y)) -> ord_cmp_int(x, y),
+      (#seqKey(x), #seqKey(y)) -> ord_cmp_int(x, y),
+      _ -> #eq,
+    }
+  }
+}
+
+/// Returns `true` iff [a] and [b] are equal [KeyStep] coordinates.
+key_step_eq(va: ValArena, a: KeyStep, b: KeyStep) -> bool = ord_is_eq(key_step_cmp(va, a, b));
+
+/// Formats [step] as a diagnostic fragment (`keypath.rs::KeyStep::show`).
+key_step_show(va: ValArena, step: KeyStep, interner: StringInterner) -> Utf8String = match step {
+  #key(v) -> format_value_diag(va, v, interner),
+  #rank(r) -> "@" ++ int_dec_str(r),
+  #gen(t) -> "gen(" ++ int_dec_str(t) ++ ")",
+  #wave(epoch, coords) -> {
+    body = loop i {
+      initial .out = "wave(" ++ int_dec_str(epoch);
+      while i < coords.len;
+      c = coords[i] else #outOfBounds -> 0;
+      out' = out ++ "," ++ int_dec_str(c);
+    }.out;
+    body ++ ")"
+  },
+  #field(sym) -> "." ++ interner_resolve_or_empty(interner, sym),
+  #siteRank(rank) -> "site(" ++ int_dec_str(rank) ++ ")",
+  #seqKey(seq) -> "seq(" ++ int_dec_str(seq) ++ ")",
+};
+
+/// Hashes one [KeyStep] with explicit variant framing (`keypath_hash.rs::hash_key_step`).
+hash_key_step(h: Hasher, va: ValArena, step: KeyStep, interner: StringInterner) -> Hasher = match step {
+  #key(v) -> h.write_variant(0, (hh: Hasher) -> hash_value_iter(hh, va, v, interner)),
+  #rank(r) -> h.write_variant(1, (hh: Hasher) -> hh.write_u64(r)),
+  #gen(t) -> h.write_variant(2, (hh: Hasher) -> hh.write_i64(t)),
+  #wave(epoch, coords) -> h.write_variant(
+    3,
+    (hh: Hasher) -> loop i {
+      initial .cur = hh.write_u64(epoch).write_u64(coords.len);
+      while i < coords.len;
+      c = coords[i] else #outOfBounds -> 0;
+      cur' = cur.write_u64(c);
+    }.cur,
+  ),
+  #field(sym) -> h.write_variant(4, (hh: Hasher) -> hh.write_str(interner_resolve_or_empty(interner, sym))),
+  #siteRank(rank) -> h.write_variant(5, (hh: Hasher) -> hh.write_u32(rank)),
+  #seqKey(seq) -> h.write_variant(6, (hh: Hasher) -> hh.write_u64(seq)),
+};
+
+/// Immutable sequence of [KeyStep] coordinates (`keypath.rs::KeyPath`).
+struct KeyPath { steps: [KeyStep] }
+
+/// Returns the empty root keypath `[]`.
+keypath_root() -> KeyPath = KeyPath(steps: []);
+
+/// Constructs a [KeyPath] from ordered [steps].
+keypath_from_steps(steps: [KeyStep]) -> KeyPath = KeyPath(steps:);
+
+/// Constructs a [KeyPath] from [val], flattening `#keyPath` components into `#key` steps.
+keypath_from_value(va: ValArena, val: ValId) -> KeyPath = match val_get(va, val) {
+  #keyPath(parts) -> KeyPath(
+    steps: loop i {
+      initial .out: [KeyStep] = [];
+      while i < parts.len;
+      p = parts[i] else #outOfBounds -> ValId(raw: 0);
+      out' = out.push(#key(p));
+    }.out,
+  ),
+  _ -> KeyPath(steps: [#key(val)]),
+};
+
+/// Converts a keypath consisting solely of `#key` steps back into a `ValId`, or `#none`.
+keypath_to_key_value(va: ValArena, kp: KeyPath) -> (ValArena, ValId) | #none {
+  scan = loop i {
+    initial .keys: [ValId] = [];
+    initial .ok = true;
+    while i < kp.steps.len && ok;
+    step = kp.steps[i] else #outOfBounds -> #rank(0);
+    match step {
+      #key(v) -> {
+        keys' = keys.push(v);
+      },
+      _ -> {
+        ok' = false;
+      },
+    };
+  };
+  if !scan.ok { #none } else if scan.keys.len == 1 {
+    only = scan.keys[0] else #outOfBounds -> ValId(raw: 0);
+    (va, only)
+  } else { val_keypath(va, scan.keys) }
+}
+
+/// Returns the nesting depth of [kp].
+keypath_len(kp: KeyPath) -> int = kp.steps.len;
+
+/// Returns `true` when [kp] is the empty root keypath `[]`.
+keypath_is_empty(kp: KeyPath) -> bool = kp.steps.len == 0;
+
+/// Returns the innermost [KeyStep] of [kp], or `#none` if empty.
+keypath_last(kp: KeyPath) -> KeyStep | #none = if kp.steps.len == 0 { #none } else {
+  kp.steps[kp.steps.len - 1] else #outOfBounds -> #none
+};
+
+/// Returns a new [KeyPath] with [step] appended.
+keypath_child(kp: KeyPath, step: KeyStep) -> KeyPath = KeyPath(steps: kp.steps.push(step));
+
+/// Returns a new [KeyPath] concatenating [kp] followed by [suffix].
+keypath_concat(kp: KeyPath, suffix: KeyPath) -> KeyPath = KeyPath(steps: kp.steps.concat(suffix.steps));
+
+/// Returns the immediate parent keypath, or `#none` when [kp] is root.
+keypath_parent(kp: KeyPath) -> KeyPath | #none = if kp.steps.len == 0 { #none } else {
+  KeyPath(steps: kp.steps.slice(0, kp.steps.len - 1))
+};
+
+/// Returns the prefix containing at most [prefix_len] leading steps.
+keypath_prefix(kp: KeyPath, prefix_len: int) -> KeyPath {
+  keep = if prefix_len <= 0 then 0 else if prefix_len < kp.steps.len then prefix_len else kp.steps.len;
+  KeyPath(steps: kp.steps.slice(0, keep))
+}
+
+/// Returns `true` iff [kp] starts with [prefix].
+keypath_starts_with(va: ValArena, kp: KeyPath, prefix: KeyPath) -> bool = if prefix.steps.len > kp.steps.len {
+  false
+} else {
+  loop i {
+    initial .ok = true;
+    while i < prefix.steps.len && ok;
+    a = kp.steps[i] else #outOfBounds -> #rank(0);
+    b = prefix.steps[i] else #outOfBounds -> #rank(0);
+    if !key_step_eq(va, a, b) {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Strips leading [prefix] from [kp], returning the remaining suffix or `#none`.
+keypath_strip_prefix(va: ValArena, kp: KeyPath, prefix: KeyPath) -> KeyPath | #none = if keypath_starts_with(
+  va,
+  kp,
+  prefix,
+) { KeyPath(steps: kp.steps.slice(prefix.steps.len, kp.steps.len)) } else { #none };
+
+/// Legal remap **Widen**: prepends [outer] before all steps of [kp].
+keypath_widen(kp: KeyPath, outer: KeyStep) -> KeyPath = KeyPath(steps: [outer].concat(kp.steps));
+
+/// Legal remap **Repack**: permutes coordinates by strict bijection [perm], or `#none` if invalid.
+keypath_repack(kp: KeyPath, perm: [int]) -> KeyPath | #none {
+  n = kp.steps.len;
+  if perm.len != n { #none } else {
+    seen0 = for _i in 0..<n { false };
+    st = loop i {
+      initial .seen = seen0;
+      initial .steps: [KeyStep] = [];
+      initial .ok = true;
+      while i < n && ok;
+      src = perm[i] else #outOfBounds -> -1;
+      if src < 0 || src >= n || (seen[src] else #outOfBounds -> true) {
+        ok' = false;
+      } else {
+        seen' = seen.set(src, true) else #outOfBounds -> seen;
+        steps' = steps.push(kp.steps[src] else #outOfBounds -> #rank(0));
+      };
+    };
+    if st.ok then KeyPath(steps: st.steps) else #none
+  }
+}
+
+/// Legal remap **Truncate**: keeps the outer [keep_levels] coordinates.
+keypath_truncate(kp: KeyPath, keep_levels: int) -> KeyPath = keypath_prefix(kp, keep_levels);
+
+/// Compares two [KeyPath]s lexicographically (`Ord for KeyPath`).
+keypath_cmp(va: ValArena, a: KeyPath, b: KeyPath) -> Ord {
+  n = if a.steps.len < b.steps.len then a.steps.len else b.steps.len;
+  res = loop i {
+    initial .o: Ord = #eq;
+    while i < n && ord_is_eq(o);
+    sa = a.steps[i] else #outOfBounds -> #rank(0);
+    sb = b.steps[i] else #outOfBounds -> #rank(0);
+    c = key_step_cmp(va, sa, sb);
+    if !ord_is_eq(c) {
+      o' = c;
+    };
+  }.o;
+  if !ord_is_eq(res) then res else ord_cmp_int(a.steps.len, b.steps.len)
+}
+
+/// Returns `true` iff [a] and [b] are identical [KeyPath]s.
+keypath_eq(va: ValArena, a: KeyPath, b: KeyPath) -> bool = ord_is_eq(keypath_cmp(va, a, b));
+
+/// Computes the canonical BLAKE3-256 digest of [kp] (`keypath.rs::KeyPath::digest`).
+keypath_digest(va: ValArena, kp: KeyPath, interner: StringInterner) -> Digest {
+  h0 = hasher_new(#value).write_tag(0xA1).write_u64(kp.steps.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < kp.steps.len;
+    step = kp.steps[i] else #outOfBounds -> #rank(0);
+    h' = hash_key_step(h, va, step, interner);
+  }.h;
+  h1.finish
+}
+
+/// Computes the canonical digest of [kp], rejecting unmaterialized `#lazy` handles (`try_digest`).
+keypath_try_digest(va: ValArena, kp: KeyPath, interner: StringInterner) -> DigestRes {
+  has_lazy = loop i {
+    initial .hit = false;
+    while i < kp.steps.len && !hit;
+    step = kp.steps[i] else #outOfBounds -> #rank(0);
+    match step {
+      #key(v) -> {
+        hit' = value_has_lazy(va, v);
+      },
+      _ -> {
+        hit' = false;
+      },
+    };
+  }.hit;
+  if has_lazy then #err(#unboundedFamily("digest")) else #ok(keypath_digest(va, kp, interner))
+}
+
+/// Decodes the low 8 little-endian bytes of [d] as an unsigned 64-bit integer.
+digest_low_u64(d: Digest) -> int {
+  bs = d.as_bytes;
+  loop i {
+    initial .acc = 0;
+    while i < 8;
+    b = bitAnd(bs[i] else #outOfBounds -> 0, 0xFF);
+    acc' = bitOr(acc, shl(b, i * 8));
+  }.acc
+}
+
+/// Assigns a deterministic shard index in `0..<shard_count` from the leading [prefix_len] steps.
+keypath_shard_for_prefix(
+  va: ValArena,
+  kp: KeyPath,
+  prefix_len: int,
+  shard_count: int,
+  interner: StringInterner,
+) -> int = if shard_count <= 0 { 0 } else {
+  d = keypath_digest(va, keypath_prefix(kp, prefix_len), interner);
+  digest_low_u64(d) mod shard_count
+};
+
+/// Derives a schedule-independent deterministic PRNG seed from `(base_seed, kp)` (`0xA2`).
+keypath_derive_prng_seed(
+  va: ValArena,
+  kp: KeyPath,
+  base_seed: Digest,
+  interner: StringInterner,
+) -> Digest = hasher_new(#value)
+  .write_tag(0xA2)
+  .write_digest(base_seed)
+  .write_digest(keypath_digest(va, kp, interner)).finish;
+
+/// Formats [kp] in canonical diagnostic notation (`[]`, `[42, .x]`).
+keypath_show(va: ValArena, kp: KeyPath, interner: StringInterner) -> Utf8String {
+  inner = loop i {
+    initial .out = "";
+    while i < kp.steps.len;
+    step = kp.steps[i] else #outOfBounds -> #rank(0);
+    sep = if i > 0 then ", " else "";
+    out' = out ++ sep ++ key_step_show(va, step, interner);
+  }.out;
+  "[" ++ inner ++ "]"
+}
+
+/// Content-addressed fact identity pairing a static node [Digest] with a dynamic [KeyPath].
+///
+/// Mirrors `keypath.rs::FactAddr`.
+struct FactAddr { static_node_addr: Digest, dynamic_keypath: KeyPath }
+
+/// Constructs a [FactAddr] from `(static_node_addr, dynamic_keypath)`.
+fact_addr_new(static_node_addr: Digest, dynamic_keypath: KeyPath) -> FactAddr = FactAddr(
+  static_node_addr:,
+  dynamic_keypath:,
+);
+
+/// Constructs a root-level [FactAddr] with empty keypath `[]`.
+fact_addr_root(static_node_addr: Digest) -> FactAddr = FactAddr(
+  static_node_addr:,
+  dynamic_keypath: keypath_root(),
+);
+
+/// Derives a child [FactAddr] beneath the same static node at [step].
+fact_addr_child(addr: FactAddr, step: KeyStep) -> FactAddr = FactAddr(
+  static_node_addr: addr.static_node_addr,
+  dynamic_keypath: keypath_child(addr.dynamic_keypath, step),
+);
+
+/// Computes the canonical BLAKE3-256 cache digest of [addr] (`0xA3`).
+fact_addr_digest(va: ValArena, addr: FactAddr, interner: StringInterner) -> Digest = hasher_new(#value)
+  .write_tag(0xA3)
+  .write_digest(addr.static_node_addr)
+  .write_digest(keypath_digest(va, addr.dynamic_keypath, interner)).finish;
+
+/// Formats [addr] for diagnostics (`"<12-hex>@[...]"`).
+fact_addr_show(va: ValArena, addr: FactAddr, interner: StringInterner) -> Utf8String {
+  short = addr.static_node_addr.to_hex.slice(0, 12);
+  short ++ "@" ++ keypath_show(va, addr.dynamic_keypath, interner)
+}
+
+/// Compares two [FactAddr]s by `(static_node_addr, dynamic_keypath)` matching `Ord for FactAddr`.
+fact_addr_cmp(va: ValArena, a: FactAddr, b: FactAddr) -> Ord {
+  dc = digest_cmp(a.static_node_addr, b.static_node_addr);
+  if dc < 0 then #lt else if dc > 0 then #gt else keypath_cmp(va, a.dynamic_keypath, b.dynamic_keypath)
+}
+
+/// Returns `true` iff [a] and [b] are identical [FactAddr]s.
+fact_addr_eq(va: ValArena, a: FactAddr, b: FactAddr) -> bool = ord_is_eq(fact_addr_cmp(va, a, b));
+
+/// Provenance construction kind recorded inside opaque [Origin] diagnostics (`keypath.rs::OriginKind`).
+type OriginKind = #root
+  | #famEntry
+  | #mapEntry
+  | #reindexEntry
+  | #discardEntry
+  | #genFrame
+  | #foldResult
+  | #fixEntry
+  | #failureAtom;
+
+/// Returns the concise diagnostic label for [kind] (`OriginKind::label`).
+origin_kind_label(kind: OriginKind) -> Utf8String = match kind {
+  #root -> "root",
+  #famEntry -> "fam",
+  #mapEntry -> "map",
+  #reindexEntry -> "reindex",
+  #discardEntry -> "discard",
+  #genFrame -> "gen",
+  #foldResult -> "fold",
+  #fixEntry -> "fix",
+  #failureAtom -> "failure",
+};
+
+/// Monomorphic optional [KeyPath] avoiding `UnboxedScalar | HeapRc` boundary unions.
+struct OptKeyPath { valid: bool, path: KeyPath }
+
+/// Constructs an absent [OptKeyPath].
+opt_keypath_none() -> OptKeyPath = OptKeyPath(valid: false, path: keypath_root());
+
+/// Constructs a present [OptKeyPath].
+opt_keypath_some(path: KeyPath) -> OptKeyPath = OptKeyPath(valid: true, path:);
+
+/// Opaque diagnostic provenance metadata (`keypath.rs::Origin`).
+struct Origin { fact_addr: FactAddr, span: Span, source_path: OptKeyPath, kind: OriginKind }
+
+/// Constructs an opaque [Origin] diagnostic record.
+origin_new(fact_addr: FactAddr, span: Span, source_path: OptKeyPath, kind: OriginKind) -> Origin = Origin(
+  fact_addr:,
+  span:,
+  source_path:,
+  kind:,
+);
+
+/// Returns the dynamic [KeyPath] of [origin].
+origin_keypath(origin: Origin) -> KeyPath = origin.fact_addr.dynamic_keypath;
+
+/// Returns the [FactAddr] of [origin].
+origin_fact_addr(origin: Origin) -> FactAddr = origin.fact_addr;
+
+/// Returns the source [Span] of [origin].
+origin_span(origin: Origin) -> Span = origin.span;
+
+/// Returns the immediate upstream source [KeyPath], if any.
+origin_source_keypath(origin: Origin) -> OptKeyPath = origin.source_path;
+
+/// Returns the [OriginKind] of [origin].
+origin_kind(origin: Origin) -> OriginKind = origin.kind;
+
+/// Formats `v::origin.show` as a diagnostic string (`Origin::show`).
+origin_show(va: ValArena, origin: Origin, interner: StringInterner) -> Utf8String {
+  base = origin_kind_label(origin.kind) ++ ":" ++ fact_addr_show(va, origin.fact_addr, interner);
+  if origin.source_path.valid { base ++ "<-" ++ keypath_show(va, origin.source_path.path, interner) } else {
+    base
+  }
+}

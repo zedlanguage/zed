@@ -1,0 +1,441 @@
+//! Interning-order-independent canonical total ordering for kernel values (`canonical_value_cmp`) and
+//! symbol/lazy predicates.
+//!
+//! Mirrors `crates/zed-kernel/src/value_ord.rs` 1-to-1: compares `Atom` tags, `Record` field names, and
+//! `Closure` parameter/capture names by resolved UTF-8 spelling via `StringInterner` iteratively.
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+
+import kernel.error.{OptInterner, opt_interner_some};
+
+import kernel.value_ord_traits.{cmp_bool, cmp_int_slice, cmp_interval_slice, cmp_str, val_cmp};
+
+import kernel.value_types.{
+  FamilyEntry,
+  RecordEntry,
+  ValArena,
+  ValId,
+  int_range_cmp,
+  val_get,
+  val_node_rank,
+  val_variant_rank,
+};
+
+import num.error.{Ord, ord_cmp_int, ord_is_eq, ord_is_gt, ord_is_lt};
+
+import num.float.{canon_f64_cmp};
+
+import num.int.{int_cmp};
+
+import num.rat.{rat_cmp};
+
+/// Named record/capture entry resolved to its UTF-8 string for interner-independent sorting.
+///
+/// ## Fields
+/// - [name]: Resolved UTF-8 spelling of the symbol.
+/// - [val]: Associated value handle.
+struct NamedVal { name: Utf8String, val: ValId }
+
+/// Iterative work item for [canonical_value_cmp].
+type CanonCmpWork = #val(ValId, ValId) | #str(Utf8String, Utf8String) | #ord(Ord);
+
+/// Merges two adjacent sorted [NamedVal] runs ascending by UTF-8 `name`.
+merge_named_run(cur: [NamedVal], lo: int, mid: int, hi: int, out: [NamedVal]) -> [NamedVal] {
+  d = NamedVal(name: "", val: ValId(raw: 0));
+  loop {
+    initial l = lo;
+    initial r = mid;
+    initial .acc = out;
+    while l < mid || r < hi;
+    if l < mid && (r >= hi || (cur[l] else #outOfBounds -> d).name <= (cur[r] else #outOfBounds -> d).name) {
+      acc' = acc.push(cur[l] else #outOfBounds -> d);
+      l' = l + 1;
+    } else {
+      acc' = acc.push(cur[r] else #outOfBounds -> d);
+      r' = r + 1;
+    };
+  }.acc
+}
+
+/// Sorts [RecordEntry] items by resolved UTF-8 symbol name in `O(n log n)` iterative time.
+sort_named_entries(entries: [RecordEntry], interner: StringInterner) -> [NamedVal] {
+  d = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+  raw = loop i {
+    initial .out: [NamedVal] = [];
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> d;
+    out' = out.push(NamedVal(name: interner_resolve_or_empty(interner, e.key), val: e.val));
+  }.out;
+  n = raw.len;
+  if n <= 1 { raw } else {
+    loop {
+      initial .cur = raw;
+      initial width = 1;
+      while width < n;
+      next_arr = loop {
+        initial pos = 0;
+        initial .out: [NamedVal] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        out' = merge_named_run(cur, pos, mid, end, out);
+        pos' = end;
+      }.out;
+      cur' = next_arr;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Returns `true` if [val] contains any `SymId`-bearing variant (`Atom`, `Record`, or `Closure`).
+///
+/// Mirrors `value_ord.rs::value_has_symbol`.
+///
+/// ## Params
+/// - [va]: Active value arena.
+/// - [val]: Root value handle.
+///
+/// ## Returns
+/// `true` iff any reachable node carries a `SymId`.
+value_has_symbol(va: ValArena, val: ValId) -> bool {
+  empty_v: [ValId] = [];
+  loop {
+    initial .stack: [ValId] = [val];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (rest, cur) = stack.pop() else #empty -> (empty_v, ValId(raw: 0));
+    match val_get(va, cur) {
+      #atom(_, _) -> {
+        stack' = rest;
+        found' = true;
+      },
+      #record(_) -> {
+        stack' = rest;
+        found' = true;
+      },
+      #closure(_) -> {
+        stack' = rest;
+        found' = true;
+      },
+      #tuple(xs) -> {
+        stack' = rest.concat(xs);
+      },
+      #keyPath(xs) -> {
+        stack' = rest.concat(xs);
+      },
+      #family(entries) -> {
+        stack' = loop i {
+          initial .s = rest;
+          while i < entries.len;
+          e = entries[i] else #outOfBounds -> FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+          s' = s.push(e.key).push(e.val);
+        }.s;
+      },
+      _ -> {
+        stack' = rest;
+      },
+    };
+  }.found
+}
+
+/// Returns `true` if any key of sorted [entries] contains a `SymId`.
+///
+/// Mirrors `value_ord.rs::map_has_symbol_key` including its `O(1)` fast path when the maximum key has variant
+/// rank `< 7`.
+///
+/// ## Params
+/// - [va]: Active value arena.
+/// - [entries]: Sorted family entries.
+///
+/// ## Returns
+/// `true` iff any key contains a symbol.
+map_has_symbol_key(va: ValArena, entries: [FamilyEntry]) -> bool {
+  if entries.len == 0 { false } else {
+    d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    last_k = (entries[entries.len - 1] else #outOfBounds -> d).key;
+    if val_variant_rank(va, last_k) < 7 { false } else {
+      loop i {
+        initial .hit = false;
+        while i < entries.len && !hit;
+        e = entries[i] else #outOfBounds -> d;
+        if value_has_symbol(va, e.key) {
+          hit' = true;
+        };
+      }.hit
+    }
+  }
+}
+
+/// Iteratively checks whether [val] contains any nested `#lazy` handle.
+///
+/// Mirrors `value_ord.rs::value_has_lazy`.
+///
+/// ## Params
+/// - [va]: Active value arena.
+/// - [val]: Root value handle.
+///
+/// ## Returns
+/// `true` iff any reachable value is `#lazy`.
+value_has_lazy(va: ValArena, val: ValId) -> bool {
+  empty_v: [ValId] = [];
+  loop {
+    initial .stack: [ValId] = [val];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (rest, cur) = stack.pop() else #empty -> (empty_v, ValId(raw: 0));
+    match val_get(va, cur) {
+      #lazy(_) -> {
+        stack' = rest;
+        found' = true;
+      },
+      #tuple(xs) -> {
+        stack' = rest.concat(xs);
+      },
+      #keyPath(xs) -> {
+        stack' = rest.concat(xs);
+      },
+      #atom(_, payload) -> {
+        stack' = rest.concat(payload);
+      },
+      #record(fs) -> {
+        stack' = loop i {
+          initial .s = rest;
+          while i < fs.len;
+          e = fs[i] else #outOfBounds -> RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+          s' = s.push(e.val);
+        }.s;
+      },
+      #family(entries) -> {
+        stack' = loop i {
+          initial .s = rest;
+          while i < entries.len;
+          e = entries[i] else #outOfBounds -> FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+          s' = s.push(e.key).push(e.val);
+        }.s;
+      },
+      _ -> {
+        stack' = rest;
+      },
+    };
+  }.found
+}
+
+/// Returns `true` if any key or value in [entries] contains a nested `#lazy`.
+///
+/// Mirrors `value_ord.rs::map_has_lazy`.
+map_has_lazy(va: ValArena, entries: [FamilyEntry]) -> bool = loop i {
+  initial .hit = false;
+  while i < entries.len && !hit;
+  e = entries[i] else #outOfBounds -> FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  if value_has_lazy(va, e.key) || value_has_lazy(va, e.val) {
+    hit' = true;
+  };
+}.hit;
+
+/// Pushes reversed slice comparison items onto [stack].
+push_canon_slice(xs: [ValId], ys: [ValId], stack: [CanonCmpWork]) -> [CanonCmpWork] {
+  s0 = stack.push(#ord(ord_cmp_int(xs.len, ys.len)));
+  n = if xs.len < ys.len then xs.len else ys.len;
+  loop i {
+    initial .st = s0;
+    while i < n;
+    idx = n - 1 - i;
+    vx = xs[idx] else #outOfBounds -> ValId(raw: 0);
+    vy = ys[idx] else #outOfBounds -> ValId(raw: 0);
+    st' = st.push(#val(vx, vy));
+  }.st
+}
+
+/// Pushes reversed resolved-symbol map comparison items onto [stack].
+push_canon_sym_map(
+  xs: [RecordEntry],
+  ys: [RecordEntry],
+  interner: StringInterner,
+  stack: [CanonCmpWork],
+) -> [CanonCmpWork] {
+  sx = sort_named_entries(xs, interner);
+  sy = sort_named_entries(ys, interner);
+  s0 = stack.push(#ord(ord_cmp_int(sx.len, sy.len)));
+  n = if sx.len < sy.len then sx.len else sy.len;
+  d = NamedVal(name: "", val: ValId(raw: 0));
+  loop i {
+    initial .st = s0;
+    while i < n;
+    idx = n - 1 - i;
+    ex = sx[idx] else #outOfBounds -> d;
+    ey = sy[idx] else #outOfBounds -> d;
+    st' = st.push(#val(ex.val, ey.val)).push(#str(ex.name, ey.name));
+  }.st
+}
+
+/// Compares two [ValId]s under interner-independent canonical order (iterative).
+///
+/// Mirrors `value_ord.rs::canonical_value_cmp`.
+///
+/// ## Params
+/// - [va]: Active value arena.
+/// - [lhs]: Left value handle.
+/// - [rhs]: Right value handle.
+/// - [interner]: String interner resolving `SymId` spellings.
+///
+/// ## Returns
+/// Canonical [Ord] independent of symbol interning order.
+canonical_value_cmp(va: ValArena, lhs: ValId, rhs: ValId, interner: StringInterner) -> Ord {
+  empty_c: [CanonCmpWork] = [];
+  loop {
+    initial .stack: [CanonCmpWork] = [#val(lhs, rhs)];
+    initial .ord: Ord = #eq;
+    while stack.len > 0 && ord_is_eq(ord);
+    (rest, item) = stack.pop() else #empty -> (empty_c, #ord(#eq));
+    match item {
+      #ord(o) -> {
+        stack' = rest;
+        ord' = o;
+      },
+      #str(sa, sb) -> {
+        stack' = rest;
+        ord' = cmp_str(sa, sb);
+      },
+      #val(a_id, b_id) -> {
+        (o, next_st) = canon_cmp_step(va, a_id, b_id, interner, rest);
+        stack' = next_st;
+        ord' = o;
+      },
+    };
+  }.ord
+}
+
+/// Performs one canonical comparison step between [a_id] and [b_id].
+canon_cmp_step(va: ValArena, a_id: ValId, b_id: ValId, interner: StringInterner, stack: [CanonCmpWork]) -> (
+  Ord,
+  [CanonCmpWork],
+) {
+  a = val_get(va, a_id);
+  b = val_get(va, b_id);
+  ra = val_node_rank(a);
+  rb = val_node_rank(b);
+  if ra != rb { (ord_cmp_int(ra, rb), stack) } else {
+    match (a, b) {
+      (#unit, #unit) -> (#eq, stack),
+      (#unboundKey, #unboundKey) -> (#eq, stack),
+      (#bool(x), #bool(y)) -> (cmp_bool(x, y), stack),
+      (#int(x), #int(y)) -> (int_cmp(x, y), stack),
+      (#rat(x), #rat(y)) -> (rat_cmp(x, y), stack),
+      (#f64(x), #f64(y)) -> (canon_f64_cmp(x, y), stack),
+      (#str(x), #str(y)) -> (cmp_str(x, y), stack),
+      (#bytes(x), #bytes(y)) -> (cmp_int_slice(x, y), stack),
+      (#range(x), #range(y)) -> (int_range_cmp(x, y), stack),
+      (#intervalSet(x), #intervalSet(y)) -> (cmp_interval_slice(x, y), stack),
+      (#lazy(x), #lazy(y)) -> (ord_cmp_int(x.raw, y.raw), stack),
+      (#atom(nx, px), #atom(ny, py)) -> {
+        no = cmp_str(interner_resolve_or_empty(interner, nx), interner_resolve_or_empty(interner, ny));
+        if !ord_is_eq(no) then (no, stack) else (#eq, push_canon_slice(px, py, stack))
+      },
+      (#tuple(xs), #tuple(ys)) -> (#eq, push_canon_slice(xs, ys, stack)),
+      (#keyPath(xs), #keyPath(ys)) -> (#eq, push_canon_slice(xs, ys, stack)),
+      (#record(xs), #record(ys)) -> (#eq, push_canon_sym_map(xs, ys, interner, stack)),
+      (#family(xs), #family(ys)) -> {
+        ex = if map_has_symbol_key(va, xs) then canonical_sorted_entries(va, xs, interner) else xs;
+        ey = if map_has_symbol_key(va, ys) then canonical_sorted_entries(va, ys, interner) else ys;
+        s0 = stack.push(#ord(ord_cmp_int(ex.len, ey.len)));
+        n = if ex.len < ey.len then ex.len else ey.len;
+        d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+        s1 = loop i {
+          initial .st = s0;
+          while i < n;
+          idx = n - 1 - i;
+          px = ex[idx] else #outOfBounds -> d;
+          py = ey[idx] else #outOfBounds -> d;
+          st' = st.push(#val(px.val, py.val)).push(#val(px.key, py.key));
+        }.st;
+        (#eq, s1)
+      },
+      (#closure(cx), #closure(cy)) -> {
+        s0 = stack.push(#ord(ord_cmp_int(cx.body.raw, cy.body.raw)));
+        s1 = push_canon_sym_map(cx.captures, cy.captures, interner, s0);
+        s2 = s1.push(#ord(ord_cmp_int(cx.params.len, cy.params.len)));
+        n = if cx.params.len < cy.params.len then cx.params.len else cy.params.len;
+        s3 = loop i {
+          initial .st = s2;
+          while i < n;
+          idx = n - 1 - i;
+          px = cx.params[idx] else #outOfBounds -> SymId(raw: 0);
+          py = cy.params[idx] else #outOfBounds -> SymId(raw: 0);
+          st' = st.push(
+            #str(interner_resolve_or_empty(interner, px), interner_resolve_or_empty(interner, py)),
+          );
+        }.st;
+        (#eq, s3)
+      },
+      _ -> (#eq, stack),
+    }
+  }
+}
+
+/// Compares two keys with optional interner (`canonical_value_cmp` if present, else `val_cmp`).
+cmp_keys_opt(va: ValArena, a: ValId, b: ValId, interner: OptInterner) -> Ord = if interner.has {
+  canonical_value_cmp(va, a, b, interner.it)
+} else { val_cmp(va, a, b) };
+
+/// Merges two adjacent sorted [FamilyEntry] runs under optional [interner].
+merge_canon_fam_run(
+  va: ValArena,
+  cur: [FamilyEntry],
+  lo: int,
+  mid: int,
+  hi: int,
+  interner: OptInterner,
+  out: [FamilyEntry],
+) -> [FamilyEntry] {
+  d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  loop {
+    initial l = lo;
+    initial r = mid;
+    initial .acc = out;
+    while l < mid || r < hi;
+    take_left = if l >= mid { false } else if r >= hi { true } else {
+      !ord_is_gt(
+        cmp_keys_opt(va, (cur[l] else #outOfBounds -> d).key, (cur[r] else #outOfBounds -> d).key, interner),
+      )
+    };
+    if take_left {
+      acc' = acc.push(cur[l] else #outOfBounds -> d);
+      l' = l + 1;
+    } else {
+      acc' = acc.push(cur[r] else #outOfBounds -> d);
+      r' = r + 1;
+    };
+  }.acc
+}
+
+/// Sorts [entries] in canonical ascending key order in `O(n log n)` iterative time.
+///
+/// Mirrors `value_ord.rs::canonical_sorted_entries`.
+canonical_sorted_entries(
+  va: ValArena,
+  entries: [FamilyEntry],
+  interner: StringInterner,
+) -> [FamilyEntry] = sort_family_entries(va, entries, opt_interner_some(interner));
+
+/// Sorts [entries] stably by key under optional [interner].
+sort_family_entries(va: ValArena, entries: [FamilyEntry], interner: OptInterner) -> [FamilyEntry] {
+  n = entries.len;
+  if n <= 1 { entries } else {
+    loop {
+      initial .cur = entries;
+      initial width = 1;
+      while width < n;
+      next_arr = loop {
+        initial pos = 0;
+        initial .out: [FamilyEntry] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        out' = merge_canon_fam_run(va, cur, pos, mid, end, interner, out);
+        pos' = end;
+      }.out;
+      cur' = next_arr;
+      width' = width * 2;
+    }.cur
+  }
+}

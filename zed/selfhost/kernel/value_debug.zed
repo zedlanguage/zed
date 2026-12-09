@@ -1,0 +1,424 @@
+//! Iterative explicit-worklist `Debug` formatter for kernel values and closures
+//! (`zed/selfhost/kernel/value_debug.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/value_debug.rs` 1-to-1 in both compact (`alt = false`, `{:?}`) and pretty
+//! alternate (`alt = true`, `{:#?}`) modes with zero native recursion.
+
+import intern.interner.{SymId};
+
+import kernel.value_types.{ClosedI64, Closure, FamilyEntry, IntRange, RecordEntry, ValArena, ValId, val_get};
+
+import num.error.{int_dec_str};
+
+import num.float.{CanonF64};
+
+import num.float.display.{canon_f64_to_string};
+
+import num.int.{Int, int_to_string};
+
+import num.rat.{Rat, rat_den, rat_num};
+
+/// Returns `levels * 4` ASCII space characters for pretty-debug indentation.
+indent_spaces(levels: int) -> Utf8String = loop i {
+  initial .out = "";
+  while i < levels;
+  out' = out ++ "    ";
+}.out;
+
+/// Formats a Rust-style quoted string literal escaping control bytes, backslash, and quotes.
+debug_escape_str(s: Utf8String) -> Utf8String {
+  n = s.len;
+  body = loop i {
+    initial .out = "";
+    while i < n;
+    ch = s.char_at(i) else #outOfBounds -> "";
+    esc = if ch == "\\" { "\\\\" } else if ch == "\"" { "\\\"" } else if ch == "\n" { "\\n" } else if ch
+      == "\r" { "\\r" } else if ch == "\t" { "\\t" } else { ch };
+    out' = out ++ esc;
+  }.out;
+  "\"" ++ body ++ "\""
+}
+
+/// Formats an [Int] in compact or alternate Rust `Debug` style (`Int(Small(n))` / `Int(Big(...))`).
+debug_int_leaf(n: Int, alt: bool, indent: int) -> Utf8String = match n.repr {
+  #small(v) -> if !alt { "Int(Small(" ++ int_dec_str(v) ++ "))" } else {
+    i1 = indent_spaces(indent + 1);
+    i2 = indent_spaces(indent + 2);
+    i0 = indent_spaces(indent);
+    "Int(\n" ++ i1 ++ "Small(\n" ++ i2 ++ int_dec_str(v) ++ ",\n" ++ i1 ++ "),\n" ++ i0 ++ ")"
+  },
+  #big(_, _) -> if !alt { "Int(Big(" ++ int_to_string(n) ++ "))" } else {
+    i1 = indent_spaces(indent + 1);
+    i2 = indent_spaces(indent + 2);
+    i0 = indent_spaces(indent);
+    "Int(\n" ++ i1 ++ "Big(\n" ++ i2 ++ int_to_string(n) ++ ",\n" ++ i1 ++ "),\n" ++ i0 ++ ")"
+  },
+};
+
+/// Formats a [Rat] leaf in compact or alternate Rust `Debug` style.
+debug_rat_leaf(r: Rat, alt: bool, indent: int) -> Utf8String {
+  ns = debug_int_leaf(rat_num(r), alt, indent + 1);
+  ds = debug_int_leaf(rat_den(r), alt, indent + 1);
+  if !alt { "Rat { num: " ++ ns ++ ", den: " ++ ds ++ " }" } else {
+    i1 = indent_spaces(indent + 1);
+    i0 = indent_spaces(indent);
+    "Rat {\n" ++ i1 ++ "num: " ++ ns ++ ",\n" ++ i1 ++ "den: " ++ ds ++ ",\n" ++ i0 ++ "}"
+  }
+}
+
+/// Formats a [CanonF64] leaf in compact or alternate Rust `Debug` style.
+debug_f64_leaf(x: CanonF64, alt: bool, indent: int) -> Utf8String {
+  s = canon_f64_to_string(x);
+  if !alt { "CanonF64(" ++ s ++ ")" } else {
+    i1 = indent_spaces(indent + 1);
+    i0 = indent_spaces(indent);
+    "CanonF64(\n" ++ i1 ++ s ++ ",\n" ++ i0 ++ ")"
+  }
+}
+
+/// Formats a byte list `[int]` in Rust `Debug` style.
+debug_bytes_leaf(bs: [int], alt: bool, indent: int) -> Utf8String {
+  if bs.len == 0 { "[]" } else if !alt {
+    inner = loop i {
+      initial .out = "";
+      while i < bs.len;
+      b = bs[i] else #outOfBounds -> 0;
+      sep = if i > 0 then ", " else "";
+      out' = out ++ sep ++ int_dec_str(b);
+    }.out;
+    "[" ++ inner ++ "]"
+  } else {
+    i1 = indent_spaces(indent + 1);
+    i0 = indent_spaces(indent);
+    inner = loop i {
+      initial .out = "";
+      while i < bs.len;
+      b = bs[i] else #outOfBounds -> 0;
+      out' = out ++ i1 ++ int_dec_str(b) ++ ",\n";
+    }.out;
+    "[\n" ++ inner ++ i0 ++ "]"
+  }
+}
+
+/// Formats an [IntRange] leaf in compact or alternate Rust `Debug` style.
+debug_range_leaf(r: IntRange, alt: bool, indent: int) -> Utf8String {
+  inc = if r.inclusive then "true" else "false";
+  if !alt {
+    es = match r.end { #none -> "None", e -> "Some(" ++ debug_int_leaf(e, false, 0) ++ ")" };
+    "IntRange { start: "
+      ++ debug_int_leaf(r.start, false, 0)
+      ++ ", end: "
+      ++ es
+      ++ ", inclusive: "
+      ++ inc
+      ++ " }"
+  } else {
+    i1 = indent_spaces(indent + 1);
+    i2 = indent_spaces(indent + 2);
+    i0 = indent_spaces(indent);
+    ss = debug_int_leaf(r.start, true, indent + 1);
+    es = match r.end {
+      #none -> "None",
+      e -> "Some(\n" ++ i2 ++ debug_int_leaf(e, true, indent + 2) ++ ",\n" ++ i1 ++ ")",
+    };
+    "IntRange {\n"
+      ++ i1
+      ++ "start: "
+      ++ ss
+      ++ ",\n"
+      ++ i1
+      ++ "end: "
+      ++ es
+      ++ ",\n"
+      ++ i1
+      ++ "inclusive: "
+      ++ inc
+      ++ ",\n"
+      ++ i0
+      ++ "}"
+  }
+}
+
+/// Formats an interval-set `[ClosedI64]` leaf in compact or alternate Rust `Debug` style.
+debug_ivs_leaf(ivs: [ClosedI64], alt: bool, indent: int) -> Utf8String {
+  d = ClosedI64(lo: 0, hi: 0);
+  if ivs.len == 0 { "[]" } else if !alt {
+    inner = loop i {
+      initial .out = "";
+      while i < ivs.len;
+      iv = ivs[i] else #outOfBounds -> d;
+      sep = if i > 0 then ", " else "";
+      out' = out ++ sep ++ "(" ++ int_dec_str(iv.lo) ++ ", " ++ int_dec_str(iv.hi) ++ ")";
+    }.out;
+    "[" ++ inner ++ "]"
+  } else {
+    i1 = indent_spaces(indent + 1);
+    i2 = indent_spaces(indent + 2);
+    i0 = indent_spaces(indent);
+    inner = loop i {
+      initial .out = "";
+      while i < ivs.len;
+      iv = ivs[i] else #outOfBounds -> d;
+      out' = out
+        ++ i1
+        ++ "(\n"
+        ++ i2
+        ++ int_dec_str(iv.lo)
+        ++ ",\n"
+        ++ i2
+        ++ int_dec_str(iv.hi)
+        ++ ",\n"
+        ++ i1
+        ++ "),\n";
+    }.out;
+    "[\n" ++ inner ++ i0 ++ "]"
+  }
+}
+
+/// Formats a `SymId` or `TermId` or `FamilyId` tuple struct leaf.
+debug_id_leaf(name: Utf8String, raw: int, alt: bool, indent: int) -> Utf8String = if !alt {
+  name ++ "(" ++ int_dec_str(raw) ++ ")"
+} else {
+  i1 = indent_spaces(indent + 1);
+  i0 = indent_spaces(indent);
+  name ++ "(\n" ++ i1 ++ int_dec_str(raw) ++ ",\n" ++ i0 ++ ")"
+};
+
+/// Formats a `[SymId]` list for `Closure.params`.
+debug_syms_leaf(syms: [SymId], alt: bool, indent: int) -> Utf8String {
+  if syms.len == 0 { "[]" } else if !alt {
+    inner = loop i {
+      initial .out = "";
+      while i < syms.len;
+      s = syms[i] else #outOfBounds -> SymId(raw: 0);
+      sep = if i > 0 then ", " else "";
+      out' = out ++ sep ++ "SymId(" ++ int_dec_str(s.raw) ++ ")";
+    }.out;
+    "[" ++ inner ++ "]"
+  } else {
+    i1 = indent_spaces(indent + 1);
+    i0 = indent_spaces(indent);
+    inner = loop i {
+      initial .out = "";
+      while i < syms.len;
+      s = syms[i] else #outOfBounds -> SymId(raw: 0);
+      out' = out ++ i1 ++ debug_id_leaf("SymId", s.raw, true, indent + 1) ++ ",\n";
+    }.out;
+    "[\n" ++ inner ++ i0 ++ "]"
+  }
+}
+
+/// Wraps a leaf text string in a named single-field enum tuple variant (`Name(leaf)`).
+fmt_leaf_tuple(name: Utf8String, leaf: Utf8String, indent: int, alt: bool) -> Utf8String = if !alt {
+  name ++ "(" ++ leaf ++ ")"
+} else {
+  i1 = indent_spaces(indent + 1);
+  i0 = indent_spaces(indent);
+  name ++ "(\n" ++ i1 ++ leaf ++ ",\n" ++ i0 ++ ")"
+};
+
+/// Explicit worklist operation mirroring `value_debug.rs::DebugOp`.
+type DebugOp = #val(ValId)
+  | #closure(Closure)
+  | #sym(SymId)
+  | #list([ValId], int, bool)
+  | #symMap([RecordEntry], int, bool)
+  | #valMap([FamilyEntry], int, bool)
+  | #str(Utf8String)
+  | #dedent
+  | #newlineIndent;
+
+/// Pushes a container enum tuple header (`Name(` ... `)`) onto [stack].
+push_container_tuple(
+  out: Utf8String,
+  stack: [DebugOp],
+  name: Utf8String,
+  inner: DebugOp,
+  indent: int,
+  alt: bool,
+) -> (Utf8String, [DebugOp], int) = if !alt {
+  (out ++ name ++ "(", stack.push(#str(")")).push(inner), indent)
+} else {
+  next_i = indent + 1;
+  o1 = out ++ name ++ "(\n" ++ indent_spaces(next_i);
+  s1 = stack.push(#str(")")).push(#newlineIndent).push(#dedent).push(#str(",")).push(inner);
+  (o1, s1, next_i)
+};
+
+/// Executes one `#val` step of the debug worklist.
+step_debug_val(va: ValArena, vid: ValId, out: Utf8String, stack: [DebugOp], indent: int, alt: bool) -> (
+  Utf8String,
+  [DebugOp],
+  int,
+) {
+  inner_i = if alt then indent + 1 else indent;
+  match val_get(va, vid) {
+    #unit -> (out ++ "Unit", stack, indent),
+    #unboundKey -> (out ++ "UnboundKey", stack, indent),
+    #bool(b) -> (out ++ fmt_leaf_tuple("Bool", if b then "true" else "false", indent, alt), stack, indent),
+    #int(n) -> (out ++ fmt_leaf_tuple("Int", debug_int_leaf(n, alt, inner_i), indent, alt), stack, indent),
+    #rat(r) -> (out ++ fmt_leaf_tuple("Rat", debug_rat_leaf(r, alt, inner_i), indent, alt), stack, indent),
+    #f64(x) -> (out ++ fmt_leaf_tuple("F64", debug_f64_leaf(x, alt, inner_i), indent, alt), stack, indent),
+    #str(s) -> (out ++ fmt_leaf_tuple("Str", debug_escape_str(s), indent, alt), stack, indent),
+    #bytes(bs) -> (
+      out ++ fmt_leaf_tuple("Bytes", debug_bytes_leaf(bs, alt, inner_i), indent, alt),
+      stack,
+      indent,
+    ),
+    #range(r) -> (
+      out ++ fmt_leaf_tuple("Range", debug_range_leaf(r, alt, inner_i), indent, alt),
+      stack,
+      indent,
+    ),
+    #intervalSet(ivs) -> (
+      out ++ fmt_leaf_tuple("IntervalSet", debug_ivs_leaf(ivs, alt, inner_i), indent, alt),
+      stack,
+      indent,
+    ),
+    #lazy(fid) -> (
+      out ++ fmt_leaf_tuple("Lazy", debug_id_leaf("FamilyId", fid.raw, alt, inner_i), indent, alt),
+      stack,
+      indent,
+    ),
+    #atom(name, payload) -> if !alt {
+      o1 = out ++ "Atom { name: SymId(" ++ int_dec_str(name.raw) ++ "), payload: ";
+      (o1, stack.push(#str(" }")).push(#list(payload, 0, true)), indent)
+    } else {
+      ni = indent + 1;
+      sp = indent_spaces(ni);
+      o1 = out
+        ++ "Atom {\n"
+        ++ sp
+        ++ "name: "
+        ++ debug_id_leaf("SymId", name.raw, true, ni)
+        ++ ",\n"
+        ++ sp
+        ++ "payload: ";
+      s1 = stack
+        .push(#str("}"))
+        .push(#newlineIndent)
+        .push(#dedent)
+        .push(#str(","))
+        .push(#list(payload, 0, true));
+      (o1, s1, ni)
+    },
+    #tuple(xs) -> push_container_tuple(out, stack, "Tuple", #list(xs, 0, true), indent, alt),
+    #keyPath(xs) -> push_container_tuple(out, stack, "KeyPath", #list(xs, 0, true), indent, alt),
+    #record(fs) -> push_container_tuple(out, stack, "Record", #symMap(fs, 0, true), indent, alt),
+    #family(es) -> push_container_tuple(out, stack, "Family", #valMap(es, 0, true), indent, alt),
+    #closure(cl) -> push_container_tuple(out, stack, "Closure", #closure(cl), indent, alt),
+  }
+}
+
+/// Executes one `#closure` step of the debug worklist.
+step_debug_closure(cl: Closure, out: Utf8String, stack: [DebugOp], indent: int, alt: bool) -> (
+  Utf8String,
+  [DebugOp],
+  int,
+) = if !alt {
+  o1 = out
+    ++ "Closure { params: "
+    ++ debug_syms_leaf(cl.params, false, 0)
+    ++ ", body: TermId("
+    ++ int_dec_str(cl.body.raw)
+    ++ "), captures: ";
+  (o1, stack.push(#str(" }")).push(#symMap(cl.captures, 0, true)), indent)
+} else {
+  ni = indent + 1;
+  sp = indent_spaces(ni);
+  o1 = out
+    ++ "Closure {\n"
+    ++ sp
+    ++ "params: "
+    ++ debug_syms_leaf(cl.params, true, ni)
+    ++ ",\n"
+    ++ sp
+    ++ "body: "
+    ++ debug_id_leaf("TermId", cl.body.raw, true, ni)
+    ++ ",\n"
+    ++ sp
+    ++ "captures: ";
+  s1 = stack
+    .push(#str("}"))
+    .push(#newlineIndent)
+    .push(#dedent)
+    .push(#str(","))
+    .push(#symMap(cl.captures, 0, true));
+  (o1, s1, ni)
+};
+
+/// Appends opening/separator punctuation for lists and maps.
+coll_sep(out: Utf8String, indent: int, alt: bool, open: Utf8String, first: bool) -> (
+  Utf8String,
+  int,
+) = if first {
+  if alt { (out ++ open ++ "\n" ++ indent_spaces(indent + 1), indent + 1) } else { (out ++ open, indent) }
+} else if alt { (out ++ ",\n" ++ indent_spaces(indent), indent) } else { (out ++ ", ", indent) };
+
+/// Appends closing punctuation for non-empty lists and maps.
+coll_close(out: Utf8String, indent: int, alt: bool, close: Utf8String) -> (Utf8String, int) = if alt {
+  ni = if indent > 0 then indent - 1 else 0;
+  (out ++ ",\n" ++ indent_spaces(ni) ++ close, ni)
+} else { (out ++ close, indent) };
+
+/// Processes one [DebugOp] step, returning updated `(out, stack, indent)`.
+step_debug_op(va: ValArena, op: DebugOp, out: Utf8String, rest: [DebugOp], indent: int, alt: bool) -> (
+  Utf8String,
+  [DebugOp],
+  int,
+) = match op {
+  #val(v) -> step_debug_val(va, v, out, rest, indent, alt),
+  #closure(cl) -> step_debug_closure(cl, out, rest, indent, alt),
+  #sym(s) -> (out ++ debug_id_leaf("SymId", s.raw, alt, indent), rest, indent),
+  #list(xs, idx, first) -> if idx < xs.len {
+    (o1, i1) = coll_sep(out, indent, alt, "[", first);
+    v = xs[idx] else #outOfBounds -> ValId(raw: 0);
+    (o1, rest.push(#list(xs, idx + 1, false)).push(#val(v)), i1)
+  } else if first { (out ++ "[]", rest, indent) } else {
+    (o1, i1) = coll_close(out, indent, alt, "]");
+    (o1, rest, i1)
+  },
+  #symMap(fs, idx, first) -> if idx < fs.len {
+    (o1, i1) = coll_sep(out, indent, alt, "{", first);
+    e = fs[idx] else #outOfBounds -> RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+    s1 = rest.push(#symMap(fs, idx + 1, false)).push(#val(e.val)).push(#str(": ")).push(#sym(e.key));
+    (o1, s1, i1)
+  } else if first { (out ++ "{}", rest, indent) } else {
+    (o1, i1) = coll_close(out, indent, alt, "}");
+    (o1, rest, i1)
+  },
+  #valMap(es, idx, first) -> if idx < es.len {
+    (o1, i1) = coll_sep(out, indent, alt, "{", first);
+    e = es[idx] else #outOfBounds -> FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    s1 = rest.push(#valMap(es, idx + 1, false)).push(#val(e.val)).push(#str(": ")).push(#val(e.key));
+    (o1, s1, i1)
+  } else if first { (out ++ "{}", rest, indent) } else {
+    (o1, i1) = coll_close(out, indent, alt, "}");
+    (o1, rest, i1)
+  },
+  #str(s) -> (out ++ s, rest, indent),
+  #dedent -> (out, rest, if indent > 0 then indent - 1 else 0),
+  #newlineIndent -> (out ++ "\n" ++ indent_spaces(indent), rest, indent),
+};
+
+/// Runs the iterative debug worklist from [root_op].
+run_debug_worklist(va: ValArena, root_op: DebugOp, alt: bool) -> Utf8String {
+  empty_op: [DebugOp] = [];
+  loop {
+    initial .out = "";
+    initial .indent = 0;
+    initial .stack: [DebugOp] = [root_op];
+    while stack.len > 0;
+    (rest, op) = stack.pop() else #empty -> (empty_op, #str(""));
+    (o1, s1, i1) = step_debug_op(va, op, out, rest, indent, alt);
+    out' = o1;
+    stack' = s1;
+    indent' = i1;
+  }.out
+}
+
+/// Formats [root] in Rust `Debug` style (`alt = false` for `{:?}`, `alt = true` for `{:#?}`).
+val_debug(va: ValArena, root: ValId, alt: bool) -> Utf8String = run_debug_worklist(va, #val(root), alt);
+
+/// Formats [cl] in Rust `Debug` style (`alt = false` for `{:?}`, `alt = true` for `{:#?}`).
+closure_debug(va: ValArena, cl: Closure, alt: bool) -> Utf8String = run_debug_worklist(va, #closure(cl), alt);

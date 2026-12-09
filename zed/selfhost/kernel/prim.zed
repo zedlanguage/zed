@@ -1,0 +1,396 @@
+//! Scalar primitive evaluation (`eval_prim_scalar`) across all 26 scalar primitives
+//! (`zed/selfhost/kernel/prim.zed`).
+//!
+//! Mirrors the evaluation dispatch half of `crates/zed-kernel/src/prim.rs` 1-to-1, delegating
+//! arbitrary-precision bitwise helpers and carrier validation to `kernel.prim_carrier`.
+
+import intern.interner.{SymId};
+
+import kernel.error.{BuiltinAtoms, ValRes};
+
+import kernel.prim_carrier.{
+  f64_pow_int,
+  int_bit_and,
+  int_bit_not,
+  int_bit_or,
+  int_bit_xor,
+  validate_binary_arg_for_atom_prop,
+};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value.{ieee_order, merge_failure_atoms, surface_max, surface_min, try_surface_eq};
+
+import kernel.value_types.{
+  ValArena,
+  ValId,
+  ValNode,
+  val_atom,
+  val_bool,
+  val_f64,
+  val_get,
+  val_i64,
+  val_int,
+  val_is_atom,
+  val_rat,
+  val_str,
+  val_unbound_key,
+};
+
+import num.error.{NumError};
+
+import num.float.{CanonF64, canon_f64_get, canon_f64_new};
+
+import num.int.{DEFAULT_POW_MAX_BITS, Int, int_abs, int_add, int_is_zero, int_mul, int_neg, int_sub};
+
+import num.int.convert.{int_pow_checked, int_to_i64};
+
+import num.int.ops.{int_div_euclid, int_rem_positive};
+
+import num.rat.{Rat, rat_abs, rat_add, rat_div, rat_mul, rat_neg, rat_pow_checked, rat_sub};
+
+/// Allocates a `Value::Bool` and wraps it as `#ok`.
+ok_bool(va: ValArena, b: bool) -> ValRes {
+  (va1, v) = val_bool(va, b);
+  #ok(va1, v)
+}
+
+/// Allocates a `Value::Int` and wraps it as `#ok`.
+ok_int(va: ValArena, n: Int) -> ValRes {
+  (va1, v) = val_int(va, n);
+  #ok(va1, v)
+}
+
+/// Allocates a `Value::Int` from a Zed `int` and wraps it as `#ok`.
+ok_i64(va: ValArena, n: int) -> ValRes {
+  (va1, v) = val_i64(va, n);
+  #ok(va1, v)
+}
+
+/// Allocates a `Value::Rat` and wraps it as `#ok`.
+ok_rat(va: ValArena, r: Rat) -> ValRes {
+  (va1, v) = val_rat(va, r);
+  #ok(va1, v)
+}
+
+/// Allocates a `Value::F64` and wraps it as `#ok`.
+ok_f64(va: ValArena, f: CanonF64) -> ValRes {
+  (va1, v) = val_f64(va, f);
+  #ok(va1, v)
+}
+
+/// Allocates a unit failure `Value::Atom` and wraps it as `#ok`.
+ok_atom(va: ValArena, sym: SymId) -> ValRes {
+  (va1, v) = val_atom(va, sym);
+  #ok(va1, v)
+}
+
+/// Evaluates a unary scalar primitive (`Neg`, `Abs`, `Not`, `BitNot`, `StrLen`, `PathLen`).
+eval_unary_prim(va: ValArena, prim: Prim, args: [ValId]) -> ValRes {
+  if args.len != 1 { #err(#typeMismatch(prim)) } else {
+    arg = args[0] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(va, arg) { #ok(va, arg) } else {
+      node = val_get(va, arg);
+      match prim {
+        #neg -> match node {
+          #int(a) -> ok_int(va, int_neg(a)),
+          #rat(a) -> ok_rat(va, rat_neg(a)),
+          #f64(a) -> ok_f64(va, canon_f64_new(-canon_f64_get(a))),
+          _ -> #err(#typeMismatch(prim)),
+        },
+        #abs -> match node {
+          #int(a) -> ok_int(va, int_abs(a)),
+          #rat(a) -> ok_rat(va, rat_abs(a)),
+          #f64(a) -> {
+            x = canon_f64_get(a);
+            ok_f64(va, canon_f64_new(if x < 0.0 then -x else if x == 0.0 then 0.0 else x))
+          },
+          _ -> #err(#typeMismatch(prim)),
+        },
+        #not -> match node { #bool(b) -> ok_bool(va, !b), _ -> #err(#typeMismatch(prim)) },
+        #bitNot -> match node { #int(a) -> ok_int(va, int_bit_not(a)), _ -> #err(#typeMismatch(prim)) },
+        #strLen -> match node { #str(s) -> ok_i64(va, s.len), _ -> #err(#typeMismatch(prim)) },
+        #pathLen -> match node {
+          #keyPath(p) -> ok_i64(va, p.len),
+          #tuple(p) -> ok_i64(va, p.len),
+          _ -> ok_i64(va, 1),
+        },
+        _ -> #err(#typeMismatch(prim)),
+      }
+    }
+  }
+}
+
+/// Evaluates `Add`, `Sub`, `Mul` on matching numeric carriers (`Int`, `Rat`, `F64`).
+eval_add_sub_mul(va: ValArena, prim: Prim, ln: ValNode, rn: ValNode) -> ValRes = match ln {
+  #int(a) -> match rn {
+    #int(b) -> ok_int(va, match prim { #add -> int_add(a, b), #sub -> int_sub(a, b), _ -> int_mul(a, b) }),
+    _ -> #err(#typeMismatch(prim)),
+  },
+  #rat(a) -> match rn {
+    #rat(b) -> ok_rat(va, match prim { #add -> rat_add(a, b), #sub -> rat_sub(a, b), _ -> rat_mul(a, b) }),
+    _ -> #err(#typeMismatch(prim)),
+  },
+  #f64(a) -> match rn {
+    #f64(b) -> {
+      xa = canon_f64_get(a);
+      xb = canon_f64_get(b);
+      ok_f64(va, canon_f64_new(match prim { #add -> xa + xb, #sub -> xa - xb, _ -> xa * xb }))
+    },
+    _ -> #err(#typeMismatch(prim)),
+  },
+  _ -> #err(#typeMismatch(prim)),
+};
+
+/// Maps an `Int | NumError` division/mod result into `ValRes`, converting errors to [err_atom].
+int_div_res(va: ValArena, res: Int | NumError, err_atom: SymId) -> ValRes = match res {
+  #divByZero -> ok_atom(va, err_atom),
+  #nonPositiveModulus -> ok_atom(va, err_atom),
+  #negativeExponent -> ok_atom(va, err_atom),
+  #negativeRoot -> ok_atom(va, err_atom),
+  #nonPositiveDegree -> ok_atom(va, err_atom),
+  #exponentOverflow(_) -> ok_atom(va, err_atom),
+  #modulusOverflow(_) -> ok_atom(va, err_atom),
+  #invalidFloat -> ok_atom(va, err_atom),
+  q -> ok_int(va, q),
+};
+
+/// Maps a `Rat | NumError` division result into `ValRes`, converting errors to [err_atom].
+rat_div_res(va: ValArena, res: Rat | NumError, err_atom: SymId) -> ValRes = match res {
+  #divByZero -> ok_atom(va, err_atom),
+  #nonPositiveModulus -> ok_atom(va, err_atom),
+  #negativeExponent -> ok_atom(va, err_atom),
+  #negativeRoot -> ok_atom(va, err_atom),
+  #nonPositiveDegree -> ok_atom(va, err_atom),
+  #exponentOverflow(_) -> ok_atom(va, err_atom),
+  #modulusOverflow(_) -> ok_atom(va, err_atom),
+  #invalidFloat -> ok_atom(va, err_atom),
+  q -> ok_rat(va, q),
+};
+
+/// Evaluates `Div`, `Mod`, and `FDiv` on matching numeric carriers.
+eval_div_mod_fdiv(
+  va: ValArena,
+  prim: Prim,
+  ln: ValNode,
+  rn: ValNode,
+  atoms: BuiltinAtoms,
+) -> ValRes = match prim {
+  #div -> match ln {
+    #int(a) -> match rn {
+      #int(b) -> int_div_res(va, int_div_euclid(a, b), atoms.div_by_zero),
+      _ -> #err(#typeMismatch(prim)),
+    },
+    _ -> #err(#typeMismatch(prim)),
+  },
+  #mod -> match ln {
+    #int(a) -> match rn {
+      #int(b) -> int_div_res(va, int_rem_positive(a, b), atoms.div_by_zero),
+      _ -> #err(#typeMismatch(prim)),
+    },
+    _ -> #err(#typeMismatch(prim)),
+  },
+  #fDiv -> match ln {
+    #rat(a) -> match rn {
+      #rat(b) -> rat_div_res(va, rat_div(a, b), atoms.div_by_zero),
+      _ -> #err(#typeMismatch(prim)),
+    },
+    #f64(a) -> match rn {
+      #f64(b) -> ok_f64(va, canon_f64_new(canon_f64_get(a) / canon_f64_get(b))),
+      _ -> #err(#typeMismatch(prim)),
+    },
+    _ -> #err(#typeMismatch(prim)),
+  },
+  _ -> #err(#typeMismatch(prim)),
+};
+
+/// Evaluates `Prim::Pow` across `Int ^ Int`, `Rat ^ Int`, and `F64 ^ Int`.
+eval_pow_prim(va: ValArena, ln: ValNode, rn: ValNode, atoms: BuiltinAtoms) -> ValRes = match rn {
+  #int(b) -> match ln {
+    #int(a) -> match int_pow_checked(a, b, DEFAULT_POW_MAX_BITS) {
+      #negativeExponent -> ok_atom(va, atoms.invalid),
+      #exponentOverflow(_) -> #err(#exponentOverflow),
+      #divByZero -> #err(#exponentOverflow),
+      #nonPositiveModulus -> #err(#exponentOverflow),
+      #negativeRoot -> #err(#exponentOverflow),
+      #nonPositiveDegree -> #err(#exponentOverflow),
+      #modulusOverflow(_) -> #err(#exponentOverflow),
+      #invalidFloat -> #err(#exponentOverflow),
+      p -> ok_int(va, p),
+    },
+    #rat(a) -> match rat_pow_checked(a, b, DEFAULT_POW_MAX_BITS) {
+      #divByZero -> ok_atom(va, atoms.div_by_zero),
+      #exponentOverflow(_) -> #err(#exponentOverflow),
+      #negativeExponent -> #err(#exponentOverflow),
+      #nonPositiveModulus -> #err(#exponentOverflow),
+      #negativeRoot -> #err(#exponentOverflow),
+      #nonPositiveDegree -> #err(#exponentOverflow),
+      #modulusOverflow(_) -> #err(#exponentOverflow),
+      #invalidFloat -> #err(#exponentOverflow),
+      p -> ok_rat(va, p),
+    },
+    #f64(a) -> ok_f64(va, f64_pow_int(a, b)),
+    _ -> #err(#typeMismatch(#pow)),
+  },
+  _ -> #err(#typeMismatch(#pow)),
+};
+
+/// Evaluates `And`, `Or`, `BitAnd`, `BitOr`, `BitXor`, `Concat`, `TupleGet`, and `PathGet`.
+eval_misc_binary_prim(va: ValArena, prim: Prim, lhs: ValId, rhs: ValId, atoms: BuiltinAtoms) -> ValRes {
+  ln = val_get(va, lhs);
+  rn = val_get(va, rhs);
+  match prim {
+    #and -> match ln {
+      #bool(a) -> match rn { #bool(b) -> ok_bool(va, a && b), _ -> #err(#typeMismatch(prim)) },
+      _ -> #err(#typeMismatch(prim)),
+    },
+    #or -> match ln {
+      #bool(a) -> match rn { #bool(b) -> ok_bool(va, a || b), _ -> #err(#typeMismatch(prim)) },
+      _ -> #err(#typeMismatch(prim)),
+    },
+    #bitAnd -> match ln {
+      #int(a) -> match rn { #int(b) -> ok_int(va, int_bit_and(a, b)), _ -> #err(#typeMismatch(prim)) },
+      _ -> #err(#typeMismatch(prim)),
+    },
+    #bitOr -> match ln {
+      #int(a) -> match rn { #int(b) -> ok_int(va, int_bit_or(a, b)), _ -> #err(#typeMismatch(prim)) },
+      _ -> #err(#typeMismatch(prim)),
+    },
+    #bitXor -> match ln {
+      #int(a) -> match rn { #int(b) -> ok_int(va, int_bit_xor(a, b)), _ -> #err(#typeMismatch(prim)) },
+      _ -> #err(#typeMismatch(prim)),
+    },
+    #concat -> match ln {
+      #str(a) -> match rn {
+        #str(b) -> {
+          (va1, v) = val_str(va, a ++ b);
+          #ok(va1, v)
+        },
+        _ -> #err(#typeMismatch(prim)),
+      },
+      _ -> #err(#typeMismatch(prim)),
+    },
+    #tupleGet -> match ln {
+      #tuple(xs) -> match rn {
+        #int(idx) -> match int_to_i64(idx) {
+          #none -> ok_atom(va, atoms.out_of_bounds),
+          i -> if i >= 0 && i < xs.len { #ok(va, xs[i] else #outOfBounds -> ValId(raw: 0)) } else {
+            ok_atom(va, atoms.out_of_bounds)
+          },
+        },
+        _ -> #err(#typeMismatch(prim)),
+      },
+      _ -> #err(#typeMismatch(prim)),
+    },
+    #pathGet -> match rn {
+      #int(idx) -> match ln {
+        #keyPath(xs) -> match int_to_i64(idx) {
+          #none -> {
+            (va1, v) = val_unbound_key(va);
+            #ok(va1, v)
+          },
+          i -> if i >= 0 && i < xs.len { #ok(va, xs[i] else #outOfBounds -> ValId(raw: 0)) } else {
+            (va1, v) = val_unbound_key(va);
+            #ok(va1, v)
+          },
+        },
+        _ -> if int_is_zero(idx) { #ok(va, lhs) } else {
+          (va1, v) = val_unbound_key(va);
+          #ok(va1, v)
+        },
+      },
+      _ -> #err(#typeMismatch(prim)),
+    },
+    _ -> #err(#typeMismatch(prim)),
+  }
+}
+
+/// Evaluates IEEE-aware ordering comparisons (`Lt`, `Le`, `Gt`, `Ge`).
+eval_order_cmp(va: ValArena, prim: Prim, lhs: ValId, rhs: ValId) -> ValRes = match ieee_order(va, lhs, rhs) {
+  #none -> #err(#typeMismatch(prim)),
+  ord -> {
+    res = match ord {
+      #unorderedNan(_) -> false,
+      #less -> match prim { #lt -> true, #le -> true, _ -> false },
+      #equal -> match prim { #le -> true, #ge -> true, _ -> false },
+      #greater -> match prim { #gt -> true, #ge -> true, _ -> false },
+    };
+    ok_bool(va, res)
+  },
+};
+
+/// Evaluates binary scalar primitives with strict carrier validation before atom propagation.
+eval_binary_prim(va: ValArena, prim: Prim, args: [ValId], atoms: BuiltinAtoms) -> ValRes {
+  if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    lhs = args[0] else #outOfBounds -> ValId(raw: 0);
+    rhs = args[1] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(va, lhs) || val_is_atom(va, rhs) {
+      ok_l = val_is_atom(va, lhs) || validate_binary_arg_for_atom_prop(va, prim, 0, lhs);
+      ok_r = val_is_atom(va, rhs) || validate_binary_arg_for_atom_prop(va, prim, 1, rhs);
+      if !ok_l || !ok_r { #err(#typeMismatch(prim)) } else {
+        f0: [ValId] = [];
+        f1: [ValId] = if val_is_atom(va, lhs) then f0.push(lhs) else f0;
+        f2: [ValId] = if val_is_atom(va, rhs) then f1.push(rhs) else f1;
+        (va1, v) = merge_failure_atoms(va, f2, atoms);
+        #ok(va1, v)
+      }
+    } else {
+      ln = val_get(va, lhs);
+      rn = val_get(va, rhs);
+      match prim {
+        #add -> eval_add_sub_mul(va, prim, ln, rn),
+        #sub -> eval_add_sub_mul(va, prim, ln, rn),
+        #mul -> eval_add_sub_mul(va, prim, ln, rn),
+        #div -> eval_div_mod_fdiv(va, prim, ln, rn, atoms),
+        #mod -> eval_div_mod_fdiv(va, prim, ln, rn, atoms),
+        #fDiv -> eval_div_mod_fdiv(va, prim, ln, rn, atoms),
+        #pow -> eval_pow_prim(va, ln, rn, atoms),
+        #min -> match surface_min(va, lhs, rhs) {
+          #none -> #err(#typeMismatch(prim)),
+          (va1, v) -> #ok(va1, v),
+        },
+        #max -> match surface_max(va, lhs, rhs) {
+          #none -> #err(#typeMismatch(prim)),
+          (va1, v) -> #ok(va1, v),
+        },
+        #lt -> eval_order_cmp(va, prim, lhs, rhs),
+        #le -> eval_order_cmp(va, prim, lhs, rhs),
+        #gt -> eval_order_cmp(va, prim, lhs, rhs),
+        #ge -> eval_order_cmp(va, prim, lhs, rhs),
+        _ -> eval_misc_binary_prim(va, prim, lhs, rhs, atoms),
+      }
+    }
+  }
+}
+
+/// Evaluates a scalar (non-family) primitive on evaluated arguments (`prim.rs::eval_prim_scalar`).
+eval_prim_scalar(va: ValArena, prim: Prim, args: [ValId], atoms: BuiltinAtoms) -> ValRes = match prim {
+  #eq -> if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    a = args[0] else #outOfBounds -> ValId(raw: 0);
+    b = args[1] else #outOfBounds -> ValId(raw: 0);
+    match try_surface_eq(va, a, b) { #none -> #err(#typeMismatch(prim)), eq -> ok_bool(va, eq) }
+  },
+  #ne -> if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    a = args[0] else #outOfBounds -> ValId(raw: 0);
+    b = args[1] else #outOfBounds -> ValId(raw: 0);
+    match try_surface_eq(va, a, b) { #none -> #err(#typeMismatch(prim)), eq -> ok_bool(va, !eq) }
+  },
+  #isAtom -> if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    a = args[0] else #outOfBounds -> ValId(raw: 0);
+    b = args[1] else #outOfBounds -> ValId(raw: 0);
+    match val_get(va, b) {
+      #atom(tag, _) -> ok_bool(
+        va,
+        match val_get(va, a) { #atom(name, _) -> name.raw == tag.raw, _ -> false },
+      ),
+      _ -> #err(#typeMismatch(prim)),
+    }
+  },
+  #neg -> eval_unary_prim(va, prim, args),
+  #abs -> eval_unary_prim(va, prim, args),
+  #not -> eval_unary_prim(va, prim, args),
+  #bitNot -> eval_unary_prim(va, prim, args),
+  #strLen -> eval_unary_prim(va, prim, args),
+  #pathLen -> eval_unary_prim(va, prim, args),
+  _ -> eval_binary_prim(va, prim, args, atoms),
+};

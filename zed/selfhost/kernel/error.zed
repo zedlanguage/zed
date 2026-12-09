@@ -1,0 +1,222 @@
+//! Typed kernel error definitions and explicit built-in atom tables (`zed/selfhost/kernel/error.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/error.rs` 1-to-1 with all 20 `KernelError` variants and all 20
+//! `BuiltinAtoms` symbols interned explicitly without global state.
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+
+import kernel.term_prim.{Prim, prim_debug_name};
+
+import kernel.value_types.{Commutes, PureRegionKind, TermId, ValArena, ValId};
+
+import num.error.{int_dec_str};
+
+/// Errors returned by the reference kernel evaluator (`error.rs::KernelError`).
+///
+/// Faults such as unbound variables, type mismatches, key collisions, fuel exhaustion, and undefined fixpoint
+/// cycles are returned as errors rather than failure atoms so `else` handlers cannot silently absorb them.
+type KernelError = #invalidTerm(TermId)
+  | #unboundVar(SymId)
+  | #typeMismatch(Prim)
+  | #arityMismatch(int, int)
+  | #exponentOverflow
+  | #invalidCondition(Utf8String)
+  | #invalidSelector
+  | #notCallable
+  | #missingField(SymId)
+  | #keyCollision(ValId)
+  | #invalidDepth(int, int)
+  | #undefinedCycle([ValId])
+  | #unboundedFamily(Utf8String)
+  | #outOfFuel
+  | #nonExhaustiveMatch
+  | #disallowedPortInPureRegion(SymId, Commutes, PureRegionKind)
+  | #portAckMismatch(SymId, ValId)
+  | #distinctKeysCollision(SymId, ValId)
+  | #unknownPort(SymId)
+  | #notYetRunnable(Utf8String);
+
+/// Well-known atom symbols injected explicitly by the caller (`error.rs::BuiltinAtoms`).
+///
+/// ## Fields
+/// - [div_by_zero]..[not_finite]: All 20 standard kernel failure and status atom symbols.
+struct BuiltinAtoms {
+  div_by_zero: SymId,
+  out_of_bounds: SymId,
+  not_found: SymId,
+  empty: SymId,
+  none: SymId,
+  errs: SymId,
+  boundary: SymId,
+  invalid: SymId,
+  ok: SymId,
+  full: SymId,
+  io_error: SymId,
+  collision: SymId,
+  assert_empty: SymId,
+  left: SymId,
+  right: SymId,
+  removed: SymId,
+  changed: SymId,
+  added: SymId,
+  bad_encoding: SymId,
+  not_finite: SymId,
+}
+
+/// Interns all 20 built-in kernel atom names into [interner] in the exact order of
+/// `BuiltinAtoms::from_interner`.
+///
+/// ## Params
+/// - [interner]: Target string interner.
+///
+/// ## Returns
+/// Pair `(updated_interner, atoms)`.
+builtin_atoms_from_interner(interner: StringInterner) -> (StringInterner, BuiltinAtoms) {
+  (i01, div_by_zero) = interner_intern(interner, "divByZero");
+  (i02, out_of_bounds) = interner_intern(i01, "outOfBounds");
+  (i03, not_found) = interner_intern(i02, "notFound");
+  (i04, empty) = interner_intern(i03, "empty");
+  (i05, none) = interner_intern(i04, "none");
+  (i06, errs) = interner_intern(i05, "errs");
+  (i07, boundary) = interner_intern(i06, "boundary");
+  (i08, invalid) = interner_intern(i07, "invalid");
+  (i09, ok) = interner_intern(i08, "ok");
+  (i10, full) = interner_intern(i09, "full");
+  (i11, io_error) = interner_intern(i10, "ioError");
+  (i12, collision) = interner_intern(i11, "collision");
+  (i13, assert_empty) = interner_intern(i12, "assertEmpty");
+  (i14, left) = interner_intern(i13, "left");
+  (i15, right) = interner_intern(i14, "right");
+  (i16, removed) = interner_intern(i15, "removed");
+  (i17, changed) = interner_intern(i16, "changed");
+  (i18, added) = interner_intern(i17, "added");
+  (i19, bad_encoding) = interner_intern(i18, "badEncoding");
+  (i20, not_finite) = interner_intern(i19, "notFinite");
+  (
+    i20,
+    BuiltinAtoms(
+      div_by_zero:,
+      out_of_bounds:,
+      not_found:,
+      empty:,
+      none:,
+      errs:,
+      boundary:,
+      invalid:,
+      ok:,
+      full:,
+      io_error:,
+      collision:,
+      assert_empty:,
+      left:,
+      right:,
+      removed:,
+      changed:,
+      added:,
+      bad_encoding:,
+      not_finite:,
+    ),
+  )
+}
+
+/// Formats a [Commutes] variant matching Rust `Debug`.
+///
+/// ## Params
+/// - [c]: Commutation class.
+///
+/// ## Returns
+/// Rust variant name.
+commutes_debug_name(c: Commutes) -> Utf8String = match c {
+  #all -> "All",
+  #interchangeable -> "Interchangeable",
+  #keypath -> "Keypath",
+  #distinctKeys -> "DistinctKeys",
+  #none -> "None",
+};
+
+/// Formats a [PureRegionKind] variant matching Rust `Debug`.
+///
+/// ## Params
+/// - [r]: Pure region kind.
+///
+/// ## Returns
+/// Rust variant name.
+pure_region_debug_name(r: PureRegionKind) -> Utf8String = match r {
+  #fam -> "Fam",
+  #reindex -> "Reindex",
+  #discard -> "Discard",
+  #fold -> "Fold",
+  #fix -> "Fix",
+};
+
+/// Formats a [KernelError] into its canonical diagnostic message matching Rust `thiserror` `Display`.
+///
+/// ## Params
+/// - [err]: Kernel error variant.
+///
+/// ## Returns
+/// Human-readable error message.
+kernel_error_display(err: KernelError) -> Utf8String = match err {
+  #invalidTerm(tid) -> "unknown term id TermId(" ++ int_dec_str(tid.raw) ++ ")",
+  #unboundVar(sym) -> "unbound variable SymId(" ++ int_dec_str(sym.raw) ++ ")",
+  #typeMismatch(prim) -> "type mismatch in primitive `" ++ prim_debug_name(prim) ++ "`",
+  #arityMismatch(expected, got) -> "arity mismatch: expected "
+    ++ int_dec_str(expected)
+    ++ ", got "
+    ++ int_dec_str(got),
+  #exponentOverflow -> "integer exponentiation exceeded numeric bit limit",
+  #invalidCondition(ctx) -> "expected boolean or failure atom in " ++ ctx,
+  #invalidSelector -> "discard selector must return bool or #boundary",
+  #notCallable -> "cannot call non-function value",
+  #missingField(sym) -> "field access failed for symbol SymId(" ++ int_dec_str(sym.raw) ++ ")",
+  #keyCollision(vid) -> "key collision at ValId(" ++ int_dec_str(vid.raw) ++ ")",
+  #invalidDepth(expected, actual) -> "invalid fold depth "
+    ++ int_dec_str(expected)
+    ++ ": encountered leaf at depth "
+    ++ int_dec_str(actual),
+  #undefinedCycle(keys) -> "definedness fixpoint stalled with undefined cycle entries ("
+    ++ int_dec_str(keys.len)
+    ++ ")",
+  #unboundedFamily(op) -> "cannot exhaustively materialize unbounded family in `" ++ op ++ "`",
+  #outOfFuel -> "evaluation fuel exhausted",
+  #nonExhaustiveMatch -> "non-exhaustive match",
+  #disallowedPortInPureRegion(port, commutes, region) -> "port SymId("
+    ++ int_dec_str(port.raw)
+    ++ ") (commutes="
+    ++ commutes_debug_name(commutes)
+    ++ ") is not allowed inside "
+    ++ pure_region_debug_name(region),
+  #portAckMismatch(port, ack) -> "port SymId("
+    ++ int_dec_str(port.raw)
+    ++ ") commit ack ValId("
+    ++ int_dec_str(ack.raw)
+    ++ ") differs from observed #ok",
+  #distinctKeysCollision(port, key) -> "duplicate key ValId("
+    ++ int_dec_str(key.raw)
+    ++ ") written to #distinctKeys port SymId("
+    ++ int_dec_str(port.raw)
+    ++ ")",
+  #unknownPort(port) -> "unknown port SymId(" ++ int_dec_str(port.raw) ++ ")",
+  #notYetRunnable(gen) -> "kernel generator `" ++ gen ++ "` is not yet runnable in the bootstrap evaluator",
+};
+
+/// Tagged result for fallible kernel operations returning an updated [ValArena] and [ValId].
+type ValRes = #ok(va: ValArena, val: ValId) | #err(err: KernelError);
+
+/// Monomorphic optional [StringInterner] avoiding `UnboxedScalar | HeapRc` boundary unions.
+struct OptInterner { has: bool, it: StringInterner }
+
+/// Constructs an absent [OptInterner].
+opt_interner_none() -> OptInterner = OptInterner(has: false, it: interner_new());
+
+/// Constructs a present [OptInterner] wrapping [it].
+opt_interner_some(it: StringInterner) -> OptInterner = OptInterner(has: true, it:);
+
+/// Monomorphic optional [ValId] avoiding `UnboxedScalar | HeapRc` boundary unions.
+struct OptVal { valid: bool, val: ValId }
+
+/// Constructs an absent [OptVal].
+opt_val_none() -> OptVal = OptVal(valid: false, val: ValId(raw: 0));
+
+/// Constructs a present [OptVal] wrapping [val].
+opt_val_some(val: ValId) -> OptVal = OptVal(valid: true, val:);

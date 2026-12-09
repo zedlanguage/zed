@@ -1,0 +1,107 @@
+//! Differential probe support for `term`, `term_prim`, `term_hash`, `analysis`, and `error`.
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{interner_intern, interner_new};
+
+import kernel.analysis.{collect_pattern_bindings, free_vars};
+
+import kernel.error.{kernel_error_display, opt_interner_some};
+
+import kernel.term.{
+  KernelDagChunk,
+  MatchArm,
+  TermField,
+  match_pattern,
+  pat_alloc,
+  term_alloc,
+  term_arena_new,
+};
+
+import kernel.term_hash.{term_node_digest, term_node_digest_with_interner};
+
+import kernel.term_prim.{prim_debug_name, prim_is_associative_fold, prim_is_coll_prim, prim_is_r3_prim};
+
+import kernel.tests.probe_fold.{probe_str_bytes};
+
+import kernel.value_types.{val_arena_new, val_atom_payload, val_i64, val_tuple};
+
+/// Builds `let x = lit(a) in (\y -> (x + y) + z)` under variable names `(nx, ny, nz)`.
+build_alpha_term(nx: Utf8String, ny: Utf8String, nz: Utf8String, a: int) -> [int] {
+  (it0, sx) = interner_intern(interner_new(), nx);
+  (it1, sy) = interner_intern(it0, ny);
+  (it2, sz) = interner_intern(it1, nz);
+  (va1, va_a) = val_i64(val_arena_new(), a);
+  (ta0, t_a) = term_alloc(term_arena_new(), #lit(va_a));
+  (ta1, t_x) = term_alloc(ta0, #var(sx));
+  (ta2, t_y) = term_alloc(ta1, #var(sy));
+  (ta3, t_z) = term_alloc(ta2, #var(sz));
+  (ta4, t_xy) = term_alloc(ta3, #prim(#add, [t_x, t_y]));
+  (ta5, t_xyz) = term_alloc(ta4, #prim(#add, [t_xy, t_z]));
+  (ta6, t_lam) = term_alloc(ta5, #lambda([sy], t_xyz));
+  (ta7, t_let) = term_alloc(ta6, #letBind(sx, t_a, t_lam));
+  seed = hasher_new(#value).finish;
+  d_raw = term_node_digest(va1, ta7, t_let, seed);
+  d_it = term_node_digest_with_interner(va1, ta7, t_let, seed, opt_interner_some(it2));
+  fvs = free_vars(ta7, t_let, []);
+  fv_raws = loop i {
+    initial .out: [int] = [];
+    while i < fvs.len;
+    out' = out.push((fvs[i] else #outOfBounds -> sx).raw);
+  }.out;
+  d_raw.bytes.concat(d_it.bytes).push(fvs.len).concat(fv_raws)
+}
+
+/// Probes `term_node_digest` across `ParBool`, `ParFork`, `DagSchedule`, `Record`, and `Match`.
+probe_term_hash_complex(a: int, b: int) -> [int] {
+  (it0, sx) = interner_intern(interner_new(), "x");
+  (it1, sy) = interner_intern(it0, "y");
+  (it2, sf) = interner_intern(it1, "ok");
+  (va0, v1) = val_i64(val_arena_new(), a);
+  (va1, v2) = val_i64(va0, b);
+  (ta0, t1) = term_alloc(term_arena_new(), #lit(v1));
+  (ta1, t2) = term_alloc(ta0, #lit(v2));
+  (ta2, t_rec) = term_alloc(ta1, #record([TermField(name: sy, term: t2), TermField(name: sx, term: t1)]));
+  (ta3, t_pb) = term_alloc(ta2, #parBool(#and, true, [t1, t2]));
+  (ta4, t_pf) = term_alloc(ta3, #parFork(#all, [t_rec, t_pb]));
+  (ta5, t_dag) = term_alloc(ta4, #dagSchedule([KernelDagChunk(bind: sx, body: t_pf)], [sx]));
+  (ta6, p_b) = pat_alloc(ta5, #bind(sy));
+  (ta7, p_at) = pat_alloc(ta6, #atom(sf, [p_b]));
+  (ta8, t_m) = term_alloc(ta7, #matchExpr(t_dag, [MatchArm(pattern: p_at, body: t2)]));
+  seed = hasher_new(#value).finish;
+  d_raw = term_node_digest(va1, ta8, t_m, seed);
+  d_it = term_node_digest_with_interner(va1, ta8, t_m, seed, opt_interner_some(it2));
+  (va2, v_at) = val_atom_payload(va1, sf, [v1, v2]);
+  (va3, v_tup) = val_tuple(va2, [v1, v2]);
+  (matched, bind_len) = match match_pattern(va3, ta8, p_at, v_at) {
+    #noMatch -> (0, 0),
+    (_, bs) -> (1, bs.len),
+  };
+  m_tup = match match_pattern(va3, ta8, p_b, v_tup) { #noMatch -> 0, (_, _) -> 1 };
+  pbinds = collect_pattern_bindings(ta8, p_at);
+  d_raw.bytes.concat(d_it.bytes).push(matched).push(bind_len).push(m_tup).push(pbinds.len)
+}
+
+/// Probes `term_prim` metadata and `error` display strings.
+probe_term_prim_meta() -> [int] {
+  ps = [#add, #mapMake, #join3, #codecApply, #intervalSetMake, #strSplit, #prefixScan];
+  flags = loop i {
+    initial .out: [int] = [];
+    while i < ps.len;
+    p = ps[i] else #outOfBounds -> #add;
+    out' = out
+      .push(if prim_is_coll_prim(p) then 1 else 0)
+      .push(if prim_is_r3_prim(p) then 1 else 0)
+      .push(if prim_is_associative_fold(p) then 1 else 0)
+      .concat(probe_str_bytes(prim_debug_name(p)));
+  }.out;
+  e1 = probe_str_bytes(kernel_error_display(#outOfFuel));
+  e2 = probe_str_bytes(kernel_error_display(#typeMismatch(#add)));
+  flags.concat(e1).concat(e2)
+}
+
+/// Combined term-hash differential probe for Rust-vs-Zed comparison.
+probe_term_hash(a: int, b: int) -> [int] = build_alpha_term("x", "y", "z", a)
+  .concat(build_alpha_term("p", "q", "z", a))
+  .concat(probe_term_hash_complex(a, b))
+  .concat(probe_term_prim_meta());

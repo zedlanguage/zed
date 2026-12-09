@@ -1,0 +1,288 @@
+//! Injective structural map keys (`keypath_struct_key`, `fact_addr_struct_key`) and canonical iterative
+//! merge-sort helpers for `LineageMap` (`zed/selfhost/kernel/lineage_key.zed`).
+//!
+//! Ensures `O(log N)` map lookups in `kernel.lineage` while returning results in exact Rust
+//! `BTreeMap`/`BTreeSet` `(KeyPath, Digest)` canonical order.
+
+import hash.digest.{Digest, digest_cmp};
+
+import intern.interner.{SymId};
+
+import kernel.error.{opt_interner_none};
+
+import kernel.keypath.{FactAddr, KeyPath, KeyStep, fact_addr_cmp, keypath_cmp, keypath_root};
+
+import kernel.keypath_hash.{value_digest_iter};
+
+import kernel.value_types.{ValArena, ValId, val_get};
+
+import num.error.{int_dec_str, ord_is_eq, ord_is_gt, ord_is_lt};
+
+import num.float.{canon_f64_to_bits};
+
+import num.int.{int_to_string};
+
+import num.rat.{rat_den, rat_num};
+
+/// Forensic failure entry keyed by exact [FactAddr].
+struct FailureAddrRec { addr: FactAddr, atom: SymId }
+
+/// Deduplicated forensic failure entry keyed by `(KeyPath, SymId)`.
+struct FailureKeyRec { keypath: KeyPath, atom: SymId }
+
+/// Computes an injective structural string key for [vid] (`O(1)` fast path for scalar keys).
+val_struct_key(va: ValArena, vid: ValId) -> Utf8String = match val_get(va, vid) {
+  #unit -> "U",
+  #unboundKey -> "X",
+  #bool(b) -> if b then "B1" else "B0",
+  #int(n) -> "I" ++ int_to_string(n),
+  #rat(r) -> "Q" ++ int_to_string(rat_num(r)) ++ "/" ++ int_to_string(rat_den(r)),
+  #f64(f) -> "F" ++ int_dec_str(canon_f64_to_bits(f)),
+  #str(s) -> "S" ++ int_dec_str(s.byte_len) ++ ":" ++ s,
+  #atom(name, payload) -> if payload.len == 0 { "A" ++ int_dec_str(name.raw) } else {
+    "H" ++ value_digest_iter(va, vid, opt_interner_none()).to_hex
+  },
+  _ -> "H" ++ value_digest_iter(va, vid, opt_interner_none()).to_hex,
+};
+
+/// Computes an injective length-delimited structural map key for [kp].
+keypath_struct_key(va: ValArena, kp: KeyPath) -> Utf8String = loop i {
+  initial .out = int_dec_str(kp.steps.len) ++ ":";
+  while i < kp.steps.len;
+  step = kp.steps[i] else #outOfBounds -> #rank(0);
+  part = match step {
+    #rank(r) -> "R" ++ int_dec_str(r),
+    #field(s) -> "F" ++ int_dec_str(s.raw),
+    #key(v) -> "K" ++ val_struct_key(va, v),
+    #gen(n) -> "G" ++ int_dec_str(n),
+    #seqKey(k) -> "Q" ++ int_dec_str(k),
+    #siteRank(r) -> "S" ++ int_dec_str(r),
+    #wave(w, ws) -> loop j {
+      initial .s = "W" ++ int_dec_str(w);
+      while j < ws.len;
+      s' = s ++ "," ++ int_dec_str(ws[j] else #outOfBounds -> 0);
+    }.s,
+  };
+  out' = out ++ int_dec_str(part.byte_len) ++ ":" ++ part ++ ";";
+}.out;
+
+/// Computes an injective structural map key for `(kp, digest)` (`FactAddr`).
+fact_addr_struct_key(va: ValArena, addr: FactAddr) -> Utf8String = addr.static_node_addr.to_hex
+  ++ "|"
+  ++ keypath_struct_key(va, addr.dynamic_keypath);
+
+/// Inserts [d] into ascending sorted unique [digests] by `digest_cmp`.
+insert_sorted_digest(digests: [Digest], d: Digest) -> [Digest] {
+  st = loop i {
+    initial .out: [Digest] = [];
+    initial .inserted = false;
+    while i < digests.len;
+    cur = digests[i] else #outOfBounds -> d;
+    if inserted {
+      out' = out.push(cur);
+    } else {
+      c = digest_cmp(d, cur);
+      if c < 0 {
+        out' = out.push(d).push(cur);
+        inserted' = true;
+      } else if c == 0 {
+        out' = out.push(cur);
+        inserted' = true;
+      } else {
+        out' = out.push(cur);
+      };
+    };
+  };
+  if st.inserted then st.out else st.out.push(d)
+}
+
+/// Sorts and deduplicates [kps] in canonical ascending `keypath_cmp` order.
+sort_dedup_keypaths(va: ValArena, kps: [KeyPath]) -> [KeyPath] {
+  n = kps.len;
+  if n <= 1 { kps } else {
+    dk = keypath_root();
+    sorted = loop {
+      initial .cur = kps;
+      initial width = 1;
+      while width < n;
+      next_a = loop {
+        initial pos = 0;
+        initial .out: [KeyPath] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        out' = loop {
+          initial l = pos;
+          initial r = mid;
+          initial .acc = out;
+          while l < mid || r < end;
+          take_l = if l >= mid { false } else if r >= end { true } else {
+            !ord_is_gt(keypath_cmp(va, cur[l] else #outOfBounds -> dk, cur[r] else #outOfBounds -> dk))
+          };
+          if take_l {
+            acc' = acc.push(cur[l] else #outOfBounds -> dk);
+            l' = l + 1;
+          } else {
+            acc' = acc.push(cur[r] else #outOfBounds -> dk);
+            r' = r + 1;
+          };
+        }.acc;
+        pos' = end;
+      }.out;
+      cur' = next_a;
+      width' = width * 2;
+    }.cur;
+    loop i {
+      initial .dedup: [KeyPath] = [];
+      while i < sorted.len;
+      cur_k = sorted[i] else #outOfBounds -> dk;
+      same_prev = i > 0 && ord_is_eq(keypath_cmp(va, sorted[i - 1] else #outOfBounds -> dk, cur_k));
+      if !same_prev {
+        dedup' = dedup.push(cur_k);
+      };
+    }.dedup
+  }
+}
+
+/// Sorts [addrs] in canonical ascending `fact_addr_cmp` order (`(static_node_addr, dynamic_keypath)`).
+sort_fact_addrs(va: ValArena, addrs: [FactAddr], dummy_d: Digest) -> [FactAddr] {
+  n = addrs.len;
+  if n <= 1 { addrs } else {
+    da = FactAddr(static_node_addr: dummy_d, dynamic_keypath: keypath_root());
+    loop {
+      initial .cur = addrs;
+      initial width = 1;
+      while width < n;
+      next_a = loop {
+        initial pos = 0;
+        initial .out: [FactAddr] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        out' = loop {
+          initial l = pos;
+          initial r = mid;
+          initial .acc = out;
+          while l < mid || r < end;
+          take_l = if l >= mid { false } else if r >= end { true } else {
+            !ord_is_gt(fact_addr_cmp(va, cur[l] else #outOfBounds -> da, cur[r] else #outOfBounds -> da))
+          };
+          if take_l {
+            acc' = acc.push(cur[l] else #outOfBounds -> da);
+            l' = l + 1;
+          } else {
+            acc' = acc.push(cur[r] else #outOfBounds -> da);
+            r' = r + 1;
+          };
+        }.acc;
+        pos' = end;
+      }.out;
+      cur' = next_a;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Compares two [FailureAddrRec] entries by `(dynamic_keypath, static_node_addr)` matching
+/// `BTreeMap<(KeyPath, Digest), SymId>`.
+failure_addr_le(va: ValArena, a: FailureAddrRec, b: FailureAddrRec) -> bool {
+  ko = keypath_cmp(va, a.addr.dynamic_keypath, b.addr.dynamic_keypath);
+  if !ord_is_eq(ko) { ord_is_lt(ko) } else {
+    digest_cmp(a.addr.static_node_addr, b.addr.static_node_addr) <= 0
+  }
+}
+
+/// Sorts [recs] by `(dynamic_keypath, static_node_addr)` ascending.
+sort_failure_addr_recs(va: ValArena, recs: [FailureAddrRec], dummy_d: Digest) -> [FailureAddrRec] {
+  n = recs.len;
+  if n <= 1 { recs } else {
+    dr = FailureAddrRec(
+      addr: FactAddr(static_node_addr: dummy_d, dynamic_keypath: keypath_root()),
+      atom: SymId(raw: 0),
+    );
+    loop {
+      initial .cur = recs;
+      initial width = 1;
+      while width < n;
+      next_a = loop {
+        initial pos = 0;
+        initial .out: [FailureAddrRec] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        out' = loop {
+          initial l = pos;
+          initial r = mid;
+          initial .acc = out;
+          while l < mid || r < end;
+          take_l = if l >= mid { false } else if r >= end { true } else {
+            failure_addr_le(va, cur[l] else #outOfBounds -> dr, cur[r] else #outOfBounds -> dr)
+          };
+          if take_l {
+            acc' = acc.push(cur[l] else #outOfBounds -> dr);
+            l' = l + 1;
+          } else {
+            acc' = acc.push(cur[r] else #outOfBounds -> dr);
+            r' = r + 1;
+          };
+        }.acc;
+        pos' = end;
+      }.out;
+      cur' = next_a;
+      width' = width * 2;
+    }.cur
+  }
+}
+
+/// Sorts and deduplicates [recs] by `(keypath, atom.raw)` ascending.
+sort_dedup_failure_key_recs(va: ValArena, recs: [FailureKeyRec]) -> [FailureKeyRec] {
+  n = recs.len;
+  if n <= 1 { recs } else {
+    dr = FailureKeyRec(keypath: keypath_root(), atom: SymId(raw: 0));
+    sorted = loop {
+      initial .cur = recs;
+      initial width = 1;
+      while width < n;
+      next_a = loop {
+        initial pos = 0;
+        initial .out: [FailureKeyRec] = [];
+        while pos < n;
+        mid = if pos + width < n then pos + width else n;
+        end = if pos + width * 2 < n then pos + width * 2 else n;
+        out' = loop {
+          initial l = pos;
+          initial r = mid;
+          initial .acc = out;
+          while l < mid || r < end;
+          take_l = if l >= mid { false } else if r >= end { true } else {
+            ra = cur[l] else #outOfBounds -> dr;
+            rb = cur[r] else #outOfBounds -> dr;
+            ko = keypath_cmp(va, ra.keypath, rb.keypath);
+            if !ord_is_eq(ko) then ord_is_lt(ko) else ra.atom.raw <= rb.atom.raw
+          };
+          if take_l {
+            acc' = acc.push(cur[l] else #outOfBounds -> dr);
+            l' = l + 1;
+          } else {
+            acc' = acc.push(cur[r] else #outOfBounds -> dr);
+            r' = r + 1;
+          };
+        }.acc;
+        pos' = end;
+      }.out;
+      cur' = next_a;
+      width' = width * 2;
+    }.cur;
+    loop i {
+      initial .dedup: [FailureKeyRec] = [];
+      while i < sorted.len;
+      cur_r = sorted[i] else #outOfBounds -> dr;
+      same_prev = i > 0
+        && ord_is_eq(keypath_cmp(va, (sorted[i - 1] else #outOfBounds -> dr).keypath, cur_r.keypath))
+        && (sorted[i - 1] else #outOfBounds -> dr).atom.raw == cur_r.atom.raw;
+      if !same_prev {
+        dedup' = dedup.push(cur_r);
+      };
+    }.dedup
+  }
+}

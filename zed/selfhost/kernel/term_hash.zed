@@ -1,0 +1,98 @@
+//! Iterative, alpha-invariant, arena-layout-independent structural BLAKE3 hashing for kernel [TermId] static
+//! provenance addresses (`zed/selfhost/kernel/term_hash.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/term_hash.rs` 1-to-1 with closed-subterm DAG memoization and zero native
+//! recursion.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{SymId};
+
+import kernel.error.{OptInterner, opt_interner_none};
+
+import kernel.term.{TermArena};
+
+import kernel.term_hash_nodes.{CLOSED_BIND_POS, TermHashRes, TermWork, enter_term_hash};
+
+import kernel.value_types.{TermId, ValArena};
+
+/// Derives an alpha-invariant, arena-layout-independent static node digest for [tid] anchored beneath
+/// [root_addr] using numeric `SymId` framing (`term_hash.rs::term_node_digest`).
+term_node_digest(
+  va: ValArena,
+  ta: TermArena,
+  tid: TermId,
+  root_addr: Digest,
+) -> Digest = term_node_digest_with_interner(va, ta, tid, root_addr, opt_interner_none());
+
+/// Derives an alpha-invariant, arena-layout-independent static node digest for [tid] anchored beneath
+/// [root_addr], optionally resolving free variables and atoms via [interner].
+///
+/// Mirrors `crates/zed-kernel/src/term_hash.rs::term_node_digest_with_interner`.
+term_node_digest_with_interner(
+  va: ValArena,
+  ta: TermArena,
+  tid: TermId,
+  root_addr: Digest,
+  interner: OptInterner,
+) -> Digest {
+  empty_w: [TermWork] = [];
+  dz = hasher_new(#value).finish;
+  d_res = TermHashRes(digest: dz, min_pos: CLOSED_BIND_POS);
+  st = loop {
+    initial .binders: [SymId] = [];
+    initial .closed_cache: Map(int, Digest) = Map();
+    initial .work: [TermWork] = [#enter(tid)];
+    initial .results: [TermHashRes] = [];
+    while work.len > 0;
+    (rest, task) = work.pop() else #empty -> (empty_w, #popBinds(0));
+    match task {
+      #pushBind(sym) -> {
+        binders' = binders.push(sym);
+        work' = rest;
+      },
+      #popBinds(n) -> {
+        keep = if binders.len > n then binders.len - n else 0;
+        binders' = binders.slice(0, keep);
+        work' = rest;
+      },
+      #enter(cur) -> if cur.raw in closed_cache {
+        cached = closed_cache.get(cur.raw) else #notFound -> dz;
+        work' = rest;
+        results' = results.push(TermHashRes(digest: cached, min_pos: CLOSED_BIND_POS));
+      } else {
+        (w1, r1) = enter_term_hash(va, ta, cur, interner, binders, rest, results);
+        work' = w1;
+        results' = r1;
+      },
+      #finish(cur, header, child_count, entry_depth) -> {
+        start = if results.len > child_count then results.len - child_count else 0;
+        fin = loop i {
+          initial .h = hasher_new(#value).write_tag(0xA5).write_digest(header).write_u64(child_count);
+          initial .min_pos = CLOSED_BIND_POS;
+          while start + i < results.len;
+          cr = results[start + i] else #outOfBounds -> d_res;
+          h' = h.write_digest(cr.digest);
+          if cr.min_pos < min_pos {
+            min_pos' = cr.min_pos;
+          };
+        };
+        digest = fin.h.finish;
+        rem = results.slice(0, start);
+        work' = rest;
+        if fin.min_pos >= entry_depth {
+          closed_cache' = closed_cache.set(cur.raw, digest);
+          results' = rem.push(TermHashRes(digest:, min_pos: CLOSED_BIND_POS));
+        } else {
+          results' = rem.push(TermHashRes(digest:, min_pos: fin.min_pos));
+        };
+      },
+    };
+  };
+  body_digest = if st.results.len > 0 {
+    (st.results[st.results.len - 1] else #outOfBounds -> d_res).digest
+  } else { dz };
+  hasher_new(#value).write_tag(0xA4).write_digest(root_addr).write_digest(body_digest).finish
+}

@@ -1,0 +1,348 @@
+//! Iterative total ordering (`val_cmp`), structural equality (`val_eq`), and deterministic 64-bit hashing
+//! (`val_det_hash`) for kernel values (`zed/selfhost/kernel/value_ord_traits.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/value_ord_traits.rs` 1-to-1 with zero native recursion.
+
+import hash.det.{DetHasher, det_hasher_new};
+
+import intern.interner.{SymId};
+
+import kernel.value_types.{
+  ClosedI64,
+  FamilyEntry,
+  IntRange,
+  RecordEntry,
+  ValArena,
+  ValId,
+  ValNode,
+  int_range_cmp,
+  int_range_extensional_key,
+  val_get,
+  val_node_rank,
+};
+
+import num.error.{Ord, ord_cmp_int, ord_is_eq};
+
+import num.float.{canon_f64_cmp, canon_f64_to_bits};
+
+import num.int.{Int, int_cmp, int_hash_tokens};
+
+import num.rat.{rat_cmp, rat_den, rat_num};
+
+/// Compares two UTF-8 strings lexicographically by Unicode scalar / UTF-8 byte order.
+cmp_str(a: Utf8String, b: Utf8String) -> Ord = if a < b then #lt else if a > b then #gt else #eq;
+
+/// Compares two booleans (`false < true`).
+cmp_bool(a: bool, b: bool) -> Ord = if a == b then #eq else if b then #lt else #gt;
+
+/// Compares two integer arrays lexicographically.
+cmp_int_slice(a: [int], b: [int]) -> Ord {
+  n = if a.len < b.len then a.len else b.len;
+  res = loop i {
+    initial .ord: Ord = #eq;
+    while i < n && ord_is_eq(ord);
+    xa = a[i] else #outOfBounds -> 0;
+    xb = b[i] else #outOfBounds -> 0;
+    if xa != xb {
+      ord' = ord_cmp_int(xa, xb);
+    };
+  }.ord;
+  if !ord_is_eq(res) then res else ord_cmp_int(a.len, b.len)
+}
+
+/// Compares two [SymId] arrays lexicographically by numeric `raw` handle.
+cmp_sym_slice(a: [SymId], b: [SymId]) -> Ord {
+  n = if a.len < b.len then a.len else b.len;
+  res = loop i {
+    initial .ord: Ord = #eq;
+    while i < n && ord_is_eq(ord);
+    sa = a[i] else #outOfBounds -> SymId(raw: 0);
+    sb = b[i] else #outOfBounds -> SymId(raw: 0);
+    if sa.raw != sb.raw {
+      ord' = ord_cmp_int(sa.raw, sb.raw);
+    };
+  }.ord;
+  if !ord_is_eq(res) then res else ord_cmp_int(a.len, b.len)
+}
+
+/// Compares two canonical `[ClosedI64]` interval-set arrays lexicographically by `(lo, hi)`.
+cmp_interval_slice(a: [ClosedI64], b: [ClosedI64]) -> Ord {
+  n = if a.len < b.len then a.len else b.len;
+  res = loop i {
+    initial .ord: Ord = #eq;
+    while i < n && ord_is_eq(ord);
+    xa = a[i] else #outOfBounds -> ClosedI64(lo: 0, hi: 0);
+    xb = b[i] else #outOfBounds -> ClosedI64(lo: 0, hi: 0);
+    if xa.lo != xb.lo {
+      ord' = ord_cmp_int(xa.lo, xb.lo);
+    } else if xa.hi != xb.hi {
+      ord' = ord_cmp_int(xa.hi, xb.hi);
+    };
+  }.ord;
+  if !ord_is_eq(res) then res else ord_cmp_int(a.len, b.len)
+}
+
+/// Fast-path comparison for distinct variants and scalar/empty-atom values.
+cmp_scalar_fast(a: ValNode, b: ValNode) -> Ord | #compound {
+  da = val_node_rank(a);
+  db = val_node_rank(b);
+  if da != db { ord_cmp_int(da, db) } else {
+    match (a, b) {
+      (#unit, #unit) -> #eq,
+      (#unboundKey, #unboundKey) -> #eq,
+      (#bool(x), #bool(y)) -> cmp_bool(x, y),
+      (#int(x), #int(y)) -> int_cmp(x, y),
+      (#rat(x), #rat(y)) -> rat_cmp(x, y),
+      (#f64(x), #f64(y)) -> canon_f64_cmp(x, y),
+      (#str(x), #str(y)) -> cmp_str(x, y),
+      (#bytes(x), #bytes(y)) -> cmp_int_slice(x, y),
+      (#range(x), #range(y)) -> int_range_cmp(x, y),
+      (#intervalSet(x), #intervalSet(y)) -> cmp_interval_slice(x, y),
+      (#lazy(x), #lazy(y)) -> ord_cmp_int(x.raw, y.raw),
+      (#atom(nx, px), #atom(ny, py)) -> if px.len == 0 && py.len == 0 { ord_cmp_int(nx.raw, ny.raw) } else {
+        #compound
+      },
+      _ -> #compound,
+    }
+  }
+}
+
+/// Explicit work item for iterative [val_cmp].
+type ValCmpWork = #vals(ValId, ValId) | #syms(SymId, SymId) | #ints(int, int);
+
+/// Pushes a reversed pair-wise slice comparison onto [stack].
+push_val_slice_cmp(xs: [ValId], ys: [ValId], stack: [ValCmpWork]) -> [ValCmpWork] {
+  s0 = stack.push(#ints(xs.len, ys.len));
+  n = if xs.len < ys.len then xs.len else ys.len;
+  loop i {
+    initial .st = s0;
+    while i < n;
+    idx = n - 1 - i;
+    vx = xs[idx] else #outOfBounds -> ValId(raw: 0);
+    vy = ys[idx] else #outOfBounds -> ValId(raw: 0);
+    st' = st.push(#vals(vx, vy));
+  }.st
+}
+
+/// Pushes a reversed `RecordEntry` slice comparison onto [stack].
+push_rec_cmp(xs: [RecordEntry], ys: [RecordEntry], stack: [ValCmpWork]) -> [ValCmpWork] {
+  s0 = stack.push(#ints(xs.len, ys.len));
+  n = if xs.len < ys.len then xs.len else ys.len;
+  loop i {
+    initial .st = s0;
+    while i < n;
+    idx = n - 1 - i;
+    ex = xs[idx] else #outOfBounds -> RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+    ey = ys[idx] else #outOfBounds -> RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+    st' = st.push(#vals(ex.val, ey.val)).push(#syms(ex.key, ey.key));
+  }.st
+}
+
+/// Pushes a reversed `FamilyEntry` slice comparison onto [stack].
+push_fam_cmp(xs: [FamilyEntry], ys: [FamilyEntry], stack: [ValCmpWork]) -> [ValCmpWork] {
+  s0 = stack.push(#ints(xs.len, ys.len));
+  n = if xs.len < ys.len then xs.len else ys.len;
+  loop i {
+    initial .st = s0;
+    while i < n;
+    idx = n - 1 - i;
+    ex = xs[idx] else #outOfBounds -> FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    ey = ys[idx] else #outOfBounds -> FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    st' = st.push(#vals(ex.val, ey.val)).push(#vals(ex.key, ey.key));
+  }.st
+}
+
+/// Performs one iterative comparison step between nodes [a] and [b].
+cmp_val_step(a: ValNode, b: ValNode, stack: [ValCmpWork]) -> (Ord, [ValCmpWork]) = match cmp_scalar_fast(
+  a,
+  b,
+) {
+  #compound -> match (a, b) {
+    (#atom(nx, px), #atom(ny, py)) -> {
+      no = ord_cmp_int(nx.raw, ny.raw);
+      if !ord_is_eq(no) then (no, stack) else (#eq, push_val_slice_cmp(px, py, stack))
+    },
+    (#tuple(xs), #tuple(ys)) -> (#eq, push_val_slice_cmp(xs, ys, stack)),
+    (#keyPath(xs), #keyPath(ys)) -> (#eq, push_val_slice_cmp(xs, ys, stack)),
+    (#record(xs), #record(ys)) -> (#eq, push_rec_cmp(xs, ys, stack)),
+    (#family(xs), #family(ys)) -> (#eq, push_fam_cmp(xs, ys, stack)),
+    (#closure(cx), #closure(cy)) -> {
+      po = cmp_sym_slice(cx.params, cy.params);
+      if !ord_is_eq(po) { (po, stack) } else {
+        bo = ord_cmp_int(cx.body.raw, cy.body.raw);
+        if !ord_is_eq(bo) then (bo, stack) else (#eq, push_rec_cmp(cx.captures, cy.captures, stack))
+      }
+    },
+    _ -> (#eq, stack),
+  },
+  ord -> (ord, stack),
+};
+
+/// Iteratively compares two semantic values [lhs] and [rhs] under `Ord for Value`.
+///
+/// Mirrors `value_ord_traits.rs::Ord::cmp` with numeric `SymId` ordering and zero recursion.
+val_cmp(va: ValArena, lhs: ValId, rhs: ValId) -> Ord {
+  if lhs.raw == rhs.raw { #eq } else {
+    na = val_get(va, lhs);
+    nb = val_get(va, rhs);
+    match cmp_scalar_fast(na, nb) {
+      #compound -> {
+        empty_w: [ValCmpWork] = [];
+        loop {
+          initial .stack: [ValCmpWork] = [#vals(lhs, rhs)];
+          initial .ord: Ord = #eq;
+          while stack.len > 0 && ord_is_eq(ord);
+          (rest, item) = stack.pop() else #empty -> (empty_w, #ints(0, 0));
+          match item {
+            #syms(sa, sb) -> {
+              stack' = rest;
+              ord' = ord_cmp_int(sa.raw, sb.raw);
+            },
+            #ints(ia, ib) -> {
+              stack' = rest;
+              ord' = ord_cmp_int(ia, ib);
+            },
+            #vals(va_id, vb_id) -> {
+              (o, next_st) = cmp_val_step(val_get(va, va_id), val_get(va, vb_id), rest);
+              stack' = next_st;
+              ord' = o;
+            },
+          };
+        }.ord
+      },
+      ord -> ord,
+    }
+  }
+}
+
+/// Returns `true` iff [lhs] and [rhs] are structurally equal under `Eq for Value`.
+val_eq(va: ValArena, lhs: ValId, rhs: ValId) -> bool = ord_is_eq(val_cmp(va, lhs, rhs));
+
+/// Feeds an exact [Int] into [h] using canonical `IntHashTokens` matching `zed_num::Int::hash`.
+det_hash_int(h: DetHasher, n: Int) -> DetHasher {
+  toks = int_hash_tokens(n);
+  h1 = h.write_u8(toks.sign_tag).write_u64(toks.u64_digits.len);
+  loop i {
+    initial .cur = h1;
+    while i < toks.u64_digits.len;
+    d = toks.u64_digits[i] else #outOfBounds -> 0;
+    cur' = cur.write_u64(d);
+  }.cur
+}
+
+/// Feeds an [IntRange] into [h] using its canonical extensional key.
+det_hash_range(h: DetHasher, r: IntRange) -> DetHasher = match int_range_extensional_key(r) {
+  #empty -> h.write_u8(0),
+  #open(s) -> det_hash_int(h.write_u8(1), s).write_u8(0),
+  #closed(s, hi) -> det_hash_int(det_hash_int(h.write_u8(1), s).write_u8(1), hi),
+};
+
+/// Work item for iterative deterministic 64-bit value hashing.
+type ValHashItem = #val(ValId) | #sym(SymId) | #len(int);
+
+/// Hashes a scalar [ValNode] into [h] when possible, returning `#compound` for containers.
+det_hash_scalar(h: DetHasher, node: ValNode) -> DetHasher | #compound = match node {
+  #unit -> h.write_u8(0),
+  #unboundKey -> h.write_u8(16),
+  #bool(b) -> h.write_u8(1).write_u8(if b then 1 else 0),
+  #int(n) -> det_hash_int(h.write_u8(2), n),
+  #rat(r) -> det_hash_int(det_hash_int(h.write_u8(3), rat_num(r)), rat_den(r)),
+  #f64(f) -> h.write_u8(4).write_u64(canon_f64_to_bits(f)),
+  #str(s) -> h.write_u8(5).write_str_hash(s),
+  #bytes(bs) -> h.write_u8(6).write_u64(bs.len).write(bs),
+  #range(r) -> det_hash_range(h.write_u8(11), r),
+  #intervalSet(ivs) -> loop i {
+    initial .cur = h.write_u8(12).write_u64(ivs.len);
+    while i < ivs.len;
+    iv = ivs[i] else #outOfBounds -> ClosedI64(lo: 0, hi: 0);
+    cur' = cur.write_i64(iv.lo).write_i64(iv.hi);
+  }.cur,
+  #lazy(fid) -> h.write_u8(15).write_u32(fid.raw),
+  _ -> #compound,
+};
+
+/// Pushes reversed value items onto a hash worklist.
+push_hash_vals_rev(xs: [ValId], stack: [ValHashItem]) -> [ValHashItem] = loop i {
+  initial .st = stack;
+  while i < xs.len;
+  v = xs[xs.len - 1 - i] else #outOfBounds -> ValId(raw: 0);
+  st' = st.push(#val(v));
+}.st;
+
+/// Pushes reversed record entries onto a hash worklist.
+push_hash_recs_rev(xs: [RecordEntry], stack: [ValHashItem]) -> [ValHashItem] = loop i {
+  initial .st = stack;
+  while i < xs.len;
+  e = xs[xs.len - 1 - i] else #outOfBounds -> RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+  st' = st.push(#val(e.val)).push(#sym(e.key));
+}.st;
+
+/// Hashes one compound [ValNode] step, updating [h] and [rest].
+step_hash_compound(h: DetHasher, node: ValNode, rest: [ValHashItem]) -> (DetHasher, [ValHashItem]) {
+  h0 = h.write_u8(val_node_rank(node));
+  match node {
+    #atom(name, payload) -> (
+      h0.write_u32(name.raw).write_u64(payload.len),
+      push_hash_vals_rev(payload, rest),
+    ),
+    #tuple(xs) -> (h0.write_u64(xs.len), push_hash_vals_rev(xs, rest)),
+    #keyPath(xs) -> (h0.write_u64(xs.len), push_hash_vals_rev(xs, rest)),
+    #record(fs) -> (h0.write_u64(fs.len), push_hash_recs_rev(fs, rest)),
+    #family(es) -> {
+      d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+      s1 = loop i {
+        initial .s = rest;
+        while i < es.len;
+        e = es[es.len - 1 - i] else #outOfBounds -> d;
+        s' = s.push(#val(e.val)).push(#val(e.key));
+      }.s;
+      (h0.write_u64(es.len), s1)
+    },
+    #closure(cl) -> {
+      hp = loop i {
+        initial .c = h0.write_u64(cl.params.len);
+        while i < cl.params.len;
+        p = cl.params[i] else #outOfBounds -> SymId(raw: 0);
+        c' = c.write_u32(p.raw);
+      }.c;
+      (hp.write_u32(cl.body.raw), push_hash_recs_rev(cl.captures, rest.push(#len(cl.captures.len))))
+    },
+    _ -> (h0, rest),
+  }
+}
+
+/// Computes an iterative deterministic 64-bit hash of [root] mirroring `Hash for Value`.
+val_det_hash(va: ValArena, root: ValId) -> int {
+  empty_h: [ValHashItem] = [];
+  st = loop {
+    initial .h = det_hasher_new();
+    initial .stack: [ValHashItem] = [#val(root)];
+    while stack.len > 0;
+    (rest, item) = stack.pop() else #empty -> (empty_h, #len(0));
+    match item {
+      #sym(s) -> {
+        h' = h.write_u32(s.raw);
+        stack' = rest;
+      },
+      #len(n) -> {
+        h' = h.write_u64(n);
+        stack' = rest;
+      },
+      #val(vid) -> {
+        node = val_get(va, vid);
+        match det_hash_scalar(h, node) {
+          #compound -> {
+            (h1, st1) = step_hash_compound(h, node, rest);
+            h' = h1;
+            stack' = st1;
+          },
+          h_next -> {
+            h' = h_next;
+            stack' = rest;
+          },
+        };
+      },
+    };
+  };
+  st.h.finish
+}

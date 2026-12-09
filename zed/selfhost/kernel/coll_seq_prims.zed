@@ -1,0 +1,290 @@
+//! Persistent array primitive evaluation (`ArrayLen`, `ArrayPush`, `ArrayPop`, `ArraySet`, `ArraySlice`,
+//! `ArrayConcat`) over [CollStore] (`zed/selfhost/kernel/coll_seq_prims.zed`).
+//!
+//! Mirrors the `Array*` half of `crates/zed-kernel/src/coll_seq_prims.rs` 1-to-1 using arena-backed
+//! persistent sequences (`PSeqArena`).
+
+import kernel.coll_store.{
+  CollRes,
+  CollStore,
+  ValidatedArg,
+  coll_from_val_res,
+  coll_propagate_args,
+  coll_store_is_pvec,
+  coll_store_pvec_root,
+  coll_store_val_pvec,
+};
+
+import kernel.error.{BuiltinAtoms, KernelError};
+
+import kernel.pseq.{pseq_build_from_vec, pseq_concat, pseq_len, pseq_pop, pseq_push, pseq_set, pseq_slice};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{ValArena, ValId, val_atom, val_get, val_i64, val_is_atom, val_tuple};
+
+import num.int.{Int, int_is_negative};
+
+import num.int.convert.{int_to_i64};
+
+/// Result of resolving or materializing a persistent sequence root inside [CollStore].
+type EnsureRootRes = #ok(store: CollStore, root: int) | #err(err: KernelError);
+
+/// Returns `true` when [vid] is an array (`Tuple` or `Lazy(PVec)`).
+is_array_val(store: CollStore, vid: ValId) -> bool = match val_get(store.vals, vid) {
+  #tuple(_) -> true,
+  #lazy(_) -> coll_store_is_pvec(store, vid),
+  _ -> false,
+};
+
+/// Returns `true` when [vid] holds a `Value::Int`.
+is_int_val(va: ValArena, vid: ValId) -> bool = match val_get(va, vid) { #int(_) -> true, _ -> false };
+
+/// Ensures [vid] has a `PVec` root in `store.pvecs` (materializing `Tuple` if needed).
+ensure_pvec_root(store: CollStore, vid: ValId, prim: Prim) -> EnsureRootRes = match val_get(store.vals, vid) {
+  #lazy(fid) -> {
+    r = coll_store_pvec_root(store, fid);
+    if r.valid then #ok(store, r.root) else #err(#typeMismatch(prim))
+  },
+  #tuple(xs) -> {
+    raw_ids = loop i {
+      initial .out: [int] = [];
+      while i < xs.len;
+      out' = out.push((xs[i] else #outOfBounds -> ValId(raw: 0)).raw);
+    }.out;
+    (pvecs1, root) = pseq_build_from_vec(store.pvecs, raw_ids);
+    #ok(
+      CollStore(
+        vals: store.vals,
+        pmaps: store.pmaps,
+        pvecs: pvecs1,
+        pbytes: store.pbytes,
+        handles: store.handles,
+      ),
+      root,
+    )
+  },
+  _ -> #err(#typeMismatch(prim)),
+};
+
+/// Clamps exact `[s, e)` bounds into `0..=len` with `hi >= lo`.
+clamp_slice_bounds(s: Int, e: Int, len: int) -> (int, int) {
+  lo = if int_is_negative(s) { 0 } else {
+    match int_to_i64(s) { #none -> len, n -> if n < 0 then 0 else if n > len then len else n }
+  };
+  hi_raw = if int_is_negative(e) { 0 } else {
+    match int_to_i64(e) { #none -> len, n -> if n < 0 then 0 else if n > len then len else n }
+  };
+  (lo, if hi_raw > lo then hi_raw else lo)
+}
+
+/// Returns `#ok(store1, #outOfBounds)` inside [store].
+ok_oob(store: CollStore, atoms: BuiltinAtoms) -> CollRes {
+  (va1, av) = val_atom(store.vals, atoms.out_of_bounds);
+  coll_from_val_res(store, #ok(va1, av))
+}
+
+/// Evaluates `ArraySet(arr, idx, val)`.
+eval_array_set(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
+  prim: Prim = #arraySet;
+  if args.len != 3 { #err(#typeMismatch(prim)) } else {
+    arr = args[0] else #outOfBounds -> ValId(raw: 0);
+    idx = args[1] else #outOfBounds -> ValId(raw: 0);
+    val = args[2] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(store.vals, arr) || val_is_atom(store.vals, idx) {
+      coll_propagate_args(
+        store,
+        prim,
+        [
+          ValidatedArg(val: arr, valid_carrier: is_array_val(store, arr)),
+          ValidatedArg(val: idx, valid_carrier: is_int_val(store.vals, idx)),
+        ],
+        atoms,
+      )
+    } else {
+      match val_get(store.vals, idx) {
+        #int(i) -> match ensure_pvec_root(store, arr, prim) {
+          #err(e) -> #err(e),
+          #ok(s1, root) -> match int_to_i64(i) {
+            #none -> ok_oob(s1, atoms),
+            pos -> if pos < 0 || pos >= pseq_len(s1.pvecs, root) { ok_oob(s1, atoms) } else {
+              match pseq_set(s1.pvecs, root, pos, val.raw) {
+                #none -> ok_oob(s1, atoms),
+                (pvecs2, next_root) -> {
+                  s2 = CollStore(
+                    vals: s1.vals,
+                    pmaps: s1.pmaps,
+                    pvecs: pvecs2,
+                    pbytes: s1.pbytes,
+                    handles: s1.handles,
+                  );
+                  (s3, lv) = coll_store_val_pvec(s2, next_root);
+                  #ok(s3, lv)
+                },
+              }
+            },
+          },
+        },
+        _ -> #err(#typeMismatch(prim)),
+      }
+    }
+  }
+}
+
+/// Evaluates `ArraySlice(arr, start, end)`.
+eval_array_slice(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
+  prim: Prim = #arraySlice;
+  if args.len != 3 { #err(#typeMismatch(prim)) } else {
+    arr = args[0] else #outOfBounds -> ValId(raw: 0);
+    st_v = args[1] else #outOfBounds -> ValId(raw: 0);
+    en_v = args[2] else #outOfBounds -> ValId(raw: 0);
+    va = store.vals;
+    if val_is_atom(va, arr) || val_is_atom(va, st_v) || val_is_atom(va, en_v) {
+      coll_propagate_args(
+        store,
+        prim,
+        [
+          ValidatedArg(val: arr, valid_carrier: is_array_val(store, arr)),
+          ValidatedArg(val: st_v, valid_carrier: is_int_val(va, st_v)),
+          ValidatedArg(val: en_v, valid_carrier: is_int_val(va, en_v)),
+        ],
+        atoms,
+      )
+    } else {
+      match val_get(va, st_v) {
+        #int(s) -> match val_get(va, en_v) {
+          #int(e) -> match ensure_pvec_root(store, arr, prim) {
+            #err(err) -> #err(err),
+            #ok(s1, root) -> {
+              (lo, hi) = clamp_slice_bounds(s, e, pseq_len(s1.pvecs, root));
+              (pvecs2, sl) = pseq_slice(s1.pvecs, root, lo, hi);
+              s2 = CollStore(
+                vals: s1.vals,
+                pmaps: s1.pmaps,
+                pvecs: pvecs2,
+                pbytes: s1.pbytes,
+                handles: s1.handles,
+              );
+              (s3, lv) = coll_store_val_pvec(s2, sl);
+              #ok(s3, lv)
+            },
+          },
+          _ -> #err(#typeMismatch(prim)),
+        },
+        _ -> #err(#typeMismatch(prim)),
+      }
+    }
+  }
+}
+
+/// Evaluates `ArrayConcat(lhs, rhs)`.
+eval_array_concat(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
+  prim: Prim = #arrayConcat;
+  if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    lhs = args[0] else #outOfBounds -> ValId(raw: 0);
+    rhs = args[1] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(store.vals, lhs) || val_is_atom(store.vals, rhs) {
+      coll_propagate_args(
+        store,
+        prim,
+        [
+          ValidatedArg(val: lhs, valid_carrier: is_array_val(store, lhs)),
+          ValidatedArg(val: rhs, valid_carrier: is_array_val(store, rhs)),
+        ],
+        atoms,
+      )
+    } else {
+      match ensure_pvec_root(store, lhs, prim) {
+        #err(e) -> #err(e),
+        #ok(s1, lr) -> match ensure_pvec_root(s1, rhs, prim) {
+          #err(e) -> #err(e),
+          #ok(s2, rr) -> {
+            (pvecs3, joined) = pseq_concat(s2.pvecs, lr, rr);
+            s3 = CollStore(
+              vals: s2.vals,
+              pmaps: s2.pmaps,
+              pvecs: pvecs3,
+              pbytes: s2.pbytes,
+              handles: s2.handles,
+            );
+            (s4, lv) = coll_store_val_pvec(s3, joined);
+            #ok(s4, lv)
+          },
+        },
+      }
+    }
+  }
+}
+
+/// Evaluates `ArrayLen`, `ArrayPush`, `ArrayPop`, `ArraySet`, `ArraySlice`, and `ArrayConcat`.
+eval_array_prim(store: CollStore, prim: Prim, args: [ValId], atoms: BuiltinAtoms) -> CollRes = match prim {
+  #arrayLen -> if args.len != 1 { #err(#typeMismatch(prim)) } else {
+    arr = args[0] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(store.vals, arr) { #ok(store, arr) } else {
+      match val_get(store.vals, arr) {
+        #tuple(xs) -> {
+          (va1, iv) = val_i64(store.vals, xs.len);
+          coll_from_val_res(store, #ok(va1, iv))
+        },
+        #lazy(fid) -> {
+          r = coll_store_pvec_root(store, fid);
+          if !r.valid { #err(#typeMismatch(prim)) } else {
+            (va1, iv) = val_i64(store.vals, pseq_len(store.pvecs, r.root));
+            coll_from_val_res(store, #ok(va1, iv))
+          }
+        },
+        _ -> #err(#typeMismatch(prim)),
+      }
+    }
+  },
+  #arrayPush -> if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    arr = args[0] else #outOfBounds -> ValId(raw: 0);
+    elem = args[1] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(store.vals, arr) { #ok(store, arr) } else {
+      match ensure_pvec_root(store, arr, prim) {
+        #err(e) -> #err(e),
+        #ok(s1, root) -> {
+          (pvecs2, next_r) = pseq_push(s1.pvecs, root, elem.raw);
+          s2 = CollStore(
+            vals: s1.vals,
+            pmaps: s1.pmaps,
+            pvecs: pvecs2,
+            pbytes: s1.pbytes,
+            handles: s1.handles,
+          );
+          (s3, lv) = coll_store_val_pvec(s2, next_r);
+          #ok(s3, lv)
+        },
+      }
+    }
+  },
+  #arrayPop -> if args.len != 1 { #err(#typeMismatch(prim)) } else {
+    arr = args[0] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(store.vals, arr) { #ok(store, arr) } else {
+      match ensure_pvec_root(store, arr, prim) {
+        #err(e) -> #err(e),
+        #ok(s1, root) -> match pseq_pop(s1.pvecs, root) {
+          #none -> {
+            (va1, av) = val_atom(s1.vals, atoms.empty);
+            coll_from_val_res(s1, #ok(va1, av))
+          },
+          (pvecs2, rest_r, last_raw) -> {
+            s2 = CollStore(
+              vals: s1.vals,
+              pmaps: s1.pmaps,
+              pvecs: pvecs2,
+              pbytes: s1.pbytes,
+              handles: s1.handles,
+            );
+            (s3, rest_v) = coll_store_val_pvec(s2, rest_r);
+            (va3, tup) = val_tuple(s3.vals, [rest_v, ValId(raw: last_raw)]);
+            coll_from_val_res(s3, #ok(va3, tup))
+          },
+        },
+      }
+    }
+  },
+  #arraySet -> eval_array_set(store, args, atoms),
+  #arraySlice -> eval_array_slice(store, args, atoms),
+  _ -> eval_array_concat(store, args, atoms),
+};

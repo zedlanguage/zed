@@ -1,0 +1,415 @@
+//! Iterative canonical structural equality for `Map.diff`, range-summary identity, and key-bounded binary
+//! search / scan slicing (`zed/selfhost/kernel/diff_eq.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/diff_eq.rs` 1-to-1: distinguishes fixed-arity `Tuple` from sequence
+//! (`PVec`), compares `f64` by exact canonical bit pattern (`-0.0 != +0.0`, `NaN == NaN`), and resolves
+//! independently allocated persistent containers (`PVec`, `PBytes`, `PMap`, `Family`).
+
+import intern.interner.{SymId};
+
+import kernel.coll_store.{
+  CollRes,
+  CollStore,
+  coll_store_pbytes_root,
+  coll_store_pmap_root,
+  coll_store_pvec_root,
+  coll_store_resolve_pvec,
+  materialize_seq_to_family,
+};
+
+import kernel.error.{KernelError, OptInterner, OptVal, ValRes};
+
+import kernel.pmap.{pmap_to_entries};
+
+import kernel.prim_str_ext.{store_pvec_vals};
+
+import kernel.pseq.{pseq_to_vec};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_coll_sort.{val_family_new};
+
+import kernel.value_ord.{cmp_keys_opt, sort_family_entries};
+
+import kernel.value_ord_traits.{cmp_int_slice, cmp_interval_slice, val_eq};
+
+import kernel.value_types.{
+  FamilyEntry,
+  FamilyId,
+  RecordEntry,
+  ValArena,
+  ValId,
+  int_range_cmp,
+  val_f64,
+  val_get,
+  val_int,
+  val_is_atom,
+  val_rat,
+};
+
+import num.error.{ord_is_eq, ord_is_gt, ord_is_lt};
+
+import num.float.{F64_SIGN_MASK, canon_f64_from_bits, canon_f64_to_bits};
+
+import num.int.{int_cmp, int_zero};
+
+import num.rat.{rat_cmp, rat_zero};
+
+/// Normalized structural view of a value for `Map.diff` equality.
+type NormDiffVal = #tuple(xs: [ValId])
+  | #seq(xs: [ValId])
+  | #bytes(bs: [int])
+  | #map(es: [FamilyEntry])
+  | #other(val: ValId);
+
+/// Pair of values queued for iterative `diff_values_equal` comparison.
+struct ValPair { a: ValId, b: ValId }
+
+/// Returns `true` when two `FamilyId` handles share the exact same persistent container root.
+same_lazy_root(store: CollStore, fa: FamilyId, fb: FamilyId) -> bool = if fa.raw == fb.raw { true } else {
+  pva = coll_store_pvec_root(store, fa);
+  pvb = coll_store_pvec_root(store, fb);
+  if pva.valid && pvb.valid { pva.root == pvb.root } else {
+    pba = coll_store_pbytes_root(store, fa);
+    pbb = coll_store_pbytes_root(store, fb);
+    if pba.valid && pbb.valid { pba.root == pbb.root } else {
+      pma = coll_store_pmap_root(store, fa);
+      pmb = coll_store_pmap_root(store, fb);
+      pma.valid && pmb.valid && pma.root == pmb.root
+    }
+  }
+};
+
+/// Normalizes [vid] for `Map.diff` equality without collapsing `PVec` into `Tuple`.
+normalize_diff_val(store: CollStore, vid: ValId, interner: OptInterner) -> NormDiffVal = match val_get(
+  store.vals,
+  vid,
+) {
+  #tuple(xs) -> #tuple(xs),
+  #bytes(bs) -> #bytes(bs),
+  #family(es) -> #map(sort_family_entries(store.vals, es, interner)),
+  #lazy(fid) -> {
+    pv = coll_store_resolve_pvec(store, vid);
+    if pv.valid { #seq(pv.items) } else {
+      pb = coll_store_pbytes_root(store, fid);
+      if pb.valid { #bytes(pseq_to_vec(store.pbytes, pb.root)) } else {
+        pm = coll_store_pmap_root(store, fid);
+        if pm.valid {
+          #map(sort_family_entries(store.vals, pmap_to_entries(store.pmaps, pm.root), interner))
+        } else { #other(vid) }
+      }
+    }
+  },
+  _ -> #other(vid),
+};
+
+/// Pushes zipped element pairs from [xs] and [ys] onto [stack] if lengths match.
+push_diff_pairs(xs: [ValId], ys: [ValId], stack: [ValPair]) -> (bool, [ValPair]) = if xs.len != ys.len {
+  (false, stack)
+} else {
+  s1 = loop i {
+    initial .st = stack;
+    while i < xs.len;
+    a = xs[i] else #outOfBounds -> ValId(raw: 0);
+    b = ys[i] else #outOfBounds -> ValId(raw: 0);
+    st' = st.push(ValPair(a:, b:));
+  }.st;
+  (true, s1)
+};
+
+/// Compares two non-container `NormDiffVal::Other` leaves, pushing child pairs for atoms/records.
+step_other_diff_eq(va: ValArena, a: ValId, b: ValId, stack: [ValPair]) -> (bool, [ValPair]) {
+  na = val_get(va, a);
+  nb = val_get(va, b);
+  match na {
+    #unit -> (match nb { #unit -> true, _ -> false }, stack),
+    #unboundKey -> (match nb { #unboundKey -> true, _ -> false }, stack),
+    #bool(x) -> (match nb { #bool(y) -> x == y, _ -> false }, stack),
+    #int(x) -> (match nb { #int(y) -> ord_is_eq(int_cmp(x, y)), _ -> false }, stack),
+    #rat(x) -> (match nb { #rat(y) -> ord_is_eq(rat_cmp(x, y)), _ -> false }, stack),
+    #f64(x) -> (match nb { #f64(y) -> canon_f64_to_bits(x) == canon_f64_to_bits(y), _ -> false }, stack),
+    #str(x) -> (match nb { #str(y) -> x == y, _ -> false }, stack),
+    #range(x) -> (match nb { #range(y) -> ord_is_eq(int_range_cmp(x, y)), _ -> false }, stack),
+    #intervalSet(x) -> (
+      match nb { #intervalSet(y) -> ord_is_eq(cmp_interval_slice(x, y)), _ -> false },
+      stack,
+    ),
+    #closure(_) -> (val_eq(va, a, b), stack),
+    #atom(ka, pa) -> match nb {
+      #atom(kb, pb) -> if ka.raw == kb.raw then push_diff_pairs(pa, pb, stack) else (false, stack),
+      _ -> (false, stack),
+    },
+    #keyPath(xs) -> match nb { #keyPath(ys) -> push_diff_pairs(xs, ys, stack), _ -> (false, stack) },
+    #record(xs) -> match nb {
+      #record(ys) -> if xs.len != ys.len { (false, stack) } else {
+        dr = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+        res = loop i {
+          initial .ok = true;
+          initial .st = stack;
+          while i < xs.len && ok;
+          ex = xs[i] else #outOfBounds -> dr;
+          ey = ys[i] else #outOfBounds -> dr;
+          if ex.key.raw != ey.key.raw {
+            ok' = false;
+          } else {
+            st' = st.push(ValPair(a: ex.val, b: ey.val));
+          };
+        };
+        (res.ok, res.st)
+      },
+      _ -> (false, stack),
+    },
+    _ -> (false, stack),
+  }
+}
+
+/// Compares two sorted map entry slices by key, pushing value pairs onto [stack].
+push_diff_map_pairs(
+  va: ValArena,
+  ma: [FamilyEntry],
+  mb: [FamilyEntry],
+  interner: OptInterner,
+  stack: [ValPair],
+) -> (bool, [ValPair]) = if ma.len != mb.len { (false, stack) } else {
+  df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  res = loop i {
+    initial .ok = true;
+    initial .st = stack;
+    while i < ma.len && ok;
+    ea = ma[i] else #outOfBounds -> df;
+    eb = mb[i] else #outOfBounds -> df;
+    if !ord_is_eq(cmp_keys_opt(va, ea.key, eb.key, interner)) {
+      ok' = false;
+    } else {
+      st' = st.push(ValPair(a: ea.val, b: eb.val));
+    };
+  };
+  (res.ok, res.st)
+};
+
+/// Returns `true` iff [lhs] and [rhs] are canonically equal for `Map.diff` (`diff_values_equal`).
+diff_values_equal(store: CollStore, lhs: ValId, rhs: ValId, interner: OptInterner) -> bool {
+  empty_p: [ValPair] = [];
+  d_pair = ValPair(a: ValId(raw: 0), b: ValId(raw: 0));
+  loop {
+    initial .stack: [ValPair] = [ValPair(a: lhs, b: rhs)];
+    initial .eq = true;
+    while stack.len > 0 && eq;
+    (rest, pair) = stack.pop() else #empty -> (empty_p, d_pair);
+    same_root = match val_get(store.vals, pair.a) {
+      #lazy(fa) -> match val_get(store.vals, pair.b) {
+        #lazy(fb) -> same_lazy_root(store, fa, fb),
+        _ -> false,
+      },
+      _ -> false,
+    };
+    if same_root {
+      stack' = rest;
+    } else {
+      na = normalize_diff_val(store, pair.a, interner);
+      nb = normalize_diff_val(store, pair.b, interner);
+      (ok_step, s_next) = match na {
+        #tuple(xs) -> match nb { #tuple(ys) -> push_diff_pairs(xs, ys, rest), _ -> (false, rest) },
+        #seq(xs) -> match nb { #seq(ys) -> push_diff_pairs(xs, ys, rest), _ -> (false, rest) },
+        #bytes(xa) -> match nb { #bytes(xb) -> (ord_is_eq(cmp_int_slice(xa, xb)), rest), _ -> (false, rest) },
+        #map(ma) -> match nb {
+          #map(mb) -> push_diff_map_pairs(store.vals, ma, mb, interner, rest),
+          _ -> (false, rest),
+        },
+        #other(va_id) -> match nb {
+          #other(vb_id) -> step_other_diff_eq(store.vals, va_id, vb_id, rest),
+          _ -> (false, rest),
+        },
+      };
+      eq' = ok_step;
+      stack' = s_next;
+    };
+  }.eq
+}
+
+/// Returns the additive identity for an empty `SeqRangeSummary` slice (`empty_range_summary_identity`).
+empty_range_summary_identity(va: ValArena, elems: [ValId], carrier_hint: int, prim: Prim) -> ValRes {
+  found = loop i {
+    initial .kind = -1;
+    while i < elems.len && kind < 0;
+    v = elems[i] else #outOfBounds -> ValId(raw: 0);
+    if !val_is_atom(va, v) {
+      kind' = match val_get(va, v) { #int(_) -> 1, #f64(_) -> 2, #rat(_) -> 3, _ -> 99 };
+    };
+  }.kind;
+  eff = if found >= 0 then found else carrier_hint;
+  if eff == 0 || eff == 1 {
+    (va1, v) = val_int(va, int_zero());
+    #ok(va1, v)
+  } else if eff == 2 {
+    (va1, v) = val_f64(va, canon_f64_from_bits(F64_SIGN_MASK));
+    #ok(va1, v)
+  } else if eff == 3 {
+    (va1, v) = val_rat(va, rat_zero());
+    #ok(va1, v)
+  } else { #err(#typeMismatch(prim)) }
+}
+
+/// Key-interval bounds for `SeqSliceByKey` (`diff_eq.rs::KeySliceBounds`).
+struct KeySliceBounds { lo: ValId, hi: OptVal, inclusive_hi: bool, is_desc: bool }
+
+/// Returns `true` when [key] lies within [bounds] under optional [interner].
+key_in_bounds(va: ValArena, key: ValId, bounds: KeySliceBounds, interner: OptInterner) -> bool = if ord_is_lt(
+  cmp_keys_opt(va, key, bounds.lo, interner),
+) { false } else if !bounds.hi.valid { true } else {
+  o = cmp_keys_opt(va, key, bounds.hi.val, interner);
+  if ord_is_lt(o) then true else if ord_is_eq(o) then bounds.inclusive_hi else false
+};
+
+/// Result of a partition binary search (`#pos` index, `#early` atom short-circuit, or `#err`).
+type BSearchPartRes = #pos(store: CollStore, idx: int)
+  | #early(store: CollStore, atom_val: ValId)
+  | #err(err: KernelError);
+
+/// Result of key-range binary search returning `(start, end)` bounds.
+type BSearchBoundsRes = #span(store: CollStore, start: int, end: int)
+  | #early(store: CollStore, atom_val: ValId)
+  | #err(err: KernelError);
+
+/// Evaluates one partition point in `0..=n` via binary search using [eval_key_at].
+bsearch_part_with(
+  store: CollStore,
+  n: int,
+  eval_key_at: (CollStore, int) -> CollRes,
+  pred_left: (ValArena, ValId) -> bool,
+) -> BSearchPartRes {
+  st = loop {
+    initial .cur_s = store;
+    initial .lo = 0;
+    initial .hi = n;
+    initial .stop_kind = 0;
+    initial .early_v = ValId(raw: 0);
+    initial .err_v: KernelError = #outOfFuel;
+    while lo < hi && stop_kind == 0;
+    mid = lo + (hi - lo) div 2;
+    match eval_key_at(cur_s, mid) {
+      #err(e) -> {
+        stop_kind' = 2;
+        err_v' = e;
+      },
+      #ok(s1, k) -> {
+        cur_s' = s1;
+        if val_is_atom(s1.vals, k) {
+          stop_kind' = 1;
+          early_v' = k;
+        } else if pred_left(s1.vals, k) {
+          lo' = mid + 1;
+        } else {
+          hi' = mid;
+        };
+      },
+    };
+  };
+  if st.stop_kind == 2 { #err(st.err_v) } else if st.stop_kind == 1 { #early(st.cur_s, st.early_v) } else {
+    #pos(st.cur_s, st.lo)
+  }
+}
+
+/// Binary-searches sorted sequence `0..<n` for [bounds] using [eval_key_at] (`bsearch_seq_bounds`).
+bsearch_seq_bounds_with(
+  store: CollStore,
+  n: int,
+  bounds: KeySliceBounds,
+  interner: OptInterner,
+  eval_key_at: (CollStore, int) -> CollRes,
+) -> BSearchBoundsRes {
+  below_hi = (va: ValArena, k: ValId) -> {
+    o = cmp_keys_opt(va, k, bounds.hi.val, interner);
+    if ord_is_lt(o) then true else if ord_is_eq(o) then bounds.inclusive_hi else false
+  };
+  if !bounds.is_desc {
+    p_lo = (va: ValArena, k: ValId) -> ord_is_lt(cmp_keys_opt(va, k, bounds.lo, interner));
+    match bsearch_part_with(store, n, eval_key_at, p_lo) {
+      #err(e) -> #err(e),
+      #early(s1, av) -> #early(s1, av),
+      #pos(s1, start) -> if !bounds.hi.valid { #span(s1, start, n) } else {
+        match bsearch_part_with(s1, n, eval_key_at, below_hi) {
+          #err(e) -> #err(e),
+          #early(s2, av) -> #early(s2, av),
+          #pos(s2, end) -> #span(s2, start, if end > start then end else start),
+        }
+      },
+    }
+  } else {
+    not_below_hi = (va: ValArena, k: ValId) -> !below_hi(va, k);
+    start_res: BSearchPartRes = if !bounds.hi.valid { #pos(store, 0) } else {
+      bsearch_part_with(store, n, eval_key_at, not_below_hi)
+    };
+    match start_res {
+      #err(e) -> #err(e),
+      #early(s1, av) -> #early(s1, av),
+      #pos(s1, start) -> {
+        p_ge = (va: ValArena, k: ValId) -> !ord_is_lt(cmp_keys_opt(va, k, bounds.lo, interner));
+        match bsearch_part_with(s1, n, eval_key_at, p_ge) {
+          #err(e) -> #err(e),
+          #early(s2, av) -> #early(s2, av),
+          #pos(s2, end) -> #span(s2, start, if end > start then end else start),
+        }
+      },
+    }
+  }
+}
+
+/// Linearly filters ordered [entries] by [bounds] using [eval_key_kv] (`slice_scan_by_key`).
+slice_scan_entries_with(
+  store: CollStore,
+  entries: [FamilyEntry],
+  bounds: KeySliceBounds,
+  preserve_map: bool,
+  interner: OptInterner,
+  eval_key_kv: (CollStore, ValId, ValId) -> CollRes,
+) -> CollRes {
+  df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  st = loop i {
+    initial .cur_s = store;
+    initial .out_map: [FamilyEntry] = [];
+    initial .out_vec: [ValId] = [];
+    initial .stop_kind = 0;
+    initial .early_v = ValId(raw: 0);
+    initial .err_v: KernelError = #outOfFuel;
+    while i < entries.len && stop_kind == 0;
+    e = entries[i] else #outOfBounds -> df;
+    match eval_key_kv(cur_s, e.key, e.val) {
+      #err(err) -> {
+        stop_kind' = 2;
+        err_v' = err;
+      },
+      #ok(s1, key) -> {
+        cur_s' = s1;
+        if val_is_atom(s1.vals, key) {
+          stop_kind' = 1;
+          early_v' = key;
+        } else if key_in_bounds(s1.vals, key, bounds, interner) {
+          if preserve_map {
+            out_map' = out_map.push(e);
+          } else {
+            out_vec' = out_vec.push(e.val);
+          };
+        };
+      },
+    };
+  };
+  if st.stop_kind == 2 { #err(st.err_v) } else if st.stop_kind == 1 {
+    #ok(st.cur_s, st.early_v)
+  } else if preserve_map {
+    (va1, fv) = val_family_new(st.cur_s.vals, st.out_map);
+    #ok(
+      CollStore(
+        vals: va1,
+        pmaps: st.cur_s.pmaps,
+        pvecs: st.cur_s.pvecs,
+        pbytes: st.cur_s.pbytes,
+        handles: st.cur_s.handles,
+      ),
+      fv,
+    )
+  } else {
+    (s2, lv) = store_pvec_vals(st.cur_s, st.out_vec);
+    #ok(s2, lv)
+  }
+}

@@ -1,0 +1,416 @@
+//! Persistent byte-sequence (`Bytes*`) and integer-range (`RangeGet`, `RangeContains`, `RangeSlice`)
+//! primitive evaluation (`zed/selfhost/kernel/coll_bytes_prims.zed`).
+//!
+//! Mirrors the `Bytes*` and `Range*` halves of `crates/zed-kernel/src/coll_seq_prims.rs` 1-to-1.
+
+import kernel.coll_seq_prims.{EnsureRootRes, clamp_slice_bounds, is_int_val};
+
+import kernel.coll_store.{
+  CollRes,
+  CollStore,
+  ValidatedArg,
+  coll_from_val_res,
+  coll_propagate_args,
+  coll_store_is_pbytes,
+  coll_store_pbytes_root,
+  coll_store_val_pbytes,
+  propagate_checked_args,
+};
+
+import kernel.error.{BuiltinAtoms, ValRes};
+
+import kernel.pseq.{pseq_build_from_vec, pseq_concat, pseq_get, pseq_len, pseq_slice};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value.{merge_failure_atoms};
+
+import kernel.value_types.{
+  ValArena,
+  ValId,
+  int_range_contains_int,
+  int_range_half_open,
+  int_range_len,
+  val_atom,
+  val_bool,
+  val_bytes,
+  val_get,
+  val_i64,
+  val_int,
+  val_is_atom,
+  val_range,
+};
+
+import num.error.{ord_is_gt, ord_is_lt};
+
+import num.int.{int_add, int_cmp, int_is_negative, int_zero};
+
+import num.int.convert.{int_to_i64};
+
+/// Returns `true` when [vid] is a byte sequence (`Bytes` or `Lazy(PBytes)`).
+is_bytes_val(store: CollStore, vid: ValId) -> bool = match val_get(store.vals, vid) {
+  #bytes(_) -> true,
+  #lazy(_) -> coll_store_is_pbytes(store, vid),
+  _ -> false,
+};
+
+/// Returns `true` when [vid] holds a `Value::Range`.
+is_range_val(va: ValArena, vid: ValId) -> bool = match val_get(va, vid) { #range(_) -> true, _ -> false };
+
+/// Ensures [vid] has a `PBytes` root in `store.pbytes` (materializing `Bytes` if needed).
+ensure_pbytes_root(store: CollStore, vid: ValId, prim: Prim) -> EnsureRootRes = match val_get(
+  store.vals,
+  vid,
+) {
+  #lazy(fid) -> {
+    r = coll_store_pbytes_root(store, fid);
+    if r.valid then #ok(store, r.root) else #err(#typeMismatch(prim))
+  },
+  #bytes(raw) -> {
+    (pbytes1, root) = pseq_build_from_vec(store.pbytes, raw);
+    #ok(
+      CollStore(
+        vals: store.vals,
+        pmaps: store.pmaps,
+        pvecs: store.pvecs,
+        pbytes: pbytes1,
+        handles: store.handles,
+      ),
+      root,
+    )
+  },
+  _ -> #err(#typeMismatch(prim)),
+};
+
+/// Evaluates `BytesMake(b0, b1, ...)`.
+eval_bytes_make(va: ValArena, args: [ValId], atoms: BuiltinAtoms) -> ValRes {
+  scan = loop i {
+    initial .found: [ValId] = [];
+    initial .bad = false;
+    while i < args.len && !bad;
+    v = args[i] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(va, v) {
+      found' = found.push(v);
+    } else if !is_int_val(va, v) {
+      bad' = true;
+    };
+  };
+  if scan.bad { #err(#typeMismatch(#bytesMake)) } else if scan.found.len > 0 {
+    (va1, av) = merge_failure_atoms(va, scan.found, atoms);
+    #ok(va1, av)
+  } else {
+    built = loop i {
+      initial .out: [int] = [];
+      initial .invalid = false;
+      while i < args.len && !invalid;
+      v = args[i] else #outOfBounds -> ValId(raw: 0);
+      match val_get(va, v) {
+        #int(n) -> match int_to_i64(n) {
+          #none -> {
+            invalid' = true;
+          },
+          k -> if k >= 0 && k <= 255 {
+            out' = out.push(k);
+          } else {
+            invalid' = true;
+          },
+        },
+        _ -> {
+          invalid' = true;
+        },
+      };
+    };
+    if built.invalid {
+      (va1, av) = val_atom(va, atoms.invalid);
+      #ok(va1, av)
+    } else {
+      (va1, bv) = val_bytes(va, built.out);
+      #ok(va1, bv)
+    }
+  }
+}
+
+/// Evaluates `BytesGet(bs, idx)`.
+eval_bytes_get(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
+  prim: Prim = #bytesGet;
+  if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    bs = args[0] else #outOfBounds -> ValId(raw: 0);
+    idx = args[1] else #outOfBounds -> ValId(raw: 0);
+    va = store.vals;
+    if val_is_atom(va, bs) || val_is_atom(va, idx) {
+      coll_propagate_args(
+        store,
+        prim,
+        [
+          ValidatedArg(val: bs, valid_carrier: is_bytes_val(store, bs)),
+          ValidatedArg(val: idx, valid_carrier: is_int_val(va, idx)),
+        ],
+        atoms,
+      )
+    } else {
+      match val_get(va, idx) {
+        #int(i) -> {
+          byte_res: int | #oob | #bad = match val_get(va, bs) {
+            #bytes(raw) -> match int_to_i64(i) {
+              #none -> #oob,
+              p -> if p >= 0 && p < raw.len then (raw[p] else #outOfBounds -> 0) else #oob,
+            },
+            #lazy(fid) -> {
+              r = coll_store_pbytes_root(store, fid);
+              if !r.valid { #bad } else {
+                match int_to_i64(i) {
+                  #none -> #oob,
+                  p -> if p >= 0 && p < pseq_len(store.pbytes, r.root) {
+                    match pseq_get(store.pbytes, r.root, p) { #none -> #oob, b -> b }
+                  } else { #oob },
+                }
+              }
+            },
+            _ -> #bad,
+          };
+          match byte_res {
+            #bad -> #err(#typeMismatch(prim)),
+            #oob -> {
+              (va1, av) = val_atom(va, atoms.out_of_bounds);
+              coll_from_val_res(store, #ok(va1, av))
+            },
+            b -> {
+              (va1, iv) = val_i64(va, b);
+              coll_from_val_res(store, #ok(va1, iv))
+            },
+          }
+        },
+        _ -> #err(#typeMismatch(prim)),
+      }
+    }
+  }
+}
+
+/// Evaluates `BytesSlice(bs, start, end)`.
+eval_bytes_slice(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
+  prim: Prim = #bytesSlice;
+  if args.len != 3 { #err(#typeMismatch(prim)) } else {
+    bs = args[0] else #outOfBounds -> ValId(raw: 0);
+    st_v = args[1] else #outOfBounds -> ValId(raw: 0);
+    en_v = args[2] else #outOfBounds -> ValId(raw: 0);
+    va = store.vals;
+    if val_is_atom(va, bs) || val_is_atom(va, st_v) || val_is_atom(va, en_v) {
+      coll_propagate_args(
+        store,
+        prim,
+        [
+          ValidatedArg(val: bs, valid_carrier: is_bytes_val(store, bs)),
+          ValidatedArg(val: st_v, valid_carrier: is_int_val(va, st_v)),
+          ValidatedArg(val: en_v, valid_carrier: is_int_val(va, en_v)),
+        ],
+        atoms,
+      )
+    } else {
+      match val_get(va, st_v) {
+        #int(s) -> match val_get(va, en_v) {
+          #int(e) -> match ensure_pbytes_root(store, bs, prim) {
+            #err(err) -> #err(err),
+            #ok(s1, root) -> {
+              (lo, hi) = clamp_slice_bounds(s, e, pseq_len(s1.pbytes, root));
+              (pb2, sl) = pseq_slice(s1.pbytes, root, lo, hi);
+              s2 = CollStore(
+                vals: s1.vals,
+                pmaps: s1.pmaps,
+                pvecs: s1.pvecs,
+                pbytes: pb2,
+                handles: s1.handles,
+              );
+              (s3, lv) = coll_store_val_pbytes(s2, sl);
+              #ok(s3, lv)
+            },
+          },
+          _ -> #err(#typeMismatch(prim)),
+        },
+        _ -> #err(#typeMismatch(prim)),
+      }
+    }
+  }
+}
+
+/// Evaluates `BytesConcat(lhs, rhs)`.
+eval_bytes_concat(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
+  prim: Prim = #bytesConcat;
+  if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    lhs = args[0] else #outOfBounds -> ValId(raw: 0);
+    rhs = args[1] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(store.vals, lhs) || val_is_atom(store.vals, rhs) {
+      coll_propagate_args(
+        store,
+        prim,
+        [
+          ValidatedArg(val: lhs, valid_carrier: is_bytes_val(store, lhs)),
+          ValidatedArg(val: rhs, valid_carrier: is_bytes_val(store, rhs)),
+        ],
+        atoms,
+      )
+    } else {
+      match ensure_pbytes_root(store, lhs, prim) {
+        #err(e) -> #err(e),
+        #ok(s1, lr) -> match ensure_pbytes_root(s1, rhs, prim) {
+          #err(e) -> #err(e),
+          #ok(s2, rr) -> {
+            (pb3, joined) = pseq_concat(s2.pbytes, lr, rr);
+            s3 = CollStore(vals: s2.vals, pmaps: s2.pmaps, pvecs: s2.pvecs, pbytes: pb3, handles: s2.handles);
+            (s4, lv) = coll_store_val_pbytes(s3, joined);
+            #ok(s4, lv)
+          },
+        },
+      }
+    }
+  }
+}
+
+/// Evaluates `BytesMake`, `BytesLen`, `BytesGet`, `BytesSlice`, and `BytesConcat`.
+eval_bytes_prim(store: CollStore, prim: Prim, args: [ValId], atoms: BuiltinAtoms) -> CollRes = match prim {
+  #bytesMake -> coll_from_val_res(store, eval_bytes_make(store.vals, args, atoms)),
+  #bytesLen -> if args.len != 1 { #err(#typeMismatch(prim)) } else {
+    bs = args[0] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(store.vals, bs) { #ok(store, bs) } else {
+      match val_get(store.vals, bs) {
+        #bytes(raw) -> {
+          (va1, iv) = val_i64(store.vals, raw.len);
+          coll_from_val_res(store, #ok(va1, iv))
+        },
+        #lazy(fid) -> {
+          r = coll_store_pbytes_root(store, fid);
+          if !r.valid { #err(#typeMismatch(prim)) } else {
+            (va1, iv) = val_i64(store.vals, pseq_len(store.pbytes, r.root));
+            coll_from_val_res(store, #ok(va1, iv))
+          }
+        },
+        _ -> #err(#typeMismatch(prim)),
+      }
+    }
+  },
+  #bytesGet -> eval_bytes_get(store, args, atoms),
+  #bytesSlice -> eval_bytes_slice(store, args, atoms),
+  _ -> eval_bytes_concat(store, args, atoms),
+};
+
+/// Evaluates `RangeGet(rng, idx)`.
+eval_range_get(va: ValArena, args: [ValId], atoms: BuiltinAtoms) -> ValRes {
+  prim: Prim = #rangeGet;
+  if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    rng = args[0] else #outOfBounds -> ValId(raw: 0);
+    idx = args[1] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(va, rng) || val_is_atom(va, idx) {
+      propagate_checked_args(
+        va,
+        prim,
+        [
+          ValidatedArg(val: rng, valid_carrier: is_range_val(va, rng)),
+          ValidatedArg(val: idx, valid_carrier: is_int_val(va, idx)),
+        ],
+        atoms,
+      )
+    } else {
+      match val_get(va, rng) {
+        #range(r) -> match val_get(va, idx) {
+          #int(i) -> {
+            oob = int_is_negative(i)
+              || match int_range_len(r) { #none -> false, len -> !ord_is_lt(int_cmp(i, len)) };
+            if oob {
+              (va1, av) = val_atom(va, atoms.out_of_bounds);
+              #ok(va1, av)
+            } else {
+              (va1, iv) = val_int(va, int_add(r.start, i));
+              #ok(va1, iv)
+            }
+          },
+          _ -> #err(#typeMismatch(prim)),
+        },
+        _ -> #err(#typeMismatch(prim)),
+      }
+    }
+  }
+}
+
+/// Evaluates `RangeContains(rng, key)`.
+eval_range_contains(va: ValArena, args: [ValId], atoms: BuiltinAtoms) -> ValRes {
+  prim: Prim = #rangeContains;
+  if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    rng = args[0] else #outOfBounds -> ValId(raw: 0);
+    key = args[1] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(va, rng) || val_is_atom(va, key) {
+      propagate_checked_args(
+        va,
+        prim,
+        [
+          ValidatedArg(val: rng, valid_carrier: is_range_val(va, rng)),
+          ValidatedArg(val: key, valid_carrier: is_int_val(va, key)),
+        ],
+        atoms,
+      )
+    } else {
+      match val_get(va, rng) {
+        #range(r) -> match val_get(va, key) {
+          #int(k) -> {
+            (va1, bv) = val_bool(va, int_range_contains_int(r, k));
+            #ok(va1, bv)
+          },
+          _ -> #err(#typeMismatch(prim)),
+        },
+        _ -> #err(#typeMismatch(prim)),
+      }
+    }
+  }
+}
+
+/// Evaluates `RangeSlice(rng, start, end)`.
+eval_range_slice(va: ValArena, args: [ValId], atoms: BuiltinAtoms) -> ValRes {
+  prim: Prim = #rangeSlice;
+  if args.len != 3 { #err(#typeMismatch(prim)) } else {
+    rng = args[0] else #outOfBounds -> ValId(raw: 0);
+    st_v = args[1] else #outOfBounds -> ValId(raw: 0);
+    en_v = args[2] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(va, rng) || val_is_atom(va, st_v) || val_is_atom(va, en_v) {
+      propagate_checked_args(
+        va,
+        prim,
+        [
+          ValidatedArg(val: rng, valid_carrier: is_range_val(va, rng)),
+          ValidatedArg(val: st_v, valid_carrier: is_int_val(va, st_v)),
+          ValidatedArg(val: en_v, valid_carrier: is_int_val(va, en_v)),
+        ],
+        atoms,
+      )
+    } else {
+      match val_get(va, rng) {
+        #range(r) -> match val_get(va, st_v) {
+          #int(s) -> match val_get(va, en_v) {
+            #int(e) -> {
+              z = int_zero();
+              lo0 = if ord_is_lt(int_cmp(s, z)) then z else s;
+              hi0 = if ord_is_lt(int_cmp(e, lo0)) then lo0 else e;
+              (lo, hi) = match int_range_len(r) {
+                #none -> (lo0, hi0),
+                len -> (
+                  if ord_is_gt(int_cmp(lo0, len)) then len else lo0,
+                  if ord_is_gt(int_cmp(hi0, len)) then len else hi0,
+                ),
+              };
+              (va1, rv) = val_range(va, int_range_half_open(int_add(r.start, lo), int_add(r.start, hi)));
+              #ok(va1, rv)
+            },
+            _ -> #err(#typeMismatch(prim)),
+          },
+          _ -> #err(#typeMismatch(prim)),
+        },
+        _ -> #err(#typeMismatch(prim)),
+      }
+    }
+  }
+}
+
+/// Evaluates `RangeGet`, `RangeContains`, or `RangeSlice`.
+eval_range_prim(va: ValArena, prim: Prim, args: [ValId], atoms: BuiltinAtoms) -> ValRes = match prim {
+  #rangeGet -> eval_range_get(va, args, atoms),
+  #rangeContains -> eval_range_contains(va, args, atoms),
+  #rangeSlice -> eval_range_slice(va, args, atoms),
+  _ -> #err(#typeMismatch(prim)),
+};

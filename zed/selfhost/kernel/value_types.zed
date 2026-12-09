@@ -1,0 +1,480 @@
+//! Core kernel handle types, [IntRange], [Closure], port commutation classes, and the flat owning [ValArena]
+//! representation of all 17 `zed_kernel::Value` variants.
+//!
+//! Mirrors the core data definitions of `crates/zed-kernel/src/{value,term,port_policy}.rs` so all downstream
+//! kernel modules form a strictly acyclic import DAG without recursive value boxing.
+
+import intern.interner.{SymId};
+
+import num.error.{Ord, ord_cmp_int, ord_is_eq, ord_is_gt, ord_is_lt};
+
+import num.float.{CanonF64};
+
+import num.int.{
+  Int,
+  int_add,
+  int_cmp,
+  int_eq,
+  int_from_zed,
+  int_is_negative,
+  int_is_zero,
+  int_one,
+  int_sub,
+  int_zero,
+};
+
+import num.rat.{Rat};
+
+/// Compact handle for a kernel term inside `TermArena`.
+///
+/// ## Fields
+/// - [raw]: Zero-based `u32` term index.
+struct TermId { raw: int }
+
+/// Compact handle for a lazy or demand-driven family inside a session arena.
+///
+/// ## Fields
+/// - [raw]: Zero-based `u32` family index.
+struct FamilyId { raw: int }
+
+/// Compact handle for a semantic value node inside [ValArena].
+///
+/// ## Fields
+/// - [raw]: Zero-based index into `ValArena.nodes`.
+struct ValId { raw: int }
+
+/// Compact handle for a match pattern node inside `TermArena`.
+///
+/// ## Fields
+/// - [raw]: Zero-based index into `TermArena.pats`.
+struct PatId { raw: int }
+
+/// Constructs a [TermId] handle.
+///
+/// ## Params
+/// - [raw]: Zero-based term slot index.
+///
+/// ## Returns
+/// `TermId(raw:)`.
+term_id(raw: int) -> TermId = TermId(raw:);
+
+/// Constructs a [FamilyId] handle.
+///
+/// ## Params
+/// - [raw]: Zero-based family slot index.
+///
+/// ## Returns
+/// `FamilyId(raw:)`.
+family_id(raw: int) -> FamilyId = FamilyId(raw:);
+
+/// Constructs a [ValId] handle.
+///
+/// ## Params
+/// - [raw]: Zero-based value slot index.
+///
+/// ## Returns
+/// `ValId(raw:)`.
+val_id(raw: int) -> ValId = ValId(raw:);
+
+/// Constructs a [PatId] handle.
+///
+/// ## Params
+/// - [raw]: Zero-based pattern slot index.
+///
+/// ## Returns
+/// `PatId(raw:)`.
+pat_id(raw: int) -> PatId = PatId(raw:);
+
+/// Declared commutation class of a port (`port_policy.rs::Commutes`).
+///
+/// ## Variants
+/// - [#all]: Every pair of operations commutes regardless of order.
+/// - [#interchangeable]: Operations commute and draw results keyed by keypath.
+/// - [#keypath]: Output writes are ordered canonically by entry keypath.
+/// - [#distinctKeys]: Reads commute; writes to distinct keys commute.
+/// - [#none]: No two operations commute.
+type Commutes = #all | #interchangeable | #keypath | #distinctKeys | #none;
+
+/// Pure region kind enclosing a port operation (`port_policy.rs::PureRegionKind`).
+///
+/// ## Variants
+/// - [#fam]: Family introduction.
+/// - [#reindex]: Key/value reindex.
+/// - [#discard]: Domain filter.
+/// - [#fold]: Level reduction.
+/// - [#fix]: Fixpoint evaluation.
+type PureRegionKind = #fam | #reindex | #discard | #fold | #fix;
+
+/// Active pure-region context tracked on the evaluator stack (`port_policy.rs::PureRegionCtx`).
+///
+/// ## Fields
+/// - [kind]: Enclosing pure-region kind.
+/// - [keypath]: Entry keypath within this pure region.
+struct PureRegionCtx { kind: PureRegionKind, keypath: [ValId] }
+
+/// Canonical closed signed 64-bit integer interval `[lo, hi]` with `lo <= hi`.
+///
+/// ## Fields
+/// - [lo]: Inclusive lower bound in `i64`.
+/// - [hi]: Inclusive upper bound in `i64`.
+struct ClosedI64 { lo: int, hi: int }
+
+/// Integer interval range (`start..`, `start..<end`, or `start..=end`).
+///
+/// Mirrors `zed_kernel::value::IntRange`.
+///
+/// ## Fields
+/// - [start]: Inclusive lower bound.
+/// - [end]: Optional upper bound (`#none` denotes an open unbounded range `start..`).
+/// - [inclusive]: `true` for `..=`, `false` for `..<`.
+struct IntRange { start: Int, end: Int | #none, inclusive: bool }
+
+/// Normalized extensional representation of an [IntRange].
+///
+/// ## Variants
+/// - [#empty]: Any empty finite range.
+/// - [#open]: Open unbounded range `start..`.
+/// - [#closed]: Non-empty finite closed range `[start..=last]`.
+type ExtRangeKey = #empty | #open(Int) | #closed(Int, Int);
+
+/// Creates an unbounded open integer range `start..`.
+///
+/// ## Params
+/// - [start]: Inclusive lower bound.
+///
+/// ## Returns
+/// Open [IntRange].
+int_range_open(start: Int) -> IntRange = IntRange(start:, end: #none, inclusive: false);
+
+/// Creates a half-open integer range `start..<end`.
+///
+/// ## Params
+/// - [start]: Inclusive lower bound.
+/// - [end]: Exclusive upper bound.
+///
+/// ## Returns
+/// Half-open [IntRange].
+int_range_half_open(start: Int, end: Int) -> IntRange = IntRange(start:, end:, inclusive: false);
+
+/// Creates a closed integer range `start..=end`.
+///
+/// ## Params
+/// - [start]: Inclusive lower bound.
+/// - [end]: Inclusive upper bound.
+///
+/// ## Returns
+/// Closed [IntRange].
+int_range_closed(start: Int, end: Int) -> IntRange = IntRange(start:, end:, inclusive: true);
+
+/// Returns `true` when [r] has no upper bound.
+///
+/// ## Params
+/// - [r]: Integer range.
+///
+/// ## Returns
+/// `true` iff `r.end` is `#none`.
+int_range_is_unbounded(r: IntRange) -> bool = match r.end { #none -> true, _ -> false };
+
+/// Returns `true` when [key] lies inside [r].
+///
+/// ## Params
+/// - [r]: Integer range.
+/// - [key]: Exact integer query.
+///
+/// ## Returns
+/// Membership boolean.
+int_range_contains_int(r: IntRange, key: Int) -> bool = if ord_is_lt(int_cmp(key, r.start)) { false } else {
+  match r.end {
+    #none -> true,
+    end -> if r.inclusive then !ord_is_gt(int_cmp(key, end)) else ord_is_lt(int_cmp(key, end)),
+  }
+};
+
+/// Returns the finite cardinality of [r], or `#none` when unbounded.
+///
+/// ## Params
+/// - [r]: Integer range.
+///
+/// ## Returns
+/// Non-negative exact cardinality or `#none`.
+int_range_len(r: IntRange) -> Int | #none = match r.end {
+  #none -> #none,
+  end -> {
+    diff = int_sub(end, r.start);
+    raw = if r.inclusive then int_add(diff, int_one()) else diff;
+    if int_is_negative(raw) then int_zero() else raw
+  },
+};
+
+/// Returns `true` when [r] is finite and holds no integers.
+///
+/// ## Params
+/// - [r]: Integer range.
+///
+/// ## Returns
+/// `true` iff finite length is zero.
+int_range_is_empty(r: IntRange) -> bool = match int_range_len(r) { #none -> false, n -> int_is_zero(n) };
+
+/// Returns the `index`-th integer in ascending order (`index >= 0`), or `#none` if past the end.
+///
+/// ## Params
+/// - [r]: Integer range.
+/// - [index]: Non-negative ordinal index.
+///
+/// ## Returns
+/// Element integer or `#none`.
+int_range_nth(r: IntRange, index: int) -> Int | #none = if index < 0 { #none } else {
+  cand = int_add(r.start, int_from_zed(index));
+  if int_range_contains_int(r, cand) then cand else #none
+};
+
+/// Returns the last integer in a finite non-empty range, or `#none` if empty or unbounded.
+///
+/// ## Params
+/// - [r]: Integer range.
+///
+/// ## Returns
+/// Maximum member integer or `#none`.
+int_range_last(r: IntRange) -> Int | #none = match r.end {
+  #none -> #none,
+  end -> {
+    cand = if r.inclusive then end else int_sub(end, int_one());
+    if int_range_contains_int(r, cand) then cand else #none
+  },
+};
+
+/// Computes the canonical extensional key of [r] matching `IntRange::extensional_key`.
+///
+/// ## Params
+/// - [r]: Integer range.
+///
+/// ## Returns
+/// `#empty`, `#open(start)`, or `#closed(start, last)`.
+int_range_extensional_key(r: IntRange) -> ExtRangeKey = match r.end {
+  #none -> #open(r.start),
+  _ -> match int_range_last(r) { #none -> #empty, last -> #closed(r.start, last) },
+};
+
+/// Compares two [IntRange] values in canonical extensional total order (`Ord for IntRange`).
+///
+/// Matches Rust `Option<(&Int, Option<Int>)>::cmp` where `None < Some((s, None)) < Some((s, Some(hi)))`.
+///
+/// ## Params
+/// - [a]: Left range.
+/// - [b]: Right range.
+///
+/// ## Returns
+/// Canonical extensional [Ord].
+int_range_cmp(a: IntRange, b: IntRange) -> Ord = match (
+  int_range_extensional_key(a),
+  int_range_extensional_key(b),
+) {
+  (#empty, #empty) -> #eq,
+  (#empty, _) -> #lt,
+  (_, #empty) -> #gt,
+  (#open(sa), #open(sb)) -> int_cmp(sa, sb),
+  (#open(sa), #closed(sb, _)) -> {
+    c = int_cmp(sa, sb);
+    if ord_is_eq(c) then #lt else c
+  },
+  (#closed(sa, _), #open(sb)) -> {
+    c = int_cmp(sa, sb);
+    if ord_is_eq(c) then #gt else c
+  },
+  (#closed(sa, la), #closed(sb, lb)) -> {
+    c = int_cmp(sa, sb);
+    if ord_is_eq(c) then int_cmp(la, lb) else c
+  },
+};
+
+/// Returns `true` iff [a] and [b] represent the exact same extensional integer set.
+///
+/// ## Params
+/// - [a]: Left range.
+/// - [b]: Right range.
+///
+/// ## Returns
+/// Extensional equality boolean.
+int_range_eq(a: IntRange, b: IntRange) -> bool = ord_is_eq(int_range_cmp(a, b));
+
+/// Named field entry `(key, val)` inside a record or closure capture map.
+///
+/// ## Fields
+/// - [key]: Interned field or variable symbol.
+/// - [val]: Stored value handle in [ValArena].
+struct RecordEntry { key: SymId, val: ValId }
+
+/// Key-value entry `(key, val)` inside a materialized family map.
+///
+/// ## Fields
+/// - [key]: Canonical key handle in [ValArena].
+/// - [val]: Mapped value handle in [ValArena].
+struct FamilyEntry { key: ValId, val: ValId }
+
+/// First-class lexical closure capturing free variables of [body] (`value.rs::Closure`).
+///
+/// ## Fields
+/// - [params]: Formal parameter symbols.
+/// - [body]: Body term handle.
+/// - [captures]: Captured lexical bindings sorted ascending by `SymId.raw`.
+struct Closure { params: [SymId], body: TermId, captures: [RecordEntry] }
+
+/// All 17 semantic value variants of `zed_kernel::Value`.
+///
+/// Records store entries sorted ascending by `SymId.raw`; materialized families store entries sorted
+/// ascending by `val_cmp(va, k1, k2)`.
+type ValNode = #unit
+  | #bool(bool)
+  | #int(Int)
+  | #rat(Rat)
+  | #f64(CanonF64)
+  | #str(Utf8String)
+  | #bytes([int])
+  | #atom(SymId, [ValId])
+  | #tuple([ValId])
+  | #record([RecordEntry])
+  | #keyPath([ValId])
+  | #range(IntRange)
+  | #intervalSet([ClosedI64])
+  | #family([FamilyEntry])
+  | #closure(Closure)
+  | #lazy(FamilyId)
+  | #unboundKey;
+
+/// Flat owning arena storing all semantic [ValNode]s addressed by [ValId].
+///
+/// ## Fields
+/// - [nodes]: Contiguous array of allocated [ValNode] entries.
+struct ValArena { nodes: [ValNode] }
+
+/// Creates an empty [ValArena].
+///
+/// ## Returns
+/// Fresh [ValArena] with zero allocated nodes.
+val_arena_new() -> ValArena = ValArena(nodes: []);
+
+/// Allocates [node] in [va], returning `(updated_arena, id)`.
+///
+/// ## Params
+/// - [va]: Active value arena.
+/// - [node]: Value node to append.
+///
+/// ## Returns
+/// Updated [ValArena] and fresh [ValId].
+val_alloc(va: ValArena, node: ValNode) -> (ValArena, ValId) {
+  id = ValId(raw: va.nodes.len);
+  (ValArena(nodes: va.nodes.push(node)), id)
+}
+
+/// Reads the [ValNode] stored at [id], falling back to `#unit` if out of bounds.
+///
+/// ## Params
+/// - [va]: Active value arena.
+/// - [id]: Value handle.
+///
+/// ## Returns
+/// Stored [ValNode].
+val_get(va: ValArena, id: ValId) -> ValNode = va.nodes[id.raw] else #outOfBounds -> #unit;
+
+/// Allocates `Value::Unit` in [va].
+val_unit(va: ValArena) -> (ValArena, ValId) = val_alloc(va, #unit);
+
+/// Allocates `Value::Bool(b)` in [va].
+val_bool(va: ValArena, b: bool) -> (ValArena, ValId) = val_alloc(va, #bool(b));
+
+/// Allocates `Value::Int(n)` in [va].
+val_int(va: ValArena, n: Int) -> (ValArena, ValId) = val_alloc(va, #int(n));
+
+/// Allocates `Value::Int(Int::from(n))` in [va].
+val_i64(va: ValArena, n: int) -> (ValArena, ValId) = val_alloc(va, #int(int_from_zed(n)));
+
+/// Allocates `Value::Rat(r)` in [va].
+val_rat(va: ValArena, r: Rat) -> (ValArena, ValId) = val_alloc(va, #rat(r));
+
+/// Allocates `Value::F64(f)` in [va].
+val_f64(va: ValArena, f: CanonF64) -> (ValArena, ValId) = val_alloc(va, #f64(f));
+
+/// Allocates `Value::Str(s)` in [va].
+val_str(va: ValArena, s: Utf8String) -> (ValArena, ValId) = val_alloc(va, #str(s));
+
+/// Allocates `Value::Bytes(bs)` in [va].
+val_bytes(va: ValArena, bs: [int]) -> (ValArena, ValId) = val_alloc(va, #bytes(bs));
+
+/// Allocates a bare atom `Value::atom(name)` with empty payload in [va].
+val_atom(va: ValArena, name: SymId) -> (ValArena, ValId) = val_alloc(va, #atom(name, []));
+
+/// Allocates an atom `Value::Atom { name, payload }` in [va].
+val_atom_payload(va: ValArena, name: SymId, payload: [ValId]) -> (ValArena, ValId) = val_alloc(
+  va,
+  #atom(name, payload),
+);
+
+/// Allocates `Value::Tuple(items)` in [va].
+val_tuple(va: ValArena, items: [ValId]) -> (ValArena, ValId) = val_alloc(va, #tuple(items));
+
+/// Allocates `Value::KeyPath(parts)` in [va].
+val_keypath(va: ValArena, parts: [ValId]) -> (ValArena, ValId) = val_alloc(va, #keyPath(parts));
+
+/// Allocates `Value::Range(r)` in [va].
+val_range(va: ValArena, r: IntRange) -> (ValArena, ValId) = val_alloc(va, #range(r));
+
+/// Allocates `Value::IntervalSet(ivs)` in [va].
+val_interval_set(va: ValArena, ivs: [ClosedI64]) -> (ValArena, ValId) = val_alloc(va, #intervalSet(ivs));
+
+/// Allocates `Value::Closure(cl)` in [va].
+val_closure(va: ValArena, cl: Closure) -> (ValArena, ValId) = val_alloc(va, #closure(cl));
+
+/// Allocates `Value::Lazy(fid)` in [va].
+val_lazy(va: ValArena, fid: FamilyId) -> (ValArena, ValId) = val_alloc(va, #lazy(fid));
+
+/// Allocates `Value::UnboundKey` in [va].
+val_unbound_key(va: ValArena) -> (ValArena, ValId) = val_alloc(va, #unboundKey);
+
+/// Allocates a pre-sorted `Value::Family(entries)` directly in [va].
+val_family_raw(va: ValArena, entries: [FamilyEntry]) -> (ValArena, ValId) = val_alloc(va, #family(entries));
+
+/// Allocates a pre-sorted `Value::Record(entries)` directly in [va].
+val_record_raw(va: ValArena, entries: [RecordEntry]) -> (ValArena, ValId) = val_alloc(va, #record(entries));
+
+/// Returns `true` when [id] holds a `#atom` value.
+val_is_atom(va: ValArena, id: ValId) -> bool = match val_get(va, id) { #atom(_, _) -> true, _ -> false };
+
+/// Returns `true` when [id] is a family-like value (`#family`, `#range`, or `#lazy`).
+val_is_family_like(va: ValArena, id: ValId) -> bool = match val_get(va, id) {
+  #family(_) -> true,
+  #range(_) -> true,
+  #lazy(_) -> true,
+  _ -> false,
+};
+
+/// Returns the canonical variant discriminant rank (`0..=16`) of [node].
+///
+/// Matches `value_ord.rs::value_variant_rank` and `value_ord_traits.rs::value_discriminant`.
+///
+/// ## Params
+/// - [node]: Semantic value node.
+///
+/// ## Returns
+/// Variant rank in `0..=16`.
+val_node_rank(node: ValNode) -> int = match node {
+  #unit -> 0,
+  #bool(_) -> 1,
+  #int(_) -> 2,
+  #rat(_) -> 3,
+  #f64(_) -> 4,
+  #str(_) -> 5,
+  #bytes(_) -> 6,
+  #atom(_, _) -> 7,
+  #tuple(_) -> 8,
+  #record(_) -> 9,
+  #keyPath(_) -> 10,
+  #range(_) -> 11,
+  #intervalSet(_) -> 12,
+  #family(_) -> 13,
+  #closure(_) -> 14,
+  #lazy(_) -> 15,
+  #unboundKey -> 16,
+};
+
+/// Returns the canonical variant discriminant rank (`0..=16`) of value [id] in [va].
+val_variant_rank(va: ValArena, id: ValId) -> int = val_node_rank(val_get(va, id));

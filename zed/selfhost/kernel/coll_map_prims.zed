@@ -1,0 +1,410 @@
+//! Map and set primitive helpers (`MapGet`, `MapSet`, `MapRemove`, `MapKeys`, `MapValues`, `SetInsert`,
+//! `SetRemove`, `SetUnion`, `SetInter`, `SetDiff`, `MapMake`, `SetMake`) over [CollStore]
+//! (`zed/selfhost/kernel/coll_map_prims.zed`).
+//!
+//! Mirrors the map/set half of `crates/zed-kernel/src/coll_prims.rs` 1-to-1.
+
+import kernel.coll_store.{
+  CollRes,
+  CollStore,
+  ValidatedArg,
+  coll_from_val_res,
+  coll_propagate_args,
+  coll_store_is_pbytes,
+  coll_store_is_pmap,
+  coll_store_is_pvec,
+  coll_store_pmap_root,
+  coll_store_val_pmap,
+};
+
+import kernel.error.{BuiltinAtoms, KernelError, OptInterner};
+
+import kernel.interval_set.{eval_interval_set_binary};
+
+import kernel.pmap.{pmap_build_from_sorted, pmap_get, pmap_insert, pmap_remove, pmap_to_entries};
+
+import kernel.prim_str_ext.{store_pvec_vals};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_coll_sort.{val_family_get, val_family_new};
+
+import kernel.value_ord.{canonical_sorted_entries, map_has_symbol_key};
+
+import kernel.value_ord_traits.{val_cmp};
+
+import kernel.value_types.{
+  FamilyEntry,
+  ValArena,
+  ValId,
+  int_range_contains_int,
+  int_range_is_unbounded,
+  int_range_len,
+  val_atom,
+  val_family_raw,
+  val_get,
+  val_int,
+  val_is_atom,
+};
+
+import num.error.{ord_is_eq, ord_is_lt};
+
+import num.int.{int_add, int_from_zed};
+
+import num.int.convert.{int_to_i64};
+
+/// Result of resolving or building a `PMap` root inside [CollStore].
+type EnsureMapRootRes = #ok(store: CollStore, root: int) | #err(err: KernelError);
+
+/// Result of resolving sorted `[FamilyEntry]` for `Map*`/`Set*` operations.
+type ResolveMapRes = #ok(va: ValArena, entries: [FamilyEntry]) | #err(err: KernelError);
+
+/// Returns `true` when [vid] is a family-like map/set (`Family`, `Range`, or `Lazy(PMap)`).
+is_map_or_set_val(store: CollStore, vid: ValId) -> bool = match val_get(store.vals, vid) {
+  #family(_) -> true,
+  #range(_) -> true,
+  #lazy(_) -> coll_store_is_pmap(store, vid),
+  _ -> false,
+};
+
+/// Materializes a `Family`, `PMap`, or bounded `Range` into sorted `[FamilyEntry]`.
+materialize_map_checked(
+  store: CollStore,
+  prim: Prim,
+  op_name: Utf8String,
+  val: ValId,
+) -> ResolveMapRes = match val_get(store.vals, val) {
+  #family(es) -> #ok(store.vals, es),
+  #range(r) -> if int_range_is_unbounded(r) { #err(#unboundedFamily(op_name)) } else {
+    match int_range_len(r) {
+      #none -> #err(#unboundedFamily(op_name)),
+      len_int -> match int_to_i64(len_int) {
+        #none -> #err(#unboundedFamily(op_name)),
+        n -> {
+          built = loop i {
+            initial .va = store.vals;
+            initial .es: [FamilyEntry] = [];
+            while i < n;
+            (va1, v) = val_int(va, int_add(r.start, int_from_zed(i)));
+            va' = va1;
+            es' = es.push(FamilyEntry(key: v, val: v));
+          };
+          #ok(built.va, built.es)
+        },
+      },
+    }
+  },
+  #lazy(fid) -> if coll_store_is_pvec(store, val) || coll_store_is_pbytes(store, val) {
+    #err(#typeMismatch(prim))
+  } else {
+    pm = coll_store_pmap_root(store, fid);
+    if pm.valid then #ok(store.vals, pmap_to_entries(store.pmaps, pm.root)) else #err(#typeMismatch(prim))
+  },
+  _ -> #err(#typeMismatch(prim)),
+};
+
+/// Ensures [val] has a `PMap` root in `store.pmaps`.
+ensure_pmap_root(
+  store: CollStore,
+  prim: Prim,
+  op_name: Utf8String,
+  val: ValId,
+) -> EnsureMapRootRes = match val_get(store.vals, val) {
+  #lazy(fid) -> if coll_store_is_pvec(store, val) || coll_store_is_pbytes(store, val) {
+    #err(#typeMismatch(prim))
+  } else {
+    pm = coll_store_pmap_root(store, fid);
+    if pm.valid then #ok(store, pm.root) else #err(#typeMismatch(prim))
+  },
+  _ -> match materialize_map_checked(store, prim, op_name, val) {
+    #err(e) -> #err(e),
+    #ok(va1, es) -> {
+      (pmaps1, root) = pmap_build_from_sorted(store.pmaps, es);
+      #ok(
+        CollStore(vals: va1, pmaps: pmaps1, pvecs: store.pvecs, pbytes: store.pbytes, handles: store.handles),
+        root,
+      )
+    },
+  },
+};
+
+/// Two-pointer sorted set union (`lm` extended with `rm`, right overrides left on equal keys).
+sorted_entries_union(va: ValArena, lm: [FamilyEntry], rm: [FamilyEntry]) -> [FamilyEntry] {
+  d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [FamilyEntry] = [];
+    while i < lm.len || j < rm.len;
+    if i >= lm.len {
+      out' = out.push(rm[j] else #outOfBounds -> d);
+      j' = j + 1;
+    } else if j >= rm.len {
+      out' = out.push(lm[i] else #outOfBounds -> d);
+      i' = i + 1;
+    } else {
+      le = lm[i] else #outOfBounds -> d;
+      re = rm[j] else #outOfBounds -> d;
+      c = val_cmp(va, le.key, re.key);
+      if ord_is_lt(c) {
+        out' = out.push(le);
+        i' = i + 1;
+      } else if ord_is_eq(c) {
+        out' = out.push(re);
+        i' = i + 1;
+        j' = j + 1;
+      } else {
+        out' = out.push(re);
+        j' = j + 1;
+      };
+    };
+  }.out
+}
+
+/// Two-pointer sorted set intersection (`keep_matches = true`) or difference (`keep_matches = false`).
+retain_sorted_set(va: ValArena, lm: [FamilyEntry], rm: [FamilyEntry], keep_matches: bool) -> [FamilyEntry] {
+  d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [FamilyEntry] = [];
+    while i < lm.len;
+    le = lm[i] else #outOfBounds -> d;
+    adv = loop {
+      initial .rj = j;
+      initial .found = false;
+      initial .stop = false;
+      while rj < rm.len && !stop;
+      re = rm[rj] else #outOfBounds -> d;
+      c = val_cmp(va, re.key, le.key);
+      if ord_is_lt(c) {
+        rj' = rj + 1;
+      } else if ord_is_eq(c) {
+        rj' = rj + 1;
+        found' = true;
+        stop' = true;
+      } else {
+        stop' = true;
+      };
+    };
+    j' = adv.rj;
+    if adv.found == keep_matches {
+      out' = out.push(le);
+    };
+    i' = i + 1;
+  }.out
+}
+
+/// Evaluates `MapMake` (`is_map = true`) or `SetMake` (`is_map = false`).
+eval_coll_make(store: CollStore, is_map: bool, prim: Prim, args: [ValId]) -> CollRes = if is_map {
+  if args.len mod 2 != 0 { #err(#typeMismatch(prim)) } else {
+    es = loop i {
+      initial .out: [FamilyEntry] = [];
+      while i * 2 + 1 < args.len;
+      out' = out.push(
+        FamilyEntry(
+          key: args[i * 2] else #outOfBounds -> ValId(raw: 0),
+          val: args[i * 2 + 1] else #outOfBounds -> ValId(raw: 0),
+        ),
+      );
+    }.out;
+    (va1, fv) = val_family_new(store.vals, es);
+    coll_from_val_res(store, #ok(va1, fv))
+  }
+} else {
+  es = loop i {
+    initial .out: [FamilyEntry] = [];
+    while i < args.len;
+    e = args[i] else #outOfBounds -> ValId(raw: 0);
+    out' = out.push(FamilyEntry(key: e, val: e));
+  }.out;
+  (va1, fv) = val_family_new(store.vals, es);
+  coll_from_val_res(store, #ok(va1, fv))
+};
+
+/// Returns `#ok(store1, #notFound)` inside [store].
+ok_not_found(store: CollStore, atoms: BuiltinAtoms) -> CollRes {
+  (va1, av) = val_atom(store.vals, atoms.not_found);
+  coll_from_val_res(store, #ok(va1, av))
+}
+
+/// Evaluates `Prim::MapGet(base, key)`.
+eval_prim_map_get(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
+  if args.len != 2 { #err(#typeMismatch(#mapGet)) } else {
+    base = args[0] else #outOfBounds -> ValId(raw: 0);
+    key = args[1] else #outOfBounds -> ValId(raw: 0);
+    va = store.vals;
+    if val_is_atom(va, base) { #ok(store, base) } else {
+      match val_get(va, base) {
+        #family(es) -> match val_family_get(va, es, key) {
+          #none -> ok_not_found(store, atoms),
+          v -> #ok(store, v),
+        },
+        #range(r) -> if int_range_is_unbounded(r) { #err(#unboundedFamily("map.get")) } else {
+          match val_get(va, key) {
+            #int(k) -> if int_range_contains_int(r, k) then #ok(store, key) else ok_not_found(store, atoms),
+            _ -> ok_not_found(store, atoms),
+          }
+        },
+        #lazy(fid) -> if coll_store_is_pvec(store, base) || coll_store_is_pbytes(store, base) {
+          #err(#typeMismatch(#mapGet))
+        } else {
+          pm = coll_store_pmap_root(store, fid);
+          if !pm.valid { #err(#typeMismatch(#mapGet)) } else {
+            match pmap_get(store.pmaps, va, pm.root, key) {
+              #none -> ok_not_found(store, atoms),
+              v -> #ok(store, v),
+            }
+          }
+        },
+        _ -> #err(#typeMismatch(#mapGet)),
+      }
+    }
+  }
+}
+
+/// Evaluates `SetUnion`, `SetInter`, and `SetDiff` (delegating `IntervalSet`/`Range` operands).
+eval_set_binary(store: CollStore, prim: Prim, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
+  if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    lhs = args[0] else #outOfBounds -> ValId(raw: 0);
+    rhs = args[1] else #outOfBounds -> ValId(raw: 0);
+    va = store.vals;
+    is_iv_r = (v: ValId) -> match val_get(va, v) { #intervalSet(_) -> true, #range(_) -> true, _ -> false };
+    if is_iv_r(lhs) || is_iv_r(rhs) {
+      coll_from_val_res(store, eval_interval_set_binary(va, prim, lhs, rhs, atoms))
+    } else if val_is_atom(va, lhs) || val_is_atom(va, rhs) {
+      coll_propagate_args(
+        store,
+        prim,
+        [
+          ValidatedArg(val: lhs, valid_carrier: is_map_or_set_val(store, lhs)),
+          ValidatedArg(val: rhs, valid_carrier: is_map_or_set_val(store, rhs)),
+        ],
+        atoms,
+      )
+    } else {
+      op_name = match prim { #setUnion -> "set.union", #setInter -> "set.inter", _ -> "set.diff" };
+      match materialize_map_checked(store, prim, op_name, lhs) {
+        #err(e) -> #err(e),
+        #ok(va1, lm) -> {
+          s1 = CollStore(
+            vals: va1,
+            pmaps: store.pmaps,
+            pvecs: store.pvecs,
+            pbytes: store.pbytes,
+            handles: store.handles,
+          );
+          match materialize_map_checked(s1, prim, op_name, rhs) {
+            #err(e) -> #err(e),
+            #ok(va2, rm) -> {
+              merged = match prim {
+                #setUnion -> sorted_entries_union(va2, lm, rm),
+                #setInter -> retain_sorted_set(va2, lm, rm, true),
+                _ -> retain_sorted_set(va2, lm, rm, false),
+              };
+              (va3, fv) = val_family_raw(va2, merged);
+              coll_from_val_res(s1, #ok(va3, fv))
+            },
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Evaluates `MapSet`, `MapRemove`, `SetRemove`, or `SetInsert` over `PMapArena`.
+eval_pmap_mutation(store: CollStore, prim: Prim, args: [ValId]) -> CollRes = match prim {
+  #mapSet -> if args.len != 3 { #err(#typeMismatch(prim)) } else {
+    base = args[0] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(store.vals, base) { #ok(store, base) } else {
+      match ensure_pmap_root(store, prim, "map.set", base) {
+        #err(e) -> #err(e),
+        #ok(s1, root) -> {
+          (pm2, r2) = pmap_insert(
+            s1.pmaps,
+            s1.vals,
+            root,
+            args[1] else #outOfBounds -> ValId(raw: 0),
+            args[2] else #outOfBounds -> ValId(raw: 0),
+          );
+          (s3, lv) = coll_store_val_pmap(
+            CollStore(vals: s1.vals, pmaps: pm2, pvecs: s1.pvecs, pbytes: s1.pbytes, handles: s1.handles),
+            r2,
+          );
+          #ok(s3, lv)
+        },
+      }
+    }
+  },
+  #setInsert -> if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    base = args[0] else #outOfBounds -> ValId(raw: 0);
+    elem = args[1] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(store.vals, base) { #ok(store, base) } else {
+      match ensure_pmap_root(store, prim, "set.insert", base) {
+        #err(e) -> #err(e),
+        #ok(s1, root) -> {
+          (pm2, r2) = pmap_insert(s1.pmaps, s1.vals, root, elem, elem);
+          (s3, lv) = coll_store_val_pmap(
+            CollStore(vals: s1.vals, pmaps: pm2, pvecs: s1.pvecs, pbytes: s1.pbytes, handles: s1.handles),
+            r2,
+          );
+          #ok(s3, lv)
+        },
+      }
+    }
+  },
+  _ -> if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    base = args[0] else #outOfBounds -> ValId(raw: 0);
+    key = args[1] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(store.vals, base) { #ok(store, base) } else {
+      match ensure_pmap_root(store, prim, "remove", base) {
+        #err(e) -> #err(e),
+        #ok(s1, root) -> {
+          (pm2, r2) = pmap_remove(s1.pmaps, s1.vals, root, key);
+          (s3, lv) = coll_store_val_pmap(
+            CollStore(vals: s1.vals, pmaps: pm2, pvecs: s1.pvecs, pbytes: s1.pbytes, handles: s1.handles),
+            r2,
+          );
+          #ok(s3, lv)
+        },
+      }
+    }
+  },
+};
+
+/// Evaluates `MapKeys` (`want_keys = true`) or `MapValues` (`want_keys = false`), returning a `PVec`.
+eval_map_keys_or_values(
+  store: CollStore,
+  prim: Prim,
+  want_keys: bool,
+  args: [ValId],
+  interner: OptInterner,
+) -> CollRes = if args.len != 1 { #err(#typeMismatch(prim)) } else {
+  base = args[0] else #outOfBounds -> ValId(raw: 0);
+  if val_is_atom(store.vals, base) { #ok(store, base) } else {
+    match materialize_map_checked(store, prim, if want_keys then "keys" else "values", base) {
+      #err(e) -> #err(e),
+      #ok(va1, raw_es) -> {
+        ordered = if interner.has && map_has_symbol_key(va1, raw_es) {
+          canonical_sorted_entries(va1, raw_es, interner.it)
+        } else { raw_es };
+        d = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+        elems = loop i {
+          initial .out: [ValId] = [];
+          while i < ordered.len;
+          e = ordered[i] else #outOfBounds -> d;
+          out' = out.push(if want_keys then e.key else e.val);
+        }.out;
+        s1 = CollStore(
+          vals: va1,
+          pmaps: store.pmaps,
+          pvecs: store.pvecs,
+          pbytes: store.pbytes,
+          handles: store.handles,
+        );
+        (s2, lv) = store_pvec_vals(s1, elems);
+        #ok(s2, lv)
+      },
+    }
+  }
+};

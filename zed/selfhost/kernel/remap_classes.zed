@@ -1,0 +1,255 @@
+//! Graph extraction and `O((V + E) log V)` minimum-key union-find connected-component computation for
+//! `Prim::Classes` (`zed/selfhost/kernel/remap_classes.zed`).
+//!
+//! Mirrors the `classes` connected-component half of `crates/zed-kernel/src/remap_prims.rs` 1-to-1.
+
+import kernel.coll_store.{CollStore, coll_store_resolve_pvec};
+
+import kernel.error.{KernelError, OptInterner};
+
+import kernel.remap_prims.{bsearch_node_idx, materialize_coll_entries, sort_dedup_nodes};
+
+import kernel.term_prim.{ClassesMode, Prim};
+
+import kernel.value_coll_sort.{val_family_new};
+
+import kernel.value_types.{FamilyEntry, ValArena, ValId, val_family_raw, val_get, val_unit};
+
+/// Edge connecting two graph vertices for `classes` connected-component computation.
+struct ClassEdge { a: ValId, b: ValId }
+
+/// Extracted graph vertices and edges for `classes`.
+type GraphExtractRes = #ok(va: ValArena, nodes: [ValId], edges: [ClassEdge]) | #err(err: KernelError);
+
+/// Finds root of [x] in disjoint-set forest [parent] with path halving.
+uf_find(parent: [int], x: int) -> ([int], int) {
+  st = loop {
+    initial .p = parent;
+    initial .cur = x;
+    while (p[cur] else #outOfBounds -> cur) != cur;
+    par = p[cur] else #outOfBounds -> cur;
+    gp = p[par] else #outOfBounds -> par;
+    p' = p.set(cur, gp) else #outOfBounds -> p;
+    cur' = gp;
+  };
+  (st.p, st.cur)
+}
+
+/// Builds `Map(min_key, Set(members))` connected components in `O((V + E) log V)` (`build_min_key_classes`).
+build_min_key_classes(va: ValArena, nodes: [ValId], edges: [ClassEdge], interner: OptInterner) -> (
+  ValArena,
+  ValId,
+) {
+  n = nodes.len;
+  init_p = loop i {
+    initial .p: [int] = [];
+    while i < n;
+    p' = p.push(i);
+  }.p;
+  d_edge = ClassEdge(a: ValId(raw: 0), b: ValId(raw: 0));
+  parent = loop i {
+    initial .p = init_p;
+    while i < edges.len;
+    e = edges[i] else #outOfBounds -> d_edge;
+    ia = bsearch_node_idx(va, nodes, e.a, interner);
+    ib = bsearch_node_idx(va, nodes, e.b, interner);
+    p' = if ia >= 0 && ib >= 0 {
+      (p1, ra) = uf_find(p, ia);
+      (p2, rb) = uf_find(p1, ib);
+      if ra < rb { p2.set(rb, ra) else #outOfBounds -> p2 } else if rb < ra {
+        p2.set(ra, rb) else #outOfBounds -> p2
+      } else { p2 }
+    } else { p };
+  }.p;
+  (va1, unit_v) = val_unit(va);
+  empty_b: [FamilyEntry] = [];
+  init_bs = loop i {
+    initial .bs: [[FamilyEntry]] = [];
+    while i < n;
+    bs' = bs.push(empty_b);
+  }.bs;
+  filled = loop i {
+    initial .p = parent;
+    initial .bs = init_bs;
+    while i < n;
+    (p1, root) = uf_find(p, i);
+    cur_b = bs[root] else #outOfBounds -> empty_b;
+    nv = nodes[i] else #outOfBounds -> ValId(raw: 0);
+    bs' = bs.set(root, cur_b.push(FamilyEntry(key: nv, val: unit_v))) else #outOfBounds -> bs;
+    p' = p1;
+  }.bs;
+  built = loop i {
+    initial .cur_va = va1;
+    initial .out: [FamilyEntry] = [];
+    while i < n;
+    b = filled[i] else #outOfBounds -> empty_b;
+    if b.len > 0 {
+      (va_next, set_v) = val_family_new(cur_va, b);
+      cur_va' = va_next;
+      out' = out.push(FamilyEntry(key: nodes[i] else #outOfBounds -> ValId(raw: 0), val: set_v));
+    };
+  };
+  val_family_new(built.cur_va, built.out)
+}
+
+/// Extracts a 2-element pair from a `Tuple` or `PVec`.
+extract_pair_items(store: CollStore, val: ValId) -> [ValId] | #bad = match val_get(store.vals, val) {
+  #tuple(xs) -> if xs.len == 2 then xs else #bad,
+  #lazy(_) -> {
+    pv = coll_store_resolve_pvec(store, val);
+    if pv.valid && pv.items.len == 2 then pv.items else #bad
+  },
+  _ -> #bad,
+};
+
+/// Extracts graph nodes and edges from a `PairSeq` collection.
+extract_graph_pair_seq(store: CollStore, prim: Prim, links: ValId) -> GraphExtractRes {
+  items_opt: [ValId] | #bad = match val_get(store.vals, links) {
+    #tuple(xs) -> xs,
+    #lazy(_) -> {
+      pv = coll_store_resolve_pvec(store, links);
+      if pv.valid then pv.items else #bad
+    },
+    _ -> #bad,
+  };
+  match items_opt {
+    #bad -> #err(#typeMismatch(prim)),
+    items -> {
+      st = loop i {
+        initial .ns: [ValId] = [];
+        initial .es: [ClassEdge] = [];
+        initial .ok = true;
+        while i < items.len && ok;
+        match extract_pair_items(store, items[i] else #outOfBounds -> ValId(raw: 0)) {
+          #bad -> {
+            ok' = false;
+          },
+          pair -> {
+            a = pair[0] else #outOfBounds -> ValId(raw: 0);
+            b = pair[1] else #outOfBounds -> ValId(raw: 0);
+            ns' = ns.push(a).push(b);
+            es' = es.push(ClassEdge(a:, b:));
+          },
+        };
+      };
+      if st.ok then #ok(store.vals, st.ns, st.es) else #err(#typeMismatch(prim))
+    },
+  }
+}
+
+/// Extracts graph nodes and edges from an `AdjMap` collection.
+extract_graph_adj_map(
+  store: CollStore,
+  prim: Prim,
+  links: ValId,
+) -> GraphExtractRes = match materialize_coll_entries(store, prim, "classes", links) {
+  #err(e) -> #err(e),
+  #ok(va1, entries) -> {
+    d_fe = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+    s1 = CollStore(
+      vals: va1,
+      pmaps: store.pmaps,
+      pvecs: store.pvecs,
+      pbytes: store.pbytes,
+      handles: store.handles,
+    );
+    st = loop i {
+      initial .cur_s = s1;
+      initial .ns: [ValId] = [];
+      initial .es: [ClassEdge] = [];
+      initial .has_err = false;
+      initial .err_val: KernelError = #outOfFuel;
+      while i < entries.len && !has_err;
+      e = entries[i] else #outOfBounds -> d_fe;
+      ns0 = ns.push(e.key);
+      match materialize_coll_entries(cur_s, prim, "classes", e.val) {
+        #err(err) -> {
+          has_err' = true;
+          err_val' = err;
+        },
+        #ok(va2, nbs) -> {
+          inner = loop j {
+            initial .ins = ns0;
+            initial .ies = es;
+            while j < nbs.len;
+            nb = (nbs[j] else #outOfBounds -> d_fe).val;
+            ins' = ins.push(nb);
+            ies' = ies.push(ClassEdge(a: e.key, b: nb));
+          };
+          cur_s' = CollStore(
+            vals: va2,
+            pmaps: cur_s.pmaps,
+            pvecs: cur_s.pvecs,
+            pbytes: cur_s.pbytes,
+            handles: cur_s.handles,
+          );
+          ns' = inner.ins;
+          es' = inner.ies;
+        },
+      };
+    };
+    if st.has_err then #err(st.err_val) else #ok(st.cur_s.vals, st.ns, st.es)
+  },
+};
+
+/// Extracts graph nodes and edges from [links] under [mode] (`extract_class_graph`).
+extract_class_graph(store: CollStore, mode: ClassesMode, links: ValId) -> GraphExtractRes {
+  prim: Prim = #classes(mode);
+  d_fe = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  match mode {
+    #pairSeq -> extract_graph_pair_seq(store, prim, links),
+    #adjMap -> extract_graph_adj_map(store, prim, links),
+    #pairSet -> match materialize_coll_entries(store, prim, "classes", links) {
+      #err(e) -> #err(e),
+      #ok(va1, entries) -> {
+        st = loop i {
+          initial .ns: [ValId] = [];
+          initial .es: [ClassEdge] = [];
+          initial .ok = true;
+          while i < entries.len && ok;
+          match val_get(va1, (entries[i] else #outOfBounds -> d_fe).key) {
+            #tuple(p) -> if p.len == 2 {
+              a = p[0] else #outOfBounds -> ValId(raw: 0);
+              b = p[1] else #outOfBounds -> ValId(raw: 0);
+              ns' = ns.push(a).push(b);
+              es' = es.push(ClassEdge(a:, b:));
+            } else {
+              ok' = false;
+            },
+            _ -> {
+              ok' = false;
+            },
+          };
+        };
+        if st.ok then #ok(va1, st.ns, st.es) else #err(#typeMismatch(prim))
+      },
+    },
+    #linkMap -> match materialize_coll_entries(store, prim, "classes", links) {
+      #err(e) -> #err(e),
+      #ok(va1, entries) -> {
+        st = loop i {
+          initial .ns: [ValId] = [];
+          initial .es: [ClassEdge] = [];
+          while i < entries.len;
+          e = entries[i] else #outOfBounds -> d_fe;
+          ns' = ns.push(e.key).push(e.val);
+          es' = es.push(ClassEdge(a: e.key, b: e.val));
+        };
+        #ok(va1, st.ns, st.es)
+      },
+    },
+  }
+}
+
+/// Evaluates `Prim::Classes(mode)` on [links] under optional [interner].
+eval_classes_core(store: CollStore, mode: ClassesMode, links: ValId, interner: OptInterner) -> (
+  ValArena,
+  ValId,
+)
+  | KernelError = match extract_class_graph(store, mode, links) {
+  #err(e) -> e,
+  #ok(va1, raw_nodes, edges) -> if raw_nodes.len == 0 { val_family_raw(va1, []) } else {
+    nodes = sort_dedup_nodes(va1, raw_nodes, interner);
+    build_min_key_classes(va1, nodes, edges, interner)
+  },
+};

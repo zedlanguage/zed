@@ -1,0 +1,153 @@
+//! Pure-Zed self-hosting port of `crates/zed-kernel` core data model, terms, values, persistent collections,
+//! keypaths, interval sets, lineage/ports/analysis, and primitive operators (`zed/selfhost/kernel/lib.zed`).
+//!
+//! Imports and smoke-links every Half 1 kernel core module cleanly in `SyntaxMode::DotAssign` with
+//! `PortCaps = []`, exposing a ready foundation for Half 2 (`port-kernel-eval`).
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{interner_new};
+
+import kernel.analysis.{free_vars};
+
+import kernel.analysis_ports.{has_eager_port_push};
+
+import kernel.coll_prims.{eval_coll_prim};
+
+import kernel.coll_store.{coll_store_new};
+
+import kernel.diff_eq.{diff_values_equal};
+
+import kernel.error.{builtin_atoms_from_interner, opt_interner_none, opt_val_none};
+
+import kernel.interval_set.{coalesce_kernel_intervals};
+
+import kernel.join_nway_prims.{eval_join_nway};
+
+import kernel.join_diff.{eval_join_diff};
+
+import kernel.keypath.{fact_addr_root, keypath_root};
+
+import kernel.lineage.{lineage_len};
+
+import kernel.lineage_hooks.{prov_events_recorded, prov_new};
+
+import kernel.lineage_trace.{lineage_failures};
+
+import kernel.pmap.{PMAP_EMPTY, pmap_arena_new, pmap_len};
+
+import kernel.port.{memory_ports_new};
+
+import kernel.port_policy.{derive_interchangeable_int};
+
+import kernel.port_tx.{ports_begin_tx};
+
+import kernel.prim.{eval_prim_scalar};
+
+import kernel.prim_cast.{eval_prim_cast};
+
+import kernel.prim_str.{eval_prim_str};
+
+import kernel.prim_str_ext.{eval_prim_str_ext};
+
+import kernel.pseq.{EMPTY_SEQ, pseq_len, pvec_arena_new};
+
+import kernel.reduce.{canonical_tree_fold_new, compensated_sum_new};
+
+import kernel.scan_prims.{eval_prefix_scan_elems};
+
+import kernel.seq_prims.{eval_seq_make};
+
+import kernel.seq_sort_prims.{eval_seq_sort_with};
+
+import kernel.term.{term_alloc, term_arena_new};
+
+import kernel.term_hash.{term_node_digest};
+
+import kernel.term_prim.{prim_debug_name};
+
+import kernel.value.{surface_eq};
+
+import kernel.value_debug.{val_debug};
+
+import kernel.value_ord.{canonical_value_cmp};
+
+import kernel.value_ord_sort.{canonical_first_entry};
+
+import kernel.value_traits.{val_deep_clone};
+
+import kernel.value_types.{val_arena_new, val_i64};
+
+import num.int.{int_is_negative};
+
+/// Smoke-links all Half 1 kernel core subsystems and returns `true` when invariants hold.
+kernel_core_smoke() -> bool {
+  (it0, atoms) = builtin_atoms_from_interner(interner_new());
+  va0 = val_arena_new();
+  (va1, v1) = val_i64(va0, 42);
+  (va2, v2) = val_deep_clone(va1, v1);
+  (ta1, tid) = term_alloc(term_arena_new(), #lit(v1));
+  dz = hasher_new(#value).finish;
+  d = term_node_digest(va2, ta1, tid, dz);
+  tr = prov_new(d);
+  ports0 = memory_ports_new();
+  (ports1, _) = ports_begin_tx(ports0);
+  fvs = free_vars(ta1, tid, []);
+  ep = has_eager_port_push(va2, ta1, tid, ports1);
+  st0 = coll_store_new();
+  sm_ok = match eval_seq_make(st0, [v1]) { #ok(_, _) -> true, #err(_) -> false };
+  sc_ok = match eval_prim_scalar(va2, #add, [v1, v2], atoms) { #ok(_, _) -> true, #err(_) -> false };
+  cs_ok = match eval_prim_cast(va2, #castToStr, [v1], atoms) { #ok(_, _) -> true, #err(_) -> false };
+  cp_ok = match eval_coll_prim(st0, #mapMake, [], atoms, opt_interner_none()) {
+    #ok(_, _) -> true,
+    #err(_) -> false,
+  };
+  jn_ok = match eval_join_nway(st0, [], atoms, opt_interner_none()) { #ok(_, _) -> false, #err(_) -> true };
+  jd_ok = match eval_join_diff(st0, [], atoms, opt_interner_none()) { #ok(_, _) -> false, #err(_) -> true };
+  ps_ok = match eval_prefix_scan_elems(
+    st0,
+    [],
+    0,
+    v1,
+    opt_val_none(),
+    atoms,
+    (cur_va, _fn, a, _b) -> #ok(cur_va, a),
+  ) {
+    #ok(_, _) -> true,
+    #err(_) -> false,
+  };
+  ss_ok = match eval_seq_sort_with(st0, [], opt_interner_none(), (cs, _fn, _k, v) -> #ok(cs, v)) {
+    #ok(_, _) -> false,
+    #err(_) -> true,
+  };
+  st_ok = match eval_prim_str(va2, #strByteLen, [], atoms) { #ok(_, _) -> false, #err(_) -> true };
+  se_ok = match eval_prim_str_ext(va2, #strTrim, [], atoms) { #ok(_, _) -> false, #err(_) -> true };
+  surface_eq(va2, v1, v2)
+    && diff_values_equal(st0, v1, v1, opt_interner_none())
+    && pmap_len(pmap_arena_new(), PMAP_EMPTY) == 0
+    && pseq_len(pvec_arena_new(), EMPTY_SEQ) == 0
+    && coalesce_kernel_intervals([]).len == 0
+    && fvs.len == 0
+    && !ep
+    && prov_events_recorded(tr) == 0
+    && lineage_len(tr.lineage) == 0
+    && lineage_failures(tr.lineage, va2).len == 0
+    && fact_addr_root(d).dynamic_keypath.steps.len == keypath_root().steps.len
+    && val_debug(va2, v1, false) == "Int(42)"
+    && prim_debug_name(#add) == "Add"
+    && canonical_tree_fold_new().blocks.len == 0
+    && compensated_sum_new().blocks.len == 0
+    && !canonical_first_entry(va2, [], opt_interner_none()).valid
+    && match canonical_value_cmp(va2, v1, v2, it0) { #eq -> true, _ -> false }
+    && !int_is_negative(derive_interchangeable_int(va2, 0, [], opt_interner_none()))
+    && sm_ok
+    && sc_ok
+    && cs_ok
+    && cp_ok
+    && jn_ok
+    && jd_ok
+    && ps_ok
+    && ss_ok
+    && st_ok
+    && se_ok
+}

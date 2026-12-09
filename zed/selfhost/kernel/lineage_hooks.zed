@@ -1,0 +1,308 @@
+//! Opt-in provenance tracker and entry/discard/reindex/fold recording hooks
+//! (`zed/selfhost/kernel/lineage_hooks.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/lineage_hooks.rs` 1-to-1 with memoized `term_node_digest` caching and full
+//! `ProvenanceTracker` support ready for Half 2 `EvalSession`.
+
+import hash.digest.{Digest};
+
+import kernel.error.{OptInterner};
+
+import kernel.keypath.{
+  FactAddr,
+  KeyPath,
+  KeyStep,
+  OriginKind,
+  fact_addr_new,
+  keypath_concat,
+  keypath_from_steps,
+  keypath_from_value,
+  keypath_root,
+  opt_keypath_none,
+  opt_keypath_some,
+  origin_new,
+};
+
+import kernel.lineage.{
+  LineageEntry,
+  LineageMap,
+  lineage_get,
+  lineage_len,
+  lineage_new,
+  lineage_record,
+  lineage_record_with_addrs,
+  opt_sym_none,
+  opt_sym_some,
+};
+
+import kernel.term.{TermArena, term_span};
+
+import kernel.term_hash.{term_node_digest_with_interner};
+
+import kernel.value_types.{TermId, ValArena, ValId, val_get};
+
+import span.types.{span_synthetic};
+
+/// Monomorphic optional [TermId] for optional upstream producer / fold term identity.
+struct OptTermId { valid: bool, tid: TermId }
+
+/// Constructs an absent [OptTermId].
+opt_term_id_none() -> OptTermId = OptTermId(valid: false, tid: TermId(raw: 0));
+
+/// Constructs a present [OptTermId].
+opt_term_id_some(tid: TermId) -> OptTermId = OptTermId(valid: true, tid:);
+
+/// Active opt-in provenance tracker (`lineage_hooks.rs::ProvenanceTracker`).
+struct ProvenanceTracker {
+  root_addr: Digest,
+  active_prefix: [KeyStep],
+  term_digests: Map(int, Digest),
+  lineage: LineageMap,
+}
+
+/// Creates a fresh [ProvenanceTracker] anchored at static root digest [root_addr].
+prov_new(root_addr: Digest) -> ProvenanceTracker = ProvenanceTracker(
+  root_addr:,
+  active_prefix: [],
+  term_digests: Map(),
+  lineage: lineage_new(),
+);
+
+/// Returns the memoized alpha-invariant static digest for [tid] under optional [interner].
+prov_digest_for(tr: ProvenanceTracker, va: ValArena, ta: TermArena, tid: TermId, interner: OptInterner) -> (
+  ProvenanceTracker,
+  Digest,
+) = if tid.raw in tr.term_digests { (tr, tr.term_digests.get(tid.raw) else #notFound -> tr.root_addr) } else {
+  d = term_node_digest_with_interner(va, ta, tid, tr.root_addr, interner);
+  tr1 = ProvenanceTracker(
+    root_addr: tr.root_addr,
+    active_prefix: tr.active_prefix,
+    term_digests: tr.term_digests.set(tid.raw, d),
+    lineage: tr.lineage,
+  );
+  (tr1, d)
+};
+
+/// Returns the active enclosing [KeyPath] prefix (`current_path`).
+prov_current_path(tr: ProvenanceTracker) -> KeyPath = keypath_from_steps(tr.active_prefix);
+
+/// Prefixes [suffix] with `tr.active_prefix` (`scoped_path`).
+prov_scoped_path(tr: ProvenanceTracker, suffix: KeyPath) -> KeyPath = if tr.active_prefix.len == 0 {
+  suffix
+} else { keypath_concat(prov_current_path(tr), suffix) };
+
+/// Pushes one enclosing [KeyStep] onto `tr.active_prefix` (`push_step`).
+prov_push_step(tr: ProvenanceTracker, step: KeyStep) -> ProvenanceTracker = ProvenanceTracker(
+  root_addr: tr.root_addr,
+  active_prefix: tr.active_prefix.push(step),
+  term_digests: tr.term_digests,
+  lineage: tr.lineage,
+);
+
+/// Pops the innermost [KeyStep] from `tr.active_prefix` (`pop_step`).
+prov_pop_step(tr: ProvenanceTracker) -> ProvenanceTracker = if tr.active_prefix.len == 0 { tr } else {
+  rest = loop i {
+    initial .acc: [KeyStep] = [];
+    while i < tr.active_prefix.len - 1;
+    step = tr.active_prefix[i] else #outOfBounds -> #rank(0);
+    acc' = acc.push(step);
+  }.acc;
+  ProvenanceTracker(
+    root_addr: tr.root_addr,
+    active_prefix: rest,
+    term_digests: tr.term_digests,
+    lineage: tr.lineage,
+  )
+};
+
+/// Extracts the recorded [LineageMap] (`into_lineage`).
+prov_into_lineage(tr: ProvenanceTracker) -> LineageMap = tr.lineage;
+
+/// Returns the number of recorded provenance events (`provenance_events_recorded`).
+prov_events_recorded(tr: ProvenanceTracker) -> int = lineage_len(tr.lineage);
+
+/// Returns `true` when [target] already has recorded provenance (`has_recorded_provenance`).
+prov_has_recorded(tr: ProvenanceTracker, va: ValArena, target: KeyPath) -> bool = lineage_get(
+  tr.lineage,
+  va,
+  target,
+).valid;
+
+/// Records one entry provenance event with optional upstream producer term [src_term]
+/// (`lineage_hooks.rs::record_entry_provenance_from`).
+prov_record_entry_from(
+  tr: ProvenanceTracker,
+  va: ValArena,
+  ta: TermArena,
+  tid: TermId,
+  src_term: OptTermId,
+  target: KeyPath,
+  sources: [KeyPath],
+  kind: OriginKind,
+  value: ValId,
+  interner: OptInterner,
+) -> ProvenanceTracker {
+  (tr1, node_addr) = prov_digest_for(tr, va, ta, tid, interner);
+  (tr2, has_src_node, src_node) = if src_term.valid {
+    (tr_s, sd) = prov_digest_for(tr1, va, ta, src_term.tid, interner);
+    (tr_s, true, sd)
+  } else { (tr1, false, tr1.root_addr) };
+  sp = match term_span(ta, tid) { #none -> span_synthetic(), s -> s };
+  scoped_target = prov_scoped_path(tr2, target);
+  dk = keypath_root();
+  scoped_sources = loop i {
+    initial .out: [KeyPath] = [];
+    while i < sources.len;
+    out' = out.push(prov_scoped_path(tr2, sources[i] else #outOfBounds -> dk));
+  }.out;
+  exact_addrs: [FactAddr] = if has_src_node {
+    loop i {
+      initial .out: [FactAddr] = [];
+      while i < scoped_sources.len;
+      out' = out.push(fact_addr_new(src_node, scoped_sources[i] else #outOfBounds -> dk));
+    }.out
+  } else { [] };
+  primary_src = if scoped_sources.len > 0 {
+    opt_keypath_some(scoped_sources[0] else #outOfBounds -> dk)
+  } else { opt_keypath_none() };
+  fail_atom = match val_get(va, value) { #atom(name, _) -> opt_sym_some(name), _ -> opt_sym_none() };
+  eff_kind: OriginKind = if fail_atom.valid && match kind { #root -> false, _ -> true } {
+    #failureAtom
+  } else { kind };
+  orig = origin_new(fact_addr_new(node_addr, scoped_target), sp, primary_src, eff_kind);
+  entry = LineageEntry(target: scoped_target, sources: scoped_sources, origin: orig, failure_atom: fail_atom);
+  lm1 = if exact_addrs.len == 0 { lineage_record(tr2.lineage, va, entry) } else {
+    lineage_record_with_addrs(tr2.lineage, va, entry, exact_addrs)
+  };
+  ProvenanceTracker(
+    root_addr: tr2.root_addr,
+    active_prefix: tr2.active_prefix,
+    term_digests: tr2.term_digests,
+    lineage: lm1,
+  )
+}
+
+/// Records entry provenance without an explicit upstream producer term (`record_entry_provenance`).
+prov_record_entry(
+  tr: ProvenanceTracker,
+  va: ValArena,
+  ta: TermArena,
+  tid: TermId,
+  target: KeyPath,
+  sources: [KeyPath],
+  kind: OriginKind,
+  value: ValId,
+  interner: OptInterner,
+) -> ProvenanceTracker = prov_record_entry_from(
+  tr,
+  va,
+  ta,
+  tid,
+  opt_term_id_none(),
+  target,
+  sources,
+  kind,
+  value,
+  interner,
+);
+
+/// Records discard provenance for a kept/boundary entry (`record_discard_provenance`).
+prov_record_discard(
+  tr: ProvenanceTracker,
+  va: ValArena,
+  ta: TermArena,
+  src_term: OptTermId,
+  pred: TermId,
+  key: ValId,
+  out_val: ValId,
+  dropped: bool,
+  interner: OptInterner,
+) -> ProvenanceTracker = if dropped { tr } else {
+  kp = keypath_from_value(va, key);
+  prov_record_entry_from(tr, va, ta, pred, src_term, kp, [kp], #discardEntry, out_val, interner)
+};
+
+/// Records reindex provenance mapping `src_path -> dst_path` (`record_reindex_provenance`).
+prov_record_reindex(
+  tr: ProvenanceTracker,
+  va: ValArena,
+  ta: TermArena,
+  src_term: OptTermId,
+  new_key_tid: TermId,
+  src_path: [ValId],
+  dst_path: [ValId],
+  leaf: ValId,
+  interner: OptInterner,
+) -> ProvenanceTracker {
+  to_kp = (vs: [ValId]) -> keypath_from_steps(
+    loop i {
+      initial .st: [KeyStep] = [];
+      while i < vs.len;
+      st' = st.push(#key(vs[i] else #outOfBounds -> ValId(raw: 0)));
+    }.st,
+  );
+  prov_record_entry_from(
+    tr,
+    va,
+    ta,
+    new_key_tid,
+    src_term,
+    to_kp(dst_path),
+    [to_kp(src_path)],
+    #reindexEntry,
+    leaf,
+    interner,
+  )
+}
+
+/// Records multi-source `fold` fan-in provenance (`record_fold_provenance`).
+prov_record_fold(
+  tr: ProvenanceTracker,
+  va: ValArena,
+  ta: TermArena,
+  fold_tid: OptTermId,
+  src_term: OptTermId,
+  keys: [ValId],
+  result: ValId,
+  interner: OptInterner,
+) -> ProvenanceTracker {
+  (tr1, node_addr, sp) = if fold_tid.valid {
+    (tr_f, d) = prov_digest_for(tr, va, ta, fold_tid.tid, interner);
+    s = match term_span(ta, fold_tid.tid) { #none -> span_synthetic(), s0 -> s0 };
+    (tr_f, d, s)
+  } else { (tr, tr.root_addr, span_synthetic()) };
+  (tr2, has_src_node, src_node) = if src_term.valid {
+    (tr_s, sd) = prov_digest_for(tr1, va, ta, src_term.tid, interner);
+    (tr_s, true, sd)
+  } else { (tr1, false, tr1.root_addr) };
+  target = prov_current_path(tr2);
+  dk = keypath_root();
+  sources = loop i {
+    initial .out: [KeyPath] = [];
+    while i < keys.len;
+    k = keys[i] else #outOfBounds -> ValId(raw: 0);
+    out' = out.push(prov_scoped_path(tr2, keypath_from_value(va, k)));
+  }.out;
+  exact_addrs: [FactAddr] = if has_src_node {
+    loop i {
+      initial .out: [FactAddr] = [];
+      while i < sources.len;
+      out' = out.push(fact_addr_new(src_node, sources[i] else #outOfBounds -> dk));
+    }.out
+  } else { [] };
+  primary_src = if sources.len > 0 { opt_keypath_some(sources[0] else #outOfBounds -> dk) } else {
+    opt_keypath_none()
+  };
+  fail_atom = match val_get(va, result) { #atom(name, _) -> opt_sym_some(name), _ -> opt_sym_none() };
+  orig = origin_new(fact_addr_new(node_addr, target), sp, primary_src, #foldResult);
+  entry = LineageEntry(target:, sources:, origin: orig, failure_atom: fail_atom);
+  lm1 = if exact_addrs.len == 0 { lineage_record(tr2.lineage, va, entry) } else {
+    lineage_record_with_addrs(tr2.lineage, va, entry, exact_addrs)
+  };
+  ProvenanceTracker(
+    root_addr: tr2.root_addr,
+    active_prefix: tr2.active_prefix,
+    term_digests: tr2.term_digests,
+    lineage: lm1,
+  )
+}

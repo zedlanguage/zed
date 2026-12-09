@@ -1,0 +1,94 @@
+//! Differential probe support for `interval_set`.
+
+import intern.interner.{interner_new};
+
+import kernel.error.{builtin_atoms_from_interner};
+
+import kernel.interval_set.{
+  coalesce_kernel_intervals,
+  eval_interval_set_binary,
+  eval_interval_set_count,
+  eval_interval_set_make_items,
+  eval_test_interval_set,
+  kernel_intervals_contains,
+  kernel_intervals_diff,
+  kernel_intervals_intersect,
+  kernel_intervals_total_len,
+  kernel_intervals_union,
+};
+
+import kernel.value_types.{ClosedI64, ValId, val_arena_new, val_bytes, val_get, val_i64};
+
+import num.int.convert.{int_to_i64};
+
+/// Unpacks flat `[lo0, hi0, ...]` into `[ClosedI64]`.
+unpack_ivs(flat: [int]) -> [ClosedI64] = loop {
+  initial i = 0;
+  initial .out: [ClosedI64] = [];
+  while i + 1 < flat.len;
+  lo = flat[i] else #outOfBounds -> 0;
+  hi = flat[i + 1] else #outOfBounds -> 0;
+  out' = out.push(ClosedI64(lo:, hi:));
+  i' = i + 2;
+}.out;
+
+/// Packs `[ClosedI64]` into `[lo0, hi0, ..., -1]`.
+pack_ivs(ivs: [ClosedI64]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < ivs.len;
+  iv = ivs[i] else #outOfBounds -> ClosedI64(lo: 0, hi: 0);
+  out' = out.push(iv.lo).push(iv.hi);
+}.out.push(-1);
+
+/// Probes `interval_set` coalescing, algebra, total_len, contains, and `ZEDIS` spec decode.
+probe_interval_set_ops(a_flat: [int], b_flat: [int], probes: [int], spec_bytes: [int]) -> [int] {
+  ca = coalesce_kernel_intervals(unpack_ivs(a_flat));
+  cb = coalesce_kernel_intervals(unpack_ivs(b_flat));
+  u = kernel_intervals_union(ca, cb);
+  inter = kernel_intervals_intersect(ca, cb);
+  diff = kernel_intervals_diff(ca, cb);
+  tlen = int_to_i64(kernel_intervals_total_len(ca)) else #none -> -9;
+  hits = loop i {
+    initial .out: [int] = [];
+    while i < probes.len;
+    x = probes[i] else #outOfBounds -> 0;
+    out' = out.push(if kernel_intervals_contains(ca, x) then 1 else 0);
+  }.out;
+  (_, atoms) = builtin_atoms_from_interner(interner_new());
+  (va0, vb) = val_bytes(val_arena_new(), spec_bytes);
+  (va1, px) = val_i64(va0, probes[0] else #outOfBounds -> 0);
+  (va2, py) = val_i64(va1, probes[1] else #outOfBounds -> 1);
+  t_hit = match eval_test_interval_set(va2, [vb, px]) {
+    #ok(va3, bv) -> match val_get(va3, bv) { #bool(b) -> if b then 1 else 0, _ -> -5 },
+    #err(_) -> -6,
+  };
+  mk_out: [int] = match eval_interval_set_make_items(va2, [px, py], atoms) {
+    #err(_) -> [-8],
+    #ok(va3, iv_v) -> {
+      cnt = match eval_interval_set_count(va3, [iv_v]) {
+        #ok(va4, cv) -> match val_get(va4, cv) { #int(n) -> int_to_i64(n) else #none -> -7, _ -> -7 },
+        #err(_) -> -6,
+      };
+      u_ok = match eval_interval_set_binary(va3, #setUnion, iv_v, iv_v, atoms) {
+        #ok(_, _) -> 1,
+        #err(_) -> 0,
+      };
+      i_ok = match eval_interval_set_binary(va3, #setInter, iv_v, iv_v, atoms) {
+        #ok(_, _) -> 1,
+        #err(_) -> 0,
+      };
+      d_ok = match eval_interval_set_binary(va3, #setDiff, iv_v, iv_v, atoms) {
+        #ok(_, _) -> 1,
+        #err(_) -> 0,
+      };
+      [t_hit, cnt, u_ok, i_ok, d_ok]
+    },
+  };
+  pack_ivs(ca)
+    .concat(pack_ivs(u))
+    .concat(pack_ivs(inter))
+    .concat(pack_ivs(diff))
+    .push(tlen)
+    .concat(hits)
+    .concat(mk_out)
+}

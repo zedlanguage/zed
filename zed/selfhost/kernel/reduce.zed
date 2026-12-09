@@ -1,0 +1,408 @@
+//! Canonical balanced-tree float reductions, Neumaier compensated summation, and strict unlifted-carrier
+//! primitive folds (`zed/selfhost/kernel/reduce.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/reduce.rs` 1-to-1: runs iteratively in `O(n)` time and `O(log n)` stack
+//! space using binary-decomposition power-of-two blocks, validating every non-atom element before merging
+//! failure atoms.
+
+import kernel.error.{BuiltinAtoms, KernelError, OptVal, ValRes, opt_val_none, opt_val_some};
+
+import kernel.prim.{eval_prim_scalar};
+
+import kernel.prim_carrier.{CarrierKind, carrier_kind_eq, validate_prim_carrier};
+
+import kernel.term.{FoldPolicy};
+
+import kernel.term_prim.{Prim, prim_is_associative_fold};
+
+import kernel.value.{merge_failure_atoms};
+
+import kernel.value_types.{
+  ValArena,
+  ValId,
+  val_atom,
+  val_bool,
+  val_f64,
+  val_get,
+  val_i64,
+  val_is_atom,
+  val_str,
+};
+
+import num.float.{CanonF64, F64_SIGN_MASK, canon_f64_from_bits, canon_f64_get, canon_f64_new};
+
+/// One power-of-two subtree block in [CanonicalTreeFold].
+struct TreeFoldBlock { height: int, val: ValId }
+
+/// Iterative binary-decomposition canonical balanced tree reducer (`reduce.rs::CanonicalTreeFold`).
+struct CanonicalTreeFold { blocks: [TreeFoldBlock] }
+
+/// Result of pushing a value into [CanonicalTreeFold].
+type TreePushRes = #ok(va: ValArena, tree: CanonicalTreeFold) | #err(err: KernelError);
+
+/// Result of finishing or querying a prefix of [CanonicalTreeFold].
+type TreeFinishRes = #ok(va: ValArena, opt_val: OptVal) | #err(err: KernelError);
+
+/// Creates an empty [CanonicalTreeFold].
+canonical_tree_fold_new() -> CanonicalTreeFold = CanonicalTreeFold(blocks: []);
+
+/// Pushes [val] into [tree], merging equal-height power-of-two blocks via [combine].
+canonical_tree_fold_push_with(
+  va: ValArena,
+  tree: CanonicalTreeFold,
+  val: ValId,
+  combine: (ValArena, ValId, ValId) -> ValRes,
+) -> TreePushRes {
+  empty_b: [TreeFoldBlock] = [];
+  d_blk = TreeFoldBlock(height: -1, val: ValId(raw: 0));
+  st = loop {
+    initial .cur_va = va;
+    initial .blocks = tree.blocks;
+    initial .height = 0;
+    initial .cur = val;
+    initial .has_err = false;
+    initial .err_val: KernelError = #outOfFuel;
+    while !has_err && blocks.len > 0 && (blocks[blocks.len - 1] else #outOfBounds -> d_blk).height == height;
+    (rest, top) = blocks.pop() else #empty -> (empty_b, d_blk);
+    match combine(cur_va, top.val, cur) {
+      #err(e) -> {
+        has_err' = true;
+        err_val' = e;
+        blocks' = rest;
+      },
+      #ok(va1, merged) -> {
+        cur_va' = va1;
+        blocks' = rest;
+        cur' = merged;
+        height' = height + 1;
+      },
+    };
+  };
+  if st.has_err { #err(st.err_val) } else {
+    #ok(st.cur_va, CanonicalTreeFold(blocks: st.blocks.push(TreeFoldBlock(height: st.height, val: st.cur))))
+  }
+}
+
+/// Combines all blocks in [tree] right-to-left (smallest upward) via [combine].
+canonical_tree_fold_finish_with(
+  va: ValArena,
+  tree: CanonicalTreeFold,
+  combine: (ValArena, ValId, ValId) -> ValRes,
+) -> TreeFinishRes {
+  n = tree.blocks.len;
+  if n == 0 { #ok(va, opt_val_none()) } else {
+    d_blk = TreeFoldBlock(height: 0, val: ValId(raw: 0));
+    last = (tree.blocks[n - 1] else #outOfBounds -> d_blk).val;
+    st = loop i {
+      initial .cur_va = va;
+      initial .acc = last;
+      initial .has_err = false;
+      initial .err_val: KernelError = #outOfFuel;
+      while !has_err && i < n - 1;
+      left = (tree.blocks[n - 2 - i] else #outOfBounds -> d_blk).val;
+      match combine(cur_va, left, acc) {
+        #err(e) -> {
+          has_err' = true;
+          err_val' = e;
+        },
+        #ok(va1, next_acc) -> {
+          cur_va' = va1;
+          acc' = next_acc;
+        },
+      };
+    };
+    if st.has_err then #err(st.err_val) else #ok(st.cur_va, opt_val_some(st.acc))
+  }
+}
+
+/// Evaluates the current prefix reduction of [tree] without mutating it (`current_prefix`).
+canonical_tree_fold_current_prefix_with(
+  va: ValArena,
+  tree: CanonicalTreeFold,
+  combine: (ValArena, ValId, ValId) -> ValRes,
+) -> TreeFinishRes = canonical_tree_fold_finish_with(va, tree, combine);
+
+/// One power-of-two block in [CompensatedSum].
+struct CompBlock { height: int, sum: f64, comp: f64 }
+
+/// Neumaier compensated summation over the canonical balanced tree (`reduce.rs::CompensatedSum`).
+struct CompensatedSum { blocks: [CompBlock] }
+
+/// Monomorphic optional [CanonF64] result from `compensated_sum_finish`.
+struct OptCanonF64 { valid: bool, val: CanonF64 }
+
+/// Creates an empty [CompensatedSum].
+compensated_sum_new() -> CompensatedSum = CompensatedSum(blocks: []);
+
+/// Computes `|x|` for IEEE `f64` without losing `-0.0` handling elsewhere.
+f64_abs(x: f64) -> f64 = if x < 0.0 then -x else if x == 0.0 then 0.0 else x;
+
+/// Returns `true` when [x] is finite (neither NaN nor ±Inf).
+f64_is_finite(x: f64) -> bool = x == x && x != 1.0 / 0.0 && x != -1.0 / 0.0;
+
+/// Combines two Neumaier compensated pairs `(s1, c1)` and `(s2, c2)`.
+neumaier_combine(s1: f64, c1: f64, s2: f64, c2: f64) -> (f64, f64) {
+  s = s1 + s2;
+  err = if f64_abs(s1) >= f64_abs(s2) then s1 - s + s2 else s2 - s + s1;
+  (s, c1 + c2 + err)
+}
+
+/// Pushes one `f64` leaf into [cs] merging equal-height blocks (`CompensatedSum::push`).
+compensated_sum_push(cs: CompensatedSum, value: f64) -> CompensatedSum {
+  empty_b: [CompBlock] = [];
+  d_blk = CompBlock(height: -1, sum: 0.0, comp: 0.0);
+  st = loop {
+    initial .blocks = cs.blocks;
+    initial .height = 0;
+    initial .s = value;
+    initial .c = 0.0;
+    while blocks.len > 0 && (blocks[blocks.len - 1] else #outOfBounds -> d_blk).height == height;
+    (rest, top) = blocks.pop() else #empty -> (empty_b, d_blk);
+    (ns, nc) = neumaier_combine(top.sum, top.comp, s, c);
+    blocks' = rest;
+    s' = ns;
+    c' = nc;
+    height' = height + 1;
+  };
+  CompensatedSum(blocks: st.blocks.push(CompBlock(height: st.height, sum: st.s, comp: st.c)))
+}
+
+/// Finishes [cs] right-to-left preserving IEEE `-0.0` when compensation is zero (`CompensatedSum::finish`).
+compensated_sum_finish(cs: CompensatedSum) -> OptCanonF64 {
+  n = cs.blocks.len;
+  if n == 0 { OptCanonF64(valid: false, val: canon_f64_new(0.0)) } else {
+    d_blk = CompBlock(height: 0, sum: 0.0, comp: 0.0);
+    last = cs.blocks[n - 1] else #outOfBounds -> d_blk;
+    st = loop i {
+      initial .s = last.sum;
+      initial .c = last.comp;
+      while i < n - 1;
+      left = cs.blocks[n - 2 - i] else #outOfBounds -> d_blk;
+      (ns, nc) = neumaier_combine(left.sum, left.comp, s, c);
+      s' = ns;
+      c' = nc;
+    };
+    final_val = if f64_is_finite(st.s) && st.c != 0.0 then st.s + st.c else st.s;
+    OptCanonF64(valid: true, val: canon_f64_new(final_val))
+  }
+}
+
+/// Returns the default identity value for an empty built-in fold over [prim].
+default_empty_identity(va: ValArena, prim: Prim, atoms: BuiltinAtoms) -> (ValArena, ValId) = match prim {
+  #add -> val_i64(va, 0),
+  #bitOr -> val_i64(va, 0),
+  #bitXor -> val_i64(va, 0),
+  #mul -> val_i64(va, 1),
+  #bitAnd -> val_i64(va, -1),
+  #and -> val_bool(va, true),
+  #or -> val_bool(va, false),
+  #concat -> val_str(va, ""),
+  _ -> val_atom(va, atoms.empty),
+};
+
+/// Folds [values] via canonical balanced tree reduction using scalar primitive [prim].
+fold_canonical_tree_prim(va: ValArena, prim: Prim, values: [ValId], atoms: BuiltinAtoms) -> ValRes {
+  comb = (cur_va: ValArena, a: ValId, b: ValId) -> eval_prim_scalar(cur_va, prim, [a, b], atoms);
+  st = loop i {
+    initial .cur_va = va;
+    initial .tree = canonical_tree_fold_new();
+    initial .has_err = false;
+    initial .err_val: KernelError = #outOfFuel;
+    while !has_err && i < values.len;
+    v = values[i] else #outOfBounds -> ValId(raw: 0);
+    match canonical_tree_fold_push_with(cur_va, tree, v, comb) {
+      #err(e) -> {
+        has_err' = true;
+        err_val' = e;
+      },
+      #ok(va1, t1) -> {
+        cur_va' = va1;
+        tree' = t1;
+      },
+    };
+  };
+  if st.has_err { #err(st.err_val) } else {
+    match canonical_tree_fold_finish_with(st.cur_va, st.tree, comb) {
+      #err(e) -> #err(e),
+      #ok(va2, ov) -> if ov.valid then #ok(va2, ov.val) else #err(#typeMismatch(prim)),
+    }
+  }
+}
+
+/// Folds `Value::F64` [values] using `CompensatedSum` or `CanonicalTreeFold`.
+fold_f64_values(
+  va: ValArena,
+  prim: Prim,
+  values: [ValId],
+  policy: FoldPolicy,
+  atoms: BuiltinAtoms,
+) -> ValRes = match policy {
+  #compensated -> {
+    cs = loop i {
+      initial .acc = compensated_sum_new();
+      while i < values.len;
+      v = values[i] else #outOfBounds -> ValId(raw: 0);
+      acc' = match val_get(va, v) { #f64(x) -> compensated_sum_push(acc, canon_f64_get(x)), _ -> acc };
+    }.acc;
+    fin = compensated_sum_finish(cs);
+    if fin.valid {
+      (va1, fv) = val_f64(va, fin.val);
+      #ok(va1, fv)
+    } else { #err(#typeMismatch(prim)) }
+  },
+  _ -> fold_canonical_tree_prim(va, prim, values, atoms),
+};
+
+/// Folds `Value::Str` [values] linearly with `#concat`.
+fold_concat_strings(va: ValArena, values: [ValId]) -> ValRes {
+  joined = loop i {
+    initial .out = "";
+    while i < values.len;
+    v = values[i] else #outOfBounds -> ValId(raw: 0);
+    out' = match val_get(va, v) { #str(s) -> out ++ s, _ -> out };
+  }.out;
+  (va1, sv) = val_str(va, joined);
+  #ok(va1, sv)
+}
+
+/// Validates `identity` and all `values` against `prim` and `policy`, collecting any failure atoms.
+struct FoldScan {
+  found_atoms: [ValId],
+  has_kind: bool,
+  kind: CarrierKind,
+  has_err: bool,
+  err_val: KernelError,
+}
+
+/// Scans [identity] and [values] to verify carrier homogeneity before executing a built-in fold.
+scan_fold_carriers(
+  va: ValArena,
+  prim: Prim,
+  values: [ValId],
+  identity: OptVal,
+  policy: FoldPolicy,
+) -> FoldScan {
+  is_comp = match policy { #compensated -> true, _ -> false };
+  init_atoms: [ValId] = [];
+  init_has_k = false;
+  init_k: CarrierKind = #int;
+  init_err = false;
+  init_ev: KernelError = #typeMismatch(prim);
+  st0 = if !identity.valid {
+    FoldScan(found_atoms: init_atoms, has_kind: init_has_k, kind: init_k, has_err: init_err, err_val: init_ev)
+  } else if val_is_atom(va, identity.val) {
+    FoldScan(
+      found_atoms: init_atoms.push(identity.val),
+      has_kind: false,
+      kind: #int,
+      has_err: false,
+      err_val: init_ev,
+    )
+  } else {
+    match validate_prim_carrier(va, prim, identity.val) {
+      #err(e) -> FoldScan(found_atoms: init_atoms, has_kind: false, kind: #int, has_err: true, err_val: e),
+      #ok(ik) -> if is_comp && !carrier_kind_eq(ik, #f64) {
+        FoldScan(
+          found_atoms: init_atoms,
+          has_kind: false,
+          kind: #int,
+          has_err: true,
+          err_val: #typeMismatch(prim),
+        )
+      } else {
+        FoldScan(found_atoms: init_atoms, has_kind: true, kind: ik, has_err: false, err_val: init_ev)
+      },
+    }
+  };
+  loop i {
+    initial .sc = st0;
+    while !sc.has_err && i < values.len;
+    v = values[i] else #outOfBounds -> ValId(raw: 0);
+    sc' = if val_is_atom(va, v) {
+      FoldScan(
+        found_atoms: sc.found_atoms.push(v),
+        has_kind: sc.has_kind,
+        kind: sc.kind,
+        has_err: false,
+        err_val: sc.err_val,
+      )
+    } else {
+      match validate_prim_carrier(va, prim, v) {
+        #err(e) -> FoldScan(
+          found_atoms: sc.found_atoms,
+          has_kind: sc.has_kind,
+          kind: sc.kind,
+          has_err: true,
+          err_val: e,
+        ),
+        #ok(vk) -> if sc.has_kind && !carrier_kind_eq(sc.kind, vk) {
+          FoldScan(
+            found_atoms: sc.found_atoms,
+            has_kind: sc.has_kind,
+            kind: sc.kind,
+            has_err: true,
+            err_val: #typeMismatch(prim),
+          )
+        } else {
+          FoldScan(found_atoms: sc.found_atoms, has_kind: true, kind: vk, has_err: false, err_val: sc.err_val)
+        },
+      }
+    };
+  }.sc
+}
+
+/// Evaluates a built-in `Fold` over already-evaluated [values] (`reduce.rs::fold_values_prim`).
+fold_values_prim(
+  va: ValArena,
+  prim: Prim,
+  values: [ValId],
+  identity: OptVal,
+  policy: FoldPolicy,
+  atoms: BuiltinAtoms,
+) -> ValRes {
+  is_comp = match policy { #compensated -> true, _ -> false };
+  is_add = match prim { #add -> true, _ -> false };
+  if !prim_is_associative_fold(prim) || is_comp && !is_add { #err(#typeMismatch(prim)) } else {
+    sc = scan_fold_carriers(va, prim, values, identity, policy);
+    if sc.has_err { #err(sc.err_val) } else if sc.found_atoms.len > 0 {
+      (va1, av) = merge_failure_atoms(va, sc.found_atoms, atoms);
+      #ok(va1, av)
+    } else if values.len == 0 {
+      if identity.valid { #ok(va, identity.val) } else if is_comp {
+        (va1, nz) = val_f64(va, canon_f64_from_bits(F64_SIGN_MASK));
+        #ok(va1, nz)
+      } else {
+        (va1, dv) = default_empty_identity(va, prim, atoms);
+        #ok(va1, dv)
+      }
+    } else if sc.has_kind && carrier_kind_eq(sc.kind, #f64) {
+      fold_f64_values(va, prim, values, policy, atoms)
+    } else if is_comp { #err(#typeMismatch(prim)) } else if sc.has_kind
+      && carrier_kind_eq(sc.kind, #str)
+      && match prim { #concat -> true, _ -> false } { fold_concat_strings(va, values) } else if match policy {
+      #canonicalTree -> true,
+      _ -> false,
+    } { fold_canonical_tree_prim(va, prim, values, atoms) } else {
+      first = values[0] else #outOfBounds -> ValId(raw: 0);
+      st = loop i {
+        initial .cur_va = va;
+        initial .acc = first;
+        initial .has_err = false;
+        initial .err_val: KernelError = #outOfFuel;
+        while !has_err && i + 1 < values.len;
+        nxt = values[i + 1] else #outOfBounds -> ValId(raw: 0);
+        match eval_prim_scalar(cur_va, prim, [acc, nxt], atoms) {
+          #err(e) -> {
+            has_err' = true;
+            err_val' = e;
+          },
+          #ok(va1, a1) -> {
+            cur_va' = va1;
+            acc' = a1;
+          },
+        };
+      };
+      if st.has_err then #err(st.err_val) else #ok(st.cur_va, st.acc)
+    }
+  }
+}

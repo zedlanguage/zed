@@ -1,0 +1,467 @@
+//! Prefix-scan primitive evaluation (`scan`, `scanLeft`, `scanInclusive`, `scanExclusive`) and index-bound
+//! utilities (`zed/selfhost/kernel/scan_prims.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/scan_prims.rs` 1-to-1 across all 15 built-in fast operators, arbitrary
+//! closure steps via callback, linear and canonical-tree inclusive/exclusive scans, and strict failure-atom
+//! bubbling.
+
+import kernel.coll_seq_prims.{clamp_slice_bounds};
+
+import kernel.coll_store.{CollRes, CollStore, coll_from_val_res};
+
+import kernel.error.{BuiltinAtoms, KernelError, OptVal, ValRes, opt_val_none, opt_val_some};
+
+import kernel.prim.{eval_prim_scalar};
+
+import kernel.prim_str_ext.{store_pvec_vals};
+
+import kernel.reduce.{
+  CanonicalTreeFold,
+  canonical_tree_fold_current_prefix_with,
+  canonical_tree_fold_new,
+  canonical_tree_fold_push_with,
+};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value.{merge_failure_atoms};
+
+import kernel.value_types.{IntRange, ValArena, ValId, val_bool, val_get, val_i64, val_int, val_is_atom};
+
+import num.int.{I64_MAX, int_add, int_one};
+
+import num.int.convert.{int_to_i64};
+
+/// Exclusive prefix-scan direction flag.
+SCAN_DIR_EXCLUSIVE = 1;
+
+/// Canonical balanced-tree scan strategy flag.
+SCAN_STRAT_CANONICAL_TREE = 1;
+
+/// Bitmask flag indicating an explicit initial accumulator operand.
+SCAN_FLAG_HAS_INIT = 16;
+
+/// Bitmask flag allowing failure atoms to flow into the scan accumulator without short-circuiting.
+SCAN_FLAG_ALLOW_ATOM_ACC = 1024;
+
+/// Fast-op selector: user closure (`0`).
+FAST_OP_CLOSURE = 0;
+
+/// Fast-op selector: integer addition (`1`).
+FAST_OP_INT_ADD = 1;
+
+/// Fast-op selector: integer multiplication (`2`).
+FAST_OP_INT_MUL = 2;
+
+/// Fast-op selector: integer minimum (`3`).
+FAST_OP_INT_MIN = 3;
+
+/// Fast-op selector: integer maximum (`4`).
+FAST_OP_INT_MAX = 4;
+
+/// Fast-op selector: integer bitwise AND (`5`).
+FAST_OP_INT_BIT_AND = 5;
+
+/// Fast-op selector: integer bitwise OR (`6`).
+FAST_OP_INT_BIT_OR = 6;
+
+/// Fast-op selector: integer bitwise XOR (`7`).
+FAST_OP_INT_BIT_XOR = 7;
+
+/// Fast-op selector: boolean AND (`8`).
+FAST_OP_BOOL_AND = 8;
+
+/// Fast-op selector: boolean OR (`9`).
+FAST_OP_BOOL_OR = 9;
+
+/// Fast-op selector: boolean XOR (`10`).
+FAST_OP_BOOL_XOR = 10;
+
+/// Fast-op selector: IEEE float addition (`11`).
+FAST_OP_F64_ADD = 11;
+
+/// Fast-op selector: IEEE float multiplication (`12`).
+FAST_OP_F64_MUL = 12;
+
+/// Fast-op selector: IEEE float minimum (`13`).
+FAST_OP_F64_MIN = 13;
+
+/// Fast-op selector: IEEE float maximum (`14`).
+FAST_OP_F64_MAX = 14;
+
+/// Fast-op selector: string concatenation (`15`).
+FAST_OP_STR_CONCAT = 15;
+
+/// Decoded prefix-scan configuration flags (`scan_prims.rs::ScanCfg`).
+struct ScanCfg { exclusive: bool, canonical_tree: bool, has_init: bool, fast_op: int, allow_atom_acc: bool }
+
+/// Decodes a packed prefix-scan integer [flags] word into [ScanCfg].
+scan_cfg_decode(flags: int) -> ScanCfg = ScanCfg(
+  exclusive: bitAnd(flags, 3) == SCAN_DIR_EXCLUSIVE,
+  canonical_tree: bitAnd(shr(flags, 2), 3) == SCAN_STRAT_CANONICAL_TREE,
+  has_init: bitAnd(flags, SCAN_FLAG_HAS_INIT) != 0,
+  fast_op: bitAnd(shr(flags, 5), 0x1F),
+  allow_atom_acc: bitAnd(flags, SCAN_FLAG_ALLOW_ATOM_ACC) != 0,
+);
+
+/// Result of extracting an `i64` integer operand (`#ok(n) | #err(e)`).
+type I64Res = #ok(n: int) | #err(err: KernelError);
+
+/// Extracts a signed 64-bit integer from `Value::Int` or returns `#typeMismatch(prim)`.
+expect_i64(va: ValArena, val: ValId, prim: Prim) -> I64Res = match val_get(va, val) {
+  #int(n) -> match int_to_i64(n) { #none -> #err(#typeMismatch(prim)), k -> #ok(k) },
+  _ -> #err(#typeMismatch(prim)),
+};
+
+/// Result of resolving a pair of indexed slice bounds (`#ok(va, lo, hi) | #err(e)`).
+type BoundsPairRes = #ok(va: ValArena, lo: ValId, hi: ValId) | #err(err: KernelError);
+
+/// Converts an [IntRange] into half-open `(lo, hi)` `Value::Int` endpoints.
+range_to_half_open_ints(va: ValArena, r: IntRange) -> (ValArena, ValId, ValId) {
+  (va1, lo) = val_int(va, r.start);
+  (va2, hi) = match r.end {
+    #none -> val_i64(va1, I64_MAX),
+    end -> val_int(va1, if r.inclusive then int_add(end, int_one()) else end),
+  };
+  (va2, lo, hi)
+}
+
+/// Resolves indexed slice bounds from `(Range, Unit)` or `(Int, Int)`.
+resolve_indexed_bounds(va: ValArena, prim: Prim, a1: ValId, a2: ValId) -> BoundsPairRes = match val_get(
+  va,
+  a1,
+) {
+  #range(r) -> match val_get(va, a2) {
+    #unit -> {
+      (va1, lo, hi) = range_to_half_open_ints(va, r);
+      #ok(va1, lo, hi)
+    },
+    _ -> #err(#typeMismatch(prim)),
+  },
+  #int(_) -> match val_get(va, a2) { #int(_) -> #ok(va, a1, a2), _ -> #err(#typeMismatch(prim)) },
+  _ -> #err(#typeMismatch(prim)),
+};
+
+/// Result of clamping `(lo_val, hi_val)` into `0..=len`.
+type ClampRes = #ok(lo: int, hi: int) | #err(err: KernelError);
+
+/// Clamps two `Value::Int` endpoints into `0..=len` (`scan_prims.rs::clamp_range_bounds`).
+clamp_range_bounds(
+  va: ValArena,
+  lo_val: ValId,
+  hi_val: ValId,
+  len: int,
+  prim: Prim,
+) -> ClampRes = match val_get(va, lo_val) {
+  #int(s) -> match val_get(va, hi_val) {
+    #int(e) -> {
+      (lo, hi) = clamp_slice_bounds(s, e, len);
+      #ok(lo, hi)
+    },
+    _ -> #err(#typeMismatch(prim)),
+  },
+  _ -> #err(#typeMismatch(prim)),
+};
+
+/// Evaluates one built-in scan fast operator (`1..=15`) over `(lhs, rhs)`.
+eval_scan_fast_op(
+  va: ValArena,
+  fast_op: int,
+  lhs: ValId,
+  rhs: ValId,
+  atoms: BuiltinAtoms,
+) -> ValRes = if fast_op == FAST_OP_INT_ADD || fast_op == FAST_OP_F64_ADD {
+  eval_prim_scalar(va, #add, [lhs, rhs], atoms)
+} else if fast_op == FAST_OP_INT_MUL || fast_op == FAST_OP_F64_MUL {
+  eval_prim_scalar(va, #mul, [lhs, rhs], atoms)
+} else if fast_op == FAST_OP_INT_MIN || fast_op == FAST_OP_F64_MIN {
+  eval_prim_scalar(va, #min, [lhs, rhs], atoms)
+} else if fast_op == FAST_OP_INT_MAX || fast_op == FAST_OP_F64_MAX {
+  eval_prim_scalar(va, #max, [lhs, rhs], atoms)
+} else if fast_op == FAST_OP_INT_BIT_AND { eval_prim_scalar(va, #bitAnd, [lhs, rhs], atoms) } else if fast_op
+  == FAST_OP_INT_BIT_OR { eval_prim_scalar(va, #bitOr, [lhs, rhs], atoms) } else if fast_op
+  == FAST_OP_INT_BIT_XOR { eval_prim_scalar(va, #bitXor, [lhs, rhs], atoms) } else if fast_op
+  == FAST_OP_BOOL_AND { eval_prim_scalar(va, #and, [lhs, rhs], atoms) } else if fast_op == FAST_OP_BOOL_OR {
+  eval_prim_scalar(va, #or, [lhs, rhs], atoms)
+} else if fast_op == FAST_OP_BOOL_XOR {
+  match val_get(va, lhs) {
+    #bool(a) -> match val_get(va, rhs) {
+      #bool(b) -> {
+        (va1, bv) = val_bool(va, a != b);
+        #ok(va1, bv)
+      },
+      _ -> #err(#typeMismatch(#prefixScan)),
+    },
+    _ -> #err(#typeMismatch(#prefixScan)),
+  }
+} else if fast_op == FAST_OP_STR_CONCAT { eval_prim_scalar(va, #concat, [lhs, rhs], atoms) } else {
+  #err(#typeMismatch(#prefixScan))
+};
+
+/// Applies one scan step using either `cfg.fast_op` or user callback [step_cb].
+apply_scan_step(
+  va: ValArena,
+  cfg: ScanCfg,
+  step_fn: ValId,
+  lhs: ValId,
+  rhs: ValId,
+  atoms: BuiltinAtoms,
+  step_cb: (ValArena, ValId, ValId, ValId) -> ValRes,
+) -> ValRes = if !cfg.allow_atom_acc && val_is_atom(va, lhs) { #ok(va, lhs) } else if !cfg.allow_atom_acc
+  && val_is_atom(va, rhs) { #ok(va, rhs) } else if cfg.fast_op == FAST_OP_CLOSURE {
+  step_cb(va, step_fn, lhs, rhs)
+} else { eval_scan_fast_op(va, cfg.fast_op, lhs, rhs, atoms) };
+
+/// Outcome of one element step in `eval_scan_linear`.
+type LinScanStep = #cont(va: ValArena, acc: OptVal, out: [ValId])
+  | #early(va: ValArena, val: ValId)
+  | #err(err: KernelError);
+
+/// Executes one element step of linear inclusive or exclusive prefix scan.
+step_scan_linear(
+  va: ValArena,
+  acc: OptVal,
+  out: [ValId],
+  elem: ValId,
+  step_fn: ValId,
+  cfg: ScanCfg,
+  atoms: BuiltinAtoms,
+  step_cb: (ValArena, ValId, ValId, ValId) -> ValRes,
+) -> LinScanStep = if cfg.exclusive {
+  if !acc.valid { #err(#typeMismatch(#prefixScan)) } else {
+    out1 = out.push(acc.val);
+    match apply_scan_step(va, cfg, step_fn, acc.val, elem, atoms, step_cb) {
+      #err(e) -> #err(e),
+      #ok(va1, nxt) -> if !cfg.allow_atom_acc && val_is_atom(va1, nxt) { #early(va1, nxt) } else {
+        #cont(va1, opt_val_some(nxt), out1)
+      },
+    }
+  }
+} else if !acc.valid {
+  if !cfg.allow_atom_acc && val_is_atom(va, elem) { #early(va, elem) } else {
+    #cont(va, opt_val_some(elem), out.push(elem))
+  }
+} else {
+  match apply_scan_step(va, cfg, step_fn, acc.val, elem, atoms, step_cb) {
+    #err(e) -> #err(e),
+    #ok(va1, nxt) -> if !cfg.allow_atom_acc && val_is_atom(va1, nxt) { #early(va1, nxt) } else {
+      #cont(va1, opt_val_some(nxt), out.push(nxt))
+    },
+  }
+};
+
+/// Evaluates linear left-to-right inclusive or exclusive prefix scan over [elems].
+eval_scan_linear(
+  store: CollStore,
+  elems: [ValId],
+  step_fn: ValId,
+  init_opt: OptVal,
+  cfg: ScanCfg,
+  atoms: BuiltinAtoms,
+  step_cb: (ValArena, ValId, ValId, ValId) -> ValRes,
+) -> CollRes {
+  acc0 = if cfg.has_init then init_opt else opt_val_none();
+  st = loop i {
+    initial .va = store.vals;
+    initial .acc = acc0;
+    initial .out: [ValId] = [];
+    initial .stop_kind = 0;
+    initial .early_v = ValId(raw: 0);
+    initial .err_v: KernelError = #outOfFuel;
+    while i < elems.len && stop_kind == 0;
+    elem = elems[i] else #outOfBounds -> ValId(raw: 0);
+    match step_scan_linear(va, acc, out, elem, step_fn, cfg, atoms, step_cb) {
+      #cont(va1, a1, o1) -> {
+        va' = va1;
+        acc' = a1;
+        out' = o1;
+      },
+      #early(va1, ev) -> {
+        va' = va1;
+        stop_kind' = 1;
+        early_v' = ev;
+      },
+      #err(e) -> {
+        stop_kind' = 2;
+        err_v' = e;
+      },
+    };
+  };
+  s1 = CollStore(
+    vals: st.va,
+    pmaps: store.pmaps,
+    pvecs: store.pvecs,
+    pbytes: store.pbytes,
+    handles: store.handles,
+  );
+  if st.stop_kind == 2 { #err(st.err_v) } else if st.stop_kind == 1 { #ok(s1, st.early_v) } else {
+    (s2, lv) = store_pvec_vals(s1, st.out);
+    #ok(s2, lv)
+  }
+}
+
+/// Computes the current prefix value of [tree] optionally prepended with [init_opt].
+finish_tree_prefix_val(
+  va: ValArena,
+  tree: CanonicalTreeFold,
+  init_opt: OptVal,
+  cfg: ScanCfg,
+  step_fn: ValId,
+  atoms: BuiltinAtoms,
+  step_cb: (ValArena, ValId, ValId, ValId) -> ValRes,
+) -> ValRes {
+  comb = (cur_va: ValArena, a: ValId, b: ValId) -> apply_scan_step(
+    cur_va,
+    cfg,
+    step_fn,
+    a,
+    b,
+    atoms,
+    step_cb,
+  );
+  match canonical_tree_fold_current_prefix_with(va, tree, comb) {
+    #err(e) -> #err(e),
+    #ok(va1, pref) -> if !pref.valid { #err(#typeMismatch(#prefixScan)) } else if !cfg.allow_atom_acc
+      && val_is_atom(va1, pref.val) { #ok(va1, pref.val) } else if cfg.has_init && init_opt.valid {
+      apply_scan_step(va1, cfg, step_fn, init_opt.val, pref.val, atoms, step_cb)
+    } else { #ok(va1, pref.val) },
+  }
+}
+
+/// Outcome of one element step in `eval_scan_canonical_tree`.
+type TreeScanStep = #cont(va: ValArena, tree: CanonicalTreeFold, out: [ValId])
+  | #early(va: ValArena, val: ValId)
+  | #err(err: KernelError);
+
+/// Executes one step of canonical-tree inclusive or exclusive prefix scan.
+step_scan_tree(
+  va: ValArena,
+  tree: CanonicalTreeFold,
+  out: [ValId],
+  i: int,
+  n: int,
+  elem: ValId,
+  step_fn: ValId,
+  init_opt: OptVal,
+  cfg: ScanCfg,
+  atoms: BuiltinAtoms,
+  step_cb: (ValArena, ValId, ValId, ValId) -> ValRes,
+) -> TreeScanStep {
+  comb = (cva: ValArena, a: ValId, b: ValId) -> apply_scan_step(cva, cfg, step_fn, a, b, atoms, step_cb);
+  if !cfg.allow_atom_acc && val_is_atom(va, elem) { #early(va, elem) } else if cfg.exclusive {
+    cur_res: ValRes = if i == 0 {
+      if init_opt.valid then #ok(va, init_opt.val) else #err(#typeMismatch(#prefixScan))
+    } else { finish_tree_prefix_val(va, tree, init_opt, cfg, step_fn, atoms, step_cb) };
+    match cur_res {
+      #err(e) -> #err(e),
+      #ok(va1, cur_v) -> if !cfg.allow_atom_acc && val_is_atom(va1, cur_v) { #early(va1, cur_v) } else if i
+        + 1
+        < n {
+        match canonical_tree_fold_push_with(va1, tree, elem, comb) {
+          #err(e) -> #err(e),
+          #ok(va2, t2) -> #cont(va2, t2, out.push(cur_v)),
+        }
+      } else { #cont(va1, tree, out.push(cur_v)) },
+    }
+  } else {
+    match canonical_tree_fold_push_with(va, tree, elem, comb) {
+      #err(e) -> #err(e),
+      #ok(va1, t1) -> match finish_tree_prefix_val(va1, t1, init_opt, cfg, step_fn, atoms, step_cb) {
+        #err(e) -> #err(e),
+        #ok(va2, cur_v) -> if !cfg.allow_atom_acc && val_is_atom(va2, cur_v) { #early(va2, cur_v) } else {
+          #cont(va2, t1, out.push(cur_v))
+        },
+      },
+    }
+  }
+}
+
+/// Evaluates canonical balanced-tree inclusive or exclusive prefix scan over [elems].
+eval_scan_canonical_tree(
+  store: CollStore,
+  elems: [ValId],
+  step_fn: ValId,
+  init_opt: OptVal,
+  cfg: ScanCfg,
+  atoms: BuiltinAtoms,
+  step_cb: (ValArena, ValId, ValId, ValId) -> ValRes,
+) -> CollRes {
+  n = elems.len;
+  st = loop i {
+    initial .va = store.vals;
+    initial .tree = canonical_tree_fold_new();
+    initial .out: [ValId] = [];
+    initial .stop_kind = 0;
+    initial .early_v = ValId(raw: 0);
+    initial .err_v: KernelError = #outOfFuel;
+    while i < n && stop_kind == 0;
+    elem = elems[i] else #outOfBounds -> ValId(raw: 0);
+    match step_scan_tree(va, tree, out, i, n, elem, step_fn, init_opt, cfg, atoms, step_cb) {
+      #cont(va1, t1, o1) -> {
+        va' = va1;
+        tree' = t1;
+        out' = o1;
+      },
+      #early(va1, ev) -> {
+        va' = va1;
+        stop_kind' = 1;
+        early_v' = ev;
+      },
+      #err(e) -> {
+        stop_kind' = 2;
+        err_v' = e;
+      },
+    };
+  };
+  s1 = CollStore(
+    vals: st.va,
+    pmaps: store.pmaps,
+    pvecs: store.pvecs,
+    pbytes: store.pbytes,
+    handles: store.handles,
+  );
+  if st.stop_kind == 2 { #err(st.err_v) } else if st.stop_kind == 1 { #ok(s1, st.early_v) } else {
+    (s2, lv) = store_pvec_vals(s1, st.out);
+    #ok(s2, lv)
+  }
+}
+
+/// Checks scan operands `(coll, step_fn, init_opt)` for failure atoms, returning merged atom if any.
+check_scan_arg_atoms(
+  va: ValArena,
+  coll: ValId,
+  step_fn: ValId,
+  init_opt: OptVal,
+  allow_atom_acc: bool,
+  atoms: BuiltinAtoms,
+) -> (ValArena, OptVal) {
+  f0: [ValId] = [];
+  f1: [ValId] = if val_is_atom(va, coll) then f0.push(coll) else f0;
+  f2: [ValId] = if val_is_atom(va, step_fn) then f1.push(step_fn) else f1;
+  f3: [ValId] = if !allow_atom_acc && init_opt.valid && val_is_atom(va, init_opt.val) {
+    f2.push(init_opt.val)
+  } else { f2 };
+  if f3.len == 0 { (va, opt_val_none()) } else {
+    (va1, av) = merge_failure_atoms(va, f3, atoms);
+    (va1, opt_val_some(av))
+  }
+}
+
+/// Evaluates `Prim::PrefixScan` over already-extracted [elems] (`eval_prefix_scan_elems`).
+eval_prefix_scan_elems(
+  store: CollStore,
+  elems: [ValId],
+  flags: int,
+  step_fn: ValId,
+  init_opt: OptVal,
+  atoms: BuiltinAtoms,
+  step_cb: (ValArena, ValId, ValId, ValId) -> ValRes,
+) -> CollRes {
+  cfg = scan_cfg_decode(flags);
+  if elems.len == 0 {
+    (s1, lv) = store_pvec_vals(store, []);
+    #ok(s1, lv)
+  } else if cfg.canonical_tree {
+    eval_scan_canonical_tree(store, elems, step_fn, init_opt, cfg, atoms, step_cb)
+  } else { eval_scan_linear(store, elems, step_fn, init_opt, cfg, atoms, step_cb) }
+}

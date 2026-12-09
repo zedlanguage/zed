@@ -1,0 +1,409 @@
+//! Three-region binary relational joins (`Join3`) and structural `diff` (`JoinDiff`) over [CollStore]
+//! (`zed/selfhost/kernel/join_prims.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/join_prims.rs` 1-to-1: default + custom region handlers, `#assertEmpty`,
+//! `left > both > right` error priority, all 4 diff modes, and `O(1)` same-root `PMap` short-circuiting.
+
+import kernel.coll_store.{CollRes, CollStore, coll_from_val_res};
+
+import kernel.error.{BuiltinAtoms, KernelError, OptInterner, OptVal, opt_val_none, opt_val_some};
+
+import kernel.remap_prims.{MatEntriesRes, materialize_coll_entries};
+
+import kernel.scan_prims.{expect_i64};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value.{merge_failure_atoms};
+
+import kernel.value_coll_sort.{val_family_new};
+
+import kernel.value_ord.{cmp_keys_opt, sort_family_entries};
+
+import kernel.value_types.{
+  FamilyEntry,
+  ValArena,
+  ValId,
+  val_atom,
+  val_atom_payload,
+  val_get,
+  val_is_atom,
+  val_tuple,
+};
+
+import num.error.{Ord, ord_is_eq, ord_is_lt};
+
+/// Three-region join policy: drop (`0`).
+POL_DROP = 0;
+
+/// Three-region join policy: keep (`1`).
+POL_KEEP = 1;
+
+/// Three-region join policy: assert empty (`2`).
+POL_ASSERT_EMPTY = 2;
+
+/// Absence placeholder atom tag `#none` (`1`).
+ABS_NONE = 1;
+
+/// Absence placeholder atom tag `#notFound` (`2`).
+ABS_NOT_FOUND = 2;
+
+/// `Join3` bitmask flag: custom handlers present (`1024`).
+JOIN3_FLAG_HAS_HANDLERS = 1024;
+
+/// `Join3` bitmask flag: left-semi join (`2048`).
+JOIN3_FLAG_LEFT_SEMI = 2048;
+
+/// Decoded `Join3` configuration (`join_prims.rs::Join3Cfg`).
+struct Join3Cfg {
+  left_pol: int,
+  both_pol: int,
+  right_pol: int,
+  left_abs: int,
+  right_abs: int,
+  has_handlers: bool,
+  left_semi: bool,
+}
+
+/// Decodes a packed `Join3` [flags] word into [Join3Cfg].
+join3_cfg_decode(flags: int) -> Join3Cfg = Join3Cfg(
+  left_pol: bitAnd(flags, 3),
+  both_pol: bitAnd(shr(flags, 2), 3),
+  right_pol: bitAnd(shr(flags, 4), 3),
+  left_abs: bitAnd(shr(flags, 6), 3),
+  right_abs: bitAnd(shr(flags, 8), 3),
+  has_handlers: bitAnd(flags, JOIN3_FLAG_HAS_HANDLERS) != 0,
+  left_semi: bitAnd(flags, JOIN3_FLAG_LEFT_SEMI) != 0,
+);
+
+/// Optional custom region handlers `(on_left, on_both, on_right)` for `Join3`.
+struct Join3Handlers { active: bool, on_left: ValId, on_both: ValId, on_right: ValId }
+
+/// Returns the absence atom (`#notFound` or `#none`) for [abs_tag].
+absence_atom(va: ValArena, abs_tag: int, atoms: BuiltinAtoms) -> (ValArena, ValId) = if abs_tag
+  == ABS_NOT_FOUND { val_atom(va, atoms.not_found) } else { val_atom(va, atoms.none) };
+
+/// Materializes and canonically sorts `[FamilyEntry]` for `Join3` / `JoinDiff`.
+sorted_entries_of(
+  store: CollStore,
+  prim: Prim,
+  op_name: Utf8String,
+  val: ValId,
+  interner: OptInterner,
+) -> MatEntriesRes = match materialize_coll_entries(store, prim, op_name, val) {
+  #err(e) -> #err(e),
+  #ok(va1, es) -> #ok(va1, sort_family_entries(va1, es, interner)),
+};
+
+/// Emits one left-only `Join3` output entry.
+emit_join3_left(
+  store: CollStore,
+  k: ValId,
+  v_a: ValId,
+  cfg: Join3Cfg,
+  handlers: Join3Handlers,
+  atoms: BuiltinAtoms,
+  call_cb: (CollStore, ValId, [ValId]) -> CollRes,
+) -> CollRes = if handlers.active {
+  two_arg = match val_get(store.vals, handlers.on_left) { #closure(c) -> c.params.len == 2, _ -> false };
+  call_cb(store, handlers.on_left, if two_arg then [k, v_a] else [v_a])
+} else if cfg.both_pol == POL_KEEP {
+  (va1, abs_v) = absence_atom(store.vals, cfg.right_abs, atoms);
+  (va2, tup) = val_tuple(va1, [v_a, abs_v]);
+  coll_from_val_res(store, #ok(va2, tup))
+} else if cfg.right_pol == POL_KEEP && cfg.both_pol == POL_DROP {
+  (va1, av) = val_atom_payload(store.vals, atoms.left, [v_a]);
+  coll_from_val_res(store, #ok(va1, av))
+} else { #ok(store, v_a) };
+
+/// Emits one both-present `Join3` output entry.
+emit_join3_both(
+  store: CollStore,
+  k: ValId,
+  v_a: ValId,
+  v_b: ValId,
+  cfg: Join3Cfg,
+  handlers: Join3Handlers,
+  call_cb: (CollStore, ValId, [ValId]) -> CollRes,
+) -> CollRes = if handlers.active {
+  three_arg = match val_get(store.vals, handlers.on_both) { #closure(c) -> c.params.len == 3, _ -> false };
+  call_cb(store, handlers.on_both, if three_arg then [k, v_a, v_b] else [v_a, v_b])
+} else if cfg.left_semi { #ok(store, v_a) } else {
+  (va1, tup) = val_tuple(store.vals, [v_a, v_b]);
+  coll_from_val_res(store, #ok(va1, tup))
+};
+
+/// Emits one right-only `Join3` output entry.
+emit_join3_right(
+  store: CollStore,
+  k: ValId,
+  v_b: ValId,
+  cfg: Join3Cfg,
+  handlers: Join3Handlers,
+  atoms: BuiltinAtoms,
+  call_cb: (CollStore, ValId, [ValId]) -> CollRes,
+) -> CollRes = if handlers.active {
+  two_arg = match val_get(store.vals, handlers.on_right) { #closure(c) -> c.params.len == 2, _ -> false };
+  call_cb(store, handlers.on_right, if two_arg then [k, v_b] else [v_b])
+} else if cfg.both_pol == POL_KEEP {
+  (va1, abs_v) = absence_atom(store.vals, cfg.left_abs, atoms);
+  (va2, tup) = val_tuple(va1, [abs_v, v_b]);
+  coll_from_val_res(store, #ok(va2, tup))
+} else if cfg.left_pol == POL_KEEP && cfg.both_pol == POL_DROP {
+  (va1, av) = val_atom_payload(store.vals, atoms.right, [v_b]);
+  coll_from_val_res(store, #ok(va1, av))
+} else { #ok(store, v_b) };
+
+/// Accumulator state for one step of `run_join3_merge`.
+struct Join3MergeSt {
+  cur_s: CollStore,
+  out: [FamilyEntry],
+  err_slot: OptVal,
+  assert_bad: bool,
+  has_err: bool,
+  err_v: KernelError,
+}
+
+/// Applies one region policy/handler emit to `Join3` merge state.
+step_join3_emit(
+  cur_s: CollStore,
+  out: [FamilyEntry],
+  err_slot: OptVal,
+  assert_bad: bool,
+  pol: int,
+  key: ValId,
+  has_handlers: bool,
+  res: CollRes,
+) -> Join3MergeSt = if pol == POL_ASSERT_EMPTY {
+  Join3MergeSt(cur_s:, out:, err_slot:, assert_bad: true, has_err: false, err_v: #outOfFuel)
+} else if pol != POL_KEEP {
+  Join3MergeSt(cur_s:, out:, err_slot:, assert_bad:, has_err: false, err_v: #outOfFuel)
+} else {
+  match res {
+    #err(er) -> Join3MergeSt(cur_s:, out:, err_slot:, assert_bad:, has_err: true, err_v: er),
+    #ok(s1, v) -> if has_handlers && val_is_atom(s1.vals, v) {
+      es1 = if err_slot.valid then err_slot else opt_val_some(v);
+      Join3MergeSt(cur_s: s1, out:, err_slot: es1, assert_bad:, has_err: false, err_v: #outOfFuel)
+    } else {
+      Join3MergeSt(
+        cur_s: s1,
+        out: out.push(FamilyEntry(key:, val: v)),
+        err_slot:,
+        assert_bad:,
+        has_err: false,
+        err_v: #outOfFuel,
+      )
+    },
+  }
+};
+
+/// Finalizes the merged `Join3` loop result under priority `#assertEmpty > left > both > right`.
+finish_join3_merge(
+  cur_s: CollStore,
+  out: [FamilyEntry],
+  err_l: OptVal,
+  err_b: OptVal,
+  err_r: OptVal,
+  assert_bad: bool,
+  has_err: bool,
+  err_v: KernelError,
+  atoms: BuiltinAtoms,
+) -> CollRes = if has_err { #err(err_v) } else if assert_bad {
+  (va1, av) = val_atom(cur_s.vals, atoms.assert_empty);
+  coll_from_val_res(cur_s, #ok(va1, av))
+} else if err_l.valid { #ok(cur_s, err_l.val) } else if err_b.valid {
+  #ok(cur_s, err_b.val)
+} else if err_r.valid { #ok(cur_s, err_r.val) } else {
+  (va1, fv) = val_family_new(cur_s.vals, out);
+  coll_from_val_res(cur_s, #ok(va1, fv))
+};
+
+/// Evaluates one merge step for `run_join3_merge` at `(i, j)`.
+step_join3_pair(
+  cur_s: CollStore,
+  out: [FamilyEntry],
+  err_l: OptVal,
+  err_b: OptVal,
+  err_r: OptVal,
+  assert_bad: bool,
+  ord: Ord,
+  el: FamilyEntry,
+  er: FamilyEntry,
+  cfg: Join3Cfg,
+  handlers: Join3Handlers,
+  atoms: BuiltinAtoms,
+  call_cb: (CollStore, ValId, [ValId]) -> CollRes,
+) -> (Join3MergeSt, OptVal, OptVal, OptVal) = if ord_is_lt(ord) {
+  r: CollRes = if cfg.left_pol == POL_KEEP {
+    emit_join3_left(cur_s, el.key, el.val, cfg, handlers, atoms, call_cb)
+  } else { #ok(cur_s, el.val) };
+  nx = step_join3_emit(cur_s, out, err_l, assert_bad, cfg.left_pol, el.key, cfg.has_handlers, r);
+  (nx, nx.err_slot, err_b, err_r)
+} else if ord_is_eq(ord) {
+  r: CollRes = if cfg.both_pol == POL_KEEP {
+    emit_join3_both(cur_s, el.key, el.val, er.val, cfg, handlers, call_cb)
+  } else { #ok(cur_s, el.val) };
+  nx = step_join3_emit(cur_s, out, err_b, assert_bad, cfg.both_pol, el.key, cfg.has_handlers, r);
+  (nx, err_l, nx.err_slot, err_r)
+} else {
+  r: CollRes = if cfg.right_pol == POL_KEEP {
+    emit_join3_right(cur_s, er.key, er.val, cfg, handlers, atoms, call_cb)
+  } else { #ok(cur_s, er.val) };
+  nx = step_join3_emit(cur_s, out, err_r, assert_bad, cfg.right_pol, er.key, cfg.has_handlers, r);
+  (nx, err_l, err_b, nx.err_slot)
+};
+
+/// Merges two canonically sorted entry arrays under `Join3` policy and priority rules.
+run_join3_merge(
+  store: CollStore,
+  left: [FamilyEntry],
+  right: [FamilyEntry],
+  cfg: Join3Cfg,
+  handlers: Join3Handlers,
+  atoms: BuiltinAtoms,
+  interner: OptInterner,
+  call_cb: (CollStore, ValId, [ValId]) -> CollRes,
+) -> CollRes {
+  df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
+  st = loop {
+    initial .cur_s = store;
+    initial i = 0;
+    initial j = 0;
+    initial .out: [FamilyEntry] = [];
+    initial .err_l = opt_val_none();
+    initial .err_b = opt_val_none();
+    initial .err_r = opt_val_none();
+    initial .assert_bad = false;
+    initial .has_err = false;
+    initial .err_v: KernelError = #outOfFuel;
+    while (i < left.len || j < right.len) && !has_err;
+    el = if i < left.len then (left[i] else #outOfBounds -> df) else df;
+    er = if j < right.len then (right[j] else #outOfBounds -> df) else df;
+    ord: Ord = if i < left.len && j < right.len {
+      cmp_keys_opt(cur_s.vals, el.key, er.key, interner)
+    } else if i < left.len { #lt } else { #gt };
+    (nx, el1, eb1, er1) = step_join3_pair(
+      cur_s,
+      out,
+      err_l,
+      err_b,
+      err_r,
+      assert_bad,
+      ord,
+      el,
+      er,
+      cfg,
+      handlers,
+      atoms,
+      call_cb,
+    );
+    cur_s' = nx.cur_s;
+    out' = nx.out;
+    err_l' = el1;
+    err_b' = eb1;
+    err_r' = er1;
+    assert_bad' = nx.assert_bad;
+    has_err' = nx.has_err;
+    err_v' = nx.err_v;
+    if ord_is_lt(ord) {
+      i' = i + 1;
+    } else if ord_is_eq(ord) {
+      i' = i + 1;
+      j' = j + 1;
+    } else {
+      j' = j + 1;
+    };
+  };
+  finish_join3_merge(
+    st.cur_s,
+    st.out,
+    st.err_l,
+    st.err_b,
+    st.err_r,
+    st.assert_bad,
+    st.has_err,
+    st.err_v,
+    atoms,
+  )
+}
+
+/// Evaluates `Prim::Join3(left, right, flags [, onL, onB, onR])` (`join_prims.rs::eval_join3`).
+eval_join3_with(
+  store: CollStore,
+  args: [ValId],
+  atoms: BuiltinAtoms,
+  interner: OptInterner,
+  call_cb: (CollStore, ValId, [ValId]) -> CollRes,
+) -> CollRes {
+  prim: Prim = #join3;
+  if args.len != 3 && args.len != 6 { #err(#typeMismatch(prim)) } else {
+    lhs = args[0] else #outOfBounds -> ValId(raw: 0);
+    rhs = args[1] else #outOfBounds -> ValId(raw: 0);
+    fv = args[2] else #outOfBounds -> ValId(raw: 0);
+    match expect_i64(store.vals, fv, prim) {
+      #err(e) -> #err(e),
+      #ok(flags) -> {
+        cfg = join3_cfg_decode(flags);
+        if cfg.has_handlers && args.len != 6 { #err(#typeMismatch(prim)) } else {
+          handlers = if cfg.has_handlers {
+            Join3Handlers(
+              active: true,
+              on_left: args[3] else #outOfBounds -> ValId(raw: 0),
+              on_both: args[4] else #outOfBounds -> ValId(raw: 0),
+              on_right: args[5] else #outOfBounds -> ValId(raw: 0),
+            )
+          } else {
+            Join3Handlers(
+              active: false,
+              on_left: ValId(raw: 0),
+              on_both: ValId(raw: 0),
+              on_right: ValId(raw: 0),
+            )
+          };
+          f0: [ValId] = [];
+          f1: [ValId] = if val_is_atom(store.vals, lhs) then f0.push(lhs) else f0;
+          f2: [ValId] = if val_is_atom(store.vals, rhs) then f1.push(rhs) else f1;
+          f3: [ValId] = if handlers.active && val_is_atom(store.vals, handlers.on_left) then f2.push(
+            handlers.on_left,
+          ) else f2;
+          f4: [ValId] = if handlers.active && val_is_atom(store.vals, handlers.on_both) then f3.push(
+            handlers.on_both,
+          ) else f3;
+          f5: [ValId] = if handlers.active && val_is_atom(store.vals, handlers.on_right) then f4.push(
+            handlers.on_right,
+          ) else f4;
+          if f5.len > 0 {
+            (va1, av) = merge_failure_atoms(store.vals, f5, atoms);
+            coll_from_val_res(store, #ok(va1, av))
+          } else {
+            match sorted_entries_of(store, prim, "join", lhs, interner) {
+              #err(e) -> #err(e),
+              #ok(va1, l_es) -> {
+                s1 = CollStore(
+                  vals: va1,
+                  pmaps: store.pmaps,
+                  pvecs: store.pvecs,
+                  pbytes: store.pbytes,
+                  handles: store.handles,
+                );
+                match sorted_entries_of(s1, prim, "join", rhs, interner) {
+                  #err(e) -> #err(e),
+                  #ok(va2, r_es) -> {
+                    s2 = CollStore(
+                      vals: va2,
+                      pmaps: s1.pmaps,
+                      pvecs: s1.pvecs,
+                      pbytes: s1.pbytes,
+                      handles: s1.handles,
+                    );
+                    run_join3_merge(s2, l_es, r_es, cfg, handlers, atoms, interner, call_cb)
+                  },
+                }
+              },
+            }
+          }
+        }
+      },
+    }
+  }
+}

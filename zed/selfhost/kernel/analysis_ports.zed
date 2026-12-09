@@ -1,0 +1,243 @@
+//! Memoized eager-port-push detection through direct terms, invoked lambdas, `Let`-bound lambdas, and
+//! captured closures (`zed/selfhost/kernel/analysis_ports.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/analysis_ports.rs` 1-to-1 in `O(V + E)` iterative time.
+
+import intern.interner.{SymId};
+
+import kernel.analysis.{collect_term_children};
+
+import kernel.port.{MemoryPorts, ports_is_log};
+
+import kernel.term.{MatchArm, Term, TermArena, term_get};
+
+import kernel.value_coll_sort.{val_record_get};
+
+import kernel.value_types.{PatId, RecordEntry, TermId, ValArena, val_get};
+
+/// Worklist state `(tid, call_pos, cap_idx)` for eager port-push reachability.
+struct EagerPushItem { tid: TermId, call_pos: bool, cap_idx: int }
+
+/// Computes a dense integer memo key for `(tid, call_pos, cap_idx)`.
+eager_visit_key(item: EagerPushItem) -> int = (item.tid.raw * 2 + (if item.call_pos then 1 else 0)) * 1048576
+  + item.cap_idx;
+
+/// Pushes eager control-flow and general term children onto [work].
+push_eager_control_children(
+  term: Term,
+  call_pos: bool,
+  cap_idx: int,
+  work: [EagerPushItem],
+) -> [EagerPushItem] = match term {
+  #ifExpr(cond, then_br, else_br) -> work
+    .push(EagerPushItem(tid: cond, call_pos: false, cap_idx:))
+    .push(EagerPushItem(tid: then_br, call_pos:, cap_idx:))
+    .push(EagerPushItem(tid: else_br, call_pos:, cap_idx:)),
+  #elseExpr(expr, _, _, fallback) -> work
+    .push(EagerPushItem(tid: expr, call_pos:, cap_idx:))
+    .push(EagerPushItem(tid: fallback, call_pos:, cap_idx:)),
+  #matchExpr(scrutinee, arms) -> {
+    da = MatchArm(pattern: PatId(raw: 0), body: TermId(raw: 0));
+    loop i {
+      initial .w = work.push(EagerPushItem(tid: scrutinee, call_pos: false, cap_idx:));
+      while i < arms.len;
+      a = arms[i] else #outOfBounds -> da;
+      w' = w.push(EagerPushItem(tid: a.body, call_pos:, cap_idx:));
+    }.w
+  },
+  #fold(source, op, opt_id, _, _) -> match op {
+    #func(func, _) -> {
+      w0 = work
+        .push(EagerPushItem(tid: source, call_pos: false, cap_idx:))
+        .push(EagerPushItem(tid: func, call_pos: true, cap_idx:));
+      match opt_id { #none -> w0, id_t -> w0.push(EagerPushItem(tid: id_t, call_pos: false, cap_idx:)) }
+    },
+    #prim(_) -> {
+      cs = collect_term_children(term);
+      loop i {
+        initial .w = work;
+        while i < cs.len;
+        w' = w.push(EagerPushItem(tid: cs[i] else #outOfBounds -> TermId(raw: 0), call_pos: false, cap_idx:));
+      }.w
+    },
+  },
+  #fix(_, init, step, kind) -> match kind {
+    #lattice(join) -> work
+      .push(EagerPushItem(tid: init, call_pos: false, cap_idx:))
+      .push(EagerPushItem(tid: step, call_pos: false, cap_idx:))
+      .push(EagerPushItem(tid: join, call_pos: true, cap_idx:)),
+    #definedness(_, _) -> {
+      cs = collect_term_children(term);
+      loop i {
+        initial .w = work;
+        while i < cs.len;
+        w' = w.push(EagerPushItem(tid: cs[i] else #outOfBounds -> TermId(raw: 0), call_pos: false, cap_idx:));
+      }.w
+    },
+  },
+  other -> {
+    cs = collect_term_children(other);
+    loop i {
+      initial .w = work;
+      while i < cs.len;
+      w' = w.push(EagerPushItem(tid: cs[i] else #outOfBounds -> TermId(raw: 0), call_pos: false, cap_idx:));
+    }.w
+  },
+};
+
+/// State transition emitted by one step of the eager port-push traversal.
+struct EagerStepOut {
+  found: bool,
+  work: [EagerPushItem],
+  defs_map: Map(int, [TermId]),
+  caps_list: [[RecordEntry]],
+}
+
+/// Expands a called `#var(sym)` against let-definitions and captured closures.
+step_eager_var_call(
+  va: ValArena,
+  sym: SymId,
+  item: EagerPushItem,
+  rest: [EagerPushItem],
+  defs_map: Map(int, [TermId]),
+  caps_list: [[RecordEntry]],
+) -> EagerStepOut {
+  empty_t: [TermId] = [];
+  empty_r: [RecordEntry] = [];
+  defs = defs_map.get(sym.raw) else #notFound -> empty_t;
+  w1 = loop i {
+    initial .w = rest;
+    while i < defs.len;
+    tid = defs[i] else #outOfBounds -> TermId(raw: 0);
+    w' = w.push(EagerPushItem(tid:, call_pos: true, cap_idx: item.cap_idx));
+  }.w;
+  cur_caps = caps_list[item.cap_idx] else #outOfBounds -> empty_r;
+  match val_record_get(cur_caps, sym) {
+    #none -> EagerStepOut(found: false, work: w1, defs_map:, caps_list:),
+    cv -> match val_get(va, cv) {
+      #closure(cl) -> EagerStepOut(
+        found: false,
+        work: w1.push(EagerPushItem(tid: cl.body, call_pos: false, cap_idx: caps_list.len)),
+        defs_map:,
+        caps_list: caps_list.push(cl.captures),
+      ),
+      _ -> EagerStepOut(found: false, work: w1, defs_map:, caps_list:),
+    },
+  }
+}
+
+/// Processes one visited term node for `has_eager_port_push_with_captures`.
+step_eager_push_term(
+  va: ValArena,
+  ports: MemoryPorts,
+  item: EagerPushItem,
+  term: Term,
+  rest: [EagerPushItem],
+  defs_map: Map(int, [TermId]),
+  caps_list: [[RecordEntry]],
+) -> EagerStepOut {
+  empty_t: [TermId] = [];
+  match term {
+    #port(op) -> match op {
+      #push(port, opt_k, val_t) -> if !ports_is_log(ports, port) {
+        EagerStepOut(found: true, work: rest, defs_map:, caps_list:)
+      } else {
+        w1 = rest.push(EagerPushItem(tid: val_t, call_pos: false, cap_idx: item.cap_idx));
+        w2 = match opt_k {
+          #none -> w1,
+          k -> w1.push(EagerPushItem(tid: k, call_pos: false, cap_idx: item.cap_idx)),
+        };
+        EagerStepOut(found: false, work: w2, defs_map:, caps_list:)
+      },
+      _ -> EagerStepOut(
+        found: false,
+        work: push_eager_control_children(term, item.call_pos, item.cap_idx, rest),
+        defs_map:,
+        caps_list:,
+      ),
+    },
+    #lambda(_, body) -> EagerStepOut(
+      found: false,
+      work: if item.call_pos {
+        rest.push(EagerPushItem(tid: body, call_pos: false, cap_idx: item.cap_idx))
+      } else { rest },
+      defs_map:,
+      caps_list:,
+    ),
+    #var(sym) -> if !item.call_pos { EagerStepOut(found: false, work: rest, defs_map:, caps_list:) } else {
+      step_eager_var_call(va, sym, item, rest, defs_map, caps_list)
+    },
+    #letBind(name, value, body) -> {
+      prev = defs_map.get(name.raw) else #notFound -> empty_t;
+      w1 = rest
+        .push(EagerPushItem(tid: value, call_pos: false, cap_idx: item.cap_idx))
+        .push(EagerPushItem(tid: body, call_pos: item.call_pos, cap_idx: item.cap_idx));
+      EagerStepOut(found: false, work: w1, defs_map: defs_map.set(name.raw, prev.push(value)), caps_list:)
+    },
+    #app(callee, args) -> {
+      w0 = rest.push(EagerPushItem(tid: callee, call_pos: true, cap_idx: item.cap_idx));
+      w1 = loop i {
+        initial .w = w0;
+        while i < args.len;
+        tid = args[i] else #outOfBounds -> TermId(raw: 0);
+        w' = w.push(EagerPushItem(tid:, call_pos: false, cap_idx: item.cap_idx));
+      }.w;
+      EagerStepOut(found: false, work: w1, defs_map:, caps_list:)
+    },
+    other -> EagerStepOut(
+      found: false,
+      work: push_eager_control_children(other, item.call_pos, item.cap_idx, rest),
+      defs_map:,
+      caps_list:,
+    ),
+  }
+}
+
+/// Returns `true` if [root] contains a non-`log` port push that may execute eagerly, following invoked
+/// lambdas, `Let`-bound lambdas, and captured closures (`has_eager_port_push_with_captures`).
+has_eager_port_push_with_captures(
+  va: ValArena,
+  ta: TermArena,
+  root: TermId,
+  ports: MemoryPorts,
+  captures: [RecordEntry],
+) -> bool {
+  empty_w: [EagerPushItem] = [];
+  d_item = EagerPushItem(tid: TermId(raw: 0), call_pos: false, cap_idx: 0);
+  loop {
+    initial .visited: Map(int, bool) = Map();
+    initial .defs_map: Map(int, [TermId]) = Map();
+    initial .caps_list: [[RecordEntry]] = [captures];
+    initial .work: [EagerPushItem] = [EagerPushItem(tid: root, call_pos: false, cap_idx: 0)];
+    initial .found = false;
+    while work.len > 0 && !found;
+    (rest, item) = work.pop() else #empty -> (empty_w, d_item);
+    vk = eager_visit_key(item);
+    if vk in visited {
+      work' = rest;
+    } else {
+      visited' = visited.set(vk, true);
+      match term_get(ta, item.tid) {
+        #none -> {
+          work' = rest;
+        },
+        term -> {
+          nxt = step_eager_push_term(va, ports, item, term, rest, defs_map, caps_list);
+          found' = nxt.found;
+          work' = nxt.work;
+          defs_map' = nxt.defs_map;
+          caps_list' = nxt.caps_list;
+        },
+      };
+    };
+  }.found
+}
+
+/// Returns `true` if [root] contains a non-`log` port push that may execute during evaluation
+/// (`analysis_ports.rs::has_eager_port_push`).
+has_eager_port_push(
+  va: ValArena,
+  ta: TermArena,
+  root: TermId,
+  ports: MemoryPorts,
+) -> bool = has_eager_port_push_with_captures(va, ta, root, ports, []);
