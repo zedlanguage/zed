@@ -117,8 +117,12 @@ impl Dyadic {
                 };
             }
             let sh = (-i64::from(MAX_SAFE_EXP) - final_e) as u32;
+            let shifted = mant >> sh;
+            if shifted == 0 {
+                return Self::ZERO;
+            }
             return Self {
-                mant: mant >> sh,
+                mant: shifted,
                 exp: -MAX_SAFE_EXP,
             };
         }
@@ -312,6 +316,12 @@ impl Dyadic {
 
 impl Ord for Dyadic {
     fn cmp(&self, other: &Self) -> Ordering {
+        match (self.is_overflow(), other.is_overflow()) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => return Ordering::Greater,
+            (false, true) => return Ordering::Less,
+            (false, false) => {}
+        }
         let sa = self.mant.signum();
         let sb = other.mant.signum();
         if sa != sb {

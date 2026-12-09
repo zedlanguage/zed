@@ -218,11 +218,24 @@ fn collect_fixed_node_specs(
         let req_m = required_int_bits(&pert, fmt.frac_bits, fmt.signed).unwrap_or(fmt.int_bits);
         peak_int_bits = peak_int_bits.max(req_m);
         let widened_product_fmt = match node.op {
-            FpOp::Mul(a, b) | FpOp::Fma(a, b, _) => {
+            FpOp::Mul(a, b) => {
                 let prod_fmt = FixedFormat {
                     int_bits: specs[a as usize]
                         .required_int_bits
                         .saturating_add(specs[b as usize].required_int_bits),
+                    frac_bits: fmt.frac_bits.saturating_mul(2),
+                    signed: fmt.signed,
+                };
+                peak_accum_bits = peak_accum_bits.max(prod_fmt.total_bits());
+                Some(prod_fmt)
+            }
+            FpOp::Fma(a, b, c) => {
+                let prod_int = specs[a as usize]
+                    .required_int_bits
+                    .saturating_add(specs[b as usize].required_int_bits);
+                let accum_int = prod_int.max(specs[c as usize].required_int_bits).max(req_m);
+                let prod_fmt = FixedFormat {
+                    int_bits: accum_int,
                     frac_bits: fmt.frac_bits.saturating_mul(2),
                     signed: fmt.signed,
                 };

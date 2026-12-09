@@ -76,32 +76,19 @@ fn scan_region_callees(
         let Some(kind) = src.nodes.get(nid).map(|n| n.kind) else {
             continue;
         };
-        match kind {
-            NodeKind::Apply {
-                target: ApplyTarget::Direct(callee),
-            } => {
-                if config.math.lookup_func(callee).is_none()
-                    && let Some(slot) = visited.get_mut(callee.index())
-                    && !*slot
-                {
-                    *slot = true;
-                    func_queue.push(callee);
-                }
+        if let NodeKind::Apply {
+            target: ApplyTarget::Direct(callee),
+        } = kind
+        {
+            if config.math.lookup_func(callee).is_none()
+                && let Some(slot) = visited.get_mut(callee.index())
+                && !*slot
+            {
+                *slot = true;
+                func_queue.push(callee);
             }
-            NodeKind::Gamma { branches } => {
-                region_stack.extend_from_slice(src.gamma_branches(branches).unwrap_or(&[]));
-            }
-            NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => region_stack.push(body),
-            NodeKind::ElseHandle {
-                body,
-                arms,
-                default_arm,
-            } => {
-                region_stack.push(body);
-                region_stack.extend(src.else_arms(arms).unwrap_or(&[]).iter().map(|a| a.handler));
-                region_stack.extend(default_arm);
-            }
-            _ => {}
+        } else {
+            for_each_child_region(src, kind, |ch| region_stack.push(ch));
         }
     }
 }
@@ -197,38 +184,19 @@ fn collect_reachable_regions(
             let Some(kind) = src.nodes.get(nid).map(|n| n.kind) else {
                 continue;
             };
-            match kind {
-                NodeKind::Apply {
-                    target: ApplyTarget::Direct(callee),
-                } => {
-                    if config.math.lookup_func(callee).is_some()
-                        && let Some(fdef) = src.funcs.get(callee)
-                    {
-                        push_region_once(fdef.body, &mut visited, &mut stack);
-                    }
+            if let NodeKind::Apply {
+                target: ApplyTarget::Direct(callee),
+            } = kind
+            {
+                if config.math.lookup_func(callee).is_some()
+                    && let Some(fdef) = src.funcs.get(callee)
+                {
+                    push_region_once(fdef.body, &mut visited, &mut stack);
                 }
-                NodeKind::Gamma { branches } => {
-                    for &b in src.gamma_branches(branches).unwrap_or(&[]) {
-                        push_region_once(b, &mut visited, &mut stack);
-                    }
-                }
-                NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => {
-                    push_region_once(body, &mut visited, &mut stack);
-                }
-                NodeKind::ElseHandle {
-                    body,
-                    arms,
-                    default_arm,
-                } => {
-                    push_region_once(body, &mut visited, &mut stack);
-                    for a in src.else_arms(arms).unwrap_or(&[]) {
-                        push_region_once(a.handler, &mut visited, &mut stack);
-                    }
-                    if let Some(def) = default_arm {
-                        push_region_once(def, &mut visited, &mut stack);
-                    }
-                }
-                _ => {}
+            } else {
+                for_each_child_region(src, kind, |ch| {
+                    push_region_once(ch, &mut visited, &mut stack)
+                });
             }
         }
     }
@@ -380,28 +348,9 @@ fn scan_reachable_regions_for_kinks(
                 NodeKind::Apply {
                     target: ApplyTarget::Indirect,
                 } => g.indirect_regs.push(rid),
-                NodeKind::Gamma { branches } => {
-                    for &b in src.gamma_branches(branches).unwrap_or(&[]) {
-                        link_child_reg(g, rid, b);
-                    }
+                other => {
+                    for_each_child_region(src, other, |ch| link_child_reg(g, rid, ch));
                 }
-                NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => {
-                    link_child_reg(g, rid, body);
-                }
-                NodeKind::ElseHandle {
-                    body,
-                    arms,
-                    default_arm,
-                } => {
-                    link_child_reg(g, rid, body);
-                    for arm in src.else_arms(arms).unwrap_or(&[]) {
-                        link_child_reg(g, rid, arm.handler);
-                    }
-                    if let Some(def) = default_arm {
-                        link_child_reg(g, rid, def);
-                    }
-                }
-                _ => {}
             }
         }
     }
@@ -469,5 +418,45 @@ fn link_child_reg(g: &mut KinkGraph, parent: RegionId, child: RegionId) {
         .for_each(|slot| *slot = Some(parent));
     if let Some(children) = g.child_regs.get_mut(parent.index()) {
         children.push(child);
+    }
+}
+
+fn for_each_child_region(src: &ZirModule, kind: NodeKind, mut f: impl FnMut(RegionId)) {
+    match kind {
+        NodeKind::Gamma { branches } => {
+            for &b in src.gamma_branches(branches).unwrap_or(&[]) {
+                f(b);
+            }
+        }
+        NodeKind::ParBool { branches, .. } => {
+            for &b in src.par_bool_branches(branches).unwrap_or(&[]) {
+                f(b);
+            }
+        }
+        NodeKind::ParFork { branches, .. } => {
+            for &b in src.par_fork_branches(branches).unwrap_or(&[]) {
+                f(b);
+            }
+        }
+        NodeKind::DagSchedule { chunks, .. } => {
+            for &c in src.dag_schedule_chunks(chunks).unwrap_or(&[]) {
+                f(c);
+            }
+        }
+        NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => f(body),
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            f(body);
+            for arm in src.else_arms(arms).unwrap_or(&[]) {
+                f(arm.handler);
+            }
+            if let Some(def) = default_arm {
+                f(def);
+            }
+        }
+        _ => {}
     }
 }

@@ -370,13 +370,22 @@ top_matches_push(tm: TopMatches, it: StringInterner, cand: Suggestion) -> TopMat
 ///
 /// ## Params
 /// - [tm]: Completed collector.
+/// - [it]: Owning string interner.
 ///
 /// ## Returns
 /// Best [Suggestion] or [#none].
-top_matches_into_one(tm: TopMatches) -> Suggestion | #none = match tm {
+top_matches_into_one(tm: TopMatches, it: StringInterner) -> Suggestion | #none = match tm {
   #one(slot) -> slot,
-  // For `#many` this returns the heap root, the worst kept match, as the Rust code does; callers pass 1.
-  #many(_, items) -> if items.len > 0 then (items[0] else _ -> #none) else #none,
+  #many(_, items) -> if items.len == 0 { #none } else {
+    loop i {
+      initial .best = items[0] else _ -> dummy_sugg();
+      while i < items.len;
+      cur = items[i] else _ -> dummy_sugg();
+      if cmp_suggestion(it, cur, best) < 0 {
+        best' = cur;
+      };
+    }.best
+  },
 };
 
 /// Drains [tm] into a deterministically sorted `[Suggestion]` ranked by `(distance, text, sym)`.

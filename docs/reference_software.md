@@ -23,3 +23,15 @@ Curated list of external software systems, libraries, and architectures to consu
   - **Linear algebra & layout lowering (`R6-02a`, `R7-02b`, `R9-02b`):** Dependent tensor shapes, hierarchical `ZirLayout` / GF(2) bank-conflict-free swizzles, cache-blocked SIMD/GPU contractions, and read-only DLPack v1.0 interoperability (`R7-03a`).
   - **Numerical precision & quantization (`R6-01b`, `R6-03`, `R9-02b`):** Strict IEEE `f64` default with opt-in `@approx` + `FPTaylor` error bounds, `Fixed(m, n)`, and `Quant` (`i1`/`t1_58`/`i2`/`i4`/`i8`/`fp4`/`fp6`/`fp8`/MXFP/NVFP4).
   - **Determinism & leak freedom:** 1-core == N-core bit-identical gradient parity, `live_objects() == 0`, and hardware-PMU `1x -> 8x` scaling across tensor sizes and graph depths.
+
+---
+
+## Graph Algorithms & Network Analysis
+
+### 2. FrankenNetworkX
+- **URL:** <https://franken-networkx.com/>
+- **Domain:** High-performance, memory-safe, behavior-compatible graph algorithms and network analysis library (drop-in NetworkX-class graph data structures, shortest paths, centrality/PageRank, connectivity/SCC, flows/matching, community detection, and deterministic serialization).
+- **Why port / consult for `libzed` & ecosystem (`R9-02c` / post-bootstrap ports):**
+  - Clean stress test of Zed's flat CSR and persistent adjacency representations, deterministic traversal/tie-break ordering (`PMap`/`PSet`/ordered edges), and exact observable error semantics via typed `#atom` failure unions rather than dynamic exceptions.
+  - High-value benchmark suite for graph-theoretic kernels (Dijkstra, Bellman-Ford, Tarjan SCC, Bourdoncle WTO, PageRank, betweenness/closeness centrality, max-flow, isomorphism/matching) verifying `O(V + E)` / `O((V + E) log V)` hardware-PMU scaling and deterministic multi-core parallelism (`fam` / `ParFork` / `DagSchedule`).
+  - Concrete target for porting into pure idiomatic Zed (`DotAssign`) as a flagship graph library and C-ABI/Python-interoperable native backend (`--c-library`).

@@ -146,10 +146,12 @@ impl TopMatches {
         }
     }
 
-    pub(crate) fn into_one(self) -> Option<Suggestion> {
+    pub(crate) fn into_one(self, interner: &StringInterner) -> Option<Suggestion> {
         match self {
             Self::One(slot) => slot,
-            Self::Many { items, .. } => items.into_iter().next(),
+            Self::Many { items, .. } => items
+                .into_iter()
+                .min_by(|a, b| cmp_suggestion(interner, *a, *b)),
         }
     }
 
@@ -233,4 +235,51 @@ fn hash_sym(sym: SymId) -> u64 {
 #[inline]
 fn hash_sym_ref(sym: &SymId) -> u64 {
     hash_sym(*sym)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::MatchKind;
+    use super::*;
+
+    #[test]
+    fn top_matches_many_into_one_returns_best_not_worst() {
+        let mut it = StringInterner::new();
+        let sa = it.intern("alpha");
+        let sb = it.intern("beta");
+        let sc = it.intern("gamma");
+        let mut tm = TopMatches::new(3);
+        tm.push(
+            &it,
+            Suggestion {
+                sym: sc,
+                distance: 2,
+                kind: MatchKind::OneEdit,
+            },
+        );
+        tm.push(
+            &it,
+            Suggestion {
+                sym: sa,
+                distance: 1,
+                kind: MatchKind::OneEdit,
+            },
+        );
+        tm.push(
+            &it,
+            Suggestion {
+                sym: sb,
+                distance: 1,
+                kind: MatchKind::OneEdit,
+            },
+        );
+        assert_eq!(
+            tm.into_one(&it),
+            Some(Suggestion {
+                sym: sa,
+                distance: 1,
+                kind: MatchKind::OneEdit,
+            })
+        );
+    }
 }

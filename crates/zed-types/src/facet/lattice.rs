@@ -155,8 +155,14 @@ impl FiniteLattice {
 
     /// Builds a totally ordered ascending chain `e_0 < e_1 < ... < e_{n-1} = top`.
     pub fn chain(ascending_names: Vec<String>) -> Result<Self, FacetError> {
-        if ascending_names.is_empty() || ascending_names.len() > usize::from(u16::MAX) {
+        if ascending_names.is_empty() {
             return Err(FacetError::EmptyLattice);
+        }
+        if ascending_names.len() > usize::from(u16::MAX) {
+            return Err(bad_table(format!(
+                "chain lattice with {} elements exceeds u16::MAX elements",
+                ascending_names.len()
+            )));
         }
         Ok(Self::chain_tables(ascending_names))
     }

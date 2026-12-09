@@ -186,3 +186,37 @@ fn induction_restores_multiple_interleaved_hidden_guards_in_order() -> TestRes {
     assert_eq!(thm.grade(), Grade::Proved);
     Ok(())
 }
+
+#[test]
+fn cases_int_range_rejects_u32_wrap_count_without_truncation() {
+    let ctx = LawContext::new();
+    let x = SymId(7);
+    let lo_n: i64 = 0;
+    let hi_n: i64 = 1_i64 << 32;
+    let lo = Int::from(lo_n);
+    let hi = Int::from(hi_n);
+    let g_lo = ge(ProofExpr::var(x), i(lo_n));
+    let g_hi = ge(i(hi_n), ProofExpr::var(x));
+    let goal = ProofExpr::implies(
+        g_lo.clone(),
+        ProofExpr::implies(g_hi.clone(), ProofExpr::eq(i(0), i(1))),
+    );
+    let proof = ProofTerm::Implies {
+        assume: Box::new(g_lo),
+        then: Box::new(ProofTerm::Implies {
+            assume: Box::new(g_hi),
+            then: Box::new(ProofTerm::Cases {
+                on: Box::new(ProofExpr::var(x)),
+                domain: CaseDomain::IntRange { lo, hi },
+                arms: vec![CaseArm {
+                    value: ProofVal::Int(Int::zero()),
+                    proof: refute_zero_ge_one(),
+                }],
+            }),
+        }),
+    };
+    assert_eq!(
+        ProofKernel::verify(&ctx, &goal, &proof),
+        Err(ProofError::UnjustifiedCaseDomain)
+    );
+}

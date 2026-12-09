@@ -464,6 +464,7 @@ fn remap_metadata(
         }
     }
     super::compact_plans::remap_par_fork_plans(module, &maps.node_map, map_live, out);
+    super::compact_plans::preserve_module_side_tables(module, &maps.value_map, map_live, out);
 }
 
 #[cfg(test)]

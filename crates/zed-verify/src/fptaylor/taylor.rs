@@ -151,10 +151,14 @@ fn check_fixed_node_ranges(
     for (idx, node) in dag.nodes.iter().enumerate() {
         if let Some(max_fin) = float_max_finite(node.format) {
             let pert_d = vals[idx].inflate(errs[idx]);
-            if pert_d.is_overflow() || pert_d.max_abs() > max_fin {
+            let node_id = u32::try_from(idx).unwrap_or(u32::MAX);
+            if pert_d.is_overflow() {
+                return Err(overflow_err(node_id));
+            }
+            if pert_d.max_abs() > max_fin {
                 return Err(FpTaylorError::DomainViolation {
                     op: "float_overflow",
-                    node: u32::try_from(idx).unwrap_or(u32::MAX),
+                    node: node_id,
                     interval: pert_d.to_rat_interval(),
                 });
             }

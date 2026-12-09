@@ -348,7 +348,7 @@ line_col_cmp(a: LineCol, b: LineCol) -> int = if a.line < b.line { -1 } else if 
 /// Mirrors `zed_span::SpanError`.
 ///
 /// ## Variants
-/// - [#fileTooLarge]: A source file exceeds the `u32::MAX` addressing limit of [BytePos].
+/// - [#fileTooLarge]: A source file exceeds the `u32::MAX - 1` addressing limit of [BytePos].
 /// - [#tooManyFiles]: The source map reached the maximum addressable file count (`u32::MAX`).
 type SpanError = #fileTooLarge(name: Utf8String, len: int) | #tooManyFiles;
 
@@ -367,7 +367,7 @@ span_error_display(err: SpanError) -> Utf8String = match err {
     ++ "` is "
     ++ span_int_to_dec(len)
     ++ " bytes, exceeding the "
-    ++ span_int_to_dec(u32_max())
+    ++ span_int_to_dec(u32_max() - 1)
     ++ " byte span limit",
   #tooManyFiles -> "source map cannot hold more than " ++ span_int_to_dec(u32_max()) ++ " files",
 };

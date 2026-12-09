@@ -1,7 +1,7 @@
 //! Offline diagnostic rule catalog (`design/04-07 §6–§7`) powering `zedc explain [--json] <rule-id>` and
 //! agent self-service rule lookup.
 //!
-//! Mirrors `crates/zed-diag/src/diag_catalog.rs` 1-to-1: merges all 117 rules across `part1a`, `part1b`,
+//! Mirrors `crates/zed-diag/src/diag_catalog.rs` 1-to-1: merges all 123 rules across `part1a`, `part1b`,
 //! `part2a`, `part2b`, and `part3`, sorts them in strict ASCII `code` order, serves `O(log R)` binary-search
 //! lookup with trimmed ASCII-uppercase fallback, and renders deterministic JSON arrays.
 
@@ -110,12 +110,12 @@ local sort_rules_by_code(rules: [RuleExplain]) -> [RuleExplain] {
   }
 }
 
-/// Returns the complete statically sorted offline rule catalog (all 117 rules).
+/// Returns the complete statically sorted offline rule catalog (all 123 rules).
 ///
 /// Mirrors `crates/zed-diag/src/diag_catalog.rs::all_rules`.
 ///
 /// ## Returns
-/// 117-element ASCII-sorted array of [RuleExplain] entries.
+/// 123-element ASCII-sorted array of [RuleExplain] entries.
 all_rules() -> [RuleExplain] = sort_rules_by_code(
   // Concatenate the catalog parts, then sort by code bytes so [bsearch_rules] can search it.
   rules_part1a() ++ rules_part1b() ++ rules_part2a() ++ rules_part2b() ++ rules_part3(),
@@ -174,7 +174,7 @@ lookup_rule(code: Utf8String) -> RuleExplain | #none {
   }
 }
 
-/// Renders the entire 117-rule offline catalog as a deterministic RFC 8259 JSON array.
+/// Renders the entire 123-rule offline catalog as a deterministic RFC 8259 JSON array.
 ///
 /// Mirrors `crates/zed-diag/src/diag_catalog.rs::render_all_rules_json` byte-for-byte.
 ///

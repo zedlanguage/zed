@@ -190,6 +190,9 @@ impl DyadicInterval {
     }
 
     pub(crate) fn sqrt(self, node: u32) -> Result<Self, FpTaylorError> {
+        if self.is_overflow() {
+            return Err(ov_err(node));
+        }
         let r = self.to_rat_interval().sqrt(node)?;
         Ok(Self::from_rat_interval(&r))
     }
@@ -203,17 +206,26 @@ impl DyadicInterval {
     }
 
     pub(crate) fn log(self, node: u32) -> Result<Self, FpTaylorError> {
+        if self.is_overflow() {
+            return Err(ov_err(node));
+        }
         let r = self.to_rat_interval().log(node)?;
         Ok(Self::from_rat_interval(&r))
     }
 
     #[must_use]
     pub(crate) fn sin(self) -> Self {
+        if self.is_overflow() {
+            return Self::OVERFLOW;
+        }
         Self::from_rat_interval(&self.to_rat_interval().sin())
     }
 
     #[must_use]
     pub(crate) fn cos(self) -> Self {
+        if self.is_overflow() {
+            return Self::OVERFLOW;
+        }
         Self::from_rat_interval(&self.to_rat_interval().cos())
     }
 }
@@ -223,5 +235,66 @@ fn ov_err(node: u32) -> FpTaylorError {
         op: "overflow",
         node,
         interval: RatInterval::from_i64(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::Ordering;
+
+    use zed_num::{Int, Rat};
+
+    use super::*;
+    use crate::fptaylor::dyadic::MAX_SAFE_EXP;
+    use crate::fptaylor::elem::log_point;
+
+    #[test]
+    fn dyadic_overflow_guards_and_ordering_fail_closed() {
+        assert_eq!(Dyadic::OVERFLOW.cmp(&Dyadic::OVERFLOW), Ordering::Equal);
+        assert_eq!(Dyadic::OVERFLOW.cmp(&Dyadic::ONE), Ordering::Greater);
+        assert_eq!(Dyadic::ZERO.cmp(&Dyadic::OVERFLOW), Ordering::Less);
+        assert_eq!(
+            Dyadic::norm_lo(1, -i64::from(MAX_SAFE_EXP) - 1),
+            Dyadic::ZERO
+        );
+
+        assert!(matches!(
+            DyadicInterval::OVERFLOW.sqrt(1),
+            Err(FpTaylorError::DomainViolation {
+                op: "overflow",
+                node: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            DyadicInterval::OVERFLOW.log(2),
+            Err(FpTaylorError::DomainViolation {
+                op: "overflow",
+                node: 2,
+                ..
+            })
+        ));
+        assert!(DyadicInterval::OVERFLOW.sin().is_overflow());
+        assert!(DyadicInterval::OVERFLOW.cos().is_overflow());
+
+        let z = Rat::zero();
+        let neg = Rat::from_int(Int::from(-3));
+        let iv = RatInterval::from_i64(0);
+        assert!(matches!(
+            log_point(&z, 3, &iv),
+            Err(FpTaylorError::DomainViolation {
+                op: "log",
+                node: 3,
+                ..
+            })
+        ));
+        assert!(matches!(
+            log_point(&neg, 4, &iv),
+            Err(FpTaylorError::DomainViolation {
+                op: "log",
+                node: 4,
+                ..
+            })
+        ));
     }
 }

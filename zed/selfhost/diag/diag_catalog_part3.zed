@@ -1,6 +1,6 @@
-//! Offline diagnostic rule catalog (part 3: dot-assign & loop rules 97–117).
+//! Offline diagnostic rule catalog (part 3: dot-assign, loop, and call-argument rules 97–123).
 //!
-//! Mirrors `crates/zed-diag/src/diag_catalog_part3.rs (97..117)` 1-to-1 with zero skipped rules and exact
+//! Mirrors `crates/zed-diag/src/diag_catalog_part3.rs (97..123)` 1-to-1 with zero skipped rules and exact
 //! byte-for-byte text parity across every field.
 
 import diag.diag_catalog_types.{RuleExplain, rule_explain_new};
@@ -298,13 +298,102 @@ local rules_part3_c6() -> [RuleExplain] = [
   ),
 ];
 
-/// Returns all 21 offline [RuleExplain] entries in this catalog shard.
+/// Builds catalog rules `E_AMBIGUOUS_OVERLOAD` through `E_HALF_NAMED_ARROW`.
 ///
 /// ## Returns
-/// 21-element array of [RuleExplain] records.
+/// 3-element array of [RuleExplain] entries.
+local rules_part3_c7() -> [RuleExplain] = [
+  // Permanent rule `E_AMBIGUOUS_OVERLOAD`.
+  rule_explain_new(
+    "E_AMBIGUOUS_OVERLOAD",
+    "Ambiguous call across overloads with distinct parameter names",
+    #error,
+    "A positional or partially positional call matches multiple overloads with incomparable or e"
+      ++ "qual parameter types whose parameter name sets differ; add explicit parameter labels to disa"
+      ++ "mbiguate.",
+    "design/01-philosophy-and-overview/02-language-overview.md \u{00a7}5",
+    "f(a: int) -> int = a; f(b: int) -> int = b; main() -> int = f(1);",
+    "f(a: int) -> int = a; f(b: int) -> int = b; main() -> int = f(a: 1);",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_DUPLICATE_ARG`.
+  rule_explain_new(
+    "E_DUPLICATE_ARG",
+    "Call parameter supplied more than once",
+    #error,
+    "A call supplies the same parameter twice via duplicate labels, a positional argument collidi"
+      ++ "ng with a named argument, or a UFCS receiver colliding with a named argument.",
+    "design/01-philosophy-and-overview/02-language-overview.md \u{00a7}5",
+    "sub(a: int, b: int) -> int = a - b; main() -> int = sub(1, a: 2);",
+    "sub(a: int, b: int) -> int = a - b; main() -> int = sub(1, b: 2);",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_HALF_NAMED_ARROW`.
+  rule_explain_new(
+    "E_HALF_NAMED_ARROW",
+    "Arrow type mixes named and unnamed parameters",
+    #error,
+    "Arrow type parameters must be either all named `(a: T, b: U) -> R` or all unnamed `(T, U) ->"
+      ++ " R`; mixing named and unnamed parameters in one arrow type is forbidden.",
+    "design/02-lexical-and-syntax/02-grammar-and-surface.md \u{00a7}2",
+    "type Bad = (a: int, int) -> int;",
+    "type Good = (a: int, b: int) -> int;",
+    #formatOnly,
+  ),
+];
+
+/// Builds catalog rules `E_PARAM_NAME_OVERLAP_MISMATCH` through `E_UNKNOWN_ARG`.
+///
+/// ## Returns
+/// 3-element array of [RuleExplain] entries.
+local rules_part3_c8() -> [RuleExplain] = [
+  // Permanent rule `E_PARAM_NAME_OVERLAP_MISMATCH`.
+  rule_explain_new(
+    "E_PARAM_NAME_OVERLAP_MISMATCH",
+    "Overlapping function parameter names do not align by position",
+    #error,
+    "Binding, passing, or returning a callable whose parameter names overlap the expected arrow t"
+      ++ "ype's parameter names requires every parameter name to match in exact positional order (or u"
+      ++ "se completely disjoint names for positional alignment).",
+    "design/01-philosophy-and-overview/02-language-overview.md \u{00a7}5",
+    "sub(a: int, b: int) -> int = a - b; f: (b: int, a: int) -> int = sub;",
+    "sub(a: int, b: int) -> int = a - b; f: (left: int, right: int) -> int = sub;",
+    #localControlOrFallback,
+  ),
+  // Permanent rule `E_POSITIONAL_AFTER_NAMED`.
+  rule_explain_new(
+    "E_POSITIONAL_AFTER_NAMED",
+    "Positional argument after named argument",
+    #error,
+    "All positional call arguments must precede all named or punned arguments in a call argument list.",
+    "design/01-philosophy-and-overview/02-language-overview.md \u{00a7}5",
+    "sub(a: int, b: int) -> int = a - b; main() -> int = sub(a: 1, 2);",
+    "sub(a: int, b: int) -> int = a - b; main() -> int = sub(1, b: 2);",
+    #formatOnly,
+  ),
+  // Permanent rule `E_UNKNOWN_ARG`.
+  rule_explain_new(
+    "E_UNKNOWN_ARG",
+    "Unknown named argument label in call",
+    #error,
+    "A named or punned call argument specifies a label that does not match any parameter name of "
+      ++ "the callee (or targets an unnamed arrow type that only accepts positional arguments).",
+    "design/01-philosophy-and-overview/02-language-overview.md \u{00a7}5",
+    "sub(a: int, b: int) -> int = a - b; main() -> int = sub(a: 1, c: 2);",
+    "sub(a: int, b: int) -> int = a - b; main() -> int = sub(a: 1, b: 2);",
+    #localControlOrFallback,
+  ),
+];
+
+/// Returns all 27 offline [RuleExplain] entries in this catalog shard.
+///
+/// ## Returns
+/// 27-element array of [RuleExplain] records.
 rules_part3() -> [RuleExplain] = rules_part3_c1()
   ++ rules_part3_c2()
   ++ rules_part3_c3()
   ++ rules_part3_c4()
   ++ rules_part3_c5()
-  ++ rules_part3_c6();
+  ++ rules_part3_c6()
+  ++ rules_part3_c7()
+  ++ rules_part3_c8();

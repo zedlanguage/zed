@@ -10,6 +10,7 @@ use zed_num::Int;
 use crate::bound::Bound;
 use crate::constraint::CmpOp;
 use crate::interval::Interval;
+use crate::refusal::DomainRefusal;
 
 use super::expr::{AffineSize, SizeExpr};
 use super::offset_uf::OffsetUnionFind;
@@ -169,6 +170,8 @@ impl ShapeUnifier {
         let (Some(la), Some(ra)) = (lhs.to_affine(), rhs.to_affine()) else {
             return Ok(());
         };
+        self.validate_affine_vars(&la)?;
+        self.validate_affine_vars(&ra)?;
         let diff = la.sub(&ra);
         if diff.terms.is_empty() {
             if diff.constant.is_zero() {
@@ -201,11 +204,25 @@ impl ShapeUnifier {
         let (Some(la), Some(ra)) = (lhs.to_affine(), rhs.to_affine()) else {
             return Ok(());
         };
+        self.validate_affine_vars(&la)?;
+        self.validate_affine_vars(&ra)?;
         let diff = la.sub(&ra);
         if op == CmpOp::Eq {
             self.equalities.push(diff);
         } else {
             self.inequalities.push((diff, op));
+        }
+        Ok(())
+    }
+
+    fn validate_affine_vars(&self, aff: &AffineSize) -> Result<(), ShapeError> {
+        for &(var, _) in &aff.terms {
+            if (var.0 as usize) >= self.var_bounds.len() {
+                return Err(ShapeError::UnsatConstraints {
+                    witness: ShapeWitness::constant(format!("unknown size variable `{var}`")),
+                    detail: format!("size variable `{var}` is out of range"),
+                });
+            }
         }
         Ok(())
     }
@@ -225,6 +242,7 @@ impl ShapeUnifier {
         let mut active_eqs = self.equalities.clone();
         let mut active_ineqs = self.inequalities.clone();
         let max_iters = n.saturating_add(4);
+        let mut converged = false;
 
         for _ in 0..max_iters {
             let mut progress = false;
@@ -261,14 +279,27 @@ impl ShapeUnifier {
                 continue;
             }
             if active_eqs.is_empty() && active_ineqs.is_empty() {
+                converged = true;
                 break;
             }
             let solver_narrowed =
                 solve_active_constraints(&mut bounds, &active_eqs, &active_ineqs)?;
             let sync_narrowed = sync_uf_bounds(&mut uf, &mut bounds)?;
             if !solver_narrowed && !sync_narrowed {
+                converged = true;
                 break;
             }
+        }
+
+        if !converged {
+            return Err(ShapeError::StructuralRefusal {
+                obligation: Box::new(ShapeProofObligation::from_refusal(
+                    DomainRefusal::coupled_dense_system(
+                        "coupled affine shape constraints did not reach fixpoint within iteration bound",
+                    ),
+                    "coupled affine tensor size constraints require an explicit proof obligation",
+                )),
+            });
         }
 
         verify_solved_singletons(&bounds, &self.equalities, &self.inequalities)?;

@@ -91,11 +91,18 @@ pub(crate) fn translate_node(
             );
             Ok(())
         }
-        NodeKind::ParBool { .. }
-        | NodeKind::ParFork { .. }
-        | NodeKind::DagSchedule { .. }
-        | NodeKind::PortCall { .. }
-        | NodeKind::Return => Ok(()),
+        NodeKind::PortCall { port, op } => Err(JvpError::ImpurePortCall {
+            node: nid,
+            port,
+            op,
+        }),
+        NodeKind::ParBool { .. } | NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+            Err(JvpError::MalformedOperand {
+                node: nid,
+                reason: "parallel structured control nodes are not supported in forward-mode JVP",
+            })
+        }
+        NodeKind::Return => Ok(()),
     }
 }
 

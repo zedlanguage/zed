@@ -96,12 +96,21 @@ impl DiGraphBuilder {
 }
 
 /// Immutable directed graph stored in flat Compressed Sparse Row (CSR) layout.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiGraph {
     /// Length `node_count + 1`; vertex `u`'s successors occupy
     /// `targets[offsets[u]..offsets[u + 1]]`.
     offsets: Vec<u32>,
     targets: Vec<NodeId>,
+}
+
+impl Default for DiGraph {
+    fn default() -> Self {
+        Self {
+            offsets: vec![0],
+            targets: Vec::new(),
+        }
+    }
 }
 
 impl DiGraph {

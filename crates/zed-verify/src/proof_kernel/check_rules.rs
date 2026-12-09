@@ -156,10 +156,13 @@ fn expected_case_values(
             let Some(count_i64) = span.as_small() else {
                 return Err(ProofError::UnjustifiedCaseDomain);
             };
-            let count = count_i64 as usize;
-            if count > MAX_CASE_ARMS || !hyps_justify_int_range(hyps, on, lo, hi) {
+            if count_i64 < 1
+                || count_i64 > MAX_CASE_ARMS as i64
+                || !hyps_justify_int_range(hyps, on, lo, hi)
+            {
                 return Err(ProofError::UnjustifiedCaseDomain);
             }
+            let count = usize::try_from(count_i64).unwrap_or(0);
             let mut vals = FastHashSet::with_capacity_and_hasher(count, Default::default());
             let mut cur = lo.clone();
             let one = Int::one();

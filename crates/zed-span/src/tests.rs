@@ -290,6 +290,8 @@ fn span_error_displays_clear_messages() {
     };
     assert!(big.to_string().contains("huge.zed"));
     assert!(big.to_string().contains("5000000000"));
+    assert!(big.to_string().contains(&(u32::MAX - 1).to_string()));
+    assert!(!big.to_string().contains(&u32::MAX.to_string()));
     assert!(SpanError::TooManyFiles.to_string().contains("files"));
 
     // A1-12 / C1-12: `u32::MAX` is rejected so 1-based EOF column/line never saturate.

@@ -93,6 +93,7 @@ fn digraph_csr_reverse_and_topo_sort_dag_and_cycle_witness() {
     let filtered = DiGraph::from_edges(2, &[(NodeId(0), NodeId(1)), (NodeId(0), NodeId(99))]);
     assert_eq!(filtered.edge_count(), 1);
     assert_eq!(DiGraph::default().node_count(), 0);
+    assert_eq!(DiGraph::default(), DiGraph::from_edges(0, &[]));
     let checked = DiGraph::try_from_edges(2, &[(NodeId(0), NodeId(1))]).unwrap();
     assert_eq!(checked, filtered);
     assert!(matches!(

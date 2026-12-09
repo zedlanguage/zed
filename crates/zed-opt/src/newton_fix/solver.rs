@@ -10,7 +10,9 @@ use zed_ds::{DiGraphBuilder, NodeId, tarjan_scc};
 
 use super::poly::{NewtonConfig, NewtonError, NewtonReport, PolySystem, PolyVar};
 use super::semiring::{IdempotentSemiring, SelectiveSuperiorSemiring};
-use super::tropical_exact::{solve_kleene_naive_tropical_i128, solve_newton_tropical_i128};
+use super::tropical_exact::{
+    kleene_star_matrix_tropical_i128, solve_kleene_naive_tropical_i128, solve_newton_tropical_i128,
+};
 
 /// Computes the exact Kleene star closure `A* = I ⊕ A ⊕ A^2 ⊕ ...` of a flat
 /// row-major `dim × dim` matrix over any closed [`IdempotentSemiring`] in
@@ -27,7 +29,11 @@ pub fn kleene_star_matrix<S: IdempotentSemiring>(
             len: mat.len(),
         });
     }
-    kleene_star_matrix_valid(mat, dim);
+    if S::from_tropical_signed_i128(None).is_some() {
+        kleene_star_matrix_tropical_i128(mat, dim);
+    } else {
+        kleene_star_matrix_valid(mat, dim);
+    }
     Ok(())
 }
 

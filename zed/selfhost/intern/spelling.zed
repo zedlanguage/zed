@@ -413,7 +413,7 @@ spelling_index_nearest(idx: SpellingIndex, it: StringInterner, query: Utf8String
   | #none = if spelling_index_is_empty(idx) { #none } else {
   // Keep only the single best-ranked match.
   ctx = QueryCtx(interner: it, query:, visible: #none, include_exact: true);
-  top_matches_into_one(collect_matches(idx.buckets, idx.indexed, ctx, 1))
+  top_matches_into_one(collect_matches(idx.buckets, idx.indexed, ctx, 1), it)
 };
 
 /// Returns the single highest-ranked suggestion for [query] restricted to [visible].
@@ -436,5 +436,5 @@ spelling_index_nearest_in_scope(
 ) -> Suggestion | #none = if spelling_index_is_empty(idx) || sym_set_is_empty(visible) { #none } else {
   // Restrict candidates to the `visible` symbols.
   ctx = QueryCtx(interner: it, query:, visible:, include_exact: true);
-  top_matches_into_one(collect_matches(idx.buckets, idx.indexed, ctx, 1))
+  top_matches_into_one(collect_matches(idx.buckets, idx.indexed, ctx, 1), it)
 };

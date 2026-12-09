@@ -119,21 +119,30 @@ local preflight_def_collisions(reg: UnitRegistry, def: UnitDef) -> #ok | UnitErr
       #ok(seen2) -> {
         st = loop i {
           initial .cur = seen2;
+          initial .seen_p: Utf8String ->? bool = Map();
           initial .err: UnitError | #none = #none;
           initial has_err = false;
           while i < def.prefixes.len() && !has_err;
           p_sym = def.prefixes[i] else #outOfBounds -> "";
-          step_res: PreflightMapResult = match lookup_prefix(p_sym) {
-            #none -> #ok(seen: cur),
+          step_res: #ok(seen: Utf8String ->? Utf8String, seen_p: Utf8String ->? bool)
+            | UnitError = match lookup_prefix(p_sym) {
+            #none -> #ok(seen: cur, seen_p:),
             pdef -> {
               pref_name = pdef.symbol ++ def.name;
-              sps = collect_prefix_spellings(pdef, base_syms, def.words);
-              check_preflight_batch(reg, cur, sps, pref_name)
+              if seen_p.contains(pdef.symbol) { #conflictingDeclaration(name: pref_name) } else {
+                next_sp = seen_p.set(pdef.symbol, true);
+                sps = collect_prefix_spellings(pdef, base_syms, def.words);
+                match check_preflight_batch(reg, cur, sps, pref_name) {
+                  #ok(next_seen) -> #ok(seen: next_seen, seen_p: next_sp),
+                  e -> e,
+                }
+              }
             },
           };
           match step_res {
-            #ok(next_seen) -> {
+            #ok(next_seen, next_sp) -> {
               cur' = next_seen;
+              seen_p' = next_sp;
             },
             e -> {
               err' = e;

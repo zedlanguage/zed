@@ -98,6 +98,17 @@ fn lift_system<S: IdempotentSemiring>(sys: &PolySystem<S>) -> PolySystem<Trop128
     lifted
 }
 
+pub(super) fn kleene_star_matrix_tropical_i128<S: IdempotentSemiring>(mat: &mut [S], dim: usize) {
+    if dim == 0 {
+        return;
+    }
+    let mut lifted: Vec<Trop128> = mat.iter().map(Trop128::from_semi).collect();
+    kleene_star_trop128(&mut lifted, dim);
+    for (dst, src) in mat.iter_mut().zip(lifted) {
+        *dst = src.to_semi();
+    }
+}
+
 fn kleene_star_trop128(mat: &mut [Trop128], dim: usize) {
     let mut row_k = vec![Trop128::Inf; dim];
     let mut col_k = vec![Trop128::Inf; dim];

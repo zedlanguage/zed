@@ -139,3 +139,64 @@ fn fptaylor_accepts_finite_float_controls_across_all_formats() -> TestRes {
     }
     Ok(())
 }
+
+#[test]
+fn fptaylor_fma_fixed_accumulator_tracks_wide_addend_and_overflow_fails_closed() -> TestRes {
+    use zed_verify::fptaylor::{FixedFormat, verify_fixed_dag};
+
+    let mut dag = FpTaylorDag::new();
+    let a = dag.push(FpNode::new(
+        FpOp::Input {
+            index: 0,
+            domain: iv_int(0, 1)?,
+        },
+        FpFormat::Exact,
+    ));
+    let b = dag.push(FpNode::new(
+        FpOp::Input {
+            index: 1,
+            domain: iv_int(0, 1)?,
+        },
+        FpFormat::Exact,
+    ));
+    let c = dag.push(FpNode::new(
+        FpOp::Input {
+            index: 2,
+            domain: iv_int(-1000, 1000)?,
+        },
+        FpFormat::Exact,
+    ));
+    let _ = dag.push(FpNode::new(FpOp::Fma(a, b, c), FpFormat::Exact));
+    let fmt = FixedFormat {
+        int_bits: 12,
+        frac_bits: 8,
+        signed: true,
+    };
+    let rep = verify_fixed_dag(&dag, fmt, &Rat::one())?;
+    let fma_spec = &rep.node_specs[3];
+    let prod = fma_spec
+        .widened_product_fmt
+        .ok_or("expected widened FMA format")?;
+    assert!(
+        prod.int_bits >= rep.node_specs[2].required_int_bits,
+        "FMA accumulator int_bits {} must cover addend int_bits {}",
+        prod.int_bits,
+        rep.node_specs[2].required_int_bits
+    );
+
+    // Float overflow exceeding Dyadic::MAX_SAFE_EXP must report `overflow`, not `[0, 0]`.
+    let mut ov = FpTaylorDag::new();
+    let x = ov.push(FpNode::new(
+        FpOp::Input {
+            index: 0,
+            domain: iv_pow2(16_383, 16_383)?,
+        },
+        FpFormat::F64,
+    ));
+    let _ = ov.push(FpNode::new(FpOp::Add(x, x), FpFormat::F64));
+    assert!(matches!(
+        verify_fptaylor_dag(&ov, &ErrorBudget::Abs(Rat::one())),
+        Err(FpTaylorError::DomainViolation { op: "overflow", .. })
+    ));
+    Ok(())
+}

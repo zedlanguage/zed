@@ -2,7 +2,7 @@
 //! control-flow rewrites (Laws 8, 12, 13, 17, 18).
 
 use zed_ds::Id;
-use zed_hash::{FxHashMap, FxHashSet};
+use zed_hash::FxHashMap;
 use zed_span::{BytePos, FileId, Span};
 use zed_zir::{
     AliasClass, EdgeFact, ElseArm, IdSpan, NodeId, NodeKind, RegionId, RegionKind, ValueId,
@@ -108,6 +108,20 @@ impl CloneCtx<'_> {
             cloned.node = new_nid;
             self.module.remaps.push(cloned);
         }
+        let batch_subst = &self.batch.subst;
+        super::compact_plans::attach_cloned_parallel_plan(
+            self.module,
+            src_nid,
+            new_nid,
+            new_kind,
+            |v| {
+                if let Some(&mapped) = val_map.get(&v) {
+                    mapped
+                } else {
+                    batch_subst.get(v.index()).copied().flatten().unwrap_or(v)
+                }
+            },
+        );
     }
 
     fn prepare_cloned_kind(
@@ -156,6 +170,48 @@ impl CloneCtx<'_> {
                 arms,
                 default_arm,
             } => self.clone_else_handle_kind(body, arms, default_arm, val_map),
+            NodeKind::ParFork {
+                join_mode,
+                fork_mode,
+                spec_arm_mask,
+                branches,
+            } => NodeKind::ParFork {
+                join_mode,
+                fork_mode,
+                spec_arm_mask,
+                branches: self.clone_branch_list(
+                    self.module
+                        .par_fork_branches(branches)
+                        .unwrap_or(&[])
+                        .to_vec(),
+                    RegionKind::ParForkBranch,
+                    val_map,
+                ),
+            },
+            NodeKind::DagSchedule {
+                fork_mode,
+                chunks,
+                schedule_idx,
+            } => {
+                let new_chunks = self.clone_branch_list(
+                    self.module
+                        .dag_schedule_chunks(chunks)
+                        .unwrap_or(&[])
+                        .to_vec(),
+                    RegionKind::DagChunk,
+                    val_map,
+                );
+                let new_idx = super::compact_plans::clone_dag_schedule_plan(
+                    self.module,
+                    schedule_idx,
+                    new_chunks,
+                );
+                NodeKind::DagSchedule {
+                    fork_mode,
+                    chunks: new_chunks,
+                    schedule_idx: new_idx,
+                }
+            }
             other => other,
         }
     }
@@ -404,93 +460,4 @@ pub(crate) fn set_region_results(module: &mut ZirModule, rid: RegionId, results:
     }
 }
 
-/// Iteratively checks whether `root` or any nested child region references any
-/// value in `needles` as a node input or region result (`O(|subtree|)`).
-pub(crate) fn region_tree_uses_any_set(
-    module: &ZirModule,
-    root: RegionId,
-    needles: &FxHashSet<ValueId>,
-) -> bool {
-    let mut stack = vec![root];
-    while let Some(rid) = stack.pop() {
-        let Some(reg) = module.regions.get(rid) else {
-            continue;
-        };
-        if reg.results.iter().any(|v| needles.contains(v)) {
-            return true;
-        }
-        for &nid in &reg.nodes {
-            if module
-                .node_inputs(nid)
-                .unwrap_or(&[])
-                .iter()
-                .any(|v| needles.contains(v))
-            {
-                return true;
-            }
-            if let Some(node) = module.nodes.get(nid) {
-                match node.kind {
-                    NodeKind::Lambda { body, .. } | NodeKind::Theta { body } => stack.push(body),
-                    NodeKind::Gamma { branches } => {
-                        stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
-                    }
-                    NodeKind::ParBool { branches, .. } => {
-                        stack.extend_from_slice(module.par_bool_branches(branches).unwrap_or(&[]));
-                    }
-                    NodeKind::ElseHandle {
-                        body,
-                        arms,
-                        default_arm,
-                    } => {
-                        stack.push(body);
-                        stack.extend(
-                            module
-                                .else_arms(arms)
-                                .unwrap_or(&[])
-                                .iter()
-                                .map(|a| a.handler),
-                        );
-                        stack.extend(default_arm);
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Returns `true` iff `pred` is a 2-arg `(k, v) -> bool` lambda whose value
-/// parameter (`params[1]`) is completely unused in its region tree.
-pub(crate) fn is_key_only_binary_pred(
-    module: &ZirModule,
-    idx: &ModuleIndex,
-    pred: ValueId,
-) -> bool {
-    let Some(NodeKind::Lambda {
-        body,
-        param_count: 2,
-        result_count: 1,
-    }) = idx
-        .producer(pred)
-        .and_then(|p| module.nodes.get(p))
-        .map(|n| n.kind)
-    else {
-        return false;
-    };
-    module.regions.get(body).is_some_and(|reg| {
-        let mut val_param = FxHashSet::default();
-        if let Some(&p1) = reg.params.get(1) {
-            val_param.insert(p1);
-        }
-        reg.params.len() >= 2
-            && reg.results.len() == 1
-            && !region_tree_uses_any_set(module, body, &val_param)
-            && !reg.nodes.iter().any(|&nid| {
-                matches!(
-                    module.nodes.get(nid).map(|n| n.kind),
-                    Some(NodeKind::LoadParam { index: 1 })
-                )
-            })
-    })
-}
+pub(crate) use super::compact_plans::{is_key_only_binary_pred, region_tree_uses_any_set};

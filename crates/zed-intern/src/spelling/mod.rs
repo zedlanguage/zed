@@ -218,7 +218,7 @@ impl SpellingIndex {
             visible: None,
             include_exact: true,
         };
-        self.collect_matches(&ctx, 1).into_one()
+        self.collect_matches(&ctx, 1).into_one(interner)
     }
 
     /// Returns the single highest-ranked suggestion for `query` restricted to
@@ -239,7 +239,7 @@ impl SpellingIndex {
             visible: Some(visible),
             include_exact: true,
         };
-        self.collect_matches(&ctx, 1).into_one()
+        self.collect_matches(&ctx, 1).into_one(interner)
     }
 
     fn apply_symbol_keys(

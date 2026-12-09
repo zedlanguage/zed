@@ -210,7 +210,7 @@ impl SourceMap {
         self.get(span.file).map_or("", |f| f.slice_clamped(span))
     }
 
-    /// Resolves `(file, pos)` to a one-based UTF-8 scalar [`LineCol`] in `O(log n)`.
+    /// Resolves `(file, pos)` to a one-based UTF-8 scalar [`LineCol`] in `O(1)`.
     #[must_use]
     pub fn line_col(&self, file: FileId, pos: BytePos) -> Option<LineCol> {
         Some(self.get(file)?.line_col(pos))

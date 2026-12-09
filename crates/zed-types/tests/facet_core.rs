@@ -959,5 +959,10 @@ fn finite_lattice_oob_accessors_and_flat_u16_max_bounds() -> TestRes {
         FiniteLattice::flat(too_many, "top"),
         Err(FacetError::MalformedLatticeTable { .. })
     ));
+    let too_many_chain = vec![String::new(); usize::from(u16::MAX) + 1];
+    assert!(matches!(
+        FiniteLattice::chain(too_many_chain),
+        Err(FacetError::MalformedLatticeTable { .. })
+    ));
     Ok(())
 }

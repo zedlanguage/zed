@@ -146,6 +146,13 @@ pub(super) fn log_point(
     node: u32,
     iv: &RatInterval,
 ) -> Result<RatInterval, FpTaylorError> {
+    if !r.is_positive() {
+        return Err(FpTaylorError::DomainViolation {
+            op: "log",
+            node,
+            interval: iv.clone(),
+        });
+    }
     let raw_k: i64 = (r.num_ref().bit_len() as i64) - (r.den_ref().bit_len() as i64);
     if raw_k.abs() > MAX_LOG_EXP {
         return Err(FpTaylorError::DomainViolation {
@@ -322,4 +329,43 @@ fn sin_cos_small_point(t: &Rat) -> (RatInterval, RatInterval) {
     }
     .clamp_unit();
     (s_iv, c_iv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_point_rejects_non_positive_and_reduces_sub_three_quarters() {
+        let zero_iv = RatInterval::point(Rat::zero());
+        assert!(matches!(
+            log_point(&Rat::zero(), 7, &zero_iv),
+            Err(FpTaylorError::DomainViolation {
+                op: "log",
+                node: 7,
+                ..
+            })
+        ));
+        let neg = Rat::from_int(Int::from(-1));
+        assert!(matches!(
+            log_point(&neg, 8, &RatInterval::point(neg.clone())),
+            Err(FpTaylorError::DomainViolation {
+                op: "log",
+                node: 8,
+                ..
+            })
+        ));
+        let r = Rat::new(Int::from(5), Int::from(7)).unwrap_or_default();
+        let ln_r = log_point(&r, 9, &RatInterval::point(r.clone())).unwrap();
+        assert!(ln_r.hi.is_negative());
+        assert_eq!(int_isqrt(&Int::zero()), Int::zero());
+        assert!(matches!(
+            rat_sqrt_hi(&rat_pow2(2_100), 10, &zero_iv),
+            Err(FpTaylorError::DomainViolation { op: "sqrt", .. })
+        ));
+        assert!(matches!(
+            log_point(&rat_pow2(16_400), 11, &zero_iv),
+            Err(FpTaylorError::DomainViolation { op: "log", .. })
+        ));
+    }
 }

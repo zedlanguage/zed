@@ -739,3 +739,132 @@ fn rooted_jvp_function_ignores_unreachable_ports_and_covers_carrier_kink() -> Te
     verify_jvp_module_sound(&jvp_zero.module)?;
     Ok(())
 }
+
+#[test]
+fn jvp_fails_closed_on_parallel_nodes_and_nested_port_calls() -> TestRes {
+    use zed_zir::{
+        DagChunkMeta, DagInputSource, DagScheduleEmitSpec, ForkMode, JoinMode, ParBoolOp,
+        ParForkEmitSpec, WorkQuantum,
+    };
+
+    let mut interner = Interner::new();
+    let nd = interner.intern("#notDifferentiable");
+    let fname = interner.intern("par_fn");
+    let pname = interner.intern("io");
+    let sp = Span::synthetic();
+    let f64_f = EdgeFact::typed(ZirType::F64);
+    let p_bool = [ParamSpec::typed(None, ZirType::Bool)];
+    let p_f64 = [ParamSpec::typed(None, ZirType::F64)];
+
+    // 1. ParBool fails closed instead of silently returning Ok(()).
+    let mut b1 = ModuleBuilder::new();
+    let (r1, p1) = b1.create_region(RegionKind::Function, &p_bool)?;
+    let fid1 = b1.add_function(fname, r1, true, sp)?;
+    let (pb_r1, pb_p1) = b1.create_region(RegionKind::ParBoolBranch, &p_bool)?;
+    b1.set_region_results(pb_r1, &[pb_p1[0]])?;
+    let (pb_r2, pb_p2) = b1.create_region(RegionKind::ParBoolBranch, &p_bool)?;
+    b1.set_region_results(pb_r2, &[pb_p2[0]])?;
+    let (_, pb_out) = b1.emit_par_bool(
+        r1,
+        ParBoolOp::And,
+        false,
+        &[p1[0]],
+        &[pb_r1, pb_r2],
+        EdgeFact::typed(ZirType::Bool),
+        sp,
+    )?;
+    b1.set_region_results(r1, &[pb_out])?;
+    b1.set_entry(fid1);
+    let m1 = b1.finish();
+    validate_module(&m1)?;
+    assert!(matches!(
+        jvp_function(&m1, fid1, &JvpConfig::strict_ieee(nd)),
+        Err(JvpError::MalformedOperand { .. })
+    ));
+
+    // 2. ParFork with nested Lambda -> PortCall is caught by analyze pre-pass under jvp_function.
+    let mut b2 = ModuleBuilder::new();
+    let (r2, p2) = b2.create_region(RegionKind::Function, &p_f64)?;
+    let fid2 = b2.add_function(fname, r2, true, sp)?;
+    let st_ty = ZirType::State(pname);
+    let st_f = EdgeFact::typed(st_ty.clone());
+    let (lam_r, lam_p) = b2.create_region(RegionKind::Lambda, &[ParamSpec::typed(None, st_ty)])?;
+    let (_, pc_outs) = b2.emit_port_call(
+        lam_r,
+        pname,
+        PortOp::Read,
+        &[lam_p[0]],
+        &[f64_f.clone(), st_f],
+        sp,
+    )?;
+    b2.set_region_results(lam_r, &[pc_outs[1]])?;
+    let (pf_a, pf_pa) = b2.create_region(RegionKind::ParForkBranch, &p_f64)?;
+    let _ = b2.emit_lambda(pf_a, lam_r, 1, 1, &[], EdgeFact::unknown(), sp)?;
+    b2.set_region_results(pf_a, &[pf_pa[0]])?;
+    let (pf_b, pf_pb) = b2.create_region(RegionKind::ParForkBranch, &p_f64)?;
+    b2.set_region_results(pf_b, &[pf_pb[0]])?;
+    let (_, pf_outs) = b2.emit_par_fork(
+        r2,
+        ParForkEmitSpec {
+            join_mode: JoinMode::All,
+            fork_mode: ForkMode::Always,
+            spec_arm_mask: 0,
+            guard: None,
+            forwarded_inputs: &[p2[0]],
+            branches: &[pf_a, pf_b],
+            branch_quanta: vec![WorkQuantum::default(); 2],
+            out_facts: &[f64_f.clone(), f64_f.clone()],
+            spec_mem_headroom_pct: 0,
+            cryptosafe: false,
+        },
+        sp,
+    )?;
+    b2.set_region_results(r2, &[pf_outs[0]])?;
+    b2.set_entry(fid2);
+    let m2 = b2.finish();
+    validate_module(&m2)?;
+    assert!(matches!(
+        jvp_function(&m2, fid2, &JvpConfig::strict_ieee(nd)),
+        Err(JvpError::ImpurePortCall { .. })
+    ));
+
+    // 3. Pure DagSchedule fails closed in translate_node (and its chunks are scanned).
+    let mut b3 = ModuleBuilder::new();
+    let (r3, p3) = b3.create_region(RegionKind::Function, &p_f64)?;
+    let fid3 = b3.add_function(fname, r3, true, sp)?;
+    let (c0, cp0) = b3.create_region(RegionKind::DagChunk, &p_f64)?;
+    b3.set_region_results(c0, &[cp0[0]])?;
+    let (c1, cp1) = b3.create_region(RegionKind::DagChunk, &p_f64)?;
+    b3.set_region_results(c1, &[cp1[0]])?;
+    let mk = |region, lane| DagChunkMeta {
+        region,
+        quantum: WorkQuantum::default(),
+        heft_rank: 1,
+        lpt_rank: 1,
+        heft_lane: lane,
+        input_sources: vec![DagInputSource::OuterInput(0)],
+        result_count: 1,
+    };
+    let (_, ds_outs) = b3.emit_dag_schedule(
+        r3,
+        DagScheduleEmitSpec {
+            fork_mode: ForkMode::Always,
+            guard: None,
+            outer_inputs: &[p3[0]],
+            chunks: vec![mk(c0, 0), mk(c1, 1)],
+            edges: vec![],
+            output_sources: vec![(0, 0)],
+            out_facts: &[f64_f],
+        },
+        sp,
+    )?;
+    b3.set_region_results(r3, &[ds_outs[0]])?;
+    b3.set_entry(fid3);
+    let m3 = b3.finish();
+    validate_module(&m3)?;
+    assert!(matches!(
+        jvp_module(&m3, &JvpConfig::strict_ieee(nd)),
+        Err(JvpError::MalformedOperand { .. })
+    ));
+    Ok(())
+}

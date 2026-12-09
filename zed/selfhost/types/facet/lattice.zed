@@ -156,11 +156,12 @@ lattice_flat_infallible(atoms: [Utf8String], top_name: Utf8String) -> FiniteLatt
 /// - [ascending_names]: element names from least to greatest (`1..=65535`).
 ///
 /// ## Returns
-/// `#ok(FiniteLattice)` or `#err(#emptyLattice)`.
+/// `#ok(FiniteLattice)` or `#err(#emptyLattice | #malformedLatticeTable)`.
 lattice_chain(ascending_names: [Utf8String]) -> #ok(FiniteLattice) | #err(FacetError) {
-  if ascending_names.len == 0 || ascending_names.len > 65535 { #err(#emptyLattice) } else {
-    #ok(lt.lattice_build_chain_tables(ascending_names))
-  }
+  if ascending_names.len == 0 { #err(#emptyLattice) } else if ascending_names.len > 65535 {
+    msg = "chain lattice with " ++ int_to_str(ascending_names.len) ++ " elements exceeds u16::MAX elements";
+    #err(#malformedLatticeTable(msg))
+  } else { #ok(lt.lattice_build_chain_tables(ascending_names)) }
 }
 
 /// Infallible chain lattice builder for known-non-empty static prelude tables.

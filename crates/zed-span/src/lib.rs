@@ -144,7 +144,7 @@ impl fmt::Display for LineCol {
 /// Typed errors returned by [`SourceMap`] registration operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SpanError {
-    /// A source file exceeds the `u32::MAX` byte addressing limit of [`BytePos`].
+    /// A source file exceeds the `u32::MAX - 1` byte addressing limit of [`BytePos`].
     FileTooLarge {
         /// Logical file name.
         name: String,
@@ -162,7 +162,7 @@ impl fmt::Display for SpanError {
                 write!(
                     f,
                     "source file `{name}` is {len} bytes, exceeding the {} byte span limit",
-                    u32::MAX
+                    line_index::MAX_SOURCE_LEN
                 )
             }
             Self::TooManyFiles => {

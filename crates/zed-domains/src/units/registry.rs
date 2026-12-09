@@ -1,7 +1,7 @@
 //! Top-level [`UnitRegistry`] registration, whole-name `FastHashMap` lookup,
 //! diamond/conflict import coherence, and `O(t log t)` lookalike collision audit (`§4.3`–`§4.6`).
 
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 
 pub use crate::units::def::{
@@ -206,9 +206,13 @@ impl UnitRegistry {
         for s in base_syms.iter().chain(def.words.iter()) {
             self.check_preflight_spelling(&mut local, s, &def.name)?;
         }
+        let mut seen_prefixes: FastHashSet<&'static str> = FastHashSet::default();
         for p_sym in &def.prefixes {
             if let Some(pdef) = lookup_prefix(p_sym) {
                 let pref_name = format!("{}{}", pdef.symbol, def.name);
+                if !seen_prefixes.insert(pdef.symbol) {
+                    return Err(UnitError::ConflictingDeclaration { name: pref_name });
+                }
                 for sp in collect_prefix_spellings(pdef, &base_syms, &def.words) {
                     self.check_preflight_spelling(&mut local, &sp, &pref_name)?;
                 }

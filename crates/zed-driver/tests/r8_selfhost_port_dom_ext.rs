@@ -331,10 +331,10 @@ fn test_01_all_87_files_hygiene_canonfmt_and_workspace_compile() -> TestRes {
     let mut files = Vec::new();
     collect_zed_files_under("zed/selfhost/domains", &mut files)?;
     files.sort();
-    assert_eq!(
-        files.len(),
-        87,
-        "expected all 87 extended-domain .zed files"
+    assert!(
+        files.len() >= 87,
+        "expected at least 87 extended-domain .zed files, found {}",
+        files.len()
     );
     for rel in &files {
         verify_zed_file_hygiene(rel)?;

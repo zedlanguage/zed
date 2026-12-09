@@ -441,6 +441,16 @@ pub(crate) fn for_each_child_region(module: &ZirModule, nid: NodeId, mut f: impl
                 f(br);
             }
         }
+        NodeKind::ParFork { branches, .. } => {
+            for &br in module.par_fork_branches(branches).unwrap_or(&[]) {
+                f(br);
+            }
+        }
+        NodeKind::DagSchedule { chunks, .. } => {
+            for &ch in module.dag_schedule_chunks(chunks).unwrap_or(&[]) {
+                f(ch);
+            }
+        }
         NodeKind::ElseHandle {
             body,
             arms,

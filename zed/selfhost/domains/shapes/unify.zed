@@ -6,6 +6,7 @@
 
 import domains.shapes.errors.{
   ShapeError,
+  obligation_from_refusal,
   obligation_nonlinear_eq,
   opt_witness_some,
   shape_res_is_ok,
@@ -23,7 +24,15 @@ import domains.shapes.expr.{
   size_var_display,
 };
 
-import domains.shapes.ext_dom.{Interval, iv_as_singleton, iv_at_least, iv_is_empty, iv_meet, iv_top};
+import domains.shapes.ext_dom.{
+  Interval,
+  iv_as_singleton,
+  iv_at_least,
+  iv_is_empty,
+  iv_meet,
+  iv_top,
+  refusal_coupled_dense,
+};
 
 import domains.shapes.ext_dom_int.{CmpOp};
 
@@ -224,6 +233,31 @@ unifier_constrain_var_interval(u: ShapeUnifier, var: SizeVarId, interval: Interv
   }
 };
 
+/// Validates that every `SizeVarId` referenced in [aff] is declared in [u].
+///
+/// ## Params
+/// - [u]: Current unifier.
+/// - [aff]: Affine size expression to validate.
+///
+/// ## Returns
+/// `#ok` when all variables are in range, or `#err(#unsatConstraints)`.
+local validate_affine_vars(u: ShapeUnifier, aff: AffineSize) -> #ok | #err(err: ShapeError) {
+  loop i {
+    initial .res: #ok | #err(err: ShapeError) = #ok;
+    while i < aff.terms.len() && shape_res_is_ok(res);
+    t = aff.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+    if t.var.raw < 0 || t.var.raw >= u.var_bounds.len() {
+      vs = size_var_display(t.var);
+      res' = #err(
+        err: #unsatConstraints(
+          witness: witness_constant("unknown size variable `" ++ vs ++ "`"),
+          detail: "size variable `" ++ vs ++ "` is out of range",
+        ),
+      );
+    };
+  }.res
+}
+
 /// Adds an exact size equality `lhs == rhs` for [axis].
 ///
 /// ## Params
@@ -254,24 +288,30 @@ unifier_unify_size(u: ShapeUnifier, axis: int, lhs: SizeExpr, rhs: SizeExpr) -> 
     #none -> #ok(unifier: u),
     #some(la) -> match size_to_affine(rhs) {
       #none -> #ok(unifier: u),
-      #some(ra) -> {
-        diff = aff_sub(la, ra);
-        if diff.terms.len() == 0 {
-          if diff.constant == 0 { #ok(unifier: u) } else {
-            ls = size_display(lhs);
-            rs = size_display(rhs);
-            #err(
-              err: #dimensionMismatch(
-                axis:,
-                lhs: ls,
-                rhs: rs,
-                witness: opt_witness_some(
-                  witness_constant("constant mismatch: `" ++ ls ++ "` != `" ++ rs ++ "`"),
-                ),
-              ),
-            )
-          }
-        } else { #ok(unifier: u with { equalities = u.equalities.push(diff) }) }
+      #some(ra) -> match validate_affine_vars(u, la) {
+        #err(e) -> #err(err: e),
+        #ok -> match validate_affine_vars(u, ra) {
+          #err(e) -> #err(err: e),
+          #ok -> {
+            diff = aff_sub(la, ra);
+            if diff.terms.len() == 0 {
+              if diff.constant == 0 { #ok(unifier: u) } else {
+                ls = size_display(lhs);
+                rs = size_display(rhs);
+                #err(
+                  err: #dimensionMismatch(
+                    axis:,
+                    lhs: ls,
+                    rhs: rs,
+                    witness: opt_witness_some(
+                      witness_constant("constant mismatch: `" ++ ls ++ "` != `" ++ rs ++ "`"),
+                    ),
+                  ),
+                )
+              }
+            } else { #ok(unifier: u with { equalities = u.equalities.push(diff) }) }
+          },
+        },
       },
     },
   }
@@ -303,11 +343,17 @@ unifier_add_cmp(u: ShapeUnifier, lhs: SizeExpr, op: CmpOp, rhs: SizeExpr) -> #ok
     #none -> #ok(unifier: u),
     #some(la) -> match size_to_affine(rhs) {
       #none -> #ok(unifier: u),
-      #some(ra) -> {
-        diff = aff_sub(la, ra);
-        if op == #eq { #ok(unifier: u with { equalities = u.equalities.push(diff) }) } else {
-          #ok(unifier: u with { inequalities = u.inequalities.push(ShapeIneq(expr: diff, op:)) })
-        }
+      #some(ra) -> match validate_affine_vars(u, la) {
+        #err(e) -> #err(err: e),
+        #ok -> match validate_affine_vars(u, ra) {
+          #err(e) -> #err(err: e),
+          #ok -> {
+            diff = aff_sub(la, ra);
+            if op == #eq { #ok(unifier: u with { equalities = u.equalities.push(diff) }) } else {
+              #ok(unifier: u with { inequalities = u.inequalities.push(ShapeIneq(expr: diff, op:)) })
+            }
+          },
+        },
       },
     },
   }
@@ -367,7 +413,7 @@ unifier_solve(u: ShapeUnifier) -> #ok(sol: ShapeSolution) | #err(err: ShapeError
     initial .uf = ouf_new(n);
     initial .aeqs = u.equalities;
     initial .aineqs = u.inequalities;
-    initial done = false;
+    initial .done = false;
     initial .res: #ok | #err(err: ShapeError) = #ok;
     while iter < max_iters && !done && shape_res_is_ok(res);
     match rewrite_eqs_pass(uf, b, aeqs) {
@@ -420,9 +466,22 @@ unifier_solve(u: ShapeUnifier) -> #ok(sol: ShapeSolution) | #err(err: ShapeError
   };
   match st.res {
     #err(e) -> #err(err: e),
-    #ok -> match verify_solved_singletons(st.b, u.equalities, u.inequalities) {
-      #err(e) -> #err(err: e),
-      #ok -> #ok(sol: ShapeSolution(bounds: st.b, uf: st.uf)),
+    #ok -> if !st.done {
+      #err(
+        err: #structuralRefusal(
+          obligation: obligation_from_refusal(
+            refusal_coupled_dense(
+              "coupled affine shape constraints did not reach fixpoint within iteration bound",
+            ),
+            "coupled affine tensor size constraints require an explicit proof obligation",
+          ),
+        ),
+      )
+    } else {
+      match verify_solved_singletons(st.b, u.equalities, u.inequalities) {
+        #err(e) -> #err(err: e),
+        #ok -> #ok(sol: ShapeSolution(bounds: st.b, uf: st.uf)),
+      }
     },
   }
 }
