@@ -61,6 +61,12 @@ fn load_zed_lib(rel_path: &str) -> Result<String, Box<dyn Error>> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../zed/lib")
         .join(rel_path);
+    if rel_path == "net/tls13.zed" {
+        let ws =
+            zed_driver::load_workspace_from_file(&path, &zed_driver::PackageConfig::default())?;
+        assert!(!ws.has_errors(), "{:?}", ws.diagnostics);
+        return Ok(zed_driver::link_workspace_to_source(&ws));
+    }
     Ok(fs::read_to_string(path)?)
 }
 

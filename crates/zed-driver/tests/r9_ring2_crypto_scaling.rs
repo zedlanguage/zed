@@ -18,7 +18,6 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error;
-use std::fs;
 use std::path::PathBuf;
 
 use zed_benchkit::{
@@ -51,7 +50,10 @@ fn compile_lib_entry(rel_path: &str, fn_name: &str) -> Result<PrecompiledEntry, 
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../zed/lib")
         .join(rel_path);
-    let src = fs::read_to_string(path)?;
+    let workspace =
+        zed_driver::load_workspace_from_file(&path, &zed_driver::PackageConfig::default())?;
+    assert!(!workspace.has_errors(), "{:?}", workspace.diagnostics);
+    let src = zed_driver::link_workspace_to_source(&workspace);
     let mut interner = Interner::new();
     let staged = compile_unit_interleaved(FileId(0), &src, &mut interner, StageLimits::default())?;
     assert!(staged.parsed.errors.is_empty(), "{rel_path} parse errors");

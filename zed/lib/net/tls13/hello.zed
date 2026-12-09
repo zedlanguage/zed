@@ -1,0 +1,115 @@
+//! RFC 8446 hello messages for X25519, ChaCha20-Poly1305 and RSA-PSS-SHA256.
+import crypto.{valid_octets};
+
+/// A checked hello containing the peer random, session ID and X25519 share.
+struct TlsHello { random: [int], session_id: [int], share: [int] }
+
+/// Returns an octet or an invalid marker.
+local octets_at(b: [int], i: int) -> int = b[i] else #outOfBounds -> -1;
+/// Reads an unsigned network-order length.
+local hello_u16(b: [int], i: int) -> int = octets_at(b, i) * 256 + octets_at(b, i + 1);
+/// Copies a previously checked region.
+local hello_slice(b: [int], off: int, n: int) -> [int] =
+    b.slice(off,off + n);
+/// Joins two protocol vectors.
+local hello_cat(a: [int], b: [int]) -> [int] =
+    a.concat(b);
+/// Writes a uint16 length.
+local hello_length(n: int) -> [int] = [shr(n, 8), bitAnd(n, 255)];
+/// Writes the handshake type and uint24 body length.
+hello_message(kind: int, body: [int]) -> [int] =
+    hello_cat([kind, shr(body.len(), 16), bitAnd(shr(body.len(), 8), 255), bitAnd(body.len(), 255)], body);
+/// Constructs a TLS extension.
+local hello_extension(kind: int, data: [int]) -> [int] =
+    hello_cat(hello_cat(hello_length(kind), hello_length(data.len())), data);
+/// Encodes a client or server hello with a single negotiated suite and group.
+tls_write_hello(server: bool, random: [int], sid: [int], share: [int]) -> [int] | #tlsIllegalParameter {
+    if random.len() != 32 || sid.len() > 32 || share.len() != 32 || !valid_octets(random) || !valid_octets(sid) || !valid_octets(share) { #tlsIllegalParameter }
+    else {
+        local prefix = hello_cat(hello_cat([3,3], random).push(sid.len()), sid);
+        local sel = if server { [0x13,3,0] } else { [0,2,0x13,3,1,0] };
+        local version = hello_extension(43, if server { [3,4] } else { [2,3,4] });
+        local key = hello_cat(if server { [0,29,0,32] } else { [0,36,0,29,0,32] }, share);
+        local ext = hello_cat(version, hello_extension(51, key));
+        local all = if server { ext } else { hello_cat(ext, [0,10,0,4,0,2,0,29,0,13,0,4,0,2,8,4]) };
+        hello_message(if server { 2 } else { 1 }, hello_cat(hello_cat(hello_cat(prefix, sel), hello_length(all.len())), all))
+    }
+}
+
+/// Finds a uint16 in a checked length-prefixed vector of uint16 values.
+local hello_has_pair(b: [int], off: int, n: int, want: int) -> bool {
+    local lp = loop i {
+        initial found = false;
+        while i < n div 2;
+        found' = found || hello_u16(b, off + 2 * i) == want;
+    };
+    bitAnd(n,1) == 0 && lp.found
+}
+
+/// Checks the supported_versions extension.
+local hello_version(b: [int], p: int, n: int, server: bool) -> bool =
+    if server { n == 2 && hello_u16(b,p) == 772 }
+    else { n >= 3 && octets_at(b,p) == n - 1 && hello_has_pair(b,p + 1,n - 1,772) };
+
+/// Index of unique uint16 fields and the shortest payload length (-1 for malformed framing).
+struct HelloFields { offsets: Map(int,int), shortest: int }
+/// Reads extension and key-share vectors with the same bounded TLV scanner.
+local hello_fields(b: [int], start: int, end: int) -> HelloFields {
+    local lp = loop {
+        initial pos = start; initial offsets: Map(int,int) = Map(); initial shortest = 65536;
+        while pos >= 0 && pos < end;
+        local kind = hello_u16(b,pos); local n = hello_u16(b,pos + 2); local data = pos + 4;
+        pos' = if data <= end && n >= 0 && n <= end - data && !offsets.contains(kind) { data + n } else { -1 };
+        offsets' = offsets.set(kind,data);
+        shortest' = if n < shortest { n } else { shortest };
+    };
+    { offsets: lp.offsets, shortest: if lp.pos == end { lp.shortest } else { -1 } }
+}
+/// Checks the length prefix and membership of a uint16 extension vector.
+local hello_offers(b: [int], data: int, want: int) -> bool {
+    local n = hello_u16(b,data);
+    data >= 4 && n == hello_u16(b,data - 2) - 2 && hello_has_pair(b,data + 2,n,want)
+}
+/// Resolves the selected version, signature scheme, group and X25519 key exchange.
+local hello_extensions(b: [int], start: int, server: bool) -> int {
+    local ext = hello_fields(b,start,b.len());
+    local version = ext.offsets.get(43) else #notFound -> -1;
+    local share = ext.offsets.get(51) else #notFound -> -1;
+    local n = hello_u16(b,share - 2);
+    if ext.shortest < 0 || version < 4 || share < 4 || !hello_version(b,version,hello_u16(b,version - 2),server) { -1 }
+    else if server && (ext.offsets.len() != 2 || n != 36) { -1 }
+    else if !server && (hello_u16(b,share) != n - 2 || !hello_offers(b,ext.offsets.get(10) else #notFound -> -1,29)
+        || !hello_offers(b,ext.offsets.get(13) else #notFound -> -1,2052)) { -1 }
+    else {
+        local entries = hello_fields(b,if server { share } else { share + 2 },share + n);
+        local at = entries.offsets.get(29) else #notFound -> -1;
+        if entries.shortest > 0 && at >= 4 && hello_u16(b,at - 2) == 32 { at } else { -1 }
+    }
+}
+
+/// Decodes a hello and rejects malformed nested vectors or incompatible negotiation.
+tls_read_hello(b: [int], expected_server: bool) -> TlsHello | #tlsIllegalParameter {
+    if octets_at(b,0) != (if expected_server { 2 } else { 1 }) { #tlsIllegalParameter }
+    else { hello_parse_body(b) }
+}
+
+/// Parses the wire role once so both endpoint roles share the same decoding path.
+local hello_parse_body(b: [int]) -> TlsHello | #tlsIllegalParameter {
+    local server = octets_at(b,0) == 2;
+    local sid = octets_at(b,38);
+    local p = 39 + sid;
+    local size = if server { 2 } else { hello_u16(b,p) };
+    local suites = if server { p } else { p + 2 };
+    local comp = suites + size;
+    local ext = comp + (if server { 1 } else { 2 });
+    if b.len() < 44 || b.len() > 16384 || !valid_octets(b) || octets_at(b,1) * 65536 + hello_u16(b,2) != b.len() - 4
+        || hello_u16(b,4) != 771 || sid < 0 || sid > 32 || size < 2 || ext + 2 > b.len() { #tlsIllegalParameter }
+    else if server && hello_slice(b,6,32) == [207,33,173,116,229,154,97,17,190,29,140,2,30,101,184,145,194,162,17,22,122,187,140,94,7,158,9,226,200,168,51,156] { #tlsIllegalParameter }
+    else if !hello_has_pair(b,suites,size,0x1303) || octets_at(b,ext - 1) != 0
+        || (!server && octets_at(b,comp) != 1) || hello_u16(b,ext) != b.len() - ext - 2 { #tlsIllegalParameter }
+    else {
+        local share = hello_extensions(b,ext + 2,server);
+        if share < 0 { #tlsIllegalParameter }
+        else { { random: hello_slice(b,6,32), session_id: hello_slice(b,39,sid), share: hello_slice(b,share,32) } }
+    }
+}

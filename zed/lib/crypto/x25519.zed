@@ -4,6 +4,7 @@
 
 // --- 1. 5-Limb Radix-2^51 Branchless Field Arithmetic over GF(2^255 - 19) ---
 
+/// Five radix-2^51 limbs of a Curve25519 field element.
 struct Fe {
     l0: int = 0,
     l1: int = 0,
@@ -12,18 +13,22 @@ struct Fe {
     l4: int = 0,
 }
 
+/// The two outputs of a conditional field-element swap.
 struct FePair {
     lo: Fe,
     hi: Fe,
 }
 
+/// Returns the radix-2^51 limb mask.
 local fe_m51() -> int = 0x7_FFFF_FFFF_FFFF;
+/// Returns the carry-extended limb mask.
 local fe_m52() -> int = 0xF_FFFF_FFFF_FFFF;
 
+/// Constructs a field element from its five limbs.
 local fe_make(l0: int, l1: int, l2: int, l3: int, l4: int) -> Fe =
     Fe(l0: l0, l1: l1, l2: l2, l3: l3, l4: l4);
 
-// Division-free branchless carry chain reducing 5 bounded `< 2^115` accumulators to `< 2^52`.
+/// Division-free branchless carry chain reducing 5 bounded `< 2^115` accumulators to `< 2^52`.
 @cryptosafe
 fe_carry(
     t0: int with taint(#secret),
@@ -54,6 +59,7 @@ fe_carry(
     fe_make(bitAnd(u0, m51), r1 + c0b, r2, r3, r4)
 }
 
+/// Adds two Curve25519 field elements.
 @cryptosafe
 fe_add(a: Fe, b: Fe) -> Fe {
     local m = 0xF_FFFF_FFFF_FFFF;
@@ -66,7 +72,7 @@ fe_add(a: Fe, b: Fe) -> Fe {
     )
 }
 
-// Adds `4 * (2^255 - 19)` bias before subtracting so every limb stays strictly positive.
+/// Adds `4 * (2^255 - 19)` bias before subtracting so every limb stays strictly positive.
 @cryptosafe
 fe_sub(a: Fe, b: Fe) -> Fe {
     local m = 0xF_FFFF_FFFF_FFFF;
@@ -81,7 +87,7 @@ fe_sub(a: Fe, b: Fe) -> Fe {
     )
 }
 
-// Schoolbook 5x51-bit multiplication mod `2^255 - 19` (every product sum `< 2^111 < 2^128`).
+/// Schoolbook 5x51-bit multiplication mod `2^255 - 19` (every product sum `< 2^111 < 2^128`).
 @cryptosafe
 fe_mul(a: Fe, b: Fe) -> Fe {
     local m = 0xF_FFFF_FFFF_FFFF;
@@ -120,7 +126,7 @@ fe_mul_a24(a: Fe) -> Fe {
     )
 }
 
-// Strictly branchless constant-time swap with nonnegative 52-bit mask (zero secret branches).
+/// Strictly branchless constant-time swap with nonnegative 52-bit mask (zero secret branches).
 @cryptosafe
 fe_cswap(swap: int with taint(#secret), a: Fe, b: Fe) -> FePair {
     local m52 = 0xF_FFFF_FFFF_FFFF;
@@ -136,7 +142,7 @@ fe_cswap(swap: int with taint(#secret), a: Fe, b: Fe) -> FePair {
     )
 }
 
-// Constant-time Fermat inversion `z^(2^255 - 21) mod p` over public exponent bits.
+/// Constant-time Fermat inversion `z^(2^255 - 21) mod p` over public exponent bits.
 @cryptosafe
 fe_inv(z: Fe) -> Fe {
     local lp = loop step {
@@ -166,21 +172,16 @@ x25519_clamp_scalar(k: [int]) -> [int] =
         }
     };
 
+/// Loads a little-endian word from a coordinate.
 @cryptosafe
 local fe_load_le64(u: [int], off: int) -> int {
-    local b0 = bitAnd(u[off] else #outOfBounds -> 0, 0xFF);
-    local b1 = bitAnd(u[off + 1] else #outOfBounds -> 0, 0xFF);
-    local b2 = bitAnd(u[off + 2] else #outOfBounds -> 0, 0xFF);
-    local b3 = bitAnd(u[off + 3] else #outOfBounds -> 0, 0xFF);
-    local b4 = bitAnd(u[off + 4] else #outOfBounds -> 0, 0xFF);
-    local b5 = bitAnd(u[off + 5] else #outOfBounds -> 0, 0xFF);
-    local r6 = bitAnd(u[off + 6] else #outOfBounds -> 0, 0xFF);
-    local b6 = if off + 6 == 31 { bitAnd(r6, 0x7F) } else { r6 };
-    local r7 = bitAnd(u[off + 7] else #outOfBounds -> 0, 0xFF);
-    local b7 = if off + 7 == 31 { bitAnd(r7, 0x7F) } else { r7 };
-    local lo = bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)));
-    local hi = bitOr(bitOr(shl(b4, 32), shl(b5, 40)), bitOr(shl(b6, 48), shl(b7, 56)));
-    bitOr(lo, hi)
+    local word = loop i {
+        initial bits = 0; while i < 8;
+        local mask = if off + i == 31 { 127 } else { 255 };
+        local byte = bitAnd(u[off + i] else #outOfBounds -> 0,mask);
+        bits' = bitOr(bits,shl(byte,8 * i));
+    };
+    word.bits
 }
 
 /// Decodes a 32-byte little-endian `u`-coordinate into 5x51-bit limbs, masking bit 255 per RFC 7748.
@@ -196,7 +197,7 @@ fe_from_bytes(u: [int]) -> Fe {
     )
 }
 
-// Constant-time full reduction to `[0, 2^255 - 20]` via branchless `k + 19` carry-bit select.
+/// Constant-time full reduction to `[0, 2^255 - 20]` via branchless `k + 19` carry-bit select.
 @cryptosafe
 local fe_canonical(a: Fe) -> Fe {
     local m51 = 0x7_FFFF_FFFF_FFFF;
@@ -235,6 +236,7 @@ local fe_canonical(a: Fe) -> Fe {
     )
 }
 
+/// Serializes the canonical field element in little-endian order.
 @cryptosafe
 fe_to_bytes(a: Fe) -> [int] {
     local c = fe_canonical(a);
@@ -248,26 +250,13 @@ fe_to_bytes(a: Fe) -> [int] {
     local w1 = bitOr(shr(f1, 13), shl(bitAnd(f2, 0x3FF_FFFF), 38));
     local w2 = bitOr(shr(f2, 26), shl(bitAnd(f3, 0x7F_FFFF_FFFF), 25));
     local w3 = bitOr(shr(f3, 39), shl(f4, 12));
-    [
-        bitAnd(w0, 0xFF), bitAnd(shr(w0, 8), 0xFF),
-        bitAnd(shr(w0, 16), 0xFF), bitAnd(shr(w0, 24), 0xFF),
-        bitAnd(shr(w0, 32), 0xFF), bitAnd(shr(w0, 40), 0xFF),
-        bitAnd(shr(w0, 48), 0xFF), bitAnd(shr(w0, 56), 0xFF),
-        bitAnd(w1, 0xFF), bitAnd(shr(w1, 8), 0xFF),
-        bitAnd(shr(w1, 16), 0xFF), bitAnd(shr(w1, 24), 0xFF),
-        bitAnd(shr(w1, 32), 0xFF), bitAnd(shr(w1, 40), 0xFF),
-        bitAnd(shr(w1, 48), 0xFF), bitAnd(shr(w1, 56), 0xFF),
-        bitAnd(w2, 0xFF), bitAnd(shr(w2, 8), 0xFF),
-        bitAnd(shr(w2, 16), 0xFF), bitAnd(shr(w2, 24), 0xFF),
-        bitAnd(shr(w2, 32), 0xFF), bitAnd(shr(w2, 40), 0xFF),
-        bitAnd(shr(w2, 48), 0xFF), bitAnd(shr(w2, 56), 0xFF),
-        bitAnd(w3, 0xFF), bitAnd(shr(w3, 8), 0xFF),
-        bitAnd(shr(w3, 16), 0xFF), bitAnd(shr(w3, 24), 0xFF),
-        bitAnd(shr(w3, 32), 0xFF), bitAnd(shr(w3, 40), 0xFF),
-        bitAnd(shr(w3, 48), 0xFF), bitAnd(shr(w3, 56), 0xFF),
-    ]
+    local words = [w0,w1,w2,w3];
+    for i in 0..<32 {
+        bitAnd(shr(words[i div 8],8 * bitAnd(i,7)),255)
+    }
 }
 
+/// Returns the encoded X25519 base point.
 x25519_basepoint() -> [int] = for i in 0..<32 { if i == 0 { 9 } else { 0 } };
 
 // --- 3. Constant-Time Montgomery Ladder (RFC 7748 §5) ---
@@ -327,16 +316,20 @@ x25519_scalarmult(scalar_bytes: [int], u_bytes: [int]) -> [int] | #invalidKey {
     }
 }
 
+/// Computes a shared secret with the supplied peer u-coordinate.
 @cryptosafe
 x25519(scalar: [int], u: [int]) -> [int] | #invalidKey = x25519_scalarmult(scalar, u);
 
+/// Computes the public u-coordinate of the supplied scalar.
 @cryptosafe
 x25519_public_key(priv: [int]) -> [int] | #invalidKey = x25519_scalarmult(priv, x25519_basepoint());
 
+/// Returns an empty byte vector.
 x25519_empty_bytes() -> [int] = [];
 
 // --- 4. RFC 7748 §5.2 & §6.1 Self-Check ---
 
+/// Exercises the RFC 7748 public key and shared secret vectors.
 x25519_self_check() -> int {
     // RFC 7748 §5.2 Vector 1: expected c3da5537...7a28552.
     local k1 = [
@@ -388,4 +381,5 @@ x25519_self_check() -> int {
     v1_ok * 10 + dh_ok
 }
 
+/// Runs the standalone module self-check.
 main() -> int = x25519_self_check();

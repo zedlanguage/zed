@@ -3,9 +3,11 @@
 
 // --- 1. Constant-Time Bitwise & Little-Endian Helpers ---
 
+/// Adds two words modulo 2^32.
 @cryptosafe
 aead_u32_add(a: int, b: int) -> int = bitAnd(a + b, 0xFFFF_FFFF);
 
+/// Rotates a ChaCha20 word left.
 @cryptosafe
 aead_rotl32(x: int, r: int) -> int {
     local v = bitAnd(x, 0xFFFF_FFFF);
@@ -14,6 +16,7 @@ aead_rotl32(x: int, r: int) -> int {
     bitAnd(bitOr(shl(v, s), shr(v, rr)), 0xFFFF_FFFF)
 }
 
+/// Loads a little-endian word.
 @cryptosafe
 aead_le32_at(buf: [int], off: int) -> int {
     local b0 = bitAnd(buf[off] else #outOfBounds -> 0, 0xFF);
@@ -23,6 +26,7 @@ aead_le32_at(buf: [int], off: int) -> int {
     bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
 }
 
+/// Compares octet strings without early exit on byte values.
 @cryptosafe
 aead_ct_eq_bytes(a: [int], b: [int]) -> int {
     if a.len() != b.len() {
@@ -41,6 +45,7 @@ aead_ct_eq_bytes(a: [int], b: [int]) -> int {
 
 // --- 2. ChaCha20 Quarter-Round, Block, and Stream Cipher (RFC 8439 §2.1-§2.4) ---
 
+/// Applies one quarter round to four ChaCha20 state words.
 @cryptosafe
 chacha20_qr(st: [int], ia: int, ib: int, ic: int, id: int) -> [int] {
     local a0 = st[ia] else #outOfBounds -> 0;
@@ -63,37 +68,31 @@ chacha20_qr(st: [int], ia: int, ib: int, ic: int, id: int) -> [int] {
     s3.set(id, d2) else #outOfBounds -> s3
 }
 
+/// Applies the column round followed by the diagonal round.
 @cryptosafe
 chacha20_double_round(st: [int]) -> [int] {
-    local s1 = chacha20_qr(st, 0, 4, 8, 12);
-    local s2 = chacha20_qr(s1, 1, 5, 9, 13);
-    local s3 = chacha20_qr(s2, 2, 6, 10, 14);
-    local s4 = chacha20_qr(s3, 3, 7, 11, 15);
-    local s5 = chacha20_qr(s4, 0, 5, 10, 15);
-    local s6 = chacha20_qr(s5, 1, 6, 11, 12);
-    local s7 = chacha20_qr(s6, 2, 7, 8, 13);
-    chacha20_qr(s7, 3, 4, 9, 14)
+    local rounds = loop i {
+        initial words = st;
+        while i < 8;
+        local col = bitAnd(i,3);
+        local diagonal = shr(i,2);
+        words' = chacha20_qr(words,col,4 + bitAnd(col + diagonal,3),
+            8 + bitAnd(col + 2 * diagonal,3),12 + bitAnd(col + 3 * diagonal,3));
+    };
+    rounds.words
 }
 
 /// Generates one 64-byte RFC 8439 ChaCha20 keystream block from 32-B `key32`, 32-bit `counter`,
 /// and 12-B `nonce12` (10 double rounds + feed-forward addition).
 @cryptosafe
 chacha20_block(key32: [int], counter: int, nonce12: [int]) -> [int] {
-    local init = [
-        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
-        aead_le32_at(key32, 0),
-        aead_le32_at(key32, 4),
-        aead_le32_at(key32, 8),
-        aead_le32_at(key32, 12),
-        aead_le32_at(key32, 16),
-        aead_le32_at(key32, 20),
-        aead_le32_at(key32, 24),
-        aead_le32_at(key32, 28),
-        bitAnd(counter, 0xFFFF_FFFF),
-        aead_le32_at(nonce12, 0),
-        aead_le32_at(nonce12, 4),
-        aead_le32_at(nonce12, 8),
-    ];
+    local constants = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
+    local init = for i in 0..<16 {
+        if i < 4 { constants[i] }
+        else if i < 12 { aead_le32_at(key32,4 * (i - 4)) }
+        else if i == 12 { bitAnd(counter,0xFFFF_FFFF) }
+        else { aead_le32_at(nonce12,4 * (i - 13)) }
+    };
     local lp = loop r {
         initial cur = init;
         while r < 10;
@@ -133,14 +132,12 @@ chacha20_xor(
             local base = b * 64;
             local rem = n - base;
             local take = if rem < 64 { rem } else { 64 };
-            local inner = loop j {
-                initial acc = out;
-                while j < take;
+            local chunk = for j in 0..<take {
                 local kb = ks[j] else #outOfBounds -> 0;
-                local ib = bitAnd(input[base + j] else #outOfBounds -> 0, 0xFF);
-                acc' = acc.push(bitXor(kb, ib));
+                local ib = bitAnd(input[base + j] else #outOfBounds -> 0,255);
+                bitXor(kb,ib)
             };
-            out' = inner.acc;
+            out' = out.concat(chunk);
         };
         lp.out
     }
@@ -150,6 +147,7 @@ chacha20_xor(
 // Every intermediate fits strictly inside 60 bits (`< 2^60 << 2^128`), guaranteeing
 // zero arbitrary-precision fallback inside `@cryptosafe`.
 
+/// Five radix-2^26 limbs of the Poly1305 accumulator.
 struct PolyState {
     h0: int = 0,
     h1: int = 0,
@@ -158,15 +156,17 @@ struct PolyState {
     h4: int = 0,
 }
 
+/// Decodes the low 128 bits of a little-endian block into radix-2^26 limbs.
 @cryptosafe
-local poly_le32(buf: [int], off: int) -> int {
-    local b0 = bitAnd(buf[off] else #outOfBounds -> 0, 0xFF);
-    local b1 = bitAnd(buf[off + 1] else #outOfBounds -> 0, 0xFF);
-    local b2 = bitAnd(buf[off + 2] else #outOfBounds -> 0, 0xFF);
-    local b3 = bitAnd(buf[off + 3] else #outOfBounds -> 0, 0xFF);
-    bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+local poly_limbs(block: [int]) -> PolyState {
+    local limbs = for i in 0..<5 {
+        local word = aead_le32_at(block,(i * 26) div 8);
+        bitAnd(shr(word,bitAnd(i * 26,7)),0x3FF_FFFF)
+    };
+    PolyState(h0: (limbs[0] else #outOfBounds -> 0), h1: (limbs[1] else #outOfBounds -> 0), h2: (limbs[2] else #outOfBounds -> 0), h3: (limbs[3] else #outOfBounds -> 0), h4: bitAnd((limbs[4] else #outOfBounds -> 0),0xFF_FFFF))
 }
 
+/// Clamps the multiplier portion of the one-time key.
 @cryptosafe
 local poly_clamp_bytes(key32: [int]) -> [int] =
     for i in 0..<16 {
@@ -180,6 +180,7 @@ local poly_clamp_bytes(key32: [int]) -> [int] =
         }
     };
 
+/// Appends the terminal one bit to a Poly1305 message block.
 @cryptosafe
 local poly_block_bytes(msg: [int], off: int, chunk: int) -> [int] =
     for j in 0..<17 {
@@ -192,6 +193,7 @@ local poly_block_bytes(msg: [int], off: int, chunk: int) -> [int] =
         }
     };
 
+/// Multiplies the updated accumulator by the clamped key modulo 2^130 - 5.
 @cryptosafe
 local poly_mul_reduce(h: PolyState, blk: [int], r: PolyState) -> PolyState {
     local m26 = 0x3FF_FFFF;
@@ -205,12 +207,13 @@ local poly_mul_reduce(h: PolyState, blk: [int], r: PolyState) -> PolyState {
     local s2 = r2 * 5;
     local s3 = r3 * 5;
     local s4 = r4 * 5;
-    local a0 = bitAnd(h.h0, m27) + bitAnd(poly_le32(blk, 0), m26);
-    local a1 = bitAnd(h.h1, m27) + bitAnd(shr(poly_le32(blk, 3), 2), m26);
-    local a2 = bitAnd(h.h2, m27) + bitAnd(shr(poly_le32(blk, 6), 4), m26);
-    local a3 = bitAnd(h.h3, m27) + bitAnd(shr(poly_le32(blk, 9), 6), m26);
+    local input = poly_limbs(blk);
+    local a0 = bitAnd(h.h0, m27) + input.h0;
+    local a1 = bitAnd(h.h1, m27) + input.h1;
+    local a2 = bitAnd(h.h2, m27) + input.h2;
+    local a3 = bitAnd(h.h3, m27) + input.h3;
     local hibit = bitAnd(blk[16] else #outOfBounds -> 0, 1);
-    local a4 = bitAnd(h.h4, m27) + bitOr(shr(poly_le32(blk, 12), 8), shl(hibit, 24));
+    local a4 = bitAnd(h.h4, m27) + input.h4 + shl(hibit,24);
     local d0 = a0 * r0 + a1 * s4 + a2 * s3 + a3 * s2 + a4 * s1;
     local d1 = a0 * r1 + a1 * r0 + a2 * s4 + a3 * s3 + a4 * s2;
     local d2 = a0 * r2 + a1 * r1 + a2 * r0 + a3 * s4 + a4 * s3;
@@ -226,8 +229,8 @@ local poly_mul_reduce(h: PolyState, blk: [int], r: PolyState) -> PolyState {
     PolyState(h0: bitAnd(u0, m26), h1: n1 + c0b, h2: n2, h3: n3, h4: n4)
 }
 
-// Final carry chain, branchless conditional subtract of `p = 2^130 - 5` (via `h + 5` carry bit
-// `ge`), and addition of the one-time pad `key32[16..32]` modulo `2^128`.
+/// Final carry chain, branchless conditional subtract of `p = 2^130 - 5` (via `h + 5` carry bit
+/// `ge`), and addition of the one-time pad `key32[16..32]` modulo `2^128`.
 @cryptosafe
 local poly_finish(h: PolyState, key32: [int]) -> [int] {
     local m26 = 0x3FF_FFFF;
@@ -254,31 +257,20 @@ local poly_finish(h: PolyState, key32: [int]) -> [int] {
     local w1 = bitAnd(bitOr(shr(f1, 6), shl(f2, 20)), m32);
     local w2 = bitAnd(bitOr(shr(f2, 12), shl(f3, 14)), m32);
     local w3 = bitAnd(bitOr(shr(f3, 18), shl(f4, 8)), m32);
-    local t0 = w0 + poly_le32(key32, 16);
-    local t1 = w1 + poly_le32(key32, 20) + shr(t0, 32);
-    local t2 = w2 + poly_le32(key32, 24) + shr(t1, 32);
-    local t3 = w3 + poly_le32(key32, 28) + shr(t2, 32);
-    [
-        bitAnd(t0, 0xFF), bitAnd(shr(t0, 8), 0xFF), bitAnd(shr(t0, 16), 0xFF), bitAnd(shr(t0, 24), 0xFF),
-        bitAnd(t1, 0xFF), bitAnd(shr(t1, 8), 0xFF), bitAnd(shr(t1, 16), 0xFF), bitAnd(shr(t1, 24), 0xFF),
-        bitAnd(t2, 0xFF), bitAnd(shr(t2, 8), 0xFF), bitAnd(shr(t2, 16), 0xFF), bitAnd(shr(t2, 24), 0xFF),
-        bitAnd(t3, 0xFF), bitAnd(shr(t3, 8), 0xFF), bitAnd(shr(t3, 16), 0xFF), bitAnd(shr(t3, 24), 0xFF),
-    ]
+    local words = [w0,w1,w2,w3];
+    local sums = loop i {
+        initial carry = 0; initial out: [int] = []; while i < 4;
+        local t = (words[i] else #outOfBounds -> 0) + aead_le32_at(key32,16 + 4 * i) + carry;
+        carry' = shr(t,32); out' = out.push(bitAnd(t,m32));
+    };
+    for i in 0..<16 { bitAnd(shr(sums.out[i div 4] else #outOfBounds -> 0,8 * bitAnd(i,3)),255) }
 }
 
 /// Computes the 16-byte RFC 8439 §2.5 Poly1305 MAC using clamped `r = key32[0..16]` and
 /// one-time pad `s = key32[16..32]`.
 @cryptosafe
 poly1305_mac(key32: [int], msg: [int]) -> [int] {
-    local m26 = 0x3FF_FFFF;
-    local rb = poly_clamp_bytes(key32);
-    local r = PolyState(
-        h0: bitAnd(poly_le32(rb, 0), m26),
-        h1: bitAnd(shr(poly_le32(rb, 3), 2), m26),
-        h2: bitAnd(shr(poly_le32(rb, 6), 4), m26),
-        h3: bitAnd(shr(poly_le32(rb, 9), 6), m26),
-        h4: bitAnd(shr(poly_le32(rb, 12), 8), m26),
-    );
+    local r = poly_limbs(poly_clamp_bytes(key32));
     local mlen = msg.len();
     local blocks = (mlen + 15) div 16;
     local lp = loop blk {
@@ -294,12 +286,14 @@ poly1305_mac(key32: [int], msg: [int]) -> [int] {
 
 // --- 4. ChaCha20-Poly1305 AEAD Seal & Open (RFC 8439 §2.8) ---
 
+/// Returns the zero padding needed for a 16-byte boundary.
 @cryptosafe
 aead_pad16_len(n: int) -> int {
     local r = n mod 16;
     if r == 0 { 0 } else { 16 - r }
 }
 
+/// Builds the padded AAD, ciphertext and little-endian length block.
 @cryptosafe
 aead_build_mac_data(aad: [int], ct: [int]) -> [int] {
     local al = aad.len();
@@ -329,6 +323,7 @@ aead_build_mac_data(aad: [int], ct: [int]) -> [int] {
     }
 }
 
+/// Derives the Poly1305 one-time key from ChaCha20 block zero.
 @cryptosafe
 aead_otk(key32: [int], nonce12: [int]) -> [int] {
     local blk0 = chacha20_block(key32, 0, nonce12);
@@ -337,6 +332,7 @@ aead_otk(key32: [int], nonce12: [int]) -> [int] {
     }
 }
 
+/// Ciphertext and its detached authentication tag.
 struct AeadSealed {
     ciphertext: [int] = [],
     tag: [int] = [],
@@ -365,8 +361,8 @@ aead_chacha20_poly1305_seal(
     }
 }
 
-// Public AEAD verification envelope: delegates keystream, MAC, and tag equality to
-// `@cryptosafe` primitives and branches only on the final constant-time MAC verdict.
+/// Public AEAD verification envelope: delegates keystream, MAC, and tag equality to
+/// `@cryptosafe` primitives and branches only on the final constant-time MAC verdict.
 aead_chacha20_poly1305_open(
     key32: [int],
     nonce12: [int],
@@ -394,9 +390,10 @@ aead_chacha20_poly1305_open(
 
 // --- 5. Benchmark Entrypoint & RFC 8439 Self-Check ---
 
+/// Returns an empty sealing result for test recovery.
 aead_empty_sealed() -> AeadSealed = { ciphertext: [], tag: [] };
 
-// Strictly O(N) ChaCha20-Poly1305 AEAD seal over `n`-byte plaintext.
+/// Strictly O(N) ChaCha20-Poly1305 AEAD seal over `n`-byte plaintext.
 aead_bench_seal_bytes(n: int) -> int {
     local count = if n < 0 { 0 } else { n };
     local key = for i in 0..<32 { (i * 7 + 3) mod 256 };
@@ -409,9 +406,12 @@ aead_bench_seal_bytes(n: int) -> int {
     sealed.ciphertext.len() + t0 * 256 + t15
 }
 
+/// Returns an empty byte vector.
 aead_empty_bytes() -> [int] = [];
+/// Returns the self-check failure marker.
 aead_sentinel_bytes() -> [int] = [255];
 
+/// Exercises the published ChaCha20, Poly1305 and AEAD examples.
 aead_self_check() -> int {
     // 1. RFC 8439 §2.3.2 ChaCha20 block test vector.
     local k232 = for i in 0..<32 { i };
@@ -455,4 +455,5 @@ aead_self_check() -> int {
     cc_ok * 100 + poly_ok * 10 + aead_ok
 }
 
+/// Runs the standalone module self-check.
 main() -> int = aead_self_check();

@@ -8,7 +8,6 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error;
-use std::fs;
 use std::path::PathBuf;
 
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
@@ -64,7 +63,10 @@ fn load_zed_lib(rel: &str) -> Result<String, Box<dyn Error>> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../zed/lib")
         .join(rel);
-    Ok(fs::read_to_string(p)?)
+    let workspace =
+        zed_driver::load_workspace_from_file(&p, &zed_driver::PackageConfig::default())?;
+    assert!(!workspace.has_errors(), "{:?}", workspace.diagnostics);
+    Ok(zed_driver::link_workspace_to_source(&workspace))
 }
 
 fn strip_main(src: &str) -> String {

@@ -3,11 +3,11 @@
 
 // --- 1. `@cryptosafe` Constant-Time Primitives & Wipe Helpers ---
 
-// Branchless bit-to-mask conversion (`0 -> 0`, `1 -> -1`; zero secret branches).
+/// Branchless bit-to-mask conversion (`0 -> 0`, `1 -> -1`; zero secret branches).
 @cryptosafe
 ct_mask_from_bit(b: int with taint(#secret)) -> int = 0 - bitAnd(b, 1);
 
-// Branchless constant-time signed 64-bit integer select: returns `a` if `bitAnd(flag, 1) == 1`, else `b`.
+/// Branchless constant-time signed 64-bit integer select: returns `a` if `bitAnd(flag, 1) == 1`, else `b`.
 @cryptosafe
 ct_select_i64(
     flag: int with taint(#secret),
@@ -18,22 +18,22 @@ ct_select_i64(
     bitXor(b, bitAnd(bitXor(a, b), mask))
 }
 
-// Branchless constant-time zero check on unsigned 32-bit values (`1` iff zero, else `0`).
+/// Branchless constant-time zero check on unsigned 32-bit values (`1` iff zero, else `0`).
 @cryptosafe
 ct_is_zero_u32(x: int with taint(#secret)) -> int {
     local v = bitAnd(x, 0xFFFF_FFFF);
     bitAnd(shr(0x1_0000_0000 - v, 32), 1)
 }
 
-// Branchless constant-time 32-bit equality (`1` iff `a == b` mod 2^32, else `0`).
+/// Branchless constant-time 32-bit equality (`1` iff `a == b` mod 2^32, else `0`).
 @cryptosafe
 ct_eq_u32(
     a: int with taint(#secret),
     b: int with taint(#secret),
 ) -> int = ct_is_zero_u32(bitXor(bitAnd(a, 0xFFFF_FFFF), bitAnd(b, 0xFFFF_FFFF)));
 
-// Constant-time byte-slice equality over public-length buffers (`1` iff equal, else `0`).
-// Never exits early on first mismatch and performs zero secret-indexed lookups.
+/// Constant-time byte-slice equality over public-length buffers (`1` iff equal, else `0`).
+/// Never exits early on first mismatch and performs zero secret-indexed lookups.
 @cryptosafe
 ct_eq_bytes(a: [int], b: [int]) -> int {
     if a.len() != b.len() {
@@ -50,15 +50,15 @@ ct_eq_bytes(a: [int], b: [int]) -> int {
     }
 }
 
-// Explicit wipe helper returning a zero-filled byte buffer of identical length.
+/// Explicit wipe helper returning a zero-filled byte buffer of identical length.
 @cryptosafe
 wipe_bytes(buf: [int]) -> [int] = for _i in 0..<buf.len() { 0 };
 
-// Explicit wipe helper returning a zero-filled word buffer of identical length.
+/// Explicit wipe helper returning a zero-filled word buffer of identical length.
 @cryptosafe
 wipe_words(buf: [int]) -> [int] = for _i in 0..<buf.len() { 0 };
 
-// Constant-time verification that every byte of `buf` is zero (`1` iff all zero).
+/// Constant-time verification that every byte of `buf` is zero (`1` iff all zero).
 @cryptosafe
 wipe_verify_zero(buf: [int]) -> int {
     local lp = loop i {
@@ -74,9 +74,11 @@ wipe_verify_zero(buf: [int]) -> int {
 
 // --- 2. FIPS 180-4 SHA-256 ---
 
+/// Adds two SHA-256 words modulo 2^32.
 @cryptosafe
 u32_add(a: int, b: int) -> int = bitAnd(a + b, 0xFFFF_FFFF);
 
+/// Rotates a SHA-256 word right.
 @cryptosafe
 u32_rotr(x: int, r: int) -> int {
     local v = bitAnd(x, 0xFFFF_FFFF);
@@ -85,6 +87,7 @@ u32_rotr(x: int, r: int) -> int {
     bitAnd(bitOr(shr(v, s), shl(v, l)), 0xFFFF_FFFF)
 }
 
+/// Returns the 64 SHA-256 round constants.
 sha256_round_constants() -> [int] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -96,11 +99,13 @@ sha256_round_constants() -> [int] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+/// Returns the SHA-256 initial state.
 sha256_init_state() -> [int] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
+/// Pads a message to a whole number of SHA-256 blocks.
 sha256_pad(msg: [int]) -> [int] {
     local mlen = msg.len();
     local bit_len = mlen * 8;
@@ -123,6 +128,7 @@ sha256_pad(msg: [int]) -> [int] {
     }
 }
 
+/// Expands a message block into the round schedule.
 @cryptosafe
 sha256_schedule(padded: [int], base: int) -> [int] {
     local w16 = for i in 0..<16 {
@@ -149,6 +155,7 @@ sha256_schedule(padded: [int], base: int) -> [int] {
     lp.w
 }
 
+/// Compresses one padded block into the chaining state.
 @cryptosafe
 sha256_compress(st: [int], padded: [int], ktbl: [int], base: int) -> [int] {
     local w = sha256_schedule(padded, base);
@@ -220,6 +227,7 @@ sha256_bytes(msg: [int]) -> [int] {
 
 // --- 3. RFC 4231 HMAC-SHA256 & RFC 5869 HKDF-SHA256 ---
 
+/// Joins two octet vectors.
 @cryptosafe
 concat_bytes(a: [int], b: [int]) -> [int] {
     local al = a.len();
@@ -233,19 +241,17 @@ concat_bytes(a: [int], b: [int]) -> [int] {
     }
 }
 
+/// XORs the padded normalized key with one HMAC domain byte.
+@cryptosafe
+local hmac_pad(key: [int], pad: int) -> [int] = for i in 0..<64 {
+    bitXor(bitAnd(key[i] else #outOfBounds -> 0,255),pad)
+};
+
 /// Computes the 32-byte RFC 4231 HMAC-SHA256 tag (pre-hashes keys longer than 64 bytes).
 @cryptosafe
 hmac_sha256(key: [int], msg: [int]) -> [int] {
     local k_norm = if key.len() > 64 { sha256_bytes(key) } else { key };
-    local k64 = for i in 0..<64 {
-        if i < k_norm.len() {
-            bitAnd(k_norm[i] else #outOfBounds -> 0, 0xFF)
-        } else {
-            0
-        }
-    };
-    local i_pad = for i in 0..<64 { bitXor(k64[i] else #outOfBounds -> 0, 0x36) };
-    local o_pad = for i in 0..<64 { bitXor(k64[i] else #outOfBounds -> 0, 0x5c) };
+    local i_pad = hmac_pad(k_norm,0x36); local o_pad = hmac_pad(k_norm,0x5c);
     local inner = sha256_bytes(concat_bytes(i_pad, msg));
     sha256_bytes(concat_bytes(o_pad, inner))
 }
@@ -278,23 +284,16 @@ hkdf_expand(prk: [int], info: [int], out_len: int) -> [int] | #invalidLength {
             local ctr = [step + 1];
             local inp = concat_bytes(concat_bytes(prev, info), ctr);
             local blk = hmac_sha256(prk, inp);
-            local app = loop j {
-                initial acc = okm;
-                while j < blk.len();
-                acc' = acc.push(bitAnd(blk[j] else #outOfBounds -> 0, 0xFF));
-            };
             prev' = blk;
-            okm' = app.acc;
+            okm' = okm.concat(blk);
         };
-        for i in 0..<out_len {
-            lp.okm[i] else #outOfBounds -> 0
-        }
+        lp.okm.slice(0,out_len)
     }
 }
 
 // --- 4. Benchmark Entrypoints & Deterministic Self-Check ---
 
-// Strictly O(N) streaming SHA-256 over an `n`-byte deterministic buffer.
+/// Strictly O(N) streaming SHA-256 over an `n`-byte deterministic buffer.
 crypto_bench_sha256_bytes(n: int) -> int {
     local count = if n < 0 { 0 } else { n };
     local msg = for i in 0..<count { (i * 13 + 7) mod 256 };
@@ -304,7 +303,7 @@ crypto_bench_sha256_bytes(n: int) -> int {
     d0 * 256 + d31
 }
 
-// Strictly O(1) zero-allocation constant-time select & mask chain independent of `n`.
+/// Strictly O(1) zero-allocation constant-time select & mask chain independent of `n`.
 @cryptosafe
 crypto_bench_ct_o1(n: int) -> int {
     local base: int[0..=65535] = if n >= 0 && n <= 65535 { n } else { 0 };
@@ -320,8 +319,19 @@ crypto_bench_ct_o1(n: int) -> int {
     bitXor(bitAnd(s3, 0xFFFF), bitAnd(s4, 0xFFFF))
 }
 
+/// Checks that every value can be represented as one unsigned octet.
+valid_octets(bytes: [int]) -> bool {
+    local lp = loop {
+        initial i = 0; while i < bytes.len() && (bytes[i] else #outOfBounds -> -1) is int[0..=255];
+        i' = i + 1;
+    };
+    lp.i == bytes.len()
+}
+
+/// Returns an empty byte vector.
 crypto_empty_bytes() -> [int] = [];
 
+/// Exercises hash, MAC and HKDF vectors.
 crypto_core_self_check() -> int {
     // 1. Constant-time select (including full signed 64-bit extremes), equality, and wipe checks.
     local s1: int with taint(#secret) = 1;
@@ -383,4 +393,5 @@ crypto_core_self_check() -> int {
     ct_ok * 1000 + sha_ok * 100 + hmac_ok * 10 + hkdf_ok
 }
 
+/// Runs the standalone module self-check.
 main() -> int = crypto_core_self_check();
